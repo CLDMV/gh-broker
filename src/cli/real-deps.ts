@@ -51,8 +51,8 @@ import {
 } from "./system.ts";
 
 const SVC = "gh-broker";
-// The package root: this module is bundled into bin/gh-broker.mjs.
-const PKG_ROOT = dirname(dirname(fileURLToPath(import.meta.url)));
+// The package root: this module is src/cli/*.ts, built to dist/cli/*.mjs, two folders below it either way.
+const PKG_ROOT = fileURLToPath(new URL("../..", import.meta.url));
 const configDir = (): string => process.env.GH_BROKER_CONFIG_DIR || "/etc/gh-broker";
 const configPath = (): string => process.env.GH_BROKER_CONFIG || join(configDir(), "config.json");
 const readText = (p: string): string | undefined => {

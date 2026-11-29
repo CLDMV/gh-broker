@@ -38,6 +38,9 @@ vi.mock("node:fs", () => ({
 	fstatSync: vi.fn(),
 	constants: { O_RDONLY: 0, O_NOFOLLOW: 131072 }
 }));
+// The runtime-dependency walk has its own tests (runtime-deps.test); here it is the list deployDist copies.
+const rd = vi.hoisted(() => ({ runtimeDepDirs: vi.fn(), copyRuntimeDeps: vi.fn() }));
+vi.mock("../src/cli/runtime-deps.ts", () => rd);
 
 import * as fs from "node:fs";
 import * as sys from "../src/cli/system.ts";
@@ -59,6 +62,8 @@ const calls = () => h.spawnSync.mock.calls.map((c: any[]) => [c[0], ...c[1]].joi
 beforeEach(() => {
 	h.spawnSync.mockReset();
 	for (const k of Object.keys(f)) if (typeof f[k]?.mockReset === "function") f[k].mockReset();
+	rd.runtimeDepDirs.mockReset();
+	rd.copyRuntimeDeps.mockReset();
 });
 
 describe("run / has / isRoot", () => {
@@ -983,13 +988,17 @@ describe("directories, unit and service", () => {
 		expect(() => sys.restartService()).toThrow("boom");
 	});
 
-	it("deployDist rsyncs when rsync exists", () => {
+	it("deployDist rsyncs when rsync exists, then copies package.json and the runtime dependencies", () => {
 		route({ getent: ok("g:x:42:\n"), id: ok("1001\n"), sh: ok() });
 		f.existsSync.mockReturnValue(true);
+		rd.runtimeDepDirs.mockReturnValue(["node_modules/a", "node_modules/a/node_modules/b"]);
 		sys.deployDist("/src/dist", "/opt/gh-broker", "svc", "g");
-		// The library bundle (dist/core/) is excluded: its imports are external and cannot
-		// resolve from the no-node_modules /opt tree — the deployed daemon is dist/index.mjs.
-		expect(calls()).toContain("rsync -a --delete --exclude core/ /src/dist/ /opt/gh-broker/dist/");
+		// All of dist/ goes, dist/core/ included: the daemon's modules import it.
+		expect(calls()).toContain("rsync -a --delete /src/dist/ /opt/gh-broker/dist/");
+		expect(rd.runtimeDepDirs).toHaveBeenCalledWith("/src");
+		expect(f.rmSync).toHaveBeenCalledWith("/opt/gh-broker/node_modules", { recursive: true, force: true });
+		expect(rd.copyRuntimeDeps).toHaveBeenCalledWith("/src", "/opt/gh-broker", ["node_modules/a", "node_modules/a/node_modules/b"]);
+		expect(f.copyFileSync).toHaveBeenCalledWith("/src/package.json", "/opt/gh-broker/package.json");
 		expect(calls()).toContain("chown -R 1001:42 /opt/gh-broker");
 		expect(f.cpSync).not.toHaveBeenCalled();
 	});
@@ -997,9 +1006,20 @@ describe("directories, unit and service", () => {
 	it("deployDist falls back to rm + cp without rsync", () => {
 		route({ getent: ok("g:x:42:\n"), id: ok("1001\n"), sh: fail(1) });
 		f.existsSync.mockReturnValue(true);
+		rd.runtimeDepDirs.mockReturnValue([]);
 		sys.deployDist("/src/dist", "/opt/gh-broker", "svc", "g");
 		expect(f.rmSync).toHaveBeenCalledWith("/opt/gh-broker/dist", { recursive: true, force: true });
 		expect(f.cpSync).toHaveBeenCalledWith("/src/dist", "/opt/gh-broker/dist", { recursive: true });
+		expect(calls().some((c) => c.startsWith("rsync"))).toBe(false);
+	});
+
+	it("deployDist stops before touching the app dir when a runtime dependency is missing", () => {
+		route({ getent: ok("g:x:42:\n"), id: ok("1001\n"), sh: ok() });
+		rd.runtimeDepDirs.mockImplementation(() => {
+			throw new Error("runtime dependency x (needed by the package) is not installed");
+		});
+		expect(() => sys.deployDist("/src/dist", "/opt/gh-broker", "svc", "g")).toThrow("runtime dependency x");
+		expect(f.mkdirSync).not.toHaveBeenCalled();
 		expect(calls().some((c) => c.startsWith("rsync"))).toBe(false);
 	});
 
