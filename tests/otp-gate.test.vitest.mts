@@ -1,3 +1,18 @@
+/**
+ *
+ *	@Project: @cldmv/gh-broker
+ *	@Filename: tests/otp-gate.test.vitest.mts
+ *	@Date: 2026-11-03T07:30:21+00:00 (1793691021)
+ *	@Author: Nate Corcoran <CLDMV>
+ *	@Email: <Shinrai@users.noreply.github.com>
+ *	-----
+ *	@Last modified by: Nate Corcoran <CLDMV> (Shinrai@users.noreply.github.com)
+ *	@Last modified time: 2026-11-28T22:54:26-08:00 (1795935266)
+ *	-----
+ *	@Copyright: Copyright (c) 2013-2026 Catalyzed Motivation Inc. All rights reserved.
+ *
+ */
+
 import { describe, it, expect, vi, beforeEach, afterEach, afterAll } from "vitest";
 import { mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { hostname } from "node:os";

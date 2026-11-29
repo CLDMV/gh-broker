@@ -1,3 +1,18 @@
+/**
+ *
+ *	@Project: @cldmv/gh-broker
+ *	@Filename: tests/catalog-auth.test.vitest.mts
+ *	@Date: 2026-11-17T00:45:12+00:00 (1794876312)
+ *	@Author: Nate Corcoran <CLDMV>
+ *	@Email: <Shinrai@users.noreply.github.com>
+ *	-----
+ *	@Last modified by: Nate Corcoran <CLDMV> (Shinrai@users.noreply.github.com)
+ *	@Last modified time: 2026-11-28T22:54:24-08:00 (1795935264)
+ *	-----
+ *	@Copyright: Copyright (c) 2013-2026 Catalyzed Motivation Inc. All rights reserved.
+ *
+ */
+
 import { describe, it, expect, vi, afterEach } from "vitest";
 import { buildCatalog } from "../src/catalog.ts";
 import type { TokenResolver } from "../src/types.ts";

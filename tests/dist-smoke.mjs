@@ -1,13 +1,13 @@
 /**
  *
  *	@Project: @cldmv/gh-broker
- *	@Filename: /tests/dist-smoke.mjs
+ *	@Filename: tests/dist-smoke.mjs
  *	@Date: 2026-11-16T17:07:22-08:00 (1794877642)
  *	@Author: Nate Corcoran <CLDMV>
  *	@Email: <Shinrai@users.noreply.github.com>
  *	-----
  *	@Last modified by: Nate Corcoran <CLDMV> (Shinrai@users.noreply.github.com)
- *	@Last modified time: 2026-11-19T19:50:30-08:00 (1795146630)
+ *	@Last modified time: 2026-11-28T22:54:25-08:00 (1795935265)
  *	-----
  *	@Copyright: Copyright (c) 2013-2026 Catalyzed Motivation Inc. All rights reserved.
  *

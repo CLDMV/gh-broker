@@ -1,13 +1,13 @@
 /**
  *
  *	@Project: @cldmv/gh-broker
- *	@Filename: /src/cli/npm-setup.ts
+ *	@Filename: src/cli/npm-setup.ts
  *	@Date: 2026-10-31T10:58:54-07:00 (1793469534)
  *	@Author: Nate Corcoran <CLDMV>
  *	@Email: <Shinrai@users.noreply.github.com>
  *	-----
  *	@Last modified by: Nate Corcoran <CLDMV> (Shinrai@users.noreply.github.com)
- *	@Last modified time: 2026-11-13T07:51:56-08:00 (1794585116)
+ *	@Last modified time: 2026-11-28T22:54:18-08:00 (1795935258)
  *	-----
  *	@Copyright: Copyright (c) 2013-2026 Catalyzed Motivation Inc. All rights reserved.
  *

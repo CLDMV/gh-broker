@@ -1,3 +1,18 @@
+/**
+ *
+ *	@Project: @cldmv/gh-broker
+ *	@Filename: tests/custom-properties.test.vitest.mts
+ *	@Date: 2026-11-22T03:23:22+00:00 (1795317802)
+ *	@Author: Nate Corcoran <CLDMV>
+ *	@Email: <Shinrai@users.noreply.github.com>
+ *	-----
+ *	@Last modified by: Nate Corcoran <CLDMV> (Shinrai@users.noreply.github.com)
+ *	@Last modified time: 2026-11-28T22:54:24-08:00 (1795935264)
+ *	-----
+ *	@Copyright: Copyright (c) 2013-2026 Catalyzed Motivation Inc. All rights reserved.
+ *
+ */
+
 import { describe, it, expect, vi } from "vitest";
 import { reportCustomProperties, filterProperties, REPORT_CUSTOM_PROPERTIES_SCHEMA } from "../src/core/verbs/report_custom_properties.ts";
 

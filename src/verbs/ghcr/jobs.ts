@@ -1,13 +1,13 @@
 /**
  *
  *	@Project: @cldmv/gh-broker
- *	@Filename: /src/verbs/ghcr/jobs.ts
+ *	@Filename: src/verbs/ghcr/jobs.ts
  *	@Date: 2026-10-31T11:08:29-07:00 (1793470109)
  *	@Author: Nate Corcoran <CLDMV>
  *	@Email: <Shinrai@users.noreply.github.com>
  *	-----
  *	@Last modified by: Nate Corcoran <CLDMV> (Shinrai@users.noreply.github.com)
- *	@Last modified time: 2026-10-31T11:13:29-07:00 (1793470409)
+ *	@Last modified time: 2026-11-28T22:54:22-08:00 (1795935262)
  *	-----
  *	@Copyright: Copyright (c) 2013-2026 Catalyzed Motivation Inc. All rights reserved.
  *

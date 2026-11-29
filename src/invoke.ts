@@ -1,13 +1,13 @@
 /**
  *
  *	@Project: @cldmv/gh-broker
- *	@Filename: /src/invoke.ts
+ *	@Filename: src/invoke.ts
  *	@Date: 2026-11-14T13:11:15-08:00 (1794690675)
  *	@Author: Nate Corcoran <CLDMV>
  *	@Email: <Shinrai@users.noreply.github.com>
  *	-----
  *	@Last modified by: Nate Corcoran <CLDMV> (Shinrai@users.noreply.github.com)
- *	@Last modified time: 2026-11-19T16:59:26-08:00 (1795136366)
+ *	@Last modified time: 2026-11-28T22:54:21-08:00 (1795935261)
  *	-----
  *	@Copyright: Copyright (c) 2013-2026 Catalyzed Motivation Inc. All rights reserved.
  *

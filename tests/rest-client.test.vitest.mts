@@ -1,3 +1,18 @@
+/**
+ *
+ *	@Project: @cldmv/gh-broker
+ *	@Filename: tests/rest-client.test.vitest.mts
+ *	@Date: 2026-10-03T20:03:53+00:00 (1791057833)
+ *	@Author: Nate Corcoran <CLDMV>
+ *	@Email: <Shinrai@users.noreply.github.com>
+ *	-----
+ *	@Last modified by: Nate Corcoran <CLDMV> (Shinrai@users.noreply.github.com)
+ *	@Last modified time: 2026-11-28T22:54:26-08:00 (1795935266)
+ *	-----
+ *	@Copyright: Copyright (c) 2013-2026 Catalyzed Motivation Inc. All rights reserved.
+ *
+ */
+
 import { describe, it, expect, vi } from "vitest";
 import { CallBudget, CallBudgetExhausted, RateLimited, listOwnerRepos, paginateAfter, req, reqOne } from "../src/verbs/rest-client.ts";
 

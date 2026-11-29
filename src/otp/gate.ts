@@ -1,13 +1,13 @@
 /**
  *
  *	@Project: @cldmv/gh-broker
- *	@Filename: /src/otp/gate.ts
+ *	@Filename: src/otp/gate.ts
  *	@Date: 2026-11-01T20:43:25-08:00 (1793594605)
  *	@Author: Nate Corcoran <CLDMV>
  *	@Email: <Shinrai@users.noreply.github.com>
  *	-----
  *	@Last modified by: Nate Corcoran <CLDMV> (Shinrai@users.noreply.github.com)
- *	@Last modified time: 2026-11-14T11:02:53-08:00 (1794682973)
+ *	@Last modified time: 2026-11-28T22:54:21-08:00 (1795935261)
  *	-----
  *	@Copyright: Copyright (c) 2013-2026 Catalyzed Motivation Inc. All rights reserved.
  *

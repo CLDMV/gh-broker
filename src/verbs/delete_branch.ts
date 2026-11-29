@@ -1,13 +1,13 @@
 /**
  *
  *	@Project: @cldmv/gh-broker
- *	@Filename: /src/verbs/delete_branch.ts
+ *	@Filename: src/verbs/delete_branch.ts
  *	@Date: 2026-07-07T00:24:51-07:00 (1783409091)
  *	@Author: Nate Corcoran <CLDMV>
  *	@Email: <Shinrai@users.noreply.github.com>
  *	-----
  *	@Last modified by: Nate Corcoran <CLDMV> (Shinrai@users.noreply.github.com)
- *	@Last modified time: 2026-11-14T15:02:50-08:00 (1794697370)
+ *	@Last modified time: 2026-11-28T22:54:21-08:00 (1795935261)
  *	-----
  *	@Copyright: Copyright (c) 2013-2026 Catalyzed Motivation Inc. All rights reserved.
  *

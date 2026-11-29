@@ -2,13 +2,13 @@
 /**
  *
  *	@Project: @cldmv/gh-broker
- *	@Filename: /.githooks/install.mjs
+ *	@Filename: .githooks/install.mjs
  *	@Date: 2026-11-22T19:38:37+00:00 (1795376317)
  *	@Author: Nate Corcoran <CLDMV>
  *	@Email: <Shinrai@users.noreply.github.com>
  *	-----
  *	@Last modified by: Nate Corcoran <CLDMV> (Shinrai@users.noreply.github.com)
- *	@Last modified time: 2026-11-22T22:38:50-08:00 (1795415930)
+ *	@Last modified time: 2026-11-28T22:54:11-08:00 (1795935251)
  *	-----
  *	@Copyright: Copyright (c) 2013-2026 Catalyzed Motivation Inc. All rights reserved.
  *

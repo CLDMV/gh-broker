@@ -1,3 +1,18 @@
+/**
+ *
+ *	@Project: @cldmv/gh-broker
+ *	@Filename: tests/issue-labels.test.vitest.mts
+ *	@Date: 2026-10-17T01:03:53+00:00 (1792199033)
+ *	@Author: Nate Corcoran <CLDMV>
+ *	@Email: <Shinrai@users.noreply.github.com>
+ *	-----
+ *	@Last modified by: Nate Corcoran <CLDMV> (Shinrai@users.noreply.github.com)
+ *	@Last modified time: 2026-11-28T22:54:25-08:00 (1795935265)
+ *	-----
+ *	@Copyright: Copyright (c) 2013-2026 Catalyzed Motivation Inc. All rights reserved.
+ *
+ */
+
 import { describe, it, expect, vi, beforeEach } from "vitest";
 import { issueLabels, ISSUE_LABELS_SCHEMA } from "../src/verbs/issue_labels.ts";
 
