@@ -284,7 +284,7 @@ jobs:
             # ── Type check (runs inside the coverage-badge job) ────────────────────
             # gh-broker is a TypeScript project, so the type-check runs. `types:check`
             # is `tsc -p tsconfig.json --noEmit` — the same check `npm run build` runs
-            # before tsup bundles.
+            # before scripts/build.mjs emits dist/.
             type_check_command: ${{ github.event.inputs.type_check_command || 'npm run types:check' }}
             skip_type_check: ${{ github.event.inputs.skip_type_check == 'true' }}
 

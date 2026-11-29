@@ -88,8 +88,8 @@ import {
 import { configureMcp, smokeAgent } from "./agent-cli.ts";
 import { realDeps, nodeSourceDeps } from "./real-deps.ts";
 
-// The package root: this module is bundled into bin/gh-broker.mjs.
-const REPO = dirname(dirname(fileURLToPath(import.meta.url)));
+// The package root: this module is src/cli/*.ts, built to dist/cli/*.mjs, two folders below it either way.
+const REPO = fileURLToPath(new URL("../..", import.meta.url));
 const SVC_USER = "gh-broker";
 const SVC_GROUP = "gh-broker";
 const APP_DIR = "/opt/gh-broker";
@@ -296,8 +296,8 @@ async function runInstall(argv: string[]): Promise<void> {
 	else if (where === "checkout" && opts.noMcpConfig && !existsSync(CLI_PATH))
 		log(`  note: no global gh-broker command found. Get one with: ${NPM_INSTALL_COMMAND}`);
 
-	// --- the daemon bundle ---
-	// The package ships it prebuilt. A checkout builds it with the command itself
+	// --- the built daemon ---
+	// The package ships dist/ prebuilt. A checkout builds it with the command itself
 	// (npm run build), or deploy/install.sh builds both as the checkout's owner.
 	if (!existsSync(DIST_ENTRY)) die(`${DIST_ENTRY} is missing: run npm run build first, or use sudo ./deploy/install.sh from a checkout`);
 

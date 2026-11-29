@@ -156,7 +156,7 @@ The broker presents its **own** MCP contract to the agent — a proxied tool's s
 
 gh-broker is a system service, not a library. The installer handles the first install, and you can run it from npm or from a checkout.
 
-From npm ([`@cldmv/gh-broker`](https://www.npmjs.com/package/@cldmv/gh-broker)), with the prebuilt bundle, as a global install:
+From npm ([`@cldmv/gh-broker`](https://www.npmjs.com/package/@cldmv/gh-broker)), with `dist/` prebuilt, as a global install:
 
 ```sh
 sudo npm install -g --prefix /usr/local --ignore-scripts @cldmv/gh-broker
@@ -230,7 +230,7 @@ src/
   audit.ts          structured audit log (never tokens)
   denylist.ts       tools refused at config load, gated or not (file writes, repo deletion, repo configuration)
   bin/
-    gh-broker.ts    the `gh-broker` command (package bin, built to bin/gh-broker.mjs)
+    gh-broker.ts    the `gh-broker` command (package bin, built to bin/gh-broker.mjs, which imports the CLI from dist/)
   cli/
     cli.ts          `gh-broker otp` / `gh-broker agent` / `gh-broker upgrade` dispatch (otp-cli.ts, agent-cli.ts, reconnect.ts, upgrade.ts)
     install.ts      the installer (`gh-broker install`)
