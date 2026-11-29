@@ -1,13 +1,13 @@
 /**
  *
  *	@Project: @cldmv/gh-broker
- *	@Filename: /src/core/verbs/issue_labels.ts
+ *	@Filename: src/core/verbs/issue_labels.ts
  *	@Date: 2026-10-16T17:14:34-07:00 (1792196074)
  *	@Author: Nate Corcoran <CLDMV>
  *	@Email: <Shinrai@users.noreply.github.com>
  *	-----
  *	@Last modified by: Nate Corcoran <CLDMV> (Shinrai@users.noreply.github.com)
- *	@Last modified time: 2026-11-14T15:02:48-08:00 (1794697368)
+ *	@Last modified time: 2026-11-28T22:54:19-08:00 (1795935259)
  *	-----
  *	@Copyright: Copyright (c) 2013-2026 Catalyzed Motivation Inc. All rights reserved.
  *

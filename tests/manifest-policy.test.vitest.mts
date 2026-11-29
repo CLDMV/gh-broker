@@ -1,3 +1,18 @@
+/**
+ *
+ *	@Project: @cldmv/gh-broker
+ *	@Filename: tests/manifest-policy.test.vitest.mts
+ *	@Date: 2026-11-17T00:45:12+00:00 (1794876312)
+ *	@Author: Nate Corcoran <CLDMV>
+ *	@Email: <Shinrai@users.noreply.github.com>
+ *	-----
+ *	@Last modified by: Nate Corcoran <CLDMV> (Shinrai@users.noreply.github.com)
+ *	@Last modified time: 2026-11-28T22:54:25-08:00 (1795935265)
+ *	-----
+ *	@Copyright: Copyright (c) 2013-2026 Catalyzed Motivation Inc. All rights reserved.
+ *
+ */
+
 import { describe, it, expect } from "vitest";
 import { readFileSync } from "node:fs";
 import { MANIFEST, permissivePolicy, strictPolicy } from "../src/manifest.ts";
