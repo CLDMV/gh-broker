@@ -58,10 +58,14 @@ const nodeData = (
 	url: string,
 	nodes: unknown[],
 	next: string | null = null,
-	rl?: { remaining: number; limit: number }
+	rl?: { remaining: number; limit: number },
+	nameWithOwner = "o/r"
 ) => {
 	const p = page(nodes, next, rl);
-	return { rateLimit: p.rateLimit, node: { __typename: typename, url, userContentEdits: p.userContentEdits } };
+	return {
+		rateLimit: p.rateLimit,
+		node: { __typename: typename, url, repository: { nameWithOwner }, userContentEdits: p.userContentEdits }
+	};
 };
 
 describe("content_edit_history: kinds", () => {
@@ -106,7 +110,7 @@ describe("content_edit_history: kinds", () => {
 			owner: "o",
 			repo: "r",
 			number: 5,
-			first: 100,
+			first: 50,
 			after: null
 		});
 		expect(request).not.toHaveBeenCalled();
@@ -138,7 +142,7 @@ describe("content_edit_history: kinds", () => {
 			repo: "r",
 			comment_id: 9
 		});
-		expect(graphql).toHaveBeenCalledWith(expect.stringContaining("node(id: $id)"), { id: "IC_9", first: 100, after: null });
+		expect(graphql).toHaveBeenCalledWith(expect.stringContaining("node(id: $id)"), { id: "IC_9", first: 50, after: null });
 		expect(out.results[0]).toMatchObject({
 			kind: "issue_comment",
 			commentId: 9,
@@ -245,7 +249,7 @@ describe("content_edit_history: revisions", () => {
 		expect(out.results[0]!.edits.map((e) => e.id)).toEqual(["UCE_3", "UCE_2", "UCE_1"]);
 		expect(out.truncated).toBeUndefined();
 		expect(graphql).toHaveBeenCalledTimes(2);
-		expect(graphql.mock.calls[1]![1]).toEqual({ id: "I_1", first: 100, after: "CUR_1" });
+		expect(graphql.mock.calls[1]![1]).toEqual({ id: "I_1", first: 50, after: "CUR_1" });
 	});
 
 	it("keeps a deleted revision with deletedAt/deletedBy and a null diff", async () => {
@@ -371,8 +375,10 @@ describe("content_edit_history: budget and rate limit", () => {
 
 	it("maps a RATE_LIMITED GraphQL error to rate-limited with retryAfterSeconds", async () => {
 		const err = Object.assign(new Error("API rate limit"), {
+			// @octokit/graphql's GraphqlResponseError carries the headers on the error itself.
 			errors: [{ type: "RATE_LIMITED" }],
-			response: { headers: { "retry-after": "30" } }
+			headers: { "retry-after": "30" },
+			response: { data: null, errors: [{ type: "RATE_LIMITED" }] }
 		});
 		const { octokit } = octo(
 			vi.fn(),
@@ -406,6 +412,42 @@ describe("content_edit_history: budget and rate limit", () => {
 		expect((await contentEditHistory(o2, { owner: "o", repo: "r", kind: "issue", number: 5 })).truncatedReason).toBe("rate-limited");
 	});
 
+	it("a single item whose last page lands under the floor is not reported as truncated", async () => {
+		const graphql = vi.fn(async () => issueData([edit(1)], null, { remaining: 5, limit: 100 }));
+		const { octokit } = octo(vi.fn(), graphql);
+		const out = await contentEditHistory(octokit, { owner: "o", repo: "r", kind: "issue", number: 5 });
+		expect(out.truncated).toBeUndefined();
+		expect(out.results[0]!.truncated).toBeUndefined();
+	});
+
+	it("stops with max-output once the call's diff characters run out", async () => {
+		const graphql = vi.fn(async () => issueData([edit(3, { diff: "a".repeat(30) }), edit(2, { diff: "b".repeat(30) }), edit(1)], "CUR"));
+		const { octokit } = octo(vi.fn(), graphql);
+		const out = await contentEditHistory(octokit, { owner: "o", repo: "r", kind: "issue", number: 5, maxOutputChars: 40 });
+		expect(graphql).toHaveBeenCalledTimes(1);
+		expect(out).toMatchObject({ truncated: true, truncatedReason: "max-output" });
+		const edits = out.results[0]!.edits;
+		expect(edits).toHaveLength(2);
+		expect(edits[0]).toMatchObject({ diff: "a".repeat(30) });
+		expect(edits[1]).toMatchObject({ diff: "b".repeat(10), diffTruncated: true, diffLength: 30 });
+	});
+
+	it("max-output ends a batch before the next item", async () => {
+		const graphql = vi.fn(async () => issueData([edit(1, { diff: "x".repeat(50) })]));
+		const { octokit } = octo(vi.fn(), graphql);
+		const out = await contentEditHistory(octokit, {
+			owner: "o",
+			repo: "r",
+			maxOutputChars: 20,
+			items: [
+				{ kind: "issue", number: 1 },
+				{ kind: "issue", number: 2 }
+			]
+		});
+		expect(graphql).toHaveBeenCalledTimes(1);
+		expect(out).toMatchObject({ scanned: { items: 1, requested: 2 }, truncated: true, truncatedReason: "max-output" });
+	});
+
 	it("a mid-item error that isn't a bound still throws", async () => {
 		const graphql = vi
 			.fn()
@@ -413,6 +455,31 @@ describe("content_edit_history: budget and rate limit", () => {
 			.mockRejectedValueOnce(new Error("boom"));
 		const { octokit } = octo(vi.fn(), graphql);
 		await expect(contentEditHistory(octokit, { owner: "o", repo: "r", kind: "issue", number: 5 })).rejects.toThrow("boom");
+	});
+});
+
+describe("content_edit_history: node ids stay in the call's repository", () => {
+	it("refuses a node from another owner or repo", async () => {
+		const other = vi.fn(async () => nodeData("Issue", "u", [edit(1)], null, undefined, "evil/r"));
+		await expect(contentEditHistory(octo(vi.fn(), other).octokit, { owner: "o", kind: "issue", nodeId: "I_1" })).rejects.toThrow(
+			"content_edit_history: issue I_1 belongs to evil/r, not o"
+		);
+		const otherRepo = vi.fn(async () => nodeData("Issue", "u", [edit(1)], null, undefined, "o/x"));
+		await expect(
+			contentEditHistory(octo(vi.fn(), otherRepo).octokit, { owner: "o", repo: "r", kind: "issue", nodeId: "I_1" })
+		).rejects.toThrow("belongs to o/x, not o/r");
+		const none = vi.fn(async () => ({ rateLimit: null, node: { __typename: "Issue", url: "u", userContentEdits: null } }));
+		await expect(contentEditHistory(octo(vi.fn(), none).octokit, { owner: "o", kind: "issue", nodeId: "I_1" })).rejects.toThrow(
+			"belongs to an unknown repository"
+		);
+	});
+
+	it("matches the owner and repo case-insensitively, and needs no repo with a node id", async () => {
+		const g = vi.fn(async () => nodeData("Issue", "u", [edit(1)], null, undefined, "CLDMV/Gh-Broker"));
+		const out = await contentEditHistory(octo(vi.fn(), g).octokit, { owner: "cldmv", repo: "gh-broker", kind: "issue", nodeId: "I_1" });
+		expect(out.results[0]!.edits).toHaveLength(1);
+		const out2 = await contentEditHistory(octo(vi.fn(), g).octokit, { owner: "cldmv", kind: "issue", nodeId: "I_1" });
+		expect(out2.results[0]!.edits).toHaveLength(1);
 	});
 });
 
@@ -491,6 +558,33 @@ describe("content_edit_history: batch", () => {
 		expect(out.results[0]).toEqual({ kind: "issue_comment", commentId: 77, edits: [], error: "issue_comment 77 not found in o/r" });
 		expect(out.results[1]).toEqual({ kind: "pull", nodeId: "PR_9", edits: [], error: "pull PR_9 is a Issue, not kind pull" });
 		expect(out.results[2]).toMatchObject({ kind: "issue", number: 5, nodeId: "I_1", edits: [{ id: "UCE_1" }] });
+	});
+
+	it("keeps the revisions already read when a batch item disappears between pages", async () => {
+		const graphql = vi
+			.fn()
+			.mockResolvedValueOnce(issueData([edit(2)], "CUR"))
+			.mockResolvedValueOnce({ rateLimit: { remaining: 4000, limit: 5000 }, node: null })
+			.mockResolvedValueOnce(issueData([edit(1)]));
+		const { octokit } = octo(vi.fn(), graphql);
+		const out = await contentEditHistory(octokit, {
+			owner: "o",
+			repo: "r",
+			items: [
+				{ kind: "issue", number: 5 },
+				{ kind: "issue", number: 6 }
+			]
+		});
+		expect(out.results[0]).toEqual({
+			kind: "issue",
+			number: 5,
+			nodeId: "I_1",
+			url: "https://github.com/o/r/issues/5",
+			edits: [expect.objectContaining({ id: "UCE_2" })],
+			error: "issue #5 in o/r not found"
+		});
+		expect(out.results[1]).toMatchObject({ number: 6, edits: [{ id: "UCE_1" }] });
+		expect(out.truncated).toBeUndefined();
 	});
 
 	it("still fails the batch on an error that isn't about one item", async () => {

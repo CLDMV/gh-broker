@@ -43,7 +43,11 @@ export const HARD_MAX_EDITS_PER_ITEM = 5000;
 export const DEFAULT_MAX_API_CALLS = 100;
 export const HARD_MAX_API_CALLS = 500;
 
-const PAGE_SIZE = 100;
+export const DEFAULT_MAX_OUTPUT_CHARS = 2000000;
+export const HARD_MAX_OUTPUT_CHARS = 20000000;
+
+/** Every revision carries a whole body, so pages stay small enough not to time out on GitHub's side. */
+const PAGE_SIZE = 50;
 const RATE_LIMIT_FLOOR_RATIO = 0.02;
 const RATE_LIMIT_FLOOR_MIN = 20;
 
@@ -64,6 +68,8 @@ export interface ContentEditHistoryInput extends Partial<ContentEditItem> {
 	maxDiffChars?: number;
 	maxEditsPerItem?: number;
 	maxApiCalls?: number;
+	/** Total diff characters across the whole call. */
+	maxOutputChars?: number;
 }
 
 export interface ContentEdit {
@@ -81,7 +87,7 @@ export interface ContentEdit {
 	diffLength?: number;
 }
 
-export type ContentEditTruncatedReason = "max-api-calls" | "rate-limited" | "max-edits";
+export type ContentEditTruncatedReason = "max-api-calls" | "rate-limited" | "max-edits" | "max-output";
 
 interface Truncation {
 	truncated: true;
@@ -115,6 +121,8 @@ const TYPENAME: Record<ContentEditKind, string> = {
 	review_comment: "PullRequestReviewComment"
 };
 
+const REPO_FIELD = `repository { nameWithOwner }`;
+
 const EDITS_FIELDS = `
 	nodes { id createdAt editedAt updatedAt deletedAt deletedBy { login } editor { login } diff }
 	pageInfo { hasNextPage endCursor }`;
@@ -124,10 +132,10 @@ const NODE_QUERY = `
 		rateLimit { remaining limit }
 		node(id: $id) {
 			__typename
-			... on Issue { url userContentEdits(first: $first, after: $after) { ${EDITS_FIELDS} } }
-			... on PullRequest { url userContentEdits(first: $first, after: $after) { ${EDITS_FIELDS} } }
-			... on IssueComment { url userContentEdits(first: $first, after: $after) { ${EDITS_FIELDS} } }
-			... on PullRequestReviewComment { url userContentEdits(first: $first, after: $after) { ${EDITS_FIELDS} } }
+			... on Issue { url ${REPO_FIELD} userContentEdits(first: $first, after: $after) { ${EDITS_FIELDS} } }
+			... on PullRequest { url ${REPO_FIELD} userContentEdits(first: $first, after: $after) { ${EDITS_FIELDS} } }
+			... on IssueComment { url ${REPO_FIELD} userContentEdits(first: $first, after: $after) { ${EDITS_FIELDS} } }
+			... on PullRequestReviewComment { url ${REPO_FIELD} userContentEdits(first: $first, after: $after) { ${EDITS_FIELDS} } }
 		}
 	}`;
 
@@ -159,6 +167,7 @@ interface RawTarget {
 	__typename?: string;
 	url?: string;
 	userContentEdits?: RawEdits | null;
+	repository?: { nameWithOwner?: string } | null;
 }
 
 interface GraphqlData {
@@ -232,10 +241,12 @@ async function gql(octokit: Octokit, budget: CallBudget, query: string, vars: Re
 		const e = err as {
 			status?: number;
 			errors?: { type?: string; message?: string }[];
+			headers?: Record<string, string>;
 			response?: { headers?: Record<string, string> };
 			message?: string;
 		};
-		const retryAfter = e.response?.headers?.["retry-after"];
+		// GraphqlResponseError carries the headers on the error itself; an HTTP RequestError on its response.
+		const retryAfter = e.headers?.["retry-after"] ?? e.response?.headers?.["retry-after"];
 		if (
 			e.errors?.some((x) => x.type === "RATE_LIMITED") ||
 			e.status === 429 ||
@@ -284,7 +295,22 @@ async function commentNodeId(octokit: Octokit, budget: CallBudget, owner: string
 }
 
 interface RunState {
+	/** A bound that ends the whole call (budget, rate limit, output). */
 	stopped?: Truncation;
+	/** GitHub's rate limit fell under the floor; no further item is started. */
+	lowOnQuota?: boolean;
+	/** Diff characters still allowed in this call. */
+	outputLeft: number;
+}
+
+/** A per-item failure after some revisions were already read; carries what was read so a batch can keep it. */
+class ItemFailure extends Error {
+	constructor(
+		message: string,
+		readonly partial: { nodeId?: string; url?: string; edits: ContentEdit[] }
+	) {
+		super(message);
+	}
 }
 
 /** Reads one item's revisions, paging until they run out or a bound is hit. */
@@ -304,9 +330,14 @@ async function readItem(
 	let url = "";
 	let resolved = nodeId;
 	let after: string | null = null;
-	let cut: ContentEditTruncatedReason | undefined;
+	let cut: Truncation | undefined;
 	let pages = 0;
 	const label = item.number !== undefined ? `${item.kind} #${item.number} in ${owner}/${repo}` : `${item.kind} ${nodeId ?? item.commentId}`;
+	// After the first page, a per-item failure keeps the revisions already read.
+	const failItem = (message: string): never => {
+		if (pages <= 1) fail(message);
+		throw new ItemFailure(`content_edit_history: ${message}`, { nodeId: resolved, url: url || undefined, edits });
+	};
 	for (;;) {
 		const first = Math.min(PAGE_SIZE, opts.maxEdits - edits.length);
 		let target: RawTarget | null | undefined;
@@ -324,44 +355,72 @@ async function readItem(
 			// A bound hit between pages keeps what was already read; before the first page there is nothing to keep.
 			if (pages === 0) throw err;
 			if (err instanceof RateLimited) {
-				state.stopped = {
+				cut = {
 					truncated: true,
 					truncatedReason: "rate-limited",
 					...(err.retryAfterSeconds !== undefined ? { retryAfterSeconds: err.retryAfterSeconds } : {})
 				};
-				cut = "rate-limited";
+				state.stopped = cut;
 				break;
 			}
 			if (err instanceof CallBudgetExhausted) {
-				state.stopped = { truncated: true, truncatedReason: "max-api-calls" };
-				cut = "max-api-calls";
+				cut = { truncated: true, truncatedReason: "max-api-calls" };
+				state.stopped = cut;
 				break;
 			}
 			throw err;
 		}
 		pages++;
-		if (!target) fail(`${label} not found`);
+		if (!target) failItem(`${label} not found`);
+		const t = target as RawTarget;
 		if (resolved === undefined) {
-			resolved = target.id;
+			resolved = t.id;
 			if (!resolved) fail(`GitHub returned no node id for ${label}`);
-		} else if (target.__typename !== TYPENAME[item.kind]) {
-			fail(`${label} is a ${target.__typename ?? "node of unknown type"}, not kind ${item.kind}`);
+		} else {
+			if (t.__typename !== TYPENAME[item.kind]) failItem(`${label} is a ${t.__typename ?? "node of unknown type"}, not kind ${item.kind}`);
+			// A node id can name anything the read PAT can see; hold it to the owner (and repo) the call is for.
+			const nwo = t.repository?.nameWithOwner ?? "";
+			const [nOwner, nRepo] = nwo.split("/");
+			if (
+				!nOwner ||
+				nOwner.toLowerCase() !== owner.toLowerCase() ||
+				(repo !== undefined && (nRepo ?? "").toLowerCase() !== repo.toLowerCase())
+			)
+				failItem(`${label} belongs to ${nwo || "an unknown repository"}, not ${repo !== undefined ? `${owner}/${repo}` : owner}`);
 		}
-		url = target.url ?? url;
-		const conn = target.userContentEdits;
-		for (const raw of conn?.nodes ?? []) if (raw) edits.push(toEdit(raw, opts.maxDiffChars));
+		url = t.url ?? url;
+		const conn = t.userContentEdits;
+		let outOfOutput = false;
+		for (const raw of conn?.nodes ?? []) {
+			if (!raw) continue;
+			if (state.outputLeft <= 0) {
+				outOfOutput = true;
+				break;
+			}
+			const cap = Math.min(opts.maxDiffChars, state.outputLeft);
+			const e = toEdit(raw, cap);
+			state.outputLeft -= e.diff?.length ?? 0;
+			edits.push(e);
+			// Cut by the call's output budget rather than by maxDiffChars.
+			if (e.diffTruncated && cap < opts.maxDiffChars) outOfOutput = true;
+		}
 		after = conn?.pageInfo?.endCursor ?? null;
 		const more = conn?.pageInfo?.hasNextPage === true && after !== null;
 		const rl = data?.rateLimit;
-		const lowOnQuota = typeof rl?.remaining === "number" && rl.remaining <= rateFloor(rl.limit);
-		if (lowOnQuota) state.stopped = { truncated: true, truncatedReason: "rate-limited" };
-		if (!more) break;
-		if (edits.length >= opts.maxEdits) {
-			cut = "max-edits";
+		if (typeof rl?.remaining === "number" && rl.remaining <= rateFloor(rl.limit)) state.lowOnQuota = true;
+		if (outOfOutput || (state.outputLeft <= 0 && more)) {
+			cut = { truncated: true, truncatedReason: "max-output" };
+			state.stopped = cut;
 			break;
 		}
-		if (lowOnQuota) {
-			cut = "rate-limited";
+		if (!more) break;
+		if (edits.length >= opts.maxEdits) {
+			cut = { truncated: true, truncatedReason: "max-edits" };
+			break;
+		}
+		if (state.lowOnQuota) {
+			cut = { truncated: true, truncatedReason: "rate-limited" };
+			state.stopped = cut;
 			break;
 		}
 	}
@@ -372,15 +431,7 @@ async function readItem(
 		nodeId: resolved as string,
 		url,
 		edits,
-		...(cut
-			? {
-					truncated: true as const,
-					truncatedReason: cut,
-					...(cut === "rate-limited" && state.stopped?.retryAfterSeconds !== undefined
-						? { retryAfterSeconds: state.stopped.retryAfterSeconds }
-						: {})
-				}
-			: {})
+		...(cut ?? {})
 	};
 }
 
@@ -391,6 +442,7 @@ export async function contentEditHistory(octokit: Octokit, input: ContentEditHis
 	const maxDiffChars = boundedInt("maxDiffChars", input.maxDiffChars, DEFAULT_MAX_DIFF_CHARS, HARD_MAX_DIFF_CHARS);
 	const maxEdits = boundedInt("maxEditsPerItem", input.maxEditsPerItem, DEFAULT_MAX_EDITS_PER_ITEM, HARD_MAX_EDITS_PER_ITEM);
 	const maxApiCalls = boundedInt("maxApiCalls", input.maxApiCalls, DEFAULT_MAX_API_CALLS, HARD_MAX_API_CALLS);
+	const maxOutputChars = boundedInt("maxOutputChars", input.maxOutputChars, DEFAULT_MAX_OUTPUT_CHARS, HARD_MAX_OUTPUT_CHARS);
 
 	let items: ContentEditItem[];
 	const batch = input.items !== undefined;
@@ -407,10 +459,10 @@ export async function contentEditHistory(octokit: Octokit, input: ContentEditHis
 	}
 
 	const budget = new CallBudget(maxApiCalls);
-	const state: RunState = {};
+	const state: RunState = { outputLeft: maxOutputChars };
 	const results: ContentEditItemResult[] = [];
 	for (const item of items) {
-		if (state.stopped) break;
+		if (state.stopped || state.lowOnQuota) break;
 		try {
 			results.push(await readItem(octokit, budget, input.owner, input.repo, item, { maxDiffChars, maxEdits }, state));
 		} catch (err) {
@@ -429,24 +481,32 @@ export async function contentEditHistory(octokit: Octokit, input: ContentEditHis
 			// In a batch, an item that can't be read (deleted, wrong kind) is reported on its own so the
 			// rest of the scan still runs; a single item keeps throwing.
 			if (!batch || !(err instanceof Error) || !err.message.startsWith("content_edit_history: ")) throw err;
+			const partial = err instanceof ItemFailure ? err.partial : undefined;
+			const nodeIdOut = partial?.nodeId ?? item.nodeId;
 			results.push({
 				kind: item.kind,
 				...(item.number !== undefined ? { number: item.number } : {}),
 				...(item.commentId !== undefined ? { commentId: item.commentId } : {}),
-				...(item.nodeId !== undefined ? { nodeId: item.nodeId } : {}),
-				edits: [],
+				...(nodeIdOut !== undefined ? { nodeId: nodeIdOut } : {}),
+				...(partial?.url ? { url: partial.url } : {}),
+				edits: partial?.edits ?? [],
 				error: err.message.slice("content_edit_history: ".length)
 			});
 		}
 	}
 	const itemCut = results.find((r) => r.truncated);
+	// A low quota only counts as a cut when it left items unread or cut one; on the last page it changes nothing.
+	const quotaCut: Truncation | undefined =
+		state.lowOnQuota && results.length < items.length ? { truncated: true, truncatedReason: "rate-limited" } : undefined;
 	const trunc: Partial<Truncation> | undefined =
-		state.stopped ?? (itemCut ? { truncated: true, truncatedReason: itemCut.truncatedReason as ContentEditTruncatedReason } : undefined);
+		state.stopped ??
+		quotaCut ??
+		(itemCut ? { truncated: true, truncatedReason: itemCut.truncatedReason as ContentEditTruncatedReason } : undefined);
 	return { scanned: { items: results.length, requested: items.length }, results, ...(trunc ?? {}) };
 }
 
 export const CONTENT_EDIT_HISTORY_DESCRIPTION =
-	"Read the edit revisions GitHub keeps for an issue body, a PR body or a comment (GraphQL userContentEdits; REST doesn't expose them), for scanning which revisions still contain some text and for checking that deleted revisions are really gone. Name an item by kind (issue, pull, issue_comment, review_comment) plus number (issue/PR), commentId (REST comment id) or nodeId (GraphQL node id, any kind), or pass items (up to 25, same owner/repo) to read several in one call; in a batch an item that can't be read (not found, wrong kind) gets its own error and the others still run. Each revision has id, createdAt, editedAt, editor, deletedAt, deletedBy and diff (the whole body as of that revision, null once deleted; cut to maxDiffChars with diffTruncated and diffLength). Revisions come back newest first, as GitHub returns them, with the item's url. Returns truncated:true with a reason if the call budget, the per-item edit cap or GitHub's rate limit is hit. Runs on the read PAT.";
+	"Read the edit revisions GitHub keeps for an issue body, a PR body or a comment (GraphQL userContentEdits; REST doesn't expose them), for scanning which revisions still contain some text and for checking that deleted revisions are really gone. Name an item by kind (issue, pull, issue_comment, review_comment) plus number (issue/PR), commentId (REST comment id) or nodeId (GraphQL node id, any kind), or pass items (up to 25, same owner/repo) to read several in one call; in a batch an item that can't be read (not found, wrong kind) gets its own error and the others still run. Each revision has id, createdAt, editedAt, editor, deletedAt, deletedBy and diff (the whole body as of that revision, null once deleted; cut to maxDiffChars with diffTruncated and diffLength). Revisions come back newest first, as GitHub returns them, with the item's url. Returns truncated:true with a reason if the call budget, the per-item edit cap, the total output cap (maxOutputChars) or GitHub's rate limit is hit. A nodeId must belong to owner (and repo, when given). Runs on the read PAT.";
 
 const ITEM_SCHEMA = {
 	type: "object" as const,
@@ -489,6 +549,10 @@ export const CONTENT_EDIT_HISTORY_SCHEMA = {
 		maxEditsPerItem: {
 			type: "number",
 			description: `revisions read per item (default ${DEFAULT_MAX_EDITS_PER_ITEM}, hard cap ${HARD_MAX_EDITS_PER_ITEM})`
+		},
+		maxOutputChars: {
+			type: "number",
+			description: `total diff characters for the whole call (default ${DEFAULT_MAX_OUTPUT_CHARS}, hard cap ${HARD_MAX_OUTPUT_CHARS}); past it the call stops with truncatedReason max-output`
 		},
 		maxApiCalls: {
 			type: "number",
