@@ -19,17 +19,17 @@ It runs as a dedicated `gh-broker` system user, holds a read-scoped and a write-
 
 ## ✨ What's New
 
-### Latest: v0.18.0 (November 2026)
+### Latest: v0.19.0 (November 2026)
 
-- **A CommonJS entry, and a build that doesn't bundle.** `require("@cldmv/gh-broker")` now works on Node `^20.19.0` or `>=22.13.0`. `dist/` is one file per module instead of tsup bundles, so dependencies are installed rather than inlined, and `gh-broker upgrade` copies `dist/`, `package.json` and the runtime `node_modules` into `/opt/gh-broker`.
-- [View full v0.18.0 Changelog](https://github.com/CLDMV/gh-broker/blob/master/docs/changelog/v0/v0.18.0.md)
+- **`content_edit_history`.** A new read verb returns the edit revisions GitHub keeps for an issue body, a PR body or a comment, which REST doesn't expose. It takes one item or a batch of up to 25, and caps each diff and the call's total output. It's meant for scanning old text out of revisions before a repository goes public, and for checking that deleted revisions are gone.
+- [View full v0.19.0 Changelog](https://github.com/CLDMV/gh-broker/blob/master/docs/changelog/v0/v0.19.0.md)
 
 ### Recent Releases
 
+- **v0.18.0** (November 2026) — a CommonJS entry, and `dist/` built one file per module instead of bundled, with `gh-broker upgrade` deploying the runtime `node_modules` ([Changelog](https://github.com/CLDMV/gh-broker/blob/master/docs/changelog/v0/v0.18.0.md))
 - **v0.17.2** (November 2026) — a session on its own `CLAUDE_CONFIG_DIR` only gets that folder's broker key, and is skipped with the `agent sync --claude-config` fix when it has none ([Changelog](https://github.com/CLDMV/gh-broker/blob/master/docs/changelog/v0/v0.17.2.md))
 - **v0.17.1** (November 2026) — panes already on the connect bridge print `on the connect bridge (nothing to do)` instead of `skipped` ([Changelog](https://github.com/CLDMV/gh-broker/blob/master/docs/changelog/v0/v0.17.1.md))
 - **v0.17.0** (November 2026) — `agent reconnect` leaves sessions on the connect bridge alone, names each pane's tmux session and folder, and takes `--session` ([Changelog](https://github.com/CLDMV/gh-broker/blob/master/docs/changelog/v0/v0.17.0.md))
-- **v0.16.2** (November 2026) — `agent add` refuses a missing bridge binary before saving `--claude-config` folders ([Changelog](https://github.com/CLDMV/gh-broker/blob/master/docs/changelog/v0/v0.16.2.md))
 
 📚 For the complete version history, see the [docs/changelog/](https://github.com/CLDMV/gh-broker/tree/master/docs/changelog/) folder.
 
