@@ -2,7 +2,7 @@
  *
  *	@Project: @cldmv/gh-broker
  *	@Filename: src/core/verbs/content_edit_history.ts
- *	@Date: 2026-11-29T00:00:00-08:00 (1795939200)
+ *	@Date: 2026-11-29T23:17:02-08:00 (1796023022)
  *	@Author: Nate Corcoran <CLDMV>
  *	@Email: <Shinrai@users.noreply.github.com>
  *	-----
@@ -93,12 +93,14 @@ export interface ContentEditItemResult extends Partial<Truncation> {
 	kind: ContentEditKind;
 	number?: number;
 	commentId?: number;
-	/** The GraphQL node id of the item. */
-	nodeId: string;
+	/** The GraphQL node id of the item (absent when a batch item failed before it was resolved). */
+	nodeId?: string;
 	/** The item's URL, with the comment anchor for comments. */
-	url: string;
+	url?: string;
 	/** Newest first, as GitHub returns them. */
 	edits: ContentEdit[];
+	/** Batch form only: why this item couldn't be read (not found, wrong kind). The other items still run. */
+	error?: string;
 }
 
 export interface ContentEditHistoryResult extends Partial<Truncation> {
@@ -424,7 +426,17 @@ export async function contentEditHistory(octokit: Octokit, input: ContentEditHis
 				state.stopped = { truncated: true, truncatedReason: "max-api-calls" };
 				break;
 			}
-			throw err;
+			// In a batch, an item that can't be read (deleted, wrong kind) is reported on its own so the
+			// rest of the scan still runs; a single item keeps throwing.
+			if (!batch || !(err instanceof Error) || !err.message.startsWith("content_edit_history: ")) throw err;
+			results.push({
+				kind: item.kind,
+				...(item.number !== undefined ? { number: item.number } : {}),
+				...(item.commentId !== undefined ? { commentId: item.commentId } : {}),
+				...(item.nodeId !== undefined ? { nodeId: item.nodeId } : {}),
+				edits: [],
+				error: err.message.slice("content_edit_history: ".length)
+			});
 		}
 	}
 	const itemCut = results.find((r) => r.truncated);
@@ -434,7 +446,7 @@ export async function contentEditHistory(octokit: Octokit, input: ContentEditHis
 }
 
 export const CONTENT_EDIT_HISTORY_DESCRIPTION =
-	"Read the edit revisions GitHub keeps for an issue body, a PR body or a comment (GraphQL userContentEdits; REST doesn't expose them), for scanning which revisions still contain some text and for checking that deleted revisions are really gone. Name an item by kind (issue, pull, issue_comment, review_comment) plus number (issue/PR), commentId (REST comment id) or nodeId (GraphQL node id, any kind), or pass items (up to 25, same owner/repo) to read several in one call. Each revision has id, createdAt, editedAt, editor, deletedAt, deletedBy and diff (the whole body as of that revision, null once deleted; cut to maxDiffChars with diffTruncated and diffLength). Revisions come back newest first, as GitHub returns them, with the item's url. Returns truncated:true with a reason if the call budget, the per-item edit cap or GitHub's rate limit is hit. Runs on the read PAT.";
+	"Read the edit revisions GitHub keeps for an issue body, a PR body or a comment (GraphQL userContentEdits; REST doesn't expose them), for scanning which revisions still contain some text and for checking that deleted revisions are really gone. Name an item by kind (issue, pull, issue_comment, review_comment) plus number (issue/PR), commentId (REST comment id) or nodeId (GraphQL node id, any kind), or pass items (up to 25, same owner/repo) to read several in one call; in a batch an item that can't be read (not found, wrong kind) gets its own error and the others still run. Each revision has id, createdAt, editedAt, editor, deletedAt, deletedBy and diff (the whole body as of that revision, null once deleted; cut to maxDiffChars with diffTruncated and diffLength). Revisions come back newest first, as GitHub returns them, with the item's url. Returns truncated:true with a reason if the call budget, the per-item edit cap or GitHub's rate limit is hit. Runs on the read PAT.";
 
 const ITEM_SCHEMA = {
 	type: "object" as const,

@@ -467,6 +467,39 @@ describe("content_edit_history: batch", () => {
 		const out = await contentEditHistory(octokit, { owner: "o", items: [{ kind: "issue", nodeId: "I_1" }] });
 		expect(out.results).toHaveLength(1);
 	});
+
+	it("reports an unreadable item on its own and keeps reading the rest", async () => {
+		const request = vi.fn(async () => {
+			throw Object.assign(new Error("Not Found"), { status: 404 });
+		});
+		const graphql = vi.fn(async (_q: string, vars: { id?: string; number?: number }) => {
+			if (vars.id === "PR_9") return nodeData("Issue", "u", []);
+			return issueData([edit(1)]);
+		});
+		const { octokit } = octo(request, graphql);
+		const out = await contentEditHistory(octokit, {
+			owner: "o",
+			repo: "r",
+			items: [
+				{ kind: "issue_comment", commentId: 77 },
+				{ kind: "pull", nodeId: "PR_9" },
+				{ kind: "issue", number: 5 }
+			]
+		});
+		expect(out.scanned).toEqual({ items: 3, requested: 3 });
+		expect(out.truncated).toBeUndefined();
+		expect(out.results[0]).toEqual({ kind: "issue_comment", commentId: 77, edits: [], error: "issue_comment 77 not found in o/r" });
+		expect(out.results[1]).toEqual({ kind: "pull", nodeId: "PR_9", edits: [], error: "pull PR_9 is a Issue, not kind pull" });
+		expect(out.results[2]).toMatchObject({ kind: "issue", number: 5, nodeId: "I_1", edits: [{ id: "UCE_1" }] });
+	});
+
+	it("still fails the batch on an error that isn't about one item", async () => {
+		const graphql = vi.fn(async () => {
+			throw new Error("boom");
+		});
+		const { octokit } = octo(vi.fn(), graphql);
+		await expect(contentEditHistory(octokit, { owner: "o", repo: "r", items: [{ kind: "issue", number: 1 }] })).rejects.toThrow("boom");
+	});
 });
 
 describe("content_edit_history: input validation", () => {
