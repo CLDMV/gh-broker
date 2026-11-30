@@ -7,7 +7,7 @@
  *	@Email: <Shinrai@users.noreply.github.com>
  *	-----
  *	@Last modified by: Nate Corcoran <CLDMV> (Shinrai@users.noreply.github.com)
- *	@Last modified time: 2026-11-28T22:54:19-08:00 (1795935259)
+ *	@Last modified time: 2026-11-29T23:17:02-08:00 (1796023022)
  *	-----
  *	@Copyright: Copyright (c) 2013-2026 Catalyzed Motivation Inc. All rights reserved.
  *
@@ -59,6 +59,7 @@ import {
 	type FailedJobLogsFetcher
 } from "../verbs/report_ci_status.ts";
 import { npmScaffold } from "../verbs/npm_scaffold.ts";
+import { contentEditHistory, type ContentEditHistoryInput } from "../verbs/content_edit_history.ts";
 import { minimizeComment, type MinimizeCommentInput } from "../verbs/minimize_comment.ts";
 import { deleteBranch, type DeleteBranchInput } from "../verbs/delete_branch.ts";
 import { dismissAlert, type DismissAlertInput } from "../verbs/dismiss_alert.ts";
@@ -307,6 +308,10 @@ export async function dispatchCustom(
 			const octokit = client(deps, token);
 			const reportArgs = args as unknown as ReportCiStatusInput;
 			const out = await reportCiStatus(octokit, reportArgs, makeJobLogsFetcher(deps.upstream, owner, reportArgs.repo, token, deps.signal));
+			return { content: [{ type: "text", text: JSON.stringify(out) }] };
+		}
+		case "content_edit_history": {
+			const out = await contentEditHistory(client(deps, token), args as unknown as ContentEditHistoryInput);
 			return { content: [{ type: "text", text: JSON.stringify(out) }] };
 		}
 		case "npm_scaffold": {

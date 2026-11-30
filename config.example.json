@@ -356,6 +356,11 @@
 			"custom": true
 		},
 		{
+			"name": "content_edit_history",
+			"mode": "read",
+			"custom": true
+		},
+		{
 			"name": "ghcr_push",
 			"mode": "write",
 			"custom": true
