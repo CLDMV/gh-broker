@@ -1,13 +1,13 @@
 /**
  *
  *	@Project: @cldmv/gh-broker
- *	@Filename: /src/cli/otp.ts
+ *	@Filename: src/cli/otp.ts
  *	@Date: 2026-11-01T20:43:03-08:00 (1793594583)
  *	@Author: Nate Corcoran <CLDMV>
  *	@Email: <Shinrai@users.noreply.github.com>
  *	-----
  *	@Last modified by: Nate Corcoran <CLDMV> (Shinrai@users.noreply.github.com)
- *	@Last modified time: 2026-11-16T17:59:18-08:00 (1794880758)
+ *	@Last modified time: 2026-11-28T22:54:18-08:00 (1795935258)
  *	-----
  *	@Copyright: Copyright (c) 2013-2026 Catalyzed Motivation Inc. All rights reserved.
  *
@@ -29,8 +29,8 @@ import { emptyState, validState, type OtpState, type StateReading } from "../otp
 import { OTP_DEFAULTS } from "../otp/policy.ts";
 import { base32Encode } from "../otp/totp.ts";
 import { newSeed, otpauthUri as libOtpauthUri } from "@cldmv/lib-otp";
-// The QR renderer is on its own subpath so the daemon, which bundles the main entry, never
-// pulls in qrcode (CommonJS, require("fs")) — see #208. Only this CLI imports it.
+// The QR renderer is on its own subpath so the daemon, which imports the main entry, never
+// loads qrcode (CommonJS) — see #208. Only this CLI imports it.
 import { renderQr as libRenderQr, type RenderQrOpts } from "@cldmv/lib-otp/qr";
 import {
 	readFileSync,

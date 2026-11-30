@@ -1,13 +1,13 @@
 /**
  *
  *	@Project: @cldmv/gh-broker
- *	@Filename: /src/cli/system.ts
+ *	@Filename: src/cli/system.ts
  *	@Date: 2026-09-06T10:05:35-07:00 (1788714335)
  *	@Author: Nate Corcoran <CLDMV>
  *	@Email: <Shinrai@users.noreply.github.com>
  *	-----
  *	@Last modified by: Nate Corcoran <CLDMV> (Shinrai@users.noreply.github.com)
- *	@Last modified time: 2026-11-23T05:12:15-08:00 (1795439535)
+ *	@Last modified time: 2026-11-28T22:54:18-08:00 (1795935258)
  *	-----
  *	@Copyright: Copyright (c) 2013-2026 Catalyzed Motivation Inc. All rights reserved.
  *
@@ -34,6 +34,7 @@ import {
 } from "node:fs";
 import { join, dirname } from "node:path";
 import { NODE_PATH } from "./agents.ts";
+import { copyRuntimeDeps, runtimeDepDirs } from "./runtime-deps.ts";
 
 /** The directory the broker's node (NODE_PATH) lives in: root:root 0755, never service-user-owned. */
 export const NODE_LINK_DIR = dirname(NODE_PATH);
@@ -499,22 +500,32 @@ export function serviceActive(): string {
 	return run("systemctl", ["is-active", "gh-broker.service"], { allowFail: true }).stdout.trim();
 }
 
-/** Sync the built dist/ into the app dir and chown it to the service user. */
+/**
+ * Sync the built dist/ into the app dir, with the package.json and the runtime dependencies it
+ * imports next to it, and chown it to the service user. dist/ is one file per module and resolves
+ * its dependencies from node_modules, so /opt/gh-broker carries node_modules/ with exactly the
+ * runtime packages of the install `srcDir` belongs to (see runtime-deps.ts), and package.json,
+ * which the daemon reads its version from. `srcDir` is that package's dist/.
+ */
 export function deployDist(srcDir: string, destDir: string, svcUser: string, svcGroup: string): void {
 	const gid = requireGid(svcGroup);
 	const uid = requireUid(svcUser);
+	const pkgRoot = dirname(srcDir);
+	// Resolved before anything in destDir changes, so a missing dependency stops the deploy
+	// with the running service's tree untouched.
+	const deps = runtimeDepDirs(pkgRoot);
 	mkdirp(destDir, 0o755, uid, gid);
 	const dist = join(destDir, "dist");
 	if (has("rsync")) {
-		run("rsync", ["-a", "--delete", "--exclude", "core/", `${srcDir}/`, `${dist}/`]);
+		run("rsync", ["-a", "--delete", `${srcDir}/`, `${dist}/`]);
 	} else {
 		rmSync(dist, { recursive: true, force: true });
 		cpSync(srcDir, dist, { recursive: true });
-		// The library bundle's imports are external (resolved from the consumer's
-		// node_modules), so it cannot run from the no-node_modules /opt tree — the
-		// deployed daemon is dist/index.mjs only; the library ships from npm.
-		rmSync(join(dist, "core"), { recursive: true, force: true });
 	}
+	const modules = join(destDir, "node_modules");
+	rmSync(modules, { recursive: true, force: true });
+	copyRuntimeDeps(pkgRoot, destDir, deps);
+	copyFileSync(join(pkgRoot, "package.json"), join(destDir, "package.json"));
 	run("chown", ["-R", `${uid}:${gid}`, destDir]);
 }
 

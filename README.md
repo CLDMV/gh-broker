@@ -19,17 +19,17 @@ It runs as a dedicated `gh-broker` system user, holds a read-scoped and a write-
 
 ## ✨ What's New
 
-### Latest: v0.17.2 (November 2026)
+### Latest: v0.18.0 (November 2026)
 
-- **Reconnect doesn't type a command a session can't run.** A session started with its own `CLAUDE_CONFIG_DIR` only gets that folder's broker key. If the folder has none, the session is skipped, and the line names the `agent sync --claude-config` command that fixes it. Before, it got the home file's key and failed with `MCP server "github" not found` on every upgrade.
-- [View full v0.17.2 Changelog](https://github.com/CLDMV/gh-broker/blob/master/docs/changelog/v0/v0.17.2.md)
+- **A CommonJS entry, and a build that doesn't bundle.** `require("@cldmv/gh-broker")` now works on Node `^20.19.0` or `>=22.13.0`. `dist/` is one file per module instead of tsup bundles, so dependencies are installed rather than inlined, and `gh-broker upgrade` copies `dist/`, `package.json` and the runtime `node_modules` into `/opt/gh-broker`.
+- [View full v0.18.0 Changelog](https://github.com/CLDMV/gh-broker/blob/master/docs/changelog/v0/v0.18.0.md)
 
 ### Recent Releases
 
+- **v0.17.2** (November 2026) — a session on its own `CLAUDE_CONFIG_DIR` only gets that folder's broker key, and is skipped with the `agent sync --claude-config` fix when it has none ([Changelog](https://github.com/CLDMV/gh-broker/blob/master/docs/changelog/v0/v0.17.2.md))
 - **v0.17.1** (November 2026) — panes already on the connect bridge print `on the connect bridge (nothing to do)` instead of `skipped` ([Changelog](https://github.com/CLDMV/gh-broker/blob/master/docs/changelog/v0/v0.17.1.md))
 - **v0.17.0** (November 2026) — `agent reconnect` leaves sessions on the connect bridge alone, names each pane's tmux session and folder, and takes `--session` ([Changelog](https://github.com/CLDMV/gh-broker/blob/master/docs/changelog/v0/v0.17.0.md))
 - **v0.16.2** (November 2026) — `agent add` refuses a missing bridge binary before saving `--claude-config` folders ([Changelog](https://github.com/CLDMV/gh-broker/blob/master/docs/changelog/v0/v0.16.2.md))
-- **v0.16.1** (November 2026) — the node download extracts `bin/node` from the archive's real top folder, so `install` works on a box with no root-owned node ([Changelog](https://github.com/CLDMV/gh-broker/blob/master/docs/changelog/v0/v0.16.1.md))
 
 📚 For the complete version history, see the [docs/changelog/](https://github.com/CLDMV/gh-broker/tree/master/docs/changelog/) folder.
 
@@ -156,7 +156,7 @@ The broker presents its **own** MCP contract to the agent — a proxied tool's s
 
 gh-broker is a system service, not a library. The installer handles the first install, and you can run it from npm or from a checkout.
 
-From npm ([`@cldmv/gh-broker`](https://www.npmjs.com/package/@cldmv/gh-broker)), with the prebuilt bundle, as a global install:
+From npm ([`@cldmv/gh-broker`](https://www.npmjs.com/package/@cldmv/gh-broker)), with `dist/` prebuilt, as a global install:
 
 ```sh
 sudo npm install -g --prefix /usr/local --ignore-scripts @cldmv/gh-broker
@@ -230,7 +230,7 @@ src/
   audit.ts          structured audit log (never tokens)
   denylist.ts       tools refused at config load, gated or not (file writes, repo deletion, repo configuration)
   bin/
-    gh-broker.ts    the `gh-broker` command (package bin, built to bin/gh-broker.mjs)
+    gh-broker.ts    the `gh-broker` command (package bin, built to bin/gh-broker.mjs, which imports the CLI from dist/)
   cli/
     cli.ts          `gh-broker otp` / `gh-broker agent` / `gh-broker upgrade` dispatch (otp-cli.ts, agent-cli.ts, reconnect.ts, upgrade.ts)
     install.ts      the installer (`gh-broker install`)

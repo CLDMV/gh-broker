@@ -1,3 +1,18 @@
+/**
+ *
+ *	@Project: @cldmv/gh-broker
+ *	@Filename: tests/verb-helpers.test.vitest.mts
+ *	@Date: 2026-10-05T04:05:19+00:00 (1791173119)
+ *	@Author: Nate Corcoran <CLDMV>
+ *	@Email: <Shinrai@users.noreply.github.com>
+ *	-----
+ *	@Last modified by: Nate Corcoran <CLDMV> (Shinrai@users.noreply.github.com)
+ *	@Last modified time: 2026-11-28T22:54:27-08:00 (1795935267)
+ *	-----
+ *	@Copyright: Copyright (c) 2013-2026 Catalyzed Motivation Inc. All rights reserved.
+ *
+ */
+
 import { describe, it, expect, vi } from "vitest";
 import { reportSecurityAlerts } from "../src/verbs/report_security_alerts.ts";
 import { reportReleasePrs } from "../src/verbs/report_release_prs.ts";

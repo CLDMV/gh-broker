@@ -59,7 +59,7 @@ The copy is the single indirection for the service and for every agent's bridge 
 
 ## Tooling: Node, with one optional shell bootstrap
 
-All install/deploy _logic_ is TypeScript in `src/cli/` (`install.ts` plus its modules), bundled with the `gh-broker` command into `bin/gh-broker.mjs`: config layering and validation (validation reuses the daemon's own loader via `node dist/index.mjs --check`), the interactive prompts, the privileged system operations (shelled out to `useradd` / `systemctl` / `rsync`), and the smoke test (a real MCP client over the socket). One language with the daemon, testable with the repo's vitest suite.
+All install/deploy _logic_ is TypeScript in `src/cli/` (`install.ts` plus its modules), built one file per module to `dist/cli/` and run by the `gh-broker` command (`bin/gh-broker.mjs`): config layering and validation (validation reuses the daemon's own loader via `node dist/index.mjs --check`), the interactive prompts, the privileged system operations (shelled out to `useradd` / `systemctl` / `rsync`), and the smoke test (a real MCP client over the socket). One language with the daemon, testable with the repo's vitest suite.
 
 The only things that can't be Node are bootstrapping node itself and building a checkout. So the entrypoint is **`sudo gh-broker install`** from the global npm install, with node ≥22 as the one prerequisite — which runs on any platform node runs on. From a checkout on Linux, `deploy/install.sh` sets up nvm + node + the symlink if node is absent, builds `dist/` and `bin/` as the checkout's own owner via `sudo -u '#<uid>'` (removing any root-owned output a `sudo npm run build` left), then `exec`s `bin/gh-broker.mjs install`. It is a bootstrap, not the real installer.
 
@@ -73,7 +73,7 @@ The only things that can't be Node are bootstrapping node itself and building a 
 4. **regenerate the config** by layering the example, the deployed config, `--config` and the flags (a first install with no owner asks for one),
 5. **choose the secret backend and store the PATs** — keep existing, migrate a legacy `systemd-creds` token, or take it from `--secrets-file` / env / a prompt (see the Secrets section),
 6. validate the config with the real loader (`node dist/index.mjs --check`),
-7. deploy (unit → `/etc/systemd/system/gh-broker.service` running the broker's own node copy, `dist/` and a version marker in `/opt/gh-broker`, config, secrets), generating the OTP seed on the way if none is stored,
+7. deploy (unit → `/etc/systemd/system/gh-broker.service` running the broker's own node copy, `dist/`, `package.json`, the runtime dependencies in `node_modules/` and a version marker in `/opt/gh-broker`, config, secrets), generating the OTP seed on the way if none is stored,
 8. write each agent's MCP config, then **smoke test** each agent's own socket — MCP `initialize` + one real read → ✅/❌.
 
 The same flow runs **fully unattended** via flags — `--agent-user`, `--secrets-provider`, `--secrets-file` / `GH_BROKER_SECRET_<NAME>`, `--create-agent-user`, `--non-interactive`, and the config flags (`--owner`, `--config`, ...); prompts are the default when flags are omitted. See [`../deploy/README.md`](../deploy/README.md) and `--help`.

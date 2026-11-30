@@ -1,3 +1,18 @@
+/**
+ *
+ *	@Project: @cldmv/gh-broker
+ *	@Filename: tests/dependents.test.vitest.mts
+ *	@Date: 2026-11-02T03:08:58+00:00 (1793588938)
+ *	@Author: Nate Corcoran <CLDMV>
+ *	@Email: <Shinrai@users.noreply.github.com>
+ *	-----
+ *	@Last modified by: Nate Corcoran <CLDMV> (Shinrai@users.noreply.github.com)
+ *	@Last modified time: 2026-11-28T22:54:24-08:00 (1795935264)
+ *	-----
+ *	@Copyright: Copyright (c) 2013-2026 Catalyzed Motivation Inc. All rights reserved.
+ *
+ */
+
 import { describe, it, expect, vi } from "vitest";
 import { reportDependents, isBehind, REPORT_DEPENDENTS_SCHEMA } from "../src/verbs/report_dependents.ts";
 import { latestVersion } from "../src/verbs/npm-registry.ts";

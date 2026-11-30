@@ -1,13 +1,13 @@
 /**
  *
  *	@Project: @cldmv/gh-broker
- *	@Filename: /src/cli/real-deps.ts
+ *	@Filename: src/cli/real-deps.ts
  *	@Date: 2026-11-01T20:43:03-08:00 (1793594583)
  *	@Author: Nate Corcoran <CLDMV>
  *	@Email: <Shinrai@users.noreply.github.com>
  *	-----
  *	@Last modified by: Nate Corcoran <CLDMV> (Shinrai@users.noreply.github.com)
- *	@Last modified time: 2026-11-23T05:12:15-08:00 (1795439535)
+ *	@Last modified time: 2026-11-28T22:54:18-08:00 (1795935258)
  *	-----
  *	@Copyright: Copyright (c) 2013-2026 Catalyzed Motivation Inc. All rights reserved.
  *
@@ -51,8 +51,8 @@ import {
 } from "./system.ts";
 
 const SVC = "gh-broker";
-// The package root: this module is bundled into bin/gh-broker.mjs.
-const PKG_ROOT = dirname(dirname(fileURLToPath(import.meta.url)));
+// The package root: this module is src/cli/*.ts, built to dist/cli/*.mjs, two folders below it either way.
+const PKG_ROOT = fileURLToPath(new URL("../..", import.meta.url));
 const configDir = (): string => process.env.GH_BROKER_CONFIG_DIR || "/etc/gh-broker";
 const configPath = (): string => process.env.GH_BROKER_CONFIG || join(configDir(), "config.json");
 const readText = (p: string): string | undefined => {
