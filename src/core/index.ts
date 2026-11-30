@@ -7,7 +7,7 @@
  *	@Email: <Shinrai@users.noreply.github.com>
  *	-----
  *	@Last modified by: Nate Corcoran <CLDMV> (Shinrai@users.noreply.github.com)
- *	@Last modified time: 2026-11-28T22:54:19-08:00 (1795935259)
+ *	@Last modified time: 2026-11-29T23:17:02-08:00 (1796023022)
  *	-----
  *	@Copyright: Copyright (c) 2013-2026 Catalyzed Motivation Inc. All rights reserved.
  *
@@ -38,6 +38,7 @@ export * from "./router-core.ts";
 export * from "./invoke.ts";
 
 // The pure verbs, mirroring the verbs/ layout.
+export * from "./verbs/content_edit_history.ts";
 export * from "./verbs/delete_branch.ts";
 export * from "./verbs/dismiss_alert.ts";
 export * from "./verbs/issue_labels.ts";

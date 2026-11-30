@@ -2,11 +2,11 @@
 
 Every tool the broker advertises falls into one of three categories, set per entry in `config.tools` (`src/types.ts` `ToolRule`) and dispatched accordingly in `router.ts`:
 
-| Category      | Config flag       | What happens                                                                                                                                                                                                                      | Example                                                                                                                                                                                                                                                                                                                                                        |
-| ------------- | ----------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| **Proxied**   | (neither flag)    | Forwarded to the hosted GitHub MCP untouched — the advertised schema and response are exactly what the hosted MCP defines (the one addition: `issue_write`'s description carries a warning that `labels` replaces the whole set). | `list_issues`, `pull_request_read` (base behavior)                                                                                                                                                                                                                                                                                                             |
-| **Custom**    | `"custom": true`  | Handled entirely locally — no call to the hosted MCP at all. The broker builds its own `Octokit` from the resolved PAT and does the work itself (raw REST/GraphQL, or composing several reads).                                   | `report_unlabeled`, `report_security_alerts`, `report_alert_status`, `report_release_prs`, `report_dependents`, `report_release_changes`, `report_ci_status`, `issue_labels`, `npm_scaffold`, `resolve_review_thread`, `reply_review_thread`, `minimize_comment`, `delete_branch`, `dismiss_alert`, `ghcr_push`, `ghcr_push_status`, `ghcr_tags`, `otp_status` |
-| **Augmented** | `"augment": true` | Forwarded to the hosted MCP like a plain proxy, then the broker post-processes the result before returning it.                                                                                                                    | `pull_request_read`'s and `list_pull_requests`'s `ciVerbosity` extension                                                                                                                                                                                                                                                                                       |
+| Category      | Config flag       | What happens                                                                                                                                                                                                                      | Example                                                                                                                                                                                                                                                                                                                                                                                |
+| ------------- | ----------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **Proxied**   | (neither flag)    | Forwarded to the hosted GitHub MCP untouched — the advertised schema and response are exactly what the hosted MCP defines (the one addition: `issue_write`'s description carries a warning that `labels` replaces the whole set). | `list_issues`, `pull_request_read` (base behavior)                                                                                                                                                                                                                                                                                                                                     |
+| **Custom**    | `"custom": true`  | Handled entirely locally — no call to the hosted MCP at all. The broker builds its own `Octokit` from the resolved PAT and does the work itself (raw REST/GraphQL, or composing several reads).                                   | `report_unlabeled`, `report_security_alerts`, `report_alert_status`, `report_release_prs`, `report_dependents`, `report_release_changes`, `report_ci_status`, `content_edit_history`, `issue_labels`, `npm_scaffold`, `resolve_review_thread`, `reply_review_thread`, `minimize_comment`, `delete_branch`, `dismiss_alert`, `ghcr_push`, `ghcr_push_status`, `ghcr_tags`, `otp_status` |
+| **Augmented** | `"augment": true` | Forwarded to the hosted MCP like a plain proxy, then the broker post-processes the result before returning it.                                                                                                                    | `pull_request_read`'s and `list_pull_requests`'s `ciVerbosity` extension                                                                                                                                                                                                                                                                                                               |
 
 The broker is not obligated to make a proxied tool's advertised schema or response match the hosted MCP's exactly — see the `augment` category above. It presents its own MCP contract to the agent; a tool can extend what the hosted MCP offers.
 
@@ -731,6 +731,53 @@ Note the first entry (a `cancelled` matrix leg) has no `logTail` even at tier 3 
 Tier 3 does not call GitHub's job-logs REST endpoint directly. It calls the hosted MCP's own `get_job_logs` tool (already allowlisted, plain proxied) with `failed_only: true` and the failing run's `run_id` — which returns every failing job's log **in that run** in a single call, already tailed to `logLines`. One call per failing **run**, not per failing job. This is dispatched from `router.ts`'s `makeJobLogsFetcher`, which both `report_ci_status` and the `pull_request_read` augmentation (below) share.
 
 Because this goes through the hosted MCP rather than a direct REST call, it is **not** counted by `report_ci_status`'s own `CallBudget`/rate-limit-floor (that machinery is REST-response-header-based, and an upstream-forwarded MCP call exposes no such headers). This is an accepted gap, not an oversight — the fan-out is already bounded by "one call per actually-failing run," so it can't grow unboundedly regardless.
+
+---
+
+## `content_edit_history`
+
+The edit revisions GitHub keeps for an issue body, a PR body or a comment. REST doesn't expose them; GraphQL does, as `userContentEdits` on every editable item. Use it to scan which revisions still contain some text, and to check afterwards that deleted revisions are really gone. Read-only, `mode: "read"`, `custom: true`, ungated, on the read PAT. GitHub has no mutation that deletes a revision, so there is no write half.
+
+```json
+{ "owner": "cldmv", "repo": "gh-broker", "kind": "issue", "number": 287 }
+{ "owner": "cldmv", "repo": "gh-broker", "kind": "issue_comment", "commentId": 4511223344 }
+{ "owner": "cldmv", "kind": "review_comment", "nodeId": "PRRC_kwDO…" }
+{ "owner": "cldmv", "repo": "gh-broker", "items": [{ "kind": "pull", "number": 12 }, { "kind": "issue_comment", "commentId": 4511223344 }] }
+```
+
+| Param             | Type   | Default                     | Notes                                                                                                                                                           |
+| ----------------- | ------ | --------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `owner`           | string | — (required)                | Selects the read credential.                                                                                                                                    |
+| `repo`            | string | —                           | Needed with `number` or `commentId`; not with `nodeId`.                                                                                                         |
+| `kind`            | string | —                           | `issue`, `pull` (a PR's body), `issue_comment` (issue or PR conversation comment) or `review_comment` (PR review comment).                                      |
+| `number`          | number | —                           | Issue or PR number, for `kind` `issue` or `pull`.                                                                                                               |
+| `commentId`       | number | —                           | REST comment id, for the comment kinds. Looked up to its node id first, the way `minimize_comment` does.                                                        |
+| `nodeId`          | string | —                           | GraphQL node id, for any kind. The node's type must match `kind`, and it must belong to `owner` (and `repo`, when given).                                       |
+| `items`           | array  | —                           | Batch form: up to 25 `{ kind, number \| commentId \| nodeId }` entries from the same `owner`/`repo`. Replaces the single-item fields; passing both is an error. |
+| `maxDiffChars`    | number | 20000 (hard cap 200000)     | Each revision's `diff` is cut to this length.                                                                                                                   |
+| `maxEditsPerItem` | number | 500 (hard cap 5000)         | Revisions read per item.                                                                                                                                        |
+| `maxApiCalls`     | number | 100 (hard cap 500)          | REST id lookups plus GraphQL pages, for the whole call.                                                                                                         |
+| `maxOutputChars`  | number | 2000000 (hard cap 20000000) | Total `diff` characters for the whole call. The diff that crosses it is cut, and the call stops with `max-output`.                                              |
+
+Pass exactly one of `number`, `commentId` or `nodeId` per item. Inputs are checked strictly; every error is prefixed `content_edit_history:`.
+
+Returns `{ scanned: { items, requested }, results }`. Each result has `kind`, the `number` or `commentId` it was asked with, `nodeId`, `url` (GitHub's own `url` for the item, which carries the `#issuecomment-…` anchor for a comment) and `edits`. Revisions are in GitHub's order, **newest first**; each one is:
+
+```json
+{
+	"id": "UCE_kwDO…",
+	"createdAt": "2026-11-20T18:02:11Z",
+	"editedAt": "2026-11-20T18:02:11Z",
+	"editor": "shinrai",
+	"deletedAt": null,
+	"deletedBy": null,
+	"diff": "the whole body as of this revision"
+}
+```
+
+`diff` is the whole body as of that revision, not a patch. It is `null` once a revision has been deleted (`deletedAt` and `deletedBy` are set then), which is what a verify pass looks for. A diff longer than `maxDiffChars` is cut and carries `diffTruncated: true` and `diffLength` (the original length). `editor` and `deletedBy` are logins, or `null` when GitHub has no user for them.
+
+The call shares one budget and the REST verbs' rate-limit floor (the GraphQL `rateLimit` is read on every page). Pages hold 50 revisions, since each one carries a whole body. When the budget, the per-item `maxEditsPerItem` cap, the `maxOutputChars` total or the rate limit is hit, the result comes back with `truncated: true` and `truncatedReason` (`max-api-calls`, `max-edits`, `max-output`, `rate-limited`, plus `retryAfterSeconds` when GitHub sent one) instead of failing. The item that was cut carries the same fields, and in a batch the items after it are not read (`scanned.items` is lower than `requested`). A rate limit that GitHub reports on the last page needed is not a cut: nothing is marked truncated unless an item was cut or left unread. A single item that doesn't exist, whose node is a different kind, or whose node belongs to another repository fails the call with an error. In a batch, that item comes back with an `error` string and the revisions read before the error (`edits: []` when it failed on its first page), and the rest of the batch still runs; a budget or rate-limit stop still ends the batch as described above.
 
 ---
 
