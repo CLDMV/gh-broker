@@ -1,6 +1,6 @@
 {
 	"version": 1,
-	"commit": "a4adbcf6268ed576d45213672565982757fbdcdb",
+	"commit": "45e61078f1461e293b064a63ba69a4f9eea0220a",
 	"files": {
 		"src/agents.ts": {
 			"agentsDir": [
@@ -1559,6 +1559,74 @@
 				"tests/router-seams.test.vitest.mts"
 			]
 		},
+		"src/core/verbs/content_edit_history.ts": {
+			"(anonymous_0)": [
+				"tests/content-edit-history.test.vitest.mts",
+				"tests/router.test.vitest.mts"
+			],
+			"fail": [
+				"tests/content-edit-history.test.vitest.mts"
+			],
+			"isPositiveInt": [
+				"tests/content-edit-history.test.vitest.mts",
+				"tests/router.test.vitest.mts"
+			],
+			"boundedInt": [
+				"tests/content-edit-history.test.vitest.mts",
+				"tests/router.test.vitest.mts"
+			],
+			"validateItem": [
+				"tests/content-edit-history.test.vitest.mts",
+				"tests/router.test.vitest.mts"
+			],
+			"(anonymous_5)": [
+				"tests/content-edit-history.test.vitest.mts",
+				"tests/router.test.vitest.mts"
+			],
+			"rateFloor": [
+				"tests/content-edit-history.test.vitest.mts"
+			],
+			"gql": [
+				"tests/content-edit-history.test.vitest.mts",
+				"tests/router.test.vitest.mts"
+			],
+			"(anonymous_8)": [
+				"tests/content-edit-history.test.vitest.mts"
+			],
+			"(anonymous_9)": [
+				"tests/content-edit-history.test.vitest.mts"
+			],
+			"toEdit": [
+				"tests/content-edit-history.test.vitest.mts"
+			],
+			"commentNodeId": [
+				"tests/content-edit-history.test.vitest.mts"
+			],
+			"constructor": [
+				"tests/content-edit-history.test.vitest.mts"
+			],
+			"readItem": [
+				"tests/content-edit-history.test.vitest.mts",
+				"tests/router.test.vitest.mts"
+			],
+			"(anonymous_14)": [
+				"tests/content-edit-history.test.vitest.mts"
+			],
+			"contentEditHistory": [
+				"tests/content-edit-history.test.vitest.mts",
+				"tests/router.test.vitest.mts"
+			],
+			"(anonymous_16)": [
+				"tests/content-edit-history.test.vitest.mts"
+			],
+			"(anonymous_17)": [
+				"tests/content-edit-history.test.vitest.mts"
+			],
+			"(anonymous_18)": [
+				"tests/content-edit-history.test.vitest.mts",
+				"tests/router.test.vitest.mts"
+			]
+		},
 		"src/core/verbs/delete_branch.ts": {
 			"deleteBranch": [
 				"tests/router.test.vitest.mts",
@@ -2639,6 +2707,7 @@
 		"src/core/verbs/rest-client.ts": {
 			"constructor": [
 				"tests/alert-status.test.vitest.mts",
+				"tests/content-edit-history.test.vitest.mts",
 				"tests/custom-properties.test.vitest.mts",
 				"tests/dependents.test.vitest.mts",
 				"tests/release-changes.test.vitest.mts",
@@ -2651,6 +2720,7 @@
 			],
 			"constructor_2": [
 				"tests/alert-status.test.vitest.mts",
+				"tests/content-edit-history.test.vitest.mts",
 				"tests/custom-properties.test.vitest.mts",
 				"tests/dependents.test.vitest.mts",
 				"tests/release-changes.test.vitest.mts",
@@ -2662,6 +2732,7 @@
 			],
 			"constructor_3": [
 				"tests/alert-status.test.vitest.mts",
+				"tests/content-edit-history.test.vitest.mts",
 				"tests/custom-properties.test.vitest.mts",
 				"tests/dependents.test.vitest.mts",
 				"tests/release-changes.test.vitest.mts",
@@ -2674,6 +2745,7 @@
 			],
 			"spend": [
 				"tests/alert-status.test.vitest.mts",
+				"tests/content-edit-history.test.vitest.mts",
 				"tests/custom-properties.test.vitest.mts",
 				"tests/dependents.test.vitest.mts",
 				"tests/release-changes.test.vitest.mts",
@@ -2696,6 +2768,7 @@
 			],
 			"doRequest": [
 				"tests/alert-status.test.vitest.mts",
+				"tests/content-edit-history.test.vitest.mts",
 				"tests/custom-properties.test.vitest.mts",
 				"tests/dependents.test.vitest.mts",
 				"tests/release-changes.test.vitest.mts",
@@ -2728,6 +2801,7 @@
 			],
 			"reqOne": [
 				"tests/alert-status.test.vitest.mts",
+				"tests/content-edit-history.test.vitest.mts",
 				"tests/custom-properties.test.vitest.mts",
 				"tests/dependents.test.vitest.mts",
 				"tests/release-changes.test.vitest.mts",
@@ -3317,6 +3391,7 @@
 				"tests/upstream.test.vitest.mts"
 			]
 		},
+		"src/verbs/content_edit_history.ts": {},
 		"src/verbs/delete_branch.ts": {},
 		"src/verbs/dismiss_alert.ts": {},
 		"src/verbs/ghcr/archive.ts": {
