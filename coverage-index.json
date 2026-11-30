@@ -1,0 +1,3778 @@
+{
+	"version": 1,
+	"commit": "a4adbcf6268ed576d45213672565982757fbdcdb",
+	"files": {
+		"src/agents.ts": {
+			"agentsDir": [
+				"tests/agents.test.vitest.mts",
+				"tests/config-lib.test.vitest.mts",
+				"tests/config.test.vitest.mts",
+				"tests/server.test.vitest.mts"
+			],
+			"parseAgentGroups": [
+				"tests/agents.test.vitest.mts",
+				"tests/server.test.vitest.mts"
+			],
+			"(anonymous_2)": [
+				"tests/agents.test.vitest.mts",
+				"tests/server.test.vitest.mts"
+			]
+		},
+		"src/appauth.ts": {
+			"constructor": [
+				"tests/appauth.test.vitest.mts"
+			],
+			"octokitFor": [
+				"tests/appauth.test.vitest.mts"
+			]
+		},
+		"src/audit.ts": {
+			"audit": [
+				"tests/audit.test.vitest.mts",
+				"tests/ghcr-push.test.vitest.mts",
+				"tests/otp-gate.test.vitest.mts",
+				"tests/otp-router.test.vitest.mts",
+				"tests/router-seams.test.vitest.mts",
+				"tests/router-tokens.test.vitest.mts",
+				"tests/router.test.vitest.mts"
+			]
+		},
+		"src/availability.ts": {},
+		"src/catalog.ts": {},
+		"src/cli/agent-cli.ts": {
+			"agentCommand": [
+				"tests/agent-cli.test.vitest.mts",
+				"tests/cli.test.vitest.mts"
+			],
+			"(anonymous_1)": [
+				"tests/agent-cli.test.vitest.mts"
+			],
+			"parseAgentArgs": [
+				"tests/agent-cli.test.vitest.mts",
+				"tests/cli.test.vitest.mts"
+			],
+			"rememberFolders": [
+				"tests/agent-cli.test.vitest.mts"
+			],
+			"(anonymous_4)": [
+				"tests/agent-cli.test.vitest.mts",
+				"tests/cli.test.vitest.mts"
+			],
+			"assertBridgeBinaries": [
+				"tests/agent-cli.test.vitest.mts"
+			],
+			"(anonymous_6)": [
+				"tests/agent-cli.test.vitest.mts"
+			],
+			"configureMcp": [
+				"tests/agent-cli.test.vitest.mts"
+			],
+			"configureFolder": [
+				"tests/agent-cli.test.vitest.mts"
+			],
+			"(anonymous_9)": [
+				"tests/agent-cli.test.vitest.mts"
+			],
+			"smokeAgent": [
+				"tests/agent-cli.test.vitest.mts"
+			],
+			"add": [
+				"tests/agent-cli.test.vitest.mts"
+			],
+			"remove": [
+				"tests/agent-cli.test.vitest.mts"
+			],
+			"(anonymous_13)": [
+				"tests/agent-cli.test.vitest.mts"
+			],
+			"(anonymous_14)": [
+				"tests/agent-cli.test.vitest.mts"
+			],
+			"list": [
+				"tests/agent-cli.test.vitest.mts",
+				"tests/cli.test.vitest.mts"
+			],
+			"(anonymous_16)": [
+				"tests/agent-cli.test.vitest.mts"
+			],
+			"sync": [
+				"tests/agent-cli.test.vitest.mts"
+			],
+			"(anonymous_18)": [
+				"tests/agent-cli.test.vitest.mts"
+			]
+		},
+		"src/cli/agents.ts": {
+			"validAgentName": [
+				"tests/agent-cli.test.vitest.mts",
+				"tests/cli.test.vitest.mts",
+				"tests/config-merge.test.vitest.mts",
+				"tests/deploy-agents.test.vitest.mts",
+				"tests/install-args.test.vitest.mts",
+				"tests/otp-cli.test.vitest.mts",
+				"tests/otp-machine-pin.test.vitest.mts",
+				"tests/reconnect.test.vitest.mts",
+				"tests/upgrade.test.vitest.mts"
+			],
+			"assertAgentName": [
+				"tests/agent-cli.test.vitest.mts",
+				"tests/cli.test.vitest.mts",
+				"tests/config-merge.test.vitest.mts",
+				"tests/deploy-agents.test.vitest.mts",
+				"tests/install-args.test.vitest.mts",
+				"tests/otp-cli.test.vitest.mts",
+				"tests/otp-machine-pin.test.vitest.mts",
+				"tests/reconnect.test.vitest.mts",
+				"tests/upgrade.test.vitest.mts"
+			],
+			"(anonymous_2)": [
+				"tests/agent-cli.test.vitest.mts",
+				"tests/deploy-agents.test.vitest.mts",
+				"tests/mcp-config.test.vitest.mts",
+				"tests/reconnect.test.vitest.mts"
+			],
+			"agentsDir": [
+				"tests/agent-cli.test.vitest.mts",
+				"tests/cli.test.vitest.mts",
+				"tests/deploy-agents.test.vitest.mts",
+				"tests/reconnect.test.vitest.mts"
+			],
+			"(anonymous_4)": [
+				"tests/agent-cli.test.vitest.mts",
+				"tests/cli.test.vitest.mts",
+				"tests/deploy-agents.test.vitest.mts",
+				"tests/mcp-config.test.vitest.mts",
+				"tests/reconnect.test.vitest.mts"
+			],
+			"parseGroups": [
+				"tests/deploy-agents.test.vitest.mts"
+			],
+			"registeredAgents": [
+				"tests/agent-cli.test.vitest.mts",
+				"tests/cli.test.vitest.mts",
+				"tests/deploy-agents.test.vitest.mts",
+				"tests/otp-cli.test.vitest.mts",
+				"tests/reconnect.test.vitest.mts"
+			],
+			"(anonymous_7)": [
+				"tests/agent-cli.test.vitest.mts",
+				"tests/cli.test.vitest.mts",
+				"tests/deploy-agents.test.vitest.mts",
+				"tests/otp-cli.test.vitest.mts",
+				"tests/reconnect.test.vitest.mts"
+			],
+			"migrationPlan": [
+				"tests/deploy-agents.test.vitest.mts"
+			],
+			"(anonymous_9)": [
+				"tests/deploy-agents.test.vitest.mts"
+			],
+			"(anonymous_10)": [
+				"tests/deploy-agents.test.vitest.mts"
+			],
+			"parsePasswd": [
+				"tests/deploy-agents.test.vitest.mts"
+			],
+			"classifyInstall": [
+				"tests/deploy-agents.test.vitest.mts"
+			],
+			"versionWarning": [
+				"tests/agent-cli.test.vitest.mts",
+				"tests/cli.test.vitest.mts",
+				"tests/deploy-agents.test.vitest.mts",
+				"tests/otp-cli.test.vitest.mts"
+			]
+		},
+		"src/cli/cli.ts": {
+			"runCli": [
+				"tests/cli.test.vitest.mts"
+			],
+			"(anonymous_1)": [
+				"tests/cli.test.vitest.mts"
+			],
+			"(anonymous_2)": [
+				"tests/cli.test.vitest.mts"
+			],
+			"(anonymous_3)": [
+				"tests/cli.test.vitest.mts"
+			]
+		},
+		"src/cli/config-merge.ts": {
+			"(anonymous_0)": [
+				"tests/agent-cli.test.vitest.mts",
+				"tests/config-merge.test.vitest.mts"
+			],
+			"mergeConfig": [
+				"tests/config-merge.test.vitest.mts"
+			],
+			"(anonymous_2)": [
+				"tests/config-merge.test.vitest.mts"
+			],
+			"(anonymous_3)": [
+				"tests/config-merge.test.vitest.mts"
+			],
+			"(anonymous_4)": [
+				"tests/config-merge.test.vitest.mts"
+			],
+			"layerConfig": [
+				"tests/config-merge.test.vitest.mts"
+			],
+			"addClaudeConfigDirs": [
+				"tests/agent-cli.test.vitest.mts",
+				"tests/config-merge.test.vitest.mts"
+			],
+			"absoluteFolders": [
+				"tests/agent-cli.test.vitest.mts",
+				"tests/cli.test.vitest.mts",
+				"tests/config-merge.test.vitest.mts",
+				"tests/reconnect.test.vitest.mts"
+			],
+			"(anonymous_8)": [
+				"tests/agent-cli.test.vitest.mts",
+				"tests/config-merge.test.vitest.mts",
+				"tests/reconnect.test.vitest.mts"
+			],
+			"checkClaudeConfigDirs": [
+				"tests/config-merge.test.vitest.mts"
+			],
+			"(anonymous_10)": [
+				"tests/config-merge.test.vitest.mts"
+			],
+			"overlayFromFlags": [
+				"tests/config-merge.test.vitest.mts"
+			],
+			"readOperatorConfig": [
+				"tests/config-merge.test.vitest.mts"
+			],
+			"(anonymous_13)": [
+				"tests/config-merge.test.vitest.mts"
+			],
+			"findTokenShape": [
+				"tests/config-merge.test.vitest.mts"
+			],
+			"buildConfig": [
+				"tests/config-merge.test.vitest.mts"
+			],
+			"secretsBlock": [
+				"tests/config-merge.test.vitest.mts"
+			]
+		},
+		"src/cli/connect.ts": {
+			"(anonymous_0)": [
+				"tests/connect.test.vitest.mts"
+			],
+			"(anonymous_1)": [
+				"tests/connect.test.vitest.mts"
+			],
+			"(anonymous_2)": [
+				"tests/connect.test.vitest.mts"
+			],
+			"runBridge": [
+				"tests/cli.test.vitest.mts",
+				"tests/connect.test.vitest.mts"
+			],
+			"(anonymous_4)": [],
+			"(anonymous_5)": [
+				"tests/cli.test.vitest.mts",
+				"tests/connect.test.vitest.mts"
+			],
+			"(anonymous_6)": [
+				"tests/connect.test.vitest.mts"
+			],
+			"(anonymous_7)": [
+				"tests/connect.test.vitest.mts"
+			],
+			"(anonymous_8)": [
+				"tests/connect.test.vitest.mts"
+			],
+			"(anonymous_9)": [
+				"tests/connect.test.vitest.mts"
+			],
+			"(anonymous_10)": [
+				"tests/connect.test.vitest.mts"
+			],
+			"(anonymous_11)": [
+				"tests/connect.test.vitest.mts"
+			],
+			"(anonymous_12)": [
+				"tests/connect.test.vitest.mts"
+			],
+			"(anonymous_13)": [
+				"tests/connect.test.vitest.mts"
+			],
+			"(anonymous_14)": [
+				"tests/connect.test.vitest.mts"
+			],
+			"(anonymous_15)": [
+				"tests/connect.test.vitest.mts"
+			],
+			"(anonymous_16)": [
+				"tests/connect.test.vitest.mts"
+			],
+			"(anonymous_17)": [
+				"tests/connect.test.vitest.mts"
+			],
+			"(anonymous_18)": [
+				"tests/connect.test.vitest.mts"
+			],
+			"(anonymous_19)": [
+				"tests/connect.test.vitest.mts"
+			],
+			"(anonymous_20)": [
+				"tests/connect.test.vitest.mts"
+			],
+			"(anonymous_21)": [
+				"tests/connect.test.vitest.mts"
+			],
+			"(anonymous_22)": [
+				"tests/connect.test.vitest.mts"
+			],
+			"(anonymous_23)": [
+				"tests/connect.test.vitest.mts"
+			],
+			"(anonymous_24)": [
+				"tests/connect.test.vitest.mts"
+			],
+			"(anonymous_25)": [
+				"tests/connect.test.vitest.mts"
+			],
+			"(anonymous_26)": [],
+			"(anonymous_27)": [
+				"tests/cli.test.vitest.mts",
+				"tests/connect.test.vitest.mts"
+			],
+			"(anonymous_28)": [
+				"tests/cli.test.vitest.mts",
+				"tests/connect.test.vitest.mts"
+			],
+			"(anonymous_29)": [
+				"tests/connect.test.vitest.mts"
+			],
+			"(anonymous_30)": [
+				"tests/cli.test.vitest.mts",
+				"tests/connect.test.vitest.mts"
+			],
+			"(anonymous_31)": [
+				"tests/cli.test.vitest.mts",
+				"tests/connect.test.vitest.mts"
+			],
+			"(anonymous_32)": [
+				"tests/connect.test.vitest.mts"
+			],
+			"(anonymous_33)": [
+				"tests/connect.test.vitest.mts"
+			]
+		},
+		"src/cli/credentials.ts": {
+			"credentialPlan": [
+				"tests/credentials.test.vitest.mts"
+			],
+			"(anonymous_1)": [
+				"tests/credentials.test.vitest.mts"
+			],
+			"(anonymous_2)": [
+				"tests/credentials.test.vitest.mts"
+			],
+			"(anonymous_3)": [
+				"tests/credentials.test.vitest.mts"
+			],
+			"(anonymous_4)": [
+				"tests/credentials.test.vitest.mts"
+			],
+			"(anonymous_5)": [
+				"tests/credentials.test.vitest.mts"
+			],
+			"(anonymous_6)": [
+				"tests/credentials.test.vitest.mts"
+			],
+			"(anonymous_7)": [
+				"tests/credentials.test.vitest.mts"
+			],
+			"(anonymous_8)": [
+				"tests/credentials.test.vitest.mts"
+			],
+			"(anonymous_9)": [
+				"tests/credentials.test.vitest.mts"
+			]
+		},
+		"src/cli/install-args.ts": {
+			"(anonymous_0)": [
+				"tests/credentials.test.vitest.mts",
+				"tests/install-args.test.vitest.mts"
+			],
+			"parseArgs": [
+				"tests/cli.test.vitest.mts",
+				"tests/install-args.test.vitest.mts",
+				"tests/upgrade.test.vitest.mts"
+			],
+			"(anonymous_2)": [
+				"tests/install-args.test.vitest.mts",
+				"tests/upgrade.test.vitest.mts"
+			]
+		},
+		"src/cli/mcp-config.ts": {
+			"readHead": [
+				"tests/mcp-config.test.vitest.mts"
+			],
+			"(anonymous_1)": [
+				"tests/mcp-config.test.vitest.mts",
+				"tests/tmux.test.vitest.mts"
+			],
+			"(anonymous_2)": [
+				"tests/mcp-config.test.vitest.mts",
+				"tests/tmux.test.vitest.mts"
+			],
+			"readOwnedFile": [
+				"tests/mcp-config.test.vitest.mts",
+				"tests/real-deps.test.vitest.mts"
+			],
+			"load": [
+				"tests/agent-cli.test.vitest.mts",
+				"tests/cli.test.vitest.mts",
+				"tests/mcp-config.test.vitest.mts"
+			],
+			"mcpEntry": [
+				"tests/agent-cli.test.vitest.mts",
+				"tests/mcp-config.test.vitest.mts",
+				"tests/reconnect.test.vitest.mts"
+			],
+			"(anonymous_6)": [
+				"tests/agent-cli.test.vitest.mts",
+				"tests/mcp-config.test.vitest.mts",
+				"tests/reconnect.test.vitest.mts"
+			],
+			"(anonymous_7)": [
+				"tests/agent-cli.test.vitest.mts",
+				"tests/cli.test.vitest.mts",
+				"tests/mcp-config.test.vitest.mts",
+				"tests/reconnect.test.vitest.mts"
+			],
+			"brokerKeys": [
+				"tests/agent-cli.test.vitest.mts",
+				"tests/cli.test.vitest.mts",
+				"tests/mcp-config.test.vitest.mts",
+				"tests/reconnect.test.vitest.mts"
+			],
+			"(anonymous_9)": [
+				"tests/agent-cli.test.vitest.mts",
+				"tests/mcp-config.test.vitest.mts",
+				"tests/reconnect.test.vitest.mts"
+			],
+			"brokerKeyOf": [
+				"tests/cli.test.vitest.mts",
+				"tests/reconnect.test.vitest.mts"
+			],
+			"chooseKey": [
+				"tests/agent-cli.test.vitest.mts",
+				"tests/mcp-config.test.vitest.mts"
+			],
+			"(anonymous_12)": [
+				"tests/agent-cli.test.vitest.mts",
+				"tests/mcp-config.test.vitest.mts"
+			],
+			"(anonymous_13)": [
+				"tests/agent-cli.test.vitest.mts",
+				"tests/mcp-config.test.vitest.mts"
+			],
+			"indentOf": [
+				"tests/agent-cli.test.vitest.mts",
+				"tests/mcp-config.test.vitest.mts"
+			],
+			"parse": [
+				"tests/agent-cli.test.vitest.mts",
+				"tests/cli.test.vitest.mts",
+				"tests/mcp-config.test.vitest.mts",
+				"tests/reconnect.test.vitest.mts"
+			],
+			"mcpStatus": [
+				"tests/agent-cli.test.vitest.mts",
+				"tests/cli.test.vitest.mts",
+				"tests/mcp-config.test.vitest.mts"
+			],
+			"(anonymous_17)": [
+				"tests/agent-cli.test.vitest.mts",
+				"tests/mcp-config.test.vitest.mts"
+			],
+			"mergeEntry": [
+				"tests/agent-cli.test.vitest.mts",
+				"tests/mcp-config.test.vitest.mts"
+			],
+			"dropEntries": [
+				"tests/agent-cli.test.vitest.mts",
+				"tests/mcp-config.test.vitest.mts"
+			],
+			"(anonymous_20)": [
+				"tests/agent-cli.test.vitest.mts",
+				"tests/mcp-config.test.vitest.mts"
+			],
+			"applyMcpConfig": [
+				"tests/agent-cli.test.vitest.mts",
+				"tests/mcp-config.test.vitest.mts"
+			],
+			"removeMcpConfig": [
+				"tests/agent-cli.test.vitest.mts",
+				"tests/mcp-config.test.vitest.mts"
+			],
+			"mcpFileStatus": [
+				"tests/agent-cli.test.vitest.mts",
+				"tests/cli.test.vitest.mts",
+				"tests/mcp-config.test.vitest.mts"
+			],
+			"scanConfigFolders": [
+				"tests/mcp-config.test.vitest.mts"
+			],
+			"(anonymous_25)": [
+				"tests/mcp-config.test.vitest.mts"
+			],
+			"(anonymous_26)": [
+				"tests/mcp-config.test.vitest.mts"
+			],
+			"sessionConfigFolders": [
+				"tests/mcp-config.test.vitest.mts"
+			],
+			"(anonymous_28)": [
+				"tests/mcp-config.test.vitest.mts"
+			],
+			"(anonymous_29)": [
+				"tests/mcp-config.test.vitest.mts"
+			],
+			"pinFolder": [
+				"tests/mcp-config.test.vitest.mts"
+			],
+			"(anonymous_31)": [
+				"tests/mcp-config.test.vitest.mts"
+			],
+			"(anonymous_32)": [
+				"tests/mcp-config.test.vitest.mts"
+			],
+			"(anonymous_33)": [
+				"tests/mcp-config.test.vitest.mts"
+			],
+			"(anonymous_34)": [
+				"tests/mcp-config.test.vitest.mts"
+			],
+			"(anonymous_35)": [
+				"tests/mcp-config.test.vitest.mts"
+			],
+			"(anonymous_36)": [
+				"tests/mcp-config.test.vitest.mts"
+			],
+			"(anonymous_37)": [
+				"tests/mcp-config.test.vitest.mts"
+			],
+			"(anonymous_38)": [
+				"tests/mcp-config.test.vitest.mts"
+			],
+			"(anonymous_39)": [
+				"tests/mcp-config.test.vitest.mts",
+				"tests/real-deps.test.vitest.mts"
+			],
+			"(anonymous_40)": [
+				"tests/mcp-config.test.vitest.mts"
+			],
+			"extraFolders": [
+				"tests/agent-cli.test.vitest.mts",
+				"tests/cli.test.vitest.mts",
+				"tests/reconnect.test.vitest.mts"
+			],
+			"inFolder": [
+				"tests/agent-cli.test.vitest.mts",
+				"tests/cli.test.vitest.mts",
+				"tests/reconnect.test.vitest.mts"
+			]
+		},
+		"src/cli/node-dist.ts": {
+			"latestLts": [
+				"tests/node-dist.test.vitest.mts",
+				"tests/real-deps.test.vitest.mts"
+			],
+			"(anonymous_1)": [
+				"tests/node-dist.test.vitest.mts",
+				"tests/real-deps.test.vitest.mts"
+			],
+			"distTarballName": [
+				"tests/node-dist.test.vitest.mts",
+				"tests/node-tarball.test.vitest.mts",
+				"tests/real-deps.test.vitest.mts"
+			],
+			"distBinMember": [
+				"tests/node-dist.test.vitest.mts",
+				"tests/node-tarball.test.vitest.mts",
+				"tests/real-deps.test.vitest.mts"
+			],
+			"expectedSha": [
+				"tests/node-dist.test.vitest.mts",
+				"tests/real-deps.test.vitest.mts"
+			],
+			"(anonymous_5)": [
+				"tests/node-dist.test.vitest.mts",
+				"tests/real-deps.test.vitest.mts"
+			],
+			"(anonymous_6)": [
+				"tests/node-dist.test.vitest.mts",
+				"tests/real-deps.test.vitest.mts"
+			],
+			"(anonymous_7)": [
+				"tests/node-dist.test.vitest.mts",
+				"tests/real-deps.test.vitest.mts"
+			],
+			"verifyTarball": [
+				"tests/node-dist.test.vitest.mts",
+				"tests/real-deps.test.vitest.mts"
+			],
+			"verifyExtracted": [
+				"tests/node-dist.test.vitest.mts",
+				"tests/real-deps.test.vitest.mts"
+			]
+		},
+		"src/cli/npm-setup.ts": {
+			"(anonymous_0)": [
+				"tests/npm-setup.test.vitest.mts"
+			],
+			"(anonymous_1)": [
+				"tests/npm-setup.test.vitest.mts"
+			],
+			"(anonymous_2)": [
+				"tests/npm-setup.test.vitest.mts"
+			],
+			"readJson": [
+				"tests/npm-setup.test.vitest.mts"
+			],
+			"(anonymous_4)": [
+				"tests/npm-setup.test.vitest.mts"
+			],
+			"(anonymous_5)": [
+				"tests/npm-setup.test.vitest.mts"
+			],
+			"wantsOtp": [
+				"tests/npm-setup.test.vitest.mts"
+			],
+			"createNpmToken": [
+				"tests/npm-setup.test.vitest.mts"
+			],
+			"webLogin": [
+				"tests/npm-setup.test.vitest.mts"
+			],
+			"createToken": [
+				"tests/npm-setup.test.vitest.mts"
+			]
+		},
+		"src/cli/otp-cli.ts": {
+			"(anonymous_0)": [
+				"tests/agent-cli.test.vitest.mts",
+				"tests/cli.test.vitest.mts",
+				"tests/otp-cli.test.vitest.mts",
+				"tests/otp-machine-pin.test.vitest.mts"
+			],
+			"(anonymous_1)": [
+				"tests/otp-cli.test.vitest.mts"
+			],
+			"otpCommand": [
+				"tests/cli.test.vitest.mts",
+				"tests/otp-cli.test.vitest.mts",
+				"tests/otp-machine-pin.test.vitest.mts"
+			],
+			"status": [
+				"tests/cli.test.vitest.mts",
+				"tests/otp-cli.test.vitest.mts"
+			],
+			"(anonymous_4)": [
+				"tests/otp-cli.test.vitest.mts"
+			],
+			"(anonymous_5)": [
+				"tests/otp-cli.test.vitest.mts"
+			],
+			"(anonymous_6)": [
+				"tests/otp-cli.test.vitest.mts"
+			],
+			"list": [
+				"tests/otp-cli.test.vitest.mts"
+			],
+			"(anonymous_8)": [
+				"tests/otp-cli.test.vitest.mts"
+			],
+			"(anonymous_9)": [
+				"tests/otp-cli.test.vitest.mts"
+			],
+			"(anonymous_10)": [
+				"tests/otp-cli.test.vitest.mts"
+			],
+			"auditUnlock": [
+				"tests/otp-cli.test.vitest.mts",
+				"tests/otp-machine-pin.test.vitest.mts"
+			],
+			"(anonymous_12)": [
+				"tests/otp-cli.test.vitest.mts",
+				"tests/otp-machine-pin.test.vitest.mts"
+			],
+			"unlock": [
+				"tests/otp-cli.test.vitest.mts",
+				"tests/otp-machine-pin.test.vitest.mts"
+			],
+			"(anonymous_14)": [
+				"tests/otp-cli.test.vitest.mts",
+				"tests/otp-machine-pin.test.vitest.mts"
+			],
+			"rotate": [
+				"tests/otp-cli.test.vitest.mts"
+			]
+		},
+		"src/cli/otp.ts": {
+			"generateSeed": [
+				"tests/otp-cli.test.vitest.mts",
+				"tests/otp.test.vitest.mts"
+			],
+			"otpauthUri": [
+				"tests/otp-cli.test.vitest.mts",
+				"tests/otp.test.vitest.mts"
+			],
+			"renderQr": [
+				"tests/otp-cli.test.vitest.mts",
+				"tests/otp.test.vitest.mts"
+			],
+			"showSeed": [
+				"tests/otp-cli.test.vitest.mts",
+				"tests/otp.test.vitest.mts"
+			],
+			"seedCredName": [
+				"tests/otp-cli.test.vitest.mts",
+				"tests/otp.test.vitest.mts"
+			],
+			"seedExists": [
+				"tests/otp.test.vitest.mts"
+			],
+			"storeSeed": [
+				"tests/otp.test.vitest.mts"
+			],
+			"readState": [
+				"tests/otp.test.vitest.mts"
+			],
+			"writeFileAtomic": [
+				"tests/mcp-config.test.vitest.mts",
+				"tests/otp.test.vitest.mts"
+			],
+			"writeStateAtomic": [
+				"tests/otp.test.vitest.mts"
+			],
+			"fileSignature": [
+				"tests/otp.test.vitest.mts"
+			],
+			"stateStore": [
+				"tests/otp.test.vitest.mts"
+			],
+			"read": [
+				"tests/otp.test.vitest.mts"
+			],
+			"write": [
+				"tests/otp.test.vitest.mts"
+			],
+			"(anonymous_14)": [
+				"tests/otp.test.vitest.mts"
+			]
+		},
+		"src/cli/prompt.ts": {
+			"readLine": [
+				"tests/prompt.test.vitest.mts"
+			],
+			"(anonymous_1)": [
+				"tests/prompt.test.vitest.mts"
+			],
+			"(anonymous_2)": [
+				"tests/prompt.test.vitest.mts"
+			],
+			"(anonymous_3)": [
+				"tests/prompt.test.vitest.mts"
+			],
+			"promptLine": [
+				"tests/prompt.test.vitest.mts"
+			],
+			"promptHidden": [
+				"tests/prompt.test.vitest.mts"
+			],
+			"confirm": [
+				"tests/prompt.test.vitest.mts"
+			],
+			"choose": [
+				"tests/prompt.test.vitest.mts"
+			],
+			"(anonymous_8)": [
+				"tests/prompt.test.vitest.mts"
+			]
+		},
+		"src/cli/reconnect.ts": {
+			"parseWait": [
+				"tests/reconnect.test.vitest.mts",
+				"tests/upgrade.test.vitest.mts"
+			],
+			"undimmed": [
+				"tests/reconnect.test.vitest.mts"
+			],
+			"composerState": [
+				"tests/reconnect.test.vitest.mts"
+			],
+			"(anonymous_3)": [
+				"tests/reconnect.test.vitest.mts"
+			],
+			"(anonymous_4)": [
+				"tests/reconnect.test.vitest.mts"
+			],
+			"(anonymous_5)": [
+				"tests/reconnect.test.vitest.mts"
+			],
+			"parseReconnectArgs": [
+				"tests/cli.test.vitest.mts",
+				"tests/reconnect.test.vitest.mts"
+			],
+			"keysOf": [
+				"tests/cli.test.vitest.mts",
+				"tests/reconnect.test.vitest.mts"
+			],
+			"(anonymous_8)": [
+				"tests/cli.test.vitest.mts",
+				"tests/reconnect.test.vitest.mts"
+			],
+			"keyFor": [
+				"tests/reconnect.test.vitest.mts"
+			],
+			"reconnect": [
+				"tests/cli.test.vitest.mts",
+				"tests/reconnect.test.vitest.mts"
+			],
+			"(anonymous_11)": [
+				"tests/cli.test.vitest.mts",
+				"tests/reconnect.test.vitest.mts"
+			],
+			"(anonymous_12)": [
+				"tests/reconnect.test.vitest.mts"
+			],
+			"(anonymous_13)": [
+				"tests/reconnect.test.vitest.mts"
+			],
+			"(anonymous_14)": [
+				"tests/reconnect.test.vitest.mts"
+			],
+			"(anonymous_15)": [
+				"tests/reconnect.test.vitest.mts"
+			],
+			"(anonymous_16)": [
+				"tests/reconnect.test.vitest.mts"
+			],
+			"(anonymous_17)": [
+				"tests/reconnect.test.vitest.mts"
+			],
+			"(anonymous_18)": [
+				"tests/reconnect.test.vitest.mts"
+			],
+			"(anonymous_19)": [
+				"tests/reconnect.test.vitest.mts"
+			],
+			"(anonymous_20)": [
+				"tests/reconnect.test.vitest.mts"
+			],
+			"(anonymous_21)": [
+				"tests/reconnect.test.vitest.mts"
+			],
+			"(anonymous_22)": [
+				"tests/reconnect.test.vitest.mts"
+			],
+			"(anonymous_23)": [
+				"tests/reconnect.test.vitest.mts"
+			],
+			"(anonymous_24)": [
+				"tests/reconnect.test.vitest.mts"
+			]
+		},
+		"src/cli/runtime-deps.ts": {
+			"(anonymous_0)": [
+				"tests/runtime-deps.test.vitest.mts"
+			],
+			"locate": [
+				"tests/runtime-deps.test.vitest.mts"
+			],
+			"runtimeDepDirs": [
+				"tests/runtime-deps.test.vitest.mts"
+			],
+			"copyRuntimeDeps": [
+				"tests/runtime-deps.test.vitest.mts"
+			],
+			"(anonymous_4)": [
+				"tests/runtime-deps.test.vitest.mts"
+			]
+		},
+		"src/cli/secret-store.ts": {
+			"writeSecretsFile": [
+				"tests/secret-store.test.vitest.mts"
+			],
+			"readSecretsFile": [
+				"tests/secret-store.test.vitest.mts"
+			],
+			"removeSecretsFile": [
+				"tests/secret-store.test.vitest.mts"
+			],
+			"assertSafeCredName": [
+				"tests/install-args.test.vitest.mts",
+				"tests/secret-store.test.vitest.mts"
+			],
+			"referencedCredNames": [
+				"tests/secret-store.test.vitest.mts"
+			],
+			"(anonymous_5)": [
+				"tests/secret-store.test.vitest.mts"
+			],
+			"optionalCredNames": [
+				"tests/secret-store.test.vitest.mts"
+			],
+			"(anonymous_7)": [
+				"tests/secret-store.test.vitest.mts"
+			],
+			"detectSecretsProvider": [
+				"tests/secret-store.test.vitest.mts"
+			]
+		},
+		"src/cli/smoke.ts": {
+			"connectWithRetry": [
+				"tests/smoke.test.vitest.mts"
+			],
+			"(anonymous_1)": [
+				"tests/smoke.test.vitest.mts"
+			],
+			"(anonymous_2)": [
+				"tests/smoke.test.vitest.mts"
+			],
+			"(anonymous_3)": [
+				"tests/smoke.test.vitest.mts"
+			],
+			"(anonymous_4)": [
+				"tests/smoke.test.vitest.mts"
+			],
+			"handshake": [
+				"tests/smoke.test.vitest.mts"
+			],
+			"(anonymous_6)": [
+				"tests/smoke.test.vitest.mts"
+			],
+			"(anonymous_7)": [
+				"tests/smoke.test.vitest.mts"
+			],
+			"(anonymous_8)": [
+				"tests/smoke.test.vitest.mts"
+			],
+			"(anonymous_9)": [
+				"tests/smoke.test.vitest.mts"
+			],
+			"(anonymous_10)": [
+				"tests/smoke.test.vitest.mts"
+			],
+			"(anonymous_11)": [
+				"tests/smoke.test.vitest.mts"
+			],
+			"(anonymous_12)": [
+				"tests/smoke.test.vitest.mts"
+			],
+			"(anonymous_13)": [
+				"tests/smoke.test.vitest.mts"
+			],
+			"(anonymous_14)": [
+				"tests/smoke.test.vitest.mts"
+			],
+			"(anonymous_15)": [
+				"tests/smoke.test.vitest.mts"
+			],
+			"(anonymous_16)": [
+				"tests/smoke.test.vitest.mts"
+			],
+			"smokeTest": [
+				"tests/smoke.test.vitest.mts"
+			]
+		},
+		"src/cli/system.ts": {
+			"run": [
+				"tests/real-deps.test.vitest.mts",
+				"tests/system.test.vitest.mts"
+			],
+			"has": [
+				"tests/system.test.vitest.mts"
+			],
+			"isRoot": [
+				"tests/system.test.vitest.mts"
+			],
+			"userExists": [
+				"tests/system.test.vitest.mts"
+			],
+			"groupExists": [
+				"tests/system.test.vitest.mts"
+			],
+			"gidOf": [
+				"tests/system.test.vitest.mts"
+			],
+			"uidOf": [
+				"tests/system.test.vitest.mts"
+			],
+			"requireGid": [
+				"tests/system.test.vitest.mts"
+			],
+			"requireUid": [
+				"tests/system.test.vitest.mts"
+			],
+			"ensureGroup": [
+				"tests/system.test.vitest.mts"
+			],
+			"ensureServiceUser": [
+				"tests/system.test.vitest.mts"
+			],
+			"ensureAgentGroup": [
+				"tests/system.test.vitest.mts"
+			],
+			"removeAgentGroup": [
+				"tests/system.test.vitest.mts"
+			],
+			"createAgentUser": [
+				"tests/system.test.vitest.mts"
+			],
+			"trySystemdCredDecrypt": [
+				"tests/system.test.vitest.mts"
+			],
+			"systemdCredsEncrypt": [
+				"tests/system.test.vitest.mts"
+			],
+			"ensureCredsDir": [
+				"tests/system.test.vitest.mts"
+			],
+			"writeCredsDropin": [
+				"tests/system.test.vitest.mts"
+			],
+			"(anonymous_18)": [
+				"tests/system.test.vitest.mts"
+			],
+			"removeCredsDropin": [
+				"tests/system.test.vitest.mts"
+			],
+			"nodeFloorMin": [
+				"tests/real-deps.test.vitest.mts",
+				"tests/system.test.vitest.mts"
+			],
+			"(anonymous_21)": [
+				"tests/system.test.vitest.mts"
+			],
+			"(anonymous_22)": [
+				"tests/system.test.vitest.mts"
+			],
+			"(anonymous_23)": [
+				"tests/system.test.vitest.mts"
+			],
+			"(anonymous_24)": [
+				"tests/system.test.vitest.mts"
+			],
+			"(anonymous_25)": [
+				"tests/system.test.vitest.mts"
+			],
+			"ensureBrokerNodeLink": [
+				"tests/system.test.vitest.mts"
+			],
+			"(anonymous_27)": [
+				"tests/system.test.vitest.mts"
+			],
+			"(anonymous_28)": [
+				"tests/system.test.vitest.mts"
+			],
+			"(anonymous_29)": [],
+			"(anonymous_30)": [
+				"tests/system.test.vitest.mts"
+			],
+			"(anonymous_31)": [
+				"tests/system.test.vitest.mts"
+			],
+			"(anonymous_32)": [
+				"tests/system.test.vitest.mts"
+			],
+			"currentNodeBin": [
+				"tests/system.test.vitest.mts"
+			],
+			"mkdirp": [
+				"tests/system.test.vitest.mts"
+			],
+			"ensureDropDir": [
+				"tests/system.test.vitest.mts"
+			],
+			"ensureDirs": [
+				"tests/system.test.vitest.mts"
+			],
+			"installUnit": [
+				"tests/system.test.vitest.mts"
+			],
+			"enableService": [
+				"tests/system.test.vitest.mts"
+			],
+			"restartService": [
+				"tests/system.test.vitest.mts"
+			],
+			"serviceActive": [
+				"tests/system.test.vitest.mts"
+			],
+			"deployDist": [
+				"tests/system.test.vitest.mts"
+			],
+			"writeConfigFile": [
+				"tests/system.test.vitest.mts"
+			]
+		},
+		"src/cli/tmux.ts": {
+			"(anonymous_0)": [
+				"tests/tmux.test.vitest.mts"
+			],
+			"(anonymous_1)": [
+				"tests/tmux.test.vitest.mts"
+			],
+			"tmux": [
+				"tests/tmux.test.vitest.mts"
+			],
+			"tmuxSockets": [
+				"tests/tmux.test.vitest.mts"
+			],
+			"(anonymous_4)": [
+				"tests/tmux.test.vitest.mts"
+			],
+			"(anonymous_5)": [
+				"tests/tmux.test.vitest.mts"
+			],
+			"wrap": [
+				"tests/tmux.test.vitest.mts"
+			],
+			"(anonymous_7)": [
+				"tests/tmux.test.vitest.mts"
+			],
+			"processTable": [
+				"tests/tmux.test.vitest.mts"
+			],
+			"(anonymous_9)": [
+				"tests/tmux.test.vitest.mts"
+			],
+			"claudePidsInTree": [
+				"tests/tmux.test.vitest.mts"
+			],
+			"(anonymous_11)": [
+				"tests/tmux.test.vitest.mts"
+			],
+			"(anonymous_12)": [
+				"tests/tmux.test.vitest.mts"
+			],
+			"(anonymous_13)": [
+				"tests/tmux.test.vitest.mts"
+			],
+			"(anonymous_14)": [
+				"tests/tmux.test.vitest.mts"
+			],
+			"brokerChildOf": [
+				"tests/tmux.test.vitest.mts"
+			],
+			"tmuxPanes": [
+				"tests/tmux.test.vitest.mts"
+			],
+			"(anonymous_17)": [
+				"tests/tmux.test.vitest.mts"
+			],
+			"tmuxPaneText": [
+				"tests/tmux.test.vitest.mts"
+			],
+			"tmuxSend": [
+				"tests/tmux.test.vitest.mts"
+			],
+			"configDirOf": [
+				"tests/tmux.test.vitest.mts"
+			],
+			"(anonymous_21)": [
+				"tests/tmux.test.vitest.mts"
+			]
+		},
+		"src/cli/upgrade.ts": {
+			"parseUpgradeArgs": [
+				"tests/cli.test.vitest.mts",
+				"tests/upgrade.test.vitest.mts"
+			],
+			"semverHead": [
+				"tests/upgrade.test.vitest.mts"
+			],
+			"semverLess": [
+				"tests/upgrade.test.vitest.mts"
+			],
+			"editDistance": [
+				"tests/upgrade.test.vitest.mts"
+			],
+			"(anonymous_4)": [
+				"tests/upgrade.test.vitest.mts"
+			],
+			"nearOwnFlag": [
+				"tests/upgrade.test.vitest.mts"
+			],
+			"(anonymous_6)": [
+				"tests/upgrade.test.vitest.mts"
+			],
+			"(anonymous_7)": [
+				"tests/upgrade.test.vitest.mts"
+			],
+			"(anonymous_8)": [
+				"tests/upgrade.test.vitest.mts"
+			],
+			"upgradeSteps": [
+				"tests/cli.test.vitest.mts",
+				"tests/upgrade.test.vitest.mts"
+			],
+			"finishLines": [
+				"tests/cli.test.vitest.mts",
+				"tests/upgrade.test.vitest.mts"
+			],
+			"(anonymous_11)": [
+				"tests/cli.test.vitest.mts",
+				"tests/upgrade.test.vitest.mts"
+			],
+			"upgradeCommand": [
+				"tests/cli.test.vitest.mts",
+				"tests/upgrade.test.vitest.mts"
+			],
+			"(anonymous_13)": [
+				"tests/cli.test.vitest.mts",
+				"tests/upgrade.test.vitest.mts"
+			],
+			"(anonymous_14)": [
+				"tests/upgrade.test.vitest.mts"
+			]
+		},
+		"src/config.ts": {
+			"loadConfig": [
+				"tests/config-lib.test.vitest.mts",
+				"tests/config.test.vitest.mts"
+			],
+			"(anonymous_1)": [
+				"tests/config-lib.test.vitest.mts",
+				"tests/config.test.vitest.mts"
+			],
+			"(anonymous_2)": [
+				"tests/config-lib.test.vitest.mts",
+				"tests/config.test.vitest.mts"
+			],
+			"parseSecretsConfig": [
+				"tests/config-lib.test.vitest.mts",
+				"tests/config.test.vitest.mts"
+			],
+			"parseOtpConfig": [
+				"tests/config-lib.test.vitest.mts",
+				"tests/config.test.vitest.mts"
+			]
+		},
+		"src/core/agents.ts": {
+			"isAgentUser": [
+				"tests/agents.test.vitest.mts",
+				"tests/otp-gate.test.vitest.mts",
+				"tests/otp-machine-pin.test.vitest.mts",
+				"tests/otp-router.test.vitest.mts",
+				"tests/otp-state-unified.test.vitest.mts",
+				"tests/otp-state.test.vitest.mts",
+				"tests/otp.test.vitest.mts",
+				"tests/server.test.vitest.mts"
+			]
+		},
+		"src/core/availability.ts": {
+			"isEnabled": [
+				"tests/catalog.test.vitest.mts",
+				"tests/invoke-e2e.test.vitest.mts",
+				"tests/invoke.test.vitest.mts",
+				"tests/otp-gate.test.vitest.mts",
+				"tests/otp-machine-pin.test.vitest.mts",
+				"tests/otp-router.test.vitest.mts",
+				"tests/router-seams.test.vitest.mts",
+				"tests/router-tokens.test.vitest.mts",
+				"tests/router.test.vitest.mts"
+			],
+			"unavailableReason": [
+				"tests/catalog.test.vitest.mts",
+				"tests/invoke-e2e.test.vitest.mts",
+				"tests/otp-router.test.vitest.mts",
+				"tests/router-seams.test.vitest.mts",
+				"tests/router-tokens.test.vitest.mts",
+				"tests/router.test.vitest.mts"
+			],
+			"(anonymous_2)": [
+				"tests/catalog.test.vitest.mts",
+				"tests/invoke-e2e.test.vitest.mts",
+				"tests/router-seams.test.vitest.mts",
+				"tests/router.test.vitest.mts"
+			],
+			"(anonymous_3)": [
+				"tests/catalog.test.vitest.mts",
+				"tests/router-seams.test.vitest.mts"
+			]
+		},
+		"src/core/catalog.ts": {
+			"buildCatalog": [
+				"tests/catalog-auth.test.vitest.mts",
+				"tests/catalog.test.vitest.mts"
+			],
+			"(anonymous_1)": [
+				"tests/catalog-auth.test.vitest.mts",
+				"tests/catalog.test.vitest.mts"
+			],
+			"(anonymous_2)": [
+				"tests/catalog-auth.test.vitest.mts",
+				"tests/catalog.test.vitest.mts"
+			],
+			"(anonymous_3)": [
+				"tests/catalog.test.vitest.mts"
+			],
+			"withOtp": [
+				"tests/catalog-auth.test.vitest.mts",
+				"tests/catalog.test.vitest.mts"
+			],
+			"(anonymous_5)": [
+				"tests/catalog.test.vitest.mts"
+			],
+			"(anonymous_6)": [
+				"tests/catalog-auth.test.vitest.mts",
+				"tests/catalog.test.vitest.mts"
+			],
+			"(anonymous_7)": [
+				"tests/catalog.test.vitest.mts"
+			]
+		},
+		"src/core/config.ts": {
+			"parseConfigLib": [
+				"tests/config-lib.test.vitest.mts",
+				"tests/config.test.vitest.mts"
+			],
+			"(anonymous_1)": [
+				"tests/config-lib.test.vitest.mts",
+				"tests/config.test.vitest.mts"
+			],
+			"(anonymous_2)": [
+				"tests/config-lib.test.vitest.mts",
+				"tests/config.test.vitest.mts"
+			],
+			"(anonymous_3)": [
+				"tests/config-lib.test.vitest.mts",
+				"tests/config.test.vitest.mts"
+			]
+		},
+		"src/core/denylist.ts": {
+			"(anonymous_0)": [
+				"tests/config-lib.test.vitest.mts",
+				"tests/config.test.vitest.mts",
+				"tests/core-boundary.test.vitest.mts",
+				"tests/otp-router.test.vitest.mts",
+				"tests/router-seams.test.vitest.mts",
+				"tests/router-tokens.test.vitest.mts",
+				"tests/router.test.vitest.mts",
+				"tests/write-verbs.test.vitest.mts"
+			],
+			"deniedReason": [
+				"tests/config-lib.test.vitest.mts",
+				"tests/config.test.vitest.mts",
+				"tests/write-verbs.test.vitest.mts"
+			]
+		},
+		"src/core/index.ts": {},
+		"src/core/invoke.ts": {
+			"constructor": [
+				"tests/invoke-e2e.test.vitest.mts",
+				"tests/invoke.test.vitest.mts"
+			],
+			"toolOfRequest": [
+				"tests/invoke.test.vitest.mts"
+			],
+			"checkOpAgainstManifest": [
+				"tests/invoke.test.vitest.mts"
+			],
+			"perCallUpstream": [
+				"tests/invoke.test.vitest.mts"
+			],
+			"forward": [
+				"tests/invoke.test.vitest.mts"
+			],
+			"(anonymous_5)": [],
+			"createBroker": [
+				"tests/invoke-e2e.test.vitest.mts",
+				"tests/invoke.test.vitest.mts"
+			],
+			"(anonymous_7)": [
+				"tests/invoke-e2e.test.vitest.mts",
+				"tests/invoke.test.vitest.mts"
+			],
+			"(anonymous_8)": [],
+			"(anonymous_9)": [
+				"tests/invoke.test.vitest.mts"
+			],
+			"availabilityProblem": [
+				"tests/invoke-e2e.test.vitest.mts",
+				"tests/invoke.test.vitest.mts"
+			]
+		},
+		"src/core/manifest.ts": {
+			"gated": [
+				"tests/catalog-auth.test.vitest.mts",
+				"tests/catalog.test.vitest.mts",
+				"tests/core-boundary.test.vitest.mts",
+				"tests/ghcr-push.test.vitest.mts",
+				"tests/invoke-e2e.test.vitest.mts",
+				"tests/invoke.test.vitest.mts",
+				"tests/manifest-policy.test.vitest.mts",
+				"tests/otp-router.test.vitest.mts",
+				"tests/router-seams.test.vitest.mts",
+				"tests/router-tokens.test.vitest.mts",
+				"tests/router.test.vitest.mts"
+			],
+			"permissivePolicy": [
+				"tests/manifest-policy.test.vitest.mts",
+				"tests/otp-router.test.vitest.mts",
+				"tests/router-seams.test.vitest.mts",
+				"tests/router-tokens.test.vitest.mts",
+				"tests/router.test.vitest.mts"
+			],
+			"strictPolicy": [
+				"tests/invoke-e2e.test.vitest.mts",
+				"tests/invoke.test.vitest.mts",
+				"tests/manifest-policy.test.vitest.mts"
+			]
+		},
+		"src/core/otp-policy.ts": {
+			"isGated": [
+				"tests/catalog-auth.test.vitest.mts",
+				"tests/catalog.test.vitest.mts",
+				"tests/invoke-e2e.test.vitest.mts",
+				"tests/invoke.test.vitest.mts",
+				"tests/otp-gate.test.vitest.mts",
+				"tests/otp-machine-pin.test.vitest.mts",
+				"tests/otp-router.test.vitest.mts",
+				"tests/router-seams.test.vitest.mts",
+				"tests/router-tokens.test.vitest.mts",
+				"tests/router.test.vitest.mts"
+			],
+			"windowText": [
+				"tests/catalog-auth.test.vitest.mts",
+				"tests/catalog.test.vitest.mts",
+				"tests/otp-gate.test.vitest.mts",
+				"tests/otp-router.test.vitest.mts"
+			],
+			"otpSettings": [
+				"tests/catalog-auth.test.vitest.mts",
+				"tests/catalog.test.vitest.mts",
+				"tests/otp-gate.test.vitest.mts",
+				"tests/otp-machine-pin.test.vitest.mts",
+				"tests/otp-router.test.vitest.mts",
+				"tests/otp-seed-pin.test.vitest.mts",
+				"tests/router-seams.test.vitest.mts",
+				"tests/router-tokens.test.vitest.mts",
+				"tests/router.test.vitest.mts"
+			]
+		},
+		"src/core/router-core.ts": {
+			"client": [
+				"tests/invoke-e2e.test.vitest.mts",
+				"tests/invoke.test.vitest.mts",
+				"tests/otp-router.test.vitest.mts",
+				"tests/router.test.vitest.mts"
+			],
+			"indexTools": [
+				"tests/config.test.vitest.mts",
+				"tests/invoke-e2e.test.vitest.mts",
+				"tests/invoke.test.vitest.mts",
+				"tests/otp-router.test.vitest.mts",
+				"tests/router-seams.test.vitest.mts",
+				"tests/router-tokens.test.vitest.mts",
+				"tests/router.test.vitest.mts"
+			],
+			"(anonymous_2)": [
+				"tests/config.test.vitest.mts",
+				"tests/invoke-e2e.test.vitest.mts",
+				"tests/invoke.test.vitest.mts",
+				"tests/otp-router.test.vitest.mts",
+				"tests/router-seams.test.vitest.mts",
+				"tests/router-tokens.test.vitest.mts",
+				"tests/router.test.vitest.mts"
+			],
+			"creationOwner": [
+				"tests/otp-router.test.vitest.mts"
+			],
+			"refuseLogDeletion": [
+				"tests/otp-router.test.vitest.mts"
+			],
+			"extractOwner": [
+				"tests/invoke-e2e.test.vitest.mts",
+				"tests/invoke.test.vitest.mts",
+				"tests/otp-router.test.vitest.mts",
+				"tests/router-seams.test.vitest.mts",
+				"tests/router-tokens.test.vitest.mts",
+				"tests/router.test.vitest.mts"
+			],
+			"dispatchCall": [
+				"tests/invoke-e2e.test.vitest.mts",
+				"tests/invoke.test.vitest.mts",
+				"tests/otp-router.test.vitest.mts",
+				"tests/router-seams.test.vitest.mts",
+				"tests/router-tokens.test.vitest.mts",
+				"tests/router.test.vitest.mts"
+			],
+			"forwardCall": [
+				"tests/invoke-e2e.test.vitest.mts",
+				"tests/invoke.test.vitest.mts",
+				"tests/otp-router.test.vitest.mts",
+				"tests/router-seams.test.vitest.mts",
+				"tests/router-tokens.test.vitest.mts",
+				"tests/router.test.vitest.mts"
+			],
+			"dispatchCustom": [
+				"tests/invoke-e2e.test.vitest.mts",
+				"tests/invoke.test.vitest.mts",
+				"tests/otp-router.test.vitest.mts",
+				"tests/router-tokens.test.vitest.mts",
+				"tests/router.test.vitest.mts"
+			],
+			"makeJobLogsFetcher": [
+				"tests/router.test.vitest.mts"
+			],
+			"(anonymous_10)": [
+				"tests/router.test.vitest.mts"
+			],
+			"(anonymous_11)": [
+				"tests/router.test.vitest.mts"
+			],
+			"dispatchAugmented": [
+				"tests/invoke-e2e.test.vitest.mts",
+				"tests/invoke.test.vitest.mts",
+				"tests/router.test.vitest.mts"
+			],
+			"(anonymous_13)": [
+				"tests/router.test.vitest.mts"
+			],
+			"(anonymous_14)": [
+				"tests/router.test.vitest.mts"
+			],
+			"(anonymous_15)": [
+				"tests/router.test.vitest.mts"
+			],
+			"(anonymous_16)": [
+				"tests/router.test.vitest.mts"
+			]
+		},
+		"src/core/types.ts": {
+			"constructor": [
+				"tests/otp-gate.test.vitest.mts",
+				"tests/otp-machine-pin.test.vitest.mts",
+				"tests/otp-router.test.vitest.mts",
+				"tests/router-seams.test.vitest.mts"
+			]
+		},
+		"src/core/verbs/delete_branch.ts": {
+			"deleteBranch": [
+				"tests/router.test.vitest.mts",
+				"tests/write-verbs.test.vitest.mts"
+			],
+			"(anonymous_1)": [
+				"tests/write-verbs.test.vitest.mts"
+			]
+		},
+		"src/core/verbs/dismiss_alert.ts": {
+			"bodyFor": [
+				"tests/router.test.vitest.mts",
+				"tests/write-verbs.test.vitest.mts"
+			],
+			"dismissAlert": [
+				"tests/router.test.vitest.mts",
+				"tests/write-verbs.test.vitest.mts"
+			],
+			"(anonymous_2)": [
+				"tests/write-verbs.test.vitest.mts"
+			],
+			"(anonymous_3)": [
+				"tests/catalog-auth.test.vitest.mts",
+				"tests/catalog.test.vitest.mts",
+				"tests/config-lib.test.vitest.mts",
+				"tests/config.test.vitest.mts",
+				"tests/core-boundary.test.vitest.mts",
+				"tests/ghcr-push.test.vitest.mts",
+				"tests/invoke-e2e.test.vitest.mts",
+				"tests/invoke.test.vitest.mts",
+				"tests/manifest-policy.test.vitest.mts",
+				"tests/otp-router.test.vitest.mts",
+				"tests/router-seams.test.vitest.mts",
+				"tests/router-tokens.test.vitest.mts",
+				"tests/router.test.vitest.mts",
+				"tests/write-verbs.test.vitest.mts"
+			]
+		},
+		"src/core/verbs/ghcr/config.ts": {
+			"(anonymous_0)": [
+				"tests/config-lib.test.vitest.mts",
+				"tests/config.test.vitest.mts",
+				"tests/ghcr-config.test.vitest.mts"
+			],
+			"strictKeys": [
+				"tests/config-lib.test.vitest.mts",
+				"tests/config.test.vitest.mts",
+				"tests/ghcr-config.test.vitest.mts"
+			],
+			"(anonymous_2)": [
+				"tests/config-lib.test.vitest.mts",
+				"tests/config.test.vitest.mts",
+				"tests/ghcr-config.test.vitest.mts"
+			],
+			"(anonymous_3)": [
+				"tests/config-lib.test.vitest.mts",
+				"tests/config.test.vitest.mts",
+				"tests/ghcr-config.test.vitest.mts"
+			],
+			"parseGhcrConfig": [
+				"tests/config-lib.test.vitest.mts",
+				"tests/config.test.vitest.mts",
+				"tests/ghcr-config.test.vitest.mts"
+			],
+			"ghcrCredRefs": [
+				"tests/catalog.test.vitest.mts",
+				"tests/ghcr-config.test.vitest.mts",
+				"tests/invoke-e2e.test.vitest.mts",
+				"tests/router-seams.test.vitest.mts",
+				"tests/router.test.vitest.mts",
+				"tests/secrets.test.vitest.mts"
+			],
+			"(anonymous_6)": [
+				"tests/catalog.test.vitest.mts",
+				"tests/ghcr-config.test.vitest.mts",
+				"tests/invoke-e2e.test.vitest.mts",
+				"tests/router-seams.test.vitest.mts",
+				"tests/router.test.vitest.mts",
+				"tests/secrets.test.vitest.mts"
+			],
+			"imageGlobToRegExp": [
+				"tests/ghcr-config.test.vitest.mts",
+				"tests/ghcr-push.test.vitest.mts",
+				"tests/router-seams.test.vitest.mts",
+				"tests/router.test.vitest.mts"
+			],
+			"(anonymous_8)": [
+				"tests/ghcr-config.test.vitest.mts",
+				"tests/ghcr-push.test.vitest.mts",
+				"tests/router-seams.test.vitest.mts",
+				"tests/router.test.vitest.mts"
+			],
+			"imageAllowed": [
+				"tests/ghcr-config.test.vitest.mts",
+				"tests/ghcr-push.test.vitest.mts",
+				"tests/router-seams.test.vitest.mts",
+				"tests/router.test.vitest.mts"
+			],
+			"(anonymous_10)": [
+				"tests/ghcr-config.test.vitest.mts",
+				"tests/ghcr-push.test.vitest.mts",
+				"tests/router-seams.test.vitest.mts",
+				"tests/router.test.vitest.mts"
+			]
+		},
+		"src/core/verbs/ghcr/schemas.ts": {},
+		"src/core/verbs/issue_labels.ts": {
+			"(anonymous_0)": [
+				"tests/issue-labels.test.vitest.mts"
+			],
+			"toList": [
+				"tests/invoke-e2e.test.vitest.mts",
+				"tests/invoke.test.vitest.mts",
+				"tests/issue-labels.test.vitest.mts",
+				"tests/router.test.vitest.mts"
+			],
+			"(anonymous_2)": [
+				"tests/invoke-e2e.test.vitest.mts",
+				"tests/invoke.test.vitest.mts",
+				"tests/issue-labels.test.vitest.mts",
+				"tests/router.test.vitest.mts"
+			],
+			"(anonymous_3)": [
+				"tests/invoke-e2e.test.vitest.mts",
+				"tests/invoke.test.vitest.mts",
+				"tests/issue-labels.test.vitest.mts",
+				"tests/router.test.vitest.mts"
+			],
+			"dedupe": [
+				"tests/invoke-e2e.test.vitest.mts",
+				"tests/invoke.test.vitest.mts",
+				"tests/issue-labels.test.vitest.mts",
+				"tests/router.test.vitest.mts"
+			],
+			"(anonymous_5)": [
+				"tests/invoke-e2e.test.vitest.mts",
+				"tests/invoke.test.vitest.mts",
+				"tests/issue-labels.test.vitest.mts",
+				"tests/router.test.vitest.mts"
+			],
+			"statusOf": [
+				"tests/issue-labels.test.vitest.mts"
+			],
+			"(anonymous_7)": [
+				"tests/issue-labels.test.vitest.mts"
+			],
+			"(anonymous_8)": [
+				"tests/invoke-e2e.test.vitest.mts",
+				"tests/invoke.test.vitest.mts",
+				"tests/issue-labels.test.vitest.mts",
+				"tests/router.test.vitest.mts"
+			],
+			"(anonymous_9)": [
+				"tests/invoke-e2e.test.vitest.mts",
+				"tests/invoke.test.vitest.mts",
+				"tests/issue-labels.test.vitest.mts",
+				"tests/router.test.vitest.mts"
+			],
+			"validate": [
+				"tests/invoke-e2e.test.vitest.mts",
+				"tests/invoke.test.vitest.mts",
+				"tests/issue-labels.test.vitest.mts",
+				"tests/router.test.vitest.mts"
+			],
+			"(anonymous_11)": [
+				"tests/invoke-e2e.test.vitest.mts",
+				"tests/invoke.test.vitest.mts",
+				"tests/issue-labels.test.vitest.mts",
+				"tests/router.test.vitest.mts"
+			],
+			"(anonymous_12)": [
+				"tests/issue-labels.test.vitest.mts"
+			],
+			"(anonymous_13)": [
+				"tests/invoke-e2e.test.vitest.mts",
+				"tests/invoke.test.vitest.mts",
+				"tests/issue-labels.test.vitest.mts",
+				"tests/router.test.vitest.mts"
+			],
+			"issueLabels": [
+				"tests/invoke-e2e.test.vitest.mts",
+				"tests/invoke.test.vitest.mts",
+				"tests/issue-labels.test.vitest.mts",
+				"tests/router.test.vitest.mts"
+			],
+			"(anonymous_15)": [
+				"tests/invoke-e2e.test.vitest.mts",
+				"tests/invoke.test.vitest.mts",
+				"tests/issue-labels.test.vitest.mts",
+				"tests/router.test.vitest.mts"
+			],
+			"(anonymous_16)": [
+				"tests/issue-labels.test.vitest.mts"
+			],
+			"(anonymous_17)": [
+				"tests/issue-labels.test.vitest.mts"
+			],
+			"(anonymous_18)": [
+				"tests/invoke-e2e.test.vitest.mts",
+				"tests/invoke.test.vitest.mts",
+				"tests/issue-labels.test.vitest.mts",
+				"tests/router.test.vitest.mts"
+			],
+			"(anonymous_19)": [
+				"tests/invoke-e2e.test.vitest.mts",
+				"tests/invoke.test.vitest.mts",
+				"tests/issue-labels.test.vitest.mts",
+				"tests/router.test.vitest.mts"
+			],
+			"(anonymous_20)": [
+				"tests/invoke-e2e.test.vitest.mts",
+				"tests/invoke.test.vitest.mts",
+				"tests/issue-labels.test.vitest.mts",
+				"tests/router.test.vitest.mts"
+			],
+			"(anonymous_21)": [
+				"tests/issue-labels.test.vitest.mts"
+			],
+			"(anonymous_22)": [
+				"tests/issue-labels.test.vitest.mts"
+			],
+			"result": [
+				"tests/invoke-e2e.test.vitest.mts",
+				"tests/invoke.test.vitest.mts",
+				"tests/issue-labels.test.vitest.mts",
+				"tests/router.test.vitest.mts"
+			],
+			"(anonymous_24)": [
+				"tests/invoke-e2e.test.vitest.mts",
+				"tests/invoke.test.vitest.mts",
+				"tests/issue-labels.test.vitest.mts",
+				"tests/router.test.vitest.mts"
+			],
+			"(anonymous_25)": [
+				"tests/issue-labels.test.vitest.mts"
+			],
+			"(anonymous_26)": [
+				"tests/catalog-auth.test.vitest.mts",
+				"tests/catalog.test.vitest.mts",
+				"tests/config-lib.test.vitest.mts",
+				"tests/config.test.vitest.mts",
+				"tests/core-boundary.test.vitest.mts",
+				"tests/ghcr-push.test.vitest.mts",
+				"tests/invoke-e2e.test.vitest.mts",
+				"tests/invoke.test.vitest.mts",
+				"tests/issue-labels.test.vitest.mts",
+				"tests/manifest-policy.test.vitest.mts",
+				"tests/otp-router.test.vitest.mts",
+				"tests/router-seams.test.vitest.mts",
+				"tests/router-tokens.test.vitest.mts",
+				"tests/router.test.vitest.mts"
+			]
+		},
+		"src/core/verbs/link_issue.ts": {
+			"linkIssue": [
+				"tests/verbs.test.vitest.mts"
+			]
+		},
+		"src/core/verbs/lockfile.ts": {
+			"lockfileKind": [
+				"tests/alert-status.test.vitest.mts",
+				"tests/lockfile.test.vitest.mts"
+			],
+			"lockfileCandidates": [
+				"tests/alert-status.test.vitest.mts",
+				"tests/lockfile.test.vitest.mts"
+			],
+			"npmVersions": [
+				"tests/alert-status.test.vitest.mts",
+				"tests/lockfile.test.vitest.mts"
+			],
+			"(anonymous_3)": [
+				"tests/lockfile.test.vitest.mts"
+			],
+			"pnpmVersions": [
+				"tests/alert-status.test.vitest.mts",
+				"tests/lockfile.test.vitest.mts"
+			],
+			"yarnVersions": [
+				"tests/lockfile.test.vitest.mts"
+			],
+			"(anonymous_6)": [
+				"tests/lockfile.test.vitest.mts"
+			],
+			"(anonymous_7)": [
+				"tests/lockfile.test.vitest.mts"
+			],
+			"installedVersions": [
+				"tests/alert-status.test.vitest.mts",
+				"tests/lockfile.test.vitest.mts"
+			],
+			"parseVersion": [
+				"tests/alert-status.test.vitest.mts",
+				"tests/lockfile.test.vitest.mts"
+			],
+			"comparePre": [
+				"tests/alert-status.test.vitest.mts",
+				"tests/lockfile.test.vitest.mts"
+			],
+			"compareVersions": [
+				"tests/alert-status.test.vitest.mts",
+				"tests/lockfile.test.vitest.mts"
+			],
+			"inRange": [
+				"tests/alert-status.test.vitest.mts",
+				"tests/lockfile.test.vitest.mts"
+			],
+			"anyVulnerable": [
+				"tests/alert-status.test.vitest.mts",
+				"tests/lockfile.test.vitest.mts"
+			]
+		},
+		"src/core/verbs/minimize_comment.ts": {
+			"nodeIdOf": [
+				"tests/router.test.vitest.mts",
+				"tests/write-verbs.test.vitest.mts"
+			],
+			"minimizeComment": [
+				"tests/router.test.vitest.mts",
+				"tests/write-verbs.test.vitest.mts"
+			]
+		},
+		"src/core/verbs/npm-registry.ts": {
+			"constructor": [
+				"tests/npm-scaffold.test.vitest.mts"
+			],
+			"constructor_2": [
+				"tests/dependents.test.vitest.mts",
+				"tests/npm-scaffold.test.vitest.mts"
+			],
+			"escapePackageName": [
+				"tests/dependents.test.vitest.mts",
+				"tests/invoke.test.vitest.mts",
+				"tests/npm-scaffold.test.vitest.mts",
+				"tests/router.test.vitest.mts"
+			],
+			"errorDetail": [
+				"tests/dependents.test.vitest.mts",
+				"tests/npm-scaffold.test.vitest.mts",
+				"tests/router.test.vitest.mts"
+			],
+			"(anonymous_4)": [
+				"tests/dependents.test.vitest.mts",
+				"tests/npm-scaffold.test.vitest.mts",
+				"tests/router.test.vitest.mts"
+			],
+			"constructor_3": [
+				"tests/invoke.test.vitest.mts",
+				"tests/npm-scaffold.test.vitest.mts",
+				"tests/otp-router.test.vitest.mts",
+				"tests/router.test.vitest.mts"
+			],
+			"registry": [
+				"tests/npm-scaffold.test.vitest.mts",
+				"tests/router.test.vitest.mts"
+			],
+			"send": [
+				"tests/invoke.test.vitest.mts",
+				"tests/npm-scaffold.test.vitest.mts",
+				"tests/router.test.vitest.mts"
+			],
+			"packument": [
+				"tests/invoke.test.vitest.mts",
+				"tests/npm-scaffold.test.vitest.mts",
+				"tests/router.test.vitest.mts"
+			],
+			"publish": [
+				"tests/npm-scaffold.test.vitest.mts",
+				"tests/router.test.vitest.mts"
+			],
+			"addGithubTrust": [
+				"tests/npm-scaffold.test.vitest.mts"
+			],
+			"listTrust": [
+				"tests/npm-scaffold.test.vitest.mts"
+			],
+			"(anonymous_12)": [
+				"tests/npm-scaffold.test.vitest.mts"
+			],
+			"latestVersion": [
+				"tests/dependents.test.vitest.mts",
+				"tests/invoke.test.vitest.mts",
+				"tests/router.test.vitest.mts"
+			]
+		},
+		"src/core/verbs/npm-tarball.ts": {
+			"header": [
+				"tests/npm-scaffold.test.vitest.mts",
+				"tests/router.test.vitest.mts"
+			],
+			"(anonymous_1)": [
+				"tests/npm-scaffold.test.vitest.mts",
+				"tests/router.test.vitest.mts"
+			],
+			"(anonymous_2)": [
+				"tests/npm-scaffold.test.vitest.mts",
+				"tests/router.test.vitest.mts"
+			],
+			"buildTarball": [
+				"tests/npm-scaffold.test.vitest.mts",
+				"tests/router.test.vitest.mts"
+			],
+			"tarballDigests": [
+				"tests/npm-scaffold.test.vitest.mts",
+				"tests/router.test.vitest.mts"
+			]
+		},
+		"src/core/verbs/npm_scaffold.ts": {
+			"(anonymous_0)": [
+				"tests/npm-scaffold.test.vitest.mts",
+				"tests/router.test.vitest.mts"
+			],
+			"timeField": [
+				"tests/npm-scaffold.test.vitest.mts"
+			],
+			"trustExpired": [
+				"tests/npm-scaffold.test.vitest.mts"
+			],
+			"(anonymous_3)": [
+				"tests/npm-scaffold.test.vitest.mts",
+				"tests/router.test.vitest.mts"
+			],
+			"validate": [
+				"tests/npm-scaffold.test.vitest.mts",
+				"tests/router.test.vitest.mts"
+			],
+			"(anonymous_5)": [
+				"tests/npm-scaffold.test.vitest.mts",
+				"tests/router.test.vitest.mts"
+			],
+			"(anonymous_6)": [
+				"tests/npm-scaffold.test.vitest.mts"
+			],
+			"statusOf": [
+				"tests/npm-scaffold.test.vitest.mts",
+				"tests/router.test.vitest.mts"
+			],
+			"repoFile": [
+				"tests/npm-scaffold.test.vitest.mts",
+				"tests/router.test.vitest.mts"
+			],
+			"branchExists": [
+				"tests/npm-scaffold.test.vitest.mts"
+			],
+			"checkRepo": [
+				"tests/npm-scaffold.test.vitest.mts",
+				"tests/router.test.vitest.mts"
+			],
+			"placeholderDocument": [
+				"tests/npm-scaffold.test.vitest.mts",
+				"tests/router.test.vitest.mts"
+			],
+			"npmScaffold": [
+				"tests/npm-scaffold.test.vitest.mts",
+				"tests/router.test.vitest.mts"
+			],
+			"(anonymous_13)": [
+				"tests/npm-scaffold.test.vitest.mts"
+			],
+			"(anonymous_14)": [
+				"tests/npm-scaffold.test.vitest.mts"
+			],
+			"(anonymous_15)": [
+				"tests/npm-scaffold.test.vitest.mts"
+			],
+			"(anonymous_16)": [
+				"tests/npm-scaffold.test.vitest.mts"
+			],
+			"(anonymous_17)": [
+				"tests/npm-scaffold.test.vitest.mts"
+			],
+			"(anonymous_18)": [
+				"tests/npm-scaffold.test.vitest.mts"
+			],
+			"(anonymous_19)": [
+				"tests/npm-scaffold.test.vitest.mts"
+			],
+			"(anonymous_20)": [
+				"tests/npm-scaffold.test.vitest.mts"
+			]
+		},
+		"src/core/verbs/otp_status.ts": {},
+		"src/core/verbs/release-analysis.ts": {
+			"commitType": [
+				"tests/release-changes.test.vitest.mts",
+				"tests/verb-helpers.test.vitest.mts"
+			],
+			"releaseCommitPrs": [
+				"tests/release-changes.test.vitest.mts",
+				"tests/verb-helpers.test.vitest.mts"
+			],
+			"mentionedPrs": [
+				"tests/release-changes.test.vitest.mts",
+				"tests/verb-helpers.test.vitest.mts"
+			],
+			"classifyOpenPr": [
+				"tests/verb-helpers.test.vitest.mts"
+			],
+			"(anonymous_4)": [
+				"tests/verb-helpers.test.vitest.mts"
+			],
+			"assessFreshness": [
+				"tests/verb-helpers.test.vitest.mts"
+			],
+			"(anonymous_6)": [
+				"tests/verb-helpers.test.vitest.mts"
+			],
+			"(anonymous_7)": [
+				"tests/verb-helpers.test.vitest.mts"
+			],
+			"(anonymous_8)": [
+				"tests/verb-helpers.test.vitest.mts"
+			],
+			"(anonymous_9)": [
+				"tests/verb-helpers.test.vitest.mts"
+			],
+			"(anonymous_10)": [
+				"tests/verb-helpers.test.vitest.mts"
+			],
+			"decideVerdict": [
+				"tests/verb-helpers.test.vitest.mts"
+			],
+			"(anonymous_12)": [
+				"tests/verb-helpers.test.vitest.mts"
+			],
+			"(anonymous_13)": [
+				"tests/verb-helpers.test.vitest.mts"
+			],
+			"(anonymous_14)": [
+				"tests/verb-helpers.test.vitest.mts"
+			],
+			"(anonymous_15)": [
+				"tests/verb-helpers.test.vitest.mts"
+			],
+			"decodeContent": [
+				"tests/verb-helpers.test.vitest.mts"
+			],
+			"getText": [
+				"tests/verb-helpers.test.vitest.mts"
+			],
+			"analyzeRelease": [
+				"tests/verb-helpers.test.vitest.mts"
+			],
+			"(anonymous_19)": [
+				"tests/verb-helpers.test.vitest.mts"
+			],
+			"escapeRegExp": [
+				"tests/verb-helpers.test.vitest.mts"
+			]
+		},
+		"src/core/verbs/repo-tier.ts": {
+			"getOrUndefined": [
+				"tests/dependents.test.vitest.mts",
+				"tests/verb-helpers.test.vitest.mts"
+			],
+			"classifyRepo": [
+				"tests/dependents.test.vitest.mts",
+				"tests/verb-helpers.test.vitest.mts"
+			],
+			"(anonymous_2)": [
+				"tests/dependents.test.vitest.mts",
+				"tests/verb-helpers.test.vitest.mts"
+			]
+		},
+		"src/core/verbs/report_alert_status.ts": {
+			"isUnavailable": [
+				"tests/alert-status.test.vitest.mts"
+			],
+			"getOrUndefined": [
+				"tests/alert-status.test.vitest.mts"
+			],
+			"escapeRegExp": [
+				"tests/alert-status.test.vitest.mts"
+			],
+			"isDependencyPr": [
+				"tests/alert-status.test.vitest.mts"
+			],
+			"mentions": [
+				"tests/alert-status.test.vitest.mts"
+			],
+			"decode": [
+				"tests/alert-status.test.vitest.mts"
+			],
+			"reportAlertStatus": [
+				"tests/alert-status.test.vitest.mts",
+				"tests/router.test.vitest.mts"
+			],
+			"(anonymous_7)": [
+				"tests/alert-status.test.vitest.mts",
+				"tests/router.test.vitest.mts"
+			],
+			"(anonymous_8)": [
+				"tests/alert-status.test.vitest.mts",
+				"tests/router.test.vitest.mts"
+			],
+			"(anonymous_9)": [
+				"tests/alert-status.test.vitest.mts",
+				"tests/router.test.vitest.mts"
+			],
+			"(anonymous_10)": [
+				"tests/alert-status.test.vitest.mts"
+			],
+			"(anonymous_11)": [
+				"tests/alert-status.test.vitest.mts"
+			],
+			"(anonymous_12)": [
+				"tests/alert-status.test.vitest.mts"
+			],
+			"(anonymous_13)": [
+				"tests/alert-status.test.vitest.mts"
+			],
+			"classifyRepoAlerts": [
+				"tests/alert-status.test.vitest.mts"
+			],
+			"(anonymous_15)": [
+				"tests/alert-status.test.vitest.mts"
+			],
+			"(anonymous_16)": [
+				"tests/alert-status.test.vitest.mts"
+			],
+			"(anonymous_17)": [
+				"tests/alert-status.test.vitest.mts"
+			],
+			"(anonymous_18)": [
+				"tests/alert-status.test.vitest.mts"
+			],
+			"(anonymous_19)": [
+				"tests/alert-status.test.vitest.mts"
+			],
+			"(anonymous_20)": [
+				"tests/alert-status.test.vitest.mts"
+			],
+			"(anonymous_21)": [
+				"tests/alert-status.test.vitest.mts"
+			],
+			"(anonymous_22)": [
+				"tests/alert-status.test.vitest.mts"
+			],
+			"(anonymous_23)": [
+				"tests/alert-status.test.vitest.mts"
+			],
+			"(anonymous_24)": [
+				"tests/alert-status.test.vitest.mts"
+			],
+			"(anonymous_25)": [
+				"tests/alert-status.test.vitest.mts"
+			],
+			"(anonymous_26)": [
+				"tests/alert-status.test.vitest.mts"
+			],
+			"(anonymous_27)": [
+				"tests/alert-status.test.vitest.mts"
+			],
+			"(anonymous_28)": [
+				"tests/alert-status.test.vitest.mts"
+			],
+			"(anonymous_29)": [
+				"tests/alert-status.test.vitest.mts"
+			],
+			"(anonymous_30)": [
+				"tests/alert-status.test.vitest.mts"
+			],
+			"(anonymous_31)": [
+				"tests/alert-status.test.vitest.mts"
+			],
+			"(anonymous_32)": [
+				"tests/alert-status.test.vitest.mts"
+			],
+			"(anonymous_33)": [
+				"tests/alert-status.test.vitest.mts"
+			],
+			"(anonymous_34)": [
+				"tests/alert-status.test.vitest.mts"
+			],
+			"(anonymous_35)": [
+				"tests/alert-status.test.vitest.mts"
+			]
+		},
+		"src/core/verbs/report_ci_status.ts": {
+			"classify": [
+				"tests/router.test.vitest.mts",
+				"tests/verbs.test.vitest.mts"
+			],
+			"stepDurationMs": [
+				"tests/verbs.test.vitest.mts"
+			],
+			"truncationFrom": [
+				"tests/router.test.vitest.mts",
+				"tests/verbs.test.vitest.mts"
+			],
+			"computeForPull": [
+				"tests/router.test.vitest.mts",
+				"tests/verbs.test.vitest.mts"
+			],
+			"(anonymous_4)": [
+				"tests/router.test.vitest.mts",
+				"tests/verbs.test.vitest.mts"
+			],
+			"(anonymous_5)": [
+				"tests/router.test.vitest.mts",
+				"tests/verbs.test.vitest.mts"
+			],
+			"(anonymous_6)": [
+				"tests/verbs.test.vitest.mts"
+			],
+			"(anonymous_7)": [
+				"tests/verbs.test.vitest.mts"
+			],
+			"clampVerbosity": [
+				"tests/router.test.vitest.mts",
+				"tests/verbs.test.vitest.mts"
+			],
+			"ciStatusForHeadSha": [
+				"tests/router.test.vitest.mts"
+			],
+			"ciStatusForHeads": [
+				"tests/router.test.vitest.mts",
+				"tests/verbs.test.vitest.mts"
+			],
+			"reportCiStatus": [
+				"tests/router.test.vitest.mts",
+				"tests/verbs.test.vitest.mts"
+			]
+		},
+		"src/core/verbs/report_custom_properties.ts": {
+			"(anonymous_0)": [
+				"tests/custom-properties.test.vitest.mts",
+				"tests/router.test.vitest.mts"
+			],
+			"(anonymous_1)": [
+				"tests/custom-properties.test.vitest.mts",
+				"tests/router.test.vitest.mts"
+			],
+			"filterProperties": [
+				"tests/custom-properties.test.vitest.mts",
+				"tests/router.test.vitest.mts"
+			],
+			"permissionHint": [
+				"tests/custom-properties.test.vitest.mts"
+			],
+			"reportCustomProperties": [
+				"tests/custom-properties.test.vitest.mts",
+				"tests/router.test.vitest.mts"
+			]
+		},
+		"src/core/verbs/report_dependents.ts": {
+			"manifestVersion": [
+				"tests/dependents.test.vitest.mts"
+			],
+			"parseVersion": [
+				"tests/dependents.test.vitest.mts"
+			],
+			"(anonymous_2)": [
+				"tests/dependents.test.vitest.mts"
+			],
+			"isBehind": [
+				"tests/dependents.test.vitest.mts"
+			],
+			"resolveNpmLock": [
+				"tests/dependents.test.vitest.mts"
+			],
+			"resolvePnpmLock": [
+				"tests/dependents.test.vitest.mts"
+			],
+			"readFile": [
+				"tests/dependents.test.vitest.mts"
+			],
+			"scanBranch": [
+				"tests/dependents.test.vitest.mts"
+			],
+			"listDevBranches": [
+				"tests/dependents.test.vitest.mts",
+				"tests/router.test.vitest.mts"
+			],
+			"(anonymous_9)": [
+				"tests/dependents.test.vitest.mts"
+			],
+			"reportDependents": [
+				"tests/dependents.test.vitest.mts",
+				"tests/router.test.vitest.mts"
+			],
+			"(anonymous_11)": [
+				"tests/dependents.test.vitest.mts"
+			],
+			"(anonymous_12)": [
+				"tests/dependents.test.vitest.mts"
+			],
+			"(anonymous_13)": [
+				"tests/dependents.test.vitest.mts"
+			],
+			"(anonymous_14)": [
+				"tests/dependents.test.vitest.mts"
+			],
+			"(anonymous_15)": [
+				"tests/dependents.test.vitest.mts"
+			]
+		},
+		"src/core/verbs/report_release_changes.ts": {
+			"parseConventional": [
+				"tests/release-changes.test.vitest.mts"
+			],
+			"revertedPr": [
+				"tests/release-changes.test.vitest.mts"
+			],
+			"closingIssues": [
+				"tests/release-changes.test.vitest.mts"
+			],
+			"breakingHints": [
+				"tests/release-changes.test.vitest.mts"
+			],
+			"(anonymous_4)": [
+				"tests/release-changes.test.vitest.mts"
+			],
+			"sectionsFromLabels": [
+				"tests/release-changes.test.vitest.mts"
+			],
+			"sectionFromType": [
+				"tests/release-changes.test.vitest.mts"
+			],
+			"sectionFor": [
+				"tests/release-changes.test.vitest.mts"
+			],
+			"isGenerated": [
+				"tests/release-changes.test.vitest.mts"
+			],
+			"exportKeys": [
+				"tests/release-changes.test.vitest.mts"
+			],
+			"(anonymous_10)": [
+				"tests/release-changes.test.vitest.mts"
+			],
+			"(anonymous_11)": [
+				"tests/release-changes.test.vitest.mts"
+			],
+			"lockedVersion": [
+				"tests/release-changes.test.vitest.mts"
+			],
+			"dependencyChanges": [
+				"tests/release-changes.test.vitest.mts"
+			],
+			"packageJsonDelta": [
+				"tests/release-changes.test.vitest.mts"
+			],
+			"(anonymous_15)": [
+				"tests/release-changes.test.vitest.mts"
+			],
+			"(anonymous_16)": [
+				"tests/release-changes.test.vitest.mts"
+			],
+			"(anonymous_17)": [
+				"tests/release-changes.test.vitest.mts"
+			],
+			"(anonymous_18)": [
+				"tests/release-changes.test.vitest.mts"
+			],
+			"emptyGroups": [
+				"tests/release-changes.test.vitest.mts",
+				"tests/router.test.vitest.mts"
+			],
+			"releaseType": [
+				"tests/release-changes.test.vitest.mts"
+			],
+			"(anonymous_21)": [
+				"tests/release-changes.test.vitest.mts"
+			],
+			"buildSkeleton": [
+				"tests/release-changes.test.vitest.mts"
+			],
+			"(anonymous_23)": [
+				"tests/release-changes.test.vitest.mts"
+			],
+			"(anonymous_24)": [
+				"tests/release-changes.test.vitest.mts"
+			],
+			"getRaw": [
+				"tests/release-changes.test.vitest.mts"
+			],
+			"getJson": [
+				"tests/release-changes.test.vitest.mts"
+			],
+			"findText": [
+				"tests/release-changes.test.vitest.mts"
+			],
+			"(anonymous_28)": [
+				"tests/release-changes.test.vitest.mts"
+			],
+			"reportReleaseChanges": [
+				"tests/release-changes.test.vitest.mts",
+				"tests/router.test.vitest.mts"
+			],
+			"(anonymous_30)": [
+				"tests/release-changes.test.vitest.mts"
+			],
+			"(anonymous_31)": [
+				"tests/release-changes.test.vitest.mts"
+			],
+			"(anonymous_32)": [
+				"tests/release-changes.test.vitest.mts"
+			],
+			"(anonymous_33)": [
+				"tests/release-changes.test.vitest.mts"
+			],
+			"(anonymous_34)": [
+				"tests/release-changes.test.vitest.mts"
+			],
+			"(anonymous_35)": [
+				"tests/release-changes.test.vitest.mts"
+			],
+			"(anonymous_36)": [
+				"tests/release-changes.test.vitest.mts"
+			],
+			"(anonymous_37)": [
+				"tests/release-changes.test.vitest.mts"
+			],
+			"(anonymous_38)": [
+				"tests/release-changes.test.vitest.mts"
+			],
+			"(anonymous_39)": [
+				"tests/release-changes.test.vitest.mts"
+			],
+			"(anonymous_40)": [
+				"tests/release-changes.test.vitest.mts"
+			],
+			"(anonymous_41)": [
+				"tests/release-changes.test.vitest.mts"
+			],
+			"(anonymous_42)": [
+				"tests/release-changes.test.vitest.mts"
+			],
+			"(anonymous_43)": [
+				"tests/release-changes.test.vitest.mts"
+			],
+			"(anonymous_44)": [
+				"tests/release-changes.test.vitest.mts"
+			],
+			"(anonymous_45)": [
+				"tests/release-changes.test.vitest.mts"
+			],
+			"(anonymous_46)": [
+				"tests/release-changes.test.vitest.mts"
+			],
+			"(anonymous_47)": [
+				"tests/release-changes.test.vitest.mts"
+			],
+			"(anonymous_48)": [
+				"tests/release-changes.test.vitest.mts"
+			],
+			"(anonymous_49)": [
+				"tests/release-changes.test.vitest.mts"
+			]
+		},
+		"src/core/verbs/report_release_prs.ts": {
+			"parseReleaseVersion": [
+				"tests/release-changes.test.vitest.mts",
+				"tests/release-prs.test.vitest.mts",
+				"tests/verb-helpers.test.vitest.mts"
+			],
+			"changelogPaths": [
+				"tests/release-changes.test.vitest.mts",
+				"tests/release-prs.test.vitest.mts",
+				"tests/verb-helpers.test.vitest.mts"
+			],
+			"repoFromUrl": [
+				"tests/release-prs.test.vitest.mts",
+				"tests/verb-helpers.test.vitest.mts"
+			],
+			"findChangelog": [
+				"tests/release-prs.test.vitest.mts",
+				"tests/verb-helpers.test.vitest.mts"
+			],
+			"reportReleasePrs": [
+				"tests/release-prs.test.vitest.mts",
+				"tests/router.test.vitest.mts",
+				"tests/verb-helpers.test.vitest.mts"
+			],
+			"(anonymous_5)": [
+				"tests/release-prs.test.vitest.mts",
+				"tests/verb-helpers.test.vitest.mts"
+			],
+			"(anonymous_6)": [
+				"tests/release-prs.test.vitest.mts",
+				"tests/verb-helpers.test.vitest.mts"
+			],
+			"(anonymous_7)": [
+				"tests/release-prs.test.vitest.mts",
+				"tests/verb-helpers.test.vitest.mts"
+			],
+			"(anonymous_8)": [
+				"tests/release-prs.test.vitest.mts",
+				"tests/verb-helpers.test.vitest.mts"
+			]
+		},
+		"src/core/verbs/report_security_alerts.ts": {
+			"normalizeDependabot": [
+				"tests/alert-status.test.vitest.mts",
+				"tests/security-alerts.test.vitest.mts",
+				"tests/verb-helpers.test.vitest.mts"
+			],
+			"normalizeCodeql": [
+				"tests/security-alerts.test.vitest.mts"
+			],
+			"normalizeSecret": [
+				"tests/security-alerts.test.vitest.mts",
+				"tests/verb-helpers.test.vitest.mts"
+			],
+			"isUnavailable": [
+				"tests/security-alerts.test.vitest.mts"
+			],
+			"fetchRaw": [
+				"tests/router.test.vitest.mts",
+				"tests/security-alerts.test.vitest.mts",
+				"tests/verb-helpers.test.vitest.mts"
+			],
+			"severityRank": [
+				"tests/security-alerts.test.vitest.mts",
+				"tests/verb-helpers.test.vitest.mts"
+			],
+			"reportSecurityAlerts": [
+				"tests/router.test.vitest.mts",
+				"tests/security-alerts.test.vitest.mts",
+				"tests/verb-helpers.test.vitest.mts"
+			],
+			"(anonymous_7)": [
+				"tests/security-alerts.test.vitest.mts"
+			],
+			"(anonymous_8)": [
+				"tests/router.test.vitest.mts",
+				"tests/security-alerts.test.vitest.mts",
+				"tests/verb-helpers.test.vitest.mts"
+			],
+			"(anonymous_9)": [
+				"tests/verb-helpers.test.vitest.mts"
+			],
+			"(anonymous_10)": [
+				"tests/security-alerts.test.vitest.mts",
+				"tests/verb-helpers.test.vitest.mts"
+			],
+			"(anonymous_11)": [
+				"tests/security-alerts.test.vitest.mts",
+				"tests/verb-helpers.test.vitest.mts"
+			]
+		},
+		"src/core/verbs/report_unlabeled.ts": {
+			"listUnlabeledIssues": [
+				"tests/router.test.vitest.mts",
+				"tests/verbs.test.vitest.mts"
+			],
+			"(anonymous_1)": [
+				"tests/verbs.test.vitest.mts"
+			],
+			"(anonymous_2)": [
+				"tests/verbs.test.vitest.mts"
+			],
+			"(anonymous_3)": [
+				"tests/verbs.test.vitest.mts"
+			],
+			"listUnlabeledPulls": [
+				"tests/router.test.vitest.mts",
+				"tests/verbs.test.vitest.mts"
+			],
+			"(anonymous_5)": [
+				"tests/verbs.test.vitest.mts"
+			],
+			"(anonymous_6)": [
+				"tests/verbs.test.vitest.mts"
+			],
+			"(anonymous_7)": [
+				"tests/verbs.test.vitest.mts"
+			],
+			"toUnlabeledItem": [
+				"tests/verbs.test.vitest.mts"
+			],
+			"reportUnlabeled": [
+				"tests/router.test.vitest.mts",
+				"tests/verbs.test.vitest.mts"
+			]
+		},
+		"src/core/verbs/rest-client.ts": {
+			"constructor": [
+				"tests/alert-status.test.vitest.mts",
+				"tests/custom-properties.test.vitest.mts",
+				"tests/dependents.test.vitest.mts",
+				"tests/release-changes.test.vitest.mts",
+				"tests/release-prs.test.vitest.mts",
+				"tests/rest-client.test.vitest.mts",
+				"tests/router.test.vitest.mts",
+				"tests/security-alerts.test.vitest.mts",
+				"tests/verb-helpers.test.vitest.mts",
+				"tests/verbs.test.vitest.mts"
+			],
+			"constructor_2": [
+				"tests/alert-status.test.vitest.mts",
+				"tests/custom-properties.test.vitest.mts",
+				"tests/dependents.test.vitest.mts",
+				"tests/release-changes.test.vitest.mts",
+				"tests/release-prs.test.vitest.mts",
+				"tests/rest-client.test.vitest.mts",
+				"tests/security-alerts.test.vitest.mts",
+				"tests/verb-helpers.test.vitest.mts",
+				"tests/verbs.test.vitest.mts"
+			],
+			"constructor_3": [
+				"tests/alert-status.test.vitest.mts",
+				"tests/custom-properties.test.vitest.mts",
+				"tests/dependents.test.vitest.mts",
+				"tests/release-changes.test.vitest.mts",
+				"tests/release-prs.test.vitest.mts",
+				"tests/rest-client.test.vitest.mts",
+				"tests/router.test.vitest.mts",
+				"tests/security-alerts.test.vitest.mts",
+				"tests/verb-helpers.test.vitest.mts",
+				"tests/verbs.test.vitest.mts"
+			],
+			"spend": [
+				"tests/alert-status.test.vitest.mts",
+				"tests/custom-properties.test.vitest.mts",
+				"tests/dependents.test.vitest.mts",
+				"tests/release-changes.test.vitest.mts",
+				"tests/release-prs.test.vitest.mts",
+				"tests/rest-client.test.vitest.mts",
+				"tests/router.test.vitest.mts",
+				"tests/security-alerts.test.vitest.mts",
+				"tests/verb-helpers.test.vitest.mts",
+				"tests/verbs.test.vitest.mts"
+			],
+			"looksRateLimited": [
+				"tests/alert-status.test.vitest.mts",
+				"tests/custom-properties.test.vitest.mts",
+				"tests/dependents.test.vitest.mts",
+				"tests/release-changes.test.vitest.mts",
+				"tests/release-prs.test.vitest.mts",
+				"tests/rest-client.test.vitest.mts",
+				"tests/security-alerts.test.vitest.mts",
+				"tests/verbs.test.vitest.mts"
+			],
+			"doRequest": [
+				"tests/alert-status.test.vitest.mts",
+				"tests/custom-properties.test.vitest.mts",
+				"tests/dependents.test.vitest.mts",
+				"tests/release-changes.test.vitest.mts",
+				"tests/release-prs.test.vitest.mts",
+				"tests/rest-client.test.vitest.mts",
+				"tests/router.test.vitest.mts",
+				"tests/security-alerts.test.vitest.mts",
+				"tests/verb-helpers.test.vitest.mts",
+				"tests/verbs.test.vitest.mts"
+			],
+			"req": [
+				"tests/alert-status.test.vitest.mts",
+				"tests/custom-properties.test.vitest.mts",
+				"tests/release-changes.test.vitest.mts",
+				"tests/rest-client.test.vitest.mts",
+				"tests/router.test.vitest.mts",
+				"tests/security-alerts.test.vitest.mts",
+				"tests/verb-helpers.test.vitest.mts",
+				"tests/verbs.test.vitest.mts"
+			],
+			"(anonymous_7)": [
+				"tests/alert-status.test.vitest.mts",
+				"tests/custom-properties.test.vitest.mts",
+				"tests/release-changes.test.vitest.mts",
+				"tests/rest-client.test.vitest.mts",
+				"tests/router.test.vitest.mts",
+				"tests/security-alerts.test.vitest.mts",
+				"tests/verb-helpers.test.vitest.mts",
+				"tests/verbs.test.vitest.mts"
+			],
+			"reqOne": [
+				"tests/alert-status.test.vitest.mts",
+				"tests/custom-properties.test.vitest.mts",
+				"tests/dependents.test.vitest.mts",
+				"tests/release-changes.test.vitest.mts",
+				"tests/release-prs.test.vitest.mts",
+				"tests/rest-client.test.vitest.mts",
+				"tests/router.test.vitest.mts",
+				"tests/verb-helpers.test.vitest.mts",
+				"tests/verbs.test.vitest.mts"
+			],
+			"paginate": [
+				"tests/alert-status.test.vitest.mts",
+				"tests/custom-properties.test.vitest.mts",
+				"tests/release-changes.test.vitest.mts",
+				"tests/rest-client.test.vitest.mts",
+				"tests/router.test.vitest.mts",
+				"tests/security-alerts.test.vitest.mts",
+				"tests/verb-helpers.test.vitest.mts",
+				"tests/verbs.test.vitest.mts"
+			],
+			"paginateAfter": [
+				"tests/alert-status.test.vitest.mts",
+				"tests/rest-client.test.vitest.mts",
+				"tests/router.test.vitest.mts",
+				"tests/security-alerts.test.vitest.mts",
+				"tests/verb-helpers.test.vitest.mts"
+			],
+			"listOwnerRepos": [
+				"tests/alert-status.test.vitest.mts",
+				"tests/rest-client.test.vitest.mts",
+				"tests/security-alerts.test.vitest.mts",
+				"tests/verbs.test.vitest.mts"
+			],
+			"(anonymous_12)": [
+				"tests/alert-status.test.vitest.mts",
+				"tests/rest-client.test.vitest.mts",
+				"tests/security-alerts.test.vitest.mts",
+				"tests/verbs.test.vitest.mts"
+			],
+			"(anonymous_13)": [
+				"tests/alert-status.test.vitest.mts",
+				"tests/rest-client.test.vitest.mts",
+				"tests/security-alerts.test.vitest.mts",
+				"tests/verbs.test.vitest.mts"
+			]
+		},
+		"src/core/verbs/review_thread.ts": {
+			"resolveReviewThread": [
+				"tests/router.test.vitest.mts",
+				"tests/verbs.test.vitest.mts"
+			],
+			"replyReviewThread": [
+				"tests/router.test.vitest.mts",
+				"tests/verbs.test.vitest.mts"
+			]
+		},
+		"src/denylist.ts": {},
+		"src/invoke.ts": {},
+		"src/manifest.ts": {},
+		"src/otp/gate.ts": {
+			"unlockCommand": [
+				"tests/otp-gate.test.vitest.mts",
+				"tests/otp-machine-pin.test.vitest.mts",
+				"tests/otp-router.test.vitest.mts"
+			],
+			"machineConfig": [
+				"tests/otp-gate.test.vitest.mts",
+				"tests/otp-machine-pin.test.vitest.mts",
+				"tests/otp-router.test.vitest.mts",
+				"tests/otp-seed-pin.test.vitest.mts",
+				"tests/router-seams.test.vitest.mts",
+				"tests/router-tokens.test.vitest.mts",
+				"tests/router.test.vitest.mts"
+			],
+			"otpAuditRow": [
+				"tests/otp-gate.test.vitest.mts",
+				"tests/otp-machine-pin.test.vitest.mts",
+				"tests/otp-router.test.vitest.mts"
+			],
+			"userRecord": [
+				"tests/otp-gate.test.vitest.mts",
+				"tests/otp-machine-pin.test.vitest.mts",
+				"tests/otp-router.test.vitest.mts",
+				"tests/otp-seed-pin.test.vitest.mts"
+			],
+			"constructor": [
+				"tests/otp-gate.test.vitest.mts",
+				"tests/otp-machine-pin.test.vitest.mts",
+				"tests/otp-router.test.vitest.mts",
+				"tests/otp-seed-pin.test.vitest.mts",
+				"tests/router-seams.test.vitest.mts",
+				"tests/router-tokens.test.vitest.mts",
+				"tests/router.test.vitest.mts"
+			],
+			"enabled": [
+				"tests/otp-gate.test.vitest.mts",
+				"tests/otp-machine-pin.test.vitest.mts",
+				"tests/otp-router.test.vitest.mts",
+				"tests/router-seams.test.vitest.mts",
+				"tests/router-tokens.test.vitest.mts",
+				"tests/router.test.vitest.mts"
+			],
+			"hardLockRefusal": [
+				"tests/otp-gate.test.vitest.mts",
+				"tests/otp-router.test.vitest.mts",
+				"tests/router-seams.test.vitest.mts",
+				"tests/router-tokens.test.vitest.mts",
+				"tests/router.test.vitest.mts"
+			],
+			"personFor": [
+				"tests/otp-gate.test.vitest.mts",
+				"tests/otp-machine-pin.test.vitest.mts",
+				"tests/otp-router.test.vitest.mts",
+				"tests/otp-seed-pin.test.vitest.mts"
+			],
+			"(anonymous_8)": [
+				"tests/otp-gate.test.vitest.mts",
+				"tests/otp-machine-pin.test.vitest.mts",
+				"tests/otp-router.test.vitest.mts"
+			],
+			"(anonymous_9)": [
+				"tests/otp-gate.test.vitest.mts",
+				"tests/otp-machine-pin.test.vitest.mts",
+				"tests/otp-router.test.vitest.mts"
+			],
+			"lockRefusal": [
+				"tests/otp-gate.test.vitest.mts",
+				"tests/otp-router.test.vitest.mts"
+			],
+			"authorize": [
+				"tests/otp-gate.test.vitest.mts",
+				"tests/otp-machine-pin.test.vitest.mts",
+				"tests/otp-router.test.vitest.mts",
+				"tests/otp-seed-pin.test.vitest.mts"
+			],
+			"(anonymous_12)": [
+				"tests/otp-gate.test.vitest.mts",
+				"tests/otp-machine-pin.test.vitest.mts"
+			],
+			"(anonymous_13)": [
+				"tests/otp-gate.test.vitest.mts",
+				"tests/otp-router.test.vitest.mts"
+			],
+			"rejection": [
+				"tests/otp-gate.test.vitest.mts",
+				"tests/otp-router.test.vitest.mts"
+			],
+			"compact": [
+				"tests/otp-gate.test.vitest.mts",
+				"tests/otp-machine-pin.test.vitest.mts",
+				"tests/otp-router.test.vitest.mts",
+				"tests/otp-seed-pin.test.vitest.mts"
+			],
+			"(anonymous_16)": [
+				"tests/otp-gate.test.vitest.mts",
+				"tests/otp-machine-pin.test.vitest.mts",
+				"tests/otp-router.test.vitest.mts"
+			],
+			"status": [
+				"tests/otp-gate.test.vitest.mts",
+				"tests/otp-machine-pin.test.vitest.mts",
+				"tests/otp-router.test.vitest.mts"
+			],
+			"(anonymous_18)": [
+				"tests/otp-gate.test.vitest.mts",
+				"tests/otp-machine-pin.test.vitest.mts",
+				"tests/otp-router.test.vitest.mts"
+			],
+			"(anonymous_19)": [
+				"tests/otp-gate.test.vitest.mts",
+				"tests/otp-machine-pin.test.vitest.mts",
+				"tests/otp-router.test.vitest.mts"
+			],
+			"(anonymous_20)": [
+				"tests/otp-gate.test.vitest.mts",
+				"tests/otp-machine-pin.test.vitest.mts",
+				"tests/otp-router.test.vitest.mts"
+			],
+			"(anonymous_21)": [
+				"tests/otp-gate.test.vitest.mts",
+				"tests/otp-router.test.vitest.mts"
+			],
+			"(anonymous_22)": [
+				"tests/otp-gate.test.vitest.mts",
+				"tests/otp-machine-pin.test.vitest.mts",
+				"tests/otp-router.test.vitest.mts"
+			],
+			"(anonymous_23)": [
+				"tests/otp-gate.test.vitest.mts",
+				"tests/otp-machine-pin.test.vitest.mts",
+				"tests/otp-router.test.vitest.mts"
+			],
+			"(anonymous_24)": [
+				"tests/otp-gate.test.vitest.mts",
+				"tests/otp-machine-pin.test.vitest.mts"
+			]
+		},
+		"src/otp/policy.ts": {
+			"otpSettings": [
+				"tests/otp-gate.test.vitest.mts",
+				"tests/otp-machine-pin.test.vitest.mts",
+				"tests/otp-router.test.vitest.mts",
+				"tests/otp-seed-pin.test.vitest.mts",
+				"tests/router-seams.test.vitest.mts",
+				"tests/router-tokens.test.vitest.mts",
+				"tests/router.test.vitest.mts"
+			],
+			"readSeed": [
+				"tests/catalog.test.vitest.mts",
+				"tests/otp-gate.test.vitest.mts",
+				"tests/otp-machine-pin.test.vitest.mts",
+				"tests/otp-router.test.vitest.mts",
+				"tests/router-seams.test.vitest.mts"
+			],
+			"otpSetupProblem": [
+				"tests/catalog.test.vitest.mts",
+				"tests/otp-gate.test.vitest.mts",
+				"tests/otp-router.test.vitest.mts",
+				"tests/router-seams.test.vitest.mts"
+			]
+		},
+		"src/otp/state.ts": {
+			"emptyState": [
+				"tests/agent-cli.test.vitest.mts",
+				"tests/otp-cli.test.vitest.mts",
+				"tests/otp-gate.test.vitest.mts",
+				"tests/otp-machine-pin.test.vitest.mts",
+				"tests/otp-router.test.vitest.mts",
+				"tests/otp-seed-pin.test.vitest.mts",
+				"tests/otp-state-store-pin.test.vitest.mts",
+				"tests/otp-state-unified.test.vitest.mts",
+				"tests/otp-state.test.vitest.mts",
+				"tests/otp.test.vitest.mts"
+			],
+			"emptyUser": [
+				"tests/agent-cli.test.vitest.mts",
+				"tests/otp-cli.test.vitest.mts",
+				"tests/otp-gate.test.vitest.mts",
+				"tests/otp-machine-pin.test.vitest.mts",
+				"tests/otp-router.test.vitest.mts",
+				"tests/otp-seed-pin.test.vitest.mts",
+				"tests/otp-state-unified.test.vitest.mts",
+				"tests/otp-state.test.vitest.mts",
+				"tests/otp.test.vitest.mts"
+			],
+			"userState": [
+				"tests/otp-cli.test.vitest.mts",
+				"tests/otp-gate.test.vitest.mts",
+				"tests/otp-machine-pin.test.vitest.mts",
+				"tests/otp-router.test.vitest.mts",
+				"tests/otp-seed-pin.test.vitest.mts",
+				"tests/otp-state-unified.test.vitest.mts",
+				"tests/otp-state.test.vitest.mts",
+				"tests/otp.test.vitest.mts"
+			],
+			"personOf": [
+				"tests/otp-cli.test.vitest.mts",
+				"tests/otp-gate.test.vitest.mts",
+				"tests/otp-machine-pin.test.vitest.mts",
+				"tests/otp-router.test.vitest.mts",
+				"tests/otp-seed-pin.test.vitest.mts",
+				"tests/otp-state-unified.test.vitest.mts",
+				"tests/otp.test.vitest.mts"
+			],
+			"(anonymous_4)": [
+				"tests/otp-gate.test.vitest.mts",
+				"tests/otp-machine-pin.test.vitest.mts",
+				"tests/otp-router.test.vitest.mts",
+				"tests/otp-state-unified.test.vitest.mts",
+				"tests/otp-state.test.vitest.mts",
+				"tests/otp.test.vitest.mts"
+			],
+			"(anonymous_5)": [
+				"tests/otp-gate.test.vitest.mts",
+				"tests/otp-machine-pin.test.vitest.mts",
+				"tests/otp-router.test.vitest.mts",
+				"tests/otp-state-store-pin.test.vitest.mts",
+				"tests/otp-state-unified.test.vitest.mts",
+				"tests/otp-state.test.vitest.mts",
+				"tests/otp.test.vitest.mts"
+			],
+			"(anonymous_6)": [
+				"tests/otp-gate.test.vitest.mts",
+				"tests/otp-machine-pin.test.vitest.mts",
+				"tests/otp-router.test.vitest.mts",
+				"tests/otp-state-store-pin.test.vitest.mts",
+				"tests/otp-state-unified.test.vitest.mts",
+				"tests/otp-state.test.vitest.mts",
+				"tests/otp.test.vitest.mts"
+			],
+			"parseUser": [
+				"tests/otp-gate.test.vitest.mts",
+				"tests/otp-machine-pin.test.vitest.mts",
+				"tests/otp-router.test.vitest.mts",
+				"tests/otp-state-unified.test.vitest.mts",
+				"tests/otp-state.test.vitest.mts",
+				"tests/otp.test.vitest.mts"
+			],
+			"parseState": [
+				"tests/otp-gate.test.vitest.mts",
+				"tests/otp-machine-pin.test.vitest.mts",
+				"tests/otp-router.test.vitest.mts",
+				"tests/otp-state-store-pin.test.vitest.mts",
+				"tests/otp-state-unified.test.vitest.mts",
+				"tests/otp-state.test.vitest.mts",
+				"tests/otp.test.vitest.mts"
+			],
+			"validUser": [
+				"tests/otp-state-unified.test.vitest.mts"
+			],
+			"validState": [
+				"tests/otp-state-unified.test.vitest.mts",
+				"tests/otp.test.vitest.mts"
+			],
+			"withoutUser": [
+				"tests/agent-cli.test.vitest.mts",
+				"tests/otp-cli.test.vitest.mts",
+				"tests/otp-machine-pin.test.vitest.mts",
+				"tests/otp.test.vitest.mts"
+			],
+			"withoutUsers": [
+				"tests/otp-cli.test.vitest.mts",
+				"tests/otp.test.vitest.mts"
+			],
+			"spendRecentCodes": [
+				"tests/agent-cli.test.vitest.mts",
+				"tests/otp-cli.test.vitest.mts",
+				"tests/otp-machine-pin.test.vitest.mts",
+				"tests/otp.test.vitest.mts"
+			],
+			"secondsUntilFreshCode": [
+				"tests/otp-cli.test.vitest.mts",
+				"tests/otp-machine-pin.test.vitest.mts",
+				"tests/otp.test.vitest.mts"
+			],
+			"describeUser": [
+				"tests/otp-cli.test.vitest.mts",
+				"tests/otp-state-unified.test.vitest.mts",
+				"tests/otp.test.vitest.mts"
+			],
+			"describeUsers": [
+				"tests/otp-cli.test.vitest.mts",
+				"tests/otp.test.vitest.mts"
+			],
+			"(anonymous_17)": [
+				"tests/otp-cli.test.vitest.mts",
+				"tests/otp.test.vitest.mts"
+			],
+			"asPersonStatus": [
+				"tests/otp-cli.test.vitest.mts",
+				"tests/otp-machine-pin.test.vitest.mts",
+				"tests/otp-state-unified.test.vitest.mts",
+				"tests/otp.test.vitest.mts"
+			],
+			"formatStatus": [
+				"tests/otp-cli.test.vitest.mts",
+				"tests/otp-machine-pin.test.vitest.mts",
+				"tests/otp-state-unified.test.vitest.mts",
+				"tests/otp.test.vitest.mts"
+			],
+			"signature": [
+				"tests/otp-gate.test.vitest.mts",
+				"tests/otp-machine-pin.test.vitest.mts",
+				"tests/otp-router.test.vitest.mts",
+				"tests/otp-seed-pin.test.vitest.mts",
+				"tests/otp-state-store-pin.test.vitest.mts",
+				"tests/otp-state.test.vitest.mts"
+			],
+			"constructor": [
+				"tests/otp-gate.test.vitest.mts",
+				"tests/otp-machine-pin.test.vitest.mts",
+				"tests/otp-router.test.vitest.mts",
+				"tests/otp-seed-pin.test.vitest.mts",
+				"tests/otp-state-store-pin.test.vitest.mts",
+				"tests/otp-state.test.vitest.mts",
+				"tests/router-seams.test.vitest.mts",
+				"tests/router-tokens.test.vitest.mts",
+				"tests/router.test.vitest.mts"
+			],
+			"read": [
+				"tests/otp-gate.test.vitest.mts",
+				"tests/otp-machine-pin.test.vitest.mts",
+				"tests/otp-router.test.vitest.mts",
+				"tests/otp-seed-pin.test.vitest.mts",
+				"tests/otp-state-store-pin.test.vitest.mts",
+				"tests/otp-state.test.vitest.mts"
+			],
+			"load": [
+				"tests/otp-gate.test.vitest.mts",
+				"tests/otp-machine-pin.test.vitest.mts",
+				"tests/otp-router.test.vitest.mts",
+				"tests/otp-seed-pin.test.vitest.mts",
+				"tests/otp-state-store-pin.test.vitest.mts",
+				"tests/otp-state.test.vitest.mts"
+			],
+			"write": [
+				"tests/otp-gate.test.vitest.mts",
+				"tests/otp-machine-pin.test.vitest.mts",
+				"tests/otp-router.test.vitest.mts",
+				"tests/otp-seed-pin.test.vitest.mts",
+				"tests/otp-state-store-pin.test.vitest.mts",
+				"tests/otp-state.test.vitest.mts"
+			],
+			"syncDir": [
+				"tests/otp-gate.test.vitest.mts",
+				"tests/otp-machine-pin.test.vitest.mts",
+				"tests/otp-router.test.vitest.mts",
+				"tests/otp-seed-pin.test.vitest.mts",
+				"tests/otp-state.test.vitest.mts"
+			]
+		},
+		"src/otp/totp.ts": {},
+		"src/paths.ts": {
+			"configDir": [
+				"tests/paths.test.vitest.mts"
+			],
+			"resolveConfigPath": [
+				"tests/paths.test.vitest.mts"
+			],
+			"resolveSecretsPath": [
+				"tests/paths.test.vitest.mts",
+				"tests/secrets.test.vitest.mts"
+			]
+		},
+		"src/router-core.ts": {},
+		"src/router.ts": {
+			"hostTokenResolver": [
+				"tests/otp-router.test.vitest.mts",
+				"tests/router-seams.test.vitest.mts",
+				"tests/router-tokens.test.vitest.mts",
+				"tests/router.test.vitest.mts"
+			],
+			"(anonymous_1)": [
+				"tests/otp-router.test.vitest.mts",
+				"tests/router-seams.test.vitest.mts",
+				"tests/router-tokens.test.vitest.mts",
+				"tests/router.test.vitest.mts"
+			],
+			"constructor": [
+				"tests/otp-router.test.vitest.mts",
+				"tests/router-seams.test.vitest.mts",
+				"tests/router-tokens.test.vitest.mts",
+				"tests/router.test.vitest.mts"
+			],
+			"(anonymous_3)": [
+				"tests/otp-router.test.vitest.mts",
+				"tests/router-seams.test.vitest.mts",
+				"tests/router-tokens.test.vitest.mts",
+				"tests/router.test.vitest.mts"
+			],
+			"(anonymous_4)": [
+				"tests/otp-router.test.vitest.mts",
+				"tests/router-seams.test.vitest.mts"
+			],
+			"(anonymous_5)": [
+				"tests/otp-router.test.vitest.mts",
+				"tests/router-seams.test.vitest.mts",
+				"tests/router-tokens.test.vitest.mts",
+				"tests/router.test.vitest.mts"
+			],
+			"advertisedTools": [
+				"tests/otp-router.test.vitest.mts",
+				"tests/router.test.vitest.mts"
+			],
+			"(anonymous_7)": [
+				"tests/otp-router.test.vitest.mts",
+				"tests/router.test.vitest.mts"
+			],
+			"call": [
+				"tests/otp-router.test.vitest.mts",
+				"tests/router-seams.test.vitest.mts",
+				"tests/router-tokens.test.vitest.mts",
+				"tests/router.test.vitest.mts"
+			],
+			"callGhcr": [
+				"tests/router-seams.test.vitest.mts",
+				"tests/router.test.vitest.mts"
+			]
+		},
+		"src/secrets.ts": {
+			"loadSecretStore": [
+				"tests/secrets.test.vitest.mts"
+			],
+			"storeFrom": [
+				"tests/secrets.test.vitest.mts"
+			],
+			"(anonymous_2)": [
+				"tests/secrets.test.vitest.mts"
+			],
+			"(anonymous_3)": [
+				"tests/secrets.test.vitest.mts"
+			],
+			"assertSafeName": [
+				"tests/secrets.test.vitest.mts"
+			],
+			"credName": [
+				"tests/secrets.test.vitest.mts"
+			],
+			"validateRefs": [
+				"tests/secrets.test.vitest.mts"
+			],
+			"systemdCredsStore": [
+				"tests/secrets.test.vitest.mts"
+			],
+			"(anonymous_8)": [
+				"tests/secrets.test.vitest.mts"
+			],
+			"fileStore": [
+				"tests/secrets.test.vitest.mts"
+			],
+			"(anonymous_10)": [
+				"tests/secrets.test.vitest.mts"
+			]
+		},
+		"src/server.ts": {
+			"handleConnection": [
+				"tests/server.test.vitest.mts"
+			],
+			"(anonymous_1)": [
+				"tests/server.test.vitest.mts"
+			],
+			"(anonymous_2)": [
+				"tests/server.test.vitest.mts"
+			],
+			"(anonymous_3)": [
+				"tests/server.test.vitest.mts"
+			],
+			"(anonymous_4)": [
+				"tests/server.test.vitest.mts"
+			],
+			"(anonymous_5)": [
+				"tests/server.test.vitest.mts"
+			],
+			"(anonymous_6)": [
+				"tests/server.test.vitest.mts"
+			],
+			"readAgents": [
+				"tests/server.test.vitest.mts"
+			],
+			"listenFor": [
+				"tests/server.test.vitest.mts"
+			],
+			"(anonymous_9)": [
+				"tests/server.test.vitest.mts"
+			],
+			"(anonymous_10)": [
+				"tests/server.test.vitest.mts"
+			],
+			"(anonymous_11)": [
+				"tests/server.test.vitest.mts"
+			],
+			"startServer": [
+				"tests/server.test.vitest.mts"
+			],
+			"(anonymous_13)": [
+				"tests/server.test.vitest.mts"
+			],
+			"(anonymous_14)": [
+				"tests/server.test.vitest.mts"
+			]
+		},
+		"src/upstream.ts": {
+			"constructor": [
+				"tests/upstream.test.vitest.mts"
+			],
+			"connect": [
+				"tests/upstream.test.vitest.mts"
+			],
+			"(anonymous_2)": [
+				"tests/upstream.test.vitest.mts"
+			],
+			"(anonymous_3)": [
+				"tests/upstream.test.vitest.mts"
+			],
+			"forward": [
+				"tests/upstream.test.vitest.mts"
+			],
+			"(anonymous_5)": [
+				"tests/upstream.test.vitest.mts"
+			],
+			"listToolsFor": [
+				"tests/upstream.test.vitest.mts"
+			],
+			"(anonymous_7)": [
+				"tests/upstream.test.vitest.mts"
+			],
+			"withReconnect": [
+				"tests/upstream.test.vitest.mts"
+			]
+		},
+		"src/verbs/delete_branch.ts": {},
+		"src/verbs/dismiss_alert.ts": {},
+		"src/verbs/ghcr/archive.ts": {
+			"(anonymous_0)": [
+				"tests/ghcr-archive.test.vitest.mts",
+				"tests/ghcr-push.test.vitest.mts"
+			],
+			"openArchive": [
+				"tests/ghcr-archive.test.vitest.mts",
+				"tests/ghcr-push.test.vitest.mts",
+				"tests/router-seams.test.vitest.mts"
+			],
+			"close": [
+				"tests/ghcr-archive.test.vitest.mts",
+				"tests/ghcr-push.test.vitest.mts",
+				"tests/router-seams.test.vitest.mts"
+			],
+			"(anonymous_3)": [
+				"tests/ghcr-archive.test.vitest.mts",
+				"tests/ghcr-push.test.vitest.mts",
+				"tests/router-seams.test.vitest.mts"
+			],
+			"parseJson": [
+				"tests/ghcr-archive.test.vitest.mts",
+				"tests/ghcr-push.test.vitest.mts",
+				"tests/router-seams.test.vitest.mts"
+			],
+			"blobMember": [
+				"tests/ghcr-archive.test.vitest.mts",
+				"tests/ghcr-push.test.vitest.mts",
+				"tests/router-seams.test.vitest.mts"
+			],
+			"readBlobJson": [
+				"tests/ghcr-archive.test.vitest.mts",
+				"tests/ghcr-push.test.vitest.mts",
+				"tests/router-seams.test.vitest.mts"
+			],
+			"images": [
+				"tests/ghcr-archive.test.vitest.mts",
+				"tests/ghcr-push.test.vitest.mts",
+				"tests/router-seams.test.vitest.mts"
+			],
+			"(anonymous_8)": [
+				"tests/ghcr-archive.test.vitest.mts",
+				"tests/ghcr-push.test.vitest.mts",
+				"tests/router-seams.test.vitest.mts"
+			],
+			"(anonymous_9)": [
+				"tests/ghcr-archive.test.vitest.mts"
+			],
+			"sniff": [
+				"tests/ghcr-archive.test.vitest.mts",
+				"tests/ghcr-push.test.vitest.mts",
+				"tests/router-seams.test.vitest.mts"
+			],
+			"layerPlan": [
+				"tests/ghcr-archive.test.vitest.mts",
+				"tests/ghcr-push.test.vitest.mts",
+				"tests/router-seams.test.vitest.mts"
+			],
+			"planImage": [
+				"tests/ghcr-archive.test.vitest.mts",
+				"tests/ghcr-push.test.vitest.mts",
+				"tests/router-seams.test.vitest.mts"
+			],
+			"planOciLayout": [
+				"tests/ghcr-archive.test.vitest.mts",
+				"tests/ghcr-push.test.vitest.mts",
+				"tests/router-seams.test.vitest.mts"
+			],
+			"(anonymous_14)": [
+				"tests/ghcr-archive.test.vitest.mts",
+				"tests/ghcr-push.test.vitest.mts",
+				"tests/router-seams.test.vitest.mts"
+			],
+			"planDockerArchive": [
+				"tests/ghcr-archive.test.vitest.mts",
+				"tests/ghcr-push.test.vitest.mts"
+			],
+			"(anonymous_16)": [
+				"tests/ghcr-archive.test.vitest.mts",
+				"tests/ghcr-push.test.vitest.mts"
+			],
+			"(anonymous_17)": [
+				"tests/ghcr-archive.test.vitest.mts",
+				"tests/ghcr-push.test.vitest.mts"
+			]
+		},
+		"src/verbs/ghcr/config.ts": {},
+		"src/verbs/ghcr/jobs.ts": {
+			"constructor": [
+				"tests/ghcr-push.test.vitest.mts",
+				"tests/router-seams.test.vitest.mts",
+				"tests/router.test.vitest.mts"
+			],
+			"activeCount": [
+				"tests/ghcr-push.test.vitest.mts",
+				"tests/router-seams.test.vitest.mts"
+			],
+			"submit": [
+				"tests/ghcr-push.test.vitest.mts",
+				"tests/router-seams.test.vitest.mts"
+			],
+			"get": [
+				"tests/ghcr-push.test.vitest.mts"
+			],
+			"list": [
+				"tests/ghcr-push.test.vitest.mts",
+				"tests/router.test.vitest.mts"
+			],
+			"(anonymous_5)": [
+				"tests/ghcr-push.test.vitest.mts"
+			],
+			"(anonymous_6)": [
+				"tests/ghcr-push.test.vitest.mts"
+			],
+			"idle": [
+				"tests/ghcr-push.test.vitest.mts",
+				"tests/router-seams.test.vitest.mts"
+			],
+			"(anonymous_8)": [
+				"tests/ghcr-push.test.vitest.mts",
+				"tests/router-seams.test.vitest.mts"
+			],
+			"pump": [
+				"tests/ghcr-push.test.vitest.mts",
+				"tests/router-seams.test.vitest.mts"
+			],
+			"(anonymous_10)": [
+				"tests/ghcr-push.test.vitest.mts",
+				"tests/router-seams.test.vitest.mts"
+			],
+			"prune": [
+				"tests/ghcr-push.test.vitest.mts",
+				"tests/router-seams.test.vitest.mts"
+			],
+			"(anonymous_12)": [
+				"tests/ghcr-push.test.vitest.mts",
+				"tests/router-seams.test.vitest.mts"
+			]
+		},
+		"src/verbs/ghcr/push.ts": {
+			"memberStream": [
+				"tests/ghcr-push.test.vitest.mts",
+				"tests/router-seams.test.vitest.mts"
+			],
+			"gzipStream": [
+				"tests/ghcr-push.test.vitest.mts",
+				"tests/router-seams.test.vitest.mts"
+			],
+			"(anonymous_2)": [
+				"tests/ghcr-push.test.vitest.mts"
+			],
+			"gzipDigest": [
+				"tests/ghcr-push.test.vitest.mts",
+				"tests/router-seams.test.vitest.mts"
+			],
+			"write": [
+				"tests/ghcr-push.test.vitest.mts",
+				"tests/router-seams.test.vitest.mts"
+			],
+			"(anonymous_5)": [
+				"tests/ghcr-push.test.vitest.mts",
+				"tests/router-seams.test.vitest.mts"
+			],
+			"pushImage": [
+				"tests/ghcr-push.test.vitest.mts",
+				"tests/router-seams.test.vitest.mts"
+			],
+			"(anonymous_7)": [
+				"tests/ghcr-push.test.vitest.mts",
+				"tests/router-seams.test.vitest.mts"
+			],
+			"(anonymous_8)": [
+				"tests/ghcr-push.test.vitest.mts",
+				"tests/router-seams.test.vitest.mts"
+			],
+			"(anonymous_9)": [
+				"tests/ghcr-push.test.vitest.mts",
+				"tests/router-seams.test.vitest.mts"
+			],
+			"(anonymous_10)": [
+				"tests/ghcr-push.test.vitest.mts",
+				"tests/router-seams.test.vitest.mts"
+			],
+			"(anonymous_11)": [
+				"tests/ghcr-push.test.vitest.mts",
+				"tests/router-seams.test.vitest.mts"
+			],
+			"(anonymous_12)": [
+				"tests/ghcr-push.test.vitest.mts",
+				"tests/router-seams.test.vitest.mts"
+			],
+			"rawDigest": [
+				"tests/ghcr-push.test.vitest.mts"
+			],
+			"write_2": [
+				"tests/ghcr-push.test.vitest.mts"
+			]
+		},
+		"src/verbs/ghcr/registry.ts": {
+			"constructor": [
+				"tests/ghcr-push.test.vitest.mts",
+				"tests/ghcr-registry.test.vitest.mts"
+			],
+			"constructor_2": [
+				"tests/ghcr-push.test.vitest.mts",
+				"tests/ghcr-registry.test.vitest.mts",
+				"tests/router-seams.test.vitest.mts"
+			],
+			"host": [
+				"tests/ghcr-push.test.vitest.mts",
+				"tests/ghcr-registry.test.vitest.mts",
+				"tests/router-seams.test.vitest.mts"
+			],
+			"clean": [
+				"tests/ghcr-push.test.vitest.mts",
+				"tests/ghcr-registry.test.vitest.mts"
+			],
+			"err": [
+				"tests/ghcr-push.test.vitest.mts",
+				"tests/ghcr-registry.test.vitest.mts"
+			],
+			"(anonymous_5)": [
+				"tests/ghcr-push.test.vitest.mts",
+				"tests/ghcr-registry.test.vitest.mts"
+			],
+			"sameOrigin": [
+				"tests/ghcr-push.test.vitest.mts",
+				"tests/ghcr-registry.test.vitest.mts",
+				"tests/router-seams.test.vitest.mts"
+			],
+			"url": [
+				"tests/ghcr-push.test.vitest.mts",
+				"tests/ghcr-registry.test.vitest.mts",
+				"tests/router-seams.test.vitest.mts"
+			],
+			"send": [
+				"tests/ghcr-push.test.vitest.mts",
+				"tests/ghcr-registry.test.vitest.mts",
+				"tests/router-seams.test.vitest.mts"
+			],
+			"(anonymous_9)": [
+				"tests/ghcr-push.test.vitest.mts",
+				"tests/ghcr-registry.test.vitest.mts",
+				"tests/router-seams.test.vitest.mts"
+			],
+			"(anonymous_10)": [
+				"tests/ghcr-push.test.vitest.mts",
+				"tests/ghcr-registry.test.vitest.mts",
+				"tests/router-seams.test.vitest.mts"
+			],
+			"(anonymous_11)": [
+				"tests/ghcr-push.test.vitest.mts",
+				"tests/ghcr-registry.test.vitest.mts",
+				"tests/router-seams.test.vitest.mts"
+			],
+			"(anonymous_12)": [
+				"tests/ghcr-push.test.vitest.mts",
+				"tests/ghcr-registry.test.vitest.mts",
+				"tests/router-seams.test.vitest.mts"
+			],
+			"(anonymous_13)": [
+				"tests/ghcr-registry.test.vitest.mts"
+			],
+			"(anonymous_14)": [
+				"tests/ghcr-push.test.vitest.mts",
+				"tests/ghcr-registry.test.vitest.mts"
+			],
+			"(anonymous_15)": [
+				"tests/ghcr-registry.test.vitest.mts"
+			],
+			"(anonymous_16)": [
+				"tests/ghcr-push.test.vitest.mts",
+				"tests/ghcr-registry.test.vitest.mts",
+				"tests/router-seams.test.vitest.mts"
+			],
+			"login": [
+				"tests/ghcr-push.test.vitest.mts",
+				"tests/ghcr-registry.test.vitest.mts",
+				"tests/router-seams.test.vitest.mts"
+			],
+			"authed": [
+				"tests/ghcr-push.test.vitest.mts",
+				"tests/ghcr-registry.test.vitest.mts",
+				"tests/router-seams.test.vitest.mts"
+			],
+			"(anonymous_19)": [
+				"tests/ghcr-push.test.vitest.mts",
+				"tests/ghcr-registry.test.vitest.mts",
+				"tests/router-seams.test.vitest.mts"
+			],
+			"blobExists": [
+				"tests/ghcr-push.test.vitest.mts",
+				"tests/router-seams.test.vitest.mts"
+			],
+			"uploadBlob": [
+				"tests/ghcr-push.test.vitest.mts",
+				"tests/ghcr-registry.test.vitest.mts",
+				"tests/router-seams.test.vitest.mts"
+			],
+			"(anonymous_22)": [
+				"tests/ghcr-push.test.vitest.mts",
+				"tests/ghcr-registry.test.vitest.mts",
+				"tests/router-seams.test.vitest.mts"
+			],
+			"tryUpload": [
+				"tests/ghcr-push.test.vitest.mts",
+				"tests/ghcr-registry.test.vitest.mts",
+				"tests/router-seams.test.vitest.mts"
+			],
+			"manifestExists": [
+				"tests/ghcr-push.test.vitest.mts",
+				"tests/router-seams.test.vitest.mts"
+			],
+			"putManifest": [
+				"tests/ghcr-push.test.vitest.mts",
+				"tests/router-seams.test.vitest.mts"
+			],
+			"listTags": [
+				"tests/ghcr-push.test.vitest.mts",
+				"tests/ghcr-registry.test.vitest.mts"
+			]
+		},
+		"src/verbs/ghcr/schemas.ts": {},
+		"src/verbs/ghcr/tar.ts": {
+			"(anonymous_0)": [
+				"tests/ghcr-archive.test.vitest.mts"
+			],
+			"readAt": [
+				"tests/ghcr-archive.test.vitest.mts",
+				"tests/ghcr-push.test.vitest.mts",
+				"tests/router-seams.test.vitest.mts"
+			],
+			"cstr": [
+				"tests/ghcr-archive.test.vitest.mts",
+				"tests/ghcr-push.test.vitest.mts",
+				"tests/router-seams.test.vitest.mts"
+			],
+			"parseSize": [
+				"tests/ghcr-archive.test.vitest.mts",
+				"tests/ghcr-push.test.vitest.mts",
+				"tests/router-seams.test.vitest.mts"
+			],
+			"checksumOk": [
+				"tests/ghcr-archive.test.vitest.mts",
+				"tests/ghcr-push.test.vitest.mts",
+				"tests/router-seams.test.vitest.mts"
+			],
+			"parsePax": [
+				"tests/ghcr-archive.test.vitest.mts"
+			],
+			"normName": [
+				"tests/ghcr-archive.test.vitest.mts",
+				"tests/ghcr-push.test.vitest.mts",
+				"tests/router-seams.test.vitest.mts"
+			],
+			"indexTar": [
+				"tests/ghcr-archive.test.vitest.mts",
+				"tests/ghcr-push.test.vitest.mts",
+				"tests/router-seams.test.vitest.mts"
+			],
+			"(anonymous_8)": [
+				"tests/ghcr-archive.test.vitest.mts",
+				"tests/ghcr-push.test.vitest.mts",
+				"tests/router-seams.test.vitest.mts"
+			],
+			"readMember": [
+				"tests/ghcr-archive.test.vitest.mts",
+				"tests/ghcr-push.test.vitest.mts",
+				"tests/router-seams.test.vitest.mts"
+			],
+			"peekMember": [
+				"tests/ghcr-archive.test.vitest.mts",
+				"tests/ghcr-push.test.vitest.mts",
+				"tests/router-seams.test.vitest.mts"
+			]
+		},
+		"src/verbs/ghcr_push.ts": {
+			"strictArgs": [
+				"tests/ghcr-push.test.vitest.mts",
+				"tests/router-seams.test.vitest.mts",
+				"tests/router.test.vitest.mts"
+			],
+			"(anonymous_1)": [
+				"tests/ghcr-push.test.vitest.mts",
+				"tests/router-seams.test.vitest.mts",
+				"tests/router.test.vitest.mts"
+			],
+			"constructor": [
+				"tests/ghcr-push.test.vitest.mts",
+				"tests/router-seams.test.vitest.mts",
+				"tests/router.test.vitest.mts"
+			],
+			"config": [
+				"tests/ghcr-push.test.vitest.mts",
+				"tests/router-seams.test.vitest.mts",
+				"tests/router.test.vitest.mts"
+			],
+			"ownerConfig": [
+				"tests/ghcr-push.test.vitest.mts",
+				"tests/router-seams.test.vitest.mts",
+				"tests/router.test.vitest.mts"
+			],
+			"image": [
+				"tests/ghcr-push.test.vitest.mts",
+				"tests/router-seams.test.vitest.mts",
+				"tests/router.test.vitest.mts"
+			],
+			"registry": [
+				"tests/ghcr-push.test.vitest.mts",
+				"tests/router-seams.test.vitest.mts"
+			],
+			"push": [
+				"tests/ghcr-push.test.vitest.mts",
+				"tests/router-seams.test.vitest.mts",
+				"tests/router.test.vitest.mts"
+			],
+			"(anonymous_8)": [
+				"tests/ghcr-push.test.vitest.mts",
+				"tests/router-seams.test.vitest.mts"
+			],
+			"(anonymous_9)": [
+				"tests/ghcr-push.test.vitest.mts"
+			],
+			"(anonymous_10)": [
+				"tests/ghcr-push.test.vitest.mts",
+				"tests/router-seams.test.vitest.mts"
+			],
+			"status": [
+				"tests/ghcr-push.test.vitest.mts",
+				"tests/router.test.vitest.mts"
+			],
+			"tags": [
+				"tests/ghcr-push.test.vitest.mts",
+				"tests/router.test.vitest.mts"
+			]
+		},
+		"src/verbs/issue_labels.ts": {},
+		"src/verbs/link_issue.ts": {},
+		"src/verbs/lockfile.ts": {},
+		"src/verbs/minimize_comment.ts": {},
+		"src/verbs/npm-registry.ts": {},
+		"src/verbs/npm-tarball.ts": {},
+		"src/verbs/npm_scaffold.ts": {},
+		"src/verbs/otp_status.ts": {},
+		"src/verbs/release-analysis.ts": {},
+		"src/verbs/repo-tier.ts": {},
+		"src/verbs/report_alert_status.ts": {},
+		"src/verbs/report_ci_status.ts": {},
+		"src/verbs/report_dependents.ts": {},
+		"src/verbs/report_release_changes.ts": {},
+		"src/verbs/report_release_prs.ts": {},
+		"src/verbs/report_security_alerts.ts": {},
+		"src/verbs/report_unlabeled.ts": {},
+		"src/verbs/rest-client.ts": {},
+		"src/verbs/review_thread.ts": {}
+	}
+}
