@@ -30,6 +30,7 @@ describe("the tool manifest", () => {
 				"assign_copilot_to_issue",
 				"assign_copilot_to_issue_with_intent",
 				"create_pull_request_with_copilot",
+				"content_edit_history",
 				"create_repository",
 				"delete_branch",
 				"dismiss_alert",
@@ -224,6 +225,7 @@ describe("config.example.json against the manifest (the shipped config pin)", ()
 		expect(survivors).toEqual(
 			[
 				"actions_run_trigger",
+				"content_edit_history",
 				"create_repository",
 				"delete_branch",
 				"dismiss_alert",

@@ -57,6 +57,7 @@ function makeConfig(overrides: Record<string, unknown> = {}): any {
 			{ name: "report_dependents", mode: "read", custom: true },
 			{ name: "report_custom_properties", mode: "read", custom: true },
 			{ name: "report_ci_status", mode: "read", custom: true },
+			{ name: "content_edit_history", mode: "read", custom: true },
 			{ name: "pull_request_read", mode: "read", augment: true },
 			{ name: "list_pull_requests", mode: "read", augment: true },
 			{ name: "minimize_comment", mode: "write", custom: true },
@@ -462,6 +463,25 @@ describe("Router.call", () => {
 			} finally {
 				vi.unstubAllGlobals();
 			}
+		});
+
+		it("content_edit_history runs on a read-PAT Octokit and returns the JSON result as text", async () => {
+			graphqlMock.mockResolvedValue({
+				repository: {
+					issue: {
+						id: "I_1",
+						url: "https://github.com/cldmv/gh-broker/issues/287",
+						userContentEdits: { nodes: [], pageInfo: { hasNextPage: false, endCursor: null } }
+					}
+				}
+			});
+			const r = new Router(makeConfig(), secrets as any, upstream as any);
+			const out = await r.call("content_edit_history", { owner: "cldmv", repo: "gh-broker", kind: "issue", number: 287 });
+			expect(Octokit).toHaveBeenCalledWith({ auth: "token:cred:cldmv-read" });
+			expect(JSON.parse((out.content[0] as any).text)).toEqual({
+				scanned: { items: 1, requested: 1 },
+				results: [{ kind: "issue", number: 287, nodeId: "I_1", url: "https://github.com/cldmv/gh-broker/issues/287", edits: [] }]
+			});
 		});
 
 		it("report_ci_status runs on a read-PAT Octokit and returns the JSON report as text", async () => {

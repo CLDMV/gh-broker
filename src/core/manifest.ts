@@ -7,7 +7,7 @@
  *	@Email: <Shinrai@users.noreply.github.com>
  *	-----
  *	@Last modified by: Nate Corcoran <CLDMV> (Shinrai@users.noreply.github.com)
- *	@Last modified time: 2026-11-28T22:54:19-08:00 (1795935259)
+ *	@Last modified time: 2026-11-29T23:17:02-08:00 (1796023022)
  *	-----
  *	@Copyright: Copyright (c) 2013-2026 Catalyzed Motivation Inc. All rights reserved.
  *
@@ -59,6 +59,7 @@ import { REPORT_RELEASE_CHANGES_SCHEMA } from "./verbs/report_release_changes.ts
 import { REPORT_ALERT_STATUS_SCHEMA } from "./verbs/report_alert_status.ts";
 import { ISSUE_LABELS_SCHEMA } from "./verbs/issue_labels.ts";
 import { REPORT_CI_STATUS_SCHEMA } from "./verbs/report_ci_status.ts";
+import { CONTENT_EDIT_HISTORY_DESCRIPTION, CONTENT_EDIT_HISTORY_SCHEMA } from "./verbs/content_edit_history.ts";
 import { NPM_SCAFFOLD_SCHEMA } from "./verbs/npm_scaffold.ts";
 import { MINIMIZE_COMMENT_DESCRIPTION, MINIMIZE_COMMENT_SCHEMA } from "./verbs/minimize_comment.ts";
 import { DELETE_BRANCH_DESCRIPTION, DELETE_BRANCH_SCHEMA } from "./verbs/delete_branch.ts";
@@ -263,6 +264,14 @@ export const MANIFEST: Readonly<Record<string, ToolDecl>> = {
 		description:
 			"Report CI health for a PR, or every open PR in a repo, at a chosen verbosity: 0 counts only, 1 adds which run/job failed, 2 adds which step failed, 3 adds a tail of the failing job's log. Detail beyond tier 0 is only fetched for runs that are actually failing. Runs on the read PAT.",
 		inputSchema: REPORT_CI_STATUS_SCHEMA
+	},
+	content_edit_history: {
+		kind: "verb",
+		mode: "read",
+		otp: gated("content_edit_history"),
+		owner: "extractOwner",
+		description: CONTENT_EDIT_HISTORY_DESCRIPTION,
+		inputSchema: CONTENT_EDIT_HISTORY_SCHEMA
 	},
 	minimize_comment: {
 		kind: "verb",
