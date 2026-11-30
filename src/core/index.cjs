@@ -1,13 +1,13 @@
 /**
  *
  *	@Project: @cldmv/gh-broker
- *	@Filename: /src/core/index.cjs
+ *	@Filename: src/core/index.cjs
  *	@Date: 2026-11-14T13:55:00-08:00 (1794693300)
  *	@Author: Nate Corcoran <CLDMV>
  *	@Email: <Shinrai@users.noreply.github.com>
  *	-----
  *	@Last modified by: Nate Corcoran <CLDMV> (Shinrai@users.noreply.github.com)
- *	@Last modified time: 2026-11-14T13:55:00-08:00 (1794693300)
+ *	@Last modified time: 2026-11-29T09:34:13-08:00 (1795973653)
  *	-----
  *	@Copyright: Copyright (c) 2013-2026 Catalyzed Motivation Inc. All rights reserved.
  *
