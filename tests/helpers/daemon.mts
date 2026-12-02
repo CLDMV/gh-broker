@@ -102,7 +102,9 @@ export function daemonSetup(dir: string, opts: { fakeApi: string; fakeMcp: strin
 			onboardingAllowanceSeconds: 600,
 			maxSeconds: 3600,
 			maxOps: 1000,
-			reservationSeconds: 900,
+			// Short: a crashed attempt's spent reservation must lapse quickly for the test's
+			// recovery flows (the slot cools until the expiry it showed, then frees).
+			reservationSeconds: 5,
 			cooldownSeconds: 1,
 			dispatch: [
 				{
