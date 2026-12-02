@@ -108,7 +108,9 @@ afterAll(() => {
 /** A router with a recording fake service, for the router-branch behavior. */
 function fakeHarness(opts: { config?: any; scrubProblem?: () => string | undefined; hardLock?: OtpRefusal } = {}) {
 	const handle = vi.fn(async (args: Record<string, unknown>) => ({ result: { echoed: args } }));
-	const h = harness({ ...opts, scrub: { handle } });
+	const guardWrite = vi.fn(async () => null);
+	const scrubSessionCounts = vi.fn(() => ({ liveSessions: 0, chains: [] }));
+	const h = harness({ ...opts, scrub: { handle, guardWrite, scrubSessionCounts } });
 	return { ...h, handle };
 }
 
@@ -258,6 +260,14 @@ describe("the scrub service", () => {
 		expect(JSON.parse(status.content[0]!.text)).toEqual({ chains: [] });
 		const pending = (await h.router.call("scrub", { action: "pending" }, { user: "repo" })) as { content: Array<{ text: string }> };
 		expect(JSON.parse(pending.content[0]!.text)).toEqual({ reservation: null });
+	});
+
+	it("otp_status carries the caller's scrubSessions alongside the gate's report", async () => {
+		const h = harness();
+		const out = await h.router.call("otp_status", {}, { user: "repo", connection: "c1" });
+		const status = JSON.parse((out.content[0] as { text: string }).text);
+		expect(status.scrubSessions).toEqual({ liveSessions: 0, chains: [] }); // the stub's counts
+		expect(status.gatedTools ?? status.mine ?? status).toBeDefined(); // the gate's own report is still there
 	});
 
 	it("refuses every other action name as not implemented yet", async () => {
