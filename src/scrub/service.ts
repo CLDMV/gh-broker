@@ -138,26 +138,11 @@ interface OpenOutcome {
 
 /** The non-scrub write tools the guard matches by repo name (design #291 §4c): every
  * write that carries owner/repo in its args. Reads are unaffected. */
-const WRITE_TOOLS = new Set([
-	"issue_write",
-	"add_issue_comment",
-	"sub_issue_write",
-	"label_write",
-	"issue_labels",
-	"delete_branch",
-	"dismiss_alert",
-	"link_issue",
-	"pull_request_review_write",
-	"merge_pull_request",
-	"create_pull_request",
-	"update_pull_request",
-	"update_pull_request_branch",
-	"content_edit_history",
-	"issue_labels_write"
-]);
 /** The write tools addressed only by NODE id (design #291 §4c): the guard resolves the
- * node through GraphQL before allowing them. */
-const NODE_ID_TOOLS = new Set(["minimize_comment", "resolve_review_thread", "reply_review_thread", "content_edit_history"]);
+ * node through GraphQL before allowing them. Every OTHER write tool the router hands the
+ * guard carries owner/repo in its args, so no name list is needed — "and the rest" is the
+ * fall-through. */
+const NODE_ID_TOOLS = new Set(["minimize_comment", "resolve_review_thread", "reply_review_thread"]);
 
 const str = (v: unknown): string | undefined => (typeof v === "string" && v.length > 0 ? v : undefined);
 const iso = (ms: number): string => new Date(ms).toISOString();
@@ -3536,24 +3521,27 @@ export class ScrubService implements ScrubVerbs {
 		// holding, and refuse when the lookup cannot settle (fail closed).
 		if (NODE_ID_TOOLS.has(tool)) {
 			const nodeId = typeof args.commentId === "string" ? args.commentId : typeof args.threadId === "string" ? args.threadId : undefined;
-			if (!nodeId) return null; // no node in the args: nothing to resolve
-			if (!this.github) return refuse("the scrub guard cannot resolve the node id (no GitHub seam) — the write is refused fail closed");
-			try {
-				const repoName = await this.github.repoNameOfNode(nodeId);
-				if (!repoName) return refuse(`the node id could not be resolved to a repo — the write is refused (design #291 §4c)`);
-				if (reserved.has(repoName)) {
-					const name = chainFor(repoName);
-					return refuse(
-						`the write's node belongs to ${repoName}${name ? ` — the unfinished chain at ${name}` : " — the scrub's holding repo"}`
-					);
+			if (nodeId) {
+				if (!this.github) return refuse("the scrub guard cannot resolve the node id (no GitHub seam) — the write is refused fail closed");
+				try {
+					const repoName = await this.github.repoNameOfNode(nodeId);
+					if (!repoName) return refuse(`the node id could not be resolved to a repo — the write is refused (design #291 §4c)`);
+					if (reserved.has(repoName)) {
+						const name = chainFor(repoName);
+						return refuse(
+							`the write's node belongs to ${repoName}${name ? ` — the unfinished chain at ${name}` : " — the scrub's holding repo"}`
+						);
+					}
+					return null; // resolves somewhere safe
+				} catch {
+					return refuse("the node id lookup failed — the write is refused (design #291 §4c)");
 				}
-				return null; // resolves somewhere safe
-			} catch {
-				return refuse("the node id lookup failed — the write is refused (design #291 §4c)");
 			}
+			// No node in the args (minimize_comment's REST form names owner/repo): the name
+			// check below still applies.
 		}
 		// Every other WRITE names its repo in the args.
-		if (WRITE_TOOLS.has(tool)) {
+		{
 			const owner = typeof args.owner === "string" ? args.owner.toLowerCase() : undefined;
 			const repo = typeof args.repo === "string" ? args.repo : undefined;
 			if (owner && repo && reserved.has(`${owner}/${repo}`)) {
