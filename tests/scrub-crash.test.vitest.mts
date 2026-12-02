@@ -27,7 +27,18 @@ import { join } from "node:path";
 
 import { FakeGitHub } from "./helpers/fake-github.mts";
 import { daemonSetup, daemonEnv, spawnDaemon, awaitSockets, SocketClient, type DaemonHandle } from "./helpers/daemon.mts";
-import { call, deleteRepo, openChain, SESSION, SCRUB_TOKEN, REPO, theBudgets, scrubCode, continueSession } from "./helpers/scrub-e2e.mts";
+import {
+	call,
+	continueSession,
+	deleteRepo,
+	openChain,
+	SESSION,
+	SCRUB_TOKEN,
+	REPO,
+	theBudgets,
+	scrubCode,
+	scrubCodeNext
+} from "./helpers/scrub-e2e.mts";
 
 const ROOT = join(process.cwd(), "tmp", "scrub-crash-tests");
 const SCRUB_SEED = "KRSXG5CTMVRXEZLUKRSXG5CTMVRXEZLU";
@@ -274,7 +285,31 @@ describe("the crash test (design #291 §9)", () => {
 					// The refusals still fire: repo_create is refused while the delete is not
 					// confirmed.
 					const created = await call(client2, "repo_create", { scrubToken: SCRUB_TOKEN });
-					expect(created.ok).toBe(false);
+					expect(created.ok, `repo_create refused: ${created.ok ? "" : created.error}`).toBe(false);
+					// The retry settles it: the repo is still there (the delete never ran), the
+					// one retry is allowed (design §5), and the delete lands with a fresh code.
+					const retryReserve = await call(client2, "reserve", {
+						kind: "delete",
+						owner: "example-org",
+						repo: "example-repo",
+						session: SESSION,
+						scrubToken: SCRUB_TOKEN
+					});
+					expect(retryReserve.ok, `the retry reserve refused: ${retryReserve.ok ? "" : retryReserve.error}`).toBe(true);
+					const retryId = String(
+						((retryReserve.result as { detail?: Record<string, unknown> }).detail?.reservation as Record<string, unknown> | undefined)
+							?.id ?? ""
+					);
+					const retried = await call(client2, "repo_delete", {
+						reservationId: retryId,
+						session: SESSION,
+						scrubToken: SCRUB_TOKEN,
+						otp: scrubCodeNext(SCRUB_SEED)
+					});
+					expect(retried.ok, `the retry delete refused: ${retried.ok ? "" : retried.error}`).toBe(true);
+					const { chain: after } = chainOf(c.dir);
+					expect((after.delete as Record<string, unknown>).confirmed).not.toBeNull();
+					expect(after.phase).toBe("deleted");
 					await client2.close();
 				} finally {
 					await daemon2.kill();
