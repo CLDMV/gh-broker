@@ -7,7 +7,7 @@
  *	@Email: <Shinrai@users.noreply.github.com>
  *	-----
  *	@Last modified by: Nate Corcoran <CLDMV> (Shinrai@users.noreply.github.com)
- *	@Last modified time: 2026-11-28T22:54:19-08:00 (1795935259)
+ *	@Last modified time: 2026-12-01T21:41:42-08:00 (1796190102)
  *	-----
  *	@Copyright: Copyright (c) 2013-2026 Catalyzed Motivation Inc. All rights reserved.
  *
@@ -25,12 +25,6 @@
  */
 
 import type { Config, OtpConfig, ToolRule } from "./types.ts";
-import { SCRUB_LOCK_EXEMPT, SCRUB_TOOL } from "./verbs/scrub/actions.ts";
-
-// The scrub tool's gating vocabulary lives with the action declarations
-// (src/core/verbs/scrub/actions.ts) and is re-exported here so the router, the config
-// parser and availability all read it from the one policy module, exactly like OTP_STATUS.
-export { SCRUB_LOCK_EXEMPT, SCRUB_TOOL };
 
 /** The status verb. Never gated and never blocked by a lock, so a locked agent can still report. */
 export const OTP_STATUS = "otp_status";

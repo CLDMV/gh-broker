@@ -2,12 +2,12 @@
  *
  *	@Project: @cldmv/gh-broker
  *	@Filename: src/cli/scrub.ts
- *	@Date: 2026-12-01T00:00:00-08:00 (1764566400)
+ *	@Date: 2026-12-01T00:00:00-08:00 (1796112000)
  *	@Author: Nate Corcoran <CLDMV>
  *	@Email: <Shinrai@users.noreply.github.com>
  *	-----
  *	@Last modified by: Nate Corcoran <CLDMV> (Shinrai@users.noreply.github.com)
- *	@Last modified time: 2026-12-01T00:00:00-08:00 (1764566400)
+ *	@Last modified time: 2026-12-01T21:41:40-08:00 (1796190100)
  *	-----
  *	@Copyright: Copyright (c) 2013-2026 Catalyzed Motivation Inc. All rights reserved.
  *
@@ -61,14 +61,16 @@ function asidePath(path: string, now: number): string {
 	return `${path}.${new Date(now).toISOString().replace(/[:.]/g, "-")}.bak`;
 }
 
-/** Move the current store aside — but not a state the daemon replaced after this command read it. */
-function moveAside(d: ScrubDeps, path: string, seen: string, now: number): string | undefined {
-	const aside = asidePath(path, now);
-	// The check sits immediately before the rename (the destructive step): a daemon write in
-	// the remaining milliseconds is the operator's own discard-and-replace intent, and the
-	// moved-aside file still holds whatever was there.
-	if (fileSignature(path) !== seen)
+/** Replace the store's file: the signature the command saw is the only thing it may replace. Returns the moved-aside path, if there was one. */
+function replaceStore(d: ScrubDeps, path: string, seen: string, now: number): string | undefined {
+	// The check sits immediately before the rename (the destructive step): a daemon write
+	// since the command's read — or a file that appeared where there was none — aborts the
+	// command, so a CLI edit can never clobber a state the daemon just replaced.
+	const current = fileSignature(path);
+	if (current !== seen)
 		throw new Error(`${path} changed while this command ran (the broker wrote to it); nothing was changed, run the command again`);
+	if (current === "missing") return undefined;
+	const aside = asidePath(path, now);
 	d.rename(path, aside);
 	return aside;
 }
@@ -79,12 +81,9 @@ function reset(config: ConfigLayer, d: ScrubDeps): number {
 	const now = d.now();
 	const seen = fileSignature(path);
 	const reading = d.readStore(path);
-	if (reading.status !== "missing") {
-		const aside = moveAside(d, path, seen, now);
-		d.log(`moved the previous scrub state to ${aside}${reading.status === "corrupt" ? " (it was corrupt)" : ""}`);
-	} else {
-		d.log(`no scrub state file at ${path}; starting fresh`);
-	}
+	const aside = replaceStore(d, path, seen, now);
+	if (aside) d.log(`moved the previous scrub state to ${aside}${reading.status === "corrupt" ? " (it was corrupt)" : ""}`);
+	else if (reading.status === "missing") d.log(`no scrub state file at ${path}; starting fresh`);
 	d.writeStore(path, { ...emptyScrubState(now), cooldownUntilMs: cooldownMs(config, now) });
 	d.log(`scrub state reset at ${path}; a fresh cooldown is running. Every scrub reservation, chain and budget from before is gone.`);
 	return 0;
@@ -101,9 +100,8 @@ function importStore(config: ConfigLayer, rest: string[], d: ScrubDeps): number 
 		throw new Error(`${from} is not a valid scrub state file; import refuses it (reset starts fresh instead)`);
 	const path = scrubStatePath(config);
 	const seen = fileSignature(path);
-	const current = d.readStore(path);
-	let aside: string | undefined;
-	if (current.status !== "missing") aside = moveAside(d, path, seen, now);
+	d.readStore(path); // read before the replace check, so a mid-flight broker write is caught
+	const aside = replaceStore(d, path, seen, now);
 	d.writeStore(path, {
 		...reading.state,
 		clockFloorMs: Math.max(reading.state.clockFloorMs, now),

@@ -7,7 +7,7 @@
  *	@Email: <Shinrai@users.noreply.github.com>
  *	-----
  *	@Last modified by: Nate Corcoran <CLDMV> (Shinrai@users.noreply.github.com)
- *	@Last modified time: 2026-11-28T22:54:19-08:00 (1795935259)
+ *	@Last modified time: 2026-12-01T21:41:41-08:00 (1796190101)
  *	-----
  *	@Copyright: Copyright (c) 2013-2026 Catalyzed Motivation Inc. All rights reserved.
  *
@@ -24,7 +24,8 @@
 
 import type { Config, ToolRule } from "./types.ts";
 import { ghcrCredRefs } from "./verbs/ghcr/config.ts";
-import { isGated, SCRUB_TOOL } from "./otp-policy.ts";
+import { isGated } from "./otp-policy.ts";
+import { SCRUB_TOOL } from "./verbs/scrub/actions.ts";
 
 const GHCR_TOOLS = new Set(["ghcr_push", "ghcr_push_status", "ghcr_tags"]);
 

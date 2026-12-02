@@ -7,7 +7,7 @@
  *	@Email: <Shinrai@users.noreply.github.com>
  *	-----
  *	@Last modified by: Nate Corcoran <CLDMV> (Shinrai@users.noreply.github.com)
- *	@Last modified time: 2026-11-28T22:54:21-08:00 (1795935261)
+ *	@Last modified time: 2026-12-01T21:41:44-08:00 (1796190104)
  *	-----
  *	@Copyright: Copyright (c) 2013-2026 Catalyzed Motivation Inc. All rights reserved.
  *
@@ -88,6 +88,12 @@ export class Router {
 	private readonly otp: OtpGate;
 	/** The scrub tool's dispatcher (design #291 §1), the injected ScrubVerbs seam. Absent on a Router built without the scrub service. */
 	private readonly scrub?: ScrubVerbs;
+	/**
+	 * Why the scrub tool can't run (design #291 §7) — the host's id-resolution facts,
+	 * injected: the Router checks the config and credential presence itself, but resolving
+	 * the protected/holding repos to ids is a GitHub read the daemon does once at startup.
+	 */
+	private readonly scrubProblem?: () => string | undefined;
 	/** The host's availability facts (design §2a), fixed for the Router's lifetime. */
 	private readonly capability: Capability;
 
@@ -109,7 +115,8 @@ export class Router {
 		otp: OtpGate,
 		ghcr?: GhcrVerbs,
 		resolveToken?: TokenResolver,
-		scrub?: ScrubVerbs
+		scrub?: ScrubVerbs,
+		scrubProblem?: () => string | undefined
 	) {
 		this.config = config;
 		this.secrets = secrets;
@@ -127,12 +134,15 @@ export class Router {
 		this.otp = otp;
 		this.ghcr = ghcr;
 		this.scrub = scrub;
+		this.scrubProblem = scrubProblem;
 		// The daemon's availability facts (design §2a's capability object): ref presence
 		// over the store, plus the OTP setup check (which decodes the stored seed, so it
-		// stays a host-side function over the store).
+		// stays a host-side function over the store) — and, for scrub, the injected
+		// id-resolution facts.
 		this.capability = {
 			has: (ref) => this.secrets.has(ref),
-			otpProblem: () => otpSetupProblem(config, this.secrets)
+			otpProblem: () => otpSetupProblem(config, this.secrets),
+			...(scrubProblem ? { scrubProblem } : {})
 		};
 	}
 
@@ -280,14 +290,14 @@ export class Router {
 	 */
 	private async callScrub(rawArgs: Record<string, unknown>, rule: ToolRule, user: string, caller: Caller): Promise<CallToolResult> {
 		const action = typeof rawArgs.action === "string" ? rawArgs.action : undefined;
-		if (!this.config.scrub?.agents.includes(user)) {
-			audit({ tool: SCRUB_TOOL, user, decision: "deny", detail: "user not in scrub.agents" });
-			throw new Error(`scrub is not enabled for user "${user}" on this broker`);
-		}
 		const unavailable = this.unavailable(rule);
 		if (unavailable) {
 			audit({ tool: SCRUB_TOOL, user, decision: "deny", detail: `unavailable: ${unavailable}` });
 			throw new Error(`tool "${SCRUB_TOOL}" is not available on this broker: ${unavailable}`);
+		}
+		if (!this.config.scrub?.agents.includes(user)) {
+			audit({ tool: SCRUB_TOOL, user, decision: "deny", detail: "user not in scrub.agents" });
+			throw new Error(`scrub is not enabled for user "${user}" on this broker`);
 		}
 		if (!this.scrub) {
 			audit({ tool: SCRUB_TOOL, user, decision: "error", detail: "no scrub service" });

@@ -2,12 +2,12 @@
  *
  *	@Project: @cldmv/gh-broker
  *	@Filename: src/scrub/store.ts
- *	@Date: 2026-12-01T00:00:00-08:00 (1764566400)
+ *	@Date: 2026-12-01T00:00:00-08:00 (1796112000)
  *	@Author: Nate Corcoran <CLDMV>
  *	@Email: <Shinrai@users.noreply.github.com>
  *	-----
  *	@Last modified by: Nate Corcoran <CLDMV> (Shinrai@users.noreply.github.com)
- *	@Last modified time: 2026-12-01T00:00:00-08:00 (1764566400)
+ *	@Last modified time: 2026-12-01T21:41:44-08:00 (1796190104)
  *	-----
  *	@Copyright: Copyright (c) 2013-2026 Catalyzed Motivation Inc. All rights reserved.
  *
@@ -42,7 +42,7 @@ import {
 } from "node:fs";
 import { randomBytes } from "node:crypto";
 import { dirname, join } from "node:path";
-import { effectiveNow, emptyScrubState, parseScrubState, withClockFloor, type ScrubState } from "./types.ts";
+import { effectiveNow, emptyScrubState, parseScrubState, type ScrubState } from "./types.ts";
 
 /** The archive folder's name, inside the store's directory (design #291 §3a). */
 export const ARCHIVE_DIR = "archive";
@@ -111,6 +111,8 @@ export class ScrubStore {
 	private readonly now: () => number;
 	private sig: string | undefined;
 	private cached: StoreRead | undefined;
+	/** The highest wall time this process has seen, from its own writes and every file it read. */
+	private highWater = 0;
 	/** The one store mutex: sections run strictly in order, and a section's write is synchronous. */
 	private chain: Promise<unknown> = Promise.resolve();
 
@@ -139,7 +141,10 @@ export class ScrubStore {
 		} catch (err) {
 			why = (err as Error).message;
 		}
-		if (state) return { ok: true, state };
+		if (state) {
+			this.highWater = Math.max(this.highWater, state.clockFloorMs);
+			return { ok: true, state };
+		}
 		const since = new Date(this.now()).toISOString();
 		// Scrub-only fail closed (design #291 §3a): name the fix, never rewrite the file here.
 		console.error(
@@ -167,7 +172,11 @@ export class ScrubStore {
 	 * refuse anything that depended on the write having landed.
 	 */
 	write(state: ScrubState): void {
-		const stamped = withClockFloor(state, this.now());
+		// The floor never goes back: the highest wall time this process has seen (from its own
+		// writes and every file it read) is what the file carries forward (design #291 §3a).
+		const floor = Math.max(state.clockFloorMs, this.highWater, this.now());
+		this.highWater = floor;
+		const stamped = { ...state, clockFloorMs: floor };
 		this.cached = { ok: true, state: stamped };
 		const tmp = `${this.path}.tmp-${process.pid}-${randomBytes(6).toString("hex")}`;
 		let written: string;
