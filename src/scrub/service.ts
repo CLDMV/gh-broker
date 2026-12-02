@@ -36,7 +36,7 @@
 
 import { randomBytes } from "node:crypto";
 import { audit } from "../audit.ts";
-import type { Caller, OtpAudit } from "../types.ts";
+import { OtpRefusal, type Caller, type OtpAudit } from "../types.ts";
 import type { ScrubAudit, ScrubCallOutcome, ScrubVerbs } from "../router-core.ts";
 import { SCRUB_ACTIONS, SCRUB_ACTION_ARG, SCRUB_ACTION_NAMES, SCRUB_BUDGETS, SCRUB_TOOL } from "../core/verbs/scrub/actions.ts";
 import type { ScrubStore } from "./store.ts";
@@ -49,6 +49,8 @@ import {
 	type ScrubState,
 	type SessionRecord
 } from "./types.ts";
+import type { RepoIdentity } from "../core/verbs/scrub/repo-id.ts";
+import type { HoldingMarker } from "../core/verbs/scrub/holding-lock.ts";
 import type { ScrubGithub } from "./github.ts";
 import {
 	countLiveSessions,
@@ -73,11 +75,14 @@ import {
 export class ScrubRefusal extends Error {
 	readonly coalesced: boolean;
 	readonly scrub: ScrubAudit | undefined;
-	constructor(message: string, opts: { coalesced?: boolean; scrub?: ScrubAudit } = {}) {
+	/** The single-use gate's audit fields, when the refusal came from the code check (design #291 §2). */
+	readonly otp: OtpAudit | undefined;
+	constructor(message: string, opts: { coalesced?: boolean; scrub?: ScrubAudit; otp?: OtpAudit } = {}) {
 		super(message);
 		this.name = "ScrubRefusal";
 		this.coalesced = opts.coalesced ?? false;
 		this.scrub = opts.scrub;
+		this.otp = opts.otp;
 	}
 }
 
@@ -98,8 +103,13 @@ export interface ScrubServiceOptions {
 	sleep?: (ms: number) => Promise<void>;
 }
 
-/** The audit context of a call, for the Router's row (design #291 §8) — the seam's ScrubAudit. */
-type CallAudit = ScrubAudit;
+/** What the open's section hands back: the tool result, its audit context, the OTP audit, and the marker to write. */
+interface OpenOutcome {
+	result: Record<string, unknown>;
+	audit: ScrubAudit;
+	otp: OtpAudit;
+	marker: { content: HoldingMarker; sha?: string } | undefined;
+}
 
 const str = (v: unknown): string | undefined => (typeof v === "string" && v.length > 0 ? v : undefined);
 const iso = (ms: number): string => new Date(ms).toISOString();
@@ -122,6 +132,11 @@ export class ScrubService implements ScrubVerbs {
 	private readonly sleep: (ms: number) => Promise<void>;
 	/** Last reserve-refusal audit per connection, for the one-row-per-minute coalescing (§3b). */
 	private readonly refusalAudits = new Map<string, number>();
+	/**
+	 * Reservations whose code was spent but whose spend could not be recorded durably: every
+	 * later consume is refused in-process (the disk may still hold them pending). Process-local.
+	 */
+	private readonly burned = new Set<string>();
 
 	constructor(
 		store: ScrubStore,
@@ -280,13 +295,17 @@ export class ScrubService implements ScrubVerbs {
 
 	private parseBudgets(v: unknown): Record<string, number> {
 		if (typeof v !== "object" || v === null || Array.isArray(v))
-			throw new ScrubRefusal('scrub reserve kind "open" needs "budgets": one non-negative integer per budget name');
+			throw new ScrubRefusal('scrub reserve kind "open" needs "budgets": one non-negative integer per budget name', {
+				scrub: { action: "reserve" }
+			});
 		const out: Record<string, number> = {};
 		for (const [name, n] of Object.entries(v as Record<string, unknown>)) {
 			if (!SCRUB_BUDGETS.has(name))
-				throw new ScrubRefusal(`budget "${name}" is not one of this broker's scrub budgets (${[...SCRUB_BUDGETS].sort().join(", ")})`);
+				throw new ScrubRefusal(`budget "${name}" is not one of this broker's scrub budgets (${[...SCRUB_BUDGETS].sort().join(", ")})`, {
+					scrub: { action: "reserve" }
+				});
 			if (typeof n !== "number" || !Number.isSafeInteger(n) || n < 0)
-				throw new ScrubRefusal(`budget "${name}" must be a non-negative integer`);
+				throw new ScrubRefusal(`budget "${name}" must be a non-negative integer`, { scrub: { action: "reserve" } });
 			out[name] = n;
 		}
 		return out;
@@ -300,8 +319,9 @@ export class ScrubService implements ScrubVerbs {
 	 */
 	private async reserve(rawArgs: Record<string, unknown>, caller: Caller): Promise<ScrubCallOutcome> {
 		const kind = str(rawArgs.kind);
-		if (kind === undefined) throw new ScrubRefusal('scrub reserve needs a "kind": "open" (delete and npm_ack come later)');
-		if (kind !== "open") throw new ScrubRefusal(`scrub reserve kind "${kind}" is not implemented yet`);
+		if (kind === undefined)
+			throw new ScrubRefusal('scrub reserve needs a "kind": "open" (delete and npm_ack come later)', { scrub: { action: "reserve" } });
+		if (kind !== "open") throw new ScrubRefusal(`scrub reserve kind "${kind}" is not implemented yet`, { scrub: { action: "reserve" } });
 		const owner = str(rawArgs.owner);
 		const repo = str(rawArgs.repo);
 		const session = str(rawArgs.session);
@@ -309,21 +329,29 @@ export class ScrubService implements ScrubVerbs {
 		const scrubId = str(rawArgs.scrubId);
 		if (!owner || !repo || !session || !token || !scrubId)
 			throw new ScrubRefusal(
-				'scrub reserve kind "open" needs non-empty "owner", "repo", "session", "scrubToken" and "scrubId" (the CLI generates the scrub id)'
+				'scrub reserve kind "open" needs non-empty "owner", "repo", "session", "scrubToken" and "scrubId" (the CLI generates the scrub id)',
+				{ scrub: { action: "reserve" } }
 			);
 		if (rawArgs.continuation !== undefined && typeof rawArgs.continuation !== "boolean")
-			throw new ScrubRefusal('scrub reserve "continuation" must be a boolean');
+			throw new ScrubRefusal('scrub reserve "continuation" must be a boolean', { scrub: { action: "reserve" } });
 		const continuation = rawArgs.continuation === true;
-		if (rawArgs.budgets === undefined) throw new ScrubRefusal('scrub reserve kind "open" needs "budgets"');
+		if (rawArgs.budgets === undefined)
+			throw new ScrubRefusal('scrub reserve kind "open" needs "budgets"', { scrub: { action: "reserve" } });
 		const budgets = this.parseBudgets(rawArgs.budgets);
 		const sum = Object.values(budgets).reduce((a, b) => a + b, 0);
 		if (sum > this.limits.maxOps)
 			throw new ScrubRefusal(
-				`the budgets sum to ${sum}, over scrub.maxOps (${this.limits.maxOps}) — the plan's counts plus headroom must fit`
+				`the budgets sum to ${sum}, over scrub.maxOps (${this.limits.maxOps}) — the plan's counts plus headroom must fit`,
+				{ scrub: { action: "reserve" } }
 			);
-		if (!this.github) throw new ScrubRefusal("scrub's GitHub reads are not wired on this broker; nothing can be reserved");
+		if (!this.github)
+			throw new ScrubRefusal("scrub's GitHub reads are not wired on this broker; nothing can be reserved", {
+				scrub: { action: "reserve" }
+			});
 		if (!caller.connection)
-			throw new ScrubRefusal("scrub reserve needs a broker connection id — the reservation is bound to the connection that made it");
+			throw new ScrubRefusal("scrub reserve needs a broker connection id — the reservation is bound to the connection that made it", {
+				scrub: { action: "reserve" }
+			});
 		const fullName = `${owner}/${repo}`;
 		const github = this.github;
 
@@ -334,24 +362,31 @@ export class ScrubService implements ScrubVerbs {
 		const identity = await github.identity(fullName);
 		if (!identity)
 			throw new ScrubRefusal(
-				`scrub reserve: no repo at ${fullName} (or the scrub credential cannot see it). The reservation arguments are the user's view — check the name. Nothing was reserved.`
+				`scrub reserve: no repo at ${fullName} (or the scrub credential cannot see it). The reservation arguments are the user's view — check the name. Nothing was reserved.`,
+				{ scrub: { action: "reserve", target: fullName } }
 			);
 		if (identity.fullName.toLowerCase() !== fullName.toLowerCase())
 			throw new ScrubRefusal(
-				`scrub reserve: ${fullName} redirects to ${identity.fullName} — a rename. Reserve the canonical name. Nothing was reserved.`
+				`scrub reserve: ${fullName} redirects to ${identity.fullName} — a rename. Reserve the canonical name. Nothing was reserved.`,
+				{ scrub: { action: "reserve", target: fullName } }
 			);
 		const ids = this.repoIds();
-		if (!ids) throw new ScrubRefusal("the repo ids are not resolved (the id gate passed, but the closure raced) — refusing fail closed");
+		if (!ids)
+			throw new ScrubRefusal("the repo ids are not resolved (the id gate passed, but the closure raced) — refusing fail closed", {
+				scrub: { action: "reserve" }
+			});
 		if (identity.id === ids.holdingId || ids.protectedIds.has(identity.id))
 			throw new ScrubRefusal(
-				`scrub reserve: ${fullName} (id ${identity.id}) is the holding repo or a protected repo — it is never scrubbed. Nothing was reserved.`
+				`scrub reserve: ${fullName} (id ${identity.id}) is the holding repo or a protected repo — it is never scrubbed. Nothing was reserved.`,
+				{ scrub: { action: "reserve", target: `${fullName} (id ${identity.id})` } }
 			);
 		let destruction: DestructionSet;
 		try {
 			destruction = await github.destructionSet(fullName);
 		} catch (err) {
 			throw new ScrubRefusal(
-				`scrub reserve: the destruction set could not be read (${(err as Error).message}) — the user's code acknowledges what the broker read, so nothing is reserved until it reads.`
+				`scrub reserve: the destruction set could not be read (${(err as Error).message}) — the user's code acknowledges what the broker read, so nothing is reserved until it reads.`,
+				{ scrub: { action: "reserve", target: fullName } }
 			);
 		}
 		const tokenHash = hashToken(token);
@@ -360,6 +395,14 @@ export class ScrubService implements ScrubVerbs {
 			let state = this.mustRead();
 			state = this.lapse(state);
 			const now = this.effectiveNow(state);
+			// notBefore compares a code's step against the FLOOR-derived createdAt; when the
+			// real clock is behind the floor, every code generated now could never pass, so
+			// refuse instead of selling a reservation whose codes can't work (design #291 review).
+			if (this.now() < state.clockFloorMs)
+				throw new ScrubRefusal(
+					`the broker's clock (${iso(this.now())}) is behind the store's clock floor (${iso(state.clockFloorMs)}) — a code generated now could never pass the reservation's notBefore; fix the clock. Nothing was reserved.`,
+					{ scrub: { action: "reserve" } }
+				);
 			this.checkSlotFree(state, caller);
 			// One unfinished chain per repo (design #291 §3): a first open needs a repo with
 			// none; a continuation resolves exactly its own chain, under its own scrub id.
@@ -371,19 +414,25 @@ export class ScrubService implements ScrubVerbs {
 					throw new ScrubRefusal(
 						found.length === 0
 							? `no unfinished chain of scrub ${scrubId} at ${fullName} — a continuation names an existing chain`
-							: `the unfinished chain at ${fullName} belongs to scrub ${found[0]!.scrubId}, not ${scrubId}`
+							: `the unfinished chain at ${fullName} belongs to scrub ${found[0]!.scrubId}, not ${scrubId}`,
+						{ scrub: { action: "reserve", target: fullName } }
 					);
 				chain = mine[0]!.chain;
 				if (chain.agent !== caller.user)
-					throw new ScrubRefusal(`the chain at ${fullName} belongs to agent ${chain.agent}, not ${caller.user}`);
+					throw new ScrubRefusal(`the chain at ${fullName} belongs to agent ${chain.agent}, not ${caller.user}`, {
+						scrub: { action: "reserve", target: fullName }
+					});
 			} else if (found.length > 0) {
 				throw new ScrubRefusal(
-					`${fullName} (id ${identity.id}) already has an unfinished scrub chain (scrub ${found[0]!.scrubId}, phase ${found[0]!.chain.phase}) — one unfinished chain per repo. Nothing was reserved.`
+					`${fullName} (id ${identity.id}) already has an unfinished scrub chain (scrub ${found[0]!.scrubId}, phase ${found[0]!.chain.phase}) — one unfinished chain per repo. Nothing was reserved.`,
+					{ scrub: { action: "reserve", target: `${fullName} (id ${identity.id})` } }
 				);
 			}
 			const existing = state.scrubs[scrubId];
 			if (existing && existing.tokenHash !== tokenHash)
-				throw new ScrubRefusal(`scrub ${scrubId} already exists with a different scrub token`);
+				throw new ScrubRefusal(`scrub ${scrubId} already exists with a different scrub token`, {
+					scrub: { action: "reserve", target: fullName }
+				});
 			const share = globalShare(this.limits.hourlyWriteCap, countLiveSessions(state, now));
 			const length = sessionLengthSeconds(budgets, remainingReservations(chain), share, this.limits);
 			const createdAt = nextStepBoundary(now);
@@ -429,16 +478,24 @@ export class ScrubService implements ScrubVerbs {
 	private async cancel(rawArgs: Record<string, unknown>, caller: Caller): Promise<ScrubCallOutcome> {
 		const reservationId = str(rawArgs.reservationId);
 		const token = str(rawArgs.scrubToken);
-		if (!reservationId || !token) throw new ScrubRefusal('scrub cancel needs "reservationId" and "scrubToken"');
+		if (!reservationId || !token)
+			throw new ScrubRefusal('scrub cancel needs "reservationId" and "scrubToken"', { scrub: { action: "cancel" } });
 		const tokenHash = hashToken(token);
 		return this.store.run(() => {
 			let state = this.mustRead();
 			state = this.lapse(state);
 			const r = state.reservation;
-			if (!r) throw new ScrubRefusal("no reservation is pending — nothing to cancel");
-			if (r.id !== reservationId) throw new ScrubRefusal(`no pending reservation with id ${reservationId}`);
-			if (caller.user !== r.agent) throw new ScrubRefusal(`the pending reservation belongs to agent ${r.agent}`);
-			if (r.tokenHash !== tokenHash) throw new ScrubRefusal("the scrub token does not match the pending reservation");
+			if (!r) throw new ScrubRefusal("no reservation is pending — nothing to cancel", { scrub: { action: "cancel" } });
+			const cancelContext: ScrubAudit = {
+				action: "cancel",
+				...(r.kind === "open" ? { scrubId: r.scrubId } : {}),
+				session: r.session,
+				target: `${r.owner}/${r.repo}`
+			};
+			if (r.id !== reservationId) throw new ScrubRefusal(`no pending reservation with id ${reservationId}`, { scrub: cancelContext });
+			if (caller.user !== r.agent) throw new ScrubRefusal(`the pending reservation belongs to agent ${r.agent}`, { scrub: cancelContext });
+			if (r.tokenHash !== tokenHash)
+				throw new ScrubRefusal("the scrub token does not match the pending reservation", { scrub: cancelContext });
 			// The slot stays held until the reservation's original expiry (every reservation the
 			// user has seen holds the slot that long), then the cooldown runs (design #291 §3b, H1).
 			const cooldownUntil = Date.parse(r.expiresAt) + this.limits.cooldownSeconds * 1000;
@@ -542,245 +599,143 @@ export class ScrubService implements ScrubVerbs {
 	}
 
 	/**
-	 * A legitimate caller's refusal: void the reservation (it consumed nothing, so a retry
-	 * always needs a new reserve the user can see) and refuse (design #291 §3b, H2).
-	 */
-	private voidAndRefuse(state: ScrubState, message: string, context: CallAudit): never {
-		const now = this.effectiveNow(state);
-		this.store.write({
-			...state,
-			reservation: null,
-			cooldownUntilMs: now + this.limits.cooldownSeconds * 1000
-		});
-		throw new ScrubRefusal(`${message} The reservation is voided.`, { scrub: context });
-	}
-
-	/**
-	 * `session_open` (design #291 §3b/§4/§4a): consume the open reservation through
-	 * `authorizeOnce` (notBefore = the reservation's createdAt), then create the chain
-	 * record in phase `open` — the first open of a scrub also registers the scrub and
-	 * acquires the holding lock, with the SCRUB-LOCK.json marker written after the store.
-	 * One durable write covers the consume and the open.
+	 * `session_open` (design #291 §3b/§4/§4a): consume the open reservation and open the
+	 * chain's next session. The binding is three-way — the reservation's session name
+	 * (exact), the reserving broker connection and the scrub token — and the name is
+	 * checked before the code is spent. Following reserve's pattern, the GitHub reads run
+	 * OUTSIDE the store mutex (each bounded by its timeout, each failure voiding through a
+	 * short section), and the mutex is taken only for the re-checks, the code spend and the
+	 * writes — so a slow read can never wedge another session's ops.
+	 *
+	 * The code's spend is recorded durably BEFORE the open's own write: once
+	 * `authorizeOnce` has accepted a code, the reservation can never be consumed again,
+	 * whatever happens to the open — a failed final write leaves a spent reservation that
+	 * every later consume refuses. If even the spend record cannot be written, the
+	 * reservation is burned in-process and voided.
 	 */
 	private async sessionOpen(rawArgs: Record<string, unknown>, caller: Caller): Promise<ScrubCallOutcome> {
 		const reservationId = str(rawArgs.reservationId);
+		const sessionName = str(rawArgs.session);
 		const token = str(rawArgs.scrubToken);
 		const otp = rawArgs.otp;
-		if (!reservationId || !token) throw new ScrubRefusal('scrub session_open needs "reservationId" and "scrubToken"');
-		if (!this.gate?.authorizeOnce) throw new ScrubRefusal("scrub's single-use gate is not wired on this broker");
-		if (!this.github) throw new ScrubRefusal("scrub's GitHub reads are not wired on this broker");
+		if (!reservationId || !sessionName || !token)
+			throw new ScrubRefusal(
+				'scrub session_open needs "reservationId", "session" (the exact name the reserve was made with) and "scrubToken"',
+				{ scrub: { action: "session_open" } }
+			);
+		if (!this.gate?.authorizeOnce)
+			throw new ScrubRefusal("scrub's single-use gate is not wired on this broker", { scrub: { action: "session_open" } });
+		if (!this.github) throw new ScrubRefusal("scrub's GitHub reads are not wired on this broker", { scrub: { action: "session_open" } });
 		const github = this.github;
 		const tokenHash = hashToken(token);
 
-		const opened = await this.store.run(async () => {
-			let state = this.mustRead();
-			state = this.lapse(state);
-			const now = this.effectiveNow(state);
-			const r = state.reservation;
-			if (!r) throw new ScrubRefusal("no reservation is pending — reserve first, and give one code for it");
-			// A call that names the wrong reservation, or presents the wrong token, is refused
-			// WITHOUT voiding: it never identified the pending reservation, so it cannot be a
-			// legitimate retry either (design #291 §3b).
-			if (r.id !== reservationId) throw new ScrubRefusal(`no pending reservation with id ${reservationId}`);
-			if (r.tokenHash !== tokenHash) throw new ScrubRefusal("the scrub token does not match the pending reservation");
-			// From here the caller is legitimate: every refusal voids the reservation (design #291 §3b, H2).
-			const context: CallAudit = {
-				action: "session_open",
-				...(r.kind === "open" ? { scrubId: r.scrubId } : {}),
-				session: r.session,
-				target: `${r.owner}/${r.repo}`
-			};
-			// Annotated on the variable: TS treats only an explicitly-never-typed function as
-			// never-returning, which is what makes every `refuse(...)` below a terminator.
-			const refuse: (message: string) => never = (message) => this.voidAndRefuse(state, message, context);
-			if (r.kind !== "open") refuse(`reservation ${r.id} is a ${r.kind} reservation, not an open one — an open code never deletes or acks`);
-			if (caller.user !== r.agent) refuse(`the reservation belongs to agent ${r.agent}, not ${caller.user}`);
-			if (!caller.connection || caller.connection !== r.connectionId)
-				refuse(
-					"the reservation is bound to the connection that reserved it — a reconnect or another session cannot consume it; recover it with pending + cancel"
-				);
-			if (now > Date.parse(r.expiresAt)) refuse(`reservation ${r.id} expired at ${r.expiresAt}`);
-
-			// The destruction set, re-read: growth since the reserve refuses (and voids).
-			let destruction: DestructionSet;
-			try {
-				destruction = await github.destructionSet(`${r.owner}/${r.repo}`);
-			} catch (err) {
-				refuse(`the destruction set could not be re-read (${(err as Error).message})`);
-			}
-			if (destructionGrown(r.destructionSet, destruction))
-				refuse("the destruction set grew since the reserve — reserve again so the user sees the new set");
-
-			// The code: one from the SCRUB seed, spent at once. The gate writes its own state
-			// first (§3a's order: OTP state, then the store, then GitHub). Every refusal — a
-			// bad, spent or too-old code included — voids the reservation.
-			try {
-				this.gate!.authorizeOnce!("session_open", otp, caller.user, Date.parse(r.createdAt));
-			} catch (err) {
-				refuse(`the code was refused: ${(err as Error).message}`);
-			}
-
-			// The chain (design #291 §3/§4): the live repo re-read first (its id and canonical
-			// name recorded here); a continuation resolves its own chain; a first open needs a
-			// repo with no unfinished chain anywhere.
-			const fullName = `${r.owner}/${r.repo}`;
-			let identity;
-			try {
-				identity = await github.identity(fullName);
-			} catch (err) {
-				refuse(`the repo could not be re-read at open (${(err as Error).message})`);
-			}
-			if (!identity || identity.fullName.toLowerCase() !== fullName.toLowerCase())
-				refuse(`the repo could not be re-read as ${fullName} at open`);
-			// The id is the reservation's anchor (design #291 §3): a delete and recreate of the
-			// name inside the hold must not spend the code against the squatter.
-			if (identity.id !== r.repoId)
-				refuse(
-					`the live repo at ${fullName} is id ${identity.id}, not the reserved id ${r.repoId} — the name changed hands since the reserve`
-				);
-			const found = this.findChains(state, fullName, identity.id);
-			const existing = state.scrubs[r.scrubId];
-			let chain: ChainRecord;
-			let record: {
-				scrubId: string;
-				tokenHash: string;
-				holdingLock: { scrubId: string; acquiredAt: string } | null;
-				chains: ChainRecord[];
-			};
-			if (r.continuation) {
-				const mine = found.filter((f) => f.scrubId === r.scrubId);
-				if (mine.length !== 1)
-					refuse(
-						found.length === 0
-							? `no unfinished chain of scrub ${r.scrubId} at ${fullName} — a continuation names an existing chain`
-							: `the unfinished chain at ${fullName} belongs to scrub ${found[0]!.scrubId}, not ${r.scrubId}`
-					);
-				const foundChain = mine[0]!.chain;
-				if (foundChain.agent !== caller.user) refuse(`the chain belongs to agent ${foundChain.agent}`);
-				if (identity.id !== foundChain.oldId && !(foundChain.newId !== null && identity.id === foundChain.newId))
-					refuse(`the live repo (id ${identity.id}) is neither the chain's old id (${foundChain.oldId}) nor its new id`);
-				chain = { ...foundChain, sessions: [...foundChain.sessions, buildSession(r, now)] };
-				// The chain was found under this scrub, so the scrub record exists; fresh copies,
-				// so a failed write leaves the state exactly as it was.
-				record = { ...existing!, chains: existing!.chains.map((c) => (c === foundChain ? chain : c)) };
-			} else {
-				if (found.length > 0)
-					refuse(
-						`${fullName} already has an unfinished scrub chain (scrub ${found[0]!.scrubId}, phase ${found[0]!.chain.phase}) — one unfinished chain per repo`
-					);
-				if (existing && existing.tokenHash !== r.tokenHash) refuse(`scrub ${r.scrubId} already exists with a different scrub token`);
-				// maxNumber is the broker's own read (design #291 §3) — a failed read fails the
-				// open, and the code is spent (the reservation voids with it). NOTE: this read
-				// counts issues and PRs but not discussions (GraphQL-only) — the snapshot slice
-				// re-derives maxNumber at its first use and must not trust this stored value.
-				let maxNumber: number;
-				try {
-					maxNumber = await github.maxIssueNumber(fullName);
-				} catch (err) {
-					refuse(`the repo's highest issue number could not be read (${(err as Error).message})`);
-				}
-				chain = {
-					oldId: identity.id,
-					oldName: identity.fullName,
-					newId: null,
-					maxNumber,
-					agent: caller.user,
-					phase: "open",
-					nextNumber: 1,
-					offset: 0,
-					sessions: [buildSession(r, now)],
-					snapshot: null,
-					destructionSet: r.destructionSet,
-					npmAck: null,
-					delete: { attempted: null, confirmed: null },
-					create: { attempted: null, confirmed: null },
-					movedOut: {},
-					rebuilt: {},
-					placeholders: [],
-					restoreKinds: {},
-					stepsAccepted: []
-				};
-				record = existing
-					? { ...existing, chains: [...existing.chains, chain] }
-					: { scrubId: r.scrubId, tokenHash: r.tokenHash, holdingLock: null, chains: [chain] };
-			}
-
-			// The first open of a scrub acquires the holding lock (design #291 §4a): zero
-			// issues on holding, and no other scrub's lock — in the store or on the marker.
-			let acquired = false;
-			let markerSha: string | undefined;
-			if (record.holdingLock === null) {
-				const otherLock = Object.values(state.scrubs).find((s) => s.holdingLock !== null && s.scrubId !== r.scrubId);
-				if (otherLock)
-					refuse(
-						`another scrub (${otherLock.scrubId}) holds the holding lock — clear it with: sudo gh-broker scrub lock-clear ${otherLock.scrubId}`
-					);
-				let issues: number;
-				try {
-					issues = await github.holdingIssues();
-				} catch (err) {
-					refuse(`the holding repo's issue count could not be read (${(err as Error).message})`);
-				}
-				if (issues > 0) refuse(`the holding repo has at least ${issues} open issue(s) — a scrub lock needs a zero-issue holding`);
-				let marker;
-				try {
-					marker = await github.holdingMarker();
-				} catch (err) {
-					refuse(`the holding lock marker could not be read (${(err as Error).message})`);
-				}
-				if (marker && marker.content.scrubId !== r.scrubId)
-					refuse(
-						`another scrub (${marker.content.scrubId}) holds the holding lock — clear it with: sudo gh-broker scrub lock-clear ${marker.content.scrubId}`
-					);
-				acquired = true;
-				markerSha = marker?.sha;
-			}
-			if (acquired) record.holdingLock = { scrubId: r.scrubId, acquiredAt: iso(now) };
-
-			// The accepted step joins the chain's record (design #291 §3a), when the gate can say it.
-			const step = this.gate!.lastScrubStep?.();
-			if (step !== undefined && !chain.stepsAccepted.includes(step)) chain.stepsAccepted = [...chain.stepsAccepted, step];
-
-			// One durable write covers the consume and the open (design #291 §3b): reservation
-			// gone, cooldown started, scrub + chain + session persisted.
-			this.store.write({
-				...state,
-				reservation: null,
-				cooldownUntilMs: now + this.limits.cooldownSeconds * 1000,
-				scrubs: { ...state.scrubs, [r.scrubId]: record }
+		// ---- Outside the mutex: identify the reservation. A call that names the wrong
+		// reservation, or presents the wrong token, is refused WITHOUT voiding — it never
+		// identified the pending reservation, so it cannot be a legitimate retry either.
+		const pre = this.store.read();
+		if (!pre.ok)
+			throw new ScrubRefusal('scrub\'s state file became unreadable: ask the user to run "sudo gh-broker scrub reset". Nothing was run.', {
+				scrub: { action: "session_open" }
 			});
+		const r = pre.state.reservation;
+		const pendingContext: ScrubAudit = r
+			? {
+					action: "session_open",
+					...(r.kind === "open" ? { scrubId: r.scrubId } : {}),
+					session: r.session,
+					target: `${r.owner}/${r.repo}`
+				}
+			: { action: "session_open" };
+		if (!r) throw new ScrubRefusal("no reservation is pending — reserve first, and give one code for it", { scrub: pendingContext });
+		if (r.id !== reservationId) throw new ScrubRefusal(`no pending reservation with id ${reservationId}`, { scrub: pendingContext });
+		if (r.tokenHash !== tokenHash)
+			throw new ScrubRefusal("the scrub token does not match the pending reservation", { scrub: pendingContext });
+		// From here the caller is legitimate: every refusal voids the reservation (design #291 §3b, H2)
+		// — through a short mutex section, never across I/O.
+		const context: ScrubAudit = {
+			action: "session_open",
+			...(r.kind === "open" ? { scrubId: r.scrubId } : {}),
+			session: r.session,
+			target: `${r.owner}/${r.repo}`
+		};
+		const refuse: (message: string, otpAudit?: OtpAudit) => Promise<never> = (message, otpAudit) =>
+			this.voidAndRefuse(r.id, message, context, otpAudit);
+		// A spent reservation (its code was accepted but the open failed) is never consumable
+		// again — on disk when the spend record landed, in-process when it could not.
+		if (this.burned.has(r.id) || r.spentAt !== undefined)
+			await refuse("this reservation's code was already spent (an earlier open failed after the spend); reserve again");
+		if (r.kind !== "open")
+			await refuse(`reservation ${r.id} is a ${r.kind} reservation, not an open one — an open code never deletes or acks`);
+		// (await-refuse cannot narrow, so the open-typed view is pinned explicitly.)
+		const openReservation = r as ScrubReservation & { kind: "open" };
+		if (caller.user !== r.agent) await refuse(`the reservation belongs to agent ${r.agent}, not ${caller.user}`);
+		if (!caller.connection || caller.connection !== r.connectionId)
+			await refuse(
+				"the reservation is bound to the connection that reserved it — a reconnect or another session cannot consume it; recover it with pending + cancel"
+			);
+		// The session name, exact, before the code is spent (design #291 §3b).
+		if (sessionName !== r.session)
+			await refuse(`the session name does not match the reservation — the reserve was made for "${r.session}" (self-reported)`);
 
-			// The visible marker's content travels out of the section: it is written AFTER the
-			// store (§3a's order) and with the store mutex RELEASED, so a slow write never
-			// wedges another session's ops.
-			const marker = acquired
-				? {
-						content: {
-							scrubId: r.scrubId,
-							user: caller.user,
-							chains: record.chains.map((c) => ({ repo: c.oldName, phase: c.phase })),
-							acquiredAt: iso(now)
-						},
-						sha: markerSha
-					}
-				: undefined;
-			const audit: ScrubAudit = { ...context, chain: chain.oldName, target: `${fullName} (id ${chain.oldId})` };
-			return {
-				result: {
-					scrubId: r.scrubId,
-					chain: { repo: chain.oldName, repoId: chain.oldId, phase: chain.phase },
-					session: {
-						openedAt: iso(now),
-						expiresAt: iso(now + r.sessionLengthSeconds * 1000),
-						budgets: { ...r.budgets },
-						globalShare: r.globalShare
-					},
-					holdingLock: acquired ? "acquired" : "held"
-				},
-				audit,
-				marker
-			};
-		});
+		// The reads, outside the mutex (fix: up to five of them used to hold it).
+		const fullName = `${r.owner}/${r.repo}`;
+		const destruction = await this.readForOpen(
+			r.id,
+			context,
+			() => github.destructionSet(fullName),
+			(err) => `the destruction set could not be re-read (${err.message})`
+		);
+		const identity = await this.readForOpen(
+			r.id,
+			context,
+			() => github.identity(fullName),
+			(err) => `the repo could not be re-read at open (${err.message})`
+		);
+		if (!identity || identity.fullName.toLowerCase() !== fullName.toLowerCase())
+			await refuse(`the repo could not be re-read as ${fullName} at open`);
+		// The id is the reservation's anchor (design #291 §3): a delete and recreate of the
+		// name inside the hold must not spend the code against the squatter. (identity is
+		// defined here at runtime; the checks above refused the undefined case.)
+		if (identity!.id !== openReservation.repoId)
+			await refuse(
+				`the live repo at ${fullName} is id ${identity!.id}, not the reserved id ${openReservation.repoId} — the name changed hands since the reserve`
+			);
+		const issues = await this.readForOpen(
+			r.id,
+			context,
+			() => github.holdingIssues(),
+			(err) => `the holding repo's issue count could not be read (${err.message})`
+		);
+		const marker = await this.readForOpen(
+			r.id,
+			context,
+			() => github.holdingMarker(),
+			(err) => `the holding lock marker could not be read (${err.message})`
+		);
+		// A first open also reads the chain's maxNumber (design #291 §3) — outside the mutex.
+		const maxNumber = openReservation.continuation
+			? undefined
+			: await this.readForOpen(
+					r.id,
+					context,
+					() => github.maxIssueNumber(fullName),
+					(err) => `the repo's highest issue number could not be read (${err.message})`
+				);
+
+		// ---- The short section: re-check, spend, record the spend, write the open.
+		let opened: OpenOutcome;
+		try {
+			opened = await this.openSection(caller, sessionName, otp, r, context, fullName, destruction, identity!, issues, marker, maxNumber);
+		} catch (err) {
+			// A burned reservation (its code spent but not durably recordable) is voided from
+			// OUTSIDE the section; the original refusal is what the caller sees either way.
+			if (err instanceof ScrubRefusal && this.burned.has(r.id)) {
+				const voided = await this.voidReservation(r.id).catch(() => false);
+				if (!voided)
+					console.error(`gh-broker: the burned reservation ${r.id} could not be voided; every consume of it is refused in-process`);
+			}
+			throw err;
+		}
 
 		// The marker write (design #291 §4a): after the store and outside the store mutex,
 		// with a failed write logged, retried once, and never blocking the scrub.
@@ -798,7 +753,288 @@ export class ScrubService implements ScrubVerbs {
 				}
 			}
 		}
-		return { result: opened.result, audit: opened.audit };
+		return { result: opened.result, audit: opened.audit, otp: opened.otp };
+	}
+
+	/**
+	 * The open's store section: the re-checks, the code spend, the durable spend record and
+	 * the consume+open write. Short by construction — every GitHub read ran outside the
+	 * mutex; the only other write inside is the gate's own state file.
+	 */
+	private async openSection(
+		caller: Caller,
+		sessionName: string,
+		otp: unknown,
+		r: ScrubReservation,
+		context: ScrubAudit,
+		fullName: string,
+		destruction: DestructionSet,
+		identity: RepoIdentity,
+		issues: number,
+		marker: { sha: string; content: HoldingMarker } | undefined,
+		maxNumber: number | undefined
+	): Promise<OpenOutcome> {
+		return this.store.run(async () => {
+			let state = this.mustRead();
+			state = this.lapse(state);
+			const now = this.effectiveNow(state);
+			const r2 = state.reservation;
+			if (!r2 || r2.id !== r.id)
+				throw new ScrubRefusal("no reservation is pending — it cleared while the checks ran; nothing was spent", { scrub: context });
+			// The re-checks (the reads ran outside the mutex, so the state may have moved).
+			const refuseHere: (message: string, otpAudit?: OtpAudit) => never = (message, otpAudit) =>
+				this.voidHere(state, message, context, otpAudit);
+			if (r2.kind !== "open")
+				refuseHere(`reservation ${r2.id} is a ${r2.kind} reservation, not an open one — an open code never deletes or acks`);
+			if (caller.user !== r2.agent) refuseHere(`the reservation belongs to agent ${r2.agent}, not ${caller.user}`);
+			if (!caller.connection || caller.connection !== r2.connectionId)
+				refuseHere(
+					"the reservation is bound to the connection that reserved it — a reconnect or another session cannot consume it; recover it with pending + cancel"
+				);
+			// The session name, exact, before the code is spent (design #291 §3b).
+			if (sessionName !== r2.session)
+				refuseHere(`the session name does not match the reservation — the reserve was made for "${r2.session}" (self-reported)`);
+			if (identity.id !== r2.repoId)
+				refuseHere(
+					`the live repo at ${fullName} is id ${identity.id}, not the reserved id ${r2.repoId} — the name changed hands since the reserve`
+				);
+			if (destructionGrown(r2.destructionSet, destruction))
+				refuseHere("the destruction set grew since the reserve — reserve again so the user sees the new set");
+
+			// The code: one from the SCRUB seed, spent at once. The gate writes its own state
+			// first (§3a's order: OTP state, then the store, then GitHub). Every refusal — a
+			// bad, spent or too-old code included — voids the reservation, and carries the
+			// gate's audit fields (otp: "single-use") onto the row.
+			let otpAudit: OtpAudit;
+			try {
+				otpAudit = this.gate!.authorizeOnce!("session_open", otp, caller.user, Date.parse(r2.createdAt));
+			} catch (err) {
+				refuseHere(`the code was refused: ${(err as Error).message}`, err instanceof OtpRefusal ? err.audit : undefined);
+			}
+
+			// The durable spend record: write #1 marks the reservation spent, so once a code
+			// has been accepted it can never be consumed again — a failed open write (write
+			// #2) leaves a SPENT reservation that every later consume refuses.
+			const spent: ScrubReservation = { ...r2, spentAt: iso(now) };
+			try {
+				this.store.write({ ...state, reservation: spent });
+			} catch (err) {
+				// No nested store.run here (it would deadlock on the mutex): burn in-process,
+				// throw, and void from OUTSIDE the section (the caller's catch does it).
+				this.burned.add(r2.id);
+				throw new ScrubRefusal(
+					`the code was spent, but the spend could not be recorded (${(err as Error).message}) — every consume of this reservation is refused; reserve again`,
+					{ scrub: context, ...(otpAudit ? { otp: otpAudit } : {}) }
+				);
+			}
+
+			// The chain (design #291 §3/§4): a continuation resolves its own chain; a first
+			// open needs a repo with no unfinished chain anywhere.
+			const found = this.findChains(state, fullName, identity.id);
+			const existing = state.scrubs[r2.scrubId];
+			let chain: ChainRecord;
+			let record: {
+				scrubId: string;
+				tokenHash: string;
+				holdingLock: { scrubId: string; acquiredAt: string } | null;
+				chains: ChainRecord[];
+			};
+			if (r2.continuation) {
+				const mine = found.filter((f) => f.scrubId === r2.scrubId);
+				if (mine.length !== 1)
+					refuseHere(
+						found.length === 0
+							? `no unfinished chain of scrub ${r2.scrubId} at ${fullName} — a continuation names an existing chain`
+							: `the unfinished chain at ${fullName} belongs to scrub ${found[0]!.scrubId}, not ${r2.scrubId}`
+					);
+				const foundChain = mine[0]!.chain;
+				if (foundChain.agent !== caller.user) refuseHere(`the chain belongs to agent ${foundChain.agent}`);
+				if (identity.id !== foundChain.oldId && !(foundChain.newId !== null && identity.id === foundChain.newId))
+					refuseHere(`the live repo (id ${identity.id}) is neither the chain's old id (${foundChain.oldId}) nor its new id`);
+				chain = { ...foundChain, sessions: [...foundChain.sessions, buildSession(r2, now)] };
+				// The chain was found under this scrub, so the scrub record exists; fresh copies,
+				// so a failed write leaves the state exactly as it was.
+				record = { ...existing!, chains: existing!.chains.map((c) => (c === foundChain ? chain : c)) };
+			} else {
+				if (found.length > 0)
+					refuseHere(
+						`${fullName} already has an unfinished scrub chain (scrub ${found[0]!.scrubId}, phase ${found[0]!.chain.phase}) — one unfinished chain per repo`
+					);
+				if (existing && existing.tokenHash !== r2.tokenHash) refuseHere(`scrub ${r2.scrubId} already exists with a different scrub token`);
+				// maxNumber was read outside the mutex (phase A). NOTE: that read counts issues
+				// and PRs but not discussions (GraphQL-only) — the snapshot slice re-derives
+				// maxNumber at its first use and must not trust this stored value.
+				chain = {
+					oldId: identity.id,
+					oldName: identity.fullName,
+					newId: null,
+					maxNumber: maxNumber!,
+					agent: caller.user,
+					phase: "open",
+					nextNumber: 1,
+					offset: 0,
+					sessions: [buildSession(r2, now)],
+					snapshot: null,
+					destructionSet: r2.destructionSet,
+					npmAck: null,
+					delete: { attempted: null, confirmed: null },
+					create: { attempted: null, confirmed: null },
+					movedOut: {},
+					rebuilt: {},
+					placeholders: [],
+					restoreKinds: {},
+					stepsAccepted: []
+				};
+				record = existing
+					? { ...existing, chains: [...existing.chains, chain] }
+					: { scrubId: r2.scrubId, tokenHash: r2.tokenHash, holdingLock: null, chains: [chain] };
+			}
+
+			// The first open of a scrub acquires the holding lock (design #291 §4a): zero
+			// issues on holding, and no other scrub's lock — in the store or on the marker,
+			// both recognised by the TOKEN HASH (the scrub id is the agent's choice).
+			let acquired = false;
+			let markerSha: string | undefined;
+			if (record.holdingLock === null) {
+				const otherLock = Object.values(state.scrubs).find((s) => s.holdingLock !== null && s.tokenHash !== r2.tokenHash);
+				if (otherLock)
+					refuseHere(
+						`another scrub (${otherLock.scrubId}) holds the holding lock — clear it with: sudo gh-broker scrub lock-clear ${otherLock.scrubId}`
+					);
+				if (issues > 0) refuseHere(`the holding repo has at least ${issues} open issue(s) — a scrub lock needs a zero-issue holding`);
+				if (marker && marker.content.tokenHash === undefined)
+					refuseHere(
+						`a holding lock marker without a token hash (scrub ${marker.content.scrubId}) cannot be verified — clear it with: sudo gh-broker scrub lock-clear ${marker.content.scrubId}`
+					);
+				if (marker && marker.content.tokenHash !== r2.tokenHash)
+					refuseHere(
+						`another scrub (${marker.content.scrubId}) holds the holding lock — clear it with: sudo gh-broker scrub lock-clear ${marker.content.scrubId}`
+					);
+				acquired = true;
+				markerSha = marker?.sha;
+			}
+			if (acquired) record.holdingLock = { scrubId: r2.scrubId, acquiredAt: iso(now) };
+
+			// The accepted step joins the chain's record (design #291 §3a), when the gate can say it.
+			const step = this.gate!.lastScrubStep?.();
+			if (step !== undefined && !chain.stepsAccepted.includes(step)) chain.stepsAccepted = [...chain.stepsAccepted, step];
+
+			// Write #2 — one durable write covers the consume and the open (design #291 §3b):
+			// reservation gone, cooldown started, scrub + chain + session persisted. The
+			// spend of write #1 is already on disk, so a failure here can never leave the
+			// reservation consumable.
+			try {
+				this.store.write({
+					...state,
+					reservation: null,
+					cooldownUntilMs: now + this.limits.cooldownSeconds * 1000,
+					scrubs: { ...state.scrubs, [r2.scrubId]: record }
+				});
+			} catch (err) {
+				// Write #1 recorded the spend, so the disk itself now refuses every retry; no
+				// burn and no void — the spent reservation stays pending until its lapse.
+				throw new ScrubRefusal(
+					`the open's write failed (${(err as Error).message}) — the code's spend IS recorded, so this reservation can never be consumed; reserve again`,
+					{ scrub: context, ...(otpAudit ? { otp: otpAudit } : {}) }
+				);
+			}
+
+			// The visible marker's content travels out of the section: it is written AFTER the
+			// store (§3a's order) and with the store mutex RELEASED, so a slow write never
+			// wedges another session's ops.
+			const markerOut = acquired
+				? {
+						content: {
+							scrubId: r2.scrubId,
+							tokenHash: r2.tokenHash,
+							user: caller.user,
+							chains: record.chains.map((c) => ({ repo: c.oldName, phase: c.phase })),
+							acquiredAt: iso(now)
+						},
+						sha: markerSha
+					}
+				: undefined;
+			const audit: ScrubAudit = { ...context, chain: chain.oldName, target: `${fullName} (id ${chain.oldId})` };
+			return {
+				result: {
+					scrubId: r2.scrubId,
+					chain: { repo: chain.oldName, repoId: chain.oldId, phase: chain.phase },
+					session: {
+						name: r2.session,
+						openedAt: iso(now),
+						expiresAt: iso(now + r2.sessionLengthSeconds * 1000),
+						budgets: { ...r2.budgets },
+						globalShare: r2.globalShare
+					},
+					holdingLock: acquired ? "acquired" : "held"
+				},
+				audit,
+				otp: otpAudit,
+				marker: markerOut
+			};
+		});
+	}
+
+	/**
+	 * Run one GitHub read for an open, OUTSIDE the store mutex; a failure voids the
+	 * reservation (a short section, never across I/O) and refuses.
+	 */
+	private async readForOpen<T>(
+		reservationId: string,
+		context: ScrubAudit,
+		read: () => Promise<T>,
+		message: (err: Error) => string
+	): Promise<T> {
+		try {
+			return await read();
+		} catch (err) {
+			await this.voidAndRefuse(reservationId, message(err as Error), context);
+		}
+		// Unreachable: voidAndRefuse always throws.
+		throw new Error("unreachable");
+	}
+
+	/**
+	 * Void the reservation with `id`: a SHORT mutex section (re-reading, so a concurrent
+	 * consume is never clobbered), never across I/O. True when it was pending and got voided.
+	 */
+	private async voidReservation(reservationId: string): Promise<boolean> {
+		let voided = false;
+		await this.store.run(() => {
+			const state = this.mustRead();
+			if (state.reservation?.id === reservationId) {
+				const now = this.effectiveNow(state);
+				this.store.write({ ...state, reservation: null, cooldownUntilMs: now + this.limits.cooldownSeconds * 1000 });
+				voided = true;
+			}
+		});
+		return voided;
+	}
+
+	/** Void the reservation with `id` and refuse (design #291 §3b, H2). */
+	private async voidAndRefuse(reservationId: string, message: string, context: ScrubAudit, otpAudit?: OtpAudit): Promise<never> {
+		const voided = await this.voidReservation(reservationId).catch((err) => {
+			console.error(`gh-broker: the reservation ${reservationId} could not be voided: ${(err as Error).message}`);
+			return false;
+		});
+		throw new ScrubRefusal(`${message}${voided ? " The reservation is voided." : ""}`, {
+			scrub: context,
+			...(otpAudit ? { otp: otpAudit } : {})
+		});
+	}
+
+	/**
+	 * Void from INSIDE a store section (the section's own state and write — a nested
+	 * store.run here would deadlock on the mutex) and refuse.
+	 */
+	private voidHere(state: ScrubState, message: string, context: ScrubAudit, otpAudit?: OtpAudit): never {
+		const now = this.effectiveNow(state);
+		this.store.write({
+			...state,
+			reservation: null,
+			cooldownUntilMs: now + this.limits.cooldownSeconds * 1000
+		});
+		throw new ScrubRefusal(`${message} The reservation is voided.`, { scrub: context, ...(otpAudit ? { otp: otpAudit } : {}) });
 	}
 }
 

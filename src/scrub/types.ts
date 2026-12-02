@@ -168,6 +168,12 @@ export interface ReservationCommon {
 	tokenHash: string;
 	createdAt: string;
 	expiresAt: string;
+	/**
+	 * When the reservation's code was spent (design #291 review: a failed open write must
+	 * not leave the reservation consumable after its code was spent). Set BEFORE the open's
+	 * own write; a spent reservation is never consumable again.
+	 */
+	spentAt?: string;
 }
 
 /** The kind-specific payload: `open` buys a session, `delete`/`npm_ack` carry their checks. */
@@ -359,12 +365,14 @@ function parseReservation(v: unknown): ScrubReservation | null | undefined {
 		session: v.session as string,
 		tokenHash: v.tokenHash as string,
 		createdAt: v.createdAt as string,
-		expiresAt: v.expiresAt as string
+		expiresAt: v.expiresAt as string,
+		...(v.spentAt !== undefined ? { spentAt: v.spentAt as string } : {})
 	};
 	for (const [key, value] of Object.entries(common)) {
 		if (key === "repoId") continue; // the one non-string: checked as a count below
 		if (typeof value !== "string" || !value) return undefined;
 	}
+	if (common.spentAt !== undefined && !isIso(common.spentAt)) return undefined;
 	// The id is the identity that matters (design #291 §3): a reservation without it (an old
 	// file) rejects, like any other shape drift.
 	if (!isCount(common.repoId)) return undefined;
