@@ -129,13 +129,17 @@ describe("the crash test (design #291 §9)", () => {
 				scrubToken: SCRUB_TOKEN,
 				otp: scrubCode(SCRUB_SEED)
 			});
-			// Wait for the pre-crash store: the code's spend is on disk (the reservation
-			// carries spentAt) and the session's open write has not landed — the chain does
-			// not exist yet (the open's own write creates it).
-			const before = await waitFor((dir) => {
-				const { state } = chainOf(dir);
-				const r = state.reservation as Record<string, unknown> | null;
-				return r !== null && r.spentAt !== undefined;
+			// Wait for the pre-crash state: the code's spend is durable in the OTP state
+			// file (the scrub half's lastAcceptedStep — the spend marker), and the open's
+			// own write has not landed (the chain does not exist yet).
+			const otpPath = join(c.dir, "otp-state.json");
+			const before = await waitFor(() => {
+				try {
+					const otp = JSON.parse(readFileSync(otpPath, "utf8")) as { scrub?: { lastAcceptedStep?: number } };
+					return (otp.scrub?.lastAcceptedStep ?? 0) > 0;
+				} catch {
+					return false;
+				}
 			}, c.dir);
 			await c.daemon!.kill(); // SIGKILL mid-session
 			await c.client!.close();
@@ -400,7 +404,7 @@ describe("the crash test (design #291 §9)", () => {
 			const deleted = await deleteRepo({ fake: c.fake, daemon: c.daemon!, client: c.client!, scrubSeed: SCRUB_SEED, reserve: null });
 			expect(deleted.ok, `the delete refused: ${deleted.ok ? "" : deleted.error}`).toBe(true);
 			const created = await call(c.client!, "repo_create", { scrubToken: SCRUB_TOKEN });
-			expect(created.ok).toBe(true);
+			expect(created.ok, `repo_create refused: ${created.ok ? "" : created.error}`).toBe(true);
 			const rebuilt = await call(c.client!, "issue_rebuild", { original_number: 1, title: "t", body: "b", scrubToken: SCRUB_TOKEN });
 			expect(rebuilt.ok).toBe(true);
 			const holding = c.fake.getRepo("example-org/example-holding")!;
@@ -446,7 +450,8 @@ describe("the crash test (design #291 §9)", () => {
 		try {
 			const { opened } = await openChain({ fake: c.fake, daemon: c.daemon!, client: c.client!, scrubSeed: SCRUB_SEED, reserve: null });
 			expect(opened.ok).toBe(true);
-			void c.client!.call("scrub", { action: "issue_transfer_out", scrubToken: SCRUB_TOKEN });
+			const transferred = await call(c.client!, "issue_transfer_out", { scrubToken: SCRUB_TOKEN });
+			expect(transferred.ok, `issue_transfer_out refused: ${transferred.ok ? "" : transferred.error}`).toBe(true);
 			const before = await waitFor(
 				(dir) => Object.keys(chainOf(dir).chain.movedOut as Record<string, unknown>).some((k) => k.startsWith("pending:")),
 				c.dir

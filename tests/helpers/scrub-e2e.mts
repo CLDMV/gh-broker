@@ -145,11 +145,13 @@ export async function continueSession(drive: Drive, budgets: Record<string, numb
 	const reservationId = String(
 		((reserveStep.result as { detail?: Record<string, unknown> }).detail?.reservation as Record<string, unknown> | undefined)?.id ?? ""
 	);
+	// The code for the NEXT step: the crashed session_open spent the current step (a
+	// spent step is refused), so the continuation asks for the following one.
 	return call(drive.client, "session_open", {
 		reservationId,
 		session: SESSION,
 		scrubToken: SCRUB_TOKEN,
-		otp: scrubCode(drive.scrubSeed)
+		otp: scrubCodeNext(drive.scrubSeed)
 	});
 }
 
