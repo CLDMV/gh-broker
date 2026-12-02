@@ -196,10 +196,10 @@ export interface ChainRecord {
 	restoreKinds: Record<string, string[]>;
 	/** Restore items the caller waived, per kind (design §4c, restore_waive): only for an
 	 * item whose restore the broker itself saw fail with a recorded 404 or 422. */
-	waivedItems: Record<string, Array<{ item: string; reason: string }>>;
+	waivedItems: Record<string, Array<{ item: string; reason: string; by?: "root" | "agent" }>>;
 	/** The restore failures the broker itself recorded, per kind (design §4c, B2): the
 	 * only thing that authorizes a waive. */
-	restoreFailures: Record<string, Array<{ item: string; status: number }>>;
+	restoreFailures: Record<string, Array<{ item: string; status: number; kind?: "mapping" | "protected-env" }>>;
 	/** The org secret-access re-grant (design §4c, secret_access): when it ran and what
 	 * was done (a gone secret or variable is recorded done and listed in manual.md). */
 	secretAccess: { at: string; done: Array<{ kind: string; name: string; gone: boolean }> } | null;
@@ -516,7 +516,12 @@ function parseWaivedItems(v: unknown): ChainRecord["waivedItems"] | undefined {
 				typeof (item as { reason?: unknown }).reason !== "string"
 			)
 				return undefined;
-			parsed.push({ item: (item as { item: string }).item, reason: (item as { reason: string }).reason });
+			const by = (item as { by?: unknown }).by;
+			parsed.push({
+				item: (item as { item: string }).item,
+				reason: (item as { reason: string }).reason,
+				...(by === "root" || by === "agent" ? { by } : {})
+			});
 		}
 		out[kind] = parsed;
 	}
@@ -530,7 +535,7 @@ function parseRestoreFailures(v: unknown): ChainRecord["restoreFailures"] | unde
 	const out: ChainRecord["restoreFailures"] = {};
 	for (const [kind, items] of Object.entries(v)) {
 		if (!Array.isArray(items)) return undefined;
-		const parsed: Array<{ item: string; status: number }> = [];
+		const parsed: Array<{ item: string; status: number; kind?: "mapping" | "protected-env" }> = [];
 		for (const item of items) {
 			if (
 				!isObject(item) ||
@@ -538,7 +543,12 @@ function parseRestoreFailures(v: unknown): ChainRecord["restoreFailures"] | unde
 				typeof (item as { status?: unknown }).status !== "number"
 			)
 				return undefined;
-			parsed.push({ item: (item as { item: string }).item, status: (item as { status: number }).status });
+			const failureKind = (item as { kind?: unknown }).kind;
+			parsed.push({
+				item: (item as { item: string }).item,
+				status: (item as { status: number }).status,
+				...(failureKind === "mapping" || failureKind === "protected-env" ? { kind: failureKind } : {})
+			});
 		}
 		out[kind] = parsed;
 	}
