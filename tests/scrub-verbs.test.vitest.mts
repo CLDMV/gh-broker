@@ -343,6 +343,180 @@ describe("the adoption search", () => {
 	});
 });
 
+describe("the walk's reads", () => {
+	it("issueAt: present carries the ids, 404 is absent, 410 is a gone number", async () => {
+		const present = octokit({
+			"GET /repos/{owner}/{repo}/issues/{issue_number}": {
+				// GitHub's issue shape (https://docs.github.com/en/rest/issues/issues#get-an-issue).
+				id: 2189,
+				node_id: "I_kwDOA",
+				number: 4,
+				body: "the body",
+				created_at: "2026-11-01T10:00:00Z",
+				state: "open"
+			}
+		});
+		const gh = scrubGithub(() => present, "example-org/holding");
+		await expect(gh.issueAt("example-org/repo", 4)).resolves.toEqual({
+			gone: false,
+			nodeId: "I_kwDOA",
+			id: 2189,
+			number: 4,
+			body: "the body",
+			createdAt: "2026-11-01T10:00:00Z"
+		});
+		const free = octokit({ "GET /repos/{owner}/{repo}/issues/{issue_number}": Object.assign(new Error("Not Found"), { status: 404 }) });
+		await expect(scrubGithub(() => free, "example-org/holding").issueAt("example-org/repo", 4)).resolves.toBeUndefined();
+		const gone = octokit({ "GET /repos/{owner}/{repo}/issues/{issue_number}": Object.assign(new Error("Gone"), { status: 410 }) });
+		await expect(scrubGithub(() => gone, "example-org/holding").issueAt("example-org/repo", 4)).resolves.toEqual({ gone: true });
+		const broken = octokit({ "GET /repos/{owner}/{repo}/issues/{issue_number}": Object.assign(new Error("boom"), { status: 500 }) });
+		await expect(scrubGithub(() => broken, "example-org/holding").issueAt("example-org/repo", 4)).rejects.toMatchObject({ status: 500 });
+	});
+
+	it("createIssue reads the node id and number; deleteIssue is the GraphQL mutation by node id", async () => {
+		const ok = octokit({
+			"POST /repos/{owner}/{repo}/issues": { node_id: "I_new", number: 7 },
+			"POST /graphql": { data: { deleteIssue: { clientMutationId: "m" } } }
+		});
+		const gh = scrubGithub(() => ok, "example-org/holding");
+		await expect(gh.createIssue("example-org/repo", "the title", "the body")).resolves.toEqual({ nodeId: "I_new", number: 7 });
+		await expect(gh.deleteIssue("I_kwDOA")).resolves.toBeUndefined();
+		const [, mutation] = ok.request.mock.calls.find(([, p]) => String((p as Record<string, unknown>).query).includes("deleteIssue"))!;
+		expect((mutation as Record<string, unknown>).variables).toEqual({ issueId: "I_kwDOA" });
+	});
+
+	it("issueArchive walks every comment page and maps labels and timestamps", async () => {
+		let page = 0;
+		const ok = octokit({
+			"GET /repos/{owner}/{repo}/issues/{issue_number}": {
+				node_id: "I_kwDOA",
+				number: 4,
+				title: "the title",
+				body: "the body",
+				state: "closed",
+				created_at: "2026-11-01T10:00:00Z",
+				closed_at: "2026-11-02T10:00:00Z",
+				labels: [{ name: "bug" }]
+			},
+			"GET /repos/{owner}/{repo}/issues/{issue_number}/comments": () => {
+				page++;
+				if (page === 1)
+					return [
+						{ id: 1, body: "first", user: { login: "alice" }, created_at: "2026-11-01T11:00:00Z" },
+						...Array.from({ length: 99 }, (_, i) => ({ id: 10 + i, body: `c${i}`, user: { login: "bob" }, created_at: "x" }))
+					];
+				return [{ id: 2, body: "last", user: { login: "carol" }, created_at: "2026-11-01T12:00:00Z" }];
+			}
+		});
+		const gh = scrubGithub(() => ok, "example-org/holding");
+		const out = await gh.issueArchive("example-org/repo", 4);
+		expect(out).toMatchObject({ nodeId: "I_kwDOA", number: 4, title: "the title", state: "closed", labels: ["bug"] });
+		expect(out.comments).toHaveLength(101); // the second page was read
+		expect(out.comments.at(-1)).toMatchObject({ id: 2, author: "carol", body: "last" });
+	});
+
+	it("issueMeta reads the comment and user-content-edit counts (GraphQL totalCounts)", async () => {
+		const ok = octokit({
+			"POST /graphql": {
+				data: {
+					repository: {
+						issue: { id: 900, createdAt: "2026-11-01T10:00:00Z", comments: { totalCount: 2 }, userContentEdits: { totalCount: 1 } }
+					}
+				}
+			}
+		});
+		const gh = scrubGithub(() => ok, "example-org/holding");
+		await expect(gh.issueMeta("example-org/repo", 4)).resolves.toEqual({
+			id: 900,
+			comments: 2,
+			userContentEdits: 1,
+			createdAt: "2026-11-01T10:00:00Z"
+		});
+	});
+
+	it("commitExists: 200 is true, a 404 or a 422 ref is false, other failures throw", async () => {
+		const ok = octokit({ "GET /repos/{owner}/{repo}/commits/{ref}": { sha: "abcdef0123456789" } });
+		const gh = scrubGithub(() => ok, "example-org/holding");
+		await expect(gh.commitExists("example-org/repo", "abcdef0123456789")).resolves.toBe(true);
+		const missing = octokit({ "GET /repos/{owner}/{repo}/commits/{ref}": Object.assign(new Error("Not Found"), { status: 404 }) });
+		await expect(scrubGithub(() => missing, "example-org/holding").commitExists("example-org/repo", "abc")).resolves.toBe(false);
+		const notSha = octokit({ "GET /repos/{owner}/{repo}/commits/{ref}": Object.assign(new Error("bad ref"), { status: 422 }) });
+		await expect(scrubGithub(() => notSha, "example-org/holding").commitExists("example-org/repo", "zz")).resolves.toBe(false);
+		const broken = octokit({ "GET /repos/{owner}/{repo}/commits/{ref}": Object.assign(new Error("boom"), { status: 500 }) });
+		await expect(scrubGithub(() => broken, "example-org/holding").commitExists("example-org/repo", "abc")).rejects.toMatchObject({
+			status: 500
+		});
+	});
+
+	it("defaultBranch: null when the repo is empty (no branch yet)", async () => {
+		const ok = octokit({ "GET /repos/{owner}/{repo}": { default_branch: "main" } });
+		const gh = scrubGithub(() => ok, "example-org/holding");
+		await expect(gh.defaultBranch("example-org/repo")).resolves.toBe("main");
+		const empty = octokit({ "GET /repos/{owner}/{repo}": { default_branch: null } });
+		await expect(scrubGithub(() => empty, "example-org/holding").defaultBranch("example-org/repo")).resolves.toBeNull();
+	});
+
+	it("commentIssue resolves the comment's issue by node (the GraphQL IssueComment)", async () => {
+		const ok = octokit({ "POST /graphql": { data: { node: { issue: { number: 7 } } } } });
+		const gh = scrubGithub(() => ok, "example-org/holding");
+		await expect(gh.commentIssue("example-org/repo", 555)).resolves.toBe(7);
+		const errors = octokit({ "POST /graphql": { data: { errors: [{ message: "Could not resolve to a node" }] } } });
+		await expect(scrubGithub(() => errors, "example-org/holding").commentIssue("example-org/repo", 555)).rejects.toThrow(
+			/could not be read/
+		);
+	});
+});
+
+describe("the walk's writes", () => {
+	it("relink's writes reach the documented endpoints", async () => {
+		const ok = octokit({
+			"POST /repos/{owner}/{repo}/issues/{issue_number}/sub_issues": {},
+			"PATCH /repos/{owner}/{repo}/issues/{issue_number}": {},
+			"PUT /repos/{owner}/{repo}/issues/{issue_number}/lock": {},
+			"POST /graphql": { data: { pinIssue: { issue: { id: "I_kwDOA" } } } },
+			"GET /orgs/{org}/issue-types": [{ name: "bug" }]
+		});
+		const gh = scrubGithub(() => ok, "example-org/holding");
+		await gh.addSubIssue("example-org/repo", 2, 933);
+		expect(ok.request).toHaveBeenCalledWith(
+			"POST /repos/{owner}/{repo}/issues/{issue_number}/sub_issues",
+			expect.objectContaining({ issue_number: 2, sub_issue_id: 933 })
+		);
+		await gh.setIssueType("example-org/repo", 2, "bug");
+		expect(ok.request).toHaveBeenCalledWith(
+			"PATCH /repos/{owner}/{repo}/issues/{issue_number}",
+			expect.objectContaining({ issue_number: 2, type: "bug" })
+		);
+		await gh.lockIssue("example-org/repo", 2, "off-topic");
+		expect(ok.request).toHaveBeenCalledWith(
+			"PUT /repos/{owner}/{repo}/issues/{issue_number}/lock",
+			expect.objectContaining({ lock_reason: "off-topic" })
+		);
+		await gh.pinIssue("I_kwDOA");
+		const [, pin] = ok.request.mock.calls.filter(([, p]) => String((p as Record<string, unknown>).query).includes("pinIssue"))[0]!;
+		expect((pin as Record<string, unknown>).variables).toEqual({ issueId: "I_kwDOA" });
+		await expect(gh.orgIssueTypes("example-org")).resolves.toEqual(["bug"]);
+	});
+
+	it("issue_edit's body writes, and a comment's body write, reach the documented endpoints", async () => {
+		const ok = octokit({
+			"PATCH /repos/{owner}/{repo}/issues/{issue_number}": {},
+			"PATCH /repos/{owner}/{repo}/issues/comments/{comment_id}": {}
+		});
+		const gh = scrubGithub(() => ok, "example-org/holding");
+		await gh.setIssueBody("example-org/repo", 2, "the new body");
+		expect(ok.request).toHaveBeenCalledWith(
+			"PATCH /repos/{owner}/{repo}/issues/{issue_number}",
+			expect.objectContaining({ issue_number: 2, body: "the new body" })
+		);
+		await gh.setCommentBody("example-org/repo", 555, "the new comment");
+		expect(ok.request).toHaveBeenCalledWith(
+			"PATCH /repos/{owner}/{repo}/issues/comments/{comment_id}",
+			expect.objectContaining({ comment_id: 555, body: "the new comment" })
+		);
+	});
+});
+
 describe("the all-issues walk", () => {
 	it("paginates past 1,000 issues — a large repo is in scope", async () => {
 		const ok = octokit({
