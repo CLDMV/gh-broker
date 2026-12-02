@@ -61,7 +61,7 @@ export interface ScrubGithub {
 	destructionSet(fullName: string, repoId: number): Promise<DestructionSet>;
 	/** The whole snapshot (§4b): every kind, the per-issue lock/pin state and the org
 	 * secret-access lists. Throws on any failed or incomplete read. */
-	readSnapshot(fullName: string, repoId: number): Promise<SnapshotRead>;
+	readSnapshot(fullName: string, repoId: number, opts?: { light?: boolean }): Promise<SnapshotRead>;
 	/** The issue count over EVERY issue (open and closed — a scrub that leaves closed
 	 * issues behind would destroy them), PRs excluded, and the lowest issue's number (a
 	 * transfer-out picks it). Throws on a failed or over-cap read. */
@@ -237,11 +237,24 @@ export interface ScrubGithub {
 	setMergeSettings(fullName: string, patch: Record<string, unknown>): Promise<void>;
 	/** PUT the repo's custom properties (PATCH /repos/{owner}/{repo}/properties/values). */
 	setCustomProperties(fullName: string, properties: Array<{ property_name: string; value?: unknown }>): Promise<void>;
+	/** The repo's Actions variables' names (GET /repos/{owner}/{repo}/actions/variables) —
+	 * the resume re-apply's existence check. */
+	listVariables(fullName: string): Promise<string[]>;
 	/** Create one repo Actions variable (POST /repos/{owner}/{repo}/actions/variables). */
 	createVariable(fullName: string, v: { name: string; value: string }): Promise<void>;
-	/** Create one environment with its captured configuration (POST /repos/{owner}/{repo}/
-	 * environments/{name}); secrets are never restored (design §4c). */
+	/** Create one environment with the detail's actual body fields (POST /repos/{owner}/
+	 * {repo}/environments/{name} — the docs' contract is wait_timer, prevent_self_review,
+	 * reviewers and deployment_branch_policy); secrets are never restored (design §4c). */
 	createEnvironment(fullName: string, name: string, config: Record<string, unknown>): Promise<void>;
+	/** Create one environment variable (POST /repos/{owner}/{repo}/environments/{name}/
+	 * variables). */
+	createEnvironmentVariable(fullName: string, name: string, v: { name: string; value: string }): Promise<void>;
+	/** Create one deployment branch policy (POST /repos/{owner}/{repo}/environments/
+	 * {name}/deployment-branch-policies { name }). */
+	createDeploymentBranchPolicy(fullName: string, name: string, pattern: string): Promise<void>;
+	/** The repo's webhook config URLs (GET /repos/{owner}/{repo}/hooks) — the resume
+	 * re-apply's dedupe key. */
+	listWebhooks(fullName: string): Promise<string[]>;
 	/** Create one webhook INACTIVE (POST /repos/{owner}/{repo}/hooks, active: false). */
 	createWebhook(fullName: string, hook: Record<string, unknown>): Promise<void>;
 	/** Invite a direct collaborator with their captured role (PUT /repos/{owner}/{repo}/
@@ -251,6 +264,9 @@ export interface ScrubGithub {
 	addTeam(fullName: string, slug: string, permission: string): Promise<void>;
 	/** PATCH the repo's Actions permissions (settings_restore actions). */
 	setActionsPermissions(fullName: string, patch: Record<string, unknown>): Promise<void>;
+	/** PUT the repo's allowed-actions pattern list
+	 * (PUT /repos/{owner}/{repo}/actions/permissions/selected-actions). */
+	setSelectedActions(fullName: string, patterns: string[]): Promise<void>;
 	/** The ORG's Actions permissions (the org-policy fallback reads what is allowed). */
 	orgActionsPermissions(org: string): Promise<Record<string, unknown>>;
 	/** The repo ids an org secret's or variable's selected-repos list holds
@@ -307,9 +323,9 @@ export function scrubGithub(octokit: () => Octokit, holdingRepo: string, opts: {
 			const { owner, repo } = split(fullName);
 			return readDestructionSet(octokit(), owner, repo, repoId, signal());
 		},
-		readSnapshot: (fullName, repoId) => {
+		readSnapshot: (fullName, repoId, opts) => {
 			const { owner, repo } = split(fullName);
-			return readSnapshot(octokit(), owner, repo, repoId, signal());
+			return readSnapshot(octokit(), owner, repo, repoId, { ...(signal() ?? {}), ...(opts ?? {}) });
 		},
 		allIssues: (fullName) => {
 			const { owner, repo } = split(fullName);
@@ -710,6 +726,12 @@ export function scrubGithub(octokit: () => Octokit, holdingRepo: string, opts: {
 				})
 				.then(() => undefined);
 		},
+		listVariables: (fullName) => {
+			const { owner, repo } = split(fullName);
+			return collectList(octokit(), "GET /repos/{owner}/{repo}/actions/variables", { owner, repo }, signal()).then((items) =>
+				(items as Array<Record<string, unknown>>).map((v) => String(v.name ?? "")).filter(Boolean)
+			);
+		},
 		createVariable: (fullName, v) => {
 			const { owner, repo } = split(fullName);
 			return octokit()
@@ -718,15 +740,59 @@ export function scrubGithub(octokit: () => Octokit, holdingRepo: string, opts: {
 		},
 		createEnvironment: (fullName, name, config) => {
 			const { owner, repo } = split(fullName);
+			// The endpoint's body contract (the docs' "Create or update an environment",
+			// https://docs.github.com/en/rest/deployments/environments#create-or-update-an-environment):
+			// wait_timer, prevent_self_review, reviewers, deployment_branch_policy. Everything
+			// else the detail carries (ids, urls, timestamps) is server-assigned and must not
+			// be sent back.
+			const body = {
+				...(config.wait_timer !== undefined ? { wait_timer: config.wait_timer } : {}),
+				...(config.prevent_self_review !== undefined ? { prevent_self_review: config.prevent_self_review } : {}),
+				...(config.reviewers !== undefined ? { reviewers: config.reviewers } : {}),
+				...(config.deployment_branch_policy !== undefined ? { deployment_branch_policy: config.deployment_branch_policy } : {})
+			};
 			return octokit()
 				.request("POST /repos/{owner}/{repo}/environments/{environment_name}", {
 					owner,
 					repo,
 					environment_name: name,
-					...config,
+					...body,
 					...(signal() ?? {})
 				})
 				.then(() => undefined);
+		},
+		createEnvironmentVariable: (fullName, name, v) => {
+			const { owner, repo } = split(fullName);
+			return octokit()
+				.request("POST /repos/{owner}/{repo}/environments/{environment_name}/variables", {
+					owner,
+					repo,
+					environment_name: name,
+					name: v.name,
+					value: v.value,
+					...(signal() ?? {})
+				})
+				.then(() => undefined);
+		},
+		createDeploymentBranchPolicy: (fullName, name, pattern) => {
+			const { owner, repo } = split(fullName);
+			return octokit()
+				.request("POST /repos/{owner}/{repo}/environments/{environment_name}/deployment-branch-policies", {
+					owner,
+					repo,
+					environment_name: name,
+					name: pattern,
+					...(signal() ?? {})
+				})
+				.then(() => undefined);
+		},
+		listWebhooks: (fullName) => {
+			const { owner, repo } = split(fullName);
+			return collectList(octokit(), "GET /repos/{owner}/{repo}/hooks", { owner, repo }, signal()).then((items) =>
+				(items as Array<Record<string, unknown>>)
+					.map((h) => String(((h.config ?? {}) as Record<string, unknown>).url ?? ""))
+					.filter(Boolean)
+			);
 		},
 		createWebhook: (fullName, hook) => {
 			const { owner, repo } = split(fullName);
@@ -766,6 +832,17 @@ export function scrubGithub(octokit: () => Octokit, holdingRepo: string, opts: {
 			const { owner, repo } = split(fullName);
 			return octokit()
 				.request("PATCH /repos/{owner}/{repo}/actions/permissions", { owner, repo, ...patch, ...(signal() ?? {}) })
+				.then(() => undefined);
+		},
+		setSelectedActions: (fullName, patterns) => {
+			const { owner, repo } = split(fullName);
+			return octokit()
+				.request("PUT /repos/{owner}/{repo}/actions/permissions/selected-actions", {
+					owner,
+					repo,
+					selected_actions: patterns,
+					...(signal() ?? {})
+				})
 				.then(() => undefined);
 		},
 		orgActionsPermissions: (org) =>
@@ -824,7 +901,7 @@ export function scrubGithub(octokit: () => Octokit, holdingRepo: string, opts: {
 		repoNameOfNode: (nodeId) =>
 			octokit()
 				.request("POST /graphql", {
-					query: `query($id:ID!){node(id:$id){__typename ... on Repository{owner{login} name} ... on Issue{repository{owner{login} name}} ... on PullRequest{repository{owner{login} name}} ... on IssueComment{repository{owner{login} name}} ... on PullRequestReviewThread{repository{owner{login} name}}}}`,
+					query: `query($id:ID!){node(id:$id){__typename ... on Repository{owner{login} name} ... on Issue{repository{owner{login} name}} ... on PullRequest{repository{owner{login} name}} ... on IssueComment{repository{owner{login} name}} ... on PullRequestReviewComment{repository{owner{login} name}} ... on PullRequestReviewThread{repository{owner{login} name}}}}`,
 					variables: { id: nodeId },
 					...(signal() ?? {})
 				})
