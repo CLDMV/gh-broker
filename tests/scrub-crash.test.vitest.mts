@@ -54,6 +54,16 @@ async function startCase(extraEnv: Record<string, string> = {}): Promise<Case> {
 	caseFake.repo("example-org/example-infra");
 	caseFake.repo("example-org/example-holding");
 	caseFake.repo(REPO);
+	// The chain's one issue: the walk moves a real issue, so the records and the
+	// number-consumed point have something to consume.
+	caseFake.issue(REPO, {
+		number: 1,
+		title: "the one issue",
+		body: "the body",
+		labels: [{ name: "bug", color: "d73a4a" }],
+		pinned: true,
+		locked: false
+	});
 	const daemon = spawnDaemon({ dir, env: daemonEnv(dir, extraEnv), fakeApi: caseFake.url.api });
 	await awaitSockets(daemon);
 	// A fresh store starts its cooldown (a code generated before it could still be
@@ -277,8 +287,9 @@ describe("the crash test (design #291 §9)", () => {
 		const c = await startCase({ GH_BROKER_SCRUB_CRASH_AT: "delete-confirmed" });
 		try {
 			await driveToDeleted(c);
-			const deleted = await deleteRepo({ fake: c.fake, daemon: c.daemon!, client: c.client!, scrubSeed: SCRUB_SEED, reserve: null });
-			expect(deleted.ok, `the delete: ${JSON.stringify(deleted).slice(0, 400)}`).toBe(false); // it hangs at the crash point
+			// The delete HANGS at the crash point (after GitHub answered, before the record):
+			// fire it and wait for its attempted write instead of awaiting the call.
+			void deleteRepo({ fake: c.fake, daemon: c.daemon!, client: c.client!, scrubSeed: SCRUB_SEED, reserve: null }).catch(() => undefined);
 			const before = await waitFor((dir) => (chainOf(dir).chain.delete as Record<string, unknown>).attempted !== null, c.dir);
 			expect((before.chain.delete as Record<string, unknown>).confirmed).toBeNull();
 			await c.daemon!.kill(); // SIGKILL: GitHub answered the delete, the record has not run
@@ -445,42 +456,61 @@ describe("the crash test (design #291 §9)", () => {
 		}
 	});
 
-	it("between a number-consuming call and its record: the pending record adopts on the retry", { timeout: 120_000 }, async () => {
+	it("between a number-consuming call and its record: the rebuild's record adopts on the retry", { timeout: 120_000 }, async () => {
 		const c = await startCase({ GH_BROKER_SCRUB_CRASH_AT: "number-consumed" });
 		try {
-			const { opened } = await openChain({ fake: c.fake, daemon: c.daemon!, client: c.client!, scrubSeed: SCRUB_SEED, reserve: null });
-			expect(opened.ok).toBe(true);
-			const transferred = await call(c.client!, "issue_transfer_out", { scrubToken: SCRUB_TOKEN });
-			expect(transferred.ok, `issue_transfer_out refused: ${transferred.ok ? "" : transferred.error}`).toBe(true);
-			const before = await waitFor(
-				(dir) => Object.keys(chainOf(dir).chain.movedOut as Record<string, unknown>).some((k) => k.startsWith("pending:")),
-				c.dir
-			);
-			await c.daemon!.kill(); // SIGKILL: the transfer landed, the re-key record has not run
+			await driveToDeleted(c);
+			const deleted = await deleteRepo({ fake: c.fake, daemon: c.daemon!, client: c.client!, scrubSeed: SCRUB_SEED, reserve: null });
+			expect(deleted.ok, `the delete refused: ${deleted.ok ? "" : deleted.error}`).toBe(true);
+			const created = await call(c.client!, "repo_create", { scrubToken: SCRUB_TOKEN });
+			expect(created.ok, `repo_create refused: ${created.ok ? "" : created.error}`).toBe(true);
+			// The rebuild consumes the number: the issue lands as #1 on the recreated repo,
+			// then the crash point blocks before the record runs. Fire and wait for the
+			// observable pre-crash state (the issue is on the new repo).
+			void c.client!.call("scrub", {
+				action: "issue_rebuild",
+				original_number: 1,
+				title: "the one issue",
+				body: "the body",
+				scrubToken: SCRUB_TOKEN
+			});
+			const before = await waitFor(() => {
+				const repo = c.fake.getRepo(REPO);
+				return repo !== undefined && [...repo.issues.values()].length === 1;
+			}, c.dir);
+			expect(Object.keys((before.chain.movedOut ?? {}) as Record<string, unknown>).some((k) => k.startsWith("pending:"))).toBe(true);
+			expect(before.chain.nextNumber).toBe(1);
+			await c.daemon!.kill(); // SIGKILL: the call landed, the record has not run
 			await c.client!.close();
-			// The issue IS on holding now (the call landed), keyed `pending:` in the store.
-			const holding = c.fake.getRepo("example-org/example-holding")!;
-			expect([...holding.issues.values()].length).toBe(1);
 			const daemon2 = spawnDaemon({ dir: c.dir, env: daemonEnv(c.dir), fakeApi: c.fake.url.api });
 			try {
 				await awaitSockets(daemon2);
 				const client2 = new SocketClient();
 				await client2.connect(daemon2.sockets.repo);
 				const { state, chain } = chainOf(c.dir);
-				expect(fieldsOf(state, chain)).toEqual(fieldsOf(before.state, before.chain)); // identical
-				// The retry: the pre-check finds the issue on holding at the expected number
-				// and ADOPTS the pending record (the design's crash recovery for the walk) —
-				// the adoption charges nothing, but the call still needs a live session.
-				const continued = await continueSession(
-					{ fake: c.fake, daemon: daemon2, client: client2, scrubSeed: SCRUB_SEED, reserve: null },
-					{ transfersOut: 1 }
-				);
-				expect(continued.ok, `the continuation refused: ${continued.ok ? "" : continued.error}`).toBe(true);
-				const out = await call(client2, "issue_transfer_out", { scrubToken: SCRUB_TOKEN });
-				expect(out.ok).toBe(true);
+				// Everything except the walk's own fields is identical.
+				const beforeFields = fieldsOf(before.state, before.chain);
+				const afterFields = fieldsOf(state, chain);
+				const { movedOut: _beforeMoved, nextNumber: _beforeNext, ...beforeRest } = beforeFields;
+				const { movedOut: _afterMoved, nextNumber: _afterNext, ...afterRest } = afterFields;
+				expect(afterRest).toEqual(beforeRest);
+				// The retry: the pre-check finds OUR issue at #1 (the marker, created after
+				// the attempt) and adopts — the record lands, charging nothing.
+				const rebuilt = await call(client2, "issue_rebuild", {
+					original_number: 1,
+					title: "the one issue",
+					body: "the body",
+					scrubToken: SCRUB_TOKEN
+				});
+				expect(rebuilt.ok, `issue_rebuild refused: ${rebuilt.ok ? "" : rebuilt.error}`).toBe(true);
+				const result = rebuilt.result as { transferred?: number; landed?: number; phase?: string };
+				expect(result.landed).toBe(1);
+				expect(result.phase).toBe("walked");
 				const { chain: afterChain } = chainOf(c.dir);
-				const keys = Object.keys(afterChain.movedOut as Record<string, unknown>);
+				const keys = Object.keys((afterChain.movedOut ?? {}) as Record<string, unknown>);
 				expect(keys.some((k) => k.startsWith("pending:"))).toBe(false); // the record is re-keyed
+				expect(afterChain.nextNumber).toBe(2);
+				expect(afterChain.phase).toBe("walked");
 				await client2.close();
 			} finally {
 				await daemon2.kill();

@@ -84,6 +84,10 @@ export interface FakeRepo {
 	customProperties: Array<{ property_name: string; value: string }>;
 	actionsPerms: { enabled: boolean; allowed_actions?: string; sha_pinning_required?: boolean };
 	artifacts: number;
+	/** Dependabot security updates and vulnerability alerts (the quieting turns both
+	 * off; the adoption's reads check them). */
+	securityFixes: boolean;
+	vulnerabilityAlerts: boolean;
 	repoSecrets: number;
 	dependabotSecrets: number;
 	codespacesSecrets: number;
@@ -183,6 +187,8 @@ export class FakeGitHub {
 			customProperties: [],
 			actionsPerms: { enabled: false },
 			artifacts: 0,
+			securityFixes: false,
+			vulnerabilityAlerts: false,
 			repoSecrets: 0,
 			dependabotSecrets: 0,
 			codespacesSecrets: 0,
@@ -492,6 +498,20 @@ export class FakeGitHub {
 						if (existing) existing.value = String(item.value ?? "");
 						else repo.customProperties.push({ property_name: name, value: String(item.value ?? "") });
 					}
+					return { status: 204 };
+				}
+			}
+			if (head === "automated-security-fixes") {
+				if (method === "GET") return { body: { enabled: repo.securityFixes, paused: false } };
+				if (method === "DELETE") {
+					repo.securityFixes = false;
+					return { status: 204 };
+				}
+			}
+			if (head === "vulnerability-alerts") {
+				if (method === "GET") return { body: { enabled: repo.vulnerabilityAlerts } };
+				if (method === "DELETE") {
+					repo.vulnerabilityAlerts = false;
 					return { status: 204 };
 				}
 			}
