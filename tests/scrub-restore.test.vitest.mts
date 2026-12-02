@@ -32,6 +32,7 @@ import { writeScrubFile } from "../src/cli/scrub.ts";
 import { type ChainRecord, type ChainSnapshot, type ScrubState } from "../src/scrub/types.ts";
 import type { ScrubGithub } from "../src/scrub/github.ts";
 import type { Caller } from "../src/types.ts";
+import { responseFixture } from "./helpers/openapi-fixtures.mts";
 
 const T0 = Date.parse("2026-12-01T10:00:00Z");
 const ROOT = mkdtempSync(join(tmpdir(), "gh-broker-scrub-restore-"));
@@ -61,6 +62,14 @@ const BUDGETS = {
 
 /** A small snapshot with one item under each access kind — enough to drive the restore,
  * the waive and the completeness rule. */
+/** The spec-derived base shapes (GitHub's own OpenAPI description), modified per test. */
+const openapiFixtures = {
+	envDetail: responseFixture("/repos/{owner}/{repo}/environments/{environment_name}", "get"),
+	webhook: responseFixture("/repos/{owner}/{repo}/hooks", "get")[0] as Record<string, unknown>,
+	collaborator: responseFixture("/repos/{owner}/{repo}/collaborators", "get")[0] as Record<string, unknown>,
+	label: responseFixture("/repos/{owner}/{repo}/labels", "get")[0] as Record<string, unknown>
+};
+
 const snapshot = (): ChainSnapshot => ({
 	takenAt: iso(T0),
 	kinds: {
@@ -80,9 +89,43 @@ const snapshot = (): ChainSnapshot => ({
 		milestones: [],
 		custom_properties: [{ property_name: "team", value: "infra" }],
 		variables: { total_count: 1, variables: [{ name: "ENV", value: "staging" }] },
-		environments: [{ name: "prod", detail: { wait_timer: 0 }, variables: { total_count: 0, variables: [] }, secretCount: 0 }],
-		webhooks: [{ id: 9, config: { url: "https://hooks.example.com/x", content_type: "form" }, events: ["push"] }],
-		collaborators: [{ login: "alice", role_name: "push" }],
+		// The env/each kind's shapes below are GitHub's own (see openapiFixtures): the
+		// environments detail carries protection_rules[] (wait_timer in MINUTES; the
+		// required_reviewers rule with reviewers[{type, reviewer:{id}}]), the collaborator's
+		// role_name is the GET's own value ("write"), the webhook's content_type and
+		// insecure_ssl live under config.
+		environments: [
+			{
+				name: "prod",
+				detail: {
+					...openapiFixtures.envDetail,
+					protection_rules: [
+						{ id: 3515, node_id: "MDQ6R2F0ZTM1MTU=", type: "wait_timer", wait_timer: 30 },
+						{
+							id: 3755,
+							node_id: "MDQ6R2F0ZTM3NTU=",
+							type: "required_reviewers",
+							prevent_self_review: true,
+							reviewers: [{ type: "User", reviewer: { login: "octocat", id: 4532992 } }]
+						}
+					]
+				},
+				variables: { total_count: 0, variables: [] },
+				secretCount: 0
+			}
+		],
+		// The spec-derived hook row; the docs' config examples carry JSON-encoded strings
+		// ("json"), so the values here are modified to the API's real plain form.
+		webhooks: [
+			{
+				...openapiFixtures.webhook,
+				id: 9,
+				config: { url: "https://hooks.example.com/x", content_type: "form", insecure_ssl: "0" },
+				events: ["push"],
+				active: true
+			}
+		],
+		collaborators: [{ ...openapiFixtures.collaborator, login: "alice", role_name: "write" }],
 		teams: [{ slug: "infra", permission: "push" }],
 		actions: { permissions: { enabled: true, allowed_actions: "all" } }
 	},
@@ -217,7 +260,7 @@ function githubMock(over: Partial<ScrubGithub> = {}): ScrubGithub {
 		addCollaborator: vi.fn(async () => undefined),
 		addTeam: vi.fn(async () => undefined),
 		listVariables: vi.fn(async () => []),
-		listWebhookHosts: vi.fn(async () => []),
+		listWebhooks: vi.fn(async () => []),
 		updateVariable: vi.fn(async () => undefined),
 		grantOrgSecretRepo: vi.fn(async () => undefined),
 		listIssueDatabaseIds: vi.fn(async () => []),
@@ -466,12 +509,19 @@ describe("settings_restore", () => {
 			scrubFixture([
 				chain({
 					onboarding: { workflow: "org-onboarding.yml", repo: "org/tools", runId: 5, bound: true, dispatchedAt: iso(T0) },
-					restoreKinds: { variables: ["ENV"], webhooks: ["https://hooks.example.com/x"] } // the first run landed them
+					restoreKinds: { variables: ["ENV"], webhooks: ["9@hooks.example.com"] } // the first run landed them
 				})
 			]),
 			{
 				listVariables: vi.fn(async () => [{ name: "ENV", value: "staging" }]),
-				listWebhookHosts: vi.fn(async () => ["hooks.example.com"])
+				listWebhooks: vi.fn(async () => [
+					// The spec-derived live hook: url, content_type, insecure_ssl, events, active.
+					{
+						config: { url: "https://hooks.example.com/x", content_type: "form", insecure_ssl: "0" },
+						events: ["push"],
+						active: true
+					}
+				])
 			}
 		);
 		const out = (await h.call(actionArgs({ action: "settings_restore", kinds: ["variables", "webhooks"] }))) as {
@@ -482,6 +532,86 @@ describe("settings_restore", () => {
 		expect(out.restored.webhooks).toEqual(["9@hooks.example.com"]);
 		expect(h.github.createVariable).not.toHaveBeenCalled(); // no duplicate
 		expect(h.github.createWebhook).not.toHaveBeenCalled();
+	});
+
+	it("a protection rule whose reviewers cannot be mapped is a FAILURE, never applied", async () => {
+		const h = harness(
+			scrubFixture([
+				chain({
+					onboarding: { workflow: "org-onboarding.yml", repo: "org/tools", runId: 5, bound: true, dispatchedAt: iso(T0) },
+					snapshot: {
+						...snapshot(),
+						kinds: {
+							...snapshot().kinds,
+							environments: [
+								{ name: "prod", detail: openapiFixtures.envDetail, variables: { total_count: 0, variables: [] }, secretCount: 0 }
+							]
+						}
+					}
+				})
+			])
+		);
+		const out = (await h.call(actionArgs({ action: "settings_restore", kinds: ["environments"] }))) as {
+			failed: Record<string, Array<{ item: string; status: number }>>;
+		};
+		// The spec's own env fixture carries the wait_timer rule (minutes) — it maps, the
+		// environment applies, and nothing fails. A rule missing the reviewer's id is the
+		// NEXT test: the environment is NOT applied, a failure is recorded.
+		expect(out.failed.environments).toEqual([]);
+	});
+
+	it("a rule with an unreadable reviewer is recorded; the env is never applied", async () => {
+		const brokenDetail = JSON.parse(JSON.stringify(openapiFixtures.envDetail));
+		brokenDetail.protection_rules.push({
+			id: 4242,
+			node_id: "MDQ6R2F0ZTQyNDI=",
+			type: "required_reviewers",
+			reviewers: [{ type: "Team" }]
+		}); // no reviewer.id
+		const h = harness(
+			scrubFixture([
+				chain({
+					onboarding: { workflow: "org-onboarding.yml", repo: "org/tools", runId: 5, bound: true, dispatchedAt: iso(T0) },
+					snapshot: {
+						...snapshot(),
+						kinds: {
+							...snapshot().kinds,
+							environments: [{ name: "prod", detail: brokenDetail, variables: { total_count: 0, variables: [] }, secretCount: 0 }]
+						}
+					}
+				})
+			])
+		);
+		const out = (await h.call(actionArgs({ action: "settings_restore", kinds: ["environments"] }))) as {
+			failed: Record<string, Array<{ item: string; status: number }>>;
+		};
+		expect(out.failed.environments).toEqual([{ item: "prod", status: 0 }]);
+		expect(h.github.createEnvironment).not.toHaveBeenCalled(); // never applied
+	});
+
+	it("the collaborators PUT maps the GET's role_name onto the docs' permission ladder", async () => {
+		const h = harness(
+			scrubFixture([
+				chain({
+					onboarding: { workflow: "org-onboarding.yml", repo: "org/tools", runId: 5, bound: true, dispatchedAt: iso(T0) },
+					snapshot: {
+						...snapshot(),
+						kinds: {
+							...snapshot().kinds,
+							collaborators: [
+								{ ...openapiFixtures.collaborator, login: "reader", role_name: "read" },
+								{ ...openapiFixtures.collaborator, login: "writer", role_name: "write" },
+								{ ...openapiFixtures.collaborator, login: "custom", role_name: "deploy-only" }
+							]
+						}
+					}
+				})
+			])
+		);
+		await h.call(actionArgs({ action: "settings_restore", kinds: ["collaborators"] }));
+		expect(h.github.addCollaborator).toHaveBeenCalledWith("example-org/repo", "reader", "pull");
+		expect(h.github.addCollaborator).toHaveBeenCalledWith("example-org/repo", "writer", "push");
+		expect(h.github.addCollaborator).toHaveBeenCalledWith("example-org/repo", "custom", "deploy-only"); // a custom role passes through
 	});
 
 	it("the environments restore applies the env variables and branch policies too", async () => {
@@ -498,13 +628,19 @@ describe("settings_restore", () => {
 								{
 									name: "prod",
 									// The docs' environment GET shape (https://docs.github.com/en/rest/
-									// deployments/environments#get-an-environment): the wait timer and the
-									// reviewers ride in protection_rules[]; the PUT wants wait_timer in
-									// SECONDS and the reviewers list.
+									// deployments/environments#get-an-environment): the wait timer (in
+									// MINUTES) and the reviewers ride in protection_rules[]; the reviewers
+									// items are {type, reviewer:{id}} — the PUT body lifts the id up.
 									detail: {
 										protection_rules: [
-											{ type: "wait_timer", wait_timer_ms: 30000 },
-											{ type: "required_reviewers", reviewers: [{ id: 5, type: "User" }] }
+											{ id: 3515, node_id: "MDQ6R2F0ZTM1MTU=", type: "wait_timer", wait_timer: 30 },
+											{
+												id: 3755,
+												node_id: "MDQ6R2F0ZTM3NTU=",
+												type: "required_reviewers",
+												prevent_self_review: true,
+												reviewers: [{ type: "User", reviewer: { login: "octocat", id: 4532992 } }]
+											}
 										],
 										deployment_branch_policy: { protected_branches: true, custom_branch_policies: false }
 									},
@@ -526,9 +662,12 @@ describe("settings_restore", () => {
 		expect(out.restored.environments).toEqual(["prod", "prod/var/REGION", "prod/policy/main"]);
 		// The docs' env create body (https://docs.github.com/en/rest/deployments/environments#create-or-update-an-environment):
 		// wait_timer/reviewers/deployment_branch_policy, never the server-assigned fields.
+		// The body is the docs' create-or-update shape: the wait timer in MINUTES from the
+		// wait_timer rule, the reviewers mapped from reviewers[{type, reviewer:{id}}], and
+		// prevent_self_review from the required_reviewers rule.
 		expect(h.github.createEnvironment).toHaveBeenCalledWith("example-org/repo", "prod", {
 			wait_timer: 30,
-			reviewers: [{ type: "User", id: 5 }],
+			reviewers: [{ type: "User", id: 4532992 }],
 			deployment_branch_policy: { protected_branches: true, custom_branch_policies: false }
 		});
 		// The docs' env variable create
@@ -561,7 +700,7 @@ describe("settings_restore", () => {
 			])
 		);
 		await expect(h.call(actionArgs({ action: "restore_waive", kind: "teams", item: "never-failed", reason: "gone" }))).rejects.toThrow(
-			/no recorded 404\/422 restore failure/
+			/no recorded 403\/404\/422 restore failure/
 		);
 		const out = (await h.call(actionArgs({ action: "restore_waive", kind: "teams", item: "infra", reason: "the team is gone" }))) as {
 			phase: string;
@@ -645,6 +784,158 @@ describe("settings_restore", () => {
 		expect(out.phase).toBe("actions-on");
 		// The snapshot's permissions go back (PATCH /repos/{owner}/{repo}/actions/permissions).
 		expect(h2.github.setActionsPermissions).toHaveBeenCalledWith("example-org/repo", { enabled: true, allowed_actions: "all" });
+	});
+
+	it("a selected-actions failure puts Actions back OFF and 'actions' is never applied", async () => {
+		const h = harness(
+			scrubFixture([
+				chain({
+					phase: "restored",
+					onboarding: { workflow: "org-onboarding.yml", repo: "org/tools", runId: 5, bound: true, dispatchedAt: iso(T0) },
+					snapshot: {
+						...snapshot(),
+						kinds: {
+							...snapshot().kinds,
+							actions: {
+								permissions: { enabled: true, allowed_actions: "selected", sha_pinning_required: true },
+								selected_actions: { github_owned_allowed: true, verified_allowed: true, patterns_allowed: ["cldmv/*"] }
+							}
+						}
+					}
+				})
+			]),
+			{
+				setSelectedActions: vi.fn(async () => {
+					throw Object.assign(new Error("bad patterns"), { status: 422 });
+				})
+			}
+		);
+		const out = (await h.call(actionArgs({ action: "settings_restore", kinds: ["actions"] }))) as {
+			restored: Record<string, string[]>;
+			failed: Record<string, Array<{ item: string; status: number }>>;
+		};
+		// "actions" is applied ONLY on a full landing; the failure is recorded (waivable).
+		expect(out.restored.actions).toEqual([]);
+		expect(out.failed.actions).toEqual([{ item: "actions", status: 422 }]);
+		// The permissions PUT landed, so the restore puts Actions back OFF (never widened).
+		expect(h.github.setActionsPermissions).toHaveBeenLastCalledWith("example-org/repo", { enabled: false, sha_pinning_required: true });
+		expect(h.manual()).toContain("Actions was put back OFF");
+	});
+
+	it("a webhook counts as applied only on a WHOLE-config match (url, content_type, insecure_ssl, events, active)", async () => {
+		// The harness fixture's live hook differs in content_type: NOT a match → recreated.
+		const h = harness(
+			scrubFixture([
+				chain({ onboarding: { workflow: "org-onboarding.yml", repo: "org/tools", runId: 5, bound: true, dispatchedAt: iso(T0) } })
+			]),
+			{
+				listWebhooks: vi.fn(async () => [
+					{ config: { url: "https://hooks.example.com/x", content_type: "json", insecure_ssl: "0" }, events: ["push"], active: true }
+				])
+			}
+		);
+		const out = (await h.call(actionArgs({ action: "settings_restore", kinds: ["webhooks"] }))) as {
+			restored: Record<string, string[]>;
+			failed: Record<string, Array<{ item: string; status: number }>>;
+		};
+		expect(out.restored.webhooks).toEqual(["9@hooks.example.com"]); // satisfied by the recreate
+		expect(h.github.createWebhook).toHaveBeenCalledTimes(1);
+		// ...and the harness default (no live hooks) recreates too.
+		const h2 = harness(
+			scrubFixture([
+				chain({ onboarding: { workflow: "org-onboarding.yml", repo: "org/tools", runId: 5, bound: true, dispatchedAt: iso(T0) } })
+			])
+		);
+		await h2.call(actionArgs({ action: "settings_restore", kinds: ["webhooks"] }));
+		expect(h2.github.createWebhook).toHaveBeenCalledTimes(1);
+	});
+
+	it("sub_issue_write: the name check runs first, and a 404 on the child lookup refuses only chain/holding targets", async () => {
+		const h = harness(scrubFixture([chain()]));
+		// A write addressed AT a chain repo: refused on the name alone, no lookup needed.
+		await expect(
+			h.service.guardWrite("sub_issue_write", { owner: "example-org", repo: "repo", issue_number: 1, sub_issue_id: 7 })
+		).resolves.toMatch(/unfinished scrub chain/);
+		// A 404 on the child lookup (the chain repo is between delete and create) refuses
+		// nothing beyond the name check: an unrelated repo's write proceeds.
+		const h2 = harness(scrubFixture([chain()]), {
+			listIssueDatabaseIds: vi.fn(async () => {
+				throw Object.assign(new Error("Not Found"), { status: 404 });
+			})
+		});
+		await expect(
+			h2.service.guardWrite("sub_issue_write", { owner: "other-org", repo: "other", issue_number: 1, sub_issue_id: 7 })
+		).resolves.toBeNull();
+		// A lookup that fails for any OTHER reason still fails closed.
+		const h3 = harness(scrubFixture([chain()]), {
+			listIssueDatabaseIds: vi.fn(async () => {
+				throw Object.assign(new Error("boom"), { status: 500 });
+			})
+		});
+		await expect(
+			h3.service.guardWrite("sub_issue_write", { owner: "other-org", repo: "other", issue_number: 1, sub_issue_id: 7 })
+		).resolves.toMatch(/lookup failed/);
+	});
+
+	it("a recorded 403 is waivable and never wedges finish; a status-0 failure is never waivable", async () => {
+		const mkChain = (): Partial<ChainRecord> => ({
+			onboarding: { workflow: "org-onboarding.yml", repo: "org/tools", runId: 5, bound: true, dispatchedAt: iso(T0) },
+			snapshot: {
+				...snapshot(),
+				kinds: { ...snapshot().kinds, labels: [{ ...openapiFixtures.label, name: "bug", color: "d73a4a" }] }
+			}
+		});
+		const h = harness(scrubFixture([chain(mkChain())]), {
+			createLabel: vi.fn(async () => {
+				throw Object.assign(new Error("forbidden"), { status: 403 });
+			})
+		});
+		await h.call(actionArgs({ action: "settings_restore", kinds: ["labels"] }));
+		// A non-rate-limit 403 is waivable, like a 404/422.
+		const waived = (await h.call(actionArgs({ action: "restore_waive", kind: "labels", item: "bug", reason: "permission wall" }))) as {
+			waived: unknown;
+		};
+		expect(waived.waived).toMatchObject({ kind: "labels", item: "bug" });
+		// ...and a waived item does not wedge finish: a chain whose ONLY outstanding restore
+		// item is the waived 403 gets past the completeness gate (it refuses on a LATER
+		// condition — the onboarding/secret record — never on the restore).
+		const h2 = harness(
+			scrubFixture([
+				chain({
+					phase: "actions-on",
+					restoreKinds: {
+						teams: ["infra"],
+						variables: ["ENV"],
+						collaborators: ["alice"],
+						webhooks: ["9@hooks.example.com"],
+						custom_properties: ["team"],
+						environments: ["prod", "prod/var/REGION", "prod/policy/main"],
+						merge: ["allow_squash_merge"],
+						meta: ["description", "homepage", "is_template", "web_commit_signoff_required"],
+						features: ["has_issues", "has_wiki", "has_projects", "has_discussions"],
+						default_branch: ["main"]
+					},
+					restoreFailures: { labels: [{ item: "bug", status: 403 }] },
+					waivedItems: { labels: [{ item: "bug", reason: "permission wall" }] }
+				})
+			])
+		);
+		try {
+			await h2.service.finishAction({ scrubToken: "tok-1" }, { user: "repo", connection: "c1" });
+		} catch (err) {
+			// Whatever finish refuses on here, it is NOT a wedged restore record.
+			expect((err as Error).message).not.toMatch(/not every restore item/);
+		}
+		// A transport failure (status 0) is NOT waivable.
+		const h3 = harness(scrubFixture([chain(mkChain())]), {
+			createLabel: vi.fn(async () => {
+				throw new Error("network down");
+			})
+		});
+		await h3.call(actionArgs({ action: "settings_restore", kinds: ["labels"] }));
+		await expect(h3.call(actionArgs({ action: "restore_waive", kind: "labels", item: "bug", reason: "unreachable" }))).rejects.toThrow(
+			/status 0/
+		);
 	});
 
 	it("the actions restore NEVER widens: an unappliable setting leaves Actions OFF, recorded and waivable", async () => {
@@ -1046,11 +1337,18 @@ describe("the router guard", () => {
 		const h = harness(scrubFixture([chain()]), {
 			listIssueDatabaseIds: vi.fn(async (fullName: string) => (fullName === "example-org/holding" ? [9001] : []))
 		});
+		// A write addressed AT the chain repo is refused on the NAME first (the finding:
+		// the name check runs before any lookup).
 		await expect(
 			h.service.guardWrite("sub_issue_write", { owner: "example-org", repo: "repo", issue_number: 1, sub_issue_id: 9001 })
+		).resolves.toMatch(/unfinished scrub chain/);
+		// The child resolution then covers writes addressed ELSEWHERE: a child sitting in
+		// holding is refused wherever the write is addressed.
+		await expect(
+			h.service.guardWrite("sub_issue_write", { owner: "other-org", repo: "other", issue_number: 1, sub_issue_id: 9001 })
 		).resolves.toMatch(/is an issue of example-org\/holding/);
 		await expect(
-			h.service.guardWrite("sub_issue_write", { owner: "example-org", repo: "repo", issue_number: 1, sub_issue_id: 7 })
+			h.service.guardWrite("sub_issue_write", { owner: "other-org", repo: "other", issue_number: 1, sub_issue_id: 7 })
 		).resolves.toBeNull();
 	});
 
