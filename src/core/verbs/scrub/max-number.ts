@@ -23,18 +23,19 @@
  */
 
 import type { Octokit } from "@octokit/core";
+import { req, withSignal } from "./rest.ts";
 
 /** The highest issue/PR number in `owner/repo` (0 when it has none). Throws on a failed request. */
 export async function maxIssueNumber(octokit: Octokit, owner: string, repo: string, opts: { signal?: AbortSignal } = {}): Promise<number> {
-	const res = await octokit.request("GET /repos/{owner}/{repo}/issues", {
+	const res = await req(octokit, "GET /repos/{owner}/{repo}/issues", {
 		owner,
 		repo,
 		state: "all",
 		sort: "created",
 		direction: "desc",
 		per_page: 1,
-		...(opts.signal ? { signal: opts.signal } : {})
+		...withSignal({ signal: opts.signal })
 	});
-	const first = Array.isArray(res.data) ? (res.data[0] as { number?: unknown } | undefined) : undefined;
+	const first = Array.isArray(res.data) ? res.data[0] : undefined;
 	return first && typeof first.number === "number" ? first.number : 0;
 }

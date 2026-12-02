@@ -30,6 +30,7 @@
  */
 
 import type { Octokit } from "@octokit/core";
+import { req, withSignal, type Endpoints, type SignalOption } from "./rest.ts";
 
 export interface SnapshotRead {
 	kinds: {
@@ -60,23 +61,24 @@ const PAGES = 10;
 const signalOf = (opts: { signal?: AbortSignal }): Record<string, unknown> => (opts.signal ? { signal: opts.signal } : {});
 
 /** Collect a paginated list; the page items come from `pick` (bare arrays by default). */
-async function collect(
+async function collect<R extends keyof Endpoints>(
 	octokit: Octokit,
-	route: string,
-	params: Record<string, unknown>,
+	route: R,
+	params: Endpoints[R]["parameters"],
 	opts: { signal?: AbortSignal },
 	pick?: (data: unknown) => unknown[],
 	pages = PAGES
 ): Promise<unknown[]> {
 	const items: unknown[] = [];
 	for (let page = 1; page <= pages; page++) {
-		const res = await octokit.request(route, { ...params, per_page: PAGE, page, ...signalOf(opts) });
-		const data = res.data;
-		const pageItems = pick ? pick(data) : Array.isArray(data) ? data : [];
+		// The same spread-narrowing as collectList (rest.ts).
+		const pageParams = { ...params, per_page: PAGE, page, ...withSignal(opts) } as Endpoints[R]["parameters"] & SignalOption;
+		const res = await req(octokit, route, pageParams);
+		const pageItems = pick ? pick(res.data) : Array.isArray(res.data) ? res.data : [];
 		items.push(...pageItems);
 		if (pageItems.length < PAGE) return items;
 	}
-	throw new Error(`${route} has more than ${pages * PAGE} items — the snapshot would be silently partial`);
+	throw new Error(`${String(route)} has more than ${pages * PAGE} items — the snapshot would be silently partial`);
 }
 
 /** One GraphQL query's data.repository, or undefined on errors (the caller treats it as a failed read). */
@@ -86,7 +88,10 @@ async function repositoryQuery(
 	variables: Record<string, unknown>,
 	opts: { signal?: AbortSignal }
 ): Promise<Record<string, unknown> | undefined> {
-	const res = (await octokit.request("POST /graphql", { query, variables, ...signalOf(opts) })) as { data?: unknown };
+	// The GraphQL response's body is dynamic by nature (the REST map's `POST /graphql`
+	// types it `unknown`); the envelope narrowing here is a parse, not a lie, and the
+	// queries themselves are validated against GitHub's published schema by the test.
+	const res = await req(octokit, "POST /graphql", { query, variables, ...withSignal(opts) });
 	const data = res.data as { data?: { repository?: Record<string, unknown> }; errors?: unknown } | undefined;
 	if (!data || data.errors !== undefined) return undefined;
 	return data.data?.repository;
@@ -104,8 +109,11 @@ export async function readSnapshot(
 	repoId: number,
 	opts: { signal?: AbortSignal; /** The diff's light read: no issue walk, no org-secret walk. */ light?: boolean } = {}
 ): Promise<SnapshotRead> {
-	const repoRes = await octokit.request("GET /repos/{owner}/{repo}", { owner, repo, ...signalOf(opts) });
-	const d = repoRes.data as Record<string, unknown> & { owner?: { type?: unknown } };
+	const repoRes = await req(octokit, "GET /repos/{owner}/{repo}", { owner, repo, ...withSignal(opts) });
+	const d = repoRes.data as unknown as Record<string, unknown>;
+	// The owner's `type` ("Organization" | "User") drives the org-secret walk; the typed
+	// owner shape narrows to it here.
+	const ownerType = (repoRes.data.owner as { type?: unknown } | undefined)?.type;
 	const mergeKeys = [
 		"allow_squash_merge",
 		"allow_merge_commit",
@@ -246,25 +254,44 @@ export async function readSnapshot(
 	const orgSecretAccess = { actions: [] as string[], dependabot: [] as string[], variables: [] as string[] };
 	// The diff's light read skips the walk: the lists are keyed to the OLD repo id, which
 	// no longer exists once the delete confirmed.
-	if (!opts.light && d.owner?.type === "Organization") {
-		const families: Array<{ list: string; detail: (name: string) => { route: string; params: Record<string, unknown> }; into: string[] }> =
-			[
-				{
-					list: "GET /orgs/{org}/actions/secrets",
-					detail: (name) => ({ route: "GET /orgs/{org}/actions/secrets/{secret_name}", params: { org: owner, secret_name: name } }),
-					into: orgSecretAccess.actions
-				},
-				{
-					list: "GET /orgs/{org}/dependabot/secrets",
-					detail: (name) => ({ route: "GET /orgs/{org}/dependabot/secrets/{secret_name}", params: { org: owner, secret_name: name } }),
-					into: orgSecretAccess.dependabot
-				},
-				{
-					list: "GET /orgs/{org}/variables",
-					detail: (name) => ({ route: "GET /orgs/{org}/variables/{name}", params: { org: owner, name } }),
-					into: orgSecretAccess.variables
-				}
-			];
+	if (!opts.light && ownerType === "Organization") {
+		// The families carry the TYPED routes (the list, the per-secret detail, and the
+		// per-secret selected-repositories list — the repos follow used to chase the
+		// detail's own URL, which no route key types; the same page is served by the
+		// documented per-secret repositories route, paginated here).
+		const families: Array<{
+			list: keyof Endpoints;
+			detailRoute: keyof Endpoints;
+			detailParams: (name: string) => Record<string, unknown>;
+			reposRoute: keyof Endpoints;
+			reposParams: (name: string) => Record<string, unknown>;
+			into: string[];
+		}> = [
+			{
+				list: "GET /orgs/{org}/actions/secrets",
+				detailRoute: "GET /orgs/{org}/actions/secrets/{secret_name}",
+				detailParams: (name) => ({ org: owner, secret_name: name }),
+				reposRoute: "GET /orgs/{org}/actions/secrets/{secret_name}/repositories",
+				reposParams: (name) => ({ org: owner, secret_name: name }),
+				into: orgSecretAccess.actions
+			},
+			{
+				list: "GET /orgs/{org}/dependabot/secrets",
+				detailRoute: "GET /orgs/{org}/dependabot/secrets/{secret_name}",
+				detailParams: (name) => ({ org: owner, secret_name: name }),
+				reposRoute: "GET /orgs/{org}/dependabot/secrets/{secret_name}/repositories",
+				reposParams: (name) => ({ org: owner, secret_name: name }),
+				into: orgSecretAccess.dependabot
+			},
+			{
+				list: "GET /orgs/{org}/variables",
+				detailRoute: "GET /orgs/{org}/variables/{name}",
+				detailParams: (name) => ({ org: owner, name }),
+				reposRoute: "GET /orgs/{org}/actions/variables/{name}/repositories",
+				reposParams: (name) => ({ org: owner, name }),
+				into: orgSecretAccess.variables
+			}
+		];
 		for (const family of families) {
 			const names = await collect(
 				octokit,
@@ -276,35 +303,24 @@ export async function readSnapshot(
 			for (const item of names) {
 				const record = item as { name?: unknown };
 				if (typeof record.name !== "string") continue;
-				const target = family.detail(record.name);
-				const detail = await octokit.request(target.route, { ...target.params, ...signalOf(opts) });
+				const detail = await req(octokit, family.detailRoute, { ...family.detailParams(record.name), ...withSignal(opts) } as never);
 				const selected = detail.data as {
 					visibility?: unknown;
-					selected_repositories_url?: unknown;
 					selected_repositories?: { repositories?: Array<{ id?: unknown }> } | null;
 				};
 				if (selected.visibility !== "selected") continue;
-				// The selected-repos list is paginated at its own URL; the detail response
-				// carries the first page when it carries one at all. Follow the URL with the
-				// same page cap as the other lists; with no URL AND no inline list the read
-				// has failed — an all-clear here would be a silently partial snapshot.
-				let repos: Array<{ id?: unknown }>;
-				if (typeof selected.selected_repositories_url === "string" && selected.selected_repositories_url !== "") {
-					const pages = await collect(
+				// The selected-repos list is read through the family's own typed repositories
+				// route, paginated fully — the detail response's inline list is only a first
+				// page, so the walk decides.
+				const repos = (
+					(await collect(
 						octokit,
-						selected.selected_repositories_url,
-						{},
+						family.reposRoute,
+						family.reposParams(record.name) as never,
 						opts,
 						(data) => (data as { repositories?: unknown[] })?.repositories ?? []
-					);
-					repos = pages as Array<{ id?: unknown }>;
-				} else if (selected.selected_repositories !== undefined && selected.selected_repositories !== null) {
-					repos = selected.selected_repositories.repositories ?? [];
-				} else {
-					throw new Error(
-						`the org secret "${record.name}"'s selected-repos list could not be read (no url and no inline list) — the snapshot would be silently partial`
-					);
-				}
+					)) as Array<{ id?: unknown }>
+				).filter((r) => typeof r.id === "number");
 				if (repos.some((r) => r.id === repoId)) family.into.push(record.name);
 			}
 		}
