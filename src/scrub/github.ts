@@ -115,6 +115,24 @@ export interface ScrubGithub {
 	 * against the registry — whether any visible version is provenance-attested, and the
 	 * package names the ack list must cover. Workspace members are taken as declared. */
 	npmProvenance(fullName: string): Promise<{ provenance: boolean; packages: string[] }>;
+	/** A repo's facts for the create's adoption (GET /repos/{owner}/{repo} — the docs'
+	 * "Get a repository"): the id, the canonical name, private and the creation time.
+	 * Undefined when there is no repo (404); other failures throw. */
+	repoFacts(fullName: string): Promise<{ id: number; fullName: string; private: boolean; createdAt: string | null } | undefined>;
+	/** Disable Actions, Dependabot security updates and vulnerability alerts on the repo —
+	 * idempotent, so the create's retry can re-apply the quieting (design #291 §4c). */
+	quietRepo(fullName: string): Promise<void>;
+	/** Create the repo under `fullName`'s owner with the chain's canonical name, EMPTY and
+	 * quiet (design #291 §4c): private, issues on, discussions off, Actions disabled, and
+	 * Dependabot security updates and vulnerability alerts off. Returns the created repo's
+	 * identity. Throws on a failed request. */
+	repoCreate(fullName: string, opts: { description: string | null; homepage: string | null }): Promise<RepoIdentity>;
+	/** The labels and milestones a repo has, and create-if-absent for one — by name, so
+	 * they serve the pre-walk restore on the recreated repo as well as holding. */
+	labels(fullName: string): Promise<unknown[]>;
+	milestones(fullName: string): Promise<unknown[]>;
+	createLabel(fullName: string, label: { name: string; color?: string; description?: string }): Promise<void>;
+	createMilestone(fullName: string, milestone: { title: string; state?: string; due_on?: string; description?: string }): Promise<void>;
 }
 
 /** The daemon's implementation: every call gets a fresh Octokit over the scrub credential,
@@ -192,7 +210,38 @@ export function scrubGithub(octokit: () => Octokit, holdingRepo: string, opts: {
 				.request("DELETE /repos/{owner}/{repo}", { owner, repo, ...signal() })
 				.then(() => undefined);
 		},
-		npmProvenance: (fullName) => npmProvenanceOf(octokit(), fullName, signal())
+		npmProvenance: (fullName) => npmProvenanceOf(octokit(), fullName, signal()),
+		repoFacts: (fullName) => repoFactsOf(octokit(), fullName, signal()),
+		quietRepo: (fullName) => quietRepoOf(octokit(), fullName, signal()),
+		repoCreate: (fullName, opts) => repoCreateOf(octokit(), fullName, opts, signal()),
+		labels: (fullName) => {
+			const { owner, repo } = split(fullName);
+			return collectList(octokit(), "GET /repos/{owner}/{repo}/labels", { owner, repo }, signal());
+		},
+		milestones: (fullName) => {
+			const { owner, repo } = split(fullName);
+			return collectList(octokit(), "GET /repos/{owner}/{repo}/milestones", { owner, repo, state: "all" }, signal());
+		},
+		createLabel: (fullName, label) => {
+			const { owner, repo } = split(fullName);
+			return octokit()
+				.request("POST /repos/{owner}/{repo}/labels", { owner, repo, ...label, ...signal() })
+				.then(() => undefined);
+		},
+		createMilestone: (fullName, milestone) => {
+			const { owner, repo } = split(fullName);
+			return octokit()
+				.request("POST /repos/{owner}/{repo}/milestones", {
+					owner,
+					repo,
+					title: milestone.title,
+					...(milestone.state ? { state: milestone.state as "open" | "closed" } : {}),
+					...(milestone.due_on ? { due_on: milestone.due_on } : {}),
+					...(milestone.description ? { description: milestone.description } : {}),
+					...signal()
+				})
+				.then(() => undefined);
+		}
 	};
 }
 
@@ -472,6 +521,78 @@ async function deleteHoldingMarkerOf(
 		sha,
 		...(signal ?? {})
 	});
+}
+
+/** GET a repo's facts, or undefined when there is none (404). */
+async function repoFactsOf(
+	octokit: Octokit,
+	fullName: string,
+	signal: { signal: AbortSignal } | undefined
+): Promise<{ id: number; fullName: string; private: boolean; createdAt: string | null } | undefined> {
+	const parsed = splitFullName(fullName);
+	if (!parsed) throw new Error(`"${fullName}" is not an owner/repo name`);
+	try {
+		const res = await octokit.request("GET /repos/{owner}/{repo}", { owner: parsed.owner, repo: parsed.repo, ...(signal ?? {}) });
+		const data = res.data as { id?: unknown; full_name?: unknown; private?: unknown; created_at?: unknown };
+		if (typeof data.id !== "number" || typeof data.full_name !== "string") return undefined;
+		return {
+			id: data.id,
+			fullName: data.full_name,
+			private: data.private === true,
+			createdAt: typeof data.created_at === "string" ? data.created_at : null
+		};
+	} catch (err) {
+		if ((err as { status?: number }).status === 404) return undefined;
+		throw err;
+	}
+}
+
+/** Disable Actions, Dependabot security updates and vulnerability alerts (idempotent). */
+async function quietRepoOf(octokit: Octokit, fullName: string, signal: { signal: AbortSignal } | undefined): Promise<void> {
+	const parsed = splitFullName(fullName);
+	if (!parsed) throw new Error(`"${fullName}" is not an owner/repo name`);
+	const { owner, repo } = parsed;
+	await octokit.request("PUT /repos/{owner}/{repo}/actions/permissions", { owner, repo, enabled: false, ...(signal ?? {}) });
+	await octokit.request("DELETE /repos/{owner}/{repo}/automated-security-fixes", { owner, repo, ...(signal ?? {}) });
+	await octokit.request("DELETE /repos/{owner}/{repo}/vulnerability-alerts", { owner, repo, ...(signal ?? {}) });
+}
+
+/**
+ * Create the chain's repo, EMPTY and quiet (design #291 §4c): POST /orgs/{org}/repos
+ * (https://docs.github.com/en/rest/repos/repos#create-an-organization-repository) with
+ * private, issues on, discussions off; then disable Actions
+ * (PUT /repos/{owner}/{repo}/actions/permissions with `enabled: false`, the sole required
+ * field — https://docs.github.com/en/rest/actions/permissions#set-github-actions-permissions-for-a-repository),
+ * Dependabot security updates (DELETE /repos/{owner}/{repo}/automated-security-fixes) and
+ * vulnerability alerts (DELETE /repos/{owner}/{repo}/vulnerability-alerts)
+ * (https://docs.github.com/en/rest/repos/repos — each answers 204).
+ */
+async function repoCreateOf(
+	octokit: Octokit,
+	fullName: string,
+	opts: { description: string | null; homepage: string | null },
+	signal: { signal: AbortSignal } | undefined
+): Promise<RepoIdentity> {
+	const parsed = splitFullName(fullName);
+	if (!parsed) throw new Error(`"${fullName}" is not an owner/repo name`);
+	const { owner, repo } = parsed;
+	const created = await octokit.request("POST /orgs/{org}/repos", {
+		org: owner,
+		name: repo,
+		private: true,
+		has_issues: true,
+		has_discussions: false,
+		...(opts.description ? { description: opts.description } : {}),
+		...(opts.homepage ? { homepage: opts.homepage } : {}),
+		...(signal ?? {})
+	});
+	const data = created.data as { id?: unknown; full_name?: unknown };
+	if (typeof data.id !== "number" || typeof data.full_name !== "string")
+		throw new Error(`the create response carried no id or full name for ${fullName}`);
+	await octokit.request("PUT /repos/{owner}/{repo}/actions/permissions", { owner, repo, enabled: false, ...(signal ?? {}) });
+	await octokit.request("DELETE /repos/{owner}/{repo}/automated-security-fixes", { owner, repo, ...(signal ?? {}) });
+	await octokit.request("DELETE /repos/{owner}/{repo}/vulnerability-alerts", { owner, repo, ...(signal ?? {}) });
+	return { id: data.id, fullName: data.full_name };
 }
 
 /** The npm-provenance check: the repo's root package.json against the registry. */
