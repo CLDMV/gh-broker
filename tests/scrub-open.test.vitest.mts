@@ -183,6 +183,8 @@ const chainFixture = (over: Record<string, unknown> = {}): Record<string, unknow
 	phase: "open",
 	nextNumber: 1,
 	offset: 0,
+	halt: null,
+	nonce: "nonce-1",
 	sessions: [],
 	snapshot: null,
 	destructionSet: READ_SET(),

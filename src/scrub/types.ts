@@ -189,6 +189,9 @@ export interface ChainRecord {
 	restoreKinds: Record<string, string[]>;
 	/** The single-use steps accepted for this chain. */
 	stepsAccepted: number[];
+	/** The foreign issues the walk found at numbers it expected to fill, recorded by
+	 * `resume --accept-shift` (design #291 §4c: "the foreign node is recorded"). */
+	foreign: Array<{ nodeId: string; number: number; at: string }>;
 }
 
 /** The broker-held lock on the holding repo (design #291 §4a): one per scrub, no token. */
@@ -360,6 +363,16 @@ function parseChain(v: unknown): ChainRecord | undefined {
 	if (v.newId !== null && !isCount(v.newId)) return undefined;
 	if (!isCount(v.maxNumber) || typeof v.agent !== "string") return undefined;
 	if (typeof v.phase !== "string" || !CHAIN_PHASES.has(v.phase) || !isCount(v.nextNumber) || !isCount(v.offset)) return undefined;
+	// A missing nonce would leave a chain's markers forgeable (design #291 §4c): every
+	// chain carries one, so a pre-nonce store fails closed (§3a: `sudo gh-broker scrub
+	// reset` names the recovery).
+	if (typeof v.nonce !== "string" || !v.nonce) return undefined;
+	// The moved-out map and the halt must parse exactly (design #291 §3a): anything off
+	// the shape rejects the file, fail closed.
+	const movedOut = parseMovedOut(v.movedOut);
+	if (movedOut === undefined) return undefined;
+	const halt = parseHalt(v.halt);
+	if (halt === undefined) return undefined;
 	if (v.npmProvenance !== undefined && typeof v.npmProvenance !== "boolean") return undefined;
 	if (!Array.isArray(v.sessions) || !v.sessions.every((s) => parseSession(s) !== undefined)) return undefined;
 	if (v.snapshot !== null && !isObject(v.snapshot)) return undefined;
@@ -400,13 +413,91 @@ function parseChain(v: unknown): ChainRecord | undefined {
 			...((v.delete as { retries?: number }).retries !== undefined ? { retries: (v.delete as { retries: number }).retries } : {})
 		},
 		create: v.create as ChainRecord["create"],
-		movedOut: v.movedOut as ChainRecord["movedOut"],
-		halt: (v.halt ?? null) as ChainRecord["halt"],
-		nonce: typeof v.nonce === "string" && v.nonce ? v.nonce : "",
+		movedOut,
+		halt,
+		nonce: v.nonce as string,
 		rebuilt: v.rebuilt as ChainRecord["rebuilt"],
 		placeholders: [...v.placeholders],
+		foreign: Array.isArray(v.foreign)
+			? (v.foreign as unknown[]).flatMap((f) =>
+					isObject(f) && typeof (f as { nodeId?: unknown }).nodeId === "string" && typeof (f as { number?: unknown }).number === "number"
+						? [
+								{
+									nodeId: (f as { nodeId: string }).nodeId,
+									number: (f as { number: number }).number,
+									at: String((f as { at?: unknown }).at ?? "")
+								}
+							]
+						: []
+				)
+			: [],
 		restoreKinds: v.restoreKinds as ChainRecord["restoreKinds"],
 		stepsAccepted: [...v.stepsAccepted]
+	};
+}
+
+/** The moved-out map: every entry must be a number, a known resolution, and (when set)
+ * a string creation time and a numeric landing. Anything else rejects the file. */
+function parseMovedOut(v: unknown): ChainRecord["movedOut"] {
+	if (!isObject(v)) return undefined as never;
+	const out: ChainRecord["movedOut"] = {};
+	for (const [key, value] of Object.entries(v)) {
+		if (!isObject(value)) return undefined as never;
+		const m = value as { originalNumber?: unknown; resolution?: unknown; createdAt?: unknown; landedNumber?: unknown };
+		if (typeof m.originalNumber !== "number" || !Number.isInteger(m.originalNumber) || m.originalNumber <= 0) return undefined as never;
+		if (
+			m.resolution !== "in-holding" &&
+			m.resolution !== "transferred-back" &&
+			m.resolution !== "rebuilt-pending" &&
+			m.resolution !== "rebuilt" &&
+			m.resolution !== "returned"
+		)
+			return undefined as never;
+		if (m.createdAt !== undefined && typeof m.createdAt !== "string") return undefined as never;
+		if (m.landedNumber !== undefined && (typeof m.landedNumber !== "number" || !Number.isInteger(m.landedNumber)))
+			return undefined as never;
+		out[key] = {
+			originalNumber: m.originalNumber,
+			resolution: m.resolution,
+			...(m.createdAt !== undefined ? { createdAt: m.createdAt } : {}),
+			...(m.landedNumber !== undefined ? { landedNumber: m.landedNumber } : {})
+		};
+	}
+	return out;
+}
+
+/** The halt record: the shape the resume applies must be exactly the design's. */
+function parseHalt(v: unknown): ChainRecord["halt"] {
+	if (v === null || v === undefined) return null;
+	if (!isObject(v)) return undefined as never;
+	const h = v as {
+		at?: unknown;
+		reason?: unknown;
+		kind?: unknown;
+		intent?: unknown;
+		expected?: unknown;
+		landed?: unknown;
+		nodeId?: unknown;
+		originalNumber?: unknown;
+	};
+	if (typeof h.at !== "string" || !h.at || typeof h.reason !== "string" || !h.reason) return undefined as never;
+	if (h.kind !== "foreign" && h.kind !== "gone" && h.kind !== "shift" && h.kind !== "squat") return undefined as never;
+	if (h.intent !== undefined && h.intent !== "transfer-back" && h.intent !== "rebuild" && h.intent !== "placeholder")
+		return undefined as never;
+	if (h.expected !== undefined && (typeof h.expected !== "number" || !Number.isInteger(h.expected))) return undefined as never;
+	if (h.landed !== undefined && (typeof h.landed !== "number" || !Number.isInteger(h.landed))) return undefined as never;
+	if (h.nodeId !== undefined && typeof h.nodeId !== "string") return undefined as never;
+	if (h.originalNumber !== undefined && (typeof h.originalNumber !== "number" || !Number.isInteger(h.originalNumber)))
+		return undefined as never;
+	return {
+		at: h.at,
+		reason: h.reason,
+		kind: h.kind,
+		...(h.intent !== undefined ? { intent: h.intent } : {}),
+		...(h.expected !== undefined ? { expected: h.expected } : {}),
+		...(h.landed !== undefined ? { landed: h.landed } : {}),
+		...(h.nodeId !== undefined ? { nodeId: h.nodeId } : {}),
+		...(h.originalNumber !== undefined ? { originalNumber: h.originalNumber } : {})
 	};
 }
 

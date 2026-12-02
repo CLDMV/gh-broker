@@ -29,7 +29,8 @@ import type { ScrubFileReading } from "../scrub/store.ts";
 import { scrubStatePath } from "../scrub/paths.ts";
 import { appendFileSync } from "node:fs";
 import { dirname, join } from "node:path";
-import { emptyScrubState, type ScrubState } from "../scrub/types.ts";
+import { walkComplete } from "../scrub/reservations.ts";
+import { emptyScrubState, type ChainRecord, type ScrubState } from "../scrub/types.ts";
 
 /**
  * `sudo gh-broker scrub resume <chain> --accept-shift | --after-squat` (design #291 §4c,
@@ -62,41 +63,59 @@ function resume(rest: string[], config: ConfigLayer, d: ScrubDeps): number {
 	} else {
 		if (halt.kind === "squat")
 			throw new Error(`the halt at ${chainName} is a squatter halt; remove the squatter, then resume --after-squat`);
-		const offset = halt.kind === "shift" ? halt.landed! - halt.originalNumber! : 1;
+		// The shift accumulates (design #291 §4c, Halt and resume): a foreign issue or a
+		// 410 adds one to the chain's offset; our own issue landing elsewhere sets it to
+		// landed − original, which is the accumulated total after a clean sequence.
+		const offset = halt.kind === "shift" ? halt.landed! - halt.originalNumber! : chain.offset + 1;
 		const nextNumber = halt.kind === "shift" ? halt.landed! + 1 : halt.expected! + 1;
 		const movedOut = { ...chain.movedOut };
 		const rebuilt = { ...chain.rebuilt };
+		let foreign: ChainRecord["foreign"] = [...(chain.foreign ?? [])];
 		if (halt.kind === "shift") {
 			// The landed issue is recorded as the pending action intended (design #291 §4c).
 			// A transfer back keeps the issue's node: the map's entry (keyed by the holding
-			// node id) records the landing, and the pending record is settled. A rebuild's
-			// landing is a NEW node: it goes in the rebuilt map and the original node in
-			// holding is marked rebuilt-pending. A placeholder is just its node id.
+			// node id) records the landing, with the record's own creation time preserved.
+			// A rebuild's landing is a NEW node: it goes in the rebuilt map and the original
+			// node in holding is marked rebuilt-pending. A placeholder is just its node id.
 			if (halt.intent === "rebuild") {
 				rebuilt[String(halt.originalNumber)] = halt.nodeId!;
 				const originalEntry = Object.entries(movedOut).find(([, m]) => m.originalNumber === halt.originalNumber);
 				if (originalEntry) movedOut[originalEntry[0]] = { ...originalEntry[1], resolution: "rebuilt-pending", landedNumber: halt.landed };
 			} else if (halt.intent === "placeholder") {
-				movedOut[halt.nodeId!] = {
-					originalNumber: halt.originalNumber!,
-					resolution: "in-holding",
-					createdAt: "",
-					landedNumber: halt.landed
-				};
+				// The placeholder's node goes to the chain's placeholders (below).
 			} else {
+				const existing = Object.entries(movedOut).find(([, m]) => m.originalNumber === halt.originalNumber);
 				delete movedOut[`pending:${halt.nodeId}`];
 				movedOut[halt.nodeId!] = {
+					...(existing?.[1] ?? {}),
 					originalNumber: halt.originalNumber!,
 					resolution: "transferred-back",
-					createdAt: "",
 					landedNumber: halt.landed
 				};
 			}
+		} else {
+			// The foreign node is recorded durably (design #291 §4c: "the foreign node is
+			// recorded"), so the record survives the halt's clearing.
+			foreign = [...(chain.foreign ?? []), { nodeId: halt.nodeId!, number: halt.expected!, at: halt.at }];
 		}
-		updated = { ...chain, halt: null, offset, nextNumber, movedOut, rebuilt };
+		const placeholders =
+			halt.intent === "placeholder" && halt.kind === "shift" ? [...chain.placeholders, halt.nodeId!] : chain.placeholders;
+		updated = {
+			...chain,
+			halt: null,
+			offset,
+			nextNumber,
+			movedOut,
+			rebuilt,
+			foreign,
+			placeholders,
+			phase: walkComplete({ ...chain, offset, nextNumber, movedOut, rebuilt, foreign, placeholders }) ? "walked" : chain.phase
+		};
 		manualLine(
 			config,
-			`${chain.oldName}: issue #${halt.originalNumber ?? halt.expected} landed as #${halt.landed ?? "gone"} (a ${halt.kind}); offset ${offset}, nextNumber ${nextNumber}`
+			halt.kind === "shift"
+				? `${chain.oldName}: issue #${halt.originalNumber} landed as #${halt.landed} (a shift, the ${halt.intent ?? "action"}'s landing); offset ${offset}, nextNumber ${nextNumber}`
+				: `${chain.oldName}: number ${halt.expected} is ${halt.kind === "gone" ? "held by a deleted issue (410)" : `a foreign issue (node ${halt.nodeId})`} — accepted shift +1; offset ${offset}, nextNumber ${nextNumber}`
 		);
 	}
 	const chains = scrub!.chains.map((c) => (c.oldName.toLowerCase() === chainName.toLowerCase() ? updated : c));

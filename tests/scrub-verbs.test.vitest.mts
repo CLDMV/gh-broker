@@ -416,21 +416,35 @@ describe("the walk's reads", () => {
 	});
 
 	it("issueMeta reads the comment and user-content-edit counts (GraphQL totalCounts)", async () => {
+		// GitHub's Issue.id is a STRING node id (the docs' Issue object).
 		const ok = octokit({
 			"POST /graphql": {
 				data: {
 					repository: {
-						issue: { id: 900, createdAt: "2026-11-01T10:00:00Z", comments: { totalCount: 2 }, userContentEdits: { totalCount: 1 } }
+						issue: { id: "I_kwDOA", createdAt: "2026-11-01T10:00:00Z", comments: { totalCount: 2 }, userContentEdits: { totalCount: 1 } }
 					}
 				}
 			}
 		});
 		const gh = scrubGithub(() => ok, "example-org/holding");
 		await expect(gh.issueMeta("example-org/repo", 4)).resolves.toEqual({
-			id: 900,
+			id: "I_kwDOA",
 			comments: 2,
 			userContentEdits: 1,
 			createdAt: "2026-11-01T10:00:00Z"
+		});
+		// A numeric id (a stale expectation) still validates — the id is not used.
+		const numeric = octokit({
+			"POST /graphql": {
+				data: {
+					repository: {
+						issue: { id: 900, createdAt: "2026-11-01T10:00:00Z", comments: { totalCount: 0 }, userContentEdits: { totalCount: 0 } }
+					}
+				}
+			}
+		});
+		await expect(scrubGithub(() => numeric, "example-org/holding").issueMeta("example-org/repo", 4)).resolves.toMatchObject({
+			comments: 0
 		});
 	});
 

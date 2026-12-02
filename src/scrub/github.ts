@@ -116,9 +116,16 @@ export interface ScrubGithub {
 	 * package names the ack list must cover. Workspace members are taken as declared. */
 	npmProvenance(fullName: string): Promise<{ provenance: boolean; packages: string[] }>;
 	/** A repo's facts for the create's adoption (GET /repos/{owner}/{repo} — the docs'
-	 * "Get a repository"): the id, the canonical name, private and the creation time.
-	 * Undefined when there is no repo (404); other failures throw. */
-	repoFacts(fullName: string): Promise<{ id: number; fullName: string; private: boolean; createdAt: string | null } | undefined>;
+	 * "Get a repository"): the id, the canonical name, private, the creation time and
+	 * whether discussions are on. Undefined when there is no repo (404); other failures
+	 * throw. */
+	repoFacts(
+		fullName: string
+	): Promise<{ id: number; fullName: string; private: boolean; createdAt: string | null; hasDiscussions: boolean | null } | undefined>;
+	/** Whether GitHub Actions is enabled on the repo (GET /repos/{owner}/{repo}/actions/
+	 * permissions — the docs' "Get GitHub Actions permissions for a repository"), or null
+	 * when the read cannot be made (403/404 — the adoption refuses on a null). */
+	actionsEnabled(fullName: string): Promise<boolean | null>;
 	/** Disable Actions, Dependabot security updates and vulnerability alerts on the repo —
 	 * idempotent, so the create's retry can re-apply the quieting (design #291 §4c). */
 	quietRepo(fullName: string): Promise<void>;
@@ -169,7 +176,10 @@ export interface ScrubGithub {
 	}>;
 	/** One issue's lightweight metadata (design #291 §4c, placeholder_delete): its numeric
 	 * id, comment count, user content edit count and creation time. */
-	issueMeta(fullName: string, number: number): Promise<{ id: number; comments: number; userContentEdits: number; createdAt: string }>;
+	issueMeta(
+		fullName: string,
+		number: number
+	): Promise<{ id: string | number; comments: number; userContentEdits: number; createdAt: string }>;
 	/** The comments on an issue, oldest first (comment_rebuild's retry check). */
 	issueComments(fullName: string, number: number): Promise<Array<{ id: number; body: string }>>;
 	/** Add a comment to an issue; the response is the comment's id. */
@@ -280,6 +290,21 @@ export function scrubGithub(octokit: () => Octokit, holdingRepo: string, opts: {
 		},
 		npmProvenance: (fullName) => npmProvenanceOf(octokit(), fullName, signal()),
 		repoFacts: (fullName) => repoFactsOf(octokit(), fullName, signal()),
+		actionsEnabled: (fullName) => {
+			const parsed = splitFullName(fullName);
+			if (!parsed) throw new Error(`"${fullName}" is not an owner/repo name`);
+			return octokit()
+				.request("GET /repos/{owner}/{repo}/actions/permissions", { owner: parsed.owner, repo: parsed.repo, ...(signal ?? {}) })
+				.then((res) => {
+					const data = res.data as { enabled?: unknown };
+					return data.enabled === true;
+				})
+				.catch((err) => {
+					const status = (err as { status?: number }).status;
+					if (status === 403 || status === 404) return null; // unverifiable: the adoption refuses
+					throw err;
+				});
+		},
 		quietRepo: (fullName) => quietRepoOf(octokit(), fullName, signal()),
 		repoCreate: (fullName, opts) => repoCreateOf(octokit(), fullName, opts, signal()),
 		labels: (fullName) => {
@@ -937,7 +962,7 @@ async function issueMetaOf(
 	repo: string,
 	number: number,
 	signal: { signal: AbortSignal } | undefined
-): Promise<{ id: number; comments: number; userContentEdits: number; createdAt: string }> {
+): Promise<{ id: string | number; comments: number; userContentEdits: number; createdAt: string }> {
 	const res = (await octokit.request("POST /graphql", {
 		query: `query($owner:String!$repo:String!$number:Int!){repository(owner:$owner name:$repo){issue(number:$number){id createdAt comments{totalCount} userContentEdits{totalCount}}}}`,
 		variables: { owner, repo, number },
@@ -954,13 +979,20 @@ async function issueMetaOf(
 		  }
 		| undefined;
 	const issue = data?.data?.repository?.issue;
-	if (data?.errors !== undefined || !issue || typeof issue.id !== "number" || typeof issue.createdAt !== "string")
+	// GitHub's Issue.id is a STRING node id (https://docs.github.com/en/graphql/reference/objects#issue);
+	// the caller never uses it here — it is validated, not typed as a number.
+	if (
+		data?.errors !== undefined ||
+		!issue ||
+		(typeof issue.id !== "string" && typeof issue.id !== "number") ||
+		typeof issue.createdAt !== "string"
+	)
 		throw new GraphqlNoDataError(
 			`issue #${number}'s metadata could not be read (${JSON.stringify(data?.errors ?? "no data")})`,
 			(data?.errors as Array<Record<string, unknown>>) ?? []
 		);
 	return {
-		id: issue.id,
+		id: issue.id as string | number,
 		comments: typeof issue.comments?.totalCount === "number" ? issue.comments.totalCount : 0,
 		userContentEdits: typeof issue.userContentEdits?.totalCount === "number" ? issue.userContentEdits.totalCount : 0,
 		createdAt: issue.createdAt
@@ -972,18 +1004,19 @@ async function repoFactsOf(
 	octokit: Octokit,
 	fullName: string,
 	signal: { signal: AbortSignal } | undefined
-): Promise<{ id: number; fullName: string; private: boolean; createdAt: string | null } | undefined> {
+): Promise<{ id: number; fullName: string; private: boolean; createdAt: string | null; hasDiscussions: boolean | null } | undefined> {
 	const parsed = splitFullName(fullName);
 	if (!parsed) throw new Error(`"${fullName}" is not an owner/repo name`);
 	try {
 		const res = await octokit.request("GET /repos/{owner}/{repo}", { owner: parsed.owner, repo: parsed.repo, ...(signal ?? {}) });
-		const data = res.data as { id?: unknown; full_name?: unknown; private?: unknown; created_at?: unknown };
+		const data = res.data as { id?: unknown; full_name?: unknown; private?: unknown; created_at?: unknown; has_discussions?: unknown };
 		if (typeof data.id !== "number" || typeof data.full_name !== "string") return undefined;
 		return {
 			id: data.id,
 			fullName: data.full_name,
 			private: data.private === true,
-			createdAt: typeof data.created_at === "string" ? data.created_at : null
+			createdAt: typeof data.created_at === "string" ? data.created_at : null,
+			hasDiscussions: typeof data.has_discussions === "boolean" ? data.has_discussions : null
 		};
 	} catch (err) {
 		if ((err as { status?: number }).status === 404) return undefined;
