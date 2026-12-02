@@ -928,6 +928,21 @@ export class FakeGitHub {
 			// The shape follows what the document asks for; the fake answers a superset of
 			// the fields the seams read (extra fields are ignored by the checked reads).
 			const issues = [...repo.issues.values()].sort((a, b) => a.number - b.number);
+			// The ISSUE-NODE read (the node id + the repo's databaseId) is the more specific
+			// document — check it BEFORE the metadata read (both carry variables.number).
+			if (query.includes("databaseId issue(number")) {
+				const issue = repo.issues.get(Number(variables.number));
+				return {
+					body: {
+						data: {
+							repository: {
+								databaseId: repo.id,
+								...(issue ? { issue: { id: issue.node_id, createdAt: issue.created_at } } : {})
+							}
+						}
+					}
+				};
+			}
 			if (variables.number !== undefined) {
 				const issue = repo.issues.get(Number(variables.number));
 				return {
