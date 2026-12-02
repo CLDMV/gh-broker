@@ -34,25 +34,57 @@ export interface HoldingMarker {
 	acquiredAt?: string;
 }
 
+/** Page size for the open-issue count. */
+export const HOLDING_ISSUE_PAGE = 100;
+
+/** How many pages the count walks before it reports a lower bound instead of the exact number. */
+export const HOLDING_ISSUE_PAGES = 10;
+
 /**
  * The non-PR issue count on a repo (design #291 §4a/§5: the lock needs zero, PRs are not
- * issues). The first 100 open issues are counted — any hit refuses a lock or a delete
- * anyway, so an overflow (>100) cannot turn a refusal into an acceptance.
+ * issues). The REST issue list carries PRs too, so they are filtered client-side — and a
+ * page can be ALL PRs, which one page would misread as "zero issues". The read therefore
+ * paginates until a short page; past {@link HOLDING_ISSUE_PAGES} full pages it reports the
+ * count so far, a LOWER bound — never below 1 while any issue exists, which is all the
+ * zero-check needs, and the refusal says "at least".
  */
-export async function holdingIssueCount(octokit: Octokit, owner: string, repo: string): Promise<number> {
-	const res = await octokit.request("GET /repos/{owner}/{repo}/issues", { owner, repo, state: "open", per_page: 100 });
-	const items = Array.isArray(res.data) ? (res.data as Array<{ pull_request?: unknown }>) : [];
-	return items.filter((item) => !item.pull_request).length;
+export async function holdingIssueCount(
+	octokit: Octokit,
+	owner: string,
+	repo: string,
+	opts: { signal?: AbortSignal } = {}
+): Promise<number> {
+	let count = 0;
+	for (let page = 1; page <= HOLDING_ISSUE_PAGES; page++) {
+		const res = await octokit.request("GET /repos/{owner}/{repo}/issues", {
+			owner,
+			repo,
+			state: "open",
+			per_page: HOLDING_ISSUE_PAGE,
+			page,
+			...(opts.signal ? { signal: opts.signal } : {})
+		});
+		const items = Array.isArray(res.data) ? (res.data as Array<{ pull_request?: unknown }>) : [];
+		count += items.filter((item) => !item.pull_request).length;
+		if (items.length < HOLDING_ISSUE_PAGE) break;
+	}
+	return count;
 }
 
 /** The marker as it stands on holding, or undefined when there is none (404). Other failures propagate. */
 export async function readHoldingMarker(
 	octokit: Octokit,
 	owner: string,
-	repo: string
+	repo: string,
+	opts: { signal?: AbortSignal } = {}
 ): Promise<{ sha: string; content: HoldingMarker } | undefined> {
 	try {
-		const res = await octokit.request("GET /repos/{owner}/{repo}/contents/{path}", { owner, repo, path: HOLDING_MARKER });
+		const res = await octokit.request("GET /repos/{owner}/{repo}/contents/{path}", {
+			owner,
+			repo,
+			path: HOLDING_MARKER,
+			...(opts.signal ? { signal: opts.signal } : {})
+		});
 		const data = res.data as { sha?: unknown; content?: unknown };
 		if (typeof data.sha !== "string" || typeof data.content !== "string") return undefined;
 		const parsed = JSON.parse(Buffer.from(data.content, "base64").toString("utf8")) as HoldingMarker;
@@ -70,7 +102,8 @@ export async function writeHoldingMarker(
 	owner: string,
 	repo: string,
 	content: HoldingMarker,
-	sha?: string
+	sha?: string,
+	opts: { signal?: AbortSignal } = {}
 ): Promise<void> {
 	await octokit.request("PUT /repos/{owner}/{repo}/contents/{path}", {
 		owner,
@@ -78,6 +111,7 @@ export async function writeHoldingMarker(
 		path: HOLDING_MARKER,
 		message: `repo-scrub: ${sha ? "update" : "acquire"} the holding lock for ${content.scrubId}`,
 		content: Buffer.from(`${JSON.stringify(content, null, "\t")}\n`, "utf8").toString("base64"),
-		...(sha ? { sha } : {})
+		...(sha ? { sha } : {}),
+		...(opts.signal ? { signal: opts.signal } : {})
 	});
 }

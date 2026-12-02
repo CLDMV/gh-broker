@@ -133,7 +133,11 @@ async function main(): Promise<void> {
 			// the consuming actions spend a code through the gate, and reserve/open read the
 			// destruction set, the chain identity and the holding lock through the scrub PAT.
 			gate,
-			github: scrubGithub(() => new Octokit({ auth: secrets.resolve(config.scrub!.credential) }), config.scrub!.holdingRepo)
+			// The service's GitHub reads are bounded like the id seam's: a hung request must
+			// not wedge the store mutex other sessions' ops queue behind.
+			github: scrubGithub(() => new Octokit({ auth: secrets.resolve(config.scrub!.credential) }), config.scrub!.holdingRepo, {
+				timeoutMs: Number(process.env.GH_BROKER_SCRUB_TIMEOUT_MS ?? 10_000)
+			})
 		}
 	);
 	const router = new Router(

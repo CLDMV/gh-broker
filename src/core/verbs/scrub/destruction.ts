@@ -60,8 +60,13 @@ const count = (v: unknown): number | null => (typeof v === "number" && Number.is
  * Read the destruction set for `owner/repo`. Throws on any failed request — the caller
  * refuses (a set it cannot read is a set it cannot show or compare).
  */
-export async function readDestructionSet(octokit: Octokit, owner: string, repo: string): Promise<DestructionSet> {
-	const res = await octokit.request("GET /repos/{owner}/{repo}", { owner, repo });
+export async function readDestructionSet(
+	octokit: Octokit,
+	owner: string,
+	repo: string,
+	opts: { signal?: AbortSignal } = {}
+): Promise<DestructionSet> {
+	const res = await octokit.request("GET /repos/{owner}/{repo}", { owner, repo, ...(opts.signal ? { signal: opts.signal } : {}) });
 	const d = res.data as {
 		forks_count?: unknown;
 		stargazers_count?: unknown;
@@ -88,7 +93,12 @@ export async function readDestructionSet(octokit: Octokit, owner: string, repo: 
 		watchers: count(d.subscribers_count)
 	};
 	if (d.has_projects === true) {
-		const projects = await octokit.request("GET /repos/{owner}/{repo}/projects", { owner, repo, per_page: 100 });
+		const projects = await octokit.request("GET /repos/{owner}/{repo}/projects", {
+			owner,
+			repo,
+			per_page: 100,
+			...(opts.signal ? { signal: opts.signal } : {})
+		});
 		set.projects = Array.isArray(projects.data) ? projects.data.length : null;
 	} else {
 		set.projects = 0;

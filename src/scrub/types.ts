@@ -153,6 +153,12 @@ export interface ReservationCommon {
 	kind: ReservationKind;
 	owner: string;
 	repo: string;
+	/**
+	 * The repo's numeric id at reserve (design #291 §3: repos are identified by id). The
+	 * consuming call re-reads the live repo and refuses when the id differs — a delete and
+	 * recreate of the name inside the hold can't spend the code against the squatter.
+	 */
+	repoId: number;
 	/** The agent user that reserved, and the broker connection it reserved on. */
 	agent: string;
 	connectionId: string;
@@ -347,6 +353,7 @@ function parseReservation(v: unknown): ScrubReservation | null | undefined {
 		kind: v.kind as ReservationKind,
 		owner: v.owner as string,
 		repo: v.repo as string,
+		repoId: v.repoId as number,
 		agent: v.agent as string,
 		connectionId: v.connectionId as string,
 		session: v.session as string,
@@ -354,7 +361,13 @@ function parseReservation(v: unknown): ScrubReservation | null | undefined {
 		createdAt: v.createdAt as string,
 		expiresAt: v.expiresAt as string
 	};
-	for (const value of Object.values(common)) if (typeof value !== "string" || !value) return undefined;
+	for (const [key, value] of Object.entries(common)) {
+		if (key === "repoId") continue; // the one non-string: checked as a count below
+		if (typeof value !== "string" || !value) return undefined;
+	}
+	// The id is the identity that matters (design #291 §3): a reservation without it (an old
+	// file) rejects, like any other shape drift.
+	if (!isCount(common.repoId)) return undefined;
 	if (common.kind !== "open" && common.kind !== "delete" && common.kind !== "npm_ack") return undefined;
 	if (!isIso(common.createdAt) || !isIso(common.expiresAt)) return undefined;
 	const set = parseDestructionSet(v.destructionSet);

@@ -311,12 +311,11 @@ export class Router {
 			);
 		}
 		try {
-			const out = await this.scrub.handle(rawArgs, caller);
-			// The row carries the scrub context the handler recorded (design #291 §8): the
-			// action, its scrub/chain/session and target.
-			const scrub = this.scrub.auditContext?.();
+			// The outcome carries the result and the call's own audit context (design #291 §8):
+			// per call, never shared state, so the row always names the call that produced it.
+			const { result, audit: scrub } = await this.scrub.handle(rawArgs, caller);
 			audit({ tool: SCRUB_TOOL, user, decision: "custom", ok: true, ...(action ? { detail: action } : {}), ...(scrub ? { scrub } : {}) });
-			return { content: [{ type: "text", text: JSON.stringify(out) }] };
+			return { content: [{ type: "text", text: JSON.stringify(result) }] };
 		} catch (err) {
 			// A scrub refusal the single-use gate produced carries its own audit fields
 			// (otp: "single-use", design #291 §2); a dispatcher refusal carries its scrub
