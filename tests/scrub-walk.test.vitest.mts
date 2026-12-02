@@ -24,9 +24,10 @@
  */
 
 import { describe, it, expect, vi, beforeEach, afterEach, afterAll } from "vitest";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { ScrubService } from "../src/scrub/service.ts";
+import { scrubCommand } from "../src/cli/scrub.ts";
 import { ScrubStore, readScrubFile } from "../src/scrub/store.ts";
 import { hashToken } from "../src/scrub/reservations.ts";
 import { writeScrubFile } from "../src/cli/scrub.ts";
@@ -740,6 +741,60 @@ describe("issue_edit", () => {
 		await expect(h.call(actionArgs({ action: "issue_edit", issue: 1, body: "see commit abcdef0123456780" }))).rejects.toThrow(
 			/is not one this chain transferred back/
 		);
+	});
+});
+
+describe("a foreign halt and the accepted shift", () => {
+	it("a foreign issue halts, root resumes with --accept-shift, and the walk finishes with the offset", async () => {
+		const state = scrubFixture([
+			chainFixture({
+				maxNumber: 2,
+				movedOut: {
+					"node-1": { originalNumber: 1, resolution: "in-holding" },
+					"node-2": { originalNumber: 2, resolution: "in-holding" }
+				}
+			})
+		]);
+		const h = harness(state);
+		// Issue #1 in the recreated repo is NOT ours: the transfer back halts before calling.
+		(h.github.issueAt as ReturnType<typeof vi.fn>).mockResolvedValueOnce({
+			gone: false,
+			nodeId: "I_foreign",
+			id: 901,
+			number: 1,
+			body: "not ours",
+			createdAt: iso(T0 - 500_000)
+		});
+		await expect(h.call(actionArgs({ action: "issue_transfer_back", originalNumber: 1 }))).rejects.toThrow(/not ours/);
+		let chain = h.readState().scrubs!["scrub-1"]!.chains[0]!;
+		expect(chain.halt).toMatchObject({ kind: "foreign", expected: 1, nodeId: "I_foreign" });
+		// Root accepts the shift: nextNumber moves past the foreign issue, offset +1.
+		expect(
+			scrubCommand("resume", ["example-org/repo", "--accept-shift"], { otp: { statePath: join(h.dir, "otp.json") } } as never, {
+				log: () => {},
+				error: () => {},
+				now: () => h.clock.t,
+				readStore: (path: string) => readScrubFile(path),
+				writeStore: (path: string, s: ScrubState, expected: string) => writeScrubFile(path, s, OWNER, { expected }),
+				rename: (from: string, to: string) => renameSync(from, to),
+				readArchive: (path: string) => readFileSync(path, "utf8")
+			})
+		).toBe(0);
+		chain = h.readState().scrubs!["scrub-1"]!.chains[0]!;
+		expect(chain.halt).toBeNull();
+		expect(chain.nextNumber).toBe(2); // past the foreign issue
+		expect(chain.offset).toBe(1);
+		// The walk now compares original + offset: #1 lands on #2, and the walk completes.
+		(h.github.transferNode as ReturnType<typeof vi.fn>).mockImplementation(async (nodeId: string, to: number) => {
+			expect(to).toBe(42);
+			return { number: nodeId === "node-1" ? 2 : 3, fullName: "example-org/repo" };
+		});
+		await h.call(actionArgs({ action: "issue_transfer_back", originalNumber: 1 })); // 1 + offset 1 = 2: lands 2
+		await h.call(actionArgs({ action: "issue_transfer_back", originalNumber: 2 })); // 2 + offset 1 = 3: lands 3
+		chain = h.readState().scrubs!["scrub-1"]!.chains[0]!;
+		expect(chain.phase).toBe("walked"); // nextNumber 4 > max(2, 2) + offset 1
+		expect(chain.nextNumber).toBe(4);
+		expect(chain.movedOut["node-2"]).toMatchObject({ resolution: "transferred-back", landedNumber: 3 });
 	});
 });
 
