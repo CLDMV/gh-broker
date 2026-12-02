@@ -292,6 +292,51 @@ function retire(rest: string[], config: ConfigLayer, d: ScrubDeps): number {
 	return 0;
 }
 
+/** `sudo gh-broker scrub waive <chain> <kind> <item> --reason <text>`: ROOT waives a
+ * restore item the agent is not allowed to waive — a recorded non-rate-limit 403, a
+ * mapping failure, or a snapshot environment with protection rules that is neither
+ * applied nor waived (the agent's waive covers only a broker-recorded 404/422, so a
+ * misconfigured PAT cannot waive away access). The waive is recorded on the chain,
+ * listed in manual.md, and `finish` treats it like any other waived item. */
+export function waive(rest: string[], config: ConfigLayer, d: ScrubDeps): number {
+	const positional = rest.filter((a) => !a.startsWith("--"));
+	const reasonIndex = rest.indexOf("--reason");
+	const reason = reasonIndex >= 0 ? rest[reasonIndex + 1] : undefined;
+	if (positional.length < 3 || !reason) throw new Error("usage: sudo gh-broker scrub waive <chain> <kind> <item> --reason <text>");
+	const [chainName, kind, item] = positional as [string, string, string];
+	const path = scrubStatePath(config);
+	const seen = fileSignature(path);
+	const reading = d.readStore(path);
+	if (reading.status !== "ok") throw new Error(`no readable scrub state at ${path}`);
+	const matches = Object.values(reading.state.scrubs).flatMap((s) =>
+		s.chains.filter((c) => c.oldName.toLowerCase() === chainName.toLowerCase()).map((c) => ({ scrub: s, chain: c }))
+	);
+	const live = matches.filter((m) => m.chain.phase !== "finished" && m.chain.phase !== "aborted");
+	if (live.length === 0) throw new Error(`no unfinished chain at ${chainName} in the scrub store (a finished or aborted chain is history)`);
+	if (live.length > 1) throw new Error(`${live.length} unfinished chains at ${chainName} — name them apart or waive per scrub`);
+	const { scrub, chain } = live[0]!;
+	// What root may waive: a recorded non-rate-limit 403, a mapping failure, or a
+	// snapshot environment with protection rules that is neither applied nor waived.
+	const recorded = (chain.restoreFailures[kind] ?? []).find((f) => f.item === item);
+	const rootWaivable =
+		(recorded !== undefined && (recorded.status === 403 || recorded.kind === "mapping")) ||
+		(kind === "environments" &&
+			((chain.snapshot?.kinds.environments ?? []) as Array<Record<string, unknown>>).some(
+				(e) => String(e.name ?? "") === item && Array.isArray((e.detail as { protection_rules?: unknown })?.protection_rules)
+			));
+	if (!rootWaivable)
+		throw new Error(
+			`"${item}" under ${kind} is not root-waivable (root waives a recorded 403, a mapping failure, or a protected environment; the agent's waive covers a recorded 404/422)`
+		);
+	const waivedItems = { ...chain.waivedItems };
+	waivedItems[kind] = [...(waivedItems[kind] ?? []).filter((w) => w.item !== item), { item, reason, by: "root" as const }];
+	const chains = scrub.chains.map((c) => (c === chain ? { ...chain, waivedItems } : c)); // by identity
+	d.writeStore(path, { ...reading.state, scrubs: { ...reading.state.scrubs, [scrub.scrubId]: { ...scrub, chains } } }, seen);
+	manualLine(config, `${chain.oldName}: the restore of ${kind} "${item}" was waived BY ROOT: ${reason}`);
+	d.log(`waived ${kind} "${item}" on ${chainName} (by root): ${reason}`);
+	return 0;
+}
+
 /** The archive file's path for a chain (the store's own encoding, without needing a store). */
 function archiveFilePath(config: ConfigLayer, chainName: string): string {
 	return join(dirname(scrubStatePath(config)), "archive", `${encodeURIComponent(chainName)}.json`);
@@ -340,8 +385,9 @@ export function scrubCommand(command: string, rest: string[], config: ConfigLaye
 	if (command === "show-archive") return showArchive(rest, config, d);
 	if (command === "show-snapshot") return showSnapshot(rest, config, d);
 	if (command === "retire") return retire(rest, config, d);
+	if (command === "waive") return waive(rest, config, d);
 	throw new Error(
-		`unknown scrub command "${command}" (expected "reset", "import", "resume", "resolve", "show-archive", "show-snapshot", "lock-clear" or "retire")`
+		`unknown scrub command "${command}" (expected "reset", "import", "resume", "resolve", "show-archive", "show-snapshot", "lock-clear", "retire" or "waive")`
 	);
 }
 
