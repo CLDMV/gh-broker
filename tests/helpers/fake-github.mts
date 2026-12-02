@@ -277,9 +277,11 @@ export class FakeGitHub {
 			if (url.pathname === "/mcp") return this.mcp(bodyRaw, res);
 			const out = this.route(method, url.pathname, bodyRaw);
 			if (out.status === 404) this.misses.push(`${method} ${url.pathname}`);
+			if (process.env.GH_BROKER_FAKE_TRACE === "1") console.error(`fake: ${method} ${pathname} -> ${out.status ?? 200}`);
 			res.writeHead(out.status ?? 200, { "content-type": "application/json" });
 			res.end(out.status === 204 ? "" : JSON.stringify(out.body ?? {}));
 		} catch (err) {
+			if (process.env.GH_BROKER_FAKE_TRACE === "1") console.error(`fake: ${method} ${pathname} -> 500 ${(err as Error).message}`);
 			res.writeHead(500, { "content-type": "application/json" });
 			res.end(JSON.stringify({ message: (err as Error).message }));
 		}
@@ -287,6 +289,13 @@ export class FakeGitHub {
 
 	/** The MCP endpoint: the upstream pool's Streamable-HTTP server (a minimal one). */
 	private mcp(bodyRaw: string, res: ServerResponse): void {
+		// A GET is the Streamable-HTTP transport's SSE stream: it must STAY OPEN, or the
+		// client reconnects in a hot loop that starves the daemon's other fetches.
+		if (!bodyRaw.trim()) {
+			res.writeHead(200, { "content-type": "text/event-stream", "cache-control": "no-cache" });
+			res.write(": stream open\n\n");
+			return;
+		}
 		let msg: { id?: number | string; method?: string; params?: { name?: string; arguments?: Record<string, unknown> } } = {};
 		try {
 			msg = JSON.parse(bodyRaw);

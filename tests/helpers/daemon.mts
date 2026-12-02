@@ -151,7 +151,8 @@ export function spawnDaemon(opts: SpawnOptions): DaemonHandle {
 			...opts.env,
 			GH_BROKER_SCRUB_API_BASE_URL: opts.fakeApi,
 			GH_BROKER_CATALOG_TIMEOUT_MS: "5000",
-			GH_BROKER_SCRUB_ID_TIMEOUT_MS: "5000"
+			// Generous: a busy pod must not fail the id resolution (the crash tests' settleIds).
+			GH_BROKER_SCRUB_ID_TIMEOUT_MS: "20000"
 		},
 		stdio: ["ignore", "pipe", "pipe"]
 	});
