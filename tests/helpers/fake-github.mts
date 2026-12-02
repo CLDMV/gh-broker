@@ -273,6 +273,8 @@ export class FakeGitHub {
 			if (url.pathname === "/api/graphql" || url.pathname === "/graphql") {
 				return this.graphql(bodyRaw, res);
 			}
+			// The MCP endpoint: the upstream pool's Streamable-HTTP transport POSTs here.
+			if (url.pathname === "/mcp") return this.mcp(bodyRaw, res);
 			const out = this.route(method, url.pathname, bodyRaw);
 			if (out.status === 404) this.misses.push(`${method} ${url.pathname}`);
 			res.writeHead(out.status ?? 200, { "content-type": "application/json" });
@@ -349,7 +351,7 @@ export class FakeGitHub {
 	private route(method: string, pathname: string, bodyRaw: string): { status?: number; body?: unknown } {
 		this.lastMiss = "";
 		const body = bodyRaw ? (JSON.parse(bodyRaw) as Record<string, unknown>) : {};
-		this.requests.push(`${method} ${url.pathname}`.slice(0, 120));
+		this.requests.push(`${method} ${pathname}`.slice(0, 120));
 		if (this.requests.length > 400) this.requests.splice(0, this.requests.length - 400);
 		const p = pathname.split("/").filter(Boolean);
 		const seg = (i: number): string => decodeURIComponent(p[i] ?? "");
