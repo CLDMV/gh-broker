@@ -1242,6 +1242,39 @@ it("a squatter after a provable 422 is never adopted (the attempt was cleared)",
 	expect(h.readState().scrubs!["scrub-1"]!.chains[0]!.halt).toMatchObject({ kind: "squat" });
 });
 
+it("a walk action refuses while the create is unconfirmed", async () => {
+	const h = harness(
+		scrubFixture([
+			chainFixture({
+				phase: "created",
+				newId: 42,
+				create: { attempted: iso(T0), confirmed: null }, // the quieting has not finished
+				movedOut: { "node-1": { originalNumber: 1, resolution: "in-holding", createdAt: iso(T0) } }
+			})
+		])
+	);
+	await expect(h.call(actionArgs({ action: "issue_transfer_back", originalNumber: 1 }))).rejects.toThrow(/the create is not confirmed yet/);
+	expect(h.github.transferNode).not.toHaveBeenCalled(); // nothing walks on an unconfirmed repo
+});
+
+it("the adoption halts when the live id is not the recorded new id", async () => {
+	// The quieting failed after the POST (newId 42 recorded, confirmed null); a squatter
+	// has since taken the name with a different id.
+	const h = harness(scrubFixture([deletedChain({ phase: "created", newId: 42, create: { attempted: iso(T0), confirmed: null } })]));
+	(h.github.identity as ReturnType<typeof vi.fn>).mockResolvedValue({ id: 99, fullName: "example-org/repo" });
+	(h.github.repoFacts as ReturnType<typeof vi.fn>).mockResolvedValue({
+		id: 99,
+		fullName: "example-org/repo",
+		private: true,
+		createdAt: iso(T0 + 60_000),
+		hasDiscussions: false
+	});
+	await expect(h.call(actionArgs({ action: "repo_create" }))).rejects.toThrow(/not the recorded new id 42/);
+	const chain = h.readState().scrubs!["scrub-1"]!.chains[0]!;
+	expect(chain.halt).toMatchObject({ kind: "squat" });
+	expect(chain.newId).toBe(42); // the recorded id stands, never adopted over
+});
+
 describe("settings_restore (pre-walk)", () => {
 	it("restores the snapshot's labels and milestones that the recreated repo lacks", async () => {
 		const h = harness(scrubFixture([deletedChain({ phase: "created", create: { attempted: iso(T0), confirmed: iso(T0) }, newId: 42 })]));

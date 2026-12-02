@@ -267,11 +267,18 @@ describe("the node lookup by id", () => {
 		await expect(gh.issueNodeById("I_kwDOA")).resolves.toEqual({ nodeId: "I_kwDOA", number: 4, repoDatabaseId: 2 });
 	});
 
-	it("a node that does not resolve (errors, or not an issue) is undefined — the fallback decides", async () => {
-		const errors = octokit({ "POST /graphql": { data: { errors: [{ message: "Could not resolve to a node" }] } } });
-		await expect(scrubGithub(() => errors, "example-org/holding").issueNodeById("I_gone")).resolves.toBeUndefined();
+	it("a PROVEN absence is undefined; anything else is an outcome-unknown refusal", async () => {
+		// The docs' node lookup: a nonexistent id gives a NOT_FOUND error
+		// (https://docs.github.com/en/graphql/reference/queries#node).
+		const notFound = octokit({ "POST /graphql": { errors: [{ type: "NOT_FOUND", message: "Could not resolve to a node" }] } });
+		await expect(scrubGithub(() => notFound, "example-org/holding").issueNodeById("I_gone")).resolves.toBeUndefined();
+		const nodeless = octokit({ "POST /graphql": { data: { node: null } } });
+		await expect(scrubGithub(() => nodeless, "example-org/holding").issueNodeById("I_gone")).resolves.toBeUndefined();
+		// A server error is NOT gone: the callers would record a rebuild that never happened.
+		const server = octokit({ "POST /graphql": { errors: [{ type: "INTERNAL_SERVER_ERROR", message: "boom" }] } });
+		await expect(scrubGithub(() => server, "example-org/holding").issueNodeById("I_x")).rejects.toThrow(/outcome unknown/);
 		const notIssue = octokit({ "POST /graphql": { data: { node: { id: "R_kgDO" } } } });
-		await expect(scrubGithub(() => notIssue, "example-org/holding").issueNodeById("R_kgDO")).resolves.toBeUndefined();
+		await expect(scrubGithub(() => notIssue, "example-org/holding").issueNodeById("R_kgDO")).rejects.toThrow(/outcome unknown/);
 	});
 });
 
@@ -505,15 +512,18 @@ describe("the walk's reads", () => {
 	});
 });
 
-it("dependabotEnabled reads both toggles (204 enabled, 404 not)", async () => {
-	const ok = octokit({
-		"GET /repos/{owner}/{repo}/automated-security-fixes": {},
+it("dependabotEnabled reads the body of automated-security-fixes and the 204 of vulnerability-alerts", async () => {
+	// Automated security fixes answer 200 {enabled, paused} — the docs' shape
+	// (https://docs.github.com/en/rest/repos/repos#check-if-automated-security-fixes-are-enabled-for-a-repository);
+	// the state rides in the body, not the status code. Vulnerability alerts answer 204/404.
+	const on = octokit({
+		"GET /repos/{owner}/{repo}/automated-security-fixes": { enabled: true, paused: false },
 		"GET /repos/{owner}/{repo}/vulnerability-alerts": {}
 	});
-	const gh = scrubGithub(() => ok, "example-org/holding");
+	const gh = scrubGithub(() => on, "example-org/holding");
 	await expect(gh.dependabotEnabled("example-org/repo")).resolves.toEqual({ securityUpdates: true, alerts: true });
 	const off = octokit({
-		"GET /repos/{owner}/{repo}/automated-security-fixes": Object.assign(new Error("Not Found"), { status: 404 }),
+		"GET /repos/{owner}/{repo}/automated-security-fixes": { enabled: false, paused: false },
 		"GET /repos/{owner}/{repo}/vulnerability-alerts": Object.assign(new Error("Not Found"), { status: 404 })
 	});
 	await expect(scrubGithub(() => off, "example-org/holding").dependabotEnabled("example-org/repo")).resolves.toEqual({
