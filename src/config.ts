@@ -26,9 +26,9 @@ import { isAbsolute } from "node:path";
 import type { Config, OtpConfig, SecretsConfig } from "./types.ts";
 import { agentsDir } from "./agents.ts";
 
-import { parseConfigLib, indexTools } from "./core/config.ts";
+import { parseConfigLib, parseScrubConfig, indexTools, SCRUB_DEFAULTS } from "./core/config.ts";
 
-export { parseConfigLib, indexTools };
+export { parseConfigLib, parseScrubConfig, indexTools, SCRUB_DEFAULTS };
 export type { ConfigLib } from "./core/config.ts";
 
 /** Load and validate the JSON config. Throws with a precise message on any problem. */
@@ -68,6 +68,15 @@ export function loadConfig(path: string): Config {
 		}
 	});
 
+	// The scrub seed is its own seed (design #291 §2, B1): pointing both gates at one
+	// credential would let a normal window code satisfy a scrub action, so refuse it here,
+	// where both halves are parsed.
+	if (lib.scrub && otp && lib.scrub.otpSeed === otp.seed) {
+		throw new Error(
+			"config.scrub.otpSeed: must be a separate seed from config.otp.seed (a scrub code must never satisfy a gated call, or the reverse)"
+		);
+	}
+
 	return {
 		listen: c.listen,
 		upstream: c.upstream,
@@ -78,7 +87,8 @@ export function loadConfig(path: string): Config {
 		...(lib.defaultOwner ? { defaultOwner: lib.defaultOwner } : {}),
 		...(lib.npm ? { npm: lib.npm } : {}),
 		...(lib.ghcr !== undefined ? { ghcr: lib.ghcr } : {}),
-		...(otp ? { otp } : {})
+		...(otp ? { otp } : {}),
+		...(lib.scrub ? { scrub: lib.scrub } : {})
 	};
 }
 

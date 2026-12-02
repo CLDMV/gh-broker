@@ -59,6 +59,14 @@ export interface OtpState {
 	/** Highest TOTP step that opened a window; a code at or below it can't open another. */
 	lastAcceptedStep: number;
 	users: Record<string, UserState>;
+	/**
+	 * The scrub seed's half (design #291 §2): the separate TOTP seed's own spend marker and
+	 * per-user bad-code counters. Optional (absent on files written before scrub existed —
+	 * read as all-zero), so the version stays 1. The hard lock is NOT here: it is shared
+	 * across both seeds and lives in the normal `users` record, so a hard lock from either
+	 * seed blocks the user everywhere.
+	 */
+	scrub?: { lastAcceptedStep: number; users: Record<string, UserState> };
 }
 
 /**
@@ -109,6 +117,14 @@ export interface StateReading {
 
 export function emptyState(): OtpState {
 	return { version: 1, lastAcceptedStep: 0, users: {} };
+}
+
+/**
+ * The scrub half of `state` with its defaults filled in: all-zero when the file predates
+ * the scrub gate. `lastAcceptedStep` is the scrub seed's own spend marker.
+ */
+export function scrubHalf(state: OtpState): { lastAcceptedStep: number; users: Record<string, UserState> } {
+	return state.scrub ?? { lastAcceptedStep: 0, users: {} };
 }
 
 export function emptyUser(): UserState {
@@ -164,7 +180,8 @@ function parseUser(raw: unknown): UserState | undefined {
 
 /**
  * Validate a parsed state file. Unknown extra keys are ignored; a malformed user entry, or a key
- * that isn't a valid agent user name (see isAgentUser), rejects the file.
+ * that isn't a valid agent user name (see isAgentUser), rejects the file. The optional scrub
+ * half (design #291 §2) must be well-formed too when present; an absent one reads as all-zero.
  */
 export function parseState(raw: unknown): OtpState | undefined {
 	if (!isObject(raw) || raw.version !== 1 || !isCount(raw.lastAcceptedStep) || !isObject(raw.users)) return undefined;
@@ -174,7 +191,18 @@ export function parseState(raw: unknown): OtpState | undefined {
 		if (!u || !isAgentUser(name)) return undefined;
 		users[name] = u;
 	}
-	return { version: 1, lastAcceptedStep: raw.lastAcceptedStep, users };
+	let scrub: OtpState["scrub"];
+	if (raw.scrub !== undefined) {
+		if (!isObject(raw.scrub) || !isCount(raw.scrub.lastAcceptedStep) || !isObject(raw.scrub.users)) return undefined;
+		const scrubUsers: Record<string, UserState> = {};
+		for (const [name, entry] of Object.entries(raw.scrub.users)) {
+			const u = parseUser(entry);
+			if (!u || !isAgentUser(name)) return undefined;
+			scrubUsers[name] = u;
+		}
+		scrub = { lastAcceptedStep: raw.scrub.lastAcceptedStep, users: scrubUsers };
+	}
+	return { version: 1, lastAcceptedStep: raw.lastAcceptedStep, users, ...(scrub ? { scrub } : {}) };
 }
 
 /** Whether `v` is a well-formed per-user entry: the same acceptance as {@link parseState}. */
@@ -187,15 +215,21 @@ export function validState(v: unknown): v is OtpState {
 	return parseState(v) !== undefined;
 }
 
-/** The state with one user's entry cleared (no entry means all-zero). `lastAcceptedStep` is kept so a spent code can't be replayed. */
+/** The state with one user's entry cleared (no entry means all-zero), under both seeds. `lastAcceptedStep` is kept so a spent code can't be replayed. */
 export function withoutUser(state: OtpState, user: string): OtpState {
 	const { [user]: _gone, ...users } = state.users;
-	return { ...state, users };
+	const scrub = scrubHalf(state);
+	const { [user]: _goneScrub, ...scrubUsers } = scrub.users;
+	return {
+		...state,
+		users,
+		...(state.scrub || Object.keys(scrubUsers).length > 0 ? { scrub: { lastAcceptedStep: scrub.lastAcceptedStep, users: scrubUsers } } : {})
+	};
 }
 
-/** The state with every user cleared. */
+/** The state with every user cleared, under both seeds. */
 export function withoutUsers(state: OtpState): OtpState {
-	return { ...state, users: {} };
+	return { ...state, users: {}, ...(state.scrub ? { scrub: { lastAcceptedStep: state.scrub.lastAcceptedStep, users: {} } } : {}) };
 }
 
 /**

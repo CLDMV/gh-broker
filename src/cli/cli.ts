@@ -51,10 +51,12 @@ Commands:
   otp list [--json]          who is locked out now, and the command that clears each
   otp unlock <user>|--all    clear an agent's lockout and hard lock (--all: everyone)
   otp rotate                 make a new OTP seed, store it, show it once, restart the service
+  otp setup --scrub          make the scrub seed (its own "gh-broker SCRUB" authenticator
+                             entry), store it, show it once, restart the service
   connect <socket>           stdio bridge to an agent socket (runs as the agent user; the MCP entry uses it)`;
 
 const COMMANDS: Record<string, string[]> = {
-	otp: ["unlock", "status", "list", "rotate"],
+	otp: ["unlock", "status", "list", "rotate", "setup"],
 	agent: ["add", "remove", "list", "sync", "reconnect"],
 	upgrade: [],
 	connect: []

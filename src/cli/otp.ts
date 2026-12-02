@@ -87,6 +87,18 @@ export function otpauthUri(seed: string, host: string): string {
 	return libOtpauthUri(seed, host, "gh-broker");
 }
 
+/**
+ * The scrub seed's authenticator entry label (design #291 §2): its own entry, named so it
+ * can't be mistaken for the normal gh-broker one — a code from the wrong entry satisfies
+ * nothing.
+ */
+export const SCRUB_ENTRY = "gh-broker SCRUB";
+
+/** The scrub seed's otpauth URI, labelled {@link SCRUB_ENTRY}. */
+export function scrubOtpauthUri(seed: string): string {
+	return libOtpauthUri(seed, SCRUB_ENTRY, "gh-broker");
+}
+
 /** The URI as a terminal QR code. `toString` defaults to the qrcode library's (through lib-otp), injectable for tests. */
 export async function renderQr(
 	uri: string,
@@ -103,27 +115,35 @@ export async function renderQr(
 /**
  * The one-time reveal: QR, the base32 key as text, and the URI. This is the only place the seed
  * is printed; callers hand it a `log` that writes to the operator's terminal and nowhere else.
+ * `entry` names the authenticator entry the seed belongs to: the scrub seed's entry is
+ * "gh-broker SCRUB" (design #291 §2), so it can't be mistaken for the normal one.
  */
 export async function showSeed({
 	seed,
 	host,
 	log,
-	qr = renderQr
+	qr = renderQr,
+	entry
 }: {
 	seed: string;
 	host: string;
 	log: (line: string) => void;
 	qr?: (uri: string) => Promise<string>;
+	entry?: string;
 }): Promise<void> {
-	const uri = otpauthUri(seed, host);
+	const uri = entry === undefined ? otpauthUri(seed, host) : scrubOtpauthUri(seed);
 	log("");
-	log("  OTP seed (shown once). Scan the QR code with an authenticator app, or enter the key by hand:");
+	log(`  ${entry ? `${entry} seed` : "OTP seed"} (shown once). Scan the QR code with an authenticator app, or enter the key by hand:`);
 	log("");
 	for (const line of (await qr(uri)).split("\n")) log(`  ${line}`);
 	log(`  key: ${seed}`);
 	log(`  uri: ${uri}`);
 	log("");
-	log("  Store it in the authenticator now; it is not shown again (`sudo gh-broker otp rotate` makes a new one).");
+	log(
+		entry
+			? `  Store it in the authenticator now as an entry named "${entry}"; it is not shown again (\`sudo gh-broker otp setup --scrub\` makes a new one).`
+			: "  Store it in the authenticator now; it is not shown again (`sudo gh-broker otp rotate` makes a new one)."
+	);
 }
 
 /** The cred name the config's `otp.seed` ref points at, or undefined when OTP isn't configured. */
