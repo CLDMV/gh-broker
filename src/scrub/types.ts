@@ -194,6 +194,25 @@ export interface ChainRecord {
 	placeholders: string[];
 	/** The restore kinds applied, with the items applied under each. */
 	restoreKinds: Record<string, string[]>;
+	/** Restore items the caller waived, per kind (design §4c, restore_waive): only for an
+	 * item whose restore the broker itself saw fail with a recorded 404 or 422. */
+	waivedItems: Record<string, Array<{ item: string; reason: string }>>;
+	/** The restore failures the broker itself recorded, per kind (design §4c, B2): the
+	 * only thing that authorizes a waive. */
+	restoreFailures: Record<string, Array<{ item: string; status: number }>>;
+	/** The org secret-access re-grant (design §4c, secret_access): when it ran and what
+	 * was done (a gone secret or variable is recorded done and listed in manual.md). */
+	secretAccess: { at: string; done: Array<{ kind: string; name: string; gone: boolean }> } | null;
+	/** The onboarding run (design §4c, dispatch, M5): the org-onboarding dispatch with
+	 * dry_run=false, bound ONLY by the run id the dispatch response returned. An unbound
+	 * dispatch can never satisfy finish. `repo` is the org repo the run lives on. */
+	onboarding: { workflow: string; repo: string; runId: number | null; bound: boolean; dispatchedAt: string } | null;
+	/** Every dispatch this chain started, bound or not (the audit trail). */
+	dispatches: Array<{ entry: string; workflow: string; repo: string; ref: string; runId: number | null; bound: boolean; at: string }>;
+	/** When settings_diff ran (design §4c: restored onward). */
+	settingsDiffAt: string | null;
+	/** When the chain finished (design §4c, finish). */
+	finishedAt: string | null;
 	/** The single-use steps accepted for this chain. */
 	stepsAccepted: number[];
 	/** The foreign issues the walk found at numbers it expected to fill, recorded by
@@ -446,8 +465,112 @@ function parseChain(v: unknown): ChainRecord | undefined {
 				)
 			: [],
 		restoreKinds: v.restoreKinds as ChainRecord["restoreKinds"],
+		waivedItems: parseWaivedItems(v.waivedItems),
+		restoreFailures: parseRestoreFailures(v.restoreFailures),
+		secretAccess: parseSecretAccess(v.secretAccess),
+		onboarding: parseOnboarding(v.onboarding),
+		dispatches: Array.isArray(v.dispatches)
+			? (v.dispatches as unknown[]).flatMap((d) =>
+					isObject(d) &&
+					typeof (d as { entry?: unknown }).entry === "string" &&
+					typeof (d as { workflow?: unknown }).workflow === "string" &&
+					typeof (d as { repo?: unknown }).repo === "string" &&
+					typeof (d as { ref?: unknown }).ref === "string" &&
+					((d as { runId?: unknown }).runId === null || typeof (d as { runId?: unknown }).runId === "number") &&
+					typeof (d as { bound?: unknown }).bound === "boolean" &&
+					typeof (d as { at?: unknown }).at === "string"
+						? [
+								{
+									entry: (d as { entry: string }).entry,
+									workflow: (d as { workflow: string }).workflow,
+									repo: (d as { repo: string }).repo,
+									ref: (d as { ref: string }).ref,
+									runId: (d as { runId: number | null }).runId,
+									bound: (d as { bound: boolean }).bound,
+									at: (d as { at: string }).at
+								}
+							]
+						: []
+				)
+			: [],
+		settingsDiffAt: typeof v.settingsDiffAt === "string" ? v.settingsDiffAt : null,
+		finishedAt: typeof v.finishedAt === "string" ? v.finishedAt : null,
 		stepsAccepted: [...v.stepsAccepted]
 	};
+}
+
+/** The waived restore items, per kind. A malformed entry rejects the file (fail closed). */
+function parseWaivedItems(v: unknown): ChainRecord["waivedItems"] {
+	if (v === undefined) return {};
+	if (!isObject(v)) return undefined as never;
+	const out: ChainRecord["waivedItems"] = {};
+	for (const [kind, items] of Object.entries(v)) {
+		if (!Array.isArray(items)) return undefined as never;
+		const parsed: Array<{ item: string; reason: string }> = [];
+		for (const item of items) {
+			if (
+				!isObject(item) ||
+				typeof (item as { item?: unknown }).item !== "string" ||
+				typeof (item as { reason?: unknown }).reason !== "string"
+			)
+				return undefined as never;
+			parsed.push({ item: (item as { item: string }).item, reason: (item as { reason: string }).reason });
+		}
+		out[kind] = parsed;
+	}
+	return out;
+}
+
+/** The broker-recorded restore failures, per kind. A malformed entry rejects the file. */
+function parseRestoreFailures(v: unknown): ChainRecord["restoreFailures"] {
+	if (v === undefined) return {};
+	if (!isObject(v)) return undefined as never;
+	const out: ChainRecord["restoreFailures"] = {};
+	for (const [kind, items] of Object.entries(v)) {
+		if (!Array.isArray(items)) return undefined as never;
+		const parsed: Array<{ item: string; status: number }> = [];
+		for (const item of items) {
+			if (
+				!isObject(item) ||
+				typeof (item as { item?: unknown }).item !== "string" ||
+				typeof (item as { status?: unknown }).status !== "number"
+			)
+				return undefined as never;
+			parsed.push({ item: (item as { item: string }).item, status: (item as { status: number }).status });
+		}
+		out[kind] = parsed;
+	}
+	return out;
+}
+
+/** The org secret-access record. A malformed entry rejects the file. */
+function parseSecretAccess(v: unknown): ChainRecord["secretAccess"] {
+	if (v === undefined || v === null) return null;
+	if (!isObject(v) || typeof (v as { at?: unknown }).at !== "string") return undefined as never;
+	if (!Array.isArray((v as { done?: unknown }).done)) return undefined as never;
+	const done: Array<{ kind: string; name: string; gone: boolean }> = [];
+	for (const d of (v as { done: unknown[] }).done) {
+		if (!isObject(d) || typeof (d as { kind?: unknown }).kind !== "string" || typeof (d as { name?: unknown }).name !== "string")
+			return undefined as never;
+		done.push({ kind: (d as { kind: string }).kind, name: (d as { name: string }).name, gone: (d as { gone?: unknown }).gone === true });
+	}
+	return { at: (v as { at: string }).at, done };
+}
+
+/** The onboarding run's record. A malformed entry rejects the file. */
+function parseOnboarding(v: unknown): ChainRecord["onboarding"] {
+	if (v === undefined || v === null) return null;
+	if (!isObject(v)) return undefined as never;
+	const o = v as { workflow?: unknown; repo?: unknown; runId?: unknown; bound?: unknown; dispatchedAt?: unknown };
+	if (
+		typeof o.workflow !== "string" ||
+		typeof o.repo !== "string" ||
+		(o.runId !== null && typeof o.runId !== "number") ||
+		typeof o.bound !== "boolean" ||
+		typeof o.dispatchedAt !== "string"
+	)
+		return undefined as never;
+	return { workflow: o.workflow, repo: o.repo, runId: o.runId, bound: o.bound, dispatchedAt: o.dispatchedAt };
 }
 
 /** The moved-out map: every entry must be a number, a known resolution, and (when set)

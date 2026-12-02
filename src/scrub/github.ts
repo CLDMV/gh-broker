@@ -220,6 +220,66 @@ export interface ScrubGithub {
 	/** Add the sub-issue relation: the parent's number and the child's numeric id
 	 * (POST /repos/{owner}/{repo}/issues/{n}/sub_issues). */
 	addSubIssue(fullName: string, parentNumber: number, childId: number): Promise<void>;
+
+	// --- Slice 5: the restore kinds, secret access, dispatch, diff (design #291 §4c) ---
+
+	/** Set the repo's default branch (PATCH /repos/{owner}/{repo} { default_branch }) —
+	 * `settings_restore default_branch`, after the agent's push. */
+	setDefaultBranch(fullName: string, branch: string): Promise<void>;
+	/** PATCH the repo's meta (description, homepage). */
+	setRepoMeta(fullName: string, patch: { description?: string | null; homepage?: string | null }): Promise<void>;
+	/** PATCH the repo's features (has_issues, has_wiki, has_projects, has_discussions). */
+	setRepoFeatures(
+		fullName: string,
+		patch: { has_issues?: boolean; has_wiki?: boolean; has_projects?: boolean; has_discussions?: boolean }
+	): Promise<void>;
+	/** PATCH the merge settings and security-and-analysis (design §4c, the `merge` kind). */
+	setMergeSettings(fullName: string, patch: Record<string, unknown>): Promise<void>;
+	/** PUT the repo's custom properties (PATCH /repos/{owner}/{repo}/properties/values). */
+	setCustomProperties(fullName: string, properties: Array<{ property_name: string; value?: unknown }>): Promise<void>;
+	/** Create one repo Actions variable (POST /repos/{owner}/{repo}/actions/variables). */
+	createVariable(fullName: string, v: { name: string; value: string }): Promise<void>;
+	/** Create one environment with its captured configuration (POST /repos/{owner}/{repo}/
+	 * environments/{name}); secrets are never restored (design §4c). */
+	createEnvironment(fullName: string, name: string, config: Record<string, unknown>): Promise<void>;
+	/** Create one webhook INACTIVE (POST /repos/{owner}/{repo}/hooks, active: false). */
+	createWebhook(fullName: string, hook: Record<string, unknown>): Promise<void>;
+	/** Invite a direct collaborator with their captured role (PUT /repos/{owner}/{repo}/
+	 * collaborators/{username} { permission }). */
+	addCollaborator(fullName: string, username: string, permission: string): Promise<void>;
+	/** Grant a team access with its captured role (PUT /repos/{owner}/{repo}/teams/{slug}). */
+	addTeam(fullName: string, slug: string, permission: string): Promise<void>;
+	/** PATCH the repo's Actions permissions (settings_restore actions). */
+	setActionsPermissions(fullName: string, patch: Record<string, unknown>): Promise<void>;
+	/** The ORG's Actions permissions (the org-policy fallback reads what is allowed). */
+	orgActionsPermissions(org: string): Promise<Record<string, unknown>>;
+	/** The repo ids an org secret's or variable's selected-repos list holds
+	 * (GET /orgs/{org}/{kind}/{name}/repositories). kind: "actions/secrets" |
+	 * "dependabot/secrets" | "actions/variables". */
+	orgSecretRepoIds(org: string, kind: string, name: string): Promise<number[]>;
+	/** Replace an org secret's or variable's selected-repos list (PUT …/repositories). */
+	setOrgSecretRepoIds(org: string, kind: string, name: string, ids: number[]): Promise<void>;
+	/** Dispatch one workflow (POST /repos/{owner}/{repo}/actions/workflows/{workflow}/
+	 * dispatches). The run is bound ONLY by a run id the response returns: the docs' shape
+	 * is a bare 204 with no id, so absent means unbound. */
+	dispatchWorkflow(
+		owner: string,
+		repo: string,
+		workflow: string,
+		ref: string,
+		inputs: Record<string, string>
+	): Promise<{ runId: number | null }>;
+	/** One workflow run's state (GET /repos/{owner}/{repo}/actions/runs/{run_id}). */
+	runState(owner: string, repo: string, runId: number): Promise<{ status: string | null; conclusion: string | null }>;
+	/** The repo a node id resolves to, for the guard's node-id writes — null when the
+	 * lookup cannot settle (the guard refuses). */
+	repoNameOfNode(nodeId: string): Promise<string | null>;
+	/** The repo's rulesets (GET /repos/{owner}/{repo}/rulesets) — settings_diff records
+	 * what is present. */
+	listRulesets(fullName: string): Promise<Array<Record<string, unknown>>>;
+	/** The branch's protection (GET /repos/{owner}/{repo}/branches/{branch}/protection) —
+	 * null when unprotected. */
+	branchProtection(fullName: string, branch: string): Promise<Record<string, unknown> | null>;
 }
 
 /** The daemon's implementation: every call gets a fresh Octokit over the scrub credential,
@@ -610,6 +670,199 @@ export function scrubGithub(octokit: () => Octokit, holdingRepo: string, opts: {
 					...signal()
 				})
 				.then(() => undefined);
+		},
+
+		// --- Slice 5: the restore kinds, secret access, dispatch, diff (design #291 §4c) ---
+
+		setDefaultBranch: (fullName, branch) => {
+			const { owner, repo } = split(fullName);
+			return octokit()
+				.request("PATCH /repos/{owner}/{repo}", { owner, repo, default_branch: branch, ...(signal() ?? {}) })
+				.then(() => undefined);
+		},
+		setRepoMeta: (fullName, patch) => {
+			const { owner, repo } = split(fullName);
+			const body = Object.fromEntries(Object.entries(patch).filter(([, v]) => v !== null));
+			return octokit()
+				.request("PATCH /repos/{owner}/{repo}", { owner, repo, ...body, ...(signal() ?? {}) })
+				.then(() => undefined);
+		},
+		setRepoFeatures: (fullName, patch) => {
+			const { owner, repo } = split(fullName);
+			return octokit()
+				.request("PATCH /repos/{owner}/{repo}", { owner, repo, ...patch, ...(signal() ?? {}) })
+				.then(() => undefined);
+		},
+		setMergeSettings: (fullName, patch) => {
+			const { owner, repo } = split(fullName);
+			return octokit()
+				.request("PATCH /repos/{owner}/{repo}", { owner, repo, ...patch, ...(signal() ?? {}) })
+				.then(() => undefined);
+		},
+		setCustomProperties: (fullName, properties) => {
+			const { owner, repo } = split(fullName);
+			return octokit()
+				.request("PATCH /repos/{owner}/{repo}/properties/values", {
+					owner,
+					repo,
+					properties: properties as Array<{ property_name: string; value: string | string[] | null }>,
+					...(signal() ?? {})
+				})
+				.then(() => undefined);
+		},
+		createVariable: (fullName, v) => {
+			const { owner, repo } = split(fullName);
+			return octokit()
+				.request("POST /repos/{owner}/{repo}/actions/variables", { owner, repo, name: v.name, value: v.value, ...(signal() ?? {}) })
+				.then(() => undefined);
+		},
+		createEnvironment: (fullName, name, config) => {
+			const { owner, repo } = split(fullName);
+			return octokit()
+				.request("POST /repos/{owner}/{repo}/environments/{environment_name}", {
+					owner,
+					repo,
+					environment_name: name,
+					...config,
+					...(signal() ?? {})
+				})
+				.then(() => undefined);
+		},
+		createWebhook: (fullName, hook) => {
+			const { owner, repo } = split(fullName);
+			return octokit()
+				.request("POST /repos/{owner}/{repo}/hooks", {
+					owner,
+					repo,
+					name: "web",
+					config: hook.config as { url?: string; content_type?: string; insecure_ssl?: string | number },
+					events: hook.events as string[],
+					content_type: hook.content_type ?? "form",
+					insecure_ssl: hook.insecure_ssl ?? "0",
+					active: false, // recreated inactive (design #291 §4c): the agent turns it on
+					...(signal() ?? {})
+				})
+				.then(() => undefined);
+		},
+		addCollaborator: (fullName, username, permission) => {
+			const { owner, repo } = split(fullName);
+			return octokit()
+				.request("PUT /repos/{owner}/{repo}/collaborators/{username}", {
+					owner,
+					repo,
+					username,
+					permission,
+					...(signal() ?? {})
+				})
+				.then(() => undefined);
+		},
+		addTeam: (fullName, slug, permission) => {
+			const { owner, repo } = split(fullName);
+			return octokit()
+				.request("PUT /repos/{owner}/{repo}/teams/{slug}", { owner, repo, slug, permission, ...(signal() ?? {}) })
+				.then(() => undefined);
+		},
+		setActionsPermissions: (fullName, patch) => {
+			const { owner, repo } = split(fullName);
+			return octokit()
+				.request("PATCH /repos/{owner}/{repo}/actions/permissions", { owner, repo, ...patch, ...(signal() ?? {}) })
+				.then(() => undefined);
+		},
+		orgActionsPermissions: (org) =>
+			octokit()
+				.request("GET /orgs/{org}/actions/permissions", { org, ...(signal() ?? {}) })
+				.then((res) => res.data as Record<string, unknown>),
+		orgSecretRepoIds: (org, kind, name) =>
+			octokit()
+				.request(`GET /orgs/{org}/${kind}/{secret_name}/repositories`, { org, secret_name: name, ...(signal() ?? {}) })
+				.then((res) => {
+					const data = res.data as { repositories?: Array<{ id?: unknown }> };
+					return (data.repositories ?? []).map((r) => r.id as number).filter((id) => typeof id === "number");
+				}),
+		setOrgSecretRepoIds: (org, kind, name, ids) =>
+			octokit()
+				.request(`PUT /orgs/{org}/${kind}/{secret_name}/repositories`, {
+					org,
+					secret_name: name,
+					selected_repository_ids: ids,
+					...(signal() ?? {})
+				})
+				.then(() => undefined),
+		dispatchWorkflow: (owner, repo, workflow, ref, inputs) =>
+			octokit()
+				.request("POST /repos/{owner}/{repo}/actions/workflows/{workflow_id}/dispatches", {
+					owner,
+					repo,
+					workflow_id: workflow,
+					ref,
+					inputs,
+					...(signal() ?? {})
+				})
+				.then((res) => {
+					// The docs' dispatch response is a bare 204 with no body — the run is bound
+					// ONLY by a run id the response returns (design #291 §4c). GitHub's shape
+					// (https://docs.github.com/en/rest/actions/workflows#create-a-workflow-dispatch-event)
+					// carries none, so absent means unbound; a body with an id (or a Location
+					// header naming the run) binds it.
+					const headers = (res as { headers?: Record<string, unknown> }).headers ?? {};
+					const location = typeof headers.location === "string" ? headers.location : "";
+					const fromLocation = /\/actions\/runs\/(\d+)/.exec(location)?.[1];
+					const data = res.data as { id?: unknown } | undefined;
+					const runId = typeof data?.id === "number" ? data.id : fromLocation ? Number(fromLocation) : null;
+					return { runId: runId !== null && Number.isInteger(runId) ? runId : null };
+				}),
+		runState: (owner, repo, runId) =>
+			octokit()
+				.request("GET /repos/{owner}/{repo}/actions/runs/{run_id}", { owner, repo, run_id: runId, ...(signal() ?? {}) })
+				.then((res) => {
+					const data = res.data as { status?: unknown; conclusion?: unknown };
+					return {
+						status: typeof data.status === "string" ? data.status : null,
+						conclusion: typeof data.conclusion === "string" ? data.conclusion : null
+					};
+				}),
+		repoNameOfNode: (nodeId) =>
+			octokit()
+				.request("POST /graphql", {
+					query: `query($id:ID!){node(id:$id){__typename ... on Repository{owner{login} name} ... on Issue{repository{owner{login} name}} ... on PullRequest{repository{owner{login} name}} ... on IssueComment{repository{owner{login} name}} ... on PullRequestReviewThread{repository{owner{login} name}}}}`,
+					variables: { id: nodeId },
+					...(signal() ?? {})
+				})
+				.then((res) => {
+					const data = res.data as {
+						data?: {
+							node?: {
+								__typename?: unknown;
+								owner?: { login?: unknown };
+								name?: unknown;
+								repository?: { owner?: { login?: unknown }; name?: unknown };
+							};
+						};
+						errors?: unknown;
+					};
+					if (data?.errors !== undefined) return null; // the guard refuses an unsettled lookup
+					const node = data?.data?.node;
+					const repository = node && "repository" in node ? node.repository : node;
+					const login = repository?.owner?.login;
+					if (typeof login !== "string" || typeof repository?.name !== "string") return null;
+					return `${login}/${repository.name}`.toLowerCase();
+				}),
+		listRulesets: (fullName) => {
+			const { owner, repo } = split(fullName);
+			return collectList(octokit(), "GET /repos/{owner}/{repo}/rulesets", { owner, repo }, signal()).then(
+				(items) => items as Array<Record<string, unknown>>
+			);
+		},
+		branchProtection: (fullName, branch) => {
+			const { owner, repo } = split(fullName);
+			return octokit()
+				.request("GET /repos/{owner}/{repo}/branches/{branch}/protection", { owner, repo, branch, ...(signal() ?? {}) })
+				.then((res) => res.data as Record<string, unknown>)
+				.catch((err) => {
+					const status = (err as { status?: number }).status;
+					if (status === 404 || status === 403) return null; // unprotected (or the token can't see it)
+					throw err;
+				});
 		}
 	};
 }
