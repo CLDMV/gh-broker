@@ -187,6 +187,10 @@ describe("the two-agent e2e over real sockets (design #291 §9)", () => {
 			await b.close();
 			await a.close();
 		} finally {
+			// On a hang (the timeout), the daemon's captured lines and the fake's misses are
+			// the only view into where it stuck — dump them before tearing down.
+			console.error(`daemon lines (${daemon.lines.length}):\n${daemon.lines.slice(-25).join("\n")}`);
+			console.error(`fake misses: ${fake.misses.slice(-10).join("; ") || "none"}`);
 			await daemon.kill();
 			await fake.close();
 		}
