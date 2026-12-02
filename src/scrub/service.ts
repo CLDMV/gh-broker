@@ -3347,9 +3347,11 @@ export class ScrubService implements ScrubVerbs {
 		// only follows a 404 or 422. Refundable transport failures (a rate limit) still
 		// abort through the caller's catch.
 		const recordFailure = (item: string, err: unknown): void => {
-			// A refundable transport failure (a rate limit, a 429) still aborts the kind —
-			// the caller's catch refunds it; anything else is recorded per item.
-			if (this.isRefundable(err)) throw err;
+			// Only a RATE-LIMIT transport failure aborts the kind (the caller's catch refunds
+			// it); a 404 or 422 is recorded (waivable, per the finding), and a 5xx or a
+			// plain 403 is recorded (retriable) — no item failure wedges the restore.
+			const status = (err as { status?: number }).status;
+			if ((status === 429 || status === 403) && this.isRefundable(err)) throw err;
 			recordItemFailure(failed, item, err);
 		};
 		// The webhook item's host only — a full URL never leaves this function.
@@ -4423,8 +4425,9 @@ export class ScrubService implements ScrubVerbs {
 				applied.push(name);
 			} catch (err) {
 				// A create error is a RECORDED failure (finding: deadlocks), never a wedge —
-				// but a refundable transport failure still aborts for the caller's refund.
-				if (this.isRefundable(err)) throw err;
+				// but a rate-limit transport failure still aborts for the caller's refund.
+				const status = (err as { status?: number }).status;
+				if ((status === 429 || status === 403) && this.isRefundable(err)) throw err;
 				recordItemFailure(failed, name, err);
 			}
 		}
@@ -4455,7 +4458,8 @@ export class ScrubService implements ScrubVerbs {
 				});
 				applied.push(title);
 			} catch (err) {
-				if (this.isRefundable(err)) throw err;
+				const status = (err as { status?: number }).status;
+				if ((status === 429 || status === 403) && this.isRefundable(err)) throw err;
 				recordItemFailure(failed, title, err);
 			}
 		}
