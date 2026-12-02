@@ -34,12 +34,16 @@ export class Pacer {
 
 	constructor(
 		hourlyWriteCap: number,
+		pacingSeconds: number,
 		now: () => number = Date.now,
 		sleep: (ms: number) => Promise<void> = (ms) => new Promise((r) => setTimeout(r, ms))
 	) {
-		// A cap of zero would never let a write through; the config validates it as a
-		// positive integer, and this guard keeps a mis-set one from wedging every write.
-		this.intervalMs = hourlyWriteCap > 0 ? Math.ceil(3_600_000 / hourlyWriteCap) : 0;
+		// The interval honours BOTH knobs: the cap's own interval (3600 s / cap) and the
+		// config's minimum spacing between writes — the larger wins. A cap of zero would
+		// never let a write through; the config validates both as positive integers, and
+		// these guards keep a mis-set one from wedging every write.
+		const capInterval = hourlyWriteCap > 0 ? Math.ceil(3_600_000 / hourlyWriteCap) : 0;
+		this.intervalMs = Math.max(capInterval, Math.ceil((pacingSeconds > 0 ? pacingSeconds : 0) * 1000));
 		this.now = now;
 		this.sleep = sleep;
 	}

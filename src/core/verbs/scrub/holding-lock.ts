@@ -43,12 +43,14 @@ export const HOLDING_ISSUE_PAGE = 100;
 export const HOLDING_ISSUE_PAGES = 10;
 
 /**
- * The non-PR issue count on a repo (design #291 §4a/§5: the lock needs zero, PRs are not
- * issues). The REST issue list carries PRs too, so they are filtered client-side — and a
- * page can be ALL PRs, which one page would misread as "zero issues". The read therefore
- * paginates until a short page; past {@link HOLDING_ISSUE_PAGES} full pages it reports the
- * count so far, a LOWER bound — never below 1 while any issue exists, which is all the
- * zero-check needs, and the refusal says "at least".
+ * The non-PR issue count on a repo, over EVERY issue (open and closed — a holding lock
+ * released over closed issues would leave them to be destroyed with the repo; design
+ * #291 §4a/§5: the lock needs zero, PRs are not issues). The REST issue list carries PRs
+ * too, so they are filtered client-side — and a page can be ALL PRs, which one page
+ * would misread as "zero issues". The read therefore paginates until a short page; past
+ * {@link HOLDING_ISSUE_PAGES} full pages it reports the count so far, a LOWER bound —
+ * never below 1 while any issue exists, which is all the zero-check needs, and the
+ * refusal says "at least".
  */
 export async function holdingIssueCount(
 	octokit: Octokit,
@@ -61,7 +63,7 @@ export async function holdingIssueCount(
 		const res = await octokit.request("GET /repos/{owner}/{repo}/issues", {
 			owner,
 			repo,
-			state: "open",
+			state: "all",
 			per_page: HOLDING_ISSUE_PAGE,
 			page,
 			...(opts.signal ? { signal: opts.signal } : {})

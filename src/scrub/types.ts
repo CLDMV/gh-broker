@@ -127,7 +127,9 @@ export interface ChainRecord {
 	delete: { attempted: string | null; confirmed: string | null; retries?: number };
 	create: { attempted: string | null; confirmed: string | null };
 	/** node id → where the original issue sits and its original number. */
-	movedOut: Record<string, { originalNumber: number; resolution: MovedOutResolution }>;
+	/** Keyed by node id; `pending:<number>` while a transfer is in flight (the adoption
+	 * resolves it), carrying the original issue's creation time as the adoption key. */
+	movedOut: Record<string, { originalNumber: number; resolution: MovedOutResolution; createdAt?: string }>;
 	/** original number → the rebuilt issue's node id. */
 	rebuilt: Record<string, string>;
 	/** Placeholder node ids this chain created. */

@@ -140,13 +140,15 @@ function harness(seedState: ScrubState | undefined = scrubFixture([chainFixture(
 	const gate = { authorizeOnce: vi.fn(() => ({ otp: "single-use" as const })), lastScrubStep: vi.fn(() => 4242) };
 	const github: ScrubGithub = {
 		identity: vi.fn(async (fullName: string) => (fullName === "example-org/repo" ? { id: 11, fullName: "example-org/repo" } : undefined)),
+		identityById: vi.fn(async (id: number) => (id === 11 ? { id: 11, fullName: "example-org/repo" } : undefined)),
+		findTransferredIssue: vi.fn(async () => undefined),
 		maxIssueNumber: vi.fn(async () => 7),
 		destructionSet: vi.fn(async () => READ_SET()),
 		readSnapshot: vi.fn(async () => ({ ...SNAPSHOT, kinds: { ...SNAPSHOT.kinds, labels: [{ name: "retake", color: "00ff00" }] } })),
-		openIssues: vi.fn(async () => ({ count: 2, lowest: 4 })),
-		issueNode: vi.fn(async () => ({ nodeId: "node-4", repoId: 11 })),
+		allIssues: vi.fn(async () => ({ count: 2, lowest: 4 })),
+		issueNode: vi.fn(async () => ({ nodeId: "node-4", repoId: 11, createdAt: "2026-11-01T10:00:00Z" })),
 		transferIssueToHolding: vi.fn(async () => ({ nodeId: "node-4-in-holding", number: 1 })),
-		transferNode: vi.fn(async () => ({ number: 9 })),
+		transferNode: vi.fn(async () => ({ number: 9, fullName: "example-org/repo" })),
 		repoNodeId: vi.fn(async () => "holding-node"),
 		holdingLabels: vi.fn(async () => []),
 		holdingMilestones: vi.fn(async () => []),
@@ -237,6 +239,59 @@ describe("settings_snapshot", () => {
 		await expect(h2.call(actionArgs({ action: "settings_snapshot" }))).rejects.toThrow(/snapshotted or moved-out phase/);
 	});
 
+	it("a snapshot budget at zero refuses before anything runs (it spends through spendBudget)", async () => {
+		const h = harness(
+			scrubFixture([
+				chainFixture({
+					sessions: [
+						{
+							openedAt: iso(T0),
+							expiresAt: iso(T0 + 4_965_000),
+							declared: { snapshot: 1 },
+							remaining: { snapshot: 0 },
+							globalShare: 500
+						}
+					]
+				})
+			])
+		);
+		await expect(h.call(actionArgs({ action: "settings_snapshot" }))).rejects.toThrow(/snapshot budget is at zero/);
+		expect(h.github.readSnapshot).not.toHaveBeenCalled();
+	});
+
+	it("the retake never widens access: a raised permission keeps the lower one, a changed webhook keeps the open-time record", async () => {
+		const h = harness(
+			scrubFixture([
+				chainFixture({
+					snapshot: {
+						...SNAPSHOT,
+						kinds: {
+							...SNAPSHOT.kinds,
+							collaborators: [{ login: "alice", role_name: "read" }],
+							teams: [{ slug: "core", role_name: "pull" }],
+							webhooks: [{ url: "https://example.com/hook", events: ["push"], active: true }]
+						}
+					}
+				})
+			])
+		);
+		(h.github.readSnapshot as ReturnType<typeof vi.fn>).mockResolvedValue({
+			...SNAPSHOT,
+			kinds: {
+				...SNAPSHOT.kinds,
+				collaborators: [{ login: "alice", role_name: "admin" }], // raised
+				teams: [{ slug: "core", role_name: "push" }], // raised
+				webhooks: [{ url: "https://example.com/hook", events: ["push", "deployment"], active: true }] // changed
+			}
+		});
+		const out = (await h.call(actionArgs({ action: "settings_snapshot" }))) as { accessGranting?: Record<string, number> };
+		expect(out.accessGranting).toEqual({ collaborators: 1, teams: 1, webhooks: 1 });
+		const chain = h.readState().scrubs!["scrub-1"]!.chains[0]!;
+		expect(chain.snapshot!.kinds.collaborators).toEqual([{ login: "alice", role_name: "read" }]); // the lower permission
+		expect(chain.snapshot!.kinds.teams).toEqual([{ slug: "core", role_name: "pull" }]);
+		expect(chain.snapshot!.kinds.webhooks).toEqual([{ url: "https://example.com/hook", events: ["push"], active: true }]);
+	});
+
 	it("the retake keeps the open-time lock/pin entries for issues it can no longer see", async () => {
 		const h = harness(
 			scrubFixture([
@@ -316,14 +371,14 @@ describe("issue_transfer_out", () => {
 		expect(out).toMatchObject({ transferred: 4, numberInHolding: 1, phase: "snapshotted" });
 		expect(h.github.issueNode).toHaveBeenCalledWith("example-org/repo", 4);
 		const chain = h.readState().scrubs!["scrub-1"]!.chains[0]!;
-		expect(chain.movedOut["node-4-in-holding"]).toEqual({ originalNumber: 4, resolution: "in-holding" });
+		expect(chain.movedOut["node-4-in-holding"]).toMatchObject({ originalNumber: 4, resolution: "in-holding" });
 		expect(chain.maxNumber).toBe(7);
 		expect(chain.sessions[0]!.remaining.transfersOut).toBe(4);
 	});
 
 	it("the broker-wide pacer spaces the writes: a second transfer waits the interval", async () => {
 		const h = harness();
-		(h.github.openIssues as ReturnType<typeof vi.fn>).mockResolvedValue({ count: 5, lowest: 4 });
+		(h.github.allIssues as ReturnType<typeof vi.fn>).mockResolvedValue({ count: 5, lowest: 4 });
 		(h.github.transferIssueToHolding as ReturnType<typeof vi.fn>).mockResolvedValue({ nodeId: "n1", number: 1 });
 		await h.call(actionArgs({ action: "issue_transfer_out" })); // the first write: no wait (cold pacer)
 		const sleepsBefore = (h.sleep as ReturnType<typeof vi.fn>).mock.calls.length;
@@ -332,9 +387,9 @@ describe("issue_transfer_out", () => {
 		expect(waits.some((ms) => ms === 7_200)).toBe(true); // 3600 s / 500 per hour
 	});
 
-	it("moves the chain to moved-out once the session repo has zero open issues, and updates the marker", async () => {
+	it("moves the chain to moved-out once the session repo has zero issues (closed ones count), and updates the marker", async () => {
 		const h = harness();
-		(h.github.openIssues as ReturnType<typeof vi.fn>)
+		(h.github.allIssues as ReturnType<typeof vi.fn>)
 			.mockResolvedValueOnce({ count: 1, lowest: 4 })
 			.mockResolvedValueOnce({ count: 0, lowest: undefined });
 		const out = (await h.call(actionArgs({ action: "issue_transfer_out" }))) as { phase: string };
@@ -355,7 +410,7 @@ describe("issue_transfer_out", () => {
 		const h = harness(
 			scrubFixture([chainFixture({ phase: "moved-out", movedOut: { "node-1": { originalNumber: 1, resolution: "in-holding" } } })])
 		);
-		(h.github.openIssues as ReturnType<typeof vi.fn>).mockResolvedValue({ count: 1, lowest: 9 });
+		(h.github.allIssues as ReturnType<typeof vi.fn>).mockResolvedValue({ count: 1, lowest: 9 });
 		(h.github.issueNode as ReturnType<typeof vi.fn>).mockResolvedValue({ nodeId: "node-9", repoId: 11 });
 		(h.github.transferIssueToHolding as ReturnType<typeof vi.fn>).mockResolvedValue({ nodeId: "node-9-in-holding", number: 2 });
 		await h.call(actionArgs({ action: "issue_transfer_out" }));
@@ -375,7 +430,7 @@ describe("issue_transfer_out", () => {
 
 	it("a repo with zero open issues moves to moved-out without spending the budget", async () => {
 		const h = harness();
-		(h.github.openIssues as ReturnType<typeof vi.fn>).mockResolvedValue({ count: 0, lowest: undefined });
+		(h.github.allIssues as ReturnType<typeof vi.fn>).mockResolvedValue({ count: 0, lowest: undefined });
 		const out = (await h.call(actionArgs({ action: "issue_transfer_out" }))) as { transferred: number; phase: string };
 		expect(out).toMatchObject({ transferred: 0, phase: "moved-out" });
 		const chain = h.readState().scrubs!["scrub-1"]!.chains[0]!;
@@ -402,24 +457,43 @@ describe("issue_transfer_out", () => {
 		expect(h.github.issueNode).not.toHaveBeenCalled();
 	});
 
-	it("a 5xx transfer leaves the budget spent and the pending record stands — the next call adopts it", async () => {
+	it("a 5xx transfer leaves the budget spent and the pending record — the next call ADOPTS it", async () => {
 		const h = harness();
-		(h.github.openIssues as ReturnType<typeof vi.fn>)
+		(h.github.allIssues as ReturnType<typeof vi.fn>)
 			.mockResolvedValueOnce({ count: 1, lowest: 4 }) // the first call's zero-check
 			.mockResolvedValueOnce({ count: 0, lowest: undefined }); // the second call's zero-check
 		(h.github.transferIssueToHolding as ReturnType<typeof vi.fn>).mockRejectedValueOnce(Object.assign(new Error("boom"), { status: 500 }));
 		// Not refundable: the raw error propagates, the op stays spent, the pre-record stands.
 		await expect(h.call(actionArgs({ action: "issue_transfer_out" }))).rejects.toThrow(/boom/);
 		let chain = h.readState().scrubs!["scrub-1"]!.chains[0]!;
-		expect(chain.movedOut["pending:4"]).toEqual({ originalNumber: 4, resolution: "in-holding" });
+		expect(chain.movedOut["pending:4"]).toMatchObject({ originalNumber: 4, resolution: "in-holding", createdAt: "2026-11-01T10:00:00Z" });
 		expect(chain.sessions[0]!.remaining.transfersOut).toBe(4); // spent — a 5xx proves nothing
-		// The next call sees zero open issues and moves to moved-out with the record standing:
-		// the transferred issue is not orphaned by the lost response.
+		// The next call adopts: the holding search finds the issue the transfer created (its
+		// preserved creation time matches), and the record is re-keyed to its REAL node id —
+		// no orphan, and no `pending:` key survives into the moved-out phase.
+		(h.github.findTransferredIssue as ReturnType<typeof vi.fn>).mockResolvedValueOnce({ nodeId: "real-node-4", number: 1 });
 		const out = (await h.call(actionArgs({ action: "issue_transfer_out" }))) as { phase: string };
 		expect(out.phase).toBe("moved-out");
 		chain = h.readState().scrubs!["scrub-1"]!.chains[0]!;
 		expect(chain.phase).toBe("moved-out");
-		expect(chain.movedOut["pending:4"]).toEqual({ originalNumber: 4, resolution: "in-holding" });
+		expect(chain.movedOut["real-node-4"]).toMatchObject({ originalNumber: 4, resolution: "in-holding" });
+		expect(chain.movedOut["pending:4"]).toBeUndefined();
+	});
+
+	it("a pending record that matches nothing was a transfer that never landed — dropped, not kept", async () => {
+		const h = harness();
+		(h.github.allIssues as ReturnType<typeof vi.fn>).mockResolvedValue({ count: 2, lowest: 4 });
+		h.seed(
+			scrubFixture([
+				chainFixture({ movedOut: { "pending:4": { originalNumber: 4, resolution: "in-holding", createdAt: "2026-11-01T10:00:00Z" } } })
+			])
+		);
+		// The search finds nothing: the transfer never landed, the issue is still in the old
+		// repo — the record is dropped and the transfer proceeds normally.
+		await h.call(actionArgs({ action: "issue_transfer_out" }));
+		const chain = h.readState().scrubs!["scrub-1"]!.chains[0]!;
+		expect(chain.movedOut["pending:4"]).toBeUndefined();
+		expect(chain.movedOut["node-4-in-holding"]).toMatchObject({ originalNumber: 4, resolution: "in-holding" });
 	});
 });
 
@@ -436,7 +510,7 @@ describe("abort", () => {
 		const h = harness(seedWithIssues());
 		const out = (await h.call(actionArgs({ action: "abort" }))) as { returned: number; numberAfterReturn: number; phase: string };
 		expect(out).toMatchObject({ returned: 2, numberAfterReturn: 9, phase: "moved-out" });
-		expect(h.github.transferNode).toHaveBeenCalledWith("node-b", "example-org/repo"); // the lowest original (2) first, to the OLD repo
+		expect(h.github.transferNode).toHaveBeenCalledWith("node-b", 11); // the lowest original (2) first, to the OLD repo BY ID
 		const chain = h.readState().scrubs!["scrub-1"]!.chains[0]!;
 		expect(chain.movedOut["node-b"]).toEqual({ originalNumber: 2, resolution: "returned" });
 		expect(chain.sessions[0]!.remaining.abortTransfers).toBe(4);
@@ -472,19 +546,19 @@ describe("abort", () => {
 				})
 			])
 		);
-		(h.github.openIssues as ReturnType<typeof vi.fn>).mockResolvedValue({ count: 0, lowest: undefined }); // the crash check sees zero issues
+		(h.github.allIssues as ReturnType<typeof vi.fn>).mockResolvedValue({ count: 0, lowest: undefined }); // the crash check sees zero issues
 		await h.call(actionArgs({ action: "abort" }));
 		const chain = h.readState().scrubs!["scrub-1"]!.chains[0]!;
 		expect(chain.delete).toEqual({ attempted: null, confirmed: null }); // back to moved-out's record
 		expect(chain.movedOut["node-a"]).toEqual({ originalNumber: 4, resolution: "returned" });
 	});
 
-	it("the crash path refuses when the repo is gone (the delete landed) or issues remain", async () => {
+	it("the crash path refuses when the old id is gone (the delete landed) or issues remain", async () => {
 		const h = harness(scrubFixture([chainFixture({ phase: "moved-out", delete: { attempted: iso(T0), confirmed: null } })]));
-		(h.github.identity as ReturnType<typeof vi.fn>).mockResolvedValue(undefined);
+		(h.github.identityById as ReturnType<typeof vi.fn>).mockResolvedValue(undefined);
 		await expect(h.call(actionArgs({ action: "abort" }))).rejects.toThrow(/the delete landed.*crash recovery confirms it/);
 		const h2 = harness(scrubFixture([chainFixture({ phase: "moved-out", delete: { attempted: iso(T0), confirmed: null } })]));
-		(h2.github.openIssues as ReturnType<typeof vi.fn>).mockResolvedValue({ count: 3, lowest: 4 });
+		(h2.github.allIssues as ReturnType<typeof vi.fn>).mockResolvedValue({ count: 3, lowest: 4 });
 		await expect(h2.call(actionArgs({ action: "abort" }))).rejects.toThrow(/does not go back to moved-out/);
 	});
 
@@ -501,6 +575,68 @@ describe("abort", () => {
 		expect(chain.sessions[0]!.remaining.abortTransfers).toBe(5); // refunded
 	});
 
+	it("abort adopts a pending record and never transfers back by a pending key", async () => {
+		const h = harness(
+			scrubFixture([
+				chainFixture({
+					phase: "moved-out",
+					movedOut: {
+						"pending:4": { originalNumber: 4, resolution: "in-holding", createdAt: "2026-11-01T10:00:00Z" },
+						"node-b": { originalNumber: 2, resolution: "in-holding" }
+					}
+				})
+			])
+		);
+		(h.github.findTransferredIssue as ReturnType<typeof vi.fn>).mockResolvedValueOnce({ nodeId: "real-node-4", number: 1 });
+		const out = (await h.call(actionArgs({ action: "abort" }))) as { returned: number };
+		expect(out.returned).toBe(2); // the lowest original first — and it is not a pending key
+		expect(h.github.transferNode).toHaveBeenCalledWith("node-b", 11);
+		const chain = h.readState().scrubs!["scrub-1"]!.chains[0]!;
+		expect(chain.movedOut["real-node-4"]).toMatchObject({ originalNumber: 4, resolution: "in-holding", createdAt: "2026-11-01T10:00:00Z" });
+		expect(chain.movedOut["pending:4"]).toBeUndefined();
+		// The next abort returns the adopted issue by its real node id.
+		const out2 = (await h.call(actionArgs({ action: "abort" }))) as { returned: number };
+		expect(out2.returned).toBe(4);
+		expect(h.github.transferNode).toHaveBeenLastCalledWith("real-node-4", 11);
+	});
+
+	it("the crash path refuses a squatter at the old name — the old repo is looked up BY ID", async () => {
+		const h = harness(scrubFixture([chainFixture({ phase: "moved-out", delete: { attempted: iso(T0), confirmed: null } })]));
+		// A squatter took the name, but the OLD REPO is gone: the id lookup 404s.
+		(h.github.identity as ReturnType<typeof vi.fn>).mockResolvedValue({ id: 99, fullName: "example-org/repo" });
+		(h.github.identityById as ReturnType<typeof vi.fn>).mockResolvedValue(undefined);
+		await expect(h.call(actionArgs({ action: "abort" }))).rejects.toThrow(/the delete landed.*repo_create/);
+		expect(h.github.allIssues).not.toHaveBeenCalled(); // the squatter's repo is never read
+	});
+
+	it("abort is refused while a delete is in flight (its code is spent)", async () => {
+		const h = harness(
+			scrubFixture([chainFixture({ phase: "moved-out", movedOut: { "node-a": { originalNumber: 4, resolution: "in-holding" } } })])
+		);
+		h.seed({
+			...scrubFixture([chainFixture({ phase: "moved-out", movedOut: { "node-a": { originalNumber: 4, resolution: "in-holding" } } })]),
+			reservation: {
+				id: "r-del",
+				kind: "delete",
+				owner: "example-org",
+				repo: "repo",
+				repoId: 11,
+				agent: "repo",
+				connectionId: "c1a2b3c4d5e6f7a8",
+				session: "sess-1",
+				tokenHash: hashToken("tok-1"),
+				createdAt: iso(T0),
+				expiresAt: iso(T0 + 900_000),
+				spentAt: iso(T0),
+				issueCount: 0,
+				npmProvenance: false,
+				destructionSet: READ_SET()
+			}
+		});
+		await expect(h.call(actionArgs({ action: "abort" }))).rejects.toThrow(/a delete is in flight/);
+		expect(h.github.transferNode).not.toHaveBeenCalled();
+	});
+
 	it("a 5xx transfer back leaves the abort budget spent (no refund)", async () => {
 		const h = harness(seedWithIssues());
 		(h.github.transferNode as ReturnType<typeof vi.fn>).mockRejectedValueOnce(Object.assign(new Error("boom"), { status: 500 }));
@@ -508,6 +644,29 @@ describe("abort", () => {
 		const chain = h.readState().scrubs!["scrub-1"]!.chains[0]!;
 		expect(chain.sessions[0]!.remaining.abortTransfers).toBe(4); // spent — a 5xx proves nothing
 		expect(chain.movedOut["node-b"]).toEqual({ originalNumber: 2, resolution: "in-holding" }); // unchanged
+	});
+
+	it("only a rate-limit 403 is refundable — any other 403 stays spent", async () => {
+		const h = harness(seedWithIssues());
+		(h.github.transferNode as ReturnType<typeof vi.fn>).mockRejectedValueOnce(Object.assign(new Error("Forbidden"), { status: 403 }));
+		await expect(h.call(actionArgs({ action: "abort" }))).rejects.toThrow(/Forbidden/); // not a refusal: it propagates
+		expect(h.readState().scrubs!["scrub-1"]!.chains[0]!.sessions[0]!.remaining.abortTransfers).toBe(4); // spent
+		const h2 = harness(seedWithIssues());
+		(h2.github.transferNode as ReturnType<typeof vi.fn>).mockRejectedValueOnce(
+			Object.assign(new Error("API rate limit exceeded"), { status: 403, response: { headers: { "x-ratelimit-remaining": "0" } } })
+		);
+		await expect(h2.call(actionArgs({ action: "abort" }))).rejects.toThrow(/nothing was written, and the op is refunded/);
+		expect(h2.readState().scrubs!["scrub-1"]!.chains[0]!.sessions[0]!.remaining.abortTransfers).toBe(5); // refunded
+		const h3 = harness(seedWithIssues());
+		(h3.github.transferNode as ReturnType<typeof vi.fn>).mockRejectedValueOnce(
+			Object.assign(new Error("slow down"), { status: 403, headers: { "retry-after": "60" } })
+		);
+		await expect(h3.call(actionArgs({ action: "abort" }))).rejects.toThrow(/nothing was written, and the op is refunded/);
+		const h4 = harness(seedWithIssues());
+		(h4.github.transferNode as ReturnType<typeof vi.fn>).mockRejectedValueOnce(
+			Object.assign(new Error("You have exceeded a secondary rate limit"), { status: 403 })
+		);
+		await expect(h4.call(actionArgs({ action: "abort" }))).rejects.toThrow(/nothing was written, and the op is refunded/);
 	});
 
 	it("a GraphQL transfer back refunds on the structured refundable errors, and stays spent otherwise", async () => {
@@ -538,7 +697,7 @@ describe("lock_release", () => {
 	it("refuses while holding has issues or a chain is unfinished", async () => {
 		const h = harness(scrubFixture([chainFixture({ phase: "aborted" })]));
 		(h.github.holdingIssues as ReturnType<typeof vi.fn>).mockResolvedValueOnce(3);
-		await expect(h.call(actionArgs({ action: "lock_release" }))).rejects.toThrow(/has at least 3 open issue/);
+		await expect(h.call(actionArgs({ action: "lock_release" }))).rejects.toThrow(/has at least 3 issue/);
 		const h2 = harness(scrubFixture([chainFixture({ phase: "moved-out" })]));
 		await expect(h2.call(actionArgs({ action: "lock_release" }))).rejects.toThrow(/unfinished chains \(example-org\/repo in moved-out\)/);
 		expect(h2.readState().scrubs!["scrub-1"]!.holdingLock).not.toBeNull();

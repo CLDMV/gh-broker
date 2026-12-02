@@ -145,8 +145,10 @@ export async function readSnapshot(
 	);
 	const variables = { total_count: variableItems.length, variables: variableItems };
 
-	// Environments: the list plus, per environment, its variables, its secret COUNT, and
-	// its protection rules (the detail response, values never included).
+	// Environments: the list plus, per environment, its variables (paginated to the cap),
+	// its secret COUNT, its protection rules, and its deployment branch policies — the
+	// detail response's `deployment_branch_policy` plus, when custom, the policies list
+	// (https://docs.github.com/en/rest/deployments/branch-policies).
 	const envItems = await collect(octokit, "GET /repos/{owner}/{repo}/environments", { owner, repo }, opts, (data) =>
 		Array.isArray(data) ? data : ((data as { environments?: unknown[] })?.environments ?? [])
 	);
@@ -160,13 +162,13 @@ export async function readSnapshot(
 			environment_name: env.name,
 			...signalOf(opts)
 		});
-		const envVars = await octokit.request("GET /repos/{owner}/{repo}/environments/{environment_name}/variables", {
-			owner,
-			repo,
-			environment_name: env.name,
-			per_page: PAGE,
-			...signalOf(opts)
-		});
+		const envVarItems = await collect(
+			octokit,
+			"GET /repos/{owner}/{repo}/environments/{environment_name}/variables",
+			{ owner, repo, environment_name: env.name },
+			opts,
+			(data) => (data as { variables?: unknown[] })?.variables ?? []
+		);
 		const envSecrets = await octokit.request("GET /repos/{owner}/{repo}/environments/{environment_name}/secrets", {
 			owner,
 			repo,
@@ -174,11 +176,24 @@ export async function readSnapshot(
 			per_page: 1,
 			...signalOf(opts)
 		});
+		let branchPolicies: Record<string, unknown> | undefined;
+		const policy = (detail.data as { deployment_branch_policy?: { custom_branch_policies?: unknown } }).deployment_branch_policy;
+		if (policy?.custom_branch_policies === true) {
+			const policyItems = await collect(
+				octokit,
+				"GET /repos/{owner}/{repo}/environments/{environment_name}/deployment-branch-policies",
+				{ owner, repo, environment_name: env.name },
+				opts,
+				(data) => (data as { branch_policies?: unknown[] })?.branch_policies ?? []
+			);
+			branchPolicies = { total_count: policyItems.length, branch_policies: policyItems };
+		}
 		environments.push({
 			name: env.name,
 			detail: detail.data,
-			variables: envVars.data,
-			secretCount: (envSecrets.data as { total_count?: unknown }).total_count
+			variables: { total_count: envVarItems.length, variables: envVarItems },
+			secretCount: (envSecrets.data as { total_count?: unknown }).total_count,
+			...(branchPolicies ? { branchPolicies } : {})
 		});
 	}
 
@@ -212,21 +227,12 @@ export async function readSnapshot(
 	}
 	const issueState: Record<string, { locked: boolean; pinned: boolean }> = {};
 	for (const item of issues) {
-		const issue = item as { number?: unknown; pull_request?: unknown };
+		const issue = item as { number?: unknown; pull_request?: unknown; locked?: unknown };
 		if (typeof issue.number !== "number" || issue.pull_request !== undefined) continue;
-		let locked = false;
-		try {
-			await octokit.request("GET /repos/{owner}/{repo}/issues/{issue_number}/lock", {
-				owner,
-				repo,
-				issue_number: issue.number,
-				...signalOf(opts)
-			});
-			locked = true; // 204: locked
-		} catch (err) {
-			if ((err as { status?: number }).status !== 404) throw err;
-		}
-		issueState[String(issue.number)] = { locked, pinned: pinned.has(issue.number) };
+		// There is no GET for an issue's lock: the issue objects the list just returned
+		// carry `locked` (and active_lock_reason) directly
+		// (https://docs.github.com/en/rest/issues/issues#list-repository-issues).
+		issueState[String(issue.number)] = { locked: issue.locked === true, pinned: pinned.has(issue.number) };
 	}
 
 	// The org secret-access lists (an org-owned repo only; a user repo has none).

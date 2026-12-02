@@ -70,8 +70,12 @@ const BASE: Record<string, unknown> = {
 	"GET /repos/{owner}/{repo}/environments/{environment_name}/secrets": { total_count: 2 },
 	"GET /repos/{owner}/{repo}/actions/permissions": { enabled: true, allowed_actions: "selected" },
 	"GET /repos/{owner}/{repo}/actions/permissions/selected-actions": { github_owned_allowed: true },
-	"GET /repos/{owner}/{repo}/issues": [{ number: 1 }, { number: 2, pull_request: { url: "x" } }, { number: 3 }],
-	"GET /repos/{owner}/{repo}/issues/{issue_number}/lock": { status: 204 },
+	// The issue objects carry the lock state (there is no GET for an issue's lock).
+	"GET /repos/{owner}/{repo}/issues": [
+		{ number: 1, locked: true },
+		{ number: 2, pull_request: { url: "x" } },
+		{ number: 3, locked: false }
+	],
 	"POST /graphql": {
 		data: { repository: { pinnedIssues: { nodes: [{ issue: { number: 3 } }] } } }
 	},
@@ -103,13 +107,8 @@ describe("the snapshot read", () => {
 		});
 	});
 
-	it("reads the per-issue lock and pin state, PRs excluded", async () => {
-		const routes: Record<string, unknown> = { ...BASE };
-		routes["GET /repos/{owner}/{repo}/issues/{issue_number}/lock"] = (params: Record<string, unknown>) => {
-			if (params.issue_number === 1) return { status: 204 }; // locked
-			throw Object.assign(new Error("Not Found"), { status: 404 }); // unlocked
-		};
-		const snap = await readSnapshot(octokit(routes), "example-org", "repo", 11);
+	it("reads the per-issue lock and pin state from the issue objects, PRs excluded", async () => {
+		const snap = await readSnapshot(octokit(BASE), "example-org", "repo", 11);
 		expect(snap.issueState).toEqual({ "1": { locked: true, pinned: false }, "3": { locked: false, pinned: true } });
 	});
 
@@ -132,6 +131,40 @@ describe("the snapshot read", () => {
 		const userRoutes: Record<string, unknown> = { ...BASE, "GET /repos/{owner}/{repo}": { ...REPO, owner: { type: "User" } } };
 		const userSnap = await readSnapshot(octokit(userRoutes), "example-org", "repo", 11);
 		expect(userSnap.orgSecretAccess).toEqual({ actions: [], dependabot: [], variables: [] });
+	});
+
+	it("paginates an environment's variables past 100", async () => {
+		const routes: Record<string, unknown> = { ...BASE };
+		const full = Array.from({ length: 100 }, (_, i) => ({ name: `V${i}`, value: "x" }));
+		routes["GET /repos/{owner}/{repo}/environments/{environment_name}/variables"] = (params: Record<string, unknown>) =>
+			Number(params.page ?? 1) === 1
+				? { total_count: 101, variables: full }
+				: { total_count: 101, variables: [{ name: "V100", value: "y" }] };
+		const snap = await readSnapshot(octokit(routes), "example-org", "repo", 11);
+		const env = snap.kinds.environments[0] as { variables: { total_count: number } };
+		expect(env.variables.total_count).toBe(101);
+	});
+
+	it("reads an environment's deployment branch policies when the policy is custom", async () => {
+		const routes: Record<string, unknown> = { ...BASE };
+		routes["GET /repos/{owner}/{repo}/environments/{environment_name}"] = {
+			protection_rules: [],
+			deployment_branch_policy: { protected_branches: false, custom_branch_policies: true }
+		};
+		routes["GET /repos/{owner}/{repo}/environments/{environment_name}/deployment-branch-policies"] = {
+			total_count: 1,
+			branch_policies: [{ name: "main" }]
+		};
+		const snap = await readSnapshot(octokit(routes), "example-org", "repo", 11);
+		const env = snap.kinds.environments[0] as { branchPolicies?: { total_count: number; branch_policies: unknown[] } };
+		expect(env.branchPolicies).toEqual({ total_count: 1, branch_policies: [{ name: "main" }] });
+		// A protected-branches policy reads no list.
+		const routes2: Record<string, unknown> = { ...BASE };
+		routes2["GET /repos/{owner}/{repo}/environments/{environment_name}"] = {
+			deployment_branch_policy: { protected_branches: true, custom_branch_policies: false }
+		};
+		const snap2 = await readSnapshot(octokit(routes2), "example-org", "repo", 11);
+		expect((snap2.kinds.environments[0] as Record<string, unknown>).branchPolicies).toBeUndefined();
 	});
 
 	it("throws on any failed read, so the caller records nothing", async () => {
