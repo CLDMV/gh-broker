@@ -203,6 +203,7 @@ function harness(seedState: ScrubState | undefined = scrubFixture([chainFixture(
 		repoFacts: vi.fn(async () => ({ id: 42, fullName: "example-org/repo", private: true, createdAt: iso(T0), hasDiscussions: false })),
 		actionsEnabled: vi.fn(async () => false),
 		quietRepo: vi.fn(async () => {}),
+		dependabotEnabled: vi.fn(async () => ({ securityUpdates: false, alerts: false })),
 		repoCreate: vi.fn(async () => ({ id: 42, fullName: "example-org/repo" })),
 		labels: vi.fn(async () => []),
 		milestones: vi.fn(async () => []),
@@ -1045,7 +1046,7 @@ describe("repo_create", () => {
 		await expect(h2.call(actionArgs({ action: "repo_create" }))).rejects.toThrow(/already recorded/);
 	});
 
-	it("adopts the broker's own lost create: the checks pass and the quieting is VERIFIED, not re-applied", async () => {
+	it("adopts the broker's own lost create: the quieting re-runs and is verified", async () => {
 		const h = harness(scrubFixture([deletedChain({ create: { attempted: iso(T0), confirmed: null } })]));
 		// The name resolves to a private, fresh, empty repo with a different id, Actions
 		// off and discussions off.
@@ -1061,8 +1062,9 @@ describe("repo_create", () => {
 		(h.github.allIssues as ReturnType<typeof vi.fn>).mockResolvedValue({ count: 0, lowest: undefined });
 		const out = (await h.call(actionArgs({ action: "repo_create" }))) as { adopted: boolean; repoId: number; phase: string };
 		expect(out).toMatchObject({ adopted: true, repoId: 42, phase: "created" });
-		expect(h.github.actionsEnabled).toHaveBeenCalledWith("example-org/repo"); // the quieting verified
-		expect(h.github.quietRepo).not.toHaveBeenCalled(); // never re-applied
+		// The quieting is an idempotent step: it runs again on adoption, then is verified.
+		expect(h.github.quietRepo).toHaveBeenCalledWith("example-org/repo");
+		expect(h.github.actionsEnabled).toHaveBeenCalledWith("example-org/repo");
 		const chain = h.readState().scrubs!["scrub-1"]!.chains[0]!;
 		expect(chain.newId).toBe(42);
 		expect(chain.phase).toBe("created");
@@ -1080,7 +1082,7 @@ describe("repo_create", () => {
 		});
 		(h.github.actionsEnabled as ReturnType<typeof vi.fn>).mockResolvedValue(true);
 		(h.github.allIssues as ReturnType<typeof vi.fn>).mockResolvedValue({ count: 0, lowest: undefined }); // past the emptiness check
-		await expect(h.call(actionArgs({ action: "repo_create" }))).rejects.toThrow(/GitHub Actions is not disabled/);
+		await expect(h.call(actionArgs({ action: "repo_create" }))).rejects.toThrow(/GitHub Actions is still not disabled after the quieting/);
 		expect(h.readState().scrubs!["scrub-1"]!.chains[0]!.halt).toMatchObject({ kind: "squat" });
 	});
 
@@ -1178,7 +1180,7 @@ describe("repo_create", () => {
 		expect(h.readState().scrubs!["scrub-1"]!.chains[0]!.halt).toMatchObject({ kind: "squat" });
 	});
 
-	it("a refundable create failure refunds the op and keeps the attempt recorded", async () => {
+	it("a refundable create failure refunds the op and clears the attempt", async () => {
 		const h = harness(scrubFixture([deletedChain()]));
 		(h.github.identity as ReturnType<typeof vi.fn>).mockResolvedValue(undefined); // the name is free
 		(h.github.repoCreate as ReturnType<typeof vi.fn>).mockRejectedValueOnce(
@@ -1186,10 +1188,58 @@ describe("repo_create", () => {
 		);
 		await expect(h.call(actionArgs({ action: "repo_create" }))).rejects.toThrow(/the create failed.*refunded/);
 		const chain = h.readState().scrubs!["scrub-1"]!.chains[0]!;
-		expect(chain.create.attempted).not.toBeNull(); // the attempt stands
+		// The POST provably wrote nothing: the attempt marker is cleared, so a squatter that
+		// later takes the name is never adopted as the broker's own create.
+		expect(chain.create.attempted).toBeNull();
 		expect(chain.create.confirmed).toBeNull();
 		expect(chain.sessions[0]!.remaining.create).toBe(1); // refunded
 	});
+});
+
+it("a quieting failure after the POST is never refunded — the retry adopts and re-quiets", async () => {
+	const h = harness(scrubFixture([deletedChain()]));
+	(h.github.identity as ReturnType<typeof vi.fn>).mockResolvedValue(undefined); // the name is free
+	(h.github.quietRepo as ReturnType<typeof vi.fn>).mockRejectedValueOnce(Object.assign(new Error("boom"), { status: 502 }));
+	await expect(h.call(actionArgs({ action: "repo_create" }))).rejects.toThrow(/created and recorded, but its quieting failed/);
+	const chain = h.readState().scrubs!["scrub-1"]!.chains[0]!;
+	expect(chain.newId).toBe(42); // the repo exists: the record shows it
+	expect(chain.create.confirmed).toBeNull(); // not finished
+	expect(chain.sessions[0]!.remaining.create).toBe(0); // NEVER refunded — the POST wrote
+	// The retry: the name resolves to the recorded repo, the checks pass, the quieting
+	// re-runs and the create is adopted.
+	(h.github.identity as ReturnType<typeof vi.fn>).mockResolvedValue({ id: 42, fullName: "example-org/repo" });
+	(h.github.repoFacts as ReturnType<typeof vi.fn>).mockResolvedValue({
+		id: 42,
+		fullName: "example-org/repo",
+		private: true,
+		createdAt: iso(T0 + 60_000),
+		hasDiscussions: false
+	});
+	(h.github.actionsEnabled as ReturnType<typeof vi.fn>).mockResolvedValue(false);
+	(h.github.allIssues as ReturnType<typeof vi.fn>).mockResolvedValue({ count: 0, lowest: undefined });
+	const retry = (await h.call(actionArgs({ action: "repo_create" }))) as { adopted: boolean; phase: string };
+	expect(retry).toMatchObject({ adopted: true, phase: "created" });
+	expect(h.github.quietRepo).toHaveBeenCalledTimes(2); // the idempotent quieting ran again
+	expect(h.readState().scrubs!["scrub-1"]!.chains[0]!.create.confirmed).not.toBeNull();
+});
+
+it("a squatter after a provable 422 is never adopted (the attempt was cleared)", async () => {
+	const h = harness(scrubFixture([deletedChain()]));
+	(h.github.identity as ReturnType<typeof vi.fn>).mockResolvedValue(undefined); // the name is free
+	(h.github.repoCreate as ReturnType<typeof vi.fn>).mockRejectedValueOnce(Object.assign(new Error("name already exists"), { status: 422 }));
+	await expect(h.call(actionArgs({ action: "repo_create" }))).rejects.toThrow(/the create failed.*refunded/);
+	expect(h.readState().scrubs!["scrub-1"]!.chains[0]!.create.attempted).toBeNull();
+	// A squatter takes the name afterwards: with no attempt recorded it is a squat halt.
+	(h.github.identity as ReturnType<typeof vi.fn>).mockResolvedValue({ id: 99, fullName: "example-org/repo" });
+	(h.github.repoFacts as ReturnType<typeof vi.fn>).mockResolvedValue({
+		id: 99,
+		fullName: "example-org/repo",
+		private: true,
+		createdAt: iso(T0 + 60_000),
+		hasDiscussions: false
+	});
+	await expect(h.call(actionArgs({ action: "repo_create" }))).rejects.toThrow(/no create attempt of this broker/);
+	expect(h.readState().scrubs!["scrub-1"]!.chains[0]!.halt).toMatchObject({ kind: "squat" });
 });
 
 describe("settings_restore (pre-walk)", () => {
@@ -1222,6 +1272,73 @@ describe("settings_restore (pre-walk)", () => {
 		await expect(h2.call(actionArgs({ action: "settings_restore", kinds: ["labels"] }))).rejects.toThrow(
 			/is not the chain's recorded new id 42/
 		);
+	});
+
+	it("a 5xx mid-restore records what was created and stays spent (no refund)", async () => {
+		const h = harness(
+			scrubFixture([
+				deletedChain({
+					phase: "created",
+					create: { attempted: iso(T0), confirmed: iso(T0) },
+					newId: 42,
+					snapshot: {
+						takenAt: iso(T0),
+						kinds: {
+							labels: [
+								{ name: "bug", color: "ff0000" },
+								{ name: "infra", color: "00ff00" }
+							],
+							milestones: []
+						},
+						issueState: {},
+						orgSecretAccess: { actions: [], dependabot: [], variables: [] }
+					}
+				})
+			])
+		);
+		(h.github.identity as ReturnType<typeof vi.fn>).mockResolvedValue({ id: 42, fullName: "example-org/repo" });
+		(h.github.labels as ReturnType<typeof vi.fn>).mockResolvedValue([]);
+		(h.github.createLabel as ReturnType<typeof vi.fn>).mockResolvedValueOnce({}); // the first label lands
+		(h.github.createLabel as ReturnType<typeof vi.fn>).mockRejectedValueOnce(Object.assign(new Error("boom"), { status: 502 })); // the second fails
+		// A 5xx rethrows as-is: the outcome is unknown, the op stays spent.
+		await expect(h.call(actionArgs({ action: "settings_restore", kinds: ["labels"] }))).rejects.toThrow(/boom/);
+		const chain = h.readState().scrubs!["scrub-1"]!.chains[0]!;
+		expect(chain.restoreKinds).toEqual({ labels: ["bug"] }); // what was created before the failure is recorded
+		expect(chain.sessions[0]!.remaining.settings).toBe(1); // stays spent — a 5xx proves nothing about writes
+	});
+
+	it("a refundable failure refunds AND records what was created before it", async () => {
+		const h = harness(
+			scrubFixture([
+				deletedChain({
+					phase: "created",
+					create: { attempted: iso(T0), confirmed: iso(T0) },
+					newId: 42,
+					snapshot: {
+						takenAt: iso(T0),
+						kinds: {
+							labels: [
+								{ name: "bug", color: "ff0000" },
+								{ name: "infra", color: "00ff00" }
+							],
+							milestones: []
+						},
+						issueState: {},
+						orgSecretAccess: { actions: [], dependabot: [], variables: [] }
+					}
+				})
+			])
+		);
+		(h.github.identity as ReturnType<typeof vi.fn>).mockResolvedValue({ id: 42, fullName: "example-org/repo" });
+		(h.github.labels as ReturnType<typeof vi.fn>).mockResolvedValue([]);
+		(h.github.createLabel as ReturnType<typeof vi.fn>).mockResolvedValueOnce({});
+		(h.github.createLabel as ReturnType<typeof vi.fn>).mockRejectedValueOnce(
+			Object.assign(new Error("rate limit"), { status: 403, headers: { "x-ratelimit-remaining": "0" } })
+		);
+		await expect(h.call(actionArgs({ action: "settings_restore", kinds: ["labels"] }))).rejects.toThrow(/refunded/);
+		const chain = h.readState().scrubs!["scrub-1"]!.chains[0]!;
+		expect(chain.restoreKinds).toEqual({ labels: ["bug"] });
+		expect(chain.sessions[0]!.remaining.settings).toBe(2); // refunded (2 - 1 spent + 1 refund)
 	});
 });
 
