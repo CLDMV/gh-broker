@@ -57,4 +57,23 @@ describe("the typed REST bridge is binding", () => {
 		}
 		expect(violations).toEqual([]);
 	});
+
+	it("no seam file casts RESPONSE data (round 4 A1): reads go through the Endpoints response types", () => {
+		const violations: string[] = [];
+		for (const file of walk(SEAM_DIRS[0]).concat(walk(SEAM_DIRS[1]))) {
+			const source = readFileSync(file, "utf8");
+			// A cast of a `.data` expression (the response-cast idiom), an object-literal or
+			// unknown cast of a `data` variable, or a GraphQL envelope cast — all banned. The
+			// checked narrowings (a typeof-guarded `x as Record<string, unknown>` and
+			// `as const`) stay legal: they are the documented parse, not a lie.
+			for (const [pattern, label] of [
+				[/\.data\s+as\b/, "a .data cast"],
+				[/\bdata as \{/, "a data-as-object cast"],
+				[/\bdata as unknown\b/, "a data-as-unknown cast"]
+			] as Array<[RegExp, string]>) {
+				if (pattern.test(source)) violations.push(`${file}: contains ${label}`);
+			}
+		}
+		expect(violations).toEqual([]);
+	});
 });

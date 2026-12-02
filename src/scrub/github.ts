@@ -22,7 +22,19 @@
  */
 
 import type { Octokit } from "@octokit/core";
-import { gql, req, withSignal, type Endpoints, type SignalOption } from "../core/verbs/scrub/rest.ts";
+import {
+	gql,
+	gqlArray,
+	gqlNumber,
+	gqlObject,
+	gqlOptional,
+	gqlString,
+	GraphqlReadError,
+	req,
+	withSignal,
+	type Endpoints,
+	type SignalOption
+} from "../core/verbs/scrub/rest.ts";
 import type { RepoIdentity } from "../core/verbs/scrub/repo-id.ts";
 import { repoIdentity, splitFullName } from "../core/verbs/scrub/repo-id.ts";
 import { readDestructionSet } from "../core/verbs/scrub/destruction.ts";
@@ -30,11 +42,6 @@ import { readSnapshot, type SnapshotRead } from "../core/verbs/scrub/snapshot.ts
 import { holdingIssueCount, readHoldingMarker, writeHoldingMarker, type HoldingMarker } from "../core/verbs/scrub/holding-lock.ts";
 import { maxIssueNumber } from "../core/verbs/scrub/max-number.ts";
 import type { DestructionSet } from "./types.ts";
-
-/** Narrow a GraphQL data node to its expected shape: GraphQL data is dynamic by nature,
- * so every read of a document's own fields goes through ONE documented parse here (the
- * queries themselves are validated against GitHub's published schema by the test). */
-const shape = <S>(v: unknown): S | undefined => (typeof v === "object" && v !== null ? (v as S) : undefined);
 
 /**
  * The error a GraphQL helper throws when the mutation/query has no usable data: the parsed
@@ -281,15 +288,18 @@ export interface ScrubGithub {
 	 * re-apply's dedupe key. */
 	/** The repo's webhook TARGET HOSTS only (GET /repos/{owner}/{repo}/hooks — the
 	 * config's url is parsed to its host; a full URL never leaves the seam). */
-	/** The repo's live webhooks — the whole row (config, events, active) so a restore
-	 * can match an existing hook on its ENTIRE config, not just its host. */
+	/** The repo's live webhooks — the whole row (id, config, events, active) so a restore
+	 * can match an existing hook on its ENTIRE config (not just its host) and update it. */
 	listWebhooks(fullName: string): Promise<
 		Array<{
+			id: number;
 			config: Record<string, unknown>;
 			events?: unknown[];
 			active?: unknown;
 		}>
 	>;
+	/** Patch a live webhook (the snapshot's `active`) — never a re-create. */
+	updateWebhook(fullName: string, id: number, patch: { active: boolean }): Promise<void>;
 	/** The database ids of a repo's issues (open and closed, PRs excluded), bounded to ten
 	 * pages — the guard's numeric sub_issue_id resolution. */
 	listIssueDatabaseIds(fullName: string): Promise<number[]>;
@@ -300,7 +310,7 @@ export interface ScrubGithub {
 	createWebhook(
 		fullName: string,
 		hook: { config: { url: string; content_type?: string; insecure_ssl?: string | number }; events?: string[] }
-	): Promise<void>;
+	): Promise<{ id: number }>;
 	/** Invite a direct collaborator with their captured role (PUT /repos/{owner}/{repo}/
 	 * collaborators/{username} { permission }). */
 	addCollaborator(fullName: string, username: string, permission: string): Promise<void>;
@@ -366,7 +376,12 @@ export interface ScrubGithub {
 	/** The branch's protection (GET /repos/{owner}/{repo}/branches/{branch}/protection):
 	 * null when unprotected; "unknown" when the read cannot settle (a 403 — the token may
 	 * not see it — is NOT the same as unprotected). */
-	branchProtection(fullName: string, branch: string): Promise<Record<string, unknown> | null | "unknown">;
+	/** The branch's protection object (the docs' GET shape), null when unprotected, and
+	 * the string "unknown" when the token cannot see it — NOT the same as unprotected. */
+	branchProtection(
+		fullName: string,
+		branch: string
+	): Promise<Endpoints["GET /repos/{owner}/{repo}/branches/{branch}/protection"]["response"]["data"] | null | "unknown">;
 }
 
 /** The daemon's implementation: every call gets a fresh Octokit over the scrub credential,
@@ -455,10 +470,7 @@ export function scrubGithub(octokit: () => Octokit, holdingRepo: string, opts: {
 				repo: parsed.repo,
 				...withSignal(signal())
 			})
-				.then((res) => {
-					const data = res.data as { enabled?: unknown };
-					return data.enabled === true;
-				})
+				.then((res) => res.data.enabled === true)
 				.catch((err) => {
 					if ((err as { status?: number }).status === 404) return false;
 					throw err;
@@ -484,10 +496,7 @@ export function scrubGithub(octokit: () => Octokit, holdingRepo: string, opts: {
 				repo: parsed.repo,
 				...withSignal(signal())
 			})
-				.then((res) => {
-					const data = res.data as { enabled?: unknown };
-					return data.enabled === true;
-				})
+				.then((res) => res.data.enabled === true)
 				.catch((err) => {
 					const status = (err as { status?: number }).status;
 					if (status === 403 || status === 404) return null; // unverifiable: the adoption refuses
@@ -515,10 +524,9 @@ export function scrubGithub(octokit: () => Octokit, holdingRepo: string, opts: {
 		createIssue: (fullName, title, body) => {
 			const { owner, repo } = split(fullName);
 			return req(octokit(), "POST /repos/{owner}/{repo}/issues", { owner, repo, title, body, ...withSignal(signal()) }).then((res) => {
-				const data = res.data as { node_id?: unknown; number?: unknown };
-				if (typeof data.node_id !== "string" || typeof data.number !== "number")
+				if (typeof res.data.node_id !== "string" || typeof res.data.number !== "number")
 					throw new Error("the create-issue response carried no node id or number");
-				return { nodeId: data.node_id, number: data.number };
+				return { nodeId: res.data.node_id, number: res.data.number };
 			});
 		},
 		deleteIssue: (nodeId) =>
@@ -561,9 +569,8 @@ export function scrubGithub(octokit: () => Octokit, holdingRepo: string, opts: {
 				body,
 				...withSignal(signal())
 			}).then((res) => {
-				const data = res.data as { id?: unknown };
-				if (typeof data.id !== "number") throw new Error("the comment response carried no id");
-				return { id: data.id };
+				if (typeof res.data.id !== "number") throw new Error("the comment response carried no id");
+				return { id: res.data.id };
 			});
 		},
 		commitResolves: (fullName, token) => {
@@ -579,10 +586,9 @@ export function scrubGithub(octokit: () => Octokit, holdingRepo: string, opts: {
 			};
 			return req(octokit(), "GET /repos/{owner}/{repo}/commits/{ref}", { owner, repo, ref: token, ...withSignal(signal()) })
 				.then((res) => {
-					const data = res.data as { sha?: unknown };
 					// The commit read also resolves branch and tag names — the answer must be a
 					// COMMIT whose sha starts with the token, and nothing may be NAMED it.
-					if (typeof data.sha !== "string" || !data.sha.startsWith(token)) return false;
+					if (!res.data.sha.startsWith(token)) return false;
 					return refMissing(`heads/${token}`).then((noBranch) => (noBranch ? refMissing(`tags/${token}`) : false));
 				})
 				.catch((err) => {
@@ -593,10 +599,9 @@ export function scrubGithub(octokit: () => Octokit, holdingRepo: string, opts: {
 		},
 		defaultBranch: (fullName) => {
 			const { owner, repo } = split(fullName);
-			return req(octokit(), "GET /repos/{owner}/{repo}", { owner, repo, ...withSignal(signal()) }).then((res) => {
-				const data = res.data as { default_branch?: unknown };
-				return typeof data.default_branch === "string" && data.default_branch ? data.default_branch : null;
-			});
+			return req(octokit(), "GET /repos/{owner}/{repo}", { owner, repo, ...withSignal(signal()) }).then(
+				(res) => res.data.default_branch || null
+			);
 		},
 		commentIssue: (fullName, commentId) => {
 			const { owner, repo } = split(fullName);
@@ -608,10 +613,10 @@ export function scrubGithub(octokit: () => Octokit, holdingRepo: string, opts: {
 				comment_id: commentId,
 				...withSignal(signal())
 			}).then((res) => {
-				const data = res.data as { issue_url?: unknown };
-				if (typeof data.issue_url !== "string") throw new Error(`comment ${commentId}'s issue_url is missing`);
-				const m = /\/issues\/(\d+)$/.exec(data.issue_url);
-				if (!m) throw new Error(`comment ${commentId}'s issue_url (${data.issue_url}) carries no issue number`);
+				const issueUrl = res.data.issue_url;
+				if (typeof issueUrl !== "string") throw new Error(`comment ${commentId}'s issue_url is missing`);
+				const m = /\/issues\/(\d+)$/.exec(issueUrl);
+				if (!m) throw new Error(`comment ${commentId}'s issue_url (${issueUrl}) carries no issue number`);
 				return Number(m[1]);
 			});
 		},
@@ -622,10 +627,7 @@ export function scrubGithub(octokit: () => Octokit, holdingRepo: string, opts: {
 				repo,
 				issue_number: number,
 				...withSignal(signal())
-			}).then((res) => {
-				const data = res.data as { body?: unknown };
-				return typeof data.body === "string" ? data.body : null;
-			});
+			}).then((res) => res.data.body ?? null);
 		},
 		commentBody: (fullName, commentId) => {
 			const { owner, repo } = split(fullName);
@@ -635,9 +637,8 @@ export function scrubGithub(octokit: () => Octokit, holdingRepo: string, opts: {
 				comment_id: commentId,
 				...withSignal(signal())
 			}).then((res) => {
-				const data = res.data as { body?: unknown };
-				if (typeof data.body !== "string") throw new Error("the comment response carried no body");
-				return data.body;
+				if (typeof res.data.body !== "string") throw new Error("the comment response carried no body");
+				return res.data.body;
 			});
 		},
 		setIssueBody: (fullName, number, body) => {
@@ -734,11 +735,9 @@ export function scrubGithub(octokit: () => Octokit, holdingRepo: string, opts: {
 			}).then(() => undefined);
 		},
 		orgIssueTypes: (org) =>
-			req(octokit(), "GET /orgs/{org}/issue-types", { org, ...withSignal(signal()) }).then((res) => {
-				const data = res.data as unknown;
-				const items = Array.isArray(data) ? data : ((data as { issue_types?: unknown[] })?.issue_types ?? []);
-				return items.map((t) => String((t as { name?: unknown }).name ?? "")).filter(Boolean);
-			}),
+			req(octokit(), "GET /orgs/{org}/issue-types", { org, ...withSignal(signal()) }).then((res) =>
+				res.data.map((t) => t?.name).filter((n): n is string => typeof n === "string" && n.length > 0)
+			),
 		addSubIssue: (fullName, parentNumber, childId) => {
 			const { owner, repo } = split(fullName);
 			return req(octokit(), "POST /repos/{owner}/{repo}/issues/{issue_number}/sub_issues", {
@@ -885,12 +884,25 @@ export function scrubGithub(octokit: () => Octokit, holdingRepo: string, opts: {
 		listWebhooks: (fullName) => {
 			const { owner, repo } = split(fullName);
 			return collectList(octokit(), "GET /repos/{owner}/{repo}/hooks", { owner, repo }, signal()).then((items) =>
-				(items as Array<Record<string, unknown>>).map((h) => ({
-					config: (h.config ?? {}) as Record<string, unknown>,
-					...(Array.isArray(h.events) ? { events: [...h.events] } : {}),
-					...(h.active !== undefined ? { active: h.active } : {})
-				}))
+				(items as Array<Record<string, unknown>>)
+					.filter((h) => typeof h.id === "number")
+					.map((h) => ({
+						id: h.id as number,
+						config: (h.config ?? {}) as Record<string, unknown>,
+						...(Array.isArray(h.events) ? { events: [...h.events] } : {}),
+						...(h.active !== undefined ? { active: h.active } : {})
+					}))
 			);
+		},
+		updateWebhook: (fullName, id, patch) => {
+			const { owner, repo } = split(fullName);
+			return req(octokit(), "PATCH /repos/{owner}/{repo}/hooks/{hook_id}", {
+				owner,
+				repo,
+				hook_id: id,
+				active: patch.active,
+				...withSignal(signal())
+			}).then(() => undefined);
 		},
 		createWebhook: (fullName, hook) => {
 			const { owner, repo } = split(fullName);
@@ -908,7 +920,10 @@ export function scrubGithub(octokit: () => Octokit, holdingRepo: string, opts: {
 				...(hook.events !== undefined ? { events: hook.events } : {}),
 				active: false, // recreated inactive (design #291 §4c): the agent turns it on
 				...withSignal(signal())
-			}).then(() => undefined);
+			}).then((res) => {
+				if (typeof res.data.id !== "number") throw new Error("the webhook create carried no id");
+				return { id: res.data.id };
+			});
 		},
 		addCollaborator: (fullName, username, permission) => {
 			const { owner, repo } = split(fullName);
@@ -999,13 +1014,7 @@ export function scrubGithub(octokit: () => Octokit, holdingRepo: string, opts: {
 			}),
 		runState: (owner, repo, runId) =>
 			req(octokit(), "GET /repos/{owner}/{repo}/actions/runs/{run_id}", { owner, repo, run_id: runId, ...withSignal(signal()) }).then(
-				(res) => {
-					const data = res.data as { status?: unknown; conclusion?: unknown };
-					return {
-						status: typeof data.status === "string" ? data.status : null,
-						conclusion: typeof data.conclusion === "string" ? data.conclusion : null
-					};
-				}
+				(res) => ({ status: res.data.status ?? null, conclusion: res.data.conclusion ?? null })
 			),
 		repoNameOfNode: (nodeId) =>
 			gql(
@@ -1018,20 +1027,29 @@ export function scrubGithub(octokit: () => Octokit, holdingRepo: string, opts: {
 				signal()
 			).then((envelope) => {
 				if (envelope?.errors !== undefined) return null; // the guard refuses an unsettled lookup
-				const node = shape<{
-					repository?: { owner?: { login?: unknown }; name?: unknown };
-					discussion?: { repository?: { owner?: { login?: unknown }; name?: unknown } };
-					owner?: { login?: unknown };
-					name?: unknown;
-				}>(envelope?.data?.node);
-				if (!node) return null;
+				if (envelope === undefined) return null;
+				// Checked reads; the node's variants are optional (the query unions them), so
+				// absence is meaningful here — only a MISTYPED present field fails closed.
+				const node = envelope.data?.node;
+				if (node === undefined) return null;
+				if (typeof node !== "object" || node === null) return null; // an unsettled shape
+				const record = node as Record<string, unknown>; // the checked narrowing (typeof above)
+				const direct = gqlOptional(record, "repository");
+				const viaDiscussion = gqlOptional(gqlOptional(record, "discussion") as Record<string, unknown> | undefined, "repository");
 				// A DiscussionComment reaches its repository through .discussion (GitHub's
 				// schema has no direct repository field on it); the other kinds carry
 				// .repository directly; a Repository node is the repo itself.
-				const repository = node.repository ?? node.discussion?.repository ?? { owner: node.owner, name: node.name };
-				const login = repository.owner?.login;
-				if (typeof login !== "string" || typeof repository.name !== "string") return null;
-				return `${login}/${repository.name}`.toLowerCase();
+				const repository =
+					typeof direct === "object" && direct !== null
+						? direct
+						: typeof viaDiscussion === "object" && viaDiscussion !== null
+							? viaDiscussion
+							: { owner: gqlOptional(record, "owner"), name: gqlOptional(record, "name") };
+				const repo = typeof repository === "object" && repository !== null ? (repository as Record<string, unknown>) : undefined;
+				const login = gqlOptional(gqlOptional(repo, "owner") as Record<string, unknown> | undefined, "login");
+				const name = gqlOptional(repo, "name");
+				if (typeof login !== "string" || typeof name !== "string") return null;
+				return `${login}/${name}`.toLowerCase();
 			}),
 		listRulesets: (fullName) => {
 			const { owner, repo } = split(fullName);
@@ -1042,7 +1060,7 @@ export function scrubGithub(octokit: () => Octokit, holdingRepo: string, opts: {
 		branchProtection: (fullName, branch) => {
 			const { owner, repo } = split(fullName);
 			return req(octokit(), "GET /repos/{owner}/{repo}/branches/{branch}/protection", { owner, repo, branch, ...withSignal(signal()) })
-				.then((res) => res.data as Record<string, unknown>)
+				.then((res) => res.data)
 				.catch((err) => {
 					const status = (err as { status?: number }).status;
 					if (status === 404) return null; // unprotected
@@ -1056,21 +1074,30 @@ export function scrubGithub(octokit: () => Octokit, holdingRepo: string, opts: {
 // ---- The seam's local implementations over the injected client. The pure ones live in
 // src/core/verbs/scrub/; these are small enough to stay beside the seam.
 
+/** The default page-item extraction: an array route's pages ARE the items; the
+ * labels/milestones routes wrap theirs in an object. The checked narrowing (typeof)
+ * sits right here — nothing else casts the response. */
+function defaultItemsOf(data: unknown): unknown[] {
+	if (Array.isArray(data)) return data;
+	if (typeof data !== "object" || data === null) return [];
+	const record = data as Record<string, unknown>; // the checked narrowing (typeof above)
+	const wrapped = record.labels ?? record.milestones;
+	return Array.isArray(wrapped) ? wrapped : [];
+}
+
 async function collectList<R extends keyof Endpoints>(
 	octokit: Octokit,
 	route: R,
 	params: Endpoints[R]["parameters"],
 	signal: { signal: AbortSignal } | undefined,
-	pages = 10
+	pages = 10,
+	itemsOf: (data: Endpoints[R]["response"]["data"]) => unknown[] = defaultItemsOf
 ): Promise<unknown[]> {
 	const items: unknown[] = [];
 	for (let page = 1; page <= pages; page++) {
 		const pageParams = { ...params, per_page: 100, page, ...withSignal(signal) } as Endpoints[R]["parameters"] & SignalOption;
 		const res = await req(octokit, route, pageParams);
-		const data = res.data as unknown;
-		const pageItems = Array.isArray(data)
-			? data
-			: ((data as { labels?: unknown[]; milestones?: unknown[] })?.labels ?? (data as { milestones?: unknown[] })?.milestones ?? []);
+		const pageItems = itemsOf(res.data);
 		items.push(...pageItems);
 		if (pageItems.length < 100) return items;
 	}
@@ -1097,7 +1124,8 @@ async function allIssuesOf(
 			page,
 			...withSignal(signal)
 		});
-		const data = Array.isArray(res.data) ? (res.data as Array<{ number?: unknown; pull_request?: unknown }>) : [];
+		// The map's data IS the issue array; the item shape is checked as it is read.
+		const data = Array.isArray(res.data) ? res.data : [];
 		for (const item of data) {
 			if (typeof item.number !== "number" || item.pull_request !== undefined) continue;
 			count++;
@@ -1123,15 +1151,15 @@ async function issueNodeOf(
 		{ owner, repo, number: issueNumber },
 		signal
 	);
-	const repository = shape<{ databaseId?: unknown; issue?: { id?: unknown; createdAt?: unknown } }>(envelope?.data?.repository);
-	const nodeId = repository?.issue?.id;
-	const repoId = repository?.databaseId;
-	const createdAt = repository?.issue?.createdAt;
-	if (envelope?.errors !== undefined || typeof nodeId !== "string" || typeof repoId !== "number" || typeof createdAt !== "string")
-		throw new GraphqlNoDataError(
-			`the issue's node could not be read (${JSON.stringify(envelope?.errors ?? "no data")})`,
-			(envelope?.errors as Array<Record<string, unknown>>) ?? []
-		);
+	const errors = envelope?.errors;
+	if (envelope === undefined || errors !== undefined)
+		throw new GraphqlNoDataError(`the issue's node could not be read (${JSON.stringify(errors ?? "no data")})`, errors ?? []);
+	// Checked reads: a missing or mistyped field THROWS (fail closed, the round-4 A2).
+	const repository = gqlObject(gqlOptional(envelope.data, "repository"), "repository");
+	const issue = gqlObject(gqlOptional(repository, "issue"), "repository.issue");
+	const nodeId = gqlString(issue, "id", "repository.issue");
+	const repoId = gqlNumber(repository, "databaseId", "repository");
+	const createdAt = gqlString(issue, "createdAt", "repository.issue");
 	return { nodeId, repoId, createdAt };
 }
 
@@ -1155,14 +1183,13 @@ async function transferIssueOf(
 		{ issueId: issueNodeId, repositoryId: targetRepoNodeId },
 		signal
 	);
-	const transfer = shape<{ issue?: { id?: unknown; number?: unknown } }>(envelope?.data?.transferIssue);
-	const nodeId = transfer?.issue?.id;
-	const number = transfer?.issue?.number;
-	if (envelope?.errors !== undefined || typeof nodeId !== "string" || typeof number !== "number")
-		throw new GraphqlNoDataError(
-			`the transfer could not be read (${JSON.stringify(envelope?.errors ?? "no data")})`,
-			(envelope?.errors as Array<Record<string, unknown>>) ?? []
-		);
+	const errors = envelope?.errors;
+	if (envelope === undefined || errors !== undefined)
+		throw new GraphqlNoDataError(`the transfer could not be read (${JSON.stringify(errors ?? "no data")})`, errors ?? []);
+	const transfer = gqlObject(gqlOptional(envelope.data, "transferIssue"), "transferIssue");
+	const issue = gqlObject(gqlOptional(transfer, "issue"), "transferIssue.issue");
+	const nodeId = gqlString(issue, "id", "transferIssue.issue");
+	const number = gqlNumber(issue, "number", "transferIssue.issue");
 	return { nodeId, number };
 }
 
@@ -1191,13 +1218,12 @@ async function transferNodeBack(
 		{ issueId: nodeId, repositoryId: targetRepoNodeId },
 		signal
 	);
-	const transfer = shape<{ issue?: { number?: unknown } }>(envelope?.data?.transferIssue);
-	const number = transfer?.issue?.number;
-	if (envelope?.errors !== undefined || typeof number !== "number")
-		throw new GraphqlNoDataError(
-			`the transfer back could not be read (${JSON.stringify(envelope?.errors ?? "no data")})`,
-			(envelope?.errors as Array<Record<string, unknown>>) ?? []
-		);
+	const errors = envelope?.errors;
+	if (envelope === undefined || errors !== undefined)
+		throw new GraphqlNoDataError(`the transfer back could not be read (${JSON.stringify(errors ?? "no data")})`, errors ?? []);
+	const transfer = gqlObject(gqlOptional(envelope.data, "transferIssue"), "transferIssue");
+	const issue = gqlObject(gqlOptional(transfer, "issue"), "transferIssue.issue");
+	const number = gqlNumber(issue, "number", "transferIssue.issue");
 	return { number, fullName: dest.fullName };
 }
 
@@ -1210,9 +1236,8 @@ async function repoIdentityById(
 ): Promise<RepoIdentity | undefined> {
 	try {
 		const res = await req(octokit, "GET /repositories/{repo_id}", { repo_id: id, ...withSignal(signal) });
-		const data = res.data as { id?: unknown; full_name?: unknown };
-		if (typeof data.id !== "number" || typeof data.full_name !== "string") return undefined;
-		return { id: data.id, fullName: data.full_name };
+		if (typeof res.data.id !== "number" || typeof res.data.full_name !== "string") return undefined;
+		return { id: res.data.id, fullName: res.data.full_name };
 	} catch (err) {
 		if ((err as { status?: number }).status === 404) return undefined;
 		throw err;
@@ -1239,12 +1264,13 @@ async function issueNodeByIdOf(
 	// null for an id that does not exist). Anything else — a server error, a rate limit,
 	// a shape the code does not recognise — must refuse with "outcome unknown", never
 	// masquerade as gone: the callers treat gone as "the earlier write landed".
-	if (envelope?.errors !== undefined) {
-		const notFound = envelope.errors.some((e) => (e as { type?: unknown }).type === "NOT_FOUND");
+	const nodeErrors = envelope?.errors;
+	if (nodeErrors !== undefined) {
+		const notFound = nodeErrors.some((e) => (e as { type?: unknown }).type === "NOT_FOUND");
 		if (!notFound)
 			throw Object.assign(
 				new Error(
-					`the node read gave an unsettled outcome (outcome unknown: ${envelope.errors.map((e) => String((e as { message?: unknown }).message ?? (e as { type?: unknown }).type)).join("; ")})`
+					`the node read gave an unsettled outcome (outcome unknown: ${nodeErrors.map((e) => String((e as { message?: unknown }).message ?? (e as { type?: unknown }).type)).join("; ")})`
 				),
 				{
 					outcomeUnknown: true
@@ -1252,11 +1278,30 @@ async function issueNodeByIdOf(
 			);
 		return undefined; // NOT_FOUND: the node id does not exist
 	}
-	const node = shape<{ id?: unknown; number?: unknown; repository?: { databaseId?: unknown } }>(envelope?.data?.node);
-	if (!node) return undefined; // a clean response with no node: the id does not exist
-	if (typeof node.id !== "string" || typeof node.number !== "number" || typeof node.repository?.databaseId !== "number")
-		throw Object.assign(new Error("the node read gave a shape this broker does not recognise (outcome unknown)"), { outcomeUnknown: true });
-	return { nodeId: node.id, number: node.number, repoDatabaseId: node.repository.databaseId };
+	if (envelope === undefined) throw new Error("the node read gave no envelope (outcome unknown)");
+	const nodeRaw = gqlOptional(envelope.data, "node");
+	if (nodeRaw === null) return undefined; // the docs' node lookup: null = no such id
+	// A MISSING node field (not null) is a mistyped read: fail closed, as an
+	// outcome-unknown refusal — the write that produced this node may have landed, so the
+	// caller must treat it as uncertain, never as gone.
+	try {
+		const node = gqlObject(nodeRaw, "node");
+		const repository = gqlObject(gqlOptional(node, "repository"), "node.repository");
+		return {
+			nodeId: gqlString(node, "id", "node"),
+			number: gqlNumber(node, "number", "node"),
+			repoDatabaseId: gqlNumber(repository, "databaseId", "node.repository")
+		};
+	} catch (err) {
+		if (err instanceof GraphqlReadError)
+			throw Object.assign(
+				new Error(`the node read gave a shape this broker does not recognise (outcome unknown: ${(err as Error).message})`),
+				{
+					outcomeUnknown: true
+				}
+			);
+		throw err;
+	}
 }
 
 /**
@@ -1283,33 +1328,43 @@ async function findTransferredIssueOf(
 	let cursor: string | undefined;
 	for (let page = 0; page < ADOPTION_PAGES; page++) {
 		const envelope = await gql(octokit, query, { owner, repo, cursor }, signal);
-		const repository = shape<{ issues?: { pageInfo?: { hasNextPage?: unknown; endCursor?: unknown }; nodes?: unknown[] } }>(
-			envelope?.data?.repository
-		);
-		const conn = repository?.issues;
-		if (envelope?.errors !== undefined || !conn)
-			throw new GraphqlNoDataError(
-				`holding's issues could not be read (${JSON.stringify(envelope?.errors ?? "no data")})`,
-				(envelope?.errors as Array<Record<string, unknown>>) ?? []
-			);
-		for (const node of (conn.nodes ?? []) as Array<Record<string, unknown>>) {
-			const id = node.id;
-			const number = node.number;
-			if (typeof id !== "string" || typeof number !== "number") continue;
+		const walkErrors = envelope?.errors;
+		if (envelope === undefined || walkErrors !== undefined)
+			throw new GraphqlNoDataError(`holding's issues could not be read (${JSON.stringify(walkErrors ?? "no data")})`, walkErrors ?? []);
+		// Checked reads: a mistyped field throws (fail closed).
+		const repository = gqlObject(gqlOptional(envelope.data, "repository"), "repository");
+		const conn = gqlObject(gqlOptional(repository, "issues"), "repository.issues");
+		const pageInfo = gqlObject(gqlOptional(conn, "pageInfo"), "repository.issues.pageInfo");
+		for (const raw of gqlArray(conn, "nodes", "repository.issues")) {
+			const node = gqlObject(raw, "repository.issues.nodes[]");
+			let id: string;
+			let number: number;
+			try {
+				id = gqlString(node, "id", "node");
+				number = gqlNumber(node, "number", "node");
+			} catch {
+				continue; // a node without an id/number is not a holding issue
+			}
 			if (node.createdAt !== createdAt) continue;
-			const events = ((node.timelineItems as { nodes?: unknown[] })?.nodes ?? []) as Array<Record<string, unknown>>;
-			const fromRepo = events.some((e) => (e.fromRepository as { databaseId?: unknown })?.databaseId === repoId);
+			const timeline = gqlObject(gqlOptional(node, "timelineItems"), "node.timelineItems");
+			const events = gqlArray(timeline, "nodes", "node.timelineItems.nodes");
+			const fromRepo = events.some((e) => {
+				const event = typeof e === "object" && e !== null ? (e as Record<string, unknown>) : undefined;
+				const from = event ? gqlOptional(event, "fromRepository") : undefined;
+				return typeof from === "object" && from !== null && (from as Record<string, unknown>).databaseId === repoId;
+			});
 			if (fromRepo) matches.push({ nodeId: id, number });
 		}
-		if (conn.pageInfo?.hasNextPage !== true) {
+		if (gqlOptional(pageInfo, "hasNextPage") !== true) {
 			if (matches.length === 1) return matches[0]!;
 			if (matches.length > 1)
 				throw new Error(`more than one holding issue came from repo id ${repoId} at ${createdAt} — the adoption is ambiguous`);
 			return undefined;
 		}
-		cursor = typeof conn.pageInfo?.endCursor === "string" ? conn.pageInfo.endCursor : undefined;
-		if (cursor === undefined)
+		const endCursor = gqlOptional(pageInfo, "endCursor");
+		if (typeof endCursor !== "string")
 			throw new Error(`holding's issue list is longer than the walk could follow (no end cursor) — the adoption is incomplete`);
+		cursor = endCursor;
 	}
 	throw new Error(`holding has more than ${ADOPTION_PAGES * 100} issues — the adoption search hit its page cap`);
 }
@@ -1321,11 +1376,11 @@ async function repoNodeIdOf(octokit: Octokit, owner: string, repo: string, signa
 		{ owner, repo },
 		signal
 	);
-	const repository = shape<{ id?: unknown }>(envelope?.data?.repository);
-	const id = repository?.id;
-	if (envelope?.errors !== undefined || typeof id !== "string")
-		throw new Error(`the repo's node id could not be read (${JSON.stringify(envelope?.errors ?? "no data")})`);
-	return id;
+	const idErrors = envelope?.errors;
+	if (envelope === undefined || idErrors !== undefined)
+		throw new Error(`the repo's node id could not be read (${JSON.stringify(idErrors ?? "no data")})`);
+	const repository = gqlObject(gqlOptional(envelope.data, "repository"), "repository");
+	return gqlString(repository, "id", "repository.id");
 }
 
 async function deleteHoldingMarkerOf(
@@ -1364,23 +1419,15 @@ async function issueAtOf(
 			issue_number: number,
 			...withSignal(signal)
 		});
-		const data = res.data as {
-			node_id?: unknown;
-			id?: unknown;
-			number?: unknown;
-			body?: unknown;
-			created_at?: unknown;
-			pull_request?: unknown;
-		};
-		if (typeof data.node_id !== "string" || typeof data.id !== "number" || typeof data.number !== "number")
+		if (typeof res.data.node_id !== "string" || typeof res.data.id !== "number" || typeof res.data.number !== "number")
 			throw new Error(`issue #${number} did not read back with its ids`);
 		return {
 			gone: false,
-			nodeId: data.node_id,
-			id: data.id,
-			number: data.number,
-			body: typeof data.body === "string" ? data.body : null,
-			createdAt: typeof data.created_at === "string" ? data.created_at : ""
+			nodeId: res.data.node_id,
+			id: res.data.id,
+			number: res.data.number,
+			body: typeof res.data.body === "string" ? res.data.body : null,
+			createdAt: typeof res.data.created_at === "string" ? res.data.created_at : ""
 		};
 	} catch (err) {
 		const status = (err as { status?: number }).status;
@@ -1415,16 +1462,7 @@ async function issueArchiveOf(
 		issue_number: number,
 		...withSignal(signal)
 	});
-	const data = res.data as {
-		node_id?: unknown;
-		number?: unknown;
-		title?: unknown;
-		body?: unknown;
-		state?: unknown;
-		created_at?: unknown;
-		closed_at?: unknown;
-		labels?: unknown;
-	};
+	const data = res.data;
 	if (typeof data.node_id !== "string" || typeof data.number !== "number")
 		throw new Error(`issue #${number} did not read back with its ids`);
 	const comments: Array<{ id: number; author: string; body: string; createdAt: string }> = [];
@@ -1437,7 +1475,7 @@ async function issueArchiveOf(
 			page,
 			...withSignal(signal)
 		});
-		const items = Array.isArray(cres.data) ? (cres.data as Array<Record<string, unknown>>) : [];
+		const items = Array.isArray(cres.data) ? cres.data : [];
 		for (const c of items)
 			if (typeof c.id === "number" && typeof c.body === "string")
 				comments.push({
@@ -1479,27 +1517,29 @@ async function issueMetaOf(
 		{ owner, repo, number },
 		signal
 	);
-	const repository = shape<{
-		issue?: { id?: unknown; createdAt?: unknown; comments?: { totalCount?: unknown }; userContentEdits?: { totalCount?: unknown } };
-	}>(envelope?.data?.repository);
-	const issue = repository?.issue;
+	const metaErrors = envelope?.errors;
+	if (envelope === undefined || metaErrors !== undefined)
+		throw new GraphqlNoDataError(
+			`issue #${number}'s metadata could not be read (${JSON.stringify(metaErrors ?? "no data")})`,
+			metaErrors ?? []
+		);
+	// Checked reads: a missing or mistyped field THROWS (fail closed).
+	const repository = gqlObject(gqlOptional(envelope.data, "repository"), "repository");
+	const issue = gqlObject(gqlOptional(repository, "issue"), "repository.issue");
 	// GitHub's Issue.id is a STRING node id (https://docs.github.com/en/graphql/reference/objects#issue);
 	// the caller never uses it here — it is validated, not typed as a number.
-	if (
-		envelope?.errors !== undefined ||
-		!issue ||
-		(typeof issue.id !== "string" && typeof issue.id !== "number") ||
-		typeof issue.createdAt !== "string"
-	)
-		throw new GraphqlNoDataError(
-			`issue #${number}'s metadata could not be read (${JSON.stringify(envelope?.errors ?? "no data")})`,
-			(envelope?.errors as Array<Record<string, unknown>>) ?? []
-		);
+	const id = gqlString(issue, "id", "repository.issue.id");
 	return {
-		id: issue.id as string | number,
-		comments: typeof issue.comments?.totalCount === "number" ? issue.comments.totalCount : 0,
-		userContentEdits: typeof issue.userContentEdits?.totalCount === "number" ? issue.userContentEdits.totalCount : 0,
-		createdAt: issue.createdAt
+		id,
+		comments: (() => {
+			const comments = gqlObject(gqlOptional(issue, "comments"), "repository.issue.comments");
+			return gqlNumber(comments, "totalCount", "repository.issue.comments.totalCount");
+		})(),
+		userContentEdits: (() => {
+			const edits = gqlObject(gqlOptional(issue, "userContentEdits"), "repository.issue.userContentEdits");
+			return gqlNumber(edits, "totalCount", "repository.issue.userContentEdits.totalCount");
+		})(),
+		createdAt: gqlString(issue, "createdAt", "repository.issue.createdAt")
 	};
 }
 
@@ -1513,14 +1553,13 @@ async function repoFactsOf(
 	if (!parsed) throw new Error(`"${fullName}" is not an owner/repo name`);
 	try {
 		const res = await req(octokit, "GET /repos/{owner}/{repo}", { owner: parsed.owner, repo: parsed.repo, ...withSignal(signal) });
-		const data = res.data as { id?: unknown; full_name?: unknown; private?: unknown; created_at?: unknown; has_discussions?: unknown };
-		if (typeof data.id !== "number" || typeof data.full_name !== "string") return undefined;
+		if (typeof res.data.id !== "number" || typeof res.data.full_name !== "string") return undefined;
 		return {
-			id: data.id,
-			fullName: data.full_name,
-			private: data.private === true,
-			createdAt: typeof data.created_at === "string" ? data.created_at : null,
-			hasDiscussions: typeof data.has_discussions === "boolean" ? data.has_discussions : null
+			id: res.data.id,
+			fullName: res.data.full_name,
+			private: res.data.private === true,
+			createdAt: typeof res.data.created_at === "string" ? res.data.created_at : null,
+			hasDiscussions: typeof res.data.has_discussions === "boolean" ? res.data.has_discussions : null
 		};
 	} catch (err) {
 		if ((err as { status?: number }).status === 404) return undefined;
@@ -1566,10 +1605,9 @@ async function repoCreateOf(
 		...(opts.homepage ? { homepage: opts.homepage } : {}),
 		...withSignal(signal)
 	});
-	const data = created.data as { id?: unknown; full_name?: unknown };
-	if (typeof data.id !== "number" || typeof data.full_name !== "string")
+	if (typeof created.data.id !== "number" || typeof created.data.full_name !== "string")
 		throw new Error(`the create response carried no id or full name for ${fullName}`);
-	return { id: data.id, fullName: data.full_name };
+	return { id: created.data.id, fullName: created.data.full_name };
 }
 
 /** The npm-provenance check: the repo's root package.json against the registry. */
@@ -1589,7 +1627,10 @@ async function npmProvenanceOf(
 			path: "package.json",
 			...withSignal(signal)
 		});
-		const raw = (res.data as { content?: unknown; encoding?: unknown }).content;
+		// The contents response is a union (file | dir | symlink | submodule | array): the
+		// discriminant picks the file variant, whose content carries the base64 manifest.
+		const file = Array.isArray(res.data) ? undefined : res.data.type === "file" ? res.data : undefined;
+		const raw = file?.content;
 		if (typeof raw !== "string") return { provenance: false, packages: [] };
 		manifest = JSON.parse(Buffer.from(raw, "base64").toString("utf8")) as { name?: unknown; workspaces?: unknown };
 	} catch (err) {

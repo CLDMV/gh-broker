@@ -144,22 +144,28 @@ export async function readSnapshot(
 	// Custom properties, variables, environments.
 	const props = await req(octokit, "GET /repos/{owner}/{repo}/properties/values", { owner, repo, ...withSignal(opts) });
 	const customProperties = Array.isArray(props.data) ? props.data : [];
-	const variableItems = await collect(
-		octokit,
-		"GET /repos/{owner}/{repo}/actions/variables",
-		{ owner, repo },
-		opts,
-		(data) => (data as { variables?: unknown[] })?.variables ?? []
-	);
+	const variableItems = await collect(octokit, "GET /repos/{owner}/{repo}/actions/variables", { owner, repo }, opts, (data) => {
+		// The checked narrowing (typeof) — this route wraps its items in `variables`.
+		if (Array.isArray(data)) return data;
+		if (typeof data !== "object" || data === null) return [];
+		const record = data as Record<string, unknown>; // the checked narrowing (typeof above)
+		const wrapped = record.variables;
+		return Array.isArray(wrapped) ? wrapped : [];
+	});
 	const variables = { total_count: variableItems.length, variables: variableItems };
 
 	// Environments: the list plus, per environment, its variables (paginated to the cap),
 	// its secret COUNT, its protection rules, and its deployment branch policies — the
 	// detail response's `deployment_branch_policy` plus, when custom, the policies list
 	// (https://docs.github.com/en/rest/deployments/branch-policies).
-	const envItems = await collect(octokit, "GET /repos/{owner}/{repo}/environments", { owner, repo }, opts, (data) =>
-		Array.isArray(data) ? data : ((data as { environments?: unknown[] })?.environments ?? [])
-	);
+	const envItems = await collect(octokit, "GET /repos/{owner}/{repo}/environments", { owner, repo }, opts, (data) => {
+		// The checked narrowing (typeof) — the environments route wraps its items.
+		if (Array.isArray(data)) return data;
+		if (typeof data !== "object" || data === null) return [];
+		const record = data as Record<string, unknown>; // the checked narrowing (typeof above)
+		const wrapped = record.environments;
+		return Array.isArray(wrapped) ? wrapped : [];
+	});
 	const environments: Array<Record<string, unknown>> = [];
 	for (const item of envItems) {
 		const env = item as { name?: unknown };
@@ -175,7 +181,14 @@ export async function readSnapshot(
 			"GET /repos/{owner}/{repo}/environments/{environment_name}/variables",
 			{ owner, repo, environment_name: env.name },
 			opts,
-			(data) => (data as { variables?: unknown[] })?.variables ?? []
+			(data) => {
+				// The checked narrowing (typeof) — this route wraps its items in `variables`.
+				if (Array.isArray(data)) return data;
+				if (typeof data !== "object" || data === null) return [];
+				const record = data as Record<string, unknown>; // the checked narrowing (typeof above)
+				const wrapped = record.variables;
+				return Array.isArray(wrapped) ? wrapped : [];
+			}
 		);
 		const envSecrets = await req(octokit, "GET /repos/{owner}/{repo}/environments/{environment_name}/secrets", {
 			owner,
@@ -185,14 +198,22 @@ export async function readSnapshot(
 			...withSignal(opts)
 		});
 		let branchPolicies: Record<string, unknown> | undefined;
-		const policy = (detail.data as { deployment_branch_policy?: { custom_branch_policies?: unknown } }).deployment_branch_policy;
+		// The map's typed env detail carries deployment_branch_policy.
+		const policy = detail.data.deployment_branch_policy;
 		if (policy?.custom_branch_policies === true) {
 			const policyItems = await collect(
 				octokit,
 				"GET /repos/{owner}/{repo}/environments/{environment_name}/deployment-branch-policies",
 				{ owner, repo, environment_name: env.name },
 				opts,
-				(data) => (data as { branch_policies?: unknown[] })?.branch_policies ?? []
+				(data) => {
+					// The checked narrowing (typeof) — this route wraps its items in `branch_policies`.
+					if (Array.isArray(data)) return data;
+					if (typeof data !== "object" || data === null) return [];
+					const record = data as Record<string, unknown>; // the checked narrowing (typeof above)
+					const wrapped = record.branch_policies;
+					return Array.isArray(wrapped) ? wrapped : [];
+				}
 			);
 			branchPolicies = { total_count: policyItems.length, branch_policies: policyItems };
 		}
@@ -200,7 +221,7 @@ export async function readSnapshot(
 			name: env.name,
 			detail: detail.data,
 			variables: { total_count: envVarItems.length, variables: envVarItems },
-			secretCount: (envSecrets.data as { total_count?: unknown }).total_count,
+			secretCount: envSecrets.data.total_count,
 			...(branchPolicies ? { branchPolicies } : {})
 		});
 	}
@@ -208,7 +229,7 @@ export async function readSnapshot(
 	// Actions permissions (+ the selected-actions list when the policy is "selected").
 	const actionsRes = await req(octokit, "GET /repos/{owner}/{repo}/actions/permissions", { owner, repo, ...withSignal(opts) });
 	const actions: Record<string, unknown> = { permissions: actionsRes.data };
-	if ((actionsRes.data as { allowed_actions?: unknown }).allowed_actions === "selected") {
+	if (actionsRes.data.allowed_actions === "selected") {
 		const selected = await req(octokit, "GET /repos/{owner}/{repo}/actions/permissions/selected-actions", {
 			owner,
 			repo,
@@ -295,13 +316,15 @@ export async function readSnapshot(
 			}
 		];
 		for (const family of families) {
-			const names = await collect(
-				octokit,
-				family.list,
-				{ org: owner },
-				opts,
-				(data) => (data as { secrets?: unknown[]; variables?: unknown[] })?.secrets ?? (data as { variables?: unknown[] })?.variables ?? []
-			);
+			const names = await collect(octokit, family.list, { org: owner }, opts, (data) => {
+				// The checked narrowing (typeof) — the list routes wrap their items in
+				// `secrets` or `variables`.
+				if (Array.isArray(data)) return data;
+				if (typeof data !== "object" || data === null) return [];
+				const record = data as Record<string, unknown>; // the checked narrowing (typeof above)
+				const wrapped = record.secrets ?? record.variables;
+				return Array.isArray(wrapped) ? wrapped : [];
+			});
 			for (const item of names) {
 				const record = item as { name?: unknown };
 				if (typeof record.name !== "string") continue;
@@ -309,23 +332,31 @@ export async function readSnapshot(
 					...family.detailParams(record.name),
 					...withSignal(opts)
 				} as Endpoints[typeof family.detailRoute]["parameters"] & SignalOption);
-				const selected = detail.data as {
-					visibility?: unknown;
-					selected_repositories?: { repositories?: Array<{ id?: unknown }> } | null;
-				};
-				if (selected.visibility !== "selected") continue;
+				// The detail response's union is narrowed by the `visibility` field's presence
+				// (the two secret families carry it; the variables family does not) — no cast.
+				const detailData = detail.data;
+				if (typeof detailData !== "object" || detailData === null) continue;
+				if (!("visibility" in detailData) || detailData.visibility !== "selected") continue;
 				// The selected-repos list is read through the family's own typed repositories
 				// route, paginated fully — the detail response's inline list is only a first
 				// page, so the walk decides.
 				const repos = (
-					(await collect(
+					await collect(
 						octokit,
 						family.reposRoute,
 						family.reposParams(record.name) as Endpoints[typeof family.reposRoute]["parameters"],
 						opts,
-						(data) => (data as { repositories?: unknown[] })?.repositories ?? []
-					)) as Array<{ id?: unknown }>
-				).filter((r) => typeof r.id === "number");
+						(data) => {
+							// The checked narrowing (typeof) — the repositories route wraps its
+							// items in `repositories`.
+							if (Array.isArray(data)) return data;
+							if (typeof data !== "object" || data === null) return [];
+							const record = data as Record<string, unknown>; // the checked narrowing (typeof above)
+							const wrapped = record.repositories;
+							return Array.isArray(wrapped) ? wrapped : [];
+						}
+					)
+				).filter((r): r is { id: number } => typeof r === "object" && r !== null && typeof (r as { id?: unknown }).id === "number");
 				if (repos.some((r) => r.id === repoId)) family.into.push(record.name);
 			}
 		}
