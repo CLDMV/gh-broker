@@ -52,7 +52,8 @@ import {
 	type ScrubRecord,
 	type ScrubReservation,
 	type ScrubState,
-	type SessionRecord
+	type SessionRecord,
+	type HaltRecord
 } from "./types.ts";
 import type { RepoIdentity } from "../core/verbs/scrub/repo-id.ts";
 import type { HoldingMarker } from "../core/verbs/scrub/holding-lock.ts";
@@ -108,6 +109,8 @@ export interface ScrubServiceOptions {
 	 * the store mutex released. Defaults to a real timer.
 	 */
 	sleep?: (ms: number) => Promise<void>;
+	/** The holding repo's full name (§4a): holding_delete's archive reads it by name. */
+	holdingRepo?: string;
 }
 
 /** What the open's FIRST section hands back: the chain and lock state, and the spent code. */
@@ -154,6 +157,7 @@ export class ScrubService implements ScrubVerbs {
 	 * here after its durable write and before the call, so parallel chains stay inside
 	 * GitHub's secondary limit. */
 	private readonly pacer: Pacer;
+	private readonly holdingRepoName: string | undefined;
 	/**
 	 * Reservations whose code was spent but whose spend could not be recorded durably: every
 	 * later consume is refused in-process (the disk may still hold them pending). Process-local.
@@ -175,6 +179,7 @@ export class ScrubService implements ScrubVerbs {
 		this.now = options.now ?? Date.now;
 		this.sleep = options.sleep ?? ((ms) => new Promise((resolve) => setTimeout(resolve, ms)));
 		this.pacer = new Pacer(this.limits.hourlyWriteCap, this.limits.pacingSeconds, this.now, this.sleep);
+		this.holdingRepoName = options.holdingRepo;
 	}
 
 	async handle(rawArgs: Record<string, unknown>, caller: Caller): Promise<ScrubCallOutcome> {
@@ -231,6 +236,18 @@ export class ScrubService implements ScrubVerbs {
 				return this.repoCreate(rawArgs, caller);
 			case "settings_restore":
 				return this.settingsRestore(rawArgs, caller);
+			case "issue_transfer_back":
+				return this.issueTransferBack(rawArgs, caller);
+			case "issue_rebuild":
+				return this.issueRebuild(rawArgs, caller);
+			case "comment_rebuild":
+				return this.commentRebuild(rawArgs, caller);
+			case "placeholder_create":
+				return this.placeholderCreate(rawArgs, caller);
+			case "placeholder_delete":
+				return this.placeholderDelete(rawArgs, caller);
+			case "holding_delete":
+				return this.holdingDelete(rawArgs, caller);
 			case "lock_release":
 				return this.lockRelease(rawArgs);
 			default:
@@ -3055,6 +3072,768 @@ export class ScrubService implements ScrubVerbs {
 			this.writeChain(state, scope2.scrub.scrubId, { ...scope2.chain, sessions });
 			return spentSession;
 		});
+	}
+
+	/** The walk's marker format (design #291 §4c, Number-consuming actions):
+	 * `<!-- repo-scrub <kind> <chain> <original number> <nonce> -->`. The nonce is the
+	 * chain's own secret, so a body from the agent cannot fake one. */
+	private marker(kind: "rebuild" | "placeholder", chain: ChainRecord, originalNumber: number): string {
+		return `<!-- repo-scrub ${kind} ${chain.oldName} ${originalNumber} ${chain.nonce} -->`;
+	}
+
+	/** Whether a body carries THIS chain's marker of the kind and original number (the
+	 * nonce must match — a fake marker without it is just text). */
+	private hasMarker(body: string | null, kind: "rebuild" | "placeholder", chain: ChainRecord, originalNumber: number): boolean {
+		if (body === null) return false;
+		return body.includes(this.marker(kind, chain, originalNumber));
+	}
+
+	/**
+	 * Halt the chain durably (a short section) and refuse, naming the resume recovery.
+	 * The halt record carries what `resume --accept-shift` applies (design #291 §4c).
+	 */
+	private async haltChain(
+		scope: { scrub: ScrubRecord; chain: ChainRecord },
+		caller: Caller,
+		action: string,
+		context: ScrubAudit,
+		tokenHash: string,
+		halt: HaltRecord,
+		why: string
+	): Promise<never> {
+		await this.store.run(() => {
+			const state = this.mustRead();
+			const scope2 = this.resolveActionScope(state, caller, action);
+			const sectionContext: ScrubAudit = { ...context, scrubId: scope2.scrub.scrubId };
+			this.requireToken(scope2, tokenHash, sectionContext);
+			this.writeChain(state, scope2.scrub.scrubId, { ...scope2.chain, halt });
+		});
+		throw new ScrubRefusal(
+			`${why} The chain is halted; the recovery is root's "sudo gh-broker scrub resume ${scope.chain.oldName} --accept-shift"`,
+			{ scrub: context }
+		);
+	}
+
+	/**
+	 * The number-consuming pre-check (design #291 §4c, B3): GET issue `nextNumber` in the
+	 * session repo. Absent: proceed. Present and ours — the expected transfer node, or an
+	 * issue carrying this chain's marker of the pending kind for this number, created
+	 * after the create attempt — adopt it and advance `nextNumber` without calling again.
+	 * Present and not ours, or a 410 (a deleted issue still holds its number): halt.
+	 * Returns whether the pending action already landed (the caller records it and
+	 * returns, never calling upstream again).
+	 */
+	private async preCheckNumber(
+		scope: { scrub: ScrubRecord; chain: ChainRecord },
+		caller: Caller,
+		action: string,
+		context: ScrubAudit,
+		tokenHash: string,
+		intent: "transfer-back" | "rebuild" | "placeholder",
+		expectedNumber: number,
+		expectedNode: string | undefined
+	): Promise<boolean> {
+		const chain = scope.chain;
+		const at = await this.github!.issueAt(chain.oldName, expectedNumber);
+		if (at === undefined) return false; // the number is free: proceed
+		const attempted = chain.create.attempted ? Date.parse(chain.create.attempted) - 120_000 : Number.NEGATIVE_INFINITY;
+		if (at.gone) {
+			return this.haltChain(
+				scope,
+				caller,
+				action,
+				context,
+				tokenHash,
+				{
+					at: iso(this.now()),
+					reason: `a deleted issue still holds number ${expectedNumber} in ${chain.oldName} (410)`,
+					kind: "gone",
+					expected: expectedNumber,
+					intent
+				},
+				`number ${expectedNumber} is held by a deleted issue (410)`
+			);
+		}
+		const original = expectedNumber - chain.offset;
+		if (intent === "transfer-back" && expectedNode !== undefined && at.nodeId === expectedNode) return true; // the transfer landed: adopt
+		if (
+			(intent === "rebuild" || intent === "placeholder") &&
+			this.hasMarker(at.body, intent, chain, original) &&
+			Date.parse(at.createdAt) >= attempted
+		)
+			return true; // our issue is already there: adopt
+		return this.haltChain(
+			scope,
+			caller,
+			action,
+			context,
+			tokenHash,
+			{
+				at: iso(this.now()),
+				reason: `issue #${expectedNumber} in ${chain.oldName} is not this chain's ${intent} (node ${at.nodeId})`,
+				kind: "foreign",
+				expected: expectedNumber,
+				nodeId: at.nodeId,
+				intent
+			},
+			`issue #${expectedNumber} in the recreated repo is not ours (a foreign issue took the number)`
+		);
+	}
+
+	/** B1 after the create: the live repo must be the chain's recorded new id. */
+	private async requireNewIdentity(scope: { scrub: ScrubRecord; chain: ChainRecord }, action: string, context: ScrubAudit): Promise<void> {
+		if (scope.chain.newId === null) throw new ScrubRefusal("the chain has no new id — repo_create runs first", { scrub: context });
+		const live = await this.readForOpen(
+			action,
+			context,
+			() => this.github!.identity(scope.chain.oldName),
+			(err) => `the repo could not be read (${err.message})`
+		);
+		if (!live || live.id !== scope.chain.newId)
+			throw new ScrubRefusal(`the repo at ${scope.chain.oldName} is not the chain's recorded new id ${scope.chain.newId}`, {
+				scrub: context
+			});
+	}
+
+	/**
+	 * Whether the walk is done (design #291 §4c, the walked definition): every number up
+	 * to the highest the chain must preserve is consumed, every moved-out node is
+	 * transferred back or rebuilt (pending or done), and no placeholder remains.
+	 */
+	private walkComplete(chain: ChainRecord): boolean {
+		const highestMovedOut = Math.max(0, ...Object.values(chain.movedOut).map((m) => m.originalNumber));
+		const bound = Math.max(chain.maxNumber, highestMovedOut) + chain.offset;
+		if (chain.nextNumber <= bound) return false;
+		if (chain.placeholders.length > 0) return false;
+		return Object.values(chain.movedOut).every((m) => m.resolution !== "in-holding");
+	}
+
+	/**
+	 * `issue_transfer_back` (design #291 §4c): transfer one in-holding issue of this chain
+	 * back to the recreated repo. The original number plus the accepted offset must equal
+	 * `nextNumber`; the pre-check adopts a transfer that already landed; the node must
+	 * live on holding (N1); the landed number must equal `nextNumber` (N6) — anything else
+	 * halts the chain for root's `--accept-shift`.
+	 */
+	private async issueTransferBack(rawArgs: Record<string, unknown>, caller: Caller): Promise<ScrubCallOutcome> {
+		const action = "issue_transfer_back";
+		const token = str(rawArgs.scrubToken);
+		const original = typeof rawArgs.originalNumber === "number" ? rawArgs.originalNumber : Number(rawArgs.originalNumber);
+		if (!token) throw new ScrubRefusal(`scrub ${action} needs "scrubToken"`, { scrub: { action } });
+		if (typeof original !== "number" || !Number.isInteger(original) || original <= 0)
+			throw new ScrubRefusal("scrub issue_transfer_back needs an integer originalNumber", { scrub: { action } });
+		const tokenHash = hashToken(token);
+		const pre = this.store.read();
+		if (!pre.ok)
+			throw new ScrubRefusal('scrub\'s state file became unreadable: ask the user to run "sudo gh-broker scrub reset". Nothing was run.', {
+				scrub: { action }
+			});
+		const scope = this.resolveActionScope(pre.state, caller, action);
+		const context: ScrubAudit = { action, scrubId: scope.scrub.scrubId, chain: scope.chain.oldName, target: scope.chain.oldName };
+		this.requireToken(scope, tokenHash, context);
+		if (scope.chain.phase !== "created")
+			throw new ScrubRefusal(`the walk runs in the created phase (the chain is ${scope.chain.phase})`, { scrub: context });
+		if (scope.chain.newId === null) throw new ScrubRefusal("the chain has no new id — repo_create runs first", { scrub: context });
+		const entry = Object.entries(scope.chain.movedOut).find(
+			([, m]) => m.originalNumber === original && (m.resolution === "in-holding" || m.resolution === "rebuilt-pending")
+		);
+		const pending = scope.chain.movedOut[`pending:${original}`];
+		if (!entry && !pending) throw new ScrubRefusal(`no in-holding issue of this chain has original number ${original}`, { scrub: context });
+		const sourceNodeId = entry ? entry[0] : String(original);
+		if (original + scope.chain.offset !== scope.chain.nextNumber)
+			throw new ScrubRefusal(
+				`issue #${original} is not next in the walk: nextNumber is ${scope.chain.nextNumber} (offset ${scope.chain.offset}) — the walk goes in number order`,
+				{ scrub: context }
+			);
+		await this.requireNewIdentity(scope, action, context);
+		const spentSession = await this.spendInAction(scope, caller, action, context, tokenHash, "transfersBack");
+		// The node must live on holding (N1) — a node that moved elsewhere is refused.
+		const node = await this.readForOpen(
+			action,
+			context,
+			() => this.github!.issueNodeById(sourceNodeId),
+			(err) => `the issue's node could not be read (${err.message})`
+		);
+		const holdingDatabaseId = this.repoIds()?.holdingId;
+		if (holdingDatabaseId === undefined)
+			throw new ScrubRefusal("the holding repo's id is not resolved — refusing fail closed", { scrub: context });
+		if (node && node.repoDatabaseId !== holdingDatabaseId)
+			throw new ScrubRefusal(`issue #${original} (node ${sourceNodeId}) is not on holding (its repo is id ${node.repoDatabaseId})`, {
+				scrub: context
+			});
+		// B3: has the transfer already landed?
+		if (await this.preCheckNumber(scope, caller, action, context, tokenHash, "transfer-back", scope.chain.nextNumber, sourceNodeId)) {
+			const landed = scope.chain.nextNumber;
+			await this.store.run(() => {
+				const state = this.mustRead();
+				const scope2 = this.resolveActionScope(state, caller, action);
+				const movedOut = { ...scope2.chain.movedOut };
+				delete movedOut[`pending:${sourceNodeId}`];
+				movedOut[sourceNodeId] = {
+					originalNumber: original,
+					resolution: "transferred-back",
+					createdAt: entry?.[1].createdAt,
+					landedNumber: landed
+				};
+				this.writeChain(state, scope2.scrub.scrubId, { ...scope2.chain, movedOut, nextNumber: landed + 1 });
+			});
+			this.manualLine(scope.scrub.scrubId, scope.chain, `issue #${original} landed as #${landed} (adopted from an earlier transfer)`);
+			return { result: { transferred: original, landed, adopted: true, phase: "created" }, audit: context };
+		}
+		await this.pacer.acquire();
+		let landed: number;
+		try {
+			const transferred = await this.github!.transferNode(sourceNodeId, scope.chain.newId!);
+			landed = transferred.number;
+		} catch (err) {
+			if (this.isRefundable(err)) {
+				await this.refundBudget(scope.scrub.scrubId, scope.chain, spentSession, "transfersBack");
+				throw new ScrubRefusal(
+					`the transfer back of #${original} failed (${(err as Error).message}) — nothing was written, and the op is refunded`,
+					{
+						scrub: context
+					}
+				);
+			}
+			throw err; // the transfer MAY have landed: the pre-check adopts it next call
+		}
+		if (landed !== scope.chain.nextNumber) {
+			await this.haltChain(
+				scope,
+				caller,
+				action,
+				context,
+				tokenHash,
+				{
+					at: iso(this.now()),
+					reason: `the transfer back of #${original} landed on #${landed}, not #${scope.chain.nextNumber}`,
+					kind: "shift",
+					intent: "transfer-back",
+					expected: scope.chain.nextNumber,
+					landed,
+					nodeId: sourceNodeId,
+					originalNumber: original
+				},
+				`issue #${original} landed on #${landed}, not the expected #${scope.chain.nextNumber}`
+			);
+		}
+		await this.store.run(() => {
+			const state = this.mustRead();
+			const scope2 = this.resolveActionScope(state, caller, action);
+			const movedOut = { ...scope2.chain.movedOut };
+			delete movedOut[`pending:${sourceNodeId}`];
+			movedOut[sourceNodeId] = {
+				originalNumber: original,
+				resolution: "transferred-back",
+				createdAt: entry?.[1].createdAt,
+				landedNumber: landed
+			};
+			const nextNumber = landed + 1;
+			const phase = this.walkComplete({ ...scope2.chain, movedOut, nextNumber }) ? "walked" : scope2.chain.phase;
+			this.writeChain(state, scope2.scrub.scrubId, { ...scope2.chain, movedOut, nextNumber, phase });
+		});
+		this.manualLine(scope.scrub.scrubId, scope.chain, `issue #${original} landed as #${landed}`);
+		return { result: { transferred: original, landed, phase: this.walkComplete(scope.chain) ? "walked" : "created" }, audit: context };
+	}
+
+	/**
+	 * `issue_rebuild` (design #291 §4c): recreate one issue as a NEW issue in the
+	 * recreated repo — for issues with leaks that must never be transferred back. The
+	 * original number plus the offset must equal `nextNumber`; the body carries the
+	 * broker's hidden marker (kind, chain, original number, nonce); the landed number is
+	 * checked (N6) and the original is marked rebuilt-pending. A number is transferred
+	 * back or rebuilt, never both (N1).
+	 */
+	private async issueRebuild(rawArgs: Record<string, unknown>, caller: Caller): Promise<ScrubCallOutcome> {
+		const action = "issue_rebuild";
+		const token = str(rawArgs.scrubToken);
+		const original = typeof rawArgs.original_number === "number" ? rawArgs.original_number : Number(rawArgs.original_number);
+		const title = typeof rawArgs.title === "string" ? rawArgs.title : undefined;
+		const body = typeof rawArgs.body === "string" ? rawArgs.body : undefined;
+		if (!token) throw new ScrubRefusal(`scrub ${action} needs "scrubToken"`, { scrub: { action } });
+		if (typeof original !== "number" || !Number.isInteger(original) || original <= 0 || title === undefined || body === undefined)
+			throw new ScrubRefusal('scrub issue_rebuild needs integer "original_number" and non-empty "title" and "body"', { scrub: { action } });
+		const tokenHash = hashToken(token);
+		const pre = this.store.read();
+		if (!pre.ok)
+			throw new ScrubRefusal('scrub\'s state file became unreadable: ask the user to run "sudo gh-broker scrub reset". Nothing was run.', {
+				scrub: { action }
+			});
+		const scope = this.resolveActionScope(pre.state, caller, action);
+		const context: ScrubAudit = { action, scrubId: scope.scrub.scrubId, chain: scope.chain.oldName, target: scope.chain.oldName };
+		this.requireToken(scope, tokenHash, context);
+		if (scope.chain.phase !== "created")
+			throw new ScrubRefusal(`the walk runs in the created phase (the chain is ${scope.chain.phase})`, { scrub: context });
+		if (scope.chain.newId === null) throw new ScrubRefusal("the chain has no new id — repo_create runs first", { scrub: context });
+		const entry = Object.entries(scope.chain.movedOut).find(([, m]) => m.originalNumber === original && m.resolution === "in-holding");
+		if (!entry) throw new ScrubRefusal(`no in-holding issue of this chain has original number ${original}`, { scrub: context });
+		if (original + scope.chain.offset !== scope.chain.nextNumber)
+			throw new ScrubRefusal(
+				`issue #${original} is not next in the walk: nextNumber is ${scope.chain.nextNumber} (offset ${scope.chain.offset}) — the walk goes in number order`,
+				{ scrub: context }
+			);
+		await this.requireNewIdentity(scope, action, context);
+		const spentSession = await this.spendInAction(scope, caller, action, context, tokenHash, "rebuilds");
+		if (await this.preCheckNumber(scope, caller, action, context, tokenHash, "rebuild", scope.chain.nextNumber, undefined)) {
+			const landed = scope.chain.nextNumber;
+			const at = await this.github!.issueAt(scope.chain.oldName, landed);
+			const nodeId = at && !at.gone ? at.nodeId : "";
+			await this.store.run(() => {
+				const state = this.mustRead();
+				const scope2 = this.resolveActionScope(state, caller, action);
+				// The ORIGINAL node (in holding) is marked rebuilt-pending; the rebuilt issue's
+				// node id lands in the rebuilt map (N1: a number is rebuilt, never both).
+				const movedOut = {
+					...scope2.chain.movedOut,
+					[entry[0]!]: { ...entry[1]!, resolution: "rebuilt-pending" as const, landedNumber: landed }
+				};
+				this.writeChain(state, scope2.scrub.scrubId, {
+					...scope2.chain,
+					movedOut,
+					rebuilt: { ...scope2.chain.rebuilt, [String(original)]: nodeId },
+					nextNumber: landed + 1
+				});
+			});
+			this.manualLine(scope.scrub.scrubId, scope.chain, `issue #${original} rebuilt as #${landed} (adopted from an earlier rebuild)`);
+			return { result: { rebuilt: original, landed, adopted: true, phase: "created" }, audit: context };
+		}
+		await this.pacer.acquire();
+		let landed: number;
+		let nodeId: string;
+		try {
+			const created = await this.github!.createIssue(
+				scope.chain.oldName,
+				title,
+				`${body}\n\n${this.marker("rebuild", scope.chain, original)}`
+			);
+			landed = created.number;
+			nodeId = created.nodeId;
+		} catch (err) {
+			if (this.isRefundable(err)) {
+				await this.refundBudget(scope.scrub.scrubId, scope.chain, spentSession, "rebuilds");
+				throw new ScrubRefusal(
+					`the rebuild of #${original} failed (${(err as Error).message}) — nothing was written, and the op is refunded`,
+					{
+						scrub: context
+					}
+				);
+			}
+			throw err; // the rebuild MAY have landed: the pre-check adopts it next call
+		}
+		if (landed !== scope.chain.nextNumber) {
+			await this.haltChain(
+				scope,
+				caller,
+				action,
+				context,
+				tokenHash,
+				{
+					at: iso(this.now()),
+					reason: `the rebuild of #${original} landed on #${landed}, not #${scope.chain.nextNumber}`,
+					kind: "shift",
+					intent: "rebuild",
+					expected: scope.chain.nextNumber,
+					landed,
+					nodeId,
+					originalNumber: original
+				},
+				`the rebuild of #${original} landed on #${landed}, not the expected #${scope.chain.nextNumber}`
+			);
+		}
+		await this.store.run(() => {
+			const state = this.mustRead();
+			const scope2 = this.resolveActionScope(state, caller, action);
+			const nextNumber = landed + 1;
+			// The ORIGINAL node (in holding) is marked rebuilt-pending; the rebuilt issue's
+			// node id lands in the rebuilt map (N1: a number is rebuilt, never both).
+			const movedOut = {
+				...scope2.chain.movedOut,
+				[entry[0]!]: { ...entry[1]!, resolution: "rebuilt-pending" as const, landedNumber: landed }
+			};
+			const phase = this.walkComplete({ ...scope2.chain, movedOut, nextNumber }) ? "walked" : scope2.chain.phase;
+			this.writeChain(state, scope2.scrub.scrubId, {
+				...scope2.chain,
+				movedOut,
+				rebuilt: { ...scope2.chain.rebuilt, [String(original)]: nodeId },
+				nextNumber,
+				phase
+			});
+		});
+		this.manualLine(scope.scrub.scrubId, scope.chain, `issue #${original} rebuilt as #${landed}`);
+		return { result: { rebuilt: original, landed, phase: this.walkComplete(scope.chain) ? "walked" : "created" }, audit: context };
+	}
+
+	/**
+	 * `comment_rebuild` (design #291 §4c): recreate one comment on an issue this chain
+	 * rebuilt. Each comment carries the hidden marker `<!-- repo-scrub comment <chain>
+	 * <n> <seq> -->`, so a retry after an uncertain outcome finds its own comment instead
+	 * of posting a duplicate. The original number is mapped through the chain's records.
+	 */
+	private async commentRebuild(rawArgs: Record<string, unknown>, caller: Caller): Promise<ScrubCallOutcome> {
+		const action = "comment_rebuild";
+		const token = str(rawArgs.scrubToken);
+		const original = typeof rawArgs.issue_number === "number" ? rawArgs.issue_number : Number(rawArgs.issue_number);
+		const body = typeof rawArgs.body === "string" ? rawArgs.body : undefined;
+		if (!token) throw new ScrubRefusal(`scrub ${action} needs "scrubToken"`, { scrub: { action } });
+		if (typeof original !== "number" || !Number.isInteger(original) || original <= 0 || body === undefined)
+			throw new ScrubRefusal('scrub comment_rebuild needs integer "issue_number" and non-empty "body"', { scrub: { action } });
+		const tokenHash = hashToken(token);
+		const pre = this.store.read();
+		if (!pre.ok)
+			throw new ScrubRefusal('scrub\'s state file became unreadable: ask the user to run "sudo gh-broker scrub reset". Nothing was run.', {
+				scrub: { action }
+			});
+		const scope = this.resolveActionScope(pre.state, caller, action);
+		const context: ScrubAudit = { action, scrubId: scope.scrub.scrubId, chain: scope.chain.oldName, target: scope.chain.oldName };
+		this.requireToken(scope, tokenHash, context);
+		if (scope.chain.phase !== "created" && scope.chain.phase !== "walked")
+			throw new ScrubRefusal(`comment_rebuild runs in the created or walked phase (the chain is ${scope.chain.phase})`, { scrub: context });
+		if (scope.chain.newId === null) throw new ScrubRefusal("the chain has no new id — repo_create runs first", { scrub: context });
+		// Only an issue this chain REBUILT carries comments to rebuild: the mapping is the
+		// rebuilt map (original number → the rebuilt node id), shifted numbers included.
+		const landedNode = scope.chain.rebuilt[String(original)];
+		if (!landedNode) throw new ScrubRefusal(`issue #${original} is not one this chain rebuilt`, { scrub: context });
+		const landedRecord = Object.values(scope.chain.movedOut).find((m) => m.originalNumber === original);
+		const landedNumber = landedRecord?.landedNumber;
+		if (landedNumber === undefined)
+			throw new ScrubRefusal(`issue #${original}'s landed number is not recorded — the walk has not reached it`, { scrub: context });
+		await this.requireNewIdentity(scope, action, context);
+		const spentSession = await this.spendInAction(scope, caller, action, context, tokenHash, "rebuildComments");
+		// The seq is the count of this chain's own comment markers on the issue, plus one —
+		// so a retry (whose POST may have landed) looks for exactly its own marker.
+		const seq =
+			(
+				await this.readForOpen(
+					action,
+					context,
+					() => this.github!.issueComments(scope.chain.oldName, landedNumber),
+					(err) => `the issue's comments could not be read (${err.message})`
+				)
+			).filter((c) => c.body.includes(`repo-scrub comment ${scope.chain.oldName} ${original}`) && c.body.includes(scope.chain.nonce))
+				.length + 1;
+		const marked = `${body}\n\n<!-- repo-scrub comment ${scope.chain.oldName} ${original} ${seq} ${scope.chain.nonce} -->`;
+		await this.pacer.acquire();
+		try {
+			const posted = await this.github!.addComment(scope.chain.oldName, landedNumber, marked);
+			return { result: { comment: original, seq, commentId: posted.id, phase: scope.chain.phase }, audit: context };
+		} catch (err) {
+			if (this.isRefundable(err)) {
+				await this.refundBudget(scope.scrub.scrubId, scope.chain, spentSession, "rebuildComments");
+				throw new ScrubRefusal(`the comment rebuild failed (${(err as Error).message}) — nothing was written, and the op is refunded`, {
+					scrub: context
+				});
+			}
+			// Not refundable: the comment MAY have landed with this seq. The retry's marker
+			// check adopts it instead of posting a duplicate.
+			throw err;
+		}
+	}
+
+	/**
+	 * `placeholder_create` (design #291 §4c): hold a number that no moved-out issue will
+	 * claim (a PR's number, or a gap), so the walk preserves the sequence. Only while
+	 * `nextNumber` is within the bound the chain must preserve (M2), with the pre-check
+	 * (B3) and the landed number checked (N6).
+	 */
+	private async placeholderCreate(rawArgs: Record<string, unknown>, caller: Caller): Promise<ScrubCallOutcome> {
+		const action = "placeholder_create";
+		const token = str(rawArgs.scrubToken);
+		const title = typeof rawArgs.title === "string" ? rawArgs.title : undefined;
+		if (!token) throw new ScrubRefusal(`scrub ${action} needs "scrubToken"`, { scrub: { action } });
+		if (title === undefined) throw new ScrubRefusal('scrub placeholder_create needs a "title"', { scrub: { action } });
+		const tokenHash = hashToken(token);
+		const pre = this.store.read();
+		if (!pre.ok)
+			throw new ScrubRefusal('scrub\'s state file became unreadable: ask the user to run "sudo gh-broker scrub reset". Nothing was run.', {
+				scrub: { action }
+			});
+		const scope = this.resolveActionScope(pre.state, caller, action);
+		const context: ScrubAudit = { action, scrubId: scope.scrub.scrubId, chain: scope.chain.oldName, target: scope.chain.oldName };
+		this.requireToken(scope, tokenHash, context);
+		if (scope.chain.phase !== "created")
+			throw new ScrubRefusal(`the walk runs in the created phase (the chain is ${scope.chain.phase})`, { scrub: context });
+		if (scope.chain.newId === null) throw new ScrubRefusal("the chain has no new id — repo_create runs first", { scrub: context });
+		const original = scope.chain.nextNumber - scope.chain.offset;
+		const claimed = Object.values(scope.chain.movedOut).some((m) => m.originalNumber === original);
+		if (claimed)
+			throw new ScrubRefusal(
+				`number ${original} already has a moved-out node — issue_transfer_back or issue_rebuild claims it, not a placeholder`,
+				{
+					scrub: context
+				}
+			);
+		const highestMovedOut = Math.max(0, ...Object.values(scope.chain.movedOut).map((m) => m.originalNumber));
+		const bound = Math.max(scope.chain.maxNumber, highestMovedOut) + scope.chain.offset;
+		if (scope.chain.nextNumber > bound)
+			throw new ScrubRefusal(
+				`number ${original} is past the highest number the chain must preserve (${bound}) — no placeholder goes there`,
+				{
+					scrub: context
+				}
+			);
+		await this.requireNewIdentity(scope, action, context);
+		const spentSession = await this.spendInAction(scope, caller, action, context, tokenHash, "placeholders");
+		if (await this.preCheckNumber(scope, caller, action, context, tokenHash, "placeholder", scope.chain.nextNumber, undefined)) {
+			const landed = scope.chain.nextNumber;
+			const at = await this.github!.issueAt(scope.chain.oldName, landed);
+			const nodeId = at && !at.gone ? at.nodeId : "";
+			await this.store.run(() => {
+				const state = this.mustRead();
+				const scope2 = this.resolveActionScope(state, caller, action);
+				this.writeChain(state, scope2.scrub.scrubId, {
+					...scope2.chain,
+					placeholders: [...scope2.chain.placeholders, nodeId],
+					nextNumber: landed + 1
+				});
+			});
+			return { result: { placeholder: original, landed, adopted: true, phase: "created" }, audit: context };
+		}
+		await this.pacer.acquire();
+		let landed: number;
+		let nodeId: string;
+		try {
+			const created = await this.github!.createIssue(scope.chain.oldName, title, this.marker("placeholder", scope.chain, original));
+			landed = created.number;
+			nodeId = created.nodeId;
+		} catch (err) {
+			if (this.isRefundable(err)) {
+				await this.refundBudget(scope.scrub.scrubId, scope.chain, spentSession, "placeholders");
+				throw new ScrubRefusal(
+					`the placeholder at #${original} failed (${(err as Error).message}) — nothing was written, and the op is refunded`,
+					{
+						scrub: context
+					}
+				);
+			}
+			throw err; // the placeholder MAY have landed: the pre-check adopts it next call
+		}
+		if (landed !== scope.chain.nextNumber) {
+			await this.haltChain(
+				scope,
+				caller,
+				action,
+				context,
+				tokenHash,
+				{
+					at: iso(this.now()),
+					reason: `the placeholder for #${original} landed on #${landed}, not #${scope.chain.nextNumber}`,
+					kind: "shift",
+					intent: "placeholder",
+					expected: scope.chain.nextNumber,
+					landed,
+					nodeId,
+					originalNumber: original
+				},
+				`the placeholder landed on #${landed}, not the expected #${scope.chain.nextNumber}`
+			);
+		}
+		await this.store.run(() => {
+			const state = this.mustRead();
+			const scope2 = this.resolveActionScope(state, caller, action);
+			const nextNumber = landed + 1;
+			const phase = this.walkComplete({ ...scope2.chain, placeholders: [...scope2.chain.placeholders, nodeId], nextNumber })
+				? "walked"
+				: scope2.chain.phase;
+			this.writeChain(state, scope2.scrub.scrubId, {
+				...scope2.chain,
+				placeholders: [...scope2.chain.placeholders, nodeId],
+				nextNumber,
+				phase
+			});
+		});
+		return { result: { placeholder: original, landed, phase: this.walkComplete(scope.chain) ? "walked" : "created" }, audit: context };
+	}
+
+	/**
+	 * `placeholder_delete` (design #291 §4c): delete one placeholder this chain created —
+	 * only while it has no comments and no user content edits, and was created after the
+	 * create attempt. All placeholders must be gone before the chain reaches walked.
+	 */
+	private async placeholderDelete(rawArgs: Record<string, unknown>, caller: Caller): Promise<ScrubCallOutcome> {
+		const action = "placeholder_delete";
+		const token = str(rawArgs.scrubToken);
+		const node = str(rawArgs.node);
+		if (!token) throw new ScrubRefusal(`scrub ${action} needs "scrubToken"`, { scrub: { action } });
+		if (!node) throw new ScrubRefusal(`scrub placeholder_delete needs the placeholder's "node" id`, { scrub: { action } });
+		const tokenHash = hashToken(token);
+		const pre = this.store.read();
+		if (!pre.ok)
+			throw new ScrubRefusal('scrub\'s state file became unreadable: ask the user to run "sudo gh-broker scrub reset". Nothing was run.', {
+				scrub: { action }
+			});
+		const scope = this.resolveActionScope(pre.state, caller, action);
+		const context: ScrubAudit = { action, scrubId: scope.scrub.scrubId, chain: scope.chain.oldName, target: scope.chain.oldName };
+		this.requireToken(scope, tokenHash, context);
+		if (scope.chain.phase !== "created")
+			throw new ScrubRefusal(`placeholder_delete runs in the created phase (the chain is ${scope.chain.phase})`, { scrub: context });
+		if (scope.chain.newId === null) throw new ScrubRefusal("the chain has no new id — repo_create runs first", { scrub: context });
+		if (!scope.chain.placeholders.includes(node))
+			throw new ScrubRefusal(`node ${node} is not a placeholder this chain created`, { scrub: context });
+		await this.requireNewIdentity(scope, action, context);
+		const spentSession = await this.spendInAction(scope, caller, action, context, tokenHash, "placeholderDeletes");
+		// The node read gives the placeholder's number in the recreated repo.
+		const nodeRead = await this.readForOpen(
+			action,
+			context,
+			() => this.github!.issueNodeById(node),
+			(err) => `the placeholder's node could not be read (${err.message})`
+		);
+		if (!nodeRead) throw new ScrubRefusal(`the placeholder (node ${node}) is gone from the recreated repo already`, { scrub: context });
+		const metaRead = await this.readForOpen(
+			action,
+			context,
+			() => this.github!.issueMeta(scope.chain.oldName, nodeRead.number),
+			(err) => `the placeholder's metadata could not be read (${err.message})`
+		);
+		if (metaRead.comments > 0)
+			throw new ScrubRefusal(
+				`the placeholder (node ${node}) has ${metaRead.comments} comment(s) — it is not deletable until they are gone`,
+				{ scrub: context }
+			);
+		if (metaRead.userContentEdits > 0)
+			throw new ScrubRefusal(`the placeholder (node ${node}) has ${metaRead.userContentEdits} user content edit(s) — it is not deletable`, {
+				scrub: context
+			});
+		if (scope.chain.create.attempted && Date.parse(metaRead.createdAt) < Date.parse(scope.chain.create.attempted) - 120_000)
+			throw new ScrubRefusal(`the placeholder (node ${node}) was created before the create attempt — it is not this chain's`, {
+				scrub: context
+			});
+		await this.pacer.acquire();
+		try {
+			await this.github!.deleteIssue(node);
+		} catch (err) {
+			if (this.isRefundable(err)) {
+				await this.refundBudget(scope.scrub.scrubId, scope.chain, spentSession, "placeholderDeletes");
+				throw new ScrubRefusal(`the placeholder delete failed (${(err as Error).message}) — nothing was written, and the op is refunded`, {
+					scrub: context
+				});
+			}
+			throw err; // the delete MAY have landed: the node read refuses the retry's stale placeholder
+		}
+		await this.store.run(() => {
+			const state = this.mustRead();
+			const scope2 = this.resolveActionScope(state, caller, action);
+			const placeholders = scope2.chain.placeholders.filter((n) => n !== node);
+			const phase = this.walkComplete({ ...scope2.chain, placeholders }) ? "walked" : scope2.chain.phase;
+			this.writeChain(state, scope2.scrub.scrubId, { ...scope2.chain, placeholders, phase });
+		});
+		return { result: { deleted: node, phase: this.walkComplete(scope.chain) ? "walked" : "created" }, audit: context };
+	}
+
+	/**
+	 * `holding_delete` (design #291 §4c): delete one rebuilt issue's original from
+	 * holding — only a node marked rebuilt-pending, whose repository is holding (N1). The
+	 * original is ARCHIVED first (N4) into the chain's archive file, then deleted; a
+	 * NOT_FOUND after the archive is recorded counts as rebuilt (crash recovery).
+	 */
+	private async holdingDelete(rawArgs: Record<string, unknown>, caller: Caller): Promise<ScrubCallOutcome> {
+		const action = "holding_delete";
+		const token = str(rawArgs.scrubToken);
+		const node = str(rawArgs.node);
+		if (!token) throw new ScrubRefusal(`scrub ${action} needs "scrubToken"`, { scrub: { action } });
+		if (!node) throw new ScrubRefusal(`scrub holding_delete needs the original's "node" id`, { scrub: { action } });
+		const tokenHash = hashToken(token);
+		const pre = this.store.read();
+		if (!pre.ok)
+			throw new ScrubRefusal('scrub\'s state file became unreadable: ask the user to run "sudo gh-broker scrub reset". Nothing was run.', {
+				scrub: { action }
+			});
+		const scope = this.resolveActionScope(pre.state, caller, action);
+		const context: ScrubAudit = { action, scrubId: scope.scrub.scrubId, chain: scope.chain.oldName, target: scope.chain.oldName };
+		this.requireToken(scope, tokenHash, context);
+		if (scope.chain.phase !== "created" && scope.chain.phase !== "walked")
+			throw new ScrubRefusal(`holding_delete runs in the created or walked phase (the chain is ${scope.chain.phase})`, { scrub: context });
+		const record = scope.chain.movedOut[node];
+		if (!record || record.resolution !== "rebuilt-pending")
+			throw new ScrubRefusal(
+				`node ${node} is not a rebuilt issue's original of this chain (its resolution is ${record?.resolution ?? "not recorded"})`,
+				{
+					scrub: context
+				}
+			);
+		await this.requireNewIdentity(scope, action, context);
+		const spentSession = await this.spendInAction(scope, caller, action, context, tokenHash, "holdingDeletes");
+		const holdingDatabaseId = this.repoIds()?.holdingId;
+		if (holdingDatabaseId === undefined)
+			throw new ScrubRefusal("the holding repo's id is not resolved — refusing fail closed", { scrub: context });
+		// The node must live on holding (N1). A gone node whose archive exists is the crash
+		// recovery: the delete landed, the record marks rebuilt.
+		const nodeRead = await this.readForOpen(
+			action,
+			context,
+			() => this.github!.issueNodeById(node),
+			(err) => `the original's node could not be read (${err.message})`
+		);
+		if (!nodeRead) {
+			const archived = this.store.readArchive(scope.chain.oldName)?.issues.some((i) => i.originalNumber === record.originalNumber);
+			if (archived) {
+				await this.store.run(() => {
+					const state = this.mustRead();
+					const scope2 = this.resolveActionScope(state, caller, action);
+					this.writeChain(state, scope2.scrub.scrubId, {
+						...scope2.chain,
+						movedOut: { ...scope2.chain.movedOut, [node]: { ...record, resolution: "rebuilt" } }
+					});
+				});
+				return { result: { deleted: node, recovered: true, phase: scope.chain.phase }, audit: context };
+			}
+			await this.refundBudget(scope.scrub.scrubId, scope.chain, spentSession, "holdingDeletes");
+			throw new ScrubRefusal(`the original (node ${node}) is gone from holding and not archived — nothing to delete`, { scrub: context });
+		}
+		if (nodeRead.repoDatabaseId !== holdingDatabaseId)
+			throw new ScrubRefusal(`the original (node ${node}) is not on holding (its repo is id ${nodeRead.repoDatabaseId})`, {
+				scrub: context
+			});
+		// N4: the archive is written BEFORE the delete.
+		const holdingName = this.holdingName();
+		const original = await this.readForOpen(
+			action,
+			context,
+			() => this.github!.issueArchive(holdingName, nodeRead.number),
+			(err) => `the original could not be read for the archive (${err.message})`
+		);
+		this.store.appendArchive(scope.chain.oldName, {
+			originalNumber: record.originalNumber,
+			nodeId: node,
+			title: original.title,
+			body: original.body,
+			state: original.state,
+			createdAt: original.createdAt,
+			closedAt: original.closedAt,
+			labels: original.labels,
+			comments: original.comments,
+			archivedAt: iso(this.now())
+		});
+		await this.pacer.acquire();
+		try {
+			await this.github!.deleteIssue(node);
+		} catch (err) {
+			if (this.isRefundable(err)) {
+				await this.refundBudget(scope.scrub.scrubId, scope.chain, spentSession, "holdingDeletes");
+				throw new ScrubRefusal(`the holding delete failed (${(err as Error).message}) — the archive stands, and the op is refunded`, {
+					scrub: context
+				});
+			}
+			// Not refundable: the delete MAY have landed — the archive is recorded, so the
+			// record marks rebuilt either way (the design's crash rule).
+		}
+		await this.store.run(() => {
+			const state = this.mustRead();
+			const scope2 = this.resolveActionScope(state, caller, action);
+			this.writeChain(state, scope2.scrub.scrubId, {
+				...scope2.chain,
+				movedOut: { ...scope2.chain.movedOut, [node]: { ...record, resolution: "rebuilt" } }
+			});
+		});
+		return { result: { deleted: node, original: record.originalNumber, phase: scope.chain.phase }, audit: context };
+	}
+
+	/** The holding repo's full name, from the config-derived identity closure. */
+	private holdingName(): string {
+		const name = this.holdingRepoName;
+		if (!name)
+			throw new ScrubRefusal("the holding repo's name is not resolved — refusing fail closed", { scrub: { action: "holding_delete" } });
+		return name;
 	}
 
 	/**
