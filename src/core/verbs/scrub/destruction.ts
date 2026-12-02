@@ -31,7 +31,7 @@
  */
 
 import type { Octokit } from "@octokit/core";
-import { gql, req, withSignal, type Endpoints, type SignalOption } from "./rest.ts";
+import { gql, gqlOptional, req, withSignal, type Endpoints, type SignalOption } from "./rest.ts";
 
 export interface DestructionSet {
 	forks: number | null;
@@ -59,6 +59,16 @@ const PAGE = 100;
 const PAGES = 10;
 
 /** Collect an array endpoint until a short page; past the cap the total is unknown (null). */
+/** The page-item extraction for an array route (the environments route wraps its items
+ * in `environments`); the checked narrowing (typeof) sits right here, in one place. */
+function destructItems(data: unknown): unknown[] {
+	if (Array.isArray(data)) return data;
+	if (typeof data !== "object" || data === null) return [];
+	const record = data as Record<string, unknown>; // the checked narrowing (typeof above)
+	const wrapped = record.environments;
+	return Array.isArray(wrapped) ? wrapped : [];
+}
+
 async function collectAll<R extends keyof Endpoints>(
 	octokit: Octokit,
 	route: R,
@@ -70,7 +80,7 @@ async function collectAll<R extends keyof Endpoints>(
 		// a generic params still satisfies the generic type.
 		const pageParams = { ...params, per_page: PAGE, page } as Endpoints[R]["parameters"] & SignalOption;
 		const res = await req(octokit, route, pageParams);
-		const pageItems = Array.isArray(res.data) ? res.data : ((res.data as { environments?: unknown[] } | null)?.environments ?? []);
+		const pageItems = destructItems(res.data);
 		items.push(...pageItems);
 		if (pageItems.length < PAGE) return items;
 	}
@@ -92,9 +102,9 @@ async function countAll<R extends keyof Endpoints>(
 const graphql = (octokit: Octokit, query: string, variables: Record<string, unknown>): Promise<Record<string, unknown> | undefined> =>
 	gql(octokit, query, variables).then((envelope) => (envelope?.errors === undefined ? envelope?.data : undefined));
 
-const totalCount = (v: unknown): number | null => {
-	const node = v as { totalCount?: unknown } | undefined;
-	return node && typeof node === "object" ? count(node.totalCount) : null;
+const totalCount = (node: unknown): number | null => {
+	if (typeof node !== "object" || node === null) return null;
+	return count(gqlOptional(node as Record<string, unknown>, "totalCount"));
 };
 
 /**
@@ -110,15 +120,7 @@ export async function readDestructionSet(
 	opts: { signal?: AbortSignal } = {}
 ): Promise<DestructionSet> {
 	const res = await req(octokit, "GET /repos/{owner}/{repo}", { owner, repo, ...withSignal(opts) });
-	const d = res.data as {
-		forks_count?: unknown;
-		stargazers_count?: unknown;
-		subscribers_count?: unknown;
-		has_wiki?: unknown;
-		has_pages?: unknown;
-		has_projects?: unknown;
-		owner?: { type?: unknown };
-	};
+	const d = res.data; // the map's typed repo shape
 	const set: DestructionSet = {
 		forks: count(d.forks_count),
 		pullRequests: null,
@@ -139,23 +141,23 @@ export async function readDestructionSet(
 
 	// The counts with their own totals.
 	const artifacts = await req(octokit, "GET /repos/{owner}/{repo}/actions/artifacts", { owner, repo, per_page: 1, ...withSignal(opts) });
-	set.actionsArtifacts = count((artifacts.data as { total_count?: unknown }).total_count);
+	set.actionsArtifacts = count(artifacts.data.total_count);
 	const repoSecrets = await req(octokit, "GET /repos/{owner}/{repo}/actions/secrets", { owner, repo, per_page: 1, ...withSignal(opts) });
-	set.secrets.repo = count((repoSecrets.data as { total_count?: unknown }).total_count);
+	set.secrets.repo = count(repoSecrets.data.total_count);
 	const dependabotSecrets = await req(octokit, "GET /repos/{owner}/{repo}/dependabot/secrets", {
 		owner,
 		repo,
 		per_page: 1,
 		...withSignal(opts)
 	});
-	set.secrets.dependabot = count((dependabotSecrets.data as { total_count?: unknown }).total_count);
+	set.secrets.dependabot = count(dependabotSecrets.data.total_count);
 	const codespacesSecrets = await req(octokit, "GET /repos/{owner}/{repo}/codespaces/secrets", {
 		owner,
 		repo,
 		per_page: 1,
 		...withSignal(opts)
 	});
-	set.secrets.codespaces = count((codespacesSecrets.data as { total_count?: unknown }).total_count);
+	set.secrets.codespaces = count(codespacesSecrets.data.total_count);
 	const keys = await countAll(octokit, "GET /repos/{owner}/{repo}/keys", { owner, repo, ...withSignal(opts) });
 	set.deployKeys = keys;
 	const advisories = await countAll(octokit, "GET /repos/{owner}/{repo}/security-advisories", { owner, repo, ...withSignal(opts) });
@@ -193,7 +195,7 @@ export async function readDestructionSet(
 				per_page: 1,
 				...withSignal(opts)
 			});
-			const total = count((envRes.data as { total_count?: unknown }).total_count);
+			const total = count(envRes.data.total_count);
 			if (total === null) {
 				complete = false;
 				break;
@@ -224,11 +226,13 @@ export async function readDestructionSet(
 		{ owner, repo }
 	);
 	if (graph) {
-		const repository = graph.repository as Record<string, unknown> | undefined;
+		// The document's repository node: checked (a non-object is a mistyped read).
+		const repositoryRaw = gqlOptional(graph, "repository");
+		const repository = typeof repositoryRaw === "object" && repositoryRaw !== null ? (repositoryRaw as Record<string, unknown>) : undefined;
 		if (repository) {
-			set.pullRequests = totalCount(repository.pullRequests);
-			set.discussions = totalCount(repository.discussions);
-			set.packages = totalCount(repository.packages);
+			set.pullRequests = totalCount(gqlOptional(repository, "pullRequests"));
+			set.discussions = totalCount(gqlOptional(repository, "discussions"));
+			set.packages = totalCount(gqlOptional(repository, "packages"));
 		}
 	}
 	return set;

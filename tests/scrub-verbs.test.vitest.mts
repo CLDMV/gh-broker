@@ -240,7 +240,8 @@ describe("the issue node read", () => {
 	it("a string repository id (the old shape) is refused: databaseId is the numeric id", async () => {
 		const ok = octokit({ "POST /graphql": { data: { repository: { databaseId: "R_kgDO", issue: { id: "I_kwDOA", createdAt: "x" } } } } });
 		const gh = scrubGithub(() => ok, "example-org/holding");
-		await expect(gh.issueNode("example-org/repo", 4)).rejects.toThrow(/could not be read/);
+		// The checked read fails closed: a mistyped databaseId THROWS (round-4 A2).
+		await expect(gh.issueNode("example-org/repo", 4)).rejects.toThrow(/missing or mistyped/);
 	});
 });
 
@@ -442,7 +443,8 @@ describe("the walk's reads", () => {
 			userContentEdits: 1,
 			createdAt: "2026-11-01T10:00:00Z"
 		});
-		// A numeric id (a stale expectation) still validates — the id is not used.
+		// A numeric id is a MISTYPED read now (GitHub's Issue.id is a string node id): the
+		// checked read fails closed instead of silently tolerating it (round-4 A2).
 		const numeric = octokit({
 			"POST /graphql": {
 				data: {
@@ -452,9 +454,7 @@ describe("the walk's reads", () => {
 				}
 			}
 		});
-		await expect(scrubGithub(() => numeric, "example-org/holding").issueMeta("example-org/repo", 4)).resolves.toMatchObject({
-			comments: 0
-		});
+		await expect(scrubGithub(() => numeric, "example-org/holding").issueMeta("example-org/repo", 4)).rejects.toThrow(/missing or mistyped/);
 	});
 
 	it("commitResolves: the sha must start with the token, and no branch or tag may be named it", async () => {

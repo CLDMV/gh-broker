@@ -53,11 +53,12 @@ declare module "@octokit/types" {
 			};
 		};
 		// https://docs.github.com/en/rest/repos/repos#get-a-repository-by-id — the map
-		// carries only the by-name GET; the by-id one exists in the docs.
+		// carries only the by-name GET; the by-id one exists in the docs (its response is
+		// the same repository object).
 		"GET /repositories/{repo_id}": {
 			parameters: { repo_id: number };
 			response: {
-				data: Record<string, unknown>;
+				data: { id: number; full_name: string; [key: string]: unknown };
 				status: number;
 				url: string;
 				headers: Record<string, unknown>;
@@ -78,8 +79,13 @@ declare module "@octokit/types" {
 		// https://docs.github.com/en/graphql/guides/forming-calls-with-graphql
 		"POST /graphql": {
 			parameters: { query: string; variables?: Record<string, unknown> };
+			// The response IS the GraphQL envelope: `{ data }` on success, `{ errors }` on
+			// failure (https://docs.github.com/en/graphql/guides/forming-calls#the-graphql-
+			// schema). The envelope's data is a JSON object whose shape is the document's —
+			// its FIELDS are read through the checked accessors (gqlObject/gqlString/...)
+			// which throw on a missing or mistyped field, so nothing casts the response.
 			response: {
-				data: unknown;
+				data: { data?: Record<string, unknown>; errors?: Array<Record<string, unknown>> };
 				status: number;
 				url: string;
 				headers: Record<string, unknown>;
@@ -114,21 +120,58 @@ export function req<R extends keyof Endpoints>(
 	return typedRequest(route, params);
 }
 
-/** The GraphQL bridge: POST /graphql through the typed map, with the envelope's ONE
- * documented narrowing (the map types the response `unknown`; GitHub's GraphQL envelope
- * is `{ data }` on success or `{ errors }` on failure). Returns the whole envelope, or
- * undefined when the response carries neither — the caller decides whether errors are
- * fatal. The documents themselves are validated against GitHub's published schema by
- * the test. */
+/** The error a checked GraphQL read throws: a field the document promised is missing or
+ * mistyped — the read fails CLOSED (the review's round-4 A2), never silently partial. */
+export class GraphqlReadError extends Error {}
+
+/** Checked reads over GraphQL data: every accessor validates at runtime and THROWS on a
+ * missing or mistyped field. The single checked narrowing (typeof object → a string-key
+ * map) sits right after its own check, in gqlObject — nothing else casts. */
+export function gqlObject(value: unknown, what: string): Record<string, unknown> {
+	if (typeof value !== "object" || value === null) throw new GraphqlReadError(`the GraphQL read's ${what} is missing or mistyped`);
+	return value as Record<string, unknown>;
+}
+
+/** A field read as a string; throws when it is missing or not a string. */
+export function gqlString(node: Record<string, unknown> | undefined, field: string, what: string): string {
+	const v = node?.[field];
+	if (typeof v !== "string") throw new GraphqlReadError(`the GraphQL read's ${what}.${field} is missing or mistyped`);
+	return v;
+}
+
+/** A field read as a number; throws when it is missing or not a number. */
+export function gqlNumber(node: Record<string, unknown> | undefined, field: string, what: string): number {
+	const v = node?.[field];
+	if (typeof v !== "number") throw new GraphqlReadError(`the GraphQL read's ${what}.${field} is missing or mistyped`);
+	return v;
+}
+
+/** A field read as an array; throws when it is missing or not an array. */
+export function gqlArray(node: Record<string, unknown> | undefined, field: string, what: string): unknown[] {
+	const v = node?.[field];
+	if (!Array.isArray(v)) throw new GraphqlReadError(`the GraphQL read's ${what}.${field} is missing or mistyped`);
+	return v;
+}
+
+/** A field's raw value, or undefined when absent — for the nullable fields a document
+ * may legitimately leave out (the caller decides what absence means). */
+export function gqlOptional(node: Record<string, unknown> | undefined, field: string): unknown {
+	return node?.[field];
+}
+
+/** The GraphQL bridge: POST /graphql through the typed map (the extension types the
+ * response as the envelope itself, so there is no cast here). Returns the envelope, or
+ * undefined when the response carries neither data nor errors. The documents are
+ * validated against GitHub's published schema by the test, and their FIELDS are read
+ * through the checked accessors above — fail closed. */
 export async function gql(
 	octokit: Octokit,
 	query: string,
 	variables: Record<string, unknown>,
 	signal: { signal?: AbortSignal } | undefined = undefined
-): Promise<{ data?: Record<string, unknown>; errors?: unknown[] } | undefined> {
+): Promise<{ data?: Record<string, unknown>; errors?: Array<Record<string, unknown>> } | undefined> {
 	const res = await req(octokit, "POST /graphql", { query, variables, ...withSignal(signal) });
-	const envelope = res.data as { data?: Record<string, unknown>; errors?: unknown[] } | undefined;
-	return envelope ?? undefined;
+	return res.data;
 }
 
 /** The paginated walk over a list endpoint, fully typed against the route: every page is
@@ -149,7 +192,8 @@ export async function collectList<R extends keyof Endpoints>(
 		// `Endpoints[R]["parameters"]` still satisfies that same generic type.
 		const pageParams = { ...params, per_page: 100 as const, page, ...withSignal(signal) } as Endpoints[R]["parameters"] & SignalOption;
 		const res = await req(octokit, route, pageParams);
-		const pageItems = Array.isArray(res.data) ? (res.data as unknown[]) : [];
+		// Array.isArray narrows the route's own response type when it is an array route.
+		const pageItems = Array.isArray(res.data) ? res.data : [];
 		items.push(...pageItems);
 		if (pageItems.length < 100) return items;
 	}

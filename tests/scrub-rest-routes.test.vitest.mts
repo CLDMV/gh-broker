@@ -242,7 +242,7 @@ describe("the slice-5 REST routes, at the Octokit level", () => {
 		]);
 		const hooks = await g.listWebhooks("example-org/repo");
 		expect(hooks).toEqual([
-			{ config: { url: "https://hooks.example.com/x", content_type: "form", insecure_ssl: "0" }, events: ["push"], active: true }
+			{ id: 9, config: { url: "https://hooks.example.com/x", content_type: "form", insecure_ssl: "0" }, events: ["push"], active: true }
 		]);
 	});
 
