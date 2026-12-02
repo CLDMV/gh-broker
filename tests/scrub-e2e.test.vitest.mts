@@ -43,6 +43,16 @@ describe("the two-agent e2e over real sockets (design #291 §9)", () => {
 		fake.repo("example-org/example-infra");
 		fake.repo("example-org/example-holding");
 		fake.repo(REPO);
+		// The chain's one issue (and its label row) BEFORE the daemon starts: the snapshot
+		// reads the label rows at session_open, and a row added later never lands in it.
+		fake.issue(REPO, {
+			number: 1,
+			title: "the one issue",
+			body: "the body",
+			labels: [{ name: "bug", color: "d73a4a" }],
+			pinned: true,
+			locked: false
+		});
 		const daemon = spawnDaemon({ dir, env: daemonEnv(dir), fakeApi: fake.url.api });
 		try {
 			await awaitSockets(daemon);
