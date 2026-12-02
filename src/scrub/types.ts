@@ -7,7 +7,7 @@
  *	@Email: <Shinrai@users.noreply.github.com>
  *	-----
  *	@Last modified by: Nate Corcoran <CLDMV> (Shinrai@users.noreply.github.com)
- *	@Last modified time: 2026-12-01T21:41:44-08:00 (1796190104)
+ *	@Last modified time: 2026-12-01T22:00:01-08:00 (1796191201)
  *	-----
  *	@Copyright: Copyright (c) 2013-2026 Catalyzed Motivation Inc. All rights reserved.
  *
@@ -24,6 +24,20 @@
 /** The chain's phases, in the order the broker enforces them (design #291 §4). */
 export type ChainPhase =
 	"open" | "snapshotted" | "moved-out" | "deleted" | "created" | "walked" | "restored" | "actions-on" | "finished" | "aborted";
+
+/** The phase values the store accepts — an unknown one rejects the file. */
+const CHAIN_PHASES: ReadonlySet<string> = new Set<string>([
+	"open",
+	"snapshotted",
+	"moved-out",
+	"deleted",
+	"created",
+	"walked",
+	"restored",
+	"actions-on",
+	"finished",
+	"aborted"
+]);
 
 /** Where a transferred-out issue sits (design #291 §3a's moved-out map). */
 export type MovedOutResolution = "in-holding" | "transferred-back" | "rebuilt" | "returned";
@@ -260,7 +274,7 @@ function parseChain(v: unknown): ChainRecord | undefined {
 	if (!isCount(v.oldId) || typeof v.oldName !== "string") return undefined;
 	if (v.newId !== null && !isCount(v.newId)) return undefined;
 	if (!isCount(v.maxNumber) || typeof v.agent !== "string") return undefined;
-	if (typeof v.phase !== "string" || !isCount(v.nextNumber) || !isCount(v.offset)) return undefined;
+	if (typeof v.phase !== "string" || !CHAIN_PHASES.has(v.phase) || !isCount(v.nextNumber) || !isCount(v.offset)) return undefined;
 	if (!Array.isArray(v.sessions) || !v.sessions.every((s) => parseSession(s) !== undefined)) return undefined;
 	if (v.snapshot !== null && !isObject(v.snapshot)) return undefined;
 	if (v.destructionSet !== null && parseDestructionSet(v.destructionSet) === undefined) return undefined;
@@ -343,10 +357,11 @@ function parseReservation(v: unknown): ScrubReservation | null | undefined {
 			budgets[name] = n;
 		}
 		if (!isCount(v.sessionLengthSeconds) || !set || typeof v.continuation !== "boolean") return undefined;
+		if (typeof v.scrubId !== "string" || !v.scrubId) return undefined;
 		return {
 			...common,
 			kind: "open",
-			scrubId: typeof v.scrubId === "string" ? v.scrubId : "",
+			scrubId: v.scrubId,
 			budgets,
 			sessionLengthSeconds: v.sessionLengthSeconds,
 			continuation: v.continuation,

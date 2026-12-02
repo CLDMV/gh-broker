@@ -7,7 +7,7 @@
  *	@Email: <Shinrai@users.noreply.github.com>
  *	-----
  *	@Last modified by: Nate Corcoran <CLDMV> (Shinrai@users.noreply.github.com)
- *	@Last modified time: 2026-12-01T21:41:44-08:00 (1796190104)
+ *	@Last modified time: 2026-12-01T22:00:00-08:00 (1796191200)
  *	-----
  *	@Copyright: Copyright (c) 2013-2026 Catalyzed Motivation Inc. All rights reserved.
  *
@@ -35,7 +35,10 @@ export type RepoIdResolver = (fullName: string) => Promise<number | undefined>;
 
 /**
  * The scrub availability facts, computed once (see the module comment). Fails closed:
- * any unresolved name, unstored credential or undecodable seed leaves scrub unavailable.
+ * any unresolved name, unstored credential or undecodable seed leaves scrub unavailable —
+ * and so does a scrub seed whose DECODED value equals the main OTP seed's (different
+ * credential refs can hold the same value, and one seed behind both gates would let a
+ * code satisfy either gate, which the ref-string check in the config loader cannot see).
  */
 export async function scrubSetupProblem(config: Config, secrets: SecretStore, resolveId: RepoIdResolver): Promise<string | undefined> {
 	const scrub = config.scrub;
@@ -48,10 +51,21 @@ export async function scrubSetupProblem(config: Config, secrets: SecretStore, re
 	if (!secrets.has(scrub.otpSeed)) {
 		return `its OTP seed credential "${seed}" is not stored (run: sudo gh-broker otp setup --scrub)`;
 	}
+	let scrubKey: Buffer;
 	try {
-		if (base32Decode(secrets.resolve(scrub.otpSeed).trim()).length === 0) throw new Error("empty seed");
+		scrubKey = base32Decode(secrets.resolve(scrub.otpSeed).trim());
+		if (scrubKey.length === 0) throw new Error("empty seed");
 	} catch {
 		return `the stored scrub OTP seed "${seed}" is not valid base32 (run: sudo gh-broker otp setup --scrub to replace it)`;
+	}
+	if (config.otp && secrets.has(config.otp.seed)) {
+		try {
+			if (base32Decode(secrets.resolve(config.otp.seed).trim()).equals(scrubKey)) {
+				return `the scrub OTP seed "${seed}" holds the same key as config.otp.seed ("${config.otp.seed.replace(/^cred:/, "")}") — the two gates must have separate seeds (run: sudo gh-broker otp setup --scrub)`;
+			}
+		} catch {
+			// A broken main seed is the main gate's availability problem (otpSetupProblem), not scrub's.
+		}
 	}
 	const names = [...(scrub.protectedRepos ?? []), ...(scrub.holdingRepo ? [scrub.holdingRepo] : [])];
 	const unresolved: string[] = [];
