@@ -1,0 +1,182 @@
+/**
+ *
+ *	@Project: @cldmv/gh-broker
+ *	@Filename: src/scrub/store.ts
+ *	@Date: 2026-12-01T00:00:00-08:00 (1764566400)
+ *	@Author: Nate Corcoran <CLDMV>
+ *	@Email: <Shinrai@users.noreply.github.com>
+ *	-----
+ *	@Last modified by: Nate Corcoran <CLDMV> (Shinrai@users.noreply.github.com)
+ *	@Last modified time: 2026-12-01T00:00:00-08:00 (1764566400)
+ *	-----
+ *	@Copyright: Copyright (c) 2013-2026 Catalyzed Motivation Inc. All rights reserved.
+ *
+ */
+
+/**
+ * The scrub store (design #291 §3a): scrub-state.json next to the OTP state, plus the
+ * archive folder beside it. The folder is 0700 and the file 0600. Every write is atomic —
+ * a temp file in the same directory, fsync, rename, then fsync of the directory — and the
+ * one store mutex is held across it: a check-decrement-write section runs to completion
+ * before the next one starts, and the write inside is synchronous, so a durable state is
+ * on disk before any upstream call the mutex was held for.
+ *
+ * A corrupt store fails closed for scrub only: read() reports it and the dispatcher
+ * refuses every action, naming `sudo gh-broker scrub reset` as the fix. The store itself
+ * never rewrites the file (the CLI's reset moves it aside and import brings it back), so
+ * tampering can't unlock anything and a broken file survives until the operator acts.
+ */
+
+import {
+	closeSync,
+	fstatSync,
+	fsyncSync,
+	mkdirSync,
+	openSync,
+	readFileSync,
+	renameSync,
+	statSync,
+	unlinkSync,
+	writeSync,
+	chmodSync
+} from "node:fs";
+import { randomBytes } from "node:crypto";
+import { dirname, join } from "node:path";
+import { effectiveNow, emptyScrubState, parseScrubState, withClockFloor, type ScrubState } from "./types.ts";
+
+/** The archive folder's name, inside the store's directory (design #291 §3a). */
+export const ARCHIVE_DIR = "archive";
+
+/** What a read returns: the state, or a marker that the file is unusable. */
+export type StoreRead = { ok: true; state: ScrubState } | { ok: false; since: string };
+
+/** Identity of one version of the file on disk; any change means re-read. */
+function signature(path: string): string {
+	try {
+		const st = statSync(path);
+		return `${st.ino}:${st.mtimeMs}:${st.size}`;
+	} catch (err) {
+		if ((err as NodeJS.ErrnoException).code === "ENOENT") return "missing";
+		return `error:${(err as NodeJS.ErrnoException).code}`;
+	}
+}
+
+/** fsync the directory so the rename itself is durable. */
+function syncDir(dir: string): void {
+	try {
+		const fd = openSync(dir, "r");
+		try {
+			fsyncSync(fd);
+		} finally {
+			closeSync(fd);
+		}
+	} catch {
+		/* best-effort: the file itself is already synced and renamed into place */
+	}
+}
+
+/** The store's directory at mode 0700, and the archive folder beside the state file. */
+export function ensureStoreDirs(path: string): void {
+	const dir = dirname(path);
+	mkdirSync(dir, { recursive: true });
+	chmodSync(dir, 0o700);
+	mkdirSync(join(dir, ARCHIVE_DIR), { recursive: true });
+	chmodSync(join(dir, ARCHIVE_DIR), 0o700);
+}
+
+export class ScrubStore {
+	readonly path: string;
+	readonly archiveDir: string;
+	private readonly now: () => number;
+	private sig: string | undefined;
+	private cached: StoreRead | undefined;
+	/** The one store mutex: sections run strictly in order, and a section's write is synchronous. */
+	private chain: Promise<unknown> = Promise.resolve();
+
+	constructor(path: string, now: () => number = Date.now) {
+		this.path = path;
+		this.archiveDir = join(dirname(path), ARCHIVE_DIR);
+		this.now = now;
+		ensureStoreDirs(path);
+	}
+
+	/** The current state, re-read from disk only when the file changed. */
+	read(): StoreRead {
+		const sig = signature(this.path);
+		if (this.cached && sig === this.sig) return this.cached;
+		this.sig = sig;
+		this.cached = this.load(sig);
+		return this.cached;
+	}
+
+	private load(sig: string): StoreRead {
+		if (sig === "missing") return { ok: true, state: emptyScrubState(this.now()) };
+		let state: ScrubState | undefined;
+		let why = "unexpected shape";
+		try {
+			state = parseScrubState(JSON.parse(readFileSync(this.path, "utf8")));
+		} catch (err) {
+			why = (err as Error).message;
+		}
+		if (state) return { ok: true, state };
+		const since = new Date(this.now()).toISOString();
+		// Scrub-only fail closed (design #291 §3a): name the fix, never rewrite the file here.
+		console.error(
+			`gh-broker: scrub state file ${this.path} is unreadable or corrupt (${why}); failing closed: every scrub action is refused until "sudo gh-broker scrub reset" moves it aside ("sudo gh-broker scrub import" brings it back)`
+		);
+		return { ok: false, since };
+	}
+
+	/**
+	 * Run `fn` under the store mutex. Every read-modify-write the dispatcher does — check,
+	 * decrement, durable write — runs inside one of these, and the write inside is
+	 * synchronous, so the mutex is held across it (design #291 §3). Sections are serialized
+	 * across awaits; a section that throws doesn't wedge the mutex.
+	 */
+	run<T>(fn: () => T | Promise<T>): Promise<T> {
+		const next = this.chain.then(fn, fn);
+		this.chain = next.catch(() => {});
+		return next;
+	}
+
+	/**
+	 * Persist `state` atomically (0600), with the clock floor advanced to the highest wall
+	 * time seen. On success the cache holds the new state; on failure the cache still holds
+	 * it (so in-process facts keep counting) and the error is thrown, so the caller can
+	 * refuse anything that depended on the write having landed.
+	 */
+	write(state: ScrubState): void {
+		const stamped = withClockFloor(state, this.now());
+		this.cached = { ok: true, state: stamped };
+		const tmp = `${this.path}.tmp-${process.pid}-${randomBytes(6).toString("hex")}`;
+		let written: string;
+		try {
+			const fd = openSync(tmp, "wx", 0o600);
+			try {
+				writeSync(fd, `${JSON.stringify(stamped, null, "\t")}\n`);
+				fsyncSync(fd);
+				// The signature of this file, taken now: the rename keeps its inode and mtime.
+				const st = fstatSync(fd);
+				written = `${st.ino}:${st.mtimeMs}:${st.size}`;
+			} finally {
+				closeSync(fd);
+			}
+			renameSync(tmp, this.path);
+		} catch (err) {
+			try {
+				unlinkSync(tmp);
+			} catch {
+				/* the temp file was never created */
+			}
+			this.sig = signature(this.path); // keep serving the in-memory state while the file is unchanged
+			throw new Error(`scrub state could not be saved to ${this.path}: ${(err as Error).message}`, { cause: err });
+		}
+		this.sig = written;
+		syncDir(dirname(this.path));
+	}
+
+	/** The effective now for expiry and cooldown checks: the larger of the floor and now. */
+	effectiveNow(state: ScrubState): number {
+		return effectiveNow(state, this.now());
+	}
+}

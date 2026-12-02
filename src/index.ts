@@ -22,11 +22,17 @@ import { OtpGate } from "./otp/gate.ts";
 import { GhcrService } from "./verbs/ghcr_push.ts";
 import { audit } from "./audit.ts";
 import { unavailableReason } from "./availability.ts";
-import { otpSetupProblem } from "./otp/policy.ts";
+import { otpSetupProblem, SCRUB_TOOL } from "./otp/policy.ts";
 import { buildCatalog } from "./catalog.ts";
 import { permissivePolicy } from "./manifest.ts";
 import { startServer } from "./server.ts";
 import { resolveConfigPath } from "./paths.ts";
+import { Octokit } from "@octokit/core";
+import { repoIdentity } from "./core/verbs/scrub/repo-id.ts";
+import { scrubStatePath } from "./scrub/paths.ts";
+import { ScrubStore } from "./scrub/store.ts";
+import { ScrubService } from "./scrub/service.ts";
+import { scrubSetupProblem } from "./scrub/setup.ts";
 
 function argConfig(): string {
 	const i = process.argv.indexOf("--config");
@@ -109,10 +115,31 @@ async function main(): Promise<void> {
 	// writes today's exact audit fields; the enqueue row stays inside the service.
 	const gate = new OtpGate(config, secrets);
 	const ghcr = new GhcrService(config.ghcr, secrets, { onJobDone: (entry) => audit(entry) });
-	const router = new Router(config, secrets, upstream, appAuth, gate, ghcr);
+	// The scrub integration (design #291 §1): its store beside the OTP state file, its
+	// service as the Router's ScrubVerbs, and its availability facts — which resolve the
+	// protected/holding repos to ids through the scrub credential, once at startup (the
+	// config reload re-runs this; the daemon has no reload today). Fails closed: an
+	// unresolved name, unstored credential or undecodable seed leaves scrub unavailable.
+	let scrub: ScrubService | undefined;
+	let scrubProblem: string | undefined;
+	if (config.scrub) {
+		scrubProblem = await scrubSetupProblem(config, secrets, async (fullName) => {
+			// The id seam's daemon implementation: a GET through the scrub credential (the
+			// only credential kind the scrub calls use).
+			return (await repoIdentity(new Octokit({ auth: secrets.resolve(config.scrub!.credential) }), fullName))?.id;
+		});
+		scrub = new ScrubService(new ScrubStore(scrubStatePath(config)));
+		if (scrubProblem) console.error(`gh-broker: scrub is not exposed: ${scrubProblem}`);
+	}
+	const router = new Router(config, secrets, upstream, appAuth, gate, ghcr, undefined, scrub);
 	// The availability facts over the store (design §2a's capability object): ref presence
-	// plus the OTP setup check, which decodes the stored seed and so stays host-side.
-	const capability = { has: (ref: string) => secrets.has(ref), otpProblem: () => otpSetupProblem(config, secrets) };
+	// plus the OTP setup check, which decodes the stored seed and so stays host-side — and,
+	// for scrub, the id-resolution check above.
+	const capability = {
+		has: (ref: string) => secrets.has(ref),
+		otpProblem: () => otpSetupProblem(config, secrets),
+		...(config.scrub ? { scrubProblem: () => scrubProblem } : {})
+	};
 	// The daemon picks the permissive policy explicitly (design #175 §2h): config.json keeps
 	// today's authority, so a config that widens a manifest tool's mode or turns off its OTP
 	// gate is served as configured — never refused — but each such fact warns here at startup.
@@ -131,7 +158,14 @@ async function main(): Promise<void> {
 		log: (message) => console.error(message),
 		unavailable: (rule) => unavailableReason(rule, config, capability)
 	});
-	const agents = await startServer(config, router, catalog);
+	// The scrub tool is served per agent (design #291 §1): split out of the shared catalog
+	// and appended only on the sockets of the users config.scrub.agents lists. When scrub is
+	// unavailable the catalog already omits it, so the extras list is empty.
+	const scrubTool = catalog.filter((t) => t.name === SCRUB_TOOL);
+	const sharedCatalog = catalog.filter((t) => t.name !== SCRUB_TOOL);
+	const agents = await startServer(config, router, sharedCatalog, {
+		extraToolsFor: (user) => (config.scrub?.agents.includes(user) ? scrubTool : [])
+	});
 	console.log(
 		JSON.stringify({
 			ts: new Date().toISOString(),
