@@ -27,6 +27,7 @@ import {
 	DEFAULT_STATE_PATH,
 	DEFAULT_MAX_FAILURES,
 	DEFAULT_MAX_LOCKOUTS,
+	SCRUB_ENTRY,
 	describeUsers,
 	emptyState,
 	formatStatus,
@@ -82,6 +83,7 @@ export async function otpCommand(command: string, rest: string[], config: Config
 	if (command === "status") return status(config, rest, d);
 	if (command === "unlock") return unlock(config, rest, d);
 	if (command === "list") return list(config, rest, d);
+	if (command === "setup") return setup(config, rest, d);
 	return rotate(config, d);
 }
 
@@ -222,5 +224,39 @@ async function rotate(config: ConfigLayer, d: OtpDeps): Promise<number> {
 	}
 	d.restart();
 	d.log("service restarted. The old authenticator entry no longer works; remove it from your app.");
+	return 0;
+}
+
+/** The scrub seed's cred name (config.scrub.otpSeed), or undefined when scrub isn't configured. */
+export function scrubSeedCredName(config: ConfigLayer): string | undefined {
+	const ref = (config as { scrub?: { otpSeed?: unknown } }).scrub?.otpSeed;
+	return typeof ref === "string" && ref.startsWith("cred:") ? ref.slice("cred:".length) : undefined;
+}
+
+/**
+ * `gh-broker otp setup --scrub` (design #291 §2): generate the SCRUB seed, show it once as
+ * its own authenticator entry ("gh-broker SCRUB"), store it under config.scrub.otpSeed's
+ * credential, restart. The main seed is not touched — that is `otp rotate`.
+ */
+async function setup(config: ConfigLayer, rest: string[], d: OtpDeps): Promise<number> {
+	if (!rest.includes("--scrub")) {
+		throw new Error('only "--scrub" is supported (the main seed is replaced with: sudo gh-broker otp rotate)');
+	}
+	const name = scrubSeedCredName(config);
+	if (!name) throw new Error("scrub is not configured (no config.scrub with otpSeed); add the scrub section to the config first");
+	const seed = d.newSeed ? d.newSeed() : generateSeed();
+	// Shown before it is stored: storing replaces the old seed, so a failure after the store
+	// would otherwise leave a seed nobody has.
+	await showSeed({ seed, host: d.host(), log: d.log, ...(d.qr ? { qr: d.qr } : {}), entry: SCRUB_ENTRY });
+	try {
+		d.storeSeed(config, name, seed);
+	} catch (err) {
+		throw new Error(
+			`storing the new SCRUB seed failed (${(err as Error).message}); the key above is not in use and the old seed is still the stored one. Nothing was restarted; run "sudo gh-broker otp setup --scrub" again`,
+			{ cause: err }
+		);
+	}
+	d.restart();
+	d.log("service restarted. The old SCRUB authenticator entry no longer works; remove it from your app.");
 	return 0;
 }

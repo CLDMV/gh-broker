@@ -24,18 +24,20 @@
 
 import type { Config, ToolRule } from "./types.ts";
 import { ghcrCredRefs } from "./verbs/ghcr/config.ts";
-import { isGated } from "./otp-policy.ts";
+import { isGated, SCRUB_TOOL } from "./otp-policy.ts";
 
 const GHCR_TOOLS = new Set(["ghcr_push", "ghcr_push_status", "ghcr_tags"]);
 
 /**
  * Shipped but off until a tool entry says `"enabled": true`. Copilot's coding agent writes code
- * into a repo outside `git`, so it's opt-in; once enabled it's also gated by default.
+ * into a repo outside `git`, so it's opt-in; once enabled it's also gated by default. The scrub
+ * tool is opt-in the same way: it can delete and recreate repos, so it ships dark.
  */
 export const DEFAULT_DISABLED: ReadonlySet<string> = new Set([
 	"create_pull_request_with_copilot",
 	"assign_copilot_to_issue",
-	"assign_copilot_to_issue_with_intent"
+	"assign_copilot_to_issue_with_intent",
+	SCRUB_TOOL
 ]);
 
 /** Whether `rule` is served: its own `enabled` flag, else the built-in default. */
@@ -67,9 +69,20 @@ export interface Capability {
 	 * takes no argument.
 	 */
 	otpProblem?: () => string | undefined;
+	/**
+	 * Why the scrub tool can't run yet, or undefined when it is ready (design #291 §7).
+	 * Host knowledge, like otpProblem: the check decodes the stored scrub seed and
+	 * resolves the protected/holding repos to repo ids — GitHub reads a bare `has` cannot
+	 * do. Closed over the host's config, so it takes no argument.
+	 */
+	scrubProblem?: () => string | undefined;
 }
 
-export function unavailableReason(rule: ToolRule, config: Pick<Config, "npm" | "ghcr">, capability: Capability): string | undefined {
+export function unavailableReason(
+	rule: ToolRule,
+	config: Pick<Config, "npm" | "ghcr" | "scrub">,
+	capability: Capability
+): string | undefined {
 	if (!isEnabled(rule)) {
 		return DEFAULT_DISABLED.has(rule.name) && rule.enabled === undefined
 			? `it is disabled by default; set "enabled": true on its entry in config.tools to turn it on`
@@ -86,6 +99,13 @@ export function unavailableReason(rule: ToolRule, config: Pick<Config, "npm" | "
 		if (!refs.some((ref) => capability.has(ref))) {
 			return `no GHCR credential is stored (${refs.map((r) => `"${r.replace(/^cred:/, "")}"`).join(", ")}; re-run the installer to add one)`;
 		}
+	}
+	// The scrub tool needs config.scrub, its credential and seed stored and decodable, and
+	// the protected/holding repos resolvable to ids (design #291 §7) — all host knowledge,
+	// so the reason comes from the injected check.
+	if (rule.name === SCRUB_TOOL) {
+		if (!config.scrub) return 'the scrub integration is not configured (add a "scrub" section to the config)';
+		return capability.scrubProblem?.();
 	}
 	// A gated tool can only run once OTP is set up; until then it's hidden like the others.
 	if (isGated(rule)) return capability.otpProblem?.();

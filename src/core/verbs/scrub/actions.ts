@@ -1,0 +1,388 @@
+/**
+ *
+ *	@Project: @cldmv/gh-broker
+ *	@Filename: src/core/verbs/scrub/actions.ts
+ *	@Date: 2026-12-01T00:00:00-08:00 (1764566400)
+ *	@Author: Nate Corcoran <CLDMV>
+ *	@Email: <Shinrai@users.noreply.github.com>
+ *	-----
+ *	@Last modified by: Nate Corcoran <CLDMV> (Shinrai@users.noreply.github.com)
+ *	@Last modified time: 2026-12-01T00:00:00-08:00 (1764566400)
+ *	-----
+ *	@Copyright: Copyright (c) 2013-2026 Catalyzed Motivation Inc. All rights reserved.
+ *
+ */
+
+/**
+ * The scrub tool's vocabulary (design #291): one MCP tool, `scrub({ action, ... })`, whose
+ * actions each carry their own argument schema and budget. This module is pure data — the
+ * help action serves {@link SCRUB_ACTIONS} verbatim, the manifest declares the tool from
+ * {@link SCRUB_SCHEMA}, and the router + config read {@link SCRUB_TOOL} and
+ * {@link SCRUB_LOCK_EXEMPT}. Nothing here runs anything.
+ */
+
+import type { ToolInputSchema } from "../../manifest.ts";
+
+/** The scrub tool's single entry in tools/list. */
+export const SCRUB_TOOL = "scrub";
+
+/**
+ * The scrub actions a hard-locked user can still call, like otp_status (design #291 §1):
+ * they report state only, so a locked agent can still see what is pending and what to tell
+ * the user. Every other action — help included — is refused while the hard lock holds.
+ */
+export const SCRUB_LOCK_EXEMPT: ReadonlySet<string> = new Set(["session_status", "pending"]);
+
+/** The argument a scrub call names its action in. */
+export const SCRUB_ACTION_ARG = "action";
+
+/** The budget an action spends, or null when it spends none (design #291 §3b/§4). */
+export interface ScrubActionDecl {
+	action: string;
+	budget: string | null;
+	/** One-line summary for the help action. */
+	description: string;
+	schema: ToolInputSchema;
+}
+
+/** The token argument every action but help/session_status/pending must present. */
+const token = {
+	scrubToken: { type: "string", description: "the scrub token the CLI keeps in <state>/<scrub-id>/lock.json" }
+} as const;
+
+/**
+ * One schema entry per action, in the order the design's action tables list them. Actions
+ * whose argument shapes later slices settle carry the token plus the fields the design
+ * names; the help output is the contract those slices refine.
+ */
+export const SCRUB_ACTIONS: readonly ScrubActionDecl[] = [
+	{
+		action: "reserve",
+		budget: null,
+		description:
+			'Open the single reservation slot for one consuming call: kind "open" (session_open), "delete" (repo_delete) or "npm_ack" (npm_ack). No OTP. The arguments are the user\'s view — the broker reads the destruction set itself, and the result tells the user to give ONE code from the gh-broker SCRUB authenticator entry for this call.',
+		schema: {
+			type: "object",
+			additionalProperties: false,
+			properties: {
+				kind: { type: "string", enum: ["open", "delete", "npm_ack"], description: "which consuming call this reservation backs" },
+				owner: { type: "string", description: "the repo owner as the reservation should show it" },
+				repo: { type: "string", description: "the repo name as the reservation should show it" },
+				session: { type: "string", description: "this Claude Code session's name, shown to the user as self-reported" },
+				...token,
+				scrubId: { type: "string", description: 'kind "open": the scrub id, when the scrub already exists' },
+				budgets: { type: "object", description: 'kind "open": one non-negative integer per budget name, their sum ≤ maxOps' },
+				continuation: { type: "boolean", description: 'kind "open": true when this opens a continuation session of an existing chain' },
+				packages: { type: "array", items: { type: "string" }, description: 'kind "npm_ack": the packages the ack covers' }
+			},
+			required: ["kind", "owner", "repo", "session", "scrubToken"]
+		}
+	},
+	{
+		action: "cancel",
+		budget: null,
+		description:
+			"Withdraw the pending reservation. The slot stays held until the reservation's original expiry, then the cooldown runs — every reservation the user has seen holds the slot that long.",
+		schema: {
+			type: "object",
+			additionalProperties: false,
+			properties: { reservationId: { type: "string", description: "the id the reserve result showed" }, ...token },
+			required: ["reservationId", "scrubToken"]
+		}
+	},
+	{
+		action: "session_open",
+		budget: "reservation",
+		description:
+			"Consume an open reservation and open the chain's next session, with a single-use code from the gh-broker SCRUB authenticator entry. The first session of a chain also takes the snapshot.",
+		schema: {
+			type: "object",
+			additionalProperties: false,
+			properties: {
+				reservationId: { type: "string" },
+				otp: { type: "string", description: "one code from the gh-broker SCRUB entry, only for this call" },
+				...token
+			},
+			required: ["reservationId", "otp", "scrubToken"]
+		}
+	},
+	{
+		action: "repo_delete",
+		budget: "reservation",
+		description:
+			"Consume a delete reservation and delete the chain's source repo, with a single-use code from the gh-broker SCRUB entry. Runs only in the moved-out phase with zero issues.",
+		schema: {
+			type: "object",
+			additionalProperties: false,
+			properties: {
+				reservationId: { type: "string" },
+				otp: { type: "string", description: "one code from the gh-broker SCRUB entry, only for this call" },
+				...token
+			},
+			required: ["reservationId", "otp", "scrubToken"]
+		}
+	},
+	{
+		action: "npm_ack",
+		budget: "reservation",
+		description:
+			"Consume an npm_ack reservation and record that the repo's npm provenance is acknowledged, with a single-use code from the gh-broker SCRUB entry. Runs only in the moved-out phase.",
+		schema: {
+			type: "object",
+			additionalProperties: false,
+			properties: {
+				reservationId: { type: "string" },
+				otp: { type: "string", description: "one code from the gh-broker SCRUB entry, only for this call" },
+				...token
+			},
+			required: ["reservationId", "otp", "scrubToken"]
+		}
+	},
+	{
+		action: "session_close",
+		budget: null,
+		description: "Close the caller's live session in this chain, so a continuation doesn't wait out the clock.",
+		schema: { type: "object", additionalProperties: false, properties: { ...token }, required: ["scrubToken"] }
+	},
+	{
+		action: "session_status",
+		budget: null,
+		description:
+			"Report the caller's chains: phase, each budget used and remaining, the expiry, nextNumber/maxNumber and the snapshot as counts and kinds only. No OTP, no token; works under the hard lock.",
+		schema: { type: "object", additionalProperties: false, properties: {} }
+	},
+	{
+		action: "pending",
+		budget: null,
+		description:
+			"Report the single reservation slot: who holds it and when it expires. With the right scrub token the holder's reservation id comes back, so an agent whose reserve response was lost can cancel it. No OTP; works under the hard lock.",
+		schema: { type: "object", additionalProperties: false, properties: { ...token } }
+	},
+	{
+		action: "repo_create",
+		budget: "create",
+		description:
+			"Recreate the chain's canonical name after the delete: private, Actions disabled, discussions off, Dependabot security updates and vulnerability alerts off, issues on. Records the new id and sets nextNumber to 1.",
+		schema: { type: "object", additionalProperties: false, properties: { ...token }, required: ["scrubToken"] }
+	},
+	{
+		action: "settings_snapshot",
+		budget: "snapshot",
+		description:
+			"Retake the snapshot, replacing it only on a full success. Refused once a delete is recorded; the access-granting kinds keep the intersection with the open-time snapshot.",
+		schema: { type: "object", additionalProperties: false, properties: { ...token }, required: ["scrubToken"] }
+	},
+	{
+		action: "settings_restore",
+		budget: "settings",
+		description:
+			"Apply snapshot kinds, with no values: labels and milestones after the create, default_branch after the push, the access-granting kinds only after the onboarding run concluded success, and actions last.",
+		schema: {
+			type: "object",
+			additionalProperties: false,
+			properties: { kinds: { type: "array", items: { type: "string" }, description: "the snapshot kinds to apply" }, ...token },
+			required: ["kinds", "scrubToken"]
+		}
+	},
+	{
+		action: "settings_diff",
+		budget: null,
+		description: "Compare the live settings with the snapshot: match or mismatch per kind, never values.",
+		schema: { type: "object", additionalProperties: false, properties: { ...token }, required: ["scrubToken"] }
+	},
+	{
+		action: "holding_labels",
+		budget: "holdingMeta",
+		description:
+			"Create the snapshot's labels and milestones that the holding repo lacks. Create-if-absent only, on holding, with the lock held.",
+		schema: { type: "object", additionalProperties: false, properties: { ...token }, required: ["scrubToken"] }
+	},
+	{
+		action: "issue_transfer_out",
+		budget: "transfersOut",
+		description:
+			"Transfer the session repo's issues to holding, one per call, recording node id to original number. Moves the chain to moved-out once the repo has zero issues.",
+		schema: { type: "object", additionalProperties: false, properties: { ...token }, required: ["scrubToken"] }
+	},
+	{
+		action: "issue_transfer_back",
+		budget: "transfersBack",
+		description:
+			"Transfer one in-holding issue back to the recreated repo, landing on nextNumber. A landed number that doesn't match halts the chain (root resumes it with --accept-shift).",
+		schema: {
+			type: "object",
+			additionalProperties: false,
+			properties: { originalNumber: { type: "integer", description: "the original number of the issue to transfer back" }, ...token },
+			required: ["scrubToken"]
+		}
+	},
+	{
+		action: "issue_rebuild",
+		budget: "rebuilds",
+		description:
+			"Recreate one issue as a new issue in the recreated repo (issues with leaks are rebuilt, never transferred back). The broker appends its own hidden marker and checks the landed number.",
+		schema: {
+			type: "object",
+			additionalProperties: false,
+			properties: {
+				original_number: { type: "integer", description: "the original issue number this rebuild recreates" },
+				title: { type: "string" },
+				body: { type: "string" },
+				...token
+			},
+			required: ["original_number", "title", "body", "scrubToken"]
+		}
+	},
+	{
+		action: "comment_rebuild",
+		budget: "rebuildComments",
+		description:
+			"Recreate one comment on an issue this chain rebuilt. Each comment carries a hidden marker, so a retry after an uncertain outcome checks for it instead of posting a duplicate.",
+		schema: {
+			type: "object",
+			additionalProperties: false,
+			properties: {
+				issue_number: { type: "integer", description: "the original number of the rebuilt issue" },
+				body: { type: "string" },
+				...token
+			},
+			required: ["issue_number", "body", "scrubToken"]
+		}
+	},
+	{
+		action: "placeholder_create",
+		budget: "placeholders",
+		description:
+			"Create a placeholder issue so a PR's number isn't reused: only when nextNumber has no moved-out node, and never past the highest number the chain must preserve.",
+		schema: { type: "object", additionalProperties: false, properties: { title: { type: "string" }, ...token }, required: ["scrubToken"] }
+	},
+	{
+		action: "placeholder_delete",
+		budget: "placeholderDeletes",
+		description:
+			"Delete one placeholder this chain created (no comments, no user content edits). All placeholders must be gone before the chain reaches walked.",
+		schema: {
+			type: "object",
+			additionalProperties: false,
+			properties: { node: { type: "string", description: "the placeholder's node id" }, ...token },
+			required: ["node", "scrubToken"]
+		}
+	},
+	{
+		action: "holding_delete",
+		budget: "holdingDeletes",
+		description:
+			"Delete one rebuilt issue's original from holding, after archiving it (title, body, comments, labels, state, timestamps) into the chain's archive file.",
+		schema: {
+			type: "object",
+			additionalProperties: false,
+			properties: { node: { type: "string", description: "the original issue's node id in holding" }, ...token },
+			required: ["node", "scrubToken"]
+		}
+	},
+	{
+		action: "relink",
+		budget: "relinks",
+		description:
+			"Re-apply one relation on a rebuilt issue: sub_issue, issue_type, labels, milestone, state, lock or pin — the last two only from the snapshot's per-issue state.",
+		schema: {
+			type: "object",
+			additionalProperties: false,
+			properties: {
+				original: { type: "integer", description: "the original number of the rebuilt issue" },
+				field: { type: "string", enum: ["sub_issue", "issue_type", "labels", "milestone", "state", "lock", "pin"] },
+				value: { description: "the relation's new value, from the snapshot only" },
+				...token
+			},
+			required: ["original", "field", "value", "scrubToken"]
+		}
+	},
+	{
+		action: "issue_edit",
+		budget: "edits",
+		description:
+			"Edit a transferred-back issue's or its comment's text, only to swap same-length hex tokens that resolve to commits in the new repo (SHA remapping). Any other change is refused.",
+		schema: {
+			type: "object",
+			additionalProperties: false,
+			properties: {
+				issue: { type: "integer", description: "the original number of the transferred-back issue" },
+				comment: { type: "integer", description: "the comment id, for a comment edit" },
+				body: { type: "string" },
+				...token
+			},
+			required: ["issue", "body", "scrubToken"]
+		}
+	},
+	{
+		action: "secret_access",
+		budget: "secretAccess",
+		description:
+			"Add the recreated repo's id to the org Actions secrets, org Dependabot secrets and org variables whose selected-repos list held the old id. Never touches values; a gone secret or variable is recorded as done.",
+		schema: { type: "object", additionalProperties: false, properties: { ...token }, required: ["scrubToken"] }
+	},
+	{
+		action: "dispatch",
+		budget: "dispatches",
+		description:
+			"Dispatch one configured workflow entry: the repo, workflow, ref (the repo's default branch) and inputs are the config's, the input naming the session repo must match it exactly, and only a run id the dispatch returns binds the run.",
+		schema: {
+			type: "object",
+			additionalProperties: false,
+			properties: { entry: { type: "string", description: "the config.scrub.dispatch entry's workflow" }, ...token },
+			required: ["entry", "scrubToken"]
+		}
+	},
+	{
+		action: "restore_waive",
+		budget: null,
+		description:
+			"Waive one snapshot item's restore, per item, and only when the broker itself saw that restore fail with a recorded 404 or 422. Listed in manual.md.",
+		schema: {
+			type: "object",
+			additionalProperties: false,
+			properties: { kind: { type: "string" }, item: { type: "string" }, reason: { type: "string" }, ...token },
+			required: ["kind", "item", "reason", "scrubToken"]
+		}
+	},
+	{
+		action: "abort",
+		budget: "abortTransfers",
+		description:
+			"Before any delete is attempted: transfer every in-holding issue back to the source repo and write the manual mapping. Returned issues get new numbers, so #N references break — the open reservation says so.",
+		schema: { type: "object", additionalProperties: false, properties: { ...token }, required: ["scrubToken"] }
+	},
+	{
+		action: "finish",
+		budget: null,
+		description:
+			"Close the chain: refused unless every moved-out node is transferred back or rebuilt, no placeholder remains, every restore item is applied or waived, secret_access has run, and the onboarding run concluded success.",
+		schema: { type: "object", additionalProperties: false, properties: { ...token }, required: ["scrubToken"] }
+	},
+	{
+		action: "lock_release",
+		budget: null,
+		description:
+			"Release the scrub's lock on the holding repo: refused while holding has issues or any chain of the scrub is unfinished. An abandoned scrub's lock is cleared with: sudo gh-broker scrub lock-clear <scrubId>.",
+		schema: { type: "object", additionalProperties: false, properties: { ...token }, required: ["scrubToken"] }
+	}
+];
+
+/** The action names in {@link SCRUB_ACTIONS}, for the dispatcher and config checks. */
+export const SCRUB_ACTION_NAMES: ReadonlySet<string> = new Set(SCRUB_ACTIONS.map((a) => a.action));
+
+/** The scrub tool's own schema: every action names itself in `action`. */
+export const SCRUB_SCHEMA: ToolInputSchema = {
+	type: "object",
+	additionalProperties: false,
+	properties: {
+		[SCRUB_ACTION_ARG]: {
+			type: "string",
+			description: 'the scrub action to run; scrub({ action: "help" }) lists every action with its schema and budget'
+		}
+	},
+	required: [SCRUB_ACTION_ARG]
+};
+
+export const SCRUB_DESCRIPTION =
+	"Run one repo-scrub step — the broker's only path to moving a repo's issues into holding, deleting and recreating the repo, and restoring it. One action per call; help lists every action with its schema and budget. The risky steps each carry their own single-use code from the gh-broker SCRUB authenticator entry, bound to a reservation the user can see; the user gives one code per reserve call, only in reply to it. Served only on the sockets of the users config.scrub.agents lists.";

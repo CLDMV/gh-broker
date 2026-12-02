@@ -47,7 +47,17 @@ import { hostname } from "node:os";
 import { OtpRefusal, type AuditEntry, type Config, type OtpAudit, type OtpGate as OtpGateSeam, type SecretStore } from "../types.ts";
 import { OTP_ARG, isGated, otpSettings, readSeed, windowText, type OtpSettings } from "./policy.ts";
 import { isEnabled } from "../availability.ts";
-import { OtpStateFile, emptyUser, personOf, userState, type HardLock, type MachinePerson, type OtpState, type UserState } from "./state.ts";
+import {
+	OtpStateFile,
+	emptyUser,
+	personOf,
+	scrubHalf,
+	userState,
+	type HardLock,
+	type MachinePerson,
+	type OtpState,
+	type UserState
+} from "./state.ts";
 import { lockStatus, parseOtpOptions, safeEqual, stepOtp, verifyCode, STEP_SECONDS } from "@cldmv/lib-otp";
 
 // The machine's vocabulary, derived from the package's function types (its index doesn't
@@ -91,7 +101,7 @@ export function unlockCommand(user: string): string {
  * steps, ±1 skew), no lockout escalation, and the hard lock keyed to maxLockouts short
  * lockouts in a rolling 24 h.
  */
-export function machineConfig(settings: OtpSettings): MachineConfig {
+export function machineConfig(settings: OtpSettings, windowEnabled = true): MachineConfig {
 	return parseOtpOptions({
 		digits: 6,
 		periodSeconds: STEP_SECONDS,
@@ -106,7 +116,7 @@ export function machineConfig(settings: OtpSettings): MachineConfig {
 		hardLockEnabled: true,
 		hardLockTrigger: { lockouts: settings.maxLockouts, windowMs: DAY_MS },
 		refuseReused: true,
-		windowEnabled: true
+		windowEnabled
 	});
 }
 
@@ -150,6 +160,15 @@ function userRecord(person: MachinePerson): UserState {
 	};
 }
 
+/**
+ * The scrub seed's per-user record: like {@link userRecord} but always without the hard
+ * lock — the hard lock is shared across both seeds and lives only in the normal record
+ * (design #291 §2), so the scrub record can never carry a second, disagreeing copy.
+ */
+function scrubRecord(person: MachinePerson): UserState {
+	return { failures: person.failures, lockedUntil: person.lockedUntil, lockouts: [...person.lockouts], hardLock: null };
+}
+
 /** The daemon's concrete gate — the host implementation of the OtpGate seam (src/types.ts). */
 export class OtpGate implements OtpGateSeam {
 	private readonly config: Config;
@@ -157,6 +176,8 @@ export class OtpGate implements OtpGateSeam {
 	private readonly settings: OtpSettings;
 	/** The machine, built once from config.otp's mapped fields (see machineConfig). */
 	private readonly machine: MachineConfig;
+	/** The scrub seed's machine: the same numbers with windows off — a scrub code never opens one (design #291 §2). */
+	private readonly scrubMachine: MachineConfig;
 	private readonly now: () => number;
 	private readonly host: string;
 	private readonly state: OtpStateFile;
@@ -172,6 +193,7 @@ export class OtpGate implements OtpGateSeam {
 		this.secrets = secrets;
 		this.settings = otpSettings(config);
 		this.machine = machineConfig(this.settings);
+		this.scrubMachine = machineConfig(this.settings, false);
 		this.now = options.now ?? Date.now;
 		this.host = options.host ?? hostname();
 		this.state = new OtpStateFile(this.settings.statePath, this.now);
@@ -216,6 +238,24 @@ export class OtpGate implements OtpGateSeam {
 			.filter(([, w]) => w.expiresAt > now)
 			.map(([id, w]) => ({ id, expiresAt: w.expiresAt }));
 		return { ...base, lastCounter: Math.max(state.lastAcceptedStep, base.lastCounter), windows };
+	}
+
+	/**
+	 * The scrub machine's record for `user` at `now`: the scrub half's persisted fields (its
+	 * own bad-code counter and lockouts, kept separately per seed), the scrub seed's own
+	 * spend marker threaded into the per-person counter, and the SHARED hard lock — the
+	 * normal record's, so a lock from either seed blocks here (design #291 §2). No windows:
+	 * the scrub gate never opens or scans one.
+	 */
+	private personForScrub(state: OtpState, user: string): MachinePerson {
+		const half = scrubHalf(state);
+		const base = personOf(Object.hasOwn(half.users, user) ? half.users[user]! : emptyUser());
+		const shared = userState(state, user).hardLock;
+		return {
+			...base,
+			hardLock: shared === null ? null : { ...shared },
+			lastCounter: Math.max(half.lastAcceptedStep, base.lastCounter)
+		};
 	}
 
 	/** The refusal for a call while locked (row 10) or hard-locked, worded as before. */
@@ -352,6 +392,188 @@ export class OtpGate implements OtpGateSeam {
 		}
 	}
 
+	/**
+	 * The scrub tool's own gate (design #291 §2): ONE code from the SEPARATE scrub seed
+	 * (`config.scrub.otpSeed`, its own authenticator entry, "gh-broker SCRUB"), spent at
+	 * once. No window opens, and no window is scanned — a code that opened a normal window
+	 * is never accepted here, and a fresh match spends its step for the scrub seed alone.
+	 *
+	 * `notBefore` is the reservation's `createdAt`: the matched step must have STARTED at or
+	 * after it (`counter × 30 s ≥ notBefore`). A code refused by `notBefore` spends nothing
+	 * and counts toward no lockout — the user simply generates the next code.
+	 *
+	 * Bad-code counters and short lockouts are the scrub seed's own (kept separately per
+	 * seed in the state file's scrub half); the hard lock is SHARED — a hard lock from
+	 * either seed blocks every gate, which the router's per-call check enforces. Every
+	 * outcome and refusal this method produces carries `otp: "single-use"` in the audit
+	 * fields; the success is handled explicitly and is never `"opened"` (no window id, no
+	 * expiry).
+	 *
+	 * Only call this after hardLockRefusal() and the availability check passed (the scrub
+	 * seed is stored and decodes) — the hard lock is re-checked here all the same, fail
+	 * closed, and a bad seed escapes as the lib-otp typed error (a config error must never
+	 * read as "no match"), exactly like authorize().
+	 */
+	authorizeOnce(tool: string, code: unknown, user: string, notBefore: number): OtpAudit {
+		if (!this.config.scrub) throw new Error("the scrub gate has no seed: config.scrub is missing");
+		const now = this.now();
+		const read = this.state.read();
+		// hardLockRefusal() ran first, so this is normally clear; re-check anyway (authorizeOnce is
+		// public) and fail closed. The shared lock covers this gate too.
+		if (!read.ok || userState(read.state, user).hardLock) throw this.hardLockRefusal(user)!;
+		const state = read.state;
+		const person = this.personForScrub(state, user);
+
+		const locked = lockStatus(person, now);
+		if (locked !== "clear") throw this.lockRefusal(locked, person, user, now);
+
+		const unsavedRefusal = (): OtpRefusal =>
+			new OtpRefusal(`OTP could not be checked: the broker could not save its OTP state. Nothing was run.`, { otp: "single-use" });
+		// A bad code this user sent couldn't be saved (disk full, say): check nothing more for them
+		// until the counters are on disk, so a restart can't hand out a fresh guess budget. The
+		// set is per user across both seeds — a failed scrub write also blocks the normal gate
+		// until the flush lands.
+		if (this.unsaved.has(user)) {
+			try {
+				this.state.write(this.compact(state, now));
+				this.unsaved.delete(user);
+			} catch (err) {
+				console.error(`gh-broker: ${(err as Error).message}`);
+				throw unsavedRefusal();
+			}
+		}
+
+		const refusal = (message: string): OtpRefusal => new OtpRefusal(message, { otp: "single-use" });
+		const askAgain = `ask the user for a fresh code from the gh-broker SCRUB authenticator entry and pass it as "${OTP_ARG}". Nothing was run.`;
+		if (code === undefined || code === null || code === "") {
+			throw refusal(
+				`scrub needs a one-time code from the gh-broker SCRUB authenticator entry (not the normal gh-broker entry) for ${tool}: pass it as "${OTP_ARG}". ${askAgain}`
+			);
+		}
+		// A client that sends the code as a JSON number (and so drops a leading zero) gets it back
+		// as six digits. Any other non-string is a malformed call, refused without counting.
+		if (typeof code === "number" && Number.isInteger(code) && code >= 0 && code <= 999999) code = String(code).padStart(6, "0");
+		if (typeof code !== "string")
+			throw refusal(`scrub's "${OTP_ARG}" for ${tool} must be a 6-digit code from the gh-broker SCRUB entry. ${askAgain}`);
+
+		// No window scan: the only match is a fresh TOTP check against the scrub seed. A code
+		// from the normal entry verifies against nothing here (different seed) and counts as a
+		// bad code, and a scrub code never satisfies any other gate.
+		const counter = verifyCode(this.secrets.resolve(this.config.scrub.otpSeed).trim(), code, now, this.scrubMachine);
+		if (counter === undefined) {
+			const { state: after, outcome } = stepOtp(person, { kind: "code-bad", now }, this.scrubMachine);
+			switch (outcome?.reason) {
+				case "bad-code":
+				case "locked-out":
+				case "hard-locked-now":
+					return this.scrubRefusal(tool, user, state, after, outcome, now);
+				default:
+					// Unreachable: the lock was checked above, so a counted bad code always
+					// produces one of the outcomes above. Fail closed rather than accept.
+					throw new OtpRefusal("OTP could not be checked. Nothing was run.", { otp: "single-use" });
+			}
+		}
+
+		// The matched step must have started at or after the reservation: step N begins at
+		// N × 30 s. A code generated before the reservation (e.g. for an earlier one) is refused
+		// WITHOUT spending the step and WITHOUT counting toward a lockout — nothing is written.
+		if (counter * STEP_SECONDS * 1000 < notBefore) {
+			throw refusal(`OTP code for ${tool} predates its reservation: it was generated too early. ${askAgain}`);
+		}
+
+		// windowId is machine-required but never used: the scrub machine runs with windows off,
+		// so no window is appended and the outcome carries none.
+		const { state: after, outcome } = stepOtp(person, { kind: "code-ok", counter, windowId: "single-use", now }, this.scrubMachine);
+		switch (outcome?.reason) {
+			case "opened": {
+				// The success, handled explicitly (design #291 §2): the machine's reason is
+				// "opened" even with windows off, but outcome.window/expiresAt are null — no
+				// window id exists, none is mapped, none expires. The step is spent; persist it
+				// before returning, and refuse when the write fails (a restart could otherwise
+				// let the same code pass twice).
+				try {
+					this.state.write(
+						this.compact(
+							{ ...state, scrub: { lastAcceptedStep: outcome.counter, users: { ...scrubHalf(state).users, [user]: scrubRecord(after) } } },
+							now
+						)
+					);
+				} catch (err) {
+					console.error(`gh-broker: ${(err as Error).message}`);
+					throw unsavedRefusal();
+				}
+				return { otp: "single-use" };
+			}
+			case "spent-code":
+				// A real scrub code whose step is already spent (reused, or spent by an unlock) is
+				// refused but isn't a guess, so it doesn't count toward a lockout.
+				throw refusal(`OTP code for ${tool} is spent (it, or a newer code, was already used). ${askAgain}`);
+			case "bad-code":
+			case "locked-out":
+			case "hard-locked-now":
+				return this.scrubRefusal(tool, user, state, after, outcome, now);
+			default:
+				// Unreachable: the lock was checked above, so the machine cannot return
+				// locked/hard-locked here, and every counted outcome is handled above. Fail closed.
+				throw new OtpRefusal("OTP could not be checked. Nothing was run.", { otp: "single-use" });
+		}
+	}
+
+	/**
+	 * Count a refused scrub code and refuse the call: the security row (lockout or hard lock)
+	 * first, then the durable write (the scrub half updated; a hard lock the scrub seed
+	 * started is written to the SHARED normal record), then the scrub-worded refusal. A
+	 * failed write leaves the counters counting in memory and marks the user unsaved, as
+	 * authorize() does.
+	 */
+	private scrubRefusal(
+		tool: string,
+		user: string,
+		state: OtpState,
+		after: MachinePerson,
+		outcome: Extract<MachineOutcome, { reason: "bad-code" | "locked-out" | "hard-locked-now" }>,
+		now: number
+	): never {
+		const row = otpAuditRow(tool, user, outcome, { maxFailures: this.settings.maxFailures, unlockCommand: unlockCommand(user) });
+		if (row) audit(row);
+		// A hard lock the scrub seed triggered is shared: recorded on the normal record, so
+		// hardLockRefusal() blocks every tool for this user until root unlocks it.
+		const shared =
+			outcome.reason === "hard-locked-now"
+				? ({ since: outcome.since, lockouts: outcome.lockouts } satisfies HardLock)
+				: userState(state, user).hardLock;
+		const scrub = { lastAcceptedStep: scrubHalf(state).lastAcceptedStep, users: { ...scrubHalf(state).users, [user]: scrubRecord(after) } };
+		try {
+			this.state.write(
+				this.compact({ ...state, users: { ...state.users, [user]: { ...userState(state, user), hardLock: shared } }, scrub }, now)
+			);
+		} catch (err) {
+			// The counters still advance in memory and the refusal stands; authorizeOnce refuses
+			// this user's calls until they can be saved.
+			this.unsaved.add(user);
+			console.error(`gh-broker: ${(err as Error).message}`);
+		}
+		const lead = `OTP code for ${tool} was not accepted`;
+		const askAgain = `ask the user for a fresh code from the gh-broker SCRUB authenticator entry and pass it as "${OTP_ARG}". Nothing was run.`;
+		if (outcome.reason === "hard-locked-now") {
+			throw new OtpRefusal(
+				`${lead}, and that was the last lockout allowed: gh-broker is now locked for ${user}. Ask the user to run "${unlockCommand(user)}" on ${this.host}. Nothing was run.`,
+				{ otp: "single-use" }
+			);
+		}
+		const lockout = windowText(this.settings.lockoutSeconds);
+		if (outcome.reason === "locked-out")
+			throw new OtpRefusal(`${lead}, and that was too many bad codes: OTP is locked for ${lockout}. Nothing was run.`, {
+				otp: "single-use"
+			});
+		throw new OtpRefusal(
+			`${lead} (${outcome.failures} of ${this.settings.maxFailures} bad codes before a lockout of ${lockout}). ${askAgain}`,
+			{
+				otp: "single-use"
+			}
+		);
+	}
+
 	/** The refusal for a wrong code, saying how close `user` now is to a lockout. */
 	private rejection(
 		tool: string,
@@ -379,17 +601,22 @@ export class OtpGate implements OtpGateSeam {
 
 	/**
 	 * `state` tidied for a write: every user's lockouts pruned to the last 24 h, expired short
-	 * lockouts cleared, and users left with nothing to record dropped.
+	 * lockouts cleared, and users left with nothing to record dropped — under both seeds.
 	 */
 	private compact(state: OtpState, now: number): OtpState {
-		const users: Record<string, UserState> = {};
-		for (const [name, u] of Object.entries(state.users)) {
-			const lockouts = u.lockouts.filter((t) => Date.parse(t) > now - DAY_MS);
-			const lockedUntil = u.lockedUntil && Date.parse(u.lockedUntil) > now ? u.lockedUntil : null;
-			if (u.failures === 0 && lockedUntil === null && lockouts.length === 0 && u.hardLock === null) continue;
-			users[name] = { failures: u.failures, lockedUntil, lockouts, hardLock: u.hardLock };
-		}
-		return { ...state, users };
+		const prune = (users: Record<string, UserState>): Record<string, UserState> => {
+			const out: Record<string, UserState> = {};
+			for (const [name, u] of Object.entries(users)) {
+				const lockouts = u.lockouts.filter((t) => Date.parse(t) > now - DAY_MS);
+				const lockedUntil = u.lockedUntil && Date.parse(u.lockedUntil) > now ? u.lockedUntil : null;
+				if (u.failures === 0 && lockedUntil === null && lockouts.length === 0 && u.hardLock === null) continue;
+				out[name] = { failures: u.failures, lockedUntil, lockouts, hardLock: u.hardLock };
+			}
+			return out;
+		};
+		const users = prune(state.users);
+		if (!state.scrub) return { ...state, users };
+		return { ...state, users, scrub: { lastAcceptedStep: state.scrub.lastAcceptedStep, users: prune(state.scrub.users) } };
 	}
 
 	/**
