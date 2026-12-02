@@ -26,9 +26,11 @@ import type { Octokit } from "@octokit/core";
 /** The marker file's path on the holding repo's default branch. */
 export const HOLDING_MARKER = "SCRUB-LOCK.json";
 
-/** The marker's content — never the scrub token. */
+/** The marker's content — never the scrub token (the hash is not the token). */
 export interface HoldingMarker {
 	scrubId: string;
+	/** SHA-256 of the holder's scrub token: the lock is recognised by it (design #291 §4a). */
+	tokenHash?: string;
 	user?: string;
 	chains?: Array<{ repo: string; phase: string }>;
 	acquiredAt?: string;

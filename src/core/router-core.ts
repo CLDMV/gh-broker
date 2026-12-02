@@ -25,7 +25,7 @@
 
 import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
 import { Octokit } from "@octokit/core";
-import type { Caller, NpmConfig, TokenResolver, ToolRule } from "./types.ts";
+import type { Caller, NpmConfig, OtpAudit, TokenResolver, ToolRule } from "./types.ts";
 
 // The dispatch verbs are imported through the old src/verbs/* re-export shims, not their
 // src/core/verbs/ homes, so the suite's module mocks keep intercepting: tests mock the old
@@ -107,6 +107,9 @@ export interface ScrubCallOutcome {
 	/** The call's scrub audit context, merged into the Router's row as `scrub`. Per call —
 	 * never shared mutable state, so a slow call can't put its context on another's row. */
 	audit?: ScrubAudit;
+	/** The single-use gate's audit fields on a consuming call (design #291 §2): the success
+	 * row keeps `otp: "single-use"`. */
+	otp?: OtpAudit;
 }
 
 export interface ScrubVerbs {

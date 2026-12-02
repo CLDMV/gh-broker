@@ -101,9 +101,13 @@ export const SCRUB_ACTIONS: readonly ScrubActionDecl[] = [
 			properties: {
 				reservationId: { type: "string" },
 				otp: { type: "string", description: "one code from the gh-broker SCRUB entry, only for this call" },
+				session: {
+					type: "string",
+					description: "the exact session name the reserve was made with (the binding is connection + session + token)"
+				},
 				...token
 			},
-			required: ["reservationId", "otp", "scrubToken"]
+			required: ["reservationId", "otp", "session", "scrubToken"]
 		}
 	},
 	{
