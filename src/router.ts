@@ -215,7 +215,8 @@ export class Router {
 							...(this.otp.status(user) as Record<string, unknown>),
 							// The caller's scrub sessions (design #291 §8): the same per-chain view
 							// session_status gives, so a locked-out agent can still see where a scrub stands.
-							scrubSessions: this.scrub?.scrubSessionCounts(user) ?? null
+							// Absent on a broker without a scrub, so the gate's report is unchanged there.
+							...(this.scrub ? { scrubSessions: this.scrub.scrubSessionCounts(user) } : {})
 						})
 					}
 				]
