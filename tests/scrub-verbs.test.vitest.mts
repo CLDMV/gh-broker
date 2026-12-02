@@ -27,6 +27,24 @@ import { HOLDING_MARKER, holdingIssueCount, readHoldingMarker, writeHoldingMarke
 import { scrubGithub } from "../src/scrub/github.ts";
 
 /** A fake Octokit that answers by route; a function answer receives the request params. */
+/** The extra routes the completed destruction read walks (slice 3): totals, lists, GraphQL. */
+const DESTRUCTION_ROUTES: Record<string, unknown> = {
+	"GET /repos/{owner}/{repo}/actions/artifacts": { total_count: 0 },
+	"GET /repos/{owner}/{repo}/actions/secrets": { total_count: 0 },
+	"GET /repos/{owner}/{repo}/dependabot/secrets": { total_count: 0 },
+	"GET /repos/{owner}/{repo}/codespaces/secrets": { total_count: 0 },
+	"GET /repos/{owner}/{repo}/keys": [],
+	"GET /repos/{owner}/{repo}/security-advisories": [],
+	"GET /repos/{owner}/{repo}/releases": [],
+	"GET /repos/{owner}/{repo}/environments": { environments: [{ name: "prod" }] },
+	"GET /repos/{owner}/{repo}/environments/{environment_name}": {},
+	"GET /repos/{owner}/{repo}/environments/{environment_name}/variables": { total_count: 0, variables: [] },
+	"GET /repos/{owner}/{repo}/environments/{environment_name}/secrets": { total_count: 0 },
+	"POST /graphql": {
+		data: { repository: { pullRequests: { totalCount: 0 }, discussions: { totalCount: 0 }, packages: { totalCount: 0 } } }
+	}
+};
+
 const octokit = (routes: Record<string, unknown>): any => ({
 	request: vi.fn(async (route: string, params: Record<string, unknown>) => {
 		const answer = routes[route];
@@ -39,34 +57,57 @@ const octokit = (routes: Record<string, unknown>): any => ({
 describe("the destruction-set read", () => {
 	it("maps the repo GET's fields and reads the projects list only when projects are on", async () => {
 		const ok = octokit({
+			...DESTRUCTION_ROUTES,
 			"GET /repos/{owner}/{repo}": {
 				forks_count: 3,
 				stargazers_count: 9,
 				subscribers_count: 4,
 				has_wiki: true,
 				has_pages: true,
-				has_projects: true
+				has_projects: true,
+				owner: { type: "Organization" }
 			},
 			"GET /repos/{owner}/{repo}/projects": [{ id: 1 }, { id: 2 }]
 		});
-		const set = await readDestructionSet(ok, "example-org", "repo");
-		expect(set).toMatchObject({ forks: 3, stars: 9, watchers: 4, wiki: true, pages: true, projects: 2 });
-		// The fields this slice's reads don't cover stay null, and the summary marks them.
-		expect(set.pullRequests).toBeNull();
-		expect(set.secrets).toEqual({ repo: null, environment: null, dependabot: null, codespaces: null });
-		expect(ok.request).toHaveBeenCalledWith("GET /repos/{owner}/{repo}/projects", { owner: "example-org", repo: "repo", per_page: 100 });
+		const set = await readDestructionSet(ok, "example-org", "repo", 11);
+		expect(set).toMatchObject({
+			forks: 3,
+			stars: 9,
+			watchers: 4,
+			wiki: true,
+			pages: true,
+			projects: 2,
+			// The completed read (slice 3): PRs, discussions and Packages via GraphQL, the
+			// secret counts from the totals endpoints, deploy keys and advisories from the lists.
+			pullRequests: 0,
+			discussions: 0,
+			packages: 0,
+			actionsArtifacts: 0,
+			deployKeys: 0,
+			securityAdvisories: 0,
+			releases: 0,
+			releaseAssets: 0
+		});
+		expect(set.secrets).toEqual({ repo: 0, environment: 0, dependabot: 0, codespaces: 0 }); // counts only, never values
+		expect(ok.request).toHaveBeenCalledWith("GET /repos/{owner}/{repo}/projects", {
+			owner: "example-org",
+			repo: "repo",
+			per_page: 100,
+			page: 1
+		});
 	});
 
 	it("counts zero projects when they are off, and nulls what the repo GET omits", async () => {
 		const off = octokit({
+			...DESTRUCTION_ROUTES,
 			"GET /repos/{owner}/{repo}": { has_wiki: false, has_pages: false, has_projects: false }
 		});
-		const set = await readDestructionSet(off, "example-org", "repo");
+		const set = await readDestructionSet(off, "example-org", "repo", 11);
 		expect(set.projects).toBe(0);
 		expect(set.forks).toBeNull();
 		expect(set.wiki).toBe(false);
-		const sparse = octokit({ "GET /repos/{owner}/{repo}": {} });
-		const bare = await readDestructionSet(sparse, "example-org", "repo");
+		const sparse = octokit({ ...DESTRUCTION_ROUTES, "GET /repos/{owner}/{repo}": {} });
+		const bare = await readDestructionSet(sparse, "example-org", "repo", 11);
 		expect(bare.wiki).toBe(false);
 		expect(bare.stars).toBeNull();
 	});
