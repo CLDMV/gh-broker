@@ -30,6 +30,8 @@ import { nodeFloorMin, NODE_LINK_DIR, type NodeSourceDeps } from "./system.ts";
 import { distBinMember, distTarballName, expectedSha, latestLts, sha256Hex, verifyExtracted, verifyTarball } from "./node-dist.ts";
 import { SEMVER } from "./upgrade.ts";
 import { stateStore, writeFileAtomic, storeSeed } from "./otp.ts";
+import { readScrubFile } from "../scrub/store.ts";
+import { writeScrubFile } from "./scrub.ts";
 import { pinner, readOwnedFile, scanConfigFolders, sessionConfigFolders } from "./mcp-config.ts";
 import { tmuxPaneText, tmuxPanes, tmuxSend, tmuxSockets } from "./tmux.ts";
 import { WAIT_UNIT } from "./reconnect.ts";
@@ -244,6 +246,11 @@ export function realDeps(): CliDeps {
 		versions: () => ({ pkg: JSON.parse(readFileSync(join(PKG_ROOT, "package.json"), "utf8")).version, deployed: deployedVersion() }),
 		readState: (path) => states().read(path),
 		writeState: (path, state) => states().write(path, state),
+		// The scrub store commands (src/cli/scrub.ts): the same service-user ownership the OTP
+		// state gets, with the atomic writer at 0600.
+		readStore: (path) => readScrubFile(path),
+		writeStore: (path, state) => writeScrubFile(path, state, { uid: requireUid(SVC), gid: requireGid(SVC) }),
+		rename: renameSync,
 		storeSeed: (cfg, name, seed) => {
 			const secrets = cfg.secrets?.path || process.env.GH_BROKER_SECRETS || join(configDir(), "secrets.json");
 			const gid = requireGid(SVC);
