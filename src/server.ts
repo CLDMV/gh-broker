@@ -21,10 +21,13 @@ import { Server } from "@modelcontextprotocol/sdk/server/index.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { CallToolRequestSchema, ListToolsRequestSchema, type Tool } from "@modelcontextprotocol/sdk/types.js";
 import pkg from "../package.json" with { type: "json" };
-import type { Config } from "./types.ts";
+import type { Config, SecretStore } from "./types.ts";
 import type { Router } from "./router.ts";
 import { agentsDir, parseAgentGroups, type Agent } from "./agents.ts";
-import { SCRUB_TOOL } from "./otp/policy.ts";
+import { SCRUB_TOOL, otpSetupProblem } from "./otp/policy.ts";
+import { unavailableReason } from "./availability.ts";
+import { buildCatalog, type CatalogUpstream } from "./catalog.ts";
+import { hostTokenResolver } from "./router.ts";
 
 const SERVER_INFO = { name: "gh-broker", version: pkg.version };
 
@@ -62,6 +65,34 @@ export function splitPerAgentTools(
 	const scrubTools = catalog.filter((t) => t.name === SCRUB_TOOL);
 	const shared = catalog.filter((t) => t.name !== SCRUB_TOOL);
 	return { shared, extraToolsFor: (user) => (agents?.includes(user) ? scrubTools : []) };
+}
+
+/**
+ * The daemon's catalog wiring (the startup path's capability + catalog + per-agent split,
+ * extracted from main() so it can be built and tested on its own): the availability facts
+ * over the secret store (ref presence, the OTP setup check, and — for scrub — the LISTING
+ * closure, which is the static facts only, never the id state, since the catalog is built
+ * once before the background id check lands), the catalog itself over the real per-call
+ * resolver, and the per-agent split that serves the scrub tool only on the sockets of the
+ * users config.scrub.agents lists.
+ */
+export async function daemonCatalog(
+	config: Config,
+	secrets: SecretStore,
+	upstream: CatalogUpstream,
+	scrubListingProblem?: () => string | undefined
+): Promise<{ catalog: Tool[]; shared: Tool[]; extraToolsFor: (user: string) => Tool[] }> {
+	const capability = {
+		has: (ref: string) => secrets.has(ref),
+		otpProblem: () => otpSetupProblem(config, secrets),
+		...(scrubListingProblem ? { scrubProblem: scrubListingProblem } : {})
+	};
+	const catalog = await buildCatalog(config, hostTokenResolver(config, secrets), upstream, {
+		upstreamTimeoutMs: Number(process.env.GH_BROKER_CATALOG_TIMEOUT_MS ?? 10000),
+		log: (message) => console.error(message),
+		unavailable: (rule) => unavailableReason(rule, config, capability)
+	});
+	return { catalog, ...splitPerAgentTools(catalog, config.scrub?.agents) };
 }
 
 /**

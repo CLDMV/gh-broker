@@ -16,21 +16,17 @@
 import { loadConfig } from "./config.ts";
 import { loadSecretStore } from "./secrets.ts";
 import { UpstreamPool } from "./upstream.ts";
-import { Router, hostTokenResolver } from "./router.ts";
+import { Router } from "./router.ts";
 import { AppAuth } from "./appauth.ts";
 import { OtpGate } from "./otp/gate.ts";
 import { GhcrService } from "./verbs/ghcr_push.ts";
 import { audit } from "./audit.ts";
-import { unavailableReason } from "./availability.ts";
-import { otpSetupProblem } from "./otp/policy.ts";
-import { buildCatalog } from "./catalog.ts";
 import { permissivePolicy } from "./manifest.ts";
-import { startServer } from "./server.ts";
+import { startServer, daemonCatalog } from "./server.ts";
 import { resolveConfigPath } from "./paths.ts";
 import { Octokit } from "@octokit/core";
 import { repoIdentity } from "./core/verbs/scrub/repo-id.ts";
 import { createScrub } from "./scrub/setup.ts";
-import { splitPerAgentTools } from "./server.ts";
 
 function argConfig(): string {
 	const i = process.argv.indexOf("--config");
@@ -139,38 +135,22 @@ async function main(): Promise<void> {
 		scrubWiring.service,
 		config.scrub ? scrubWiring.listingProblem : undefined
 	);
-	// The availability facts over the store (design §2a's capability object): ref presence
-	// plus the OTP setup check, which decodes the stored seed and so stays host-side — and,
-	// for scrub, the STATIC facts only (design #291 §3): the catalog is built once, before
-	// the background id check lands, and no tools/list_changed follows it, so the id state
-	// must never gate the listing. It gates the calls, inside the service.
-	const capability = {
-		has: (ref: string) => secrets.has(ref),
-		otpProblem: () => otpSetupProblem(config, secrets),
-		...(config.scrub ? { scrubProblem: scrubWiring.listingProblem } : {})
-	};
 	// The daemon picks the permissive policy explicitly (design #175 §2h): config.json keeps
 	// today's authority, so a config that widens a manifest tool's mode or turns off its OTP
 	// gate is served as configured — never refused — but each such fact warns here at startup.
 	const { warnings } = permissivePolicy(config.tools);
 	for (const warning of warnings) console.error(`gh-broker: ${warning}`);
 
-	// The catalog's credentials come through the real per-call resolver (design #175
-	// §2a/§2g, src/router.ts's hostTokenResolver): the schema fetch requests the first
-	// configured owner's read PAT with the NO_PERSON marker, and the resolver honors the
-	// owner it is asked for — no person-ignoring wrapper needed, the resolver ignores
-	// person by design. The other catalog opts are today's exact daemon behavior spelled
-	// out: the env-derived timeout (NaN included, pinned as-is), stderr (journald) for
-	// catalog messages, and the availability predicate over the store.
-	const catalog = await buildCatalog(config, hostTokenResolver(config, secrets), upstream, {
-		upstreamTimeoutMs: Number(process.env.GH_BROKER_CATALOG_TIMEOUT_MS ?? 10000),
-		log: (message) => console.error(message),
-		unavailable: (rule) => unavailableReason(rule, config, capability)
-	});
-	// The scrub tool is served per agent (design #291 §1): split out of the shared catalog
-	// and appended only on the sockets of the users config.scrub.agents lists. When scrub is
-	// unavailable the catalog already omits it, so the extras list is empty.
-	const { shared: sharedCatalog, extraToolsFor } = splitPerAgentTools(catalog, config.scrub?.agents);
+	// The catalog wiring (capability facts + catalog + per-agent split, extracted from this
+	// path into daemonCatalog so it is testable on its own): scrub is listed on the STATIC
+	// facts only (design #291 §3) — the closure passed here is wiring.listingProblem, never
+	// wiring.problem, because the catalog is built once, before the background id check
+	// lands, and no tools/list_changed follows it. The id state gates the calls instead.
+	const {
+		catalog,
+		shared: sharedCatalog,
+		extraToolsFor
+	} = await daemonCatalog(config, secrets, upstream, config.scrub ? scrubWiring.listingProblem : undefined);
 	const agents = await startServer(config, router, sharedCatalog, { extraToolsFor });
 	// The sockets are up: the id check settles in the background, so it can never block
 	// another tool's first call. It never throws.
