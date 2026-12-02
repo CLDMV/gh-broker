@@ -45,7 +45,7 @@ import {
 import { randomBytes } from "node:crypto";
 import { dirname, join } from "node:path";
 import { SCRUB_DEFAULTS } from "../core/config.ts";
-import { effectiveNow, emptyScrubState, parseScrubState, type ScrubState } from "./types.ts";
+import { effectiveNow, emptyScrubState, parseScrubState, type ChainArchive, type ScrubState, type ArchivedIssue } from "./types.ts";
 
 /** The archive folder's name, inside the store's directory (design #291 §3a). */
 export const ARCHIVE_DIR = "archive";
@@ -257,5 +257,62 @@ export class ScrubStore {
 	/** The effective now for expiry and cooldown checks: the larger of the floor and now. */
 	effectiveNow(state: ScrubState): number {
 		return effectiveNow(state, this.now());
+	}
+
+	/** The per-chain issue archive's path (design #291 §3a): archive/<encoded chain>.json
+	 * beside the store. The chain name is percent-encoded so "a-b/c" and "a/b-c" cannot
+	 * collide and no slash reaches the filesystem. */
+	archivePath(chainName: string): string {
+		return join(this.archiveDir, `${encodeURIComponent(chainName)}.json`);
+	}
+
+	/**
+	 * Append one archived issue to the chain's archive file (design #291 §4c, holding_delete):
+	 * a read-modify-write over the whole file, 0600, atomic like the store's own write.
+	 * Runs under the store mutex (the caller's section), so two holding_deletes of one
+	 * chain cannot interleave.
+	 */
+	appendArchive(chainName: string, issue: ArchivedIssue): void {
+		const path = this.archivePath(chainName);
+		let archive: ChainArchive = { version: 1, chain: chainName, issues: [] };
+		try {
+			const raw = readFileSync(path, "utf8");
+			const parsed = JSON.parse(raw) as ChainArchive;
+			if (parsed && Array.isArray(parsed.issues)) archive = parsed;
+		} catch {
+			/* no archive yet, or unreadable: start fresh (the same file the next write replaces) */
+		}
+		archive.issues = [...archive.issues.filter((i) => i.originalNumber !== issue.originalNumber), issue];
+		const tmp = `${path}.tmp-${process.pid}-${randomBytes(6).toString("hex")}`;
+		try {
+			const fd = openSync(tmp, "wx", 0o600);
+			try {
+				writeSync(fd, `${JSON.stringify(archive, null, "\t")}\n`);
+				fsyncSync(fd);
+			} finally {
+				closeSync(fd);
+			}
+			renameSync(tmp, path);
+		} catch (err) {
+			try {
+				unlinkSync(tmp);
+			} catch {
+				/* the temp file was never created */
+			}
+			throw new Error(`the chain's archive could not be saved to ${path}: ${(err as Error).message}`, { cause: err });
+		}
+		syncDir(this.archiveDir);
+	}
+
+	/** The chain's archive, or undefined when there is none. A corrupt archive is an error. */
+	readArchive(chainName: string): ChainArchive | undefined {
+		try {
+			const parsed = JSON.parse(readFileSync(this.archivePath(chainName), "utf8")) as ChainArchive;
+			if (!parsed || !Array.isArray(parsed.issues)) throw new Error("not an archive file");
+			return parsed;
+		} catch (err) {
+			if ((err as { code?: string }).code === "ENOENT") return undefined;
+			throw new Error(`the chain's archive at ${this.archivePath(chainName)} is unreadable: ${(err as Error).message}`, { cause: err });
+		}
 	}
 }

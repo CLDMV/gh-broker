@@ -40,7 +40,29 @@ const CHAIN_PHASES: ReadonlySet<string> = new Set<string>([
 ]);
 
 /** Where a transferred-out issue sits (design #291 §3a's moved-out map). */
-export type MovedOutResolution = "in-holding" | "transferred-back" | "rebuilt" | "returned";
+export type MovedOutResolution = "in-holding" | "transferred-back" | "rebuilt-pending" | "rebuilt" | "returned";
+
+/**
+ * A chain's halt (design #291 §4c, Halt and resume): every action but `session_status` is
+ * refused until root resumes the chain. The record carries what the resume applies.
+ */
+export interface HaltRecord {
+	at: string;
+	reason: string;
+	/** What halted the walk: a foreign issue, a 410 on the expected number, our own issue
+	 * landing on another number, or a squatter holding the chain's name at repo_create. */
+	kind: "foreign" | "gone" | "shift" | "squat";
+	/** The action that was pending when the halt fired (a shift records its landing). */
+	intent?: "transfer-back" | "rebuild" | "placeholder";
+	/** The number the walk expected (foreign/gone) or the original number (shift). */
+	expected?: number;
+	/** The number the issue landed on, when known (a shift). */
+	landed?: number;
+	/** The node id involved: the foreign issue's (foreign/gone) or ours (shift). */
+	nodeId?: string;
+	/** The original number of our own issue that landed on another number (a shift). */
+	originalNumber?: number;
+}
 
 /** One session of a chain: fixed times, declared and remaining budgets. */
 export interface SessionRecord {
@@ -104,6 +126,28 @@ export interface ChainSnapshot {
 	orgSecretAccess?: { actions: string[]; dependabot: string[]; variables: string[] };
 }
 
+/** One archived issue (design #291 §4c, holding_delete's N4 archive): everything the
+ * original carried, for `sudo gh-broker scrub show-archive <chain>`. */
+export interface ArchivedIssue {
+	originalNumber: number;
+	nodeId: string;
+	title: string | null;
+	body: string | null;
+	state: string;
+	createdAt: string | null;
+	closedAt: string | null;
+	labels: string[];
+	comments: Array<{ id: number; author: string; body: string; createdAt: string }>;
+	archivedAt: string;
+}
+
+/** A chain's archive file (design #291 §3a): archive/<encoded chain>.json, 0600. */
+export interface ChainArchive {
+	version: 1;
+	chain: string;
+	issues: ArchivedIssue[];
+}
+
 /** One chain: the source repo's identity, its sessions, its walk state (design #291 §3a). */
 export interface ChainRecord {
 	oldId: number;
@@ -126,10 +170,17 @@ export interface ChainRecord {
 	npmAck: NpmAckRecord | null;
 	delete: { attempted: string | null; confirmed: string | null; retries?: number };
 	create: { attempted: string | null; confirmed: string | null };
-	/** node id → where the original issue sits and its original number. */
-	/** Keyed by node id; `pending:<number>` while a transfer is in flight (the adoption
-	 * resolves it), carrying the original issue's creation time as the adoption key. */
-	movedOut: Record<string, { originalNumber: number; resolution: MovedOutResolution; createdAt?: string }>;
+	/** Keyed by node id; `pending:<source node id>` while a transfer is in flight (the
+	 * adoption resolves it), carrying the original issue's creation time as the adoption
+	 * key and, once it lands back, the number it landed on. */
+	movedOut: Record<string, { originalNumber: number; resolution: MovedOutResolution; createdAt?: string; landedNumber?: number }>;
+	/** The chain's halt, if any (design #291 §4c): every action but session_status is
+	 * refused until root resumes with --accept-shift or --after-squat. */
+	halt: HaltRecord | null;
+	/** The per-chain marker nonce (design #291 §4c, Number-consuming actions): the broker
+	 * appends it to every rebuild and placeholder body, so a body from the agent cannot
+	 * fake a marker. Stored in the 0600 store like the scrub token's hash. */
+	nonce: string;
 	/** original number → the rebuilt issue's node id. */
 	rebuilt: Record<string, string>;
 	/** Placeholder node ids this chain created. */
@@ -350,6 +401,8 @@ function parseChain(v: unknown): ChainRecord | undefined {
 		},
 		create: v.create as ChainRecord["create"],
 		movedOut: v.movedOut as ChainRecord["movedOut"],
+		halt: (v.halt ?? null) as ChainRecord["halt"],
+		nonce: typeof v.nonce === "string" && v.nonce ? v.nonce : "",
 		rebuilt: v.rebuilt as ChainRecord["rebuilt"],
 		placeholders: [...v.placeholders],
 		restoreKinds: v.restoreKinds as ChainRecord["restoreKinds"],

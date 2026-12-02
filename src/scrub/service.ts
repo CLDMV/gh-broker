@@ -1183,6 +1183,8 @@ export class ScrubService implements ScrubVerbs {
 					phase: "open",
 					nextNumber: 1,
 					offset: 0,
+					halt: null,
+					nonce: randomBytes(16).toString("hex"),
 					sessions: [],
 					snapshot: null,
 					destructionSet: r2.destructionSet,
@@ -1280,7 +1282,14 @@ export class ScrubService implements ScrubVerbs {
 				`you have live sessions in ${live.length} chains (${live.map((l) => l.chain.oldName).join(", ")}) — ${action} needs exactly one; close or finish all but one`,
 				{ scrub: context }
 			);
-		return live[0]!;
+		const scope = live[0]!;
+		// A halted chain refuses every action but session_status (design #291 §4c, Halt and
+		// resume): only root's resume or resolve can move it.
+		if (scope.chain.halt)
+			throw new ScrubRefusal(`the chain is halted: ${scope.chain.halt.reason}`, {
+				scrub: { action, scrubId: scope.scrub.scrubId, chain: scope.chain.oldName, target: scope.chain.oldName }
+			});
+		return scope;
 	}
 
 	/** The chain lookup for the consuming actions: only an UNFINISHED chain qualifies — a
