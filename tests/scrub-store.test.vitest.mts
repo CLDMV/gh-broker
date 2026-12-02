@@ -7,7 +7,7 @@
  *	@Email: <Shinrai@users.noreply.github.com>
  *	-----
  *	@Last modified by: Nate Corcoran <CLDMV> (Shinrai@users.noreply.github.com)
- *	@Last modified time: 2026-12-01T21:41:48-08:00 (1796190108)
+ *	@Last modified time: 2026-12-01T22:00:05-08:00 (1796191205)
  *	-----
  *	@Copyright: Copyright (c) 2013-2026 Catalyzed Motivation Inc. All rights reserved.
  *
@@ -21,11 +21,11 @@
  */
 
 import { describe, it, expect, vi, beforeEach, afterEach, afterAll } from "vitest";
-import { existsSync, mkdirSync, mkdtempSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { ScrubStore, readScrubFile } from "../src/scrub/store.ts";
+import { ScrubStore, ensureStoreDirs, readScrubFile } from "../src/scrub/store.ts";
 import { ScrubService } from "../src/scrub/service.ts";
-import { emptyScrubState, type ScrubState } from "../src/scrub/types.ts";
+import { emptyScrubState, parseScrubState, type ScrubState } from "../src/scrub/types.ts";
 import { scrubStatePath } from "../src/scrub/paths.ts";
 import { scrubCommand, writeScrubFile } from "../src/cli/scrub.ts";
 
@@ -43,6 +43,85 @@ function caseDir(): { dir: string; statePath: string; config: any } {
 const owner = (): { uid: number; gid: number } => ({ uid: process.getuid?.() ?? 0, gid: process.getgid?.() ?? 0 });
 
 const write = (path: string, state: ScrubState): void => writeScrubFile(path, state, owner());
+
+const DESTRUCTION_SET = {
+	forks: 0,
+	pullRequests: 1,
+	discussions: 0,
+	wiki: false,
+	projects: 0,
+	releases: 0,
+	releaseAssets: 0,
+	packages: 0,
+	pages: false,
+	actionsArtifacts: 0,
+	securityAdvisories: 0,
+	secrets: { repo: 0, environment: 0, dependabot: 0, codespaces: 0 },
+	deployKeys: 0,
+	stars: 2,
+	watchers: 2
+};
+
+/** A store holding one scrub, one chain with a session, and the open reservation. */
+const deepState = (): ScrubState => ({
+	version: 1,
+	clockFloorMs: 1000,
+	cooldownUntilMs: 0,
+	reservation: {
+		id: "r1",
+		kind: "open",
+		owner: "example-org",
+		repo: "repo",
+		agent: "repo",
+		connectionId: "c1",
+		session: "s1",
+		tokenHash: "h",
+		createdAt: "2026-12-01T12:00:00.000Z",
+		expiresAt: "2026-12-01T12:15:00.000Z",
+		scrubId: "scrub-1",
+		budgets: { transfersOut: 5 },
+		sessionLengthSeconds: 900,
+		continuation: false,
+		destructionSet: DESTRUCTION_SET
+	},
+	scrubs: {
+		"scrub-1": {
+			scrubId: "scrub-1",
+			tokenHash: "h",
+			holdingLock: null,
+			chains: [
+				{
+					oldId: 11,
+					oldName: "example-org/repo",
+					newId: null,
+					maxNumber: 4,
+					agent: "repo",
+					phase: "snapshotted",
+					nextNumber: 1,
+					offset: 0,
+					sessions: [
+						{
+							openedAt: "2026-12-01T12:00:00.000Z",
+							expiresAt: "2026-12-01T12:15:00.000Z",
+							declared: { transfersOut: 5 },
+							remaining: { transfersOut: 5 }
+						}
+					],
+					snapshot: null,
+					destructionSet: DESTRUCTION_SET,
+					npmAck: null,
+					delete: { attempted: null, confirmed: null },
+					create: { attempted: null, confirmed: null },
+					movedOut: {},
+					rebuilt: {},
+					placeholders: [],
+					restoreKinds: {},
+					stepsAccepted: [7]
+				}
+			]
+		}
+	}
+});
 
 const mode = (path: string): number => statSync(path).mode & 0o777;
 
@@ -68,15 +147,36 @@ describe("the store file", () => {
 		expect(mode(statePath)).toBe(0o600);
 	});
 
-	it("reads a missing file as the empty state and a written one back", () => {
+	it("hands both folders to the given owner, so a root-run reset cannot brick the daemon", () => {
+		const { dir, statePath } = caseDir();
+		// A dir pre-created by "root" (simulated by another owner's mode only — the test user
+		// can chown its own files both ways), then ensured with an explicit owner.
+		const mine = owner();
+		const theirs = { uid: mine.uid, gid: mine.gid };
+		ensureStoreDirs(statePath, theirs);
+		for (const d of [dir, join(dir, "archive")]) {
+			const st = statSync(d);
+			expect((st.mode & 0o777) === 0o700).toBe(true);
+			expect(st.uid).toBe(theirs.uid);
+			expect(st.gid).toBe(theirs.gid);
+		}
+	});
+
+	it("reads a missing file as a fresh store whose cooldown already runs", () => {
 		const { statePath } = caseDir();
 		const store = new ScrubStore(statePath, () => 1000);
 		expect(store.read()).toEqual({
 			ok: true,
-			state: { version: 1, clockFloorMs: 1000, cooldownUntilMs: 0, reservation: null, scrubs: {} }
+			state: { version: 1, clockFloorMs: 1000, cooldownUntilMs: 1000 + 120_000, reservation: null, scrubs: {} }
 		});
 		store.write({ ...emptyScrubState(1000), cooldownUntilMs: 5000 });
 		expect(store.read()).toMatchObject({ ok: true, state: { cooldownUntilMs: 5000 } });
+	});
+
+	it("a freshly created store honors a configured cooldown", () => {
+		const { statePath } = caseDir();
+		const store = new ScrubStore(statePath, () => 1000, 300);
+		expect(store.read()).toMatchObject({ ok: true, state: { cooldownUntilMs: 1000 + 300_000 } });
 	});
 
 	it("reports a corrupt file and fails closed for scrub only", async () => {
@@ -99,6 +199,27 @@ describe("the store file", () => {
 		expect(readScrubFile(statePath).status).toBe("corrupt");
 	});
 
+	it("reads an unreadable file as corrupt — the recovery is the same root command", () => {
+		const { statePath } = caseDir();
+		write(statePath, emptyScrubState(1000));
+		chmodSync(statePath, 0o000);
+		try {
+			expect(readScrubFile(statePath).status).toBe("corrupt");
+		} finally {
+			chmodSync(statePath, 0o600);
+		}
+	});
+
+	it("accepts a fully populated store and rejects an unknown phase or an empty open scrubId", () => {
+		expect(parseScrubState(deepState())).toBeDefined();
+		const badPhase = deepState();
+		(badPhase.scrubs!["scrub-1"]!.chains[0] as { phase: string }).phase = "bogus";
+		expect(parseScrubState(badPhase)).toBeUndefined();
+		const badId = deepState();
+		(badId.reservation as { scrubId: string }).scrubId = "";
+		expect(parseScrubState(badId)).toBeUndefined();
+	});
+
 	it("keeps serving the attempted state after a failed write, and the error reaches the caller", () => {
 		const { dir, statePath } = caseDir();
 		const store = new ScrubStore(statePath, () => 1000);
@@ -107,6 +228,19 @@ describe("the store file", () => {
 		expect(() => store.write(next)).toThrow(/could not be saved/);
 		// The attempted state is what read() serves, so in-process facts keep counting.
 		expect(store.read()).toMatchObject({ ok: true, state: { cooldownUntilMs: 9000 } });
+	});
+
+	it("a write refuses to clobber a file that changed since the store last read it", () => {
+		const { statePath } = caseDir();
+		const store = new ScrubStore(statePath, () => 1000);
+		expect(store.read().ok).toBe(true); // nothing on disk yet
+		write(statePath, { ...emptyScrubState(1000), cooldownUntilMs: 777 }); // a CLI reset landed meanwhile
+		expect(() => store.write(emptyScrubState(1000))).toThrow(/changed since it was last read/);
+		// The stale cache is dropped: the next read serves the file that is actually there,
+		// and a write after that re-read succeeds.
+		expect(store.read()).toMatchObject({ ok: true, state: { cooldownUntilMs: 777 } });
+		store.write({ ...emptyScrubState(1000), cooldownUntilMs: 888 });
+		expect(store.read()).toMatchObject({ ok: true, state: { cooldownUntilMs: 888 } });
 	});
 });
 
@@ -232,14 +366,15 @@ describe("root reset and import", () => {
 		write(saved, emptyScrubState(1000));
 		write(statePath, emptyScrubState(1000)); // a live store the command is about to replace
 		const daemonWrite = (): void => write(statePath, { ...emptyScrubState(1000), cooldownUntilMs: 777 });
-		// The broker writes between the command's read and its move-aside: the injected
-		// reader lands that write after it has read the file.
+		// The broker writes while the command is still reading: for reset that is the store
+		// read, for import the source-file read (the store itself is never read before the
+		// replace check).
 		const { d } = cliDeps(dir, 50_000);
 		const racing = {
 			...d,
 			readStore: (path: string) => {
 				const reading = d.readStore(path);
-				if (path === statePath) daemonWrite();
+				daemonWrite();
 				return reading;
 			}
 		};

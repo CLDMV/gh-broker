@@ -7,7 +7,7 @@
  *	@Email: <Shinrai@users.noreply.github.com>
  *	-----
  *	@Last modified by: Nate Corcoran <CLDMV> (Shinrai@users.noreply.github.com)
- *	@Last modified time: 2026-12-01T21:41:44-08:00 (1796190104)
+ *	@Last modified time: 2026-12-01T22:00:01-08:00 (1796191201)
  *	-----
  *	@Copyright: Copyright (c) 2013-2026 Catalyzed Motivation Inc. All rights reserved.
  *
@@ -28,6 +28,8 @@
  */
 
 import {
+	chmodSync,
+	chownSync,
 	closeSync,
 	fstatSync,
 	fsyncSync,
@@ -37,11 +39,11 @@ import {
 	renameSync,
 	statSync,
 	unlinkSync,
-	writeSync,
-	chmodSync
+	writeSync
 } from "node:fs";
 import { randomBytes } from "node:crypto";
 import { dirname, join } from "node:path";
+import { SCRUB_DEFAULTS } from "../core/config.ts";
 import { effectiveNow, emptyScrubState, parseScrubState, type ScrubState } from "./types.ts";
 
 /** The archive folder's name, inside the store's directory (design #291 §3a). */
@@ -53,13 +55,20 @@ export type StoreRead = { ok: true; state: ScrubState } | { ok: false; since: st
 /** How a store file stands for the CLI: ok (parses), missing, or corrupt (refused). */
 export type ScrubFileReading = { status: "ok" | "missing" | "corrupt"; state: ScrubState };
 
-/** Read a store file. A missing file is the empty state; an unparseable one is "corrupt" — the daemon fails closed on it and only `scrub reset` rewrites it. */
+/**
+ * Read a store file. A missing file is the empty state; an unparseable one is "corrupt" —
+ * the daemon fails closed on it and only `scrub reset` rewrites it. A permission problem
+ * reads the same way: the recovery is the same root command (reset moves the file aside
+ * whatever its owner), so an unreadable file never surfaces as a bare EACCES.
+ */
 export function readScrubFile(path: string, read: (path: string, encoding: "utf8") => string = readFileSync): ScrubFileReading {
 	let text: string;
 	try {
 		text = read(path, "utf8");
 	} catch (err) {
-		if ((err as NodeJS.ErrnoException).code === "ENOENT") return { status: "missing", state: emptyScrubState() };
+		const code = (err as NodeJS.ErrnoException).code;
+		if (code === "ENOENT") return { status: "missing", state: emptyScrubState() };
+		if (code === "EACCES" || code === "EPERM") return { status: "corrupt", state: emptyScrubState() };
 		throw err;
 	}
 	try {
@@ -96,19 +105,30 @@ function syncDir(dir: string): void {
 	}
 }
 
-/** The store's directory at mode 0700, and the archive folder beside the state file. */
-export function ensureStoreDirs(path: string): void {
+/**
+ * The store's directory at mode 0700, and the archive folder beside the state file. `owner`
+ * hands both to the service user — the CLI runs as root, and without the chown a first
+ * reset would leave them root-owned, so the daemon's own ensure would throw EPERM at every
+ * start. The daemon (the service user) omits it.
+ */
+export function ensureStoreDirs(path: string, owner?: { uid: number; gid: number }): void {
 	const dir = dirname(path);
 	mkdirSync(dir, { recursive: true });
 	chmodSync(dir, 0o700);
 	mkdirSync(join(dir, ARCHIVE_DIR), { recursive: true });
 	chmodSync(join(dir, ARCHIVE_DIR), 0o700);
+	if (owner) {
+		chownSync(dir, owner.uid, owner.gid);
+		chownSync(join(dir, ARCHIVE_DIR), owner.uid, owner.gid);
+	}
 }
 
 export class ScrubStore {
 	readonly path: string;
 	readonly archiveDir: string;
 	private readonly now: () => number;
+	/** The cooldown a freshly created store starts with (design #291 §3b). */
+	private readonly cooldownSeconds: number;
 	private sig: string | undefined;
 	private cached: StoreRead | undefined;
 	/** The highest wall time this process has seen, from its own writes and every file it read. */
@@ -116,11 +136,14 @@ export class ScrubStore {
 	/** The one store mutex: sections run strictly in order, and a section's write is synchronous. */
 	private chain: Promise<unknown> = Promise.resolve();
 
-	constructor(path: string, now: () => number = Date.now) {
+	constructor(path: string, now: () => number = Date.now, cooldownSeconds: number = SCRUB_DEFAULTS.cooldownSeconds) {
 		this.path = path;
 		this.archiveDir = join(dirname(path), ARCHIVE_DIR);
 		this.now = now;
+		this.cooldownSeconds = cooldownSeconds;
 		ensureStoreDirs(path);
+		// The compare-and-swap baseline: the file as it stood when this store was built.
+		this.sig = signature(path);
 	}
 
 	/** The current state, re-read from disk only when the file changed. */
@@ -133,7 +156,12 @@ export class ScrubStore {
 	}
 
 	private load(sig: string): StoreRead {
-		if (sig === "missing") return { ok: true, state: emptyScrubState(this.now()) };
+		if (sig === "missing") {
+			// A fresh store starts its cooldown at creation (design #291 §3b): it is recorded
+			// here and persisted by the first write, so no reservation can start inside it.
+			const now = this.now();
+			return { ok: true, state: { ...emptyScrubState(now), cooldownUntilMs: now + this.cooldownSeconds * 1000 } };
+		}
 		let state: ScrubState | undefined;
 		let why = "unexpected shape";
 		try {
@@ -167,11 +195,21 @@ export class ScrubStore {
 
 	/**
 	 * Persist `state` atomically (0600), with the clock floor advanced to the highest wall
-	 * time seen. On success the cache holds the new state; on failure the cache still holds
-	 * it (so in-process facts keep counting) and the error is thrown, so the caller can
-	 * refuse anything that depended on the write having landed.
+	 * time seen. On success the cache holds the new state; on failure the error is thrown,
+	 * so the caller can refuse anything that depended on the write having landed.
+	 *
+	 * The write is a compare-and-swap: the file this store last read is the only thing it
+	 * may replace. A CLI `scrub reset`/`import` that landed since the read is never
+	 * clobbered — the write refuses, and the cache is dropped, so the next read serves the
+	 * file that is actually there (the service re-reads at the start of every section).
 	 */
 	write(state: ScrubState): void {
+		if (signature(this.path) !== this.sig) {
+			this.cached = undefined;
+			throw new Error(
+				`scrub state at ${this.path} changed since it was last read (a reset or import landed); nothing was written, re-read and retry`
+			);
+		}
 		// The floor never goes back: the highest wall time this process has seen (from its own
 		// writes and every file it read) is what the file carries forward (design #291 §3a).
 		const floor = Math.max(state.clockFloorMs, this.highWater, this.now());
