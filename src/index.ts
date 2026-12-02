@@ -7,7 +7,7 @@
  *	@Email: <Shinrai@users.noreply.github.com>
  *	-----
  *	@Last modified by: Nate Corcoran <CLDMV> (Shinrai@users.noreply.github.com)
- *	@Last modified time: 2026-12-01T22:00:00-08:00 (1796191200)
+ *	@Last modified time: 2026-12-01T22:21:33-08:00 (1796192493)
  *	-----
  *	@Copyright: Copyright (c) 2013-2026 Catalyzed Motivation Inc. All rights reserved.
  *
@@ -22,17 +22,15 @@ import { OtpGate } from "./otp/gate.ts";
 import { GhcrService } from "./verbs/ghcr_push.ts";
 import { audit } from "./audit.ts";
 import { unavailableReason } from "./availability.ts";
-import { otpSetupProblem, SCRUB_TOOL } from "./otp/policy.ts";
+import { otpSetupProblem } from "./otp/policy.ts";
 import { buildCatalog } from "./catalog.ts";
 import { permissivePolicy } from "./manifest.ts";
 import { startServer } from "./server.ts";
 import { resolveConfigPath } from "./paths.ts";
 import { Octokit } from "@octokit/core";
 import { repoIdentity } from "./core/verbs/scrub/repo-id.ts";
-import { scrubStatePath } from "./scrub/paths.ts";
-import { ScrubStore } from "./scrub/store.ts";
-import { ScrubService } from "./scrub/service.ts";
-import { scrubSetupProblem } from "./scrub/setup.ts";
+import { createScrub } from "./scrub/setup.ts";
+import { splitPerAgentTools } from "./server.ts";
 
 function argConfig(): string {
 	const i = process.argv.indexOf("--config");
@@ -115,33 +113,21 @@ async function main(): Promise<void> {
 	// writes today's exact audit fields; the enqueue row stays inside the service.
 	const gate = new OtpGate(config, secrets);
 	const ghcr = new GhcrService(config.ghcr, secrets, { onJobDone: (entry) => audit(entry) });
-	// The scrub integration (design #291 §1): its store beside the OTP state file, its
-	// service as the Router's ScrubVerbs, and its availability facts — which resolve the
-	// protected/holding repos to ids through the scrub credential, once at startup (the
-	// config reload re-runs this; the daemon has no reload today). Fails closed: an
+	// The scrub integration (design #291 §1): wired once here — the service over its store
+	// (the config's cooldown), and the availability closure the router and catalog read.
+	// The id resolution is a set of GitHub reads, so it runs in the BACKGROUND after the
+	// sockets are up (repos in parallel, each bounded so a black-holed network cannot hang
+	// startup): until it lands scrub is unavailable with "resolving repo ids", and
+	// afterwards the service works by the resolved ids (design #291 §3). Fails closed: an
 	// unresolved name, unstored credential, undecodable seed or an unusable state folder
-	// leaves scrub unavailable — the store is only constructed once scrub is otherwise
-	// ready, so a folder problem can never take the whole daemon down with it.
-	let scrub: ScrubService | undefined;
-	let scrubProblem: string | undefined;
-	if (config.scrub) {
+	// leaves scrub unavailable with the reason, never a daemon that won't start.
+	const scrubWiring = createScrub(config, secrets, async (fullName) => {
+		// The id seam's daemon implementation: a GET through the scrub credential (the only
+		// credential kind the scrub calls use).
+		const octokit = new Octokit({ auth: secrets.resolve(config.scrub!.credential) });
 		const idTimeoutMs = Number(process.env.GH_BROKER_SCRUB_ID_TIMEOUT_MS ?? 10_000);
-		scrubProblem = await scrubSetupProblem(config, secrets, async (fullName) => {
-			// The id seam's daemon implementation: a GET through the scrub credential (the
-			// only credential kind the scrub calls use), bounded so a black-holed network
-			// cannot hang startup.
-			const octokit = new Octokit({ auth: secrets.resolve(config.scrub!.credential) });
-			return (await repoIdentity(octokit, fullName, { signal: AbortSignal.timeout(idTimeoutMs) }))?.id;
-		});
-		if (!scrubProblem) {
-			try {
-				scrub = new ScrubService(new ScrubStore(scrubStatePath(config)));
-			} catch (err) {
-				scrubProblem = `its state folder could not be created (${(err as Error).message})`;
-			}
-		}
-		if (scrubProblem) console.error(`gh-broker: scrub is not exposed: ${scrubProblem}`);
-	}
+		return (await repoIdentity(octokit, fullName, { signal: AbortSignal.timeout(idTimeoutMs) }))?.id;
+	});
 	const router = new Router(
 		config,
 		secrets,
@@ -150,16 +136,16 @@ async function main(): Promise<void> {
 		gate,
 		ghcr,
 		undefined,
-		scrub,
-		config.scrub ? () => scrubProblem : undefined
+		scrubWiring.service,
+		config.scrub ? scrubWiring.problem : undefined
 	);
 	// The availability facts over the store (design §2a's capability object): ref presence
 	// plus the OTP setup check, which decodes the stored seed and so stays host-side — and,
-	// for scrub, the id-resolution check above.
+	// for scrub, the wiring's availability closure (resolving → ready → the reason).
 	const capability = {
 		has: (ref: string) => secrets.has(ref),
 		otpProblem: () => otpSetupProblem(config, secrets),
-		...(config.scrub ? { scrubProblem: () => scrubProblem } : {})
+		...(config.scrub ? { scrubProblem: scrubWiring.problem } : {})
 	};
 	// The daemon picks the permissive policy explicitly (design #175 §2h): config.json keeps
 	// today's authority, so a config that widens a manifest tool's mode or turns off its OTP
@@ -182,11 +168,11 @@ async function main(): Promise<void> {
 	// The scrub tool is served per agent (design #291 §1): split out of the shared catalog
 	// and appended only on the sockets of the users config.scrub.agents lists. When scrub is
 	// unavailable the catalog already omits it, so the extras list is empty.
-	const scrubTool = catalog.filter((t) => t.name === SCRUB_TOOL);
-	const sharedCatalog = catalog.filter((t) => t.name !== SCRUB_TOOL);
-	const agents = await startServer(config, router, sharedCatalog, {
-		extraToolsFor: (user) => (config.scrub?.agents.includes(user) ? scrubTool : [])
-	});
+	const { shared: sharedCatalog, extraToolsFor } = splitPerAgentTools(catalog, config.scrub?.agents);
+	const agents = await startServer(config, router, sharedCatalog, { extraToolsFor });
+	// The sockets are up: the id check settles in the background, so it can never block
+	// another tool's first call. It never throws.
+	void scrubWiring.settleIds();
 	console.log(
 		JSON.stringify({
 			ts: new Date().toISOString(),

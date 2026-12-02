@@ -7,7 +7,7 @@
  *	@Email: <Shinrai@users.noreply.github.com>
  *	-----
  *	@Last modified by: Nate Corcoran <CLDMV> (Shinrai@users.noreply.github.com)
- *	@Last modified time: 2026-11-28T22:54:19-08:00 (1795935259)
+ *	@Last modified time: 2026-12-01T22:21:31-08:00 (1796192491)
  *	-----
  *	@Copyright: Copyright (c) 2013-2026 Catalyzed Motivation Inc. All rights reserved.
  *
@@ -152,10 +152,10 @@ export interface ScrubConfig {
 	credential: string;
 	/** Credential reference (e.g. "cred:scrub-otp-seed") for the separate scrub TOTP seed. */
 	otpSeed: string;
-	/** The holding repo (owner/name) the issues move through. */
-	holdingRepo?: string;
-	/** Repos the scrub may never touch (owner/name), resolved to ids at startup. */
-	protectedRepos?: string[];
+	/** The holding repo (owner/name) the issues move through. Required. */
+	holdingRepo: string;
+	/** Repos the scrub may never touch (owner/name), resolved to ids at startup. Required. */
+	protectedRepos: string[];
 	pacingSeconds?: number;
 	hourlyWriteCap?: number;
 	marginPercent?: number;
