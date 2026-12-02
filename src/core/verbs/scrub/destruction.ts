@@ -31,7 +31,7 @@
  */
 
 import type { Octokit } from "@octokit/core";
-import { req, type Endpoints, type SignalOption } from "./rest.ts";
+import { gql, req, withSignal, type Endpoints, type SignalOption } from "./rest.ts";
 
 export interface DestructionSet {
 	forks: number | null;
@@ -87,13 +87,10 @@ async function countAll<R extends keyof Endpoints>(
 	return items === null ? null : items.length;
 }
 
-/** One GraphQL query's data, or undefined when the response carries errors or no data. */
-async function graphql(octokit: Octokit, query: string, variables: Record<string, unknown>): Promise<Record<string, unknown> | undefined> {
-	const res = (await octokit.request("POST /graphql", { query, variables })) as { data?: unknown };
-	const data = res.data as { data?: Record<string, unknown>; errors?: unknown } | undefined;
-	if (!data || data.errors !== undefined || !data.data) return undefined;
-	return data.data;
-}
+/** One GraphQL query's data, or undefined when the response carries errors or no data
+ * (the envelope's parse lives in the bridge's gql). */
+const graphql = (octokit: Octokit, query: string, variables: Record<string, unknown>): Promise<Record<string, unknown> | undefined> =>
+	gql(octokit, query, variables).then((envelope) => (envelope?.errors === undefined ? envelope?.data : undefined));
 
 const totalCount = (v: unknown): number | null => {
 	const node = v as { totalCount?: unknown } | undefined;
@@ -112,8 +109,7 @@ export async function readDestructionSet(
 	repoId: number,
 	opts: { signal?: AbortSignal } = {}
 ): Promise<DestructionSet> {
-	const signal = opts.signal ? { signal: opts.signal } : {};
-	const res = await octokit.request("GET /repos/{owner}/{repo}", { owner, repo, ...signal });
+	const res = await req(octokit, "GET /repos/{owner}/{repo}", { owner, repo, ...withSignal(opts) });
 	const d = res.data as {
 		forks_count?: unknown;
 		stargazers_count?: unknown;
@@ -142,21 +138,31 @@ export async function readDestructionSet(
 	};
 
 	// The counts with their own totals.
-	const artifacts = await octokit.request("GET /repos/{owner}/{repo}/actions/artifacts", { owner, repo, per_page: 1, ...signal });
+	const artifacts = await req(octokit, "GET /repos/{owner}/{repo}/actions/artifacts", { owner, repo, per_page: 1, ...withSignal(opts) });
 	set.actionsArtifacts = count((artifacts.data as { total_count?: unknown }).total_count);
-	const repoSecrets = await octokit.request("GET /repos/{owner}/{repo}/actions/secrets", { owner, repo, per_page: 1, ...signal });
+	const repoSecrets = await req(octokit, "GET /repos/{owner}/{repo}/actions/secrets", { owner, repo, per_page: 1, ...withSignal(opts) });
 	set.secrets.repo = count((repoSecrets.data as { total_count?: unknown }).total_count);
-	const dependabotSecrets = await octokit.request("GET /repos/{owner}/{repo}/dependabot/secrets", { owner, repo, per_page: 1, ...signal });
+	const dependabotSecrets = await req(octokit, "GET /repos/{owner}/{repo}/dependabot/secrets", {
+		owner,
+		repo,
+		per_page: 1,
+		...withSignal(opts)
+	});
 	set.secrets.dependabot = count((dependabotSecrets.data as { total_count?: unknown }).total_count);
-	const codespacesSecrets = await octokit.request("GET /repos/{owner}/{repo}/codespaces/secrets", { owner, repo, per_page: 1, ...signal });
+	const codespacesSecrets = await req(octokit, "GET /repos/{owner}/{repo}/codespaces/secrets", {
+		owner,
+		repo,
+		per_page: 1,
+		...withSignal(opts)
+	});
 	set.secrets.codespaces = count((codespacesSecrets.data as { total_count?: unknown }).total_count);
-	const keys = await countAll(octokit, "GET /repos/{owner}/{repo}/keys", { owner, repo, ...signal });
+	const keys = await countAll(octokit, "GET /repos/{owner}/{repo}/keys", { owner, repo, ...withSignal(opts) });
 	set.deployKeys = keys;
-	const advisories = await countAll(octokit, "GET /repos/{owner}/{repo}/security-advisories", { owner, repo, ...signal });
+	const advisories = await countAll(octokit, "GET /repos/{owner}/{repo}/security-advisories", { owner, repo, ...withSignal(opts) });
 	set.securityAdvisories = advisories;
 
 	// Releases and their assets, from one walk.
-	const releaseItems = await collectAll(octokit, "GET /repos/{owner}/{repo}/releases", { owner, repo, ...signal });
+	const releaseItems = await collectAll(octokit, "GET /repos/{owner}/{repo}/releases", { owner, repo, ...withSignal(opts) });
 	if (releaseItems !== null) {
 		set.releases = releaseItems.length;
 		set.releaseAssets = releaseItems.reduce((sum: number, item) => {
@@ -167,25 +173,25 @@ export async function readDestructionSet(
 
 	// Projects (only when they are on; off means zero).
 	if (d.has_projects === true) {
-		set.projects = await countAll(octokit, "GET /repos/{owner}/{repo}/projects", { owner, repo, ...signal });
+		set.projects = await countAll(octokit, "GET /repos/{owner}/{repo}/projects", { owner, repo, ...withSignal(opts) });
 	} else {
 		set.projects = 0;
 	}
 
 	// Environment secrets: the sum of the per-environment counts (values are never read).
 	if (d.owner?.type === "Organization") {
-		const environments = (await collectAll(octokit, "GET /repos/{owner}/{repo}/environments", { owner, repo, ...signal })) ?? [];
+		const environments = (await collectAll(octokit, "GET /repos/{owner}/{repo}/environments", { owner, repo, ...withSignal(opts) })) ?? [];
 		let envSecrets = 0;
 		let complete = true;
 		for (const item of environments) {
 			const env = item as { name?: unknown };
 			if (typeof env.name !== "string") continue;
-			const envRes = await octokit.request("GET /repos/{owner}/{repo}/environments/{environment_name}/secrets", {
+			const envRes = await req(octokit, "GET /repos/{owner}/{repo}/environments/{environment_name}/secrets", {
 				owner,
 				repo,
 				environment_name: env.name,
 				per_page: 1,
-				...signal
+				...withSignal(opts)
 			});
 			const total = count((envRes.data as { total_count?: unknown }).total_count);
 			if (total === null) {

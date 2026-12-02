@@ -30,7 +30,7 @@
  */
 
 import type { Octokit } from "@octokit/core";
-import { req, withSignal, type Endpoints, type SignalOption } from "./rest.ts";
+import { gql, req, withSignal, type Endpoints, type SignalOption } from "./rest.ts";
 
 export interface SnapshotRead {
 	kinds: {
@@ -57,8 +57,6 @@ export interface SnapshotRead {
 const PAGE = 100;
 /** How many pages an array endpoint walks before the read is incomplete (and throws). */
 const PAGES = 10;
-
-const signalOf = (opts: { signal?: AbortSignal }): Record<string, unknown> => (opts.signal ? { signal: opts.signal } : {});
 
 /** Collect a paginated list; the page items come from `pick` (bare arrays by default). */
 async function collect<R extends keyof Endpoints>(
@@ -88,13 +86,12 @@ async function repositoryQuery(
 	variables: Record<string, unknown>,
 	opts: { signal?: AbortSignal }
 ): Promise<Record<string, unknown> | undefined> {
-	// The GraphQL response's body is dynamic by nature (the REST map's `POST /graphql`
-	// types it `unknown`); the envelope narrowing here is a parse, not a lie, and the
-	// queries themselves are validated against GitHub's published schema by the test.
-	const res = await req(octokit, "POST /graphql", { query, variables, ...withSignal(opts) });
-	const data = res.data as { data?: { repository?: Record<string, unknown> }; errors?: unknown } | undefined;
-	if (!data || data.errors !== undefined) return undefined;
-	return data.data?.repository;
+	// The GraphQL envelope's parse lives in the bridge's gql; the queries themselves are
+	// validated against GitHub's published schema by the test.
+	const envelope = await gql(octokit, query, variables, opts);
+	if (envelope?.errors !== undefined) return undefined;
+	const repository = envelope?.data?.repository;
+	return typeof repository === "object" && repository !== null ? (repository as Record<string, unknown>) : undefined;
 }
 
 /**
@@ -145,7 +142,7 @@ export async function readSnapshot(
 	]);
 
 	// Custom properties, variables, environments.
-	const props = await octokit.request("GET /repos/{owner}/{repo}/properties/values", { owner, repo, ...signalOf(opts) });
+	const props = await req(octokit, "GET /repos/{owner}/{repo}/properties/values", { owner, repo, ...withSignal(opts) });
 	const customProperties = Array.isArray(props.data) ? props.data : [];
 	const variableItems = await collect(
 		octokit,
@@ -167,11 +164,11 @@ export async function readSnapshot(
 	for (const item of envItems) {
 		const env = item as { name?: unknown };
 		if (typeof env.name !== "string") continue;
-		const detail = await octokit.request("GET /repos/{owner}/{repo}/environments/{environment_name}", {
+		const detail = await req(octokit, "GET /repos/{owner}/{repo}/environments/{environment_name}", {
 			owner,
 			repo,
 			environment_name: env.name,
-			...signalOf(opts)
+			...withSignal(opts)
 		});
 		const envVarItems = await collect(
 			octokit,
@@ -180,12 +177,12 @@ export async function readSnapshot(
 			opts,
 			(data) => (data as { variables?: unknown[] })?.variables ?? []
 		);
-		const envSecrets = await octokit.request("GET /repos/{owner}/{repo}/environments/{environment_name}/secrets", {
+		const envSecrets = await req(octokit, "GET /repos/{owner}/{repo}/environments/{environment_name}/secrets", {
 			owner,
 			repo,
 			environment_name: env.name,
 			per_page: 1,
-			...signalOf(opts)
+			...withSignal(opts)
 		});
 		let branchPolicies: Record<string, unknown> | undefined;
 		const policy = (detail.data as { deployment_branch_policy?: { custom_branch_policies?: unknown } }).deployment_branch_policy;
@@ -209,13 +206,13 @@ export async function readSnapshot(
 	}
 
 	// Actions permissions (+ the selected-actions list when the policy is "selected").
-	const actionsRes = await octokit.request("GET /repos/{owner}/{repo}/actions/permissions", { owner, repo, ...signalOf(opts) });
+	const actionsRes = await req(octokit, "GET /repos/{owner}/{repo}/actions/permissions", { owner, repo, ...withSignal(opts) });
 	const actions: Record<string, unknown> = { permissions: actionsRes.data };
 	if ((actionsRes.data as { allowed_actions?: unknown }).allowed_actions === "selected") {
-		const selected = await octokit.request("GET /repos/{owner}/{repo}/actions/permissions/selected-actions", {
+		const selected = await req(octokit, "GET /repos/{owner}/{repo}/actions/permissions/selected-actions", {
 			owner,
 			repo,
-			...signalOf(opts)
+			...withSignal(opts)
 		});
 		actions.selected_actions = selected.data;
 	}
@@ -308,7 +305,10 @@ export async function readSnapshot(
 			for (const item of names) {
 				const record = item as { name?: unknown };
 				if (typeof record.name !== "string") continue;
-				const detail = await req(octokit, family.detailRoute, { ...family.detailParams(record.name), ...withSignal(opts) } as never);
+				const detail = await req(octokit, family.detailRoute, {
+					...family.detailParams(record.name),
+					...withSignal(opts)
+				} as Endpoints[typeof family.detailRoute]["parameters"] & SignalOption);
 				const selected = detail.data as {
 					visibility?: unknown;
 					selected_repositories?: { repositories?: Array<{ id?: unknown }> } | null;
@@ -321,7 +321,7 @@ export async function readSnapshot(
 					(await collect(
 						octokit,
 						family.reposRoute,
-						family.reposParams(record.name) as never,
+						family.reposParams(record.name) as Endpoints[typeof family.reposRoute]["parameters"],
 						opts,
 						(data) => (data as { repositories?: unknown[] })?.repositories ?? []
 					)) as Array<{ id?: unknown }>
