@@ -154,10 +154,17 @@ export function spawnDaemon(opts: SpawnOptions): DaemonHandle {
 		stdio: ["ignore", "pipe", "pipe"]
 	});
 	const lines: string[] = [];
+	const echo = opts.echo === true;
 	child.stdout?.setEncoding("utf8");
 	child.stderr?.setEncoding("utf8");
-	child.stdout?.on("data", (chunk: string) => lines.push(...chunk.split("\n")));
-	child.stderr?.on("data", (chunk: string) => lines.push(...chunk.split("\n")));
+	child.stdout?.on("data", (chunk: string) => {
+		lines.push(...chunk.split("\n"));
+		if (echo) for (const line of chunk.split("\n")) if (line.trim()) console.error(`daemon: ${line}`);
+	});
+	child.stderr?.on("data", (chunk: string) => {
+		lines.push(...chunk.split("\n"));
+		if (echo) for (const line of chunk.split("\n")) if (line.trim()) console.error(`daemon: ${line}`);
+	});
 	const exited = new Promise<{ code: number | null; signal: string | null }>((resolve) => {
 		child.on("exit", (code, signal) => resolve({ code, signal }));
 	});
