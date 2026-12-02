@@ -291,11 +291,12 @@ export class FakeGitHub {
 
 	/** The MCP endpoint: the upstream pool's Streamable-HTTP server (a minimal one). */
 	private mcp(bodyRaw: string, res: ServerResponse): void {
-		// A GET is the Streamable-HTTP transport's SSE stream: it must STAY OPEN, or the
-		// client reconnects in a hot loop that starves the daemon's other fetches.
+		// A GET is the Streamable-HTTP transport's SSE stream. The fake does not offer one:
+		// 405 tells the client so (the spec's answer), and a 202-and-close would make the
+		// client reconnect in a hot loop that starves the daemon's other fetches.
 		if (!bodyRaw.trim()) {
-			res.writeHead(200, { "content-type": "text/event-stream", "cache-control": "no-cache" });
-			res.write(": stream open\n\n");
+			res.writeHead(405, { "content-type": "application/json" });
+			res.end(JSON.stringify({ jsonrpc: "2.0", error: { code: -32000, message: "Method Not Allowed: SSE stream not offered" } }));
 			return;
 		}
 		let msg: { id?: number | string; method?: string; params?: { name?: string; arguments?: Record<string, unknown> } } = {};
