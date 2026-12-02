@@ -349,6 +349,8 @@ export class FakeGitHub {
 	private route(method: string, pathname: string, bodyRaw: string): { status?: number; body?: unknown } {
 		this.lastMiss = "";
 		const body = bodyRaw ? (JSON.parse(bodyRaw) as Record<string, unknown>) : {};
+		this.requests.push(`${method} ${url.pathname}`.slice(0, 120));
+		if (this.requests.length > 400) this.requests.splice(0, this.requests.length - 400);
 		const p = pathname.split("/").filter(Boolean);
 		const seg = (i: number): string => decodeURIComponent(p[i] ?? "");
 		const repoOf = (i: number): FakeRepo | undefined => this.repos.get(`${seg(i)}/${seg(i + 1)}`.toLowerCase());
@@ -815,6 +817,9 @@ export class FakeGitHub {
 	lastMiss = "";
 	/** Every 404 the fake answered (the tests dump it on a failure). */
 	misses: string[] = [];
+	/** Every request's method and path, capped — the teardown dump shows where a caller
+	 * stopped making progress. */
+	requests: string[] = [];
 	private issueList(repo: FakeRepo, raw: string): unknown[] {
 		void raw;
 		const items = [...repo.issues.values()].sort((a, b) => a.number - b.number);

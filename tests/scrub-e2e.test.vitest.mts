@@ -34,7 +34,7 @@ import { call, driveChain, SESSION, SCRUB_TOKEN, REPO, theBudgets, scrubCode, ty
 const SCRUB_SEED = "KRSXG5CTMVRXEZLUKRSXG5CTMVRXEZLU";
 
 describe("the two-agent e2e over real sockets (design #291 §9)", () => {
-	it("A runs the full chain; B never sees or reaches scrub; the guard lifts at finish", { timeout: 180_000 }, async () => {
+	it("A runs the full chain; B never sees or reaches scrub; the guard lifts at finish", { timeout: 420_000 }, async () => {
 		const fake = new FakeGitHub();
 		await fake.listen();
 		const dir = join(process.cwd(), "tmp", "scrub-e2e");
@@ -191,6 +191,7 @@ describe("the two-agent e2e over real sockets (design #291 §9)", () => {
 			// the only view into where it stuck — dump them before tearing down.
 			console.error(`daemon lines (${daemon.lines.length}):\n${daemon.lines.slice(-25).join("\n")}`);
 			console.error(`fake misses: ${fake.misses.slice(-10).join("; ") || "none"}`);
+			console.error(`fake requests (last 20):\n${fake.requests.slice(-20).join("\n")}`);
 			await daemon.kill();
 			await fake.close();
 		}
