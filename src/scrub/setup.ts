@@ -32,9 +32,11 @@
 import type { Config, SecretStore } from "../types.ts";
 import { base32Decode } from "../otp/totp.ts";
 import { SCRUB_DEFAULTS } from "../core/config.ts";
-import { ScrubService } from "./service.ts";
+import { ScrubService, type ScrubServiceOptions } from "./service.ts";
 import { ScrubStore } from "./store.ts";
 import { scrubStatePath } from "./paths.ts";
+import type { ScrubGithub } from "./github.ts";
+import { scrubLimits } from "./reservations.ts";
 
 /**
  * The id seam (design #291 §7): a full name ("owner/repo") to its numeric repo id, or
@@ -117,7 +119,12 @@ export function scrubRepoNames(config: Config): string[] {
 }
 
 /** Wire the scrub integration. Never throws; a state-folder failure leaves scrub unavailable. */
-export function createScrub(config: Config, secrets: SecretStore, resolveId: RepoIdResolver): ScrubWiring {
+export function createScrub(
+	config: Config,
+	secrets: SecretStore,
+	resolveId: RepoIdResolver,
+	deps: { gate?: ScrubServiceOptions["gate"]; github?: ScrubGithub } = {}
+): ScrubWiring {
 	const idle = { service: undefined, problem: () => undefined, listingProblem: () => undefined, settleIds: async () => {} };
 	const cheap = cheapScrubProblem(config, secrets);
 	if (!config.scrub) return idle;
@@ -134,7 +141,8 @@ export function createScrub(config: Config, secrets: SecretStore, resolveId: Rep
 	const service = new ScrubService(
 		store,
 		() => repoIds,
-		() => state
+		() => state,
+		{ gate: deps.gate, github: deps.github, limits: scrubLimits(config.scrub) }
 	);
 	return {
 		service,

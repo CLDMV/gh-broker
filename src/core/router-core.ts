@@ -93,6 +93,12 @@ export interface GhcrVerbs {
  */
 export interface ScrubVerbs {
 	handle(args: Record<string, unknown>, caller: Caller): Promise<unknown>;
+	/**
+	 * The scrub audit context of the call just handled (design #291 §8): the action, its
+	 * scrub/chain/session and target, merged into the Router's row as `scrub`. Optional on
+	 * the seam — a host without it writes the row without the scrub fields.
+	 */
+	auditContext?(): { action: string; scrubId?: string; chain?: string; session?: string; target?: string } | undefined;
 }
 
 /** What the dispatch layer runs with — today's shapes, nothing invented. */

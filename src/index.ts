@@ -27,6 +27,7 @@ import { resolveConfigPath } from "./paths.ts";
 import { Octokit } from "@octokit/core";
 import { repoIdentity } from "./core/verbs/scrub/repo-id.ts";
 import { createScrub } from "./scrub/setup.ts";
+import { scrubGithub } from "./scrub/github.ts";
 
 function argConfig(): string {
 	const i = process.argv.indexOf("--config");
@@ -117,13 +118,24 @@ async function main(): Promise<void> {
 	// afterwards the service works by the resolved ids (design #291 §3). Fails closed: an
 	// unresolved name, unstored credential, undecodable seed or an unusable state folder
 	// leaves scrub unavailable with the reason, never a daemon that won't start.
-	const scrubWiring = createScrub(config, secrets, async (fullName) => {
-		// The id seam's daemon implementation: a GET through the scrub credential (the only
-		// credential kind the scrub calls use).
-		const octokit = new Octokit({ auth: secrets.resolve(config.scrub!.credential) });
-		const idTimeoutMs = Number(process.env.GH_BROKER_SCRUB_ID_TIMEOUT_MS ?? 10_000);
-		return (await repoIdentity(octokit, fullName, { signal: AbortSignal.timeout(idTimeoutMs) }))?.id;
-	});
+	const scrubWiring = createScrub(
+		config,
+		secrets,
+		async (fullName) => {
+			// The id seam's daemon implementation: a GET through the scrub credential (the only
+			// credential kind the scrub calls use).
+			const octokit = new Octokit({ auth: secrets.resolve(config.scrub!.credential) });
+			const idTimeoutMs = Number(process.env.GH_BROKER_SCRUB_ID_TIMEOUT_MS ?? 10_000);
+			return (await repoIdentity(octokit, fullName, { signal: AbortSignal.timeout(idTimeoutMs) }))?.id;
+		},
+		{
+			// The single-use gate (design #291 §2) and the GitHub reads (design #291 §3b/§4a):
+			// the consuming actions spend a code through the gate, and reserve/open read the
+			// destruction set, the chain identity and the holding lock through the scrub PAT.
+			gate,
+			github: scrubGithub(() => new Octokit({ auth: secrets.resolve(config.scrub!.credential) }), config.scrub!.holdingRepo)
+		}
+	);
 	const router = new Router(
 		config,
 		secrets,
