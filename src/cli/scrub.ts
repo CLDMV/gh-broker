@@ -227,30 +227,39 @@ function showSnapshot(rest: string[], config: ConfigLayer, d: ScrubDeps): number
 	return 0;
 }
 
-/** `sudo gh-broker scrub lock-clear <scrubId>`: clear a scrub's abandoned holding lock —
- * refused while the store still records in-holding issues (they are holding's issues; the
- * broker's own moved-out map is the truth the broker can check from the host). */
-function lockClear(rest: string[], config: ConfigLayer, d: ScrubDeps): number {
+/** `sudo gh-broker scrub lock-clear <scrubId>`: the live holding count decides (the store's
+ * in-holding records are a first gate). The command is async because the check is a live
+ * GitHub read. */
+export async function lockClearCommand(rest: string[], config: ConfigLayer, d: ScrubDeps): Promise<number> {
 	const scrubId = rest.find((a) => !a.startsWith("-"));
 	if (!scrubId) throw new Error("name the scrub: sudo gh-broker scrub lock-clear <scrubId>");
 	const path = scrubStatePath(config);
-	const seen = fileSignature(path);
 	const reading = d.readStore(path);
 	if (reading.status !== "ok") throw new Error(`no readable scrub state at ${path}`);
 	const scrub = reading.state.scrubs[scrubId];
 	if (!scrub) throw new Error(`no scrub "${scrubId}" in the scrub store`);
 	if (!scrub.holdingLock) throw new Error(`scrub ${scrubId} holds no lock on holding`);
+	// A first, records-shaped gate: an in-holding record IS an issue sitting in holding
+	// (`returned` ones went back to the old repo — they are not here any more).
 	const holding = scrub.chains.flatMap((c) =>
 		Object.entries(c.movedOut)
-			.filter(([, m]) => m.resolution === "in-holding" || m.resolution === "returned")
+			.filter(([, m]) => m.resolution === "in-holding")
 			.map(([nodeId, m]) => `${c.oldName} #${m.originalNumber} (${nodeId})`)
 	);
 	if (holding.length > 0)
 		throw new Error(
-			`holding still has issue(s) of this scrub's (${holding.join(", ")}) — lock-clear is refused while holding has issues; transfer them back or abort first`
+			`the store still records in-holding issue(s) of this scrub's (${holding.join(", ")}) — lock-clear is refused while holding has issues`
 		);
-	d.writeStore(path, { ...reading.state, scrubs: { ...reading.state.scrubs, [scrubId]: { ...scrub, holdingLock: null } } }, seen);
-	manualLine(config, `scrub ${scrubId}: the abandoned holding lock (acquired ${scrub.holdingLock.acquiredAt}) was cleared by root`);
+	// Then the live truth, exactly like lock_release's check.
+	const issues = await d.holdingIssueCount();
+	if (issues > 0) throw new Error(`the holding repo has at least ${issues} issue(s) — the lock clears only from a zero-issue holding`);
+	const seen = fileSignature(path);
+	const current = d.readStore(path);
+	if (current.status !== "ok") throw new Error(`no readable scrub state at ${path}`);
+	const live = current.state.scrubs[scrubId];
+	if (!live?.holdingLock) throw new Error(`scrub ${scrubId} holds no lock on holding`);
+	d.writeStore(path, { ...current.state, scrubs: { ...current.state.scrubs, [scrubId]: { ...live, holdingLock: null } } }, seen);
+	manualLine(config, `scrub ${scrubId}: the abandoned holding lock (acquired ${live.holdingLock.acquiredAt}) was cleared by root`);
 	d.log(
 		`cleared the holding lock of scrub ${scrubId}. The stale SCRUB-LOCK.json marker on holding needs a hand delete before the next scrub acquires.`
 	);
@@ -314,6 +323,9 @@ export interface ScrubDeps {
 	rename: (from: string, to: string) => void;
 	/** Reads a chain's archive file as text (design #291 §4c): throws when it is missing. */
 	readArchive: (path: string) => string;
+	/** The LIVE issue count on holding (open and closed, PRs excluded) — lock-clear's
+	 * "holding has zero issues" rule is checked against the repo, not the records. */
+	holdingIssueCount: () => Promise<number>;
 }
 
 /** Run one `scrub` subcommand. Returns the exit code; throws on a failure the dispatcher reports. */
@@ -324,7 +336,6 @@ export function scrubCommand(command: string, rest: string[], config: ConfigLaye
 	if (command === "resolve") return resolve(rest, config, d);
 	if (command === "show-archive") return showArchive(rest, config, d);
 	if (command === "show-snapshot") return showSnapshot(rest, config, d);
-	if (command === "lock-clear") return lockClear(rest, config, d);
 	if (command === "retire") return retire(rest, config, d);
 	throw new Error(
 		`unknown scrub command "${command}" (expected "reset", "import", "resume", "resolve", "show-archive", "show-snapshot", "lock-clear" or "retire")`
