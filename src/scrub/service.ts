@@ -700,18 +700,25 @@ export class ScrubService implements ScrubVerbs {
 			await refuse(
 				`the live repo at ${fullName} is id ${identity!.id}, not the reserved id ${openReservation.repoId} — the name changed hands since the reserve`
 			);
-		const issues = await this.readForOpen(
-			r.id,
-			context,
-			() => github.holdingIssues(),
-			(err) => `the holding repo's issue count could not be read (${err.message})`
-		);
-		const marker = await this.readForOpen(
-			r.id,
-			context,
-			() => github.holdingMarker(),
-			(err) => `the holding lock marker could not be read (${err.message})`
-		);
+		// The holding reads only when the lock is not already held: a continuation whose
+		// scrub holds the lock must not have a failed read void it for nothing.
+		const lockHeld = pre.state.scrubs[openReservation.scrubId]?.holdingLock != null;
+		const issues = lockHeld
+			? undefined
+			: await this.readForOpen(
+					r.id,
+					context,
+					() => github.holdingIssues(),
+					(err) => `the holding repo's issue count could not be read (${err.message})`
+				);
+		const marker = lockHeld
+			? undefined
+			: await this.readForOpen(
+					r.id,
+					context,
+					() => github.holdingMarker(),
+					(err) => `the holding lock marker could not be read (${err.message})`
+				);
 		// A first open also reads the chain's maxNumber (design #291 §3) — outside the mutex.
 		const maxNumber = openReservation.continuation
 			? undefined
@@ -770,7 +777,7 @@ export class ScrubService implements ScrubVerbs {
 		fullName: string,
 		destruction: DestructionSet,
 		identity: RepoIdentity,
-		issues: number,
+		issues: number | undefined,
 		marker: { sha: string; content: HoldingMarker } | undefined,
 		maxNumber: number | undefined
 	): Promise<OpenOutcome> {
@@ -781,6 +788,11 @@ export class ScrubService implements ScrubVerbs {
 			const r2 = state.reservation;
 			if (!r2 || r2.id !== r.id)
 				throw new ScrubRefusal("no reservation is pending — it cleared while the checks ran; nothing was spent", { scrub: context });
+			// The spent check runs HERE, under the mutex: two interleaved opens with the first
+			// one's final write failing must not let the second through (its phase-A snapshot
+			// predates the spend, so only the section sees the durable spentAt).
+			if (this.burned.has(r2.id) || r2.spentAt !== undefined)
+				this.voidHere(state, "this reservation's code was already spent (an earlier open failed after the spend); reserve again", context);
 			// The re-checks (the reads ran outside the mutex, so the state may have moved).
 			const refuseHere: (message: string, otpAudit?: OtpAudit) => never = (message, otpAudit) =>
 				this.voidHere(state, message, context, otpAudit);
@@ -901,6 +913,7 @@ export class ScrubService implements ScrubVerbs {
 					refuseHere(
 						`another scrub (${otherLock.scrubId}) holds the holding lock — clear it with: sudo gh-broker scrub lock-clear ${otherLock.scrubId}`
 					);
+				if (issues === undefined) refuseHere("the holding repo's issue count was not read — reserve again");
 				if (issues > 0) refuseHere(`the holding repo has at least ${issues} open issue(s) — a scrub lock needs a zero-issue holding`);
 				if (marker && marker.content.tokenHash === undefined)
 					refuseHere(
