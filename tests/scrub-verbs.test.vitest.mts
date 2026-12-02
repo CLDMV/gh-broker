@@ -161,6 +161,64 @@ describe("the daemon implementation bounds its reads", () => {
 	});
 });
 
+describe("the abort transfer back", () => {
+	it("targets the destination repo: the mutation's repositoryId is the destination's node id, not holding's", async () => {
+		const ok = octokit({
+			"POST /graphql": (params: Record<string, unknown>) => {
+				const query = String(params.query ?? "");
+				if (query.includes("transferIssue")) return { data: { transferIssue: { issue: { number: 9 } } } };
+				return { data: { repository: { id: "OLD_REPO_NODE" } } }; // the destination repo's node id
+			}
+		});
+		const gh = scrubGithub(() => ok, "example-org/holding");
+		const out = await gh.transferNode("ISSUE_NODE", "example-org/repo"); // the chain's OLD repo
+		expect(out).toEqual({ number: 9 });
+		const [, mutation] = ok.request.mock.calls.find(([, p]) => String((p as Record<string, unknown>).query).includes("transferIssue"))!;
+		expect((mutation as Record<string, unknown>).variables).toEqual({ issueId: "ISSUE_NODE", repositoryId: "OLD_REPO_NODE" });
+	});
+});
+
+describe("the npm provenance gate", () => {
+	const pkg = Buffer.from(JSON.stringify({ name: "@example/pkg" }), "utf8").toString("base64");
+
+	it("treats only a registry 404 as not published; any other status fails the read", async () => {
+		const ok = octokit({ "GET /repos/{owner}/{repo}/contents/{path}": { content: pkg } });
+		const gh = scrubGithub(() => ok, "example-org/holding");
+		vi.stubGlobal(
+			"fetch",
+			vi.fn(async () => ({ ok: false, status: 404, json: async () => ({}) }))
+		);
+		try {
+			await expect(gh.npmProvenance("example-org/repo")).resolves.toEqual({ provenance: false, packages: [] });
+			vi.stubGlobal(
+				"fetch",
+				vi.fn(async () => ({ ok: false, status: 503, json: async () => ({}) }))
+			);
+			await expect(gh.npmProvenance("example-org/repo")).rejects.toThrow(/the npm registry returned 503/);
+		} finally {
+			vi.unstubAllGlobals();
+		}
+	});
+
+	it("reads provenance from the packument's version attestations", async () => {
+		const ok = octokit({ "GET /repos/{owner}/{repo}/contents/{path}": { content: pkg } });
+		const gh = scrubGithub(() => ok, "example-org/holding");
+		vi.stubGlobal(
+			"fetch",
+			vi.fn(async () => ({
+				ok: true,
+				status: 200,
+				json: async () => ({ versions: { "1.0.0": { dist: { attestations: { provenance: {} } } } } })
+			}))
+		);
+		try {
+			await expect(gh.npmProvenance("example-org/repo")).resolves.toEqual({ provenance: true, packages: ["@example/pkg"] });
+		} finally {
+			vi.unstubAllGlobals();
+		}
+	});
+});
+
 describe("the maxNumber read", () => {
 	it("takes the newest issue's number (issues and PRs share the sequence) and 0 when none", async () => {
 		const ok = octokit({

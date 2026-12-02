@@ -30,6 +30,21 @@ import { holdingIssueCount, readHoldingMarker, writeHoldingMarker, type HoldingM
 import { maxIssueNumber } from "../core/verbs/scrub/max-number.ts";
 import type { DestructionSet } from "./types.ts";
 
+/**
+ * The error a GraphQL helper throws when the mutation/query has no usable data: the parsed
+ * errors ride along, so the refund check can match on the structured shape (design #291 §3,
+ * Q6 — a refund only when every error is RATE_LIMITED, NOT_FOUND or UNPROCESSABLE and the
+ * mutation has no data).
+ */
+export class GraphqlNoDataError extends Error {
+	readonly graphqlErrors: Array<Record<string, unknown>>;
+	constructor(message: string, graphqlErrors: Array<Record<string, unknown>>) {
+		super(message);
+		this.name = "GraphqlNoDataError";
+		this.graphqlErrors = graphqlErrors;
+	}
+}
+
 /** The GitHub calls the scrub service needs, by full name (owner/repo) or on the holding repo. */
 export interface ScrubGithub {
 	/** The repo's identity, or undefined when there is no such repo (404). Throws on any other failure. */
@@ -51,9 +66,10 @@ export interface ScrubGithub {
 	/** Transfer an issue to the holding repo (transfer-out always goes to holding); the
 	 * response carries the issue's node id and its number there. Throws on a failed request. */
 	transferIssueToHolding(fullName: string, issueNumber: number): Promise<{ nodeId: string; number: number }>;
-	/** Transfer an issue BY NODE id back to the holding repo (abort's transfer back; the
-	 * holding number is not recorded, so the GraphQL mutation is the only path). */
-	transferNode(nodeId: string): Promise<{ number: number }>;
+	/** Transfer an issue BY NODE id to `toFullName` (abort's transfer back to the chain's
+	 * OLD repo; the holding number is not recorded, so the GraphQL mutation is the only
+	 * path). The response carries the issue's number in the destination. */
+	transferNode(nodeId: string, toFullName: string): Promise<{ number: number }>;
 	/** A repo's node id (abort needs the holding repo's). */
 	repoNodeId(fullName: string): Promise<string>;
 	/** The holding repo's labels and milestones, and create-if-absent for the snapshot's. */
@@ -114,7 +130,10 @@ export function scrubGithub(octokit: () => Octokit, holdingRepo: string, opts: {
 			const { owner, repo } = split(fullName);
 			return transferIssueOf(octokit(), owner, repo, issueNumber, holding.repo, signal());
 		},
-		transferNode: (nodeId) => transferNodeBack(octokit(), nodeId, holding.owner, holding.repo, signal()),
+		transferNode: (nodeId, toFullName) => {
+			const to = split(toFullName);
+			return transferNodeBack(octokit(), nodeId, to.owner, to.repo, signal());
+		},
 		repoNodeId: (fullName) => {
 			const { owner, repo } = split(fullName);
 			return repoNodeIdOf(octokit(), owner, repo, signal());
@@ -219,7 +238,10 @@ async function issueNodeOf(
 	const nodeId = repository?.issue?.id;
 	const repoId = repository?.issue?.repository?.id;
 	if (data?.errors !== undefined || typeof nodeId !== "string" || typeof repoId !== "number")
-		throw new Error(`the issue's node could not be read (${JSON.stringify(data?.errors ?? "no data")})`);
+		throw new GraphqlNoDataError(
+			`the issue's node could not be read (${JSON.stringify(data?.errors ?? "no data")})`,
+			(data?.errors as Array<Record<string, unknown>>) ?? []
+		);
 	return { nodeId, repoId };
 }
 
@@ -326,7 +348,9 @@ async function npmProvenanceOf(
 	if (typeof manifest.name !== "string" || !manifest.name) return { provenance: false, packages: [] };
 	// The registry is public; a plain fetch (the signal still bounds it).
 	const packumentRes = await fetch(`https://registry.npmjs.org/${encodeURIComponent(manifest.name)}`, { signal: signal?.signal });
-	if (!packumentRes.ok) return { provenance: false, packages: [] }; // never published: nothing to ack
+	if (packumentRes.status === 404) return { provenance: false, packages: [] }; // never published: nothing to ack
+	if (!packumentRes.ok)
+		throw new Error(`the npm registry returned ${packumentRes.status} for ${manifest.name} — the provenance gate cannot read it`);
 	const packument = (await packumentRes.json()) as { versions?: Record<string, { dist?: { attestations?: { provenance?: unknown } } }> };
 	const versions = packument.versions ?? {};
 	const provenance = Object.values(versions).some((v) => v?.dist?.attestations?.provenance != null);
