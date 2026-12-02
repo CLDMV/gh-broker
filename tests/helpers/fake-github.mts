@@ -1002,19 +1002,7 @@ export class FakeGitHub {
 					}
 				};
 			}
-			if (query.includes("databaseId issue(number")) {
-				const issue = repo.issues.get(Number(variables.number));
-				return {
-					body: {
-						data: {
-							repository: {
-								databaseId: repo.id,
-								...(issue ? { issue: { id: issue.node_id, createdAt: issue.created_at } } : {})
-							}
-						}
-					}
-				};
-			}
+			if (query.includes("pullRequests")) {
 				return {
 					body: {
 						data: {
