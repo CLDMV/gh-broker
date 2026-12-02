@@ -129,7 +129,9 @@ describe("the crash test (design #291 §9)", () => {
 				budgets: theBudgets()
 			});
 			expect(reserveStep.ok, `reserve refused: ${reserveStep.ok ? "" : reserveStep.error}`).toBe(true);
-			const reservationId = String((reserveStep.result as Record<string, unknown>).reservationId ?? "");
+			const reservationId = String(
+				((reserveStep.result as { detail?: Record<string, unknown> }).detail?.reservation as Record<string, unknown> | undefined)?.id ?? ""
+			);
 			// The consuming call hangs at the crash point (the code is spent, the open's
 			// write has not landed).
 			void c.client!.call("scrub", {
