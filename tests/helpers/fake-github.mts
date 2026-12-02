@@ -277,13 +277,13 @@ export class FakeGitHub {
 			if (url.pathname === "/mcp") return this.mcp(bodyRaw, res);
 			const out = this.route(method, url.pathname, bodyRaw);
 			if (out.status === 404) this.misses.push(`${method} ${url.pathname}`);
-			if (process.env.GH_BROKER_FAKE_TRACE === "1") console.error(`fake: ${method} ${pathname} -> ${out.status ?? 200}`);
-			this.responses.push(`${method} ${pathname} -> ${out.status ?? 200}`.slice(0, 120));
+			if (process.env.GH_BROKER_FAKE_TRACE === "1") console.error(`fake: ${method} ${url.pathname} -> ${out.status ?? 200}`);
+			this.responses.push(`${method} ${url.pathname} -> ${out.status ?? 200}`.slice(0, 120));
 			if (this.responses.length > 400) this.responses.splice(0, this.responses.length - 400);
 			res.writeHead(out.status ?? 200, { "content-type": "application/json" });
 			res.end(out.status === 204 ? "" : JSON.stringify(out.body ?? {}));
 		} catch (err) {
-			if (process.env.GH_BROKER_FAKE_TRACE === "1") console.error(`fake: ${method} ${pathname} -> 500 ${(err as Error).message}`);
+			if (process.env.GH_BROKER_FAKE_TRACE === "1") console.error(`fake: ${method} ${url.pathname} -> 500 ${(err as Error).message}`);
 			res.writeHead(500, { "content-type": "application/json" });
 			res.end(JSON.stringify({ message: (err as Error).message }));
 		}
