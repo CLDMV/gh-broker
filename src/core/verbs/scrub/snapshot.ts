@@ -102,7 +102,7 @@ export async function readSnapshot(
 	owner: string,
 	repo: string,
 	repoId: number,
-	opts: { signal?: AbortSignal } = {}
+	opts: { signal?: AbortSignal; /** The diff's light read: no issue walk, no org-secret walk. */ light?: boolean } = {}
 ): Promise<SnapshotRead> {
 	const repoRes = await octokit.request("GET /repos/{owner}/{repo}", { owner, repo, ...signalOf(opts) });
 	const d = repoRes.data as Record<string, unknown> & { owner?: { type?: unknown } };
@@ -210,14 +210,9 @@ export async function readSnapshot(
 	// Per-issue lock and pin state, over every issue (state=all — they share the sequence).
 	// The walk is UNBOUNDED: a cap here would throw after the code is spent, making a large
 	// repo unscrubbable — the reserve is where a size refusal belongs, not here.
-	const issues = await collect(
-		octokit,
-		"GET /repos/{owner}/{repo}/issues",
-		{ owner, repo, state: "all" },
-		opts,
-		undefined,
-		Number.POSITIVE_INFINITY
-	);
+	const issues = opts.light
+		? []
+		: await collect(octokit, "GET /repos/{owner}/{repo}/issues", { owner, repo, state: "all" }, opts, undefined, Number.POSITIVE_INFINITY);
 	const pinned = new Set<number>();
 	// A failed pin query is a FAILED READ (an all-unpinned snapshot would silently lose the
 	// pins) — repositoryQuery's undefined propagates as a throw here.
@@ -249,7 +244,9 @@ export async function readSnapshot(
 
 	// The org secret-access lists (an org-owned repo only; a user repo has none).
 	const orgSecretAccess = { actions: [] as string[], dependabot: [] as string[], variables: [] as string[] };
-	if (d.owner?.type === "Organization") {
+	// The diff's light read skips the walk: the lists are keyed to the OLD repo id, which
+	// no longer exists once the delete confirmed.
+	if (!opts.light && d.owner?.type === "Organization") {
 		const families: Array<{ list: string; detail: (name: string) => { route: string; params: Record<string, unknown> }; into: string[] }> =
 			[
 				{
