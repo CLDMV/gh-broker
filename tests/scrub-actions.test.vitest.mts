@@ -1335,11 +1335,14 @@ describe("settings_restore (pre-walk)", () => {
 		(h.github.labels as ReturnType<typeof vi.fn>).mockResolvedValue([]);
 		(h.github.createLabel as ReturnType<typeof vi.fn>).mockResolvedValueOnce({}); // the first label lands
 		(h.github.createLabel as ReturnType<typeof vi.fn>).mockRejectedValueOnce(Object.assign(new Error("boom"), { status: 502 })); // the second fails
-		// A 5xx rethrows as-is: the outcome is unknown, the op stays spent.
-		await expect(h.call(actionArgs({ action: "settings_restore", kinds: ["labels"] }))).rejects.toThrow(/boom/);
+		// A per-item 5xx is RECORDED (retriable) and the kind continues — no wedge.
+		const out = (await h.call(actionArgs({ action: "settings_restore", kinds: ["labels"] }))) as {
+			failed: Record<string, Array<{ item: string; status: number }>>;
+		};
+		expect(out.failed.labels).toEqual([{ item: "infra", status: 502 }]);
 		const chain = h.readState().scrubs!["scrub-1"]!.chains[0]!;
 		expect(chain.restoreKinds).toEqual({ labels: ["bug"] }); // what was created before the failure is recorded
-		expect(chain.sessions[0]!.remaining.settings).toBe(1); // stays spent — a 5xx proves nothing about writes
+		expect(chain.sessions[0]!.remaining.settings).toBe(1); // stays spent — the op wrote
 	});
 
 	it("a refundable failure refunds AND records what was created before it", async () => {

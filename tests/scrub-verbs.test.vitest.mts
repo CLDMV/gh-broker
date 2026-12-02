@@ -167,10 +167,12 @@ describe("the daemon implementation bounds its reads", () => {
 	it("passes an abort signal when a timeout is configured, and none when it is not", async () => {
 		const bounded = scrubGithub(fake, "example-org/holding", { timeoutMs: 5_000 });
 		await bounded.holdingIssues();
-		expect("signal" in capture.at(-1)!).toBe(true);
+		// The signal rides in Octokit's own `request` option (`request: { signal }`), never
+		// smeared across the endpoint's params.
+		expect((capture.at(-1) as { request?: { signal?: unknown } }).request?.signal).toBeDefined();
 		const unbounded = scrubGithub(fake, "example-org/holding");
 		await unbounded.identity("example-org/holding");
-		expect("signal" in capture.at(-1)!).toBe(false);
+		expect((capture.at(-1) as { request?: { signal?: unknown } }).request?.signal).toBeUndefined();
 	});
 });
 
@@ -654,7 +656,7 @@ describe("the holding reads", () => {
 	it("reads the marker's sha and content, and 404 means none", async () => {
 		const content = Buffer.from(JSON.stringify({ scrubId: "scrub-1", user: "repo" }), "utf8").toString("base64");
 		const ok = octokit({
-			"GET /repos/{owner}/{repo}/contents/{path}": { sha: "abc123", content }
+			"GET /repos/{owner}/{repo}/contents/{path}": { type: "file", sha: "abc123", content } // the docs' file shape
 		});
 		const marker = await readHoldingMarker(ok, "example-org", "repo");
 		expect(marker).toEqual({ sha: "abc123", content: { scrubId: "scrub-1", user: "repo" } });
