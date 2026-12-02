@@ -52,6 +52,17 @@ declare module "@octokit/types" {
 				headers: Record<string, unknown>;
 			};
 		};
+		// https://docs.github.com/en/rest/repos/repos#get-a-repository-by-id — the map
+		// carries only the by-name GET; the by-id one exists in the docs.
+		"GET /repositories/{repo_id}": {
+			parameters: { repo_id: number };
+			response: {
+				data: Record<string, unknown>;
+				status: number;
+				url: string;
+				headers: Record<string, unknown>;
+			};
+		};
 		// https://docs.github.com/en/rest/actions/variables#get-an-organization-variable
 		"GET /orgs/{org}/variables/{name}": {
 			parameters: { org: string; name: string };
@@ -101,6 +112,23 @@ export function req<R extends keyof Endpoints>(
 		params: Endpoints[R2]["parameters"] & SignalOption
 	) => Promise<Endpoints[R2]["response"]>;
 	return typedRequest(route, params);
+}
+
+/** The GraphQL bridge: POST /graphql through the typed map, with the envelope's ONE
+ * documented narrowing (the map types the response `unknown`; GitHub's GraphQL envelope
+ * is `{ data }` on success or `{ errors }` on failure). Returns the whole envelope, or
+ * undefined when the response carries neither — the caller decides whether errors are
+ * fatal. The documents themselves are validated against GitHub's published schema by
+ * the test. */
+export async function gql(
+	octokit: Octokit,
+	query: string,
+	variables: Record<string, unknown>,
+	signal: { signal?: AbortSignal } | undefined = undefined
+): Promise<{ data?: Record<string, unknown>; errors?: unknown[] } | undefined> {
+	const res = await req(octokit, "POST /graphql", { query, variables, ...withSignal(signal) });
+	const envelope = res.data as { data?: Record<string, unknown>; errors?: unknown[] } | undefined;
+	return envelope ?? undefined;
 }
 
 /** The paginated walk over a list endpoint, fully typed against the route: every page is

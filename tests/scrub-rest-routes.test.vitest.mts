@@ -30,6 +30,9 @@ const recordingOctokit = (data: unknown, status = 200): { octokit: () => never; 
 	const sent: Sent[] = [];
 	const octokit = {
 		request: vi.fn(async (route: string, params: Record<string, unknown>) => {
+			// The abort signal rides ONLY in Octokit's own `request` option — never a
+			// top-level `signal` key smeared across the endpoint's params (the review's A2).
+			if ("signal" in params) throw new Error(`a top-level signal leaked into ${route}'s params`);
 			sent.push({ route, params });
 			if (data instanceof Error) throw data; // error cases throw, like Octokit's own client
 			return { data, status, headers: {}, url: "" };
@@ -228,10 +231,19 @@ describe("the slice-5 REST routes, at the Octokit level", () => {
 		expect(params.config).not.toHaveProperty("secret"); // the secret is never sent
 	});
 
-	it("the webhook hosts read parses hosts only, never full URLs", async () => {
-		const { gh: g } = gh([{ id: 9, config: { url: "https://hooks.example.com/x" } }]);
-		const hosts = await g.listWebhookHosts("example-org/repo");
-		expect(hosts).toEqual(["hooks.example.com"]);
+	it("listWebhooks returns the whole hook row (config, events, active), not just hosts", async () => {
+		const { gh: g } = gh([
+			{
+				id: 9,
+				config: { url: "https://hooks.example.com/x", content_type: "form", insecure_ssl: "0" },
+				events: ["push"],
+				active: true
+			}
+		]);
+		const hooks = await g.listWebhooks("example-org/repo");
+		expect(hooks).toEqual([
+			{ config: { url: "https://hooks.example.com/x", content_type: "form", insecure_ssl: "0" }, events: ["push"], active: true }
+		]);
 	});
 
 	it("the collaborators PUT sends a docs-ladder permission", async () => {

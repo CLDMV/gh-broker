@@ -44,11 +44,11 @@ export interface ScrubLimits {
 
 /** The limits a config (or nothing) yields: every omitted numeric field takes its default. */
 export function scrubLimits(config?: Partial<Record<keyof ScrubLimits, unknown>>): ScrubLimits {
-	const out = { ...SCRUB_DEFAULTS } as Record<string, unknown>;
+	const out: ScrubLimits = { ...SCRUB_DEFAULTS };
 	if (config)
-		for (const key of Object.keys(SCRUB_DEFAULTS))
-			if (typeof config[key as keyof ScrubLimits] === "number") out[key] = config[key as keyof ScrubLimits];
-	return out as unknown as ScrubLimits;
+		for (const key of Object.keys(SCRUB_DEFAULTS) as Array<keyof ScrubLimits>)
+			if (typeof config[key] === "number") out[key] = config[key] as ScrubLimits[keyof ScrubLimits];
+	return out;
 }
 
 /** SHA-256 hex of a scrub token — the only form the store ever holds (design #291 §3). */
