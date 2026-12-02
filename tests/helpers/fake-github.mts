@@ -774,12 +774,13 @@ export class FakeGitHub {
 				const fam = this.orgSecrets.dependabot.find((s) => s.name === p[4]);
 				return { body: { total_count: fam?.repos.length ?? 0, repositories: (fam?.repos ?? []).map((id) => ({ id })) } };
 			}
-			if (p[4] === "repositories" && p[6] && method === "PUT") {
-				// The per-item grant: PUT /orgs/{org}/{kind}/{name}/repositories/{id}.
+			if (p[5] === "repositories" && p[6] && method === "PUT") {
+				// The per-item grant: PUT /orgs/{org}/{kind}/{name}/repositories/{id} — for
+				// org variables the kind rides under actions/ too (the docs' org-variable
+				// route), so the name is always p[4] and the id p[6].
 				const fam =
-					p[2] === "dependabot" ? this.orgSecrets.dependabot : p[2] === "variables" ? this.orgSecrets.variables : this.orgSecrets.actions;
-				const name = p[4 - 1] ?? "";
-				const family = fam.find((s) => s.name === name);
+					p[2] === "dependabot" ? this.orgSecrets.dependabot : p[3] === "variables" ? this.orgSecrets.variables : this.orgSecrets.actions;
+				const family = fam.find((s) => s.name === p[4]);
 				if (!family) return notFound;
 				const id = Number(p[6]);
 				if (!family.repos.includes(id)) family.repos.push(id);
