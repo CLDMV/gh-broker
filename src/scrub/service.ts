@@ -58,6 +58,7 @@ import {
 	asRecord,
 	asRecords
 } from "./types.ts";
+import { crashPoint } from "./crash.ts";
 import type { RepoIdentity } from "../core/verbs/scrub/repo-id.ts";
 import type { HoldingMarker } from "../core/verbs/scrub/holding-lock.ts";
 import type { SnapshotRead } from "../core/verbs/scrub/snapshot.ts";
@@ -1771,6 +1772,8 @@ export class ScrubService implements ScrubVerbs {
 			// One durable write covers the consume and the open (design #291 §3b): reservation
 			// gone, cooldown started, session + snapshot + phase persisted.
 			const sessions = [...chain.sessions, buildSession(openR2, now)];
+			// The crash point: the session row is written, nothing else has happened yet.
+			await crashPoint("session");
 			const phase = snapshot ? "snapshotted" : chain.phase;
 			try {
 				this.store.write({
@@ -2706,6 +2709,8 @@ export class ScrubService implements ScrubVerbs {
 				}
 			});
 		});
+		// The crash point: the delete is on disk as `attempted`, the call has not run.
+		await crashPoint("delete-attempted");
 		// The write slot is taken BEFORE the TOCTOU re-check: the re-check reads and the
 		// DELETE share one slot, so a slow read cannot give the slot away between them.
 		await this.pacer.acquire();
@@ -2765,6 +2770,8 @@ export class ScrubService implements ScrubVerbs {
 				await refuse(`the delete failed (${(err as Error).message}) — the repo is still there, nothing was written`);
 			}
 		}
+		// The crash point: GitHub answered the delete, the `confirmed` record has not run.
+		await crashPoint("delete-confirmed");
 		await this.store.run(() => {
 			const state = this.mustRead();
 			const scrub2 = state.scrubs[scrub!.scrubId]!;
@@ -3014,6 +3021,8 @@ export class ScrubService implements ScrubVerbs {
 				create: { attempted: iso(this.now()), confirmed: null }
 			});
 		});
+		// The crash point: the create is on disk as `attempted`, the POST has not run.
+		await crashPoint("create-attempted");
 		const meta = (scope.chain.snapshot?.kinds.meta ?? {}) as { description?: unknown; homepage?: unknown };
 		let created: RepoIdentity;
 		try {
@@ -3041,6 +3050,8 @@ export class ScrubService implements ScrubVerbs {
 			// Not refundable: the create MAY have landed — the retry adopts it.
 			throw err;
 		}
+		// The crash point: GitHub created the repo, the `confirmed` record has not run.
+		await crashPoint("create-confirmed");
 		await this.store.run(() => {
 			const state = this.mustRead();
 			const scope2 = this.resolveActionScope(state, caller, action);
@@ -5025,6 +5036,9 @@ export class ScrubService implements ScrubVerbs {
 			}
 			throw err; // the transfer MAY have landed: the pre-check adopts it next call
 		}
+		// The crash point: the number-consuming call answered, the moved-out record and the
+		// nextNumber write have not run.
+		await crashPoint("number-consumed");
 		if (landed !== scope.chain.nextNumber) {
 			await this.haltChain(
 				scope,
@@ -5155,6 +5169,9 @@ export class ScrubService implements ScrubVerbs {
 			}
 			throw err; // the rebuild MAY have landed: the pre-check adopts it next call
 		}
+		// The crash point: the number-consuming call answered, the moved-out record and the
+		// nextNumber write have not run.
+		await crashPoint("number-consumed");
 		if (landed !== scope.chain.nextNumber) {
 			await this.haltChain(
 				scope,
@@ -5599,6 +5616,8 @@ export class ScrubService implements ScrubVerbs {
 				archivedAt: iso(this.now())
 			});
 		});
+		// The crash point: the archive is written, the delete has not run.
+		await crashPoint("holding-archived");
 		await this.pacer.acquire();
 		try {
 			await this.github!.deleteIssue(node);
