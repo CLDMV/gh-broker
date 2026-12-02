@@ -183,8 +183,11 @@ export interface ChainRecord {
 	nonce: string;
 	/** The number a number-consuming action has claimed and is calling upstream for (the
 	 * concurrency guard for the walk): set under the mutex with the spend, cleared on the
-	 * record or the refund. A second number-consuming call while a claim is held refuses. */
-	claim: { number: number; intent: "transfer-back" | "rebuild" | "placeholder" } | null;
+	 * record or the refund. A second number-consuming call while a claim is held refuses.
+	 * `at` is when the claim was taken: a claim whose holder died (a crash, a non-refundable
+	 * error) would wedge the walk for good, so a retry may take over a STALE claim on the
+	 * same number once the pre-check proves nothing landed there. */
+	claim: { number: number; intent: "transfer-back" | "rebuild" | "placeholder"; at: string } | null;
 	/** original number → the rebuilt issue's node id. */
 	rebuilt: Record<string, string>;
 	/** Placeholder node ids this chain created. */
@@ -477,14 +480,17 @@ function parseMovedOut(v: unknown): ChainRecord["movedOut"] {
 	return out;
 }
 
-/** The walk's number claim: the expected number and the pending intent. */
+/** The walk's number claim: the expected number, the pending intent and when it was
+ * taken. A claim without `at` (an old store, pre-timestamp) parses as null rather than
+ * trusted — a retry then re-runs the pre-check and re-claims. */
 function parseClaim(v: unknown): ChainRecord["claim"] {
 	if (v === null || v === undefined) return null;
 	if (!isObject(v)) return undefined as never;
-	const c = v as { number?: unknown; intent?: unknown };
+	const c = v as { number?: unknown; intent?: unknown; at?: unknown };
 	if (!isCount(c.number)) return undefined as never;
 	if (c.intent !== "transfer-back" && c.intent !== "rebuild" && c.intent !== "placeholder") return undefined as never;
-	return { number: c.number, intent: c.intent };
+	if (typeof c.at !== "string" || c.at === "") return null;
+	return { number: c.number, intent: c.intent, at: c.at };
 }
 
 /** The halt record: the shape the resume applies must be exactly the design's. */

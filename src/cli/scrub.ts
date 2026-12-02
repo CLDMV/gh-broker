@@ -148,11 +148,11 @@ function resolve(rest: string[], config: ConfigLayer, d: ScrubDeps): number {
 	const adoptedAt = rest.indexOf("--adopted");
 	const adopted = adoptedAt >= 0 ? rest[adoptedAt + 1] : undefined;
 	const notTransferred = rest.includes("--not-transferred");
-	if (!chainName || !record || (!adopted && !notTransferred))
+	if (!chainName || !record || (record !== "claim" && !adopted && !notTransferred))
 		throw new Error(
-			"name the chain and the record, and one outcome: sudo gh-broker scrub resolve <chain> <record> --adopted <node id> | --not-transferred"
+			"name the chain and the record, and one outcome: sudo gh-broker scrub resolve <chain> <record> --adopted <node id> | --not-transferred (or `resolve <chain> claim` to clear a wedging claim)"
 		);
-	if (adopted && notTransferred) throw new Error("give one outcome: --adopted <node id> or --not-transferred");
+	if (record !== "claim" && adopted && notTransferred) throw new Error("give one outcome: --adopted <node id> or --not-transferred");
 	const path = scrubStatePath(config);
 	const seen = fileSignature(path);
 	const reading = d.readStore(path);
@@ -164,6 +164,17 @@ function resolve(rest: string[], config: ConfigLayer, d: ScrubDeps): number {
 	if (live.length === 0) throw new Error(`no unfinished chain at ${chainName} in the scrub store (a finished or aborted chain is history)`);
 	if (live.length > 1) throw new Error(`${live.length} unfinished chains at ${chainName} — name them apart or retire one first`);
 	const { scrub, chain } = live[0]!;
+	if (record === "claim") {
+		// Root's claim clear (design §4c): a claim whose holder died for good (a crash, a
+		// non-refundable error with no takeover) wedges the walk; this drops it. The next
+		// number-consuming call re-runs the pre-check and re-claims.
+		if (!chain.claim) throw new Error(`no claim is held at ${chainName}`);
+		const chains = scrub.chains.map((c) => (c === chain ? { ...chain, claim: null } : c)); // by identity
+		d.writeStore(path, { ...reading.state, scrubs: { ...reading.state.scrubs, [scrub.scrubId]: { ...scrub, chains } } }, seen);
+		manualLine(config, `${chain.oldName}: the number claim on #${chain.claim.number} (${chain.claim.intent}) was cleared by root`);
+		d.log(`cleared the claim on #${chain.claim.number} at ${chainName}.`);
+		return 0;
+	}
 	const key = `pending:${record}`;
 	const pending = chain.movedOut[key];
 	if (!pending) throw new Error(`no pending transfer record "pending:${record}" at ${chainName}`);
