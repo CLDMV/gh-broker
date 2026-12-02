@@ -216,6 +216,11 @@ export async function driveChain(drive: Drive, opts: { stopBefore?: string; skip
 
 	if (opts.stopBefore === "holding_delete") return;
 
+	// The pre-walk restore: the label and milestone ROWS the relink needs (the relink
+	// refuses "the restore creates them first" otherwise — design §4c).
+	const preRestore = await call(client, "settings_restore", { kinds: ["labels", "milestones"], scrubToken: SCRUB_TOKEN });
+	if (!preRestore.ok) throw new Error(`settings_restore pre-walk refused: ${preRestore.error}`);
+
 	// The relink: the label comes back on the rebuilt issue.
 	const relinked = await call(client, "relink", { original: 1, field: "labels", value: ["bug"], scrubToken: SCRUB_TOKEN });
 	if (!relinked.ok) throw new Error(`relink refused: ${relinked.error}`);
@@ -229,8 +234,6 @@ export async function driveChain(drive: Drive, opts: { stopBefore?: string; skip
 	// The settings restore: everything except actions first, then actions.
 	const restored = await call(client, "settings_restore", {
 		kinds: [
-			"labels",
-			"milestones",
 			"custom_properties",
 			"variables",
 			"environments",
