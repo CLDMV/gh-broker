@@ -7,7 +7,7 @@
  *	@Email: <Shinrai@users.noreply.github.com>
  *	-----
  *	@Last modified by: Nate Corcoran <CLDMV> (Shinrai@users.noreply.github.com)
- *	@Last modified time: 2026-11-28T22:54:21-08:00 (1795935261)
+ *	@Last modified time: 2026-12-01T22:21:33-08:00 (1796192493)
  *	-----
  *	@Copyright: Copyright (c) 2013-2026 Catalyzed Motivation Inc. All rights reserved.
  *
@@ -234,15 +234,23 @@ export function withoutUsers(state: OtpState): OtpState {
 
 /**
  * `state` ready to be written by the CLI: every code up to one step ahead of `now` counts as
- * spent. The spend is the package's spendThrough at the machine defaults (period 30 s, skew 1
- * step — the daemon's fixed numbers), which is exactly the old `floor(now / 30 s) + 1`. The CLI
- * rewrites the whole file while the daemon may be accepting a code (it accepts at most one step
- * ahead), so this keeps a write from handing back a code the daemon just used. The cost is that
- * the code an authenticator shows now, and the one after it, can't open a window; see
+ * spent — under BOTH seeds (design #291 §2: the scrub seed's own spend marker moves with it,
+ * so an unlock or a corrupt-file rewrite can't hand a scrub code back either). The spend is
+ * the package's spendThrough at the machine defaults (period 30 s, skew 1 step — the daemon's
+ * fixed numbers), which is exactly the old `floor(now / 30 s) + 1`. The CLI rewrites the whole
+ * file while the daemon may be accepting a code (it accepts at most one step ahead), so this
+ * keeps a write from handing back a code the daemon just used. The cost is that the code an
+ * authenticator shows now, and the one after it, can't open a window; see
  * secondsUntilFreshCode.
  */
 export function spendRecentCodes(state: OtpState, now: number): OtpState {
-	return { ...state, lastAcceptedStep: Math.max(state.lastAcceptedStep, spendThrough(now, DEFAULTS)) };
+	const spent = spendThrough(now, DEFAULTS);
+	const scrub = scrubHalf(state);
+	return {
+		...state,
+		lastAcceptedStep: Math.max(state.lastAcceptedStep, spent),
+		scrub: { lastAcceptedStep: Math.max(scrub.lastAcceptedStep, spent), users: scrub.users }
+	};
 }
 
 /** Seconds from `now` until an authenticator shows a code spendRecentCodes(…, now) didn't spend (31 to 60). */
@@ -322,6 +330,42 @@ export function describeUsers({ status, state }: StateReading, users: string[], 
 				}
 			: { user, ...describeUser(userOf(state, user), limits, now) }
 	);
+}
+
+/**
+ * The scrub seed's per-user facts (design #291 §2), the same shape over the scrub records:
+ * its own bad-code counter and short lockouts, kept separately per seed. The hard lock is
+ * shared and lives in the normal record, so it never appears here. A corrupt file locks
+ * every one of them, as the daemon does.
+ */
+export function describeScrubUsers(
+	{ status, state }: StateReading,
+	users: string[],
+	limits: OtpLimits = {},
+	now = Date.now()
+): UserStatus[] {
+	const half = scrubHalf(state);
+	const names = [...new Set([...users, ...Object.keys(half.users)])].sort();
+	return names.map((user): UserStatus =>
+		status === "corrupt"
+			? {
+					user,
+					corrupt: true,
+					locked: true,
+					failures: null,
+					maxFailures: limits.maxFailures ?? DEFAULT_MAX_FAILURES,
+					lockedUntil: null,
+					lockoutsLast24h: null,
+					maxLockouts: limits.maxLockouts ?? DEFAULT_MAX_LOCKOUTS,
+					hardLock: null
+				}
+			: { user, ...describeUser(Object.hasOwn(half.users, user) ? half.users[user]! : emptyUser(), limits, now) }
+	);
+}
+
+/** Whether a scrub record carries anything worth showing (a counter, a lockout, or a lock). */
+export function scrubRecordMeaningful(u: UserStatus): boolean {
+	return Boolean(u.corrupt || u.failures || u.lockedUntil || u.hardLock);
 }
 
 /** `d`'s facts in the package formatter's shape (it names the field `lockoutsInWindow`). */

@@ -7,7 +7,7 @@
  *	@Email: <Shinrai@users.noreply.github.com>
  *	-----
  *	@Last modified by: Nate Corcoran <CLDMV> (Shinrai@users.noreply.github.com)
- *	@Last modified time: 2026-11-28T22:54:21-08:00 (1795935261)
+ *	@Last modified time: 2026-12-01T22:21:33-08:00 (1796192493)
  *	-----
  *	@Copyright: Copyright (c) 2013-2026 Catalyzed Motivation Inc. All rights reserved.
  *
@@ -258,9 +258,21 @@ export class OtpGate implements OtpGateSeam {
 		};
 	}
 
+	/**
+	 * The shared hard lock's refusal, never undefined: a gate that cannot name one (its OTP
+	 * config is gone) still refuses fail closed, so a `hardLockRefusal(user)!` can never
+	 * throw undefined and lose the audit row.
+	 */
+	private sharedHardLockRefusal(user: string): OtpRefusal {
+		return (
+			this.hardLockRefusal(user) ??
+			new OtpRefusal(`gh-broker is locked for ${user}, but its OTP gate could not say why. Nothing was run.`, { otp: "hard-locked" })
+		);
+	}
+
 	/** The refusal for a call while locked (row 10) or hard-locked, worded as before. */
 	private lockRefusal(locked: "locked" | "hard-locked", person: MachinePerson, user: string, now: number): OtpRefusal {
-		if (locked === "hard-locked") return this.hardLockRefusal(user)!;
+		if (locked === "hard-locked") return this.sharedHardLockRefusal(user);
 		const minutes = Math.max(1, Math.ceil((Date.parse(person.lockedUntil!) - now) / 60000));
 		return new OtpRefusal(`OTP is locked for ${minutes} more minute(s) after too many bad codes. Nothing was run.`, { otp: "locked" });
 	}
@@ -280,7 +292,7 @@ export class OtpGate implements OtpGateSeam {
 		const read = this.state.read();
 		// hardLockRefusal() ran first, so this is normally clear; re-check anyway (authorize is
 		// public) and fail closed.
-		if (!read.ok || userState(read.state, user).hardLock) throw this.hardLockRefusal(user)!;
+		if (!read.ok || userState(read.state, user).hardLock) throw this.sharedHardLockRefusal(user);
 		const state = read.state;
 		const person = this.personFor(state, user, now);
 
@@ -420,7 +432,7 @@ export class OtpGate implements OtpGateSeam {
 		const read = this.state.read();
 		// hardLockRefusal() ran first, so this is normally clear; re-check anyway (authorizeOnce is
 		// public) and fail closed. The shared lock covers this gate too.
-		if (!read.ok || userState(read.state, user).hardLock) throw this.hardLockRefusal(user)!;
+		if (!read.ok || userState(read.state, user).hardLock) throw this.sharedHardLockRefusal(user);
 		const state = read.state;
 		const person = this.personForScrub(state, user);
 
@@ -477,7 +489,10 @@ export class OtpGate implements OtpGateSeam {
 		// The matched step must have started at or after the reservation: step N begins at
 		// N × 30 s. A code generated before the reservation (e.g. for an earlier one) is refused
 		// WITHOUT spending the step and WITHOUT counting toward a lockout — nothing is written.
-		if (counter * STEP_SECONDS * 1000 < notBefore) {
+		// Phrased as "stepStart >= notBefore" so a non-finite bound (NaN) cannot slip through
+		// the comparison, and refused outright when the bound isn't a finite number at all.
+		const stepStart = counter * STEP_SECONDS * 1000;
+		if (!Number.isFinite(notBefore) || !(stepStart >= notBefore)) {
 			throw refusal(`OTP code for ${tool} predates its reservation: it was generated too early. ${askAgain}`);
 		}
 

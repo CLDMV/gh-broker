@@ -7,7 +7,7 @@
  *	@Email: <Shinrai@users.noreply.github.com>
  *	-----
  *	@Last modified by: Nate Corcoran <CLDMV> (Shinrai@users.noreply.github.com)
- *	@Last modified time: 2026-12-01T22:00:05-08:00 (1796191205)
+ *	@Last modified time: 2026-12-01T22:21:38-08:00 (1796192498)
  *	-----
  *	@Copyright: Copyright (c) 2013-2026 Catalyzed Motivation Inc. All rights reserved.
  *
@@ -25,7 +25,7 @@ import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node
 import { join } from "node:path";
 import { OtpGate, OtpRefusal } from "../src/otp/gate.ts";
 import { base32Encode, stepAt, totpAt } from "../src/otp/totp.ts";
-import { emptyState, withoutUser, type OtpState } from "../src/otp/state.ts";
+import { emptyState, emptyUser, spendRecentCodes, withoutUser, type OtpState } from "../src/otp/state.ts";
 
 const KEY = Buffer.from("12345678901234567890", "ascii"); // the normal seed
 const KEY2 = Buffer.from("abcdefghijklmnopqrst", "ascii"); // the scrub seed
@@ -54,7 +54,7 @@ function makeConfig(dir: string): any {
 	};
 }
 
-function harness(opts: { statePath?: string; withScrub?: boolean } = {}) {
+function harness(opts: { statePath?: string; withScrub?: boolean; withOtp?: boolean } = {}) {
 	const dir = join(ROOT, `case-${n++}`);
 	mkdirSync(dir, { recursive: true });
 	const clock = { t: T0 };
@@ -65,6 +65,7 @@ function harness(opts: { statePath?: string; withScrub?: boolean } = {}) {
 	const config = makeConfig(dir);
 	if (opts.statePath) config.otp.statePath = opts.statePath;
 	if (opts.withScrub === false) delete config.scrub;
+	if (opts.withOtp === false) delete config.otp;
 	const make = () => new OtpGate(config, secrets as any, { now: () => clock.t, host: "box" });
 	const gate = make();
 	const statePath = opts.statePath ?? join(dir, "state.json");
@@ -297,5 +298,45 @@ describe("the shared unsaved marker", () => {
 		mkdirSync(join(ROOT, "no-such-shared-dir"), { recursive: true });
 		expect(h.auth(h.normalCode())).toMatchObject({ otp: "opened" });
 		expect(h.readState().scrub?.users.repo?.failures).toBe(1); // the scrub counter landed with the flush
+	});
+});
+
+describe("notBefore hardening", () => {
+	it("refuses a non-finite notBefore instead of failing open", () => {
+		const h = harness();
+		const err = refusal(() => h.once(h.scrubCode(), Number.NaN));
+		expect(err.message).toMatch(/predates its reservation/);
+		expect(err.audit.otp).toBe("single-use");
+		// Nothing was spent or written.
+		expect(existsSync(h.statePath)).toBe(false);
+	});
+});
+
+describe("a gate whose OTP config disappears", () => {
+	it("refuses fail closed with a real refusal, never a thrown undefined", () => {
+		const h = harness();
+		// A shared hard lock on disk, then the gate's OTP config vanishes: hardLockRefusal
+		// can no longer name a refusal, and the gate must still refuse with one.
+		writeFileSync(
+			h.statePath,
+			JSON.stringify({ ...emptyState(), users: { repo: { ...emptyUser(), hardLock: { since: "2026-12-01T12:00:00.000Z", lockouts: 3 } } } })
+		);
+		(h.gate as unknown as { config: { otp?: unknown } }).config.otp = undefined;
+		const err = refusal(() => h.once(h.scrubCode()));
+		expect(err.message).toMatch(/could not say why/);
+		expect(err.audit.otp).toBe("hard-locked");
+	});
+});
+
+describe("spendRecentCodes (the CLI's spend)", () => {
+	it("spends both seeds' markers, and creates the scrub half when the file had none", () => {
+		const now = T0 + 30_000;
+		const spent = spendRecentCodes(emptyState(), now);
+		expect(spent.lastAcceptedStep).toBe(stepAt(now) + 1);
+		expect(spent.scrub?.lastAcceptedStep).toBe(stepAt(now) + 1);
+		// An existing scrub marker rises to the same spend, never down.
+		const ahead = spendRecentCodes({ ...emptyState(), lastAcceptedStep: stepAt(now) + 5, scrub: { lastAcceptedStep: 2, users: {} } }, now);
+		expect(ahead.lastAcceptedStep).toBe(stepAt(now) + 5);
+		expect(ahead.scrub?.lastAcceptedStep).toBe(stepAt(now) + 1);
 	});
 });
