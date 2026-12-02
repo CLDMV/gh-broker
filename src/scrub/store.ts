@@ -274,13 +274,18 @@ export class ScrubStore {
 	 */
 	appendArchive(chainName: string, issue: ArchivedIssue): void {
 		const path = this.archivePath(chainName);
+		// The archive is the only copy of deleted issues: a file that exists but cannot be
+		// read is a failure (like readArchive), never silently replaced. Only a missing
+		// file starts a fresh archive.
 		let archive: ChainArchive = { version: 1, chain: chainName, issues: [] };
 		try {
 			const raw = readFileSync(path, "utf8");
 			const parsed = JSON.parse(raw) as ChainArchive;
-			if (parsed && Array.isArray(parsed.issues)) archive = parsed;
-		} catch {
-			/* no archive yet, or unreadable: start fresh (the same file the next write replaces) */
+			if (!parsed || !Array.isArray(parsed.issues)) throw new Error("not an archive file");
+			archive = parsed;
+		} catch (err) {
+			if ((err as { code?: string }).code !== "ENOENT")
+				throw new Error(`the chain's archive at ${path} is unreadable: ${(err as Error).message}`, { cause: err });
 		}
 		archive.issues = [...archive.issues.filter((i) => i.originalNumber !== issue.originalNumber), issue];
 		const tmp = `${path}.tmp-${process.pid}-${randomBytes(6).toString("hex")}`;

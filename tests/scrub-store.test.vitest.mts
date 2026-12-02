@@ -101,6 +101,8 @@ const deepState = (): ScrubState => ({
 					phase: "snapshotted",
 					nextNumber: 1,
 					offset: 0,
+					halt: null,
+					nonce: "nonce-1",
 					sessions: [
 						{
 							openedAt: "2026-12-01T12:00:00.000Z",
@@ -476,6 +478,58 @@ describe("root reset and import", () => {
 	});
 });
 
+describe("the archive's integrity", () => {
+	it("appendArchive fails on a corrupt archive instead of silently replacing it", () => {
+		const { dir, statePath } = caseDir();
+		ensureStoreDirs(statePath);
+		const store = new ScrubStore(statePath);
+		mkdirSync(join(dir, "archive"), { recursive: true });
+		writeFileSync(join(dir, "archive", `${encodeURIComponent("example-org/repo")}.json`), "{ not json");
+		expect(() =>
+			store.appendArchive("example-org/repo", {
+				originalNumber: 4,
+				nodeId: "I_a",
+				title: "t",
+				body: null,
+				state: "open",
+				createdAt: null,
+				closedAt: null,
+				labels: [],
+				comments: [],
+				archivedAt: "2026-12-01T12:00:00Z"
+			})
+		).toThrow(/is unreadable/);
+		// The corrupt file is untouched: the archive is the only copy of deleted issues.
+		expect(readFileSync(join(dir, "archive", `${encodeURIComponent("example-org/repo")}.json`), "utf8")).toBe("{ not json");
+	});
+});
+
+describe("the chain parse", () => {
+	it("a chain without a nonce, with a bogus halt, or with a malformed movedOut entry fails closed", () => {
+		const base = deepState();
+		const chain = base.scrubs["scrub-1"]!.chains[0]!;
+		// A missing nonce would leave the markers forgeable: the store rejects the file.
+		const noNonce = { ...chain, nonce: "" };
+		expect(parseScrubState({ ...base, scrubs: { "scrub-1": { ...base.scrubs["scrub-1"]!, chains: [noNonce] } } })).toBeUndefined();
+		// A halt record off the design's shape rejects the file too.
+		const badHalt = { ...chain, halt: { at: "x", kind: "alien" } };
+		expect(parseScrubState({ ...base, scrubs: { "scrub-1": { ...base.scrubs["scrub-1"]!, chains: [badHalt] } } })).toBeUndefined();
+		// A movedOut entry with a string original number rejects the file.
+		const badMoved = { ...chain, movedOut: { "node-1": { originalNumber: "1", resolution: "in-holding" } } };
+		expect(parseScrubState({ ...base, scrubs: { "scrub-1": { ...base.scrubs["scrub-1"]!, chains: [badMoved] } } })).toBeUndefined();
+		// A valid halt parses through with its fields intact.
+		const halt = { ...chain, halt: { at: "2026-12-01T12:00:00.000Z", reason: "r", kind: "foreign" as const, expected: 1, nodeId: "I_f" } };
+		const parsed = parseScrubState({ ...base, scrubs: { "scrub-1": { ...base.scrubs["scrub-1"]!, chains: [halt] } } });
+		expect(parsed?.scrubs["scrub-1"]?.chains[0]?.halt).toEqual({
+			at: "2026-12-01T12:00:00.000Z",
+			reason: "r",
+			kind: "foreign",
+			expected: 1,
+			nodeId: "I_f"
+		});
+	});
+});
+
 describe("root resume, resolve and show-archive", () => {
 	const T0 = Date.parse("2026-12-01T12:00:00.000Z");
 	const iso = (ms: number): string => new Date(ms).toISOString();
@@ -500,6 +554,8 @@ describe("root resume, resolve and show-archive", () => {
 							phase: "created",
 							nextNumber: 1,
 							offset: 0,
+							halt: null,
+							nonce: "nonce-1",
 							halt: null,
 							nonce: "nonce-1",
 							sessions: [],
@@ -537,7 +593,11 @@ describe("root resume, resolve and show-archive", () => {
 		expect(chain.nextNumber).toBe(2); // past the foreign issue
 		expect(chain.offset).toBe(1);
 		const manual = readFileSync(join(dirname(statePath), "manual.md"), "utf8");
-		expect(manual).toContain("landed as #gone (a foreign); offset 1, nextNumber 2");
+		expect(manual).toContain("number 1 is a foreign issue (node I_foreign) — accepted shift +1; offset 1, nextNumber 2");
+		// The foreign node is recorded durably, not just in the cleared halt.
+		expect(readScrubFile(statePath).state.scrubs!["scrub-1"]!.chains[0]!.foreign).toEqual([
+			{ nodeId: "I_foreign", number: 1, at: iso(T0) }
+		]);
 		expect(logs.join("\n")).toContain("resumed example-org/repo");
 	});
 
@@ -566,7 +626,12 @@ describe("root resume, resolve and show-archive", () => {
 		expect(chain.halt).toBeNull();
 		expect(chain.offset).toBe(1); // landed 5 − original 4
 		expect(chain.nextNumber).toBe(6); // landed + 1
-		expect(chain.movedOut["node-4"]).toEqual({ originalNumber: 4, resolution: "transferred-back", createdAt: "", landedNumber: 5 });
+		expect(chain.movedOut["node-4"]).toEqual({
+			originalNumber: 4,
+			resolution: "transferred-back",
+			createdAt: iso(T0), // the record's own creation time is preserved (not clobbered)
+			landedNumber: 5
+		});
 		expect(chain.movedOut["pending:node-4"]).toBeUndefined();
 	});
 

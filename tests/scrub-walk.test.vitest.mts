@@ -190,7 +190,7 @@ function harness(seedState: ScrubState | undefined = scrubFixture([chainFixture(
 			labels: ["bug"],
 			comments: [{ id: 1, author: "alice", body: "a comment", createdAt: "2026-11-01T11:00:00Z" }]
 		})),
-		issueMeta: vi.fn(async () => ({ id: 900, comments: 0, userContentEdits: 0, createdAt: iso(T0 + 60_000) })),
+		issueMeta: vi.fn(async () => ({ id: "I_kwDOA", comments: 0, userContentEdits: 0, createdAt: iso(T0 + 60_000) })),
 		issueComments: vi.fn(async () => []),
 		addComment: vi.fn(async () => ({ id: 555 })),
 		commitExists: vi.fn(async () => true),
@@ -232,6 +232,22 @@ function harness(seedState: ScrubState | undefined = scrubFixture([chainFixture(
 }
 
 const actionArgs = (over: Record<string, unknown> = {}): Record<string, unknown> => ({ scrubToken: "tok-1", ...over });
+
+/** Root's `resume <chain> --accept-shift` through the real store writer. */
+const resumeShift = (h: ReturnType<typeof harness>, chainName: string): void => {
+	const code = scrubCommand("resume", [chainName, "--accept-shift"], { otp: { statePath: join(h.dir, "otp.json") } } as never, {
+		log: () => {},
+		error: (line: string) => {
+			throw new Error(line);
+		},
+		now: () => h.clock.t,
+		readStore: (path: string) => readScrubFile(path),
+		writeStore: (path: string, state: ScrubState, expected: string) => writeScrubFile(path, state, OWNER, { expected }),
+		rename: (from: string, to: string) => renameSync(from, to),
+		readArchive: (path: string) => readFileSync(path, "utf8")
+	});
+	if (code !== 0) throw new Error("the resume failed");
+};
 
 beforeEach(() => {
 	vi.spyOn(console, "log").mockImplementation(() => {});
@@ -795,6 +811,220 @@ describe("a foreign halt and the accepted shift", () => {
 		expect(chain.phase).toBe("walked"); // nextNumber 4 > max(2, 2) + offset 1
 		expect(chain.nextNumber).toBe(4);
 		expect(chain.movedOut["node-2"]).toMatchObject({ resolution: "transferred-back", landedNumber: 3 });
+	});
+});
+
+describe("halt and resume", () => {
+	it("two sequential foreign halts accumulate the offset (offset += 1, never a reset)", async () => {
+		const state = scrubFixture([
+			chainFixture({
+				maxNumber: 3,
+				movedOut: {
+					"node-1": { originalNumber: 1, resolution: "in-holding" },
+					"node-2": { originalNumber: 2, resolution: "in-holding" }
+				}
+			})
+		]);
+		const h = harness(state);
+		// First halt: a foreign issue at #1.
+		(h.github.issueAt as ReturnType<typeof vi.fn>).mockResolvedValueOnce({
+			gone: false,
+			nodeId: "I_foreign1",
+			id: 901,
+			number: 1,
+			body: "not ours",
+			createdAt: iso(T0 - 500_000)
+		});
+		await expect(h.call(actionArgs({ action: "issue_transfer_back", originalNumber: 1 }))).rejects.toThrow(/not ours/);
+		resumeShift(h, "example-org/repo");
+		let chain = h.readState().scrubs!["scrub-1"]!.chains[0]!;
+		expect(chain.offset).toBe(1);
+		// Second halt: a foreign issue at #2 (nextNumber 2 after the first resume).
+		(h.github.issueAt as ReturnType<typeof vi.fn>).mockResolvedValueOnce({
+			gone: false,
+			nodeId: "I_foreign2",
+			id: 902,
+			number: 2,
+			body: "also not ours",
+			createdAt: iso(T0 - 500_000)
+		});
+		await expect(h.call(actionArgs({ action: "issue_transfer_back", originalNumber: 1 }))).rejects.toThrow(/not ours/);
+		resumeShift(h, "example-org/repo");
+		chain = h.readState().scrubs!["scrub-1"]!.chains[0]!;
+		expect(chain.offset).toBe(2); // accumulated, not reset to 1
+		expect(chain.nextNumber).toBe(3);
+		expect(chain.foreign).toHaveLength(2); // both foreign nodes recorded durably
+	});
+
+	it("a placeholder's shift resume puts the node in placeholders, not movedOut — and it can be deleted", async () => {
+		const state = scrubFixture([
+			chainFixture({
+				maxNumber: 2,
+				movedOut: { "node-2": { originalNumber: 2, resolution: "in-holding" } }
+			})
+		]);
+		const h = harness(state);
+		// The placeholder for #1 lands on #2 (the transfer of #2 grabbed it first): shift halt.
+		(h.github.createIssue as ReturnType<typeof vi.fn>).mockResolvedValue({ nodeId: "ph-1", number: 2 });
+		await expect(h.call(actionArgs({ action: "placeholder_create", title: "was a PR" }))).rejects.toThrow(
+			/landed on #2, not the expected #1/
+		);
+		expect(h.readState().scrubs!["scrub-1"]!.chains[0]!.halt).toMatchObject({ kind: "shift", intent: "placeholder" });
+		resumeShift(h, "example-org/repo");
+		const chain = h.readState().scrubs!["scrub-1"]!.chains[0]!;
+		expect(chain.placeholders).toEqual(["ph-1"]); // recorded as a placeholder
+		expect(Object.values(chain.movedOut).some((m) => m.resolution === "in-holding" && m.originalNumber === 1)).toBe(false);
+		expect(chain.nextNumber).toBe(3);
+		expect(chain.offset).toBe(1); // landed 2 − original 1
+		// The placeholder can be deleted, and the chain reaches walked.
+		(h.github.transferNode as ReturnType<typeof vi.fn>).mockResolvedValue({ number: 3, fullName: "example-org/repo" });
+		await h.call(actionArgs({ action: "issue_transfer_back", originalNumber: 2 })); // 2 + offset 1 = 3: lands 3
+		await h.call(actionArgs({ action: "placeholder_delete", node: "ph-1" }));
+		expect(h.readState().scrubs!["scrub-1"]!.chains[0]!.phase).toBe("walked");
+	});
+
+	it("an adoption can complete the walk (the walked transition runs on the adoption write)", async () => {
+		const state = scrubFixture([
+			chainFixture({
+				maxNumber: 2,
+				nextNumber: 2,
+				movedOut: {
+					"node-1": { originalNumber: 1, resolution: "transferred-back", landedNumber: 1 },
+					"node-2": { originalNumber: 2, resolution: "in-holding" }
+				}
+			})
+		]);
+		const h = harness(state);
+		// The transfer of #2 already landed at #2: the pre-check adopts it — and that write
+		// must reach walked (every number consumed, every node resolved, no placeholder).
+		(h.github.issueAt as ReturnType<typeof vi.fn>).mockResolvedValue({
+			gone: false,
+			nodeId: "node-2",
+			id: 933,
+			number: 2,
+			body: null,
+			createdAt: iso(T0 + 60_000)
+		});
+		const out = (await h.call(actionArgs({ action: "issue_transfer_back", originalNumber: 2 }))) as { adopted: boolean; phase: string };
+		expect(out).toMatchObject({ adopted: true, phase: "walked" });
+		expect(h.readState().scrubs!["scrub-1"]!.chains[0]!.phase).toBe("walked");
+	});
+
+	it("transfer_back refuses a rebuilt-pending entry (N1: a number is one or the other)", async () => {
+		const h = harness(
+			scrubFixture([chainFixture({ movedOut: { "node-1": { originalNumber: 1, resolution: "rebuilt-pending", landedNumber: 1 } } })])
+		);
+		await expect(h.call(actionArgs({ action: "issue_transfer_back", originalNumber: 1 }))).rejects.toThrow(
+			/no in-holding issue of this chain has original number 1/
+		);
+	});
+
+	it("comment_rebuild's retry adopts its own earlier comment instead of posting a duplicate", async () => {
+		const state = scrubFixture([
+			chainFixture({
+				phase: "walked",
+				movedOut: { "node-1": { originalNumber: 1, resolution: "rebuilt-pending", landedNumber: 1 } },
+				rebuilt: { "1": "new-1" }
+			})
+		]);
+		const h = harness(state);
+		(h.github.issueComments as ReturnType<typeof vi.fn>).mockResolvedValue([]);
+		const first = (await h.call(actionArgs({ action: "comment_rebuild", issue_number: 1, body: "the comment" }))) as {
+			seq: number;
+			commentId: number;
+		};
+		expect(first).toMatchObject({ seq: 1, commentId: 555 });
+		// The POST's outcome was uncertain: the comment landed. The retry sees it and adopts.
+		(h.github.issueComments as ReturnType<typeof vi.fn>).mockResolvedValue([
+			{ id: 555, body: "the comment\n\n<!-- repo-scrub comment example-org/repo 1 1 nonce-1 -->" }
+		]);
+		(h.github.addComment as ReturnType<typeof vi.fn>).mockClear();
+		const retry = (await h.call(actionArgs({ action: "comment_rebuild", issue_number: 1, body: "the comment" }))) as {
+			adopted: boolean;
+			commentId: number;
+		};
+		expect(retry).toMatchObject({ adopted: true, commentId: 555 });
+		expect(h.github.addComment).not.toHaveBeenCalled(); // no duplicate
+	});
+
+	it("comment_rebuild posts a second comment with the next seq when the body differs", async () => {
+		const state = scrubFixture([
+			chainFixture({
+				phase: "walked",
+				movedOut: { "node-1": { originalNumber: 1, resolution: "rebuilt-pending", landedNumber: 1 } },
+				rebuilt: { "1": "new-1" }
+			})
+		]);
+		const h = harness(state);
+		(h.github.issueComments as ReturnType<typeof vi.fn>).mockResolvedValue([
+			{ id: 555, body: "the comment\n\n<!-- repo-scrub comment example-org/repo 1 1 nonce-1 -->" }
+		]);
+		const out = (await h.call(actionArgs({ action: "comment_rebuild", issue_number: 1, body: "a different comment" }))) as { seq: number };
+		expect(out.seq).toBe(2); // one marker already there, a different body: the next is seq 2
+	});
+
+	it("issue_edit's happy path on a comment: the swap resolves and the comment is written", async () => {
+		const state = scrubFixture([
+			chainFixture({
+				phase: "walked",
+				movedOut: { "node-1": { originalNumber: 1, resolution: "transferred-back", landedNumber: 1 } }
+			})
+		]);
+		const h = harness(state);
+		(h.github.commentIssue as ReturnType<typeof vi.fn>).mockResolvedValue(1); // the comment belongs to #1's landing
+		(h.github.commentBody as ReturnType<typeof vi.fn>).mockResolvedValue("see commit abcdef0123456789 for the fix");
+		const out = (await h.call(
+			actionArgs({ action: "issue_edit", issue: 1, comment: 555, body: "see commit abcdef0123456780 for the fix" })
+		)) as {
+			comment: number;
+		};
+		expect(out.comment).toBe(555);
+		expect(h.github.setCommentBody).toHaveBeenCalledWith("example-org/repo", 555, "see commit abcdef0123456780 for the fix");
+	});
+
+	it("holding_delete's non-refundable delete failure re-reads: gone marks rebuilt, alive refunds", async () => {
+		const h = harness(scrubFixture([chainFixture({ movedOut: { "node-3": { originalNumber: 3, resolution: "rebuilt-pending" } } })]));
+		(h.github.issueNodeById as ReturnType<typeof vi.fn>)
+			.mockResolvedValueOnce({ nodeId: "node-3", number: 3, repoDatabaseId: 2 }) // the pre-delete read
+			.mockResolvedValueOnce(undefined); // the post-error re-read: the delete landed
+		(h.github.deleteIssue as ReturnType<typeof vi.fn>).mockRejectedValueOnce(Object.assign(new Error("timeout"), { status: 500 }));
+		const out = (await h.call(actionArgs({ action: "holding_delete", node: "node-3" }))) as { deleted: string };
+		expect(out.deleted).toBe("node-3"); // the archive stands, the delete landed: rebuilt
+		expect(h.readState().scrubs!["scrub-1"]!.chains[0]!.movedOut["node-3"]).toMatchObject({ resolution: "rebuilt" });
+
+		const h2 = harness(scrubFixture([chainFixture({ movedOut: { "node-3": { originalNumber: 3, resolution: "rebuilt-pending" } } })]));
+		(h2.github.issueNodeById as ReturnType<typeof vi.fn>)
+			.mockResolvedValueOnce({ nodeId: "node-3", number: 3, repoDatabaseId: 2 })
+			.mockResolvedValueOnce({ nodeId: "node-3", number: 3, repoDatabaseId: 2 }); // still there
+		(h2.github.deleteIssue as ReturnType<typeof vi.fn>).mockRejectedValueOnce(Object.assign(new Error("timeout"), { status: 500 }));
+		await expect(h2.call(actionArgs({ action: "holding_delete", node: "node-3" }))).rejects.toThrow(
+			/and the original is still on holding — the op is refunded/
+		);
+		expect(h2.readState().scrubs!["scrub-1"]!.chains[0]!.sessions[0]!.remaining.holdingDeletes).toBe(5); // refunded
+	});
+
+	it("an archive-read failure after the spend refunds (nothing upstream was written)", async () => {
+		const h = harness(scrubFixture([chainFixture({ movedOut: { "node-3": { originalNumber: 3, resolution: "rebuilt-pending" } } })]));
+		(h.github.issueNodeById as ReturnType<typeof vi.fn>).mockResolvedValue({ nodeId: "node-3", number: 3, repoDatabaseId: 2 });
+		(h.github.issueArchive as ReturnType<typeof vi.fn>).mockRejectedValueOnce(new Error("boom"));
+		await expect(h.call(actionArgs({ action: "holding_delete", node: "node-3" }))).rejects.toThrow(
+			/could not be read for the archive.*refunded/
+		);
+		expect(h.readState().scrubs!["scrub-1"]!.chains[0]!.sessions[0]!.remaining.holdingDeletes).toBe(5); // refunded
+		expect(h.github.deleteIssue).not.toHaveBeenCalled();
+	});
+
+	it("relink's read failures cost nothing (the reads run before the spend)", async () => {
+		const h = harness(
+			scrubFixture([
+				chainFixture({ phase: "walked", movedOut: { "node-1": { originalNumber: 1, resolution: "transferred-back", landedNumber: 1 } } })
+			])
+		);
+		(h.github.labels as ReturnType<typeof vi.fn>).mockRejectedValueOnce(new Error("boom"));
+		await expect(h.call(actionArgs({ action: "relink", original: 1, field: "labels", value: ["bug"] }))).rejects.toThrow(
+			/the repo's labels could not be read/
+		);
+		expect(h.readState().scrubs!["scrub-1"]!.chains[0]!.sessions[0]!.remaining.relinks).toBe(5); // not charged
 	});
 });
 
