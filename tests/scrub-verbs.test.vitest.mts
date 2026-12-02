@@ -448,16 +448,33 @@ describe("the walk's reads", () => {
 		});
 	});
 
-	it("commitExists: 200 is true, a 404 or a 422 ref is false, other failures throw", async () => {
-		const ok = octokit({ "GET /repos/{owner}/{repo}/commits/{ref}": { sha: "abcdef0123456789" } });
+	it("commitResolves: the sha must start with the token, and no branch or tag may be named it", async () => {
+		const ok = octokit({
+			"GET /repos/{owner}/{repo}/commits/{ref}": { sha: "abcdef0123456789abcdef0123456789abcdef01" },
+			"GET /repos/{owner}/{repo}/git/ref/{ref}": Object.assign(new Error("Not Found"), { status: 404 })
+		});
 		const gh = scrubGithub(() => ok, "example-org/holding");
-		await expect(gh.commitExists("example-org/repo", "abcdef0123456789")).resolves.toBe(true);
+		await expect(gh.commitResolves("example-org/repo", "abcdef0123456789")).resolves.toBe(true);
+		// A branch named like the token is not a commit.
+		const branch = octokit({
+			"GET /repos/{owner}/{repo}/commits/{ref}": { sha: "abcdef0123456789abcdef0123456789abcdef01" },
+			"GET /repos/{owner}/{repo}/git/ref/{ref}": { ref: "refs/heads/abcdef0123456789" }
+		});
+		await expect(scrubGithub(() => branch, "example-org/holding").commitResolves("example-org/repo", "abcdef0123456789")).resolves.toBe(
+			false
+		);
+		// The resolved sha must START WITH the token.
+		const short = octokit({
+			"GET /repos/{owner}/{repo}/commits/{ref}": { sha: "ffff0123456789abcdef0123456789abcdef01" },
+			"GET /repos/{owner}/{repo}/git/ref/{ref}": Object.assign(new Error("Not Found"), { status: 404 })
+		});
+		await expect(scrubGithub(() => short, "example-org/holding").commitResolves("example-org/repo", "abcdef0123456789")).resolves.toBe(
+			false
+		);
 		const missing = octokit({ "GET /repos/{owner}/{repo}/commits/{ref}": Object.assign(new Error("Not Found"), { status: 404 }) });
-		await expect(scrubGithub(() => missing, "example-org/holding").commitExists("example-org/repo", "abc")).resolves.toBe(false);
-		const notSha = octokit({ "GET /repos/{owner}/{repo}/commits/{ref}": Object.assign(new Error("bad ref"), { status: 422 }) });
-		await expect(scrubGithub(() => notSha, "example-org/holding").commitExists("example-org/repo", "zz")).resolves.toBe(false);
+		await expect(scrubGithub(() => missing, "example-org/holding").commitResolves("example-org/repo", "abc")).resolves.toBe(false);
 		const broken = octokit({ "GET /repos/{owner}/{repo}/commits/{ref}": Object.assign(new Error("boom"), { status: 500 }) });
-		await expect(scrubGithub(() => broken, "example-org/holding").commitExists("example-org/repo", "abc")).rejects.toMatchObject({
+		await expect(scrubGithub(() => broken, "example-org/holding").commitResolves("example-org/repo", "abc")).rejects.toMatchObject({
 			status: 500
 		});
 	});
@@ -470,15 +487,60 @@ describe("the walk's reads", () => {
 		await expect(scrubGithub(() => empty, "example-org/holding").defaultBranch("example-org/repo")).resolves.toBeNull();
 	});
 
-	it("commentIssue resolves the comment's issue by node (the GraphQL IssueComment)", async () => {
-		const ok = octokit({ "POST /graphql": { data: { node: { issue: { number: 7 } } } } });
+	it("commentIssue reads the REST comment and parses issue_url (a REST id is not a node id)", async () => {
+		const ok = octokit({
+			// The docs' comment shape (https://docs.github.com/en/rest/issues/comments#get-an-issue-comment).
+			"GET /repos/{owner}/{repo}/issues/comments/{comment_id}": {
+				id: 555,
+				body: "x",
+				issue_url: "https://api.example.com/repos/example-org/repo/issues/7"
+			}
+		});
 		const gh = scrubGithub(() => ok, "example-org/holding");
 		await expect(gh.commentIssue("example-org/repo", 555)).resolves.toBe(7);
-		const errors = octokit({ "POST /graphql": { data: { errors: [{ message: "Could not resolve to a node" }] } } });
-		await expect(scrubGithub(() => errors, "example-org/holding").commentIssue("example-org/repo", 555)).rejects.toThrow(
-			/could not be read/
+		const broken = octokit({ "GET /repos/{owner}/{repo}/issues/comments/{comment_id}": { id: 555, body: "x" } });
+		await expect(scrubGithub(() => broken, "example-org/holding").commentIssue("example-org/repo", 555)).rejects.toThrow(
+			/issue_url is missing/
 		);
 	});
+});
+
+it("dependabotEnabled reads both toggles (204 enabled, 404 not)", async () => {
+	const ok = octokit({
+		"GET /repos/{owner}/{repo}/automated-security-fixes": {},
+		"GET /repos/{owner}/{repo}/vulnerability-alerts": {}
+	});
+	const gh = scrubGithub(() => ok, "example-org/holding");
+	await expect(gh.dependabotEnabled("example-org/repo")).resolves.toEqual({ securityUpdates: true, alerts: true });
+	const off = octokit({
+		"GET /repos/{owner}/{repo}/automated-security-fixes": Object.assign(new Error("Not Found"), { status: 404 }),
+		"GET /repos/{owner}/{repo}/vulnerability-alerts": Object.assign(new Error("Not Found"), { status: 404 })
+	});
+	await expect(scrubGithub(() => off, "example-org/holding").dependabotEnabled("example-org/repo")).resolves.toEqual({
+		securityUpdates: false,
+		alerts: false
+	});
+});
+
+it("a write call is bounded by the configured timeout (the abort signal rides on the request)", async () => {
+	let seen: unknown;
+	const fake = (): any => ({
+		request: vi.fn(async (route: string, params: Record<string, unknown>) => {
+			seen = params.signal;
+			throw Object.assign(new Error("timed out"), { status: 500 });
+		})
+	});
+	const gh = scrubGithub(fake, "example-org/holding", { timeoutMs: 5_000 });
+	await expect(gh.createHoldingLabel({ name: "x" })).rejects.toThrow(/timed out/);
+	expect(seen).toBeInstanceOf(AbortSignal); // the timeout applies to the write
+});
+
+it("pinIssue and unpinIssue check GraphQL errors", async () => {
+	// The GraphQL envelope rides at response.data: { data, errors }.
+	const errors = octokit({ "POST /graphql": { errors: [{ type: "NOT_FOUND" }] } });
+	const gh = scrubGithub(() => errors, "example-org/holding");
+	await expect(gh.pinIssue("I_kwDOA")).rejects.toThrow(/pin issue/);
+	await expect(gh.unpinIssue("I_kwDOA")).rejects.toThrow(/unpin issue/);
 });
 
 describe("the walk's writes", () => {

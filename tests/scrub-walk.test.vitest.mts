@@ -193,7 +193,7 @@ function harness(seedState: ScrubState | undefined = scrubFixture([chainFixture(
 		issueMeta: vi.fn(async () => ({ id: "I_kwDOA", comments: 0, userContentEdits: 0, createdAt: iso(T0 + 60_000) })),
 		issueComments: vi.fn(async () => []),
 		addComment: vi.fn(async () => ({ id: 555 })),
-		commitExists: vi.fn(async () => true),
+		commitResolves: vi.fn(async () => true),
 		defaultBranch: vi.fn(async () => "main"),
 		commentIssue: vi.fn(async () => 1),
 		issueBody: vi.fn(async () => "the body"),
@@ -431,9 +431,11 @@ describe("issue_rebuild", () => {
 describe("placeholder_create and placeholder_delete", () => {
 	it("a gap gets a placeholder carrying the marker, and the walk advances past it", async () => {
 		const h = harness(scrubFixture([chainFixture({ maxNumber: 3 })])); // no moved-out issue at #1: a gap
-		const out = (await h.call(actionArgs({ action: "placeholder_create", title: "was a PR" }))) as { placeholder: number; landed: number };
+		const out = (await h.call(actionArgs({ action: "placeholder_create" }))) as { placeholder: number; landed: number };
 		expect(out).toMatchObject({ placeholder: 1, landed: 1 });
-		const [, , body] = (h.github.createIssue as ReturnType<typeof vi.fn>).mock.calls[0]!;
+		// The broker sets the title (design §4c); the marker rides in the body.
+		const [, createdTitle, body] = (h.github.createIssue as ReturnType<typeof vi.fn>).mock.calls[0]!;
+		expect(createdTitle).toBe("placeholder for #1 (repo-scrub)");
 		expect(String(body)).toContain("<!-- repo-scrub placeholder example-org/repo 1 nonce-1 -->");
 		const chain = h.readState().scrubs!["scrub-1"]!.chains[0]!;
 		expect(chain.placeholders).toHaveLength(1);
@@ -445,11 +447,9 @@ describe("placeholder_create and placeholder_delete", () => {
 		const st = h.readState().scrubs!["scrub-1"]!.chains[0]!;
 		if (Object.values(st.movedOut)[0]!.originalNumber !== 1 || st.nextNumber !== 1)
 			throw new Error(`PROBE: ${JSON.stringify({ movedOut: st.movedOut, nextNumber: st.nextNumber })}`);
-		await expect(h.call(actionArgs({ action: "placeholder_create", title: "t" }))).rejects.toThrow(/already has a moved-out node/);
+		await expect(h.call(actionArgs({ action: "placeholder_create" }))).rejects.toThrow(/already has a moved-out node/);
 		const h2 = harness(scrubFixture([chainFixture({ maxNumber: 1, nextNumber: 2 })]));
-		await expect(h2.call(actionArgs({ action: "placeholder_create", title: "t" }))).rejects.toThrow(
-			/past the highest number the chain must preserve/
-		);
+		await expect(h2.call(actionArgs({ action: "placeholder_create" }))).rejects.toThrow(/past the highest number the chain must preserve/);
 	});
 
 	it("placeholder_delete deletes by node id, clears the record, and reaches walked when the last is gone", async () => {
@@ -563,7 +563,7 @@ describe("holding_delete", () => {
 });
 
 describe("comment_rebuild", () => {
-	it("posts the comment with the hidden marker (chain, original, seq, nonce) on the mapped number", async () => {
+	it("posts the comment with the hidden marker (chain, original, comment id, nonce) on the mapped number", async () => {
 		const h = harness(
 			scrubFixture([
 				chainFixture({
@@ -573,38 +573,37 @@ describe("comment_rebuild", () => {
 			])
 		);
 		(h.github.issueComments as ReturnType<typeof vi.fn>).mockResolvedValue([]);
-		const out = (await h.call(actionArgs({ action: "comment_rebuild", issue_number: 1, body: "the comment" }))) as {
-			seq: number;
+		const out = (await h.call(actionArgs({ action: "comment_rebuild", issue_number: 1, comment: 77, body: "the comment" }))) as {
+			sourceComment: number;
 			commentId: number;
 		};
-		expect(out).toMatchObject({ seq: 1, commentId: 555 });
+		expect(out).toMatchObject({ sourceComment: 77, commentId: 555 });
 		const [, , body] = (h.github.addComment as ReturnType<typeof vi.fn>).mock.calls[0]!;
-		expect(String(body)).toContain("<!-- repo-scrub comment example-org/repo 1 1 nonce-1 -->");
+		expect(String(body)).toContain("<!-- repo-scrub comment example-org/repo 1 77 nonce-1 -->");
 	});
 
-	it("the seq counts the chain's own markers, so a retry adopts instead of duplicating", async () => {
+	it("comment_rebuild refuses without the original comment's id", async () => {
 		const h = harness(
 			scrubFixture([
 				chainFixture({
+					phase: "walked",
 					movedOut: { "node-1": { originalNumber: 1, resolution: "rebuilt-pending", landedNumber: 1 } },
 					rebuilt: { "1": "new-1" }
 				})
 			])
 		);
-		(h.github.issueComments as ReturnType<typeof vi.fn>).mockResolvedValue([
-			{ id: 1, body: `x\n\n<!-- repo-scrub comment example-org/repo 1 1 nonce-1 -->` }
-		]);
-		const out = (await h.call(actionArgs({ action: "comment_rebuild", issue_number: 1, body: "the comment" }))) as { seq: number };
-		expect(out.seq).toBe(2); // one marker already there: the next is seq 2
+		await expect(h.call(actionArgs({ action: "comment_rebuild", issue_number: 1, body: "b" }))).rejects.toThrow(
+			/the original "comment" id/
+		);
 	});
 
 	it("refuses an issue this chain did not rebuild, or one whose landed number is unrecorded", async () => {
 		const h = harness(scrubFixture([chainFixture()]));
-		await expect(h.call(actionArgs({ action: "comment_rebuild", issue_number: 1, body: "b" }))).rejects.toThrow(
+		await expect(h.call(actionArgs({ action: "comment_rebuild", issue_number: 1, comment: 42, body: "b" }))).rejects.toThrow(
 			/is not one this chain rebuilt/
 		);
 		const h2 = harness(scrubFixture([chainFixture({ rebuilt: { "1": "new-1" } })])); // no movedOut record
-		await expect(h2.call(actionArgs({ action: "comment_rebuild", issue_number: 1, body: "b" }))).rejects.toThrow(
+		await expect(h2.call(actionArgs({ action: "comment_rebuild", issue_number: 1, comment: 42, body: "b" }))).rejects.toThrow(
 			/landed number is not recorded/
 		);
 	});
@@ -627,17 +626,25 @@ describe("relink", () => {
 
 	it("maps original numbers through the accepted offset", async () => {
 		const h = harness(shifted());
-		(h.github.issueAt as ReturnType<typeof vi.fn>).mockResolvedValue({
-			gone: false,
-			nodeId: "new-2",
-			id: 933,
-			number: 3,
-			body: null,
-			createdAt: iso(T0)
+		h.store.appendArchive("example-org/repo", {
+			originalNumber: 2,
+			nodeId: "node-2",
+			title: "t",
+			body: "b",
+			state: "closed",
+			createdAt: null,
+			closedAt: null,
+			labels: [],
+			comments: [],
+			archivedAt: iso(T0)
 		});
-		const out = (await h.call(actionArgs({ action: "relink", original: 1, field: "state", value: "closed" }))) as { landed: number };
-		expect(out.landed).toBe(2); // original 1 + offset 1
-		expect(h.github.setIssueState).toHaveBeenCalledWith("example-org/repo", 2, "closed");
+		const out = (await h.call(actionArgs({ action: "relink", original: 2, field: "state" }))) as { landed: number };
+		expect(out.landed).toBe(3); // original 2 + offset 1
+		expect(h.github.setIssueState).toHaveBeenCalledWith("example-org/repo", 3, "closed"); // the archive's state
+		// A transferred-back issue is not rebuilt: state is refused for it.
+		await expect(h.call(actionArgs({ action: "relink", original: 1, field: "state" }))).rejects.toThrow(
+			/relink state applies only to rebuilt issues/
+		);
 	});
 
 	it("sub_issue maps both ends to their landings and adds the child by its numeric id", async () => {
@@ -718,7 +725,7 @@ describe("issue_edit", () => {
 		(h.github.issueBody as ReturnType<typeof vi.fn>).mockResolvedValue("see commit abcdef0123456789 for the fix");
 		await h.call(actionArgs({ action: "issue_edit", issue: 1, body: "see commit abcdef0123456780 for the fix" }));
 		expect(h.github.setIssueBody).toHaveBeenCalledWith("example-org/repo", 1, "see commit abcdef0123456780 for the fix");
-		expect(h.github.commitExists).toHaveBeenCalledWith("example-org/repo", "abcdef0123456780");
+		expect(h.github.commitResolves).toHaveBeenCalledWith("example-org/repo", "abcdef0123456780");
 	});
 
 	it("refuses a swap of a different length, a non-resolving token, and any other change", async () => {
@@ -727,14 +734,44 @@ describe("issue_edit", () => {
 		await expect(h.call(actionArgs({ action: "issue_edit", issue: 1, body: "see commit abcdef012 for the fix" }))).rejects.toThrow(
 			/changed length/
 		);
-		(h.github.commitExists as ReturnType<typeof vi.fn>).mockResolvedValue(false);
+		(h.github.commitResolves as ReturnType<typeof vi.fn>).mockResolvedValue(false);
 		await expect(h.call(actionArgs({ action: "issue_edit", issue: 1, body: "see commit abcdef0123456780 for the fix" }))).rejects.toThrow(
 			/is not a commit in the new repo/
 		);
-		(h.github.commitExists as ReturnType<typeof vi.fn>).mockResolvedValue(true);
+		(h.github.commitResolves as ReturnType<typeof vi.fn>).mockResolvedValue(true);
 		await expect(h.call(actionArgs({ action: "issue_edit", issue: 1, body: "see commit abcdef0123456789 now" }))).rejects.toThrow(
 			/changes more than hex tokens/
 		);
+	});
+
+	it("an IP octet, a dollar amount and a word are not tokens — those swaps are refused", async () => {
+		const h = harness(edited());
+		(h.github.issueBody as ReturnType<typeof vi.fn>).mockResolvedValue("the server 192.0.2.12 took $1000 to fix decade");
+		// 192.0.2.12 -> 192.0.2.99: the octets are not hex tokens (no letter a-f, wrong length).
+		await expect(
+			h.call(actionArgs({ action: "issue_edit", issue: 1, body: "the server 192.0.2.99 took $1000 to fix decade" }))
+		).rejects.toThrow(/changes more than hex tokens/);
+		// $1000 -> $9000: digits only, not hex (no letter a-f).
+		await expect(
+			h.call(actionArgs({ action: "issue_edit", issue: 1, body: "the server 192.0.2.12 took $9000 to fix decade" }))
+		).rejects.toThrow(/changes more than hex tokens/);
+		// decade -> facade: 'decade' has no digit, so it is not a token — the swap changes
+		// the skeleton and is refused.
+		await expect(
+			h.call(actionArgs({ action: "issue_edit", issue: 1, body: "the server 192.0.2.12 took $1000 to fix facade" }))
+		).rejects.toThrow(/changes more than hex tokens/);
+		expect(h.github.setIssueBody).not.toHaveBeenCalled();
+	});
+
+	it("a branch named like the token is not a commit — the swap is refused", async () => {
+		const h = harness(edited());
+		(h.github.issueBody as ReturnType<typeof vi.fn>).mockResolvedValue("see commit abcdef0123456789 for the fix");
+		// commitResolves: the commit read resolves, but a branch is NAMED the token.
+		(h.github.commitResolves as ReturnType<typeof vi.fn>).mockResolvedValue(false);
+		await expect(h.call(actionArgs({ action: "issue_edit", issue: 1, body: "see commit abcdef0123456780 for the fix" }))).rejects.toThrow(
+			/is not a commit in the new repo/
+		);
+		expect(h.github.setIssueBody).not.toHaveBeenCalled();
 	});
 
 	it("refuses until the default branch exists, and a comment that is not the issue's", async () => {
@@ -866,9 +903,7 @@ describe("halt and resume", () => {
 		const h = harness(state);
 		// The placeholder for #1 lands on #2 (the transfer of #2 grabbed it first): shift halt.
 		(h.github.createIssue as ReturnType<typeof vi.fn>).mockResolvedValue({ nodeId: "ph-1", number: 2 });
-		await expect(h.call(actionArgs({ action: "placeholder_create", title: "was a PR" }))).rejects.toThrow(
-			/landed on #2, not the expected #1/
-		);
+		await expect(h.call(actionArgs({ action: "placeholder_create" }))).rejects.toThrow(/landed on #2, not the expected #1/);
 		expect(h.readState().scrubs!["scrub-1"]!.chains[0]!.halt).toMatchObject({ kind: "shift", intent: "placeholder" });
 		resumeShift(h, "example-org/repo");
 		const chain = h.readState().scrubs!["scrub-1"]!.chains[0]!;
@@ -919,7 +954,7 @@ describe("halt and resume", () => {
 		);
 	});
 
-	it("comment_rebuild's retry adopts its own earlier comment instead of posting a duplicate", async () => {
+	it("comment_rebuild's retry dedups on the original comment's id instead of posting a duplicate", async () => {
 		const state = scrubFixture([
 			chainFixture({
 				phase: "walked",
@@ -929,17 +964,18 @@ describe("halt and resume", () => {
 		]);
 		const h = harness(state);
 		(h.github.issueComments as ReturnType<typeof vi.fn>).mockResolvedValue([]);
-		const first = (await h.call(actionArgs({ action: "comment_rebuild", issue_number: 1, body: "the comment" }))) as {
-			seq: number;
+		const first = (await h.call(actionArgs({ action: "comment_rebuild", issue_number: 1, comment: 42, body: "the comment" }))) as {
 			commentId: number;
 		};
-		expect(first).toMatchObject({ seq: 1, commentId: 555 });
+		expect(first).toMatchObject({ commentId: 555 });
+		const [, , firstBody] = (h.github.addComment as ReturnType<typeof vi.fn>).mock.calls[0]!;
+		expect(String(firstBody)).toContain("<!-- repo-scrub comment example-org/repo 1 42 nonce-1 -->");
 		// The POST's outcome was uncertain: the comment landed. The retry sees it and adopts.
 		(h.github.issueComments as ReturnType<typeof vi.fn>).mockResolvedValue([
-			{ id: 555, body: "the comment\n\n<!-- repo-scrub comment example-org/repo 1 1 nonce-1 -->" }
+			{ id: 555, body: "the comment\n\n<!-- repo-scrub comment example-org/repo 1 42 nonce-1 -->" }
 		]);
 		(h.github.addComment as ReturnType<typeof vi.fn>).mockClear();
-		const retry = (await h.call(actionArgs({ action: "comment_rebuild", issue_number: 1, body: "the comment" }))) as {
+		const retry = (await h.call(actionArgs({ action: "comment_rebuild", issue_number: 1, comment: 42, body: "the comment" }))) as {
 			adopted: boolean;
 			commentId: number;
 		};
@@ -947,7 +983,7 @@ describe("halt and resume", () => {
 		expect(h.github.addComment).not.toHaveBeenCalled(); // no duplicate
 	});
 
-	it("comment_rebuild posts a second comment with the next seq when the body differs", async () => {
+	it("two same-text comments are two originals and both post", async () => {
 		const state = scrubFixture([
 			chainFixture({
 				phase: "walked",
@@ -957,10 +993,37 @@ describe("halt and resume", () => {
 		]);
 		const h = harness(state);
 		(h.github.issueComments as ReturnType<typeof vi.fn>).mockResolvedValue([
-			{ id: 555, body: "the comment\n\n<!-- repo-scrub comment example-org/repo 1 1 nonce-1 -->" }
+			{ id: 555, body: "the same text\n\n<!-- repo-scrub comment example-org/repo 1 42 nonce-1 -->" }
 		]);
-		const out = (await h.call(actionArgs({ action: "comment_rebuild", issue_number: 1, body: "a different comment" }))) as { seq: number };
-		expect(out.seq).toBe(2); // one marker already there, a different body: the next is seq 2
+		(h.github.addComment as ReturnType<typeof vi.fn>).mockResolvedValueOnce({ id: 556 });
+		const out = (await h.call(actionArgs({ action: "comment_rebuild", issue_number: 1, comment: 43, body: "the same text" }))) as {
+			commentId: number;
+		};
+		expect(out.commentId).toBe(556); // a different original: posted, not deduped
+		expect(h.github.addComment).toHaveBeenCalledTimes(1);
+	});
+
+	it("relink lock and pin spend nothing when the snapshot has nothing to apply", async () => {
+		const h = harness(
+			scrubFixture([
+				chainFixture({
+					phase: "walked",
+					movedOut: { "node-1": { originalNumber: 1, resolution: "transferred-back", landedNumber: 1 } },
+					snapshot: {
+						takenAt: iso(T0),
+						kinds: {},
+						issueState: { "1": { locked: false, pinned: false, activeLockReason: null } },
+						orgSecretAccess: { actions: [], dependabot: [], variables: [] }
+					}
+				})
+			])
+		);
+		const out = (await h.call(actionArgs({ action: "relink", original: 1, field: "lock" }))) as { applied: boolean };
+		expect(out.applied).toBe(false);
+		expect(h.github.lockIssue).not.toHaveBeenCalled();
+		expect(h.readState().scrubs!["scrub-1"]!.chains[0]!.sessions[0]!.remaining.relinks).toBe(5); // nothing spent
+		await h.call(actionArgs({ action: "relink", original: 1, field: "pin" }));
+		expect(h.github.pinIssue).not.toHaveBeenCalled();
 	});
 
 	it("issue_edit's happy path on a comment: the swap resolves and the comment is written", async () => {
@@ -1026,6 +1089,63 @@ describe("halt and resume", () => {
 		);
 		expect(h.readState().scrubs!["scrub-1"]!.chains[0]!.sessions[0]!.remaining.relinks).toBe(5); // not charged
 	});
+
+	it("a refundable placeholder_delete failure refunds (nothing was written)", async () => {
+		const h = harness(scrubFixture([chainFixture({ phase: "created", placeholders: ["ph-1"], newId: 42 })]));
+		(h.github.issueNodeById as ReturnType<typeof vi.fn>).mockResolvedValue({ nodeId: "ph-1", number: 1, repoDatabaseId: 42 });
+		(h.github.issueMeta as ReturnType<typeof vi.fn>).mockResolvedValue({
+			id: "I_1",
+			comments: 0,
+			userContentEdits: 0,
+			createdAt: iso(T0 + 60_000)
+		});
+		(h.github.deleteIssue as ReturnType<typeof vi.fn>).mockRejectedValue(
+			Object.assign(new Error("rate limit"), { status: 403, headers: { "x-ratelimit-remaining": "0" } })
+		);
+		await expect(h.call(actionArgs({ action: "placeholder_delete", node: "ph-1" }))).rejects.toThrow(
+			/nothing was written, and the op is refunded/
+		);
+		expect(h.readState().scrubs!["scrub-1"]!.chains[0]!.sessions[0]!.remaining.placeholderDeletes).toBe(5); // refunded
+	});
+
+	it("a refundable issue_edit failure refunds (nothing was written)", async () => {
+		const h = harness(
+			scrubFixture([
+				chainFixture({
+					phase: "walked",
+					movedOut: { "node-1": { originalNumber: 1, resolution: "transferred-back", landedNumber: 1 } }
+				})
+			])
+		);
+		(h.github.issueBody as ReturnType<typeof vi.fn>).mockResolvedValue("see commit abcdef0123456789 for the fix");
+		(h.github.setIssueBody as ReturnType<typeof vi.fn>).mockRejectedValue(
+			Object.assign(new Error("rate limit"), { status: 403, headers: { "x-ratelimit-remaining": "0" } })
+		);
+		await expect(h.call(actionArgs({ action: "issue_edit", issue: 1, body: "see commit abcdef0123456780 for the fix" }))).rejects.toThrow(
+			/nothing was written, and the op is refunded/
+		);
+		expect(h.readState().scrubs!["scrub-1"]!.chains[0]!.sessions[0]!.remaining.edits).toBe(5); // refunded
+	});
+
+	it("a refundable comment_rebuild failure refunds (nothing was written)", async () => {
+		const h = harness(
+			scrubFixture([
+				chainFixture({
+					phase: "walked",
+					movedOut: { "node-1": { originalNumber: 1, resolution: "rebuilt-pending", landedNumber: 1 } },
+					rebuilt: { "1": "new-1" }
+				})
+			])
+		);
+		(h.github.issueComments as ReturnType<typeof vi.fn>).mockResolvedValue([]);
+		(h.github.addComment as ReturnType<typeof vi.fn>).mockRejectedValue(
+			Object.assign(new Error("rate limit"), { status: 403, headers: { "x-ratelimit-remaining": "0" } })
+		);
+		await expect(h.call(actionArgs({ action: "comment_rebuild", issue_number: 1, comment: 42, body: "b" }))).rejects.toThrow(
+			/nothing was written, and the op is refunded/
+		);
+		expect(h.readState().scrubs!["scrub-1"]!.chains[0]!.sessions[0]!.remaining.rebuildComments).toBe(5); // refunded
+	});
 });
 
 describe("the walked transition", () => {
@@ -1047,7 +1167,7 @@ describe("the walked transition", () => {
 			return { number: landings[nodeId]!, fullName: "example-org/repo" };
 		});
 		// #1 was a PR: a placeholder holds its number, and the walk moves past it.
-		await h.call(actionArgs({ action: "placeholder_create", title: "was a PR" }));
+		await h.call(actionArgs({ action: "placeholder_create" }));
 		let chain = h.readState().scrubs!["scrub-1"]!.chains[0]!;
 		expect(chain.nextNumber).toBe(2);
 		await h.call(actionArgs({ action: "issue_transfer_back", originalNumber: 2 })); // lands 2
@@ -1073,5 +1193,113 @@ describe("the walked transition", () => {
 			);
 		expect(chain.phase).toBe("walked");
 		expect(chain.nextNumber).toBe(4);
+	});
+});
+
+describe("the walk's claims and recovery", () => {
+	it("a transfer and a rebuild of the same number run in parallel: exactly one spends (the claim holds)", async () => {
+		const state = scrubFixture([
+			chainFixture({ movedOut: { "node-1": { originalNumber: 1, resolution: "in-holding", createdAt: iso(T0) } } })
+		]);
+		const h = harness(state);
+		(h.github.issueNodeById as ReturnType<typeof vi.fn>).mockResolvedValue({ nodeId: "node-1", number: 1, repoDatabaseId: 2 }); // on holding
+		const [a, b] = await Promise.allSettled([
+			h.call(actionArgs({ action: "issue_transfer_back", originalNumber: 1 })),
+			h.call(actionArgs({ action: "issue_rebuild", original_number: 1, title: "t", body: "b" }))
+		]);
+		const spent = [a, b].filter((r) => r.status === "fulfilled");
+		const refused = [a, b].filter((r) => r.status === "rejected");
+		expect(spent).toHaveLength(1); // exactly one consumed the number
+		expect(refused).toHaveLength(1);
+		expect((refused[0] as PromiseRejectedResult).reason).toMatchObject({
+			message: expect.stringMatching(/already claimed by a/)
+		});
+	});
+
+	it("a retried placeholder_delete whose node is gone records it as deleted instead of refusing", async () => {
+		const state = scrubFixture([chainFixture({ phase: "created", placeholders: ["ph-1"] })]);
+		const h = harness(state);
+		// The first delete timed out; the node read now resolves to nothing (a gone id).
+		(h.github.issueNodeById as ReturnType<typeof vi.fn>).mockResolvedValue(undefined);
+		const out = (await h.call(actionArgs({ action: "placeholder_delete", node: "ph-1" }))) as {
+			deleted: string;
+			recovered: boolean;
+			phase: string;
+		};
+		expect(out).toMatchObject({ deleted: "ph-1", recovered: true });
+		expect(h.github.deleteIssue).not.toHaveBeenCalled(); // nothing to delete
+		expect(h.readState().scrubs!["scrub-1"]!.chains[0]!.placeholders).toEqual([]);
+	});
+
+	it("a holding_delete whose post-error re-read fails is refused, never marked rebuilt", async () => {
+		const state = scrubFixture([
+			chainFixture({ holding: ["node-1"], movedOut: { "node-1": { originalNumber: 1, resolution: "rebuilt-pending" } } })
+		]);
+		const h = harness(state);
+		h.store.appendArchive("example-org/repo", {
+			originalNumber: 1,
+			nodeId: "node-1",
+			title: "t",
+			body: "b",
+			state: "open",
+			createdAt: null,
+			closedAt: null,
+			labels: [],
+			comments: [],
+			archivedAt: iso(T0)
+		});
+		(h.github.deleteIssue as ReturnType<typeof vi.fn>).mockRejectedValue(Object.assign(new Error("boom"), { status: 502 }));
+		// The pre-delete read succeeds; the re-read after the failed delete does not.
+		const nodeReads: Array<unknown> = [
+			{ nodeId: "node-1", number: 1, repoDatabaseId: 2 },
+			Object.assign(new Error("boom"), { status: 502 })
+		];
+		(h.github.issueNodeById as ReturnType<typeof vi.fn>).mockImplementation(async () => {
+			const next = nodeReads.shift();
+			if (next instanceof Error) throw next;
+			return next;
+		});
+		await expect(h.call(actionArgs({ action: "holding_delete", node: "node-1" }))).rejects.toThrow(/outcome is unknown/);
+		const record = h.readState().scrubs!["scrub-1"]!.chains[0]!.movedOut["node-1"]!;
+		expect(record.resolution).not.toBe("rebuilt"); // never on a guess
+	});
+
+	it("resume and resolve pick the UNFINISHED chain, ignoring an earlier finished one of the same name", async () => {
+		const finished = chainFixture({
+			phase: "finished",
+			movedOut: { "node-1": { originalNumber: 1, resolution: "transferred-back", landedNumber: 1 } }
+		});
+		const live = chainFixture({
+			holding: ["node-1"],
+			movedOut: { "node-1": { originalNumber: 1, resolution: "in-holding", createdAt: iso(T0) } },
+			halt: {
+				at: iso(T0),
+				reason: "the walk found a foreign issue at #1",
+				kind: "foreign",
+				intent: "transfer-back",
+				expected: 1,
+				nodeId: "foreign-1",
+				originalNumber: 1
+			}
+		});
+		const h = harness(scrubFixture([finished, live]));
+		resumeShift(h, "example-org/repo"); // no "not halted" error: the live chain was found, not the finished one
+		const chains = h.readState().scrubs!["scrub-1"]!.chains;
+		expect(chains[0]!.phase).toBe("finished"); // the finished chain was left alone
+		expect(chains[1]!.halt).toBeNull(); // the live chain's halt was cleared by the resume
+		// Two unfinished chains of the same name are refused.
+		const h2 = harness(
+			scrubFixture([
+				live,
+				chainFixture({ holding: ["node-2"], movedOut: { "node-2": { originalNumber: 2, resolution: "in-holding", createdAt: iso(T0) } } })
+			])
+		);
+		let failed = "";
+		try {
+			resumeShift(h2, "example-org/repo");
+		} catch (err) {
+			failed = (err as Error).message;
+		}
+		expect(failed).toMatch(/unfinished chains at example-org\/repo/);
 	});
 });
