@@ -1,0 +1,641 @@
+/**
+ *
+ *	@Project: @cldmv/gh-broker
+ *	@Filename: tests/scrub-walk.test.vitest.mts
+ *	@Date: 2026-12-02T00:00:00-08:00 (1796208000)
+ *	@Author: Nate Corcoran <CLDMV>
+ *	@Email: <Shinrai@users.noreply.github.com>
+ *	-----
+ *	@Last modified by: Nate Corcoran <CLDMV> (Shinrai@users.noreply.github.com)
+ *	@Last modified time: 2026-12-02T00:00:00-08:00 (1796208000)
+ *	-----
+ *	@Copyright: Copyright (c) 2013-2026 Catalyzed Motivation Inc. All rights reserved.
+ *
+ */
+
+/**
+ * The walk (design #291 §4c): the recreated repo's issue sequence is rebuilt one number
+ * at a time — transfer back, rebuild (with the broker's hidden marker and nonce), and
+ * placeholders for PR numbers and gaps — with the number-consuming pre-check (B3)
+ * adopting what already landed and halting on a foreign issue or a 410, the landed number
+ * checked (N6), holding_delete archiving before it deletes, and the chain reaching walked
+ * only when every number is consumed, every moved-out node is resolved and no placeholder
+ * remains.
+ */
+
+import { describe, it, expect, vi, beforeEach, afterEach, afterAll } from "vitest";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { join } from "node:path";
+import { ScrubService } from "../src/scrub/service.ts";
+import { ScrubStore, readScrubFile } from "../src/scrub/store.ts";
+import { hashToken } from "../src/scrub/reservations.ts";
+import { writeScrubFile } from "../src/cli/scrub.ts";
+import { type ChainRecord, type ScrubState } from "../src/scrub/types.ts";
+import type { ScrubGithub } from "../src/scrub/github.ts";
+
+const ROOT = join(process.cwd(), "tmp", "scrub-walk-tests");
+mkdirSync(ROOT, { recursive: true });
+let n = 0;
+
+const T0 = Date.parse("2026-12-01T12:00:00.000Z");
+const OWNER = { uid: process.getuid?.() ?? 0, gid: process.getgid?.() ?? 0 };
+const iso = (ms: number): string => new Date(ms).toISOString();
+
+const READ_SET = () => ({
+	forks: 0,
+	pullRequests: 0,
+	discussions: 0,
+	wiki: false,
+	projects: 0,
+	releases: 0,
+	releaseAssets: 0,
+	packages: 0,
+	pages: false,
+	actionsArtifacts: 0,
+	securityAdvisories: 0,
+	secrets: { repo: 0, environment: 0, dependabot: 0, codespaces: 0 },
+	deployKeys: 0,
+	stars: 2,
+	watchers: 2
+});
+
+const BUDGETS = {
+	transfersOut: 5,
+	holdingMeta: 2,
+	snapshot: 2,
+	abortTransfers: 5,
+	create: 1,
+	settings: 5,
+	transfersBack: 5,
+	rebuilds: 5,
+	rebuildComments: 5,
+	placeholders: 5,
+	placeholderDeletes: 5,
+	holdingDeletes: 5,
+	relinks: 5,
+	edits: 5
+};
+
+/** A chain in the created phase, mid-walk: the recreate confirmed, nextNumber at 1. */
+const chainFixture = (over: Partial<ChainRecord> = {}): ChainRecord => ({
+	oldId: 11,
+	oldName: "example-org/repo",
+	newId: 42,
+	maxNumber: 7,
+	agent: "repo",
+	phase: "created",
+	nextNumber: 1,
+	offset: 0,
+	halt: null,
+	nonce: "nonce-1",
+	sessions: [
+		{
+			openedAt: iso(T0),
+			expiresAt: iso(T0 + 4_965_000),
+			declared: BUDGETS,
+			remaining: { ...BUDGETS },
+			globalShare: 500
+		}
+	],
+	snapshot: {
+		takenAt: iso(T0),
+		kinds: { labels: [], milestones: [] },
+		issueState: {},
+		orgSecretAccess: { actions: [], dependabot: [], variables: [] }
+	},
+	destructionSet: READ_SET(),
+	npmAck: null,
+	delete: { attempted: iso(T0), confirmed: iso(T0) },
+	create: { attempted: iso(T0), confirmed: iso(T0) },
+	movedOut: {},
+	rebuilt: {},
+	placeholders: [],
+	restoreKinds: {},
+	stepsAccepted: [],
+	...over
+});
+
+const scrubFixture = (chains: ChainRecord[]): ScrubState => ({
+	version: 1,
+	clockFloorMs: T0,
+	cooldownUntilMs: 0,
+	reservation: null,
+	scrubs: {
+		"scrub-1": {
+			scrubId: "scrub-1",
+			tokenHash: hashToken("tok-1"),
+			holdingLock: { scrubId: "scrub-1", acquiredAt: iso(T0) },
+			chains
+		}
+	}
+});
+
+function harness(seedState: ScrubState | undefined = scrubFixture([chainFixture()])) {
+	const dir = mkdtempSync(join(ROOT, `case-${n++}-`));
+	const statePath = join(dir, "scrub-state.json");
+	const clock = { t: T0 };
+	const store = new ScrubStore(statePath, () => clock.t, 0);
+	const sleep = vi.fn(async (ms: number) => {
+		clock.t += ms;
+	});
+	const gate = { authorizeOnce: vi.fn(() => ({ otp: "single-use" as const })), lastScrubStep: vi.fn(() => 4242) };
+	const github: ScrubGithub = {
+		identity: vi.fn(async () => ({ id: 42, fullName: "example-org/repo" })), // the live id is the new id
+		identityById: vi.fn(async (id: number) => (id === 11 ? { id: 11, fullName: "example-org/repo" } : undefined)),
+		maxIssueNumber: vi.fn(async () => 7),
+		destructionSet: vi.fn(async () => READ_SET()),
+		readSnapshot: vi.fn(async () => ({
+			kinds: { labels: [], milestones: [] },
+			issueState: {},
+			orgSecretAccess: { actions: [], dependabot: [], variables: [] }
+		})),
+		allIssues: vi.fn(async () => ({ count: 0, lowest: undefined })),
+		issueNode: vi.fn(async () => ({ nodeId: "node-4", repoId: 11, createdAt: "2026-11-01T10:00:00Z" })),
+		issueNodeById: vi.fn(async () => ({ nodeId: "node-4", number: 4, repoDatabaseId: 2 })), // on holding (id 2)
+		transferIssueToHolding: vi.fn(async () => ({ nodeId: "n", number: 1 })),
+		transferNode: vi.fn(async (_nodeId: string, toRepoId: number) => {
+			expect(toRepoId).toBe(42); // the destination is the NEW repo, by id
+			return { number: 1, fullName: "example-org/repo" };
+		}),
+		findTransferredIssue: vi.fn(async () => undefined),
+		repoNodeId: vi.fn(async () => "holding-node"),
+		holdingLabels: vi.fn(async () => []),
+		holdingMilestones: vi.fn(async () => []),
+		createHoldingLabel: vi.fn(async () => {}),
+		createHoldingMilestone: vi.fn(async () => {}),
+		labels: vi.fn(async () => []),
+		milestones: vi.fn(async () => []),
+		createLabel: vi.fn(async () => {}),
+		createMilestone: vi.fn(async () => {}),
+		holdingIssues: vi.fn(async () => 0),
+		holdingMarker: vi.fn(async () => ({ sha: "m1", content: { scrubId: "scrub-1", tokenHash: hashToken("tok-1") } })),
+		writeHoldingMarker: vi.fn(async () => {}),
+		deleteHoldingMarker: vi.fn(async () => {}),
+		repoDelete: vi.fn(async () => {}),
+		repoFacts: vi.fn(async () => ({ id: 42, fullName: "example-org/repo", private: true, createdAt: iso(T0) })),
+		quietRepo: vi.fn(async () => {}),
+		repoCreate: vi.fn(async () => ({ id: 42, fullName: "example-org/repo" })),
+		issueAt: vi.fn(async () => undefined), // every number is free: the walk proceeds
+		createIssue: vi.fn(async (_fullName: string, title: string) => ({ nodeId: `new-${title.slice(0, 8)}`, number: 1 })),
+		deleteIssue: vi.fn(async () => {}),
+		issueArchive: vi.fn(async (_fullName: string, number: number) => ({
+			nodeId: "node-4",
+			number,
+			title: "the original",
+			body: "the body",
+			state: "open",
+			createdAt: "2026-11-01T10:00:00Z",
+			closedAt: null,
+			labels: ["bug"],
+			comments: [{ id: 1, author: "alice", body: "a comment", createdAt: "2026-11-01T11:00:00Z" }]
+		})),
+		issueMeta: vi.fn(async () => ({ id: 900, comments: 0, userContentEdits: 0, createdAt: iso(T0 + 60_000) })),
+		issueComments: vi.fn(async () => []),
+		addComment: vi.fn(async () => ({ id: 555 })),
+		commitExists: vi.fn(async () => true),
+		defaultBranch: vi.fn(async () => "main"),
+		issueBody: vi.fn(async () => "the body"),
+		commentBody: vi.fn(async () => "a comment"),
+		setIssueBody: vi.fn(async () => {}),
+		setCommentBody: vi.fn(async () => {}),
+		setIssueState: vi.fn(async () => {}),
+		lockIssue: vi.fn(async () => {}),
+		unlockIssue: vi.fn(async () => {}),
+		pinIssue: vi.fn(async () => {}),
+		unpinIssue: vi.fn(async () => {}),
+		setLabels: vi.fn(async () => {}),
+		setMilestone: vi.fn(async () => {}),
+		setIssueType: vi.fn(async () => {}),
+		orgIssueTypes: vi.fn(async () => ["bug", "task"]),
+		addSubIssue: vi.fn(async () => {}),
+		npmProvenance: vi.fn(async () => ({ provenance: false, packages: [] }))
+	};
+	const repoIds = { holdingId: 2, protectedIds: new Set([1, 2]) };
+	const service = new ScrubService(
+		store,
+		() => repoIds,
+		() => undefined,
+		{ gate, github, now: () => clock.t, sleep, holdingRepo: "example-org/holding" }
+	);
+	const caller = { user: "repo", connection: "c1a2b3c4d5e6f7a8" };
+	const call = (args: Record<string, unknown>, who: { user: string; connection?: string } = caller): Promise<unknown> =>
+		service.handle(args, who).then((o) => o.result);
+	const seed = (state: ScrubState): void => {
+		writeScrubFile(statePath, state, OWNER);
+		store.read();
+	};
+	if (seedState !== undefined) seed(seedState);
+	const readState = (): ScrubState => readScrubFile(statePath).state;
+	return { dir, statePath, clock, store, sleep, gate, github, service, caller, call, seed, readState };
+}
+
+const actionArgs = (over: Record<string, unknown> = {}): Record<string, unknown> => ({ scrubToken: "tok-1", ...over });
+
+beforeEach(() => {
+	vi.spyOn(console, "log").mockImplementation(() => {});
+	vi.spyOn(console, "error").mockImplementation(() => {});
+});
+afterEach(() => {
+	vi.restoreAllMocks();
+});
+afterAll(() => {
+	rmSync(ROOT, { recursive: true, force: true });
+});
+
+describe("issue_transfer_back", () => {
+	it("transfers the next in-holding issue back, records it, and advances nextNumber", async () => {
+		const h = harness(
+			scrubFixture([chainFixture({ movedOut: { "node-1": { originalNumber: 1, resolution: "in-holding", createdAt: iso(T0) } } })])
+		);
+		const out = (await h.call(actionArgs({ action: "issue_transfer_back", originalNumber: 1 }))) as { transferred: number; landed: number };
+		expect(out).toMatchObject({ transferred: 1, landed: 1 });
+		expect(h.github.transferNode).toHaveBeenCalledWith("node-1", 42); // to the NEW repo, by id
+		const chain = h.readState().scrubs!["scrub-1"]!.chains[0]!;
+		expect(chain.movedOut["node-1"]).toMatchObject({ originalNumber: 1, resolution: "transferred-back", landedNumber: 1 });
+		expect(chain.nextNumber).toBe(2);
+		expect(chain.sessions[0]!.remaining.transfersBack).toBe(4);
+		const manual = readFileSync(join(h.dir, "manual.md"), "utf8");
+		expect(manual).toContain("issue #1 landed as #1");
+	});
+
+	it("refuses an issue that is not in holding, or not next in the walk", async () => {
+		const h = harness(scrubFixture([chainFixture({ movedOut: { "node-2": { originalNumber: 2, resolution: "in-holding" } } })]));
+		await expect(h.call(actionArgs({ action: "issue_transfer_back", originalNumber: 3 }))).rejects.toThrow(/no in-holding issue.*3/);
+		await expect(h.call(actionArgs({ action: "issue_transfer_back", originalNumber: 2 }))).rejects.toThrow(
+			/not next in the walk: nextNumber is 1/
+		);
+	});
+
+	it("refuses a node that is not on holding (N1)", async () => {
+		const h = harness(scrubFixture([chainFixture({ movedOut: { "node-1": { originalNumber: 1, resolution: "in-holding" } } })]));
+		(h.github.issueNodeById as ReturnType<typeof vi.fn>).mockResolvedValue({ nodeId: "node-1", number: 1, repoDatabaseId: 99 });
+		await expect(h.call(actionArgs({ action: "issue_transfer_back", originalNumber: 1 }))).rejects.toThrow(/is not on holding/);
+		expect(h.github.transferNode).not.toHaveBeenCalled();
+	});
+
+	it("adopts a transfer that already landed (B3) without calling again", async () => {
+		const h = harness(scrubFixture([chainFixture({ movedOut: { "node-1": { originalNumber: 1, resolution: "in-holding" } } })]));
+		// Issue #1 exists in the recreated repo and IS the expected node.
+		(h.github.issueAt as ReturnType<typeof vi.fn>).mockResolvedValue({
+			gone: false,
+			nodeId: "node-1",
+			id: 900,
+			number: 1,
+			body: "the body",
+			createdAt: iso(T0 + 60_000)
+		});
+		const out = (await h.call(actionArgs({ action: "issue_transfer_back", originalNumber: 1 }))) as { adopted: boolean; landed: number };
+		expect(out).toMatchObject({ adopted: true, landed: 1 });
+		expect(h.github.transferNode).not.toHaveBeenCalled();
+		const chain = h.readState().scrubs!["scrub-1"]!.chains[0]!;
+		expect(chain.movedOut["node-1"]).toMatchObject({ resolution: "transferred-back", landedNumber: 1 });
+		expect(chain.nextNumber).toBe(2);
+	});
+
+	it("a landed number that doesn't match halts the chain for root's --accept-shift", async () => {
+		const h = harness(scrubFixture([chainFixture({ movedOut: { "node-1": { originalNumber: 1, resolution: "in-holding" } } })]));
+		(h.github.transferNode as ReturnType<typeof vi.fn>).mockResolvedValue({ number: 5, fullName: "example-org/repo" });
+		await expect(h.call(actionArgs({ action: "issue_transfer_back", originalNumber: 1 }))).rejects.toThrow(
+			/landed on #5, not the expected #1.*resume example-org\/repo --accept-shift/
+		);
+		const chain = h.readState().scrubs!["scrub-1"]!.chains[0]!;
+		expect(chain.halt).toMatchObject({ kind: "shift", intent: "transfer-back", landed: 5, originalNumber: 1 });
+	});
+
+	it("a foreign issue at the expected number halts the chain", async () => {
+		const h = harness(scrubFixture([chainFixture({ movedOut: { "node-1": { originalNumber: 1, resolution: "in-holding" } } })]));
+		(h.github.issueAt as ReturnType<typeof vi.fn>).mockResolvedValue({
+			gone: false,
+			nodeId: "I_foreign",
+			id: 901,
+			number: 1,
+			body: "not ours",
+			createdAt: iso(T0 - 500_000)
+		});
+		await expect(h.call(actionArgs({ action: "issue_transfer_back", originalNumber: 1 }))).rejects.toThrow(
+			/not ours \(a foreign issue took the number\)/
+		);
+		const chain = h.readState().scrubs!["scrub-1"]!.chains[0]!;
+		expect(chain.halt).toMatchObject({ kind: "foreign", expected: 1, nodeId: "I_foreign" });
+		expect(h.github.transferNode).not.toHaveBeenCalled();
+	});
+
+	it("a 410 on the expected number (a deleted issue holds it) halts the chain", async () => {
+		const h = harness(scrubFixture([chainFixture({ movedOut: { "node-1": { originalNumber: 1, resolution: "in-holding" } } })]));
+		(h.github.issueAt as ReturnType<typeof vi.fn>).mockResolvedValue({ gone: true });
+		await expect(h.call(actionArgs({ action: "issue_transfer_back", originalNumber: 1 }))).rejects.toThrow(
+			/held by a deleted issue \(410\)/
+		);
+		const chain = h.readState().scrubs!["scrub-1"]!.chains[0]!;
+		expect(chain.halt).toMatchObject({ kind: "gone", expected: 1 });
+	});
+
+	it("a refundable transfer failure refunds the op", async () => {
+		const h = harness(scrubFixture([chainFixture({ movedOut: { "node-1": { originalNumber: 1, resolution: "in-holding" } } })]));
+		(h.github.transferNode as ReturnType<typeof vi.fn>).mockRejectedValueOnce(Object.assign(new Error("nope"), { status: 422 }));
+		await expect(h.call(actionArgs({ action: "issue_transfer_back", originalNumber: 1 }))).rejects.toThrow(
+			/nothing was written, and the op is refunded/
+		);
+		const chain = h.readState().scrubs!["scrub-1"]!.chains[0]!;
+		expect(chain.sessions[0]!.remaining.transfersBack).toBe(5); // refunded
+	});
+});
+
+describe("issue_rebuild", () => {
+	it("creates the rebuild with the broker's marker (kind, chain, number, nonce) and records it", async () => {
+		const h = harness(scrubFixture([chainFixture({ movedOut: { "node-1": { originalNumber: 1, resolution: "in-holding" } } })]));
+		const out = (await h.call(actionArgs({ action: "issue_rebuild", original_number: 1, title: "the leak", body: "the body" }))) as {
+			rebuilt: number;
+			landed: number;
+		};
+		expect(out).toMatchObject({ rebuilt: 1, landed: 1 });
+		const [, , body] = (h.github.createIssue as ReturnType<typeof vi.fn>).mock.calls[0]!;
+		expect(String(body)).toContain("<!-- repo-scrub rebuild example-org/repo 1 nonce-1 -->");
+		const chain = h.readState().scrubs!["scrub-1"]!.chains[0]!;
+		expect(chain.rebuilt).toEqual({ "1": expect.stringContaining("new-") });
+		expect(chain.movedOut["node-1"]).toMatchObject({ originalNumber: 1, resolution: "rebuilt-pending", landedNumber: 1 }); // the original node
+		expect(chain.nextNumber).toBe(2);
+	});
+
+	it("a number is transferred back or rebuilt, never both (N1)", async () => {
+		const h = harness(scrubFixture([chainFixture({ movedOut: { "node-1": { originalNumber: 1, resolution: "in-holding" } } })]));
+		await h.call(actionArgs({ action: "issue_rebuild", original_number: 1, title: "t", body: "b" }));
+		await expect(h.call(actionArgs({ action: "issue_rebuild", original_number: 1, title: "t", body: "b" }))).rejects.toThrow(
+			/not next in the walk|no in-holding issue/
+		);
+	});
+
+	it("adopts a rebuild that already landed by its marker (B3), and refuses a FAKE marker (the nonce check)", async () => {
+		const h = harness(scrubFixture([chainFixture({ movedOut: { "node-1": { originalNumber: 1, resolution: "in-holding" } } })]));
+		// The issue at #1 carries this chain's marker with the right nonce: adopted.
+		(h.github.issueAt as ReturnType<typeof vi.fn>).mockResolvedValue({
+			gone: false,
+			nodeId: "new-adopted",
+			id: 902,
+			number: 1,
+			body: `the body\n\n<!-- repo-scrub rebuild example-org/repo 1 nonce-1 -->`,
+			createdAt: iso(T0 + 60_000)
+		});
+		const out = (await h.call(actionArgs({ action: "issue_rebuild", original_number: 1, title: "t", body: "b" }))) as { adopted: boolean };
+		expect(out.adopted).toBe(true);
+		expect(h.github.createIssue).not.toHaveBeenCalled();
+		const chain = h.readState().scrubs!["scrub-1"]!.chains[0]!;
+		expect(chain.rebuilt["1"]).toBe("new-adopted");
+		expect(chain.movedOut["node-1"]).toMatchObject({ resolution: "rebuilt-pending", landedNumber: 1 }); // the original node
+
+		// A body with a marker whose nonce is wrong (the agent faked one) is NOT ours: halt.
+		const h2 = harness(scrubFixture([chainFixture({ movedOut: { "node-1": { originalNumber: 1, resolution: "in-holding" } } })]));
+		(h2.github.issueAt as ReturnType<typeof vi.fn>).mockResolvedValue({
+			gone: false,
+			nodeId: "new-fake",
+			id: 903,
+			number: 1,
+			body: `the body\n\n<!-- repo-scrub rebuild example-org/repo 1 FORGED-NONCE -->`,
+			createdAt: iso(T0 + 60_000)
+		});
+		await expect(h2.call(actionArgs({ action: "issue_rebuild", original_number: 1, title: "t", body: "b" }))).rejects.toThrow(
+			/not ours \(a foreign issue took the number\)/
+		);
+		expect(h2.readState().scrubs!["scrub-1"]!.chains[0]!.halt).toMatchObject({ kind: "foreign" });
+	});
+
+	it("a landed number that doesn't match halts with the rebuild's intent recorded", async () => {
+		const h = harness(scrubFixture([chainFixture({ movedOut: { "node-1": { originalNumber: 1, resolution: "in-holding" } } })]));
+		(h.github.createIssue as ReturnType<typeof vi.fn>).mockResolvedValue({ nodeId: "new-x", number: 4 });
+		await expect(h.call(actionArgs({ action: "issue_rebuild", original_number: 1, title: "t", body: "b" }))).rejects.toThrow(
+			/landed on #4, not the expected #1/
+		);
+		const chain = h.readState().scrubs!["scrub-1"]!.chains[0]!;
+		expect(chain.halt).toMatchObject({ kind: "shift", intent: "rebuild", landed: 4, originalNumber: 1 });
+	});
+});
+
+describe("placeholder_create and placeholder_delete", () => {
+	it("a gap gets a placeholder carrying the marker, and the walk advances past it", async () => {
+		const h = harness(scrubFixture([chainFixture({ maxNumber: 3 })])); // no moved-out issue at #1: a gap
+		const out = (await h.call(actionArgs({ action: "placeholder_create", title: "was a PR" }))) as { placeholder: number; landed: number };
+		expect(out).toMatchObject({ placeholder: 1, landed: 1 });
+		const [, , body] = (h.github.createIssue as ReturnType<typeof vi.fn>).mock.calls[0]!;
+		expect(String(body)).toContain("<!-- repo-scrub placeholder example-org/repo 1 nonce-1 -->");
+		const chain = h.readState().scrubs!["scrub-1"]!.chains[0]!;
+		expect(chain.placeholders).toHaveLength(1);
+		expect(chain.nextNumber).toBe(2);
+	});
+
+	it("refuses a number a moved-out node claims, and past the bound the chain must preserve", async () => {
+		const h = harness(scrubFixture([chainFixture({ movedOut: { "node-1": { originalNumber: 1, resolution: "in-holding" } } })]));
+		const st = h.readState().scrubs!["scrub-1"]!.chains[0]!;
+		if (Object.values(st.movedOut)[0]!.originalNumber !== 1 || st.nextNumber !== 1)
+			throw new Error(`PROBE: ${JSON.stringify({ movedOut: st.movedOut, nextNumber: st.nextNumber })}`);
+		await expect(h.call(actionArgs({ action: "placeholder_create", title: "t" }))).rejects.toThrow(/already has a moved-out node/);
+		const h2 = harness(scrubFixture([chainFixture({ maxNumber: 1, nextNumber: 2 })]));
+		await expect(h2.call(actionArgs({ action: "placeholder_create", title: "t" }))).rejects.toThrow(
+			/past the highest number the chain must preserve/
+		);
+	});
+
+	it("placeholder_delete deletes by node id, clears the record, and reaches walked when the last is gone", async () => {
+		const h = harness(
+			scrubFixture([
+				chainFixture({
+					maxNumber: 3,
+					placeholders: ["ph-1"],
+					nextNumber: 4,
+					movedOut: {
+						"node-2": { originalNumber: 2, resolution: "transferred-back", landedNumber: 2 },
+						"node-3": { originalNumber: 3, resolution: "rebuilt" }
+					}
+				})
+			])
+		);
+		// Every number is consumed and every node resolved; only the placeholder remains.
+		(h.github.issueNodeById as ReturnType<typeof vi.fn>).mockResolvedValue({ nodeId: "ph-1", number: 1, repoDatabaseId: 42 });
+		const out = (await h.call(actionArgs({ action: "placeholder_delete", node: "ph-1" }))) as { deleted: string; phase: string };
+		expect(out.deleted).toBe("ph-1");
+		const chain = h.readState().scrubs!["scrub-1"]!.chains[0]!;
+		expect(chain.placeholders).toEqual([]);
+		expect(chain.phase).toBe("walked"); // every number consumed, every node resolved, no placeholder
+	});
+
+	it("refuses a node that is not this chain's placeholder, or one with comments or edits", async () => {
+		const h = harness(scrubFixture([chainFixture({ placeholders: ["ph-1"] })]));
+		await expect(h.call(actionArgs({ action: "placeholder_delete", node: "ph-9" }))).rejects.toThrow(
+			/not a placeholder this chain created/
+		);
+		(h.github.issueNodeById as ReturnType<typeof vi.fn>).mockResolvedValue({ nodeId: "ph-1", number: 1, repoDatabaseId: 42 });
+		(h.github.issueMeta as ReturnType<typeof vi.fn>).mockResolvedValue({
+			id: 900,
+			comments: 2,
+			userContentEdits: 0,
+			createdAt: iso(T0 + 60_000)
+		});
+		await expect(h.call(actionArgs({ action: "placeholder_delete", node: "ph-1" }))).rejects.toThrow(/has 2 comment\(s\)/);
+		(h.github.issueMeta as ReturnType<typeof vi.fn>).mockResolvedValue({
+			id: 900,
+			comments: 0,
+			userContentEdits: 3,
+			createdAt: iso(T0 + 60_000)
+		});
+		await expect(h.call(actionArgs({ action: "placeholder_delete", node: "ph-1" }))).rejects.toThrow(/3 user content edit\(s\)/);
+	});
+});
+
+describe("holding_delete", () => {
+	it("archives the original BEFORE deleting, then marks it rebuilt", async () => {
+		const h = harness(scrubFixture([chainFixture({ movedOut: { "node-3": { originalNumber: 3, resolution: "rebuilt-pending" } } })]));
+		(h.github.issueNodeById as ReturnType<typeof vi.fn>).mockResolvedValue({ nodeId: "node-3", number: 3, repoDatabaseId: 2 });
+		const order: string[] = [];
+		(h.github.issueArchive as ReturnType<typeof vi.fn>).mockImplementation(async () => {
+			order.push("archive");
+			return {
+				nodeId: "node-3",
+				number: 3,
+				title: "t",
+				body: "b",
+				state: "open",
+				createdAt: null,
+				closedAt: null,
+				labels: ["bug"],
+				comments: [{ id: 1, author: "alice", body: "a comment", createdAt: "2026-11-01T11:00:00Z" }]
+			};
+		});
+		(h.github.deleteIssue as ReturnType<typeof vi.fn>).mockImplementation(async () => {
+			order.push("delete");
+		});
+		const out = (await h.call(actionArgs({ action: "holding_delete", node: "node-3" }))) as { deleted: string; original: number };
+		expect(out).toMatchObject({ deleted: "node-3", original: 3 });
+		expect(order).toEqual(["archive", "delete"]); // the archive is written first (N4)
+		const chain = h.readState().scrubs!["scrub-1"]!.chains[0]!;
+		expect(chain.movedOut["node-3"]).toMatchObject({ resolution: "rebuilt" });
+		const archive = h.store.readArchive("example-org/repo")!;
+		if (!archive.issues[0]!.comments[0]) throw new Error(`PROBE: ${JSON.stringify(archive.issues[0])}`);
+		expect(archive.issues[0]).toMatchObject({ originalNumber: 3, title: "t", nodeId: "node-3" });
+		expect(archive.issues[0]!.comments[0]!.body).toBe("a comment");
+	});
+
+	it("a NOT_FOUND after the archive is recorded counts as rebuilt (crash recovery)", async () => {
+		const h = harness(scrubFixture([chainFixture({ movedOut: { "node-3": { originalNumber: 3, resolution: "rebuilt-pending" } } })]));
+		// The node is gone from holding, but the archive already carries the original.
+		(h.github.issueNodeById as ReturnType<typeof vi.fn>).mockResolvedValue(undefined);
+		h.store.appendArchive("example-org/repo", {
+			originalNumber: 3,
+			nodeId: "node-3",
+			title: "t",
+			body: "b",
+			state: "open",
+			createdAt: null,
+			closedAt: null,
+			labels: [],
+			comments: [],
+			archivedAt: iso(T0)
+		});
+		const out = (await h.call(actionArgs({ action: "holding_delete", node: "node-3" }))) as { recovered: boolean };
+		expect(out.recovered).toBe(true);
+		expect(h.readState().scrubs!["scrub-1"]!.chains[0]!.movedOut["node-3"]).toMatchObject({ resolution: "rebuilt" });
+	});
+
+	it("refuses a node that is not rebuilt-pending, or not on holding", async () => {
+		const h = harness(scrubFixture([chainFixture({ movedOut: { "node-3": { originalNumber: 3, resolution: "in-holding" } } })]));
+		await expect(h.call(actionArgs({ action: "holding_delete", node: "node-3" }))).rejects.toThrow(/not a rebuilt issue's original/);
+		const h2 = harness(scrubFixture([chainFixture({ movedOut: { "node-3": { originalNumber: 3, resolution: "rebuilt-pending" } } })]));
+		(h2.github.issueNodeById as ReturnType<typeof vi.fn>).mockResolvedValue({ nodeId: "node-3", number: 3, repoDatabaseId: 99 });
+		await expect(h2.call(actionArgs({ action: "holding_delete", node: "node-3" }))).rejects.toThrow(/is not on holding/);
+		expect(h2.github.deleteIssue).not.toHaveBeenCalled();
+	});
+});
+
+describe("comment_rebuild", () => {
+	it("posts the comment with the hidden marker (chain, original, seq, nonce) on the mapped number", async () => {
+		const h = harness(
+			scrubFixture([
+				chainFixture({
+					movedOut: { "node-1": { originalNumber: 1, resolution: "rebuilt-pending", landedNumber: 1 } },
+					rebuilt: { "1": "new-1" }
+				})
+			])
+		);
+		(h.github.issueComments as ReturnType<typeof vi.fn>).mockResolvedValue([]);
+		const out = (await h.call(actionArgs({ action: "comment_rebuild", issue_number: 1, body: "the comment" }))) as {
+			seq: number;
+			commentId: number;
+		};
+		expect(out).toMatchObject({ seq: 1, commentId: 555 });
+		const [, , body] = (h.github.addComment as ReturnType<typeof vi.fn>).mock.calls[0]!;
+		expect(String(body)).toContain("<!-- repo-scrub comment example-org/repo 1 1 nonce-1 -->");
+	});
+
+	it("the seq counts the chain's own markers, so a retry adopts instead of duplicating", async () => {
+		const h = harness(
+			scrubFixture([
+				chainFixture({
+					movedOut: { "node-1": { originalNumber: 1, resolution: "rebuilt-pending", landedNumber: 1 } },
+					rebuilt: { "1": "new-1" }
+				})
+			])
+		);
+		(h.github.issueComments as ReturnType<typeof vi.fn>).mockResolvedValue([
+			{ id: 1, body: `x\n\n<!-- repo-scrub comment example-org/repo 1 1 nonce-1 -->` }
+		]);
+		const out = (await h.call(actionArgs({ action: "comment_rebuild", issue_number: 1, body: "the comment" }))) as { seq: number };
+		expect(out.seq).toBe(2); // one marker already there: the next is seq 2
+	});
+
+	it("refuses an issue this chain did not rebuild, or one whose landed number is unrecorded", async () => {
+		const h = harness(scrubFixture([chainFixture()]));
+		await expect(h.call(actionArgs({ action: "comment_rebuild", issue_number: 1, body: "b" }))).rejects.toThrow(
+			/is not one this chain rebuilt/
+		);
+		const h2 = harness(scrubFixture([chainFixture({ rebuilt: { "1": "new-1" } })])); // no movedOut record
+		await expect(h2.call(actionArgs({ action: "comment_rebuild", issue_number: 1, body: "b" }))).rejects.toThrow(
+			/landed number is not recorded/
+		);
+	});
+});
+
+describe("the walked transition", () => {
+	it("walked is reached only when every number is consumed, every node resolved and no placeholder remains", async () => {
+		const h = harness(
+			scrubFixture([
+				chainFixture({
+					maxNumber: 3,
+					movedOut: {
+						"node-2": { originalNumber: 2, resolution: "in-holding" },
+						"node-3": { originalNumber: 3, resolution: "in-holding" }
+					}
+				})
+			])
+		);
+		const landings: Record<string, number> = { "node-2": 2, "node-3": 3 };
+		(h.github.transferNode as ReturnType<typeof vi.fn>).mockImplementation(async (nodeId: string, to: number) => {
+			expect(to).toBe(42);
+			return { number: landings[nodeId]!, fullName: "example-org/repo" };
+		});
+		// #1 was a PR: a placeholder holds its number, and the walk moves past it.
+		await h.call(actionArgs({ action: "placeholder_create", title: "was a PR" }));
+		let chain = h.readState().scrubs!["scrub-1"]!.chains[0]!;
+		expect(chain.nextNumber).toBe(2);
+		await h.call(actionArgs({ action: "issue_transfer_back", originalNumber: 2 })); // lands 2
+		chain = h.readState().scrubs!["scrub-1"]!.chains[0]!;
+		expect(chain.phase).toBe("created"); // #3 is still in holding: not walked
+		(h.github.createIssue as ReturnType<typeof vi.fn>).mockResolvedValue({ nodeId: "new-3", number: 3 }); // lands 3
+		await h.call(actionArgs({ action: "issue_rebuild", original_number: 3, title: "leak", body: "b" })); // lands 3
+		chain = h.readState().scrubs!["scrub-1"]!.chains[0]!;
+		expect(chain.phase).toBe("created"); // the placeholder remains: not walked
+		// The ORIGINAL node in holding is rebuilt-pending; the rebuilt node is in the map.
+		expect(chain.movedOut["node-3"]).toMatchObject({ resolution: "rebuilt-pending", landedNumber: 3 });
+		expect(chain.rebuilt["3"]).toBe("new-3");
+		await h.call(actionArgs({ action: "holding_delete", node: "node-3" })); // the archive then the delete
+		chain = h.readState().scrubs!["scrub-1"]!.chains[0]!;
+		expect(chain.movedOut["node-3"]).toMatchObject({ resolution: "rebuilt" });
+		expect(chain.phase).toBe("created"); // still the placeholder
+		const ph = chain.placeholders[0]!;
+		await h.call(actionArgs({ action: "placeholder_delete", node: ph }));
+		chain = h.readState().scrubs!["scrub-1"]!.chains[0]!;
+		if (chain.phase !== "walked")
+			throw new Error(
+				`PROBE3: ${JSON.stringify({ phase: chain.phase, nextNumber: chain.nextNumber, movedOut: chain.movedOut, placeholders: chain.placeholders, maxNumber: chain.maxNumber, offset: chain.offset })}`
+			);
+		expect(chain.phase).toBe("walked");
+		expect(chain.nextNumber).toBe(4);
+	});
+});

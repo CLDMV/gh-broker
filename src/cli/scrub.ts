@@ -65,19 +65,35 @@ function resume(rest: string[], config: ConfigLayer, d: ScrubDeps): number {
 		const offset = halt.kind === "shift" ? halt.landed! - halt.originalNumber! : 1;
 		const nextNumber = halt.kind === "shift" ? halt.landed! + 1 : halt.expected! + 1;
 		const movedOut = { ...chain.movedOut };
+		const rebuilt = { ...chain.rebuilt };
 		if (halt.kind === "shift") {
-			// The pending record is settled: the transfer landed (elsewhere, now accepted).
-			delete movedOut[`pending:${halt.nodeId}`];
 			// The landed issue is recorded as the pending action intended (design #291 §4c).
-			const resolution = halt.intent === "rebuild" ? "rebuilt-pending" : halt.intent === "placeholder" ? "in-holding" : "transferred-back";
-			movedOut[halt.nodeId!] = {
-				originalNumber: halt.originalNumber!,
-				resolution: resolution as (typeof chain.movedOut)[string]["resolution"],
-				createdAt: "",
-				landedNumber: halt.landed
-			};
+			// A transfer back keeps the issue's node: the map's entry (keyed by the holding
+			// node id) records the landing, and the pending record is settled. A rebuild's
+			// landing is a NEW node: it goes in the rebuilt map and the original node in
+			// holding is marked rebuilt-pending. A placeholder is just its node id.
+			if (halt.intent === "rebuild") {
+				rebuilt[String(halt.originalNumber)] = halt.nodeId!;
+				const originalEntry = Object.entries(movedOut).find(([, m]) => m.originalNumber === halt.originalNumber);
+				if (originalEntry) movedOut[originalEntry[0]] = { ...originalEntry[1], resolution: "rebuilt-pending", landedNumber: halt.landed };
+			} else if (halt.intent === "placeholder") {
+				movedOut[halt.nodeId!] = {
+					originalNumber: halt.originalNumber!,
+					resolution: "in-holding",
+					createdAt: "",
+					landedNumber: halt.landed
+				};
+			} else {
+				delete movedOut[`pending:${halt.nodeId}`];
+				movedOut[halt.nodeId!] = {
+					originalNumber: halt.originalNumber!,
+					resolution: "transferred-back",
+					createdAt: "",
+					landedNumber: halt.landed
+				};
+			}
 		}
-		updated = { ...chain, halt: null, offset, nextNumber, movedOut };
+		updated = { ...chain, halt: null, offset, nextNumber, movedOut, rebuilt };
 		manualLine(
 			config,
 			`${chain.oldName}: issue #${halt.originalNumber ?? halt.expected} landed as #${halt.landed ?? "gone"} (a ${halt.kind}); offset ${offset}, nextNumber ${nextNumber}`

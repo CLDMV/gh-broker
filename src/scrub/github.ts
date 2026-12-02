@@ -133,6 +133,71 @@ export interface ScrubGithub {
 	milestones(fullName: string): Promise<unknown[]>;
 	createLabel(fullName: string, label: { name: string; color?: string; description?: string }): Promise<void>;
 	createMilestone(fullName: string, milestone: { title: string; state?: string; due_on?: string; description?: string }): Promise<void>;
+	/** The issue at a number in the repo (design #291 §4c, B3's pre-check read): present
+	 * with its node id, its numeric id, body and creation time; `{ gone: true }` when the
+	 * number is held by a DELETED issue (410 — a soft-deleted issue keeps its number);
+	 * undefined when the number is free (404). Other failures throw. */
+	issueAt(
+		fullName: string,
+		number: number
+	): Promise<
+		{ gone: true } | { gone: false; nodeId: string; id: number; number: number; body: string | null; createdAt: string } | undefined
+	>;
+	/** Create an issue with a title and body; the response is the new issue's node id and
+	 * number there. Throws on a failed request. */
+	createIssue(fullName: string, title: string, body: string): Promise<{ nodeId: string; number: number }>;
+	/** Soft-delete an issue BY NODE id (the GraphQL deleteIssue mutation —
+	 * https://docs.github.com/en/graphql/reference/mutations#deleteissue, whose
+	 * DeleteIssueInput carries issueId): the number keeps its place, later reads answer
+	 * 410. Throws on a failed request. */
+	deleteIssue(nodeId: string): Promise<void>;
+	/** One issue's whole original record, for holding_delete's archive (N4): title, body,
+	 * state, timestamps, labels and every comment. Throws on a failed request. */
+	issueArchive(
+		fullName: string,
+		number: number
+	): Promise<{
+		nodeId: string;
+		number: number;
+		title: string | null;
+		body: string | null;
+		state: string;
+		createdAt: string | null;
+		closedAt: string | null;
+		labels: string[];
+		comments: Array<{ id: number; author: string; body: string; createdAt: string }>;
+	}>;
+	/** One issue's lightweight metadata (design #291 §4c, placeholder_delete): its numeric
+	 * id, comment count, user content edit count and creation time. */
+	issueMeta(fullName: string, number: number): Promise<{ id: number; comments: number; userContentEdits: number; createdAt: string }>;
+	/** The comments on an issue, oldest first (comment_rebuild's retry check). */
+	issueComments(fullName: string, number: number): Promise<Array<{ id: number; body: string }>>;
+	/** Add a comment to an issue; the response is the comment's id. */
+	addComment(fullName: string, number: number, body: string): Promise<{ id: number }>;
+	/** Whether a commit sha exists in the repo (GET /repos/{owner}/{repo}/commits/{ref} —
+	 * the docs' "Get a commit"; a 422 ref is as absent as a 404). */
+	commitExists(fullName: string, sha: string): Promise<boolean>;
+	/** The repo's default branch, or null when the repo is empty (no branch yet). */
+	defaultBranch(fullName: string): Promise<string | null>;
+	/** The issue body and one comment's body, and their updates (issue_edit's targets). */
+	issueBody(fullName: string, number: number): Promise<string | null>;
+	commentBody(fullName: string, commentId: number): Promise<string>;
+	setIssueBody(fullName: string, number: number, body: string): Promise<void>;
+	setCommentBody(fullName: string, commentId: number, body: string): Promise<void>;
+	/** The relations relink re-applies (design #291 §4c). */
+	setIssueState(fullName: string, number: number, state: "open" | "closed"): Promise<void>;
+	lockIssue(fullName: string, number: number, reason: string | null): Promise<void>;
+	unlockIssue(fullName: string, number: number): Promise<void>;
+	pinIssue(nodeId: string): Promise<void>;
+	unpinIssue(nodeId: string): Promise<void>;
+	setLabels(fullName: string, number: number, labels: string[]): Promise<void>;
+	setMilestone(fullName: string, number: number, milestone: number | null): Promise<void>;
+	setIssueType(fullName: string, number: number, type: string): Promise<void>;
+	/** The issue types the org has (relink's issue_type must name one of these). */
+	orgIssueTypes(org: string): Promise<string[]>;
+	/** Add the sub-issue relation: the parent's number and the child's numeric id
+	 * (POST /repos/{owner}/{repo}/issues/{n}/sub_issues). */
+	addSubIssue(fullName: string, parentNumber: number, childId: number): Promise<void>;
 }
 
 /** The daemon's implementation: every call gets a fresh Octokit over the scrub credential,
@@ -226,6 +291,208 @@ export function scrubGithub(octokit: () => Octokit, holdingRepo: string, opts: {
 			const { owner, repo } = split(fullName);
 			return octokit()
 				.request("POST /repos/{owner}/{repo}/labels", { owner, repo, ...label, ...signal() })
+				.then(() => undefined);
+		},
+		issueAt: (fullName, number) => {
+			const { owner, repo } = split(fullName);
+			return issueAtOf(octokit(), owner, repo, number, signal());
+		},
+		createIssue: (fullName, title, body) => {
+			const { owner, repo } = split(fullName);
+			return octokit()
+				.request("POST /repos/{owner}/{repo}/issues", { owner, repo, title, body, ...(signal ?? {}) })
+				.then((res) => {
+					const data = res.data as { node_id?: unknown; number?: unknown };
+					if (typeof data.node_id !== "string" || typeof data.number !== "number")
+						throw new Error("the create-issue response carried no node id or number");
+					return { nodeId: data.node_id, number: data.number };
+				});
+		},
+		deleteIssue: (nodeId) =>
+			octokit()
+				.request("POST /graphql", {
+					query: `mutation($issueId:ID!){deleteIssue(input:{issueId:$issueId}){clientMutationId}}`,
+					variables: { issueId: nodeId },
+					...(signal ?? {})
+				})
+				.then((res) => {
+					const data = res.data as { errors?: unknown };
+					if (data?.errors !== undefined)
+						throw new GraphqlNoDataError(
+							`the issue could not be deleted (${JSON.stringify(data.errors)})`,
+							data.errors as Array<Record<string, unknown>>
+						);
+				}),
+		issueArchive: (fullName, number) => {
+			const { owner, repo } = split(fullName);
+			return issueArchiveOf(octokit(), owner, repo, number, signal());
+		},
+		issueMeta: (fullName, number) => {
+			const { owner, repo } = split(fullName);
+			return issueMetaOf(octokit(), owner, repo, number, signal());
+		},
+		issueComments: (fullName, number) => {
+			const { owner, repo } = split(fullName);
+			return collectList(
+				octokit(),
+				"GET /repos/{owner}/{repo}/issues/{issue_number}/comments",
+				{ owner, repo, issue_number: number },
+				signal()
+			).then((items) =>
+				(items as Array<Record<string, unknown>>)
+					.filter((c) => typeof c.id === "number" && typeof c.body === "string")
+					.map((c) => ({ id: c.id as number, body: c.body as string }))
+			);
+		},
+		addComment: (fullName, number, body) => {
+			const { owner, repo } = split(fullName);
+			return octokit()
+				.request("POST /repos/{owner}/{repo}/issues/{issue_number}/comments", {
+					owner,
+					repo,
+					issue_number: number,
+					body,
+					...(signal ?? {})
+				})
+				.then((res) => {
+					const data = res.data as { id?: unknown };
+					if (typeof data.id !== "number") throw new Error("the comment response carried no id");
+					return { id: data.id };
+				});
+		},
+		commitExists: (fullName, sha) => {
+			const { owner, repo } = split(fullName);
+			return octokit()
+				.request("GET /repos/{owner}/{repo}/commits/{ref}", { owner, repo, ref: sha, ...(signal ?? {}) })
+				.then(() => true)
+				.catch((err) => {
+					const status = (err as { status?: number }).status;
+					if (status === 404 || status === 422) return false; // no such commit, or not a sha
+					throw err;
+				});
+		},
+		defaultBranch: (fullName) => {
+			const { owner, repo } = split(fullName);
+			return octokit()
+				.request("GET /repos/{owner}/{repo}", { owner, repo, ...(signal ?? {}) })
+				.then((res) => {
+					const data = res.data as { default_branch?: unknown };
+					return typeof data.default_branch === "string" && data.default_branch ? data.default_branch : null;
+				});
+		},
+		issueBody: (fullName, number) => {
+			const { owner, repo } = split(fullName);
+			return octokit()
+				.request("GET /repos/{owner}/{repo}/issues/{issue_number}", { owner, repo, issue_number: number, ...(signal ?? {}) })
+				.then((res) => {
+					const data = res.data as { body?: unknown };
+					return typeof data.body === "string" ? data.body : null;
+				});
+		},
+		commentBody: (fullName, commentId) => {
+			const { owner, repo } = split(fullName);
+			return octokit()
+				.request("GET /repos/{owner}/{repo}/issues/comments/{comment_id}", { owner, repo, comment_id: commentId, ...(signal ?? {}) })
+				.then((res) => {
+					const data = res.data as { body?: unknown };
+					if (typeof data.body !== "string") throw new Error("the comment response carried no body");
+					return data.body;
+				});
+		},
+		setIssueBody: (fullName, number, body) => {
+			const { owner, repo } = split(fullName);
+			return octokit()
+				.request("PATCH /repos/{owner}/{repo}/issues/{issue_number}", { owner, repo, issue_number: number, body, ...(signal ?? {}) })
+				.then(() => undefined);
+		},
+		setCommentBody: (fullName, commentId, body) => {
+			const { owner, repo } = split(fullName);
+			return octokit()
+				.request("PATCH /repos/{owner}/{repo}/issues/comments/{comment_id}", {
+					owner,
+					repo,
+					comment_id: commentId,
+					body,
+					...(signal ?? {})
+				})
+				.then(() => undefined);
+		},
+		setIssueState: (fullName, number, state) => {
+			const { owner, repo } = split(fullName);
+			return octokit()
+				.request("PATCH /repos/{owner}/{repo}/issues/{issue_number}", { owner, repo, issue_number: number, state, ...(signal ?? {}) })
+				.then(() => undefined);
+		},
+		lockIssue: (fullName, number, reason) => {
+			const { owner, repo } = split(fullName);
+			return octokit()
+				.request("PUT /repos/{owner}/{repo}/issues/{issue_number}/lock", {
+					owner,
+					repo,
+					issue_number: number,
+					...(reason ? { lock_reason: reason as "off-topic" | "too heated" | "resolved" | "spam" } : {}),
+					...(signal ?? {})
+				})
+				.then(() => undefined);
+		},
+		unlockIssue: (fullName, number) => {
+			const { owner, repo } = split(fullName);
+			return octokit()
+				.request("DELETE /repos/{owner}/{repo}/issues/{issue_number}/lock", { owner, repo, issue_number: number, ...(signal ?? {}) })
+				.then(() => undefined);
+		},
+		pinIssue: (nodeId) =>
+			octokit()
+				.request("POST /graphql", {
+					query: `mutation($issueId:ID!){pinIssue(input:{issueId:$issueId}){issue{id}}}`,
+					variables: { issueId: nodeId },
+					...(signal ?? {})
+				})
+				.then(() => undefined),
+		unpinIssue: (nodeId) =>
+			octokit()
+				.request("POST /graphql", {
+					query: `mutation($issueId:ID!){unpinIssue(input:{issueId:$issueId}){issue{id}}}`,
+					variables: { issueId: nodeId },
+					...(signal ?? {})
+				})
+				.then(() => undefined),
+		setLabels: (fullName, number, labels) => {
+			const { owner, repo } = split(fullName);
+			return octokit()
+				.request("PATCH /repos/{owner}/{repo}/issues/{issue_number}", { owner, repo, issue_number: number, labels, ...(signal ?? {}) })
+				.then(() => undefined);
+		},
+		setMilestone: (fullName, number, milestone) => {
+			const { owner, repo } = split(fullName);
+			return octokit()
+				.request("PATCH /repos/{owner}/{repo}/issues/{issue_number}", { owner, repo, issue_number: number, milestone, ...(signal ?? {}) })
+				.then(() => undefined);
+		},
+		setIssueType: (fullName, number, type) => {
+			const { owner, repo } = split(fullName);
+			return octokit()
+				.request("PATCH /repos/{owner}/{repo}/issues/{issue_number}", { owner, repo, issue_number: number, type, ...(signal ?? {}) })
+				.then(() => undefined);
+		},
+		orgIssueTypes: (org) =>
+			octokit()
+				.request("GET /orgs/{org}/issue-types", { org, ...(signal ?? {}) })
+				.then((res) => {
+					const data = res.data as unknown;
+					const items = Array.isArray(data) ? data : ((data as { issue_types?: unknown[] })?.issue_types ?? []);
+					return items.map((t) => String((t as { name?: unknown }).name ?? "")).filter(Boolean);
+				}),
+		addSubIssue: (fullName, parentNumber, childId) => {
+			const { owner, repo } = split(fullName);
+			return octokit()
+				.request("POST /repos/{owner}/{repo}/issues/{issue_number}/sub_issues", {
+					owner,
+					repo,
+					issue_number: parentNumber,
+					sub_issue_id: childId,
+					...(signal ?? {})
+				})
 				.then(() => undefined);
 		},
 		createMilestone: (fullName, milestone) => {
@@ -521,6 +788,163 @@ async function deleteHoldingMarkerOf(
 		sha,
 		...(signal ?? {})
 	});
+}
+
+/** The issue at a number: present, gone (410 — a soft-deleted issue keeps its number), or
+ * absent (404). The docs' issue read answers 410 Gone for a deleted issue's number
+ * (https://docs.github.com/en/rest/issues/issues#get-an-issue). */
+async function issueAtOf(
+	octokit: Octokit,
+	owner: string,
+	repo: string,
+	number: number,
+	signal: { signal: AbortSignal } | undefined
+): Promise<
+	{ gone: true } | { gone: false; nodeId: string; id: number; number: number; body: string | null; createdAt: string } | undefined
+> {
+	try {
+		const res = await octokit.request("GET /repos/{owner}/{repo}/issues/{issue_number}", {
+			owner,
+			repo,
+			issue_number: number,
+			...(signal ?? {})
+		});
+		const data = res.data as {
+			node_id?: unknown;
+			id?: unknown;
+			number?: unknown;
+			body?: unknown;
+			created_at?: unknown;
+			pull_request?: unknown;
+		};
+		if (typeof data.node_id !== "string" || typeof data.id !== "number" || typeof data.number !== "number")
+			throw new Error(`issue #${number} did not read back with its ids`);
+		return {
+			gone: false,
+			nodeId: data.node_id,
+			id: data.id,
+			number: data.number,
+			body: typeof data.body === "string" ? data.body : null,
+			createdAt: typeof data.created_at === "string" ? data.created_at : ""
+		};
+	} catch (err) {
+		const status = (err as { status?: number }).status;
+		if (status === 404) return undefined; // the number is free
+		if (status === 410) return { gone: true }; // a deleted issue still holds its number
+		throw err;
+	}
+}
+
+/** One issue's whole original record, for the archive (N4): the issue read plus every
+ * comment page. */
+async function issueArchiveOf(
+	octokit: Octokit,
+	owner: string,
+	repo: string,
+	number: number,
+	signal: { signal: AbortSignal } | undefined
+): Promise<{
+	nodeId: string;
+	number: number;
+	title: string | null;
+	body: string | null;
+	state: string;
+	createdAt: string | null;
+	closedAt: string | null;
+	labels: string[];
+	comments: Array<{ id: number; author: string; body: string; createdAt: string }>;
+}> {
+	const res = await octokit.request("GET /repos/{owner}/{repo}/issues/{issue_number}", {
+		owner,
+		repo,
+		issue_number: number,
+		...(signal ?? {})
+	});
+	const data = res.data as {
+		node_id?: unknown;
+		number?: unknown;
+		title?: unknown;
+		body?: unknown;
+		state?: unknown;
+		created_at?: unknown;
+		closed_at?: unknown;
+		labels?: unknown;
+	};
+	if (typeof data.node_id !== "string" || typeof data.number !== "number")
+		throw new Error(`issue #${number} did not read back with its ids`);
+	const comments: Array<{ id: number; author: string; body: string; createdAt: string }> = [];
+	for (let page = 1; ; page++) {
+		const cres = await octokit.request("GET /repos/{owner}/{repo}/issues/{issue_number}/comments", {
+			owner,
+			repo,
+			issue_number: number,
+			per_page: 100,
+			page,
+			...(signal ?? {})
+		});
+		const items = Array.isArray(cres.data) ? (cres.data as Array<Record<string, unknown>>) : [];
+		for (const c of items)
+			if (typeof c.id === "number" && typeof c.body === "string")
+				comments.push({
+					id: c.id,
+					author: String((c.user as { login?: unknown } | undefined)?.login ?? ""),
+					body: c.body,
+					createdAt: typeof c.created_at === "string" ? c.created_at : ""
+				});
+		if (items.length < 100) break;
+	}
+	return {
+		nodeId: data.node_id,
+		number: data.number,
+		title: typeof data.title === "string" ? data.title : null,
+		body: typeof data.body === "string" ? data.body : null,
+		state: typeof data.state === "string" ? data.state : "open",
+		createdAt: typeof data.created_at === "string" ? data.created_at : null,
+		closedAt: typeof data.closed_at === "string" ? data.closed_at : null,
+		labels: Array.isArray(data.labels)
+			? (data.labels as Array<Record<string, unknown>>).map((l) => String(l.name ?? "")).filter(Boolean)
+			: [],
+		comments
+	};
+}
+
+/** One issue's metadata for placeholder_delete: the comment count, the user content edit
+ * count (GraphQL-only — https://docs.github.com/en/graphql/reference/objects#issue) and
+ * the creation time. */
+async function issueMetaOf(
+	octokit: Octokit,
+	owner: string,
+	repo: string,
+	number: number,
+	signal: { signal: AbortSignal } | undefined
+): Promise<{ id: number; comments: number; userContentEdits: number; createdAt: string }> {
+	const res = (await octokit.request("POST /graphql", {
+		query: `query($owner:String!$repo:String!$number:Int!){repository(owner:$owner name:$repo){issue(number:$number){id createdAt comments{totalCount} userContentEdits{totalCount}}}}`,
+		variables: { owner, repo, number },
+		...(signal ?? {})
+	})) as { data?: unknown };
+	const data = res.data as
+		| {
+				data?: {
+					repository?: {
+						issue?: { id?: unknown; createdAt?: unknown; comments?: { totalCount?: unknown }; userContentEdits?: { totalCount?: unknown } };
+					};
+				};
+				errors?: unknown;
+		  }
+		| undefined;
+	const issue = data?.data?.repository?.issue;
+	if (data?.errors !== undefined || !issue || typeof issue.id !== "number" || typeof issue.createdAt !== "string")
+		throw new GraphqlNoDataError(
+			`issue #${number}'s metadata could not be read (${JSON.stringify(data?.errors ?? "no data")})`,
+			(data?.errors as Array<Record<string, unknown>>) ?? []
+		);
+	return {
+		id: issue.id,
+		comments: typeof issue.comments?.totalCount === "number" ? issue.comments.totalCount : 0,
+		userContentEdits: typeof issue.userContentEdits?.totalCount === "number" ? issue.userContentEdits.totalCount : 0,
+		createdAt: issue.createdAt
+	};
 }
 
 /** GET a repo's facts, or undefined when there is none (404). */
