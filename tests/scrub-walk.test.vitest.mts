@@ -1302,4 +1302,33 @@ describe("the walk's claims and recovery", () => {
 		}
 		expect(failed).toMatch(/unfinished chains at example-org\/repo/);
 	});
+
+	it("resolve also picks the unfinished chain of the same name", async () => {
+		const finished = chainFixture({ phase: "finished", movedOut: { "pending:node-9": { originalNumber: 9, resolution: "in-holding" } } });
+		const live = chainFixture({
+			movedOut: { "pending:node-9": { originalNumber: 9, resolution: "in-holding", createdAt: iso(T0) } },
+			holding: ["node-9"]
+		});
+		const h = harness(scrubFixture([finished, live]));
+		const code = scrubCommand(
+			"resolve",
+			["example-org/repo", "node-9", "--adopted", "node-9b"],
+			{ otp: { statePath: join(h.dir, "otp.json") } } as never,
+			{
+				log: () => {},
+				error: (line: string) => {
+					throw new Error(line);
+				},
+				now: () => h.clock.t,
+				readStore: (path: string) => readScrubFile(path),
+				writeStore: (path: string, state: ScrubState, expected: string) => writeScrubFile(path, state, OWNER, { expected }),
+				rename: (from: string, to: string) => renameSync(from, to),
+				readArchive: (path: string) => readFileSync(path, "utf8")
+			}
+		);
+		expect(code).toBe(0);
+		const chains = h.readState().scrubs!["scrub-1"]!.chains;
+		expect(chains[0]!.movedOut["pending:node-9"]).toBeDefined(); // the finished chain was left alone
+		expect(chains[1]!.movedOut["node-9b"]).toMatchObject({ resolution: "in-holding" }); // the live chain resolved
+	});
 });
