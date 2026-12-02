@@ -7,7 +7,7 @@
  *	@Email: <Shinrai@users.noreply.github.com>
  *	-----
  *	@Last modified by: Nate Corcoran <CLDMV> (Shinrai@users.noreply.github.com)
- *	@Last modified time: 2026-11-28T22:54:18-08:00 (1795935258)
+ *	@Last modified time: 2026-12-01T22:21:30-08:00 (1796192490)
  *	-----
  *	@Copyright: Copyright (c) 2013-2026 Catalyzed Motivation Inc. All rights reserved.
  *
@@ -28,7 +28,9 @@ import {
 	DEFAULT_MAX_FAILURES,
 	DEFAULT_MAX_LOCKOUTS,
 	SCRUB_ENTRY,
+	describeScrubUsers,
 	describeUsers,
+	scrubRecordMeaningful,
 	emptyState,
 	formatStatus,
 	generateSeed,
@@ -93,18 +95,27 @@ function status(config: ConfigLayer, rest: string[], d: OtpDeps): number {
 	const read = d.readState(statePath);
 	const known = registeredAgents(d.groups()).map((a) => a.user);
 	const users = describeUsers(read, only ? [only] : known, limitsOf(config), d.now()).filter((u) => !only || u.user === only);
+	// The scrub seed's half (design #291 §2): its own bad-code counter and short lockouts,
+	// kept separately per seed — a user locked by a scrub code shows it here, since the
+	// shared hard lock is the only part the normal block can see.
+	const scrub = describeScrubUsers(read, only ? [only] : known, limitsOf(config), d.now()).filter((u) => !only || u.user === only);
 	const configured = seedCredName(config) !== undefined;
 	const warn = versionWarning(d.versions().pkg, d.versions().deployed);
 	if (rest.includes("--json")) {
 		d.log(
 			JSON.stringify(
-				{ configured, statePath, fileStatus: read.status, users, unlockCommand: "sudo gh-broker otp unlock <user>" },
+				{ configured, statePath, fileStatus: read.status, users, scrub, unlockCommand: "sudo gh-broker otp unlock <user>" },
 				null,
 				"\t"
 			)
 		);
 	} else {
 		for (const line of formatStatus(users, { statePath, fileStatus: read.status, configured })) d.log(line);
+		for (const u of scrub.filter(scrubRecordMeaningful)) {
+			d.log(
+				`  scrub (separate seed): bad codes so far: ${u.failures} of ${u.maxFailures}, short lockouts in the last 24 h: ${u.lockoutsLast24h} of ${u.maxLockouts}${u.lockedUntil ? `, short lockout until ${u.lockedUntil}` : ""}`
+			);
+		}
 	}
 	if (warn) d.error(warn);
 	return 0;
@@ -115,10 +126,18 @@ function list(config: ConfigLayer, rest: string[], d: OtpDeps): number {
 	const statePath = statePathOf(config);
 	const read = d.readState(statePath);
 	const known = registeredAgents(d.groups()).map((a) => a.user);
-	const locked = describeUsers(read, known, limitsOf(config), d.now())
+	const locked = [
+		// The normal seed's lock state, plus the scrub seed's own short lockouts (the shared
+		// hard lock is already in the normal record).
+		...describeUsers(read, known, limitsOf(config), d.now()).map((u) => ({ scrub: false as const, ...u })),
+		...describeScrubUsers(read, known, limitsOf(config), d.now())
+			.filter((u) => u.lockedUntil !== null)
+			.map((u) => ({ scrub: true as const, ...u }))
+	]
 		.filter((u) => u.locked)
 		.map((u) => ({
 			user: u.user,
+			scrub: u.scrub,
 			corrupt: Boolean(u.corrupt),
 			hardLock: u.hardLock,
 			lockedUntil: u.lockedUntil,
@@ -134,7 +153,9 @@ function list(config: ConfigLayer, rest: string[], d: OtpDeps): number {
 			? `locked: ${statePath} is corrupt`
 			: u.hardLock
 				? `hard-locked since ${u.hardLock.since} after ${u.hardLock.lockouts} lockouts`
-				: `locked until ${u.lockedUntil}`;
+				: u.scrub
+					? `scrub-locked until ${u.lockedUntil} (the scrub seed's own lockout)`
+					: `locked until ${u.lockedUntil}`;
 		d.log(`${u.user}  ${why}  unlock: ${u.unlockCommand}`);
 	}
 	return 0;
