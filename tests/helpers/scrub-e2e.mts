@@ -64,11 +64,16 @@ export function theBudgets(): Record<string, number> {
 /** One step's result (the scrub tool returns the JSON payload). */
 export type Step = { ok: true; result: unknown } | { ok: false; error: string };
 
-/** Drive one scrub action on `client`; a refusal resolves with { ok: false }. */
+/** Drive one scrub action on `client`; a refusal resolves with { ok: false }. Each call
+ * is traced, so a hang localizes to the step that never answered. */
 export async function call(client: SocketClient, action: string, args: Record<string, unknown>): Promise<Step> {
+	console.error(`scrub-drive: ${action} ...`);
 	try {
-		return { ok: true, result: await client.call("scrub", { action, ...args }) };
+		const step = { ok: true as const, result: await client.call("scrub", { action, ...args }) };
+		console.error(`scrub-drive: ${action} ok`);
+		return step;
 	} catch (err) {
+		console.error(`scrub-drive: ${action} REFUSED: ${(err as Error).message.slice(0, 300)}`);
 		return { ok: false, error: (err as Error).message };
 	}
 }
