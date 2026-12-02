@@ -199,6 +199,87 @@ function showArchive(rest: string[], config: ConfigLayer, d: ScrubDeps): number 
 	return 0;
 }
 
+/** `sudo gh-broker scrub show-snapshot <chain>`: print the chain's snapshot kinds (root
+ * reads the 0600 store, so values are root's to see; the audit never sees them). */
+function showSnapshot(rest: string[], config: ConfigLayer, d: ScrubDeps): number {
+	const chainName = rest.find((a) => !a.startsWith("-"));
+	if (!chainName) throw new Error("name the chain: sudo gh-broker scrub show-snapshot <chain>");
+	const path = scrubStatePath(config);
+	const reading = d.readStore(path);
+	if (reading.status !== "ok") throw new Error(`no readable scrub state at ${path}`);
+	const chain = Object.values(reading.state.scrubs)
+		.flatMap((s) => s.chains)
+		.find((c) => c.oldName.toLowerCase() === chainName.toLowerCase());
+	if (!chain) throw new Error(`no chain at ${chainName} in the scrub store`);
+	if (!chain.snapshot) throw new Error(`the chain at ${chainName} has no snapshot yet — settings_snapshot runs first`);
+	d.log(
+		JSON.stringify(
+			{
+				takenAt: chain.snapshot.takenAt,
+				kinds: chain.snapshot.kinds,
+				issueState: chain.snapshot.issueState,
+				orgSecretAccess: chain.snapshot.orgSecretAccess
+			},
+			null,
+			2
+		)
+	);
+	return 0;
+}
+
+/** `sudo gh-broker scrub lock-clear <scrubId>`: clear a scrub's abandoned holding lock —
+ * refused while the store still records in-holding issues (they are holding's issues; the
+ * broker's own moved-out map is the truth the broker can check from the host). */
+function lockClear(rest: string[], config: ConfigLayer, d: ScrubDeps): number {
+	const scrubId = rest.find((a) => !a.startsWith("-"));
+	if (!scrubId) throw new Error("name the scrub: sudo gh-broker scrub lock-clear <scrubId>");
+	const path = scrubStatePath(config);
+	const seen = fileSignature(path);
+	const reading = d.readStore(path);
+	if (reading.status !== "ok") throw new Error(`no readable scrub state at ${path}`);
+	const scrub = reading.state.scrubs[scrubId];
+	if (!scrub) throw new Error(`no scrub "${scrubId}" in the scrub store`);
+	if (!scrub.holdingLock) throw new Error(`scrub ${scrubId} holds no lock on holding`);
+	const holding = scrub.chains.flatMap((c) =>
+		Object.entries(c.movedOut)
+			.filter(([, m]) => m.resolution === "in-holding" || m.resolution === "returned")
+			.map(([nodeId, m]) => `${c.oldName} #${m.originalNumber} (${nodeId})`)
+	);
+	if (holding.length > 0)
+		throw new Error(
+			`holding still has issue(s) of this scrub's (${holding.join(", ")}) — lock-clear is refused while holding has issues; transfer them back or abort first`
+		);
+	d.writeStore(path, { ...reading.state, scrubs: { ...reading.state.scrubs, [scrubId]: { ...scrub, holdingLock: null } } }, seen);
+	manualLine(config, `scrub ${scrubId}: the abandoned holding lock (acquired ${scrub.holdingLock.acquiredAt}) was cleared by root`);
+	d.log(
+		`cleared the holding lock of scrub ${scrubId}. The stale SCRUB-LOCK.json marker on holding needs a hand delete before the next scrub acquires.`
+	);
+	return 0;
+}
+
+/** `sudo gh-broker scrub retire <chain>`: abandon a scrub cycle — the chain goes to
+ * aborted, the guard lifts, and the holding issues stay for a later cycle. */
+function retire(rest: string[], config: ConfigLayer, d: ScrubDeps): number {
+	const chainName = rest.find((a) => !a.startsWith("-"));
+	if (!chainName) throw new Error("name the chain: sudo gh-broker scrub retire <chain>");
+	const path = scrubStatePath(config);
+	const seen = fileSignature(path);
+	const reading = d.readStore(path);
+	if (reading.status !== "ok") throw new Error(`no readable scrub state at ${path}`);
+	const matches = Object.values(reading.state.scrubs).flatMap((s) =>
+		s.chains.filter((c) => c.oldName.toLowerCase() === chainName.toLowerCase()).map((c) => ({ scrub: s, chain: c }))
+	);
+	const live = matches.filter((m) => m.chain.phase !== "finished" && m.chain.phase !== "aborted");
+	if (live.length === 0) throw new Error(`no unfinished chain at ${chainName} in the scrub store (a finished or aborted chain is history)`);
+	if (live.length > 1) throw new Error(`${live.length} unfinished chains at ${chainName} — name them apart or retire one first`);
+	const { scrub, chain } = live[0]!;
+	const chains = scrub.chains.map((c) => (c === chain ? { ...chain, phase: "aborted" as const, claim: null } : c)); // by identity
+	d.writeStore(path, { ...reading.state, scrubs: { ...reading.state.scrubs, [scrub.scrubId]: { ...scrub, chains } } }, seen);
+	manualLine(config, `${chain.oldName}: the chain was retired by root — phase aborted, the holding issues stay for a later cycle`);
+	d.log(`retired ${chainName}: phase aborted. The holding issues stay; a later cycle starts with a fresh open.`);
+	return 0;
+}
+
 /** The archive file's path for a chain (the store's own encoding, without needing a store). */
 function archiveFilePath(config: ConfigLayer, chainName: string): string {
 	return join(dirname(scrubStatePath(config)), "archive", `${encodeURIComponent(chainName)}.json`);
@@ -242,7 +323,12 @@ export function scrubCommand(command: string, rest: string[], config: ConfigLaye
 	if (command === "resume") return resume(rest, config, d);
 	if (command === "resolve") return resolve(rest, config, d);
 	if (command === "show-archive") return showArchive(rest, config, d);
-	throw new Error(`unknown scrub command "${command}" (expected "reset", "import <file>", "resume", "resolve" or "show-archive")`);
+	if (command === "show-snapshot") return showSnapshot(rest, config, d);
+	if (command === "lock-clear") return lockClear(rest, config, d);
+	if (command === "retire") return retire(rest, config, d);
+	throw new Error(
+		`unknown scrub command "${command}" (expected "reset", "import", "resume", "resolve", "show-archive", "show-snapshot", "lock-clear" or "retire")`
+	);
 }
 
 /** The cooldown the fresh store records (design #291 §3b). */
