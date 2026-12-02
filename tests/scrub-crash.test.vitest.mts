@@ -22,6 +22,10 @@
  */
 
 import { describe, expect, it } from "vitest";
+
+// The fake traces every request it serves: a hang inside a scrub call shows up as the
+// last request the daemon made before going quiet.
+process.env.GH_BROKER_FAKE_TRACE = "1";
 import type { Step } from "./helpers/scrub-e2e.mts";
 import { readFileSync, rmSync } from "node:fs";
 import { join } from "node:path";
