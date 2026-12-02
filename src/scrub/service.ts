@@ -1406,7 +1406,18 @@ export class ScrubService implements ScrubVerbs {
 					);
 				const foundChain = mine[0]!.chain;
 				if (foundChain.agent !== caller.user) refuseHere(`the chain belongs to agent ${foundChain.agent}`);
-				if (identity && identity.id !== foundChain.oldId && !(foundChain.newId !== null && identity.id === foundChain.newId))
+				// The uncertain create (attempted, its record never landed) is the one case
+				// where the live id may be neither the old nor the recorded new one: the
+				// broker's own POST landed but died before the write. repo_create's adoption
+				// verifies the live repo (created after the attempt, quieted) — refusing the
+				// session here would make that recovery unreachable (design §4c, N9's cousin).
+				const createUncertain = foundChain.create.attempted !== null && foundChain.create.confirmed === null;
+				if (
+					identity &&
+					identity.id !== foundChain.oldId &&
+					!(foundChain.newId !== null && identity.id === foundChain.newId) &&
+					!createUncertain
+				)
 					refuseHere(`the live repo (id ${identity.id}) is neither the chain's old id (${foundChain.oldId}) nor its new id`);
 				chain = { ...foundChain };
 				// The chain was found under this scrub, so the scrub record exists; fresh copies,
