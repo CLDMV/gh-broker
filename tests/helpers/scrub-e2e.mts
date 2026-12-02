@@ -206,8 +206,9 @@ export async function driveChain(drive: Drive, opts: { stopBefore?: string; skip
 
 	if (opts.stopBefore === "rebuild") return;
 
-	// The holding_delete: the original in holding goes away (its archive stays).
-	const holding = fake.repo("example-org/example-holding");
+	// The holding_delete: the original in holding goes away (its archive stays). The
+	// lookup is read-only — fake.repo() REPLACES a repo and would wipe the transfer.
+	const holding = fake.getRepo("example-org/example-holding") ?? fake.repo("example-org/example-holding");
 	const holdingIssue = [...holding.issues.values()].find((i) => i.number === 1);
 	if (!holdingIssue) throw new Error("the transferred issue is not on holding");
 	const held = await call(client, "holding_delete", { node: holdingIssue.node_id, scrubToken: SCRUB_TOKEN });
