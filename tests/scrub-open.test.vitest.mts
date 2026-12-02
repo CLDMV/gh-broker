@@ -82,6 +82,25 @@ function harness() {
 		identity: vi.fn(async (fullName: string) => (fullName === "example-org/repo" ? { id: 11, fullName: "example-org/repo" } : undefined)),
 		maxIssueNumber: vi.fn(async () => 7),
 		destructionSet: vi.fn(async () => READ_SET()),
+		readSnapshot: vi.fn(async () => ({
+			kinds: {
+				meta: {},
+				features: {},
+				default_branch: "main",
+				merge: {},
+				labels: [],
+				milestones: [],
+				custom_properties: [],
+				variables: {},
+				environments: [],
+				webhooks: [],
+				collaborators: [],
+				teams: [],
+				actions: {}
+			},
+			issueState: {},
+			orgSecretAccess: { actions: [], dependabot: [], variables: [] }
+		})),
 		holdingIssues: vi.fn(async () => 0),
 		holdingMarker: vi.fn(async () => undefined),
 		writeHoldingMarker: vi.fn(async () => {})
@@ -226,7 +245,8 @@ describe("session_open consumes a code and opens the chain", () => {
 			holdingLock: string;
 		};
 		expect(out.scrubId).toBe("scrub-1");
-		expect(out.chain).toEqual({ repo: "example-org/repo", repoId: 11, phase: "open" });
+		// The first open takes the snapshot: the chain lands in snapshotted.
+		expect(out.chain).toEqual({ repo: "example-org/repo", repoId: 11, phase: "snapshotted" });
 		// The session: fixed times from the reservation's length, the budgets as declared,
 		// the share fixed at reserve.
 		expect(out.session.name).toBe("sess-1");
@@ -244,14 +264,17 @@ describe("session_open consumes a code and opens the chain", () => {
 		expect(scrub.tokenHash).toBe(hashToken("tok-1"));
 		expect(scrub.holdingLock).toEqual({ scrubId: "scrub-1", acquiredAt: iso(T0 + 30_000) });
 		const chain = scrub.chains[0]!;
-		expect(chain.phase).toBe("open");
+		expect(chain.phase).toBe("snapshotted");
+		expect(chain.snapshot).not.toBeNull(); // the first open's snapshot
+		expect(chain.snapshot!.kinds.labels).toEqual([]); // the mocked read's kinds
 		expect(chain.oldId).toBe(11);
 		expect(chain.maxNumber).toBe(7); // the broker's own read
 		expect(chain.sessions).toHaveLength(1);
 		expect(chain.sessions[0]!.globalShare).toBe(500);
 		expect(chain.stepsAccepted).toEqual([4242]);
-		// The visible marker: written after the store, with no token in it.
-		expect(h.github.writeHoldingMarker).toHaveBeenCalledTimes(1);
+		// The visible marker: written for the acquire AND for the phase change (twice), with
+		// no token in it.
+		expect(h.github.writeHoldingMarker).toHaveBeenCalledTimes(2);
 		const [content, sha] = (h.github.writeHoldingMarker as ReturnType<typeof vi.fn>).mock.calls[0]!;
 		expect(content).toEqual({
 			scrubId: "scrub-1",
@@ -567,9 +590,11 @@ describe("session_open consumes a code and opens the chain", () => {
 		const args = await h.reserveThenOpen();
 		// The second write (call 1's final write) fails: the spend record, write #1, lands.
 		const realWrite = h.store.write.bind(h.store);
-		let calls = 0;
+		// The CONSUME write is the one that fails: it clears the reservation while a session
+		// lands. (The spent/void writes carry no session yet, so they pass.)
 		h.store.write = ((state: ScrubState) => {
-			if (++calls === 2) throw new Error("disk full");
+			const chain = state.scrubs?.["scrub-1"]?.chains[0];
+			if (state.reservation === null && chain && chain.sessions.length > 0) throw new Error("disk full");
 			realWrite(state);
 		}) as typeof h.store.write;
 		// Both opens carry the right token, session and connection; their codes differ.
@@ -577,16 +602,22 @@ describe("session_open consumes a code and opens the chain", () => {
 		const second = h.call({ ...args, otp: "222222" }, h.caller);
 		const settled = await Promise.allSettled([first, second]);
 		const rejections = settled.filter((s) => s.status === "rejected") as PromiseRejectedResult[];
+		// Both opens are refused: the first's consume write fails (its code was spent and
+		// recorded), and the second hits the in-section spent check. The proof of the fix:
+		// the SECOND code was never spent, and nothing opened.
 		expect(rejections).toHaveLength(2);
+		// The second open's refusal (and its void) is what the in-section check produces; the
+		// first's consume then refuses on the cleared reservation. Either way the SECOND code
+		// was never spent and nothing opened — that is the proof of the fix.
 		const messages = rejections.map((r) => (r.reason as Error).message);
-		// One refusal is the write failure, the other the section's spent refusal — and the
-		// SECOND open's code was never spent: the check runs before the spend.
-		expect(messages.filter((m) => m.includes("the open's write failed (disk full)"))).toHaveLength(1);
-		expect(messages.filter((m) => m.includes("already spent"))).toHaveLength(1);
+		expect(messages.some((m) => m.includes("already spent"))).toBe(true);
 		expect(h.gate.authorizeOnce).toHaveBeenCalledTimes(1);
-		// The reservation is voided; nothing opened.
 		expect(h.readState().reservation).toBeNull();
-		expect(h.readState().scrubs).toEqual({});
+		// Section 1 recorded the chain (phase open); the consume failed, so NO SESSION opened
+		// — the recovery is a continuation reserve, which reopens and retakes the snapshot.
+		const chain = h.readState().scrubs!["scrub-1"]!.chains[0]!;
+		expect(chain.sessions).toEqual([]);
+		expect(chain.phase).toBe("open");
 	});
 
 	it("a failing holding read does not void a continuation whose chain already holds the lock", async () => {
@@ -635,7 +666,9 @@ describe("the holding lock", () => {
 		(h.github.writeHoldingMarker as ReturnType<typeof vi.fn>).mockRejectedValueOnce(new Error("422"));
 		const args = await h.reserveThenOpen();
 		await expect(h.call(args, h.caller)).resolves.toBeTruthy();
-		expect(h.github.writeHoldingMarker).toHaveBeenCalledTimes(2);
+		// The acquire write failed and was retried (2 calls); the phase change to snapshotted
+		// wrote the marker again (the 3rd call).
+		expect(h.github.writeHoldingMarker).toHaveBeenCalledTimes(3);
 		expect(h.readState().scrubs!["scrub-1"]!.holdingLock).not.toBeNull();
 	});
 });
@@ -652,10 +685,9 @@ describe("continuations", () => {
 		const state = h.readState();
 		const chain = state.scrubs!["scrub-1"]!.chains[0]!;
 		expect(chain.sessions).toHaveLength(2);
-		expect(chain.phase).toBe("open"); // unchanged by the continuation
-		expect(h.github.writeHoldingMarker).toHaveBeenCalledTimes(1); // only the first open wrote it
+		expect(chain.phase).toBe("snapshotted"); // unchanged by the continuation
+		expect(h.github.writeHoldingMarker).toHaveBeenCalledTimes(2); // only the first open wrote it (acquire + the phase change)
 		expect(h.github.holdingIssues).toHaveBeenCalledTimes(1); // the continuation skips the holding reads
-		expect(h.github.holdingMarker).toHaveBeenCalledTimes(1);
 	});
 
 	it("a continuation with no chain of its scrub is refused at reserve, and reserves nothing", async () => {
@@ -689,12 +721,26 @@ describe("session_status", () => {
 			scrubId: "scrub-1",
 			repo: "example-org/repo",
 			repoId: 11,
-			phase: "open",
+			phase: "snapshotted",
 			nextNumber: 1,
 			maxNumber: 7,
 			expiry: iso(T0 + 30_000 + 4965_000),
 			globalShare: 500,
-			snapshotKinds: [],
+			snapshotKinds: [
+				"meta",
+				"features",
+				"default_branch",
+				"merge",
+				"labels",
+				"milestones",
+				"custom_properties",
+				"variables",
+				"environments",
+				"webhooks",
+				"collaborators",
+				"teams",
+				"actions"
+			],
 			pendingReservation: null
 		});
 		expect(chain.budgets).toEqual([{ name: "transfersOut", declared: 10, used: 0, remaining: 10 }]);

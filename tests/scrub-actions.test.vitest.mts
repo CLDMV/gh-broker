@@ -1,0 +1,468 @@
+/**
+ *
+ *	@Project: @cldmv/gh-broker
+ *	@Filename: tests/scrub-actions.test.vitest.mts
+ *	@Date: 2026-12-02T00:00:00-08:00 (1796208000)
+ *	@Author: Nate Corcoran <CLDMV>
+ *	@Email: <Shinrai@users.noreply.github.com>
+ *	-----
+ *	@Last modified by: Nate Corcoran <CLDMV> (Shinrai@users.noreply.github.com)
+ *	@Last modified time: 2026-12-02T00:00:00-08:00 (1796208000)
+ *	-----
+ *	@Copyright: Copyright (c) 2013-2026 Catalyzed Motivation Inc. All rights reserved.
+ *
+ */
+
+/**
+ * The before-the-delete actions (design #291 §4b) over a chain already in the snapshotted
+ * phase: the settings_snapshot retake with its access-granting intersection, holding_labels
+ * (create-if-absent, paced), issue_transfer_out (the node check, the record, the phase
+ * transition, late issues), abort (the lowest original first, manual.md, the crash path
+ * back to moved-out), lock_release, and the budgets — decrements under the mutex before
+ * the upstream call, refunds only where nothing was proven written, the broker-wide pacer
+ * actually pacing the writes.
+ */
+
+import { describe, it, expect, vi, beforeEach, afterEach, afterAll } from "vitest";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { join } from "node:path";
+import { ScrubService } from "../src/scrub/service.ts";
+import { ScrubStore, readScrubFile } from "../src/scrub/store.ts";
+import { hashToken } from "../src/scrub/reservations.ts";
+import { type ChainRecord, type ScrubState } from "../src/scrub/types.ts";
+import { writeScrubFile } from "../src/cli/scrub.ts";
+import type { ScrubGithub } from "../src/scrub/github.ts";
+
+const ROOT = join(process.cwd(), "tmp", "scrub-actions-tests");
+mkdirSync(ROOT, { recursive: true });
+let n = 0;
+
+const T0 = Date.parse("2026-12-01T12:00:00.000Z");
+const OWNER = { uid: process.getuid?.() ?? 0, gid: process.getgid?.() ?? 0 };
+const iso = (ms: number): string => new Date(ms).toISOString();
+
+/** The destruction set as the reads answer it (six fields read, the rest null). */
+const READ_SET = (over: Record<string, unknown> = {}) => ({
+	forks: 0,
+	pullRequests: null,
+	discussions: null,
+	wiki: false,
+	projects: 0,
+	releases: null,
+	releaseAssets: null,
+	packages: null,
+	pages: false,
+	actionsArtifacts: null,
+	securityAdvisories: null,
+	secrets: { repo: null, environment: null, dependabot: null, codespaces: null },
+	deployKeys: null,
+	stars: 2,
+	watchers: 2,
+	...over
+});
+
+const SNAPSHOT = {
+	takenAt: iso(T0),
+	kinds: {
+		meta: {},
+		features: {},
+		default_branch: "main",
+		merge: {},
+		labels: [{ name: "bug", color: "ff0000" }],
+		milestones: [{ title: "v1", state: "open" }],
+		custom_properties: [],
+		variables: {},
+		environments: [],
+		webhooks: [{ url: "https://example.com/hook" }],
+		collaborators: [{ login: "alice", role_name: "admin" }],
+		teams: [{ slug: "core", role_name: "push" }],
+		actions: {}
+	},
+	issueState: {},
+	orgSecretAccess: { actions: ["ORG_SECRET"], dependabot: [], variables: [] }
+};
+
+/** A chain in the snapshotted phase with one live session and the budgets to spend. */
+const chainFixture = (over: Partial<ChainRecord> = {}): ChainRecord => ({
+	oldId: 11,
+	oldName: "example-org/repo",
+	newId: null,
+	maxNumber: 7,
+	agent: "repo",
+	phase: "snapshotted",
+	nextNumber: 1,
+	offset: 0,
+	sessions: [
+		{
+			openedAt: iso(T0),
+			expiresAt: iso(T0 + 4_965_000),
+			declared: { transfersOut: 5, holdingMeta: 2, snapshot: 2, abortTransfers: 5 },
+			remaining: { transfersOut: 5, holdingMeta: 2, snapshot: 2, abortTransfers: 5 },
+			globalShare: 500
+		}
+	],
+	snapshot: SNAPSHOT,
+	destructionSet: READ_SET(),
+	npmAck: null,
+	delete: { attempted: null, confirmed: null },
+	create: { attempted: null, confirmed: null },
+	movedOut: {},
+	rebuilt: {},
+	placeholders: [],
+	restoreKinds: {},
+	stepsAccepted: [],
+	...over
+});
+
+const scrubFixture = (chains: ChainRecord[]): ScrubState => ({
+	version: 1,
+	clockFloorMs: T0,
+	cooldownUntilMs: 0,
+	reservation: null,
+	scrubs: {
+		"scrub-1": {
+			scrubId: "scrub-1",
+			tokenHash: hashToken("tok-1"),
+			holdingLock: { scrubId: "scrub-1", acquiredAt: iso(T0) },
+			chains
+		}
+	}
+});
+
+function harness(seedState: ScrubState | undefined = scrubFixture([chainFixture()])) {
+	const dir = mkdtempSync(join(ROOT, `case-${n++}-`));
+	const statePath = join(dir, "scrub-state.json");
+	const clock = { t: T0 };
+	const store = new ScrubStore(statePath, () => clock.t, 0);
+	const sleep = vi.fn(async (ms: number) => {
+		clock.t += ms;
+	});
+	const gate = { authorizeOnce: vi.fn(() => ({ otp: "single-use" as const })), lastScrubStep: vi.fn(() => 4242) };
+	const github: ScrubGithub = {
+		identity: vi.fn(async (fullName: string) => (fullName === "example-org/repo" ? { id: 11, fullName: "example-org/repo" } : undefined)),
+		maxIssueNumber: vi.fn(async () => 7),
+		destructionSet: vi.fn(async () => READ_SET()),
+		readSnapshot: vi.fn(async () => ({ ...SNAPSHOT, kinds: { ...SNAPSHOT.kinds, labels: [{ name: "retake", color: "00ff00" }] } })),
+		openIssues: vi.fn(async () => ({ count: 2, lowest: 4 })),
+		issueNode: vi.fn(async () => ({ nodeId: "node-4", repoId: 11 })),
+		transferIssueToHolding: vi.fn(async () => ({ nodeId: "node-4-in-holding", number: 1 })),
+		transferNode: vi.fn(async () => ({ number: 9 })),
+		repoNodeId: vi.fn(async () => "holding-node"),
+		holdingLabels: vi.fn(async () => []),
+		holdingMilestones: vi.fn(async () => []),
+		createHoldingLabel: vi.fn(async () => {}),
+		createHoldingMilestone: vi.fn(async () => {}),
+		holdingIssues: vi.fn(async () => 0),
+		holdingMarker: vi.fn(async () => ({ sha: "m1", content: { scrubId: "scrub-1", tokenHash: hashToken("tok-1") } })),
+		writeHoldingMarker: vi.fn(async () => {}),
+		deleteHoldingMarker: vi.fn(async () => {}),
+		repoDelete: vi.fn(async () => {}),
+		npmProvenance: vi.fn(async () => ({ provenance: false, packages: [] }))
+	};
+	const repoIds = { holdingId: 2, protectedIds: new Set([1, 2]) };
+	const service = new ScrubService(
+		store,
+		() => repoIds,
+		() => undefined,
+		{ gate, github, now: () => clock.t, sleep }
+	);
+	const caller = { user: "repo", connection: "c1a2b3c4d5e6f7a8" };
+	const call = (args: Record<string, unknown>, who: { user: string; connection?: string } = caller): Promise<unknown> =>
+		service.handle(args, who).then((o) => o.result);
+	/** Seed the store file directly (as the CLI would write it), then make the store re-read it. */
+	const seed = (state: ScrubState): void => {
+		writeScrubFile(statePath, state, OWNER);
+		store.read();
+	};
+	if (seedState !== undefined) seed(seedState);
+	const readState = (): ScrubState => readScrubFile(statePath).state;
+	return { dir, statePath, clock, store, sleep, gate, github, service, caller, call, seed, readState };
+}
+
+const actionArgs = (over: Record<string, unknown> = {}): Record<string, unknown> => ({ scrubToken: "tok-1", ...over });
+
+beforeEach(() => {
+	vi.spyOn(console, "log").mockImplementation(() => {});
+	vi.spyOn(console, "error").mockImplementation(() => {});
+});
+afterEach(() => {
+	vi.restoreAllMocks();
+});
+afterAll(() => {
+	rmSync(ROOT, { recursive: true, force: true });
+});
+
+describe("settings_snapshot", () => {
+	it("retakes the snapshot and intersects the access-granting kinds with the open-time one", async () => {
+		const h = harness();
+		// The retake reads a collaborator the open-time snapshot never had: it must not widen access.
+		(h.github.readSnapshot as ReturnType<typeof vi.fn>).mockResolvedValue({
+			...SNAPSHOT,
+			kinds: {
+				...SNAPSHOT.kinds,
+				labels: [{ name: "retake", color: "00ff00" }],
+				collaborators: [
+					{ login: "alice", role_name: "admin" },
+					{ login: "mallory", role_name: "admin" }
+				]
+			}
+		});
+		const out = (await h.call(actionArgs({ action: "settings_snapshot" }))) as {
+			retaken: boolean;
+			accessGranting?: Record<string, number>;
+		};
+		expect(out.retaken).toBe(true);
+		expect(out.accessGranting).toEqual({ collaborators: 1, teams: 1, webhooks: 1 });
+		const chain = h.readState().scrubs!["scrub-1"]!.chains[0]!;
+		expect((chain.snapshot!.kinds.collaborators as unknown[]).map((c) => (c as { login: string }).login)).toEqual(["alice"]);
+		expect((chain.snapshot!.kinds.labels as unknown[]).map((l) => (l as { name: string }).name)).toEqual(["retake"]); // the non-granting kinds replace
+		// The budget: one op spent on the live session.
+		expect(chain.sessions[0]!.remaining.snapshot).toBe(1);
+	});
+
+	it("a failed read refunds the op and leaves the snapshot as it was", async () => {
+		const h = harness();
+		(h.github.readSnapshot as ReturnType<typeof vi.fn>).mockRejectedValueOnce(new Error("502"));
+		await expect(h.call(actionArgs({ action: "settings_snapshot" }))).rejects.toThrow(/the snapshot read failed.*refunded/);
+		const chain = h.readState().scrubs!["scrub-1"]!.chains[0]!;
+		expect((chain.snapshot!.kinds.labels as unknown[]).map((l) => (l as { name: string }).name)).toEqual(["bug"]); // unchanged
+		expect(chain.sessions[0]!.remaining.snapshot).toBe(2); // refunded
+	});
+
+	it("refuses once a delete is recorded, and outside the snapshotted/moved-out phases", async () => {
+		const h = harness(scrubFixture([chainFixture({ phase: "moved-out", delete: { attempted: iso(T0), confirmed: null } })]));
+		await expect(h.call(actionArgs({ action: "settings_snapshot" }))).rejects.toThrow(/a delete is already recorded/);
+		// A phase outside snapshotted/moved-out, with no delete record: the phase refusal.
+		const h2 = harness(scrubFixture([chainFixture({ phase: "open" })]));
+		await expect(h2.call(actionArgs({ action: "settings_snapshot" }))).rejects.toThrow(/snapshotted or moved-out phase/);
+	});
+});
+
+describe("holding_labels", () => {
+	it("creates the snapshot's labels and milestones that holding lacks, paced", async () => {
+		const h = harness();
+		const out = (await h.call(actionArgs({ action: "holding_labels" }))) as { created: number };
+		expect(out.created).toBe(2);
+		expect(h.github.createHoldingLabel).toHaveBeenCalledWith({ name: "bug", color: "ff0000" });
+		expect(h.github.createHoldingMilestone).toHaveBeenCalledWith({ title: "v1", state: "open" });
+		// The writes were paced: the pacer slept before them (the 7.2 s interval at 500/h).
+		expect(h.sleep).toHaveBeenCalled();
+		const chain = h.readState().scrubs!["scrub-1"]!.chains[0]!;
+		expect(chain.sessions[0]!.remaining.holdingMeta).toBe(1);
+	});
+
+	it("skips what holding already has, and refunds a create that proved nothing was written", async () => {
+		const h = harness();
+		(h.github.holdingLabels as ReturnType<typeof vi.fn>).mockResolvedValue([{ name: "bug" }]);
+		(h.github.createHoldingMilestone as ReturnType<typeof vi.fn>).mockRejectedValueOnce(
+			Object.assign(new Error("already_exists"), { status: 422 })
+		);
+		await expect(h.call(actionArgs({ action: "holding_labels" }))).rejects.toThrow(/the milestone "v1" could not be created.*refunded/);
+		expect(h.github.createHoldingLabel).not.toHaveBeenCalled(); // the label was already there
+		const chain = h.readState().scrubs!["scrub-1"]!.chains[0]!;
+		expect(chain.sessions[0]!.remaining.holdingMeta).toBe(2); // refunded
+	});
+
+	it("runs in the snapshotted phase only, with the lock held", async () => {
+		const h = harness(scrubFixture([chainFixture({ phase: "moved-out" })]));
+		await expect(h.call(actionArgs({ action: "holding_labels" }))).rejects.toThrow(/snapshotted phase/);
+		const h2 = harness(scrubFixture([{ ...chainFixture() }]));
+		h2.seed({
+			...scrubFixture([chainFixture()]),
+			scrubs: { "scrub-1": { ...scrubFixture([chainFixture()]).scrubs!["scrub-1"]!, holdingLock: null } }
+		});
+		await expect(h2.call(actionArgs({ action: "holding_labels" }))).rejects.toThrow(/holding lock is not held/);
+	});
+});
+
+describe("issue_transfer_out", () => {
+	it("transfers the lowest open issue after checking its repository id, and records it", async () => {
+		const h = harness();
+		const out = (await h.call(actionArgs({ action: "issue_transfer_out" }))) as {
+			transferred: number;
+			numberInHolding: number;
+			phase: string;
+		};
+		expect(out).toMatchObject({ transferred: 4, numberInHolding: 1, phase: "snapshotted" });
+		expect(h.github.issueNode).toHaveBeenCalledWith("example-org/repo", 4);
+		const chain = h.readState().scrubs!["scrub-1"]!.chains[0]!;
+		expect(chain.movedOut["node-4-in-holding"]).toEqual({ originalNumber: 4, resolution: "in-holding" });
+		expect(chain.maxNumber).toBe(7);
+		expect(chain.sessions[0]!.remaining.transfersOut).toBe(4);
+	});
+
+	it("the broker-wide pacer spaces the writes: a second transfer waits the interval", async () => {
+		const h = harness();
+		(h.github.openIssues as ReturnType<typeof vi.fn>).mockResolvedValue({ count: 5, lowest: 4 });
+		(h.github.transferIssueToHolding as ReturnType<typeof vi.fn>).mockResolvedValue({ nodeId: "n1", number: 1 });
+		await h.call(actionArgs({ action: "issue_transfer_out" })); // the first write: no wait (cold pacer)
+		const sleepsBefore = (h.sleep as ReturnType<typeof vi.fn>).mock.calls.length;
+		await h.call(actionArgs({ action: "issue_transfer_out" })); // the second: the interval since the first
+		const waits = (h.sleep as ReturnType<typeof vi.fn>).mock.calls.slice(sleepsBefore).map((c) => c[0]);
+		expect(waits.some((ms) => ms === 7_200)).toBe(true); // 3600 s / 500 per hour
+	});
+
+	it("moves the chain to moved-out once the session repo has zero open issues, and updates the marker", async () => {
+		const h = harness();
+		(h.github.openIssues as ReturnType<typeof vi.fn>)
+			.mockResolvedValueOnce({ count: 1, lowest: 4 })
+			.mockResolvedValueOnce({ count: 0, lowest: undefined });
+		const out = (await h.call(actionArgs({ action: "issue_transfer_out" }))) as { phase: string };
+		expect(out.phase).toBe("moved-out");
+		const chain = h.readState().scrubs!["scrub-1"]!.chains[0]!;
+		expect(chain.phase).toBe("moved-out");
+		// The phase change updated the marker, with the sha read at the write.
+		const [content, sha] = (h.github.writeHoldingMarker as ReturnType<typeof vi.fn>).mock.calls.at(-1)!;
+		expect(content).toMatchObject({ scrubId: "scrub-1", chains: [{ repo: "example-org/repo", phase: "moved-out" }] });
+		expect(sha).toBe("m1");
+	});
+
+	it("a late issue in moved-out raises maxNumber", async () => {
+		const h = harness(
+			scrubFixture([chainFixture({ phase: "moved-out", movedOut: { "node-1": { originalNumber: 1, resolution: "in-holding" } } })])
+		);
+		(h.github.openIssues as ReturnType<typeof vi.fn>).mockResolvedValue({ count: 1, lowest: 9 });
+		(h.github.issueNode as ReturnType<typeof vi.fn>).mockResolvedValue({ nodeId: "node-9", repoId: 11 });
+		(h.github.transferIssueToHolding as ReturnType<typeof vi.fn>).mockResolvedValue({ nodeId: "node-9-in-holding", number: 2 });
+		await h.call(actionArgs({ action: "issue_transfer_out" }));
+		const chain = h.readState().scrubs!["scrub-1"]!.chains[0]!;
+		expect(chain.maxNumber).toBe(9);
+		expect(chain.phase).toBe("moved-out");
+	});
+
+	it("a node outside the chain's repo refunds and refuses", async () => {
+		const h = harness();
+		(h.github.issueNode as ReturnType<typeof vi.fn>).mockResolvedValue({ nodeId: "node-4", repoId: 99 });
+		await expect(h.call(actionArgs({ action: "issue_transfer_out" }))).rejects.toThrow(/repository is id 99, not the chain's old id 11/);
+		const chain = h.readState().scrubs!["scrub-1"]!.chains[0]!;
+		expect(chain.sessions[0]!.remaining.transfersOut).toBe(5); // refunded
+		expect(Object.keys(chain.movedOut)).toEqual([]);
+	});
+
+	it("a repo with zero open issues moves to moved-out without spending the budget", async () => {
+		const h = harness();
+		(h.github.openIssues as ReturnType<typeof vi.fn>).mockResolvedValue({ count: 0, lowest: undefined });
+		const out = (await h.call(actionArgs({ action: "issue_transfer_out" }))) as { transferred: number; phase: string };
+		expect(out).toMatchObject({ transferred: 0, phase: "moved-out" });
+		const chain = h.readState().scrubs!["scrub-1"]!.chains[0]!;
+		expect(chain.sessions[0]!.remaining.transfersOut).toBe(5);
+	});
+
+	it("a budget at zero refuses before anything runs", async () => {
+		const h = harness(
+			scrubFixture([
+				chainFixture({
+					sessions: [
+						{
+							openedAt: iso(T0),
+							expiresAt: iso(T0 + 4_965_000),
+							declared: { transfersOut: 1 },
+							remaining: { transfersOut: 0 },
+							globalShare: 500
+						}
+					]
+				})
+			])
+		);
+		await expect(h.call(actionArgs({ action: "issue_transfer_out" }))).rejects.toThrow(/transfersOut budget is at zero/);
+		expect(h.github.issueNode).not.toHaveBeenCalled();
+	});
+});
+
+describe("abort", () => {
+	const seedWithIssues = (): ScrubState =>
+		scrubFixture([
+			chainFixture({
+				phase: "moved-out",
+				movedOut: { "node-a": { originalNumber: 4, resolution: "in-holding" }, "node-b": { originalNumber: 2, resolution: "in-holding" } }
+			})
+		]);
+
+	it("returns the lowest original number first, records it, and writes manual.md", async () => {
+		const h = harness(seedWithIssues());
+		const out = (await h.call(actionArgs({ action: "abort" }))) as { returned: number; numberAfterReturn: number; phase: string };
+		expect(out).toMatchObject({ returned: 2, numberAfterReturn: 9, phase: "moved-out" });
+		expect(h.github.transferNode).toHaveBeenCalledWith("node-b"); // the lowest original (2) first
+		const chain = h.readState().scrubs!["scrub-1"]!.chains[0]!;
+		expect(chain.movedOut["node-b"]).toEqual({ originalNumber: 2, resolution: "returned" });
+		expect(chain.sessions[0]!.remaining.abortTransfers).toBe(4);
+		const manual = readFileSync(join(h.dir, "manual.md"), "utf8");
+		expect(manual).toContain("issue #2 returned as #9 (references to #2 break)");
+	});
+
+	it("goes to aborted when nothing in-holding is left", async () => {
+		const h = harness(seedWithIssues());
+		(h.github.transferNode as ReturnType<typeof vi.fn>).mockResolvedValue({ number: 9 });
+		await h.call(actionArgs({ action: "abort" })); // node-b
+		const out = (await h.call(actionArgs({ action: "abort" }))) as { returned: number; phase: string };
+		expect(out).toMatchObject({ returned: 4, phase: "aborted" });
+		const chain = h.readState().scrubs!["scrub-1"]!.chains[0]!;
+		expect(chain.phase).toBe("aborted");
+		const [content] = (h.github.writeHoldingMarker as ReturnType<typeof vi.fn>).mock.calls.at(-1)!;
+		expect(content).toMatchObject({ chains: [{ repo: "example-org/repo", phase: "aborted" }] });
+	});
+
+	it("an abort with nothing to return takes a finished chain straight to aborted", async () => {
+		const h = harness();
+		const out = (await h.call(actionArgs({ action: "abort" }))) as { returned: number; phase: string };
+		expect(out.phase).toBe("aborted");
+	});
+
+	it("the crash path: a delete recorded as attempted whose repo still exists with zero issues goes back to moved-out", async () => {
+		const h = harness(
+			scrubFixture([
+				chainFixture({
+					phase: "moved-out",
+					delete: { attempted: iso(T0), confirmed: null },
+					movedOut: { "node-a": { originalNumber: 4, resolution: "in-holding" } }
+				})
+			])
+		);
+		(h.github.openIssues as ReturnType<typeof vi.fn>).mockResolvedValue({ count: 0, lowest: undefined }); // the crash check sees zero issues
+		await h.call(actionArgs({ action: "abort" }));
+		const chain = h.readState().scrubs!["scrub-1"]!.chains[0]!;
+		expect(chain.delete).toEqual({ attempted: null, confirmed: null }); // back to moved-out's record
+		expect(chain.movedOut["node-a"]).toEqual({ originalNumber: 4, resolution: "returned" });
+	});
+
+	it("the crash path refuses when the repo is gone (the delete landed) or issues remain", async () => {
+		const h = harness(scrubFixture([chainFixture({ phase: "moved-out", delete: { attempted: iso(T0), confirmed: null } })]));
+		(h.github.identity as ReturnType<typeof vi.fn>).mockResolvedValue(undefined);
+		await expect(h.call(actionArgs({ action: "abort" }))).rejects.toThrow(/the delete landed.*crash recovery confirms it/);
+		const h2 = harness(scrubFixture([chainFixture({ phase: "moved-out", delete: { attempted: iso(T0), confirmed: null } })]));
+		(h2.github.openIssues as ReturnType<typeof vi.fn>).mockResolvedValue({ count: 3, lowest: 4 });
+		await expect(h2.call(actionArgs({ action: "abort" }))).rejects.toThrow(/does not go back to moved-out/);
+	});
+
+	it("refuses once the delete is confirmed", async () => {
+		const h = harness(scrubFixture([chainFixture({ phase: "deleted", delete: { attempted: iso(T0), confirmed: iso(T0) } })]));
+		await expect(h.call(actionArgs({ action: "abort" }))).rejects.toThrow(/the delete is confirmed/);
+	});
+
+	it("a failed transfer back refunds when nothing was proven written", async () => {
+		const h = harness(seedWithIssues());
+		(h.github.transferNode as ReturnType<typeof vi.fn>).mockRejectedValueOnce(Object.assign(new Error("not found"), { status: 404 }));
+		await expect(h.call(actionArgs({ action: "abort" }))).rejects.toThrow(/nothing was written, and the op is refunded/);
+		const chain = h.readState().scrubs!["scrub-1"]!.chains[0]!;
+		expect(chain.sessions[0]!.remaining.abortTransfers).toBe(5); // refunded
+	});
+});
+
+describe("lock_release", () => {
+	it("releases the lock from a zero-issue holding with every chain finished or aborted, and deletes the marker", async () => {
+		const h = harness(scrubFixture([chainFixture({ phase: "aborted" })]));
+		const out = (await h.call(actionArgs({ action: "lock_release" }))) as { released: string };
+		expect(out.released).toBe("scrub-1");
+		expect(h.readState().scrubs!["scrub-1"]!.holdingLock).toBeNull();
+		expect(h.github.deleteHoldingMarker).toHaveBeenCalledWith("m1");
+	});
+
+	it("refuses while holding has issues or a chain is unfinished", async () => {
+		const h = harness(scrubFixture([chainFixture({ phase: "aborted" })]));
+		(h.github.holdingIssues as ReturnType<typeof vi.fn>).mockResolvedValueOnce(3);
+		await expect(h.call(actionArgs({ action: "lock_release" }))).rejects.toThrow(/has at least 3 open issue/);
+		const h2 = harness(scrubFixture([chainFixture({ phase: "moved-out" })]));
+		await expect(h2.call(actionArgs({ action: "lock_release" }))).rejects.toThrow(/unfinished chains \(example-org\/repo in moved-out\)/);
+		expect(h2.readState().scrubs!["scrub-1"]!.holdingLock).not.toBeNull();
+	});
+});

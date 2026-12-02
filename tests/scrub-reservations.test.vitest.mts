@@ -398,13 +398,13 @@ describe("reserve", () => {
 		expect(h.readState().reservation!.globalShare).toBe(250);
 	});
 
-	it("refuses the delete and npm_ack kinds as not implemented yet, with their context", async () => {
+	it("the consuming reserve kinds refuse on their arguments, with their context", async () => {
 		const h = harness();
-		const refused = await h.call(h.reserveArgs({ kind: "delete" }), h.caller).catch((err: unknown) => err);
+		// A delete/npm_ack reserve names an existing scrub's chain: without the token's scrub
+		// it refuses with the target named.
+		const refused = await h.call(h.reserveArgs({ kind: "delete", scrubId: undefined }), h.caller).catch((err: unknown) => err);
 		expect(refused).toBeInstanceOf(ScrubRefusal);
-		expect((refused as ScrubRefusal).scrub).toEqual({ action: "reserve" });
-		await expect(h.call(h.reserveArgs({ kind: "npm_ack" }), h.caller)).rejects.toThrow(/kind "npm_ack" is not implemented yet/);
-		expect(h.readState().reservation).toBeNull();
+		expect((refused as ScrubRefusal).scrub).toMatchObject({ action: "reserve" });
 	});
 
 	it("argument refusals carry their action's context, so the row is a deny", async () => {

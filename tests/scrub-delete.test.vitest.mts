@@ -1,0 +1,445 @@
+/**
+ *
+ *	@Project: @cldmv/gh-broker
+ *	@Filename: tests/scrub-delete.test.vitest.mts
+ *	@Date: 2026-12-02T00:00:00-08:00 (1796208000)
+ *	@Author: Nate Corcoran <CLDMV>
+ *	@Email: <Shinrai@users.noreply.github.com>
+ *	-----
+ *	@Last modified by: Nate Corcoran <CLDMV> (Shinrai@users.noreply.github.com)
+ *	@Last modified time: 2026-12-02T00:00:00-08:00 (1796208000)
+ *	-----
+ *	@Copyright: Copyright (c) 2013-2026 Catalyzed Motivation Inc. All rights reserved.
+ *
+ */
+
+/**
+ * The delete and npm_ack path (design #291 §3b/§5/§6): the consuming reserves (phase
+ * moved-out, the live id = the old id, the registry check), `repo_delete` (the §5 checks in
+ * order with nothing spent before the code, `attempted`, the TOCTOU re-check, the DELETE,
+ * `confirmed`, and the crash path: a 404 confirms, a 200 allows one retry with a fresh
+ * reservation), the npm_ack consume, and a destruction set that grows between reserve and
+ * consume.
+ */
+
+import { describe, it, expect, vi, beforeEach, afterEach, afterAll } from "vitest";
+import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
+import { join } from "node:path";
+import { ScrubService } from "../src/scrub/service.ts";
+import { ScrubStore, readScrubFile } from "../src/scrub/store.ts";
+import { hashToken } from "../src/scrub/reservations.ts";
+import { type ScrubState } from "../src/scrub/types.ts";
+import { writeScrubFile } from "../src/cli/scrub.ts";
+import type { ScrubGithub } from "../src/scrub/github.ts";
+
+const ROOT = join(process.cwd(), "tmp", "scrub-delete-tests");
+mkdirSync(ROOT, { recursive: true });
+let n = 0;
+
+const T0 = Date.parse("2026-12-01T12:00:00.000Z");
+const OWNER = { uid: process.getuid?.() ?? 0, gid: process.getgid?.() ?? 0 };
+const iso = (ms: number): string => new Date(ms).toISOString();
+
+const READ_SET = (over: Record<string, unknown> = {}) => ({
+	forks: 0,
+	pullRequests: null,
+	discussions: null,
+	wiki: false,
+	projects: 0,
+	releases: null,
+	releaseAssets: null,
+	packages: null,
+	pages: false,
+	actionsArtifacts: null,
+	securityAdvisories: null,
+	secrets: { repo: null, environment: null, dependabot: null, codespaces: null },
+	deployKeys: null,
+	stars: 2,
+	watchers: 2,
+	...over
+});
+
+const SNAPSHOT = {
+	takenAt: iso(T0),
+	kinds: { labels: [] },
+	issueState: {},
+	orgSecretAccess: { actions: [], dependabot: [], variables: [] }
+};
+
+/** A chain in the moved-out phase: issues transferred, the snapshot taken, no session expiry soon. */
+const chainFixture = (over: Record<string, unknown> = {}): Record<string, unknown> => ({
+	oldId: 11,
+	oldName: "example-org/repo",
+	newId: null,
+	maxNumber: 7,
+	agent: "repo",
+	phase: "moved-out",
+	nextNumber: 1,
+	offset: 0,
+	sessions: [
+		{
+			openedAt: iso(T0),
+			expiresAt: iso(T0 + 4_965_000),
+			declared: { transfersOut: 5 },
+			remaining: { transfersOut: 2 },
+			globalShare: 500
+		}
+	],
+	snapshot: SNAPSHOT,
+	destructionSet: READ_SET(),
+	npmAck: null,
+	delete: { attempted: null, confirmed: null },
+	create: { attempted: null, confirmed: null },
+	movedOut: { "node-1": { originalNumber: 1, resolution: "in-holding" }, "node-4": { originalNumber: 4, resolution: "in-holding" } },
+	rebuilt: {},
+	placeholders: [],
+	restoreKinds: {},
+	stepsAccepted: [],
+	...over
+});
+
+function harness(seedChain: Record<string, unknown> = chainFixture()) {
+	const dir = mkdtempSync(join(ROOT, `case-${n++}-`));
+	const statePath = join(dir, "scrub-state.json");
+	const clock = { t: T0 };
+	const store = new ScrubStore(statePath, () => clock.t, 0);
+	const sleep = vi.fn(async (ms: number) => {
+		clock.t += ms;
+	});
+	const gate = { authorizeOnce: vi.fn(() => ({ otp: "single-use" as const })), lastScrubStep: vi.fn(() => 4242) };
+	const github: ScrubGithub = {
+		identity: vi.fn(async (fullName: string) => (fullName === "example-org/repo" ? { id: 11, fullName: "example-org/repo" } : undefined)),
+		maxIssueNumber: vi.fn(async () => 7),
+		destructionSet: vi.fn(async () => READ_SET()),
+		readSnapshot: vi.fn(async () => ({
+			...SNAPSHOT,
+			kinds: { labels: [] },
+			issueState: {},
+			orgSecretAccess: { actions: [], dependabot: [], variables: [] }
+		})),
+		openIssues: vi.fn(async () => ({ count: 0, lowest: undefined })),
+		issueNode: vi.fn(async () => ({ nodeId: "node-4", repoId: 11 })),
+		transferIssueToHolding: vi.fn(async () => ({ nodeId: "n", number: 1 })),
+		transferNode: vi.fn(async () => ({ number: 9 })),
+		repoNodeId: vi.fn(async () => "holding-node"),
+		holdingLabels: vi.fn(async () => []),
+		holdingMilestones: vi.fn(async () => []),
+		createHoldingLabel: vi.fn(async () => {}),
+		createHoldingMilestone: vi.fn(async () => {}),
+		holdingIssues: vi.fn(async () => 0),
+		holdingMarker: vi.fn(async () => ({ sha: "m1", content: { scrubId: "scrub-1", tokenHash: hashToken("tok-1") } })),
+		writeHoldingMarker: vi.fn(async () => {}),
+		deleteHoldingMarker: vi.fn(async () => {}),
+		repoDelete: vi.fn(async () => {}),
+		npmProvenance: vi.fn(async () => ({ provenance: false, packages: [] }))
+	};
+	const repoIds = { holdingId: 2, protectedIds: new Set([1, 2]) };
+	const service = new ScrubService(
+		store,
+		() => repoIds,
+		() => undefined,
+		{ gate, github, now: () => clock.t, sleep }
+	);
+	const caller = { user: "repo", connection: "c1a2b3c4d5e6f7a8" };
+	const call = (args: Record<string, unknown>, who: { user: string; connection?: string } = caller): Promise<unknown> =>
+		service.handle(args, who).then((o) => o.result);
+	const state: ScrubState = {
+		version: 1,
+		clockFloorMs: T0,
+		cooldownUntilMs: 0,
+		reservation: null,
+		scrubs: {
+			"scrub-1": {
+				scrubId: "scrub-1",
+				tokenHash: hashToken("tok-1"),
+				holdingLock: { scrubId: "scrub-1", acquiredAt: iso(T0) },
+				chains: [seedChain as never]
+			}
+		}
+	};
+	writeScrubFile(statePath, state, OWNER);
+	store.read();
+	const readState = (): ScrubState => readScrubFile(statePath).state;
+	/** A consuming reserve, then the arguments for its consume. */
+	const reserveConsuming = async (kind: "delete" | "npm_ack", over: Record<string, unknown> = {}) => {
+		await call({ action: "reserve", kind, owner: "example-org", repo: "repo", session: "sess-1", scrubToken: "tok-1", ...over });
+		const { id } = readState().reservation!;
+		return {
+			action: kind === "delete" ? "repo_delete" : "npm_ack",
+			reservationId: id,
+			otp: "123456",
+			session: "sess-1",
+			scrubToken: "tok-1",
+			...over
+		};
+	};
+	return { dir, statePath, clock, store, sleep, gate, github, service, caller, call, readState, reserveConsuming };
+}
+
+beforeEach(() => {
+	vi.spyOn(console, "log").mockImplementation(() => {});
+	vi.spyOn(console, "error").mockImplementation(() => {});
+});
+afterEach(() => {
+	vi.restoreAllMocks();
+});
+afterAll(() => {
+	rmSync(ROOT, { recursive: true, force: true });
+});
+
+describe("the consuming reserves", () => {
+	it("a delete reserve records the reservation and the chain's npm-provenance state", async () => {
+		const h = harness();
+		(h.github.npmProvenance as ReturnType<typeof vi.fn>).mockResolvedValue({ provenance: true, packages: ["@example/pkg"] });
+		const out = (await h.call({
+			action: "reserve",
+			kind: "delete",
+			owner: "example-org",
+			repo: "repo",
+			session: "sess-1",
+			scrubToken: "tok-1"
+		})) as {
+			summary: string[];
+			detail: Record<string, unknown>;
+		};
+		expect(out.summary[0]).toMatch(/^SCRUB DELETE example-org\/repo \(id 11\) — reservation /);
+		expect(out.detail).toMatchObject({ kind: "delete", npmProvenance: true });
+		const state = h.readState();
+		expect(state.reservation).toMatchObject({ kind: "delete", repoId: 11, npmProvenance: true });
+		expect(state.scrubs!["scrub-1"]!.chains[0]!.npmProvenance).toBe(true);
+	});
+
+	it("an npm_ack reserve checks the registry: a package with provenance must be in the list", async () => {
+		const h = harness();
+		(h.github.npmProvenance as ReturnType<typeof vi.fn>).mockResolvedValue({ provenance: true, packages: ["@example/pkg"] });
+		await expect(
+			h.call({
+				action: "reserve",
+				kind: "npm_ack",
+				owner: "example-org",
+				repo: "repo",
+				session: "sess-1",
+				scrubToken: "tok-1",
+				packages: ["other"]
+			})
+		).rejects.toThrow(/leaves out @example\/pkg/);
+		await expect(
+			h.call({
+				action: "reserve",
+				kind: "npm_ack",
+				owner: "example-org",
+				repo: "repo",
+				session: "sess-1",
+				scrubToken: "tok-1",
+				packages: ["@example/pkg"]
+			})
+		).resolves.toBeTruthy();
+	});
+
+	it("the npm_ack packages argument is required, and both kinds refuse outside moved-out", async () => {
+		const h = harness();
+		await expect(
+			h.call({
+				action: "reserve",
+				kind: "npm_ack",
+				owner: "example-org",
+				repo: "repo",
+				session: "sess-1",
+				scrubToken: "tok-1",
+				packages: []
+			})
+		).rejects.toThrow(/needs "packages"/);
+		const h2 = harness(chainFixture({ phase: "snapshotted" }));
+		await expect(
+			h2.call({ action: "reserve", kind: "delete", owner: "example-org", repo: "repo", session: "sess-1", scrubToken: "tok-1" })
+		).rejects.toThrow(/runs in the moved-out phase/);
+		const h3 = harness(chainFixture({ phase: "snapshotted" }));
+		await expect(
+			h3.call({
+				action: "reserve",
+				kind: "npm_ack",
+				owner: "example-org",
+				repo: "repo",
+				session: "sess-1",
+				scrubToken: "tok-1",
+				packages: ["p"]
+			})
+		).rejects.toThrow(/runs in the moved-out phase/);
+	});
+
+	it("the live id must be the chain's old id (H6: a delete naming the recreated repo is refused)", async () => {
+		const h = harness();
+		(h.github.identity as ReturnType<typeof vi.fn>).mockResolvedValue({ id: 99, fullName: "example-org/repo" });
+		await expect(
+			h.call({ action: "reserve", kind: "delete", owner: "example-org", repo: "repo", session: "sess-1", scrubToken: "tok-1" })
+		).rejects.toThrow(/is id 99, not the chain's old id 11/);
+	});
+
+	it("the reserve's crash path: a delete recorded as attempted whose repo is gone confirms it", async () => {
+		const h = harness(chainFixture({ delete: { attempted: iso(T0), confirmed: null } }));
+		(h.github.identity as ReturnType<typeof vi.fn>).mockResolvedValue(undefined); // the GET 404s: the delete landed
+		await expect(
+			h.call({ action: "reserve", kind: "delete", owner: "example-org", repo: "repo", session: "sess-1", scrubToken: "tok-1" })
+		).rejects.toThrow(/the crash recovery confirmed it.*repo_create/);
+		const chain = h.readState().scrubs!["scrub-1"]!.chains[0]!;
+		expect(chain.phase).toBe("deleted");
+		expect(chain.delete.confirmed).not.toBeNull();
+	});
+
+	it("the reserve's crash path allows one retry while the repo is still there", async () => {
+		const h = harness(chainFixture({ delete: { attempted: iso(T0), confirmed: null } }));
+		// identity still resolves (a 200): the retry reserve runs.
+		await expect(
+			h.call({ action: "reserve", kind: "delete", owner: "example-org", repo: "repo", session: "sess-1", scrubToken: "tok-1" })
+		).resolves.toBeTruthy();
+	});
+});
+
+describe("repo_delete", () => {
+	it("consumes the code, records attempted, re-checks, deletes, and confirms", async () => {
+		const h = harness();
+		const args = await h.reserveConsuming("delete");
+		const out = (await h.call(args)) as { deleted: string; phase: string };
+		expect(out).toEqual({ deleted: "example-org/repo", repoId: 11, phase: "deleted" });
+		// The code: spent through the gate with notBefore = the reservation's createdAt.
+		const createdAt = h.readState().scrubs!["scrub-1"]!.chains[0]!.delete.confirmed;
+		expect(createdAt).not.toBeNull();
+		expect(h.gate.authorizeOnce).toHaveBeenCalledWith("repo_delete", "123456", "repo", expect.any(Number));
+		// The TOCTOU reads ran (the id, the issue count, maxNumber).
+		expect(h.github.openIssues).toHaveBeenCalledTimes(3); // the reserve's count, the check and the TOCTOU
+		expect(h.github.maxIssueNumber).toHaveBeenCalled();
+		expect(h.github.repoDelete).toHaveBeenCalledWith("example-org/repo");
+		const state = h.readState();
+		expect(state.reservation).toBeNull(); // consumed
+		expect(state.cooldownUntilMs).toBeGreaterThan(T0);
+		const chain = state.scrubs!["scrub-1"]!.chains[0]!;
+		expect(chain.phase).toBe("deleted");
+		expect(chain.delete.attempted).not.toBeNull();
+		expect(chain.delete.confirmed).not.toBeNull();
+		// The marker: written for the phase change, with the sha read at the write.
+		const [content] = (h.github.writeHoldingMarker as ReturnType<typeof vi.fn>).mock.calls.at(-1)!;
+		expect(content).toMatchObject({ chains: [{ repo: "example-org/repo", phase: "deleted" }] });
+	});
+
+	it("the §5 checks run in order and nothing is spent before the code", async () => {
+		const h = harness(chainFixture({ movedOut: { "node-1": { originalNumber: 1, resolution: "in-holding" } } }));
+		(h.github.openIssues as ReturnType<typeof vi.fn>).mockResolvedValue({ count: 3, lowest: 4 }); // the issue-count check fails
+		const args = await h.reserveConsuming("delete");
+		await expect(h.call(args)).rejects.toThrow(/still has at least 3 open issue/);
+		expect(h.gate.authorizeOnce).not.toHaveBeenCalled(); // the code is unspent
+	});
+
+	it("a right-token refusal voids the reservation", async () => {
+		const h = harness(chainFixture({ movedOut: { "node-1": { originalNumber: 1, resolution: "in-holding" } } }));
+		(h.github.openIssues as ReturnType<typeof vi.fn>).mockResolvedValue({ count: 3, lowest: 4 });
+		const args = await h.reserveConsuming("delete");
+		await expect(h.call(args)).rejects.toThrow(/still has at least 3 open issue/);
+		expect(h.readState().reservation).toBeNull();
+		expect(h.readState().cooldownUntilMs).toBeGreaterThan(T0);
+	});
+
+	it("a grown destruction set refuses and voids", async () => {
+		const h = harness();
+		const args = await h.reserveConsuming("delete");
+		(h.github.destructionSet as ReturnType<typeof vi.fn>).mockResolvedValue(READ_SET({ forks: 3 }));
+		await expect(h.call(args)).rejects.toThrow(/destruction set grew since the reserve/);
+		expect(h.readState().reservation).toBeNull();
+	});
+
+	it("a provenance repo without a recorded ack refuses", async () => {
+		const h = harness();
+		(h.github.npmProvenance as ReturnType<typeof vi.fn>).mockResolvedValue({ provenance: true, packages: ["@example/pkg"] });
+		const args = await h.reserveConsuming("delete");
+		await expect(h.call(args)).rejects.toThrow(/npm provenance and no recorded npm_ack/);
+	});
+
+	it("the TOCTOU re-check refuses a grown issue count, a grown maxNumber or a changed id", async () => {
+		const h = harness();
+		const args = await h.reserveConsuming("delete");
+		// The reserve already consumed the default mock; the §5 check and the TOCTOU follow.
+		(h.github.openIssues as ReturnType<typeof vi.fn>)
+			.mockResolvedValueOnce({ count: 0, lowest: undefined }) // the §5 check
+			.mockResolvedValueOnce({ count: 2, lowest: 4 }); // the TOCTOU re-check
+		await expect(h.call(args)).rejects.toThrow(/TOCTOU re-check refuses the delete/);
+		expect(h.github.repoDelete).not.toHaveBeenCalled();
+
+		const h2 = harness();
+		const args2 = await h2.reserveConsuming("delete");
+		(h2.github.maxIssueNumber as ReturnType<typeof vi.fn>).mockResolvedValue(50);
+		await expect(h2.call(args2)).rejects.toThrow(/highest number grew to 50/);
+
+		const h3 = harness();
+		const args3 = await h3.reserveConsuming("delete");
+		// The consume's identity reads: the §5 check sees the repo, the TOCTOU id differs.
+		(h3.github.identity as ReturnType<typeof vi.fn>)
+			.mockResolvedValueOnce({ id: 11, fullName: "example-org/repo" })
+			.mockResolvedValueOnce({ id: 99, fullName: "example-org/repo" });
+		await expect(h3.call(args3)).rejects.toThrow(/not the reserved id 11 anymore/);
+	});
+
+	it("the consume's crash path: an attempted delete whose GET now 404s confirms without deleting", async () => {
+		const h = harness(chainFixture({ delete: { attempted: iso(T0), confirmed: null } }));
+		const args = await h.reserveConsuming("delete"); // a 200: the retry reserve runs
+		// The consume's identity reads: the §5 check sees the repo, the crash check 404s.
+		(h.github.identity as ReturnType<typeof vi.fn>)
+			.mockResolvedValueOnce({ id: 11, fullName: "example-org/repo" })
+			.mockResolvedValueOnce(undefined);
+		await expect(h.call(args)).rejects.toThrow(/the crash recovery confirmed it/);
+		const chain = h.readState().scrubs!["scrub-1"]!.chains[0]!;
+		expect(chain.phase).toBe("deleted");
+		expect(chain.delete.confirmed).not.toBeNull();
+		expect(h.github.repoDelete).not.toHaveBeenCalled();
+		expect(h.gate.authorizeOnce).not.toHaveBeenCalled(); // the crash path refuses BEFORE the code
+	});
+});
+
+describe("npm_ack", () => {
+	it("records the ack on the chain, echoing the reservation's packages", async () => {
+		const h = harness();
+		(h.github.npmProvenance as ReturnType<typeof vi.fn>).mockResolvedValue({ provenance: true, packages: ["@example/pkg"] });
+		const args = await h.reserveConsuming("npm_ack", { packages: ["@example/pkg"] });
+		const out = (await h.call(args)) as { acknowledged: string; packages: string[]; phase: string };
+		expect(out).toEqual({ acknowledged: "example-org/repo", packages: ["@example/pkg"], phase: "moved-out" });
+		const chain = h.readState().scrubs!["scrub-1"]!.chains[0]!;
+		expect(chain.npmAck).toEqual({ acknowledgedAt: expect.any(String), packages: ["@example/pkg"] });
+		expect(h.readState().reservation).toBeNull();
+		// With the ack recorded, the delete reserve is no longer refused for it — past the
+		// consume's cooldown first.
+		h.clock.t = T0 + 30_000 + 120_000 + 1;
+		const deleteArgs = await h.reserveConsuming("delete");
+		await expect(h.call(deleteArgs)).resolves.toBeTruthy();
+	});
+
+	it("refuses an ack outside the moved-out phase, a second ack, and a wrong kind", async () => {
+		const h = harness(chainFixture({ phase: "snapshotted" }));
+		await expect(
+			h.call({
+				action: "reserve",
+				kind: "npm_ack",
+				owner: "example-org",
+				repo: "repo",
+				session: "sess-1",
+				scrubToken: "tok-1",
+				packages: ["p"]
+			})
+		).rejects.toThrow(/runs in the moved-out phase/);
+		const h2 = harness();
+		const args2 = await h2.reserveConsuming("npm_ack", { packages: ["p"] });
+		await h2.call(args2);
+		h2.clock.t = T0 + 30_000 + 120_000 + 1; // past the consume's cooldown
+		await expect(
+			h2.call({
+				action: "reserve",
+				kind: "npm_ack",
+				owner: "example-org",
+				repo: "repo",
+				session: "sess-1",
+				scrubToken: "tok-1",
+				packages: ["p"]
+			})
+		).rejects.toThrow(/already recorded/);
+		const h3 = harness();
+		const openArgs = await h3.reserveConsuming("npm_ack", { packages: ["p"] });
+		await expect(h3.call({ ...openArgs, reservationId: "nope" })).rejects.toThrow(/no pending reservation with id nope/);
+	});
+});
