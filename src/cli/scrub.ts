@@ -7,7 +7,7 @@
  *	@Email: <Shinrai@users.noreply.github.com>
  *	-----
  *	@Last modified by: Nate Corcoran <CLDMV> (Shinrai@users.noreply.github.com)
- *	@Last modified time: 2026-12-01T22:21:30-08:00 (1796192490)
+ *	@Last modified time: 2026-12-01T22:40:28-08:00 (1796193628)
  *	-----
  *	@Copyright: Copyright (c) 2013-2026 Catalyzed Motivation Inc. All rights reserved.
  *
@@ -41,8 +41,10 @@ export interface ScrubDeps {
 	 * rename → fsync the folder, with the compare-and-swap immediately before the rename —
 	 * `expected` is the file signature this write may replace ("missing" once the old store
 	 * moved aside), so a broker write that landed since the command's read is never clobbered.
+	 * `aside`, when the old store was moved aside, is named in the refusal so the operator
+	 * can restore it.
 	 */
-	writeStore: (path: string, state: ScrubState, expected: string) => void;
+	writeStore: (path: string, state: ScrubState, expected: string, aside?: string) => void;
 	/** Renames a file (moving the old store aside). */
 	rename: (from: string, to: string) => void;
 }
@@ -98,7 +100,7 @@ function reset(config: ConfigLayer, d: ScrubDeps): number {
 	// The fresh floor never goes back: the highest wall time the old readable store carried
 	// survives a reset, so a clock that jumped back before it can't un-expire what it saw.
 	const floor = Math.max(reading.status === "ok" ? reading.state.clockFloorMs : 0, now);
-	d.writeStore(path, { ...emptyScrubState(now), clockFloorMs: floor, cooldownUntilMs: cooldownMs(config, now) }, expected);
+	d.writeStore(path, { ...emptyScrubState(now), clockFloorMs: floor, cooldownUntilMs: cooldownMs(config, now) }, expected, aside);
 	d.log(`scrub state reset at ${path}; a fresh cooldown is running. Every scrub reservation, chain and budget from before is gone.`);
 	return 0;
 }
@@ -125,7 +127,8 @@ function importStore(config: ConfigLayer, rest: string[], d: ScrubDeps): number 
 			clockFloorMs: Math.max(current.status === "ok" ? current.state.clockFloorMs : 0, reading.state.clockFloorMs, now),
 			cooldownUntilMs: cooldownMs(config, now)
 		},
-		expected
+		expected,
+		aside
 	);
 	d.log(
 		`imported ${from} into ${path}${aside ? ` (the previous state moved to ${aside})` : ""}; a fresh cooldown is running, so no new reservation can start until it ends.`
@@ -142,7 +145,7 @@ export function writeScrubFile(
 	path: string,
 	state: ScrubState,
 	owner: { uid: number; gid: number },
-	{ expected, ...io }: AtomicWriteIo & { expected?: string } = {}
+	{ expected, aside, ...io }: AtomicWriteIo & { expected?: string; aside?: string } = {}
 ): void {
 	writeFileAtomic(
 		path,
@@ -152,8 +155,17 @@ export function writeScrubFile(
 			...io,
 			syncDir: true,
 			beforeRename: () => {
-				if (expected !== undefined && fileSignature(path) !== expected)
-					throw new Error(`${path} changed while this command ran (the broker wrote to it); nothing was changed, run the command again`);
+				if (expected !== undefined && fileSignature(path) !== expected) {
+					// The old store was already moved aside and the broker has since written its
+					// own file: the command did not clobber it, and the moved-aside copy is the
+					// operator's to restore (import starts a fresh cooldown, the safe path).
+					const restore = aside
+						? ` The previous state was moved to ${aside} and can be restored with: sudo gh-broker scrub import ${aside}`
+						: "";
+					throw new Error(
+						`${path} changed while this command ran (the broker wrote to it); nothing was changed, run the command again.${restore}`
+					);
+				}
 				io.beforeRename?.();
 			}
 		}
