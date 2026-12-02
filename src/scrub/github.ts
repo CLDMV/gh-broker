@@ -23,6 +23,7 @@
 
 import type { Octokit } from "@octokit/core";
 import {
+	collectList,
 	gql,
 	gqlArray,
 	gqlNumber,
@@ -32,8 +33,7 @@ import {
 	GraphqlReadError,
 	req,
 	withSignal,
-	type Endpoints,
-	type SignalOption
+	type Endpoints
 } from "../core/verbs/scrub/rest.ts";
 import type { RepoIdentity } from "../core/verbs/scrub/repo-id.ts";
 import { repoIdentity, splitFullName } from "../core/verbs/scrub/repo-id.ts";
@@ -168,8 +168,10 @@ export interface ScrubGithub {
 	repoCreate(fullName: string, opts: { description: string | null; homepage: string | null }): Promise<RepoIdentity>;
 	/** The labels and milestones a repo has, and create-if-absent for one — by name, so
 	 * they serve the pre-walk restore on the recreated repo as well as holding. */
-	labels(fullName: string): Promise<unknown[]>;
-	milestones(fullName: string): Promise<unknown[]>;
+	/** The repo's label rows (the docs' GET shape). */
+	labels(fullName: string): Promise<Array<Endpoints["GET /repos/{owner}/{repo}/labels"]["response"]["data"][number]>>;
+	/** The repo's milestone rows (the docs' GET shape). */
+	milestones(fullName: string): Promise<Array<Endpoints["GET /repos/{owner}/{repo}/milestones"]["response"]["data"][number]>>;
 	createLabel(fullName: string, label: { name: string; color?: string; description?: string }): Promise<void>;
 	createMilestone(fullName: string, milestone: { title: string; state?: string; due_on?: string; description?: string }): Promise<void>;
 	/** The issue at a number in the repo (design #291 §4c, B3's pre-check read): present
@@ -555,9 +557,8 @@ export function scrubGithub(octokit: () => Octokit, holdingRepo: string, opts: {
 				{ owner, repo, issue_number: number },
 				signal()
 			).then((items) =>
-				(items as Array<Record<string, unknown>>)
-					.filter((c) => typeof c.id === "number" && typeof c.body === "string")
-					.map((c) => ({ id: c.id as number, body: c.body as string }))
+				// The map's typed comment rows; a row whose id/body is mistyped is skipped.
+				items.flatMap((c) => (typeof c.id === "number" && typeof c.body === "string" ? [{ id: c.id, body: c.body }] : []))
 			);
 		},
 		addComment: (fullName, number, body) => {
@@ -876,22 +877,21 @@ export function scrubGithub(octokit: () => Octokit, holdingRepo: string, opts: {
 		listIssueDatabaseIds: (fullName) => {
 			const { owner, repo } = split(fullName);
 			return collectList(octokit(), "GET /repos/{owner}/{repo}/issues", { owner, repo, state: "all" }, signal()).then((items) =>
-				(items as Array<Record<string, unknown>>)
-					.filter((i) => i.pull_request === undefined && typeof i.id === "number")
-					.map((i) => i.id as number)
+				// The map's typed issue rows: id is a number, pull_request marks a PR.
+				// The map's issue id is number | bigint — the seam's contract is number.
+				items.filter((i) => i.pull_request === undefined).map((i) => Number(i.id))
 			);
 		},
 		listWebhooks: (fullName) => {
 			const { owner, repo } = split(fullName);
 			return collectList(octokit(), "GET /repos/{owner}/{repo}/hooks", { owner, repo }, signal()).then((items) =>
-				(items as Array<Record<string, unknown>>)
-					.filter((h) => typeof h.id === "number")
-					.map((h) => ({
-						id: h.id as number,
-						config: (h.config ?? {}) as Record<string, unknown>,
-						...(Array.isArray(h.events) ? { events: [...h.events] } : {}),
-						...(h.active !== undefined ? { active: h.active } : {})
-					}))
+				// The map's typed hook rows: id, config, events, active.
+				items.map((h) => ({
+					id: h.id,
+					config: h.config,
+					...(Array.isArray(h.events) ? { events: [...h.events] } : {}),
+					...(h.active !== undefined ? { active: h.active } : {})
+				}))
 			);
 		},
 		updateWebhook: (fullName, id, patch) => {
@@ -1073,36 +1073,6 @@ export function scrubGithub(octokit: () => Octokit, holdingRepo: string, opts: {
 
 // ---- The seam's local implementations over the injected client. The pure ones live in
 // src/core/verbs/scrub/; these are small enough to stay beside the seam.
-
-/** The default page-item extraction: an array route's pages ARE the items; the
- * labels/milestones routes wrap theirs in an object. The checked narrowing (typeof)
- * sits right here — nothing else casts the response. */
-function defaultItemsOf(data: unknown): unknown[] {
-	if (Array.isArray(data)) return data;
-	if (typeof data !== "object" || data === null) return [];
-	const record = data as Record<string, unknown>; // the checked narrowing (typeof above)
-	const wrapped = record.labels ?? record.milestones;
-	return Array.isArray(wrapped) ? wrapped : [];
-}
-
-async function collectList<R extends keyof Endpoints>(
-	octokit: Octokit,
-	route: R,
-	params: Endpoints[R]["parameters"],
-	signal: { signal: AbortSignal } | undefined,
-	pages = 10,
-	itemsOf: (data: Endpoints[R]["response"]["data"]) => unknown[] = defaultItemsOf
-): Promise<unknown[]> {
-	const items: unknown[] = [];
-	for (let page = 1; page <= pages; page++) {
-		const pageParams = { ...params, per_page: 100, page, ...withSignal(signal) } as Endpoints[R]["parameters"] & SignalOption;
-		const res = await req(octokit, route, pageParams);
-		const pageItems = itemsOf(res.data);
-		items.push(...pageItems);
-		if (pageItems.length < 100) return items;
-	}
-	throw new Error(`${String(route)} has more than ${pages * 100} items`);
-}
 
 /** The issue count over EVERY issue (open and closed — closed issues are destroyed just
  * as dead), PRs excluded. Paginates to the END of the list (large repos are in scope — a

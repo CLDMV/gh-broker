@@ -132,6 +132,15 @@ export function gqlObject(value: unknown, what: string): Record<string, unknown>
 	return value as Record<string, unknown>;
 }
 
+/** The checked record narrowing for values read out of a response (typeof-guarded): a
+ * mistyped value reads as undefined, never as a wrong-typed object. */
+export const recordOf = (v: unknown): Record<string, unknown> | undefined =>
+	typeof v === "object" && v !== null ? (v as Record<string, unknown>) : undefined;
+
+/** The checked list narrowing: only the object items survive. */
+export const recordsOf = (v: unknown): Array<Record<string, unknown>> =>
+	Array.isArray(v) ? v.filter((i): i is Record<string, unknown> => typeof i === "object" && i !== null) : [];
+
 /** A field read as a string; throws when it is missing or not a string. */
 export function gqlString(node: Record<string, unknown> | undefined, field: string, what: string): string {
 	const v = node?.[field];
@@ -183,8 +192,9 @@ export async function collectList<R extends keyof Endpoints>(
 	params: Endpoints[R]["parameters"],
 	signal: { signal?: AbortSignal } | undefined,
 	pages = 10
-): Promise<unknown[]> {
-	const items: unknown[] = [];
+): Promise<Array<Endpoints[R]["response"]["data"] extends readonly (infer I)[] ? I : never>> {
+	type Item = Endpoints[R]["response"]["data"] extends readonly (infer I)[] ? I : never;
+	const items: Item[] = [];
 	for (let page = 1; page <= pages; page++) {
 		// The pagination literals (`per_page`/`page`) are part of every list route's own
 		// params; the spread keeps the route's shape, so the call stays fully typed. The
@@ -192,8 +202,8 @@ export async function collectList<R extends keyof Endpoints>(
 		// `Endpoints[R]["parameters"]` still satisfies that same generic type.
 		const pageParams = { ...params, per_page: 100 as const, page, ...withSignal(signal) } as Endpoints[R]["parameters"] & SignalOption;
 		const res = await req(octokit, route, pageParams);
-		// Array.isArray narrows the route's own response type when it is an array route.
-		const pageItems = Array.isArray(res.data) ? res.data : [];
+		// Array.isArray is the guard; the route's own item type is the checked result.
+		const pageItems: Item[] = Array.isArray(res.data) ? (res.data as Item[]) : [];
 		items.push(...pageItems);
 		if (pageItems.length < 100) return items;
 	}

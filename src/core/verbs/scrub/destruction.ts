@@ -31,7 +31,7 @@
  */
 
 import type { Octokit } from "@octokit/core";
-import { gql, gqlOptional, req, withSignal, type Endpoints, type SignalOption } from "./rest.ts";
+import { gql, gqlOptional, recordOf, req, withSignal, type Endpoints, type SignalOption } from "./rest.ts";
 
 export interface DestructionSet {
 	forks: number | null;
@@ -168,7 +168,7 @@ export async function readDestructionSet(
 	if (releaseItems !== null) {
 		set.releases = releaseItems.length;
 		set.releaseAssets = releaseItems.reduce((sum: number, item) => {
-			const assets = item && typeof item === "object" ? (item as { assets?: unknown[] }).assets : undefined;
+			const assets = recordOf(item)?.assets;
 			return sum + (Array.isArray(assets) ? assets.length : 0);
 		}, 0);
 	}
@@ -186,8 +186,8 @@ export async function readDestructionSet(
 		let envSecrets = 0;
 		let complete = true;
 		for (const item of environments) {
-			const env = item as { name?: unknown };
-			if (typeof env.name !== "string") continue;
+			const env = recordOf(item);
+			if (typeof env?.name !== "string") continue;
 			const envRes = await req(octokit, "GET /repos/{owner}/{repo}/environments/{environment_name}/secrets", {
 				owner,
 				repo,
