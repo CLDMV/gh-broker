@@ -91,14 +91,26 @@ export interface GhcrVerbs {
  * response. A Router without one refuses scrub calls fail closed, like the missing ghcr
  * service; a library host has none at all — invoke refuses the tool outright.
  */
+/** The scrub audit context a handled call carries (design #291 §8), for the Router's row. */
+export interface ScrubAudit {
+	action: string;
+	scrubId?: string;
+	chain?: string;
+	session?: string;
+	target?: string;
+}
+
+/** What a handled scrub call gives the Router: the tool result, and its audit context. */
+export interface ScrubCallOutcome {
+	/** The tool result the Router JSON-serializes into the content. */
+	result: unknown;
+	/** The call's scrub audit context, merged into the Router's row as `scrub`. Per call —
+	 * never shared mutable state, so a slow call can't put its context on another's row. */
+	audit?: ScrubAudit;
+}
+
 export interface ScrubVerbs {
-	handle(args: Record<string, unknown>, caller: Caller): Promise<unknown>;
-	/**
-	 * The scrub audit context of the call just handled (design #291 §8): the action, its
-	 * scrub/chain/session and target, merged into the Router's row as `scrub`. Optional on
-	 * the seam — a host without it writes the row without the scrub fields.
-	 */
-	auditContext?(): { action: string; scrubId?: string; chain?: string; session?: string; target?: string } | undefined;
+	handle(args: Record<string, unknown>, caller: Caller): Promise<ScrubCallOutcome>;
 }
 
 /** What the dispatch layer runs with — today's shapes, nothing invented. */

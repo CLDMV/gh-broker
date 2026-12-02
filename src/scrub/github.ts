@@ -45,29 +45,32 @@ export interface ScrubGithub {
 	writeHoldingMarker(content: HoldingMarker, sha?: string): Promise<void>;
 }
 
-/** The daemon's implementation: every call gets a fresh Octokit over the scrub credential. */
-export function scrubGithub(octokit: () => Octokit, holdingRepo: string): ScrubGithub {
+/** The daemon's implementation: every call gets a fresh Octokit over the scrub credential,
+ * bounded by `timeoutMs` (design #291 review: a hung request must not wedge the store
+ * mutex other sessions' ops queue behind) — the same bound the id seam carries. */
+export function scrubGithub(octokit: () => Octokit, holdingRepo: string, opts: { timeoutMs?: number } = {}): ScrubGithub {
 	const split = (fullName: string): { owner: string; repo: string } => {
 		const parsed = splitFullName(fullName);
 		if (!parsed) throw new Error(`"${fullName}" is not an owner/repo name`);
 		return parsed;
 	};
 	const holding = split(holdingRepo);
+	const signal = (): { signal: AbortSignal } | undefined => (opts.timeoutMs ? { signal: AbortSignal.timeout(opts.timeoutMs) } : undefined);
 	return {
 		identity: (fullName) => {
 			const parsed = split(fullName);
-			return repoIdentity(octokit(), `${parsed.owner}/${parsed.repo}`);
+			return repoIdentity(octokit(), `${parsed.owner}/${parsed.repo}`, signal());
 		},
 		maxIssueNumber: (fullName) => {
 			const { owner, repo } = split(fullName);
-			return maxIssueNumber(octokit(), owner, repo);
+			return maxIssueNumber(octokit(), owner, repo, signal());
 		},
 		destructionSet: (fullName) => {
 			const { owner, repo } = split(fullName);
-			return readDestructionSet(octokit(), owner, repo);
+			return readDestructionSet(octokit(), owner, repo, signal());
 		},
-		holdingIssues: () => holdingIssueCount(octokit(), holding.owner, holding.repo),
-		holdingMarker: () => readHoldingMarker(octokit(), holding.owner, holding.repo),
-		writeHoldingMarker: (content, sha) => writeHoldingMarker(octokit(), holding.owner, holding.repo, content, sha)
+		holdingIssues: () => holdingIssueCount(octokit(), holding.owner, holding.repo, signal()),
+		holdingMarker: () => readHoldingMarker(octokit(), holding.owner, holding.repo, signal()),
+		writeHoldingMarker: (content, sha) => writeHoldingMarker(octokit(), holding.owner, holding.repo, content, sha, signal())
 	};
 }
