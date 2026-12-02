@@ -72,9 +72,9 @@ const BASE: Record<string, unknown> = {
 	"GET /repos/{owner}/{repo}/actions/permissions/selected-actions": { github_owned_allowed: true },
 	// The issue objects carry the lock state (there is no GET for an issue's lock).
 	"GET /repos/{owner}/{repo}/issues": [
-		{ number: 1, locked: true },
+		{ number: 1, locked: true, active_lock_reason: "off-topic" },
 		{ number: 2, pull_request: { url: "x" } },
-		{ number: 3, locked: false }
+		{ number: 3, locked: false, active_lock_reason: null }
 	],
 	"POST /graphql": {
 		data: { repository: { pinnedIssues: { nodes: [{ issue: { number: 3 } }] } } }
@@ -109,7 +109,10 @@ describe("the snapshot read", () => {
 
 	it("reads the per-issue lock and pin state from the issue objects, PRs excluded", async () => {
 		const snap = await readSnapshot(octokit(BASE), "example-org", "repo", 11);
-		expect(snap.issueState).toEqual({ "1": { locked: true, pinned: false }, "3": { locked: false, pinned: true } });
+		expect(snap.issueState).toEqual({
+			"1": { locked: true, pinned: false, activeLockReason: "off-topic" },
+			"3": { locked: false, pinned: true, activeLockReason: null }
+		});
 	});
 
 	it("paginates a full first page of labels", async () => {

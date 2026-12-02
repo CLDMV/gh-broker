@@ -70,10 +70,16 @@ export interface ScrubGithub {
 	 * adoption key). design #291 §4b: the broker reads the node and requires its repository
 	 * id = the old id. */
 	issueNode(fullName: string, issueNumber: number): Promise<{ nodeId: string; repoId: number; createdAt: string }>;
-	/** Transfer an issue to the holding repo (transfer-out always goes to holding) — the
-	 * GraphQL `transferIssue` mutation (there is no REST issue transfer); the response
-	 * carries the issue's node id and its number THERE. Throws on a failed request. */
-	transferIssueToHolding(fullName: string, issueNumber: number): Promise<{ nodeId: string; number: number }>;
+	/** Transfer an issue to the holding repo (transfer-out always goes to holding) by the
+	 * issue's node id — the one the service already checked against the chain's old id —
+	 * via the GraphQL `transferIssue` mutation (there is no REST issue transfer); the
+	 * response carries the issue's node id and its number THERE. Throws on a failed
+	 * request. */
+	transferIssueToHolding(issueNodeId: string): Promise<{ nodeId: string; number: number }>;
+	/** Where an issue node lives now: node(id) resolved, with the issue's number and its
+	 * repository's numeric database id. Undefined when the node does not resolve (GraphQL
+	 * errors or no data — the fallback search decides then). Network failures throw. */
+	issueNodeById(nodeId: string): Promise<{ nodeId: string; number: number; repoDatabaseId: number } | undefined>;
 	/** Transfer an issue BY NODE id back to the chain's old repo, resolved from the OLD
 	 * REPO's id: GET /repositories/{oldRepoId} gives the id's current name (a rename
 	 * follows, a squatter at the old name does not matter), its node id is resolved from
@@ -81,11 +87,15 @@ export interface ScrubGithub {
 	 * other than the one the id names. The response carries the issue's number in the
 	 * destination and the destination's current full name. Throws on a failed request. */
 	transferNode(nodeId: string, oldRepoId: number): Promise<{ number: number; fullName: string }>;
-	/** The holding issue a transfer-out left behind: the issue on the holding repo whose
-	 * timeline carries a TransferredEvent from `repoId` (the GraphQL TransferredEvent names
-	 * only the source REPOSITORY) and whose createdAt is the transferred issue's original
-	 * creation time (GitHub preserves it across the transfer). Undefined when none matches;
-	 * throws on ambiguity or a failed read. */
+	/** The holding issue a transfer-out left behind, found by the fallback search: the
+	 * issue on the holding repo whose timeline carries a TransferredEvent whose
+	 * `fromRepository.databaseId` is `repoId` (the docs' TransferredEvent names only the
+	 * source REPOSITORY — https://docs.github.com/en/graphql/reference/issues#transferredevent)
+	 * and whose createdAt is the transferred issue's original creation time. The docs are
+	 * silent on whether a transfer preserves created_at
+	 * (https://docs.github.com/en/issues/tracking-your-work-with-issues/administering-issues/transferring-an-issue-to-another-repository),
+	 * so a no-match result is a halt-with-reason upstream, never a silent drop. Walks
+	 * holding's issues to the END of the list; throws on ambiguity or at the page cap. */
 	findTransferredIssue(repoId: number, createdAt: string): Promise<{ nodeId: string; number: number } | undefined>;
 	/** A repo's node id (abort needs the holding repo's). */
 	repoNodeId(fullName: string): Promise<string>;
@@ -144,10 +154,8 @@ export function scrubGithub(octokit: () => Octokit, holdingRepo: string, opts: {
 			const { owner, repo } = split(fullName);
 			return issueNodeOf(octokit(), owner, repo, issueNumber, signal());
 		},
-		transferIssueToHolding: (fullName, issueNumber) => {
-			const { owner, repo } = split(fullName);
-			return transferIssueOf(octokit(), owner, repo, issueNumber, holding.owner, holding.repo, signal());
-		},
+		transferIssueToHolding: (issueNodeId) => transferIssueOf(octokit(), issueNodeId, holding.owner, holding.repo, signal()),
+		issueNodeById: (nodeId) => issueNodeByIdOf(octokit(), nodeId, signal()),
 		transferNode: (nodeId, oldRepoId) => transferNodeBack(octokit(), nodeId, oldRepoId, signal()),
 		findTransferredIssue: (repoId, createdAt) =>
 			findTransferredIssueOf(octokit(), holding.owner, holding.repo, repoId, createdAt, signal()),
@@ -212,15 +220,17 @@ async function collectList(
 }
 
 /** The issue count over EVERY issue (open and closed — closed issues are destroyed just
- * as dead), PRs excluded, paginated to the cap. */
+ * as dead), PRs excluded. Paginates to the END of the list (large repos are in scope — a
+ * cap here would make a big repo unscrubbable), so the read only ends on a short page. */
 async function allIssuesOf(
 	octokit: Octokit,
 	owner: string,
 	repo: string,
 	signal: { signal: AbortSignal } | undefined
 ): Promise<{ count: number; lowest: number | undefined }> {
-	const items: Array<{ number: number }> = [];
-	for (let page = 1; page <= 10; page++) {
+	let count = 0;
+	let lowest: number | undefined;
+	for (let page = 1; ; page++) {
 		const res = await octokit.request("GET /repos/{owner}/{repo}/issues", {
 			owner,
 			repo,
@@ -230,11 +240,13 @@ async function allIssuesOf(
 			...(signal ?? {})
 		});
 		const data = Array.isArray(res.data) ? (res.data as Array<{ number?: unknown; pull_request?: unknown }>) : [];
-		for (const item of data) if (typeof item.number === "number" && item.pull_request === undefined) items.push({ number: item.number });
-		if (data.length < 100) break;
-		if (page === 10 && data.length === 100) throw new Error("the repo has more than 1000 issues");
+		for (const item of data) {
+			if (typeof item.number !== "number" || item.pull_request !== undefined) continue;
+			count++;
+			lowest = lowest === undefined ? item.number : Math.min(lowest, item.number);
+		}
+		if (data.length < 100) return { count, lowest };
 	}
-	return { count: items.length, lowest: items.length > 0 ? Math.min(...items.map((i) => i.number)) : undefined };
 }
 
 /** An issue's node id, its repository's numeric database id, and its creation time — one
@@ -268,23 +280,21 @@ async function issueNodeOf(
 
 /** The issue transfer: the GraphQL `transferIssue` mutation (there is no REST issue
  * transfer — https://docs.github.com/en/graphql/reference/mutations#transferissue). The
- * issue's node id is resolved first, the destination repo's node id is the input's
- * `repositoryId`, and the payload's `issue` is the transferred issue in its new
+ * issue's node id is the one the service already checked (it is NOT re-read by number —
+ * a re-read could pick up a different issue), the destination repo's node id is the
+ * input's `repositoryId`, and the payload's `issue` is the transferred issue in its new
  * repository, with its node id and number there. */
 async function transferIssueOf(
 	octokit: Octokit,
-	owner: string,
-	repo: string,
-	issueNumber: number,
+	issueNodeId: string,
 	targetOwner: string,
 	targetRepo: string,
 	signal: { signal: AbortSignal } | undefined
 ): Promise<{ nodeId: string; number: number }> {
-	const issue = await issueNodeOf(octokit, owner, repo, issueNumber, signal);
 	const targetRepoNodeId = await repoNodeIdOf(octokit, targetOwner, targetRepo, signal);
 	const res = (await octokit.request("POST /graphql", {
 		query: `mutation($issueId:ID!$repositoryId:ID!){transferIssue(input:{issueId:$issueId repositoryId:$repositoryId}){issue{id number}}}`,
-		variables: { issueId: issue.nodeId, repositoryId: targetRepoNodeId },
+		variables: { issueId: issueNodeId, repositoryId: targetRepoNodeId },
 		...(signal ?? {})
 	})) as { data?: unknown };
 	const data = res.data as { data?: { transferIssue?: { issue?: { id?: unknown; number?: unknown } } }; errors?: unknown } | undefined;
@@ -350,14 +360,39 @@ async function repoIdentityById(
 	}
 }
 
+/** Where an issue node lives now: node(id) resolved
+ * (https://docs.github.com/en/graphql/reference/objects#node), with the issue's number
+ * and its repository's numeric database id. GraphQL errors or no data return undefined
+ * (the caller falls back to the event search); a network failure throws. */
+async function issueNodeByIdOf(
+	octokit: Octokit,
+	nodeId: string,
+	signal: { signal: AbortSignal } | undefined
+): Promise<{ nodeId: string; number: number; repoDatabaseId: number } | undefined> {
+	const res = (await octokit.request("POST /graphql", {
+		query: `query($id:ID!){node(id:$id){... on Issue{id number repository{databaseId}}}}`,
+		variables: { id: nodeId },
+		...(signal ?? {})
+	})) as { data?: unknown };
+	const data = res.data as
+		{ data?: { node?: { id?: unknown; number?: unknown; repository?: { databaseId?: unknown } } }; errors?: unknown } | undefined;
+	const node = data?.data?.node;
+	if (data?.errors !== undefined || !node) return undefined;
+	if (typeof node.id !== "string" || typeof node.number !== "number" || typeof node.repository?.databaseId !== "number") return undefined;
+	return { nodeId: node.id, number: node.number, repoDatabaseId: node.repository.databaseId };
+}
+
 /**
- * The holding issue a transfer-out left behind (the adoption). The GraphQL
- * TransferredEvent names only the source REPOSITORY (from.databaseId), so the original
- * issue's creation time — GitHub preserves created_at across a transfer — disambiguates
- * (https://docs.github.com/en/graphql/reference/objects#transferredevent). Walks the
- * holding repo's issues to the cap; one match returns it, none returns undefined, more
- * than one is a failed read (fail closed).
+ * The holding issue a transfer-out left behind (the adoption's fallback search). The
+ * GraphQL TransferredEvent names the source as `fromRepository` (nullable; the docs'
+ * TransferredEvent object — https://docs.github.com/en/graphql/reference/issues#transferredevent),
+ * and the docs are silent on whether created_at survives the transfer
+ * (https://docs.github.com/en/issues/tracking-your-work-with-issues/administering-issues/transferring-an-issue-to-another-repository),
+ * so a no-match is a halt upstream, never a silent drop. Walks holding's issues to the
+ * END of the list, capped at ADOTION_PAGES full pages — hitting the cap throws (never a
+ * "no match" while a page remains).
  */
+const ADOPTION_PAGES = 20;
 async function findTransferredIssueOf(
 	octokit: Octokit,
 	owner: string,
@@ -366,10 +401,10 @@ async function findTransferredIssueOf(
 	createdAt: string,
 	signal: { signal: AbortSignal } | undefined
 ): Promise<{ nodeId: string; number: number } | undefined> {
-	const query = `query($owner:String!$repo:String!$cursor:String){repository(owner:$owner name:$repo){issues(first:100 after:$cursor){pageInfo{hasNextPage endCursor} nodes{id number createdAt timelineItems(first:10 itemTypes:[TRANSFERRED_EVENT]){nodes{... on TransferredEvent{from{databaseId}}}}}}}}`;
+	const query = `query($owner:String!$repo:String!$cursor:String){repository(owner:$owner name:$repo){issues(first:100 after:$cursor){pageInfo{hasNextPage endCursor} nodes{id number createdAt timelineItems(first:10 itemTypes:[TRANSFERRED_EVENT]){nodes{... on TransferredEvent{fromRepository{databaseId}}}}}}}}`;
 	const matches: Array<{ nodeId: string; number: number }> = [];
 	let cursor: string | undefined;
-	for (let page = 0; page < 10; page++) {
+	for (let page = 0; page < ADOPTION_PAGES; page++) {
 		const res = (await octokit.request("POST /graphql", { query, variables: { owner, repo, cursor }, ...(signal ?? {}) })) as {
 			data?: unknown;
 		};
@@ -391,17 +426,20 @@ async function findTransferredIssueOf(
 			if (typeof id !== "string" || typeof number !== "number") continue;
 			if (node.createdAt !== createdAt) continue;
 			const events = ((node.timelineItems as { nodes?: unknown[] })?.nodes ?? []) as Array<Record<string, unknown>>;
-			const fromRepo = events.some((e) => (e.from as { databaseId?: unknown })?.databaseId === repoId);
+			const fromRepo = events.some((e) => (e.fromRepository as { databaseId?: unknown })?.databaseId === repoId);
 			if (fromRepo) matches.push({ nodeId: id, number });
 		}
-		if (conn.pageInfo?.hasNextPage !== true) break;
-		cursor = typeof conn.pageInfo.endCursor === "string" ? conn.pageInfo.endCursor : undefined;
-		if (cursor === undefined) break;
+		if (conn.pageInfo?.hasNextPage !== true) {
+			if (matches.length === 1) return matches[0]!;
+			if (matches.length > 1)
+				throw new Error(`more than one holding issue came from repo id ${repoId} at ${createdAt} — the adoption is ambiguous`);
+			return undefined;
+		}
+		cursor = typeof conn.pageInfo?.endCursor === "string" ? conn.pageInfo.endCursor : undefined;
+		if (cursor === undefined)
+			throw new Error(`holding's issue list is longer than the walk could follow (no end cursor) — the adoption is incomplete`);
 	}
-	if (matches.length === 1) return matches[0]!;
-	if (matches.length > 1)
-		throw new Error(`more than one holding issue came from repo id ${repoId} at ${createdAt} — the adoption is ambiguous`);
-	return undefined;
+	throw new Error(`holding has more than ${ADOPTION_PAGES * 100} issues — the adoption search hit its page cap`);
 }
 
 async function repoNodeIdOf(octokit: Octokit, owner: string, repo: string, signal: { signal: AbortSignal } | undefined): Promise<string> {

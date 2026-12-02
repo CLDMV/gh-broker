@@ -1309,25 +1309,65 @@ export class ScrubService implements ScrubVerbs {
 	}
 
 	/**
-	 * Settle every `pending:` record a lost transfer-out left (a short section): search
-	 * holding for the issue the transfer created — the GraphQL TransferredEvent names the
-	 * source REPOSITORY and the original issue's preserved creation time disambiguates —
-	 * and re-key the record to the found node id; a record that matches nothing belongs to
-	 * a transfer that never landed, and is dropped (the issue is still in the old repo,
-	 * where the next transfer-out finds it). A failed search throws: an unreadable holding
-	 * must not silently eat a record. Runs before anything reads movedOut, so no
-	 * `pending:` key ever reaches a transfer back.
+	 * Settle every `pending:` record a lost transfer-out left. The record is keyed by the
+	 * SOURCE issue's node id, so adoption first looks the node up directly
+	 * (`node(id)`, the docs' node object — https://docs.github.com/en/graphql/reference/objects#node):
+	 * the issue now living in HOLDING (its repository's database id is holding's) means the
+	 * transfer kept the node id and the record only needs its `pending:` prefix removed;
+	 * the issue still living in the OLD repo means the transfer never landed and the record
+	 * is dropped (the next transfer-out finds the issue again); a node that lives anywhere
+	 * else is a named halt. When the node lookup fails (the docs are silent on whether a
+	 * transfer mints a new node id — see the findTransferredIssue doc), the fallback event
+	 * search runs: one match re-keys the record to the found node id; a no-match, an
+	 * ambiguous match or a page-cap throw HALTS the chain with that named reason — a
+	 * pending record is never silently dropped and never wedges the chain without a
+	 * reason.
 	 */
-	private async adoptPendingRecords(scope: { scrub: ScrubRecord; chain: ChainRecord }): Promise<void> {
+	private async adoptPendingRecords(scope: { scrub: ScrubRecord; chain: ChainRecord }, action: string): Promise<void> {
 		const pendingKeys = Object.keys(scope.chain.movedOut).filter((k) => k.startsWith("pending:"));
 		if (pendingKeys.length === 0) return;
-		const adopted: Array<{ from: string; to: string; record: ChainRecord["movedOut"][string] }> = [];
-		const dropped: string[] = [];
+		const holdingDatabaseId = this.repoIds()?.holdingId;
+		if (holdingDatabaseId === undefined) throw new Error("the holding repo's id is not resolved — the adoption cannot run");
+		const settled: Array<{ from: string; to?: string; drop?: boolean; record: ChainRecord["movedOut"][string] }> = [];
 		for (const key of pendingKeys) {
 			const record = scope.chain.movedOut[key]!;
-			const found = await this.github!.findTransferredIssue(scope.chain.oldId, record.createdAt ?? "");
-			if (found) adopted.push({ from: key, to: found.nodeId, record: { ...record, resolution: "in-holding" as const } });
-			else dropped.push(key);
+			const sourceNodeId = key.slice("pending:".length);
+			const node = await this.github!.issueNodeById(sourceNodeId);
+			if (node && node.repoDatabaseId === holdingDatabaseId) {
+				// The transfer kept the node id: the issue is in holding under the same id.
+				settled.push({ from: key, to: node.nodeId, record: { ...record, resolution: "in-holding" as const } });
+				continue;
+			}
+			if (node && node.repoDatabaseId === scope.chain.oldId) {
+				// The issue is still in the old repo: the transfer never landed, and the
+				// next transfer-out will find it. Dropping is provably safe here.
+				settled.push({ from: key, drop: true, record });
+				continue;
+			}
+			if (node)
+				throw new ScrubRefusal(
+					`the transfer record for issue #${record.originalNumber} (node ${sourceNodeId}) now lives in repo id ${node.repoDatabaseId} — not the chain's old repo and not holding. The chain is halted until the record resolves`,
+					{ scrub: { action, scrubId: scope.scrub.scrubId, chain: scope.chain.oldName, target: scope.chain.oldName } }
+				);
+			// The node lookup failed: the fallback event search. Its failures (an ambiguous
+			// match, the page cap, an unreadable holding) halt the chain with the reason.
+			let found: { nodeId: string; number: number } | undefined;
+			try {
+				found = await this.github!.findTransferredIssue(scope.chain.oldId, record.createdAt ?? "");
+			} catch (err) {
+				throw new ScrubRefusal(
+					`the transfer record for issue #${record.originalNumber} (node ${sourceNodeId}) could not be adopted: ${(err as Error).message}. The chain is halted until the record resolves`,
+					{ scrub: { action, scrubId: scope.scrub.scrubId, chain: scope.chain.oldName, target: scope.chain.oldName } }
+				);
+			}
+			if (found) {
+				settled.push({ from: key, to: found.nodeId, record: { ...record, resolution: "in-holding" as const } });
+				continue;
+			}
+			throw new ScrubRefusal(
+				`the transfer record for issue #${record.originalNumber} (node ${sourceNodeId}) could not be adopted: the node lookup found nothing and no holding issue matches its creation time — the transfer's outcome is unknown. The chain is halted until the record resolves`,
+				{ scrub: { action, scrubId: scope.scrub.scrubId, chain: scope.chain.oldName, target: scope.chain.oldName } }
+			);
 		}
 		await this.store.run(() => {
 			const state = this.mustRead();
@@ -1335,17 +1375,12 @@ export class ScrubService implements ScrubVerbs {
 			const chain2 = this.findUnfinishedChain(scrub2?.chains ?? [], (c) => c.oldId === scope.chain.oldId);
 			if (!chain2) return;
 			const movedOut = { ...chain2.movedOut };
-			for (const a of adopted) {
+			for (const a of settled) {
 				delete movedOut[a.from];
-				movedOut[a.to] = a.record;
+				if (a.to) movedOut[a.to] = a.record;
 			}
-			for (const k of dropped) delete movedOut[k];
 			this.writeChain(state, scope.scrub.scrubId, { ...chain2, movedOut });
 		});
-		if (dropped.length > 0)
-			console.error(
-				`gh-broker: ${dropped.length} pending transfer record(s) at ${scope.chain.oldName} matched nothing on holding (the transfer never landed) — dropped`
-			);
 	}
 
 	/**
@@ -1421,6 +1456,23 @@ export class ScrubService implements ScrubVerbs {
 
 	/** The abort mapping and the like go to manual.md beside the store — never into a repo,
 	 * never into the audit. A failed write is logged and does not block the action. */
+	/**
+	 * The custom roles in a snapshot: collaborators' `role_name` and teams' `permission`
+	 * values that are not on the standard ladder. A custom role's definition is org-level
+	 * and can change between the snapshot and the restore, so the snapshot names them in
+	 * manual.md instead of trusting the mapping.
+	 */
+	private customRolesLine(snapshot: ChainSnapshot): string | undefined {
+		const ladder = new Set(["admin", "maintain", "write", "push", "triage", "read", "pull"]);
+		const roles = new Set<string>();
+		const collaborators = (snapshot.kinds.collaborators ?? []) as Array<Record<string, unknown>>;
+		for (const c of collaborators) if (typeof c.role_name === "string" && !ladder.has(c.role_name.toLowerCase())) roles.add(c.role_name);
+		const teams = (snapshot.kinds.teams ?? []) as Array<Record<string, unknown>>;
+		for (const t of teams) if (typeof t.permission === "string" && !ladder.has(t.permission.toLowerCase())) roles.add(t.permission);
+		if (roles.size === 0) return undefined;
+		return `the snapshot carries custom role(s) ${[...roles].map((r) => `"${r}"`).join(", ")} — their definitions are org-level and can change before the restore`;
+	}
+
 	private manualLine(scrubId: string, chain: ChainRecord, line: string): void {
 		try {
 			appendFileSync(join(dirname(this.store.path), "manual.md"), `- ${scrubId} ${chain.oldName}: ${line}\n`);
@@ -1525,6 +1577,17 @@ export class ScrubService implements ScrubVerbs {
 					`the open's write failed (${(err as Error).message}) — the code's spend IS recorded, so this reservation can never be consumed; reserve again`,
 					{ scrub: context, ...(section1.otpAudit ? { otp: section1.otpAudit } : {}) }
 				);
+			}
+			// The snapshot names its custom roles in manual.md (their definitions are
+			// org-level and can change before the restore).
+			if (snapshot) {
+				const customRoles = this.customRolesLine({
+					takenAt: iso(now),
+					kinds: snapshot.kinds,
+					issueState: snapshot.issueState,
+					orgSecretAccess: snapshot.orgSecretAccess
+				});
+				if (customRoles) this.manualLine(section1.record.scrubId, chain, customRoles);
 			}
 			return {
 				result: {
@@ -1702,15 +1765,16 @@ export class ScrubService implements ScrubVerbs {
 				const before = open.kinds as Record<string, unknown>;
 				// The permission ladder (https://docs.github.com/en/rest/collaborators/collaborators,
 				// https://docs.github.com/en/rest/teams/teams): the LOWER of the two snapshots'
-				// permissions is what the retake keeps. An unreadable role keeps the open-time
-				// record — fail closed.
-				const rank = (permission: unknown): number | undefined => {
+				// permissions is what the retake keeps. Collaborators carry `role_name`; the
+				// repo teams list carries `permission` — each is mapped onto the same ladder.
+				// An unreadable value keeps the open-time record — fail closed.
+				const rank = (value: unknown): number | undefined => {
 					const table: Record<string, number> = { admin: 5, maintain: 4, write: 3, push: 3, triage: 2, read: 1, pull: 1 };
-					return typeof permission === "string" ? table[permission.toLowerCase()] : undefined;
+					return typeof value === "string" ? table[value.toLowerCase()] : undefined;
 				};
-				for (const [kind, key] of [
-					["collaborators", "login"],
-					["teams", "slug"]
+				for (const [kind, key, permissionField] of [
+					["collaborators", "login", "role_name"],
+					["teams", "slug", "permission"]
 				] as const) {
 					const beforeItems = Array.isArray(before[kind]) ? (before[kind] as Array<Record<string, unknown>>) : [];
 					kinds[kind] = ((read.kinds as Record<string, unknown>)[kind] as unknown[]).flatMap((item) => {
@@ -1718,19 +1782,30 @@ export class ScrubService implements ScrubVerbs {
 						const id = String(r[key] ?? "").toLowerCase();
 						const old = beforeItems.find((b) => String(b[key] ?? "").toLowerCase() === id);
 						if (!old) return [];
-						const a = rank(r.role_name);
-						const b = rank(old.role_name);
+						const a = rank(r[permissionField]);
+						const b = rank(old[permissionField]);
 						if (a === undefined || b === undefined) return [{ ...old }];
 						return [a <= b ? r : { ...old }];
 					});
 				}
 				const beforeHooks = Array.isArray(before.webhooks) ? (before.webhooks as Array<Record<string, unknown>>) : [];
+				// A webhook compares on the CONFIG fields only — events, config.url, the
+				// content type, insecure_ssl and active — never the whole JSON: the record
+				// carries last_response and updated_at, which differ on every delivery.
+				const hookKey = (h: Record<string, unknown>): string =>
+					JSON.stringify({
+						events: h.events ?? null,
+						url: (h.config as Record<string, unknown> | undefined)?.url ?? null,
+						content_type: (h.config as Record<string, unknown> | undefined)?.content_type ?? null,
+						insecure_ssl: (h.config as Record<string, unknown> | undefined)?.insecure_ssl ?? null,
+						active: h.active ?? null
+					});
 				kinds.webhooks = ((read.kinds as Record<string, unknown>).webhooks as unknown[]).flatMap((item) => {
 					const r = item as Record<string, unknown>;
 					const old = beforeHooks.find((b) => String(b.url ?? "").toLowerCase() === String(r.url ?? "").toLowerCase());
 					if (!old) return [];
-					// Anything differing — events, config, active — keeps the open-time record.
-					return [JSON.stringify(old) === JSON.stringify(r) ? r : { ...old }];
+					// Anything differing in the config fields keeps the open-time record.
+					return [hookKey(old) === hookKey(r) ? r : { ...old }];
 				});
 				if (open.orgSecretAccess) {
 					const inter = (a: string[], b: string[]) => b.filter((n) => a.includes(n));
@@ -1759,6 +1834,10 @@ export class ScrubService implements ScrubVerbs {
 				orgSecretAccess: read.orgSecretAccess
 			};
 			this.writeChain(state, scope2.scrub.scrubId, { ...scope2.chain, snapshot });
+			// The snapshot names its custom roles in manual.md (their definitions are
+			// org-level and can change before the restore).
+			const customRoles = this.customRolesLine(snapshot);
+			if (customRoles) this.manualLine(scope2.scrub.scrubId, scope2.chain, customRoles);
 		});
 		return {
 			result: { retaken: true, takenAt: iso(this.now()), kinds: Object.keys(read.kinds), ...(accessGranting ? { accessGranting } : {}) },
@@ -1904,7 +1983,7 @@ export class ScrubService implements ScrubVerbs {
 		// First, settle any `pending:` record a lost transfer-out left: the holding issue the
 		// transfer created, or proof it never landed. Nothing downstream (the zero-check,
 		// abort's walk) ever sees a `pending:` key.
-		await this.adoptPendingRecords(scope);
+		await this.adoptPendingRecords(scope, action);
 		// The zero-check next: a repo with zero issues moves the chain to moved-out (the
 		// transition the design ties to this action), spending nothing.
 		const before = await this.github!.allIssues(scope.chain.oldName);
@@ -1947,13 +2026,14 @@ export class ScrubService implements ScrubVerbs {
 			if (scope2.scrub.holdingLock === null) throw new ScrubRefusal("the holding lock is not held", { scrub: sectionContext });
 			const spentSession = this.spendBudget(scope2.session, "transfersOut", sectionContext);
 			const sessions = scope2.chain.sessions.map((s) => (s === scope2.session ? spentSession : s));
-			// The map records the transfer BEFORE the call, keyed pending:<number> with the
-			// original issue's creation time: a lost response or a crash between the call and
-			// the record cannot orphan the issue in holding — the next call adopts (or drops)
-			// the record, and abort never transfers by a `pending:` key.
+			// The map records the transfer BEFORE the call, keyed by the SOURCE ISSUE'S node
+			// id (read above, already checked) with the original issue's creation time: a
+			// lost response or a crash between the call and the record cannot orphan the
+			// issue in holding — the next call adopts (or drops) the record, and abort never
+			// transfers by a `pending:` key.
 			const movedOut = {
 				...scope2.chain.movedOut,
-				[`pending:${before.lowest!}`]: {
+				[`pending:${node.nodeId}`]: {
 					originalNumber: before.lowest!,
 					resolution: "in-holding" as const,
 					createdAt: node.createdAt
@@ -1961,14 +2041,15 @@ export class ScrubService implements ScrubVerbs {
 			};
 			this.writeChain(state, scope2.scrub.scrubId, { ...scope2.chain, sessions, movedOut });
 		});
-		// The transfer — paced like every write.
+		// The transfer — paced like every write. The node id is the one just checked, NOT a
+		// re-read by number (a re-read could pick up a different issue).
 		await this.pacer.acquire();
 		let transferred: { nodeId: string; number: number };
 		try {
-			transferred = await this.github!.transferIssueToHolding(scope.chain.oldName, before.lowest!);
+			transferred = await this.github!.transferIssueToHolding(node.nodeId);
 		} catch (err) {
 			if (this.isRefundable(err)) {
-				await this.undoTransferRecord(scope.scrub.scrubId, `pending:${before.lowest!}`, scope.chain, scope.session, "transfersOut");
+				await this.undoTransferRecord(scope.scrub.scrubId, `pending:${node.nodeId}`, scope.chain, scope.session, "transfersOut");
 				throw new ScrubRefusal(
 					`the transfer of #${before.lowest} failed (${(err as Error).message}) — nothing was written, and the op is refunded`,
 					{ scrub: context }
@@ -1984,8 +2065,12 @@ export class ScrubService implements ScrubVerbs {
 			const state = this.mustRead();
 			const scope2 = this.resolveActionScope(state, caller, action);
 			const movedOut = { ...scope2.chain.movedOut };
-			const recorded = movedOut[`pending:${before.lowest!}`] ?? { originalNumber: before.lowest!, resolution: "in-holding" as const };
-			delete movedOut[`pending:${before.lowest!}`];
+			const recorded = movedOut[`pending:${node.nodeId}`] ?? {
+				originalNumber: before.lowest!,
+				resolution: "in-holding" as const,
+				createdAt: node.createdAt
+			};
+			delete movedOut[`pending:${node.nodeId}`];
 			movedOut[transferred.nodeId] = recorded;
 			this.writeChain(state, scope2.scrub.scrubId, {
 				...scope2.chain,
@@ -2052,15 +2137,11 @@ export class ScrubService implements ScrubVerbs {
 		// An in-flight delete blocks abort: a code spent and not yet settled means the DELETE
 		// may fire while this transfer is running — the returned issue could be destroyed.
 		// The block lifts when the delete settles (its record confirmed, or its reservation
-		// lapsed or voided) and the crash rule below clears the attempt.
-		const inFlight = pre.state.reservation;
-		if (
-			inFlight &&
-			inFlight.kind === "delete" &&
-			inFlight.spentAt !== undefined &&
-			(inFlight.repoId === scope.chain.oldId || `${inFlight.owner}/${inFlight.repo}`.toLowerCase() === scope.chain.oldName.toLowerCase())
-		)
-			throw new ScrubRefusal("a delete is in flight (its code is spent) — abort waits for it to settle", { scrub: context });
+		// lapsed or voided) and the crash rule below clears the attempt. The check runs on
+		// the LAPSED view — an expired spent reservation has settled by the clock and keeps
+		// nothing in flight — and it repeats inside the section below, so a delete that
+		// spends its code after this read still blocks the transfer.
+		this.refuseDeleteInFlight(pre.state, scope.chain, context);
 		let clearAttempted = false;
 		if (scope.chain.delete.attempted !== null) {
 			// The crash path: the delete was attempted but never confirmed. The OLD REPO is
@@ -2082,7 +2163,7 @@ export class ScrubService implements ScrubVerbs {
 		}
 		// Settle any `pending:` transfer record first: abort must never transfer by a
 		// `pending:` key, and nothing downstream may see one.
-		await this.adoptPendingRecords(scope);
+		await this.adoptPendingRecords(scope, action);
 		let aborted = false;
 		let transfer: { nodeId: string; originalNumber: number } | undefined;
 		await this.store.run(() => {
@@ -2092,6 +2173,9 @@ export class ScrubService implements ScrubVerbs {
 			this.requireToken(scope2, tokenHash, sectionContext);
 			if (scope2.chain.phase !== "snapshotted" && scope2.chain.phase !== "moved-out")
 				throw new ScrubRefusal(`abort runs before any delete is attempted (the chain is ${scope2.chain.phase})`, { scrub: sectionContext });
+			// The in-flight delete check repeats under the mutex: a delete that spent its
+			// code after abort's first read blocks the transfer here (nothing is transferred).
+			this.refuseDeleteInFlight(state, scope2.chain, sectionContext);
 			const unresolved = Object.keys(scope2.chain.movedOut).filter((k) => k.startsWith("pending:"));
 			if (unresolved.length > 0)
 				throw new ScrubRefusal(
@@ -2169,6 +2253,23 @@ export class ScrubService implements ScrubVerbs {
 			},
 			audit: context
 		};
+	}
+
+	/**
+	 * An in-flight delete blocks abort (and any other action that moves issues while the
+	 * DELETE may fire): the check runs on the LAPSED view of the state, so an expired
+	 * spent reservation has settled by the clock and blocks nothing.
+	 */
+	private refuseDeleteInFlight(state: ScrubState, chain: ChainRecord, context: ScrubAudit): void {
+		const lapsed = this.lapse(state);
+		const inFlight = lapsed.reservation;
+		if (
+			inFlight &&
+			inFlight.kind === "delete" &&
+			inFlight.spentAt !== undefined &&
+			(inFlight.repoId === chain.oldId || `${inFlight.owner}/${inFlight.repo}`.toLowerCase() === chain.oldName.toLowerCase())
+		)
+			throw new ScrubRefusal("a delete is in flight (its code is spent) — abort waits for it to settle", { scrub: context });
 	}
 
 	/** The live-session requirement (design #291 §4's shorthand): the chain needs a live
