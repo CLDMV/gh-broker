@@ -7,7 +7,7 @@
  *	@Email: <Shinrai@users.noreply.github.com>
  *	-----
  *	@Last modified by: Nate Corcoran <CLDMV> (Shinrai@users.noreply.github.com)
- *	@Last modified time: 2026-12-01T22:21:33-08:00 (1796192493)
+ *	@Last modified time: 2026-12-01T22:40:30-08:00 (1796193630)
  *	-----
  *	@Copyright: Copyright (c) 2013-2026 Catalyzed Motivation Inc. All rights reserved.
  *
@@ -39,25 +39,40 @@ export class ScrubService implements ScrubVerbs {
 	readonly store: ScrubStore;
 	/** The resolved identities, or undefined until the startup id check settles. */
 	readonly repoIds: () => ScrubRepoIds | undefined;
+	/** Why the ids aren't usable yet ("resolving repo ids", or the failure), or undefined. */
+	readonly idProblem: () => string | undefined;
 
-	constructor(store: ScrubStore, repoIds: () => ScrubRepoIds | undefined = () => undefined) {
+	constructor(
+		store: ScrubStore,
+		repoIds: () => ScrubRepoIds | undefined = () => undefined,
+		idProblem: () => string | undefined = () => undefined
+	) {
 		this.store = store;
 		this.repoIds = repoIds;
+		this.idProblem = idProblem;
 	}
 
 	async handle(rawArgs: Record<string, unknown>, _: Caller): Promise<unknown> {
 		const action = typeof rawArgs[SCRUB_ACTION_ARG] === "string" ? rawArgs[SCRUB_ACTION_ARG] : undefined;
+		if (action === undefined) {
+			throw new Error(
+				`scrub requires "${SCRUB_ACTION_ARG}": call scrub({ ${SCRUB_ACTION_ARG}: "help" }) for every action with its schema and budget`
+			);
+		}
+		// The id state gates every call but help (design #291 §3): the catalog lists scrub on
+		// the static facts alone — it is built once, before the background id check lands —
+		// so a listed agent's calls are refused here, with the reason, while the ids resolve
+		// and after the check failed.
+		if (action !== "help") {
+			const problem = this.idProblem();
+			if (problem) throw new Error(`scrub is unavailable right now: ${problem} Nothing was run.`);
+		}
 		// The store is the source of truth for everything scrub does, so even the state-free
 		// actions refuse while it is unusable (design #291 §3a: fails closed for scrub only).
 		const read = this.store.read();
 		if (!read.ok) {
 			throw new Error(
 				`scrub is unavailable: its state file (${this.store.path}) is unreadable or corrupt. Ask the user to run "sudo gh-broker scrub reset" on the host, or "sudo gh-broker scrub import <file>" to restore the old state. Nothing was run.`
-			);
-		}
-		if (action === undefined) {
-			throw new Error(
-				`scrub requires "${SCRUB_ACTION_ARG}": call scrub({ ${SCRUB_ACTION_ARG}: "help" }) for every action with its schema and budget`
 			);
 		}
 		switch (action) {
