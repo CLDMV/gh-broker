@@ -27,6 +27,7 @@ import { OTP_ARG, OTP_STATUS, SCRUB_LOCK_EXEMPT, SCRUB_TOOL, isGated } from "./o
 // core (src/router-core.ts, design #175 §1's split row); this wrapper owns the
 // allowlist, the gate, owner resolution and every audit row, and calls the core.
 import { type GhcrVerbs, type RouteDeps, type ScrubVerbs, type Upstream } from "./router-core.ts";
+import { ScrubRefusal } from "./scrub/service.ts";
 // The owner-extraction + input-validation helpers are library surface (invoke shares them,
 // and router.ts must not be on the library's import path) — they live in the router core
 // (src/router-core.ts) and are re-exported here so the old import path keeps working.
@@ -311,19 +312,27 @@ export class Router {
 		}
 		try {
 			const out = await this.scrub.handle(rawArgs, caller);
-			audit({ tool: SCRUB_TOOL, user, decision: "custom", ok: true, ...(action ? { detail: action } : {}) });
+			// The row carries the scrub context the handler recorded (design #291 §8): the
+			// action, its scrub/chain/session and target.
+			const scrub = this.scrub.auditContext?.();
+			audit({ tool: SCRUB_TOOL, user, decision: "custom", ok: true, ...(action ? { detail: action } : {}), ...(scrub ? { scrub } : {}) });
 			return { content: [{ type: "text", text: JSON.stringify(out) }] };
 		} catch (err) {
 			// A scrub refusal the single-use gate produced carries its own audit fields
-			// (otp: "single-use", design #291 §2); everything else is an error row.
+			// (otp: "single-use", design #291 §2); a dispatcher refusal carries its scrub
+			// context. A repeat refusal (the same connection, within a minute) is COALESCED:
+			// one row per minute, so a retry loop cannot flood the log (design #291 §3b).
+			if (err instanceof ScrubRefusal && err.coalesced) throw err;
 			const otp = err instanceof OtpRefusal ? err.audit : undefined;
+			const scrub = err instanceof ScrubRefusal ? err.scrub : undefined;
 			audit({
 				tool: SCRUB_TOOL,
 				user,
-				decision: otp ? "deny" : "error",
+				decision: otp || scrub ? "deny" : "error",
 				ok: false,
 				detail: (err as Error).message,
-				...otp
+				...otp,
+				...(scrub ? { scrub } : {})
 			});
 			throw err;
 		}

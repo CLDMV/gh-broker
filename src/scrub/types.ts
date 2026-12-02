@@ -49,26 +49,37 @@ export interface SessionRecord {
 	/** One non-negative integer per budget name, as the reservation declared them. */
 	declared: Record<string, number>;
 	remaining: Record<string, number>;
+	/**
+	 * The session's share of the broker-wide hourly write cap, in ops/hour (design #291 §3):
+	 * fixed at its reserve, persisted here — the global pacer enforces it per session.
+	 * Sessions opened before the pacer landed carry none.
+	 */
+	globalShare?: number;
 }
 
-/** The destruction set the broker reads itself (design #291 §3b): counts and flags only. */
+/**
+ * The destruction set the broker reads itself (design #291 §3b): counts and flags only.
+ * A `null` count is a field this slice's reads don't cover — the reserve result marks it
+ * "not yet read" instead of claiming a count, and the growth check compares only the
+ * fields both sides read.
+ */
 export interface DestructionSet {
-	forks: number;
-	pullRequests: number;
-	discussions: number;
+	forks: number | null;
+	pullRequests: number | null;
+	discussions: number | null;
 	wiki: boolean;
-	projects: number;
-	releases: number;
-	releaseAssets: number;
-	packages: number;
+	projects: number | null;
+	releases: number | null;
+	releaseAssets: number | null;
+	packages: number | null;
 	pages: boolean;
-	actionsArtifacts: number;
-	securityAdvisories: number;
+	actionsArtifacts: number | null;
+	securityAdvisories: number | null;
 	/** Whose values are lost for good — only the counts are ever recorded. */
-	secrets: { repo: number; environment: number; dependabot: number; codespaces: number };
-	deployKeys: number;
-	stars: number;
-	watchers: number;
+	secrets: { repo: number | null; environment: number | null; dependabot: number | null; codespaces: number | null };
+	deployKeys: number | null;
+	stars: number | null;
+	watchers: number | null;
 }
 
 /** The npm ack recorded on a chain (design #291 §6). */
@@ -176,6 +187,8 @@ export type ScrubReservation = ReservationCommon &
 				budgets: Record<string, number>;
 				sessionLengthSeconds: number;
 				continuation: boolean;
+				/** The session's share of the broker-wide write cap (ops/hour), fixed at reserve (§3). */
+				globalShare: number;
 				destructionSet: DestructionSet;
 		  }
 		| { kind: "delete"; issueCount: number; npmProvenance: boolean; destructionSet: DestructionSet }
@@ -211,10 +224,10 @@ const isIso = (v: unknown): v is string => typeof v === "string" && !Number.isNa
 const isCount = (v: unknown): v is number => typeof v === "number" && Number.isSafeInteger(v) && v >= 0;
 const isObject = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null && !Array.isArray(v);
 
-/** The destructive-set shape as the validator sees it (counts and flags only). */
+/** The destructive-set shape as the validator sees it: counts may be null (not read yet), flags may not. */
 function parseDestructionSet(v: unknown): DestructionSet | undefined {
 	if (!isObject(v)) return undefined;
-	const n = (x: unknown): x is number => isCount(x);
+	const n = (x: unknown): x is number | null => x === null || isCount(x);
 	const s = v.secrets;
 	if (!isObject(s) || !n(s.repo) || !n(s.environment) || !n(s.dependabot) || !n(s.codespaces)) return undefined;
 	if (
@@ -266,7 +279,17 @@ function parseSession(v: unknown): SessionRecord | undefined {
 	const declared = budgets(v.declared);
 	const remaining = budgets(v.remaining);
 	if (!declared || !remaining) return undefined;
-	return { openedAt: v.openedAt, expiresAt: v.expiresAt, declared, remaining };
+	// The share is a positive finite number (the cap divided by live sessions + 1 can be
+	// fractional); sessions opened before the pacer landed carry none.
+	if (v.globalShare !== undefined && !(typeof v.globalShare === "number" && Number.isFinite(v.globalShare) && v.globalShare > 0))
+		return undefined;
+	return {
+		openedAt: v.openedAt,
+		expiresAt: v.expiresAt,
+		declared,
+		remaining,
+		...(v.globalShare !== undefined ? { globalShare: v.globalShare as number } : {})
+	};
 }
 
 function parseChain(v: unknown): ChainRecord | undefined {
@@ -357,6 +380,8 @@ function parseReservation(v: unknown): ScrubReservation | null | undefined {
 			budgets[name] = n;
 		}
 		if (!isCount(v.sessionLengthSeconds) || !set || typeof v.continuation !== "boolean") return undefined;
+		// The share is fixed at reserve (design #291 §3) and rides on the reservation.
+		if (!(typeof v.globalShare === "number" && Number.isFinite(v.globalShare) && v.globalShare > 0)) return undefined;
 		if (typeof v.scrubId !== "string" || !v.scrubId) return undefined;
 		return {
 			...common,
@@ -365,6 +390,7 @@ function parseReservation(v: unknown): ScrubReservation | null | undefined {
 			budgets,
 			sessionLengthSeconds: v.sessionLengthSeconds,
 			continuation: v.continuation,
+			globalShare: v.globalShare,
 			destructionSet: set
 		};
 	}
