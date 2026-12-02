@@ -388,6 +388,5 @@
 	],
 	"otp": {
 		"seed": "cred:otp-seed"
-	},
-	"scrub": null
+	}
 }
