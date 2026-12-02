@@ -395,7 +395,12 @@ describe("the repo identity read", () => {
 		const signal = AbortSignal.timeout(5_000);
 		const ok = octokit(200, { id: 1, full_name: "example-org/repo" });
 		await repoIdentity(ok, "example-org/repo", { signal });
-		expect(ok.request).toHaveBeenCalledWith("GET /repos/{owner}/{repo}", { owner: "example-org", repo: "repo", signal });
+		// The signal rides in Octokit's own `request` option (`request: { signal }`).
+		expect(ok.request).toHaveBeenCalledWith("GET /repos/{owner}/{repo}", {
+			owner: "example-org",
+			repo: "repo",
+			request: { signal }
+		});
 	});
 
 	it("splits the full name, and reads nothing for a malformed one", async () => {
