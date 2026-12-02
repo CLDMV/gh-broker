@@ -23,6 +23,7 @@
 import { describe, it, expect, vi } from "vitest";
 
 import { readSnapshot } from "../src/core/verbs/scrub/snapshot.ts";
+import { responseFixture } from "./helpers/openapi-fixtures.mts";
 
 /** A fake Octokit answering by route; a function answer receives the params. */
 const octokit = (routes: Record<string, unknown>): any => ({
@@ -65,7 +66,12 @@ const BASE: Record<string, unknown> = {
 	"GET /repos/{owner}/{repo}/properties/values": [{ property_name: "team", value: "core" }],
 	"GET /repos/{owner}/{repo}/actions/variables": { total_count: 1, variables: [{ name: "V", value: "secret-value" }] },
 	"GET /repos/{owner}/{repo}/environments": { environments: [{ name: "prod" }] },
-	"GET /repos/{owner}/{repo}/environments/{environment_name}": { protection_rules: [{ type: "wait_timer" }] },
+	// The env detail is the docs' GET shape (the spec's own example: the wait_timer rule
+	// carries wait_timer in MINUTES): https://docs.github.com/en/rest/deployments/environments#get-an-environment
+	"GET /repos/{owner}/{repo}/environments/{environment_name}": responseFixture(
+		"/repos/{owner}/{repo}/environments/{environment_name}",
+		"get"
+	),
 	"GET /repos/{owner}/{repo}/environments/{environment_name}/variables": { total_count: 0, variables: [] },
 	"GET /repos/{owner}/{repo}/environments/{environment_name}/secrets": { total_count: 2 },
 	"GET /repos/{owner}/{repo}/actions/permissions": { enabled: true, allowed_actions: "selected" },

@@ -28,26 +28,28 @@ import { validate } from "@octokit/graphql-schema";
 
 const SEAM_DIRS = [join(process.cwd(), "src", "scrub"), join(process.cwd(), "src", "core", "verbs", "scrub")];
 
-/** Extract every GraphQL document from the TEMPLATE LITERALS of a source file (the
- * queries the code ships are backtick strings starting with `query`/`mutation` — prose
- * mentioning "query" elsewhere is never a document). */
+/** Recursively collect every .ts file under a directory. */
+const walk = (dir: string): string[] =>
+	readdirSync(dir, { withFileTypes: true }).flatMap((e) =>
+		e.isDirectory() ? walk(join(dir, e.name)) : e.name.endsWith(".ts") ? [join(dir, e.name)] : []
+	);
+
+/** Extract every GraphQL document from the TEMPLATE LITERALS of a source file: any
+ * literal CONTAINING `query`/`mutation`/`fragment` as a keyword is a document (a nested
+ * fragment on a query, or a document built by hand), not only ones that START with the
+ * keyword. Subdirectories are scanned recursively. */
 const graphqlDocuments = (source: string): string[] => {
 	const documents: string[] = [];
 	for (const m of source.matchAll(/`([^`]*)`/g)) {
 		const literal = m[1]!.trim();
-		if (/^(query|mutation)(\s|\(|$)/.test(literal)) documents.push(literal);
+		if (/\b(query|mutation|fragment)\b/.test(literal) && /\{/.test(literal)) documents.push(literal);
 	}
 	return documents;
 };
 
 describe("the scrub seams' GraphQL documents", () => {
 	it("every query and mutation validates against GitHub's published schema", () => {
-		const files: string[] = [];
-		for (const dir of SEAM_DIRS) {
-			for (const name of readdirSync(dir)) {
-				if (name.endsWith(".ts")) files.push(join(dir, name));
-			}
-		}
+		const files: string[] = walk(SEAM_DIRS[0]).concat(walk(SEAM_DIRS[1]));
 		expect(files.length).toBeGreaterThan(0); // the seams were actually scanned
 		const checked: Array<{ file: string; index: number; errors: string[] }> = [];
 		let total = 0;
