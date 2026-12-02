@@ -562,6 +562,14 @@ describe("dispatch", () => {
 		).rejects.toThrow(/must match it exactly/);
 	});
 
+	it("requires the target repo's default branch to be set", async () => {
+		const h = harness(scrubFixture([chain()]), { defaultBranch: vi.fn(async () => null) }, [onboardingEntry]);
+		await expect(h.call(actionArgs({ action: "dispatch", entry: "org-onboarding.yml", inputs: { dry_run: "false" } }))).rejects.toThrow(
+			/has no default branch yet/
+		);
+		expect(h.github.dispatchWorkflow).not.toHaveBeenCalled();
+	});
+
 	it("the release-notes entry runs in actions-on against the session repo", async () => {
 		const h = harness(scrubFixture([chain({ phase: "actions-on" })]), { dispatchWorkflow: vi.fn(async () => ({ runId: 9 })) }, [
 			releaseEntry
