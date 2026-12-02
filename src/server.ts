@@ -15,6 +15,7 @@
 
 import { createServer, type Socket } from "node:net";
 import { chmodSync, chownSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, unlinkSync } from "node:fs";
+import { randomBytes } from "node:crypto";
 import { join } from "node:path";
 import { Server } from "@modelcontextprotocol/sdk/server/index.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
@@ -29,21 +30,39 @@ const SERVER_INFO = { name: "gh-broker", version: pkg.version };
 export interface ServerOptions {
 	/** The group database to read agents from. Defaults to /etc/group. */
 	groupFile?: string;
+	/**
+	 * Per-agent extra tools (design #291 §1's per-agent catalog): tools served only on the
+	 * sockets of the users the callback lists them for. The daemon appends the scrub tool
+	 * for the users in config.scrub.agents; everyone else's tools/list never shows it. The
+	 * callback runs once per agent, at listen time.
+	 */
+	extraToolsFor?: (user: string) => Tool[];
+}
+
+/**
+ * A broker connection's own random id (design #291 §1): assigned when the socket
+ * connection is accepted, carried in the router's Caller beside the user, and never
+ * returned to the agent — scrub's consuming calls are bound to it (§3b), and nothing
+ * echoes it back.
+ */
+function connectionId(): string {
+	return randomBytes(16).toString("hex");
 }
 
 /**
  * Each agent connection (the gh-broker connect stdio bridge to that agent's own socket) gets its own MCP
  * Server over a StdioServerTransport bound to that socket. `tools/list` returns the pre-built
- * catalog; `tools/call` delegates to the router with the socket's agent user as the caller
- * (allowlist + OTP + owner/mode → PAT + forward/dispatch). The token never crosses to this side.
+ * catalog; `tools/call` delegates to the router with the socket's agent user and this
+ * connection's id as the caller (allowlist + OTP + owner/mode → PAT + forward/dispatch). The
+ * token never crosses to this side.
  */
-function handleConnection(socket: Socket, router: Router, catalog: Tool[], user: string): void {
+function handleConnection(socket: Socket, router: Router, catalog: Tool[], user: string, connection: string): void {
 	const server = new Server(SERVER_INFO, { capabilities: { tools: { listChanged: true } } });
 
 	server.setRequestHandler(ListToolsRequestSchema, async () => ({ tools: catalog }));
 	server.setRequestHandler(CallToolRequestSchema, async (req) => {
 		const args = (req.params.arguments ?? {}) as Record<string, unknown>;
-		return router.call(req.params.name, args, { user });
+		return router.call(req.params.name, args, { user, connection });
 	});
 
 	const transport = new StdioServerTransport(socket, socket);
@@ -72,10 +91,19 @@ function readAgents(groupFile: string): Agent[] {
 }
 
 /** Listen on one agent's socket, owned by that agent's group with mode 0660. */
-function listenFor(path: string, agent: Agent, router: Router, catalog: Tool[]): Promise<void> {
+function listenFor(
+	path: string,
+	agent: Agent,
+	router: Router,
+	catalog: Tool[],
+	extraToolsFor?: ServerOptions["extraToolsFor"]
+): Promise<void> {
+	// This agent's catalog: the shared one, plus the per-agent extras (the scrub tool for
+	// the users config.scrub.agents lists).
+	const tools = [...catalog, ...(extraToolsFor?.(agent.user) ?? [])];
 	if (existsSync(path)) unlinkSync(path); // clear a stale socket from a prior run
 	return new Promise((resolve, reject) => {
-		const server = createServer((sock: Socket) => handleConnection(sock, router, catalog, agent.user));
+		const server = createServer((sock: Socket) => handleConnection(sock, router, tools, agent.user, connectionId()));
 		server.on("error", reject);
 		server.listen(path, () => {
 			try {
@@ -121,6 +149,6 @@ export async function startServer(config: Config, router: Router, catalog: Tool[
 		);
 		return [];
 	}
-	for (const agent of agents) await listenFor(join(dir, `${agent.user}.sock`), agent, router, catalog);
+	for (const agent of agents) await listenFor(join(dir, `${agent.user}.sock`), agent, router, catalog, options.extraToolsFor);
 	return agents.map((a) => a.user);
 }

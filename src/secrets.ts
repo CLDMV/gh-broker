@@ -115,6 +115,12 @@ function validateRefs(config: Config, read: (name: string) => string): void {
 	for (const ref of ghcrCredRefs(config.ghcr)) credName(ref);
 	// The OTP seed is optional as well: without it the gated tools are hidden (availability.ts).
 	if (config.otp) credName(config.otp.seed);
+	// The scrub credential and seed (design #291 §7) are optional the same way: format-checked
+	// here, and the scrub tool is hidden while either isn't stored (availability.ts).
+	if (config.scrub) {
+		credName(config.scrub.credential);
+		credName(config.scrub.otpSeed);
+	}
 }
 
 /** systemd-creds provider: read decrypted creds from $CREDENTIALS_DIRECTORY. */

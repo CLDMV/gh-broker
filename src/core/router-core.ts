@@ -25,7 +25,7 @@
 
 import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
 import { Octokit } from "@octokit/core";
-import type { NpmConfig, TokenResolver, ToolRule } from "./types.ts";
+import type { Caller, NpmConfig, TokenResolver, ToolRule } from "./types.ts";
 
 // The dispatch verbs are imported through the old src/verbs/* re-export shims, not their
 // src/core/verbs/ homes, so the suite's module mocks keep intercepting: tests mock the old
@@ -81,6 +81,18 @@ export interface GhcrVerbs {
 	push(input: unknown): Promise<unknown>;
 	status(input: unknown): unknown;
 	tags(input: unknown): Promise<unknown>;
+}
+
+/**
+ * The scrub tool's dispatcher (design #291 §1): the daemon injects its scrub service, the
+ * same way the GhcrVerbs seam works — host-only, since it owns the scrub store. The Router
+ * hands the tool over with the `otp` argument intact (scrub runs its own single-use gate,
+ * never the generic one) and JSON-serializes whatever the handler returns into the tool
+ * response. A Router without one refuses scrub calls fail closed, like the missing ghcr
+ * service; a library host has none at all — invoke refuses the tool outright.
+ */
+export interface ScrubVerbs {
+	handle(args: Record<string, unknown>, caller: Caller): Promise<unknown>;
 }
 
 /** What the dispatch layer runs with — today's shapes, nothing invented. */
@@ -236,6 +248,11 @@ export async function dispatchCustom(
 	person: string
 ): Promise<CallToolResult> {
 	switch (tool) {
+		case "scrub":
+			// Excluded from the library dispatch (design #291 §1): the daemon's Router intercepts
+			// scrub before dispatchCall and hands it to the injected ScrubVerbs; only a host that
+			// somehow reaches this case with no scrub service lands here. Fail closed, named.
+			throw new Error(`custom verb "${tool}" runs on the daemon's scrub service; it is not dispatched here`);
 		// DEFERRED: link_issue (App-token-only addClosingIssueReference) is not wired in — see docs.
 		// Re-enable by restoring this case + the import above + the catalog block, adding a
 		// link_issue allowlist entry to config, and configuring config.app + owner installationId.

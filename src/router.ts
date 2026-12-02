@@ -14,18 +14,19 @@
  */
 
 import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
-import type { Caller, Config, OtpAudit, OtpGate, OtpRefusal, SecretStore, TokenResolver, ToolRule } from "./types.ts";
+import { OtpRefusal } from "./types.ts";
+import type { Caller, Config, OtpAudit, OtpGate, SecretStore, TokenResolver, ToolRule } from "./types.ts";
 import type { AppAuth } from "./appauth.ts";
 import { indexTools } from "./config.ts";
 import { audit } from "./audit.ts";
 import { unavailableReason, type Capability } from "./availability.ts";
 import { otpSetupProblem } from "./otp/policy.ts";
 import { permissivePolicy } from "./manifest.ts";
-import { OTP_ARG, OTP_STATUS, isGated } from "./otp/policy.ts";
+import { OTP_ARG, OTP_STATUS, SCRUB_LOCK_EXEMPT, SCRUB_TOOL, isGated } from "./otp/policy.ts";
 // The dispatch layer (custom verbs, augmented forwards) is the library-facing router
 // core (src/router-core.ts, design #175 §1's split row); this wrapper owns the
 // allowlist, the gate, owner resolution and every audit row, and calls the core.
-import { type GhcrVerbs, type RouteDeps, type Upstream } from "./router-core.ts";
+import { type GhcrVerbs, type RouteDeps, type ScrubVerbs, type Upstream } from "./router-core.ts";
 // The owner-extraction + input-validation helpers are library surface (invoke shares them,
 // and router.ts must not be on the library's import path) — they live in the router core
 // (src/router-core.ts) and are re-exported here so the old import path keeps working.
@@ -56,6 +57,9 @@ const GHCR_TOOLS = new Set(["ghcr_push", "ghcr_push_status", "ghcr_tags"]);
 export function hostTokenResolver(config: Config, secrets: SecretStore): TokenResolver {
 	return async ({ owner, mode, kind }) => {
 		if (kind === "npm") return config.npm ? secrets.resolve(config.npm.token) : null;
+		// The scrub credential (design #291 §7): the scrub-only PAT, not per-owner and not
+		// mode-scoped, like the npm token.
+		if (kind === "scrub") return config.scrub ? secrets.resolve(config.scrub.credential) : null;
 		if (kind === "ghcr") return null;
 		// Object.hasOwn: "constructor"/"toString" must hit the prototype, not resolve a token.
 		const creds = owner && Object.hasOwn(config.owners, owner) ? config.owners[owner] : undefined;
@@ -82,17 +86,20 @@ export class Router {
 	private ghcr?: GhcrVerbs;
 	/** The OTP gate (#143), the injected OtpGate seam. Inert without config.otp. */
 	private readonly otp: OtpGate;
+	/** The scrub tool's dispatcher (design #291 §1), the injected ScrubVerbs seam. Absent on a Router built without the scrub service. */
+	private readonly scrub?: ScrubVerbs;
 	/** The host's availability facts (design §2a), fixed for the Router's lifetime. */
 	private readonly capability: Capability;
 
 	/**
-	 * `gate` is the OtpGate SEAM (src/types.ts, design #175 §2e) and `ghcr` the GhcrVerbs
-	 * SEAM (src/router-core.ts, §2f) — both are INJECTED, never default-constructed (the
-	 * parent's slice-5 directive): the daemon composition (src/index.ts) constructs the
-	 * daemon's own implementations and passes them, so this class imports no daemon host
-	 * module. Any implementation of either seam is accepted — the seam, not the class, is
-	 * the contract. A Router without a gate cannot route (the gate is consulted on every
-	 * call); one without ghcr verbs fails closed on the ghcr tools.
+	 * `gate` is the OtpGate SEAM (src/types.ts, design #175 §2e), `ghcr` the GhcrVerbs
+	 * SEAM (src/router-core.ts, §2f) and `scrub` the ScrubVerbs SEAM (design #291 §1) —
+	 * all INJECTED, never default-constructed (the parent's slice-5 directive): the daemon
+	 * composition (src/index.ts) constructs the daemon's own implementations and passes
+	 * them, so this class imports no daemon host module. Any implementation of a seam is
+	 * accepted — the seam, not the class, is the contract. A Router without a gate cannot
+	 * route (the gate is consulted on every call); one without ghcr verbs fails closed on
+	 * the ghcr tools, and one without a scrub dispatcher fails closed on scrub calls.
 	 */
 	constructor(
 		config: Config,
@@ -101,7 +108,8 @@ export class Router {
 		appAuth: AppAuth | undefined,
 		otp: OtpGate,
 		ghcr?: GhcrVerbs,
-		resolveToken?: TokenResolver
+		resolveToken?: TokenResolver,
+		scrub?: ScrubVerbs
 	) {
 		this.config = config;
 		this.secrets = secrets;
@@ -118,6 +126,7 @@ export class Router {
 		this.routeDeps = { resolveToken: this.resolveToken, upstream, ...(config.npm ? { npm: config.npm } : {}) };
 		this.otp = otp;
 		this.ghcr = ghcr;
+		this.scrub = scrub;
 		// The daemon's availability facts (design §2a's capability object): ref presence
 		// over the store, plus the OTP setup check (which decodes the stored seed, so it
 		// stays a host-side function over the store).
@@ -142,14 +151,24 @@ export class Router {
 			audit({ tool, user, decision: "deny", detail: "not in allowlist" });
 			throw new Error(`tool "${tool}" is not allowed`);
 		}
-		// The caller's OTP hard lock blocks every tool except otp_status, before anything else is looked at.
-		if (tool !== OTP_STATUS) {
+		// The caller's OTP hard lock blocks every tool except otp_status — and, on scrub, the
+		// two state-reporting actions (design #291 §1), which run under a lock like otp_status
+		// so a locked agent can still see what is pending. The action comes off the raw args
+		// before anything below strips them.
+		const scrubAction = tool === SCRUB_TOOL && typeof rawArgs.action === "string" ? rawArgs.action : undefined;
+		const lockExempt = tool === OTP_STATUS || (tool === SCRUB_TOOL && scrubAction !== undefined && SCRUB_LOCK_EXEMPT.has(scrubAction));
+		if (!lockExempt) {
 			const locked = this.otp.hardLockRefusal(user);
 			if (locked) {
 				audit({ tool, user, decision: "deny", detail: "otp hard lock", ...locked.audit });
 				throw locked;
 			}
 		}
+		// The scrub tool never goes through the generic gate (design #291 §1): a code there
+		// would open a general 5-minute window. It is handed, with `otp` intact, to the
+		// injected scrub service, which runs its own single-use gate. This sits before the
+		// `otp` strip below and before owner resolution — scrub's actions name their own repos.
+		if (tool === SCRUB_TOOL) return this.callScrub(rawArgs, rule, user, caller);
 		// `otp` is the broker's own gate argument: it never reaches the upstream or a verb.
 		let args = rawArgs;
 		let code: unknown;
@@ -246,6 +265,52 @@ export class Router {
 			return out;
 		} catch (err) {
 			audit({ tool, user, owner, mode: rule.mode, repo, ...forked, decision, ok: false, detail: (err as Error).message, ...otp });
+			throw err;
+		}
+	}
+
+	/**
+	 * The scrub tool's path (design #291 §1). The checks run in the design's order, all
+	 * before any OTP handling: the agent user must be in config.scrub.agents (the tool is
+	 * advertised only on those sockets, but the router refuses a call from any other user
+	 * all the same), then the availability check (config.scrub present, its credential and
+	 * scrub seed stored and decodable, the protected/holding repos resolvable), then the
+	 * injected service must exist. The dispatch carries the raw args — the `otp` argument
+	 * stays put, since the service's consuming actions authorize with it via authorizeOnce.
+	 */
+	private async callScrub(rawArgs: Record<string, unknown>, rule: ToolRule, user: string, caller: Caller): Promise<CallToolResult> {
+		const action = typeof rawArgs.action === "string" ? rawArgs.action : undefined;
+		if (!this.config.scrub?.agents.includes(user)) {
+			audit({ tool: SCRUB_TOOL, user, decision: "deny", detail: "user not in scrub.agents" });
+			throw new Error(`scrub is not enabled for user "${user}" on this broker`);
+		}
+		const unavailable = this.unavailable(rule);
+		if (unavailable) {
+			audit({ tool: SCRUB_TOOL, user, decision: "deny", detail: `unavailable: ${unavailable}` });
+			throw new Error(`tool "${SCRUB_TOOL}" is not available on this broker: ${unavailable}`);
+		}
+		if (!this.scrub) {
+			audit({ tool: SCRUB_TOOL, user, decision: "error", detail: "no scrub service" });
+			throw new Error(
+				`tool "${SCRUB_TOOL}" runs on the daemon's scrub service, but no ScrubVerbs implementation was injected into this Router`
+			);
+		}
+		try {
+			const out = await this.scrub.handle(rawArgs, caller);
+			audit({ tool: SCRUB_TOOL, user, decision: "custom", ok: true, ...(action ? { detail: action } : {}) });
+			return { content: [{ type: "text", text: JSON.stringify(out) }] };
+		} catch (err) {
+			// A scrub refusal the single-use gate produced carries its own audit fields
+			// (otp: "single-use", design #291 §2); everything else is an error row.
+			const otp = err instanceof OtpRefusal ? err.audit : undefined;
+			audit({
+				tool: SCRUB_TOOL,
+				user,
+				decision: otp ? "deny" : "error",
+				ok: false,
+				detail: (err as Error).message,
+				...otp
+			});
 			throw err;
 		}
 	}
