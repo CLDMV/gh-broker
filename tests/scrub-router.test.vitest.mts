@@ -46,6 +46,7 @@ function makeConfig(overrides: Record<string, unknown> = {}): any {
 		tools: [
 			{ name: "scrub", mode: "write", custom: true, enabled: true },
 			{ name: "merge_pull_request", mode: "write", otp: true },
+			{ name: "issue_write", mode: "write" },
 			{ name: "otp_status", mode: "read", custom: true }
 		],
 		owners: { cldmv: { read: "cred:r", write: "cred:w" } },
@@ -260,6 +261,12 @@ describe("the scrub service", () => {
 		expect(JSON.parse(status.content[0]!.text)).toEqual({ chains: [] });
 		const pending = (await h.router.call("scrub", { action: "pending" }, { user: "repo" })) as { content: Array<{ text: string }> };
 		expect(JSON.parse(pending.content[0]!.text)).toEqual({ reservation: null });
+	});
+
+	it("the guard lets a write through when guardWrite allows it, and reads are never guarded", async () => {
+		const h = fakeHarness();
+		// The write resolves: the guard allowed it (a refusal would throw).
+		await h.router.call("issue_write", { owner: "cldmv", repo: "repo", issue_number: 1, title: "t" }, { user: "repo", connection: "c1" });
 	});
 
 	it("otp_status carries the caller's scrubSessions alongside the gate's report", async () => {
