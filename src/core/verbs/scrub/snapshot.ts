@@ -48,7 +48,7 @@ export interface SnapshotRead {
 		actions: unknown;
 	};
 	/** Per-issue lock and pin state, by number. */
-	issueState: Record<string, { locked: boolean; pinned: boolean }>;
+	issueState: Record<string, { locked: boolean; pinned: boolean; activeLockReason: string | null }>;
 	/** The org secrets and variables whose selected-repos list held the repo. */
 	orgSecretAccess: { actions: string[]; dependabot: string[]; variables: string[] };
 }
@@ -225,14 +225,19 @@ export async function readSnapshot(
 		const issue = node.issue as { number?: unknown } | undefined;
 		if (issue && typeof issue.number === "number") pinned.add(issue.number);
 	}
-	const issueState: Record<string, { locked: boolean; pinned: boolean }> = {};
+	const issueState: Record<string, { locked: boolean; pinned: boolean; activeLockReason: string | null }> = {};
 	for (const item of issues) {
-		const issue = item as { number?: unknown; pull_request?: unknown; locked?: unknown };
+		const issue = item as { number?: unknown; pull_request?: unknown; locked?: unknown; active_lock_reason?: unknown };
 		if (typeof issue.number !== "number" || issue.pull_request !== undefined) continue;
 		// There is no GET for an issue's lock: the issue objects the list just returned
 		// carry `locked` (and active_lock_reason) directly
 		// (https://docs.github.com/en/rest/issues/issues#list-repository-issues).
-		issueState[String(issue.number)] = { locked: issue.locked === true, pinned: pinned.has(issue.number) };
+		const activeLockReason = issue.active_lock_reason;
+		issueState[String(issue.number)] = {
+			locked: issue.locked === true,
+			pinned: pinned.has(issue.number),
+			activeLockReason: typeof activeLockReason === "string" ? activeLockReason : null
+		};
 	}
 
 	// The org secret-access lists (an org-owned repo only; a user repo has none).

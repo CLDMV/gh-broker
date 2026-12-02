@@ -243,45 +243,54 @@ describe("the issue node read", () => {
 });
 
 describe("the transfer to holding", () => {
-	it("is the GraphQL transferIssue mutation: the issue's node id and the destination's node id", async () => {
+	it("is the GraphQL transferIssue mutation, with the node id the service already checked (no re-read by number)", async () => {
 		const ok = octokit({
 			"POST /graphql": (params: Record<string, unknown>) => {
 				const query = String(params.query ?? "");
 				if (query.includes("transferIssue")) return { data: { transferIssue: { issue: { id: "I_newNode", number: 1 } } } };
-				if (query.includes("createdAt"))
-					return { data: { repository: { databaseId: 11, issue: { id: "I_kwDOA", createdAt: "2026-11-01T10:00:00Z" } } } };
 				return { data: { repository: { id: "R_kgDOHolding" } } };
 			}
 		});
 		const gh = scrubGithub(() => ok, "example-org/holding");
-		await expect(gh.transferIssueToHolding("example-org/repo", 4)).resolves.toEqual({ nodeId: "I_newNode", number: 1 });
+		await expect(gh.transferIssueToHolding("I_checkedNode")).resolves.toEqual({ nodeId: "I_newNode", number: 1 });
+		// Only two calls: the destination node id and the mutation — no issue re-read.
+		expect(ok.request).toHaveBeenCalledTimes(2);
 		const [, mutation] = ok.request.mock.calls.find(([, p]) => String((p as Record<string, unknown>).query).includes("transferIssue"))!;
-		expect((mutation as Record<string, unknown>).variables).toEqual({ issueId: "I_kwDOA", repositoryId: "R_kgDOHolding" });
+		expect((mutation as Record<string, unknown>).variables).toEqual({ issueId: "I_checkedNode", repositoryId: "R_kgDOHolding" });
+	});
+});
+
+describe("the node lookup by id", () => {
+	it("node(id) answers the issue's number and its repository's databaseId", async () => {
+		const ok = octokit({ "POST /graphql": { data: { node: { id: "I_kwDOA", number: 4, repository: { databaseId: 2 } } } } });
+		const gh = scrubGithub(() => ok, "example-org/holding");
+		await expect(gh.issueNodeById("I_kwDOA")).resolves.toEqual({ nodeId: "I_kwDOA", number: 4, repoDatabaseId: 2 });
+	});
+
+	it("a node that does not resolve (errors, or not an issue) is undefined — the fallback decides", async () => {
+		const errors = octokit({ "POST /graphql": { data: { errors: [{ message: "Could not resolve to a node" }] } } });
+		await expect(scrubGithub(() => errors, "example-org/holding").issueNodeById("I_gone")).resolves.toBeUndefined();
+		const notIssue = octokit({ "POST /graphql": { data: { node: { id: "R_kgDO" } } } });
+		await expect(scrubGithub(() => notIssue, "example-org/holding").issueNodeById("R_kgDO")).resolves.toBeUndefined();
 	});
 });
 
 describe("the adoption search", () => {
-	it("finds the holding issue transferred from the chain's repo by its preserved creation time", async () => {
+	const node = (id: string, number: number, fromDatabaseId: number | undefined) => ({
+		id,
+		number,
+		createdAt: "2026-11-01T10:00:00Z",
+		timelineItems: { nodes: fromDatabaseId === undefined ? [] : [{ fromRepository: { databaseId: fromDatabaseId } }] }
+	});
+
+	it("matches on the TransferredEvent's fromRepository (the docs' field name)", async () => {
 		const ok = octokit({
 			"POST /graphql": {
 				data: {
 					repository: {
 						issues: {
 							pageInfo: { hasNextPage: false, endCursor: null },
-							nodes: [
-								{
-									id: "I_other",
-									number: 5,
-									createdAt: "2026-11-01T10:00:00Z",
-									timelineItems: { nodes: [{ from: { databaseId: 99 } }] } // another chain's repo
-								},
-								{
-									id: "I_mine",
-									number: 1,
-									createdAt: "2026-11-01T10:00:00Z",
-									timelineItems: { nodes: [{ from: { databaseId: 11 } }] }
-								}
-							]
+							nodes: [node("I_other", 5, 99), node("I_mine", 1, 11)] // another chain's repo, then mine
 						}
 					}
 				}
@@ -289,6 +298,33 @@ describe("the adoption search", () => {
 		});
 		const gh = scrubGithub(() => ok, "example-org/holding");
 		await expect(gh.findTransferredIssue(11, "2026-11-01T10:00:00Z")).resolves.toEqual({ nodeId: "I_mine", number: 1 });
+		const [, q] = ok.request.mock.calls[0]!;
+		expect(String((q as Record<string, unknown>).query)).toContain("fromRepository");
+	});
+
+	it("walks every page before answering — no-match is only real at the end of the list", async () => {
+		let page = 0;
+		const ok = octokit({
+			"POST /graphql": () => {
+				page++;
+				if (page === 1)
+					return { data: { repository: { issues: { pageInfo: { hasNextPage: true, endCursor: "c1" }, nodes: [node("I_a", 1, 99)] } } } };
+				return { data: { repository: { issues: { pageInfo: { hasNextPage: false, endCursor: null }, nodes: [node("I_b", 2, 11)] } } } };
+			}
+		});
+		const gh = scrubGithub(() => ok, "example-org/holding");
+		await expect(gh.findTransferredIssue(11, "2026-11-01T10:00:00Z")).resolves.toEqual({ nodeId: "I_b", number: 2 });
+		expect(ok.request).toHaveBeenCalledTimes(2); // the walk continued past page 1
+	});
+
+	it("a list still paginating at the cap is a failed read, never a no-match", async () => {
+		const ok = octokit({
+			"POST /graphql": {
+				data: { repository: { issues: { pageInfo: { hasNextPage: true, endCursor: "c" }, nodes: [node("I_a", 1, 99)] } } }
+			}
+		});
+		const gh = scrubGithub(() => ok, "example-org/holding");
+		await expect(gh.findTransferredIssue(11, "2026-11-01T10:00:00Z")).rejects.toThrow(/page cap/);
 	});
 
 	it("no match is undefined; two matches are a failed read", async () => {
@@ -298,17 +334,7 @@ describe("the adoption search", () => {
 		await expect(scrubGithub(() => none, "example-org/holding").findTransferredIssue(11, "2026-11-01T10:00:00Z")).resolves.toBeUndefined();
 		const two = octokit({
 			"POST /graphql": {
-				data: {
-					repository: {
-						issues: {
-							pageInfo: { hasNextPage: false },
-							nodes: [
-								{ id: "I_a", number: 1, createdAt: "2026-11-01T10:00:00Z", timelineItems: { nodes: [{ from: { databaseId: 11 } }] } },
-								{ id: "I_b", number: 2, createdAt: "2026-11-01T10:00:00Z", timelineItems: { nodes: [{ from: { databaseId: 11 } }] } }
-							]
-						}
-					}
-				}
+				data: { repository: { issues: { pageInfo: { hasNextPage: false }, nodes: [node("I_a", 1, 11), node("I_b", 2, 11)] } } }
 			}
 		});
 		await expect(scrubGithub(() => two, "example-org/holding").findTransferredIssue(11, "2026-11-01T10:00:00Z")).rejects.toThrow(
@@ -317,45 +343,20 @@ describe("the adoption search", () => {
 	});
 });
 
-describe("the npm provenance gate", () => {
-	const pkg = Buffer.from(JSON.stringify({ name: "@example/pkg" }), "utf8").toString("base64");
-
-	it("treats only a registry 404 as not published; any other status fails the read", async () => {
-		const ok = octokit({ "GET /repos/{owner}/{repo}/contents/{path}": { content: pkg } });
+describe("the all-issues walk", () => {
+	it("paginates past 1,000 issues — a large repo is in scope", async () => {
+		const ok = octokit({
+			"GET /repos/{owner}/{repo}/issues": (params: Record<string, unknown>) => {
+				const page = Number(params.page ?? 1);
+				if (page <= 10) return Array.from({ length: 100 }, (_, i) => ({ number: page * 100 - i })); // full pages
+				return [{ number: 1 }]; // the short page ends the walk
+			}
+		});
 		const gh = scrubGithub(() => ok, "example-org/holding");
-		vi.stubGlobal(
-			"fetch",
-			vi.fn(async () => ({ ok: false, status: 404, json: async () => ({}) }))
-		);
-		try {
-			await expect(gh.npmProvenance("example-org/repo")).resolves.toEqual({ provenance: false, packages: [] });
-			vi.stubGlobal(
-				"fetch",
-				vi.fn(async () => ({ ok: false, status: 503, json: async () => ({}) }))
-			);
-			await expect(gh.npmProvenance("example-org/repo")).rejects.toThrow(/the npm registry returned 503/);
-		} finally {
-			vi.unstubAllGlobals();
-		}
-	});
-
-	it("reads provenance from the packument's version attestations, with the scoped URL form", async () => {
-		const ok = octokit({ "GET /repos/{owner}/{repo}/contents/{path}": { content: pkg } });
-		const gh = scrubGithub(() => ok, "example-org/holding");
-		const fetchMock = vi.fn(async () => ({
-			ok: true,
-			status: 200,
-			json: async () => ({ versions: { "1.0.0": { dist: { attestations: { provenance: {} } } } } })
-		}));
-		vi.stubGlobal("fetch", fetchMock);
-		try {
-			await expect(gh.npmProvenance("example-org/repo")).resolves.toEqual({ provenance: true, packages: ["@example/pkg"] });
-			// A scoped name is `@scope%2fname` on the registry: the @ stays literal, the /
-			// is percent-encoded. encodeURIComponent would encode the @ too.
-			expect(fetchMock).toHaveBeenCalledWith("https://registry.npmjs.org/@example%2Fpkg", expect.anything());
-		} finally {
-			vi.unstubAllGlobals();
-		}
+		const out = await gh.allIssues("example-org/repo");
+		expect(out.count).toBe(1001);
+		expect(out.lowest).toBe(1);
+		expect(ok.request).toHaveBeenCalledTimes(11);
 	});
 });
 

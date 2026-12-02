@@ -98,7 +98,7 @@ export interface ChainSnapshot {
 	takenAt: string;
 	kinds: Partial<Record<SnapshotKind, unknown>>;
 	/** Per-issue lock and pin state, by original number. */
-	issueState: Record<string, { locked: boolean; pinned: boolean }>;
+	issueState: Record<string, { locked: boolean; pinned: boolean; activeLockReason: string | null }>;
 	/** The org secrets and variables whose selected-repos list held the repo (what
 	 * `secret_access` re-grants) — an access-granting list, intersected on a retake. */
 	orgSecretAccess?: { actions: string[]; dependabot: string[]; variables: string[] };
