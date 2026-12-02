@@ -31,6 +31,7 @@
  */
 
 import type { Octokit } from "@octokit/core";
+import { req, type Endpoints, type SignalOption } from "./rest.ts";
 
 export interface DestructionSet {
 	forks: number | null;
@@ -58,10 +59,17 @@ const PAGE = 100;
 const PAGES = 10;
 
 /** Collect an array endpoint until a short page; past the cap the total is unknown (null). */
-async function collectAll(octokit: Octokit, route: string, params: Record<string, unknown>): Promise<unknown[] | null> {
+async function collectAll<R extends keyof Endpoints>(
+	octokit: Octokit,
+	route: R,
+	params: Endpoints[R]["parameters"] & SignalOption
+): Promise<unknown[] | null> {
 	const items: unknown[] = [];
 	for (let page = 1; page <= PAGES; page++) {
-		const res = await octokit.request(route, { ...params, per_page: PAGE, page });
+		// The same spread-narrowing as collectList (rest.ts): TS cannot prove the spread of
+		// a generic params still satisfies the generic type.
+		const pageParams = { ...params, per_page: PAGE, page } as Endpoints[R]["parameters"] & SignalOption;
+		const res = await req(octokit, route, pageParams);
 		const pageItems = Array.isArray(res.data) ? res.data : ((res.data as { environments?: unknown[] } | null)?.environments ?? []);
 		items.push(...pageItems);
 		if (pageItems.length < PAGE) return items;
@@ -70,7 +78,11 @@ async function collectAll(octokit: Octokit, route: string, params: Record<string
 }
 
 /** A paginated count; past the cap, unknown (null). */
-async function countAll(octokit: Octokit, route: string, params: Record<string, unknown>): Promise<number | null> {
+async function countAll<R extends keyof Endpoints>(
+	octokit: Octokit,
+	route: R,
+	params: Endpoints[R]["parameters"] & SignalOption
+): Promise<number | null> {
 	const items = await collectAll(octokit, route, params);
 	return items === null ? null : items.length;
 }

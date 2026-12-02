@@ -22,6 +22,7 @@
  */
 
 import type { Octokit } from "@octokit/core";
+import { req, withSignal } from "./rest.ts";
 
 /** The marker file's path on the holding repo's default branch. */
 export const HOLDING_MARKER = "SCRUB-LOCK.json";
@@ -60,15 +61,15 @@ export async function holdingIssueCount(
 ): Promise<number> {
 	let count = 0;
 	for (let page = 1; page <= HOLDING_ISSUE_PAGES; page++) {
-		const res = await octokit.request("GET /repos/{owner}/{repo}/issues", {
+		const res = await req(octokit, "GET /repos/{owner}/{repo}/issues", {
 			owner,
 			repo,
 			state: "all",
 			per_page: HOLDING_ISSUE_PAGE,
 			page,
-			...(opts.signal ? { signal: opts.signal } : {})
+			...withSignal({ signal: opts.signal })
 		});
-		const items = Array.isArray(res.data) ? (res.data as Array<{ pull_request?: unknown }>) : [];
+		const items = Array.isArray(res.data) ? res.data : [];
 		count += items.filter((item) => !item.pull_request).length;
 		if (items.length < HOLDING_ISSUE_PAGE) break;
 	}
@@ -83,17 +84,19 @@ export async function readHoldingMarker(
 	opts: { signal?: AbortSignal } = {}
 ): Promise<{ sha: string; content: HoldingMarker } | undefined> {
 	try {
-		const res = await octokit.request("GET /repos/{owner}/{repo}/contents/{path}", {
+		const res = await req(octokit, "GET /repos/{owner}/{repo}/contents/{path}", {
 			owner,
 			repo,
 			path: HOLDING_MARKER,
-			...(opts.signal ? { signal: opts.signal } : {})
+			...withSignal({ signal: opts.signal })
 		});
-		const data = res.data as { sha?: unknown; content?: unknown };
-		if (typeof data.sha !== "string" || typeof data.content !== "string") return undefined;
-		const parsed = JSON.parse(Buffer.from(data.content, "base64").toString("utf8")) as HoldingMarker;
+		// The contents GET's response is a union (a file, a dir listing, a symlink, a
+		// submodule): narrow to the file shape by its discriminant.
+		const file = Array.isArray(res.data) ? undefined : res.data.type === "file" ? res.data : undefined;
+		if (!file || typeof file.content !== "string") return undefined;
+		const parsed = JSON.parse(Buffer.from(file.content, "base64").toString("utf8")) as HoldingMarker;
 		if (!parsed || typeof parsed.scrubId !== "string" || !parsed.scrubId) return undefined;
-		return { sha: data.sha, content: parsed };
+		return { sha: file.sha, content: parsed };
 	} catch (err) {
 		if ((err as { status?: number }).status === 404) return undefined;
 		throw err;
@@ -109,13 +112,13 @@ export async function writeHoldingMarker(
 	sha?: string,
 	opts: { signal?: AbortSignal } = {}
 ): Promise<void> {
-	await octokit.request("PUT /repos/{owner}/{repo}/contents/{path}", {
+	await req(octokit, "PUT /repos/{owner}/{repo}/contents/{path}", {
 		owner,
 		repo,
 		path: HOLDING_MARKER,
 		message: `repo-scrub: ${sha ? "update" : "acquire"} the holding lock for ${content.scrubId}`,
 		content: Buffer.from(`${JSON.stringify(content, null, "\t")}\n`, "utf8").toString("base64"),
 		...(sha ? { sha } : {}),
-		...(opts.signal ? { signal: opts.signal } : {})
+		...withSignal({ signal: opts.signal })
 	});
 }
