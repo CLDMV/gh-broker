@@ -194,6 +194,7 @@ function harness(seedState: ScrubState | undefined = scrubFixture([chainFixture(
 		addComment: vi.fn(async () => ({ id: 555 })),
 		commitExists: vi.fn(async () => true),
 		defaultBranch: vi.fn(async () => "main"),
+		commentIssue: vi.fn(async () => 1),
 		issueBody: vi.fn(async () => "the body"),
 		commentBody: vi.fn(async () => "a comment"),
 		setIssueBody: vi.fn(async () => {}),
@@ -588,6 +589,156 @@ describe("comment_rebuild", () => {
 		const h2 = harness(scrubFixture([chainFixture({ rebuilt: { "1": "new-1" } })])); // no movedOut record
 		await expect(h2.call(actionArgs({ action: "comment_rebuild", issue_number: 1, body: "b" }))).rejects.toThrow(
 			/landed number is not recorded/
+		);
+	});
+});
+
+describe("relink", () => {
+	const shifted = (): ScrubState =>
+		scrubFixture([
+			chainFixture({
+				phase: "walked",
+				offset: 1,
+				nextNumber: 3,
+				movedOut: {
+					"node-1": { originalNumber: 1, resolution: "transferred-back", landedNumber: 2 },
+					"node-2": { originalNumber: 2, resolution: "rebuilt-pending", landedNumber: 3 }
+				},
+				rebuilt: { "2": "new-2" }
+			})
+		]);
+
+	it("maps original numbers through the accepted offset", async () => {
+		const h = harness(shifted());
+		(h.github.issueAt as ReturnType<typeof vi.fn>).mockResolvedValue({
+			gone: false,
+			nodeId: "new-2",
+			id: 933,
+			number: 3,
+			body: null,
+			createdAt: iso(T0)
+		});
+		const out = (await h.call(actionArgs({ action: "relink", original: 1, field: "state", value: "closed" }))) as { landed: number };
+		expect(out.landed).toBe(2); // original 1 + offset 1
+		expect(h.github.setIssueState).toHaveBeenCalledWith("example-org/repo", 2, "closed");
+	});
+
+	it("sub_issue maps both ends to their landings and adds the child by its numeric id", async () => {
+		const h = harness(shifted());
+		(h.github.issueAt as ReturnType<typeof vi.fn>).mockResolvedValue({
+			gone: false,
+			nodeId: "new-2",
+			id: 933,
+			number: 3,
+			body: null,
+			createdAt: iso(T0)
+		});
+		await h.call(actionArgs({ action: "relink", original: 1, field: "sub_issue", value: 2 }));
+		expect(h.github.addSubIssue).toHaveBeenCalledWith("example-org/repo", 2, 933); // the parent's landing, the child's id
+	});
+
+	it("issue_type must exist in the org; labels and the milestone must exist in the repo", async () => {
+		const h = harness(shifted());
+		(h.github.orgIssueTypes as ReturnType<typeof vi.fn>).mockResolvedValue(["bug"]);
+		await expect(h.call(actionArgs({ action: "relink", original: 1, field: "issue_type", value: "mystery" }))).rejects.toThrow(
+			/the org has no issue type "mystery"/
+		);
+		(h.github.labels as ReturnType<typeof vi.fn>).mockResolvedValue([{ name: "bug" }]);
+		await expect(h.call(actionArgs({ action: "relink", original: 1, field: "labels", value: ["gone"] }))).rejects.toThrow(
+			/the repo has no label\(s\) gone/
+		);
+		(h.github.milestones as ReturnType<typeof vi.fn>).mockResolvedValue([{ title: "v1", number: 2 }]);
+		await expect(h.call(actionArgs({ action: "relink", original: 1, field: "milestone", value: "v9" }))).rejects.toThrow(
+			/the repo has no milestone "v9"/
+		);
+		await h.call(actionArgs({ action: "relink", original: 1, field: "milestone", value: "v1" }));
+		expect(h.github.setMilestone).toHaveBeenCalledWith("example-org/repo", 2, 2);
+	});
+
+	it("lock and pin take no value — the snapshot's per-issue state is the only source", async () => {
+		const h = harness(
+			scrubFixture([
+				chainFixture({
+					phase: "walked",
+					movedOut: { "node-1": { originalNumber: 1, resolution: "transferred-back", landedNumber: 1 } },
+					snapshot: {
+						takenAt: iso(T0),
+						kinds: {},
+						issueState: { "1": { locked: true, pinned: true, activeLockReason: "off-topic" } },
+						orgSecretAccess: { actions: [], dependabot: [], variables: [] }
+					}
+				})
+			])
+		);
+		await expect(h.call(actionArgs({ action: "relink", original: 1, field: "lock", value: "off-topic" }))).rejects.toThrow(
+			/takes no value/
+		);
+		await h.call(actionArgs({ action: "relink", original: 1, field: "lock" }));
+		expect(h.github.lockIssue).toHaveBeenCalledWith("example-org/repo", 1, "off-topic");
+		await h.call(actionArgs({ action: "relink", original: 1, field: "pin" }));
+		expect(h.github.pinIssue).toHaveBeenCalledWith("node-1"); // the landed node
+	});
+
+	it("refuses an issue whose landing is not recorded", async () => {
+		const h = harness(scrubFixture([chainFixture({ phase: "walked" })]));
+		await expect(h.call(actionArgs({ action: "relink", original: 5, field: "state", value: "closed" }))).rejects.toThrow(
+			/landing is not recorded/
+		);
+	});
+});
+
+describe("issue_edit", () => {
+	const edited = (): ScrubState =>
+		scrubFixture([
+			chainFixture({
+				phase: "walked",
+				movedOut: { "node-1": { originalNumber: 1, resolution: "transferred-back", landedNumber: 1 } }
+			})
+		]);
+
+	it("accepts a same-length hex swap whose new token resolves to a commit", async () => {
+		const h = harness(edited());
+		(h.github.issueBody as ReturnType<typeof vi.fn>).mockResolvedValue("see commit abcdef0123456789 for the fix");
+		await h.call(actionArgs({ action: "issue_edit", issue: 1, body: "see commit abcdef0123456780 for the fix" }));
+		expect(h.github.setIssueBody).toHaveBeenCalledWith("example-org/repo", 1, "see commit abcdef0123456780 for the fix");
+		expect(h.github.commitExists).toHaveBeenCalledWith("example-org/repo", "abcdef0123456780");
+	});
+
+	it("refuses a swap of a different length, a non-resolving token, and any other change", async () => {
+		const h = harness(edited());
+		(h.github.issueBody as ReturnType<typeof vi.fn>).mockResolvedValue("see commit abcdef0123456789 for the fix");
+		await expect(h.call(actionArgs({ action: "issue_edit", issue: 1, body: "see commit abcdef012 for the fix" }))).rejects.toThrow(
+			/changed length/
+		);
+		(h.github.commitExists as ReturnType<typeof vi.fn>).mockResolvedValue(false);
+		await expect(h.call(actionArgs({ action: "issue_edit", issue: 1, body: "see commit abcdef0123456780 for the fix" }))).rejects.toThrow(
+			/is not a commit in the new repo/
+		);
+		(h.github.commitExists as ReturnType<typeof vi.fn>).mockResolvedValue(true);
+		await expect(h.call(actionArgs({ action: "issue_edit", issue: 1, body: "see commit abcdef0123456789 now" }))).rejects.toThrow(
+			/changes more than hex tokens/
+		);
+	});
+
+	it("refuses until the default branch exists, and a comment that is not the issue's", async () => {
+		const h = harness(edited());
+		(h.github.defaultBranch as ReturnType<typeof vi.fn>).mockResolvedValue(null); // no push yet
+		await expect(h.call(actionArgs({ action: "issue_edit", issue: 1, body: "see commit abcdef0123456780" }))).rejects.toThrow(
+			/no default branch yet/
+		);
+		const h2 = harness(edited());
+		(h2.github.commentIssue as ReturnType<typeof vi.fn>).mockResolvedValue(9); // another issue's comment
+		await expect(h2.call(actionArgs({ action: "issue_edit", issue: 1, comment: 555, body: "x" }))).rejects.toThrow(
+			/does not belong to issue #1's landing/
+		);
+	});
+
+	it("refuses an issue that was not transferred back", async () => {
+		const h = harness(
+			scrubFixture([chainFixture({ phase: "walked", movedOut: { "node-1": { originalNumber: 1, resolution: "rebuilt" } } })])
+		);
+		await expect(h.call(actionArgs({ action: "issue_edit", issue: 1, body: "see commit abcdef0123456780" }))).rejects.toThrow(
+			/is not one this chain transferred back/
 		);
 	});
 });

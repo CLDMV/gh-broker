@@ -248,6 +248,10 @@ export class ScrubService implements ScrubVerbs {
 				return this.placeholderDelete(rawArgs, caller);
 			case "holding_delete":
 				return this.holdingDelete(rawArgs, caller);
+			case "relink":
+				return this.relink(rawArgs, caller);
+			case "issue_edit":
+				return this.issueEdit(rawArgs, caller);
 			case "lock_release":
 				return this.lockRelease(rawArgs);
 			default:
@@ -3834,6 +3838,288 @@ export class ScrubService implements ScrubVerbs {
 		if (!name)
 			throw new ScrubRefusal("the holding repo's name is not resolved — refusing fail closed", { scrub: { action: "holding_delete" } });
 		return name;
+	}
+
+	/**
+	 * The original → landed mapping for the post-walk actions: the landed number comes
+	 * from the moved-out record, the landed node from the map's key or the rebuilt map.
+	 */
+	private landedFor(chain: ChainRecord, original: number): { landedNumber: number; landedNode: string } | undefined {
+		const entry = Object.entries(chain.movedOut).find(([, m]) => m.originalNumber === original);
+		if (!entry || entry[1].landedNumber === undefined) return undefined;
+		const landedNode =
+			entry[1].resolution === "rebuilt" || entry[1].resolution === "rebuilt-pending"
+				? (chain.rebuilt[String(original)] ?? entry[0])
+				: entry[0];
+		return { landedNumber: entry[1].landedNumber, landedNode };
+	}
+
+	/**
+	 * `relink` (design #291 §4c): re-apply one relation on a rebuilt or transferred-back
+	 * issue, addressed by its ORIGINAL number and mapped through the chain's records.
+	 * sub_issue maps both ends; issue_type must exist in the org; labels and the milestone
+	 * must exist in the repo; state is set as given; lock and pin take NO value — the
+	 * snapshot's per-issue state is their only source.
+	 */
+	private async relink(rawArgs: Record<string, unknown>, caller: Caller): Promise<ScrubCallOutcome> {
+		const action = "relink";
+		const token = str(rawArgs.scrubToken);
+		const original = typeof rawArgs.original === "number" ? rawArgs.original : Number(rawArgs.original);
+		const field = str(rawArgs.field);
+		if (!token) throw new ScrubRefusal(`scrub ${action} needs "scrubToken"`, { scrub: { action } });
+		if (typeof original !== "number" || !Number.isInteger(original) || original <= 0 || !field)
+			throw new ScrubRefusal('scrub relink needs integer "original" and a "field"', { scrub: { action } });
+		const tokenHash = hashToken(token);
+		const pre = this.store.read();
+		if (!pre.ok)
+			throw new ScrubRefusal('scrub\'s state file became unreadable: ask the user to run "sudo gh-broker scrub reset". Nothing was run.', {
+				scrub: { action }
+			});
+		const scope = this.resolveActionScope(pre.state, caller, action);
+		const context: ScrubAudit = { action, scrubId: scope.scrub.scrubId, chain: scope.chain.oldName, target: scope.chain.oldName };
+		this.requireToken(scope, tokenHash, context);
+		if (scope.chain.phase !== "created" && scope.chain.phase !== "walked")
+			throw new ScrubRefusal(`relink runs in the created or walked phase (the chain is ${scope.chain.phase})`, { scrub: context });
+		if (scope.chain.newId === null) throw new ScrubRefusal("the chain has no new id — repo_create runs first", { scrub: context });
+		const landed = this.landedFor(scope.chain, original);
+		if (!landed) throw new ScrubRefusal(`issue #${original}'s landing is not recorded — the walk has not reached it`, { scrub: context });
+		await this.requireNewIdentity(scope, action, context);
+		const spentSession = await this.spendInAction(scope, caller, action, context, tokenHash, "relinks");
+		try {
+			if (field === "sub_issue") {
+				const other = typeof rawArgs.value === "number" ? rawArgs.value : Number(rawArgs.value);
+				if (typeof other !== "number" || !Number.isInteger(other) || other <= 0)
+					throw new ScrubRefusal("relink sub_issue needs the other end's original number as its value", { scrub: context });
+				const otherLanded = this.landedFor(scope.chain, other);
+				if (!otherLanded)
+					throw new ScrubRefusal(`issue #${other}'s landing is not recorded — the walk has not reached it`, { scrub: context });
+				// original is the parent; value names the child. The child's numeric id is
+				// what the sub-issue API takes (POST /repos/{owner}/{repo}/issues/{n}/sub_issues).
+				const child = await this.readForOpen(
+					action,
+					context,
+					() => this.github!.issueAt(scope.chain.oldName, otherLanded.landedNumber),
+					(err) => `the child issue could not be read (${err.message})`
+				);
+				if (!child || child.gone)
+					throw new ScrubRefusal(`issue #${other} (landed #${otherLanded.landedNumber}) is not readable`, { scrub: context });
+				await this.pacer.acquire();
+				await this.github!.addSubIssue(scope.chain.oldName, landed.landedNumber, child.id);
+			} else if (field === "issue_type") {
+				const type = typeof rawArgs.value === "string" ? rawArgs.value : undefined;
+				if (!type) throw new ScrubRefusal("relink issue_type needs the type's name as its value", { scrub: context });
+				const types = await this.readForOpen(
+					action,
+					context,
+					() => this.github!.orgIssueTypes(scope.chain.oldName.split("/")[0]!),
+					(err) => `the org's issue types could not be read (${err.message})`
+				);
+				if (!types.includes(type)) throw new ScrubRefusal(`the org has no issue type "${type}"`, { scrub: context });
+				await this.pacer.acquire();
+				await this.github!.setIssueType(scope.chain.oldName, landed.landedNumber, type);
+			} else if (field === "labels") {
+				const names = Array.isArray(rawArgs.value) ? (rawArgs.value as unknown[]).filter((v): v is string => typeof v === "string") : [];
+				if (names.length === 0) throw new ScrubRefusal("relink labels needs the label names as its value", { scrub: context });
+				const have = new Set(
+					((await this.github!.labels(scope.chain.oldName)) as Array<Record<string, unknown>>).map((l) =>
+						String(l.name ?? "").toLowerCase()
+					)
+				);
+				const missing = names.filter((n) => !have.has(n.toLowerCase()));
+				if (missing.length > 0)
+					throw new ScrubRefusal(`the repo has no label(s) ${missing.join(", ")} — the restore creates them first`, { scrub: context });
+				await this.pacer.acquire();
+				await this.github!.setLabels(scope.chain.oldName, landed.landedNumber, names);
+			} else if (field === "milestone") {
+				const title = typeof rawArgs.value === "string" ? rawArgs.value : undefined;
+				if (!title) throw new ScrubRefusal("relink milestone needs the milestone's title as its value", { scrub: context });
+				const milestones = (await this.github!.milestones(scope.chain.oldName)) as Array<Record<string, unknown>>;
+				const match = milestones.find((m) => String(m.title ?? "") === title);
+				if (!match || typeof match.number !== "number")
+					throw new ScrubRefusal(`the repo has no milestone "${title}" — the restore creates it first`, { scrub: context });
+				await this.pacer.acquire();
+				await this.github!.setMilestone(scope.chain.oldName, landed.landedNumber, match.number);
+			} else if (field === "state") {
+				const state = rawArgs.value === "open" || rawArgs.value === "closed" ? rawArgs.value : undefined;
+				if (!state) throw new ScrubRefusal('relink state needs "open" or "closed" as its value', { scrub: context });
+				await this.pacer.acquire();
+				await this.github!.setIssueState(scope.chain.oldName, landed.landedNumber, state);
+			} else if (field === "lock" || field === "pin") {
+				// Lock and pin come from the snapshot's per-issue state, nothing else (§4c).
+				if (rawArgs.value !== undefined)
+					throw new ScrubRefusal(`relink ${field} takes no value — the snapshot's per-issue state is the only source`, { scrub: context });
+				const state = scope.chain.snapshot?.issueState[String(original)];
+				if (!state) throw new ScrubRefusal(`the snapshot has no per-issue state for #${original}`, { scrub: context });
+				await this.pacer.acquire();
+				if (field === "lock") {
+					if (state.locked) await this.github!.lockIssue(scope.chain.oldName, landed.landedNumber, state.activeLockReason);
+				} else if (state.pinned) {
+					await this.github!.pinIssue(landed.landedNode);
+				}
+			} else {
+				throw new ScrubRefusal(`relink field "${field}" is not one of sub_issue, issue_type, labels, milestone, state, lock, pin`, {
+					scrub: context
+				});
+			}
+		} catch (err) {
+			if (err instanceof ScrubRefusal) throw err;
+			if (this.isRefundable(err)) {
+				await this.refundBudget(scope.scrub.scrubId, scope.chain, spentSession, "relinks");
+				throw new ScrubRefusal(`the relink failed (${(err as Error).message}) — nothing was written, and the op is refunded`, {
+					scrub: context
+				});
+			}
+			throw err;
+		}
+		return { result: { relinked: original, field, landed: landed.landedNumber, phase: scope.chain.phase }, audit: context };
+	}
+
+	/**
+	 * A maximal run of hex characters: the tokens issue_edit may swap (design #291 §4c,
+	 * D4). Everything else is the skeleton, which must be identical between the current
+	 * and the new text.
+	 */
+	private hexTokens(text: string): Array<{ token: string; start: number }> {
+		const out: Array<{ token: string; start: number }> = [];
+		const re = /[0-9a-fA-F]+/g;
+		for (let m = re.exec(text); m !== null; m = re.exec(text)) out.push({ token: m[0], start: m.index });
+		return out;
+	}
+
+	/** The skeleton: the text with every hex run removed — it must match exactly. */
+	private hexSkeleton(text: string, tokens: Array<{ token: string; start: number }>): string {
+		let out = "";
+		let at = 0;
+		for (const t of tokens) {
+			out += text.slice(at, t.start);
+			at = t.start + t.token.length;
+		}
+		return out + text.slice(at);
+	}
+
+	/**
+	 * `issue_edit` (design #291 §4c, D4): edit a transferred-back issue's body, or one of
+	 * its comments' bodies — but the new text may differ from the current ONLY by
+	 * same-length hex tokens, and every changed token must resolve to a commit in the new
+	 * repo (SHA remapping). This keeps Q9's "never to remove a leak" enforceable and stops
+	 * hex-looking parts of addresses being changed. Refused until the default branch
+	 * exists and the commits resolve.
+	 */
+	private async issueEdit(rawArgs: Record<string, unknown>, caller: Caller): Promise<ScrubCallOutcome> {
+		const action = "issue_edit";
+		const token = str(rawArgs.scrubToken);
+		const original = typeof rawArgs.issue === "number" ? rawArgs.issue : Number(rawArgs.issue);
+		const commentId = typeof rawArgs.comment === "number" ? rawArgs.comment : undefined;
+		const body = typeof rawArgs.body === "string" ? rawArgs.body : undefined;
+		if (!token) throw new ScrubRefusal(`scrub ${action} needs "scrubToken"`, { scrub: { action } });
+		if (typeof original !== "number" || !Number.isInteger(original) || original <= 0 || body === undefined)
+			throw new ScrubRefusal('scrub issue_edit needs integer "issue" and non-empty "body"', { scrub: { action } });
+		const tokenHash = hashToken(token);
+		const pre = this.store.read();
+		if (!pre.ok)
+			throw new ScrubRefusal('scrub\'s state file became unreadable: ask the user to run "sudo gh-broker scrub reset". Nothing was run.', {
+				scrub: { action }
+			});
+		const scope = this.resolveActionScope(pre.state, caller, action);
+		const context: ScrubAudit = { action, scrubId: scope.scrub.scrubId, chain: scope.chain.oldName, target: scope.chain.oldName };
+		this.requireToken(scope, tokenHash, context);
+		if (scope.chain.phase !== "walked")
+			throw new ScrubRefusal(`issue_edit runs once the walk is done (the chain is ${scope.chain.phase})`, { scrub: context });
+		if (scope.chain.newId === null) throw new ScrubRefusal("the chain has no new id — repo_create runs first", { scrub: context });
+		const record = Object.entries(scope.chain.movedOut).find(([, m]) => m.originalNumber === original);
+		if (!record || record[1].resolution !== "transferred-back")
+			throw new ScrubRefusal(`issue #${original} is not one this chain transferred back — only those (and their comments) are editable`, {
+				scrub: context
+			});
+		const landed = this.landedFor(scope.chain, original)!;
+		await this.requireNewIdentity(scope, action, context);
+		// The default branch must exist (the push has happened) before any text is edited.
+		const branch = await this.readForOpen(
+			action,
+			context,
+			() => this.github!.defaultBranch(scope.chain.oldName),
+			(err) => `the repo's default branch could not be read (${err.message})`
+		);
+		if (!branch) throw new ScrubRefusal("the recreated repo has no default branch yet — push the rewritten refs first", { scrub: context });
+		const spentSession = await this.spendInAction(scope, caller, action, context, tokenHash, "edits");
+		// The current text, and the swap check.
+		let current: string | null;
+		if (commentId !== undefined) {
+			// The comment must belong to the transferred-back issue.
+			const commentIssue = await this.readForOpen(
+				action,
+				context,
+				() => this.github!.commentIssue(scope.chain.oldName, commentId),
+				(err) => `the comment could not be read (${err.message})`
+			);
+			if (commentIssue !== landed.landedNumber)
+				throw new ScrubRefusal(`comment ${commentId} does not belong to issue #${original}'s landing (#${landed.landedNumber})`, {
+					scrub: context
+				});
+			current = await this.readForOpen(
+				action,
+				context,
+				() => this.github!.commentBody(scope.chain.oldName, commentId),
+				(err) => `the comment's body could not be read (${err.message})`
+			);
+		} else {
+			current = await this.readForOpen(
+				action,
+				context,
+				() => this.github!.issueBody(scope.chain.oldName, landed.landedNumber),
+				(err) => `the issue's body could not be read (${err.message})`
+			);
+		}
+		const oldTokens = this.hexTokens(current ?? "");
+		const newTokens = this.hexTokens(body);
+		if (this.hexSkeleton(current ?? "", oldTokens) !== this.hexSkeleton(body, newTokens))
+			throw new ScrubRefusal("the edit changes more than hex tokens — only same-length hex swaps are accepted", { scrub: context });
+		if (oldTokens.length !== newTokens.length)
+			throw new ScrubRefusal("the edit changes the number of hex tokens — only same-length swaps are accepted", { scrub: context });
+		for (let i = 0; i < oldTokens.length; i++) {
+			const was = oldTokens[i]!;
+			const now = newTokens[i]!;
+			if (was.token === now.token) continue;
+			if (was.token.length !== now.token.length)
+				throw new ScrubRefusal(
+					`the hex token at offset ${now.start} changed length (${was.token.length} → ${now.token.length}) — only same-length swaps are accepted`,
+					{
+						scrub: context
+					}
+				);
+			const exists = await this.readForOpen(
+				action,
+				context,
+				() => this.github!.commitExists(scope.chain.oldName, now.token),
+				(err) => `the commit check failed (${err.message})`
+			);
+			if (!exists)
+				throw new ScrubRefusal(`the new hex token ${now.token} is not a commit in the new repo — a swap must resolve (SHA remapping)`, {
+					scrub: context
+				});
+		}
+		await this.pacer.acquire();
+		try {
+			if (commentId !== undefined) await this.github!.setCommentBody(scope.chain.oldName, commentId, body);
+			else await this.github!.setIssueBody(scope.chain.oldName, landed.landedNumber, body);
+		} catch (err) {
+			if (this.isRefundable(err)) {
+				await this.refundBudget(scope.scrub.scrubId, scope.chain, spentSession, "edits");
+				throw new ScrubRefusal(`the edit failed (${(err as Error).message}) — nothing was written, and the op is refunded`, {
+					scrub: context
+				});
+			}
+			throw err;
+		}
+		return {
+			result: {
+				edited: original,
+				...(commentId !== undefined ? { comment: commentId } : {}),
+				landed: landed.landedNumber,
+				phase: scope.chain.phase
+			},
+			audit: context
+		};
 	}
 
 	/**

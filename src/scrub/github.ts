@@ -179,6 +179,9 @@ export interface ScrubGithub {
 	commitExists(fullName: string, sha: string): Promise<boolean>;
 	/** The repo's default branch, or null when the repo is empty (no branch yet). */
 	defaultBranch(fullName: string): Promise<string | null>;
+	/** The issue number a comment belongs to (issue_edit's comment check): node(id) on the
+	 * comment resolves its issue (https://docs.github.com/en/graphql/reference/objects#issuecomment). */
+	commentIssue(fullName: string, commentId: number): Promise<number>;
 	/** The issue body and one comment's body, and their updates (issue_edit's targets). */
 	issueBody(fullName: string, number: number): Promise<string | null>;
 	commentBody(fullName: string, commentId: number): Promise<string>;
@@ -380,6 +383,23 @@ export function scrubGithub(octokit: () => Octokit, holdingRepo: string, opts: {
 					return typeof data.default_branch === "string" && data.default_branch ? data.default_branch : null;
 				});
 		},
+		commentIssue: (fullName, commentId) =>
+			octokit()
+				.request("POST /graphql", {
+					query: `query($id:ID!){node(id:$id){... on IssueComment{issue{number}}}}`,
+					variables: { id: String(commentId) },
+					...(signal ?? {})
+				})
+				.then((res) => {
+					const data = res.data as { data?: { node?: { issue?: { number?: unknown } } }; errors?: unknown };
+					const issueNumber = data?.data?.node?.issue?.number;
+					if (data?.errors !== undefined || typeof issueNumber !== "number")
+						throw new GraphqlNoDataError(
+							`comment ${commentId}'s issue could not be read (${JSON.stringify(data?.errors ?? "no data")})`,
+							(data?.errors as Array<Record<string, unknown>>) ?? []
+						);
+					return issueNumber;
+				}),
 		issueBody: (fullName, number) => {
 			const { owner, repo } = split(fullName);
 			return octokit()
