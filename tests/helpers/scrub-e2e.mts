@@ -227,8 +227,13 @@ export async function driveChain(drive: Drive, opts: { stopBefore?: string; skip
 
 	if (opts.stopBefore === "relink") return;
 
-	// The onboarding dispatch (the config's entry), then the restores.
-	const dispatched = await call(client, "dispatch", { entry: "org-onboarding.yml", scrubToken: SCRUB_TOKEN });
+	// The onboarding dispatch (the config's entry) — with dry_run explicitly "false":
+	// a dry run (or an omitted input) never counts as the onboarding run (design §4c, M5).
+	const dispatched = await call(client, "dispatch", {
+		entry: "org-onboarding.yml",
+		inputs: { dry_run: "false" },
+		scrubToken: SCRUB_TOKEN
+	});
 	if (!dispatched.ok) throw new Error(`dispatch refused: ${dispatched.error}`);
 
 	// The settings restore: everything except actions first, then actions.
