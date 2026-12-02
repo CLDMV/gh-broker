@@ -1,0 +1,148 @@
+/**
+ *
+ *	@Project: @cldmv/gh-broker
+ *	@Filename: tests/scrub-snapshot.test.vitest.mts
+ *	@Date: 2026-12-02T00:00:00-08:00 (1796208000)
+ *	@Author: Nate Corcoran <CLDMV>
+ *	@Email: <Shinrai@users.noreply.github.com>
+ *	-----
+ *	@Last modified by: Nate Corcoran <CLDMV> (Shinrai@users.noreply.github.com)
+ *	@Last modified time: 2026-12-02T00:00:00-08:00 (1796208000)
+ *	-----
+ *	@Copyright: Copyright (c) 2013-2026 Catalyzed Motivation Inc. All rights reserved.
+ *
+ */
+
+/**
+ * The snapshot read (design #291 §4b, "Snapshot kinds"): every kind lands, the per-issue
+ * lock and pin state is read issue by issue (PRs excluded), the org secret-access lists
+ * select by repo id, an org-owned repo only — and any failed or over-cap read throws, so
+ * the caller records the snapshot only when every read succeeded.
+ */
+
+import { describe, it, expect, vi } from "vitest";
+
+import { readSnapshot } from "../src/core/verbs/scrub/snapshot.ts";
+
+/** A fake Octokit answering by route; a function answer receives the params. */
+const octokit = (routes: Record<string, unknown>): any => ({
+	request: vi.fn(async (route: string, params: Record<string, unknown> = {}) => {
+		const answer = routes[route];
+		if (answer === undefined) throw Object.assign(new Error(`unexpected route ${route}`), { status: 500 });
+		if (answer instanceof Error) throw answer;
+		return { data: typeof answer === "function" ? (answer as (p: Record<string, unknown>) => unknown)(params) : answer };
+	})
+});
+
+const REPO = {
+	id: 11,
+	owner: { type: "Organization" },
+	name: "repo",
+	full_name: "example-org/repo",
+	description: "the repo",
+	homepage: "https://example.com",
+	private: true,
+	visibility: "private",
+	default_branch: "main",
+	has_issues: true,
+	has_wiki: true,
+	has_projects: false,
+	has_discussions: false,
+	is_template: false,
+	allow_squash_merge: true,
+	allow_merge_commit: false,
+	delete_branch_on_merge: true,
+	security_and_analysis: { secret_scanning: { status: "enabled" } }
+};
+
+const BASE: Record<string, unknown> = {
+	"GET /repos/{owner}/{repo}": REPO,
+	"GET /repos/{owner}/{repo}/labels": [],
+	"GET /repos/{owner}/{repo}/milestones": [],
+	"GET /repos/{owner}/{repo}/hooks": [],
+	"GET /repos/{owner}/{repo}/collaborators": [],
+	"GET /repos/{owner}/{repo}/teams": [],
+	"GET /repos/{owner}/{repo}/properties/values": [{ property_name: "team", value: "core" }],
+	"GET /repos/{owner}/{repo}/actions/variables": { total_count: 1, variables: [{ name: "V", value: "secret-value" }] },
+	"GET /repos/{owner}/{repo}/environments": { environments: [{ name: "prod" }] },
+	"GET /repos/{owner}/{repo}/environments/{environment_name}": { protection_rules: [{ type: "wait_timer" }] },
+	"GET /repos/{owner}/{repo}/environments/{environment_name}/variables": { total_count: 0, variables: [] },
+	"GET /repos/{owner}/{repo}/environments/{environment_name}/secrets": { total_count: 2 },
+	"GET /repos/{owner}/{repo}/actions/permissions": { enabled: true, allowed_actions: "selected" },
+	"GET /repos/{owner}/{repo}/actions/permissions/selected-actions": { github_owned_allowed: true },
+	"GET /repos/{owner}/{repo}/issues": [{ number: 1 }, { number: 2, pull_request: { url: "x" } }, { number: 3 }],
+	"GET /repos/{owner}/{repo}/issues/{issue_number}/lock": { status: 204 },
+	"POST /graphql": {
+		data: { repository: { pinnedIssues: { nodes: [{ issue: { number: 3 } }] } } }
+	},
+	"GET /orgs/{org}/actions/secrets": { secrets: [{ name: "ORG_SECRET" }] },
+	"GET /orgs/{org}/actions/secrets/{secret_name}": { visibility: "selected", selected_repositories: { repositories: [{ id: 11 }] } },
+	"GET /orgs/{org}/dependabot/secrets": { secrets: [] },
+	"GET /orgs/{org}/variables": { variables: [{ name: "ORG_VAR" }] },
+	"GET /orgs/{org}/variables/{name}": { visibility: "private" }
+};
+
+describe("the snapshot read", () => {
+	it("reads every kind, splitting the repo GET into meta, features, merge and the branch", async () => {
+		const ok = octokit(BASE);
+		const snap = await readSnapshot(ok, "example-org", "repo", 11);
+		expect(snap.kinds.meta).toMatchObject({ description: "the repo", homepage: "https://example.com", private: true });
+		expect(snap.kinds.features).toEqual({ has_issues: true, has_wiki: true, has_projects: false, has_discussions: false });
+		expect(snap.kinds.default_branch).toBe("main");
+		expect(snap.kinds.merge).toMatchObject({
+			allow_squash_merge: true,
+			allow_merge_commit: false,
+			security_and_analysis: { secret_scanning: { status: "enabled" } }
+		});
+		expect(snap.kinds.custom_properties).toEqual([{ property_name: "team", value: "core" }]);
+		// Variables keep their values in the snapshot (the store holds them; the audit never sees them).
+		expect(snap.kinds.variables).toEqual({ total_count: 1, variables: [{ name: "V", value: "secret-value" }] });
+		expect(snap.kinds.actions).toEqual({
+			permissions: { enabled: true, allowed_actions: "selected" },
+			selected_actions: { github_owned_allowed: true }
+		});
+	});
+
+	it("reads the per-issue lock and pin state, PRs excluded", async () => {
+		const routes: Record<string, unknown> = { ...BASE };
+		routes["GET /repos/{owner}/{repo}/issues/{issue_number}/lock"] = (params: Record<string, unknown>) => {
+			if (params.issue_number === 1) return { status: 204 }; // locked
+			throw Object.assign(new Error("Not Found"), { status: 404 }); // unlocked
+		};
+		const snap = await readSnapshot(octokit(routes), "example-org", "repo", 11);
+		expect(snap.issueState).toEqual({ "1": { locked: true, pinned: false }, "3": { locked: false, pinned: true } });
+	});
+
+	it("paginates a full first page of labels", async () => {
+		const routes: Record<string, unknown> = { ...BASE };
+		const full = Array.from({ length: 100 }, (_, i) => ({ name: `l${i}` }));
+		routes["GET /repos/{owner}/{repo}/labels"] = (params: Record<string, unknown>) =>
+			Number(params.page ?? 1) === 1 ? full : [{ name: "last" }];
+		const snap = await readSnapshot(octokit(routes), "example-org", "repo", 11);
+		expect((snap.kinds.labels as unknown[]).map((l) => (l as { name: string }).name)).toEqual([...full.map((l) => l.name), "last"]);
+	});
+
+	it("selects the org secret-access lists by repo id, for an org-owned repo only", async () => {
+		const snap = await readSnapshot(octokit(BASE), "example-org", "repo", 11);
+		expect(snap.orgSecretAccess).toEqual({ actions: ["ORG_SECRET"], dependabot: [], variables: [] });
+		// A different repo id selects nothing.
+		const other = await readSnapshot(octokit(BASE), "example-org", "repo", 12);
+		expect(other.orgSecretAccess).toEqual({ actions: [], dependabot: [], variables: [] });
+		// A user-owned repo has no org lists at all.
+		const userRoutes: Record<string, unknown> = { ...BASE, "GET /repos/{owner}/{repo}": { ...REPO, owner: { type: "User" } } };
+		const userSnap = await readSnapshot(octokit(userRoutes), "example-org", "repo", 11);
+		expect(userSnap.orgSecretAccess).toEqual({ actions: [], dependabot: [], variables: [] });
+	});
+
+	it("throws on any failed read, so the caller records nothing", async () => {
+		const broken = octokit({ ...BASE, "GET /repos/{owner}/{repo}/labels": Object.assign(new Error("boom"), { status: 500 }) });
+		await expect(readSnapshot(broken, "example-org", "repo", 11)).rejects.toThrow("boom");
+	});
+
+	it("throws when the issue list exceeds the cap — a silently partial snapshot is a failed read", async () => {
+		const routes: Record<string, unknown> = { ...BASE };
+		const full = Array.from({ length: 100 }, (_, i) => ({ number: i + 1 }));
+		routes["GET /repos/{owner}/{repo}/issues"] = () => full; // every page full
+		await expect(readSnapshot(octokit(routes), "example-org", "repo", 11)).rejects.toThrow(/more than 5000 items/);
+	});
+});
