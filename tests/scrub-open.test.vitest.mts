@@ -561,6 +561,45 @@ describe("session_open consumes a code and opens the chain", () => {
 		const args2 = await h2.reserveThenOpen();
 		await expect(h2.call(args2, h2.caller)).rejects.toThrow(/without a token hash \(scrub old\) cannot be verified/);
 	});
+
+	it("two interleaved opens: the first's failed final write stops the second (the check runs in the section)", async () => {
+		const h = harness();
+		const args = await h.reserveThenOpen();
+		// The second write (call 1's final write) fails: the spend record, write #1, lands.
+		const realWrite = h.store.write.bind(h.store);
+		let calls = 0;
+		h.store.write = ((state: ScrubState) => {
+			if (++calls === 2) throw new Error("disk full");
+			realWrite(state);
+		}) as typeof h.store.write;
+		// Both opens carry the right token, session and connection; their codes differ.
+		const first = h.call({ ...args, otp: "111111" }, h.caller);
+		const second = h.call({ ...args, otp: "222222" }, h.caller);
+		const settled = await Promise.allSettled([first, second]);
+		const rejections = settled.filter((s) => s.status === "rejected") as PromiseRejectedResult[];
+		expect(rejections).toHaveLength(2);
+		const messages = rejections.map((r) => (r.reason as Error).message);
+		// One refusal is the write failure, the other the section's spent refusal — and the
+		// SECOND open's code was never spent: the check runs before the spend.
+		expect(messages.filter((m) => m.includes("the open's write failed (disk full)"))).toHaveLength(1);
+		expect(messages.filter((m) => m.includes("already spent"))).toHaveLength(1);
+		expect(h.gate.authorizeOnce).toHaveBeenCalledTimes(1);
+		// The reservation is voided; nothing opened.
+		expect(h.readState().reservation).toBeNull();
+		expect(h.readState().scrubs).toEqual({});
+	});
+
+	it("a failing holding read does not void a continuation whose chain already holds the lock", async () => {
+		const h = harness();
+		const first = await h.reserveThenOpen();
+		await h.call(first, h.caller);
+		(h.github.holdingIssues as ReturnType<typeof vi.fn>).mockRejectedValue(new Error("502"));
+		(h.github.holdingMarker as ReturnType<typeof vi.fn>).mockRejectedValue(new Error("502"));
+		h.clock.t = T0 + 30_000 + 120_000 + 1;
+		const args = await h.reserveThenOpen({ continuation: true });
+		const out = (await h.call(args, h.caller)) as { holdingLock: string };
+		expect(out.holdingLock).toBe("held");
+	});
 });
 
 describe("the holding lock", () => {
@@ -615,6 +654,8 @@ describe("continuations", () => {
 		expect(chain.sessions).toHaveLength(2);
 		expect(chain.phase).toBe("open"); // unchanged by the continuation
 		expect(h.github.writeHoldingMarker).toHaveBeenCalledTimes(1); // only the first open wrote it
+		expect(h.github.holdingIssues).toHaveBeenCalledTimes(1); // the continuation skips the holding reads
+		expect(h.github.holdingMarker).toHaveBeenCalledTimes(1);
 	});
 
 	it("a continuation with no chain of its scrub is refused at reserve, and reserves nothing", async () => {
