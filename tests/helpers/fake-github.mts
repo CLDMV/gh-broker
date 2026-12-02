@@ -51,6 +51,8 @@ export interface FakeIssue {
 
 export interface FakeRepo {
 	id: number;
+	/** The repository's registered GraphQL node id (stable across reads). */
+	node_id: string;
 	name: string;
 	owner: string;
 	private: boolean;
@@ -156,6 +158,7 @@ export class FakeGitHub {
 		const [owner, name] = fullName.split("/");
 		const repo: FakeRepo = {
 			id: this.nextRepoId++,
+			node_id: "",
 			name,
 			owner,
 			private: true,
@@ -199,7 +202,8 @@ export class FakeGitHub {
 			...over
 		};
 		this.repos.set(fullName.toLowerCase(), repo);
-		this.nodes.set(this.nodeIdOf("repository", fullName), { kind: "repository", repo: fullName });
+		repo.node_id = this.nodeIdOf("repository", fullName);
+		this.nodes.set(repo.node_id, { kind: "repository", repo: fullName });
 		return repo;
 	}
 
@@ -949,7 +953,7 @@ export class FakeGitHub {
 					body: {
 						data: {
 							repository: {
-								id: this.nodeIdOf("repository", `${repo.owner}/${repo.name}`),
+								id: repo.node_id,
 								...(issue
 									? {
 											issue: {
@@ -998,7 +1002,19 @@ export class FakeGitHub {
 					}
 				};
 			}
-			if (query.includes("pullRequests")) {
+			if (query.includes("databaseId issue(number")) {
+				const issue = repo.issues.get(Number(variables.number));
+				return {
+					body: {
+						data: {
+							repository: {
+								databaseId: repo.id,
+								...(issue ? { issue: { id: issue.node_id, createdAt: issue.created_at } } : {})
+							}
+						}
+					}
+				};
+			}
 				return {
 					body: {
 						data: {
@@ -1011,7 +1027,7 @@ export class FakeGitHub {
 					}
 				};
 			}
-			return { body: { data: { repository: { id: this.nodeIdOf("repository", `${repo.owner}/${repo.name}`) } } } };
+			return { body: { data: { repository: { id: repo.node_id } } } };
 		}
 		return { body: { errors: [{ message: `fake-github: no GraphQL handler for ${op}` }] } };
 	}
