@@ -499,8 +499,15 @@ describe("the crash test (design #291 §9)", () => {
 				const { movedOut: _beforeMoved, nextNumber: _beforeNext, ...beforeRest } = beforeFields;
 				const { movedOut: _afterMoved, nextNumber: _afterNext, ...afterRest } = afterFields;
 				expect(afterRest).toEqual(beforeRest);
-				// The retry: the pre-check finds OUR issue at #1 (the marker, created after
-				// the attempt) and adopts — the record lands, charging nothing.
+				// The retry: a continuation session (the crashed daemon took its session with
+				// it, and the new connection cannot use it), then the pre-check finds OUR
+				// issue at #1 (the marker, created after the attempt) and adopts — the record
+				// lands, charging nothing.
+				const continued = await continueSession(
+					{ fake: c.fake, daemon: daemon2, client: client2, scrubSeed: SCRUB_SEED, reserve: null },
+					{ rebuilds: 1 }
+				);
+				expect(continued.ok, `the continuation refused: ${continued.ok ? "" : continued.error}`).toBe(true);
 				const rebuilt = await call(client2, "issue_rebuild", {
 					original_number: 1,
 					title: "the one issue",
