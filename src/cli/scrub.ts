@@ -207,10 +207,13 @@ function showSnapshot(rest: string[], config: ConfigLayer, d: ScrubDeps): number
 	const path = scrubStatePath(config);
 	const reading = d.readStore(path);
 	if (reading.status !== "ok") throw new Error(`no readable scrub state at ${path}`);
-	const chain = Object.values(reading.state.scrubs)
+	const matches = Object.values(reading.state.scrubs)
 		.flatMap((s) => s.chains)
-		.find((c) => c.oldName.toLowerCase() === chainName.toLowerCase());
-	if (!chain) throw new Error(`no chain at ${chainName} in the scrub store`);
+		.filter((c) => c.oldName.toLowerCase() === chainName.toLowerCase());
+	const live = matches.filter((c) => c.phase !== "finished" && c.phase !== "aborted");
+	if (live.length === 0) throw new Error(`no unfinished chain at ${chainName} in the scrub store (a finished or aborted chain is history)`);
+	if (live.length > 1) throw new Error(`${live.length} unfinished chains at ${chainName} — name them apart or retire one first`);
+	const chain = live[0]!;
 	if (!chain.snapshot) throw new Error(`the chain at ${chainName} has no snapshot yet — settings_snapshot runs first`);
 	d.log(
 		JSON.stringify(
