@@ -128,9 +128,34 @@ export async function deleteRepo(drive: Drive): Promise<Step> {
 	});
 }
 
+/** A continuation session: the crashed attempt's budget stays spent (a crash proves
+ * nothing, so nothing is refunded), so the retry buys a continuation session first. */
+export async function continueSession(drive: Drive, budgets: Record<string, number>): Promise<Step> {
+	const reserveStep = await call(drive.client, "reserve", {
+		kind: "open",
+		owner: "example-org",
+		repo: "example-repo",
+		session: SESSION,
+		scrubToken: SCRUB_TOKEN,
+		scrubId: "scrub-e2e-1",
+		budgets,
+		continuation: true
+	});
+	if (!reserveStep.ok) return { ok: false, error: `the continuation reserve refused: ${reserveStep.error}` };
+	const reservationId = String(
+		((reserveStep.result as { detail?: Record<string, unknown> }).detail?.reservation as Record<string, unknown> | undefined)?.id ?? ""
+	);
+	return call(drive.client, "session_open", {
+		reservationId,
+		session: SESSION,
+		scrubToken: SCRUB_TOKEN,
+		otp: scrubCode(drive.scrubSeed)
+	});
+}
+
 /** The full one-issue chain: open → transfer out → delete → create → rebuild →
  * holding_delete → dispatch → settings_restore → secret_access → finish. */
-export async function driveChain(drive: Drive, opts: { stopBefore?: string } = {}): Promise<void> {
+export async function driveChain(drive: Drive, opts: { stopBefore?: string; skipOpen?: boolean } = {}): Promise<void> {
 	const { fake, client } = drive;
 	const repo = fake.getRepo(REPO) ?? fake.repo(REPO);
 	if ([...repo.issues.values()].length === 0)
@@ -143,8 +168,10 @@ export async function driveChain(drive: Drive, opts: { stopBefore?: string } = {
 			locked: false
 		});
 
-	const { opened } = await openChain(drive);
-	if (!opened.ok) throw new Error(`session_open refused: ${opened.error} (the fake's last miss: ${drive.fake.lastMiss})`);
+	if (!opts.skipOpen) {
+		const { opened } = await openChain(drive);
+		if (!opened.ok) throw new Error(`session_open refused: ${opened.error} (the fake's last miss: ${drive.fake.lastMiss})`);
+	}
 
 	// The walk out: the issue transfers to holding (the phase moves to moved-out).
 	const out = await call(client, "issue_transfer_out", { scrubToken: SCRUB_TOKEN });

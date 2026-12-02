@@ -27,7 +27,7 @@ import { join } from "node:path";
 
 import { FakeGitHub } from "./helpers/fake-github.mts";
 import { daemonSetup, daemonEnv, spawnDaemon, awaitSockets, SocketClient, type DaemonHandle } from "./helpers/daemon.mts";
-import { call, deleteRepo, openChain, SESSION, SCRUB_TOKEN, REPO, theBudgets, scrubCode } from "./helpers/scrub-e2e.mts";
+import { call, deleteRepo, openChain, SESSION, SCRUB_TOKEN, REPO, theBudgets, scrubCode, continueSession } from "./helpers/scrub-e2e.mts";
 
 const ROOT = join(process.cwd(), "tmp", "scrub-crash-tests");
 const SCRUB_SEED = "KRSXG5CTMVRXEZLUKRSXG5CTMVRXEZLU";
@@ -129,10 +129,13 @@ describe("the crash test (design #291 §9)", () => {
 				scrubToken: SCRUB_TOKEN,
 				otp: scrubCode(SCRUB_SEED)
 			});
-			// Wait for the pre-crash store: the reservation is spent, the session not open.
+			// Wait for the pre-crash store: the code's spend is on disk (the reservation
+			// carries spentAt) and the session's open write has not landed — the chain does
+			// not exist yet (the open's own write creates it).
 			const before = await waitFor((dir) => {
-				const { state, chain } = chainOf(dir);
-				return state.reservation !== null && (chain.sessions as unknown[]).length === 0;
+				const { state } = chainOf(dir);
+				const r = state.reservation as Record<string, unknown> | null;
+				return r !== null && r.spentAt !== undefined;
 			}, c.dir);
 			await c.daemon!.kill(); // SIGKILL mid-session
 			await c.client!.close();
@@ -144,7 +147,13 @@ describe("the crash test (design #291 §9)", () => {
 				const client2 = new SocketClient();
 				await client2.connect(daemon2.sockets.repo);
 				const { state: afterState, chain: afterChain } = chainOf(c.dir);
-				expect(fieldsOf(afterState, afterChain)).toEqual(fieldsOf(before.state, before.chain));
+				// The fields survive; the chain record does not exist yet (the open's write
+				// never landed), so the comparison covers the reservation and the cooldown.
+				expect({ reservation: afterState.reservation, cooldownUntilMs: afterState.cooldownUntilMs }).toEqual({
+					reservation: before.state.reservation,
+					cooldownUntilMs: before.state.cooldownUntilMs
+				});
+				expect(afterChain).toBeUndefined();
 				// The refusals still fire: session_open is refused (the code is spent — every
 				// later consume refuses, design §3b).
 				const again = await call(client2, "session_open", {
@@ -170,7 +179,7 @@ describe("the crash test (design #291 §9)", () => {
 			const { opened } = await openChain({ fake: c.fake, daemon: c.daemon!, client: c.client!, scrubSeed: SCRUB_SEED, reserve: null });
 			expect(opened.ok).toBe(true);
 			// The fake holds the transfer's pre-read: the daemon hangs inside the call.
-			const hold = fake.armHold("GET", /\/issues$/);
+			const hold = c.fake.armHold("GET", /\/issues$/);
 			void call(c.client!, "issue_transfer_out", { scrubToken: SCRUB_TOKEN });
 			await new Promise((r) => setTimeout(r, 300)); // the call is in flight, held
 			const before = chainOf(c.dir);
@@ -265,7 +274,7 @@ describe("the crash test (design #291 §9)", () => {
 		try {
 			await driveToDeleted(c);
 			const deleted = await deleteRepo({ fake: c.fake, daemon: c.daemon!, client: c.client!, scrubSeed: SCRUB_SEED, reserve: null });
-			expect(deleted.ok).toBe(false); // it hangs at the crash point
+			expect(deleted.ok, `the delete: ${JSON.stringify(deleted).slice(0, 400)}`).toBe(false); // it hangs at the crash point
 			const before = await waitFor((dir) => (chainOf(dir).chain.delete as Record<string, unknown>).attempted !== null, c.dir);
 			expect((before.chain.delete as Record<string, unknown>).confirmed).toBeNull();
 			await c.daemon!.kill(); // SIGKILL: GitHub answered the delete, the record has not run
@@ -315,7 +324,7 @@ describe("the crash test (design #291 §9)", () => {
 		try {
 			await driveToDeleted(c);
 			const deleted = await deleteRepo({ fake: c.fake, daemon: c.daemon!, client: c.client!, scrubSeed: SCRUB_SEED, reserve: null });
-			expect(deleted.ok).toBe(true);
+			expect(deleted.ok, `the delete refused: ${deleted.ok ? "" : deleted.error}`).toBe(true);
 			void c.client!.call("scrub", { action: "repo_create", scrubToken: SCRUB_TOKEN });
 			const before = await waitFor((dir) => (chainOf(dir).chain.create as Record<string, unknown>).attempted !== null, c.dir);
 			expect((before.chain.create as Record<string, unknown>).confirmed).toBeNull();
@@ -328,9 +337,15 @@ describe("the crash test (design #291 §9)", () => {
 				await client2.connect(daemon2.sockets.repo);
 				const { state, chain } = chainOf(c.dir);
 				expect(fieldsOf(state, chain)).toEqual(fieldsOf(before.state, before.chain)); // identical
-				// The retry creates the repo (the name was never taken).
+				// The retry: a continuation session buys the create budget back (a crash
+				// proves nothing, so the spent budget is not refunded), then the create.
+				const continued = await continueSession(
+					{ fake: c.fake, daemon: daemon2, client: client2, scrubSeed: SCRUB_SEED, reserve: null },
+					{ create: 1 }
+				);
+				expect(continued.ok, `the continuation refused: ${continued.ok ? "" : continued.error}`).toBe(true);
 				const created = await call(client2, "repo_create", { scrubToken: SCRUB_TOKEN });
-				expect(created.ok).toBe(true);
+				expect(created.ok, `repo_create refused: ${created.ok ? "" : created.error}`).toBe(true);
 				await client2.close();
 			} finally {
 				await daemon2.kill();
@@ -345,7 +360,7 @@ describe("the crash test (design #291 §9)", () => {
 		try {
 			await driveToDeleted(c);
 			const deleted = await deleteRepo({ fake: c.fake, daemon: c.daemon!, client: c.client!, scrubSeed: SCRUB_SEED, reserve: null });
-			expect(deleted.ok).toBe(true);
+			expect(deleted.ok, `the delete refused: ${deleted.ok ? "" : deleted.error}`).toBe(true);
 			void c.client!.call("scrub", { action: "repo_create", scrubToken: SCRUB_TOKEN });
 			const before = await waitFor((dir) => (chainOf(dir).chain.create as Record<string, unknown>).attempted !== null, c.dir);
 			await c.daemon!.kill(); // SIGKILL: GitHub created the repo, the record has not run
@@ -359,6 +374,12 @@ describe("the crash test (design #291 §9)", () => {
 				const { state, chain } = chainOf(c.dir);
 				expect(fieldsOf(state, chain)).toEqual(fieldsOf(before.state, before.chain)); // identical
 				// The retry ADOPTS the recreated repo (B3/the crash path): no second create.
+				// The continuation buys the create budget the crashed attempt spent.
+				const continued = await continueSession(
+					{ fake: c.fake, daemon: daemon2, client: client2, scrubSeed: SCRUB_SEED, reserve: null },
+					{ create: 1 }
+				);
+				expect(continued.ok, `the continuation refused: ${continued.ok ? "" : continued.error}`).toBe(true);
 				const created = await call(client2, "repo_create", { scrubToken: SCRUB_TOKEN });
 				expect(created.ok).toBe(true);
 				const result = created.result as { adopted?: boolean };
@@ -377,7 +398,7 @@ describe("the crash test (design #291 §9)", () => {
 		try {
 			await driveToDeleted(c);
 			const deleted = await deleteRepo({ fake: c.fake, daemon: c.daemon!, client: c.client!, scrubSeed: SCRUB_SEED, reserve: null });
-			expect(deleted.ok).toBe(true);
+			expect(deleted.ok, `the delete refused: ${deleted.ok ? "" : deleted.error}`).toBe(true);
 			const created = await call(c.client!, "repo_create", { scrubToken: SCRUB_TOKEN });
 			expect(created.ok).toBe(true);
 			const rebuilt = await call(c.client!, "issue_rebuild", { original_number: 1, title: "t", body: "b", scrubToken: SCRUB_TOKEN });
@@ -402,7 +423,13 @@ describe("the crash test (design #291 §9)", () => {
 				await client2.connect(daemon2.sockets.repo);
 				const { state, chain } = chainOf(c.dir);
 				expect(fieldsOf(state, chain)).toEqual(fieldsOf(before.state, before.chain)); // identical
-				// The original is STILL on holding (the delete never ran): the retry deletes it.
+				// The original is STILL on holding (the delete never ran): the retry deletes
+				// it — a continuation session buys the holdingDeletes budget back first.
+				const continued = await continueSession(
+					{ fake: c.fake, daemon: daemon2, client: client2, scrubSeed: SCRUB_SEED, reserve: null },
+					{ holdingDeletes: 1 }
+				);
+				expect(continued.ok, `the continuation refused: ${continued.ok ? "" : continued.error}`).toBe(true);
 				const held = await call(client2, "holding_delete", { node: holdingIssue.node_id, scrubToken: SCRUB_TOKEN });
 				expect(held.ok).toBe(true);
 				await client2.close();
@@ -437,7 +464,13 @@ describe("the crash test (design #291 §9)", () => {
 				const { state, chain } = chainOf(c.dir);
 				expect(fieldsOf(state, chain)).toEqual(fieldsOf(before.state, before.chain)); // identical
 				// The retry: the pre-check finds the issue on holding at the expected number
-				// and ADOPTS the pending record (the design's crash recovery for the walk).
+				// and ADOPTS the pending record (the design's crash recovery for the walk) —
+				// the adoption charges nothing, but the call still needs a live session.
+				const continued = await continueSession(
+					{ fake: c.fake, daemon: daemon2, client: client2, scrubSeed: SCRUB_SEED, reserve: null },
+					{ transfersOut: 1 }
+				);
+				expect(continued.ok, `the continuation refused: ${continued.ok ? "" : continued.error}`).toBe(true);
 				const out = await call(client2, "issue_transfer_out", { scrubToken: SCRUB_TOKEN });
 				expect(out.ok).toBe(true);
 				const { chain: afterChain } = chainOf(c.dir);

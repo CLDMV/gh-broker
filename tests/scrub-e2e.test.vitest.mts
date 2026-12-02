@@ -112,6 +112,15 @@ describe("the two-agent e2e over real sockets (design #291 §9)", () => {
 
 			const drive: Drive = { fake, daemon, client: a, scrubSeed: SCRUB_SEED, reserve: reserveStep.result as Record<string, unknown> };
 
+			// The user's code opens the chain (the snapshot + the lock + the session).
+			const opened = await call(a, "session_open", {
+				reservationId: reservation.id,
+				session: SESSION,
+				scrubToken: SCRUB_TOKEN,
+				otp: scrubCode(SCRUB_SEED)
+			});
+			expect(opened.ok, `session_open refused: ${opened.ok ? "" : opened.error}`).toBe(true);
+
 			// A consuming call from a SECOND connection is refused (the reservation is bound
 			// to the reserving connection).
 			const second = new SocketClient();
@@ -126,16 +135,16 @@ describe("the two-agent e2e over real sockets (design #291 §9)", () => {
 			expect(wrongConnection.error).toMatch(/connection|reservation|refus/i);
 			await second.close();
 
-			// A consuming call with a WRONG SESSION NAME is refused too (the first refusal
-			// already voided the reservation, so this one is refused for the missing slot —
-			// the design's H2: the refusal voids when the right scrub token was presented).
+			// A consuming call with a WRONG SESSION NAME is refused too: the reservation is
+			// already spent, so the refusal is the missing slot (the design's H2: the name
+			// check runs before the code is spent, but there is nothing left to spend on).
 			const wrongSession = await call(a, "session_open", {
 				reservationId: reservation.id,
 				session: "not-the-session",
 				scrubToken: SCRUB_TOKEN,
 				otp: scrubCode(SCRUB_SEED)
 			});
-			expect(wrongSession.ok).toBe(false);
+			expect(wrongSession.ok, `wrong session: ${wrongSession.ok ? "" : wrongSession.error}`).toBe(false);
 
 			// The guard while the chain is unfinished: B's writes to the chain's repo and to
 			// holding are refused; an unrelated repo is fine.
@@ -152,8 +161,8 @@ describe("the two-agent e2e over real sockets (design #291 §9)", () => {
 			expect(await guardWrite("example-holding")).toMatch(/scrub|unfinished|guard|refus/i);
 			expect(await guardWrite("example-unrelated")).not.toMatch(/scrub|unfinished/);
 
-			// The full chain, reserve through finish.
-			await driveChain(drive);
+			// The rest of the chain (the session is open): transfer out through finish.
+			await driveChain(drive, { skipOpen: true });
 
 			// After finish the guard lifts: B's write to the chain's repo goes through.
 			expect(await guardWrite("example-repo")).not.toMatch(/scrub|unfinished/);
