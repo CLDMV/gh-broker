@@ -565,13 +565,19 @@ export class ScrubService implements ScrubVerbs {
 		// pending (or the cooldown runs), whatever the kind, repo or agent.
 		this.checkSlotFree(this.mustRead(), caller);
 
-		const identity = await github.identity(fullName);
-		if (!identity)
+		// The identity read: the live repo before the delete; a CONTINUATION after the
+		// delete resolves the chain by its recorded name instead (design §3b) — the repo
+		// is gone, and the chain's own records are the authority.
+		const identity = await github.identity(fullName).catch((err: unknown) => {
+			if (continuation && (err as { status?: number }).status === 404) return undefined;
+			throw err;
+		});
+		if (!identity && !continuation)
 			throw new ScrubRefusal(
 				`scrub reserve: no repo at ${fullName} (or the scrub credential cannot see it). The reservation arguments are the user's view — check the name. Nothing was reserved.`,
 				{ scrub: { action: "reserve", target: fullName } }
 			);
-		if (identity.fullName.toLowerCase() !== fullName.toLowerCase())
+		if (identity && identity.fullName.toLowerCase() !== fullName.toLowerCase())
 			throw new ScrubRefusal(
 				`scrub reserve: ${fullName} redirects to ${identity.fullName} — a rename. Reserve the canonical name. Nothing was reserved.`,
 				{ scrub: { action: "reserve", target: fullName } }
@@ -581,20 +587,42 @@ export class ScrubService implements ScrubVerbs {
 			throw new ScrubRefusal("the repo ids are not resolved (the id gate passed, but the closure raced) — refusing fail closed", {
 				scrub: { action: "reserve" }
 			});
-		if (identity.id === ids.holdingId || ids.protectedIds.has(identity.id))
+		if (identity && (identity.id === ids.holdingId || ids.protectedIds.has(identity.id)))
 			throw new ScrubRefusal(
 				`scrub reserve: ${fullName} (id ${identity.id}) is the holding repo or a protected repo — it is never scrubbed. Nothing was reserved.`,
 				{ scrub: { action: "reserve", target: `${fullName} (id ${identity.id})` } }
 			);
 		let destruction: DestructionSet;
-		try {
-			destruction = await github.destructionSet(fullName, identity.id);
-		} catch (err) {
-			throw new ScrubRefusal(
-				`scrub reserve: the destruction set could not be read (${(err as Error).message}) — the user's code acknowledges what the broker read, so nothing is reserved until it reads.`,
-				{ scrub: { action: "reserve", target: fullName } }
-			);
-		}
+		if (!identity) {
+			// A continuation after the delete: the repo is gone, there is nothing left to
+			// destroy, and the snapshot was taken at the first open.
+			// Every count is null (marked "not read") — nothing is claimed.
+			destruction = {
+				forks: null,
+				pullRequests: null,
+				discussions: null,
+				wiki: false,
+				projects: null,
+				releases: null,
+				releaseAssets: null,
+				packages: null,
+				pages: false,
+				actionsArtifacts: null,
+				securityAdvisories: null,
+				secrets: { repo: null, environment: null, dependabot: null, codespaces: null },
+				deployKeys: null,
+				stars: null,
+				watchers: null
+			};
+		} else
+			try {
+				destruction = await github.destructionSet(fullName, identity.id);
+			} catch (err) {
+				throw new ScrubRefusal(
+					`scrub reserve: the destruction set could not be read (${(err as Error).message}) — the user's code acknowledges what the broker read, so nothing is reserved until it reads.`,
+					{ scrub: { action: "reserve", target: fullName } }
+				);
+			}
 		const tokenHash = hashToken(token);
 
 		const claimed = await this.store.run(() => {
@@ -612,7 +640,9 @@ export class ScrubService implements ScrubVerbs {
 			this.checkSlotFree(state, caller);
 			// One unfinished chain per repo (design #291 §3): a first open needs a repo with
 			// none; a continuation resolves exactly its own chain, under its own scrub id.
-			const found = this.findChains(state, fullName, identity.id);
+			// The chain resolves by the live id, or — when the repo is gone (a continuation
+			// after the delete) — by the recorded name alone.
+			const found = identity ? this.findChains(state, fullName, identity.id) : this.findChains(state, fullName, -1);
 			let chain: ChainRecord | undefined;
 			if (continuation) {
 				const mine = found.filter((f) => f.scrubId === scrubId);
@@ -630,8 +660,8 @@ export class ScrubService implements ScrubVerbs {
 					});
 			} else if (found.length > 0) {
 				throw new ScrubRefusal(
-					`${fullName} (id ${identity.id}) already has an unfinished scrub chain (scrub ${found[0]!.scrubId}, phase ${found[0]!.chain.phase}) — one unfinished chain per repo. Nothing was reserved.`,
-					{ scrub: { action: "reserve", target: `${fullName} (id ${identity.id})` } }
+					`${fullName}${identity ? ` (id ${identity.id})` : ""} already has an unfinished scrub chain (scrub ${found[0]!.scrubId}, phase ${found[0]!.chain.phase}) — one unfinished chain per repo. Nothing was reserved.`,
+					{ scrub: { action: "reserve", target: fullName } }
 				);
 			}
 			const existing = state.scrubs[scrubId];
@@ -647,7 +677,8 @@ export class ScrubService implements ScrubVerbs {
 				kind: "open",
 				owner,
 				repo,
-				repoId: identity.id,
+				// The recorded id: the live repo's before the delete, the chain's own after.
+				repoId: chain ? chain.oldId : (identity?.id ?? 0),
 				agent: caller.user,
 				connectionId: caller.connection!,
 				session,
@@ -667,7 +698,7 @@ export class ScrubService implements ScrubVerbs {
 				scrubId,
 				...(chain ? { chain: chain.oldName } : {}),
 				session,
-				target: `${fullName} (id ${identity.id})`
+				target: `${fullName}${identity ? ` (id ${identity.id})` : ""}`
 			};
 			return { reservation, createdAt, identity, chain, audit };
 		});
@@ -675,7 +706,14 @@ export class ScrubService implements ScrubVerbs {
 		// The mutex is released: the wait runs outside it, so other sessions' ops never stall.
 		await this.sleep(Math.max(0, claimed.createdAt - this.now()));
 		return {
-			result: reserveResult({ reservation: claimed.reservation, identity: claimed.identity, budgets, chainPhase: claimed.chain?.phase }),
+			result: reserveResult({
+				reservation: claimed.reservation,
+				// A continuation after the delete has no live identity: the chain's recorded
+				// name and id are the user's view (the design's resolution rule).
+				identity: claimed.identity ?? { id: claimed.chain?.oldId ?? 0, fullName: claimed.chain?.oldName ?? "" },
+				budgets,
+				chainPhase: claimed.chain?.phase
+			}),
 			audit: claimed.audit
 		};
 	}
