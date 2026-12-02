@@ -30,7 +30,7 @@ While a chain is unfinished, the broker refuses every _other_ tool's writes that
 
 ## Configuration
 
-Add a `scrub` block to the broker's `config.json` (or `config.example.json` for a fresh install, where it ships commented out). Every field:
+Add a `scrub` block to the broker's `config.json`. (`config.example.json` is plain JSON, so it cannot carry a commented-out example — the block is simply absent until a real install adds it.) Every field:
 
 ```jsonc
 "scrub": {
