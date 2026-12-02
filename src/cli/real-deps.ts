@@ -7,7 +7,7 @@
  *	@Email: <Shinrai@users.noreply.github.com>
  *	-----
  *	@Last modified by: Nate Corcoran <CLDMV> (Shinrai@users.noreply.github.com)
- *	@Last modified time: 2026-12-01T21:41:40-08:00 (1796190100)
+ *	@Last modified time: 2026-12-01T21:59:57-08:00 (1796191197)
  *	-----
  *	@Copyright: Copyright (c) 2013-2026 Catalyzed Motivation Inc. All rights reserved.
  *
@@ -248,10 +248,11 @@ export function realDeps(): CliDeps {
 		writeState: (path, state) => states().write(path, state),
 		// The scrub store commands (src/cli/scrub.ts): the same service-user ownership the OTP
 		// state gets, with the atomic writer at 0600 — and the 0700 store + archive folders
-		// ensured first, so a first reset works before the daemon ever ran.
+		// created AND CHOWNED to the service user first, so a first reset (run as root) can't
+		// leave root-owned folders that brick the daemon's own ensure with EPERM.
 		readStore: (path) => readScrubFile(path),
 		writeStore: (path, state) => {
-			ensureStoreDirs(path);
+			ensureStoreDirs(path, { uid: requireUid(SVC), gid: requireGid(SVC) });
 			writeScrubFile(path, state, { uid: requireUid(SVC), gid: requireGid(SVC) });
 		},
 		rename: renameSync,

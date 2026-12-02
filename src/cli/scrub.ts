@@ -7,7 +7,7 @@
  *	@Email: <Shinrai@users.noreply.github.com>
  *	-----
  *	@Last modified by: Nate Corcoran <CLDMV> (Shinrai@users.noreply.github.com)
- *	@Last modified time: 2026-12-01T21:41:40-08:00 (1796190100)
+ *	@Last modified time: 2026-12-01T21:59:57-08:00 (1796191197)
  *	-----
  *	@Copyright: Copyright (c) 2013-2026 Catalyzed Motivation Inc. All rights reserved.
  *
@@ -94,13 +94,13 @@ function importStore(config: ConfigLayer, rest: string[], d: ScrubDeps): number 
 	const from = rest.find((a) => !a.startsWith("-"));
 	if (!from) throw new Error("name the store file to import: sudo gh-broker scrub import <file>");
 	const now = d.now();
+	const path = scrubStatePath(config);
+	// The store as it stood when the command started is the only thing it may replace.
+	const seen = fileSignature(path);
 	const reading = d.readStore(from);
 	if (reading.status === "missing") throw new Error(`${from} does not exist`);
 	if (reading.status === "corrupt")
 		throw new Error(`${from} is not a valid scrub state file; import refuses it (reset starts fresh instead)`);
-	const path = scrubStatePath(config);
-	const seen = fileSignature(path);
-	d.readStore(path); // read before the replace check, so a mid-flight broker write is caught
 	const aside = replaceStore(d, path, seen, now);
 	d.writeStore(path, {
 		...reading.state,
