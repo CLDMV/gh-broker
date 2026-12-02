@@ -257,7 +257,7 @@ export function shortConnection(connectionId: string): string {
 export function reserveResult(input: {
 	reservation: ScrubReservation;
 	identity: { id: number; fullName: string };
-	budgets: Record<string, number>;
+	budgets?: Record<string, number>;
 	chainPhase?: string;
 }): { summary: [string, string, string]; detail: Record<string, unknown> } {
 	const { reservation, identity } = input;
@@ -281,6 +281,13 @@ export function reserveResult(input: {
 		detail.globalShare = reservation.globalShare;
 		detail.continuation = reservation.continuation;
 		detail.chainPhase = input.chainPhase ?? null;
+	}
+	if (reservation.kind === "delete") {
+		detail.issueCount = reservation.issueCount;
+		detail.npmProvenance = reservation.npmProvenance;
+	}
+	if (reservation.kind === "npm_ack") {
+		detail.packages = [...reservation.packages];
 	}
 	return { summary: [line1, line2, line3], detail };
 }

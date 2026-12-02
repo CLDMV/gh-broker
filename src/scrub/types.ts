@@ -96,6 +96,9 @@ export interface ChainSnapshot {
 	kinds: Partial<Record<SnapshotKind, unknown>>;
 	/** Per-issue lock and pin state, by original number. */
 	issueState: Record<string, { locked: boolean; pinned: boolean }>;
+	/** The org secrets and variables whose selected-repos list held the repo (what
+	 * `secret_access` re-grants) — an access-granting list, intersected on a retake. */
+	orgSecretAccess?: { actions: string[]; dependabot: string[]; variables: string[] };
 }
 
 /** One chain: the source repo's identity, its sessions, its walk state (design #291 §3a). */
@@ -107,6 +110,9 @@ export interface ChainRecord {
 	maxNumber: number;
 	agent: string;
 	phase: ChainPhase;
+	/** Whether the repo has npm provenance (recorded at the delete reserve, checked at the
+	 * delete consume: a provenance repo needs its npm ack recorded first). */
+	npmProvenance?: boolean;
 	/** The number the next transfer back, rebuild or placeholder must land on. */
 	nextNumber: number;
 	/** The number shift accepted with `resume --accept-shift` (design #291 §4). */
@@ -296,6 +302,7 @@ function parseChain(v: unknown): ChainRecord | undefined {
 	if (v.newId !== null && !isCount(v.newId)) return undefined;
 	if (!isCount(v.maxNumber) || typeof v.agent !== "string") return undefined;
 	if (typeof v.phase !== "string" || !CHAIN_PHASES.has(v.phase) || !isCount(v.nextNumber) || !isCount(v.offset)) return undefined;
+	if (v.npmProvenance !== undefined && typeof v.npmProvenance !== "boolean") return undefined;
 	if (!Array.isArray(v.sessions) || !v.sessions.every((s) => parseSession(s) !== undefined)) return undefined;
 	if (v.snapshot !== null && !isObject(v.snapshot)) return undefined;
 	if (v.destructionSet !== null && parseDestructionSet(v.destructionSet) === undefined) return undefined;
@@ -322,6 +329,7 @@ function parseChain(v: unknown): ChainRecord | undefined {
 		maxNumber: v.maxNumber,
 		agent: v.agent,
 		phase: v.phase as ChainPhase,
+		...(v.npmProvenance !== undefined ? { npmProvenance: v.npmProvenance as boolean } : {}),
 		nextNumber: v.nextNumber,
 		offset: v.offset,
 		sessions: v.sessions.map((s) => parseSession(s)!) as SessionRecord[],
