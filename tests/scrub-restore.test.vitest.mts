@@ -102,12 +102,13 @@ const snapshot = (): ChainSnapshot => ({
 			}
 		],
 		// The spec-derived hook row; the docs' config examples carry JSON-encoded strings
-		// ("json"), so the values here are modified to the API's real plain form.
+		// ("json"), so the values here are modified to the API's real plain form — and the
+		// GET carries the MASKED secret (what makes a recreated hook stay INACTIVE).
 		webhooks: [
 			{
 				...openapiFixtures.webhook,
 				id: 9,
-				config: { url: "https://hooks.example.com/x", content_type: "form", insecure_ssl: "0" },
+				config: { url: "https://hooks.example.com/x", content_type: "form", insecure_ssl: "0", secret: "********" },
 				events: ["push"],
 				active: true
 			}
@@ -323,7 +324,8 @@ const scrubCommandIo = (h: ReturnType<typeof harness>) => ({
 	readStore: (path: string) => readScrubFile(path),
 	writeStore: (path: string, state: ScrubState, expected: string) => writeScrubFile(path, state, OWNER, { expected }),
 	rename: () => {},
-	readArchive: (path: string) => readFileSync(path, "utf8")
+	readArchive: (path: string) => readFileSync(path, "utf8"),
+	audit: () => {} // the journal sink (the audit-row tests override it)
 });
 
 beforeEach(() => {
@@ -866,12 +868,52 @@ describe("settings_restore", () => {
 		expect(h.manual()).toContain("Actions was put back OFF");
 	});
 
-	it("a webhook counts as applied on a whole-CONFIG match (no active): a differing active is PATCHed, never re-created", async () => {
+	it("a recreated hook with a secret stays INACTIVE; a pre-existing config-match is left as-is", async () => {
+		const mkChain = (): Partial<ChainRecord> => ({
+			onboarding: { workflow: "org-onboarding.yml", repo: "org/tools", runId: 5, bound: true, dispatchedAt: iso(T0) }
+		});
+		// The snapshot hook had a secret (the GET carries the masked value): the recreated
+		// hook stays inactive — activating is the manual.md step after the re-entry.
+		const h = harness(scrubFixture([chain(mkChain())]), {
+			createWebhook: vi.fn(async () => ({ id: 500 }))
+		});
+		await h.call(actionArgs({ action: "settings_restore", kinds: ["webhooks"] }));
+		expect(h.github.updateWebhook).not.toHaveBeenCalled(); // never switched on
+		expect(h.manual()).toContain("stays INACTIVE");
+		// A hook WITHOUT a secret and active in the snapshot is switched on (PATCHed).
+		const noSecret = JSON.parse(JSON.stringify(snapshot()));
+		delete noSecret.kinds.webhooks[0].config.secret;
+		const h2 = harness(scrubFixture([chain({ ...mkChain(), snapshot: noSecret })]), { createWebhook: vi.fn(async () => ({ id: 501 })) });
+		await h2.call(actionArgs({ action: "settings_restore", kinds: ["webhooks"] }));
+		expect(h2.github.updateWebhook).toHaveBeenCalledWith("example-org/repo", 501, { active: true });
+		// A PRE-EXISTING hook with a matching config is left exactly as it is — its active
+		// is the operator's, never ours to flip — and the leave-alone is recorded.
+		const h3 = harness(scrubFixture([chain(mkChain())]), {
+			listWebhooks: vi.fn(async () => [
+				{
+					id: 77,
+					config: { url: "https://hooks.example.com/x", content_type: "form", insecure_ssl: "0" },
+					events: ["push"],
+					active: false
+				}
+			])
+		});
+		const out = (await h3.call(actionArgs({ action: "settings_restore", kinds: ["webhooks"] }))) as {
+			restored: Record<string, string[]>;
+		};
+		expect(out.restored.webhooks).toEqual(["9@hooks.example.com"]); // satisfied
+		expect(h3.github.updateWebhook).not.toHaveBeenCalled(); // never flipped
+		expect(h3.github.createWebhook).not.toHaveBeenCalled(); // never duplicated
+		expect(h3.manual()).toContain("left as-is");
+	});
+
+	it("a webhook counts as applied on a whole-CONFIG match (no active): a pre-existing hook is left as-is, never re-created", async () => {
 		const mkChain = (): Partial<ChainRecord> => ({
 			onboarding: { workflow: "org-onboarding.yml", repo: "org/tools", runId: 5, bound: true, dispatchedAt: iso(T0) }
 		});
 		// A live hook whose CONFIG matches (url, content_type, insecure_ssl, events) but
-		// whose active differs: UPDATED (PATCH), never POSTed again.
+		// whose active differs: LEFT AS-IS — a hook we did not create is never flipped
+		// (round-5 item 2); the leave-alone is recorded.
 		const h = harness(scrubFixture([chain(mkChain())]), {
 			listWebhooks: vi.fn(async () => [
 				{
@@ -885,11 +927,12 @@ describe("settings_restore", () => {
 		const out = (await h.call(actionArgs({ action: "settings_restore", kinds: ["webhooks"] }))) as {
 			restored: Record<string, string[]>;
 		};
-		expect(out.restored.webhooks).toEqual(["9@hooks.example.com"]); // satisfied by the update
+		expect(out.restored.webhooks).toEqual(["9@hooks.example.com"]); // satisfied
 		expect(h.github.createWebhook).not.toHaveBeenCalled(); // never a duplicate
-		expect(h.github.updateWebhook).toHaveBeenCalledWith("example-org/repo", 77, { active: true });
-		// Re-running the restore makes NO duplicate: the config still matches, the active
-		// now agrees, and nothing is created or patched again.
+		expect(h.github.updateWebhook).not.toHaveBeenCalled(); // never flipped
+		expect(h.manual()).toContain("left as-is");
+		// Re-running the restore makes NO duplicate: the config still matches, and nothing
+		// is created or patched again.
 		const h2 = harness(scrubFixture([chain(mkChain())]), {
 			listWebhooks: vi.fn(async () => [
 				{
@@ -907,8 +950,11 @@ describe("settings_restore", () => {
 		expect(h2.github.createWebhook).not.toHaveBeenCalled();
 		expect(h2.github.updateWebhook).not.toHaveBeenCalled(); // already in the snapshot's state
 		// A config DIFFERENCE (content_type) is a different hook: recreated (active: false,
-		// then PATCHed to the snapshot's active on the created id).
-		const h3 = harness(scrubFixture([chain(mkChain())]), {
+		// then PATCHed to the snapshot's active on the created id) — the secret-less
+		// snapshot hook, so the activation applies.
+		const noSecret2 = JSON.parse(JSON.stringify(snapshot()));
+		delete noSecret2.kinds.webhooks[0].config.secret;
+		const h3 = harness(scrubFixture([chain({ ...mkChain(), snapshot: noSecret2 })]), {
 			listWebhooks: vi.fn(async () => [
 				{ id: 78, config: { url: "https://hooks.example.com/x", content_type: "json", insecure_ssl: "0" }, events: ["push"], active: true }
 			]),
@@ -1006,6 +1052,100 @@ describe("settings_restore", () => {
 		);
 	});
 
+	it("a protected env with a 422 is ROOT's to waive: the agent refuses, Actions stays refused, root waives, Actions runs", async () => {
+		const h = harness(
+			scrubFixture([
+				chain({
+					phase: "restored",
+					onboarding: { workflow: "org-onboarding.yml", repo: "org/tools", runId: 5, bound: true, dispatchedAt: iso(T0) }
+				})
+			]),
+			{
+				createEnvironment: vi.fn(async () => {
+					throw Object.assign(new Error("bad body"), { status: 422 });
+				})
+			}
+		);
+		await h.call(actionArgs({ action: "settings_restore", kinds: ["environments"] }));
+		// The agent's waive of the recorded 422 is refused: a protected env is access control.
+		await expect(h.call(actionArgs({ action: "restore_waive", kind: "environments", item: "prod", reason: "gone" }))).rejects.toThrow(
+			/needs ROOT/
+		);
+		// Actions stays refused while the env is neither applied nor ROOT-waived.
+		await expect(h.call(actionArgs({ action: "settings_restore", kinds: ["actions"] }))).rejects.toThrow(/neither applied nor root-waived/);
+		// Root waives it (the recorded failure + the protection rules make it root-waivable).
+		waive(
+			["example-org/repo", "environments", "prod", "--reason", "reviewers gone"],
+			{ otp: { statePath: join(h.dir, "otp.json") } } as never,
+			{
+				...scrubCommandIo(h),
+				rename: () => {},
+				audit: () => {}
+			}
+		);
+		// ...and Actions is allowed now.
+		await expect(h.call(actionArgs({ action: "settings_restore", kinds: ["actions"] }))).resolves.toBeTruthy();
+	});
+
+	it("root's waive of a protected env without a recorded failure is refused, and the audit row rides the journal sink", async () => {
+		const h = harness(scrubFixture([chain({ phase: "restored", restoreFailures: { labels: [{ item: "bug", status: 403 }] } })]));
+		const audits: Array<{ decision: string; detail?: string }> = [];
+		// No failure recorded for prod: root's env branch does not apply.
+		expect(() =>
+			waive(["example-org/repo", "environments", "prod", "--reason", "nope"], { otp: { statePath: join(h.dir, "otp.json") } } as never, {
+				...scrubCommandIo(h),
+				rename: () => {},
+				audit: (e) => audits.push(e)
+			})
+		).toThrow(/not root-waivable/);
+		expect(audits).toEqual([]);
+		// A recorded 403 on a label IS root-waivable: the row lands in the journal sink.
+		waive(["example-org/repo", "labels", "bug", "--reason", "permission wall"], { otp: { statePath: join(h.dir, "otp.json") } } as never, {
+			...scrubCommandIo(h),
+			rename: () => {},
+			audit: (e) => audits.push(e)
+		});
+		expect(audits).toEqual([
+			{ ts: expect.any(String), decision: "scrub-waive", by: "root", detail: expect.stringContaining('labels "bug"') }
+		]);
+	});
+
+	it("root's waive completes the chain: walked moves to restored when everything else is done", async () => {
+		// Every kind applied except environments, whose 422 is recorded.
+		const h = harness(
+			scrubFixture([
+				chain({
+					phase: "walked",
+					restoreKinds: {
+						teams: ["infra"],
+						variables: ["ENV"],
+						collaborators: ["alice"],
+						webhooks: ["9@hooks.example.com"],
+						custom_properties: ["team"],
+						merge: ["allow_squash_merge"],
+						meta: ["description", "homepage", "is_template", "web_commit_signoff_required"],
+						features: ["has_issues", "has_wiki", "has_projects", "has_discussions"],
+						default_branch: ["main"],
+						labels: [],
+						milestones: []
+					},
+					restoreFailures: { environments: [{ item: "prod", status: 422 }] }
+				})
+			])
+		);
+		waive(
+			["example-org/repo", "environments", "prod", "--reason", "reviewers gone"],
+			{ otp: { statePath: join(h.dir, "otp.json") } } as never,
+			{
+				...scrubCommandIo(h),
+				rename: () => {},
+				audit: () => {}
+			}
+		);
+		// The completeness rule passes: walked moved to restored.
+		expect(h.readState().scrubs!["scrub-1"]!.chains[0]!.phase).toBe("restored");
+	});
+
 	it("settings_restore actions is refused while a protected environment is neither applied nor root-waived", async () => {
 		const protectedEnv = { name: "prod", detail: openapiFixtures.envDetail, variables: { total_count: 0, variables: [] }, secretCount: 0 };
 		const base = { phase: "restored" as const };
@@ -1039,7 +1179,7 @@ describe("settings_restore", () => {
 	});
 
 	it("ROOT waives what the agent cannot: a 403, a mapping failure, a protected env — via the CLI command", async () => {
-		const h = harness(scrubFixture([chain()]));
+		const h = harness(scrubFixture([chain({ restoreFailures: { environments: [{ item: "prod", status: 422 }] } })]));
 		const config = { otp: { statePath: join(h.dir, "otp.json") } } as never;
 		// A protected environment with NO recorded failure: root waives it (the agent cannot).
 		waive(["example-org/repo", "environments", "prod", "--reason", "reviewers gone"], config, {

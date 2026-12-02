@@ -64,7 +64,7 @@ export interface OtpDeps {
 	writeState: (path: string, state: OtpState) => void;
 	versions: () => { pkg: string | undefined; deployed: string | undefined };
 	/** Journal entry for an unlock (never fatal when it fails). */
-	audit: (entry: { ts: string; decision: "otp-unlock"; user: string; by: string; detail?: string }) => void;
+	audit: (entry: { ts: string; decision: string; by?: string; user?: string; detail?: string }) => void;
 	sudoUser: () => string | undefined;
 	/** Replaces the seed generator (tests). */
 	newSeed?: () => string;
