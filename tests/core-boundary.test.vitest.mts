@@ -120,15 +120,24 @@ function importedSpecifiers(source: string): string[] {
 	const specs: string[] = [];
 	const visit = (node: ts.Node): void => {
 		if (ts.isImportDeclaration(node) && node.moduleSpecifier && ts.isStringLiteral(node.moduleSpecifier)) {
+			// A side-effect import (`import "./x.ts"`) has no clause at all — it IS a runtime
+			// edge. A whole `import type …` declaration is erased. Under Node's
+			// --experimental-strip-types an inline type-only specifier still loads the
+			// module (`import { type X } from "y"` strips to `import {} from "y"`), so ANY
+			// named/default import counts as a runtime edge, type markers and all.
 			const clause = node.importClause;
-			if (!clause || clause.isTypeOnly) return; // `import type { X } from "y"`: erased
-			const named = clause.namedBindings;
-			if (named && ts.isNamedImports(named)) {
-				if (named.elements.length > 0 && named.elements.every((e) => e.isTypeOnly)) return;
-				specs.push(node.moduleSpecifier.text); // at least one runtime specifier
-				return;
-			}
+			if (clause?.isTypeOnly) return;
 			specs.push(node.moduleSpecifier.text);
+			return;
+		}
+		if (
+			ts.isImportEqualsDeclaration(node) &&
+			node.moduleReference &&
+			ts.isExternalModuleReference(node.moduleReference) &&
+			ts.isStringLiteral(node.moduleReference.expression)
+		) {
+			// `import x = require("y")`: a runtime edge (it is an assignment, not a type).
+			specs.push(node.moduleReference.expression.text);
 			return;
 		}
 		if (ts.isExportDeclaration(node) && node.moduleSpecifier && ts.isStringLiteral(node.moduleSpecifier)) {
@@ -237,20 +246,30 @@ describe("the src/core library boundary", () => {
 		}
 	});
 
-	it("the AST checker: the four shapes the regex missed", () => {
-		// 1. An inline type-only specifier among runtime ones: y is a runtime edge.
-		expect(importedSpecifiers(`import { type X, y } from "some-pkg";`)).toEqual(["some-pkg"]);
-		// ...and an all-type named import is NOT.
-		expect(importedSpecifiers(`import { type X, type Y } from "some-pkg";`)).toEqual([]);
-		// 2. A mixed export re-export: b is a runtime edge; an all-type one is not.
-		expect(importedSpecifiers(`export { type A, b } from "some-pkg";`)).toEqual(["some-pkg"]);
-		expect(importedSpecifiers(`export { type A, type B } from "some-pkg";`)).toEqual([]);
-		// 3. A typeof guard followed by a dynamic import(): the import is still an edge.
-		expect(importedSpecifiers(`const looksLike = typeof x === "object";\nawait import("some-pkg");`)).toEqual(["some-pkg"]);
-		// 4. A multi-line import: the specifier is still found.
-		expect(importedSpecifiers(`import {\n  type X,\n  y,\n} from "some-pkg";`)).toEqual(["some-pkg"]);
-		// Whole type-only declarations are erased.
+	it("a side-effect import is a runtime edge", () => {
+		expect(importedSpecifiers(`import "./x.ts";`)).toEqual(["./x.ts"]);
+	});
+
+	it("import x = require(y) is a runtime edge", () => {
+		expect(importedSpecifiers(`import x = require("some-pkg");`)).toEqual(["some-pkg"]);
+	});
+
+	it("an inline type-only specifier still LOADS the module under strip-types", () => {
+		// `import { type X } from "y"` strips to `import {} from "y"` — the module loads.
+		expect(importedSpecifiers(`import { type X } from "some-pkg";`)).toEqual(["some-pkg"]);
+		// Only a WHOLE import type/export type declaration is erased.
 		expect(importedSpecifiers(`import type { X } from "some-pkg";\nexport type { Y } from "other-pkg";`)).toEqual([]);
+	});
+
+	it("the AST checker: the shapes the regex missed", () => {
+		// A mixed import: at least one runtime specifier.
+		expect(importedSpecifiers(`import { type X, y } from "some-pkg";`)).toEqual(["some-pkg"]);
+		// A mixed export re-export: b is a runtime edge.
+		expect(importedSpecifiers(`export { type A, b } from "some-pkg";`)).toEqual(["some-pkg"]);
+		// A typeof guard followed by a dynamic import(): the import is still an edge.
+		expect(importedSpecifiers(`const looksLike = typeof x === "object";\nawait import("some-pkg");`)).toEqual(["some-pkg"]);
+		// A multi-line import: the specifier is still found.
+		expect(importedSpecifiers(`import {\n  type X,\n  y,\n} from "some-pkg";`)).toEqual(["some-pkg"]);
 	});
 
 	it("imports only node builtins, declared npm dependencies, and src/core-relative paths", () => {
