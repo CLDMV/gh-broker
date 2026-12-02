@@ -30,7 +30,7 @@
  */
 
 import type { Octokit } from "@octokit/core";
-import { gql, req, withSignal, type Endpoints, type SignalOption } from "./rest.ts";
+import { gql, gqlArray, gqlObject, gqlOptional, recordOf, req, withSignal, type Endpoints, type SignalOption } from "./rest.ts";
 
 export interface SnapshotRead {
 	kinds: {
@@ -91,7 +91,7 @@ async function repositoryQuery(
 	const envelope = await gql(octokit, query, variables, opts);
 	if (envelope?.errors !== undefined) return undefined;
 	const repository = envelope?.data?.repository;
-	return typeof repository === "object" && repository !== null ? (repository as Record<string, unknown>) : undefined;
+	return recordOf(repository);
 }
 
 /**
@@ -147,8 +147,8 @@ export async function readSnapshot(
 	const variableItems = await collect(octokit, "GET /repos/{owner}/{repo}/actions/variables", { owner, repo }, opts, (data) => {
 		// The checked narrowing (typeof) — this route wraps its items in `variables`.
 		if (Array.isArray(data)) return data;
-		if (typeof data !== "object" || data === null) return [];
-		const record = data as Record<string, unknown>; // the checked narrowing (typeof above)
+		const record = recordOf(data);
+		if (!record) return [];
 		const wrapped = record.variables;
 		return Array.isArray(wrapped) ? wrapped : [];
 	});
@@ -161,8 +161,8 @@ export async function readSnapshot(
 	const envItems = await collect(octokit, "GET /repos/{owner}/{repo}/environments", { owner, repo }, opts, (data) => {
 		// The checked narrowing (typeof) — the environments route wraps its items.
 		if (Array.isArray(data)) return data;
-		if (typeof data !== "object" || data === null) return [];
-		const record = data as Record<string, unknown>; // the checked narrowing (typeof above)
+		const record = recordOf(data);
+		if (!record) return [];
 		const wrapped = record.environments;
 		return Array.isArray(wrapped) ? wrapped : [];
 	});
@@ -184,8 +184,8 @@ export async function readSnapshot(
 			(data) => {
 				// The checked narrowing (typeof) — this route wraps its items in `variables`.
 				if (Array.isArray(data)) return data;
-				if (typeof data !== "object" || data === null) return [];
-				const record = data as Record<string, unknown>; // the checked narrowing (typeof above)
+				const record = recordOf(data);
+				if (!record) return [];
 				const wrapped = record.variables;
 				return Array.isArray(wrapped) ? wrapped : [];
 			}
@@ -209,8 +209,8 @@ export async function readSnapshot(
 				(data) => {
 					// The checked narrowing (typeof) — this route wraps its items in `branch_policies`.
 					if (Array.isArray(data)) return data;
-					if (typeof data !== "object" || data === null) return [];
-					const record = data as Record<string, unknown>; // the checked narrowing (typeof above)
+					const record = recordOf(data);
+					if (!record) return [];
 					const wrapped = record.branch_policies;
 					return Array.isArray(wrapped) ? wrapped : [];
 				}
@@ -254,9 +254,18 @@ export async function readSnapshot(
 		opts
 	);
 	if (!pinQuery) throw new Error("the pinned-issues query failed — the snapshot would be silently partial");
-	for (const node of ((pinQuery.pinnedIssues as { nodes?: unknown[] })?.nodes ?? []) as Array<Record<string, unknown>>) {
-		const issue = node.issue as { number?: unknown } | undefined;
-		if (issue && typeof issue.number === "number") pinned.add(issue.number);
+	// Checked reads (round-5 item 3): a MISSING pinnedIssues is a failed read — it throws,
+	// never silently records every issue as unpinned.
+	const pinnedIssuesNode = recordOf(gqlOptional(pinQuery, "pinnedIssues"));
+	if (!pinnedIssuesNode) throw new Error("the pinned-issues query returned no pinnedIssues — the snapshot would be silently partial");
+	const nodes = gqlArray(pinnedIssuesNode, "nodes", "pinnedIssues");
+	for (const raw of nodes) {
+		const node = gqlObject(raw, "pinnedIssues.nodes[]");
+		const issue = gqlOptional(node, "issue");
+		if (typeof issue !== "object" || issue === null) continue; // a node without an issue
+		const record = issue as Record<string, unknown>; // the checked narrowing (typeof above)
+		const number = gqlOptional(record, "number");
+		if (typeof number === "number") pinned.add(number);
 	}
 	const issueState: Record<string, { locked: boolean; pinned: boolean; activeLockReason: string | null }> = {};
 	for (const item of issues) {
@@ -274,7 +283,11 @@ export async function readSnapshot(
 	}
 
 	// The org secret-access lists (an org-owned repo only; a user repo has none).
-	const orgSecretAccess = { actions: [] as string[], dependabot: [] as string[], variables: [] as string[] };
+	const orgSecretAccess: { actions: string[]; dependabot: string[]; variables: string[] } = {
+		actions: [],
+		dependabot: [],
+		variables: []
+	};
 	// The diff's light read skips the walk: the lists are keyed to the OLD repo id, which
 	// no longer exists once the delete confirmed.
 	if (!opts.light && ownerType === "Organization") {
@@ -320,8 +333,8 @@ export async function readSnapshot(
 				// The checked narrowing (typeof) — the list routes wrap their items in
 				// `secrets` or `variables`.
 				if (Array.isArray(data)) return data;
-				if (typeof data !== "object" || data === null) return [];
-				const record = data as Record<string, unknown>; // the checked narrowing (typeof above)
+				const record = recordOf(data);
+				if (!record) return [];
 				const wrapped = record.secrets ?? record.variables;
 				return Array.isArray(wrapped) ? wrapped : [];
 			});
@@ -350,8 +363,8 @@ export async function readSnapshot(
 							// The checked narrowing (typeof) — the repositories route wraps its
 							// items in `repositories`.
 							if (Array.isArray(data)) return data;
-							if (typeof data !== "object" || data === null) return [];
-							const record = data as Record<string, unknown>; // the checked narrowing (typeof above)
+							const record = recordOf(data);
+							if (!record) return [];
 							const wrapped = record.repositories;
 							return Array.isArray(wrapped) ? wrapped : [];
 						}

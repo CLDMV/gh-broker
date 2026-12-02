@@ -58,20 +58,53 @@ describe("the typed REST bridge is binding", () => {
 		expect(violations).toEqual([]);
 	});
 
-	it("no seam file casts RESPONSE data (round 4 A1): reads go through the Endpoints response types", () => {
+	/** The allowlist for the round-5 gate: every entry names its pattern and the reason it
+	 * is not a type lie. Anything else matching the cast shape fails. */
+	const ALLOWED = [
+		{
+			pattern: /\bas const\b/,
+			reason: "a literal widening — no type claim at all"
+		},
+		{
+			pattern: /\b(typeof|Array\.isArray)\b/,
+			reason: "the checked narrowing: the typeof/Array.isArray guard and the cast sit on the same line"
+		},
+		{
+			pattern: /the checked narrowing \(typeof/,
+			reason: "the documented checked narrowing: the typeof guard sits on the line above, named in the comment"
+		},
+		{
+			pattern: /\bas Endpoints\b/,
+			reason:
+				"the bridge's generic spread narrowing: TS cannot prove a spread of a generic params type still satisfies it (documented at each site)"
+		},
+		{
+			pattern: /\(\w+ as \{ status\?: number \}\)/,
+			reason: "the Octokit error-status narrowing: only `status` is read, and only to compare it"
+		},
+		{
+			pattern:
+				/\bas (string|number|boolean|string\[\]|unknown\[\]|number\[\]|ChainPhase|ChainRecord|SessionRecord|DestructionSet|ScrubRecord|HoldingMarker|ChainArchive|ScrubState|ReservationKind|ReservationCommon|ScrubReservation)/,
+			reason:
+				"the store parsers' validated narrowing (src/scrub/types.ts only): each value was type-checked by the parse's guard above, and a malformed entry rejects the whole file",
+			file: /types\.ts$/
+		}
+	] as Array<{ pattern: RegExp; reason: string; file?: RegExp }>;
+
+	it("no seam file carries a type cast beyond the allowlist (round 5 item 3)", () => {
 		const violations: string[] = [];
 		for (const file of walk(SEAM_DIRS[0]).concat(walk(SEAM_DIRS[1]))) {
 			const source = readFileSync(file, "utf8");
-			// A cast of a `.data` expression (the response-cast idiom), an object-literal or
-			// unknown cast of a `data` variable, or a GraphQL envelope cast — all banned. The
-			// checked narrowings (a typeof-guarded `x as Record<string, unknown>` and
-			// `as const`) stay legal: they are the documented parse, not a lie.
-			for (const [pattern, label] of [
-				[/\.data\s+as\b/, "a .data cast"],
-				[/\bdata as \{/, "a data-as-object cast"],
-				[/\bdata as unknown\b/, "a data-as-unknown cast"]
-			] as Array<[RegExp, string]>) {
-				if (pattern.test(source)) violations.push(`${file}: contains ${label}`);
+			for (const line of source.split("\n")) {
+				// The cast shape: `as <Type>`, `as {`, `as unknown`, `as never`, `as any` —
+				// prose ("as adopted", "as well") never matches, because a type name starts
+				// uppercase or is one of the named type keywords.
+				if (!/\bas\s+([A-Z]|\{|unknown|never|any|string|number)\b/.test(line)) continue;
+				const allowed = ALLOWED.some((entry) => {
+					if (entry.file && !entry.file.test(file)) return false;
+					return entry.pattern.test(line);
+				});
+				if (!allowed) violations.push(`${file}: ${line.trim().slice(0, 100)} — not in the cast allowlist`);
 			}
 		}
 		expect(violations).toEqual([]);

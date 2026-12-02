@@ -202,6 +202,12 @@ describe("the snapshot read", () => {
 		expect(pages).toBe(52); // 51 full pages plus the short one
 	});
 
+	it("a MISSING pinnedIssues is a failed read too (a throw, never an all-unpinned snapshot)", async () => {
+		const routes: Record<string, unknown> = { ...BASE };
+		routes["POST /graphql"] = { data: { repository: {} } }; // no pinnedIssues field at all
+		await expect(readSnapshot(octokit(routes), "example-org", "repo", 11)).rejects.toThrow(/no pinnedIssues/);
+	});
+
 	it("a failed pinned-issues query is a failed read, not an all-unpinned snapshot", async () => {
 		const routes: Record<string, unknown> = { ...BASE };
 		routes["POST /graphql"] = { data: { errors: [{ message: "bad pinned query" }] } };
