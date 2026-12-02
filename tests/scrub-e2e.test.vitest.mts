@@ -29,7 +29,7 @@ import { join } from "node:path";
 
 import { FakeGitHub } from "./helpers/fake-github.mts";
 import { daemonSetup, daemonEnv, spawnDaemon, awaitSockets, SocketClient } from "./helpers/daemon.mts";
-import { call, driveChain, SESSION, SCRUB_TOKEN, REPO, theBudgets, scrubCode, type Drive } from "./helpers/scrub-e2e.mts";
+import { awaitScrubReady, call, driveChain, SESSION, SCRUB_TOKEN, REPO, theBudgets, scrubCode, type Drive } from "./helpers/scrub-e2e.mts";
 
 const SCRUB_SEED = "KRSXG5CTMVRXEZLUKRSXG5CTMVRXEZLU";
 
@@ -61,6 +61,8 @@ describe("the two-agent e2e over real sockets (design #291 §9)", () => {
 			await a.connect(daemon.sockets.repo);
 			const b = new SocketClient();
 			await b.connect(daemon.sockets.other);
+			// The id check settles in the background: every scrub action refuses until it lands.
+			await awaitScrubReady(a);
 
 			// tools/list: A sees scrub, B does not.
 			const aTools = (await a.listTools()).map((t) => t.name);

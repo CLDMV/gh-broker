@@ -64,6 +64,23 @@ export function theBudgets(): Record<string, number> {
 /** One step's result (the scrub tool returns the JSON payload). */
 export type Step = { ok: true; result: unknown } | { ok: false; error: string };
 
+/** Wait for the scrub integration to come up: the daemon settles the protected/holding
+ * repo ids in the background after listen, and every scrub action refuses while it runs
+ * ("scrub is unavailable right now: resolving repo ids"). Poll a read-only action until
+ * the refusal clears. */
+export async function awaitScrubReady(client: SocketClient, deadlineMs = 30_000): Promise<void> {
+	const deadline = Date.now() + deadlineMs;
+	for (;;) {
+		try {
+			await client.call("scrub", { action: "pending" });
+			return;
+		} catch (err) {
+			if (Date.now() > deadline || !/unavailable/i.test((err as Error).message)) throw err;
+			await new Promise((r) => setTimeout(r, 250));
+		}
+	}
+}
+
 /** Drive one scrub action on `client`; a refusal resolves with { ok: false }. Each call
  * is traced, so a hang localizes to the step that never answered. */
 export async function call(client: SocketClient, action: string, args: Record<string, unknown>): Promise<Step> {

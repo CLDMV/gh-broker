@@ -33,6 +33,7 @@ import { join } from "node:path";
 import { FakeGitHub } from "./helpers/fake-github.mts";
 import { daemonSetup, daemonEnv, spawnDaemon, awaitSockets, SocketClient, type DaemonHandle } from "./helpers/daemon.mts";
 import {
+	awaitScrubReady,
 	call,
 	continueSession,
 	deleteRepo,
@@ -87,6 +88,8 @@ async function startCase(extraEnv: Record<string, string> = {}): Promise<Case> {
 	await new Promise((r) => setTimeout(r, 1_300));
 	const client = new SocketClient();
 	await client.connect(daemon.sockets.repo);
+	// The id check settles in the background: every scrub action refuses until it lands.
+	await awaitScrubReady(client);
 	return { dir, fake: caseFake, daemon, client };
 }
 
