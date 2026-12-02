@@ -308,6 +308,16 @@ describe("the consuming reserves", () => {
 		).resolves.toBeTruthy();
 	});
 
+	it("a delete reserve is refused while a transfer record is unresolved", async () => {
+		const h = harness(
+			chainFixture({ movedOut: { "pending:node-4": { originalNumber: 4, resolution: "in-holding", createdAt: "2026-11-01T10:00:00Z" } } })
+		);
+		await expect(
+			h.call({ action: "reserve", kind: "delete", owner: "example-org", repo: "repo", session: "sess-1", scrubToken: "tok-1" })
+		).rejects.toThrow(/transfer record\(s\) are still unresolved.*adopt them before the delete/);
+		expect(h.readState().reservation).toBeNull(); // nothing was reserved
+	});
+
 	it("a delete reserve is refused while issues remain", async () => {
 		const h = harness();
 		(h.github.allIssues as ReturnType<typeof vi.fn>).mockResolvedValue({ count: 2, lowest: 4 });
@@ -471,6 +481,21 @@ describe("repo_delete", () => {
 		await expect(h.call(args)).rejects.toThrow(/not in the moved-out phase anymore.*does not confirm/);
 		const chain = h.readState().scrubs!["scrub-1"]!.chains[0]!;
 		expect(chain.phase).toBe("open"); // the record did not confirm
+	});
+
+	it("repo_delete refuses an unresolved transfer record before the code is spent", async () => {
+		const h = harness();
+		const args = await h.reserveConsuming("delete");
+		// The record goes pending after the reserve (a late-issue transfer lost its response).
+		const state = h.readState();
+		state.scrubs!["scrub-1"]!.chains[0]!.movedOut = {
+			"pending:node-9": { originalNumber: 9, resolution: "in-holding", createdAt: "2026-11-01T10:00:00Z" }
+		};
+		writeScrubFile(h.statePath, state, OWNER);
+		h.store.read();
+		await expect(h.call(args)).rejects.toThrow(/transfer record\(s\) are still unresolved.*adopt them before the delete/);
+		expect(h.gate.authorizeOnce).not.toHaveBeenCalled(); // the code is unspent
+		expect(h.github.repoDelete).not.toHaveBeenCalled();
 	});
 
 	it("the TOCTOU re-check refuses a grown issue count, a grown maxNumber or a changed id", async () => {

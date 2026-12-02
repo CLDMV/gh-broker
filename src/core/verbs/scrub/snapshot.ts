@@ -56,8 +56,6 @@ export interface SnapshotRead {
 const PAGE = 100;
 /** How many pages an array endpoint walks before the read is incomplete (and throws). */
 const PAGES = 10;
-/** The issue list's cap: past it the per-issue state would be silently partial, so the read fails. */
-const ISSUE_PAGES = 50;
 
 const signalOf = (opts: { signal?: AbortSignal }): Record<string, unknown> => (opts.signal ? { signal: opts.signal } : {});
 
@@ -210,7 +208,16 @@ export async function readSnapshot(
 	}
 
 	// Per-issue lock and pin state, over every issue (state=all — they share the sequence).
-	const issues = await collect(octokit, "GET /repos/{owner}/{repo}/issues", { owner, repo, state: "all" }, opts, undefined, ISSUE_PAGES);
+	// The walk is UNBOUNDED: a cap here would throw after the code is spent, making a large
+	// repo unscrubbable — the reserve is where a size refusal belongs, not here.
+	const issues = await collect(
+		octokit,
+		"GET /repos/{owner}/{repo}/issues",
+		{ owner, repo, state: "all" },
+		opts,
+		undefined,
+		Number.POSITIVE_INFINITY
+	);
 	const pinned = new Set<number>();
 	// A failed pin query is a FAILED READ (an all-unpinned snapshot would silently lose the
 	// pins) — repositoryQuery's undefined propagates as a throw here.

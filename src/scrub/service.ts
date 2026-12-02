@@ -646,6 +646,16 @@ export class ScrubService implements ScrubVerbs {
 			throw new ScrubRefusal(`a ${kind} reserve runs in the moved-out phase (the chain is ${chain.phase}). Nothing was reserved.`, {
 				scrub: context
 			});
+		if (kind === "delete") {
+			// An unresolved transfer record means an issue may be in holding with no recorded
+			// node id — the delete would strand it. The adoption settles it first.
+			const unresolvedTransfers = Object.keys(chain.movedOut).filter((k) => k.startsWith("pending:"));
+			if (unresolvedTransfers.length > 0)
+				throw new ScrubRefusal(
+					`${unresolvedTransfers.length} transfer record(s) are still unresolved — run issue_transfer_out (or abort) to adopt them before the delete. Nothing was reserved.`,
+					{ scrub: context }
+				);
+		}
 		if (kind === "npm_ack" && chain.npmAck !== null)
 			throw new ScrubRefusal(`the npm ack at ${fullName} is already recorded — nothing to ack. Nothing was reserved.`, { scrub: context });
 		// npm_ack: the packages argument and the registry check (design #291 §6).
@@ -1339,14 +1349,21 @@ export class ScrubService implements ScrubVerbs {
 				continue;
 			}
 			if (node && node.repoDatabaseId === scope.chain.oldId) {
-				// The issue is still in the old repo: the transfer never landed, and the
-				// next transfer-out will find it. Dropping is provably safe here.
+				// The issue is still in the old repo — but only a match on the ORIGINAL
+				// NUMBER rules out stale GraphQL data. Anything else halts.
+				if (node.number !== record.originalNumber)
+					throw new ScrubRefusal(
+						`the transfer record for issue #${record.originalNumber} (node ${sourceNodeId}) points at a repo-${scope.chain.oldId} issue numbered ${node.number}, not the recorded original — the data is stale. The recovery is root's "sudo gh-broker scrub resolve ${scope.chain.oldName} ${sourceNodeId}"`,
+						{ scrub: { action, scrubId: scope.scrub.scrubId, chain: scope.chain.oldName, target: scope.chain.oldName } }
+					);
+				// A match: the transfer never landed, and the next transfer-out will find
+				// the issue again. Dropping is provably safe here.
 				settled.push({ from: key, drop: true, record });
 				continue;
 			}
 			if (node)
 				throw new ScrubRefusal(
-					`the transfer record for issue #${record.originalNumber} (node ${sourceNodeId}) now lives in repo id ${node.repoDatabaseId} — not the chain's old repo and not holding. The chain is halted until the record resolves`,
+					`the transfer record for issue #${record.originalNumber} (node ${sourceNodeId}) now lives in repo id ${node.repoDatabaseId} — not the chain's old repo and not holding. The chain is halted until the record resolves; the recovery is root's "sudo gh-broker scrub resolve ${scope.chain.oldName} ${sourceNodeId}"`,
 					{ scrub: { action, scrubId: scope.scrub.scrubId, chain: scope.chain.oldName, target: scope.chain.oldName } }
 				);
 			// The node lookup failed: the fallback event search. Its failures (an ambiguous
@@ -1356,7 +1373,7 @@ export class ScrubService implements ScrubVerbs {
 				found = await this.github!.findTransferredIssue(scope.chain.oldId, record.createdAt ?? "");
 			} catch (err) {
 				throw new ScrubRefusal(
-					`the transfer record for issue #${record.originalNumber} (node ${sourceNodeId}) could not be adopted: ${(err as Error).message}. The chain is halted until the record resolves`,
+					`the transfer record for issue #${record.originalNumber} (node ${sourceNodeId}) could not be adopted: ${(err as Error).message}. The chain is halted until the record resolves; the recovery is root's "sudo gh-broker scrub resolve ${scope.chain.oldName} ${sourceNodeId}"`,
 					{ scrub: { action, scrubId: scope.scrub.scrubId, chain: scope.chain.oldName, target: scope.chain.oldName } }
 				);
 			}
@@ -1365,7 +1382,7 @@ export class ScrubService implements ScrubVerbs {
 				continue;
 			}
 			throw new ScrubRefusal(
-				`the transfer record for issue #${record.originalNumber} (node ${sourceNodeId}) could not be adopted: the node lookup found nothing and no holding issue matches its creation time — the transfer's outcome is unknown. The chain is halted until the record resolves`,
+				`the transfer record for issue #${record.originalNumber} (node ${sourceNodeId}) could not be adopted: the node lookup found nothing and no holding issue matches its creation time — the transfer's outcome is unknown. The chain is halted until the record resolves; the recovery is root's "sudo gh-broker scrub resolve ${scope.chain.oldName} ${sourceNodeId}"`,
 				{ scrub: { action, scrubId: scope.scrub.scrubId, chain: scope.chain.oldName, target: scope.chain.oldName } }
 			);
 		}
@@ -2179,10 +2196,8 @@ export class ScrubService implements ScrubVerbs {
 			const unresolved = Object.keys(scope2.chain.movedOut).filter((k) => k.startsWith("pending:"));
 			if (unresolved.length > 0)
 				throw new ScrubRefusal(
-					`${unresolved.length} pending transfer record(s) are still unresolved — the adoption failed; nothing is returned`,
-					{
-						scrub: sectionContext
-					}
+					`${unresolved.length} pending transfer record(s) are still unresolved — the adoption failed; nothing is returned. The recovery is root's "sudo gh-broker scrub resolve ${scope2.chain.oldName} ${unresolved[0]!.slice("pending:".length)}"`,
+					{ scrub: sectionContext }
 				);
 			const pending = Object.entries(scope2.chain.movedOut)
 				.filter(([, v]) => v.resolution === "in-holding")
@@ -2257,12 +2272,14 @@ export class ScrubService implements ScrubVerbs {
 
 	/**
 	 * An in-flight delete blocks abort (and any other action that moves issues while the
-	 * DELETE may fire): the check runs on the LAPSED view of the state, so an expired
-	 * spent reservation has settled by the clock and blocks nothing.
+	 * DELETE may fire): the check runs on the LAPSED VIEW of the state — an expired spent
+	 * reservation has settled by the clock and blocks nothing. The view is computed
+	 * WITHOUT writing: the first check runs outside the mutex, where nothing may write the
+	 * store (the section's own write covers the lapse when one runs).
 	 */
 	private refuseDeleteInFlight(state: ScrubState, chain: ChainRecord, context: ScrubAudit): void {
-		const lapsed = this.lapse(state);
-		const inFlight = lapsed.reservation;
+		const reservation = state.reservation;
+		const inFlight = reservation && Date.parse(reservation.expiresAt) > this.effectiveNow(state) ? reservation : undefined;
 		if (
 			inFlight &&
 			inFlight.kind === "delete" &&
@@ -2379,6 +2396,14 @@ export class ScrubService implements ScrubVerbs {
 		if (chain!.phase !== "moved-out") await refuse(`repo_delete runs in the moved-out phase (the chain is ${chain!.phase})`);
 		if (chain!.delete.confirmed !== null) await refuse("the delete is already confirmed");
 		if (chain!.snapshot === null) await refuse("the chain has no snapshot — the delete refuses without it");
+		// An unresolved transfer record means an issue may be sitting in holding with no
+		// recorded node id — the delete would strand it there. The adoption (any
+		// issue_transfer_out or abort call) settles it first.
+		const unresolvedTransfers = Object.keys(chain!.movedOut).filter((k) => k.startsWith("pending:"));
+		if (unresolvedTransfers.length > 0)
+			await refuse(
+				`${unresolvedTransfers.length} transfer record(s) are still unresolved — run issue_transfer_out (or abort) to adopt them before the delete`
+			);
 		// (3) The live issue count: zero, PRs excluded.
 		const issues = await this.readForOpen(
 			r.id,

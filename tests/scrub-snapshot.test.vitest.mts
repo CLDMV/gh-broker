@@ -175,11 +175,19 @@ describe("the snapshot read", () => {
 		await expect(readSnapshot(broken, "example-org", "repo", 11)).rejects.toThrow("boom");
 	});
 
-	it("throws when the issue list exceeds the cap — a silently partial snapshot is a failed read", async () => {
+	it("walks the issue list past the old 5,000-issue cap — a large repo is in scope", async () => {
 		const routes: Record<string, unknown> = { ...BASE };
-		const full = Array.from({ length: 100 }, (_, i) => ({ number: i + 1 }));
-		routes["GET /repos/{owner}/{repo}/issues"] = () => full; // every page full
-		await expect(readSnapshot(octokit(routes), "example-org", "repo", 11)).rejects.toThrow(/more than 5000 items/);
+		let pages = 0;
+		routes["GET /repos/{owner}/{repo}/issues"] = (params: Record<string, unknown>) => {
+			pages++;
+			const page = Number(params.page ?? 1);
+			if (page <= 51) return Array.from({ length: 100 }, (_, i) => ({ number: page * 100 - i, locked: false })); // 51 full pages
+			return [{ number: 5101, locked: false }]; // the short page ends the walk: 5,101 issues
+		};
+		const snap = await readSnapshot(octokit(routes), "example-org", "repo", 11);
+		expect(Object.keys(snap.issueState)).toHaveLength(5101);
+		expect(snap.issueState["1"]).toEqual({ locked: false, pinned: false, activeLockReason: null });
+		expect(pages).toBe(52); // 51 full pages plus the short one
 	});
 
 	it("a failed pinned-issues query is a failed read, not an all-unpinned snapshot", async () => {
