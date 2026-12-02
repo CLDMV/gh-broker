@@ -7,7 +7,7 @@
  *	@Email: <Shinrai@users.noreply.github.com>
  *	-----
  *	@Last modified by: Nate Corcoran <CLDMV> (Shinrai@users.noreply.github.com)
- *	@Last modified time: 2026-12-01T22:00:05-08:00 (1796191205)
+ *	@Last modified time: 2026-12-01T22:21:38-08:00 (1796192498)
  *	-----
  *	@Copyright: Copyright (c) 2013-2026 Catalyzed Motivation Inc. All rights reserved.
  *
@@ -22,7 +22,7 @@
 
 import { describe, it, expect, vi, beforeEach, afterEach, afterAll } from "vitest";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { ScrubStore, ensureStoreDirs, readScrubFile } from "../src/scrub/store.ts";
 import { ScrubService } from "../src/scrub/service.ts";
 import { emptyScrubState, parseScrubState, type ScrubState } from "../src/scrub/types.ts";
@@ -147,19 +147,34 @@ describe("the store file", () => {
 		expect(mode(statePath)).toBe(0o600);
 	});
 
-	it("hands both folders to the given owner, so a root-run reset cannot brick the daemon", () => {
-		const { dir, statePath } = caseDir();
-		// A dir pre-created by "root" (simulated by another owner's mode only — the test user
-		// can chown its own files both ways), then ensured with an explicit owner.
-		const mine = owner();
-		const theirs = { uid: mine.uid, gid: mine.gid };
-		ensureStoreDirs(statePath, theirs);
-		for (const d of [dir, join(dir, "archive")]) {
+	it("creates and owns the store folder only when it must, plus the archive folder always", () => {
+		const { dir } = caseDir();
+		const theirs = owner();
+		// A folder the scrub store creates itself (a fresh host): 0700 and the service user's.
+		const fresh = join(dir, "fresh", "scrub-state.json");
+		ensureStoreDirs(fresh, theirs);
+		for (const d of [dirname(fresh), join(dirname(fresh), "archive")]) {
 			const st = statSync(d);
-			expect((st.mode & 0o777) === 0o700).toBe(true);
+			expect(st.mode & 0o777).toBe(0o700);
 			expect(st.uid).toBe(theirs.uid);
 			expect(st.gid).toBe(theirs.gid);
 		}
+		// A folder that already exists may hold other files (the OTP state, or, with a custom
+		// otp.statePath, the config and secrets): its mode and owner are never touched. Only
+		// the archive folder — always the store's own — is enforced.
+		const shared = join(dir, "shared");
+		mkdirSync(shared, { mode: 0o755 });
+		writeFileSync(join(shared, "config.json"), "{}");
+		const before = statSync(shared);
+		ensureStoreDirs(join(shared, "scrub-state.json"), theirs);
+		const after = statSync(shared);
+		expect(after.mode & 0o777).toBe(before.mode & 0o777);
+		expect(after.uid).toBe(before.uid);
+		expect(after.gid).toBe(before.gid);
+		const archive = statSync(join(shared, "archive"));
+		expect(archive.mode & 0o777).toBe(0o700);
+		expect(archive.uid).toBe(theirs.uid);
+		expect(archive.gid).toBe(theirs.gid);
 	});
 
 	it("reads a missing file as a fresh store whose cooldown already runs", () => {
@@ -220,14 +235,15 @@ describe("the store file", () => {
 		expect(parseScrubState(badId)).toBeUndefined();
 	});
 
-	it("keeps serving the attempted state after a failed write, and the error reaches the caller", () => {
+	it("a failed write leaves the in-memory state as it was before, and the error reaches the caller", () => {
 		const { dir, statePath } = caseDir();
 		const store = new ScrubStore(statePath, () => 1000);
+		const before = store.read().state as ScrubState; // a fresh store: its creation cooldown
 		const next = { ...emptyScrubState(1000), cooldownUntilMs: 9000 };
 		rmSync(dir, { recursive: true, force: true }); // the store's directory is gone: the write cannot land
 		expect(() => store.write(next)).toThrow(/could not be saved/);
-		// The attempted state is what read() serves, so in-process facts keep counting.
-		expect(store.read()).toMatchObject({ ok: true, state: { cooldownUntilMs: 9000 } });
+		// Nothing unsaved is visible: read() serves the pre-write state, never the attempt.
+		expect(store.read()).toEqual({ ok: true, state: before });
 	});
 
 	it("a write refuses to clobber a file that changed since the store last read it", () => {
@@ -295,14 +311,19 @@ describe("the clock floor", () => {
 describe("root reset and import", () => {
 	function cliDeps(dir: string, now: number, hooks: { rename?: (from: string, to: string) => void } = {}) {
 		const logs: string[] = [];
+		const writes: Array<[string, string]> = [];
 		return {
 			logs,
+			writes,
 			d: {
 				log: (line: string) => logs.push(line),
 				error: (line: string) => logs.push(`err: ${line}`),
 				now: () => now,
 				readStore: (path: string) => readScrubFile(path),
-				writeStore: (path: string, state: ScrubState) => write(path, state),
+				writeStore: (path: string, state: ScrubState, expected: string) => {
+					writes.push([path, expected]);
+					write(path, state);
+				},
 				rename: (from: string, to: string) => (hooks.rename ? hooks.rename(from, to) : renameSync(from, to))
 			}
 		};
@@ -311,7 +332,7 @@ describe("root reset and import", () => {
 	it("reset moves the previous store aside and starts a fresh cooldown", () => {
 		const { dir, statePath, config } = caseDir();
 		write(statePath, { ...emptyScrubState(1000), cooldownUntilMs: 0, scrubs: {} });
-		const { d, logs } = cliDeps(dir, 50_000);
+		const { d, logs, writes } = cliDeps(dir, 50_000);
 		expect(scrubCommand("reset", [], config, d)).toBe(0);
 		const state = readScrubFile(statePath).state;
 		expect(state.clockFloorMs).toBe(50_000);
@@ -320,6 +341,16 @@ describe("root reset and import", () => {
 		const aside = logs.find((l) => l.includes("moved the previous scrub state to"));
 		expect(aside).toMatch(/\.bak$/);
 		expect(existsSync(aside!.match(/to (\S+)/)![1]!)).toBe(true);
+		// The write's compare-and-swap is aimed at "missing": the old store moved aside.
+		expect(writes).toEqual([[statePath, "missing"]]);
+	});
+
+	it("reset never lowers the clock floor, even over a store that saw a later wall time", () => {
+		const { dir, statePath, config } = caseDir();
+		write(statePath, { ...emptyScrubState(500_000), cooldownUntilMs: 0 }); // the old store saw 500 s
+		const { d } = cliDeps(dir, 50_000); // the clock has since jumped back to 50 s
+		expect(scrubCommand("reset", [], config, d)).toBe(0);
+		expect(readScrubFile(statePath).state.clockFloorMs).toBe(500_000);
 	});
 
 	it("reset on a corrupt file moves it aside and says so", () => {
@@ -349,6 +380,21 @@ describe("root reset and import", () => {
 		const state = readScrubFile(statePath).state;
 		expect(state.clockFloorMs).toBe(90_000); // the imported floor is bumped to now
 		expect(state.cooldownUntilMs).toBe(90_000 + 120_000); // a fresh cooldown, not the saved one
+	});
+
+	it("import takes the highest of the old store's floor, the imported floor and now", () => {
+		const { dir, statePath, config } = caseDir();
+		const saved = join(dir, "saved.json");
+		write(saved, { ...emptyScrubState(700_000), cooldownUntilMs: 42 }); // the imported store saw 700 s
+		write(statePath, { ...emptyScrubState(200_000), cooldownUntilMs: 0 }); // the live store saw 200 s
+		const { d } = cliDeps(dir, 90_000);
+		expect(scrubCommand("import", [saved], config, d)).toBe(0);
+		expect(readScrubFile(statePath).state.clockFloorMs).toBe(700_000);
+		// And with no readable live store, the imported floor and now are all there is.
+		rmSync(statePath);
+		const { d: d2 } = cliDeps(dir, 90_000);
+		expect(scrubCommand("import", [saved], config, d2)).toBe(0);
+		expect(readScrubFile(statePath).state.clockFloorMs).toBe(700_000);
 	});
 
 	it("import refuses a missing or corrupt file", () => {

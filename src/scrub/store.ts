@@ -7,7 +7,7 @@
  *	@Email: <Shinrai@users.noreply.github.com>
  *	-----
  *	@Last modified by: Nate Corcoran <CLDMV> (Shinrai@users.noreply.github.com)
- *	@Last modified time: 2026-12-01T22:00:01-08:00 (1796191201)
+ *	@Last modified time: 2026-12-01T22:21:33-08:00 (1796192493)
  *	-----
  *	@Copyright: Copyright (c) 2013-2026 Catalyzed Motivation Inc. All rights reserved.
  *
@@ -31,6 +31,7 @@ import {
 	chmodSync,
 	chownSync,
 	closeSync,
+	existsSync,
 	fstatSync,
 	fsyncSync,
 	mkdirSync,
@@ -106,19 +107,24 @@ function syncDir(dir: string): void {
 }
 
 /**
- * The store's directory at mode 0700, and the archive folder beside the state file. `owner`
- * hands both to the service user — the CLI runs as root, and without the chown a first
- * reset would leave them root-owned, so the daemon's own ensure would throw EPERM at every
- * start. The daemon (the service user) omits it.
+ * Ensure the scrub store's folders: the archive folder (always the store's own) at mode
+ * 0700, and the store file's folder — but only when this call CREATES it, and only then
+ * mode/owned by us. A folder that already exists may hold other files (the OTP state, or,
+ * with a custom otp.statePath, the config and secrets), and the scrub store must never
+ * change another folder's mode or owner. `owner` hands the folders it touches to the
+ * service user — the CLI runs as root, and without the chown a first reset would leave
+ * them root-owned, so the daemon's own ensure would throw EPERM at every start. The
+ * daemon (the service user) omits it.
  */
 export function ensureStoreDirs(path: string, owner?: { uid: number; gid: number }): void {
 	const dir = dirname(path);
+	const dedicated = !existsSync(dir);
 	mkdirSync(dir, { recursive: true });
-	chmodSync(dir, 0o700);
+	if (dedicated) chmodSync(dir, 0o700);
 	mkdirSync(join(dir, ARCHIVE_DIR), { recursive: true });
 	chmodSync(join(dir, ARCHIVE_DIR), 0o700);
 	if (owner) {
-		chownSync(dir, owner.uid, owner.gid);
+		if (dedicated) chownSync(dir, owner.uid, owner.gid);
 		chownSync(join(dir, ARCHIVE_DIR), owner.uid, owner.gid);
 	}
 }
@@ -210,6 +216,10 @@ export class ScrubStore {
 				`scrub state at ${this.path} changed since it was last read (a reset or import landed); nothing was written, re-read and retry`
 			);
 		}
+		// The state as it stood before this write: a failed write restores it, so no unsaved
+		// state is ever visible through read() (the file is unchanged — the rename either
+		// landed, or nothing else moved).
+		const previous = this.cached;
 		// The floor never goes back: the highest wall time this process has seen (from its own
 		// writes and every file it read) is what the file carries forward (design #291 §3a).
 		const floor = Math.max(state.clockFloorMs, this.highWater, this.now());
@@ -236,7 +246,8 @@ export class ScrubStore {
 			} catch {
 				/* the temp file was never created */
 			}
-			this.sig = signature(this.path); // keep serving the in-memory state while the file is unchanged
+			this.cached = previous; // nothing unsaved is visible: the pre-write state is what read() serves
+			this.sig = signature(this.path); // the file is unchanged, so this stays the CAS baseline
 			throw new Error(`scrub state could not be saved to ${this.path}: ${(err as Error).message}`, { cause: err });
 		}
 		this.sig = written;
