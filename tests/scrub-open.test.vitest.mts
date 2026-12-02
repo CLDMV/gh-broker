@@ -98,6 +98,9 @@ function harness() {
 		}
 	);
 	const caller = { user: "repo", connection: "c1a2b3c4d5e6f7a8" };
+	/** Handle a call and unwrap the outcome's result (the audit context rides beside it). */
+	const call = (args: Record<string, unknown>, who: { user: string; connection?: string } = caller): Promise<unknown> =>
+		service.handle(args, who).then((o) => o.result);
 	const reserveArgs = (over: Record<string, unknown> = {}): Record<string, unknown> => ({
 		action: "reserve",
 		kind: "open",
@@ -128,7 +131,23 @@ function harness() {
 		store.read();
 	};
 	const readState = (): ScrubState => readScrubFile(statePath).state;
-	return { dir, statePath, clock, store, sleep, gate, github, service, caller, reserveArgs, openArgs, reserveThenOpen, seed, readState };
+	return {
+		dir,
+		statePath,
+		clock,
+		store,
+		sleep,
+		gate,
+		github,
+		service,
+		caller,
+		call,
+		reserveArgs,
+		openArgs,
+		reserveThenOpen,
+		seed,
+		readState
+	};
 }
 
 const iso = (ms: number): string => new Date(ms).toISOString();
@@ -170,6 +189,7 @@ const deleteReservation = {
 	kind: "delete",
 	owner: "example-org",
 	repo: "repo",
+	repoId: 11,
 	agent: "repo",
 	connectionId: "c1a2b3c4d5e6f7a8",
 	session: "sess-1",
@@ -196,7 +216,8 @@ describe("session_open consumes a code and opens the chain", () => {
 	it("registers the scrub, creates the chain in phase open, and acquires the lock", async () => {
 		const h = harness();
 		const args = await h.reserveThenOpen();
-		const out = (await h.service.handle(args, h.caller)) as {
+		const outcome = await h.service.handle(args, h.caller);
+		const out = outcome.result as {
 			scrubId: string;
 			chain: { repo: string; repoId: number; phase: string };
 			session: { openedAt: string; expiresAt: string; budgets: Record<string, number>; globalShare: number };
@@ -237,15 +258,15 @@ describe("session_open consumes a code and opens the chain", () => {
 		});
 		expect(JSON.stringify(content)).not.toContain("tok-1");
 		expect(sha).toBeUndefined(); // a create, not a replace
-		// The audit context for the Router's row.
-		expect(h.service.auditContext()).toMatchObject({ action: "session_open", scrubId: "scrub-1", chain: "example-org/repo" });
+		// The audit context rides on the outcome, per call.
+		expect(outcome.audit).toMatchObject({ action: "session_open", scrubId: "scrub-1", chain: "example-org/repo" });
 	});
 
 	it("the same connection with the same token consumes; a different connection voids", async () => {
 		const h = harness();
 		const args = await h.reserveThenOpen();
 		// Another connection presenting the RIGHT token: refused, and the reservation voids.
-		await expect(h.service.handle(args, { user: "repo", connection: "ffffffffffffffff" })).rejects.toThrow(
+		await expect(h.call(args, { user: "repo", connection: "ffffffffffffffff" })).rejects.toThrow(
 			/bound to the connection that reserved it/
 		);
 		expect(h.readState().reservation).toBeNull();
@@ -254,24 +275,24 @@ describe("session_open consumes a code and opens the chain", () => {
 		// Past the void's cooldown, a fresh reserve then consumes on the reserving connection.
 		h.clock.t = T0 + 30_000 + 120_000 + 1;
 		const args2 = await h.reserveThenOpen();
-		await expect(h.service.handle(args2, h.caller)).resolves.toBeTruthy();
+		await expect(h.call(args2, h.caller)).resolves.toBeTruthy();
 	});
 
 	it("a wrong token is refused without voiding, and no code is spent", async () => {
 		const h = harness();
 		const args = await h.reserveThenOpen();
-		await expect(h.service.handle({ ...args, scrubToken: "wrong" }, h.caller)).rejects.toThrow(/scrub token does not match/);
+		await expect(h.call({ ...args, scrubToken: "wrong" }, h.caller)).rejects.toThrow(/scrub token does not match/);
 		const reservation = h.readState().reservation!;
 		expect(reservation.id).toBe(args.reservationId);
 		expect(h.gate.authorizeOnce).not.toHaveBeenCalled();
 		// The right token then consumes.
-		await expect(h.service.handle(args, h.caller)).resolves.toBeTruthy();
+		await expect(h.call(args, h.caller)).resolves.toBeTruthy();
 	});
 
 	it("a connection-less caller with the right token is refused, and voids (H2)", async () => {
 		const h = harness();
 		const args = await h.reserveThenOpen();
-		await expect(h.service.handle(args, { user: "repo" })).rejects.toThrow(/bound to the connection that reserved it/);
+		await expect(h.call(args, { user: "repo" })).rejects.toThrow(/bound to the connection that reserved it/);
 		// The right token was presented, so the refusal voids the reservation.
 		expect(h.readState().reservation).toBeNull();
 	});
@@ -322,14 +343,14 @@ describe("session_open consumes a code and opens the chain", () => {
 	it("a wrong reservation id is refused without voiding", async () => {
 		const h = harness();
 		const args = await h.reserveThenOpen();
-		await expect(h.service.handle({ ...args, reservationId: "nope" }, h.caller)).rejects.toThrow(/no pending reservation with id nope/);
+		await expect(h.call({ ...args, reservationId: "nope" }, h.caller)).rejects.toThrow(/no pending reservation with id nope/);
 		expect(h.readState().reservation).not.toBeNull();
 	});
 
 	it("a delete-kind reservation never opens (R2: an open code can't delete)", async () => {
 		const h = harness();
 		h.seed({ ...emptyScrubState(T0), reservation: deleteReservation as ScrubState["reservation"], scrubs: {} });
-		await expect(h.service.handle(h.openArgs({ reservationId: "r-del" }), h.caller)).rejects.toThrow(
+		await expect(h.call(h.openArgs({ reservationId: "r-del" }), h.caller)).rejects.toThrow(
 			/reservation r-del is a delete reservation, not an open one/
 		);
 		expect(h.readState().reservation).toBeNull(); // voided: the right token was presented
@@ -340,7 +361,7 @@ describe("session_open consumes a code and opens the chain", () => {
 		const args = await h.reserveThenOpen();
 		const expiry = Date.parse(h.readState().reservation!.expiresAt);
 		h.clock.t = expiry + 1;
-		await expect(h.service.handle(args, h.caller)).rejects.toThrow(/no reservation is pending/);
+		await expect(h.call(args, h.caller)).rejects.toThrow(/no reservation is pending/);
 		expect(h.readState().reservation).toBeNull();
 		expect(h.readState().cooldownUntilMs).toBe(expiry + 120_000);
 	});
@@ -349,14 +370,49 @@ describe("session_open consumes a code and opens the chain", () => {
 		const h = harness();
 		const args = await h.reserveThenOpen();
 		(h.github.destructionSet as ReturnType<typeof vi.fn>).mockResolvedValueOnce(READ_SET({ forks: 3 }));
-		await expect(h.service.handle(args, h.caller)).rejects.toThrow(/destruction set grew since the reserve/);
+		await expect(h.call(args, h.caller)).rejects.toThrow(/destruction set grew since the reserve/);
 		expect(h.readState().reservation).toBeNull();
+	});
+
+	it("the open refuses when the live repo's id is not the reserved one (a name that changed hands)", async () => {
+		const h = harness();
+		const args = await h.reserveThenOpen();
+		// Same name, different repo: the reservation's id is the anchor.
+		(h.github.identity as ReturnType<typeof vi.fn>).mockResolvedValue({ id: 99, fullName: "example-org/repo" });
+		await expect(h.call(args, h.caller)).rejects.toThrow(/is id 99, not the reserved id 11/);
+		expect(h.readState().reservation).toBeNull();
+	});
+
+	it("the open-side backstop refuses a chain that appeared after the reserve", async () => {
+		const h = harness();
+		const args = await h.reserveThenOpen();
+		// Between the reserve and the open, another scrub registered a chain on the repo.
+		const state = h.readState();
+		h.seed({
+			...state,
+			scrubs: { ...state.scrubs, s0: { scrubId: "s0", tokenHash: "h", holdingLock: null, chains: [chainFixture()] } }
+		});
+		await expect(h.call(args, h.caller)).rejects.toThrow(
+			/already has an unfinished scrub chain \(scrub s0, phase open\).*one unfinished chain per repo/
+		);
+		expect(h.readState().reservation).toBeNull(); // voided: the right token was presented
+	});
+
+	it("the marker is written only after the store's consume landed", async () => {
+		const h = harness();
+		let consumedAtMarkerTime: boolean | undefined;
+		(h.github.writeHoldingMarker as ReturnType<typeof vi.fn>).mockImplementation(async () => {
+			consumedAtMarkerTime = h.readState().reservation === null;
+		});
+		const args = await h.reserveThenOpen();
+		await h.call(args, h.caller);
+		expect(consumedAtMarkerTime).toBe(true);
 	});
 
 	it("maxNumber is the broker's own read; a failed read voids after the code is spent", async () => {
 		const h = harness();
 		const args = await h.reserveThenOpen();
-		await expect(h.service.handle(args, h.caller)).resolves.toBeTruthy();
+		await expect(h.call(args, h.caller)).resolves.toBeTruthy();
 		expect(h.readState().scrubs!["scrub-1"]!.chains[0]!.maxNumber).toBe(7);
 		// A failed maxNumber read: the code was already spent (it ran first), and the
 		// reservation voids. Past the first consume's cooldown first.
@@ -371,7 +427,7 @@ describe("session_open consumes a code and opens the chain", () => {
 		);
 		const args2 = await h.reserveThenOpen({ repo: "repo2" });
 		(h.github.maxIssueNumber as ReturnType<typeof vi.fn>).mockRejectedValueOnce(new Error("502"));
-		await expect(h.service.handle(args2, h.caller)).rejects.toThrow(/highest issue number could not be read/);
+		await expect(h.call(args2, h.caller)).rejects.toThrow(/highest issue number could not be read/);
 		expect(h.gate.authorizeOnce).toHaveBeenCalled();
 		expect(h.readState().reservation).toBeNull();
 	});
@@ -385,7 +441,7 @@ describe("the holding lock", () => {
 			scrubs: { other: { scrubId: "other", tokenHash: "h", holdingLock: { scrubId: "other", acquiredAt: iso(T0) }, chains: [] } }
 		});
 		const args = await h.reserveThenOpen();
-		await expect(h.service.handle(args, h.caller)).rejects.toThrow(/another scrub \(other\) holds the holding lock/);
+		await expect(h.call(args, h.caller)).rejects.toThrow(/another scrub \(other\) holds the holding lock/);
 		expect(h.readState().reservation).toBeNull();
 		// The marker says the same thing when the store is quiet.
 		const h2 = harness();
@@ -394,14 +450,14 @@ describe("the holding lock", () => {
 			content: { scrubId: "other", acquiredAt: iso(T0) }
 		});
 		const args2 = await h2.reserveThenOpen();
-		await expect(h2.service.handle(args2, h2.caller)).rejects.toThrow(/another scrub \(other\) holds the holding lock.*lock-clear other/);
+		await expect(h2.call(args2, h2.caller)).rejects.toThrow(/another scrub \(other\) holds the holding lock.*lock-clear other/);
 	});
 
 	it("refuses a holding repo that still has issues", async () => {
 		const h = harness();
 		(h.github.holdingIssues as ReturnType<typeof vi.fn>).mockResolvedValueOnce(3);
 		const args = await h.reserveThenOpen();
-		await expect(h.service.handle(args, h.caller)).rejects.toThrow(/holding repo has 3 open issue/);
+		await expect(h.call(args, h.caller)).rejects.toThrow(/has at least 3 open issue/);
 		expect(h.readState().reservation).toBeNull();
 	});
 
@@ -409,7 +465,7 @@ describe("the holding lock", () => {
 		const h = harness();
 		(h.github.writeHoldingMarker as ReturnType<typeof vi.fn>).mockRejectedValueOnce(new Error("422"));
 		const args = await h.reserveThenOpen();
-		await expect(h.service.handle(args, h.caller)).resolves.toBeTruthy();
+		await expect(h.call(args, h.caller)).resolves.toBeTruthy();
 		expect(h.github.writeHoldingMarker).toHaveBeenCalledTimes(2);
 		expect(h.readState().scrubs!["scrub-1"]!.holdingLock).not.toBeNull();
 	});
@@ -419,10 +475,10 @@ describe("continuations", () => {
 	it("a continuation appends a session to its chain without re-acquiring the lock", async () => {
 		const h = harness();
 		const first = await h.reserveThenOpen();
-		await h.service.handle(first, h.caller);
+		await h.call(first, h.caller);
 		h.clock.t = T0 + 30_000 + 120_000 + 60_000; // past the first consume's cooldown
 		const args = await h.reserveThenOpen({ continuation: true });
-		const out = (await h.service.handle(args, h.caller)) as { holdingLock: string; session: { openedAt: string } };
+		const out = (await h.call(args, h.caller)) as { holdingLock: string; session: { openedAt: string } };
 		expect(out.holdingLock).toBe("held");
 		const state = h.readState();
 		const chain = state.scrubs!["scrub-1"]!.chains[0]!;
@@ -434,7 +490,7 @@ describe("continuations", () => {
 
 	it("a continuation with no chain of its scrub is refused at reserve, and reserves nothing", async () => {
 		const h = harness();
-		await expect(h.service.handle(h.reserveArgs({ continuation: true }), h.caller)).rejects.toThrow(/no unfinished chain of scrub scrub-1/);
+		await expect(h.call(h.reserveArgs({ continuation: true }), h.caller)).rejects.toThrow(/no unfinished chain of scrub scrub-1/);
 		expect(h.readState().reservation).toBeNull();
 	});
 });
@@ -455,8 +511,8 @@ describe("session_status", () => {
 			}
 		});
 		const args = await h.reserveThenOpen();
-		await h.service.handle(args, h.caller);
-		const out = (await h.service.handle({ action: "session_status" }, h.caller)) as { chains: Array<Record<string, unknown>> };
+		await h.call(args, h.caller);
+		const out = (await h.call({ action: "session_status" }, h.caller)) as { chains: Array<Record<string, unknown>> };
 		expect(out.chains).toHaveLength(1);
 		const chain = out.chains[0]!;
 		expect(chain).toMatchObject({
@@ -502,7 +558,7 @@ describe("session_status", () => {
 				}
 			}
 		});
-		const out = (await h.service.handle({ action: "session_status" }, h.caller)) as { chains: Array<Record<string, unknown>> };
+		const out = (await h.call({ action: "session_status" }, h.caller)) as { chains: Array<Record<string, unknown>> };
 		const chain = out.chains[0]!;
 		// The pending delete reservation keeps the session alive to its own expiry.
 		expect(chain.expiry).toBe(iso(T0 + 900_000));

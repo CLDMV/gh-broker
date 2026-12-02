@@ -26,7 +26,7 @@
 import { describe, it, expect, vi, beforeEach, afterEach, afterAll } from "vitest";
 import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { join } from "node:path";
-import { ScrubService } from "../src/scrub/service.ts";
+import { ScrubRefusal, ScrubService } from "../src/scrub/service.ts";
 import { ScrubStore, readScrubFile } from "../src/scrub/store.ts";
 import {
 	countLiveSessions,
@@ -110,6 +110,9 @@ function harness() {
 		}
 	);
 	const caller = { user: "repo", connection: "c1a2b3c4d5e6f7a8" };
+	/** Handle a call and unwrap the outcome's result (the audit context rides beside it). */
+	const call = (args: Record<string, unknown>, who: { user: string; connection?: string } = caller): Promise<unknown> =>
+		service.handle(args, who).then((o) => o.result);
 	const reserveArgs = (over: Record<string, unknown> = {}): Record<string, unknown> => ({
 		action: "reserve",
 		kind: "open",
@@ -127,7 +130,7 @@ function harness() {
 		store.read();
 	};
 	const readState = (): ScrubState => readScrubFile(statePath).state;
-	return { dir, statePath, clock, store, sleep, gate, github, service, caller, reserveArgs, seed, readState };
+	return { dir, statePath, clock, store, sleep, gate, github, service, caller, call, reserveArgs, seed, readState };
 }
 
 /** The audit lines (console.log JSON) written so far. */
@@ -343,7 +346,8 @@ const iso = (ms: number): string => new Date(ms).toISOString();
 describe("reserve", () => {
 	it("claims the slot, waits out the step boundary, and returns the three first lines", async () => {
 		const h = harness();
-		const out = (await h.service.handle(h.reserveArgs(), h.caller)) as { summary: string[]; detail: Record<string, unknown> };
+		const outcome = await h.service.handle(h.reserveArgs(), h.caller);
+		const out = outcome.result as { summary: string[]; detail: Record<string, unknown> };
 		// The wait: until the next step boundary after the call, with the mutex released.
 		expect(h.sleep).toHaveBeenCalledWith(30_000);
 		const [line1, line2, line3] = out.summary;
@@ -365,8 +369,8 @@ describe("reserve", () => {
 		expect(reservation.expiresAt).toBe(iso(T0 + 30_000 + 900_000));
 		expect(reservation.tokenHash).toBe(hashToken("tok-1"));
 		expect(reservation.connectionId).toBe(h.caller.connection);
-		// The audit context for the Router's row.
-		expect(h.service.auditContext()).toMatchObject({ action: "reserve", scrubId: "scrub-1", session: "sess-1" });
+		// The audit context rides on the outcome, per call.
+		expect(outcome.audit).toMatchObject({ action: "reserve", scrubId: "scrub-1", session: "sess-1" });
 	});
 
 	it("the share shrinks when a session is already live, and rides on the reservation", async () => {
@@ -389,24 +393,24 @@ describe("reserve", () => {
 				}
 			}
 		});
-		const out = (await h.service.handle(h.reserveArgs(), h.caller)) as { detail: Record<string, unknown> };
+		const out = (await h.call(h.reserveArgs(), h.caller)) as { detail: Record<string, unknown> };
 		expect(out.detail.globalShare).toBe(250); // 500 / (1 live + this one)
 		expect(h.readState().reservation!.globalShare).toBe(250);
 	});
 
 	it("refuses the delete and npm_ack kinds as not implemented yet", async () => {
 		const h = harness();
-		await expect(h.service.handle(h.reserveArgs({ kind: "delete" }), h.caller)).rejects.toThrow(/kind "delete" is not implemented yet/);
-		await expect(h.service.handle(h.reserveArgs({ kind: "npm_ack" }), h.caller)).rejects.toThrow(/kind "npm_ack" is not implemented yet/);
+		await expect(h.call(h.reserveArgs({ kind: "delete" }), h.caller)).rejects.toThrow(/kind "delete" is not implemented yet/);
+		await expect(h.call(h.reserveArgs({ kind: "npm_ack" }), h.caller)).rejects.toThrow(/kind "npm_ack" is not implemented yet/);
 		expect(h.readState().reservation).toBeNull();
 	});
 
 	it("refuses the holding repo and the protected repos, by id (M3)", async () => {
 		const h = harness();
-		await expect(h.service.handle(h.reserveArgs({ repo: "holding" }), h.caller)).rejects.toThrow(
+		await expect(h.call(h.reserveArgs({ repo: "holding" }), h.caller)).rejects.toThrow(
 			/example-org\/holding \(id 2\) is the holding repo or a protected repo/
 		);
-		await expect(h.service.handle(h.reserveArgs({ repo: "infra" }), h.caller)).rejects.toThrow(
+		await expect(h.call(h.reserveArgs({ repo: "infra" }), h.caller)).rejects.toThrow(
 			/example-org\/infra \(id 1\) is the holding repo or a protected repo/
 		);
 	});
@@ -414,22 +418,34 @@ describe("reserve", () => {
 	it("refuses a rename redirect and a missing repo", async () => {
 		const h = harness();
 		(h.github.identity as ReturnType<typeof vi.fn>).mockResolvedValueOnce({ id: 11, fullName: "example-org/renamed" });
-		await expect(h.service.handle(h.reserveArgs(), h.caller)).rejects.toThrow(/redirects to example-org\/renamed/);
-		await expect(h.service.handle(h.reserveArgs({ repo: "missing" }), h.caller)).rejects.toThrow(/no repo at example-org\/missing/);
+		await expect(h.call(h.reserveArgs(), h.caller)).rejects.toThrow(/redirects to example-org\/renamed/);
+		await expect(h.call(h.reserveArgs({ repo: "missing" }), h.caller)).rejects.toThrow(/no repo at example-org\/missing/);
 	});
 
 	it("refuses a second chain on the same repo, by name or id", async () => {
 		const h = harness();
 		h.seed({ ...emptyScrubState(T0), scrubs: { s0: { scrubId: "s0", tokenHash: "h", holdingLock: null, chains: [chainFixture()] } } });
-		await expect(h.service.handle(h.reserveArgs(), h.caller)).rejects.toThrow(
-			/already has an unfinished scrub chain \(scrub s0, phase open\)/
-		);
+		await expect(h.call(h.reserveArgs(), h.caller)).rejects.toThrow(/already has an unfinished scrub chain \(scrub s0, phase open\)/);
 		// The id alone is enough: a chain holding old id 11 under another name.
 		h.seed({
 			...emptyScrubState(T0),
 			scrubs: { s0: { scrubId: "s0", tokenHash: "h", holdingLock: null, chains: [chainFixture({ oldName: "example-org/renamed" })] } }
 		});
-		await expect(h.service.handle(h.reserveArgs(), h.caller)).rejects.toThrow(/already has an unfinished scrub chain/);
+		await expect(h.call(h.reserveArgs(), h.caller)).rejects.toThrow(/already has an unfinished scrub chain/);
+	});
+
+	it("a continuation reserve refuses a chain that belongs to another agent", async () => {
+		const h = harness();
+		h.seed({
+			...emptyScrubState(T0),
+			scrubs: {
+				"scrub-1": { scrubId: "scrub-1", tokenHash: hashToken("tok-1"), holdingLock: null, chains: [chainFixture({ agent: "other" })] }
+			}
+		});
+		await expect(h.call(h.reserveArgs({ continuation: true }), h.caller)).rejects.toThrow(
+			/the chain at example-org\/repo belongs to agent other, not repo/
+		);
+		expect(h.readState().reservation).toBeNull();
 	});
 
 	it("refuses a scrub id held under another token", async () => {
@@ -438,41 +454,46 @@ describe("reserve", () => {
 			...emptyScrubState(T0),
 			scrubs: { "scrub-1": { scrubId: "scrub-1", tokenHash: hashToken("other-token"), holdingLock: null, chains: [] } }
 		});
-		await expect(h.service.handle(h.reserveArgs(), h.caller)).rejects.toThrow(/scrub-1 already exists with a different scrub token/);
+		await expect(h.call(h.reserveArgs(), h.caller)).rejects.toThrow(/scrub-1 already exists with a different scrub token/);
 	});
 
-	it("refuses budgets over maxOps and malformed budgets", async () => {
+	it("refuses budgets over maxOps, malformed budgets, and names outside the \u00a74 vocabulary", async () => {
 		const h = harness();
-		await expect(h.service.handle(h.reserveArgs({ budgets: { a: 10_001 } }), h.caller)).rejects.toThrow(/sum to 10001, over scrub\.maxOps/);
-		await expect(h.service.handle(h.reserveArgs({ budgets: { a: -1 } }), h.caller)).rejects.toThrow(
-			/budget "a" must be a non-negative integer/
+		await expect(h.call(h.reserveArgs({ budgets: { madeUp: 5 } }), h.caller)).rejects.toThrow(
+			/budget "madeUp" is not one of this broker's scrub budgets/
 		);
-		await expect(h.service.handle(h.reserveArgs({ budgets: undefined }), h.caller)).rejects.toThrow(/needs "budgets"/);
+		await expect(h.call(h.reserveArgs({ budgets: { transfersOut: 10_001 } }), h.caller)).rejects.toThrow(
+			/sum to 10001, over scrub\.maxOps/
+		);
+		await expect(h.call(h.reserveArgs({ budgets: { transfersOut: -1 } }), h.caller)).rejects.toThrow(
+			/budget "transfersOut" must be a non-negative integer/
+		);
+		await expect(h.call(h.reserveArgs({ budgets: undefined }), h.caller)).rejects.toThrow(/needs "budgets"/);
 	});
 
 	it("refuses a failed destruction read, and reads nothing the agent could set", async () => {
 		const h = harness();
 		(h.github.destructionSet as ReturnType<typeof vi.fn>).mockRejectedValueOnce(new Error("502"));
-		await expect(h.service.handle(h.reserveArgs(), h.caller)).rejects.toThrow(/destruction set could not be read/);
+		await expect(h.call(h.reserveArgs(), h.caller)).rejects.toThrow(/destruction set could not be read/);
 		expect(h.readState().reservation).toBeNull();
 	});
 
 	it("refuses a second reserve while one is pending, naming the holder, coalescing the repeat", async () => {
 		const h = harness();
-		await h.service.handle(h.reserveArgs(), h.caller);
-		await expect(h.service.handle(h.reserveArgs({ session: "sess-2" }), h.caller)).rejects.toThrow(
+		await h.call(h.reserveArgs(), h.caller);
+		await expect(h.call(h.reserveArgs({ session: "sess-2" }), h.caller)).rejects.toThrow(
 			/a reservation is already pending: open example-org\/repo for agent repo \(session sess-1, self-reported\)/
 		);
 		// The refusal carries the holder's context; the repeat within the minute is coalesced.
-		const second = await h.service.handle(h.reserveArgs({ session: "sess-2" }), h.caller).catch((err: { coalesced?: boolean }) => err);
+		const second = await h.call(h.reserveArgs({ session: "sess-2" }), h.caller).catch((err: { coalesced?: boolean }) => err);
 		expect((second as { coalesced?: boolean }).coalesced).toBe(true);
 		expect(h.readState().reservation!.session).toBe("sess-1");
 	});
 
 	it("two concurrent reserves race for the one slot: exactly one wins", async () => {
 		const h = harness();
-		const first = h.service.handle(h.reserveArgs({ session: "first" }), h.caller);
-		const second = h.service.handle(h.reserveArgs({ session: "second" }), { user: "repo", connection: "other-connection-9" });
+		const first = h.call(h.reserveArgs({ session: "first" }), h.caller);
+		const second = h.call(h.reserveArgs({ session: "second" }), { user: "repo", connection: "other-connection-9" });
 		const settled = await Promise.allSettled([first, second]);
 		const winners = settled.filter((s) => s.status === "fulfilled");
 		const losers = settled.filter((s) => s.status === "rejected");
@@ -487,7 +508,7 @@ describe("reserve", () => {
 			rmSync(h.dir, { recursive: true, force: true }); // the store's folder vanishes mid-flight
 			return { id: 11, fullName: "example-org/repo" };
 		});
-		await expect(h.service.handle(h.reserveArgs(), h.caller)).rejects.toThrow(/could not be saved|changed since it was last read/);
+		await expect(h.call(h.reserveArgs(), h.caller)).rejects.toThrow(/could not be saved|changed since it was last read/);
 		// Nothing pending: the store's next read serves a state with no reservation.
 		expect(h.store.read().state.reservation).toBeNull();
 		expect(h.sleep).not.toHaveBeenCalled();
@@ -497,18 +518,18 @@ describe("reserve", () => {
 describe("lapse and the cooldown", () => {
 	it("a reservation lapses at its expiry; the cooldown runs from the expiry; then a fresh reserve", async () => {
 		const h = harness();
-		await h.service.handle(h.reserveArgs(), h.caller);
+		await h.call(h.reserveArgs(), h.caller);
 		const expiry = Date.parse(h.readState().reservation!.expiresAt);
 		h.clock.t = expiry + 1;
 		// The next reserve sees the lapse: the slot is cooling down until expiry + 120 s.
-		await expect(h.service.handle(h.reserveArgs(), h.caller)).rejects.toThrow(/cooling down until/);
+		await expect(h.call(h.reserveArgs(), h.caller)).rejects.toThrow(/cooling down until/);
 		expect(h.readState().reservation).toBeNull();
 		expect(h.readState().cooldownUntilMs).toBe(expiry + 120_000);
 		// The lapse got its own audit row.
 		expect(auditLines().find((l) => String(l.detail).includes("lapsed at its expiry"))).toBeTruthy();
 		// Past the cooldown, a fresh reserve runs.
 		h.clock.t = expiry + 120_000 + 1;
-		await expect(h.service.handle(h.reserveArgs(), h.caller)).resolves.toBeTruthy();
+		await expect(h.call(h.reserveArgs(), h.caller)).resolves.toBeTruthy();
 		expect(h.readState().reservation).not.toBeNull();
 	});
 });
@@ -516,9 +537,9 @@ describe("lapse and the cooldown", () => {
 describe("cancel", () => {
 	it("withdraws the reservation but keeps the slot until the original expiry plus the cooldown (H1)", async () => {
 		const h = harness();
-		await h.service.handle(h.reserveArgs(), h.caller);
+		await h.call(h.reserveArgs(), h.caller);
 		const reservation = h.readState().reservation!;
-		const out = (await h.service.handle({ action: "cancel", reservationId: reservation.id, scrubToken: "tok-1" }, h.caller)) as {
+		const out = (await h.call({ action: "cancel", reservationId: reservation.id, scrubToken: "tok-1" }, h.caller)) as {
 			cancelled: string;
 			slotHeldUntil: string;
 			cooldownUntil: string;
@@ -529,26 +550,26 @@ describe("cancel", () => {
 		expect(h.readState().reservation).toBeNull();
 		// Before the original expiry the slot is still claimed.
 		h.clock.t = Date.parse(reservation.expiresAt) - 1;
-		await expect(h.service.handle(h.reserveArgs(), h.caller)).rejects.toThrow(/cooling down until/);
+		await expect(h.call(h.reserveArgs(), h.caller)).rejects.toThrow(/cooling down until/);
 		// And until expiry + cooldown.
 		h.clock.t = Date.parse(reservation.expiresAt) + 60_000;
-		await expect(h.service.handle(h.reserveArgs(), h.caller)).rejects.toThrow(/cooling down until/);
+		await expect(h.call(h.reserveArgs(), h.caller)).rejects.toThrow(/cooling down until/);
 		h.clock.t = Date.parse(reservation.expiresAt) + 120_000 + 1;
-		await expect(h.service.handle(h.reserveArgs(), h.caller)).resolves.toBeTruthy();
+		await expect(h.call(h.reserveArgs(), h.caller)).resolves.toBeTruthy();
 	});
 
 	it("refuses a wrong id, a wrong token and another agent, without clearing the slot", async () => {
 		const h = harness();
-		await h.service.handle(h.reserveArgs(), h.caller);
+		await h.call(h.reserveArgs(), h.caller);
 		const reservation = h.readState().reservation!;
-		await expect(h.service.handle({ action: "cancel", reservationId: "nope", scrubToken: "tok-1" }, h.caller)).rejects.toThrow(
+		await expect(h.call({ action: "cancel", reservationId: "nope", scrubToken: "tok-1" }, h.caller)).rejects.toThrow(
 			/no pending reservation with id nope/
 		);
-		await expect(h.service.handle({ action: "cancel", reservationId: reservation.id, scrubToken: "wrong" }, h.caller)).rejects.toThrow(
+		await expect(h.call({ action: "cancel", reservationId: reservation.id, scrubToken: "wrong" }, h.caller)).rejects.toThrow(
 			/scrub token does not match/
 		);
 		await expect(
-			h.service.handle({ action: "cancel", reservationId: reservation.id, scrubToken: "tok-1" }, { user: "other", connection: "c9" })
+			h.call({ action: "cancel", reservationId: reservation.id, scrubToken: "tok-1" }, { user: "other", connection: "c9" })
 		).rejects.toThrow(/belongs to agent repo/);
 		expect(h.readState().reservation!.id).toBe(reservation.id);
 	});
@@ -557,10 +578,10 @@ describe("cancel", () => {
 describe("pending", () => {
 	it("reports the holder without the id, and the id only for the right token", async () => {
 		const h = harness();
-		await expect(h.service.handle({ action: "pending" }, h.caller)).resolves.toEqual({ reservation: null });
-		await h.service.handle(h.reserveArgs(), h.caller);
+		await expect(h.call({ action: "pending" }, h.caller)).resolves.toEqual({ reservation: null });
+		await h.call(h.reserveArgs(), h.caller);
 		const reservation = h.readState().reservation!;
-		const anonymous = (await h.service.handle({ action: "pending" }, h.caller)) as { reservation: Record<string, unknown> };
+		const anonymous = (await h.call({ action: "pending" }, h.caller)) as { reservation: Record<string, unknown> };
 		expect(anonymous.reservation).toMatchObject({
 			kind: "open",
 			repo: "example-org/repo",
@@ -570,10 +591,12 @@ describe("pending", () => {
 		});
 		expect(anonymous.reservation.id).toBeUndefined();
 		// A lost reserve response is recovered through pending: the id, then a cancel.
-		const known = (await h.service.handle({ action: "pending", scrubToken: "tok-1" }, h.caller)) as { reservation: { id: string } };
+		const known = (await h.call({ action: "pending", scrubToken: "tok-1" }, h.caller)) as { reservation: { id: string } };
 		expect(known.reservation.id).toBe(reservation.id);
-		await expect(h.service.handle({ action: "pending", scrubToken: "wrong" }, h.caller)).rejects.toThrow(
-			/does not match the pending reservation/
-		);
+		await expect(h.call({ action: "pending", scrubToken: "wrong" }, h.caller)).rejects.toThrow(/does not match the pending reservation/);
+		// The token refusal carries its scrub context, like every other token refusal.
+		const refused = await h.call({ action: "pending", scrubToken: "wrong" }, h.caller).catch((err: unknown) => err);
+		expect(refused).toBeInstanceOf(ScrubRefusal);
+		expect((refused as ScrubRefusal).scrub).toMatchObject({ action: "pending", target: "example-org/repo" });
 	});
 });

@@ -72,6 +72,7 @@ const deepState = (): ScrubState => ({
 		kind: "open",
 		owner: "example-org",
 		repo: "repo",
+		repoId: 11,
 		agent: "repo",
 		connectionId: "c1",
 		session: "s1",

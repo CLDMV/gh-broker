@@ -30,7 +30,7 @@ import { createBroker } from "../src/core/invoke.ts";
 import { dispatchCall } from "../src/core/router-core.ts";
 import { permissivePolicy } from "../src/core/manifest.ts";
 import { SCRUB_ACTIONS } from "../src/core/verbs/scrub/actions.ts";
-import { ScrubService } from "../src/scrub/service.ts";
+import { ScrubRefusal, ScrubService } from "../src/scrub/service.ts";
 import { ScrubStore } from "../src/scrub/store.ts";
 
 const ROOT = join(process.cwd(), "tmp", "scrub-router-tests");
@@ -107,7 +107,7 @@ afterAll(() => {
 
 /** A router with a recording fake service, for the router-branch behavior. */
 function fakeHarness(opts: { config?: any; scrubProblem?: () => string | undefined; hardLock?: OtpRefusal } = {}) {
-	const handle = vi.fn(async (args: Record<string, unknown>) => ({ echoed: args }));
+	const handle = vi.fn(async (args: Record<string, unknown>) => ({ result: { echoed: args } }));
 	const h = harness({ ...opts, scrub: { handle } });
 	return { ...h, handle };
 }
@@ -161,6 +161,36 @@ describe("the router's scrub branch", () => {
 				.filter((l) => l.tool === "scrub" && l.decision === "deny")
 				.at(-1)
 		).toMatchObject({ detail: "otp hard lock", otp: "hard-locked" });
+	});
+
+	it("a coalesced refusal writes no audit row; a plain refusal writes deny with its scrub context", async () => {
+		const coalesced = fakeHarness();
+		coalesced.handle.mockRejectedValueOnce(
+			new ScrubRefusal("a reservation is already pending", { coalesced: true, scrub: { action: "reserve" } })
+		);
+		const before = auditLines().length;
+		await expect(coalesced.router.call("scrub", { action: "reserve" }, { user: "repo", connection: "c1" })).rejects.toBeInstanceOf(
+			ScrubRefusal
+		);
+		// One row per minute: the repeat refusal is suppressed, so deleting the skip in
+		// router.ts fails this test.
+		expect(auditLines().length).toBe(before);
+		// A plain dispatcher refusal: the row is a deny, carrying the refusal's context.
+		const refusing = fakeHarness();
+		refusing.handle.mockRejectedValueOnce(
+			new ScrubRefusal("no reservation is pending", { scrub: { action: "reserve", target: "example-org/repo" } })
+		);
+		await expect(refusing.router.call("scrub", { action: "reserve" }, { user: "repo", connection: "c1" })).rejects.toBeInstanceOf(
+			ScrubRefusal
+		);
+		expect(auditLines().at(-1)).toMatchObject({
+			tool: "scrub",
+			user: "repo",
+			decision: "deny",
+			ok: false,
+			detail: "no reservation is pending",
+			scrub: { action: "reserve", target: "example-org/repo" }
+		});
 	});
 
 	it("fails closed when no scrub service was injected", async () => {
