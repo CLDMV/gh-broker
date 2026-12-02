@@ -88,9 +88,16 @@ async function startCase(extraEnv: Record<string, string> = {}): Promise<Case> {
 	await new Promise((r) => setTimeout(r, 1_300));
 	const client = new SocketClient();
 	await client.connect(daemon.sockets.repo);
-	// The id check settles in the background: every scrub action refuses until it lands.
-	await awaitScrubReady(client);
 	lastFake = caseFake;
+	// The id check settles in the background: every scrub action refuses until it lands.
+	try {
+		await awaitScrubReady(client);
+	} catch (err) {
+		console.error(
+			`the scrub integration never came up (${(err as Error).message.slice(0, 200)})\nfake requests (last 10): ${caseFake.requests.slice(-10).join(" | ")}\nfake responses (last 10): ${caseFake.responses.slice(-10).join(" | ")}`
+		);
+		throw err;
+	}
 	return { dir, fake: caseFake, daemon, client };
 }
 
@@ -487,7 +494,7 @@ describe("the crash test (design #291 §9)", () => {
 			const before = await waitFor((dir) => {
 				try {
 					const archive = readFileSync(join(dir, "archive", `${encodeURIComponent(REPO)}.json`), "utf8");
-					return archive.includes('"originalNumber":1');
+					return archive.includes('"originalNumber": 1');
 				} catch {
 					return false;
 				}
