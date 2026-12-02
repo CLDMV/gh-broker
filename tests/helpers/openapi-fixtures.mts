@@ -35,13 +35,13 @@ const deref = (schema: unknown, depth = 0): unknown => {
 	return deref((spec.components as { schemas?: Record<string, Schema> }).schemas?.[name], depth + 1);
 };
 
-/** The first branch of an anyOf/oneOf (arrays synthesize one item from it). */
-const firstBranch = (schema: Schema): unknown => {
+/** The branches of an anyOf/oneOf/allOf combinator, in spec order. */
+const branchesOf = (schema: Schema): unknown[] => {
 	for (const key of ["anyOf", "oneOf", "allOf"]) {
 		const branches = schema[key];
-		if (Array.isArray(branches) && branches.length > 0) return branches[0];
+		if (Array.isArray(branches) && branches.length > 0) return branches;
 	}
-	return undefined;
+	return [];
 };
 
 /** Build one value from a schema node, preferring the node's documented example. */
@@ -49,8 +49,18 @@ const fromSchema = (node: unknown, depth = 0): unknown => {
 	const schema = deref(node, depth) as Schema;
 	if (typeof schema !== "object" || schema === null) return null;
 	if (schema.example !== undefined) return schema.example;
-	const branch = firstBranch(schema);
-	if (branch !== undefined) return fromSchema(branch, depth + 1);
+	const branches = branchesOf(schema);
+	if (branches.length > 0) {
+		// allOf branches MERGE (every branch's fields apply); anyOf/oneOf branches are
+		// alternatives — an array synthesizes ONE ITEM PER BRANCH (bounded), so a unioned
+		// items schema (the environment's protection_rules) yields each documented rule.
+		if (schema.allOf !== undefined) {
+			const out: Record<string, unknown> = {};
+			for (const branch of branches) Object.assign(out, fromSchema(branch, depth + 1) as Record<string, unknown>);
+			return out;
+		}
+		return fromSchema(branches[0], depth + 1);
+	}
 	if (schema.enum !== undefined && Array.isArray(schema.enum) && schema.enum.length > 0) return schema.enum[0];
 	switch (schema.type) {
 		case "object": {
@@ -60,8 +70,12 @@ const fromSchema = (node: unknown, depth = 0): unknown => {
 			return out;
 		}
 		case "array": {
-			const item = fromSchema((schema.items as Schema | undefined) ?? {}, depth + 1);
-			return [item];
+			const items = (schema.items as Schema | undefined) ?? {};
+			const itemBranches = branchesOf(deref(items, depth) as Schema);
+			// A unioned items schema yields one synthesized item per branch (up to three),
+			// so the fixture shows every documented shape; a plain items schema yields one.
+			const shapes = itemBranches.length > 0 ? itemBranches.slice(0, 3) : [items];
+			return shapes.map((shape) => fromSchema(shape, depth + 1));
 		}
 		case "integer":
 		case "number":
