@@ -774,6 +774,18 @@ describe("issue_edit", () => {
 		expect(h.github.setIssueBody).not.toHaveBeenCalled();
 	});
 
+	it("a token may not shift: a neighbour that changed length moves the offsets and is refused", async () => {
+		const h = harness(edited());
+		(h.github.issueBody as ReturnType<typeof vi.fn>).mockResolvedValue("see abcdef0123456789 and abcdef0123456780 now");
+		// The first token grows by one character: the second token's offset shifts from 28
+		// to 29. Equal skeletons cut the runs wherever they sit, but the offsets are pinned
+		// — the swap is refused rather than re-paired at moved positions.
+		await expect(
+			h.call(actionArgs({ action: "issue_edit", issue: 1, body: "see abcdef01234567891 and abcdef0123456780 now" }))
+		).rejects.toThrow(/changed length|does not sit at the old token's offset/);
+		expect(h.github.setIssueBody).not.toHaveBeenCalled();
+	});
+
 	it("refuses until the default branch exists, and a comment that is not the issue's", async () => {
 		const h = harness(edited());
 		(h.github.defaultBranch as ReturnType<typeof vi.fn>).mockResolvedValue(null); // no push yet
@@ -983,6 +995,30 @@ describe("halt and resume", () => {
 		expect(h.github.addComment).not.toHaveBeenCalled(); // no duplicate
 	});
 
+	it("the dedup matches the FULL marker: comment 12 never adopts the marker of 123", async () => {
+		const state = scrubFixture([
+			chainFixture({
+				phase: "walked",
+				movedOut: { "node-1": { originalNumber: 1, resolution: "rebuilt-pending", landedNumber: 1 } },
+				rebuilt: { "1": "new-1" }
+			})
+		]);
+		const h = harness(state);
+		// The issue already carries the marker of comment 123 (an earlier rebuild whose
+		// outcome was uncertain). Rebuilding comment 12 must NOT adopt it: the ids share a
+		// prefix, and only the full marker (ending `<n> <id> <nonce> -->`) identifies a
+		// comment's own retry.
+		(h.github.issueComments as ReturnType<typeof vi.fn>).mockResolvedValue([
+			{ id: 555, body: "the comment\n\n<!-- repo-scrub comment example-org/repo 1 123 nonce-1 -->" }
+		]);
+		(h.github.addComment as ReturnType<typeof vi.fn>).mockResolvedValueOnce({ id: 556 });
+		const out = (await h.call(actionArgs({ action: "comment_rebuild", issue_number: 1, comment: 12, body: "the comment" }))) as {
+			commentId: number;
+		};
+		expect(out.commentId).toBe(556); // posted, not adopted
+		expect(h.github.addComment).toHaveBeenCalledTimes(1);
+	});
+
 	it("two same-text comments are two originals and both post", async () => {
 		const state = scrubFixture([
 			chainFixture({
@@ -1064,6 +1100,17 @@ describe("halt and resume", () => {
 			/and the original is still on holding — the op is refunded/
 		);
 		expect(h2.readState().scrubs!["scrub-1"]!.chains[0]!.sessions[0]!.remaining.holdingDeletes).toBe(5); // refunded
+	});
+
+	it("a node read that cannot settle its outcome is refused, never treated as gone", async () => {
+		const h = harness(scrubFixture([chainFixture({ movedOut: { "node-3": { originalNumber: 3, resolution: "rebuilt-pending" } } })]));
+		// The seam throws on a transient outcome (tested at the seam level); here the
+		// pre-delete read fails the same way: the record must never mark rebuilt on a guess.
+		(h.github.issueNodeById as ReturnType<typeof vi.fn>).mockRejectedValue(
+			new Error("the node read gave an unsettled outcome (outcome unknown: boom)")
+		);
+		await expect(h.call(actionArgs({ action: "holding_delete", node: "node-3" }))).rejects.toThrow(/outcome unknown/);
+		expect(h.readState().scrubs!["scrub-1"]!.chains[0]!.movedOut["node-3"]!.resolution).toBe("rebuilt-pending");
 	});
 
 	it("an archive-read failure after the spend refunds (nothing upstream was written)", async () => {
@@ -1197,6 +1244,116 @@ describe("the walked transition", () => {
 });
 
 describe("the walk's claims and recovery", () => {
+	it("a non-refundable failure leaves the claim held; a stale-claim retry takes over and succeeds", async () => {
+		const h = harness(
+			scrubFixture([chainFixture({ movedOut: { "node-1": { originalNumber: 1, resolution: "in-holding", createdAt: iso(T0) } } })])
+		);
+		(h.github.issueNodeById as ReturnType<typeof vi.fn>).mockResolvedValue({ nodeId: "node-1", number: 1, repoDatabaseId: 2 });
+		// The transfer lands nothing (a 5xx): the claim stays held (a non-refundable error
+		// does not refund, so the catch does not release the claim).
+		(h.github.transferNode as ReturnType<typeof vi.fn>).mockRejectedValueOnce(Object.assign(new Error("boom"), { status: 502 }));
+		await expect(h.call(actionArgs({ action: "issue_transfer_back", originalNumber: 1 }))).rejects.toThrow(/boom/);
+		expect(h.readState().scrubs!["scrub-1"]!.chains[0]!.claim).toMatchObject({ number: 1, intent: "transfer-back" });
+		// A retry while the claim is FRESH refuses.
+		// The refusal comes from the pre-check's claim guard now.
+		await expect(h.call(actionArgs({ action: "issue_transfer_back", originalNumber: 1 }))).rejects.toThrow(/claimed by an in-flight/);
+		// Once the claim is STALE (its holder is dead) and the pre-check proves nothing
+		// landed on #1 (the number is free), the retry takes over and succeeds.
+		(h.github.issueAt as ReturnType<typeof vi.fn>).mockResolvedValue(undefined);
+		h.clock.t += 11 * 60_000; // past the ten-minute staleness
+		const retry = (await h.call(actionArgs({ action: "issue_transfer_back", originalNumber: 1 }))) as { transferred: number };
+		expect(retry).toMatchObject({ transferred: 1 });
+		expect(h.readState().scrubs!["scrub-1"]!.chains[0]!.claim).toBeNull();
+	});
+
+	it("a crash after the claim leaves a stale claim the restart takes over", async () => {
+		const h = harness(
+			scrubFixture([
+				chainFixture({
+					movedOut: { "node-1": { originalNumber: 1, resolution: "in-holding", createdAt: iso(T0) } },
+					claim: { number: 1, intent: "transfer-back", at: iso(T0 - 11 * 60_000) } // the crash left it
+				})
+			])
+		);
+		(h.github.issueNodeById as ReturnType<typeof vi.fn>).mockResolvedValue({ nodeId: "node-1", number: 1, repoDatabaseId: 2 });
+		(h.github.issueAt as ReturnType<typeof vi.fn>).mockResolvedValue(undefined); // nothing landed on #1
+		const retry = (await h.call(actionArgs({ action: "issue_transfer_back", originalNumber: 1 }))) as { transferred: number };
+		expect(retry).toMatchObject({ transferred: 1 });
+		expect(h.readState().scrubs!["scrub-1"]!.chains[0]!.claim).toBeNull();
+	});
+
+	it("a stale claim with something landed is NOT taken over: the pre-check adopts or halts", async () => {
+		const h = harness(
+			scrubFixture([
+				chainFixture({
+					movedOut: { "node-1": { originalNumber: 1, resolution: "in-holding", createdAt: iso(T0) } },
+					claim: { number: 1, intent: "transfer-back", at: iso(T0 - 11 * 60_000) }
+				})
+			])
+		);
+		// The dead holder DID land its transfer on #1: the pre-check adopts it, charging nothing.
+		(h.github.issueAt as ReturnType<typeof vi.fn>).mockResolvedValue({
+			gone: false,
+			nodeId: "node-1",
+			id: 900,
+			number: 1,
+			body: "x",
+			createdAt: iso(T0)
+		});
+		const out = (await h.call(actionArgs({ action: "issue_transfer_back", originalNumber: 1 }))) as { adopted: boolean };
+		expect(out).toMatchObject({ adopted: true });
+		expect(h.readState().scrubs!["scrub-1"]!.chains[0]!.claim).toBeNull();
+	});
+
+	it("the pre-check never halts a claimed number as foreign (the parallel rebuild race)", async () => {
+		const h = harness(
+			scrubFixture([
+				chainFixture({
+					movedOut: { "node-1": { originalNumber: 1, resolution: "in-holding", createdAt: iso(T0) } },
+					claim: { number: 1, intent: "transfer-back", at: iso(T0) } // A's transfer is in flight
+				})
+			])
+		);
+		// A's transfer LANDED on #1 but is not recorded yet: the number is taken, and the
+		// rebuild's pre-check has no source node of its own — without the guard it would
+		// halt the number as foreign and kill A's walk.
+		(h.github.issueAt as ReturnType<typeof vi.fn>).mockResolvedValue({
+			gone: false,
+			nodeId: "node-1",
+			id: 900,
+			number: 1,
+			body: "x",
+			createdAt: iso(T0)
+		});
+		await expect(h.call(actionArgs({ action: "issue_rebuild", original_number: 1, title: "t", body: "b" }))).rejects.toThrow(
+			/claimed by an in-flight transfer-back call/
+		);
+		expect(h.readState().scrubs!["scrub-1"]!.chains[0]!.halt).toBeNull(); // never halted while claimed
+	});
+
+	it("root's resolve claim clears a wedging claim, and the walk goes on", async () => {
+		const h = harness(
+			scrubFixture([
+				chainFixture({
+					movedOut: { "node-1": { originalNumber: 1, resolution: "in-holding", createdAt: iso(T0) } },
+					claim: { number: 1, intent: "rebuild", at: iso(T0) }
+				})
+			])
+		);
+		const code = scrubCommand("resolve", ["example-org/repo", "claim"], { otp: { statePath: join(h.dir, "otp.json") } } as never, {
+			log: () => {},
+			error: (line: string) => {
+				throw new Error(line);
+			},
+			now: () => h.clock.t,
+			readStore: (path: string) => readScrubFile(path),
+			writeStore: (path: string, state: ScrubState, expected: string) => writeScrubFile(path, state, OWNER, { expected }),
+			rename: (from: string, to: string) => renameSync(from, to),
+			readArchive: (path: string) => readFileSync(path, "utf8")
+		});
+		expect(code).toBe(0);
+		expect(h.readState().scrubs!["scrub-1"]!.chains[0]!.claim).toBeNull();
+	});
 	it("a transfer and a rebuild of the same number run in parallel: exactly one spends (the claim holds)", async () => {
 		const state = scrubFixture([
 			chainFixture({ movedOut: { "node-1": { originalNumber: 1, resolution: "in-holding", createdAt: iso(T0) } } })

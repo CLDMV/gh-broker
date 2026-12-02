@@ -302,20 +302,34 @@ export function scrubGithub(octokit: () => Octokit, holdingRepo: string, opts: {
 		dependabotEnabled: (fullName) => {
 			const parsed = splitFullName(fullName);
 			if (!parsed) throw new Error(`"${fullName}" is not an owner/repo name`);
-			const enabled = async (
-				route: "GET /repos/{owner}/{repo}/automated-security-fixes" | "GET /repos/{owner}/{repo}/vulnerability-alerts"
-			): Promise<boolean> => {
-				try {
-					await octokit().request(route, { owner: parsed.owner, repo: parsed.repo, ...(signal() ?? {}) });
-					return true; // 204: enabled
-				} catch (err) {
-					if ((err as { status?: number }).status === 404) return false; // disabled
+			// Automated security fixes answer 200 {enabled, paused} (the docs' "Check if
+			// automated security fixes are enabled for a repository",
+			// https://docs.github.com/en/rest/repos/repos#check-if-automated-security-fixes-are-enabled-for-a-repository):
+			// the state rides in the BODY, not the status code. A 404 means the feature is
+			// not available for the repo — treat it as off.
+			const securityFixes = octokit()
+				.request("GET /repos/{owner}/{repo}/automated-security-fixes", {
+					owner: parsed.owner,
+					repo: parsed.repo,
+					...(signal() ?? {})
+				})
+				.then((res) => {
+					const data = res.data as { enabled?: unknown };
+					return data.enabled === true;
+				})
+				.catch((err) => {
+					if ((err as { status?: number }).status === 404) return false;
 					throw err;
-				}
-			};
-			return enabled("GET /repos/{owner}/{repo}/automated-security-fixes").then((securityUpdates) =>
-				enabled("GET /repos/{owner}/{repo}/vulnerability-alerts").then((alerts) => ({ securityUpdates, alerts }))
-			);
+				});
+			// Vulnerability alerts answer 204 (enabled) / 404 (disabled).
+			const alerts = octokit()
+				.request("GET /repos/{owner}/{repo}/vulnerability-alerts", { owner: parsed.owner, repo: parsed.repo, ...(signal() ?? {}) })
+				.then(() => true)
+				.catch((err) => {
+					if ((err as { status?: number }).status === 404) return false;
+					throw err;
+				});
+			return Promise.all([securityFixes, alerts]).then(([securityUpdates, on]) => ({ securityUpdates, alerts: on }));
 		},
 		actionsEnabled: (fullName) => {
 			const parsed = splitFullName(fullName);
@@ -778,11 +792,34 @@ async function issueNodeByIdOf(
 		variables: { id: nodeId },
 		...(signal ?? {})
 	})) as { data?: unknown };
+	// Only a PROVEN absence counts as gone (design §4c): a GraphQL `NOT_FOUND` error type,
+	// or a node-less response with no errors (the docs' node lookup returns data.node =
+	// null for an id that does not exist). Anything else — a server error, a rate limit,
+	// a shape the code does not recognise — must refuse with "outcome unknown", never
+	// masquerade as gone: the callers treat gone as "the earlier write landed".
 	const data = res.data as
-		{ data?: { node?: { id?: unknown; number?: unknown; repository?: { databaseId?: unknown } } }; errors?: unknown } | undefined;
+		| {
+				data?: { node?: { id?: unknown; number?: unknown; repository?: { databaseId?: unknown } } | null };
+				errors?: Array<{ type?: unknown; message?: unknown }>;
+		  }
+		| undefined;
+	if (data?.errors !== undefined) {
+		const notFound = data.errors.some((e) => e.type === "NOT_FOUND");
+		if (!notFound)
+			throw Object.assign(
+				new Error(
+					`the node read gave an unsettled outcome (outcome unknown: ${data.errors.map((e) => String(e.message ?? e.type)).join("; ")})`
+				),
+				{
+					outcomeUnknown: true
+				}
+			);
+		return undefined; // NOT_FOUND: the node id does not exist
+	}
 	const node = data?.data?.node;
-	if (data?.errors !== undefined || !node) return undefined;
-	if (typeof node.id !== "string" || typeof node.number !== "number" || typeof node.repository?.databaseId !== "number") return undefined;
+	if (!node) return undefined; // a clean response with no node: the id does not exist
+	if (typeof node.id !== "string" || typeof node.number !== "number" || typeof node.repository?.databaseId !== "number")
+		throw Object.assign(new Error("the node read gave a shape this broker does not recognise (outcome unknown)"), { outcomeUnknown: true });
 	return { nodeId: node.id, number: node.number, repoDatabaseId: node.repository.databaseId };
 }
 
