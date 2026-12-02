@@ -26,7 +26,8 @@
 import { describe, it, expect, vi, beforeEach, afterEach, afterAll } from "vitest";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { join } from "node:path";
-import { ScrubService } from "../src/scrub/service.ts";
+import { ScrubRefusal, ScrubService } from "../src/scrub/service.ts";
+import { OtpRefusal } from "../src/types.ts";
 import { ScrubStore, readScrubFile } from "../src/scrub/store.ts";
 import { hashToken } from "../src/scrub/reservations.ts";
 import { emptyScrubState, type ScrubState } from "../src/scrub/types.ts";
@@ -116,6 +117,7 @@ function harness() {
 		action: "session_open",
 		reservationId: "will-be-set",
 		otp: "123456",
+		session: "sess-1", // the exact name the reserve was made with
 		scrubToken: "tok-1",
 		...over
 	});
@@ -227,6 +229,7 @@ describe("session_open consumes a code and opens the chain", () => {
 		expect(out.chain).toEqual({ repo: "example-org/repo", repoId: 11, phase: "open" });
 		// The session: fixed times from the reservation's length, the budgets as declared,
 		// the share fixed at reserve.
+		expect(out.session.name).toBe("sess-1");
 		expect(out.session.budgets).toEqual({ transfersOut: 10 });
 		expect(out.session.globalShare).toBe(500);
 		expect(out.session.expiresAt).toBe(iso(T0 + 30_000 + 4965_000));
@@ -252,6 +255,7 @@ describe("session_open consumes a code and opens the chain", () => {
 		const [content, sha] = (h.github.writeHoldingMarker as ReturnType<typeof vi.fn>).mock.calls[0]!;
 		expect(content).toEqual({
 			scrubId: "scrub-1",
+			tokenHash: hashToken("tok-1"),
 			user: "repo",
 			chains: [{ repo: "example-org/repo", phase: "open" }],
 			acquiredAt: iso(T0 + 30_000)
@@ -431,6 +435,132 @@ describe("session_open consumes a code and opens the chain", () => {
 		expect(h.gate.authorizeOnce).toHaveBeenCalled();
 		expect(h.readState().reservation).toBeNull();
 	});
+
+	it("the session name is part of the binding: missing, wrong or case-differing refuses", async () => {
+		const h = harness();
+		const args = await h.reserveThenOpen();
+		// Missing: an argument error, refused before anything runs.
+		const { session: _missing, ...withoutSession } = args;
+		await expect(h.call(withoutSession, h.caller)).rejects.toThrow(/needs "reservationId", "session"/);
+		expect(h.gate.authorizeOnce).not.toHaveBeenCalled();
+		// Wrong name, right connection and token: refused, and voided (the right token was presented).
+		await expect(h.call({ ...args, session: "other-session" }, h.caller)).rejects.toThrow(
+			/the session name does not match the reservation — the reserve was made for "sess-1"/
+		);
+		expect(h.readState().reservation).toBeNull();
+		// Exact match: a case difference is a mismatch. Past the void's cooldown first.
+		h.clock.t = T0 + 30_000 + 120_000 + 1;
+		const args2 = await h.reserveThenOpen();
+		await expect(h.call({ ...args2, session: "Sess-1" }, h.caller)).rejects.toThrow(/does not match the reservation/);
+	});
+
+	it("wrong-id and wrong-token refusals carry their scrub context (written as deny)", async () => {
+		const h = harness();
+		const args = await h.reserveThenOpen();
+		const wrongId = await h.call({ ...args, reservationId: "nope" }, h.caller).catch((err: ScrubRefusal) => err);
+		expect((wrongId as ScrubRefusal).scrub).toMatchObject({ action: "session_open", session: "sess-1", target: "example-org/repo" });
+		const wrongToken = await h.call({ ...args, scrubToken: "wrong" }, h.caller).catch((err: ScrubRefusal) => err);
+		expect((wrongToken as ScrubRefusal).scrub).toMatchObject({ action: "session_open", session: "sess-1" });
+	});
+
+	it("the code's spend is recorded before the open's write: a failed open can never be consumed", async () => {
+		const h = harness();
+		const args = await h.reserveThenOpen();
+		// The FINAL write fails (the spend record, write #1, lands).
+		const realWrite = h.store.write.bind(h.store);
+		let calls = 0;
+		h.store.write = ((state: ScrubState) => {
+			if (++calls === 2) throw new Error("disk full");
+			realWrite(state);
+		}) as typeof h.store.write;
+		await expect(h.call(args, h.caller)).rejects.toThrow(/the open's write failed \(disk full\) — the code's spend IS recorded/);
+		// The reservation is still pending on disk, durably marked spent.
+		expect(h.readState().reservation!.spentAt).toBeDefined();
+		// A retry with a fresh code: refused, and the reservation voided.
+		h.store.write = realWrite;
+		await expect(h.call({ ...args, otp: "654321" }, h.caller)).rejects.toThrow(/already spent/);
+		expect(h.readState().reservation).toBeNull();
+		expect(h.readState().cooldownUntilMs).toBeGreaterThan(T0);
+	});
+
+	it("a spend that cannot even be recorded burns the reservation in-process", async () => {
+		const h = harness();
+		const args = await h.reserveThenOpen();
+		const realWrite = h.store.write.bind(h.store);
+		let calls = 0;
+		h.store.write = ((state: ScrubState) => {
+			if (++calls === 1) throw new Error("disk full");
+			realWrite(state);
+		}) as typeof h.store.write;
+		await expect(h.call(args, h.caller)).rejects.toThrow(/the code was spent, but the spend could not be recorded/);
+		h.store.write = realWrite;
+		// The retry is refused (the void landed in the section's catch), and nothing opened.
+		await expect(h.call({ ...args, otp: "654321" }, h.caller)).rejects.toThrow(/no reservation is pending/);
+		expect(h.readState().reservation).toBeNull();
+		expect(h.readState().scrubs).toEqual({});
+	});
+
+	it("the gate's single-use audit rides on the outcome and on the code refusal", async () => {
+		const h = harness();
+		const outcome = await h.service.handle(await h.reserveThenOpen(), h.caller);
+		expect(outcome.otp).toEqual({ otp: "single-use" });
+		// A refused code: the ScrubRefusal carries the gate's audit fields. The chain from the
+		// first open exists, so the second reserve is a continuation; past its cooldown.
+		h.clock.t = T0 + 30_000 + 120_000 + 1;
+		const args2 = await h.reserveThenOpen({ continuation: true });
+		const stub = h.gate.authorizeOnce as ReturnType<typeof vi.fn>;
+		stub.mockImplementationOnce(() => {
+			throw new OtpRefusal("OTP code for session_open was not accepted", { otp: "single-use" });
+		});
+		const refused = await h.call(args2, h.caller).catch((err: unknown) => err);
+		expect((refused as ScrubRefusal).otp).toEqual({ otp: "single-use" });
+	});
+
+	it("the reads run outside the store mutex: another section runs while a read is pending", async () => {
+		const h = harness();
+		const args = await h.reserveThenOpen();
+		let releaseIdentity: (v: { id: number; fullName: string }) => void = () => {};
+		(h.github.identity as ReturnType<typeof vi.fn>).mockImplementationOnce(
+			() =>
+				new Promise((resolve) => {
+					releaseIdentity = resolve;
+				})
+		);
+		const order: string[] = [];
+		const opening = h.call(args, h.caller).then(() => order.push("open-done"));
+		// While the identity read hangs, the store mutex is free: a section runs to completion.
+		await expect(
+			h.store.run(() => {
+				order.push("section");
+				return "section";
+			})
+		).resolves.toBe("section");
+		releaseIdentity({ id: 11, fullName: "example-org/repo" });
+		await opening;
+		expect(order).toEqual(["section", "open-done"]);
+	});
+
+	it("the holding marker is recognised by token hash: ours adopts, another's refuses, hash-less refuses", async () => {
+		const h = harness();
+		// A marker whose token hash is OURS (a resume): adopted, and the marker is updated with its sha.
+		(h.github.holdingMarker as ReturnType<typeof vi.fn>).mockResolvedValue({
+			sha: "m1",
+			content: { scrubId: "scrub-1", tokenHash: hashToken("tok-1"), acquiredAt: iso(T0) }
+		});
+		const args = await h.reserveThenOpen();
+		const out = (await h.call(args, h.caller)) as { holdingLock: string };
+		expect(out.holdingLock).toBe("acquired");
+		const [, sha] = (h.github.writeHoldingMarker as ReturnType<typeof vi.fn>).mock.calls[0]!;
+		expect(sha).toBe("m1");
+		// A hash-less marker cannot be verified: refused.
+		const h2 = harness();
+		(h2.github.holdingMarker as ReturnType<typeof vi.fn>).mockResolvedValue({
+			sha: "m2",
+			content: { scrubId: "old", acquiredAt: iso(T0) }
+		});
+		const args2 = await h2.reserveThenOpen();
+		await expect(h2.call(args2, h2.caller)).rejects.toThrow(/without a token hash \(scrub old\) cannot be verified/);
+	});
 });
 
 describe("the holding lock", () => {
@@ -447,7 +577,7 @@ describe("the holding lock", () => {
 		const h2 = harness();
 		(h2.github.holdingMarker as ReturnType<typeof vi.fn>).mockResolvedValue({
 			sha: "m1",
-			content: { scrubId: "other", acquiredAt: iso(T0) }
+			content: { scrubId: "other", tokenHash: hashToken("other-token"), acquiredAt: iso(T0) }
 		});
 		const args2 = await h2.reserveThenOpen();
 		await expect(h2.call(args2, h2.caller)).rejects.toThrow(/another scrub \(other\) holds the holding lock.*lock-clear other/);
@@ -485,7 +615,6 @@ describe("continuations", () => {
 		expect(chain.sessions).toHaveLength(2);
 		expect(chain.phase).toBe("open"); // unchanged by the continuation
 		expect(h.github.writeHoldingMarker).toHaveBeenCalledTimes(1); // only the first open wrote it
-		expect(h.github.holdingIssues).toHaveBeenCalledTimes(1); // only the first open checked holding
 	});
 
 	it("a continuation with no chain of its scrub is refused at reserve, and reserves nothing", async () => {

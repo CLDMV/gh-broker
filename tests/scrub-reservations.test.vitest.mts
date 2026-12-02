@@ -398,11 +398,32 @@ describe("reserve", () => {
 		expect(h.readState().reservation!.globalShare).toBe(250);
 	});
 
-	it("refuses the delete and npm_ack kinds as not implemented yet", async () => {
+	it("refuses the delete and npm_ack kinds as not implemented yet, with their context", async () => {
 		const h = harness();
-		await expect(h.call(h.reserveArgs({ kind: "delete" }), h.caller)).rejects.toThrow(/kind "delete" is not implemented yet/);
+		const refused = await h.call(h.reserveArgs({ kind: "delete" }), h.caller).catch((err: unknown) => err);
+		expect(refused).toBeInstanceOf(ScrubRefusal);
+		expect((refused as ScrubRefusal).scrub).toEqual({ action: "reserve" });
 		await expect(h.call(h.reserveArgs({ kind: "npm_ack" }), h.caller)).rejects.toThrow(/kind "npm_ack" is not implemented yet/);
 		expect(h.readState().reservation).toBeNull();
+	});
+
+	it("argument refusals carry their action's context, so the row is a deny", async () => {
+		const h = harness();
+		const refused = await h.call({ action: "reserve" }, h.caller).catch((err: unknown) => err);
+		expect((refused as ScrubRefusal).scrub).toEqual({ action: "reserve" });
+		const cancelled = await h.call({ action: "cancel" }, h.caller).catch((err: unknown) => err);
+		expect((cancelled as ScrubRefusal).scrub).toEqual({ action: "cancel" });
+	});
+
+	it("a cancel with the wrong token carries the pending reservation's context", async () => {
+		const h = harness();
+		await h.call(h.reserveArgs(), h.caller);
+		const reservation = h.readState().reservation!;
+		const refused = await h
+			.call({ action: "cancel", reservationId: reservation.id, scrubToken: "wrong" }, h.caller)
+			.catch((err: unknown) => err);
+		expect((refused as ScrubRefusal).scrub).toMatchObject({ action: "cancel", session: "sess-1", target: "example-org/repo" });
+		expect(h.readState().reservation!.id).toBe(reservation.id);
 	});
 
 	it("refuses the holding repo and the protected repos, by id (M3)", async () => {
@@ -512,6 +533,17 @@ describe("reserve", () => {
 		// Nothing pending: the store's next read serves a state with no reservation.
 		expect(h.store.read().state.reservation).toBeNull();
 		expect(h.sleep).not.toHaveBeenCalled();
+	});
+});
+
+describe("the store's clock floor", () => {
+	it("a reserve is refused while the real clock is behind the floor — its codes could never pass notBefore", async () => {
+		const h = harness();
+		h.seed({ ...emptyScrubState(T0 + 3_600_000), cooldownUntilMs: 0 }); // the floor is an hour ahead
+		await expect(h.call(h.reserveArgs(), h.caller)).rejects.toThrow(
+			/behind the store's clock floor \(2026-12-01T13:00:00\.000Z\).*notBefore.*Nothing was reserved/
+		);
+		expect(h.readState().reservation).toBeNull();
 	});
 });
 
