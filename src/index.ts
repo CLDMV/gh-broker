@@ -7,7 +7,7 @@
  *	@Email: <Shinrai@users.noreply.github.com>
  *	-----
  *	@Last modified by: Nate Corcoran <CLDMV> (Shinrai@users.noreply.github.com)
- *	@Last modified time: 2026-12-01T22:21:33-08:00 (1796192493)
+ *	@Last modified time: 2026-12-01T22:40:30-08:00 (1796193630)
  *	-----
  *	@Copyright: Copyright (c) 2013-2026 Catalyzed Motivation Inc. All rights reserved.
  *
@@ -137,15 +137,17 @@ async function main(): Promise<void> {
 		ghcr,
 		undefined,
 		scrubWiring.service,
-		config.scrub ? scrubWiring.problem : undefined
+		config.scrub ? scrubWiring.listingProblem : undefined
 	);
 	// The availability facts over the store (design §2a's capability object): ref presence
 	// plus the OTP setup check, which decodes the stored seed and so stays host-side — and,
-	// for scrub, the wiring's availability closure (resolving → ready → the reason).
+	// for scrub, the STATIC facts only (design #291 §3): the catalog is built once, before
+	// the background id check lands, and no tools/list_changed follows it, so the id state
+	// must never gate the listing. It gates the calls, inside the service.
 	const capability = {
 		has: (ref: string) => secrets.has(ref),
 		otpProblem: () => otpSetupProblem(config, secrets),
-		...(config.scrub ? { scrubProblem: scrubWiring.problem } : {})
+		...(config.scrub ? { scrubProblem: scrubWiring.listingProblem } : {})
 	};
 	// The daemon picks the permissive policy explicitly (design #175 §2h): config.json keeps
 	// today's authority, so a config that widens a manifest tool's mode or turns off its OTP

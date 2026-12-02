@@ -49,14 +49,23 @@ export interface ScrubRepoIds {
 	protectedIds: ReadonlySet<number>;
 }
 
-/** What the daemon wires: the service, the availability closure, and the background settle. */
+/**
+ * What the daemon wires: the service, the two availability closures, and the background
+ * settle. The LISTING decision (the catalog's availability) uses the static facts only —
+ * the config, OTP, the credential and seed — never the id state: the catalog is built
+ * once at startup, before the background check lands, and no tools/list_changed follows
+ * it. The id state instead gates the CALLS: the service refuses every action but help
+ * while the ids are resolving or after the check failed, with the reason.
+ */
 export interface ScrubWiring {
 	service: ScrubService | undefined;
-	/** Why scrub can't run right now, or undefined. "resolving repo ids" until the id check lands. */
+	/** Why scrub can't run right now, or undefined — "resolving repo ids" until the id check lands, then the failure if it did. */
 	problem: () => string | undefined;
+	/** Why scrub can't be LISTED, or undefined: the static facts only, never the id state. */
+	listingProblem: () => string | undefined;
 	/**
-	 * Resolve the protected/holding repos to ids (in parallel) and settle the availability
-	 * closure. Never throws; the daemon fires it once the sockets are up.
+	 * Resolve the protected/holding repos to ids (in parallel) and settle the call-time
+	 * state. Never throws; the daemon fires it once the sockets are up.
 	 */
 	settleIds: () => Promise<void>;
 }
@@ -109,23 +118,28 @@ export function scrubRepoNames(config: Config): string[] {
 
 /** Wire the scrub integration. Never throws; a state-folder failure leaves scrub unavailable. */
 export function createScrub(config: Config, secrets: SecretStore, resolveId: RepoIdResolver): ScrubWiring {
-	const idle = { service: undefined, problem: () => undefined, settleIds: async () => {} };
+	const idle = { service: undefined, problem: () => undefined, listingProblem: () => undefined, settleIds: async () => {} };
 	const cheap = cheapScrubProblem(config, secrets);
 	if (!config.scrub) return idle;
-	if (cheap) return { service: undefined, problem: () => cheap, settleIds: async () => {} };
+	if (cheap) return { service: undefined, problem: () => cheap, listingProblem: () => cheap, settleIds: async () => {} };
 	let store: ScrubStore;
 	try {
 		store = new ScrubStore(scrubStatePath(config), Date.now, config.scrub.cooldownSeconds ?? SCRUB_DEFAULTS.cooldownSeconds);
 	} catch (err) {
 		const problem = `its state folder could not be created (${(err as Error).message})`;
-		return { service: undefined, problem: () => problem, settleIds: async () => {} };
+		return { service: undefined, problem: () => problem, listingProblem: () => problem, settleIds: async () => {} };
 	}
 	let repoIds: ScrubRepoIds | undefined;
 	let state: string | undefined = "resolving repo ids";
-	const service = new ScrubService(store, () => repoIds);
+	const service = new ScrubService(
+		store,
+		() => repoIds,
+		() => state
+	);
 	return {
 		service,
 		problem: () => state,
+		listingProblem: () => undefined,
 		settleIds: async () => {
 			// Repos in parallel (design #291 §11's background check): one slow name must not
 			// stretch the whole check, and one failure must not hide the others.

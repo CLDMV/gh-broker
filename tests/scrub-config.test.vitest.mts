@@ -7,7 +7,7 @@
  *	@Email: <Shinrai@users.noreply.github.com>
  *	-----
  *	@Last modified by: Nate Corcoran <CLDMV> (Shinrai@users.noreply.github.com)
- *	@Last modified time: 2026-12-01T22:21:38-08:00 (1796192498)
+ *	@Last modified time: 2026-12-01T22:40:35-08:00 (1796193635)
  *	-----
  *	@Copyright: Copyright (c) 2013-2026 Catalyzed Motivation Inc. All rights reserved.
  *
@@ -247,6 +247,47 @@ describe("the scrub availability facts", () => {
 		);
 		await failingWiring.settleIds();
 		expect(failingWiring.problem()).toMatch(/example-org\/infra, example-org\/scrub-holding/);
+	});
+
+	it("the startup path lists scrub while the ids resolve, refuses calls, and accepts them after the settle", async () => {
+		const wiring = createScrub(
+			wiredConfig(),
+			secrets({ "cred:scrub-pat": true, "cred:scrub-seed": true }, { "cred:scrub-seed": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA" }),
+			resolver({ "example-org/infra": 1, "example-org/scrub-holding": 2 })
+		);
+		// The catalog's listing decision is the STATIC check only: while the ids are still
+		// resolving, scrub is listed (buildCatalog would keep it).
+		const rule = { name: "scrub", mode: "write" as const, enabled: true };
+		const capability = { has: () => true, otpProblem: () => undefined, scrubProblem: wiring.listingProblem };
+		expect(unavailableReason(rule, { scrub: VALID as any, otp: { seed: "cred:otp-seed" } }, capability)).toBeUndefined();
+		// A listed agent's calls are refused while resolving — with the reason — and help works.
+		const call = (action: string) => wiring.service!.handle({ action }, { user: "repo" });
+		await expect(call("session_status")).rejects.toThrow(/unavailable right now: resolving repo ids/);
+		await expect(call("pending")).rejects.toThrow(/resolving repo ids/);
+		await expect(call("help")).resolves.toBeTruthy();
+		// The ids settle in the background: the same call is accepted, and the ids are in.
+		await wiring.settleIds();
+		await expect(call("session_status")).resolves.toEqual({ chains: [] });
+		expect(wiring.service!.repoIds()!.holdingId).toBe(2);
+	});
+
+	it("after a failed resolution scrub stays listed but every call but help refuses, naming the reason", async () => {
+		const wiring = createScrub(
+			wiredConfig(),
+			secrets({ "cred:scrub-pat": true, "cred:scrub-seed": true }, { "cred:scrub-seed": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA" }),
+			resolver({}, ["example-org/infra"])
+		);
+		const rule = { name: "scrub", mode: "write" as const, enabled: true };
+		const capability = { has: () => true, otpProblem: () => undefined, scrubProblem: wiring.listingProblem };
+		expect(unavailableReason(rule, { scrub: VALID as any, otp: { seed: "cred:otp-seed" } }, capability)).toBeUndefined();
+		await wiring.settleIds();
+		// The failure does not change the listing decision (the catalog was built already);
+		// the calls carry the reason instead.
+		expect(wiring.problem()).toMatch(/could not be resolved to repo ids: example-org\/infra/);
+		await expect(wiring.service!.handle({ action: "session_status" }, { user: "repo" })).rejects.toThrow(
+			/unavailable right now: these protected\/holding repos could not be resolved/
+		);
+		await expect(wiring.service!.handle({ action: "help" }, { user: "repo" })).resolves.toBeTruthy();
 	});
 
 	it("the wiring passes the config's cooldown to the store, and an unusable folder leaves scrub unavailable", async () => {
