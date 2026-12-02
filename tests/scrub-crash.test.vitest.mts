@@ -90,6 +90,7 @@ async function startCase(extraEnv: Record<string, string> = {}): Promise<Case> {
 	await client.connect(daemon.sockets.repo);
 	// The id check settles in the background: every scrub action refuses until it lands.
 	await awaitScrubReady(client);
+	lastFake = caseFake;
 	return { dir, fake: caseFake, daemon, client };
 }
 
@@ -593,6 +594,9 @@ describe("the crash test (design #291 §9)", () => {
 	});
 });
 
+/** The case's fake, for the waitFor's failure dump (the fake's request/response tails). */
+let lastFake: FakeGitHub | null = null;
+
 /** Poll `check` against the store file until it holds (or the deadline passes). */
 async function waitFor(check: (dir: string) => boolean, dir: string, deadlineMs = 15_000): Promise<ReturnType<typeof chainOf>> {
 	const deadline = Date.now() + deadlineMs;
@@ -607,6 +611,6 @@ async function waitFor(check: (dir: string) => boolean, dir: string, deadlineMs 
 		await new Promise((r) => setTimeout(r, 50));
 	}
 	throw new Error(
-		`the crash point never reached its pre-state; last store: ${JSON.stringify(last?.chain ?? last, null, 1).slice(0, 2000)}`
+		`the crash point never reached its pre-state; last store: ${JSON.stringify(last?.chain ?? last, null, 1).slice(0, 2000)}\nfake requests (last 10): ${lastFake?.requests.slice(-10).join(" | ") ?? "none"}\nfake responses (last 10): ${lastFake?.responses.slice(-10).join(" | ") ?? "none"}`
 	);
 }

@@ -278,6 +278,8 @@ export class FakeGitHub {
 			const out = this.route(method, url.pathname, bodyRaw);
 			if (out.status === 404) this.misses.push(`${method} ${url.pathname}`);
 			if (process.env.GH_BROKER_FAKE_TRACE === "1") console.error(`fake: ${method} ${pathname} -> ${out.status ?? 200}`);
+			this.responses.push(`${method} ${pathname} -> ${out.status ?? 200}`.slice(0, 120));
+			if (this.responses.length > 400) this.responses.splice(0, this.responses.length - 400);
 			res.writeHead(out.status ?? 200, { "content-type": "application/json" });
 			res.end(out.status === 204 ? "" : JSON.stringify(out.body ?? {}));
 		} catch (err) {
@@ -832,6 +834,8 @@ export class FakeGitHub {
 	/** Every request's method and path, capped — the teardown dump shows where a caller
 	 * stopped making progress. */
 	requests: string[] = [];
+	/** The responses the fake actually sent (method path -> status), capped the same way. */
+	responses: string[] = [];
 	private issueList(repo: FakeRepo, raw: string): unknown[] {
 		void raw;
 		const items = [...repo.issues.values()].sort((a, b) => a.number - b.number);
