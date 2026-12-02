@@ -114,6 +114,18 @@ export interface ScrubCallOutcome {
 
 export interface ScrubVerbs {
 	handle(args: Record<string, unknown>, caller: Caller): Promise<ScrubCallOutcome>;
+	/**
+	 * The router guard against other tools (design #291 §4c, N2/M4): while a chain is
+	 * unfinished, the named non-scrub WRITE is refused when its target resolves to the
+	 * chain's name or holding, when it triggers a `scrub.dispatch` workflow, when it forks
+	 * from or into a chain's name, or — for node-id writes — when the node resolves (or
+	 * cannot be resolved) to a chain's repo or holding. Reads are unaffected. Returns the
+	 * refusal message, or null to allow.
+	 */
+	guardWrite(tool: string, args: Record<string, unknown>): Promise<string | null>;
+	/** The caller's scrub sessions for `otp_status` (design §8): the same per-chain view
+	 * session_status gives, minus the token's own details. */
+	scrubSessionCounts(user: string): unknown;
 }
 
 /** What the dispatch layer runs with — today's shapes, nothing invented. */

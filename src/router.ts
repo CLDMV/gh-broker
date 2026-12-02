@@ -194,10 +194,32 @@ export class Router {
 			audit({ tool, user, decision: "deny", detail: `unavailable: ${unavailable}` });
 			throw new Error(`tool "${tool}" is not available on this broker: ${unavailable}`);
 		}
+		// The scrub's guard against other tools (design #291 §4c, N2/M4): while a chain is
+		// unfinished, non-scrub writes touching a chain's name or holding are refused. It sits
+		// BEFORE the gate, so a refused write never asks for a code, and reads pass through.
+		if (this.scrub && rule.mode === "write") {
+			const refusal = await this.scrub.guardWrite(tool, args);
+			if (refusal) {
+				audit({ tool, user, decision: "deny", detail: "scrub guard" });
+				throw new Error(refusal);
+			}
+		}
 		// otp_status needs no owner and no PAT.
 		if (tool === OTP_STATUS) {
 			audit({ tool, user, mode: rule.mode, decision: "custom", ok: true });
-			return { content: [{ type: "text", text: JSON.stringify(this.otp.status(user)) }] };
+			return {
+				content: [
+					{
+						type: "text",
+						text: JSON.stringify({
+							...(this.otp.status(user) as Record<string, unknown>),
+							// The caller's scrub sessions (design #291 §8): the same per-chain view
+							// session_status gives, so a locked-out agent can still see where a scrub stands.
+							scrubSessions: this.scrub?.scrubSessionCounts(user) ?? null
+						})
+					}
+				]
+			};
 		}
 		// The GHCR verbs authenticate with config.ghcr's own credential, never an owner's
 		// GitHub PAT, so they don't need (or touch) a config.owners entry. Only the
