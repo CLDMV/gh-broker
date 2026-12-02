@@ -163,6 +163,27 @@ describe("the router's scrub branch", () => {
 		).toMatchObject({ detail: "otp hard lock", otp: "hard-locked" });
 	});
 
+	it("the single-use gate's audit fields ride on the success and refusal rows", async () => {
+		const success = fakeHarness();
+		success.handle.mockResolvedValueOnce({ result: { opened: true }, audit: { action: "session_open" }, otp: { otp: "single-use" } });
+		await success.router.call("scrub", { action: "session_open" }, { user: "repo", connection: "c1" });
+		expect(auditLines().at(-1)).toMatchObject({ tool: "scrub", decision: "custom", ok: true, otp: "single-use" });
+		const refused = fakeHarness();
+		refused.handle.mockRejectedValueOnce(
+			new ScrubRefusal("the code was refused: bad code", { scrub: { action: "session_open" }, otp: { otp: "single-use" } })
+		);
+		await expect(refused.router.call("scrub", { action: "session_open" }, { user: "repo", connection: "c1" })).rejects.toBeInstanceOf(
+			ScrubRefusal
+		);
+		expect(auditLines().at(-1)).toMatchObject({
+			tool: "scrub",
+			decision: "deny",
+			ok: false,
+			otp: "single-use",
+			scrub: { action: "session_open" }
+		});
+	});
+
 	it("a coalesced refusal writes no audit row; a plain refusal writes deny with its scrub context", async () => {
 		const coalesced = fakeHarness();
 		coalesced.handle.mockRejectedValueOnce(
@@ -244,7 +265,7 @@ describe("the scrub service", () => {
 		const call = (action: unknown) => h.router.call("scrub", { action }, { user: "repo" });
 		// reserve and session_open are implemented now: they refuse on their arguments, not
 		// on their name. repo_delete and npm_ack are still to come.
-		await expect(call("session_open")).rejects.toThrow(/scrub session_open needs "reservationId" and "scrubToken"/);
+		await expect(call("session_open")).rejects.toThrow(/scrub session_open needs "reservationId", "session"/);
 		await expect(call("repo_delete")).rejects.toThrow(/not implemented yet/);
 		await expect(call("npm_ack")).rejects.toThrow(/not implemented yet/);
 		await expect(call("reserve")).rejects.toThrow(/scrub reserve needs a "kind"/);
