@@ -27,7 +27,7 @@ import { describe, expect, it } from "vitest";
 // last request the daemon made before going quiet.
 process.env.GH_BROKER_FAKE_TRACE = "1";
 import type { Step } from "./helpers/scrub-e2e.mts";
-import { readFileSync, rmSync } from "node:fs";
+import { readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 
 import { FakeGitHub } from "./helpers/fake-github.mts";
@@ -576,6 +576,18 @@ describe("the crash test (design #291 §9)", () => {
 					{ rebuilds: 1 }
 				);
 				expect(continued.ok, `the continuation refused: ${continued.ok ? "" : continued.error}`).toBe(true);
+				// The crashed rebuild's claim wedges the walk (its holder is dead). Root's
+				// recovery is `sudo gh-broker scrub resolve <chain> claim`; the test clears
+				// the record the same way — directly in the store, which the daemon's
+				// compare-and-swap picks up on its next read.
+				const storePath = join(c.dir, STORE);
+				const raw = JSON.parse(readFileSync(storePath, "utf8")) as {
+					scrubs: Record<string, { chains: Array<Record<string, unknown>> }>;
+				};
+				for (const scrub of Object.values(raw.scrubs))
+					for (const chainRecord of scrub.chains)
+						if (String(chainRecord.oldName).toLowerCase() === REPO.toLowerCase()) chainRecord.claim = null;
+				writeFileSync(storePath, `${JSON.stringify(raw, null, "\t")}\n`, { mode: 0o600 });
 				const rebuilt = await call(client2, "issue_rebuild", {
 					original_number: 1,
 					title: "the one issue",
