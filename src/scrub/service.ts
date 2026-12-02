@@ -456,7 +456,9 @@ export class ScrubService implements ScrubVerbs {
 	private checkSlotFree(state: ScrubState, caller: Caller): void {
 		const now = this.effectiveNow(state);
 		// A reservation past its expiry is not pending: the section's lapse clears it, and the
-		// cooldown that follows (from the expiry itself) is what this check then reports.
+		// cooldown that follows (from the expiry itself) is what this check then reports. The
+		// cooldown is honored HERE, before any lapse runs: a code generated for the expired
+		// reservation is still valid until its expiry plus the cooldown.
 		const pending = state.reservation && Date.parse(state.reservation.expiresAt) > now ? state.reservation : undefined;
 		if (pending) {
 			const r = pending;
@@ -476,6 +478,16 @@ export class ScrubService implements ScrubVerbs {
 					}
 				}
 			);
+		}
+		if (state.reservation && !pending) {
+			// The reservation has expired but the lapse has not run yet: its slot cools until
+			// the expiry it showed plus the cooldown (the lapse writes exactly that).
+			const until = Date.parse(state.reservation.expiresAt) + this.limits.cooldownSeconds * 1000;
+			if (now < until)
+				throw new ScrubRefusal(
+					`the reservation slot is cooling down until ${iso(until)}: the expired reservation's code could still be valid. Nothing was reserved.`,
+					{ scrub: { action: "reserve" } }
+				);
 		}
 		if (now < state.cooldownUntilMs) {
 			throw new ScrubRefusal(
@@ -1193,28 +1205,43 @@ export class ScrubService implements ScrubVerbs {
 			await refuse(`the session name does not match the reservation — the reserve was made for "${r.session}" (self-reported)`);
 
 		// The reads, outside the mutex (fix: up to five of them used to hold it).
+		//
+		// A CONTINUATION whose repo is GONE (the chain is past the delete — the design's
+		// crash recovery) has no live repo to re-read: the growth check and the id check are
+		// meaningless against a deleted repo, and the chain's own records are the authority.
+		// The identity read answers 404 there; for a FIRST open (or any other error) the
+		// read's failure voids as before.
 		const fullName = `${r.owner}/${r.repo}`;
-		const destruction = await this.readForOpen(
-			r.id,
-			context,
-			() => github.destructionSet(fullName, r.repoId),
-			(err) => `the destruction set could not be re-read (${err.message})`
-		);
-		const identity = await this.readForOpen(
-			r.id,
-			context,
-			() => github.identity(fullName),
-			(err) => `the repo could not be re-read at open (${err.message})`
-		);
-		if (!identity || identity.fullName.toLowerCase() !== fullName.toLowerCase())
-			await refuse(`the repo could not be re-read as ${fullName} at open`);
-		// The id is the reservation's anchor (design #291 §3): a delete and recreate of the
-		// name inside the hold must not spend the code against the squatter. (identity is
-		// defined here at runtime; the checks above refused the undefined case.)
-		if (identity!.id !== openReservation.repoId)
-			await refuse(
-				`the live repo at ${fullName} is id ${identity!.id}, not the reserved id ${openReservation.repoId} — the name changed hands since the reserve`
-			);
+		let identity: RepoIdentity | undefined;
+		try {
+			identity = await github.identity(fullName);
+		} catch (err) {
+			if (openReservation.continuation && (err as { status?: number }).status === 404) {
+				identity = undefined;
+			} else {
+				await this.voidAndRefuse(r.id, `the repo could not be re-read at open (${(err as Error).message})`, context);
+			}
+		}
+		const destruction: DestructionSet = identity
+			? await this.readForOpen(
+					r.id,
+					context,
+					() => github.destructionSet(fullName, r.repoId),
+					(err) => `the destruction set could not be re-read (${err.message})`
+				)
+			: // Nothing live to grow: the reservation's own set stands.
+				openReservation.destructionSet;
+		if (identity) {
+			if (identity.fullName.toLowerCase() !== fullName.toLowerCase()) await refuse(`the repo could not be re-read as ${fullName} at open`);
+			// The id is the reservation's anchor (design #291 §3): a delete and recreate of
+			// the name inside the hold must not spend the code against the squatter. A
+			// CONTINUATION defers to the section below — the chain's recorded NEW id is the
+			// legitimate live id after the create (design §3's re-GET on continuation).
+			if (!openReservation.continuation && identity.id !== openReservation.repoId)
+				await refuse(
+					`the live repo at ${fullName} is id ${identity.id}, not the reserved id ${openReservation.repoId} — the name changed hands since the reserve`
+				);
+		}
 		// The holding reads only when the lock is not already held: a continuation whose
 		// scrub holds the lock must not have a failed read void it for nothing.
 		const lockHeld = pre.state.scrubs[openReservation.scrubId]?.holdingLock != null;
@@ -1303,7 +1330,7 @@ export class ScrubService implements ScrubVerbs {
 		context: ScrubAudit,
 		fullName: string,
 		destruction: DestructionSet,
-		identity: RepoIdentity,
+		identity: RepoIdentity | undefined,
 		issues: number | undefined,
 		marker: { sha: string; content: HoldingMarker } | undefined,
 		maxNumber: number | undefined
@@ -1333,7 +1360,7 @@ export class ScrubService implements ScrubVerbs {
 			// The session name, exact, before the code is spent (design #291 §3b).
 			if (sessionName !== r2.session)
 				refuseHere(`the session name does not match the reservation — the reserve was made for "${r2.session}" (self-reported)`);
-			if (identity.id !== r2.repoId)
+			if (identity && identity.id !== r2.repoId && !r2.continuation)
 				refuseHere(
 					`the live repo at ${fullName} is id ${identity.id}, not the reserved id ${r2.repoId} — the name changed hands since the reserve`
 				);
@@ -1358,7 +1385,9 @@ export class ScrubService implements ScrubVerbs {
 
 			// The chain (design #291 §3/§4): a continuation resolves its own chain; a first
 			// open needs a repo with no unfinished chain anywhere.
-			const found = this.findChains(state, fullName, identity.id);
+			// The chain resolves by the live id, or — when the repo is gone (a continuation
+			// past the delete) — by the recorded name alone.
+			const found = identity ? this.findChains(state, fullName, identity.id) : this.findChains(state, fullName, -1);
 			const existing = state.scrubs[r2.scrubId];
 			let chain: ChainRecord;
 			let record: {
@@ -1377,7 +1406,7 @@ export class ScrubService implements ScrubVerbs {
 					);
 				const foundChain = mine[0]!.chain;
 				if (foundChain.agent !== caller.user) refuseHere(`the chain belongs to agent ${foundChain.agent}`);
-				if (identity.id !== foundChain.oldId && !(foundChain.newId !== null && identity.id === foundChain.newId))
+				if (identity && identity.id !== foundChain.oldId && !(foundChain.newId !== null && identity.id === foundChain.newId))
 					refuseHere(`the live repo (id ${identity.id}) is neither the chain's old id (${foundChain.oldId}) nor its new id`);
 				chain = { ...foundChain };
 				// The chain was found under this scrub, so the scrub record exists; fresh copies,
@@ -1393,8 +1422,8 @@ export class ScrubService implements ScrubVerbs {
 				// and PRs but not discussions (GraphQL-only) — the snapshot slice re-derives
 				// maxNumber at its first use and must not trust this stored value.
 				chain = {
-					oldId: identity.id,
-					oldName: identity.fullName,
+					oldId: identity!.id,
+					oldName: identity!.fullName,
 					newId: null,
 					maxNumber: maxNumber!,
 					agent: caller.user,

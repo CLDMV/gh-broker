@@ -22,6 +22,7 @@
  */
 
 import { describe, expect, it } from "vitest";
+import type { Step } from "./helpers/scrub-e2e.mts";
 import { readFileSync, rmSync } from "node:fs";
 import { join } from "node:path";
 
@@ -75,7 +76,7 @@ async function startCase(extraEnv: Record<string, string> = {}): Promise<Case> {
 		pinned: true,
 		locked: false
 	});
-	const daemon = spawnDaemon({ dir, env: daemonEnv(dir, extraEnv), fakeApi: caseFake.url.api });
+	const daemon = spawnDaemon({ dir, env: daemonEnv(dir, extraEnv), fakeApi: caseFake.url.api, echo: true });
 	await awaitSockets(daemon);
 	// A fresh store starts its cooldown (a code generated before it could still be
 	// valid) — wait it out before the first reserve.
@@ -180,7 +181,11 @@ describe("the crash test (design #291 §9)", () => {
 					reservation: before.state.reservation,
 					cooldownUntilMs: before.state.cooldownUntilMs
 				});
-				expect(afterChain).toBeUndefined();
+				// The code's spend is durable AND created the chain (phase open, no session):
+				// the design's recovery is a continuation reserve, which reopens it.
+				expect(afterChain).toBeDefined();
+				expect(afterChain.phase).toBe("open");
+				expect(afterChain.sessions).toEqual([]);
 				// The refusals still fire: session_open is refused (the code is spent — every
 				// later consume refuses, design §3b).
 				const again = await call(client2, "session_open", {
@@ -288,13 +293,22 @@ describe("the crash test (design #291 §9)", () => {
 					expect(created.ok, `repo_create refused: ${created.ok ? "" : created.error}`).toBe(false);
 					// The retry settles it: the repo is still there (the delete never ran), the
 					// one retry is allowed (design §5), and the delete lands with a fresh code.
-					const retryReserve = await call(client2, "reserve", {
-						kind: "delete",
-						owner: "example-org",
-						repo: "example-repo",
-						session: SESSION,
-						scrubToken: SCRUB_TOKEN
-					});
+					// The crashed attempt's reservation holds the slot until the expiry it showed
+					// (reservationSeconds 5 here) plus the cooldown — poll the reserve until the
+					// slot frees, which is the design's own recovery wait.
+					let retryReserve: Step = { ok: false, error: "not attempted" };
+					const retryDeadline = Date.now() + 15_000;
+					while (Date.now() < retryDeadline) {
+						retryReserve = await call(client2, "reserve", {
+							kind: "delete",
+							owner: "example-org",
+							repo: "example-repo",
+							session: SESSION,
+							scrubToken: SCRUB_TOKEN
+						});
+						if (retryReserve.ok) break;
+						await new Promise((r) => setTimeout(r, 1_000));
+					}
 					expect(retryReserve.ok, `the retry reserve refused: ${retryReserve.ok ? "" : retryReserve.error}`).toBe(true);
 					const retryId = String(
 						((retryReserve.result as { detail?: Record<string, unknown> }).detail?.reservation as Record<string, unknown> | undefined)
@@ -329,6 +343,10 @@ describe("the crash test (design #291 §9)", () => {
 			void deleteRepo({ fake: c.fake, daemon: c.daemon!, client: c.client!, scrubSeed: SCRUB_SEED, reserve: null }).catch(() => undefined);
 			const before = await waitFor((dir) => (chainOf(dir).chain.delete as Record<string, unknown>).attempted !== null, c.dir);
 			expect((before.chain.delete as Record<string, unknown>).confirmed).toBeNull();
+			// The crash point sits AFTER the delete call: wait until GitHub has answered it
+			// (the repo is gone on the fake) before the kill, so the crash really is between
+			// the delete and its record.
+			await waitFor(() => c.fake.getRepo(REPO) === undefined, c.dir);
 			await c.daemon!.kill(); // SIGKILL: GitHub answered the delete, the record has not run
 			await c.client!.close();
 			expect(c.fake.repos.get(REPO.toLowerCase())).toBeUndefined(); // the repo is GONE
