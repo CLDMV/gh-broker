@@ -7,7 +7,7 @@
  *	@Email: <Shinrai@users.noreply.github.com>
  *	-----
  *	@Last modified by: Nate Corcoran <CLDMV> (Shinrai@users.noreply.github.com)
- *	@Last modified time: 2026-11-28T22:54:18-08:00 (1795935258)
+ *	@Last modified time: 2026-12-01T22:21:30-08:00 (1796192490)
  *	-----
  *	@Copyright: Copyright (c) 2013-2026 Catalyzed Motivation Inc. All rights reserved.
  *
@@ -51,7 +51,9 @@ export {
 	DEFAULT_MAX_FAILURES,
 	DEFAULT_MAX_LOCKOUTS,
 	describeUser,
+	describeScrubUsers,
 	describeUsers,
+	scrubRecordMeaningful,
 	emptyState,
 	emptyUser,
 	formatStatus,
@@ -241,6 +243,12 @@ export interface AtomicWriteIo {
 	fchown?: (fd: number, uid: number, gid: number) => void;
 	random?: (size: number) => Buffer;
 	beforeRename?: () => void;
+	/**
+	 * fsync the containing folder after the rename, so the rename itself is durable —
+	 * temp → fsync → rename → fsync the folder, the same discipline the stores use.
+	 * Default false (the OTP state file's writer keeps today's shape).
+	 */
+	syncDir?: boolean;
 }
 
 /**
@@ -256,7 +264,7 @@ export function writeFileAtomic(
 	path: string,
 	text: string,
 	{ uid, gid, mode = 0o600 }: { uid: number; gid: number; mode?: number },
-	{ fchown = fchownSync, random = randomBytes, beforeRename }: AtomicWriteIo = {}
+	{ fchown = fchownSync, random = randomBytes, beforeRename, syncDir = false }: AtomicWriteIo = {}
 ): void {
 	const tmp = join(dirname(path), `.${basename(path)}.${random(8).toString("hex")}.tmp`);
 	const fd = openSync(tmp, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW, 0o600);
@@ -271,9 +279,24 @@ export function writeFileAtomic(
 		}
 		beforeRename?.();
 		renameSync(tmp, path);
+		if (syncDir) syncDirSync(dirname(path));
 	} catch (err) {
 		rmSync(tmp, { force: true });
 		throw err;
+	}
+}
+
+/** fsync the directory so the rename itself is durable. Best-effort, like the stores'. */
+function syncDirSync(dir: string): void {
+	try {
+		const fd = openSync(dir, "r");
+		try {
+			fsyncSync(fd);
+		} finally {
+			closeSync(fd);
+		}
+	} catch {
+		/* the file itself is already synced and renamed into place */
 	}
 }
 
