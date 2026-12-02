@@ -7,7 +7,7 @@
  *	@Email: <Shinrai@users.noreply.github.com>
  *	-----
  *	@Last modified by: Nate Corcoran <CLDMV> (Shinrai@users.noreply.github.com)
- *	@Last modified time: 2026-11-28T22:54:25-08:00 (1795935265)
+ *	@Last modified time: 2026-12-01T21:41:47-08:00 (1796190107)
  *	-----
  *	@Copyright: Copyright (c) 2013-2026 Catalyzed Motivation Inc. All rights reserved.
  *
@@ -57,7 +57,8 @@ describe("the tool manifest", () => {
 				"report_release_prs",
 				"report_security_alerts",
 				"report_unlabeled",
-				"resolve_review_thread"
+				"resolve_review_thread",
+				"scrub"
 			].sort()
 		);
 	});
@@ -86,7 +87,7 @@ describe("the tool manifest", () => {
 		}
 	});
 
-	it("names the owner mechanism per tool: creationOwner only on the repo-creating tools, none only on otp_status", () => {
+	it("names the owner mechanism per tool: creationOwner only on the repo-creating tools, none only on the owner-less verbs", () => {
 		expect(
 			Object.entries(MANIFEST)
 				.filter(([, d]) => d.owner === "creationOwner")
@@ -97,9 +98,10 @@ describe("the tool manifest", () => {
 			Object.entries(MANIFEST)
 				.filter(([, d]) => d.owner === "none")
 				.map(([n]) => n)
-		).toEqual(["otp_status"]);
+				.sort()
+		).toEqual(["otp_status", "scrub"]);
 		for (const [name, decl] of Object.entries(MANIFEST)) {
-			if (name !== "otp_status" && decl.owner !== "creationOwner") expect(decl.owner, name).toBe("extractOwner");
+			if (name !== "otp_status" && name !== "scrub" && decl.owner !== "creationOwner") expect(decl.owner, name).toBe("extractOwner");
 		}
 	});
 
@@ -115,7 +117,7 @@ describe("the tool manifest", () => {
 				.filter(([, d]) => d.kind === "verb" && d.default === "off")
 				.map(([n]) => n)
 				.sort()
-		).toEqual(["ghcr_push", "ghcr_push_status", "ghcr_tags"]);
+		).toEqual(["ghcr_push", "ghcr_push_status", "ghcr_tags", "scrub"]);
 	});
 });
 
@@ -252,9 +254,9 @@ describe("config.example.json against the manifest (the shipped config pin)", ()
 				"resolve_review_thread"
 			].sort()
 		);
-		// The 63 tools a strict host would not serve: 57 config-only forwarded tools, the
-		// 3 host-only ghcr verbs, and the 3 copilot tools (default: "off" — the daemon keeps
-		// them off via availability until enabled: true). Any drift shows up here.
+		// The 64 tools a strict host would not serve: 57 config-only forwarded tools, the
+		// 3 host-only ghcr verbs, the 3 copilot tools and scrub (default: "off" — the daemon
+		// keeps them off via availability until enabled: true). Any drift shows up here.
 		const vanished = names.filter((n) => !survivors.includes(n)).sort();
 		expect(vanished).toEqual(
 			[
@@ -317,6 +319,7 @@ describe("config.example.json against the manifest (the shipped config pin)", ()
 				"search_pull_requests",
 				"search_repositories",
 				"search_users",
+				"scrub",
 				"semantic_issue_similarity_search",
 				"sub_issue_write",
 				"update_pull_request",
