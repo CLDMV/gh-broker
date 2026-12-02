@@ -110,10 +110,10 @@ export async function readSnapshot(
 	opts: { signal?: AbortSignal; /** The diff's light read: no issue walk, no org-secret walk. */ light?: boolean } = {}
 ): Promise<SnapshotRead> {
 	const repoRes = await req(octokit, "GET /repos/{owner}/{repo}", { owner, repo, ...withSignal(opts) });
-	const d = repoRes.data as unknown as Record<string, unknown>;
-	// The owner's `type` ("Organization" | "User") drives the org-secret walk; the typed
-	// owner shape narrows to it here.
-	const ownerType = (repoRes.data.owner as { type?: unknown } | undefined)?.type;
+	// `d` is the map's typed repo shape; the merge keys below are known fields on it, so
+	// the projection reads them directly (no casts).
+	const d = repoRes.data;
+	const ownerType = repoRes.data.owner?.type;
 	const mergeKeys = [
 		"allow_squash_merge",
 		"allow_merge_commit",
@@ -128,8 +128,13 @@ export async function readSnapshot(
 		"merge_commit_message",
 		"security_and_analysis"
 	];
+	// The merge settings are known fields on the typed repo shape: read them directly,
+	// no casts, so a renamed field is a compile error rather than a silent drop.
 	const merge: Record<string, unknown> = {};
-	for (const key of mergeKeys) if (d[key] !== undefined) merge[key] = d[key];
+	const readMerge = (key: keyof typeof d): unknown => d[key];
+	for (const key of mergeKeys) {
+		if (key in d) merge[key] = readMerge(key as keyof typeof d);
+	}
 
 	const [labels, milestones, webhooks, collaborators, teams] = await Promise.all([
 		collect(octokit, "GET /repos/{owner}/{repo}/labels", { owner, repo }, opts),
