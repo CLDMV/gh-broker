@@ -7,7 +7,7 @@
  *	@Email: <Shinrai@users.noreply.github.com>
  *	-----
  *	@Last modified by: Nate Corcoran <CLDMV> (Shinrai@users.noreply.github.com)
- *	@Last modified time: 2026-11-28T22:54:21-08:00 (1795935261)
+ *	@Last modified time: 2026-12-01T21:41:43-08:00 (1796190103)
  *	-----
  *	@Copyright: Copyright (c) 2013-2026 Catalyzed Motivation Inc. All rights reserved.
  *
@@ -131,7 +131,17 @@ async function main(): Promise<void> {
 		scrub = new ScrubService(new ScrubStore(scrubStatePath(config)));
 		if (scrubProblem) console.error(`gh-broker: scrub is not exposed: ${scrubProblem}`);
 	}
-	const router = new Router(config, secrets, upstream, appAuth, gate, ghcr, undefined, scrub);
+	const router = new Router(
+		config,
+		secrets,
+		upstream,
+		appAuth,
+		gate,
+		ghcr,
+		undefined,
+		scrub,
+		config.scrub ? () => scrubProblem : undefined
+	);
 	// The availability facts over the store (design §2a's capability object): ref presence
 	// plus the OTP setup check, which decodes the stored seed and so stays host-side — and,
 	// for scrub, the id-resolution check above.

@@ -7,7 +7,7 @@
  *	@Email: <Shinrai@users.noreply.github.com>
  *	-----
  *	@Last modified by: Nate Corcoran <CLDMV> (Shinrai@users.noreply.github.com)
- *	@Last modified time: 2026-11-28T22:54:19-08:00 (1795935259)
+ *	@Last modified time: 2026-12-01T21:41:42-08:00 (1796190102)
  *	-----
  *	@Copyright: Copyright (c) 2013-2026 Catalyzed Motivation Inc. All rights reserved.
  *
@@ -37,7 +37,8 @@
 import type { ConfigLib } from "./config.ts";
 import { MANIFEST, strictPolicy, type PolicyApplication } from "./manifest.ts";
 import { isEnabled, unavailableReason, type Capability } from "./availability.ts";
-import { OTP_ARG, OTP_STATUS, SCRUB_TOOL, isGated } from "./otp-policy.ts";
+import { OTP_ARG, OTP_STATUS, isGated } from "./otp-policy.ts";
+import { SCRUB_TOOL } from "./verbs/scrub/actions.ts";
 import {
 	creationOwner,
 	dispatchCall,
