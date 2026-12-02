@@ -50,6 +50,27 @@ export const ARCHIVE_DIR = "archive";
 /** What a read returns: the state, or a marker that the file is unusable. */
 export type StoreRead = { ok: true; state: ScrubState } | { ok: false; since: string };
 
+/** How a store file stands for the CLI: ok (parses), missing, or corrupt (refused). */
+export type ScrubFileReading = { status: "ok" | "missing" | "corrupt"; state: ScrubState };
+
+/** Read a store file. A missing file is the empty state; an unparseable one is "corrupt" — the daemon fails closed on it and only `scrub reset` rewrites it. */
+export function readScrubFile(path: string, read: (path: string, encoding: "utf8") => string = readFileSync): ScrubFileReading {
+	let text: string;
+	try {
+		text = read(path, "utf8");
+	} catch (err) {
+		if ((err as NodeJS.ErrnoException).code === "ENOENT") return { status: "missing", state: emptyScrubState() };
+		throw err;
+	}
+	try {
+		const parsed = JSON.parse(text);
+		if (parseScrubState(parsed)) return { status: "ok", state: parsed as ScrubState };
+	} catch {
+		// falls through to corrupt
+	}
+	return { status: "corrupt", state: emptyScrubState() };
+}
+
 /** Identity of one version of the file on disk; any change means re-read. */
 function signature(path: string): string {
 	try {
