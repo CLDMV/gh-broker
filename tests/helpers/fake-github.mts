@@ -704,7 +704,12 @@ export class FakeGitHub {
 				};
 			if (method === "POST" && p[2] === "repos") {
 				const fullName = `${org}/${String(body.name ?? "")}`;
-				const repo = this.repo(fullName, { description: typeof body.description === "string" ? body.description : null });
+				// A newly created repo's created_at is NOW (the adoption's "created after the
+				// attempt" check reads it).
+				const repo = this.repo(fullName, {
+					description: typeof body.description === "string" ? body.description : null,
+					created_at: new Date().toISOString()
+				});
 				return { status: 201, body: { id: repo.id, full_name: fullName, private: true, created_at: repo.created_at } };
 			}
 			if (method === "GET" && p[2] === "issue-types") return { body: [] };
@@ -764,7 +769,7 @@ export class FakeGitHub {
 		}
 
 		// ---- Repo by id ---------------------------------------------------------------------
-		const byId = /^repositories\/(\d+)$/.exec(pathname);
+		const byId = /^\/repositories\/(\d+)$/.exec(pathname);
 		if (byId && method === "GET") {
 			const id = Number(byId[1]);
 			for (const repo of this.repos.values())
