@@ -181,6 +181,10 @@ export interface ChainRecord {
 	 * appends it to every rebuild and placeholder body, so a body from the agent cannot
 	 * fake a marker. Stored in the 0600 store like the scrub token's hash. */
 	nonce: string;
+	/** The number a number-consuming action has claimed and is calling upstream for (the
+	 * concurrency guard for the walk): set under the mutex with the spend, cleared on the
+	 * record or the refund. A second number-consuming call while a claim is held refuses. */
+	claim: { number: number; intent: "transfer-back" | "rebuild" | "placeholder" } | null;
 	/** original number → the rebuilt issue's node id. */
 	rebuilt: Record<string, string>;
 	/** Placeholder node ids this chain created. */
@@ -190,8 +194,10 @@ export interface ChainRecord {
 	/** The single-use steps accepted for this chain. */
 	stepsAccepted: number[];
 	/** The foreign issues the walk found at numbers it expected to fill, recorded by
-	 * `resume --accept-shift` (design #291 §4c: "the foreign node is recorded"). */
-	foreign: Array<{ nodeId: string; number: number; at: string }>;
+	 * `resume --accept-shift` (design #291 §4c: "the foreign node is recorded"). A `gone`
+	 * number (a deleted issue held it) has no node to name — the record stands without
+	 * one. */
+	foreign: Array<{ nodeId?: string; number: number; at: string }>;
 }
 
 /** The broker-held lock on the holding repo (design #291 §4a): one per scrub, no token. */
@@ -373,6 +379,8 @@ function parseChain(v: unknown): ChainRecord | undefined {
 	if (movedOut === undefined) return undefined;
 	const halt = parseHalt(v.halt);
 	if (halt === undefined) return undefined;
+	const claim = parseClaim(v.claim);
+	if (claim === undefined) return undefined;
 	if (v.npmProvenance !== undefined && typeof v.npmProvenance !== "boolean") return undefined;
 	if (!Array.isArray(v.sessions) || !v.sessions.every((s) => parseSession(s) !== undefined)) return undefined;
 	if (v.snapshot !== null && !isObject(v.snapshot)) return undefined;
@@ -415,15 +423,18 @@ function parseChain(v: unknown): ChainRecord | undefined {
 		create: v.create as ChainRecord["create"],
 		movedOut,
 		halt,
+		claim,
 		nonce: v.nonce as string,
 		rebuilt: v.rebuilt as ChainRecord["rebuilt"],
 		placeholders: [...v.placeholders],
 		foreign: Array.isArray(v.foreign)
 			? (v.foreign as unknown[]).flatMap((f) =>
-					isObject(f) && typeof (f as { nodeId?: unknown }).nodeId === "string" && typeof (f as { number?: unknown }).number === "number"
+					isObject(f) &&
+					typeof (f as { number?: unknown }).number === "number" &&
+					(typeof (f as { nodeId?: unknown }).nodeId === "string" || (f as { nodeId?: unknown }).nodeId === undefined)
 						? [
 								{
-									nodeId: (f as { nodeId: string }).nodeId,
+									...((f as { nodeId?: string }).nodeId !== undefined ? { nodeId: (f as { nodeId: string }).nodeId } : {}),
 									number: (f as { number: number }).number,
 									at: String((f as { at?: unknown }).at ?? "")
 								}
@@ -464,6 +475,16 @@ function parseMovedOut(v: unknown): ChainRecord["movedOut"] {
 		};
 	}
 	return out;
+}
+
+/** The walk's number claim: the expected number and the pending intent. */
+function parseClaim(v: unknown): ChainRecord["claim"] {
+	if (v === null || v === undefined) return null;
+	if (!isObject(v)) return undefined as never;
+	const c = v as { number?: unknown; intent?: unknown };
+	if (!isCount(c.number)) return undefined as never;
+	if (c.intent !== "transfer-back" && c.intent !== "rebuild" && c.intent !== "placeholder") return undefined as never;
+	return { number: c.number, intent: c.intent };
 }
 
 /** The halt record: the shape the resume applies must be exactly the design's. */
