@@ -295,18 +295,29 @@ describe("the share calculator", () => {
 });
 
 describe("the destruction set helpers", () => {
-	it("growth is a count that rose or a flag that turned on, among the fields both sides read", () => {
+	it("growth is a count that rose or a flag that turned on; a change to or from null counts too", () => {
 		const base = READ_SET();
 		expect(destructionGrown(base, READ_SET())).toBe(false);
 		expect(destructionGrown(base, READ_SET({ forks: 1 }))).toBe(true);
 		expect(destructionGrown(base, READ_SET({ wiki: true }))).toBe(true);
 		expect(destructionGrown(base, READ_SET({ stars: 1 }))).toBe(false); // shrinking is not growth
-		// Unread fields can't be compared and never count as growth.
-		expect(destructionGrown(READ_SET({ pullRequests: 5 }), READ_SET({ pullRequests: null }))).toBe(false);
+		// A field that became unreadable (or capped) may be hiding growth — it voids.
+		expect(destructionGrown(READ_SET({ pullRequests: 5 }), READ_SET({ pullRequests: null }))).toBe(true);
+		// A field that became readable brought growth into the open — it voids too.
+		expect(destructionGrown(READ_SET({ pullRequests: null }), READ_SET({ pullRequests: 5 }))).toBe(true);
+		// Unread on both sides: nothing to compare, no growth.
+		expect(destructionGrown(READ_SET({ pullRequests: null }), READ_SET({ pullRequests: null }))).toBe(false);
 		expect(
 			destructionGrown(
 				READ_SET({ secrets: { repo: 1, environment: null, dependabot: null, codespaces: null } }),
 				READ_SET({ secrets: { repo: 2, environment: null, dependabot: null, codespaces: null } })
+			)
+		).toBe(true);
+		// A secret count that became unreadable voids the same way.
+		expect(
+			destructionGrown(
+				READ_SET({ secrets: { repo: 1, environment: null, dependabot: null, codespaces: null } }),
+				READ_SET({ secrets: { repo: null, environment: null, dependabot: null, codespaces: null } })
 			)
 		).toBe(true);
 	});

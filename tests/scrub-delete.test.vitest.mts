@@ -109,6 +109,8 @@ function harness(seedChain: Record<string, unknown> | Array<Record<string, unkno
 	const gate = { authorizeOnce: vi.fn(() => ({ otp: "single-use" as const })), lastScrubStep: vi.fn(() => 4242) };
 	const github: ScrubGithub = {
 		identity: vi.fn(async (fullName: string) => (fullName === "example-org/repo" ? { id: 11, fullName: "example-org/repo" } : undefined)),
+		identityById: vi.fn(async (id: number) => (id === 11 ? { id: 11, fullName: "example-org/repo" } : undefined)),
+		findTransferredIssue: vi.fn(async () => undefined),
 		maxIssueNumber: vi.fn(async () => 7),
 		destructionSet: vi.fn(async () => READ_SET()),
 		readSnapshot: vi.fn(async () => ({
@@ -117,10 +119,10 @@ function harness(seedChain: Record<string, unknown> | Array<Record<string, unkno
 			issueState: {},
 			orgSecretAccess: { actions: [], dependabot: [], variables: [] }
 		})),
-		openIssues: vi.fn(async () => ({ count: 0, lowest: undefined })),
-		issueNode: vi.fn(async () => ({ nodeId: "node-4", repoId: 11 })),
+		allIssues: vi.fn(async () => ({ count: 0, lowest: undefined })),
+		issueNode: vi.fn(async () => ({ nodeId: "node-4", repoId: 11, createdAt: "2026-11-01T10:00:00Z" })),
 		transferIssueToHolding: vi.fn(async () => ({ nodeId: "n", number: 1 })),
-		transferNode: vi.fn(async () => ({ number: 9 })),
+		transferNode: vi.fn(async () => ({ number: 9, fullName: "example-org/repo" })),
 		repoNodeId: vi.fn(async () => "holding-node"),
 		holdingLabels: vi.fn(async () => []),
 		holdingMilestones: vi.fn(async () => []),
@@ -277,7 +279,7 @@ describe("the consuming reserves", () => {
 
 	it("the reserve's crash path: a delete recorded as attempted whose repo is gone confirms it", async () => {
 		const h = harness(chainFixture({ delete: { attempted: iso(T0), confirmed: null } }));
-		(h.github.identity as ReturnType<typeof vi.fn>).mockResolvedValue(undefined); // the GET 404s: the delete landed
+		(h.github.identityById as ReturnType<typeof vi.fn>).mockResolvedValue(undefined); // the ID lookup 404s: the delete landed
 		await expect(
 			h.call({ action: "reserve", kind: "delete", owner: "example-org", repo: "repo", session: "sess-1", scrubToken: "tok-1" })
 		).rejects.toThrow(/the crash recovery confirmed it.*repo_create/);
@@ -286,12 +288,32 @@ describe("the consuming reserves", () => {
 		expect(chain.delete.confirmed).not.toBeNull();
 	});
 
+	it("the reserve's crash path refuses a squatter at the old name — the ID lookup decides", async () => {
+		const h = harness(chainFixture({ delete: { attempted: iso(T0), confirmed: null } }));
+		// A squatter took the name, but the OLD REPO is gone: the crash recovery confirms.
+		(h.github.identity as ReturnType<typeof vi.fn>).mockResolvedValue({ id: 99, fullName: "example-org/repo" });
+		(h.github.identityById as ReturnType<typeof vi.fn>).mockResolvedValue(undefined);
+		await expect(
+			h.call({ action: "reserve", kind: "delete", owner: "example-org", repo: "repo", session: "sess-1", scrubToken: "tok-1" })
+		).rejects.toThrow(/the crash recovery confirmed it/);
+		expect(h.readState().scrubs!["scrub-1"]!.chains[0]!.phase).toBe("deleted");
+	});
+
 	it("the reserve's crash path allows one retry while the repo is still there", async () => {
 		const h = harness(chainFixture({ delete: { attempted: iso(T0), confirmed: null } }));
-		// identity still resolves (a 200): the retry reserve runs.
+		// The ID lookup still resolves (a 200): the retry reserve runs.
 		await expect(
 			h.call({ action: "reserve", kind: "delete", owner: "example-org", repo: "repo", session: "sess-1", scrubToken: "tok-1" })
 		).resolves.toBeTruthy();
+	});
+
+	it("a delete reserve is refused while issues remain", async () => {
+		const h = harness();
+		(h.github.allIssues as ReturnType<typeof vi.fn>).mockResolvedValue({ count: 2, lowest: 4 });
+		await expect(
+			h.call({ action: "reserve", kind: "delete", owner: "example-org", repo: "repo", session: "sess-1", scrubToken: "tok-1" })
+		).rejects.toThrow(/the repo still has 2 issue\(s\)/);
+		expect(h.readState().reservation).toBeNull();
 	});
 
 	it("the one-retry gate: the first retry reserve bumps the counter, a second is refused", async () => {
@@ -338,7 +360,7 @@ describe("repo_delete", () => {
 		expect(createdAt).not.toBeNull();
 		expect(h.gate.authorizeOnce).toHaveBeenCalledWith("repo_delete", "123456", "repo", expect.any(Number));
 		// The TOCTOU reads ran (the id, the issue count, maxNumber).
-		expect(h.github.openIssues).toHaveBeenCalledTimes(3); // the reserve's count, the check and the TOCTOU
+		expect(h.github.allIssues).toHaveBeenCalledTimes(3); // the reserve's count, the check and the TOCTOU
 		expect(h.github.maxIssueNumber).toHaveBeenCalled();
 		expect(h.github.repoDelete).toHaveBeenCalledWith("example-org/repo");
 		const state = h.readState();
@@ -354,18 +376,37 @@ describe("repo_delete", () => {
 	});
 
 	it("the §5 checks run in order and nothing is spent before the code", async () => {
+		// Check 2: the live id is not the reserved id.
+		const h0 = harness();
+		const a0 = await h0.reserveConsuming("delete");
+		(h0.github.identity as ReturnType<typeof vi.fn>).mockResolvedValue({ id: 99, fullName: "example-org/repo" });
+		await expect(h0.call(a0)).rejects.toThrow(/the live repo is id 99, not the reserved id 11/);
+		expect(h0.gate.authorizeOnce).not.toHaveBeenCalled();
+		// Check 3: the issue count (closed issues count too).
 		const h = harness(chainFixture({ movedOut: { "node-1": { originalNumber: 1, resolution: "in-holding" } } }));
-		(h.github.openIssues as ReturnType<typeof vi.fn>).mockResolvedValue({ count: 3, lowest: 4 }); // the issue-count check fails
 		const args = await h.reserveConsuming("delete");
-		await expect(h.call(args)).rejects.toThrow(/still has at least 3 open issue/);
-		expect(h.gate.authorizeOnce).not.toHaveBeenCalled(); // the code is unspent
+		(h.github.allIssues as ReturnType<typeof vi.fn>).mockResolvedValueOnce({ count: 3, lowest: 4 }); // the consume's first count read
+		await expect(h.call(args)).rejects.toThrow(/still has at least 3 issue/);
+		expect(h.gate.authorizeOnce).not.toHaveBeenCalled();
+		// Check 4: the destruction set grew.
+		const h2 = harness();
+		const args2 = await h2.reserveConsuming("delete");
+		(h2.github.destructionSet as ReturnType<typeof vi.fn>).mockResolvedValue(READ_SET({ forks: 3 }));
+		await expect(h2.call(args2)).rejects.toThrow(/destruction set grew since the reserve/);
+		expect(h2.gate.authorizeOnce).not.toHaveBeenCalled();
+		// Check 5: a provenance repo without a recorded ack.
+		const h3 = harness();
+		(h3.github.npmProvenance as ReturnType<typeof vi.fn>).mockResolvedValue({ provenance: true, packages: ["@example/pkg"] });
+		const args3 = await h3.reserveConsuming("delete");
+		await expect(h3.call(args3)).rejects.toThrow(/npm provenance and no recorded npm_ack/);
+		expect(h3.gate.authorizeOnce).not.toHaveBeenCalled();
 	});
 
 	it("a right-token refusal voids the reservation", async () => {
 		const h = harness(chainFixture({ movedOut: { "node-1": { originalNumber: 1, resolution: "in-holding" } } }));
-		(h.github.openIssues as ReturnType<typeof vi.fn>).mockResolvedValue({ count: 3, lowest: 4 });
 		const args = await h.reserveConsuming("delete");
-		await expect(h.call(args)).rejects.toThrow(/still has at least 3 open issue/);
+		(h.github.allIssues as ReturnType<typeof vi.fn>).mockResolvedValueOnce({ count: 3, lowest: 4 }); // the consume's count check
+		await expect(h.call(args)).rejects.toThrow(/still has at least 3 issue/);
 		expect(h.readState().reservation).toBeNull();
 		expect(h.readState().cooldownUntilMs).toBeGreaterThan(T0);
 	});
@@ -385,11 +426,57 @@ describe("repo_delete", () => {
 		await expect(h.call(args)).rejects.toThrow(/npm provenance and no recorded npm_ack/);
 	});
 
+	it("a 404 on the DELETE is not confirmation on its own: the record confirms by the id", async () => {
+		const h = harness();
+		const args = await h.reserveConsuming("delete");
+		(h.github.repoDelete as ReturnType<typeof vi.fn>).mockRejectedValueOnce(Object.assign(new Error("Not Found"), { status: 404 }));
+		// The pre-DELETE resolve sees the repo; the follow-up read finds it gone → confirmed.
+		(h.github.identityById as ReturnType<typeof vi.fn>)
+			.mockResolvedValueOnce({ id: 11, fullName: "example-org/repo" })
+			.mockResolvedValueOnce(undefined);
+		await expect(h.call(args)).resolves.toBeTruthy();
+		const chain = h.readState().scrubs!["scrub-1"]!.chains[0]!;
+		expect(chain.phase).toBe("deleted");
+		expect(chain.delete.confirmed).not.toBeNull();
+		// The DELETE was addressed by the id-resolved name, resolved from the old id.
+		expect(h.github.repoDelete).toHaveBeenCalledWith("example-org/repo");
+		expect(h.github.identityById).toHaveBeenCalledWith(11);
+	});
+
+	it("a failed delete with the repo still there refuses and voids — whatever the error was", async () => {
+		const h = harness();
+		const args = await h.reserveConsuming("delete");
+		(h.github.repoDelete as ReturnType<typeof vi.fn>).mockRejectedValueOnce(Object.assign(new Error("boom"), { status: 500 }));
+		// The follow-up read: the repo is still there → nothing was written.
+		await expect(h.call(args)).rejects.toThrow(/the delete failed \(boom\).*still there/);
+		expect(h.readState().reservation).toBeNull();
+		const chain = h.readState().scrubs!["scrub-1"]!.chains[0]!;
+		expect(chain.phase).toBe("moved-out");
+		expect(chain.delete.attempted).not.toBeNull();
+		expect(chain.delete.confirmed).toBeNull();
+	});
+
+	it("the delete's final write re-checks the phase under the mutex — a chain no longer in moved-out does not confirm", async () => {
+		const h = harness();
+		const args = await h.reserveConsuming("delete");
+		(h.github.repoDelete as ReturnType<typeof vi.fn>).mockImplementationOnce(async () => {
+			// While the DELETE ran, a race moved the chain out of moved-out (e.g. a recovery
+			// put it back to open). An unfinished chain is still found — the phase check trips.
+			const state = h.readState();
+			state.scrubs!["scrub-1"]!.chains[0]!.phase = "open";
+			writeScrubFile(h.statePath, state, OWNER);
+			h.store.read();
+		});
+		await expect(h.call(args)).rejects.toThrow(/not in the moved-out phase anymore.*does not confirm/);
+		const chain = h.readState().scrubs!["scrub-1"]!.chains[0]!;
+		expect(chain.phase).toBe("open"); // the record did not confirm
+	});
+
 	it("the TOCTOU re-check refuses a grown issue count, a grown maxNumber or a changed id", async () => {
 		const h = harness();
 		const args = await h.reserveConsuming("delete");
 		// The reserve already consumed the default mock; the §5 check and the TOCTOU follow.
-		(h.github.openIssues as ReturnType<typeof vi.fn>)
+		(h.github.allIssues as ReturnType<typeof vi.fn>)
 			.mockResolvedValueOnce({ count: 0, lowest: undefined }) // the §5 check
 			.mockResolvedValueOnce({ count: 2, lowest: 4 }); // the TOCTOU re-check
 		await expect(h.call(args)).rejects.toThrow(/TOCTOU re-check refuses the delete/);
@@ -412,10 +499,9 @@ describe("repo_delete", () => {
 	it("the consume's crash path: an attempted delete whose GET now 404s confirms without deleting", async () => {
 		const h = harness(chainFixture({ delete: { attempted: iso(T0), confirmed: null } }));
 		const args = await h.reserveConsuming("delete"); // a 200: the retry reserve runs
-		// The consume's identity reads: the §5 check sees the repo, the crash check 404s.
-		(h.github.identity as ReturnType<typeof vi.fn>)
-			.mockResolvedValueOnce({ id: 11, fullName: "example-org/repo" })
-			.mockResolvedValueOnce(undefined);
+		// The consume's reads: the §5 identity sees the repo, the crash check's ID lookup 404s.
+		(h.github.identity as ReturnType<typeof vi.fn>).mockResolvedValueOnce({ id: 11, fullName: "example-org/repo" });
+		(h.github.identityById as ReturnType<typeof vi.fn>).mockResolvedValueOnce(undefined);
 		await expect(h.call(args)).rejects.toThrow(/the crash recovery confirmed it/);
 		const chain = h.readState().scrubs!["scrub-1"]!.chains[0]!;
 		expect(chain.phase).toBe("deleted");

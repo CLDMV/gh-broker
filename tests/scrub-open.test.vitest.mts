@@ -657,7 +657,7 @@ describe("the holding lock", () => {
 		const h = harness();
 		(h.github.holdingIssues as ReturnType<typeof vi.fn>).mockResolvedValueOnce(3);
 		const args = await h.reserveThenOpen();
-		await expect(h.call(args, h.caller)).rejects.toThrow(/has at least 3 open issue/);
+		await expect(h.call(args, h.caller)).rejects.toThrow(/has at least 3 issue/);
 		expect(h.readState().reservation).toBeNull();
 	});
 

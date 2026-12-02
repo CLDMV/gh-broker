@@ -28,6 +28,7 @@ describe("the broker-wide write pacer", () => {
 		const sleeps: number[] = [];
 		const pacer = new Pacer(
 			500,
+			2,
 			() => clock.t,
 			async (ms) => {
 				sleeps.push(ms);
@@ -40,10 +41,44 @@ describe("the broker-wide write pacer", () => {
 		expect(sleeps).toEqual([7_200]);
 	});
 
+	it("the interval is the LARGER of the cap's interval and pacingSeconds", async () => {
+		const clock = { t: 1_000_000 };
+		const sleeps: number[] = [];
+		// A cap of 500/h wants 7.2 s; pacingSeconds of 10 demands 10 s — the larger wins.
+		const pacer = new Pacer(
+			500,
+			10,
+			() => clock.t,
+			async (ms) => {
+				sleeps.push(ms);
+				clock.t += ms;
+			}
+		);
+		await pacer.acquire();
+		await pacer.acquire();
+		expect(sleeps).toEqual([10_000]);
+		// And the cap can win: 3600/h (1 s) against pacingSeconds of 2.
+		const clock2 = { t: 1_000_000 };
+		const sleeps2: number[] = [];
+		const pacer2 = new Pacer(
+			3600,
+			2,
+			() => clock2.t,
+			async (ms) => {
+				sleeps2.push(ms);
+				clock2.t += ms;
+			}
+		);
+		await pacer2.acquire();
+		await pacer2.acquire();
+		expect(sleeps2).toEqual([2_000]);
+	});
+
 	it("does not wait when enough time has passed since the last write", async () => {
 		const clock = { t: 1_000_000 };
 		const pacer = new Pacer(
 			500,
+			2,
 			() => clock.t,
 			async (ms) => {
 				clock.t += ms;
@@ -61,6 +96,7 @@ describe("the broker-wide write pacer", () => {
 		const clock = { t: 1_000_000 };
 		const pacer = new Pacer(
 			500,
+			2,
 			() => clock.t,
 			async (ms) => {
 				clock.t += ms;
@@ -76,9 +112,10 @@ describe("the broker-wide write pacer", () => {
 		expect(clock.t).toBe(1_000_000 + 14_400);
 	});
 
-	it("passes writes straight through with a cap of zero (a mis-set cap never wedges)", async () => {
+	it("passes writes straight through with a cap of zero and no pacing (a mis-set cap never wedges)", async () => {
 		const clock = { t: 1_000_000 };
 		const pacer = new Pacer(
+			0,
 			0,
 			() => clock.t,
 			async () => {
@@ -88,5 +125,22 @@ describe("the broker-wide write pacer", () => {
 		await pacer.acquire();
 		await pacer.acquire();
 		expect(clock.t).toBe(1_000_000);
+	});
+
+	it("a zero cap still honours pacingSeconds", async () => {
+		const clock = { t: 1_000_000 };
+		const sleeps: number[] = [];
+		const pacer = new Pacer(
+			0,
+			2,
+			() => clock.t,
+			async (ms) => {
+				sleeps.push(ms);
+				clock.t += ms;
+			}
+		);
+		await pacer.acquire();
+		await pacer.acquire();
+		expect(sleeps).toEqual([2_000]);
 	});
 });
