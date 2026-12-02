@@ -24,14 +24,15 @@ import { describe, it, expect, vi } from "vitest";
 import { readDestructionSet } from "../src/core/verbs/scrub/destruction.ts";
 import { maxIssueNumber } from "../src/core/verbs/scrub/max-number.ts";
 import { HOLDING_MARKER, holdingIssueCount, readHoldingMarker, writeHoldingMarker } from "../src/core/verbs/scrub/holding-lock.ts";
+import { scrubGithub } from "../src/scrub/github.ts";
 
-/** A fake Octokit that answers by route. */
+/** A fake Octokit that answers by route; a function answer receives the request params. */
 const octokit = (routes: Record<string, unknown>): any => ({
-	request: vi.fn(async (route: string) => {
+	request: vi.fn(async (route: string, params: Record<string, unknown>) => {
 		const answer = routes[route];
 		if (answer === undefined) throw Object.assign(new Error(`unexpected route ${route}`), { status: 500 });
 		if (answer instanceof Error) throw answer;
-		return { data: answer };
+		return { data: typeof answer === "function" ? (answer as (p: Record<string, unknown>) => unknown)(params) : answer };
 	})
 });
 
@@ -68,6 +69,54 @@ describe("the destruction-set read", () => {
 		const bare = await readDestructionSet(sparse, "example-org", "repo");
 		expect(bare.wiki).toBe(false);
 		expect(bare.stars).toBeNull();
+	});
+});
+
+describe("the open-issue count", () => {
+	it("paginates past an all-PR page — a page of 100 PRs is not zero issues", async () => {
+		const prPage = Array.from({ length: 100 }, (_, i) => ({ number: i + 1, pull_request: { url: `x/${i}` } }));
+		const ok = octokit({
+			"GET /repos/{owner}/{repo}/issues": (params: Record<string, unknown>) => {
+				const page = Number(params.page ?? 1);
+				if (page === 1) return prPage;
+				return [{ number: 101 }]; // one real issue after 100 PRs
+			}
+		});
+		await expect(holdingIssueCount(ok, "example-org", "repo")).resolves.toBe(1);
+		expect(ok.request).toHaveBeenCalledTimes(2);
+	});
+
+	it("stops at a short page and reports a lower bound past the page cap", async () => {
+		const ok = octokit({
+			"GET /repos/{owner}/{repo}/issues": (params: Record<string, unknown>) =>
+				Number(params.page ?? 1) < 3 ? Array.from({ length: 100 }, (_, i) => ({ number: i })) : [{ number: 1 }]
+		});
+		await expect(holdingIssueCount(ok, "example-org", "repo")).resolves.toBe(201);
+		// 10 full pages: the walk stops and reports the partial count, a lower bound.
+		const full = octokit({ "GET /repos/{owner}/{repo}/issues": () => Array.from({ length: 100 }, (_, i) => ({ number: i })) });
+		await expect(holdingIssueCount(full, "example-org", "repo")).resolves.toBe(1000);
+		expect(full.request).toHaveBeenCalledTimes(10);
+	});
+});
+
+describe("the daemon implementation bounds its reads", () => {
+	const capture: Array<Record<string, unknown>> = [];
+	const fake = (): any => ({
+		request: vi.fn(async (route: string, params: Record<string, unknown>) => {
+			capture.push({ route, ...params });
+			if (route.includes("repos/{owner}/{repo}/issues")) return { data: [] };
+			if (route === "GET /repos/{owner}/{repo}") return { data: { id: 1, full_name: "example-org/holding" } };
+			return { data: [] };
+		})
+	});
+
+	it("passes an abort signal when a timeout is configured, and none when it is not", async () => {
+		const bounded = scrubGithub(fake, "example-org/holding", { timeoutMs: 5_000 });
+		await bounded.holdingIssues();
+		expect("signal" in capture.at(-1)!).toBe(true);
+		const unbounded = scrubGithub(fake, "example-org/holding");
+		await unbounded.identity("example-org/holding");
+		expect("signal" in capture.at(-1)!).toBe(false);
 	});
 });
 

@@ -268,7 +268,7 @@ describe("the scrub availability facts", () => {
 		await expect(call("help")).resolves.toBeTruthy();
 		// The ids settle in the background: the same call is accepted, and the ids are in.
 		await wiring.settleIds();
-		await expect(call("session_status")).resolves.toEqual({ chains: [] });
+		await expect(call("session_status")).resolves.toMatchObject({ result: { chains: [] } });
 		expect(wiring.service!.repoIds()!.holdingId).toBe(2);
 	});
 
