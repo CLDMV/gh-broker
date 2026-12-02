@@ -7,7 +7,7 @@
  *	@Email: <Shinrai@users.noreply.github.com>
  *	-----
  *	@Last modified by: Nate Corcoran <CLDMV> (Shinrai@users.noreply.github.com)
- *	@Last modified time: 2026-12-01T21:41:41-08:00 (1796190101)
+ *	@Last modified time: 2026-12-01T22:21:31-08:00 (1796192491)
  *	-----
  *	@Copyright: Copyright (c) 2013-2026 Catalyzed Motivation Inc. All rights reserved.
  *
@@ -189,8 +189,9 @@ const isPositiveInt = (v: unknown): v is number => typeof v === "number" && Numb
 
 /**
  * Validate config.scrub (design #291 §7). Refused: any empty `agents`, a missing or
- * non-"cred:" `credential` or `otpSeed`, and a `dispatch` entry without an input
- * allowlist. `holdingRepo`/`protectedRepos` are optional here — names that can't be
+ * non-"cred:" `credential` or `otpSeed`, a `dispatch` entry without an input allowlist,
+ * and a missing `holdingRepo` or `protectedRepos` — both are required, since an
+ * unprotected repo would fail open exactly where protection matters. Names that can't be
  * resolved to repo ids make scrub unavailable instead (availability.ts). Omitted numeric
  * fields take {@link SCRUB_DEFAULTS}.
  */
@@ -211,13 +212,13 @@ export function parseScrubConfig(raw: unknown): ScrubConfig {
 	if (s.otpSeed === s.credential)
 		throw new Error("config.scrub.otpSeed: must be a separate credential from scrub.credential (the scrub seed is its own seed)");
 
-	if (s.holdingRepo !== undefined && (typeof s.holdingRepo !== "string" || !/^[^/\s]+\/[^/\s]+$/.test(s.holdingRepo))) {
-		throw new Error('config.scrub.holdingRepo: must be "owner/name"');
+	// Both are required: the holding repo is where the issues move through, and an
+	// unlisted-but-unprotected repo would fail open exactly where protection matters.
+	if (typeof s.holdingRepo !== "string" || !/^[^/\s]+\/[^/\s]+$/.test(s.holdingRepo)) {
+		throw new Error('config.scrub.holdingRepo: required, "owner/name"');
 	}
-	if (s.protectedRepos !== undefined) {
-		if (!Array.isArray(s.protectedRepos) || !s.protectedRepos.every((r) => typeof r === "string" && /^[^/\s]+\/[^/\s]+$/.test(r))) {
-			throw new Error('config.scrub.protectedRepos: must be an array of "owner/name" strings');
-		}
+	if (!Array.isArray(s.protectedRepos) || !s.protectedRepos.every((r) => typeof r === "string" && /^[^/\s]+\/[^/\s]+$/.test(r))) {
+		throw new Error('config.scrub.protectedRepos: required, an array of "owner/name" strings');
 	}
 
 	const numbers = { ...SCRUB_DEFAULTS } as Record<string, number>;
@@ -269,8 +270,8 @@ export function parseScrubConfig(raw: unknown): ScrubConfig {
 		agents,
 		credential: s.credential,
 		otpSeed: s.otpSeed,
-		...(typeof s.holdingRepo === "string" ? { holdingRepo: s.holdingRepo } : {}),
-		...(Array.isArray(s.protectedRepos) ? { protectedRepos: s.protectedRepos as string[] } : {}),
+		holdingRepo: s.holdingRepo as string,
+		protectedRepos: s.protectedRepos as string[],
 		...numbers,
 		...(dispatch ? { dispatch } : {})
 	};

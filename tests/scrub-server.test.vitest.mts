@@ -7,7 +7,7 @@
  *	@Email: <Shinrai@users.noreply.github.com>
  *	-----
  *	@Last modified by: Nate Corcoran <CLDMV> (Shinrai@users.noreply.github.com)
- *	@Last modified time: 2026-12-01T21:41:48-08:00 (1796190108)
+ *	@Last modified time: 2026-12-01T22:21:38-08:00 (1796192498)
  *	-----
  *	@Copyright: Copyright (c) 2013-2026 Catalyzed Motivation Inc. All rights reserved.
  *
@@ -24,7 +24,7 @@ import { describe, it, expect, vi, beforeEach, afterEach, afterAll } from "vites
 import { connect, type Socket } from "node:net";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { startServer } from "../src/server.ts";
+import { startServer, splitPerAgentTools } from "../src/server.ts";
 import { Router } from "../src/router.ts";
 import { ScrubService } from "../src/scrub/service.ts";
 import { ScrubStore } from "../src/scrub/store.ts";
@@ -111,6 +111,24 @@ afterAll(() => {
 	rmSync(ROOT, { recursive: true, force: true });
 });
 
+describe("the per-agent catalog wiring (the split index.ts serves)", () => {
+	it("moves the scrub tool out of the shared catalog and serves it only to the listed agents", () => {
+		const catalog = [
+			{ name: "otp_status", description: "x", inputSchema: { type: "object" } },
+			{ name: "scrub", description: SCRUB_DESCRIPTION, inputSchema: SCRUB_SCHEMA }
+		];
+		const { shared, extraToolsFor } = splitPerAgentTools(catalog, ["repo"]);
+		expect(shared.map((t) => t.name)).toEqual(["otp_status"]);
+		expect(extraToolsFor("repo").map((t) => t.name)).toEqual(["scrub"]);
+		expect(extraToolsFor("other")).toEqual([]);
+		// No scrub section: nobody gets it — scrub leaves the shared catalog and is never
+		// appended, which is the fail-closed default when nothing lists it.
+		const none = splitPerAgentTools(catalog, undefined);
+		expect(none.shared.map((t) => t.name)).toEqual(["otp_status"]);
+		expect(none.extraToolsFor("repo")).toEqual([]);
+	});
+});
+
 describe("the scrub tool over the socket", () => {
 	it("is listed only for a listed user, and refused for everyone else before any OTP handling", async () => {
 		const h = setup();
@@ -151,6 +169,10 @@ describe("the scrub tool over the socket", () => {
 		await init(first);
 		const firstList = JSON.stringify(await first.request("tools/list", {}));
 		const firstHelp = JSON.stringify(await first.request("tools/call", { name: "scrub", arguments: { action: "help" } }));
+		const firstStatus = JSON.stringify(await first.request("tools/call", { name: "scrub", arguments: { action: "session_status" } }));
+		const firstPending = JSON.stringify(await first.request("tools/call", { name: "scrub", arguments: { action: "pending" } }));
+		// An error response too: an unimplemented action refuses over the same connection.
+		const firstError = JSON.stringify(await first.request("tools/call", { name: "scrub", arguments: { action: "session_open" } }));
 		const second = await client(join(h.dir, "agents", "repo.sock"));
 		await init(second);
 		const secondHelp = JSON.stringify(await second.request("tools/call", { name: "scrub", arguments: { action: "help" } }));
@@ -158,12 +180,13 @@ describe("the scrub tool over the socket", () => {
 		await init(third);
 		const refused = JSON.stringify(await third.request("tools/call", { name: "scrub", arguments: { action: "help" } }));
 		for (const call of spy.mock.calls) seen.push((call[1] as { connection?: string }).connection);
-		// Only the listed user's connections reach the service; the unlisted one is refused
-		// before it. Each of those got its own id.
-		expect(seen).toHaveLength(2);
-		expect(new Set(seen).size).toBe(2);
-		for (const id of seen) {
-			for (const text of [firstList, firstHelp, secondHelp, refused]) {
+		// Only the listed user's connections reach the service (the unlisted one is refused
+		// before it); five calls over two connections, each connection its own id.
+		expect(seen).toHaveLength(5);
+		const connections = [...new Set(seen)];
+		expect(connections).toHaveLength(2);
+		for (const id of connections) {
+			for (const text of [firstList, firstHelp, firstStatus, firstPending, firstError, secondHelp, refused]) {
 				expect(text, id!).not.toContain(id!);
 				expect(text, id!.slice(0, 8)).not.toContain(id!.slice(0, 8));
 			}

@@ -7,7 +7,7 @@
  *	@Email: <Shinrai@users.noreply.github.com>
  *	-----
  *	@Last modified by: Nate Corcoran <CLDMV> (Shinrai@users.noreply.github.com)
- *	@Last modified time: 2026-12-01T21:41:44-08:00 (1796190104)
+ *	@Last modified time: 2026-12-01T22:21:33-08:00 (1796192493)
  *	-----
  *	@Copyright: Copyright (c) 2013-2026 Catalyzed Motivation Inc. All rights reserved.
  *
@@ -26,17 +26,23 @@ import type { Caller } from "../types.ts";
 import type { ScrubVerbs } from "../router-core.ts";
 import { SCRUB_ACTIONS, SCRUB_ACTION_ARG, SCRUB_ACTION_NAMES } from "../core/verbs/scrub/actions.ts";
 import type { ScrubStore } from "./store.ts";
+import type { ScrubRepoIds } from "./setup.ts";
 
 /**
  * The daemon's concrete scrub service — the host implementation of the {@link ScrubVerbs}
- * seam. It owns the store; the actions that mutate it land in their own slices and run
- * under the store mutex ({@link ScrubStore.run}) with a synchronous write.
+ * seam. It owns the store, and works by repo id (design #291 §3): the resolved identities
+ * arrive through `repoIds` once the startup id check settles, and every later slice reads
+ * them from there, never by name. The actions that mutate the store land in their own
+ * slices and run under the store mutex ({@link ScrubStore.run}) with a synchronous write.
  */
 export class ScrubService implements ScrubVerbs {
-	private readonly store: ScrubStore;
+	readonly store: ScrubStore;
+	/** The resolved identities, or undefined until the startup id check settles. */
+	readonly repoIds: () => ScrubRepoIds | undefined;
 
-	constructor(store: ScrubStore) {
+	constructor(store: ScrubStore, repoIds: () => ScrubRepoIds | undefined = () => undefined) {
 		this.store = store;
+		this.repoIds = repoIds;
 	}
 
 	async handle(rawArgs: Record<string, unknown>, _: Caller): Promise<unknown> {

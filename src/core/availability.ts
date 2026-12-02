@@ -7,7 +7,7 @@
  *	@Email: <Shinrai@users.noreply.github.com>
  *	-----
  *	@Last modified by: Nate Corcoran <CLDMV> (Shinrai@users.noreply.github.com)
- *	@Last modified time: 2026-12-01T21:41:41-08:00 (1796190101)
+ *	@Last modified time: 2026-12-01T22:21:31-08:00 (1796192491)
  *	-----
  *	@Copyright: Copyright (c) 2013-2026 Catalyzed Motivation Inc. All rights reserved.
  *
@@ -81,7 +81,7 @@ export interface Capability {
 
 export function unavailableReason(
 	rule: ToolRule,
-	config: Pick<Config, "npm" | "ghcr" | "scrub">,
+	config: Pick<Config, "npm" | "ghcr" | "scrub" | "otp">,
 	capability: Capability
 ): string | undefined {
 	if (!isEnabled(rule)) {
@@ -106,6 +106,10 @@ export function unavailableReason(
 	// so the reason comes from the injected check.
 	if (rule.name === SCRUB_TOOL) {
 		if (!config.scrub) return 'the scrub integration is not configured (add a "scrub" section to the config)';
+		// The scrub tool shares the OTP gate's hard lock (design #291 §1): without the OTP
+		// gate there is no lock state to share, so scrub is unavailable like the gated tools.
+		if (!config.otp)
+			return "scrub shares the OTP gate's hard lock, but OTP is not set up on this broker (no config.otp); set OTP up first (re-run the installer)";
 		return capability.scrubProblem?.();
 	}
 	// A gated tool can only run once OTP is set up; until then it's hidden like the others.

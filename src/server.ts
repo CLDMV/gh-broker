@@ -7,7 +7,7 @@
  *	@Email: <Shinrai@users.noreply.github.com>
  *	-----
  *	@Last modified by: Nate Corcoran <CLDMV> (Shinrai@users.noreply.github.com)
- *	@Last modified time: 2026-11-28T22:54:21-08:00 (1795935261)
+ *	@Last modified time: 2026-12-01T22:21:33-08:00 (1796192493)
  *	-----
  *	@Copyright: Copyright (c) 2013-2026 Catalyzed Motivation Inc. All rights reserved.
  *
@@ -24,6 +24,7 @@ import pkg from "../package.json" with { type: "json" };
 import type { Config } from "./types.ts";
 import type { Router } from "./router.ts";
 import { agentsDir, parseAgentGroups, type Agent } from "./agents.ts";
+import { SCRUB_TOOL } from "./otp/policy.ts";
 
 const SERVER_INFO = { name: "gh-broker", version: pkg.version };
 
@@ -47,6 +48,20 @@ export interface ServerOptions {
  */
 function connectionId(): string {
 	return randomBytes(16).toString("hex");
+}
+
+/**
+ * The per-agent catalog wiring (design #291 §1), as index.ts serves it: the scrub tool
+ * comes out of the shared catalog and is appended only on the sockets of the users
+ * `agents` lists. With no agent list (no config.scrub) nothing is ever appended.
+ */
+export function splitPerAgentTools(
+	catalog: Tool[],
+	agents: string[] | undefined
+): { shared: Tool[]; extraToolsFor: (user: string) => Tool[] } {
+	const scrubTools = catalog.filter((t) => t.name === SCRUB_TOOL);
+	const shared = catalog.filter((t) => t.name !== SCRUB_TOOL);
+	return { shared, extraToolsFor: (user) => (agents?.includes(user) ? scrubTools : []) };
 }
 
 /**

@@ -7,7 +7,7 @@
  *	@Email: <Shinrai@users.noreply.github.com>
  *	-----
  *	@Last modified by: Nate Corcoran <CLDMV> (Shinrai@users.noreply.github.com)
- *	@Last modified time: 2026-12-01T22:00:05-08:00 (1796191205)
+ *	@Last modified time: 2026-12-01T22:21:38-08:00 (1796192498)
  *	-----
  *	@Copyright: Copyright (c) 2013-2026 Catalyzed Motivation Inc. All rights reserved.
  *
@@ -27,7 +27,7 @@ import { loadConfig } from "../src/config.ts";
 import { parseConfigLib, parseScrubConfig, SCRUB_DEFAULTS } from "../src/core/config.ts";
 import { DEFAULT_DISABLED, isEnabled, unavailableReason } from "../src/core/availability.ts";
 import { isGated } from "../src/core/otp-policy.ts";
-import { scrubSetupProblem } from "../src/scrub/setup.ts";
+import { cheapScrubProblem, createScrub } from "../src/scrub/setup.ts";
 import { repoIdentity, splitFullName } from "../src/core/verbs/scrub/repo-id.ts";
 
 const ROOT = join(process.cwd(), "tmp", "scrub-config-tests");
@@ -102,8 +102,10 @@ describe("parseScrubConfig", () => {
 	});
 
 	it("refuses malformed names and numbers", () => {
-		expect(() => parseScrubConfig({ ...VALID, holdingRepo: "no-slash" })).toThrow(/holdingRepo: must be "owner\/name"/);
-		expect(() => parseScrubConfig({ ...VALID, protectedRepos: ["a/b", "c"] })).toThrow(/protectedRepos/);
+		expect(() => parseScrubConfig({ ...VALID, holdingRepo: "no-slash" })).toThrow(/holdingRepo: required, "owner\/name"/);
+		expect(() => parseScrubConfig({ ...VALID, holdingRepo: undefined })).toThrow(/holdingRepo: required/);
+		expect(() => parseScrubConfig({ ...VALID, protectedRepos: undefined })).toThrow(/protectedRepos: required/);
+		expect(() => parseScrubConfig({ ...VALID, protectedRepos: ["a/b", "c"] })).toThrow(/protectedRepos: required/);
 		expect(() => parseScrubConfig({ ...VALID, maxOps: -1 })).toThrow(/maxOps: must be a positive integer/);
 		expect(() => parseScrubConfig({ ...VALID, cooldownSeconds: 1.5 })).toThrow(/cooldownSeconds/);
 	});
@@ -133,99 +135,149 @@ describe("the scrub tool rule", () => {
 		expect(unavailableReason(rule, {}, capability)).toMatch(/disabled by default; set "enabled": true/);
 	});
 
-	it("is unavailable without config.scrub, or with unresolved ids", () => {
+	it("is unavailable without config.scrub, without config.otp, or with unresolved ids", () => {
 		const enabled = { name: "scrub", mode: "write" as const, enabled: true };
 		expect(unavailableReason(enabled, {}, { has: () => true })).toMatch(/the scrub integration is not configured/);
-		expect(unavailableReason(enabled, { scrub: VALID as any }, { has: () => true, scrubProblem: () => "holding repo missing" })).toBe(
-			"holding repo missing"
+		// The hard lock is shared with the OTP gate: without it there is no lock state to share.
+		expect(unavailableReason(enabled, { scrub: VALID as any }, { has: () => true })).toMatch(
+			/OTP is not set up on this broker \(no config\.otp\)/
 		);
-		expect(unavailableReason(enabled, { scrub: VALID as any }, { has: () => true })).toBeUndefined();
+		expect(
+			unavailableReason(
+				enabled,
+				{ scrub: VALID as any, otp: { seed: "cred:otp-seed" } },
+				{ has: () => true, scrubProblem: () => "holding repo missing" }
+			)
+		).toBe("holding repo missing");
+		expect(unavailableReason(enabled, { scrub: VALID as any, otp: { seed: "cred:otp-seed" } }, { has: () => true })).toBeUndefined();
 	});
 });
 
 describe("the scrub availability facts", () => {
-	const config = (over: Record<string, unknown> = {}): any => ({ scrub: { ...VALID, ...over } });
+	const config = (over: Record<string, unknown> = {}): any => ({
+		scrub: { ...VALID, ...over },
+		otp: { seed: "cred:otp-seed" }
+	});
 	const secrets = (stored: Record<string, boolean>, values: Record<string, string> = {}): any => ({
 		has: (ref: string) => stored[ref] ?? false,
 		resolve: (ref: string) => values[ref] ?? ""
 	});
+	// The wiring constructs the store, so its config carries a state path the test can write.
+	const wiredConfig = (): any => {
+		const cfg = config();
+		cfg.otp.statePath = join(mkdtempSync(join(ROOT, "wired-")), "otp-state.json");
+		return cfg;
+	};
 	const resolver = (result: Record<string, number | undefined>, fail: string[] = []): any =>
 		vi.fn(async (name: string) => {
 			if (fail.includes(name)) throw new Error("network down");
 			return result[name];
 		});
 
-	it("is undefined with no config.scrub (availability reports not-configured itself)", async () => {
-		await expect(scrubSetupProblem({} as any, secrets({}), resolver({}))).resolves.toBeUndefined();
+	it("is undefined with no config.scrub (availability reports not-configured itself)", () => {
+		expect(cheapScrubProblem({} as any, secrets({}))).toBeUndefined();
 	});
 
-	it("names the unstored credential, the unstored seed and the undecodable seed", async () => {
-		await expect(scrubSetupProblem(config(), secrets({})), "no credential").resolves.toMatch(/credential "scrub-pat" is not stored/);
-		await expect(scrubSetupProblem(config(), secrets({ "cred:scrub-pat": true })), "no seed").resolves.toMatch(
-			/OTP seed credential "scrub-seed" is not stored/
+	it("requires config.otp: the hard lock is shared with the OTP gate", () => {
+		const { otp, ...withoutOtp } = config();
+		expect(cheapScrubProblem(withoutOtp, secrets({}))).toMatch(/OTP is not set up on this broker \(no config\.otp\)/);
+	});
+
+	it("names the unstored credential with the installer command, and the unstored seed with the setup command", () => {
+		expect(cheapScrubProblem(config(), secrets({}))).toMatch(
+			/credential "scrub-pat" is not stored \(store it with the installer's --secret flag: sudo gh-broker install --secret scrub-pat=<PAT>\)/
 		);
-		await expect(
-			scrubSetupProblem(config(), secrets({ "cred:scrub-pat": true, "cred:scrub-seed": true }, { "cred:scrub-seed": "not base32!" })),
-			"bad seed"
-		).resolves.toMatch(/is not valid base32/);
+		expect(cheapScrubProblem(config(), secrets({ "cred:scrub-pat": true }))).toMatch(
+			/OTP seed credential "scrub-seed" is not stored \(run: sudo gh-broker otp setup --scrub\)/
+		);
 	});
 
-	it("names every protected or holding repo that cannot be resolved to an id", async () => {
-		const resolve = resolver({ "example-org/infra": 12, "example-org/scrub-holding": undefined });
-		await expect(
-			scrubSetupProblem(
-				config(),
-				secrets({ "cred:scrub-pat": true, "cred:scrub-seed": true }, { "cred:scrub-seed": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA" }),
-				resolve
-			)
-		).resolves.toMatch(/could not be resolved to repo ids: example-org\/scrub-holding, example-org\/scrub-holding/);
-		expect(resolve).toHaveBeenCalledTimes(3); // both protectedRepos entries and the holding repo
-		const failing = resolver({}, ["example-org/infra"]);
-		await expect(
-			scrubSetupProblem(
-				config(),
-				secrets({ "cred:scrub-pat": true, "cred:scrub-seed": true }, { "cred:scrub-seed": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA" }),
-				failing
-			)
-		).resolves.toMatch(/example-org\/infra, example-org\/scrub-holding/);
+	it("names the undecodable seed", () => {
+		expect(
+			cheapScrubProblem(config(), secrets({ "cred:scrub-pat": true, "cred:scrub-seed": true }, { "cred:scrub-seed": "not base32!" }))
+		).toMatch(/is not valid base32/);
 	});
 
-	it("refuses a scrub seed whose decoded key equals the main OTP seed's, under different refs", async () => {
+	it("refuses a scrub seed whose decoded key equals the main OTP seed's, under different refs", () => {
 		const same = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
-		const secrets = {
+		const shared = {
 			has: () => true,
 			resolve: (ref: string) => (ref === "cred:scrub-seed" || ref === "cred:otp-seed" ? same : "")
 		};
-		await expect(
-			scrubSetupProblem(
-				{ scrub: VALID, otp: { seed: "cred:otp-seed" } } as any,
-				secrets,
-				resolver({ "example-org/infra": 1, "example-org/scrub-holding": 2 })
-			)
-		).resolves.toMatch(/holds the same key as config\.otp\.seed/);
-		// A different key under the other ref passes (the earlier tests cover the rest).
+		expect(cheapScrubProblem(config(), shared)).toMatch(/holds the same key as config\.otp\.seed/);
+		// A different key under the other ref passes.
 		const different = {
-			...secrets,
+			has: () => true,
 			resolve: (ref: string) => (ref === "cred:scrub-seed" ? "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB" : same)
 		};
-		await expect(
-			scrubSetupProblem(
-				{ scrub: VALID, otp: { seed: "cred:otp-seed" } } as any,
-				different,
-				resolver({ "example-org/infra": 1, "example-org/scrub-holding": 2 })
-			)
-		).resolves.toBeUndefined();
+		expect(cheapScrubProblem(config(), different)).toBeUndefined();
 	});
 
-	it("passes when every name resolves", async () => {
-		const resolve = resolver({ "example-org/infra": 12, "example-org/scrub-holding": 34 });
-		await expect(
-			scrubSetupProblem(
-				config(),
-				secrets({ "cred:scrub-pat": true, "cred:scrub-seed": true }, { "cred:scrub-seed": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA" }),
-				resolve
-			)
-		).resolves.toBeUndefined();
+	it("the wiring serves a service whose availability says resolving until the ids settle", async () => {
+		const wiring = createScrub(
+			wiredConfig(),
+			secrets({ "cred:scrub-pat": true, "cred:scrub-seed": true }, { "cred:scrub-seed": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA" }),
+			resolver({})
+		);
+		expect(wiring.service).toBeDefined();
+		expect(wiring.problem()).toBe("resolving repo ids");
+		await wiring.settleIds();
+		expect(wiring.problem()).toBeUndefined();
+		// The resolved ids reached the service: the holding id, and the protected set without it.
+		const ids = wiring.service!.repoIds()!;
+		expect(ids.holdingId).toBe(2); // example-org/scrub-holding
+		expect([...ids.protectedIds].sort()).toEqual([1, 2]); // infra and the holding repo, by id
+	});
+
+	it("the wiring resolves the repos in parallel and names every unresolved one", async () => {
+		const resolve = resolver({ "example-org/infra": 12, "example-org/scrub-holding": undefined });
+		const wiring = createScrub(
+			wiredConfig(),
+			secrets({ "cred:scrub-pat": true, "cred:scrub-seed": true }, { "cred:scrub-seed": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA" }),
+			resolve
+		);
+		await wiring.settleIds();
+		expect(wiring.problem()).toMatch(/could not be resolved to repo ids: example-org\/scrub-holding, example-org\/scrub-holding/);
+		expect(resolve).toHaveBeenCalledTimes(3); // both protectedRepos entries and the holding repo
+		const failing = resolver({}, ["example-org/infra"]);
+		const failingWiring = createScrub(
+			wiredConfig(),
+			secrets({ "cred:scrub-pat": true, "cred:scrub-seed": true }, { "cred:scrub-seed": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA" }),
+			failing
+		);
+		await failingWiring.settleIds();
+		expect(failingWiring.problem()).toMatch(/example-org\/infra, example-org\/scrub-holding/);
+	});
+
+	it("the wiring passes the config's cooldown to the store, and an unusable folder leaves scrub unavailable", async () => {
+		const dir = mkdtempSync(join(ROOT, `wiring-`));
+		const cfg = config({ cooldownSeconds: 300 });
+		cfg.otp.statePath = join(dir, "otp-state.json");
+		const wiring = createScrub(
+			cfg,
+			secrets({ "cred:scrub-pat": true, "cred:scrub-seed": true }, { "cred:scrub-seed": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA" }),
+			resolver({ "example-org/infra": 1, "example-org/scrub-holding": 2 })
+		);
+		await wiring.settleIds();
+		expect(wiring.problem()).toBeUndefined();
+		// The store the wiring built runs the config's cooldown on creation.
+		expect(wiring.service!.store.read().state.cooldownUntilMs).toBeGreaterThan(0);
+		const now = Date.now();
+		expect(wiring.service!.store.read().state.cooldownUntilMs).toBeLessThanOrEqual(now + 300_000 + 5_000);
+		// A state folder that cannot be created (a FILE sits where the folder must go) leaves
+		// scrub unavailable with the reason, and never takes the daemon down.
+		const blocked = join(dir, "blocked");
+		writeFileSync(blocked, "not a folder");
+		const blockedCfg = config();
+		blockedCfg.otp.statePath = join(blocked, "otp-state.json");
+		const blockedWiring = createScrub(
+			blockedCfg,
+			secrets({ "cred:scrub-pat": true, "cred:scrub-seed": true }, { "cred:scrub-seed": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA" }),
+			resolver({ "example-org/infra": 1, "example-org/scrub-holding": 2 })
+		);
+		await blockedWiring.settleIds();
+		expect(blockedWiring.problem()).toMatch(/state folder could not be created/);
+		expect(blockedWiring.service).toBeUndefined();
 	});
 });
 
