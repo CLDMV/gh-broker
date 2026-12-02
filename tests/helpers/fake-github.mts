@@ -352,6 +352,7 @@ export class FakeGitHub {
 		this.lastMiss = "";
 		const body = bodyRaw ? (JSON.parse(bodyRaw) as Record<string, unknown>) : {};
 		this.requests.push(`${method} ${pathname}`.slice(0, 120));
+		if (process.env.GH_BROKER_FAKE_TRACE === "1") console.error(`fake: ${method} ${pathname}`);
 		if (this.requests.length > 400) this.requests.splice(0, this.requests.length - 400);
 		const p = pathname.split("/").filter(Boolean);
 		const seg = (i: number): string => decodeURIComponent(p[i] ?? "");

@@ -53,7 +53,7 @@ describe("the two-agent e2e over real sockets (design #291 §9)", () => {
 			pinned: true,
 			locked: false
 		});
-		const daemon = spawnDaemon({ dir, env: daemonEnv(dir), fakeApi: fake.url.api });
+		const daemon = spawnDaemon({ dir, env: daemonEnv(dir), fakeApi: fake.url.api, echo: true });
 		try {
 			await awaitSockets(daemon);
 			// A connects on its own socket (the listed agent); B on the unlisted one.
