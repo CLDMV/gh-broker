@@ -7,7 +7,7 @@
  *	@Email: <Shinrai@users.noreply.github.com>
  *	-----
  *	@Last modified by: Nate Corcoran <CLDMV> (Shinrai@users.noreply.github.com)
- *	@Last modified time: 2026-12-01T21:41:43-08:00 (1796190103)
+ *	@Last modified time: 2026-12-01T22:00:00-08:00 (1796191200)
  *	-----
  *	@Copyright: Copyright (c) 2013-2026 Catalyzed Motivation Inc. All rights reserved.
  *
@@ -119,16 +119,27 @@ async function main(): Promise<void> {
 	// service as the Router's ScrubVerbs, and its availability facts — which resolve the
 	// protected/holding repos to ids through the scrub credential, once at startup (the
 	// config reload re-runs this; the daemon has no reload today). Fails closed: an
-	// unresolved name, unstored credential or undecodable seed leaves scrub unavailable.
+	// unresolved name, unstored credential, undecodable seed or an unusable state folder
+	// leaves scrub unavailable — the store is only constructed once scrub is otherwise
+	// ready, so a folder problem can never take the whole daemon down with it.
 	let scrub: ScrubService | undefined;
 	let scrubProblem: string | undefined;
 	if (config.scrub) {
+		const idTimeoutMs = Number(process.env.GH_BROKER_SCRUB_ID_TIMEOUT_MS ?? 10_000);
 		scrubProblem = await scrubSetupProblem(config, secrets, async (fullName) => {
 			// The id seam's daemon implementation: a GET through the scrub credential (the
-			// only credential kind the scrub calls use).
-			return (await repoIdentity(new Octokit({ auth: secrets.resolve(config.scrub!.credential) }), fullName))?.id;
+			// only credential kind the scrub calls use), bounded so a black-holed network
+			// cannot hang startup.
+			const octokit = new Octokit({ auth: secrets.resolve(config.scrub!.credential) });
+			return (await repoIdentity(octokit, fullName, { signal: AbortSignal.timeout(idTimeoutMs) }))?.id;
 		});
-		scrub = new ScrubService(new ScrubStore(scrubStatePath(config)));
+		if (!scrubProblem) {
+			try {
+				scrub = new ScrubService(new ScrubStore(scrubStatePath(config)));
+			} catch (err) {
+				scrubProblem = `its state folder could not be created (${(err as Error).message})`;
+			}
+		}
 		if (scrubProblem) console.error(`gh-broker: scrub is not exposed: ${scrubProblem}`);
 	}
 	const router = new Router(

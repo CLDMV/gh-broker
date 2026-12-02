@@ -7,7 +7,7 @@
  *	@Email: <Shinrai@users.noreply.github.com>
  *	-----
  *	@Last modified by: Nate Corcoran <CLDMV> (Shinrai@users.noreply.github.com)
- *	@Last modified time: 2026-12-01T21:41:48-08:00 (1796190108)
+ *	@Last modified time: 2026-12-01T22:00:05-08:00 (1796191205)
  *	-----
  *	@Copyright: Copyright (c) 2013-2026 Catalyzed Motivation Inc. All rights reserved.
  *
@@ -190,6 +190,33 @@ describe("the scrub availability facts", () => {
 		).resolves.toMatch(/example-org\/infra, example-org\/scrub-holding/);
 	});
 
+	it("refuses a scrub seed whose decoded key equals the main OTP seed's, under different refs", async () => {
+		const same = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+		const secrets = {
+			has: () => true,
+			resolve: (ref: string) => (ref === "cred:scrub-seed" || ref === "cred:otp-seed" ? same : "")
+		};
+		await expect(
+			scrubSetupProblem(
+				{ scrub: VALID, otp: { seed: "cred:otp-seed" } } as any,
+				secrets,
+				resolver({ "example-org/infra": 1, "example-org/scrub-holding": 2 })
+			)
+		).resolves.toMatch(/holds the same key as config\.otp\.seed/);
+		// A different key under the other ref passes (the earlier tests cover the rest).
+		const different = {
+			...secrets,
+			resolve: (ref: string) => (ref === "cred:scrub-seed" ? "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB" : same)
+		};
+		await expect(
+			scrubSetupProblem(
+				{ scrub: VALID, otp: { seed: "cred:otp-seed" } } as any,
+				different,
+				resolver({ "example-org/infra": 1, "example-org/scrub-holding": 2 })
+			)
+		).resolves.toBeUndefined();
+	});
+
 	it("passes when every name resolves", async () => {
 		const resolve = resolver({ "example-org/infra": 12, "example-org/scrub-holding": 34 });
 		await expect(
@@ -220,6 +247,13 @@ describe("the repo identity read", () => {
 	it("treats 404 as no such repo and lets any other error propagate", async () => {
 		await expect(repoIdentity(octokit(404, {}), "example-org/gone")).resolves.toBeUndefined();
 		await expect(repoIdentity(octokit(500, {}), "example-org/x")).rejects.toMatchObject({ status: 500 });
+	});
+
+	it("bounds the request with the given signal", async () => {
+		const signal = AbortSignal.timeout(5_000);
+		const ok = octokit(200, { id: 1, full_name: "example-org/repo" });
+		await repoIdentity(ok, "example-org/repo", { signal });
+		expect(ok.request).toHaveBeenCalledWith("GET /repos/{owner}/{repo}", { owner: "example-org", repo: "repo", signal });
 	});
 
 	it("splits the full name, and reads nothing for a malformed one", async () => {

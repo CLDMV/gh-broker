@@ -7,7 +7,7 @@
  *	@Email: <Shinrai@users.noreply.github.com>
  *	-----
  *	@Last modified by: Nate Corcoran <CLDMV> (Shinrai@users.noreply.github.com)
- *	@Last modified time: 2026-12-01T21:41:43-08:00 (1796190103)
+ *	@Last modified time: 2026-12-01T22:00:00-08:00 (1796191200)
  *	-----
  *	@Copyright: Copyright (c) 2013-2026 Catalyzed Motivation Inc. All rights reserved.
  *
@@ -37,13 +37,22 @@ export interface RepoIdentity {
  * GET the repo by name and return its identity, or undefined when there is no such repo
  * (404 — the name is free). A redirect (the name was renamed) still returns the repo: the
  * id is the identity that matters here; the canonical-name check against the request is
- * the chain's own concern (design #291 §3). Any other failure propagates.
+ * the chain's own concern (design #291 §3). Any other failure propagates. `signal` bounds
+ * the request — a black-holed network must not hang the startup that runs this.
  */
-export async function repoIdentity(octokit: Octokit, fullName: string): Promise<RepoIdentity | undefined> {
+export async function repoIdentity(
+	octokit: Octokit,
+	fullName: string,
+	opts: { signal?: AbortSignal } = {}
+): Promise<RepoIdentity | undefined> {
 	const parsed = splitFullName(fullName);
 	if (!parsed) return undefined;
 	try {
-		const res = await octokit.request("GET /repos/{owner}/{repo}", { owner: parsed.owner, repo: parsed.repo });
+		const res = await octokit.request("GET /repos/{owner}/{repo}", {
+			owner: parsed.owner,
+			repo: parsed.repo,
+			...(opts.signal ? { signal: opts.signal } : {})
+		});
 		const data = res.data as { id?: unknown; full_name?: unknown };
 		if (typeof data.id !== "number") return undefined;
 		return { id: data.id, fullName: typeof data.full_name === "string" ? data.full_name : fullName };
