@@ -1297,7 +1297,9 @@ describe("settings_restore (pre-walk)", () => {
 		(h.github.identity as ReturnType<typeof vi.fn>).mockResolvedValue({ id: 42, fullName: "example-org/repo" }); // the live id is the new id
 		(h.github.labels as ReturnType<typeof vi.fn>).mockResolvedValue([{ name: "bug" }]);
 		const out = (await h.call(actionArgs({ action: "settings_restore", kinds: ["labels"] }))) as { restored: Record<string, string[]> };
-		expect(out.restored).toEqual({ labels: [] }); // the label is already there
+		// An already-present item (GitHub's default labels) counts as applied — the skip IS
+		// the satisfaction, or the completeness rule would deadlock on it.
+		expect(out.restored).toEqual({ labels: ["bug"] });
 		await expect(h.call(actionArgs({ action: "settings_restore", kinds: ["webhooks"] }))).rejects.toThrow(/only labels and milestones/);
 		// The live id must be the recorded new id (B1).
 		const h2 = harness(scrubFixture([deletedChain({ phase: "created", create: { attempted: iso(T0), confirmed: iso(T0) }, newId: 42 })]));

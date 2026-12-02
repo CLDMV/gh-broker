@@ -25,7 +25,7 @@ import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { ScrubService } from "../src/scrub/service.ts";
-import { scrubCommand } from "../src/cli/scrub.ts";
+import { lockClearCommand, scrubCommand } from "../src/cli/scrub.ts";
 import { ScrubStore, readScrubFile } from "../src/scrub/store.ts";
 import { hashToken } from "../src/scrub/reservations.ts";
 import { writeScrubFile } from "../src/cli/scrub.ts";
@@ -216,6 +216,11 @@ function githubMock(over: Partial<ScrubGithub> = {}): ScrubGithub {
 		createWebhook: vi.fn(async () => undefined),
 		addCollaborator: vi.fn(async () => undefined),
 		addTeam: vi.fn(async () => undefined),
+		listVariables: vi.fn(async () => []),
+		listWebhooks: vi.fn(async () => []),
+		createEnvironmentVariable: vi.fn(async () => undefined),
+		createDeploymentBranchPolicy: vi.fn(async () => undefined),
+		setSelectedActions: vi.fn(async () => undefined),
 		setActionsPermissions: vi.fn(async () => undefined),
 		orgActionsPermissions: vi.fn(async () => ({ enabled: true, allowed_actions: "selected" })),
 		orgSecretRepoIds: vi.fn(async () => [11]),
@@ -376,11 +381,11 @@ describe("settings_restore", () => {
 				})
 			}
 		);
-		const out = (await h.call(actionArgs({ action: "settings_restore", kinds: ["teams"] }))) as {
+		const out = (await h.call(actionArgs({ action: "settings_restore", kinds: ["teams", "collaborators"] }))) as {
 			failed: Record<string, Array<{ item: string; status: number }>>;
 		};
 		expect(out.failed.teams).toEqual([{ item: "infra", status: 404 }]);
-		expect(h.github.addCollaborator).not.toHaveBeenCalled(); // the kind stops at its items
+		expect(h.github.addCollaborator).toHaveBeenCalledWith("example-org/repo", "alice", "push"); // the OTHER kind still applies
 		expect(h.manual()).toContain("waivable with restore_waive");
 	});
 
@@ -408,6 +413,120 @@ describe("settings_restore", () => {
 			})
 		)) as { phase: string };
 		expect(out.phase).toBe("restored");
+	});
+
+	it("an already-present item (GitHub's default labels) counts as applied — no deadlock", async () => {
+		// Every recreated repo carries GitHub's default label set: a skip that records
+		// NOTHING would leave "bug" forever unapplied and finish unreachable.
+		const h = harness(
+			scrubFixture([
+				chain({
+					onboarding: { workflow: "org-onboarding.yml", repo: "org/tools", runId: 5, bound: true, dispatchedAt: iso(T0) },
+					snapshot: {
+						takenAt: iso(T0),
+						// "bug" is one of GitHub's default labels — the recreated repo already has it.
+						kinds: { labels: [{ name: "bug", color: "d73a4a", default: true }], milestones: [] },
+						issueState: {},
+						orgSecretAccess: { actions: [], dependabot: [], variables: [] }
+					}
+				})
+			]),
+			{
+				labels: vi.fn(async () => [{ name: "bug", color: "ff0000" }]) // the default set exists
+			}
+		);
+		const out = (await h.call(
+			actionArgs({
+				action: "settings_restore",
+				kinds: [
+					"labels",
+					"default_branch",
+					"meta",
+					"features",
+					"merge",
+					"custom_properties",
+					"variables",
+					"environments",
+					"webhooks",
+					"collaborators",
+					"teams"
+				]
+			})
+		)) as { restored: Record<string, string[]>; phase: string };
+		expect(out.restored.labels).toEqual(["bug"]); // the pre-existing label: applied
+		expect(out.phase).toBe("restored"); // the completeness rule satisfied
+		expect(h.github.createLabel).not.toHaveBeenCalled(); // nothing duplicated
+	});
+
+	it("a resume re-apply is idempotent: existing variables and webhooks are satisfied, not duplicated", async () => {
+		const h = harness(
+			scrubFixture([
+				chain({
+					onboarding: { workflow: "org-onboarding.yml", repo: "org/tools", runId: 5, bound: true, dispatchedAt: iso(T0) },
+					restoreKinds: { variables: ["ENV"], webhooks: ["https://hooks.example.com/x"] } // the first run landed them
+				})
+			]),
+			{
+				listVariables: vi.fn(async () => ["ENV"]),
+				listWebhooks: vi.fn(async () => ["https://hooks.example.com/x"])
+			}
+		);
+		const out = (await h.call(actionArgs({ action: "settings_restore", kinds: ["variables", "webhooks"] }))) as {
+			restored: Record<string, string[]>;
+		};
+		expect(out.restored.variables).toEqual(["ENV"]); // satisfied, not 409-ed
+		expect(out.restored.webhooks).toEqual(["https://hooks.example.com/x"]);
+		expect(h.github.createVariable).not.toHaveBeenCalled(); // no duplicate
+		expect(h.github.createWebhook).not.toHaveBeenCalled();
+	});
+
+	it("the environments restore applies the env variables and branch policies too", async () => {
+		const h = harness(
+			scrubFixture([
+				chain({
+					onboarding: { workflow: "org-onboarding.yml", repo: "org/tools", runId: 5, bound: true, dispatchedAt: iso(T0) },
+					snapshot: {
+						takenAt: iso(T0),
+						kinds: {
+							labels: [],
+							milestones: [],
+							environments: [
+								{
+									name: "prod",
+									detail: {
+										wait_timer: 30,
+										reviewers: [{ id: 5, type: "User" }],
+										deployment_branch_policy: { custom_branch_policies: true, protected_branches: false }
+									},
+									variables: { total_count: 1, variables: [{ name: "REGION", value: "eu" }] },
+									secretCount: 1,
+									branchPolicies: { total_count: 1, branch_policies: [{ name: "main" }] }
+								}
+							]
+						},
+						issueState: {},
+						orgSecretAccess: { actions: [], dependabot: [], variables: [] }
+					}
+				})
+			])
+		);
+		const out = (await h.call(actionArgs({ action: "settings_restore", kinds: ["environments"] }))) as {
+			restored: Record<string, string[]>;
+		};
+		expect(out.restored.environments).toEqual(["prod", "prod/var/REGION", "prod/policy/main"]);
+		// The docs' env create body (https://docs.github.com/en/rest/deployments/environments#create-or-update-an-environment):
+		// wait_timer/reviewers/deployment_branch_policy, never the server-assigned fields.
+		expect(h.github.createEnvironment).toHaveBeenCalledWith("example-org/repo", "prod", {
+			wait_timer: 30,
+			reviewers: [{ id: 5, type: "User" }],
+			deployment_branch_policy: { custom_branch_policies: true, protected_branches: false }
+		});
+		// The docs' env variable create
+		// (https://docs.github.com/en/rest/actions/variables#create-a-repository-variable) and
+		// the docs' branch policy create
+		// (https://docs.github.com/en/rest/deployments/branch-policies#create-a-deployment-branch-policy).
+		expect(h.github.createEnvironmentVariable).toHaveBeenCalledWith("example-org/repo", "prod", { name: "REGION", value: "eu" });
+		expect(h.github.createDeploymentBranchPolicy).toHaveBeenCalledWith("example-org/repo", "prod", "main");
 	});
 
 	it("restore_waive is refused for an item that never failed, and applies a recorded 404", async () => {
@@ -487,6 +606,43 @@ describe("secret_access", () => {
 		expect(h.github.setOrgSecretRepoIds).toHaveBeenCalledTimes(1); // ORG_VAR is the gone one: no PUT
 		expect(h.manual()).toContain("ORG_VAR"); // the gone one is the manual line
 		expect(h.readState().scrubs!["scrub-1"]!.chains[0]!.secretAccess).not.toBeNull();
+	});
+
+	it("a PARTIAL run does not satisfy finish: every snapshot name must be in the record", async () => {
+		const h = harness(
+			scrubFixture([
+				chain({
+					phase: "actions-on",
+					// Every restore item already applied: the only outstanding thing is the partial
+					// secret_access, which is what the test drives at.
+					restoreKinds: {
+						teams: ["infra"],
+						variables: ["ENV"],
+						collaborators: ["alice"],
+						webhooks: ["https://hooks.example.com/x"],
+						custom_properties: ["team"],
+						environments: ["prod", "prod/var/REGION", "prod/policy/main"],
+						merge: ["allow_squash_merge"],
+						meta: ["description", "homepage", "is_template", "web_commit_signoff_required"],
+						features: ["has_issues", "has_wiki", "has_projects", "has_discussions"],
+						default_branch: ["main"]
+					}
+				})
+			])
+		);
+		// The org variable's GET fails mid-loop with a 5xx: the re-grants so far are recorded,
+		// but ORG_VAR never lands.
+		(h.github.orgSecretRepoIds as ReturnType<typeof vi.fn>).mockImplementation(async (_o: string, _kind: string, name: string) => {
+			if (name === "ORG_VAR") throw Object.assign(new Error("boom"), { status: 502 });
+			return [11];
+		});
+		// A 5xx is not refundable and rethrows raw — but the partial record still lands.
+		await expect(h.call(actionArgs({ action: "secret_access" }))).rejects.toThrow(/boom/);
+		expect(h.readState().scrubs!["scrub-1"]!.chains[0]!.secretAccess).not.toBeNull(); // partial, but recorded
+		// finish on this state must refuse: DEPLOY_TOKEN is recorded, ORG_VAR is missing.
+		await expect(h.service.finishAction({ scrubToken: "tok-1" }, { user: "repo", connection: "c1" })).rejects.toThrow(
+			/has not re-granted 1 item/
+		);
 	});
 
 	it("is refused before the walk, and skips a list the old id is no longer on", async () => {
@@ -628,7 +784,13 @@ describe("finish", () => {
 				labels: [],
 				milestones: []
 			},
-			secretAccess: { at: iso(T0), done: [{ kind: "actions-secret", name: "DEPLOY_TOKEN", gone: false }] },
+			secretAccess: {
+				at: iso(T0),
+				done: [
+					{ kind: "actions-secret", name: "DEPLOY_TOKEN", gone: false },
+					{ kind: "org-variable", name: "ORG_VAR", gone: false }
+				]
+			},
 			onboarding: { workflow: "org-onboarding.yml", repo: "org/tools", runId: 5, bound: true, dispatchedAt: iso(T0) },
 			...over
 		});
@@ -717,6 +879,50 @@ describe("the router guard", () => {
 		await expect(h3.service.guardWrite("minimize_comment", { commentId: "IC_kwDOx" })).resolves.toBeNull();
 	});
 
+	it("matches case-insensitively: a case-varied repo name is still refused", async () => {
+		const h = harness(scrubFixture([chain()]));
+		await expect(h.service.guardWrite("issue_write", { owner: "Example-Org", repo: "REPO", issue_number: 1 })).resolves.toMatch(
+			/may not write to example-org\/repo/
+		);
+		await expect(h.service.guardWrite("create_repository", { organization: "EXAMPLE-ORG", name: "Repo" })).resolves.toMatch(
+			/reserved name example-org\/repo/
+		);
+	});
+
+	it("an actions_run_trigger with a NUMERIC workflow id is refused at a dispatch entry's repo", async () => {
+		const entry = {
+			repo: "org/tools",
+			workflow: "org-onboarding.yml",
+			phase: "walked",
+			repoInput: "repos",
+			inputs: { dry_run: ["true", "false"] }
+		};
+		const h = harness(scrubFixture([chain()]), {}, [entry]);
+		// The MCP takes the file name or the id — a bare number cannot be name-matched, so
+		// the TARGET REPO decides (design #291 §4c).
+		await expect(h.service.guardWrite("actions_run_trigger", { owner: "org", repo: "tools", workflow_id: "12345" })).resolves.toMatch(
+			/may not write to org\/tools/
+		);
+	});
+
+	it("a node resolving to HOLDING is refused, like one resolving to a chain's repo", async () => {
+		const h = harness(scrubFixture([chain()]), { repoNameOfNode: vi.fn(async () => "example-org/holding") });
+		await expect(h.service.guardWrite("minimize_comment", { commentId: "IC_kwDOx" })).resolves.toMatch(/holding repo/);
+	});
+
+	it("the guard covers every repo-addressed write: add_issue_comment, label_write, sub_issue_write", async () => {
+		const h = harness(scrubFixture([chain()]));
+		await expect(
+			h.service.guardWrite("add_issue_comment", { owner: "example-org", repo: "repo", issue_number: 1, body: "x" })
+		).resolves.toMatch(/may not write to example-org\/repo/);
+		await expect(h.service.guardWrite("label_write", { owner: "example-org", repo: "repo", name: "bug" })).resolves.toMatch(
+			/may not write to example-org\/repo/
+		);
+		await expect(h.service.guardWrite("sub_issue_write", { owner: "example-org", repo: "repo", issue_number: 1 })).resolves.toMatch(
+			/may not write to example-org\/repo/
+		);
+	});
+
 	it("is lifted once every chain is finished or aborted", async () => {
 		const h = harness(scrubFixture([chain({ phase: "finished" })]));
 		await expect(h.service.guardWrite("issue_write", { owner: "example-org", repo: "repo" })).resolves.toBeNull();
@@ -739,15 +945,29 @@ describe("the root commands", () => {
 		).toThrow(/has no snapshot yet/);
 	});
 
-	it("lock-clear is refused while the store records in-holding issues, and clears when there are none", () => {
+	it("lock-clear is refused while holding has issues (the live count decides), and clears at zero", async () => {
 		const h = harness(scrubFixture([chain({ movedOut: { "node-1": { originalNumber: 1, resolution: "in-holding" } } })]));
-		expect(() =>
-			scrubCommand("lock-clear", ["scrub-1"], { otp: { statePath: join(h.dir, "otp.json") } } as never, scrubCommandIo(h))
-		).toThrow(/holding still has issue/);
+		await expect(
+			lockClearCommand(["scrub-1"], { otp: { statePath: join(h.dir, "otp.json") } } as never, {
+				...scrubCommandIo(h),
+				holdingIssueCount: async () => 0
+			})
+		).rejects.toThrow(/in-holding issue/);
 		const h2 = harness(scrubFixture([chain()]));
-		const code = scrubCommand("lock-clear", ["scrub-1"], { otp: { statePath: join(h2.dir, "otp.json") } } as never, scrubCommandIo(h2));
+		// The live count is the deciding gate: the store is clear, but holding has issues.
+		await expect(
+			lockClearCommand(["scrub-1"], { otp: { statePath: join(h2.dir, "otp.json") } } as never, {
+				...scrubCommandIo(h2),
+				holdingIssueCount: async () => 2
+			})
+		).rejects.toThrow(/the lock clears only from a zero-issue holding/);
+		const h3 = harness(scrubFixture([chain()]));
+		const code = await lockClearCommand(["scrub-1"], { otp: { statePath: join(h3.dir, "otp.json") } } as never, {
+			...scrubCommandIo(h3),
+			holdingIssueCount: async () => 0
+		});
 		expect(code).toBe(0);
-		expect(h2.readState().scrubs!["scrub-1"]!.holdingLock).toBeNull();
+		expect(h3.readState().scrubs!["scrub-1"]!.holdingLock).toBeNull();
 	});
 
 	it("retire aborts the chain and refuses one that is already finished", () => {
