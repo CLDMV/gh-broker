@@ -152,8 +152,24 @@ function recordItemFailure(failed: Array<{ item: string; status: number }>, item
 /** The permission ladder GitHub's collaborator and team-repo endpoints accept
  * (https://docs.github.com/en/rest/collaborators/collaborators#add-a-repository-collaborator):
  * the snapshot's role_name/permission maps onto it, never defaulted. */
-const LADDER = new Map<string, "pull" | "triage" | "push" | "maintain" | "admin">(
-	(["pull", "triage", "push", "maintain", "admin"] as const).map((v) => [v, v])
+/** The docs' permission ladder for the collaborators PUT
+ * (https://docs.github.com/en/rest/collaborators/collaborators#add-a-repository-collaborator):
+ * the GET's role_name ("read"/"triage"/"write"/"maintain"/"admin") maps onto the PUT's
+ * permission ("pull"/"triage"/"push"/"maintain"/"admin"); a custom repository role name
+ * passes through as the permission itself. */
+const LADDER = new Map<string, "pull" | "triage" | "push" | "maintain" | "admin" | string>(
+	(
+		[
+			["pull", "pull"],
+			["read", "pull"],
+			["triage", "triage"],
+			["triage_plus", "triage_plus"],
+			["push", "push"],
+			["write", "push"],
+			["maintain", "maintain"],
+			["admin", "admin"]
+		] as Array<[string, string]>
+	).map(([role, permission]) => [role, permission])
 );
 
 const str = (v: unknown): string | undefined => (typeof v === "string" && v.length > 0 ? v : undefined);
@@ -3170,8 +3186,9 @@ export class ScrubService implements ScrubVerbs {
 				applied[kind] = [];
 				failed[kind] = [];
 				if (kind === "actions") {
-					await this.restoreActions(scope.chain, failed[kind]!);
-					applied[kind].push("actions");
+					// "actions" is applied ONLY when the whole kind landed — a failed restore
+					// is a recorded failure (waivable), never an applied item.
+					if (await this.restoreActions(scope.chain, failed[kind]!)) applied[kind].push("actions");
 					continue;
 				}
 				await this.restoreKind(scope.chain, kind, applied[kind], failed[kind], context);
@@ -3474,21 +3491,37 @@ export class ScrubService implements ScrubVerbs {
 				// The wait timer and the reviewers come from the detail's protection_rules[]
 				// (the docs' environment GET shape:
 				// https://docs.github.com/en/rest/deployments/environments#get-an-environment):
-				// the wait_timer rule carries wait_timer_ms (the PUT wants seconds), the
-				// required_reviewers rule carries the reviewers list.
+				// the wait_timer rule carries wait_timer in MINUTES (the create-or-update body's
+				// wait_timer is minutes too), the required_reviewers rule carries
+				// prevent_self_review and reviewers[{type, reviewer:{id}}] — the body wants
+				// reviewers[{type, id}] (the reviewer's id lifted up).
 				const detail = (env.detail ?? {}) as Record<string, unknown>;
 				const rules = Array.isArray(detail.protection_rules) ? (detail.protection_rules as Array<Record<string, unknown>>) : [];
 				let waitTimer: number | undefined;
-				let reviewers: Array<{ type?: "User" | "Team"; id?: number }> | undefined;
+				let reviewers: Array<{ type: "User" | "Team"; id: number }> | undefined;
+				let reviewersUnreadable = false;
 				for (const rule of rules) {
-					if (rule.type === "wait_timer" && typeof rule.wait_timer_ms === "number") waitTimer = Math.round(rule.wait_timer_ms / 1000);
-					if (rule.type === "required_reviewers" && Array.isArray(rule.reviewers))
-						reviewers = rule.reviewers
-							.filter(
-								(r): r is { type?: "User" | "Team"; id?: number } =>
-									typeof r === "object" && r !== null && typeof (r as { id?: unknown }).id === "number"
-							)
-							.map((r) => ({ ...(r.type === "User" || r.type === "Team" ? { type: r.type } : {}), id: r.id }));
+					if (rule.type === "wait_timer" && typeof rule.wait_timer === "number") waitTimer = rule.wait_timer;
+					if (rule.type === "required_reviewers" && Array.isArray(rule.reviewers)) {
+						const mapped: Array<{ type: "User" | "Team"; id: number }> = [];
+						for (const r of rule.reviewers) {
+							const reviewer = (r as { reviewer?: { id?: unknown } }).reviewer;
+							const id = typeof reviewer === "object" && reviewer !== null ? reviewer.id : undefined;
+							const type = (r as { type?: unknown }).type;
+							if (typeof id !== "number" || (type !== "User" && type !== "Team")) {
+								reviewersUnreadable = true; // the rule's reviewers cannot be mapped
+								continue;
+							}
+							mapped.push({ type, id });
+						}
+						if (mapped.length > 0) reviewers = mapped;
+					}
+				}
+				// A rule whose reviewers cannot be read or mapped is a RECORDED failure on the
+				// environment item — never "applied" (that would widen access silently).
+				if (reviewersUnreadable) {
+					recordFailure(name, { status: 0, message: "a protection rule's reviewers could not be read or mapped" });
+					continue;
 				}
 				const dpb = detail.deployment_branch_policy as { protected_branches?: unknown; custom_branch_policies?: unknown } | undefined;
 				const deploymentBranchPolicy =
@@ -3545,16 +3578,32 @@ export class ScrubService implements ScrubVerbs {
 		if (kind === "webhooks") {
 			// The key is the SNAPSHOT's hook id plus the target's HOST only (design §4c): a
 			// full URL is a secret-carrier at worst and noise at best, so it never reaches a
-			// response, an audit target or manual.md.
-			const have = new Set(await this.github!.listWebhookHosts(chain.oldName));
+			// response, an audit target or manual.md. The hook's content_type and
+			// insecure_ssl live UNDER config (the docs' GET shape).
+			const live = await this.github!.listWebhooks(chain.oldName);
 			for (const hook of (kinds.webhooks ?? []) as Array<Record<string, unknown>>) {
 				const id = String(hook.id ?? "");
-				const url = String(((hook.config ?? {}) as Record<string, unknown>).url ?? "");
+				const hookConfig = (hook.config ?? {}) as Record<string, unknown>;
+				const url = String(hookConfig.url ?? "");
 				const host = webhookHost(url);
 				const item = `${id}@${host}`;
 				if (!id || !host) continue;
-				if (have.has(host)) {
-					applied.push(item); // a hook to the same host already exists: satisfied
+				// An existing hook counts as already applied ONLY when its WHOLE config
+				// matches (url, content_type, insecure_ssl, events, active) — a host-only
+				// match would satisfy a hook whose behaviour actually differs.
+				const same = live.some((h) => {
+					const cfg = (h.config ?? {}) as Record<string, unknown>;
+					return (
+						String(cfg.url ?? "") === url &&
+						(String(cfg.content_type ?? "") || null) === (String(hookConfig.content_type ?? "") || null) &&
+						(String(cfg.insecure_ssl ?? "") || null) === (String(hookConfig.insecure_ssl ?? "") || null) &&
+						[...((h.events ?? []) as unknown[])].map(String).sort().join(",") ===
+							(Array.isArray(hook.events) ? hook.events.map(String).sort().join(",") : "") &&
+						h.active === hook.active
+					);
+				});
+				if (same) {
+					applied.push(item); // an identical hook already exists: satisfied
 					continue;
 				}
 				await this.pacer.acquire();
@@ -3564,8 +3613,10 @@ export class ScrubService implements ScrubVerbs {
 					await this.github!.createWebhook(chain.oldName, {
 						config: {
 							url,
-							...(typeof hook.content_type === "string" ? { content_type: hook.content_type } : {}),
-							...(typeof hook.insecure_ssl === "string" || typeof hook.insecure_ssl === "number" ? { insecure_ssl: hook.insecure_ssl } : {})
+							...(typeof hookConfig.content_type === "string" ? { content_type: hookConfig.content_type } : {}),
+							...(typeof hookConfig.insecure_ssl === "string" || typeof hookConfig.insecure_ssl === "number"
+								? { insecure_ssl: hookConfig.insecure_ssl }
+								: {})
 						},
 						...(Array.isArray(hook.events) ? { events: hook.events.filter((e): e is string => typeof e === "string") } : {})
 					});
@@ -3583,12 +3634,14 @@ export class ScrubService implements ScrubVerbs {
 				if (!login) continue;
 				// The docs' permission ladder for the collaborators PUT
 				// (https://docs.github.com/en/rest/collaborators/collaborators#add-a-repository-collaborator):
-				// pull/triage/push/maintain/admin. The snapshot's role_name maps onto it; an
-				// unknown value is a RECORDED failure (retryable), never silently defaulted.
+				// the GET's role_name ("read"/"triage"/"write"/"maintain"/"admin") maps onto the
+				// PUT's permission ("pull"/"triage"/"push"/"maintain"/"admin"), and a custom
+				// repository role name passes through as the permission itself. An EMPTY
+				// role_name is a RECORDED failure (retryable), never silently defaulted.
 				const role = String(c.role_name ?? "");
-				const permission = LADDER.get(role);
+				const permission = LADDER.get(role) ?? (role || undefined);
 				if (!permission) {
-					recordFailure(login, { status: 0, message: `unknown role_name "${role}"` });
+					recordFailure(login, { status: 0, message: "missing role_name" });
 					continue;
 				}
 				await this.pacer.acquire();
@@ -3633,7 +3686,12 @@ export class ScrubService implements ScrubVerbs {
 	 * permissions, and NEVER widen. When the snapshot's setting cannot be applied (an org
 	 * policy refuses it), Actions is left OFF — the quieted state — the failure is recorded
 	 * as waivable and goes on manual.md; the org's own allowed_actions is never applied. */
-	private async restoreActions(chain: ChainRecord, failed: Array<{ item: string; status: number }>): Promise<void> {
+	/** Applies the snapshot's Actions permissions. Returns TRUE only when the whole kind
+	 * landed (the caller pushes "actions" to applied on that alone). Never widens: on a
+	 * failure the quieted OFF state is restored, the failure is recorded (waivable like
+	 * any 404/422/403), and manual.md says what Actions ACTUALLY ended up as. The org's
+	 * allowed_actions is deliberately NOT read here. */
+	private async restoreActions(chain: ChainRecord, failed: Array<{ item: string; status: number }>): Promise<boolean> {
 		const actions = (chain.snapshot?.kinds.actions ?? {}) as { permissions?: Record<string, unknown>; selected_actions?: unknown };
 		const permissions = actions.permissions ?? {};
 		const enabled = permissions.enabled === true;
@@ -3641,21 +3699,50 @@ export class ScrubService implements ScrubVerbs {
 			permissions.allowed_actions === "all" || permissions.allowed_actions === "selected" || permissions.allowed_actions === "local_only"
 				? permissions.allowed_actions
 				: undefined;
+		const shaPinning = permissions.sha_pinning_required === true;
+		const body: { enabled: boolean; allowed_actions?: "all" | "selected" | "local_only"; sha_pinning_required?: boolean } = {
+			enabled,
+			...(allowed !== undefined ? { allowed_actions: allowed } : {}),
+			...(shaPinning ? { sha_pinning_required: true } : {})
+		};
+		const describe = () => `enabled ${enabled}${allowed ? `, ${allowed}` : ""}${shaPinning ? ", sha_pinning_required" : ""}`;
 		try {
-			await this.github!.setActionsPermissions(chain.oldName, { enabled, ...(allowed !== undefined ? { allowed_actions: allowed } : {}) });
-			await this.setSelectedActions(chain, actions.selected_actions);
-			return;
+			await this.github!.setActionsPermissions(chain.oldName, body);
 		} catch (err) {
-			// Never widen: leave Actions OFF (the quieted state), record the failure so the
-			// item can be retried — or waived when GitHub answered 404/422 — and put it on
-			// manual.md. The org's allowed_actions is deliberately NOT read here.
+			// Never widen: Actions stays OFF (the quieted state), the failure is recorded so
+			// the item can be retried — or waived — and manual.md matches reality.
 			const status = (err as { status?: number }).status;
 			failed.push({ item: "actions", status: typeof status === "number" ? status : 0 });
 			this.manualLine(
 				"",
 				chain,
-				`the Actions permissions the snapshot held (enabled ${enabled}${allowed ? `, ${allowed}` : ""}) could not be applied (${(err as Error).message}) — Actions stays OFF; retry settings_restore actions or waive it`
+				`the Actions permissions the snapshot held (${describe()}) could not be applied (${(err as Error).message}) — Actions stays OFF; retry settings_restore actions or waive it`
 			);
+			return false;
+		}
+		try {
+			await this.setSelectedActions(chain, actions.selected_actions);
+			return true;
+		} catch (err) {
+			// The permissions PUT SUCCEEDED — Actions may now be ON with an incomplete
+			// selection. Put Actions back OFF (the true, never-widening state) BEFORE
+			// writing manual.md, so the manual line says what Actions actually ended up as.
+			let undid = false;
+			try {
+				await this.github!.setActionsPermissions(chain.oldName, { enabled: false, ...(shaPinning ? { sha_pinning_required: true } : {}) });
+				undid = true;
+			} catch (undoErr) {
+				const undoStatus = (undoErr as { status?: number }).status;
+				failed.push({ item: "actions:off", status: typeof undoStatus === "number" ? undoStatus : 0 });
+			}
+			const status = (err as { status?: number }).status;
+			failed.push({ item: "actions", status: typeof status === "number" ? status : 0 });
+			this.manualLine(
+				"",
+				chain,
+				`the snapshot's selected actions could not be applied (${(err as Error).message}) — ${undid ? "Actions was put back OFF" : "putting Actions back OFF FAILED; set them off by hand"}; retry settings_restore actions or waive it`
+			);
+			return false;
 		}
 	}
 
@@ -3742,6 +3829,12 @@ export class ScrubService implements ScrubVerbs {
 		// (design §4c: the guard covers writes addressed to the moved issues by any id).
 		if (tool === "sub_issue_write" && typeof args.sub_issue_id === "number") {
 			const childId = args.sub_issue_id;
+			// The owner/repo NAME check runs FIRST, before any lookup: a write addressed at a
+			// chain's repo or holding is refused on the name alone.
+			const target = lower(`${String(args.owner ?? "")}/${String(args.repo ?? "")}`);
+			if (target && reserved.has(target))
+				return refuse(`sub_issue_write may not write to ${target} — the name belongs to an unfinished scrub chain`);
+			if (childId === 0) return null;
 			if (!this.github)
 				return refuse("the scrub guard cannot resolve the sub-issue id (no GitHub seam) — the write is refused fail closed");
 			const repos = [this.holdingRepoName, ...chains.map((c) => c.oldName)].filter((n): n is string => typeof n === "string");
@@ -3750,7 +3843,14 @@ export class ScrubService implements ScrubVerbs {
 					const ids = await this.github.listIssueDatabaseIds(repo);
 					if (ids.includes(childId))
 						return refuse(`sub_issue_write's child (${childId}) is an issue of ${repo} — the guard refuses the write`);
-				} catch {
+				} catch (err) {
+					if ((err as { status?: number }).status === 404) {
+						// The repo does not exist right now (between the delete and the create):
+						// the lookup proves nothing about the child, and the name check above
+						// already refused every chain/holding target — so this 404 refuses
+						// nothing else (a whole-org refusal would block unrelated writes).
+						continue;
+					}
 					return refuse(`the sub-issue id lookup failed against ${repo} — the write is refused (design #291 §4c)`);
 				}
 			}
@@ -3877,9 +3977,14 @@ export class ScrubService implements ScrubVerbs {
 		// recorded and waivable like any other item (never widened past it).
 		// B2: the waive is authorized ONLY by a failure this broker recorded.
 		const seen = (scope.chain.restoreFailures[kind] ?? []).find((f) => f.item === item);
-		if (!seen || (seen.status !== 404 && seen.status !== 422))
+		// Waivable: a 404 or a 422 (the wrong-state answers), or a non-rate-limit 403 (a
+		// permission wall — the recorded item can be waived after it is listed). A
+		// TRANSPORT failure (status 0) is retryable, never waivable — the broker saw no
+		// answer at all, so waiving would skip work that may still succeed.
+		const waivable = seen !== undefined && (seen.status === 404 || seen.status === 422 || seen.status === 403);
+		if (!waivable)
 			throw new ScrubRefusal(
-				`"${item}" under ${kind} has no recorded 404/422 restore failure of this broker's — only what the broker saw fail can be waived`,
+				`"${item}" under ${kind} has no recorded 403/404/422 restore failure of this broker's — only what the broker saw fail can be waived (a transport failure, status 0, is retryable and never waivable)`,
 				{ scrub: context }
 			);
 		let resultPhase: ChainPhase = scope.chain.phase;
@@ -4160,7 +4265,7 @@ export class ScrubService implements ScrubVerbs {
 		// to the deleted old id — unreadable there, and not part of the compare).
 		const liveRead = await this.github!.readSnapshot(scope.chain.oldName, scope.chain.oldId, { light: true });
 		const snapshotKinds = scope.chain.snapshot.kinds as Record<string, unknown>;
-		const liveKinds = liveRead.kinds as unknown as Record<string, unknown>;
+		const liveKinds: Record<string, unknown> = liveRead.kinds;
 		const diff: Record<string, "match" | "mismatch"> = {};
 		for (const kind of Object.keys(snapshotKinds)) {
 			// actions is compared too: the restore applied the snapshot's permissions.
@@ -4253,11 +4358,20 @@ export class ScrubService implements ScrubVerbs {
 						// the reviewers come from protection_rules[], the branch policies keep
 						// their type, and the secrets are a count only.
 						const rules = Array.isArray(detail.protection_rules) ? (detail.protection_rules as Array<Record<string, unknown>>) : [];
+						// The SAME correctly-read fields the restore applies: the wait timer in
+						// minutes from the wait_timer rule, and the reviewers mapped from
+						// reviewers[{type, reviewer:{id}}] to the body's {type, id} shape.
 						let waitTimer: unknown = null;
 						let reviewers: unknown = null;
 						for (const rule of rules) {
-							if (rule.type === "wait_timer" && typeof rule.wait_timer_ms === "number") waitTimer = Math.round(rule.wait_timer_ms / 1000);
-							if (rule.type === "required_reviewers" && Array.isArray(rule.reviewers)) reviewers = rule.reviewers;
+							if (rule.type === "wait_timer" && typeof rule.wait_timer === "number") waitTimer = rule.wait_timer;
+							if (rule.type === "required_reviewers" && Array.isArray(rule.reviewers))
+								reviewers = rule.reviewers
+									.filter((r) => typeof (r as { reviewer?: { id?: unknown } }).reviewer?.id === "number")
+									.map((r) => ({
+										type: (r as { type?: "User" | "Team" }).type ?? "User",
+										id: (r as { reviewer?: { id?: number } }).reviewer!.id!
+									}));
 						}
 						const vars = list(at(e.variables, "variables")).map((v) => ({ name: at(v, "name") ?? null, value: at(v, "value") ?? null }));
 						const policies = e.branchPolicies
