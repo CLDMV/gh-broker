@@ -953,6 +953,23 @@ describe("lock_release", () => {
 	});
 });
 
+describe("the halt gate", () => {
+	it("a halted chain refuses every action but session_status, naming the reason", async () => {
+		const h = harness(
+			scrubFixture([
+				chainFixture({ phase: "created", halt: { at: iso(T0), reason: "issue #1 in the new repo is not ours", kind: "foreign" } })
+			])
+		);
+		await expect(h.call(actionArgs({ action: "issue_transfer_out" }))).rejects.toThrow(
+			/the chain is halted: issue #1 in the new repo is not ours/
+		);
+		await expect(h.call(actionArgs({ action: "holding_labels" }))).rejects.toThrow(/the chain is halted/);
+		// session_status still answers.
+		const out = (await h.call(actionArgs({ action: "session_status" }))) as { chains?: unknown };
+		expect(out).toBeTruthy();
+	});
+});
+
 describe("session_close", () => {
 	it("closes the caller's live session, which is never live again", async () => {
 		const h = harness();

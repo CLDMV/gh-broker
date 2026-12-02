@@ -258,6 +258,7 @@ export function realDeps(): CliDeps {
 			writeScrubFile(path, state, { uid: requireUid(SVC), gid: requireGid(SVC) }, { expected, ...(aside ? { aside } : {}) });
 		},
 		rename: renameSync,
+		readArchive: (path) => readFileSync(path, "utf8"),
 		storeSeed: (cfg, name, seed) => {
 			const secrets = cfg.secrets?.path || process.env.GH_BROKER_SECRETS || join(configDir(), "secrets.json");
 			const gid = requireGid(SVC);
