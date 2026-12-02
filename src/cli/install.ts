@@ -8,7 +8,7 @@
  *	@Email: <Shinrai@users.noreply.github.com>
  *	-----
  *	@Last modified by: Nate Corcoran <CLDMV> (Shinrai@users.noreply.github.com)
- *	@Last modified time: 2026-11-28T22:54:17-08:00 (1795935257)
+ *	@Last modified time: 2026-12-01T22:21:30-08:00 (1796192490)
  *	-----
  *	@Copyright: Copyright (c) 2013-2026 Catalyzed Motivation Inc. All rights reserved.
  *
@@ -71,7 +71,8 @@ import {
 	detectSecretsProvider
 } from "./secret-store.ts";
 import { parseArgs, NPM_SCOPE, envSecretKey, type InstallArgs } from "./install-args.ts";
-import { generateSeed, seedCredName, seedExists, showSeed, writeFileAtomic } from "./otp.ts";
+import { SCRUB_ENTRY, generateSeed, seedCredName, seedExists, showSeed, writeFileAtomic } from "./otp.ts";
+import { scrubSeedCredName } from "./otp-cli.ts";
 import { credentialPlan } from "./credentials.ts";
 import { createNpmToken } from "./npm-setup.ts";
 import { hostname } from "node:os";
@@ -452,13 +453,34 @@ async function runInstall(argv: string[]): Promise<void> {
 		log("  If this install fails and the next run shows a different key, use that one instead.");
 	}
 
+	// The scrub seed (design #291 §2): generated and shown the same way the main seed is,
+	// as its own authenticator entry ("gh-broker SCRUB") — never over a stored one, and an
+	// operator-supplied seed rides in without being shown. `otp setup --scrub` makes a new
+	// one later.
+	const scrubSeedName = scrubSeedCredName(merged);
+	let generatedScrubSeed: string | undefined;
+	if (scrubSeedName) {
+		const supplied = opts.cliSecrets[scrubSeedName] || importTokens?.[scrubSeedName] || process.env[envSecretKey(scrubSeedName)];
+		const stored = seedExists({ name: scrubSeedName, existingFile, credFileExists: (n) => existsSync(join(credsDir, `${n}.cred`)) });
+		if (!supplied && !stored) generatedScrubSeed = generateSeed();
+	}
+	if (generatedScrubSeed) {
+		step("scrub OTP seed");
+		await showSeed({ seed: generatedScrubSeed, host: hostname(), log, entry: SCRUB_ENTRY });
+		log("  If this install fails and the next run shows a different key, use that one instead.");
+	}
+
 	let plan: ReturnType<typeof credentialPlan>;
 	try {
 		plan = credentialPlan({
 			needed,
 			optional,
 			cliSecrets: opts.cliSecrets,
-			imported: { ...(importTokens ?? {}), ...(generatedSeed ? { [seedName!]: generatedSeed } : {}) },
+			imported: {
+				...(importTokens ?? {}),
+				...(generatedSeed ? { [seedName!]: generatedSeed } : {}),
+				...(generatedScrubSeed ? { [scrubSeedName!]: generatedScrubSeed } : {})
+			},
 			env: process.env,
 			existingFile,
 			decrypt: (name) => trySystemdCredDecrypt(name, join(credsDir, `${name}.cred`)),
