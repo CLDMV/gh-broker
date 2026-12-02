@@ -111,6 +111,11 @@ function stripComments(source: string): string {
 function importedSpecifiers(source: string): string[] {
 	const specs: string[] = [];
 	for (const m of stripComments(source).matchAll(/(?:\bfrom\s*|\bimport\s*|\bimport\s*\(\s*)["']([^"']+)["']/g)) {
+		// A TYPE-only import (`import type ... from`, `export type ... from`) is erased at
+		// runtime — it imposes no runtime edge, so it is not a runtime dependency.
+		const lineStart = stripComments(source).lastIndexOf("\n", m.index) + 1;
+		const line = stripComments(source).slice(lineStart, m.index);
+		if (/\b(type|typeof)\s+/.test(line)) continue;
 		specs.push(m[1]);
 	}
 	return specs;
