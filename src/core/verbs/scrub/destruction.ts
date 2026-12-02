@@ -27,7 +27,32 @@
  */
 
 import type { Octokit } from "@octokit/core";
-import type { DestructionSet } from "../../../scrub/types.ts";
+
+/**
+ * The destruction set (design #291 §3b, R4/M12): counts and flags only. A `null` count is
+ * a field this slice's reads don't cover — the reserve result marks it "not yet read"
+ * instead of claiming a count, and the growth check at consume compares only the fields
+ * both sides read. The type lives here, with the read that produces it; the scrub store
+ * re-exports it.
+ */
+export interface DestructionSet {
+	forks: number | null;
+	pullRequests: number | null;
+	discussions: number | null;
+	wiki: boolean;
+	projects: number | null;
+	releases: number | null;
+	releaseAssets: number | null;
+	packages: number | null;
+	pages: boolean;
+	actionsArtifacts: number | null;
+	securityAdvisories: number | null;
+	/** Whose values are lost for good — only the counts are ever recorded. */
+	secrets: { repo: number | null; environment: number | null; dependabot: number | null; codespaces: number | null };
+	deployKeys: number | null;
+	stars: number | null;
+	watchers: number | null;
+}
 
 const count = (v: unknown): number | null => (typeof v === "number" && Number.isSafeInteger(v) && v >= 0 ? v : null);
 

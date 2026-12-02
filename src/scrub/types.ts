@@ -59,28 +59,14 @@ export interface SessionRecord {
 
 /**
  * The destruction set the broker reads itself (design #291 §3b): counts and flags only.
- * A `null` count is a field this slice's reads don't cover — the reserve result marks it
- * "not yet read" instead of claiming a count, and the growth check compares only the
+ * Defined with the read that produces it (src/core/verbs/scrub/destruction.ts, so the
+ * library boundary holds) and re-exported here, where the store and the chain record use
+ * it. A `null` count is a field this slice's reads don't cover — the reserve result marks
+ * it "not yet read" instead of claiming a count, and the growth check compares only the
  * fields both sides read.
  */
-export interface DestructionSet {
-	forks: number | null;
-	pullRequests: number | null;
-	discussions: number | null;
-	wiki: boolean;
-	projects: number | null;
-	releases: number | null;
-	releaseAssets: number | null;
-	packages: number | null;
-	pages: boolean;
-	actionsArtifacts: number | null;
-	securityAdvisories: number | null;
-	/** Whose values are lost for good — only the counts are ever recorded. */
-	secrets: { repo: number | null; environment: number | null; dependabot: number | null; codespaces: number | null };
-	deployKeys: number | null;
-	stars: number | null;
-	watchers: number | null;
-}
+export type { DestructionSet } from "../core/verbs/scrub/destruction.ts";
+import type { DestructionSet } from "../core/verbs/scrub/destruction.ts";
 
 /** The npm ack recorded on a chain (design #291 §6). */
 export interface NpmAckRecord {
