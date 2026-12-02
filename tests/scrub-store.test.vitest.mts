@@ -7,7 +7,7 @@
  *	@Email: <Shinrai@users.noreply.github.com>
  *	-----
  *	@Last modified by: Nate Corcoran <CLDMV> (Shinrai@users.noreply.github.com)
- *	@Last modified time: 2026-12-01T22:21:38-08:00 (1796192498)
+ *	@Last modified time: 2026-12-01T22:40:35-08:00 (1796193635)
  *	-----
  *	@Copyright: Copyright (c) 2013-2026 Catalyzed Motivation Inc. All rights reserved.
  *
@@ -200,9 +200,11 @@ describe("the store file", () => {
 		const store = new ScrubStore(statePath, () => 1000);
 		expect(store.read()).toMatchObject({ ok: false });
 		const service = new ScrubService(store);
-		for (const args of [{ action: "help" }, { action: "session_status" }, { action: "pending" }, {}]) {
+		for (const args of [{ action: "help" }, { action: "session_status" }, { action: "pending" }]) {
 			await expect(service.handle(args as Record<string, unknown>, { user: "repo" })).rejects.toThrow(/sudo gh-broker scrub reset/);
 		}
+		// A missing action is input validation, which comes first even on a corrupt store.
+		await expect(service.handle({}, { user: "repo" })).rejects.toThrow(/requires "action"/);
 		// A valid store that merely holds nothing still serves.
 		const good = new ScrubStore(caseDir().statePath, () => 1000);
 		await expect(new ScrubService(good).handle({ action: "help" }, { user: "repo" })).resolves.toBeTruthy();
@@ -320,9 +322,10 @@ describe("root reset and import", () => {
 				error: (line: string) => logs.push(`err: ${line}`),
 				now: () => now,
 				readStore: (path: string) => readScrubFile(path),
-				writeStore: (path: string, state: ScrubState, expected: string) => {
+				// The real writer, so the compare-and-swap before the rename is exercised.
+				writeStore: (path: string, state: ScrubState, expected: string, aside?: string) => {
 					writes.push([path, expected]);
-					write(path, state);
+					writeScrubFile(path, state, owner(), { expected, ...(aside ? { aside } : {}) });
 				},
 				rename: (from: string, to: string) => (hooks.rename ? hooks.rename(from, to) : renameSync(from, to))
 			}
@@ -428,6 +431,35 @@ describe("root reset and import", () => {
 		// reset aborted before its destructive step, so the daemon's state is still there.
 		expect(readScrubFile(statePath).state.cooldownUntilMs).toBe(777);
 		expect(() => scrubCommand("import", [saved], config, racing)).toThrow(/changed while this command ran/);
+		expect(readScrubFile(statePath).state.cooldownUntilMs).toBe(777);
+	});
+
+	it("reset names the moved-aside store when the broker wins the write race", () => {
+		const { dir, statePath, config } = caseDir();
+		write(statePath, emptyScrubState(1000)); // a live store the command moves aside
+		const daemonWrite = (): void => write(statePath, { ...emptyScrubState(1000), cooldownUntilMs: 777 });
+		// The broker writes right after the move-aside rename: the write's compare-and-swap
+		// then refuses, and the refusal names the .bak the old store sits at.
+		const { d } = cliDeps(dir, 50_000, {
+			rename: (from, to) => {
+				renameSync(from, to);
+				daemonWrite();
+			}
+		});
+		const err = (() => {
+			try {
+				scrubCommand("reset", [], config, d);
+				throw new Error("expected a refusal");
+			} catch (e) {
+				return e as Error;
+			}
+		})();
+		expect(err.message).toMatch(/changed while this command ran/);
+		const bak = err.message.match(/moved to (\S+) and can be restored/)![1]!;
+		expect(bak).toMatch(/\.bak$/);
+		expect(existsSync(bak)).toBe(true);
+		expect(err.message).toContain(`sudo gh-broker scrub import ${bak}`);
+		// The broker's own file was not clobbered, and the command wrote nothing.
 		expect(readScrubFile(statePath).state.cooldownUntilMs).toBe(777);
 	});
 

@@ -7,7 +7,7 @@
  *	@Email: <Shinrai@users.noreply.github.com>
  *	-----
  *	@Last modified by: Nate Corcoran <CLDMV> (Shinrai@users.noreply.github.com)
- *	@Last modified time: 2026-12-01T22:21:30-08:00 (1796192490)
+ *	@Last modified time: 2026-12-01T22:40:28-08:00 (1796193628)
  *	-----
  *	@Copyright: Copyright (c) 2013-2026 Catalyzed Motivation Inc. All rights reserved.
  *
@@ -251,11 +251,11 @@ export function realDeps(): CliDeps {
 		// created AND CHOWNED to the service user first, so a first reset (run as root) can't
 		// leave root-owned folders that brick the daemon's own ensure with EPERM.
 		readStore: (path) => readScrubFile(path),
-		writeStore: (path, state, expected) => {
+		writeStore: (path, state, expected, aside) => {
 			// The 0700 archive folder (and the store file's folder, when this call creates it)
 			// go to the service user; the compare-and-swap rides in the writer's beforeRename.
 			ensureStoreDirs(path, { uid: requireUid(SVC), gid: requireGid(SVC) });
-			writeScrubFile(path, state, { uid: requireUid(SVC), gid: requireGid(SVC) }, { expected });
+			writeScrubFile(path, state, { uid: requireUid(SVC), gid: requireGid(SVC) }, { expected, ...(aside ? { aside } : {}) });
 		},
 		rename: renameSync,
 		storeSeed: (cfg, name, seed) => {

@@ -7,7 +7,7 @@
  *	@Email: <Shinrai@users.noreply.github.com>
  *	-----
  *	@Last modified by: Nate Corcoran <CLDMV> (Shinrai@users.noreply.github.com)
- *	@Last modified time: 2026-12-01T22:21:38-08:00 (1796192498)
+ *	@Last modified time: 2026-12-01T22:40:35-08:00 (1796193635)
  *	-----
  *	@Copyright: Copyright (c) 2013-2026 Catalyzed Motivation Inc. All rights reserved.
  *
@@ -70,6 +70,21 @@ describe("the CLI scrub write", () => {
 			"openSync", // the folder
 			"fsyncSync" // the rename itself is durable
 		]);
+	});
+
+	it("a stale-signature refusal names the moved-aside store and the command that restores it", () => {
+		const dir = mkdtempSync(join(ROOT, `case-${n++}-`));
+		const path = join(dir, "scrub-state.json");
+		const aside = `${path}.2026-12-02T00-00-00-000Z.bak`;
+		// The old store was moved aside and the broker has since written its own file: the
+		// refusal names the .bak and the import that restores it.
+		expect(() => writeScrubFile(path, emptyScrubState(2), owner(), { expected: "0:0:0", aside })).toThrow(
+			new RegExp(
+				`moved to ${aside.replace(/[.]/g, "\\.")} and can be restored with: sudo gh-broker scrub import ${aside.replace(/[.]/g, "\\.")}`
+			)
+		);
+		// Without a move-aside there is nothing to restore, and the message says so plainly.
+		expect(() => writeScrubFile(path, emptyScrubState(2), owner(), { expected: "0:0:0" })).toThrow(/run the command again\.$/);
 	});
 
 	it("the compare-and-swap runs immediately before the rename and refuses a stale signature", () => {
