@@ -217,7 +217,7 @@ describe("the scrub availability facts", () => {
 		const wiring = createScrub(
 			wiredConfig(),
 			secrets({ "cred:scrub-pat": true, "cred:scrub-seed": true }, { "cred:scrub-seed": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA" }),
-			resolver({})
+			resolver({ "example-org/infra": 1, "example-org/scrub-holding": 2 })
 		);
 		expect(wiring.service).toBeDefined();
 		expect(wiring.problem()).toBe("resolving repo ids");

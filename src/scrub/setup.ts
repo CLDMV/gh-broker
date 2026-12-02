@@ -143,10 +143,13 @@ export function createScrub(config: Config, secrets: SecretStore, resolveId: Rep
 			if (unresolved.length > 0) {
 				state = `these protected/holding repos could not be resolved to repo ids: ${unresolved.join(", ")} — check the names and the scrub credential's access, then restart the broker`;
 			} else {
+				// The protected set is the config's own list, by id — the holding repo is often in
+				// it too (it is protected like any other repo), and both sets carry it.
+				const protectedNames = new Set(config.scrub!.protectedRepos ?? []);
 				const holding = settled.find((r) => r.name === config.scrub!.holdingRepo)!;
 				repoIds = {
 					holdingId: holding.id!,
-					protectedIds: new Set(settled.filter((r) => r.name !== config.scrub!.holdingRepo).map((r) => r.id!))
+					protectedIds: new Set(settled.filter((r) => protectedNames.has(r.name)).map((r) => r.id!))
 				};
 				state = undefined;
 			}
