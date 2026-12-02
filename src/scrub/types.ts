@@ -287,6 +287,16 @@ export type ScrubReservation = ReservationCommon &
 	);
 
 /** The store file's whole content (design #291 §3a). */
+/** The checked record narrowing for values read out of the store or a snapshot: the
+ * guard (typeof) and the narrowing sit together, so a mistyped value reads as undefined
+ * instead of a wrong-typed value. */
+export const asRecord = (v: unknown): Record<string, unknown> | undefined =>
+	typeof v === "object" && v !== null ? (v as Record<string, unknown>) : undefined;
+
+/** The checked list narrowing: only the object items survive; a mistyped list is empty. */
+export const asRecords = (v: unknown): Array<Record<string, unknown>> =>
+	Array.isArray(v) ? v.filter((i): i is Record<string, unknown> => typeof i === "object" && i !== null) : [];
+
 export interface ScrubState {
 	version: 1;
 	/**

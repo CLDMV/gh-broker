@@ -54,7 +54,9 @@ import {
 	type ScrubReservation,
 	type ScrubState,
 	type SessionRecord,
-	type HaltRecord
+	type HaltRecord,
+	asRecord,
+	asRecords
 } from "./types.ts";
 import type { RepoIdentity } from "../core/verbs/scrub/repo-id.ts";
 import type { HoldingMarker } from "../core/verbs/scrub/holding-lock.ts";
@@ -157,6 +159,82 @@ function recordItemFailure(
  * shape): ROOT-waivable, never the agent's — the agent must not waive away access. */
 function recordMappingFailure(failed: Array<{ item: string; status: number; kind?: "mapping" | "protected-env" }>, item: string): void {
 	failed.push({ item, status: 0, kind: "mapping" });
+}
+
+/** The item names one snapshot kind holds — what "applied or waived" is counted over.
+ * Values never leave here; only names. */
+export function restoreItemsOf(kind: string, value: unknown): string[] {
+	if (kind === "meta") {
+		const m = (value ?? {}) as Record<string, unknown>;
+		return ["description", "homepage", "is_template", "web_commit_signoff_required"].filter((k) => m[k] !== undefined);
+	}
+	if (kind === "features") return ["has_issues", "has_wiki", "has_projects", "has_discussions"];
+	if (kind === "merge") return Object.keys((value ?? {}) as Record<string, unknown>);
+	if (kind === "custom_properties")
+		return ((value ?? []) as Array<Record<string, unknown>>).map((p) => String(p.property_name ?? "")).filter(Boolean);
+	if (kind === "variables")
+		return (((value ?? {}) as { variables?: Array<Record<string, unknown>> }).variables ?? [])
+			.map((v) => String(v.name ?? ""))
+			.filter(Boolean);
+	if (kind === "environments")
+		return ((value ?? []) as Array<Record<string, unknown>>).flatMap((e) => {
+			const name = String(e.name ?? "");
+			if (!name) return [];
+			const vars = (((e.variables ?? {}) as { variables?: Array<Record<string, unknown>> }).variables ?? []) as Array<
+				Record<string, unknown>
+			>;
+			const policies = (((e.branchPolicies ?? {}) as { branch_policies?: Array<Record<string, unknown>> }).branch_policies ?? []) as Array<
+				Record<string, unknown>
+			>;
+			return [
+				name,
+				...vars
+					.map((v) => String(v.name ?? ""))
+					.filter(Boolean)
+					.map((v) => `${name}/var/${v}`),
+				...policies
+					.map((p) => String(p.name ?? ""))
+					.filter(Boolean)
+					.map((p) => `${name}/policy/${p}`)
+			];
+		});
+	if (kind === "webhooks")
+		// The item key is the snapshot's hook id plus the TARGET HOST only (design §4c):
+		// a full URL never becomes an item name, an audit target or a manual line.
+		return ((value ?? []) as Array<Record<string, unknown>>)
+			.map((h) => {
+				const id = String(h.id ?? "");
+				const url = String(((h.config ?? {}) as Record<string, unknown>).url ?? "");
+				const host = (() => {
+					try {
+						return new URL(url).host;
+					} catch {
+						return ""; // an unparsable URL drops the item below
+					}
+				})();
+				return id && host ? `${id}@${host}` : "";
+			})
+			.filter(Boolean);
+	if (kind === "collaborators") return ((value ?? []) as Array<Record<string, unknown>>).map((c) => String(c.login ?? "")).filter(Boolean);
+	if (kind === "teams") return ((value ?? []) as Array<Record<string, unknown>>).map((t) => String(t.slug ?? "")).filter(Boolean);
+	if (kind === "labels") return ((value ?? []) as Array<Record<string, unknown>>).map((l) => String(l.name ?? "")).filter(Boolean);
+	if (kind === "milestones") return ((value ?? []) as Array<Record<string, unknown>>).map((m) => String(m.title ?? "")).filter(Boolean);
+	if (kind === "default_branch") return typeof value === "string" && value ? [value] : [];
+	return [];
+}
+
+/** Whether every snapshot kind's items (except actions) are applied or waived — the
+ * completeness rule the restore's phase ladder and `finish` both count on. */
+export function restoreCompleteOf(chain: ChainRecord): boolean {
+	if (!chain.snapshot) return false;
+	const kinds = chain.snapshot.kinds as Record<string, unknown>;
+	for (const [kind, value] of Object.entries(kinds)) {
+		if (kind === "actions") continue;
+		const applied = new Set(chain.restoreKinds[kind] ?? []);
+		const waived = new Set((chain.waivedItems[kind] ?? []).map((w) => w.item));
+		for (const item of restoreItemsOf(kind, value)) if (!applied.has(item) && !waived.has(item)) return false;
+	}
+	return true;
 }
 
 /** The permission ladder GitHub's collaborator and team-repo endpoints accept
@@ -753,7 +831,7 @@ export class ScrubService implements ScrubVerbs {
 				throw new ScrubRefusal('scrub reserve kind "npm_ack" needs "packages": the non-empty package names the ack covers', {
 					scrub: { action: "reserve", target: fullName }
 				});
-			packages = raw as string[];
+			packages = raw.filter((p): p is string => typeof p === "string"); // validated above
 			const provenance = await github.npmProvenance(fullName);
 			if (provenance.provenance && provenance.packages.some((p) => !packages.includes(p)))
 				throw new ScrubRefusal(
@@ -1601,7 +1679,7 @@ export class ScrubService implements ScrubVerbs {
 	/** The manual.md items the restore never performs (design §4c, Manual): written when
 	 * the snapshot is taken, so the human checklist exists from the start. */
 	private manualItemsLines(snapshot: ChainSnapshot, npmProvenance: boolean): string[] {
-		const hooks = ((snapshot.kinds.webhooks ?? []) as unknown[]).length;
+		const hooks = Array.isArray(snapshot.kinds.webhooks) ? snapshot.kinds.webhooks.length : 0;
 		const lines = [
 			"repo, environment and Dependabot secret VALUES are never restored — re-enter them by hand",
 			"webhook SECRETS are never restored — re-enter them by hand (the hooks themselves are recreated inactive)",
@@ -1918,7 +1996,8 @@ export class ScrubService implements ScrubVerbs {
 			const state = this.mustRead();
 			const scope2 = this.resolveActionScope(state, caller, action);
 			const open = scope2.chain.snapshot;
-			const kinds = { ...read.kinds } as Record<string, unknown>;
+			// The retake writes kinds back per key; the record stays the snapshot's own type.
+			const kinds: Record<string, unknown> = { ...read.kinds };
 			if (open) {
 				// The access-granting kinds keep the intersection with the open-time snapshot —
 				// on the WHOLE record, not just the identity: a retake must not grant a
@@ -1937,9 +2016,9 @@ export class ScrubService implements ScrubVerbs {
 					["collaborators", "login", "role_name"],
 					["teams", "slug", "permission"]
 				] as const) {
-					const beforeItems = Array.isArray(before[kind]) ? (before[kind] as Array<Record<string, unknown>>) : [];
-					kinds[kind] = ((read.kinds as Record<string, unknown>)[kind] as unknown[]).flatMap((item) => {
-						const r = item as Record<string, unknown>;
+					const beforeItems = asRecords(before[kind]);
+					kinds[kind] = asRecords(read.kinds[kind]).flatMap((item) => {
+						const r = item;
 						const id = String(r[key] ?? "").toLowerCase();
 						const old = beforeItems.find((b) => String(b[key] ?? "").toLowerCase() === id);
 						if (!old) return [];
@@ -1949,7 +2028,7 @@ export class ScrubService implements ScrubVerbs {
 						return [a <= b ? r : { ...old }];
 					});
 				}
-				const beforeHooks = Array.isArray(before.webhooks) ? (before.webhooks as Array<Record<string, unknown>>) : [];
+				const beforeHooks = asRecords(before.webhooks);
 				// A webhook compares on the CONFIG fields only — events, config.url, the
 				// content type, insecure_ssl and active — never the whole JSON: the record
 				// carries last_response and updated_at, which differ on every delivery.
@@ -1961,8 +2040,8 @@ export class ScrubService implements ScrubVerbs {
 						insecure_ssl: (h.config as Record<string, unknown> | undefined)?.insecure_ssl ?? null,
 						active: h.active ?? null
 					});
-				kinds.webhooks = ((read.kinds as Record<string, unknown>).webhooks as unknown[]).flatMap((item) => {
-					const r = item as Record<string, unknown>;
+				kinds.webhooks = asRecords(read.kinds.webhooks).flatMap((item) => {
+					const r = item;
 					const old = beforeHooks.find((b) => String(b.url ?? "").toLowerCase() === String(r.url ?? "").toLowerCase());
 					if (!old) return [];
 					// Anything differing in the config fields keeps the open-time record.
@@ -1977,9 +2056,9 @@ export class ScrubService implements ScrubVerbs {
 					};
 				}
 				accessGranting = {
-					collaborators: (kinds.collaborators as unknown[]).length,
-					teams: (kinds.teams as unknown[]).length,
-					webhooks: (kinds.webhooks as unknown[]).length
+					collaborators: asRecords(kinds.collaborators).length,
+					teams: asRecords(kinds.teams).length,
+					webhooks: asRecords(kinds.webhooks).length
 				};
 			}
 			// The retake's per-issue state covers only the issues it can still see (state=all
@@ -3132,7 +3211,7 @@ export class ScrubService implements ScrubVerbs {
 		const action = "settings_restore";
 		const token = str(rawArgs.scrubToken);
 		if (!token) throw new ScrubRefusal(`scrub ${action} needs "scrubToken"`, { scrub: { action } });
-		const kinds = Array.isArray(rawArgs.kinds) ? (rawArgs.kinds as unknown[]).filter((k): k is string => typeof k === "string") : [];
+		const kinds = Array.isArray(rawArgs.kinds) ? rawArgs.kinds.filter((k): k is string => typeof k === "string") : [];
 		if (kinds.length === 0) throw new ScrubRefusal('scrub settings_restore needs "kinds"', { scrub: { action } });
 		const tokenHash = hashToken(token);
 		const pre = this.store.read();
@@ -3162,10 +3241,12 @@ export class ScrubService implements ScrubVerbs {
 			if (kinds.includes("actions")) {
 				const envs = ((scope.chain.snapshot?.kinds.environments ?? []) as Array<Record<string, unknown>>).filter((e) => {
 					const detail = (e.detail ?? {}) as { protection_rules?: unknown };
-					return Array.isArray(detail.protection_rules) && (detail.protection_rules as unknown[]).length > 0;
+					return Array.isArray(detail.protection_rules) && detail.protection_rules.length > 0;
 				});
 				const appliedEnvs = new Set(scope.chain.restoreKinds.environments ?? []);
-				const waivedEnvs = new Set((scope.chain.waivedItems.environments ?? []).map((w) => w.item));
+				// Only a ROOT waive satisfies the gate for a protected environment: the
+				// agent's waive cannot waive access control away (round-5 item 1).
+				const waivedEnvs = new Set((scope.chain.waivedItems.environments ?? []).filter((w) => w.by === "root").map((w) => w.item));
 				const blocked = envs.map((e) => String(e.name ?? "")).filter((n) => n && !appliedEnvs.has(n) && !waivedEnvs.has(n));
 				if (blocked.length > 0)
 					throw new ScrubRefusal(
@@ -3302,79 +3383,11 @@ export class ScrubService implements ScrubVerbs {
 	/** The completeness rule (design §4c, settings_restore): every item of every snapshot
 	 * kind except `actions` is applied or waived. */
 	private restoreComplete(chain: ChainRecord): boolean {
-		if (!chain.snapshot) return false;
-		const kinds = chain.snapshot.kinds as Record<string, unknown>;
-		for (const [kind, value] of Object.entries(kinds)) {
-			if (kind === "actions") continue;
-			const applied = new Set(chain.restoreKinds[kind] ?? []);
-			const waived = new Set((chain.waivedItems[kind] ?? []).map((w) => w.item));
-			for (const item of this.restoreItemsOf(kind, value)) if (!applied.has(item) && !waived.has(item)) return false;
-		}
-		return true;
+		return restoreCompleteOf(chain);
 	}
 
 	/** The item names one snapshot kind holds — what "applied or waived" is counted over.
 	 * Values never leave here; only names. */
-	private restoreItemsOf(kind: string, value: unknown): string[] {
-		if (kind === "meta") {
-			const m = (value ?? {}) as Record<string, unknown>;
-			return ["description", "homepage", "is_template", "web_commit_signoff_required"].filter((k) => m[k] !== undefined);
-		}
-		if (kind === "features") return ["has_issues", "has_wiki", "has_projects", "has_discussions"];
-		if (kind === "merge") return Object.keys((value ?? {}) as Record<string, unknown>);
-		if (kind === "custom_properties")
-			return ((value ?? []) as Array<Record<string, unknown>>).map((p) => String(p.property_name ?? "")).filter(Boolean);
-		if (kind === "variables")
-			return (((value ?? {}) as { variables?: Array<Record<string, unknown>> }).variables ?? [])
-				.map((v) => String(v.name ?? ""))
-				.filter(Boolean);
-		if (kind === "environments")
-			return ((value ?? []) as Array<Record<string, unknown>>).flatMap((e) => {
-				const name = String(e.name ?? "");
-				if (!name) return [];
-				const vars = (((e.variables ?? {}) as { variables?: Array<Record<string, unknown>> }).variables ?? []) as Array<
-					Record<string, unknown>
-				>;
-				const policies = (((e.branchPolicies ?? {}) as { branch_policies?: Array<Record<string, unknown>> }).branch_policies ??
-					[]) as Array<Record<string, unknown>>;
-				return [
-					name,
-					...vars
-						.map((v) => String(v.name ?? ""))
-						.filter(Boolean)
-						.map((v) => `${name}/var/${v}`),
-					...policies
-						.map((p) => String(p.name ?? ""))
-						.filter(Boolean)
-						.map((p) => `${name}/policy/${p}`)
-				];
-			});
-		if (kind === "webhooks")
-			// The item key is the snapshot's hook id plus the TARGET HOST only (design §4c):
-			// a full URL never becomes an item name, an audit target or a manual line.
-			return ((value ?? []) as Array<Record<string, unknown>>)
-				.map((h) => {
-					const id = String(h.id ?? "");
-					const url = String(((h.config ?? {}) as Record<string, unknown>).url ?? "");
-					const host = (() => {
-						try {
-							return new URL(url).host;
-						} catch {
-							return ""; // an unparsable URL drops the item below
-						}
-					})();
-					return id && host ? `${id}@${host}` : "";
-				})
-				.filter(Boolean);
-		if (kind === "collaborators")
-			return ((value ?? []) as Array<Record<string, unknown>>).map((c) => String(c.login ?? "")).filter(Boolean);
-		if (kind === "teams") return ((value ?? []) as Array<Record<string, unknown>>).map((t) => String(t.slug ?? "")).filter(Boolean);
-		if (kind === "labels") return ((value ?? []) as Array<Record<string, unknown>>).map((l) => String(l.name ?? "")).filter(Boolean);
-		if (kind === "milestones") return ((value ?? []) as Array<Record<string, unknown>>).map((m) => String(m.title ?? "")).filter(Boolean);
-		if (kind === "default_branch") return typeof value === "string" && value ? [value] : [];
-		return [];
-	}
-
 	/** Apply one kind's snapshot items, one call per item: a 404 or 422 (a team gone, a
 	 * reviewer gone) is RECORDED and the walk goes on — the caller can waive it; any
 	 * other failure throws (the restore aborts, the refund rules apply). */
@@ -3637,27 +3650,25 @@ export class ScrubService implements ScrubVerbs {
 				// matches (url, content_type, insecure_ssl, events) — NOT `active`: our
 				// recreated hook is inactive until the snapshot's active is set, so a
 				// config-matching hook is UPDATED to the snapshot's active, never re-created.
-				const same = live.find((h) => {
-					const cfg = (h.config ?? {}) as Record<string, unknown>;
-					return (
-						String(cfg.url ?? "") === url &&
-						(String(cfg.content_type ?? "") || null) === (String(hookConfig.content_type ?? "") || null) &&
-						(String(cfg.insecure_ssl ?? "") || null) === (String(hookConfig.insecure_ssl ?? "") || null) &&
-						[...((h.events ?? []) as unknown[])].map(String).sort().join(",") ===
+				const same = live.find(
+					(h) =>
+						// The seam's hook rows are the map's typed shape (url, content_type,
+						// insecure_ssl under config; events as an array).
+						String(h.config.url ?? "") === url &&
+						(String(h.config.content_type ?? "") || null) === (String(hookConfig.content_type ?? "") || null) &&
+						(String(h.config.insecure_ssl ?? "") || null) === (String(hookConfig.insecure_ssl ?? "") || null) &&
+						[...(h.events ?? [])].map(String).sort().join(",") ===
 							(Array.isArray(hook.events) ? hook.events.map(String).sort().join(",") : "")
-					);
-				});
+				);
 				if (same) {
-					if (same.active !== hook.active) {
-						await this.pacer.acquire();
-						try {
-							await this.github!.updateWebhook(chain.oldName, same.id, { active: hook.active === true });
-						} catch (err) {
-							recordFailure(item, err);
-							continue;
-						}
-					}
-					applied.push(item); // a config-identical hook exists: satisfied (active set)
+					// A hook we did NOT create is left exactly as it is — its active is the
+					// operator's, never ours to flip (round-5 item 2). Recorded in manual.md.
+					this.manualLine(
+						context.scrubId ?? "",
+						chain,
+						`webhook ${item}: a hook with the same config already existed (active ${same.active === true}) — left as-is; check it by hand`
+					);
+					applied.push(item); // a config-identical hook exists: satisfied
 					continue;
 				}
 				await this.pacer.acquire();
@@ -3676,9 +3687,19 @@ export class ScrubService implements ScrubVerbs {
 						},
 						...(Array.isArray(hook.events) ? { events: hook.events.filter((e): e is string => typeof e === "string") } : {})
 					});
-					if (hook.active === true) await this.github!.updateWebhook(chain.oldName, created.id, { active: true });
+					// A recreated hook stays INACTIVE whenever the snapshot hook had a secret:
+					// firing it without the secret would drop deliveries (design §4c). The
+					// activation is a manual.md step AFTER the secret is re-entered.
+					const hadSecret = typeof hookConfig.secret === "string" && hookConfig.secret.length > 0;
+					if (hook.active === true && !hadSecret) await this.github!.updateWebhook(chain.oldName, created.id, { active: true });
 					applied.push(item);
-					this.manualLine(context.scrubId ?? "", chain, `webhook ${item}: its secret is NOT restored — re-enter it by hand`);
+					this.manualLine(
+						context.scrubId ?? "",
+						chain,
+						hadSecret
+							? `webhook ${item}: its secret is NOT restored and it stays INACTIVE — re-enter the secret by hand, then switch it on`
+							: `webhook ${item}: its secret is NOT restored — re-enter it by hand`
+					);
 				} catch (err) {
 					recordFailure(item, err);
 				}
@@ -4043,6 +4064,20 @@ export class ScrubService implements ScrubVerbs {
 		// the agent waive away access. A transport failure (status 0) is retryable, never
 		// waivable by anyone — the broker saw no answer at all.
 		const waivable = seen !== undefined && (seen.status === 404 || seen.status === 422);
+		// A protected environment is NEVER the agent's to waive — even with a recorded
+		// 404/422: the snapshot's protection rules are access control, and only root
+		// (whose PAT is not the agent's) may decide to leave them unapplied.
+		const protectedEnv =
+			kind === "environments" &&
+			((scope.chain.snapshot?.kinds.environments ?? []) as Array<Record<string, unknown>>).some((e) => {
+				const detail = asRecord(e.detail);
+				return String(e.name ?? "") === item && Array.isArray(detail?.protection_rules) && detail.protection_rules.length > 0;
+			});
+		if (protectedEnv)
+			throw new ScrubRefusal(
+				`"${item}" is a protected environment (the snapshot's protection rules are access control) — waiving it needs ROOT: "sudo gh-broker scrub waive <chain> ${kind} ${item} --reason <text>"`,
+				{ scrub: context }
+			);
 		if (!waivable) {
 			const rootOnly = seen !== undefined && (seen.status === 403 || seen.kind === "mapping");
 			throw new ScrubRefusal(
@@ -4375,10 +4410,8 @@ export class ScrubService implements ScrubVerbs {
 	 * stored snapshot carry the same raw shapes (the same reader produced both), so one
 	 * projection covers both sides. */
 	private projectKind(value: unknown): unknown {
-		// The checked narrowing for response fields: typeof-guarded, so a mistyped response
-		// reads as undefined (the diff marks it), never as a wrong-typed value.
-		const at = (v: unknown, key: string): unknown =>
-			typeof v === "object" && v !== null ? (v as Record<string, unknown>)[key] : undefined;
+		// The checked field reader over unknown values (the shared asRecord, imported).
+		const at = (v: unknown, key: string): unknown => asRecord(v)?.[key];
 		const list = (v: unknown): Array<Record<string, unknown>> =>
 			Array.isArray(v) ? v.filter((i): i is Record<string, unknown> => typeof i === "object" && i !== null) : [];
 		const sorted = (items: Array<Record<string, unknown>>, key: string): Array<Record<string, unknown>> =>
@@ -4407,7 +4440,9 @@ export class ScrubService implements ScrubVerbs {
 						url: at(h.config, "url") ?? null,
 						content_type: at(h.config, "content_type") ?? null,
 						insecure_ssl: at(h.config, "insecure_ssl") ?? null,
-						events: [...((h.events ?? []) as unknown[])].map(String).sort(),
+						events: asRecords(h.events)
+							.map((e) => String(e))
+							.sort(),
 						active: h.active
 					})),
 					"url"
@@ -4597,14 +4632,10 @@ export class ScrubService implements ScrubVerbs {
 		applied: string[],
 		failed: Array<{ item: string; status: number; kind?: "mapping" | "protected-env" }>
 	): Promise<void> {
-		const snapshotLabels = ((chain.snapshot?.kinds.labels ?? []) as Array<Record<string, unknown>>).filter(
-			(l) => typeof l.name === "string"
-		);
-		const have = new Set(
-			((await this.github!.labels(chain.oldName)) as Array<Record<string, unknown>>).map((l) => String(l.name ?? "").toLowerCase())
-		);
+		const snapshotLabels = asRecords(chain.snapshot?.kinds.labels ?? []);
+		const have = new Set((await this.github!.labels(chain.oldName)).map((l) => l.name.toLowerCase()));
 		for (const label of snapshotLabels) {
-			const name = label.name as string;
+			const name = typeof label.name === "string" ? label.name : "";
 			if (have.has(name.toLowerCase())) {
 				// Already there (every new repo carries GitHub's default labels): the item is
 				// satisfied — record it applied, or the completeness rule deadlocks on it.
@@ -4635,14 +4666,10 @@ export class ScrubService implements ScrubVerbs {
 		applied: string[],
 		failed: Array<{ item: string; status: number; kind?: "mapping" | "protected-env" }>
 	): Promise<void> {
-		const snapshotMilestones = ((chain.snapshot?.kinds.milestones ?? []) as Array<Record<string, unknown>>).filter(
-			(m) => typeof m.title === "string"
-		);
-		const have = new Set(
-			((await this.github!.milestones(chain.oldName)) as Array<Record<string, unknown>>).map((m) => String(m.title ?? ""))
-		);
+		const snapshotMilestones = asRecords(chain.snapshot?.kinds.milestones ?? []);
+		const have = new Set((await this.github!.milestones(chain.oldName)).map((m) => m.title));
 		for (const milestone of snapshotMilestones) {
-			const title = milestone.title as string;
+			const title = typeof milestone.title === "string" ? milestone.title : "";
 			if (have.has(title)) {
 				// Already there: the item is satisfied — record it applied.
 				applied.push(title);
@@ -5705,7 +5732,7 @@ export class ScrubService implements ScrubVerbs {
 			if (!types.includes(type)) throw new ScrubRefusal(`the org has no issue type "${type}"`, { scrub: context });
 			write = () => this.github!.setIssueType(scope.chain.oldName, landed.landedNumber, type);
 		} else if (field === "labels") {
-			const names = Array.isArray(rawArgs.value) ? (rawArgs.value as unknown[]).filter((v): v is string => typeof v === "string") : [];
+			const names = Array.isArray(rawArgs.value) ? rawArgs.value.filter((v): v is string => typeof v === "string") : [];
 			if (names.length === 0) throw new ScrubRefusal("relink labels needs the label names as its value", { scrub: context });
 			const have = new Set(
 				(
@@ -5724,16 +5751,15 @@ export class ScrubService implements ScrubVerbs {
 		} else if (field === "milestone") {
 			const title = typeof rawArgs.value === "string" ? rawArgs.value : undefined;
 			if (!title) throw new ScrubRefusal("relink milestone needs the milestone's title as its value", { scrub: context });
-			const milestones = (await this.readForOpen(
+			const milestones = await this.readForOpen(
 				action,
 				context,
 				() => this.github!.milestones(scope.chain.oldName),
 				(err) => `the repo's milestones could not be read (${err.message})`
-			)) as Array<Record<string, unknown>>;
-			const match = milestones.find((m) => String(m.title ?? "") === title);
-			if (!match || typeof match.number !== "number")
-				throw new ScrubRefusal(`the repo has no milestone "${title}" — the restore creates it first`, { scrub: context });
-			write = () => this.github!.setMilestone(scope.chain.oldName, landed.landedNumber, match.number as number);
+			);
+			const match = milestones.find((m) => m.title === title);
+			if (!match) throw new ScrubRefusal(`the repo has no milestone "${title}" — the restore creates it first`, { scrub: context });
+			write = () => this.github!.setMilestone(scope.chain.oldName, landed.landedNumber, match.number);
 		} else if (field === "state") {
 			// The design (§4c): state applies only to REBUILT issues, and the state comes
 			// from the ARCHIVE — the original's recorded state, never from the caller.

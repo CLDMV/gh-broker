@@ -381,6 +381,9 @@ export function realDeps(): CliDeps {
 		},
 		sudoUser: () => process.env.SUDO_USER,
 		// Same journal identifier as the daemon (SyslogIdentifier=gh-broker), so `journalctl -t gh-broker` shows both.
-		audit: (entry) => run("systemd-cat", ["--identifier=gh-broker", "--priority=notice"], { input: `${JSON.stringify(entry)}\n` })
+		// The wide entry shape: the daemon-shaped rows (the otp unlock) AND the scrub
+		// rows (the root waive) ride the same journal identifier.
+		audit: (entry: { ts: string; decision: string; by?: string; user?: string; detail?: string }) =>
+			run("systemd-cat", ["--identifier=gh-broker", "--priority=notice"], { input: `${JSON.stringify(entry)}\n` })
 	};
 }
