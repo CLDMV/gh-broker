@@ -478,7 +478,10 @@ describe("the crash test (design #291 §9)", () => {
 				const repo = c.fake.getRepo(REPO);
 				return repo !== undefined && [...repo.issues.values()].length === 1;
 			}, c.dir);
-			expect(Object.keys((before.chain.movedOut ?? {}) as Record<string, unknown>).some((k) => k.startsWith("pending:"))).toBe(true);
+			// The transfer's record landed (re-keyed to the holding node id, resolution
+			// in-holding); the rebuild's own record (rebuilt-pending) has not.
+			const beforeMoved = Object.values((before.chain.movedOut ?? {}) as Record<string, { originalNumber?: number; resolution?: string }>);
+			expect(beforeMoved.some((m) => m.originalNumber === 1 && m.resolution === "in-holding")).toBe(true);
 			expect(before.chain.nextNumber).toBe(1);
 			await c.daemon!.kill(); // SIGKILL: the call landed, the record has not run
 			await c.client!.close();
