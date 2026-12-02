@@ -7,7 +7,7 @@
  *	@Email: <Shinrai@users.noreply.github.com>
  *	-----
  *	@Last modified by: Nate Corcoran <CLDMV> (Shinrai@users.noreply.github.com)
- *	@Last modified time: 2026-12-01T21:41:48-08:00 (1796190108)
+ *	@Last modified time: 2026-12-01T22:00:05-08:00 (1796191205)
  *	-----
  *	@Copyright: Copyright (c) 2013-2026 Catalyzed Motivation Inc. All rights reserved.
  *
@@ -54,7 +54,7 @@ function makeConfig(dir: string): any {
 	};
 }
 
-function harness(opts: { statePath?: string } = {}) {
+function harness(opts: { statePath?: string; withScrub?: boolean } = {}) {
 	const dir = join(ROOT, `case-${n++}`);
 	mkdirSync(dir, { recursive: true });
 	const clock = { t: T0 };
@@ -64,6 +64,7 @@ function harness(opts: { statePath?: string } = {}) {
 	};
 	const config = makeConfig(dir);
 	if (opts.statePath) config.otp.statePath = opts.statePath;
+	if (opts.withScrub === false) delete config.scrub;
 	const make = () => new OtpGate(config, secrets as any, { now: () => clock.t, host: "box" });
 	const gate = make();
 	const statePath = opts.statePath ?? join(dir, "state.json");
@@ -269,5 +270,32 @@ describe("persistence", () => {
 		// A file written before the scrub gate existed.
 		writeFileSync(h.statePath, JSON.stringify(emptyState()));
 		expect(h.once(h.scrubCode())).toEqual({ otp: "single-use" });
+	});
+});
+
+describe("the scrub gate without config.scrub", () => {
+	it("fails closed on a plain error, not a refusal", () => {
+		const h = harness({ withScrub: false });
+		expect(() => h.once(h.scrubCode())).toThrow(/config.scrub is missing/);
+	});
+});
+
+describe("the shared unsaved marker", () => {
+	it("a scrub counter that cannot be saved blocks the normal gate too, until the flush lands", () => {
+		// A bad scrub code cannot be counted: the state file sits in a directory that doesn't
+		// exist, so the counter lives in memory only and the user is marked unsaved.
+		const h = harness({ statePath: join(ROOT, "no-such-shared-dir", "state.json") });
+		const err = refusal(() => h.once("000000"));
+		expect(err.audit.otp).toBe("single-use");
+		expect(err.message).toMatch(/1 of 5 bad codes/);
+		// The user is now unsaved, so the NORMAL gate refuses too — its flush attempt fails
+		// the same way while the directory is still missing.
+		const normal = refusal(() => h.auth(h.normalCode()));
+		expect(normal.audit.otp).toBe("refused");
+		// Once the directory exists, the flush lands on the next attempt (the scrub counter
+		// with it) and the normal gate runs again.
+		mkdirSync(join(ROOT, "no-such-shared-dir"), { recursive: true });
+		expect(h.auth(h.normalCode())).toMatchObject({ otp: "opened" });
+		expect(h.readState().scrub?.users.repo?.failures).toBe(1); // the scrub counter landed with the flush
 	});
 });
