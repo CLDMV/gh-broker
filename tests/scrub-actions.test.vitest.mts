@@ -581,6 +581,25 @@ describe("issue_transfer_out", () => {
 		expect(chain.movedOut["node-4-in-holding"]).toMatchObject({ originalNumber: 4, resolution: "in-holding" });
 	});
 
+	it("a stale node (the old repo lists a different number) HALTS instead of dropping", async () => {
+		const h = harness();
+		(h.github.allIssues as ReturnType<typeof vi.fn>).mockResolvedValue({ count: 2, lowest: 4 });
+		h.seed(
+			scrubFixture([
+				chainFixture({ movedOut: { "pending:node-4": { originalNumber: 4, resolution: "in-holding", createdAt: "2026-11-01T10:00:00Z" } } })
+			])
+		);
+		// node(id) resolves to the old repo but numbers the issue 9, not the recorded 4:
+		// stale GraphQL data — the record is not dropped on a guess.
+		(h.github.issueNodeById as ReturnType<typeof vi.fn>).mockResolvedValueOnce({ nodeId: "node-4", number: 9, repoDatabaseId: 11 });
+		await expect(h.call(actionArgs({ action: "issue_transfer_out" }))).rejects.toThrow(
+			/numbered 9, not the recorded original.*data is stale/
+		);
+		const chain = h.readState().scrubs!["scrub-1"]!.chains[0]!;
+		expect(chain.movedOut["pending:node-4"]).toMatchObject({ originalNumber: 4 }); // the record stands
+		expect(h.github.transferIssueToHolding).not.toHaveBeenCalled();
+	});
+
 	it("an unresolvable record HALTS the chain with a named reason — never a silent drop", async () => {
 		const h = harness();
 		(h.github.allIssues as ReturnType<typeof vi.fn>).mockResolvedValue({ count: 2, lowest: 4 });
@@ -590,7 +609,10 @@ describe("issue_transfer_out", () => {
 			])
 		);
 		// node(id) fails AND the search matches nothing: the transfer's outcome is unknown.
-		await expect(h.call(actionArgs({ action: "issue_transfer_out" }))).rejects.toThrow(/could not be adopted.*outcome is unknown/);
+		// The refusal names the root recovery command with the chain and the record.
+		await expect(h.call(actionArgs({ action: "issue_transfer_out" }))).rejects.toThrow(
+			/could not be adopted.*outcome is unknown.*sudo gh-broker scrub resolve example-org\/repo node-4/
+		);
 		let chain = h.readState().scrubs!["scrub-1"]!.chains[0]!;
 		expect(chain.movedOut["pending:node-4"]).toMatchObject({ originalNumber: 4 }); // the record stands
 		expect(h.github.transferIssueToHolding).not.toHaveBeenCalled(); // nothing runs past the halt
@@ -753,6 +775,45 @@ describe("abort", () => {
 		});
 		await expect(h.call(actionArgs({ action: "abort" }))).rejects.toThrow(/a delete is in flight/);
 		expect(h.github.transferNode).not.toHaveBeenCalled(); // nothing was transferred
+	});
+
+	it("the outside-the-mutex in-flight check writes nothing — an expired reservation survives a later halt", async () => {
+		const chainState = chainFixture({
+			phase: "moved-out",
+			movedOut: { "pending:node-b": { originalNumber: 2, resolution: "in-holding", createdAt: "2026-11-01T10:00:00Z" } }
+		});
+		const h = harness(scrubFixture([chainState]));
+		h.seed({
+			...scrubFixture([chainState]),
+			reservation: {
+				id: "r-del",
+				kind: "delete",
+				owner: "example-org",
+				repo: "repo",
+				repoId: 11,
+				agent: "repo",
+				connectionId: "c1a2b3c4d5e6f7a8",
+				session: "sess-1",
+				tokenHash: hashToken("tok-1"),
+				createdAt: iso(T0),
+				expiresAt: iso(T0 + 900_000), // long past
+				spentAt: iso(T0),
+				issueCount: 0,
+				npmProvenance: false,
+				destructionSet: READ_SET()
+			}
+		});
+		h.clock.t = T0 + 900_000 + 120_000 + 1; // expired: the check treats it as settled
+		// Abort's first check must NOT lapse it (that would write outside the mutex); the
+		// adoption halts on the unresolved record instead.
+		(h.github.issueNodeById as ReturnType<typeof vi.fn>).mockResolvedValueOnce(undefined);
+		(h.github.findTransferredIssue as ReturnType<typeof vi.fn>).mockRejectedValueOnce(
+			new Error("more than one holding issue came from repo id 11")
+		);
+		await expect(h.call(actionArgs({ action: "abort" }))).rejects.toThrow(/could not be adopted/);
+		const state = h.readState();
+		expect(state.reservation).toMatchObject({ id: "r-del", spentAt: iso(T0) }); // still on disk, unwritten
+		expect(state.cooldownUntilMs).toBe(0); // no lapse cooldown was written
 	});
 
 	it("an expired spent delete no longer blocks abort", async () => {
