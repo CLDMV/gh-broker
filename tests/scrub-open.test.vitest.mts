@@ -697,6 +697,43 @@ describe("continuations", () => {
 	});
 });
 
+describe("the second cycle", () => {
+	it("a finished chain does not block a new open reserve: the second cycle opens its own chain", async () => {
+		const h = harness();
+		h.seed({
+			version: 1,
+			clockFloorMs: T0,
+			cooldownUntilMs: 0,
+			reservation: null,
+			scrubs: {
+				"scrub-1": {
+					scrubId: "scrub-1",
+					tokenHash: hashToken("tok-1"),
+					holdingLock: null,
+					chains: [
+						chainFixture({
+							phase: "finished",
+							newId: 42,
+							delete: { attempted: iso(T0), confirmed: iso(T0) },
+							create: { attempted: iso(T0), confirmed: iso(T0) }
+						})
+					] as never
+				}
+			}
+		});
+		// The recreated repo: same name, a new id.
+		(h.github.identity as ReturnType<typeof vi.fn>).mockResolvedValue({ id: 42, fullName: "example-org/repo" });
+		// The reserve passes the one-unfinished-chain check — a finished chain is not one.
+		const open = await h.reserveThenOpen();
+		expect(h.readState().reservation).toMatchObject({ kind: "open", repoId: 42 });
+		await h.call(open);
+		const chains = h.readState().scrubs!["scrub-1"]!.chains;
+		expect(chains).toHaveLength(2);
+		expect(chains[0]!.phase).toBe("finished"); // the first cycle's chain, untouched
+		expect(chains[1]).toMatchObject({ oldId: 42, oldName: "example-org/repo", phase: "snapshotted" });
+	});
+});
+
 describe("session_status", () => {
 	it("reports the caller's chains: phase, budgets, expiry, numbers, snapshot kinds", async () => {
 		const h = harness();

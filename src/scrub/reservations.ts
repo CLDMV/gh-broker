@@ -130,8 +130,10 @@ export function keepAliveUntil(chain: ChainRecord, state: ScrubState): number | 
 	return Date.parse(reservation.expiresAt);
 }
 
-/** The instant `session` stops being live: its own fixed expiry, extended by a keep-alive. */
+/** The instant `session` stops being live: its own fixed expiry, extended by a keep-alive —
+ * unless `session_close` closed it first (a closed session is never live again). */
 export function sessionLiveUntil(chain: ChainRecord, session: SessionRecord, state: ScrubState): number {
+	if (session.closedAt !== undefined) return 0;
 	return Math.max(Date.parse(session.expiresAt), keepAliveUntil(chain, state) ?? 0);
 }
 

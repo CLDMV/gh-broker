@@ -98,7 +98,7 @@ const chainFixture = (over: Record<string, unknown> = {}): Record<string, unknow
 	...over
 });
 
-function harness(seedChain: Record<string, unknown> = chainFixture()) {
+function harness(seedChain: Record<string, unknown> | Array<Record<string, unknown>> = chainFixture()) {
 	const dir = mkdtempSync(join(ROOT, `case-${n++}-`));
 	const statePath = join(dir, "scrub-state.json");
 	const clock = { t: T0 };
@@ -153,7 +153,7 @@ function harness(seedChain: Record<string, unknown> = chainFixture()) {
 				scrubId: "scrub-1",
 				tokenHash: hashToken("tok-1"),
 				holdingLock: { scrubId: "scrub-1", acquiredAt: iso(T0) },
-				chains: [seedChain as never]
+				chains: (Array.isArray(seedChain) ? seedChain : [seedChain]) as never
 			}
 		}
 	};
@@ -293,6 +293,38 @@ describe("the consuming reserves", () => {
 			h.call({ action: "reserve", kind: "delete", owner: "example-org", repo: "repo", session: "sess-1", scrubToken: "tok-1" })
 		).resolves.toBeTruthy();
 	});
+
+	it("the one-retry gate: the first retry reserve bumps the counter, a second is refused", async () => {
+		const h = harness(chainFixture({ delete: { attempted: iso(T0), confirmed: null } }));
+		await expect(
+			h.call({ action: "reserve", kind: "delete", owner: "example-org", repo: "repo", session: "sess-1", scrubToken: "tok-1" })
+		).resolves.toBeTruthy();
+		expect(h.readState().scrubs!["scrub-1"]!.chains[0]!.delete.retries).toBe(1); // bumped durably
+		// Cancel to free the slot (it stays held until the original expiry plus the cooldown).
+		const { id } = h.readState().reservation!;
+		await h.call({ action: "cancel", reservationId: id, scrubToken: "tok-1" });
+		h.clock.t = T0 + 30_000 + 900_000 + 120_000 + 1;
+		await expect(
+			h.call({ action: "reserve", kind: "delete", owner: "example-org", repo: "repo", session: "sess-1", scrubToken: "tok-1" })
+		).rejects.toThrow(/the delete was already retried once with the repo still there/);
+	});
+
+	it("a finished chain does not block a consuming reserve for the second cycle's chain", async () => {
+		const h = harness([
+			chainFixture({
+				phase: "finished",
+				newId: 42,
+				delete: { attempted: iso(T0), confirmed: iso(T0) },
+				create: { attempted: iso(T0), confirmed: iso(T0) }
+			}),
+			chainFixture({ oldId: 42 }) // the second cycle's chain: same name, the recreated repo's id
+		]);
+		(h.github.identity as ReturnType<typeof vi.fn>).mockResolvedValue({ id: 42, fullName: "example-org/repo" });
+		await expect(
+			h.call({ action: "reserve", kind: "delete", owner: "example-org", repo: "repo", session: "sess-1", scrubToken: "tok-1" })
+		).resolves.toBeTruthy();
+		expect(h.readState().reservation).toMatchObject({ kind: "delete", repoId: 42 });
+	});
 });
 
 describe("repo_delete", () => {
@@ -408,6 +440,15 @@ describe("npm_ack", () => {
 		h.clock.t = T0 + 30_000 + 120_000 + 1;
 		const deleteArgs = await h.reserveConsuming("delete");
 		await expect(h.call(deleteArgs)).resolves.toBeTruthy();
+	});
+
+	it("an npm_ack consume refuses a grown destruction set before the code, and voids", async () => {
+		const h = harness();
+		const args = await h.reserveConsuming("npm_ack", { packages: ["p"] });
+		(h.github.destructionSet as ReturnType<typeof vi.fn>).mockResolvedValue(READ_SET({ forks: 3 }));
+		await expect(h.call(args)).rejects.toThrow(/destruction set grew since the reserve/);
+		expect(h.gate.authorizeOnce).not.toHaveBeenCalled(); // the growth check runs before the code
+		expect(h.readState().reservation).toBeNull();
 	});
 
 	it("refuses an ack outside the moved-out phase, a second ack, and a wrong kind", async () => {

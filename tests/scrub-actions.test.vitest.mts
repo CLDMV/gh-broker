@@ -31,7 +31,7 @@ import { ScrubStore, readScrubFile } from "../src/scrub/store.ts";
 import { hashToken } from "../src/scrub/reservations.ts";
 import { type ChainRecord, type ScrubState } from "../src/scrub/types.ts";
 import { writeScrubFile } from "../src/cli/scrub.ts";
-import type { ScrubGithub } from "../src/scrub/github.ts";
+import { GraphqlNoDataError, type ScrubGithub } from "../src/scrub/github.ts";
 
 const ROOT = join(process.cwd(), "tmp", "scrub-actions-tests");
 mkdirSync(ROOT, { recursive: true });
@@ -236,6 +236,24 @@ describe("settings_snapshot", () => {
 		const h2 = harness(scrubFixture([chainFixture({ phase: "open" })]));
 		await expect(h2.call(actionArgs({ action: "settings_snapshot" }))).rejects.toThrow(/snapshotted or moved-out phase/);
 	});
+
+	it("the retake keeps the open-time lock/pin entries for issues it can no longer see", async () => {
+		const h = harness(
+			scrubFixture([
+				chainFixture({
+					snapshot: { ...SNAPSHOT, issueState: { "1": { locked: true, pinned: false }, "4": { locked: false, pinned: true } } }
+				})
+			])
+		);
+		// The retake sees only #1 (the rest already transferred out, state=all misses them).
+		(h.github.readSnapshot as ReturnType<typeof vi.fn>).mockResolvedValue({
+			...SNAPSHOT,
+			issueState: { "1": { locked: false, pinned: false } }
+		});
+		await h.call(actionArgs({ action: "settings_snapshot" }));
+		const chain = h.readState().scrubs!["scrub-1"]!.chains[0]!;
+		expect(chain.snapshot!.issueState).toEqual({ "1": { locked: false, pinned: false }, "4": { locked: false, pinned: true } });
+	});
 });
 
 describe("holding_labels", () => {
@@ -272,6 +290,18 @@ describe("holding_labels", () => {
 			scrubs: { "scrub-1": { ...scrubFixture([chainFixture()]).scrubs!["scrub-1"]!, holdingLock: null } }
 		});
 		await expect(h2.call(actionArgs({ action: "holding_labels" }))).rejects.toThrow(/holding lock is not held/);
+	});
+
+	it("a partial write keeps the op spent — the refund is only for a call that created nothing", async () => {
+		const h = harness();
+		(h.github.createHoldingMilestone as ReturnType<typeof vi.fn>).mockRejectedValueOnce(
+			Object.assign(new Error("already_exists"), { status: 422 })
+		);
+		// The label create lands first (created = 1), then the milestone create proves
+		// refundable — but the op stays spent: something was written.
+		await expect(h.call(actionArgs({ action: "holding_labels" }))).rejects.toThrow(/1 item\(s\) were created first, so the op stays spent/);
+		const chain = h.readState().scrubs!["scrub-1"]!.chains[0]!;
+		expect(chain.sessions[0]!.remaining.holdingMeta).toBe(1); // not refunded
 	});
 });
 
@@ -315,6 +345,10 @@ describe("issue_transfer_out", () => {
 		const [content, sha] = (h.github.writeHoldingMarker as ReturnType<typeof vi.fn>).mock.calls.at(-1)!;
 		expect(content).toMatchObject({ scrubId: "scrub-1", chains: [{ repo: "example-org/repo", phase: "moved-out" }] });
 		expect(sha).toBe("m1");
+		// The marker PUT is paced like the deletes: the node read is cold, then a 7.2 s
+		// interval before the transfer and another before the marker PUT.
+		const waits = (h.sleep as ReturnType<typeof vi.fn>).mock.calls.map((c) => c[0]);
+		expect(waits.filter((ms) => ms === 7_200)).toHaveLength(2);
 	});
 
 	it("a late issue in moved-out raises maxNumber", async () => {
@@ -367,6 +401,26 @@ describe("issue_transfer_out", () => {
 		await expect(h.call(actionArgs({ action: "issue_transfer_out" }))).rejects.toThrow(/transfersOut budget is at zero/);
 		expect(h.github.issueNode).not.toHaveBeenCalled();
 	});
+
+	it("a 5xx transfer leaves the budget spent and the pending record stands — the next call adopts it", async () => {
+		const h = harness();
+		(h.github.openIssues as ReturnType<typeof vi.fn>)
+			.mockResolvedValueOnce({ count: 1, lowest: 4 }) // the first call's zero-check
+			.mockResolvedValueOnce({ count: 0, lowest: undefined }); // the second call's zero-check
+		(h.github.transferIssueToHolding as ReturnType<typeof vi.fn>).mockRejectedValueOnce(Object.assign(new Error("boom"), { status: 500 }));
+		// Not refundable: the raw error propagates, the op stays spent, the pre-record stands.
+		await expect(h.call(actionArgs({ action: "issue_transfer_out" }))).rejects.toThrow(/boom/);
+		let chain = h.readState().scrubs!["scrub-1"]!.chains[0]!;
+		expect(chain.movedOut["pending:4"]).toEqual({ originalNumber: 4, resolution: "in-holding" });
+		expect(chain.sessions[0]!.remaining.transfersOut).toBe(4); // spent — a 5xx proves nothing
+		// The next call sees zero open issues and moves to moved-out with the record standing:
+		// the transferred issue is not orphaned by the lost response.
+		const out = (await h.call(actionArgs({ action: "issue_transfer_out" }))) as { phase: string };
+		expect(out.phase).toBe("moved-out");
+		chain = h.readState().scrubs!["scrub-1"]!.chains[0]!;
+		expect(chain.phase).toBe("moved-out");
+		expect(chain.movedOut["pending:4"]).toEqual({ originalNumber: 4, resolution: "in-holding" });
+	});
 });
 
 describe("abort", () => {
@@ -382,7 +436,7 @@ describe("abort", () => {
 		const h = harness(seedWithIssues());
 		const out = (await h.call(actionArgs({ action: "abort" }))) as { returned: number; numberAfterReturn: number; phase: string };
 		expect(out).toMatchObject({ returned: 2, numberAfterReturn: 9, phase: "moved-out" });
-		expect(h.github.transferNode).toHaveBeenCalledWith("node-b"); // the lowest original (2) first
+		expect(h.github.transferNode).toHaveBeenCalledWith("node-b", "example-org/repo"); // the lowest original (2) first, to the OLD repo
 		const chain = h.readState().scrubs!["scrub-1"]!.chains[0]!;
 		expect(chain.movedOut["node-b"]).toEqual({ originalNumber: 2, resolution: "returned" });
 		expect(chain.sessions[0]!.remaining.abortTransfers).toBe(4);
@@ -446,6 +500,30 @@ describe("abort", () => {
 		const chain = h.readState().scrubs!["scrub-1"]!.chains[0]!;
 		expect(chain.sessions[0]!.remaining.abortTransfers).toBe(5); // refunded
 	});
+
+	it("a 5xx transfer back leaves the abort budget spent (no refund)", async () => {
+		const h = harness(seedWithIssues());
+		(h.github.transferNode as ReturnType<typeof vi.fn>).mockRejectedValueOnce(Object.assign(new Error("boom"), { status: 500 }));
+		await expect(h.call(actionArgs({ action: "abort" }))).rejects.toThrow(/boom/);
+		const chain = h.readState().scrubs!["scrub-1"]!.chains[0]!;
+		expect(chain.sessions[0]!.remaining.abortTransfers).toBe(4); // spent — a 5xx proves nothing
+		expect(chain.movedOut["node-b"]).toEqual({ originalNumber: 2, resolution: "in-holding" }); // unchanged
+	});
+
+	it("a GraphQL transfer back refunds on the structured refundable errors, and stays spent otherwise", async () => {
+		const h = harness(seedWithIssues());
+		(h.github.transferNode as ReturnType<typeof vi.fn>).mockRejectedValueOnce(
+			new GraphqlNoDataError("no data", [{ type: "RATE_LIMITED" }])
+		);
+		await expect(h.call(actionArgs({ action: "abort" }))).rejects.toThrow(/nothing was written, and the op is refunded/);
+		expect(h.readState().scrubs!["scrub-1"]!.chains[0]!.sessions[0]!.remaining.abortTransfers).toBe(5); // refunded
+		const h2 = harness(seedWithIssues());
+		(h2.github.transferNode as ReturnType<typeof vi.fn>).mockRejectedValueOnce(
+			new GraphqlNoDataError("no data", [{ type: "INTERNAL_ERROR" }])
+		);
+		await expect(h2.call(actionArgs({ action: "abort" }))).rejects.toThrow(/no data/); // not a refusal: it propagates
+		expect(h2.readState().scrubs!["scrub-1"]!.chains[0]!.sessions[0]!.remaining.abortTransfers).toBe(4); // spent
+	});
 });
 
 describe("lock_release", () => {
@@ -464,5 +542,39 @@ describe("lock_release", () => {
 		const h2 = harness(scrubFixture([chainFixture({ phase: "moved-out" })]));
 		await expect(h2.call(actionArgs({ action: "lock_release" }))).rejects.toThrow(/unfinished chains \(example-org\/repo in moved-out\)/);
 		expect(h2.readState().scrubs!["scrub-1"]!.holdingLock).not.toBeNull();
+	});
+});
+
+describe("session_close", () => {
+	it("closes the caller's live session, which is never live again", async () => {
+		const h = harness();
+		const out = (await h.call(actionArgs({ action: "session_close" }))) as { closed: string; closedAt: string };
+		expect(out.closed).toBe("example-org/repo");
+		const chain = h.readState().scrubs!["scrub-1"]!.chains[0]!;
+		expect(chain.sessions[0]!.closedAt).toEqual(expect.any(String)); // history, never live again
+		await expect(h.call(actionArgs({ action: "session_close" }))).rejects.toThrow(/no live session in any of your chains/);
+	});
+
+	it("names the chain's repo when several are live, and refuses a match that is not exact", async () => {
+		const h = harness(scrubFixture([chainFixture(), chainFixture({ oldId: 12, oldName: "other-org/repo" })]));
+		await expect(h.call(actionArgs({ action: "session_close" }))).rejects.toThrow(
+			/live sessions in 2 chains \(example-org\/repo, other-org\/repo\)/
+		);
+		await expect(h.call(actionArgs({ action: "session_close", repo: "nowhere/repo" }))).rejects.toThrow(
+			/no live session of yours in a chain at nowhere\/repo/
+		);
+		await expect(h.call(actionArgs({ action: "session_close", repo: "repo" }))).rejects.toThrow(/name it exactly \(owner\/repo\)/);
+		const out = (await h.call(actionArgs({ action: "session_close", repo: "other-org/repo" }))) as { closed: string };
+		expect(out.closed).toBe("other-org/repo");
+		const chains = h.readState().scrubs!["scrub-1"]!.chains;
+		expect(chains[0]!.sessions[0]!.closedAt).toBeUndefined(); // the other session untouched
+		expect(chains[1]!.sessions[0]!.closedAt).toEqual(expect.any(String));
+	});
+
+	it("a wrong scrub token refuses the close", async () => {
+		const h = harness();
+		await expect(h.call(actionArgs({ action: "session_close", scrubToken: "tok-2" }))).rejects.toThrow(
+			/the scrub token does not match this scrub/
+		);
 	});
 });

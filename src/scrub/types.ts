@@ -55,6 +55,9 @@ export interface SessionRecord {
 	 * Sessions opened before the pacer landed carry none.
 	 */
 	globalShare?: number;
+	/** When `session_close` closed the session (design #291 §4): a closed session is no
+	 * longer live — a continuation doesn't wait out the clock. */
+	closedAt?: string;
 }
 
 /**
@@ -121,7 +124,7 @@ export interface ChainRecord {
 	snapshot: ChainSnapshot | null;
 	destructionSet: DestructionSet | null;
 	npmAck: NpmAckRecord | null;
-	delete: { attempted: string | null; confirmed: string | null };
+	delete: { attempted: string | null; confirmed: string | null; retries?: number };
 	create: { attempted: string | null; confirmed: string | null };
 	/** node id → where the original issue sits and its original number. */
 	movedOut: Record<string, { originalNumber: number; resolution: MovedOutResolution }>;
@@ -287,12 +290,14 @@ function parseSession(v: unknown): SessionRecord | undefined {
 	// fractional); sessions opened before the pacer landed carry none.
 	if (v.globalShare !== undefined && !(typeof v.globalShare === "number" && Number.isFinite(v.globalShare) && v.globalShare > 0))
 		return undefined;
+	if (v.closedAt !== undefined && !isIso(v.closedAt)) return undefined;
 	return {
 		openedAt: v.openedAt,
 		expiresAt: v.expiresAt,
 		declared,
 		remaining,
-		...(v.globalShare !== undefined ? { globalShare: v.globalShare as number } : {})
+		...(v.globalShare !== undefined ? { globalShare: v.globalShare as number } : {}),
+		...(v.closedAt !== undefined ? { closedAt: v.closedAt as string } : {})
 	};
 }
 
@@ -336,7 +341,11 @@ function parseChain(v: unknown): ChainRecord | undefined {
 		snapshot: (v.snapshot as ChainSnapshot | null) ?? null,
 		destructionSet: v.destructionSet ? (parseDestructionSet(v.destructionSet) as DestructionSet) : null,
 		npmAck: v.npmAck ? { acknowledgedAt: v.npmAck.acknowledgedAt as string, packages: [...(v.npmAck.packages as string[])] } : null,
-		delete: v.delete as ChainRecord["delete"],
+		delete: {
+			attempted: (v.delete as { attempted: string | null }).attempted,
+			confirmed: (v.delete as { confirmed: string | null }).confirmed,
+			...((v.delete as { retries?: number }).retries !== undefined ? { retries: (v.delete as { retries: number }).retries } : {})
+		},
 		create: v.create as ChainRecord["create"],
 		movedOut: v.movedOut as ChainRecord["movedOut"],
 		rebuilt: v.rebuilt as ChainRecord["rebuilt"],

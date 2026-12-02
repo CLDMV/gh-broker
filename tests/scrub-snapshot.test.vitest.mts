@@ -145,4 +145,29 @@ describe("the snapshot read", () => {
 		routes["GET /repos/{owner}/{repo}/issues"] = () => full; // every page full
 		await expect(readSnapshot(octokit(routes), "example-org", "repo", 11)).rejects.toThrow(/more than 5000 items/);
 	});
+
+	it("a failed pinned-issues query is a failed read, not an all-unpinned snapshot", async () => {
+		const routes: Record<string, unknown> = { ...BASE };
+		routes["POST /graphql"] = { data: { errors: [{ message: "bad pinned query" }] } };
+		await expect(readSnapshot(octokit(routes), "example-org", "repo", 11)).rejects.toThrow(/pinned-issues query failed/);
+	});
+
+	it("follows the secret's selected_repositories_url with pagination; a missing list is a failed read", async () => {
+		const routes: Record<string, unknown> = { ...BASE };
+		routes["GET /orgs/{org}/actions/secrets/{secret_name}"] = {
+			visibility: "selected",
+			selected_repositories_url: "https://api.example.com/orgs/example-org/actions/secrets/ORG_SECRET/repositories"
+		};
+		// The repo id sits on the SECOND page: the inline-first-page read would miss it.
+		routes["https://api.example.com/orgs/example-org/actions/secrets/ORG_SECRET/repositories"] = (params: Record<string, unknown>) =>
+			Number(params.page ?? 1) === 1
+				? { repositories: Array.from({ length: 100 }, (_, i) => ({ id: 1000 + i })) }
+				: { repositories: [{ id: 11 }] };
+		const snap = await readSnapshot(octokit(routes), "example-org", "repo", 11);
+		expect(snap.orgSecretAccess.actions).toEqual(["ORG_SECRET"]);
+		// No URL and no inline list: the read has failed — an all-clear would be silently partial.
+		const broken: Record<string, unknown> = { ...BASE };
+		broken["GET /orgs/{org}/actions/secrets/{secret_name}"] = { visibility: "selected" };
+		await expect(readSnapshot(octokit(broken), "example-org", "repo", 11)).rejects.toThrow(/selected-repos list could not be read/);
+	});
 });

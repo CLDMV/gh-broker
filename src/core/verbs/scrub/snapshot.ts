@@ -197,17 +197,18 @@ export async function readSnapshot(
 	// Per-issue lock and pin state, over every issue (state=all — they share the sequence).
 	const issues = await collect(octokit, "GET /repos/{owner}/{repo}/issues", { owner, repo, state: "all" }, opts, undefined, ISSUE_PAGES);
 	const pinned = new Set<number>();
+	// A failed pin query is a FAILED READ (an all-unpinned snapshot would silently lose the
+	// pins) — repositoryQuery's undefined propagates as a throw here.
 	const pinQuery = await repositoryQuery(
 		octokit,
 		`query($owner:String!$repo:String!){repository(owner:$owner name:$repo){pinnedIssues(first:100){nodes{issue{number}}}}}`,
 		{ owner, repo },
 		opts
 	);
-	if (pinQuery) {
-		for (const node of ((pinQuery.pinnedIssues as { nodes?: unknown[] })?.nodes ?? []) as Array<Record<string, unknown>>) {
-			const issue = node.issue as { number?: unknown } | undefined;
-			if (issue && typeof issue.number === "number") pinned.add(issue.number);
-		}
+	if (!pinQuery) throw new Error("the pinned-issues query failed — the snapshot would be silently partial");
+	for (const node of ((pinQuery.pinnedIssues as { nodes?: unknown[] })?.nodes ?? []) as Array<Record<string, unknown>>) {
+		const issue = node.issue as { number?: unknown } | undefined;
+		if (issue && typeof issue.number === "number") pinned.add(issue.number);
 	}
 	const issueState: Record<string, { locked: boolean; pinned: boolean }> = {};
 	for (const item of issues) {
@@ -264,13 +265,31 @@ export async function readSnapshot(
 				const detail = await octokit.request(target.route, { ...target.params, ...signalOf(opts) });
 				const selected = detail.data as {
 					visibility?: unknown;
-					selected_repos_url?: unknown;
+					selected_repositories_url?: unknown;
 					selected_repositories?: { repositories?: Array<{ id?: unknown }> } | null;
 				};
 				if (selected.visibility !== "selected") continue;
 				// The selected-repos list is paginated at its own URL; the detail response
-				// carries the first page when it carries one at all.
-				const repos = selected.selected_repositories?.repositories ?? [];
+				// carries the first page when it carries one at all. Follow the URL with the
+				// same page cap as the other lists; with no URL AND no inline list the read
+				// has failed — an all-clear here would be a silently partial snapshot.
+				let repos: Array<{ id?: unknown }>;
+				if (typeof selected.selected_repositories_url === "string" && selected.selected_repositories_url !== "") {
+					const pages = await collect(
+						octokit,
+						selected.selected_repositories_url,
+						{},
+						opts,
+						(data) => (data as { repositories?: unknown[] })?.repositories ?? []
+					);
+					repos = pages as Array<{ id?: unknown }>;
+				} else if (selected.selected_repositories !== undefined && selected.selected_repositories !== null) {
+					repos = selected.selected_repositories.repositories ?? [];
+				} else {
+					throw new Error(
+						`the org secret "${record.name}"'s selected-repos list could not be read (no url and no inline list) — the snapshot would be silently partial`
+					);
+				}
 				if (repos.some((r) => r.id === repoId)) family.into.push(record.name);
 			}
 		}
