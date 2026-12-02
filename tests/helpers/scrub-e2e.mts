@@ -159,7 +159,7 @@ export async function driveChain(drive: Drive, opts: { stopBefore?: string; skip
 	const { fake, client } = drive;
 	const repo = fake.getRepo(REPO) ?? fake.repo(REPO);
 	if ([...repo.issues.values()].length === 0)
-		repo.issue(REPO, {
+		fake.issue(REPO, {
 			number: 1,
 			title: "the one issue",
 			body: "the body",
