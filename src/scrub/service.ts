@@ -2923,6 +2923,11 @@ export class ScrubService implements ScrubVerbs {
 			);
 		};
 		if (identity.id === chain.oldId) throw await squat("it is the chain's old repo, which the delete confirmed gone");
+		// The create is unconfirmed but a new id is RECORDED (the quieting failed after the
+		// POST): the live repo must be that recorded one. A different id at the name means
+		// the recorded repo is gone and someone else took the name — never adopt over it.
+		if (chain.newId !== null && identity.id !== chain.newId)
+			throw await squat(`its id (${identity.id}) is not the recorded new id ${chain.newId}`);
 		if (!chain.create.attempted)
 			// Without an attempt of our own there is nothing to compare against: a private
 			// empty repo at the name predates the first repo_create and belongs to someone
@@ -3037,7 +3042,7 @@ export class ScrubService implements ScrubVerbs {
 				`the pre-walk restore applies only labels and milestones (the chain is created, not walked) — ${unsupported.join(", ")} come later`,
 				{ scrub: context }
 			);
-		if (scope.chain.newId === null) throw new ScrubRefusal("the chain has no new id — repo_create runs first", { scrub: context });
+		this.requireCreateDone(scope, context);
 		// B1: the live repo must be the chain's recorded new id.
 		const live = await this.readForOpen(
 			action,
@@ -3147,11 +3152,26 @@ export class ScrubService implements ScrubVerbs {
 	}
 
 	/**
+	 * A claim older than this is stale: its holder is dead. An in-flight call is bounded by
+	 * the seam's request timeouts (default 10s per request) plus the pacer's spacing, so
+	 * ten minutes is far beyond anything alive; a crash or a non-refundable error leaves
+	 * the claim behind, and without a takeover the walk would refuse for good.
+	 */
+	private static readonly CLAIM_STALE_MS = 10 * 60_000;
+
+	private claimStale(claim: NonNullable<ChainRecord["claim"]>): boolean {
+		return Date.parse(claim.at) <= this.now() - ScrubService.CLAIM_STALE_MS;
+	}
+
+	/**
 	 * The number-consuming actions' spend (design #291 §4c, B3): under the mutex, re-check
 	 * the phase, the entry and `nextNumber`, spend the budget, and CLAIM the expected
 	 * number — an in-flight marker on the chain. The claim is cleared on the record or the
-	 * refund; while it is held, a second number-consuming call is refused, so two parallel
-	 * calls for one number cannot both call upstream.
+	 * refund; while a FRESH claim is held, a second number-consuming call is refused, so
+	 * two parallel calls for one number cannot both call upstream. A STALE claim on the
+	 * same number is taken over — the pre-check that ran before this section proved
+	 * nothing landed on the number (otherwise it adopted or halted), so the dead holder
+	 * provably wrote nothing and the walk must not wedge on it.
 	 */
 	private async claimInAction(
 		scope: { scrub: ScrubRecord; chain: ChainRecord; session: SessionRecord },
@@ -3170,9 +3190,10 @@ export class ScrubService implements ScrubVerbs {
 			this.requireToken(scope2, tokenHash, sectionContext);
 			if (scope2.chain.phase !== "created")
 				throw new ScrubRefusal(`the walk runs in the created phase (the chain is ${scope2.chain.phase})`, { scrub: sectionContext });
-			if (scope2.chain.claim)
+			const held = scope2.chain.claim;
+			if (held && !(this.claimStale(held) && held.number === expectedNumber))
 				throw new ScrubRefusal(
-					`number ${scope2.chain.claim.number} is already claimed by a ${scope2.chain.claim.intent} call that is still running — one number-consuming call at a time`,
+					`number ${held.number} is already claimed by a ${held.intent} call that is still running — one number-consuming call at a time; if the holder is gone for good, root clears it with "sudo gh-broker scrub resolve ${scope2.chain.oldName} claim"`,
 					{ scrub: sectionContext }
 				);
 			if (scope2.chain.nextNumber !== expectedNumber)
@@ -3184,7 +3205,7 @@ export class ScrubService implements ScrubVerbs {
 			this.writeChain(state, scope2.scrub.scrubId, {
 				...scope2.chain,
 				sessions,
-				claim: { number: expectedNumber, intent }
+				claim: { number: expectedNumber, intent, at: iso(this.now()) }
 			});
 			return spentSession;
 		});
@@ -3271,6 +3292,18 @@ export class ScrubService implements ScrubVerbs {
 	 * Returns whether the pending action already landed (the caller records it and
 	 * returns, never calling upstream again).
 	 */
+	/** The create gate (design §4c): nothing walks or restores while the create is
+	 * UNCONFIRMED — the quieting may still be failing, and writing against a repo the
+	 * broker has not finished adopting would build on sand. */
+	private requireCreateDone(scope: { chain: ChainRecord }, context: ScrubAudit): void {
+		if (scope.chain.newId === null) throw new ScrubRefusal("the chain has no new id — repo_create runs first", { scrub: context });
+		if (!scope.chain.create.confirmed)
+			throw new ScrubRefusal(
+				`the create is not confirmed yet — repo_create's quieting has not finished; retry repo_create (it adopts the recorded repo and re-runs the quieting)`,
+				{ scrub: context }
+			);
+	}
+
 	private async preCheckNumber(
 		scope: { scrub: ScrubRecord; chain: ChainRecord },
 		caller: Caller,
@@ -3282,6 +3315,18 @@ export class ScrubService implements ScrubVerbs {
 		expectedNode: string | undefined
 	): Promise<boolean> {
 		const chain = scope.chain;
+		// The claim guard (design §4c, B3): while a FRESH claim holds this number, another
+		// in-flight call owns its outcome — this pre-check must not adopt it (the holder's
+		// record may still be in flight) and must never HALT it as foreign (its write may
+		// land a moment later). A stale claim's holder is dead: the checks below run, and
+		// whatever they prove (nothing landed → the claim is taken over; something landed →
+		// adopt or halt as usual) settles the number honestly.
+		const held = chain.claim;
+		if (held && held.number === expectedNumber && !this.claimStale(held))
+			throw new ScrubRefusal(
+				`number ${expectedNumber} is claimed by an in-flight ${held.intent} call — its outcome is not settled yet; retry once it finishes, or root clears it with "sudo gh-broker scrub resolve ${chain.oldName} claim"`,
+				{ scrub: context }
+			);
 		const at = await this.github!.issueAt(chain.oldName, expectedNumber);
 		if (at === undefined) return false; // the number is free: proceed
 		const attempted = chain.create.attempted ? Date.parse(chain.create.attempted) - 120_000 : Number.NEGATIVE_INFINITY;
@@ -3330,7 +3375,7 @@ export class ScrubService implements ScrubVerbs {
 
 	/** B1 after the create: the live repo must be the chain's recorded new id. */
 	private async requireNewIdentity(scope: { scrub: ScrubRecord; chain: ChainRecord }, action: string, context: ScrubAudit): Promise<void> {
-		if (scope.chain.newId === null) throw new ScrubRefusal("the chain has no new id — repo_create runs first", { scrub: context });
+		this.requireCreateDone(scope, context);
 		const live = await this.readForOpen(
 			action,
 			context,
@@ -3368,7 +3413,7 @@ export class ScrubService implements ScrubVerbs {
 		this.requireToken(scope, tokenHash, context);
 		if (scope.chain.phase !== "created")
 			throw new ScrubRefusal(`the walk runs in the created phase (the chain is ${scope.chain.phase})`, { scrub: context });
-		if (scope.chain.newId === null) throw new ScrubRefusal("the chain has no new id — repo_create runs first", { scrub: context });
+		this.requireCreateDone(scope, context);
 		// Only an IN-HOLDING entry qualifies (N1: a number is transferred back or rebuilt,
 		// never both — a rebuilt-pending node is holding_delete's, not a transfer's).
 		const entry = Object.entries(scope.chain.movedOut).find(([, m]) => m.originalNumber === original && m.resolution === "in-holding");
@@ -3506,7 +3551,7 @@ export class ScrubService implements ScrubVerbs {
 		this.requireToken(scope, tokenHash, context);
 		if (scope.chain.phase !== "created")
 			throw new ScrubRefusal(`the walk runs in the created phase (the chain is ${scope.chain.phase})`, { scrub: context });
-		if (scope.chain.newId === null) throw new ScrubRefusal("the chain has no new id — repo_create runs first", { scrub: context });
+		this.requireCreateDone(scope, context);
 		const entry = Object.entries(scope.chain.movedOut).find(([, m]) => m.originalNumber === original && m.resolution === "in-holding");
 		if (!entry) throw new ScrubRefusal(`no in-holding issue of this chain has original number ${original}`, { scrub: context });
 		if (original + scope.chain.offset !== scope.chain.nextNumber)
@@ -3651,7 +3696,7 @@ export class ScrubService implements ScrubVerbs {
 		this.requireToken(scope, tokenHash, context);
 		if (scope.chain.phase !== "created" && scope.chain.phase !== "walked")
 			throw new ScrubRefusal(`comment_rebuild runs in the created or walked phase (the chain is ${scope.chain.phase})`, { scrub: context });
-		if (scope.chain.newId === null) throw new ScrubRefusal("the chain has no new id — repo_create runs first", { scrub: context });
+		this.requireCreateDone(scope, context);
 		// Only an issue this chain REBUILT carries comments to rebuild: the mapping is the
 		// rebuilt map (original number → the rebuilt node id), shifted numbers included.
 		const landedNode = scope.chain.rebuilt[String(original)];
@@ -3671,7 +3716,9 @@ export class ScrubService implements ScrubVerbs {
 			(err) => `the issue's comments could not be read (${err.message})`
 		);
 		const own = comments.filter(
-			(c) => c.body.includes(`repo-scrub comment ${scope.chain.oldName} ${original} ${sourceComment}`) && c.body.includes(scope.chain.nonce)
+			// The FULL marker, ending `<n> <id> <nonce> -->`: a prefix match would let comment
+			// 12 adopt the marker of comment 123 (the numbers share a prefix).
+			(c) => c.body.includes(`repo-scrub comment ${scope.chain.oldName} ${original} ${sourceComment} ${scope.chain.nonce} -->`)
 		);
 		if (own.length > 0) {
 			// An earlier attempt with an uncertain outcome already posted THIS comment.
@@ -3720,7 +3767,7 @@ export class ScrubService implements ScrubVerbs {
 		this.requireToken(scope, tokenHash, context);
 		if (scope.chain.phase !== "created")
 			throw new ScrubRefusal(`the walk runs in the created phase (the chain is ${scope.chain.phase})`, { scrub: context });
-		if (scope.chain.newId === null) throw new ScrubRefusal("the chain has no new id — repo_create runs first", { scrub: context });
+		this.requireCreateDone(scope, context);
 		const original = scope.chain.nextNumber - scope.chain.offset;
 		const claimed = Object.values(scope.chain.movedOut).some((m) => m.originalNumber === original);
 		if (claimed)
@@ -3850,7 +3897,7 @@ export class ScrubService implements ScrubVerbs {
 		this.requireToken(scope, tokenHash, context);
 		if (scope.chain.phase !== "created")
 			throw new ScrubRefusal(`placeholder_delete runs in the created phase (the chain is ${scope.chain.phase})`, { scrub: context });
-		if (scope.chain.newId === null) throw new ScrubRefusal("the chain has no new id — repo_create runs first", { scrub: context });
+		this.requireCreateDone(scope, context);
 		if (!scope.chain.placeholders.includes(node))
 			throw new ScrubRefusal(`node ${node} is not a placeholder this chain created`, { scrub: context });
 		await this.requireNewIdentity(scope, action, context);
@@ -4107,7 +4154,7 @@ export class ScrubService implements ScrubVerbs {
 		this.requireToken(scope, tokenHash, context);
 		if (scope.chain.phase !== "created" && scope.chain.phase !== "walked")
 			throw new ScrubRefusal(`relink runs in the created or walked phase (the chain is ${scope.chain.phase})`, { scrub: context });
-		if (scope.chain.newId === null) throw new ScrubRefusal("the chain has no new id — repo_create runs first", { scrub: context });
+		this.requireCreateDone(scope, context);
 		const landed = this.landedFor(scope.chain, original);
 		if (!landed) throw new ScrubRefusal(`issue #${original}'s landing is not recorded — the walk has not reached it`, { scrub: context });
 		await this.requireNewIdentity(scope, action, context);
@@ -4280,7 +4327,7 @@ export class ScrubService implements ScrubVerbs {
 		this.requireToken(scope, tokenHash, context);
 		if (scope.chain.phase !== "walked")
 			throw new ScrubRefusal(`issue_edit runs once the walk is done (the chain is ${scope.chain.phase})`, { scrub: context });
-		if (scope.chain.newId === null) throw new ScrubRefusal("the chain has no new id — repo_create runs first", { scrub: context });
+		this.requireCreateDone(scope, context);
 		const record = Object.entries(scope.chain.movedOut).find(([, m]) => m.originalNumber === original);
 		if (!record || record[1].resolution !== "transferred-back")
 			throw new ScrubRefusal(`issue #${original} is not one this chain transferred back — only those (and their comments) are editable`, {
@@ -4334,6 +4381,14 @@ export class ScrubService implements ScrubVerbs {
 			const was = oldTokens[i]!;
 			const now = newTokens[i]!;
 			if (was.token === now.token) continue;
+			// The token must sit where the old one sat: the skeleton check pins the offsets
+			// by construction (equal skeletons cut the runs at the same places), so this
+			// guard is defensive — it turns any future drift in the pairing into a refusal
+			// instead of a swap at the wrong position.
+			if (was.start !== now.start)
+				throw new ScrubRefusal(`the hex token at offset ${now.start} does not sit at the old token's offset ${was.start}`, {
+					scrub: context
+				});
 			if (was.token.length !== now.token.length)
 				throw new ScrubRefusal(
 					`the hex token at offset ${now.start} changed length (${was.token.length} → ${now.token.length}) — only same-length swaps are accepted`,
