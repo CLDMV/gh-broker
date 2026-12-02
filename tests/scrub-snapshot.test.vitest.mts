@@ -95,7 +95,9 @@ const BASE: Record<string, unknown> = {
 	"GET /orgs/{org}/actions/variables/{name}/repositories": { total_count: 0, repositories: [] },
 	"GET /orgs/{org}/dependabot/secrets": { secrets: [] },
 	"GET /orgs/{org}/variables": { variables: [{ name: "ORG_VAR" }] },
-	"GET /orgs/{org}/variables/{name}": { visibility: "private" }
+	// The docs' org-variable detail (no visibility field — the walk reads its repos list
+	// unconditionally): https://docs.github.com/en/rest/actions/variables#get-an-organization-variable
+	"GET /orgs/{org}/variables/{name}": { value: "org-value" }
 };
 
 describe("the snapshot read", () => {

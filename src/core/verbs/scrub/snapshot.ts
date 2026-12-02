@@ -301,6 +301,9 @@ export async function readSnapshot(
 			detailParams: (name: string) => Record<string, unknown>;
 			reposRoute: keyof Endpoints;
 			reposParams: (name: string) => Record<string, unknown>;
+			// The two secret families carry `visibility`; the org variables family does not
+			// (its selected-repos list is unconditional — the docs' variables shape).
+			hasVisibility: boolean;
 			into: string[];
 		}> = [
 			{
@@ -309,6 +312,7 @@ export async function readSnapshot(
 				detailParams: (name) => ({ org: owner, secret_name: name }),
 				reposRoute: "GET /orgs/{org}/actions/secrets/{secret_name}/repositories",
 				reposParams: (name) => ({ org: owner, secret_name: name }),
+				hasVisibility: true,
 				into: orgSecretAccess.actions
 			},
 			{
@@ -317,6 +321,7 @@ export async function readSnapshot(
 				detailParams: (name) => ({ org: owner, secret_name: name }),
 				reposRoute: "GET /orgs/{org}/dependabot/secrets/{secret_name}/repositories",
 				reposParams: (name) => ({ org: owner, secret_name: name }),
+				hasVisibility: true,
 				into: orgSecretAccess.dependabot
 			},
 			{
@@ -325,6 +330,7 @@ export async function readSnapshot(
 				detailParams: (name) => ({ org: owner, name }),
 				reposRoute: "GET /orgs/{org}/actions/variables/{name}/repositories",
 				reposParams: (name) => ({ org: owner, name }),
+				hasVisibility: false,
 				into: orgSecretAccess.variables
 			}
 		];
@@ -349,7 +355,7 @@ export async function readSnapshot(
 				// (the two secret families carry it; the variables family does not) — no cast.
 				const detailData = detail.data;
 				if (typeof detailData !== "object" || detailData === null) continue;
-				if (!("visibility" in detailData) || detailData.visibility !== "selected") continue;
+				if (family.hasVisibility && (!("visibility" in detailData) || detailData.visibility !== "selected")) continue;
 				// The selected-repos list is read through the family's own typed repositories
 				// route, paginated fully — the detail response's inline list is only a first
 				// page, so the walk decides.

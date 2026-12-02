@@ -118,13 +118,18 @@ async function main(): Promise<void> {
 	// afterwards the service works by the resolved ids (design #291 §3). Fails closed: an
 	// unresolved name, unstored credential, undecodable seed or an unusable state folder
 	// leaves scrub unavailable with the reason, never a daemon that won't start.
+	// The scrub seams' GitHub API base: the crash/e2e harness points it at its fake
+	// GitHub (127.0.0.1 in-pod only); production leaves it unset for api.github.com.
+	const scrubApiBaseUrl = process.env.GH_BROKER_SCRUB_API_BASE_URL;
+	const scrubOctokit = (): Octokit =>
+		new Octokit({ auth: secrets.resolve(config.scrub!.credential), ...(scrubApiBaseUrl ? { baseUrl: scrubApiBaseUrl } : {}) });
 	const scrubWiring = createScrub(
 		config,
 		secrets,
 		async (fullName) => {
 			// The id seam's daemon implementation: a GET through the scrub credential (the only
 			// credential kind the scrub calls use).
-			const octokit = new Octokit({ auth: secrets.resolve(config.scrub!.credential) });
+			const octokit = scrubOctokit();
 			const idTimeoutMs = Number(process.env.GH_BROKER_SCRUB_ID_TIMEOUT_MS ?? 10_000);
 			return (await repoIdentity(octokit, fullName, { signal: AbortSignal.timeout(idTimeoutMs) }))?.id;
 		},
@@ -135,7 +140,7 @@ async function main(): Promise<void> {
 			gate,
 			// The service's GitHub reads are bounded like the id seam's: a hung request must
 			// not wedge the store mutex other sessions' ops queue behind.
-			github: scrubGithub(() => new Octokit({ auth: secrets.resolve(config.scrub!.credential) }), config.scrub!.holdingRepo, {
+			github: scrubGithub(scrubOctokit, config.scrub!.holdingRepo, {
 				timeoutMs: Number(process.env.GH_BROKER_SCRUB_TIMEOUT_MS ?? 10_000)
 			})
 		}
@@ -167,7 +172,11 @@ async function main(): Promise<void> {
 		shared: sharedCatalog,
 		extraToolsFor
 	} = await daemonCatalog(config, secrets, upstream, config.scrub ? scrubWiring.listingProblem : undefined);
-	const agents = await startServer(config, router, sharedCatalog, { extraToolsFor });
+	const agents = await startServer(config, router, sharedCatalog, {
+		extraToolsFor,
+		// The agent groups come from /etc/group; the harness overrides the file.
+		groupFile: process.env.GH_BROKER_GROUP_FILE
+	});
 	// The sockets are up: the id check settles in the background, so it can never block
 	// another tool's first call. It never throws.
 	void scrubWiring.settleIds();
