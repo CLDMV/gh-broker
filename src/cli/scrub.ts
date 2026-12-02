@@ -50,9 +50,13 @@ function resume(rest: string[], config: ConfigLayer, d: ScrubDeps): number {
 	const seen = fileSignature(path);
 	const reading = d.readStore(path);
 	if (reading.status !== "ok") throw new Error(`no readable scrub state at ${path}`);
-	const scrub = Object.values(reading.state.scrubs).find((s) => s.chains.some((c) => c.oldName.toLowerCase() === chainName.toLowerCase()));
-	const chain = scrub?.chains.find((c) => c.oldName.toLowerCase() === chainName.toLowerCase());
-	if (!chain) throw new Error(`no chain at ${chainName} in the scrub store`);
+	const matches = Object.values(reading.state.scrubs).flatMap((s) =>
+		s.chains.filter((c) => c.oldName.toLowerCase() === chainName.toLowerCase()).map((c) => ({ scrub: s, chain: c }))
+	);
+	const live = matches.filter((m) => m.chain.phase !== "finished" && m.chain.phase !== "aborted");
+	if (live.length === 0) throw new Error(`no unfinished chain at ${chainName} in the scrub store (a finished or aborted chain is history)`);
+	if (live.length > 1) throw new Error(`${live.length} unfinished chains at ${chainName} — name them apart or retire one first`);
+	const { scrub, chain } = live[0]!;
 	if (!chain.halt) throw new Error(`the chain at ${chainName} is not halted`);
 	const halt = chain.halt;
 	let updated: typeof chain;
@@ -95,8 +99,14 @@ function resume(rest: string[], config: ConfigLayer, d: ScrubDeps): number {
 			}
 		} else {
 			// The foreign node is recorded durably (design #291 §4c: "the foreign node is
-			// recorded"), so the record survives the halt's clearing.
-			foreign = [...(chain.foreign ?? []), { nodeId: halt.nodeId!, number: halt.expected!, at: halt.at }];
+			// recorded"), so the record survives the halt's clearing. A `gone` number has
+			// no node to name — the record stands without one.
+			foreign = [
+				...(chain.foreign ?? []),
+				...(halt.nodeId !== undefined
+					? [{ nodeId: halt.nodeId, number: halt.expected!, at: halt.at }]
+					: [{ number: halt.expected!, at: halt.at }])
+			];
 		}
 		const placeholders =
 			halt.intent === "placeholder" && halt.kind === "shift" ? [...chain.placeholders, halt.nodeId!] : chain.placeholders;
@@ -118,8 +128,8 @@ function resume(rest: string[], config: ConfigLayer, d: ScrubDeps): number {
 				: `${chain.oldName}: number ${halt.expected} is ${halt.kind === "gone" ? "held by a deleted issue (410)" : `a foreign issue (node ${halt.nodeId})`} — accepted shift +1; offset ${offset}, nextNumber ${nextNumber}`
 		);
 	}
-	const chains = scrub!.chains.map((c) => (c.oldName.toLowerCase() === chainName.toLowerCase() ? updated : c));
-	d.writeStore(path, { ...reading.state, scrubs: { ...reading.state.scrubs, [scrub!.scrubId]: { ...scrub!, chains } } }, seen);
+	const chains = scrub.chains.map((c) => (c === chain ? updated : c)); // by identity: a finished chain of the same name is left alone
+	d.writeStore(path, { ...reading.state, scrubs: { ...reading.state.scrubs, [scrub.scrubId]: { ...scrub, chains } } }, seen);
 	d.log(`resumed ${chainName}: the halt is cleared${acceptShift ? `, offset ${updated.offset}, nextNumber ${updated.nextNumber}` : ""}.`);
 	return 0;
 }
@@ -147,17 +157,21 @@ function resolve(rest: string[], config: ConfigLayer, d: ScrubDeps): number {
 	const seen = fileSignature(path);
 	const reading = d.readStore(path);
 	if (reading.status !== "ok") throw new Error(`no readable scrub state at ${path}`);
-	const scrub = Object.values(reading.state.scrubs).find((s) => s.chains.some((c) => c.oldName.toLowerCase() === chainName.toLowerCase()));
-	const chain = scrub?.chains.find((c) => c.oldName.toLowerCase() === chainName.toLowerCase());
-	if (!chain) throw new Error(`no chain at ${chainName} in the scrub store`);
+	const matches = Object.values(reading.state.scrubs).flatMap((s) =>
+		s.chains.filter((c) => c.oldName.toLowerCase() === chainName.toLowerCase()).map((c) => ({ scrub: s, chain: c }))
+	);
+	const live = matches.filter((m) => m.chain.phase !== "finished" && m.chain.phase !== "aborted");
+	if (live.length === 0) throw new Error(`no unfinished chain at ${chainName} in the scrub store (a finished or aborted chain is history)`);
+	if (live.length > 1) throw new Error(`${live.length} unfinished chains at ${chainName} — name them apart or retire one first`);
+	const { scrub, chain } = live[0]!;
 	const key = `pending:${record}`;
 	const pending = chain.movedOut[key];
 	if (!pending) throw new Error(`no pending transfer record "pending:${record}" at ${chainName}`);
 	const movedOut = { ...chain.movedOut };
 	delete movedOut[key];
 	if (adopted) movedOut[adopted] = { originalNumber: pending.originalNumber, resolution: "in-holding", createdAt: pending.createdAt ?? "" };
-	const chains = scrub!.chains.map((c) => (c.oldName.toLowerCase() === chainName.toLowerCase() ? { ...chain, movedOut } : c));
-	d.writeStore(path, { ...reading.state, scrubs: { ...reading.state.scrubs, [scrub!.scrubId]: { ...scrub!, chains } } }, seen);
+	const chains = scrub.chains.map((c) => (c === chain ? { ...chain, movedOut } : c)); // by identity
+	d.writeStore(path, { ...reading.state, scrubs: { ...reading.state.scrubs, [scrub.scrubId]: { ...scrub, chains } } }, seen);
 	manualLine(
 		config,
 		`${chain.oldName}: transfer record for issue #${pending.originalNumber} resolved ${adopted ? `as adopted (node ${adopted})` : "as never transferred"}`
