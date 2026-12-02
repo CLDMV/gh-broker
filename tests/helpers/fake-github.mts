@@ -238,6 +238,11 @@ export class FakeGitHub {
 		};
 		repo.issues.set(number, issue);
 		this.nodes.set(nodeId, { kind: "issue", repo: repoFullName, number });
+		// A label on an issue exists as a repo label row too (the snapshot reads the rows).
+		for (const l of issue.labels) {
+			if (!repo.labels.some((row) => row.name === l.name))
+				repo.labels.push({ name: l.name, color: "color" in l ? l.color : "ededed", default: false });
+		}
 		return issue;
 	}
 
