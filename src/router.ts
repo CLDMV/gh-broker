@@ -7,7 +7,7 @@
  *	@Email: <Shinrai@users.noreply.github.com>
  *	-----
  *	@Last modified by: Nate Corcoran <CLDMV> (Shinrai@users.noreply.github.com)
- *	@Last modified time: 2026-12-01T21:41:44-08:00 (1796190104)
+ *	@Last modified time: 2026-12-01T22:00:00-08:00 (1796191200)
  *	-----
  *	@Copyright: Copyright (c) 2013-2026 Catalyzed Motivation Inc. All rights reserved.
  *
@@ -280,24 +280,28 @@ export class Router {
 	}
 
 	/**
-	 * The scrub tool's path (design #291 §1). The checks run in the design's order, all
-	 * before any OTP handling: the agent user must be in config.scrub.agents (the tool is
-	 * advertised only on those sockets, but the router refuses a call from any other user
-	 * all the same), then the availability check (config.scrub present, its credential and
-	 * scrub seed stored and decodable, the protected/holding repos resolvable), then the
-	 * injected service must exist. The dispatch carries the raw args — the `otp` argument
-	 * stays put, since the service's consuming actions authorize with it via authorizeOnce.
+	 * The scrub tool's path (design #291 §1). The checks run in this order, all before any
+	 * OTP handling: the agent user must be in config.scrub.agents — first, so the
+	 * availability detail (which can name config facts) never reaches the users the
+	 * per-agent catalog hides the tool from — then the availability check (config.scrub
+	 * present, its credential and scrub seed stored and decodable, the protected/holding
+	 * repos resolvable), then the injected service must exist. The dispatch carries the raw
+	 * args — the `otp` argument stays put, since the service's consuming actions authorize
+	 * with it via authorizeOnce.
 	 */
 	private async callScrub(rawArgs: Record<string, unknown>, rule: ToolRule, user: string, caller: Caller): Promise<CallToolResult> {
 		const action = typeof rawArgs.action === "string" ? rawArgs.action : undefined;
+		// Membership first, before any availability detail: the availability reason can name
+		// config facts (which protected/holding repos exist), and it must not reach the users
+		// the per-agent catalog hides the tool from. A listed user gets the real reason.
+		if (!this.config.scrub?.agents.includes(user)) {
+			audit({ tool: SCRUB_TOOL, user, decision: "deny", detail: "user not in scrub.agents" });
+			throw new Error(`scrub is not enabled for user "${user}" on this broker`);
+		}
 		const unavailable = this.unavailable(rule);
 		if (unavailable) {
 			audit({ tool: SCRUB_TOOL, user, decision: "deny", detail: `unavailable: ${unavailable}` });
 			throw new Error(`tool "${SCRUB_TOOL}" is not available on this broker: ${unavailable}`);
-		}
-		if (!this.config.scrub?.agents.includes(user)) {
-			audit({ tool: SCRUB_TOOL, user, decision: "deny", detail: "user not in scrub.agents" });
-			throw new Error(`scrub is not enabled for user "${user}" on this broker`);
 		}
 		if (!this.scrub) {
 			audit({ tool: SCRUB_TOOL, user, decision: "error", detail: "no scrub service" });

@@ -7,7 +7,7 @@
  *	@Email: <Shinrai@users.noreply.github.com>
  *	-----
  *	@Last modified by: Nate Corcoran <CLDMV> (Shinrai@users.noreply.github.com)
- *	@Last modified time: 2026-12-01T21:41:48-08:00 (1796190108)
+ *	@Last modified time: 2026-12-01T22:00:05-08:00 (1796191205)
  *	-----
  *	@Copyright: Copyright (c) 2013-2026 Catalyzed Motivation Inc. All rights reserved.
  *
@@ -132,11 +132,11 @@ describe("the router's scrub branch", () => {
 		expect(auditLines().at(-1)).toMatchObject({ tool: "scrub", user: "other", decision: "deny", detail: "user not in scrub.agents" });
 	});
 
-	it("is unavailable without config.scrub, or with an unresolved id problem", async () => {
+	it("gives unlisted users the generic refusal, and keeps availability detail for listed users", async () => {
+		// No config.scrub: every user is unlisted, and the refusal names no config facts.
 		const noConfig = fakeHarness({ config: makeConfig({ scrub: undefined }) });
-		await expect(noConfig.router.call("scrub", { action: "help" }, { user: "repo" })).rejects.toThrow(
-			/the scrub integration is not configured/
-		);
+		await expect(noConfig.router.call("scrub", { action: "help" }, { user: "repo" })).rejects.toThrow(/not enabled for user "repo"/);
+		// A listed user with an id problem gets the real reason.
 		const problem = fakeHarness({ scrubProblem: () => "protected ids unresolvable" });
 		await expect(problem.router.call("scrub", { action: "help" }, { user: "repo" })).rejects.toThrow(/protected ids unresolvable/);
 		// The unavailability is also what hides the tool.
