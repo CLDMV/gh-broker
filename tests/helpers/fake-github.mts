@@ -531,7 +531,9 @@ export class FakeGitHub {
 				}
 			}
 			if (head === "vulnerability-alerts") {
-				if (method === "GET") return { body: { enabled: repo.vulnerabilityAlerts } };
+				// The docs' semantics: 204 when enabled, 404 when disabled (the seam reads the
+				// STATUS, not a body — https://docs.github.com/en/rest/repos/repos#check-if-vulnerability-alerts-are-enabled-for-a-repository).
+				if (method === "GET") return repo.vulnerabilityAlerts ? { status: 204 } : notFound;
 				if (method === "DELETE") {
 					repo.vulnerabilityAlerts = false;
 					return { status: 204 };
