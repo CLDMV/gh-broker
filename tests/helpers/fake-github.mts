@@ -398,10 +398,13 @@ export class FakeGitHub {
 					if (method === "GET") return { body: this.issueList(repo, params(method, pathname, bodyRaw)) };
 					if (method === "POST") {
 						const number = Math.max(0, ...[...repo.issues.keys()]) + 1;
+						// A newly created issue's created_at is NOW (the adoption's
+						// created-after-the-attempt check reads it).
 						const issue = this.issue(`${repo.owner}/${repo.name}`, {
 							number,
 							title: String(body.title ?? `issue #${number}`),
-							body: typeof body.body === "string" ? body.body : null
+							body: typeof body.body === "string" ? body.body : null,
+							created_at: new Date().toISOString()
 						});
 						return { body: this.issueShape(issue) };
 					}
