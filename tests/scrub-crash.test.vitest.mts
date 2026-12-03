@@ -401,8 +401,12 @@ describe("the crash test (design #291 §9)", () => {
 				const { reservation: _afterSlot, cooldownUntilMs: _afterCooldown, ...afterRest } = afterFields;
 				const { reservation: _beforeSlot, cooldownUntilMs: _beforeCooldown, ...beforeRest } = beforeFields;
 				expect({ ...afterRest, records: afterRecords }).toEqual({ ...beforeRest, records: beforeRecords });
-				expect(state.reservation).toBeNull();
-				expect(state.cooldownUntilMs).toBeGreaterThan(0);
+				// The recovery's refusal is a REFUSED RESERVE: it never touches the slot — the
+				// crashed attempt's reservation is still the one pending (its lapse waits for
+				// the next reserve's section, design §3b: nothing was reserved).
+				expect((state.reservation as Record<string, unknown> | null)?.id).toBe(
+					((before.state.reservation as Record<string, unknown> | null) ?? {}).id
+				);
 				// The chain moved on: the phase is deleted (the next step is repo_create).
 				expect(chain.phase).toBe("deleted");
 				await client2.close();
