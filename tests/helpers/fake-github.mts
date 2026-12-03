@@ -114,7 +114,9 @@ export class FakeGitHub {
 	readonly orgSecrets = {
 		actions: [] as Array<{ name: string; repos: number[] }>,
 		dependabot: [] as Array<{ name: string; repos: number[] }>,
-		variables: [] as Array<{ name: string; repos: number[] }>
+		// An org variable carries `visibility` (all/private/selected — the docs' required
+		// detail field; the repositories read answers 409 for a non-selected one).
+		variables: [] as Array<{ name: string; repos: number[]; visibility: "all" | "private" | "selected" }>
 	};
 	/** The org Actions variables are keyed by name with their selected repos. */
 	private nextRepoId = 100;
@@ -146,13 +148,16 @@ export class FakeGitHub {
 	}
 
 	/** Arm a hold: the next matching request hangs until release() is called. */
-	armHold(method: string, path: RegExp): { release: () => void } {
+	armHold(method: string, path: RegExp): { release: () => void; held: () => boolean } {
 		this.hold = { method, path, pending: [] };
 		return {
 			release: () => {
 				for (const pending of this.hold?.pending ?? []) pending();
 				this.hold = null;
-			}
+			},
+			// Whether a matching request is currently held (the test waits for it instead of
+			// guessing a delay).
+			held: () => (this.hold?.pending.length ?? 0) > 0
 		};
 	}
 
@@ -404,7 +409,12 @@ export class FakeGitHub {
 							number,
 							title: String(body.title ?? `issue #${number}`),
 							body: typeof body.body === "string" ? body.body : null,
-							created_at: new Date().toISOString()
+							created_at: new Date().toISOString(),
+							...(body.labels !== undefined
+								? {
+										labels: (body.labels as Array<string | { name: string }>).map((l) => (typeof l === "string" ? { name: l } : l))
+									}
+								: {})
 						});
 						return { body: this.issueShape(issue) };
 					}
@@ -583,7 +593,8 @@ export class FakeGitHub {
 				}
 				if (rest[1] === "secrets" && method === "GET") return { body: { total_count: repo.repoSecrets, secrets: [] } };
 				if (rest[1] === "workflows" && rest[3] === "dispatches" && method === "POST") {
-					// The docs' 200 body carries workflow_run_id — the only run a dispatch binds.
+					// The run id rides ONLY on the docs' return_run_details body field; without
+					// it the answer is a bare 204 and the run is unbound.
 					const runId = this.dispatchedRuns.length + 1;
 					this.dispatchedRuns.push({
 						repo: `${repo.owner}/${repo.name}`,
@@ -591,7 +602,7 @@ export class FakeGitHub {
 						runId,
 						inputs: (body.inputs ?? {}) as Record<string, unknown>
 					});
-					return { status: 200, body: { workflow_run_id: runId } };
+					return body.return_run_details === true ? { status: 200, body: { workflow_run_id: runId } } : { status: 204 };
 				}
 				if (rest[1] === "runs" && rest[2] && method === "GET") {
 					const run = this.dispatchedRuns.find((r) => String(r.runId) === rest[2]);
@@ -749,7 +760,7 @@ export class FakeGitHub {
 				return {
 					body: { total_count: this.orgSecrets.dependabot.length, secrets: this.orgSecrets.dependabot.map((s) => ({ name: s.name })) }
 				};
-			if (method === "GET" && p[2] === "variables" && p.length === 3)
+			if (method === "GET" && p[2] === "actions" && p[3] === "variables" && p.length === 4)
 				return {
 					body: { total_count: this.orgSecrets.variables.length, variables: this.orgSecrets.variables.map((v) => ({ name: v.name })) }
 				};
@@ -776,18 +787,29 @@ export class FakeGitHub {
 				if (!fam) return notFound;
 				return { body: { visibility: "selected", selected_repositories: { repositories: fam.repos.map((id) => ({ id })) } } };
 			}
-			if (p[2] === "variables" && p[3] && method === "GET") {
-				const variable = this.orgSecrets.variables.find((v) => v.name === p[3]);
+			if (p[2] === "actions" && p[3] === "variables" && p[4] && method === "GET") {
+				const variable = this.orgSecrets.variables.find((v) => v.name === p[4]);
 				if (!variable) return notFound;
-				return { body: { value: "org-value" } };
-			}
-			if (p[2] === "variables" && p[3] && p[4] === "repositories" && method === "GET")
 				return {
 					body: {
-						total_count: this.orgSecrets.variables.find((v) => v.name === p[3])?.repos.length ?? 0,
-						repositories: (this.orgSecrets.variables.find((v) => v.name === p[3])?.repos ?? []).map((id) => ({ id }))
+						name: variable.name,
+						value: "org-value",
+						visibility: variable.visibility,
+						created_at: "2026-01-01T00:00:00Z",
+						updated_at: "2026-01-01T00:00:00Z",
+						selected_repositories_url: `${this.url.api}/orgs/${org}/actions/variables/${variable.name}/repositories`
 					}
 				};
+			}
+			if (p[2] === "actions" && p[3] === "variables" && p[4] && p[5] === "repositories" && method === "GET") {
+				// The docs' behavior: the repositories read answers 409 when the variable's
+				// visibility is not "selected".
+				const variable = this.orgSecrets.variables.find((v) => v.name === p[4]);
+				if (!variable) return notFound;
+				if (variable.visibility !== "selected")
+					return { status: 409, body: { message: "Cannot list repositories for a non-selected variable" } };
+				return { body: { total_count: variable.repos.length, repositories: variable.repos.map((id) => ({ id })) } };
+			}
 			if (p[2] === "actions" && p[3] === "secrets" && p[4] && p[5] === "repositories" && method === "GET") {
 				const fam = this.orgSecrets.actions.find((s) => s.name === p[4]);
 				return { body: { total_count: fam?.repos.length ?? 0, repositories: (fam?.repos ?? []).map((id) => ({ id })) } };
@@ -898,8 +920,8 @@ export class FakeGitHub {
 			default_branch: repo.default_branch,
 			created_at: repo.created_at,
 			has_issues: repo.has_issues,
-			has_wiki: repo.wiki,
-			has_projects: repo.projects > 0,
+			has_wiki: repo.has_wiki,
+			has_projects: repo.has_projects,
 			has_discussions: repo.has_discussions,
 			is_template: false,
 			web_commit_signoff_required: false,
@@ -929,9 +951,10 @@ export class FakeGitHub {
 				return { body: { errors: [{ type: "NOT_FOUND", message: "no such node" }] } };
 			const issue = this.repos.get(issueNode.repo.toLowerCase())?.issues.get(issueNode.number ?? 0);
 			if (!issue) return { body: { errors: [{ type: "NOT_FOUND", message: "no such issue" }] } };
-			// The transfer: the issue leaves its repo and appears in the target's list under
-			// the SAME number (GitHub preserves the number across a transfer).
+			// The transfer: the issue leaves its repo and lands in the target's list at the
+			// target's next number (a transfer does not preserve the number).
 			const from = issueNode.repo;
+			this.lastFromRepoId = this.repos.get(from.toLowerCase())?.id;
 			this.repos.get(from.toLowerCase())?.issues.delete(issue.number);
 			this.nodes.delete(issue.node_id);
 			const newRepo = this.repos.get(target.repo.toLowerCase())!;
@@ -1046,14 +1069,6 @@ export class FakeGitHub {
 			if (query.includes("pinnedIssues")) {
 				const pinned = issues.filter((i) => i.pinned);
 				return { body: { data: { repository: { pinnedIssues: { nodes: pinned.map((i) => ({ issue: { number: i.number } })) } } } } };
-			}
-			if (query.includes("databaseId issue(number")) {
-				const issue = repo.issues.get(Number(variables.number));
-				return {
-					body: {
-						data: { repository: { databaseId: repo.id, ...(issue ? { issue: { id: issue.node_id, createdAt: issue.created_at } } : {}) } }
-					}
-				};
 			}
 			if (query.includes("pullRequests")) {
 				return {

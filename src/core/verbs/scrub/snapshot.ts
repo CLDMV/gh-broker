@@ -301,9 +301,6 @@ export async function readSnapshot(
 			detailParams: (name: string) => Record<string, unknown>;
 			reposRoute: keyof Endpoints;
 			reposParams: (name: string) => Record<string, unknown>;
-			// The two secret families carry `visibility`; the org variables family does not
-			// (its selected-repos list is unconditional — the docs' variables shape).
-			hasVisibility: boolean;
 			into: string[];
 		}> = [
 			{
@@ -312,7 +309,6 @@ export async function readSnapshot(
 				detailParams: (name) => ({ org: owner, secret_name: name }),
 				reposRoute: "GET /orgs/{org}/actions/secrets/{secret_name}/repositories",
 				reposParams: (name) => ({ org: owner, secret_name: name }),
-				hasVisibility: true,
 				into: orgSecretAccess.actions
 			},
 			{
@@ -321,16 +317,14 @@ export async function readSnapshot(
 				detailParams: (name) => ({ org: owner, secret_name: name }),
 				reposRoute: "GET /orgs/{org}/dependabot/secrets/{secret_name}/repositories",
 				reposParams: (name) => ({ org: owner, secret_name: name }),
-				hasVisibility: true,
 				into: orgSecretAccess.dependabot
 			},
 			{
-				list: "GET /orgs/{org}/variables",
-				detailRoute: "GET /orgs/{org}/variables/{name}",
+				list: "GET /orgs/{org}/actions/variables",
+				detailRoute: "GET /orgs/{org}/actions/variables/{name}",
 				detailParams: (name) => ({ org: owner, name }),
 				reposRoute: "GET /orgs/{org}/actions/variables/{name}/repositories",
 				reposParams: (name) => ({ org: owner, name }),
-				hasVisibility: false,
 				into: orgSecretAccess.variables
 			}
 		];
@@ -351,11 +345,12 @@ export async function readSnapshot(
 					...family.detailParams(record.name),
 					...withSignal(opts)
 				} as Endpoints[typeof family.detailRoute]["parameters"] & SignalOption);
-				// The detail response's union is narrowed by the `visibility` field's presence
-				// (the two secret families carry it; the variables family does not) — no cast.
+				// Every family's detail carries `visibility` (the docs mark it REQUIRED for
+				// all three) and the selected-repositories read answers 409 when it is not
+				// "selected" — so the gate is unconditional and reads the field directly.
 				const detailData = detail.data;
 				if (typeof detailData !== "object" || detailData === null) continue;
-				if (family.hasVisibility && (!("visibility" in detailData) || detailData.visibility !== "selected")) continue;
+				if (!("visibility" in detailData) || detailData.visibility !== "selected") continue;
 				// The selected-repos list is read through the family's own typed repositories
 				// route, paginated fully — the detail response's inline list is only a first
 				// page, so the walk decides.

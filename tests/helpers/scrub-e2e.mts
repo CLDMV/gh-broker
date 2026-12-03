@@ -81,6 +81,23 @@ export async function awaitScrubReady(client: SocketClient, deadlineMs = 30_000)
 	}
 }
 
+/** Reserve, waiting out any slot hold: a voided or expired reservation keeps the slot
+ * until the expiry it showed plus the cooldown, so a probe's void means the next reserve
+ * must poll. Throws on any other refusal. */
+export async function reserveWhenFree(
+	client: SocketClient,
+	args: Record<string, unknown>,
+	deadlineMs = 30_000
+): Promise<Record<string, unknown>> {
+	const deadline = Date.now() + deadlineMs;
+	for (;;) {
+		const step = await call(client, "reserve", args);
+		if (step.ok) return step.result as Record<string, unknown>;
+		if (!/cooling down|already pending/i.test(step.error) || Date.now() > deadline) throw new Error(`reserve refused: ${step.error}`);
+		await new Promise((r) => setTimeout(r, 500));
+	}
+}
+
 /** Drive one scrub action on `client`; a refusal resolves with { ok: false }. Each call
  * is traced, so a hang localizes to the step that never answered. */
 export async function call(client: SocketClient, action: string, args: Record<string, unknown>): Promise<Step> {
@@ -100,8 +117,6 @@ export interface Drive {
 	daemon: DaemonHandle;
 	client: SocketClient;
 	scrubSeed: string;
-	/** The chain's state after each step (the reserve result's fields). */
-	reserve: Record<string, unknown> | null;
 }
 
 /** Open the chain: reserve (open) + the user's code (session_open). Returns the reserve
@@ -118,7 +133,6 @@ export async function openChain(drive: Drive): Promise<{ reserve: Record<string,
 	});
 	if (!reserveStep.ok) throw new Error(`reserve refused: ${reserveStep.error}`);
 	const reserve = reserveStep.result as { detail?: Record<string, unknown>; summary?: string[] };
-	drive.reserve = reserve;
 	const reservationId = String((reserve.detail?.reservation as Record<string, unknown> | undefined)?.id ?? "");
 	const opened = await call(drive.client, "session_open", {
 		reservationId,
