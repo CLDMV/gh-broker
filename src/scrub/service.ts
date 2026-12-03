@@ -480,14 +480,10 @@ export class ScrubService implements ScrubVerbs {
 			);
 		}
 		if (state.reservation && !pending) {
-			// The reservation has expired but the lapse has not run yet: its slot cools until
-			// the expiry it showed plus the cooldown (the lapse writes exactly that).
-			const until = Date.parse(state.reservation.expiresAt) + this.limits.cooldownSeconds * 1000;
-			if (now < until)
-				throw new ScrubRefusal(
-					`the reservation slot is cooling down until ${iso(until)}: the expired reservation's code could still be valid. Nothing was reserved.`,
-					{ scrub: { action: "reserve" } }
-				);
+			// The reservation has expired but the lapse has not run yet: run it durably (its
+			// audit row lands, the reservation clears), then report the cooldown it wrote —
+			// the expiry it showed plus the cooldown.
+			state = this.lapse(state);
 		}
 		if (now < state.cooldownUntilMs) {
 			throw new ScrubRefusal(
