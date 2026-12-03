@@ -371,14 +371,24 @@ describe("the crash test (design #291 §9)", () => {
 				const client2 = new SocketClient();
 				await client2.connect(daemon2.sockets.repo);
 				// The crash recovery: a fresh reserve reads the gone repo and CONFIRMS the
-				// delete (design §5). Everything else stays identical.
-				const reserveStep = await call(client2, "reserve", {
-					kind: "delete",
-					owner: "example-org",
-					repo: "example-repo",
-					session: SESSION,
-					scrubToken: SCRUB_TOKEN
-				});
+				// delete (design §5). The crashed attempt's reservation holds the slot until
+				// the expiry it showed (reservationSeconds 5 here) plus the cooldown — the
+				// first attempt's slot check runs the lapse durably and reports the cooldown,
+				// so poll until the slot frees and the recovery's own refusal answers.
+				let reserveStep: Step = { ok: false, error: "not attempted" };
+				const recoveryDeadline = Date.now() + 15_000;
+				for (;;) {
+					reserveStep = await call(client2, "reserve", {
+						kind: "delete",
+						owner: "example-org",
+						repo: "example-repo",
+						session: SESSION,
+						scrubToken: SCRUB_TOKEN
+					});
+					if (reserveStep.ok || !/cooling down|already pending/i.test(reserveStep.error)) break;
+					if (Date.now() > recoveryDeadline) break;
+					await new Promise((r) => setTimeout(r, 1_000));
+				}
 				// The recovery REFUSES the reservation (the goal state is already reached) —
 				// and its confirm write has landed by the time the refusal returns.
 				expect(reserveStep.ok, `reserve: ${reserveStep.ok ? "" : reserveStep.error}`).toBe(false);
@@ -386,13 +396,19 @@ describe("the crash test (design #291 §9)", () => {
 				const { state, chain } = chainOf(c.dir);
 				expect((chain.delete as Record<string, unknown>).attempted).toEqual((before.chain.delete as Record<string, unknown>).attempted);
 				expect((chain.delete as Record<string, unknown>).confirmed).not.toBeNull();
+				// The slot's own fields are the ones the recovery legitimately advanced: the
+				// lapsed reservation (cleared) and the cooldown it wrote.
 				const beforeFields = fieldsOf(before.state, before.chain);
 				const afterFields = fieldsOf(state, chain);
-				const afterRecords = { ...afterFields.records } as Record<string, unknown>;
+				const afterRecords = { ...(afterFields.records as Record<string, unknown>) };
 				delete afterRecords.delete;
-				const beforeRecords = { ...beforeFields.records } as Record<string, unknown>;
+				const beforeRecords = { ...(beforeFields.records as Record<string, unknown>) };
 				delete beforeRecords.delete;
-				expect({ ...afterFields, records: afterRecords }).toEqual({ ...beforeFields, records: beforeRecords });
+				const { reservation: _afterSlot, cooldownUntilMs: _afterCooldown, ...afterRest } = afterFields;
+				const { reservation: _beforeSlot, cooldownUntilMs: _beforeCooldown, ...beforeRest } = beforeFields;
+				expect({ ...afterRest, records: afterRecords }).toEqual({ ...beforeRest, records: beforeRecords });
+				expect(state.reservation).toBeNull();
+				expect(state.cooldownUntilMs).toBeGreaterThan(0);
 				// The chain moved on: the phase is deleted (the next step is repo_create).
 				expect(chain.phase).toBe("deleted");
 				await client2.close();
