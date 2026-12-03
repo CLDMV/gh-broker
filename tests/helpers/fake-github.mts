@@ -777,7 +777,9 @@ export class FakeGitHub {
 			if (method === "GET" && p[2] === "issue-types") return { body: [] };
 			if (p[2] === "actions" && p[3] === "permissions" && method === "GET")
 				return { body: { enabled_repositories: [], allowed_actions: "selected" } };
-			if ((p[3] === "secrets" || p[3] === "variables") && p[2] === "actions" && p[4] && method === "GET") {
+			// The actions-ORG-SECRET detail (the org-variable detail is served below — the
+			// real routes both ride under actions/, so this guard must not swallow it).
+			if (p[3] === "secrets" && p[2] === "actions" && p[4] && method === "GET") {
 				const fam = this.orgSecrets.actions.find((s) => s.name === p[4]);
 				if (!fam) return notFound;
 				return { body: { visibility: "selected", selected_repositories: { repositories: fam.repos.map((id) => ({ id })) } } };
