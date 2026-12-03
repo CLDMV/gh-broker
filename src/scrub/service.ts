@@ -479,12 +479,9 @@ export class ScrubService implements ScrubVerbs {
 				}
 			);
 		}
-		if (state.reservation && !pending) {
-			// The reservation has expired but the lapse has not run yet: run it durably (its
-			// audit row lands, the reservation clears), then report the cooldown it wrote —
-			// the expiry it showed plus the cooldown.
-			state = this.lapse(state);
-		}
+		// An expired reservation is not pending: this check stays PURE (it runs outside the
+		// store mutex at the pre-read sites) and falls through — the atomic section lapses
+		// it durably and then refuses on the cooldown the lapse wrote.
 		if (now < state.cooldownUntilMs) {
 			throw new ScrubRefusal(
 				`the reservation slot is cooling down until ${iso(state.cooldownUntilMs)}: a code generated for an earlier reservation could still be valid. Nothing was reserved.`,
@@ -1846,8 +1843,6 @@ export class ScrubService implements ScrubVerbs {
 			// One durable write covers the consume and the open (design #291 §3b): reservation
 			// gone, cooldown started, session + snapshot + phase persisted.
 			const sessions = [...chain.sessions, buildSession(openR2, now)];
-			// The crash point: the session row is written, nothing else has happened yet.
-			await crashPoint("session");
 			const phase = snapshot ? "snapshotted" : chain.phase;
 			try {
 				this.store.write({
@@ -1880,6 +1875,9 @@ export class ScrubService implements ScrubVerbs {
 						}
 					}
 				});
+				// The crash point: the write landed — the session row, the snapshot and the
+				// phase are on disk; the session is live and nothing else has happened yet.
+				await crashPoint("session");
 			} catch (err) {
 				// The spend (section 1) is durable, so the disk itself refuses every retry; the
 				// chain exists in phase open with no session — the recovery is a continuation

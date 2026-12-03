@@ -51,8 +51,9 @@ Add a `scrub` block to the broker's `config.json`. (`config.example.json` is pla
 	// Write pacing and budgets: one write every `pacingSeconds`, at most `hourlyWriteCap`
 	// writes per hour, sessions sized from the budgets with `marginPercent` slack,
 	// clamped to [minSeconds, maxSeconds], at most `maxOps` operations per chain,
-	// reservations held for `reservationSeconds`, and a `cooldownSeconds` gap between
-	// consuming calls.
+	// reservations held for `reservationSeconds`, and a `cooldownSeconds` slot cooldown
+	// that starts after every lapse, void, consume and cancel (no new reservation can
+	// exist while a code generated for the old one could still be valid).
 	"pacingSeconds": 2,
 	"hourlyWriteCap": 500,
 	"marginPercent": 25,
@@ -62,6 +63,8 @@ Add a `scrub` block to the broker's `config.json`. (`config.example.json` is pla
 	"reservationSeconds": 900,
 	"cooldownSeconds": 120,
 	"onboardingAllowanceSeconds": 1800,
+	// ↑ how long the dispatched onboarding run may take before the chain treats it as
+	// failed and the access-granting restores stay locked.
 	// The workflows scrub dispatches at fixed points. `repoInput` names the dispatch
 	// input that must carry the session repo's name; the input allowlist is the values
 	// the workflow accepts. One entry per workflow; `<session>` means the chain's own
@@ -78,7 +81,7 @@ Add a `scrub` block to the broker's `config.json`. (`config.example.json` is pla
 }
 ```
 
-Config validation refuses an empty `agents` list, a missing `credential` or `otpSeed`, an `otp` key inside `scrub` (the scrub gate is configured here, not there), and a `dispatch` entry without an input allowlist. With no `scrub` block the broker simply doesn't expose the tool.
+Config validation refuses an empty `agents` list, a missing `credential` or `otpSeed`, a `dispatch` entry without an input allowlist, and an `otp` key inside the scrub tool's rule in `tools` (the scrub codes are gated by the SCRUB seed configured here, not by the tool rule's otp settings). With no `scrub` block the broker simply doesn't expose the tool.
 
 ### The scrub PAT's permissions
 
@@ -86,7 +89,7 @@ Create the PAT as a fine-grained PAT with **All repositories** access, and give 
 
 - **Administration** (delete the repo, create it in the org, edit its settings);
 - **Issues** (read and write — transfers, rebuilds, comments, locks);
-- **Contents** (read and write — the holding lock marker and the archive bookkeeping);
+- **Contents** (read and write — the holding lock marker in holding and the provenance read of the repo's root `package.json`; the issue archive is a local file the broker writes itself, not a GitHub object);
 - **Actions** (read and write — permissions, variables, secrets counts, artifacts count, the onboarding dispatch);
 - **Variables** (org and repo variables);
 - **Webhooks** (read and write);
@@ -94,6 +97,7 @@ Create the PAT as a fine-grained PAT with **All repositories** access, and give 
 - **Custom properties** (read and write);
 - **Organization secrets** and **organization Dependabot secrets** (read and write — the selected-repositories grants);
 - **Organization variables** (read and write);
+- **Repository-level secret READS**: Actions secrets, Dependabot secrets and Codespaces secrets are each their own permission family (they are not covered by "Actions" or "Dependabot") — the destruction set counts them per repo, and the pre-run gate on throwaway repos verifies the reads work before a real chain starts;
 - **Organization members** (read-only — the team restore).
 
 Store it in the secrets backend under the name `scrub.credential` names. The PAT's powers are the scrub's powers; nobody else's tool resolves that credential kind.
@@ -140,7 +144,7 @@ Every command is `sudo gh-broker scrub <command>`; they run as root and read the
 | `resolve <chain> <record> --adopted <node id> \| --not-transferred` | Settle a transfer record the walk could not resolve by itself. `resolve <chain> claim` clears a wedging number claim.                                                                                                           |
 | `show-archive <chain>`                                              | Print the chain's issue archive — the only copy of an issue whose original is gone.                                                                                                                                             |
 | `show-snapshot <chain>`                                             | Print the chain's snapshot (kinds only, no values) — the checklist the restore works from.                                                                                                                                      |
-| `lock-clear <scrubId>`                                              | Clear a holding lock a dead scrub left behind. Refused while holding still has issues or any chain is unfinished.                                                                                                               |
+| `lock-clear <scrubId>`                                              | Clear a holding lock a dead scrub left behind. Refused while the chain still has in-holding transfer records or holding still has live issues.                                                                                  |
 | `retire <chain>`                                                    | Abort a chain for good: the phase goes to `aborted`, the holding issues stay for a later cycle, the guard lifts.                                                                                                                |
 | `waive <chain> <kind> <item> --reason <text>`                       | Root-only waiver. The agent can waive only a 404/422 the broker itself recorded; a 403, a mapping failure, or an environment whose snapshot held protection rules needs root. Every waive is audited and listed in `manual.md`. |
 
@@ -150,4 +154,4 @@ Status reporting lives in the agent's own `session_status` and `pending` actions
 
 ## Where the state lives
 
-Next to the OTP state file (`config.otp.statePath`): `scrub-state.json` (the chains, the sessions, the reservation slot, the cooldown), the `archive/` folder (one file per chain, the issue archive), and `manual.md` (the human checklist). All of it is 0600, root-owned; the agents never read the state directly — they see it through the tool's own status actions.
+Next to the OTP state file (`config.otp.statePath`): `scrub-state.json` (the chains, the sessions, the reservation slot, the cooldown), the `archive/` folder (one file per chain, the issue archive), and `manual.md` (the human checklist). All of it is 0600 and owned by the broker's service user; root reads it through `sudo gh-broker scrub …` (the commands run as root and the sudo wrapper grants the access). The agents never read the state directly — they see it through the tool's own status actions.

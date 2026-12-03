@@ -92,12 +92,31 @@ const BASE: Record<string, unknown> = {
 	// https://docs.github.com/en/rest/actions/secrets#list-selected-repositories-for-an-organization-secret
 	"GET /orgs/{org}/actions/secrets/{secret_name}/repositories": { total_count: 1, repositories: [{ id: 11 }] },
 	"GET /orgs/{org}/dependabot/secrets/{secret_name}/repositories": { total_count: 0, repositories: [] },
-	"GET /orgs/{org}/actions/variables/{name}/repositories": { total_count: 0, repositories: [] },
 	"GET /orgs/{org}/dependabot/secrets": { secrets: [] },
-	"GET /orgs/{org}/variables": { variables: [{ name: "ORG_VAR" }] },
-	// The docs' org-variable detail (no visibility field — the walk reads its repos list
-	// unconditionally): https://docs.github.com/en/rest/actions/variables#get-an-organization-variable
-	"GET /orgs/{org}/variables/{name}": { value: "org-value" }
+	// The org-variables family: the real routes (only /orgs/{org}/actions/variables…
+	// exists) and the docs' detail shape with visibility REQUIRED:
+	// https://docs.github.com/en/rest/actions/variables#get-an-organization-variable
+	"GET /orgs/{org}/actions/variables": { variables: [{ name: "ORG_VAR" }, { name: "PRIVATE_VAR" }] },
+	"GET /orgs/{org}/actions/variables/{name}": (params: Record<string, unknown>) =>
+		String(params.name) === "ORG_VAR"
+			? {
+					name: "ORG_VAR",
+					value: "org-value",
+					visibility: "selected",
+					created_at: "2026-01-01T00:00:00Z",
+					updated_at: "2026-01-01T00:00:00Z",
+					selected_repositories_url: "/orgs/example-org/actions/variables/ORG_VAR/repositories"
+				}
+			: {
+					name: "PRIVATE_VAR",
+					value: "private-value",
+					visibility: "private",
+					created_at: "2026-01-01T00:00:00Z",
+					updated_at: "2026-01-01T00:00:00Z"
+				},
+	// The selected variable's repositories route carries the snapshot's repo (id 11).
+	"GET /orgs/{org}/actions/variables/{name}/repositories": (params: Record<string, unknown>) =>
+		String(params.name) === "ORG_VAR" ? { total_count: 1, repositories: [{ id: 11 }] } : { total_count: 0, repositories: [] }
 };
 
 describe("the snapshot read", () => {
@@ -140,8 +159,9 @@ describe("the snapshot read", () => {
 
 	it("selects the org secret-access lists by repo id, for an org-owned repo only", async () => {
 		const snap = await readSnapshot(octokit(BASE), "example-org", "repo", 11);
-		expect(snap.orgSecretAccess).toEqual({ actions: ["ORG_SECRET"], dependabot: [], variables: [] });
-		// A different repo id selects nothing.
+		expect(snap.orgSecretAccess).toEqual({ actions: ["ORG_SECRET"], dependabot: [], variables: ["ORG_VAR"] });
+		// A different repo id selects nothing — and a non-selected variable is never
+		// recorded (the detail's visibility gate runs for every family).
 		const other = await readSnapshot(octokit(BASE), "example-org", "repo", 12);
 		expect(other.orgSecretAccess).toEqual({ actions: [], dependabot: [], variables: [] });
 		// A user-owned repo has no org lists at all.

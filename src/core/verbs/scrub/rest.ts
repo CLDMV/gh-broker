@@ -41,17 +41,6 @@ declare module "@octokit/types" {
 				headers: Record<string, unknown>;
 			};
 		};
-		// The org Actions variables routes (the map carries only the org secrets):
-		// https://docs.github.com/en/rest/actions/variables#list-organization-variables
-		"GET /orgs/{org}/variables": {
-			parameters: { org: string; per_page?: number; page?: number };
-			response: {
-				data: { total_count: number; variables: Array<Record<string, unknown>> };
-				status: number;
-				url: string;
-				headers: Record<string, unknown>;
-			};
-		};
 		// https://docs.github.com/en/rest/repos/repos#get-a-repository-by-id — the map
 		// carries only the by-name GET; the by-id one exists in the docs (its response is
 		// the same repository object).
@@ -59,16 +48,6 @@ declare module "@octokit/types" {
 			parameters: { repo_id: number };
 			response: {
 				data: { id: number; full_name: string; [key: string]: unknown };
-				status: number;
-				url: string;
-				headers: Record<string, unknown>;
-			};
-		};
-		// https://docs.github.com/en/rest/actions/variables#get-an-organization-variable
-		"GET /orgs/{org}/variables/{name}": {
-			parameters: { org: string; name: string };
-			response: {
-				data: Record<string, unknown>;
 				status: number;
 				url: string;
 				headers: Record<string, unknown>;
