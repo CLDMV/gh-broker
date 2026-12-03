@@ -466,7 +466,7 @@ describe("the crash test (design #291 §9)", () => {
 				);
 				expect(continued.ok, `the continuation refused: ${continued.ok ? "" : continued.error}`).toBe(true);
 				const created = await call(client2, "repo_create", { scrubToken: SCRUB_TOKEN });
-				expect(created.ok).toBe(true);
+				expect(created.ok, `repo_create refused: ${created.ok ? "" : created.error}`).toBe(true);
 				const result = created.result as { adopted?: boolean };
 				expect(result.adopted).toBe(true);
 				await client2.close();
@@ -594,6 +594,8 @@ describe("the crash test (design #291 §9)", () => {
 					body: "the body",
 					scrubToken: SCRUB_TOKEN
 				});
+				if (!rebuilt.ok)
+					console.error(`the retried rebuild's issue body: ${JSON.stringify(c.fake.getRepo(REPO)?.issues.get(1)?.body ?? null)}`);
 				expect(rebuilt.ok, `issue_rebuild refused: ${rebuilt.ok ? "" : rebuilt.error}`).toBe(true);
 				const result = rebuilt.result as { transferred?: number; landed?: number; phase?: string };
 				expect(result.landed).toBe(1);
