@@ -594,8 +594,16 @@ describe("the crash test (design #291 §9)", () => {
 					body: "the body",
 					scrubToken: SCRUB_TOKEN
 				});
-				if (!rebuilt.ok)
-					console.error(`the retried rebuild's issue body: ${JSON.stringify(c.fake.getRepo(REPO)?.issues.get(1)?.body ?? null)}`);
+				if (!rebuilt.ok) {
+					const { chain: halted } = chainOf(c.dir);
+					console.error(
+						[
+							`the retried rebuild's issue body: ${JSON.stringify(c.fake.getRepo(REPO)?.issues.get(1)?.body ?? null)}`,
+							`the chain's nonce: ${String(halted.nonce)}`,
+							`the store's claim: ${JSON.stringify(halted.claim)}`
+						].join("\n")
+					);
+				}
 				expect(rebuilt.ok, `issue_rebuild refused: ${rebuilt.ok ? "" : rebuilt.error}`).toBe(true);
 				const result = rebuilt.result as { transferred?: number; landed?: number; phase?: string };
 				expect(result.landed).toBe(1);
