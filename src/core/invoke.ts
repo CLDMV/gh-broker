@@ -7,7 +7,7 @@
  *	@Email: <Shinrai@users.noreply.github.com>
  *	-----
  *	@Last modified by: Nate Corcoran <CLDMV> (Shinrai@users.noreply.github.com)
- *	@Last modified time: 2026-11-28T22:54:19-08:00 (1795935259)
+ *	@Last modified time: 2026-12-01T21:41:42-08:00 (1796190102)
  *	-----
  *	@Copyright: Copyright (c) 2013-2026 Catalyzed Motivation Inc. All rights reserved.
  *
@@ -38,6 +38,7 @@ import type { ConfigLib } from "./config.ts";
 import { MANIFEST, strictPolicy, type PolicyApplication } from "./manifest.ts";
 import { isEnabled, unavailableReason, type Capability } from "./availability.ts";
 import { OTP_ARG, OTP_STATUS, isGated } from "./otp-policy.ts";
+import { SCRUB_TOOL } from "./verbs/scrub/actions.ts";
 import {
 	creationOwner,
 	dispatchCall,
@@ -281,11 +282,14 @@ export function createBroker(config: ConfigLib, opts: BrokerOptions = {}): { inv
 		const unavailable = availabilityProblem(config, opts.capability, name, rule);
 		if (unavailable) throw new InvokeError("unavailable", `tool "${name}" is not available on this broker: ${unavailable}`);
 		// otp_status is the daemon gate's status read; ghcr verbs run on the daemon's
-		// GhcrService. Neither is dispatchable from the library — fail closed, named.
+		// GhcrService; scrub is the daemon's scrub dispatcher (design #291 §1). None is
+		// dispatchable from the library — fail closed, named.
 		if (name === OTP_STATUS)
 			throw new InvokeError("not-supported", `tool "${name}" is the daemon's OTP gate status; a library host serves its own`);
 		if (GHCR_TOOLS.has(name))
 			throw new InvokeError("not-supported", `tool "${name}" runs on the daemon host's GHCR service; a library host cannot dispatch it`);
+		if (name === SCRUB_TOOL)
+			throw new InvokeError("not-supported", `tool "${name}" runs on the daemon's scrub service; a library host cannot dispatch it`);
 		let callArgs = (args ?? {}) as Record<string, unknown>;
 		// Input validation before the approval, so a call that can't run never spends a
 		// code (the daemon's order — the creationOwner check is input validation, not a

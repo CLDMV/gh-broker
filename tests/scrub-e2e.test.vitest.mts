@@ -1,0 +1,277 @@
+/**
+ *
+ *	@Project: @cldmv/gh-broker
+ *	@Filename: tests/scrub-e2e.test.vitest.mts
+ *	@Date: 2026-12-02T00:00:00-08:00 (1796208000)
+ *	@Author: Nate Corcoran <CLDMV>
+ *	@Email: <Shinrai@users.noreply.github.com>
+ *	-----
+ *	@Last modified by: Nate Corcoran <CLDMV> (Shinrai@users.noreply.github.com)
+ *	@Last modified time: 2026-12-02T00:00:00-08:00 (1796208000)
+ *	-----
+ *	@Copyright: Copyright (c) 2013-2026 Catalyzed Motivation Inc. All rights reserved.
+ *
+ */
+
+/**
+ * The two-agent e2e (design #291 §9, "End-to-end"): the compiled broker over real unix
+ * sockets, against the fake GitHub (127.0.0.1, in-pod only). Agent A is listed in
+ * `scrub.agents`; agent B is not. A runs a full chain from `reserve` through `finish`;
+ * B never sees or reaches the scrub tool; the guard refuses B's writes to the chain's
+ * repo and to holding while the chain is unfinished and stops refusing after `finish`;
+ * the consuming calls are connection-bound and session-bound; the full connection id
+ * never appears in any output.
+ */
+
+import { describe, expect, it } from "vitest";
+import { rmSync } from "node:fs";
+import { join } from "node:path";
+
+import { FakeGitHub } from "./helpers/fake-github.mts";
+import { daemonSetup, daemonEnv, spawnDaemon, awaitSockets, SocketClient } from "./helpers/daemon.mts";
+import {
+	awaitScrubReady,
+	call,
+	driveChain,
+	reserveWhenFree,
+	SESSION,
+	SCRUB_TOKEN,
+	REPO,
+	theBudgets,
+	scrubCode,
+	type Drive
+} from "./helpers/scrub-e2e.mts";
+
+const SCRUB_SEED = "KRSXG5CTMVRXEZLUKRSXG5CTMVRXEZLU";
+
+describe("the two-agent e2e over real sockets (design #291 §9)", () => {
+	it("A runs the full chain; B never sees or reaches scrub; the guard lifts at finish", { timeout: 420_000 }, async () => {
+		const fake = new FakeGitHub();
+		await fake.listen();
+		const dir = join(process.cwd(), "tmp", "scrub-e2e");
+		rmSync(dir, { recursive: true, force: true });
+		daemonSetup(dir, { fakeApi: fake.url.api, fakeMcp: fake.url.mcp, scrubToken: SCRUB_TOKEN });
+		fake.repo("example-org/example-infra");
+		fake.repo("example-org/example-holding");
+		fake.repo(REPO);
+		// The chain's one issue (and its label row) BEFORE the daemon starts: the snapshot
+		// reads the label rows at session_open, and a row added later never lands in it.
+		fake.issue(REPO, {
+			number: 1,
+			title: "the one issue",
+			body: "the body",
+			labels: [{ name: "bug", color: "d73a4a" }],
+			pinned: true,
+			locked: false
+		});
+		// An org variable with this repo selected: the snapshot's org walk records it and
+		// the secret_access re-grant re-grants it to the recreated repo.
+		fake.orgSecrets.variables.push({ name: "ORG_VAR", repos: [fake.getRepo(REPO)!.id], visibility: "selected" });
+		const daemon = spawnDaemon({ dir, env: daemonEnv(dir), fakeApi: fake.url.api, echo: true });
+		try {
+			await awaitSockets(daemon);
+			// A connects on its own socket (the listed agent); B on the unlisted one.
+			const a = new SocketClient();
+			await a.connect(daemon.sockets.repo);
+			const b = new SocketClient();
+			await b.connect(daemon.sockets.other);
+			// The id check settles in the background: every scrub action refuses until it lands.
+			await awaitScrubReady(a);
+
+			// tools/list: A sees scrub, B does not.
+			const aTools = (await a.listTools()).map((t) => t.name);
+			const bTools = (await b.listTools()).map((t) => t.name);
+			expect(aTools).toContain("scrub");
+			expect(bTools).not.toContain("scrub");
+
+			// B's scrub call is refused outright.
+			const bScrub = await call(b, "reserve", {
+				kind: "open",
+				owner: "example-org",
+				repo: "example-repo",
+				session: "b-session",
+				scrubToken: SCRUB_TOKEN,
+				scrubId: "scrub-b-1",
+				budgets: theBudgets()
+			});
+			expect(bScrub.ok).toBe(false);
+			expect(bScrub.error).toMatch(/scrub/i);
+
+			// A's reserve carries every field §3b lists, and the first lines survive.
+			const reserveStep = await call(a, "reserve", {
+				kind: "open",
+				owner: "example-org",
+				repo: "example-repo",
+				session: SESSION,
+				scrubToken: SCRUB_TOKEN,
+				scrubId: "scrub-e2e-1",
+				budgets: theBudgets()
+			});
+			expect(reserveStep.ok, `reserve refused: ${reserveStep.ok ? "" : reserveStep.error}`).toBe(true);
+			const reserve = reserveStep.result as { summary?: string[]; detail?: Record<string, unknown> };
+			const detail = reserve.detail ?? {};
+			const summary = reserve.summary ?? [];
+			expect(summary).toHaveLength(3);
+			expect(summary[0]).toContain("SCRUB OPEN example-org/example-repo (id");
+			// The first line's segments: the reservation's full id and the connection's
+			// SHORT form (4 hex), both explicit.
+			expect(summary[0]).toMatch(/reservation [0-9a-f]{12} — /);
+			expect(summary[0]).toMatch(/connection [0-9a-f]{4}( |$)/);
+			expect(summary[0]).toContain("session sess-e2e (self-reported)");
+			expect(summary[1]).toContain("point of no return");
+			expect(summary[2]).toContain("Give ONE code from the gh-broker SCRUB authenticator entry");
+			// The §3b fields.
+			expect(detail.kind).toBe("open");
+			expect(detail.repo).toBe(REPO);
+			expect(typeof detail.repoId).toBe("number");
+			const reservation = detail.reservation as { id: string; createdAt: string; expiresAt: string };
+			expect(typeof reservation.id).toBe("string");
+			expect(typeof reservation.createdAt).toBe("string");
+			expect(typeof reservation.expiresAt).toBe("string");
+			expect(detail.session).toBe(SESSION);
+			// Every destruction-set field is present with the right type: twelve counts
+			// (null = not read), two boolean flags, and the four secret counts.
+			const set = detail.destructionSet as Record<string, unknown>;
+			for (const key of [
+				"forks",
+				"pullRequests",
+				"discussions",
+				"projects",
+				"releases",
+				"releaseAssets",
+				"packages",
+				"actionsArtifacts",
+				"securityAdvisories",
+				"deployKeys",
+				"stars",
+				"watchers"
+			])
+				expect(typeof set[key] === "number" || set[key] === null, `${key}`).toBe(true);
+			expect(set.wiki).toBe(false);
+			expect(set.pages).toBe(false);
+			for (const key of ["repo", "environment", "dependabot", "codespaces"])
+				expect(
+					typeof (set.secrets as Record<string, unknown>)[key] === "number" || (set.secrets as Record<string, unknown>)[key] === null,
+					`secrets.${key}`
+				).toBe(true);
+			expect(detail.scrubId).toBe("scrub-e2e-1");
+			expect(detail.budgets).toEqual(theBudgets());
+			expect(typeof detail.sessionLengthSeconds).toBe("number");
+			expect(typeof detail.globalShare).toBe("number");
+			expect(detail.chainPhase).toBeNull();
+			// The full connection id never appears: the result shows the SHORT form only
+			// (4 hex chars — never a 32-char id), and no 32-hex string appears anywhere —
+			// the daemon's captured lines and the socket clients' seen lines alike.
+			expect(JSON.stringify(reserve)).not.toMatch(/[0-9a-f]{32}/);
+			for (const line of daemon.lines) expect(line).not.toMatch(/[0-9a-f]{32}/);
+			for (const line of a.seen) expect(line).not.toMatch(/[0-9a-f]{32}/);
+			for (const line of b.seen) expect(line).not.toMatch(/[0-9a-f]{32}/);
+
+			const drive: Drive = { fake, daemon, client: a, scrubSeed: SCRUB_SEED, reserve: reserveStep.result as Record<string, unknown> };
+
+			// A consuming call from a SECOND connection is refused and VOIDS the reservation
+			// (the design's H2: the caller presented the right scrub token). The refusal is
+			// the connection binding, not a missing slot: this reservation is live.
+			const second = new SocketClient();
+			await second.connect(daemon.sockets.repo);
+			const wrongConnection = await call(second, "session_open", {
+				reservationId: reservation.id,
+				session: SESSION,
+				scrubToken: SCRUB_TOKEN,
+				otp: scrubCode(SCRUB_SEED)
+			});
+			expect(wrongConnection.ok, `wrong connection: ${wrongConnection.ok ? "" : wrongConnection.error}`).toBe(false);
+			expect(wrongConnection.error).toMatch(/bound to the connection that reserved it/i);
+			await second.close();
+
+			// The void holds the slot until the expiry the reservation showed plus the
+			// cooldown; the next reserve polls until the slot frees.
+			const secondReserve = await reserveWhenFree(a, {
+				kind: "open",
+				owner: "example-org",
+				repo: "example-repo",
+				session: SESSION,
+				scrubToken: SCRUB_TOKEN,
+				scrubId: "scrub-e2e-1",
+				budgets: theBudgets()
+			});
+			const secondId = String(
+				((secondReserve as { detail?: Record<string, unknown> }).detail?.reservation as Record<string, unknown> | undefined)?.id ?? ""
+			);
+
+			// A consuming call with a WRONG SESSION NAME is refused and voids too (the name
+			// check runs before the code is spent, but a right-token caller voids on any
+			// post-identification refusal).
+			const wrongSession = await call(a, "session_open", {
+				reservationId: secondId,
+				session: "not-the-session",
+				scrubToken: SCRUB_TOKEN,
+				otp: scrubCode(SCRUB_SEED)
+			});
+			expect(wrongSession.ok, `wrong session: ${wrongSession.ok ? "" : wrongSession.error}`).toBe(false);
+			expect(wrongSession.error).toMatch(/session name does not match/i);
+
+			const thirdReserve = await reserveWhenFree(a, {
+				kind: "open",
+				owner: "example-org",
+				repo: "example-repo",
+				session: SESSION,
+				scrubToken: SCRUB_TOKEN,
+				scrubId: "scrub-e2e-1",
+				budgets: theBudgets()
+			});
+			const thirdId = String(
+				((thirdReserve as { detail?: Record<string, unknown> }).detail?.reservation as Record<string, unknown> | undefined)?.id ?? ""
+			);
+
+			// The user's code opens the chain on the live reservation (the snapshot + the
+			// lock + the session).
+			const opened = await call(a, "session_open", {
+				reservationId: thirdId,
+				session: SESSION,
+				scrubToken: SCRUB_TOKEN,
+				otp: scrubCode(SCRUB_SEED)
+			});
+			expect(opened.ok, `session_open refused: ${opened.ok ? "" : opened.error}`).toBe(true);
+
+			// The guard while the chain is unfinished: B's writes to the chain's repo and to
+			// holding are refused; an unrelated repo is fine.
+			// The guard's refusal is an MCP error: the call rejects with the message.
+			const guardWrite = async (repo: string): Promise<string> => {
+				try {
+					await b.call("issue_write", { owner: "example-org", repo, issue_number: 1, body: "b's write" });
+					return "went through";
+				} catch (err) {
+					return (err as Error).message;
+				}
+			};
+			expect(await guardWrite("example-repo")).toMatch(/scrub|unfinished|guard|refus/i);
+			expect(await guardWrite("example-holding")).toMatch(/scrub|unfinished|guard|refus/i);
+			expect(await guardWrite("example-unrelated")).not.toMatch(/scrub|unfinished/);
+
+			// The rest of the chain (the session is open): transfer out through finish.
+			await driveChain(drive, { skipOpen: true });
+
+			// After finish the guard lifts: B's write to the chain's repo goes through.
+			expect(await guardWrite("example-repo")).not.toMatch(/scrub|unfinished/);
+
+			// The chain is finished in the store.
+			const state = JSON.parse((await import("node:fs")).readFileSync(join(dir, "scrub-state.json"), "utf8")) as {
+				scrubs: Record<string, { chains: Array<{ oldName: string; phase: string }> }>;
+			};
+			const chain = Object.values(state.scrubs)[0]!.chains.find((c) => c.oldName.toLowerCase() === REPO.toLowerCase())!;
+			expect(chain.phase).toBe("finished");
+
+			await b.close();
+			await a.close();
+		} finally {
+			// On a hang (the timeout), the daemon's captured lines and the fake's misses are
+			// the only view into where it stuck — dump them before tearing down.
+			console.error(`daemon lines (${daemon.lines.length}):\n${daemon.lines.slice(-25).join("\n")}`);
+			console.error(`fake misses: ${fake.misses.slice(-10).join("; ") || "none"}`);
+			console.error(`fake requests (last 20):\n${fake.requests.slice(-20).join("\n")}`);
+			await daemon.kill();
+			await fake.close();
+		}
+	});
+});

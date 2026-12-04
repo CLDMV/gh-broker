@@ -1,0 +1,239 @@
+/**
+ *
+ *	@Project: @cldmv/gh-broker
+ *	@Filename: src/core/verbs/scrub/destruction.ts
+ *	@Date: 2026-12-01T00:00:00-08:00 (1796112000)
+ *	@Author: Nate Corcoran <CLDMV>
+ *	@Email: <Shinrai@users.noreply.github.com>
+ *	-----
+ *	@Last modified by: Nate Corcoran <CLDMV> (Shinrai@users.noreply.github.com)
+ *	@Last modified time: 2026-12-02T00:00:00-08:00 (1796208000)
+ *	-----
+ *	@Copyright: Copyright (c) 2013-2026 Catalyzed Motivation Inc. All rights reserved.
+ *
+ */
+
+/**
+ * The destruction-set read (design #291 §3b, R4/M12): the broker reads what deleting the
+ * repo destroys, itself — the agent can't set or hide any of it, and the user's code is
+ * the acknowledgement. Pure: the Octokit client is injected, every request bounded by the
+ * caller's signal.
+ *
+ * This read covers every field of §3b: the repo GET's counts and flags, the projects
+ * list, releases and their assets, deploy keys, Actions artifacts, the repo/secret counts
+ * (repo, environment, Dependabot, Codespaces — counts only, never values), repository
+ * security advisories, and — via one GraphQL query — the PR, discussion and Packages
+ * counts. A field the API cannot answer stays `null`: the reserve result marks it "not
+ * yet read" instead of claiming a count, and the growth check compares only the fields
+ * both sides read. Array endpoints paginate until a short page, up to a cap past which
+ * the field reads as a lower bound... a lower bound understates a destruction set, so
+ * past the cap the field is `null` (marked) instead.
+ */
+
+import type { Octokit } from "@octokit/core";
+import { gql, gqlOptional, recordOf, req, withSignal, type Endpoints, type SignalOption } from "./rest.ts";
+
+export interface DestructionSet {
+	forks: number | null;
+	pullRequests: number | null;
+	discussions: number | null;
+	wiki: boolean;
+	projects: number | null;
+	releases: number | null;
+	releaseAssets: number | null;
+	packages: number | null;
+	pages: boolean;
+	actionsArtifacts: number | null;
+	securityAdvisories: number | null;
+	/** Whose values are lost for good — only the counts are ever recorded. */
+	secrets: { repo: number | null; environment: number | null; dependabot: number | null; codespaces: number | null };
+	deployKeys: number | null;
+	stars: number | null;
+	watchers: number | null;
+}
+
+const count = (v: unknown): number | null => (typeof v === "number" && Number.isSafeInteger(v) && v >= 0 ? v : null);
+
+const PAGE = 100;
+/** How many pages an array endpoint walks before the field reads as null (marked). */
+const PAGES = 10;
+
+/** Collect an array endpoint until a short page; past the cap the total is unknown (null). */
+/** The page-item extraction for an array route (the environments route wraps its items
+ * in `environments`); the checked narrowing (typeof) sits right here, in one place. */
+function destructItems(data: unknown): unknown[] {
+	if (Array.isArray(data)) return data;
+	if (typeof data !== "object" || data === null) return [];
+	const record = data as Record<string, unknown>; // the checked narrowing (typeof above)
+	const wrapped = record.environments;
+	return Array.isArray(wrapped) ? wrapped : [];
+}
+
+async function collectAll<R extends keyof Endpoints>(
+	octokit: Octokit,
+	route: R,
+	params: Endpoints[R]["parameters"] & SignalOption
+): Promise<unknown[] | null> {
+	const items: unknown[] = [];
+	for (let page = 1; page <= PAGES; page++) {
+		// The same spread-narrowing as collectList (rest.ts): TS cannot prove the spread of
+		// a generic params still satisfies the generic type.
+		const pageParams = { ...params, per_page: PAGE, page } as Endpoints[R]["parameters"] & SignalOption;
+		const res = await req(octokit, route, pageParams);
+		const pageItems = destructItems(res.data);
+		items.push(...pageItems);
+		if (pageItems.length < PAGE) return items;
+	}
+	return null; // past the cap: unknown, marked
+}
+
+/** A paginated count; past the cap, unknown (null). */
+async function countAll<R extends keyof Endpoints>(
+	octokit: Octokit,
+	route: R,
+	params: Endpoints[R]["parameters"] & SignalOption
+): Promise<number | null> {
+	const items = await collectAll(octokit, route, params);
+	return items === null ? null : items.length;
+}
+
+/** One GraphQL query's data, or undefined when the response carries errors or no data
+ * (the envelope's parse lives in the bridge's gql). */
+const graphql = (octokit: Octokit, query: string, variables: Record<string, unknown>): Promise<Record<string, unknown> | undefined> =>
+	gql(octokit, query, variables).then((envelope) => (envelope?.errors === undefined ? envelope?.data : undefined));
+
+const totalCount = (node: unknown): number | null => {
+	if (typeof node !== "object" || node === null) return null;
+	return count(gqlOptional(node as Record<string, unknown>, "totalCount"));
+};
+
+/**
+ * Read the destruction set for `owner/repo`. `repoId` selects the org secrets whose
+ * selected-repos list held the repo. Throws on any failed request — the caller refuses
+ * (a set it cannot read is a set it cannot show or compare).
+ */
+export async function readDestructionSet(
+	octokit: Octokit,
+	owner: string,
+	repo: string,
+	repoId: number,
+	opts: { signal?: AbortSignal } = {}
+): Promise<DestructionSet> {
+	const res = await req(octokit, "GET /repos/{owner}/{repo}", { owner, repo, ...withSignal(opts) });
+	const d = res.data; // the map's typed repo shape
+	const set: DestructionSet = {
+		forks: count(d.forks_count),
+		pullRequests: null,
+		discussions: null,
+		wiki: d.has_wiki === true,
+		projects: null,
+		releases: null,
+		releaseAssets: null,
+		packages: null,
+		pages: d.has_pages === true,
+		actionsArtifacts: null,
+		securityAdvisories: null,
+		secrets: { repo: null, environment: null, dependabot: null, codespaces: null },
+		deployKeys: null,
+		stars: count(d.stargazers_count),
+		watchers: count(d.subscribers_count)
+	};
+
+	// The counts with their own totals.
+	const artifacts = await req(octokit, "GET /repos/{owner}/{repo}/actions/artifacts", { owner, repo, per_page: 1, ...withSignal(opts) });
+	set.actionsArtifacts = count(artifacts.data.total_count);
+	const repoSecrets = await req(octokit, "GET /repos/{owner}/{repo}/actions/secrets", { owner, repo, per_page: 1, ...withSignal(opts) });
+	set.secrets.repo = count(repoSecrets.data.total_count);
+	const dependabotSecrets = await req(octokit, "GET /repos/{owner}/{repo}/dependabot/secrets", {
+		owner,
+		repo,
+		per_page: 1,
+		...withSignal(opts)
+	});
+	set.secrets.dependabot = count(dependabotSecrets.data.total_count);
+	const codespacesSecrets = await req(octokit, "GET /repos/{owner}/{repo}/codespaces/secrets", {
+		owner,
+		repo,
+		per_page: 1,
+		...withSignal(opts)
+	});
+	set.secrets.codespaces = count(codespacesSecrets.data.total_count);
+	const keys = await countAll(octokit, "GET /repos/{owner}/{repo}/keys", { owner, repo, ...withSignal(opts) });
+	set.deployKeys = keys;
+	const advisories = await countAll(octokit, "GET /repos/{owner}/{repo}/security-advisories", { owner, repo, ...withSignal(opts) });
+	set.securityAdvisories = advisories;
+
+	// Releases and their assets, from one walk.
+	const releaseItems = await collectAll(octokit, "GET /repos/{owner}/{repo}/releases", { owner, repo, ...withSignal(opts) });
+	if (releaseItems !== null) {
+		set.releases = releaseItems.length;
+		set.releaseAssets = releaseItems.reduce((sum: number, item) => {
+			const assets = recordOf(item)?.assets;
+			return sum + (Array.isArray(assets) ? assets.length : 0);
+		}, 0);
+	}
+
+	// Projects (only when they are on; off means zero).
+	if (d.has_projects === true) {
+		set.projects = await countAll(octokit, "GET /repos/{owner}/{repo}/projects", { owner, repo, ...withSignal(opts) });
+	} else {
+		set.projects = 0;
+	}
+
+	// Environment secrets: the sum of the per-environment counts (values are never read).
+	if (d.owner?.type === "Organization") {
+		const environments = (await collectAll(octokit, "GET /repos/{owner}/{repo}/environments", { owner, repo, ...withSignal(opts) })) ?? [];
+		let envSecrets = 0;
+		let complete = true;
+		for (const item of environments) {
+			const env = recordOf(item);
+			if (typeof env?.name !== "string") continue;
+			const envRes = await req(octokit, "GET /repos/{owner}/{repo}/environments/{environment_name}/secrets", {
+				owner,
+				repo,
+				environment_name: env.name,
+				per_page: 1,
+				...withSignal(opts)
+			});
+			const total = count(envRes.data.total_count);
+			if (total === null) {
+				complete = false;
+				break;
+			}
+			envSecrets += total;
+		}
+		set.secrets.environment = complete ? envSecrets : null;
+	}
+
+	// The GraphQL counts: PRs, discussions and Packages share the repository object.
+	const graph = await graphql(
+		octokit,
+		`
+			query ($owner: String!, $repo: String!) {
+				repository(owner: $owner, name: $repo) {
+					pullRequests {
+						totalCount
+					}
+					discussions {
+						totalCount
+					}
+					packages {
+						totalCount
+					}
+				}
+			}
+		`,
+		{ owner, repo }
+	);
+	if (graph) {
+		// The document's repository node: checked (a non-object is a mistyped read).
+		const repositoryRaw = gqlOptional(graph, "repository");
+		const repository = typeof repositoryRaw === "object" && repositoryRaw !== null ? (repositoryRaw as Record<string, unknown>) : undefined;
+		if (repository) {
+			set.pullRequests = totalCount(gqlOptional(repository, "pullRequests"));
+			set.discussions = totalCount(gqlOptional(repository, "discussions"));
+			set.packages = totalCount(gqlOptional(repository, "packages"));
+		}
+	}
+	return set;
+}

@@ -1,0 +1,764 @@
+/**
+ *
+ *	@Project: @cldmv/gh-broker
+ *	@Filename: tests/scrub-store.test.vitest.mts
+ *	@Date: 2026-12-01T00:00:00-08:00 (1796112000)
+ *	@Author: Nate Corcoran <CLDMV>
+ *	@Email: <Shinrai@users.noreply.github.com>
+ *	-----
+ *	@Last modified by: Nate Corcoran <CLDMV> (Shinrai@users.noreply.github.com)
+ *	@Last modified time: 2026-12-01T22:40:35-08:00 (1796193635)
+ *	-----
+ *	@Copyright: Copyright (c) 2013-2026 Catalyzed Motivation Inc. All rights reserved.
+ *
+ */
+
+/**
+ * The scrub store (design #291 §3a): file modes, the atomic write, the one mutex held
+ * across a synchronous write, the persisted clock floor, and the corrupt store failing
+ * closed for scrub alone. Plus the root reset and import commands, each starting a fresh
+ * cooldown.
+ */
+
+import { describe, it, expect, vi, beforeEach, afterEach, afterAll } from "vitest";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { dirname, join } from "node:path";
+import { ScrubStore, ensureStoreDirs, readScrubFile } from "../src/scrub/store.ts";
+import { ScrubService } from "../src/scrub/service.ts";
+import { emptyScrubState, parseScrubState, type ScrubState } from "../src/scrub/types.ts";
+import { scrubStatePath } from "../src/scrub/paths.ts";
+import { scrubCommand, writeScrubFile } from "../src/cli/scrub.ts";
+
+const ROOT = join(process.cwd(), "tmp", "scrub-store-tests");
+mkdirSync(ROOT, { recursive: true });
+let n = 0;
+
+/** A fresh case dir with an otp state path; the scrub store lands beside it. */
+function caseDir(): { dir: string; statePath: string; config: any } {
+	const dir = mkdtempSync(join(ROOT, `case-${n++}-`));
+	const statePath = join(dir, "scrub-state.json");
+	return { dir, statePath, config: { otp: { statePath: join(dir, "otp-state.json") } } };
+}
+
+const owner = (): { uid: number; gid: number } => ({ uid: process.getuid?.() ?? 0, gid: process.getgid?.() ?? 0 });
+
+const write = (path: string, state: ScrubState): void => writeScrubFile(path, state, owner());
+
+const DESTRUCTION_SET = {
+	forks: 0,
+	pullRequests: 1,
+	discussions: 0,
+	wiki: false,
+	projects: 0,
+	releases: 0,
+	releaseAssets: 0,
+	packages: 0,
+	pages: false,
+	actionsArtifacts: 0,
+	securityAdvisories: 0,
+	secrets: { repo: 0, environment: 0, dependabot: 0, codespaces: 0 },
+	deployKeys: 0,
+	stars: 2,
+	watchers: 2
+};
+
+/** A store holding one scrub, one chain with a session, and the open reservation. */
+const deepState = (): ScrubState => ({
+	version: 1,
+	clockFloorMs: 1000,
+	cooldownUntilMs: 0,
+	reservation: {
+		id: "r1",
+		kind: "open",
+		owner: "example-org",
+		repo: "repo",
+		repoId: 11,
+		agent: "repo",
+		connectionId: "c1",
+		session: "s1",
+		tokenHash: "h",
+		createdAt: "2026-12-01T12:00:00.000Z",
+		expiresAt: "2026-12-01T12:15:00.000Z",
+		scrubId: "scrub-1",
+		budgets: { transfersOut: 5 },
+		sessionLengthSeconds: 900,
+		continuation: false,
+		globalShare: 500,
+		destructionSet: DESTRUCTION_SET
+	},
+	scrubs: {
+		"scrub-1": {
+			scrubId: "scrub-1",
+			tokenHash: "h",
+			holdingLock: null,
+			chains: [
+				{
+					oldId: 11,
+					oldName: "example-org/repo",
+					newId: null,
+					maxNumber: 4,
+					agent: "repo",
+					phase: "snapshotted",
+					nextNumber: 1,
+					offset: 0,
+					halt: null,
+					nonce: "nonce-1",
+					sessions: [
+						{
+							openedAt: "2026-12-01T12:00:00.000Z",
+							expiresAt: "2026-12-01T12:15:00.000Z",
+							declared: { transfersOut: 5 },
+							remaining: { transfersOut: 5 }
+						}
+					],
+					snapshot: null,
+					destructionSet: DESTRUCTION_SET,
+					npmAck: null,
+					delete: { attempted: null, confirmed: null },
+					create: { attempted: null, confirmed: null },
+					movedOut: {},
+					rebuilt: {},
+					placeholders: [],
+					restoreKinds: {},
+					stepsAccepted: [7]
+				}
+			]
+		}
+	}
+});
+
+const mode = (path: string): number => statSync(path).mode & 0o777;
+
+beforeEach(() => {
+	vi.spyOn(console, "error").mockImplementation(() => {});
+	vi.spyOn(console, "log").mockImplementation(() => {});
+});
+afterEach(() => {
+	vi.restoreAllMocks();
+});
+afterAll(() => {
+	rmSync(ROOT, { recursive: true, force: true });
+});
+
+describe("the store file", () => {
+	it("creates the 0700 store folder and archive folder, and writes the state 0600", () => {
+		const { dir, statePath } = caseDir();
+		const store = new ScrubStore(statePath, () => 1000);
+		expect(mode(dir)).toBe(0o700);
+		expect(mode(join(dir, "archive"))).toBe(0o700);
+		store.write(emptyScrubState(1000));
+		expect(existsSync(statePath)).toBe(true);
+		expect(mode(statePath)).toBe(0o600);
+	});
+
+	it("creates and owns the store folder only when it must, plus the archive folder always", () => {
+		const { dir } = caseDir();
+		const theirs = owner();
+		// A folder the scrub store creates itself (a fresh host): 0700 and the service user's.
+		const fresh = join(dir, "fresh", "scrub-state.json");
+		ensureStoreDirs(fresh, theirs);
+		for (const d of [dirname(fresh), join(dirname(fresh), "archive")]) {
+			const st = statSync(d);
+			expect(st.mode & 0o777).toBe(0o700);
+			expect(st.uid).toBe(theirs.uid);
+			expect(st.gid).toBe(theirs.gid);
+		}
+		// A folder that already exists may hold other files (the OTP state, or, with a custom
+		// otp.statePath, the config and secrets): its mode and owner are never touched. Only
+		// the archive folder — always the store's own — is enforced.
+		const shared = join(dir, "shared");
+		mkdirSync(shared, { mode: 0o755 });
+		writeFileSync(join(shared, "config.json"), "{}");
+		const before = statSync(shared);
+		ensureStoreDirs(join(shared, "scrub-state.json"), theirs);
+		const after = statSync(shared);
+		expect(after.mode & 0o777).toBe(before.mode & 0o777);
+		expect(after.uid).toBe(before.uid);
+		expect(after.gid).toBe(before.gid);
+		const archive = statSync(join(shared, "archive"));
+		expect(archive.mode & 0o777).toBe(0o700);
+		expect(archive.uid).toBe(theirs.uid);
+		expect(archive.gid).toBe(theirs.gid);
+	});
+
+	it("reads a missing file as a fresh store whose cooldown already runs", () => {
+		const { statePath } = caseDir();
+		const store = new ScrubStore(statePath, () => 1000);
+		expect(store.read()).toEqual({
+			ok: true,
+			state: { version: 1, clockFloorMs: 1000, cooldownUntilMs: 1000 + 120_000, reservation: null, scrubs: {} }
+		});
+		store.write({ ...emptyScrubState(1000), cooldownUntilMs: 5000 });
+		expect(store.read()).toMatchObject({ ok: true, state: { cooldownUntilMs: 5000 } });
+	});
+
+	it("a freshly created store honors a configured cooldown", () => {
+		const { statePath } = caseDir();
+		const store = new ScrubStore(statePath, () => 1000, 300);
+		expect(store.read()).toMatchObject({ ok: true, state: { cooldownUntilMs: 1000 + 300_000 } });
+	});
+
+	it("reports a corrupt file and fails closed for scrub only", async () => {
+		const { statePath } = caseDir();
+		writeFileSync(statePath, "{ not json");
+		const store = new ScrubStore(statePath, () => 1000);
+		expect(store.read()).toMatchObject({ ok: false });
+		const service = new ScrubService(store);
+		for (const args of [{ action: "help" }, { action: "session_status" }, { action: "pending" }]) {
+			await expect(service.handle(args as Record<string, unknown>, { user: "repo" })).rejects.toThrow(/sudo gh-broker scrub reset/);
+		}
+		// A missing action is input validation, which comes first even on a corrupt store.
+		await expect(service.handle({}, { user: "repo" })).rejects.toThrow(/requires "action"/);
+		// A valid store that merely holds nothing still serves.
+		const good = new ScrubStore(caseDir().statePath, () => 1000);
+		await expect(new ScrubService(good).handle({ action: "help" }, { user: "repo" })).resolves.toBeTruthy();
+	});
+
+	it("refuses a file whose shape is wrong, not just unparseable JSON", () => {
+		const { statePath } = caseDir();
+		writeFileSync(statePath, JSON.stringify({ version: 2, clockFloorMs: 1, cooldownUntilMs: 0, reservation: null, scrubs: {} }));
+		expect(readScrubFile(statePath).status).toBe("corrupt");
+	});
+
+	it("reads an unreadable file as corrupt — the recovery is the same root command", () => {
+		const { statePath } = caseDir();
+		write(statePath, emptyScrubState(1000));
+		chmodSync(statePath, 0o000);
+		try {
+			expect(readScrubFile(statePath).status).toBe("corrupt");
+		} finally {
+			chmodSync(statePath, 0o600);
+		}
+	});
+
+	it("accepts a fully populated store and rejects an unknown phase or an empty open scrubId", () => {
+		expect(parseScrubState(deepState())).toBeDefined();
+		const badPhase = deepState();
+		(badPhase.scrubs!["scrub-1"]!.chains[0] as { phase: string }).phase = "bogus";
+		expect(parseScrubState(badPhase)).toBeUndefined();
+		const badId = deepState();
+		(badId.reservation as { scrubId: string }).scrubId = "";
+		expect(parseScrubState(badId)).toBeUndefined();
+	});
+
+	it("a failed write leaves the in-memory state as it was before, and the error reaches the caller", () => {
+		const { dir, statePath } = caseDir();
+		const store = new ScrubStore(statePath, () => 1000);
+		const before = store.read().state as ScrubState; // a fresh store: its creation cooldown
+		const next = { ...emptyScrubState(1000), cooldownUntilMs: 9000 };
+		rmSync(dir, { recursive: true, force: true }); // the store's directory is gone: the write cannot land
+		expect(() => store.write(next)).toThrow(/could not be saved/);
+		// Nothing unsaved is visible: read() serves the pre-write state, never the attempt.
+		expect(store.read()).toEqual({ ok: true, state: before });
+	});
+
+	it("a write refuses to clobber a file that changed since the store last read it", () => {
+		const { statePath } = caseDir();
+		const store = new ScrubStore(statePath, () => 1000);
+		expect(store.read().ok).toBe(true); // nothing on disk yet
+		write(statePath, { ...emptyScrubState(1000), cooldownUntilMs: 777 }); // a CLI reset landed meanwhile
+		expect(() => store.write(emptyScrubState(1000))).toThrow(/changed since it was last read/);
+		// The stale cache is dropped: the next read serves the file that is actually there,
+		// and a write after that re-read succeeds.
+		expect(store.read()).toMatchObject({ ok: true, state: { cooldownUntilMs: 777 } });
+		store.write({ ...emptyScrubState(1000), cooldownUntilMs: 888 });
+		expect(store.read()).toMatchObject({ ok: true, state: { cooldownUntilMs: 888 } });
+	});
+});
+
+describe("the store mutex", () => {
+	it("serializes sections across awaits, holding the mutex across the synchronous write", async () => {
+		const { statePath } = caseDir();
+		const store = new ScrubStore(statePath, () => 1000);
+		const seen: number[] = [];
+		const first = store.run(async () => {
+			const state = store.read().state as ScrubState;
+			seen.push(1);
+			await new Promise((r) => setTimeout(r, 20)); // another section would interleave here without the mutex
+			store.write({ ...state, cooldownUntilMs: 111 });
+			return "first";
+		});
+		const second = store.run(async () => {
+			const state = store.read().state as ScrubState;
+			seen.push(2);
+			store.write({ ...state, cooldownUntilMs: 222 });
+			return "second";
+		});
+		expect(await Promise.all([first, second])).toEqual(["first", "second"]);
+		// The second section started only after the first completed its write: it read 111.
+		expect(seen).toEqual([1, 2]);
+		expect(store.read().state.cooldownUntilMs).toBe(222);
+	});
+
+	it("a throwing section does not wedge the mutex", async () => {
+		const { statePath } = caseDir();
+		const store = new ScrubStore(statePath, () => 1000);
+		await expect(store.run(() => Promise.reject(new Error("boom")))).rejects.toThrow("boom");
+		await expect(store.run(() => "still works")).resolves.toBe("still works");
+	});
+});
+
+describe("the clock floor", () => {
+	it("persists the highest wall time seen, and checks use the larger of floor and now", () => {
+		const { statePath } = caseDir();
+		let t = 5000;
+		const store = new ScrubStore(statePath, () => t);
+		store.write(emptyScrubState(t));
+		t = 9000;
+		store.write(emptyScrubState(t));
+		expect(store.read().state.clockFloorMs).toBe(9000);
+		t = 2000; // the clock jumps back
+		store.write(emptyScrubState(t));
+		expect(store.read().state.clockFloorMs).toBe(9000);
+		expect(store.effectiveNow(store.read().state as ScrubState)).toBe(9000);
+	});
+});
+
+/** The CLI deps for one case: the real store reader/writer, logs captured. */
+function cliDeps(dir: string, now: number, hooks: { rename?: (from: string, to: string) => void } = {}) {
+	const logs: string[] = [];
+	const writes: Array<[string, string]> = [];
+	return {
+		logs,
+		writes,
+		d: {
+			log: (line: string) => logs.push(line),
+			error: (line: string) => logs.push(`err: ${line}`),
+			now: () => now,
+			readStore: (path: string) => readScrubFile(path),
+			// The real writer, so the compare-and-swap before the rename is exercised.
+			writeStore: (path: string, state: ScrubState, expected: string, aside?: string) => {
+				writes.push([path, expected]);
+				writeScrubFile(path, state, owner(), { expected, ...(aside ? { aside } : {}) });
+			},
+			rename: (from: string, to: string) => (hooks.rename ? hooks.rename(from, to) : renameSync(from, to)),
+			readArchive: (path: string) => readFileSync(path, "utf8")
+		}
+	};
+}
+
+describe("root reset and import", () => {
+	it("reset moves the previous store aside and starts a fresh cooldown", () => {
+		const { dir, statePath, config } = caseDir();
+		write(statePath, { ...emptyScrubState(1000), cooldownUntilMs: 0, scrubs: {} });
+		const { d, logs, writes } = cliDeps(dir, 50_000);
+		expect(scrubCommand("reset", [], config, d)).toBe(0);
+		const state = readScrubFile(statePath).state;
+		expect(state.clockFloorMs).toBe(50_000);
+		expect(state.cooldownUntilMs).toBe(50_000 + 120_000); // the default 120 s cooldown
+		expect(state.scrubs).toEqual({});
+		const aside = logs.find((l) => l.includes("moved the previous scrub state to"));
+		expect(aside).toMatch(/\.bak$/);
+		expect(existsSync(aside!.match(/to (\S+)/)![1]!)).toBe(true);
+		// The write's compare-and-swap is aimed at "missing": the old store moved aside.
+		expect(writes).toEqual([[statePath, "missing"]]);
+	});
+
+	it("reset never lowers the clock floor, even over a store that saw a later wall time", () => {
+		const { dir, statePath, config } = caseDir();
+		write(statePath, { ...emptyScrubState(500_000), cooldownUntilMs: 0 }); // the old store saw 500 s
+		const { d } = cliDeps(dir, 50_000); // the clock has since jumped back to 50 s
+		expect(scrubCommand("reset", [], config, d)).toBe(0);
+		expect(readScrubFile(statePath).state.clockFloorMs).toBe(500_000);
+	});
+
+	it("reset on a corrupt file moves it aside and says so", () => {
+		const { dir, statePath, config } = caseDir();
+		writeFileSync(statePath, "garbage");
+		const { d, logs } = cliDeps(dir, 50_000);
+		expect(scrubCommand("reset", [], config, d)).toBe(0);
+		expect(logs.join("\n")).toMatch(/it was corrupt/);
+		expect(readScrubFile(statePath).status).toBe("ok");
+	});
+
+	it("reset with no store file just starts fresh", () => {
+		const { dir, statePath, config } = caseDir();
+		const { d, logs } = cliDeps(dir, 50_000);
+		expect(scrubCommand("reset", [], config, d)).toBe(0);
+		expect(logs.join("\n")).toMatch(/no scrub state file/);
+		expect(readScrubFile(statePath).status).toBe("ok");
+	});
+
+	it("import restores a moved-aside store, bumps the floor and restarts the cooldown", () => {
+		const { dir, statePath, config } = caseDir();
+		const saved = join(dir, "saved.json");
+		write(saved, { ...emptyScrubState(1000), cooldownUntilMs: 42, scrubs: {} });
+		write(statePath, emptyScrubState(1000));
+		const { d } = cliDeps(dir, 90_000);
+		expect(scrubCommand("import", [saved], config, d)).toBe(0);
+		const state = readScrubFile(statePath).state;
+		expect(state.clockFloorMs).toBe(90_000); // the imported floor is bumped to now
+		expect(state.cooldownUntilMs).toBe(90_000 + 120_000); // a fresh cooldown, not the saved one
+	});
+
+	it("import takes the highest of the old store's floor, the imported floor and now", () => {
+		const { dir, statePath, config } = caseDir();
+		const saved = join(dir, "saved.json");
+		write(saved, { ...emptyScrubState(700_000), cooldownUntilMs: 42 }); // the imported store saw 700 s
+		write(statePath, { ...emptyScrubState(200_000), cooldownUntilMs: 0 }); // the live store saw 200 s
+		const { d } = cliDeps(dir, 90_000);
+		expect(scrubCommand("import", [saved], config, d)).toBe(0);
+		expect(readScrubFile(statePath).state.clockFloorMs).toBe(700_000);
+		// And with no readable live store, the imported floor and now are all there is.
+		rmSync(statePath);
+		const { d: d2 } = cliDeps(dir, 90_000);
+		expect(scrubCommand("import", [saved], config, d2)).toBe(0);
+		expect(readScrubFile(statePath).state.clockFloorMs).toBe(700_000);
+	});
+
+	it("import refuses a missing or corrupt file", () => {
+		const { dir, config } = caseDir();
+		const { d } = cliDeps(dir, 50_000);
+		expect(() => scrubCommand("import", [join(dir, "nope.json")], config, d)).toThrow(/does not exist/);
+		const corrupt = join(dir, "corrupt.json");
+		writeFileSync(corrupt, "garbage");
+		expect(() => scrubCommand("import", [corrupt], config, d)).toThrow(/not a valid scrub state file/);
+	});
+
+	it("import and reset refuse to clobber a state the daemon wrote after the command read it", () => {
+		const { dir, statePath, config } = caseDir();
+		const saved = join(dir, "saved.json");
+		write(saved, emptyScrubState(1000));
+		write(statePath, emptyScrubState(1000)); // a live store the command is about to replace
+		const daemonWrite = (): void => write(statePath, { ...emptyScrubState(1000), cooldownUntilMs: 777 });
+		// The broker writes while the command is still reading: for reset that is the store
+		// read, for import the source-file read (the store itself is never read before the
+		// replace check).
+		const { d } = cliDeps(dir, 50_000);
+		const racing = {
+			...d,
+			readStore: (path: string) => {
+				const reading = d.readStore(path);
+				daemonWrite();
+				return reading;
+			}
+		};
+		expect(() => scrubCommand("reset", [], config, racing)).toThrow(/changed while this command ran/);
+		// reset aborted before its destructive step, so the daemon's state is still there.
+		expect(readScrubFile(statePath).state.cooldownUntilMs).toBe(777);
+		expect(() => scrubCommand("import", [saved], config, racing)).toThrow(/changed while this command ran/);
+		expect(readScrubFile(statePath).state.cooldownUntilMs).toBe(777);
+	});
+
+	it("reset names the moved-aside store when the broker wins the write race", () => {
+		const { dir, statePath, config } = caseDir();
+		write(statePath, emptyScrubState(1000)); // a live store the command moves aside
+		const daemonWrite = (): void => write(statePath, { ...emptyScrubState(1000), cooldownUntilMs: 777 });
+		// The broker writes right after the move-aside rename: the write's compare-and-swap
+		// then refuses, and the refusal names the .bak the old store sits at.
+		const { d } = cliDeps(dir, 50_000, {
+			rename: (from, to) => {
+				renameSync(from, to);
+				daemonWrite();
+			}
+		});
+		const err = (() => {
+			try {
+				scrubCommand("reset", [], config, d);
+				throw new Error("expected a refusal");
+			} catch (e) {
+				return e as Error;
+			}
+		})();
+		expect(err.message).toMatch(/changed while this command ran/);
+		const bak = err.message.match(/moved to (\S+) and can be restored/)![1]!;
+		expect(bak).toMatch(/\.bak$/);
+		expect(existsSync(bak)).toBe(true);
+		expect(err.message).toContain(`sudo gh-broker scrub import ${bak}`);
+		// The broker's own file was not clobbered, and the command wrote nothing.
+		expect(readScrubFile(statePath).state.cooldownUntilMs).toBe(777);
+	});
+
+	it("reset and import honor a configured cooldown", () => {
+		const { dir, statePath, config } = caseDir();
+		const cfg = { ...config, scrub: { cooldownSeconds: 300 } };
+		const { d } = cliDeps(dir, 50_000);
+		expect(scrubCommand("reset", [], cfg, d)).toBe(0);
+		expect(readScrubFile(statePath).state.cooldownUntilMs).toBe(50_000 + 300_000);
+	});
+});
+
+describe("the archive's integrity", () => {
+	it("appendArchive fails on a corrupt archive instead of silently replacing it", () => {
+		const { dir, statePath } = caseDir();
+		ensureStoreDirs(statePath);
+		const store = new ScrubStore(statePath);
+		mkdirSync(join(dir, "archive"), { recursive: true });
+		writeFileSync(join(dir, "archive", `${encodeURIComponent("example-org/repo")}.json`), "{ not json");
+		expect(() =>
+			store.appendArchive("example-org/repo", {
+				originalNumber: 4,
+				nodeId: "I_a",
+				title: "t",
+				body: null,
+				state: "open",
+				createdAt: null,
+				closedAt: null,
+				labels: [],
+				comments: [],
+				archivedAt: "2026-12-01T12:00:00Z"
+			})
+		).toThrow(/is unreadable/);
+		// The corrupt file is untouched: the archive is the only copy of deleted issues.
+		expect(readFileSync(join(dir, "archive", `${encodeURIComponent("example-org/repo")}.json`), "utf8")).toBe("{ not json");
+	});
+});
+
+describe("the chain parse", () => {
+	it("a chain without a nonce, with a bogus halt, or with a malformed movedOut entry fails closed", () => {
+		const base = deepState();
+		const chain = base.scrubs["scrub-1"]!.chains[0]!;
+		// A missing nonce would leave the markers forgeable: the store rejects the file.
+		const noNonce = { ...chain, nonce: "" };
+		expect(parseScrubState({ ...base, scrubs: { "scrub-1": { ...base.scrubs["scrub-1"]!, chains: [noNonce] } } })).toBeUndefined();
+		// A halt record off the design's shape rejects the file too.
+		const badHalt = { ...chain, halt: { at: "x", kind: "alien" } };
+		expect(parseScrubState({ ...base, scrubs: { "scrub-1": { ...base.scrubs["scrub-1"]!, chains: [badHalt] } } })).toBeUndefined();
+		// A movedOut entry with a string original number rejects the file.
+		const badMoved = { ...chain, movedOut: { "node-1": { originalNumber: "1", resolution: "in-holding" } } };
+		expect(parseScrubState({ ...base, scrubs: { "scrub-1": { ...base.scrubs["scrub-1"]!, chains: [badMoved] } } })).toBeUndefined();
+		// A valid halt parses through with its fields intact.
+		const halt = { ...chain, halt: { at: "2026-12-01T12:00:00.000Z", reason: "r", kind: "foreign" as const, expected: 1, nodeId: "I_f" } };
+		const parsed = parseScrubState({ ...base, scrubs: { "scrub-1": { ...base.scrubs["scrub-1"]!, chains: [halt] } } });
+		expect(parsed?.scrubs["scrub-1"]?.chains[0]?.halt).toEqual({
+			at: "2026-12-01T12:00:00.000Z",
+			reason: "r",
+			kind: "foreign",
+			expected: 1,
+			nodeId: "I_f"
+		});
+	});
+});
+
+describe("root resume, resolve and show-archive", () => {
+	const T0 = Date.parse("2026-12-01T12:00:00.000Z");
+	const iso = (ms: number): string => new Date(ms).toISOString();
+
+	/** A store with one scrub whose chain is in the phase given, halted as given. */
+	const stateWith = (over: Record<string, unknown> = {}): ScrubState => {
+		const base = deepState();
+		const scrub = base.scrubs["scrub-1"]!;
+		return {
+			...base,
+			reservation: null,
+			scrubs: {
+				"scrub-1": {
+					...scrub,
+					chains: [
+						{
+							oldId: 11,
+							oldName: "example-org/repo",
+							newId: 42,
+							maxNumber: 7,
+							agent: "repo",
+							phase: "created",
+							nextNumber: 1,
+							offset: 0,
+							halt: null,
+							nonce: "nonce-1",
+							halt: null,
+							nonce: "nonce-1",
+							sessions: [],
+							snapshot: null,
+							destructionSet: DESTRUCTION_SET,
+							npmAck: null,
+							delete: { attempted: iso(T0), confirmed: iso(T0) },
+							create: { attempted: iso(T0), confirmed: iso(T0) },
+							movedOut: {},
+							rebuilt: {},
+							placeholders: [],
+							restoreKinds: {},
+							stepsAccepted: [],
+							...over
+						}
+					]
+				}
+			}
+		};
+	};
+
+	it("resume --accept-shift for a foreign issue moves nextNumber past it and raises offset", () => {
+		const { statePath, config } = caseDir();
+		const at = iso(T0);
+		write(
+			statePath,
+			stateWith({
+				halt: { at, reason: "issue #1 in the new repo is not ours", kind: "foreign", expected: 1, nodeId: "I_foreign" }
+			})
+		);
+		const { d, logs } = cliDeps(statePath, T0);
+		expect(scrubCommand("resume", ["example-org/repo", "--accept-shift"], config, d)).toBe(0);
+		const chain = readScrubFile(statePath).state.scrubs!["scrub-1"]!.chains[0]!;
+		expect(chain.halt).toBeNull();
+		expect(chain.nextNumber).toBe(2); // past the foreign issue
+		expect(chain.offset).toBe(1);
+		const manual = readFileSync(join(dirname(statePath), "manual.md"), "utf8");
+		expect(manual).toContain("number 1 is a foreign issue (node I_foreign) — accepted shift +1; offset 1, nextNumber 2");
+		// The foreign node is recorded durably, not just in the cleared halt.
+		expect(readScrubFile(statePath).state.scrubs!["scrub-1"]!.chains[0]!.foreign).toEqual([
+			{ nodeId: "I_foreign", number: 1, at: iso(T0) }
+		]);
+		expect(logs.join("\n")).toContain("resumed example-org/repo");
+	});
+
+	it("resume --accept-shift for our own issue landing elsewhere records it with the shift", () => {
+		const { statePath, config } = caseDir();
+		const at = iso(T0);
+		write(
+			statePath,
+			stateWith({
+				halt: {
+					at,
+					reason: "the transfer back of #4 landed on #5, not #1",
+					kind: "shift",
+					intent: "transfer-back",
+					expected: 1,
+					landed: 5,
+					nodeId: "node-4",
+					originalNumber: 4
+				},
+				movedOut: { "pending:node-4": { originalNumber: 4, resolution: "in-holding", createdAt: at } }
+			})
+		);
+		const { d } = cliDeps(statePath, T0);
+		expect(scrubCommand("resume", ["example-org/repo", "--accept-shift"], config, d)).toBe(0);
+		const chain = readScrubFile(statePath).state.scrubs!["scrub-1"]!.chains[0]!;
+		expect(chain.halt).toBeNull();
+		expect(chain.offset).toBe(1); // landed 5 − original 4
+		expect(chain.nextNumber).toBe(6); // landed + 1
+		expect(chain.movedOut["node-4"]).toEqual({
+			originalNumber: 4,
+			resolution: "transferred-back",
+			createdAt: iso(T0), // the record's own creation time is preserved (not clobbered)
+			landedNumber: 5
+		});
+		expect(chain.movedOut["pending:node-4"]).toBeUndefined();
+	});
+
+	it("resume --after-squat clears only a squatter halt; the wrong mode is refused", () => {
+		const { statePath, config } = caseDir();
+		write(statePath, stateWith({ halt: { at: iso(T0), reason: "the chain's name is held by a squatter (id 99)", kind: "squat" } }));
+		const { d } = cliDeps(statePath, T0);
+		expect(() => scrubCommand("resume", ["example-org/repo", "--accept-shift"], config, d)).toThrow(/squatter halt.*--after-squat/);
+		expect(scrubCommand("resume", ["example-org/repo", "--after-squat"], config, d)).toBe(0);
+		expect(readScrubFile(statePath).state.scrubs!["scrub-1"]!.chains[0]!.halt).toBeNull();
+	});
+
+	it("resume refuses a chain that is not halted, and the CAS refuses a racing write", () => {
+		const { statePath, config } = caseDir();
+		write(statePath, stateWith());
+		const { d } = cliDeps(statePath, T0);
+		expect(() => scrubCommand("resume", ["example-org/repo", "--accept-shift"], config, d)).toThrow(/not halted/);
+		// The compare-and-swap: the file changed between the read and the write.
+		const at = iso(T0);
+		write(statePath, stateWith({ halt: { at, reason: "x", kind: "foreign", expected: 1, nodeId: "I_f" }, nextNumber: 9 }));
+		const racing = cliDeps(statePath, T0);
+		racing.d.writeStore = (path, state, expected) => {
+			// Simulate a broker write landing between the command's read and its write.
+			writeScrubFile(path, { ...state, cooldownUntilMs: 5_000 }, owner());
+			writeScrubFile(path, state, owner(), { expected });
+		};
+		expect(() => scrubCommand("resume", ["example-org/repo", "--accept-shift"], config, racing.d)).toThrow(
+			/changed while this command ran|could not be saved/
+		);
+	});
+
+	it("resolve --adopted records the pending record in holding; --not-transferred drops it", () => {
+		const { statePath, config } = caseDir();
+		const at = iso(T0);
+		write(statePath, stateWith({ movedOut: { "pending:node-4": { originalNumber: 4, resolution: "in-holding", createdAt: at } } }));
+		const { d } = cliDeps(statePath, T0);
+		expect(() => scrubCommand("resolve", ["example-org/repo", "node-4"], config, d)).toThrow(/one outcome/);
+		expect(scrubCommand("resolve", ["example-org/repo", "node-4", "--adopted", "node-4-adopted"], config, d)).toBe(0);
+		let chain = readScrubFile(statePath).state.scrubs!["scrub-1"]!.chains[0]!;
+		expect(chain.movedOut["node-4-adopted"]).toEqual({ originalNumber: 4, resolution: "in-holding", createdAt: at });
+		expect(chain.movedOut["pending:node-4"]).toBeUndefined();
+		// And the drop path, on a fresh pending record.
+		write(statePath, stateWith({ movedOut: { "pending:node-5": { originalNumber: 5, resolution: "in-holding", createdAt: at } } }));
+		expect(scrubCommand("resolve", ["example-org/repo", "node-5", "--not-transferred"], config, d)).toBe(0);
+		chain = readScrubFile(statePath).state.scrubs!["scrub-1"]!.chains[0]!;
+		expect(chain.movedOut).toEqual({});
+		// No such record: refused.
+		expect(() => scrubCommand("resolve", ["example-org/repo", "node-9", "--not-transferred"], config, d)).toThrow(
+			/no pending transfer record/
+		);
+	});
+
+	it("show-archive prints the chain's archive file", () => {
+		const { dir, statePath, config } = caseDir();
+		write(statePath, stateWith());
+		mkdirSync(join(dir, "archive"), { recursive: true });
+		writeFileSync(
+			join(dir, "archive", `${encodeURIComponent("example-org/repo")}.json`),
+			JSON.stringify({ version: 1, chain: "example-org/repo", issues: [{ originalNumber: 4 }] }, null, "\t")
+		);
+		const { d, logs } = cliDeps(dir, T0);
+		expect(scrubCommand("show-archive", ["example-org/repo"], config, d)).toBe(0);
+		expect(logs.join("\n")).toContain('"originalNumber": 4');
+	});
+});
+
+describe("the chain archive", () => {
+	it("appends per issue at 0600, replaces on the same number, and reads back", () => {
+		const { dir, statePath } = caseDir();
+		ensureStoreDirs(statePath);
+		const store = new ScrubStore(statePath);
+		const path = store.archivePath("example-org/repo");
+		expect(path).toContain("example-org%2Frepo.json"); // no slash reaches the filesystem
+		store.appendArchive("example-org/repo", {
+			originalNumber: 4,
+			nodeId: "I_a",
+			title: "t",
+			body: "b",
+			state: "open",
+			createdAt: "2026-11-01T10:00:00Z",
+			closedAt: null,
+			labels: ["bug"],
+			comments: [{ id: 1, author: "alice", body: "c", createdAt: "2026-11-01T11:00:00Z" }],
+			archivedAt: "2026-12-01T12:00:00Z"
+		});
+		store.appendArchive("example-org/repo", {
+			originalNumber: 5,
+			nodeId: "I_b",
+			title: "t2",
+			body: null,
+			state: "closed",
+			createdAt: "2026-11-02T10:00:00Z",
+			closedAt: "2026-11-03T10:00:00Z",
+			labels: [],
+			comments: [],
+			archivedAt: "2026-12-01T12:00:00Z"
+		});
+		expect(statSync(path).mode & 0o777).toBe(0o600);
+		let archive = store.readArchive("example-org/repo")!;
+		expect(archive.issues).toHaveLength(2);
+		expect(archive.issues[0]!.comments[0]!.author).toBe("alice");
+		// The same original number replaces its record.
+		store.appendArchive("example-org/repo", {
+			originalNumber: 4,
+			nodeId: "I_a2",
+			title: "t",
+			body: "b",
+			state: "open",
+			createdAt: "2026-11-01T10:00:00Z",
+			closedAt: null,
+			labels: [],
+			comments: [],
+			archivedAt: "2026-12-01T12:30:00Z"
+		});
+		archive = store.readArchive("example-org/repo")!;
+		expect(archive.issues).toHaveLength(2);
+		expect(archive.issues.find((i) => i.originalNumber === 4)!.nodeId).toBe("I_a2");
+		// A chain with no archive reads undefined.
+		expect(store.readArchive("example-org/other")).toBeUndefined();
+		// The archive dir is 0700.
+		expect(statSync(join(dir, "archive")).mode & 0o777).toBe(0o700);
+	});
+});
+
+describe("the store path", () => {
+	it("lands next to the OTP state file", () => {
+		expect(scrubStatePath({ otp: { statePath: "/var/lib/gh-broker/otp-state.json" } })).toBe("/var/lib/gh-broker/scrub-state.json");
+		expect(scrubStatePath({})).toBe("/var/lib/gh-broker/scrub-state.json");
+	});
+});

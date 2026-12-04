@@ -33,6 +33,7 @@
 
 import { describe, expect, it } from "vitest";
 import { readdirSync, readFileSync } from "node:fs";
+import ts from "typescript";
 import { dirname, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import pkg from "../package.json" with { type: "json" };
@@ -108,11 +109,66 @@ function stripComments(source: string): string {
 }
 
 /** Every static + dynamic import specifier in a source file, comments excluded. */
+/** The runtime import specifiers of a source file, parsed with the TypeScript AST (the
+ * round-3 review): a statement counts as a runtime edge unless it is a whole
+ * `import type`/`export type` declaration, or every one of its specifiers is marked
+ * `type` (an inline type-only import like `import { type X, y }` still carries `y`).
+ * A dynamic `import()` and `require()` count as runtime edges; a `typeof` guard does
+ * not, and never hides the imports after it. */
 function importedSpecifiers(source: string): string[] {
+	const sourceFile = ts.createSourceFile("boundary.ts", source, ts.ScriptTarget.Latest, true, ts.ScriptKind.TS);
 	const specs: string[] = [];
-	for (const m of stripComments(source).matchAll(/(?:\bfrom\s*|\bimport\s*|\bimport\s*\(\s*)["']([^"']+)["']/g)) {
-		specs.push(m[1]);
-	}
+	const visit = (node: ts.Node): void => {
+		if (ts.isImportDeclaration(node) && node.moduleSpecifier && ts.isStringLiteral(node.moduleSpecifier)) {
+			// A side-effect import (`import "./x.ts"`) has no clause at all — it IS a runtime
+			// edge. A whole `import type …` declaration is erased. Under Node's
+			// --experimental-strip-types an inline type-only specifier still loads the
+			// module (`import { type X } from "y"` strips to `import {} from "y"`), so ANY
+			// named/default import counts as a runtime edge, type markers and all.
+			const clause = node.importClause;
+			if (clause?.isTypeOnly) return;
+			specs.push(node.moduleSpecifier.text);
+			return;
+		}
+		if (
+			ts.isImportEqualsDeclaration(node) &&
+			node.moduleReference &&
+			ts.isExternalModuleReference(node.moduleReference) &&
+			ts.isStringLiteral(node.moduleReference.expression)
+		) {
+			// `import x = require("y")`: a runtime edge (it is an assignment, not a type).
+			specs.push(node.moduleReference.expression.text);
+			return;
+		}
+		if (ts.isExportDeclaration(node) && node.moduleSpecifier && ts.isStringLiteral(node.moduleSpecifier)) {
+			if (node.isTypeOnly) return; // `export type { X } from "y"`: erased
+			const named = node.exportClause;
+			if (named && ts.isNamedExports(named) && named.elements.length > 0 && named.elements.every((e) => e.isTypeOnly)) return;
+			specs.push(node.moduleSpecifier.text); // a runtime re-export
+			return;
+		}
+		if (
+			ts.isCallExpression(node) &&
+			node.expression.kind === ts.SyntaxKind.ImportKeyword &&
+			node.arguments[0] &&
+			ts.isStringLiteral(node.arguments[0])
+		) {
+			specs.push(node.arguments[0].text); // a dynamic import(): a runtime edge
+			return;
+		}
+		if (
+			ts.isCallExpression(node) &&
+			ts.isIdentifier(node.expression) &&
+			node.expression.text === "require" &&
+			node.arguments[0] &&
+			ts.isStringLiteral(node.arguments[0])
+		) {
+			specs.push(node.arguments[0].text); // require(): a runtime edge
+			return;
+		}
+		ts.forEachChild(node, visit);
+	};
+	visit(sourceFile);
 	return specs;
 }
 
@@ -188,6 +244,32 @@ describe("the src/core library boundary", () => {
 		]) {
 			expect(files, name).toContain(join(coreDir, name));
 		}
+	});
+
+	it("a side-effect import is a runtime edge", () => {
+		expect(importedSpecifiers(`import "./x.ts";`)).toEqual(["./x.ts"]);
+	});
+
+	it("import x = require(y) is a runtime edge", () => {
+		expect(importedSpecifiers(`import x = require("some-pkg");`)).toEqual(["some-pkg"]);
+	});
+
+	it("an inline type-only specifier still LOADS the module under strip-types", () => {
+		// `import { type X } from "y"` strips to `import {} from "y"` — the module loads.
+		expect(importedSpecifiers(`import { type X } from "some-pkg";`)).toEqual(["some-pkg"]);
+		// Only a WHOLE import type/export type declaration is erased.
+		expect(importedSpecifiers(`import type { X } from "some-pkg";\nexport type { Y } from "other-pkg";`)).toEqual([]);
+	});
+
+	it("the AST checker: the shapes the regex missed", () => {
+		// A mixed import: at least one runtime specifier.
+		expect(importedSpecifiers(`import { type X, y } from "some-pkg";`)).toEqual(["some-pkg"]);
+		// A mixed export re-export: b is a runtime edge.
+		expect(importedSpecifiers(`export { type A, b } from "some-pkg";`)).toEqual(["some-pkg"]);
+		// A typeof guard followed by a dynamic import(): the import is still an edge.
+		expect(importedSpecifiers(`const looksLike = typeof x === "object";\nawait import("some-pkg");`)).toEqual(["some-pkg"]);
+		// A multi-line import: the specifier is still found.
+		expect(importedSpecifiers(`import {\n  type X,\n  y,\n} from "some-pkg";`)).toEqual(["some-pkg"]);
 	});
 
 	it("imports only node builtins, declared npm dependencies, and src/core-relative paths", () => {

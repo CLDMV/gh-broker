@@ -1,0 +1,1415 @@
+/**
+ *
+ *	@Project: @cldmv/gh-broker
+ *	@Filename: tests/scrub-actions.test.vitest.mts
+ *	@Date: 2026-12-02T00:00:00-08:00 (1796208000)
+ *	@Author: Nate Corcoran <CLDMV>
+ *	@Email: <Shinrai@users.noreply.github.com>
+ *	-----
+ *	@Last modified by: Nate Corcoran <CLDMV> (Shinrai@users.noreply.github.com)
+ *	@Last modified time: 2026-12-02T00:00:00-08:00 (1796208000)
+ *	-----
+ *	@Copyright: Copyright (c) 2013-2026 Catalyzed Motivation Inc. All rights reserved.
+ *
+ */
+
+/**
+ * The before-the-delete actions (design #291 §4b) over a chain already in the snapshotted
+ * phase: the settings_snapshot retake with its access-granting intersection, holding_labels
+ * (create-if-absent, paced), issue_transfer_out (the node check, the record, the phase
+ * transition, late issues), abort (the lowest original first, manual.md, the crash path
+ * back to moved-out), lock_release, and the budgets — decrements under the mutex before
+ * the upstream call, refunds only where nothing was proven written, the broker-wide pacer
+ * actually pacing the writes.
+ */
+
+import { describe, it, expect, vi, beforeEach, afterEach, afterAll } from "vitest";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { join } from "node:path";
+import { ScrubService } from "../src/scrub/service.ts";
+import { ScrubStore, readScrubFile } from "../src/scrub/store.ts";
+import { hashToken } from "../src/scrub/reservations.ts";
+import { type ChainRecord, type ScrubState } from "../src/scrub/types.ts";
+import { writeScrubFile } from "../src/cli/scrub.ts";
+import { GraphqlNoDataError, type ScrubGithub } from "../src/scrub/github.ts";
+
+const ROOT = join(process.cwd(), "tmp", "scrub-actions-tests");
+mkdirSync(ROOT, { recursive: true });
+let n = 0;
+
+const T0 = Date.parse("2026-12-01T12:00:00.000Z");
+const OWNER = { uid: process.getuid?.() ?? 0, gid: process.getgid?.() ?? 0 };
+const iso = (ms: number): string => new Date(ms).toISOString();
+
+/** The destruction set as the reads answer it (six fields read, the rest null). */
+const READ_SET = (over: Record<string, unknown> = {}) => ({
+	forks: 0,
+	pullRequests: null,
+	discussions: null,
+	wiki: false,
+	projects: 0,
+	releases: null,
+	releaseAssets: null,
+	packages: null,
+	pages: false,
+	actionsArtifacts: null,
+	securityAdvisories: null,
+	secrets: { repo: null, environment: null, dependabot: null, codespaces: null },
+	deployKeys: null,
+	stars: 2,
+	watchers: 2,
+	...over
+});
+
+const SNAPSHOT = {
+	takenAt: iso(T0),
+	kinds: {
+		meta: {},
+		features: {},
+		default_branch: "main",
+		merge: {},
+		labels: [{ name: "bug", color: "ff0000" }],
+		milestones: [{ title: "v1", state: "open" }],
+		custom_properties: [],
+		variables: {},
+		environments: [],
+		webhooks: [{ url: "https://example.com/hook" }],
+		collaborators: [{ login: "alice", role_name: "admin" }],
+		teams: [{ slug: "core", role_name: "push" }],
+		actions: {}
+	},
+	issueState: {},
+	orgSecretAccess: { actions: ["ORG_SECRET"], dependabot: [], variables: [] }
+};
+
+/** A chain in the snapshotted phase with one live session and the budgets to spend. */
+const chainFixture = (over: Partial<ChainRecord> = {}): ChainRecord => ({
+	oldId: 11,
+	oldName: "example-org/repo",
+	newId: null,
+	maxNumber: 7,
+	agent: "repo",
+	phase: "snapshotted",
+	nextNumber: 1,
+	offset: 0,
+	halt: null,
+	nonce: "nonce-1",
+	sessions: [
+		{
+			openedAt: iso(T0),
+			expiresAt: iso(T0 + 4_965_000),
+			declared: { transfersOut: 5, holdingMeta: 2, snapshot: 2, abortTransfers: 5 },
+			remaining: { transfersOut: 5, holdingMeta: 2, snapshot: 2, abortTransfers: 5 },
+			globalShare: 500
+		}
+	],
+	snapshot: SNAPSHOT,
+	destructionSet: READ_SET(),
+	npmAck: null,
+	delete: { attempted: null, confirmed: null },
+	create: { attempted: null, confirmed: null },
+	movedOut: {},
+	rebuilt: {},
+	placeholders: [],
+	restoreKinds: {},
+	stepsAccepted: [],
+	...over
+});
+
+/** A chain in the deleted phase (the delete confirmed), ready for repo_create. */
+/** The walk's budgets, as the deleted-phase fixture's session declares them. */
+const walkBudgets = {
+	transfersOut: 5,
+	holdingMeta: 2,
+	snapshot: 2,
+	abortTransfers: 5,
+	create: 1,
+	settings: 2,
+	transfersBack: 5,
+	rebuilds: 5,
+	rebuildComments: 5,
+	placeholders: 5,
+	placeholderDeletes: 5,
+	holdingDeletes: 5,
+	relinks: 5,
+	edits: 5
+};
+
+/** A chain in the deleted phase (the delete confirmed), ready for repo_create. */
+const deletedChain = (over: Partial<ChainRecord> = {}): ChainRecord =>
+	chainFixture({
+		phase: "deleted",
+		delete: { attempted: iso(T0), confirmed: iso(T0) },
+		create: { attempted: null, confirmed: null },
+		sessions: [
+			{
+				openedAt: iso(T0),
+				expiresAt: iso(T0 + 4_965_000),
+				declared: walkBudgets,
+				remaining: { ...walkBudgets },
+				globalShare: 500
+			}
+		],
+		...over
+	});
+
+const scrubFixture = (chains: ChainRecord[]): ScrubState => ({
+	version: 1,
+	clockFloorMs: T0,
+	cooldownUntilMs: 0,
+	reservation: null,
+	scrubs: {
+		"scrub-1": {
+			scrubId: "scrub-1",
+			tokenHash: hashToken("tok-1"),
+			holdingLock: { scrubId: "scrub-1", acquiredAt: iso(T0) },
+			chains
+		}
+	}
+});
+
+function harness(seedState: ScrubState | undefined = scrubFixture([chainFixture()])) {
+	const dir = mkdtempSync(join(ROOT, `case-${n++}-`));
+	const statePath = join(dir, "scrub-state.json");
+	const clock = { t: T0 };
+	const store = new ScrubStore(statePath, () => clock.t, 0);
+	const sleep = vi.fn(async (ms: number) => {
+		clock.t += ms;
+	});
+	const gate = { authorizeOnce: vi.fn(() => ({ otp: "single-use" as const })), lastScrubStep: vi.fn(() => 4242) };
+	const github: ScrubGithub = {
+		identity: vi.fn(async (fullName: string) => (fullName === "example-org/repo" ? { id: 11, fullName: "example-org/repo" } : undefined)),
+		identityById: vi.fn(async (id: number) => (id === 11 ? { id: 11, fullName: "example-org/repo" } : undefined)),
+		issueNodeById: vi.fn(async () => undefined),
+		findTransferredIssue: vi.fn(async () => undefined),
+		maxIssueNumber: vi.fn(async () => 7),
+		destructionSet: vi.fn(async () => READ_SET()),
+		readSnapshot: vi.fn(async () => ({ ...SNAPSHOT, kinds: { ...SNAPSHOT.kinds, labels: [{ name: "retake", color: "00ff00" }] } })),
+		allIssues: vi.fn(async () => ({ count: 2, lowest: 4 })),
+		issueNode: vi.fn(async () => ({ nodeId: "node-4", repoId: 11, createdAt: "2026-11-01T10:00:00Z" })),
+		transferIssueToHolding: vi.fn(async () => ({ nodeId: "node-4-in-holding", number: 1 })),
+		transferNode: vi.fn(async () => ({ number: 9, fullName: "example-org/repo" })),
+		repoNodeId: vi.fn(async () => "holding-node"),
+		holdingLabels: vi.fn(async () => []),
+		holdingMilestones: vi.fn(async () => []),
+		createHoldingLabel: vi.fn(async () => {}),
+		createHoldingMilestone: vi.fn(async () => {}),
+		holdingIssues: vi.fn(async () => 0),
+		holdingMarker: vi.fn(async () => ({ sha: "m1", content: { scrubId: "scrub-1", tokenHash: hashToken("tok-1") } })),
+		writeHoldingMarker: vi.fn(async () => {}),
+		deleteHoldingMarker: vi.fn(async () => {}),
+		repoDelete: vi.fn(async () => {}),
+		npmProvenance: vi.fn(async () => ({ provenance: false, packages: [] })),
+		repoFacts: vi.fn(async () => ({ id: 42, fullName: "example-org/repo", private: true, createdAt: iso(T0), hasDiscussions: false })),
+		actionsEnabled: vi.fn(async () => false),
+		quietRepo: vi.fn(async () => {}),
+		dependabotEnabled: vi.fn(async () => ({ securityUpdates: false, alerts: false })),
+		repoCreate: vi.fn(async () => ({ id: 42, fullName: "example-org/repo" })),
+		labels: vi.fn(async () => []),
+		milestones: vi.fn(async () => []),
+		createLabel: vi.fn(async () => {}),
+		createMilestone: vi.fn(async () => {})
+	};
+	const repoIds = { holdingId: 2, protectedIds: new Set([1, 2]) };
+	const service = new ScrubService(
+		store,
+		() => repoIds,
+		() => undefined,
+		{ gate, github, now: () => clock.t, sleep }
+	);
+	const caller = { user: "repo", connection: "c1a2b3c4d5e6f7a8" };
+	const call = (args: Record<string, unknown>, who: { user: string; connection?: string } = caller): Promise<unknown> =>
+		service.handle(args, who).then((o) => o.result);
+	/** Seed the store file directly (as the CLI would write it), then make the store re-read it. */
+	const seed = (state: ScrubState): void => {
+		writeScrubFile(statePath, state, OWNER);
+		store.read();
+	};
+	if (seedState !== undefined) seed(seedState);
+	const readState = (): ScrubState => readScrubFile(statePath).state;
+	return { dir, statePath, clock, store, sleep, gate, github, service, caller, call, seed, readState };
+}
+
+const actionArgs = (over: Record<string, unknown> = {}): Record<string, unknown> => ({ scrubToken: "tok-1", ...over });
+
+beforeEach(() => {
+	vi.spyOn(console, "log").mockImplementation(() => {});
+	vi.spyOn(console, "error").mockImplementation(() => {});
+});
+afterEach(() => {
+	vi.restoreAllMocks();
+});
+afterAll(() => {
+	rmSync(ROOT, { recursive: true, force: true });
+});
+
+describe("settings_snapshot", () => {
+	it("retakes the snapshot and intersects the access-granting kinds with the open-time one", async () => {
+		const h = harness();
+		// The retake reads a collaborator the open-time snapshot never had: it must not widen access.
+		(h.github.readSnapshot as ReturnType<typeof vi.fn>).mockResolvedValue({
+			...SNAPSHOT,
+			kinds: {
+				...SNAPSHOT.kinds,
+				labels: [{ name: "retake", color: "00ff00" }],
+				collaborators: [
+					{ login: "alice", role_name: "admin" },
+					{ login: "mallory", role_name: "admin" }
+				]
+			}
+		});
+		const out = (await h.call(actionArgs({ action: "settings_snapshot" }))) as {
+			retaken: boolean;
+			accessGranting?: Record<string, number>;
+		};
+		expect(out.retaken).toBe(true);
+		expect(out.accessGranting).toEqual({ collaborators: 1, teams: 1, webhooks: 1 });
+		const chain = h.readState().scrubs!["scrub-1"]!.chains[0]!;
+		expect((chain.snapshot!.kinds.collaborators as unknown[]).map((c) => (c as { login: string }).login)).toEqual(["alice"]);
+		expect((chain.snapshot!.kinds.labels as unknown[]).map((l) => (l as { name: string }).name)).toEqual(["retake"]); // the non-granting kinds replace
+		// The budget: one op spent on the live session.
+		expect(chain.sessions[0]!.remaining.snapshot).toBe(1);
+	});
+
+	it("a failed read refunds the op and leaves the snapshot as it was", async () => {
+		const h = harness();
+		(h.github.readSnapshot as ReturnType<typeof vi.fn>).mockRejectedValueOnce(new Error("502"));
+		await expect(h.call(actionArgs({ action: "settings_snapshot" }))).rejects.toThrow(/the snapshot read failed.*refunded/);
+		const chain = h.readState().scrubs!["scrub-1"]!.chains[0]!;
+		expect((chain.snapshot!.kinds.labels as unknown[]).map((l) => (l as { name: string }).name)).toEqual(["bug"]); // unchanged
+		expect(chain.sessions[0]!.remaining.snapshot).toBe(2); // refunded
+	});
+
+	it("refuses once a delete is recorded, and outside the snapshotted/moved-out phases", async () => {
+		const h = harness(scrubFixture([chainFixture({ phase: "moved-out", delete: { attempted: iso(T0), confirmed: null } })]));
+		await expect(h.call(actionArgs({ action: "settings_snapshot" }))).rejects.toThrow(/a delete is already recorded/);
+		// A phase outside snapshotted/moved-out, with no delete record: the phase refusal.
+		const h2 = harness(scrubFixture([chainFixture({ phase: "open" })]));
+		await expect(h2.call(actionArgs({ action: "settings_snapshot" }))).rejects.toThrow(/snapshotted or moved-out phase/);
+	});
+
+	it("a snapshot budget at zero refuses before anything runs (it spends through spendBudget)", async () => {
+		const h = harness(
+			scrubFixture([
+				chainFixture({
+					sessions: [
+						{
+							openedAt: iso(T0),
+							expiresAt: iso(T0 + 4_965_000),
+							declared: { snapshot: 1 },
+							remaining: { snapshot: 0 },
+							globalShare: 500
+						}
+					]
+				})
+			])
+		);
+		await expect(h.call(actionArgs({ action: "settings_snapshot" }))).rejects.toThrow(/snapshot budget is at zero/);
+		expect(h.github.readSnapshot).not.toHaveBeenCalled();
+	});
+
+	it("the retake never widens access: a raised permission keeps the lower one, a changed webhook keeps the open-time record", async () => {
+		const h = harness(
+			scrubFixture([
+				chainFixture({
+					snapshot: {
+						...SNAPSHOT,
+						kinds: {
+							...SNAPSHOT.kinds,
+							collaborators: [{ login: "alice", role_name: "read" }],
+							teams: [{ slug: "core", permission: "pull" }],
+							webhooks: [{ url: "https://example.com/hook", events: ["push"], active: true }]
+						}
+					}
+				})
+			])
+		);
+		(h.github.readSnapshot as ReturnType<typeof vi.fn>).mockResolvedValue({
+			...SNAPSHOT,
+			kinds: {
+				...SNAPSHOT.kinds,
+				collaborators: [{ login: "alice", role_name: "admin" }], // raised
+				teams: [{ slug: "core", permission: "push" }], // raised (the teams list gives `permission`)
+				webhooks: [{ url: "https://example.com/hook", events: ["push", "deployment"], active: true }] // changed
+			}
+		});
+		const out = (await h.call(actionArgs({ action: "settings_snapshot" }))) as { accessGranting?: Record<string, number> };
+		expect(out.accessGranting).toEqual({ collaborators: 1, teams: 1, webhooks: 1 });
+		const chain = h.readState().scrubs!["scrub-1"]!.chains[0]!;
+		expect(chain.snapshot!.kinds.collaborators).toEqual([{ login: "alice", role_name: "read" }]); // the lower permission
+		expect(chain.snapshot!.kinds.teams).toEqual([{ slug: "core", permission: "pull" }]);
+		expect(chain.snapshot!.kinds.webhooks).toEqual([{ url: "https://example.com/hook", events: ["push"], active: true }]);
+	});
+
+	it("a webhook that differs only in last_response keeps the retake's record — the comparison is on the config fields", async () => {
+		const h = harness(
+			scrubFixture([
+				chainFixture({
+					snapshot: {
+						...SNAPSHOT,
+						kinds: {
+							...SNAPSHOT.kinds,
+							webhooks: [{ url: "https://example.com/hook", events: ["push"], active: true, last_response: { status: 200 } }]
+						}
+					}
+				})
+			])
+		);
+		(h.github.readSnapshot as ReturnType<typeof vi.fn>).mockResolvedValue({
+			...SNAPSHOT,
+			kinds: {
+				...SNAPSHOT.kinds,
+				webhooks: [{ url: "https://example.com/hook", events: ["push"], active: true, last_response: { status: 500 } }] // only last_response differs
+			}
+		});
+		await h.call(actionArgs({ action: "settings_snapshot" }));
+		const chain = h.readState().scrubs!["scrub-1"]!.chains[0]!;
+		expect(chain.snapshot!.kinds.webhooks).toEqual([
+			{ url: "https://example.com/hook", events: ["push"], active: true, last_response: { status: 500 } }
+		]); // the retake's record, not the open-time one
+	});
+
+	it("a snapshot with custom roles names them in manual.md", async () => {
+		const h = harness(
+			scrubFixture([
+				chainFixture({
+					snapshot: {
+						...SNAPSHOT,
+						kinds: {
+							...SNAPSHOT.kinds,
+							collaborators: [{ login: "alice", role_name: "deployer" }],
+							teams: [{ slug: "core", permission: "triage" }]
+						}
+					}
+				})
+			])
+		);
+		(h.github.readSnapshot as ReturnType<typeof vi.fn>).mockResolvedValue({
+			...SNAPSHOT,
+			kinds: {
+				...SNAPSHOT.kinds,
+				collaborators: [{ login: "alice", role_name: "deployer" }],
+				teams: [{ slug: "core", permission: "triage" }]
+			}
+		});
+		await h.call(actionArgs({ action: "settings_snapshot" }));
+		const manual = readFileSync(join(h.dir, "manual.md"), "utf8");
+		expect(manual).toContain('custom role(s) "deployer"');
+		expect(manual).toContain("org-level");
+		// The retake's intersection kept the open-time record (the custom role is unreadable).
+		const chain = h.readState().scrubs!["scrub-1"]!.chains[0]!;
+		expect(chain.snapshot!.kinds.collaborators).toEqual([{ login: "alice", role_name: "deployer" }]);
+	});
+
+	it("the retake keeps the open-time lock/pin entries for issues it can no longer see", async () => {
+		const h = harness(
+			scrubFixture([
+				chainFixture({
+					snapshot: { ...SNAPSHOT, issueState: { "1": { locked: true, pinned: false }, "4": { locked: false, pinned: true } } }
+				})
+			])
+		);
+		// The retake sees only #1 (the rest already transferred out, state=all misses them).
+		(h.github.readSnapshot as ReturnType<typeof vi.fn>).mockResolvedValue({
+			...SNAPSHOT,
+			issueState: { "1": { locked: false, pinned: false } }
+		});
+		await h.call(actionArgs({ action: "settings_snapshot" }));
+		const chain = h.readState().scrubs!["scrub-1"]!.chains[0]!;
+		expect(chain.snapshot!.issueState).toEqual({ "1": { locked: false, pinned: false }, "4": { locked: false, pinned: true } });
+	});
+});
+
+describe("holding_labels", () => {
+	it("creates the snapshot's labels and milestones that holding lacks, paced", async () => {
+		const h = harness();
+		const out = (await h.call(actionArgs({ action: "holding_labels" }))) as { created: number };
+		expect(out.created).toBe(2);
+		expect(h.github.createHoldingLabel).toHaveBeenCalledWith({ name: "bug", color: "ff0000" });
+		expect(h.github.createHoldingMilestone).toHaveBeenCalledWith({ title: "v1", state: "open" });
+		// The writes were paced: the pacer slept before them (the 7.2 s interval at 500/h).
+		expect(h.sleep).toHaveBeenCalled();
+		const chain = h.readState().scrubs!["scrub-1"]!.chains[0]!;
+		expect(chain.sessions[0]!.remaining.holdingMeta).toBe(1);
+	});
+
+	it("skips what holding already has, and refunds a create that proved nothing was written", async () => {
+		const h = harness();
+		(h.github.holdingLabels as ReturnType<typeof vi.fn>).mockResolvedValue([{ name: "bug" }]);
+		(h.github.createHoldingMilestone as ReturnType<typeof vi.fn>).mockRejectedValueOnce(
+			Object.assign(new Error("already_exists"), { status: 422 })
+		);
+		await expect(h.call(actionArgs({ action: "holding_labels" }))).rejects.toThrow(/the milestone "v1" could not be created.*refunded/);
+		expect(h.github.createHoldingLabel).not.toHaveBeenCalled(); // the label was already there
+		const chain = h.readState().scrubs!["scrub-1"]!.chains[0]!;
+		expect(chain.sessions[0]!.remaining.holdingMeta).toBe(2); // refunded
+	});
+
+	it("runs in the snapshotted phase only, with the lock held", async () => {
+		const h = harness(scrubFixture([chainFixture({ phase: "moved-out" })]));
+		await expect(h.call(actionArgs({ action: "holding_labels" }))).rejects.toThrow(/snapshotted phase/);
+		const h2 = harness(scrubFixture([{ ...chainFixture() }]));
+		h2.seed({
+			...scrubFixture([chainFixture()]),
+			scrubs: { "scrub-1": { ...scrubFixture([chainFixture()]).scrubs!["scrub-1"]!, holdingLock: null } }
+		});
+		await expect(h2.call(actionArgs({ action: "holding_labels" }))).rejects.toThrow(/holding lock is not held/);
+	});
+
+	it("a partial write keeps the op spent — the refund is only for a call that created nothing", async () => {
+		const h = harness();
+		(h.github.createHoldingMilestone as ReturnType<typeof vi.fn>).mockRejectedValueOnce(
+			Object.assign(new Error("already_exists"), { status: 422 })
+		);
+		// The label create lands first (created = 1), then the milestone create proves
+		// refundable — but the op stays spent: something was written.
+		await expect(h.call(actionArgs({ action: "holding_labels" }))).rejects.toThrow(/1 item\(s\) were created first, so the op stays spent/);
+		const chain = h.readState().scrubs!["scrub-1"]!.chains[0]!;
+		expect(chain.sessions[0]!.remaining.holdingMeta).toBe(1); // not refunded
+	});
+});
+
+describe("issue_transfer_out", () => {
+	it("transfers the lowest open issue after checking its repository id, and records it", async () => {
+		const h = harness();
+		const out = (await h.call(actionArgs({ action: "issue_transfer_out" }))) as {
+			transferred: number;
+			numberInHolding: number;
+			phase: string;
+		};
+		expect(out).toMatchObject({ transferred: 4, numberInHolding: 1, phase: "snapshotted" });
+		expect(h.github.issueNode).toHaveBeenCalledWith("example-org/repo", 4);
+		expect(h.github.transferIssueToHolding).toHaveBeenCalledWith("node-4"); // the checked node id, not a re-read
+		const chain = h.readState().scrubs!["scrub-1"]!.chains[0]!;
+		expect(chain.movedOut["node-4-in-holding"]).toMatchObject({ originalNumber: 4, resolution: "in-holding" });
+		expect(chain.maxNumber).toBe(7);
+		expect(chain.sessions[0]!.remaining.transfersOut).toBe(4);
+	});
+
+	it("the broker-wide pacer spaces the writes: a second transfer waits the interval", async () => {
+		const h = harness();
+		(h.github.allIssues as ReturnType<typeof vi.fn>).mockResolvedValue({ count: 5, lowest: 4 });
+		(h.github.transferIssueToHolding as ReturnType<typeof vi.fn>).mockResolvedValue({ nodeId: "n1", number: 1 });
+		await h.call(actionArgs({ action: "issue_transfer_out" })); // the first write: no wait (cold pacer)
+		const sleepsBefore = (h.sleep as ReturnType<typeof vi.fn>).mock.calls.length;
+		await h.call(actionArgs({ action: "issue_transfer_out" })); // the second: the interval since the first
+		const waits = (h.sleep as ReturnType<typeof vi.fn>).mock.calls.slice(sleepsBefore).map((c) => c[0]);
+		expect(waits.some((ms) => ms === 7_200)).toBe(true); // 3600 s / 500 per hour
+	});
+
+	it("moves the chain to moved-out once the session repo has zero issues (closed ones count), and updates the marker", async () => {
+		const h = harness();
+		(h.github.allIssues as ReturnType<typeof vi.fn>)
+			.mockResolvedValueOnce({ count: 1, lowest: 4 })
+			.mockResolvedValueOnce({ count: 0, lowest: undefined });
+		const out = (await h.call(actionArgs({ action: "issue_transfer_out" }))) as { phase: string };
+		expect(out.phase).toBe("moved-out");
+		const chain = h.readState().scrubs!["scrub-1"]!.chains[0]!;
+		expect(chain.phase).toBe("moved-out");
+		// The phase change updated the marker, with the sha read at the write.
+		const [content, sha] = (h.github.writeHoldingMarker as ReturnType<typeof vi.fn>).mock.calls.at(-1)!;
+		expect(content).toMatchObject({ scrubId: "scrub-1", chains: [{ repo: "example-org/repo", phase: "moved-out" }] });
+		expect(sha).toBe("m1");
+		// The marker PUT is paced like the deletes: the node read is cold, then a 7.2 s
+		// interval before the transfer and another before the marker PUT.
+		const waits = (h.sleep as ReturnType<typeof vi.fn>).mock.calls.map((c) => c[0]);
+		expect(waits.filter((ms) => ms === 7_200)).toHaveLength(2);
+	});
+
+	it("a late issue in moved-out raises maxNumber", async () => {
+		const h = harness(
+			scrubFixture([chainFixture({ phase: "moved-out", movedOut: { "node-1": { originalNumber: 1, resolution: "in-holding" } } })])
+		);
+		(h.github.allIssues as ReturnType<typeof vi.fn>).mockResolvedValue({ count: 1, lowest: 9 });
+		(h.github.issueNode as ReturnType<typeof vi.fn>).mockResolvedValue({ nodeId: "node-9", repoId: 11 });
+		(h.github.transferIssueToHolding as ReturnType<typeof vi.fn>).mockResolvedValue({ nodeId: "node-9-in-holding", number: 2 });
+		await h.call(actionArgs({ action: "issue_transfer_out" }));
+		const chain = h.readState().scrubs!["scrub-1"]!.chains[0]!;
+		expect(chain.maxNumber).toBe(9);
+		expect(chain.phase).toBe("moved-out");
+	});
+
+	it("a node outside the chain's repo refunds and refuses", async () => {
+		const h = harness();
+		(h.github.issueNode as ReturnType<typeof vi.fn>).mockResolvedValue({ nodeId: "node-4", repoId: 99 });
+		await expect(h.call(actionArgs({ action: "issue_transfer_out" }))).rejects.toThrow(/repository is id 99, not the chain's old id 11/);
+		const chain = h.readState().scrubs!["scrub-1"]!.chains[0]!;
+		expect(chain.sessions[0]!.remaining.transfersOut).toBe(5); // refunded
+		expect(Object.keys(chain.movedOut)).toEqual([]);
+	});
+
+	it("a repo with zero open issues moves to moved-out without spending the budget", async () => {
+		const h = harness();
+		(h.github.allIssues as ReturnType<typeof vi.fn>).mockResolvedValue({ count: 0, lowest: undefined });
+		const out = (await h.call(actionArgs({ action: "issue_transfer_out" }))) as { transferred: number; phase: string };
+		expect(out).toMatchObject({ transferred: 0, phase: "moved-out" });
+		const chain = h.readState().scrubs!["scrub-1"]!.chains[0]!;
+		expect(chain.sessions[0]!.remaining.transfersOut).toBe(5);
+	});
+
+	it("a budget at zero refuses before anything runs", async () => {
+		const h = harness(
+			scrubFixture([
+				chainFixture({
+					sessions: [
+						{
+							openedAt: iso(T0),
+							expiresAt: iso(T0 + 4_965_000),
+							declared: { transfersOut: 1 },
+							remaining: { transfersOut: 0 },
+							globalShare: 500
+						}
+					]
+				})
+			])
+		);
+		await expect(h.call(actionArgs({ action: "issue_transfer_out" }))).rejects.toThrow(/transfersOut budget is at zero/);
+		expect(h.github.issueNode).not.toHaveBeenCalled();
+	});
+
+	it("a 5xx transfer leaves the budget spent and the pending record — the next call ADOPTS it", async () => {
+		const h = harness();
+		(h.github.allIssues as ReturnType<typeof vi.fn>)
+			.mockResolvedValueOnce({ count: 1, lowest: 4 }) // the first call's zero-check
+			.mockResolvedValueOnce({ count: 0, lowest: undefined }); // the second call's zero-check
+		(h.github.transferIssueToHolding as ReturnType<typeof vi.fn>).mockRejectedValueOnce(Object.assign(new Error("boom"), { status: 500 }));
+		// Not refundable: the raw error propagates, the op stays spent, the pre-record stands.
+		await expect(h.call(actionArgs({ action: "issue_transfer_out" }))).rejects.toThrow(/boom/);
+		let chain = h.readState().scrubs!["scrub-1"]!.chains[0]!;
+		// The pre-record is keyed by the SOURCE ISSUE'S node id (read before the spend).
+		expect(chain.movedOut["pending:node-4"]).toMatchObject({
+			originalNumber: 4,
+			resolution: "in-holding",
+			createdAt: "2026-11-01T10:00:00Z"
+		});
+		expect(chain.sessions[0]!.remaining.transfersOut).toBe(4); // spent — a 5xx proves nothing
+		// The next call adopts BY THE SOURCE NODE ID: node(id) resolves to the issue, and its
+		// repository is HOLDING (id 2) — the transfer kept the node id, so the record loses
+		// only its pending prefix. No orphan, and no `pending:` key survives.
+		(h.github.issueNodeById as ReturnType<typeof vi.fn>).mockResolvedValueOnce({ nodeId: "node-4", number: 1, repoDatabaseId: 2 });
+		const out = (await h.call(actionArgs({ action: "issue_transfer_out" }))) as { phase: string };
+		expect(out.phase).toBe("moved-out");
+		chain = h.readState().scrubs!["scrub-1"]!.chains[0]!;
+		expect(chain.phase).toBe("moved-out");
+		expect(chain.movedOut["node-4"]).toMatchObject({ originalNumber: 4, resolution: "in-holding", createdAt: "2026-11-01T10:00:00Z" });
+		expect(chain.movedOut["pending:node-4"]).toBeUndefined();
+	});
+
+	it("a transfer that minted a new node id is adopted by the fallback search", async () => {
+		const h = harness();
+		(h.github.allIssues as ReturnType<typeof vi.fn>).mockResolvedValue({ count: 2, lowest: 4 });
+		h.seed(
+			scrubFixture([
+				chainFixture({ movedOut: { "pending:node-4": { originalNumber: 4, resolution: "in-holding", createdAt: "2026-11-01T10:00:00Z" } } })
+			])
+		);
+		// node(id) does not resolve (the transfer minted a new node id); the fallback search
+		// finds the issue and the record is re-keyed to its real node id.
+		(h.github.findTransferredIssue as ReturnType<typeof vi.fn>).mockResolvedValueOnce({ nodeId: "real-node-4", number: 1 });
+		await h.call(actionArgs({ action: "issue_transfer_out" }));
+		const chain = h.readState().scrubs!["scrub-1"]!.chains[0]!;
+		expect(chain.movedOut["real-node-4"]).toMatchObject({ originalNumber: 4, resolution: "in-holding" });
+		expect(chain.movedOut["pending:node-4"]).toBeUndefined();
+	});
+
+	it("a pending record whose node still lives in the OLD repo was a transfer that never landed — dropped", async () => {
+		const h = harness();
+		(h.github.allIssues as ReturnType<typeof vi.fn>).mockResolvedValue({ count: 2, lowest: 4 });
+		h.seed(
+			scrubFixture([
+				chainFixture({ movedOut: { "pending:node-4": { originalNumber: 4, resolution: "in-holding", createdAt: "2026-11-01T10:00:00Z" } } })
+			])
+		);
+		// node(id) resolves to the issue still in the chain's old repo (id 11): provably no
+		// transfer landed — the record is dropped and the transfer proceeds normally.
+		(h.github.issueNodeById as ReturnType<typeof vi.fn>).mockResolvedValueOnce({ nodeId: "node-4", number: 4, repoDatabaseId: 11 });
+		await h.call(actionArgs({ action: "issue_transfer_out" }));
+		const chain = h.readState().scrubs!["scrub-1"]!.chains[0]!;
+		expect(chain.movedOut["pending:node-4"]).toBeUndefined();
+		expect(chain.movedOut["node-4-in-holding"]).toMatchObject({ originalNumber: 4, resolution: "in-holding" });
+	});
+
+	it("a stale node (the old repo lists a different number) HALTS instead of dropping", async () => {
+		const h = harness();
+		(h.github.allIssues as ReturnType<typeof vi.fn>).mockResolvedValue({ count: 2, lowest: 4 });
+		h.seed(
+			scrubFixture([
+				chainFixture({ movedOut: { "pending:node-4": { originalNumber: 4, resolution: "in-holding", createdAt: "2026-11-01T10:00:00Z" } } })
+			])
+		);
+		// node(id) resolves to the old repo but numbers the issue 9, not the recorded 4:
+		// stale GraphQL data — the record is not dropped on a guess.
+		(h.github.issueNodeById as ReturnType<typeof vi.fn>).mockResolvedValueOnce({ nodeId: "node-4", number: 9, repoDatabaseId: 11 });
+		await expect(h.call(actionArgs({ action: "issue_transfer_out" }))).rejects.toThrow(
+			/numbered 9, not the recorded original.*data is stale/
+		);
+		const chain = h.readState().scrubs!["scrub-1"]!.chains[0]!;
+		expect(chain.movedOut["pending:node-4"]).toMatchObject({ originalNumber: 4 }); // the record stands
+		expect(h.github.transferIssueToHolding).not.toHaveBeenCalled();
+	});
+
+	it("an unresolvable record HALTS the chain with a named reason — never a silent drop", async () => {
+		const h = harness();
+		(h.github.allIssues as ReturnType<typeof vi.fn>).mockResolvedValue({ count: 2, lowest: 4 });
+		h.seed(
+			scrubFixture([
+				chainFixture({ movedOut: { "pending:node-4": { originalNumber: 4, resolution: "in-holding", createdAt: "2026-11-01T10:00:00Z" } } })
+			])
+		);
+		// node(id) fails AND the search matches nothing: the transfer's outcome is unknown.
+		// The refusal names the root recovery command with the chain and the record.
+		await expect(h.call(actionArgs({ action: "issue_transfer_out" }))).rejects.toThrow(
+			/could not be adopted.*outcome is unknown.*sudo gh-broker scrub resolve example-org\/repo node-4/
+		);
+		let chain = h.readState().scrubs!["scrub-1"]!.chains[0]!;
+		expect(chain.movedOut["pending:node-4"]).toMatchObject({ originalNumber: 4 }); // the record stands
+		expect(h.github.transferIssueToHolding).not.toHaveBeenCalled(); // nothing runs past the halt
+		// An ambiguous search halts with its own reason.
+		const h2 = harness();
+		(h2.github.allIssues as ReturnType<typeof vi.fn>).mockResolvedValue({ count: 2, lowest: 4 });
+		h2.seed(
+			scrubFixture([
+				chainFixture({ movedOut: { "pending:node-4": { originalNumber: 4, resolution: "in-holding", createdAt: "2026-11-01T10:00:00Z" } } })
+			])
+		);
+		(h2.github.findTransferredIssue as ReturnType<typeof vi.fn>).mockRejectedValueOnce(
+			new Error("more than one holding issue came from repo id 11 — the adoption is ambiguous")
+		);
+		await expect(h2.call(actionArgs({ action: "issue_transfer_out" }))).rejects.toThrow(/could not be adopted.*ambiguous/);
+		chain = h2.readState().scrubs!["scrub-1"]!.chains[0]!;
+		expect(chain.movedOut["pending:node-4"]).toMatchObject({ originalNumber: 4 });
+	});
+});
+
+describe("abort", () => {
+	const seedWithIssues = (): ScrubState =>
+		scrubFixture([
+			chainFixture({
+				phase: "moved-out",
+				movedOut: { "node-a": { originalNumber: 4, resolution: "in-holding" }, "node-b": { originalNumber: 2, resolution: "in-holding" } }
+			})
+		]);
+
+	it("returns the lowest original number first, records it, and writes manual.md", async () => {
+		const h = harness(seedWithIssues());
+		const out = (await h.call(actionArgs({ action: "abort" }))) as { returned: number; numberAfterReturn: number; phase: string };
+		expect(out).toMatchObject({ returned: 2, numberAfterReturn: 9, phase: "moved-out" });
+		expect(h.github.transferNode).toHaveBeenCalledWith("node-b", 11); // the lowest original (2) first, to the OLD repo BY ID
+		const chain = h.readState().scrubs!["scrub-1"]!.chains[0]!;
+		expect(chain.movedOut["node-b"]).toEqual({ originalNumber: 2, resolution: "returned" });
+		expect(chain.sessions[0]!.remaining.abortTransfers).toBe(4);
+		const manual = readFileSync(join(h.dir, "manual.md"), "utf8");
+		expect(manual).toContain("issue #2 returned as #9 (references to #2 break)");
+	});
+
+	it("goes to aborted when nothing in-holding is left", async () => {
+		const h = harness(seedWithIssues());
+		(h.github.transferNode as ReturnType<typeof vi.fn>).mockResolvedValue({ number: 9 });
+		await h.call(actionArgs({ action: "abort" })); // node-b
+		const out = (await h.call(actionArgs({ action: "abort" }))) as { returned: number; phase: string };
+		expect(out).toMatchObject({ returned: 4, phase: "aborted" });
+		const chain = h.readState().scrubs!["scrub-1"]!.chains[0]!;
+		expect(chain.phase).toBe("aborted");
+		const [content] = (h.github.writeHoldingMarker as ReturnType<typeof vi.fn>).mock.calls.at(-1)!;
+		expect(content).toMatchObject({ chains: [{ repo: "example-org/repo", phase: "aborted" }] });
+	});
+
+	it("an abort with nothing to return takes a finished chain straight to aborted", async () => {
+		const h = harness();
+		const out = (await h.call(actionArgs({ action: "abort" }))) as { returned: number; phase: string };
+		expect(out.phase).toBe("aborted");
+	});
+
+	it("the crash path: a delete recorded as attempted whose repo still exists with zero issues goes back to moved-out", async () => {
+		const h = harness(
+			scrubFixture([
+				chainFixture({
+					phase: "moved-out",
+					delete: { attempted: iso(T0), confirmed: null },
+					movedOut: { "node-a": { originalNumber: 4, resolution: "in-holding" } }
+				})
+			])
+		);
+		(h.github.allIssues as ReturnType<typeof vi.fn>).mockResolvedValue({ count: 0, lowest: undefined }); // the crash check sees zero issues
+		await h.call(actionArgs({ action: "abort" }));
+		const chain = h.readState().scrubs!["scrub-1"]!.chains[0]!;
+		expect(chain.delete).toEqual({ attempted: null, confirmed: null }); // back to moved-out's record
+		expect(chain.movedOut["node-a"]).toEqual({ originalNumber: 4, resolution: "returned" });
+	});
+
+	it("the crash path refuses when the old id is gone (the delete landed) or issues remain", async () => {
+		const h = harness(scrubFixture([chainFixture({ phase: "moved-out", delete: { attempted: iso(T0), confirmed: null } })]));
+		(h.github.identityById as ReturnType<typeof vi.fn>).mockResolvedValue(undefined);
+		await expect(h.call(actionArgs({ action: "abort" }))).rejects.toThrow(/the delete landed.*crash recovery confirms it/);
+		const h2 = harness(scrubFixture([chainFixture({ phase: "moved-out", delete: { attempted: iso(T0), confirmed: null } })]));
+		(h2.github.allIssues as ReturnType<typeof vi.fn>).mockResolvedValue({ count: 3, lowest: 4 });
+		await expect(h2.call(actionArgs({ action: "abort" }))).rejects.toThrow(/does not go back to moved-out/);
+	});
+
+	it("refuses once the delete is confirmed", async () => {
+		const h = harness(scrubFixture([chainFixture({ phase: "deleted", delete: { attempted: iso(T0), confirmed: iso(T0) } })]));
+		await expect(h.call(actionArgs({ action: "abort" }))).rejects.toThrow(/the delete is confirmed/);
+	});
+
+	it("a failed transfer back refunds when nothing was proven written", async () => {
+		const h = harness(seedWithIssues());
+		(h.github.transferNode as ReturnType<typeof vi.fn>).mockRejectedValueOnce(Object.assign(new Error("not found"), { status: 404 }));
+		await expect(h.call(actionArgs({ action: "abort" }))).rejects.toThrow(/nothing was written, and the op is refunded/);
+		const chain = h.readState().scrubs!["scrub-1"]!.chains[0]!;
+		expect(chain.sessions[0]!.remaining.abortTransfers).toBe(5); // refunded
+	});
+
+	it("abort adopts a pending record and never transfers back by a pending key", async () => {
+		const h = harness(
+			scrubFixture([
+				chainFixture({
+					phase: "moved-out",
+					movedOut: {
+						"pending:node-4": { originalNumber: 4, resolution: "in-holding", createdAt: "2026-11-01T10:00:00Z" },
+						"node-b": { originalNumber: 2, resolution: "in-holding" }
+					}
+				})
+			])
+		);
+		// node(id) resolves to the issue in holding under the same id: the record unprefixed.
+		(h.github.issueNodeById as ReturnType<typeof vi.fn>).mockResolvedValueOnce({ nodeId: "node-4", number: 1, repoDatabaseId: 2 });
+		const out = (await h.call(actionArgs({ action: "abort" }))) as { returned: number };
+		expect(out.returned).toBe(2); // the lowest original first — and it is not a pending key
+		expect(h.github.transferNode).toHaveBeenCalledWith("node-b", 11);
+		const chain = h.readState().scrubs!["scrub-1"]!.chains[0]!;
+		expect(chain.movedOut["node-4"]).toMatchObject({ originalNumber: 4, resolution: "in-holding", createdAt: "2026-11-01T10:00:00Z" });
+		expect(chain.movedOut["pending:node-4"]).toBeUndefined();
+		// The next abort returns the adopted issue by its (stable) node id.
+		const out2 = (await h.call(actionArgs({ action: "abort" }))) as { returned: number };
+		expect(out2.returned).toBe(4);
+		expect(h.github.transferNode).toHaveBeenLastCalledWith("node-4", 11);
+	});
+
+	it("a delete that spends its code between abort's read and abort's section blocks the transfer", async () => {
+		const chainState = chainFixture({
+			phase: "moved-out",
+			movedOut: { "pending:node-b": { originalNumber: 2, resolution: "in-holding", createdAt: "2026-11-01T10:00:00Z" } }
+		});
+		const h = harness(scrubFixture([chainState]));
+		// A delete reservation is pending but NOT yet spent when abort reads...
+		const seed = scrubFixture([chainState]);
+		h.seed({
+			...seed,
+			reservation: {
+				id: "r-del",
+				kind: "delete",
+				owner: "example-org",
+				repo: "repo",
+				repoId: 11,
+				agent: "repo",
+				connectionId: "c1a2b3c4d5e6f7a8",
+				session: "sess-1",
+				tokenHash: hashToken("tok-1"),
+				createdAt: iso(T0),
+				expiresAt: iso(T0 + 900_000),
+				issueCount: 0,
+				npmProvenance: false,
+				destructionSet: READ_SET()
+			}
+		});
+		// ...and it spends its code while abort is between its read and its section (hooked
+		// on the adoption's GitHub call, which settles the pending record and writes the
+		// spent code).
+		(h.github.findTransferredIssue as ReturnType<typeof vi.fn>).mockImplementationOnce(async () => {
+			const state = h.readState();
+			const r = state.reservation!;
+			h.seed({ ...state, reservation: { ...r, spentAt: iso(h.clock.t) } });
+			return { nodeId: "node-b", number: 1 }; // the adoption settles the record
+		});
+		await expect(h.call(actionArgs({ action: "abort" }))).rejects.toThrow(/a delete is in flight/);
+		expect(h.github.transferNode).not.toHaveBeenCalled(); // nothing was transferred
+	});
+
+	it("the outside-the-mutex in-flight check writes nothing — an expired reservation survives a later halt", async () => {
+		const chainState = chainFixture({
+			phase: "moved-out",
+			movedOut: { "pending:node-b": { originalNumber: 2, resolution: "in-holding", createdAt: "2026-11-01T10:00:00Z" } }
+		});
+		const h = harness(scrubFixture([chainState]));
+		h.seed({
+			...scrubFixture([chainState]),
+			reservation: {
+				id: "r-del",
+				kind: "delete",
+				owner: "example-org",
+				repo: "repo",
+				repoId: 11,
+				agent: "repo",
+				connectionId: "c1a2b3c4d5e6f7a8",
+				session: "sess-1",
+				tokenHash: hashToken("tok-1"),
+				createdAt: iso(T0),
+				expiresAt: iso(T0 + 900_000), // long past
+				spentAt: iso(T0),
+				issueCount: 0,
+				npmProvenance: false,
+				destructionSet: READ_SET()
+			}
+		});
+		h.clock.t = T0 + 900_000 + 120_000 + 1; // expired: the check treats it as settled
+		// Abort's first check must NOT lapse it (that would write outside the mutex); the
+		// adoption halts on the unresolved record instead.
+		(h.github.issueNodeById as ReturnType<typeof vi.fn>).mockResolvedValueOnce(undefined);
+		(h.github.findTransferredIssue as ReturnType<typeof vi.fn>).mockRejectedValueOnce(
+			new Error("more than one holding issue came from repo id 11")
+		);
+		await expect(h.call(actionArgs({ action: "abort" }))).rejects.toThrow(/could not be adopted/);
+		const state = h.readState();
+		expect(state.reservation).toMatchObject({ id: "r-del", spentAt: iso(T0) }); // still on disk, unwritten
+		expect(state.cooldownUntilMs).toBe(0); // no lapse cooldown was written
+	});
+
+	it("an expired spent delete no longer blocks abort", async () => {
+		const h = harness(
+			scrubFixture([chainFixture({ phase: "moved-out", movedOut: { "node-b": { originalNumber: 2, resolution: "in-holding" } } })])
+		);
+		const seed = scrubFixture([
+			chainFixture({ phase: "moved-out", movedOut: { "node-b": { originalNumber: 2, resolution: "in-holding" } } })
+		]);
+		h.seed({
+			...seed,
+			reservation: {
+				id: "r-del",
+				kind: "delete",
+				owner: "example-org",
+				repo: "repo",
+				repoId: 11,
+				agent: "repo",
+				connectionId: "c1a2b3c4d5e6f7a8",
+				session: "sess-1",
+				tokenHash: hashToken("tok-1"),
+				createdAt: iso(T0),
+				expiresAt: iso(T0 + 900_000), // long past
+				spentAt: iso(T0),
+				issueCount: 0,
+				npmProvenance: false,
+				destructionSet: READ_SET()
+			}
+		});
+		h.clock.t = T0 + 900_000 + 120_000 + 1; // the reservation has lapsed by the clock
+		const out = (await h.call(actionArgs({ action: "abort" }))) as { returned: number };
+		expect(out.returned).toBe(2);
+		expect(h.github.transferNode).toHaveBeenCalledWith("node-b", 11);
+	});
+
+	it("the crash path refuses a squatter at the old name — the old repo is looked up BY ID", async () => {
+		const h = harness(scrubFixture([chainFixture({ phase: "moved-out", delete: { attempted: iso(T0), confirmed: null } })]));
+		// A squatter took the name, but the OLD REPO is gone: the id lookup 404s.
+		(h.github.identity as ReturnType<typeof vi.fn>).mockResolvedValue({ id: 99, fullName: "example-org/repo" });
+		(h.github.identityById as ReturnType<typeof vi.fn>).mockResolvedValue(undefined);
+		await expect(h.call(actionArgs({ action: "abort" }))).rejects.toThrow(/the delete landed.*repo_create/);
+		expect(h.github.allIssues).not.toHaveBeenCalled(); // the squatter's repo is never read
+	});
+
+	it("abort is refused while a delete is in flight (its code is spent)", async () => {
+		const h = harness(
+			scrubFixture([chainFixture({ phase: "moved-out", movedOut: { "node-a": { originalNumber: 4, resolution: "in-holding" } } })])
+		);
+		h.seed({
+			...scrubFixture([chainFixture({ phase: "moved-out", movedOut: { "node-a": { originalNumber: 4, resolution: "in-holding" } } })]),
+			reservation: {
+				id: "r-del",
+				kind: "delete",
+				owner: "example-org",
+				repo: "repo",
+				repoId: 11,
+				agent: "repo",
+				connectionId: "c1a2b3c4d5e6f7a8",
+				session: "sess-1",
+				tokenHash: hashToken("tok-1"),
+				createdAt: iso(T0),
+				expiresAt: iso(T0 + 900_000),
+				spentAt: iso(T0),
+				issueCount: 0,
+				npmProvenance: false,
+				destructionSet: READ_SET()
+			}
+		});
+		await expect(h.call(actionArgs({ action: "abort" }))).rejects.toThrow(/a delete is in flight/);
+		expect(h.github.transferNode).not.toHaveBeenCalled();
+	});
+
+	it("a 5xx transfer back leaves the abort budget spent (no refund)", async () => {
+		const h = harness(seedWithIssues());
+		(h.github.transferNode as ReturnType<typeof vi.fn>).mockRejectedValueOnce(Object.assign(new Error("boom"), { status: 500 }));
+		await expect(h.call(actionArgs({ action: "abort" }))).rejects.toThrow(/boom/);
+		const chain = h.readState().scrubs!["scrub-1"]!.chains[0]!;
+		expect(chain.sessions[0]!.remaining.abortTransfers).toBe(4); // spent — a 5xx proves nothing
+		expect(chain.movedOut["node-b"]).toEqual({ originalNumber: 2, resolution: "in-holding" }); // unchanged
+	});
+
+	it("only a rate-limit 403 is refundable — any other 403 stays spent", async () => {
+		const h = harness(seedWithIssues());
+		(h.github.transferNode as ReturnType<typeof vi.fn>).mockRejectedValueOnce(Object.assign(new Error("Forbidden"), { status: 403 }));
+		await expect(h.call(actionArgs({ action: "abort" }))).rejects.toThrow(/Forbidden/); // not a refusal: it propagates
+		expect(h.readState().scrubs!["scrub-1"]!.chains[0]!.sessions[0]!.remaining.abortTransfers).toBe(4); // spent
+		const h2 = harness(seedWithIssues());
+		(h2.github.transferNode as ReturnType<typeof vi.fn>).mockRejectedValueOnce(
+			Object.assign(new Error("API rate limit exceeded"), { status: 403, response: { headers: { "x-ratelimit-remaining": "0" } } })
+		);
+		await expect(h2.call(actionArgs({ action: "abort" }))).rejects.toThrow(/nothing was written, and the op is refunded/);
+		expect(h2.readState().scrubs!["scrub-1"]!.chains[0]!.sessions[0]!.remaining.abortTransfers).toBe(5); // refunded
+		const h3 = harness(seedWithIssues());
+		(h3.github.transferNode as ReturnType<typeof vi.fn>).mockRejectedValueOnce(
+			Object.assign(new Error("slow down"), { status: 403, headers: { "retry-after": "60" } })
+		);
+		await expect(h3.call(actionArgs({ action: "abort" }))).rejects.toThrow(/nothing was written, and the op is refunded/);
+		const h4 = harness(seedWithIssues());
+		(h4.github.transferNode as ReturnType<typeof vi.fn>).mockRejectedValueOnce(
+			Object.assign(new Error("You have exceeded a secondary rate limit"), { status: 403 })
+		);
+		await expect(h4.call(actionArgs({ action: "abort" }))).rejects.toThrow(/nothing was written, and the op is refunded/);
+	});
+
+	it("a GraphQL transfer back refunds on the structured refundable errors, and stays spent otherwise", async () => {
+		const h = harness(seedWithIssues());
+		(h.github.transferNode as ReturnType<typeof vi.fn>).mockRejectedValueOnce(
+			new GraphqlNoDataError("no data", [{ type: "RATE_LIMITED" }])
+		);
+		await expect(h.call(actionArgs({ action: "abort" }))).rejects.toThrow(/nothing was written, and the op is refunded/);
+		expect(h.readState().scrubs!["scrub-1"]!.chains[0]!.sessions[0]!.remaining.abortTransfers).toBe(5); // refunded
+		const h2 = harness(seedWithIssues());
+		(h2.github.transferNode as ReturnType<typeof vi.fn>).mockRejectedValueOnce(
+			new GraphqlNoDataError("no data", [{ type: "INTERNAL_ERROR" }])
+		);
+		await expect(h2.call(actionArgs({ action: "abort" }))).rejects.toThrow(/no data/); // not a refusal: it propagates
+		expect(h2.readState().scrubs!["scrub-1"]!.chains[0]!.sessions[0]!.remaining.abortTransfers).toBe(4); // spent
+	});
+});
+
+describe("lock_release", () => {
+	it("releases the lock from a zero-issue holding with every chain finished or aborted, and deletes the marker", async () => {
+		const h = harness(scrubFixture([chainFixture({ phase: "aborted" })]));
+		const out = (await h.call(actionArgs({ action: "lock_release" }))) as { released: string };
+		expect(out.released).toBe("scrub-1");
+		expect(h.readState().scrubs!["scrub-1"]!.holdingLock).toBeNull();
+		expect(h.github.deleteHoldingMarker).toHaveBeenCalledWith("m1");
+	});
+
+	it("refuses while holding has issues or a chain is unfinished", async () => {
+		const h = harness(scrubFixture([chainFixture({ phase: "aborted" })]));
+		(h.github.holdingIssues as ReturnType<typeof vi.fn>).mockResolvedValueOnce(3);
+		await expect(h.call(actionArgs({ action: "lock_release" }))).rejects.toThrow(/has at least 3 issue/);
+		const h2 = harness(scrubFixture([chainFixture({ phase: "moved-out" })]));
+		await expect(h2.call(actionArgs({ action: "lock_release" }))).rejects.toThrow(/unfinished chains \(example-org\/repo in moved-out\)/);
+		expect(h2.readState().scrubs!["scrub-1"]!.holdingLock).not.toBeNull();
+	});
+});
+
+describe("the halt gate", () => {
+	it("a halted chain refuses every action but session_status, naming the reason", async () => {
+		const h = harness(
+			scrubFixture([
+				chainFixture({ phase: "created", halt: { at: iso(T0), reason: "issue #1 in the new repo is not ours", kind: "foreign" } })
+			])
+		);
+		await expect(h.call(actionArgs({ action: "issue_transfer_out" }))).rejects.toThrow(
+			/the chain is halted: issue #1 in the new repo is not ours/
+		);
+		await expect(h.call(actionArgs({ action: "holding_labels" }))).rejects.toThrow(/the chain is halted/);
+		// session_status still answers.
+		const out = (await h.call(actionArgs({ action: "session_status" }))) as { chains?: unknown };
+		expect(out).toBeTruthy();
+	});
+});
+
+describe("repo_create", () => {
+	it("creates the chain's name quiet and empty, records the new id, and moves to created", async () => {
+		const h = harness(scrubFixture([deletedChain()]));
+		(h.github.identity as ReturnType<typeof vi.fn>).mockResolvedValue(undefined); // the name is free
+		const out = (await h.call(actionArgs({ action: "repo_create" }))) as {
+			created: string;
+			repoId: number;
+			phase: string;
+			nextNumber: number;
+		};
+		expect(out).toMatchObject({ created: "example-org/repo", repoId: 42, phase: "created", nextNumber: 1 });
+		expect(h.github.repoCreate).toHaveBeenCalledWith("example-org/repo", { description: null, homepage: null });
+		const chain = h.readState().scrubs!["scrub-1"]!.chains[0]!;
+		expect(chain.phase).toBe("created");
+		expect(chain.newId).toBe(42);
+		expect(chain.create.attempted).not.toBeNull();
+		expect(chain.create.confirmed).not.toBeNull();
+		expect(chain.nextNumber).toBe(1);
+		expect(chain.sessions[0]!.remaining.create).toBe(0); // the op spent
+	});
+
+	it("refuses before the delete is confirmed, and once the create is recorded", async () => {
+		const h = harness(scrubFixture([chainFixture({ phase: "deleted", delete: { attempted: iso(T0), confirmed: null } })]));
+		await expect(h.call(actionArgs({ action: "repo_create" }))).rejects.toThrow(/the delete is not confirmed/);
+		const h2 = harness(scrubFixture([deletedChain({ create: { attempted: iso(T0), confirmed: iso(T0) } })]));
+		await expect(h2.call(actionArgs({ action: "repo_create" }))).rejects.toThrow(/already recorded/);
+	});
+
+	it("adopts the broker's own lost create: the quieting re-runs and is verified", async () => {
+		const h = harness(scrubFixture([deletedChain({ create: { attempted: iso(T0), confirmed: null } })]));
+		// The name resolves to a private, fresh, empty repo with a different id, Actions
+		// off and discussions off.
+		(h.github.identity as ReturnType<typeof vi.fn>).mockResolvedValue({ id: 42, fullName: "example-org/repo" });
+		(h.github.repoFacts as ReturnType<typeof vi.fn>).mockResolvedValue({
+			id: 42,
+			fullName: "example-org/repo",
+			private: true,
+			createdAt: iso(T0 + 60_000),
+			hasDiscussions: false
+		});
+		(h.github.actionsEnabled as ReturnType<typeof vi.fn>).mockResolvedValue(false);
+		(h.github.allIssues as ReturnType<typeof vi.fn>).mockResolvedValue({ count: 0, lowest: undefined });
+		const out = (await h.call(actionArgs({ action: "repo_create" }))) as { adopted: boolean; repoId: number; phase: string };
+		expect(out).toMatchObject({ adopted: true, repoId: 42, phase: "created" });
+		// The quieting is an idempotent step: it runs again on adoption, then is verified.
+		expect(h.github.quietRepo).toHaveBeenCalledWith("example-org/repo");
+		expect(h.github.actionsEnabled).toHaveBeenCalledWith("example-org/repo");
+		const chain = h.readState().scrubs!["scrub-1"]!.chains[0]!;
+		expect(chain.newId).toBe(42);
+		expect(chain.phase).toBe("created");
+	});
+
+	it("a repo with Actions on is not adopted — a squatter halt, not a re-quiet", async () => {
+		const h = harness(scrubFixture([deletedChain({ create: { attempted: iso(T0), confirmed: null } })]));
+		(h.github.identity as ReturnType<typeof vi.fn>).mockResolvedValue({ id: 42, fullName: "example-org/repo" });
+		(h.github.repoFacts as ReturnType<typeof vi.fn>).mockResolvedValue({
+			id: 42,
+			fullName: "example-org/repo",
+			private: true,
+			createdAt: iso(T0 + 60_000),
+			hasDiscussions: false
+		});
+		(h.github.actionsEnabled as ReturnType<typeof vi.fn>).mockResolvedValue(true);
+		(h.github.allIssues as ReturnType<typeof vi.fn>).mockResolvedValue({ count: 0, lowest: undefined }); // past the emptiness check
+		await expect(h.call(actionArgs({ action: "repo_create" }))).rejects.toThrow(/GitHub Actions is still not disabled after the quieting/);
+		expect(h.readState().scrubs!["scrub-1"]!.chains[0]!.halt).toMatchObject({ kind: "squat" });
+	});
+
+	it("a repo with discussions on is not adopted", async () => {
+		const h = harness(scrubFixture([deletedChain({ create: { attempted: iso(T0), confirmed: null } })]));
+		(h.github.identity as ReturnType<typeof vi.fn>).mockResolvedValue({ id: 42, fullName: "example-org/repo" });
+		(h.github.repoFacts as ReturnType<typeof vi.fn>).mockResolvedValue({
+			id: 42,
+			fullName: "example-org/repo",
+			private: true,
+			createdAt: iso(T0 + 60_000),
+			hasDiscussions: true
+		});
+		await expect(h.call(actionArgs({ action: "repo_create" }))).rejects.toThrow(/discussions are not off/);
+	});
+
+	it("a taken name with no create attempt is a squatter halt, never an adoption", async () => {
+		const h = harness(scrubFixture([deletedChain()])); // create.attempted is null: the first repo_create
+		// A private, empty, fresh repo someone else created at the name before us.
+		(h.github.identity as ReturnType<typeof vi.fn>).mockResolvedValue({ id: 99, fullName: "example-org/repo" });
+		(h.github.repoFacts as ReturnType<typeof vi.fn>).mockResolvedValue({
+			id: 99,
+			fullName: "example-org/repo",
+			private: true,
+			createdAt: iso(T0 + 60_000),
+			hasDiscussions: false
+		});
+		(h.github.actionsEnabled as ReturnType<typeof vi.fn>).mockResolvedValue(false);
+		await expect(h.call(actionArgs({ action: "repo_create" }))).rejects.toThrow(/no create attempt of this broker's to compare against/);
+		const chain = h.readState().scrubs!["scrub-1"]!.chains[0]!;
+		expect(chain.halt).toMatchObject({ kind: "squat" });
+		expect(chain.newId).toBeNull(); // never adopted
+	});
+
+	it("the adoption charges nothing: the recovery works on an exhausted create budget", async () => {
+		const h = harness(
+			scrubFixture([
+				deletedChain({
+					create: { attempted: iso(T0), confirmed: null },
+					sessions: [
+						{
+							openedAt: iso(T0),
+							expiresAt: iso(T0 + 4_965_000),
+							declared: { ...walkBudgets, create: 1 },
+							remaining: { ...walkBudgets, create: 0 }, // the first attempt spent it
+							globalShare: 500
+						}
+					]
+				})
+			])
+		);
+		(h.github.identity as ReturnType<typeof vi.fn>).mockResolvedValue({ id: 42, fullName: "example-org/repo" });
+		(h.github.repoFacts as ReturnType<typeof vi.fn>).mockResolvedValue({
+			id: 42,
+			fullName: "example-org/repo",
+			private: true,
+			createdAt: iso(T0 + 60_000),
+			hasDiscussions: false
+		});
+		(h.github.actionsEnabled as ReturnType<typeof vi.fn>).mockResolvedValue(false);
+		(h.github.allIssues as ReturnType<typeof vi.fn>).mockResolvedValue({ count: 0, lowest: undefined });
+		const out = (await h.call(actionArgs({ action: "repo_create" }))) as { adopted: boolean; phase: string };
+		expect(out).toMatchObject({ adopted: true, phase: "created" }); // no "budget at zero" refusal
+	});
+
+	it("a squatter halts the chain for root's --after-squat", async () => {
+		const h = harness(scrubFixture([deletedChain({ create: { attempted: iso(T0), confirmed: null } })]));
+		(h.github.identity as ReturnType<typeof vi.fn>).mockResolvedValue({ id: 99, fullName: "example-org/repo" });
+		(h.github.repoFacts as ReturnType<typeof vi.fn>).mockResolvedValue({
+			id: 99,
+			fullName: "example-org/repo",
+			private: false,
+			createdAt: iso(T0)
+		});
+		await expect(h.call(actionArgs({ action: "repo_create" }))).rejects.toThrow(
+			/cannot be adopted: it is not private.*resume example-org\/repo --after-squat/
+		);
+		const chain = h.readState().scrubs!["scrub-1"]!.chains[0]!;
+		expect(chain.halt).toMatchObject({ kind: "squat" });
+		// The halt gate now refuses everything else.
+		await expect(h.call(actionArgs({ action: "settings_snapshot" }))).rejects.toThrow(/the chain is halted/);
+	});
+
+	it("a repo created before the attempt (minus skew) is a squatter too", async () => {
+		const h = harness(scrubFixture([deletedChain({ create: { attempted: iso(T0 + 300_000), confirmed: null } })]));
+		(h.github.identity as ReturnType<typeof vi.fn>).mockResolvedValue({ id: 99, fullName: "example-org/repo" });
+		(h.github.repoFacts as ReturnType<typeof vi.fn>).mockResolvedValue({
+			id: 99,
+			fullName: "example-org/repo",
+			private: true,
+			createdAt: iso(T0),
+			hasDiscussions: false
+		});
+		await expect(h.call(actionArgs({ action: "repo_create" }))).rejects.toThrow(/before the create attempt/);
+		expect(h.readState().scrubs!["scrub-1"]!.chains[0]!.halt).toMatchObject({ kind: "squat" });
+	});
+
+	it("a refundable create failure refunds the op and clears the attempt", async () => {
+		const h = harness(scrubFixture([deletedChain()]));
+		(h.github.identity as ReturnType<typeof vi.fn>).mockResolvedValue(undefined); // the name is free
+		(h.github.repoCreate as ReturnType<typeof vi.fn>).mockRejectedValueOnce(
+			Object.assign(new Error("name already exists"), { status: 422 })
+		);
+		await expect(h.call(actionArgs({ action: "repo_create" }))).rejects.toThrow(/the create failed.*refunded/);
+		const chain = h.readState().scrubs!["scrub-1"]!.chains[0]!;
+		// The POST provably wrote nothing: the attempt marker is cleared, so a squatter that
+		// later takes the name is never adopted as the broker's own create.
+		expect(chain.create.attempted).toBeNull();
+		expect(chain.create.confirmed).toBeNull();
+		expect(chain.sessions[0]!.remaining.create).toBe(1); // refunded
+	});
+});
+
+it("a quieting failure after the POST is never refunded — the retry adopts and re-quiets", async () => {
+	const h = harness(scrubFixture([deletedChain()]));
+	(h.github.identity as ReturnType<typeof vi.fn>).mockResolvedValue(undefined); // the name is free
+	(h.github.quietRepo as ReturnType<typeof vi.fn>).mockRejectedValueOnce(Object.assign(new Error("boom"), { status: 502 }));
+	await expect(h.call(actionArgs({ action: "repo_create" }))).rejects.toThrow(/created and recorded, but its quieting failed/);
+	const chain = h.readState().scrubs!["scrub-1"]!.chains[0]!;
+	expect(chain.newId).toBe(42); // the repo exists: the record shows it
+	expect(chain.create.confirmed).toBeNull(); // not finished
+	expect(chain.sessions[0]!.remaining.create).toBe(0); // NEVER refunded — the POST wrote
+	// The retry: the name resolves to the recorded repo, the checks pass, the quieting
+	// re-runs and the create is adopted.
+	(h.github.identity as ReturnType<typeof vi.fn>).mockResolvedValue({ id: 42, fullName: "example-org/repo" });
+	(h.github.repoFacts as ReturnType<typeof vi.fn>).mockResolvedValue({
+		id: 42,
+		fullName: "example-org/repo",
+		private: true,
+		createdAt: iso(T0 + 60_000),
+		hasDiscussions: false
+	});
+	(h.github.actionsEnabled as ReturnType<typeof vi.fn>).mockResolvedValue(false);
+	(h.github.allIssues as ReturnType<typeof vi.fn>).mockResolvedValue({ count: 0, lowest: undefined });
+	const retry = (await h.call(actionArgs({ action: "repo_create" }))) as { adopted: boolean; phase: string };
+	expect(retry).toMatchObject({ adopted: true, phase: "created" });
+	expect(h.github.quietRepo).toHaveBeenCalledTimes(2); // the idempotent quieting ran again
+	expect(h.readState().scrubs!["scrub-1"]!.chains[0]!.create.confirmed).not.toBeNull();
+});
+
+it("a squatter after a provable 422 is never adopted (the attempt was cleared)", async () => {
+	const h = harness(scrubFixture([deletedChain()]));
+	(h.github.identity as ReturnType<typeof vi.fn>).mockResolvedValue(undefined); // the name is free
+	(h.github.repoCreate as ReturnType<typeof vi.fn>).mockRejectedValueOnce(Object.assign(new Error("name already exists"), { status: 422 }));
+	await expect(h.call(actionArgs({ action: "repo_create" }))).rejects.toThrow(/the create failed.*refunded/);
+	expect(h.readState().scrubs!["scrub-1"]!.chains[0]!.create.attempted).toBeNull();
+	// A squatter takes the name afterwards: with no attempt recorded it is a squat halt.
+	(h.github.identity as ReturnType<typeof vi.fn>).mockResolvedValue({ id: 99, fullName: "example-org/repo" });
+	(h.github.repoFacts as ReturnType<typeof vi.fn>).mockResolvedValue({
+		id: 99,
+		fullName: "example-org/repo",
+		private: true,
+		createdAt: iso(T0 + 60_000),
+		hasDiscussions: false
+	});
+	await expect(h.call(actionArgs({ action: "repo_create" }))).rejects.toThrow(/no create attempt of this broker/);
+	expect(h.readState().scrubs!["scrub-1"]!.chains[0]!.halt).toMatchObject({ kind: "squat" });
+});
+
+it("a walk action refuses while the create is unconfirmed", async () => {
+	const h = harness(
+		scrubFixture([
+			chainFixture({
+				phase: "created",
+				newId: 42,
+				create: { attempted: iso(T0), confirmed: null }, // the quieting has not finished
+				movedOut: { "node-1": { originalNumber: 1, resolution: "in-holding", createdAt: iso(T0) } }
+			})
+		])
+	);
+	await expect(h.call(actionArgs({ action: "issue_transfer_back", originalNumber: 1 }))).rejects.toThrow(/the create is not confirmed yet/);
+	expect(h.github.transferNode).not.toHaveBeenCalled(); // nothing walks on an unconfirmed repo
+});
+
+it("the adoption halts when the live id is not the recorded new id", async () => {
+	// The quieting failed after the POST (newId 42 recorded, confirmed null); a squatter
+	// has since taken the name with a different id.
+	const h = harness(scrubFixture([deletedChain({ phase: "created", newId: 42, create: { attempted: iso(T0), confirmed: null } })]));
+	(h.github.identity as ReturnType<typeof vi.fn>).mockResolvedValue({ id: 99, fullName: "example-org/repo" });
+	(h.github.repoFacts as ReturnType<typeof vi.fn>).mockResolvedValue({
+		id: 99,
+		fullName: "example-org/repo",
+		private: true,
+		createdAt: iso(T0 + 60_000),
+		hasDiscussions: false
+	});
+	await expect(h.call(actionArgs({ action: "repo_create" }))).rejects.toThrow(/not the recorded new id 42/);
+	const chain = h.readState().scrubs!["scrub-1"]!.chains[0]!;
+	expect(chain.halt).toMatchObject({ kind: "squat" });
+	expect(chain.newId).toBe(42); // the recorded id stands, never adopted over
+});
+
+describe("settings_restore (pre-walk)", () => {
+	it("restores the snapshot's labels and milestones that the recreated repo lacks", async () => {
+		const h = harness(scrubFixture([deletedChain({ phase: "created", create: { attempted: iso(T0), confirmed: iso(T0) }, newId: 42 })]));
+		(h.github.identity as ReturnType<typeof vi.fn>).mockResolvedValue({ id: 42, fullName: "example-org/repo" }); // the live id is the new id
+		(h.github.labels as ReturnType<typeof vi.fn>).mockResolvedValue([]);
+		(h.github.milestones as ReturnType<typeof vi.fn>).mockResolvedValue([]);
+		const out = (await h.call(actionArgs({ action: "settings_restore", kinds: ["labels", "milestones"] }))) as {
+			restored: Record<string, string[]>;
+		};
+		expect(out.restored).toEqual({ labels: ["bug"], milestones: ["v1"] });
+		expect(h.github.createLabel).toHaveBeenCalledWith("example-org/repo", { name: "bug", color: "ff0000" });
+		expect(h.github.createMilestone).toHaveBeenCalledWith("example-org/repo", { title: "v1", state: "open" });
+		const chain = h.readState().scrubs!["scrub-1"]!.chains[0]!;
+		expect(chain.restoreKinds).toEqual({ labels: ["bug"], milestones: ["v1"] });
+		expect(chain.sessions[0]!.remaining.settings).toBe(1); // one op spent
+	});
+
+	it("skips what exists, refuses kinds outside the pre-walk set, and checks the live id", async () => {
+		const h = harness(scrubFixture([deletedChain({ phase: "created", create: { attempted: iso(T0), confirmed: iso(T0) }, newId: 42 })]));
+		(h.github.identity as ReturnType<typeof vi.fn>).mockResolvedValue({ id: 42, fullName: "example-org/repo" }); // the live id is the new id
+		(h.github.labels as ReturnType<typeof vi.fn>).mockResolvedValue([{ name: "bug" }]);
+		const out = (await h.call(actionArgs({ action: "settings_restore", kinds: ["labels"] }))) as { restored: Record<string, string[]> };
+		// An already-present item (GitHub's default labels) counts as applied — the skip IS
+		// the satisfaction, or the completeness rule would deadlock on it.
+		expect(out.restored).toEqual({ labels: ["bug"] });
+		await expect(h.call(actionArgs({ action: "settings_restore", kinds: ["webhooks"] }))).rejects.toThrow(/only labels and milestones/);
+		// The live id must be the recorded new id (B1).
+		const h2 = harness(scrubFixture([deletedChain({ phase: "created", create: { attempted: iso(T0), confirmed: iso(T0) }, newId: 42 })]));
+		(h2.github.identity as ReturnType<typeof vi.fn>).mockResolvedValue({ id: 99, fullName: "example-org/repo" });
+		await expect(h2.call(actionArgs({ action: "settings_restore", kinds: ["labels"] }))).rejects.toThrow(
+			/is not the chain's recorded new id 42/
+		);
+	});
+
+	it("a 5xx mid-restore records what was created and stays spent (no refund)", async () => {
+		const h = harness(
+			scrubFixture([
+				deletedChain({
+					phase: "created",
+					create: { attempted: iso(T0), confirmed: iso(T0) },
+					newId: 42,
+					snapshot: {
+						takenAt: iso(T0),
+						kinds: {
+							labels: [
+								{ name: "bug", color: "ff0000" },
+								{ name: "infra", color: "00ff00" }
+							],
+							milestones: []
+						},
+						issueState: {},
+						orgSecretAccess: { actions: [], dependabot: [], variables: [] }
+					}
+				})
+			])
+		);
+		(h.github.identity as ReturnType<typeof vi.fn>).mockResolvedValue({ id: 42, fullName: "example-org/repo" });
+		(h.github.labels as ReturnType<typeof vi.fn>).mockResolvedValue([]);
+		(h.github.createLabel as ReturnType<typeof vi.fn>).mockResolvedValueOnce({}); // the first label lands
+		(h.github.createLabel as ReturnType<typeof vi.fn>).mockRejectedValueOnce(Object.assign(new Error("boom"), { status: 502 })); // the second fails
+		// A per-item 5xx is RECORDED (retriable) and the kind continues — no wedge.
+		const out = (await h.call(actionArgs({ action: "settings_restore", kinds: ["labels"] }))) as {
+			failed: Record<string, Array<{ item: string; status: number }>>;
+		};
+		expect(out.failed.labels).toEqual([{ item: "infra", status: 502 }]);
+		const chain = h.readState().scrubs!["scrub-1"]!.chains[0]!;
+		expect(chain.restoreKinds).toEqual({ labels: ["bug"] }); // what was created before the failure is recorded
+		expect(chain.sessions[0]!.remaining.settings).toBe(1); // stays spent — the op wrote
+	});
+
+	it("a refundable failure refunds AND records what was created before it", async () => {
+		const h = harness(
+			scrubFixture([
+				deletedChain({
+					phase: "created",
+					create: { attempted: iso(T0), confirmed: iso(T0) },
+					newId: 42,
+					snapshot: {
+						takenAt: iso(T0),
+						kinds: {
+							labels: [
+								{ name: "bug", color: "ff0000" },
+								{ name: "infra", color: "00ff00" }
+							],
+							milestones: []
+						},
+						issueState: {},
+						orgSecretAccess: { actions: [], dependabot: [], variables: [] }
+					}
+				})
+			])
+		);
+		(h.github.identity as ReturnType<typeof vi.fn>).mockResolvedValue({ id: 42, fullName: "example-org/repo" });
+		(h.github.labels as ReturnType<typeof vi.fn>).mockResolvedValue([]);
+		(h.github.createLabel as ReturnType<typeof vi.fn>).mockResolvedValueOnce({});
+		(h.github.createLabel as ReturnType<typeof vi.fn>).mockRejectedValueOnce(
+			Object.assign(new Error("rate limit"), { status: 403, headers: { "x-ratelimit-remaining": "0" } })
+		);
+		await expect(h.call(actionArgs({ action: "settings_restore", kinds: ["labels"] }))).rejects.toThrow(/refunded/);
+		const chain = h.readState().scrubs!["scrub-1"]!.chains[0]!;
+		expect(chain.restoreKinds).toEqual({ labels: ["bug"] });
+		expect(chain.sessions[0]!.remaining.settings).toBe(2); // refunded (2 - 1 spent + 1 refund)
+	});
+});
+
+describe("session_close", () => {
+	it("closes the caller's live session, which is never live again", async () => {
+		const h = harness();
+		const out = (await h.call(actionArgs({ action: "session_close" }))) as { closed: string; closedAt: string };
+		expect(out.closed).toBe("example-org/repo");
+		const chain = h.readState().scrubs!["scrub-1"]!.chains[0]!;
+		expect(chain.sessions[0]!.closedAt).toEqual(expect.any(String)); // history, never live again
+		await expect(h.call(actionArgs({ action: "session_close" }))).rejects.toThrow(/no live session in any of your chains/);
+	});
+
+	it("names the chain's repo when several are live, and refuses a match that is not exact", async () => {
+		const h = harness(scrubFixture([chainFixture(), chainFixture({ oldId: 12, oldName: "other-org/repo" })]));
+		await expect(h.call(actionArgs({ action: "session_close" }))).rejects.toThrow(
+			/live sessions in 2 chains \(example-org\/repo, other-org\/repo\)/
+		);
+		await expect(h.call(actionArgs({ action: "session_close", repo: "nowhere/repo" }))).rejects.toThrow(
+			/no live session of yours in a chain at nowhere\/repo/
+		);
+		await expect(h.call(actionArgs({ action: "session_close", repo: "repo" }))).rejects.toThrow(/name it exactly \(owner\/repo\)/);
+		const out = (await h.call(actionArgs({ action: "session_close", repo: "other-org/repo" }))) as { closed: string };
+		expect(out.closed).toBe("other-org/repo");
+		const chains = h.readState().scrubs!["scrub-1"]!.chains;
+		expect(chains[0]!.sessions[0]!.closedAt).toBeUndefined(); // the other session untouched
+		expect(chains[1]!.sessions[0]!.closedAt).toEqual(expect.any(String));
+	});
+
+	it("a wrong scrub token refuses the close", async () => {
+		const h = harness();
+		await expect(h.call(actionArgs({ action: "session_close", scrubToken: "tok-2" }))).rejects.toThrow(
+			/the scrub token does not match this scrub/
+		);
+	});
+});

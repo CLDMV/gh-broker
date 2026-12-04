@@ -467,7 +467,7 @@ describe("deny list", () => {
 		const shipped = (JSON.parse(readFileSync("config.example.json", "utf8")) as { tools: Array<{ name: string }> }).tools.map(
 			(t) => t.name
 		);
-		expect(shipped).toHaveLength(89);
+		expect(shipped).toHaveLength(90);
 		const legit = [
 			"repository_ruleset_read",
 			"create_branch",

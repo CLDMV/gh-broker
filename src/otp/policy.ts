@@ -7,7 +7,7 @@
  *	@Email: <Shinrai@users.noreply.github.com>
  *	-----
  *	@Last modified by: Nate Corcoran <CLDMV> (Shinrai@users.noreply.github.com)
- *	@Last modified time: 2026-11-28T22:54:21-08:00 (1795935261)
+ *	@Last modified time: 2026-12-01T21:41:43-08:00 (1796190103)
  *	-----
  *	@Copyright: Copyright (c) 2013-2026 Catalyzed Motivation Inc. All rights reserved.
  *
@@ -28,6 +28,9 @@ import { base32Decode } from "./totp.ts";
 import { OTP_DEFAULTS as LIB_OTP_DEFAULTS, otpSettings as libOtpSettings, type OtpSettings as LibOtpSettings } from "../core/otp-policy.ts";
 
 export { OTP_STATUS, OTP_ARG, DEFAULT_GATED, isGated, windowText } from "../core/otp-policy.ts";
+// The scrub tool's vocabulary lives with the action declarations (src/core/verbs/scrub/actions.ts);
+// re-exported so the router and the server keep one import path.
+export { SCRUB_LOCK_EXEMPT, SCRUB_TOOL } from "../core/verbs/scrub/actions.ts";
 
 /** The state file's default location — host knowledge, kept out of the library's settings shape (src/core/otp-policy.ts). */
 export const DEFAULT_STATE_PATH = "/var/lib/gh-broker/otp-state.json";

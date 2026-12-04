@@ -65,6 +65,7 @@ import { MINIMIZE_COMMENT_DESCRIPTION, MINIMIZE_COMMENT_SCHEMA } from "./verbs/m
 import { DELETE_BRANCH_DESCRIPTION, DELETE_BRANCH_SCHEMA } from "./verbs/delete_branch.ts";
 import { DISMISS_ALERT_DESCRIPTION, DISMISS_ALERT_SCHEMA } from "./verbs/dismiss_alert.ts";
 import { OTP_STATUS_DESCRIPTION, OTP_STATUS_SCHEMA } from "./verbs/otp_status.ts";
+import { SCRUB_DESCRIPTION, SCRUB_SCHEMA } from "./verbs/scrub/actions.ts";
 import {
 	GHCR_PUSH_DESCRIPTION,
 	GHCR_PUSH_SCHEMA,
@@ -305,6 +306,19 @@ export const MANIFEST: Readonly<Record<string, ToolDecl>> = {
 		owner: "none",
 		description: OTP_STATUS_DESCRIPTION,
 		inputSchema: OTP_STATUS_SCHEMA
+	},
+	// scrub (design #291 §1): one tool, dispatched by the daemon's scrub service — never
+	// through the generic OTP gate (a scrub code must never open a general window), and
+	// never dispatched from the library. Host-only like the ghcr verbs, and off until the
+	// rule says enabled: true. Its help action lists every action with its schema and budget.
+	scrub: {
+		kind: "verb",
+		mode: "write",
+		otp: false, // scrub carries its own single-use gate; the generic gate is bypassed
+		owner: "none", // the actions name their own repos; no owner is derived from the args
+		default: "off",
+		description: SCRUB_DESCRIPTION,
+		inputSchema: SCRUB_SCHEMA
 	},
 	// Host-only ghcr verbs: shipped but off until enabled (`default: "off"`). The daemon
 	// ignores that field — availability's DEFAULT_DISABLED/config.ghcr govern there; the

@@ -7,7 +7,7 @@
  *	@Email: <Shinrai@users.noreply.github.com>
  *	-----
  *	@Last modified by: Nate Corcoran <CLDMV> (Shinrai@users.noreply.github.com)
- *	@Last modified time: 2026-11-28T22:54:18-08:00 (1795935258)
+ *	@Last modified time: 2026-12-01T22:21:30-08:00 (1796192490)
  *	-----
  *	@Copyright: Copyright (c) 2013-2026 Catalyzed Motivation Inc. All rights reserved.
  *
@@ -27,7 +27,10 @@ import {
 	DEFAULT_STATE_PATH,
 	DEFAULT_MAX_FAILURES,
 	DEFAULT_MAX_LOCKOUTS,
+	SCRUB_ENTRY,
+	describeScrubUsers,
 	describeUsers,
+	scrubRecordMeaningful,
 	emptyState,
 	formatStatus,
 	generateSeed,
@@ -61,7 +64,7 @@ export interface OtpDeps {
 	writeState: (path: string, state: OtpState) => void;
 	versions: () => { pkg: string | undefined; deployed: string | undefined };
 	/** Journal entry for an unlock (never fatal when it fails). */
-	audit: (entry: { ts: string; decision: "otp-unlock"; user: string; by: string; detail?: string }) => void;
+	audit: (entry: { ts: string; decision: string; by?: string; user?: string; detail?: string }) => void;
 	sudoUser: () => string | undefined;
 	/** Replaces the seed generator (tests). */
 	newSeed?: () => string;
@@ -82,6 +85,7 @@ export async function otpCommand(command: string, rest: string[], config: Config
 	if (command === "status") return status(config, rest, d);
 	if (command === "unlock") return unlock(config, rest, d);
 	if (command === "list") return list(config, rest, d);
+	if (command === "setup") return setup(config, rest, d);
 	return rotate(config, d);
 }
 
@@ -91,18 +95,27 @@ function status(config: ConfigLayer, rest: string[], d: OtpDeps): number {
 	const read = d.readState(statePath);
 	const known = registeredAgents(d.groups()).map((a) => a.user);
 	const users = describeUsers(read, only ? [only] : known, limitsOf(config), d.now()).filter((u) => !only || u.user === only);
+	// The scrub seed's half (design #291 §2): its own bad-code counter and short lockouts,
+	// kept separately per seed — a user locked by a scrub code shows it here, since the
+	// shared hard lock is the only part the normal block can see.
+	const scrub = describeScrubUsers(read, only ? [only] : known, limitsOf(config), d.now()).filter((u) => !only || u.user === only);
 	const configured = seedCredName(config) !== undefined;
 	const warn = versionWarning(d.versions().pkg, d.versions().deployed);
 	if (rest.includes("--json")) {
 		d.log(
 			JSON.stringify(
-				{ configured, statePath, fileStatus: read.status, users, unlockCommand: "sudo gh-broker otp unlock <user>" },
+				{ configured, statePath, fileStatus: read.status, users, scrub, unlockCommand: "sudo gh-broker otp unlock <user>" },
 				null,
 				"\t"
 			)
 		);
 	} else {
 		for (const line of formatStatus(users, { statePath, fileStatus: read.status, configured })) d.log(line);
+		for (const u of scrub.filter(scrubRecordMeaningful)) {
+			d.log(
+				`  scrub (separate seed): bad codes so far: ${u.failures} of ${u.maxFailures}, short lockouts in the last 24 h: ${u.lockoutsLast24h} of ${u.maxLockouts}${u.lockedUntil ? `, short lockout until ${u.lockedUntil}` : ""}`
+			);
+		}
 	}
 	if (warn) d.error(warn);
 	return 0;
@@ -113,10 +126,18 @@ function list(config: ConfigLayer, rest: string[], d: OtpDeps): number {
 	const statePath = statePathOf(config);
 	const read = d.readState(statePath);
 	const known = registeredAgents(d.groups()).map((a) => a.user);
-	const locked = describeUsers(read, known, limitsOf(config), d.now())
+	const locked = [
+		// The normal seed's lock state, plus the scrub seed's own short lockouts (the shared
+		// hard lock is already in the normal record).
+		...describeUsers(read, known, limitsOf(config), d.now()).map((u) => ({ scrub: false as const, ...u })),
+		...describeScrubUsers(read, known, limitsOf(config), d.now())
+			.filter((u) => u.lockedUntil !== null)
+			.map((u) => ({ scrub: true as const, ...u }))
+	]
 		.filter((u) => u.locked)
 		.map((u) => ({
 			user: u.user,
+			scrub: u.scrub,
 			corrupt: Boolean(u.corrupt),
 			hardLock: u.hardLock,
 			lockedUntil: u.lockedUntil,
@@ -132,7 +153,9 @@ function list(config: ConfigLayer, rest: string[], d: OtpDeps): number {
 			? `locked: ${statePath} is corrupt`
 			: u.hardLock
 				? `hard-locked since ${u.hardLock.since} after ${u.hardLock.lockouts} lockouts`
-				: `locked until ${u.lockedUntil}`;
+				: u.scrub
+					? `scrub-locked until ${u.lockedUntil} (the scrub seed's own lockout)`
+					: `locked until ${u.lockedUntil}`;
 		d.log(`${u.user}  ${why}  unlock: ${u.unlockCommand}`);
 	}
 	return 0;
@@ -222,5 +245,39 @@ async function rotate(config: ConfigLayer, d: OtpDeps): Promise<number> {
 	}
 	d.restart();
 	d.log("service restarted. The old authenticator entry no longer works; remove it from your app.");
+	return 0;
+}
+
+/** The scrub seed's cred name (config.scrub.otpSeed), or undefined when scrub isn't configured. */
+export function scrubSeedCredName(config: ConfigLayer): string | undefined {
+	const ref = (config as { scrub?: { otpSeed?: unknown } }).scrub?.otpSeed;
+	return typeof ref === "string" && ref.startsWith("cred:") ? ref.slice("cred:".length) : undefined;
+}
+
+/**
+ * `gh-broker otp setup --scrub` (design #291 §2): generate the SCRUB seed, show it once as
+ * its own authenticator entry ("gh-broker SCRUB"), store it under config.scrub.otpSeed's
+ * credential, restart. The main seed is not touched — that is `otp rotate`.
+ */
+async function setup(config: ConfigLayer, rest: string[], d: OtpDeps): Promise<number> {
+	if (!rest.includes("--scrub")) {
+		throw new Error('only "--scrub" is supported (the main seed is replaced with: sudo gh-broker otp rotate)');
+	}
+	const name = scrubSeedCredName(config);
+	if (!name) throw new Error("scrub is not configured (no config.scrub with otpSeed); add the scrub section to the config first");
+	const seed = d.newSeed ? d.newSeed() : generateSeed();
+	// Shown before it is stored: storing replaces the old seed, so a failure after the store
+	// would otherwise leave a seed nobody has.
+	await showSeed({ seed, host: d.host(), log: d.log, ...(d.qr ? { qr: d.qr } : {}), entry: SCRUB_ENTRY });
+	try {
+		d.storeSeed(config, name, seed);
+	} catch (err) {
+		throw new Error(
+			`storing the new SCRUB seed failed (${(err as Error).message}); the key above is not in use and the old seed is still the stored one. Nothing was restarted; run "sudo gh-broker otp setup --scrub" again`,
+			{ cause: err }
+		);
+	}
+	d.restart();
+	d.log("service restarted. The old SCRUB authenticator entry no longer works; remove it from your app.");
 	return 0;
 }

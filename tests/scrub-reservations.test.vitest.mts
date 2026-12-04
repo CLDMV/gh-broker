@@ -1,0 +1,647 @@
+/**
+ *
+ *	@Project: @cldmv/gh-broker
+ *	@Filename: tests/scrub-reservations.test.vitest.mts
+ *	@Date: 2026-12-02T00:00:00-08:00 (1796208000)
+ *	@Author: Nate Corcoran <CLDMV>
+ *	@Email: <Shinrai@users.noreply.github.com>
+ *	-----
+ *	@Last modified by: Nate Corcoran <CLDMV> (Shinrai@users.noreply.github.com)
+ *	@Last modified time: 2026-12-02T00:00:00-08:00 (1796208000)
+ *	-----
+ *	@Copyright: Copyright (c) 2013-2026 Catalyzed Motivation Inc. All rights reserved.
+ *
+ */
+
+/**
+ * The reservation slot (design #291 §3/§3b): the length formula (fixed waits, margin,
+ * clamp), the share calculator and the keep-alive; then the service's reserve — one global
+ * slot claimed atomically with the mutex released before the step-boundary wait — plus
+ * cancel (the slot held to the original expiry), pending (the id only for the right
+ * token), the lapse and its cooldown, and the refusals: kinds not implemented yet,
+ * protected/holding repos, rename redirects, one unfinished chain per repo, a scrub id
+ * under another token, and a failed store write leaving nothing behind.
+ */
+
+import { describe, it, expect, vi, beforeEach, afterEach, afterAll } from "vitest";
+import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
+import { join } from "node:path";
+import { ScrubRefusal, ScrubService } from "../src/scrub/service.ts";
+import { ScrubStore, readScrubFile } from "../src/scrub/store.ts";
+import {
+	countLiveSessions,
+	destructionGrown,
+	destructionSummary,
+	globalShare,
+	hashToken,
+	keepAliveUntil,
+	nextStepBoundary,
+	pacificStamp,
+	remainingReservations,
+	sessionLengthSeconds,
+	sessionLiveUntil,
+	scrubLimits
+} from "../src/scrub/reservations.ts";
+import { emptyScrubState, type ChainRecord, type ScrubState } from "../src/scrub/types.ts";
+import { writeScrubFile } from "../src/cli/scrub.ts";
+import type { ScrubGithub } from "../src/scrub/github.ts";
+
+const ROOT = join(process.cwd(), "tmp", "scrub-reservations-tests");
+mkdirSync(ROOT, { recursive: true });
+let n = 0;
+
+const T0 = Date.parse("2026-12-01T12:00:00.000Z"); // an exact 30 s step boundary
+const OWNER = { uid: process.getuid?.() ?? 0, gid: process.getgid?.() ?? 0 };
+
+/** The destruction set as this slice's reads answer it: six fields read, the rest null. */
+const READ_SET = (over: Record<string, unknown> = {}) => ({
+	forks: 0,
+	pullRequests: null,
+	discussions: null,
+	wiki: false,
+	projects: 0,
+	releases: null,
+	releaseAssets: null,
+	packages: null,
+	pages: false,
+	actionsArtifacts: null,
+	securityAdvisories: null,
+	secrets: { repo: null, environment: null, dependabot: null, codespaces: null },
+	deployKeys: null,
+	stars: 2,
+	watchers: 2,
+	...over
+});
+
+function harness() {
+	const dir = mkdtempSync(join(ROOT, `case-${n++}-`));
+	const statePath = join(dir, "scrub-state.json");
+	const clock = { t: T0 };
+	// Zero CREATION cooldown (the fresh-store one slice 1 tests); the service keeps the
+	// configured 120 s for lapses, voids, consumes and cancels.
+	const store = new ScrubStore(statePath, () => clock.t, 0);
+	const sleep = vi.fn(async (ms: number) => {
+		clock.t += ms;
+	});
+	const gate = { authorizeOnce: vi.fn(() => ({ otp: "single-use" as const })), lastScrubStep: vi.fn(() => 4242) };
+	const github: ScrubGithub = {
+		identity: vi.fn(async (fullName: string) => {
+			if (fullName === "example-org/repo") return { id: 11, fullName: "example-org/repo" };
+			if (fullName === "example-org/holding") return { id: 2, fullName: "example-org/holding" };
+			if (fullName === "example-org/infra") return { id: 1, fullName: "example-org/infra" };
+			return undefined;
+		}),
+		maxIssueNumber: vi.fn(async () => 7),
+		destructionSet: vi.fn(async () => READ_SET()),
+		holdingIssues: vi.fn(async () => 0),
+		holdingMarker: vi.fn(async () => undefined),
+		writeHoldingMarker: vi.fn(async () => {})
+	};
+	const repoIds = { holdingId: 2, protectedIds: new Set([1, 2]) };
+	const service = new ScrubService(
+		store,
+		() => repoIds,
+		() => undefined,
+		{
+			gate,
+			github,
+			now: () => clock.t,
+			sleep
+		}
+	);
+	const caller = { user: "repo", connection: "c1a2b3c4d5e6f7a8" };
+	/** Handle a call and unwrap the outcome's result (the audit context rides beside it). */
+	const call = (args: Record<string, unknown>, who: { user: string; connection?: string } = caller): Promise<unknown> =>
+		service.handle(args, who).then((o) => o.result);
+	const reserveArgs = (over: Record<string, unknown> = {}): Record<string, unknown> => ({
+		action: "reserve",
+		kind: "open",
+		owner: "example-org",
+		repo: "repo",
+		session: "sess-1",
+		scrubToken: "tok-1",
+		scrubId: "scrub-1",
+		budgets: { transfersOut: 10 },
+		...over
+	});
+	/** Seed the store file directly (as the CLI would write it), then make the store re-read it. */
+	const seed = (state: ScrubState): void => {
+		writeScrubFile(statePath, state, OWNER);
+		store.read();
+	};
+	const readState = (): ScrubState => readScrubFile(statePath).state;
+	return { dir, statePath, clock, store, sleep, gate, github, service, caller, call, reserveArgs, seed, readState };
+}
+
+/** The audit lines (console.log JSON) written so far. */
+const auditLines = (): Array<Record<string, unknown>> => vi.mocked(console.log).mock.calls.map(([line]) => JSON.parse(String(line)));
+
+beforeEach(() => {
+	vi.spyOn(console, "log").mockImplementation(() => {});
+	vi.spyOn(console, "error").mockImplementation(() => {});
+});
+afterEach(() => {
+	vi.restoreAllMocks();
+});
+afterAll(() => {
+	rmSync(ROOT, { recursive: true, force: true });
+});
+
+/** A chain record for seeding: repo 11 at example-org/repo, one live session. */
+const chainFixture = (over: Partial<ChainRecord> = {}): ChainRecord => ({
+	oldId: 11,
+	oldName: "example-org/repo",
+	newId: null,
+	maxNumber: 7,
+	agent: "repo",
+	phase: "open",
+	nextNumber: 1,
+	offset: 0,
+	halt: null,
+	nonce: "nonce-1",
+	sessions: [],
+	snapshot: null,
+	destructionSet: READ_SET(),
+	npmAck: null,
+	delete: { attempted: null, confirmed: null },
+	create: { attempted: null, confirmed: null },
+	movedOut: {},
+	rebuilt: {},
+	placeholders: [],
+	restoreKinds: {},
+	stepsAccepted: [],
+	...over
+});
+
+describe("the length formula", () => {
+	const limits = scrubLimits();
+	it("pacing loses to the cap, fixed waits and margin apply, and the result is ceiled", () => {
+		// sum 10: pacing 10×2 = 20 s; cap 10/500×3600 = 72 s; fixed waits for a first open
+		// (delete + npm ack) = 2×(120+900+30) + 1800 = 3900; (72+3900)×1.25 = 4965.
+		expect(sessionLengthSeconds({ transfersOut: 10 }, 2, 500, limits)).toBe(4965);
+	});
+
+	it("pacing dominates when the budgets are large enough", () => {
+		// sum 500: pacing 1000 s vs cap 3600 s → cap wins. sum 1000: pacing 2000 s vs 7200 → cap.
+		// sum 2000: pacing 4000 vs 14400 → cap. pacing wins only above sum ≈ 2778.
+		const big = sessionLengthSeconds({ a: 5000 }, 0, 500, { ...limits, onboardingAllowanceSeconds: 0 });
+		// pacing 10000 vs cap 36000 → 36000 × 1.25 = 45000 → clamped to maxSeconds.
+		expect(big).toBe(limits.maxSeconds);
+	});
+
+	it("clamps to minSeconds when nothing buys time", () => {
+		const tight = { ...limits, minSeconds: 900, maxSeconds: 21600, onboardingAllowanceSeconds: 0 };
+		expect(sessionLengthSeconds({}, 0, 500, tight)).toBe(900);
+	});
+
+	it("counts the fixed waits from the reservations the chain still needs", () => {
+		const chain = chainFixture({ delete: { attempted: null, confirmed: "2026-12-01T13:00:00.000Z" }, npmAck: null });
+		// delete confirmed, ack pending → 1 remaining: 1×1050 + 1800 = 2850 fixed.
+		expect(remainingReservations(chain)).toBe(1);
+		const sum = 10;
+		const expected = Math.ceil((Math.max(sum * 2, (sum / 500) * 3600) + 2850) * 1.25);
+		expect(sessionLengthSeconds({ transfersOut: sum }, 1, 500, limits)).toBe(expected);
+		expect(remainingReservations(undefined)).toBe(2);
+		expect(remainingReservations(chainFixture({ phase: "finished" }))).toBe(0);
+	});
+});
+
+describe("the share calculator", () => {
+	it("divides the cap by the live sessions plus this one", () => {
+		expect(globalShare(500, 0)).toBe(500);
+		expect(globalShare(500, 1)).toBe(250);
+		expect(globalShare(500, 19)).toBe(25);
+	});
+
+	it("counts live sessions across every scrub, never expired ones", () => {
+		const state: ScrubState = {
+			version: 1,
+			clockFloorMs: T0,
+			cooldownUntilMs: 0,
+			reservation: null,
+			scrubs: {
+				a: {
+					scrubId: "a",
+					tokenHash: "h",
+					holdingLock: null,
+					chains: [
+						chainFixture({
+							sessions: [{ openedAt: iso(T0), expiresAt: iso(T0 + 60_000), declared: {}, remaining: {}, globalShare: 500 }]
+						})
+					]
+				},
+				b: {
+					scrubId: "b",
+					tokenHash: "h",
+					holdingLock: null,
+					chains: [
+						chainFixture({
+							oldId: 12,
+							oldName: "example-org/other",
+							sessions: [
+								{ openedAt: iso(T0), expiresAt: iso(T0 + 60_000), declared: {}, remaining: {}, globalShare: 500 },
+								{ openedAt: iso(T0), expiresAt: iso(T0 - 60_000), declared: {}, remaining: {} }
+							]
+						})
+					]
+				}
+			}
+		};
+		expect(countLiveSessions(state, T0)).toBe(2);
+	});
+
+	it("the keep-alive extends a session to a pending delete or npm_ack reservation's expiry, never beyond", () => {
+		const chain = chainFixture({
+			sessions: [{ openedAt: iso(T0), expiresAt: iso(T0 + 60_000), declared: {}, remaining: {}, globalShare: 500 }]
+		});
+		const state = (reservation: ScrubState["reservation"]): ScrubState => ({
+			version: 1,
+			clockFloorMs: T0,
+			cooldownUntilMs: 0,
+			reservation,
+			scrubs: {}
+		});
+		const deleteReservation = {
+			id: "r1",
+			kind: "delete" as const,
+			owner: "example-org",
+			repo: "repo",
+			agent: "repo",
+			connectionId: "c1",
+			session: "s",
+			tokenHash: "h",
+			createdAt: iso(T0),
+			expiresAt: iso(T0 + 600_000),
+			issueCount: 0,
+			npmProvenance: false,
+			destructionSet: READ_SET()
+		};
+		expect(keepAliveUntil(chain, state(deleteReservation))).toBe(T0 + 600_000);
+		expect(sessionLiveUntil(chain, chain.sessions[0]!, state(deleteReservation))).toBe(T0 + 600_000);
+		// An open reservation keeps nothing alive.
+		const openReservation = {
+			...deleteReservation,
+			kind: "open" as const,
+			scrubId: "a",
+			budgets: {},
+			sessionLengthSeconds: 900,
+			continuation: false,
+			globalShare: 500
+		};
+		expect(keepAliveUntil(chain, state(openReservation as ScrubState["reservation"]))).toBeUndefined();
+		expect(sessionLiveUntil(chain, chain.sessions[0]!, state(null))).toBe(T0 + 60_000);
+		// A reservation for another repo keeps nothing alive either.
+		const elsewhere = { ...deleteReservation, owner: "example-org", repo: "other" };
+		expect(keepAliveUntil(chain, state(elsewhere))).toBeUndefined();
+	});
+});
+
+describe("the destruction set helpers", () => {
+	it("growth is a count that rose or a flag that turned on; a change to or from null counts too", () => {
+		const base = READ_SET();
+		expect(destructionGrown(base, READ_SET())).toBe(false);
+		expect(destructionGrown(base, READ_SET({ forks: 1 }))).toBe(true);
+		expect(destructionGrown(base, READ_SET({ wiki: true }))).toBe(true);
+		expect(destructionGrown(base, READ_SET({ stars: 1 }))).toBe(false); // shrinking is not growth
+		// A field that became unreadable (or capped) may be hiding growth — it voids.
+		expect(destructionGrown(READ_SET({ pullRequests: 5 }), READ_SET({ pullRequests: null }))).toBe(true);
+		// A field that became readable brought growth into the open — it voids too.
+		expect(destructionGrown(READ_SET({ pullRequests: null }), READ_SET({ pullRequests: 5 }))).toBe(true);
+		// Unread on both sides: nothing to compare, no growth.
+		expect(destructionGrown(READ_SET({ pullRequests: null }), READ_SET({ pullRequests: null }))).toBe(false);
+		expect(
+			destructionGrown(
+				READ_SET({ secrets: { repo: 1, environment: null, dependabot: null, codespaces: null } }),
+				READ_SET({ secrets: { repo: 2, environment: null, dependabot: null, codespaces: null } })
+			)
+		).toBe(true);
+		// A secret count that became unreadable voids the same way.
+		expect(
+			destructionGrown(
+				READ_SET({ secrets: { repo: 1, environment: null, dependabot: null, codespaces: null } }),
+				READ_SET({ secrets: { repo: null, environment: null, dependabot: null, codespaces: null } })
+			)
+		).toBe(true);
+	});
+
+	it("the summary lists what was read and marks the rest", () => {
+		const line = destructionSummary(READ_SET());
+		expect(line).toContain("Lost if the repo is deleted: 0 forks, 0 projects, 2 stars, 2 watchers; wiki none, pages none.");
+		expect(line).toContain(
+			"Not yet read: pull requests, discussions, releases, release assets, packages, Actions artifacts, security advisories, deploy keys, repo secrets, environment secrets, Dependabot secrets, Codespaces secrets."
+		);
+	});
+});
+
+describe("the stamps and hashes", () => {
+	it("the next step boundary is strictly after now", () => {
+		expect(nextStepBoundary(T0)).toBe(T0 + 30_000);
+		expect(nextStepBoundary(T0 + 1)).toBe(T0 + 30_000);
+		expect(nextStepBoundary(T0 + 30_000)).toBe(T0 + 60_000);
+	});
+
+	it("the token hash is sha256 hex, stable per token", () => {
+		expect(hashToken("tok-1")).toBe(hashToken("tok-1"));
+		expect(hashToken("tok-1")).toMatch(/^[0-9a-f]{64}$/);
+		expect(hashToken("tok-1")).not.toBe(hashToken("tok-2"));
+	});
+
+	it("the expiry is shown in Pacific time with the zone", () => {
+		// 12:15:30Z on Dec 1 is 04:15:30 PST (UTC-8).
+		expect(pacificStamp("2026-12-01T12:15:30.000Z")).toMatch(/Dec 1, 2026, 4:15:30 AM PST/);
+		// A summer instant is PDT.
+		expect(pacificStamp("2026-07-01T12:15:30.000Z")).toMatch(/PDT/);
+	});
+});
+
+const iso = (ms: number): string => new Date(ms).toISOString();
+
+describe("reserve", () => {
+	it("claims the slot, waits out the step boundary, and returns the three first lines", async () => {
+		const h = harness();
+		const outcome = await h.service.handle(h.reserveArgs(), h.caller);
+		const out = outcome.result as { summary: string[]; detail: Record<string, unknown> };
+		// The wait: until the next step boundary after the call, with the mutex released.
+		expect(h.sleep).toHaveBeenCalledWith(30_000);
+		const [line1, line2, line3] = out.summary;
+		const reservation = h.readState().reservation!;
+		expect(line1).toBe(
+			`SCRUB OPEN example-org/repo (id 11) — reservation ${reservation.id} — session sess-1 (self-reported), connection c1a2`
+		);
+		expect(line2).toContain("Lost if the repo is deleted: 0 forks, 0 projects, 2 stars, 2 watchers");
+		expect(line2).toContain("Not yet read:");
+		expect(line2).toContain("point of no return: the first issue transfer out. Abort renumbers returned issues.");
+		expect(line3).toMatch(/^Give ONE code from the gh-broker SCRUB authenticator entry, only in reply to this call, before .+ PST\.$/);
+		// The detail carries the budgets, the length they buy, and the full set.
+		expect(out.detail.budgets).toEqual({ transfersOut: 10 });
+		expect(out.detail.sessionLengthSeconds).toBe(4965);
+		expect(out.detail.globalShare).toBe(500);
+		// The slot: the reservation pending, createdAt on the boundary, the 15-minute hold.
+		expect(reservation.kind).toBe("open");
+		expect(reservation.createdAt).toBe(iso(T0 + 30_000));
+		expect(reservation.expiresAt).toBe(iso(T0 + 30_000 + 900_000));
+		expect(reservation.tokenHash).toBe(hashToken("tok-1"));
+		expect(reservation.connectionId).toBe(h.caller.connection);
+		// The audit context rides on the outcome, per call.
+		expect(outcome.audit).toMatchObject({ action: "reserve", scrubId: "scrub-1", session: "sess-1" });
+	});
+
+	it("the share shrinks when a session is already live, and rides on the reservation", async () => {
+		const h = harness();
+		h.seed({
+			...emptyScrubState(T0),
+			scrubs: {
+				other: {
+					scrubId: "other",
+					tokenHash: "h",
+					holdingLock: null,
+					chains: [
+						chainFixture({
+							oldId: 12,
+							oldName: "example-org/other",
+							agent: "repo",
+							sessions: [{ openedAt: iso(T0), expiresAt: iso(T0 + 600_000), declared: {}, remaining: {}, globalShare: 500 }]
+						})
+					]
+				}
+			}
+		});
+		const out = (await h.call(h.reserveArgs(), h.caller)) as { detail: Record<string, unknown> };
+		expect(out.detail.globalShare).toBe(250); // 500 / (1 live + this one)
+		expect(h.readState().reservation!.globalShare).toBe(250);
+	});
+
+	it("the consuming reserve kinds refuse on their arguments, with their context", async () => {
+		const h = harness();
+		// A delete/npm_ack reserve names an existing scrub's chain: without the token's scrub
+		// it refuses with the target named.
+		const refused = await h.call(h.reserveArgs({ kind: "delete", scrubId: undefined }), h.caller).catch((err: unknown) => err);
+		expect(refused).toBeInstanceOf(ScrubRefusal);
+		expect((refused as ScrubRefusal).scrub).toMatchObject({ action: "reserve" });
+	});
+
+	it("argument refusals carry their action's context, so the row is a deny", async () => {
+		const h = harness();
+		const refused = await h.call({ action: "reserve" }, h.caller).catch((err: unknown) => err);
+		expect((refused as ScrubRefusal).scrub).toEqual({ action: "reserve" });
+		const cancelled = await h.call({ action: "cancel" }, h.caller).catch((err: unknown) => err);
+		expect((cancelled as ScrubRefusal).scrub).toEqual({ action: "cancel" });
+	});
+
+	it("a cancel with the wrong token carries the pending reservation's context", async () => {
+		const h = harness();
+		await h.call(h.reserveArgs(), h.caller);
+		const reservation = h.readState().reservation!;
+		const refused = await h
+			.call({ action: "cancel", reservationId: reservation.id, scrubToken: "wrong" }, h.caller)
+			.catch((err: unknown) => err);
+		expect((refused as ScrubRefusal).scrub).toMatchObject({ action: "cancel", session: "sess-1", target: "example-org/repo" });
+		expect(h.readState().reservation!.id).toBe(reservation.id);
+	});
+
+	it("refuses the holding repo and the protected repos, by id (M3)", async () => {
+		const h = harness();
+		await expect(h.call(h.reserveArgs({ repo: "holding" }), h.caller)).rejects.toThrow(
+			/example-org\/holding \(id 2\) is the holding repo or a protected repo/
+		);
+		await expect(h.call(h.reserveArgs({ repo: "infra" }), h.caller)).rejects.toThrow(
+			/example-org\/infra \(id 1\) is the holding repo or a protected repo/
+		);
+	});
+
+	it("refuses a rename redirect and a missing repo", async () => {
+		const h = harness();
+		(h.github.identity as ReturnType<typeof vi.fn>).mockResolvedValueOnce({ id: 11, fullName: "example-org/renamed" });
+		await expect(h.call(h.reserveArgs(), h.caller)).rejects.toThrow(/redirects to example-org\/renamed/);
+		await expect(h.call(h.reserveArgs({ repo: "missing" }), h.caller)).rejects.toThrow(/no repo at example-org\/missing/);
+	});
+
+	it("refuses a second chain on the same repo, by name or id", async () => {
+		const h = harness();
+		h.seed({ ...emptyScrubState(T0), scrubs: { s0: { scrubId: "s0", tokenHash: "h", holdingLock: null, chains: [chainFixture()] } } });
+		await expect(h.call(h.reserveArgs(), h.caller)).rejects.toThrow(/already has an unfinished scrub chain \(scrub s0, phase open\)/);
+		// The id alone is enough: a chain holding old id 11 under another name.
+		h.seed({
+			...emptyScrubState(T0),
+			scrubs: { s0: { scrubId: "s0", tokenHash: "h", holdingLock: null, chains: [chainFixture({ oldName: "example-org/renamed" })] } }
+		});
+		await expect(h.call(h.reserveArgs(), h.caller)).rejects.toThrow(/already has an unfinished scrub chain/);
+	});
+
+	it("a continuation reserve refuses a chain that belongs to another agent", async () => {
+		const h = harness();
+		h.seed({
+			...emptyScrubState(T0),
+			scrubs: {
+				"scrub-1": { scrubId: "scrub-1", tokenHash: hashToken("tok-1"), holdingLock: null, chains: [chainFixture({ agent: "other" })] }
+			}
+		});
+		await expect(h.call(h.reserveArgs({ continuation: true }), h.caller)).rejects.toThrow(
+			/the chain at example-org\/repo belongs to agent other, not repo/
+		);
+		expect(h.readState().reservation).toBeNull();
+	});
+
+	it("refuses a scrub id held under another token", async () => {
+		const h = harness();
+		h.seed({
+			...emptyScrubState(T0),
+			scrubs: { "scrub-1": { scrubId: "scrub-1", tokenHash: hashToken("other-token"), holdingLock: null, chains: [] } }
+		});
+		await expect(h.call(h.reserveArgs(), h.caller)).rejects.toThrow(/scrub-1 already exists with a different scrub token/);
+	});
+
+	it("refuses budgets over maxOps, malformed budgets, and names outside the \u00a74 vocabulary", async () => {
+		const h = harness();
+		await expect(h.call(h.reserveArgs({ budgets: { madeUp: 5 } }), h.caller)).rejects.toThrow(
+			/budget "madeUp" is not one of this broker's scrub budgets/
+		);
+		await expect(h.call(h.reserveArgs({ budgets: { transfersOut: 10_001 } }), h.caller)).rejects.toThrow(
+			/sum to 10001, over scrub\.maxOps/
+		);
+		await expect(h.call(h.reserveArgs({ budgets: { transfersOut: -1 } }), h.caller)).rejects.toThrow(
+			/budget "transfersOut" must be a non-negative integer/
+		);
+		await expect(h.call(h.reserveArgs({ budgets: undefined }), h.caller)).rejects.toThrow(/needs "budgets"/);
+	});
+
+	it("refuses a failed destruction read, and reads nothing the agent could set", async () => {
+		const h = harness();
+		(h.github.destructionSet as ReturnType<typeof vi.fn>).mockRejectedValueOnce(new Error("502"));
+		await expect(h.call(h.reserveArgs(), h.caller)).rejects.toThrow(/destruction set could not be read/);
+		expect(h.readState().reservation).toBeNull();
+	});
+
+	it("refuses a second reserve while one is pending, naming the holder, coalescing the repeat", async () => {
+		const h = harness();
+		await h.call(h.reserveArgs(), h.caller);
+		await expect(h.call(h.reserveArgs({ session: "sess-2" }), h.caller)).rejects.toThrow(
+			/a reservation is already pending: open example-org\/repo for agent repo \(session sess-1, self-reported\)/
+		);
+		// The refusal carries the holder's context; the repeat within the minute is coalesced.
+		const second = await h.call(h.reserveArgs({ session: "sess-2" }), h.caller).catch((err: { coalesced?: boolean }) => err);
+		expect((second as { coalesced?: boolean }).coalesced).toBe(true);
+		expect(h.readState().reservation!.session).toBe("sess-1");
+	});
+
+	it("two concurrent reserves race for the one slot: exactly one wins", async () => {
+		const h = harness();
+		const first = h.call(h.reserveArgs({ session: "first" }), h.caller);
+		const second = h.call(h.reserveArgs({ session: "second" }), { user: "repo", connection: "other-connection-9" });
+		const settled = await Promise.allSettled([first, second]);
+		const winners = settled.filter((s) => s.status === "fulfilled");
+		const losers = settled.filter((s) => s.status === "rejected");
+		expect(winners).toHaveLength(1);
+		expect(losers).toHaveLength(1);
+		expect((losers[0] as PromiseRejectedResult).reason).toMatchObject({ message: expect.stringMatching(/already pending/) });
+	});
+
+	it("a failed store write leaves no reservation behind", async () => {
+		const h = harness();
+		(h.github.identity as ReturnType<typeof vi.fn>).mockImplementationOnce(async () => {
+			rmSync(h.dir, { recursive: true, force: true }); // the store's folder vanishes mid-flight
+			return { id: 11, fullName: "example-org/repo" };
+		});
+		await expect(h.call(h.reserveArgs(), h.caller)).rejects.toThrow(/could not be saved|changed since it was last read/);
+		// Nothing pending: the store's next read serves a state with no reservation.
+		expect(h.store.read().state.reservation).toBeNull();
+		expect(h.sleep).not.toHaveBeenCalled();
+	});
+});
+
+describe("the store's clock floor", () => {
+	it("a reserve is refused while the real clock is behind the floor — its codes could never pass notBefore", async () => {
+		const h = harness();
+		h.seed({ ...emptyScrubState(T0 + 3_600_000), cooldownUntilMs: 0 }); // the floor is an hour ahead
+		await expect(h.call(h.reserveArgs(), h.caller)).rejects.toThrow(
+			/behind the store's clock floor \(2026-12-01T13:00:00\.000Z\).*notBefore.*Nothing was reserved/
+		);
+		expect(h.readState().reservation).toBeNull();
+	});
+});
+
+describe("lapse and the cooldown", () => {
+	it("a reservation lapses at its expiry; the cooldown runs from the expiry; then a fresh reserve", async () => {
+		const h = harness();
+		await h.call(h.reserveArgs(), h.caller);
+		const expiry = Date.parse(h.readState().reservation!.expiresAt);
+		h.clock.t = expiry + 1;
+		// The next reserve sees the lapse: the slot is cooling down until expiry + 120 s.
+		await expect(h.call(h.reserveArgs(), h.caller)).rejects.toThrow(/cooling down until/);
+		expect(h.readState().reservation).toBeNull();
+		expect(h.readState().cooldownUntilMs).toBe(expiry + 120_000);
+		// The lapse got its own audit row.
+		expect(auditLines().find((l) => String(l.detail).includes("lapsed at its expiry"))).toBeTruthy();
+		// Past the cooldown, a fresh reserve runs.
+		h.clock.t = expiry + 120_000 + 1;
+		await expect(h.call(h.reserveArgs(), h.caller)).resolves.toBeTruthy();
+		expect(h.readState().reservation).not.toBeNull();
+	});
+});
+
+describe("cancel", () => {
+	it("withdraws the reservation but keeps the slot until the original expiry plus the cooldown (H1)", async () => {
+		const h = harness();
+		await h.call(h.reserveArgs(), h.caller);
+		const reservation = h.readState().reservation!;
+		const out = (await h.call({ action: "cancel", reservationId: reservation.id, scrubToken: "tok-1" }, h.caller)) as {
+			cancelled: string;
+			slotHeldUntil: string;
+			cooldownUntil: string;
+		};
+		expect(out.cancelled).toBe(reservation.id);
+		expect(out.slotHeldUntil).toBe(reservation.expiresAt);
+		expect(out.cooldownUntil).toBe(iso(Date.parse(reservation.expiresAt) + 120_000));
+		expect(h.readState().reservation).toBeNull();
+		// Before the original expiry the slot is still claimed.
+		h.clock.t = Date.parse(reservation.expiresAt) - 1;
+		await expect(h.call(h.reserveArgs(), h.caller)).rejects.toThrow(/cooling down until/);
+		// And until expiry + cooldown.
+		h.clock.t = Date.parse(reservation.expiresAt) + 60_000;
+		await expect(h.call(h.reserveArgs(), h.caller)).rejects.toThrow(/cooling down until/);
+		h.clock.t = Date.parse(reservation.expiresAt) + 120_000 + 1;
+		await expect(h.call(h.reserveArgs(), h.caller)).resolves.toBeTruthy();
+	});
+
+	it("refuses a wrong id, a wrong token and another agent, without clearing the slot", async () => {
+		const h = harness();
+		await h.call(h.reserveArgs(), h.caller);
+		const reservation = h.readState().reservation!;
+		await expect(h.call({ action: "cancel", reservationId: "nope", scrubToken: "tok-1" }, h.caller)).rejects.toThrow(
+			/no pending reservation with id nope/
+		);
+		await expect(h.call({ action: "cancel", reservationId: reservation.id, scrubToken: "wrong" }, h.caller)).rejects.toThrow(
+			/scrub token does not match/
+		);
+		await expect(
+			h.call({ action: "cancel", reservationId: reservation.id, scrubToken: "tok-1" }, { user: "other", connection: "c9" })
+		).rejects.toThrow(/belongs to agent repo/);
+		expect(h.readState().reservation!.id).toBe(reservation.id);
+	});
+});
+
+describe("pending", () => {
+	it("reports the holder without the id, and the id only for the right token", async () => {
+		const h = harness();
+		await expect(h.call({ action: "pending" }, h.caller)).resolves.toEqual({ reservation: null });
+		await h.call(h.reserveArgs(), h.caller);
+		const reservation = h.readState().reservation!;
+		const anonymous = (await h.call({ action: "pending" }, h.caller)) as { reservation: Record<string, unknown> };
+		expect(anonymous.reservation).toMatchObject({
+			kind: "open",
+			repo: "example-org/repo",
+			agent: "repo",
+			session: "sess-1",
+			expired: false
+		});
+		expect(anonymous.reservation.id).toBeUndefined();
+		// A lost reserve response is recovered through pending: the id, then a cancel.
+		const known = (await h.call({ action: "pending", scrubToken: "tok-1" }, h.caller)) as { reservation: { id: string } };
+		expect(known.reservation.id).toBe(reservation.id);
+		await expect(h.call({ action: "pending", scrubToken: "wrong" }, h.caller)).rejects.toThrow(/does not match the pending reservation/);
+		// The token refusal carries its scrub context, like every other token refusal.
+		const refused = await h.call({ action: "pending", scrubToken: "wrong" }, h.caller).catch((err: unknown) => err);
+		expect(refused).toBeInstanceOf(ScrubRefusal);
+		expect((refused as ScrubRefusal).scrub).toMatchObject({ action: "pending", target: "example-org/repo" });
+	});
+});

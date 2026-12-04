@@ -7,7 +7,7 @@
  *	@Email: <Shinrai@users.noreply.github.com>
  *	-----
  *	@Last modified by: Nate Corcoran <CLDMV> (Shinrai@users.noreply.github.com)
- *	@Last modified time: 2026-11-28T22:54:21-08:00 (1795935261)
+ *	@Last modified time: 2026-12-01T22:21:33-08:00 (1796192493)
  *	-----
  *	@Copyright: Copyright (c) 2013-2026 Catalyzed Motivation Inc. All rights reserved.
  *
@@ -15,35 +15,100 @@
 
 import { createServer, type Socket } from "node:net";
 import { chmodSync, chownSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, unlinkSync } from "node:fs";
+import { randomBytes } from "node:crypto";
 import { join } from "node:path";
 import { Server } from "@modelcontextprotocol/sdk/server/index.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { CallToolRequestSchema, ListToolsRequestSchema, type Tool } from "@modelcontextprotocol/sdk/types.js";
 import pkg from "../package.json" with { type: "json" };
-import type { Config } from "./types.ts";
+import type { Config, SecretStore } from "./types.ts";
 import type { Router } from "./router.ts";
 import { agentsDir, parseAgentGroups, type Agent } from "./agents.ts";
+import { SCRUB_TOOL, otpSetupProblem } from "./otp/policy.ts";
+import { unavailableReason } from "./availability.ts";
+import { buildCatalog, type CatalogUpstream } from "./catalog.ts";
+import { hostTokenResolver } from "./router.ts";
 
 const SERVER_INFO = { name: "gh-broker", version: pkg.version };
 
 export interface ServerOptions {
 	/** The group database to read agents from. Defaults to /etc/group. */
 	groupFile?: string;
+	/**
+	 * Per-agent extra tools (design #291 §1's per-agent catalog): tools served only on the
+	 * sockets of the users the callback lists them for. The daemon appends the scrub tool
+	 * for the users in config.scrub.agents; everyone else's tools/list never shows it. The
+	 * callback runs once per agent, at listen time.
+	 */
+	extraToolsFor?: (user: string) => Tool[];
+}
+
+/**
+ * A broker connection's own random id (design #291 §1): assigned when the socket
+ * connection is accepted, carried in the router's Caller beside the user, and never
+ * returned to the agent — scrub's consuming calls are bound to it (§3b), and nothing
+ * echoes it back.
+ */
+function connectionId(): string {
+	return randomBytes(16).toString("hex");
+}
+
+/**
+ * The per-agent catalog wiring (design #291 §1), as index.ts serves it: the scrub tool
+ * comes out of the shared catalog and is appended only on the sockets of the users
+ * `agents` lists. With no agent list (no config.scrub) nothing is ever appended.
+ */
+export function splitPerAgentTools(
+	catalog: Tool[],
+	agents: string[] | undefined
+): { shared: Tool[]; extraToolsFor: (user: string) => Tool[] } {
+	const scrubTools = catalog.filter((t) => t.name === SCRUB_TOOL);
+	const shared = catalog.filter((t) => t.name !== SCRUB_TOOL);
+	return { shared, extraToolsFor: (user) => (agents?.includes(user) ? scrubTools : []) };
+}
+
+/**
+ * The daemon's catalog wiring (the startup path's capability + catalog + per-agent split,
+ * extracted from main() so it can be built and tested on its own): the availability facts
+ * over the secret store (ref presence, the OTP setup check, and — for scrub — the LISTING
+ * closure, which is the static facts only, never the id state, since the catalog is built
+ * once before the background id check lands), the catalog itself over the real per-call
+ * resolver, and the per-agent split that serves the scrub tool only on the sockets of the
+ * users config.scrub.agents lists.
+ */
+export async function daemonCatalog(
+	config: Config,
+	secrets: SecretStore,
+	upstream: CatalogUpstream,
+	scrubListingProblem?: () => string | undefined
+): Promise<{ catalog: Tool[]; shared: Tool[]; extraToolsFor: (user: string) => Tool[] }> {
+	const capability = {
+		has: (ref: string) => secrets.has(ref),
+		otpProblem: () => otpSetupProblem(config, secrets),
+		...(scrubListingProblem ? { scrubProblem: scrubListingProblem } : {})
+	};
+	const catalog = await buildCatalog(config, hostTokenResolver(config, secrets), upstream, {
+		upstreamTimeoutMs: Number(process.env.GH_BROKER_CATALOG_TIMEOUT_MS ?? 10000),
+		log: (message) => console.error(message),
+		unavailable: (rule) => unavailableReason(rule, config, capability)
+	});
+	return { catalog, ...splitPerAgentTools(catalog, config.scrub?.agents) };
 }
 
 /**
  * Each agent connection (the gh-broker connect stdio bridge to that agent's own socket) gets its own MCP
  * Server over a StdioServerTransport bound to that socket. `tools/list` returns the pre-built
- * catalog; `tools/call` delegates to the router with the socket's agent user as the caller
- * (allowlist + OTP + owner/mode → PAT + forward/dispatch). The token never crosses to this side.
+ * catalog; `tools/call` delegates to the router with the socket's agent user and this
+ * connection's id as the caller (allowlist + OTP + owner/mode → PAT + forward/dispatch). The
+ * token never crosses to this side.
  */
-function handleConnection(socket: Socket, router: Router, catalog: Tool[], user: string): void {
+function handleConnection(socket: Socket, router: Router, catalog: Tool[], user: string, connection: string): void {
 	const server = new Server(SERVER_INFO, { capabilities: { tools: { listChanged: true } } });
 
 	server.setRequestHandler(ListToolsRequestSchema, async () => ({ tools: catalog }));
 	server.setRequestHandler(CallToolRequestSchema, async (req) => {
 		const args = (req.params.arguments ?? {}) as Record<string, unknown>;
-		return router.call(req.params.name, args, { user });
+		return router.call(req.params.name, args, { user, connection });
 	});
 
 	const transport = new StdioServerTransport(socket, socket);
@@ -72,10 +137,19 @@ function readAgents(groupFile: string): Agent[] {
 }
 
 /** Listen on one agent's socket, owned by that agent's group with mode 0660. */
-function listenFor(path: string, agent: Agent, router: Router, catalog: Tool[]): Promise<void> {
+function listenFor(
+	path: string,
+	agent: Agent,
+	router: Router,
+	catalog: Tool[],
+	extraToolsFor?: ServerOptions["extraToolsFor"]
+): Promise<void> {
+	// This agent's catalog: the shared one, plus the per-agent extras (the scrub tool for
+	// the users config.scrub.agents lists).
+	const tools = [...catalog, ...(extraToolsFor?.(agent.user) ?? [])];
 	if (existsSync(path)) unlinkSync(path); // clear a stale socket from a prior run
 	return new Promise((resolve, reject) => {
-		const server = createServer((sock: Socket) => handleConnection(sock, router, catalog, agent.user));
+		const server = createServer((sock: Socket) => handleConnection(sock, router, tools, agent.user, connectionId()));
 		server.on("error", reject);
 		server.listen(path, () => {
 			try {
@@ -121,6 +195,6 @@ export async function startServer(config: Config, router: Router, catalog: Tool[
 		);
 		return [];
 	}
-	for (const agent of agents) await listenFor(join(dir, `${agent.user}.sock`), agent, router, catalog);
+	for (const agent of agents) await listenFor(join(dir, `${agent.user}.sock`), agent, router, catalog, options.extraToolsFor);
 	return agents.map((a) => a.user);
 }

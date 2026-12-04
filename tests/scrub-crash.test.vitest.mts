@@ -1,0 +1,672 @@
+/**
+ *
+ *	@Project: @cldmv/gh-broker
+ *	@Filename: tests/scrub-crash.test.vitest.mts
+ *	@Date: 2026-12-02T00:00:00-08:00 (1796208000)
+ *	@Author: Nate Corcoran <CLDMV>
+ *	@Email: <Shinrai@users.noreply.github.com>
+ *	-----
+ *	@Last modified by: Nate Corcoran <CLDMV> (Shinrai@users.noreply.github.com)
+ *	@Last modified time: 2026-12-02T00:00:00-08:00 (1796208000)
+ *	-----
+ *	@Copyright: Copyright (c) 2013-2026 Catalyzed Motivation Inc. All rights reserved.
+ *
+ */
+
+/**
+ * The crash test (design #291 §9, required): the compiled broker as a child process
+ * against the fake GitHub (127.0.0.1, in-pod only), `kill -9`ed at injected crash
+ * points — never by timing. After each restart the store's fields are identical to
+ * before (except the fields the crash recovery legitimately advances, named per point),
+ * and the refusals still fire.
+ */
+
+import { describe, expect, it } from "vitest";
+
+// The fake traces every request it serves: a hang inside a scrub call shows up as the
+// last request the daemon made before going quiet.
+process.env.GH_BROKER_FAKE_TRACE = "1";
+import type { Step } from "./helpers/scrub-e2e.mts";
+import { readFileSync, renameSync, rmSync } from "node:fs";
+import { join } from "node:path";
+
+import { readScrubFile } from "../src/scrub/store.ts";
+import { scrubCommand, writeScrubFile, type ScrubDeps } from "../src/cli/scrub.ts";
+import { FakeGitHub } from "./helpers/fake-github.mts";
+import { daemonSetup, daemonEnv, spawnDaemon, awaitSockets, SocketClient, type DaemonHandle } from "./helpers/daemon.mts";
+import {
+	awaitScrubReady,
+	call,
+	continueSession,
+	deleteRepo,
+	openChain,
+	SESSION,
+	SCRUB_TOKEN,
+	REPO,
+	theBudgets,
+	scrubCode,
+	scrubCodeNext
+} from "./helpers/scrub-e2e.mts";
+
+const ROOT = join(process.cwd(), "tmp", "scrub-crash-tests");
+const SCRUB_SEED = "KRSXG5CTMVRXEZLUKRSXG5CTMVRXEZLU";
+const STORE = "scrub-state.json";
+
+let n = 0;
+
+interface Case {
+	dir: string;
+	fake: FakeGitHub;
+	daemon: DaemonHandle | null;
+	client: SocketClient | null;
+}
+
+/** Start one crash scenario: a fresh fake (its own port and state), a fresh dir, the daemon, the socket. */
+async function startCase(extraEnv: Record<string, string> = {}): Promise<Case> {
+	const caseFake = new FakeGitHub();
+	await caseFake.listen();
+	const dir = join(ROOT, `case-${n++}`);
+	rmSync(dir, { recursive: true, force: true });
+	daemonSetup(dir, { fakeApi: caseFake.url.api, fakeMcp: caseFake.url.mcp, scrubToken: SCRUB_TOKEN });
+	// The protected/holding repos and the chain's repo exist BEFORE the daemon starts: the
+	// id check resolves the protected/holding names in the background right after listen.
+	caseFake.repo("example-org/example-infra");
+	caseFake.repo("example-org/example-holding");
+	caseFake.repo(REPO);
+	// The chain's one issue: the walk moves a real issue, so the records and the
+	// number-consumed point have something to consume.
+	caseFake.issue(REPO, {
+		number: 1,
+		title: "the one issue",
+		body: "the body",
+		labels: [{ name: "bug", color: "d73a4a" }],
+		pinned: true,
+		locked: false
+	});
+	// An org variable with this repo selected: the snapshot's org walk records it and
+	// the secret_access re-grant re-grants it to the recreated repo.
+	caseFake.orgSecrets.variables.push({ name: "ORG_VAR", repos: [caseFake.getRepo(REPO)!.id], visibility: "selected" });
+	const daemon = spawnDaemon({ dir, env: daemonEnv(dir, extraEnv), fakeApi: caseFake.url.api, echo: true });
+	await awaitSockets(daemon);
+	const client = new SocketClient();
+	await client.connect(daemon.sockets.repo);
+	lastFake = caseFake;
+	// The id check settles in the background: every scrub action refuses until it lands.
+	try {
+		await awaitScrubReady(client);
+	} catch (err) {
+		console.error(
+			`the scrub integration never came up (${(err as Error).message.slice(0, 200)})\nfake requests (last 10): ${caseFake.requests.slice(-10).join(" | ")}\nfake responses (last 10): ${caseFake.responses.slice(-10).join(" | ")}`
+		);
+		throw err;
+	}
+	return { dir, fake: caseFake, daemon, client };
+}
+
+async function stopCase(c: Case): Promise<void> {
+	await c.client?.close();
+	await c.daemon?.kill();
+	await c.fake.close();
+}
+
+/** The chain record for `REPO` from the store file on disk. */
+function chainOf(dir: string): Record<string, unknown> {
+	const state = JSON.parse(readFileSync(join(dir, STORE), "utf8")) as {
+		scrubs: Record<string, { chains: Array<Record<string, unknown>>; cooldownUntilMs?: number; reservation?: unknown }>;
+	};
+	const scrub = Object.values(state.scrubs)[0]!;
+	const chain = scrub.chains.find((c) => String(c.oldName ?? "").toLowerCase() === REPO.toLowerCase())!;
+	return { chain, state };
+}
+
+/** The store fields the design says must survive a crash unchanged. */
+function fieldsOf(state: Record<string, unknown>, chain: Record<string, unknown>): Record<string, unknown> {
+	return {
+		reservation: state.reservation ?? null,
+		cooldownUntilMs: state.cooldownUntilMs ?? null,
+		budgets: (chain.sessions as Array<Record<string, unknown>>).map((s) => ({ declared: s.declared, remaining: s.remaining })),
+		expiry: (chain.sessions as Array<Record<string, unknown>>).map((s) => s.expiresAt),
+		snapshot: chain.snapshot ? { takenAt: (chain.snapshot as Record<string, unknown>).takenAt } : null,
+		acks: chain.npmAck ?? null,
+		records: { delete: chain.delete, create: chain.create },
+		movedOut: chain.movedOut,
+		nextNumber: chain.nextNumber,
+		claim: chain.claim,
+		maxNumber: chain.maxNumber
+	};
+}
+
+/** Drive the open half of the chain (no crash env needed for these steps). */
+async function driveToDeleted(c: Case): Promise<void> {
+	const { opened } = await openChain({ fake: c.fake, daemon: c.daemon!, client: c.client!, scrubSeed: SCRUB_SEED });
+	if (!opened.ok) throw new Error(`session_open refused: ${opened.error} (the fake's 404s: ${c.fake.misses.join("; ") || "none"})`);
+	const out = await call(c.client!, "issue_transfer_out", { scrubToken: SCRUB_TOKEN });
+	if (!out.ok) throw new Error(`issue_transfer_out refused: ${out.error}`);
+}
+
+describe("the crash test (design #291 §9)", () => {
+	it("a mid-session crash: the session row survives, and the refusal still fires", { timeout: 120_000 }, async () => {
+		const c = await startCase({ GH_BROKER_SCRUB_CRASH_AT: "session" });
+		try {
+			const reserveStep = await call(c.client!, "reserve", {
+				kind: "open",
+				owner: "example-org",
+				repo: "example-repo",
+				session: SESSION,
+				scrubToken: SCRUB_TOKEN,
+				scrubId: "scrub-crash-1",
+				budgets: theBudgets()
+			});
+			expect(reserveStep.ok, `reserve refused: ${reserveStep.ok ? "" : reserveStep.error}`).toBe(true);
+			const reservationId = String(
+				((reserveStep.result as { detail?: Record<string, unknown> }).detail?.reservation as Record<string, unknown> | undefined)?.id ?? ""
+			);
+			// The consuming call hangs at the crash point, which sits AFTER the section-2
+			// write: the code is spent and the session row, the snapshot and the phase are
+			// on disk when the daemon dies.
+			void c.client!.call("scrub", {
+				action: "session_open",
+				reservationId,
+				session: SESSION,
+				scrubToken: SCRUB_TOKEN,
+				otp: scrubCode(SCRUB_SEED)
+			});
+			// Wait for the pre-crash state: the write has landed (the phase is snapshotted —
+			// the daemon is now blocked at the hook, live session on disk).
+			const before = await waitFor((dir) => chainOf(dir).chain.phase === "snapshotted", c.dir);
+			await c.daemon!.kill(); // SIGKILL mid-session, live session on disk
+			await c.client!.close();
+
+			// The restart (no crash env): the store fields are identical.
+			const daemon2 = spawnDaemon({ dir: c.dir, env: daemonEnv(c.dir), fakeApi: c.fake.url.api });
+			try {
+				await awaitSockets(daemon2);
+				const client2 = new SocketClient();
+				await client2.connect(daemon2.sockets.repo);
+				const { state: afterState, chain: afterChain } = chainOf(c.dir);
+				// The session is live on disk: the phase, the session row and the snapshot all
+				// survived (the write landed before the hook); the reservation was consumed by
+				// that same write.
+				expect(afterChain.phase).toBe("snapshotted");
+				expect((afterChain.sessions as unknown[]).length).toBe(1);
+				expect((afterChain.snapshot as Record<string, unknown> | null)?.takenAt).toEqual(
+					(before.chain.snapshot as Record<string, unknown> | null)?.takenAt
+				);
+				expect(afterState.reservation).toBeNull();
+				expect(afterState.cooldownUntilMs).toBeGreaterThan(0);
+				// The refusals still fire: the reservation was consumed by the landed write, so
+				// a second open with its id is refused outright (design §3b).
+				const again = await call(client2, "session_open", {
+					reservationId,
+					session: SESSION,
+					scrubToken: SCRUB_TOKEN,
+					otp: scrubCode(SCRUB_SEED)
+				});
+				expect(again.ok).toBe(false);
+				expect(again.error).toMatch(/no reservation is pending/i);
+				await client2.close();
+			} finally {
+				await daemon2.kill();
+			}
+		} finally {
+			await stopCase(c);
+		}
+	});
+
+	it("an upstream call held open: nothing is written, and the restart resumes clean", { timeout: 120_000 }, async () => {
+		const c = await startCase({});
+		try {
+			const { opened } = await openChain({ fake: c.fake, daemon: c.daemon!, client: c.client!, scrubSeed: SCRUB_SEED });
+			expect(opened.ok).toBe(true);
+			// The fake holds the transfer's pre-read: the daemon hangs inside the call. The
+			// test waits for the fake to report the held request instead of guessing a delay.
+			const hold = c.fake.armHold("GET", /\/issues$/);
+			void call(c.client!, "issue_transfer_out", { scrubToken: SCRUB_TOKEN });
+			await waitFor(() => hold.held(), c.dir);
+			const before = chainOf(c.dir);
+			await c.daemon!.kill(); // SIGKILL with the upstream call held open
+			hold.release();
+			await c.client!.close();
+			const daemon2 = spawnDaemon({ dir: c.dir, env: daemonEnv(c.dir), fakeApi: c.fake.url.api });
+			try {
+				await awaitSockets(daemon2);
+				const client2 = new SocketClient();
+				await client2.connect(daemon2.sockets.repo);
+				const { state, chain } = chainOf(c.dir);
+				expect(fieldsOf(state, chain)).toEqual(fieldsOf(before.state, before.chain));
+				// The retry lands the transfer (the held read answers now).
+				const out = await call(client2, "issue_transfer_out", { scrubToken: SCRUB_TOKEN });
+				expect(out.ok).toBe(true);
+				await client2.close();
+			} finally {
+				await daemon2.kill();
+			}
+		} finally {
+			await stopCase(c);
+		}
+	});
+
+	it(
+		"between delete attempted and confirmed: the record is attempted, the retry or the recovery settles it",
+		{ timeout: 120_000 },
+		async () => {
+			const c = await startCase({ GH_BROKER_SCRUB_CRASH_AT: "delete-attempted" });
+			try {
+				await driveToDeleted(c);
+				const reserveStep = await call(c.client!, "reserve", {
+					kind: "delete",
+					owner: "example-org",
+					repo: "example-repo",
+					session: SESSION,
+					scrubToken: SCRUB_TOKEN
+				});
+				expect(reserveStep.ok, `reserve refused: ${reserveStep.ok ? "" : reserveStep.error}`).toBe(true);
+				const reservationId = String(
+					((reserveStep.result as { detail?: Record<string, unknown> }).detail?.reservation as Record<string, unknown> | undefined)?.id ??
+						""
+				);
+				void c.client!.call("scrub", {
+					action: "repo_delete",
+					reservationId,
+					session: SESSION,
+					scrubToken: SCRUB_TOKEN,
+					otp: scrubCode(SCRUB_SEED)
+				});
+				const before = await waitFor(
+					(dir) => chainOf(dir).chain.delete !== undefined && (chainOf(dir).chain.delete as Record<string, unknown>).attempted !== null,
+					c.dir
+				);
+				await c.daemon!.kill(); // SIGKILL between attempted and confirmed
+				await c.client!.close();
+				const daemon2 = spawnDaemon({ dir: c.dir, env: daemonEnv(c.dir), fakeApi: c.fake.url.api });
+				try {
+					await awaitSockets(daemon2);
+					const client2 = new SocketClient();
+					await client2.connect(daemon2.sockets.repo);
+					const { state, chain } = chainOf(c.dir);
+					// The delete record is untouched (still attempted); the fields survive.
+					expect((chain.delete as Record<string, unknown>).attempted).toEqual((before.chain.delete as Record<string, unknown>).attempted);
+					expect((chain.delete as Record<string, unknown>).confirmed).toBeNull();
+					// The delete RECORD is the field the retry/recovery legitimately advances;
+					// everything else is compared for identity.
+					const afterFields = fieldsOf(state, chain);
+					const beforeFields = fieldsOf(before.state, before.chain);
+					const afterRecords = { ...(afterFields.records as Record<string, unknown>) };
+					delete afterRecords.delete;
+					const beforeRecords = { ...(beforeFields.records as Record<string, unknown>) };
+					delete beforeRecords.delete;
+					expect({ ...afterFields, records: afterRecords }).toEqual({ ...beforeFields, records: beforeRecords });
+					// The refusals still fire: repo_create is refused while the delete is not
+					// confirmed.
+					const created = await call(client2, "repo_create", { scrubToken: SCRUB_TOKEN });
+					expect(created.ok, `repo_create refused: ${created.ok ? "" : created.error}`).toBe(false);
+					// The retry settles it: the repo is still there (the delete never ran), the
+					// one retry is allowed (design §5), and the delete lands with a fresh code.
+					// The crashed attempt's reservation holds the slot until the expiry it showed
+					// (reservationSeconds 5 here) plus the cooldown — poll the reserve until the
+					// slot frees, which is the design's own recovery wait.
+					let retryReserve: Step = { ok: false, error: "not attempted" };
+					const retryDeadline = Date.now() + 15_000;
+					while (Date.now() < retryDeadline) {
+						retryReserve = await call(client2, "reserve", {
+							kind: "delete",
+							owner: "example-org",
+							repo: "example-repo",
+							session: SESSION,
+							scrubToken: SCRUB_TOKEN
+						});
+						if (retryReserve.ok) break;
+						await new Promise((r) => setTimeout(r, 1_000));
+					}
+					expect(retryReserve.ok, `the retry reserve refused: ${retryReserve.ok ? "" : retryReserve.error}`).toBe(true);
+					const retryId = String(
+						((retryReserve.result as { detail?: Record<string, unknown> }).detail?.reservation as Record<string, unknown> | undefined)
+							?.id ?? ""
+					);
+					const retried = await call(client2, "repo_delete", {
+						reservationId: retryId,
+						session: SESSION,
+						scrubToken: SCRUB_TOKEN,
+						otp: scrubCodeNext(SCRUB_SEED)
+					});
+					expect(retried.ok, `the retry delete refused: ${retried.ok ? "" : retried.error}`).toBe(true);
+					const { chain: after } = chainOf(c.dir);
+					expect((after.delete as Record<string, unknown>).confirmed).not.toBeNull();
+					expect(after.phase).toBe("deleted");
+					await client2.close();
+				} finally {
+					await daemon2.kill();
+				}
+			} finally {
+				await stopCase(c);
+			}
+		}
+	);
+
+	it("between delete confirmed's call and its record: the crash recovery confirms the delete", { timeout: 120_000 }, async () => {
+		const c = await startCase({ GH_BROKER_SCRUB_CRASH_AT: "delete-confirmed" });
+		try {
+			await driveToDeleted(c);
+			// The delete HANGS at the crash point (after GitHub answered, before the record):
+			// fire it and wait for its attempted write instead of awaiting the call.
+			void deleteRepo({ fake: c.fake, daemon: c.daemon!, client: c.client!, scrubSeed: SCRUB_SEED }).catch(() => undefined);
+			const before = await waitFor((dir) => (chainOf(dir).chain.delete as Record<string, unknown>).attempted !== null, c.dir);
+			expect((before.chain.delete as Record<string, unknown>).confirmed).toBeNull();
+			// The crash point sits AFTER the delete call: wait until GitHub has answered it
+			// (the repo is gone on the fake) before the kill, so the crash really is between
+			// the delete and its record.
+			await waitFor(() => c.fake.getRepo(REPO) === undefined, c.dir);
+			await c.daemon!.kill(); // SIGKILL: GitHub answered the delete, the record has not run
+			await c.client!.close();
+			expect(c.fake.repos.get(REPO.toLowerCase())).toBeUndefined(); // the repo is GONE
+			const daemon2 = spawnDaemon({ dir: c.dir, env: daemonEnv(c.dir), fakeApi: c.fake.url.api });
+			try {
+				await awaitSockets(daemon2);
+				const client2 = new SocketClient();
+				await client2.connect(daemon2.sockets.repo);
+				// The crash recovery: a fresh reserve reads the gone repo and CONFIRMS the
+				// delete (design §5). The crashed attempt's reservation holds the slot until
+				// the expiry it showed (reservationSeconds 5 here) plus the cooldown — the
+				// first attempt's slot check runs the lapse durably and reports the cooldown,
+				// so poll until the slot frees and the recovery's own refusal answers.
+				let reserveStep: Step = { ok: false, error: "not attempted" };
+				const recoveryDeadline = Date.now() + 15_000;
+				for (;;) {
+					reserveStep = await call(client2, "reserve", {
+						kind: "delete",
+						owner: "example-org",
+						repo: "example-repo",
+						session: SESSION,
+						scrubToken: SCRUB_TOKEN
+					});
+					if (reserveStep.ok || !/cooling down|already pending/i.test(reserveStep.error)) break;
+					if (Date.now() > recoveryDeadline) break;
+					await new Promise((r) => setTimeout(r, 1_000));
+				}
+				// The recovery REFUSES the reservation (the goal state is already reached) —
+				// and its confirm write has landed by the time the refusal returns.
+				expect(reserveStep.ok, `reserve: ${reserveStep.ok ? "" : reserveStep.error}`).toBe(false);
+				expect(reserveStep.error).toMatch(/crash recovery confirmed/i);
+				const { state, chain } = chainOf(c.dir);
+				expect((chain.delete as Record<string, unknown>).attempted).toEqual((before.chain.delete as Record<string, unknown>).attempted);
+				expect((chain.delete as Record<string, unknown>).confirmed).not.toBeNull();
+				// The slot's own fields are the ones the recovery legitimately advanced: the
+				// lapsed reservation (cleared) and the cooldown it wrote.
+				const beforeFields = fieldsOf(before.state, before.chain);
+				const afterFields = fieldsOf(state, chain);
+				const afterRecords = { ...(afterFields.records as Record<string, unknown>) };
+				delete afterRecords.delete;
+				const beforeRecords = { ...(beforeFields.records as Record<string, unknown>) };
+				delete beforeRecords.delete;
+				const { reservation: _afterSlot, cooldownUntilMs: _afterCooldown, ...afterRest } = afterFields;
+				const { reservation: _beforeSlot, cooldownUntilMs: _beforeCooldown, ...beforeRest } = beforeFields;
+				expect({ ...afterRest, records: afterRecords }).toEqual({ ...beforeRest, records: beforeRecords });
+				// The recovery's refusal is a REFUSED RESERVE: it never touches the slot — the
+				// crashed attempt's reservation is still the one pending (its lapse waits for
+				// the next reserve's section, design §3b: nothing was reserved).
+				expect((state.reservation as Record<string, unknown> | null)?.id).toBe(
+					((before.state.reservation as Record<string, unknown> | null) ?? {}).id
+				);
+				// The chain moved on: the phase is deleted (the next step is repo_create).
+				expect(chain.phase).toBe("deleted");
+				await client2.close();
+			} finally {
+				await daemon2.kill();
+			}
+		} finally {
+			await stopCase(c);
+		}
+	});
+
+	it("between create attempted and confirmed: nothing is adopted, the retry adopts the real create", { timeout: 120_000 }, async () => {
+		const c = await startCase({ GH_BROKER_SCRUB_CRASH_AT: "create-attempted" });
+		try {
+			await driveToDeleted(c);
+			const deleted = await deleteRepo({ fake: c.fake, daemon: c.daemon!, client: c.client!, scrubSeed: SCRUB_SEED });
+			expect(deleted.ok, `the delete refused: ${deleted.ok ? "" : deleted.error}`).toBe(true);
+			void c.client!.call("scrub", { action: "repo_create", scrubToken: SCRUB_TOKEN });
+			const before = await waitFor((dir) => (chainOf(dir).chain.create as Record<string, unknown>).attempted !== null, c.dir);
+			expect((before.chain.create as Record<string, unknown>).confirmed).toBeNull();
+			await c.daemon!.kill(); // SIGKILL before the POST
+			await c.client!.close();
+			const daemon2 = spawnDaemon({ dir: c.dir, env: daemonEnv(c.dir), fakeApi: c.fake.url.api });
+			try {
+				await awaitSockets(daemon2);
+				const client2 = new SocketClient();
+				await client2.connect(daemon2.sockets.repo);
+				const { state, chain } = chainOf(c.dir);
+				expect(fieldsOf(state, chain)).toEqual(fieldsOf(before.state, before.chain)); // identical
+				// The retry: a continuation session buys the create budget back (a crash
+				// proves nothing, so the spent budget is not refunded), then the create.
+				const continued = await continueSession({ fake: c.fake, daemon: daemon2, client: client2, scrubSeed: SCRUB_SEED }, { create: 1 });
+				expect(continued.ok, `the continuation refused: ${continued.ok ? "" : continued.error}`).toBe(true);
+				const created = await call(client2, "repo_create", { scrubToken: SCRUB_TOKEN });
+				expect(created.ok, `repo_create refused: ${created.ok ? "" : created.error}`).toBe(true);
+				await client2.close();
+			} finally {
+				await daemon2.kill();
+			}
+		} finally {
+			await stopCase(c);
+		}
+	});
+
+	it("between create confirmed's call and its record: the retry ADOPTS the recreated repo", { timeout: 120_000 }, async () => {
+		const c = await startCase({ GH_BROKER_SCRUB_CRASH_AT: "create-confirmed" });
+		try {
+			await driveToDeleted(c);
+			const deleted = await deleteRepo({ fake: c.fake, daemon: c.daemon!, client: c.client!, scrubSeed: SCRUB_SEED });
+			expect(deleted.ok, `the delete refused: ${deleted.ok ? "" : deleted.error}`).toBe(true);
+			void c.client!.call("scrub", { action: "repo_create", scrubToken: SCRUB_TOKEN });
+			const before = await waitFor((dir) => (chainOf(dir).chain.create as Record<string, unknown>).attempted !== null, c.dir);
+			// The crash point sits AFTER GitHub answered the POST: wait until the recreated
+			// repo exists on the fake before the kill, so the crash really is between the
+			// create and its record (otherwise the retry creates instead of adopting).
+			await waitFor(() => c.fake.getRepo(REPO) !== undefined, c.dir);
+			await c.daemon!.kill(); // SIGKILL: GitHub created the repo, the record has not run
+			await c.client!.close();
+			// The recreated repo EXISTS on the fake, with no issues and Actions off.
+			expect(c.fake.getRepo(REPO)).toBeDefined();
+			const daemon2 = spawnDaemon({ dir: c.dir, env: daemonEnv(c.dir), fakeApi: c.fake.url.api });
+			try {
+				await awaitSockets(daemon2);
+				const client2 = new SocketClient();
+				await client2.connect(daemon2.sockets.repo);
+				const { state, chain } = chainOf(c.dir);
+				expect(fieldsOf(state, chain)).toEqual(fieldsOf(before.state, before.chain)); // identical
+				// The retry ADOPTS the recreated repo (B3/the crash path): no second create.
+				// The continuation buys the create budget the crashed attempt spent.
+				const continued = await continueSession({ fake: c.fake, daemon: daemon2, client: client2, scrubSeed: SCRUB_SEED }, { create: 1 });
+				expect(continued.ok, `the continuation refused: ${continued.ok ? "" : continued.error}`).toBe(true);
+				const created = await call(client2, "repo_create", { scrubToken: SCRUB_TOKEN });
+				expect(created.ok, `repo_create refused: ${created.ok ? "" : created.error}`).toBe(true);
+				const result = created.result as { adopted?: boolean };
+				expect(result.adopted).toBe(true);
+				await client2.close();
+			} finally {
+				await daemon2.kill();
+			}
+		} finally {
+			await stopCase(c);
+		}
+	});
+
+	it("between holding_delete's archive and its delete: the archive stands, the retry deletes", { timeout: 120_000 }, async () => {
+		const c = await startCase({ GH_BROKER_SCRUB_CRASH_AT: "holding-archived" });
+		try {
+			await driveToDeleted(c);
+			const deleted = await deleteRepo({ fake: c.fake, daemon: c.daemon!, client: c.client!, scrubSeed: SCRUB_SEED });
+			expect(deleted.ok, `the delete refused: ${deleted.ok ? "" : deleted.error}`).toBe(true);
+			const created = await call(c.client!, "repo_create", { scrubToken: SCRUB_TOKEN });
+			expect(created.ok, `repo_create refused: ${created.ok ? "" : created.error}`).toBe(true);
+			const rebuilt = await call(c.client!, "issue_rebuild", { original_number: 1, title: "t", body: "b", scrubToken: SCRUB_TOKEN });
+			expect(rebuilt.ok).toBe(true);
+			const holding = c.fake.getRepo("example-org/example-holding")!;
+			const holdingIssue = [...holding.issues.values()].find((i) => i.number === 1)!;
+			void c.client!.call("scrub", { action: "holding_delete", node: holdingIssue.node_id, scrubToken: SCRUB_TOKEN });
+			const before = await waitFor((dir) => {
+				try {
+					const archive = readFileSync(join(dir, "archive", `${encodeURIComponent(REPO)}.json`), "utf8");
+					return archive.includes('"originalNumber": 1');
+				} catch {
+					return false;
+				}
+			}, c.dir);
+			await c.daemon!.kill(); // SIGKILL after the archive, before the delete
+			await c.client!.close();
+			const daemon2 = spawnDaemon({ dir: c.dir, env: daemonEnv(c.dir), fakeApi: c.fake.url.api });
+			try {
+				await awaitSockets(daemon2);
+				const client2 = new SocketClient();
+				await client2.connect(daemon2.sockets.repo);
+				const { state, chain } = chainOf(c.dir);
+				expect(fieldsOf(state, chain)).toEqual(fieldsOf(before.state, before.chain)); // identical
+				// The original is STILL on holding (the delete never ran): the retry deletes
+				// it — a continuation session buys the holdingDeletes budget back first.
+				const continued = await continueSession(
+					{ fake: c.fake, daemon: daemon2, client: client2, scrubSeed: SCRUB_SEED },
+					{ holdingDeletes: 1 }
+				);
+				expect(continued.ok, `the continuation refused: ${continued.ok ? "" : continued.error}`).toBe(true);
+				const held = await call(client2, "holding_delete", { node: holdingIssue.node_id, scrubToken: SCRUB_TOKEN });
+				expect(held.ok).toBe(true);
+				await client2.close();
+			} finally {
+				await daemon2.kill();
+			}
+		} finally {
+			await stopCase(c);
+		}
+	});
+
+	it("between a number-consuming call and its record: the rebuild's record adopts on the retry", { timeout: 120_000 }, async () => {
+		const c = await startCase({ GH_BROKER_SCRUB_CRASH_AT: "number-consumed" });
+		try {
+			await driveToDeleted(c);
+			const deleted = await deleteRepo({ fake: c.fake, daemon: c.daemon!, client: c.client!, scrubSeed: SCRUB_SEED });
+			expect(deleted.ok, `the delete refused: ${deleted.ok ? "" : deleted.error}`).toBe(true);
+			const created = await call(c.client!, "repo_create", { scrubToken: SCRUB_TOKEN });
+			expect(created.ok, `repo_create refused: ${created.ok ? "" : created.error}`).toBe(true);
+			// The rebuild consumes the number: the issue lands as #1 on the recreated repo,
+			// then the crash point blocks before the record runs. Fire and wait for the
+			// observable pre-crash state (the issue is on the new repo).
+			void c.client!.call("scrub", {
+				action: "issue_rebuild",
+				original_number: 1,
+				title: "the one issue",
+				body: "the body",
+				scrubToken: SCRUB_TOKEN
+			});
+			const before = await waitFor(() => {
+				const repo = c.fake.getRepo(REPO);
+				return repo !== undefined && [...repo.issues.values()].length === 1;
+			}, c.dir);
+			// The transfer's record landed (re-keyed to the holding node id, resolution
+			// in-holding); the rebuild's own record (rebuilt-pending) has not.
+			const beforeMoved = Object.values((before.chain.movedOut ?? {}) as Record<string, { originalNumber?: number; resolution?: string }>);
+			expect(beforeMoved.some((m) => m.originalNumber === 1 && m.resolution === "in-holding")).toBe(true);
+			expect(before.chain.nextNumber).toBe(1);
+			await c.daemon!.kill(); // SIGKILL: the call landed, the record has not run
+			await c.client!.close();
+			const daemon2 = spawnDaemon({ dir: c.dir, env: daemonEnv(c.dir), fakeApi: c.fake.url.api });
+			try {
+				await awaitSockets(daemon2);
+				const client2 = new SocketClient();
+				await client2.connect(daemon2.sockets.repo);
+				const { state, chain } = chainOf(c.dir);
+				// Everything except the walk's own fields is identical.
+				const beforeFields = fieldsOf(before.state, before.chain);
+				const afterFields = fieldsOf(state, chain);
+				const { movedOut: _beforeMoved, nextNumber: _beforeNext, ...beforeRest } = beforeFields;
+				const { movedOut: _afterMoved, nextNumber: _afterNext, ...afterRest } = afterFields;
+				expect(afterRest).toEqual(beforeRest);
+				// The retry: a continuation session (the crashed daemon took its session with
+				// it, and the new connection cannot use it), then the pre-check finds OUR
+				// issue at #1 (the marker, created after the attempt) and adopts — the record
+				// lands, charging nothing.
+				const continued = await continueSession({ fake: c.fake, daemon: daemon2, client: client2, scrubSeed: SCRUB_SEED }, { rebuilds: 1 });
+				expect(continued.ok, `the continuation refused: ${continued.ok ? "" : continued.error}`).toBe(true);
+				// The crashed rebuild's claim wedges the walk: the pre-check refuses while a
+				// FRESH claim holds the number (the design's B3 claim guard).
+				const wedged = await call(client2, "issue_rebuild", {
+					original_number: 1,
+					title: "the one issue",
+					body: "the body",
+					scrubToken: SCRUB_TOKEN
+				});
+				expect(
+					wedged.ok,
+					`the wedged rebuild unexpectedly succeeded: ${wedged.ok ? JSON.stringify(wedged.result).slice(0, 120) : ""}`
+				).toBe(false);
+				expect(wedged.error).toMatch(/claimed by an in-flight rebuild call/i);
+				// Root's documented recovery clears it: `sudo gh-broker scrub resolve <chain>
+				// claim` — the test runs the same scrubCommand the CLI dispatches, with the
+				// store helpers the CLI's real deps use (no root gate in the command itself).
+				const cliDeps: ScrubDeps = {
+					log: (line) => console.error(`scrub-cli: ${line}`),
+					error: (line) => console.error(`scrub-cli: ${line}`),
+					now: () => Date.now(),
+					readStore: (path) => readScrubFile(path),
+					writeStore: (path, state, expected) =>
+						writeScrubFile(path, state, { uid: process.getuid!(), gid: process.getgid!() }, { expected }),
+					rename: renameSync,
+					readArchive: (path) => readFileSync(path, "utf8"),
+					holdingIssueCount: async () => 0,
+					audit: () => {}
+				};
+				scrubCommand("resolve", [REPO, "claim"], { otp: { statePath: join(c.dir, "otp-state.json") } } as never, cliDeps);
+				const rebuilt = await call(client2, "issue_rebuild", {
+					original_number: 1,
+					title: "the one issue",
+					body: "the body",
+					scrubToken: SCRUB_TOKEN
+				});
+				if (!rebuilt.ok) {
+					const { chain: halted } = chainOf(c.dir);
+					console.error(
+						[
+							`the retried rebuild's issue body: ${JSON.stringify(c.fake.getRepo(REPO)?.issues.get(1)?.body ?? null)}`,
+							`the chain's nonce: ${String(halted.nonce)}`,
+							`the store's claim: ${JSON.stringify(halted.claim)}`
+						].join("\n")
+					);
+				}
+				expect(rebuilt.ok, `issue_rebuild refused: ${rebuilt.ok ? "" : rebuilt.error}`).toBe(true);
+				const result = rebuilt.result as { transferred?: number; landed?: number; phase?: string };
+				expect(result.landed).toBe(1);
+				expect(result.phase).toBe("walked");
+				const { chain: afterChain } = chainOf(c.dir);
+				const keys = Object.keys((afterChain.movedOut ?? {}) as Record<string, unknown>);
+				expect(keys.some((k) => k.startsWith("pending:"))).toBe(false); // the record is re-keyed
+				expect(afterChain.nextNumber).toBe(2);
+				expect(afterChain.phase).toBe("walked");
+				await client2.close();
+			} finally {
+				await daemon2.kill();
+			}
+		} finally {
+			await stopCase(c);
+		}
+	});
+});
+
+/** The case's fake, for the waitFor's failure dump (the fake's request/response tails). */
+let lastFake: FakeGitHub | null = null;
+
+/** Poll `check` against the store file until it holds (or the deadline passes). */
+async function waitFor(check: (dir: string) => boolean, dir: string, deadlineMs = 15_000): Promise<ReturnType<typeof chainOf>> {
+	const deadline = Date.now() + deadlineMs;
+	let last: ReturnType<typeof chainOf> | null = null;
+	while (Date.now() < deadline) {
+		try {
+			last = chainOf(dir);
+			if (check(dir)) return last!;
+		} catch {
+			/* the store file may not exist yet */
+		}
+		await new Promise((r) => setTimeout(r, 50));
+	}
+	throw new Error(
+		`the crash point never reached its pre-state; last store: ${JSON.stringify(last?.chain ?? last, null, 1).slice(0, 2000)}\nfake requests (last 10): ${lastFake?.requests.slice(-10).join(" | ") ?? "none"}\nfake responses (last 10): ${lastFake?.responses.slice(-10).join(" | ") ?? "none"}`
+	);
+}

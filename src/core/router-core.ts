@@ -25,7 +25,7 @@
 
 import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
 import { Octokit } from "@octokit/core";
-import type { NpmConfig, TokenResolver, ToolRule } from "./types.ts";
+import type { Caller, NpmConfig, OtpAudit, TokenResolver, ToolRule } from "./types.ts";
 
 // The dispatch verbs are imported through the old src/verbs/* re-export shims, not their
 // src/core/verbs/ homes, so the suite's module mocks keep intercepting: tests mock the old
@@ -81,6 +81,51 @@ export interface GhcrVerbs {
 	push(input: unknown): Promise<unknown>;
 	status(input: unknown): unknown;
 	tags(input: unknown): Promise<unknown>;
+}
+
+/**
+ * The scrub tool's dispatcher (design #291 §1): the daemon injects its scrub service, the
+ * same way the GhcrVerbs seam works — host-only, since it owns the scrub store. The Router
+ * hands the tool over with the `otp` argument intact (scrub runs its own single-use gate,
+ * never the generic one) and JSON-serializes whatever the handler returns into the tool
+ * response. A Router without one refuses scrub calls fail closed, like the missing ghcr
+ * service; a library host has none at all — invoke refuses the tool outright.
+ */
+/** The scrub audit context a handled call carries (design #291 §8), for the Router's row. */
+export interface ScrubAudit {
+	action: string;
+	scrubId?: string;
+	chain?: string;
+	session?: string;
+	target?: string;
+}
+
+/** What a handled scrub call gives the Router: the tool result, and its audit context. */
+export interface ScrubCallOutcome {
+	/** The tool result the Router JSON-serializes into the content. */
+	result: unknown;
+	/** The call's scrub audit context, merged into the Router's row as `scrub`. Per call —
+	 * never shared mutable state, so a slow call can't put its context on another's row. */
+	audit?: ScrubAudit;
+	/** The single-use gate's audit fields on a consuming call (design #291 §2): the success
+	 * row keeps `otp: "single-use"`. */
+	otp?: OtpAudit;
+}
+
+export interface ScrubVerbs {
+	handle(args: Record<string, unknown>, caller: Caller): Promise<ScrubCallOutcome>;
+	/**
+	 * The router guard against other tools (design #291 §4c, N2/M4): while a chain is
+	 * unfinished, the named non-scrub WRITE is refused when its target resolves to the
+	 * chain's name or holding, when it triggers a `scrub.dispatch` workflow, when it forks
+	 * from or into a chain's name, or — for node-id writes — when the node resolves (or
+	 * cannot be resolved) to a chain's repo or holding. Reads are unaffected. Returns the
+	 * refusal message, or null to allow.
+	 */
+	guardWrite(tool: string, args: Record<string, unknown>): Promise<string | null>;
+	/** The caller's scrub sessions for `otp_status` (design §8): the same per-chain view
+	 * session_status gives, minus the token's own details. */
+	scrubSessionCounts(user: string): unknown;
 }
 
 /** What the dispatch layer runs with — today's shapes, nothing invented. */
@@ -236,6 +281,11 @@ export async function dispatchCustom(
 	person: string
 ): Promise<CallToolResult> {
 	switch (tool) {
+		case "scrub":
+			// Excluded from the library dispatch (design #291 §1): the daemon's Router intercepts
+			// scrub before dispatchCall and hands it to the injected ScrubVerbs; only a host that
+			// somehow reaches this case with no scrub service lands here. Fail closed, named.
+			throw new Error(`custom verb "${tool}" runs on the daemon's scrub service; it is not dispatched here`);
 		// DEFERRED: link_issue (App-token-only addClosingIssueReference) is not wired in — see docs.
 		// Re-enable by restoring this case + the import above + the catalog block, adding a
 		// link_issue allowlist entry to config, and configuring config.app + owner installationId.
