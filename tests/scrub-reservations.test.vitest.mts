@@ -35,6 +35,7 @@ import {
 	globalShare,
 	hashToken,
 	keepAliveUntil,
+	closeOpenSessions,
 	liveShares,
 	nextStepBoundary,
 	pacificStamp,
@@ -249,7 +250,10 @@ describe("the share calculator", () => {
 		expect(globalShare(500, [...held, share], 1)).toBeUndefined();
 	});
 
-	it("a chain's own sessions do not count against its continuation (round-2 item 9)", () => {
+	it("the exclusion is by scrub id plus chain id, never by repo id alone (round-3 item 3)", () => {
+		// Scrub a holds two chains (a second cycle at another repo id's name); scrub b holds
+		// one at oldId 11 too. Excluding scrub a's chain 11 must leave a's chain 12 and b's
+		// chain 11 in the sum — a repo id alone would exclude both 11s.
 		const state: ScrubState = {
 			version: 1,
 			clockFloorMs: T0,
@@ -262,21 +266,74 @@ describe("the share calculator", () => {
 					holdingLock: null,
 					chains: [
 						chainFixture({
-							sessions: [{ openedAt: iso(T0), expiresAt: iso(T0 + 60_000), declared: {}, remaining: {}, globalShare: 500 }]
+							sessions: [{ openedAt: iso(T0), expiresAt: iso(T0 + 60_000), declared: {}, remaining: {}, globalShare: 300 }]
 						}),
 						chainFixture({
 							oldId: 12,
 							oldName: "example-org/other",
-							sessions: [{ openedAt: iso(T0), expiresAt: iso(T0 + 60_000), declared: {}, remaining: {}, globalShare: 200 }]
+							sessions: [{ openedAt: iso(T0), expiresAt: iso(T0 + 60_000), declared: {}, remaining: {}, globalShare: 100 }]
+						})
+					]
+				},
+				b: {
+					scrubId: "b",
+					tokenHash: "h2",
+					holdingLock: null,
+					chains: [
+						chainFixture({
+							sessions: [{ openedAt: iso(T0), expiresAt: iso(T0 + 60_000), declared: {}, remaining: {}, globalShare: 50 }]
 						})
 					]
 				}
 			}
 		};
-		// Without the exclusion both live sessions hold; excluding chain 11 leaves the other
-		// chain's 200 — the continuation of chain 11 inherits its own 500.
-		expect(liveShares(state, T0)).toEqual([500, 200]);
-		expect(liveShares(state, T0, 11)).toEqual([200]);
+		expect(liveShares(state, T0)).toEqual([300, 100, 50]);
+		expect(liveShares(state, T0, { scrubId: "a", chainOldId: 11 })).toEqual([100, 50]);
+		expect(liveShares(state, T0, { scrubId: "b", chainOldId: 11 })).toEqual([300, 100]);
+	});
+
+	it("a chain's aborted sessions free their share for the next chain (round-3 item 3)", async () => {
+		const h = harness();
+		h.seed({
+			...emptyScrubState(T0),
+			scrubs: {
+				other: {
+					scrubId: "other",
+					tokenHash: "h",
+					holdingLock: null,
+					chains: [
+						chainFixture({
+							oldId: 12,
+							oldName: "example-org/other",
+							phase: "aborted",
+							abortedAt: iso(T0 - 1000),
+							sessions: [
+								// Left OPEN by an older build: until the abort closes it, it holds
+								// the whole cap and the new reserve is refused.
+								{ openedAt: iso(T0 - 60_000), expiresAt: iso(T0 + 600_000), declared: {}, remaining: {}, globalShare: 500 }
+							]
+						})
+					]
+				}
+			}
+		});
+		await expect(h.call(h.reserveArgs({ repo: "other2" }), h.caller)).rejects.toThrow(/fully committed by 1 live session/);
+		// The abort closes the chain's open sessions: the share frees.
+		await h.store.run(() => {
+			const fresh = h.store.read();
+			if (!fresh.ok) throw new Error("unreadable");
+			const chain = fresh.state.scrubs!.other!.chains[0]!;
+			h.store.write({
+				...fresh.state,
+				scrubs: {
+					...fresh.state.scrubs,
+					other: { ...fresh.state.scrubs!.other!, chains: [{ ...chain, sessions: closeOpenSessions(chain, iso(T0 - 500)) }] }
+				}
+			});
+		});
+		(h.github.identity as ReturnType<typeof vi.fn>).mockResolvedValue({ id: 13, fullName: "example-org/other2" });
+		const out = (await h.call(h.reserveArgs({ repo: "other2" }), h.caller)) as { detail: Record<string, unknown> };
+		expect(out.detail.globalShare).toBe(500); // the full cap: the aborted chain's share is freed
 	});
 
 	it("counts live sessions across every scrub, never expired ones", () => {
@@ -359,6 +416,36 @@ describe("the share calculator", () => {
 		// A reservation for another repo keeps nothing alive either.
 		const elsewhere = { ...deleteReservation, owner: "example-org", repo: "other" };
 		expect(keepAliveUntil(chain, state(elsewhere))).toBeUndefined();
+	});
+
+	it("a chain's own sessions do not count against its continuation (round-2 item 9)", () => {
+		const state: ScrubState = {
+			version: 1,
+			clockFloorMs: T0,
+			cooldownUntilMs: 0,
+			reservation: null,
+			scrubs: {
+				a: {
+					scrubId: "a",
+					tokenHash: "h",
+					holdingLock: null,
+					chains: [
+						chainFixture({
+							sessions: [{ openedAt: iso(T0), expiresAt: iso(T0 + 60_000), declared: {}, remaining: {}, globalShare: 500 }]
+						}),
+						chainFixture({
+							oldId: 12,
+							oldName: "example-org/other",
+							sessions: [{ openedAt: iso(T0), expiresAt: iso(T0 + 60_000), declared: {}, remaining: {}, globalShare: 200 }]
+						})
+					]
+				}
+			}
+		};
+		// Without the exclusion both live sessions hold; excluding scrub a's chain 11 leaves
+		// the other chain's 200 — the continuation of chain 11 inherits its own 500.
+		expect(liveShares(state, T0)).toEqual([500, 200]);
+		expect(liveShares(state, T0, { scrubId: "a", chainOldId: 11 })).toEqual([200]);
 	});
 });
 

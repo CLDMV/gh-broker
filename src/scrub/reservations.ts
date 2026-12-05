@@ -85,19 +85,29 @@ export function globalShare(hourlyWriteCap: number, liveShares: number[], minSha
 }
 
 /**
- * The shares the store's live sessions hold (design #291 §3), for globalShare. A chain's
- * OWN sessions can be excluded (`excludeChainOldId`): a continuation of that chain
+ * The shares the store's live sessions hold (design #291 §3), for globalShare. One
+ * chain's own sessions can be excluded (`exclude`): a continuation of that chain
  * supersedes them — it is the same work resuming, not a competitor for the cap — so the
- * chain does not count its own committed share against its continuation.
+ * chain does not count its own committed share against its continuation. The exclusion
+ * is by SCRUB ID plus chain id (round-3 item 3): a second cycle's chain at the same
+ * repo, in another scrub or later in the same one, is a different chain and never
+ * inherits the exclusion.
  */
-export function liveShares(state: ScrubState, now: number, excludeChainOldId?: number): number[] {
+export function liveShares(state: ScrubState, now: number, exclude?: { scrubId: string; chainOldId: number }): number[] {
 	const shares: number[] = [];
 	for (const scrub of Object.values(state.scrubs))
 		for (const chain of scrub.chains) {
-			if (excludeChainOldId !== undefined && chain.oldId === excludeChainOldId) continue;
+			if (exclude && scrub.scrubId === exclude.scrubId && chain.oldId === exclude.chainOldId) continue;
 			for (const session of chain.sessions) if (sessionIsLive(chain, session, state, now)) shares.push(session.globalShare ?? 0);
 		}
 	return shares;
+}
+
+/** Close a chain's open sessions (design #291 §3): an aborted or finished chain's
+ * sessions stop being live, freeing their share of the cap for the next chain. The
+ * caller stamps them with the moment the chain reached its terminal state. */
+export function closeOpenSessions(chain: ChainRecord, closedAt: string): SessionRecord[] {
+	return chain.sessions.map((s) => (s.closedAt === undefined ? { ...s, closedAt } : s));
 }
 
 /**
