@@ -372,6 +372,39 @@ describe("issue_transfer_back", () => {
 });
 
 describe("issue_rebuild", () => {
+	it("the marker body never carries the chain's nonce, and a create attempt's nonce verifies no walk marker (round-3 PC answer B)", async () => {
+		const h = harness(scrubFixture([chainFixture({ movedOut: { "node-1": { originalNumber: 1, resolution: "in-holding" } } })]));
+		await h.call(actionArgs({ action: "issue_rebuild", original_number: 1, title: "t", body: "b" }));
+		const [, , body] = (h.github.createIssue as ReturnType<typeof vi.fn>).mock.calls[0]!;
+		// The body carries the authenticator, never the nonce it is keyed by.
+		expect(String(body)).not.toContain("nonce-1");
+		// A marker built with a CREATE ATTEMPT's nonce (a different secret) verifies
+		// nothing: the adoption refuses it as foreign.
+		const createNonce = "create-attempt-nonce-abcdef";
+		const fakeAuth = createHmac("sha256", createNonce).update(`rebuild|example-org/repo|1`).digest("hex").slice(0, 32);
+		const h2 = harness(
+			scrubFixture([
+				chainFixture({
+					movedOut: { "node-1": { originalNumber: 1, resolution: "in-holding" } },
+					create: { attempted: iso(T0), confirmed: null, attempts: [{ at: iso(T0), nonce: createNonce }] }
+				})
+			])
+		);
+		(h2.github.issueAt as ReturnType<typeof vi.fn>).mockResolvedValue({
+			gone: false,
+			nodeId: "new-fake",
+			id: 908,
+			number: 1,
+			body: `<!-- repo-scrub rebuild example-org/repo 1 ${fakeAuth} -->`,
+			createdAt: iso(T0 + 60_000),
+			author: "repo-scrub"
+		});
+		await expect(h2.call(actionArgs({ action: "issue_rebuild", original_number: 1, title: "t", body: "b" }))).rejects.toThrow(
+			/not ours \(a foreign issue took the number\)/
+		);
+		expect(h2.readState().scrubs!["scrub-1"]!.chains[0]!.halt).toMatchObject({ kind: "foreign" });
+	});
+
 	it("creates the rebuild with the broker's marker (kind, chain, number, nonce) and records it", async () => {
 		const h = harness(scrubFixture([chainFixture({ movedOut: { "node-1": { originalNumber: 1, resolution: "in-holding" } } })]));
 		const out = (await h.call(actionArgs({ action: "issue_rebuild", original_number: 1, title: "the leak", body: "the body" }))) as {
