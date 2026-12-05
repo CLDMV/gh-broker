@@ -208,6 +208,7 @@ function harness(seedState: ScrubState | undefined = scrubFixture([chainFixture(
 			hasDiscussions: false,
 			description: null
 		})),
+		setRepoMeta: vi.fn(async () => {}),
 		actionsEnabled: vi.fn(async () => false),
 		quietRepo: vi.fn(async () => {}),
 		dependabotEnabled: vi.fn(async () => ({ securityUpdates: false, alerts: false })),
