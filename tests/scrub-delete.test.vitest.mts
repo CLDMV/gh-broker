@@ -291,14 +291,19 @@ describe("the consuming reserves", () => {
 		expect(chain.delete.confirmed).not.toBeNull();
 	});
 
-	it("the reserve's crash path refuses a squatter at the old name — the ID lookup decides", async () => {
+	it("a squatter at the old name does NOT confirm the delete (round-4 M-E): the record stays attempted", async () => {
 		const h = harness(chainFixture({ delete: { attempted: iso(T0), confirmed: null } }));
-		// A squatter took the name, but the OLD REPO is gone: the crash recovery confirms.
+		// The old repo may have been renamed and someone took the name: a different id at
+		// the recorded name is not a settled delete — the crash read refuses and the record
+		// stays attempted for root to resolve.
 		(h.github.identity as ReturnType<typeof vi.fn>).mockResolvedValue({ id: 99, fullName: "example-org/repo" });
 		await expect(
 			h.call({ action: "reserve", kind: "delete", owner: "example-org", repo: "repo", session: "sess-1", scrubToken: "tok-1" })
-		).rejects.toThrow(/the crash recovery confirmed it/);
-		expect(h.readState().scrubs!["scrub-1"]!.chains[0]!.phase).toBe("deleted");
+		).rejects.toThrow(/a different repo \(id 99\) sits at example-org\/repo — the delete's outcome is not settled/);
+		const chain = h.readState().scrubs!["scrub-1"]!.chains[0]!;
+		expect(chain.delete.attempted).not.toBeNull();
+		expect(chain.delete.confirmed).toBeNull();
+		expect(chain.phase).toBe("moved-out");
 	});
 
 	it("the reserve's crash path allows one retry while the repo is still there", async () => {

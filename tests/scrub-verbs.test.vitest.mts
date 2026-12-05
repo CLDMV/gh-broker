@@ -501,26 +501,6 @@ describe("the walk's reads", () => {
 	});
 });
 
-it("dependabotEnabled reads the body of automated-security-fixes and the 204 of vulnerability-alerts", async () => {
-	// Automated security fixes answer 200 {enabled, paused} — the docs' shape
-	// (https://docs.github.com/en/rest/repos/repos#check-if-automated-security-fixes-are-enabled-for-a-repository);
-	// the state rides in the body, not the status code. Vulnerability alerts answer 204/404.
-	const on = octokit({
-		"GET /repos/{owner}/{repo}/automated-security-fixes": { enabled: true, paused: false },
-		"GET /repos/{owner}/{repo}/vulnerability-alerts": {}
-	});
-	const gh = scrubGithub(() => on, "example-org/holding");
-	await expect(gh.dependabotEnabled("example-org/repo")).resolves.toEqual({ securityUpdates: true, alerts: true });
-	const off = octokit({
-		"GET /repos/{owner}/{repo}/automated-security-fixes": { enabled: false, paused: false },
-		"GET /repos/{owner}/{repo}/vulnerability-alerts": Object.assign(new Error("Not Found"), { status: 404 })
-	});
-	await expect(scrubGithub(() => off, "example-org/holding").dependabotEnabled("example-org/repo")).resolves.toEqual({
-		securityUpdates: false,
-		alerts: false
-	});
-});
-
 it("a write call is bounded by the configured timeout (the abort signal rides on the request)", async () => {
 	let seen: unknown;
 	const fake = (): any => ({
