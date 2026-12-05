@@ -670,3 +670,24 @@ async function waitFor(check: (dir: string) => boolean, dir: string, deadlineMs 
 		`the crash point never reached its pre-state; last store: ${JSON.stringify(last?.chain ?? last, null, 1).slice(0, 2000)}\nfake requests (last 10): ${lastFake?.requests.slice(-10).join(" | ") ?? "none"}\nfake responses (last 10): ${lastFake?.responses.slice(-10).join(" | ") ?? "none"}`
 	);
 }
+
+describe("the test hooks are gated (round-2 item 6)", () => {
+	it("the crash points exist only under GH_BROKER_SCRUB_TEST_HOOKS, and the env is read lazily", async () => {
+		const { crashPoints, testHooksEnabled } = await import("../src/scrub/crash.ts");
+		const previous = process.env.GH_BROKER_SCRUB_CRASH_AT;
+		try {
+			process.env.GH_BROKER_SCRUB_CRASH_AT = "session";
+			process.env.GH_BROKER_SCRUB_TEST_HOOKS = "1";
+			expect(testHooksEnabled()).toBe(true);
+			expect(crashPoints()).toEqual(["session"]);
+			// The installed service never sets the mode: the crash point is a dead letter
+			// even with the variable present in the environment.
+			process.env.GH_BROKER_SCRUB_TEST_HOOKS = "";
+			expect(testHooksEnabled()).toBe(false);
+			expect(crashPoints()).toEqual([]);
+		} finally {
+			if (previous === undefined) delete process.env.GH_BROKER_SCRUB_CRASH_AT;
+			else process.env.GH_BROKER_SCRUB_CRASH_AT = previous;
+		}
+	});
+});

@@ -27,6 +27,7 @@ import { resolveConfigPath } from "./paths.ts";
 import { Octokit } from "@octokit/core";
 import { repoIdentity } from "./core/verbs/scrub/repo-id.ts";
 import { createScrub } from "./scrub/setup.ts";
+import { testHooksEnabled } from "./scrub/crash.ts";
 import { scrubGithub } from "./scrub/github.ts";
 
 function argConfig(): string {
@@ -119,8 +120,11 @@ async function main(): Promise<void> {
 	// unresolved name, unstored credential, undecodable seed or an unusable state folder
 	// leaves scrub unavailable with the reason, never a daemon that won't start.
 	// The scrub seams' GitHub API base: the crash/e2e harness points it at its fake
-	// GitHub (127.0.0.1 in-pod only); production leaves it unset for api.github.com.
-	const scrubApiBaseUrl = process.env.GH_BROKER_SCRUB_API_BASE_URL;
+	// GitHub (127.0.0.1 in-pod only). The override is a TEST HOOK (round-2 review item 6):
+	// it applies only when the harness arms GH_BROKER_SCRUB_TEST_HOOKS, which the
+	// installed service never sets; production keeps api.github.com whatever the
+	// environment carries.
+	const scrubApiBaseUrl = testHooksEnabled() ? process.env.GH_BROKER_SCRUB_API_BASE_URL : undefined;
 	const scrubOctokit = (): Octokit =>
 		new Octokit({ auth: secrets.resolve(config.scrub!.credential), ...(scrubApiBaseUrl ? { baseUrl: scrubApiBaseUrl } : {}) });
 	const scrubWiring = createScrub(
@@ -174,8 +178,9 @@ async function main(): Promise<void> {
 	} = await daemonCatalog(config, secrets, upstream, config.scrub ? scrubWiring.listingProblem : undefined);
 	const agents = await startServer(config, router, sharedCatalog, {
 		extraToolsFor,
-		// The agent groups come from /etc/group; the harness overrides the file.
-		groupFile: process.env.GH_BROKER_GROUP_FILE
+		// The agent groups come from /etc/group; the harness's override is a TEST HOOK
+		// (round-2 review item 6), armed only under GH_BROKER_SCRUB_TEST_HOOKS.
+		groupFile: testHooksEnabled() ? process.env.GH_BROKER_GROUP_FILE : undefined
 	});
 	// The sockets are up: the id check settles in the background, so it can never block
 	// another tool's first call. It never throws.

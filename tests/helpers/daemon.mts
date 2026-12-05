@@ -127,6 +127,9 @@ export function daemonSetup(dir: string, opts: { fakeApi: string; fakeMcp: strin
 export function daemonEnv(dir: string, extra: Record<string, string> = {}): Record<string, string> {
 	return {
 		...process.env,
+		// The test hooks are armed for every spawned daemon (round-2 review item 6): the
+		// crash points, the fake API base and the group-file override only exist here.
+		GH_BROKER_SCRUB_TEST_HOOKS: "1",
 		GH_BROKER_CONFIG: join(dir, "config.json"),
 		GH_BROKER_SECRETS: join(dir, "secrets.json"),
 		GH_BROKER_CONFIG_DIR: dir,
