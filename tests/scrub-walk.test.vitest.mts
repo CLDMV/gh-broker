@@ -221,7 +221,7 @@ function harness(seedState: ScrubState | undefined = scrubFixture([chainFixture(
 		addSubIssue: vi.fn(async () => {}),
 		npmProvenance: vi.fn(async () => ({ provenance: false, packages: [] }))
 	};
-	const repoIds = { holdingId: 2, protectedIds: new Set([1, 2]) };
+	const repoIds = { holdingId: 2, protectedIds: new Set([1, 2]), scrubLogin: "repo-scrub" };
 	const service = new ScrubService(
 		store,
 		() => repoIds,
@@ -309,7 +309,8 @@ describe("issue_transfer_back", () => {
 			id: 900,
 			number: 1,
 			body: "the body",
-			createdAt: iso(T0 + 60_000)
+			createdAt: iso(T0 + 60_000),
+			author: "repo-scrub"
 		});
 		const out = (await h.call(actionArgs({ action: "issue_transfer_back", originalNumber: 1 }))) as { adopted: boolean; landed: number };
 		expect(out).toMatchObject({ adopted: true, landed: 1 });
@@ -337,7 +338,8 @@ describe("issue_transfer_back", () => {
 			id: 901,
 			number: 1,
 			body: "not ours",
-			createdAt: iso(T0 - 500_000)
+			createdAt: iso(T0 - 500_000),
+			author: "repo-scrub"
 		});
 		await expect(h.call(actionArgs({ action: "issue_transfer_back", originalNumber: 1 }))).rejects.toThrow(
 			/not ours \(a foreign issue took the number\)/
@@ -401,7 +403,8 @@ describe("issue_rebuild", () => {
 			id: 902,
 			number: 1,
 			body: `the body\n\n<!-- repo-scrub rebuild example-org/repo 1 ${markerAuth("rebuild", "example-org/repo", 1)} -->`,
-			createdAt: iso(T0 + 60_000)
+			createdAt: iso(T0 + 60_000),
+			author: "repo-scrub"
 		});
 		const out = (await h.call(actionArgs({ action: "issue_rebuild", original_number: 1, title: "t", body: "b" }))) as { adopted: boolean };
 		expect(out.adopted).toBe(true);
@@ -418,7 +421,8 @@ describe("issue_rebuild", () => {
 			id: 903,
 			number: 1,
 			body: `the body\n\n<!-- repo-scrub rebuild example-org/repo 1 FORGED-NONCE -->`,
-			createdAt: iso(T0 + 60_000)
+			createdAt: iso(T0 + 60_000),
+			author: "repo-scrub"
 		});
 		await expect(h2.call(actionArgs({ action: "issue_rebuild", original_number: 1, title: "t", body: "b" }))).rejects.toThrow(
 			/not ours \(a foreign issue took the number\)/
@@ -435,7 +439,8 @@ describe("issue_rebuild", () => {
 			id: 904,
 			number: 1,
 			body: `the body\n\n<!-- repo-scrub rebuild example-org/repo 1 ${markerAuth("rebuild", "example-org/repo", 2)} -->`,
-			createdAt: iso(T0 + 60_000)
+			createdAt: iso(T0 + 60_000),
+			author: "repo-scrub"
 		});
 		await expect(h.call(actionArgs({ action: "issue_rebuild", original_number: 1, title: "t", body: "b" }))).rejects.toThrow(
 			/not ours \(a foreign issue took the number\)/
@@ -683,7 +688,8 @@ describe("relink", () => {
 			id: 933,
 			number: 3,
 			body: null,
-			createdAt: iso(T0)
+			createdAt: iso(T0),
+			author: "repo-scrub"
 		});
 		await h.call(actionArgs({ action: "relink", original: 1, field: "sub_issue", value: 2 }));
 		expect(h.github.addSubIssue).toHaveBeenCalledWith("example-org/repo", 2, 933); // the parent's landing, the child's id
@@ -856,7 +862,8 @@ describe("a foreign halt and the accepted shift", () => {
 			id: 901,
 			number: 1,
 			body: "not ours",
-			createdAt: iso(T0 - 500_000)
+			createdAt: iso(T0 - 500_000),
+			author: "repo-scrub"
 		});
 		await expect(h.call(actionArgs({ action: "issue_transfer_back", originalNumber: 1 }))).rejects.toThrow(/not ours/);
 		let chain = h.readState().scrubs!["scrub-1"]!.chains[0]!;
@@ -910,7 +917,8 @@ describe("halt and resume", () => {
 			id: 901,
 			number: 1,
 			body: "not ours",
-			createdAt: iso(T0 - 500_000)
+			createdAt: iso(T0 - 500_000),
+			author: "repo-scrub"
 		});
 		await expect(h.call(actionArgs({ action: "issue_transfer_back", originalNumber: 1 }))).rejects.toThrow(/not ours/);
 		await resumeShift(h, "example-org/repo");
@@ -923,7 +931,8 @@ describe("halt and resume", () => {
 			id: 902,
 			number: 2,
 			body: "also not ours",
-			createdAt: iso(T0 - 500_000)
+			createdAt: iso(T0 - 500_000),
+			author: "repo-scrub"
 		});
 		await expect(h.call(actionArgs({ action: "issue_transfer_back", originalNumber: 1 }))).rejects.toThrow(/not ours/);
 		await resumeShift(h, "example-org/repo");
@@ -978,7 +987,8 @@ describe("halt and resume", () => {
 			id: 933,
 			number: 2,
 			body: null,
-			createdAt: iso(T0 + 60_000)
+			createdAt: iso(T0 + 60_000),
+			author: "repo-scrub"
 		});
 		const out = (await h.call(actionArgs({ action: "issue_transfer_back", originalNumber: 2 }))) as { adopted: boolean; phase: string };
 		expect(out).toMatchObject({ adopted: true, phase: "walked" });
@@ -1337,7 +1347,8 @@ describe("the walk's claims and recovery", () => {
 			id: 900,
 			number: 1,
 			body: "x",
-			createdAt: iso(T0)
+			createdAt: iso(T0),
+			author: "repo-scrub"
 		});
 		const out = (await h.call(actionArgs({ action: "issue_transfer_back", originalNumber: 1 }))) as { adopted: boolean };
 		expect(out).toMatchObject({ adopted: true });
@@ -1362,7 +1373,8 @@ describe("the walk's claims and recovery", () => {
 			id: 900,
 			number: 1,
 			body: "x",
-			createdAt: iso(T0)
+			createdAt: iso(T0),
+			author: "repo-scrub"
 		});
 		await expect(h.call(actionArgs({ action: "issue_rebuild", original_number: 1, title: "t", body: "b" }))).rejects.toThrow(
 			/claimed by an in-flight transfer-back call/
@@ -1526,5 +1538,44 @@ describe("the walk's claims and recovery", () => {
 		const chains = h.readState().scrubs!["scrub-1"]!.chains;
 		expect(chains[0]!.movedOut["pending:node-9"]).toBeDefined(); // the finished chain was left alone
 		expect(chains[1]!.movedOut["node-9b"]).toMatchObject({ resolution: "in-holding" }); // the live chain resolved
+	});
+});
+
+describe("the adoption's author check (round-3 item 1)", () => {
+	it("a pasted copy of the REAL marker on a squatter's issue is not adopted: the author must be the scrub PAT", async () => {
+		const h = harness(scrubFixture([chainFixture({ movedOut: { "node-1": { originalNumber: 1, resolution: "in-holding" } } })]));
+		// The body carries this chain's VALID marker for #1 (copied from the real rebuild,
+		// which landed somewhere else) and it is fresh enough — but the issue is the
+		// squatter's, not the scrub PAT's: the author refuses the adoption.
+		(h.github.issueAt as ReturnType<typeof vi.fn>).mockResolvedValue({
+			gone: false,
+			nodeId: "new-squatted",
+			id: 905,
+			number: 1,
+			body: `the body\n\n<!-- repo-scrub rebuild example-org/repo 1 ${markerAuth("rebuild", "example-org/repo", 1)} -->`,
+			createdAt: iso(T0 + 60_000),
+			author: "squatter"
+		});
+		await expect(h.call(actionArgs({ action: "issue_rebuild", original_number: 1, title: "t", body: "b" }))).rejects.toThrow(
+			/not ours \(a foreign issue took the number\)/
+		);
+		expect(h.readState().scrubs!["scrub-1"]!.chains[0]!.halt).toMatchObject({ kind: "foreign", nodeId: "new-squatted" });
+		expect(h.github.createIssue).not.toHaveBeenCalled();
+	});
+
+	it("the scrub PAT's own issue with the right marker adopts; an unresolved login never does", async () => {
+		const h = harness(scrubFixture([chainFixture({ movedOut: { "node-1": { originalNumber: 1, resolution: "in-holding" } } })]));
+		(h.github.issueAt as ReturnType<typeof vi.fn>).mockResolvedValue({
+			gone: false,
+			nodeId: "new-ours",
+			id: 906,
+			number: 1,
+			body: `the body\n\n<!-- repo-scrub rebuild example-org/repo 1 ${markerAuth("rebuild", "example-org/repo", 1)} -->`,
+			createdAt: iso(T0 + 60_000),
+			author: "repo-scrub"
+		});
+		const out = (await h.call(actionArgs({ action: "issue_rebuild", original_number: 1, title: "t", body: "b" }))) as { adopted: boolean };
+		expect(out.adopted).toBe(true);
+		expect(h.readState().scrubs!["scrub-1"]!.chains[0]!.rebuilt["1"]).toBe("new-ours");
 	});
 });

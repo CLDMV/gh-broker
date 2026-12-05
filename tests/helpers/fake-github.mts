@@ -47,6 +47,9 @@ export interface FakeIssue {
 	pull_request?: unknown;
 	comments: Array<{ id: number; node_id: string; body: string; user: { login: string }; created_at: string }>;
 	user_content_edits: number;
+	/** The issue's author: the scrub PAT's own issues carry "scrub-bot" (the adoption's
+	 * author check reads it); seeded issues default to a foreign author. */
+	user?: { login: string };
 }
 
 export interface FakeRepo {
@@ -376,6 +379,9 @@ export class FakeGitHub {
 		const repoOf = (i: number): FakeRepo | undefined => this.repos.get(`${seg(i)}/${seg(i + 1)}`.toLowerCase());
 		const notFound = { status: 404, body: { message: "Not Found" } };
 
+		// ---- The credential's own identity ------------------------------------------------
+		if (p[0] === "user" && method === "GET") return { body: { login: "scrub-bot" } };
+
 		// ---- Repo-level ------------------------------------------------------------------
 		if (p[0] === "repos") {
 			const repo = repoOf(1);
@@ -410,6 +416,7 @@ export class FakeGitHub {
 							title: String(body.title ?? `issue #${number}`),
 							body: typeof body.body === "string" ? body.body : null,
 							created_at: new Date().toISOString(),
+							user: { login: "scrub-bot" },
 							...(body.labels !== undefined
 								? {
 										labels: (body.labels as Array<string | { name: string }>).map((l) => (typeof l === "string" ? { name: l } : l))
@@ -896,7 +903,7 @@ export class FakeGitHub {
 			milestone: i.milestone,
 			locked: i.locked,
 			active_lock_reason: i.active_lock_reason,
-			user: { login: "someone" },
+			user: { login: i.user?.login ?? "someone" },
 			...(i.pull_request !== undefined ? { pull_request: i.pull_request } : {})
 		};
 	}

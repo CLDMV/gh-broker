@@ -46,10 +46,20 @@ import { errMessage } from "./narrow.ts";
  */
 export type RepoIdResolver = (fullName: string) => Promise<number | undefined>;
 
-/** The resolved identities (design #291 §3): the holding repo's id, and the protected repos' by id. */
+/**
+ * The login seam (design #291 §4c, B3): the scrub credential's own GitHub login, or
+ * undefined when the read fails. The daemon backs it with authenticatedLogin over the
+ * scrub credential; the adoption of a rebuild/placeholder marker requires the issue's
+ * author to be this login.
+ */
+export type RepoLoginResolver = () => Promise<string | undefined>;
+
+/** The resolved identities (design #291 §3): the holding repo's id, the protected repos' by id, and the scrub credential's own login. */
 export interface ScrubRepoIds {
 	holdingId: number;
 	protectedIds: ReadonlySet<number>;
+	/** The scrub PAT's login: the author the marker adoption requires (§4c, B3). */
+	scrubLogin: string;
 }
 
 /**
@@ -125,7 +135,7 @@ export function createScrub(
 	config: Config,
 	secrets: SecretStore,
 	resolveId: RepoIdResolver,
-	deps: { gate?: ScrubServiceOptions["gate"]; github?: ScrubGithub } = {}
+	deps: { gate?: ScrubServiceOptions["gate"]; github?: ScrubGithub; resolveLogin?: RepoLoginResolver } = {}
 ): ScrubWiring {
 	const idle = { service: undefined, problem: () => undefined, listingProblem: () => undefined, settleIds: async () => {} };
 	const cheap = cheapScrubProblem(config, secrets);
@@ -158,20 +168,34 @@ export function createScrub(
 		listingProblem: () => undefined,
 		settleIds: async () => {
 			// Repos in parallel (design #291 §11's background check): one slow name must not
-			// stretch the whole check, and one failure must not hide the others.
+			// stretch the whole check, and one failure must not hide the others. The scrub
+			// credential's own login resolves alongside (design #291 §4c, B3: the marker
+			// adoption needs it).
 			const names = scrubRepoNames(config);
-			const settled = await Promise.all(
-				names.map(async (name) => {
+			const settled = await Promise.all([
+				...names.map(async (name) => {
 					try {
-						return { name, id: await resolveId(name) };
+						return { name, id: await resolveId(name) } as { name: string; id: number | undefined };
 					} catch {
-						return { name, id: undefined };
+						return { name, id: undefined } as { name: string; id: number | undefined };
 					}
-				})
-			);
-			const unresolved = settled.filter((r) => r.id === undefined).map((r) => r.name);
+				}),
+				(async () => {
+					try {
+						return await deps.resolveLogin?.();
+					} catch {
+						return undefined;
+					}
+				})()
+			]);
+			const repos = settled.slice(0, names.length) as Array<{ name: string; id: number | undefined }>;
+			const login = settled[names.length];
+			const unresolved = repos.filter((r) => r.id === undefined).map((r) => r.name);
 			if (unresolved.length > 0) {
 				state = `these protected/holding repos could not be resolved to repo ids: ${unresolved.join(", ")} — check the names and the scrub credential's access, then restart the broker`;
+			} else if (typeof login !== "string" || !login) {
+				state =
+					"the scrub credential's GitHub login could not be resolved — the marker adoption needs it; check the credential's access, then restart the broker";
 			} else {
 				// The protected set is the config's own list, by id — the holding repo is often in
 				// it too (it is protected like any other repo), and both sets carry it. The ids
@@ -180,18 +204,19 @@ export function createScrub(
 				if (!scrub) {
 					state = "the scrub config vanished while the ids resolved — refusing fail closed";
 				} else {
-					const holding = settled.find((r) => r.name === scrub.holdingRepo);
+					const holding = repos.find((r) => r.name === scrub.holdingRepo);
 					if (!holding || holding.id === undefined) {
 						state = "the holding repo's id is missing from the settled list — refusing fail closed";
 					} else {
 						const protectedNames = new Set(scrub.protectedRepos ?? []);
-						const ids = settled.map((r) => (protectedNames.has(r.name) ? r.id : undefined));
+						const ids = repos.map((r) => (protectedNames.has(r.name) ? r.id : undefined));
 						if (ids.some((id) => id === undefined)) {
 							state = "a protected repo's id is missing from the settled list — refusing fail closed";
 						} else {
 							repoIds = {
 								holdingId: holding.id,
-								protectedIds: new Set(ids.filter((id): id is number => id !== undefined))
+								protectedIds: new Set(ids.filter((id): id is number => id !== undefined)),
+								scrubLogin: login
 							};
 							state = undefined;
 						}

@@ -64,3 +64,21 @@ export async function repoIdentity(
 		throw err;
 	}
 }
+
+/**
+ * The scrub credential's own GitHub login (design #291 §4c, B3): the adoption of a
+ * rebuild/placeholder marker requires the issue to have been CREATED BY THE SCRUB PAT —
+ * the marker authenticates the content, not the issuer, so a repo-writer squatter can
+ * paste a copied marker into their own issue and the login is what refuses it. Undefined
+ * when the read fails or the shape is off (the wiring treats that as unresolvable and
+ * fails closed). `signal` bounds the request like repoIdentity's.
+ */
+export async function authenticatedLogin(octokit: Octokit, opts: { signal?: AbortSignal } = {}): Promise<string | undefined> {
+	try {
+		const res = await req(octokit, "GET /user", { ...withSignal({ signal: opts.signal }) });
+		return typeof res.data.login === "string" && res.data.login ? res.data.login : undefined;
+	} catch (err) {
+		if (errStatus(err) === 404) return undefined;
+		throw err;
+	}
+}

@@ -105,7 +105,7 @@ function harness() {
 		holdingMarker: vi.fn(async () => undefined),
 		writeHoldingMarker: vi.fn(async () => {})
 	};
-	const repoIds = { holdingId: 2, protectedIds: new Set([1, 2]) };
+	const repoIds = { holdingId: 2, protectedIds: new Set([1, 2]), scrubLogin: "repo-scrub" };
 	const service = new ScrubService(
 		store,
 		() => repoIds,
@@ -358,7 +358,7 @@ describe("session_open consumes a code and opens the chain", () => {
 		const realGate = new OtpGate(config as never, secrets as never, { now: () => h.clock.t, host: "box" });
 		const wired = new ScrubService(
 			h.store,
-			() => ({ holdingId: 2, protectedIds: new Set([1, 2]) }),
+			() => ({ holdingId: 2, protectedIds: new Set([1, 2]), scrubLogin: "repo-scrub" }),
 			() => undefined,
 			{
 				gate: realGate,
