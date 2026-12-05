@@ -539,7 +539,10 @@ describe("the crash test (design #291 §9)", () => {
 		}
 	});
 
-	it("between a number-consuming call and its record: the rebuild's record adopts on the retry", { timeout: 120_000 }, async () => {
+	// The pacer now counts every real upstream write on its own (the create POST, the
+	// quieting and the description restore each take a slot), which adds real seconds to
+	// this already-slowest crash flow: the timeout grows with it.
+	it("between a number-consuming call and its record: the rebuild's record adopts on the retry", { timeout: 180_000 }, async () => {
 		const c = await startCase({ GH_BROKER_SCRUB_CRASH_AT: "number-consumed" });
 		try {
 			await driveToDeleted(c);
