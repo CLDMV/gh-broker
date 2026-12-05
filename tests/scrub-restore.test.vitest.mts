@@ -1652,15 +1652,9 @@ describe("the root commands", () => {
 		expect(code).toBe(0); // the finished chain was skipped, the live one answered
 		expect(logged.join("\n")).toContain('"takenAt"');
 		const h2 = harness(scrubFixture([chain(), chain({ newId: 43, oldId: 12, oldName: "example-org/repo", movedOut: {} })]));
-		expect(
-			() =>
-				await scrubCommand(
-					"show-snapshot",
-					["example-org/repo"],
-					{ otp: { statePath: join(h2.dir, "otp.json") } } as never,
-					scrubCommandIo(h2)
-				)
-		).toThrow(/unfinished chains at/);
+		await expect(
+			scrubCommand("show-snapshot", ["example-org/repo"], { otp: { statePath: join(h2.dir, "otp.json") } } as never, scrubCommandIo(h2))
+		).rejects.toThrow(/unfinished chains at/);
 	});
 
 	it("show-snapshot prints the snapshot; it refuses without one", async () => {
