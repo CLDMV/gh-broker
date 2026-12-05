@@ -1673,15 +1673,9 @@ describe("the root commands", () => {
 		expect(code).toBe(0);
 		expect(logged.join("\n")).toContain('"takenAt"');
 		const h2 = harness(scrubFixture([chain({ snapshot: null })]));
-		expect(
-			() =>
-				await scrubCommand(
-					"show-snapshot",
-					["example-org/repo"],
-					{ otp: { statePath: join(h2.dir, "otp.json") } } as never,
-					scrubCommandIo(h2)
-				)
-		).toThrow(/has no snapshot yet/);
+		await expect(
+			scrubCommand("show-snapshot", ["example-org/repo"], { otp: { statePath: join(h2.dir, "otp.json") } } as never, scrubCommandIo(h2))
+		).rejects.toThrow(/has no snapshot yet/);
 	});
 
 	it("lock-clear is refused while holding has issues (the live count decides), and clears at zero", async () => {
@@ -1720,9 +1714,8 @@ describe("the root commands", () => {
 		expect(code).toBe(0);
 		expect(h.readState().scrubs!["scrub-1"]!.chains[0]!.phase).toBe("aborted");
 		const h2 = harness(scrubFixture([chain({ phase: "finished" })]));
-		expect(
-			() =>
-				await scrubCommand("retire", ["example-org/repo"], { otp: { statePath: join(h2.dir, "otp.json") } } as never, scrubCommandIo(h2))
-		).toThrow(/no unfinished chain/);
+		await expect(
+			scrubCommand("retire", ["example-org/repo"], { otp: { statePath: join(h2.dir, "otp.json") } } as never, scrubCommandIo(h2))
+		).rejects.toThrow(/no unfinished chain/);
 	});
 });
