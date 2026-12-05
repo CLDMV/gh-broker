@@ -119,6 +119,12 @@ export interface ScrubServiceOptions {
 	holdingRepo?: string;
 	/** The configured dispatch entries (§7): the `dispatch` action runs only these. */
 	dispatch?: ScrubDispatchEntry[];
+	/**
+	 * The GitHub calls' timeout in ms (design #291 §4, PC): the create attempt's window
+	 * runs to the attempt's time plus THIS timeout plus 30 s of clock skew, so the wiring
+	 * must pass the same value the GitHub seam calls with. Defaults to 10_000.
+	 */
+	createTimeoutMs?: number;
 }
 
 /** What the open's FIRST section hands back: the chain and lock state, and the spent code. */
@@ -319,6 +325,8 @@ export class ScrubService implements ScrubVerbs {
 	 * GitHub's secondary limit. */
 	private readonly pacer: Pacer;
 	private readonly holdingRepoName: string | undefined;
+	/** The GitHub calls' timeout (design #291 §4, PC): the create attempt's window bound. */
+	private readonly createTimeoutMs: number;
 	private readonly dispatchEntries: ScrubDispatchEntry[];
 	/**
 	 * Reservations whose code was spent but whose spend could not be recorded durably: every
@@ -342,6 +350,7 @@ export class ScrubService implements ScrubVerbs {
 		this.sleep = options.sleep ?? ((ms) => new Promise((resolve) => setTimeout(resolve, ms)));
 		this.pacer = new Pacer(this.limits.hourlyWriteCap, this.limits.pacingSeconds, this.now, this.sleep);
 		this.holdingRepoName = options.holdingRepo;
+		this.createTimeoutMs = options.createTimeoutMs ?? 10_000;
 		this.dispatchEntries = options.dispatch ?? [];
 	}
 
@@ -3276,17 +3285,19 @@ export class ScrubService implements ScrubVerbs {
 		});
 		return { result: { closed: scope.chain.oldName, closedAt: iso(this.now()) }, audit: closeContext };
 	}
-
 	/**
-	 * `repo_create` (design #291 §4c): recreate the chain's canonical name after the
-	 * delete — private, issues on, discussions off, Actions disabled, Dependabot security
-	 * updates and vulnerability alerts off — so the walk runs against an empty, quiet
-	 * repo. Records `attempted` (with its time) before the create, then the new id; sets
-	 * `nextNumber = 1` and moves the chain to `created`. A retry GETs the name and adopts
-	 * what it finds only when it passes the adoption checks (a different id, created after
-	 * the attempt minus two minutes of clock skew, private, zero issues and PRs), then
-	 * re-applies the quieting idempotently — anything else is a squatter holding the
-	 * chain's name, and the chain halts for root's `--after-squat`.
+	 * `repo_create` (design #291 §4c, Proven create): the chain's canonical name is created
+	 * with the CREATE MARKER as its description — `repo-scrub create <chain> <nonce>` for a
+	 * fresh 128-bit nonce durably recorded with the attempt — and nothing may touch the
+	 * re-created repo until the create is PROVEN: the create returned it, or the repo at
+	 * the name passes the adoption test against a recorded attempt (the marker, the
+	 * attempt's window, private, Actions off, zero issues and PRs). A 422 (the name
+	 * exists) applies the adoption test and halts `create-squatted` on failure; an
+	 * uncertain outcome (a timeout, a 5xx, a crash after `attempted`) leaves the attempt
+	 * recorded and the retry GETs the name — 404 records a fresh attempt, a repo there is
+	 * adopted or halts `create-unproven`. Once proven, the quieting runs and the
+	 * description and homepage come back from the snapshot, then the chain moves to
+	 * `created`. The recovery from either halt is root's `--after-squat` alone.
 	 */
 	private async repoCreate(rawArgs: Record<string, unknown>, caller: Caller): Promise<ScrubCallOutcome> {
 		const action = "repo_create";
@@ -3303,7 +3314,7 @@ export class ScrubService implements ScrubVerbs {
 		this.requireToken(scope, tokenHash, context);
 		if (scope.chain.delete.confirmed === null)
 			throw new ScrubRefusal("the delete is not confirmed — repo_create runs once the delete is confirmed", { scrub: context });
-		if (scope.chain.create.confirmed !== null)
+		if (scope.chain.phase === "created" && scope.chain.create.confirmed !== null)
 			throw new ScrubRefusal("the create is already recorded — repo_create runs once", { scrub: context });
 		const identity = await this.readForOpen(
 			"repo_create",
@@ -3311,8 +3322,11 @@ export class ScrubService implements ScrubVerbs {
 			() => this.gh.identity(scope.chain.oldName),
 			(err) => `the repo could not be read (${err})`
 		);
-		if (identity) return this.adoptOrCreate(identity, scope, caller, action, context, tokenHash);
-		// The name is free: spend, record `attempted`, create, record the new id.
+		if (identity) return this.adoptOrCreate(identity, scope, caller, action, context, tokenHash, "create-unproven");
+		// The name is free: a fresh attempt — the nonce exists only in the store until the
+		// create call carries it in the description, so nobody can pre-place a marker.
+		const nonce = randomBytes(16).toString("hex");
+		const attemptedAt = iso(this.now());
 		await this.store.run(() => {
 			const state = this.mustRead();
 			const scope2 = this.resolveActionScope(state, caller, action);
@@ -3324,84 +3338,172 @@ export class ScrubService implements ScrubVerbs {
 			this.writeChain(state, scope2.scrub.scrubId, {
 				...scope2.chain,
 				sessions,
-				create: { attempted: iso(this.now()), confirmed: null }
+				create: {
+					attempted: attemptedAt,
+					confirmed: null,
+					attempts: [...(scope2.chain.create.attempts ?? []), { at: attemptedAt, nonce }]
+				}
 			});
 		});
-		// The crash point: the create is on disk as `attempted`, the POST has not run.
+		// The crash point: the attempt is on disk with its nonce, the POST has not run.
 		await crashPoint("create-attempted");
-		const meta = isRecord(scope.chain.snapshot?.kinds.meta) ? scope.chain.snapshot.kinds.meta : {};
+		const marker = `repo-scrub create ${scope.chain.oldName} ${nonce}`;
 		let created: RepoIdentity;
 		try {
-			created = await this.gh.repoCreate(scope.chain.oldName, {
-				description: typeof meta.description === "string" ? meta.description : null,
-				homepage: typeof meta.homepage === "string" ? meta.homepage : null
-			});
+			created = await this.gh.repoCreate(scope.chain.oldName, { description: marker, homepage: null });
 		} catch (err) {
-			if (this.isRefundable(err)) {
+			if (errStatus(err) === 422) {
+				// Definite refusal (PC): the name exists. This call's POST provably wrote
+				// nothing, so its op refunds; the attempts stay recorded — a slow earlier
+				// attempt of this chain can be sitting at the name, and the adoption test
+				// decides between it and a squatter.
 				await this.refundBudget(scope.scrub.scrubId, scope.chain, scope.session, "create");
-				// The POST provably wrote nothing: the attempt marker must go too, so a squatter
-				// that later takes the name is never adopted as the broker's own create.
-				await this.store.run(() => {
-					const state = this.mustRead();
-					const scope2 = this.resolveActionScope(state, caller, action);
-					this.writeChain(state, scope2.scrub.scrubId, {
-						...scope2.chain,
-						create: { attempted: null, confirmed: null }
-					});
-				});
+				const there = await this.readForOpen(
+					"repo_create",
+					context,
+					() => this.gh.identity(scope.chain.oldName),
+					(e) => `the repo could not be read (${e})`
+				);
+				if (!there)
+					throw new ScrubRefusal(
+						`the create was refused (the name exists) but no repo is at ${scope.chain.oldName} now — retry repo_create`,
+						{
+							scrub: context
+						}
+					);
+				return this.adoptOrCreate(there, scope, caller, action, context, tokenHash, "create-squatted");
+			}
+			if (this.isRefundable(err)) {
+				// A provable no-write (a rate limit): the op refunds; the attempt stays
+				// recorded as history — its window expires and its nonce matches nothing.
+				await this.refundBudget(scope.scrub.scrubId, scope.chain, scope.session, "create");
 				throw new ScrubRefusal(`the create failed (${errMessage(err)}) — nothing was proven written, and the op is refunded`, {
 					scrub: context
 				});
 			}
-			// Not refundable: the create MAY have landed — the retry adopts it.
+			// Uncertain (a timeout, a 5xx, a dropped connection): the create MAY have landed
+			// — the attempt and its nonce stay recorded, and the retry GETs the name.
 			throw err;
 		}
-		// The crash point: GitHub created the repo, the `confirmed` record has not run.
+		// The crash point: GitHub created the repo, the proven record has not run.
 		await crashPoint("create-confirmed");
+		// Definite success: the returned id is the proof, verified — the read requires that
+		// id AND the marker. A failed verification read is uncertain (the retry adopts); a
+		// failed verification halts `create-unproven`.
+		const proof = await this.readForOpen(
+			"repo_create",
+			context,
+			() => this.gh.repoFacts(scope.chain.oldName),
+			(err) => `the created repo could not be verified (${err})`
+		);
+		if (!proof || proof.id !== created.id)
+			throw new ScrubRefusal(
+				`the create returned id ${created.id} but the repo at ${scope.chain.oldName} reads ${proof ? `id ${proof.id}` : "gone"} — the create is not proven; retry repo_create`,
+				{ scrub: context }
+			);
+		if (proof.description !== marker)
+			throw await this.haltCreate(
+				scope,
+				caller,
+				action,
+				context,
+				`the repo at ${scope.chain.oldName} (id ${created.id}) does not carry this attempt's create marker`,
+				"create-unproven"
+			);
+		return this.provenCreate(scope, caller, action, context, created.id);
+	}
+
+	/**
+	 * The proven record and the create's finish (design #291 §4c, PC): stage one records
+	 * the new id and the proven stamp durably — from here the re-created repo may be
+	 * touched, and nothing else about the create can halt. Stage two re-applies the
+	 * quieting idempotently and restores the description and homepage from the snapshot; a
+	 * failure there is a retryable refusal (the chain is proven but not created yet), and
+	 * stage three moves the chain to `created`.
+	 */
+	private async provenCreate(
+		scope: { scrub: ScrubRecord; chain: ChainRecord; session: SessionRecord },
+		caller: Caller,
+		action: string,
+		context: ScrubAudit,
+		newId: number
+	): Promise<ScrubCallOutcome> {
+		const chain = scope.chain;
 		await this.store.run(() => {
 			const state = this.mustRead();
 			const scope2 = this.resolveActionScope(state, caller, action);
 			this.writeChain(state, scope2.scrub.scrubId, {
 				...scope2.chain,
-				newId: created.id,
-				phase: "created",
-				create: { attempted: scope.chain.create.attempted ?? iso(this.now()), confirmed: null },
+				newId,
+				create: {
+					attempted: scope2.chain.create.attempted,
+					confirmed: iso(this.now()),
+					attempts: scope2.chain.create.attempts
+				},
 				nextNumber: 1
 			});
 		});
-		// The repo EXISTS now: record it before anything else can fail, with confirmed left
-		// null — the quieting below is the idempotent step that finishes the create, and a
-		// failure here never refunds (the POST wrote).
+		const meta = isRecord(chain.snapshot?.kinds.meta) ? chain.snapshot.kinds.meta : {};
 		try {
 			await this.pacer.acquire();
-			await this.gh.quietRepo(scope.chain.oldName);
+			await this.gh.quietRepo(chain.oldName);
+			await this.gh.setRepoMeta(chain.oldName, {
+				description: typeof meta.description === "string" ? meta.description : null,
+				homepage: typeof meta.homepage === "string" ? meta.homepage : null
+			});
 		} catch (err) {
 			throw new ScrubRefusal(
-				`the repo at ${scope.chain.oldName} (id ${created.id}) is created and recorded, but its quieting failed (${errMessage(err)}) — retry repo_create: it adopts the recorded repo and re-runs the quieting`,
+				`the repo at ${chain.oldName} (id ${newId}) is created and proven, but its quieting or description restore failed (${errMessage(err)}) — retry repo_create: it adopts the proven repo and re-runs both`,
 				{ scrub: context }
 			);
 		}
 		await this.store.run(() => {
 			const state = this.mustRead();
 			const scope2 = this.resolveActionScope(state, caller, action);
-			this.writeChain(state, scope2.scrub.scrubId, {
-				...scope2.chain,
-				create: { attempted: scope.chain.create.attempted ?? iso(this.now()), confirmed: iso(this.now()) }
-			});
+			this.writeChain(state, scope2.scrub.scrubId, { ...scope2.chain, phase: "created" });
 		});
 		return {
-			result: { created: scope.chain.oldName, repoId: created.id, phase: "created", nextNumber: 1 },
-			audit: { ...context, target: `${scope.chain.oldName} (id ${created.id})` }
+			result: { created: chain.oldName, repoId: newId, phase: "created", nextNumber: 1 },
+			audit: { ...context, target: `${chain.oldName} (id ${newId})` }
 		};
 	}
 
+	/** Record a create halt durably (`create-squatted` on a 422's adoption failure,
+	 * `create-unproven` otherwise — both root's `--after-squat` recovery), then refuse. */
+	private async haltCreate(
+		scope: { scrub: ScrubRecord; chain: ChainRecord },
+		caller: Caller,
+		action: string,
+		context: ScrubAudit,
+		why: string,
+		label: "create-squatted" | "create-unproven"
+	): Promise<ScrubRefusal> {
+		await this.store.run(() => {
+			const state = this.mustRead();
+			const scope2 = this.resolveActionScope(state, caller, action);
+			this.writeChain(state, scope2.scrub.scrubId, {
+				...scope2.chain,
+				halt: { at: iso(this.now()), reason: `${why} (${label})`, kind: "squat" }
+			});
+		});
+		return new ScrubRefusal(
+			`${why} (${label}). The chain is halted; once a human has removed the repo at the name, the recovery is root's "sudo gh-broker scrub resume ${scope.chain.oldName} --after-squat"`,
+			{ scrub: context }
+		);
+	}
+
 	/**
-	 * The create's adoption: the name is taken, so it is either the broker's own create
-	 * whose response was lost, or a squatter. The checks (design #291 §4c): a different id,
-	 * created after the attempt minus two minutes of skew, private, zero issues and PRs —
-	 * then the quieting is re-applied idempotently (the broker's own partial create may not
-	 * have finished it) and the repo is adopted. Anything else halts the chain for root's
-	 * `--after-squat`.
+	 * The create's adoption (design #291 §4c, PC): the name is taken, so it is either the
+	 * broker's own create whose response was lost (or a slow earlier attempt that landed
+	 * after a retry's 404), or a squatter. The repo is adopted as `proven` only when ALL
+	 * of these hold against ONE recorded attempt: its description is exactly that
+	 * attempt's create marker, its id is not the old id, its created_at falls in that
+	 * attempt's window (the attempt's time minus 30 s of clock skew to that time plus the
+	 * create call's timeout plus 30 s), it is private, Actions is off, and it has zero
+	 * issues and PRs. Anything else halts the chain (`create-squatted` when the call got a
+	 * 422, `create-unproven` otherwise) for root's `--after-squat`. A repo that is already
+	 * the recorded proven id (a crash between the proven record and the created one)
+	 * finishes the create instead: the quieting and the description restore are idempotent.
 	 */
 	private async adoptOrCreate(
 		identity: RepoIdentity,
@@ -3409,113 +3511,68 @@ export class ScrubService implements ScrubVerbs {
 		caller: Caller,
 		action: string,
 		context: ScrubAudit,
-		tokenHash: string
+		tokenHash: string,
+		haltLabel: "create-squatted" | "create-unproven"
 	): Promise<ScrubCallOutcome> {
 		const chain = scope.chain;
 		/** Record the halt durably (a short section), then refuse with the recovery. */
-		const squat = async (why: string): Promise<ScrubRefusal> => {
-			await this.store.run(() => {
-				const state = this.mustRead();
-				const scope2 = this.resolveActionScope(state, caller, action);
-				this.writeChain(state, scope2.scrub.scrubId, {
-					...scope2.chain,
-					halt: { at: iso(this.now()), reason: `the repo at ${chain.oldName} (id ${identity.id}) cannot be adopted: ${why}`, kind: "squat" }
-				});
-			});
-			return new ScrubRefusal(
-				`the repo at ${chain.oldName} (id ${identity.id}) cannot be adopted: ${why}. The chain is halted; once a human has removed the squatter, the recovery is root's "sudo gh-broker scrub resume ${chain.oldName} --after-squat"`,
-				{ scrub: context }
+		const halt = async (why: string): Promise<ScrubRefusal> =>
+			this.haltCreate(
+				scope,
+				caller,
+				action,
+				context,
+				`the repo at ${chain.oldName} (id ${identity.id}) cannot be adopted: ${why}`,
+				haltLabel
 			);
-		};
-		if (identity.id === chain.oldId) throw await squat("it is the chain's old repo, which the delete confirmed gone");
-		// The create is unconfirmed but a new id is RECORDED (the quieting failed after the
-		// POST): the live repo must be that recorded one. A different id at the name means
-		// the recorded repo is gone and someone else took the name — never adopt over it.
+		if (chain.newId !== null && chain.create.confirmed !== null && identity.id === chain.newId) {
+			// Already proven (the proven record landed, the created one did not): the repo
+			// IS the chain's — finish the quieting and the description restore.
+			return this.provenCreate(scope, caller, action, context, identity.id);
+		}
+		if (identity.id === chain.oldId) throw await halt("it is the chain's old repo, which the delete confirmed gone");
 		if (chain.newId !== null && identity.id !== chain.newId)
-			throw await squat(`its id (${identity.id}) is not the recorded new id ${chain.newId}`);
-		if (!chain.create.attempted)
-			// Without an attempt of our own there is nothing to compare against: a private
-			// empty repo at the name predates the first repo_create and belongs to someone
-			// else (design #291 §4c: adoption requires a create AFTER the attempt).
-			throw await squat(
-				"there is no create attempt of this broker's to compare against — the repo at the name predates the first repo_create"
-			);
-		const attempted = Date.parse(chain.create.attempted);
+			throw await halt(`its id (${identity.id}) is not the recorded new id ${chain.newId}`);
 		const facts = await this.readForOpen(
 			action,
 			context,
 			() => this.gh.repoFacts(chain.oldName),
 			(err) => `the repo could not be inspected (${err})`
 		);
-		if (!facts) throw await squat("it could not be inspected");
-		if (facts.private !== true) throw await squat("it is not private");
-		if (facts.hasDiscussions !== false) throw await squat("discussions are not off");
-		if (facts.createdAt === null || Date.parse(facts.createdAt) < attempted - 120_000)
-			throw await squat(`it was created at ${facts.createdAt ?? "an unknown time"}, before the create attempt`);
-		const issues = await this.readForOpen(
-			action,
-			context,
-			() => this.gh.allIssues(chain.oldName),
-			(err) => `the repo's issues could not be read (${err})`
-		);
-		if (issues.count > 0) throw await squat(`it has ${issues.count} issue(s) and PRs already`);
-		// The design's adoption checklist (§4c) requires the repo QUIET: Actions off and
-		// the Dependabot toggles off. Actions ON with everything else passing is the
-		// broker's own partial create (its quieting step failed) — the quieting is an
-		// idempotent step that runs again here, then it is verified.
+		if (!facts) throw await halt("it could not be inspected");
+		const attempts = chain.create.attempts ?? [];
+		const attempt = attempts.find((a) => facts.description === `repo-scrub create ${chain.oldName} ${a.nonce}`);
+		if (!attempt)
+			throw await halt(
+				attempts.length === 0
+					? "there is no create attempt of this broker's to compare against — the repo at the name predates the first repo_create"
+					: "its description is not the create marker of any recorded attempt"
+			);
+		const createdAt = facts.createdAt === null ? Number.NaN : Date.parse(facts.createdAt);
+		const from = Date.parse(attempt.at) - 30_000;
+		const to = Date.parse(attempt.at) + this.createTimeoutMs + 30_000;
+		if (!(createdAt >= from && createdAt <= to))
+			throw await halt(`it was created at ${facts.createdAt ?? "an unknown time"}, outside the attempt's window`);
+		if (facts.private !== true) throw await halt("it is not private");
 		const actions = await this.readForOpen(
 			action,
 			context,
 			() => this.gh.actionsEnabled(chain.oldName),
 			(err) => `GitHub Actions' state could not be read (${err})`
 		);
-		if (actions === null) throw await squat("GitHub Actions' state could not be verified");
-		// The quieting is an idempotent step (design #291 §4c): it runs again here —
-		// whether or not the first attempt got through — and is verified after.
-		await this.readForOpen(
+		if (actions === null) throw await halt("GitHub Actions' state could not be verified");
+		if (actions !== false) throw await halt("GitHub Actions is not disabled");
+		const issues = await this.readForOpen(
 			action,
 			context,
-			() => this.gh.quietRepo(chain.oldName),
-			(err) => `the repo could not be quieted (${err})`
+			() => this.gh.allIssues(chain.oldName),
+			(err) => `the repo's issues could not be read (${err})`
 		);
-		const verified = await this.readForOpen(
-			action,
-			context,
-			() => this.gh.actionsEnabled(chain.oldName),
-			(err) => `GitHub Actions' state could not be re-read (${err})`
-		);
-		if (verified !== false) throw await squat("GitHub Actions is still not disabled after the quieting");
-		const dependabot = await this.readForOpen(
-			action,
-			context,
-			() => this.gh.dependabotEnabled(chain.oldName),
-			(err) => `the Dependabot toggles could not be read (${err})`
-		);
-		if (dependabot.securityUpdates || dependabot.alerts)
-			throw await squat(
-				`Dependabot is not off (security updates ${dependabot.securityUpdates ? "on" : "off"}, alerts ${dependabot.alerts ? "on" : "off"})`
-			);
-		const at = iso(this.now());
+		if (issues.count > 0) throw await halt(`it has ${issues.count} issue(s) and PRs already`);
 		// The adoption charges nothing: the uncertain attempt that produced this repo
 		// already spent the op, and the create budget is 1 — a second spend would make the
 		// recovery unreachable (design #291 §4c, the uncertain-outcome retry).
-		await this.store.run(() => {
-			const state = this.mustRead();
-			const scope2 = this.resolveActionScope(state, caller, action);
-			const sectionContext: ScrubAudit = { ...context, scrubId: scope2.scrub.scrubId };
-			this.requireToken(scope2, tokenHash, sectionContext);
-			this.writeChain(state, scope2.scrub.scrubId, {
-				...scope2.chain,
-				newId: identity.id,
-				phase: "created",
-				create: { attempted: chain.create.attempted ?? at, confirmed: at },
-				nextNumber: 1
-			});
-		});
-		return {
-			result: { created: chain.oldName, repoId: identity.id, adopted: true, phase: "created", nextNumber: 1 },
-			audit: { ...context, target: `${chain.oldName} (id ${identity.id})` }
-		};
+		return this.provenCreate(scope, caller, action, context, identity.id);
 	}
 
 	/**

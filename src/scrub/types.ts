@@ -169,7 +169,14 @@ export interface ChainRecord {
 	destructionSet: DestructionSet | null;
 	npmAck: NpmAckRecord | null;
 	delete: { attempted: string | null; confirmed: string | null; retries?: number };
-	create: { attempted: string | null; confirmed: string | null };
+	create: {
+		attempted: string | null;
+		confirmed: string | null;
+		/** Every create attempt (design #291 §4, PC): the durable `attempted` time and the
+		 * 128-bit nonce whose marker the create carried. Append-only; the adoption matches
+		 * the repo's description against one of these and its window. */
+		attempts?: Array<{ at: string; nonce: string }>;
+	};
 	/** Keyed by node id; `pending:<source node id>` while a transfer is in flight (the
 	 * adoption resolves it), carrying the original issue's creation time as the adoption
 	 * key and, once it lands back, the number it landed on. */
@@ -358,10 +365,22 @@ const isStringMap = (v: unknown): v is Record<string, string> =>
 const isStringArrayList = (v: unknown): v is Record<string, string[]> =>
 	isObject(v) && Object.values(v).every((value) => Array.isArray(value) && value.every((item) => typeof item === "string"));
 /** The delete/create stamps' shape (validated, then built without a cast). */
-const isStampable = (v: Record<string, unknown>): v is { attempted: string | null; confirmed: string | null; retries?: number } =>
+const isStampable = (
+	v: Record<string, unknown>
+): v is {
+	attempted: string | null;
+	confirmed: string | null;
+	retries?: number;
+	/** Not validated here — the create attempts have their own guard at the call site. */
+	attempts?: unknown;
+} =>
 	(v.attempted === null || isIso(v.attempted)) &&
 	(v.confirmed === null || isIso(v.confirmed)) &&
 	(v.retries === undefined || isCount(v.retries));
+/** The create attempts' shape (design #291 §4, PC): an ISO time and a non-empty nonce,
+ * or the file is corrupt (fail closed). */
+const isCreateAttempts = (v: unknown): v is Array<{ at: string; nonce: string }> =>
+	Array.isArray(v) && v.every((a) => isObject(a) && isIso(a.at) && typeof a.nonce === "string" && a.nonce !== "");
 const isCount = (v: unknown): v is number => typeof v === "number" && Number.isSafeInteger(v) && v >= 0;
 const isObject = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null && !Array.isArray(v);
 
@@ -469,6 +488,8 @@ function parseChain(v: unknown): ChainRecord | undefined {
 	if (!isStringMap(v.rebuilt) || !Array.isArray(v.placeholders) || !isStringArrayList(v.restoreKinds)) return undefined;
 	if (!Array.isArray(v.stepsAccepted) || !v.stepsAccepted.every(isCount)) return undefined;
 	if (!isObject(v.delete) || !isObject(v.create) || !isStampable(v.delete) || !isStampable(v.create)) return undefined;
+	// The create attempts (design #291 §4, PC): a malformed list rejects the file (fail closed).
+	if (v.create.attempts !== undefined && !isCreateAttempts(v.create.attempts)) return undefined;
 	// The foreign records: one per number a foreign issue or a 410 holds, the node id
 	// optional (a 410 has none). Malformed entries reject the file (fail closed).
 	const foreign: ChainRecord["foreign"] = [];
@@ -527,7 +548,8 @@ function parseChain(v: unknown): ChainRecord | undefined {
 		create: {
 			attempted: v.create.attempted,
 			confirmed: v.create.confirmed,
-			...(v.create.retries !== undefined ? { retries: v.create.retries } : {})
+			...(v.create.retries !== undefined ? { retries: v.create.retries } : {}),
+			...(v.create.attempts !== undefined ? { attempts: v.create.attempts } : {})
 		},
 		movedOut,
 		halt,

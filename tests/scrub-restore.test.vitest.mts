@@ -195,7 +195,14 @@ function githubMock(over: Partial<ScrubGithub> = {}): ScrubGithub {
 		deleteHoldingMarker: vi.fn(async () => undefined),
 		repoDelete: vi.fn(async () => undefined),
 		npmProvenance: vi.fn(async () => false),
-		repoFacts: vi.fn(async () => ({ id: 42, fullName: "example-org/repo", private: true, createdAt: iso(T0), hasDiscussions: false })),
+		repoFacts: vi.fn(async () => ({
+			id: 42,
+			fullName: "example-org/repo",
+			private: true,
+			createdAt: iso(T0),
+			hasDiscussions: false,
+			description: null
+		})),
 		dependabotEnabled: vi.fn(async () => ({ securityUpdates: false, alerts: false })),
 		actionsEnabled: vi.fn(async () => false),
 		quietRepo: vi.fn(async () => undefined),

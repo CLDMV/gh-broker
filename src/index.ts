@@ -153,7 +153,10 @@ async function main(): Promise<void> {
 				const octokit = scrubOctokit();
 				const idTimeoutMs = Number(process.env.GH_BROKER_SCRUB_ID_TIMEOUT_MS ?? 10_000);
 				return await authenticatedLogin(octokit, { signal: AbortSignal.timeout(idTimeoutMs) });
-			}
+			},
+			// The create attempt's window (design #291 §4, PC) runs to the attempt's time
+			// plus THIS timeout — the same value the GitHub seam calls with.
+			timeoutMs: Number(process.env.GH_BROKER_SCRUB_TIMEOUT_MS ?? 10_000)
 		}
 	);
 	const router = new Router(

@@ -147,9 +147,18 @@ export interface ScrubGithub {
 	 * "Get a repository"): the id, the canonical name, private, the creation time and
 	 * whether discussions are on. Undefined when there is no repo (404); other failures
 	 * throw. */
-	repoFacts(
-		fullName: string
-	): Promise<{ id: number; fullName: string; private: boolean; createdAt: string | null; hasDiscussions: boolean | null } | undefined>;
+	repoFacts(fullName: string): Promise<
+		| {
+				id: number;
+				fullName: string;
+				private: boolean;
+				createdAt: string | null;
+				hasDiscussions: boolean | null;
+				/** The repo's description (null when unset) — the create marker's carrier (PC). */
+				description: string | null;
+		  }
+		| undefined
+	>;
 	/** Whether GitHub Actions is enabled on the repo (GET /repos/{owner}/{repo}/actions/
 	 * permissions — the docs' "Get GitHub Actions permissions for a repository"), or null
 	 * when the read cannot be made (403/404 — the adoption refuses on a null). */
@@ -1538,7 +1547,17 @@ async function repoFactsOf(
 	octokit: Octokit,
 	fullName: string,
 	signal: { signal: AbortSignal } | undefined
-): Promise<{ id: number; fullName: string; private: boolean; createdAt: string | null; hasDiscussions: boolean | null } | undefined> {
+): Promise<
+	| {
+			id: number;
+			fullName: string;
+			private: boolean;
+			createdAt: string | null;
+			hasDiscussions: boolean | null;
+			description: string | null;
+	  }
+	| undefined
+> {
 	const parsed = splitFullName(fullName);
 	if (!parsed) throw new Error(`"${fullName}" is not an owner/repo name`);
 	try {
@@ -1549,7 +1568,8 @@ async function repoFactsOf(
 			fullName: res.data.full_name,
 			private: res.data.private === true,
 			createdAt: typeof res.data.created_at === "string" ? res.data.created_at : null,
-			hasDiscussions: typeof res.data.has_discussions === "boolean" ? res.data.has_discussions : null
+			hasDiscussions: typeof res.data.has_discussions === "boolean" ? res.data.has_discussions : null,
+			description: typeof res.data.description === "string" ? res.data.description : null
 		};
 	} catch (err) {
 		if (errStatus(err) === 404) return undefined;
