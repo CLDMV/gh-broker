@@ -2022,7 +2022,14 @@ export class ScrubService implements ScrubVerbs {
 			if (!chain) throw new ScrubRefusal("the chain vanished while the snapshot ran", { scrub: context });
 			// One durable write covers the consume and the open (design #291 §3b): reservation
 			// gone, cooldown started, session + snapshot + phase persisted.
-			const sessions = [...chain.sessions, buildSession(openR2, now)];
+			// A continuation supersedes the chain's earlier sessions (round-3 item 2): the new
+			// session carries the share the chain already committed, so the earlier ones stop
+			// being live here — otherwise a crashed session and its continuation would both
+			// hold the whole cap and the earlier session's length math would starve it.
+			const sessions = [
+				...chain.sessions.map((s) => (sessionIsLive(chain, s, state, now) ? { ...s, closedAt: iso(now) } : s)),
+				buildSession(openR2, now)
+			];
 			const phase = snapshot ? "snapshotted" : chain.phase;
 			try {
 				this.store.write({
