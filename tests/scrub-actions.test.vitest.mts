@@ -1084,7 +1084,7 @@ describe("repo_create (proven create)", () => {
 		expect(chain.create.attempts).toHaveLength(1);
 		expect(chain.create.attempts![0]!.nonce).toMatch(/^[0-9a-f]{32}$/); // a fresh 128-bit nonce
 		expect(chain.nextNumber).toBe(1);
-		expect(chain.sessions[0]!.remaining.create).toBe(0); // the op spent, covering both writes
+		expect(chain.sessions[0]!.remaining.create).toBe(1); // the create's one op spent (the pacer counts the writes separately)
 	});
 
 	it("refuses before the delete is confirmed, and once the create is fully recorded", async () => {
@@ -1295,7 +1295,7 @@ describe("repo_create (proven create)", () => {
 		expect(chain.halt).toMatchObject({ kind: "squat" });
 		expect(chain.halt!.reason).toContain("(create-squatted)");
 		// The op refunded (this call's POST provably wrote nothing); the attempt stays.
-		expect(chain.sessions[0]!.remaining.create).toBe(1);
+		expect(chain.sessions[0]!.remaining.create).toBe(2);
 		expect(chain.create.attempts).toHaveLength(1);
 		expect(chain.create.confirmed).toBeNull();
 	});
@@ -1337,7 +1337,7 @@ describe("repo_create (proven create)", () => {
 		expect(chain.create.attempts).toHaveLength(2);
 		expect(chain.create.attempts![0]!.nonce).toBe(NONCE);
 		expect(chain.create.attempts![1]!.nonce).not.toBe(NONCE);
-		expect(chain.sessions[0]!.remaining.create).toBe(1); // the retry's op refunded
+		expect(chain.sessions[0]!.remaining.create).toBe(2); // the retry's op refunded
 	});
 
 	it("an uncertain create whose own repo landed adopts it as proven, with the description and homepage set from the snapshot", async () => {
@@ -1555,7 +1555,7 @@ describe("repo_create (proven create)", () => {
 		);
 		await expect(h.call(actionArgs({ action: "repo_create" }))).rejects.toThrow(/the create failed.*refunded/);
 		const chain = h.readState().scrubs!["scrub-1"]!.chains[0]!;
-		expect(chain.sessions[0]!.remaining.create).toBe(1); // refunded
+		expect(chain.sessions[0]!.remaining.create).toBe(2); // refunded
 		expect(chain.create.attempts).toHaveLength(1); // the attempt stays recorded as history
 		expect(chain.create.confirmed).toBeNull();
 	});
@@ -1606,7 +1606,7 @@ describe("repo_create (proven create)", () => {
 		expect(chain.newId).toBe(42); // the repo exists and is proven
 		expect(chain.create.confirmed).not.toBeNull();
 		expect(chain.phase).toBe("deleted"); // not created yet
-		expect(chain.sessions[0]!.remaining.create).toBe(0); // NEVER refunded — the POST wrote
+		expect(chain.sessions[0]!.remaining.create).toBe(1); // NEVER refunded — the POST wrote
 		// The retry: the name resolves to the proven id, the already-proven branch finishes
 		// the quieting and the description restore, and the chain moves to created.
 		(h.github.identity as ReturnType<typeof vi.fn>).mockResolvedValue({ id: 42, fullName: "example-org/repo" });
