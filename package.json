@@ -88,10 +88,10 @@
 	"devDependencies": {
 		"@cldmv/configs": "^1.6.0",
 		"@cldmv/eslint-plugin-jsonv": "^1.1.2",
-		"@cldmv/fix-headers": "^2.6.2",
+		"@cldmv/fix-headers": "^2.6.3",
 		"@cldmv/jsonv": "^1.2.4",
 		"@cldmv/prettier-plugin-jsonv": "^1.2.4",
-		"@cldmv/vitest-runner": "^1.11.5",
+		"@cldmv/vitest-runner": "^1.11.6",
 		"@eslint/css": "^2.0.1",
 		"@eslint/js": "^10.0.1",
 		"@eslint/json": "^2.1.1",
