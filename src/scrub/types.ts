@@ -92,6 +92,7 @@ export interface SessionRecord {
  */
 export type { DestructionSet } from "../core/verbs/scrub/destruction.ts";
 import type { DestructionSet } from "../core/verbs/scrub/destruction.ts";
+import { isLockReason, type LockReason } from "../core/verbs/scrub/lock-reason.ts";
 
 /** The npm ack recorded on a chain (design #291 §6). */
 export interface NpmAckRecord {
@@ -120,7 +121,7 @@ export interface ChainSnapshot {
 	takenAt: string;
 	kinds: Partial<Record<SnapshotKind, unknown>>;
 	/** Per-issue lock and pin state, by original number. */
-	issueState: Record<string, { locked: boolean; pinned: boolean; activeLockReason: string | null }>;
+	issueState: Record<string, { locked: boolean; pinned: boolean; activeLockReason: LockReason | null }>;
 	/** The org secrets and variables whose selected-repos list held the repo (what
 	 * `secret_access` re-grants) — an access-granting list, intersected on a retake. */
 	orgSecretAccess?: { actions: string[]; dependabot: string[]; variables: string[] };
@@ -336,14 +337,21 @@ export function emptyScrubState(now = Date.now()): ScrubState {
 const isIso = (v: unknown): v is string => typeof v === "string" && !Number.isNaN(Date.parse(v));
 const isIssueState = (v: unknown): v is ChainSnapshot["issueState"] =>
 	isObject(v) &&
-	Object.values(v).every(
-		(entry) =>
-			isObject(entry) &&
-			typeof entry.locked === "boolean" &&
-			typeof entry.pinned === "boolean" &&
-			// activeLockReason is optional: an older store's entries predate it.
-			(entry.activeLockReason === undefined || entry.activeLockReason === null || typeof entry.activeLockReason === "string")
-	);
+	Object.entries(v).every(([number, entry]) => {
+		if (!isObject(entry) || typeof entry.locked !== "boolean" || typeof entry.pinned !== "boolean") return false;
+		// The lock reason is one of GitHub's own values, or absent — anything else rejects
+		// the file (fail closed), so no foreign string ever reaches the PATCH
+		// (round-3 item 5).
+		const reason = entry.activeLockReason;
+		return isCount(Number(number)) && (reason === undefined || reason === null || isLockReason(reason));
+	});
+/** The store's issueState entries carry `activeLockReason: string | null`; an entry that
+ * predates the field normalizes its undefined to null (round-3 item 10). */
+function normalizeIssueState(v: ChainSnapshot["issueState"]): ChainSnapshot["issueState"] {
+	const out: ChainSnapshot["issueState"] = {};
+	for (const [number, entry] of Object.entries(v)) out[number] = { ...entry, activeLockReason: entry.activeLockReason ?? null };
+	return out;
+}
 const isChainSnapshot = (v: unknown): v is ChainSnapshot =>
 	isObject(v) &&
 	isIso(v.takenAt) &&
@@ -537,7 +545,7 @@ function parseChain(v: unknown): ChainRecord | undefined {
 			const parsed = parseSession(s);
 			return parsed ? [parsed] : [];
 		}),
-		snapshot: v.snapshot,
+		snapshot: v.snapshot ? { ...v.snapshot, issueState: normalizeIssueState(v.snapshot.issueState) } : null,
 		destructionSet: v.destructionSet === null ? null : (parseDestructionSet(v.destructionSet) ?? null),
 		npmAck,
 		delete: {

@@ -41,6 +41,7 @@ import { repoIdentity, splitFullName } from "../core/verbs/scrub/repo-id.ts";
 import { readDestructionSet } from "../core/verbs/scrub/destruction.ts";
 import { readSnapshot, type SnapshotRead } from "../core/verbs/scrub/snapshot.ts";
 import { holdingIssueCount, readHoldingMarker, writeHoldingMarker, type HoldingMarker } from "../core/verbs/scrub/holding-lock.ts";
+import type { LockReason } from "../core/verbs/scrub/lock-reason.ts";
 import { maxIssueNumber } from "../core/verbs/scrub/max-number.ts";
 import type { DestructionSet } from "./types.ts";
 import { errMessage, errStatus, isRecord, isRecordArray } from "./narrow.ts";
@@ -260,7 +261,7 @@ export interface ScrubGithub {
 	setCommentBody(fullName: string, commentId: number, body: string): Promise<void>;
 	/** The relations relink re-applies (design #291 §4c). */
 	setIssueState(fullName: string, number: number, state: "open" | "closed"): Promise<void>;
-	lockIssue(fullName: string, number: number, reason: string | null): Promise<void>;
+	lockIssue(fullName: string, number: number, reason: LockReason | null): Promise<void>;
 	unlockIssue(fullName: string, number: number): Promise<void>;
 	pinIssue(nodeId: string): Promise<void>;
 	unpinIssue(nodeId: string): Promise<void>;
@@ -708,7 +709,7 @@ export function scrubGithub(octokit: () => Octokit, holdingRepo: string, opts: {
 				owner,
 				repo,
 				issue_number: number,
-				...(reason ? { lock_reason: reason as "off-topic" | "too heated" | "resolved" | "spam" } : {}),
+				...(reason ? { lock_reason: reason } : {}),
 				...withSignal(signal())
 			}).then(() => undefined);
 		},

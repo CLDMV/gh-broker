@@ -47,57 +47,49 @@ describe("the typed REST bridge is binding", () => {
 	 * The cast gate on the TypeScript AST (round-2 review item 1): every `as …`
 	 * expression, `<Type>value` assertion and non-null `x!` in the scrub seams is a
 	 * type claim the compiler cannot check — the ONLY exception is `as const` (a
-	 * literal widening with no type claim) and the five named literal-union sites
-	 * below, each of which narrows a value the store or the docs' own schema has
-	 * already validated.
+	 * literal widening with no type claim) and the named cast sites below, each of
+	 * which narrows a value TypeScript cannot prove on its own, named by the cast's
+	 * own text so a second cast on the same line cannot hide.
 	 */
-	it("no seam file carries a cast beyond `as const` and the named literal sites (the AST gate)", () => {
+	it("no seam file carries a cast beyond `as const` and the named cast sites (the AST gate)", () => {
 		const violations: string[] = [];
-		// The literal-union casts that remain, by file and line (1-based), each with
-		// its reason — the gate names them so the list cannot grow silently.
-		const LITERAL_SITES: Array<{ file: string; line: number; reason: string }> = [
-			{
-				file: "src/scrub/github.ts",
-				line: 710,
-				reason: "the lock reason is one of GitHub's own documented values (the snapshot read it from the issue object)"
-			},
-			{
-				file: "src/scrub/service.ts",
-				line: 6273,
-				reason: "the archive state passed the open/closed guard on the line above"
-			},
+		// The named cast sites, by file and by the CAST EXPRESSION'S OWN TEXT (round-3
+		// item 6: by text, never by line — a second cast on an allowed line fails). Each
+		// exists because TypeScript cannot prove a claim the code makes; the gate names
+		// them so the list cannot grow silently, and a site whose cast is gone is pruned.
+		const NAMED_SITES: Array<{ file: string; text: string; reason: string }> = [
 			{
 				file: "src/scrub/narrow.ts",
-				line: 63,
+				text: "Object.keys(value) as Array<keyof T>",
 				reason:
 					"keysOf: Object.keys returns string[] and TypeScript cannot prove the keys are keyof T even though they are - the one Object.keys claim, hoisted here with its reason"
 			},
 			{
 				file: "src/core/verbs/scrub/rest.ts",
-				line: 95,
+				text: "octokit.request as <R2 extends keyof Endpoints>(",
 				reason:
 					"the typed bridge: octokit.request's overload map cannot express the generic (route, params) => response shape this wrapper gives the seams"
 			},
 			{
 				file: "src/core/verbs/scrub/rest.ts",
-				line: 196,
+				text: 'const pageParams = { ...params, per_page: 100 as const, page, ...withSignal(signal) } as Endpoints[R]["parameters"] & SignalOption',
 				reason:
 					"the typed bridge's collectList: TypeScript cannot prove a spread of the generic Endpoints[R] parameters still satisfies that same generic type"
 			},
 			{
 				file: "src/core/verbs/scrub/rest.ts",
-				line: 199,
+				text: "res.data as Item[]",
 				reason: "the typed bridge's collectList: the route's data is the item array by the bridge's own list-route contract"
 			},
 			{
 				file: "src/core/verbs/scrub/snapshot.ts",
-				line: 73,
-				reason: "the same generic spread as collectList (the snapshot's collect)"
+				text: 'const pageParams = { ...params, per_page: PAGE, page, ...withSignal(opts) } as Endpoints[R]["parameters"] & SignalOption',
+				reason: "the snapshot's collect: the same generic spread as collectList"
 			},
 			{
 				file: "src/core/verbs/scrub/destruction.ts",
-				line: 81,
-				reason: "the same generic spread as collectList (the destruction walk's collect)"
+				text: 'const pageParams = { ...params, per_page: PAGE, page } as Endpoints[R]["parameters"] & SignalOption',
+				reason: "the destruction walk's collect: the same generic spread as collectList"
 			}
 		];
 		const seamFiles = walk(SEAM_DIRS[0]).concat(walk(SEAM_DIRS[1]));
@@ -105,32 +97,39 @@ describe("the typed REST bridge is binding", () => {
 			const rel = relative(process.cwd(), file).replaceAll("\\", "/");
 			const source = readFileSync(file, "utf8");
 			const sf = ts.createSourceFile(rel, source, ts.ScriptTarget.Latest, true, ts.ScriptKind.TS);
+			// The file's own cast expressions, by text: the named-site check below matches
+			// against these, so a site whose cast is gone is visible to the AST.
+			const casts: string[] = [];
 			const visit = (node: ts.Node): void => {
 				if (ts.isAsExpression(node)) {
 					// `as const` is the one exception: a TypeReference named `const`.
 					const typeNode = node.type;
 					const isConst = ts.isTypeReferenceNode(typeNode) && typeNode.typeName.getText() === "const";
+					const text = node.getText(sf);
+					if (!isConst) casts.push(text);
 					const line = sf.getLineAndCharacterOfPosition(node.getStart(sf)).line + 1;
-					const named = LITERAL_SITES.find((site) => site.file === rel && site.line === line);
+					const named = !isConst && NAMED_SITES.find((site) => site.file === rel && text.startsWith(site.text));
 					if (!isConst && !named)
-						violations.push(`${rel}:${line}: as-cast \`${node.getText(sf).slice(0, 80)}\` — not \`as const\` and not a named site`);
+						violations.push(`${rel}:${line}: as-cast \`${text.slice(0, 80)}\` — not \`as const\` and not a named site`);
 				} else if (ts.isTypeAssertionExpression(node)) {
 					const line = sf.getLineAndCharacterOfPosition(node.getStart(sf)).line + 1;
 					violations.push(`${rel}:${line}: angle-bracket assertion \`${node.getText(sf).slice(0, 80)}\` — use \`as\` or, better, a guard`);
 				} else if (ts.isNonNullExpression(node)) {
 					const line = sf.getLineAndCharacterOfPosition(node.getStart(sf)).line + 1;
-					const named = LITERAL_SITES.find((site) => site.file === rel && site.line === line);
-					if (!named) violations.push(`${rel}:${line}: non-null assertion \`${node.getText(sf).slice(0, 80)}\` — narrow or throw instead`);
+					const text = node.getText(sf);
+					casts.push(text);
+					const named = NAMED_SITES.find((site) => site.file === rel && text.startsWith(site.text));
+					if (!named) violations.push(`${rel}:${line}: non-null assertion \`${text.slice(0, 80)}\` — narrow or throw instead`);
 				}
 				ts.forEachChild(node, visit);
 			};
 			visit(sf);
-		}
-		// Every named site must still exist (the list cannot outlive its casts).
-		for (const site of LITERAL_SITES) {
-			const file = join(process.cwd(), site.file);
-			const line = readFileSync(file, "utf8").split("\n")[site.line - 1] ?? "";
-			if (!/\bas\b/.test(line)) violations.push(`${site.file}:${site.line}: the named cast is gone — prune the site from the gate`);
+			// Every named site must still exist (the list cannot outlive its casts): the
+			// file's own AST must carry a cast with the site's text.
+			for (const site of NAMED_SITES.filter((s) => s.file === rel)) {
+				if (!casts.some((text) => text.startsWith(site.text)))
+					violations.push(`${site.file}: the named cast is gone (${site.text.slice(0, 60)}…) — prune the site from the gate`);
+			}
 		}
 		expect(violations).toEqual([]);
 	});
