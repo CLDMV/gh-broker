@@ -363,6 +363,11 @@ export class ScrubService implements ScrubVerbs {
 				`scrub is unavailable: its state file (${this.store.path}) is unreadable or corrupt. Ask the user to run "sudo gh-broker scrub reset" on the host, or "sudo gh-broker scrub import <file>" to restore the old state. Nothing was run.`
 			);
 		}
+		// Retention (design #291 §3a): finished/aborted chains past their 30 days go, with
+		// their archives. The sweep rides every call but help — the daemon is the store's
+		// only writer, so this is the cadence the design's single-store model gives — and is
+		// best-effort: a failure is logged and never blocks the action.
+		if (action !== "help") await this.pruneRetention();
 		switch (action) {
 			case "help":
 				return { result: { actions: SCRUB_ACTIONS }, audit: { action } };
@@ -444,6 +449,30 @@ export class ScrubService implements ScrubVerbs {
 		if (!read.ok)
 			throw new ScrubRefusal(`scrub's state file became unreadable: ask the user to run "sudo gh-broker scrub reset". Nothing was run.`);
 		return read.state;
+	}
+
+	/**
+	 * The retention sweep (design #291 §3a): finished/aborted chains past their 30 days are
+	 * pruned with their archives (the store's prune, under its mutex). The sweep rides every
+	 * scrub call but help, and is best-effort — a failure is logged and never blocks the
+	 * action that triggered it. Each pruned chain gets its own audit row.
+	 */
+	private async pruneRetention(): Promise<void> {
+		let pruned: Array<{ scrubId: string; chain: string }>;
+		try {
+			pruned = await this.store.prune();
+		} catch (err) {
+			console.error(`gh-broker: the scrub retention sweep failed (${errMessage(err)}); continuing`);
+			return;
+		}
+		for (const p of pruned)
+			audit({
+				tool: SCRUB_TOOL,
+				decision: "custom",
+				ok: true,
+				detail: `scrub chain ${p.chain} passed its 30-day retention — pruned with its archive`,
+				scrub: { action: "prune", scrubId: p.scrubId, chain: p.chain }
+			});
 	}
 
 	/**
@@ -1508,6 +1537,7 @@ export class ScrubService implements ScrubVerbs {
 					dispatches: [],
 					settingsDiffAt: null,
 					finishedAt: null,
+					abortedAt: null,
 					stepsAccepted: []
 				};
 				record = existing
@@ -2663,7 +2693,7 @@ export class ScrubService implements ScrubVerbs {
 				// Nothing left to return: the chain goes to aborted (the phase is snapshotted
 				// or moved-out here, never aborted yet).
 				aborted = true;
-				this.writeChain(state, scope2.scrub.scrubId, { ...scope2.chain, phase: "aborted" });
+				this.writeChain(state, scope2.scrub.scrubId, { ...scope2.chain, phase: "aborted", abortedAt: iso(this.effectiveNow(state)) });
 				return;
 			}
 			// The lowest original number first (the walk's order).
@@ -2713,7 +2743,12 @@ export class ScrubService implements ScrubVerbs {
 			const stillPending = Object.values(movedOut).some((v) => v.resolution === "in-holding");
 			const phase = stillPending ? scope2.chain.phase : "aborted";
 			phaseChanged = phase !== scope2.chain.phase;
-			this.writeChain(state, scope2.scrub.scrubId, { ...scope2.chain, movedOut, phase });
+			this.writeChain(state, scope2.scrub.scrubId, {
+				...scope2.chain,
+				movedOut,
+				phase,
+				...(phase === "aborted" ? { abortedAt: iso(this.effectiveNow(state)) } : {})
+			});
 		});
 		this.manualLine(
 			scope.scrub.scrubId,
