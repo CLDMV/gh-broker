@@ -336,6 +336,7 @@ function cliDeps(dir: string, now: number, hooks: { rename?: (from: string, to: 
 			rename: (from: string, to: string) => (hooks.rename ? hooks.rename(from, to) : renameSync(from, to)),
 			readArchive: (path: string) => readFileSync(path, "utf8"),
 			holdingIssueCount: async () => 0,
+			audit: () => {},
 			holdingMarkerRead: async () => undefined,
 			holdingMarkerWrite: async (content, sha) => {
 				markerWrites.push([content, sha]);
