@@ -473,7 +473,14 @@ describe("the crash test (design #291 §9)", () => {
 				await c.client!.close();
 				const repoCreateCallsBefore = c.fake.requests.filter((r) => r.startsWith("POST /orgs/")).length;
 				expect(repoCreateCallsBefore).toBe(0); // no POST ever fired
-				const daemon2 = spawnDaemon({ dir: c.dir, env: daemonEnv(c.dir), fakeApi: c.fake.url.api });
+				// daemon2 carries the SECOND crash point (round-5 H2): the retry's POST lands
+				// and the run hangs at create-confirmed, before the proven record — not a
+				// racing SIGKILL that could land after it.
+				const daemon2 = spawnDaemon({
+					dir: c.dir,
+					env: daemonEnv(c.dir, { GH_BROKER_SCRUB_CRASH_AT: "create-confirmed" }),
+					fakeApi: c.fake.url.api
+				});
 				try {
 					await awaitSockets(daemon2);
 					const client2 = new SocketClient();
@@ -489,9 +496,14 @@ describe("the crash test (design #291 §9)", () => {
 						const attempts = (chain.create as { attempts?: unknown[] }).attempts ?? [];
 						return attempts.length === 2; // the first attempt and the retry's own
 					}, c.dir);
-					await daemon2.kill(); // SIGKILL: the repo exists, the proven record has not run
+					await daemon2.kill(); // SIGKILL at the armed create-confirmed point
 					await client2.close();
 					expect(c.fake.requests.filter((r) => r.startsWith("POST /orgs/")).length).toBe(1); // exactly one POST
+					// The crash point really is between the create and its record: the proven
+					// stamp and the new id are both still unset (round-5 H2).
+					const { chain: crashed } = chainOf(c.dir);
+					expect((crashed.create as { confirmed: string | null }).confirmed).toBeNull();
+					expect(crashed.newId).toBeNull();
 					const daemon3 = spawnDaemon({ dir: c.dir, env: daemonEnv(c.dir), fakeApi: c.fake.url.api });
 					try {
 						await awaitSockets(daemon3);

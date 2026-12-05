@@ -988,10 +988,12 @@ export class ScrubService implements ScrubVerbs {
 			target: `${fullName} (id ${identity.id})`
 		};
 		// H6: the live id must be the chain's old id — a delete or ack naming the recreated
-		// repo is refused.
+		// repo is refused. In a live PC window the repo at the name is usually our own
+		// unproven create (the POST landed, the record did not), so this is THE refusal a
+		// consuming reserve meets there — it carries the window note (round-5 X6).
 		if (identity.id !== chain.oldId)
 			throw new ScrubRefusal(
-				`the live repo at ${fullName} is id ${identity.id}, not the chain's old id ${chain.oldId} — a ${kind} reserve names the chain's own repo. Nothing was reserved.`,
+				`the live repo at ${fullName} is id ${identity.id}, not the chain's old id ${chain.oldId} — a ${kind} reserve names the chain's own repo${this.createUnprovenWindow(chain) ? "; while the create is unproven (PC), only a continuation's open reserve and its repo_create retry are allowed" : ""}. Nothing was reserved.`,
 				{ scrub: context }
 			);
 		if (chain.delete.confirmed !== null)

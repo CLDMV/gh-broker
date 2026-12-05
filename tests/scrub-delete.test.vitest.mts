@@ -299,7 +299,9 @@ describe("the consuming reserves", () => {
 		(h.github.identity as ReturnType<typeof vi.fn>).mockResolvedValue({ id: 99, fullName: "example-org/repo" });
 		await expect(
 			h.call({ action: "reserve", kind: "delete", owner: "example-org", repo: "repo", session: "sess-1", scrubToken: "tok-1" })
-		).rejects.toThrow(/a different repo \(id 99\) sits at example-org\/repo — the delete's outcome is not settled/);
+		).rejects.toThrow(
+			/a different repo \(id 99\) sits at example-org\/repo — the delete's outcome is not settled.*Remove the repo at the name, or retire the chain/
+		);
 		const chain = h.readState().scrubs!["scrub-1"]!.chains[0]!;
 		expect(chain.delete.attempted).not.toBeNull();
 		expect(chain.delete.confirmed).toBeNull();
@@ -477,7 +479,7 @@ describe("repo_delete", () => {
 			.mockResolvedValueOnce({ id: 11, fullName: "example-org/repo" })
 			.mockResolvedValueOnce({ id: 99, fullName: "example-org/repo" });
 		await expect(h.call(args)).rejects.toThrow(
-			/a different repo \(id 99\) sits at example-org\/repo — the delete's outcome is not settled/
+			/a different repo \(id 99\) sits at example-org\/repo — the delete's outcome is not settled.*Remove the repo at the name, or retire the chain/
 		);
 		const chain = h.readState().scrubs!["scrub-1"]!.chains[0]!;
 		expect(chain.delete.attempted).not.toBeNull(); // the record stays attempted
