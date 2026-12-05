@@ -6567,7 +6567,8 @@ const PHASE_RANK: Record<string, number> = {
  * not hold the user). Chains the store no longer has are not resurrected — the store is
  * the truth on which chains exist.
  */
-function mergeMarkerContent(existing: HoldingMarker, next: HoldingMarker): HoldingMarker {
+/** Exported for the CLI's waive, whose marker write follows the same rule. */
+export function mergeMarkerContent(existing: HoldingMarker, next: HoldingMarker): HoldingMarker {
 	const theirs = new Map((existing.chains ?? []).map((c) => [c.repo.toLowerCase(), c.phase]));
 	const chains = next.chains?.map((c) => {
 		const other = theirs.get(c.repo.toLowerCase());

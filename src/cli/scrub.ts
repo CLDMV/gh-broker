@@ -32,7 +32,8 @@ import { dirname, join } from "node:path";
 import { walkComplete } from "../scrub/reservations.ts";
 import { asRecord, type ChainPhase } from "../scrub/types.ts";
 import type { HoldingMarker } from "../core/verbs/scrub/holding-lock.ts";
-import { restoreCompleteOf } from "../scrub/service.ts";
+import { errStatus } from "../scrub/narrow.ts";
+import { mergeMarkerContent, restoreCompleteOf } from "../scrub/service.ts";
 import { emptyScrubState, type ChainRecord, type ScrubState } from "../scrub/types.ts";
 
 /**
@@ -352,36 +353,8 @@ export async function waive(rest: string[], config: ConfigLayer, d: ScrubDeps): 
 	const chains = scrub.chains.map((c) => (c === chain ? { ...chain, waivedItems, phase } : c)); // by identity
 	d.writeStore(path, { ...reading.state, scrubs: { ...reading.state.scrubs, [scrub.scrubId]: { ...scrub, chains } } }, seen);
 	manualLine(config, `${chain.oldName}: the restore of ${kind} "${item}" was waived BY ROOT: ${reason}`);
-	if (phase !== chain.phase) {
-		// The walked→restored transition updates the SCRUB-LOCK.json marker (design #291
-		// §4a): the marker's own phase entry moves with the store's, so a fresh scrub's
-		// acquire (which trusts the marker) never sees a walked phase for a restored chain.
-		// The write happens at the phase change whatever the read found — a marker that is
-		// absent (a hand delete after a failed write) is recreated — but another scrub's
-		// marker is never replaced: the store is authoritative, and root's lock-clear owns
-		// that marker.
-		const marker = await d.holdingMarkerRead();
-		if (marker && marker.content.tokenHash !== scrub.tokenHash) {
-			d.log("the SCRUB-LOCK.json marker is not this scrub's — the store is authoritative, nothing to update");
-		} else {
-			const ours = marker ?? undefined;
-			const content: HoldingMarker = {
-				scrubId: scrub.scrubId,
-				tokenHash: scrub.tokenHash,
-				...(ours?.content.user !== undefined ? { user: ours.content.user } : {}),
-				...(ours?.content.acquiredAt !== undefined ? { acquiredAt: ours.content.acquiredAt } : {}),
-				// The UPDATED chains: the entry carries the phase the store just moved to.
-				chains: chains.map((c) => ({ repo: c.oldName, phase: c.phase }))
-			};
-			await d.holdingMarkerWrite(content, ours?.sha);
-			d.log(
-				ours
-					? `the SCRUB-LOCK.json marker's phase entry for ${chain.oldName} is now ${phase}`
-					: `the SCRUB-LOCK.json marker was absent — recreated with ${chain.oldName} at ${phase}`
-			);
-		}
-	}
-	// The audit row rides the same journal sink as the daemon's audit log.
+	// The audit row rides the same journal sink as the daemon's audit log — written BEFORE
+	// the marker step, so a marker failure can never lose it (round-3 item 2).
 	d.audit({
 		ts: new Date(d.now()).toISOString(),
 		decision: "scrub-waive",
@@ -389,6 +362,45 @@ export async function waive(rest: string[], config: ConfigLayer, d: ScrubDeps): 
 		detail: `${chain.oldName}: ${kind} "${item}" — ${reason}`
 	});
 	d.log(`waived ${kind} "${item}" on ${chainName} (by root): ${reason}${phase !== chain.phase ? ` — the chain is ${phase}` : ""}`);
+	if (phase !== chain.phase) {
+		// The walked→restored transition updates the SCRUB-LOCK.json marker (design #291
+		// §4a): the marker's own phase entry moves with the store's, built from a FRESH
+		// store read — the daemon may have written the store since the command's first
+		// read, and the marker must never roll it back — merged with the branch marker's
+		// newer phases, exactly like the daemon's own marker writes. A 409 (a concurrent
+		// write landed between the sha read and the PUT) re-reads and rebuilds once. A
+		// marker that is absent (a hand delete after a failed write) is recreated; another
+		// scrub's marker is never replaced: the store is authoritative, and root's
+		// lock-clear owns that marker.
+		for (let attempt = 0; attempt < 2; attempt++) {
+			const [reread, marker] = await Promise.all([d.readStore(path), d.holdingMarkerRead()]);
+			if (reread.status !== "ok") throw new Error(`the scrub state at ${path} became unreadable (${reread.status})`);
+			const scrub2 = reread.state.scrubs[scrub.scrubId];
+			const chain2 = scrub2?.chains.find((c) => c.oldId === chain.oldId);
+			if (!scrub2 || !chain2) throw new Error(`the chain at ${chain.oldName} vanished while its marker was written`);
+			const fresh: HoldingMarker = {
+				scrubId: scrub2.scrubId,
+				tokenHash: scrub2.tokenHash,
+				...(scrub2.holdingLock?.user !== undefined ? { user: scrub2.holdingLock.user } : {}),
+				...(scrub2.holdingLock ? { acquiredAt: scrub2.holdingLock.acquiredAt } : {}),
+				chains: scrub2.chains.map((c) => ({ repo: c.oldName, phase: c.phase }))
+			};
+			const ours = marker && marker.content.tokenHash === scrub2.tokenHash ? marker : undefined;
+			const content = ours ? mergeMarkerContent(ours.content, fresh) : fresh;
+			try {
+				await d.holdingMarkerWrite(content, ours?.sha);
+				d.log(
+					ours
+						? `the SCRUB-LOCK.json marker's phase entry for ${chain.oldName} is now ${chain2.phase}`
+						: `the SCRUB-LOCK.json marker was absent — recreated with ${chain.oldName} at ${chain2.phase}`
+				);
+				break;
+			} catch (err) {
+				if (errStatus(err) === 409 && attempt === 0) continue;
+				throw err;
+			}
+		}
+	}
 	return 0;
 }
 
