@@ -1091,13 +1091,13 @@ describe("settings_restore", () => {
 		const h = harness(scrubFixture([chain({ phase: "restored", restoreFailures: { labels: [{ item: "bug", status: 403 }] } })]));
 		const audits: Array<{ decision: string; detail?: string }> = [];
 		// No failure recorded for prod: root's env branch does not apply.
-		expect(() =>
+		await expect(
 			waive(["example-org/repo", "environments", "prod", "--reason", "nope"], { otp: { statePath: join(h.dir, "otp.json") } } as never, {
 				...scrubCommandIo(h),
 				rename: () => {},
 				audit: (e) => audits.push(e)
 			})
-		).toThrow(/not root-waivable/);
+		).rejects.toThrow(/not root-waivable/);
 		expect(audits).toEqual([]);
 		// A recorded 403 on a label IS root-waivable: the row lands in the journal sink.
 		waive(["example-org/repo", "labels", "bug", "--reason", "permission wall"], { otp: { statePath: join(h.dir, "otp.json") } } as never, {
@@ -1191,9 +1191,9 @@ describe("settings_restore", () => {
 		]);
 		expect(h.manual()).toContain("waived BY ROOT");
 		// An item with no root-waivable basis is refused.
-		expect(() =>
+		await expect(
 			waive(["example-org/repo", "teams", "infra", "--reason", "nope"], config, { ...scrubCommandIo(h), rename: () => {} })
-		).toThrow(/not root-waivable/);
+		).rejects.toThrow(/not root-waivable/);
 	});
 
 	it("the actions restore NEVER widens: an unappliable setting leaves Actions OFF, recorded and waivable", async () => {
