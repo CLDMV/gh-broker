@@ -108,7 +108,9 @@ describe("the typed REST bridge is binding", () => {
 					const text = node.getText(sf);
 					if (!isConst) casts.push(text);
 					const line = sf.getLineAndCharacterOfPosition(node.getStart(sf)).line + 1;
-					const named = !isConst && NAMED_SITES.find((site) => site.file === rel && text.startsWith(site.text));
+					// The match is the cast's EXACT text (round-4 L1): a prefix would exempt a
+					// longer cast that only begins with the named one.
+					const named = !isConst && NAMED_SITES.find((site) => site.file === rel && text === site.text);
 					if (!isConst && !named)
 						violations.push(`${rel}:${line}: as-cast \`${text.slice(0, 80)}\` — not \`as const\` and not a named site`);
 				} else if (ts.isTypeAssertionExpression(node)) {
@@ -118,17 +120,26 @@ describe("the typed REST bridge is binding", () => {
 					const line = sf.getLineAndCharacterOfPosition(node.getStart(sf)).line + 1;
 					const text = node.getText(sf);
 					casts.push(text);
-					const named = NAMED_SITES.find((site) => site.file === rel && text.startsWith(site.text));
+					const named = NAMED_SITES.find((site) => site.file === rel && text === site.text);
 					if (!named) violations.push(`${rel}:${line}: non-null assertion \`${text.slice(0, 80)}\` — narrow or throw instead`);
 				}
 				ts.forEachChild(node, visit);
 			};
 			visit(sf);
 			// Every named site must still exist (the list cannot outlive its casts): the
-			// file's own AST must carry a cast with the site's text.
-			for (const site of NAMED_SITES.filter((s) => s.file === rel)) {
-				if (!casts.some((text) => text.startsWith(site.text)))
-					violations.push(`${site.file}: the named cast is gone (${site.text.slice(0, 60)}…) — prune the site from the gate`);
+			// file's own AST must carry a cast with the site's EXACT text, and the expected
+			// count per file keeps the list from drifting silently.
+			const perFile = new Map<string, number>();
+			for (const site of NAMED_SITES) perFile.set(site.file, (perFile.get(site.file) ?? 0) + 1);
+			for (const [file, expected] of perFile) {
+				const present = NAMED_SITES.filter((s) => s.file === file).filter((s) => casts.some((text) => text === s.text)).length;
+				if (present < expected)
+					violations.push(
+						`${file}: ${expected - present} named cast(s) are gone (${NAMED_SITES.filter((s) => s.file === file)
+							.filter((s) => !casts.some((text) => text === s.text))
+							.map((s) => s.text.slice(0, 50))
+							.join("; ")}) — prune the site from the gate`
+					);
 			}
 		}
 		expect(violations).toEqual([]);
