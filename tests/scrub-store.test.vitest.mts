@@ -536,6 +536,21 @@ describe("the chain parse", () => {
 			nodeId: "I_f"
 		});
 	});
+
+	it("a reservation with a non-date createdAt or expiresAt is corrupt, not loadable (round-3 item 4)", () => {
+		const base = deepState();
+		const withReservation = (over: Record<string, unknown>): ScrubState => ({
+			...base,
+			reservation: { ...(base.reservation as NonNullable<ScrubState["reservation"]>), ...over }
+		});
+		// A non-date expiry makes every lapse and keep-alive comparison NaN; a non-date
+		// createdAt reaches authorizeOnce as notBefore. Both reject the file (fail closed).
+		expect(parseScrubState(withReservation({ expiresAt: "banana" }))).toBeUndefined();
+		expect(parseScrubState(withReservation({ createdAt: "banana" }))).toBeUndefined();
+		// Well-formed ISO dates still parse, obviously.
+		const parsed = parseScrubState(withReservation({ createdAt: "2026-12-01T12:00:00.000Z" }));
+		expect(parsed?.reservation?.createdAt).toBe("2026-12-01T12:00:00.000Z");
+	});
 });
 
 describe("root resume, resolve and show-archive", () => {
