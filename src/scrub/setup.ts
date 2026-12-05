@@ -115,7 +115,8 @@ export function cheapScrubProblem(config: Config, secrets: SecretStore): string 
 
 /** The names the id check resolves: every protected repo, plus the holding repo. */
 export function scrubRepoNames(config: Config): string[] {
-	const scrub = config.scrub!;
+	const scrub = config.scrub;
+	if (!scrub) return [];
 	return [...(scrub.protectedRepos ?? []), ...(scrub.holdingRepo ? [scrub.holdingRepo] : [])];
 }
 
@@ -173,14 +174,29 @@ export function createScrub(
 				state = `these protected/holding repos could not be resolved to repo ids: ${unresolved.join(", ")} — check the names and the scrub credential's access, then restart the broker`;
 			} else {
 				// The protected set is the config's own list, by id — the holding repo is often in
-				// it too (it is protected like any other repo), and both sets carry it.
-				const protectedNames = new Set(config.scrub!.protectedRepos ?? []);
-				const holding = settled.find((r) => r.name === config.scrub!.holdingRepo)!;
-				repoIds = {
-					holdingId: holding.id!,
-					protectedIds: new Set(settled.filter((r) => protectedNames.has(r.name)).map((r) => r.id!))
-				};
-				state = undefined;
+				// it too (it is protected like any other repo), and both sets carry it. The ids
+				// resolved above, so the guards here cannot trip (fail closed if they do).
+				const scrub = config.scrub;
+				if (!scrub) {
+					state = "the scrub config vanished while the ids resolved — refusing fail closed";
+				} else {
+					const holding = settled.find((r) => r.name === scrub.holdingRepo);
+					if (!holding || holding.id === undefined) {
+						state = "the holding repo's id is missing from the settled list — refusing fail closed";
+					} else {
+						const protectedNames = new Set(scrub.protectedRepos ?? []);
+						const ids = settled.map((r) => (protectedNames.has(r.name) ? r.id : undefined));
+						if (ids.some((id) => id === undefined)) {
+							state = "a protected repo's id is missing from the settled list — refusing fail closed";
+						} else {
+							repoIds = {
+								holdingId: holding.id,
+								protectedIds: new Set(ids.filter((id): id is number => id !== undefined))
+							};
+							state = undefined;
+						}
+					}
+				}
 			}
 			if (state) console.error(`gh-broker: scrub is not exposed: ${state}`);
 		}

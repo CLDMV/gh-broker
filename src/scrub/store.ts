@@ -306,7 +306,7 @@ export class ScrubStore {
 			} catch {
 				/* the temp file was never created */
 			}
-			throw new Error(`the chain's archive could not be saved to ${path}: ${(err as Error).message}`, { cause: err });
+			throw new Error(`the chain's archive could not be saved to ${path}: ${errMessage(err)}`, { cause: err });
 		}
 		syncDir(this.archiveDir);
 	}

@@ -128,9 +128,8 @@ export async function readSnapshot(
 	// The merge settings are known fields on the typed repo shape: read them directly,
 	// no casts, so a renamed field is a compile error rather than a silent drop.
 	const merge: Record<string, unknown> = {};
-	const readMerge = (key: keyof typeof d): unknown => d[key];
-	for (const key of mergeKeys) {
-		if (key in d) merge[key] = readMerge(key as keyof typeof d);
+	for (const [key, value] of Object.entries(d)) {
+		if (mergeKeys.includes(key)) merge[key] = value;
 	}
 
 	const [labels, milestones, webhooks, collaborators, teams] = await Promise.all([
@@ -168,8 +167,8 @@ export async function readSnapshot(
 	});
 	const environments: Array<Record<string, unknown>> = [];
 	for (const item of envItems) {
-		const env = item as { name?: unknown };
-		if (typeof env.name !== "string") continue;
+		const env = recordOf(item);
+		if (!env || typeof env.name !== "string") continue;
 		const detail = await req(octokit, "GET /repos/{owner}/{repo}/environments/{environment_name}", {
 			owner,
 			repo,
@@ -261,16 +260,15 @@ export async function readSnapshot(
 	const nodes = gqlArray(pinnedIssuesNode, "nodes", "pinnedIssues");
 	for (const raw of nodes) {
 		const node = gqlObject(raw, "pinnedIssues.nodes[]");
-		const issue = gqlOptional(node, "issue");
-		if (typeof issue !== "object" || issue === null) continue; // a node without an issue
-		const record = issue as Record<string, unknown>; // the checked narrowing (typeof above)
-		const number = gqlOptional(record, "number");
+		const issueRecord = recordOf(gqlOptional(node, "issue"));
+		if (!issueRecord) continue; // a node without an issue
+		const number = gqlOptional(issueRecord, "number");
 		if (typeof number === "number") pinned.add(number);
 	}
 	const issueState: Record<string, { locked: boolean; pinned: boolean; activeLockReason: string | null }> = {};
 	for (const item of issues) {
-		const issue = item as { number?: unknown; pull_request?: unknown; locked?: unknown; active_lock_reason?: unknown };
-		if (typeof issue.number !== "number" || issue.pull_request !== undefined) continue;
+		const issue = recordOf(item);
+		if (!issue || typeof issue.number !== "number" || issue.pull_request !== undefined) continue;
 		// There is no GET for an issue's lock: the issue objects the list just returned
 		// carry `locked` (and active_lock_reason) directly
 		// (https://docs.github.com/en/rest/issues/issues#list-repository-issues).
@@ -295,12 +293,19 @@ export async function readSnapshot(
 		// per-secret selected-repositories list — the repos follow used to chase the
 		// detail's own URL, which no route key types; the same page is served by the
 		// documented per-secret repositories route, paginated here).
+		type OrgSecretParams = { org: string; secret_name: string } | { org: string; name: string };
 		const families: Array<{
 			list: keyof Endpoints;
-			detailRoute: keyof Endpoints;
-			detailParams: (name: string) => Record<string, unknown>;
-			reposRoute: keyof Endpoints;
-			reposParams: (name: string) => Record<string, unknown>;
+			detailRoute:
+				| "GET /orgs/{org}/actions/secrets/{secret_name}"
+				| "GET /orgs/{org}/dependabot/secrets/{secret_name}"
+				| "GET /orgs/{org}/actions/variables/{name}";
+			detailParams: (name: string) => OrgSecretParams;
+			reposRoute:
+				| "GET /orgs/{org}/actions/secrets/{secret_name}/repositories"
+				| "GET /orgs/{org}/dependabot/secrets/{secret_name}/repositories"
+				| "GET /orgs/{org}/actions/variables/{name}/repositories";
+			reposParams: (name: string) => OrgSecretParams;
 			into: string[];
 		}> = [
 			{
@@ -339,12 +344,12 @@ export async function readSnapshot(
 				return Array.isArray(wrapped) ? wrapped : [];
 			});
 			for (const item of names) {
-				const record = item as { name?: unknown };
-				if (typeof record.name !== "string") continue;
+				const record = recordOf(item);
+				if (!record || typeof record.name !== "string") continue;
 				const detail = await req(octokit, family.detailRoute, {
 					...family.detailParams(record.name),
 					...withSignal(opts)
-				} as Endpoints[typeof family.detailRoute]["parameters"] & SignalOption);
+				});
 				// Every family's detail carries `visibility` (the docs mark it REQUIRED for
 				// all three) and the selected-repositories read answers 409 when it is not
 				// "selected" — so the gate is unconditional and reads the field directly.
@@ -355,21 +360,15 @@ export async function readSnapshot(
 				// route, paginated fully — the detail response's inline list is only a first
 				// page, so the walk decides.
 				const repos = (
-					await collect(
-						octokit,
-						family.reposRoute,
-						family.reposParams(record.name) as Endpoints[typeof family.reposRoute]["parameters"],
-						opts,
-						(data) => {
-							// The checked narrowing (typeof) — the repositories route wraps its
-							// items in `repositories`.
-							if (Array.isArray(data)) return data;
-							const record = recordOf(data);
-							if (!record) return [];
-							const wrapped = record.repositories;
-							return Array.isArray(wrapped) ? wrapped : [];
-						}
-					)
+					await collect(octokit, family.reposRoute, family.reposParams(record.name), opts, (data) => {
+						// The checked narrowing (typeof) — the repositories route wraps its
+						// items in `repositories`.
+						if (Array.isArray(data)) return data;
+						const record = recordOf(data);
+						if (!record) return [];
+						const wrapped = record.repositories;
+						return Array.isArray(wrapped) ? wrapped : [];
+					})
 				).filter((r): r is { id: number } => typeof r === "object" && r !== null && "id" in r && typeof r.id === "number");
 				if (repos.some((r) => r.id === repoId)) family.into.push(record.name);
 			}

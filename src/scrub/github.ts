@@ -31,6 +31,7 @@ import {
 	gqlOptional,
 	gqlString,
 	GraphqlReadError,
+	recordOf,
 	req,
 	withSignal,
 	type Endpoints
@@ -42,7 +43,7 @@ import { readSnapshot, type SnapshotRead } from "../core/verbs/scrub/snapshot.ts
 import { holdingIssueCount, readHoldingMarker, writeHoldingMarker, type HoldingMarker } from "../core/verbs/scrub/holding-lock.ts";
 import { maxIssueNumber } from "../core/verbs/scrub/max-number.ts";
 import type { DestructionSet } from "./types.ts";
-import { errMessage, errStatus } from "./narrow.ts";
+import { errMessage, errStatus, isRecord, isRecordArray } from "./narrow.ts";
 
 /**
  * The error a GraphQL helper throws when the mutation/query has no usable data: the parsed
@@ -256,7 +257,10 @@ export interface ScrubGithub {
 	 * `settings_restore default_branch`, after the agent's push. */
 	setDefaultBranch(fullName: string, branch: string): Promise<void>;
 	/** PATCH the repo's meta (description, homepage). */
-	setRepoMeta(fullName: string, patch: { description?: string | null; homepage?: string | null }): Promise<void>;
+	setRepoMeta(
+		fullName: string,
+		patch: { description?: string | null; homepage?: string | null; is_template?: boolean; web_commit_signoff_required?: boolean }
+	): Promise<void>;
 	/** PATCH the repo's features (has_issues, has_wiki, has_projects, has_discussions). */
 	setRepoFeatures(
 		fullName: string,
@@ -265,7 +269,7 @@ export interface ScrubGithub {
 	/** PATCH the merge settings and security-and-analysis (design §4c, the `merge` kind). */
 	setMergeSettings(fullName: string, patch: Record<string, unknown>): Promise<void>;
 	/** PUT the repo's custom properties (PATCH /repos/{owner}/{repo}/properties/values). */
-	setCustomProperties(fullName: string, properties: Array<{ property_name: string; value?: unknown }>): Promise<void>;
+	setCustomProperties(fullName: string, properties: Array<{ property_name: string; value: string | string[] | null }>): Promise<void>;
 	/** The repo's Actions variables, name and value (GET /repos/{owner}/{repo}/actions/
 	 * variables — the list carries values, per the docs' example response). */
 	listVariables(fullName: string): Promise<Array<{ name: string; value: string }>>;
@@ -538,7 +542,7 @@ export function scrubGithub(octokit: () => Octokit, holdingRepo: string, opts: {
 					if (envelope?.errors !== undefined)
 						throw new GraphqlNoDataError(
 							`the issue could not be deleted (${JSON.stringify(envelope.errors)})`,
-							(envelope.errors as Array<Record<string, unknown>>) ?? []
+							isRecordArray(envelope.errors) ? envelope.errors : []
 						);
 				}
 			),
@@ -696,14 +700,14 @@ export function scrubGithub(octokit: () => Octokit, holdingRepo: string, opts: {
 			gql(octokit(), `mutation($issueId:ID!){pinIssue(input:{issueId:$issueId}){issue{id}}}`, { issueId: nodeId }, signal()).then(
 				(envelope) => {
 					if (envelope?.errors !== undefined)
-						throw new GraphqlNoDataError(`pin issue ${nodeId}`, envelope.errors as Array<Record<string, unknown>>);
+						throw new GraphqlNoDataError(`pin issue ${nodeId}`, isRecordArray(envelope.errors) ? envelope.errors : []);
 				}
 			),
 		unpinIssue: (nodeId) =>
 			gql(octokit(), `mutation($issueId:ID!){unpinIssue(input:{issueId:$issueId}){issue{id}}}`, { issueId: nodeId }, signal()).then(
 				(envelope) => {
 					if (envelope?.errors !== undefined)
-						throw new GraphqlNoDataError(`unpin issue ${nodeId}`, envelope.errors as Array<Record<string, unknown>>);
+						throw new GraphqlNoDataError(`unpin issue ${nodeId}`, isRecordArray(envelope.errors) ? envelope.errors : []);
 				}
 			),
 		setLabels: (fullName, number, labels) => {
@@ -789,7 +793,7 @@ export function scrubGithub(octokit: () => Octokit, holdingRepo: string, opts: {
 			return req(octokit(), "PATCH /repos/{owner}/{repo}/properties/values", {
 				owner,
 				repo,
-				properties: properties as Array<{ property_name: string; value: string | string[] | null }>,
+				properties: properties.map((p) => ({ property_name: p.property_name, value: p.value })),
 				...withSignal(signal())
 			}).then(() => undefined);
 		},
@@ -1034,9 +1038,11 @@ export function scrubGithub(octokit: () => Octokit, holdingRepo: string, opts: {
 				const node = envelope.data?.node;
 				if (node === undefined) return null;
 				if (typeof node !== "object" || node === null) return null; // an unsettled shape
-				const record = node as Record<string, unknown>; // the checked narrowing (typeof above)
+				const record = recordOf(node);
+				if (!record) return null; // the checked narrowing (typeof above)
 				const direct = gqlOptional(record, "repository");
-				const viaDiscussion = gqlOptional(gqlOptional(record, "discussion") as Record<string, unknown> | undefined, "repository");
+				const discussionRecord = recordOf(gqlOptional(record, "discussion"));
+				const viaDiscussion = discussionRecord ? gqlOptional(discussionRecord, "repository") : undefined;
 				// A DiscussionComment reaches its repository through .discussion (GitHub's
 				// schema has no direct repository field on it); the other kinds carry
 				// .repository directly; a Repository node is the repo itself.
@@ -1046,17 +1052,16 @@ export function scrubGithub(octokit: () => Octokit, holdingRepo: string, opts: {
 						: typeof viaDiscussion === "object" && viaDiscussion !== null
 							? viaDiscussion
 							: { owner: gqlOptional(record, "owner"), name: gqlOptional(record, "name") };
-				const repo = typeof repository === "object" && repository !== null ? (repository as Record<string, unknown>) : undefined;
-				const login = gqlOptional(gqlOptional(repo, "owner") as Record<string, unknown> | undefined, "login");
+				const repo = recordOf(repository);
+				const ownerRecord = repo ? recordOf(gqlOptional(repo, "owner")) : undefined;
+				const login = ownerRecord ? gqlOptional(ownerRecord, "login") : undefined;
 				const name = gqlOptional(repo, "name");
 				if (typeof login !== "string" || typeof name !== "string") return null;
 				return `${login}/${name}`.toLowerCase();
 			}),
 		listRulesets: (fullName) => {
 			const { owner, repo } = split(fullName);
-			return collectList(octokit(), "GET /repos/{owner}/{repo}/rulesets", { owner, repo }, signal()).then(
-				(items) => items as Array<Record<string, unknown>>
-			);
+			return collectList(octokit(), "GET /repos/{owner}/{repo}/rulesets", { owner, repo }, signal());
 		},
 		branchProtection: (fullName, branch) => {
 			const { owner, repo } = split(fullName);
@@ -1317,14 +1322,16 @@ async function findTransferredIssueOf(
 			const timeline = gqlObject(gqlOptional(node, "timelineItems"), "node.timelineItems");
 			const events = gqlArray(timeline, "nodes", "node.timelineItems.nodes");
 			const fromRepo = events.some((e) => {
-				const event = typeof e === "object" && e !== null ? (e as Record<string, unknown>) : undefined;
-				const from = event ? gqlOptional(event, "fromRepository") : undefined;
-				return typeof from === "object" && from !== null && (from as Record<string, unknown>).databaseId === repoId;
+				const event = recordOf(e);
+				if (!event) return false;
+				const from = gqlOptional(event, "fromRepository");
+				return typeof from === "object" && from !== null && "databaseId" in from && from.databaseId === repoId;
 			});
 			if (fromRepo) matches.push({ nodeId: id, number });
 		}
 		if (gqlOptional(pageInfo, "hasNextPage") !== true) {
-			if (matches.length === 1) return matches[0]!;
+			const firstMatch = matches[0];
+			if (matches.length === 1 && firstMatch) return firstMatch;
 			if (matches.length > 1)
 				throw new Error(`more than one holding issue came from repo id ${repoId} at ${createdAt} — the adoption is ambiguous`);
 			return undefined;
@@ -1444,14 +1451,16 @@ async function issueArchiveOf(
 			...withSignal(signal)
 		});
 		const items = Array.isArray(cres.data) ? cres.data : [];
-		for (const c of items)
+		for (const c of items) {
+			const user = recordOf(c.user);
 			if (typeof c.id === "number" && typeof c.body === "string")
 				comments.push({
 					id: c.id,
-					author: String((c.user as { login?: unknown } | undefined)?.login ?? ""),
+					author: String(user?.login ?? ""),
 					body: c.body,
 					createdAt: typeof c.created_at === "string" ? c.created_at : ""
 				});
+		}
 		if (items.length < 100) break;
 	}
 	return {
@@ -1462,9 +1471,7 @@ async function issueArchiveOf(
 		state: typeof data.state === "string" ? data.state : "open",
 		createdAt: typeof data.created_at === "string" ? data.created_at : null,
 		closedAt: typeof data.closed_at === "string" ? data.closed_at : null,
-		labels: Array.isArray(data.labels)
-			? (data.labels as Array<Record<string, unknown>>).map((l) => String(l.name ?? "")).filter(Boolean)
-			: [],
+		labels: Array.isArray(data.labels) ? data.labels.map((l) => (isRecord(l) ? String(l.name ?? "") : "")).filter(Boolean) : [],
 		comments
 	};
 }
@@ -1600,7 +1607,8 @@ async function npmProvenanceOf(
 		const file = Array.isArray(res.data) ? undefined : res.data.type === "file" ? res.data : undefined;
 		const raw = file?.content;
 		if (typeof raw !== "string") return { provenance: false, packages: [] };
-		manifest = JSON.parse(Buffer.from(raw, "base64").toString("utf8")) as { name?: unknown; workspaces?: unknown };
+		const parsedManifest: unknown = JSON.parse(Buffer.from(raw, "base64").toString("utf8"));
+		manifest = isRecord(parsedManifest) ? parsedManifest : {};
 	} catch (err) {
 		if (errStatus(err) === 404) return { provenance: false, packages: [] }; // no package.json: nothing to ack
 		throw err;
@@ -1616,9 +1624,11 @@ async function npmProvenanceOf(
 	if (packumentRes.status === 404) return { provenance: false, packages: [] }; // never published: nothing to ack
 	if (!packumentRes.ok)
 		throw new Error(`the npm registry returned ${packumentRes.status} for ${manifest.name} — the provenance gate cannot read it`);
-	const packument = (await packumentRes.json()) as { versions?: Record<string, { dist?: { attestations?: { provenance?: unknown } } }> };
-	const versions = packument.versions ?? {};
-	const provenance = Object.values(versions).some((v) => v?.dist?.attestations?.provenance != null);
+	const parsedPackument: unknown = await packumentRes.json();
+	const versions = isRecord(parsedPackument) && isRecord(parsedPackument.versions) ? parsedPackument.versions : {};
+	const provenance = Object.values(versions).some(
+		(v) => isRecord(v) && isRecord(v.dist) && isRecord(v.dist.attestations) && v.dist.attestations.provenance != null
+	);
 	// Workspace members are taken as declared: only the root package is checked.
 	return { provenance, packages: provenance ? [manifest.name] : [] };
 }

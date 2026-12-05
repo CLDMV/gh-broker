@@ -63,8 +63,8 @@ const PAGES = 10;
  * in `environments`); the checked narrowing (typeof) sits right here, in one place. */
 function destructItems(data: unknown): unknown[] {
 	if (Array.isArray(data)) return data;
-	if (typeof data !== "object" || data === null) return [];
-	const record = data as Record<string, unknown>; // the checked narrowing (typeof above)
+	const record = recordOf(data);
+	if (!record) return []; // the checked narrowing (a non-object reads as empty)
 	const wrapped = record.environments;
 	return Array.isArray(wrapped) ? wrapped : [];
 }
@@ -102,10 +102,7 @@ async function countAll<R extends keyof Endpoints>(
 const graphql = (octokit: Octokit, query: string, variables: Record<string, unknown>): Promise<Record<string, unknown> | undefined> =>
 	gql(octokit, query, variables).then((envelope) => (envelope?.errors === undefined ? envelope?.data : undefined));
 
-const totalCount = (node: unknown): number | null => {
-	if (typeof node !== "object" || node === null) return null;
-	return count(gqlOptional(node as Record<string, unknown>, "totalCount"));
-};
+const totalCount = (node: unknown): number | null => count(gqlOptional(recordOf(node), "totalCount"));
 
 /**
  * Read the destruction set for `owner/repo`. `repoId` selects the org secrets whose
@@ -228,7 +225,7 @@ export async function readDestructionSet(
 	if (graph) {
 		// The document's repository node: checked (a non-object is a mistyped read).
 		const repositoryRaw = gqlOptional(graph, "repository");
-		const repository = typeof repositoryRaw === "object" && repositoryRaw !== null ? (repositoryRaw as Record<string, unknown>) : undefined;
+		const repository = recordOf(repositoryRaw);
 		if (repository) {
 			set.pullRequests = totalCount(gqlOptional(repository, "pullRequests"));
 			set.discussions = totalCount(gqlOptional(repository, "discussions"));

@@ -54,6 +54,15 @@ export function num(value: unknown): number | undefined {
 	return typeof value === "number" ? value : undefined;
 }
 
+/**
+ * A typed object's own keys (round-2 review item 1): Object.keys returns string[] and
+ * TypeScript cannot prove the keys are `keyof T` even though they are — the ONE cast
+ * this review's gate names, hoisted here so it exists exactly once with its reason.
+ */
+export function keysOf<T extends object>(value: T): Array<keyof T> {
+	return Object.keys(value) as Array<keyof T>;
+}
+
 /** An fs error's errno code, when the error carries one (NodeJS.ErrnoException). */
 export function errnoCode(err: unknown): string | undefined {
 	if (!isRecord(err) || typeof err.code !== "string") return undefined;
