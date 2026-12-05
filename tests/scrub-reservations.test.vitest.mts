@@ -317,6 +317,7 @@ describe("the share calculator", () => {
 				}
 			}
 		});
+		(h.github.identity as ReturnType<typeof vi.fn>).mockResolvedValue({ id: 13, fullName: "example-org/other2" });
 		await expect(h.call(h.reserveArgs({ repo: "other2" }), h.caller)).rejects.toThrow(/cannot give this session its 2\/h floor/);
 		// The abort closes the chain's open sessions: the share frees.
 		await h.store.run(() => {

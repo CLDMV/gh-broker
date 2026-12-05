@@ -1,3 +1,33 @@
+describe("the abort transfer back", () => {
+	it("resolves the destination's node id from the NAME the caller resolved, then transfers", async () => {
+		// The destination name is the live repo at the chain's name, its id compared by the
+		// service; the seam resolves the node id from that name and the mutation names it.
+		const ok = octokit({
+			"POST /graphql": (params: Record<string, unknown>) => {
+				const query = String(params.query ?? "");
+				if (query.includes("transferIssue")) return { data: { transferIssue: { issue: { number: 9 } } } };
+				return { data: { repository: { id: "R_kgDOOld" } } }; // the destination's node id
+			}
+		});
+		const gh = scrubGithub(() => ok, "example-org/holding");
+		const out = await gh.transferNode("I_kwDOIssue", "example-org/repo"); // the caller-resolved destination name
+		expect(out).toEqual({ number: 9, fullName: "example-org/repo" });
+		const [, mutation] = ok.request.mock.calls.find(([, p]) => String((p as Record<string, unknown>).query).includes("transferIssue"))!;
+		expect((mutation as Record<string, unknown>).variables).toEqual({ issueId: "I_kwDOIssue", repositoryId: "R_kgDOOld" });
+		// The node id was resolved from the destination's name, never from holding.
+		expect(ok.request).toHaveBeenCalledWith(
+			"POST /graphql",
+			expect.objectContaining({ variables: { owner: "example-org", repo: "repo" } })
+		);
+	});
+
+	it("a destination name that is not an owner/repo shape is a hard error, with no GraphQL call", async () => {
+		const ok = octokit({ "POST /graphql": { data: {} } });
+		const gh = scrubGithub(() => ok, "example-org/holding");
+		await expect(gh.transferNode("I_kwDOIssue", "not-a-repo")).rejects.toThrow(/not an owner\/repo name/);
+		expect(ok.request).not.toHaveBeenCalled();
+	});
+});
 /**
  *
  *	@Project: @cldmv/gh-broker
@@ -173,37 +203,6 @@ describe("the daemon implementation bounds its reads", () => {
 		const unbounded = scrubGithub(fake, "example-org/holding");
 		await unbounded.identity("example-org/holding");
 		expect((capture.at(-1) as { request?: { signal?: unknown } }).request?.signal).toBeUndefined();
-	});
-});
-
-describe("the abort transfer back", () => {
-	it("resolves the destination by the OLD REPO's id and asserts the node id before transferring", async () => {
-		// GET /repositories/{id} answers GitHub's real shape (id, node_id, full_name, ...).
-		const ok = octokit({
-			"GET /repositories/{repo_id}": { id: 11, node_id: "R_kgDOOld", full_name: "example-org/repo", owner: { login: "example-org" } },
-			"POST /graphql": (params: Record<string, unknown>) => {
-				const query = String(params.query ?? "");
-				if (query.includes("transferIssue")) return { data: { transferIssue: { issue: { number: 9 } } } };
-				return { data: { repository: { id: "R_kgDOOld" } } }; // the destination's node id
-			}
-		});
-		const gh = scrubGithub(() => ok, "example-org/holding");
-		const out = await gh.transferNode("I_kwDOIssue", 11); // the chain's OLD REPO's id
-		expect(out).toEqual({ number: 9, fullName: "example-org/repo" });
-		const [, mutation] = ok.request.mock.calls.find(([, p]) => String((p as Record<string, unknown>).query).includes("transferIssue"))!;
-		expect((mutation as Record<string, unknown>).variables).toEqual({ issueId: "I_kwDOIssue", repositoryId: "R_kgDOOld" });
-		// The node id was resolved from the id-resolved name, never from holding.
-		expect(ok.request).toHaveBeenCalledWith(
-			"POST /graphql",
-			expect.objectContaining({ variables: { owner: "example-org", repo: "repo" } })
-		);
-	});
-
-	it("a gone old id throws 404 (refundable) — a squatter at the old name is never consulted", async () => {
-		const ok = octokit({ "GET /repositories/{repo_id}": Object.assign(new Error("Not Found"), { status: 404 }) });
-		const gh = scrubGithub(() => ok, "example-org/holding");
-		await expect(gh.transferNode("I_kwDOIssue", 11)).rejects.toMatchObject({ status: 404 });
-		expect(ok.request).toHaveBeenCalledTimes(1); // no GraphQL call at all
 	});
 });
 

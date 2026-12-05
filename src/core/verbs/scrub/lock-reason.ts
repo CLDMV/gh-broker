@@ -21,6 +21,8 @@ export const LOCK_REASONS = ["off-topic", "too heated", "resolved", "spam"] as c
 
 export type LockReason = (typeof LOCK_REASONS)[number];
 
+const LOCK_REASON_SET: ReadonlySet<string> = new Set(LOCK_REASONS);
+
 export function isLockReason(v: unknown): v is LockReason {
-	return typeof v === "string" && (LOCK_REASONS as readonly string[]).includes(v);
+	return typeof v === "string" && LOCK_REASON_SET.has(v);
 }

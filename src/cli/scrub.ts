@@ -393,9 +393,15 @@ export async function waive(rest: string[], config: ConfigLayer, d: ScrubDeps): 
 				tokenHash: scrub2.tokenHash,
 				...(scrub2.holdingLock?.user !== undefined ? { user: scrub2.holdingLock.user } : {}),
 				...(scrub2.holdingLock ? { acquiredAt: scrub2.holdingLock.acquiredAt } : {}),
-				chains: scrub2.chains.map((c) => ({ repo: c.oldName, phase: c.phase }))
+				chains: scrub2.chains.map((c) => ({ repo: c.oldName, phase: c.phase, id: c.oldId }))
 			};
 			const ours = marker && marker.content.tokenHash === scrub2.tokenHash ? marker : undefined;
+			if (marker && !ours) {
+				// Another scrub's marker: the store is authoritative, and root's lock-clear owns
+				// that marker — root's waive leaves it alone.
+				d.log("the SCRUB-LOCK.json marker belongs to another scrub — left alone");
+				break;
+			}
 			const content = ours ? mergeMarkerContent(ours.content, fresh) : fresh;
 			try {
 				await d.holdingMarkerWrite(content, ours?.sha);

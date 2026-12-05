@@ -386,7 +386,9 @@ describe("issue_rebuild", () => {
 			scrubFixture([
 				chainFixture({
 					movedOut: { "node-1": { originalNumber: 1, resolution: "in-holding" } },
-					create: { attempted: iso(T0), confirmed: null, attempts: [{ at: iso(T0), nonce: createNonce }] }
+					// The create is PROVEN (its own nonce stays recorded as history); the walk
+					// marker is keyed by the chain's own nonce, not by any attempt's.
+					create: { attempted: iso(T0), confirmed: iso(T0), attempts: [{ at: iso(T0), nonce: createNonce }] }
 				})
 			])
 		);
@@ -939,8 +941,8 @@ describe("a foreign halt and the accepted shift", () => {
 		expect(chain.nextNumber).toBe(2); // past the foreign issue
 		expect(chain.offset).toBe(1);
 		// The walk now compares original + offset: #1 lands on #2, and the walk completes.
-		(h.github.transferNode as ReturnType<typeof vi.fn>).mockImplementation(async (nodeId: string, to: number) => {
-			expect(to).toBe(42);
+		(h.github.transferNode as ReturnType<typeof vi.fn>).mockImplementation(async (nodeId: string, to: string) => {
+			expect(to).toBe("example-org/repo"); // the live repo at the chain's name
 			return { number: nodeId === "node-1" ? 2 : 3, fullName: "example-org/repo" };
 		});
 		await h.call(actionArgs({ action: "issue_transfer_back", originalNumber: 1 })); // 1 + offset 1 = 2: lands 2
@@ -1312,8 +1314,8 @@ describe("the walked transition", () => {
 			])
 		);
 		const landings: Record<string, number> = { "node-2": 2, "node-3": 3 };
-		(h.github.transferNode as ReturnType<typeof vi.fn>).mockImplementation(async (nodeId: string, to: number) => {
-			expect(to).toBe(42);
+		(h.github.transferNode as ReturnType<typeof vi.fn>).mockImplementation(async (nodeId: string, to: string) => {
+			expect(to).toBe("example-org/repo"); // the live repo at the chain's name
 			return { number: landings[nodeId]!, fullName: "example-org/repo" };
 		});
 		// #1 was a PR: a placeholder holds its number, and the walk moves past it.
