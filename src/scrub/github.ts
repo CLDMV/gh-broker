@@ -42,6 +42,7 @@ import { readSnapshot, type SnapshotRead } from "../core/verbs/scrub/snapshot.ts
 import { holdingIssueCount, readHoldingMarker, writeHoldingMarker, type HoldingMarker } from "../core/verbs/scrub/holding-lock.ts";
 import { maxIssueNumber } from "../core/verbs/scrub/max-number.ts";
 import type { DestructionSet } from "./types.ts";
+import { errMessage, errStatus } from "./narrow.ts";
 
 /**
  * The error a GraphQL helper throws when the mutation/query has no usable data: the parsed
@@ -474,7 +475,7 @@ export function scrubGithub(octokit: () => Octokit, holdingRepo: string, opts: {
 			})
 				.then((res) => res.data.enabled === true)
 				.catch((err) => {
-					if ((err as { status?: number }).status === 404) return false;
+					if (errStatus(err) === 404) return false;
 					throw err;
 				});
 			// Vulnerability alerts answer 204 (enabled) / 404 (disabled).
@@ -485,7 +486,7 @@ export function scrubGithub(octokit: () => Octokit, holdingRepo: string, opts: {
 			})
 				.then(() => true)
 				.catch((err) => {
-					if ((err as { status?: number }).status === 404) return false;
+					if (errStatus(err) === 404) return false;
 					throw err;
 				});
 			return Promise.all([securityFixes, alerts]).then(([securityUpdates, on]) => ({ securityUpdates, alerts: on }));
@@ -500,7 +501,7 @@ export function scrubGithub(octokit: () => Octokit, holdingRepo: string, opts: {
 			})
 				.then((res) => res.data.enabled === true)
 				.catch((err) => {
-					const status = (err as { status?: number }).status;
+					const status = errStatus(err);
 					if (status === 403 || status === 404) return null; // unverifiable: the adoption refuses
 					throw err;
 				});
@@ -581,7 +582,7 @@ export function scrubGithub(octokit: () => Octokit, holdingRepo: string, opts: {
 					await req(octokit(), "GET /repos/{owner}/{repo}/git/ref/{ref}", { owner, repo, ref, ...withSignal(signal()) });
 					return false; // the branch or tag exists: the token is not a sha
 				} catch (err) {
-					if ((err as { status?: number }).status === 404) return true;
+					if (errStatus(err) === 404) return true;
 					throw err;
 				}
 			};
@@ -593,7 +594,7 @@ export function scrubGithub(octokit: () => Octokit, holdingRepo: string, opts: {
 					return refMissing(`heads/${token}`).then((noBranch) => (noBranch ? refMissing(`tags/${token}`) : false));
 				})
 				.catch((err) => {
-					const status = (err as { status?: number }).status;
+					const status = errStatus(err);
 					if (status === 404 || status === 422) return false; // no such commit, or not a sha
 					throw err;
 				});
@@ -1062,7 +1063,7 @@ export function scrubGithub(octokit: () => Octokit, holdingRepo: string, opts: {
 			return req(octokit(), "GET /repos/{owner}/{repo}/branches/{branch}/protection", { owner, repo, branch, ...withSignal(signal()) })
 				.then((res) => res.data)
 				.catch((err) => {
-					const status = (err as { status?: number }).status;
+					const status = errStatus(err);
 					if (status === 404) return null; // unprotected
 					if (status === 403) return "unknown"; // the token cannot see it: NOT the same as unprotected
 					throw err;
@@ -1209,7 +1210,7 @@ async function repoIdentityById(
 		if (typeof res.data.id !== "number" || typeof res.data.full_name !== "string") return undefined;
 		return { id: res.data.id, fullName: res.data.full_name };
 	} catch (err) {
-		if ((err as { status?: number }).status === 404) return undefined;
+		if (errStatus(err) === 404) return undefined;
 		throw err;
 	}
 }
@@ -1236,11 +1237,11 @@ async function issueNodeByIdOf(
 	// masquerade as gone: the callers treat gone as "the earlier write landed".
 	const nodeErrors = envelope?.errors;
 	if (nodeErrors !== undefined) {
-		const notFound = nodeErrors.some((e) => (e as { type?: unknown }).type === "NOT_FOUND");
+		const notFound = nodeErrors.some((e) => e.type === "NOT_FOUND");
 		if (!notFound)
 			throw Object.assign(
 				new Error(
-					`the node read gave an unsettled outcome (outcome unknown: ${nodeErrors.map((e) => String((e as { message?: unknown }).message ?? (e as { type?: unknown }).type)).join("; ")})`
+					`the node read gave an unsettled outcome (outcome unknown: ${nodeErrors.map((e) => String(e.message ?? e.type)).join("; ")})`
 				),
 				{
 					outcomeUnknown: true
@@ -1264,12 +1265,9 @@ async function issueNodeByIdOf(
 		};
 	} catch (err) {
 		if (err instanceof GraphqlReadError)
-			throw Object.assign(
-				new Error(`the node read gave a shape this broker does not recognise (outcome unknown: ${(err as Error).message})`),
-				{
-					outcomeUnknown: true
-				}
-			);
+			throw Object.assign(new Error(`the node read gave a shape this broker does not recognise (outcome unknown: ${errMessage(err)})`), {
+				outcomeUnknown: true
+			});
 		throw err;
 	}
 }
@@ -1400,7 +1398,7 @@ async function issueAtOf(
 			createdAt: typeof res.data.created_at === "string" ? res.data.created_at : ""
 		};
 	} catch (err) {
-		const status = (err as { status?: number }).status;
+		const status = errStatus(err);
 		if (status === 404) return undefined; // the number is free
 		if (status === 410) return { gone: true }; // a deleted issue still holds its number
 		throw err;
@@ -1532,7 +1530,7 @@ async function repoFactsOf(
 			hasDiscussions: typeof res.data.has_discussions === "boolean" ? res.data.has_discussions : null
 		};
 	} catch (err) {
-		if ((err as { status?: number }).status === 404) return undefined;
+		if (errStatus(err) === 404) return undefined;
 		throw err;
 	}
 }
@@ -1604,7 +1602,7 @@ async function npmProvenanceOf(
 		if (typeof raw !== "string") return { provenance: false, packages: [] };
 		manifest = JSON.parse(Buffer.from(raw, "base64").toString("utf8")) as { name?: unknown; workspaces?: unknown };
 	} catch (err) {
-		if ((err as { status?: number }).status === 404) return { provenance: false, packages: [] }; // no package.json: nothing to ack
+		if (errStatus(err) === 404) return { provenance: false, packages: [] }; // no package.json: nothing to ack
 		throw err;
 	}
 	if (typeof manifest.name !== "string" || !manifest.name) return { provenance: false, packages: [] };

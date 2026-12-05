@@ -370,7 +370,7 @@ export async function readSnapshot(
 							return Array.isArray(wrapped) ? wrapped : [];
 						}
 					)
-				).filter((r): r is { id: number } => typeof r === "object" && r !== null && typeof (r as { id?: unknown }).id === "number");
+				).filter((r): r is { id: number } => typeof r === "object" && r !== null && "id" in r && typeof r.id === "number");
 				if (repos.some((r) => r.id === repoId)) family.into.push(record.name);
 			}
 		}

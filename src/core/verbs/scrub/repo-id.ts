@@ -21,6 +21,7 @@
 
 import type { Octokit } from "@octokit/core";
 import { req, withSignal } from "./rest.ts";
+import { errStatus } from "../../../scrub/narrow.ts";
 
 /** Split "owner/name" (or return undefined when the shape is wrong). */
 export function splitFullName(fullName: string): { owner: string; repo: string } | undefined {
@@ -57,7 +58,7 @@ export async function repoIdentity(
 		if (typeof res.data.id !== "number") return undefined;
 		return { id: res.data.id, fullName: typeof res.data.full_name === "string" ? res.data.full_name : fullName };
 	} catch (err) {
-		if ((err as { status?: number }).status === 404) return undefined;
+		if (errStatus(err) === 404) return undefined;
 		throw err;
 	}
 }

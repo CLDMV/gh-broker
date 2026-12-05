@@ -23,6 +23,7 @@
 
 import type { Octokit } from "@octokit/core";
 import { req, withSignal } from "./rest.ts";
+import { errStatus } from "../../../scrub/narrow.ts";
 
 /** The marker file's path on the holding repo's default branch. */
 export const HOLDING_MARKER = "SCRUB-LOCK.json";
@@ -98,7 +99,7 @@ export async function readHoldingMarker(
 		if (!parsed || typeof parsed.scrubId !== "string" || !parsed.scrubId) return undefined;
 		return { sha: file.sha, content: parsed };
 	} catch (err) {
-		if ((err as { status?: number }).status === 404) return undefined;
+		if (errStatus(err) === 404) return undefined;
 		throw err;
 	}
 }
