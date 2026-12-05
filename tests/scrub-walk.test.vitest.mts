@@ -243,7 +243,7 @@ function harness(seedState: ScrubState | undefined = scrubFixture([chainFixture(
 const actionArgs = (over: Record<string, unknown> = {}): Record<string, unknown> => ({ scrubToken: "tok-1", ...over });
 
 /** Root's `resume <chain> --accept-shift` through the real store writer. */
-const resumeShift = (h: ReturnType<typeof harness>, chainName: string): void => {
+const resumeShift = async (h: ReturnType<typeof harness>, chainName: string): Promise<void> => {
 	const code = await scrubCommand("resume", [chainName, "--accept-shift"], { otp: { statePath: join(h.dir, "otp.json") } } as never, {
 		log: () => {},
 		error: (line: string) => {
@@ -913,7 +913,7 @@ describe("halt and resume", () => {
 			createdAt: iso(T0 - 500_000)
 		});
 		await expect(h.call(actionArgs({ action: "issue_transfer_back", originalNumber: 1 }))).rejects.toThrow(/not ours/);
-		resumeShift(h, "example-org/repo");
+		await resumeShift(h, "example-org/repo");
 		let chain = h.readState().scrubs!["scrub-1"]!.chains[0]!;
 		expect(chain.offset).toBe(1);
 		// Second halt: a foreign issue at #2 (nextNumber 2 after the first resume).
@@ -926,7 +926,7 @@ describe("halt and resume", () => {
 			createdAt: iso(T0 - 500_000)
 		});
 		await expect(h.call(actionArgs({ action: "issue_transfer_back", originalNumber: 1 }))).rejects.toThrow(/not ours/);
-		resumeShift(h, "example-org/repo");
+		await resumeShift(h, "example-org/repo");
 		chain = h.readState().scrubs!["scrub-1"]!.chains[0]!;
 		expect(chain.offset).toBe(2); // accumulated, not reset to 1
 		expect(chain.nextNumber).toBe(3);
@@ -945,7 +945,7 @@ describe("halt and resume", () => {
 		(h.github.createIssue as ReturnType<typeof vi.fn>).mockResolvedValue({ nodeId: "ph-1", number: 2 });
 		await expect(h.call(actionArgs({ action: "placeholder_create" }))).rejects.toThrow(/landed on #2, not the expected #1/);
 		expect(h.readState().scrubs!["scrub-1"]!.chains[0]!.halt).toMatchObject({ kind: "shift", intent: "placeholder" });
-		resumeShift(h, "example-org/repo");
+		await resumeShift(h, "example-org/repo");
 		const chain = h.readState().scrubs!["scrub-1"]!.chains[0]!;
 		expect(chain.placeholders).toEqual(["ph-1"]); // recorded as a placeholder
 		expect(Object.values(chain.movedOut).some((m) => m.resolution === "in-holding" && m.originalNumber === 1)).toBe(false);
@@ -1473,7 +1473,7 @@ describe("the walk's claims and recovery", () => {
 			}
 		});
 		const h = harness(scrubFixture([finished, live]));
-		resumeShift(h, "example-org/repo"); // no "not halted" error: the live chain was found, not the finished one
+		await resumeShift(h, "example-org/repo"); // no "not halted" error: the live chain was found, not the finished one
 		const chains = h.readState().scrubs!["scrub-1"]!.chains;
 		expect(chains[0]!.phase).toBe("finished"); // the finished chain was left alone
 		expect(chains[1]!.halt).toBeNull(); // the live chain's halt was cleared by the resume
@@ -1486,7 +1486,7 @@ describe("the walk's claims and recovery", () => {
 		);
 		let failed = "";
 		try {
-			resumeShift(h2, "example-org/repo");
+			await resumeShift(h2, "example-org/repo");
 		} catch (err) {
 			failed = (err as Error).message;
 		}
