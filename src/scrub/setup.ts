@@ -135,7 +135,13 @@ export function createScrub(
 	config: Config,
 	secrets: SecretStore,
 	resolveId: RepoIdResolver,
-	deps: { gate?: ScrubServiceOptions["gate"]; github?: ScrubGithub; resolveLogin?: RepoLoginResolver } = {}
+	deps: {
+		gate?: ScrubServiceOptions["gate"];
+		github?: ScrubGithub;
+		resolveLogin?: RepoLoginResolver;
+		/** The GitHub calls' timeout (design #291 §4, PC): the create attempt's window bound. */
+		timeoutMs?: number;
+	} = {}
 ): ScrubWiring {
 	const idle = { service: undefined, problem: () => undefined, listingProblem: () => undefined, settleIds: async () => {} };
 	const cheap = cheapScrubProblem(config, secrets);
@@ -159,7 +165,8 @@ export function createScrub(
 			github: deps.github,
 			limits: scrubLimits(config.scrub),
 			holdingRepo: config.scrub.holdingRepo,
-			dispatch: config.scrub.dispatch
+			dispatch: config.scrub.dispatch,
+			createTimeoutMs: deps.timeoutMs
 		}
 	);
 	return {
