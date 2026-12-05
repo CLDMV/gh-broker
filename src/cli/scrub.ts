@@ -351,13 +351,29 @@ export async function waive(rest: string[], config: ConfigLayer, d: ScrubDeps): 
 		// The walked→restored transition updates the SCRUB-LOCK.json marker (design #291
 		// §4a): the marker's own phase entry moves with the store's, so a fresh scrub's
 		// acquire (which trusts the marker) never sees a walked phase for a restored chain.
+		// The write happens at the phase change whatever the read found — a marker that is
+		// absent (a hand delete after a failed write) is recreated — but another scrub's
+		// marker is never replaced: the store is authoritative, and root's lock-clear owns
+		// that marker.
 		const marker = await d.holdingMarkerRead();
-		if (marker && marker.content.tokenHash === scrub.tokenHash) {
-			const content: HoldingMarker = { ...marker.content, chains: scrub.chains.map((c) => ({ repo: c.oldName, phase: c.phase })) };
-			await d.holdingMarkerWrite(content, marker.sha);
-			d.log(`the SCRUB-LOCK.json marker's phase entry for ${chain.oldName} is now ${phase}`);
+		if (marker && marker.content.tokenHash !== scrub.tokenHash) {
+			d.log("the SCRUB-LOCK.json marker is not this scrub's — the store is authoritative, nothing to update");
 		} else {
-			d.log("the SCRUB-LOCK.json marker is absent or not this scrub's — the store is authoritative, nothing to update");
+			const ours = marker ?? undefined;
+			const content: HoldingMarker = {
+				scrubId: scrub.scrubId,
+				tokenHash: scrub.tokenHash,
+				...(ours?.content.user !== undefined ? { user: ours.content.user } : {}),
+				...(ours?.content.acquiredAt !== undefined ? { acquiredAt: ours.content.acquiredAt } : {}),
+				// The UPDATED chains: the entry carries the phase the store just moved to.
+				chains: chains.map((c) => ({ repo: c.oldName, phase: c.phase }))
+			};
+			await d.holdingMarkerWrite(content, ours?.sha);
+			d.log(
+				ours
+					? `the SCRUB-LOCK.json marker's phase entry for ${chain.oldName} is now ${phase}`
+					: `the SCRUB-LOCK.json marker was absent — recreated with ${chain.oldName} at ${phase}`
+			);
 		}
 	}
 	// The audit row rides the same journal sink as the daemon's audit log.
