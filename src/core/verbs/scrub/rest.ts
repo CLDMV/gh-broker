@@ -103,18 +103,29 @@ export function req<R extends keyof Endpoints>(
  * mistyped — the read fails CLOSED (the review's round-4 A2), never silently partial. */
 export class GraphqlReadError extends Error {}
 
+/** An unknown error value's HTTP status, when it carries one (Octokit's RequestError).
+ * The core verbs cannot import outside src/core (the boundary test), so the seam's
+ * shared narrowings live beside the bridge. */
+export function errStatus(err: unknown): number | undefined {
+	if (!isRecord(err) || typeof err.status !== "number") return undefined;
+	return err.status;
+}
+
 /** Checked reads over GraphQL data: every accessor validates at runtime and THROWS on a
  * missing or mistyped field. The single checked narrowing (typeof object → a string-key
  * map) sits right after its own check, in gqlObject — nothing else casts. */
+export function isRecord(value: unknown): value is Record<string, unknown> {
+	return typeof value === "object" && value !== null;
+}
+
 export function gqlObject(value: unknown, what: string): Record<string, unknown> {
-	if (typeof value !== "object" || value === null) throw new GraphqlReadError(`the GraphQL read's ${what} is missing or mistyped`);
-	return value as Record<string, unknown>;
+	if (!isRecord(value)) throw new GraphqlReadError(`the GraphQL read's ${what} is missing or mistyped`);
+	return value;
 }
 
 /** The checked record narrowing for values read out of a response (typeof-guarded): a
  * mistyped value reads as undefined, never as a wrong-typed object. */
-export const recordOf = (v: unknown): Record<string, unknown> | undefined =>
-	typeof v === "object" && v !== null ? (v as Record<string, unknown>) : undefined;
+export const recordOf = (v: unknown): Record<string, unknown> | undefined => (isRecord(v) ? v : undefined);
 
 /** The checked list narrowing: only the object items survive. */
 export const recordsOf = (v: unknown): Array<Record<string, unknown>> =>

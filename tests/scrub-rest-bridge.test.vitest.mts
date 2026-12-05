@@ -58,28 +58,56 @@ describe("the typed REST bridge is binding", () => {
 		const LITERAL_SITES: Array<{ file: string; line: number; reason: string }> = [
 			{
 				file: "src/scrub/github.ts",
-				line: 447,
+				line: 451,
 				reason: "the holding milestone's state comes from the archive, whose parse guard accepts only open/closed"
 			},
 			{
 				file: "src/scrub/github.ts",
-				line: 681,
+				line: 685,
 				reason: "the lock reason is one of GitHub's own documented values (the snapshot read it from the issue object)"
 			},
 			{
 				file: "src/scrub/github.ts",
-				line: 758,
+				line: 762,
 				reason: "the repo milestone's state comes from the archive, whose parse guard accepts only open/closed"
 			},
 			{
 				file: "src/scrub/service.ts",
-				line: 4235,
-				reason: "the grant family's kind is a literal of the restore's own families table, narrowed to the seam's union"
+				line: 5957,
+				reason: "the archive state passed the open/closed guard on the line above"
 			},
 			{
-				file: "src/scrub/service.ts",
-				line: 5865,
-				reason: "the archive state passed the open/closed guard on the line above"
+				file: "src/scrub/narrow.ts",
+				line: 63,
+				reason:
+					"keysOf: Object.keys returns string[] and TypeScript cannot prove the keys are keyof T even though they are - the one Object.keys claim, hoisted here with its reason"
+			},
+			{
+				file: "src/core/verbs/scrub/rest.ts",
+				line: 95,
+				reason:
+					"the typed bridge: octokit.request's overload map cannot express the generic (route, params) => response shape this wrapper gives the seams"
+			},
+			{
+				file: "src/core/verbs/scrub/rest.ts",
+				line: 193,
+				reason:
+					"the typed bridge's collectList: TypeScript cannot prove a spread of the generic Endpoints[R] parameters still satisfies that same generic type"
+			},
+			{
+				file: "src/core/verbs/scrub/rest.ts",
+				line: 196,
+				reason: "the typed bridge's collectList: the route's data is the item array by the bridge's own list-route contract"
+			},
+			{
+				file: "src/core/verbs/scrub/snapshot.ts",
+				line: 73,
+				reason: "the same generic spread as collectList (the snapshot's collect)"
+			},
+			{
+				file: "src/core/verbs/scrub/destruction.ts",
+				line: 81,
+				reason: "the same generic spread as collectList (the destruction walk's collect)"
 			}
 		];
 		const seamFiles = walk(SEAM_DIRS[0]).concat(walk(SEAM_DIRS[1]));
@@ -112,8 +140,7 @@ describe("the typed REST bridge is binding", () => {
 		for (const site of LITERAL_SITES) {
 			const file = join(process.cwd(), site.file);
 			const line = readFileSync(file, "utf8").split("\n")[site.line - 1] ?? "";
-			if (!/\bas\s+"/.test(line))
-				violations.push(`${site.file}:${site.line}: the named literal cast is gone — prune the site from the gate`);
+			if (!/\bas\b/.test(line)) violations.push(`${site.file}:${site.line}: the named cast is gone — prune the site from the gate`);
 		}
 		expect(violations).toEqual([]);
 	});

@@ -21,12 +21,14 @@
 
 import type { Octokit } from "@octokit/core";
 import { req, withSignal } from "./rest.ts";
-import { errStatus } from "../../../scrub/narrow.ts";
+import { errStatus } from "./rest.ts";
 
 /** Split "owner/name" (or return undefined when the shape is wrong). */
 export function splitFullName(fullName: string): { owner: string; repo: string } | undefined {
 	const m = /^([^/\s]+)\/([^/\s]+)$/.exec(fullName.trim());
-	return m ? { owner: m[1]!, repo: m[2]! } : undefined;
+	const owner = m?.[1];
+	const repo = m?.[2];
+	return owner && repo ? { owner, repo } : undefined;
 }
 
 /** One repo's identity as GitHub reports it: the numeric id and the canonical full_name. */

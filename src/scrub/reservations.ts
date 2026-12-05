@@ -25,6 +25,7 @@ import { createHash } from "node:crypto";
 import { STEP_SECONDS } from "@cldmv/lib-otp";
 import { SCRUB_DEFAULTS } from "../core/config.ts";
 import type { ChainRecord, DestructionSet, ScrubState, ScrubReservation, SessionRecord } from "./types.ts";
+import { keysOf } from "./narrow.ts";
 
 /** One step, in ms. */
 export const STEP_MS = STEP_SECONDS * 1000;
@@ -46,8 +47,10 @@ export interface ScrubLimits {
 export function scrubLimits(config?: Partial<Record<keyof ScrubLimits, unknown>>): ScrubLimits {
 	const out: ScrubLimits = { ...SCRUB_DEFAULTS };
 	if (config)
-		for (const key of Object.keys(SCRUB_DEFAULTS) as Array<keyof ScrubLimits>)
-			if (typeof config[key] === "number") out[key] = config[key] as ScrubLimits[keyof ScrubLimits];
+		for (const key of keysOf(SCRUB_DEFAULTS)) {
+			const value = config[key];
+			if (typeof value === "number") out[key] = value;
+		}
 	return out;
 }
 
@@ -202,7 +205,7 @@ export function destructionGrown(before: DestructionSet, after: DestructionSet):
 		} else if (b > a) return true;
 	}
 	for (const key of DESTRUCTION_FLAGS) if (!before[key] && after[key]) return true;
-	for (const key of Object.keys(before.secrets) as Array<keyof DestructionSet["secrets"]>) {
+	for (const key of keysOf(before.secrets)) {
 		const a = before.secrets[key];
 		const b = after.secrets[key];
 		if (a === null || b === null) {
@@ -239,7 +242,7 @@ export function destructionSummary(set: DestructionSet): string {
 		if (n === null) continue;
 		parts.push(`${n} ${label(key)}`);
 	}
-	for (const key of Object.keys(set.secrets) as Array<keyof DestructionSet["secrets"]>) {
+	for (const key of keysOf(set.secrets)) {
 		const n = set.secrets[key];
 		if (n === null) continue;
 		parts.push(`${n} ${label(`secrets.${key}`)}`);
@@ -247,8 +250,7 @@ export function destructionSummary(set: DestructionSet): string {
 	const flags = DESTRUCTION_FLAGS.map((key) => `${label(key)} ${set[key] ? "kept" : "none"}`).join(", ");
 	const unread: string[] = [];
 	for (const key of DESTRUCTION_COUNTS) if (set[key] === null) unread.push(label(key));
-	for (const key of Object.keys(set.secrets) as Array<keyof DestructionSet["secrets"]>)
-		if (set.secrets[key] === null) unread.push(label(`secrets.${key}`));
+	for (const key of keysOf(set.secrets)) if (set.secrets[key] === null) unread.push(label(`secrets.${key}`));
 	const read = parts.length > 0 ? parts.join(", ") : "nothing counted";
 	const marked = unread.length > 0 ? ` Not yet read: ${unread.join(", ")}.` : "";
 	return `Lost if the repo is deleted: ${read}; ${flags}.${marked}`;
