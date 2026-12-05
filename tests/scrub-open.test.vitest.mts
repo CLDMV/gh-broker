@@ -689,6 +689,18 @@ describe("the holding lock", () => {
 		expect(h.github.writeHoldingMarker).toHaveBeenCalledTimes(3);
 		expect(h.readState().scrubs!["scrub-1"]!.holdingLock).not.toBeNull();
 	});
+
+	it("a marker GET that fails at the phase change still writes the holder's user (round-3 item 7)", async () => {
+		const h = harness();
+		// The acquire's marker read answers, the phase change's fails: the merge cannot
+		// carry the user over, so it must come from the store's own holding lock.
+		(h.github.holdingMarker as ReturnType<typeof vi.fn>).mockResolvedValueOnce(undefined).mockRejectedValueOnce(new Error("502"));
+		const args = await h.reserveThenOpen();
+		await h.call(args, h.caller);
+		const calls = (h.github.writeHoldingMarker as ReturnType<typeof vi.fn>).mock.calls;
+		expect(calls).toHaveLength(2);
+		expect(calls[1]![0]).toMatchObject({ scrubId: "scrub-1", user: "repo" });
+	});
 });
 
 describe("continuations", () => {

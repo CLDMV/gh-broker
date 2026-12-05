@@ -229,6 +229,9 @@ export interface ChainRecord {
 export interface HoldingLock {
 	scrubId: string;
 	acquiredAt: string;
+	/** The holder's user (design #291 §4a): the marker's `user` survives a phase change
+	 * even when its merge cannot read the branch file — the store is the durable copy. */
+	user?: string;
 }
 
 /** One scrub: its token hash, the holding lock, its chains (design #291 §3a). */
@@ -689,6 +692,7 @@ function parseScrub(v: unknown): ScrubRecord | undefined {
 	let holdingLock: ScrubRecord["holdingLock"] = null;
 	if (v.holdingLock !== null) {
 		if (!isObject(v.holdingLock) || typeof v.holdingLock.scrubId !== "string" || !isIso(v.holdingLock.acquiredAt)) return undefined;
+		if (v.holdingLock.user !== undefined && typeof v.holdingLock.user !== "string") return undefined;
 		holdingLock = { scrubId: v.holdingLock.scrubId, acquiredAt: v.holdingLock.acquiredAt };
 	}
 	if (!Array.isArray(v.chains)) return undefined;
