@@ -718,6 +718,13 @@ export class ScrubService implements ScrubVerbs {
 							: `the unfinished chain at ${fullName} belongs to scrub ${found[0]?.scrubId}, not ${scrubId}`,
 						{ scrub: { action: "reserve", target: fullName } }
 					);
+				// One unfinished chain per repo (design §3, N10) makes this unreachable; a
+				// second one would make the continuation's target ambiguous — refuse, never
+				// pick silently.
+				if (mine.length > 1)
+					throw new ScrubRefusal(`${mine.length} unfinished chains of scrub ${scrubId} at ${fullName} — refusing fail closed`, {
+						scrub: { action: "reserve", target: fullName }
+					});
 				chain = mineEntry.chain;
 				if (chain.agent !== caller.user)
 					throw new ScrubRefusal(`the chain at ${fullName} belongs to agent ${chain.agent}, not ${caller.user}`, {
@@ -1474,6 +1481,10 @@ export class ScrubService implements ScrubVerbs {
 							? `no unfinished chain of scrub ${r2.scrubId} at ${fullName} — a continuation names an existing chain`
 							: `the unfinished chain at ${fullName} belongs to scrub ${found[0]?.scrubId}, not ${r2.scrubId}`
 					);
+				// One unfinished chain per repo (design §3, N10) makes this unreachable; a
+				// second one would make the continuation's target ambiguous — refuse, never
+				// pick silently.
+				if (mine.length > 1) refuseHere(`${mine.length} unfinished chains of scrub ${r2.scrubId} at ${fullName} — refusing fail closed`);
 				const foundChain = mineEntry.chain;
 				if (foundChain.agent !== caller.user) refuseHere(`the chain belongs to agent ${foundChain.agent}`);
 				// The uncertain create (attempted, its record never landed) is the one case
@@ -5642,8 +5653,9 @@ export class ScrubService implements ScrubVerbs {
 			throw new ScrubRefusal(`issue #${original}'s landed number is not recorded — the walk has not reached it`, { scrub: context });
 		await this.requireNewIdentity(scope, action, context);
 		// The reads run before the spend: a failure costs nothing. The dedup (design #291
-		// §4c) keys on the ORIGINAL comment's id, which the caller names and the marker
-		// carries — two same-text comments are two different originals, so both post.
+		// §4c) keys on the ORIGINAL comment's id, which the caller names and the marker's
+		// authenticator (HMAC-keyed by the chain's nonce, never carrying it) binds — two
+		// same-text comments are two different originals, so both post.
 		const comments = await this.readForOpen(
 			action,
 			context,
