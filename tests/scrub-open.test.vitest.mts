@@ -29,7 +29,7 @@ import { join } from "node:path";
 import { ScrubRefusal, ScrubService } from "../src/scrub/service.ts";
 import { OtpRefusal } from "../src/types.ts";
 import { ScrubStore, readScrubFile } from "../src/scrub/store.ts";
-import { hashToken } from "../src/scrub/reservations.ts";
+import { hashToken, liveShares } from "../src/scrub/reservations.ts";
 import { emptyScrubState, type ScrubState } from "../src/scrub/types.ts";
 import { writeScrubFile } from "../src/cli/scrub.ts";
 import type { ScrubGithub } from "../src/scrub/github.ts";
@@ -706,6 +706,24 @@ describe("continuations", () => {
 		expect(chain.phase).toBe("snapshotted"); // unchanged by the continuation
 		expect(h.github.writeHoldingMarker).toHaveBeenCalledTimes(2); // only the first open wrote it (acquire + the phase change)
 		expect(h.github.holdingIssues).toHaveBeenCalledTimes(1); // the continuation skips the holding reads
+	});
+
+	it("a continuation supersedes the chain's earlier live sessions (round-3 item 2)", async () => {
+		const h = harness();
+		const first = await h.reserveThenOpen();
+		await h.call(first, h.caller);
+		const before = h.readState().scrubs!["scrub-1"]!.chains[0]!.sessions;
+		expect(before[0]!.closedAt).toBeUndefined();
+		h.clock.t = T0 + 30_000 + 120_000 + 60_000; // past the first consume's cooldown
+		const args = await h.reserveThenOpen({ continuation: true });
+		await h.call(args, h.caller);
+		const sessions = h.readState().scrubs!["scrub-1"]!.chains[0]!.sessions;
+		expect(sessions).toHaveLength(2);
+		// The prior session is stamped superseded at the open: it stops being live, so the
+		// chain holds ONE share of the cap — the sum of the live sessions' shares never
+		// exceeds what the cap allows (the continuation inherited it at its reserve).
+		expect(sessions[0]!.closedAt).toEqual(expect.any(String));
+		expect(liveShares(h.readState(), h.clock.t)).toEqual([500]);
 	});
 
 	it("a continuation with no chain of its scrub is refused at reserve, and reserves nothing", async () => {
