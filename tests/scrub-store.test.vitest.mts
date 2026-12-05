@@ -538,6 +538,31 @@ describe("the chain parse", () => {
 		});
 	});
 
+	it("an issueState entry predating activeLockReason parses with the reason null (round-3 item 10)", () => {
+		const base = deepState();
+		const chain = base.scrubs["scrub-1"]!.chains[0]!;
+		const snapshot = chain.snapshot!;
+		const legacy = {
+			...snapshot,
+			issueState: { "4": { locked: true, pinned: false } } // no activeLockReason at all
+		};
+		const parsed = parseScrubState({
+			...base,
+			scrubs: { "scrub-1": { ...base.scrubs["scrub-1"]!, chains: [{ ...chain, snapshot: legacy }] } }
+		});
+		expect(parsed?.scrubs["scrub-1"]?.chains[0]?.snapshot?.issueState).toEqual({
+			"4": { locked: true, pinned: false, activeLockReason: null }
+		});
+		// A reason outside GitHub's own list rejects the file (round-3 item 5).
+		const foreign = {
+			...snapshot,
+			issueState: { "4": { locked: true, pinned: false, activeLockReason: "because" } }
+		};
+		expect(
+			parseScrubState({ ...base, scrubs: { "scrub-1": { ...base.scrubs["scrub-1"]!, chains: [{ ...chain, snapshot: foreign }] } } })
+		).toBeUndefined();
+	});
+
 	it("a reservation with a non-date createdAt or expiresAt is corrupt, not loadable (round-3 item 4)", () => {
 		const base = deepState();
 		const withReservation = (over: Record<string, unknown>): ScrubState => ({
