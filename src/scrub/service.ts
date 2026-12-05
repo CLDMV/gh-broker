@@ -3458,6 +3458,9 @@ export class ScrubService implements ScrubVerbs {
 			// between would make an identity match a silent no-op that still reports closed.
 			// Round-6 L1: if the matched session is already closed (or a continuation
 			// replaced it), nothing open was stamped — refuse instead of reporting closed.
+			// Round-6 L1 (reachable per round-8 M4's probe): if the matched session is
+			// already closed (or a continuation replaced it), nothing open was stamped —
+			// refuse instead of reporting closed.
 			const target = chain2.sessions.find((s) => s.openedAt === scope.session.openedAt);
 			if (!target || target.closedAt !== undefined)
 				throw new ScrubRefusal("the session was already closed or replaced while the close ran — nothing was closed", {
