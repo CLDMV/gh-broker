@@ -1256,6 +1256,8 @@ export class ScrubService implements ScrubVerbs {
 				await this.voidAndRefuse(r.id, `the repo could not be re-read at open (${errMessage(err)})`, context);
 			}
 		}
+		if (!identity && !openReservation.continuation)
+			return refuse(`the repo could not be re-read at open (${fullName}) — the code is not spent`);
 		const destruction: DestructionSet = identity
 			? await this.readForOpen(
 					r.id,
