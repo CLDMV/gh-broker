@@ -174,7 +174,6 @@ const scrubFixture = (chains: ChainRecord[]): ScrubState => ({
 function githubMock(over: Partial<ScrubGithub> = {}): ScrubGithub {
 	const base: ScrubGithub = {
 		identity: vi.fn(async () => ({ id: 42, fullName: "example-org/repo" })),
-		identityById: vi.fn(async () => undefined),
 		maxIssueNumber: vi.fn(async () => 7),
 		destructionSet: vi.fn(async () => ({}) as never),
 		readSnapshot: vi.fn(async () => snapshot()), // the live read, for the diff

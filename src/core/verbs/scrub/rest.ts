@@ -41,18 +41,6 @@ declare module "@octokit/types" {
 				headers: Record<string, unknown>;
 			};
 		};
-		// https://docs.github.com/en/rest/repos/repos#get-a-repository-by-id — the map
-		// carries only the by-name GET; the by-id one exists in the docs (its response is
-		// the same repository object).
-		"GET /repositories/{repo_id}": {
-			parameters: { repo_id: number };
-			response: {
-				data: { id: number; full_name: string; [key: string]: unknown };
-				status: number;
-				url: string;
-				headers: Record<string, unknown>;
-			};
-		};
 		// The GraphQL endpoint (its body is dynamic by nature — the queries are validated
 		// against GitHub's published schema by the gate test):
 		// https://docs.github.com/en/graphql/guides/forming-calls-with-graphql

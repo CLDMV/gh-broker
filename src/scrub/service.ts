@@ -873,11 +873,12 @@ export class ScrubService implements ScrubVerbs {
 				scrub: { action: "reserve", scrubId: scrub.scrubId, chain: chainByName.oldName, target: fullName }
 			});
 		if (chainByName && chainByName.delete.attempted !== null && chainByName.delete.confirmed === null) {
-			// The crash path (design #291 §5, N9): the OLD REPO is looked up BY ID
-			// (GET /repositories/{oldId}) — a squatter at the old name is not the chain's
-			// repo. A 404 confirms the delete; a 200 allows the one retry.
-			const stillThere = await github.identityById(chainByName.oldId);
-			if (!stillThere) {
+			// The crash path (design #291 §5, N9): the repo is looked up by the recorded
+			// NAME and the id compared — a squatter at the old name has a different id, and
+			// a rename follows the old name's redirect with the same id. Gone, either way,
+			// confirms the delete; still ours allows the one retry (round-3 item 4).
+			const stillThere = await github.identity(fullName);
+			if (!stillThere || stillThere.id !== chainByName.oldId) {
 				await this.store.run(() => {
 					const state = this.mustRead();
 					const scrub2 = state.scrubs[scrub.scrubId];
@@ -2696,12 +2697,13 @@ export class ScrubService implements ScrubVerbs {
 		this.refuseDeleteInFlight(pre.state, scope.chain, context);
 		let clearAttempted = false;
 		if (scope.chain.delete.attempted !== null) {
-			// The crash path: the delete was attempted but never confirmed. The OLD REPO is
-			// looked up BY ID (GET /repositories/{oldId}) — a squatter at the old name is
-			// not the chain's repo, and a rename follows the id. The repo still existing
-			// with zero issues puts the record back to moved-out.
-			const stillThere = await this.gh.identityById(scope.chain.oldId);
-			if (!stillThere)
+			// The crash path: the delete was attempted but never confirmed. The repo is
+			// looked up by the recorded name and the id compared — a squatter at the old
+			// name has a different id, and a rename follows the old name's redirect with
+			// the same id. The repo still existing with zero issues puts the record back to
+			// moved-out (round-3 item 4).
+			const stillThere = await this.gh.identity(scope.chain.oldName);
+			if (!stillThere || stillThere.id !== scope.chain.oldId)
 				throw new ScrubRefusal(
 					"the delete landed while its record was still attempted — repo_delete's crash recovery confirms it, then repo_create continues",
 					{ scrub: context }
@@ -2779,10 +2781,15 @@ export class ScrubService implements ScrubVerbs {
 		await this.pacer.acquire();
 		let returned: { number: number };
 		try {
-			// The destination is the chain's OLD repo, addressed by its ID: the seam resolves
-			// the id's current name and its node id, and refuses a gone id — the transfer can
-			// never land on a squatter at the old name.
-			returned = await this.gh.transferNode(transfer.nodeId, scope.chain.oldId);
+			// The destination is the live repo at the chain's recorded name, its id compared
+			// (a squatter at the name has a different id; a rename follows the redirect with
+			// the same id) — the transfer can never land on anything else (round-3 item 4).
+			const dest = await this.gh.identity(scope.chain.oldName);
+			if (!dest || dest.id !== scope.chain.oldId)
+				throw Object.assign(new Error(`the chain's old repo (id ${scope.chain.oldId}) is gone — the transfer back has nowhere to land`), {
+					status: 404
+				});
+			returned = await this.gh.transferNode(transfer.nodeId, dest.fullName);
 		} catch (err) {
 			if (this.isRefundable(err)) {
 				await this.refundBudget(scope.scrub.scrubId, scope.chain, scope.session, "abortTransfers");
@@ -2984,11 +2991,13 @@ export class ScrubService implements ScrubVerbs {
 		// The crash path: a delete recorded as attempted whose GET now 404s was confirmed by
 		// the crash; a 200 allows this retry (the checks above ran on the fresh reservation).
 		if (chain.delete.attempted !== null) {
-			// The crash check: the OLD REPO is looked up BY ID (GET /repositories/{oldId}) —
-			// a squatter at the old name is not the chain's repo. 404 means the delete
-			// landed (the recovery), a 200 means this is the one retry (design #291 §5).
-			const stillThere = await github.identityById(r.repoId);
-			if (!stillThere) {
+			// The crash check: the repo is looked up by the recorded name and the id
+			// compared — a squatter at the old name has a different id, and a rename
+			// follows the old name's redirect with the same id. Gone means the delete
+			// landed (the recovery); still ours means this is the one retry
+			// (design #291 §5, round-3 item 4).
+			const stillThere = await github.identity(fullName);
+			if (!stillThere || stillThere.id !== r.repoId) {
 				// 404: the delete landed — record confirmed (and the phase) without deleting again.
 				await this.store.run(() => {
 					const state = this.mustRead();
@@ -3084,10 +3093,10 @@ export class ScrubService implements ScrubVerbs {
 		const dest = await this.readForOpen(
 			r.id,
 			context,
-			() => github.identityById(r.repoId),
+			() => github.identity(fullName),
 			(err) => `the repo's current name could not be resolved (${err})`
 		);
-		if (!dest)
+		if (!dest || dest.id !== r.repoId)
 			return refuse(`the repo (id ${r.repoId}) is gone before the delete — the crash recovery confirms it; the next step is repo_create`);
 		try {
 			await github.repoDelete(dest.fullName);
@@ -3097,10 +3106,10 @@ export class ScrubService implements ScrubVerbs {
 			const gone = await this.readForOpen(
 				r.id,
 				context,
-				() => github.identityById(r.repoId),
+				() => github.identity(fullName),
 				(err) => `the delete's follow-up read failed (${err})`
 			);
-			if (!gone) {
+			if (!gone || gone.id !== r.repoId) {
 				// The repo with the old id is gone: the goal state is reached, the record
 				// confirms below.
 			} else {
@@ -5532,7 +5541,15 @@ export class ScrubService implements ScrubVerbs {
 		await this.pacer.acquire();
 		let landed: number;
 		try {
-			const transferred = await this.gh.transferNode(sourceNodeId, this.requireCreateDone(scope, context));
+			// The destination is the live repo at the chain's recorded name, its id compared
+			// against the proven new id (round-3 item 4).
+			const newId = this.requireCreateDone(scope, context);
+			const dest = await this.gh.identity(scope.chain.oldName);
+			if (!dest || dest.id !== newId)
+				throw Object.assign(new Error(`the recreated repo (id ${newId}) is gone — the transfer back has nowhere to land`), {
+					status: 404
+				});
+			const transferred = await this.gh.transferNode(sourceNodeId, dest.fullName);
 			landed = transferred.number;
 		} catch (err) {
 			if (this.isRefundable(err)) {

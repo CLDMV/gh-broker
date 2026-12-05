@@ -294,11 +294,11 @@ describe("the hand-added route extensions, checked against @octokit/openapi (rou
 		expect(specPaths["/repos/{owner}/{repo}/projects"]).toBeUndefined();
 	});
 
-	it("the by-id repository GET is absent from the spec; the declaration carries the docs link and the crash reads need it", () => {
-		// The spec only has the by-name GET /repos/{owner}/{repo}; the by-id read the crash
-		// recovery needs (design #291 §5, N9: is the repo the chain deleted gone?) has no
-		// spec'd route at all, so the seam's hand declaration stays — with its docs link —
-		// and this test pins the gap so it cannot drift silently.
+	it("the by-id repository GET is absent from the spec and dropped from the seam (round-3 item 4)", () => {
+		// The spec only has the by-name GET /repos/{owner}/{repo}; the by-id read is NOT in
+		// it, so the seam does not declare it and every crash read goes by the recorded
+		// NAME with the id compared (a rename follows the old name's redirect with the same
+		// id; a squatter at the name has a different one).
 		expect(specPaths["/repositories/{repo_id}"]).toBeUndefined();
 		expect(specPaths["/repos/{owner}/{repo}"]).toBeDefined();
 	});

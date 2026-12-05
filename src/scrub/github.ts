@@ -81,7 +81,6 @@ export interface ScrubGithub {
 	 * repository using the repository ID"), or undefined when there is no repo with that id
 	 * (404 — the id is gone, however the names have moved). The response's full_name is the
 	 * repo's CURRENT name, renames included. Throws on any other failure. */
-	identityById(id: number): Promise<RepoIdentity | undefined>;
 	/** The highest issue/PR number (0 when none). Throws on a failed request. */
 	maxIssueNumber(fullName: string): Promise<number>;
 	/** The destruction set (unread fields stay null). `repoId` selects the org secrets whose
@@ -118,7 +117,10 @@ export interface ScrubGithub {
 	 * that, and only then does the mutation run — the transfer can never land on a repo
 	 * other than the one the id names. The response carries the issue's number in the
 	 * destination and the destination's current full name. Throws on a failed request. */
-	transferNode(nodeId: string, oldRepoId: number): Promise<{ number: number; fullName: string }>;
+	/** The transfer back lands on the DESTINATION NAME the caller resolved (the live
+	 * repo at the chain's name, its id already compared): the destination's node id is
+	 * resolved from the name and the mutation names it. */
+	transferNode(nodeId: string, destFullName: string): Promise<{ number: number; fullName: string }>;
 	/** The holding issue a transfer-out left behind, found by the fallback search: the
 	 * issue on the holding repo whose timeline carries a TransferredEvent whose
 	 * `fromRepository.databaseId` is `repoId` (the docs' TransferredEvent names only the
@@ -427,7 +429,6 @@ export function scrubGithub(octokit: () => Octokit, holdingRepo: string, opts: {
 			const parsed = split(fullName);
 			return repoIdentity(octokit(), `${parsed.owner}/${parsed.repo}`, signal());
 		},
-		identityById: (id) => repoIdentityById(octokit(), id, signal()),
 		maxIssueNumber: (fullName) => {
 			const { owner, repo } = split(fullName);
 			return maxIssueNumber(octokit(), owner, repo, signal());
@@ -1213,24 +1214,17 @@ async function transferIssueOf(
 	return { nodeId, number };
 }
 
-/** The abort transfer back, addressed by the OLD REPO's id: GET /repositories/{id} (the
- * docs' "Get a repository using the repository ID") resolves the id's CURRENT name — a
- * rename follows it, a squatter at the old name does not exist here — the destination's
- * node id is resolved from that name, and the mutation names it. A gone id throws 404
- * (refundable). */
+/** The abort transfer back, addressed by the DESTINATION NAME the caller resolved (the
+ * live repo at the chain's name, its id compared by the service): the destination's
+ * node id is resolved from that name and the mutation names it. */
 async function transferNodeBack(
 	octokit: Octokit,
 	nodeId: string,
-	oldRepoId: number,
+	destFullName: string,
 	signal: { signal: AbortSignal } | undefined
 ): Promise<{ number: number; fullName: string }> {
-	const dest = await repoIdentityById(octokit, oldRepoId, signal);
-	if (!dest)
-		throw Object.assign(new Error(`the chain's old repo (id ${oldRepoId}) is gone — the transfer back has nowhere to land`), {
-			status: 404
-		});
-	const destParts = splitFullName(dest.fullName);
-	if (!destParts) throw new Error(`"${dest.fullName}" is not an owner/repo name`);
+	const destParts = splitFullName(destFullName);
+	if (!destParts) throw new Error(`"${destFullName}" is not an owner/repo name`);
 	const targetRepoNodeId = await repoNodeIdOf(octokit, destParts.owner, destParts.repo, signal);
 	const envelope = await gql(
 		octokit,
@@ -1244,26 +1238,11 @@ async function transferNodeBack(
 	const transfer = gqlObject(gqlOptional(envelope.data, "transferIssue"), "transferIssue");
 	const issue = gqlObject(gqlOptional(transfer, "issue"), "transferIssue.issue");
 	const number = gqlNumber(issue, "number", "transferIssue.issue");
-	return { number, fullName: dest.fullName };
+	return { number, fullName: destFullName };
 }
 
 /** GET a repo by its numeric id (GET /repositories/{id}), or undefined when there is none
  * (404). Any other failure propagates. */
-async function repoIdentityById(
-	octokit: Octokit,
-	id: number,
-	signal: { signal: AbortSignal } | undefined
-): Promise<RepoIdentity | undefined> {
-	try {
-		const res = await req(octokit, "GET /repositories/{repo_id}", { repo_id: id, ...withSignal(signal) });
-		if (typeof res.data.id !== "number" || typeof res.data.full_name !== "string") return undefined;
-		return { id: res.data.id, fullName: res.data.full_name };
-	} catch (err) {
-		if (errStatus(err) === 404) return undefined;
-		throw err;
-	}
-}
-
 /** Where an issue node lives now: node(id) resolved
  * (https://docs.github.com/en/graphql/reference/objects#node), with the issue's number
  * and its repository's numeric database id. GraphQL errors or no data return undefined
