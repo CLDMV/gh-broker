@@ -19,6 +19,8 @@
  * no non-null assertions anywhere in the scrub seams.
  */
 
+import type { ChainArchive } from "./types.ts";
+
 /** A record the compiler can index: true only for a non-null object. */
 export function isRecord(value: unknown): value is Record<string, unknown> {
 	return typeof value === "object" && value !== null;
@@ -50,4 +52,38 @@ export function str(value: unknown): string | undefined {
 /** A record's number field, undefined when absent or mistyped. */
 export function num(value: unknown): number | undefined {
 	return typeof value === "number" ? value : undefined;
+}
+
+/** An fs error's errno code, when the error carries one (NodeJS.ErrnoException). */
+export function errnoCode(err: unknown): string | undefined {
+	if (!isRecord(err) || typeof err.code !== "string") return undefined;
+	return err.code;
+}
+
+/** The archive file's shape as the store reads it: every issue is validated whole, so
+ * the archive — the only copy of deleted issues — fails closed on any drift. */
+export function isChainArchive(v: unknown): v is ChainArchive {
+	if (!isRecord(v) || v.version !== 1 || typeof v.chain !== "string" || !Array.isArray(v.issues)) return false;
+	return v.issues.every((issue) => {
+		if (!isRecord(issue) || typeof issue.originalNumber !== "number" || typeof issue.nodeId !== "string") return false;
+		if (issue.title !== null && typeof issue.title !== "string") return false;
+		if (issue.body !== null && typeof issue.body !== "string") return false;
+		if (typeof issue.state !== "string") return false;
+		if (issue.createdAt !== null && typeof issue.createdAt !== "string") return false;
+		if (issue.closedAt !== null && typeof issue.closedAt !== "string") return false;
+		if (!Array.isArray(issue.labels) || !issue.labels.every((l) => typeof l === "string")) return false;
+		if (
+			!Array.isArray(issue.comments) ||
+			!issue.comments.every(
+				(c) =>
+					isRecord(c) &&
+					typeof c.id === "number" &&
+					typeof c.author === "string" &&
+					typeof c.body === "string" &&
+					typeof c.createdAt === "string"
+			)
+		)
+			return false;
+		return typeof issue.archivedAt === "string";
+	});
 }
