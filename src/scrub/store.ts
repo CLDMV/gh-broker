@@ -45,11 +45,22 @@ import {
 import { randomBytes } from "node:crypto";
 import { dirname, join } from "node:path";
 import { SCRUB_DEFAULTS } from "../core/config.ts";
-import { effectiveNow, emptyScrubState, parseScrubState, type ChainArchive, type ScrubState, type ArchivedIssue } from "./types.ts";
+import {
+	effectiveNow,
+	emptyScrubState,
+	parseScrubState,
+	type ArchivedIssue,
+	type ChainArchive,
+	type ScrubRecord,
+	type ScrubState
+} from "./types.ts";
 import { errnoCode, errMessage, isChainArchive } from "./narrow.ts";
 
 /** The archive folder's name, inside the store's directory (design #291 §3a). */
 export const ARCHIVE_DIR = "archive";
+
+/** The retention window for finished and aborted chains (design #291 §3a Retention: "Finished chains and their archives are kept 30 days"). */
+export const SCRUB_RETENTION_MS = 30 * 24 * 60 * 60 * 1000;
 
 /** What a read returns: the state, or a marker that the file is unusable. */
 export type StoreRead = { ok: true; state: ScrubState } | { ok: false; since: string };
@@ -320,6 +331,59 @@ export class ScrubStore {
 		} catch (err) {
 			if (errnoCode(err) === "ENOENT") return undefined;
 			throw new Error(`the chain's archive at ${this.archivePath(chainName)} is unreadable: ${errMessage(err)}`, { cause: err });
+		}
+	}
+
+	/**
+	 * Prune the chains past the retention window (design #291 §3a Retention: finished
+	 * chains and their archives are kept 30 days): a `finished` chain ages from
+	 * `finishedAt`, an `aborted` one from `abortedAt`, both measured against the store's
+	 * effective now (the clock floor included). The chain record and its archive file go
+	 * together; an unfinished chain, and a terminal one whose stamp is missing or
+	 * unparseable (a hand-edited store), are kept — nothing is pruned on a guess. Runs
+	 * under the store mutex and writes only when something was pruned; the archives are
+	 * unlinked only after that write landed, so a failed write never orphans a kept
+	 * chain's archive. Returns what went, for the audit.
+	 */
+	async prune(): Promise<Array<{ scrubId: string; chain: string }>> {
+		return this.run(() => {
+			const read = this.read();
+			if (!read.ok) return [];
+			const now = effectiveNow(read.state, this.now());
+			const pruned: Array<{ scrubId: string; chain: string }> = [];
+			const archives: string[] = [];
+			const scrubs: Record<string, ScrubRecord> = {};
+			let changed = false;
+			for (const [id, scrub] of Object.entries(read.state.scrubs)) {
+				const kept = scrub.chains.filter((c) => {
+					const stamp = c.phase === "finished" ? c.finishedAt : c.phase === "aborted" ? c.abortedAt : null;
+					const at = stamp === null ? NaN : Date.parse(stamp);
+					if (!Number.isFinite(at) || now - at <= SCRUB_RETENTION_MS) return true;
+					pruned.push({ scrubId: id, chain: c.oldName });
+					archives.push(c.oldName);
+					return false;
+				});
+				if (kept.length !== scrub.chains.length) {
+					changed = true;
+					scrubs[id] = { ...scrub, chains: kept };
+				} else {
+					scrubs[id] = scrub;
+				}
+			}
+			if (changed) this.write({ ...read.state, scrubs });
+			for (const name of archives) this.removeArchive(name);
+			return pruned;
+		});
+	}
+
+	/** Remove a pruned chain's archive file. Best-effort: a missing file is fine; anything
+	 * else is logged — the archive's loss is bounded by the retention window either way. */
+	private removeArchive(chainName: string): void {
+		try {
+			unlinkSync(this.archivePath(chainName));
+		} catch (err) {
+			if (errnoCode(err) !== "ENOENT")
+				console.error(`gh-broker: the pruned chain's archive at ${this.archivePath(chainName)} could not be removed (${errMessage(err)})`);
 		}
 	}
 }

@@ -288,7 +288,9 @@ function retire(rest: string[], config: ConfigLayer, d: ScrubDeps): number {
 	if (live.length === 0) throw new Error(`no unfinished chain at ${chainName} in the scrub store (a finished or aborted chain is history)`);
 	if (live.length > 1) throw new Error(`${live.length} unfinished chains at ${chainName} — name them apart or retire one first`);
 	const { scrub, chain } = live[0]!;
-	const chains = scrub.chains.map((c) => (c === chain ? { ...chain, phase: "aborted" as const, claim: null } : c)); // by identity
+	const chains = scrub.chains.map((c) =>
+		c === chain ? { ...chain, phase: "aborted" as const, abortedAt: new Date(d.now()).toISOString(), claim: null } : c
+	); // by identity
 	d.writeStore(path, { ...reading.state, scrubs: { ...reading.state.scrubs, [scrub.scrubId]: { ...scrub, chains } } }, seen);
 	manualLine(config, `${chain.oldName}: the chain was retired by root — phase aborted, the holding issues stay for a later cycle`);
 	d.log(`retired ${chainName}: phase aborted. The holding issues stay; a later cycle starts with a fresh open.`);

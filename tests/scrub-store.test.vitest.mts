@@ -25,7 +25,7 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync
 import { dirname, join } from "node:path";
 import { ScrubStore, ensureStoreDirs, readScrubFile } from "../src/scrub/store.ts";
 import { ScrubService } from "../src/scrub/service.ts";
-import { emptyScrubState, parseScrubState, type ScrubState } from "../src/scrub/types.ts";
+import { emptyScrubState, parseScrubState, type ArchivedIssue, type ChainRecord, type ScrubState } from "../src/scrub/types.ts";
 import { scrubStatePath } from "../src/scrub/paths.ts";
 import { scrubCommand, writeScrubFile } from "../src/cli/scrub.ts";
 
@@ -883,5 +883,143 @@ describe("root waive updates the holding marker on the walked→restored transit
 		await expect(scrubCommand("waive", ["example-org/repo", "labels", "docs", "--reason", "r"], config, d)).resolves.toBe(0);
 		expect(readScrubFile(statePath).state!.scrubs!["scrub-1"]!.chains[0]!.phase).toBe("restored");
 		expect(markerWrites).toHaveLength(0); // a foreign marker is never rewritten by root
+	});
+});
+
+describe("retention (design #291 §3a: finished and aborted chains are kept 30 days)", () => {
+	const T0 = Date.parse("2026-12-01T12:00:00.000Z");
+	const DAY = 24 * 60 * 60 * 1000;
+	const iso = (ms: number): string => new Date(ms).toISOString();
+
+	const chain = (over: Partial<ChainRecord> = {}): ChainRecord => ({
+		oldId: 11,
+		oldName: "example-org/repo",
+		newId: null,
+		maxNumber: 4,
+		agent: "repo",
+		phase: "snapshotted",
+		nextNumber: 1,
+		offset: 0,
+		halt: null,
+		nonce: "nonce-1",
+		sessions: [],
+		snapshot: null,
+		destructionSet: DESTRUCTION_SET,
+		npmAck: null,
+		delete: { attempted: null, confirmed: null },
+		create: { attempted: null, confirmed: null },
+		movedOut: {},
+		rebuilt: {},
+		placeholders: [],
+		restoreKinds: {},
+		stepsAccepted: [],
+		foreign: [],
+		dispatches: [],
+		waivedItems: {},
+		restoreFailures: {},
+		secretAccess: null,
+		onboarding: null,
+		settingsDiffAt: null,
+		finishedAt: null,
+		abortedAt: null,
+		claim: null,
+		...over
+	});
+
+	const state = (chains: ChainRecord[]): ScrubState => ({
+		version: 1,
+		clockFloorMs: T0,
+		cooldownUntilMs: 0,
+		reservation: null,
+		scrubs: {
+			"scrub-1": {
+				scrubId: "scrub-1",
+				tokenHash: "h",
+				holdingLock: { scrubId: "scrub-1", acquiredAt: iso(T0 - 40 * DAY) },
+				chains
+			}
+		}
+	});
+
+	const issue = (originalNumber: number): ArchivedIssue => ({
+		originalNumber,
+		nodeId: `node-${originalNumber}`,
+		title: "t",
+		body: null,
+		state: "open",
+		createdAt: null,
+		closedAt: null,
+		labels: [],
+		comments: [],
+		archivedAt: iso(T0 - 31 * DAY)
+	});
+
+	it("prunes a finished and an aborted chain past 30 days, with their archives; the rest stay", async () => {
+		const { statePath } = caseDir();
+		const clock = { t: T0 };
+		const store = new ScrubStore(statePath, () => clock.t, 0);
+		const old = iso(T0 - 31 * DAY);
+		write(
+			statePath,
+			state([
+				chain({ oldId: 11, oldName: "example-org/old", phase: "finished", finishedAt: old }),
+				chain({ oldId: 12, oldName: "example-org/fresh", phase: "finished", finishedAt: iso(T0 - 1 * DAY) }),
+				chain({ oldId: 13, oldName: "example-org/aborted-old", phase: "aborted", abortedAt: old }),
+				chain({ oldId: 14, oldName: "example-org/live", phase: "snapshotted" }),
+				chain({ oldId: 15, oldName: "example-org/aborted-nostamp", phase: "aborted" }),
+				chain({ oldId: 16, oldName: "example-org/exact", phase: "finished", finishedAt: iso(T0 - 30 * DAY) })
+			])
+		);
+		store.read();
+		store.appendArchive("example-org/old", issue(1));
+		store.appendArchive("example-org/fresh", issue(2));
+		store.appendArchive("example-org/aborted-old", issue(3));
+		const pruned = await store.prune();
+		expect(pruned).toEqual([
+			{ scrubId: "scrub-1", chain: "example-org/old" },
+			{ scrubId: "scrub-1", chain: "example-org/aborted-old" }
+		]);
+		// The fresh, the unfinished, the unstamped aborted (nothing to age it from) and the
+		// chain on its exact 30th day all stay; the two expired ones and only their archives go.
+		const chains = readScrubFile(statePath).state.scrubs!["scrub-1"]!.chains;
+		expect(chains.map((c) => c.oldName)).toEqual([
+			"example-org/fresh",
+			"example-org/live",
+			"example-org/aborted-nostamp",
+			"example-org/exact"
+		]);
+		expect(existsSync(store.archivePath("example-org/old"))).toBe(false);
+		expect(existsSync(store.archivePath("example-org/aborted-old"))).toBe(false);
+		expect(existsSync(store.archivePath("example-org/fresh"))).toBe(true);
+		// A second sweep has nothing to do.
+		expect(await store.prune()).toEqual([]);
+	});
+
+	it("the sweep rides a scrub call: an expired chain goes on the next action", async () => {
+		const { statePath } = caseDir();
+		const clock = { t: T0 };
+		const store = new ScrubStore(statePath, () => clock.t, 0);
+		write(
+			statePath,
+			state([
+				chain({ oldId: 11, oldName: "example-org/old", phase: "finished", finishedAt: iso(T0 - 31 * DAY) }),
+				chain({ oldId: 12, oldName: "example-org/live", phase: "snapshotted" })
+			])
+		);
+		store.read();
+		const service = new ScrubService(
+			store,
+			() => undefined,
+			() => undefined,
+			{ now: () => clock.t }
+		);
+		await service.handle({ action: "session_status" }, { user: "repo" });
+		const chains = readScrubFile(statePath).state.scrubs!["scrub-1"]!.chains;
+		expect(chains.map((c) => c.oldName)).toEqual(["example-org/live"]);
+		// The sweep left its audit row.
+		const rows = vi.mocked(console.log).mock.calls.map(([line]) => JSON.parse(String(line)));
+		expect(rows).toContainEqual(
+			expect.objectContaining({ decision: "custom", scrub: { action: "prune", scrubId: "scrub-1", chain: "example-org/old" } })
+		);
 	});
 });
