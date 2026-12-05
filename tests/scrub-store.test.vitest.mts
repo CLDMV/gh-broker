@@ -907,6 +907,62 @@ describe("root waive updates the holding marker on the walked→restored transit
 		expect(content).toEqual({ ...marker.content, chains: [{ repo: "example-org/repo", phase: "restored" }] });
 	});
 
+	it("the marker is built from a fresh store read, never the command's earlier view (round-3 item 2)", async () => {
+		const { dir, statePath, config } = caseDir();
+		write(statePath, waivedState());
+		const { d, markerWrites } = cliDeps(dir, 50_000);
+		const marker = {
+			sha: "sha-1",
+			content: {
+				scrubId: "scrub-1",
+				tokenHash: "h",
+				user: "repo",
+				acquiredAt: "2026-12-01T12:04:00.000Z",
+				chains: [{ repo: "example-org/repo", phase: "walked" }]
+			}
+		};
+		(d as unknown as { holdingMarkerRead: () => Promise<unknown> }).holdingMarkerRead = () => Promise.resolve(marker);
+		// The daemon recorded a second restore kind between the command's first read and
+		// its marker write: the marker must carry the daemon's state, never roll it back.
+		const daemonState = waivedState();
+		const daemonChain = daemonState.scrubs["scrub-1"]!.chains[0]!;
+		daemonChain.waivedItems = { labels: [{ item: "bug", reason: "r", by: "root" }] };
+		let calls = 0;
+		const reads: ScrubState[] = [];
+		(d as unknown as { readStore: (path: string) => ScrubFileReading }).readStore = (path: string) => {
+			calls++;
+			const state = calls === 1 ? readScrubFile(path).state : daemonState;
+			reads.push(state);
+			return { status: "ok", state };
+		};
+		await expect(scrubCommand("waive", ["example-org/repo", "labels", "docs", "--reason", "r"], config, d)).resolves.toBe(0);
+		expect(markerWrites).toHaveLength(1);
+		const [content] = markerWrites[0]!;
+		// The marker's entry carries the daemon's OWN chain state (the recorded waive), not
+		// a rollback to the command's earlier view.
+		expect(content).toMatchObject({ chains: [{ repo: "example-org/repo", phase: "restored" }] });
+	});
+
+	it("the audit row is written even when the marker write throws (round-3 item 2)", async () => {
+		const { dir, statePath, config } = caseDir();
+		write(statePath, waivedState());
+		const { d, markerWrites } = cliDeps(dir, 50_000);
+		const audits: Array<Record<string, unknown>> = [];
+		const dd = {
+			...d,
+			audit: (e: Record<string, unknown>) => audits.push(e),
+			holdingMarkerWrite: async () => {
+				throw Object.assign(new Error("409 conflict"), { status: 409 });
+			}
+		};
+		await expect(scrubCommand("waive", ["example-org/repo", "labels", "bug", "--reason", "r"], config, dd as never)).rejects.toThrow(
+			/409 conflict/
+		);
+		expect(audits).toHaveLength(1);
+		expect(audits[0]).toMatchObject({ decision: "scrub-waive", by: "root", detail: expect.stringContaining("labels") });
+		expect(markerWrites).toHaveLength(0);
+	});
+
 	it("leaves the marker alone when it is not this scrub's", async () => {
 		const { dir, statePath, config } = caseDir();
 		write(statePath, waivedState());
