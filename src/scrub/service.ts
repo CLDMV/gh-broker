@@ -65,7 +65,7 @@ import type { SnapshotRead } from "../core/verbs/scrub/snapshot.ts";
 import type { ScrubGithub } from "./github.ts";
 import { Pacer } from "./pacer.ts";
 import {
-	countLiveSessions,
+	liveShares,
 	destructionGrown,
 	globalShare,
 	hashToken,
@@ -703,7 +703,13 @@ export class ScrubService implements ScrubVerbs {
 				throw new ScrubRefusal(`scrub ${scrubId} already exists with a different scrub token`, {
 					scrub: { action: "reserve", target: fullName }
 				});
-			const share = globalShare(this.limits.hourlyWriteCap, countLiveSessions(state, now));
+			const live = liveShares(state, now);
+			const share = globalShare(this.limits.hourlyWriteCap, live, 1);
+			if (share === undefined)
+				throw new ScrubRefusal(
+					`the broker's hourly write cap is fully committed by ${live.length} live session(s) — wait for one to expire, or have root raise the cap`,
+					{ scrub: { action: "reserve" } }
+				);
 			const length = sessionLengthSeconds(budgets, remainingReservations(chain), share, this.limits);
 			const createdAt = nextStepBoundary(now);
 			const connection = caller.connection;

@@ -207,10 +207,47 @@ describe("the length formula", () => {
 });
 
 describe("the share calculator", () => {
-	it("divides the cap by the live sessions plus this one", () => {
-		expect(globalShare(500, 0)).toBe(500);
-		expect(globalShare(500, 1)).toBe(250);
-		expect(globalShare(500, 19)).toBe(25);
+	it("gives the next session the cap minus the shares the live sessions hold (round-2 item 9)", () => {
+		expect(globalShare(500, [], 1)).toBe(500);
+		expect(globalShare(500, [250], 1)).toBe(250);
+		expect(
+			globalShare(
+				500,
+				Array.from({ length: 19 }, () => 25),
+				1
+			)
+		).toBe(25);
+	});
+
+	it("refuses when too little is left, so the sum of the live shares never exceeds the cap", () => {
+		// At the floor (1 write/hour) the last session still fits; below it the reserve
+		// refuses with undefined and the caller turns it into a clear refusal.
+		expect(
+			globalShare(
+				500,
+				Array.from({ length: 499 }, () => 1),
+				1
+			)
+		).toBe(1);
+		expect(
+			globalShare(
+				500,
+				Array.from({ length: 500 }, () => 1),
+				1
+			)
+		).toBeUndefined();
+		// The invariant: after any accepted share the live sum stays within the cap.
+		let taken = 0;
+		for (let i = 0; i < 10; i++) {
+			const share = globalShare(
+				500,
+				Array.from({ length: i }, () => 50),
+				1
+			);
+			expect(share).not.toBeUndefined();
+			taken += share as number;
+			expect(taken).toBeLessThanOrEqual(500);
+		}
 	});
 
 	it("counts live sessions across every scrub, never expired ones", () => {
