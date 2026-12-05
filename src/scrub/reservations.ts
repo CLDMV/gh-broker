@@ -70,13 +70,27 @@ export function nextStepBoundary(now: number): number {
 }
 
 /**
- * The session's share of the broker-wide hourly write cap (design #291 §3): the cap
- * divided by the number of live scrub sessions at reserve time, plus this one. Fixed at
- * reserve — a later session gets the share left over, so earlier sessions never slow below
- * the rate their length assumed.
+ * The next session's share of the broker-wide hourly write cap (design #291 §3): the cap
+ * MINUS the shares the live sessions already hold, fixed at reserve. A later session gets
+ * what is left over — so earlier sessions never slow below the rate their length assumed,
+ * and the sum of the live shares never exceeds the cap. `undefined` (and the reserve's
+ * refusal, round-2 review item 9) when nothing meaningful is left: `minShare` is the
+ * smallest share a session's length math can still assume (its own floor).
  */
-export function globalShare(hourlyWriteCap: number, liveSessions: number): number {
-	return hourlyWriteCap / (liveSessions + 1);
+export function globalShare(hourlyWriteCap: number, liveShares: number[], minShare: number): number | undefined {
+	const taken = liveShares.reduce((a, b) => a + b, 0);
+	const left = hourlyWriteCap - taken;
+	if (left < minShare) return undefined;
+	return left;
+}
+
+/** The shares the store's live sessions hold (design #291 §3), for globalShare. */
+export function liveShares(state: ScrubState, now: number): number[] {
+	const shares: number[] = [];
+	for (const scrub of Object.values(state.scrubs))
+		for (const chain of scrub.chains)
+			for (const session of chain.sessions) if (sessionIsLive(chain, session, state, now)) shares.push(session.globalShare ?? 0);
+	return shares;
 }
 
 /**
