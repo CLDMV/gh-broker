@@ -325,6 +325,10 @@ const scrubCommandIo = (h: ReturnType<typeof harness>) => ({
 	writeStore: (path: string, state: ScrubState, expected: string) => writeScrubFile(path, state, OWNER, { expected }),
 	rename: () => {},
 	readArchive: (path: string) => readFileSync(path, "utf8"),
+	// The walked→restored transition reads the marker (design §4a); these tests assert the
+	// store, not the marker, so the absent-marker path is the honest stand-in.
+	holdingMarkerRead: async () => undefined,
+	holdingMarkerWrite: async () => {},
 	audit: () => {} // the journal sink (the audit-row tests override it)
 });
 

@@ -73,7 +73,7 @@ describe("the typed REST bridge is binding", () => {
 			},
 			{
 				file: "src/scrub/service.ts",
-				line: 6137,
+				line: 6146,
 				reason: "the archive state passed the open/closed guard on the line above"
 			},
 			{
