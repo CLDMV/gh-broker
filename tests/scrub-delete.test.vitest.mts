@@ -466,6 +466,24 @@ describe("repo_delete", () => {
 		expect(h.github.repoDelete).toHaveBeenCalledWith("example-org/repo");
 	});
 
+	it("the consume's crash check refuses a different id at the name too (round-5 X1)", async () => {
+		const h = harness(chainFixture({ delete: { attempted: iso(T0), confirmed: null } }));
+		const args = await h.reserveConsuming("delete"); // the reserve's crash check sees the repo (the retry runs)
+		// The consume's reads (the reserve ran under the default mock): the §5 check sees
+		// the repo, and the crash check finds a DIFFERENT id at the recorded name — the
+		// delete's outcome is not settled, the record stays attempted.
+		(h.github.identity as ReturnType<typeof vi.fn>)
+			.mockResolvedValueOnce({ id: 11, fullName: "example-org/repo" })
+			.mockResolvedValueOnce({ id: 99, fullName: "example-org/repo" });
+		await expect(h.call(args)).rejects.toThrow(
+			/a different repo \(id 99\) sits at example-org\/repo — the delete's outcome is not settled.*Remove the repo at the name, or retire the chain/
+		);
+		const chain = h.readState().scrubs!["scrub-1"]!.chains[0]!;
+		expect(chain.delete.attempted).not.toBeNull();
+		expect(chain.delete.confirmed).toBeNull();
+		expect(h.github.repoDelete).not.toHaveBeenCalled();
+	});
+
 	it("a different id at the name after a failed DELETE never confirms it (round-4 M-E)", async () => {
 		const h = harness();
 		const args = await h.reserveConsuming("delete");
