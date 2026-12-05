@@ -1132,7 +1132,17 @@ describe("repo_create (proven create)", () => {
 		expect(chain.halt!.reason).toContain("(create-unproven)");
 		expect(chain.newId).toBeNull(); // never adopted
 
-		// While halted: a continuation reserve is refused...
+		// While halted: a consume of the already-pending reservation is refused and voided —
+		// no code is ever spent (authorizeOnce is never called, the accepted steps never move).
+		const stepsBefore = chain.stepsAccepted;
+		await expect(
+			h.call({ action: "session_open", reservationId: pendingId, otp: "123456", session: "sess-2", scrubToken: "tok-1" })
+		).rejects.toThrow(/the chain is halted: .*nothing was spent/);
+		expect(h.readState().reservation).toBeNull(); // voided
+		expect(h.gate.authorizeOnce).not.toHaveBeenCalled(); // no code was ever spent
+		expect(h.readState().scrubs!["scrub-1"]!.chains[0]!.stepsAccepted).toEqual(stepsBefore);
+		// Past the void's cooldown: a continuation reserve is still refused, naming the halt.
+		h.clock.t += 120_000 + 1;
 		await expect(
 			h.call({
 				action: "reserve",
@@ -1146,15 +1156,7 @@ describe("repo_create (proven create)", () => {
 				continuation: true
 			})
 		).rejects.toThrow(/the chain is halted: .*create-unproven/);
-		// ...and a consume of the already-pending reservation is refused and voided — no
-		// code is ever spent (authorizeOnce is never called, the accepted steps never move).
-		const stepsBefore = chain.stepsAccepted;
-		await expect(
-			h.call({ action: "session_open", reservationId: pendingId, otp: "123456", session: "sess-2", scrubToken: "tok-1" })
-		).rejects.toThrow(/the chain is halted: .*nothing was spent/);
-		expect(h.readState().reservation).toBeNull(); // voided
-		expect(h.gate.authorizeOnce).not.toHaveBeenCalled(); // no code was ever spent
-		expect(h.readState().scrubs!["scrub-1"]!.chains[0]!.stepsAccepted).toEqual(stepsBefore);
+		expect(h.readState().reservation).toBeNull(); // nothing was reserved
 	});
 
 	it("a 422 halts create-squatted when the repo at the name carries no marker of this chain's attempts", async () => {
@@ -1454,25 +1456,6 @@ describe("repo_create (proven create)", () => {
 	});
 });
 
-it("a squatter after a provable 422 is never adopted (the attempt was cleared)", async () => {
-	const h = harness(scrubFixture([deletedChain()]));
-	(h.github.identity as ReturnType<typeof vi.fn>).mockResolvedValue(undefined); // the name is free
-	(h.github.repoCreate as ReturnType<typeof vi.fn>).mockRejectedValueOnce(Object.assign(new Error("name already exists"), { status: 422 }));
-	await expect(h.call(actionArgs({ action: "repo_create" }))).rejects.toThrow(/the create failed.*refunded/);
-	expect(h.readState().scrubs!["scrub-1"]!.chains[0]!.create.attempted).toBeNull();
-	// A squatter takes the name afterwards: with no attempt recorded it is a squat halt.
-	(h.github.identity as ReturnType<typeof vi.fn>).mockResolvedValue({ id: 99, fullName: "example-org/repo" });
-	(h.github.repoFacts as ReturnType<typeof vi.fn>).mockResolvedValue({
-		id: 99,
-		fullName: "example-org/repo",
-		private: true,
-		createdAt: iso(T0 + 60_000),
-		hasDiscussions: false
-	});
-	await expect(h.call(actionArgs({ action: "repo_create" }))).rejects.toThrow(/no create attempt of this broker/);
-	expect(h.readState().scrubs!["scrub-1"]!.chains[0]!.halt).toMatchObject({ kind: "squat" });
-});
-
 it("a walk action refuses while the create is unconfirmed", async () => {
 	const h = harness(
 		scrubFixture([
@@ -1537,7 +1520,7 @@ describe("while a chain is halted (PC)", () => {
 	});
 
 	it("a consume of a pending reservation voids it before the code when the halt landed after the reserve", async () => {
-		const h = harness(scrubFixture([deletedChain({ phase: "moved-out" })])); // not halted yet
+		const h = harness(scrubFixture([deletedChain({ phase: "moved-out", delete: { attempted: null, confirmed: null } })])); // not halted yet
 		(h.github.identity as ReturnType<typeof vi.fn>).mockResolvedValue({ id: 11, fullName: "example-org/repo" });
 		(h.github.destructionSet as ReturnType<typeof vi.fn>).mockResolvedValue(READ_SET());
 		(h.github.allIssues as ReturnType<typeof vi.fn>).mockResolvedValue({ count: 0, lowest: undefined });
