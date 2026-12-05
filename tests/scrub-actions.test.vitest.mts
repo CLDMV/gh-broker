@@ -26,12 +26,13 @@
 import { describe, it, expect, vi, beforeEach, afterEach, afterAll } from "vitest";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { join } from "node:path";
-import { ScrubService } from "../src/scrub/service.ts";
+import { mergeMarkerContent, ScrubService } from "../src/scrub/service.ts";
 import { ScrubStore, readScrubFile } from "../src/scrub/store.ts";
 import { hashToken } from "../src/scrub/reservations.ts";
 import { type ChainRecord, type ScrubState } from "../src/scrub/types.ts";
 import { writeScrubFile } from "../src/cli/scrub.ts";
 import { GraphqlNoDataError, type ScrubGithub } from "../src/scrub/github.ts";
+import type { HoldingMarker } from "../src/core/verbs/scrub/holding-lock.ts";
 
 const ROOT = join(process.cwd(), "tmp", "scrub-actions-tests");
 mkdirSync(ROOT, { recursive: true });
@@ -1539,6 +1540,46 @@ it("the adoption halts when the live id is not the recorded new id", async () =>
 	const chain = h.readState().scrubs!["scrub-1"]!.chains[0]!;
 	expect(chain.halt).toMatchObject({ kind: "squat" });
 	expect(chain.newId).toBe(42); // the recorded id stands, never adopted over
+});
+
+describe("mergeMarkerContent (round-3 item 7)", () => {
+	it("keys chains by their id: a second cycle at the same name never inherits the old chain's terminal phase", () => {
+		const existing: HoldingMarker = {
+			scrubId: "scrub-1",
+			chains: [
+				{ repo: "example-org/repo", phase: "finished", id: 11 }, // the first cycle's chain
+				{ repo: "example-org/repo", phase: "open", id: 12 } // the second cycle's chain
+			]
+		};
+		const next: HoldingMarker = {
+			scrubId: "scrub-1",
+			chains: [
+				{ repo: "example-org/repo", phase: "open", id: 11 },
+				{ repo: "example-org/repo", phase: "moved-out", id: 12 }
+			]
+		};
+		const merged = mergeMarkerContent(existing, next);
+		// Chain 12's move to moved-out survives; chain 11 stays at its terminal finished —
+		// a name-keyed merge would have crossed the two entries.
+		expect(merged.chains).toEqual([
+			{ repo: "example-org/repo", phase: "finished", id: 11 },
+			{ repo: "example-org/repo", phase: "moved-out", id: 12 }
+		]);
+	});
+
+	it("a marker written before the ids existed merges by name when the name is unique", () => {
+		const existing: HoldingMarker = {
+			scrubId: "scrub-1",
+			chains: [{ repo: "example-org/repo", phase: "deleted" }] // a legacy entry, no id
+		};
+		const next: HoldingMarker = {
+			scrubId: "scrub-1",
+			chains: [{ repo: "example-org/repo", phase: "created", id: 11 }]
+		};
+		// The legacy entry is the only match for the one written chain; created ranks above
+		// deleted, so the newer phase stands.
+		expect(mergeMarkerContent(existing, next).chains).toEqual([{ repo: "example-org/repo", phase: "created", id: 11 }]);
+	});
 });
 
 describe("while a chain is halted (PC)", () => {

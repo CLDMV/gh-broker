@@ -38,7 +38,16 @@ export function isHoldingMarker(v: unknown): v is HoldingMarker {
 	if (v.acquiredAt !== undefined && typeof v.acquiredAt !== "string") return false;
 	if (
 		v.chains !== undefined &&
-		(!Array.isArray(v.chains) || !v.chains.every((c) => isRecord(c) && typeof c.repo === "string" && typeof c.phase === "string"))
+		(!Array.isArray(v.chains) ||
+			!v.chains.every(
+				(c) =>
+					isRecord(c) &&
+					typeof c.repo === "string" &&
+					typeof c.phase === "string" &&
+					// The chain id rides since the merge keyed by it (round-3 item 7); a marker
+					// written before it carries none, and the merge falls back to the name.
+					(c.id === undefined || typeof c.id === "number")
+			))
 	)
 		return false;
 	return true;
@@ -49,7 +58,7 @@ export interface HoldingMarker {
 	/** SHA-256 of the holder's scrub token: the lock is recognised by it (design #291 §4a). */
 	tokenHash?: string;
 	user?: string;
-	chains?: Array<{ repo: string; phase: string }>;
+	chains?: Array<{ repo: string; phase: string; /** The chain's old id: the merge's key (round-3 item 7). */ id?: number }>;
 	acquiredAt?: string;
 }
 
