@@ -628,11 +628,9 @@ export class ScrubService implements ScrubVerbs {
 
 		// The identity read: the live repo before the delete; a CONTINUATION after the
 		// delete resolves the chain by its recorded name instead (design §3b) — the repo
-		// is gone, and the chain's own records are the authority.
-		const identity = await github.identity(fullName).catch((err: unknown) => {
-			if (continuation && errStatus(err) === 404) return undefined;
-			throw err;
-		});
+		// is gone, and the chain's own records are the authority. The seam answers a 404
+		// (the name is free) with undefined, so nothing is caught here.
+		const identity = await github.identity(fullName);
 		if (!identity && !continuation)
 			throw new ScrubRefusal(
 				`scrub reserve: no repo at ${fullName} (or the scrub credential cannot see it). The reservation arguments are the user's view — check the name. Nothing was reserved.`,
@@ -868,10 +866,7 @@ export class ScrubService implements ScrubVerbs {
 					{ scrub: { action: "reserve", scrubId: scrub.scrubId, chain: chainByName.oldName, target: fullName } }
 				);
 		}
-		const identity = await github.identity(fullName).catch((err) => {
-			if (errStatus(err) === 404) return undefined;
-			throw err;
-		});
+		const identity = await github.identity(fullName);
 		if (!identity)
 			throw new ScrubRefusal(
 				`scrub reserve: no repo at ${fullName} (or the scrub credential cannot see it). The reservation arguments are the user's view — check the name. Nothing was reserved.`,
@@ -1288,11 +1283,9 @@ export class ScrubService implements ScrubVerbs {
 		try {
 			identity = await github.identity(fullName);
 		} catch (err) {
-			if (openReservation.continuation && errStatus(err) === 404) {
-				identity = undefined;
-			} else {
-				await this.voidAndRefuse(r.id, `the repo could not be re-read at open (${errMessage(err)})`, context);
-			}
+			// A genuine failure (not a 404 — the seam answers that with undefined, which the
+			// continuation path below handles) voids the reservation.
+			await this.voidAndRefuse(r.id, `the repo could not be re-read at open (${errMessage(err)})`, context);
 		}
 		if (!identity && !openReservation.continuation)
 			return refuse(`the repo could not be re-read at open (${fullName}) — the code is not spent`);
