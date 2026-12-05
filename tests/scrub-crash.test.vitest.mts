@@ -350,7 +350,9 @@ describe("the crash test (design #291 §9)", () => {
 			// The delete HANGS at the crash point (after GitHub answered, before the record):
 			// fire it and wait for its attempted write instead of awaiting the call.
 			void deleteRepo({ fake: c.fake, daemon: c.daemon!, client: c.client!, scrubSeed: SCRUB_SEED }).catch(() => undefined);
-			const before = await waitFor((dir) => (chainOf(dir).chain.delete as Record<string, unknown>).attempted !== null, c.dir);
+			// The delete reserve's H2 wait runs to the next 30 s step boundary (up to 30 s)
+			// before its record lands, so the deadline gives it room.
+			const before = await waitFor((dir) => (chainOf(dir).chain.delete as Record<string, unknown>).attempted !== null, c.dir, 45_000);
 			expect((before.chain.delete as Record<string, unknown>).confirmed).toBeNull();
 			// The crash point sits AFTER the delete call: wait until GitHub has answered it
 			// (the repo is gone on the fake) before the kill, so the crash really is between
@@ -497,6 +499,8 @@ describe("the crash test (design #291 §9)", () => {
 						await client3.connect(daemon3.sockets.repo);
 						// The next continuation: repo_create adopts the real create (the marker
 						// matches the retry's attempt) and finishes the quieting and the restore.
+						// The reserve's own cooldown (1 s in the harness) must pass first.
+						await new Promise((r) => setTimeout(r, 1500));
 						const continued2 = await continueSession(
 							{ fake: c.fake, daemon: daemon3, client: client3, scrubSeed: SCRUB_SEED },
 							{ create: 2 }
@@ -764,33 +768,39 @@ describe("the test hooks are gated (round-2 item 6)", () => {
 	});
 
 	it("the wiring is driven: no test mode means no hooks, whatever the environment carries (round-4 L5)", { timeout: 60_000 }, async () => {
-		// A daemon with the test mode OFF and every hook variable set: the crash point is a
-		// dead letter, the group-file override is ignored (the agent sockets come up), and
-		// the scrub octokit keeps api.github.com — the fake never sees the id resolution.
-		// The id resolution therefore fails against the REAL GitHub with the harness's fake
-		// credential (an unauthenticated 401) — that is the observable the drive asserts.
-		const c = await startCase({
-			GH_BROKER_SCRUB_TEST_HOOKS: "",
-			GH_BROKER_SCRUB_CRASH_AT: "session",
-			GH_BROKER_GROUP_FILE: "/nonexistent/group"
+		// A daemon with the test mode OFF and every hook variable armed exactly as the
+		// harness sets them: the group-file override is IGNORED, so the agent groups come
+		// from /etc/group — none exist in the pod, the daemon serves nothing and exits
+		// ("no agents registered"). Had the override been honoured, the harness's own group
+		// file would have registered the agents and the sockets come up. The scrub octokit
+		// keeps api.github.com for the same reason: the id resolution fails against the
+		// REAL GitHub with the harness's fake credential (an unauthenticated 401) and the
+		// fake never sees a scrub-repo read. The crash point (armed too) is a dead letter —
+		// the daemon's exit is the group lookup's, not a hang.
+		const fake = new FakeGitHub();
+		await fake.listen();
+		const dir = join(ROOT, `case-hooks-off-${n++}`);
+		rmSync(dir, { recursive: true, force: true });
+		daemonSetup(dir, { fakeApi: fake.url.api, fakeMcp: fake.url.mcp, scrubToken: SCRUB_TOKEN });
+		fake.repo("example-org/example-infra");
+		fake.repo("example-org/example-holding");
+		const daemon = spawnDaemon({
+			dir,
+			env: daemonEnv(dir, { GH_BROKER_SCRUB_TEST_HOOKS: "", GH_BROKER_SCRUB_CRASH_AT: "session" }),
+			fakeApi: fake.url.api
 		});
 		try {
-			// The group file was ignored: the agent sockets exist.
-			expect(c.daemon).toBeDefined();
-			// The id resolution never hit the fake: no scrub-repo read in its request log.
-			const scrubReads = c.fake.requests.filter((r) => r.startsWith("GET /repos/example-org/example"));
+			await expect(awaitSockets(daemon)).rejects.toThrow(/the daemon exited before listening/);
+			const lines = daemon.lines.join("\n");
+			expect(lines).toMatch(/no agents registered/); // the group-file override was ignored
+			expect(lines).toMatch(/could not be resolved to repo ids/); // the API base override was ignored
+			expect(lines).not.toMatch(/127\.0\.0\.1/); // nothing talked to the fake's base
+			// The id resolution never hit the fake.
+			const scrubReads = fake.requests.filter((r) => r.startsWith("GET /repos/example-org/example"));
 			expect(scrubReads).toEqual([]);
-			// The scrub integration is unavailable with the REAL GitHub's failure, and the
-			// crash point never fired (the daemon is alive: the pending call answered).
-			const pending = await call(c.client!, "pending", {});
-			expect(pending.ok).toBe(false);
-			expect(pending.error).toMatch(/could not be resolved|credential/);
-			expect(pending.error).not.toMatch(/127\.0\.0\.1/);
-			// The daemon is still alive (a crash point would have hung it into the kill).
-			const again = await call(c.client!, "pending", {});
-			expect(again.ok).toBe(false);
 		} finally {
-			await stopCase(c);
+			await daemon.kill();
+			await fake.close();
 		}
 	});
 
