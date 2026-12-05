@@ -203,7 +203,6 @@ function githubMock(over: Partial<ScrubGithub> = {}): ScrubGithub {
 			hasDiscussions: false,
 			description: null
 		})),
-		dependabotEnabled: vi.fn(async () => ({ securityUpdates: false, alerts: false })),
 		setSecurityUpdates: vi.fn(async () => undefined),
 		setVulnerabilityAlerts: vi.fn(async () => undefined),
 		commitCount: vi.fn(async () => 0),

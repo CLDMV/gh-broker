@@ -224,7 +224,6 @@ function harness(seedState: ScrubState | undefined = scrubFixture([chainFixture(
 		setSecurityUpdates: vi.fn(async () => undefined),
 		setVulnerabilityAlerts: vi.fn(async () => undefined),
 		commitCount: vi.fn(async () => 0),
-		dependabotEnabled: vi.fn(async () => ({ securityUpdates: false, alerts: false })),
 		repoCreate: vi.fn(async () => ({ id: 42, fullName: "example-org/repo" })),
 		labels: vi.fn(async () => []),
 		milestones: vi.fn(async () => []),
