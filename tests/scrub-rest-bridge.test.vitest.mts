@@ -58,22 +58,22 @@ describe("the typed REST bridge is binding", () => {
 		const LITERAL_SITES: Array<{ file: string; line: number; reason: string }> = [
 			{
 				file: "src/scrub/github.ts",
-				line: 451,
+				line: 452,
 				reason: "the holding milestone's state comes from the archive, whose parse guard accepts only open/closed"
 			},
 			{
 				file: "src/scrub/github.ts",
-				line: 685,
+				line: 686,
 				reason: "the lock reason is one of GitHub's own documented values (the snapshot read it from the issue object)"
 			},
 			{
 				file: "src/scrub/github.ts",
-				line: 762,
+				line: 763,
 				reason: "the repo milestone's state comes from the archive, whose parse guard accepts only open/closed"
 			},
 			{
 				file: "src/scrub/service.ts",
-				line: 5957,
+				line: 6032,
 				reason: "the archive state passed the open/closed guard on the line above"
 			},
 			{

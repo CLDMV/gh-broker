@@ -614,7 +614,7 @@ describe("the crash test (design #291 §9)", () => {
 					holdingIssueCount: async () => 0,
 					audit: () => {}
 				};
-				scrubCommand("resolve", [REPO, "claim"], { otp: { statePath: join(c.dir, "otp-state.json") } } as never, cliDeps);
+				await scrubCommand("resolve", [REPO, "claim"], { otp: { statePath: join(c.dir, "otp-state.json") } } as never, cliDeps);
 				const rebuilt = await call(client2, "issue_rebuild", {
 					original_number: 1,
 					title: "the one issue",

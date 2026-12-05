@@ -244,7 +244,7 @@ const actionArgs = (over: Record<string, unknown> = {}): Record<string, unknown>
 
 /** Root's `resume <chain> --accept-shift` through the real store writer. */
 const resumeShift = (h: ReturnType<typeof harness>, chainName: string): void => {
-	const code = scrubCommand("resume", [chainName, "--accept-shift"], { otp: { statePath: join(h.dir, "otp.json") } } as never, {
+	const code = await scrubCommand("resume", [chainName, "--accept-shift"], { otp: { statePath: join(h.dir, "otp.json") } } as never, {
 		log: () => {},
 		error: (line: string) => {
 			throw new Error(line);
@@ -863,7 +863,7 @@ describe("a foreign halt and the accepted shift", () => {
 		expect(chain.halt).toMatchObject({ kind: "foreign", expected: 1, nodeId: "I_foreign" });
 		// Root accepts the shift: nextNumber moves past the foreign issue, offset +1.
 		expect(
-			scrubCommand("resume", ["example-org/repo", "--accept-shift"], { otp: { statePath: join(h.dir, "otp.json") } } as never, {
+			await scrubCommand("resume", ["example-org/repo", "--accept-shift"], { otp: { statePath: join(h.dir, "otp.json") } } as never, {
 				log: () => {},
 				error: () => {},
 				now: () => h.clock.t,
@@ -1373,7 +1373,7 @@ describe("the walk's claims and recovery", () => {
 				})
 			])
 		);
-		const code = scrubCommand("resolve", ["example-org/repo", "claim"], { otp: { statePath: join(h.dir, "otp.json") } } as never, {
+		const code = await scrubCommand("resolve", ["example-org/repo", "claim"], { otp: { statePath: join(h.dir, "otp.json") } } as never, {
 			log: () => {},
 			error: (line: string) => {
 				throw new Error(line);
@@ -1500,7 +1500,7 @@ describe("the walk's claims and recovery", () => {
 			holding: ["node-9"]
 		});
 		const h = harness(scrubFixture([finished, live]));
-		const code = scrubCommand(
+		const code = await scrubCommand(
 			"resolve",
 			["example-org/repo", "node-9", "--adopted", "node-9b"],
 			{ otp: { statePath: join(h.dir, "otp.json") } } as never,

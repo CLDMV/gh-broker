@@ -5095,12 +5095,12 @@ export class ScrubService implements ScrubVerbs {
 	 * broker has not finished adopting would build on sand. */
 	private requireCreateDone(scope: { chain: ChainRecord }, context: ScrubAudit): number {
 		if (scope.chain.newId === null) throw new ScrubRefusal("the chain has no new id — repo_create runs first", { scrub: context });
-		return scope.chain.newId;
 		if (!scope.chain.create.confirmed)
 			throw new ScrubRefusal(
 				`the create is not confirmed yet — repo_create's quieting has not finished; retry repo_create (it adopts the recorded repo and re-runs the quieting)`,
 				{ scrub: context }
 			);
+		return scope.chain.newId;
 	}
 
 	private async preCheckNumber(

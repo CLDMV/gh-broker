@@ -1645,30 +1645,42 @@ describe("the root commands", () => {
 			scrubFixture([chain({ phase: "finished" }), chain({ newId: 43, oldId: 12, oldName: "example-org/repo", movedOut: {} })])
 		);
 		const logged: string[] = [];
-		const code = scrubCommand("show-snapshot", ["example-org/repo"], { otp: { statePath: join(h.dir, "otp.json") } } as never, {
+		const code = await scrubCommand("show-snapshot", ["example-org/repo"], { otp: { statePath: join(h.dir, "otp.json") } } as never, {
 			...scrubCommandIo(h),
 			log: (line: string) => logged.push(line)
 		});
 		expect(code).toBe(0); // the finished chain was skipped, the live one answered
 		expect(logged.join("\n")).toContain('"takenAt"');
 		const h2 = harness(scrubFixture([chain(), chain({ newId: 43, oldId: 12, oldName: "example-org/repo", movedOut: {} })]));
-		expect(() =>
-			scrubCommand("show-snapshot", ["example-org/repo"], { otp: { statePath: join(h2.dir, "otp.json") } } as never, scrubCommandIo(h2))
+		expect(
+			() =>
+				await scrubCommand(
+					"show-snapshot",
+					["example-org/repo"],
+					{ otp: { statePath: join(h2.dir, "otp.json") } } as never,
+					scrubCommandIo(h2)
+				)
 		).toThrow(/unfinished chains at/);
 	});
 
 	it("show-snapshot prints the snapshot; it refuses without one", () => {
 		const h = harness(scrubFixture([chain()]));
 		const logged: string[] = [];
-		const code = scrubCommand("show-snapshot", ["example-org/repo"], { otp: { statePath: join(h.dir, "otp.json") } } as never, {
+		const code = await scrubCommand("show-snapshot", ["example-org/repo"], { otp: { statePath: join(h.dir, "otp.json") } } as never, {
 			...scrubCommandIo(h),
 			log: (line: string) => logged.push(line)
 		});
 		expect(code).toBe(0);
 		expect(logged.join("\n")).toContain('"takenAt"');
 		const h2 = harness(scrubFixture([chain({ snapshot: null })]));
-		expect(() =>
-			scrubCommand("show-snapshot", ["example-org/repo"], { otp: { statePath: join(h2.dir, "otp.json") } } as never, scrubCommandIo(h2))
+		expect(
+			() =>
+				await scrubCommand(
+					"show-snapshot",
+					["example-org/repo"],
+					{ otp: { statePath: join(h2.dir, "otp.json") } } as never,
+					scrubCommandIo(h2)
+				)
 		).toThrow(/has no snapshot yet/);
 	});
 
@@ -1699,12 +1711,18 @@ describe("the root commands", () => {
 
 	it("retire aborts the chain and refuses one that is already finished", () => {
 		const h = harness(scrubFixture([chain()]));
-		const code = scrubCommand("retire", ["example-org/repo"], { otp: { statePath: join(h.dir, "otp.json") } } as never, scrubCommandIo(h));
+		const code = await scrubCommand(
+			"retire",
+			["example-org/repo"],
+			{ otp: { statePath: join(h.dir, "otp.json") } } as never,
+			scrubCommandIo(h)
+		);
 		expect(code).toBe(0);
 		expect(h.readState().scrubs!["scrub-1"]!.chains[0]!.phase).toBe("aborted");
 		const h2 = harness(scrubFixture([chain({ phase: "finished" })]));
-		expect(() =>
-			scrubCommand("retire", ["example-org/repo"], { otp: { statePath: join(h2.dir, "otp.json") } } as never, scrubCommandIo(h2))
+		expect(
+			() =>
+				await scrubCommand("retire", ["example-org/repo"], { otp: { statePath: join(h2.dir, "otp.json") } } as never, scrubCommandIo(h2))
 		).toThrow(/no unfinished chain/);
 	});
 });
