@@ -443,9 +443,14 @@ describe("repo_delete", () => {
 		const args = await h.reserveConsuming("delete");
 		(h.github.repoDelete as ReturnType<typeof vi.fn>).mockRejectedValueOnce(Object.assign(new Error("Not Found"), { status: 404 }));
 		// The pre-DELETE resolve sees the repo; the follow-up read finds it gone → confirmed.
-		// The pre-DELETE resolve sees the repo (the default identity mock); the follow-up
-		// read finds it gone → confirmed.
-		(h.github.identity as ReturnType<typeof vi.fn>).mockResolvedValueOnce(undefined);
+		// The consume's reads (the reserve ran under the default mock): the §5 check sees
+		// the repo, the TOCTOU re-check sees it, the DELETE's destination resolve sees it
+		// again, and the follow-up read finds it gone → confirmed.
+		(h.github.identity as ReturnType<typeof vi.fn>)
+			.mockResolvedValueOnce({ id: 11, fullName: "example-org/repo" })
+			.mockResolvedValueOnce({ id: 11, fullName: "example-org/repo" })
+			.mockResolvedValueOnce({ id: 11, fullName: "example-org/repo" })
+			.mockResolvedValueOnce(undefined);
 		await expect(h.call(args)).resolves.toBeTruthy();
 		const chain = h.readState().scrubs!["scrub-1"]!.chains[0]!;
 		expect(chain.phase).toBe("deleted");
@@ -525,9 +530,16 @@ describe("repo_delete", () => {
 	it("the consume's crash path: an attempted delete whose GET now 404s confirms without deleting", async () => {
 		const h = harness(chainFixture({ delete: { attempted: iso(T0), confirmed: null } }));
 		const args = await h.reserveConsuming("delete"); // a 200: the retry reserve runs
-		// The consume's reads: the §5 identity sees the repo, the crash check's ID lookup 404s.
-		(h.github.identity as ReturnType<typeof vi.fn>).mockResolvedValueOnce({ id: 11, fullName: "example-org/repo" });
+		// The consume's reads (the reserve ran under the default mock): the §5 check sees
+		// the repo, and the crash check finds it gone → the crash recovery confirms, no
+		// delete. The reads go by the recorded name with the id compared.
+		let seq = 0;
+		(h.github.identity as ReturnType<typeof vi.fn>).mockImplementation(async () => {
+			seq++;
+			return seq <= 1 ? { id: 11, fullName: "example-org/repo" } : undefined;
+		});
 		await expect(h.call(args)).rejects.toThrow(/the crash recovery confirmed it/);
+
 		const chain = h.readState().scrubs!["scrub-1"]!.chains[0]!;
 		expect(chain.phase).toBe("deleted");
 		expect(chain.delete.confirmed).not.toBeNull();
