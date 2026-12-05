@@ -1017,6 +1017,39 @@ describe("retention (design #291 §3a: finished and aborted chains are kept 30 d
 		expect(await store.prune()).toEqual([]);
 	});
 
+	it("a pruned chain's archive survives when another scrub's chain holds the same repo name (round-3 item 6)", async () => {
+		const { statePath } = caseDir();
+		const clock = { t: T0 };
+		const store = new ScrubStore(statePath, () => clock.t, 0);
+		// Scrub A finished its cycle at example-org/repo 31 days ago; scrub B's second cycle
+		// has a live chain at the same name. A prunes, but B's chain appends to the same
+		// archive file — the sweep must not take it.
+		write(statePath, {
+			version: 1,
+			clockFloorMs: T0,
+			cooldownUntilMs: 0,
+			reservation: null,
+			scrubs: {
+				a: {
+					scrubId: "a",
+					tokenHash: "h",
+					holdingLock: null,
+					chains: [chain({ oldId: 11, oldName: "example-org/repo", phase: "finished", finishedAt: iso(T0 - 31 * DAY) })]
+				},
+				b: { scrubId: "b", tokenHash: "h2", holdingLock: null, chains: [chain({ oldId: 11, oldName: "example-org/repo", agent: "other" })] }
+			}
+		});
+		store.read();
+		store.appendArchive("example-org/repo", issue(1));
+		const pruned = await store.prune();
+		expect(pruned).toEqual([{ scrubId: "a", chain: "example-org/repo" }]);
+		expect(existsSync(store.archivePath("example-org/repo"))).toBe(true); // b's chain still appends here
+		const a = readScrubFile(statePath).state.scrubs!.a!.chains;
+		const b = readScrubFile(statePath).state.scrubs!.b!.chains;
+		expect(a).toHaveLength(0); // the finished chain went
+		expect(b).toHaveLength(1); // the live chain stayed
+	});
+
 	it("the sweep rides a scrub call: an expired chain goes on the next action", async () => {
 		const { statePath } = caseDir();
 		const clock = { t: T0 };
