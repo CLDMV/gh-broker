@@ -19,17 +19,17 @@ It runs as a dedicated `gh-broker` system user, holds a read-scoped and a write-
 
 ## ✨ What's New
 
-### Latest: v0.19.0 (November 2026)
+### Latest: v0.19.1 (December 2026)
 
-- **`content_edit_history`.** A new read verb returns the edit revisions GitHub keeps for an issue body, a PR body or a comment, which REST doesn't expose. It takes one item or a batch of up to 25, and caps each diff and the call's total output. It's meant for scanning old text out of revisions before a repository goes public, and for checking that deleted revisions are gone.
-- [View full v0.19.0 Changelog](https://github.com/CLDMV/gh-broker/blob/master/docs/changelog/v0/v0.19.0.md)
+- **Dev tooling.** `@cldmv/configs` 1.6.0, `@cldmv/fix-headers` 2.6.3 and `@cldmv/vitest-runner` 1.11.6. No change to the daemon or the CLI.
+- [View full v0.19.1 Changelog](https://github.com/CLDMV/gh-broker/blob/master/docs/changelog/v0/v0.19.1.md)
 
 ### Recent Releases
 
+- **v0.19.0** (November 2026) — `content_edit_history`, a read verb for the edit revisions GitHub keeps on issue bodies, PR bodies and comments ([Changelog](https://github.com/CLDMV/gh-broker/blob/master/docs/changelog/v0/v0.19.0.md))
 - **v0.18.0** (November 2026) — a CommonJS entry, and `dist/` built one file per module instead of bundled, with `gh-broker upgrade` deploying the runtime `node_modules` ([Changelog](https://github.com/CLDMV/gh-broker/blob/master/docs/changelog/v0/v0.18.0.md))
 - **v0.17.2** (November 2026) — a session on its own `CLAUDE_CONFIG_DIR` only gets that folder's broker key, and is skipped with the `agent sync --claude-config` fix when it has none ([Changelog](https://github.com/CLDMV/gh-broker/blob/master/docs/changelog/v0/v0.17.2.md))
 - **v0.17.1** (November 2026) — panes already on the connect bridge print `on the connect bridge (nothing to do)` instead of `skipped` ([Changelog](https://github.com/CLDMV/gh-broker/blob/master/docs/changelog/v0/v0.17.1.md))
-- **v0.17.0** (November 2026) — `agent reconnect` leaves sessions on the connect bridge alone, names each pane's tmux session and folder, and takes `--session` ([Changelog](https://github.com/CLDMV/gh-broker/blob/master/docs/changelog/v0/v0.17.0.md))
 
 📚 For the complete version history, see the [docs/changelog/](https://github.com/CLDMV/gh-broker/tree/master/docs/changelog/) folder.
 
