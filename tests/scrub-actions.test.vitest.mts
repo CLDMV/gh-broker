@@ -1413,3 +1413,154 @@ describe("session_close", () => {
 		);
 	});
 });
+
+describe("the marker writes under the store mutex (review item 7)", () => {
+	/** Two chains of one scrub, one agent each, both in snapshotted with a live session. */
+	const twoChains = (): ScrubState =>
+		scrubFixture([
+			chainFixture(),
+			chainFixture({
+				oldId: 12,
+				oldName: "example-org/other",
+				agent: "other",
+				sessions: [
+					{
+						openedAt: iso(T0),
+						expiresAt: iso(T0 + 4_965_000),
+						declared: { transfersOut: 5, holdingMeta: 2, snapshot: 2, abortTransfers: 5 },
+						remaining: { transfersOut: 5, holdingMeta: 2, snapshot: 2, abortTransfers: 5 },
+						globalShare: 500
+					}
+				]
+			})
+		]);
+
+	const deferred = <T,>(): [Promise<T>, (value: T) => void] => {
+		let release!: (value: T) => void;
+		const promise = new Promise<T>((resolve) => {
+			release = resolve;
+		});
+		return [promise, release];
+	};
+
+	it("two overlapping phase changes: the marker reflects both moves, in append order, and never regresses", async () => {
+		const h = harness(twoChains());
+		// The marker as it stands on holding, with real sha semantics.
+		const initial = {
+			scrubId: "scrub-1",
+			tokenHash: hashToken("tok-1"),
+			chains: [
+				{ repo: "example-org/repo", phase: "snapshotted" },
+				{ repo: "example-org/other", phase: "snapshotted" }
+			]
+		};
+		const marker: { content: typeof initial; sha: string } = { content: initial, sha: "m0" };
+		let seq = 1;
+		const puts: Array<{ content: typeof initial; sha: string | undefined }> = [];
+		(h.github.holdingMarker as ReturnType<typeof vi.fn>).mockImplementation(async () => ({ sha: marker.sha, content: marker.content }));
+		(h.github.writeHoldingMarker as ReturnType<typeof vi.fn>).mockImplementation(async (content: typeof initial, sha?: string) => {
+			if (marker.content && sha !== marker.sha) throw Object.assign(new Error("412 sha mismatch"), { status: 409 });
+			marker.content = content;
+			marker.sha = `m${seq++}`;
+			puts.push({ content, sha });
+		});
+		// Each chain's zero-issues read parks on its own gate, so the two sections interleave.
+		const [gateA, releaseA] = deferred<{ count: number }>();
+		const [gateB, releaseB] = deferred<{ count: number }>();
+		(h.github.allIssues as ReturnType<typeof vi.fn>).mockImplementation(async (fullName: string) =>
+			fullName === "example-org/repo" ? gateA : gateB
+		);
+		// A's marker GET parks until B's whole flow has landed: A's content was built before
+		// B's move committed, and A's write must not lower B's phase.
+		let releaseAGet!: () => void;
+		const aGetParked = new Promise<void>((resolve) => {
+			releaseAGet = resolve;
+		});
+		let parkedGet = false;
+		(h.github.holdingMarker as ReturnType<typeof vi.fn>).mockImplementationOnce(async () => {
+			parkedGet = true;
+			await aGetParked;
+			return { sha: marker.sha, content: marker.content };
+		});
+		const pa = h.call(actionArgs({ action: "issue_transfer_out" }), h.caller);
+		const pb = h.call(actionArgs({ action: "issue_transfer_out" }), { user: "other", connection: "c9a8b7c6d5e4f3a2" });
+		await releaseA({ count: 0 });
+		await new Promise<void>((r) => {
+			const tick = (): void => (parkedGet ? r() : setTimeout(tick, 5));
+			tick();
+		});
+		await releaseB({ count: 0 });
+		await pb;
+		releaseAGet();
+		await pa;
+		// Both chains moved-out, in the store's append order — A's late write carried B's
+		// newer phase instead of regressing it.
+		expect(marker.content.chains).toEqual([
+			{ repo: "example-org/repo", phase: "moved-out" },
+			{ repo: "example-org/other", phase: "moved-out" }
+		]);
+		for (const put of puts) expect(put.content.chains).toEqual(marker.content.chains);
+	});
+
+	it("a 409 re-reads the sha and rebuilds from the store's current state", async () => {
+		const h = harness(twoChains());
+		const initial = {
+			scrubId: "scrub-1",
+			tokenHash: hashToken("tok-1"),
+			chains: [
+				{ repo: "example-org/repo", phase: "snapshotted" },
+				{ repo: "example-org/other", phase: "snapshotted" }
+			]
+		};
+		const marker: { content: typeof initial; sha: string } = { content: initial, sha: "m0" };
+		let seq = 1;
+		const puts: Array<{ content: typeof initial; sha: string | undefined }> = [];
+		(h.github.holdingMarker as ReturnType<typeof vi.fn>).mockImplementation(async () => ({ sha: marker.sha, content: marker.content }));
+		// A's PUT parks BEFORE the sha check, so the check sees the marker as B left it: the
+		// write conflicts, and the rebuild that follows must land the current state.
+		let releaseAPut!: () => void;
+		const aPutParked = new Promise<void>((resolve) => {
+			releaseAPut = resolve;
+		});
+		let parkedPut = false;
+		(h.github.writeHoldingMarker as ReturnType<typeof vi.fn>).mockImplementation(async (content: typeof initial, sha?: string) => {
+			if (!parkedPut) {
+				parkedPut = true;
+				await aPutParked;
+			}
+			if (marker.content && sha !== marker.sha) throw Object.assign(new Error("409 sha mismatch"), { status: 409 });
+			marker.content = content;
+			marker.sha = `m${seq++}`;
+			puts.push({ content, sha });
+		});
+		const [gateA, releaseA] = deferred<{ count: number }>();
+		const [gateB, releaseB] = deferred<{ count: number }>();
+		(h.github.allIssues as ReturnType<typeof vi.fn>).mockImplementation(async (fullName: string) =>
+			fullName === "example-org/repo" ? gateA : gateB
+		);
+		const pa = h.call(actionArgs({ action: "issue_transfer_out" }), h.caller);
+		const pb = h.call(actionArgs({ action: "issue_transfer_out" }), { user: "other", connection: "c9a8b7c6d5e4f3a2" });
+		await releaseA({ count: 0 });
+		await new Promise<void>((r) => {
+			const tick = (): void => (parkedPut ? r() : setTimeout(tick, 5));
+			tick();
+		});
+		await releaseB({ count: 0 });
+		await pb;
+		expect(marker.content.chains).toEqual([
+			{ repo: "example-org/repo", phase: "moved-out" },
+			{ repo: "example-org/other", phase: "moved-out" }
+		]);
+		releaseAPut();
+		await pa;
+		// The rebuilt write landed with the CURRENT sha and both moves — the stale content
+		// never overwrote B's phase.
+		const last = puts.at(-1)!;
+		expect(last.sha).toBe("m2");
+		expect(last.content.chains).toEqual([
+			{ repo: "example-org/repo", phase: "moved-out" },
+			{ repo: "example-org/other", phase: "moved-out" }
+		]);
+		expect(marker.content.chains).toEqual(last.content.chains);
+	});
+});
