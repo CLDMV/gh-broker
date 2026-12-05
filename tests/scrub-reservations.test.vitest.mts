@@ -93,6 +93,7 @@ function harness() {
 			return undefined;
 		}),
 		maxIssueNumber: vi.fn(async () => 7),
+		pullCount: vi.fn(async () => 0),
 		destructionSet: vi.fn(async () => READ_SET()),
 		holdingIssues: vi.fn(async () => 0),
 		holdingMarker: vi.fn(async () => undefined),

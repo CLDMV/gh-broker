@@ -94,6 +94,10 @@ export interface ScrubGithub {
 	 * issues behind would destroy them), PRs excluded, and the lowest issue's number (a
 	 * transfer-out picks it). Throws on a failed or over-cap read. */
 	allIssues(fullName: string): Promise<{ count: number; lowest: number | undefined }>;
+	/** The repo's PR count, open and closed (design #291 §4c, PC's adoption: the emptiness
+	 * is zero issues AND PRs — the issues read deliberately skips PRs, which §5's
+	 * zero-issue delete check wants). */
+	pullCount(fullName: string): Promise<number>;
 	/** An issue's node id, its repository's numeric database id and its creation time (the
 	 * adoption key). design #291 §4b: the broker reads the node and requires its repository
 	 * id = the old id. */
@@ -439,6 +443,10 @@ export function scrubGithub(octokit: () => Octokit, holdingRepo: string, opts: {
 		allIssues: (fullName) => {
 			const { owner, repo } = split(fullName);
 			return allIssuesOf(octokit(), owner, repo, signal());
+		},
+		pullCount: (fullName) => {
+			const { owner, repo } = split(fullName);
+			return pullCountOf(octokit(), owner, repo, signal());
 		},
 		issueNode: (fullName, issueNumber) => {
 			const { owner, repo } = split(fullName);
@@ -1124,6 +1132,26 @@ async function allIssuesOf(
 			lowest = lowest === undefined ? item.number : Math.min(lowest, item.number);
 		}
 		if (data.length < 100) return { count, lowest };
+	}
+}
+
+/** The repo's PR count over EVERY pull request (open and closed — PC's adoption needs
+ * zero PRs as much as zero issues), paginated like allIssuesOf. The REST pulls list's
+ * item shape is not read beyond its number, so the count stays a count. */
+async function pullCountOf(octokit: Octokit, owner: string, repo: string, signal: { signal?: AbortSignal } | undefined): Promise<number> {
+	let count = 0;
+	for (let page = 1; ; page++) {
+		const res = await req(octokit, "GET /repos/{owner}/{repo}/pulls", {
+			owner,
+			repo,
+			state: "all",
+			per_page: 100,
+			page,
+			...withSignal(signal)
+		});
+		const data = Array.isArray(res.data) ? res.data : [];
+		for (const item of data) if (typeof item.number === "number") count++;
+		if (data.length < 100) return count;
 	}
 }
 

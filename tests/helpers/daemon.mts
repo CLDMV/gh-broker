@@ -130,10 +130,6 @@ export function daemonEnv(dir: string, extra: Record<string, string> = {}): Reco
 		// The test hooks are armed for every spawned daemon (round-2 review item 6): the
 		// crash points, the fake API base and the group-file override only exist here.
 		GH_BROKER_SCRUB_TEST_HOOKS: "1",
-		// The create attempt's window (design #291 §4, PC) runs to the attempt's time plus
-		// this timeout plus 30 s of skew: a wide timeout keeps a crash retry's continuation
-		// (a step-boundary wait of up to 30 s) comfortably inside it.
-		GH_BROKER_SCRUB_TIMEOUT_MS: "120000",
 		GH_BROKER_CONFIG: join(dir, "config.json"),
 		GH_BROKER_SECRETS: join(dir, "secrets.json"),
 		GH_BROKER_CONFIG_DIR: dir,
