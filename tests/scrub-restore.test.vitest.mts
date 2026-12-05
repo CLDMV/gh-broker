@@ -277,7 +277,20 @@ function githubMock(over: Partial<ScrubGithub> = {}): ScrubGithub {
 	return base;
 }
 
-function harness(seedState: ScrubState | undefined = scrubFixture([chain()]), gh: Partial<ScrubGithub> = {}, dispatch: unknown[] = []) {
+/** A recording pacer (round-5 M4): the webhook-activation slot test counts its acquires. */
+class CountingPacer {
+	acquires = 0;
+	async acquire(): Promise<void> {
+		this.acquires++;
+	}
+}
+
+function harness(
+	seedState: ScrubState | undefined = scrubFixture([chain()]),
+	gh: Partial<ScrubGithub> = {},
+	dispatch: unknown[] = [],
+	pacer?: CountingPacer
+) {
 	const dir = mkdtempSync(join(ROOT, `case-${n++}-`));
 	const statePath = join(dir, "scrub-state.json");
 	const clock = { t: T0 };
@@ -305,7 +318,8 @@ function harness(seedState: ScrubState | undefined = scrubFixture([chain()]), gh
 			now: () => clock.t,
 			sleep: async () => {},
 			holdingRepo: "example-org/holding",
-			dispatch: dispatch as never
+			dispatch: dispatch as never,
+			pacer
 		}
 	);
 	const call = async (args: Record<string, unknown>) => (await service.handle({ scrubToken: "tok-1", ...args }, caller)).result;
@@ -895,9 +909,17 @@ describe("settings_restore", () => {
 		// A hook WITHOUT a secret and active in the snapshot is switched on (PATCHed).
 		const noSecret = JSON.parse(JSON.stringify(snapshot()));
 		delete noSecret.kinds.webhooks[0].config.secret;
-		const h2 = harness(scrubFixture([chain({ ...mkChain(), snapshot: noSecret })]), { createWebhook: vi.fn(async () => ({ id: 501 })) });
+		const pacer = new CountingPacer();
+		const h2 = harness(
+			scrubFixture([chain({ ...mkChain(), snapshot: noSecret })]),
+			{ createWebhook: vi.fn(async () => ({ id: 501 })) },
+			[],
+			pacer
+		);
 		await h2.call(actionArgs({ action: "settings_restore", kinds: ["webhooks"] }));
 		expect(h2.github.updateWebhook).toHaveBeenCalledWith("example-org/repo", 501, { active: true });
+		// The create and the activation are TWO upstream writes: two pacer slots (round-5 M4).
+		expect(pacer.acquires).toBe(2);
 		// A PRE-EXISTING hook with a matching config is left exactly as it is — its active
 		// is the operator's, never ours to flip — and the leave-alone is recorded.
 		const h3 = harness(scrubFixture([chain(mkChain())]), {

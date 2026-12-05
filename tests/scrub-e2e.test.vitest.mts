@@ -263,12 +263,15 @@ describe("the two-agent e2e over real sockets (design #291 §9)", () => {
 			expect(chain.phase).toBe("finished");
 
 			// The chain's own nonce never appeared in any request body the broker sent
-			// (round-4 L11): the walk markers carry the authenticator, the create markers
-			// carry the per-ATTEMPT nonces — never the chain's secret.
+			// (round-4 L11, round-5 M4): the walk markers carry the authenticator, the
+			// create markers carry the per-ATTEMPT nonces — never the chain's secret. The
+			// bodies are recorded WHOLE, so a marker at the end of a long body is scanned:
+			// the rebuild's body below is deliberately long, and its marker sits after it.
 			const nonce = (chain as unknown as { nonce: string }).nonce;
 			expect(nonce).toMatch(/^[0-9a-f]{32}$/);
 			const bodies = fake.requests.filter((r) => /POST|PATCH|PUT|DELETE/i.test(r));
 			expect(bodies.length).toBeGreaterThan(0);
+			expect(bodies.some((b) => b.includes("the one issue"))).toBe(true); // the long body is in the scan
 			for (const body of bodies) expect(body).not.toContain(nonce);
 
 			await b.close();

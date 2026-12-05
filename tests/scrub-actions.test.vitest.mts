@@ -1025,6 +1025,18 @@ describe("lock_release", () => {
 		expect(h.github.deleteHoldingMarker).toHaveBeenCalledWith("m1");
 	});
 
+	it("the marker delete's retry takes its own pacer slot (round-5 M4)", async () => {
+		const pacer = new CountingPacer(() => T0);
+		const h = harness(scrubFixture([chainFixture({ phase: "aborted" })]), pacer);
+		// The first delete fails, the retry lands: two upstream writes, two slots.
+		(h.github.deleteHoldingMarker as ReturnType<typeof vi.fn>)
+			.mockRejectedValueOnce(Object.assign(new Error("boom"), { status: 500 }))
+			.mockResolvedValueOnce(undefined);
+		await h.call(actionArgs({ action: "lock_release" }));
+		expect(h.github.deleteHoldingMarker).toHaveBeenCalledTimes(2);
+		expect(pacer.acquires).toBe(2); // exactly the two deletes: nothing else in the flow writes
+	});
+
 	it("refuses while holding has issues or a chain is unfinished", async () => {
 		const h = harness(scrubFixture([chainFixture({ phase: "aborted" })]));
 		(h.github.holdingIssues as ReturnType<typeof vi.fn>).mockResolvedValueOnce(3);

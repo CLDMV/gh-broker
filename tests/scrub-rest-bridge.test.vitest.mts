@@ -57,38 +57,49 @@ describe("the typed REST bridge is binding", () => {
 		// item 6: by text, never by line — a second cast on an allowed line fails). Each
 		// exists because TypeScript cannot prove a claim the code makes; the gate names
 		// them so the list cannot grow silently, and a site whose cast is gone is pruned.
-		const NAMED_SITES: Array<{ file: string; text: string; reason: string }> = [
+		const NAMED_SITES: Array<{
+			file: string;
+			text: string;
+			reason: string;
+			/** The expected count of casts in this file matching a site (round-5 L1: hard-coded, so a second identical cast in the same file cannot hide behind the derived total). */ count: number;
+		}> = [
 			{
 				file: "src/scrub/narrow.ts",
 				text: "Object.keys(value) as Array<keyof T>",
+				count: 1,
 				reason:
 					"keysOf: Object.keys returns string[] and TypeScript cannot prove the keys are keyof T even though they are - the one Object.keys claim, hoisted here with its reason"
 			},
 			{
 				file: "src/core/verbs/scrub/rest.ts",
 				text: 'octokit.request as <R2 extends keyof Endpoints>( route: R2, params: Endpoints[R2]["parameters"] & SignalOption ) => Promise<Endpoints[R2]["response"]>',
+				count: 1,
 				reason:
 					"the typed bridge: octokit.request's overload map cannot express the generic (route, params) => response shape this wrapper gives the seams"
 			},
 			{
 				file: "src/core/verbs/scrub/rest.ts",
 				text: '{ ...params, per_page: 100 as const, page, ...withSignal(signal) } as Endpoints[R]["parameters"] & SignalOption',
+				count: 1,
 				reason:
 					"the typed bridge's collectList: TypeScript cannot prove a spread of the generic Endpoints[R] parameters still satisfies that same generic type"
 			},
 			{
 				file: "src/core/verbs/scrub/rest.ts",
 				text: "res.data as Item[]",
+				count: 1,
 				reason: "the typed bridge's collectList: the route's data is the item array by the bridge's own list-route contract"
 			},
 			{
 				file: "src/core/verbs/scrub/snapshot.ts",
 				text: '{ ...params, per_page: PAGE, page, ...withSignal(opts) } as Endpoints[R]["parameters"] & SignalOption',
+				count: 1,
 				reason: "the snapshot's collect: the same generic spread as collectList"
 			},
 			{
 				file: "src/core/verbs/scrub/destruction.ts",
 				text: '{ ...params, per_page: PAGE, page } as Endpoints[R]["parameters"] & SignalOption',
+				count: 1,
 				reason: "the destruction walk's collect: the same generic spread as collectList"
 			}
 		];
@@ -131,17 +142,25 @@ describe("the typed REST bridge is binding", () => {
 			// Every named site must still exist (the list cannot outlive its casts): the
 			// file's own AST must carry a cast with the site's EXACT text, and the expected
 			// count per file keeps the list from drifting silently.
+			// Round-5 L1: the expected count per site is HARD-CODED on the site, and the
+			// file's total of matching casts must equal the sum — a second identical cast in
+			// the same file pushes the total above it and fails the gate, and a removed one
+			// pulls it below.
 			const perFile = new Map<string, number>();
-			for (const site of NAMED_SITES.filter((s) => s.file === rel)) perFile.set(site.file, (perFile.get(site.file) ?? 0) + 1);
-			for (const [file, expected] of perFile) {
-				const present = NAMED_SITES.filter((s) => s.file === file).filter((s) => casts.some((text) => flat(text) === flat(s.text))).length;
-				if (present < expected)
+			for (const site of NAMED_SITES.filter((s) => s.file === rel)) perFile.set(site.file, (perFile.get(site.file) ?? 0) + site.count);
+			for (const site of NAMED_SITES.filter((s) => s.file === rel)) {
+				const present = casts.filter((text) => flat(text) === flat(site.text)).length;
+				if (present !== site.count)
 					violations.push(
-						`${file}: ${expected - present} named cast(s) are gone (${NAMED_SITES.filter((s) => s.file === file)
-							.filter((s) => !casts.some((text) => flat(text) === flat(s.text)))
-							.map((s) => s.text.slice(0, 50))
-							.join("; ")}) — prune the site from the gate`
+						`${site.file}: the site ${site.text.slice(0, 50)} appears ${present} time(s), expected ${site.count} — ${
+							present > site.count ? "name the new cast as its own site" : "prune the site from the gate"
+						}`
 					);
+			}
+			for (const [file, expected] of perFile) {
+				const total = casts.filter((text) => NAMED_SITES.some((s) => s.file === file && flat(text) === flat(s.text))).length;
+				if (total !== expected)
+					violations.push(`${file}: ${total} named-site cast(s) present, expected ${expected} — reconcile the sites' counts`);
 			}
 		}
 		expect(violations).toEqual([]);
