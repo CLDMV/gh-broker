@@ -426,6 +426,23 @@ describe("issue_rebuild", () => {
 		expect(h2.readState().scrubs!["scrub-1"]!.chains[0]!.halt).toMatchObject({ kind: "foreign" });
 	});
 
+	it("a marker COPIED from another number is not ours (round-2 item 4): the authenticator is bound to the number", async () => {
+		const h = harness(scrubFixture([chainFixture({ movedOut: { "node-1": { originalNumber: 1, resolution: "in-holding" } } })]));
+		// The body carries a VALID authenticator — but computed for #2, pasted onto #1.
+		(h.github.issueAt as ReturnType<typeof vi.fn>).mockResolvedValue({
+			gone: false,
+			nodeId: "new-copied",
+			id: 904,
+			number: 1,
+			body: `the body\n\n<!-- repo-scrub rebuild example-org/repo 1 ${markerAuth("rebuild", "example-org/repo", 2)} -->`,
+			createdAt: iso(T0 + 60_000)
+		});
+		await expect(h.call(actionArgs({ action: "issue_rebuild", original_number: 1, title: "t", body: "b" }))).rejects.toThrow(
+			/not ours \(a foreign issue took the number\)/
+		);
+		expect(h.readState().scrubs!["scrub-1"]!.chains[0]!.halt).toMatchObject({ kind: "foreign" });
+	});
+
 	it("a landed number that doesn't match halts with the rebuild's intent recorded", async () => {
 		const h = harness(scrubFixture([chainFixture({ movedOut: { "node-1": { originalNumber: 1, resolution: "in-holding" } } })]));
 		(h.github.createIssue as ReturnType<typeof vi.fn>).mockResolvedValue({ nodeId: "new-x", number: 4 });
