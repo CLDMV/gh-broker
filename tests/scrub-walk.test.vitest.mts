@@ -160,6 +160,7 @@ function harness(seedState: ScrubState | undefined = scrubFixture([chainFixture(
 	const gate = { authorizeOnce: vi.fn(() => ({ otp: "single-use" as const })), lastScrubStep: vi.fn(() => 4242) };
 	const github: ScrubGithub = {
 		identity: vi.fn(async () => ({ id: 42, fullName: "example-org/repo" })), // the live id is the new id
+		runState: vi.fn(async () => ({ status: "completed", conclusion: "success" })),
 		maxIssueNumber: vi.fn(async () => 7),
 		destructionSet: vi.fn(async () => READ_SET()),
 		readSnapshot: vi.fn(async () => ({
@@ -195,6 +196,7 @@ function harness(seedState: ScrubState | undefined = scrubFixture([chainFixture(
 		setRepoMeta: vi.fn(async () => {}),
 		setActionsPermissions: vi.fn(async () => undefined),
 		setRepoFeatures: vi.fn(async () => undefined),
+		setMergeSettings: vi.fn(async () => undefined),
 		setSecurityUpdates: vi.fn(async () => undefined),
 		setVulnerabilityAlerts: vi.fn(async () => undefined),
 		commitCount: vi.fn(async () => 0),
@@ -349,7 +351,13 @@ describe("the pacer counts every upstream write (round-4 M-B)", () => {
 				chainFixture({
 					phase: "deleted",
 					delete: { attempted: iso(T0), confirmed: iso(T0) },
-					movedOut: { "node-1": { originalNumber: 1, resolution: "in-holding", createdAt: iso(T0) } }
+					movedOut: { "node-1": { originalNumber: 1, resolution: "in-holding", createdAt: iso(T0) } },
+					snapshot: {
+						takenAt: iso(T0),
+						kinds: { labels: [], milestones: [] },
+						issueState: { "1": { locked: true, pinned: false, activeLockReason: "off-topic" } },
+						orgSecretAccess: { actions: [], dependabot: [], variables: [] }
+					}
 				})
 			]),
 			pacer
@@ -371,15 +379,40 @@ describe("the pacer counts every upstream write (round-4 M-B)", () => {
 		(h.github.pullCount as ReturnType<typeof vi.fn>).mockResolvedValue(0);
 		await h.call(actionArgs({ action: "repo_create" }));
 		expect(h.readState().scrubs!["scrub-1"]!.chains[0]!.phase).toBe("created");
-		// The walk: a rebuild (two writes) and a holding delete (one). The transfer out and
-		// the delete consume live earlier in the chain (the moved-out phase) and take their
-		// own slots there; their files' tests cover them.
+		// The walk: a rebuild (two writes), a relink's lock (one), and a holding delete (one).
+		// The transfer out and the delete consume live earlier in the chain (the moved-out
+		// phase) and take their own slots there; their files' tests cover them.
 		(h.github.issueNode as ReturnType<typeof vi.fn>).mockResolvedValue({ nodeId: "node-1", repoId: 11, createdAt: iso(T0) });
 		await h.call(actionArgs({ action: "issue_rebuild", original_number: 1, title: "t", body: "b" })); // createIssue + writeHoldingMarker
+		await h.call(actionArgs({ action: "relink", original: 1, field: "lock" })); // lockIssue (round-7 L4)
 		await h.call(actionArgs({ action: "holding_delete", node: "node-1" })); // deleteIssue
 		// Every upstream write took exactly one pacer slot, and nothing else did.
 		expect(writes).toBeGreaterThan(0);
 		expect(pacer.acquires).toBe(writes);
+		expect(h.github.lockIssue).toHaveBeenCalledWith("example-org/repo", 1, "off-topic");
+	});
+
+	it("the settings restore's merge kind drives setMergeSettings with its own slot (round-7 L4)", async () => {
+		const pacer = new CountingPacer();
+		const h = harness(
+			scrubFixture([
+				chainFixture({
+					phase: "walked",
+					onboarding: { workflow: "org-onboarding.yml", repo: "org/tools", runId: 5, bound: true, dispatchedAt: iso(T0) },
+					snapshot: {
+						takenAt: iso(T0),
+						kinds: { labels: [], milestones: [], merge: { allow_squash_merge: true } },
+						issueState: {},
+						orgSecretAccess: { actions: [], dependabot: [], variables: [] }
+					}
+				})
+			]),
+			pacer
+		);
+		(h.github.runState as ReturnType<typeof vi.fn>).mockResolvedValue({ status: "completed", conclusion: "success" });
+		await h.call(actionArgs({ action: "settings_restore", kinds: ["merge"] }));
+		expect(h.github.setMergeSettings).toHaveBeenCalledWith("example-org/repo", { allow_squash_merge: true });
+		expect(pacer.acquires).toBe(1); // exactly one write, exactly one slot
 	});
 });
 

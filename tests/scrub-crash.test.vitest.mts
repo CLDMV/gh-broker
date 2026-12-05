@@ -811,8 +811,9 @@ describe("the test hooks are gated (round-2 item 6)", () => {
 			// signal, so an empty scrub-read list can't just mean the daemon exited first):
 			// its failure against the fake token is the unresolved line the daemon prints.
 			expect(lines).toMatch(/could not be resolved to repo ids/);
-			// And no id resolution ever hit the fake (the API base override was ignored —
-			// asserted without depending on any live call's outcome).
+			// And no id resolution ever hit the fake (the API base override was ignored — the
+			// positive signal above proves the resolution ran, so an empty list here is
+			// meaningful, not just an early exit).
 			const scrubReads = fake.requests.filter((r) => r.startsWith("GET /repos/example-org/example"));
 			expect(scrubReads).toEqual([]);
 		} finally {
