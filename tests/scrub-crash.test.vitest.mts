@@ -786,10 +786,11 @@ describe("the test hooks are gated (round-2 item 6)", () => {
 		// from /etc/group — none exist in the pod, the daemon serves nothing and exits
 		// ("no agents registered"). Had the override been honoured, the harness's own group
 		// file would have registered the agents and the sockets come up. The scrub octokit
-		// keeps api.github.com for the same reason: the id resolution fails against the
-		// REAL GitHub with the harness's fake credential (an unauthenticated 401) and the
-		// fake never sees a scrub-repo read. The crash point (armed too) is a dead letter —
-		// the daemon's exit is the group lookup's, not a hang.
+		// keeps api.github.com for the same reason: the id resolution NEVER hits the fake
+		// (asserted from the fake's own request log — no live-call outcome is asserted
+		// on), so had the base override been honoured the fake would show the reads. The
+		// crash point (armed too) is a dead letter — the daemon's exit is the group
+		// lookup's, not a hang.
 		const fake = new FakeGitHub();
 		await fake.listen();
 		const dir = join(ROOT, `case-hooks-off-${n++}`);
@@ -806,8 +807,8 @@ describe("the test hooks are gated (round-2 item 6)", () => {
 			await expect(awaitSockets(daemon)).rejects.toThrow(/the daemon exited before listening/);
 			const lines = daemon.lines.join("\n");
 			expect(lines).toMatch(/no agents registered/); // the group-file override was ignored
-			expect(lines).toMatch(/could not be resolved to repo ids/); // the API base override was ignored
-			// The id resolution never hit the fake.
+			// The id resolution never hit the fake (the API base override was ignored —
+			// asserted without depending on any live call's outcome).
 			const scrubReads = fake.requests.filter((r) => r.startsWith("GET /repos/example-org/example"));
 			expect(scrubReads).toEqual([]);
 		} finally {

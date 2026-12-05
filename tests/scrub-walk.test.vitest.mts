@@ -291,17 +291,53 @@ afterAll(() => {
 });
 
 describe("the pacer counts every upstream write (round-4 M-B)", () => {
-	/** The flow's write members, each needing exactly one pacer slot. */
+	/**
+	 * EVERY write member the flow can touch (round-5 M4): the wrapper covers the whole
+	 * set, so a GitHub write that runs without a pacer slot fails the test — not only the
+	 * nine this flow happens to exercise. The create leg is FIVE writes (the fixture is
+	 * already proven, so the POST never fires): the quieting's four and the restore.
+	 */
 	const WRITES = [
 		"writeHoldingMarker",
+		"deleteHoldingMarker",
 		"createIssue",
 		"deleteIssue",
+		"transferIssueToHolding",
+		"transferNode",
 		"repoCreate",
-		"setActionsPermissions",
+		"repoDelete",
+		"setRepoMeta",
 		"setRepoFeatures",
+		"setDefaultBranch",
+		"setActionsPermissions",
+		"setSelectedActions",
 		"setSecurityUpdates",
 		"setVulnerabilityAlerts",
-		"setRepoMeta"
+		"setCustomProperties",
+		"createVariable",
+		"updateVariable",
+		"createEnvironment",
+		"createEnvironmentVariable",
+		"createDeploymentBranchPolicy",
+		"createWebhook",
+		"updateWebhook",
+		"addCollaborator",
+		"addTeam",
+		"grantOrgSecretRepo",
+		"dispatchWorkflow",
+		"createLabel",
+		"createMilestone",
+		"createHoldingLabel",
+		"createHoldingMilestone",
+		"addComment",
+		"setIssueBody",
+		"setCommentBody",
+		"setIssueState",
+		"setLabels",
+		"setMilestone",
+		"pinIssue",
+		"addSubIssue",
+		"setIssueType"
 	] as const;
 
 	it("slots equal upstream writes over the create-and-walk flow", async () => {
