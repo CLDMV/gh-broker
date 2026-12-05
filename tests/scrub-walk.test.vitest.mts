@@ -140,7 +140,16 @@ const scrubFixture = (chains: ChainRecord[]): ScrubState => ({
 	}
 });
 
-function harness(seedState: ScrubState | undefined = scrubFixture([chainFixture()])) {
+/** A counting pacer (round-4 M-B's test): every acquire is counted, so a flow can assert
+ * slots == upstream writes. */
+class CountingPacer {
+	acquires = 0;
+	async acquire(): Promise<void> {
+		this.acquires++;
+	}
+}
+
+function harness(seedState: ScrubState | undefined = scrubFixture([chainFixture()]), pacer?: CountingPacer) {
 	const dir = mkdtempSync(join(ROOT, `case-${n++}-`));
 	const statePath = join(dir, "scrub-state.json");
 	const clock = { t: T0 };
@@ -184,7 +193,11 @@ function harness(seedState: ScrubState | undefined = scrubFixture([chainFixture(
 		repoDelete: vi.fn(async () => {}),
 		repoFacts: vi.fn(async () => ({ id: 42, fullName: "example-org/repo", private: true, createdAt: iso(T0), description: null })),
 		setRepoMeta: vi.fn(async () => {}),
-		quietRepo: vi.fn(async () => {}),
+		setActionsPermissions: vi.fn(async () => undefined),
+		setRepoFeatures: vi.fn(async () => undefined),
+		setSecurityUpdates: vi.fn(async () => undefined),
+		setVulnerabilityAlerts: vi.fn(async () => undefined),
+		commitCount: vi.fn(async () => 0),
 		repoCreate: vi.fn(async () => ({ id: 42, fullName: "example-org/repo" })),
 		issueAt: vi.fn(async () => undefined), // every number is free: the walk proceeds
 		createIssue: vi.fn(async (_fullName: string, title: string) => ({ nodeId: `new-${title.slice(0, 8)}`, number: 1 })),
@@ -227,7 +240,14 @@ function harness(seedState: ScrubState | undefined = scrubFixture([chainFixture(
 		store,
 		() => repoIds,
 		() => undefined,
-		{ gate, github, now: () => clock.t, sleep, holdingRepo: "example-org/holding" }
+		{
+			gate,
+			github,
+			now: () => clock.t,
+			sleep,
+			holdingRepo: "example-org/holding",
+			pacer
+		}
 	);
 	const caller = { user: "repo", connection: "c1a2b3c4d5e6f7a8" };
 	const call = (args: Record<string, unknown>, who: { user: string; connection?: string } = caller): Promise<unknown> =>
@@ -238,7 +258,7 @@ function harness(seedState: ScrubState | undefined = scrubFixture([chainFixture(
 	};
 	if (seedState !== undefined) seed(seedState);
 	const readState = (): ScrubState => readScrubFile(statePath).state;
-	return { dir, statePath, clock, store, sleep, gate, github, service, caller, call, seed, readState };
+	return { dir, statePath, clock, store, sleep, gate, github, service, caller, call, seed, readState, pacer };
 }
 
 const actionArgs = (over: Record<string, unknown> = {}): Record<string, unknown> => ({ scrubToken: "tok-1", ...over });
@@ -268,6 +288,66 @@ afterEach(() => {
 });
 afterAll(() => {
 	rmSync(ROOT, { recursive: true, force: true });
+});
+
+describe("the pacer counts every upstream write (round-4 M-B)", () => {
+	/** The flow's write members, each needing exactly one pacer slot. */
+	const WRITES = [
+		"writeHoldingMarker",
+		"createIssue",
+		"deleteIssue",
+		"repoCreate",
+		"setActionsPermissions",
+		"setRepoFeatures",
+		"setSecurityUpdates",
+		"setVulnerabilityAlerts",
+		"setRepoMeta"
+	] as const;
+
+	it("slots equal upstream writes over the create-and-walk flow", async () => {
+		const pacer = new CountingPacer();
+		const h = harness(
+			scrubFixture([
+				chainFixture({
+					phase: "deleted",
+					delete: { attempted: iso(T0), confirmed: iso(T0) },
+					movedOut: { "node-1": { originalNumber: 1, resolution: "in-holding", createdAt: iso(T0) } }
+				})
+			]),
+			pacer
+		);
+		let writes = 0;
+		for (const name of WRITES) {
+			const original = h.github[name] as unknown as (...args: unknown[]) => Promise<unknown>;
+			(h.github[name] as unknown as ReturnType<typeof vi.fn>) = vi.fn(async (...args: unknown[]) => {
+				writes++;
+				return await original(...args);
+			});
+		}
+		// The create: the POST, the quieting's four writes, the description restore — six.
+		(h.github.repoCreate as ReturnType<typeof vi.fn>).mockResolvedValue({ id: 42, fullName: "example-org/repo" });
+		(h.github.repoFacts as ReturnType<typeof vi.fn>).mockResolvedValue({
+			id: 42,
+			fullName: "example-org/repo",
+			private: true,
+			createdAt: iso(T0),
+			description: `repo-scrub create example-org/repo ${"n".repeat(32)}`
+		});
+		(h.github.commitCount as ReturnType<typeof vi.fn>).mockResolvedValue(0);
+		(h.github.allIssues as ReturnType<typeof vi.fn>).mockResolvedValue({ count: 0, lowest: undefined });
+		(h.github.pullCount as ReturnType<typeof vi.fn>).mockResolvedValue(0);
+		await h.call(actionArgs({ action: "repo_create" }));
+		expect(h.readState().scrubs!["scrub-1"]!.chains[0]!.phase).toBe("created");
+		// The walk: a rebuild (two writes) and a holding delete (one). The transfer out and
+		// the delete consume live earlier in the chain (the moved-out phase) and take their
+		// own slots there; their files' tests cover them.
+		(h.github.issueNode as ReturnType<typeof vi.fn>).mockResolvedValue({ nodeId: "node-1", repoId: 11, createdAt: iso(T0) });
+		await h.call(actionArgs({ action: "issue_rebuild", original_number: 1, title: "t", body: "b" })); // createIssue + writeHoldingMarker
+		await h.call(actionArgs({ action: "holding_delete", node: "node-1" })); // deleteIssue
+		// Every upstream write took exactly one pacer slot, and nothing else did.
+		expect(writes).toBeGreaterThan(0);
+		expect(pacer.acquires).toBe(writes);
+	});
 });
 
 describe("issue_transfer_back", () => {

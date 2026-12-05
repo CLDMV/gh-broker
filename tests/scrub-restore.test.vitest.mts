@@ -204,8 +204,9 @@ function githubMock(over: Partial<ScrubGithub> = {}): ScrubGithub {
 			description: null
 		})),
 		dependabotEnabled: vi.fn(async () => ({ securityUpdates: false, alerts: false })),
-		actionsEnabled: vi.fn(async () => false),
-		quietRepo: vi.fn(async () => undefined),
+		setSecurityUpdates: vi.fn(async () => undefined),
+		setVulnerabilityAlerts: vi.fn(async () => undefined),
+		commitCount: vi.fn(async () => 0),
 		repoCreate: vi.fn(async () => ({ id: 42, fullName: "example-org/repo" })),
 		labels: vi.fn(async () => []),
 		milestones: vi.fn(async () => []),

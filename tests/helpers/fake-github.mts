@@ -91,6 +91,8 @@ export interface FakeRepo {
 	 * off; the adoption's reads check them). */
 	securityFixes: boolean;
 	vulnerabilityAlerts: boolean;
+	/** The repo's commit count (the adoption's emptiness check, round-4 H-B ruling). */
+	commits: number;
 	repoSecrets: number;
 	dependabotSecrets: number;
 	codespacesSecrets: number;
@@ -193,10 +195,13 @@ export class FakeGitHub {
 			collaborators: [],
 			teams: [],
 			customProperties: [],
-			actionsPerms: { enabled: false },
+			// GitHub's defaults: Actions ON (round-4 H-B ruling — the create can't turn it
+			// off, so the broker's own repo starts with it on and the quieting turns it off).
+			actionsPerms: { enabled: true },
 			artifacts: 0,
 			securityFixes: false,
 			vulnerabilityAlerts: false,
+			commits: 0,
 			repoSecrets: 0,
 			dependabotSecrets: 0,
 			codespacesSecrets: 0,
@@ -552,6 +557,10 @@ export class FakeGitHub {
 			}
 			if (head === "automated-security-fixes") {
 				if (method === "GET") return { body: { enabled: repo.securityFixes, paused: false } };
+				if (method === "PUT") {
+					repo.securityFixes = true;
+					return { status: 204 };
+				}
 				if (method === "DELETE") {
 					repo.securityFixes = false;
 					return { status: 204 };
@@ -561,10 +570,24 @@ export class FakeGitHub {
 				// The docs' semantics: 204 when enabled, 404 when disabled (the seam reads the
 				// STATUS, not a body — https://docs.github.com/en/rest/repos/repos#check-if-vulnerability-alerts-are-enabled-for-a-repository).
 				if (method === "GET") return repo.vulnerabilityAlerts ? { status: 204 } : notFound;
+				if (method === "PUT") {
+					repo.vulnerabilityAlerts = true;
+					return { status: 204 };
+				}
 				if (method === "DELETE") {
 					repo.vulnerabilityAlerts = false;
 					return { status: 204 };
 				}
+			}
+			if (head === "commits" && method === "GET" && rest.length === 1) {
+				// The COMMITS LIST (round-4 H-B ruling): GitHub answers it for an EMPTY repo
+				// with 409 Conflict; with commits it lists them (the seam reads one page,
+				// per_page 1). Deeper paths (a single ref) fall through to the git routes.
+				const count = repo.commits ?? 0;
+				if (count === 0) return { status: 409 };
+				return {
+					body: Array.from({ length: Math.min(count, 1) }, (_, i) => ({ sha: `c${i}`, commit: { message: "m" } }))
+				};
 			}
 			if (head === "actions") {
 				if (rest[1] === "artifacts" && method === "GET") return { body: { total_count: repo.artifacts, artifacts: [] } };

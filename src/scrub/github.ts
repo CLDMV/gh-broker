@@ -166,17 +166,17 @@ export interface ScrubGithub {
 		  }
 		| undefined
 	>;
-	/** Whether GitHub Actions is enabled on the repo (GET /repos/{owner}/{repo}/actions/
-	 * permissions — the docs' "Get GitHub Actions permissions for a repository"), or null
-	 * when the read cannot be made (403/404 — the adoption refuses on a null). */
-	actionsEnabled(fullName: string): Promise<boolean | null>;
-	/** Whether Dependabot security updates (GET /repos/{owner}/{repo}/automated-security-
-	 * fixes — 204 when enabled, 404 when not) and vulnerability alerts (the same shape)
-	 * are on. */
-	dependabotEnabled(fullName: string): Promise<{ securityUpdates: boolean; alerts: boolean }>;
-	/** Disable Actions, Dependabot security updates and vulnerability alerts on the repo —
-	 * idempotent, so the create's retry can re-apply the quieting (design #291 §4c). */
-	quietRepo(fullName: string): Promise<void>;
+	/** The quieting's four writes (round-4 H-B ruling), each its OWN upstream write so the
+	 * pacer takes one slot per write: Actions off (the restore's setActionsPermissions),
+	 * discussions off (the restore's setRepoFeatures), Dependabot security updates off,
+	 * vulnerability alerts off. Each is idempotent, so the create's retry re-applies the
+	 * quieting (design #291 §4c). */
+	setSecurityUpdates(fullName: string, enabled: boolean): Promise<void>;
+	setVulnerabilityAlerts(fullName: string, enabled: boolean): Promise<void>;
+	/** The repo's commit count, short-circuited at one (the adoption's emptiness check
+	 * wants zero-or-not — round-4 H-B ruling): 0 for an empty repo (GitHub answers the
+	 * commits list with 409), 1 or more otherwise. Other failures throw. */
+	commitCount(fullName: string): Promise<number>;
 	/** Create the repo under `fullName`'s owner with the chain's canonical name (design
 	 * #291 §4c): private, issues on, discussions off. The QUIETING (Actions, Dependabot
 	 * security updates, vulnerability alerts) is a separate idempotent step
@@ -490,53 +490,9 @@ export function scrubGithub(octokit: () => Octokit, holdingRepo: string, opts: {
 		},
 		npmProvenance: (fullName) => npmProvenanceOf(octokit(), fullName, signal()),
 		repoFacts: (fullName) => repoFactsOf(octokit(), fullName, signal()),
-		dependabotEnabled: (fullName) => {
-			const parsed = splitFullName(fullName);
-			if (!parsed) throw new Error(`"${fullName}" is not an owner/repo name`);
-			// Automated security fixes answer 200 {enabled, paused} (the docs' "Check if
-			// automated security fixes are enabled for a repository",
-			// https://docs.github.com/en/rest/repos/repos#check-if-automated-security-fixes-are-enabled-for-a-repository):
-			// the state rides in the BODY, not the status code. A 404 means the feature is
-			// not available for the repo — treat it as off.
-			const securityFixes = req(octokit(), "GET /repos/{owner}/{repo}/automated-security-fixes", {
-				owner: parsed.owner,
-				repo: parsed.repo,
-				...withSignal(signal())
-			})
-				.then((res) => res.data.enabled === true)
-				.catch((err) => {
-					if (errStatus(err) === 404) return false;
-					throw err;
-				});
-			// Vulnerability alerts answer 204 (enabled) / 404 (disabled).
-			const alerts = req(octokit(), "GET /repos/{owner}/{repo}/vulnerability-alerts", {
-				owner: parsed.owner,
-				repo: parsed.repo,
-				...withSignal(signal())
-			})
-				.then(() => true)
-				.catch((err) => {
-					if (errStatus(err) === 404) return false;
-					throw err;
-				});
-			return Promise.all([securityFixes, alerts]).then(([securityUpdates, on]) => ({ securityUpdates, alerts: on }));
-		},
-		actionsEnabled: (fullName) => {
-			const parsed = splitFullName(fullName);
-			if (!parsed) throw new Error(`"${fullName}" is not an owner/repo name`);
-			return req(octokit(), "GET /repos/{owner}/{repo}/actions/permissions", {
-				owner: parsed.owner,
-				repo: parsed.repo,
-				...withSignal(signal())
-			})
-				.then((res) => res.data.enabled === true)
-				.catch((err) => {
-					const status = errStatus(err);
-					if (status === 403 || status === 404) return null; // unverifiable: the adoption refuses
-					throw err;
-				});
-		},
-		quietRepo: (fullName) => quietRepoOf(octokit(), fullName, signal()),
+		setSecurityUpdates: (fullName, enabled) => setSecurityUpdatesOf(octokit(), fullName, enabled, signal()),
+		setVulnerabilityAlerts: (fullName, enabled) => setVulnerabilityAlertsOf(octokit(), fullName, enabled, signal()),
+		commitCount: (fullName) => commitCountOf(octokit(), fullName, signal()),
 		repoCreate: (fullName, opts) => repoCreateOf(octokit(), fullName, opts, signal()),
 		labels: (fullName) => {
 			const { owner, repo } = split(fullName);
@@ -1585,14 +1541,51 @@ async function repoFactsOf(
 	}
 }
 
-/** Disable Actions, Dependabot security updates and vulnerability alerts (idempotent). */
-async function quietRepoOf(octokit: Octokit, fullName: string, signal: { signal: AbortSignal } | undefined): Promise<void> {
+/** Dependabot security updates on or off (PUT/DELETE /repos/{owner}/{repo}/automated-
+ * security-fixes). */
+async function setSecurityUpdatesOf(
+	octokit: Octokit,
+	fullName: string,
+	enabled: boolean,
+	signal: { signal: AbortSignal } | undefined
+): Promise<void> {
 	const parsed = splitFullName(fullName);
 	if (!parsed) throw new Error(`"${fullName}" is not an owner/repo name`);
-	const { owner, repo } = parsed;
-	await req(octokit, "PUT /repos/{owner}/{repo}/actions/permissions", { owner, repo, enabled: false, ...withSignal(signal) });
-	await req(octokit, "DELETE /repos/{owner}/{repo}/automated-security-fixes", { owner, repo, ...withSignal(signal) });
-	await req(octokit, "DELETE /repos/{owner}/{repo}/vulnerability-alerts", { owner, repo, ...withSignal(signal) });
+	const route = enabled ? "PUT /repos/{owner}/{repo}/automated-security-fixes" : "DELETE /repos/{owner}/{repo}/automated-security-fixes";
+	await req(octokit, route, { owner: parsed.owner, repo: parsed.repo, ...withSignal(signal) });
+}
+
+/** Vulnerability alerts on or off (PUT/DELETE /repos/{owner}/{repo}/vulnerability-alerts). */
+async function setVulnerabilityAlertsOf(
+	octokit: Octokit,
+	fullName: string,
+	enabled: boolean,
+	signal: { signal: AbortSignal } | undefined
+): Promise<void> {
+	const parsed = splitFullName(fullName);
+	if (!parsed) throw new Error(`"${fullName}" is not an owner/repo name`);
+	const route = enabled ? "PUT /repos/{owner}/{repo}/vulnerability-alerts" : "DELETE /repos/{owner}/{repo}/vulnerability-alerts";
+	await req(octokit, route, { owner: parsed.owner, repo: parsed.repo, ...withSignal(signal) });
+}
+
+/** The repo's commit count, short-circuited at one. GitHub answers the commits list of an
+ * EMPTY repo with 409 Conflict — that is zero. */
+async function commitCountOf(octokit: Octokit, fullName: string, signal: { signal: AbortSignal } | undefined): Promise<number> {
+	const parsed = splitFullName(fullName);
+	if (!parsed) throw new Error(`"${fullName}" is not an owner/repo name`);
+	try {
+		const res = await req(octokit, "GET /repos/{owner}/{repo}/commits", {
+			owner: parsed.owner,
+			repo: parsed.repo,
+			per_page: 1,
+			...withSignal(signal)
+		});
+		const data = Array.isArray(res.data) ? res.data : [];
+		return data.length > 0 ? 1 : 0;
+	} catch (err) {
+		if (errStatus(err) === 409) return 0; // an empty repo
+		throw err;
+	}
 }
 
 /**
