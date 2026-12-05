@@ -123,7 +123,12 @@ export interface ScrubServiceOptions {
 
 /** What the open's FIRST section hands back: the chain and lock state, and the spent code. */
 interface OpenSection1 {
-	record: { scrubId: string; tokenHash: string; holdingLock: { scrubId: string; acquiredAt: string } | null; chains: ChainRecord[] };
+	record: {
+		scrubId: string;
+		tokenHash: string;
+		holdingLock: { scrubId: string; acquiredAt: string; user?: string } | null;
+		chains: ChainRecord[];
+	};
 	chain: ChainRecord;
 	/** The chain had no sessions yet: this open takes the snapshot. */
 	firstOpen: boolean;
@@ -1457,7 +1462,7 @@ export class ScrubService implements ScrubVerbs {
 			let record: {
 				scrubId: string;
 				tokenHash: string;
-				holdingLock: { scrubId: string; acquiredAt: string } | null;
+				holdingLock: { scrubId: string; acquiredAt: string; user?: string } | null;
 				chains: ChainRecord[];
 			};
 			if (r2.continuation) {
@@ -1563,7 +1568,7 @@ export class ScrubService implements ScrubVerbs {
 					);
 				acquired = true;
 			}
-			if (acquired) record.holdingLock = { scrubId: r2.scrubId, acquiredAt: iso(now) };
+			if (acquired) record.holdingLock = { scrubId: r2.scrubId, acquiredAt: iso(now), user: caller.user };
 
 			// The accepted step joins the chain's record (design #291 §3a), when the gate can say it.
 			const step = this.gate?.lastScrubStep?.();
@@ -1955,6 +1960,7 @@ export class ScrubService implements ScrubVerbs {
 			return {
 				scrubId: scrub.scrubId,
 				tokenHash: scrub.tokenHash,
+				...(scrub.holdingLock?.user !== undefined ? { user: scrub.holdingLock.user } : {}),
 				...(scrub.holdingLock ? { acquiredAt: scrub.holdingLock.acquiredAt } : {}),
 				chains: scrub.chains.map((c) => ({ repo: c.oldName, phase: c.oldId === chainId ? phase : c.phase }))
 			};
@@ -1972,7 +1978,7 @@ export class ScrubService implements ScrubVerbs {
 			return {
 				scrubId: scrub.scrubId,
 				tokenHash: scrub.tokenHash,
-				user,
+				...(scrub.holdingLock?.user !== undefined ? { user: scrub.holdingLock.user } : { user }),
 				...(scrub.holdingLock ? { acquiredAt: scrub.holdingLock.acquiredAt } : {}),
 				chains: scrub.chains.map((c) => ({ repo: c.oldName, phase: c.phase }))
 			};
