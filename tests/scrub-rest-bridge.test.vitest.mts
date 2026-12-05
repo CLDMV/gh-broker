@@ -53,27 +53,17 @@ describe("the typed REST bridge is binding", () => {
 	 */
 	it("no seam file carries a cast beyond `as const` and the named literal sites (the AST gate)", () => {
 		const violations: string[] = [];
-		// The five literal-union casts that remain, by file and line (1-based), each with
+		// The literal-union casts that remain, by file and line (1-based), each with
 		// its reason — the gate names them so the list cannot grow silently.
 		const LITERAL_SITES: Array<{ file: string; line: number; reason: string }> = [
-			{
-				file: "src/scrub/github.ts",
-				line: 452,
-				reason: "the holding milestone's state comes from the archive, whose parse guard accepts only open/closed"
-			},
 			{
 				file: "src/scrub/github.ts",
 				line: 686,
 				reason: "the lock reason is one of GitHub's own documented values (the snapshot read it from the issue object)"
 			},
 			{
-				file: "src/scrub/github.ts",
-				line: 763,
-				reason: "the repo milestone's state comes from the archive, whose parse guard accepts only open/closed"
-			},
-			{
 				file: "src/scrub/service.ts",
-				line: 6146,
+				line: 6162,
 				reason: "the archive state passed the open/closed guard on the line above"
 			},
 			{

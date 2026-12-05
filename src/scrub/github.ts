@@ -131,7 +131,7 @@ export interface ScrubGithub {
 	holdingLabels(): Promise<unknown[]>;
 	holdingMilestones(): Promise<unknown[]>;
 	createHoldingLabel(label: { name: string; color?: string; description?: string }): Promise<void>;
-	createHoldingMilestone(milestone: { title: string; state?: string; due_on?: string; description?: string }): Promise<void>;
+	createHoldingMilestone(milestone: { title: string; state?: "open" | "closed"; due_on?: string; description?: string }): Promise<void>;
 	/** The open, non-PR issue count on the holding repo. Throws on a failed request. */
 	holdingIssues(): Promise<number>;
 	holdingMarker(): Promise<{ sha: string; content: HoldingMarker } | undefined>;
@@ -175,16 +175,23 @@ export interface ScrubGithub {
 	/** The repo's milestone rows (the docs' GET shape). */
 	milestones(fullName: string): Promise<Array<Endpoints["GET /repos/{owner}/{repo}/milestones"]["response"]["data"][number]>>;
 	createLabel(fullName: string, label: { name: string; color?: string; description?: string }): Promise<void>;
-	createMilestone(fullName: string, milestone: { title: string; state?: string; due_on?: string; description?: string }): Promise<void>;
+	createMilestone(
+		fullName: string,
+		milestone: { title: string; state?: "open" | "closed"; due_on?: string; description?: string }
+	): Promise<void>;
 	/** The issue at a number in the repo (design #291 §4c, B3's pre-check read): present
-	 * with its node id, its numeric id, body and creation time; `{ gone: true }` when the
-	 * number is held by a DELETED issue (410 — a soft-deleted issue keeps its number);
-	 * undefined when the number is free (404). Other failures throw. */
+	 * with its node id, its numeric id, body, creation time and AUTHOR login (empty when
+	 * the author is unknown — the marker adoption requires it, so an unknown author never
+	 * adopts); `{ gone: true }` when the number is held by a DELETED issue (410 — a
+	 * soft-deleted issue keeps its number); undefined when the number is free (404). Other
+	 * failures throw. */
 	issueAt(
 		fullName: string,
 		number: number
 	): Promise<
-		{ gone: true } | { gone: false; nodeId: string; id: number; number: number; body: string | null; createdAt: string } | undefined
+		| { gone: true }
+		| { gone: false; nodeId: string; id: number; number: number; body: string | null; createdAt: string; author: string }
+		| undefined
 	>;
 	/** Create an issue with a title and body; the response is the new issue's node id and
 	 * number there. Throws on a failed request. */
@@ -449,7 +456,7 @@ export function scrubGithub(octokit: () => Octokit, holdingRepo: string, opts: {
 				owner: holding.owner,
 				repo: holding.repo,
 				title: milestone.title,
-				...(milestone.state ? { state: milestone.state as "open" | "closed" } : {}),
+				...(milestone.state ? { state: milestone.state } : {}),
 				...(milestone.due_on ? { due_on: milestone.due_on } : {}),
 				...(milestone.description ? { description: milestone.description } : {}),
 				...signal()
@@ -760,7 +767,7 @@ export function scrubGithub(octokit: () => Octokit, holdingRepo: string, opts: {
 				owner,
 				repo,
 				title: milestone.title,
-				...(milestone.state ? { state: milestone.state as "open" | "closed" } : {}),
+				...(milestone.state ? { state: milestone.state } : {}),
 				...(milestone.due_on ? { due_on: milestone.due_on } : {}),
 				...(milestone.description ? { description: milestone.description } : {}),
 				...signal()
