@@ -35,16 +35,20 @@
  *   its moved-out record and the nextNumber write.
  */
 
-const POINT = process.env.GH_BROKER_SCRUB_CRASH_AT ?? "";
+/** Whether the test hooks are armed at all (round-2 review item 6): the installed
+ * service never sets GH_BROKER_SCRUB_TEST_HOOKS, so GH_BROKER_SCRUB_CRASH_AT, the
+ * scrub API base override and the group-file override are dead letters in production. */
+export const testHooksEnabled = (): boolean => process.env.GH_BROKER_SCRUB_TEST_HOOKS === "1";
 
-/** The named crash points the tests inject. */
+/** The named crash points the tests inject (empty unless the test hooks are armed). */
 export type CrashPoint =
 	"session" | "delete-attempted" | "delete-confirmed" | "create-attempted" | "create-confirmed" | "holding-archived" | "number-consumed";
 
 /** The crash points the run was asked for (empty in production). */
 export const crashPoints = (): string[] =>
-	POINT
-		? POINT.split(",")
+	testHooksEnabled()
+		? (process.env.GH_BROKER_SCRUB_CRASH_AT ?? "")
+				.split(",")
 				.map((p) => p.trim())
 				.filter(Boolean)
 		: [];
