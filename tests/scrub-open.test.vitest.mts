@@ -326,6 +326,20 @@ describe("session_open consumes a code and opens the chain", () => {
 		expect(h.readState().reservation).toBeNull();
 	});
 
+	it("a first open whose repo is gone refuses before the code is spent (round-2 item 3)", async () => {
+		const h = harness();
+		// The repo vanished between the reserve and the open: the identity read answers
+		// undefined (a 404 the seam reports as a missing repo) while the holding reads
+		// still succeed.
+		const args = await h.reserveThenOpen();
+		h.github.identity = vi.fn(async () => undefined);
+		await expect(h.call(args, h.caller)).rejects.toThrow(/could not be re-read at open/);
+		// The code was never presented to the gate: no spend, no counter movement.
+		expect(h.gate.authorizeOnce).not.toHaveBeenCalled();
+		// The refusal voided the reservation (a legitimate caller's refusal voids it).
+		expect(h.readState().reservation).toBeNull();
+	});
+
 	it("a code from the step before createdAt is refused without spending it (notBefore)", async () => {
 		const h = harness();
 		const dir = h.dir;
