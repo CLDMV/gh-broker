@@ -464,6 +464,26 @@ describe("repo_delete", () => {
 		expect(h.github.repoDelete).toHaveBeenCalledWith("example-org/repo");
 	});
 
+	it("a different id at the name after a failed DELETE never confirms it (round-4 M-E)", async () => {
+		const h = harness();
+		const args = await h.reserveConsuming("delete");
+		(h.github.repoDelete as ReturnType<typeof vi.fn>).mockRejectedValueOnce(Object.assign(new Error("boom"), { status: 502 }));
+		// The consume's reads (the reserve ran under the default mock): the §5 check, the
+		// TOCTOU and the destination all see the repo; the follow-up read — the old repo
+		// renamed, the name taken — sees a DIFFERENT id: the outcome is not settled.
+		(h.github.identity as ReturnType<typeof vi.fn>)
+			.mockResolvedValueOnce({ id: 11, fullName: "example-org/repo" })
+			.mockResolvedValueOnce({ id: 11, fullName: "example-org/repo" })
+			.mockResolvedValueOnce({ id: 11, fullName: "example-org/repo" })
+			.mockResolvedValueOnce({ id: 99, fullName: "example-org/repo" });
+		await expect(h.call(args)).rejects.toThrow(
+			/a different repo \(id 99\) sits at example-org\/repo — the delete's outcome is not settled/
+		);
+		const chain = h.readState().scrubs!["scrub-1"]!.chains[0]!;
+		expect(chain.delete.attempted).not.toBeNull(); // the record stays attempted
+		expect(chain.delete.confirmed).toBeNull();
+	});
+
 	it("a failed delete with the repo still there refuses and voids — whatever the error was", async () => {
 		const h = harness();
 		const args = await h.reserveConsuming("delete");
