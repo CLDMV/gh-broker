@@ -100,6 +100,10 @@ export function liveShares(state: ScrubState, now: number, cap: number, exclude?
 	const shares: number[] = [];
 	for (const scrub of Object.values(state.scrubs))
 		for (const chain of scrub.chains) {
+			// The exclusion removes the RESERVING chain's own share from the cap count. A
+			// retired chain sharing the old id contributes nothing anyway: its sessions are
+			// never live (sessionIsLive's terminal-chain guard, round-5 H1), so the match
+			// by old id alone is safe here (round-7 X10, commented round-8).
 			if (exclude && scrub.scrubId === exclude.scrubId && chain.oldId === exclude.chainOldId) continue;
 			for (const session of chain.sessions) if (sessionIsLive(chain, session, state, now)) shares.push(session.globalShare ?? cap);
 		}
