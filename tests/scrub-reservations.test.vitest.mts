@@ -236,17 +236,16 @@ describe("the share calculator", () => {
 				1
 			)
 		).toBeUndefined();
-		// The invariant: after any accepted share the live sum stays within the cap.
+		// The invariant: the shares the sessions actually hold (each accepted share joins
+		// the held set) never push the total past the cap.
+		const held: number[] = [];
 		let taken = 0;
 		for (let i = 0; i < 10; i++) {
-			const share = globalShare(
-				500,
-				Array.from({ length: i }, () => 50),
-				1
-			);
+			const share = globalShare(500, held, 1);
 			expect(share).not.toBeUndefined();
 			taken += share as number;
 			expect(taken).toBeLessThanOrEqual(500);
+			held.push(share as number);
 		}
 	});
 
