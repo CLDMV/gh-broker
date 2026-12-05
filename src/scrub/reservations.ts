@@ -84,12 +84,19 @@ export function globalShare(hourlyWriteCap: number, liveShares: number[], minSha
 	return left;
 }
 
-/** The shares the store's live sessions hold (design #291 §3), for globalShare. */
-export function liveShares(state: ScrubState, now: number): number[] {
+/**
+ * The shares the store's live sessions hold (design #291 §3), for globalShare. A chain's
+ * OWN sessions can be excluded (`excludeChainOldId`): a continuation of that chain
+ * supersedes them — it is the same work resuming, not a competitor for the cap — so the
+ * chain does not count its own committed share against its continuation.
+ */
+export function liveShares(state: ScrubState, now: number, excludeChainOldId?: number): number[] {
 	const shares: number[] = [];
 	for (const scrub of Object.values(state.scrubs))
-		for (const chain of scrub.chains)
+		for (const chain of scrub.chains) {
+			if (excludeChainOldId !== undefined && chain.oldId === excludeChainOldId) continue;
 			for (const session of chain.sessions) if (sessionIsLive(chain, session, state, now)) shares.push(session.globalShare ?? 0);
+		}
 	return shares;
 }
 

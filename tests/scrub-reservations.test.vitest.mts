@@ -35,6 +35,7 @@ import {
 	globalShare,
 	hashToken,
 	keepAliveUntil,
+	liveShares,
 	nextStepBoundary,
 	pacificStamp,
 	remainingReservations,
@@ -236,17 +237,45 @@ describe("the share calculator", () => {
 				1
 			)
 		).toBeUndefined();
-		// The invariant: the shares the sessions actually hold (each accepted share joins
-		// the held set) never push the total past the cap.
-		const held: number[] = [];
-		let taken = 0;
-		for (let i = 0; i < 10; i++) {
-			const share = globalShare(500, held, 1);
-			expect(share).not.toBeUndefined();
-			taken += share as number;
-			expect(taken).toBeLessThanOrEqual(500);
-			held.push(share as number);
-		}
+		// The invariant: a session's share is what the live ones left, so the held total
+		// never passes the cap — and once it is committed, the next reserve is refused.
+		const held = [300, 100, 50];
+		let taken = held.reduce((a, b) => a + b, 0);
+		const share = globalShare(500, held, 1);
+		expect(share).toBe(50); // 500 - 450
+		taken += share;
+		expect(taken).toBeLessThanOrEqual(500);
+		expect(globalShare(500, [...held, share], 1)).toBeUndefined();
+	});
+
+	it("a chain's own sessions do not count against its continuation (round-2 item 9)", () => {
+		const state: ScrubState = {
+			version: 1,
+			clockFloorMs: T0,
+			cooldownUntilMs: 0,
+			reservation: null,
+			scrubs: {
+				a: {
+					scrubId: "a",
+					tokenHash: "h",
+					holdingLock: null,
+					chains: [
+						chainFixture({
+							sessions: [{ openedAt: iso(T0), expiresAt: iso(T0 + 60_000), declared: {}, remaining: {}, globalShare: 500 }]
+						}),
+						chainFixture({
+							oldId: 12,
+							oldName: "example-org/other",
+							sessions: [{ openedAt: iso(T0), expiresAt: iso(T0 + 60_000), declared: {}, remaining: {}, globalShare: 200 }]
+						})
+					]
+				}
+			}
+		};
+		// Without the exclusion both live sessions hold; excluding chain 11 leaves the other
+		// chain's 200 — the continuation of chain 11 inherits its own 500.
+		expect(liveShares(state, T0)).toEqual([500, 200]);
+		expect(liveShares(state, T0, 11)).toEqual([200]);
 	});
 
 	it("counts live sessions across every scrub, never expired ones", () => {
