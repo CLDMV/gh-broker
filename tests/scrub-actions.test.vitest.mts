@@ -1320,7 +1320,7 @@ describe("repo_create (proven create)", () => {
 		(h.github.repoFacts as ReturnType<typeof vi.fn>).mockResolvedValue(base);
 		(h.github.actionsEnabled as ReturnType<typeof vi.fn>).mockResolvedValue(false);
 		(h.github.allIssues as ReturnType<typeof vi.fn>).mockResolvedValue({ count: 3, lowest: 4 });
-		await expect(h.call(actionArgs({ action: "repo_create" }))).rejects.toThrow(/it has 3 issue\(s\) and PRs already/);
+		await expect(h.call(actionArgs({ action: "repo_create" }))).rejects.toThrow(/it has 3 issue\(s\) already/);
 		const h2 = harness(
 			scrubFixture([deletedChain({ create: { attempted: iso(T0), confirmed: null, attempts: [{ at: iso(T0), nonce: NONCE }] } })])
 		);
