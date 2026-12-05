@@ -65,6 +65,7 @@ import type { SnapshotRead } from "../core/verbs/scrub/snapshot.ts";
 import type { ScrubGithub } from "./github.ts";
 import { Pacer } from "./pacer.ts";
 import {
+	closeOpenSessions,
 	liveShares,
 	destructionGrown,
 	globalShare,
@@ -765,8 +766,10 @@ export class ScrubService implements ScrubVerbs {
 				});
 			// A continuation does not compete with its own chain: the chain's live sessions are
 			// superseded by it, so they do not count against the share it inherits (round-2
-			// item 9's floor would otherwise refuse every crash recovery).
-			const live = liveShares(state, now, continuation ? chain?.oldId : undefined);
+			// item 9's floor would otherwise refuse every crash recovery). The exclusion is
+			// by scrub id plus chain id (round-3 item 3): a second cycle's chain at the same
+			// repo never inherits it.
+			const live = liveShares(state, now, continuation && chain ? { scrubId, chainOldId: chain.oldId } : undefined);
 			const share = globalShare(this.limits.hourlyWriteCap, live, 1);
 			if (share === undefined)
 				throw new ScrubRefusal(
@@ -2743,9 +2746,16 @@ export class ScrubService implements ScrubVerbs {
 				.sort((a, b) => a[1].originalNumber - b[1].originalNumber);
 			if (pending.length === 0) {
 				// Nothing left to return: the chain goes to aborted (the phase is snapshotted
-				// or moved-out here, never aborted yet).
+				// or moved-out here, never aborted yet). Its open sessions close with it, so
+				// they free their share of the cap (round-3 item 3).
 				aborted = true;
-				this.writeChain(state, scope2.scrub.scrubId, { ...scope2.chain, phase: "aborted", abortedAt: iso(this.effectiveNow(state)) });
+				const at = iso(this.effectiveNow(state));
+				this.writeChain(state, scope2.scrub.scrubId, {
+					...scope2.chain,
+					sessions: closeOpenSessions(scope2.chain, at),
+					phase: "aborted",
+					abortedAt: at
+				});
 				return;
 			}
 			// The lowest original number first (the walk's order).
@@ -2795,11 +2805,13 @@ export class ScrubService implements ScrubVerbs {
 			const stillPending = Object.values(movedOut).some((v) => v.resolution === "in-holding");
 			const phase = stillPending ? scope2.chain.phase : "aborted";
 			phaseChanged = phase !== scope2.chain.phase;
+			const at = iso(this.effectiveNow(state));
 			this.writeChain(state, scope2.scrub.scrubId, {
 				...scope2.chain,
+				sessions: phase === "aborted" ? closeOpenSessions(scope2.chain, at) : scope2.chain.sessions,
 				movedOut,
 				phase,
-				...(phase === "aborted" ? { abortedAt: iso(this.effectiveNow(state)) } : {})
+				...(phase === "aborted" ? { abortedAt: at } : {})
 			});
 		});
 		this.manualLine(
@@ -5062,7 +5074,15 @@ export class ScrubService implements ScrubVerbs {
 		await this.store.run(() => {
 			const state = this.mustRead();
 			const scope2 = this.resolveActionScope(state, caller, action);
-			this.writeChain(state, scope2.scrub.scrubId, { ...scope2.chain, phase: "finished", finishedAt: iso(this.now()) });
+			// The sessions close with the chain (round-3 item 3): a finished chain frees its
+			// share of the cap.
+			const at = iso(this.effectiveNow(state));
+			this.writeChain(state, scope2.scrub.scrubId, {
+				...scope2.chain,
+				sessions: closeOpenSessions(scope2.chain, at),
+				phase: "finished",
+				finishedAt: at
+			});
 		});
 		// The holding marker follows the chain's phase (design §4c): finished.
 		await this.writeMarker(() => this.markerPhaseContent(scope.scrub.scrubId, scope.chain.oldId, "finished"));

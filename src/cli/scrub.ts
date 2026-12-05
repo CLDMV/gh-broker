@@ -29,7 +29,7 @@ import type { ScrubFileReading } from "../scrub/store.ts";
 import { scrubStatePath } from "../scrub/paths.ts";
 import { appendFileSync } from "node:fs";
 import { dirname, join } from "node:path";
-import { walkComplete } from "../scrub/reservations.ts";
+import { closeOpenSessions, walkComplete } from "../scrub/reservations.ts";
 import { asRecord, type ChainPhase } from "../scrub/types.ts";
 import type { HoldingMarker } from "../core/verbs/scrub/holding-lock.ts";
 import { errStatus } from "../scrub/narrow.ts";
@@ -295,7 +295,17 @@ function retire(rest: string[], config: ConfigLayer, d: ScrubDeps): number {
 	if (live.length > 1) throw new Error(`${live.length} unfinished chains at ${chainName} — name them apart or retire one first`);
 	const { scrub, chain } = live[0]!;
 	const chains = scrub.chains.map((c) =>
-		c === chain ? { ...chain, phase: "aborted" as const, abortedAt: new Date(d.now()).toISOString(), claim: null } : c
+		c === chain
+			? {
+					...chain,
+					// The chain's open sessions close with it (round-3 item 3): a retired chain
+					// frees its share of the cap, like abort and finish do.
+					sessions: closeOpenSessions(chain, new Date(d.now()).toISOString()),
+					phase: "aborted" as const,
+					abortedAt: new Date(d.now()).toISOString(),
+					claim: null
+				}
+			: c
 	); // by identity
 	d.writeStore(path, { ...reading.state, scrubs: { ...reading.state.scrubs, [scrub.scrubId]: { ...scrub, chains } } }, seen);
 	manualLine(config, `${chain.oldName}: the chain was retired by root — phase aborted, the holding issues stay for a later cycle`);
