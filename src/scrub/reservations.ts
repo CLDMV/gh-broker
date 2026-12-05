@@ -74,8 +74,9 @@ export function nextStepBoundary(now: number): number {
  * MINUS the shares the live sessions already hold, fixed at reserve. A later session gets
  * what is left over — so earlier sessions never slow below the rate their length assumed,
  * and the sum of the live shares never exceeds the cap. `undefined` (and the reserve's
- * refusal, round-2 review item 9) when nothing meaningful is left: `minShare` is the
- * smallest share a session's length math can still assume (its own floor).
+ * refusal, round-2 review item 9) when too little is left: `minShare` is the session's
+ * OWN floor — the share that fits its declared writes within `maxSeconds`
+ * (round-3 item 8) — not a global constant.
  */
 export function globalShare(hourlyWriteCap: number, liveShares: number[], minShare: number): number | undefined {
 	const taken = liveShares.reduce((a, b) => a + b, 0);
@@ -85,20 +86,22 @@ export function globalShare(hourlyWriteCap: number, liveShares: number[], minSha
 }
 
 /**
- * The shares the store's live sessions hold (design #291 §3), for globalShare. One
- * chain's own sessions can be excluded (`exclude`): a continuation of that chain
+ * The shares the store's live sessions hold (design #291 §3), for globalShare. A session
+ * opened before the share existed carries none — it predates the cap's bookkeeping and
+ * counts as holding the FULL cap (round-3 item 8), so a new reserve finds nothing left.
+ * One chain's own sessions can be excluded (`exclude`): a continuation of that chain
  * supersedes them — it is the same work resuming, not a competitor for the cap — so the
  * chain does not count its own committed share against its continuation. The exclusion
  * is by SCRUB ID plus chain id (round-3 item 3): a second cycle's chain at the same
  * repo, in another scrub or later in the same one, is a different chain and never
  * inherits the exclusion.
  */
-export function liveShares(state: ScrubState, now: number, exclude?: { scrubId: string; chainOldId: number }): number[] {
+export function liveShares(state: ScrubState, now: number, cap: number, exclude?: { scrubId: string; chainOldId: number }): number[] {
 	const shares: number[] = [];
 	for (const scrub of Object.values(state.scrubs))
 		for (const chain of scrub.chains) {
 			if (exclude && scrub.scrubId === exclude.scrubId && chain.oldId === exclude.chainOldId) continue;
-			for (const session of chain.sessions) if (sessionIsLive(chain, session, state, now)) shares.push(session.globalShare ?? 0);
+			for (const session of chain.sessions) if (sessionIsLive(chain, session, state, now)) shares.push(session.globalShare ?? cap);
 		}
 	return shares;
 }

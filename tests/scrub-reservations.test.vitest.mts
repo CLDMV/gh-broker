@@ -287,9 +287,9 @@ describe("the share calculator", () => {
 				}
 			}
 		};
-		expect(liveShares(state, T0)).toEqual([300, 100, 50]);
-		expect(liveShares(state, T0, { scrubId: "a", chainOldId: 11 })).toEqual([100, 50]);
-		expect(liveShares(state, T0, { scrubId: "b", chainOldId: 11 })).toEqual([300, 100]);
+		expect(liveShares(state, T0, 500)).toEqual([300, 100, 50]);
+		expect(liveShares(state, T0, 500, { scrubId: "a", chainOldId: 11 })).toEqual([100, 50]);
+		expect(liveShares(state, T0, 500, { scrubId: "b", chainOldId: 11 })).toEqual([300, 100]);
 	});
 
 	it("a chain's aborted sessions free their share for the next chain (round-3 item 3)", async () => {
@@ -317,7 +317,7 @@ describe("the share calculator", () => {
 				}
 			}
 		});
-		await expect(h.call(h.reserveArgs({ repo: "other2" }), h.caller)).rejects.toThrow(/fully committed by 1 live session/);
+		await expect(h.call(h.reserveArgs({ repo: "other2" }), h.caller)).rejects.toThrow(/cannot give this session its 2\/h floor/);
 		// The abort closes the chain's open sessions: the share frees.
 		await h.store.run(() => {
 			const fresh = h.store.read();
@@ -418,6 +418,41 @@ describe("the share calculator", () => {
 		expect(keepAliveUntil(chain, state(elsewhere))).toBeUndefined();
 	});
 
+	it("a persisted session with no stored share counts as the full cap (round-3 item 8)", () => {
+		const state: ScrubState = {
+			version: 1,
+			clockFloorMs: T0,
+			cooldownUntilMs: 0,
+			reservation: null,
+			scrubs: {
+				a: {
+					scrubId: "a",
+					tokenHash: "h",
+					holdingLock: null,
+					chains: [
+						chainFixture({
+							// A session opened before the share existed: no globalShare at all.
+							sessions: [{ openedAt: iso(T0), expiresAt: iso(T0 + 60_000), declared: {}, remaining: {} }]
+						})
+					]
+				}
+			}
+		};
+		// It holds the whole cap: a new reserve finds nothing left.
+		expect(liveShares(state, T0, 500)).toEqual([500]);
+	});
+
+	it("the floor is the session's own: the share that fits its writes within maxSeconds (round-3 item 8)", () => {
+		// The reserve refuses below the session's own floor, not a global constant: with
+		// budgets {transfersOut: 10} the floor is ceil(10*3600/21600) = 2, so a leftover of
+		// 1 refuses and a leftover of 2 fits.
+		const share = globalShare(500, [498], 2);
+		expect(share).toBe(2); // exactly the floor: allowed
+		expect(globalShare(500, [499], 2)).toBeUndefined(); // below the floor: refused
+		// A session with no declared writes needs no share: any positive leftover works.
+		expect(globalShare(500, [499], 0)).toBe(1);
+	});
+
 	it("a chain's own sessions do not count against its continuation (round-2 item 9)", () => {
 		const state: ScrubState = {
 			version: 1,
@@ -444,8 +479,8 @@ describe("the share calculator", () => {
 		};
 		// Without the exclusion both live sessions hold; excluding scrub a's chain 11 leaves
 		// the other chain's 200 — the continuation of chain 11 inherits its own 500.
-		expect(liveShares(state, T0)).toEqual([500, 200]);
-		expect(liveShares(state, T0, { scrubId: "a", chainOldId: 11 })).toEqual([200]);
+		expect(liveShares(state, T0, 500)).toEqual([500, 200]);
+		expect(liveShares(state, T0, 500, { scrubId: "a", chainOldId: 11 })).toEqual([200]);
 	});
 });
 
@@ -584,7 +619,7 @@ describe("reserve", () => {
 				}
 			}
 		});
-		await expect(h.call(h.reserveArgs(), h.caller)).rejects.toThrow(/hourly write cap is fully committed by 1 live session/);
+		await expect(h.call(h.reserveArgs(), h.caller)).rejects.toThrow(/cannot give this session its 2\/h floor/);
 		expect(h.readState().reservation).toBeNull(); // nothing was reserved
 	});
 
