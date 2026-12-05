@@ -814,7 +814,7 @@ describe("root waive updates the holding marker on the walked→restored transit
 		// The first waive leaves the second label unwaived: the phase stays walked, and the
 		// marker is NOT rewritten (nothing changed on holding).
 		await expect(
-			await scrubCommand("waive", ["example-org/repo", "labels", "bug", "--reason", "the 403 is a permission wall"], config, d)
+			scrubCommand("waive", ["example-org/repo", "labels", "bug", "--reason", "the 403 is a permission wall"], config, d)
 		).resolves.toBe(0);
 		let chain = readScrubFile(statePath).state!.scrubs!["scrub-1"]!.chains[0]!;
 		expect(chain.phase).toBe("walked");
@@ -823,7 +823,7 @@ describe("root waive updates the holding marker on the walked→restored transit
 		// The second waive completes the restore: the phase moves to restored, and the
 		// marker's own phase entry moves with the store's (design #291 §4a).
 		await expect(
-			await scrubCommand("waive", ["example-org/repo", "labels", "docs", "--reason", "the 403 is a permission wall"], config, d)
+			scrubCommand("waive", ["example-org/repo", "labels", "docs", "--reason", "the 403 is a permission wall"], config, d)
 		).resolves.toBe(0);
 		chain = readScrubFile(statePath).state!.scrubs!["scrub-1"]!.chains[0]!;
 		expect(chain.phase).toBe("restored");
@@ -857,10 +857,10 @@ describe("root waive updates the holding marker on the walked→restored transit
 		};
 		(d as unknown as { holdingMarkerRead: () => Promise<unknown> }).holdingMarkerRead = () => Promise.resolve(marker);
 		await expect(
-			await scrubCommand("waive", ["example-org/repo", "labels", "bug", "--reason", "the 403 is a permission wall"], config, d)
+			scrubCommand("waive", ["example-org/repo", "labels", "bug", "--reason", "the 403 is a permission wall"], config, d)
 		).resolves.toBe(0);
 		await expect(
-			await scrubCommand("waive", ["example-org/repo", "labels", "docs", "--reason", "the 403 is a permission wall"], config, d)
+			scrubCommand("waive", ["example-org/repo", "labels", "docs", "--reason", "the 403 is a permission wall"], config, d)
 		).resolves.toBe(0);
 		const chain = readScrubFile(statePath).state!.scrubs!["scrub-1"]!.chains[0]!;
 		expect(chain.phase).toBe("restored");
