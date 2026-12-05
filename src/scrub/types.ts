@@ -213,6 +213,9 @@ export interface ChainRecord {
 	settingsDiffAt: string | null;
 	/** When the chain finished (design §4c, finish). */
 	finishedAt: string | null;
+	/** When the chain aborted (design §4b, abort): the retention clock for an aborted chain
+	 * (§3a Retention — a finished chain ages from finishedAt, an aborted one from here). */
+	abortedAt: string | null;
 	/** The single-use steps accepted for this chain. */
 	stepsAccepted: number[];
 	/** The foreign issues the walk found at numbers it expected to fill, recorded by
@@ -540,6 +543,7 @@ function parseChain(v: unknown): ChainRecord | undefined {
 		dispatches,
 		settingsDiffAt: typeof v.settingsDiffAt === "string" ? v.settingsDiffAt : null,
 		finishedAt: typeof v.finishedAt === "string" ? v.finishedAt : null,
+		abortedAt: typeof v.abortedAt === "string" ? v.abortedAt : null,
 		stepsAccepted: [...v.stepsAccepted]
 	};
 }
