@@ -169,11 +169,12 @@ export interface ScrubGithub {
 	 * commits list with 409), 1 or more otherwise. Other failures throw. */
 	commitCount(fullName: string): Promise<number>;
 	/** Create the repo under `fullName`'s owner with the chain's canonical name (design
-	 * #291 §4c): private, issues on, discussions off. The QUIETING (Actions, Dependabot
-	 * security updates, vulnerability alerts) is a separate idempotent step
-	 * ({@link ScrubGithub.quietRepo}), so a failure after the POST leaves a repo that
-	 * exists and is recorded as such. Returns the created repo's identity. Throws on a
-	 * failed request. */
+	 * #291 §4c): private, issues on. The create body cannot set discussions or Actions —
+	 * the repo starts with GitHub's defaults, and the QUIETING (Actions, discussions,
+	 * Dependabot security updates, vulnerability alerts) is the separate idempotent step
+	 * that follows the proven record (round-4 H-B ruling), so a failure after the POST
+	 * leaves a repo that exists and is recorded as such. Returns the created repo's
+	 * identity. Throws on a failed request. */
 	repoCreate(fullName: string, opts: { description: string | null; homepage: string | null }): Promise<RepoIdentity>;
 	/** The labels and milestones a repo has, and create-if-absent for one — by name, so
 	 * they serve the pre-walk restore on the recreated repo as well as holding. */
@@ -1084,9 +1085,10 @@ async function allIssuesOf(
 	}
 }
 
-/** The repo's PR count over EVERY pull request (open and closed — PC's adoption needs
- * zero PRs as much as zero issues), paginated like allIssuesOf. The REST pulls list's
- * item shape is not read beyond its number, so the count stays a count. */
+/** Whether the repo has ANY pull request (open or closed — PC's adoption needs zero PRs
+ * as much as zero issues): 1 at the first PR, 0 when there is none (round-4 L8 — the
+ * walk stops at the answer). The REST pulls list's item shape is not read beyond its
+ * number. */
 async function pullCountOf(octokit: Octokit, owner: string, repo: string, signal: { signal?: AbortSignal } | undefined): Promise<number> {
 	// The only consumer is the adoption's zero-check, so the walk stops at the FIRST PR
 	// (round-4 L8): a repo with PRs reads 1, an empty one 0 — no page walk past the answer.
@@ -1582,8 +1584,9 @@ async function commitCountOf(octokit: Octokit, fullName: string, signal: { signa
 /**
  * Create the chain's repo (design #291 §4c): POST /orgs/{org}/repos
  * (https://docs.github.com/en/rest/repos/repos#create-an-organization-repository) with
- * private, issues on, discussions off. The quieting is NOT here — it is
- * {@link quietRepoOf}'s idempotent step, so a failure after the POST never leaves the
+ * private, issues on. The body cannot set discussions (the create-or-update PATCH
+ * handles those), and the quieting is the separate idempotent step that follows the
+ * proven record (round-4 H-B ruling), so a failure after the POST never leaves the
  * broker unsure whether the repo exists.
  */
 async function repoCreateOf(
