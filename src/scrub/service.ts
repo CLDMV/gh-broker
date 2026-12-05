@@ -285,6 +285,11 @@ const iso = (ms: number): string => new Date(ms).toISOString();
  * seam. It owns the store, and works by repo id (design #291 §3): the resolved identities
  * arrive through `repoIds` once the startup id check settles.
  */
+/** The section's audit context with the in-mutex scope's scrub id (H1's guard shares it). */
+function sectionContextOf(context: ScrubAudit, scope2: { scrub: ScrubRecord }): ScrubAudit {
+	return { ...context, scrubId: scope2.scrub.scrubId };
+}
+
 export class ScrubService implements ScrubVerbs {
 	readonly store: ScrubStore;
 	/** The resolved identities, or undefined until the startup id check settles. */
@@ -1111,8 +1116,10 @@ export class ScrubService implements ScrubVerbs {
 					...state.scrubs,
 					[scrub.scrubId]: {
 						...scrub2,
+						// Round-6 H2: only the LIVE chain with this old id — a retired chain
+						// sharing it (the retire-then-continue case) is history.
 						chains: scrub2.chains.map((c) =>
-							c.oldId === identity.id
+							this.isLiveChain(c) && c.oldId === identity.id
 								? {
 										...c,
 										npmProvenance: kind === "delete" ? provenance : c.npmProvenance,
@@ -1785,11 +1792,13 @@ export class ScrubService implements ScrubVerbs {
 				throw new ScrubRefusal("the scrub's record vanished while the section ran — refusing fail closed", {
 					scrub: { action: "session_ack", scrubId }
 				});
-			const live = scrub?.chains.find((c) => c.oldId === chain.oldId);
+			// Round-6 H2: only the LIVE chain with this old id — a retired chain sharing it
+			// must never receive the refund.
+			const live = scrub?.chains.find((c) => this.isLiveChain(c) && c.oldId === chain.oldId);
 			const target = live?.sessions.find((s) => s.openedAt === session.openedAt);
 			if (!live || !target) return;
 			const sessions = live.sessions.map((s) =>
-				s === target ? { ...s, remaining: { ...s.remaining, [budget]: (s.remaining[budget] ?? 0) + 1 } } : s
+				s.openedAt === session.openedAt ? { ...s, remaining: { ...s.remaining, [budget]: (s.remaining[budget] ?? 0) + 1 } } : s
 			);
 			this.writeChain(state, scrubId, { ...live, sessions });
 		});
@@ -1903,13 +1912,15 @@ export class ScrubService implements ScrubVerbs {
 				throw new ScrubRefusal("the scrub's record vanished while the section ran — refusing fail closed", {
 					scrub: { action: "reserve" }
 				});
-			const live = scrub?.chains.find((c) => c.oldId === chain.oldId);
+			// Round-6 H2: only the LIVE chain with this old id — a retired chain sharing it
+			// must never have its records undone (they are the only memory of its issues).
+			const live = scrub?.chains.find((c) => this.isLiveChain(c) && c.oldId === chain.oldId);
 			const target = live?.sessions.find((s) => s.openedAt === session.openedAt);
 			if (!live || !target) return;
 			const movedOut = { ...live.movedOut };
 			delete movedOut[key];
 			const sessions = live.sessions.map((s) =>
-				s === target ? { ...s, remaining: { ...s.remaining, [budget]: (s.remaining[budget] ?? 0) + 1 } } : s
+				s.openedAt === session.openedAt ? { ...s, remaining: { ...s.remaining, [budget]: (s.remaining[budget] ?? 0) + 1 } } : s
 			);
 			this.writeChain(state, scrubId, { ...live, movedOut, sessions });
 		});
@@ -2108,7 +2119,9 @@ export class ScrubService implements ScrubVerbs {
 				tokenHash: scrub.tokenHash,
 				...(scrub.holdingLock?.user !== undefined ? { user: scrub.holdingLock.user } : { user }),
 				...(scrub.holdingLock ? { acquiredAt: scrub.holdingLock.acquiredAt } : {}),
-				chains: scrub.chains.map((c) => ({ repo: c.oldName, phase: c.phase }))
+				// Round-6 X8: the entries carry the chains' ids like every other builder —
+				// the merge's ambiguity guards never see an id-less fresh entry.
+				chains: scrub.chains.map((c) => ({ repo: c.oldName, phase: c.phase, id: c.oldId }))
 			};
 		});
 	}
@@ -3443,6 +3456,13 @@ export class ScrubService implements ScrubVerbs {
 			// The session is matched by its openedAt stamp, not by object identity (round-5
 			// L-a): the pre-mutex and in-mutex reads build fresh objects, and a write in
 			// between would make an identity match a silent no-op that still reports closed.
+			// Round-6 L1: if the matched session is already closed (or a continuation
+			// replaced it), nothing open was stamped — refuse instead of reporting closed.
+			const target = chain2.sessions.find((s) => s.openedAt === scope.session.openedAt);
+			if (!target || target.closedAt !== undefined)
+				throw new ScrubRefusal("the session was already closed or replaced while the close ran — nothing was closed", {
+					scrub: closeContext
+				});
 			const sessions = chain2.sessions.map((s) => (s.openedAt === scope.session.openedAt ? { ...s, closedAt: iso(this.now()) } : s));
 			this.writeChain(state, scope.scrub.scrubId, { ...chain2, sessions });
 		});
@@ -3515,6 +3535,14 @@ export class ScrubService implements ScrubVerbs {
 				throw new ScrubRefusal(`repo_create runs in the deleted phase (the chain is ${scope2.chain.phase})`, { scrub: sectionContext });
 			if (scope2.chain.create.confirmed !== null)
 				throw new ScrubRefusal("the create is already recorded — repo_create runs once", { scrub: sectionContext });
+			// M1 (round 6): the budget must cover the WHOLE call before the POST — the create
+			// and its description restore. A session with one op would POST, prove, and then
+			// refuse at the restore, leaving a proven repo that is not quieted.
+			if ((scope2.session.remaining.create ?? 0) < 2)
+				throw new ScrubRefusal(
+					"the create budget cannot cover the create and its description restore — a new continuation session buys more; nothing was spent",
+					{ scrub: sectionContext }
+				);
 			const spentSession = this.spendBudget(scope2.session, "create", sectionContext);
 			const sessions = scope2.chain.sessions.map((s) => (s === scope2.session ? spentSession : s));
 			this.writeChain(state, scope2.scrub.scrubId, {
@@ -3619,6 +3647,10 @@ export class ScrubService implements ScrubVerbs {
 		await this.store.run(() => {
 			const state = this.mustRead();
 			const scope2 = this.resolveActionScope(state, caller, action);
+			// H1 (round 6): the write refuses inside the mutex when the chain moved on — a
+			// concurrent repo_create that finished between this call's pre-mutex read and
+			// this section must never be re-proven, re-quieted or reset.
+			this.requireCreateSection(scope2, sectionContextOf(context, scope2));
 			this.writeChain(state, scope2.scrub.scrubId, {
 				...scope2.chain,
 				newId,
@@ -3701,12 +3733,28 @@ export class ScrubService implements ScrubVerbs {
 		await this.store.run(() => {
 			const state = this.mustRead();
 			const scope2 = this.resolveActionScope(state, caller, action);
+			// H1 (round 6): stage four refuses the same way — the chain that reaches
+			// `created` here is the one this call proved, never one a concurrent call moved.
+			this.requireCreateSection(scope2, sectionContextOf(context, scope2));
 			this.writeChain(state, scope2.scrub.scrubId, { ...scope2.chain, phase: "created" });
 		});
 		return {
 			result: { created: chain.oldName, repoId: newId, phase: "created", nextNumber: 1, ...(adopted ? { adopted: true } : {}) },
 			audit: { ...context, target: `${chain.oldName} (id ${newId})` }
 		};
+	}
+
+	/** H1 (round 6): the create sections' in-mutex guard — the chain must still be in the
+	 * deleted phase, or the call's pre-mutex view is stale and a concurrent repo_create
+	 * finished in between. Writing or halting it would reset a proven create, re-quiet a
+	 * created repo, or halt our own chain on a repo that is already ours. The error text
+	 * is unique to this guard, so a test can tell it from the pre-mutex refusals. */
+	private requireCreateSection(scope2: { chain: ChainRecord }, context: ScrubAudit): void {
+		if (scope2.chain.phase !== "deleted")
+			throw new ScrubRefusal(
+				`the chain moved on while this call ran (the chain is ${scope2.chain.phase}) — a concurrent repo_create finished; nothing was written or halted`,
+				{ scrub: context }
+			);
 	}
 
 	/** Record a create halt durably (`create-squatted` on a 422's adoption failure,
@@ -3722,6 +3770,10 @@ export class ScrubService implements ScrubVerbs {
 		await this.store.run(() => {
 			const state = this.mustRead();
 			const scope2 = this.resolveActionScope(state, caller, action);
+			// H1 (round 6): the halt refuses inside the mutex when the chain moved on — a
+			// concurrent repo_create that finished between this call's pre-mutex read and
+			// this section must never be halted on a repo that is already ours.
+			this.requireCreateSection(scope2, sectionContextOf(context, scope2));
 			this.writeChain(state, scope2.scrub.scrubId, {
 				...scope2.chain,
 				halt: { at: iso(this.now()), reason: `${why} (${label})`, kind: "squat", label }
