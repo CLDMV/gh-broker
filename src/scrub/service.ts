@@ -910,9 +910,9 @@ export class ScrubService implements ScrubVerbs {
 			if (stillThere && stillThere.id !== chainByName.oldId)
 				// M-E (round 4): a different id at the name is NOT a confirmed delete — the old
 				// repo may have been renamed and the name taken. The record stays attempted;
-				// root resolves it (the rename-and-squat case).
+				// the recovery is a human's call: remove the repo at the name, or retire.
 				throw new ScrubRefusal(
-					`a different repo (id ${stillThere.id}) sits at ${fullName} — the delete's outcome is not settled; the record stays attempted. Nothing was reserved.`,
+					`a different repo (id ${stillThere.id}) sits at ${fullName} — the delete's outcome is not settled; the record stays attempted. Remove the repo at the name, or retire the chain. Nothing was reserved.`,
 					{ scrub: { action: "reserve", scrubId: scrub.scrubId, chain: chainByName.oldName, target: fullName } }
 				);
 			if (!stillThere) {
@@ -1734,12 +1734,11 @@ export class ScrubService implements ScrubVerbs {
 
 	/** PC (design §4c, the continuation exception): while the chain is in `deleted` with
 	 * its create attempted and not proven, the session this continuation opened may run
-	 * ONLY the repo_create retry (and the consume that opened it) — it proves the create
-	 * or halts the chain. Everything else is refused with exactly what is allowed said
-	 * plainly (round-3, PC answer A). Every scope resolver runs this: resolveActionScope
-	 * for the walk actions, and session_close's own live loop — a close of an unproven
-	 * chain's session is refused like any other action; the session runs the create or
-	 * sits until it expires. */
+	 * ONLY the repo_create retry (plus the consume that opened it and, since round-4 M-C,
+	 * session_close — it writes nothing upstream, and a stuck session holds its share and
+	 * blocks the agent's other chains) — the create proves or halts the chain. Everything
+	 * else is refused with exactly what is allowed said plainly. Every scope resolver runs
+	 * this: resolveActionScope for the walk actions, and session_close's own live loop. */
 	private pcGate(scope: { scrub: ScrubRecord; chain: ChainRecord }, action: string): void {
 		if (this.createUnprovenWindow(scope.chain) && action !== "repo_create" && action !== "session_close")
 			throw new ScrubRefusal(
@@ -2784,11 +2783,11 @@ export class ScrubService implements ScrubVerbs {
 			// moved-out (round-3 item 4).
 			const stillThere = await this.gh.identity(scope.chain.oldName);
 			// M-E (round 4): a different id at the name is NOT a settled delete — the old repo
-			// may have been renamed and the name taken. The record stays attempted; root
-			// resolves it.
+			// may have been renamed and the name taken. The record stays attempted; the
+			// recovery is a human's call: remove the repo at the name, or retire.
 			if (stillThere && stillThere.id !== scope.chain.oldId)
 				throw new ScrubRefusal(
-					`a different repo (id ${stillThere.id}) sits at ${scope.chain.oldName} — the delete's outcome is not settled; the record stays attempted`,
+					`a different repo (id ${stillThere.id}) sits at ${scope.chain.oldName} — the delete's outcome is not settled; the record stays attempted. Remove the repo at the name, or retire the chain.`,
 					{ scrub: context }
 				);
 			if (!stillThere)
@@ -3081,12 +3080,17 @@ export class ScrubService implements ScrubVerbs {
 		// the crash; a 200 allows this retry (the checks above ran on the fresh reservation).
 		if (chain.delete.attempted !== null) {
 			// The crash check: the repo is looked up by the recorded name and the id
-			// compared — a squatter at the old name has a different id, and a rename
-			// follows the old name's redirect with the same id. Gone means the delete
-			// landed (the recovery); still ours means this is the one retry
-			// (design #291 §5, round-3 item 4).
+			// compared — a rename follows the old name's redirect with the same id. Gone
+			// means the delete landed (the recovery); still ours means this is the one
+			// retry; a DIFFERENT id at the name is not a settled delete — the original may
+			// live renamed — so refuse and keep the record attempted (round-5 X1, matching
+			// round-4 M-E).
 			const stillThere = await github.identity(fullName);
-			if (!stillThere || stillThere.id !== r.repoId) {
+			if (stillThere && stillThere.id !== r.repoId)
+				return refuse(
+					`a different repo (id ${stillThere.id}) sits at ${fullName} — the delete's outcome is not settled; the record stays attempted. Remove the repo at the name, or retire the chain.`
+				);
+			if (!stillThere) {
 				// 404: the delete landed — record confirmed (and the phase) without deleting again.
 				await this.store.run(() => {
 					const state = this.mustRead();
@@ -3095,7 +3099,7 @@ export class ScrubService implements ScrubVerbs {
 						throw new ScrubRefusal("the scrub's record vanished while the section ran — refusing fail closed", {
 							scrub: { action: "reserve" }
 						});
-					const chain2 = scrub2.chains.find((c) => c.oldId === r.repoId);
+					const chain2 = scrub2.chains.find((c) => this.isLiveChain(c) && c.oldId === r.repoId);
 					if (!chain2 || chain2.delete.attempted === null || chain2.delete.confirmed !== null) return;
 					this.writeChain(state, scrub.scrubId, {
 						...chain2,
@@ -3421,8 +3425,8 @@ export class ScrubService implements ScrubVerbs {
 		const scope = chosen[0];
 		if (!scope) throw new ScrubRefusal("the chain's scope vanished while the checks ran — refusing fail closed", { scrub: context });
 		const closeContext: ScrubAudit = { action, scrubId: scope.scrub.scrubId, chain: scope.chain.oldName, target: scope.chain.oldName };
-		// PC (design §4c): an unproven create refuses the close like every other action —
-		// the session runs the create retry or sits until it expires.
+		// PC (design §4c): the gate runs here too; session_close is exempt (round-4 M-C —
+		// the close writes nothing upstream, and the agent must always be able to close).
 		this.pcGate(scope, action);
 		if (scope.scrub.tokenHash !== tokenHash) throw new ScrubRefusal("the scrub token does not match this scrub", { scrub: closeContext });
 		await this.store.run(() => {
@@ -3434,7 +3438,10 @@ export class ScrubService implements ScrubVerbs {
 				});
 			const chain2 = this.findUnfinishedChain(scrub2.chains, (c) => c.oldId === scope.chain.oldId);
 			if (!chain2) throw new ScrubRefusal("the chain vanished while the close ran", { scrub: closeContext });
-			const sessions = chain2.sessions.map((s) => (s === scope.session ? { ...s, closedAt: iso(this.now()) } : s));
+			// The session is matched by its openedAt stamp, not by object identity (round-5
+			// L-a): the pre-mutex and in-mutex reads build fresh objects, and a write in
+			// between would make an identity match a silent no-op that still reports closed.
+			const sessions = chain2.sessions.map((s) => (s.openedAt === scope.session.openedAt ? { ...s, closedAt: iso(this.now()) } : s));
 			this.writeChain(state, scope.scrub.scrubId, { ...chain2, sessions });
 		});
 		return { result: { closed: scope.chain.oldName, closedAt: iso(this.now()) }, audit: closeContext };
@@ -3445,7 +3452,8 @@ export class ScrubService implements ScrubVerbs {
 	 * fresh 128-bit nonce durably recorded with the attempt — and nothing may touch the
 	 * re-created repo until the create is PROVEN: the create returned it, or the repo at
 	 * the name passes the adoption test against a recorded attempt (the marker, the
-	 * attempt's window, private, Actions off, zero issues and PRs). A 422 (the name
+	 * attempt's window, private, empty (no commits), zero issues and PRs — Actions is NOT
+	 * part of the proof, round-4 H-B). A 422 (the name
 	 * exists) applies the adoption test and halts `create-squatted` on failure; an
 	 * uncertain outcome (a timeout, a 5xx, a crash after `attempted`) leaves the attempt
 	 * recorded and the retry GETs the name — 404 records a fresh attempt, a repo there is
@@ -3497,6 +3505,14 @@ export class ScrubService implements ScrubVerbs {
 			const sectionContext: ScrubAudit = { ...context, scrubId: scope2.scrub.scrubId };
 			this.requireToken(scope2, tokenHash, sectionContext);
 			if (scope2.chain.delete.confirmed === null) throw new ScrubRefusal("the delete is not confirmed anymore", { scrub: sectionContext });
+			// M2 (round 5): the phase and the proven stamp are re-checked INSIDE the mutex —
+			// a concurrent repo_create that finished between this call's pre-mutex read and
+			// this section must never be undone (its proven record reset to null, the phase
+			// back to deleted).
+			if (scope2.chain.phase !== "deleted")
+				throw new ScrubRefusal(`repo_create runs in the deleted phase (the chain is ${scope2.chain.phase})`, { scrub: sectionContext });
+			if (scope2.chain.create.confirmed !== null)
+				throw new ScrubRefusal("the create is already recorded — repo_create runs once", { scrub: sectionContext });
 			const spentSession = this.spendBudget(scope2.session, "create", sectionContext);
 			const sessions = scope2.chain.sessions.map((s) => (s === scope2.session ? spentSession : s));
 			this.writeChain(state, scope2.scrub.scrubId, {
@@ -3612,12 +3628,29 @@ export class ScrubService implements ScrubVerbs {
 				nextNumber: 1
 			});
 		});
+		// M3 (round 5): the budget is checked BEFORE any write — a retry whose session
+		// cannot cover the description restore refuses up front (nothing was written), and
+		// the recovery is a new continuation session, not a half-applied call.
+		await this.store.run(() => {
+			const state = this.mustRead();
+			const scope2 = this.resolveActionScope(state, caller, action);
+			const sectionContext: ScrubAudit = { ...context, scrubId: scope2.scrub.scrubId };
+			this.requireToken(scope2, tokenHash, sectionContext);
+			if ((scope2.session.remaining.create ?? 0) < 1)
+				throw new ScrubRefusal(
+					"the create budget cannot cover the description restore — a new continuation session buys more; nothing was written",
+					{ scrub: sectionContext }
+				);
+		});
 		// Stage two: the QUIETING — the very next upstream writes after `proven`, before
 		// any other chain action (round-4 H-B ruling): Actions off, discussions off,
 		// Dependabot security updates off, vulnerability alerts off. One pacer slot per
 		// write (M-B). A failure here HALTS the chain (`create-quieting`); nothing else
 		// runs — the recovery is root's resume, then repo_create adopts the proven repo
-		// and re-runs the quieting idempotently.
+		// and re-runs the quieting idempotently. The retry re-runs these four writes even
+		// when a previous call already quieted: the chain carries no quieted stamp, and
+		// after a resume the repo's settings are unknown — re-applying the idempotent
+		// quieting before any other write is the safe order.
 		try {
 			await this.pacer.acquire();
 			await this.gh.setActionsPermissions(chain.oldName, { enabled: false });
@@ -3689,13 +3722,17 @@ export class ScrubService implements ScrubVerbs {
 			const scope2 = this.resolveActionScope(state, caller, action);
 			this.writeChain(state, scope2.scrub.scrubId, {
 				...scope2.chain,
-				halt: { at: iso(this.now()), reason: `${why} (${label})`, kind: "squat" }
+				halt: { at: iso(this.now()), reason: `${why} (${label})`, kind: "squat", label }
 			});
 		});
-		return new ScrubRefusal(
-			`${why} (${label}). The chain is halted; once a human has removed the repo at the name, the recovery is root's "sudo gh-broker scrub resume ${scope.chain.oldName} --after-squat"`,
-			{ scrub: context }
-		);
+		// The recovery differs by label (round-5 M1): a squatter halt needs a human to
+		// remove the repo at the name; a quieting halt's repo IS the broker's own proven
+		// repo — deleting it would turn a recoverable chain into retire-only.
+		const recovery =
+			label === "create-quieting"
+				? `the repo at ${scope.chain.oldName} is the broker's own proven repo — nothing to delete; the recovery is root's "sudo gh-broker scrub resume ${scope.chain.oldName} --after-squat" (it clears the halt; the next repo_create re-runs the quieting)`
+				: `the chain is halted; once a human has removed the repo at the name, the recovery is root's "sudo gh-broker scrub resume ${scope.chain.oldName} --after-squat"`;
+		return new ScrubRefusal(`${why} (${label}). ${recovery}`, { scrub: context });
 	}
 
 	/**
@@ -3736,7 +3773,30 @@ export class ScrubService implements ScrubVerbs {
 			);
 		if (chain.newId !== null && chain.create.confirmed !== null && identity.id === chain.newId) {
 			// Already proven (the proven record landed, the created one did not): the repo
-			// IS the chain's — finish the quieting and the description restore.
+			// IS the chain's — finish the quieting and the description restore. The
+			// emptiness is re-checked too (round-5 L-b): the reads are cheap, and a repo
+			// that grew between the proven record and this call is not the repo we proved.
+			const commits = await this.readForOpen(
+				action,
+				context,
+				() => this.gh.commitCount(chain.oldName),
+				(err) => `the repo's commits could not be read (${err})`
+			);
+			if (commits > 0) throw await halt(`it has commits already (the repo is not empty)`);
+			const issues = await this.readForOpen(
+				action,
+				context,
+				() => this.gh.allIssues(chain.oldName),
+				(err) => `the repo's issues could not be read (${err})`
+			);
+			if (issues.count > 0) throw await halt(`it has ${issues.count} issue(s) already`);
+			const pulls = await this.readForOpen(
+				action,
+				context,
+				() => this.gh.pullCount(chain.oldName),
+				(err) => `the repo's PR count could not be read (${err})`
+			);
+			if (pulls > 0) throw await halt(`it has ${pulls} PR(s) already`);
 			return this.provenCreate(scope, caller, action, context, tokenHash, identity.id, true);
 		}
 		if (identity.id === chain.oldId) throw await halt("it is the chain's old repo, which the delete confirmed gone");
@@ -3797,9 +3857,9 @@ export class ScrubService implements ScrubVerbs {
 			(err) => `the repo's PR count could not be read (${err})`
 		);
 		if (pulls > 0) throw await halt(`it has ${pulls} PR(s) already`);
-		// The adoption charges nothing: the uncertain attempt that produced this repo
-		// already spent the op, and the create budget is 1 — a second spend would make the
-		// recovery unreachable (design #291 §4c, the uncertain-outcome retry).
+		// The adoption charges no create op for the POST (the uncertain attempt that
+		// produced this repo already spent it); the description restore inside
+		// provenCreate spends the budget's second op (round-4 L3).
 		return this.provenCreate(scope, caller, action, context, tokenHash, identity.id, true);
 	}
 
@@ -6803,9 +6863,7 @@ export function mergeMarkerContent(existing: HoldingMarker, next: HoldingMarker)
 	for (const c of existing.chains ?? [])
 		if (c.id === undefined) legacyNameCounts.set(c.repo.toLowerCase(), (legacyNameCounts.get(c.repo.toLowerCase()) ?? 0) + 1);
 	const chains = next.chains?.map((c) => {
-		const ambiguous =
-			(c.id !== undefined && ((nextIdCounts.get(c.id) ?? 0) > 1 || (existingIdCounts.get(c.id) ?? 0) > 1)) ||
-			(c.id === undefined && (nextIdCounts.get(undefined) ?? 0) > 1);
+		const ambiguous = c.id !== undefined && ((nextIdCounts.get(c.id) ?? 0) > 1 || (existingIdCounts.get(c.id) ?? 0) > 1);
 		const name = c.repo.toLowerCase();
 		const other = ambiguous
 			? undefined
