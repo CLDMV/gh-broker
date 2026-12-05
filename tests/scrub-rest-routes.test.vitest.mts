@@ -303,6 +303,13 @@ describe("the hand-added route extensions, checked against @octokit/openapi (rou
 		expect(specPaths["/repos/{owner}/{repo}"]).toBeDefined();
 	});
 
+	it("the GraphQL endpoint is absent from the spec; the walk's node reads declare it by hand", () => {
+		// The third hand-added route (round-3 item 9): POST /graphql has no operation in
+		// the spec's path map (GraphQL is documented outside the REST spec), so the seam
+		// declares it with the envelope response type and this pin keeps the gap honest.
+		expect(specPaths["/graphql"]).toBeUndefined();
+	});
+
 	it("the projects read answers 410 Gone as zero projects, not a failed read", async () => {
 		const { readDestructionSet } = await import("../src/core/verbs/scrub/destruction.ts");
 		const sent: Sent[] = [];
