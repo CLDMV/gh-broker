@@ -345,7 +345,7 @@ function cliDeps(dir: string, now: number, hooks: { rename?: (from: string, to: 
 }
 
 describe("root reset and import", () => {
-	it("reset moves the previous store aside and starts a fresh cooldown", () => {
+	it("reset moves the previous store aside and starts a fresh cooldown", async () => {
 		const { dir, statePath, config } = caseDir();
 		write(statePath, { ...emptyScrubState(1000), cooldownUntilMs: 0, scrubs: {} });
 		const { d, logs, writes } = cliDeps(dir, 50_000);
@@ -361,7 +361,7 @@ describe("root reset and import", () => {
 		expect(writes).toEqual([[statePath, "missing"]]);
 	});
 
-	it("reset never lowers the clock floor, even over a store that saw a later wall time", () => {
+	it("reset never lowers the clock floor, even over a store that saw a later wall time", async () => {
 		const { dir, statePath, config } = caseDir();
 		write(statePath, { ...emptyScrubState(500_000), cooldownUntilMs: 0 }); // the old store saw 500 s
 		const { d } = cliDeps(dir, 50_000); // the clock has since jumped back to 50 s
@@ -369,7 +369,7 @@ describe("root reset and import", () => {
 		expect(readScrubFile(statePath).state.clockFloorMs).toBe(500_000);
 	});
 
-	it("reset on a corrupt file moves it aside and says so", () => {
+	it("reset on a corrupt file moves it aside and says so", async () => {
 		const { dir, statePath, config } = caseDir();
 		writeFileSync(statePath, "garbage");
 		const { d, logs } = cliDeps(dir, 50_000);
@@ -378,7 +378,7 @@ describe("root reset and import", () => {
 		expect(readScrubFile(statePath).status).toBe("ok");
 	});
 
-	it("reset with no store file just starts fresh", () => {
+	it("reset with no store file just starts fresh", async () => {
 		const { dir, statePath, config } = caseDir();
 		const { d, logs } = cliDeps(dir, 50_000);
 		await expect(scrubCommand("reset", [], config, d)).resolves.toBe(0);
@@ -386,7 +386,7 @@ describe("root reset and import", () => {
 		expect(readScrubFile(statePath).status).toBe("ok");
 	});
 
-	it("import restores a moved-aside store, bumps the floor and restarts the cooldown", () => {
+	it("import restores a moved-aside store, bumps the floor and restarts the cooldown", async () => {
 		const { dir, statePath, config } = caseDir();
 		const saved = join(dir, "saved.json");
 		write(saved, { ...emptyScrubState(1000), cooldownUntilMs: 42, scrubs: {} });
@@ -398,7 +398,7 @@ describe("root reset and import", () => {
 		expect(state.cooldownUntilMs).toBe(90_000 + 120_000); // a fresh cooldown, not the saved one
 	});
 
-	it("import takes the highest of the old store's floor, the imported floor and now", () => {
+	it("import takes the highest of the old store's floor, the imported floor and now", async () => {
 		const { dir, statePath, config } = caseDir();
 		const saved = join(dir, "saved.json");
 		write(saved, { ...emptyScrubState(700_000), cooldownUntilMs: 42 }); // the imported store saw 700 s
@@ -413,7 +413,7 @@ describe("root reset and import", () => {
 		expect(readScrubFile(statePath).state.clockFloorMs).toBe(700_000);
 	});
 
-	it("import refuses a missing or corrupt file", () => {
+	it("import refuses a missing or corrupt file", async () => {
 		const { dir, config } = caseDir();
 		const { d } = cliDeps(dir, 50_000);
 		await expect(scrubCommand("import", [join(dir, "nope.json")], config, d)).rejects.toThrow(/does not exist/);
@@ -422,7 +422,7 @@ describe("root reset and import", () => {
 		await expect(scrubCommand("import", [corrupt], config, d)).rejects.toThrow(/not a valid scrub state file/);
 	});
 
-	it("import and reset refuse to clobber a state the daemon wrote after the command read it", () => {
+	it("import and reset refuse to clobber a state the daemon wrote after the command read it", async () => {
 		const { dir, statePath, config } = caseDir();
 		const saved = join(dir, "saved.json");
 		write(saved, emptyScrubState(1000));
@@ -447,7 +447,7 @@ describe("root reset and import", () => {
 		expect(readScrubFile(statePath).state.cooldownUntilMs).toBe(777);
 	});
 
-	it("reset names the moved-aside store when the broker wins the write race", () => {
+	it("reset names the moved-aside store when the broker wins the write race", async () => {
 		const { dir, statePath, config } = caseDir();
 		write(statePath, emptyScrubState(1000)); // a live store the command moves aside
 		const daemonWrite = (): void => write(statePath, { ...emptyScrubState(1000), cooldownUntilMs: 777 });
@@ -476,7 +476,7 @@ describe("root reset and import", () => {
 		expect(readScrubFile(statePath).state.cooldownUntilMs).toBe(777);
 	});
 
-	it("reset and import honor a configured cooldown", () => {
+	it("reset and import honor a configured cooldown", async () => {
 		const { dir, statePath, config } = caseDir();
 		const cfg = { ...config, scrub: { cooldownSeconds: 300 } };
 		const { d } = cliDeps(dir, 50_000);
@@ -486,7 +486,7 @@ describe("root reset and import", () => {
 });
 
 describe("the archive's integrity", () => {
-	it("appendArchive fails on a corrupt archive instead of silently replacing it", () => {
+	it("appendArchive fails on a corrupt archive instead of silently replacing it", async () => {
 		const { dir, statePath } = caseDir();
 		ensureStoreDirs(statePath);
 		const store = new ScrubStore(statePath);
@@ -584,7 +584,7 @@ describe("root resume, resolve and show-archive", () => {
 		};
 	};
 
-	it("resume --accept-shift for a foreign issue moves nextNumber past it and raises offset", () => {
+	it("resume --accept-shift for a foreign issue moves nextNumber past it and raises offset", async () => {
 		const { statePath, config } = caseDir();
 		const at = iso(T0);
 		write(
@@ -608,7 +608,7 @@ describe("root resume, resolve and show-archive", () => {
 		expect(logs.join("\n")).toContain("resumed example-org/repo");
 	});
 
-	it("resume --accept-shift for our own issue landing elsewhere records it with the shift", () => {
+	it("resume --accept-shift for our own issue landing elsewhere records it with the shift", async () => {
 		const { statePath, config } = caseDir();
 		const at = iso(T0);
 		write(
@@ -642,7 +642,7 @@ describe("root resume, resolve and show-archive", () => {
 		expect(chain.movedOut["pending:node-4"]).toBeUndefined();
 	});
 
-	it("resume --after-squat clears only a squatter halt; the wrong mode is refused", () => {
+	it("resume --after-squat clears only a squatter halt; the wrong mode is refused", async () => {
 		const { statePath, config } = caseDir();
 		write(statePath, stateWith({ halt: { at: iso(T0), reason: "the chain's name is held by a squatter (id 99)", kind: "squat" } }));
 		const { d } = cliDeps(statePath, T0);
@@ -651,7 +651,7 @@ describe("root resume, resolve and show-archive", () => {
 		expect(readScrubFile(statePath).state.scrubs!["scrub-1"]!.chains[0]!.halt).toBeNull();
 	});
 
-	it("resume refuses a chain that is not halted, and the CAS refuses a racing write", () => {
+	it("resume refuses a chain that is not halted, and the CAS refuses a racing write", async () => {
 		const { statePath, config } = caseDir();
 		write(statePath, stateWith());
 		const { d } = cliDeps(statePath, T0);
@@ -670,7 +670,7 @@ describe("root resume, resolve and show-archive", () => {
 		);
 	});
 
-	it("resolve --adopted records the pending record in holding; --not-transferred drops it", () => {
+	it("resolve --adopted records the pending record in holding; --not-transferred drops it", async () => {
 		const { statePath, config } = caseDir();
 		const at = iso(T0);
 		write(statePath, stateWith({ movedOut: { "pending:node-4": { originalNumber: 4, resolution: "in-holding", createdAt: at } } }));
@@ -691,7 +691,7 @@ describe("root resume, resolve and show-archive", () => {
 		);
 	});
 
-	it("show-archive prints the chain's archive file", () => {
+	it("show-archive prints the chain's archive file", async () => {
 		const { dir, statePath, config } = caseDir();
 		write(statePath, stateWith());
 		mkdirSync(join(dir, "archive"), { recursive: true });
