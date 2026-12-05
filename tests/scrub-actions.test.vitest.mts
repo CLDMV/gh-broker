@@ -1118,7 +1118,7 @@ describe("retire-then-continue in one scrub (round-5 H1)", () => {
 			session: "sess-2",
 			scrubToken: "tok-1",
 			scrubId: "scrub-1",
-			budgets: { transfersOut: 5, snapshot: 2 }
+			budgets: { transfersOut: 5, snapshot: 2, abortTransfers: 5 }
 		})) as { detail: { reservation: { id: string } } };
 		const opened = (await h.call({
 			action: "session_open",
@@ -1130,6 +1130,50 @@ describe("retire-then-continue in one scrub (round-5 H1)", () => {
 		expect(opened.session.name).toBe("sess-2"); // chain B's own session
 		// One action writes chain B: the snapshot retake.
 		await expect(h.call(actionArgs({ action: "settings_snapshot" }))).resolves.toBeTruthy();
+		// A refunded action: the snapshot retake's read fails refundably — the op refunds
+		// through the LIVE chain's find (round-6 H2), never onto retired A.
+		(h.github.readSnapshot as ReturnType<typeof vi.fn>).mockRejectedValueOnce(Object.assign(new Error("rate limited"), { status: 429 }));
+		await expect(h.call(actionArgs({ action: "settings_snapshot" }))).rejects.toThrow(/rate limited.*refunded/);
+		const bAfterRefund = h.readState().scrubs!["scrub-1"]!.chains.find((c) => c.phase !== "aborted")!;
+		expect(bAfterRefund.sessions[0]!.remaining.snapshot).toBe(1); // the refunding retake's op came back (the first retake spent its own)
+		// A refundable abort failure: the abort's transfer back fails refundably and the op
+		// refunds through the LIVE chain's find (round-6 H2), never onto retired A. The
+		// transfer-out needs an issue to move (the zero-check would only flip the phase):
+		// one issue for the transfer-out, then zero for the delete's checks.
+		(h.github.issueNode as ReturnType<typeof vi.fn>).mockResolvedValue({ nodeId: "node-b", repoId: 11, createdAt: iso(T0) });
+		(h.github.allIssues as ReturnType<typeof vi.fn>)
+			.mockResolvedValueOnce({ count: 1, lowest: 1 }) // the transfer-out's zero-check: an issue to move
+			.mockResolvedValue({ count: 0, lowest: undefined }); // the delete's checks
+		(h.github.transferIssueToHolding as ReturnType<typeof vi.fn>).mockResolvedValue({ nodeId: "n2", number: 1 });
+		await expect(h.call(actionArgs({ action: "issue_transfer_out" }))).resolves.toBeTruthy(); // B moves to moved-out with the record
+		const bMovedOut = h.readState().scrubs!["scrub-1"]!.chains.find((c) => c.phase !== "aborted")!.movedOut;
+		const movedOutKey = Object.keys(bMovedOut)[0]!;
+		expect(movedOutKey).toBe("n2"); // the transfer's record is on B
+		(h.github.transferNode as ReturnType<typeof vi.fn>).mockRejectedValueOnce(Object.assign(new Error("rate limited"), { status: 429 }));
+		await expect(h.call(actionArgs({ action: "abort" }))).rejects.toThrow(/rate limited.*refunded/);
+		const bAfterBack = h.readState().scrubs!["scrub-1"]!.chains.find((c) => c.phase !== "aborted")!;
+		expect(bAfterBack.sessions[0]!.remaining.abortTransfers).toBe(5); // the op refunded
+		// A delete reserve records on the LIVE chain (round-6 H2's site), and the delete
+		// consume's refundable failure leaves the record attempted for the retry. (The
+		// slot's cooldown from the abort's lapse passes first.)
+		h.clock.t += 120_000 + 1;
+		await expect(
+			h.call({ action: "reserve", kind: "delete", owner: "example-org", repo: "repo", session: "sess-2", scrubToken: "tok-1" })
+		).resolves.toBeTruthy();
+		const bAfterReserve = h.readState().scrubs!["scrub-1"]!.chains.find((c) => c.phase !== "aborted")!;
+		expect(bAfterReserve.delete.attempted).toBeNull(); // a fresh reserve: the record is on B, not A
+		(h.github.repoDelete as ReturnType<typeof vi.fn>).mockRejectedValueOnce(Object.assign(new Error("rate limited"), { status: 429 }));
+		const deleteArgs = {
+			action: "repo_delete",
+			reservationId: h.readState().reservation!.id,
+			session: "sess-2",
+			scrubToken: "tok-1",
+			otp: "123456"
+		};
+		await expect(h.call(deleteArgs)).rejects.toThrow(/rate limited/);
+		const bAfterDelete = h.readState().scrubs!["scrub-1"]!.chains.find((c) => c.phase !== "aborted")!;
+		expect(bAfterDelete.delete.attempted).not.toBeNull(); // the record stays for the retry
+		expect(movedOutKey).toBe("n2"); // the transfer's holding node id
 
 		// Chain A's record is intact: its phase, its sessions, and the movedOut entries that
 		// are the only record of its issues still in holding.
@@ -1141,14 +1185,22 @@ describe("retire-then-continue in one scrub (round-5 H1)", () => {
 		// Chain B is the live one, with its own snapshot.
 		const b = chains.find((c) => c.phase !== "aborted")!;
 		expect(b.oldId).toBe(11);
-		expect(b.phase).toBe("snapshotted");
+		expect(b.phase).toBe("moved-out"); // B went on through the walk's start
 		expect(b.snapshot).not.toBeNull();
 		// The marker carries BOTH entries, each with its own phase.
 		const [content] = (h.github.writeHoldingMarker as ReturnType<typeof vi.fn>).mock.calls.at(-1)!;
 		expect(content.chains).toEqual([
 			{ repo: "example-org/repo", phase: "aborted", id: 11 },
-			{ repo: "example-org/repo", phase: "snapshotted", id: 11 }
+			{ repo: "example-org/repo", phase: "moved-out", id: 11 }
 		]);
+		// Round-6 X8: the ACQUIRE's own marker write carries the ids too — the merge's
+		// ambiguity guards never see an id-less fresh entry, so an acquire followed by a
+		// merge keeps them (the final content above is that merge's product).
+		const [acquireContent] = (h.github.writeHoldingMarker as ReturnType<typeof vi.fn>).mock.calls[0]!;
+		expect(acquireContent.chains).toEqual([
+			{ repo: "example-org/repo", phase: "aborted", id: 11 },
+			{ repo: "example-org/repo", phase: "snapshotted", id: 11 }
+		]); // the acquire's own write: B is snapshotted there
 	});
 });
 
@@ -1284,6 +1336,72 @@ describe("repo_create (proven create)", () => {
 		expect(chain.create.confirmed).not.toBeNull(); // the proven create was never undone
 		expect(chain.create.attempts).toHaveLength(1); // exactly one attempt
 		expect(chain.halt).toBeNull(); // no create-squatted halt from the loser
+	});
+
+	it("a raced adoption can never halt or reset the proven create (round-6 H1)", async () => {
+		const h = harness(scrubFixture([deletedChain()]));
+		// A and B overlap: both pre-mutex reads predate A's proven record. A's repo IS at
+		// the name when B looks (the realistic race), so B takes the adoption path — and
+		// the in-mutex guard refuses it before it can halt or reset anything.
+		let releaseB!: () => void;
+		const bParked = new Promise<void>((r) => {
+			releaseB = r;
+		});
+		let releasePost!: () => void;
+		const postParked = new Promise<void>((r) => {
+			releasePost = r;
+		});
+		let identityCalls = 0;
+		(h.github.identity as ReturnType<typeof vi.fn>).mockImplementation(async () => {
+			identityCalls++;
+			if (identityCalls === 2) await bParked; // B parks at its identity read
+			return identityCalls === 1 ? undefined : { id: 42, fullName: "example-org/repo" }; // A: the name is free; B: A's repo is there
+		});
+		(h.github.repoCreate as ReturnType<typeof vi.fn>).mockImplementation(async () => {
+			await postParked; // A's POST parks until its release
+			return { id: 42, fullName: "example-org/repo" };
+		});
+		markerFacts(h); // the proof read sees the marker the create carried
+		(h.github.allIssues as ReturnType<typeof vi.fn>).mockResolvedValue({ count: 0, lowest: undefined });
+		(h.github.pullCount as ReturnType<typeof vi.fn>).mockResolvedValue(0);
+		const pa = h.call(actionArgs({ action: "repo_create" }));
+		const pb = h.call(actionArgs({ action: "repo_create" }));
+		releasePost(); // A's POST resolves; A proves and reaches created
+		await expect(pa).resolves.toBeTruthy();
+		releaseB(); // B proceeds: the adoption path runs against A's finished create
+		await expect(pb).rejects.toThrow(
+			/the chain moved on while this call ran \(the chain is created\) — a concurrent repo_create finished; nothing was written or halted/
+		);
+		const chain = h.readState().scrubs!["scrub-1"]!.chains[0]!;
+		expect(chain.phase).toBe("created");
+		expect(chain.create.confirmed).not.toBeNull(); // the proven record was never reset
+		expect(chain.halt).toBeNull(); // our own chain was never halted
+	});
+
+	it("a fresh create with a one-op budget refuses before the POST (round-6 M1)", async () => {
+		const h = harness(
+			scrubFixture([
+				deletedChain({
+					sessions: [
+						{
+							openedAt: iso(T0),
+							expiresAt: iso(T0 + 600_000),
+							declared: { ...walkBudgets, create: 1 },
+							remaining: { ...walkBudgets, create: 1 },
+							globalShare: 500
+						}
+					]
+				})
+			])
+		);
+		(h.github.identity as ReturnType<typeof vi.fn>).mockResolvedValue(undefined); // the name is free
+		await expect(h.call(actionArgs({ action: "repo_create" }))).rejects.toThrow(
+			/the create budget cannot cover the create and its description restore — a new continuation session buys more; nothing was spent/
+		);
+		expect(h.github.repoCreate).not.toHaveBeenCalled(); // no POST
+		const chain = h.readState().scrubs!["scrub-1"]!.chains[0]!;
+		expect(chain.sessions[0]!.remaining.create).toBe(1); // nothing was spent
+		expect(chain.create.attempted).toBeNull(); // no attempt recorded
 	});
 
 	it("a session that cannot cover the description restore refuses before any write (round-5 M3)", async () => {
