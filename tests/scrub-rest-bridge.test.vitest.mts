@@ -72,7 +72,7 @@ describe("the typed REST bridge is binding", () => {
 			},
 			{
 				file: "src/core/verbs/scrub/rest.ts",
-				text: 'const pageParams = { ...params, per_page: 100 as const, page, ...withSignal(signal) } as Endpoints[R]["parameters"] & SignalOption',
+				text: '{ ...params, per_page: 100 as const, page, ...withSignal(signal) } as Endpoints[R]["parameters"] & SignalOption',
 				reason:
 					"the typed bridge's collectList: TypeScript cannot prove a spread of the generic Endpoints[R] parameters still satisfies that same generic type"
 			},
@@ -83,12 +83,12 @@ describe("the typed REST bridge is binding", () => {
 			},
 			{
 				file: "src/core/verbs/scrub/snapshot.ts",
-				text: 'const pageParams = { ...params, per_page: PAGE, page, ...withSignal(opts) } as Endpoints[R]["parameters"] & SignalOption',
+				text: '{ ...params, per_page: PAGE, page, ...withSignal(opts) } as Endpoints[R]["parameters"] & SignalOption',
 				reason: "the snapshot's collect: the same generic spread as collectList"
 			},
 			{
 				file: "src/core/verbs/scrub/destruction.ts",
-				text: 'const pageParams = { ...params, per_page: PAGE, page } as Endpoints[R]["parameters"] & SignalOption',
+				text: '{ ...params, per_page: PAGE, page } as Endpoints[R]["parameters"] & SignalOption',
 				reason: "the destruction walk's collect: the same generic spread as collectList"
 			}
 		];

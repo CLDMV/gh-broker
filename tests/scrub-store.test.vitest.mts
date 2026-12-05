@@ -541,7 +541,26 @@ describe("the chain parse", () => {
 	it("an issueState entry predating activeLockReason parses with the reason null (round-3 item 10)", () => {
 		const base = deepState();
 		const chain = base.scrubs["scrub-1"]!.chains[0]!;
-		const snapshot = chain.snapshot!;
+		const snapshot = {
+			takenAt: "2026-12-01T12:05:00.000Z",
+			kinds: {
+				meta: {},
+				features: {},
+				default_branch: "main",
+				merge: {},
+				labels: [],
+				milestones: [],
+				custom_properties: [],
+				variables: {},
+				environments: [],
+				webhooks: [],
+				collaborators: [],
+				teams: [],
+				actions: {}
+			},
+			issueState: {},
+			orgSecretAccess: { actions: [], dependabot: [], variables: [] }
+		};
 		const legacy = {
 			...snapshot,
 			issueState: { "4": { locked: true, pinned: false } } // no activeLockReason at all
@@ -895,9 +914,7 @@ describe("root waive updates the holding marker on the walked→restored transit
 		expect(content).toEqual({
 			scrubId: "scrub-1",
 			tokenHash: "h",
-			user: undefined,
-			chains: [{ repo: "example-org/repo", phase: "restored" }],
-			acquiredAt: undefined
+			chains: [{ repo: "example-org/repo", phase: "restored", id: 11 }]
 		});
 	});
 
@@ -947,25 +964,46 @@ describe("root waive updates the holding marker on the walked→restored transit
 			}
 		};
 		(d as unknown as { holdingMarkerRead: () => Promise<unknown> }).holdingMarkerRead = () => Promise.resolve(marker);
-		// The daemon recorded a second restore kind between the command's first read and
-		// its marker write: the marker must carry the daemon's state, never roll it back.
-		const daemonState = waivedState();
-		const daemonChain = daemonState.scrubs["scrub-1"]!.chains[0]!;
-		daemonChain.waivedItems = { labels: [{ item: "bug", reason: "r", by: "root" }] };
-		let calls = 0;
-		const reads: ScrubState[] = [];
+		// Both labels must be waived for the walked→restored move that writes the marker.
+		await expect(scrubCommand("waive", ["example-org/repo", "labels", "bug", "--reason", "r"], config, d)).resolves.toBe(0);
+		expect(markerWrites).toHaveLength(0); // no phase move yet: no marker write
+		// The daemon changed the scrub between the command's reads: it added a second chain
+		// (aborted). The command's first read sees it; its own store write then moves the
+		// walked chain to restored; the marker write's re-read must carry BOTH — the
+		// command's move AND the daemon's chain — never a rollback to an earlier view.
+		let reads = 0;
 		(d as unknown as { readStore: (path: string) => ScrubFileReading }).readStore = (path: string) => {
-			calls++;
-			const state = calls === 1 ? readScrubFile(path).state : daemonState;
-			reads.push(state);
+			reads++;
+			// The first read is the file as it stands. Every later read is the file PLUS the
+			// daemon's second chain (added once, between the command's first read and its
+			// marker write) — so the marker write's re-read sees the command's own restored
+			// move AND the daemon's chain, never a rollback to an earlier view.
+			const state: ScrubState = JSON.parse(JSON.stringify(readScrubFile(path).state));
+			if (reads > 1) {
+				const scrub2 = state.scrubs["scrub-1"]!;
+				if (!scrub2.chains.some((c) => c.oldId === 12))
+					scrub2.chains.push({
+						...scrub2.chains[0]!,
+						oldId: 12,
+						oldName: "example-org/other",
+						phase: "aborted",
+						abortedAt: "2026-12-01T12:09:00.000Z",
+						restoreFailures: {},
+						waivedItems: {},
+						restoreKinds: {}
+					});
+			}
 			return { status: "ok", state };
 		};
 		await expect(scrubCommand("waive", ["example-org/repo", "labels", "docs", "--reason", "r"], config, d)).resolves.toBe(0);
 		expect(markerWrites).toHaveLength(1);
 		const [content] = markerWrites[0]!;
-		// The marker's entry carries the daemon's OWN chain state (the recorded waive), not
-		// a rollback to the command's earlier view.
-		expect(content).toMatchObject({ chains: [{ repo: "example-org/repo", phase: "restored" }] });
+		// The marker's chains are the daemon's OWN state: the restored chain and the
+		// daemon's newly aborted second chain — never a rollback to the command's view.
+		expect(content.chains).toEqual([
+			{ repo: "example-org/repo", phase: "restored", id: 11 },
+			{ repo: "example-org/other", phase: "aborted", id: 12 }
+		]);
 	});
 
 	it("the audit row is written even when the marker write throws (round-3 item 2)", async () => {
@@ -980,11 +1018,15 @@ describe("root waive updates the holding marker on the walked→restored transit
 				throw Object.assign(new Error("409 conflict"), { status: 409 });
 			}
 		};
-		await expect(scrubCommand("waive", ["example-org/repo", "labels", "bug", "--reason", "r"], config, dd as never)).rejects.toThrow(
+		// Both labels must be waived for the phase move that reaches the marker write; the
+		// write throws, and the audit rows of BOTH waives stand.
+		await expect(scrubCommand("waive", ["example-org/repo", "labels", "bug", "--reason", "r"], config, dd as never)).resolves.toBe(0);
+		await expect(scrubCommand("waive", ["example-org/repo", "labels", "docs", "--reason", "r"], config, dd as never)).rejects.toThrow(
 			/409 conflict/
 		);
-		expect(audits).toHaveLength(1);
-		expect(audits[0]).toMatchObject({ decision: "scrub-waive", by: "root", detail: expect.stringContaining("labels") });
+		expect(audits).toHaveLength(2);
+		expect(audits[0]).toMatchObject({ decision: "scrub-waive", by: "root", detail: expect.stringContaining("bug") });
+		expect(audits[1]).toMatchObject({ decision: "scrub-waive", by: "root", detail: expect.stringContaining("docs") });
 		expect(markerWrites).toHaveLength(0);
 	});
 

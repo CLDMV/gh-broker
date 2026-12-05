@@ -1692,10 +1692,19 @@ export class ScrubService implements ScrubVerbs {
 			throw new ScrubRefusal(`the chain is halted: ${scope.chain.halt.reason}`, {
 				scrub: { action, scrubId: scope.scrub.scrubId, chain: scope.chain.oldName, target: scope.chain.oldName }
 			});
-		// PC (design §4c, the continuation exception): while the chain is in `deleted` with
-		// its create attempted and not proven, the session this continuation opened may run
-		// ONLY the repo_create retry — it proves the create or halts the chain. Everything
-		// else is refused here, with what is allowed said plainly (round-3, PC answer A).
+		this.pcGate(scope, action);
+		return scope;
+	}
+
+	/** PC (design §4c, the continuation exception): while the chain is in `deleted` with
+	 * its create attempted and not proven, the session this continuation opened may run
+	 * ONLY the repo_create retry (and the consume that opened it) — it proves the create
+	 * or halts the chain. Everything else is refused with exactly what is allowed said
+	 * plainly (round-3, PC answer A). Every scope resolver runs this: resolveActionScope
+	 * for the walk actions, and session_close's own live loop — a close of an unproven
+	 * chain's session is refused like any other action; the session runs the create or
+	 * sits until it expires. */
+	private pcGate(scope: { scrub: ScrubRecord; chain: ChainRecord }, action: string): void {
 		if (
 			scope.chain.phase === "deleted" &&
 			scope.chain.create.attempted !== null &&
@@ -1707,7 +1716,6 @@ export class ScrubService implements ScrubVerbs {
 				"the chain's create is attempted and not proven yet (PC) — the only action this session may run is the repo_create retry; a halt ends the exception",
 				{ scrub: { action, scrubId: scope.scrub.scrubId, chain: scope.chain.oldName, target: scope.chain.oldName } }
 			);
-		return scope;
 	}
 
 	/** The chain lookup for the consuming actions: only an UNFINISHED chain qualifies — a
@@ -3346,6 +3354,9 @@ export class ScrubService implements ScrubVerbs {
 		const scope = chosen[0];
 		if (!scope) throw new ScrubRefusal("the chain's scope vanished while the checks ran — refusing fail closed", { scrub: context });
 		const closeContext: ScrubAudit = { action, scrubId: scope.scrub.scrubId, chain: scope.chain.oldName, target: scope.chain.oldName };
+		// PC (design §4c): an unproven create refuses the close like every other action —
+		// the session runs the create retry or sits until it expires.
+		this.pcGate(scope, action);
 		if (scope.scrub.tokenHash !== tokenHash) throw new ScrubRefusal("the scrub token does not match this scrub", { scrub: closeContext });
 		await this.store.run(() => {
 			const state = this.mustRead();

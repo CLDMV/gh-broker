@@ -425,7 +425,11 @@ describe("settings_snapshot", () => {
 		});
 		await h.call(actionArgs({ action: "settings_snapshot" }));
 		const chain = h.readState().scrubs!["scrub-1"]!.chains[0]!;
-		expect(chain.snapshot!.issueState).toEqual({ "1": { locked: false, pinned: false }, "4": { locked: false, pinned: true } });
+		// The store's round-trip normalizes every entry's reason to null (round-3 item 10).
+		expect(chain.snapshot!.issueState).toEqual({
+			"1": { locked: false, pinned: false, activeLockReason: null },
+			"4": { locked: false, pinned: true, activeLockReason: null }
+		});
 	});
 });
 
@@ -703,7 +707,7 @@ describe("abort", () => {
 		const h = harness(seedWithIssues());
 		const out = (await h.call(actionArgs({ action: "abort" }))) as { returned: number; numberAfterReturn: number; phase: string };
 		expect(out).toMatchObject({ returned: 2, numberAfterReturn: 9, phase: "moved-out" });
-		expect(h.github.transferNode).toHaveBeenCalledWith("node-b", 11); // the lowest original (2) first, to the OLD repo BY ID
+		expect(h.github.transferNode).toHaveBeenCalledWith("node-b", "example-org/repo"); // the lowest original (2) first, to the live repo at the chain's name
 		const chain = h.readState().scrubs!["scrub-1"]!.chains[0]!;
 		expect(chain.movedOut["node-b"]).toEqual({ originalNumber: 2, resolution: "returned" });
 		expect(chain.sessions[0]!.remaining.abortTransfers).toBe(4);
@@ -784,14 +788,14 @@ describe("abort", () => {
 		(h.github.issueNodeById as ReturnType<typeof vi.fn>).mockResolvedValueOnce({ nodeId: "node-4", number: 1, repoDatabaseId: 2 });
 		const out = (await h.call(actionArgs({ action: "abort" }))) as { returned: number };
 		expect(out.returned).toBe(2); // the lowest original first — and it is not a pending key
-		expect(h.github.transferNode).toHaveBeenCalledWith("node-b", 11);
+		expect(h.github.transferNode).toHaveBeenCalledWith("node-b", "example-org/repo"); // the live repo at the chain's name
 		const chain = h.readState().scrubs!["scrub-1"]!.chains[0]!;
 		expect(chain.movedOut["node-4"]).toMatchObject({ originalNumber: 4, resolution: "in-holding", createdAt: "2026-11-01T10:00:00Z" });
 		expect(chain.movedOut["pending:node-4"]).toBeUndefined();
 		// The next abort returns the adopted issue by its (stable) node id.
 		const out2 = (await h.call(actionArgs({ action: "abort" }))) as { returned: number };
 		expect(out2.returned).toBe(4);
-		expect(h.github.transferNode).toHaveBeenLastCalledWith("node-4", 11);
+		expect(h.github.transferNode).toHaveBeenLastCalledWith("node-4", "example-org/repo"); // the live repo at the chain's name
 	});
 
 	it("a delete that spends its code between abort's read and abort's section blocks the transfer", async () => {
@@ -903,7 +907,7 @@ describe("abort", () => {
 		h.clock.t = T0 + 900_000 + 120_000 + 1; // the reservation has lapsed by the clock
 		const out = (await h.call(actionArgs({ action: "abort" }))) as { returned: number };
 		expect(out.returned).toBe(2);
-		expect(h.github.transferNode).toHaveBeenCalledWith("node-b", 11);
+		expect(h.github.transferNode).toHaveBeenCalledWith("node-b", "example-org/repo"); // the live repo at the chain's name
 	});
 
 	it("the crash path refuses a squatter at the old name — the old repo is looked up BY ID", async () => {
@@ -1175,7 +1179,7 @@ describe("repo_create (proven create)", () => {
 			session: "sess-2",
 			scrubToken: "tok-1",
 			scrubId: "scrub-1",
-			budgets: { transfersOut: 5 },
+			budgets: { transfersOut: 5, create: 2 },
 			continuation: true
 		})) as { detail: { reservation: { id: string } } };
 		await expect(
@@ -1189,7 +1193,7 @@ describe("repo_create (proven create)", () => {
 		).resolves.toBeTruthy();
 		// Every action but repo_create is refused, with exactly what is allowed said.
 		await expect(h.call(actionArgs({ action: "session_close" }))).rejects.toThrow(
-			/the create is attempted and not proven yet \(PC\) — the only action this session may run is the repo_create retry/
+			/the chain's create is attempted and not proven yet \(PC\) — the only action this session may run is the repo_create retry/
 		);
 		await expect(h.call(actionArgs({ action: "abort" }))).rejects.toThrow(/the only action this session may run is the repo_create retry/);
 		await expect(h.call(actionArgs({ action: "issue_transfer_back", originalNumber: 1 }))).rejects.toThrow(
@@ -1199,13 +1203,19 @@ describe("repo_create (proven create)", () => {
 		// create runs fresh and proves.
 		(h.github.identity as ReturnType<typeof vi.fn>).mockResolvedValue(undefined);
 		(h.github.repoCreate as ReturnType<typeof vi.fn>).mockResolvedValue({ id: 42, fullName: "example-org/repo" });
-		(h.github.repoFacts as ReturnType<typeof vi.fn>).mockResolvedValue({
-			id: 42,
-			fullName: "example-org/repo",
-			private: true,
-			createdAt: iso(T0 + 1_000),
-			hasDiscussions: false,
-			description: createMarker(NONCE)
+		// The proof read: the repo carries the marker of the attempt that just ran (a fresh
+		// nonce, read back from the store's recorded attempt).
+		(h.github.repoFacts as ReturnType<typeof vi.fn>).mockImplementation(async () => {
+			const chain = h.readState().scrubs!["scrub-1"]!.chains[0]!;
+			const nonce = chain.create.attempts!.at(-1)!.nonce;
+			return {
+				id: 42,
+				fullName: "example-org/repo",
+				private: true,
+				createdAt: iso(T0 + 1_000),
+				hasDiscussions: false,
+				description: createMarker(nonce)
+			};
 		});
 		(h.github.actionsEnabled as ReturnType<typeof vi.fn>).mockResolvedValue(false);
 		(h.github.allIssues as ReturnType<typeof vi.fn>).mockResolvedValue({ count: 0, lowest: undefined });
@@ -1228,7 +1238,7 @@ describe("repo_create (proven create)", () => {
 			session: "sess-2",
 			scrubToken: "tok-1",
 			scrubId: "scrub-1",
-			budgets: { transfersOut: 5 },
+			budgets: { transfersOut: 5, create: 2 },
 			continuation: true
 		})) as { detail: { reservation: { id: string } } };
 		await h.call({
@@ -1246,8 +1256,10 @@ describe("repo_create (proven create)", () => {
 		const afterCrash = h.readState().scrubs!["scrub-1"]!.chains[0]!;
 		expect(afterCrash.create.attempted).not.toBeNull();
 		expect(afterCrash.create.confirmed).toBeNull();
-		expect(afterCrash.halt).toBeUndefined(); // an uncertain outcome never halts
+		expect(afterCrash.halt).toBeNull(); // an uncertain outcome never halts
 		// The same recovery shape still works: the continuation reserve+consume is allowed.
+		// (The consume's lapse set the slot cooldown; the clock moves past it.)
+		h.clock.t += 120_000 + 1;
 		const reserved2 = (await h.call({
 			action: "reserve",
 			kind: "open",
@@ -1256,7 +1268,7 @@ describe("repo_create (proven create)", () => {
 			session: "sess-3",
 			scrubToken: "tok-1",
 			scrubId: "scrub-1",
-			budgets: { transfersOut: 5 },
+			budgets: { transfersOut: 5, create: 2 },
 			continuation: true
 		})) as { detail: { reservation: { id: string } } };
 		await expect(
@@ -1938,8 +1950,8 @@ describe("the marker writes under the store mutex (review item 7)", () => {
 			scrubId: "scrub-1",
 			tokenHash: hashToken("tok-1"),
 			chains: [
-				{ repo: "example-org/repo", phase: "snapshotted" },
-				{ repo: "example-org/other", phase: "snapshotted" }
+				{ repo: "example-org/repo", phase: "snapshotted", id: 11 },
+				{ repo: "example-org/other", phase: "snapshotted", id: 12 }
 			]
 		};
 		const marker: { content: typeof initial; sha: string } = { content: initial, sha: "m0" };
@@ -1984,8 +1996,8 @@ describe("the marker writes under the store mutex (review item 7)", () => {
 		// Both chains moved-out, in the store's append order — A's late write carried B's
 		// newer phase instead of regressing it.
 		expect(marker.content.chains).toEqual([
-			{ repo: "example-org/repo", phase: "moved-out" },
-			{ repo: "example-org/other", phase: "moved-out" }
+			{ repo: "example-org/repo", phase: "moved-out", id: 11 },
+			{ repo: "example-org/other", phase: "moved-out", id: 12 }
 		]);
 		for (const put of puts) expect(put.content.chains).toEqual(marker.content.chains);
 	});
@@ -1996,8 +2008,8 @@ describe("the marker writes under the store mutex (review item 7)", () => {
 			scrubId: "scrub-1",
 			tokenHash: hashToken("tok-1"),
 			chains: [
-				{ repo: "example-org/repo", phase: "snapshotted" },
-				{ repo: "example-org/other", phase: "snapshotted" }
+				{ repo: "example-org/repo", phase: "snapshotted", id: 11 },
+				{ repo: "example-org/other", phase: "snapshotted", id: 12 }
 			]
 		};
 		const marker: { content: typeof initial; sha: string } = { content: initial, sha: "m0" };
@@ -2036,8 +2048,8 @@ describe("the marker writes under the store mutex (review item 7)", () => {
 		await releaseB({ count: 0 });
 		await pb;
 		expect(marker.content.chains).toEqual([
-			{ repo: "example-org/repo", phase: "moved-out" },
-			{ repo: "example-org/other", phase: "moved-out" }
+			{ repo: "example-org/repo", phase: "moved-out", id: 11 },
+			{ repo: "example-org/other", phase: "moved-out", id: 12 }
 		]);
 		releaseAPut();
 		await pa;
@@ -2046,8 +2058,8 @@ describe("the marker writes under the store mutex (review item 7)", () => {
 		const last = puts.at(-1)!;
 		expect(last.sha).toBe("m1");
 		expect(last.content.chains).toEqual([
-			{ repo: "example-org/repo", phase: "moved-out" },
-			{ repo: "example-org/other", phase: "moved-out" }
+			{ repo: "example-org/repo", phase: "moved-out", id: 11 },
+			{ repo: "example-org/other", phase: "moved-out", id: 12 }
 		]);
 		expect(marker.content.chains).toEqual(last.content.chains);
 	});
