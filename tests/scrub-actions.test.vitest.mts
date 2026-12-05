@@ -1473,8 +1473,10 @@ describe("repo_create (proven create)", () => {
 			h.call({ action: "session_open", reservationId: pendingId, otp: "123456", session: "sess-2", scrubToken: "tok-1" })
 		).rejects.toThrow(/the chain is halted: .*nothing was spent/);
 		expect(h.readState().reservation).toBeNull(); // voided
-		expect(h.gate.authorizeOnce).not.toHaveBeenCalled(); // no code was ever spent: both
-		// TOTP counters are unchanged by construction (a second code was never generated).
+		// No code was ever spent — the gate's spend count is zero and the accepted steps
+		// are exactly what they were (round-5 M4: asserted, not described).
+		expect(h.gate.authorizeOnce).not.toHaveBeenCalled();
+		expect(h.gate.authorizeOnce.mock.calls).toHaveLength(0);
 		expect(h.readState().scrubs!["scrub-1"]!.chains[0]!.stepsAccepted).toEqual(stepsBefore);
 		// Every chain action is refused while halted — reserve (above), the walk actions,
 		// the create — only the session closes (round-4 M-C).
