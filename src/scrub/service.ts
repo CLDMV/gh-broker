@@ -3426,6 +3426,9 @@ export class ScrubService implements ScrubVerbs {
 		const marker = `repo-scrub create ${scope.chain.oldName} ${nonce}`;
 		let created: RepoIdentity;
 		try {
+			// The create POST is a real upstream write: it counts against the pacer like
+			// every other one (round-3, the create budget ruling).
+			await this.pacer.acquire();
 			created = await this.gh.repoCreate(scope.chain.oldName, { description: marker, homepage: null });
 		} catch (err) {
 			if (errStatus(err) === 422) {
@@ -3522,8 +3525,11 @@ export class ScrubService implements ScrubVerbs {
 		});
 		const meta = isRecord(chain.snapshot?.kinds.meta) ? chain.snapshot.kinds.meta : {};
 		try {
+			// Each write counts against the pacer on its own (round-3, the create budget
+			// ruling): one slot per real upstream write, never one for two.
 			await this.pacer.acquire();
 			await this.gh.quietRepo(chain.oldName);
+			await this.pacer.acquire();
 			await this.gh.setRepoMeta(chain.oldName, {
 				description: typeof meta.description === "string" ? meta.description : null,
 				homepage: typeof meta.homepage === "string" ? meta.homepage : null
@@ -4285,6 +4291,7 @@ export class ScrubService implements ScrubVerbs {
 		};
 		const describe = () => `enabled ${enabled}${allowed ? `, ${allowed}` : ""}${shaPinning ? ", sha_pinning_required" : ""}`;
 		try {
+			await this.pacer.acquire();
 			await this.gh.setActionsPermissions(chain.oldName, body);
 		} catch (err) {
 			// Never widen: Actions stays OFF (the quieted state), the failure is recorded so
@@ -4307,6 +4314,7 @@ export class ScrubService implements ScrubVerbs {
 			// writing manual.md, so the manual line says what Actions actually ended up as.
 			let undid = false;
 			try {
+				await this.pacer.acquire();
 				await this.gh.setActionsPermissions(chain.oldName, { enabled: false, ...(shaPinning ? { sha_pinning_required: true } : {}) });
 				undid = true;
 			} catch (undoErr) {
@@ -4341,6 +4349,7 @@ export class ScrubService implements ScrubVerbs {
 				? { patterns_allowed: selectedActions.patterns_allowed.filter((p): p is string => typeof p === "string") }
 				: {})
 		};
+		await this.pacer.acquire();
 		await this.gh.setSelectedActions(chain.oldName, selection);
 	}
 

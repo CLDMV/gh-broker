@@ -438,7 +438,7 @@ describe("the crash test (design #291 §9)", () => {
 				expect(fieldsOf(state, chain)).toEqual(fieldsOf(before.state, before.chain)); // identical
 				// The retry: a continuation session buys the create budget back (a crash
 				// proves nothing, so the spent budget is not refunded), then the create.
-				const continued = await continueSession({ fake: c.fake, daemon: daemon2, client: client2, scrubSeed: SCRUB_SEED }, { create: 1 });
+				const continued = await continueSession({ fake: c.fake, daemon: daemon2, client: client2, scrubSeed: SCRUB_SEED }, { create: 2 });
 				expect(continued.ok, `the continuation refused: ${continued.ok ? "" : continued.error}`).toBe(true);
 				const created = await call(client2, "repo_create", { scrubToken: SCRUB_TOKEN });
 				expect(created.ok, `repo_create refused: ${created.ok ? "" : created.error}`).toBe(true);
@@ -476,7 +476,7 @@ describe("the crash test (design #291 §9)", () => {
 				expect(fieldsOf(state, chain)).toEqual(fieldsOf(before.state, before.chain)); // identical
 				// The retry ADOPTS the recreated repo (B3/the crash path): no second create.
 				// The continuation buys the create budget the crashed attempt spent.
-				const continued = await continueSession({ fake: c.fake, daemon: daemon2, client: client2, scrubSeed: SCRUB_SEED }, { create: 1 });
+				const continued = await continueSession({ fake: c.fake, daemon: daemon2, client: client2, scrubSeed: SCRUB_SEED }, { create: 2 });
 				expect(continued.ok, `the continuation refused: ${continued.ok ? "" : continued.error}`).toBe(true);
 				const created = await call(client2, "repo_create", { scrubToken: SCRUB_TOKEN });
 				expect(created.ok, `repo_create refused: ${created.ok ? "" : created.error}`).toBe(true);
