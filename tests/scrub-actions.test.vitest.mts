@@ -1365,6 +1365,25 @@ describe("repo_create (proven create)", () => {
 		expect(chain.newId).toBeNull(); // never adopted
 	});
 
+	it("after the resume the next attempt carries a fresh nonce, and the old attempts stay recorded", async () => {
+		// The resumed chain (root cleared the squatter halt): the old attempt stays in the
+		// record and the next repo_create appends a FRESH one — never a reused nonce.
+		const h = harness(
+			scrubFixture([
+				deletedChain({ create: { attempted: iso(T0 - 60_000), confirmed: null, attempts: [{ at: iso(T0 - 60_000), nonce: NONCE }] } })
+			])
+		);
+		(h.github.identity as ReturnType<typeof vi.fn>).mockResolvedValue(undefined); // the name is free
+		markerFacts(h);
+		const out = (await h.call(actionArgs({ action: "repo_create" }))) as { phase: string };
+		expect(out).toMatchObject({ phase: "created" });
+		const attempts = h.readState().scrubs!["scrub-1"]!.chains[0]!.create.attempts!;
+		expect(attempts).toHaveLength(2);
+		expect(attempts[0]!.nonce).toBe(NONCE);
+		expect(attempts[1]!.nonce).toMatch(/^[0-9a-f]{32}$/);
+		expect(attempts[1]!.nonce).not.toBe(NONCE);
+	});
+
 	it("a rate-limited create refunds the op and keeps the attempts; an uncertain one keeps them unrefunded", async () => {
 		const h = harness(scrubFixture([deletedChain()]));
 		(h.github.identity as ReturnType<typeof vi.fn>).mockResolvedValue(undefined); // the name is free

@@ -336,6 +336,7 @@ const scrubCommandIo = (h: ReturnType<typeof harness>) => ({
 	// store, not the marker, so the absent-marker path is the honest stand-in.
 	holdingMarkerRead: async () => undefined,
 	holdingMarkerWrite: async () => {},
+	identity: async () => undefined,
 	audit: () => {} // the journal sink (the audit-row tests override it)
 });
 

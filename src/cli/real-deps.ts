@@ -280,6 +280,7 @@ export function realDeps(): CliDeps {
 		holdingIssueCount: async () => (await scrubGithubForRoot()).holdingIssues(),
 		holdingMarkerRead: async () => (await scrubGithubForRoot()).holdingMarker(),
 		holdingMarkerWrite: async (content, sha) => (await scrubGithubForRoot()).writeHoldingMarker(content, sha),
+		identity: async (fullName) => (await scrubGithubForRoot()).identity(fullName) ?? undefined,
 		storeSeed: (cfg, name, seed) => {
 			const secrets = cfg.secrets?.path || process.env.GH_BROKER_SECRETS || join(configDir(), "secrets.json");
 			const gid = requireGid(SVC);

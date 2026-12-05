@@ -667,6 +667,20 @@ describe("root resume, resolve and show-archive", () => {
 		expect(readScrubFile(statePath).state.scrubs!["scrub-1"]!.chains[0]!.halt).toBeNull();
 	});
 
+	it("resume --after-squat is refused while the name still resolves (round-3 PC)", async () => {
+		const { statePath, config } = caseDir();
+		write(statePath, stateWith({ halt: { at: iso(T0), reason: "the chain's name is held by a squatter (id 99)", kind: "squat" } }));
+		const d = { ...cliDeps(statePath, T0).d, identity: async () => ({ id: 99, fullName: "example-org/repo" }) };
+		await expect(scrubCommand("resume", ["example-org/repo", "--after-squat"], config, d)).rejects.toThrow(
+			/the repo at example-org\/repo \(id 99\) is still there — delete it first/
+		);
+		expect(readScrubFile(statePath).state.scrubs!["scrub-1"]!.chains[0]!.halt).not.toBeNull(); // the halt stands
+		// With the repo gone the resume clears the halt.
+		const d2 = { ...cliDeps(statePath, T0).d, identity: async () => undefined };
+		await expect(scrubCommand("resume", ["example-org/repo", "--after-squat"], config, d2)).resolves.toBe(0);
+		expect(readScrubFile(statePath).state.scrubs!["scrub-1"]!.chains[0]!.halt).toBeNull();
+	});
+
 	it("resume refuses a chain that is not halted, and the CAS refuses a racing write", async () => {
 		const { statePath, config } = caseDir();
 		write(statePath, stateWith());
