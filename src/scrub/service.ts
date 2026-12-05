@@ -5262,12 +5262,21 @@ export class ScrubService implements ScrubVerbs {
 		}
 		const original = expectedNumber - chain.offset;
 		if (intent === "transfer-back" && expectedNode !== undefined && at.nodeId === expectedNode) return true; // the transfer landed: adopt
-		if (
-			(intent === "rebuild" || intent === "placeholder") &&
-			this.hasMarker(at.body, intent, chain, original) &&
-			Date.parse(at.createdAt) >= attempted
-		)
-			return true; // our issue is already there: adopt
+		if (intent === "rebuild" || intent === "placeholder") {
+			// The adoption (design §4c, B3): the marker authenticates the content, never the
+			// issuer — a repo-writer squatter can paste a copied marker into their own issue
+			// at the number. So the issue must carry this chain's marker AND be CREATED BY
+			// THE SCRUB PAT after the create attempt. An unknown author, or an unresolved
+			// scrub login, never adopts — fail closed.
+			const ids = this.repoIds();
+			if (
+				this.hasMarker(at.body, intent, chain, original) &&
+				Date.parse(at.createdAt) >= attempted &&
+				ids !== undefined &&
+				at.author === ids.scrubLogin
+			)
+				return true; // our issue is already there: adopt
+		}
 		return this.haltChain(
 			scope,
 			caller,

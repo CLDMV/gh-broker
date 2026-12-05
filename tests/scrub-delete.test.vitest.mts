@@ -138,7 +138,7 @@ function harness(seedChain: Record<string, unknown> | Array<Record<string, unkno
 		repoDelete: vi.fn(async () => {}),
 		npmProvenance: vi.fn(async () => ({ provenance: false, packages: [] }))
 	};
-	const repoIds = { holdingId: 2, protectedIds: new Set([1, 2]) };
+	const repoIds = { holdingId: 2, protectedIds: new Set([1, 2]), scrubLogin: "repo-scrub" };
 	const service = new ScrubService(
 		store,
 		() => repoIds,

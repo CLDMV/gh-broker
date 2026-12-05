@@ -25,7 +25,7 @@ import { permissivePolicy } from "./manifest.ts";
 import { startServer, daemonCatalog } from "./server.ts";
 import { resolveConfigPath } from "./paths.ts";
 import { Octokit } from "@octokit/core";
-import { repoIdentity } from "./core/verbs/scrub/repo-id.ts";
+import { authenticatedLogin, repoIdentity } from "./core/verbs/scrub/repo-id.ts";
 import { createScrub } from "./scrub/setup.ts";
 import { testHooksEnabled } from "./scrub/crash.ts";
 import { scrubGithub } from "./scrub/github.ts";
@@ -146,7 +146,14 @@ async function main(): Promise<void> {
 			// not wedge the store mutex other sessions' ops queue behind.
 			github: scrubGithub(scrubOctokit, config.scrub!.holdingRepo, {
 				timeoutMs: Number(process.env.GH_BROKER_SCRUB_TIMEOUT_MS ?? 10_000)
-			})
+			}),
+			// The marker adoption needs the scrub credential's own login (design #291 §4c, B3):
+			// a pasted marker on a squatter's issue is refused by the author, not just the HMAC.
+			resolveLogin: async () => {
+				const octokit = scrubOctokit();
+				const idTimeoutMs = Number(process.env.GH_BROKER_SCRUB_ID_TIMEOUT_MS ?? 10_000);
+				return await authenticatedLogin(octokit, { signal: AbortSignal.timeout(idTimeoutMs) });
+			}
 		}
 	);
 	const router = new Router(

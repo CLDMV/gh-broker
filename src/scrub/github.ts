@@ -1385,7 +1385,9 @@ async function issueAtOf(
 	number: number,
 	signal: { signal: AbortSignal } | undefined
 ): Promise<
-	{ gone: true } | { gone: false; nodeId: string; id: number; number: number; body: string | null; createdAt: string } | undefined
+	| { gone: true }
+	| { gone: false; nodeId: string; id: number; number: number; body: string | null; createdAt: string; author: string }
+	| undefined
 > {
 	try {
 		const res = await req(octokit, "GET /repos/{owner}/{repo}/issues/{issue_number}", {
@@ -1396,13 +1398,19 @@ async function issueAtOf(
 		});
 		if (typeof res.data.node_id !== "string" || typeof res.data.id !== "number" || typeof res.data.number !== "number")
 			throw new Error(`issue #${number} did not read back with its ids`);
+		// The author login (design #291 §4c, B3): the adoption requires the scrub PAT's own
+		// login, so a copied marker on a squatter's issue is refused by the author. Unknown
+		// (ghosted, or a shape the read does not recognise) reads as "" — never a match.
+		const user = isRecord(res.data.user) ? res.data.user : undefined;
+		const login = user?.login;
 		return {
 			gone: false,
 			nodeId: res.data.node_id,
 			id: res.data.id,
 			number: res.data.number,
 			body: typeof res.data.body === "string" ? res.data.body : null,
-			createdAt: typeof res.data.created_at === "string" ? res.data.created_at : ""
+			createdAt: typeof res.data.created_at === "string" ? res.data.created_at : "",
+			author: typeof login === "string" ? login : ""
 		};
 	} catch (err) {
 		const status = errStatus(err);

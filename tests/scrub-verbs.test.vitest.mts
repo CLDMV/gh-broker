@@ -354,7 +354,7 @@ describe("the adoption search", () => {
 });
 
 describe("the walk's reads", () => {
-	it("issueAt: present carries the ids, 404 is absent, 410 is a gone number", async () => {
+	it("issueAt: present carries the ids and the author, 404 is absent, 410 is a gone number", async () => {
 		const present = octokit({
 			"GET /repos/{owner}/{repo}/issues/{issue_number}": {
 				// GitHub's issue shape (https://docs.github.com/en/rest/issues/issues#get-an-issue).
@@ -363,6 +363,7 @@ describe("the walk's reads", () => {
 				number: 4,
 				body: "the body",
 				created_at: "2026-11-01T10:00:00Z",
+				user: { login: "someone" },
 				state: "open"
 			}
 		});
@@ -373,7 +374,8 @@ describe("the walk's reads", () => {
 			id: 2189,
 			number: 4,
 			body: "the body",
-			createdAt: "2026-11-01T10:00:00Z"
+			createdAt: "2026-11-01T10:00:00Z",
+			author: "someone"
 		});
 		const free = octokit({ "GET /repos/{owner}/{repo}/issues/{issue_number}": Object.assign(new Error("Not Found"), { status: 404 }) });
 		await expect(scrubGithub(() => free, "example-org/holding").issueAt("example-org/repo", 4)).resolves.toBeUndefined();

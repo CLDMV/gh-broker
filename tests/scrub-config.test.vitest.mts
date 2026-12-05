@@ -218,7 +218,8 @@ describe("the scrub availability facts", () => {
 		const wiring = createScrub(
 			wiredConfig(),
 			secrets({ "cred:scrub-pat": true, "cred:scrub-seed": true }, { "cred:scrub-seed": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA" }),
-			resolver({ "example-org/infra": 1, "example-org/scrub-holding": 2 })
+			resolver({ "example-org/infra": 1, "example-org/scrub-holding": 2 }),
+			{ resolveLogin: async () => "repo-scrub" }
 		);
 		expect(wiring.service).toBeDefined();
 		expect(wiring.problem()).toBe("resolving repo ids");
@@ -235,7 +236,8 @@ describe("the scrub availability facts", () => {
 		const wiring = createScrub(
 			wiredConfig(),
 			secrets({ "cred:scrub-pat": true, "cred:scrub-seed": true }, { "cred:scrub-seed": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA" }),
-			resolve
+			resolve,
+			{ resolveLogin: async () => "repo-scrub" }
 		);
 		await wiring.settleIds();
 		expect(wiring.problem()).toMatch(/could not be resolved to repo ids: example-org\/scrub-holding, example-org\/scrub-holding/);
@@ -244,17 +246,34 @@ describe("the scrub availability facts", () => {
 		const failingWiring = createScrub(
 			wiredConfig(),
 			secrets({ "cred:scrub-pat": true, "cred:scrub-seed": true }, { "cred:scrub-seed": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA" }),
-			failing
+			failing,
+			{ resolveLogin: async () => "repo-scrub" }
 		);
 		await failingWiring.settleIds();
 		expect(failingWiring.problem()).toMatch(/example-org\/infra, example-org\/scrub-holding/);
+	});
+
+	it("a scrub credential whose login cannot be resolved leaves scrub unavailable — the adoption needs it", async () => {
+		const wiring = createScrub(
+			wiredConfig(),
+			secrets({ "cred:scrub-pat": true, "cred:scrub-seed": true }, { "cred:scrub-seed": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA" }),
+			resolver({ "example-org/infra": 1, "example-org/scrub-holding": 2 }),
+			{ resolveLogin: async () => undefined }
+		);
+		await wiring.settleIds();
+		expect(wiring.problem()).toMatch(/the scrub credential's GitHub login could not be resolved/);
+		await expect(wiring.service!.handle({ action: "help" }, { user: "repo" })).resolves.toBeTruthy();
+		await expect(wiring.service!.handle({ action: "session_status" }, { user: "repo" })).rejects.toThrow(
+			/unavailable right now: the scrub credential's GitHub login could not be resolved/
+		);
 	});
 
 	it("the startup path lists scrub while the ids resolve, refuses calls, and accepts them after the settle", async () => {
 		const wiring = createScrub(
 			wiredConfig(),
 			secrets({ "cred:scrub-pat": true, "cred:scrub-seed": true }, { "cred:scrub-seed": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA" }),
-			resolver({ "example-org/infra": 1, "example-org/scrub-holding": 2 })
+			resolver({ "example-org/infra": 1, "example-org/scrub-holding": 2 }),
+			{ resolveLogin: async () => "repo-scrub" }
 		);
 		// The catalog's listing decision is the STATIC check only: while the ids are still
 		// resolving, scrub is listed (buildCatalog would keep it).
@@ -276,7 +295,8 @@ describe("the scrub availability facts", () => {
 		const wiring = createScrub(
 			wiredConfig(),
 			secrets({ "cred:scrub-pat": true, "cred:scrub-seed": true }, { "cred:scrub-seed": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA" }),
-			resolver({}, ["example-org/infra"])
+			resolver({}, ["example-org/infra"]),
+			{ resolveLogin: async () => "repo-scrub" }
 		);
 		const rule = { name: "scrub", mode: "write" as const, enabled: true };
 		const capability = { has: () => true, otpProblem: () => undefined, scrubProblem: wiring.listingProblem };
@@ -298,7 +318,8 @@ describe("the scrub availability facts", () => {
 		const wiring = createScrub(
 			cfg,
 			secrets({ "cred:scrub-pat": true, "cred:scrub-seed": true }, { "cred:scrub-seed": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA" }),
-			resolver({ "example-org/infra": 1, "example-org/scrub-holding": 2 })
+			resolver({ "example-org/infra": 1, "example-org/scrub-holding": 2 }),
+			{ resolveLogin: async () => "repo-scrub" }
 		);
 		await wiring.settleIds();
 		expect(wiring.problem()).toBeUndefined();
@@ -315,7 +336,8 @@ describe("the scrub availability facts", () => {
 		const blockedWiring = createScrub(
 			blockedCfg,
 			secrets({ "cred:scrub-pat": true, "cred:scrub-seed": true }, { "cred:scrub-seed": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA" }),
-			resolver({ "example-org/infra": 1, "example-org/scrub-holding": 2 })
+			resolver({ "example-org/infra": 1, "example-org/scrub-holding": 2 }),
+			{ resolveLogin: async () => "repo-scrub" }
 		);
 		await blockedWiring.settleIds();
 		expect(blockedWiring.problem()).toMatch(/state folder could not be created/);

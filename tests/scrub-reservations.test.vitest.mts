@@ -98,7 +98,7 @@ function harness() {
 		holdingMarker: vi.fn(async () => undefined),
 		writeHoldingMarker: vi.fn(async () => {})
 	};
-	const repoIds = { holdingId: 2, protectedIds: new Set([1, 2]) };
+	const repoIds = { holdingId: 2, protectedIds: new Set([1, 2]), scrubLogin: "repo-scrub" };
 	const service = new ScrubService(
 		store,
 		() => repoIds,

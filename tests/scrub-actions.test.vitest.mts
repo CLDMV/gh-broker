@@ -210,7 +210,7 @@ function harness(seedState: ScrubState | undefined = scrubFixture([chainFixture(
 		createLabel: vi.fn(async () => {}),
 		createMilestone: vi.fn(async () => {})
 	};
-	const repoIds = { holdingId: 2, protectedIds: new Set([1, 2]) };
+	const repoIds = { holdingId: 2, protectedIds: new Set([1, 2]), scrubLogin: "repo-scrub" };
 	const service = new ScrubService(
 		store,
 		() => repoIds,
