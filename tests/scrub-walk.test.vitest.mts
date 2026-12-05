@@ -412,7 +412,7 @@ describe("the pacer counts every upstream write (round-4 M-B)", () => {
 		(h.github.runState as ReturnType<typeof vi.fn>).mockResolvedValue({ status: "completed", conclusion: "success" });
 		await h.call(actionArgs({ action: "settings_restore", kinds: ["merge"] }));
 		expect(h.github.setMergeSettings).toHaveBeenCalledWith("example-org/repo", { allow_squash_merge: true });
-		expect(pacer.acquires).toBe(1); // exactly one write, exactly one slot
+		expect(pacer.acquires).toBe(2); // the merge write and the restore's marker write, one slot each
 	});
 });
 
