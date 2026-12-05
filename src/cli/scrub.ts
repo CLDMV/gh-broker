@@ -43,7 +43,7 @@ import { emptyScrubState, type ChainRecord, type ScrubState } from "../scrub/typ
  * offset = landed − original and nextNumber = landed + 1. --after-squat clears a squatter
  * halt once a human has removed the squatter. Either way the mapping goes to manual.md.
  */
-function resume(rest: string[], config: ConfigLayer, d: ScrubDeps): number {
+async function resume(rest: string[], config: ConfigLayer, d: ScrubDeps): Promise<number> {
 	const chainName = rest.find((a) => !a.startsWith("-"));
 	const acceptShift = rest.includes("--accept-shift");
 	const afterSquat = rest.includes("--after-squat");
@@ -66,6 +66,11 @@ function resume(rest: string[], config: ConfigLayer, d: ScrubDeps): number {
 	if (afterSquat) {
 		if (halt.kind !== "squat")
 			throw new Error(`the halt at ${chainName} is not a squatter halt (${halt.kind}); --accept-shift is the recovery`);
+		// PC (design #291 §4c): the recovery checks the name is actually free — a human
+		// deleted the repo at the name. While it still resolves there is nothing to resume
+		// past, and the next attempt would halt again.
+		const still = await d.identity(chain.oldName);
+		if (still) throw new Error(`the repo at ${chain.oldName} (id ${still.id}) is still there — delete it first, then resume --after-squat`);
 		updated = { ...chain, halt: null };
 	} else {
 		if (halt.kind === "squat")
@@ -432,6 +437,9 @@ export interface ScrubDeps {
 	/** The journal audit (the same systemd-cat sink the daemon's audit log uses). The
 	 * shape matches OtpDeps.audit's so CliDeps carries one implementation for both. */
 	audit: (entry: { ts: string; decision: string; by?: string; user?: string; detail?: string }) => void;
+	/** The repo at a full name, or undefined when there is none (404) — resume
+	 * --after-squat's check that a human really removed the squatter (design #291 §4, PC). */
+	identity: (fullName: string) => Promise<{ id: number; fullName: string } | undefined>;
 }
 
 /** Run one `scrub` subcommand. Returns the exit code; throws on a failure the dispatcher reports. */
