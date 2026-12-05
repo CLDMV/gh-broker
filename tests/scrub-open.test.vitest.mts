@@ -283,7 +283,7 @@ describe("session_open consumes a code and opens the chain", () => {
 			scrubId: "scrub-1",
 			tokenHash: hashToken("tok-1"),
 			user: "repo",
-			chains: [{ repo: "example-org/repo", phase: "open" }],
+			chains: [{ repo: "example-org/repo", phase: "open", id: 11 }], // round-6 X8: ids ride every builder
 			acquiredAt: iso(T0 + 30_000)
 		});
 		expect(JSON.stringify(content)).not.toContain("tok-1");
