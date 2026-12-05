@@ -169,12 +169,16 @@ const scrubFixture = (chains: ChainRecord[]): ScrubState => ({
 	}
 });
 
-/** A counting pacer (round-4 M-B's test): every acquire appends the instant, so the test
- * can assert slots == upstream writes over a flow. */
+/** A recording pacer (round-4 M-B, round-5 M-A/X4): every acquire appends the clock
+ * instant, so a flow can assert slots == upstream writes AND that the create's slot is
+ * taken before the attempt's time is read. */
 class CountingPacer {
 	acquires = 0;
+	readonly instants: number[] = [];
+	constructor(private readonly now: () => number) {}
 	async acquire(): Promise<void> {
 		this.acquires++;
+		this.instants.push(this.now());
 	}
 }
 
@@ -235,7 +239,13 @@ function harness(seedState: ScrubState | undefined = scrubFixture([chainFixture(
 		store,
 		() => repoIds,
 		() => undefined,
-		{ gate, github, now: () => clock.t, sleep }
+		{
+			gate,
+			github,
+			now: () => clock.t,
+			sleep,
+			pacer
+		}
 	);
 	const caller = { user: "repo", connection: "c1a2b3c4d5e6f7a8" };
 	const call = (args: Record<string, unknown>, who: { user: string; connection?: string } = caller): Promise<unknown> =>
@@ -1229,13 +1239,128 @@ describe("repo_create (proven create)", () => {
 		).rejects.toThrow(/neither the chain's old id \(11\) nor its new id/);
 	});
 
-	it("a delete reserve during the PC window names what is allowed (round-4 M-D/R4)", async () => {
+	it("a concurrent repo_create can never undo a proven create (round-5 M2)", async () => {
+		const h = harness(scrubFixture([deletedChain()]));
+		// Both calls park at the identity read — their pre-mutex reads saw the deleted
+		// phase. The first is released and runs to completion (the proven record lands);
+		// the second's attempt section then re-reads the store and refuses on the phase.
+		const gates: Array<() => void> = [];
+		const waits: Array<Promise<void>> = [];
+		for (let i = 0; i < 2; i++) {
+			let release!: () => void;
+			waits.push(new Promise<void>((r) => (release = r)));
+			gates.push(release);
+		}
+		let calls = 0;
+		(h.github.identity as ReturnType<typeof vi.fn>).mockImplementation(async () => {
+			const i = calls++;
+			await waits[Math.min(i, waits.length - 1)];
+			return undefined; // the name is free for both pre-mutex views
+		});
+		(h.github.repoCreate as ReturnType<typeof vi.fn>).mockResolvedValue({ id: 42, fullName: "example-org/repo" });
+		markerFacts(h);
+		(h.github.allIssues as ReturnType<typeof vi.fn>).mockResolvedValue({ count: 0, lowest: undefined });
+		(h.github.pullCount as ReturnType<typeof vi.fn>).mockResolvedValue(0);
+		const pa = h.call(actionArgs({ action: "repo_create" }));
+		const pb = h.call(actionArgs({ action: "repo_create" }));
+		gates[0]!(); // the first call proceeds and finishes (the POST, the proof, the proven record)
+		await expect(pa).resolves.toBeTruthy();
+		gates[1]!(); // the second call's section now re-reads: the phase is created
+		await expect(pb).rejects.toThrow(/repo_create runs in the deleted phase \(the chain is created\)/);
+		const chain = h.readState().scrubs!["scrub-1"]!.chains[0]!;
+		expect(chain.phase).toBe("created");
+		expect(chain.create.confirmed).not.toBeNull(); // the proven create was never undone
+		expect(chain.create.attempts).toHaveLength(1); // exactly one attempt
+		expect(chain.halt).toBeNull(); // no create-squatted halt from the loser
+	});
+
+	it("a session that cannot cover the description restore refuses before any write (round-5 M3)", async () => {
+		const h = harness(
+			scrubFixture([
+				deletedChain({
+					newId: 42,
+					create: { attempted: iso(T0), confirmed: iso(T0) },
+					sessions: [
+						{
+							openedAt: iso(T0),
+							expiresAt: iso(T0 + 600_000),
+							declared: { ...walkBudgets, create: 0 },
+							remaining: { ...walkBudgets, create: 0 },
+							globalShare: 500
+						}
+					]
+				})
+			])
+		);
+		// The already-proven repo is at the name (the quieting halt's recovery): the
+		// adoption's restore cannot fit the session's create budget — the refusal comes
+		// BEFORE the quieting writes, and names the continuation-session recovery.
+		(h.github.identity as ReturnType<typeof vi.fn>).mockResolvedValue({ id: 42, fullName: "example-org/repo" });
+		(h.github.commitCount as ReturnType<typeof vi.fn>).mockResolvedValue(0);
+		(h.github.allIssues as ReturnType<typeof vi.fn>).mockResolvedValue({ count: 0, lowest: undefined });
+		(h.github.pullCount as ReturnType<typeof vi.fn>).mockResolvedValue(0);
+		await expect(h.call(actionArgs({ action: "repo_create" }))).rejects.toThrow(
+			/the create budget cannot cover the description restore — a new continuation session buys more; nothing was written/
+		);
+		expect(h.github.setActionsPermissions).not.toHaveBeenCalled(); // nothing was written
+		expect(h.github.setRepoMeta).not.toHaveBeenCalled();
+	});
+
+	it("an already-proven repo that grew is not finished (round-5 L-b)", async () => {
+		const h = harness(scrubFixture([deletedChain({ newId: 42, create: { attempted: iso(T0), confirmed: iso(T0) } })]));
+		// The repo at the name IS the recorded new id, but it grew a commit since the
+		// proven record: the emptiness is re-checked before the create finishes.
+		(h.github.identity as ReturnType<typeof vi.fn>).mockResolvedValue({ id: 42, fullName: "example-org/repo" });
+		(h.github.commitCount as ReturnType<typeof vi.fn>).mockResolvedValue(1);
+		await expect(h.call(actionArgs({ action: "repo_create" }))).rejects.toThrow(/it has commits already \(the repo is not empty\)/);
+		expect(h.readState().scrubs!["scrub-1"]!.chains[0]!.halt).toMatchObject({ kind: "squat" });
+		expect(h.github.setActionsPermissions).not.toHaveBeenCalled();
+	});
+
+	it("the create's pacer slot is taken before the attempt's time is read (round-4 M-A, round-5 X4)", async () => {
+		const h = harness(scrubFixture([deletedChain()]));
+		(h.github.identity as ReturnType<typeof vi.fn>).mockResolvedValue(undefined); // the name is free
+		markerFacts(h);
+		(h.github.repoCreate as ReturnType<typeof vi.fn>).mockResolvedValue({ id: 42, fullName: "example-org/repo" });
+		(h.github.allIssues as ReturnType<typeof vi.fn>).mockResolvedValue({ count: 0, lowest: undefined });
+		(h.github.pullCount as ReturnType<typeof vi.fn>).mockResolvedValue(0);
+		// The recording pacer rides a service built on the harness's own store and clock.
+		const pacer = new CountingPacer(() => h.clock.t);
+		const service2 = new ScrubService(
+			h.store,
+			() => repoIds,
+			() => undefined,
+			{
+				gate: h.gate,
+				github: h.github,
+				now: () => h.clock.t,
+				sleep: h.sleep,
+				pacer
+			}
+		);
+		await service2.handle(actionArgs({ action: "repo_create" }), h.caller);
+		const chain = h.readState().scrubs!["scrub-1"]!.chains[0]!;
+		const attempted = Date.parse(chain.create.attempted!);
+		// The slot was taken (and recorded) no later than the attempt's own time: the
+		// attemptedAt is read immediately after the acquire, so the POST's window anchors
+		// on the instant the slot was granted.
+		expect(pacer.instants.length).toBeGreaterThan(0);
+		expect(pacer.instants[0]).toBeLessThanOrEqual(attempted);
+	});
+
+	it("a delete reserve during the PC window names what is allowed (round-4 M-D/R4, round-5 X6)", async () => {
 		const h = harness(
 			scrubFixture([deletedChain({ create: { attempted: iso(T0), confirmed: null, attempts: [{ at: iso(T0), nonce: NONCE }] } })])
 		);
+		// The realistic window: the create's POST landed but its record did not, so the
+		// name holds OUR repo at the new id — the consuming reserve's refusal is the H6
+		// old-id mismatch, carrying the window note.
+		(h.github.identity as ReturnType<typeof vi.fn>).mockResolvedValue({ id: 42, fullName: "example-org/repo" });
 		await expect(
 			h.call({ action: "reserve", kind: "delete", owner: "example-org", repo: "repo", session: "sess-2", scrubToken: "tok-1" })
-		).rejects.toThrow(/while the create is unproven \(PC\), only a continuation's open reserve and its repo_create retry are allowed/);
+		).rejects.toThrow(
+			/the live repo at example-org\/repo is id 42, not the chain's old id 11.*while the create is unproven \(PC\), only a continuation's open reserve and its repo_create retry are allowed/
+		);
 	});
 
 	it("a halted chain's session can still be closed (round-4 M-C)", async () => {
@@ -1273,7 +1398,9 @@ describe("repo_create (proven create)", () => {
 		(h.github.identity as ReturnType<typeof vi.fn>).mockResolvedValue({ id: 99, fullName: "example-org/repo" });
 		await expect(
 			h.call({ action: "reserve", kind: "delete", owner: "example-org", repo: "repo", session: "sess-1", scrubToken: "tok-1" })
-		).rejects.toThrow(/a different repo \(id 99\) sits at example-org\/repo — the delete's outcome is not settled/);
+		).rejects.toThrow(
+			/a different repo \(id 99\) sits at example-org\/repo — the delete's outcome is not settled.*Remove the repo at the name, or retire the chain/
+		);
 		const chain = h.readState().scrubs!["scrub-1"]!.chains[0]!;
 		expect(chain.delete.attempted).not.toBeNull(); // the record stays attempted
 		expect(chain.delete.confirmed).toBeNull();
@@ -1808,21 +1935,24 @@ describe("repo_create (proven create)", () => {
 		markerFacts(h); // the proof read sees the marker the create just carried
 		(h.github.setActionsPermissions as ReturnType<typeof vi.fn>).mockRejectedValueOnce(Object.assign(new Error("boom"), { status: 502 }));
 		await expect(h.call(actionArgs({ action: "repo_create" }))).rejects.toThrow(
-			/created and proven, but its quieting failed.*create-quieting/
+			/created and proven, but its quieting failed.*create-quieting.*nothing to delete.*resume example-org\/repo --after-squat/
 		);
 		const chain = h.readState().scrubs!["scrub-1"]!.chains[0]!;
 		expect(chain.newId).toBe(42); // the repo exists and is proven
 		expect(chain.create.confirmed).not.toBeNull();
-		expect(chain.halt).toMatchObject({ kind: "squat" });
+		expect(chain.halt).toMatchObject({ kind: "squat", label: "create-quieting" }); // the structured label (M1)
 		expect(chain.halt!.reason).toContain("(create-quieting)");
 		expect(chain.phase).toBe("deleted"); // not created yet
 		expect(chain.sessions[0]!.remaining.create).toBe(1); // NEVER refunded — the POST wrote
 		// While halted: every chain action is refused, no matter the phase.
 		await expect(h.call(actionArgs({ action: "issue_transfer_back", originalNumber: 1 }))).rejects.toThrow(/the chain is halted/);
-		// The recovery: root's resume --after-squat (the repo IS the broker's own proven
-		// repo — the 404 check does not apply), then repo_create adopts it and re-runs the
-		// quieting idempotently.
+		// The recovery: root's resume --after-squat (the repo must still be the recorded new
+		// id — the identity read returns 42), then repo_create adopts it and re-runs the
+		// quieting idempotently. The emptiness re-check (round-5 L-b) reads the proven repo.
 		(h.github.identity as ReturnType<typeof vi.fn>).mockResolvedValue({ id: 42, fullName: "example-org/repo" });
+		(h.github.commitCount as ReturnType<typeof vi.fn>).mockResolvedValue(0);
+		(h.github.allIssues as ReturnType<typeof vi.fn>).mockResolvedValue({ count: 0, lowest: undefined });
+		(h.github.pullCount as ReturnType<typeof vi.fn>).mockResolvedValue(0);
 		const cliDeps: ScrubDeps = {
 			log: () => {},
 			error: () => {},
@@ -1873,8 +2003,13 @@ describe("repo_create (proven create)", () => {
 			});
 		const out = (await h.call(actionArgs({ action: "repo_create" }))) as { phase: string };
 		expect(out.phase).toBe("created");
-		// The quieting's four writes run BEFORE the description restore, in the ruling's order.
+		// The quieting's four writes run BEFORE the description restore, in the ruling's order...
 		expect(order).toEqual(["setActionsPermissions", "setRepoFeatures", "setSecurityUpdates", "setVulnerabilityAlerts", "setRepoMeta"]);
+		// ...with the OFF values as their payloads (round-5 X2).
+		expect(h.github.setActionsPermissions).toHaveBeenNthCalledWith(1, "example-org/repo", { enabled: false });
+		expect(h.github.setRepoFeatures).toHaveBeenNthCalledWith(1, "example-org/repo", { has_discussions: false });
+		expect(h.github.setSecurityUpdates).toHaveBeenNthCalledWith(1, "example-org/repo", false);
+		expect(h.github.setVulnerabilityAlerts).toHaveBeenNthCalledWith(1, "example-org/repo", false);
 		// The create budget: the POST spent the first op, the description restore the second.
 		expect(h.readState().scrubs!["scrub-1"]!.chains[0]!.sessions[0]!.remaining.create).toBe(0);
 	});
