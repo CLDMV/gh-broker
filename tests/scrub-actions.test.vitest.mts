@@ -1553,10 +1553,10 @@ describe("the marker writes under the store mutex (review item 7)", () => {
 		]);
 		releaseAPut();
 		await pa;
-		// The rebuilt write landed with the CURRENT sha and both moves — the stale content
-		// never overwrote B's phase.
+		// The rebuilt write landed with the CURRENT sha (the fresh one, not the stale m0 the
+		// first attempt carried) and both moves — the stale content never overwrote B's phase.
 		const last = puts.at(-1)!;
-		expect(last.sha).toBe("m2");
+		expect(last.sha).toBe("m1");
 		expect(last.content.chains).toEqual([
 			{ repo: "example-org/repo", phase: "moved-out" },
 			{ repo: "example-org/other", phase: "moved-out" }
