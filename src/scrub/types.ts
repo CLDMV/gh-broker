@@ -290,8 +290,7 @@ export type ScrubReservation = ReservationCommon &
 /** The checked record narrowing for values read out of the store or a snapshot: the
  * guard (typeof) and the narrowing sit together, so a mistyped value reads as undefined
  * instead of a wrong-typed value. */
-export const asRecord = (v: unknown): Record<string, unknown> | undefined =>
-	typeof v === "object" && v !== null ? (v as Record<string, unknown>) : undefined;
+export const asRecord = (v: unknown): Record<string, unknown> | undefined => (isObject(v) ? v : undefined);
 
 /** The checked list narrowing: only the object items survive; a mistyped list is empty. */
 export const asRecords = (v: unknown): Array<Record<string, unknown>> =>
@@ -322,6 +321,40 @@ export function emptyScrubState(now = Date.now()): ScrubState {
 }
 
 const isIso = (v: unknown): v is string => typeof v === "string" && !Number.isNaN(Date.parse(v));
+const isIssueState = (v: unknown): v is ChainSnapshot["issueState"] =>
+	isObject(v) &&
+	Object.values(v).every(
+		(entry) =>
+			isObject(entry) &&
+			typeof entry.locked === "boolean" &&
+			typeof entry.pinned === "boolean" &&
+			(entry.activeLockReason === null || typeof entry.activeLockReason === "string")
+	);
+const isChainSnapshot = (v: unknown): v is ChainSnapshot =>
+	isObject(v) &&
+	isIso(v.takenAt) &&
+	isObject(v.kinds) &&
+	isIssueState(v.issueState) &&
+	(v.orgSecretAccess === undefined ||
+		(isObject(v.orgSecretAccess) &&
+			Array.isArray(v.orgSecretAccess.actions) &&
+			v.orgSecretAccess.actions.every((x) => typeof x === "string") &&
+			Array.isArray(v.orgSecretAccess.dependabot) &&
+			v.orgSecretAccess.dependabot.every((x) => typeof x === "string") &&
+			Array.isArray(v.orgSecretAccess.variables) &&
+			v.orgSecretAccess.variables.every((x) => typeof x === "string")));
+const isChainPhase = (v: unknown): v is ChainPhase => typeof v === "string" && CHAIN_PHASES.has(v);
+/** A map whose values are all strings (the rebuilt map's shape). */
+const isStringMap = (v: unknown): v is Record<string, string> =>
+	isObject(v) && Object.values(v).every((value) => typeof value === "string");
+/** A map whose values are all string arrays (the restoreKinds' shape). */
+const isStringArrayList = (v: unknown): v is Record<string, string[]> =>
+	isObject(v) && Object.values(v).every((value) => Array.isArray(value) && value.every((item) => typeof item === "string"));
+/** The delete/create stamps' shape (validated, then built without a cast). */
+const isStampable = (v: Record<string, unknown>): v is { attempted: string | null; confirmed: string | null; retries?: number } =>
+	(v.attempted === null || isIso(v.attempted)) &&
+	(v.confirmed === null || isIso(v.confirmed)) &&
+	(v.retries === undefined || isCount(v.retries));
 const isCount = (v: unknown): v is number => typeof v === "number" && Number.isSafeInteger(v) && v >= 0;
 const isObject = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null && !Array.isArray(v);
 
@@ -382,16 +415,17 @@ function parseSession(v: unknown): SessionRecord | undefined {
 	if (!declared || !remaining) return undefined;
 	// The share is a positive finite number (the cap divided by live sessions + 1 can be
 	// fractional); sessions opened before the pacer landed carry none.
-	if (v.globalShare !== undefined && !(typeof v.globalShare === "number" && Number.isFinite(v.globalShare) && v.globalShare > 0))
-		return undefined;
-	if (v.closedAt !== undefined && !isIso(v.closedAt)) return undefined;
+	const globalShare = v.globalShare;
+	if (globalShare !== undefined && !(typeof globalShare === "number" && Number.isFinite(globalShare) && globalShare > 0)) return undefined;
+	const closedAt = v.closedAt;
+	if (closedAt !== undefined && !isIso(closedAt)) return undefined;
 	return {
 		openedAt: v.openedAt,
 		expiresAt: v.expiresAt,
 		declared,
 		remaining,
-		...(v.globalShare !== undefined ? { globalShare: v.globalShare as number } : {}),
-		...(v.closedAt !== undefined ? { closedAt: v.closedAt as string } : {})
+		...(globalShare !== undefined ? { globalShare } : {}),
+		...(closedAt !== undefined ? { closedAt } : {})
 	};
 }
 
@@ -400,7 +434,7 @@ function parseChain(v: unknown): ChainRecord | undefined {
 	if (!isCount(v.oldId) || typeof v.oldName !== "string") return undefined;
 	if (v.newId !== null && !isCount(v.newId)) return undefined;
 	if (!isCount(v.maxNumber) || typeof v.agent !== "string") return undefined;
-	if (typeof v.phase !== "string" || !CHAIN_PHASES.has(v.phase) || !isCount(v.nextNumber) || !isCount(v.offset)) return undefined;
+	if (!isChainPhase(v.phase) || !isCount(v.nextNumber) || !isCount(v.offset)) return undefined;
 	// A missing nonce would leave a chain's markers forgeable (design #291 §4c): every
 	// chain carries one, so a pre-nonce store fails closed (§3a: `sudo gh-broker scrub
 	// reset` names the recovery).
@@ -415,96 +449,94 @@ function parseChain(v: unknown): ChainRecord | undefined {
 	if (claim === undefined) return undefined;
 	if (v.npmProvenance !== undefined && typeof v.npmProvenance !== "boolean") return undefined;
 	if (!Array.isArray(v.sessions) || !v.sessions.every((s) => parseSession(s) !== undefined)) return undefined;
-	if (v.snapshot !== null && !isObject(v.snapshot)) return undefined;
+	if (v.snapshot !== null && !isChainSnapshot(v.snapshot)) return undefined;
 	if (v.destructionSet !== null && parseDestructionSet(v.destructionSet) === undefined) return undefined;
-	if (
-		v.npmAck !== null &&
-		!(
-			isObject(v.npmAck) &&
-			isIso(v.npmAck.acknowledgedAt) &&
-			Array.isArray(v.npmAck.packages) &&
-			v.npmAck.packages.every((p) => typeof p === "string")
-		)
-	)
-		return undefined;
-	if (!isObject(v.movedOut) || !isObject(v.rebuilt) || !Array.isArray(v.placeholders) || !isObject(v.restoreKinds)) return undefined;
+	let npmAck: NpmAckRecord | null = null;
+	if (v.npmAck !== null) {
+		if (!isObject(v.npmAck)) return undefined;
+		const acknowledgedAt = v.npmAck.acknowledgedAt;
+		if (!isIso(acknowledgedAt)) return undefined;
+		if (!Array.isArray(v.npmAck.packages) || !v.npmAck.packages.every((p) => typeof p === "string")) return undefined;
+		npmAck = { acknowledgedAt, packages: v.npmAck.packages.filter((p): p is string => typeof p === "string") };
+	}
+	if (!isStringMap(v.rebuilt) || !Array.isArray(v.placeholders) || !isStringArrayList(v.restoreKinds)) return undefined;
 	if (!Array.isArray(v.stepsAccepted) || !v.stepsAccepted.every(isCount)) return undefined;
-	if (!isObject(v.delete) || !isObject(v.create)) return undefined;
-	const stamp = (r: Record<string, unknown>): boolean =>
-		(r.attempted === null || isIso(r.attempted)) && (r.confirmed === null || isIso(r.confirmed));
-	if (!stamp(v.delete) || !stamp(v.create)) return undefined;
+	if (!isObject(v.delete) || !isObject(v.create) || !isStampable(v.delete) || !isStampable(v.create)) return undefined;
+	// The foreign records: one per number a foreign issue or a 410 holds, the node id
+	// optional (a 410 has none). Malformed entries reject the file (fail closed).
+	const foreign: ChainRecord["foreign"] = [];
+	if (v.foreign !== undefined) {
+		if (!Array.isArray(v.foreign)) return undefined;
+		for (const f of v.foreign) {
+			if (!isObject(f) || !isCount(f.number)) return undefined;
+			const nodeId = f.nodeId;
+			if (nodeId !== undefined && typeof nodeId !== "string") return undefined;
+			const at = f.at;
+			if (at !== undefined && typeof at !== "string") return undefined;
+			foreign.push({ ...(nodeId !== undefined ? { nodeId } : {}), number: f.number, at: at ?? "" });
+		}
+	}
+	// The dispatch rows: one per dispatched workflow, the run id null when unbound.
+	const dispatches: ChainRecord["dispatches"] = [];
+	if (v.dispatches !== undefined) {
+		if (!Array.isArray(v.dispatches)) return undefined;
+		for (const d of v.dispatches) {
+			if (
+				!isObject(d) ||
+				typeof d.entry !== "string" ||
+				typeof d.workflow !== "string" ||
+				typeof d.repo !== "string" ||
+				typeof d.ref !== "string" ||
+				(d.runId !== null && typeof d.runId !== "number") ||
+				typeof d.bound !== "boolean" ||
+				typeof d.at !== "string"
+			)
+				return undefined;
+			dispatches.push({ entry: d.entry, workflow: d.workflow, repo: d.repo, ref: d.ref, runId: d.runId, bound: d.bound, at: d.at });
+		}
+	}
 	return {
 		oldId: v.oldId,
 		oldName: v.oldName,
-		newId: v.newId as ChainRecord["newId"],
+		newId: v.newId,
 		maxNumber: v.maxNumber,
 		agent: v.agent,
-		phase: v.phase as ChainPhase,
-		...(v.npmProvenance !== undefined ? { npmProvenance: v.npmProvenance as boolean } : {}),
+		phase: v.phase,
+		...(v.npmProvenance !== undefined ? { npmProvenance: v.npmProvenance } : {}),
 		nextNumber: v.nextNumber,
 		offset: v.offset,
-		sessions: v.sessions.map((s) => parseSession(s)!) as SessionRecord[],
-		snapshot: (v.snapshot as ChainSnapshot | null) ?? null,
-		destructionSet: v.destructionSet ? (parseDestructionSet(v.destructionSet) as DestructionSet) : null,
-		npmAck: v.npmAck ? { acknowledgedAt: v.npmAck.acknowledgedAt as string, packages: [...(v.npmAck.packages as string[])] } : null,
+		sessions: v.sessions.flatMap((s) => {
+			const parsed = parseSession(s);
+			return parsed ? [parsed] : [];
+		}),
+		snapshot: v.snapshot,
+		destructionSet: v.destructionSet === null ? null : (parseDestructionSet(v.destructionSet) ?? null),
+		npmAck,
 		delete: {
-			attempted: (v.delete as { attempted: string | null }).attempted,
-			confirmed: (v.delete as { confirmed: string | null }).confirmed,
-			...((v.delete as { retries?: number }).retries !== undefined ? { retries: (v.delete as { retries: number }).retries } : {})
+			attempted: v.delete.attempted,
+			confirmed: v.delete.confirmed,
+			...(v.delete.retries !== undefined ? { retries: v.delete.retries } : {})
 		},
-		create: v.create as ChainRecord["create"],
+		create: {
+			attempted: v.create.attempted,
+			confirmed: v.create.confirmed,
+			...(v.create.retries !== undefined ? { retries: v.create.retries } : {})
+		},
 		movedOut,
 		halt,
 		claim,
-		nonce: v.nonce as string,
-		rebuilt: v.rebuilt as ChainRecord["rebuilt"],
+		nonce: v.nonce,
+		rebuilt: v.rebuilt,
 		placeholders: [...v.placeholders],
-		foreign: Array.isArray(v.foreign)
-			? (v.foreign as unknown[]).flatMap((f) =>
-					isObject(f) &&
-					typeof (f as { number?: unknown }).number === "number" &&
-					(typeof (f as { nodeId?: unknown }).nodeId === "string" || (f as { nodeId?: unknown }).nodeId === undefined)
-						? [
-								{
-									...((f as { nodeId?: string }).nodeId !== undefined ? { nodeId: (f as { nodeId: string }).nodeId } : {}),
-									number: (f as { number: number }).number,
-									at: String((f as { at?: unknown }).at ?? "")
-								}
-							]
-						: []
-				)
-			: [],
-		restoreKinds: v.restoreKinds as ChainRecord["restoreKinds"],
+		foreign,
+		restoreKinds: v.restoreKinds,
 		// The parsers return undefined on a malformed entry, and the caller rejects the
 		// whole file (fail closed) before this object is ever built.
 		waivedItems: parseWaivedItems(v.waivedItems) ?? {}, // the guard above rejected undefined already
 		restoreFailures: parseRestoreFailures(v.restoreFailures) ?? {},
 		secretAccess: parseSecretAccess(v.secretAccess) ?? null,
 		onboarding: parseOnboarding(v.onboarding) ?? null,
-		dispatches: Array.isArray(v.dispatches)
-			? (v.dispatches as unknown[]).flatMap((d) =>
-					isObject(d) &&
-					typeof (d as { entry?: unknown }).entry === "string" &&
-					typeof (d as { workflow?: unknown }).workflow === "string" &&
-					typeof (d as { repo?: unknown }).repo === "string" &&
-					typeof (d as { ref?: unknown }).ref === "string" &&
-					((d as { runId?: unknown }).runId === null || typeof (d as { runId?: unknown }).runId === "number") &&
-					typeof (d as { bound?: unknown }).bound === "boolean" &&
-					typeof (d as { at?: unknown }).at === "string"
-						? [
-								{
-									entry: (d as { entry: string }).entry,
-									workflow: (d as { workflow: string }).workflow,
-									repo: (d as { repo: string }).repo,
-									ref: (d as { ref: string }).ref,
-									runId: (d as { runId: number | null }).runId,
-									bound: (d as { bound: boolean }).bound,
-									at: (d as { at: string }).at
-								}
-							]
-						: []
-				)
-			: [],
+		dispatches,
 		settingsDiffAt: typeof v.settingsDiffAt === "string" ? v.settingsDiffAt : null,
 		finishedAt: typeof v.finishedAt === "string" ? v.finishedAt : null,
 		stepsAccepted: [...v.stepsAccepted]
@@ -520,16 +552,11 @@ function parseWaivedItems(v: unknown): ChainRecord["waivedItems"] | undefined {
 		if (!Array.isArray(items)) return undefined;
 		const parsed: Array<{ item: string; reason: string }> = [];
 		for (const item of items) {
-			if (
-				!isObject(item) ||
-				typeof (item as { item?: unknown }).item !== "string" ||
-				typeof (item as { reason?: unknown }).reason !== "string"
-			)
-				return undefined;
-			const by = (item as { by?: unknown }).by;
+			if (!isObject(item) || typeof item.item !== "string" || typeof item.reason !== "string") return undefined;
+			const by = item.by;
 			parsed.push({
-				item: (item as { item: string }).item,
-				reason: (item as { reason: string }).reason,
+				item: item.item,
+				reason: item.reason,
 				...(by === "root" || by === "agent" ? { by } : {})
 			});
 		}
@@ -547,16 +574,11 @@ function parseRestoreFailures(v: unknown): ChainRecord["restoreFailures"] | unde
 		if (!Array.isArray(items)) return undefined;
 		const parsed: Array<{ item: string; status: number; kind?: "mapping" | "protected-env" }> = [];
 		for (const item of items) {
-			if (
-				!isObject(item) ||
-				typeof (item as { item?: unknown }).item !== "string" ||
-				typeof (item as { status?: unknown }).status !== "number"
-			)
-				return undefined;
-			const failureKind = (item as { kind?: unknown }).kind;
+			if (!isObject(item) || typeof item.item !== "string" || typeof item.status !== "number") return undefined;
+			const failureKind = item.kind;
 			parsed.push({
-				item: (item as { item: string }).item,
-				status: (item as { status: number }).status,
+				item: item.item,
+				status: item.status,
 				...(failureKind === "mapping" || failureKind === "protected-env" ? { kind: failureKind } : {})
 			});
 		}
@@ -568,31 +590,29 @@ function parseRestoreFailures(v: unknown): ChainRecord["restoreFailures"] | unde
 /** The org secret-access record. A malformed entry rejects the file. */
 function parseSecretAccess(v: unknown): ChainRecord["secretAccess"] | undefined {
 	if (v === undefined || v === null) return null;
-	if (!isObject(v) || typeof (v as { at?: unknown }).at !== "string") return undefined;
-	if (!Array.isArray((v as { done?: unknown }).done)) return undefined;
+	if (!isObject(v) || typeof v.at !== "string") return undefined;
+	if (!Array.isArray(v.done)) return undefined;
 	const done: Array<{ kind: string; name: string; gone: boolean }> = [];
-	for (const d of (v as { done: unknown[] }).done) {
-		if (!isObject(d) || typeof (d as { kind?: unknown }).kind !== "string" || typeof (d as { name?: unknown }).name !== "string")
-			return undefined;
-		done.push({ kind: (d as { kind: string }).kind, name: (d as { name: string }).name, gone: (d as { gone?: unknown }).gone === true });
+	for (const d of v.done) {
+		if (!isObject(d) || typeof d.kind !== "string" || typeof d.name !== "string") return undefined;
+		done.push({ kind: d.kind, name: d.name, gone: d.gone === true });
 	}
-	return { at: (v as { at: string }).at, done };
+	return { at: v.at, done };
 }
 
 /** The onboarding run's record. A malformed entry rejects the file. */
 function parseOnboarding(v: unknown): ChainRecord["onboarding"] | undefined {
 	if (v === undefined || v === null) return null;
 	if (!isObject(v)) return undefined;
-	const o = v as { workflow?: unknown; repo?: unknown; runId?: unknown; bound?: unknown; dispatchedAt?: unknown };
 	if (
-		typeof o.workflow !== "string" ||
-		typeof o.repo !== "string" ||
-		(o.runId !== null && typeof o.runId !== "number") ||
-		typeof o.bound !== "boolean" ||
-		typeof o.dispatchedAt !== "string"
+		typeof v.workflow !== "string" ||
+		typeof v.repo !== "string" ||
+		(v.runId !== null && typeof v.runId !== "number") ||
+		typeof v.bound !== "boolean" ||
+		typeof v.dispatchedAt !== "string"
 	)
 		return undefined;
-	return { workflow: o.workflow, repo: o.repo, runId: o.runId, bound: o.bound, dispatchedAt: o.dispatchedAt };
+	return { workflow: v.workflow, repo: v.repo, runId: v.runId, bound: v.bound, dispatchedAt: v.dispatchedAt };
 }
 
 /** The moved-out map: every entry must be a number, a known resolution, and (when set)
@@ -602,7 +622,7 @@ function parseMovedOut(v: unknown): ChainRecord["movedOut"] | undefined {
 	const out: ChainRecord["movedOut"] = {};
 	for (const [key, value] of Object.entries(v)) {
 		if (!isObject(value)) return undefined;
-		const m = value as { originalNumber?: unknown; resolution?: unknown; createdAt?: unknown; landedNumber?: unknown };
+		const m = value;
 		if (typeof m.originalNumber !== "number" || !Number.isInteger(m.originalNumber) || m.originalNumber <= 0) return undefined;
 		if (
 			m.resolution !== "in-holding" &&
@@ -630,86 +650,89 @@ function parseMovedOut(v: unknown): ChainRecord["movedOut"] | undefined {
 function parseClaim(v: unknown): ChainRecord["claim"] | undefined {
 	if (v === null || v === undefined) return null;
 	if (!isObject(v)) return undefined;
-	const c = v as { number?: unknown; intent?: unknown; at?: unknown };
-	if (!isCount(c.number)) return undefined;
-	if (c.intent !== "transfer-back" && c.intent !== "rebuild" && c.intent !== "placeholder") return undefined;
-	if (typeof c.at !== "string" || c.at === "") return null;
-	return { number: c.number, intent: c.intent, at: c.at };
+	if (!isCount(v.number)) return undefined;
+	if (v.intent !== "transfer-back" && v.intent !== "rebuild" && v.intent !== "placeholder") return undefined;
+	if (typeof v.at !== "string" || v.at === "") return null;
+	return { number: v.number, intent: v.intent, at: v.at };
 }
 
 /** The halt record: the shape the resume applies must be exactly the design's. */
 function parseHalt(v: unknown): ChainRecord["halt"] | undefined {
 	if (v === null || v === undefined) return null;
 	if (!isObject(v)) return undefined;
-	const h = v as {
-		at?: unknown;
-		reason?: unknown;
-		kind?: unknown;
-		intent?: unknown;
-		expected?: unknown;
-		landed?: unknown;
-		nodeId?: unknown;
-		originalNumber?: unknown;
-	};
-	if (typeof h.at !== "string" || !h.at || typeof h.reason !== "string" || !h.reason) return undefined;
-	if (h.kind !== "foreign" && h.kind !== "gone" && h.kind !== "shift" && h.kind !== "squat") return undefined;
-	if (h.intent !== undefined && h.intent !== "transfer-back" && h.intent !== "rebuild" && h.intent !== "placeholder") return undefined;
-	if (h.expected !== undefined && (typeof h.expected !== "number" || !Number.isInteger(h.expected))) return undefined;
-	if (h.landed !== undefined && (typeof h.landed !== "number" || !Number.isInteger(h.landed))) return undefined;
-	if (h.nodeId !== undefined && typeof h.nodeId !== "string") return undefined;
-	if (h.originalNumber !== undefined && (typeof h.originalNumber !== "number" || !Number.isInteger(h.originalNumber))) return undefined;
+	if (typeof v.at !== "string" || !v.at || typeof v.reason !== "string" || !v.reason) return undefined;
+	if (v.kind !== "foreign" && v.kind !== "gone" && v.kind !== "shift" && v.kind !== "squat") return undefined;
+	if (v.intent !== undefined && v.intent !== "transfer-back" && v.intent !== "rebuild" && v.intent !== "placeholder") return undefined;
+	if (v.expected !== undefined && (typeof v.expected !== "number" || !Number.isInteger(v.expected))) return undefined;
+	if (v.landed !== undefined && (typeof v.landed !== "number" || !Number.isInteger(v.landed))) return undefined;
+	if (v.nodeId !== undefined && typeof v.nodeId !== "string") return undefined;
+	if (v.originalNumber !== undefined && (typeof v.originalNumber !== "number" || !Number.isInteger(v.originalNumber))) return undefined;
 	return {
-		at: h.at,
-		reason: h.reason,
-		kind: h.kind,
-		...(h.intent !== undefined ? { intent: h.intent } : {}),
-		...(h.expected !== undefined ? { expected: h.expected } : {}),
-		...(h.landed !== undefined ? { landed: h.landed } : {}),
-		...(h.nodeId !== undefined ? { nodeId: h.nodeId } : {}),
-		...(h.originalNumber !== undefined ? { originalNumber: h.originalNumber } : {})
+		at: v.at,
+		reason: v.reason,
+		kind: v.kind,
+		...(v.intent !== undefined ? { intent: v.intent } : {}),
+		...(v.expected !== undefined ? { expected: v.expected } : {}),
+		...(v.landed !== undefined ? { landed: v.landed } : {}),
+		...(v.nodeId !== undefined ? { nodeId: v.nodeId } : {}),
+		...(v.originalNumber !== undefined ? { originalNumber: v.originalNumber } : {})
 	};
 }
 
 function parseScrub(v: unknown): ScrubRecord | undefined {
 	if (!isObject(v) || typeof v.scrubId !== "string" || !v.scrubId || typeof v.tokenHash !== "string") return undefined;
-	if (v.holdingLock !== null && !(isObject(v.holdingLock) && typeof v.holdingLock.scrubId === "string" && isIso(v.holdingLock.acquiredAt)))
-		return undefined;
-	if (!Array.isArray(v.chains) || !v.chains.every((c) => parseChain(c) !== undefined)) return undefined;
-	return {
-		scrubId: v.scrubId,
-		tokenHash: v.tokenHash,
-		holdingLock: (v.holdingLock as ScrubRecord["holdingLock"]) ?? null,
-		chains: v.chains.map((c) => parseChain(c)!) as ChainRecord[]
-	};
+	let holdingLock: ScrubRecord["holdingLock"] = null;
+	if (v.holdingLock !== null) {
+		if (!isObject(v.holdingLock) || typeof v.holdingLock.scrubId !== "string" || !isIso(v.holdingLock.acquiredAt)) return undefined;
+		holdingLock = { scrubId: v.holdingLock.scrubId, acquiredAt: v.holdingLock.acquiredAt };
+	}
+	if (!Array.isArray(v.chains)) return undefined;
+	const chains: ChainRecord[] = [];
+	for (const c of v.chains) {
+		const parsed = parseChain(c);
+		// A malformed chain rejects the whole file (fail closed, design §3a) — never a
+		// silent drop.
+		if (!parsed) return undefined;
+		chains.push(parsed);
+	}
+	return { scrubId: v.scrubId, tokenHash: v.tokenHash, holdingLock, chains };
 }
 
 function parseReservation(v: unknown): ScrubReservation | null | undefined {
 	if (v === null) return null;
 	if (!isObject(v)) return undefined;
+	// The common fields: every string field is non-empty, the id a count, the kind one of
+	// the three — each checked as its own narrowing, no casts.
+	const isNonEmptyString = (x: unknown): x is string => typeof x === "string" && x !== "";
+	if (
+		!isNonEmptyString(v.id) ||
+		!isNonEmptyString(v.owner) ||
+		!isNonEmptyString(v.repo) ||
+		!isNonEmptyString(v.agent) ||
+		!isNonEmptyString(v.connectionId) ||
+		!isNonEmptyString(v.session) ||
+		!isNonEmptyString(v.tokenHash) ||
+		!isNonEmptyString(v.createdAt) ||
+		!isNonEmptyString(v.expiresAt)
+	)
+		return undefined;
+	if (v.spentAt !== undefined && !isIso(v.spentAt)) return undefined;
+	if (!isCount(v.repoId)) return undefined;
+	if (v.kind !== "open" && v.kind !== "delete" && v.kind !== "npm_ack") return undefined;
 	const common: ReservationCommon = {
-		id: v.id as string,
-		kind: v.kind as ReservationKind,
-		owner: v.owner as string,
-		repo: v.repo as string,
-		repoId: v.repoId as number,
-		agent: v.agent as string,
-		connectionId: v.connectionId as string,
-		session: v.session as string,
-		tokenHash: v.tokenHash as string,
-		createdAt: v.createdAt as string,
-		expiresAt: v.expiresAt as string,
-		...(v.spentAt !== undefined ? { spentAt: v.spentAt as string } : {})
+		id: v.id,
+		kind: v.kind,
+		owner: v.owner,
+		repo: v.repo,
+		repoId: v.repoId,
+		agent: v.agent,
+		connectionId: v.connectionId,
+		session: v.session,
+		tokenHash: v.tokenHash,
+		createdAt: v.createdAt,
+		expiresAt: v.expiresAt,
+		...(v.spentAt !== undefined ? { spentAt: v.spentAt } : {})
 	};
-	for (const [key, value] of Object.entries(common)) {
-		if (key === "repoId") continue; // the one non-string: checked as a count below
-		if (typeof value !== "string" || !value) return undefined;
-	}
-	if (common.spentAt !== undefined && !isIso(common.spentAt)) return undefined;
-	// The id is the identity that matters (design #291 §3): a reservation without it (an old
-	// file) rejects, like any other shape drift.
-	if (!isCount(common.repoId)) return undefined;
-	if (common.kind !== "open" && common.kind !== "delete" && common.kind !== "npm_ack") return undefined;
-	if (!isIso(common.createdAt) || !isIso(common.expiresAt)) return undefined;
 	const set = parseDestructionSet(v.destructionSet);
 	if (common.kind === "open") {
 		if (!isObject(v.budgets)) return undefined;
