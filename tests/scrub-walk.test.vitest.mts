@@ -1014,7 +1014,10 @@ describe("halt and resume", () => {
 		);
 		// The POST's outcome was uncertain: the comment landed. The retry sees it and adopts.
 		(h.github.issueComments as ReturnType<typeof vi.fn>).mockResolvedValue([
-			{ id: 555, body: "the comment\n\n<!-- repo-scrub comment example-org/repo 1 42 nonce-1 -->" }
+			{
+				id: 555,
+				body: `the comment\n\n<!-- repo-scrub comment example-org/repo 1 42 ${markerAuth("comment", "example-org/repo", 1, 42)} -->`
+			}
 		]);
 		(h.github.addComment as ReturnType<typeof vi.fn>).mockClear();
 		const retry = (await h.call(actionArgs({ action: "comment_rebuild", issue_number: 1, comment: 42, body: "the comment" }))) as {
@@ -1062,7 +1065,10 @@ describe("halt and resume", () => {
 		]);
 		const h = harness(state);
 		(h.github.issueComments as ReturnType<typeof vi.fn>).mockResolvedValue([
-			{ id: 555, body: "the same text\n\n<!-- repo-scrub comment example-org/repo 1 42 nonce-1 -->" }
+			{
+				id: 555,
+				body: `the same text\n\n<!-- repo-scrub comment example-org/repo 1 42 ${markerAuth("comment", "example-org/repo", 1, 42)} -->`
+			}
 		]);
 		(h.github.addComment as ReturnType<typeof vi.fn>).mockResolvedValueOnce({ id: 556 });
 		const out = (await h.call(actionArgs({ action: "comment_rebuild", issue_number: 1, comment: 43, body: "the same text" }))) as {
