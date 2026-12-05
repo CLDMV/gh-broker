@@ -371,7 +371,14 @@ export class ScrubStore {
 				}
 			}
 			if (changed) this.write({ ...read.state, scrubs });
-			for (const name of archives) this.removeArchive(name);
+			// An archive is unlinked only when no chain left in the state references its
+			// chain's name (round-3 item 6): a second cycle's live chain at the same repo
+			// name appends to the same file, and the pruned cycle's sweep must not take it.
+			for (const name of archives) {
+				const taken = Object.values(scrubs).some((s) => s.chains.some((c) => c.oldName.toLowerCase() === name.toLowerCase()));
+				if (taken) continue;
+				this.removeArchive(name);
+			}
 			return pruned;
 		});
 	}
