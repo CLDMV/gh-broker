@@ -3512,7 +3512,11 @@ export class ScrubService implements ScrubVerbs {
 			() => this.gh.identity(scope.chain.oldName),
 			(err) => `the repo could not be read (${err})`
 		);
-		if (identity) return this.adoptOrCreate(identity, scope, caller, action, context, tokenHash, "create-unproven");
+		if (identity)
+			return this.adoptOrCreate(identity, scope, caller, action, context, tokenHash, "create-unproven", {
+				confirmed: scope.chain.create.confirmed,
+				attempts: (scope.chain.create.attempts ?? []).length
+			});
 		// The name is free: a fresh attempt — the nonce exists only in the store until the
 		// create call carries it in the description, so nobody can pre-place a marker. The
 		// pacer slot is taken FIRST and `attemptedAt` is read immediately before the
@@ -3583,7 +3587,12 @@ export class ScrubService implements ScrubVerbs {
 							scrub: context
 						}
 					);
-				return this.adoptOrCreate(there, scope, caller, action, context, tokenHash, "create-squatted");
+				// The call's own attempt section added one attempt since the pre-mutex read:
+				// the compare-and-set judges against the store as this call left it.
+				return this.adoptOrCreate(there, scope, caller, action, context, tokenHash, "create-squatted", {
+					confirmed: scope.chain.create.confirmed,
+					attempts: (scope.chain.create.attempts ?? []).length + 1
+				});
 			}
 			if (this.isRefundable(err)) {
 				// A provable no-write (a rate limit): the op refunds; the attempt stays
@@ -3620,9 +3629,14 @@ export class ScrubService implements ScrubVerbs {
 				action,
 				context,
 				`the repo at ${scope.chain.oldName} (id ${created.id}) does not carry this attempt's create marker`,
-				"create-unproven"
+				"create-unproven",
+				undefined,
+				{ confirmed: scope.chain.create.confirmed, attempts: (scope.chain.create.attempts ?? []).length + 1 }
 			);
-		return this.provenCreate(scope, caller, action, context, tokenHash, created.id);
+		return this.provenCreate(scope, caller, action, context, tokenHash, created.id, {
+			confirmed: scope.chain.create.confirmed,
+			attempts: (scope.chain.create.attempts ?? []).length + 1
+		});
 	}
 
 	/**
@@ -3641,22 +3655,26 @@ export class ScrubService implements ScrubVerbs {
 		context: ScrubAudit,
 		tokenHash: string,
 		newId: number,
+		pre: { confirmed: string | null; attempts: number },
 		adopted = false
 	): Promise<ScrubCallOutcome> {
 		const chain = scope.chain;
+		let confirmed = ""; // the stamp this call's stage one writes (read back by stage four and the quieting halt)
 		await this.store.run(() => {
 			const state = this.mustRead();
 			const scope2 = this.resolveActionScope(state, caller, action);
-			// H1 (round 6): the write refuses inside the mutex when the chain moved on — a
-			// concurrent repo_create that finished between this call's pre-mutex read and
-			// this section must never be re-proven, re-quieted or reset.
-			this.requireCreateSection(scope2, sectionContextOf(context, scope2));
+			// H1 (round 7): compare-and-set inside the mutex against what this call judged.
+			// The pre-read's proven stamp and attempt count must still be the store's, or a
+			// concurrent repo_create moved the chain between this call's pre-mutex read and
+			// this section — re-proving it would reset a concurrent call's record.
+			this.requireCreateSection(scope2, sectionContextOf(context, scope2), pre, "stage one");
+			confirmed = iso(this.now());
 			this.writeChain(state, scope2.scrub.scrubId, {
 				...scope2.chain,
 				newId,
 				create: {
 					attempted: scope2.chain.create.attempted,
-					confirmed: iso(this.now()),
+					confirmed,
 					attempts: scope2.chain.create.attempts
 				},
 				nextNumber: 1
@@ -3701,7 +3719,8 @@ export class ScrubService implements ScrubVerbs {
 				action,
 				context,
 				`the repo at ${chain.oldName} (id ${newId}) is created and proven, but its quieting failed (${errMessage(err)})`,
-				"create-quieting"
+				"create-quieting",
+				{ confirmed, newId }
 			);
 		}
 		// Stage three: the description and homepage restore — the create budget's second
@@ -3733,9 +3752,10 @@ export class ScrubService implements ScrubVerbs {
 		await this.store.run(() => {
 			const state = this.mustRead();
 			const scope2 = this.resolveActionScope(state, caller, action);
-			// H1 (round 6): stage four refuses the same way — the chain that reaches
-			// `created` here is the one this call proved, never one a concurrent call moved.
-			this.requireCreateSection(scope2, sectionContextOf(context, scope2));
+			// H1 (round 7): stage four compares the in-mutex stamp against the one this
+			// call's stage one wrote — the chain that reaches `created` here is the one
+			// this call proved, never one a concurrent call re-proved in between.
+			this.requireCreateSettled(scope2, sectionContextOf(context, scope2), { confirmed, newId }, "stage four");
 			this.writeChain(state, scope2.scrub.scrubId, { ...scope2.chain, phase: "created" });
 		});
 		return {
@@ -3744,16 +3764,48 @@ export class ScrubService implements ScrubVerbs {
 		};
 	}
 
-	/** H1 (round 6): the create sections' in-mutex guard — the chain must still be in the
-	 * deleted phase, or the call's pre-mutex view is stale and a concurrent repo_create
-	 * finished in between. Writing or halting it would reset a proven create, re-quiet a
-	 * created repo, or halt our own chain on a repo that is already ours. The error text
-	 * is unique to this guard, so a test can tell it from the pre-mutex refusals. */
-	private requireCreateSection(scope2: { chain: ChainRecord }, context: ScrubAudit): void {
-		if (scope2.chain.phase !== "deleted")
+	/** H1 (round 7): the create sections' compare-and-set, stage-one form. The chain must
+	 * still be in the deleted phase with the pre-read's proven stamp and attempt count —
+	 * anything else means a concurrent repo_create moved it between this call's pre-mutex
+	 * read and this section. Writing or halting it would reset a proven create, re-quiet a
+	 * created repo, or halt our own chain on a repo that is already ours. Each site gets
+	 * its own refusal text, so a test can tell the guards apart. */
+	private requireCreateSection(
+		scope2: { chain: ChainRecord },
+		context: ScrubAudit,
+		pre: { confirmed: string | null; attempts: number },
+		stage: string
+	): void {
+		const moved =
+			scope2.chain.phase !== "deleted" ||
+			scope2.chain.create.confirmed !== pre.confirmed ||
+			(scope2.chain.create.attempts ?? []).length !== pre.attempts;
+		if (moved)
 			throw new ScrubRefusal(
-				`the chain moved on while this call ran (the chain is ${scope2.chain.phase}) — a concurrent repo_create finished; nothing was written or halted`,
-				{ scrub: context }
+				stage === "halt"
+					? `the chain moved on while this call ran (the chain is ${scope2.chain.phase}, its proven stamp or attempt count changed) — a concurrent repo_create is in flight; nothing was halted`
+					: `the chain moved on while this call ran (the chain is ${scope2.chain.phase}, its proven stamp or attempt count changed) — a concurrent repo_create is in flight; nothing was written by this call's ${stage}`
+			);
+	}
+
+	/** H1 (round 7): the create sections' compare-and-set, settled form. The in-mutex
+	 * proven stamp and new id must still be the ones THIS call's stage one wrote — a
+	 * concurrent repo_create that re-proved the chain in between must not be overwritten
+	 * or halted. The restore-failure retry passes: its own pre-read carries the stamp it
+	 * is about to re-write, and the quieting-halt resume's pre-read matches too. */
+	private requireCreateSettled(
+		scope2: { chain: ChainRecord },
+		context: ScrubAudit,
+		stamp: { confirmed: string; newId: number },
+		stage: string
+	): void {
+		const moved =
+			scope2.chain.phase !== "deleted" || scope2.chain.create.confirmed !== stamp.confirmed || scope2.chain.newId !== stamp.newId;
+		if (moved)
+			throw new ScrubRefusal(
+				stage === "halt"
+					? `the chain moved on while this call ran (the chain is ${scope2.chain.phase}, its proven stamp changed) — a concurrent repo_create is in flight; nothing was halted`
+					: `this call's create did not finish: the chain's proven stamp changed while the restore ran — retry repo_create`
 			);
 	}
 
@@ -3765,15 +3817,20 @@ export class ScrubService implements ScrubVerbs {
 		action: string,
 		context: ScrubAudit,
 		why: string,
-		label: "create-squatted" | "create-unproven" | "create-quieting"
+		label: "create-squatted" | "create-unproven" | "create-quieting",
+		stamp?: { confirmed: string; newId: number },
+		pre?: { confirmed: string | null; attempts: number }
 	): Promise<ScrubRefusal> {
 		await this.store.run(() => {
 			const state = this.mustRead();
 			const scope2 = this.resolveActionScope(state, caller, action);
-			// H1 (round 6): the halt refuses inside the mutex when the chain moved on — a
+			// H1 (round 7): the halt refuses inside the mutex when the chain moved on — a
 			// concurrent repo_create that finished between this call's pre-mutex read and
-			// this section must never be halted on a repo that is already ours.
-			this.requireCreateSection(scope2, sectionContextOf(context, scope2));
+			// this section must never be halted on a repo that is already ours. A squatted
+			// or unproven halt compares the pre-read's proven stamp and attempt count; a
+			// quieting halt compares the stamp THIS call's stage one wrote.
+			if (stamp) this.requireCreateSettled(scope2, sectionContextOf(context, scope2), stamp, "halt");
+			else this.requireCreateSection(scope2, sectionContextOf(context, scope2), pre!, "halt");
 			this.writeChain(state, scope2.scrub.scrubId, {
 				...scope2.chain,
 				halt: { at: iso(this.now()), reason: `${why} (${label})`, kind: "squat", label }
@@ -3812,7 +3869,8 @@ export class ScrubService implements ScrubVerbs {
 		action: string,
 		context: ScrubAudit,
 		tokenHash: string,
-		haltLabel: "create-squatted" | "create-unproven"
+		haltLabel: "create-squatted" | "create-unproven",
+		pre: { confirmed: string | null; attempts: number }
 	): Promise<ScrubCallOutcome> {
 		const chain = scope.chain;
 		/** Record the halt durably (a short section), then refuse with the recovery. */
@@ -3823,7 +3881,9 @@ export class ScrubService implements ScrubVerbs {
 				action,
 				context,
 				`the repo at ${chain.oldName} (id ${identity.id}) cannot be adopted: ${why}`,
-				haltLabel
+				haltLabel,
+				undefined,
+				pre
 			);
 		if (chain.newId !== null && chain.create.confirmed !== null && identity.id === chain.newId) {
 			// Already proven (the proven record landed, the created one did not): the repo
@@ -3851,7 +3911,7 @@ export class ScrubService implements ScrubVerbs {
 				(err) => `the repo's PR count could not be read (${err})`
 			);
 			if (pulls > 0) throw await halt(`it has ${pulls} PR(s) already`);
-			return this.provenCreate(scope, caller, action, context, tokenHash, identity.id, true);
+			return this.provenCreate(scope, caller, action, context, tokenHash, identity.id, pre, true);
 		}
 		if (identity.id === chain.oldId) throw await halt("it is the chain's old repo, which the delete confirmed gone");
 		if (chain.newId !== null && identity.id !== chain.newId)
@@ -3914,7 +3974,7 @@ export class ScrubService implements ScrubVerbs {
 		// The adoption charges no create op for the POST (the uncertain attempt that
 		// produced this repo already spent it); the description restore inside
 		// provenCreate spends the budget's second op (round-4 L3).
-		return this.provenCreate(scope, caller, action, context, tokenHash, identity.id, true);
+		return this.provenCreate(scope, caller, action, context, tokenHash, identity.id, pre, true);
 	}
 
 	/**
