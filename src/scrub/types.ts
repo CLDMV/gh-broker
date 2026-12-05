@@ -716,11 +716,13 @@ function parseReservation(v: unknown): ScrubReservation | null | undefined {
 		!isNonEmptyString(v.agent) ||
 		!isNonEmptyString(v.connectionId) ||
 		!isNonEmptyString(v.session) ||
-		!isNonEmptyString(v.tokenHash) ||
-		!isNonEmptyString(v.createdAt) ||
-		!isNonEmptyString(v.expiresAt)
+		!isNonEmptyString(v.tokenHash)
 	)
 		return undefined;
+	// The timestamps are ISO or the file is corrupt (fail closed, design §3a): a non-date
+	// createdAt reaches authorizeOnce as notBefore (NaN passes nothing), and a non-date
+	// expiry makes every lapse and keep-alive comparison NaN.
+	if (!isIso(v.createdAt) || !isIso(v.expiresAt)) return undefined;
 	if (v.spentAt !== undefined && !isIso(v.spentAt)) return undefined;
 	if (!isCount(v.repoId)) return undefined;
 	if (v.kind !== "open" && v.kind !== "delete" && v.kind !== "npm_ack") return undefined;
