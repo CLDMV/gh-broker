@@ -24,6 +24,7 @@
  */
 
 import { describe, it, expect, vi, beforeEach, afterEach, afterAll } from "vitest";
+import { createHmac } from "node:crypto";
 import { mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { ScrubService } from "../src/scrub/service.ts";
@@ -35,6 +36,14 @@ import { type ChainRecord, type ScrubState } from "../src/scrub/types.ts";
 import type { ScrubGithub } from "../src/scrub/github.ts";
 
 const ROOT = join(process.cwd(), "tmp", "scrub-walk-tests");
+
+/** The marker's authenticator the service computes (round-2 item 4): HMAC-SHA256
+ * keyed by the chain's nonce over the marker's fields, truncated to 128 bits. */
+const markerAuth = (kind: string, chain: string, original: number, seq?: number): string =>
+	createHmac("sha256", "nonce-1")
+		.update(`${kind}|${chain}|${original}${seq !== undefined ? `|${seq}` : ""}`)
+		.digest("hex")
+		.slice(0, 32);
 mkdirSync(ROOT, { recursive: true });
 let n = 0;
 
@@ -368,7 +377,7 @@ describe("issue_rebuild", () => {
 		};
 		expect(out).toMatchObject({ rebuilt: 1, landed: 1 });
 		const [, , body] = (h.github.createIssue as ReturnType<typeof vi.fn>).mock.calls[0]!;
-		expect(String(body)).toContain("<!-- repo-scrub rebuild example-org/repo 1 nonce-1 -->");
+		expect(String(body)).toContain(`<!-- repo-scrub rebuild example-org/repo 1 ${markerAuth("rebuild", "example-org/repo", 1)} -->`);
 		const chain = h.readState().scrubs!["scrub-1"]!.chains[0]!;
 		expect(chain.rebuilt).toEqual({ "1": expect.stringContaining("new-") });
 		expect(chain.movedOut["node-1"]).toMatchObject({ originalNumber: 1, resolution: "rebuilt-pending", landedNumber: 1 }); // the original node
@@ -436,7 +445,9 @@ describe("placeholder_create and placeholder_delete", () => {
 		// The broker sets the title (design §4c); the marker rides in the body.
 		const [, createdTitle, body] = (h.github.createIssue as ReturnType<typeof vi.fn>).mock.calls[0]!;
 		expect(createdTitle).toBe("placeholder for #1 (repo-scrub)");
-		expect(String(body)).toContain("<!-- repo-scrub placeholder example-org/repo 1 nonce-1 -->");
+		expect(String(body)).toContain(
+			`<!-- repo-scrub placeholder example-org/repo 1 ${markerAuth("placeholder", "example-org/repo", 1)} -->`
+		);
 		const chain = h.readState().scrubs!["scrub-1"]!.chains[0]!;
 		expect(chain.placeholders).toHaveLength(1);
 		expect(chain.nextNumber).toBe(2);
@@ -579,7 +590,7 @@ describe("comment_rebuild", () => {
 		};
 		expect(out).toMatchObject({ sourceComment: 77, commentId: 555 });
 		const [, , body] = (h.github.addComment as ReturnType<typeof vi.fn>).mock.calls[0]!;
-		expect(String(body)).toContain("<!-- repo-scrub comment example-org/repo 1 77 nonce-1 -->");
+		expect(String(body)).toContain(`<!-- repo-scrub comment example-org/repo 1 77 ${markerAuth("comment", "example-org/repo", 1, 77)} -->`);
 	});
 
 	it("comment_rebuild refuses without the original comment's id", async () => {
@@ -981,7 +992,9 @@ describe("halt and resume", () => {
 		};
 		expect(first).toMatchObject({ commentId: 555 });
 		const [, , firstBody] = (h.github.addComment as ReturnType<typeof vi.fn>).mock.calls[0]!;
-		expect(String(firstBody)).toContain("<!-- repo-scrub comment example-org/repo 1 42 nonce-1 -->");
+		expect(String(firstBody)).toContain(
+			`<!-- repo-scrub comment example-org/repo 1 42 ${markerAuth("comment", "example-org/repo", 1, 42)} -->`
+		);
 		// The POST's outcome was uncertain: the comment landed. The retry sees it and adopts.
 		(h.github.issueComments as ReturnType<typeof vi.fn>).mockResolvedValue([
 			{ id: 555, body: "the comment\n\n<!-- repo-scrub comment example-org/repo 1 42 nonce-1 -->" }
@@ -1009,7 +1022,10 @@ describe("halt and resume", () => {
 		// prefix, and only the full marker (ending `<n> <id> <nonce> -->`) identifies a
 		// comment's own retry.
 		(h.github.issueComments as ReturnType<typeof vi.fn>).mockResolvedValue([
-			{ id: 555, body: "the comment\n\n<!-- repo-scrub comment example-org/repo 1 123 nonce-1 -->" }
+			{
+				id: 555,
+				body: `the comment\n\n<!-- repo-scrub comment example-org/repo 1 123 ${markerAuth("comment", "example-org/repo", 1, 123)} -->`
+			}
 		]);
 		(h.github.addComment as ReturnType<typeof vi.fn>).mockResolvedValueOnce({ id: 556 });
 		const out = (await h.call(actionArgs({ action: "comment_rebuild", issue_number: 1, comment: 12, body: "the comment" }))) as {

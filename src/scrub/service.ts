@@ -34,7 +34,7 @@
  *   once the startup id check settles; a corrupt store fails closed for scrub.
  */
 
-import { randomBytes } from "node:crypto";
+import { createHmac, randomBytes, timingSafeEqual } from "node:crypto";
 import { appendFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { audit } from "../audit.ts";
@@ -5009,18 +5009,50 @@ export class ScrubService implements ScrubVerbs {
 		});
 	}
 
-	/** The walk's marker format (design #291 §4c, Number-consuming actions):
-	 * `<!-- repo-scrub <kind> <chain> <original number> <nonce> -->`. The nonce is the
-	 * chain's own secret, so a body from the agent cannot fake one. */
-	private marker(kind: "rebuild" | "placeholder", chain: ChainRecord, originalNumber: number): string {
-		return `<!-- repo-scrub ${kind} ${chain.oldName} ${originalNumber} ${chain.nonce} -->`;
+	/** The marker's authenticator (round-2 review item 4): HMAC-SHA256 keyed by the
+	 * chain's nonce over the marker's fields, truncated to 128 bits. The nonce itself
+	 * never appears in any issue or comment body, so a reader of the repo cannot mint a
+	 * marker for another number, kind or comment — a copied marker fails the compare. */
+	private markerAuth(kind: string, chain: ChainRecord, originalNumber: number, seq?: number): string {
+		return createHmac("sha256", chain.nonce)
+			.update(`${kind}|${chain.oldName}|${originalNumber}${seq !== undefined ? `|${seq}` : ""}`)
+			.digest("hex")
+			.slice(0, 32);
 	}
 
-	/** Whether a body carries THIS chain's marker of the kind and original number (the
-	 * nonce must match — a fake marker without it is just text). */
-	private hasMarker(body: string | null, kind: "rebuild" | "placeholder", chain: ChainRecord, originalNumber: number): boolean {
+	/** The walk's marker format (design #291 §4c, Number-consuming actions):
+	 * `<!-- repo-scrub <kind> <chain> <original number> <authenticator> -->`. */
+	private marker(kind: "rebuild" | "placeholder", chain: ChainRecord, originalNumber: number): string {
+		return `<!-- repo-scrub ${kind} ${chain.oldName} ${originalNumber} ${this.markerAuth(kind, chain, originalNumber)} -->`;
+	}
+
+	/** The comment marker: `<!-- repo-scrub comment <chain> <n> <original comment id>
+	 * <authenticator> -->` — the authenticator covers the comment id, so comment 12 never
+	 * adopts the marker of comment 123 (the numbers share a prefix). */
+	private commentMarker(chain: ChainRecord, original: number, sourceComment: number): string {
+		return `<!-- repo-scrub comment ${chain.oldName} ${original} ${sourceComment} ${this.markerAuth("comment", chain, original, sourceComment)} -->`;
+	}
+
+	/** Whether a body carries THIS chain's marker of the kind, original number and (for
+	 * comments) the comment id. The authenticator is compared in constant time; a body
+	 * that merely contains a similar marker (another number, kind or comment) fails. */
+	private hasMarker(
+		body: string | null,
+		kind: "rebuild" | "placeholder" | "comment",
+		chain: ChainRecord,
+		originalNumber: number,
+		seq?: number
+	): boolean {
 		if (body === null) return false;
-		return body.includes(this.marker(kind, chain, originalNumber));
+		// The marker's tail is the fixed-length hex authenticator; the prefix is bounded
+		// by the chain's own name, so the match is exact, never a prefix of a longer number.
+		const match = body.match(
+			new RegExp(`repo-scrub ${kind} ${chain.oldName.replace(/[/\\^$*+?.()|[\]{}]/g, "\\$&")} ${originalNumber} ([0-9a-f]{32}) -->`)
+		);
+		const actual = match?.[1];
+		if (!actual) return false;
+		const expected = Buffer.from(this.markerAuth(kind, chain, originalNumber, seq), "hex");
+		return timingSafeEqual(expected, Buffer.from(actual, "hex"));
 	}
 
 	/**
@@ -5489,11 +5521,7 @@ export class ScrubService implements ScrubVerbs {
 			() => this.gh.issueComments(scope.chain.oldName, landedNumber),
 			(err) => `the issue's comments could not be read (${err})`
 		);
-		const own = comments.filter(
-			// The FULL marker, ending `<n> <id> <nonce> -->`: a prefix match would let comment
-			// 12 adopt the marker of comment 123 (the numbers share a prefix).
-			(c) => c.body.includes(`repo-scrub comment ${scope.chain.oldName} ${original} ${sourceComment} ${scope.chain.nonce} -->`)
-		);
+		const own = comments.filter((c) => this.hasMarker(c.body, "comment", scope.chain, original, sourceComment));
 		const ownComment = own[0];
 		if (own.length > 0 && ownComment) {
 			// An earlier attempt with an uncertain outcome already posted THIS comment.
@@ -5503,7 +5531,7 @@ export class ScrubService implements ScrubVerbs {
 			};
 		}
 		const spentSession = await this.spendInAction(scope, caller, action, context, tokenHash, "rebuildComments");
-		const marked = `${body}\n\n<!-- repo-scrub comment ${scope.chain.oldName} ${original} ${sourceComment} ${scope.chain.nonce} -->`;
+		const marked = `${body}\n\n${this.commentMarker(scope.chain, original, sourceComment)}`;
 		await this.pacer.acquire();
 		try {
 			const posted = await this.gh.addComment(scope.chain.oldName, landedNumber, marked);
