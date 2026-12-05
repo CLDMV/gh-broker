@@ -115,7 +115,10 @@ export function errStatus(err: unknown): number | undefined {
  * missing or mistyped field. The single checked narrowing (typeof object → a string-key
  * map) sits right after its own check, in gqlObject — nothing else casts. */
 export function isRecord(value: unknown): value is Record<string, unknown> {
-	return typeof value === "object" && value !== null;
+	// Arrays are not records (round-3 note): a JSON array reaching a record guard must
+	// read as absent, the way src/scrub/types.ts's isObject treats it, so a mistyped list
+	// never masquerades as an object with index keys.
+	return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
 export function gqlObject(value: unknown, what: string): Record<string, unknown> {
