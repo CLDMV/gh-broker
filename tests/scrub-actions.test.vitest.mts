@@ -1042,6 +1042,94 @@ describe("the halt gate", () => {
 	});
 });
 
+describe("retire-then-continue in one scrub (round-5 H1)", () => {
+	it("a retired chain's record survives its second cycle's reserve, open and action, and the marker carries both", async () => {
+		const h = harness(
+			scrubFixture([
+				chainFixture({
+					phase: "moved-out",
+					movedOut: { "node-a": { originalNumber: 4, resolution: "in-holding", createdAt: iso(T0) } },
+					sessions: [
+						{
+							openedAt: iso(T0),
+							expiresAt: iso(T0 + 600_000),
+							declared: { transfersOut: 5 },
+							remaining: { transfersOut: 5 },
+							globalShare: 500
+						}
+					]
+				})
+			])
+		);
+		// Root retires chain A (the same repo, id 11): the chain is history, its record is
+		// the only memory of its issues still in holding.
+		const cliDeps: ScrubDeps = {
+			log: () => {},
+			error: () => {},
+			now: () => h.clock.t,
+			readStore: (path: string) => readScrubFile(path),
+			writeStore: (path: string, state: ScrubState) => writeScrubFile(path, state, OWNER),
+			rename: (from: string, to: string) => renameSync(from, to),
+			readArchive: () => "",
+			holdingIssueCount: async () => 0,
+			holdingMarkerRead: async () => undefined,
+			holdingMarkerWrite: async () => {},
+			audit: () => {},
+			identity: async (fullName: string) => {
+				const r = h.github.identity as unknown as (n: string) => Promise<{ id: number; fullName: string } | undefined>;
+				return await r(fullName);
+			}
+		};
+		await expect(
+			scrubCommand("retire", ["example-org/repo"], { otp: { statePath: join(h.dir, "otp-state.json") } }, cliDeps)
+		).resolves.toBe(0);
+		const afterRetire = h.readState().scrubs!["scrub-1"]!.chains[0]!;
+		expect(afterRetire.phase).toBe("aborted");
+
+		// A second cycle reserves the SAME repo (the same old id): the retired chain never
+		// blocks it, and the retired chain's sessions hold no share.
+		const reserved = (await h.call({
+			action: "reserve",
+			kind: "open",
+			owner: "example-org",
+			repo: "repo",
+			session: "sess-2",
+			scrubToken: "tok-1",
+			scrubId: "scrub-1",
+			budgets: { transfersOut: 5, snapshot: 2 }
+		})) as { detail: { reservation: { id: string } } };
+		const opened = (await h.call({
+			action: "session_open",
+			reservationId: reserved.detail.reservation.id,
+			otp: "123456",
+			session: "sess-2",
+			scrubToken: "tok-1"
+		})) as { session: { name: string } };
+		expect(opened.session.name).toBe("sess-2"); // chain B's own session
+		// One action writes chain B: the snapshot retake.
+		await expect(h.call(actionArgs({ action: "settings_snapshot" }))).resolves.toBeTruthy();
+
+		// Chain A's record is intact: its phase, its sessions, and the movedOut entries that
+		// are the only record of its issues still in holding.
+		const chains = h.readState().scrubs!["scrub-1"]!.chains;
+		const a = chains.find((c) => c.phase === "aborted")!;
+		expect(a.oldId).toBe(11);
+		expect(a.movedOut).toEqual({ "node-a": { originalNumber: 4, resolution: "in-holding", createdAt: iso(T0) } });
+		expect(a.sessions).toHaveLength(1); // untouched history
+		// Chain B is the live one, with its own snapshot.
+		const b = chains.find((c) => c.phase !== "aborted")!;
+		expect(b.oldId).toBe(11);
+		expect(b.phase).toBe("snapshotted");
+		expect(b.snapshot).not.toBeNull();
+		// The marker carries BOTH entries, each with its own phase.
+		const [content] = (h.github.writeHoldingMarker as ReturnType<typeof vi.fn>).mock.calls.at(-1)!;
+		expect(content.chains).toEqual([
+			{ repo: "example-org/repo", phase: "aborted", id: 11 },
+			{ repo: "example-org/repo", phase: "snapshotted", id: 11 }
+		]);
+	});
+});
+
 describe("repo_create (proven create)", () => {
 	const NONCE = "a".repeat(32);
 	const OTHER_NONCE = "b".repeat(32);

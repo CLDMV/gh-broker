@@ -176,6 +176,10 @@ export function sessionLiveUntil(chain: ChainRecord, session: SessionRecord, sta
 
 /** Whether `session` is live right now (a closed session stays in the record as history). */
 export function sessionIsLive(chain: ChainRecord, session: SessionRecord, state: ScrubState, now: number): boolean {
+	// A session on a terminal chain is history (round-5 H1): a retired or finished chain's
+	// sessions hold no share, block no action, and never make a second cycle's chain the
+	// second live one.
+	if (chain.phase === "finished" || chain.phase === "aborted") return false;
 	return sessionLiveUntil(chain, session, state) > now;
 }
 

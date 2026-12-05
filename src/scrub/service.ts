@@ -931,7 +931,7 @@ export class ScrubService implements ScrubVerbs {
 						delete: { attempted: chain2.delete.attempted, confirmed: iso(this.now()) }
 					});
 				});
-				await this.writeMarker(() => this.markerPhaseContent(scrub.scrubId, chainByName.oldId, "deleted"));
+				await this.writeMarker(() => this.markerPhaseContent(scrub.scrubId));
 				throw new ScrubRefusal(
 					"the delete landed while its record was still attempted — the crash recovery confirmed it; the next step is repo_create. Nothing was reserved.",
 					{ scrub: { action: "reserve", scrubId: scrub.scrubId, chain: chainByName.oldName, target: fullName } }
@@ -1453,8 +1453,7 @@ export class ScrubService implements ScrubVerbs {
 		const opened = await this.openConsume(openReservation, section1, fullName, snapshot);
 
 		// The marker write for the phase change to snapshotted.
-		if (opened.phaseChanged)
-			await this.writeMarker(() => this.markerPhaseContent(section1.record.scrubId, opened.chain.oldId, "snapshotted"));
+		if (opened.phaseChanged) await this.writeMarker(() => this.markerPhaseContent(section1.record.scrubId));
 		return { result: opened.result, audit: opened.audit, otp: opened.otp };
 	}
 
@@ -1752,7 +1751,14 @@ export class ScrubService implements ScrubVerbs {
 	/** The chain lookup for the consuming actions: only an UNFINISHED chain qualifies — a
 	 * finished or aborted chain never blocks a second cycle on the same repo (design #291 §3). */
 	private findUnfinishedChain(chains: ChainRecord[], match: (c: ChainRecord) => boolean): ChainRecord | undefined {
-		return chains.find((c) => c.phase !== "finished" && c.phase !== "aborted" && match(c));
+		return chains.find((c) => this.isLiveChain(c) && match(c));
+	}
+
+	/** Whether `chain` is still live (round-5 H1): a retired or finished chain is history —
+	 * its record is the only memory of its issues, and a second cycle's chain can share its
+	 * old id, so every lookup and write that means "this chain" must never touch it. */
+	private isLiveChain(c: ChainRecord): boolean {
+		return c.phase !== "finished" && c.phase !== "aborted";
 	}
 
 	/** The action's token check: the caller's scrub token must hash to the scrub's. */
@@ -1948,9 +1954,15 @@ export class ScrubService implements ScrubVerbs {
 		const scrub = state.scrubs[scrubId];
 		if (!scrub)
 			throw new ScrubRefusal("the scrub's record vanished while the section ran — refusing fail closed", { scrub: { action: "reserve" } });
+		// Round-5 H1: the write replaces only the LIVE chain with this old id. A retired or
+		// finished chain sharing it (the retire-then-continue case) is history — overwriting
+		// it would lose the only record of its issues.
 		this.store.write({
 			...state,
-			scrubs: { ...state.scrubs, [scrubId]: { ...scrub, chains: scrub.chains.map((c) => (c.oldId === chain.oldId ? chain : c)) } }
+			scrubs: {
+				...state.scrubs,
+				[scrubId]: { ...scrub, chains: scrub.chains.map((c) => (this.isLiveChain(c) && c.oldId === chain.oldId ? chain : c)) }
+			}
 		});
 	}
 
@@ -2063,18 +2075,21 @@ export class ScrubService implements ScrubVerbs {
 	 * state is unusable or the scrub has gone (a reset, a retire of its last chain): the
 	 * marker write never blocks the scrub.
 	 */
-	private async markerPhaseContent(scrubId: string, chainId: number, phase: ChainPhase): Promise<HoldingMarker | undefined> {
+	private async markerPhaseContent(scrubId: string): Promise<HoldingMarker | undefined> {
 		return this.store.run(() => {
 			const read = this.store.read();
 			if (!read.ok) return undefined;
 			const scrub = read.state.scrubs[scrubId];
 			if (!scrub) return undefined;
+			// The marker carries the STORE's own phases (round-5 H1): every caller writes the
+			// store first, so the override this builder used to take would have stamped BOTH
+			// same-oldId chains (a retired one and its second cycle) with the live one's phase.
 			return {
 				scrubId: scrub.scrubId,
 				tokenHash: scrub.tokenHash,
 				...(scrub.holdingLock?.user !== undefined ? { user: scrub.holdingLock.user } : {}),
 				...(scrub.holdingLock ? { acquiredAt: scrub.holdingLock.acquiredAt } : {}),
-				chains: scrub.chains.map((c) => ({ repo: c.oldName, phase: c.oldId === chainId ? phase : c.phase, id: c.oldId }))
+				chains: scrub.chains.map((c) => ({ repo: c.oldName, phase: c.phase, id: c.oldId }))
 			};
 		});
 	}
@@ -2152,7 +2167,7 @@ export class ScrubService implements ScrubVerbs {
 						[section1.record.scrubId]: {
 							...scrub,
 							chains: scrub.chains.map((c) =>
-								c.oldId === section1.chain.oldId
+								this.isLiveChain(c) && c.oldId === section1.chain.oldId
 									? {
 											...c,
 											sessions,
@@ -2612,7 +2627,7 @@ export class ScrubService implements ScrubVerbs {
 					this.writeChain(state, scope2.scrub.scrubId, { ...scope2.chain, phase: "moved-out" });
 				}
 			});
-			if (phaseChanged) await this.writeMarker(() => this.markerPhaseContent(scope.scrub.scrubId, scope.chain.oldId, "moved-out"));
+			if (phaseChanged) await this.writeMarker(() => this.markerPhaseContent(scope.scrub.scrubId));
 			return { result: { transferred: 0, phase: "moved-out" }, audit: context };
 		}
 		// The budget is checked before any upstream call: an exhausted budget refuses here
@@ -2713,7 +2728,7 @@ export class ScrubService implements ScrubVerbs {
 			// The transfer landed and is recorded; the phase change happens on the next call.
 			console.error(`gh-broker: the zero-issues check failed after the transfer (${errMessage(err)})`);
 		}
-		if (phaseChanged) await this.writeMarker(() => this.markerPhaseContent(scope.scrub.scrubId, scope.chain.oldId, "moved-out"));
+		if (phaseChanged) await this.writeMarker(() => this.markerPhaseContent(scope.scrub.scrubId));
 		return {
 			result: {
 				transferred: before.lowest,
@@ -2848,7 +2863,7 @@ export class ScrubService implements ScrubVerbs {
 			});
 		});
 		if (!transfer) {
-			if (aborted) await this.writeMarker(() => this.markerPhaseContent(scope.scrub.scrubId, scope.chain.oldId, "aborted"));
+			if (aborted) await this.writeMarker(() => this.markerPhaseContent(scope.scrub.scrubId));
 			return { result: { returned: 0, phase: aborted ? "aborted" : scope.chain.phase }, audit: context };
 		}
 		await this.pacer.acquire();
@@ -2899,7 +2914,7 @@ export class ScrubService implements ScrubVerbs {
 			scope.chain.oldName,
 			`issue #${transfer.originalNumber} returned as #${returned.number} (references to #${transfer.originalNumber} break)`
 		);
-		if (phaseChanged) await this.writeMarker(() => this.markerPhaseContent(scope.scrub.scrubId, scope.chain.oldId, "aborted"));
+		if (phaseChanged) await this.writeMarker(() => this.markerPhaseContent(scope.scrub.scrubId));
 		return {
 			result: {
 				returned: transfer.originalNumber,
@@ -3088,7 +3103,7 @@ export class ScrubService implements ScrubVerbs {
 						delete: { attempted: chain2.delete.attempted, confirmed: iso(this.now()) }
 					});
 				});
-				await this.writeMarker(() => this.markerPhaseContent(scrub.scrubId, chain.oldId, "deleted"));
+				await this.writeMarker(() => this.markerPhaseContent(scrub.scrubId));
 				await this.voidAndRefuse(
 					r.id,
 					"the delete landed while its record was still attempted — the crash recovery confirmed it; the next step is repo_create",
@@ -3126,7 +3141,9 @@ export class ScrubService implements ScrubVerbs {
 					[scrub.scrubId]: {
 						...scrub2,
 						chains: scrub2.chains.map((c) =>
-							c.oldId === r.repoId ? { ...c, delete: { attempted: iso(this.now()), confirmed: c.delete.confirmed } } : c
+							this.isLiveChain(c) && c.oldId === r.repoId
+								? { ...c, delete: { attempted: iso(this.now()), confirmed: c.delete.confirmed } }
+								: c
 						)
 					}
 				}
@@ -3228,13 +3245,15 @@ export class ScrubService implements ScrubVerbs {
 					[scrub.scrubId]: {
 						...scrub2,
 						chains: scrub2.chains.map((c) =>
-							c.oldId === r.repoId ? { ...c, phase: "deleted", delete: { attempted: c.delete.attempted, confirmed: iso(this.now()) } } : c
+							this.isLiveChain(c) && c.oldId === r.repoId
+								? { ...c, phase: "deleted", delete: { attempted: c.delete.attempted, confirmed: iso(this.now()) } }
+								: c
 						)
 					}
 				}
 			});
 		});
-		await this.writeMarker(() => this.markerPhaseContent(scrub.scrubId, chain.oldId, "deleted"));
+		await this.writeMarker(() => this.markerPhaseContent(scrub.scrubId));
 		return {
 			result: { deleted: fullName, repoId: r.repoId, phase: "deleted" },
 			audit: { ...context, target: `${fullName} (id ${r.repoId})` },
@@ -3337,7 +3356,9 @@ export class ScrubService implements ScrubVerbs {
 					[scrub.scrubId]: {
 						...scrub2,
 						chains: scrub2.chains.map((c) =>
-							c.oldId === r.repoId ? { ...c, npmAck: { acknowledgedAt: iso(this.now()), packages: [...ackReservation.packages] } } : c
+							this.isLiveChain(c) && c.oldId === r.repoId
+								? { ...c, npmAck: { acknowledgedAt: iso(this.now()), packages: [...ackReservation.packages] } }
+								: c
 						)
 					}
 				}
@@ -3914,7 +3935,7 @@ export class ScrubService implements ScrubVerbs {
 			manualLines.push(...result.manual);
 		});
 		for (const line of manualLines) this.manualLine(scope.scrub.scrubId, scope.chain.oldName, line);
-		if (nextPhase !== phase) await this.writeMarker(() => this.markerPhaseContent(scope.scrub.scrubId, scope.chain.oldId, nextPhase));
+		if (nextPhase !== phase) await this.writeMarker(() => this.markerPhaseContent(scope.scrub.scrubId));
 		return {
 			result: { restored: applied, failed, phase: nextPhase },
 			audit: { ...context, target: `${scope.chain.oldName} (id ${scope.chain.newId})` }
@@ -5244,7 +5265,7 @@ export class ScrubService implements ScrubVerbs {
 			});
 		});
 		// The holding marker follows the chain's phase (design §4c): finished.
-		await this.writeMarker(() => this.markerPhaseContent(scope.scrub.scrubId, scope.chain.oldId, "finished"));
+		await this.writeMarker(() => this.markerPhaseContent(scope.scrub.scrubId));
 		this.manualLine(
 			scope.scrub.scrubId,
 			chain.oldName,

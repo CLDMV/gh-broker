@@ -395,7 +395,9 @@ export async function waive(rest: string[], config: ConfigLayer, d: ScrubDeps): 
 			const [reread, marker] = await Promise.all([d.readStore(path), d.holdingMarkerRead()]);
 			if (reread.status !== "ok") throw new Error(`the scrub state at ${path} became unreadable (${reread.status})`);
 			const scrub2 = reread.state.scrubs[scrub.scrubId];
-			const chain2 = scrub2?.chains.find((c) => c.oldId === chain.oldId);
+			// Round-5 H1: the marker is built from the LIVE chain with this old id — a retired
+			// chain sharing it is history and its entry carries its own phase.
+			const chain2 = scrub2?.chains.find((c) => c.phase !== "finished" && c.phase !== "aborted" && c.oldId === chain.oldId);
 			if (!scrub2 || !chain2) throw new Error(`the chain at ${chain.oldName} vanished while its marker was written`);
 			const fresh: HoldingMarker = {
 				scrubId: scrub2.scrubId,
