@@ -31,7 +31,7 @@
  */
 
 import type { Octokit } from "@octokit/core";
-import { gql, gqlOptional, recordOf, req, withSignal, type Endpoints, type SignalOption } from "./rest.ts";
+import { errStatus, gql, gqlOptional, recordOf, req, withSignal, type Endpoints, type SignalOption } from "./rest.ts";
 
 export interface DestructionSet {
 	forks: number | null;
@@ -170,9 +170,16 @@ export async function readDestructionSet(
 		}, 0);
 	}
 
-	// Projects (only when they are on; off means zero).
+	// Projects (only when they are on; off means zero). The classic projects API is
+	// RETIRED upstream (the route is gone from @octokit/openapi): GitHub answers 410 Gone
+	// or 404 — a repo whose flag survived reads as zero projects, not a failed read.
 	if (d.has_projects === true) {
-		set.projects = await countAll(octokit, "GET /repos/{owner}/{repo}/projects", { owner, repo, ...withSignal(opts) });
+		try {
+			set.projects = await countAll(octokit, "GET /repos/{owner}/{repo}/projects", { owner, repo, ...withSignal(opts) });
+		} catch (err) {
+			if (errStatus(err) === 404 || errStatus(err) === 410) set.projects = 0;
+			else throw err;
+		}
 	} else {
 		set.projects = 0;
 	}
