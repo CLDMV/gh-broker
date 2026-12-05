@@ -1161,6 +1161,115 @@ describe("repo_create (proven create)", () => {
 		expect(h.readState().reservation).toBeNull(); // nothing was reserved
 	});
 
+	it("a continuation is allowed while the create is attempted and unproven (PC answer A), and its session runs only repo_create", async () => {
+		const h = harness(
+			scrubFixture([deletedChain({ create: { attempted: iso(T0), confirmed: null, attempts: [{ at: iso(T0), nonce: NONCE }] } })])
+		);
+		// The continuation reserve and its consume are allowed while the chain is in
+		// `deleted` with the create attempted and not halted — the crash-recovery exception.
+		const reserved = (await h.call({
+			action: "reserve",
+			kind: "open",
+			owner: "example-org",
+			repo: "repo",
+			session: "sess-2",
+			scrubToken: "tok-1",
+			scrubId: "scrub-1",
+			budgets: { transfersOut: 5 },
+			continuation: true
+		})) as { detail: { reservation: { id: string } } };
+		await expect(
+			h.call({
+				action: "session_open",
+				reservationId: reserved.detail.reservation.id,
+				otp: "123456",
+				session: "sess-2",
+				scrubToken: "tok-1"
+			})
+		).resolves.toBeTruthy();
+		// Every action but repo_create is refused, with exactly what is allowed said.
+		await expect(h.call(actionArgs({ action: "session_close" }))).rejects.toThrow(
+			/the create is attempted and not proven yet \(PC\) — the only action this session may run is the repo_create retry/
+		);
+		await expect(h.call(actionArgs({ action: "abort" }))).rejects.toThrow(/the only action this session may run is the repo_create retry/);
+		await expect(h.call(actionArgs({ action: "issue_transfer_back", originalNumber: 1 }))).rejects.toThrow(
+			/the only action this session may run is the repo_create retry/
+		);
+		// The retry itself is allowed: the name is free (the 404 identity read), so the
+		// create runs fresh and proves.
+		(h.github.identity as ReturnType<typeof vi.fn>).mockResolvedValue(undefined);
+		(h.github.repoCreate as ReturnType<typeof vi.fn>).mockResolvedValue({ id: 42, fullName: "example-org/repo" });
+		(h.github.repoFacts as ReturnType<typeof vi.fn>).mockResolvedValue({
+			id: 42,
+			fullName: "example-org/repo",
+			private: true,
+			createdAt: iso(T0 + 1_000),
+			hasDiscussions: false,
+			description: createMarker(NONCE)
+		});
+		(h.github.actionsEnabled as ReturnType<typeof vi.fn>).mockResolvedValue(false);
+		(h.github.allIssues as ReturnType<typeof vi.fn>).mockResolvedValue({ count: 0, lowest: undefined });
+		const out = (await h.call(actionArgs({ action: "repo_create" }))) as { created: string; repoId: number };
+		expect(out).toMatchObject({ created: "example-org/repo", repoId: 42 });
+		const chain = h.readState().scrubs!["scrub-1"]!.chains[0]!;
+		expect(chain.create.confirmed).not.toBeNull(); // proven: the exception ends
+		expect(chain.phase).toBe("created");
+	});
+
+	it("a second crash during the retry leaves the same unproven state (PC answer A)", async () => {
+		const h = harness(
+			scrubFixture([deletedChain({ create: { attempted: iso(T0), confirmed: null, attempts: [{ at: iso(T0), nonce: NONCE }] } })])
+		);
+		const reserved = (await h.call({
+			action: "reserve",
+			kind: "open",
+			owner: "example-org",
+			repo: "repo",
+			session: "sess-2",
+			scrubToken: "tok-1",
+			scrubId: "scrub-1",
+			budgets: { transfersOut: 5 },
+			continuation: true
+		})) as { detail: { reservation: { id: string } } };
+		await h.call({
+			action: "session_open",
+			reservationId: reserved.detail.reservation.id,
+			otp: "123456",
+			session: "sess-2",
+			scrubToken: "tok-1"
+		});
+		// The retry's POST itself crashes (an uncertain outcome): the attempt is on disk,
+		// the create is still unproven, and the chain is not halted.
+		(h.github.identity as ReturnType<typeof vi.fn>).mockResolvedValue(undefined);
+		(h.github.repoCreate as ReturnType<typeof vi.fn>).mockRejectedValue(Object.assign(new Error("socket hang up"), { status: undefined }));
+		await expect(h.call(actionArgs({ action: "repo_create" }))).rejects.toThrow(/socket hang up/);
+		const afterCrash = h.readState().scrubs!["scrub-1"]!.chains[0]!;
+		expect(afterCrash.create.attempted).not.toBeNull();
+		expect(afterCrash.create.confirmed).toBeNull();
+		expect(afterCrash.halt).toBeUndefined(); // an uncertain outcome never halts
+		// The same recovery shape still works: the continuation reserve+consume is allowed.
+		const reserved2 = (await h.call({
+			action: "reserve",
+			kind: "open",
+			owner: "example-org",
+			repo: "repo",
+			session: "sess-3",
+			scrubToken: "tok-1",
+			scrubId: "scrub-1",
+			budgets: { transfersOut: 5 },
+			continuation: true
+		})) as { detail: { reservation: { id: string } } };
+		await expect(
+			h.call({
+				action: "session_open",
+				reservationId: reserved2.detail.reservation.id,
+				otp: "123456",
+				session: "sess-3",
+				scrubToken: "tok-1"
+			})
+		).resolves.toBeTruthy();
+	});
+
 	it("a 422 halts create-squatted when the repo at the name carries no marker of this chain's attempts", async () => {
 		const h = harness(scrubFixture([deletedChain()]));
 		// The pre-GET answers free; the 422's GET answers the repo at the name.
