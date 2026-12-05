@@ -81,6 +81,7 @@ function harness() {
 	const github: ScrubGithub = {
 		identity: vi.fn(async (fullName: string) => (fullName === "example-org/repo" ? { id: 11, fullName: "example-org/repo" } : undefined)),
 		maxIssueNumber: vi.fn(async () => 7),
+		pullCount: vi.fn(async () => 0),
 		destructionSet: vi.fn(async () => READ_SET()),
 		readSnapshot: vi.fn(async () => ({
 			kinds: {

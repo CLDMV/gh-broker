@@ -186,6 +186,7 @@ function harness(seedState: ScrubState | undefined = scrubFixture([chainFixture(
 		destructionSet: vi.fn(async () => READ_SET()),
 		readSnapshot: vi.fn(async () => ({ ...SNAPSHOT, kinds: { ...SNAPSHOT.kinds, labels: [{ name: "retake", color: "00ff00" }] } })),
 		allIssues: vi.fn(async () => ({ count: 2, lowest: 4 })),
+		pullCount: vi.fn(async () => 0),
 		issueNode: vi.fn(async () => ({ nodeId: "node-4", repoId: 11, createdAt: "2026-11-01T10:00:00Z" })),
 		transferIssueToHolding: vi.fn(async () => ({ nodeId: "node-4-in-holding", number: 1 })),
 		transferNode: vi.fn(async () => ({ number: 9, fullName: "example-org/repo" })),
@@ -1329,6 +1330,52 @@ describe("repo_create (proven create)", () => {
 		(h2.github.allIssues as ReturnType<typeof vi.fn>).mockResolvedValue({ count: 0, lowest: undefined });
 		await expect(h2.call(actionArgs({ action: "repo_create" }))).rejects.toThrow(/GitHub Actions is not disabled/);
 		for (const h3 of [h, h2]) expect(h3.readState().scrubs!["scrub-1"]!.chains[0]!.halt).toMatchObject({ kind: "squat" });
+	});
+
+	it("a repo with a PR and zero issues is not adopted (round-4 finding 1)", async () => {
+		const h = harness(
+			scrubFixture([deletedChain({ create: { attempted: iso(T0), confirmed: null, attempts: [{ at: iso(T0), nonce: NONCE }] } })])
+		);
+		// A write-access org member opens a PR (#1) on the fresh repo during the uncertain
+		// window: the issues read counts zero (it skips PRs), the PR read does not.
+		(h.github.identity as ReturnType<typeof vi.fn>).mockResolvedValue({ id: 42, fullName: "example-org/repo" });
+		(h.github.repoFacts as ReturnType<typeof vi.fn>).mockResolvedValue({
+			id: 42,
+			fullName: "example-org/repo",
+			private: true,
+			createdAt: iso(T0 + 5_000),
+			hasDiscussions: false,
+			description: createMarker(NONCE)
+		});
+		(h.github.actionsEnabled as ReturnType<typeof vi.fn>).mockResolvedValue(false);
+		(h.github.allIssues as ReturnType<typeof vi.fn>).mockResolvedValue({ count: 0, lowest: undefined });
+		(h.github.pullCount as ReturnType<typeof vi.fn>).mockResolvedValue(1);
+		await expect(h.call(actionArgs({ action: "repo_create" }))).rejects.toThrow(/it has 1 PR\(s\) already/);
+		const chain = h.readState().scrubs!["scrub-1"]!.chains[0]!;
+		expect(chain.halt).toMatchObject({ kind: "squat" });
+		expect(chain.newId).toBeNull(); // never adopted: the walk never meets the foreign #1
+	});
+
+	it("the two identity reads disagreeing is a halt, never an adoption (round-4 finding 2)", async () => {
+		const h = harness(
+			scrubFixture([deletedChain({ create: { attempted: iso(T0), confirmed: null, attempts: [{ at: iso(T0), nonce: NONCE }] } })])
+		);
+		// The name resolved to id 99 at the pre-check and to id 42 at the verification
+		// read: the repo moved between the reads — fail closed.
+		(h.github.identity as ReturnType<typeof vi.fn>).mockResolvedValue({ id: 99, fullName: "example-org/repo" });
+		(h.github.repoFacts as ReturnType<typeof vi.fn>).mockResolvedValue({
+			id: 42,
+			fullName: "example-org/repo",
+			private: true,
+			createdAt: iso(T0 + 5_000),
+			hasDiscussions: false,
+			description: createMarker(NONCE)
+		});
+		(h.github.actionsEnabled as ReturnType<typeof vi.fn>).mockResolvedValue(false);
+		(h.github.allIssues as ReturnType<typeof vi.fn>).mockResolvedValue({ count: 0, lowest: undefined });
+		(h.github.pullCount as ReturnType<typeof vi.fn>).mockResolvedValue(0);
+		await expect(h.call(actionArgs({ action: "repo_create" }))).rejects.toThrow(/moved between the reads \(id 99 then 42\)/);
+		expect(h.readState().scrubs!["scrub-1"]!.chains[0]!.halt).toMatchObject({ kind: "squat" });
 	});
 
 	it("a public repo, or one that cannot be inspected, is not adopted", async () => {

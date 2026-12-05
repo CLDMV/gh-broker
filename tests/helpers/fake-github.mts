@@ -467,6 +467,13 @@ export class FakeGitHub {
 					}
 				}
 			}
+			if (head === "pulls" && rest.length === 1 && method === "GET") {
+				// The pulls list (state=all is the default the seam asks for): the repo's
+				// issues that carry the pull_request marker, numbered in the shared sequence.
+				const state = String(params(method, pathname, bodyRaw).get("state") ?? "open");
+				const pulls = [...repo.issues.values()].filter((i) => i.pull_request !== undefined && (state === "all" || i.state === state));
+				return { body: pulls.map((i) => ({ number: i.number, state: i.state })) };
+			}
 			if (head === "issues" && rest[1] === "comments" && rest[2]) {
 				const commentId = Number(rest[2]);
 				for (const issue of repo.issues.values()) {

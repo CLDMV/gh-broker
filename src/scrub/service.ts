@@ -3570,6 +3570,9 @@ export class ScrubService implements ScrubVerbs {
 			(err) => `the repo could not be inspected (${err})`
 		);
 		if (!facts) throw await halt("it could not be inspected");
+		// The two reads must agree on WHICH repo sits at the name: a disagreement means it
+		// moved between them — fail closed, never adopt against a stale id (round-4 finding 2).
+		if (facts.id !== identity.id) throw await halt(`the repo at the name moved between the reads (id ${identity.id} then ${facts.id})`);
 		const attempts = chain.create.attempts ?? [];
 		const attempt = attempts.find((a) => facts.description === `repo-scrub create ${chain.oldName} ${a.nonce}`);
 		if (!attempt)
@@ -3598,7 +3601,17 @@ export class ScrubService implements ScrubVerbs {
 			() => this.gh.allIssues(chain.oldName),
 			(err) => `the repo's issues could not be read (${err})`
 		);
-		if (issues.count > 0) throw await halt(`it has ${issues.count} issue(s) and PRs already`);
+		if (issues.count > 0) throw await halt(`it has ${issues.count} issue(s) already`);
+		// The emptiness is zero issues AND PRs (design #291 §4c, PC): the issues read
+		// deliberately skips PRs (§5's zero-issue delete check wants that), so the PRs —
+		// which share the number sequence the walk is about to fill — are counted here.
+		const pulls = await this.readForOpen(
+			action,
+			context,
+			() => this.gh.pullCount(chain.oldName),
+			(err) => `the repo's PR count could not be read (${err})`
+		);
+		if (pulls > 0) throw await halt(`it has ${pulls} PR(s) already`);
 		// The adoption charges nothing: the uncertain attempt that produced this repo
 		// already spent the op, and the create budget is 1 — a second spend would make the
 		// recovery unreachable (design #291 §4c, the uncertain-outcome retry).

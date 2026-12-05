@@ -160,6 +160,7 @@ function harness(seedState: ScrubState | undefined = scrubFixture([chainFixture(
 			orgSecretAccess: { actions: [], dependabot: [], variables: [] }
 		})),
 		allIssues: vi.fn(async () => ({ count: 0, lowest: undefined })),
+		pullCount: vi.fn(async () => 0),
 		issueNode: vi.fn(async () => ({ nodeId: "node-4", repoId: 11, createdAt: "2026-11-01T10:00:00Z" })),
 		issueNodeById: vi.fn(async () => ({ nodeId: "node-4", number: 4, repoDatabaseId: 2 })), // on holding (id 2)
 		transferIssueToHolding: vi.fn(async () => ({ nodeId: "n", number: 1 })),

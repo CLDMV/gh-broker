@@ -123,6 +123,7 @@ function harness(seedChain: Record<string, unknown> | Array<Record<string, unkno
 			orgSecretAccess: { actions: [], dependabot: [], variables: [] }
 		})),
 		allIssues: vi.fn(async () => ({ count: 0, lowest: undefined })),
+		pullCount: vi.fn(async () => 0),
 		issueNode: vi.fn(async () => ({ nodeId: "node-4", repoId: 11, createdAt: "2026-11-01T10:00:00Z" })),
 		transferIssueToHolding: vi.fn(async () => ({ nodeId: "n", number: 1 })),
 		transferNode: vi.fn(async () => ({ number: 9, fullName: "example-org/repo" })),

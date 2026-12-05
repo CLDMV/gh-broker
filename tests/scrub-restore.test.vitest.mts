@@ -195,6 +195,7 @@ function githubMock(over: Partial<ScrubGithub> = {}): ScrubGithub {
 		deleteHoldingMarker: vi.fn(async () => undefined),
 		repoDelete: vi.fn(async () => undefined),
 		npmProvenance: vi.fn(async () => false),
+		pullCount: vi.fn(async () => 0),
 		repoFacts: vi.fn(async () => ({
 			id: 42,
 			fullName: "example-org/repo",
