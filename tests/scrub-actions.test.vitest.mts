@@ -1344,6 +1344,10 @@ describe("repo_create (proven create)", () => {
 		(h.github.allIssues as ReturnType<typeof vi.fn>).mockResolvedValue({ count: 0, lowest: undefined });
 		(h.github.pullCount as ReturnType<typeof vi.fn>).mockResolvedValue(0);
 		const pa = h.call(actionArgs({ action: "repo_create" }));
+		await vi.waitFor(() => expect(h.github.identity).toHaveBeenCalledTimes(1)); // A is parked at its identity read
+		// The in-process guard would refuse B at entry (A's key is held); clear it so the
+		// test exercises the durable in-mutex re-check — the second line (round-8 M1).
+		(h.service as unknown as { createInFlight: Set<string> }).createInFlight.clear();
 		const pb = h.call(actionArgs({ action: "repo_create" }));
 		gates[0]!(); // the first call proceeds and finishes (the POST, the proof, the proven record)
 		await expect(pa).resolves.toBeTruthy();
@@ -1356,74 +1360,54 @@ describe("repo_create (proven create)", () => {
 		expect(chain.halt).toBeNull(); // no create-squatted halt from the loser
 	});
 
-	it("a raced adoption can never halt or reset the proven create (round-6 H1)", async () => {
+	it("a second concurrent repo_create on the chain is refused by the in-process guard (round-8 M1)", async () => {
 		const h = harness(scrubFixture([deletedChain()]));
-		// A and B overlap: both pre-mutex reads predate A's proven record. A's repo IS at
-		// the name when B looks (the realistic race), so B takes the adoption path — and
-		// the in-mutex guard refuses it before it can halt or reset anything.
-		let releaseB!: () => void;
-		const bParked = new Promise<void>((r) => {
-			releaseB = r;
-		});
+		// A parks at its POST (its attempt already recorded); B starts — its pre-read lands
+		// after A's stage one's attempt — and the in-process guard refuses it up front,
+		// with nothing written, instead of racing A through the adoption or the quieting.
 		let releasePost!: () => void;
 		const postParked = new Promise<void>((r) => {
 			releasePost = r;
 		});
-		let identityCalls = 0;
-		(h.github.identity as ReturnType<typeof vi.fn>).mockImplementation(async () => {
-			identityCalls++;
-			if (identityCalls === 2) await bParked; // B parks at its identity read
-			return identityCalls === 1 ? undefined : { id: 42, fullName: "example-org/repo" }; // A: the name is free; B: A's repo is there
-		});
 		(h.github.repoCreate as ReturnType<typeof vi.fn>).mockImplementation(async () => {
-			await postParked; // A's POST parks until its release
+			await postParked;
 			return { id: 42, fullName: "example-org/repo" };
 		});
-		markerFacts(h); // the proof read sees the marker the create carried
+		(h.github.identity as ReturnType<typeof vi.fn>).mockResolvedValue(undefined); // the name is free for A
+		(h.github.setActionsPermissions as ReturnType<typeof vi.fn>).mockResolvedValue(undefined);
+		markerFacts(h); // A's proof read sees the marker the create carried
 		(h.github.allIssues as ReturnType<typeof vi.fn>).mockResolvedValue({ count: 0, lowest: undefined });
 		(h.github.pullCount as ReturnType<typeof vi.fn>).mockResolvedValue(0);
 		const pa = h.call(actionArgs({ action: "repo_create" }));
-		const pb = h.call(actionArgs({ action: "repo_create" }));
-		releasePost(); // A's POST resolves; A proves and reaches created
-		await expect(pa).resolves.toBeTruthy();
-		releaseB(); // B proceeds: the adoption path runs against A's finished create
-		await expect(pb).rejects.toThrow(
-			/the chain moved on while this call ran \(the chain is created, its proven stamp or attempt count changed\) — a concurrent repo_create is in flight; nothing was halted/
+		await vi.waitFor(() => expect(h.readState().scrubs!["scrub-1"]!.chains[0]!.create.attempts).toHaveLength(1));
+		await expect(h.call(actionArgs({ action: "repo_create" }))).rejects.toThrow(
+			/a repo_create is already in flight for example-org\/repo in this daemon — its earlier call is still running; retry when it finishes\. Nothing was run\./
 		);
+		releasePost(); // A finishes: the proof, the quieting, the restore, created
+		await expect(pa).resolves.toBeTruthy();
 		const chain = h.readState().scrubs!["scrub-1"]!.chains[0]!;
 		expect(chain.phase).toBe("created");
-		expect(chain.create.confirmed).not.toBeNull(); // the proven record was never reset
-		expect(chain.halt).toBeNull(); // our own chain was never halted
+		expect(chain.halt).toBeNull();
+		// A ran alone: exactly four quieting writes, one meta write.
+		expect(h.github.setActionsPermissions).toHaveBeenCalledTimes(1);
+		expect(h.github.setRepoFeatures).toHaveBeenCalledTimes(1);
+		expect(h.github.setSecurityUpdates).toHaveBeenCalledTimes(1);
+		expect(h.github.setVulnerabilityAlerts).toHaveBeenCalledTimes(1);
+		expect(h.github.setRepoMeta).toHaveBeenCalledTimes(1);
 	});
 
-	it("a raced create cannot halt ours while the winner is mid-quieting (round-7 H1)", async () => {
+	it("stage four refuses to write created when the chain carries a halt (round-8 M1)", async () => {
 		const h = harness(scrubFixture([deletedChain()]));
-		// A and B start together (both pre-reads predate A's stage one). A parks inside the
-		// quieting; B — whose repo IS at the name (realistic) — takes the adoption path and
-		// would halt create-unproven from its stale pre-read. The compare-and-set refuses
-		// the halt: the store's attempt count moved under B.
-		let releaseA!: () => void;
-		const aParked = new Promise<void>((r) => {
-			releaseA = r;
-		});
-		let releaseB!: () => void;
-		const bParked = new Promise<void>((r) => {
-			releaseB = r;
-		});
+		// A parks inside the quieting; a concurrent writer's section writes a halt into the
+		// store (what another call's section would have done). A's stage four must refuse —
+		// the halt is the store's truth until root's resume clears it — and the chain stays
+		// halted, NOT created.
 		let releaseQuiet!: () => void;
 		const quietParked = new Promise<void>((r) => {
 			releaseQuiet = r;
 		});
-		let identityCalls = 0;
-		(h.github.identity as ReturnType<typeof vi.fn>).mockImplementation(async () => {
-			identityCalls++;
-			if (identityCalls === 2) await bParked; // B parks at its identity read
-			return identityCalls === 1 ? undefined : { id: 42, fullName: "example-org/repo" };
-		});
-		(h.github.repoCreate as ReturnType<typeof vi.fn>).mockImplementation(async () => {
-			await aParked; // A's POST parks until its release
-			return { id: 42, fullName: "example-org/repo" };
-		});
+		(h.github.repoCreate as ReturnType<typeof vi.fn>).mockResolvedValue({ id: 42, fullName: "example-org/repo" });
+		(h.github.identity as ReturnType<typeof vi.fn>).mockResolvedValue(undefined);
 		(h.github.setActionsPermissions as ReturnType<typeof vi.fn>).mockImplementation(async () => {
 			await quietParked; // A parks inside the quieting
 		});
@@ -1431,82 +1415,35 @@ describe("repo_create (proven create)", () => {
 		(h.github.allIssues as ReturnType<typeof vi.fn>).mockResolvedValue({ count: 0, lowest: undefined });
 		(h.github.pullCount as ReturnType<typeof vi.fn>).mockResolvedValue(0);
 		const pa = h.call(actionArgs({ action: "repo_create" }));
-		const pb = h.call(actionArgs({ action: "repo_create" }));
-		releaseA(); // A: the POST resolves, the quieting starts and parks
-		await vi.waitFor(() => expect(h.github.setActionsPermissions).toHaveBeenCalledTimes(1));
-		releaseB(); // B: the adoption, the stale marker match fails, the halt — refused
-		await expect(pb).rejects.toThrow(/a concurrent repo_create is in flight; nothing was halted/);
-		const chain = h.readState().scrubs!["scrub-1"]!.chains[0]!;
-		expect(chain.halt).toBeNull(); // our own chain was never halted
-		releaseQuiet(); // A finishes: the quieting, the restore, created
-		await expect(pa).resolves.toBeTruthy();
+		await vi.waitFor(() => expect(h.github.setActionsPermissions).toHaveBeenCalledTimes(1)); // A is parked mid-quieting
+		// The concurrent writer's section: the halt lands while A is parked.
+		const state = h.readState();
+		const chain = state.scrubs!["scrub-1"]!.chains[0]!;
+		chain.halt = {
+			at: iso(T0 + 1_000),
+			reason: "written by a concurrent writer (create-unproven)",
+			kind: "squat",
+			label: "create-unproven"
+		};
+		h.seed(state);
+		releaseQuiet(); // A: the quieting finishes — the halt gate in resolveActionScope
+		// refuses A's post-quieting sections ("the chain is halted"); stage four's own
+		// halt check is the belt-and-braces for a halt landing after those sections.
+		await expect(pa).rejects.toThrow(
+			/the chain is halted: written by a concurrent writer|this call's create did not finish: the chain's proven stamp changed or a halt was written/
+		);
 		const done = h.readState().scrubs!["scrub-1"]!.chains[0]!;
-		expect(done.phase).toBe("created");
-		// The quieting ran exactly once, from A: four writes, and B re-quieted nothing.
-		expect(h.github.setActionsPermissions).toHaveBeenCalledTimes(1);
-		expect(h.github.setRepoFeatures).toHaveBeenCalledTimes(1);
-		expect(h.github.setSecurityUpdates).toHaveBeenCalledTimes(1);
-		expect(h.github.setVulnerabilityAlerts).toHaveBeenCalledTimes(1);
+		expect(done.phase).toBe("deleted"); // NOT created
+		expect(done.halt).not.toBeNull(); // the halt stands
 	});
 
-	it("a raced create cannot re-prove ours while the winner is mid-quieting (round-7 H1)", async () => {
+	it("a raced create cannot halt ours when its facts read sees the snapshot description (round-8 M3)", async () => {
 		const h = harness(scrubFixture([deletedChain()]));
-		// B starts only after A's attempt is recorded, so B's pre-read carries the attempt
-		// but not the proven stamp: its adoption passes the marker match and would re-prove
-		// (rewrite the stamp, re-quiet, race the restore). Stage one's compare-and-set
-		// refuses: the pre-read's confirmed is null, the store's is A's stamp.
-		let releasePost!: () => void;
-		const postParked = new Promise<void>((r) => {
-			releasePost = r;
-		});
-		let releaseB!: () => void;
-		const bParked = new Promise<void>((r) => {
-			releaseB = r;
-		});
-		let releaseQuiet!: () => void;
-		const quietParked = new Promise<void>((r) => {
-			releaseQuiet = r;
-		});
-		(h.github.repoCreate as ReturnType<typeof vi.fn>).mockImplementation(async () => {
-			await postParked;
-			return { id: 42, fullName: "example-org/repo" };
-		});
-		(h.github.identity as ReturnType<typeof vi.fn>).mockResolvedValue(undefined); // the name is free for A
-		(h.github.setActionsPermissions as ReturnType<typeof vi.fn>).mockImplementation(async () => {
-			await quietParked;
-		});
-		(h.github.allIssues as ReturnType<typeof vi.fn>).mockResolvedValue({ count: 0, lowest: undefined });
-		(h.github.pullCount as ReturnType<typeof vi.fn>).mockResolvedValue(0);
-		const pa = h.call(actionArgs({ action: "repo_create" }));
-		await vi.waitFor(() => expect(h.readState().scrubs!["scrub-1"]!.chains[0]!.create.attempts).toHaveLength(1));
-		let identityCalls = 0;
-		(h.github.identity as ReturnType<typeof vi.fn>).mockImplementation(async () => {
-			identityCalls++;
-			if (identityCalls === 1) await bParked; // B parks at its identity read
-			return { id: 42, fullName: "example-org/repo" }; // A's repo is at the name
-		});
-		markerFacts(h); // the facts carry A's attempt's marker: the adoption matches
-		const pb = h.call(actionArgs({ action: "repo_create" }));
-		releasePost(); // A: the proof, stage one, the quieting parks
-		await vi.waitFor(() => expect(h.github.setActionsPermissions).toHaveBeenCalledTimes(1));
-		releaseB(); // B: the adoption succeeds the marker match — stage one refuses
-		await expect(pb).rejects.toThrow(/a concurrent repo_create is in flight; nothing was written by this call's stage one/);
-		const chain = h.readState().scrubs!["scrub-1"]!.chains[0]!;
-		expect(chain.halt).toBeNull();
-		releaseQuiet();
-		await expect(pa).resolves.toBeTruthy();
-		expect(h.readState().scrubs!["scrub-1"]!.chains[0]!.phase).toBe("created");
-		expect(h.github.setActionsPermissions).toHaveBeenCalledTimes(1);
-		expect(h.github.setRepoFeatures).toHaveBeenCalledTimes(1);
-		expect(h.github.setSecurityUpdates).toHaveBeenCalledTimes(1);
-		expect(h.github.setVulnerabilityAlerts).toHaveBeenCalledTimes(1);
-	});
-
-	it("a raced create cannot halt ours after the winner's restore changed the description (round-7 H1)", async () => {
-		const h = harness(scrubFixture([deletedChain()]));
-		// B's facts read lands after A's restore PATCH: the description is the restored
-		// original, no longer the create marker, so B's adoption fails the match and would
-		// halt create-unproven on our own proven repo. The compare-and-set refuses.
+		// B's pre-read has the attempt but not the stamp; the in-process guard is cleared so
+		// B's entry passes it and the durable compare-and-set is what refuses (the second
+		// line). B's facts read returns the SNAPSHOT description — not the marker — while A
+		// is parked in the restore, so B's adoption fails the marker match and would halt
+		// our own proven repo; the CAS refuses the halt on the confirmed mismatch.
 		let releasePost!: () => void;
 		const postParked = new Promise<void>((r) => {
 			releasePost = r;
@@ -1519,45 +1456,81 @@ describe("repo_create (proven create)", () => {
 		const restoreParked = new Promise<void>((r) => {
 			releaseRestore = r;
 		});
-		let identityCalls = 0;
-		(h.github.identity as ReturnType<typeof vi.fn>).mockImplementation(async () => {
-			identityCalls++;
-			if (identityCalls === 2) await bParked;
-			return identityCalls === 1 ? undefined : { id: 42, fullName: "example-org/repo" };
-		});
+		let factsCalls = 0;
 		(h.github.repoCreate as ReturnType<typeof vi.fn>).mockImplementation(async () => {
 			await postParked;
 			return { id: 42, fullName: "example-org/repo" };
 		});
+		let identityCalls = 0;
+		(h.github.identity as ReturnType<typeof vi.fn>).mockImplementation(async () => {
+			identityCalls++;
+			if (identityCalls === 2) await bParked; // B parks at its identity read
+			return identityCalls === 1 ? undefined : { id: 42, fullName: "example-org/repo" };
+		});
 		(h.github.setRepoMeta as ReturnType<typeof vi.fn>).mockImplementation(async () => {
 			await restoreParked; // A parks at the description restore
 		});
-		markerFacts(h); // A's proof read sees the marker the create carried
+		(h.github.setActionsPermissions as ReturnType<typeof vi.fn>).mockResolvedValue(undefined);
+		// The facts reads differ per call: A's proof read sees the marker the create
+		// carried; B's adoption read sees the SNAPSHOT description — not the marker.
+		(h.github.repoFacts as ReturnType<typeof vi.fn>).mockImplementation(async () => {
+			const nonce = h.readState().scrubs!["scrub-1"]!.chains[0]!.create.attempts!.at(-1)!.nonce;
+			return factsCalls++ === 0
+				? {
+						id: 42,
+						fullName: "example-org/repo",
+						private: true,
+						createdAt: iso(T0),
+						description: `repo-scrub create example-org/repo ${nonce}`
+					}
+				: { id: 42, fullName: "example-org/repo", private: true, createdAt: iso(T0), description: "the snapshot's original description" };
+		});
 		(h.github.allIssues as ReturnType<typeof vi.fn>).mockResolvedValue({ count: 0, lowest: undefined });
 		(h.github.pullCount as ReturnType<typeof vi.fn>).mockResolvedValue(0);
 		const pa = h.call(actionArgs({ action: "repo_create" }));
-		const pb = h.call(actionArgs({ action: "repo_create" }));
-		releasePost(); // A: the proof, the quieting, the restore parks
+		await vi.waitFor(() => expect(h.readState().scrubs!["scrub-1"]!.chains[0]!.create.attempts).toHaveLength(1));
+		// The in-process guard is cleared before B's entry so the durable compare-and-set
+		// is what refuses (the second line under test).
+		(h.service as unknown as { createInFlight: Set<string> }).createInFlight.clear();
+		const pb = h.call(actionArgs({ action: "repo_create" })); // B parks at its identity read
+		releasePost(); // A: the proof, stage one, the quieting, the restore parks
 		await vi.waitFor(() => expect(h.github.setRepoMeta).toHaveBeenCalledTimes(1));
-		releaseRestore(); // the restore PATCH lands; A reaches created
-		await expect(pa).resolves.toBeTruthy(); // A is fully done before B is released
-		await vi.waitFor(() => expect(h.readState().scrubs!["scrub-1"]!.chains[0]!.phase).toBe("created"));
-		releaseB(); // B: the facts read sees the restored description — the halt is refused
-		await expect(pb).rejects.toThrow(/a concurrent repo_create is in flight; nothing was halted/);
+		releaseB(); // B: the adoption, the failed marker match, the halt — refused by the CAS
+		await expect(pb).rejects.toThrow(
+			/the chain moved on while this call ran \(the chain is deleted, its proven stamp or attempt count changed\) — a concurrent repo_create is in flight; nothing was halted\. If a repo now exists at the name, a retry adopts it/
+		);
 		const chain = h.readState().scrubs!["scrub-1"]!.chains[0]!;
-		expect(chain.halt).toBeNull();
-		expect(chain.phase).toBe("created");
+		expect(chain.halt).toBeNull(); // our own chain was never halted
+		releaseRestore(); // A finishes to created
+		await expect(pa).resolves.toBeTruthy();
+		expect(h.readState().scrubs!["scrub-1"]!.chains[0]!.phase).toBe("created");
 		expect(h.github.setActionsPermissions).toHaveBeenCalledTimes(1);
 		expect(h.github.setRepoFeatures).toHaveBeenCalledTimes(1);
 		expect(h.github.setSecurityUpdates).toHaveBeenCalledTimes(1);
 		expect(h.github.setVulnerabilityAlerts).toHaveBeenCalledTimes(1);
 	});
 
-	it("a plain double-submit loses cleanly while the winner is mid-quieting (round-7 H1)", async () => {
-		const h = harness(scrubFixture([deletedChain()]));
-		// B's POST 422s (the name was taken by A, which is still mid-quieting); B's
-		// adoption then reads A's repo at the name. The compare-and-set refuses B's halt —
-		// the loser just gets its refusal, and the winner's record is untouched.
+	it("a plain double-submit: the 422 loser is refused, the winner proves with its own nonce (round-8 M2/M3)", async () => {
+		const h = harness(
+			scrubFixture([
+				deletedChain({
+					sessions: [
+						{
+							openedAt: iso(T0),
+							expiresAt: iso(T0 + 600_000),
+							declared: { ...walkBudgets, create: 4 },
+							remaining: { ...walkBudgets, create: 4 },
+							globalShare: 500
+						}
+					]
+				})
+			])
+		);
+		// Both calls see the name free; A's POST wins, B's gets the 422. B's post-422
+		// identity read finds A's repo; its adoption's marker match fails (its stale
+		// pre-read predates its own attempt) and the count compare refuses the halt.
+		// A's stage one uses the nonce form: its own POST carried its own marker, so the
+		// attempt count that moved underneath it (B's attempt) must not refuse it.
 		let releasePost!: () => void;
 		const postParked = new Promise<void>((r) => {
 			releasePost = r;
@@ -1579,32 +1552,53 @@ describe("repo_create (proven create)", () => {
 		let identityCalls = 0;
 		(h.github.identity as ReturnType<typeof vi.fn>).mockImplementation(async () => {
 			identityCalls++;
-			if (identityCalls === 2) await bParked; // B parks at the identity read after its 422
-			return identityCalls === 1 ? undefined : { id: 42, fullName: "example-org/repo" }; // A: the name is free; B: A's repo is there
+			if (identityCalls === 3) await bParked; // B parks at its post-422 identity read
+			return identityCalls === 3 ? { id: 42, fullName: "example-org/repo" } : undefined; // A and B's first reads: the name is free
 		});
 		(h.github.setActionsPermissions as ReturnType<typeof vi.fn>).mockImplementation(async () => {
-			await quietParked;
+			await quietParked; // A parks inside the quieting
 		});
-		markerFacts(h); // A's proof read sees the marker the create carried
+		// The facts reads differ per call: A's proof read sees A's OWN marker (the first
+		// attempt — B's attempt must not blind it); B's adoption read sees the LAST
+		// attempt's marker (B's own — which B's stale pre-read does not carry).
+		let factsCalls = 0;
+		(h.github.repoFacts as ReturnType<typeof vi.fn>).mockImplementation(async () => {
+			const attempts = h.readState().scrubs!["scrub-1"]!.chains[0]!.create.attempts!;
+			const nonce = factsCalls++ === 0 ? attempts[0]!.nonce : attempts.at(-1)!.nonce;
+			return {
+				id: 42,
+				fullName: "example-org/repo",
+				private: true,
+				createdAt: iso(T0),
+				description: `repo-scrub create example-org/repo ${nonce}`
+			};
+		});
 		(h.github.allIssues as ReturnType<typeof vi.fn>).mockResolvedValue({ count: 0, lowest: undefined });
 		(h.github.pullCount as ReturnType<typeof vi.fn>).mockResolvedValue(0);
 		const pa = h.call(actionArgs({ action: "repo_create" }));
+		await vi.waitFor(() => expect(h.readState().scrubs!["scrub-1"]!.chains[0]!.create.attempts).toHaveLength(1)); // A's attempt recorded
+		// The in-process guard is cleared before B's entry so the durable compare-and-set
+		// is what refuses the loser (the second line under test).
+		(h.service as unknown as { createInFlight: Set<string> }).createInFlight.clear();
 		const pb = h.call(actionArgs({ action: "repo_create" }));
-		releasePost(); // A: the proof, stage one, the quieting parks
+		await vi.waitFor(() => expect(h.readState().scrubs!["scrub-1"]!.chains[0]!.create.attempts).toHaveLength(2)); // both attempts recorded
+		releasePost(); // A: the proof, stage one, the quieting parks; B: the 422, the adoption, the halt — refused
 		await vi.waitFor(() => expect(h.github.setActionsPermissions).toHaveBeenCalledTimes(1));
-		releaseB(); // B: the adoption — its stale pre-read cannot match the store
-		await expect(pb).rejects.toThrow(/a concurrent repo_create is in flight/);
-		const chain = h.readState().scrubs!["scrub-1"]!.chains[0]!;
-		expect(chain.halt).toBeNull();
-		releaseQuiet();
+		releaseB();
+		await expect(pb).rejects.toThrow(
+			/the chain moved on while this call ran \(the chain is deleted, its proven stamp or attempt count changed\) — a concurrent repo_create is in flight; nothing was halted\. If a repo now exists at the name, a retry adopts it/
+		);
+		releaseQuiet(); // A finishes to created
 		await expect(pa).resolves.toBeTruthy();
-		expect(h.readState().scrubs!["scrub-1"]!.chains[0]!.phase).toBe("created");
+		expect(h.github.repoCreate).toHaveBeenCalledTimes(2); // both POSTs fired
+		const chain = h.readState().scrubs!["scrub-1"]!.chains[0]!;
+		expect(chain.phase).toBe("created");
+		expect(chain.halt).toBeNull();
 		expect(h.github.setActionsPermissions).toHaveBeenCalledTimes(1);
 		expect(h.github.setRepoFeatures).toHaveBeenCalledTimes(1);
 		expect(h.github.setSecurityUpdates).toHaveBeenCalledTimes(1);
 		expect(h.github.setVulnerabilityAlerts).toHaveBeenCalledTimes(1);
 	});
-
 	it("the quieting halt's resume refuses a different id at the name (round-5 M1)", async () => {
 		const h = harness(
 			scrubFixture([
@@ -2709,20 +2703,47 @@ describe("session_close", () => {
 		await expect(h.call(actionArgs({ action: "session_close" }))).rejects.toThrow(/no live session in any of your chains/);
 	});
 
-	it("two concurrent closes serialize: the second's pre-read lands after the first's stamp (round-7 L1)", async () => {
+	it("a close whose session another close stamped mid-call refuses in the mutex (round-8 M4)", async () => {
+		// The store's FIFO lets other calls' sections queue between a close's pre-read and
+		// its in-mutex section: hold the mutex, start two closes, queue eight no-op
+		// sections (other callers' pruneRetention sweeps), release. The first close's
+		// section lands AFTER the second close's pre-read, so the second close's in-mutex
+		// section is what finds the session stamped — the pre-mutex live check passes.
 		const h = harness();
-		// The close's pre-read and its section are one synchronous stretch — there is no
-		// upstream read between them to park in (unlike repo_create's identity read), so a
-		// concurrent writer's section can never interleave: the store's FIFO runs the
-		// first call's whole flow before the second call's pre-read. The second close
-		// therefore refuses on the PRE-mutex live check — the correct outcome — and the
-		// in-mutex guard behind it stays defensive (a concurrent close or continuation
-		// can never replace the session between the two reads). Assert the reachable
-		// contract: one stamp, one `closed`, one refusal.
+		// The holder: the delete consume's §5 identity read parks INSIDE its section while
+		// the mutex is held.
+		(h.github.allIssues as ReturnType<typeof vi.fn>).mockResolvedValue({ count: 0, lowest: undefined });
+		const state0 = h.readState();
+		const chain0 = state0.scrubs!["scrub-1"]!.chains[0]!;
+		chain0.phase = "moved-out";
+		chain0.movedOut = { "node-1": { originalNumber: 1, resolution: "in-holding", createdAt: iso(T0) } };
+		h.seed(state0);
+		await expect(
+			h.call({ action: "reserve", kind: "delete", owner: "example-org", repo: "repo", session: "sess-1", scrubToken: "tok-1" })
+		).resolves.toBeTruthy();
+		let releaseIdentity!: () => void;
+		const identityParked = new Promise<void>((r) => {
+			releaseIdentity = r;
+		});
+		(h.github.identity as ReturnType<typeof vi.fn>).mockImplementation(async () => {
+			await identityParked; // the consume's §5 read parks INSIDE its section
+			return { id: 11, fullName: "example-org/repo" };
+		});
+		const consume = h.call({
+			action: "repo_delete",
+			reservationId: h.readState().reservation!.id,
+			session: "sess-1",
+			scrubToken: "tok-1",
+			otp: "123456"
+		});
+		await vi.waitFor(() => expect(h.github.identity).toHaveBeenCalledTimes(1)); // the mutex is held
 		const pa = h.call(actionArgs({ action: "session_close" }));
 		const pb = h.call(actionArgs({ action: "session_close" }));
+		for (let i = 0; i < 8; i++) h.call(actionArgs({ action: "session_status" })); // eight no-op sections queued
+		releaseIdentity(); // the consume finishes; the sections and the closes interleave
+		await expect(consume).resolves.toBeTruthy();
 		await expect(pa).resolves.toBeTruthy();
-		await expect(pb).rejects.toThrow(/no live session in any of your chains/);
+		await expect(pb).rejects.toThrow(/the session was already closed or replaced while the close ran — nothing was closed/);
 		const chain = h.readState().scrubs!["scrub-1"]!.chains[0]!;
 		expect(chain.sessions[0]!.closedAt).toEqual(expect.any(String)); // exactly one stamp
 	});

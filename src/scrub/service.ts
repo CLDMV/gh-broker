@@ -3483,6 +3483,14 @@ export class ScrubService implements ScrubVerbs {
 	 * description and homepage come back from the snapshot, then the chain moves to
 	 * `created`. The recovery from either halt is root's `--after-squat` alone.
 	 */
+	/** Round-8 M1: the in-process per-chain create guard. The daemon is the store's only
+	 * writer, so a Set keyed by `scrubId:oldId` is authoritative for this process: a
+	 * second concurrent repo_create on the same chain is refused up front, with nothing
+	 * written, instead of racing the first call through the adoption or the quieting. A
+	 * crash clears the set (the process is gone); the durable compare-and-set stays as
+	 * the second line. */
+	private createInFlight = new Set<string>();
+
 	private async repoCreate(rawArgs: Record<string, unknown>, caller: Caller): Promise<ScrubCallOutcome> {
 		const action = "repo_create";
 		const token = str(rawArgs.scrubToken);
@@ -3495,6 +3503,29 @@ export class ScrubService implements ScrubVerbs {
 			});
 		const scope = this.resolveActionScope(pre.state, caller, action);
 		const context: ScrubAudit = { action, scrubId: scope.scrub.scrubId, chain: scope.chain.oldName, target: scope.chain.oldName };
+		// Round-8 M1: the in-process guard. Entered after the scope resolves (the key needs
+		// the chain), released in `finally` on every path — success, refusal, and throw.
+		const guardKey = `${scope.scrub.scrubId}:${scope.chain.oldId}`;
+		if (this.createInFlight.has(guardKey))
+			throw new ScrubRefusal(
+				`a repo_create is already in flight for ${scope.chain.oldName} in this daemon — its earlier call is still running; retry when it finishes. Nothing was run.`,
+				{ scrub: context }
+			);
+		this.createInFlight.add(guardKey);
+		try {
+			return await this.repoCreateInner(caller, action, tokenHash, scope, context);
+		} finally {
+			this.createInFlight.delete(guardKey);
+		}
+	}
+
+	private async repoCreateInner(
+		caller: Caller,
+		action: string,
+		tokenHash: string,
+		scope: { scrub: ScrubRecord; chain: ChainRecord; session: SessionRecord },
+		context: ScrubAudit
+	): Promise<ScrubCallOutcome> {
 		this.requireToken(scope, tokenHash, context);
 		if (scope.chain.delete.confirmed === null)
 			throw new ScrubRefusal("the delete is not confirmed — repo_create runs once the delete is confirmed", { scrub: context });
@@ -3630,12 +3661,9 @@ export class ScrubService implements ScrubVerbs {
 				context,
 				`the repo at ${scope.chain.oldName} (id ${created.id}) does not carry this attempt's create marker`,
 				"create-unproven",
-				{ confirmed: scope.chain.create.confirmed, attempts: (scope.chain.create.attempts ?? []).length + 1 }
+				{ mode: "nonce", nonce }
 			);
-		return this.provenCreate(scope, caller, action, context, tokenHash, created.id, {
-			confirmed: scope.chain.create.confirmed,
-			attempts: (scope.chain.create.attempts ?? []).length + 1
-		});
+		return this.provenCreate(scope, caller, action, context, tokenHash, created.id, { mode: "nonce", nonce });
 	}
 
 	/**
@@ -3647,6 +3675,19 @@ export class ScrubService implements ScrubVerbs {
 	 * failure there is a retryable refusal (the chain is proven and quieted, not created
 	 * yet). Stage four moves the chain to `created`.
 	 */
+	/** Round-8 M2: what the stage-one compare-and-set expects. `pre` — the call's pre-read
+	 * proven stamp and attempt count (the 422 and adoption sites, where the call has no
+	 * proof of its own attempt); `nonce` — the call's own attempt's nonce (the
+	 * definite-create sites, where A's POST returned the id carrying A's marker, so the
+	 * count may have moved underneath it). */
+	private casExpectation(pre: { confirmed: string | null; attempts: number }): {
+		mode: "pre";
+		confirmed: string | null;
+		attempts: number;
+	} {
+		return { mode: "pre", confirmed: pre.confirmed, attempts: pre.attempts };
+	}
+
 	private async provenCreate(
 		scope: { scrub: ScrubRecord; chain: ChainRecord; session: SessionRecord },
 		caller: Caller,
@@ -3654,7 +3695,7 @@ export class ScrubService implements ScrubVerbs {
 		context: ScrubAudit,
 		tokenHash: string,
 		newId: number,
-		pre: { confirmed: string | null; attempts: number },
+		cas: { mode: "pre"; confirmed: string | null; attempts: number } | { mode: "nonce"; nonce: string },
 		adopted = false
 	): Promise<ScrubCallOutcome> {
 		const chain = scope.chain;
@@ -3666,7 +3707,14 @@ export class ScrubService implements ScrubVerbs {
 			// The pre-read's proven stamp and attempt count must still be the store's, or a
 			// concurrent repo_create moved the chain between this call's pre-mutex read and
 			// this section — re-proving it would reset a concurrent call's record.
-			this.requireCreateSection(scope2, sectionContextOf(context, scope2), pre, "stage one");
+			if (cas.mode === "nonce") this.requireCreateAttempt(scope2, sectionContextOf(context, scope2), cas.nonce, "stage one");
+			else
+				this.requireCreateSection(
+					scope2,
+					sectionContextOf(context, scope2),
+					{ confirmed: cas.confirmed, attempts: cas.attempts },
+					"stage one"
+				);
 			confirmed = iso(this.now());
 			this.writeChain(state, scope2.scrub.scrubId, {
 				...scope2.chain,
@@ -3719,7 +3767,7 @@ export class ScrubService implements ScrubVerbs {
 				context,
 				`the repo at ${chain.oldName} (id ${newId}) is created and proven, but its quieting failed (${errMessage(err)})`,
 				"create-quieting",
-				{ confirmed: scope.chain.create.confirmed, attempts: (scope.chain.create.attempts ?? []).length },
+				cas, // the call's own expectation, in either form (round-8 X12: nothing dead)
 				{ confirmed, newId }
 			);
 		}
@@ -3781,10 +3829,31 @@ export class ScrubService implements ScrubVerbs {
 			scope2.chain.create.confirmed !== pre.confirmed ||
 			(scope2.chain.create.attempts ?? []).length !== pre.attempts;
 		if (moved)
+			// Round-8 L-c: if a repo now exists at the name, the caller's retry adopts it.
 			throw new ScrubRefusal(
 				stage === "halt"
-					? `the chain moved on while this call ran (the chain is ${scope2.chain.phase}, its proven stamp or attempt count changed) — a concurrent repo_create is in flight; nothing was halted`
-					: `the chain moved on while this call ran (the chain is ${scope2.chain.phase}, its proven stamp or attempt count changed) — a concurrent repo_create is in flight; nothing was written by this call's ${stage}`
+					? `the chain moved on while this call ran (the chain is ${scope2.chain.phase}, its proven stamp or attempt count changed) — a concurrent repo_create is in flight; nothing was halted. If a repo now exists at the name, a retry adopts it`
+					: `the chain moved on while this call ran (the chain is ${scope2.chain.phase}, its proven stamp or attempt count changed) — a concurrent repo_create is in flight; nothing was written by this call's ${stage}. If a repo now exists at the name, a retry adopts it`,
+				{ scrub: context }
+			);
+	}
+
+	/** Round-8 M2: the fresh-create sites' compare-and-set — A's own POST returned the id
+	 * carrying A's OWN marker, so the attempt count is allowed to have moved (a concurrent
+	 * 422 loser recorded its attempt after A's pre-read): require only the deleted phase,
+	 * no confirmed stamp, and A's nonce present. The count compare stays for the 422 and
+	 * adoption sites, where the call has no such proof. */
+	private requireCreateAttempt(scope2: { chain: ChainRecord }, context: ScrubAudit, nonce: string, stage: string): void {
+		const moved =
+			scope2.chain.phase !== "deleted" ||
+			scope2.chain.create.confirmed !== null ||
+			!(scope2.chain.create.attempts ?? []).some((a) => a.nonce === nonce);
+		if (moved)
+			throw new ScrubRefusal(
+				stage === "halt"
+					? `the chain moved on while this call ran (the chain is ${scope2.chain.phase}, its proven stamp changed or this call's attempt is gone) — a concurrent repo_create is in flight; nothing was halted. If a repo now exists at the name, a retry adopts it`
+					: `the chain moved on while this call ran (the chain is ${scope2.chain.phase}, its proven stamp changed or this call's attempt is gone) — a concurrent repo_create is in flight; nothing was written by this call's ${stage}. If a repo now exists at the name, a retry adopts it`,
+				{ scrub: context }
 			);
 	}
 
@@ -3799,13 +3868,20 @@ export class ScrubService implements ScrubVerbs {
 		stamp: { confirmed: string; newId: number },
 		stage: string
 	): void {
+		// Round-8 M1 (the parent's amendment): a halt written while this call was parked in
+		// the quieting means the chain must NOT reach `created` on this call's write — the
+		// halt is the store's truth until root's resume clears it.
 		const moved =
-			scope2.chain.phase !== "deleted" || scope2.chain.create.confirmed !== stamp.confirmed || scope2.chain.newId !== stamp.newId;
+			scope2.chain.phase !== "deleted" ||
+			scope2.chain.halt !== null ||
+			scope2.chain.create.confirmed !== stamp.confirmed ||
+			scope2.chain.newId !== stamp.newId;
 		if (moved)
 			throw new ScrubRefusal(
 				stage === "halt"
-					? `the chain moved on while this call ran (the chain is ${scope2.chain.phase}, its proven stamp changed) — a concurrent repo_create is in flight; nothing was halted`
-					: `this call's create did not finish: the chain's proven stamp changed while the restore ran — retry repo_create`
+					? `the chain moved on while this call ran (the chain is ${scope2.chain.phase}, its proven stamp changed or a halt was written) — a concurrent repo_create is in flight; nothing was halted`
+					: `this call's create did not finish: the chain's proven stamp changed or a halt was written while the restore ran (the chain may already be created by a concurrent call, or halted) — retry repo_create, which adopts what is there`,
+				{ scrub: context }
 			);
 	}
 
@@ -3818,7 +3894,7 @@ export class ScrubService implements ScrubVerbs {
 		context: ScrubAudit,
 		why: string,
 		label: "create-squatted" | "create-unproven" | "create-quieting",
-		pre: { confirmed: string | null; attempts: number },
+		pre: { mode: "pre"; confirmed: string | null; attempts: number } | { mode: "nonce"; nonce: string },
 		stamp?: { confirmed: string; newId: number }
 	): Promise<ScrubRefusal> {
 		await this.store.run(() => {
@@ -3830,6 +3906,7 @@ export class ScrubService implements ScrubVerbs {
 			// or unproven halt compares the pre-read's proven stamp and attempt count; a
 			// quieting halt compares the stamp THIS call's stage one wrote.
 			if (stamp) this.requireCreateSettled(scope2, sectionContextOf(context, scope2), stamp, "halt");
+			else if (pre.mode === "nonce") this.requireCreateAttempt(scope2, sectionContextOf(context, scope2), pre.nonce, "halt");
 			else this.requireCreateSection(scope2, sectionContextOf(context, scope2), pre, "halt");
 			this.writeChain(state, scope2.scrub.scrubId, {
 				...scope2.chain,
@@ -3882,7 +3959,7 @@ export class ScrubService implements ScrubVerbs {
 				context,
 				`the repo at ${chain.oldName} (id ${identity.id}) cannot be adopted: ${why}`,
 				haltLabel,
-				pre
+				{ mode: "pre", confirmed: pre.confirmed, attempts: pre.attempts }
 			);
 		if (chain.newId !== null && chain.create.confirmed !== null && identity.id === chain.newId) {
 			// Already proven (the proven record landed, the created one did not): the repo
@@ -3910,7 +3987,7 @@ export class ScrubService implements ScrubVerbs {
 				(err) => `the repo's PR count could not be read (${err})`
 			);
 			if (pulls > 0) throw await halt(`it has ${pulls} PR(s) already`);
-			return this.provenCreate(scope, caller, action, context, tokenHash, identity.id, pre, true);
+			return this.provenCreate(scope, caller, action, context, tokenHash, identity.id, this.casExpectation(pre), true);
 		}
 		if (identity.id === chain.oldId) throw await halt("it is the chain's old repo, which the delete confirmed gone");
 		if (chain.newId !== null && identity.id !== chain.newId)
@@ -3973,7 +4050,7 @@ export class ScrubService implements ScrubVerbs {
 		// The adoption charges no create op for the POST (the uncertain attempt that
 		// produced this repo already spent it); the description restore inside
 		// provenCreate spends the budget's second op (round-4 L3).
-		return this.provenCreate(scope, caller, action, context, tokenHash, identity.id, pre, true);
+		return this.provenCreate(scope, caller, action, context, tokenHash, identity.id, this.casExpectation(pre), true);
 	}
 
 	/**
