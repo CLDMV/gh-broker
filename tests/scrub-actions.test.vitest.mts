@@ -1441,6 +1441,7 @@ describe("repo_create (proven create)", () => {
 	it("a quieting or description failure after the POST is never refunded — the retry adopts the proven repo and re-runs both", async () => {
 		const h = harness(scrubFixture([deletedChain()]));
 		(h.github.identity as ReturnType<typeof vi.fn>).mockResolvedValue(undefined); // the name is free
+		markerFacts(h); // the proof read sees the marker the create just carried
 		(h.github.quietRepo as ReturnType<typeof vi.fn>).mockRejectedValueOnce(Object.assign(new Error("boom"), { status: 502 }));
 		await expect(h.call(actionArgs({ action: "repo_create" }))).rejects.toThrow(
 			/created and proven, but its quieting or description restore failed/
