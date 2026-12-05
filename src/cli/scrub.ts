@@ -69,9 +69,18 @@ async function resume(rest: string[], config: ConfigLayer, d: ScrubDeps): Promis
 			throw new Error(`the halt at ${chainName} is not a squatter halt (${halt.kind}); --accept-shift is the recovery`);
 		// PC (design #291 §4c): the recovery checks the name is actually free — a human
 		// deleted the repo at the name. While it still resolves there is nothing to resume
-		// past, and the next attempt would halt again.
+		// past, and the next attempt would halt again. A create-quieting halt is the
+		// exception (round-4 H-B ruling): the repo at the name IS the broker's own proven
+		// repo (the quieting failed, nothing else ran) — the resume clears the halt and
+		// the next repo_create adopts it and re-runs the quieting idempotently.
+		const quieting = halt.reason.includes("(create-quieting)");
 		const still = await d.identity(chain.oldName);
-		if (still) throw new Error(`the repo at ${chain.oldName} (id ${still.id}) is still there — delete it first, then resume --after-squat`);
+		if (quieting && !still)
+			throw new Error(
+				`the proven repo at ${chain.oldName} is gone — the quieting halt's recovery no longer applies; retire the chain and scrub again`
+			);
+		if (!quieting && still)
+			throw new Error(`the repo at ${chain.oldName} (id ${still.id}) is still there — delete it first, then resume --after-squat`);
 		updated = { ...chain, halt: null };
 	} else {
 		if (halt.kind === "squat")
