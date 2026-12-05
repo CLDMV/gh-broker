@@ -37,6 +37,7 @@ import { ScrubStore } from "./store.ts";
 import { scrubStatePath } from "./paths.ts";
 import type { ScrubGithub } from "./github.ts";
 import { scrubLimits } from "./reservations.ts";
+import { errMessage } from "./narrow.ts";
 
 /**
  * The id seam (design #291 §7): a full name ("owner/repo") to its numeric repo id, or
@@ -133,7 +134,7 @@ export function createScrub(
 	try {
 		store = new ScrubStore(scrubStatePath(config), Date.now, config.scrub.cooldownSeconds ?? SCRUB_DEFAULTS.cooldownSeconds);
 	} catch (err) {
-		const problem = `its state folder could not be created (${(err as Error).message})`;
+		const problem = `its state folder could not be created (${errMessage(err)})`;
 		return { service: undefined, problem: () => problem, listingProblem: () => problem, settleIds: async () => {} };
 	}
 	let repoIds: ScrubRepoIds | undefined;
