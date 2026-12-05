@@ -3630,7 +3630,6 @@ export class ScrubService implements ScrubVerbs {
 				context,
 				`the repo at ${scope.chain.oldName} (id ${created.id}) does not carry this attempt's create marker`,
 				"create-unproven",
-				undefined,
 				{ confirmed: scope.chain.create.confirmed, attempts: (scope.chain.create.attempts ?? []).length + 1 }
 			);
 		return this.provenCreate(scope, caller, action, context, tokenHash, created.id, {
@@ -3720,6 +3719,7 @@ export class ScrubService implements ScrubVerbs {
 				context,
 				`the repo at ${chain.oldName} (id ${newId}) is created and proven, but its quieting failed (${errMessage(err)})`,
 				"create-quieting",
+				{ confirmed: scope.chain.create.confirmed, attempts: (scope.chain.create.attempts ?? []).length },
 				{ confirmed, newId }
 			);
 		}
@@ -3818,8 +3818,8 @@ export class ScrubService implements ScrubVerbs {
 		context: ScrubAudit,
 		why: string,
 		label: "create-squatted" | "create-unproven" | "create-quieting",
-		stamp?: { confirmed: string; newId: number },
-		pre?: { confirmed: string | null; attempts: number }
+		pre: { confirmed: string | null; attempts: number },
+		stamp?: { confirmed: string; newId: number }
 	): Promise<ScrubRefusal> {
 		await this.store.run(() => {
 			const state = this.mustRead();
@@ -3830,7 +3830,7 @@ export class ScrubService implements ScrubVerbs {
 			// or unproven halt compares the pre-read's proven stamp and attempt count; a
 			// quieting halt compares the stamp THIS call's stage one wrote.
 			if (stamp) this.requireCreateSettled(scope2, sectionContextOf(context, scope2), stamp, "halt");
-			else this.requireCreateSection(scope2, sectionContextOf(context, scope2), pre!, "halt");
+			else this.requireCreateSection(scope2, sectionContextOf(context, scope2), pre, "halt");
 			this.writeChain(state, scope2.scrub.scrubId, {
 				...scope2.chain,
 				halt: { at: iso(this.now()), reason: `${why} (${label})`, kind: "squat", label }
@@ -3882,7 +3882,6 @@ export class ScrubService implements ScrubVerbs {
 				context,
 				`the repo at ${chain.oldName} (id ${identity.id}) cannot be adopted: ${why}`,
 				haltLabel,
-				undefined,
 				pre
 			);
 		if (chain.newId !== null && chain.create.confirmed !== null && identity.id === chain.newId) {
