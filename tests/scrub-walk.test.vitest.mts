@@ -400,7 +400,7 @@ describe("issue_rebuild", () => {
 			nodeId: "new-adopted",
 			id: 902,
 			number: 1,
-			body: `the body\n\n<!-- repo-scrub rebuild example-org/repo 1 nonce-1 -->`,
+			body: `the body\n\n<!-- repo-scrub rebuild example-org/repo 1 ${markerAuth("rebuild", "example-org/repo", 1)} -->`,
 			createdAt: iso(T0 + 60_000)
 		});
 		const out = (await h.call(actionArgs({ action: "issue_rebuild", original_number: 1, title: "t", body: "b" }))) as { adopted: boolean };
