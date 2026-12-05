@@ -804,6 +804,13 @@ describe("root waive updates the holding marker on the walked→restored transit
 				{ item: "docs", status: 403 }
 			]
 		};
+		// The restore applied what did not fail (features' flags and the default branch):
+		// the completeness rule counts every snapshot kind's items, so a chain whose only
+		// failures are the two labels is complete once root waives both.
+		chain.restoreKinds = {
+			features: ["has_issues", "has_wiki", "has_projects", "has_discussions"],
+			default_branch: ["main"]
+		};
 		return state;
 	};
 
