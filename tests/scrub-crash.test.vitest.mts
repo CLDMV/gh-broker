@@ -451,6 +451,78 @@ describe("the crash test (design #291 §9)", () => {
 		}
 	});
 
+	it(
+		"a second crash during the retry: two attempts recorded, the next continuation adopts to completion (round-4 M-F)",
+		{ timeout: 120_000 },
+		async () => {
+			// Both create crash points armed: the first repo_create dies BEFORE its POST (the
+			// attempt is recorded), the retry's POST lands and dies BEFORE the proven record —
+			// the third run adopts the real create and finishes.
+			const c = await startCase({ GH_BROKER_SCRUB_CRASH_AT: "create-attempted,create-confirmed" });
+			try {
+				await driveToDeleted(c);
+				const deleted = await deleteRepo({ fake: c.fake, daemon: c.daemon!, client: c.client!, scrubSeed: SCRUB_SEED });
+				expect(deleted.ok, `the delete refused: ${deleted.ok ? "" : deleted.error}`).toBe(true);
+				// The first attempt: crashes at create-attempted (the record is on disk, the POST
+				// has not run).
+				void c.client!.call("scrub", { action: "repo_create", scrubToken: SCRUB_TOKEN });
+				await waitFor((dir) => (chainOf(dir).chain.create as Record<string, unknown>).attempted !== null, c.dir);
+				await c.daemon!.kill();
+				await c.client!.close();
+				const repoCreateCallsBefore = c.fake.requests.filter((r) => r.startsWith("POST /orgs/")).length;
+				expect(repoCreateCallsBefore).toBe(0); // no POST ever fired
+				const daemon2 = spawnDaemon({ dir: c.dir, env: daemonEnv(c.dir), fakeApi: c.fake.url.api });
+				try {
+					await awaitSockets(daemon2);
+					const client2 = new SocketClient();
+					await client2.connect(daemon2.sockets.repo);
+					// The retry: a continuation buys the create budget back, the POST runs, and the
+					// second crash point (create-confirmed) hangs before the proven record.
+					const continued = await continueSession({ fake: c.fake, daemon: daemon2, client: client2, scrubSeed: SCRUB_SEED }, { create: 2 });
+					expect(continued.ok, `the continuation refused: ${continued.ok ? "" : continued.error}`).toBe(true);
+					void client2.call("scrub", { action: "repo_create", scrubToken: SCRUB_TOKEN });
+					await waitFor(() => c.fake.getRepo(REPO) !== undefined, c.dir);
+					await waitFor((dir) => {
+						const { chain } = chainOf(dir);
+						const attempts = (chain.create as { attempts?: unknown[] }).attempts ?? [];
+						return attempts.length === 2; // the first attempt and the retry's own
+					}, c.dir);
+					await daemon2.kill(); // SIGKILL: the repo exists, the proven record has not run
+					await client2.close();
+					expect(c.fake.requests.filter((r) => r.startsWith("POST /orgs/")).length).toBe(1); // exactly one POST
+					const daemon3 = spawnDaemon({ dir: c.dir, env: daemonEnv(c.dir), fakeApi: c.fake.url.api });
+					try {
+						await awaitSockets(daemon3);
+						const client3 = new SocketClient();
+						await client3.connect(daemon3.sockets.repo);
+						// The next continuation: repo_create adopts the real create (the marker
+						// matches the retry's attempt) and finishes the quieting and the restore.
+						const continued2 = await continueSession(
+							{ fake: c.fake, daemon: daemon3, client: client3, scrubSeed: SCRUB_SEED },
+							{ create: 2 }
+						);
+						expect(continued2.ok, `the second continuation refused: ${continued2.ok ? "" : continued2.error}`).toBe(true);
+						const created = await call(client3, "repo_create", { scrubToken: SCRUB_TOKEN });
+						expect(created.ok, `repo_create refused: ${created.ok ? "" : created.error}`).toBe(true);
+						const { chain } = chainOf(c.dir);
+						expect(chain.phase).toBe("created");
+						expect((chain.create as { attempts?: unknown[] }).attempts).toHaveLength(2);
+						// The budgets: the retry's session spent one op on its POST and one on the
+						// adopted create's description restore — both of its two.
+						expect((chain.sessions.at(-1) as { remaining: Record<string, number> }).remaining.create).toBe(0);
+						await client3.close();
+					} finally {
+						await daemon3.kill();
+					}
+				} finally {
+					await daemon2.kill();
+				}
+			} finally {
+				await stopCase(c);
+			}
+		}
+	);
+
 	it("between create confirmed's call and its record: the retry ADOPTS the recreated repo", { timeout: 120_000 }, async () => {
 		const c = await startCase({ GH_BROKER_SCRUB_CRASH_AT: "create-confirmed" });
 		try {
@@ -539,10 +611,7 @@ describe("the crash test (design #291 §9)", () => {
 		}
 	});
 
-	// The pacer now counts every real upstream write on its own (the create POST, the
-	// quieting and the description restore each take a slot), which adds real seconds to
-	// this already-slowest crash flow: the timeout grows with it.
-	it("between a number-consuming call and its record: the rebuild's record adopts on the retry", { timeout: 180_000 }, async () => {
+	it("between a number-consuming call and its record: the rebuild's record adopts on the retry", { timeout: 120_000 }, async () => {
 		const c = await startCase({ GH_BROKER_SCRUB_CRASH_AT: "number-consumed" });
 		try {
 			await driveToDeleted(c);
@@ -691,6 +760,37 @@ describe("the test hooks are gated (round-2 item 6)", () => {
 		} finally {
 			if (previous === undefined) delete process.env.GH_BROKER_SCRUB_CRASH_AT;
 			else process.env.GH_BROKER_SCRUB_CRASH_AT = previous;
+		}
+	});
+
+	it("the wiring is driven: no test mode means no hooks, whatever the environment carries (round-4 L5)", { timeout: 60_000 }, async () => {
+		// A daemon with the test mode OFF and every hook variable set: the crash point is a
+		// dead letter, the group-file override is ignored (the agent sockets come up), and
+		// the scrub octokit keeps api.github.com — the fake never sees the id resolution.
+		// The id resolution therefore fails against the REAL GitHub with the harness's fake
+		// credential (an unauthenticated 401) — that is the observable the drive asserts.
+		const c = await startCase({
+			GH_BROKER_SCRUB_TEST_HOOKS: "",
+			GH_BROKER_SCRUB_CRASH_AT: "session",
+			GH_BROKER_GROUP_FILE: "/nonexistent/group"
+		});
+		try {
+			// The group file was ignored: the agent sockets exist.
+			expect(c.daemon).toBeDefined();
+			// The id resolution never hit the fake: no scrub-repo read in its request log.
+			const scrubReads = c.fake.requests.filter((r) => r.startsWith("GET /repos/example-org/example"));
+			expect(scrubReads).toEqual([]);
+			// The scrub integration is unavailable with the REAL GitHub's failure, and the
+			// crash point never fired (the daemon is alive: the pending call answered).
+			const pending = await call(c.client!, "pending", {});
+			expect(pending.ok).toBe(false);
+			expect(pending.error).toMatch(/could not be resolved|credential/);
+			expect(pending.error).not.toMatch(/127\.0\.0\.1/);
+			// The daemon is still alive (a crash point would have hung it into the kill).
+			const again = await call(c.client!, "pending", {});
+			expect(again.ok).toBe(false);
+		} finally {
+			await stopCase(c);
 		}
 	});
 

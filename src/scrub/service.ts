@@ -6762,14 +6762,34 @@ export function mergeMarkerContent(existing: HoldingMarker, next: HoldingMarker)
 	// repo name (a second cycle), and keying by name let the old chain's terminal phase
 	// bleed into the new chain's entry. A marker written before the id existed is matched
 	// by name only when that name is unique among the chains being written.
+	//
+	// The ambiguity guards (round-4 R2): an id can be SHARED by two live chains (the
+	// retire-then-continue case — the retired chain is pre-delete, the lock stays held,
+	// the next cycle appends a chain with the same old id and name). Where the id or the
+	// legacy name is ambiguous on either side, the merge takes NO phase from the marker:
+	// the fresh store state is authoritative and a terminal phase must never bleed into
+	// a live chain's entry.
 	const keyOf = (id: number | undefined, repo: string): string => (id !== undefined ? `#${id}` : repo.toLowerCase());
 	const theirs = new Map((existing.chains ?? []).map((c) => [keyOf(c.id, c.repo), c]));
 	const legacyByName = new Map((existing.chains ?? []).filter((c) => c.id === undefined).map((c) => [c.repo.toLowerCase(), c] as const));
 	const nameCounts = new Map<string, number>();
 	for (const c of next.chains ?? []) nameCounts.set(c.repo.toLowerCase(), (nameCounts.get(c.repo.toLowerCase()) ?? 0) + 1);
+	const nextIdCounts = new Map<number | undefined, number>();
+	for (const c of next.chains ?? []) if (c.id !== undefined) nextIdCounts.set(c.id, (nextIdCounts.get(c.id) ?? 0) + 1);
+	const existingIdCounts = new Map<number | undefined, number>();
+	for (const c of existing.chains ?? []) if (c.id !== undefined) existingIdCounts.set(c.id, (existingIdCounts.get(c.id) ?? 0) + 1);
+	const legacyNameCounts = new Map<string, number>();
+	for (const c of existing.chains ?? [])
+		if (c.id === undefined) legacyNameCounts.set(c.repo.toLowerCase(), (legacyNameCounts.get(c.repo.toLowerCase()) ?? 0) + 1);
 	const chains = next.chains?.map((c) => {
-		const other =
-			theirs.get(keyOf(c.id, c.repo)) ?? (nameCounts.get(c.repo.toLowerCase()) === 1 ? legacyByName.get(c.repo.toLowerCase()) : undefined);
+		const ambiguous =
+			(c.id !== undefined && ((nextIdCounts.get(c.id) ?? 0) > 1 || (existingIdCounts.get(c.id) ?? 0) > 1)) ||
+			(c.id === undefined && (nextIdCounts.get(undefined) ?? 0) > 1);
+		const name = c.repo.toLowerCase();
+		const other = ambiguous
+			? undefined
+			: (theirs.get(keyOf(c.id, c.repo)) ??
+				(nameCounts.get(name) === 1 && (legacyNameCounts.get(name) ?? 0) === 1 ? legacyByName.get(name) : undefined));
 		if (!other) return c;
 		const mine = PHASE_RANK[c.phase] ?? 0;
 		const otherRank = PHASE_RANK[other.phase] ?? 0;

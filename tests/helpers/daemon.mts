@@ -96,7 +96,9 @@ export function daemonSetup(dir: string, opts: { fakeApi: string; fakeMcp: strin
 			holdingRepo: "example-org/example-holding",
 			protectedRepos: ["example-org/example-infra", "example-org/example-holding"],
 			pacingSeconds: 1,
-			hourlyWriteCap: 500,
+			// 3600/h: the cap's own interval (1 s) no longer dominates the pacing — the
+			// harness paces at pacingSeconds, not at 3600/500 = 7.2 s per write.
+			hourlyWriteCap: 3600,
 			marginPercent: 1,
 			minSeconds: 60,
 			onboardingAllowanceSeconds: 600,

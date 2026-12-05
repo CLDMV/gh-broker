@@ -1247,8 +1247,16 @@ describe("repo_create (proven create)", () => {
 			h.call({ action: "session_open", reservationId: pendingId, otp: "123456", session: "sess-2", scrubToken: "tok-1" })
 		).rejects.toThrow(/the chain is halted: .*nothing was spent/);
 		expect(h.readState().reservation).toBeNull(); // voided
-		expect(h.gate.authorizeOnce).not.toHaveBeenCalled(); // no code was ever spent
+		expect(h.gate.authorizeOnce).not.toHaveBeenCalled(); // no code was ever spent: both
+		// TOTP counters are unchanged by construction (a second code was never generated).
 		expect(h.readState().scrubs!["scrub-1"]!.chains[0]!.stepsAccepted).toEqual(stepsBefore);
+		// Every chain action is refused while halted — reserve (above), the walk actions,
+		// the create — only the session closes (round-4 M-C).
+		for (const action of ["abort", "settings_snapshot", "issue_transfer_back", "repo_create"] as const) {
+			await expect(h.call(actionArgs({ action, ...(action === "issue_transfer_back" ? { originalNumber: 1 } : {}) }))).rejects.toThrow(
+				/the chain is halted/
+			);
+		}
 		// Past the void's cooldown: a continuation reserve is still refused, naming the halt.
 		h.clock.t += 120_000 + 1;
 		await expect(
@@ -1841,6 +1849,47 @@ describe("mergeMarkerContent (round-3 item 7)", () => {
 			{ repo: "example-org/repo", phase: "finished", id: 11 },
 			{ repo: "example-org/repo", phase: "moved-out", id: 12 }
 		]);
+	});
+
+	it("an id shared by two chains (retire-then-continue) never lets the terminal phase bleed (round-4 R2)", () => {
+		// The retired chain is pre-delete: the lock stays held and the next cycle appends a
+		// chain with the SAME old id and name. The marker's #11 entry carries the retired
+		// chain's terminal aborted phase; the live chain's fresh entry is at a lower phase.
+		const existing: HoldingMarker = {
+			scrubId: "scrub-1",
+			chains: [{ repo: "example-org/repo", phase: "aborted", id: 11 }]
+		};
+		const next: HoldingMarker = {
+			scrubId: "scrub-1",
+			chains: [
+				{ repo: "example-org/repo", phase: "open", id: 11 }, // the live second cycle
+				{ repo: "example-org/repo", phase: "aborted", id: 11 } // the retired first cycle
+			]
+		};
+		// The id is ambiguous on both sides: no phase comes from the marker — the fresh
+		// store state stands for both entries.
+		expect(mergeMarkerContent(existing, next).chains).toEqual([
+			{ repo: "example-org/repo", phase: "open", id: 11 },
+			{ repo: "example-org/repo", phase: "aborted", id: 11 }
+		]);
+	});
+
+	it("duplicate legacy entries with the same name never match by name (round-4 R2)", () => {
+		// A pre-id marker carrying two same-named entries (a pruned chain's terminal phase
+		// beside a live one): the name is ambiguous on the marker side — no fallback match,
+		// the fresh phase stands.
+		const existing: HoldingMarker = {
+			scrubId: "scrub-1",
+			chains: [
+				{ repo: "example-org/repo", phase: "finished" }, // a pruned chain's terminal entry
+				{ repo: "example-org/repo", phase: "moved-out" } // the live chain's own entry
+			]
+		};
+		const next: HoldingMarker = {
+			scrubId: "scrub-1",
+			chains: [{ repo: "example-org/repo", phase: "created", id: 11 }]
+		};
+		expect(mergeMarkerContent(existing, next).chains).toEqual([{ repo: "example-org/repo", phase: "created", id: 11 }]);
 	});
 
 	it("a marker written before the ids existed merges by name when the name is unique", () => {

@@ -572,6 +572,119 @@ describe("the share calculator", () => {
 		expect(globalShare(500, [499], 0)).toBe(1);
 	});
 
+	it("the floor includes the fixed waits and the margin (round-4 L7)", async () => {
+		const h = harness();
+		// The defaults: 2 remaining reservations x (120 cooldown + 900 reservation + 30)
+		// + 1800 onboarding = 3900 fixed waits; the margin-25 budget: 21600/1.25 - 3900 =
+		// 13380; the floor for sum 10: ceil(36000/13380) = 3.
+		const floor = Math.ceil((10 * 3600) / (21600 / 1.25 - 3900));
+		expect(floor).toBe(3);
+		// A live session holding exactly cap - 14 leaves the floor: the reserve fits.
+		(h.github.identity as ReturnType<typeof vi.fn>).mockResolvedValue({ id: 13, fullName: "example-org/repo" });
+		h.seed({
+			...emptyScrubState(T0),
+			scrubs: {
+				other: {
+					scrubId: "other",
+					tokenHash: "h2",
+					holdingLock: null,
+					chains: [
+						chainFixture({
+							oldId: 12,
+							oldName: "example-org/held",
+							sessions: [{ openedAt: iso(T0), expiresAt: iso(T0 + 600_000), declared: {}, remaining: {}, globalShare: 500 - floor }]
+						})
+					]
+				}
+			}
+		});
+		const out = (await h.call(h.reserveArgs({ budgets: { transfersOut: 10 } }), h.caller)) as { detail: Record<string, unknown> };
+		expect(out.detail.globalShare).toBe(floor); // exactly the floor: allowed
+		// One more held op: below the floor, refused.
+		const h2 = harness();
+		(h2.github.identity as ReturnType<typeof vi.fn>).mockResolvedValue({ id: 13, fullName: "example-org/repo" });
+		h2.seed({
+			...emptyScrubState(T0),
+			scrubs: {
+				other: {
+					scrubId: "other",
+					tokenHash: "h2",
+					holdingLock: null,
+					chains: [
+						chainFixture({
+							oldId: 12,
+							oldName: "example-org/held",
+							sessions: [{ openedAt: iso(T0), expiresAt: iso(T0 + 600_000), declared: {}, remaining: {}, globalShare: 500 - floor + 1 }]
+						})
+					]
+				}
+			}
+		});
+		await expect(h2.call(h2.reserveArgs({ budgets: { transfersOut: 10 } }), h2.caller)).rejects.toThrow(
+			/cannot give this session its 3\/h floor/
+		);
+	});
+
+	it("a plan with no writes needs no share, and one that cannot fit names it (round-4 L7)", async () => {
+		// budgets {}: the floor is 0 — any positive leftover works. A holder at 499 leaves 1.
+		const h = harness();
+		(h.github.identity as ReturnType<typeof vi.fn>).mockResolvedValue({ id: 13, fullName: "example-org/repo" });
+		h.seed({
+			...emptyScrubState(T0),
+			scrubs: {
+				other: {
+					scrubId: "other",
+					tokenHash: "h2",
+					holdingLock: null,
+					chains: [
+						chainFixture({
+							oldId: 12,
+							oldName: "example-org/held",
+							sessions: [{ openedAt: iso(T0), expiresAt: iso(T0 + 600_000), declared: {}, remaining: {}, globalShare: 499 }]
+						})
+					]
+				}
+			}
+		});
+		const out = (await h.call(h.reserveArgs({ budgets: {} }), h.caller)) as { detail: Record<string, unknown> };
+		expect(out.detail.globalShare).toBe(1);
+		// The no-fit case: an onboarding allowance so large that no share fits.
+		const h2 = harness();
+		h2.seed({
+			...emptyScrubState(T0),
+			scrubs: {
+				other: {
+					scrubId: "other",
+					tokenHash: "h2",
+					holdingLock: null,
+					chains: [
+						chainFixture({
+							oldId: 12,
+							oldName: "example-org/held",
+							sessions: [{ openedAt: iso(T0), expiresAt: iso(T0 + 600_000), declared: {}, remaining: {}, globalShare: 499 }]
+						})
+					]
+				}
+			}
+		});
+		const service2 = new ScrubService(
+			h2.store,
+			() => ({ holdingId: 2, protectedIds: new Set([1, 2]), scrubLogin: "repo-scrub" }),
+			() => undefined,
+			{
+				gate: h2.gate,
+				github: h2.github,
+				now: () => h2.clock.t,
+				sleep: h2.sleep,
+				limits: { ...scrubLimits(), onboardingAllowanceSeconds: 16000 }
+			}
+		);
+		(h2.github.identity as ReturnType<typeof vi.fn>).mockResolvedValue({ id: 13, fullName: "example-org/repo" });
+		await expect(service2.handle(h2.reserveArgs({ budgets: { transfersOut: 10 } }), h2.caller)).rejects.toThrow(
+			/no share can fit; finish or retire a chain, or have root raise maxSeconds/
+		);
+	});
+
 	it("a chain's own sessions do not count against its continuation (round-2 item 9)", () => {
 		const state: ScrubState = {
 			version: 1,
@@ -738,7 +851,7 @@ describe("reserve", () => {
 				}
 			}
 		});
-		await expect(h.call(h.reserveArgs(), h.caller)).rejects.toThrow(/cannot give this session its 2\/h floor/);
+		await expect(h.call(h.reserveArgs(), h.caller)).rejects.toThrow(/cannot give this session its 3\/h floor/);
 		expect(h.readState().reservation).toBeNull(); // nothing was reserved
 	});
 
