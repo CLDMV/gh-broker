@@ -690,4 +690,43 @@ describe("the test hooks are gated (round-2 item 6)", () => {
 			else process.env.GH_BROKER_SCRUB_CRASH_AT = previous;
 		}
 	});
+
+	it("the API base URL and the group file are read only under the test mode (round-3 item 9)", async () => {
+		// The same gate the crash points sit behind: the installed service never arms it,
+		// so GH_BROKER_SCRUB_API_BASE_URL (a fake GitHub base for the scrub octokit) and
+		// GH_BROKER_GROUP_FILE (the agent group's override) are dead letters in production.
+		const previousApi = process.env.GH_BROKER_SCRUB_API_BASE_URL;
+		const previousGroup = process.env.GH_BROKER_GROUP_FILE;
+		const previousMode = process.env.GH_BROKER_SCRUB_TEST_HOOKS;
+		try {
+			process.env.GH_BROKER_SCRUB_API_BASE_URL = "http://127.0.0.1:9/mcp";
+			process.env.GH_BROKER_GROUP_FILE = "/tmp/agents-example/group";
+			process.env.GH_BROKER_SCRUB_TEST_HOOKS = "";
+			const { testHooksEnabled } = await import("../src/scrub/crash.ts");
+			// The gate is off, so index.ts's two reads (`testHooksEnabled() ? env : undefined`)
+			// resolve to undefined: the variables are present but never honoured.
+			expect(testHooksEnabled()).toBe(false);
+			// The gate on: the reads honour the variables (the harness's own wiring).
+			process.env.GH_BROKER_SCRUB_TEST_HOOKS = "1";
+			expect(testHooksEnabled()).toBe(true);
+			// And the wiring reads each variable ONLY behind the gate: every occurrence of
+			// either name in the daemon entry sits inside a testHooksEnabled() conditional,
+			// so an installed service (the mode never armed) ignores both.
+			const indexSource = readFileSync(join(process.cwd(), "src/index.ts"), "utf8");
+			for (const name of ["GH_BROKER_SCRUB_API_BASE_URL", "GH_BROKER_GROUP_FILE"]) {
+				const lines = indexSource.split("\n");
+				const hits = lines.map((line, i) => ({ line, i })).filter(({ line }) => line.includes(name));
+				expect(hits.length, `${name} appears in the daemon entry`).toBeGreaterThan(0);
+				for (const { line, i } of hits)
+					expect(line, `${name} at ${i + 1} must sit behind the test-mode gate`).toContain("testHooksEnabled()");
+			}
+		} finally {
+			if (previousApi === undefined) delete process.env.GH_BROKER_SCRUB_API_BASE_URL;
+			else process.env.GH_BROKER_SCRUB_API_BASE_URL = previousApi;
+			if (previousGroup === undefined) delete process.env.GH_BROKER_GROUP_FILE;
+			else process.env.GH_BROKER_GROUP_FILE = previousGroup;
+			if (previousMode === undefined) delete process.env.GH_BROKER_SCRUB_TEST_HOOKS;
+			else process.env.GH_BROKER_SCRUB_TEST_HOOKS = previousMode;
+		}
+	});
 });

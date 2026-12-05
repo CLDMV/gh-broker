@@ -46,7 +46,7 @@ import {
 } from "../src/scrub/reservations.ts";
 import { emptyScrubState, type ChainRecord, type ScrubState } from "../src/scrub/types.ts";
 import { writeScrubFile } from "../src/cli/scrub.ts";
-import type { ScrubGithub } from "../src/scrub/github.ts";
+import { scrubGithub, type ScrubGithub } from "../src/scrub/github.ts";
 
 const ROOT = join(process.cwd(), "tmp", "scrub-reservations-tests");
 mkdirSync(ROOT, { recursive: true });
@@ -621,6 +621,38 @@ describe("reserve", () => {
 		});
 		await expect(h.call(h.reserveArgs(), h.caller)).rejects.toThrow(/cannot give this session its 2\/h floor/);
 		expect(h.readState().reservation).toBeNull(); // nothing was reserved
+	});
+
+	it("a real 404 through repoIdentity refuses the reserve (round-3 item 9)", async () => {
+		// The identity read runs through the real seam's repoIdentity, whose octokit
+		// answers a genuine 404: the reserve refuses with the user's view, nothing recorded.
+		const h2 = harness();
+		const github: ScrubGithub = {
+			...h2.github,
+			identity: scrubGithub(
+				() => ({
+					request: async () => {
+						throw Object.assign(new Error("Not Found"), { status: 404 });
+					}
+				}),
+				"example-org/holding"
+			).identity
+		};
+		const service2 = new ScrubService(
+			h2.store,
+			() => ({ holdingId: 2, protectedIds: new Set([1, 2]), scrubLogin: "repo-scrub" }),
+			() => undefined,
+			{
+				gate: h2.gate,
+				github,
+				now: () => h2.clock.t,
+				sleep: h2.sleep
+			}
+		);
+		await expect(service2.handle(h2.reserveArgs(), h2.caller)).rejects.toThrow(
+			/scrub reserve: no repo at example-org\/repo \(or the scrub credential cannot see it\)/
+		);
+		expect(h2.readState().reservation).toBeNull(); // nothing was reserved
 	});
 
 	it("the consuming reserve kinds refuse on their arguments, with their context", async () => {
