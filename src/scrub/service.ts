@@ -769,11 +769,21 @@ export class ScrubService implements ScrubVerbs {
 			// item 9's floor would otherwise refuse every crash recovery). The exclusion is
 			// by scrub id plus chain id (round-3 item 3): a second cycle's chain at the same
 			// repo never inherits it.
-			const live = liveShares(state, now, continuation && chain ? { scrubId, chainOldId: chain.oldId } : undefined);
-			const share = globalShare(this.limits.hourlyWriteCap, live, 1);
+			const live = liveShares(
+				state,
+				now,
+				this.limits.hourlyWriteCap,
+				continuation && chain ? { scrubId, chainOldId: chain.oldId } : undefined
+			);
+			// The session's own floor (round-3 item 8): the share that fits its declared
+			// writes within maxSeconds — the capSeconds term of the length formula never
+			// exceeds the clamp, so the session can actually finish.
+			const budgetSum = Object.values(budgets).reduce((a, b) => a + b, 0);
+			const minShare = Math.ceil((budgetSum * 3600) / this.limits.maxSeconds);
+			const share = globalShare(this.limits.hourlyWriteCap, live, minShare);
 			if (share === undefined)
 				throw new ScrubRefusal(
-					`the broker's hourly write cap is fully committed by ${live.length} live session(s) — wait for one to expire, or have root raise the cap`,
+					`the broker's hourly write cap cannot give this session its ${minShare}/h floor (the cap minus the ${live.length} live session(s)' shares is ${this.limits.hourlyWriteCap - live.reduce((a, b) => a + b, 0)}/h) — wait for one to expire, shrink the plan, or have root raise the cap`,
 					{ scrub: { action: "reserve" } }
 				);
 			const length = sessionLengthSeconds(budgets, remainingReservations(chain), share, this.limits);
