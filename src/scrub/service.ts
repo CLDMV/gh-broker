@@ -296,13 +296,13 @@ export class ScrubService implements ScrubVerbs {
 		return this.github;
 	}
 
-	/** The wired single-use gate's authorize call, or a refusal. */
+	/** The wired single-use gate's authorize call, or a refusal. Bound to its gate: the
+	 * method is a class method and needs its `this`. */
 	private get authorizeOnce(): (tool: string, code: unknown, user: string, notBefore: number) => OtpAudit {
 		const gate = this.gate;
 		if (!gate?.authorizeOnce)
 			throw new ScrubRefusal("scrub's single-use gate is not wired on this broker", { scrub: { action: "session_open" } });
-		const authorize = gate.authorizeOnce;
-		return (tool, code, user, notBefore) => authorize(tool, code, user, notBefore);
+		return gate.authorizeOnce.bind(gate);
 	}
 	private readonly limits: ScrubLimits;
 	private readonly now: () => number;
@@ -699,10 +699,6 @@ export class ScrubService implements ScrubVerbs {
 				);
 			}
 			const existing = state.scrubs[scrubId];
-			if (!existing)
-				throw new ScrubRefusal("the scrub's record vanished while the section ran — refusing fail closed", {
-					scrub: { action: "reserve", target: fullName }
-				});
 			if (existing && existing.tokenHash !== tokenHash)
 				throw new ScrubRefusal(`scrub ${scrubId} already exists with a different scrub token`, {
 					scrub: { action: "reserve", target: fullName }
@@ -1426,11 +1422,9 @@ export class ScrubService implements ScrubVerbs {
 			// The chain resolves by the live id, or — when the repo is gone (a continuation
 			// past the delete) — by the recorded name alone.
 			const found = identity ? this.findChains(state, fullName, identity.id) : this.findChains(state, fullName, -1);
+			// The record exists for a continuation (the reserve wrote it) and is created here
+			// for a first open — its absence is the normal path, never a refusal.
 			const existing = state.scrubs[r2.scrubId];
-			if (!existing)
-				throw new ScrubRefusal("the scrub's record vanished while the section ran — refusing fail closed", {
-					scrub: { action: "reserve" }
-				});
 			let chain: ChainRecord;
 			let record: {
 				scrubId: string;
@@ -1463,10 +1457,6 @@ export class ScrubService implements ScrubVerbs {
 				)
 					refuseHere(`the live repo (id ${identity.id}) is neither the chain's old id (${foundChain.oldId}) nor its new id`);
 				const scrubRecord = state.scrubs[r2.scrubId];
-				if (!scrubRecord)
-					throw new ScrubRefusal("the scrub's record vanished while the section ran — refusing fail closed", {
-						scrub: { action: "reserve" }
-					});
 				if (!scrubRecord) refuseHere("the scrub's record vanished while the checks ran — refusing fail closed");
 				chain = { ...foundChain };
 				// The chain was found under this scrub, so the scrub record exists; fresh copies,
