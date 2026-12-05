@@ -3212,7 +3212,7 @@ export class ScrubService implements ScrubVerbs {
 				// The name is gone: the goal state is reached, the record confirms below.
 			} else if (gone.id !== r.repoId) {
 				throw new ScrubRefusal(
-					`a different repo (id ${gone.id}) sits at ${fullName} — the delete's outcome is not settled; the record stays attempted`,
+					`a different repo (id ${gone.id}) sits at ${fullName} — the delete's outcome is not settled; the record stays attempted. Remove the repo at the name, or retire the chain.`,
 					{ scrub: context }
 				);
 			} else {
