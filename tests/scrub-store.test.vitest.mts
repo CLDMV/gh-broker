@@ -904,7 +904,7 @@ describe("root waive updates the holding marker on the walked→restored transit
 		expect(markerWrites).toHaveLength(1);
 		const [content, sha] = markerWrites[0]!;
 		expect(sha).toBe("sha-1");
-		expect(content).toEqual({ ...marker.content, chains: [{ repo: "example-org/repo", phase: "restored" }] });
+		expect(content).toEqual({ ...marker.content, chains: [{ repo: "example-org/repo", phase: "restored", id: 11 }] });
 	});
 
 	it("the marker is built from a fresh store read, never the command's earlier view (round-3 item 2)", async () => {
