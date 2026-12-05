@@ -173,11 +173,11 @@ export function createScrub(
 			// adoption needs it).
 			const names = scrubRepoNames(config);
 			const settled = await Promise.all([
-				...names.map(async (name) => {
+				...names.map(async (name): Promise<{ name: string; id: number | undefined }> => {
 					try {
-						return { name, id: await resolveId(name) } as { name: string; id: number | undefined };
+						return { name, id: await resolveId(name) };
 					} catch {
-						return { name, id: undefined } as { name: string; id: number | undefined };
+						return { name, id: undefined };
 					}
 				}),
 				(async () => {
