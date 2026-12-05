@@ -80,13 +80,13 @@ describe("the typed REST bridge is binding", () => {
 			},
 			{
 				file: "src/core/verbs/scrub/rest.ts",
-				line: 193,
+				line: 196,
 				reason:
 					"the typed bridge's collectList: TypeScript cannot prove a spread of the generic Endpoints[R] parameters still satisfies that same generic type"
 			},
 			{
 				file: "src/core/verbs/scrub/rest.ts",
-				line: 196,
+				line: 199,
 				reason: "the typed bridge's collectList: the route's data is the item array by the bridge's own list-route contract"
 			},
 			{
