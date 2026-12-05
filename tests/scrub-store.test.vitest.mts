@@ -349,7 +349,7 @@ describe("root reset and import", () => {
 		const { dir, statePath, config } = caseDir();
 		write(statePath, { ...emptyScrubState(1000), cooldownUntilMs: 0, scrubs: {} });
 		const { d, logs, writes } = cliDeps(dir, 50_000);
-		expect(scrubCommand("reset", [], config, d)).toBe(0);
+		await expect(scrubCommand("reset", [], config, d)).resolves.toBe(0);
 		const state = readScrubFile(statePath).state;
 		expect(state.clockFloorMs).toBe(50_000);
 		expect(state.cooldownUntilMs).toBe(50_000 + 120_000); // the default 120 s cooldown
@@ -365,7 +365,7 @@ describe("root reset and import", () => {
 		const { dir, statePath, config } = caseDir();
 		write(statePath, { ...emptyScrubState(500_000), cooldownUntilMs: 0 }); // the old store saw 500 s
 		const { d } = cliDeps(dir, 50_000); // the clock has since jumped back to 50 s
-		expect(scrubCommand("reset", [], config, d)).toBe(0);
+		await expect(scrubCommand("reset", [], config, d)).resolves.toBe(0);
 		expect(readScrubFile(statePath).state.clockFloorMs).toBe(500_000);
 	});
 
@@ -373,7 +373,7 @@ describe("root reset and import", () => {
 		const { dir, statePath, config } = caseDir();
 		writeFileSync(statePath, "garbage");
 		const { d, logs } = cliDeps(dir, 50_000);
-		expect(scrubCommand("reset", [], config, d)).toBe(0);
+		await expect(scrubCommand("reset", [], config, d)).resolves.toBe(0);
 		expect(logs.join("\n")).toMatch(/it was corrupt/);
 		expect(readScrubFile(statePath).status).toBe("ok");
 	});
@@ -381,7 +381,7 @@ describe("root reset and import", () => {
 	it("reset with no store file just starts fresh", () => {
 		const { dir, statePath, config } = caseDir();
 		const { d, logs } = cliDeps(dir, 50_000);
-		expect(scrubCommand("reset", [], config, d)).toBe(0);
+		await expect(scrubCommand("reset", [], config, d)).resolves.toBe(0);
 		expect(logs.join("\n")).toMatch(/no scrub state file/);
 		expect(readScrubFile(statePath).status).toBe("ok");
 	});
@@ -392,7 +392,7 @@ describe("root reset and import", () => {
 		write(saved, { ...emptyScrubState(1000), cooldownUntilMs: 42, scrubs: {} });
 		write(statePath, emptyScrubState(1000));
 		const { d } = cliDeps(dir, 90_000);
-		expect(scrubCommand("import", [saved], config, d)).toBe(0);
+		await expect(scrubCommand("import", [saved], config, d)).resolves.toBe(0);
 		const state = readScrubFile(statePath).state;
 		expect(state.clockFloorMs).toBe(90_000); // the imported floor is bumped to now
 		expect(state.cooldownUntilMs).toBe(90_000 + 120_000); // a fresh cooldown, not the saved one
@@ -404,22 +404,22 @@ describe("root reset and import", () => {
 		write(saved, { ...emptyScrubState(700_000), cooldownUntilMs: 42 }); // the imported store saw 700 s
 		write(statePath, { ...emptyScrubState(200_000), cooldownUntilMs: 0 }); // the live store saw 200 s
 		const { d } = cliDeps(dir, 90_000);
-		expect(scrubCommand("import", [saved], config, d)).toBe(0);
+		await expect(scrubCommand("import", [saved], config, d)).resolves.toBe(0);
 		expect(readScrubFile(statePath).state.clockFloorMs).toBe(700_000);
 		// And with no readable live store, the imported floor and now are all there is.
 		rmSync(statePath);
 		const { d: d2 } = cliDeps(dir, 90_000);
-		expect(scrubCommand("import", [saved], config, d2)).toBe(0);
+		await expect(scrubCommand("import", [saved], config, d2)).resolves.toBe(0);
 		expect(readScrubFile(statePath).state.clockFloorMs).toBe(700_000);
 	});
 
 	it("import refuses a missing or corrupt file", () => {
 		const { dir, config } = caseDir();
 		const { d } = cliDeps(dir, 50_000);
-		expect(() => scrubCommand("import", [join(dir, "nope.json")], config, d)).toThrow(/does not exist/);
+		await expect(scrubCommand("import", [join(dir, "nope.json")], config, d)).rejects.toThrow(/does not exist/);
 		const corrupt = join(dir, "corrupt.json");
 		writeFileSync(corrupt, "garbage");
-		expect(() => scrubCommand("import", [corrupt], config, d)).toThrow(/not a valid scrub state file/);
+		await expect(scrubCommand("import", [corrupt], config, d)).rejects.toThrow(/not a valid scrub state file/);
 	});
 
 	it("import and reset refuse to clobber a state the daemon wrote after the command read it", () => {
@@ -440,10 +440,10 @@ describe("root reset and import", () => {
 				return reading;
 			}
 		};
-		expect(() => scrubCommand("reset", [], config, racing)).toThrow(/changed while this command ran/);
+		await expect(scrubCommand("reset", [], config, racing)).rejects.toThrow(/changed while this command ran/);
 		// reset aborted before its destructive step, so the daemon's state is still there.
 		expect(readScrubFile(statePath).state.cooldownUntilMs).toBe(777);
-		expect(() => scrubCommand("import", [saved], config, racing)).toThrow(/changed while this command ran/);
+		await expect(scrubCommand("import", [saved], config, racing)).rejects.toThrow(/changed while this command ran/);
 		expect(readScrubFile(statePath).state.cooldownUntilMs).toBe(777);
 	});
 
@@ -461,7 +461,7 @@ describe("root reset and import", () => {
 		});
 		const err = (() => {
 			try {
-				scrubCommand("reset", [], config, d);
+				await scrubCommand("reset", [], config, d);
 				throw new Error("expected a refusal");
 			} catch (e) {
 				return e as Error;
@@ -480,7 +480,7 @@ describe("root reset and import", () => {
 		const { dir, statePath, config } = caseDir();
 		const cfg = { ...config, scrub: { cooldownSeconds: 300 } };
 		const { d } = cliDeps(dir, 50_000);
-		expect(scrubCommand("reset", [], cfg, d)).toBe(0);
+		await expect(scrubCommand("reset", [], cfg, d)).resolves.toBe(0);
 		expect(readScrubFile(statePath).state.cooldownUntilMs).toBe(50_000 + 300_000);
 	});
 });
@@ -594,7 +594,7 @@ describe("root resume, resolve and show-archive", () => {
 			})
 		);
 		const { d, logs } = cliDeps(statePath, T0);
-		expect(scrubCommand("resume", ["example-org/repo", "--accept-shift"], config, d)).toBe(0);
+		await expect(scrubCommand("resume", ["example-org/repo", "--accept-shift"], config, d)).resolves.toBe(0);
 		const chain = readScrubFile(statePath).state.scrubs!["scrub-1"]!.chains[0]!;
 		expect(chain.halt).toBeNull();
 		expect(chain.nextNumber).toBe(2); // past the foreign issue
@@ -628,7 +628,7 @@ describe("root resume, resolve and show-archive", () => {
 			})
 		);
 		const { d } = cliDeps(statePath, T0);
-		expect(scrubCommand("resume", ["example-org/repo", "--accept-shift"], config, d)).toBe(0);
+		await expect(scrubCommand("resume", ["example-org/repo", "--accept-shift"], config, d)).resolves.toBe(0);
 		const chain = readScrubFile(statePath).state.scrubs!["scrub-1"]!.chains[0]!;
 		expect(chain.halt).toBeNull();
 		expect(chain.offset).toBe(1); // landed 5 − original 4
@@ -646,8 +646,8 @@ describe("root resume, resolve and show-archive", () => {
 		const { statePath, config } = caseDir();
 		write(statePath, stateWith({ halt: { at: iso(T0), reason: "the chain's name is held by a squatter (id 99)", kind: "squat" } }));
 		const { d } = cliDeps(statePath, T0);
-		expect(() => scrubCommand("resume", ["example-org/repo", "--accept-shift"], config, d)).toThrow(/squatter halt.*--after-squat/);
-		expect(scrubCommand("resume", ["example-org/repo", "--after-squat"], config, d)).toBe(0);
+		await expect(scrubCommand("resume", ["example-org/repo", "--accept-shift"], config, d)).rejects.toThrow(/squatter halt.*--after-squat/);
+		await expect(scrubCommand("resume", ["example-org/repo", "--after-squat"], config, d)).resolves.toBe(0);
 		expect(readScrubFile(statePath).state.scrubs!["scrub-1"]!.chains[0]!.halt).toBeNull();
 	});
 
@@ -655,7 +655,7 @@ describe("root resume, resolve and show-archive", () => {
 		const { statePath, config } = caseDir();
 		write(statePath, stateWith());
 		const { d } = cliDeps(statePath, T0);
-		expect(() => scrubCommand("resume", ["example-org/repo", "--accept-shift"], config, d)).toThrow(/not halted/);
+		await expect(scrubCommand("resume", ["example-org/repo", "--accept-shift"], config, d)).rejects.toThrow(/not halted/);
 		// The compare-and-swap: the file changed between the read and the write.
 		const at = iso(T0);
 		write(statePath, stateWith({ halt: { at, reason: "x", kind: "foreign", expected: 1, nodeId: "I_f" }, nextNumber: 9 }));
@@ -665,7 +665,7 @@ describe("root resume, resolve and show-archive", () => {
 			writeScrubFile(path, { ...state, cooldownUntilMs: 5_000 }, owner());
 			writeScrubFile(path, state, owner(), { expected });
 		};
-		expect(() => scrubCommand("resume", ["example-org/repo", "--accept-shift"], config, racing.d)).toThrow(
+		await expect(scrubCommand("resume", ["example-org/repo", "--accept-shift"], config, racing.d)).rejects.toThrow(
 			/changed while this command ran|could not be saved/
 		);
 	});
@@ -675,18 +675,18 @@ describe("root resume, resolve and show-archive", () => {
 		const at = iso(T0);
 		write(statePath, stateWith({ movedOut: { "pending:node-4": { originalNumber: 4, resolution: "in-holding", createdAt: at } } }));
 		const { d } = cliDeps(statePath, T0);
-		expect(() => scrubCommand("resolve", ["example-org/repo", "node-4"], config, d)).toThrow(/one outcome/);
-		expect(scrubCommand("resolve", ["example-org/repo", "node-4", "--adopted", "node-4-adopted"], config, d)).toBe(0);
+		await expect(scrubCommand("resolve", ["example-org/repo", "node-4"], config, d)).rejects.toThrow(/one outcome/);
+		await expect(scrubCommand("resolve", ["example-org/repo", "node-4", "--adopted", "node-4-adopted"], config, d)).resolves.toBe(0);
 		let chain = readScrubFile(statePath).state.scrubs!["scrub-1"]!.chains[0]!;
 		expect(chain.movedOut["node-4-adopted"]).toEqual({ originalNumber: 4, resolution: "in-holding", createdAt: at });
 		expect(chain.movedOut["pending:node-4"]).toBeUndefined();
 		// And the drop path, on a fresh pending record.
 		write(statePath, stateWith({ movedOut: { "pending:node-5": { originalNumber: 5, resolution: "in-holding", createdAt: at } } }));
-		expect(scrubCommand("resolve", ["example-org/repo", "node-5", "--not-transferred"], config, d)).toBe(0);
+		await expect(scrubCommand("resolve", ["example-org/repo", "node-5", "--not-transferred"], config, d)).resolves.toBe(0);
 		chain = readScrubFile(statePath).state.scrubs!["scrub-1"]!.chains[0]!;
 		expect(chain.movedOut).toEqual({});
 		// No such record: refused.
-		expect(() => scrubCommand("resolve", ["example-org/repo", "node-9", "--not-transferred"], config, d)).toThrow(
+		await expect(scrubCommand("resolve", ["example-org/repo", "node-9", "--not-transferred"], config, d)).rejects.toThrow(
 			/no pending transfer record/
 		);
 	});
@@ -700,7 +700,7 @@ describe("root resume, resolve and show-archive", () => {
 			JSON.stringify({ version: 1, chain: "example-org/repo", issues: [{ originalNumber: 4 }] }, null, "\t")
 		);
 		const { d, logs } = cliDeps(dir, T0);
-		expect(scrubCommand("show-archive", ["example-org/repo"], config, d)).toBe(0);
+		await expect(scrubCommand("show-archive", ["example-org/repo"], config, d)).resolves.toBe(0);
 		expect(logs.join("\n")).toContain('"originalNumber": 4');
 	});
 });
@@ -813,7 +813,7 @@ describe("root waive updates the holding marker on the walked→restored transit
 		// The first waive leaves the second label unwaived: the phase stays walked, and the
 		// marker is NOT rewritten (nothing changed on holding).
 		await expect(
-			scrubCommand("waive", ["example-org/repo", "labels", "bug", "--reason", "the 403 is a permission wall"], config, d)
+			await scrubCommand("waive", ["example-org/repo", "labels", "bug", "--reason", "the 403 is a permission wall"], config, d)
 		).resolves.toBe(0);
 		let chain = readScrubFile(statePath).state!.scrubs!["scrub-1"]!.chains[0]!;
 		expect(chain.phase).toBe("walked");
@@ -822,7 +822,7 @@ describe("root waive updates the holding marker on the walked→restored transit
 		// The second waive completes the restore: the phase moves to restored, and the
 		// marker's own phase entry moves with the store's (design #291 §4a).
 		await expect(
-			scrubCommand("waive", ["example-org/repo", "labels", "docs", "--reason", "the 403 is a permission wall"], config, d)
+			await scrubCommand("waive", ["example-org/repo", "labels", "docs", "--reason", "the 403 is a permission wall"], config, d)
 		).resolves.toBe(0);
 		chain = readScrubFile(statePath).state!.scrubs!["scrub-1"]!.chains[0]!;
 		expect(chain.phase).toBe("restored");
@@ -856,10 +856,10 @@ describe("root waive updates the holding marker on the walked→restored transit
 		};
 		(d as unknown as { holdingMarkerRead: () => Promise<unknown> }).holdingMarkerRead = () => Promise.resolve(marker);
 		await expect(
-			scrubCommand("waive", ["example-org/repo", "labels", "bug", "--reason", "the 403 is a permission wall"], config, d)
+			await scrubCommand("waive", ["example-org/repo", "labels", "bug", "--reason", "the 403 is a permission wall"], config, d)
 		).resolves.toBe(0);
 		await expect(
-			scrubCommand("waive", ["example-org/repo", "labels", "docs", "--reason", "the 403 is a permission wall"], config, d)
+			await scrubCommand("waive", ["example-org/repo", "labels", "docs", "--reason", "the 403 is a permission wall"], config, d)
 		).resolves.toBe(0);
 		const chain = readScrubFile(statePath).state!.scrubs!["scrub-1"]!.chains[0]!;
 		expect(chain.phase).toBe("restored");
