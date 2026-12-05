@@ -5154,8 +5154,14 @@ export class ScrubService implements ScrubVerbs {
 		if (body === null) return false;
 		// The marker's tail is the fixed-length hex authenticator; the prefix is bounded
 		// by the chain's own name, so the match is exact, never a prefix of a longer number.
+		// A comment's marker carries the source comment's id between the original number
+		// and the authenticator (design #291 §4c) — without it the comment dedup below
+		// never matched and every retry posted a duplicate.
+		const seqPart = seq !== undefined ? ` ${seq}` : "";
 		const match = body.match(
-			new RegExp(`repo-scrub ${kind} ${chain.oldName.replace(/[/\\^$*+?.()|[\]{}]/g, "\\$&")} ${originalNumber} ([0-9a-f]{32}) -->`)
+			new RegExp(
+				`repo-scrub ${kind} ${chain.oldName.replace(/[/\\^$*+?.()|[\]{}]/g, "\\$&")} ${originalNumber}${seqPart} ([0-9a-f]{32}) -->`
+			)
 		);
 		const actual = match?.[1];
 		if (!actual) return false;
