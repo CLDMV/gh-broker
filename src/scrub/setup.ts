@@ -172,15 +172,17 @@ export function createScrub(
 			// credential's own login resolves alongside (design #291 §4c, B3: the marker
 			// adoption needs it).
 			const names = scrubRepoNames(config);
-			const settled = await Promise.all([
-				...names.map(async (name): Promise<{ name: string; id: number | undefined }> => {
-					try {
-						return { name, id: await resolveId(name) };
-					} catch {
-						return { name, id: undefined };
-					}
-				}),
-				(async () => {
+			const [repos, login] = await Promise.all([
+				Promise.all(
+					names.map(async (name): Promise<{ name: string; id: number | undefined }> => {
+						try {
+							return { name, id: await resolveId(name) };
+						} catch {
+							return { name, id: undefined };
+						}
+					})
+				),
+				(async (): Promise<string | undefined> => {
 					try {
 						return await deps.resolveLogin?.();
 					} catch {
@@ -188,8 +190,6 @@ export function createScrub(
 					}
 				})()
 			]);
-			const repos = settled.slice(0, names.length) as Array<{ name: string; id: number | undefined }>;
-			const login = settled[names.length];
 			const unresolved = repos.filter((r) => r.id === undefined).map((r) => r.name);
 			if (unresolved.length > 0) {
 				state = `these protected/holding repos could not be resolved to repo ids: ${unresolved.join(", ")} — check the names and the scrub credential's access, then restart the broker`;
