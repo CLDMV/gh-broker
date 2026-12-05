@@ -207,20 +207,6 @@ describe("the abort transfer back", () => {
 	});
 });
 
-describe("the id-resolved identity", () => {
-	it("GET /repositories/{id} gives the current name (a rename follows the id); 404 is none", async () => {
-		const ok = octokit({
-			"GET /repositories/{repo_id}": { id: 11, node_id: "R_kgDO", full_name: "example-org/renamed", owner: { login: "example-org" } }
-		});
-		const gh = scrubGithub(() => ok, "example-org/holding");
-		await expect(gh.identityById(11)).resolves.toEqual({ id: 11, fullName: "example-org/renamed" });
-		const gone = octokit({ "GET /repositories/{repo_id}": Object.assign(new Error("Not Found"), { status: 404 }) });
-		await expect(scrubGithub(() => gone, "example-org/holding").identityById(11)).resolves.toBeUndefined();
-		const broken = octokit({ "GET /repositories/{repo_id}": Object.assign(new Error("boom"), { status: 500 }) });
-		await expect(scrubGithub(() => broken, "example-org/holding").identityById(11)).rejects.toMatchObject({ status: 500 });
-	});
-});
-
 describe("the issue node read", () => {
 	it("reads the node id, the repository's databaseId and the creation time — one query", async () => {
 		// GitHub's Issue.id is a STRING node id; the numeric id is Repository.databaseId.

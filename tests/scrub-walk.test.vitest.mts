@@ -151,7 +151,6 @@ function harness(seedState: ScrubState | undefined = scrubFixture([chainFixture(
 	const gate = { authorizeOnce: vi.fn(() => ({ otp: "single-use" as const })), lastScrubStep: vi.fn(() => 4242) };
 	const github: ScrubGithub = {
 		identity: vi.fn(async () => ({ id: 42, fullName: "example-org/repo" })), // the live id is the new id
-		identityById: vi.fn(async (id: number) => (id === 11 ? { id: 11, fullName: "example-org/repo" } : undefined)),
 		maxIssueNumber: vi.fn(async () => 7),
 		destructionSet: vi.fn(async () => READ_SET()),
 		readSnapshot: vi.fn(async () => ({
@@ -164,8 +163,8 @@ function harness(seedState: ScrubState | undefined = scrubFixture([chainFixture(
 		issueNode: vi.fn(async () => ({ nodeId: "node-4", repoId: 11, createdAt: "2026-11-01T10:00:00Z" })),
 		issueNodeById: vi.fn(async () => ({ nodeId: "node-4", number: 4, repoDatabaseId: 2 })), // on holding (id 2)
 		transferIssueToHolding: vi.fn(async () => ({ nodeId: "n", number: 1 })),
-		transferNode: vi.fn(async (_nodeId: string, toRepoId: number) => {
-			expect(toRepoId).toBe(42); // the destination is the NEW repo, by id
+		transferNode: vi.fn(async (_nodeId: string, toRepoName: string) => {
+			expect(toRepoName).toBe("example-org/repo"); // the destination is the live repo at the chain's name
 			return { number: 1, fullName: "example-org/repo" };
 		}),
 		findTransferredIssue: vi.fn(async () => undefined),
@@ -278,7 +277,7 @@ describe("issue_transfer_back", () => {
 		);
 		const out = (await h.call(actionArgs({ action: "issue_transfer_back", originalNumber: 1 }))) as { transferred: number; landed: number };
 		expect(out).toMatchObject({ transferred: 1, landed: 1 });
-		expect(h.github.transferNode).toHaveBeenCalledWith("node-1", 42); // to the NEW repo, by id
+		expect(h.github.transferNode).toHaveBeenCalledWith("node-1", "example-org/repo"); // to the live repo at the chain's name
 		const chain = h.readState().scrubs!["scrub-1"]!.chains[0]!;
 		expect(chain.movedOut["node-1"]).toMatchObject({ originalNumber: 1, resolution: "transferred-back", landedNumber: 1 });
 		expect(chain.nextNumber).toBe(2);

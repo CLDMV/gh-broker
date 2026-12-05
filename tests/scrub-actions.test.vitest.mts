@@ -179,7 +179,6 @@ function harness(seedState: ScrubState | undefined = scrubFixture([chainFixture(
 	const gate = { authorizeOnce: vi.fn(() => ({ otp: "single-use" as const })), lastScrubStep: vi.fn(() => 4242) };
 	const github: ScrubGithub = {
 		identity: vi.fn(async (fullName: string) => (fullName === "example-org/repo" ? { id: 11, fullName: "example-org/repo" } : undefined)),
-		identityById: vi.fn(async (id: number) => (id === 11 ? { id: 11, fullName: "example-org/repo" } : undefined)),
 		issueNodeById: vi.fn(async () => undefined),
 		findTransferredIssue: vi.fn(async () => undefined),
 		maxIssueNumber: vi.fn(async () => 7),
@@ -748,7 +747,7 @@ describe("abort", () => {
 
 	it("the crash path refuses when the old id is gone (the delete landed) or issues remain", async () => {
 		const h = harness(scrubFixture([chainFixture({ phase: "moved-out", delete: { attempted: iso(T0), confirmed: null } })]));
-		(h.github.identityById as ReturnType<typeof vi.fn>).mockResolvedValue(undefined);
+		(h.github.identity as ReturnType<typeof vi.fn>).mockResolvedValueOnce(undefined); // the crash read: the repo is gone
 		await expect(h.call(actionArgs({ action: "abort" }))).rejects.toThrow(/the delete landed.*crash recovery confirms it/);
 		const h2 = harness(scrubFixture([chainFixture({ phase: "moved-out", delete: { attempted: iso(T0), confirmed: null } })]));
 		(h2.github.allIssues as ReturnType<typeof vi.fn>).mockResolvedValue({ count: 3, lowest: 4 });
@@ -910,7 +909,7 @@ describe("abort", () => {
 		const h = harness(scrubFixture([chainFixture({ phase: "moved-out", delete: { attempted: iso(T0), confirmed: null } })]));
 		// A squatter took the name, but the OLD REPO is gone: the id lookup 404s.
 		(h.github.identity as ReturnType<typeof vi.fn>).mockResolvedValue({ id: 99, fullName: "example-org/repo" });
-		(h.github.identityById as ReturnType<typeof vi.fn>).mockResolvedValue(undefined);
+		(h.github.identity as ReturnType<typeof vi.fn>).mockResolvedValueOnce(undefined); // the crash read: the repo is gone
 		await expect(h.call(actionArgs({ action: "abort" }))).rejects.toThrow(/the delete landed.*repo_create/);
 		expect(h.github.allIssues).not.toHaveBeenCalled(); // the squatter's repo is never read
 	});

@@ -858,14 +858,6 @@ export class FakeGitHub {
 			return notFound;
 		}
 
-		// ---- Repo by id ---------------------------------------------------------------------
-		const byId = /^\/repositories\/(\d+)$/.exec(pathname);
-		if (byId && method === "GET") {
-			const id = Number(byId[1]);
-			for (const repo of this.repos.values())
-				if (repo.id === id) return { body: { id: repo.id, full_name: `${repo.owner}/${repo.name}`, private: repo.private } };
-			return notFound;
-		}
 		this.lastMiss = `${method} ${pathname}`;
 		return notFound;
 	}

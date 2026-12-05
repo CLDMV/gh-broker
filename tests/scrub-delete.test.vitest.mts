@@ -111,7 +111,6 @@ function harness(seedChain: Record<string, unknown> | Array<Record<string, unkno
 	const gate = { authorizeOnce: vi.fn(() => ({ otp: "single-use" as const })), lastScrubStep: vi.fn(() => 4242) };
 	const github: ScrubGithub = {
 		identity: vi.fn(async (fullName: string) => (fullName === "example-org/repo" ? { id: 11, fullName: "example-org/repo" } : undefined)),
-		identityById: vi.fn(async (id: number) => (id === 11 ? { id: 11, fullName: "example-org/repo" } : undefined)),
 		issueNodeById: vi.fn(async () => undefined),
 		findTransferredIssue: vi.fn(async () => undefined),
 		maxIssueNumber: vi.fn(async () => 7),
@@ -283,7 +282,7 @@ describe("the consuming reserves", () => {
 
 	it("the reserve's crash path: a delete recorded as attempted whose repo is gone confirms it", async () => {
 		const h = harness(chainFixture({ delete: { attempted: iso(T0), confirmed: null } }));
-		(h.github.identityById as ReturnType<typeof vi.fn>).mockResolvedValue(undefined); // the ID lookup 404s: the delete landed
+		(h.github.identity as ReturnType<typeof vi.fn>).mockResolvedValueOnce(undefined); // the crash read: the repo is gone
 		await expect(
 			h.call({ action: "reserve", kind: "delete", owner: "example-org", repo: "repo", session: "sess-1", scrubToken: "tok-1" })
 		).rejects.toThrow(/the crash recovery confirmed it.*repo_create/);
@@ -296,7 +295,6 @@ describe("the consuming reserves", () => {
 		const h = harness(chainFixture({ delete: { attempted: iso(T0), confirmed: null } }));
 		// A squatter took the name, but the OLD REPO is gone: the crash recovery confirms.
 		(h.github.identity as ReturnType<typeof vi.fn>).mockResolvedValue({ id: 99, fullName: "example-org/repo" });
-		(h.github.identityById as ReturnType<typeof vi.fn>).mockResolvedValue(undefined);
 		await expect(
 			h.call({ action: "reserve", kind: "delete", owner: "example-org", repo: "repo", session: "sess-1", scrubToken: "tok-1" })
 		).rejects.toThrow(/the crash recovery confirmed it/);
@@ -445,16 +443,15 @@ describe("repo_delete", () => {
 		const args = await h.reserveConsuming("delete");
 		(h.github.repoDelete as ReturnType<typeof vi.fn>).mockRejectedValueOnce(Object.assign(new Error("Not Found"), { status: 404 }));
 		// The pre-DELETE resolve sees the repo; the follow-up read finds it gone → confirmed.
-		(h.github.identityById as ReturnType<typeof vi.fn>)
-			.mockResolvedValueOnce({ id: 11, fullName: "example-org/repo" })
-			.mockResolvedValueOnce(undefined);
+		// The pre-DELETE resolve sees the repo (the default identity mock); the follow-up
+		// read finds it gone → confirmed.
+		(h.github.identity as ReturnType<typeof vi.fn>).mockResolvedValueOnce(undefined);
 		await expect(h.call(args)).resolves.toBeTruthy();
 		const chain = h.readState().scrubs!["scrub-1"]!.chains[0]!;
 		expect(chain.phase).toBe("deleted");
 		expect(chain.delete.confirmed).not.toBeNull();
 		// The DELETE was addressed by the id-resolved name, resolved from the old id.
 		expect(h.github.repoDelete).toHaveBeenCalledWith("example-org/repo");
-		expect(h.github.identityById).toHaveBeenCalledWith(11);
 	});
 
 	it("a failed delete with the repo still there refuses and voids — whatever the error was", async () => {
@@ -530,7 +527,6 @@ describe("repo_delete", () => {
 		const args = await h.reserveConsuming("delete"); // a 200: the retry reserve runs
 		// The consume's reads: the §5 identity sees the repo, the crash check's ID lookup 404s.
 		(h.github.identity as ReturnType<typeof vi.fn>).mockResolvedValueOnce({ id: 11, fullName: "example-org/repo" });
-		(h.github.identityById as ReturnType<typeof vi.fn>).mockResolvedValueOnce(undefined);
 		await expect(h.call(args)).rejects.toThrow(/the crash recovery confirmed it/);
 		const chain = h.readState().scrubs!["scrub-1"]!.chains[0]!;
 		expect(chain.phase).toBe("deleted");
