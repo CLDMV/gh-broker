@@ -1222,7 +1222,11 @@ describe("repo_create (proven create)", () => {
 		const chain = h.readState().scrubs!["scrub-1"]!.chains[0]!;
 		expect(chain.newId).toBe(42);
 		expect(chain.create.confirmed).not.toBeNull();
-		expect(chain.create.attempts).toHaveLength(1); // the retry's 422 attempt is NOT appended (it never created)
+		// The retry recorded its own attempt before its 422 (its pre-GET answered 404, so
+		// the fresh-attempt branch ran); the adoption still matched attempt 1's marker.
+		expect(chain.create.attempts).toHaveLength(2);
+		expect(chain.create.attempts![0]!.nonce).toBe(NONCE);
+		expect(chain.create.attempts![1]!.nonce).not.toBe(NONCE);
 		expect(chain.sessions[0]!.remaining.create).toBe(1); // the retry's op refunded
 	});
 
