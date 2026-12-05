@@ -1640,7 +1640,7 @@ describe("the router guard", () => {
 });
 
 describe("the root commands", () => {
-	it("show-snapshot picks the UNFINISHED chain and refuses on several", () => {
+	it("show-snapshot picks the UNFINISHED chain and refuses on several", async () => {
 		const h = harness(
 			scrubFixture([chain({ phase: "finished" }), chain({ newId: 43, oldId: 12, oldName: "example-org/repo", movedOut: {} })])
 		);
@@ -1663,7 +1663,7 @@ describe("the root commands", () => {
 		).toThrow(/unfinished chains at/);
 	});
 
-	it("show-snapshot prints the snapshot; it refuses without one", () => {
+	it("show-snapshot prints the snapshot; it refuses without one", async () => {
 		const h = harness(scrubFixture([chain()]));
 		const logged: string[] = [];
 		const code = await scrubCommand("show-snapshot", ["example-org/repo"], { otp: { statePath: join(h.dir, "otp.json") } } as never, {
@@ -1709,7 +1709,7 @@ describe("the root commands", () => {
 		expect(h3.readState().scrubs!["scrub-1"]!.holdingLock).toBeNull();
 	});
 
-	it("retire aborts the chain and refuses one that is already finished", () => {
+	it("retire aborts the chain and refuses one that is already finished", async () => {
 		const h = harness(scrubFixture([chain()]));
 		const code = await scrubCommand(
 			"retire",
