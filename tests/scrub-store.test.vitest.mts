@@ -459,7 +459,7 @@ describe("root reset and import", () => {
 				daemonWrite();
 			}
 		});
-		const err = (() => {
+		const err = await (async () => {
 			try {
 				await scrubCommand("reset", [], config, d);
 				throw new Error("expected a refusal");
