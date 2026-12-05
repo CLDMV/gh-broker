@@ -358,6 +358,12 @@ export class ScrubStore {
 				const kept = scrub.chains.filter((c) => {
 					const stamp = c.phase === "finished" ? c.finishedAt : c.phase === "aborted" ? c.abortedAt : null;
 					const at = stamp === null ? NaN : Date.parse(stamp);
+					// An aborted chain whose issues are still IN HOLDING is the only record of
+					// them (design #291 §4b: retire keeps the holding issues for a later
+					// cycle) — it never prunes, however old it is (round-3 item 1). A finished
+					// chain's issues are all restored or rebuilt; its record goes at 30 days.
+					const holdsIssues = c.phase === "aborted" && Object.values(c.movedOut).some((m) => m.resolution === "in-holding");
+					if (holdsIssues) return true;
 					if (!Number.isFinite(at) || now - at <= SCRUB_RETENTION_MS) return true;
 					pruned.push({ scrubId: id, chain: c.oldName });
 					archives.push(c.oldName);

@@ -1065,6 +1065,39 @@ describe("retention (design #291 §3a: finished and aborted chains are kept 30 d
 		expect(b).toHaveLength(1); // the live chain stayed
 	});
 
+	it("a retired chain with issues in holding survives past 30 days; a finished one goes (round-3 item 1)", async () => {
+		const { statePath } = caseDir();
+		const clock = { t: T0 };
+		const store = new ScrubStore(statePath, () => clock.t, 0);
+		const old = iso(T0 - 31 * DAY);
+		write(
+			statePath,
+			state([
+				chain({
+					oldId: 11,
+					oldName: "example-org/retired",
+					phase: "aborted",
+					abortedAt: old,
+					movedOut: { "node-1": { originalNumber: 1, resolution: "in-holding", createdAt: iso(T0 - 40 * DAY) } }
+				}),
+				chain({ oldId: 12, oldName: "example-org/retired-empty", phase: "aborted", abortedAt: old }),
+				chain({ oldId: 13, oldName: "example-org/finished", phase: "finished", finishedAt: old })
+			])
+		);
+		store.read();
+		store.appendArchive("example-org/retired", issue(1));
+		const pruned = await store.prune();
+		// The retired chain with issues in holding is the only record of them: it survives,
+		// however old; the empty retired one and the finished one go.
+		expect(pruned).toEqual([
+			{ scrubId: "scrub-1", chain: "example-org/retired-empty" },
+			{ scrubId: "scrub-1", chain: "example-org/finished" }
+		]);
+		const chains = readScrubFile(statePath).state.scrubs!["scrub-1"]!.chains;
+		expect(chains.map((c) => c.oldName)).toEqual(["example-org/retired"]);
+		expect(existsSync(store.archivePath("example-org/retired"))).toBe(true); // the archive stands with it
+	});
+
 	it("the sweep rides a scrub call: an expired chain goes on the next action", async () => {
 		const { statePath } = caseDir();
 		const clock = { t: T0 };
