@@ -318,9 +318,11 @@ describe("the clock floor", () => {
 function cliDeps(dir: string, now: number, hooks: { rename?: (from: string, to: string) => void } = {}) {
 	const logs: string[] = [];
 	const writes: Array<[string, string]> = [];
+	const markerWrites: Array<[unknown, string | undefined]> = [];
 	return {
 		logs,
 		writes,
+		markerWrites,
 		d: {
 			log: (line: string) => logs.push(line),
 			error: (line: string) => logs.push(`err: ${line}`),
@@ -332,7 +334,12 @@ function cliDeps(dir: string, now: number, hooks: { rename?: (from: string, to: 
 				writeScrubFile(path, state, owner(), { expected, ...(aside ? { aside } : {}) });
 			},
 			rename: (from: string, to: string) => (hooks.rename ? hooks.rename(from, to) : renameSync(from, to)),
-			readArchive: (path: string) => readFileSync(path, "utf8")
+			readArchive: (path: string) => readFileSync(path, "utf8"),
+			holdingIssueCount: async () => 0,
+			holdingMarkerRead: async () => undefined,
+			holdingMarkerWrite: async (content, sha) => {
+				markerWrites.push([content, sha]);
+			}
 		}
 	};
 }
@@ -760,5 +767,120 @@ describe("the store path", () => {
 	it("lands next to the OTP state file", () => {
 		expect(scrubStatePath({ otp: { statePath: "/var/lib/gh-broker/otp-state.json" } })).toBe("/var/lib/gh-broker/scrub-state.json");
 		expect(scrubStatePath({})).toBe("/var/lib/gh-broker/scrub-state.json");
+	});
+});
+
+describe("root waive updates the holding marker on the walked→restored transition (round-2 item 2)", () => {
+	/** A walked chain with a snapshot whose two labels both failed with a recorded 403. */
+	const waivedState = (): ScrubState => {
+		const state = deepState();
+		state.reservation = null;
+		const chain = state.scrubs["scrub-1"]!.chains[0]!;
+		chain.phase = "walked";
+		chain.snapshot = {
+			takenAt: "2026-12-01T12:05:00.000Z",
+			kinds: {
+				meta: {},
+				features: {},
+				default_branch: "main",
+				merge: {},
+				labels: [{ name: "bug" }, { name: "docs" }],
+				milestones: [],
+				custom_properties: [],
+				variables: {},
+				environments: [],
+				webhooks: [],
+				collaborators: [],
+				teams: [],
+				actions: {}
+			},
+			issueState: {},
+			orgSecretAccess: { actions: [], dependabot: [], variables: [] }
+		};
+		chain.restoreFailures = {
+			labels: [
+				{ item: "bug", status: 403 },
+				{ item: "docs", status: 403 }
+			]
+		};
+		return state;
+	};
+
+	it("waives a recorded 403, and only rewrites the marker when the phase actually moves", async () => {
+		const { dir, statePath, config } = caseDir();
+		write(statePath, waivedState());
+		const { d, markerWrites } = cliDeps(dir, 50_000);
+		// The first waive leaves the second label unwaived: the phase stays walked, and the
+		// marker is NOT rewritten (nothing changed on holding).
+		await expect(
+			scrubCommand("waive", ["example-org/repo", "labels", "bug", "--reason", "the 403 is a permission wall"], config, d)
+		).resolves.toBe(0);
+		let chain = readScrubFile(statePath).state!.scrubs!["scrub-1"]!.chains[0]!;
+		expect(chain.phase).toBe("walked");
+		expect(chain.waivedItems.labels).toHaveLength(1);
+		expect(markerWrites).toHaveLength(0);
+		// The second waive completes the restore: the phase moves to restored, and the
+		// marker's own phase entry moves with the store's (design #291 §4a).
+		await expect(
+			scrubCommand("waive", ["example-org/repo", "labels", "docs", "--reason", "the 403 is a permission wall"], config, d)
+		).resolves.toBe(0);
+		chain = readScrubFile(statePath).state!.scrubs!["scrub-1"]!.chains[0]!;
+		expect(chain.phase).toBe("restored");
+		expect(markerWrites).toHaveLength(1);
+		const [content, sha] = markerWrites[0]!;
+		expect(sha).toBeUndefined(); // the default deps never read a marker: no sha to replace
+		expect(content).toEqual({
+			scrubId: "scrub-1",
+			tokenHash: "h",
+			user: undefined,
+			chains: [{ repo: "example-org/repo", phase: "restored" }],
+			acquiredAt: undefined
+		});
+	});
+
+	it("rewrites an existing marker's phase entry through its sha", async () => {
+		const { dir, statePath, config } = caseDir();
+		write(statePath, waivedState());
+		const { d, markerWrites } = cliDeps(dir, 50_000);
+		// Pre-mark both labels waived except the restore-complete one? No — a single waive
+		// here completes the restore, so the marker exists and is read for its sha.
+		const marker = {
+			sha: "sha-1",
+			content: {
+				scrubId: "scrub-1",
+				tokenHash: "h",
+				user: "repo",
+				acquiredAt: "2026-12-01T12:04:00.000Z",
+				chains: [{ repo: "example-org/repo", phase: "walked" }]
+			}
+		};
+		(d as unknown as { holdingMarkerRead: () => Promise<unknown> }).holdingMarkerRead = () => Promise.resolve(marker);
+		await expect(
+			scrubCommand("waive", ["example-org/repo", "labels", "bug", "--reason", "the 403 is a permission wall"], config, d)
+		).resolves.toBe(0);
+		await expect(
+			scrubCommand("waive", ["example-org/repo", "labels", "docs", "--reason", "the 403 is a permission wall"], config, d)
+		).resolves.toBe(0);
+		const chain = readScrubFile(statePath).state!.scrubs!["scrub-1"]!.chains[0]!;
+		expect(chain.phase).toBe("restored");
+		expect(markerWrites).toHaveLength(1);
+		const [content, sha] = markerWrites[0]!;
+		expect(sha).toBe("sha-1");
+		expect(content).toEqual({ ...marker.content, chains: [{ repo: "example-org/repo", phase: "restored" }] });
+	});
+
+	it("leaves the marker alone when it is not this scrub's", async () => {
+		const { dir, statePath, config } = caseDir();
+		write(statePath, waivedState());
+		const { d, markerWrites } = cliDeps(dir, 50_000);
+		(d as unknown as { holdingMarkerRead: () => Promise<unknown> }).holdingMarkerRead = () =>
+			Promise.resolve({
+				sha: "other",
+				content: { scrubId: "other-scrub", tokenHash: "other", chains: [] }
+			});
+		await expect(scrubCommand("waive", ["example-org/repo", "labels", "bug", "--reason", "r"], config, d)).resolves.toBe(0);
+		await expect(scrubCommand("waive", ["example-org/repo", "labels", "docs", "--reason", "r"], config, d)).resolves.toBe(0);
+		expect(readScrubFile(statePath).state!.scrubs!["scrub-1"]!.chains[0]!.phase).toBe("restored");
+		expect(markerWrites).toHaveLength(0); // a foreign marker is never rewritten by root
 	});
 });

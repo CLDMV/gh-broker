@@ -31,6 +31,7 @@ import { appendFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { walkComplete } from "../scrub/reservations.ts";
 import { asRecord, type ChainPhase } from "../scrub/types.ts";
+import type { HoldingMarker } from "../core/verbs/scrub/holding-lock.ts";
 import { restoreCompleteOf } from "../scrub/service.ts";
 import { emptyScrubState, type ChainRecord, type ScrubState } from "../scrub/types.ts";
 
@@ -300,7 +301,7 @@ function retire(rest: string[], config: ConfigLayer, d: ScrubDeps): number {
  * applied nor waived (the agent's waive covers only a broker-recorded 404/422, so a
  * misconfigured PAT cannot waive away access). The waive is recorded on the chain,
  * listed in manual.md, and `finish` treats it like any other waived item. */
-export function waive(rest: string[], config: ConfigLayer, d: ScrubDeps): number {
+export async function waive(rest: string[], config: ConfigLayer, d: ScrubDeps): Promise<number> {
 	const positional = rest.filter((a) => !a.startsWith("--"));
 	const reasonIndex = rest.indexOf("--reason");
 	const reason = reasonIndex >= 0 ? rest[reasonIndex + 1] : undefined;
@@ -344,6 +345,19 @@ export function waive(rest: string[], config: ConfigLayer, d: ScrubDeps): number
 	const chains = scrub.chains.map((c) => (c === chain ? { ...chain, waivedItems, phase } : c)); // by identity
 	d.writeStore(path, { ...reading.state, scrubs: { ...reading.state.scrubs, [scrub.scrubId]: { ...scrub, chains } } }, seen);
 	manualLine(config, `${chain.oldName}: the restore of ${kind} "${item}" was waived BY ROOT: ${reason}`);
+	if (phase !== chain.phase) {
+		// The walked→restored transition updates the SCRUB-LOCK.json marker (design #291
+		// §4a): the marker's own phase entry moves with the store's, so a fresh scrub's
+		// acquire (which trusts the marker) never sees a walked phase for a restored chain.
+		const marker = await d.holdingMarkerRead();
+		if (marker && marker.content.tokenHash === scrub.tokenHash) {
+			const content: HoldingMarker = { ...marker.content, chains: scrub.chains.map((c) => ({ repo: c.oldName, phase: c.phase })) };
+			await d.holdingMarkerWrite(content, marker.sha);
+			d.log(`the SCRUB-LOCK.json marker's phase entry for ${chain.oldName} is now ${phase}`);
+		} else {
+			d.log("the SCRUB-LOCK.json marker is absent or not this scrub's — the store is authoritative, nothing to update");
+		}
+	}
 	// The audit row rides the same journal sink as the daemon's audit log.
 	d.audit({
 		ts: new Date(d.now()).toISOString(),
@@ -392,13 +406,18 @@ export interface ScrubDeps {
 	/** The LIVE issue count on holding (open and closed, PRs excluded) — lock-clear's
 	 * "holding has zero issues" rule is checked against the repo, not the records. */
 	holdingIssueCount: () => Promise<number>;
+	/** The SCRUB-LOCK.json marker on holding (design #291 §4a): its sha and content, or
+	 * undefined when there is none. The walked→restored transition reads it. */
+	holdingMarkerRead: () => Promise<{ sha: string; content: HoldingMarker } | undefined>;
+	/** Writes the marker (design #291 §4a), replacing the given sha when present. */
+	holdingMarkerWrite: (content: HoldingMarker, sha: string | undefined) => Promise<void>;
 	/** The journal audit (the same systemd-cat sink the daemon's audit log uses). The
 	 * shape matches OtpDeps.audit's so CliDeps carries one implementation for both. */
 	audit: (entry: { ts: string; decision: string; by?: string; user?: string; detail?: string }) => void;
 }
 
 /** Run one `scrub` subcommand. Returns the exit code; throws on a failure the dispatcher reports. */
-export function scrubCommand(command: string, rest: string[], config: ConfigLayer, d: ScrubDeps): number {
+export async function scrubCommand(command: string, rest: string[], config: ConfigLayer, d: ScrubDeps): Promise<number> {
 	if (command === "reset") return reset(config, d);
 	if (command === "import") return importStore(config, rest, d);
 	if (command === "resume") return resume(rest, config, d);
@@ -406,7 +425,7 @@ export function scrubCommand(command: string, rest: string[], config: ConfigLaye
 	if (command === "show-archive") return showArchive(rest, config, d);
 	if (command === "show-snapshot") return showSnapshot(rest, config, d);
 	if (command === "retire") return retire(rest, config, d);
-	if (command === "waive") return waive(rest, config, d);
+	if (command === "waive") return await waive(rest, config, d);
 	throw new Error(
 		`unknown scrub command "${command}" (expected "reset", "import", "resume", "resolve", "show-archive", "show-snapshot", "lock-clear", "retire" or "waive")`
 	);
