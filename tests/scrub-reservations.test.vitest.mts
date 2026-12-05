@@ -422,7 +422,32 @@ describe("reserve", () => {
 		expect(outcome.audit).toMatchObject({ action: "reserve", scrubId: "scrub-1", session: "sess-1" });
 	});
 
-	it("the share shrinks when a session is already live, and rides on the reservation", async () => {
+	it("the share is what the live sessions left, and rides on the reservation (round-2 item 9)", async () => {
+		const h = harness();
+		h.seed({
+			...emptyScrubState(T0),
+			scrubs: {
+				other: {
+					scrubId: "other",
+					tokenHash: "h",
+					holdingLock: null,
+					chains: [
+						chainFixture({
+							oldId: 12,
+							oldName: "example-org/other",
+							agent: "repo",
+							sessions: [{ openedAt: iso(T0), expiresAt: iso(T0 + 600_000), declared: {}, remaining: {}, globalShare: 300 }]
+						})
+					]
+				}
+			}
+		});
+		const out = (await h.call(h.reserveArgs(), h.caller)) as { detail: Record<string, unknown> };
+		expect(out.detail.globalShare).toBe(200); // 500 - the 300 the live session holds
+		expect(h.readState().reservation!.globalShare).toBe(200);
+	});
+
+	it("a reserve is refused when the live sessions have committed the whole cap", async () => {
 		const h = harness();
 		h.seed({
 			...emptyScrubState(T0),
@@ -442,9 +467,8 @@ describe("reserve", () => {
 				}
 			}
 		});
-		const out = (await h.call(h.reserveArgs(), h.caller)) as { detail: Record<string, unknown> };
-		expect(out.detail.globalShare).toBe(250); // 500 / (1 live + this one)
-		expect(h.readState().reservation!.globalShare).toBe(250);
+		await expect(h.call(h.reserveArgs(), h.caller)).rejects.toThrow(/hourly write cap is fully committed by 1 live session/);
+		expect(h.readState().reservation).toBeNull(); // nothing was reserved
 	});
 
 	it("the consuming reserve kinds refuse on their arguments, with their context", async () => {
