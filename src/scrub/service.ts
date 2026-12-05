@@ -6305,9 +6305,10 @@ export class ScrubService implements ScrubVerbs {
 			const archived = this.store.readArchive(scope.chain.oldName)?.issues.find((i) => i.originalNumber === original);
 			if (!archived)
 				throw new ScrubRefusal(`issue #${original}'s original is not in the archive — holding_delete records it first`, { scrub: context });
-			if (archived.state !== "open" && archived.state !== "closed")
-				throw new ScrubRefusal(`issue #${original}'s archived state ("${archived.state}") is not settable`, { scrub: context });
-			write = () => this.gh.setIssueState(scope.chain.oldName, landed.landedNumber, archived.state as "open" | "closed");
+			const state = archived.state;
+			if (state !== "open" && state !== "closed")
+				throw new ScrubRefusal(`issue #${original}'s archived state ("${state}") is not settable`, { scrub: context });
+			write = () => this.gh.setIssueState(scope.chain.oldName, landed.landedNumber, state);
 		} else if (field === "lock" || field === "pin") {
 			// Lock and pin come from the snapshot's per-issue state, nothing else (§4c).
 			if (rawArgs.value !== undefined)

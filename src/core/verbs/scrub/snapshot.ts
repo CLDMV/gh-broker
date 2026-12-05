@@ -31,6 +31,7 @@
 
 import type { Octokit } from "@octokit/core";
 import { gql, gqlArray, gqlObject, gqlOptional, recordOf, req, withSignal, type Endpoints, type SignalOption } from "./rest.ts";
+import { isLockReason, type LockReason } from "./lock-reason.ts";
 
 export interface SnapshotRead {
 	kinds: {
@@ -49,7 +50,7 @@ export interface SnapshotRead {
 		actions: unknown;
 	};
 	/** Per-issue lock and pin state, by number. */
-	issueState: Record<string, { locked: boolean; pinned: boolean; activeLockReason: string | null }>;
+	issueState: Record<string, { locked: boolean; pinned: boolean; activeLockReason: LockReason | null }>;
 	/** The org secrets and variables whose selected-repos list held the repo. */
 	orgSecretAccess: { actions: string[]; dependabot: string[]; variables: string[] };
 }
@@ -265,7 +266,7 @@ export async function readSnapshot(
 		const number = gqlOptional(issueRecord, "number");
 		if (typeof number === "number") pinned.add(number);
 	}
-	const issueState: Record<string, { locked: boolean; pinned: boolean; activeLockReason: string | null }> = {};
+	const issueState: Record<string, { locked: boolean; pinned: boolean; activeLockReason: LockReason | null }> = {};
 	for (const item of issues) {
 		const issue = recordOf(item);
 		if (!issue || typeof issue.number !== "number" || issue.pull_request !== undefined) continue;
@@ -273,10 +274,12 @@ export async function readSnapshot(
 		// carry `locked` (and active_lock_reason) directly
 		// (https://docs.github.com/en/rest/issues/issues#list-repository-issues).
 		const activeLockReason = issue.active_lock_reason;
+		// A reason outside GitHub's own list reads as null — nothing foreign reaches the
+		// store, and nothing foreign ever reaches the PATCH (round-3 item 5).
 		issueState[String(issue.number)] = {
 			locked: issue.locked === true,
 			pinned: pinned.has(issue.number),
-			activeLockReason: typeof activeLockReason === "string" ? activeLockReason : null
+			activeLockReason: isLockReason(activeLockReason) ? activeLockReason : null
 		};
 	}
 
