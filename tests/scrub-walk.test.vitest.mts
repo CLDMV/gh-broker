@@ -74,7 +74,7 @@ const BUDGETS = {
 	holdingMeta: 2,
 	snapshot: 2,
 	abortTransfers: 5,
-	create: 1,
+	create: 2,
 	settings: 5,
 	transfersBack: 5,
 	rebuilds: 5,

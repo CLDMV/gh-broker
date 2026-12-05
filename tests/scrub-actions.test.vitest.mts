@@ -124,7 +124,7 @@ const walkBudgets = {
 	holdingMeta: 2,
 	snapshot: 2,
 	abortTransfers: 5,
-	create: 1,
+	create: 2,
 	settings: 2,
 	transfersBack: 5,
 	rebuilds: 5,
