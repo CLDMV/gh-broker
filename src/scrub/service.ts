@@ -754,8 +754,9 @@ export class ScrubService implements ScrubVerbs {
 						`${fullName} already has an unfinished scrub chain (scrub ${clash.scrubId}) and it is halted: ${clash.chain.halt.reason} — nothing was reserved.`,
 						{ scrub: { action: "reserve", target: fullName } }
 					);
+				const pcWindow = clash?.chain.phase === "deleted" && clash.chain.create.attempted !== null && clash.chain.create.confirmed === null;
 				throw new ScrubRefusal(
-					`${fullName}${identity ? ` (id ${identity.id})` : ""} already has an unfinished scrub chain (scrub ${clash?.scrubId}, phase ${clash?.chain.phase}) — one unfinished chain per repo. Nothing was reserved.`,
+					`${fullName}${identity ? ` (id ${identity.id})` : ""} already has an unfinished scrub chain (scrub ${clash?.scrubId}, phase ${clash?.chain.phase})${pcWindow ? " — its create is attempted and not proven yet (PC): only a continuation of that chain may open, and its session may run only the repo_create retry" : ""} — one unfinished chain per repo. Nothing was reserved.`,
 					{ scrub: { action: "reserve", target: fullName } }
 				);
 			}
@@ -1691,6 +1692,21 @@ export class ScrubService implements ScrubVerbs {
 			throw new ScrubRefusal(`the chain is halted: ${scope.chain.halt.reason}`, {
 				scrub: { action, scrubId: scope.scrub.scrubId, chain: scope.chain.oldName, target: scope.chain.oldName }
 			});
+		// PC (design §4c, the continuation exception): while the chain is in `deleted` with
+		// its create attempted and not proven, the session this continuation opened may run
+		// ONLY the repo_create retry — it proves the create or halts the chain. Everything
+		// else is refused here, with what is allowed said plainly (round-3, PC answer A).
+		if (
+			scope.chain.phase === "deleted" &&
+			scope.chain.create.attempted !== null &&
+			scope.chain.create.confirmed === null &&
+			action !== "repo_create" &&
+			action !== "session_open"
+		)
+			throw new ScrubRefusal(
+				"the chain's create is attempted and not proven yet (PC) — the only action this session may run is the repo_create retry; a halt ends the exception",
+				{ scrub: { action, scrubId: scope.scrub.scrubId, chain: scope.chain.oldName, target: scope.chain.oldName } }
+			);
 		return scope;
 	}
 
