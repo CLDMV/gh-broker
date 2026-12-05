@@ -183,6 +183,7 @@ function harness(seedState: ScrubState | undefined = scrubFixture([chainFixture(
 		deleteHoldingMarker: vi.fn(async () => {}),
 		repoDelete: vi.fn(async () => {}),
 		repoFacts: vi.fn(async () => ({ id: 42, fullName: "example-org/repo", private: true, createdAt: iso(T0), description: null })),
+		setRepoMeta: vi.fn(async () => {}),
 		quietRepo: vi.fn(async () => {}),
 		repoCreate: vi.fn(async () => ({ id: 42, fullName: "example-org/repo" })),
 		issueAt: vi.fn(async () => undefined), // every number is free: the walk proceeds
