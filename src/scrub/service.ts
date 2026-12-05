@@ -3455,7 +3455,8 @@ export class ScrubService implements ScrubVerbs {
 		caller: Caller,
 		action: string,
 		context: ScrubAudit,
-		newId: number
+		newId: number,
+		adopted = false
 	): Promise<ScrubCallOutcome> {
 		const chain = scope.chain;
 		await this.store.run(() => {
@@ -3492,7 +3493,7 @@ export class ScrubService implements ScrubVerbs {
 			this.writeChain(state, scope2.scrub.scrubId, { ...scope2.chain, phase: "created" });
 		});
 		return {
-			result: { created: chain.oldName, repoId: newId, phase: "created", nextNumber: 1 },
+			result: { created: chain.oldName, repoId: newId, phase: "created", nextNumber: 1, ...(adopted ? { adopted: true } : {}) },
 			audit: { ...context, target: `${chain.oldName} (id ${newId})` }
 		};
 	}
@@ -3557,7 +3558,7 @@ export class ScrubService implements ScrubVerbs {
 		if (chain.newId !== null && chain.create.confirmed !== null && identity.id === chain.newId) {
 			// Already proven (the proven record landed, the created one did not): the repo
 			// IS the chain's — finish the quieting and the description restore.
-			return this.provenCreate(scope, caller, action, context, identity.id);
+			return this.provenCreate(scope, caller, action, context, identity.id, true);
 		}
 		if (identity.id === chain.oldId) throw await halt("it is the chain's old repo, which the delete confirmed gone");
 		if (chain.newId !== null && identity.id !== chain.newId)
@@ -3601,7 +3602,7 @@ export class ScrubService implements ScrubVerbs {
 		// The adoption charges nothing: the uncertain attempt that produced this repo
 		// already spent the op, and the create budget is 1 — a second spend would make the
 		// recovery unreachable (design #291 §4c, the uncertain-outcome retry).
-		return this.provenCreate(scope, caller, action, context, identity.id);
+		return this.provenCreate(scope, caller, action, context, identity.id, true);
 	}
 
 	/**

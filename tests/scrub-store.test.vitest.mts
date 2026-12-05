@@ -340,7 +340,8 @@ function cliDeps(dir: string, now: number, hooks: { rename?: (from: string, to: 
 			holdingMarkerRead: async () => undefined,
 			holdingMarkerWrite: async (content, sha) => {
 				markerWrites.push([content, sha]);
-			}
+			},
+			identity: async () => undefined
 		}
 	};
 }

@@ -58,12 +58,12 @@ describe("the typed REST bridge is binding", () => {
 		const LITERAL_SITES: Array<{ file: string; line: number; reason: string }> = [
 			{
 				file: "src/scrub/github.ts",
-				line: 693,
+				line: 702,
 				reason: "the lock reason is one of GitHub's own documented values (the snapshot read it from the issue object)"
 			},
 			{
 				file: "src/scrub/service.ts",
-				line: 6173,
+				line: 6260,
 				reason: "the archive state passed the open/closed guard on the line above"
 			},
 			{
