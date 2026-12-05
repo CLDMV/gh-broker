@@ -66,7 +66,7 @@ describe("the typed REST bridge is binding", () => {
 			},
 			{
 				file: "src/core/verbs/scrub/rest.ts",
-				text: "octokit.request as <R2 extends keyof Endpoints>(",
+				text: 'octokit.request as <R2 extends keyof Endpoints>( route: R2, params: Endpoints[R2]["parameters"] & SignalOption ) => Promise<Endpoints[R2]["response"]>',
 				reason:
 					"the typed bridge: octokit.request's overload map cannot express the generic (route, params) => response shape this wrapper gives the seams"
 			},
@@ -92,6 +92,10 @@ describe("the typed REST bridge is binding", () => {
 				reason: "the destruction walk's collect: the same generic spread as collectList"
 			}
 		];
+		// The cast's EXACT text, whitespace-normalized (round-4 L1): a prefix would exempt a
+		// longer cast that only begins with the named one, and the normalization identifies
+		// the multi-line sites by their single-line form without pinning the file's formatting.
+		const flat = (s: string): string => s.replaceAll(/\s+/g, " ");
 		const seamFiles = walk(SEAM_DIRS[0]).concat(walk(SEAM_DIRS[1]));
 		for (const file of seamFiles) {
 			const rel = relative(process.cwd(), file).replaceAll("\\", "/");
@@ -108,9 +112,7 @@ describe("the typed REST bridge is binding", () => {
 					const text = node.getText(sf);
 					if (!isConst) casts.push(text);
 					const line = sf.getLineAndCharacterOfPosition(node.getStart(sf)).line + 1;
-					// The match is the cast's EXACT text (round-4 L1): a prefix would exempt a
-					// longer cast that only begins with the named one.
-					const named = !isConst && NAMED_SITES.find((site) => site.file === rel && text === site.text);
+					const named = !isConst && NAMED_SITES.find((site) => site.file === rel && flat(text) === flat(site.text));
 					if (!isConst && !named)
 						violations.push(`${rel}:${line}: as-cast \`${text.slice(0, 80)}\` — not \`as const\` and not a named site`);
 				} else if (ts.isTypeAssertionExpression(node)) {
@@ -120,7 +122,7 @@ describe("the typed REST bridge is binding", () => {
 					const line = sf.getLineAndCharacterOfPosition(node.getStart(sf)).line + 1;
 					const text = node.getText(sf);
 					casts.push(text);
-					const named = NAMED_SITES.find((site) => site.file === rel && text === site.text);
+					const named = NAMED_SITES.find((site) => site.file === rel && flat(text) === flat(site.text));
 					if (!named) violations.push(`${rel}:${line}: non-null assertion \`${text.slice(0, 80)}\` — narrow or throw instead`);
 				}
 				ts.forEachChild(node, visit);
@@ -130,13 +132,13 @@ describe("the typed REST bridge is binding", () => {
 			// file's own AST must carry a cast with the site's EXACT text, and the expected
 			// count per file keeps the list from drifting silently.
 			const perFile = new Map<string, number>();
-			for (const site of NAMED_SITES) perFile.set(site.file, (perFile.get(site.file) ?? 0) + 1);
+			for (const site of NAMED_SITES.filter((s) => s.file === rel)) perFile.set(site.file, (perFile.get(site.file) ?? 0) + 1);
 			for (const [file, expected] of perFile) {
-				const present = NAMED_SITES.filter((s) => s.file === file).filter((s) => casts.some((text) => text === s.text)).length;
+				const present = NAMED_SITES.filter((s) => s.file === file).filter((s) => casts.some((text) => flat(text) === flat(s.text))).length;
 				if (present < expected)
 					violations.push(
 						`${file}: ${expected - present} named cast(s) are gone (${NAMED_SITES.filter((s) => s.file === file)
-							.filter((s) => !casts.some((text) => text === s.text))
+							.filter((s) => !casts.some((text) => flat(text) === flat(s.text)))
 							.map((s) => s.text.slice(0, 50))
 							.join("; ")}) — prune the site from the gate`
 					);

@@ -1100,7 +1100,8 @@ async function pullCountOf(octokit: Octokit, owner: string, repo: string, signal
 			...withSignal(signal)
 		});
 		const data = Array.isArray(res.data) ? res.data : [];
-		if (data.some((item) => typeof (item as { number?: unknown }).number === "number")) return 1;
+		const hasNumber = (v: unknown): v is { number: unknown } => typeof v === "object" && v !== null && "number" in v;
+		if (data.some(hasNumber)) return 1;
 		if (data.length < 100) return 0;
 	}
 }
