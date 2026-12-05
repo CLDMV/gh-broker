@@ -230,11 +230,13 @@ export async function driveChain(drive: Drive, opts: { stopBefore?: string; skip
 
 	if (opts.stopBefore === "repo_create") return;
 
-	// The rebuild: the issue lands as #1 on the new repo.
+	// The rebuild: the issue lands as #1 on the new repo. The body is deliberately LONG
+	// (round-5 L11): the walk marker lands after it, so the body scan's coverage of a
+	// long body's end is real.
 	const rebuilt = await call(client, "issue_rebuild", {
 		original_number: 1,
 		title: "the one issue",
-		body: "the body",
+		body: `rebuild body: ${"the long walk of the issue body goes on and on and on and on and on ".repeat(30)}END-OF-LONG-BODY`,
 		scrubToken: SCRUB_TOKEN
 	});
 	if (!rebuilt.ok) throw new Error(`issue_rebuild refused: ${rebuilt.error}`);

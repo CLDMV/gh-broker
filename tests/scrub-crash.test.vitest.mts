@@ -807,7 +807,11 @@ describe("the test hooks are gated (round-2 item 6)", () => {
 			await expect(awaitSockets(daemon)).rejects.toThrow(/the daemon exited before listening/);
 			const lines = daemon.lines.join("\n");
 			expect(lines).toMatch(/no agents registered/); // the group-file override was ignored
-			// The id resolution never hit the fake (the API base override was ignored —
+			// The id resolution actually RAN against the real GitHub (round-6 M2: a positive
+			// signal, so an empty scrub-read list can't just mean the daemon exited first):
+			// its failure against the fake token is the unresolved line the daemon prints.
+			expect(lines).toMatch(/could not be resolved to repo ids/);
+			// And no id resolution ever hit the fake (the API base override was ignored —
 			// asserted without depending on any live call's outcome).
 			const scrubReads = fake.requests.filter((r) => r.startsWith("GET /repos/example-org/example"));
 			expect(scrubReads).toEqual([]);

@@ -272,6 +272,9 @@ describe("the two-agent e2e over real sockets (design #291 §9)", () => {
 			const bodies = fake.requests.filter((r) => /POST|PATCH|PUT|DELETE/i.test(r));
 			expect(bodies.length).toBeGreaterThan(0);
 			expect(bodies.some((b) => b.includes("the one issue"))).toBe(true); // the long body is in the scan
+			// And the END is scanned: the recorded rebuild PATCH carries both the long body's
+			// tail and the walk marker that follows it.
+			expect(bodies.some((b) => b.includes("END-OF-LONG-BODY") && b.includes("repo-scrub rebuild"))).toBe(true);
 			for (const body of bodies) expect(body).not.toContain(nonce);
 
 			await b.close();
