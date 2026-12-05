@@ -231,6 +231,29 @@ describe("the store file", () => {
 		}
 	});
 
+	it("a proven chain round-trips with and without proofId (round-9 M1)", () => {
+		const withProof = deepState();
+		const chain = withProof.scrubs!["scrub-1"]!.chains[0]!;
+		chain.create.confirmed = "2026-12-01T12:00:00.000Z";
+		chain.create.proofId = "a1b2c3d4e5f6";
+		const parsed = parseScrubState(withProof);
+		expect(parsed).toBeDefined();
+		expect(parsed!.scrubs!["scrub-1"]!.chains[0]!.create.proofId).toBe("a1b2c3d4e5f6");
+		// And without it: a chain proven before proofId existed still parses, with the
+		// field left undefined (undefined === undefined compares equal in the CAS).
+		const withoutProof = deepState();
+		const chain2 = withoutProof.scrubs!["scrub-1"]!.chains[0]!;
+		chain2.create.confirmed = "2026-12-01T12:00:00.000Z";
+		expect((chain2.create as { proofId?: string }).proofId).toBeUndefined();
+		const parsed2 = parseScrubState(withoutProof);
+		expect(parsed2).toBeDefined();
+		expect(parsed2!.scrubs!["scrub-1"]!.chains[0]!.create.proofId).toBeUndefined();
+		// A non-string proofId rejects the file (fail closed).
+		const badProof = deepState();
+		(badProof.scrubs!["scrub-1"]!.chains[0]!.create as { proofId?: unknown }).proofId = 42;
+		expect(parseScrubState(badProof)).toBeUndefined();
+	});
+
 	it("accepts a fully populated store and rejects an unknown phase or an empty open scrubId", () => {
 		expect(parseScrubState(deepState())).toBeDefined();
 		const badPhase = deepState();
