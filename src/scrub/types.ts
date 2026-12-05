@@ -177,6 +177,12 @@ export interface ChainRecord {
 	create: {
 		attempted: string | null;
 		confirmed: string | null;
+		/** Round-9 M1: the stage-one write's unique id (random hex per call), beside the
+		 * confirmed time. The settled compare-and-set uses it: two stage-one writes can
+		 * share a millisecond, so the timestamp alone cannot tell them apart. Optional so
+		 * a chain proven before this change still parses (undefined === undefined
+		 * compares equal; the in-process guard is the first line anyway). */
+		proofId?: string;
 		/** Every create attempt (design #291 §4, PC): the durable `attempted` time and the
 		 * 128-bit nonce whose marker the create carried. Append-only; the adoption matches
 		 * the repo's description against one of these and its window. */
@@ -384,12 +390,15 @@ const isStampable = (
 ): v is {
 	attempted: string | null;
 	confirmed: string | null;
+	proofId?: string;
 	retries?: number;
 	/** Not validated here — the create attempts have their own guard at the call site. */
 	attempts?: unknown;
 } =>
 	(v.attempted === null || isIso(v.attempted)) &&
 	(v.confirmed === null || isIso(v.confirmed)) &&
+	// Round-9 M1: optional, so a state file proven before proofId existed still parses.
+	(v.proofId === undefined || typeof v.proofId === "string") &&
 	(v.retries === undefined || isCount(v.retries));
 /** The create attempts' shape (design #291 §4, PC): an ISO time and a non-empty nonce,
  * or the file is corrupt (fail closed). */
@@ -562,6 +571,7 @@ function parseChain(v: unknown): ChainRecord | undefined {
 		create: {
 			attempted: v.create.attempted,
 			confirmed: v.create.confirmed,
+			...(v.create.proofId !== undefined ? { proofId: v.create.proofId } : {}),
 			...(v.create.retries !== undefined ? { retries: v.create.retries } : {}),
 			...(v.create.attempts !== undefined ? { attempts: v.create.attempts } : {})
 		},
