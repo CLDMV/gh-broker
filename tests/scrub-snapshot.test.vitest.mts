@@ -224,6 +224,19 @@ describe("the snapshot read", () => {
 		expect(pages).toBe(52); // 51 full pages plus the short one
 	});
 
+	it("an active_lock_reason outside GitHub's own values reads as null (round-3 item 5)", async () => {
+		const routes: Record<string, unknown> = {
+			...BASE,
+			"GET /repos/{owner}/{repo}/issues": [
+				{ number: 1, locked: true, active_lock_reason: "off-topic" }, // a real value: kept
+				{ number: 2, locked: true, active_lock_reason: "because" } // a foreign string: null
+			]
+		};
+		const snap = await readSnapshot(octokit(routes), "example-org", "repo", 11);
+		expect(snap.issueState["1"]).toEqual({ locked: true, pinned: false, activeLockReason: "off-topic" });
+		expect(snap.issueState["2"]).toEqual({ locked: true, pinned: false, activeLockReason: null });
+	});
+
 	it("a MISSING pinnedIssues is a failed read too (a throw, never an all-unpinned snapshot)", async () => {
 		const routes: Record<string, unknown> = { ...BASE };
 		routes["POST /graphql"] = { data: { repository: {} } }; // no pinnedIssues field at all
