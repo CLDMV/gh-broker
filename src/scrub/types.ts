@@ -185,9 +185,10 @@ export interface ChainRecord {
 	/** The chain's halt, if any (design #291 §4c): every action but session_status is
 	 * refused until root resumes with --accept-shift or --after-squat. */
 	halt: HaltRecord | null;
-	/** The per-chain marker nonce (design #291 §4c, Number-consuming actions): the broker
-	 * appends it to every rebuild and placeholder body, so a body from the agent cannot
-	 * fake a marker. Stored in the 0600 store like the scrub token's hash. */
+	/** The per-chain marker nonce (design #291 §4c, Number-consuming actions): the HMAC
+	 * key for every walk marker's authenticator (rebuild, placeholder, comment). It never
+	 * appears in any body or request — the authenticator does. Stored in the 0600 store
+	 * like the scrub token's hash. */
 	nonce: string;
 	/** The number a number-consuming action has claimed and is calling upstream for (the
 	 * concurrency guard for the walk): set under the mutex with the spend, cleared on the

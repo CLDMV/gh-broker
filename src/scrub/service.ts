@@ -781,15 +781,28 @@ export class ScrubService implements ScrubVerbs {
 				this.limits.hourlyWriteCap,
 				continuation && chain ? { scrubId, chainOldId: chain.oldId } : undefined
 			);
-			// The session's own floor (round-3 item 8): the share that fits its declared
-			// writes within maxSeconds — the capSeconds term of the length formula never
-			// exceeds the clamp, so the session can actually finish.
+			// The session's own floor (round-3 item 8, round-4 L7): the smallest share whose
+			// length formula still fits maxSeconds — the share-dependent term inverted with
+			// the FIXED waits and the MARGIN included. A session with no declared writes
+			// needs no share; a plan whose pacing or fixed waits alone exceed the budget
+			// fits no share at all.
 			const budgetSum = Object.values(budgets).reduce((a, b) => a + b, 0);
-			const minShare = Math.ceil((budgetSum * 3600) / this.limits.maxSeconds);
+			const fixedWaits =
+				remainingReservations(chain) * (this.limits.cooldownSeconds + this.limits.reservationSeconds + 30) +
+				this.limits.onboardingAllowanceSeconds;
+			const budgetSeconds = this.limits.maxSeconds / (1 + this.limits.marginPercent / 100) - fixedWaits;
+			const minShare =
+				budgetSum === 0
+					? 0
+					: budgetSeconds <= 0 || budgetSum * this.limits.pacingSeconds > budgetSeconds
+						? Number.POSITIVE_INFINITY
+						: Math.ceil((budgetSum * 3600) / budgetSeconds);
 			const share = globalShare(this.limits.hourlyWriteCap, live, minShare);
 			if (share === undefined)
 				throw new ScrubRefusal(
-					`the broker's hourly write cap cannot give this session its ${minShare}/h floor (the cap minus the ${live.length} live session(s)' shares is ${this.limits.hourlyWriteCap - live.reduce((a, b) => a + b, 0)}/h) — wait for one to expire, shrink the plan, or have root raise the cap`,
+					Number.isFinite(minShare)
+						? `the broker's hourly write cap cannot give this session its ${minShare}/h floor (the cap minus the ${live.length} live session(s)' shares is ${this.limits.hourlyWriteCap - live.reduce((a, b) => a + b, 0)}/h) — wait for one to expire, shrink the plan, or have root raise the cap`
+						: "the chain's remaining reservations and the margin already exceed maxSeconds — no share can fit; finish or retire a chain, or have root raise maxSeconds",
 					{ scrub: { action: "reserve" } }
 				);
 			const length = sessionLengthSeconds(budgets, remainingReservations(chain), share, this.limits);
@@ -2936,10 +2949,11 @@ export class ScrubService implements ScrubVerbs {
 	 * phase (moved-out, zero issues with PRs excluded — closed issues count too, the
 	 * snapshot present), the destruction set (not grown), npm (a provenance repo needs its
 	 * ack recorded). Then the code, `attempted`, the paced TOCTOU re-check, the DELETE —
-	 * addressed by the id-resolved current name — and `confirmed`; a 404 on the DELETE is
-	 * not confirmation: the record confirms only when the repo with the old id is really
-	 * gone (GET /repositories/{oldId}), and a failed delete with the repo still there
-	 * allows one retry with a fresh reservation.
+	 * addressed by the recorded name — and `confirmed`; a 404 on the DELETE is not
+	 * confirmation: the record confirms only when the name reads gone (a rename follows
+	 * the old name's redirect with the same id; a different id at the name refuses, M-E),
+	 * and a failed delete with the repo still there allows one retry with a fresh
+	 * reservation.
 	 */
 	private async repoDelete(rawArgs: Record<string, unknown>, caller: Caller): Promise<ScrubCallOutcome> {
 		const action = "repo_delete";

@@ -78,10 +78,6 @@ export interface EnvironmentConfig {
 export interface ScrubGithub {
 	/** The repo's identity, or undefined when there is no such repo (404). Throws on any other failure. */
 	identity(fullName: string): Promise<RepoIdentity | undefined>;
-	/** The repo's identity by NUMERIC ID (GET /repositories/{id} — the docs' "Get a
-	 * repository using the repository ID"), or undefined when there is no repo with that id
-	 * (404 — the id is gone, however the names have moved). The response's full_name is the
-	 * repo's CURRENT name, renames included. Throws on any other failure. */
 	/** The highest issue/PR number (0 when none). Throws on a failed request. */
 	maxIssueNumber(fullName: string): Promise<number>;
 	/** The destruction set (unread fields stay null). `repoId` selects the org secrets whose
@@ -94,9 +90,10 @@ export interface ScrubGithub {
 	 * issues behind would destroy them), PRs excluded, and the lowest issue's number (a
 	 * transfer-out picks it). Throws on a failed or over-cap read. */
 	allIssues(fullName: string): Promise<{ count: number; lowest: number | undefined }>;
-	/** The repo's PR count, open and closed (design #291 §4c, PC's adoption: the emptiness
-	 * is zero issues AND PRs — the issues read deliberately skips PRs, which §5's
-	 * zero-issue delete check wants). */
+	/** Whether the repo has any PR, open or closed — 1 when it does, 0 when it does not
+	 * (the read stops at the first PR; design #291 §4c, PC's adoption: the emptiness is
+	 * zero issues AND PRs — the issues read deliberately skips PRs, which §5's zero-issue
+	 * delete check wants). */
 	pullCount(fullName: string): Promise<number>;
 	/** An issue's node id, its repository's numeric database id and its creation time (the
 	 * adoption key). design #291 §4b: the broker reads the node and requires its repository
@@ -112,15 +109,9 @@ export interface ScrubGithub {
 	 * repository's numeric database id. Undefined when the node does not resolve (GraphQL
 	 * errors or no data — the fallback search decides then). Network failures throw. */
 	issueNodeById(nodeId: string): Promise<{ nodeId: string; number: number; repoDatabaseId: number } | undefined>;
-	/** Transfer an issue BY NODE id back to the chain's old repo, resolved from the OLD
-	 * REPO's id: GET /repositories/{oldRepoId} gives the id's current name (a rename
-	 * follows, a squatter at the old name does not matter), its node id is resolved from
-	 * that, and only then does the mutation run — the transfer can never land on a repo
-	 * other than the one the id names. The response carries the issue's number in the
-	 * destination and the destination's current full name. Throws on a failed request. */
 	/** The transfer back lands on the DESTINATION NAME the caller resolved (the live
 	 * repo at the chain's name, its id already compared): the destination's node id is
-	 * resolved from the name and the mutation names it. */
+	 * resolved from the name and the mutation names it. Throws on a failed request. */
 	transferNode(nodeId: string, destFullName: string): Promise<{ number: number; fullName: string }>;
 	/** The holding issue a transfer-out left behind, found by the fallback search: the
 	 * issue on the holding repo whose timeline carries a TransferredEvent whose
@@ -1097,7 +1088,8 @@ async function allIssuesOf(
  * zero PRs as much as zero issues), paginated like allIssuesOf. The REST pulls list's
  * item shape is not read beyond its number, so the count stays a count. */
 async function pullCountOf(octokit: Octokit, owner: string, repo: string, signal: { signal?: AbortSignal } | undefined): Promise<number> {
-	let count = 0;
+	// The only consumer is the adoption's zero-check, so the walk stops at the FIRST PR
+	// (round-4 L8): a repo with PRs reads 1, an empty one 0 — no page walk past the answer.
 	for (let page = 1; ; page++) {
 		const res = await req(octokit, "GET /repos/{owner}/{repo}/pulls", {
 			owner,
@@ -1108,8 +1100,8 @@ async function pullCountOf(octokit: Octokit, owner: string, repo: string, signal
 			...withSignal(signal)
 		});
 		const data = Array.isArray(res.data) ? res.data : [];
-		for (const item of data) if (typeof item.number === "number") count++;
-		if (data.length < 100) return count;
+		if (data.some((item) => typeof (item as { number?: unknown }).number === "number")) return 1;
+		if (data.length < 100) return 0;
 	}
 }
 
@@ -1198,8 +1190,6 @@ async function transferNodeBack(
 	return { number, fullName: destFullName };
 }
 
-/** GET a repo by its numeric id (GET /repositories/{id}), or undefined when there is none
- * (404). Any other failure propagates. */
 /** Where an issue node lives now: node(id) resolved
  * (https://docs.github.com/en/graphql/reference/objects#node), with the issue's number
  * and its repository's numeric database id. GraphQL errors or no data return undefined
