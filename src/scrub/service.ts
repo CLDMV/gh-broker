@@ -732,7 +732,10 @@ export class ScrubService implements ScrubVerbs {
 				throw new ScrubRefusal(`scrub ${scrubId} already exists with a different scrub token`, {
 					scrub: { action: "reserve", target: fullName }
 				});
-			const live = liveShares(state, now);
+			// A continuation does not compete with its own chain: the chain's live sessions are
+			// superseded by it, so they do not count against the share it inherits (round-2
+			// item 9's floor would otherwise refuse every crash recovery).
+			const live = liveShares(state, now, continuation ? chain?.oldId : undefined);
 			const share = globalShare(this.limits.hourlyWriteCap, live, 1);
 			if (share === undefined)
 				throw new ScrubRefusal(

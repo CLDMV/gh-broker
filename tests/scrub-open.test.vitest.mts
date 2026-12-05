@@ -458,8 +458,10 @@ describe("session_open consumes a code and opens the chain", () => {
 		await expect(h.call(args, h.caller)).resolves.toBeTruthy();
 		expect(h.readState().scrubs!["scrub-1"]!.chains[0]!.maxNumber).toBe(7);
 		// A failed maxNumber read: the code was already spent (it ran first), and the
-		// reservation voids. Past the first consume's cooldown first.
-		h.clock.t = T0 + 30_000 + 120_000 + 1;
+		// reservation voids. Past the first consume's cooldown — and past the first
+		// session's own expiry, so its hold on the write cap is gone and the second repo's
+		// reserve is not refused (round-2 item 9).
+		h.clock.t = T0 + 30_000 + 4_965_000 + 1;
 		// A second repo (the one-chain rule keeps the first repo's chain exclusive).
 		(h.github.identity as ReturnType<typeof vi.fn>).mockImplementation(async (fullName: string) =>
 			fullName === "example-org/repo"
