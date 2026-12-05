@@ -376,9 +376,12 @@ export class FakeGitHub {
 	private route(method: string, pathname: string, bodyRaw: string): { status?: number; body?: unknown } {
 		this.lastMiss = "";
 		const body = bodyRaw ? (JSON.parse(bodyRaw) as Record<string, unknown>) : {};
-		this.requests.push(`${method} ${pathname}`.slice(0, 120));
+		// Write requests record a compact body digest too: the nonce-scan test (round-4
+		// L11) asserts no body the broker sends carries the chain's secret nonce.
+		const bodyNote = bodyRaw && method !== "GET" ? ` ${JSON.stringify(body).slice(0, 400)}` : "";
+		this.requests.push(`${method} ${pathname}${bodyNote}`.slice(0, 520));
 		if (process.env.GH_BROKER_FAKE_TRACE === "1") console.error(`fake: ${method} ${pathname}`);
-		if (this.requests.length > 400) this.requests.splice(0, this.requests.length - 400);
+		if (this.requests.length > 4000) this.requests.splice(0, this.requests.length - 4000);
 		const p = pathname.split("/").filter(Boolean);
 		const seg = (i: number): string => decodeURIComponent(p[i] ?? "");
 		const repoOf = (i: number): FakeRepo | undefined => this.repos.get(`${seg(i)}/${seg(i + 1)}`.toLowerCase());

@@ -1006,6 +1006,42 @@ describe("root waive updates the holding marker on the walked→restored transit
 		]);
 	});
 
+	it("a 409 on the marker write re-reads and retries once (round-4 L10)", async () => {
+		const { dir, statePath, config } = caseDir();
+		write(statePath, waivedState());
+		const { d, markerWrites } = cliDeps(dir, 50_000);
+		// The branch marker is ours; the first PUT conflicts (a concurrent write landed),
+		// the retry (after the re-read) lands.
+		const marker = {
+			sha: "sha-1",
+			content: {
+				scrubId: "scrub-1",
+				tokenHash: "h",
+				user: "repo",
+				acquiredAt: "2026-12-01T12:04:00.000Z",
+				chains: [{ repo: "example-org/repo", phase: "walked" }]
+			}
+		};
+		(d as unknown as { holdingMarkerRead: () => Promise<unknown> }).holdingMarkerRead = () => Promise.resolve(marker);
+		let puts = 0;
+		(d as unknown as { holdingMarkerWrite: (c: unknown, s: string | undefined) => Promise<void> }).holdingMarkerWrite = async (
+			content: unknown,
+			sha: string | undefined
+		) => {
+			puts++;
+			if (puts === 1) throw Object.assign(new Error("conflict"), { status: 409 });
+			markerWrites.push([content as Record<string, unknown>, sha]);
+		};
+		// Both labels must be waived for the walked→restored move that writes the marker.
+		await expect(scrubCommand("waive", ["example-org/repo", "labels", "bug", "--reason", "r"], config, d)).resolves.toBe(0);
+		await expect(scrubCommand("waive", ["example-org/repo", "labels", "docs", "--reason", "r"], config, d)).resolves.toBe(0);
+		expect(puts).toBe(2); // the conflicting PUT, then the retry
+		expect(markerWrites).toHaveLength(1);
+		const [content, sha] = markerWrites[0]!;
+		expect(sha).toBe("sha-1"); // the retry carries the re-read sha
+		expect(content).toMatchObject({ chains: [{ repo: "example-org/repo", phase: "restored" }] });
+	});
+
 	it("the audit row is written even when the marker write throws (round-3 item 2)", async () => {
 		const { dir, statePath, config } = caseDir();
 		write(statePath, waivedState());

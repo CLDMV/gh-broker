@@ -546,17 +546,17 @@ describe("issue_rebuild", () => {
 		expect(h2.readState().scrubs!["scrub-1"]!.chains[0]!.halt).toMatchObject({ kind: "foreign" });
 	});
 
-	it("a marker copied from another KIND is not ours (round-3 item 9): the authenticator is bound to the kind", async () => {
+	it("a marker copied from another KIND is not ours (round-4 L4): the authenticator is bound to the kind", async () => {
 		const h = harness(scrubFixture([chainFixture({ movedOut: { "node-1": { originalNumber: 1, resolution: "in-holding" } } })]));
-		// The body carries a VALID authenticator — but for a PLACEHOLDER on #1, pasted onto
-		// a rebuild's number: the kind is part of the HMAC, so the rebuild pre-check
-		// refuses it.
+		// The body's SHAPE is a rebuild marker on #1 (the kind word matches, so the parse
+		// reaches the authenticator), but the authenticator is the VALID one computed for a
+		// PLACEHOLDER on #1, copied verbatim: only the HMAC compare can refuse this.
 		(h.github.issueAt as ReturnType<typeof vi.fn>).mockResolvedValue({
 			gone: false,
 			nodeId: "new-kind",
 			id: 907,
 			number: 1,
-			body: `the body\n\n<!-- repo-scrub placeholder example-org/repo 1 ${markerAuth("placeholder", "example-org/repo", 1)} -->`,
+			body: `the body\n\n<!-- repo-scrub rebuild example-org/repo 1 ${markerAuth("placeholder", "example-org/repo", 1)} -->`,
 			createdAt: iso(T0 + 60_000),
 			author: "repo-scrub"
 		});
