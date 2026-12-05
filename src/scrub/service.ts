@@ -739,8 +739,20 @@ export class ScrubService implements ScrubVerbs {
 					throw new ScrubRefusal(`the chain at ${fullName} belongs to agent ${chain.agent}, not ${caller.user}`, {
 						scrub: { action: "reserve", target: fullName }
 					});
+				// PC (design #291 §4c): a halted chain reserves nothing — any kind, continuations
+				// included; the recovery is root's resume, never a new reservation.
+				if (chain.halt)
+					throw new ScrubRefusal(`the chain is halted: ${chain.halt.reason} — nothing was reserved.`, {
+						scrub: { action: "reserve", scrubId, chain: chain.oldName, target: fullName }
+					});
 			} else if (found.length > 0) {
 				const clash = found[0];
+				// PC (design #291 §4c): the refusal names a halt when there is one.
+				if (clash?.chain.halt)
+					throw new ScrubRefusal(
+						`${fullName} already has an unfinished scrub chain (scrub ${clash.scrubId}) and it is halted: ${clash.chain.halt.reason} — nothing was reserved.`,
+						{ scrub: { action: "reserve", target: fullName } }
+					);
 				throw new ScrubRefusal(
 					`${fullName}${identity ? ` (id ${identity.id})` : ""} already has an unfinished scrub chain (scrub ${clash?.scrubId}, phase ${clash?.chain.phase}) — one unfinished chain per repo. Nothing was reserved.`,
 					{ scrub: { action: "reserve", target: fullName } }
@@ -852,6 +864,11 @@ export class ScrubService implements ScrubVerbs {
 				scrub: { action: "reserve", target: fullName }
 			});
 		const chainByName = this.findUnfinishedChain(scrub.chains, (c) => c.oldName.toLowerCase() === fullName.toLowerCase());
+		// PC (design #291 §4c): a halted chain reserves nothing — any kind.
+		if (chainByName?.halt)
+			throw new ScrubRefusal(`the chain is halted: ${chainByName.halt.reason} — nothing was reserved.`, {
+				scrub: { action: "reserve", scrubId: scrub.scrubId, chain: chainByName.oldName, target: fullName }
+			});
 		if (chainByName && chainByName.delete.attempted !== null && chainByName.delete.confirmed === null) {
 			// The crash path (design #291 §5, N9): the OLD REPO is looked up BY ID
 			// (GET /repositories/{oldId}) — a squatter at the old name is not the chain's
@@ -1452,6 +1469,12 @@ export class ScrubService implements ScrubVerbs {
 
 			// The code: one from the SCRUB seed, spent at once. The gate writes its own state
 			// first (§3a's order: OTP state, then the store, then GitHub). Every refusal — a
+			// PC (design #291 §4c): no code is ever spent against a halted chain — the halt
+			// check runs before the gate and voids the reservation here (inside the section).
+			const foundNow = identity ? this.findChains(state, fullName, identity.id) : this.findChains(state, fullName, -1);
+			const haltNow = (r2.continuation ? foundNow.find((f) => f.scrubId === r2.scrubId)?.chain : foundNow[0]?.chain) ?? undefined;
+			if (haltNow?.halt) this.voidHere(state, `the chain is halted: ${haltNow.halt.reason} — nothing was spent`, context);
+
 			// bad, spent or too-old code included — voids the reservation, and carries the
 			// gate's audit fields (otp: "single-use") onto the row.
 			let otpAudit: OtpAudit;
@@ -1496,11 +1519,11 @@ export class ScrubService implements ScrubVerbs {
 				if (mine.length > 1) refuseHere(`${mine.length} unfinished chains of scrub ${r2.scrubId} at ${fullName} — refusing fail closed`);
 				const foundChain = mineEntry.chain;
 				if (foundChain.agent !== caller.user) refuseHere(`the chain belongs to agent ${foundChain.agent}`);
-				// The uncertain create (attempted, its record never landed) is the one case
-				// where the live id may be neither the old nor the recorded new one: the
-				// broker's own POST landed but died before the write. repo_create's adoption
-				// verifies the live repo (created after the attempt, quieted) — refusing the
-				// session here would make that recovery unreachable (design §4c, N9's cousin).
+				// The uncertain create (attempted, not proven) is the one case where the
+				// live id may be neither the old nor the recorded new one: the broker's own
+				// POST landed but died before the record. repo_create's adoption verifies
+				// the live repo by its create marker — refusing the session here would make
+				// that recovery unreachable (design §4c, PC's uncertain outcome).
 				const createUncertain = foundChain.create.attempted !== null && foundChain.create.confirmed === null;
 				if (
 					identity &&
@@ -2980,6 +3003,9 @@ export class ScrubService implements ScrubVerbs {
 		}
 		// The code, then `attempted` (one durable write), then the TOCTOU re-check, then the
 		// DELETE, then `confirmed` (the consume rides on it).
+		// PC (design #291 §4c): the halt check runs before the code (a halt recorded since
+		// the reserve blocks the consume and voids it).
+		if (chain.halt) await this.voidAndRefuse(r.id, `the chain is halted: ${chain.halt.reason} — nothing was spent`, context);
 		const otpAudit = await this.authorizeConsuming(r.id, context, "repo_delete", otp, caller.user, Date.parse(r.createdAt));
 		await this.store.run(() => {
 			const state = this.mustRead();
@@ -3182,6 +3208,9 @@ export class ScrubService implements ScrubVerbs {
 		);
 		if (destructionGrown(r.destructionSet, destruction))
 			return refuse("the destruction set grew since the reserve — reserve again so the user sees the new set");
+		// PC (design #291 §4c): the halt check runs before the code (a halt recorded since
+		// the reserve blocks the consume and voids it).
+		if (chain.halt) await this.voidAndRefuse(r.id, `the chain is halted: ${chain.halt.reason} — nothing was spent`, context);
 		const otpAudit = await this.authorizeConsuming(r.id, context, "npm_ack", otp, caller.user, Date.parse(r.createdAt));
 		await this.store.run(() => {
 			const state = this.mustRead();

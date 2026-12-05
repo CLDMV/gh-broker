@@ -1092,12 +1092,26 @@ describe("repo_create (proven create)", () => {
 		await expect(h2.call(actionArgs({ action: "repo_create" }))).rejects.toThrow(/already recorded/);
 	});
 
-	it("the squatter in the window: a marker-less repo inside the attempt's window halts create-unproven", async () => {
+	it("the squatter in the window: a marker-less repo inside the attempt's window halts create-unproven, and nothing else can touch the chain", async () => {
 		const h = harness(
 			scrubFixture([deletedChain({ create: { attempted: iso(T0), confirmed: null, attempts: [{ at: iso(T0), nonce: NONCE }] } })])
 		);
-		// The create call timed out; a private, Actions-off, empty repo appeared at the
-		// name inside the window — with NO create marker. It is never adopted.
+		// The create call timed out; the recovery reserves a continuation first (the chain
+		// is not halted yet — the crash-recovery path), then a private, Actions-off, empty
+		// repo appears at the name inside the window — with NO create marker.
+		const reserved = (await h.call({
+			action: "reserve",
+			kind: "open",
+			owner: "example-org",
+			repo: "repo",
+			session: "sess-2",
+			scrubToken: "tok-1",
+			scrubId: "scrub-1",
+			budgets: { transfersOut: 5 },
+			continuation: true
+		})) as { detail: { reservation: { id: string; session: string } } };
+		const pendingId = reserved.detail.reservation.id;
+		expect(h.readState().reservation).not.toBeNull();
 		(h.github.identity as ReturnType<typeof vi.fn>).mockResolvedValue({ id: 99, fullName: "example-org/repo" });
 		(h.github.repoFacts as ReturnType<typeof vi.fn>).mockResolvedValue({
 			id: 99,
@@ -1109,6 +1123,7 @@ describe("repo_create (proven create)", () => {
 		});
 		(h.github.actionsEnabled as ReturnType<typeof vi.fn>).mockResolvedValue(false);
 		(h.github.allIssues as ReturnType<typeof vi.fn>).mockResolvedValue({ count: 0, lowest: undefined });
+		// The retry halts create-unproven: the repo is never adopted.
 		await expect(h.call(actionArgs({ action: "repo_create" }))).rejects.toThrow(
 			/is not the create marker of any recorded attempt.*create-unproven.*--after-squat/
 		);
@@ -1116,6 +1131,30 @@ describe("repo_create (proven create)", () => {
 		expect(chain.halt).toMatchObject({ kind: "squat" });
 		expect(chain.halt!.reason).toContain("(create-unproven)");
 		expect(chain.newId).toBeNull(); // never adopted
+
+		// While halted: a continuation reserve is refused...
+		await expect(
+			h.call({
+				action: "reserve",
+				kind: "open",
+				owner: "example-org",
+				repo: "repo",
+				session: "sess-3",
+				scrubToken: "tok-1",
+				scrubId: "scrub-1",
+				budgets: { transfersOut: 5 },
+				continuation: true
+			})
+		).rejects.toThrow(/the chain is halted: .*create-unproven/);
+		// ...and a consume of the already-pending reservation is refused and voided — no
+		// code is ever spent (authorizeOnce is never called, the accepted steps never move).
+		const stepsBefore = chain.stepsAccepted;
+		await expect(
+			h.call({ action: "session_open", reservationId: pendingId, otp: "123456", session: "sess-2", scrubToken: "tok-1" })
+		).rejects.toThrow(/the chain is halted: .*nothing was spent/);
+		expect(h.readState().reservation).toBeNull(); // voided
+		expect(h.gate.authorizeOnce).not.toHaveBeenCalled(); // no code was ever spent
+		expect(h.readState().scrubs!["scrub-1"]!.chains[0]!.stepsAccepted).toEqual(stepsBefore);
 	});
 
 	it("a 422 halts create-squatted when the repo at the name carries no marker of this chain's attempts", async () => {
@@ -1446,6 +1485,78 @@ it("the adoption halts when the live id is not the recorded new id", async () =>
 	const chain = h.readState().scrubs!["scrub-1"]!.chains[0]!;
 	expect(chain.halt).toMatchObject({ kind: "squat" });
 	expect(chain.newId).toBe(42); // the recorded id stands, never adopted over
+});
+
+describe("while a chain is halted (PC)", () => {
+	const haltedChain = (): ChainRecord =>
+		deletedChain({
+			halt: {
+				at: iso(T0),
+				reason: "the repo at example-org/repo (id 99) cannot be adopted: it is not private (create-unproven)",
+				kind: "squat"
+			}
+		});
+
+	it("a continuation reserve, a first open, and a consuming reserve are all refused, naming the halt", async () => {
+		const h = harness(scrubFixture([haltedChain()]));
+		const reserveArgs = {
+			action: "reserve",
+			kind: "open",
+			owner: "example-org",
+			repo: "repo",
+			session: "sess-2",
+			scrubToken: "tok-1",
+			scrubId: "scrub-1",
+			budgets: { transfersOut: 5 }
+		};
+		await expect(h.call({ ...reserveArgs, continuation: true })).rejects.toThrow(/the chain is halted: .*create-unproven/);
+		await expect(h.call(reserveArgs)).rejects.toThrow(/it is halted: .*create-unproven/);
+		await expect(
+			h.call({ action: "reserve", kind: "delete", owner: "example-org", repo: "repo", session: "sess-2", scrubToken: "tok-1" })
+		).rejects.toThrow(/the chain is halted: .*create-unproven/);
+		expect(h.readState().reservation).toBeNull(); // nothing was reserved, whatever the kind
+	});
+
+	it("a consume of a pending reservation voids it before the code when the halt landed after the reserve", async () => {
+		const h = harness(scrubFixture([deletedChain({ phase: "moved-out" })])); // not halted yet
+		(h.github.identity as ReturnType<typeof vi.fn>).mockResolvedValue({ id: 11, fullName: "example-org/repo" });
+		(h.github.destructionSet as ReturnType<typeof vi.fn>).mockResolvedValue(READ_SET());
+		(h.github.allIssues as ReturnType<typeof vi.fn>).mockResolvedValue({ count: 0, lowest: undefined });
+		(h.github.npmProvenance as ReturnType<typeof vi.fn>).mockResolvedValue({ provenance: false, packages: [] });
+		const reserved = (await h.call({
+			action: "reserve",
+			kind: "delete",
+			owner: "example-org",
+			repo: "repo",
+			session: "sess-1",
+			scrubToken: "tok-1"
+		})) as {
+			detail: { reservation: { id: string } };
+		};
+		const pendingId = reserved.detail.reservation.id;
+		// The halt lands after the reserve (root records it, or the create's adoption does).
+		await h.store.run(() => {
+			const state = h.store.read();
+			if (!state.ok) throw new Error("unreadable");
+			const scrub = state.state.scrubs["scrub-1"]!;
+			const chain = scrub.chains[0]!;
+			h.store.write({
+				...state.state,
+				scrubs: {
+					...state.state.scrubs,
+					"scrub-1": {
+						...scrub,
+						chains: [{ ...chain, halt: { at: iso(T0), reason: "halted by the test (create-unproven)", kind: "squat" } }]
+					}
+				}
+			});
+		});
+		await expect(
+			h.call({ action: "repo_delete", reservationId: pendingId, otp: "123456", session: "sess-1", scrubToken: "tok-1" })
+		).rejects.toThrow(/the chain is halted: .*nothing was spent/);
+		expect(h.readState().reservation).toBeNull(); // voided
+		expect(h.gate.authorizeOnce).not.toHaveBeenCalled(); // the code was never spent
+	});
 });
 
 describe("settings_restore (pre-walk)", () => {
