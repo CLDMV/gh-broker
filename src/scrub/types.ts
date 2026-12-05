@@ -328,7 +328,8 @@ const isIssueState = (v: unknown): v is ChainSnapshot["issueState"] =>
 			isObject(entry) &&
 			typeof entry.locked === "boolean" &&
 			typeof entry.pinned === "boolean" &&
-			(entry.activeLockReason === null || typeof entry.activeLockReason === "string")
+			// activeLockReason is optional: an older store's entries predate it.
+			(entry.activeLockReason === undefined || entry.activeLockReason === null || typeof entry.activeLockReason === "string")
 	);
 const isChainSnapshot = (v: unknown): v is ChainSnapshot =>
 	isObject(v) &&
