@@ -175,10 +175,14 @@ const scrubFixture = (chains: ChainRecord[]): ScrubState => ({
 class CountingPacer {
 	acquires = 0;
 	readonly instants: number[] = [];
-	constructor(private readonly now: () => number) {}
+	constructor(
+		private readonly now: () => number,
+		private readonly advance?: () => void
+	) {}
 	async acquire(): Promise<void> {
 		this.acquires++;
 		this.instants.push(this.now());
+		this.advance?.(); // the M-A test advances the clock here, so the order is observable
 	}
 }
 
@@ -1378,6 +1382,37 @@ describe("repo_create (proven create)", () => {
 		expect(chain.halt).toBeNull(); // our own chain was never halted
 	});
 
+	it("the quieting halt's resume refuses a different id at the name (round-5 M1)", async () => {
+		const h = harness(
+			scrubFixture([
+				deletedChain({
+					newId: 42,
+					create: { attempted: iso(T0), confirmed: iso(T0) },
+					halt: { at: iso(T0), reason: "quieting failed (create-quieting)", kind: "squat", label: "create-quieting" }
+				})
+			])
+		);
+		// The repo at the name is NOT the recorded proven repo: the resume refuses — the
+		// quieting recovery no longer applies.
+		const cliDeps: ScrubDeps = {
+			log: () => {},
+			error: () => {},
+			now: () => h.clock.t,
+			readStore: (path: string) => readScrubFile(path),
+			writeStore: (path: string, state: ScrubState) => writeScrubFile(path, state, OWNER),
+			rename: (from: string, to: string) => renameSync(from, to),
+			readArchive: () => "",
+			holdingIssueCount: async () => 0,
+			holdingMarkerRead: async () => undefined,
+			holdingMarkerWrite: async () => {},
+			audit: () => {},
+			identity: async () => ({ id: 99, fullName: "example-org/repo" })
+		};
+		await expect(
+			scrubCommand("resume", ["example-org/repo", "--after-squat"], { otp: { statePath: join(h.dir, "otp-state.json") } }, cliDeps)
+		).rejects.toThrow(/is not the chain's proven repo \(id 42\) — the quieting halt's recovery no longer applies/);
+	});
+
 	it("a fresh create with a one-op budget refuses before the POST (round-6 M1)", async () => {
 		const h = harness(
 			scrubFixture([
@@ -1454,8 +1489,16 @@ describe("repo_create (proven create)", () => {
 		(h.github.repoCreate as ReturnType<typeof vi.fn>).mockResolvedValue({ id: 42, fullName: "example-org/repo" });
 		(h.github.allIssues as ReturnType<typeof vi.fn>).mockResolvedValue({ count: 0, lowest: undefined });
 		(h.github.pullCount as ReturnType<typeof vi.fn>).mockResolvedValue(0);
-		// The recording pacer rides a service built on the harness's own store and clock.
-		const pacer = new CountingPacer(() => h.clock.t);
+		// The recording pacer rides a service built on the harness's own store and clock,
+		// and ADVANCES the clock on each acquire (round-6 M2): the attempt's time is read
+		// after the slot, so it lands on the advanced instant — the reverse order would
+		// leave it at the pre-advance one.
+		const pacer = new CountingPacer(
+			() => h.clock.t,
+			() => {
+				h.clock.t += 5000;
+			}
+		);
 		const service2 = new ScrubService(
 			h.store,
 			() => repoIds,
@@ -1471,11 +1514,8 @@ describe("repo_create (proven create)", () => {
 		await service2.handle(actionArgs({ action: "repo_create" }), h.caller);
 		const chain = h.readState().scrubs!["scrub-1"]!.chains[0]!;
 		const attempted = Date.parse(chain.create.attempted!);
-		// The slot was taken (and recorded) no later than the attempt's own time: the
-		// attemptedAt is read immediately after the acquire, so the POST's window anchors
-		// on the instant the slot was granted.
 		expect(pacer.instants.length).toBeGreaterThan(0);
-		expect(pacer.instants[0]).toBeLessThanOrEqual(attempted);
+		expect(attempted).toBe(pacer.instants[0] + 5000); // the attempt's time is POST-advance
 	});
 
 	it("a delete reserve during the PC window names what is allowed (round-4 M-D/R4, round-5 X6)", async () => {
@@ -1591,10 +1631,8 @@ describe("repo_create (proven create)", () => {
 			h.call({ action: "session_open", reservationId: pendingId, otp: "123456", session: "sess-2", scrubToken: "tok-1" })
 		).rejects.toThrow(/the chain is halted: .*nothing was spent/);
 		expect(h.readState().reservation).toBeNull(); // voided
-		// No code was ever spent — the gate's spend count is zero and the accepted steps
-		// are exactly what they were (round-5 M4: asserted, not described).
+		// No code was ever spent and the accepted steps are exactly what they were.
 		expect(h.gate.authorizeOnce).not.toHaveBeenCalled();
-		expect(h.gate.authorizeOnce.mock.calls).toHaveLength(0);
 		expect(h.readState().scrubs!["scrub-1"]!.chains[0]!.stepsAccepted).toEqual(stepsBefore);
 		// Every chain action is refused while halted — reserve (above), the walk actions,
 		// the create — only the session closes (round-4 M-C).

@@ -337,10 +337,12 @@ describe("the pacer counts every upstream write (round-4 M-B)", () => {
 		"setMilestone",
 		"pinIssue",
 		"addSubIssue",
-		"setIssueType"
+		"setIssueType",
+		"lockIssue",
+		"setMergeSettings"
 	] as const;
 
-	it("slots equal upstream writes over the create-and-walk flow", async () => {
+	it("every upstream write the driven actions make takes exactly one slot", async () => {
 		const pacer = new CountingPacer();
 		const h = harness(
 			scrubFixture([
@@ -360,15 +362,10 @@ describe("the pacer counts every upstream write (round-4 M-B)", () => {
 				return await original(...args);
 			});
 		}
-		// The create: the POST, the quieting's four writes, the description restore — six.
-		(h.github.repoCreate as ReturnType<typeof vi.fn>).mockResolvedValue({ id: 42, fullName: "example-org/repo" });
-		(h.github.repoFacts as ReturnType<typeof vi.fn>).mockResolvedValue({
-			id: 42,
-			fullName: "example-org/repo",
-			private: true,
-			createdAt: iso(T0),
-			description: `repo-scrub create example-org/repo ${"n".repeat(32)}`
-		});
+		// The create leg is five writes: the quieting's four and the description restore —
+		// the fixture is already proven, so there is no POST (round-5 X5), and the dead
+		// repoCreate/repoFacts mocks are gone (round-6 L2). The reads mocked below are not
+		// WRITES members, so no mockResolvedValue replaces a counting wrapper here.
 		(h.github.commitCount as ReturnType<typeof vi.fn>).mockResolvedValue(0);
 		(h.github.allIssues as ReturnType<typeof vi.fn>).mockResolvedValue({ count: 0, lowest: undefined });
 		(h.github.pullCount as ReturnType<typeof vi.fn>).mockResolvedValue(0);
