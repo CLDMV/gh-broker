@@ -1012,7 +1012,7 @@ export class ScrubService implements ScrubVerbs {
 				const retrySpent = (chainByName.delete.retries ?? 0) >= 1;
 				if (!(listed.complete && !listed.present))
 					throw new ScrubRefusal(
-						`${this.unconfirmedDeleteWhy(listed.present, listed.complete, listed.capHit, retrySpent ? undefined : listed.currentFullName, retrySpent)} — before treating a delete confirmed after a crash as final, check the original wasn't transferred. Nothing was reserved.`,
+						`${this.unconfirmedDeleteWhy(listed.present, listed.complete, listed.capHit, retrySpent ? undefined : listed.currentFullName, retrySpent, chainByName.oldName)} — before treating a delete confirmed after a crash as final, check the original wasn't transferred. Nothing was reserved.`,
 						{ scrub: { action: "reserve", scrubId: scrub.scrubId, chain: chainByName.oldName, target: fullName } }
 					);
 				await this.store.run(() => {
@@ -2499,9 +2499,11 @@ export class ScrubService implements ScrubVerbs {
 	 * comparison otherwise. A caught failure (a failed page, a rate limit) is complete:
 	 * false — "unconfirmed", never a confirmed delete; so is hitting the 10-page cap
 	 * (item 11: the owner has too many repos to prove coverage). "Present" needs one
-	 * complete walk; "absent" needs TWO complete walks in a row with identical id sets
-	 * (item 4): the org list is ordered by creation date, so a repo deleted between two
-	 * page reads can slide across a page boundary and make one walk read absent. No
+	 * complete walk. "Absent" needs TWO complete walks in a row with identical id sets
+	 * (round-15 item 1: both walks always run — a target in either walk is present, and
+	 * walks that disagree at equal length read as unstable, never as confirmed): the
+	 * org list is ordered by creation date, so a repo deleted between two page reads can
+	 * slide across a page boundary and make one walk read absent. No
 	 * pacer slot: every list page is a read, and its failure is the rate-limit handling's
 	 * signal to refuse. */
 	private async ownerListHas(
