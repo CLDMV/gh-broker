@@ -674,6 +674,10 @@ export class ScrubService implements ScrubVerbs {
 		// pending (or the cooldown runs), whatever the kind, repo or agent.
 		this.checkSlotFree(this.mustRead(), caller);
 
+		// The live-grant hold (§3c): a first open for a repo that is a ready item in a live
+		// grant (of any scrub) is refused until the item is dropped or drawn.
+		this.checkGrantHolds(this.mustRead(), "open", -1, hashToken(token), { action: "reserve" });
+
 		// The identity read: the live repo before the delete; a CONTINUATION after the
 		// delete resolves the chain by its recorded name instead (design §3b) — the repo
 		// is gone, and the chain's own records are the authority. The seam answers a 404
@@ -745,6 +749,8 @@ export class ScrubService implements ScrubVerbs {
 					{ scrub: { action: "reserve" } }
 				);
 			this.checkSlotFree(state, caller);
+			// The live-grant hold, against the section's own state.
+			if (!continuation && identity) this.checkGrantHolds(state, "open", identity.id, tokenHash, { action: "reserve" });
 			// One unfinished chain per repo (design #291 §3): a first open needs a repo with
 			// none; a continuation resolves exactly its own chain, under its own scrub id.
 			// The chain resolves by the live id, or — when the repo is gone (a continuation
@@ -921,6 +927,9 @@ export class ScrubService implements ScrubVerbs {
 		const fullName = `${owner}/${repo}`;
 		// The slot state, checked before the reads too.
 		this.checkSlotFree(this.mustRead(), caller);
+		// The live-grant hold (§3c): a repo that is a ready item in a live grant for this
+		// step is refused until the item is dropped or drawn.
+		this.checkGrantHolds(this.mustRead(), kind, -1, hashToken(token), { action: "reserve" });
 		// The chain: the scrub resolves by TOKEN HASH, and the chain by name OR by the id
 		// sitting at the requested name — a renamed repo keeps its id, so a reserve under
 		// the new name still finds the chain and runs the coverage proof (round-12 item 1).
@@ -1169,6 +1178,8 @@ export class ScrubService implements ScrubVerbs {
 					{ scrub: { action: "reserve" } }
 				);
 			this.checkSlotFree(state, caller);
+			// The live-grant hold, against the section's own state.
+			this.checkGrantHolds(state, kind, identity.id, tokenHash, { action: "reserve" });
 			const scrub2 = state.scrubs[scrub.scrubId];
 			if (!scrub2)
 				throw new ScrubRefusal("the scrub's record vanished while the section ran — refusing fail closed", {
@@ -5483,6 +5494,9 @@ export class ScrubService implements ScrubVerbs {
 				...scope2.chain,
 				halt: { at: iso(this.now()), reason: `${why} (${label})`, kind: "squat", label }
 			});
+			// A PC halt (design §4c, §3c): every live grant of this scrub is revoked at the
+			// moment the halt is recorded, not at the next draw.
+			this.revokeScrubGrants(state, scope2.scrub.scrubId, "halt");
 		});
 		// The recovery differs by label (round-5 M1): a squatter halt needs a human to
 		// remove the repo at the name; a quieting halt's repo IS the broker's own proven
