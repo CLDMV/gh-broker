@@ -906,6 +906,19 @@ export class ScrubService implements ScrubVerbs {
 			throw new ScrubRefusal(`the chain is halted: ${chainByName.halt.reason} — nothing was reserved.`, {
 				scrub: { action: "reserve", scrubId: scrub.scrubId, chain: chainByName.oldName, target: fullName }
 			});
+		// Round-DC (the coverage proof): the delete reserve requires the old id to appear
+		// in a complete owner list — this proves the token and this list path see this
+		// exact repo, so a later "absent" from the same list means something. It applies
+		// only to a pre-delete reserve: a chain with an attempted delete is the crash
+		// path, where the repo is already gone and the crash read's own list check governs.
+		if (kind === "delete" && chainByName && chainByName.delete.attempted === null) {
+			const coverage = await this.ownerListHas(owner, chainByName.oldId);
+			if (!(coverage.complete && coverage.present))
+				throw new ScrubRefusal(
+					`the old id (${chainByName.oldId}) is not visible in a complete owner list — the token can't see the repo, or the list failed. Nothing was reserved.`,
+					{ scrub: { action: "reserve", scrubId: scrub.scrubId, chain: chainByName.oldName, target: fullName } }
+				);
+		}
 		if (chainByName && chainByName.delete.attempted !== null && chainByName.delete.confirmed === null) {
 			// The crash path (design #291 §5, N9): the repo is looked up by the recorded
 			// NAME and the id compared — a squatter at the old name has a different id, and
@@ -921,6 +934,15 @@ export class ScrubService implements ScrubVerbs {
 					{ scrub: { action: "reserve", scrubId: scrub.scrubId, chain: chainByName.oldName, target: fullName } }
 				);
 			if (!stillThere) {
+				// Round-DC: the name 404s, but the NAME is not proof — the original may have
+				// been renamed and a squatter removed. The confirm needs the old id ABSENT
+				// from the owner's complete repo list.
+				const listed = await this.ownerListHas(owner, chainByName.oldId);
+				if (!(listed.complete && !listed.present))
+					throw new ScrubRefusal(
+						`${this.unconfirmedDeleteWhy(listed.complete, listed.complete && listed.present)} — before treating a delete confirmed after a crash as final, check the original wasn't transferred. Nothing was reserved.`,
+						{ scrub: { action: "reserve", scrubId: scrub.scrubId, chain: chainByName.oldName, target: fullName } }
+					);
 				await this.store.run(() => {
 					const state = this.mustRead();
 					const scrub2 = state.scrubs[scrub.scrubId];
@@ -938,7 +960,7 @@ export class ScrubService implements ScrubVerbs {
 				});
 				await this.writeMarker(() => this.markerPhaseContent(scrub.scrubId));
 				throw new ScrubRefusal(
-					"the delete landed while its record was still attempted — the crash recovery confirmed it; the next step is repo_create. Nothing was reserved.",
+					"the delete landed while its record was still attempted — the crash recovery confirmed it (the old id is absent from the owner's complete repo list); before treating this as final, check the original wasn't transferred. The next step is repo_create. Nothing was reserved.",
 					{ scrub: { action: "reserve", scrubId: scrub.scrubId, chain: chainByName.oldName, target: fullName } }
 				);
 			}
@@ -1784,6 +1806,30 @@ export class ScrubService implements ScrubVerbs {
 	}
 
 	/** Refund one op of `budget` (a short section): the response proved nothing was written. */
+	/** Round-DC: the delete confirmation's owner-list check. The repo's owner's complete
+	 * repo list — the /user/repos route when the owner is the token's own user, the
+	 * /orgs/{org}/repos route when it is an org they admin. A caught failure (a failed
+	 * page, a rate limit, an over-cap list) is complete: false — "unconfirmed", never a
+	 * confirmed delete. No pacer slot: every list page is a read, and its failure is the
+	 * rate-limit handling's signal to refuse. */
+	private async ownerListHas(owner: string, id: number): Promise<{ present: boolean; complete: boolean }> {
+		const isOrg = (await this.gh.authenticatedLogin()).toLowerCase() !== owner.toLowerCase();
+		try {
+			const rows = await this.gh.ownerRepoList(owner, isOrg);
+			return { present: rows.some((r) => r.id === id), complete: true };
+		} catch {
+			return { present: false, complete: false };
+		}
+	}
+
+	/** The unconfirmed refusals' shared text (round-DC): what happened, why the record
+	 * stays attempted, and the recovery. `lag` picks the wording for a list that still
+	 * shows the old id versus one that could not be shown complete. */
+	private unconfirmedDeleteWhy(present: boolean, complete: boolean): string {
+		const list = complete ? (present ? "still shows the old id" : "does not show the old id") : "could not be shown complete";
+		return `the delete's outcome is not settled: the owner's repo list ${list} — the record stays attempted, unconfirmed; the recovery is a fresh delete reserve, whose crash read re-checks`;
+	}
+
 	private async refundBudget(scrubId: string, chain: ChainRecord, session: SessionRecord, budget: string): Promise<void> {
 		await this.store.run(() => {
 			const state = this.mustRead();
@@ -2805,11 +2851,33 @@ export class ScrubService implements ScrubVerbs {
 					`a different repo (id ${stillThere.id}) sits at ${scope.chain.oldName} — the delete's outcome is not settled; the record stays attempted. Remove the repo at the name, or retire the chain.`,
 					{ scrub: context }
 				);
-			if (!stillThere)
+			if (!stillThere) {
+				// Round-DC: the name 404s, but the NAME is not proof — the confirm needs the
+				// old id absent from the owner's complete repo list.
+				const listed = await this.ownerListHas(scope.chain.oldName.split("/")[0]!, scope.chain.oldId);
+				if (!(listed.complete && !listed.present))
+					throw new ScrubRefusal(
+						`${this.unconfirmedDeleteWhy(listed.present, listed.complete)} — before treating a delete confirmed after a crash as final, check the original wasn't transferred`,
+						{ scrub: context }
+					);
+				await this.store.run(() => {
+					const state = this.mustRead();
+					const scrub2 = state.scrubs[scope.scrub.scrubId];
+					if (!scrub2)
+						throw new ScrubRefusal("the scrub's record vanished while the section ran — refusing fail closed", { scrub: context });
+					const chain2 = this.findUnfinishedChain(scrub2.chains, (c) => c.oldId === scope.chain.oldId);
+					if (!chain2 || chain2.delete.attempted === null || chain2.delete.confirmed !== null) return;
+					this.writeChain(state, scope.scrub.scrubId, {
+						...chain2,
+						phase: "deleted",
+						delete: { attempted: chain2.delete.attempted, confirmed: iso(this.now()) }
+					});
+				});
 				throw new ScrubRefusal(
-					"the delete landed while its record was still attempted — repo_delete's crash recovery confirms it, then repo_create continues",
+					"the delete landed while its record was still attempted — abort's check confirmed it (the old id is absent from the owner's complete repo list); before treating this as final, check the original wasn't transferred. repo_create continues",
 					{ scrub: context }
 				);
+			}
 			const issues = await this.gh.allIssues(stillThere.fullName);
 			if (issues.count > 0)
 				throw new ScrubRefusal("a delete is recorded and the repo still has issues — the record does not go back to moved-out", {
@@ -3106,7 +3174,16 @@ export class ScrubService implements ScrubVerbs {
 					`a different repo (id ${stillThere.id}) sits at ${fullName} — the delete's outcome is not settled; the record stays attempted. Remove the repo at the name, or retire the chain.`
 				);
 			if (!stillThere) {
-				// 404: the delete landed — record confirmed (and the phase) without deleting again.
+				// Round-DC: the name 404s, but the NAME is not proof — the confirm needs the
+				// old id absent from the owner's complete repo list.
+				const listed = await this.ownerListHas(r.owner, r.repoId);
+				if (!(listed.complete && !listed.present))
+					await this.voidAndRefuse(
+						r.id,
+						`${this.unconfirmedDeleteWhy(listed.present, listed.complete)} — before treating a delete confirmed after a crash as final, check the original wasn't transferred`,
+						context
+					);
+				// 404 and absent: the delete landed — record confirmed (and the phase) without deleting again.
 				await this.store.run(() => {
 					const state = this.mustRead();
 					const scrub2 = state.scrubs[scrub.scrubId];
@@ -3125,7 +3202,7 @@ export class ScrubService implements ScrubVerbs {
 				await this.writeMarker(() => this.markerPhaseContent(scrub.scrubId));
 				await this.voidAndRefuse(
 					r.id,
-					"the delete landed while its record was still attempted — the crash recovery confirmed it; the next step is repo_create",
+					"the delete landed while its record was still attempted — the crash recovery confirmed it (the old id is absent from the owner's complete repo list); before treating this as final, check the original wasn't transferred. The next step is repo_create",
 					context
 				);
 			}
@@ -3237,6 +3314,17 @@ export class ScrubService implements ScrubVerbs {
 		}
 		// The crash point: GitHub answered the delete, the `confirmed` record has not run.
 		await crashPoint("delete-confirmed");
+		// Round-DC (step 5's follow-up): the listing can lag just after a delete, so the
+		// record confirms only once the old id is absent from the owner's complete repo
+		// list, after a short wait. Until then the record stays attempted.
+		await this.sleep(2_000); // the design's "short wait": a delete can lag the list a moment
+		const followUp = await this.ownerListHas(r.owner, r.repoId);
+		if (!(followUp.complete && !followUp.present)) {
+			// The list still shows the old id (lag), or could not be shown complete: the
+			// record stays attempted, the reservation voids, and a fresh reserve's crash
+			// read re-checks.
+			await this.voidAndRefuse(r.id, `the delete landed, but ${this.unconfirmedDeleteWhy(followUp.present, followUp.complete)}`, context);
+		}
 		await this.store.run(() => {
 			const state = this.mustRead();
 			const scrub2 = state.scrubs[scrub.scrubId];

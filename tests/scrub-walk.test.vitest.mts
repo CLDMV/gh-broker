@@ -158,6 +158,7 @@ function harness(seedState: ScrubState | undefined = scrubFixture([chainFixture(
 		clock.t += ms;
 	});
 	const gate = { authorizeOnce: vi.fn(() => ({ otp: "single-use" as const })), lastScrubStep: vi.fn(() => 4242) };
+	let deleted = false; // a DELETE ran in this process: the owner list no longer shows the repo
 	const github: ScrubGithub = {
 		identity: vi.fn(async () => ({ id: 42, fullName: "example-org/repo" })), // the live id is the new id
 		runState: vi.fn(async () => ({ status: "completed", conclusion: "success" })),
@@ -189,9 +190,16 @@ function harness(seedState: ScrubState | undefined = scrubFixture([chainFixture(
 		createMilestone: vi.fn(async () => {}),
 		holdingIssues: vi.fn(async () => 0),
 		holdingMarker: vi.fn(async () => ({ sha: "m1", content: { scrubId: "scrub-1", tokenHash: hashToken("tok-1") } })),
+		// Round-DC: the owner-list coverage check's seams — the list sees the repo until a
+		// DELETE ran in this process (the fake's real semantics), and the token's login is
+		// not the repo's owner (the org route).
+		authenticatedLogin: vi.fn(async () => "scrub-bot"),
+		ownerRepoList: vi.fn(async () => (deleted ? [] : [{ id: 11, fullName: "example-org/repo" }])),
 		writeHoldingMarker: vi.fn(async () => {}),
 		deleteHoldingMarker: vi.fn(async () => {}),
-		repoDelete: vi.fn(async () => {}),
+		repoDelete: vi.fn(async () => {
+			deleted = true; // the owner list no longer shows the repo (round-DC)
+		}),
 		repoFacts: vi.fn(async () => ({ id: 42, fullName: "example-org/repo", private: true, createdAt: iso(T0), description: null })),
 		setRepoMeta: vi.fn(async () => {}),
 		setActionsPermissions: vi.fn(async () => undefined),
