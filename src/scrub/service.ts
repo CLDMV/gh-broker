@@ -1632,7 +1632,8 @@ export class ScrubService implements ScrubVerbs {
 		return {
 			result: reserveResult({
 				reservation: claimed.reservation,
-				identity: { id: claimed.reservation.repoId, fullName: claimed.reservation.owner + "/" + claimed.reservation.repo }
+				identity: { id: claimed.reservation.repoId, fullName: claimed.reservation.owner + "/" + claimed.reservation.repo },
+				grantSeconds: this.limits.batchGrantSeconds
 			}),
 			audit: claimed.audit
 		};

@@ -335,14 +335,20 @@ export function batchResultLines(args: {
 	connectionId: string;
 	reservationId: string;
 	expiresAt: string;
+	/** scrub.batchGrantSeconds: the grant window the approved code buys. */
+	grantSeconds: number;
 	perItem: (index: number) => string;
 }): string[] {
 	const n = args.items.length;
 	const verb =
 		args.step === "open" ? "opens a first scrub session on" : args.step === "delete" ? "DELETES" : "acknowledges broken npm provenance for";
+	// The grant window is honest (BR review item 5): the reservation expires when its
+	// code must be given, but the GRANT runs for the batch window AFTER that code is
+	// spent — never label the reservation's 15 minutes as the grant's expiry.
+	const grantHours = Math.round(args.grantSeconds / 3600);
 	const lines = [
 		`SCRUB BATCH ${args.step.toUpperCase()} — ${n} repos — reservation ${args.reservationId} — session ${args.session} (self-reported), connection ${args.connectionId}`,
-		`Give ONE code from the gh-broker SCRUB entry, only in reply to this call, before ${pacificStamp(args.expiresAt)}, and only after reading all ${n} repo lines below. This one code ${verb} every listed repo, with no further code, until ${pacificStamp(args.expiresAt)}.`
+		`Give ONE code from the gh-broker SCRUB entry, only in reply to this call, before ${pacificStamp(args.expiresAt)}, and only after reading all ${n} repo lines below. This one code ${verb} every listed repo, with no further code, for ${grantHours} h after this code is spent (the grant cannot be extended).`
 	];
 	if (args.step === "open") lines.push("point of no return: the first issue transfer out. Abort renumbers returned issues.");
 	if (args.step === "delete") lines.push("Each delete still runs only once that repo's scrub has reached moved-out with zero issues.");
@@ -405,6 +411,8 @@ export function reserveResult(input: {
 	identity: { id: number; fullName: string };
 	budgets?: Record<string, number>;
 	chainPhase?: string;
+	/** scrub.batchGrantSeconds, for the batch grant window's honest rendering. */
+	grantSeconds?: number;
 }): { summary: string[]; detail: Record<string, unknown> } {
 	const { reservation, identity } = input;
 	const detail: Record<string, unknown> = {
@@ -433,12 +441,12 @@ export function reserveResult(input: {
 			connectionId: shortConnection(reservation.connectionId),
 			reservationId: reservation.id,
 			expiresAt: reservation.expiresAt,
+			grantSeconds: input.grantSeconds ?? 0,
 			perItem
 		});
 		detail.step = reservation.step;
 		detail.scrubId = reservation.scrubId;
 		detail.items = items;
-		detail.grantExpiry = reservation.expiresAt;
 		return { summary, detail };
 	}
 	const kind = reservation.kind.toUpperCase();

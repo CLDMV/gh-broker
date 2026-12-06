@@ -329,7 +329,7 @@ describe("the batched reservations (design #291 §3c)", () => {
 		})) as { summary?: string[] };
 		const lines = result.summary ?? [];
 		expect(lines[0]).toMatch(/SCRUB BATCH DELETE — 2 repos — reservation /);
-		expect(lines[1]).toMatch(/Give ONE code.*DELETES every listed repo, with no further code/);
+		expect(lines[1]).toMatch(/Give ONE code.*DELETES every listed repo, with no further code, for 24 h after this code is spent/);
 		expect(lines[2]).toMatch(/Each delete still runs only once that repo's scrub has reached moved-out with zero issues/);
 		expect(lines[3]).toMatch(/^1\. example-org\/repo \(id 11\)/);
 		expect(lines[4]).toMatch(/^2\. example-org\/other/);
