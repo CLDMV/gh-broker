@@ -3700,7 +3700,7 @@ export class ScrubService implements ScrubVerbs {
 		adopted = false
 	): Promise<ScrubCallOutcome> {
 		const chain = scope.chain;
-		let confirmed = ""; // the stamp this call's stage one writes (read back by stage four and the quieting halt)
+		let confirmed = ""; // the stage-one stamp's time component, written into the record (the proofId beside it is what the settled compare reads back)
 		let proofId = ""; // the stamp's unique id — the settled compare-and-set's actual discriminator
 		await this.store.run(() => {
 			const state = this.mustRead();
@@ -3865,7 +3865,7 @@ export class ScrubService implements ScrubVerbs {
 			!(scope2.chain.create.attempts ?? []).some((a) => a.nonce === expectation.matched);
 		if (moved)
 			throw new ScrubRefusal(
-				`the chain moved on while this call ran (the chain is ${scope2.chain.phase}, its proven stamp changed, or the matched attempt is gone or is another call's) — a concurrent repo_create is in flight; nothing was ${
+				`the chain moved on while this call ran (the chain is ${scope2.chain.phase}, its proven stamp changed, or the matched attempt is gone) — a concurrent repo_create is in flight; nothing was ${
 					stage === "halt" ? "halted" : `written by this call's ${stage}`
 				}. ${
 					scope2.chain.phase === "created"
@@ -3876,11 +3876,12 @@ export class ScrubService implements ScrubVerbs {
 			);
 	}
 
-	/** H1 (round 7): the create sections' compare-and-set, settled form. The in-mutex
-	 * proven stamp and new id must still be the ones THIS call's stage one wrote — a
-	 * concurrent repo_create that re-proved the chain in between must not be overwritten
-	 * or halted. The restore-failure retry passes: its own pre-read carries the stamp it
-	 * is about to re-write, and the quieting-halt resume's pre-read matches too. */
+	/** Round-9 M1: the create sections' compare-and-set, settled form. The in-mutex
+	 * record must still carry THIS call's stage-one proofId and new id — a concurrent
+	 * repo_create that re-proved the chain in between (its own proofId) must not be
+	 * overwritten or halted, even when both stage ones landed in the same millisecond.
+	 * The restore-failure retry passes: the chain's proofId is still the one its stage
+	 * one wrote, and the quieting-halt resume's too. */
 	private requireCreateSettled(
 		scope2: { chain: ChainRecord },
 		context: ScrubAudit,

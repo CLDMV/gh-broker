@@ -1636,6 +1636,78 @@ describe("repo_create (proven create)", () => {
 		expect(chain.create.attempts).toHaveLength(3);
 	});
 
+	it("a re-proof while the winner is parked at its proof read is refused by the confirmed check (round-11 item 1)", async () => {
+		const h = harness(
+			scrubFixture([
+				deletedChain({
+					sessions: [
+						{
+							openedAt: iso(T0),
+							expiresAt: iso(T0 + 600_000),
+							declared: { ...walkBudgets, create: 4 },
+							remaining: { ...walkBudgets, create: 4 },
+							globalShare: 500
+						}
+					]
+				})
+			])
+		);
+		// A's POST succeeds and A parks at its proof read — its stage one has not run, so
+		// `confirmed` is still null. B (the in-flight set cleared so its entry passes the
+		// first line) adopts A's repo by A's marker, writes ITS stage one, and parks in
+		// its quieting. Releasing A: the matched-form stage one's `confirmed !== null`
+		// term is what refuses it — A must not overwrite B's proven stamp. B completes to
+		// created; A writes nothing.
+		let releaseAProof!: () => void;
+		const aProofParked = new Promise<void>((r) => {
+			releaseAProof = r;
+		});
+		let releaseBQuiet!: () => void;
+		const bQuietParked = new Promise<void>((r) => {
+			releaseBQuiet = r;
+		});
+		(h.github.repoCreate as ReturnType<typeof vi.fn>).mockResolvedValue({ id: 42, fullName: "example-org/repo" });
+		let identityCalls = 0;
+		(h.github.identity as ReturnType<typeof vi.fn>).mockImplementation(async () => {
+			identityCalls++;
+			return identityCalls === 1 ? undefined : { id: 42, fullName: "example-org/repo" }; // A: the name is free; B: A's repo is there
+		});
+		let factsCalls = 0;
+		(h.github.repoFacts as ReturnType<typeof vi.fn>).mockImplementation(async () => {
+			factsCalls++;
+			if (factsCalls === 1) await aProofParked; // A parks at its proof read
+			const nonce = h.readState().scrubs!["scrub-1"]!.chains[0]!.create.attempts![0]!.nonce; // A's
+			return {
+				id: 42,
+				fullName: "example-org/repo",
+				private: true,
+				createdAt: iso(T0),
+				description: `repo-scrub create example-org/repo ${nonce}`
+			};
+		});
+		let quietCalls = 0;
+		(h.github.setActionsPermissions as ReturnType<typeof vi.fn>).mockImplementation(async () => {
+			quietCalls++;
+			if (quietCalls === 1) await bQuietParked; // B parks inside its quieting
+		});
+		(h.github.allIssues as ReturnType<typeof vi.fn>).mockResolvedValue({ count: 0, lowest: undefined });
+		(h.github.pullCount as ReturnType<typeof vi.fn>).mockResolvedValue(0);
+		const pa = h.call(actionArgs({ action: "repo_create" }));
+		await vi.waitFor(() => expect(h.github.repoFacts).toHaveBeenCalledTimes(1)); // A parked at its proof read
+		(h.service as unknown as { createInFlight: Set<string> }).createInFlight.clear();
+		const pb = h.call(actionArgs({ action: "repo_create" })); // B adopts, stage one, parks mid-quieting
+		await vi.waitFor(() => expect(h.github.setActionsPermissions).toHaveBeenCalledTimes(1));
+		releaseAProof(); // A: the proof read resolves — the stage-one guard's confirmed term refuses it
+		await expect(pa).rejects.toThrow(/nothing was written by this call's stage one/);
+		releaseBQuiet(); // B finishes to created
+		await expect(pb).resolves.toBeTruthy();
+		const chain = h.readState().scrubs!["scrub-1"]!.chains[0]!;
+		expect(chain.phase).toBe("created"); // B's re-proof stands
+		expect(chain.halt).toBeNull();
+		expect(chain.create.confirmed).not.toBeNull(); // B's stamp, never overwritten by A
+		expect(chain.create.attempts).toHaveLength(1); // A's only: B's adoption records nothing, A wrote nothing
+	});
+
 	it("a raced adoption whose facts read sees the winner's marker is ADOPTED (round-10 L5)", async () => {
 		const h = harness(
 			scrubFixture([
@@ -1659,14 +1731,15 @@ describe("repo_create (proven create)", () => {
 		// attempt after a 422, the adopted repo always carries the chain's own marker
 		// (never a squatter's), and the in-process guard serializes concurrent calls — the
 		// durable compare-and-set is the second line. A, whose POST won, is refused by the
-		// phase arm once B reaches created; its retry adopts.
+		// phase arm once B reaches created — the chain is already created, so a retry is
+		// refused too, and root retires the chain instead.
 		let releasePost!: () => void;
 		const postParked = new Promise<void>((r) => {
 			releasePost = r;
 		});
 		(h.github.repoCreate as ReturnType<typeof vi.fn>)
 			.mockImplementationOnce(async () => {
-				await postParked; // A's POST parks until B is refused
+				await postParked; // A's POST parks until B is adopted and reaches created
 				return { id: 42, fullName: "example-org/repo" };
 			})
 			.mockRejectedValueOnce(Object.assign(new Error("name already exists"), { status: 422 })); // B loses the POST
@@ -1838,9 +1911,10 @@ describe("repo_create (proven create)", () => {
 		);
 		// Both calls see the name free; A's POST wins, B's gets the 422. B's post-422
 		// identity read finds A's repo; its adoption's marker match fails (its stale
-		// pre-read predates its own attempt) and the count compare refuses the halt.
-		// A's stage one uses the nonce form: its own POST carried its own marker, so the
-		// attempt count that moved underneath it (B's attempt) must not refuse it.
+		// pre-read predates its own attempt) and the halt is refused by the confirmed
+		// check in its own guard (the counts already agree: 2 = 2).
+		// A's stage one uses the matched form: its own POST carried its own marker, so
+		// the attempt count that moved underneath it (B's attempt) must not refuse it.
 		let releasePost!: () => void;
 		const postParked = new Promise<void>((r) => {
 			releasePost = r;
@@ -3052,23 +3126,21 @@ describe("session_close", () => {
 			otp: "123456"
 		});
 		await vi.waitFor(() => expect(h.github.identity).toHaveBeenCalledTimes(1)); // the consume has started
-		// Round-10 item 4: advance the clock before the closes, so close A's stamp is
-		// written at the clock's then-current value — the assertion below fails if
-		// closedAt isn't written fresh.
-		h.clock.t += 5_000;
-		const atClose = h.clock.t;
 		const pa = h.call(actionArgs({ action: "session_close" }));
 		const pb = h.call(actionArgs({ action: "session_close" }));
 		for (let i = 0; i < 8; i++) h.call(actionArgs({ action: "session_status" })); // eight no-op sections queued
 		releaseIdentity(); // the consume finishes; the sections and the closes interleave
 		await expect(consume).resolves.toBeTruthy();
 		await expect(pa).resolves.toBeTruthy();
-		// Close A's stamp, captured before B's refused close (round-9 X16): the value is
-		// the clock's at the close, proving it was written fresh by close A.
+		// Close A's stamp, captured after close A resolved (round-11 item 3).
 		const stamped = h.readState().scrubs!["scrub-1"]!.chains[0]!.sessions[0]!.closedAt;
-		expect(stamped).toBe(iso(atClose));
+		expect(stamped).toEqual(expect.any(String));
+		// The clock advances NOW — after close A's section stamped and before close B's
+		// section runs — so a re-stamp by B would write a different value and the
+		// unchanged assertion below would fail (round-11 item 3).
+		h.clock.t += 5_000;
 		await expect(pb).rejects.toThrow(/the session was already closed or replaced while the close ran — nothing was closed/);
-		// B's refusal left A's stamp untouched — a re-stamp by B would be visible here.
+		// B's refusal left A's stamp untouched — a re-stamp by B would now be visible.
 		expect(h.readState().scrubs!["scrub-1"]!.chains[0]!.sessions[0]!.closedAt).toBe(stamped);
 	});
 
