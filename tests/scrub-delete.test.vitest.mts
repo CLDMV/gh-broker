@@ -477,6 +477,22 @@ describe("the consuming reserves", () => {
 		expect(chain.delete.confirmed).toBeNull(); // the record stays attempted
 	});
 
+	it("a spent retry with an empty full_name row renders the repoRef fallback (the parent's round-17 acceptance)", async () => {
+		const h = harness(chainFixture({ delete: { attempted: iso(T0), confirmed: null, retries: 1 } }));
+		// The fallback is REACHABLE: a list row that hits by id but carries an empty
+		// full_name leaves currentFullName falsy — the advice then renders the repoRef
+		// (the id plus the owner) so the remove command still names its object.
+		(h.github.identity as ReturnType<typeof vi.fn>).mockResolvedValue(undefined); // the name is gone
+		(h.github.ownerRepoList as ReturnType<typeof vi.fn>).mockResolvedValue([{ id: 11, fullName: "" }]);
+		await expect(
+			h.call({ action: "reserve", kind: "delete", owner: "example-org", repo: "repo", session: "sess-1", scrubToken: "tok-1" })
+		).rejects.toThrow(
+			/the retry is already spent.*remove the repo with id 11 under example-org by hand.*sudo gh-broker scrub retire example-org\/repo/
+		);
+		const chain = h.readState().scrubs!["scrub-1"]!.chains[0]!;
+		expect(chain.delete.confirmed).toBeNull(); // the record stays attempted
+	});
+
 	it("the reserve's coverage proof refuses a malformed recorded name (round-17 must-fix 2)", async () => {
 		const h = harness(chainFixture({ oldName: "malformed", delete: { attempted: null, confirmed: null } }));
 		// The reserve's pre-delete coverage proof reads the chain's recorded name — a
