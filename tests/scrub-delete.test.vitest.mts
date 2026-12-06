@@ -355,10 +355,11 @@ describe("the consuming reserves", () => {
 		// repo list (the original lives under its new name). The name is not proof: the
 		// record stays attempted, unconfirmed.
 		(h.github.identity as ReturnType<typeof vi.fn>).mockResolvedValue(undefined); // the name is gone
-		// The ownerRepoList default: the list still shows the old id (the original exists).
+		// The owner list still shows the old id — under the original's CURRENT name.
+		(h.github.ownerRepoList as ReturnType<typeof vi.fn>).mockResolvedValue([{ id: 11, fullName: "example-org/renamed-repo" }]);
 		await expect(
 			h.call({ action: "reserve", kind: "delete", owner: "example-org", repo: "repo", session: "sess-1", scrubToken: "tok-1" })
-		).rejects.toThrow(/the owner's repo list still shows the old id.*check the original wasn't transferred/);
+		).rejects.toThrow(/the owner's repo list still shows the old id.*reserve again under `example-org\/renamed-repo`/);
 		const chain = h.readState().scrubs!["scrub-1"]!.chains[0]!;
 		expect(chain.delete.confirmed).toBeNull(); // the record stays attempted
 		expect(chain.phase).toBe("moved-out");
@@ -375,8 +376,11 @@ describe("the consuming reserves", () => {
 			seq++;
 			return seq <= 1 ? { id: 11, fullName: "example-org/repo" } : undefined; // the §5 read sees the repo; the crash read finds the name gone
 		});
-		// The ownerRepoList default still lists the old id.
-		await expect(h.call(args)).rejects.toThrow(/the owner's repo list still shows the old id.*check the original wasn't transferred/);
+		// The owner list still shows the old id, under the original's current name.
+		(h.github.ownerRepoList as ReturnType<typeof vi.fn>).mockResolvedValue([{ id: 11, fullName: "example-org/renamed-repo" }]);
+		await expect(h.call(args)).rejects.toThrow(
+			/the owner's repo list still shows the old id.*reserve again under `example-org\/renamed-repo`/
+		);
 		const chain = h.readState().scrubs!["scrub-1"]!.chains[0]!;
 		expect(chain.delete.confirmed).toBeNull(); // the record stays attempted
 		expect(h.github.repoDelete).not.toHaveBeenCalled();

@@ -965,9 +965,10 @@ describe("abort", () => {
 		// is STILL in the owner's complete repo list. Abort's check must not confirm — the
 		// record stays attempted.
 		(h.github.identity as ReturnType<typeof vi.fn>).mockResolvedValue(undefined); // the name is gone
-		// The ownerRepoList default still lists the old id.
+		// The owner list still shows the old id, under the original's current name.
+		(h.github.ownerRepoList as ReturnType<typeof vi.fn>).mockResolvedValue([{ id: 11, fullName: "example-org/renamed-repo" }]);
 		await expect(h.call(actionArgs({ action: "abort" }))).rejects.toThrow(
-			/the owner's repo list still shows the old id.*check the original wasn't transferred/
+			/the owner's repo list still shows the old id.*reserve again under `example-org\/renamed-repo`/
 		);
 		const chain = h.readState().scrubs!["scrub-1"]!.chains[0]!;
 		expect(chain.delete.confirmed).toBeNull(); // the record stays attempted
