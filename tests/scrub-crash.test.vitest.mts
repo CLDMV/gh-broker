@@ -213,86 +213,188 @@ describe("the crash test (design #291 §9)", () => {
 		}
 	});
 
-	it("same-length owner-list walks that disagree stay unconfirmed through the broker (round-14 item 1)", { timeout: 180_000 }, async () => {
-		const c = await startCase({ GH_BROKER_SCRUB_CRASH_AT: "delete-confirmed" });
+	/** The round-15 item-1 setup: >100 rows so every walk is at least two pages
+	 * (per_page 100), with the just-deleted repo riding along as a lagging ghost whose
+	 * row sits on page 2 — so a shifted row crosses the page boundary and the two walks
+	 * carry the same LENGTH but different id sets. The lag is armed BEFORE the delete
+	 * (the ghost is recorded when the DELETE lands); the shift knob is armed after the
+	 * reserve, so the coverage proof's own walks stay unshifted and complete. */
+	function seedList(c: Case): number {
+		for (let i = 0; i < 100; i++) c.fake.repo(`example-org/filler-${String(i).padStart(3, "0")}`);
+		for (let i = 0; i < 5; i++) c.fake.repo(`example-org/tail-${i}`);
+		// The ghost's row: appended after the live rows (infra, holding, 100 fillers, 5
+		// tails = 107 once the target is deleted), so it sits on page 2 (rows 100+).
+		c.fake.listLagWalks = 3; // the ghost survives both of the later walks
+		return 107;
+	}
+
+	async function seedListAndCrash(c: Case, shiftKnob: "odd" | "even"): Promise<void> {
+		const ghostRow = seedList(c);
+		const reserveStep = await call(c.client!, "reserve", {
+			kind: "delete",
+			owner: "example-org",
+			repo: "example-repo",
+			session: SESSION,
+			scrubToken: SCRUB_TOKEN
+		});
+		expect(reserveStep.ok, `reserve refused: ${reserveStep.ok ? "" : reserveStep.error}`).toBe(true);
+		const reservationId = String(
+			((reserveStep.result as { detail?: { reservation?: { id?: string } } }).detail?.reservation as { id?: string } | undefined)?.id ?? ""
+		);
+		void c.client!.call("scrub", {
+			action: "repo_delete",
+			reservationId,
+			session: SESSION,
+			scrubToken: SCRUB_TOKEN,
+			otp: scrubCode(SCRUB_SEED)
+		});
+		await waitFor(
+			(dir) =>
+				(chainOf(dir).chain.delete as Record<string, unknown> | undefined)?.attempted !== null &&
+				(chainOf(dir).chain.delete as Record<string, unknown>).confirmed === null,
+			c.dir
+		);
+		// The crash point hangs after the GitHub delete answered: wait until the fake
+		// shows the repo gone before the kill, so the DELETE cannot be preempted (the
+		// consume's pacer slot makes its timing uneven — the same wait the neighboring
+		// delete-confirmed test takes).
+		await waitFor(() => c.fake.getRepo(REPO) === undefined, c.dir);
+		// The shift is armed only now: the coverage proof's own walks must stay unshifted
+		// (they prove the token sees the repo), and the crash read's walks are the ones
+		// that must disagree.
+		if (shiftKnob === "odd") c.fake.shiftRowOnOddWalk = ghostRow;
+		else c.fake.shiftRowOnEvenWalk = ghostRow;
+		await c.daemon!.kill();
+	}
+
+	/** The recovery reserve's retry loop, shared by the crash-read scenarios. */
+	async function recoveryReserveRefused(c: Case): Promise<string> {
+		await c.client!.close();
+		const daemon2 = spawnDaemon({ dir: c.dir, env: daemonEnv(c.dir), fakeApi: c.fake.url.api });
 		try {
-			// The POST-DELETE confirmation path: the delete is consumed (the DELETE runs, so
-			// the repo is gone from the owner list) and the crash point hangs after the
-			// GitHub delete but before the confirmed record — the recovery reserve's crash
-			// read then walks the owner list twice.
-			await driveToDeleted(c);
-			const reserveStep = await call(c.client!, "reserve", {
-				kind: "delete",
-				owner: "example-org",
-				repo: "example-repo",
-				session: SESSION,
-				scrubToken: SCRUB_TOKEN
-			});
-			expect(reserveStep.ok, `reserve refused: ${reserveStep.ok ? "" : reserveStep.error}`).toBe(true);
-			const reservationId = String(
-				((reserveStep.result as { detail?: { reservation?: { id?: string } } }).detail?.reservation as { id?: string } | undefined)?.id ??
-					""
-			);
-			void c.client!.call("scrub", {
-				action: "repo_delete",
-				reservationId,
-				session: SESSION,
-				scrubToken: SCRUB_TOKEN,
-				otp: scrubCode(SCRUB_SEED)
-			});
-			await waitFor(
-				(dir) =>
-					(chainOf(dir).chain.delete as Record<string, unknown> | undefined)?.attempted !== null &&
-					(chainOf(dir).chain.delete as Record<string, unknown>).confirmed === null,
-				c.dir
-			);
-			// The crash point hangs after the GitHub delete answered: wait until the fake
-			// shows the repo gone before the kill, so the DELETE cannot be preempted (the
-			// consume's pacer slot makes its timing uneven — the same wait the neighboring
-			// delete-confirmed test takes).
-			await waitFor(() => c.fake.getRepo(REPO) === undefined, c.dir);
-			await c.daemon!.kill();
-			// The list is paged one repo per page (round-14 item 1: the per_page cap), the
-			// old repo is gone from it, and row 0 is replaced on every odd walk — so the
-			// recovery reserve's crash read's two walks have the same LENGTH but different
-			// id sets. A length-only compare (m07) would read them as the same list and
-			// confirm a delete whose original still exists.
-			c.fake.listPerPageCap = 1;
-			c.fake.shiftOnFirstWalk = true;
-			await c.client!.close();
-			const daemon2 = spawnDaemon({ dir: c.dir, env: daemonEnv(c.dir), fakeApi: c.fake.url.api });
+			await awaitSockets(daemon2);
+			const client2 = new SocketClient();
+			await client2.connect(daemon2.sockets.repo);
+			// The open chain's spent reservation holds the slot until its expiry, then the
+			// cooldown runs — the reserve retries until the slot frees (1 s in the harness).
+			let step;
+			const deadline = Date.now() + 60_000;
+			while (true) {
+				step = await call(client2, "reserve", {
+					kind: "delete",
+					owner: "example-org",
+					repo: "example-repo",
+					session: SESSION,
+					scrubToken: SCRUB_TOKEN
+				});
+				if (step.ok || !/cooling down|already pending/i.test(String(step.error)) || Date.now() > deadline) break;
+				await new Promise((r) => setTimeout(r, 1_000));
+			}
+			expect(step.ok).toBe(false);
+			await client2.close();
+			return String(step.error);
+		} finally {
+			await daemon2.kill();
+		}
+	}
+
+	it(
+		"the crash read's walks disagree (gone in walk 1, present in walk 2) and stay unconfirmed through the broker (round-15 item 1)",
+		{ timeout: 180_000 },
+		async () => {
+			const c = await startCase({ GH_BROKER_SCRUB_CRASH_AT: "delete-confirmed" });
 			try {
-				await awaitSockets(daemon2);
-				const client2 = new SocketClient();
-				await client2.connect(daemon2.sockets.repo);
-				// The open chain's spent reservation holds the slot until its expiry, then the
-				// cooldown runs — the reserve retries until the slot frees (1 s in the harness).
-				let step;
-				const deadline = Date.now() + 60_000;
-				while (true) {
-					step = await call(client2, "reserve", {
-						kind: "delete",
-						owner: "example-org",
-						repo: "example-repo",
-						session: SESSION,
-						scrubToken: SCRUB_TOKEN
-					});
-					if (step.ok || !/cooling down|already pending/i.test(String(step.error)) || Date.now() > deadline) break;
-					await new Promise((r) => setTimeout(r, 1_000));
-				}
-				expect(step.ok).toBe(false);
-				expect(String(step.error)).toMatch(/could not be shown complete|not visible in a complete owner list/);
+				// The POST-DELETE confirmation path: the delete is consumed and the crash point
+				// hangs after the GitHub delete but before the confirmed record — the recovery
+				// reserve's crash read then walks the owner list twice. The lagging ghost puts
+				// the just-deleted repo on page 2 of both walks; the odd-walk shift swaps its
+				// row, so walk 1 lacks the target and walk 2 has it (the fail-open direction:
+				// a length-only compare would confirm the delete).
+				await driveToDeleted(c);
+				await seedListAndCrash(c, "odd");
+				const error = await recoveryReserveRefused(c);
+				// Tightened (round-15 item 1e): the instability's own text, never the pre-delete
+				// coverage refusal's "not visible in a complete owner list".
+				expect(error).toMatch(/could not be shown complete/);
 				// The record stays attempted: the walks disagreed, so nothing was confirmed.
 				const chain = chainOf(c.dir).chain as { delete?: { attempted?: string | null; confirmed?: string | null } };
 				expect(chain.delete?.confirmed).toBeNull();
-				await client2.close();
 			} finally {
-				await daemon2.kill();
+				await stopCase(c);
 			}
-		} finally {
-			await stopCase(c);
 		}
-	});
+	);
+
+	it(
+		"the crash read's walks disagree (present in walk 1, gone in walk 2) and stay unconfirmed through the broker (round-15 item 1)",
+		{ timeout: 180_000 },
+		async () => {
+			const c = await startCase({ GH_BROKER_SCRUB_CRASH_AT: "delete-confirmed" });
+			try {
+				// The mirror direction: the even-walk shift swaps the ghost's row, so walk 1 has
+				// the target and walk 2 does not. Same lengths, different id sets — the walks
+				// read as unstable either way, never as confirmed.
+				await driveToDeleted(c);
+				await seedListAndCrash(c, "even");
+				const error = await recoveryReserveRefused(c);
+				expect(error).toMatch(/could not be shown complete/);
+				const chain = chainOf(c.dir).chain as { delete?: { attempted?: string | null; confirmed?: string | null } };
+				expect(chain.delete?.confirmed).toBeNull();
+			} finally {
+				await stopCase(c);
+			}
+		}
+	);
+
+	it(
+		"the post-delete follow-up's two walks disagree and stay unconfirmed through the broker (round-15 item 1)",
+		{ timeout: 180_000 },
+		async () => {
+			const c = await startCase({});
+			try {
+				// A NO-CRASH run: the delete completes and the follow-up (the lag-aware
+				// confirmation) walks the owner list twice. The lagging ghost keeps the
+				// just-deleted repo in both walks' rows; the even-walk shift swaps its row, so
+				// walk 1 (odd) has the target and walk 2 (even) does not — the same length,
+				// different id sets. The follow-up refuses with the record attempted (the
+				// round-12 wording: a fresh delete reserve re-checks).
+				for (let i = 0; i < 100; i++) c.fake.repo(`example-org/filler-${String(i).padStart(3, "0")}`);
+				for (let i = 0; i < 5; i++) c.fake.repo(`example-org/tail-${i}`);
+				c.fake.listLagWalks = 3; // the ghost survives both of the follow-up's walks
+				await driveToDeleted(c);
+				const reserveStep = await call(c.client!, "reserve", {
+					kind: "delete",
+					owner: "example-org",
+					repo: "example-repo",
+					session: SESSION,
+					scrubToken: SCRUB_TOKEN
+				});
+				expect(reserveStep.ok, `reserve refused: ${reserveStep.ok ? "" : reserveStep.error}`).toBe(true);
+				const reservationId = String(
+					((reserveStep.result as { detail?: { reservation?: { id?: string } } }).detail?.reservation as { id?: string } | undefined)?.id ??
+						""
+				);
+				// The shift is armed after the reserve: the coverage proof's own walks must
+				// stay unshifted; the follow-up's walks are the ones that must disagree. The
+				// ghost's row (107: 107 live rows, the ghost appended) sits on page 2.
+				c.fake.shiftRowOnEvenWalk = 107;
+				await expect(
+					c.client!.call("scrub", {
+						action: "repo_delete",
+						reservationId,
+						session: SESSION,
+						scrubToken: SCRUB_TOKEN,
+						otp: scrubCode(SCRUB_SEED)
+					})
+				).rejects.toThrow(/could not be shown complete.*a fresh delete reserve/);
+				const chain = chainOf(c.dir).chain as { delete?: { attempted?: string | null; confirmed?: string | null } };
+				expect(chain.delete?.confirmed).toBeNull(); // the record stays attempted
+			} finally {
+				await stopCase(c);
+			}
+		}
+	);
+
 	it("the delete coverage proves the user route for the token's own repos (round-13 item 5b)", { timeout: 120_000 }, async () => {
 		const c = await startCase({});
 		try {
