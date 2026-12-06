@@ -990,6 +990,30 @@ describe("reserve", () => {
 		expect((refused as ScrubRefusal).message).toMatch(/not visible in a complete owner list/);
 	});
 
+	it("the halt refusal comes before the identity read (round-13 item 8)", async () => {
+		const h = harness();
+		// A halted chain: the reserve must refuse with the halt refusal even when the
+		// identity read at the requested name fails — a 5xx must not surface as a raw
+		// error past the halt check.
+		h.seed({
+			...emptyScrubState(T0),
+			scrubs: {
+				"scrub-1": {
+					scrubId: "scrub-1",
+					tokenHash: hashToken("tok-1"),
+					holdingLock: { scrubId: "scrub-1", acquiredAt: iso(T0) },
+					chains: [chainFixture({ phase: "moved-out", halt: { at: iso(T0), reason: "test halt", kind: "foreign" } })]
+				}
+			}
+		});
+		(h.github.identity as ReturnType<typeof vi.fn>).mockRejectedValue(Object.assign(new Error("boom"), { status: 500 }));
+		const refused = await h
+			.call(h.reserveArgs({ kind: "delete", scrubToken: "tok-1", session: "sess-1" }), h.caller)
+			.catch((err: unknown) => err);
+		expect(refused).toBeInstanceOf(ScrubRefusal);
+		expect((refused as ScrubRefusal).message).toMatch(/the chain is halted/);
+	});
+
 	it("the coverage proof runs on the chain the reservation lands on (round-13 item 2)", async () => {
 		const h = harness();
 		// X was example-org/repo (id 11) and was renamed away; Y was example-org/b (id 22)
