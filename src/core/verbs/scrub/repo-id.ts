@@ -31,10 +31,13 @@ export function splitFullName(fullName: string): { owner: string; repo: string }
 	return owner && repo ? { owner, repo } : undefined;
 }
 
-/** One repo's identity as GitHub reports it: the numeric id and the canonical full_name. */
+/** One repo's identity as GitHub reports it: the numeric id, the canonical full_name and
+ * the owner's type (round-12 item 7: the delete coverage proof records it for the later
+ * owner-list reads). */
 export interface RepoIdentity {
 	id: number;
 	fullName: string;
+	ownerType?: "User" | "Organization";
 }
 
 /**
@@ -58,7 +61,12 @@ export async function repoIdentity(
 			...withSignal({ signal: opts.signal })
 		});
 		if (typeof res.data.id !== "number") return undefined;
-		return { id: res.data.id, fullName: typeof res.data.full_name === "string" ? res.data.full_name : fullName };
+		const ownerType = res.data.owner?.type;
+		return {
+			id: res.data.id,
+			fullName: typeof res.data.full_name === "string" ? res.data.full_name : fullName,
+			...(ownerType === "User" || ownerType === "Organization" ? { ownerType } : {})
+		};
 	} catch (err) {
 		if (errStatus(err) === 404) return undefined;
 		throw err;

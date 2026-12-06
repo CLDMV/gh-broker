@@ -183,8 +183,10 @@ export async function collectList<R extends keyof Endpoints>(
 		// `Endpoints[R]["parameters"]` still satisfies that same generic type.
 		const pageParams = { ...params, per_page: 100 as const, page, ...withSignal(signal) } as Endpoints[R]["parameters"] & SignalOption;
 		const res = await req(octokit, route, pageParams);
-		// Array.isArray is the guard; the route's own item type is the checked result.
-		const pageItems: Item[] = Array.isArray(res.data) ? (res.data as Item[]) : [];
+		// A 200 whose body is not an array is NOT an empty last page (round-12 item 5):
+		// the list cannot be shown complete — throw, so the caller reads "incomplete".
+		if (!Array.isArray(res.data)) throw new Error(`${String(route)} page ${page} did not return an array`);
+		const pageItems = res.data as Item[];
 		items.push(...pageItems);
 		if (pageItems.length < 100) return items;
 	}

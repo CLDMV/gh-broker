@@ -116,6 +116,9 @@ export class FakeGitHub {
 	private server!: Server;
 	readonly url: { api: string; mcp: string } = { api: "", mcp: "" };
 	readonly repos = new Map<string, FakeRepo>();
+	/** Round-12 item 3: when set, the org list's Nth page answers 500 — a later page
+	 * failing must read as incomplete, never as absent. */
+	failOrgListPage: number | undefined = undefined;
 	readonly orgSecrets = {
 		actions: [] as Array<{ name: string; repos: number[] }>,
 		dependabot: [] as Array<{ name: string; repos: number[] }>,
@@ -395,15 +398,20 @@ export class FakeGitHub {
 		// The org owner's list: GET /orgs/{org}/repos?type=all, paginated. The repos whose
 		// owner is this org — private included (the fake's shape is private by default).
 		if (p[0] === "orgs" && p[2] === "repos" && method === "GET") {
+			// The broker must send type=all (round-12 item 3): the fake enforces it.
+			if (query.get("type") !== "all") return { status: 422, body: { message: "type must be all" } };
 			const org = seg(1).toLowerCase();
 			const page = Math.max(1, Number(query.get("page") ?? "1") || 1);
 			const perPage = Math.max(1, Number(query.get("per_page") ?? "30") || 30);
 			const rows = [...this.repos.values()].filter((r) => r.owner.toLowerCase() === org);
+			if (this.failOrgListPage !== undefined && page === this.failOrgListPage) return { status: 500, body: { message: "boom" } };
 			return { body: rows.slice((page - 1) * perPage, page * perPage).map((r) => this.repoShape(r)) };
 		}
 		// The user owner's list: GET /user/repos?affiliation=owner, paginated. The repos
 		// owned by the authenticated login itself.
 		if (p[0] === "user" && p[1] === "repos" && method === "GET") {
+			// The broker must send affiliation=owner (round-12 item 3): the fake enforces it.
+			if (query.get("affiliation") !== "owner") return { status: 422, body: { message: "affiliation must be owner" } };
 			const page = Math.max(1, Number(query.get("page") ?? "1") || 1);
 			const perPage = Math.max(1, Number(query.get("per_page") ?? "30") || 30);
 			const rows = [...this.repos.values()].filter((r) => r.owner.toLowerCase() === "scrub-bot");

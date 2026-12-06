@@ -24,7 +24,7 @@
  */
 
 import { describe, expect, it } from "vitest";
-import { rmSync } from "node:fs";
+import { readFileSync, rmSync } from "node:fs";
 import { join } from "node:path";
 
 import { FakeGitHub } from "./helpers/fake-github.mts";
@@ -71,6 +71,33 @@ describe("the owner repo list routes (round-DC)", () => {
 				// The third page is empty: the list is complete.
 				const page3 = await fetch(`${fake.url.api}/orgs/example-org/repos?type=all&per_page=1&page=3`);
 				expect(await page3.json()).toEqual([]);
+				// The payloads are doc-shaped: every row's keys are the openapi Repo schema's
+				// properties, and the schema's required keys are all present (round-12 item 3).
+				const spec = JSON.parse(readFileSync(join("node_modules", "@octokit", "openapi", "generated", "api.github.com.json"), "utf8")) as {
+					paths: Record<string, { get: { responses: Record<string, { content: Record<string, { schema: { $ref: string } }> }> } }>;
+					components: { schemas: Record<string, { properties: Record<string, unknown>; required?: string[] }> };
+				};
+				const repoRef = spec.paths["/orgs/{org}/repos"].get.responses["200"].content["application/json"].schema.items.$ref;
+				const repoSchema = spec.components.schemas[repoRef.split("/").pop()!];
+				for (const row of page1) {
+					for (const key of Object.keys(row)) expect(Object.keys(repoSchema.properties)).toContain(key);
+					for (const key of repoSchema.required ?? []) expect(Object.keys(row)).toContain(key);
+				}
+				// Both routes and their parameters exist in the openapi description (round-12
+				// item 3): the org route takes `type`, the user route takes `affiliation`.
+				const orgParams = spec.paths["/orgs/{org}/repos"].get;
+				const userGet = spec.paths["/user/repos"].get;
+				expect(orgParams).toBeDefined();
+				expect(userGet).toBeDefined();
+				const paramNames = (op: { parameters?: Array<{ name?: string; $ref?: string }> | undefined }): string[] =>
+					(op.parameters ?? []).map((p) => p.name ?? "").filter(Boolean);
+				expect(paramNames(orgParams)).toContain("type");
+				expect(paramNames(userGet)).toContain("affiliation");
+				// A later page (not the first) failing reads as incomplete, never absent
+				// (round-12 item 3): the fake's knob 500s the second page.
+				fake.failOrgListPage = 2;
+				const failed = await fetch(`${fake.url.api}/orgs/example-org/repos?type=all&per_page=100&page=2`);
+				expect(failed.status).toBe(500);
 				// The user route: GET /user/repos?affiliation=owner — the authenticated owner's
 				// own repos only.
 				const user = await fetch(`${fake.url.api}/user/repos?affiliation=owner`);
