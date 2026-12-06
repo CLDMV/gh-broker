@@ -109,6 +109,7 @@ function harness(seedChain: Record<string, unknown> | Array<Record<string, unkno
 		clock.t += ms;
 	});
 	const gate = { authorizeOnce: vi.fn(() => ({ otp: "single-use" as const })), lastScrubStep: vi.fn(() => 4242) };
+	let deleted = false; // a DELETE ran in this process: the owner list no longer shows the repo
 	const github: ScrubGithub = {
 		identity: vi.fn(async (fullName: string) => (fullName === "example-org/repo" ? { id: 11, fullName: "example-org/repo" } : undefined)),
 		issueNodeById: vi.fn(async () => undefined),
@@ -133,9 +134,23 @@ function harness(seedChain: Record<string, unknown> | Array<Record<string, unkno
 		createHoldingMilestone: vi.fn(async () => {}),
 		holdingIssues: vi.fn(async () => 0),
 		holdingMarker: vi.fn(async () => ({ sha: "m1", content: { scrubId: "scrub-1", tokenHash: hashToken("tok-1") } })),
+		// Round-DC: the owner-list coverage check's seams — the list sees the repo until a
+		// DELETE ran in this process (the fake's real semantics), and the token's login is
+		// not the repo's owner (the org route).
+		authenticatedLogin: vi.fn(async () => "scrub-bot"),
+		ownerRepoList: vi.fn(async () =>
+			deleted
+				? []
+				: [
+						{ id: 11, fullName: "example-org/repo" },
+						{ id: 42, fullName: "example-org/repo" }
+					]
+		),
 		writeHoldingMarker: vi.fn(async () => {}),
 		deleteHoldingMarker: vi.fn(async () => {}),
-		repoDelete: vi.fn(async () => {}),
+		repoDelete: vi.fn(async () => {
+			deleted = true; // the owner list no longer shows the repo (round-DC)
+		}),
 		npmProvenance: vi.fn(async () => ({ provenance: false, packages: [] }))
 	};
 	const repoIds = { holdingId: 2, protectedIds: new Set([1, 2]), scrubLogin: "repo-scrub" };
@@ -178,7 +193,23 @@ function harness(seedChain: Record<string, unknown> | Array<Record<string, unkno
 			...over
 		};
 	};
-	return { dir, statePath, clock, store, sleep, gate, github, service, caller, call, readState, reserveConsuming };
+	return {
+		dir,
+		statePath,
+		clock,
+		store,
+		sleep,
+		gate,
+		github,
+		service,
+		caller,
+		call,
+		readState,
+		reserveConsuming,
+		markDeleted: (): void => {
+			deleted = true; // the fake's real semantics: a 404 on DELETE means the repo is gone from the list
+		}
+	};
 }
 
 beforeEach(() => {
@@ -283,12 +314,42 @@ describe("the consuming reserves", () => {
 	it("the reserve's crash path: a delete recorded as attempted whose repo is gone confirms it", async () => {
 		const h = harness(chainFixture({ delete: { attempted: iso(T0), confirmed: null } }));
 		(h.github.identity as ReturnType<typeof vi.fn>).mockResolvedValueOnce(undefined); // the crash read: the repo is gone
+		(h.github.ownerRepoList as ReturnType<typeof vi.fn>).mockResolvedValue([]); // the old id is absent from the owner list (round-DC)
 		await expect(
 			h.call({ action: "reserve", kind: "delete", owner: "example-org", repo: "repo", session: "sess-1", scrubToken: "tok-1" })
 		).rejects.toThrow(/the crash recovery confirmed it.*repo_create/);
 		const chain = h.readState().scrubs!["scrub-1"]!.chains[0]!;
 		expect(chain.phase).toBe("deleted");
 		expect(chain.delete.confirmed).not.toBeNull();
+	});
+
+	it("the renamed-and-squatted recovery: the name 404s while the old id is still in the owner list — the record stays attempted (round-DC)", async () => {
+		const h = harness(chainFixture({ delete: { attempted: iso(T0), confirmed: null } }));
+		// The original was renamed and a squatter took the old name; the squatter was
+		// removed, so the NAME 404s — but the old id is STILL in the owner's complete
+		// repo list (the original lives under its new name). The name is not proof: the
+		// record stays attempted, unconfirmed.
+		(h.github.identity as ReturnType<typeof vi.fn>).mockResolvedValue(undefined); // the name is gone
+		// The ownerRepoList default: the list still shows the old id (the original exists).
+		await expect(
+			h.call({ action: "reserve", kind: "delete", owner: "example-org", repo: "repo", session: "sess-1", scrubToken: "tok-1" })
+		).rejects.toThrow(/the owner's repo list still shows the old id.*check the original wasn't transferred/);
+		const chain = h.readState().scrubs!["scrub-1"]!.chains[0]!;
+		expect(chain.delete.confirmed).toBeNull(); // the record stays attempted
+		expect(chain.phase).toBe("moved-out");
+	});
+
+	it("a failed page of the owner list gives unconfirmed, never confirmed (round-DC)", async () => {
+		const h = harness(chainFixture({ delete: { attempted: iso(T0), confirmed: null } }));
+		// Any failed page, rate limit or list that can't be shown complete is
+		// "unconfirmed, retry" — never a confirmed delete.
+		(h.github.identity as ReturnType<typeof vi.fn>).mockResolvedValue(undefined); // the name is gone
+		(h.github.ownerRepoList as ReturnType<typeof vi.fn>).mockRejectedValue(Object.assign(new Error("rate limited"), { status: 429 }));
+		await expect(
+			h.call({ action: "reserve", kind: "delete", owner: "example-org", repo: "repo", session: "sess-1", scrubToken: "tok-1" })
+		).rejects.toThrow(/could not be shown complete.*check the original wasn't transferred/);
+		const chain = h.readState().scrubs!["scrub-1"]!.chains[0]!;
+		expect(chain.delete.confirmed).toBeNull();
 	});
 
 	it("a squatter at the old name does NOT confirm the delete (round-4 M-E): the record stays attempted", async () => {
@@ -445,10 +506,49 @@ describe("repo_delete", () => {
 		await expect(h.call(args)).rejects.toThrow(/npm provenance and no recorded npm_ack/);
 	});
 
+	it("the post-DELETE follow-up confirms only after the old id leaves the owner list (round-DC)", async () => {
+		const h = harness();
+		const args = await h.reserveConsuming("delete");
+		(h.github.identity as ReturnType<typeof vi.fn>)
+			.mockResolvedValueOnce({ id: 11, fullName: "example-org/repo" })
+			.mockResolvedValueOnce({ id: 11, fullName: "example-org/repo" })
+			.mockResolvedValueOnce({ id: 11, fullName: "example-org/repo" });
+		// The listing can lag just after a delete: the FIRST owner-list read after the
+		// DELETE still shows the old id — the follow-up refuses with the record attempted
+		// — and the recovery (a fresh delete reserve, whose crash read re-checks) confirms
+		// once the lag passes.
+		let lag = 1;
+		(h.github.ownerRepoList as ReturnType<typeof vi.fn>).mockImplementation(async () =>
+			lag-- > 0
+				? [
+						{ id: 11, fullName: "example-org/repo" },
+						{ id: 42, fullName: "example-org/repo" }
+					]
+				: []
+		);
+		await expect(h.call(args)).rejects.toThrow(
+			/the delete landed, but the delete's outcome is not settled: the owner's repo list still shows the old id/
+		);
+		let chain = h.readState().scrubs!["scrub-1"]!.chains[0]!;
+		expect(chain.delete.confirmed).toBeNull(); // the record stays attempted
+		// The recovery: a fresh delete reserve. Its coverage check is skipped (the chain
+		// has an attempted delete — the crash path) and its crash read confirms: the list
+		// no longer shows the old id.
+		h.clock.t += 120_000 + 1; // the void's cooldown passes
+		(h.github.identity as ReturnType<typeof vi.fn>).mockResolvedValue(undefined); // the name is gone
+		await expect(
+			h.call({ action: "reserve", kind: "delete", owner: "example-org", repo: "repo", session: "sess-1", scrubToken: "tok-1" })
+		).rejects.toThrow(/the crash recovery confirmed it.*check the original wasn't transferred/);
+		chain = h.readState().scrubs!["scrub-1"]!.chains[0]!;
+		expect(chain.delete.confirmed).not.toBeNull();
+		expect(chain.phase).toBe("deleted");
+	});
+
 	it("a 404 on the DELETE is not confirmation on its own: the record confirms by the id", async () => {
 		const h = harness();
 		const args = await h.reserveConsuming("delete");
 		(h.github.repoDelete as ReturnType<typeof vi.fn>).mockRejectedValueOnce(Object.assign(new Error("Not Found"), { status: 404 }));
+		h.markDeleted(); // a 404 on DELETE means the repo is gone: the owner list no longer shows it (round-DC)
 		// The pre-DELETE resolve sees the repo; the follow-up read finds it gone → confirmed.
 		// The consume's reads (the reserve ran under the default mock): the §5 check sees
 		// the repo, the TOCTOU re-check sees it, the DELETE's destination resolve sees it
@@ -523,6 +623,7 @@ describe("repo_delete", () => {
 		(h.github.repoDelete as ReturnType<typeof vi.fn>).mockImplementationOnce(async () => {
 			// While the DELETE ran, a race moved the chain out of moved-out (e.g. a recovery
 			// put it back to open). An unfinished chain is still found — the phase check trips.
+			h.markDeleted(); // the DELETE ran: the owner list no longer shows the repo (round-DC)
 			const state = h.readState();
 			state.scrubs!["scrub-1"]!.chains[0]!.phase = "open";
 			writeScrubFile(h.statePath, state, OWNER);
@@ -583,6 +684,7 @@ describe("repo_delete", () => {
 			seq++;
 			return seq <= 1 ? { id: 11, fullName: "example-org/repo" } : undefined;
 		});
+		(h.github.ownerRepoList as ReturnType<typeof vi.fn>).mockResolvedValue([]); // the old id is absent from the owner list (round-DC)
 		await expect(h.call(args)).rejects.toThrow(/the crash recovery confirmed it/);
 
 		const chain = h.readState().scrubs!["scrub-1"]!.chains[0]!;

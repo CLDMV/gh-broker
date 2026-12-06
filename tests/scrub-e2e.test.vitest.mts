@@ -44,6 +44,38 @@ import {
 
 const SCRUB_SEED = "KRSXG5CTMVRXEZLUKRSXG5CTMVRXEZLU";
 
+describe("the owner repo list routes (round-DC)", () => {
+	it(
+		"the org route lists every page of the owner's repos, private included; the user route lists the authenticated owner's",
+		{ timeout: 60_000 },
+		async () => {
+			const fake = new FakeGitHub();
+			await fake.listen();
+			try {
+				fake.repo("example-org/one");
+				fake.repo("example-org/two");
+				fake.repo("scrub-bot/own-repo");
+				// The org route: GET /orgs/example-org/repos?type=all — both org repos, private
+				// included, and NOT the user-owned one.
+				const org = await fetch(`${fake.url.api}/orgs/example-org/repos?type=all&per_page=1&page=1`);
+				const orgRows = (await org.json()) as Array<{ id: number; full_name: string; private: boolean }>;
+				expect(orgRows.map((r) => r.full_name).sort()).toEqual(["example-org/one", "example-org/two"]);
+				expect(orgRows.every((r) => r.private === true)).toBe(true); // private repos included
+				// The second page is empty: the list is complete at one page of one.
+				const orgPage2 = await fetch(`${fake.url.api}/orgs/example-org/repos?type=all&per_page=1&page=2`);
+				expect(await orgPage2.json()).toEqual([]);
+				// The user route: GET /user/repos?affiliation=owner — the authenticated owner's
+				// own repos only.
+				const user = await fetch(`${fake.url.api}/user/repos?affiliation=owner`);
+				const userRows = (await user.json()) as Array<{ id: number; full_name: string }>;
+				expect(userRows.map((r) => r.full_name)).toEqual(["scrub-bot/own-repo"]);
+			} finally {
+				await fake.close();
+			}
+		}
+	);
+});
+
 describe("the two-agent e2e over real sockets (design #291 §9)", () => {
 	it("A runs the full chain; B never sees or reaches scrub; the guard lifts at finish", { timeout: 420_000 }, async () => {
 		const fake = new FakeGitHub();

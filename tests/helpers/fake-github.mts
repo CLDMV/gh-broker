@@ -288,7 +288,7 @@ export class FakeGitHub {
 			}
 			// The MCP endpoint: the upstream pool's Streamable-HTTP transport POSTs here.
 			if (url.pathname === "/mcp") return this.mcp(bodyRaw, res);
-			const out = this.route(method, url.pathname, bodyRaw);
+			const out = this.route(method, url.pathname, bodyRaw, url.searchParams);
 			if (out.status === 404) this.misses.push(`${method} ${url.pathname}`);
 			if (process.env.GH_BROKER_FAKE_TRACE === "1") console.error(`fake: ${method} ${url.pathname} -> ${out.status ?? 200}`);
 			this.responses.push(`${method} ${url.pathname} -> ${out.status ?? 200}`.slice(0, 120));
@@ -373,7 +373,7 @@ export class FakeGitHub {
 
 	// ---- The REST/GraphQL handlers ---------------------------------------------------------
 
-	private route(method: string, pathname: string, bodyRaw: string): { status?: number; body?: unknown } {
+	private route(method: string, pathname: string, bodyRaw: string, query: URLSearchParams): { status?: number; body?: unknown } {
 		this.lastMiss = "";
 		const body = bodyRaw ? (JSON.parse(bodyRaw) as Record<string, unknown>) : {};
 		// Write requests record the WHOLE body (round-5 M4's L11 bullet): the nonce-scan
@@ -390,6 +390,25 @@ export class FakeGitHub {
 
 		// ---- The credential's own identity ------------------------------------------------
 		if (p[0] === "user" && method === "GET") return { body: { login: "scrub-bot" } };
+
+		// ---- The owner repo lists (round-DC): the delete confirmation's coverage proof ----
+		// The org owner's list: GET /orgs/{org}/repos?type=all, paginated. The repos whose
+		// owner is this org — private included (the fake's shape is private by default).
+		if (p[0] === "orgs" && p[2] === "repos" && method === "GET") {
+			const org = seg(1).toLowerCase();
+			const page = Math.max(1, Number(query.get("page") ?? "1") || 1);
+			const perPage = Math.max(1, Number(query.get("per_page") ?? "30") || 30);
+			const rows = [...this.repos.values()].filter((r) => r.owner.toLowerCase() === org);
+			return { body: rows.slice((page - 1) * perPage, page * perPage).map((r) => this.repoShape(r)) };
+		}
+		// The user owner's list: GET /user/repos?affiliation=owner, paginated. The repos
+		// owned by the authenticated login itself.
+		if (p[0] === "user" && p[1] === "repos" && method === "GET") {
+			const page = Math.max(1, Number(query.get("page") ?? "1") || 1);
+			const perPage = Math.max(1, Number(query.get("per_page") ?? "30") || 30);
+			const rows = [...this.repos.values()].filter((r) => r.owner.toLowerCase() === "scrub-bot");
+			return { body: rows.slice((page - 1) * perPage, page * perPage).map((r) => this.repoShape(r)) };
+		}
 
 		// ---- Repo-level ------------------------------------------------------------------
 		if (p[0] === "repos") {

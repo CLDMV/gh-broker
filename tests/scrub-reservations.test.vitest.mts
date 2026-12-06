@@ -97,7 +97,12 @@ function harness() {
 		destructionSet: vi.fn(async () => READ_SET()),
 		holdingIssues: vi.fn(async () => 0),
 		holdingMarker: vi.fn(async () => undefined),
-		writeHoldingMarker: vi.fn(async () => {})
+		writeHoldingMarker: vi.fn(async () => {}),
+		// Round-DC: the owner-list coverage check's seams — the org's list sees the repo
+		// (the coverage proof passes), and the token's login is not the repo's owner (the
+		// org route).
+		authenticatedLogin: vi.fn(async () => "scrub-bot"),
+		ownerRepoList: vi.fn(async () => [{ id: 11, fullName: "example-org/repo" }])
 	};
 	const repoIds = { holdingId: 2, protectedIds: new Set([1, 2]), scrubLogin: "repo-scrub" };
 	const service = new ScrubService(
@@ -885,6 +890,55 @@ describe("reserve", () => {
 			/scrub reserve: no repo at example-org\/repo \(or the scrub credential cannot see it\)/
 		);
 		expect(h2.readState().reservation).toBeNull(); // nothing was reserved
+	});
+
+	it("a delete reserve is refused when the old id is absent from the owner list (round-DC)", async () => {
+		const h = harness();
+		// A scrub with an unattempted chain: the coverage proof applies to the pre-delete
+		// reserve — the reserve requires the old id to appear in a complete owner list — a
+		// token that cannot see the repo (the list omits it) is refused up front.
+		h.seed({
+			...emptyScrubState(T0),
+			scrubs: {
+				"scrub-1": {
+					scrubId: "scrub-1",
+					tokenHash: hashToken("tok-1"),
+					holdingLock: { scrubId: "scrub-1", acquiredAt: iso(T0) },
+					chains: [chainFixture()]
+				}
+			}
+		});
+		(h.github.ownerRepoList as ReturnType<typeof vi.fn>).mockResolvedValue([]);
+		const refused = await h
+			.call(h.reserveArgs({ kind: "delete", scrubToken: "tok-1", session: "sess-1" }), h.caller)
+			.catch((err: unknown) => err);
+		expect(refused).toBeInstanceOf(ScrubRefusal);
+		expect((refused as ScrubRefusal).message).toMatch(/not visible in a complete owner list/);
+		expect(h.readState().reservation).toBeNull(); // nothing was reserved
+	});
+
+	it("a delete reserve is refused when the owner list cannot be shown complete (round-DC)", async () => {
+		const h = harness();
+		// A failed page, a rate limit, an over-cap list: the list cannot be shown complete
+		// — the coverage is unproven, so the reserve is refused.
+		h.seed({
+			...emptyScrubState(T0),
+			scrubs: {
+				"scrub-1": {
+					scrubId: "scrub-1",
+					tokenHash: hashToken("tok-1"),
+					holdingLock: { scrubId: "scrub-1", acquiredAt: iso(T0) },
+					chains: [chainFixture()]
+				}
+			}
+		});
+		(h.github.ownerRepoList as ReturnType<typeof vi.fn>).mockRejectedValue(Object.assign(new Error("rate limited"), { status: 429 }));
+		const refused = await h
+			.call(h.reserveArgs({ kind: "delete", scrubToken: "tok-1", session: "sess-1" }), h.caller)
+			.catch((err: unknown) => err);
+		expect(refused).toBeInstanceOf(ScrubRefusal);
+		expect((refused as ScrubRefusal).message).toMatch(/not visible in a complete owner list/);
+		expect(h.readState().reservation).toBeNull();
 	});
 
 	it("the consuming reserve kinds refuse on their arguments, with their context", async () => {

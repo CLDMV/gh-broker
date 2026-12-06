@@ -195,6 +195,7 @@ function harness(seedState: ScrubState | undefined = scrubFixture([chainFixture(
 		clock.t += ms;
 	});
 	const gate = { authorizeOnce: vi.fn(() => ({ otp: "single-use" as const })), lastScrubStep: vi.fn(() => 4242) };
+	let deleted = false; // a DELETE ran in this process: the owner list no longer shows the repo
 	const github: ScrubGithub = {
 		identity: vi.fn(async (fullName: string) => (fullName === "example-org/repo" ? { id: 11, fullName: "example-org/repo" } : undefined)),
 		issueNodeById: vi.fn(async () => undefined),
@@ -214,9 +215,16 @@ function harness(seedState: ScrubState | undefined = scrubFixture([chainFixture(
 		createHoldingMilestone: vi.fn(async () => {}),
 		holdingIssues: vi.fn(async () => 0),
 		holdingMarker: vi.fn(async () => ({ sha: "m1", content: { scrubId: "scrub-1", tokenHash: hashToken("tok-1") } })),
+		// Round-DC: the owner-list coverage check's seams — the list sees the repo until a
+		// DELETE ran in this process (the fake's real semantics), and the token's login is
+		// not the repo's owner (the org route).
+		authenticatedLogin: vi.fn(async () => "scrub-bot"),
+		ownerRepoList: vi.fn(async () => (deleted ? [] : [{ id: 11, fullName: "example-org/repo" }])),
 		writeHoldingMarker: vi.fn(async () => {}),
 		deleteHoldingMarker: vi.fn(async () => {}),
-		repoDelete: vi.fn(async () => {}),
+		repoDelete: vi.fn(async () => {
+			deleted = true; // the owner list no longer shows the repo (round-DC)
+		}),
 		npmProvenance: vi.fn(async () => ({ provenance: false, packages: [] })),
 		repoFacts: vi.fn(async () => ({
 			id: 42,
@@ -778,7 +786,10 @@ describe("abort", () => {
 	it("the crash path refuses when the old id is gone (the delete landed) or issues remain", async () => {
 		const h = harness(scrubFixture([chainFixture({ phase: "moved-out", delete: { attempted: iso(T0), confirmed: null } })]));
 		(h.github.identity as ReturnType<typeof vi.fn>).mockResolvedValueOnce(undefined); // the crash read: the repo is gone
-		await expect(h.call(actionArgs({ action: "abort" }))).rejects.toThrow(/the delete landed.*crash recovery confirms it/);
+		(h.github.ownerRepoList as ReturnType<typeof vi.fn>).mockResolvedValue([]); // the old id is absent from the owner list (round-DC)
+		await expect(h.call(actionArgs({ action: "abort" }))).rejects.toThrow(
+			/the delete landed.*abort's check confirmed it.*check the original wasn't transferred/
+		);
 		const h2 = harness(scrubFixture([chainFixture({ phase: "moved-out", delete: { attempted: iso(T0), confirmed: null } })]));
 		(h2.github.allIssues as ReturnType<typeof vi.fn>).mockResolvedValue({ count: 3, lowest: 4 });
 		await expect(h2.call(actionArgs({ action: "abort" }))).rejects.toThrow(/does not go back to moved-out/);
@@ -940,7 +951,10 @@ describe("abort", () => {
 		// A squatter took the name, but the OLD REPO is gone: the id lookup 404s.
 		(h.github.identity as ReturnType<typeof vi.fn>).mockResolvedValue({ id: 99, fullName: "example-org/repo" });
 		(h.github.identity as ReturnType<typeof vi.fn>).mockResolvedValueOnce(undefined); // the crash read: the repo is gone
-		await expect(h.call(actionArgs({ action: "abort" }))).rejects.toThrow(/the delete landed.*repo_create/);
+		(h.github.ownerRepoList as ReturnType<typeof vi.fn>).mockResolvedValue([]); // the old id is absent from the owner list (round-DC)
+		await expect(h.call(actionArgs({ action: "abort" }))).rejects.toThrow(
+			/the delete landed.*abort's check confirmed it.*repo_create continues/
+		);
 		expect(h.github.allIssues).not.toHaveBeenCalled(); // the squatter's repo is never read
 	});
 

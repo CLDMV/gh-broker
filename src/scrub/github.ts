@@ -137,6 +137,15 @@ export interface ScrubGithub {
 	deleteHoldingMarker(sha: string): Promise<void>;
 	/** DELETE the repo (design #291 §5). Throws on a failed request. */
 	repoDelete(fullName: string): Promise<void>;
+	/** The authenticated login (GET /user — the docs' "Get the authenticated user"),
+	 * which tells an owner-list check whether the repo's owner is the token's own user
+	 * (the /user/repos route) or an org they admin (the /orgs/{org}/repos route). */
+	authenticatedLogin(): Promise<string>;
+	/** The owner's complete repo list (round-DC): every page of GET /orgs/{org}/repos
+	 * with type=all for an org owner, or GET /user/repos with affiliation=owner for a
+	 * user owner. Any failed page, rate limit or over-cap list THROWS — a partial list
+	 * is never returned, so a caller that catches knows the list was not complete. */
+	ownerRepoList(owner: string, isOrg: boolean): Promise<Array<{ id: number; fullName: string }>>;
 	/** The npm-provenance check (design #291 §6): the repo's root package.json package
 	 * against the registry — whether any visible version is provenance-attested, and the
 	 * package names the ack list must cover. Workspace members are taken as declared. */
@@ -480,6 +489,18 @@ export function scrubGithub(octokit: () => Octokit, holdingRepo: string, opts: {
 			const { owner, repo } = split(fullName);
 			return req(octokit(), "DELETE /repos/{owner}/{repo}", { owner, repo, ...signal() }).then(() => undefined);
 		},
+		authenticatedLogin: async () => {
+			const res = await req(octokit(), "GET /user", { ...signal() });
+			return typeof res.data.login === "string" ? res.data.login : "";
+		},
+		ownerRepoList: (owner, isOrg) =>
+			isOrg
+				? collectList(octokit(), "GET /orgs/{org}/repos", { org: owner, type: "all" }, signal()).then((rows) =>
+						rows.map((r) => ({ id: Number(r.id), fullName: r.full_name }))
+					)
+				: collectList(octokit(), "GET /user/repos", { affiliation: "owner" }, signal()).then((rows) =>
+						rows.map((r) => ({ id: Number(r.id), fullName: r.full_name }))
+					),
 		npmProvenance: (fullName) => npmProvenanceOf(octokit(), fullName, signal()),
 		repoFacts: (fullName) => repoFactsOf(octokit(), fullName, signal()),
 		setSecurityUpdates: (fullName, enabled) => setSecurityUpdatesOf(octokit(), fullName, enabled, signal()),
