@@ -392,7 +392,7 @@ describe("the consuming reserves", () => {
 		// The reserve's crash path took the one retry (the repo was still there), so the
 		// consume's crash read sees the retry already spent (round-14 item 3).
 		await expect(h.call(args)).rejects.toThrow(
-			/the owner's repo list still shows the old id.*the retry is already spent.*the recovery is root's: remove the repo at the name by hand/
+			/the owner's repo list still shows the old id.*the retry is already spent.*the recovery is root's: remove the repo at `[^`]+` by hand/
 		);
 		expect(h.github.ownerRepoList).toHaveBeenCalledWith("other-user", false); // the user route
 		const chain = h.readState().scrubs!["scrub-1"]!.chains[0]!;
@@ -449,8 +449,29 @@ describe("the consuming reserves", () => {
 		await expect(
 			h.call({ action: "reserve", kind: "delete", owner: "example-org", repo: "repo", session: "sess-1", scrubToken: "tok-1" })
 		).rejects.toThrow(
-			// The chain's own name is in the advice (the retire command is runnable as-is).
-			/the retry is already spent.*remove the repo at the name by hand.*sudo gh-broker scrub retire example-org\/repo/
+			// The advice names the repo the LIST shows — under its CURRENT name (the old name
+			// already 404s) — and the retire command is runnable as-is.
+			/the retry is already spent.*remove the repo at `example-org\/renamed-repo` by hand.*sudo gh-broker scrub retire example-org\/repo/
+		);
+		const chain = h.readState().scrubs!["scrub-1"]!.chains[0]!;
+		expect(chain.delete.confirmed).toBeNull(); // the record stays attempted
+	});
+
+	it("a malformed recorded name fails closed — the crash read refuses, never confirms (round-16 item 2)", async () => {
+		const h = harness(
+			chainFixture({
+				oldName: "malformed",
+				delete: { attempted: iso(T0), confirmed: null },
+				phase: "moved-out"
+			})
+		);
+		// The recorded name has no owner/repo shape: walking its "owner" would read a
+		// wrong list and could confirm the delete (the list here reads absent, so a
+		// broker that skips the shape check would CONFIRM). The read refuses instead.
+		(h.github.identity as ReturnType<typeof vi.fn>).mockResolvedValue(undefined); // the name 404s
+		(h.github.ownerRepoList as ReturnType<typeof vi.fn>).mockResolvedValue([]); // both walks read absent
+		await expect(h.call({ action: "abort", scrubToken: "tok-1" })).rejects.toThrow(
+			/the chain's recorded name is not owner\/repo \(malformed\)/
 		);
 		const chain = h.readState().scrubs!["scrub-1"]!.chains[0]!;
 		expect(chain.delete.confirmed).toBeNull(); // the record stays attempted
@@ -508,7 +529,7 @@ describe("the consuming reserves", () => {
 		// the consume's crash read sees the retry already spent (round-14 item 3).
 		(h.github.ownerRepoList as ReturnType<typeof vi.fn>).mockResolvedValue([{ id: 11, fullName: "example-org/renamed-repo" }]);
 		await expect(h.call(args)).rejects.toThrow(
-			/the owner's repo list still shows the old id.*the retry is already spent.*the recovery is root's: remove the repo at the name by hand/
+			/the owner's repo list still shows the old id.*the retry is already spent.*the recovery is root's: remove the repo at `[^`]+` by hand/
 		);
 		const chain = h.readState().scrubs!["scrub-1"]!.chains[0]!;
 		expect(chain.delete.confirmed).toBeNull(); // the record stays attempted

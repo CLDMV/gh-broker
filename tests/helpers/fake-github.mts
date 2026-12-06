@@ -150,10 +150,28 @@ export class FakeGitHub {
 	/** Round-15 item 1: when set, the owner list's row at this index is REPLACED with a
 	 * shifted-in repo on the ODD walks (1st, 3rd, …) — so two walks carry different id
 	 * sets while their lengths agree. The broker's walks then read as unstable
-	 * (complete=false), never as confirmed-absent. */
-	shiftRowOnOddWalk: number | undefined = undefined;
+	 * (complete=false), never as confirmed-absent. Round-16 item 3: the odd/even parity
+	 * counts from when the knob was ARMED, not from the fake's global walk counter — a
+	 * change in how many walks happen earlier cannot silently flip the direction. */
+	private shiftRowOddValue: number | undefined = undefined;
+	private shiftRowOddBase = 0;
+	get shiftRowOnOddWalk(): number | undefined {
+		return this.shiftRowOddValue;
+	}
+	set shiftRowOnOddWalk(v: number | undefined) {
+		this.shiftRowOddValue = v;
+		if (v !== undefined) this.shiftRowOddBase = this.orgListWalk;
+	}
 	/** The same, for the EVEN walks (2nd, 4th, …): the mirror direction. */
-	shiftRowOnEvenWalk: number | undefined = undefined;
+	private shiftRowEvenValue: number | undefined = undefined;
+	private shiftRowEvenBase = 0;
+	get shiftRowOnEvenWalk(): number | undefined {
+		return this.shiftRowEvenValue;
+	}
+	set shiftRowOnEvenWalk(v: number | undefined) {
+		this.shiftRowEvenValue = v;
+		if (v !== undefined) this.shiftRowEvenBase = this.orgListWalk;
+	}
 	/** Round-15 item 1: how many WALKS a deleted repo stays in the owner lists after its
 	 * DELETE (the listing's lag). A repo deleted with this set > 0 appears in the first
 	 * walks' rows and disappears after, so a walk pair can disagree about it. */
@@ -461,7 +479,19 @@ export class FakeGitHub {
 			let rows = [...this.repos.values()].filter((r) => r.owner.toLowerCase() === org);
 			// The lagging ghosts ride along until their walks run out.
 			rows = rows.concat(this.listGhosts.filter((g) => g.walksLeft > 0).map((g) => g.repo));
-			const shiftRow = this.orgListWalk % 2 === 1 ? this.shiftRowOnOddWalk : this.shiftRowOnEvenWalk;
+			// The parity counts from the arm walk (round-16 item 3): the walks of the call
+			// under test are 1st, 2nd, … relative to when the knob was set.
+			// The parity counts from the arm walk (round-16 item 3): the walks of the call
+			// under test are 1st, 2nd, … relative to when their knob was set. Each knob has
+			// its own base, so arming one cannot disturb the other's parity.
+			const relOdd = this.orgListWalk - this.shiftRowOddBase;
+			const relEven = this.orgListWalk - this.shiftRowEvenBase;
+			const shiftRow =
+				this.shiftRowOnOddWalk !== undefined && relOdd % 2 === 1
+					? this.shiftRowOnOddWalk
+					: this.shiftRowOnEvenWalk !== undefined && relEven % 2 === 0
+						? this.shiftRowOnEvenWalk
+						: undefined;
 			if (shiftRow !== undefined && rows.length > shiftRow) {
 				const shifted = [...rows];
 				shifted[shiftRow] = { ...shifted[shiftRow]!, id: 99999 + shiftRow, name: `shifted-in-${shiftRow}` };
