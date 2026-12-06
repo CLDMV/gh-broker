@@ -1037,7 +1037,7 @@ export class ScrubService implements ScrubVerbs {
 							listed.currentFullName,
 							retrySpent,
 							chainByName.oldName,
-							`with id ${chainByName.oldId} under ${owner}`
+							`the repo with id ${chainByName.oldId} under ${owner}`
 						)} — before treating a delete confirmed after a crash as final, check the original wasn't transferred. Nothing was reserved.`,
 						{ scrub: { action: "reserve", scrubId: scrub.scrubId, chain: chainByName.oldName, target: fullName } }
 					);
@@ -4364,7 +4364,7 @@ export class ScrubService implements ScrubVerbs {
 							listed.currentFullName,
 							retrySpent,
 							scope.chain.oldName,
-							`with id ${scope.chain.oldId} under ${oldOwner}`
+							`the repo with id ${scope.chain.oldId} under ${oldOwner}`
 						)} — before treating a delete confirmed after a crash as final, check the original wasn't transferred`,
 						{ scrub: context }
 					);
@@ -4712,7 +4712,7 @@ export class ScrubService implements ScrubVerbs {
 							listed.currentFullName,
 							retrySpent,
 							chainForType?.oldName,
-							`with id ${r.repoId} under ${r.owner}`
+							`the repo with id ${r.repoId} under ${r.owner}`
 						)} — before treating a delete confirmed after a crash as final, check the original wasn't transferred`,
 						context
 					);
