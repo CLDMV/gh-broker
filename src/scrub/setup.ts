@@ -36,7 +36,8 @@ import { ScrubService, type ScrubServiceOptions } from "./service.ts";
 import { ScrubStore } from "./store.ts";
 import { scrubStatePath } from "./paths.ts";
 import type { ScrubGithub } from "./github.ts";
-import { scrubLimits } from "./reservations.ts";
+import { grantLive, scrubLimits } from "./reservations.ts";
+import { effectiveNow } from "./types.ts";
 import { errMessage } from "./narrow.ts";
 
 /**
@@ -169,6 +170,21 @@ export function createScrub(
 			createTimeoutMs: deps.timeoutMs
 		}
 	);
+	// A restart ends every grant (design #291 §3c): the connections they were bound to
+	// are gone, so the grants are revoked at startup, before anything reads them. The
+	// write is one section; a store that will not read stays as it is (scrub is
+	// unavailable with its reason either way).
+	try {
+		void store.run(() => {
+			const read = store.read();
+			if (!read.ok) return;
+			const now = effectiveNow(read.state, Date.now());
+			const grants = read.state.grants.map((g) => (grantLive(g, now) ? { ...g, revoked: "restart" as const } : g));
+			if (grants.some((g, i) => g !== read.state.grants[i])) store.write({ ...read.state, grants });
+		});
+	} catch {
+		/* the startup revocation is best-effort: the draw's own checks still govern */
+	}
 	return {
 		service,
 		problem: () => state,

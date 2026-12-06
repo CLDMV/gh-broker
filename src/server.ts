@@ -35,6 +35,12 @@ export interface ServerOptions {
 	/** The group database to read agents from. Defaults to /etc/group. */
 	groupFile?: string;
 	/**
+	 * Run when an agent socket closes, with that connection's id (design #291 §3c): the
+	 * scrub grants bound to the connection are revoked at once. Never throws into the
+	 * close handling; the callee logs its own failures.
+	 */
+	onConnectionClose?: (connectionId: string) => void;
+	/**
 	 * Per-agent extra tools (design #291 §1's per-agent catalog): tools served only on the
 	 * sockets of the users the callback lists them for. The daemon appends the scrub tool
 	 * for the users in config.scrub.agents; everyone else's tools/list never shows it. The
@@ -102,7 +108,14 @@ export async function daemonCatalog(
  * connection's id as the caller (allowlist + OTP + owner/mode → PAT + forward/dispatch). The
  * token never crosses to this side.
  */
-function handleConnection(socket: Socket, router: Router, catalog: Tool[], user: string, connection: string): void {
+function handleConnection(
+	socket: Socket,
+	router: Router,
+	catalog: Tool[],
+	user: string,
+	connection: string,
+	onConnectionClose?: (connectionId: string) => void
+): void {
 	const server = new Server(SERVER_INFO, { capabilities: { tools: { listChanged: true } } });
 
 	server.setRequestHandler(ListToolsRequestSchema, async () => ({ tools: catalog }));
@@ -116,7 +129,15 @@ function handleConnection(socket: Socket, router: Router, catalog: Tool[], user:
 		console.error(`gh-broker: connection error: ${(err as Error).message}`);
 		socket.destroy();
 	});
-	socket.on("close", () => void server.close().catch(() => {}));
+	socket.on("close", () => {
+		void server.close().catch(() => {});
+		// The connection is gone: the scrub grants bound to it die with it (§3c).
+		try {
+			onConnectionClose?.(connection);
+		} catch (err) {
+			console.error(`gh-broker: the connection-close hook failed: ${(err as Error).message}`);
+		}
+	});
 	socket.on("error", () => {
 		/* client hangup — ignore */
 	});
@@ -142,14 +163,15 @@ function listenFor(
 	agent: Agent,
 	router: Router,
 	catalog: Tool[],
-	extraToolsFor?: ServerOptions["extraToolsFor"]
+	extraToolsFor: ServerOptions["extraToolsFor"],
+	onConnectionClose?: ServerOptions["onConnectionClose"]
 ): Promise<void> {
 	// This agent's catalog: the shared one, plus the per-agent extras (the scrub tool for
 	// the users config.scrub.agents lists).
 	const tools = [...catalog, ...(extraToolsFor?.(agent.user) ?? [])];
 	if (existsSync(path)) unlinkSync(path); // clear a stale socket from a prior run
 	return new Promise((resolve, reject) => {
-		const server = createServer((sock: Socket) => handleConnection(sock, router, tools, agent.user, connectionId()));
+		const server = createServer((sock: Socket) => handleConnection(sock, router, tools, agent.user, connectionId(), onConnectionClose));
 		server.on("error", reject);
 		server.listen(path, () => {
 			try {
@@ -195,6 +217,7 @@ export async function startServer(config: Config, router: Router, catalog: Tool[
 		);
 		return [];
 	}
-	for (const agent of agents) await listenFor(join(dir, `${agent.user}.sock`), agent, router, catalog, options.extraToolsFor);
+	for (const agent of agents)
+		await listenFor(join(dir, `${agent.user}.sock`), agent, router, catalog, options.extraToolsFor, options.onConnectionClose);
 	return agents.map((a) => a.user);
 }

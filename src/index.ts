@@ -190,7 +190,9 @@ async function main(): Promise<void> {
 		extraToolsFor,
 		// The agent groups come from /etc/group; the harness's override is a TEST HOOK
 		// (round-2 review item 6), armed only under GH_BROKER_SCRUB_TEST_HOOKS.
-		groupFile: testHooksEnabled() ? process.env.GH_BROKER_GROUP_FILE : undefined
+		groupFile: testHooksEnabled() ? process.env.GH_BROKER_GROUP_FILE : undefined,
+		// A closing socket ends the scrub grants bound to it (design #291 §3c).
+		onConnectionClose: (connectionId) => void scrubWiring.service?.revokeGrantsForConnection(connectionId)
 	});
 	// The sockets are up: the id check settles in the background, so it can never block
 	// another tool's first call. It never throws.
