@@ -214,11 +214,12 @@ describe("the crash test (design #291 §9)", () => {
 	});
 
 	it("same-length owner-list walks that disagree stay unconfirmed through the broker (round-14 item 1)", { timeout: 180_000 }, async () => {
-		const c = await startCase({ GH_BROKER_SCRUB_CRASH_AT: "delete-attempted" });
+		const c = await startCase({ GH_BROKER_SCRUB_CRASH_AT: "delete-confirmed" });
 		try {
-			// The POST-DELETE confirmation path: the delete is consumed (the DELETE lands, so
-			// the repo is gone from the owner list), the crash point leaves the record
-			// attempted, and the recovery reserve's follow-up walks the owner list twice.
+			// The POST-DELETE confirmation path: the delete is consumed (the DELETE runs, so
+			// the repo is gone from the owner list) and the crash point hangs after the
+			// GitHub delete but before the confirmed record — the recovery reserve's crash
+			// read then walks the owner list twice.
 			await driveToDeleted(c);
 			const reserveStep = await call(c.client!, "reserve", {
 				kind: "delete",
@@ -239,7 +240,12 @@ describe("the crash test (design #291 §9)", () => {
 				scrubToken: SCRUB_TOKEN,
 				otp: scrubCode(SCRUB_SEED)
 			});
-			await waitFor((dir) => (chainOf(dir).chain.delete as Record<string, unknown> | undefined)?.attempted !== null, c.dir);
+			await waitFor(
+				(dir) =>
+					(chainOf(dir).chain.delete as Record<string, unknown> | undefined)?.attempted !== null &&
+					(chainOf(dir).chain.delete as Record<string, unknown>).confirmed === null,
+				c.dir
+			);
 			await c.daemon!.kill();
 			// The list is paged one repo per page (round-14 item 1: the per_page cap), the
 			// old repo is gone from it, and row 0 is replaced on every odd walk — so the two
