@@ -1317,7 +1317,8 @@ describe("cancel", () => {
 describe("pending", () => {
 	it("reports the holder without the id, and the id only for the right token", async () => {
 		const h = harness();
-		await expect(h.call({ action: "pending" }, h.caller)).resolves.toEqual({ reservation: null });
+		// The result also carries the caller's grants (BR review item 4) — none here.
+		await expect(h.call({ action: "pending" }, h.caller)).resolves.toEqual({ reservation: null, grants: [] });
 		await h.call(h.reserveArgs(), h.caller);
 		const reservation = h.readState().reservation!;
 		const anonymous = (await h.call({ action: "pending" }, h.caller)) as { reservation: Record<string, unknown> };
