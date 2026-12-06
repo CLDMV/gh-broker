@@ -323,6 +323,31 @@ describe("the consuming reserves", () => {
 		expect(chain.delete.confirmed).not.toBeNull();
 	});
 
+	it("two walks of the owner list that disagree stay unconfirmed (round-12 item 4)", async () => {
+		const h = harness(chainFixture({ delete: { attempted: iso(T0), confirmed: null } }));
+		// The org list is ordered by creation date: a repo deleted between two page reads
+		// can slide across a page boundary, so ONE walk reading absent is not proof —
+		// "absent" needs two complete walks whose id sets match. Here the second walk has
+		// an extra repo, so the walks disagree: the crash read refuses unconfirmed, and a
+		// one-walk mutant would confirm a repo that still exists.
+		(h.github.identity as ReturnType<typeof vi.fn>).mockResolvedValue(undefined); // the name is gone
+		let walk = 0;
+		(h.github.ownerRepoList as ReturnType<typeof vi.fn>).mockImplementation(async () => {
+			walk++;
+			return walk === 1
+				? [{ id: 42, fullName: "example-org/other" }]
+				: [
+						{ id: 42, fullName: "example-org/other" },
+						{ id: 43, fullName: "example-org/newer" }
+					];
+		});
+		await expect(
+			h.call({ action: "reserve", kind: "delete", owner: "example-org", repo: "repo", session: "sess-1", scrubToken: "tok-1" })
+		).rejects.toThrow(/could not be shown complete.*check the original wasn't transferred/);
+		const chain = h.readState().scrubs!["scrub-1"]!.chains[0]!;
+		expect(chain.delete.confirmed).toBeNull(); // the record stays attempted
+	});
+
 	it("the renamed-and-squatted recovery: the name 404s while the old id is still in the owner list — the record stays attempted (round-DC)", async () => {
 		const h = harness(chainFixture({ delete: { attempted: iso(T0), confirmed: null } }));
 		// The original was renamed and a squatter took the old name; the squatter was
