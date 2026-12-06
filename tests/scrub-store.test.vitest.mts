@@ -186,7 +186,7 @@ describe("the store file", () => {
 		const store = new ScrubStore(statePath, () => 1000);
 		expect(store.read()).toEqual({
 			ok: true,
-			state: { version: 1, clockFloorMs: 1000, cooldownUntilMs: 1000 + 120_000, reservation: null, scrubs: {} }
+			state: { version: 1, clockFloorMs: 1000, cooldownUntilMs: 1000 + 120_000, reservation: null, scrubs: {}, grants: [] }
 		});
 		store.write({ ...emptyScrubState(1000), cooldownUntilMs: 5000 });
 		expect(store.read()).toMatchObject({ ok: true, state: { cooldownUntilMs: 5000 } });

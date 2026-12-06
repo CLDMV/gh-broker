@@ -151,7 +151,10 @@ export async function readDestructionSet(
 		stars: count(d.stargazers_count),
 		watchers: count(d.subscribers_count)
 	};
-	if (forkItems !== null) set.identities = { forks: forkItems.map((f) => String(recordOf(f)?.full_name ?? "")).filter((t) => t !== "") };
+	// The entries' identities (§3c), collected into one local object and attached to the
+	// set once at the end of the read — a field the read could not answer stays absent.
+	const identities: DestructionIdentities = {};
+	if (forkItems !== null) identities.forks = forkItems.map((f) => String(recordOf(f)?.full_name ?? "")).filter((t) => t !== "");
 
 	// The counts with their own totals.
 	const artifacts = await req(octokit, "GET /repos/{owner}/{repo}/actions/artifacts", { owner, repo, per_page: 1, ...withSignal(opts) });
@@ -160,8 +163,8 @@ export async function readDestructionSet(
 	set.secrets.repo = count(repoSecrets.data.total_count);
 	const repoSecretNames = await collectAll(octokit, "GET /repos/{owner}/{repo}/actions/secrets", { owner, repo, ...withSignal(opts) });
 	if (repoSecretNames !== null)
-		set.identities!.secrets = {
-			...set.identities!.secrets,
+		identities.secrets = {
+			...identities.secrets,
 			repo: repoSecretNames.map((s) => String(recordOf(s)?.name ?? "")).filter((t) => t !== "")
 		};
 	const dependabotSecrets = await req(octokit, "GET /repos/{owner}/{repo}/dependabot/secrets", {
@@ -177,8 +180,8 @@ export async function readDestructionSet(
 		...withSignal(opts)
 	});
 	if (dependabotSecretNames !== null)
-		set.identities!.secrets = {
-			...set.identities!.secrets,
+		identities.secrets = {
+			...identities.secrets,
 			dependabot: dependabotSecretNames.map((s) => String(recordOf(s)?.name ?? "")).filter((t) => t !== "")
 		};
 	const codespacesSecrets = await req(octokit, "GET /repos/{owner}/{repo}/codespaces/secrets", {
@@ -194,14 +197,13 @@ export async function readDestructionSet(
 		...withSignal(opts)
 	});
 	if (codespacesSecretNames !== null)
-		set.identities!.secrets = {
-			...set.identities!.secrets,
+		identities.secrets = {
+			...identities.secrets,
 			codespaces: codespacesSecretNames.map((s) => String(recordOf(s)?.name ?? "")).filter((t) => t !== "")
 		};
 	const keyItems = await collectAll(octokit, "GET /repos/{owner}/{repo}/keys", { owner, repo, ...withSignal(opts) });
 	set.deployKeys = keyItems === null ? null : keyItems.length;
-	set.identities = {};
-	if (keyItems !== null) set.identities.deployKeys = keyItems.map((k) => String(recordOf(k)?.title ?? "")).filter((t) => t !== "");
+	if (keyItems !== null) identities.deployKeys = keyItems.map((k) => String(recordOf(k)?.title ?? "")).filter((t) => t !== "");
 	const advisoryItems = await collectAll(octokit, "GET /repos/{owner}/{repo}/security-advisories", {
 		owner,
 		repo,
@@ -209,7 +211,7 @@ export async function readDestructionSet(
 	});
 	set.securityAdvisories = advisoryItems === null ? null : advisoryItems.length;
 	if (advisoryItems !== null)
-		set.identities.securityAdvisories = advisoryItems.map((a) => String(recordOf(a)?.ghsa_id ?? "")).filter((t) => t !== "");
+		identities.securityAdvisories = advisoryItems.map((a) => String(recordOf(a)?.ghsa_id ?? "")).filter((t) => t !== "");
 
 	// Releases and their assets, from one walk.
 	const releaseItems = await collectAll(octokit, "GET /repos/{owner}/{repo}/releases", { owner, repo, ...withSignal(opts) });
@@ -219,7 +221,7 @@ export async function readDestructionSet(
 			const assets = recordOf(item)?.assets;
 			return sum + (Array.isArray(assets) ? assets.length : 0);
 		}, 0);
-		set.identities!.releases = releaseItems.map((r) => String(recordOf(r)?.name ?? recordOf(r)?.tag_name ?? "")).filter((t) => t !== "");
+		identities.releases = releaseItems.map((r) => String(recordOf(r)?.name ?? recordOf(r)?.tag_name ?? "")).filter((t) => t !== "");
 	}
 
 	// Projects (only when they are on; off means zero). The classic projects API is
@@ -264,10 +266,10 @@ export async function readDestructionSet(
 				...withSignal(opts)
 			});
 			if (envSecretNames !== null)
-				set.identities!.secrets = {
-					...set.identities!.secrets,
+				identities.secrets = {
+					...identities.secrets,
 					environment: [
-						...(set.identities!.secrets?.environment ?? []),
+						...(identities.secrets?.environment ?? []),
 						...envSecretNames.map((s) => String(recordOf(s)?.name ?? "")).filter((t) => t !== "")
 					]
 				};
@@ -309,8 +311,9 @@ export async function readDestructionSet(
 			set.packages = totalCount(packagesNode);
 			const packageNodes = gqlOptional(packagesNode, "nodes");
 			if (Array.isArray(packageNodes))
-				set.identities!.packages = packageNodes.map((n) => String(recordOf(n)?.name ?? "")).filter((t) => t !== "");
+				identities.packages = packageNodes.map((n) => String(recordOf(n)?.name ?? "")).filter((t) => t !== "");
 		}
 	}
+	set.identities = identities;
 	return set;
 }

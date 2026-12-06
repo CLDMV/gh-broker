@@ -63,6 +63,11 @@ const DESTRUCTION_ROUTES: Record<string, unknown> = {
 	"GET /repos/{owner}/{repo}/actions/secrets": { total_count: 0 },
 	"GET /repos/{owner}/{repo}/dependabot/secrets": { total_count: 0 },
 	"GET /repos/{owner}/{repo}/codespaces/secrets": { total_count: 0 },
+	"GET /repos/{owner}/{repo}/forks": [
+		{ full_name: "example-org/fork-a" },
+		{ full_name: "example-org/fork-b" },
+		{ full_name: "example-org/fork-c" }
+	],
 	"GET /repos/{owner}/{repo}/keys": [],
 	"GET /repos/{owner}/{repo}/security-advisories": [],
 	"GET /repos/{owner}/{repo}/releases": [],
@@ -119,6 +124,13 @@ describe("the destruction-set read", () => {
 			releaseAssets: 0
 		});
 		expect(set.secrets).toEqual({ repo: 0, environment: 0, dependabot: 0, codespaces: 0 }); // counts only, never values
+		expect(set.identities).toEqual({
+			forks: ["example-org/fork-a", "example-org/fork-b", "example-org/fork-c"],
+			deployKeys: [],
+			securityAdvisories: [],
+			releases: [],
+			secrets: { repo: [], environment: [], dependabot: [], codespaces: [] }
+		});
 		expect(ok.request).toHaveBeenCalledWith("GET /repos/{owner}/{repo}/projects", {
 			owner: "example-org",
 			repo: "repo",
@@ -130,11 +142,14 @@ describe("the destruction-set read", () => {
 	it("counts zero projects when they are off, and nulls what the repo GET omits", async () => {
 		const off = octokit({
 			...DESTRUCTION_ROUTES,
-			"GET /repos/{owner}/{repo}": { has_wiki: false, has_pages: false, has_projects: false }
+			"GET /repos/{owner}/{repo}": { has_wiki: false, has_pages: false, has_projects: false },
+			"GET /repos/{owner}/{repo}/forks": []
 		});
 		const set = await readDestructionSet(off, "example-org", "repo", 11);
 		expect(set.projects).toBe(0);
-		expect(set.forks).toBeNull();
+		// §3c: the forks walk is the count's authoritative source (the identities come from
+		// the same walk), so an empty walk answers 0 where the repo GET omits forks_count.
+		expect(set.forks).toBe(0);
 		expect(set.wiki).toBe(false);
 		const sparse = octokit({ ...DESTRUCTION_ROUTES, "GET /repos/{owner}/{repo}": {} });
 		const bare = await readDestructionSet(sparse, "example-org", "repo", 11);
