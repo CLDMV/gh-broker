@@ -904,7 +904,7 @@ describe("reserve", () => {
 					scrubId: "scrub-1",
 					tokenHash: hashToken("tok-1"),
 					holdingLock: { scrubId: "scrub-1", acquiredAt: iso(T0) },
-					chains: [chainFixture({ oldName: "example-org/renamed-repo" })]
+					chains: [chainFixture({ oldName: "example-org/repo" })]
 				}
 			}
 		});
