@@ -886,7 +886,7 @@ function parseReservation(v: unknown): ScrubReservation | null | undefined {
 	if (!isIso(v.createdAt) || !isIso(v.expiresAt)) return undefined;
 	if (v.spentAt !== undefined && !isIso(v.spentAt)) return undefined;
 	if (!isCount(v.repoId)) return undefined;
-	if (v.kind !== "open" && v.kind !== "delete" && v.kind !== "npm_ack") return undefined;
+	if (v.kind !== "open" && v.kind !== "delete" && v.kind !== "npm_ack" && v.kind !== "batch") return undefined;
 	const common: ReservationCommon = {
 		id: v.id,
 		kind: v.kind,
