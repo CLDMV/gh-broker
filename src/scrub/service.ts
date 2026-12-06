@@ -1037,7 +1037,7 @@ export class ScrubService implements ScrubVerbs {
 							listed.currentFullName,
 							retrySpent,
 							chainByName.oldName,
-							`the repo with id ${chainByName.oldId} under ${owner}`
+							`with id ${chainByName.oldId} under ${owner}`
 						)} — before treating a delete confirmed after a crash as final, check the original wasn't transferred. Nothing was reserved.`,
 						{ scrub: { action: "reserve", scrubId: scrub.scrubId, chain: chainByName.oldName, target: fullName } }
 					);
@@ -3308,7 +3308,7 @@ export class ScrubService implements ScrubVerbs {
 		// read's list check first).
 		const how =
 			retrySpent && complete && present
-				? `the retry is already spent — the delete was already retried once with the repo still there, and a fresh per-step reserve refuses a second retry; the recovery is root's: remove ${currentFullName ? `the repo at \`${currentFullName}\`` : /* v8 ignore next: present ⇒ a row hit ⇒ currentFullName set, by construction */ `the repo ${repoRef ?? "in the owner's list"}`} by hand (the crash read then confirms), or \`sudo gh-broker scrub retire ${chainName ?? "<chain>"}\``
+				? `the retry is already spent — the delete was already retried once with the repo still there, and a fresh per-step reserve refuses a second retry; the recovery is root's: remove ${currentFullName ? `the repo at \`${currentFullName}\`` : /* v8 ignore next: present ⇒ a row hit ⇒ currentFullName set, by construction */ (repoRef ?? "the repo in the owner's list")} by hand (the crash read then confirms), or \`sudo gh-broker scrub retire ${chainName ?? "<chain>"}\``
 				: complete && present && currentFullName
 					? `the recovery is to reserve again under \`${currentFullName}\` — the design's one retry`
 					: "the recovery is a fresh delete reserve, whose crash read re-checks";
@@ -4364,7 +4364,7 @@ export class ScrubService implements ScrubVerbs {
 							listed.currentFullName,
 							retrySpent,
 							scope.chain.oldName,
-							`the repo with id ${scope.chain.oldId} under ${oldOwner}`
+							`with id ${scope.chain.oldId} under ${oldOwner}`
 						)} — before treating a delete confirmed after a crash as final, check the original wasn't transferred`,
 						{ scrub: context }
 					);
@@ -4712,7 +4712,7 @@ export class ScrubService implements ScrubVerbs {
 							listed.currentFullName,
 							retrySpent,
 							chainForType?.oldName,
-							`the repo with id ${r.repoId} under ${r.owner}`
+							`with id ${r.repoId} under ${r.owner}`
 						)} — before treating a delete confirmed after a crash as final, check the original wasn't transferred`,
 						context
 					);
