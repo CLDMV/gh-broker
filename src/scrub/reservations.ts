@@ -41,6 +41,10 @@ export interface ScrubLimits {
 	reservationSeconds: number;
 	cooldownSeconds: number;
 	onboardingAllowanceSeconds: number;
+	/** Batched reservations (§3c): the list cap (at most 50) and the fixed grant expiry
+	 * (at most 48 h). */
+	batchMaxRepos: number;
+	batchGrantSeconds: number;
 }
 
 /** The limits a config (or nothing) yields: every omitted numeric field takes its default. */
@@ -237,9 +241,17 @@ const DESTRUCTION_LABELS: Record<string, string> = {
  * counts as grown too — a field that became unreadable (or capped) may be hiding growth,
  * and a field that became readable may have brought it into the open — so it voids the
  * reservation like any other growth.
+ *
+ * Stars and watchers are shown only: their growth never counts as grown (user ruling
+ * 2026-12-04, BR review #7). "Grown" is also judged by identity (design §3c): for forks,
+ * releases, deploy keys, repo-linked packages, security advisories and the secret
+ * entries, an entry holding an identity the reserve didn't record is growth — deleting
+ * one fork and creating another still counts.
  */
 export function destructionGrown(before: DestructionSet, after: DestructionSet): boolean {
 	for (const key of DESTRUCTION_COUNTS) {
+		// Shown only: growth in these two never fails a consume or a draw.
+		if (key === "stars" || key === "watchers") continue;
 		const a = before[key];
 		const b = after[key];
 		if (a === null || b === null) {
@@ -254,8 +266,37 @@ export function destructionGrown(before: DestructionSet, after: DestructionSet):
 			if (a !== b) return true;
 		} else if (b > a) return true;
 	}
+	// The identity check (§3c): an entry holding an identity that wasn't recorded is
+	// growth, even at the same count. Stars and watchers have no identity list at all.
+	if (after.identities) {
+		const beforeIds = before.identities;
+		const live = after.identities;
+		const check = (beforeList: string[] | undefined, liveList: string[] | undefined): boolean =>
+			liveList !== undefined && liveList.some((id) => !(beforeList ?? []).includes(id));
+		if (check(beforeIds?.forks, live.forks)) return true;
+		if (check(beforeIds?.releases, live.releases)) return true;
+		if (check(beforeIds?.deployKeys, live.deployKeys)) return true;
+		if (check(beforeIds?.packages, live.packages)) return true;
+		if (check(beforeIds?.securityAdvisories, live.securityAdvisories)) return true;
+		for (const secretKey of ["repo", "environment", "dependabot", "codespaces"] as const)
+			if (check(beforeIds?.secrets?.[secretKey], live.secrets?.[secretKey])) return true;
+	}
 	return false;
 }
+
+/**
+ * The Claude Code session name grammar (design §3c): every reserve — per-step and
+ * batch — validates it. `session` is shown to the user as "self-reported"; anything
+ * outside the grammar can't be told apart from another session's text.
+ */
+export const SESSION_RE = /^[A-Za-z0-9._-]{1,64}$/;
+
+/**
+ * npm's package-name grammar (design §3c): what the registry accepts — lowercase,
+ * URL-safe, no leading dot or underscore, an optional `@scope/` prefix. The reserve's
+ * `packages` must match it, or the reserve is refused.
+ */
+export const PACKAGE_NAME_RE = /^(@[a-z0-9-~][a-z0-9-._~]*\/)?[a-z0-9-~][a-z0-9-._~]*$/;
 
 /**
  * Whether the walk is done (design #291 §4c, the walked definition): every number up to
@@ -269,6 +310,45 @@ export function walkComplete(chain: ChainRecord): boolean {
 	if (chain.nextNumber <= bound) return false;
 	if (chain.placeholders.length > 0) return false;
 	return Object.values(chain.movedOut).every((m) => m.resolution !== "in-holding");
+}
+
+/** The batched reservation grant's helpers (design §3c), pure like the rest of this
+ * module: the fixed expiry, the live check, and the reserve result's rendering. */
+
+/** A grant's fixed expiry (§3c): approval + `scrub.batchGrantSeconds`, never extended. */
+export function grantExpiry(approvalMs: number, limits: { batchGrantSeconds: number }): number {
+	return approvalMs + limits.batchGrantSeconds * 1000;
+}
+
+/** Whether a grant is live (§3c): not revoked, and unexpired against the given clock. */
+export function grantLive(grant: { revoked?: string; expiresAt: string }, nowMs: number): boolean {
+	if (grant.revoked !== undefined) return false;
+	return Date.parse(grant.expiresAt) > nowMs;
+}
+
+/** The batch reserve result's first lines (design §3c, the user's view): the step, the
+ * count and the instruction first, then every repo line, then the end marker. */
+export function batchResultLines(args: {
+	step: string;
+	items: Array<{ name: string; id: number }>;
+	session: string;
+	connectionId: string;
+	reservationId: string;
+	expiresAt: string;
+	perItem: (index: number) => string;
+}): string[] {
+	const n = args.items.length;
+	const verb =
+		args.step === "open" ? "opens a first scrub session on" : args.step === "delete" ? "DELETES" : "acknowledges broken npm provenance for";
+	const lines = [
+		`SCRUB BATCH ${args.step.toUpperCase()} — ${n} repos — reservation ${args.reservationId} — session ${args.session} (self-reported), connection ${args.connectionId}`,
+		`Give ONE code from the gh-broker SCRUB entry, only in reply to this call, before ${pacificStamp(args.expiresAt)}, and only after reading all ${n} repo lines below. This one code ${verb} every listed repo, with no further code, until ${pacificStamp(args.expiresAt)}.`
+	];
+	if (args.step === "open") lines.push("point of no return: the first issue transfer out. Abort renumbers returned issues.");
+	if (args.step === "delete") lines.push("Each delete still runs only once that repo's scrub has reached moved-out with zero issues.");
+	args.items.forEach((item, i) => lines.push(`${i + 1}. ${item.name} (id ${item.id})${args.perItem(i)}`));
+	lines.push(`END OF LIST (${n} repos)`);
+	return lines;
 }
 
 /** The label for a destruction field (every field has one). */
@@ -325,21 +405,49 @@ export function reserveResult(input: {
 	identity: { id: number; fullName: string };
 	budgets?: Record<string, number>;
 	chainPhase?: string;
-}): { summary: [string, string, string]; detail: Record<string, unknown> } {
+}): { summary: string[]; detail: Record<string, unknown> } {
 	const { reservation, identity } = input;
+	const detail: Record<string, unknown> = {
+		kind: reservation.kind,
+		reservation: { id: reservation.id, createdAt: reservation.createdAt, expiresAt: reservation.expiresAt },
+		session: reservation.session
+	};
+	if (reservation.kind === "batch") {
+		// The batch reserve result (§3c): the step, the count and the instruction first,
+		// then every repo line (the broker-read canonical name and id), then the end marker.
+		const items = reservation.items;
+		const perItem = (i: number): string => {
+			const item = items[i]!;
+			if (reservation.step === "open")
+				return ` — ${item.budgets ? `${Object.values(item.budgets).reduce((a, b) => a + b, 0)} ops, ~${item.sessionLengthSeconds ?? 0}s` : ""}`;
+			const counts = destructionSummary(item.destructionSet);
+			const provenance = reservation.step === "delete" ? ` — npm provenance: ${item.npmProvenance ? "attested" : "none"}` : "";
+			const packages = reservation.step === "npm_ack" ? ` — packages: ${(item.packages ?? []).join(", ")}` : "";
+			return ` — ${counts}${provenance}${packages}`;
+		};
+		const summary = batchResultLines({
+			step: reservation.step,
+			items: items.map((i) => ({ name: i.name, id: i.id })),
+			session: reservation.session,
+			connectionId: shortConnection(reservation.connectionId),
+			reservationId: reservation.id,
+			expiresAt: reservation.expiresAt,
+			perItem
+		});
+		detail.step = reservation.step;
+		detail.scrubId = reservation.scrubId;
+		detail.items = items;
+		detail.grantExpiry = reservation.expiresAt;
+		return { summary, detail };
+	}
 	const kind = reservation.kind.toUpperCase();
 	const line1 = `SCRUB ${kind} ${identity.fullName} (id ${identity.id}) — reservation ${reservation.id} — session ${reservation.session} (self-reported), connection ${shortConnection(reservation.connectionId)}`;
 	const openLine = reservation.kind === "open" ? " point of no return: the first issue transfer out. Abort renumbers returned issues." : "";
 	const line2 = `${destructionSummary(reservation.destructionSet)}${openLine}`;
 	const line3 = `Give ONE code from the gh-broker SCRUB authenticator entry, only in reply to this call, before ${pacificStamp(reservation.expiresAt)}.`;
-	const detail: Record<string, unknown> = {
-		kind: reservation.kind,
-		repo: identity.fullName,
-		repoId: identity.id,
-		reservation: { id: reservation.id, createdAt: reservation.createdAt, expiresAt: reservation.expiresAt },
-		session: reservation.session,
-		destructionSet: reservation.destructionSet
-	};
+	detail.repo = identity.fullName;
+	detail.repoId = identity.id;
+	detail.destructionSet = reservation.destructionSet;
 	if (reservation.kind === "open") {
 		detail.scrubId = reservation.scrubId;
 		detail.budgets = input.budgets;

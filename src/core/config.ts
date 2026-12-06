@@ -37,8 +37,14 @@ export const SCRUB_DEFAULTS = {
 	maxSeconds: 21600,
 	maxOps: 10000,
 	reservationSeconds: 900,
-	cooldownSeconds: 120
+	cooldownSeconds: 120,
+	batchMaxRepos: 25,
+	batchGrantSeconds: 86400
 } as const;
+
+/** The batched reservation's caps (design #291 §3c): `batchMaxRepos` at most 50 (the
+ * rendered list must stay readable), `batchGrantSeconds` at most 48 h. */
+export const SCRUB_BATCH_CAPS = { batchMaxRepos: 50, batchGrantSeconds: 172_800 } as const;
 
 /**
  * The library half of a parsed config: everything {@link parseConfigLib} validates. The
@@ -225,6 +231,9 @@ export function parseScrubConfig(raw: unknown): ScrubConfig {
 	for (const key of Object.keys(SCRUB_DEFAULTS) as Array<keyof typeof SCRUB_DEFAULTS>) {
 		if (s[key] === undefined) continue;
 		if (!isPositiveInt(s[key])) throw new Error(`config.scrub.${key}: must be a positive integer`);
+		const cap = SCRUB_BATCH_CAPS[key as keyof typeof SCRUB_BATCH_CAPS];
+		if (cap !== undefined && (s[key] as number) > cap)
+			throw new Error(`config.scrub.${key}: must be at most ${cap} (design §3c: the batch list stays readable)`);
 		numbers[key] = s[key] as number;
 	}
 
