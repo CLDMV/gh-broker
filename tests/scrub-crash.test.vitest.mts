@@ -246,12 +246,17 @@ describe("the crash test (design #291 §9)", () => {
 					(chainOf(dir).chain.delete as Record<string, unknown>).confirmed === null,
 				c.dir
 			);
+			// The crash point hangs after the GitHub delete answered: wait until the fake
+			// shows the repo gone before the kill, so the DELETE cannot be preempted (the
+			// consume's pacer slot makes its timing uneven — the same wait the neighboring
+			// delete-confirmed test takes).
+			await waitFor(() => c.fake.getRepo(REPO) === undefined, c.dir);
 			await c.daemon!.kill();
 			// The list is paged one repo per page (round-14 item 1: the per_page cap), the
-			// old repo is gone from it, and row 0 is replaced on every odd walk — so the two
-			// follow-up walks have the same LENGTH but different id sets. A length-only
-			// compare (m07) would read them as the same list and confirm a delete whose
-			// original still exists.
+			// old repo is gone from it, and row 0 is replaced on every odd walk — so the
+			// recovery reserve's crash read's two walks have the same LENGTH but different
+			// id sets. A length-only compare (m07) would read them as the same list and
+			// confirm a delete whose original still exists.
 			c.fake.listPerPageCap = 1;
 			c.fake.shiftOnFirstWalk = true;
 			await c.client!.close();
