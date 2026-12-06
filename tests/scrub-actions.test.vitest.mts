@@ -3166,6 +3166,17 @@ describe("session_close", () => {
 			scrubToken: "tok-1",
 			otp: "123456"
 		});
+		// Round-13 item 1: the section-level order is what matters, and a Promise.race on
+		// pb can NEVER observe it (a settled promise still races false against a sync
+		// resolve). Instead, the write that sets close A's stamp advances the clock before
+		// close B's section runs — so a re-stamp by B would write a different value and
+		// the unchanged assertion below would fail.
+		const storeAny = h.store as unknown as { write: (s: ScrubState) => void };
+		const origWrite = storeAny.write.bind(h.store);
+		storeAny.write = (s: ScrubState): void => {
+			origWrite(s);
+			if (s.scrubs["scrub-1"]?.chains[0]?.sessions[0]?.closedAt) h.clock.t += 5_000;
+		};
 		await vi.waitFor(() => expect(h.github.identity).toHaveBeenCalledTimes(1)); // the consume has started
 		// Round-10 item 7: advance the clock before the closes, so close A's stamp is
 		// written at the clock's then-current value — the freshness assertion below fails
@@ -3178,29 +3189,13 @@ describe("session_close", () => {
 		releaseIdentity(); // the consume finishes; the sections and the closes interleave
 		await expect(consume).resolves.toBeTruthy();
 		await expect(pa).resolves.toBeTruthy();
-		const bSettled = await Promise.race([
-			pb.then(
-				() => true,
-				() => true
-			),
-			Promise.resolve(false)
-		]);
-		// The order probe (round-12 item 12), kept as an assertion: at the moment pa
-		// resolves, B's rejection is NOT yet settled — close A's section has run, close
-		// B's section has not, so the advance below sits between them and a re-stamp by B
-		// would write a different value. If this ever flips, the advance below is too late
-		// and the unchanged assertion cannot discriminate a re-stamp.
-		expect(bSettled).toBe(false);
 		// Close A's stamp, captured before B's refused close (round-9 X16): the value is
 		// exactly the clock's at the close, proving it was written fresh (round-10 item 7).
 		const stamped = h.readState().scrubs!["scrub-1"]!.chains[0]!.sessions[0]!.closedAt;
 		expect(stamped).toBe(iso(atClose));
-		// The clock advances NOW — after close A's section stamped and before close B's
-		// section runs — so a re-stamp by B would write a different value and the
-		// unchanged assertion below would fail (round-11 item 3).
-		h.clock.t += 5_000;
 		await expect(pb).rejects.toThrow(/the session was already closed or replaced while the close ran — nothing was closed/);
-		// B's refusal left A's stamp untouched — a re-stamp by B would now be visible.
+		// B's refusal left A's stamp untouched — a re-stamp by B would now be visible,
+		// because the wrapper above advanced the clock after A's stamping write.
 		expect(h.readState().scrubs!["scrub-1"]!.chains[0]!.sessions[0]!.closedAt).toBe(stamped);
 	});
 
