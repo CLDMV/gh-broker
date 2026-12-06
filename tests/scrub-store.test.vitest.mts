@@ -264,6 +264,22 @@ describe("the store file", () => {
 		expect(parseScrubState(badId)).toBeUndefined();
 	});
 
+	it("a chain's haltMore parses like its siblings: a non-array or a malformed entry rejects the file (BR review item 8)", () => {
+		const notArray = deepState();
+		(notArray.scrubs!["scrub-1"]!.chains[0] as { haltMore: unknown }).haltMore = "bogus";
+		expect(parseScrubState(notArray)).toBeUndefined();
+		const badEntry = deepState();
+		(badEntry.scrubs!["scrub-1"]!.chains[0] as { haltMore: unknown }).haltMore = [
+			{ at: new Date(1000).toISOString(), reason: "x", kind: "bogus" }
+		];
+		expect(parseScrubState(badEntry)).toBeUndefined();
+		const good = deepState();
+		(good.scrubs!["scrub-1"]!.chains[0] as { haltMore: unknown }).haltMore = [
+			{ at: new Date(1000).toISOString(), reason: "the repo still has issues (batch-refused)", kind: "batch-refused", grantId: "g" }
+		];
+		expect(parseScrubState(good)).toBeDefined();
+	});
+
 	it("a failed write leaves the in-memory state as it was before, and the error reaches the caller", () => {
 		const { dir, statePath } = caseDir();
 		const store = new ScrubStore(statePath, () => 1000);

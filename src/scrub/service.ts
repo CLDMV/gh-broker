@@ -674,10 +674,6 @@ export class ScrubService implements ScrubVerbs {
 		// pending (or the cooldown runs), whatever the kind, repo or agent.
 		this.checkSlotFree(this.mustRead(), caller);
 
-		// The live-grant hold (§3c): a first open for a repo that is a ready item in a live
-		// grant (of any scrub) is refused until the item is dropped or drawn.
-		this.checkGrantHolds(this.mustRead(), "open", -1, hashToken(token), { action: "reserve" });
-
 		// The identity read: the live repo before the delete; a CONTINUATION after the
 		// delete resolves the chain by its recorded name instead (design §3b) — the repo
 		// is gone, and the chain's own records are the authority. The seam answers a 404
@@ -927,9 +923,6 @@ export class ScrubService implements ScrubVerbs {
 		const fullName = `${owner}/${repo}`;
 		// The slot state, checked before the reads too.
 		this.checkSlotFree(this.mustRead(), caller);
-		// The live-grant hold (§3c): a repo that is a ready item in a live grant for this
-		// step is refused until the item is dropped or drawn.
-		this.checkGrantHolds(this.mustRead(), kind, -1, hashToken(token), { action: "reserve" });
 		// The chain: the scrub resolves by TOKEN HASH, and the chain by name OR by the id
 		// sitting at the requested name — a renamed repo keeps its id, so a reserve under
 		// the new name still finds the chain and runs the coverage proof (round-12 item 1).
@@ -1150,6 +1143,12 @@ export class ScrubService implements ScrubVerbs {
 					scrub: { action: "reserve", target: fullName }
 				});
 			packages = raw.filter((p): p is string => typeof p === "string"); // validated above
+			// The same package-name grammar the batch path enforces (BR review item 12).
+			const bad = packages.filter((p) => !PACKAGE_NAME_RE.test(p));
+			if (bad.length > 0)
+				throw new ScrubRefusal(`the package names must match npm's package-name grammar (bad: ${bad.join(", ")})`, {
+					scrub: { action: "reserve", target: fullName }
+				});
 			const provenance = await github.npmProvenance(fullName);
 			if (provenance.provenance && provenance.packages.some((p) => !packages.includes(p)))
 				throw new ScrubRefusal(
@@ -1902,10 +1901,8 @@ export class ScrubService implements ScrubVerbs {
 				throw new ScrubRefusal(`the session name does not match the grant — it was approved for "${grant.session}" (self-reported)`, {
 					scrub: context
 				});
-			if (caller.user !== state.reservation?.agent && !grantLive(grant, now))
-				throw new ScrubRefusal(`grant ${grantId} is not live (revoked${grant.revoked ? `: ${grant.revoked}` : ""} or expired)`, {
-					scrub: context
-				});
+			// One liveness check (BR review item 10): the grant must be live to cancel —
+			// the second throw's message is the only one, for every caller.
 			if (!grantLive(grant, now))
 				throw new ScrubRefusal(`grant ${grantId} is not live (revoked${grant.revoked ? `: ${grant.revoked}` : ""} or expired)`, {
 					scrub: context

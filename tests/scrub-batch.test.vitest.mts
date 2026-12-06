@@ -338,19 +338,15 @@ describe("the batched reservations (design #291 §3c)", () => {
 
 	it("batch_approve is refused and voided when an item's id changed or the destruction set grew", async () => {
 		const h = harness();
-		try {
-			await h.call({
-				action: "reserve",
-				kind: "batch",
-				step: "delete",
-				scrubId: "scrub-1",
-				session: "sess-1",
-				scrubToken: "tok-1",
-				items: [{ owner: "example-org", repo: "repo" }]
-			});
-		} catch (err) {
-			console.error("PROBE reserve refused:", (err as Error).message);
-		}
+		await h.call({
+			action: "reserve",
+			kind: "batch",
+			step: "delete",
+			scrubId: "scrub-1",
+			session: "sess-1",
+			scrubToken: "tok-1",
+			items: [{ owner: "example-org", repo: "repo" }]
+		});
 		const reservationId = h.readState().reservation!.id;
 		// The ground moved: the repo at the name now has a different id.
 		(h.github.identity as ReturnType<typeof vi.fn>).mockResolvedValue({ id: 99, fullName: "example-org/repo" });
@@ -817,6 +813,105 @@ describe("the batched reservations (design #291 §3c)", () => {
 		expect(grant.items[0]!.status).toBe("drawn");
 	});
 
+	it("a draw whose item's chain belongs to another scrub drops the item (bucket 3, BR review item 7d)", async () => {
+		// Both scrubs carry a chain at the name; the grant belongs to scrub-1. The draw's
+		// foreign-chain check drops the item with no halt kind — the other scrub's chain
+		// is not this grant's to draw against.
+		const h = harness({ secondScrub: true, grants: [grantFixture()] });
+		await expect(
+			h.call({ action: "batch_draw", grantId: "grant-1", owner: "example-org", repo: "repo", session: "sess-1", scrubToken: "tok-1" })
+		).rejects.toThrow(/belongs to scrub scrub-2 — the grant's item cannot draw against it The grant is revoked/);
+		// Bucket 3 revokes the whole grant: the item's reason is the revocation, and the
+		// `why` names the foreign scrub in the refusal.
+		const grant = h.readState().grants![0]!;
+		expect(grant.revoked).toBe("connection");
+		expect(grant.items[0]!.status).toBe("dropped");
+		expect(grant.items[0]!.reason).toBe("revoked");
+	});
+
+	it("a batch item whose chain belongs to another scrub refuses the whole reserve (BR review item 7d)", async () => {
+		// The harness seeds BOTH scrubs with the chain at example-org/repo: the item's
+		// chain resolves in scrub-2 as well, and the reserve refuses — every item belongs
+		// to one scrub.
+		const h = harness({
+			secondScrub: true,
+			grants: [grantFixture({ items: [{ id: 11, name: "example-org/repo", status: "drawn", destructionSet: READ_SET(), issueCount: 0 }] })]
+		});
+		await expect(
+			h.call({
+				action: "reserve",
+				kind: "batch",
+				step: "delete",
+				scrubId: "scrub-1",
+				session: "sess-1",
+				scrubToken: "tok-1",
+				items: [{ owner: "example-org", repo: "repo" }]
+			})
+		).rejects.toThrow(/item 1: the chain at example-org\/repo belongs to scrub scrub-2, not scrub-1 — every item belongs to one scrub/);
+		expect(h.readState().reservation).toBeNull();
+	});
+
+	it("stars and watchers may grow without voiding the reserve's destruction check (BR review item 7a)", async () => {
+		// §4a's exemption: stars and watchers are not identity — their growth neither
+		// voids the check nor counts as growth.
+		const h = harness({
+			grants: [
+				grantFixture({
+					items: [{ id: 11, name: "example-org/repo", status: "ready", destructionSet: READ_SET({ stars: 1, watchers: 2 }), issueCount: 0 }]
+				})
+			]
+		});
+		(h.github.identity as ReturnType<typeof vi.fn>).mockResolvedValue({ id: 11, fullName: "example-org/repo" });
+		// The set grew on stars and watchers only.
+		(h.github.destructionSet as ReturnType<typeof vi.fn>).mockResolvedValue(READ_SET({ stars: 50, watchers: 90 }));
+		await h.call({
+			action: "batch_draw",
+			grantId: "grant-1",
+			owner: "example-org",
+			repo: "repo",
+			session: "sess-1",
+			scrubToken: "tok-1"
+		});
+		// The delete ran (the exemption did not void the draw), and the confirmation landed.
+		const chain = h.readState().scrubs!["scrub-1"]!.chains[0]!;
+		expect(chain.delete.confirmed).not.toBeNull();
+	});
+
+	it("a session name outside the grammar is refused at the reserve (BR review item 7b)", async () => {
+		const h = harness();
+		await expect(
+			h.call({ action: "reserve", kind: "delete", owner: "example-org", repo: "repo", session: "bad session!", scrubToken: "tok-1" })
+		).rejects.toThrow(/the session name must match \[A-Za-z0-9._-\]\{1,64\}.*Nothing was reserved/);
+		expect(h.readState().reservation).toBeNull();
+	});
+
+	it("an npm_ack reserve with a package name outside npm's grammar is refused (BR review item 7b)", async () => {
+		const h = harness({ chains: [chainFixture({ npmAck: null, npmProvenance: false })] });
+		(h.github.npmProvenance as ReturnType<typeof vi.fn>).mockResolvedValue({ provenance: false, packages: [] });
+		await expect(
+			h.call({
+				action: "reserve",
+				kind: "npm_ack",
+				owner: "example-org",
+				repo: "repo",
+				session: "sess-1",
+				scrubToken: "tok-1",
+				packages: ["Bad_Package!"]
+			})
+		).rejects.toThrow(/package-name grammar/);
+		expect(h.readState().reservation).toBeNull();
+	});
+
+	it("a socket close revokes the grants bound to that connection (BR review item 7c)", async () => {
+		const h = harness({ grants: [grantFixture()] });
+		await h.service.revokeGrantsForConnection("c1a2b3c4d5e6f7a8");
+		expect(h.readState().grants![0]!.revoked).toBe("connection");
+		// An unrelated connection id: no effect.
+		const h2 = harness({ grants: [grantFixture()] });
+		await h2.service.revokeGrantsForConnection("c999999999999999");
+		expect(h2.readState().grants![0]!.revoked).toBeUndefined();
+	});
+
 	it("session_status shows the caller's grants with each item's status and reason (§3c)", async () => {
 		const h = harness({
 			grants: [
@@ -875,9 +970,20 @@ describe("the batched reservations (design #291 §3c)", () => {
 		expect(chain.delete.retries).toBe(1);
 	});
 
-	it("expiry and a drawn-then-crashed item: the grant expires against the clock floor, the draw refuses with no effect", async () => {
+	it("expiry and a drawn-then-crashed item: the grant expires, the draw refuses with no effect", async () => {
 		const h = harness({ grants: [grantFixture({ expiresAt: iso(T0 + 1000) })] });
 		h.clock.t += 2000;
+		await expect(
+			h.call({ action: "batch_draw", grantId: "grant-1", owner: "example-org", repo: "repo", session: "sess-1", scrubToken: "tok-1" })
+		).rejects.toThrow(/expired at/);
+		expect(h.readState().grants![0]!.revoked).toBe("expiry");
+	});
+
+	it("a grant expires against the store's clock floor even when the wall clock is behind it", async () => {
+		// The wall clock sits at T0, inside the grant's window — but the store's floor is
+		// ahead, and the effective now is the floor: the grant is expired against it.
+		const h = harness({ grants: [grantFixture({ expiresAt: iso(T0 + 500) })] });
+		h.store.write({ ...h.readState(), clockFloorMs: T0 + 1000 });
 		await expect(
 			h.call({ action: "batch_draw", grantId: "grant-1", owner: "example-org", repo: "repo", session: "sess-1", scrubToken: "tok-1" })
 		).rejects.toThrow(/expired at/);

@@ -642,12 +642,18 @@ function parseChain(v: unknown): ChainRecord | undefined {
 			dispatches.push({ entry: d.entry, workflow: d.workflow, repo: d.repo, ref: d.ref, runId: d.runId, bound: d.bound, at: d.at });
 		}
 	}
+	// haltMore parses like its siblings (BR review item 8): a non-array, or an entry
+	// that is not a halt, rejects the file — a silently dropped reason could un-halt a
+	// chain through `resume --after-batch`.
+	let haltMore: HaltRecord[] | undefined;
+	if (v.haltMore !== undefined) {
+		haltMore = parseHalts(v.haltMore);
+		if (haltMore === undefined) return undefined;
+	}
 	return {
 		oldId: v.oldId,
 		oldName: v.oldName,
-		...(v.haltMore !== undefined
-			? { haltMore: Array.isArray(v.haltMore) ? v.haltMore.filter((h): h is HaltRecord => parseHalt(h) !== undefined) : [] }
-			: {}),
+		...(haltMore !== undefined ? { haltMore } : {}),
 		newId: v.newId,
 		maxNumber: v.maxNumber,
 		agent: v.agent,
@@ -811,6 +817,23 @@ function parseClaim(v: unknown): ChainRecord["claim"] | undefined {
 }
 
 /** The halt record: the shape the resume applies must be exactly the design's. */
+/**
+ * The accumulated halts (design §3): every entry must parse, or the file is rejected —
+ * a silently dropped reason would let `resume --after-batch` un-halt a chain that is
+ * still halted for another reason.
+ */
+function parseHalts(v: unknown): HaltRecord[] | undefined {
+	if (!Array.isArray(v)) return undefined;
+	const halts: HaltRecord[] = [];
+	for (const h of v) {
+		const parsed = parseHalt(h);
+		// A haltMore entry is always a record — a null primary halt is a different field.
+		if (parsed === undefined || parsed === null) return undefined;
+		halts.push(parsed);
+	}
+	return halts;
+}
+
 function parseHalt(v: unknown): ChainRecord["halt"] | undefined {
 	if (v === null || v === undefined) return null;
 	if (!isObject(v)) return undefined;
