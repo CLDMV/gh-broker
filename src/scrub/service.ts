@@ -891,16 +891,22 @@ export class ScrubService implements ScrubVerbs {
 		const fullName = `${owner}/${repo}`;
 		// The slot state, checked before the reads too.
 		this.checkSlotFree(this.mustRead(), caller);
-		// The chain: the scrub resolves by TOKEN HASH, and the chain by name — the crash path
-		// runs BEFORE the identity checks, because a gone repo with an attempted delete is
-		// the recovery, not a typo (design #291 §5, N9).
+		// The chain: the scrub resolves by TOKEN HASH, and the chain by name OR by the id
+		// sitting at the requested name — a renamed repo keeps its id, so a reserve under
+		// the new name still finds the chain and runs the coverage proof (round-12 item 1).
+		// The crash path still runs before the identity checks: a gone repo with an
+		// attempted delete is the recovery, not a typo (design #291 §5, N9).
 		const pre = this.mustRead();
 		const scrub = Object.values(pre.scrubs).find((s) => s.tokenHash === hashToken(token));
 		if (!scrub)
 			throw new ScrubRefusal(`no scrub with this scrub token — a ${kind} reserve names an existing scrub's chain. Nothing was reserved.`, {
 				scrub: { action: "reserve", target: fullName }
 			});
-		const chainByName = this.findUnfinishedChain(scrub.chains, (c) => c.oldName.toLowerCase() === fullName.toLowerCase());
+		const atName = await github.identity(fullName).catch(() => undefined);
+		const chainByName = this.findUnfinishedChain(
+			scrub.chains,
+			(c) => c.oldName.toLowerCase() === fullName.toLowerCase() || (atName !== undefined && c.oldId === atName.id)
+		);
 		// PC (design #291 §4c): a halted chain reserves nothing — any kind.
 		if (chainByName?.halt)
 			throw new ScrubRefusal(`the chain is halted: ${chainByName.halt.reason} — nothing was reserved.`, {
@@ -912,7 +918,7 @@ export class ScrubService implements ScrubVerbs {
 		// only to a pre-delete reserve: a chain with an attempted delete is the crash
 		// path, where the repo is already gone and the crash read's own list check governs.
 		if (kind === "delete" && chainByName && chainByName.delete.attempted === null) {
-			const coverage = await this.ownerListHas(owner, chainByName.oldId);
+			const coverage = await this.ownerListHas(chainByName.oldName.split("/")[0]!, chainByName.oldId);
 			if (!(coverage.complete && coverage.present))
 				throw new ScrubRefusal(
 					`the old id (${chainByName.oldId}) is not visible in a complete owner list — the token can't see the repo, or the list failed. Nothing was reserved.`,

@@ -892,6 +892,34 @@ describe("reserve", () => {
 		expect(h2.readState().reservation).toBeNull(); // nothing was reserved
 	});
 
+	it("a delete reserve under a renamed repo's new name still runs the coverage proof (round-12 item 1)", async () => {
+		const h = harness();
+		// The repo was renamed (the same id, the owner unchanged) and the reserve names the
+		// NEW name: the chain is found by the id at the name, and the coverage proof still
+		// runs — an owner list without the id refuses the reserve.
+		h.seed({
+			...emptyScrubState(T0),
+			scrubs: {
+				"scrub-1": {
+					scrubId: "scrub-1",
+					tokenHash: hashToken("tok-1"),
+					holdingLock: { scrubId: "scrub-1", acquiredAt: iso(T0) },
+					chains: [chainFixture({ oldName: "example-org/renamed-repo" })]
+				}
+			}
+		});
+		(h.github.identity as ReturnType<typeof vi.fn>).mockImplementation(async (fullName: string) =>
+			fullName === "example-org/renamed-repo" ? { id: 11, fullName: "example-org/renamed-repo" } : undefined
+		);
+		(h.github.ownerRepoList as ReturnType<typeof vi.fn>).mockResolvedValue([]); // the list without the id
+		const refused = await h
+			.call(h.reserveArgs({ kind: "delete", scrubToken: "tok-1", session: "sess-1", owner: "example-org", repo: "renamed-repo" }), h.caller)
+			.catch((err: unknown) => err);
+		expect(refused).toBeInstanceOf(ScrubRefusal);
+		expect((refused as ScrubRefusal).message).toMatch(/not visible in a complete owner list/);
+		expect(h.readState().reservation).toBeNull();
+	});
+
 	it("a delete reserve is refused when the old id is absent from the owner list (round-DC)", async () => {
 		const h = harness();
 		// A scrub with an unattempted chain: the coverage proof applies to the pre-delete
