@@ -448,7 +448,10 @@ describe("the consuming reserves", () => {
 		(h.github.ownerRepoList as ReturnType<typeof vi.fn>).mockResolvedValue([{ id: 11, fullName: "example-org/renamed-repo" }]);
 		await expect(
 			h.call({ action: "reserve", kind: "delete", owner: "example-org", repo: "repo", session: "sess-1", scrubToken: "tok-1" })
-		).rejects.toThrow(/the retry is already spent.*the recovery is root's: remove the repo at the name by hand/);
+		).rejects.toThrow(
+			// The chain's own name is in the advice (the retire command is runnable as-is).
+			/the retry is already spent.*remove the repo at the name by hand.*sudo gh-broker scrub retire example-org\/repo/
+		);
 		const chain = h.readState().scrubs!["scrub-1"]!.chains[0]!;
 		expect(chain.delete.confirmed).toBeNull(); // the record stays attempted
 	});
