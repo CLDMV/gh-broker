@@ -1454,6 +1454,34 @@ export class ScrubService implements ScrubVerbs {
 							`item ${i + 1}: the chain at ${fullName} is in phase ${chain.phase}, past moved-out — the batch cannot cover it. Nothing was reserved.`,
 							{ scrub: { action: "reserve", scrubId, chain: chain.oldName } }
 						);
+					// The DC coverage proof, per item (round-16's carry-over): a delete reserve
+					// requires the old id to appear in a complete owner list — this proves the
+					// token and this list path see this exact repo, so a later "absent" means
+					// something. The whole batch refuses when an item's list cannot show it —
+					// every batch item runs the same per-item delete checks, no shortcut.
+					if (chain.delete.attempted === null) {
+						if (!/^[^/]+\/[^/]+$/.test(chain.oldName))
+							throw new ScrubRefusal(
+								`item ${i + 1}: the chain's recorded name is not owner/repo (${chain.oldName}) — the coverage proof refuses. Nothing was reserved.`,
+								{ scrub: { action: "reserve", scrubId, chain: chain.oldName } }
+							);
+						const chainOwner = chain.oldName.split("/")[0];
+						if (!chainOwner)
+							throw new ScrubRefusal(
+								`item ${i + 1}: the chain's recorded name is not owner/repo (${chain.oldName}). Nothing was reserved.`,
+								{
+									scrub: { action: "reserve", scrubId, chain: chain.oldName }
+								}
+							);
+						const coverage = await this.ownerListHas(chainOwner, chain.oldId, chain.ownerType ?? identity?.ownerType);
+						if (!(coverage.complete && coverage.present))
+							throw new ScrubRefusal(
+								coverage.capHit
+									? `item ${i + 1}: the owner has more than 1000 repos — too many to prove coverage for the old id (${chain.oldId}); the list cannot be shown complete. Nothing was reserved.`
+									: `item ${i + 1}: the old id (${chain.oldId}) is not visible in a complete owner list — the token can't see the repo, or the list failed. Nothing was reserved.`,
+								{ scrub: { action: "reserve", scrubId, chain: chain.oldName } }
+							);
+					}
 				}
 			}
 			// The reads (§3c): the destruction set for open and delete, the npm-provenance
@@ -2390,7 +2418,9 @@ export class ScrubService implements ScrubVerbs {
 			if (!chain || chain.phase !== "moved-out")
 				throw new ScrubRefusal("the chain is not in the moved-out phase anymore", { scrub: context });
 			const chains = scrub.chains.map((c) =>
-				this.isLiveChain(c) && c.oldId === item.id ? { ...c, delete: { attempted: iso(this.now()), confirmed: c.delete.confirmed } } : c
+				this.isLiveChain(c) && c.oldId === item.id
+					? { ...c, delete: { attempted: iso(this.now()), confirmed: c.delete.confirmed, retries: c.delete.retries } }
+					: c
 			);
 			this.store.write({
 				...state,
@@ -2468,7 +2498,11 @@ export class ScrubService implements ScrubVerbs {
 						...scrub,
 						chains: scrub.chains.map((c) =>
 							this.isLiveChain(c) && c.oldId === item.id
-								? { ...c, phase: "deleted", delete: { attempted: c.delete.attempted, confirmed: iso(this.now()) } }
+								? {
+										...c,
+										phase: "deleted",
+										delete: { attempted: c.delete.attempted, confirmed: iso(this.now()), retries: c.delete.retries }
+									}
 								: c
 						)
 					}

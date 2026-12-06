@@ -622,6 +622,47 @@ describe("the batched reservations (design #291 §3c)", () => {
 		expect(grant.items[0]!.reason).toBe("halted");
 	});
 
+	it("a batch delete reserve runs the coverage proof per item — an incomplete list refuses the batch", async () => {
+		const h = harness();
+		// The delete reserve's DC coverage proof: the old id must be visible in a complete
+		// owner list. The list read fails here, so the whole batch refuses — every batch
+		// item runs the same per-item delete checks, no shortcut.
+		(h.github.ownerRepoList as ReturnType<typeof vi.fn>).mockRejectedValue(new Error("boom"));
+		await expect(
+			h.call({
+				action: "reserve",
+				kind: "batch",
+				step: "delete",
+				scrubId: "scrub-1",
+				session: "sess-1",
+				scrubToken: "tok-1",
+				items: [{ owner: "example-org", repo: "repo" }]
+			})
+		).rejects.toThrow(/not visible in a complete owner list/);
+		expect(h.readState().reservation).toBeNull(); // nothing recorded
+	});
+
+	it("a draw with retries already spent keeps the counter — the one-retry allowance is not re-armed", async () => {
+		const h = harness({
+			chains: [chainFixture({ delete: { attempted: null, confirmed: null, retries: 1 } })],
+			grants: [grantFixture()]
+		});
+		const result = (await h.call({
+			action: "batch_draw",
+			grantId: "grant-1",
+			owner: "example-org",
+			repo: "repo",
+			session: "sess-1",
+			scrubToken: "tok-1"
+		})) as { deleted?: string };
+		expect(result.deleted).toBe("example-org/repo");
+		const chain = h.readState().scrubs!["scrub-1"]!.chains[0]!;
+		expect(chain.delete.confirmed).not.toBeNull();
+		// The counter survived the draw's attempted write: a fresh §3b reserve would still
+		// refuse a second retry.
+		expect(chain.delete.retries).toBe(1);
+	});
+
 	it("expiry and a drawn-then-crashed item: the grant expires against the clock floor, the draw refuses with no effect", async () => {
 		const h = harness({ grants: [grantFixture({ expiresAt: iso(T0 + 1000) })] });
 		h.clock.t += 2000;
