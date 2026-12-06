@@ -1293,6 +1293,12 @@ export class ScrubService implements ScrubVerbs {
 	 * are §3b unchanged.
 	 */
 	private async reserveBatch(rawArgs: Record<string, unknown>, caller: Caller): Promise<ScrubCallOutcome> {
+		// A continuation open is a §3b reservation, never a batch item (§9): the batch path
+		// has no crash-read continuation to attach to.
+		if (rawArgs.continuation !== undefined)
+			throw new ScrubRefusal("a continuation open is a §3b reservation, not a batch — reserve it without the batch kind", {
+				scrub: { action: "reserve" }
+			});
 		const step = str(rawArgs.step);
 		if (step !== "open" && step !== "delete" && step !== "npm_ack")
 			throw new ScrubRefusal(
@@ -2199,9 +2205,7 @@ export class ScrubService implements ScrubVerbs {
 							...scrubs,
 							[grant.scrubId]: {
 								...rec,
-								chains: rec.chains.map((c) =>
-									this.isLiveChain(c) && c.oldId === chain.oldId ? { ...c, haltMore: [...(c.haltMore ?? []), halt] } : c
-								)
+								chains: rec.chains.map((c) => (this.isLiveChain(c) && c.oldId === chain.oldId ? this.applyHalt(c, halt) : c))
 							}
 						};
 				}
@@ -3374,8 +3378,9 @@ export class ScrubService implements ScrubVerbs {
 	private async provenanceRefusal(github: ScrubGithub, fullName: string, chain: ChainRecord): Promise<string | null> {
 		const live = await github.npmProvenance(fullName);
 		if (!live.provenance) return null;
-		if (chain.npmAck === null) return `${fullName} has npm provenance and no recorded npm_ack — ack it before the delete`;
-		const missing = live.packages.filter((pkg) => !chain.npmAck!.packages.includes(pkg));
+		const ack = chain.npmAck;
+		if (ack === null) return `${fullName} has npm provenance and no recorded npm_ack — ack it before the delete`;
+		const missing = live.packages.filter((pkg) => !ack.packages.includes(pkg));
 		if (missing.length > 0)
 			return `${fullName}'s npm ack does not cover ${missing.join(", ")} — packages attested after the ack need a new one`;
 		return null;
@@ -3387,9 +3392,11 @@ export class ScrubService implements ScrubVerbs {
 		return chain.halt !== null || (chain.haltMore?.length ?? 0) > 0;
 	}
 
-	/** The reason the chain is halted: the primary halt, else the first accumulated one. */
+	/** The reason the chain is halted: the primary halt, else the first accumulated one.
+	 * Every caller checks isHalted first, so one of the two is present; the fallback text
+	 * only covers a race between the check and this read. */
 	private haltReason(chain: ChainRecord): string {
-		return chain.halt?.reason ?? chain.haltMore![0]!.reason;
+		return chain.halt?.reason ?? chain.haltMore?.[0]?.reason ?? "the chain is halted (no reason recorded)";
 	}
 
 	/** M1: a halt lands on the primary slot first; later ones accumulate in haltMore. */
