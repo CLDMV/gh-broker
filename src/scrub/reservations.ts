@@ -248,6 +248,14 @@ const DESTRUCTION_LABELS: Record<string, string> = {
  * entries, an entry holding an identity the reserve didn't record is growth — deleting
  * one fork and creating another still counts.
  */
+/** The fields the walk cap can leave unknown (should-fix 2): a null total means the
+ * read hit the cap, so identities are absent and "not grown" cannot be proven. */
+export function unknownDestructionKey(after: DestructionSet): string | null {
+	for (const key of DESTRUCTION_COUNTS) if (key !== "stars" && key !== "watchers" && after[key] === null) return key;
+	for (const key of ["repo", "environment", "dependabot", "codespaces"] as const) if (after.secrets[key] === null) return `secrets.${key}`;
+	return null;
+}
+
 export function destructionGrown(before: DestructionSet, after: DestructionSet): boolean {
 	for (const key of DESTRUCTION_COUNTS) {
 		// Shown only: growth in these two never fails a consume or a draw.

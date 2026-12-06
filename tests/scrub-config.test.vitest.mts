@@ -215,7 +215,7 @@ describe("the scrub availability facts", () => {
 	});
 
 	it("the wiring serves a service whose availability says resolving until the ids settle", async () => {
-		const wiring = createScrub(
+		const wiring = await createScrub(
 			wiredConfig(),
 			secrets({ "cred:scrub-pat": true, "cred:scrub-seed": true }, { "cred:scrub-seed": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA" }),
 			resolver({ "example-org/infra": 1, "example-org/scrub-holding": 2 }),
@@ -233,7 +233,7 @@ describe("the scrub availability facts", () => {
 
 	it("the wiring resolves the repos in parallel and names every unresolved one", async () => {
 		const resolve = resolver({ "example-org/infra": 12, "example-org/scrub-holding": undefined });
-		const wiring = createScrub(
+		const wiring = await createScrub(
 			wiredConfig(),
 			secrets({ "cred:scrub-pat": true, "cred:scrub-seed": true }, { "cred:scrub-seed": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA" }),
 			resolve,
@@ -243,7 +243,7 @@ describe("the scrub availability facts", () => {
 		expect(wiring.problem()).toMatch(/could not be resolved to repo ids: example-org\/scrub-holding, example-org\/scrub-holding/);
 		expect(resolve).toHaveBeenCalledTimes(3); // both protectedRepos entries and the holding repo
 		const failing = resolver({}, ["example-org/infra"]);
-		const failingWiring = createScrub(
+		const failingWiring = await createScrub(
 			wiredConfig(),
 			secrets({ "cred:scrub-pat": true, "cred:scrub-seed": true }, { "cred:scrub-seed": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA" }),
 			failing,
@@ -254,7 +254,7 @@ describe("the scrub availability facts", () => {
 	});
 
 	it("a scrub credential whose login cannot be resolved leaves scrub unavailable — the adoption needs it", async () => {
-		const wiring = createScrub(
+		const wiring = await createScrub(
 			wiredConfig(),
 			secrets({ "cred:scrub-pat": true, "cred:scrub-seed": true }, { "cred:scrub-seed": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA" }),
 			resolver({ "example-org/infra": 1, "example-org/scrub-holding": 2 }),
@@ -269,7 +269,7 @@ describe("the scrub availability facts", () => {
 	});
 
 	it("the startup path lists scrub while the ids resolve, refuses calls, and accepts them after the settle", async () => {
-		const wiring = createScrub(
+		const wiring = await createScrub(
 			wiredConfig(),
 			secrets({ "cred:scrub-pat": true, "cred:scrub-seed": true }, { "cred:scrub-seed": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA" }),
 			resolver({ "example-org/infra": 1, "example-org/scrub-holding": 2 }),
@@ -292,7 +292,7 @@ describe("the scrub availability facts", () => {
 	});
 
 	it("after a failed resolution scrub stays listed but every call but help refuses, naming the reason", async () => {
-		const wiring = createScrub(
+		const wiring = await createScrub(
 			wiredConfig(),
 			secrets({ "cred:scrub-pat": true, "cred:scrub-seed": true }, { "cred:scrub-seed": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA" }),
 			resolver({}, ["example-org/infra"]),
@@ -315,7 +315,7 @@ describe("the scrub availability facts", () => {
 		const dir = mkdtempSync(join(ROOT, `wiring-`));
 		const cfg = config({ cooldownSeconds: 300 });
 		cfg.otp.statePath = join(dir, "otp-state.json");
-		const wiring = createScrub(
+		const wiring = await createScrub(
 			cfg,
 			secrets({ "cred:scrub-pat": true, "cred:scrub-seed": true }, { "cred:scrub-seed": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA" }),
 			resolver({ "example-org/infra": 1, "example-org/scrub-holding": 2 }),
@@ -333,7 +333,7 @@ describe("the scrub availability facts", () => {
 		writeFileSync(blocked, "not a folder");
 		const blockedCfg = config();
 		blockedCfg.otp.statePath = join(blocked, "otp-state.json");
-		const blockedWiring = createScrub(
+		const blockedWiring = await createScrub(
 			blockedCfg,
 			secrets({ "cred:scrub-pat": true, "cred:scrub-seed": true }, { "cred:scrub-seed": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA" }),
 			resolver({ "example-org/infra": 1, "example-org/scrub-holding": 2 }),
@@ -369,7 +369,7 @@ describe("the startup catalog wiring", () => {
 
 	it("lists scrub on the static facts while the ids resolve, and serves it per agent", async () => {
 		const dir = mkdtempSync(join(ROOT, "startup-catalog-"));
-		const wiring = createScrub(
+		const wiring = await createScrub(
 			{ scrub: { ...VALID }, otp: { seed: "cred:otp-seed", statePath: join(dir, "otp-state.json") } } as any,
 			catalogSecrets(),
 			idResolver({ "example-org/infra": 1, "example-org/scrub-holding": 2 })

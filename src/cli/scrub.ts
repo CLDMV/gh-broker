@@ -101,6 +101,9 @@ async function resume(rest: string[], config: ConfigLayer, d: ScrubDeps): Promis
 		return 0;
 	}
 	if (afterSquat) {
+		// M2: a batch-kind primary is --after-batch's recovery, never this one.
+		if (halt.kind === "batch-refused" || halt.kind === "batch-identity")
+			throw new Error(`the halt at ${chainName} is a batch halt (${halt.kind}); resume --after-batch is its recovery`);
 		if (halt.kind !== "squat")
 			throw new Error(`the halt at ${chainName} is not a squatter halt (${halt.kind}); --accept-shift is the recovery`);
 		// PC (design #291 §4c): the recovery checks the name is actually free — a human
@@ -117,8 +120,13 @@ async function resume(rest: string[], config: ConfigLayer, d: ScrubDeps): Promis
 			);
 		if (!quieting && still)
 			throw new Error(`the repo at ${chain.oldName} (id ${still.id}) is still there — delete it first, then resume --after-squat`);
-		updated = { ...chain, halt: null };
+		// M2: halts accumulate — the next remaining halt becomes the primary, like
+		// --after-batch promotes its remainder.
+		const remaining = chain.haltMore ?? [];
+		updated = { ...chain, halt: remaining[0] ?? null, haltMore: remaining.slice(1) };
 	} else {
+		if (halt.kind === "batch-refused" || halt.kind === "batch-identity")
+			throw new Error(`the halt at ${chainName} is a batch halt (${halt.kind}); resume --after-batch is its recovery`);
 		if (halt.kind === "squat")
 			throw new Error(`the halt at ${chainName} is a squatter halt; remove the squatter, then resume --after-squat`);
 		// The shift accumulates (design #291 §4c, Halt and resume): a foreign issue or a
@@ -164,9 +172,12 @@ async function resume(rest: string[], config: ConfigLayer, d: ScrubDeps): Promis
 		}
 		const placeholders =
 			halt.intent === "placeholder" && halt.kind === "shift" ? [...chain.placeholders, halt.nodeId!] : chain.placeholders;
+		// M2: the next remaining halt becomes the primary, like --after-batch.
+		const remaining = chain.haltMore ?? [];
 		updated = {
 			...chain,
-			halt: null,
+			halt: remaining[0] ?? null,
+			haltMore: remaining.slice(1),
 			offset,
 			nextNumber,
 			movedOut,

@@ -127,7 +127,7 @@ async function main(): Promise<void> {
 	const scrubApiBaseUrl = testHooksEnabled() ? process.env.GH_BROKER_SCRUB_API_BASE_URL : undefined;
 	const scrubOctokit = (): Octokit =>
 		new Octokit({ auth: secrets.resolve(config.scrub!.credential), ...(scrubApiBaseUrl ? { baseUrl: scrubApiBaseUrl } : {}) });
-	const scrubWiring = createScrub(
+	const scrubWiring = await createScrub(
 		config,
 		secrets,
 		async (fullName) => {

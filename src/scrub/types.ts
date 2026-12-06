@@ -100,8 +100,8 @@ export interface SessionRecord {
  * it "not yet read" instead of claiming a count, and the growth check compares only the
  * fields both sides read.
  */
-export type { DestructionSet } from "../core/verbs/scrub/destruction.ts";
-import type { DestructionSet } from "../core/verbs/scrub/destruction.ts";
+export type { DestructionSet, DestructionIdentities } from "../core/verbs/scrub/destruction.ts";
+import type { DestructionSet, DestructionIdentities } from "../core/verbs/scrub/destruction.ts";
 import { isLockReason, type LockReason } from "../core/verbs/scrub/lock-reason.ts";
 
 /** The npm ack recorded on a chain (design #291 §6). */
@@ -524,6 +524,44 @@ function parseDestructionSet(v: unknown): DestructionSet | undefined {
 		!n(v.watchers)
 	)
 		return undefined;
+	// The identities (should-fix 1): a deleted fork replaced by a new one is growth — the
+	// field must survive the store's round-trip, else a reload reads false growth and
+	// halts chains. Present but malformed rejects the file (fail closed).
+	let identities: DestructionIdentities | undefined;
+	if (v.identities !== undefined) {
+		const iv = v.identities;
+		if (!isObject(iv)) return undefined;
+		const isStrList = (x: unknown): x is string[] => Array.isArray(x) && x.every((t) => typeof t === "string");
+		const optList = (x: unknown): x is string[] | undefined => x === undefined || isStrList(x);
+		if (!optList(iv.forks) || !optList(iv.releases) || !optList(iv.deployKeys) || !optList(iv.packages) || !optList(iv.securityAdvisories))
+			return undefined;
+		let secrets: DestructionIdentities["secrets"];
+		if (iv.secrets !== undefined) {
+			if (!isObject(iv.secrets)) return undefined;
+			if (
+				!optList(iv.secrets.repo) ||
+				!optList(iv.secrets.environment) ||
+				!optList(iv.secrets.dependabot) ||
+				!optList(iv.secrets.codespaces)
+			)
+				return undefined;
+			const { repo, environment, dependabot, codespaces } = iv.secrets;
+			secrets = {
+				...(repo !== undefined ? { repo } : {}),
+				...(environment !== undefined ? { environment } : {}),
+				...(dependabot !== undefined ? { dependabot } : {}),
+				...(codespaces !== undefined ? { codespaces } : {})
+			};
+		}
+		identities = {
+			...(iv.forks !== undefined ? { forks: iv.forks } : {}),
+			...(iv.releases !== undefined ? { releases: iv.releases } : {}),
+			...(iv.deployKeys !== undefined ? { deployKeys: iv.deployKeys } : {}),
+			...(iv.packages !== undefined ? { packages: iv.packages } : {}),
+			...(iv.securityAdvisories !== undefined ? { securityAdvisories: iv.securityAdvisories } : {}),
+			...(secrets !== undefined ? { secrets } : {})
+		};
+	}
 	return {
 		forks: v.forks,
 		pullRequests: v.pullRequests,
@@ -539,7 +577,8 @@ function parseDestructionSet(v: unknown): DestructionSet | undefined {
 		secrets: { repo: s.repo, environment: s.environment, dependabot: s.dependabot, codespaces: s.codespaces },
 		deployKeys: v.deployKeys,
 		stars: v.stars,
-		watchers: v.watchers
+		watchers: v.watchers,
+		...(identities !== undefined ? { identities } : {})
 	};
 }
 
@@ -963,6 +1002,7 @@ function parseReservation(v: unknown): ScrubReservation | null | undefined {
 function parseBatchItemPayload(v: unknown): BatchItemPayload | undefined {
 	if (!isObject(v)) return undefined;
 	if (!isCount(v.id) || typeof v.name !== "string" || !v.name) return undefined;
+	if (!/^[^/]+\/[^/]+$/.test(v.name)) return undefined;
 	if (typeof v.destructionSet !== "object" || v.destructionSet === null) return undefined;
 	const destructionSet = parseDestructionSet(v.destructionSet);
 	if (!destructionSet) return undefined;
@@ -1010,6 +1050,9 @@ const isBudgetMap = (v: unknown): v is Record<string, number> => isObject(v) && 
 function parseBatchItem(v: unknown): BatchGrantItem | undefined {
 	if (!isObject(v)) return undefined;
 	if (!isCount(v.id) || typeof v.name !== "string" || !v.name) return undefined;
+	// Should-fix 9: the item name is owner/repo — anything else would walk a wrong
+	// owner's list at the confirmation.
+	if (!/^[^/]+\/[^/]+$/.test(v.name)) return undefined;
 	if (v.status !== "ready" && v.status !== "drawn" && v.status !== "dropped") return undefined;
 	if (v.reason !== undefined && typeof v.reason !== "string") return undefined;
 	if (typeof v.destructionSet !== "object" || v.destructionSet === null) return undefined;

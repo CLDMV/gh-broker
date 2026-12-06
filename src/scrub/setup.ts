@@ -132,7 +132,7 @@ export function scrubRepoNames(config: Config): string[] {
 }
 
 /** Wire the scrub integration. Never throws; a state-folder failure leaves scrub unavailable. */
-export function createScrub(
+export async function createScrub(
 	config: Config,
 	secrets: SecretStore,
 	resolveId: RepoIdResolver,
@@ -143,7 +143,7 @@ export function createScrub(
 		/** The GitHub calls' timeout (design #291 §4, PC): the create attempt's window bound. */
 		timeoutMs?: number;
 	} = {}
-): ScrubWiring {
+): Promise<ScrubWiring> {
 	const idle = { service: undefined, problem: () => undefined, listingProblem: () => undefined, settleIds: async () => {} };
 	const cheap = cheapScrubProblem(config, secrets);
 	if (!config.scrub) return idle;
@@ -171,20 +171,18 @@ export function createScrub(
 		}
 	);
 	// A restart ends every grant (design #291 §3c): the connections they were bound to
-	// are gone, so the grants are revoked at startup, before anything reads them. The
-	// write is one section; a store that will not read stays as it is (scrub is
-	// unavailable with its reason either way).
-	try {
-		void store.run(() => {
-			const read = store.read();
-			if (!read.ok) return;
-			const now = effectiveNow(read.state, Date.now());
-			const grants = read.state.grants.map((g) => (grantLive(g, now) ? { ...g, revoked: "restart" as const } : g));
-			if (grants.some((g, i) => g !== read.state.grants[i])) store.write({ ...read.state, grants });
-		});
-	} catch {
-		/* the startup revocation is best-effort: the draw's own checks still govern */
-	}
+	// are gone, so the grants are revoked at startup, before anything reads them — the
+	// design's value is `connection`, the same reason a socket close uses (should-fix 8).
+	// The write is one section, AWAITED so a failure surfaces and the revocation really
+	// runs before anything reads; a store that will not read stays as it is (scrub is
+	// unavailable with its reason either way) and the error propagates.
+	await store.run(() => {
+		const read = store.read();
+		if (!read.ok) return;
+		const now = effectiveNow(read.state, Date.now());
+		const grants = read.state.grants.map((g) => (grantLive(g, now) ? { ...g, revoked: "connection" as const } : g));
+		if (grants.some((g, i) => g !== read.state.grants[i])) store.write({ ...read.state, grants });
+	});
 	return {
 		service,
 		problem: () => state,

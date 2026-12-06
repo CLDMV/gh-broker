@@ -154,7 +154,11 @@ export async function readDestructionSet(
 	// The entries' identities (§3c), collected into one local object and attached to the
 	// set once at the end of the read — a field the read could not answer stays absent.
 	const identities: DestructionIdentities = {};
-	if (forkItems !== null) identities.forks = forkItems.map((f) => String(recordOf(f)?.full_name ?? "")).filter((t) => t !== "");
+	// The identities are the entries' NUMERIC ids (should-fix 2): a full_name, a release
+	// name or a deploy-key title can be renamed without the entry changing — the id is
+	// the identity, and a swapped entry must read as growth. The secrets routes expose no
+	// id, so their names stay.
+	if (forkItems !== null) identities.forks = forkItems.map((f) => String(recordOf(f)?.id ?? "")).filter((t) => t !== "");
 
 	// The counts with their own totals.
 	const artifacts = await req(octokit, "GET /repos/{owner}/{repo}/actions/artifacts", { owner, repo, per_page: 1, ...withSignal(opts) });
@@ -203,7 +207,7 @@ export async function readDestructionSet(
 		};
 	const keyItems = await collectAll(octokit, "GET /repos/{owner}/{repo}/keys", { owner, repo, ...withSignal(opts) });
 	set.deployKeys = keyItems === null ? null : keyItems.length;
-	if (keyItems !== null) identities.deployKeys = keyItems.map((k) => String(recordOf(k)?.title ?? "")).filter((t) => t !== "");
+	if (keyItems !== null) identities.deployKeys = keyItems.map((k) => String(recordOf(k)?.id ?? "")).filter((t) => t !== "");
 	const advisoryItems = await collectAll(octokit, "GET /repos/{owner}/{repo}/security-advisories", {
 		owner,
 		repo,
@@ -221,7 +225,7 @@ export async function readDestructionSet(
 			const assets = recordOf(item)?.assets;
 			return sum + (Array.isArray(assets) ? assets.length : 0);
 		}, 0);
-		identities.releases = releaseItems.map((r) => String(recordOf(r)?.name ?? recordOf(r)?.tag_name ?? "")).filter((t) => t !== "");
+		identities.releases = releaseItems.map((r) => String(recordOf(r)?.id ?? "")).filter((t) => t !== "");
 	}
 
 	// Projects (only when they are on; off means zero). The classic projects API is

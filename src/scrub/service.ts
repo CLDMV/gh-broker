@@ -75,6 +75,7 @@ import {
 	globalShare,
 	grantExpiry,
 	grantLive,
+	unknownDestructionKey,
 	hashToken,
 	nextStepBoundary,
 	remainingReservations,
@@ -746,7 +747,7 @@ export class ScrubService implements ScrubVerbs {
 				);
 			this.checkSlotFree(state, caller);
 			// The live-grant hold, against the section's own state.
-			if (!continuation && identity) this.checkGrantHolds(state, "open", identity.id, tokenHash, { action: "reserve" });
+			if (!continuation && identity) this.checkGrantHolds(state, "open", identity.id, scrubId, { action: "reserve" });
 			// One unfinished chain per repo (design #291 §3): a first open needs a repo with
 			// none; a continuation resolves exactly its own chain, under its own scrub id.
 			// The chain resolves by the live id, or — when the repo is gone (a continuation
@@ -777,16 +778,16 @@ export class ScrubService implements ScrubVerbs {
 					});
 				// PC (design #291 §4c): a halted chain reserves nothing — any kind, continuations
 				// included; the recovery is root's resume, never a new reservation.
-				if (chain.halt)
-					throw new ScrubRefusal(`the chain is halted: ${chain.halt.reason} — nothing was reserved.`, {
+				if (this.isHalted(chain))
+					throw new ScrubRefusal(`the chain is halted: ${this.haltReason(chain)} — nothing was reserved.`, {
 						scrub: { action: "reserve", scrubId, chain: chain.oldName, target: fullName }
 					});
 			} else if (found.length > 0) {
 				const clash = found[0];
 				// PC (design #291 §4c): the refusal names a halt when there is one.
-				if (clash?.chain.halt)
+				if (clash && this.isHalted(clash.chain))
 					throw new ScrubRefusal(
-						`${fullName} already has an unfinished scrub chain (scrub ${clash.scrubId}) and it is halted: ${clash.chain.halt.reason} — nothing was reserved.`,
+						`${fullName} already has an unfinished scrub chain (scrub ${clash.scrubId}) and it is halted: ${this.haltReason(clash.chain)} — nothing was reserved.`,
 						{ scrub: { action: "reserve", target: fullName } }
 					);
 				const pcWindow = clash ? this.createUnprovenWindow(clash.chain) : false;
@@ -800,6 +801,15 @@ export class ScrubService implements ScrubVerbs {
 				throw new ScrubRefusal(`scrub ${scrubId} already exists with a different scrub token`, {
 					scrub: { action: "reserve", target: fullName }
 				});
+			// One token = one scrub (should-fix 6): a NEW scrubId cannot register on a token
+			// an existing scrub already holds.
+			if (!existing) {
+				const tokenClash = Object.values(state.scrubs).find((s) => s.tokenHash === tokenHash);
+				if (tokenClash)
+					throw new ScrubRefusal(`this scrub token already belongs to scrub ${tokenClash.scrubId} — one scrub per token`, {
+						scrub: { action: "reserve", target: fullName }
+					});
+			}
 			// A continuation does not compete with its own chain: the chain's live sessions are
 			// superseded by it, so they do not count against the share it inherits (round-2
 			// item 9's floor would otherwise refuse every crash recovery). The exclusion is
@@ -938,8 +948,8 @@ export class ScrubService implements ScrubVerbs {
 		// BEFORE the identity read (round-13 item 8): a 5xx on a halted chain must give the
 		// halt refusal, not a raw error.
 		const byName = this.findUnfinishedChain(scrub.chains, (c) => c.oldName.toLowerCase() === fullName.toLowerCase());
-		if (byName?.halt)
-			throw new ScrubRefusal(`the chain is halted: ${byName.halt.reason} — nothing was reserved.`, {
+		if (byName && this.isHalted(byName))
+			throw new ScrubRefusal(`the chain is halted: ${this.haltReason(byName)} — nothing was reserved.`, {
 				scrub: { action: "reserve", scrubId: scrub.scrubId, chain: byName.oldName, target: fullName }
 			});
 		// The one identity read the reserve needs: the chain resolution (a renamed repo
@@ -956,8 +966,8 @@ export class ScrubService implements ScrubVerbs {
 			(c) => c.oldId === identity?.id || c.oldName.toLowerCase() === fullName.toLowerCase()
 		);
 		// A chain found only by id can also be halted (round-13 item 8).
-		if (chainByName?.halt && chainByName !== byName)
-			throw new ScrubRefusal(`the chain is halted: ${chainByName.halt.reason} — nothing was reserved.`, {
+		if (chainByName && chainByName !== byName && this.isHalted(chainByName))
+			throw new ScrubRefusal(`the chain is halted: ${this.haltReason(chainByName)} — nothing was reserved.`, {
 				scrub: { action: "reserve", scrubId: scrub.scrubId, chain: chainByName.oldName, target: fullName }
 			});
 		// Round-DC (the coverage proof): the delete reserve requires the old id to appear
@@ -1194,7 +1204,7 @@ export class ScrubService implements ScrubVerbs {
 				);
 			this.checkSlotFree(state, caller);
 			// The live-grant hold, against the section's own state.
-			this.checkGrantHolds(state, kind, identity.id, tokenHash, { action: "reserve" });
+			this.checkGrantHolds(state, kind, identity.id, scrub.scrubId, { action: "reserve" });
 			const scrub2 = state.scrubs[scrub.scrubId];
 			if (!scrub2)
 				throw new ScrubRefusal("the scrub's record vanished while the section ran — refusing fail closed", {
@@ -1368,6 +1378,15 @@ export class ScrubService implements ScrubVerbs {
 		const existingScrub = pre.scrubs[scrubId];
 		if (existingScrub && existingScrub.tokenHash !== hashToken(token))
 			throw new ScrubRefusal(`scrub ${scrubId} already exists with a different scrub token`, { scrub: { action: "reserve" } });
+		// One token = one scrub (should-fix 6): a NEW scrubId cannot reserve on a token an
+		// existing scrub already holds.
+		if (!existingScrub) {
+			const tokenClash = pre.scrubs && Object.values(pre.scrubs).find((s) => s.tokenHash === tokenHash);
+			if (tokenClash)
+				throw new ScrubRefusal(`this scrub token already belongs to scrub ${tokenClash.scrubId} — one scrub per token`, {
+					scrub: { action: "reserve" }
+				});
+		}
 		const ids = this.repoIds();
 		if (!ids)
 			throw new ScrubRefusal("the repo ids are not resolved (the id gate passed, but the closure raced) — refusing fail closed", {
@@ -1388,6 +1407,12 @@ export class ScrubService implements ScrubVerbs {
 		const seenIds = new Set<number>();
 		for (const [i, entry] of parsed.entries()) {
 			const fullName = `${entry.owner}/${entry.repo}`;
+			// Should-fix 9: the owner/repo grammar is refused at the reserve too — the item
+			// never reaches a grant with a name whose confirmation walk would misfire.
+			if (!/^[^/]+\/[^/]+$/.test(fullName))
+				throw new ScrubRefusal(`item ${i + 1}: the repo name is not owner/repo (${fullName}) — nothing was reserved.`, {
+					scrub: { action: "reserve" }
+				});
 			const identity = await github.identity(fullName);
 			if (!identity)
 				throw new ScrubRefusal(
@@ -1435,7 +1460,7 @@ export class ScrubService implements ScrubVerbs {
 				// §3c: a first open (per-step or batch) for another scrub is refused while the
 				// repo is a ready item in any live grant of a different scrub.
 				for (const grant of pre.grants) {
-					if (!grantLive(grant, preNow) || grant.tokenHash === tokenHash) continue;
+					if (!grantLive(grant, preNow) || grant.scrubId === scrubId) continue;
 					if (grant.items.some((it) => it.status === "ready" && it.id === identity.id))
 						throw new ScrubRefusal(
 							`item ${i + 1}: ${fullName} (id ${identity.id}) is a ready item in a live grant of scrub ${grant.scrubId} — a first open for another scrub is refused while that grant holds it. Nothing was reserved.`,
@@ -1451,8 +1476,8 @@ export class ScrubService implements ScrubVerbs {
 					);
 				const chain = found.find((f) => f.scrubId === scrubId)?.chain;
 				if (chain) {
-					if (chain.halt)
-						throw new ScrubRefusal(`item ${i + 1}: the chain at ${fullName} is halted: ${chain.halt.reason} — nothing was reserved.`, {
+					if (this.isHalted(chain))
+						throw new ScrubRefusal(`item ${i + 1}: the chain at ${fullName} is halted: ${this.haltReason(chain)} — nothing was reserved.`, {
 							scrub: { action: "reserve", scrubId, chain: chain.oldName }
 						});
 					if (chain.create.attempted)
@@ -1460,33 +1485,63 @@ export class ScrubService implements ScrubVerbs {
 							`item ${i + 1}: the chain at ${fullName} has an attempted create (PC) — the batch cannot cover it. Nothing was reserved.`,
 							{ scrub: { action: "reserve", scrubId, chain: chain.oldName } }
 						);
-					if (chain.phase !== "moved-out" && chain.phase !== "created" && chain.phase !== "walked" && chain.phase !== "restored")
+					// The design's "isn't past moved-out": open, snapshotted and moved-out may
+					// batch; later phases may not.
+					if (chain.phase !== "open" && chain.phase !== "snapshotted" && chain.phase !== "moved-out")
 						throw new ScrubRefusal(
 							`item ${i + 1}: the chain at ${fullName} is in phase ${chain.phase}, past moved-out — the batch cannot cover it. Nothing was reserved.`,
 							{ scrub: { action: "reserve", scrubId, chain: chain.oldName } }
 						);
-					// The DC coverage proof, per item (round-16's carry-over): a delete reserve
-					// requires the old id to appear in a complete owner list — this proves the
-					// token and this list path see this exact repo, so a later "absent" means
-					// something. The whole batch refuses when an item's list cannot show it —
-					// every batch item runs the same per-item delete checks, no shortcut.
-					if (chain.delete.attempted === null) {
-						if (!/^[^/]+\/[^/]+$/.test(chain.oldName))
-							throw new ScrubRefusal(
-								`item ${i + 1}: the chain's recorded name is not owner/repo (${chain.oldName}) — the coverage proof refuses. Nothing was reserved.`,
-								{ scrub: { action: "reserve", scrubId, chain: chain.oldName } }
-							);
-						// The shape test above proves a "/" separator exists, so the slice before
-						// it is the non-empty owner — no narrowing needed.
-						const chainOwner = chain.oldName.slice(0, chain.oldName.indexOf("/"));
-						const coverage = await this.ownerListHas(chainOwner, chain.oldId, chain.ownerType ?? identity?.ownerType);
-						if (!(coverage.complete && coverage.present))
-							throw new ScrubRefusal(
-								coverage.capHit
-									? `item ${i + 1}: the owner has more than 1000 repos — too many to prove coverage for the old id (${chain.oldId}); the list cannot be shown complete. Nothing was reserved.`
-									: `item ${i + 1}: the old id (${chain.oldId}) is not visible in a complete owner list — the token can't see the repo, or the list failed. Nothing was reserved.`,
-								{ scrub: { action: "reserve", scrubId, chain: chain.oldName } }
-							);
+					// M4: a batch delete is never a crashed delete's retry — that recovery runs
+					// through §3b, where the crash read and the one-retry gate live.
+					if (chain.delete.attempted !== null)
+						throw new ScrubRefusal(
+							`item ${i + 1}: the chain at ${fullName} has an attempted delete — a crashed delete's retry needs a §3b reservation, not a batch. Nothing was reserved.`,
+							{ scrub: { action: "reserve", scrubId, chain: chain.oldName } }
+						);
+					// Nit: an already-acked chain acks nothing — the reserve refuses before the
+					// item can land in a grant and fail after the CAS.
+					if (step === "npm_ack" && chain.npmAck !== null)
+						throw new ScrubRefusal(
+							`item ${i + 1}: the npm ack at ${fullName} is already recorded — nothing to ack. Nothing was reserved.`,
+							{
+								scrub: { action: "reserve", scrubId, chain: chain.oldName }
+							}
+						);
+				}
+				// The DC coverage proof, per delete item (M5: whether or not a chain exists): a
+				// delete reserve requires the id to appear in a complete owner list — this
+				// proves the token and this list path see this exact repo, so a later "absent"
+				// means something. The whole batch refuses when an item's list cannot show it —
+				// every batch item runs the same per-item delete checks, no shortcut.
+				if (step === "delete") {
+					if (!/^[^/]+\/[^/]+$/.test(fullName))
+						throw new ScrubRefusal(
+							`item ${i + 1}: the repo name is not owner/repo (${fullName}) — the coverage proof refuses. Nothing was reserved.`,
+							{ scrub: { action: "reserve" } }
+						);
+					// The shape test above proves a "/" separator exists, so the slice before
+					// it is the non-empty owner — no narrowing needed.
+					const proofOwner = fullName.slice(0, fullName.indexOf("/"));
+					const coverage = await this.ownerListHas(proofOwner, identity.id, identity.ownerType);
+					if (!(coverage.complete && coverage.present))
+						throw new ScrubRefusal(
+							coverage.capHit
+								? `item ${i + 1}: the owner has more than 1000 repos — too many to prove coverage for the id (${identity.id}); the list cannot be shown complete. Nothing was reserved.`
+								: `item ${i + 1}: the id (${identity.id}) is not visible in a complete owner list — the token can't see the repo, or the list failed. Nothing was reserved.`,
+							{ scrub: { action: "reserve" } }
+						);
+					// The owner type is recorded onto an existing chain that lacks it, like the
+					// single reserve does (M5).
+					if (chain && identity.ownerType && chain.ownerType === undefined) {
+						const chainFound = chain;
+						await this.store.run(() => {
+							const state = this.mustRead();
+							const scrub2 = state.scrubs[scrubId];
+							if (!scrub2) return;
+							const chain2 = this.findUnfinishedChain(scrub2.chains, (c) => c.oldId === chainFound.oldId);
+							if (chain2 && chain2.ownerType === undefined) this.writeChain(state, scrubId, { ...chain2, ownerType: identity.ownerType });
+						});
 					}
 				}
 			}
@@ -1741,7 +1796,7 @@ export class ScrubService implements ScrubVerbs {
 			// move between the reserve and the approve.
 			if (r.step === "open")
 				for (const g of pre.state.grants) {
-					if (!grantLive(g, preNow) || g.tokenHash === r.tokenHash) continue;
+					if (!grantLive(g, preNow) || g.scrubId === r.scrubId) continue;
 					if (g.items.some((it) => it.status === "ready" && it.id === item.id))
 						return refuse(
 							`item ${i + 1} (${item.name}, id ${item.id}) is a ready item in a live grant of scrub ${g.scrubId} — a first open for another scrub is refused while that grant holds it`
@@ -1753,7 +1808,7 @@ export class ScrubService implements ScrubVerbs {
 				pre.state.scrubs[r.scrubId]?.chains ?? [],
 				(c) => c.oldId === item.id || c.oldName.toLowerCase() === item.name.toLowerCase()
 			);
-			if (chain?.halt) return refuse(`item ${i + 1} (${item.name}): the chain is halted: ${chain.halt.reason}`);
+			if (chain && this.isHalted(chain)) return refuse(`item ${i + 1} (${item.name}): the chain is halted: ${this.haltReason(chain)}`);
 			if (chain && this.createUnprovenWindow(chain))
 				return refuse(`item ${i + 1} (${item.name}): the chain's create is attempted and not proven yet (PC)`);
 		}
@@ -1771,6 +1826,11 @@ export class ScrubService implements ScrubVerbs {
 			const now = this.effectiveNow(state);
 			let scrubs = state.scrubs;
 			if (!scrubs[r2.scrubId]) {
+				// One token = one scrub (should-fix 6): a NEW scrubId cannot register on a
+				// token an existing scrub already holds.
+				const tokenClash = Object.values(state.scrubs).find((s) => s.tokenHash === r2.tokenHash);
+				if (tokenClash)
+					this.voidHere(state, `this scrub token already belongs to scrub ${tokenClash.scrubId} — one scrub per token`, context);
 				// A batch open registers the new scrubId (§3c), under the same token-hash
 				// check as §3b.
 				scrubs = {
@@ -1781,6 +1841,20 @@ export class ScrubService implements ScrubVerbs {
 				const existing = scrubs[r2.scrubId];
 				if (existing && existing.tokenHash !== r2.tokenHash)
 					this.voidHere(state, `scrub ${r2.scrubId} already exists with a different scrub token`, context);
+			}
+			// Should-fix 4: the section re-checks the ground before the grant is written —
+			// a chain of the scrub halted (any reason) or PC-halted since the reads voids
+			// the approval.
+			for (const c of state.scrubs[r2.scrubId]?.chains ?? []) {
+				if (!this.isLiveChain(c)) continue;
+				if (this.isHalted(c))
+					this.voidHere(state, `the chain at ${c.oldName} is halted: ${this.haltReason(c)} — nothing is approved`, context);
+				if (this.createUnprovenWindow(c))
+					this.voidHere(
+						state,
+						`the chain at ${c.oldName} is in the PC window (create attempted, not proven) — nothing is approved`,
+						context
+					);
 			}
 			const grant: BatchGrantRecord = {
 				grantId: randomBytes(6).toString("hex"),
@@ -1830,7 +1904,13 @@ export class ScrubService implements ScrubVerbs {
 		const grants = fresh.grants.map((g) => {
 			if (g.scrubId !== scrubId || !grantLive(g, now)) return g;
 			revoked.push(g);
-			return { ...g, revoked: reason };
+			// M6: a revocation drops the grant's ready items, like the binding-mismatch
+			// path does — a revoked grant draws nothing.
+			return {
+				...g,
+				revoked: reason,
+				items: g.items.map((i) => (i.status === "ready" ? { ...i, status: "dropped" as const, reason: "revoked" } : i))
+			};
 		});
 		if (revoked.length > 0) this.store.write({ ...fresh, grants });
 		return revoked;
@@ -1850,7 +1930,13 @@ export class ScrubService implements ScrubVerbs {
 				const grants = state.grants.map((g) => {
 					if (g.connectionId !== connectionId || !grantLive(g, now)) return g;
 					revoked.push(g.grantId);
-					return { ...g, revoked: "connection" as const };
+					// M6: the ready items drop with the revocation — a closed connection's
+					// grant draws nothing.
+					return {
+						...g,
+						revoked: "connection" as const,
+						items: g.items.map((i) => (i.status === "ready" ? { ...i, status: "dropped" as const, reason: "revoked" } : i))
+					};
 				});
 				if (revoked.length > 0) {
 					this.store.write({ ...state, grants });
@@ -1965,9 +2051,15 @@ export class ScrubService implements ScrubVerbs {
 		const preNow = this.effectiveNow(pre.state);
 		const grant = pre.state.grants.find((g) => g.grantId === grantId);
 		const context: ScrubAudit = grant ? { action, scrubId: grant.scrubId, session: grant.session, target: `grant ${grantId}` } : { action };
-		// ---- Bucket 1: the binding. Each failure mode has its own effect (§3c).
+		// ---- Bucket 1: the binding. Each failure mode has its own effect (§3c). The token
+		// is checked BEFORE the expiry write: a tokenless caller must not be able to mark
+		// the grant expired.
 		if (!grant) throw new ScrubRefusal(`no batch grant with id ${grantId}`, { scrub: context });
-		if (grant.revoked === undefined && Date.parse(grant.expiresAt) <= preNow) {
+		if (grant.tokenHash !== tokenHash)
+			throw new ScrubRefusal("the scrub token does not match the grant — nothing was drawn", { scrub: context });
+		if (grant.revoked !== undefined)
+			throw new ScrubRefusal(`grant ${grantId} is not live (revoked: ${grant.revoked}) — nothing was drawn`, { scrub: context });
+		if (Date.parse(grant.expiresAt) <= preNow) {
 			// Expired: mark it (visibility), refuse with no effect.
 			await this.store.run(() => {
 				const state = this.mustRead();
@@ -1978,10 +2070,6 @@ export class ScrubService implements ScrubVerbs {
 			});
 			throw new ScrubRefusal(`grant ${grantId} expired at ${grant.expiresAt} — nothing was drawn`, { scrub: context });
 		}
-		if (grant.revoked !== undefined)
-			throw new ScrubRefusal(`grant ${grantId} is not live (revoked: ${grant.revoked}) — nothing was drawn`, { scrub: context });
-		if (grant.tokenHash !== tokenHash)
-			throw new ScrubRefusal("the scrub token does not match the grant — nothing was drawn", { scrub: context });
 		if (!caller.connection || caller.connection !== grant.connectionId || sessionName !== grant.session) {
 			// The binding mismatch: the grant is revoked (every ready item dropped), no chain
 			// is halted, nothing is written upstream.
@@ -2056,9 +2144,7 @@ export class ScrubService implements ScrubVerbs {
 							...scrubs,
 							[grant.scrubId]: {
 								...rec,
-								chains: rec.chains.map((c) =>
-									this.isLiveChain(c) && c.oldId === chain.oldId ? { ...c, haltMore: [...(c.haltMore ?? []), halt] } : c
-								)
+								chains: rec.chains.map((c) => (this.isLiveChain(c) && c.oldId === chain.oldId ? this.applyHalt(c, halt) : c))
 							}
 						};
 					grants = grants.map((g) => ({
@@ -2136,7 +2222,7 @@ export class ScrubService implements ScrubVerbs {
 				scrub: context
 			});
 		};
-		if (chain?.halt) return await bucket4(`the chain at ${item.name} is halted: ${chain.halt.reason}`);
+		if (chain && this.isHalted(chain)) return await bucket4(`the chain at ${item.name} is halted: ${this.haltReason(chain)}`);
 		if (grant.step === "open") {
 			// The §3 one-chain rule: the repo must have no unfinished chain (the draw opens
 			// its own); the §4a lock rule: holding has zero issues, or the lock is this
@@ -2148,7 +2234,7 @@ export class ScrubService implements ScrubVerbs {
 			// §3c: a first open for another scrub is refused while the repo is a ready item
 			// in any live grant of a different scrub.
 			const held = pre.state.grants.find(
-				(g) => grantLive(g, preNow) && g.tokenHash !== grant.tokenHash && g.items.some((it) => it.status === "ready" && it.id === item.id)
+				(g) => grantLive(g, preNow) && g.scrubId !== grant.scrubId && g.items.some((it) => it.status === "ready" && it.id === item.id)
 			);
 			if (held)
 				return await bucket4(
@@ -2167,9 +2253,14 @@ export class ScrubService implements ScrubVerbs {
 		}
 		if (grant.step === "delete") {
 			// The §5 checks, in their own order: the phase, the live session, the snapshot,
-			// the unresolved transfers, the issue count, then npm.
+			// the unresolved transfers, the issue count, npm, then the coverage proof.
 			if (!chain) return await bucket4(`no chain of scrub ${grant.scrubId} at ${item.name} for the delete`);
 			if (chain.phase !== "moved-out") return await bucket4(`the chain at ${item.name} is in phase ${chain.phase}, not moved-out`);
+			// M4: a batch draw never deletes over an attempted delete — that recovery is §3b's.
+			if (chain.delete.attempted !== null)
+				return await bucket4(
+					`the chain at ${item.name} has an attempted delete — a crashed delete's retry is a §3b recovery, not a batch draw`
+				);
 			const liveSession = chain.sessions.at(-1);
 			if (!liveSession || !sessionIsLive(chain, liveSession, pre.state, preNow))
 				return await bucket4(`the chain at ${item.name} has no live session — the delete draws only into one`);
@@ -2178,7 +2269,19 @@ export class ScrubService implements ScrubVerbs {
 			if (unresolved.length > 0) return await bucket4(`${unresolved.length} transfer record(s) are still unresolved at ${item.name}`);
 			const issues = await github.allIssues(item.name);
 			if (issues.count > 0) return await bucket4(`${item.name} still has at least ${issues.count} issue(s)`);
-			if (chain.npmProvenance && chain.npmAck === null) return await bucket4(`${item.name} has npm provenance and no recorded npm_ack`);
+			const provWhy = await this.provenanceRefusal(github, item.name, chain);
+			if (provWhy) return await bucket4(provWhy);
+			// M5: the coverage proof again, before the CAS writes attempted — the same list
+			// that will later read "absent" must show the repo now.
+			if (!/^[^/]+\/[^/]+$/.test(item.name)) return await bucket4(`the grant item's name is not owner/repo (${item.name})`);
+			const proofOwner = item.name.slice(0, item.name.indexOf("/"));
+			const coverage = await this.ownerListHas(proofOwner, item.id, identity.ownerType);
+			if (!(coverage.complete && coverage.present))
+				return await bucket4(
+					coverage.capHit
+						? `the owner has more than 1000 repos — too many to prove coverage for the id (${item.id})`
+						: `the id (${item.id}) is not visible in a complete owner list — the token can't see the repo, or the list failed`
+				);
 		}
 		if (grant.step === "npm_ack") {
 			// The §6 re-check: the phase, the live session, and the registry's attested
@@ -2193,13 +2296,18 @@ export class ScrubService implements ScrubVerbs {
 				return await bucket4(
 					`${item.name}'s ack list leaves out ${provenance.packages.filter((p) => !(item.packages ?? []).includes(p)).join(", ")} — provenance appeared where the reserve rendered none`
 				);
-			if (!provenance.provenance && (item.packages ?? []).length > 0 && chain.npmAck !== null)
-				return await bucket4(`the npm ack at ${item.name} is already recorded — nothing to ack`);
+			// The already-acked check is unconditional and runs BEFORE the CAS (nit): an
+			// acked repo acks nothing, whatever the live provenance says.
+			if (chain.npmAck !== null) return await bucket4(`the npm ack at ${item.name} is already recorded — nothing to ack`);
 		}
 		if (grant.step === "open" || grant.step === "delete") {
-			// The destruction set has not grown since the reserve (identities included).
+			// The destruction set has not grown since the reserve (identities included),
+			// and no total is unknown (should-fix 2): a capped read cannot prove "not grown".
 			const after = await github.destructionSet(item.name, item.id);
 			if (destructionGrown(item.destructionSet, after)) return await bucket4(`${item.name}'s destruction set has grown since the reserve`);
+			const unknownKey = unknownDestructionKey(after);
+			if (unknownKey)
+				return await bucket4(`${item.name}'s destruction read hit the walk cap — ${unknownKey} is unknown, so the set cannot be compared`);
 		}
 		// ---- The CAS: ready → drawn under the store mutex, durably before any upstream
 		// call. Two concurrent draws of one item run the step once.
@@ -2209,6 +2317,29 @@ export class ScrubService implements ScrubVerbs {
 			const item2 = grant2?.items.find((i) => i.name.toLowerCase() === fullName.toLowerCase());
 			if (!grant2 || !item2 || item2.status !== "ready")
 				throw new ScrubRefusal(`the item ${fullName} is not ready anymore — a concurrent draw ran the step`, { scrub: context });
+			// M6: the ground re-checked under the mutex — a revocation, a halt, a PC window
+			// or a phase change landing during the reads must stop the draw before the CAS
+			// writes drawn.
+			const now2 = this.effectiveNow(state);
+			if (!grantLive(grant2, now2))
+				throw new ScrubRefusal(
+					`the grant is no longer live (revoked${grant2.revoked ? `: ${grant2.revoked}` : ""} or expired) — the item is not drawn`,
+					{ scrub: context }
+				);
+			const chainNow = this.findUnfinishedChain(
+				state.scrubs[grant.scrubId]?.chains ?? [],
+				(c) => c.oldId === item.id || c.oldName.toLowerCase() === fullName.toLowerCase()
+			);
+			if (chainNow && this.isHalted(chainNow))
+				throw new ScrubRefusal(`the chain at ${fullName} is halted: ${this.haltReason(chainNow)} — the item is not drawn`, {
+					scrub: context
+				});
+			if (chainNow && this.createUnprovenWindow(chainNow))
+				throw new ScrubRefusal(`the chain at ${fullName} is in the PC window (create attempted, not proven) — the item is not drawn`, {
+					scrub: context
+				});
+			if (grant.step === "delete" && (!chainNow || chainNow.phase !== "moved-out"))
+				throw new ScrubRefusal(`the chain at ${fullName} is not in moved-out — the item is not drawn`, { scrub: context });
 			this.store.write({
 				...state,
 				grants: state.grants.map((g) =>
@@ -2326,11 +2457,10 @@ export class ScrubService implements ScrubVerbs {
 				stepsAccepted: []
 			};
 			let record: ScrubRecord = existing ?? { scrubId: grant.scrubId, tokenHash: grant.tokenHash, holdingLock: null, chains: [] };
-			// The one-chain rule, re-checked under the mutex.
-			const clash = this.findUnfinishedChain(
-				record.chains,
-				(c) => c.oldId === item.id || c.oldName.toLowerCase() === item.name.toLowerCase()
-			);
+			// The one-chain rule, re-checked under the mutex, across ALL scrubs (should-fix
+			// 5) — a chain in another scrub at the same repo blocks the open the same way
+			// openSection's check does.
+			const clash = this.findChains(state, item.name, item.id)[0]?.chain;
 			if (clash)
 				throw new ScrubRefusal(`${item.name} already has an unfinished scrub chain — one unfinished chain per repo`, { scrub: context });
 			// The lock acquire (design #291 §4a), re-checked under the mutex.
@@ -2646,8 +2776,8 @@ export class ScrubService implements ScrubVerbs {
 	private pending(rawArgs: Record<string, unknown>, caller: Caller): ScrubCallOutcome {
 		const state = this.mustRead();
 		const r = state.reservation;
-		// The caller's grants (§3c): only the grants this agent approved, with each item's
-		// status — the same view session_status shows.
+		// The caller's grants (§3c): only the grants whose recorded approving agent matches
+		// this Linux user, with each item's status — the same view session_status shows.
 		const grants = state.grants
 			.filter((g) => g.agent === caller.user)
 			.map((g) => ({
@@ -2729,7 +2859,8 @@ export class ScrubService implements ScrubVerbs {
 			}
 		}
 		// The caller's grants (§3c), each with its items' statuses and reasons: only the
-		// grants this agent approved (the grant's agent is recorded at batch_approve).
+		// grants whose recorded approving agent matches this Linux user (the agent is
+		// recorded at batch_approve).
 		const grants = state.grants
 			.filter((g) => g.agent === caller.user)
 			.map((g) => ({
@@ -2996,7 +3127,8 @@ export class ScrubService implements ScrubVerbs {
 			// check runs before the gate and voids the reservation here (inside the section).
 			const foundNow = identity ? this.findChains(state, fullName, identity.id) : this.findChains(state, fullName, -1);
 			const haltNow = (r2.continuation ? foundNow.find((f) => f.scrubId === r2.scrubId)?.chain : foundNow[0]?.chain) ?? undefined;
-			if (haltNow?.halt) this.voidHere(state, `the chain is halted: ${haltNow.halt.reason} — nothing was spent`, context);
+			if (haltNow && this.isHalted(haltNow))
+				this.voidHere(state, `the chain is halted: ${this.haltReason(haltNow)} — nothing was spent`, context);
 
 			// bad, spent or too-old code included — voids the reservation, and carries the
 			// gate's audit fields (otp: "single-use") onto the row.
@@ -3199,8 +3331,8 @@ export class ScrubService implements ScrubVerbs {
 		// the chain, but the agent must always be able to close the live session — it
 		// writes nothing upstream, and a stuck session holds its share until expiry and
 		// blocks every other chain's actions with the "live sessions in 2 chains" refusal.
-		if (scope.chain.halt && action !== "session_close")
-			throw new ScrubRefusal(`the chain is halted: ${scope.chain.halt.reason}`, {
+		if (this.isHalted(scope.chain) && action !== "session_close")
+			throw new ScrubRefusal(`the chain is halted: ${this.haltReason(scope.chain)}`, {
 				scrub: { action, scrubId: scope.scrub.scrubId, chain: scope.chain.oldName, target: scope.chain.oldName }
 			});
 		this.pcGate(scope, action);
@@ -3212,7 +3344,7 @@ export class ScrubService implements ScrubVerbs {
 	 * proven, and not halted. The reserve's clash refusals, the consume's identity check
 	 * and pcGate all read this; nothing else treats an unproven create as recoverable. */
 	private createUnprovenWindow(chain: ChainRecord): boolean {
-		return chain.phase === "deleted" && chain.create.attempted !== null && chain.create.confirmed === null && !chain.halt;
+		return chain.phase === "deleted" && chain.create.attempted !== null && chain.create.confirmed === null && !this.isHalted(chain);
 	}
 
 	/** PC (design §4c, the continuation exception): while the chain is in `deleted` with
@@ -3236,6 +3368,35 @@ export class ScrubService implements ScrubVerbs {
 		return chains.find((c) => this.isLiveChain(c) && match(c));
 	}
 
+	/** M3: the §5 check 5, live: re-read npm provenance at the name; a provenance-attested
+	 * repo deletes only with a recorded ack whose packages cover every live one. Returns
+	 * the refusal reason, or null to allow. */
+	private async provenanceRefusal(github: ScrubGithub, fullName: string, chain: ChainRecord): Promise<string | null> {
+		const live = await github.npmProvenance(fullName);
+		if (!live.provenance) return null;
+		if (chain.npmAck === null) return `${fullName} has npm provenance and no recorded npm_ack — ack it before the delete`;
+		const missing = live.packages.filter((pkg) => !chain.npmAck!.packages.includes(pkg));
+		if (missing.length > 0)
+			return `${fullName}'s npm ack does not cover ${missing.join(", ")} — packages attested after the ack need a new one`;
+		return null;
+	}
+
+	/** M1: the ONE halt gate — the primary halt or any accumulated one halts the chain.
+	 * Every gate reads this, never `chain.halt` alone. */
+	private isHalted(chain: ChainRecord): boolean {
+		return chain.halt !== null || (chain.haltMore?.length ?? 0) > 0;
+	}
+
+	/** The reason the chain is halted: the primary halt, else the first accumulated one. */
+	private haltReason(chain: ChainRecord): string {
+		return chain.halt?.reason ?? chain.haltMore![0]!.reason;
+	}
+
+	/** M1: a halt lands on the primary slot first; later ones accumulate in haltMore. */
+	private applyHalt(c: ChainRecord, halt: HaltRecord): ChainRecord {
+		return c.halt === null ? { ...c, halt } : { ...c, haltMore: [...(c.haltMore ?? []), halt] };
+	}
+
 	/** Whether `chain` is still live (round-5 H1): a retired or finished chain is history —
 	 * its record is the only memory of its issues, and a second cycle's chain can share its
 	 * old id, so every lookup and write that means "this chain" must never touch it. */
@@ -3255,7 +3416,7 @@ export class ScrubService implements ScrubVerbs {
 		state: ScrubState,
 		step: "open" | "delete" | "npm_ack",
 		repoId: number,
-		tokenHash: string,
+		scrubId: string,
 		context: ScrubAudit
 	): void {
 		const now = this.effectiveNow(state);
@@ -3263,12 +3424,12 @@ export class ScrubService implements ScrubVerbs {
 			if (!grantLive(grant, now)) continue;
 			const hit = grant.items.find((i) => i.status === "ready" && i.id === repoId);
 			if (!hit) continue;
-			if (grant.step === step && grant.tokenHash === tokenHash)
+			if (grant.step === step && grant.scrubId === scrubId)
 				throw new ScrubRefusal(
 					`${hit.name} (id ${repoId}) is a ready item in grant ${grant.grantId} (step ${step}) — drop it from the grant first (batch_cancel), or draw it from the grant`,
 					{ scrub: { ...context, scrubId: grant.scrubId } }
 				);
-			if (step === "open" && grant.tokenHash !== tokenHash)
+			if (step === "open" && grant.scrubId !== scrubId)
 				throw new ScrubRefusal(
 					`${hit.name} (id ${repoId}) is a ready item in a live grant of scrub ${grant.scrubId} — a first open for another scrub is refused while that grant holds it`,
 					{ scrub: { ...context, scrubId: grant.scrubId } }
@@ -4516,7 +4677,9 @@ export class ScrubService implements ScrubVerbs {
 			this.writeChain(state, scope2.scrub.scrubId, {
 				...scope2.chain,
 				sessions,
-				delete: clearAttempted ? { attempted: null, confirmed: null } : scope2.chain.delete
+				// Should-fix 7: the reset keeps the retry counter — the one-retry allowance is
+				// not re-armed by an abort.
+				delete: clearAttempted ? { attempted: null, confirmed: null, retries: scope2.chain.delete.retries } : scope2.chain.delete
 			});
 		});
 		if (!transfer) {
@@ -4731,9 +4894,12 @@ export class ScrubService implements ScrubVerbs {
 		);
 		if (destructionGrown(r.destructionSet, destruction))
 			return refuse("the destruction set grew since the reserve — reserve again so the user sees the new set");
-		// (5) npm: a provenance repo needs its ack recorded first.
-		if (chain.npmProvenance && chain.npmAck === null)
-			return refuse("the repo has npm provenance and no recorded npm_ack — ack it before the delete");
+		// Should-fix 2: a capped read cannot prove "not grown" either.
+		const unknownKey = unknownDestructionKey(destruction);
+		if (unknownKey) return refuse(`the destruction read hit the walk cap — ${unknownKey} is unknown, so the set cannot be compared`);
+		// (5) npm: a provenance repo needs its ack recorded first — re-read live (M3).
+		const provWhy = await this.provenanceRefusal(github, fullName, chain);
+		if (provWhy) return refuse(provWhy);
 		// The crash path: a delete recorded as attempted whose GET now 404s was confirmed by
 		// the crash; a 200 allows this retry (the checks above ran on the fresh reservation).
 		if (chain.delete.attempted !== null) {
@@ -4796,7 +4962,7 @@ export class ScrubService implements ScrubVerbs {
 		// DELETE, then `confirmed` (the consume rides on it).
 		// PC (design #291 §4c): the halt check runs before the code (a halt recorded since
 		// the reserve blocks the consume and voids it).
-		if (chain.halt) await this.voidAndRefuse(r.id, `the chain is halted: ${chain.halt.reason} — nothing was spent`, context);
+		if (this.isHalted(chain)) await this.voidAndRefuse(r.id, `the chain is halted: ${this.haltReason(chain)} — nothing was spent`, context);
 		const otpAudit = await this.authorizeConsuming(r.id, context, "repo_delete", otp, caller.user, Date.parse(r.createdAt));
 		await this.store.run(() => {
 			const state = this.mustRead();
@@ -5038,7 +5204,7 @@ export class ScrubService implements ScrubVerbs {
 			return refuse("the destruction set grew since the reserve — reserve again so the user sees the new set");
 		// PC (design #291 §4c): the halt check runs before the code (a halt recorded since
 		// the reserve blocks the consume and voids it).
-		if (chain.halt) await this.voidAndRefuse(r.id, `the chain is halted: ${chain.halt.reason} — nothing was spent`, context);
+		if (this.isHalted(chain)) await this.voidAndRefuse(r.id, `the chain is halted: ${this.haltReason(chain)} — nothing was spent`, context);
 		const otpAudit = await this.authorizeConsuming(r.id, context, "npm_ack", otp, caller.user, Date.parse(r.createdAt));
 		await this.store.run(() => {
 			const state = this.mustRead();
