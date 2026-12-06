@@ -30,6 +30,7 @@ import { ScrubStore, readScrubFile } from "../src/scrub/store.ts";
 import { hashToken } from "../src/scrub/reservations.ts";
 import { type ScrubState } from "../src/scrub/types.ts";
 import { writeScrubFile } from "../src/cli/scrub.ts";
+import { collectList } from "../src/core/verbs/scrub/rest.ts";
 import type { ScrubGithub } from "../src/scrub/github.ts";
 
 const ROOT = join(process.cwd(), "tmp", "scrub-delete-tests");
@@ -341,6 +342,74 @@ describe("the consuming reserves", () => {
 						{ id: 43, fullName: "example-org/newer" }
 					];
 		});
+		await expect(
+			h.call({ action: "reserve", kind: "delete", owner: "example-org", repo: "repo", session: "sess-1", scrubToken: "tok-1" })
+		).rejects.toThrow(/could not be shown complete.*check the original wasn't transferred/);
+		const chain = h.readState().scrubs!["scrub-1"]!.chains[0]!;
+		expect(chain.delete.confirmed).toBeNull(); // the record stays attempted
+	});
+
+	it("same-length walks with different ids stay unconfirmed (round-13 item 7)", async () => {
+		const h = harness(chainFixture({ delete: { attempted: iso(T0), confirmed: null } }));
+		// A repo slid out of the list between the pages of the FIRST walk: the two walks
+		// have the same length but different id sets — the old id can slide across a page
+		// boundary, so equal lengths are not proof. A length-only compare (m07) would
+		// confirm here.
+		(h.github.identity as ReturnType<typeof vi.fn>).mockResolvedValue(undefined); // the name is gone
+		let walk = 0;
+		(h.github.ownerRepoList as ReturnType<typeof vi.fn>).mockImplementation(async () => {
+			walk++;
+			return walk === 1
+				? [
+						{ id: 42, fullName: "example-org/one" },
+						{ id: 43, fullName: "example-org/two" }
+					]
+				: [
+						{ id: 42, fullName: "example-org/one" },
+						{ id: 44, fullName: "example-org/replacement" }
+					];
+		});
+		await expect(
+			h.call({ action: "reserve", kind: "delete", owner: "example-org", repo: "repo", session: "sess-1", scrubToken: "tok-1" })
+		).rejects.toThrow(/could not be shown complete.*check the original wasn't transferred/);
+		const chain = h.readState().scrubs!["scrub-1"]!.chains[0]!;
+		expect(chain.delete.confirmed).toBeNull(); // the record stays attempted
+	});
+
+	it("the crash read uses the recorded owner type, not the login comparison (round-13 item 6)", async () => {
+		const h = harness(chainFixture({ delete: { attempted: iso(T0), confirmed: null }, oldName: "other-user/repo", ownerType: "User" }));
+		// The repo is user-owned but its login differs from the token's user: the login
+		// comparison would send the list read to the org route. The recorded type says
+		// User, so the user route runs — m11 (ignoring the recorded type) and m12 (the
+		// crash sites passing undefined) both break this.
+		(h.github.identity as ReturnType<typeof vi.fn>).mockResolvedValue(undefined); // the name is gone
+		(h.github.ownerRepoList as ReturnType<typeof vi.fn>).mockResolvedValue([{ id: 11, fullName: "other-user/renamed-repo" }]);
+		await expect(
+			h.call({ action: "reserve", kind: "delete", owner: "other-user", repo: "repo", session: "sess-1", scrubToken: "tok-1" })
+		).rejects.toThrow(/the owner's repo list still shows the old id.*reserve again under `other-user\/renamed-repo`/);
+		expect(h.github.ownerRepoList).toHaveBeenCalledWith("other-user", false); // the user route
+		const chain = h.readState().scrubs!["scrub-1"]!.chains[0]!;
+		expect(chain.delete.confirmed).toBeNull(); // the record stays attempted
+	});
+
+	it("a later page failing reads as unconfirmed through the real walk (round-13 item 5a)", async () => {
+		const h = harness(chainFixture({ delete: { attempted: iso(T0), confirmed: null } }));
+		// The walk goes through the REAL collectList (not a mocked ownerRepoList): the
+		// first page carries 100 repos without the old id, the second page fails. The list
+		// cannot be shown complete — the crash read refuses unconfirmed. A collectList
+		// that swallowed the error would hand both walks the same partial rows, read
+		// "absent", and confirm a repo that still exists.
+		(h.github.identity as ReturnType<typeof vi.fn>).mockResolvedValue(undefined); // the name is gone
+		const page = Array.from({ length: 100 }, (_, i) => ({ id: 1000 + i, full_name: `example-org/repo-${i}` }));
+		const stub = {
+			request: async (_route: string, params: Record<string, unknown>) => {
+				if (Number(params.page) === 1) return { data: page };
+				throw Object.assign(new Error("rate limited"), { status: 429 });
+			}
+		};
+		(h.github.ownerRepoList as unknown as ReturnType<typeof vi.fn>).mockImplementation(async (owner: string) =>
+			collectList(stub as never, "GET /orgs/{org}/repos", { org: owner, type: "all" } as never, undefined)
+		);
 		await expect(
 			h.call({ action: "reserve", kind: "delete", owner: "example-org", repo: "repo", session: "sess-1", scrubToken: "tok-1" })
 		).rejects.toThrow(/could not be shown complete.*check the original wasn't transferred/);
