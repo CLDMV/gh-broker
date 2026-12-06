@@ -990,6 +990,36 @@ describe("reserve", () => {
 		expect((refused as ScrubRefusal).message).toMatch(/not visible in a complete owner list/);
 	});
 
+	it("the coverage proof runs on the chain the reservation lands on (round-13 item 2)", async () => {
+		const h = harness();
+		// X was example-org/repo (id 11) and was renamed away; Y was example-org/b (id 22)
+		// and was renamed to example-org/repo. Y comes first, so the id-or-name claim takes
+		// Y — the proof must run for Y's id, not for the name match X, or the reservation
+		// lands on a chain the owner list never covered.
+		h.seed({
+			...emptyScrubState(T0),
+			scrubs: {
+				"scrub-1": {
+					scrubId: "scrub-1",
+					tokenHash: hashToken("tok-1"),
+					holdingLock: { scrubId: "scrub-1", acquiredAt: iso(T0) },
+					chains: [
+						chainFixture({ oldId: 22, oldName: "example-org/b", phase: "moved-out" }),
+						chainFixture({ oldName: "example-org/repo", phase: "moved-out" })
+					]
+				}
+			}
+		});
+		(h.github.identity as ReturnType<typeof vi.fn>).mockResolvedValue({ id: 22, fullName: "example-org/repo" });
+		(h.github.ownerRepoList as ReturnType<typeof vi.fn>).mockResolvedValue([{ id: 11, fullName: "example-org/renamed-x" }]);
+		const refused = await h
+			.call(h.reserveArgs({ kind: "delete", scrubToken: "tok-1", session: "sess-1" }), h.caller)
+			.catch((err: unknown) => err);
+		expect(refused).toBeInstanceOf(ScrubRefusal);
+		expect((refused as ScrubRefusal).message).toMatch(/not visible in a complete owner list/);
+		expect(h.readState().reservation).toBeNull();
+	});
+
 	it("the coverage proof uses the org route from the recorded owner type (round-12 item 7)", async () => {
 		const h = harness();
 		// The owner is an organization whose login differs from the token's user: the list

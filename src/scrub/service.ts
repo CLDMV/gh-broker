@@ -902,15 +902,29 @@ export class ScrubService implements ScrubVerbs {
 			throw new ScrubRefusal(`no scrub with this scrub token — a ${kind} reserve names an existing scrub's chain. Nothing was reserved.`, {
 				scrub: { action: "reserve", target: fullName }
 			});
+		// PC (design #291 §4c): a halted chain reserves nothing — any kind. The check runs
+		// BEFORE the identity read (round-13 item 8): a 5xx on a halted chain must give the
+		// halt refusal, not a raw error.
+		const byName = this.findUnfinishedChain(scrub.chains, (c) => c.oldName.toLowerCase() === fullName.toLowerCase());
+		if (byName?.halt)
+			throw new ScrubRefusal(`the chain is halted: ${byName.halt.reason} — nothing was reserved.`, {
+				scrub: { action: "reserve", scrubId: scrub.scrubId, chain: byName.oldName, target: fullName }
+			});
 		// The one identity read the reserve needs: the chain resolution (a renamed repo
 		// keeps its id, so a reserve under the new name still finds the chain — round-12
 		// item 1), the crash path's still-there check, and the coverage proof's owner type
 		// (item 7) all read the same repo at the same name.
 		const identity = await github.identity(fullName);
-		let chainByName = this.findUnfinishedChain(scrub.chains, (c) => c.oldName.toLowerCase() === fullName.toLowerCase());
-		if (!chainByName) chainByName = identity ? this.findUnfinishedChain(scrub.chains, (c) => c.oldId === identity.id) : undefined;
-		// PC (design #291 §4c): a halted chain reserves nothing — any kind.
-		if (chainByName?.halt)
+		// ONE predicate resolves the chain everywhere (round-13 item 2): the coverage proof
+		// and the reservation must land on the SAME chain — preferring the name here while
+		// the claim below takes the first id-or-name match let a reserve land on a chain
+		// whose coverage proof never ran.
+		const chainByName = this.findUnfinishedChain(
+			scrub.chains,
+			(c) => c.oldId === identity?.id || c.oldName.toLowerCase() === fullName.toLowerCase()
+		);
+		// A chain found only by id can also be halted (round-13 item 8).
+		if (chainByName?.halt && chainByName !== byName)
 			throw new ScrubRefusal(`the chain is halted: ${chainByName.halt.reason} — nothing was reserved.`, {
 				scrub: { action: "reserve", scrubId: scrub.scrubId, chain: chainByName.oldName, target: fullName }
 			});
