@@ -389,7 +389,7 @@ export class FakeGitHub {
 		const notFound = { status: 404, body: { message: "Not Found" } };
 
 		// ---- The credential's own identity ------------------------------------------------
-		if (p[0] === "user" && method === "GET") return { body: { login: "scrub-bot" } };
+		if (p[0] === "user" && p.length === 1 && method === "GET") return { body: { login: "scrub-bot" } };
 
 		// ---- The owner repo lists (round-DC): the delete confirmation's coverage proof ----
 		// The org owner's list: GET /orgs/{org}/repos?type=all, paginated. The repos whose
