@@ -976,6 +976,13 @@ export class ScrubService implements ScrubVerbs {
 			// Item 7: the owner's type comes from the identity read (reusing the rename
 			// case's read when it happened) and is recorded on the chain for every later
 			// list read — including the crash reads after the repo is gone.
+			// Round-16 item 2: the recorded name must be well-formed owner/repo — a malformed
+			// name would walk the wrong owner, read absent, and confirm the delete.
+			if (!/^[^/]+\/[^/]+$/.test(chainByName.oldName))
+				throw new ScrubRefusal(
+					`the chain's recorded name is not owner/repo (${chainByName.oldName}) — the coverage proof refuses. Nothing was reserved.`,
+					{ scrub: { action: "reserve", scrubId: scrub.scrubId, chain: chainByName.oldName, target: fullName } }
+				);
 			const oldOwner = chainByName.oldName.split("/")[0];
 			if (!oldOwner)
 				throw new ScrubRefusal(`the chain's recorded name is not owner/repo (${chainByName.oldName}). Nothing was reserved.`, {
@@ -1022,7 +1029,15 @@ export class ScrubService implements ScrubVerbs {
 				const retrySpent = (chainByName.delete.retries ?? 0) >= 1;
 				if (!(listed.complete && !listed.present))
 					throw new ScrubRefusal(
-						`${this.unconfirmedDeleteWhy(listed.present, listed.complete, listed.capHit, retrySpent ? undefined : listed.currentFullName, retrySpent, chainByName.oldName)} — before treating a delete confirmed after a crash as final, check the original wasn't transferred. Nothing was reserved.`,
+						`${this.unconfirmedDeleteWhy(
+							listed.present,
+							listed.complete,
+							listed.capHit,
+							listed.currentFullName,
+							retrySpent,
+							chainByName.oldName,
+							`the repo with id ${chainByName.oldId} under ${owner}`
+						)} — before treating a delete confirmed after a crash as final, check the original wasn't transferred. Nothing was reserved.`,
 						{ scrub: { action: "reserve", scrubId: scrub.scrubId, chain: chainByName.oldName, target: fullName } }
 					);
 				await this.store.run(() => {
@@ -1759,15 +1774,18 @@ export class ScrubService implements ScrubVerbs {
 	 * on any chain of the scrub revokes them at the moment it's recorded. Returns the
 	 * grants it revoked (the caller audits).
 	 */
-	private revokeScrubGrants(state: ScrubState, scrubId: string, reason: BatchRevocation): BatchGrantRecord[] {
-		const now = this.effectiveNow(state);
+	private revokeScrubGrants(_state: ScrubState, scrubId: string, reason: BatchRevocation): BatchGrantRecord[] {
+		// The caller's state is stale after its own writeChain (the halt): read fresh, so
+		// the revocation's write cannot overwrite the halt with the pre-halt chains.
+		const fresh = this.mustRead();
+		const now = this.effectiveNow(fresh);
 		const revoked: BatchGrantRecord[] = [];
-		const grants = state.grants.map((g) => {
+		const grants = fresh.grants.map((g) => {
 			if (g.scrubId !== scrubId || !grantLive(g, now)) return g;
 			revoked.push(g);
 			return { ...g, revoked: reason };
 		});
-		if (revoked.length > 0) this.store.write({ ...state, grants });
+		if (revoked.length > 0) this.store.write({ ...fresh, grants });
 		return revoked;
 	}
 
@@ -3238,7 +3256,8 @@ export class ScrubService implements ScrubVerbs {
 		capHit = false,
 		currentFullName?: string,
 		retrySpent = false,
-		chainName?: string
+		chainName?: string,
+		repoRef?: string
 	): string {
 		const list = capHit
 			? "has more than 1000 repos — too many to prove coverage"
@@ -3247,14 +3266,18 @@ export class ScrubService implements ScrubVerbs {
 					? "still shows the old id"
 					: "does not show the old id"
 				: "could not be shown complete";
-		// Round-15 item 2: the spent-retry wording fires only when the list is complete AND
-		// still shows the old id — there, a fresh reserve under the current name hits the
-		// spent-retry refusal (service.ts:1043), so root is the recovery. When the list was
-		// incomplete, capped or lagging, a fresh reserve under the OLD name still works
-		// (the name 404s, so it goes back to the crash read's list check first).
+		// Round-16 item 1: the spent-retry wording fires only when the list is complete AND
+		// still shows the old id — there, a fresh reserve under the current name hits
+		// reserveConsuming's spent-retry refusal, so root is the recovery. The repo the
+		// user must remove is the one the LIST shows — under its CURRENT name (the old name
+		// already 404s; that is why the read is present) — so the advice renders the
+		// matching row's full name, falling back to the repo id plus the owner when no row
+		// is at hand. When the list was incomplete, capped or lagging, a fresh reserve
+		// under the OLD name still works (the name 404s, so it goes back to the crash
+		// read's list check first).
 		const how =
 			retrySpent && complete && present
-				? `the retry is already spent — the delete was already retried once with the repo still there, and a fresh per-step reserve refuses a second retry; the recovery is root's: remove the repo at the name by hand (the crash read then confirms), or \`sudo gh-broker scrub retire ${chainName ?? "<chain>"}\``
+				? `the retry is already spent — the delete was already retried once with the repo still there, and a fresh per-step reserve refuses a second retry; the recovery is root's: remove ${currentFullName ? `the repo at \`${currentFullName}\`` : `the repo (${repoRef ?? "by id"})`} by hand (the crash read then confirms), or \`sudo gh-broker scrub retire ${chainName ?? "<chain>"}\``
 				: complete && present && currentFullName
 					? `the recovery is to reserve again under \`${currentFullName}\` — the design's one retry`
 					: "the recovery is a fresh delete reserve, whose crash read re-checks";
@@ -4286,6 +4309,13 @@ export class ScrubService implements ScrubVerbs {
 			if (!stillThere) {
 				// Round-DC: the name 404s, but the NAME is not proof — the confirm needs the
 				// old id absent from the owner's complete repo list.
+				// Round-16 item 2: the recorded name must be well-formed owner/repo (fail
+				// closed — a malformed name would walk the wrong owner and confirm).
+				if (!/^[^/]+\/[^/]+$/.test(scope.chain.oldName))
+					throw new ScrubRefusal(
+						`the chain's recorded name is not owner/repo (${scope.chain.oldName}) — the record stays attempted. Remove the repo at the name, or retire the chain.`,
+						{ scrub: context }
+					);
 				const oldOwner = scope.chain.oldName.split("/")[0];
 				if (!oldOwner)
 					throw new ScrubRefusal(
@@ -4296,7 +4326,15 @@ export class ScrubService implements ScrubVerbs {
 				const retrySpent = (scope.chain.delete.retries ?? 0) >= 1;
 				if (!(listed.complete && !listed.present))
 					throw new ScrubRefusal(
-						`${this.unconfirmedDeleteWhy(listed.present, listed.complete, listed.capHit, retrySpent ? undefined : listed.currentFullName, retrySpent, scope.chain.oldName)} — before treating a delete confirmed after a crash as final, check the original wasn't transferred`,
+						`${this.unconfirmedDeleteWhy(
+							listed.present,
+							listed.complete,
+							listed.capHit,
+							listed.currentFullName,
+							retrySpent,
+							scope.chain.oldName,
+							`the repo with id ${scope.chain.oldId} under ${oldOwner}`
+						)} — before treating a delete confirmed after a crash as final, check the original wasn't transferred`,
 						{ scrub: context }
 					);
 				await this.store.run(() => {
@@ -4371,7 +4409,9 @@ export class ScrubService implements ScrubVerbs {
 				});
 				// Abort ends coverage (§3c): the chain's ready items drop from every grant
 				// (dropped: aborted), so a later chain on the same repo needs fresh approval.
-				const grants = state.grants.map((g) => ({
+				// The write reads FRESH: the section's own state is stale after writeChain.
+				const fresh = this.mustRead();
+				const grants = fresh.grants.map((g) => ({
 					...g,
 					items: g.items.map((i) =>
 						i.status === "ready" && (i.id === scope2.chain.oldId || i.name.toLowerCase() === scope2.chain.oldName.toLowerCase())
@@ -4379,7 +4419,7 @@ export class ScrubService implements ScrubVerbs {
 							: i
 					)
 				}));
-				this.store.write({ ...state, grants });
+				this.store.write({ ...fresh, grants });
 				return;
 			}
 			// The lowest original number first (the walk's order).
@@ -4634,7 +4674,15 @@ export class ScrubService implements ScrubVerbs {
 				if (!(listed.complete && !listed.present))
 					await this.voidAndRefuse(
 						r.id,
-						`${this.unconfirmedDeleteWhy(listed.present, listed.complete, listed.capHit, retrySpent ? undefined : listed.currentFullName, retrySpent, chainForType?.oldName)} — before treating a delete confirmed after a crash as final, check the original wasn't transferred`,
+						`${this.unconfirmedDeleteWhy(
+							listed.present,
+							listed.complete,
+							listed.capHit,
+							listed.currentFullName,
+							retrySpent,
+							chainForType?.oldName,
+							`the repo with id ${r.repoId} under ${r.owner}`
+						)} — before treating a delete confirmed after a crash as final, check the original wasn't transferred`,
 						context
 					);
 				// 404 and absent: the delete landed — record confirmed (and the phase) without deleting again.
