@@ -1466,14 +1466,9 @@ export class ScrubService implements ScrubVerbs {
 								`item ${i + 1}: the chain's recorded name is not owner/repo (${chain.oldName}) — the coverage proof refuses. Nothing was reserved.`,
 								{ scrub: { action: "reserve", scrubId, chain: chain.oldName } }
 							);
-						const chainOwner = chain.oldName.split("/")[0];
-						if (!chainOwner)
-							throw new ScrubRefusal(
-								`item ${i + 1}: the chain's recorded name is not owner/repo (${chain.oldName}). Nothing was reserved.`,
-								{
-									scrub: { action: "reserve", scrubId, chain: chain.oldName }
-								}
-							);
+						// The shape test above proves a "/" separator exists, so the slice before
+						// it is the non-empty owner — no narrowing needed.
+						const chainOwner = chain.oldName.slice(0, chain.oldName.indexOf("/"));
 						const coverage = await this.ownerListHas(chainOwner, chain.oldId, chain.ownerType ?? identity?.ownerType);
 						if (!(coverage.complete && coverage.present))
 							throw new ScrubRefusal(
