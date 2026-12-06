@@ -316,6 +316,22 @@ export interface BatchGrantItem {
 /** Why a grant is no longer live (§3c). */
 export type BatchRevocation = "connection" | "restart" | "reset" | "import" | "revoke" | "cancel" | "halt" | "expiry";
 
+/** The revocation values, for the parse (checked membership, no cast). */
+export const BATCH_REVOCATIONS: readonly BatchRevocation[] = [
+	"connection",
+	"restart",
+	"reset",
+	"import",
+	"revoke",
+	"cancel",
+	"halt",
+	"expiry"
+];
+
+/** Whether `v` names one of the revocation reasons (the parse's narrowing). */
+const revocationNames: ReadonlySet<string> = new Set(BATCH_REVOCATIONS);
+export const isBatchRevocation = (v: unknown): v is BatchRevocation => typeof v === "string" && revocationNames.has(v);
+
 /** One batch grant (§3c): one code approved one step type for a named repo list. */
 export interface BatchGrantRecord {
 	grantId: string;
@@ -1004,7 +1020,7 @@ function parseBatchGrant(v: unknown): BatchGrantRecord | undefined {
 	if (v.step !== "open" && v.step !== "delete" && v.step !== "npm_ack") return undefined;
 	if (!isNonEmptyString(v.session) || !isNonEmptyString(v.connectionId) || !isNonEmptyString(v.tokenHash)) return undefined;
 	if (!isIso(v.createdAt) || !isIso(v.expiresAt)) return undefined;
-	if (v.revoked !== undefined && !isNonEmptyString(v.revoked)) return undefined;
+	if (v.revoked !== undefined && !isBatchRevocation(v.revoked)) return undefined;
 	if (!Array.isArray(v.items) || !v.items.every((i) => parseBatchItem(i) !== undefined)) return undefined;
 	return {
 		grantId: v.grantId,
@@ -1015,7 +1031,7 @@ function parseBatchGrant(v: unknown): BatchGrantRecord | undefined {
 		tokenHash: v.tokenHash,
 		createdAt: v.createdAt,
 		expiresAt: v.expiresAt,
-		...(v.revoked !== undefined ? { revoked: v.revoked as BatchRevocation } : {}),
+		...(v.revoked !== undefined && BATCH_REVOCATIONS.includes(v.revoked) ? { revoked: v.revoked } : {}),
 		items: v.items.flatMap((i) => {
 			const parsed = parseBatchItem(i);
 			return parsed ? [parsed] : [];

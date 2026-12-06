@@ -417,7 +417,8 @@ export function reserveResult(input: {
 		// then every repo line (the broker-read canonical name and id), then the end marker.
 		const items = reservation.items;
 		const perItem = (i: number): string => {
-			const item = items[i]!;
+			const item = items[i];
+			if (!item) return " — (item missing)"; // unreachable: batchResultLines numbers 1..items.length
 			if (reservation.step === "open")
 				return ` — ${item.budgets ? `${Object.values(item.budgets).reduce((a, b) => a + b, 0)} ops, ~${item.sessionLengthSeconds ?? 0}s` : ""}`;
 			const counts = destructionSummary(item.destructionSet);
