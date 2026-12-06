@@ -223,13 +223,28 @@ describe("the crash test (design #291 §9)", () => {
 			c.fake.shiftOnFirstWalk = true;
 			const opened = await openChain({ fake: c.fake, daemon: c.daemon!, client: c.client!, scrubSeed: SCRUB_SEED });
 			expect(opened.opened.ok).toBe(true);
-			const step = await call(c.client!, "reserve", {
-				kind: "delete",
-				owner: "example-org",
-				repo: "example-repo",
-				session: SESSION,
-				scrubToken: SCRUB_TOKEN
-			});
+			// A delete reserve needs the chain in moved-out.
+			const out = await call(c.client!, "issue_transfer_out", { scrubToken: SCRUB_TOKEN });
+			if (!out.ok) throw new Error(`issue_transfer_out refused: ${out.error}`);
+			// The old repo is gone from the list (the original was renamed away), and the
+			// shift puts a different id in the FIRST walk: both walks read absent, both have
+			// the same length, and only the id sets differ — equal lengths are not proof.
+			c.fake.removeRepo("example-org/example-repo");
+			// The open chain's spent reservation holds the slot until its expiry, then the
+			// cooldown runs — the reserve retries until the slot frees (1 s in the harness).
+			let step;
+			const deadline = Date.now() + 60_000;
+			while (true) {
+				step = await call(c.client!, "reserve", {
+					kind: "delete",
+					owner: "example-org",
+					repo: "example-repo",
+					session: SESSION,
+					scrubToken: SCRUB_TOKEN
+				});
+				if (step.ok || !/cooling down/i.test(String(step.error)) || Date.now() > deadline) break;
+				await new Promise((r) => setTimeout(r, 1_000));
+			}
 			expect(step.ok).toBe(false);
 			expect(step.error).toMatch(/could not be shown complete|not visible in a complete owner list/);
 		} finally {
@@ -265,13 +280,24 @@ describe("the crash test (design #291 §9)", () => {
 				otp: scrubCode(SCRUB_SEED)
 			});
 			expect(sessionStep.ok, `session: ${sessionStep.error ?? ""}`).toBe(true);
-			const deleteStep = await call(c.client!, "reserve", {
-				kind: "delete",
-				owner: "scrub-bot",
-				repo: "own-repo",
-				session: SESSION,
-				scrubToken: SCRUB_TOKEN
-			});
+			// A delete reserve needs the chain in moved-out.
+			const out = await call(c.client!, "issue_transfer_out", { scrubToken: SCRUB_TOKEN });
+			if (!out.ok) throw new Error(`issue_transfer_out refused: ${out.error}`);
+			// The open chain's spent reservation holds the slot until its expiry, then the
+			// cooldown runs — the reserve retries until the slot frees (1 s in the harness).
+			let deleteStep;
+			const deadline = Date.now() + 60_000;
+			while (true) {
+				deleteStep = await call(c.client!, "reserve", {
+					kind: "delete",
+					owner: "scrub-bot",
+					repo: "own-repo",
+					session: SESSION,
+					scrubToken: SCRUB_TOKEN
+				});
+				if (deleteStep.ok || !/cooling down/i.test(String(deleteStep.error)) || Date.now() > deadline) break;
+				await new Promise((r) => setTimeout(r, 1_000));
+			}
 			expect(deleteStep.ok, `delete: ${deleteStep.error ?? ""}`).toBe(true);
 			expect(c.fake.requests.some((r) => r.startsWith("GET /user/repos"))).toBe(true); // the user route ran
 		} finally {

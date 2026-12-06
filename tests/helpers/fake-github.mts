@@ -204,6 +204,12 @@ export class FakeGitHub {
 
 	// ---- The model builders ---------------------------------------------------------------
 
+	/** Round-13 item 7: remove a repo from the fake so an owner list can be walked with
+	 * it missing while another repo still shifts in. */
+	removeRepo(fullName: string): void {
+		this.repos.delete(fullName.toLowerCase());
+	}
+
 	repo(fullName: string, over: Partial<FakeRepo> = {}): FakeRepo {
 		const [owner, name] = fullName.split("/");
 		const repo: FakeRepo = {
@@ -438,7 +444,7 @@ export class FakeGitHub {
 			const perPage = Math.max(1, Number(query.get("per_page") ?? "30") || 30);
 			if (page === 1) this.orgListWalk++;
 			let rows = [...this.repos.values()].filter((r) => r.owner.toLowerCase() === org);
-			if (this.shiftOnFirstWalk && this.orgListWalk === 1 && rows.length > 0) {
+			if (this.shiftOnFirstWalk && this.orgListWalk % 2 === 1 && rows.length > 0) {
 				const shifted = [...rows];
 				shifted[0] = { ...shifted[0]!, id: 99999, name: "shifted-in" };
 				rows = shifted;
