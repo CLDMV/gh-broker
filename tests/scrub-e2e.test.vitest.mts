@@ -83,10 +83,6 @@ describe("the owner repo list routes (round-DC)", () => {
 				// Every required key of the org route's minimal-repository schema is present
 				// (round-13 item 5c)...
 				for (const key of repoSchema.required ?? []) expect(Object.keys(page1[0]!)).toContain(key);
-				// ...and every required key of the user route's repository schema too.
-				const repoFullRef = spec.paths["/user/repos"].get.responses["200"].content["application/json"].schema.items.$ref;
-				const repoFull = spec.components.schemas[repoFullRef.split("/").pop()!];
-				for (const key of repoFull.required ?? []) expect(Object.keys(userRows[0]!)).toContain(key);
 				// Both routes and their parameters exist in the openapi description (round-12
 				// item 3): the org route takes `type`, the user route takes `affiliation`.
 				const orgParams = spec.paths["/orgs/{org}/repos"].get;
@@ -107,6 +103,10 @@ describe("the owner repo list routes (round-DC)", () => {
 				const user = await fetch(`${fake.url.api}/user/repos?affiliation=owner`);
 				const userRows = (await user.json()) as Array<{ id: number; full_name: string }>;
 				expect(userRows.map((r) => r.full_name)).toEqual(["scrub-bot/own-repo"]);
+				// ...and every required key of the user route's repository schema too.
+				const repoFullRef = spec.paths["/user/repos"].get.responses["200"].content["application/json"].schema.items.$ref;
+				const repoFull = spec.components.schemas[repoFullRef.split("/").pop()!];
+				for (const key of repoFull.required ?? []) expect(Object.keys(userRows[0]!)).toContain(key);
 				// The fake enforces the parameters the broker must send (round-12 item 3): a
 				// list read without them is refused, so a broker that drops them can never
 				// pass a test as a green list.
