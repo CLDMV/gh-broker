@@ -376,6 +376,27 @@ describe("the consuming reserves", () => {
 		expect(chain.delete.confirmed).toBeNull(); // the record stays attempted
 	});
 
+	it("the consume's crash read uses the recorded owner type, not the login comparison (round-14 item 3)", async () => {
+		const h = harness(chainFixture({ delete: { attempted: iso(T0), confirmed: null }, oldName: "other-user/repo", ownerType: "User" }));
+		// Same as the reserve-site variant, but at the consume's crash read: a mutant
+		// dropping the recorded type here (or at the consume alone) breaks this. The mock
+		// is installed before the reserve: the reserve's one identity read sees the repo
+		// (the design's one retry), the consume's §5 read does too, the crash read doesn't.
+		let seq = 0;
+		(h.github.identity as ReturnType<typeof vi.fn>).mockImplementation(async () => {
+			seq++;
+			return seq <= 2 ? { id: 11, fullName: "other-user/repo" } : undefined;
+		});
+		const args = await h.reserveConsuming("delete", { owner: "other-user", repo: "repo" });
+		(h.github.ownerRepoList as ReturnType<typeof vi.fn>).mockResolvedValue([{ id: 11, fullName: "other-user/renamed-repo" }]);
+		await expect(h.call(args)).rejects.toThrow(
+			/the owner's repo list still shows the old id.*reserve again under `other-user\/renamed-repo`/
+		);
+		expect(h.github.ownerRepoList).toHaveBeenCalledWith("other-user", false); // the user route
+		const chain = h.readState().scrubs!["scrub-1"]!.chains[0]!;
+		expect(chain.delete.confirmed).toBeNull(); // the record stays attempted
+	});
+
 	it("the crash read uses the recorded owner type, not the login comparison (round-13 item 6)", async () => {
 		const h = harness(chainFixture({ delete: { attempted: iso(T0), confirmed: null }, oldName: "other-user/repo", ownerType: "User" }));
 		// The repo is user-owned but its login differs from the token's user: the login
