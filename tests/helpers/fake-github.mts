@@ -454,6 +454,7 @@ export class FakeGitHub {
 				const shifted = [...rows];
 				shifted[0] = { ...shifted[0]!, id: 99999, name: "shifted-in" };
 				rows = shifted;
+				if (process.env.GH_BROKER_FAKE_TRACE === "1") console.error(`fake: orgList walk ${this.orgListWalk} shifted (page ${page})`);
 			}
 			if (this.failOrgListPage !== undefined && page === this.failOrgListPage) return { status: 500, body: { message: "boom" } };
 			return { body: rows.slice((page - 1) * perPage, page * perPage).map((r) => this.repoShape(r)) };
