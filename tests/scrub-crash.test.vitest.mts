@@ -406,11 +406,14 @@ describe("the crash test (design #291 §9)", () => {
 				// CAS writes `drawn` durably and hangs at the crash point before the step runs.
 				await driveToDeleted(c);
 				const reserveStep = await call(c.client!, "reserve", {
-					kind: "delete",
+					kind: "batch",
+					step: "delete",
+					scrubId: "scrub-e2e-1",
 					owner: "example-org",
 					repo: "example-repo",
 					session: SESSION,
-					scrubToken: SCRUB_TOKEN
+					scrubToken: SCRUB_TOKEN,
+					items: [{ owner: "example-org", repo: "example-repo" }]
 				});
 				expect(reserveStep.ok, `reserve refused: ${reserveStep.ok ? "" : reserveStep.error}`).toBe(true);
 				const reservationId = String(
@@ -425,20 +428,22 @@ describe("the crash test (design #291 §9)", () => {
 				});
 				expect(approve.ok, `approve refused: ${approve.ok ? "" : approve.error}`).toBe(true);
 				const grantId = String((approve.result as { grantId?: string }).grantId ?? "");
-				const draw = await call(c.client!, "batch_draw", {
+				// The draw hangs at the crash point (after the CAS, before the step), so it is
+				// fired and the test waits for the drawn record on disk.
+				void c.client!.call("scrub", {
+					action: "batch_draw",
 					grantId,
 					owner: "example-org",
 					repo: "example-repo",
 					session: SESSION,
 					scrubToken: SCRUB_TOKEN
 				});
-				expect(draw.ok, `draw refused: ${draw.ok ? "" : draw.error}`).toBe(true);
-				// The drawn record is on disk when the crash point hangs; the kill lands the
-				// restart, which revokes the grant (the connection is gone).
 				await waitFor(
 					(dir) => (chainOf(dir).grants ?? []).some((g) => (g.items as Array<Record<string, unknown>>)[0]?.status === "drawn"),
 					c.dir
 				);
+				// The drawn record is on disk when the crash point hangs; the kill lands the
+				// restart, which revokes the grant (the connection is gone).
 				await c.daemon!.kill();
 				await c.client!.close();
 				const daemon2 = spawnDaemon({ dir: c.dir, env: daemonEnv(c.dir), fakeApi: c.fake.url.api });
