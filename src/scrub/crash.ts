@@ -42,7 +42,17 @@ export const testHooksEnabled = (): boolean => process.env.GH_BROKER_SCRUB_TEST_
 
 /** The named crash points the tests inject (empty unless the test hooks are armed). */
 export type CrashPoint =
-	"session" | "delete-attempted" | "delete-confirmed" | "create-attempted" | "create-confirmed" | "holding-archived" | "number-consumed";
+	| "session"
+	| "delete-attempted"
+	| "delete-confirmed"
+	| "create-attempted"
+	| "create-confirmed"
+	| "holding-archived"
+	| "number-consumed"
+	/** Between a batch draw's `drawn` record and its step (design #291 §9, BR): the item
+	 * is durably drawn, the step has not run — the restart revokes the grant and the item
+	 * is never drawn twice. */
+	| "batch-drawn";
 
 /** The crash points the run was asked for (empty in production). */
 export const crashPoints = (): string[] =>
