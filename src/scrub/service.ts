@@ -975,7 +975,7 @@ export class ScrubService implements ScrubVerbs {
 				const listed = await this.ownerListHas(owner, chainByName.oldId, chainByName.ownerType);
 				if (!(listed.complete && !listed.present))
 					throw new ScrubRefusal(
-						`${this.unconfirmedDeleteWhy(listed.present, listed.complete, "retire", listed.capHit)} — before treating a delete confirmed after a crash as final, check the original wasn't transferred. Nothing was reserved.`,
+						`${this.unconfirmedDeleteWhy(listed.present, listed.complete, listed.capHit, listed.currentFullName)} — before treating a delete confirmed after a crash as final, check the original wasn't transferred. Nothing was reserved.`,
 						{ scrub: { action: "reserve", scrubId: scrub.scrubId, chain: chainByName.oldName, target: fullName } }
 					);
 				await this.store.run(() => {
@@ -1855,11 +1855,12 @@ export class ScrubService implements ScrubVerbs {
 		owner: string,
 		id: number,
 		ownerType?: ChainRecord["ownerType"]
-	): Promise<{ present: boolean; complete: boolean; capHit?: boolean }> {
+	): Promise<{ present: boolean; complete: boolean; capHit?: boolean; currentFullName?: string }> {
 		try {
 			const isOrg = ownerType ? ownerType === "Organization" : (await this.gh.authenticatedLogin()).toLowerCase() !== owner.toLowerCase();
 			const first = await this.gh.ownerRepoList(owner, isOrg);
-			if (first.some((r) => r.id === id)) return { present: true, complete: true };
+			const hit = first.find((r) => r.id === id);
+			if (hit) return { present: true, complete: true, currentFullName: hit.fullName };
 			// The absent case: a second complete walk whose id set matches the first's.
 			const second = await this.gh.ownerRepoList(owner, isOrg);
 			const same = first.length === second.length && first.every((r, i) => r.id === second[i]?.id);
@@ -1870,14 +1871,13 @@ export class ScrubService implements ScrubVerbs {
 		}
 	}
 
-	/** The unconfirmed refusals' shared text (round-DC): what happened, why the record
-	 * stays attempted, and the recovery. `recovery` picks the wording (round-12 item 9):
-	 * a list that still shows the old id after a crash has NO automated recovery — the
-	 * original still exists under a new name, so every fresh reserve re-refuses — and
-	 * names root's retire command; a list that could not be shown complete, or one that
-	 * still shows the id right after a delete (the listing can lag), is a fresh reserve
-	 * whose crash read re-checks. */
-	private unconfirmedDeleteWhy(present: boolean, complete: boolean, recovery: "retire" | "fresh" = "fresh", capHit = false): string {
+	/** The unconfirmed refusals' shared text (round-DC). The recovery (round-13 item 3):
+	 * when the list still shows the old id, the original exists under its current name
+	 * and a fresh delete reserve under THAT name is the design's one retry — say so; when
+	 * the list could not be shown complete (a failed page, a rate limit, the cap), the
+	 * answer is "unconfirmed, retry". Root's retire is NOT the recovery anywhere a fresh
+	 * reserve can still work. */
+	private unconfirmedDeleteWhy(present: boolean, complete: boolean, capHit = false, currentFullName?: string): string {
 		const list = capHit
 			? "has more than 1000 repos — too many to prove coverage"
 			: complete
@@ -1886,8 +1886,8 @@ export class ScrubService implements ScrubVerbs {
 					: "does not show the old id"
 				: "could not be shown complete";
 		const how =
-			recovery === "retire"
-				? "the recovery is root's `sudo gh-broker scrub retire <chain>` — no automated step can proceed while the original still exists under a new name"
+			complete && present && currentFullName
+				? `the recovery is to reserve again under \`${currentFullName}\` — the design's one retry`
 				: "the recovery is a fresh delete reserve, whose crash read re-checks";
 		return `the delete's outcome is not settled: the owner's repo list ${list} — the record stays attempted, unconfirmed; ${how}`;
 	}
@@ -2920,7 +2920,7 @@ export class ScrubService implements ScrubVerbs {
 				const listed = await this.ownerListHas(scope.chain.oldName.split("/")[0]!, scope.chain.oldId, scope.chain.ownerType);
 				if (!(listed.complete && !listed.present))
 					throw new ScrubRefusal(
-						`${this.unconfirmedDeleteWhy(listed.present, listed.complete, "retire", listed.capHit)} — before treating a delete confirmed after a crash as final, check the original wasn't transferred`,
+						`${this.unconfirmedDeleteWhy(listed.present, listed.complete, listed.capHit, listed.currentFullName)} — before treating a delete confirmed after a crash as final, check the original wasn't transferred`,
 						{ scrub: context }
 					);
 				await this.store.run(() => {
@@ -3246,7 +3246,7 @@ export class ScrubService implements ScrubVerbs {
 				if (!(listed.complete && !listed.present))
 					await this.voidAndRefuse(
 						r.id,
-						`${this.unconfirmedDeleteWhy(listed.present, listed.complete, "retire", listed.capHit)} — before treating a delete confirmed after a crash as final, check the original wasn't transferred`,
+						`${this.unconfirmedDeleteWhy(listed.present, listed.complete, listed.capHit, listed.currentFullName)} — before treating a delete confirmed after a crash as final, check the original wasn't transferred`,
 						context
 					);
 				// 404 and absent: the delete landed — record confirmed (and the phase) without deleting again.
@@ -3395,7 +3395,7 @@ export class ScrubService implements ScrubVerbs {
 			// read re-checks.
 			await this.voidAndRefuse(
 				r.id,
-				`the delete landed, but ${this.unconfirmedDeleteWhy(followUp.present, followUp.complete, "fresh", followUp.capHit)}`,
+				`the delete landed, but ${this.unconfirmedDeleteWhy(followUp.present, followUp.complete, followUp.capHit, followUp.currentFullName)}`,
 				context
 			);
 		}
