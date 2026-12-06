@@ -2617,7 +2617,19 @@ export class ScrubService implements ScrubVerbs {
 				});
 			}
 		}
-		return { chains };
+		// The caller's grants (§3c), each with its items' statuses and reasons. A grant is
+		// the caller's when its scrub token hash matches a scrub the caller can name —
+		// shown by session, like the rest of the status view.
+		const grants = state.grants.map((g) => ({
+			grantId: g.grantId,
+			step: g.step,
+			scrubId: g.scrubId,
+			session: g.session,
+			expiresAt: g.expiresAt,
+			revoked: g.revoked ?? null,
+			items: g.items.map((i) => ({ name: i.name, id: i.id, status: i.status, reason: i.reason ?? null }))
+		}));
+		return { chains, grants };
 	}
 
 	/** The pending reservation's user-facing part for one chain, or null. Never the connection id. */
@@ -3117,6 +3129,39 @@ export class ScrubService implements ScrubVerbs {
 	 * old id, so every lookup and write that means "this chain" must never touch it. */
 	private isLiveChain(c: ChainRecord): boolean {
 		return c.phase !== "finished" && c.phase !== "aborted";
+	}
+
+	/**
+	 * The live-grant refusal for a §3b reserve (§3c): a repo that is a `ready` item in a
+	 * live grant of one scrub for this step cannot get a per-step reservation for the same
+	 * step — the agent drops it from the grant first (batch_cancel). A repo that is a
+	 * `ready` item in any live grant of one scrub cannot get a first open (per-step or
+	 * batch) for another scrub. Reads the passed state; the reserve sites call it before
+	 * and inside their sections.
+	 */
+	private checkGrantHolds(
+		state: ScrubState,
+		step: "open" | "delete" | "npm_ack",
+		repoId: number,
+		tokenHash: string,
+		context: ScrubAudit
+	): void {
+		const now = this.effectiveNow(state);
+		for (const grant of state.grants) {
+			if (!grantLive(grant, now)) continue;
+			const hit = grant.items.find((i) => i.status === "ready" && i.id === repoId);
+			if (!hit) continue;
+			if (grant.step === step && grant.tokenHash === tokenHash)
+				throw new ScrubRefusal(
+					`${hit.name} (id ${repoId}) is a ready item in grant ${grant.grantId} (step ${step}) — drop it from the grant first (batch_cancel), or draw it from the grant`,
+					{ scrub: { ...context, scrubId: grant.scrubId } }
+				);
+			if (step === "open" && grant.tokenHash !== tokenHash)
+				throw new ScrubRefusal(
+					`${hit.name} (id ${repoId}) is a ready item in a live grant of scrub ${grant.scrubId} — a first open for another scrub is refused while that grant holds it`,
+					{ scrub: { ...context, scrubId: grant.scrubId } }
+				);
+		}
 	}
 
 	/** The action's token check: the caller's scrub token must hash to the scrub's. */
@@ -4313,6 +4358,17 @@ export class ScrubService implements ScrubVerbs {
 					phase: "aborted",
 					abortedAt: at
 				});
+				// Abort ends coverage (§3c): the chain's ready items drop from every grant
+				// (dropped: aborted), so a later chain on the same repo needs fresh approval.
+				const grants = state.grants.map((g) => ({
+					...g,
+					items: g.items.map((i) =>
+						i.status === "ready" && (i.id === scope2.chain.oldId || i.name.toLowerCase() === scope2.chain.oldName.toLowerCase())
+							? { ...i, status: "dropped" as const, reason: "aborted" }
+							: i
+					)
+				}));
+				this.store.write({ ...state, grants });
 				return;
 			}
 			// The lowest original number first (the walk's order).
