@@ -2208,7 +2208,8 @@ export class ScrubService implements ScrubVerbs {
 		context: ScrubAudit,
 		identity: RepoIdentity
 	): Promise<ScrubCallOutcome> {
-		const github = this.github!;
+		const github = this.github;
+		if (!github) throw new ScrubRefusal("scrub's GitHub reads are not wired on this broker", { scrub: { action: "batch_draw" } });
 		const fullName = item.name;
 		// The reads, outside the mutex (session_open's shape): the holding reads only when
 		// the lock is not already held, and the chain's maxNumber.
@@ -2376,7 +2377,8 @@ export class ScrubService implements ScrubVerbs {
 		caller: Caller,
 		context: ScrubAudit
 	): Promise<ScrubCallOutcome> {
-		const github = this.github!;
+		const github = this.github;
+		if (!github) throw new ScrubRefusal("scrub's GitHub reads are not wired on this broker", { scrub: { action: "batch_draw" } });
 		const fullName = item.name;
 		// The attempted write (durable, before the call) — the same record the per-step
 		// delete keeps.
@@ -2387,20 +2389,13 @@ export class ScrubService implements ScrubVerbs {
 			const chain = this.findUnfinishedChain(scrub.chains, (c) => c.oldId === item.id);
 			if (!chain || chain.phase !== "moved-out")
 				throw new ScrubRefusal("the chain is not in the moved-out phase anymore", { scrub: context });
+			const chains = scrub.chains.map((c) =>
+				this.isLiveChain(c) && c.oldId === item.id ? { ...c, delete: { attempted: iso(this.now()), confirmed: c.delete.confirmed } } : c
+			);
 			this.store.write({
 				...state,
-				scrubs: {
-					...state.scrubs,
-					[grant.scrubId]: {
-						...scrub,
-						chains: scrub.chains.map((c) =>
-							this.isLiveChain(c) && c.oldId === item.id
-								? { ...c, delete: { attempted: iso(this.now()), confirmed: c.delete.confirmed } }
-								: c
-						)
-					}
-				}
-			} as ScrubState);
+				scrubs: { ...state.scrubs, [grant.scrubId]: { ...scrub, chains } }
+			});
 		});
 		await crashPoint("delete-attempted");
 		// The write slot before the TOCTOU re-check (the same shape as the per-step delete).
@@ -2495,7 +2490,8 @@ export class ScrubService implements ScrubVerbs {
 		caller: Caller,
 		context: ScrubAudit
 	): Promise<ScrubCallOutcome> {
-		const github = this.github!;
+		const github = this.github;
+		if (!github) throw new ScrubRefusal("scrub's GitHub reads are not wired on this broker", { scrub: { action: "batch_draw" } });
 		const provenance = await github.npmProvenance(item.name);
 		if (provenance.provenance && provenance.packages.some((p) => !(item.packages ?? []).includes(p)))
 			throw new ScrubRefusal(
