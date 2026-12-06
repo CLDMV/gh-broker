@@ -453,6 +453,25 @@ describe("the consuming reserves", () => {
 		expect(chain.delete.confirmed).toBeNull(); // the record stays attempted
 	});
 
+	it("a spent retry with an incomplete list keeps the retry advice (round-15 item 2)", async () => {
+		const h = harness(chainFixture({ delete: { attempted: iso(T0), confirmed: null, retries: 1 } }));
+		// Round-15 item 2: the root wording fires only when the list is complete AND still
+		// shows the old id (a fresh reserve under the current name would hit the spent-retry
+		// refusal). When the list could not be shown complete, a fresh reserve under the OLD
+		// name still works — the name 404s, so it goes back to the crash read's list check —
+		// and the advice stays the round-13 retry advice.
+		(h.github.identity as ReturnType<typeof vi.fn>).mockResolvedValue(undefined); // the name is gone
+		(h.github.ownerRepoList as ReturnType<typeof vi.fn>).mockRejectedValue(new Error("boom")); // the list failed
+		await expect(
+			h.call({ action: "reserve", kind: "delete", owner: "example-org", repo: "repo", session: "sess-1", scrubToken: "tok-1" })
+		).rejects.toThrow(/could not be shown complete.*a fresh delete reserve, whose crash read re-checks/);
+		await expect(
+			h.call({ action: "reserve", kind: "delete", owner: "example-org", repo: "repo", session: "sess-1", scrubToken: "tok-1" })
+		).rejects.not.toThrow(/the retry is already spent/);
+		const chain = h.readState().scrubs!["scrub-1"]!.chains[0]!;
+		expect(chain.delete.confirmed).toBeNull(); // the record stays attempted
+	});
+
 	it("the renamed-and-squatted recovery: the name 404s while the old id is still in the owner list — the record stays attempted (round-DC)", async () => {
 		const h = harness(chainFixture({ delete: { attempted: iso(T0), confirmed: null } }));
 		// The original was renamed and a squatter took the old name; the squatter was
