@@ -902,11 +902,14 @@ export class ScrubService implements ScrubVerbs {
 			throw new ScrubRefusal(`no scrub with this scrub token — a ${kind} reserve names an existing scrub's chain. Nothing was reserved.`, {
 				scrub: { action: "reserve", target: fullName }
 			});
-		const atName = await github.identity(fullName).catch(() => undefined);
-		const chainByName = this.findUnfinishedChain(
-			scrub.chains,
-			(c) => c.oldName.toLowerCase() === fullName.toLowerCase() || (atName !== undefined && c.oldId === atName.id)
-		);
+		let chainByName = this.findUnfinishedChain(scrub.chains, (c) => c.oldName.toLowerCase() === fullName.toLowerCase());
+		if (!chainByName) {
+			// Not found by name: the repo may have been RENAMED (the same id, the owner
+			// unchanged) — resolve by the id sitting at the requested name, so the coverage
+			// proof still runs (round-12 item 1). A failed read leaves the chain unfound.
+			const atName = await github.identity(fullName).catch(() => undefined);
+			chainByName = atName ? this.findUnfinishedChain(scrub.chains, (c) => c.oldId === atName.id) : undefined;
+		}
 		// PC (design #291 §4c): a halted chain reserves nothing — any kind.
 		if (chainByName?.halt)
 			throw new ScrubRefusal(`the chain is halted: ${chainByName.halt.reason} — nothing was reserved.`, {
