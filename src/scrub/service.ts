@@ -3669,9 +3669,9 @@ export class ScrubService implements ScrubVerbs {
 
 	/** Round-8 M2: what the stage-one compare-and-set expects. `pre` — the call's pre-read
 	 * proven stamp and attempt count (the 422 and adoption sites, where the call has no
-	 * proof of its own attempt); `nonce` — the call's own attempt's nonce (the
-	 * definite-create sites, where A's POST returned the id carrying A's marker, so the
-	 * count may have moved underneath it). */
+	 * matched attempt of its own); `matched` — the nonce of the attempt whose marker the
+	 * proof read matched (the definite-create sites, where A's own POST returned the id
+	 * carrying A's marker). */
 	private casExpectation(pre: { confirmed: string | null; attempts: number }): {
 		mode: "pre";
 		confirmed: string | null;
@@ -3696,7 +3696,7 @@ export class ScrubService implements ScrubVerbs {
 		context: ScrubAudit,
 		tokenHash: string,
 		newId: number,
-		cas: { mode: "pre"; confirmed: string | null; attempts: number } | { mode: "matched"; matched: string; own?: string },
+		cas: { mode: "pre"; confirmed: string | null; attempts: number } | { mode: "matched"; matched: string },
 		adopted = false
 	): Promise<ScrubCallOutcome> {
 		const chain = scope.chain;
@@ -3776,7 +3776,7 @@ export class ScrubService implements ScrubVerbs {
 				`the repo at ${chain.oldName} (id ${newId}) is created and proven, but its quieting failed (${errMessage(err)})`,
 				"create-quieting",
 				cas, // the call's own expectation, in either form (round-8 X12: nothing dead)
-				{ confirmed, proofId, newId }
+				{ proofId, newId }
 			);
 		}
 		// Stage three: the description and homepage restore — the create budget's second
@@ -3811,7 +3811,7 @@ export class ScrubService implements ScrubVerbs {
 			// H1 (round 7): stage four compares the in-mutex stamp against the one this
 			// call's stage one wrote — the chain that reaches `created` here is the one
 			// this call proved, never one a concurrent call re-proved in between.
-			this.requireCreateSettled(scope2, sectionContextOf(context, scope2), { confirmed, proofId, newId }, "stage four");
+			this.requireCreateSettled(scope2, sectionContextOf(context, scope2), { proofId, newId }, "stage four");
 			this.writeChain(state, scope2.scrub.scrubId, { ...scope2.chain, phase: "created" });
 		});
 		return {
@@ -3851,24 +3851,18 @@ export class ScrubService implements ScrubVerbs {
 			);
 	}
 
-	/** Round-8 M2, refined round-9 L5: the fresh-create sites' compare-and-set — the id
-	 * this call is about to prove was created by a POST whose marker matched one of the
-	 * chain's recorded attempts. Require the deleted phase, no confirmed stamp, and that
-	 * MATCHED attempt still present; when the call has an attempt of its own (the 422
-	 * site), the matched attempt must BE it — a repo created by a concurrent call's
-	 * attempt is that call's to prove, not this one's. The count compare stays for the
-	 * already-proven and identity-found sites, where the call has no such proof. */
-	private requireCreateAttempt(
-		scope2: { chain: ChainRecord },
-		context: ScrubAudit,
-		expectation: { matched: string; own?: string },
-		stage: string
-	): void {
+	/** Round-8 M2: the fresh-create sites' compare-and-set. The id this call is about to
+	 * prove was created by a POST whose description matched one of the chain's recorded
+	 * attempts (the adoption's marker match, or this call's own POST). Three checks: the
+	 * chain is still in the deleted phase; no proven stamp has landed (`confirmed` is
+	 * still null — a concurrent stage one would be overwritten); and that matched attempt
+	 * is still in the store. The count compare stays for the already-proven and
+	 * identity-found sites, where the call has no matched attempt to point at. */
+	private requireCreateAttempt(scope2: { chain: ChainRecord }, context: ScrubAudit, expectation: { matched: string }, stage: string): void {
 		const moved =
 			scope2.chain.phase !== "deleted" ||
 			scope2.chain.create.confirmed !== null ||
-			!(scope2.chain.create.attempts ?? []).some((a) => a.nonce === expectation.matched) ||
-			(expectation.own !== undefined && expectation.matched !== expectation.own);
+			!(scope2.chain.create.attempts ?? []).some((a) => a.nonce === expectation.matched);
 		if (moved)
 			throw new ScrubRefusal(
 				`the chain moved on while this call ran (the chain is ${scope2.chain.phase}, its proven stamp changed, or the matched attempt is gone or is another call's) — a concurrent repo_create is in flight; nothing was ${
@@ -3890,7 +3884,7 @@ export class ScrubService implements ScrubVerbs {
 	private requireCreateSettled(
 		scope2: { chain: ChainRecord },
 		context: ScrubAudit,
-		stamp: { confirmed: string; proofId: string; newId: number },
+		stamp: { proofId: string; newId: number },
 		stage: string
 	): void {
 		// Round-8 M1 (the parent's amendment): a halt written while this call was parked in
@@ -3926,17 +3920,18 @@ export class ScrubService implements ScrubVerbs {
 		context: ScrubAudit,
 		why: string,
 		label: "create-squatted" | "create-unproven" | "create-quieting",
-		pre: { mode: "pre"; confirmed: string | null; attempts: number } | { mode: "matched"; matched: string; own?: string },
-		stamp?: { confirmed: string; proofId: string; newId: number }
+		pre: { mode: "pre"; confirmed: string | null; attempts: number } | { mode: "matched"; matched: string },
+		stamp?: { proofId: string; newId: number }
 	): Promise<ScrubRefusal> {
 		await this.store.run(() => {
 			const state = this.mustRead();
 			const scope2 = this.resolveActionScope(state, caller, action);
-			// H1 (round 7): the halt refuses inside the mutex when the chain moved on — a
-			// concurrent repo_create that finished between this call's pre-mutex read and
-			// this section must never be halted on a repo that is already ours. A squatted
-			// or unproven halt compares the pre-read's proven stamp and attempt count; a
-			// quieting halt compares the stamp THIS call's stage one wrote.
+			// Round-7 H1, updated round-9 M1: the halt refuses inside the mutex when the
+			// chain moved on — a concurrent repo_create that finished between this call's
+			// pre-mutex read and this section must never be halted on a repo that is
+			// already ours. A squatted or unproven halt compares the pre-read's proven
+			// stamp and attempt count, or the matched attempt (the fresh-create sites); a
+			// quieting halt compares the proofId THIS call's stage one wrote.
 			if (stamp) this.requireCreateSettled(scope2, sectionContextOf(context, scope2), stamp, "halt");
 			else if (pre.mode === "matched") this.requireCreateAttempt(scope2, sectionContextOf(context, scope2), pre, "halt");
 			else this.requireCreateSection(scope2, sectionContextOf(context, scope2), pre, "halt");
