@@ -77,12 +77,16 @@ describe("collectList (round-12 items 3 and 5)", () => {
 describe("rowWithId (round-12 item 5)", () => {
 	it("maps a doc-shaped row", () => {
 		expect(rowWithId({ id: 11, full_name: "example-org/repo" })).toEqual({ id: 11, fullName: "example-org/repo" });
-		expect(rowWithId({ id: "11", full_name: "example-org/repo" })).toEqual({ id: 11, fullName: "example-org/repo" });
 	});
 
 	it("throws on a row without an integer id (item 5)", () => {
 		expect(() => rowWithId({ full_name: "example-org/repo" })).toThrow(/no integer id/);
 		expect(() => rowWithId({ id: "abc", full_name: "example-org/repo" })).toThrow(/no integer id/);
 		expect(() => rowWithId({ id: 1.5, full_name: "example-org/repo" })).toThrow(/no integer id/);
+		// Number() would turn all of these into 0, so an unreadable row would read absent
+		// (fail-open) — they must throw (round-13 item 4).
+		expect(() => rowWithId({ id: null, full_name: "example-org/repo" })).toThrow(/no integer id/);
+		expect(() => rowWithId({ id: "", full_name: "example-org/repo" })).toThrow(/no integer id/);
+		expect(() => rowWithId({ id: [5], full_name: "example-org/repo" })).toThrow(/no integer id/);
 	});
 });
