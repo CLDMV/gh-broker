@@ -258,7 +258,7 @@ describe("the crash test (design #291 §9)", () => {
 			// The chain's repo is owned by the scrub token's own user, so the coverage proof
 			// must go to GET /user/repos?affiliation=owner — a broker that drops the
 			// parameter makes the fake refuse the list, and the reserve fails.
-			c.fake.repo("scrub-bot/own-repo");
+			c.fake.repo("scrub-bot/own-repo", { ownerType: "User" });
 			const openStep = await call(c.client!, "reserve", {
 				kind: "open",
 				owner: "scrub-bot",
