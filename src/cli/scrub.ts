@@ -34,7 +34,7 @@ import { asRecord, type ChainPhase } from "../scrub/types.ts";
 import type { HoldingMarker } from "../core/verbs/scrub/holding-lock.ts";
 import { errStatus } from "../scrub/narrow.ts";
 import { mergeMarkerContent, restoreCompleteOf } from "../scrub/service.ts";
-import { emptyScrubState, type ChainRecord, type ScrubState } from "../scrub/types.ts";
+import { emptyScrubState, type ChainRecord, type HaltRecord, type ScrubState } from "../scrub/types.ts";
 
 /**
  * `sudo gh-broker scrub resume <chain> --accept-shift | --after-squat` (design #291 §4c,
@@ -48,8 +48,10 @@ async function resume(rest: string[], config: ConfigLayer, d: ScrubDeps): Promis
 	const chainName = rest.find((a) => !a.startsWith("-"));
 	const acceptShift = rest.includes("--accept-shift");
 	const afterSquat = rest.includes("--after-squat");
-	if (!chainName || acceptShift === afterSquat)
-		throw new Error("name the chain and one mode: sudo gh-broker scrub resume <chain> --accept-shift | --after-squat");
+	const afterBatch = rest.includes("--after-batch");
+	const modes = [acceptShift, afterSquat, afterBatch].filter(Boolean).length;
+	if (!chainName || modes !== 1)
+		throw new Error("name the chain and one mode: sudo gh-broker scrub resume <chain> --accept-shift | --after-squat | --after-batch");
 	const path = scrubStatePath(config);
 	const seen = fileSignature(path);
 	const reading = d.readStore(path);
@@ -64,6 +66,40 @@ async function resume(rest: string[], config: ConfigLayer, d: ScrubDeps): Promis
 	if (!chain.halt) throw new Error(`the chain at ${chainName} is not halted`);
 	const halt = chain.halt;
 	let updated: typeof chain;
+	if (afterBatch) {
+		// --after-batch (design #291 §3c): removes the chain's `batch-refused` and
+		// `batch-identity` halt reasons only — halts accumulate, so any other reason keeps
+		// the chain halted. For `batch-identity` it first re-reads the repo at the chain's
+		// recorded name and refuses unless the id and canonical name match the chain's
+		// record (the old id before the delete, the proven new id after it). It lists
+		// every reason it removes.
+		const all = [chain.halt, ...(chain.haltMore ?? [])].filter((h): h is HaltRecord => h !== null && h !== undefined);
+		const batchHalts = all.filter((h) => h.kind === "batch-refused" || h.kind === "batch-identity");
+		if (batchHalts.length === 0)
+			throw new Error(
+				`the chain at ${chainName} carries no batch halt (${chain.halt?.kind ?? "none"}${(chain.haltMore ?? []).length > 0 ? ` + ${(chain.haltMore ?? []).length} more` : ""}); --after-batch is not its recovery`
+			);
+		if (batchHalts.some((h) => h.kind === "batch-identity")) {
+			const expectedId = chain.delete.confirmed !== null ? chain.newId : chain.oldId;
+			const still = await d.identity(chain.oldName);
+			if (!still || still.id !== expectedId || still.fullName.toLowerCase() !== chain.oldName.toLowerCase())
+				throw new Error(
+					`the repo at ${chain.oldName} does not match the chain's record (expected id ${expectedId}${still ? `, got id ${still.id} at ${still.fullName}` : ", none there"}) — the ground has not moved back; --after-batch refuses`
+				);
+		}
+		const remaining = all.filter((h) => !(h.kind === "batch-refused" || h.kind === "batch-identity"));
+		updated = { ...chain, halt: remaining[0] ?? null, haltMore: remaining.slice(1) };
+		manualLine(
+			config,
+			`${chain.oldName}: the batch halt(s) lifted (${batchHalts.map((h) => h.kind).join(", ")}); ${remaining.length} halt(s) remain`
+		);
+		const chains = scrub.chains.map((c) => (c === chain ? updated : c)); // by identity
+		d.writeStore(path, { ...reading.state, scrubs: { ...reading.state.scrubs, [scrub.scrubId]: { ...scrub, chains } } }, seen);
+		d.log(
+			`resumed ${chainName}: removed ${batchHalts.map((h) => h.kind).join(", ")}${remaining.length > 0 ? `; ${remaining.length} halt(s) remain (the chain stays halted)` : "; the chain is unhalted"}.`
+		);
+		return 0;
+	}
 	if (afterSquat) {
 		if (halt.kind !== "squat")
 			throw new Error(`the halt at ${chainName} is not a squatter halt (${halt.kind}); --accept-shift is the recovery`);
@@ -486,13 +522,14 @@ export async function scrubCommand(command: string, rest: string[], config: Conf
 	if (command === "reset") return reset(config, d);
 	if (command === "import") return importStore(config, rest, d);
 	if (command === "resume") return resume(rest, config, d);
+	if (command === "batch-revoke") return batchRevoke(rest, config, d);
 	if (command === "resolve") return resolve(rest, config, d);
 	if (command === "show-archive") return showArchive(rest, config, d);
 	if (command === "show-snapshot") return showSnapshot(rest, config, d);
 	if (command === "retire") return retire(rest, config, d);
 	if (command === "waive") return await waive(rest, config, d);
 	throw new Error(
-		`unknown scrub command "${command}" (expected "reset", "import", "resume", "resolve", "show-archive", "show-snapshot", "lock-clear", "retire" or "waive")`
+		`unknown scrub command "${command}" (expected "reset", "import", "resume", "resolve", "show-archive", "show-snapshot", "lock-clear", "retire", "waive" or "batch-revoke")`
 	);
 }
 
@@ -545,6 +582,28 @@ function reset(config: ConfigLayer, d: ScrubDeps): number {
 	return 0;
 }
 
+/** `sudo gh-broker scrub batch-revoke <grantId>` (design #291 §3c): end one batch grant. */
+function batchRevoke(rest: string[], config: ConfigLayer, d: ScrubDeps): number {
+	const grantId = rest.find((a) => !a.startsWith("-"));
+	if (!grantId) throw new Error("name the grant: sudo gh-broker scrub batch-revoke <grantId>");
+	const path = scrubStatePath(config);
+	const seen = fileSignature(path);
+	const reading = d.readStore(path);
+	if (reading.status !== "ok") throw new Error(`no readable scrub state at ${path}`);
+	const grant = reading.state.grants.find((g) => g.grantId === grantId);
+	if (!grant) throw new Error(`no batch grant with id ${grantId} in the scrub store`);
+	if (grant.revoked !== undefined) {
+		d.log(`grant ${grantId} is already revoked (${grant.revoked}); nothing to do.`);
+		return 0;
+	}
+	const grants = reading.state.grants.map((g) => (g.grantId === grantId ? { ...g, revoked: "revoke" as const } : g));
+	d.writeStore(path, { ...reading.state, grants }, seen);
+	d.log(
+		`revoked grant ${grantId} (${grant.step}, scrub ${grant.scrubId}, ${grant.items.filter((i) => i.status === "ready").length} ready item(s) left).`
+	);
+	return 0;
+}
+
 /** `sudo gh-broker scrub import <file>`: restore a store file, start a cooldown. */
 function importStore(config: ConfigLayer, rest: string[], d: ScrubDeps): number {
 	const from = rest.find((a) => !a.startsWith("-"));
@@ -560,10 +619,16 @@ function importStore(config: ConfigLayer, rest: string[], d: ScrubDeps): number 
 	if (reading.status === "corrupt")
 		throw new Error(`${from} is not a valid scrub state file; import refuses it (reset starts fresh instead)`);
 	const { aside, expected } = replaceStore(d, path, seen, now);
+	// The imported grants were bound to connections that no longer exist (design #291
+	// §3c): every live grant is revoked on import, the same way a restart ends them.
+	const importedGrants = reading.state.grants.map((g) =>
+		g.revoked === undefined && Date.parse(g.expiresAt) > now ? { ...g, revoked: "import" as const } : g
+	);
 	d.writeStore(
 		path,
 		{
 			...reading.state,
+			grants: importedGrants,
 			clockFloorMs: Math.max(current.status === "ok" ? current.state.clockFloorMs : 0, reading.state.clockFloorMs, now),
 			cooldownUntilMs: cooldownMs(config, now)
 		},

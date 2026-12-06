@@ -46,7 +46,9 @@ import type { ScrubStore } from "./store.ts";
 import type { ScrubRepoIds } from "./setup.ts";
 import {
 	effectiveNow,
+	type BatchGrantRecord,
 	type BatchItemPayload,
+	type BatchRevocation,
 	type ChainPhase,
 	type ChainRecord,
 	type ChainSnapshot,
@@ -70,6 +72,7 @@ import {
 	liveShares,
 	destructionGrown,
 	globalShare,
+	grantExpiry,
 	grantLive,
 	hashToken,
 	nextStepBoundary,
@@ -408,6 +411,12 @@ export class ScrubService implements ScrubVerbs {
 				return this.reserve(rawArgs, caller);
 			case "cancel":
 				return this.cancel(rawArgs, caller);
+			case "batch_approve":
+				return this.batchApprove(rawArgs, caller);
+			case "batch_draw":
+				return this.batchDraw(rawArgs, caller);
+			case "batch_cancel":
+				return this.batchCancel(rawArgs, caller);
 			case "session_open":
 				return this.sessionOpen(rawArgs, caller);
 			case "settings_snapshot":
@@ -1566,6 +1575,290 @@ export class ScrubService implements ScrubVerbs {
 			}),
 			audit: claimed.audit
 		};
+	}
+
+	/**
+	 * `batch_approve` (design #291 §3c): the consuming call for a batch reservation. It
+	 * runs every §3b consume check (the pending reservation of kind batch, the same
+	 * connection, session name and token, not expired), plus, for every item: the live
+	 * repo at the name still has the recorded id, the destruction set hasn't grown, and
+	 * its chain (if one exists) isn't halted and has no unproven create. Any item failing
+	 * voids the WHOLE reservation (H2) — the code was for the whole list, so the broker
+	 * never approves a quiet subset. On success the reservation is consumed (cooldown as
+	 * usual) and a grant is created, in one durable write; a batch open registers a new
+	 * scrubId here, with its token hash.
+	 */
+	private async batchApprove(rawArgs: Record<string, unknown>, caller: Caller): Promise<ScrubCallOutcome> {
+		const action = "batch_approve";
+		const reservationId = str(rawArgs.reservationId);
+		const sessionName = str(rawArgs.session);
+		const token = str(rawArgs.scrubToken);
+		const otp = rawArgs.otp;
+		if (!reservationId || !sessionName || !token)
+			throw new ScrubRefusal(
+				'scrub batch_approve needs "reservationId", "session" (the exact name the reserve was made with) and "scrubToken"',
+				{
+					scrub: { action }
+				}
+			);
+		if (!this.gate?.authorizeOnce) throw new ScrubRefusal("scrub's single-use gate is not wired on this broker", { scrub: { action } });
+		if (!this.github) throw new ScrubRefusal("scrub's GitHub reads are not wired on this broker", { scrub: { action } });
+		const github = this.github;
+		const tokenHash = hashToken(token);
+		const pre = this.store.read();
+		if (!pre.ok)
+			throw new ScrubRefusal('scrub\'s state file became unreadable: ask the user to run "sudo gh-broker scrub reset". Nothing was run.', {
+				scrub: { action }
+			});
+		const r = pre.state.reservation;
+		const pendingContext: ScrubAudit = r
+			? {
+					action,
+					...(r.kind === "batch" ? { scrubId: r.scrubId } : r.kind === "open" ? { scrubId: r.scrubId } : {}),
+					session: r.session,
+					target: r.kind === "batch" ? `batch ${r.step}, ${r.items.length} repos` : `${r.owner}/${r.repo}`
+				}
+			: { action };
+		if (!r)
+			throw new ScrubRefusal("no reservation is pending — reserve the batch first, and give one code for it", { scrub: pendingContext });
+		if (r.id !== reservationId) throw new ScrubRefusal(`no pending reservation with id ${reservationId}`, { scrub: pendingContext });
+		if (r.tokenHash !== tokenHash)
+			throw new ScrubRefusal("the scrub token does not match the pending reservation", { scrub: pendingContext });
+		const context: ScrubAudit = {
+			action,
+			...(r.kind === "batch" || r.kind === "open" ? { scrubId: r.scrubId } : {}),
+			session: r.session,
+			target: r.kind === "batch" ? `batch ${r.step}, ${r.items.length} repos` : `${r.owner}/${r.repo}`
+		};
+		const refuse: (message: string, otpAudit?: OtpAudit) => Promise<never> = (message, otpAudit) =>
+			this.voidAndRefuse(r.id, message, context, otpAudit);
+		if (this.burned.has(r.id) || r.spentAt !== undefined)
+			return refuse("this reservation's code was already spent (an earlier open failed after the spend); reserve again");
+		if (r.kind !== "batch")
+			return refuse(`reservation ${r.id} is a ${r.kind} reservation, not a batch one — a batch code never consumes a per-step reservation`);
+		if (caller.user !== r.agent) return refuse(`the reservation belongs to agent ${r.agent}, not ${caller.user}`);
+		if (!caller.connection || caller.connection !== r.connectionId)
+			return refuse(
+				"the reservation is bound to the connection that reserved it — a reconnect or another session cannot consume it; recover it with pending + cancel"
+			);
+		if (sessionName !== r.session)
+			return refuse(`the session name does not match the reservation — the reserve was made for "${r.session}" (self-reported)`);
+		// The per-item checks (§3c), every one before authorizeOnce: the live repo at the
+		// name still has the recorded id, the destruction set hasn't grown, and the chain
+		// (if one exists) isn't halted and has no unproven create.
+		const ids = this.repoIds();
+		if (!ids) return refuse("the repo ids are not resolved (the id gate passed, but the closure raced) — refusing fail closed");
+		for (const [i, item] of r.items.entries()) {
+			const identity = await this.readForOpen(
+				r.id,
+				context,
+				() => github.identity(item.name),
+				(err) => `item ${i + 1} (${item.name}): the repo could not be read (${err})`
+			);
+			if (!identity) return refuse(`item ${i + 1} (${item.name}): no repo at that name for the batch approve`);
+			if (identity.id !== item.id)
+				return refuse(
+					`item ${i + 1}: the repo at ${item.name} is id ${identity.id}, not the recorded ${item.id} — the ground moved under the approval. Nothing is approved.`
+				);
+			if (identity.id === ids.holdingId || ids.protectedIds.has(identity.id))
+				return refuse(`item ${i + 1} (${item.name}, id ${identity.id}) is the holding repo or a protected repo — it is never scrubbed`);
+			let after: DestructionSet;
+			try {
+				after = await github.destructionSet(item.name, item.id);
+			} catch (err) {
+				return refuse(
+					`item ${i + 1} (${item.name}): the destruction set could not be read (${errMessage(err)}) — the broker must read it to approve`
+				);
+			}
+			if (destructionGrown(item.destructionSet, after))
+				return refuse(
+					`item ${i + 1} (${item.name}): the destruction set has grown since the reserve — the code was for the list as it stood`
+				);
+			// The item's chain, if one exists, in THIS scrub (every item belongs to one
+			// scrub): not halted, and no unproven create (PC).
+			const chain = this.findUnfinishedChain(
+				pre.state.scrubs[r.scrubId]?.chains ?? [],
+				(c) => c.oldId === item.id || c.oldName.toLowerCase() === item.name.toLowerCase()
+			);
+			if (chain?.halt) return refuse(`item ${i + 1} (${item.name}): the chain is halted: ${chain.halt.reason}`);
+			if (chain && this.createUnprovenWindow(chain))
+				return refuse(`item ${i + 1} (${item.name}): the chain's create is attempted and not proven yet (PC)`);
+		}
+		// The code, once: notBefore = the reserve's step boundary (§3b).
+		const otpAudit = await this.authorizeConsuming(r.id, context, action, otp, caller.user, Date.parse(r.createdAt));
+		// One durable write: the reservation consumed (the cooldown as usual) and the grant
+		// created; a batch open registers a new scrubId here, with its token hash.
+		const claimed = await this.store.run(() => {
+			const state = this.mustRead();
+			const r2 = state.reservation;
+			if (!r2 || r2.id !== r.id || r2.kind !== "batch")
+				throw new ScrubRefusal("no batch reservation is pending — it cleared while the checks ran; nothing was spent", { scrub: context });
+			if (r2.spentAt !== undefined || this.burned.has(r2.id))
+				this.voidHere(state, "this reservation's code was already spent (an earlier open failed after the spend); reserve again", context);
+			const now = this.effectiveNow(state);
+			let scrubs = state.scrubs;
+			if (!scrubs[r2.scrubId]) {
+				// A batch open registers the new scrubId (§3c), under the same token-hash
+				// check as §3b.
+				scrubs = {
+					...scrubs,
+					[r2.scrubId]: { scrubId: r2.scrubId, tokenHash: r2.tokenHash, holdingLock: null, chains: [] }
+				};
+			} else {
+				const existing = scrubs[r2.scrubId];
+				if (existing && existing.tokenHash !== r2.tokenHash)
+					this.voidHere(state, `scrub ${r2.scrubId} already exists with a different scrub token`, context);
+			}
+			const grant: BatchGrantRecord = {
+				grantId: randomBytes(6).toString("hex"),
+				step: r2.step,
+				scrubId: r2.scrubId,
+				session: r2.session,
+				connectionId: r2.connectionId,
+				tokenHash: r2.tokenHash,
+				createdAt: iso(now),
+				expiresAt: iso(grantExpiry(now, this.limits)),
+				items: r2.items.map((p) => ({ ...p, status: "ready" as const }))
+			};
+			this.store.write({
+				...state,
+				reservation: null,
+				cooldownUntilMs: now + this.limits.cooldownSeconds * 1000,
+				scrubs,
+				grants: [...state.grants, grant]
+			});
+			const audit: ScrubAudit = { ...context, target: `${context.target ?? ""} — grant ${grant.grantId}` };
+			return { grant, audit, otpAudit };
+		});
+		return {
+			result: {
+				grantId: claimed.grant.grantId,
+				step: claimed.grant.step,
+				scrubId: claimed.grant.scrubId,
+				expiresAt: claimed.grant.expiresAt,
+				items: claimed.grant.items.map((i) => ({ name: i.name, id: i.id, status: i.status }))
+			},
+			audit: claimed.audit
+		};
+	}
+
+	/**
+	 * Revoke every LIVE grant of one scrub (§3c), from inside a store section: a PC halt
+	 * on any chain of the scrub revokes them at the moment it's recorded. Returns the
+	 * grants it revoked (the caller audits).
+	 */
+	private revokeScrubGrants(state: ScrubState, scrubId: string, reason: BatchRevocation): BatchGrantRecord[] {
+		const now = this.effectiveNow(state);
+		const revoked: BatchGrantRecord[] = [];
+		const grants = state.grants.map((g) => {
+			if (g.scrubId !== scrubId || !grantLive(g, now)) return g;
+			revoked.push(g);
+			return { ...g, revoked: reason };
+		});
+		if (revoked.length > 0) this.store.write({ ...state, grants });
+		return revoked;
+	}
+
+	/**
+	 * Revoke every live grant bound to one broker connection (§3c): the approving socket
+	 * closed. Called from the connection-close hook; a failed write logs and leaves the
+	 * grants live — the next draw's bucket-1 binding check still refuses them.
+	 */
+	async revokeGrantsForConnection(connectionId: string): Promise<void> {
+		try {
+			await this.store.run(() => {
+				const state = this.mustRead();
+				const now = this.effectiveNow(state);
+				const revoked: string[] = [];
+				const grants = state.grants.map((g) => {
+					if (g.connectionId !== connectionId || !grantLive(g, now)) return g;
+					revoked.push(g.grantId);
+					return { ...g, revoked: "connection" as const };
+				});
+				if (revoked.length > 0) {
+					this.store.write({ ...state, grants });
+					console.error(`gh-broker: connection ${connectionId} closed — grants revoked: ${revoked.join(", ")}`);
+				}
+			});
+		} catch (err) {
+			console.error(`gh-broker: the grants of connection ${connectionId} could not be revoked: ${errMessage(err)}`);
+		}
+	}
+
+	/**
+	 * `batch_cancel` (design #291 §3c): the agent drops items, or the whole grant. It
+	 * needs the scrub token and must run on the approving connection with the same
+	 * session name. Dropping is the only change a grant accepts.
+	 */
+	private async batchCancel(rawArgs: Record<string, unknown>, caller: Caller): Promise<ScrubCallOutcome> {
+		const action = "batch_cancel";
+		const grantId = str(rawArgs.grantId);
+		const sessionName = str(rawArgs.session);
+		const token = str(rawArgs.scrubToken);
+		if (!grantId || !sessionName || !token)
+			throw new ScrubRefusal('scrub batch_cancel needs "grantId", "session" (the approving name) and "scrubToken"', {
+				scrub: { action }
+			});
+		const tokenHash = hashToken(token);
+		const rawItems = rawArgs.items;
+		if (rawItems !== undefined && !Array.isArray(rawItems))
+			throw new ScrubRefusal('scrub batch_cancel "items" must be an array of repo names (or absent: the whole grant)', {
+				scrub: { action }
+			});
+		const wanted = Array.isArray(rawItems) ? rawItems.filter((x): x is string => typeof x === "string") : undefined;
+		return await this.store.run(() => {
+			let state = this.mustRead();
+			state = this.lapse(state);
+			const now = this.effectiveNow(state);
+			const grant = state.grants.find((g) => g.grantId === grantId);
+			const context: ScrubAudit = grant
+				? { action, scrubId: grant.scrubId, session: grant.session, target: `grant ${grantId}` }
+				: { action };
+			if (!grant) throw new ScrubRefusal(`no batch grant with id ${grantId}`, { scrub: context });
+			if (grant.tokenHash !== tokenHash) throw new ScrubRefusal("the scrub token does not match the grant", { scrub: context });
+			if (!caller.connection || caller.connection !== grant.connectionId)
+				throw new ScrubRefusal("the grant is bound to the connection that approved it — a reconnect or another session cannot cancel it", {
+					scrub: context
+				});
+			if (sessionName !== grant.session)
+				throw new ScrubRefusal(`the session name does not match the grant — it was approved for "${grant.session}" (self-reported)`, {
+					scrub: context
+				});
+			if (caller.user !== state.reservation?.agent && !grantLive(grant, now))
+				throw new ScrubRefusal(`grant ${grantId} is not live (revoked${grant.revoked ? `: ${grant.revoked}` : ""} or expired)`, {
+					scrub: context
+				});
+			if (!grantLive(grant, now))
+				throw new ScrubRefusal(`grant ${grantId} is not live (revoked${grant.revoked ? `: ${grant.revoked}` : ""} or expired)`, {
+					scrub: context
+				});
+			// Drop the wanted items (all of them when none were named), and revoke the
+			// grant when nothing is left ready.
+			const names = wanted ? new Set(wanted.map((n) => n.toLowerCase())) : undefined;
+			const items = grant.items.map((item) => {
+				if (item.status !== "ready") return item;
+				if (names && !names.has(item.name.toLowerCase())) return item;
+				return { ...item, status: "dropped" as const, reason: "cancelled" };
+			});
+			const anyReady = items.some((i) => i.status === "ready");
+			const grants = state.grants.map((g) =>
+				g.grantId === grantId ? { ...g, items, ...(anyReady ? {} : { revoked: "cancel" as const }) } : g
+			);
+			this.store.write({ ...state, grants });
+			const dropped = items.filter((i) => i.status === "dropped" && i.reason === "cancelled").map((i) => i.name);
+			return {
+				result: { grantId, dropped, ...(anyReady ? {} : { revoked: true }), items: items.map((i) => ({ name: i.name, status: i.status })) },
+				audit: { ...context, target: `grant ${grantId} — dropped ${dropped.length} item(s)` }
+			};
+		});
+	}
+
+	/**
+	 * `batch_draw` (design #291 §3c): runs the grant's step for one item, with no code.
+	 * Written in the next commit of this slice.
+	 */
+	private async batchDraw(___rawArgs: Record<string, unknown>, ___caller: Caller): Promise<ScrubCallOutcome> {
+		throw new ScrubRefusal("batch_draw is not implemented yet", { scrub: { action: "batch_draw" } });
 	}
 
 	/** `cancel` (design #291 §3b, H1): withdraw the reservation, keep the slot until the original expiry plus the cooldown. */
@@ -6324,6 +6617,11 @@ export class ScrubService implements ScrubVerbs {
 			const sectionContext: ScrubAudit = { ...context, scrubId: scope2.scrub.scrubId };
 			this.requireToken(scope2, tokenHash, sectionContext);
 			this.writeChain(state, scope2.scrub.scrubId, { ...scope2.chain, halt, claim: null });
+			// A PC halt (design §4c, §3c): the create's provenance is in question — every
+			// live grant of this scrub is revoked at the moment the halt is recorded, not
+			// at the next draw.
+			if (halt.label === "create-unproven" || halt.label === "create-squatted" || halt.label === "create-quieting")
+				this.revokeScrubGrants(state, scope2.scrub.scrubId, "halt");
 		});
 		throw new ScrubRefusal(
 			`${why} The chain is halted; the recovery is root's "sudo gh-broker scrub resume ${scope.chain.oldName} --accept-shift"`,
