@@ -959,6 +959,26 @@ describe("abort", () => {
 		expect(chain.delete.confirmed).not.toBeNull();
 	});
 
+	it("abort's crash read uses the recorded owner type, not the login comparison (round-14 item 3)", async () => {
+		const h = harness(
+			scrubFixture([
+				chainFixture({ phase: "moved-out", delete: { attempted: iso(T0), confirmed: null }, oldName: "other-user/repo", ownerType: "User" })
+			])
+		);
+		// The repo is user-owned but its login differs from the token's user: the login
+		// comparison would send the list read to the org route. The recorded type says
+		// User, so the user route runs — a mutant dropping the recorded type at this site
+		// (or at abort alone) breaks this.
+		(h.github.identity as ReturnType<typeof vi.fn>).mockResolvedValue(undefined); // the name is gone
+		(h.github.ownerRepoList as ReturnType<typeof vi.fn>).mockResolvedValue([{ id: 11, fullName: "other-user/renamed-repo" }]);
+		await expect(h.call(actionArgs({ action: "abort" }))).rejects.toThrow(
+			/the owner's repo list still shows the old id.*reserve again under `other-user\/renamed-repo`/
+		);
+		expect(h.github.ownerRepoList).toHaveBeenCalledWith("other-user", false); // the user route
+		const chain = h.readState().scrubs!["scrub-1"]!.chains[0]!;
+		expect(chain.delete.confirmed).toBeNull(); // the record stays attempted
+	});
+
 	it("abort's crash path: the name 404s while the old id is still listed — not confirmed (round-12 item 2)", async () => {
 		const h = harness(scrubFixture([chainFixture({ phase: "moved-out", delete: { attempted: iso(T0), confirmed: null } })]));
 		// The original was renamed and the squatter removed: the NAME 404s, but the old id
