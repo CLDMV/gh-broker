@@ -480,8 +480,6 @@ export class FakeGitHub {
 			// The lagging ghosts ride along until their walks run out.
 			rows = rows.concat(this.listGhosts.filter((g) => g.walksLeft > 0).map((g) => g.repo));
 			// The parity counts from the arm walk (round-16 item 3): the walks of the call
-			// under test are 1st, 2nd, … relative to when the knob was set.
-			// The parity counts from the arm walk (round-16 item 3): the walks of the call
 			// under test are 1st, 2nd, … relative to when their knob was set. Each knob has
 			// its own base, so arming one cannot disturb the other's parity.
 			const relOdd = this.orgListWalk - this.shiftRowOddBase;

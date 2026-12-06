@@ -532,6 +532,9 @@ describe("the batched reservations (design #291 §3c)", () => {
 		(h.github.repoNodeId as ReturnType<typeof vi.fn>).mockResolvedValue("foreign-node");
 		await expect(h.call({ action: "repo_create", scrubToken: "tok-1" })).rejects.toThrow(/create-squatted|adopted|halted/);
 		expect(h.readState().grants![0]!.revoked).toBe("halt");
+		// The halt SURVIVES the revocation's write (round-17 must-fix 1): the revocation
+		// reads fresh, so the grant write cannot overwrite the halt with the pre-halt chains.
+		expect(h.readState().scrubs!["scrub-1"]!.chains[0]!.halt?.label).toMatch(/^create-/);
 	});
 
 	it("abort drops the chain's ready items from every grant (dropped: aborted)", async () => {

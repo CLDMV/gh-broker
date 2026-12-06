@@ -976,8 +976,9 @@ export class ScrubService implements ScrubVerbs {
 			// Item 7: the owner's type comes from the identity read (reusing the rename
 			// case's read when it happened) and is recorded on the chain for every later
 			// list read — including the crash reads after the repo is gone.
-			// Round-16 item 2: the recorded name must be well-formed owner/repo — a malformed
-			// name would walk the wrong owner, read absent, and confirm the delete.
+			// Round-16 item 2, round-17 must-fix 2: the recorded name must be well-formed
+			// owner/repo. At this site a wrong-owner walk reads absent and the proof REFUSES
+			// (it can never confirm a delete here), so the check is defence in depth.
 			if (!/^[^/]+\/[^/]+$/.test(chainByName.oldName))
 				throw new ScrubRefusal(
 					`the chain's recorded name is not owner/repo (${chainByName.oldName}) — the coverage proof refuses. Nothing was reserved.`,
@@ -1802,7 +1803,7 @@ export class ScrubService implements ScrubVerbs {
 	 * on any chain of the scrub revokes them at the moment it's recorded. Returns the
 	 * grants it revoked (the caller audits).
 	 */
-	private revokeScrubGrants(_state: ScrubState, scrubId: string, reason: BatchRevocation): BatchGrantRecord[] {
+	private revokeScrubGrants(scrubId: string, reason: BatchRevocation): BatchGrantRecord[] {
 		// The caller's state is stale after its own writeChain (the halt): read fresh, so
 		// the revocation's write cannot overwrite the halt with the pre-halt chains.
 		const fresh = this.mustRead();
@@ -3307,7 +3308,7 @@ export class ScrubService implements ScrubVerbs {
 		// read's list check first).
 		const how =
 			retrySpent && complete && present
-				? `the retry is already spent — the delete was already retried once with the repo still there, and a fresh per-step reserve refuses a second retry; the recovery is root's: remove ${currentFullName ? `the repo at \`${currentFullName}\`` : `the repo (${repoRef ?? "by id"})`} by hand (the crash read then confirms), or \`sudo gh-broker scrub retire ${chainName ?? "<chain>"}\``
+				? `the retry is already spent — the delete was already retried once with the repo still there, and a fresh per-step reserve refuses a second retry; the recovery is root's: remove ${currentFullName ? `the repo at \`${currentFullName}\`` : /* v8 ignore next: present ⇒ a row hit ⇒ currentFullName set, by construction */ `the repo ${repoRef ?? "in the owner's list"}`} by hand (the crash read then confirms), or \`sudo gh-broker scrub retire ${chainName ?? "<chain>"}\``
 				: complete && present && currentFullName
 					? `the recovery is to reserve again under \`${currentFullName}\` — the design's one retry`
 					: "the recovery is a fresh delete reserve, whose crash read re-checks";
@@ -5574,7 +5575,7 @@ export class ScrubService implements ScrubVerbs {
 			});
 			// A PC halt (design §4c, §3c): every live grant of this scrub is revoked at the
 			// moment the halt is recorded, not at the next draw.
-			this.revokeScrubGrants(state, scope2.scrub.scrubId, "halt");
+			this.revokeScrubGrants(scope2.scrub.scrubId, "halt");
 		});
 		// The recovery differs by label (round-5 M1): a squatter halt needs a human to
 		// remove the repo at the name; a quieting halt's repo IS the broker's own proven
@@ -7428,7 +7429,7 @@ export class ScrubService implements ScrubVerbs {
 			// live grant of this scrub is revoked at the moment the halt is recorded, not
 			// at the next draw.
 			if (halt.label === "create-unproven" || halt.label === "create-squatted" || halt.label === "create-quieting")
-				this.revokeScrubGrants(state, scope2.scrub.scrubId, "halt");
+				this.revokeScrubGrants(scope2.scrub.scrubId, "halt");
 		});
 		throw new ScrubRefusal(
 			`${why} The chain is halted; the recovery is root's "sudo gh-broker scrub resume ${scope.chain.oldName} --accept-shift"`,
