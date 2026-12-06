@@ -2471,6 +2471,14 @@ export class ScrubService implements ScrubVerbs {
 		}
 		await crashPoint("delete-confirmed");
 		await this.sleep(2_000); // the design's "short wait": a delete can lag the list a moment
+		// The grant item's name must be well-formed owner/repo (BR loop item 3): a
+		// malformed name whose first segment is a real owner would walk THAT owner's list,
+		// read absent, and confirm a delete against the wrong owner.
+		if (!/^[^/]+\/[^/]+$/.test(item.name))
+			throw new ScrubRefusal(
+				`the grant item's name is not owner/repo (${item.name}) — the confirmation's list read refuses. The record stays attempted.`,
+				{ scrub: context }
+			);
 		const followUp = await this.ownerListHas(
 			fullName.split("/")[0] ?? "",
 			item.id,

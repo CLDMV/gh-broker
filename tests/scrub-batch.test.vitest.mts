@@ -645,6 +645,79 @@ describe("the batched reservations (design #291 §3c)", () => {
 		expect(h.readState().reservation).toBeNull(); // nothing recorded
 	});
 
+	it("a fork deleted and another created between reserve and approve voids the consume (BR loop item 4)", async () => {
+		// The identities fix (§3c: growth is judged by identity as well as count): the
+		// reserve rendered one fork under its full name; the approve re-reads one fork
+		// under a DIFFERENT name — the count is unchanged, the set has still grown.
+		const h = harness();
+		(h.github.destructionSet as ReturnType<typeof vi.fn>).mockImplementation(async (_n: string, id: number) =>
+			id === 99
+				? READ_SET({ forks: 1, identities: { forks: ["example-org/new-fork"] } })
+				: READ_SET({ forks: 1, identities: { forks: ["example-org/old-fork"] } })
+		);
+		(h.github.identity as ReturnType<typeof vi.fn>).mockResolvedValue({ id: 11, fullName: "example-org/repo" });
+		await h.call({
+			action: "reserve",
+			kind: "batch",
+			step: "delete",
+			scrubId: "scrub-1",
+			session: "sess-1",
+			scrubToken: "tok-1",
+			items: [{ owner: "example-org", repo: "repo" }]
+		});
+		const reservationId = h.readState().reservation!.id;
+		// The approve's re-read (id 11) sees the swapped fork — the same count, a new identity.
+		(h.github.destructionSet as ReturnType<typeof vi.fn>).mockImplementation(async () =>
+			READ_SET({ forks: 1, identities: { forks: ["example-org/new-fork"] } })
+		);
+		await expect(h.call({ action: "batch_approve", reservationId, otp: "123456", session: "sess-1", scrubToken: "tok-1" })).rejects.toThrow(
+			/destruction set has grown.*The reservation is voided/
+		);
+		expect(h.readState().reservation).toBeNull(); // voided (H2)
+	});
+
+	it("a malformed grant item name refuses the confirmation's list read — it never confirms (BR loop item 3)", async () => {
+		const h = harness({
+			grants: [
+				grantFixture({
+					items: [{ id: 11, name: "a/b/c", status: "ready", destructionSet: READ_SET(), issueCount: 0, npmProvenance: false }]
+				})
+			]
+		});
+		// The grant item's name has three segments: not owner/repo. The delete runs (the
+		// ground checks passed against the mock), and the confirmation's list read then
+		// refuses instead of walking a wrong owner and confirming against it.
+		(h.github.identity as ReturnType<typeof vi.fn>).mockImplementation(async (fullName: string) =>
+			fullName === "a/b/c" ? { id: 11, fullName: "a/b/c" } : undefined
+		);
+		await expect(
+			h.call({ action: "batch_draw", grantId: "grant-1", owner: "a", repo: "b/c", session: "sess-1", scrubToken: "tok-1" })
+		).rejects.toThrow(/the grant item's name is not owner\/repo \(a\/b\/c\)/);
+		const chain = h.readState().scrubs!["scrub-1"]!.chains[0]!;
+		expect(chain.delete.confirmed).toBeNull(); // the record stays attempted
+	});
+
+	it("a failed delete keeps the retry counter and leaves the item drawn (BR loop item 2)", async () => {
+		const h = harness({
+			chains: [chainFixture({ delete: { attempted: null, confirmed: null, retries: 1 } })],
+			grants: [grantFixture()]
+		});
+		// The DELETE call fails but the repo is still there: the per-step rule says nothing
+		// was written. The item stays drawn with the outcome recorded, and the chain's
+		// retry counter survives the draw's attempted write.
+		(h.github.repoDelete as ReturnType<typeof vi.fn>).mockRejectedValue(new Error("500 boom"));
+		await expect(
+			h.call({ action: "batch_draw", grantId: "grant-1", owner: "example-org", repo: "repo", session: "sess-1", scrubToken: "tok-1" })
+		).rejects.toThrow(/the delete failed \(500 boom\) — the repo is still there/);
+		const chain = h.readState().scrubs!["scrub-1"]!.chains[0]!;
+		expect(chain.delete.attempted).not.toBeNull();
+		expect(chain.delete.confirmed).toBeNull();
+		expect(chain.delete.retries).toBe(1); // the counter carried through the failed draw
+		const grant = h.readState().grants![0]!;
+		expect(grant.items[0]!.status).toBe("drawn"); // never dropped
+		expect(grant.items[0]!.reason).toMatch(/^failed: the delete failed/);
+	});
+
 	it("a draw with retries already spent keeps the counter — the one-retry allowance is not re-armed", async () => {
 		const h = harness({
 			chains: [chainFixture({ delete: { attempted: null, confirmed: null, retries: 1 } })],
