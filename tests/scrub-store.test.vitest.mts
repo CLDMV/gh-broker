@@ -280,6 +280,31 @@ describe("the store file", () => {
 		expect(parseScrubState(good)).toBeDefined();
 	});
 
+	it("a batch grant parses fail closed: a missing or non-string agent rejects the file (BR review round-2 item 2)", () => {
+		const grant = {
+			grantId: "g1",
+			step: "delete",
+			scrubId: "scrub-1",
+			session: "sess-1",
+			connectionId: "c1a2b3c4d5e6f7a8",
+			tokenHash: "t".repeat(64),
+			createdAt: new Date(1000).toISOString(),
+			expiresAt: new Date(2000).toISOString(),
+			agent: "repo",
+			items: []
+		};
+		const good = deepState();
+		good.grants = [grant] as never;
+		expect(parseScrubState(good)).toBeDefined();
+		const noAgent = deepState();
+		noAgent.grants = [grant] as never;
+		delete (noAgent.grants[0] as Record<string, unknown>).agent;
+		expect(parseScrubState(noAgent)).toBeUndefined();
+		const badAgent = deepState();
+		badAgent.grants = [{ ...grant, agent: 42 }] as never;
+		expect(parseScrubState(badAgent)).toBeUndefined();
+	});
+
 	it("a failed write leaves the in-memory state as it was before, and the error reaches the caller", () => {
 		const { dir, statePath } = caseDir();
 		const store = new ScrubStore(statePath, () => 1000);

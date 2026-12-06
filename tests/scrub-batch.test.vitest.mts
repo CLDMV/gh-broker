@@ -554,6 +554,64 @@ describe("the batched reservations (design #291 §3c)", () => {
 		expect(h.readState().reservation).not.toBeNull();
 	});
 
+	it("batch_approve refuses when the ground grew a foreign grant holding the item (BR round-2 item 3)", async () => {
+		// The reserve was clean; between the reserve and the approve, another scrub's
+		// live grant made the repo a ready open item — the approve's per-item check
+		// refuses and voids the reservation.
+		const h = harness({ chains: [] });
+		await h.call({
+			action: "reserve",
+			kind: "batch",
+			step: "open",
+			scrubId: "scrub-1",
+			session: "sess-1",
+			scrubToken: "tok-1",
+			items: [{ owner: "example-org", repo: "repo" }]
+		});
+		const foreign = grantFixture({
+			grantId: "grant-f",
+			step: "open",
+			scrubId: "scrub-2",
+			session: "sess-2",
+			tokenHash: hashToken("tok-2"),
+			agent: "other-agent"
+		});
+		h.store.write({ ...h.readState(), grants: [...h.readState().grants!, foreign] });
+		const reservationId = h.readState().reservation!.id;
+		await expect(h.call({ action: "batch_approve", reservationId, otp: "123456", session: "sess-1", scrubToken: "tok-1" })).rejects.toThrow(
+			/is a ready item in a live grant of scrub scrub-2 — a first open for another scrub is refused/
+		);
+		expect(h.readState().reservation).toBeNull(); // voided
+	});
+
+	it("the open draw refuses an item held as a ready open item by another scrub (BR round-2 item 3, draw site)", async () => {
+		// Defense-in-depth at the draw: the same check as the approve's, against the
+		// grant's live state when the draw runs.
+		const h = harness({
+			chains: [],
+			grants: [
+				grantFixture({
+					step: "open",
+					items: [{ id: 11, name: "example-org/repo", status: "ready", destructionSet: READ_SET(), budgets: { transfersOut: 1 } }]
+				})
+			]
+		});
+		const foreign = grantFixture({
+			grantId: "grant-f",
+			step: "open",
+			scrubId: "scrub-2",
+			session: "sess-2",
+			tokenHash: hashToken("tok-2"),
+			agent: "other-agent"
+		});
+		h.store.write({ ...h.readState(), grants: [...h.readState().grants!, foreign] });
+		await expect(
+			h.call({ action: "batch_draw", grantId: "grant-1", owner: "example-org", repo: "repo", session: "sess-1", scrubToken: "tok-1" })
+		).rejects.toThrow(/example-org\/repo is a ready item in a live grant of scrub scrub-2 — a first open for another scrub is refused/);
+		// Bucket 4's handling: the item is dropped and its chain is halted batch-refused.
+		expect(h.readState().grants![0]!.items[0]!.status).toBe("dropped");
+	});
+
 	it("a batch open for a repo that is a ready item in another scrub's live grant is refused (BR review item 1)", async () => {
 		// §3c: a first open — per-step or batch — for another scrub is refused while the
 		// repo is a ready item in any live grant of a different scrub. A ready item in a

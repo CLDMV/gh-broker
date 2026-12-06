@@ -258,9 +258,10 @@ describe("the scrub service", () => {
 	it("session_status and pending run empty, with no owner and no token", async () => {
 		const h = harness();
 		const status = (await h.router.call("scrub", { action: "session_status" }, { user: "repo" })) as { content: Array<{ text: string }> };
-		expect(JSON.parse(status.content[0]!.text)).toEqual({ chains: [] });
+		// Both views carry the caller's grants (§3c) — none in an empty store.
+		expect(JSON.parse(status.content[0]!.text)).toEqual({ chains: [], grants: [] });
 		const pending = (await h.router.call("scrub", { action: "pending" }, { user: "repo" })) as { content: Array<{ text: string }> };
-		expect(JSON.parse(pending.content[0]!.text)).toEqual({ reservation: null });
+		expect(JSON.parse(pending.content[0]!.text)).toEqual({ reservation: null, grants: [] });
 	});
 
 	it("the guard runs for writes and never for reads", async () => {
