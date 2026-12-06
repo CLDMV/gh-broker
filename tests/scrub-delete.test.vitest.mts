@@ -345,7 +345,11 @@ describe("the consuming reserves", () => {
 		// The original was renamed and the squatter removed: the NAME 404s, but the old id
 		// is STILL in the owner's complete repo list (the original lives renamed). The
 		// consume's crash read must not confirm — the record stays attempted.
-		(h.github.identity as ReturnType<typeof vi.fn>).mockImplementation(async () => undefined); // every read: the name is gone
+		let seq = 0;
+		(h.github.identity as ReturnType<typeof vi.fn>).mockImplementation(async () => {
+			seq++;
+			return seq <= 1 ? { id: 11, fullName: "example-org/repo" } : undefined; // the §5 read sees the repo; the crash read finds the name gone
+		});
 		// The ownerRepoList default still lists the old id.
 		await expect(h.call(args)).rejects.toThrow(/the owner's repo list still shows the old id.*check the original wasn't transferred/);
 		const chain = h.readState().scrubs!["scrub-1"]!.chains[0]!;
