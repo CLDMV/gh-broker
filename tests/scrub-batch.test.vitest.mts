@@ -718,6 +718,34 @@ describe("the batched reservations (design #291 §3c)", () => {
 		expect(grant.items[0]!.reason).toMatch(/^failed: the delete failed/);
 	});
 
+	it("session_status shows the caller's grants with each item's status and reason (§3c)", async () => {
+		const h = harness({
+			grants: [
+				grantFixture({
+					items: [
+						{
+							id: 11,
+							name: "example-org/repo",
+							status: "drawn",
+							reason: "failed: the delete failed",
+							destructionSet: READ_SET(),
+							issueCount: 0
+						},
+						{ id: 12, name: "example-org/other", status: "ready", destructionSet: READ_SET(), issueCount: 0 }
+					]
+				})
+			]
+		});
+		const status = (await h.call({ action: "session_status" })) as { grants?: Array<Record<string, unknown>> };
+		const grant = status.grants?.find((g) => g.grantId === "grant-1");
+		expect(grant).toBeDefined();
+		expect(grant?.step).toBe("delete");
+		expect(grant?.revoked).toBeNull();
+		const items = grant?.items as Array<Record<string, unknown>>;
+		expect(items[0]).toMatchObject({ name: "example-org/repo", status: "drawn", reason: "failed: the delete failed" });
+		expect(items[1]).toMatchObject({ name: "example-org/other", status: "ready", reason: null });
+	});
+
 	it("a draw with retries already spent keeps the counter — the one-retry allowance is not re-armed", async () => {
 		const h = harness({
 			chains: [chainFixture({ delete: { attempted: null, confirmed: null, retries: 1 } })],
