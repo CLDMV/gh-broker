@@ -946,6 +946,20 @@ describe("abort", () => {
 		expect(h.github.transferNode).toHaveBeenCalledWith("node-b", "example-org/repo"); // the live repo at the chain's name
 	});
 
+	it("abort's crash path: the name 404s while the old id is still listed — not confirmed (round-12 item 2)", async () => {
+		const h = harness(scrubFixture([chainFixture({ phase: "moved-out", delete: { attempted: iso(T0), confirmed: null } })]));
+		// The original was renamed and the squatter removed: the NAME 404s, but the old id
+		// is STILL in the owner's complete repo list. Abort's check must not confirm — the
+		// record stays attempted.
+		(h.github.identity as ReturnType<typeof vi.fn>).mockResolvedValue(undefined); // the name is gone
+		// The ownerRepoList default still lists the old id.
+		await expect(h.call(actionArgs({ action: "abort" }))).rejects.toThrow(
+			/the owner's repo list still shows the old id.*check the original wasn't transferred/
+		);
+		const chain = h.readState().scrubs!["scrub-1"]!.chains[0]!;
+		expect(chain.delete.confirmed).toBeNull(); // the record stays attempted
+	});
+
 	it("the crash path refuses a squatter at the old name — the old repo is looked up BY ID", async () => {
 		const h = harness(scrubFixture([chainFixture({ phase: "moved-out", delete: { attempted: iso(T0), confirmed: null } })]));
 		// A squatter took the name, but the OLD REPO is gone: the id lookup 404s.
