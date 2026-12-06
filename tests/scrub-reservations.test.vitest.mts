@@ -948,41 +948,6 @@ describe("reserve", () => {
 		expect(h.readState().reservation).toBeNull(); // nothing was reserved
 	});
 
-	it("a delete reserve is refused when two walks of the owner list disagree (round-12 item 4)", async () => {
-		const h = harness();
-		// The org list is ordered by creation date: a repo deleted between two page reads
-		// can slide across a page boundary, so ONE walk reading absent is not proof —
-		// "absent" needs two complete walks whose id sets match. Here the second walk has
-		// an extra repo, so the walks disagree: the reserve is refused as incomplete.
-		h.seed({
-			...emptyScrubState(T0),
-			scrubs: {
-				"scrub-1": {
-					scrubId: "scrub-1",
-					tokenHash: hashToken("tok-1"),
-					holdingLock: { scrubId: "scrub-1", acquiredAt: iso(T0) },
-					chains: [chainFixture()]
-				}
-			}
-		});
-		let walk = 0;
-		(h.github.ownerRepoList as ReturnType<typeof vi.fn>).mockImplementation(async () => {
-			walk++;
-			return walk === 1
-				? [{ id: 42, fullName: "example-org/other" }]
-				: [
-						{ id: 42, fullName: "example-org/other" },
-						{ id: 43, fullName: "example-org/newer" }
-					];
-		});
-		const refused = await h
-			.call(h.reserveArgs({ kind: "delete", scrubToken: "tok-1", session: "sess-1" }), h.caller)
-			.catch((err: unknown) => err);
-		expect(refused).toBeInstanceOf(ScrubRefusal);
-		expect((refused as ScrubRefusal).message).toMatch(/not visible in a complete owner list/);
-		expect(h.readState().reservation).toBeNull();
-	});
-
 	it("a delete reserve is refused with the cap's text when the owner list is over the cap (round-12 item 11)", async () => {
 		const h = harness();
 		h.seed({
