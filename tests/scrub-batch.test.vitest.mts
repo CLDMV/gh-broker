@@ -718,6 +718,40 @@ describe("the batched reservations (design #291 §3c)", () => {
 		expect(grant.items[0]!.reason).toMatch(/^failed: the delete failed/);
 	});
 
+	it("two concurrent draws of one item run the step once (the CAS, §3c)", async () => {
+		const h = harness({ grants: [grantFixture()] });
+		// Both draws pass the outside-mutex checks against the same ready item, then race
+		// the compare-and-set: the store mutex serializes the sections, so the first write
+		// wins and the second reads the item as drawn — refused with no effect. The step
+		// runs exactly once.
+		const first = h.call({
+			action: "batch_draw",
+			grantId: "grant-1",
+			owner: "example-org",
+			repo: "repo",
+			session: "sess-1",
+			scrubToken: "tok-1"
+		});
+		const second = h.call({
+			action: "batch_draw",
+			grantId: "grant-1",
+			owner: "example-org",
+			repo: "repo",
+			session: "sess-1",
+			scrubToken: "tok-1"
+		});
+		const outcomes = await Promise.allSettled([first, second]);
+		const fulfilled = outcomes.filter((o) => o.status === "fulfilled");
+		const rejected = outcomes.filter((o) => o.status === "rejected");
+		expect(fulfilled).toHaveLength(1);
+		expect(rejected).toHaveLength(1);
+		expect(String((rejected[0] as PromiseRejectedResult).reason)).toMatch(/a concurrent draw ran the step/);
+		// The step ran exactly once: one DELETE call.
+		expect(h.github.repoDelete as ReturnType<typeof vi.fn>).toHaveBeenCalledTimes(1);
+		const grant = h.readState().grants![0]!;
+		expect(grant.items[0]!.status).toBe("drawn");
+	});
+
 	it("session_status shows the caller's grants with each item's status and reason (§3c)", async () => {
 		const h = harness({
 			grants: [

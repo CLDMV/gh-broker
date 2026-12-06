@@ -27,15 +27,27 @@ import { GhcrService } from "../../src/verbs/ghcr_push.ts";
  * Call-shape only; no assertion in any suite changes.
  */
 export class HostRouter extends RealRouter {
-	constructor(config: any, secrets: any, upstream: any, appAuth?: any, otp?: any, ghcr?: any, resolveToken?: any) {
+	constructor(
+		config: any,
+		secrets: any,
+		upstream: any,
+		appAuth?: any,
+		op?: any,
+		ghcr?: any,
+		resolveToken?: any,
+		scrub?: any,
+		scrubProblem?: any
+	) {
 		super(
 			config,
 			secrets,
 			upstream,
 			appAuth,
-			otp ?? new OtpGate(config, secrets),
+			op ?? new OtpGate(config, secrets),
 			ghcr ?? (config.ghcr ? new GhcrService(config.ghcr, secrets) : undefined),
-			resolveToken
+			resolveToken,
+			scrub,
+			scrubProblem
 		);
 	}
 }
