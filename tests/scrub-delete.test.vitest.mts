@@ -392,7 +392,7 @@ describe("the consuming reserves", () => {
 		// The reserve's crash path took the one retry (the repo was still there), so the
 		// consume's crash read sees the retry already spent (round-14 item 3).
 		await expect(h.call(args)).rejects.toThrow(
-			/the owner's repo list still shows the old id.*the retry is already spent.*the recovery now needs root/
+			/the owner's repo list still shows the old id.*the retry is already spent.*the recovery is root's: remove the repo at the name by hand/
 		);
 		expect(h.github.ownerRepoList).toHaveBeenCalledWith("other-user", false); // the user route
 		const chain = h.readState().scrubs!["scrub-1"]!.chains[0]!;
@@ -448,7 +448,7 @@ describe("the consuming reserves", () => {
 		(h.github.ownerRepoList as ReturnType<typeof vi.fn>).mockResolvedValue([{ id: 11, fullName: "example-org/renamed-repo" }]);
 		await expect(
 			h.call({ action: "reserve", kind: "delete", owner: "example-org", repo: "repo", session: "sess-1", scrubToken: "tok-1" })
-		).rejects.toThrow(/the retry is already spent.*the recovery now needs root/);
+		).rejects.toThrow(/the retry is already spent.*the recovery is root's: remove the repo at the name by hand/);
 		const chain = h.readState().scrubs!["scrub-1"]!.chains[0]!;
 		expect(chain.delete.confirmed).toBeNull(); // the record stays attempted
 	});
@@ -486,7 +486,7 @@ describe("the consuming reserves", () => {
 		// the consume's crash read sees the retry already spent (round-14 item 3).
 		(h.github.ownerRepoList as ReturnType<typeof vi.fn>).mockResolvedValue([{ id: 11, fullName: "example-org/renamed-repo" }]);
 		await expect(h.call(args)).rejects.toThrow(
-			/the owner's repo list still shows the old id.*the retry is already spent.*the recovery now needs root/
+			/the owner's repo list still shows the old id.*the retry is already spent.*the recovery is root's: remove the repo at the name by hand/
 		);
 		const chain = h.readState().scrubs!["scrub-1"]!.chains[0]!;
 		expect(chain.delete.confirmed).toBeNull(); // the record stays attempted
@@ -671,7 +671,10 @@ describe("repo_delete", () => {
 		// DELETE still shows the old id — the follow-up refuses with the record attempted
 		// — and the recovery (a fresh delete reserve, whose crash read re-checks) confirms
 		// once the lag passes.
-		let lag = 1;
+		// The walks always run in pairs (round-15 item 1): both of the follow-up's walks
+		// must see the lag list, so the walks agree and the list reads complete — the
+		// pinned wording below is the "still shows the old id" one.
+		let lag = 2;
 		(h.github.ownerRepoList as ReturnType<typeof vi.fn>).mockImplementation(async () =>
 			lag-- > 0
 				? [
