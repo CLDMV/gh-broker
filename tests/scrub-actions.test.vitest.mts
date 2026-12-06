@@ -3167,15 +3167,34 @@ describe("session_close", () => {
 			otp: "123456"
 		});
 		await vi.waitFor(() => expect(h.github.identity).toHaveBeenCalledTimes(1)); // the consume has started
+		// Round-10 item 7: advance the clock before the closes, so close A's stamp is
+		// written at the clock's then-current value — the freshness assertion below fails
+		// if closedAt isn't written fresh.
+		h.clock.t += 5_000;
+		const atClose = h.clock.t;
 		const pa = h.call(actionArgs({ action: "session_close" }));
 		const pb = h.call(actionArgs({ action: "session_close" }));
 		for (let i = 0; i < 8; i++) h.call(actionArgs({ action: "session_status" })); // eight no-op sections queued
 		releaseIdentity(); // the consume finishes; the sections and the closes interleave
 		await expect(consume).resolves.toBeTruthy();
 		await expect(pa).resolves.toBeTruthy();
-		// Close A's stamp, captured after close A resolved (round-11 item 3).
+		const bSettled = await Promise.race([
+			pb.then(
+				() => true,
+				() => true
+			),
+			Promise.resolve(false)
+		]);
+		// The order probe (round-12 item 12), kept as an assertion: at the moment pa
+		// resolves, B's rejection is NOT yet settled — close A's section has run, close
+		// B's section has not, so the advance below sits between them and a re-stamp by B
+		// would write a different value. If this ever flips, the advance below is too late
+		// and the unchanged assertion cannot discriminate a re-stamp.
+		expect(bSettled).toBe(false);
+		// Close A's stamp, captured before B's refused close (round-9 X16): the value is
+		// exactly the clock's at the close, proving it was written fresh (round-10 item 7).
 		const stamped = h.readState().scrubs!["scrub-1"]!.chains[0]!.sessions[0]!.closedAt;
-		expect(stamped).toEqual(expect.any(String));
+		expect(stamped).toBe(iso(atClose));
 		// The clock advances NOW — after close A's section stamped and before close B's
 		// section runs — so a re-stamp by B would write a different value and the
 		// unchanged assertion below would fail (round-11 item 3).
