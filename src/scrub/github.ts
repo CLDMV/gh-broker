@@ -1608,7 +1608,7 @@ async function commitCountOf(octokit: Octokit, fullName: string, signal: { signa
  */
 /** A list row's id must be an integer (round-12 item 5): a missing or non-numeric id
  * reads as NaN and would match nothing — the list cannot be shown complete, so throw. */
-function rowWithId(r: { id: unknown; full_name: unknown }): { id: number; fullName: string } {
+export function rowWithId(r: { id: unknown; full_name: unknown }): { id: number; fullName: string } {
 	const id = Number(r.id);
 	if (!Number.isInteger(id)) throw new Error("a repo row in the owner list has no integer id");
 	return { id, fullName: typeof r.full_name === "string" ? r.full_name : "" };

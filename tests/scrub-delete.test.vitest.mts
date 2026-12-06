@@ -562,6 +562,44 @@ describe("repo_delete", () => {
 		expect(chain.phase).toBe("deleted");
 	});
 
+	it("a failed GET /user in the follow-up is incomplete and voids the spent reservation (round-12 item 6)", async () => {
+		const h = harness();
+		const args = await h.reserveConsuming("delete");
+		(h.github.repoDelete as ReturnType<typeof vi.fn>).mockResolvedValueOnce(undefined);
+		(h.github.identity as ReturnType<typeof vi.fn>)
+			.mockResolvedValueOnce({ id: 11, fullName: "example-org/repo" })
+			.mockResolvedValueOnce({ id: 11, fullName: "example-org/repo" })
+			.mockResolvedValueOnce({ id: 11, fullName: "example-org/repo" });
+		// GET /user sits INSIDE the owner-list check now (item 6): its failure is
+		// "incomplete" — the follow-up refuses with the record attempted and voids the
+		// spent reservation, instead of throwing a raw error past the void.
+		(h.github.authenticatedLogin as ReturnType<typeof vi.fn>).mockRejectedValue(Object.assign(new Error("rate limited"), { status: 429 }));
+		await expect(h.call(args)).rejects.toThrow(/could not be shown complete/);
+		const chain = h.readState().scrubs!["scrub-1"]!.chains[0]!;
+		expect(chain.delete.confirmed).toBeNull(); // the record stays attempted
+		expect(h.readState().reservation).toBeNull(); // the spent reservation voided
+	});
+
+	it("the follow-up's short wait happens before its second list read (round-12 item 10)", async () => {
+		const h = harness();
+		const args = await h.reserveConsuming("delete");
+		(h.github.repoDelete as ReturnType<typeof vi.fn>).mockResolvedValueOnce(undefined);
+		(h.github.identity as ReturnType<typeof vi.fn>)
+			.mockResolvedValueOnce({ id: 11, fullName: "example-org/repo" })
+			.mockResolvedValueOnce({ id: 11, fullName: "example-org/repo" })
+			.mockResolvedValueOnce({ id: 11, fullName: "example-org/repo" });
+		// The sleep the follow-up takes must be observable before the second list read —
+		// removing it (confirming immediately after the DELETE) must fail this test.
+		let sleepsAtList = -1;
+		(h.github.ownerRepoList as ReturnType<typeof vi.fn>).mockImplementation(async () => {
+			sleepsAtList = (h.sleep as unknown as ReturnType<typeof vi.fn>).mock.calls.length;
+			return [{ id: 42, fullName: "example-org/other" }]; // absent for the old id
+		});
+		await expect(h.call(args)).resolves.toBeTruthy();
+		expect(sleepsAtList).toBeGreaterThanOrEqual(1); // a wait ran BEFORE the list read
+		expect((h.sleep as unknown as ReturnType<typeof vi.fn>).mock.calls).toContainEqual([2_000]); // and it was the 2s one
+	});
+
 	it("a 404 on the DELETE is not confirmation on its own: the record confirms by the id", async () => {
 		const h = harness();
 		const args = await h.reserveConsuming("delete");

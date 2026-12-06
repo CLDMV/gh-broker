@@ -902,15 +902,13 @@ export class ScrubService implements ScrubVerbs {
 			throw new ScrubRefusal(`no scrub with this scrub token — a ${kind} reserve names an existing scrub's chain. Nothing was reserved.`, {
 				scrub: { action: "reserve", target: fullName }
 			});
+		// The one identity read the reserve needs: the chain resolution (a renamed repo
+		// keeps its id, so a reserve under the new name still finds the chain — round-12
+		// item 1), the crash path's still-there check, and the coverage proof's owner type
+		// (item 7) all read the same repo at the same name.
+		const identity = await github.identity(fullName);
 		let chainByName = this.findUnfinishedChain(scrub.chains, (c) => c.oldName.toLowerCase() === fullName.toLowerCase());
-		let atName: Awaited<ReturnType<typeof github.identity>> = undefined;
-		if (!chainByName) {
-			// Not found by name: the repo may have been RENAMED (the same id, the owner
-			// unchanged) — resolve by the id sitting at the requested name, so the coverage
-			// proof still runs (round-12 item 1). A failed read leaves the chain unfound.
-			atName = await github.identity(fullName).catch(() => undefined);
-			chainByName = atName ? this.findUnfinishedChain(scrub.chains, (c) => c.oldId === atName!.id) : undefined;
-		}
+		if (!chainByName) chainByName = identity ? this.findUnfinishedChain(scrub.chains, (c) => c.oldId === identity.id) : undefined;
 		// PC (design #291 §4c): a halted chain reserves nothing — any kind.
 		if (chainByName?.halt)
 			throw new ScrubRefusal(`the chain is halted: ${chainByName.halt.reason} — nothing was reserved.`, {
@@ -925,8 +923,7 @@ export class ScrubService implements ScrubVerbs {
 			// Item 7: the owner's type comes from the identity read (reusing the rename
 			// case's read when it happened) and is recorded on the chain for every later
 			// list read — including the crash reads after the repo is gone.
-			const atProof = atName ?? (await github.identity(fullName).catch(() => undefined));
-			const coverage = await this.ownerListHas(chainByName.oldName.split("/")[0]!, chainByName.oldId, atProof?.ownerType);
+			const coverage = await this.ownerListHas(chainByName.oldName.split("/")[0]!, chainByName.oldId, identity?.ownerType);
 			if (!(coverage.complete && coverage.present))
 				throw new ScrubRefusal(
 					coverage.capHit
@@ -934,13 +931,13 @@ export class ScrubService implements ScrubVerbs {
 						: `the old id (${chainByName.oldId}) is not visible in a complete owner list — the token can't see the repo, or the list failed. Nothing was reserved.`,
 					{ scrub: { action: "reserve", scrubId: scrub.scrubId, chain: chainByName.oldName, target: fullName } }
 				);
-			if (atProof?.ownerType && chainByName.ownerType === undefined)
+			if (identity?.ownerType && chainByName.ownerType === undefined)
 				await this.store.run(() => {
 					const state = this.mustRead();
 					const scrub2 = state.scrubs[scrub.scrubId];
 					if (!scrub2) return;
 					const chain2 = this.findUnfinishedChain(scrub2.chains, (c) => c.oldId === chainByName!.oldId);
-					if (chain2 && chain2.ownerType === undefined) this.writeChain(state, scrub.scrubId, { ...chain2, ownerType: atProof.ownerType });
+					if (chain2 && chain2.ownerType === undefined) this.writeChain(state, scrub.scrubId, { ...chain2, ownerType: identity.ownerType });
 				});
 		}
 		if (chainByName && chainByName.delete.attempted !== null && chainByName.delete.confirmed === null) {
@@ -948,7 +945,7 @@ export class ScrubService implements ScrubVerbs {
 			// NAME and the id compared — a squatter at the old name has a different id, and
 			// a rename follows the old name's redirect with the same id. Gone, either way,
 			// confirms the delete; still ours allows the one retry (round-3 item 4).
-			const stillThere = await github.identity(fullName);
+			const stillThere = identity;
 			if (stillThere && stillThere.id !== chainByName.oldId)
 				// M-E (round 4): a different id at the name is NOT a confirmed delete — the old
 				// repo may have been renamed and the name taken. The record stays attempted;
@@ -996,7 +993,6 @@ export class ScrubService implements ScrubVerbs {
 					{ scrub: { action: "reserve", scrubId: scrub.scrubId, chain: chainByName.oldName, target: fullName } }
 				);
 		}
-		const identity = await github.identity(fullName);
 		if (!identity)
 			throw new ScrubRefusal(
 				`scrub reserve: no repo at ${fullName} (or the scrub credential cannot see it). The reservation arguments are the user's view — check the name. Nothing was reserved.`,

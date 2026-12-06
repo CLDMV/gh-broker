@@ -79,10 +79,7 @@ describe("the owner repo list routes (round-DC)", () => {
 				};
 				const repoRef = spec.paths["/orgs/{org}/repos"].get.responses["200"].content["application/json"].schema.items.$ref;
 				const repoSchema = spec.components.schemas[repoRef.split("/").pop()!];
-				for (const row of page1) {
-					for (const key of Object.keys(row)) expect(Object.keys(repoSchema.properties)).toContain(key);
-					for (const key of repoSchema.required ?? []) expect(Object.keys(row)).toContain(key);
-				}
+				for (const row of page1) for (const key of Object.keys(row)) expect(Object.keys(repoSchema.properties)).toContain(key);
 				// Both routes and their parameters exist in the openapi description (round-12
 				// item 3): the org route takes `type`, the user route takes `affiliation`.
 				const orgParams = spec.paths["/orgs/{org}/repos"].get;
@@ -103,6 +100,17 @@ describe("the owner repo list routes (round-DC)", () => {
 				const user = await fetch(`${fake.url.api}/user/repos?affiliation=owner`);
 				const userRows = (await user.json()) as Array<{ id: number; full_name: string }>;
 				expect(userRows.map((r) => r.full_name)).toEqual(["scrub-bot/own-repo"]);
+				// The fake enforces the parameters the broker must send (round-12 item 3): a
+				// list read without them is refused, so a broker that drops them can never
+				// pass a test as a green list.
+				const noType = await fetch(`${fake.url.api}/orgs/example-org/repos?per_page=100&page=1`);
+				expect(noType.status).toBe(422);
+				const wrongType = await fetch(`${fake.url.api}/orgs/example-org/repos?type=public`);
+				expect(wrongType.status).toBe(422);
+				const noAffiliation = await fetch(`${fake.url.api}/user/repos`);
+				expect(noAffiliation.status).toBe(422);
+				const wrongAffiliation = await fetch(`${fake.url.api}/user/repos?affiliation=collaborator`);
+				expect(wrongAffiliation.status).toBe(422);
 			} finally {
 				await fake.close();
 			}

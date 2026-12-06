@@ -946,6 +946,19 @@ describe("abort", () => {
 		expect(h.github.transferNode).toHaveBeenCalledWith("node-b", "example-org/repo"); // the live repo at the chain's name
 	});
 
+	it("abort's confirm rewrites the holding marker (round-12 item 8)", async () => {
+		const h = harness(scrubFixture([chainFixture({ phase: "moved-out", delete: { attempted: iso(T0), confirmed: null } })]));
+		(h.github.identity as ReturnType<typeof vi.fn>).mockResolvedValueOnce(undefined); // the crash read: the repo is gone
+		(h.github.ownerRepoList as ReturnType<typeof vi.fn>).mockResolvedValue([]); // the old id is absent (round-DC)
+		await expect(h.call(actionArgs({ action: "abort" }))).rejects.toThrow(
+			/the delete landed.*abort's check confirmed it.*repo_create continues/
+		);
+		// Every other confirm path rewrites the holding marker; abort's does too.
+		expect(h.github.writeHoldingMarker).toHaveBeenCalled();
+		const chain = h.readState().scrubs!["scrub-1"]!.chains[0]!;
+		expect(chain.delete.confirmed).not.toBeNull();
+	});
+
 	it("abort's crash path: the name 404s while the old id is still listed — not confirmed (round-12 item 2)", async () => {
 		const h = harness(scrubFixture([chainFixture({ phase: "moved-out", delete: { attempted: iso(T0), confirmed: null } })]));
 		// The original was renamed and the squatter removed: the NAME 404s, but the old id

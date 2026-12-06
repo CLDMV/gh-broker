@@ -102,7 +102,10 @@ function harness() {
 		// (the coverage proof passes), and the token's login is not the repo's owner (the
 		// org route).
 		authenticatedLogin: vi.fn(async () => "scrub-bot"),
-		ownerRepoList: vi.fn(async () => [{ id: 11, fullName: "example-org/repo" }])
+		ownerRepoList: vi.fn(async () => [{ id: 11, fullName: "example-org/repo" }]),
+		npmProvenance: vi.fn(async () => ({ provenance: false, packages: [] })),
+		allIssues: vi.fn(async () => ({ count: 0, lowest: undefined })),
+		maxIssueNumber: vi.fn(async () => undefined)
 	};
 	const repoIds = { holdingId: 2, protectedIds: new Set([1, 2]), scrubLogin: "repo-scrub" };
 	const service = new ScrubService(
@@ -943,6 +946,120 @@ describe("reserve", () => {
 		expect(refused).toBeInstanceOf(ScrubRefusal);
 		expect((refused as ScrubRefusal).message).toMatch(/not visible in a complete owner list/);
 		expect(h.readState().reservation).toBeNull(); // nothing was reserved
+	});
+
+	it("a delete reserve is refused when two walks of the owner list disagree (round-12 item 4)", async () => {
+		const h = harness();
+		// The org list is ordered by creation date: a repo deleted between two page reads
+		// can slide across a page boundary, so ONE walk reading absent is not proof —
+		// "absent" needs two complete walks whose id sets match. Here the second walk has
+		// an extra repo, so the walks disagree: the reserve is refused as incomplete.
+		h.seed({
+			...emptyScrubState(T0),
+			scrubs: {
+				"scrub-1": {
+					scrubId: "scrub-1",
+					tokenHash: hashToken("tok-1"),
+					holdingLock: { scrubId: "scrub-1", acquiredAt: iso(T0) },
+					chains: [chainFixture()]
+				}
+			}
+		});
+		let walk = 0;
+		(h.github.ownerRepoList as ReturnType<typeof vi.fn>).mockImplementation(async () => {
+			walk++;
+			return walk === 1
+				? [{ id: 42, fullName: "example-org/other" }]
+				: [
+						{ id: 42, fullName: "example-org/other" },
+						{ id: 43, fullName: "example-org/newer" }
+					];
+		});
+		const refused = await h
+			.call(h.reserveArgs({ kind: "delete", scrubToken: "tok-1", session: "sess-1" }), h.caller)
+			.catch((err: unknown) => err);
+		expect(refused).toBeInstanceOf(ScrubRefusal);
+		expect((refused as ScrubRefusal).message).toMatch(/not visible in a complete owner list/);
+		expect(h.readState().reservation).toBeNull();
+	});
+
+	it("a delete reserve is refused with the cap's text when the owner list is over the cap (round-12 item 11)", async () => {
+		const h = harness();
+		h.seed({
+			...emptyScrubState(T0),
+			scrubs: {
+				"scrub-1": {
+					scrubId: "scrub-1",
+					tokenHash: hashToken("tok-1"),
+					holdingLock: { scrubId: "scrub-1", acquiredAt: iso(T0) },
+					chains: [chainFixture()]
+				}
+			}
+		});
+		(h.github.ownerRepoList as ReturnType<typeof vi.fn>).mockRejectedValue(new Error("GET /orgs/{org}/repos has more than 1000 items"));
+		const refused = await h
+			.call(h.reserveArgs({ kind: "delete", scrubToken: "tok-1", session: "sess-1" }), h.caller)
+			.catch((err: unknown) => err);
+		expect(refused).toBeInstanceOf(ScrubRefusal);
+		expect((refused as ScrubRefusal).message).toMatch(/too many to prove coverage/);
+	});
+
+	it("a delete reserve is refused when a row has no integer id (round-12 item 5)", async () => {
+		const h = harness();
+		h.seed({
+			...emptyScrubState(T0),
+			scrubs: {
+				"scrub-1": {
+					scrubId: "scrub-1",
+					tokenHash: hashToken("tok-1"),
+					holdingLock: { scrubId: "scrub-1", acquiredAt: iso(T0) },
+					chains: [chainFixture()]
+				}
+			}
+		});
+		(h.github.ownerRepoList as ReturnType<typeof vi.fn>).mockRejectedValue(new Error("a repo row in the owner list has no integer id"));
+		const refused = await h
+			.call(h.reserveArgs({ kind: "delete", scrubToken: "tok-1", session: "sess-1" }), h.caller)
+			.catch((err: unknown) => err);
+		expect(refused).toBeInstanceOf(ScrubRefusal);
+		expect((refused as ScrubRefusal).message).toMatch(/not visible in a complete owner list/);
+	});
+
+	it("the coverage proof uses the org route from the recorded owner type (round-12 item 7)", async () => {
+		const h = harness();
+		// The owner is an organization whose login differs from the token's user: the list
+		// read goes to the org route, and the type is recorded on the chain for the later
+		// reads (including the crash reads after the repo is gone).
+		h.seed({
+			...emptyScrubState(T0),
+			scrubs: {
+				"scrub-1": {
+					scrubId: "scrub-1",
+					tokenHash: hashToken("tok-1"),
+					holdingLock: { scrubId: "scrub-1", acquiredAt: iso(T0) },
+					chains: [chainFixture({ phase: "moved-out" })]
+				}
+			}
+		});
+		(h.github.identity as ReturnType<typeof vi.fn>).mockResolvedValue({
+			id: 11,
+			fullName: "example-org/repo",
+			ownerType: "Organization"
+		});
+		(h.github.ownerRepoList as ReturnType<typeof vi.fn>).mockResolvedValue([{ id: 11, fullName: "example-org/repo" }]);
+		const writeLog: string[] = [];
+		const storeAny = h.store as unknown as { write: (s: unknown) => void };
+		const origWrite = storeAny.write.bind(h.store);
+		storeAny.write = (s: unknown): void => {
+			writeLog.push(`scrubs=${Object.keys((s as { scrubs?: Record<string, unknown> }).scrubs ?? {}).join(",")}`);
+			origWrite(s);
+		};
+		await expect(h.call(h.reserveArgs({ kind: "delete", scrubToken: "tok-1", session: "sess-1" }), h.caller)).resolves.toBeTruthy();
+		expect(h.github.ownerRepoList).toHaveBeenCalledWith("example-org", true); // the org route
+		const stateAfter = h.readState();
+		const scrubKeys = Object.keys(stateAfter.scrubs ?? {});
+		expect(scrubKeys, `r12 writes: ${writeLog.join(" | ")}`).toContain("scrub-1");
+		expect(h.readState().scrubs!["scrub-1"]!.chains[0]!.ownerType).toBe("Organization"); // recorded
 	});
 
 	it("a delete reserve is refused when the owner list cannot be shown complete (round-DC)", async () => {
