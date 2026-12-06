@@ -475,6 +475,57 @@ describe("the consuming reserves", () => {
 		);
 	});
 
+	it("a crashed delete confirms even when an attestation landed after the reserve (item 10)", async () => {
+		// The record is attempted (the crash path) and the LIVE provenance read says
+		// attested with an unacked package — the crash confirmation is NOT blocked: the
+		// repo is gone, there is nothing left to ack.
+		const h = harness(chainFixture({ delete: { attempted: iso(T0), confirmed: null, retries: 0 } }));
+		(h.github.npmProvenance as ReturnType<typeof vi.fn>).mockResolvedValue({ provenance: true, packages: ["pkg-late"] });
+		// The crash left the record attempted with the ORIGINAL reservation still pending:
+		// the agent spends that code. The repo is still there at check (2) (the broker died
+		// between the DELETE and the confirm — the repo was re-listed), and the DELETE then
+		// 404s: the confirm path runs. The post-reserve attestation must not block it
+		// (item 10) — the provenance check is skipped on the crash path.
+		// The identity reads see the repo until the DELETE fires; the follow-up read (after
+		// the 404) finds it gone — the repo was deleted mid-call.
+		let deleteFired = false;
+		const notFound = Object.assign(new Error("404 Not Found"), { status: 404 });
+		(h.github.repoDelete as ReturnType<typeof vi.fn>).mockImplementation(async () => {
+			deleteFired = true;
+			throw notFound;
+		});
+		(h.github.identity as ReturnType<typeof vi.fn>).mockImplementation(async () =>
+			deleteFired ? undefined : { id: 11, fullName: "example-org/repo" }
+		);
+		// The owner list stops showing the repo once the DELETE fired (the confirm needs
+		// the old id absent from a complete list).
+		(h.github.ownerRepoList as ReturnType<typeof vi.fn>).mockImplementation(async () =>
+			deleteFired ? [] : [{ id: 11, fullName: "example-org/repo" }]
+		);
+		h.store.write({
+			...h.readState(),
+			reservation: {
+				id: "res-crash-1",
+				kind: "delete",
+				owner: "example-org",
+				repo: "repo",
+				repoId: 11,
+				agent: "repo",
+				connectionId: "c1a2b3c4d5e6f7a8",
+				session: "sess-1",
+				tokenHash: hashToken("tok-1"),
+				createdAt: iso(T0),
+				expiresAt: iso(T0 + 900_000),
+				issueCount: 0,
+				npmProvenance: false,
+				destructionSet: READ_SET()
+			}
+		});
+		await h.call({ action: "repo_delete", reservationId: "res-crash-1", otp: "123456", session: "sess-1", scrubToken: "tok-1" });
+		const chain = h.readState().scrubs!["scrub-1"]!.chains[0]!;
+		expect(chain.delete.confirmed).not.toBeNull(); // the crash recovery confirmed
+	});
+
 	it("an abort keeps the retry counter — the one-retry allowance is not re-armed (SF7)", async () => {
 		// The chain carries a spent retry; the abort clears the attempted record (the crash
 		// recovery's clearAttempted) — the counter survives the clear.

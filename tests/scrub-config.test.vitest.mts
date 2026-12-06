@@ -22,12 +22,16 @@
 
 import { describe, it, expect, vi, beforeEach, afterEach, afterAll } from "vitest";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { loadConfig } from "../src/config.ts";
 import { parseConfigLib, parseScrubConfig, SCRUB_DEFAULTS } from "../src/core/config.ts";
 import { DEFAULT_DISABLED, isEnabled, unavailableReason } from "../src/core/availability.ts";
 import { isGated } from "../src/core/otp-policy.ts";
 import { cheapScrubProblem, createScrub } from "../src/scrub/setup.ts";
+import { readScrubFile } from "../src/scrub/store.ts";
+import { writeScrubFile } from "../src/cli/scrub.ts";
+import { hashToken } from "../src/scrub/reservations.ts";
+import { emptyScrubState } from "../src/scrub/types.ts";
 import { repoIdentity, splitFullName } from "../src/core/verbs/scrub/repo-id.ts";
 import { daemonCatalog } from "../src/server.ts";
 
@@ -212,6 +216,43 @@ describe("the scrub availability facts", () => {
 			resolve: (ref: string) => (ref === "cred:scrub-seed" ? "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB" : same)
 		};
 		expect(cheapScrubProblem(config(), different)).toBeUndefined();
+	});
+
+	it("the awaited startup revocation ends every live grant with the design's value (SF8)", async () => {
+		// The state file pre-holds a live grant; createScrub's awaited revocation marks it
+		// `connection` before anything reads.
+		const cfg = wiredConfig();
+		const statePath = join(dirname(cfg.otp.statePath), "scrub-state.json");
+		writeScrubFile(
+			statePath,
+			{
+				...emptyScrubState(Date.parse("2026-12-01T12:00:00.000Z")),
+				grants: [
+					{
+						grantId: "grant-1",
+						step: "delete",
+						scrubId: "scrub-1",
+						session: "sess-1",
+						connectionId: "c1a2b3c4d5e6f7a8",
+						tokenHash: hashToken("tok-1"),
+						createdAt: new Date(Date.now() - 60_000).toISOString(),
+						expiresAt: new Date(Date.now() + 86_400_000).toISOString(),
+						agent: "repo",
+						items: []
+					}
+				]
+			},
+			{ uid: process.getuid!(), gid: process.getgid!() }
+		);
+		const wiring = await createScrub(
+			cfg,
+			secrets({ "cred:scrub-pat": true, "cred:scrub-seed": true }, { "cred:scrub-seed": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA" }),
+			resolver({ "example-org/infra": 1, "example-org/scrub-holding": 2 }),
+			{ resolveLogin: async () => "repo-scrub" }
+		);
+		const state = readScrubFile(statePath).state;
+		expect(state.grants[0]!.revoked).toBe("connection");
+		void wiring;
 	});
 
 	it("the wiring serves a service whose availability says resolving until the ids settle", async () => {

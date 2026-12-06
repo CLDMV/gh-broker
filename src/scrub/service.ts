@@ -1505,6 +1505,14 @@ export class ScrubService implements ScrubVerbs {
 							`item ${i + 1}: the chain at ${fullName} has an attempted delete — a crashed delete's retry needs a §3b reservation, not a batch. Nothing was reserved.`,
 							{ scrub: { action: "reserve", scrubId, chain: chain.oldName } }
 						);
+					// H6 (M5's id switch dropped the per-step backstop): the live repo at the
+					// name must be the chain's old id — a delete+recreate at the name is not
+					// this chain's repo, and a batch would delete the wrong repo.
+					if (identity.id !== chain.oldId)
+						throw new ScrubRefusal(
+							`item ${i + 1}: the live repo at ${fullName} is id ${identity.id}, not the chain's old id ${chain.oldId} — a delete reserve names the chain's own repo. Nothing was reserved.`,
+							{ scrub: { action: "reserve", scrubId, chain: chain.oldName } }
+						);
 					// Nit: an already-acked chain acks nothing — the reserve refuses before the
 					// item can land in a grant and fail after the CAS.
 					if (step === "npm_ack" && chain.npmAck !== null)
@@ -2260,6 +2268,10 @@ export class ScrubService implements ScrubVerbs {
 			// the unresolved transfers, the issue count, npm, then the coverage proof.
 			if (!chain) return await bucket4(`no chain of scrub ${grant.scrubId} at ${item.name} for the delete`);
 			if (chain.phase !== "moved-out") return await bucket4(`the chain at ${item.name} is in phase ${chain.phase}, not moved-out`);
+			// H6: the live repo must be the chain's old id — a recreated repo at the name is
+			// not this chain's repo.
+			if (identity.id !== chain.oldId)
+				return await bucket4(`the live repo at ${item.name} is id ${identity.id}, not the chain's old id ${chain.oldId}`);
 			// M4: a batch draw never deletes over an attempted delete — that recovery is §3b's.
 			if (chain.delete.attempted !== null)
 				return await bucket4(
@@ -2308,10 +2320,10 @@ export class ScrubService implements ScrubVerbs {
 			// The destruction set has not grown since the reserve (identities included),
 			// and no total is unknown (should-fix 2): a capped read cannot prove "not grown".
 			const after = await github.destructionSet(item.name, item.id);
-			if (destructionGrown(item.destructionSet, after)) return await bucket4(`${item.name}'s destruction set has grown since the reserve`);
 			const unknownKey = unknownDestructionKey(after);
 			if (unknownKey)
 				return await bucket4(`${item.name}'s destruction read hit the walk cap — ${unknownKey} is unknown, so the set cannot be compared`);
+			if (destructionGrown(item.destructionSet, after)) return await bucket4(`${item.name}'s destruction set has grown since the reserve`);
 		}
 		// ---- The CAS: ready → drawn under the store mutex, durably before any upstream
 		// call. Two concurrent draws of one item run the step once.
@@ -4899,14 +4911,20 @@ export class ScrubService implements ScrubVerbs {
 			() => github.destructionSet(fullName, r.repoId),
 			(err) => `the destruction set could not be re-read (${err})`
 		);
-		if (destructionGrown(r.destructionSet, destruction))
-			return refuse("the destruction set grew since the reserve — reserve again so the user sees the new set");
-		// Should-fix 2: a capped read cannot prove "not grown" either.
+		// Should-fix 2: a capped read cannot prove "not grown" — checked first, it is the
+		// more precise refusal.
 		const unknownKey = unknownDestructionKey(destruction);
 		if (unknownKey) return refuse(`the destruction read hit the walk cap — ${unknownKey} is unknown, so the set cannot be compared`);
+		if (destructionGrown(r.destructionSet, destruction))
+			return refuse("the destruction set grew since the reserve — reserve again so the user sees the new set");
 		// (5) npm: a provenance repo needs its ack recorded first — re-read live (M3).
-		const provWhy = await this.provenanceRefusal(github, fullName, chain);
-		if (provWhy) return refuse(provWhy);
+		// Skipped on the crash path (item 10): an already-attempted delete's recovery
+		// must confirm even when an attestation landed after the reserve — the repo is
+		// gone, there is nothing left to ack.
+		if (chain.delete.attempted === null) {
+			const provWhy = await this.provenanceRefusal(github, fullName, chain);
+			if (provWhy) return refuse(provWhy);
+		}
 		// The crash path: a delete recorded as attempted whose GET now 404s was confirmed by
 		// the crash; a 200 allows this retry (the checks above ran on the fresh reservation).
 		if (chain.delete.attempted !== null) {
@@ -5694,6 +5712,15 @@ export class ScrubService implements ScrubVerbs {
 		pre: { confirmed: string | null; attempts: number },
 		stage: string
 	): void {
+		// A halt landing between the scope resolution and this validator must refuse the
+		// write, not be clobbered by it (the same race requireCreateSettled exists for).
+		if (this.isHalted(scope2.chain))
+			throw new ScrubRefusal(
+				`the chain is halted: ${this.haltReason(scope2.chain)} — a halt landed while this call ran; nothing was ${
+					stage === "halt" ? "halted" : `written by this call's ${stage}`
+				}`,
+				{ scrub: context }
+			);
 		const moved =
 			scope2.chain.phase !== "deleted" ||
 			scope2.chain.create.confirmed !== pre.confirmed ||
@@ -5721,6 +5748,14 @@ export class ScrubService implements ScrubVerbs {
 	 * is still in the store. The count compare stays for the already-proven and
 	 * identity-found sites, where the call has no matched attempt to point at. */
 	private requireCreateAttempt(scope2: { chain: ChainRecord }, context: ScrubAudit, expectation: { matched: string }, stage: string): void {
+		// The same halt race as requireCreateSection.
+		if (this.isHalted(scope2.chain))
+			throw new ScrubRefusal(
+				`the chain is halted: ${this.haltReason(scope2.chain)} — a halt landed while this call ran; nothing was ${
+					stage === "halt" ? "halted" : `written by this call's ${stage}`
+				}`,
+				{ scrub: context }
+			);
 		const moved =
 			scope2.chain.phase !== "deleted" ||
 			scope2.chain.create.confirmed !== null ||
@@ -5798,10 +5833,13 @@ export class ScrubService implements ScrubVerbs {
 			if (stamp) this.requireCreateSettled(scope2, sectionContextOf(context, scope2), stamp, "halt");
 			else if (pre.mode === "matched") this.requireCreateAttempt(scope2, sectionContextOf(context, scope2), pre, "halt");
 			else this.requireCreateSection(scope2, sectionContextOf(context, scope2), pre, "halt");
-			this.writeChain(state, scope2.scrub.scrubId, {
-				...scope2.chain,
-				halt: { at: iso(this.now()), reason: `${why} (${label})`, kind: "squat", label }
-			});
+			// M1: the halt lands through applyHalt — the primary slot first, later ones
+			// accumulated — never a direct write that clobbers haltMore.
+			this.writeChain(
+				state,
+				scope2.scrub.scrubId,
+				this.applyHalt(scope2.chain, { at: iso(this.now()), reason: `${why} (${label})`, kind: "squat", label })
+			);
 			// A PC halt (design §4c, §3c): every live grant of this scrub is revoked at the
 			// moment the halt is recorded, not at the next draw.
 			this.revokeScrubGrants(scope2.scrub.scrubId, "halt");

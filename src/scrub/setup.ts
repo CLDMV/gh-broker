@@ -131,7 +131,10 @@ export function scrubRepoNames(config: Config): string[] {
 	return [...(scrub.protectedRepos ?? []), ...(scrub.holdingRepo ? [scrub.holdingRepo] : [])];
 }
 
-/** Wire the scrub integration. Never throws; a state-folder failure leaves scrub unavailable. */
+/** Wire the scrub integration. A state-folder failure leaves scrub unavailable; the awaited
+ * startup revocation is the one failure that PROPAGATES (should-fix 8): a store that
+ * cannot record the grant revocations rejects createScrub, and the daemon's main fails
+ * visibly rather than serving with live grants. */
 export async function createScrub(
 	config: Config,
 	secrets: SecretStore,

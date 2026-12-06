@@ -1346,6 +1346,251 @@ describe("the batched reservations (design #291 §3c)", () => {
 		expect(h.readState().grants![0]!.items[0]!.status).toBe("dropped");
 	});
 
+	it("a second scrubId cannot register on a token an existing scrub holds (SF6, per-step)", async () => {
+		const h = harness({ secondScrub: true });
+		(h.github.identity as ReturnType<typeof vi.fn>).mockResolvedValue({ id: 31, fullName: "example-org/fresh" });
+		// scrub-2 holds tok-2; a NEW scrubId on that token is refused at the reserve.
+		await expect(
+			h.call({
+				action: "reserve",
+				kind: "open",
+				owner: "example-org",
+				repo: "fresh",
+				session: "sess-3",
+				scrubToken: "tok-2",
+				scrubId: "scrub-3",
+				budgets: { transfersOut: 1 }
+			})
+		).rejects.toThrow(/this scrub token already belongs to scrub scrub-2 — one scrub per token/);
+		expect(h.readState().scrubs!["scrub-3"]).toBeUndefined();
+	});
+
+	it("a second scrubId cannot register on a token an existing scrub holds (SF6, batch)", async () => {
+		const h = harness({ secondScrub: true });
+		(h.github.identity as ReturnType<typeof vi.fn>).mockResolvedValue({ id: 31, fullName: "example-org/fresh" });
+		(h.github.ownerRepoList as ReturnType<typeof vi.fn>).mockResolvedValue([{ id: 31, fullName: "example-org/fresh" }]);
+		await expect(
+			h.call({
+				action: "reserve",
+				kind: "batch",
+				step: "open",
+				scrubId: "scrub-3",
+				session: "sess-3",
+				scrubToken: "tok-2",
+				items: [{ owner: "example-org", repo: "fresh" }]
+			})
+		).rejects.toThrow(/this scrub token already belongs to scrub scrub-2 — one scrub per token/);
+		expect(h.readState().reservation).toBeNull();
+	});
+
+	it("a second scrubId cannot register on a token an existing scrub holds (SF6, approve)", async () => {
+		// The reserve was clean (no chain at the item); before the approve, another scrub
+		// registered on the SAME token — the approve's registration voids.
+		const h = harness({ chains: [] });
+		await h.call({
+			action: "reserve",
+			kind: "batch",
+			step: "delete",
+			scrubId: "scrub-3",
+			session: "sess-3",
+			scrubToken: "tok-3",
+			items: [{ owner: "example-org", repo: "repo" }]
+		});
+		const reservationId = h.readState().reservation!.id;
+		h.store.write({
+			...h.readState(),
+			scrubs: {
+				...h.readState().scrubs,
+				"scrub-x": { scrubId: "scrub-x", tokenHash: hashToken("tok-3"), holdingLock: null, chains: [] }
+			}
+		});
+		await expect(h.call({ action: "batch_approve", reservationId, otp: "123456", session: "sess-3", scrubToken: "tok-3" })).rejects.toThrow(
+			/this scrub token already belongs to scrub scrub-x — one scrub per token/
+		);
+		expect(h.readState().reservation).toBeNull(); // voided
+	});
+
+	it("a chain halted between the reserve and the approve voids it (SF4)", async () => {
+		const h = harness();
+		await h.call({
+			action: "reserve",
+			kind: "batch",
+			step: "delete",
+			scrubId: "scrub-1",
+			session: "sess-1",
+			scrubToken: "tok-1",
+			items: [{ owner: "example-org", repo: "repo" }]
+		});
+		const reservationId = h.readState().reservation!.id;
+		const gateCalls = (h.gate.authorizeOnce as ReturnType<typeof vi.fn>).mock.calls.length;
+		// A halt lands on the chain after the reserve.
+		h.store.write({
+			...h.readState(),
+			scrubs: {
+				...h.readState().scrubs,
+				"scrub-1": {
+					...h.readState().scrubs!["scrub-1"]!,
+					chains: h.readState().scrubs!["scrub-1"]!.chains.map((c) => ({
+						...c,
+						halt: { at: iso(T0), reason: "a foreign issue", kind: "foreign" }
+					}))
+				}
+			}
+		});
+		await expect(h.call({ action: "batch_approve", reservationId, otp: "123456", session: "sess-1", scrubToken: "tok-1" })).rejects.toThrow(
+			/the chain is halted: a foreign issue The reservation is voided/
+		);
+		expect(h.readState().reservation).toBeNull(); // voided
+		expect((h.gate.authorizeOnce as ReturnType<typeof vi.fn>).mock.calls.length).toBe(gateCalls); // no code spent
+	});
+
+	it("a batch reserve against a chain past moved-out refuses; open and snapshotted may batch (SF3)", async () => {
+		for (const phase of ["created", "walked", "deleted"]) {
+			const h = harness({ chains: [chainFixture({ phase })] });
+			await expect(
+				h.call({
+					action: "reserve",
+					kind: "batch",
+					step: "delete",
+					scrubId: "scrub-1",
+					session: "sess-1",
+					scrubToken: "tok-1",
+					items: [{ owner: "example-org", repo: "repo" }]
+				})
+			).rejects.toThrow(new RegExp(`the chain at example-org\\/repo is in phase ${phase}, past moved-out`));
+			expect(h.readState().reservation).toBeNull();
+		}
+		for (const phase of ["open", "snapshotted", "moved-out"]) {
+			const h = harness({ chains: [chainFixture({ phase })] });
+			await h.call({
+				action: "reserve",
+				kind: "batch",
+				step: "delete",
+				scrubId: "scrub-1",
+				session: "sess-1",
+				scrubToken: "tok-1",
+				items: [{ owner: "example-org", repo: "repo" }]
+			});
+			expect(h.readState().reservation).not.toBeNull();
+		}
+	});
+
+	it("a second halt lands in haltMore and every gate refuses (M1)", async () => {
+		const h = harness({ grants: [grantFixture()] });
+		// The FIRST halt: the per-repo check fails (bucket 4) — lands on the primary slot.
+		(h.github.allIssues as ReturnType<typeof vi.fn>).mockResolvedValue({ count: 3, lowest: undefined });
+		await expect(
+			h.call({ action: "batch_draw", grantId: "grant-1", owner: "example-org", repo: "repo", session: "sess-1", scrubToken: "tok-1" })
+		).rejects.toThrow(/still has at least 3 issue/);
+		expect(h.readState().scrubs!["scrub-1"]!.chains[0]!.halt?.kind).toBe("batch-refused");
+		// The first halt dropped every ready item matching the repo; a NEW grant approved
+		// after the halt holds the item again. Its draw's ground has moved (the identity is
+		// id 99): bucket 3 fires and the SECOND halt lands in haltMore — the primary's
+		// batch-refused stays.
+		h.store.write({
+			...h.readState(),
+			grants: [
+				...h.readState().grants!,
+				grantFixture({
+					grantId: "grant-2",
+					items: [{ id: 11, name: "example-org/repo", status: "ready", destructionSet: READ_SET(), issueCount: 0 }]
+				})
+			]
+		});
+		(h.github.identity as ReturnType<typeof vi.fn>).mockResolvedValue({ id: 99, fullName: "example-org/repo" });
+		await expect(
+			h.call({ action: "batch_draw", grantId: "grant-2", owner: "example-org", repo: "repo", session: "sess-1", scrubToken: "tok-1" })
+		).rejects.toThrow(/is id 99, not the recorded 11/);
+		const chain = h.readState().scrubs!["scrub-1"]!.chains[0]!;
+		expect(chain.halt?.kind).toBe("batch-refused");
+		expect(chain.haltMore?.[0]!.kind).toBe("batch-identity");
+		// The gates read isHalted: the per-step delete reserve refuses through haltMore.
+		await expect(
+			h.call({ action: "reserve", kind: "delete", owner: "example-org", repo: "repo", session: "sess-1", scrubToken: "tok-1" })
+		).rejects.toThrow(/the chain is halted/);
+	});
+
+	it("a recreated repo at the name is not the chain's own repo — the batch refuses and the draw drops (M5's H6 backstop)", async () => {
+		// The reserve: the live id is not the chain's old id.
+		const h = harness({ chains: [chainFixture({ oldId: 11 })] });
+		(h.github.identity as ReturnType<typeof vi.fn>).mockResolvedValue({ id: 99, fullName: "example-org/repo" });
+		await expect(
+			h.call({
+				action: "reserve",
+				kind: "batch",
+				step: "delete",
+				scrubId: "scrub-1",
+				session: "sess-1",
+				scrubToken: "tok-1",
+				items: [{ owner: "example-org", repo: "repo" }]
+			})
+		).rejects.toThrow(/the live repo at example-org\/repo is id 99, not the chain's old id 11/);
+		// The draw: the same check drops the item before the DELETE.
+		const h2 = harness({
+			chains: [chainFixture({ oldId: 11 })],
+			grants: [grantFixture({ items: [{ id: 12, name: "example-org/repo", status: "ready", destructionSet: READ_SET(), issueCount: 0 }] })]
+		});
+		// The grant's item carries the RECREATED repo's id (12); the live id matches the
+		// item, so bucket 3 passes — bucket 4's H6 check is what catches the wrong repo.
+		(h2.github.identity as ReturnType<typeof vi.fn>).mockResolvedValue({ id: 12, fullName: "example-org/repo" });
+		await expect(
+			h2.call({ action: "batch_draw", grantId: "grant-1", owner: "example-org", repo: "repo", session: "sess-1", scrubToken: "tok-1" })
+		).rejects.toThrow(/the live repo at example-org\/repo is id 12, not the chain's old id 11/);
+		expect(h2.github.repoDelete as ReturnType<typeof vi.fn>).not.toHaveBeenCalled();
+		expect(h2.readState().grants![0]!.items[0]!.status).toBe("dropped");
+	});
+
+	it("a walk-capped destruction read refuses the draw (should-fix 2)", async () => {
+		const h = harness({ grants: [grantFixture()] });
+		// The live read capped: pullRequests is unknown — "not grown" cannot be proven.
+		(h.github.destructionSet as ReturnType<typeof vi.fn>).mockResolvedValue(READ_SET({ pullRequests: null }));
+		await expect(
+			h.call({ action: "batch_draw", grantId: "grant-1", owner: "example-org", repo: "repo", session: "sess-1", scrubToken: "tok-1" })
+		).rejects.toThrow(/destruction read hit the walk cap — pullRequests is unknown/);
+		expect(h.readState().grants![0]!.items[0]!.status).toBe("dropped");
+	});
+
+	it("a chain created between the approve and the draw blocks the open draw (SF5)", async () => {
+		// The batch open is approved; a chain at the repo appears in ANOTHER scrub; the
+		// draw's one-chain re-check spans all scrubs and refuses before the chain is written.
+		const h = harness({ chains: [] });
+		await h.call({
+			action: "reserve",
+			kind: "batch",
+			step: "open",
+			scrubId: "scrub-1",
+			session: "sess-1",
+			scrubToken: "tok-1",
+			items: [{ owner: "example-org", repo: "repo" }]
+		});
+		const reservationId = h.readState().reservation!.id;
+		const approve = (await h.callFull({
+			action: "batch_approve",
+			reservationId,
+			otp: "123456",
+			session: "sess-1",
+			scrubToken: "tok-1"
+		})) as { result: { grantId: string } };
+		const grantId = approve.result.grantId;
+		// A chain at the repo appears in the grant's OWN scrub (a per-step open ran between
+		// the approve and the draw). A FOREIGN scrub's chain is caught earlier by bucket
+		// 3's foreign-chain check (it revokes); this is the one-chain re-check's own catch.
+		h.store.write({
+			...h.readState(),
+			scrubs: {
+				...h.readState().scrubs,
+				"scrub-1": {
+					...h.readState().scrubs!["scrub-1"]!,
+					chains: [chainFixture({ oldId: 11, phase: "open" })]
+				}
+			}
+		});
+		await expect(
+			h.call({ action: "batch_draw", grantId, owner: "example-org", repo: "repo", session: "sess-1", scrubToken: "tok-1" })
+		).rejects.toThrow(/already has an unfinished scrub chain — one unfinished chain per repo/);
+		// The injected chain is still the only one: the draw wrote nothing of its own.
+	});
+
 	it("session_status shows the caller's grants with each item's status and reason (§3c)", async () => {
 		const h = harness({
 			grants: [

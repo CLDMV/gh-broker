@@ -370,6 +370,64 @@ describe("the root-side scrub CLI (design #291 §3c/§4c)", () => {
 		expect(chain2.halt).toBeNull(); // the shift recovery unhalted the chain
 	});
 
+	it("resume --after-batch promotes an accumulated create-unproven halt (M2, second order)", async () => {
+		// The batch-identity halt is the primary and the create-unproven halt accumulated:
+		// --after-batch removes the batch reason and promotes create-unproven — the chain
+		// stays halted for the PC recovery.
+		const h = harness({
+			...emptyScrubState(T0),
+			scrubs: {
+				"scrub-1": {
+					scrubId: "scrub-1",
+					tokenHash: hashToken("tok-1"),
+					holdingLock: null,
+					chains: [
+						chainFixture({
+							halt: { at: iso(T0), reason: "the repo at the name is id 99 (batch-identity)", kind: "batch-identity", grantId: "grant-1" },
+							haltMore: [{ at: iso(T0), reason: "the create is attempted and not proven (PC)", kind: "squat", label: "create-unproven" }]
+						})
+					]
+				}
+			},
+			grants: []
+		} as unknown as ScrubState);
+		(h.deps.identity as ReturnType<typeof vi.fn>).mockResolvedValue({ id: 11, fullName: "example-org/repo" });
+		const code = await scrubCommand("resume", ["example-org/repo", "--after-batch"], h.config, h.deps);
+		expect(code).toBe(0);
+		const chain = readScrubFile(h.statePath).state.scrubs!["scrub-1"]!.chains[0]!;
+		expect(chain.halt?.label).toBe("create-unproven"); // promoted to the primary
+		expect(chain.haltMore ?? []).toHaveLength(0);
+	});
+
+	it("resume --after-squat promotes an accumulated batch halt (M2)", async () => {
+		// The squatter halt is the primary (the repo at the name is gone) and a
+		// batch-refused halt accumulated: --after-squat clears the squat recovery and
+		// promotes the batch reason — the chain stays halted for --after-batch.
+		const h = harness({
+			...emptyScrubState(T0),
+			scrubs: {
+				"scrub-1": {
+					scrubId: "scrub-1",
+					tokenHash: hashToken("tok-1"),
+					holdingLock: null,
+					chains: [
+						chainFixture({
+							halt: { at: iso(T0), reason: "a squatter holds the name", kind: "squat" },
+							haltMore: [{ at: iso(T0), reason: "the repo still has issues (batch-refused)", kind: "batch-refused", grantId: "grant-1" }]
+						})
+					]
+				}
+			},
+			grants: []
+		} as unknown as ScrubState);
+		(h.deps.identity as ReturnType<typeof vi.fn>).mockResolvedValue(undefined); // the repo is gone
+		const code = await scrubCommand("resume", ["example-org/repo", "--after-squat"], h.config, h.deps);
+		expect(code).toBe(0);
+		const chain = readScrubFile(h.statePath).state.scrubs!["scrub-1"]!.chains[0]!;
+		expect(chain.halt?.kind).toBe("batch-refused"); // promoted to the primary
+		expect(chain.haltMore ?? []).toHaveLength(0);
+	});
+
 	it("resume --after-batch refuses a chain with no batch halt", async () => {
 		const h = harness({
 			...emptyScrubState(T0),
