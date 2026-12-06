@@ -1053,7 +1053,7 @@ export class ScrubService implements ScrubVerbs {
 					this.writeChain(state, scrub.scrubId, {
 						...chain2,
 						phase: "deleted",
-						delete: { attempted: chain2.delete.attempted, confirmed: iso(this.now()) }
+						delete: { attempted: chain2.delete.attempted, confirmed: iso(this.now()), retries: chain2.delete.retries }
 					});
 				});
 				await this.writeMarker(() => this.markerPhaseContent(scrub.scrubId));
@@ -1361,6 +1361,7 @@ export class ScrubService implements ScrubVerbs {
 		// The slot state, checked before the reads too: a batch takes the single global
 		// slot like any reservation (§3c).
 		this.checkSlotFree(this.mustRead(), caller);
+		const tokenHash = hashToken(token);
 		// An existing scrubId must match this scrub token (the same token-hash check as
 		// §3b); a NEW scrubId is registered at batch_approve, not here.
 		const pre = this.mustRead();
@@ -1431,6 +1432,16 @@ export class ScrubService implements ScrubVerbs {
 						`item ${i + 1}: ${fullName} already has an unfinished scrub chain (scrub ${clash?.scrubId}, phase ${clash?.chain.phase}) — one unfinished chain per repo. Nothing was reserved.`,
 						{ scrub: { action: "reserve" } }
 					);
+				}
+				// §3c: a first open (per-step or batch) for another scrub is refused while the
+				// repo is a ready item in any live grant of a different scrub.
+				for (const grant of pre.grants) {
+					if (!grantLive(grant, preNow) || grant.tokenHash === tokenHash) continue;
+					if (grant.items.some((it) => it.status === "ready" && it.id === identity.id))
+						throw new ScrubRefusal(
+							`item ${i + 1}: ${fullName} (id ${identity.id}) is a ready item in a live grant of scrub ${grant.scrubId} — a first open for another scrub is refused while that grant holds it. Nothing was reserved.`,
+							{ scrub: { action: "reserve" } }
+						);
 				}
 			} else {
 				const others = found.filter((f) => f.scrubId !== scrubId);
@@ -1544,7 +1555,6 @@ export class ScrubService implements ScrubVerbs {
 				...(entry.packages !== undefined ? { packages: entry.packages } : {})
 			});
 		}
-		const tokenHash = hashToken(token);
 		const claimed = await this.store.run(() => {
 			let state = this.mustRead();
 			state = this.lapse(state);
@@ -1662,6 +1672,7 @@ export class ScrubService implements ScrubVerbs {
 				scrub: { action }
 			});
 		const r = pre.state.reservation;
+		const preNow = this.effectiveNow(pre.state);
 		const pendingContext: ScrubAudit = r
 			? {
 					action,
@@ -1725,6 +1736,17 @@ export class ScrubService implements ScrubVerbs {
 				return refuse(
 					`item ${i + 1} (${item.name}): the destruction set has grown since the reserve — the code was for the list as it stood`
 				);
+			// §3c: a first open (per-step or batch) for another scrub is refused while the
+			// repo is a ready item in any live grant of a different scrub — the ground can
+			// move between the reserve and the approve.
+			if (r.step === "open")
+				for (const g of pre.state.grants) {
+					if (!grantLive(g, preNow) || g.tokenHash === r.tokenHash) continue;
+					if (g.items.some((it) => it.status === "ready" && it.id === item.id))
+						return refuse(
+							`item ${i + 1} (${item.name}, id ${item.id}) is a ready item in a live grant of scrub ${g.scrubId} — a first open for another scrub is refused while that grant holds it`
+						);
+				}
 			// The item's chain, if one exists, in THIS scrub (every item belongs to one
 			// scrub): not halted, and no unproven create (PC).
 			const chain = this.findUnfinishedChain(
@@ -2083,7 +2105,6 @@ export class ScrubService implements ScrubVerbs {
 		const bucket4 = async (why: string): Promise<never> => {
 			await this.store.run(() => {
 				const state = this.mustRead();
-				const now = this.effectiveNow(state);
 				const halt: HaltRecord = { at: iso(this.now()), reason: why, kind: "batch-refused", grantId, item: `${item.name} (id ${item.id})` };
 				let scrubs = state.scrubs;
 				if (chain) {
@@ -2107,7 +2128,10 @@ export class ScrubService implements ScrubVerbs {
 							: i
 					)
 				}));
-				this.store.write({ ...state, grants, scrubs, cooldownUntilMs: now });
+				// No cooldown write here (BR review item 2): a bucket-4 refusal is not a code
+				// spend — a cooldown an H2 void started seconds ago must keep running, and the
+				// spread below preserves it.
+				this.store.write({ ...state, grants, scrubs });
 			});
 			throw new ScrubRefusal(`${why} The item is dropped and its chain is halted batch-refused; the rest of the batch carries on.`, {
 				scrub: context
@@ -2122,6 +2146,15 @@ export class ScrubService implements ScrubVerbs {
 				.flatMap((s) => s.chains)
 				.find((c) => this.isLiveChain(c) && (c.oldId === item.id || c.oldName.toLowerCase() === item.name.toLowerCase()));
 			if (anyChain) return await bucket4(`${item.name} already has an unfinished scrub chain — one unfinished chain per repo`);
+			// §3c: a first open for another scrub is refused while the repo is a ready item
+			// in any live grant of a different scrub.
+			const held = pre.state.grants.find(
+				(g) => grantLive(g, preNow) && g.tokenHash !== grant.tokenHash && g.items.some((it) => it.status === "ready" && it.id === item.id)
+			);
+			if (held)
+				return await bucket4(
+					`${item.name} is a ready item in a live grant of scrub ${held.scrubId} — a first open for another scrub is refused while that grant holds it`
+				);
 			const scrubRec = pre.state.scrubs[grant.scrubId];
 			if (scrubRec?.holdingLock === null) {
 				const otherLock = Object.values(pre.state.scrubs).find((s) => s.holdingLock !== null && s.tokenHash !== grant.tokenHash);
@@ -4381,7 +4414,7 @@ export class ScrubService implements ScrubVerbs {
 					this.writeChain(state, scope.scrub.scrubId, {
 						...chain2,
 						phase: "deleted",
-						delete: { attempted: chain2.delete.attempted, confirmed: iso(this.now()) }
+						delete: { attempted: chain2.delete.attempted, confirmed: iso(this.now()), retries: chain2.delete.retries }
 					});
 				});
 				// Item 8: abort's confirm rewrites the holding marker, like every other confirm path.
@@ -4732,7 +4765,7 @@ export class ScrubService implements ScrubVerbs {
 					this.writeChain(state, scrub.scrubId, {
 						...chain2,
 						phase: "deleted",
-						delete: { attempted: chain2.delete.attempted, confirmed: iso(this.now()) }
+						delete: { attempted: chain2.delete.attempted, confirmed: iso(this.now()), retries: chain2.delete.retries }
 					});
 				});
 				await this.writeMarker(() => this.markerPhaseContent(scrub.scrubId));
@@ -4774,7 +4807,7 @@ export class ScrubService implements ScrubVerbs {
 						...scrub2,
 						chains: scrub2.chains.map((c) =>
 							this.isLiveChain(c) && c.oldId === r.repoId
-								? { ...c, delete: { attempted: iso(this.now()), confirmed: c.delete.confirmed } }
+								? { ...c, delete: { attempted: iso(this.now()), confirmed: c.delete.confirmed, retries: c.delete.retries } }
 								: c
 						)
 					}
@@ -4901,7 +4934,11 @@ export class ScrubService implements ScrubVerbs {
 						...scrub2,
 						chains: scrub2.chains.map((c) =>
 							this.isLiveChain(c) && c.oldId === r.repoId
-								? { ...c, phase: "deleted", delete: { attempted: c.delete.attempted, confirmed: iso(this.now()) } }
+								? {
+										...c,
+										phase: "deleted",
+										delete: { attempted: c.delete.attempted, confirmed: iso(this.now()), retries: c.delete.retries }
+									}
 								: c
 						)
 					}

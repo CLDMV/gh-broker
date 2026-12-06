@@ -493,6 +493,37 @@ describe("the consuming reserves", () => {
 		expect(chain.delete.confirmed).toBeNull(); // the record stays attempted
 	});
 
+	it("a consume's failed delete keeps the retry counter — a third reserve is refused (BR review item 3)", async () => {
+		// The crash path's one retry: the reserve on an attempted, unconfirmed chain bumps
+		// retries to 1; the consume's delete then FAILS (the repo is still there), and the
+		// record stays attempted with the counter carried. A third reserve hits the
+		// one-retry gate — root's recovery, never a second self-serve retry.
+		const h = harness(chainFixture({ delete: { attempted: iso(T0), confirmed: null, retries: 0 } }));
+		(h.github.identity as ReturnType<typeof vi.fn>).mockResolvedValue({ id: 11, fullName: "example-org/repo" });
+		// Reserve 1: the one retry (the repo is still there) — the counter bumps to 1.
+		await h.call({ action: "reserve", kind: "delete", owner: "example-org", repo: "repo", session: "sess-1", scrubToken: "tok-1" });
+		const r1 = h.readState();
+		const chain1 = r1.scrubs!["scrub-1"]!.chains[0]!;
+		expect(chain1.delete.retries).toBe(1);
+		const reservationId = r1.reservation!.id;
+		// The consume's delete FAILS: the repo is still there after the DELETE.
+		(h.github.repoDelete as ReturnType<typeof vi.fn>).mockRejectedValue(new Error("500 boom"));
+		await expect(h.call({ action: "repo_delete", reservationId, otp: "123456", session: "sess-1", scrubToken: "tok-1" })).rejects.toThrow(
+			/the delete failed \(500 boom\) — the repo is still there/
+		);
+		const chain2 = h.readState().scrubs!["scrub-1"]!.chains[0]!;
+		expect(chain2.delete.attempted).not.toBeNull();
+		expect(chain2.delete.confirmed).toBeNull();
+		expect(chain2.delete.retries).toBe(1); // the counter survived the consume's writes
+		// Reserve 3: the one-retry gate refuses. The failed consume voided its reservation,
+		// so the cooldown has to pass first.
+		h.clock.t += 150_000;
+		(h.github.identity as ReturnType<typeof vi.fn>).mockResolvedValue({ id: 11, fullName: "example-org/repo" });
+		await expect(
+			h.call({ action: "reserve", kind: "delete", owner: "example-org", repo: "repo", session: "sess-1", scrubToken: "tok-1" })
+		).rejects.toThrow(/the delete was already retried once with the repo still there/);
+	});
+
 	it("the reserve's coverage proof refuses a malformed recorded name (round-17 must-fix 2)", async () => {
 		const h = harness(chainFixture({ oldName: "malformed", delete: { attempted: null, confirmed: null } }));
 		// The reserve's pre-delete coverage proof reads the chain's recorded name — a

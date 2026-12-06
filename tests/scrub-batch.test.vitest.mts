@@ -209,7 +209,7 @@ function harness(seed: { chains?: Array<Record<string, unknown>>; grants?: Array
 			scrubId: "scrub-2",
 			tokenHash: hashToken("tok-2"),
 			holdingLock: null,
-			chains: [(seed.chains ?? [chainFixture()])[0] as never]
+			chains: (seed.chains ?? [chainFixture()]) as never
 		};
 	const state: ScrubState = {
 		version: 1,
@@ -557,6 +557,52 @@ describe("the batched reservations (design #291 §3c)", () => {
 		expect(h.readState().reservation).not.toBeNull();
 	});
 
+	it("a batch open for a repo that is a ready item in another scrub's live grant is refused (BR review item 1)", async () => {
+		// §3c: a first open — per-step or batch — for another scrub is refused while the
+		// repo is a ready item in any live grant of a different scrub. A ready item in a
+		// DIFFERENT step's grant (a delete grant): the same-step readyKeys check does not
+		// see it, so the cross-scrub first-open refusal is what stops the batch.
+		const h = harness({
+			chains: [], // no chain yet — the grant alone is what holds the repo
+			secondScrub: true,
+			grants: [grantFixture({ items: [{ id: 11, name: "example-org/repo", status: "ready", destructionSet: READ_SET(), issueCount: 0 }] })]
+		});
+		(h.github.identity as ReturnType<typeof vi.fn>).mockResolvedValue({ id: 11, fullName: "example-org/repo" });
+		(h.github.destructionSet as ReturnType<typeof vi.fn>).mockResolvedValue(
+			READ_SET({
+				forks: 0,
+				pullRequests: 1,
+				discussions: 0,
+				wiki: false,
+				projects: 0,
+				releases: 0,
+				releaseAssets: 0,
+				packages: 0,
+				pages: false,
+				actionsArtifacts: 0,
+				securityAdvisories: 0,
+				secrets: { repo: 0, environment: 0, dependabot: 0, codespaces: 0 },
+				deployKeys: 0,
+				stars: 1,
+				watchers: 2
+			})
+		);
+		await expect(
+			h.call({
+				action: "reserve",
+				kind: "batch",
+				step: "open",
+				scrubId: "scrub-2",
+				session: "sess-2",
+				scrubToken: "tok-2",
+				items: [{ owner: "example-org", repo: "repo" }]
+			})
+		).rejects.toThrow(
+			/item 1: example-org\/repo \(id 11\) is a ready item in a live grant of scrub scrub-1 — a first open for another scrub is refused/
+		);
+		expect(h.readState().reservation).toBeNull(); // nothing was reserved
+	});
+
 	it("a first open for a repo that is a ready item in another scrub's live grant is refused", async () => {
 		// The repo is ready in scrub-1's open grant; a first open for scrub-2 is refused.
 		const h = harness({
@@ -643,6 +689,24 @@ describe("the batched reservations (design #291 §3c)", () => {
 			})
 		).rejects.toThrow(/not visible in a complete owner list/);
 		expect(h.readState().reservation).toBeNull(); // nothing recorded
+	});
+
+	it("a bucket-4 refusal during a live cooldown leaves the cooldown running (BR review item 2)", async () => {
+		// A bucket-4 draw refusal spends no code, so it must not truncate a cooldown an
+		// earlier void started: the swap it was meant to block stays blocked.
+		const h = harness({
+			chains: [chainFixture({ delete: { attempted: iso(T0), confirmed: null, retries: 1 } })],
+			grants: [grantFixture()]
+		});
+		// A running cooldown, as an H2 void would have started.
+		h.store.write({ ...h.readState(), cooldownUntilMs: T0 + 60_000 });
+		// The draw's per-repo check fails: the repo still has issues (bucket 4).
+		(h.github.allIssues as ReturnType<typeof vi.fn>).mockResolvedValue({ count: 3, lowest: undefined });
+		await expect(
+			h.call({ action: "batch_draw", grantId: "grant-1", owner: "example-org", repo: "repo", session: "sess-1", scrubToken: "tok-1" })
+		).rejects.toThrow(/still has at least 3 issue\(s\).*The item is dropped and its chain is halted batch-refused/);
+		// The cooldown the earlier void started still runs, untruncated.
+		expect(h.readState().cooldownUntilMs).toBe(T0 + 60_000);
 	});
 
 	it("a fork deleted and another created between reserve and approve voids the consume (BR loop item 4)", async () => {
