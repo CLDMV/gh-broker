@@ -55,15 +55,22 @@ describe("the owner repo list routes (round-DC)", () => {
 				fake.repo("example-org/one");
 				fake.repo("example-org/two");
 				fake.repo("scrub-bot/own-repo");
-				// The org route: GET /orgs/example-org/repos?type=all — both org repos, private
-				// included, and NOT the user-owned one.
-				const org = await fetch(`${fake.url.api}/orgs/example-org/repos?type=all&per_page=1&page=1`);
-				const orgRows = (await org.json()) as Array<{ id: number; full_name: string; private: boolean }>;
-				expect(orgRows.map((r) => r.full_name).sort()).toEqual(["example-org/one", "example-org/two"]);
-				expect(orgRows.every((r) => r.private === true)).toBe(true); // private repos included
-				// The second page is empty: the list is complete at one page of one.
-				const orgPage2 = await fetch(`${fake.url.api}/orgs/example-org/repos?type=all&per_page=1&page=2`);
-				expect(await orgPage2.json()).toEqual([]);
+				// The org route: GET /orgs/example-org/repos?type=all — paginated (per_page 1
+				// makes every page one row), private included, and NOT the user-owned one.
+				const page1 = (await (await fetch(`${fake.url.api}/orgs/example-org/repos?type=all&per_page=1&page=1`)).json()) as Array<{
+					id: number;
+					full_name: string;
+					private: boolean;
+				}>;
+				expect(page1.map((r) => r.full_name)).toEqual(["example-org/one"]);
+				expect(page1.every((r) => r.private === true)).toBe(true); // private repos included
+				const page2 = (await (await fetch(`${fake.url.api}/orgs/example-org/repos?type=all&per_page=1&page=2`)).json()) as Array<{
+					full_name: string;
+				}>;
+				expect(page2.map((r) => r.full_name)).toEqual(["example-org/two"]);
+				// The third page is empty: the list is complete.
+				const page3 = await fetch(`${fake.url.api}/orgs/example-org/repos?type=all&per_page=1&page=3`);
+				expect(await page3.json()).toEqual([]);
 				// The user route: GET /user/repos?affiliation=owner — the authenticated owner's
 				// own repos only.
 				const user = await fetch(`${fake.url.api}/user/repos?affiliation=owner`);
