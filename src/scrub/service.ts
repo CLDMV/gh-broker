@@ -4033,6 +4033,12 @@ export class ScrubService implements ScrubVerbs {
 		// moved between them — fail closed, never adopt against a stale id (round-4 finding 2).
 		if (facts.id !== identity.id) throw await halt(`the repo at the name moved between the reads (id ${identity.id} then ${facts.id})`);
 		const attempts = chain.create.attempts ?? [];
+		// Round-10 L5: a raced adoption that finds the winner's marker leaves exactly the
+		// same state as a call recovering its own slow attempt after a 422 — the two cases
+		// are indistinguishable by state, and the adopted repo always carries this chain's
+		// own marker (never a squatter's). This is accepted under the single-writer guard:
+		// the in-process createInFlight set serializes concurrent calls, and the durable
+		// compare-and-set is the second line.
 		const attempt = attempts.find((a) => facts.description === `repo-scrub create ${chain.oldName} ${a.nonce}`);
 		if (!attempt)
 			throw await halt(
