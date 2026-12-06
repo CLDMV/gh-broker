@@ -213,45 +213,75 @@ describe("the crash test (design #291 §9)", () => {
 		}
 	});
 
-	it("same-length owner-list walks that disagree stay unconfirmed (round-13 item 7)", { timeout: 120_000 }, async () => {
-		const c = await startCase({});
+	it("same-length owner-list walks that disagree stay unconfirmed through the broker (round-14 item 1)", { timeout: 180_000 }, async () => {
+		const c = await startCase({ GH_BROKER_SCRUB_CRASH_AT: "delete-attempted" });
 		try {
-			// The fake's walk-shift knob: during the FIRST walk a different repo slides into
-			// the org list, so the two walks have the same length but different id sets —
-			// the old id can slide across a page boundary, and equal lengths are not proof.
-			// A length-only compare (m07) would confirm here.
+			// The POST-DELETE confirmation path: the delete is consumed (the DELETE lands, so
+			// the repo is gone from the owner list), the crash point leaves the record
+			// attempted, and the recovery reserve's follow-up walks the owner list twice.
+			await driveToDeleted(c);
+			const reserveStep = await call(c.client!, "reserve", {
+				kind: "delete",
+				owner: "example-org",
+				repo: "example-repo",
+				session: SESSION,
+				scrubToken: SCRUB_TOKEN
+			});
+			expect(reserveStep.ok, `reserve refused: ${reserveStep.ok ? "" : reserveStep.error}`).toBe(true);
+			const reservationId = String(
+				((reserveStep.result as { detail?: { reservation?: { id?: string } } }).detail?.reservation as { id?: string } | undefined)?.id ??
+					""
+			);
+			void c.client!.call("scrub", {
+				action: "repo_delete",
+				reservationId,
+				session: SESSION,
+				scrubToken: SCRUB_TOKEN,
+				otp: scrubCode(SCRUB_SEED)
+			});
+			await waitFor((dir) => (chainOf(dir).chain.delete as Record<string, unknown> | undefined)?.attempted !== null, c.dir);
+			await c.daemon!.kill();
+			// The list is paged one repo per page (round-14 item 1: the per_page cap), the
+			// old repo is gone from it, and row 0 is replaced on every odd walk — so the two
+			// follow-up walks have the same LENGTH but different id sets. A length-only
+			// compare (m07) would read them as the same list and confirm a delete whose
+			// original still exists.
+			c.fake.listPerPageCap = 1;
 			c.fake.shiftOnFirstWalk = true;
-			const opened = await openChain({ fake: c.fake, daemon: c.daemon!, client: c.client!, scrubSeed: SCRUB_SEED });
-			expect(opened.opened.ok).toBe(true);
-			// A delete reserve needs the chain in moved-out.
-			const out = await call(c.client!, "issue_transfer_out", { scrubToken: SCRUB_TOKEN });
-			if (!out.ok) throw new Error(`issue_transfer_out refused: ${out.error}`);
-			// The old repo is gone from the list (the original was renamed away), and the
-			// shift puts a different id in the FIRST walk: both walks read absent, both have
-			// the same length, and only the id sets differ — equal lengths are not proof.
-			c.fake.removeRepo("example-org/example-repo");
-			// The open chain's spent reservation holds the slot until its expiry, then the
-			// cooldown runs — the reserve retries until the slot frees (1 s in the harness).
-			let step;
-			const deadline = Date.now() + 60_000;
-			while (true) {
-				step = await call(c.client!, "reserve", {
-					kind: "delete",
-					owner: "example-org",
-					repo: "example-repo",
-					session: SESSION,
-					scrubToken: SCRUB_TOKEN
-				});
-				if (step.ok || !/cooling down/i.test(String(step.error)) || Date.now() > deadline) break;
-				await new Promise((r) => setTimeout(r, 1_000));
+			await c.client!.close();
+			const daemon2 = spawnDaemon({ dir: c.dir, env: daemonEnv(c.dir), fakeApi: c.fake.url.api });
+			try {
+				await awaitSockets(daemon2);
+				const client2 = new SocketClient();
+				await client2.connect(daemon2.sockets.repo);
+				// The open chain's spent reservation holds the slot until its expiry, then the
+				// cooldown runs — the reserve retries until the slot frees (1 s in the harness).
+				let step;
+				const deadline = Date.now() + 60_000;
+				while (true) {
+					step = await call(client2, "reserve", {
+						kind: "delete",
+						owner: "example-org",
+						repo: "example-repo",
+						session: SESSION,
+						scrubToken: SCRUB_TOKEN
+					});
+					if (step.ok || !/cooling down|already pending/i.test(String(step.error)) || Date.now() > deadline) break;
+					await new Promise((r) => setTimeout(r, 1_000));
+				}
+				expect(step.ok).toBe(false);
+				expect(String(step.error)).toMatch(/could not be shown complete|not visible in a complete owner list/);
+				// The record stays attempted: the walks disagreed, so nothing was confirmed.
+				const chain = chainOf(c.dir).chain as { delete?: { attempted?: string | null; confirmed?: string | null } };
+				expect(chain.delete?.confirmed).toBeNull();
+				await client2.close();
+			} finally {
+				await daemon2.kill();
 			}
-			expect(step.ok).toBe(false);
-			expect(step.error).toMatch(/could not be shown complete|not visible in a complete owner list/);
 		} finally {
 			await stopCase(c);
 		}
 	});
-
 	it("the delete coverage proves the user route for the token's own repos (round-13 item 5b)", { timeout: 120_000 }, async () => {
 		const c = await startCase({});
 		try {

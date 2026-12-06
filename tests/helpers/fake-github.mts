@@ -147,10 +147,13 @@ export class FakeGitHub {
 	/** Round-12 item 3: when set, the org list's Nth page answers 500 — a later page
 	 * failing must read as incomplete, never as absent. */
 	failOrgListPage: number | undefined = undefined;
-	/** Round-13 item 7: when set, a different repo slides into the org list during the
-	 * FIRST walk, so two walks can agree on length while disagreeing on ids — the old id
-	 * can slide across a page boundary. */
+	/** Round-13 item 7: when set, the org list's row 0 is REPLACED with a shifted-in repo
+	 * on every odd walk (1st, 3rd, …) — so two walks can carry different id sets while
+	 * their lengths agree. A length-only compare (m07) would read them as the same list. */
 	shiftOnFirstWalk = false;
+	/** Round-14 item 1: the per_page the org list route honours, capped — set it small
+	 * (1 or 2) so a broker walk runs several pages over a short list. */
+	listPerPageCap: number | undefined = undefined;
 	private orgListWalk = 0;
 	readonly orgSecrets = {
 		actions: [] as Array<{ name: string; repos: number[] }>,
@@ -441,7 +444,10 @@ export class FakeGitHub {
 			if (query.get("type") !== "all") return { status: 422, body: { message: "type must be all" } };
 			const org = seg(1).toLowerCase();
 			const page = Math.max(1, Number(query.get("page") ?? "1") || 1);
-			const perPage = Math.max(1, Number(query.get("per_page") ?? "30") || 30);
+			let perPage = Math.max(1, Number(query.get("per_page") ?? "30") || 30);
+			// Round-14 item 1: the broker's per_page honoured but capped, so a short list
+			// still walks several pages when the test sets the cap.
+			if (this.listPerPageCap !== undefined) perPage = Math.min(perPage, this.listPerPageCap);
 			if (page === 1) this.orgListWalk++;
 			let rows = [...this.repos.values()].filter((r) => r.owner.toLowerCase() === org);
 			if (this.shiftOnFirstWalk && this.orgListWalk % 2 === 1 && rows.length > 0) {

@@ -389,8 +389,10 @@ describe("the consuming reserves", () => {
 		});
 		const args = await h.reserveConsuming("delete", { owner: "other-user", repo: "repo" });
 		(h.github.ownerRepoList as ReturnType<typeof vi.fn>).mockResolvedValue([{ id: 11, fullName: "other-user/renamed-repo" }]);
+		// The reserve's crash path took the one retry (the repo was still there), so the
+		// consume's crash read sees the retry already spent (round-14 item 3).
 		await expect(h.call(args)).rejects.toThrow(
-			/the owner's repo list still shows the old id.*reserve again under `other-user\/renamed-repo`/
+			/the owner's repo list still shows the old id.*the retry is already spent.*the recovery now needs root/
 		);
 		expect(h.github.ownerRepoList).toHaveBeenCalledWith("other-user", false); // the user route
 		const chain = h.readState().scrubs!["scrub-1"]!.chains[0]!;
@@ -438,6 +440,19 @@ describe("the consuming reserves", () => {
 		expect(chain.delete.confirmed).toBeNull(); // the record stays attempted
 	});
 
+	it("a spent retry changes the crash read's advice to root (round-14 item 3)", async () => {
+		const h = harness(chainFixture({ delete: { attempted: iso(T0), confirmed: null, retries: 1 } }));
+		// With delete.retries already 1, a fresh per-step reserve refuses at the one-retry
+		// gate — the advice must say so and name root, not "reserve again under <name>".
+		(h.github.identity as ReturnType<typeof vi.fn>).mockResolvedValue(undefined); // the name is gone
+		(h.github.ownerRepoList as ReturnType<typeof vi.fn>).mockResolvedValue([{ id: 11, fullName: "example-org/renamed-repo" }]);
+		await expect(
+			h.call({ action: "reserve", kind: "delete", owner: "example-org", repo: "repo", session: "sess-1", scrubToken: "tok-1" })
+		).rejects.toThrow(/the retry is already spent.*the recovery now needs root/);
+		const chain = h.readState().scrubs!["scrub-1"]!.chains[0]!;
+		expect(chain.delete.confirmed).toBeNull(); // the record stays attempted
+	});
+
 	it("the renamed-and-squatted recovery: the name 404s while the old id is still in the owner list — the record stays attempted (round-DC)", async () => {
 		const h = harness(chainFixture({ delete: { attempted: iso(T0), confirmed: null } }));
 		// The original was renamed and a squatter took the old name; the squatter was
@@ -466,10 +481,12 @@ describe("the consuming reserves", () => {
 			seq++;
 			return seq <= 1 ? { id: 11, fullName: "example-org/repo" } : undefined; // the §5 read sees the repo; the crash read finds the name gone
 		});
-		// The owner list still shows the old id, under the original's current name.
+		// The owner list still shows the old id, under the original's current name. The
+		// reserve's crash path took the design's one retry (the repo was still there), so
+		// the consume's crash read sees the retry already spent (round-14 item 3).
 		(h.github.ownerRepoList as ReturnType<typeof vi.fn>).mockResolvedValue([{ id: 11, fullName: "example-org/renamed-repo" }]);
 		await expect(h.call(args)).rejects.toThrow(
-			/the owner's repo list still shows the old id.*reserve again under `example-org\/renamed-repo`/
+			/the owner's repo list still shows the old id.*the retry is already spent.*the recovery now needs root/
 		);
 		const chain = h.readState().scrubs!["scrub-1"]!.chains[0]!;
 		expect(chain.delete.confirmed).toBeNull(); // the record stays attempted
@@ -664,7 +681,10 @@ describe("repo_delete", () => {
 				: []
 		);
 		await expect(h.call(args)).rejects.toThrow(
-			/the delete landed, but the delete's outcome is not settled: the owner's repo list still shows the old id/
+			// Round-14 item 2: the id hit here is the JUST-DELETED repo, so the follow-up
+			// keeps round 12's wording — never "reserve again under <name> — the design's
+			// one retry", which would suggest the original still exists.
+			/the delete landed, but the delete's outcome is not settled: the owner's repo list still shows the old id — the record stays attempted, unconfirmed; the recovery is a fresh delete reserve, whose crash read re-checks/
 		);
 		let chain = h.readState().scrubs!["scrub-1"]!.chains[0]!;
 		expect(chain.delete.confirmed).toBeNull(); // the record stays attempted
