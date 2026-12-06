@@ -973,9 +973,10 @@ export class ScrubService implements ScrubVerbs {
 				// been renamed and a squatter removed. The confirm needs the old id ABSENT
 				// from the owner's complete repo list.
 				const listed = await this.ownerListHas(owner, chainByName.oldId, chainByName.ownerType);
+				const retrySpent = (chainByName.delete.retries ?? 0) >= 1;
 				if (!(listed.complete && !listed.present))
 					throw new ScrubRefusal(
-						`${this.unconfirmedDeleteWhy(listed.present, listed.complete, listed.capHit, listed.currentFullName)} — before treating a delete confirmed after a crash as final, check the original wasn't transferred. Nothing was reserved.`,
+						`${this.unconfirmedDeleteWhy(listed.present, listed.complete, listed.capHit, retrySpent ? undefined : listed.currentFullName, retrySpent)} — before treating a delete confirmed after a crash as final, check the original wasn't transferred. Nothing was reserved.`,
 						{ scrub: { action: "reserve", scrubId: scrub.scrubId, chain: chainByName.oldName, target: fullName } }
 					);
 				await this.store.run(() => {
@@ -1877,7 +1878,7 @@ export class ScrubService implements ScrubVerbs {
 	 * the list could not be shown complete (a failed page, a rate limit, the cap), the
 	 * answer is "unconfirmed, retry". Root's retire is NOT the recovery anywhere a fresh
 	 * reserve can still work. */
-	private unconfirmedDeleteWhy(present: boolean, complete: boolean, capHit = false, currentFullName?: string): string {
+	private unconfirmedDeleteWhy(present: boolean, complete: boolean, capHit = false, currentFullName?: string, retrySpent = false): string {
 		const list = capHit
 			? "has more than 1000 repos — too many to prove coverage"
 			: complete
@@ -1885,8 +1886,9 @@ export class ScrubService implements ScrubVerbs {
 					? "still shows the old id"
 					: "does not show the old id"
 				: "could not be shown complete";
-		const how =
-			complete && present && currentFullName
+		const how = retrySpent
+			? "the retry is already spent — the delete was already retried once with the repo still there, and a fresh per-step reserve refuses a second retry; the recovery now needs root"
+			: complete && present && currentFullName
 				? `the recovery is to reserve again under \`${currentFullName}\` — the design's one retry`
 				: "the recovery is a fresh delete reserve, whose crash read re-checks";
 		return `the delete's outcome is not settled: the owner's repo list ${list} — the record stays attempted, unconfirmed; ${how}`;
@@ -2918,9 +2920,10 @@ export class ScrubService implements ScrubVerbs {
 				// Round-DC: the name 404s, but the NAME is not proof — the confirm needs the
 				// old id absent from the owner's complete repo list.
 				const listed = await this.ownerListHas(scope.chain.oldName.split("/")[0]!, scope.chain.oldId, scope.chain.ownerType);
+				const retrySpent = (scope.chain.delete.retries ?? 0) >= 1;
 				if (!(listed.complete && !listed.present))
 					throw new ScrubRefusal(
-						`${this.unconfirmedDeleteWhy(listed.present, listed.complete, listed.capHit, listed.currentFullName)} — before treating a delete confirmed after a crash as final, check the original wasn't transferred`,
+						`${this.unconfirmedDeleteWhy(listed.present, listed.complete, listed.capHit, retrySpent ? undefined : listed.currentFullName, retrySpent)} — before treating a delete confirmed after a crash as final, check the original wasn't transferred`,
 						{ scrub: context }
 					);
 				await this.store.run(() => {
@@ -3243,10 +3246,11 @@ export class ScrubService implements ScrubVerbs {
 				// old id absent from the owner's complete repo list.
 				const chainForType = scrub.chains.find((c) => this.isLiveChain(c) && c.oldId === r.repoId);
 				const listed = await this.ownerListHas(r.owner, r.repoId, chainForType?.ownerType);
+				const retrySpent = (chainForType?.delete.retries ?? 0) >= 1;
 				if (!(listed.complete && !listed.present))
 					await this.voidAndRefuse(
 						r.id,
-						`${this.unconfirmedDeleteWhy(listed.present, listed.complete, listed.capHit, listed.currentFullName)} — before treating a delete confirmed after a crash as final, check the original wasn't transferred`,
+						`${this.unconfirmedDeleteWhy(listed.present, listed.complete, listed.capHit, retrySpent ? undefined : listed.currentFullName, retrySpent)} — before treating a delete confirmed after a crash as final, check the original wasn't transferred`,
 						context
 					);
 				// 404 and absent: the delete landed — record confirmed (and the phase) without deleting again.
@@ -3395,7 +3399,11 @@ export class ScrubService implements ScrubVerbs {
 			// read re-checks.
 			await this.voidAndRefuse(
 				r.id,
-				`the delete landed, but ${this.unconfirmedDeleteWhy(followUp.present, followUp.complete, followUp.capHit, followUp.currentFullName)}`,
+				// Round-14 item 2: the id hit here is the JUST-DELETED repo (the listing can
+				// lag), so the round-13 wording ("reserve again under <name> — the design's
+				// one retry") would be wrong: it is not a retry, and the original no longer
+				// exists. The current name is not passed, so the round-12 wording stands.
+				`the delete landed, but ${this.unconfirmedDeleteWhy(followUp.present, followUp.complete, followUp.capHit)}`,
 				context
 			);
 		}
