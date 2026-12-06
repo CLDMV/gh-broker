@@ -165,6 +165,10 @@ export interface ChainRecord {
 	/** Whether the repo has npm provenance (recorded at the delete reserve, checked at the
 	 * delete consume: a provenance repo needs its npm ack recorded first). */
 	npmProvenance?: boolean;
+	/** The repo's owner's GitHub type, recorded at the delete coverage proof (round-12
+	 * item 7): the owner-list reads after the repo is gone use the recorded type, not a
+	 * login comparison. */
+	ownerType?: "User" | "Organization";
 	/** The number the next transfer back, rebuild or placeholder must land on. */
 	nextNumber: number;
 	/** The number shift accepted with `resume --accept-shift` (design #291 §4). */
@@ -497,6 +501,8 @@ function parseChain(v: unknown): ChainRecord | undefined {
 	const claim = parseClaim(v.claim);
 	if (claim === undefined) return undefined;
 	if (v.npmProvenance !== undefined && typeof v.npmProvenance !== "boolean") return undefined;
+	// The owner type (round-12 item 7): optional, and one of the two GitHub values.
+	if (v.ownerType !== undefined && v.ownerType !== "User" && v.ownerType !== "Organization") return undefined;
 	if (!Array.isArray(v.sessions) || !v.sessions.every((s) => parseSession(s) !== undefined)) return undefined;
 	if (v.snapshot !== null && !isChainSnapshot(v.snapshot)) return undefined;
 	if (v.destructionSet !== null && parseDestructionSet(v.destructionSet) === undefined) return undefined;
@@ -554,6 +560,7 @@ function parseChain(v: unknown): ChainRecord | undefined {
 		agent: v.agent,
 		phase: v.phase,
 		...(v.npmProvenance !== undefined ? { npmProvenance: v.npmProvenance } : {}),
+		...(v.ownerType !== undefined ? { ownerType: v.ownerType } : {}),
 		nextNumber: v.nextNumber,
 		offset: v.offset,
 		sessions: v.sessions.flatMap((s) => {
