@@ -113,10 +113,11 @@ async function stopCase(c: Case): Promise<void> {
 function chainOf(dir: string): Record<string, unknown> {
 	const state = JSON.parse(readFileSync(join(dir, STORE), "utf8")) as {
 		scrubs: Record<string, { chains: Array<Record<string, unknown>>; cooldownUntilMs?: number; reservation?: unknown }>;
+		grants?: Array<Record<string, unknown>>;
 	};
 	const scrub = Object.values(state.scrubs)[0]!;
 	const chain = scrub.chains.find((c) => String(c.oldName ?? "").toLowerCase() === REPO.toLowerCase())!;
-	return { chain, state };
+	return { chain, state, grants: state.grants };
 }
 
 /** The store fields the design says must survive a crash unchanged. */
@@ -395,6 +396,78 @@ describe("the crash test (design #291 §9)", () => {
 		}
 	);
 
+	it(
+		"a batch draw's drawn record lands, then the crash: the restart revokes the grant and the item is never drawn twice (design §9, BR)",
+		{ timeout: 180_000 },
+		async () => {
+			const c = await startCase({ GH_BROKER_SCRUB_CRASH_AT: "batch-drawn" });
+			try {
+				// The batch flow: the reserve, the approve (the grant), then the draw — whose
+				// CAS writes `drawn` durably and hangs at the crash point before the step runs.
+				await driveToDeleted(c);
+				const reserveStep = await call(c.client!, "reserve", {
+					kind: "delete",
+					owner: "example-org",
+					repo: "example-repo",
+					session: SESSION,
+					scrubToken: SCRUB_TOKEN
+				});
+				expect(reserveStep.ok, `reserve refused: ${reserveStep.ok ? "" : reserveStep.error}`).toBe(true);
+				const reservationId = String(
+					((reserveStep.result as { detail?: { reservation?: { id?: string } } }).detail?.reservation as { id?: string } | undefined)?.id ??
+						""
+				);
+				const approve = await call(c.client!, "batch_approve", {
+					reservationId,
+					otp: scrubCodeNext(SCRUB_SEED),
+					session: SESSION,
+					scrubToken: SCRUB_TOKEN
+				});
+				expect(approve.ok, `approve refused: ${approve.ok ? "" : approve.error}`).toBe(true);
+				const grantId = String((approve.result as { grantId?: string }).grantId ?? "");
+				const draw = await call(c.client!, "batch_draw", {
+					grantId,
+					owner: "example-org",
+					repo: "example-repo",
+					session: SESSION,
+					scrubToken: SCRUB_TOKEN
+				});
+				expect(draw.ok, `draw refused: ${draw.ok ? "" : draw.error}`).toBe(true);
+				// The drawn record is on disk when the crash point hangs; the kill lands the
+				// restart, which revokes the grant (the connection is gone).
+				await waitFor(
+					(dir) => (chainOf(dir).grants ?? []).some((g) => (g.items as Array<Record<string, unknown>>)[0]?.status === "drawn"),
+					c.dir
+				);
+				await c.daemon!.kill();
+				await c.client!.close();
+				const daemon2 = spawnDaemon({ dir: c.dir, env: daemonEnv(c.dir), fakeApi: c.fake.url.api });
+				try {
+					await awaitSockets(daemon2);
+					const client2 = new SocketClient();
+					await client2.connect(daemon2.sockets.repo);
+					const after = await call(client2, "batch_draw", {
+						grantId,
+						owner: "example-org",
+						repo: "example-repo",
+						session: SESSION,
+						scrubToken: SCRUB_TOKEN
+					});
+					expect(after.ok).toBe(false); // the grant is not live after the restart
+					expect(String(after.error)).toMatch(/not live|revoked|expired/);
+					const chain = chainOf(c.dir).chain as { phase?: string; delete?: { confirmed?: string | null } };
+					// The step never ran: the chain is still moved-out, the delete not confirmed.
+					expect(chain.phase).toBe("moved-out");
+					expect(chain.delete?.confirmed).toBeNull();
+					await client2.close();
+				} finally {
+					await daemon2.kill();
+				}
+			} finally {
+				await stopCase(c);
+			}
+		}
+	);
 	it("the delete coverage proves the user route for the token's own repos (round-13 item 5b)", { timeout: 120_000 }, async () => {
 		const c = await startCase({});
 		try {
