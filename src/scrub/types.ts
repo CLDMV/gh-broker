@@ -50,8 +50,14 @@ export interface HaltRecord {
 	at: string;
 	reason: string;
 	/** What halted the walk: a foreign issue, a 410 on the expected number, our own issue
-	 * landing on another number, or a squatter holding the chain's name at repo_create. */
-	kind: "foreign" | "gone" | "shift" | "squat";
+	 * landing on another number, a squatter holding the chain's name at repo_create — or
+	 * a batch draw (§3c): a per-repo readiness failure halts `batch-refused`, the ground
+	 * moving under the approval halts `batch-identity`. */
+	kind: "foreign" | "gone" | "shift" | "squat" | "batch-refused" | "batch-identity";
+	/** The grant whose draw recorded the halt (§3c), so the audit row names it. */
+	grantId?: string;
+	/** The item that failed, as the reserve rendered it. */
+	item?: string;
 	/** The action that was pending when the halt fired (a shift records its landing). */
 	intent?: "transfer-back" | "rebuild" | "placeholder";
 	/** The number the walk expected (foreign/gone) or the original number (shift). */
@@ -200,6 +206,10 @@ export interface ChainRecord {
 	 * refused until root resumes with --accept-shift or --after-squat (the live session
 	 * can still be closed — it writes nothing upstream, round-4 M-C). */
 	halt: HaltRecord | null;
+	/** The halts beyond the first (§3c: halts accumulate — a chain keeps every halt
+	 * reason it has been given; each resume removes only its own reason and the chain
+	 * stays halted while any remains). */
+	haltMore?: HaltRecord[];
 	/** The per-chain marker nonce (design #291 §4c, Number-consuming actions): the HMAC
 	 * key for every walk marker's authenticator (rebuild, placeholder, comment). It never
 	 * appears in any body or request — the authenticator does. Stored in the 0600 store
@@ -267,8 +277,61 @@ export interface ScrubRecord {
 	chains: ChainRecord[];
 }
 
-/** The reservation's kinds (design #291 §3b): each backs exactly one consuming call. */
-export type ReservationKind = "open" | "delete" | "npm_ack";
+/** The reservation's kinds (design #291 §3b): each backs exactly one consuming call;
+ * `batch` backs `batch_approve` (§3c). */
+export type ReservationKind = "open" | "delete" | "npm_ack" | "batch";
+
+/** The batched reservation's steps (§3c): exactly one step type per batch. */
+export type BatchStep = ReservationKind;
+
+/** One batch item's recorded payload (§3c): the per-step values as for the kind in §3b,
+ * minus the grant status. Shared by the reservation and the grant. */
+export type BatchItemPayload = Omit<BatchGrantItem, "status" | "reason">;
+
+/** One batch grant item's status (§3c): ready → drawn or dropped; drawn never moves back. */
+export type BatchItemStatus = "ready" | "drawn" | "dropped";
+
+/** One recorded item of a batch grant (§3c): the repo id and canonical name the broker
+ * read itself, its status, and the per-step payload as for the kind in §3b. */
+export interface BatchGrantItem {
+	id: number;
+	name: string;
+	status: BatchItemStatus;
+	/** Why it dropped (§3c): the bucket-4 reason, `aborted`, `halted`, `revoked`, or
+	 * the agent's own cancel. A drawn item keeps its step outcome here. */
+	reason?: string;
+	/** The destruction set the broker read at reserve, re-read at every later check. */
+	destructionSet: DestructionSet;
+	/** `open`: the item's budgets and session length (an estimate; recomputed at draw). */
+	budgets?: Record<string, number>;
+	sessionLengthSeconds?: number;
+	globalShare?: number;
+	/** `delete`: the issue count that must be zero and the npm-provenance state. */
+	issueCount?: number;
+	npmProvenance?: boolean;
+	/** `npm_ack`: the package list checked at reserve (§6). */
+	packages?: string[];
+}
+
+/** Why a grant is no longer live (§3c). */
+export type BatchRevocation = "connection" | "restart" | "reset" | "import" | "revoke" | "cancel" | "halt" | "expiry";
+
+/** One batch grant (§3c): one code approved one step type for a named repo list. */
+export interface BatchGrantRecord {
+	grantId: string;
+	step: BatchStep;
+	scrubId: string;
+	/** The Claude Code session and the broker connection the approval bound. */
+	session: string;
+	connectionId: string;
+	tokenHash: string;
+	createdAt: string;
+	/** Fixed at approval: approval + scrub.batchGrantSeconds, shown in the reserve result. */
+	expiresAt: string;
+	/** Set when the grant is no longer live, with the reason. */
+	revoked?: BatchRevocation;
+	items: BatchGrantItem[];
+}
 
 /** What every reservation records, whatever its kind (design #291 §3b). */
 export interface ReservationCommon {
@@ -314,6 +377,13 @@ export type ScrubReservation = ReservationCommon &
 		  }
 		| { kind: "delete"; issueCount: number; npmProvenance: boolean; destructionSet: DestructionSet }
 		| { kind: "npm_ack"; packages: string[]; destructionSet: DestructionSet }
+		| {
+				kind: "batch";
+				/** The one step type the code approves (§3c). */
+				step: BatchStep;
+				scrubId: string;
+				items: BatchItemPayload[];
+		  }
 	);
 
 /** The store file's whole content (design #291 §3a). */
@@ -344,10 +414,12 @@ export interface ScrubState {
 	reservation: ScrubReservation | null;
 	/** Live scrubs by id. */
 	scrubs: Record<string, ScrubRecord>;
+	/** The batch grants (§3c), newest last. A grant is live until revoked or expired. */
+	grants: BatchGrantRecord[];
 }
 
 export function emptyScrubState(now = Date.now()): ScrubState {
-	return { version: 1, clockFloorMs: now, cooldownUntilMs: 0, reservation: null, scrubs: {} };
+	return { version: 1, clockFloorMs: now, cooldownUntilMs: 0, reservation: null, scrubs: {}, grants: [] };
 }
 
 const isIso = (v: unknown): v is string => typeof v === "string" && !Number.isNaN(Date.parse(v));
@@ -555,6 +627,9 @@ function parseChain(v: unknown): ChainRecord | undefined {
 	return {
 		oldId: v.oldId,
 		oldName: v.oldName,
+		...(v.haltMore !== undefined
+			? { haltMore: Array.isArray(v.haltMore) ? v.haltMore.filter((h): h is HaltRecord => parseHalt(h) !== undefined) : [] }
+			: {}),
 		newId: v.newId,
 		maxNumber: v.maxNumber,
 		agent: v.agent,
@@ -722,7 +797,17 @@ function parseHalt(v: unknown): ChainRecord["halt"] | undefined {
 	if (v === null || v === undefined) return null;
 	if (!isObject(v)) return undefined;
 	if (typeof v.at !== "string" || !v.at || typeof v.reason !== "string" || !v.reason) return undefined;
-	if (v.kind !== "foreign" && v.kind !== "gone" && v.kind !== "shift" && v.kind !== "squat") return undefined;
+	if (
+		v.kind !== "foreign" &&
+		v.kind !== "gone" &&
+		v.kind !== "shift" &&
+		v.kind !== "squat" &&
+		v.kind !== "batch-refused" &&
+		v.kind !== "batch-identity"
+	)
+		return undefined;
+	if (v.grantId !== undefined && typeof v.grantId !== "string") return undefined;
+	if (v.item !== undefined && typeof v.item !== "string") return undefined;
 	if (v.intent !== undefined && v.intent !== "transfer-back" && v.intent !== "rebuild" && v.intent !== "placeholder") return undefined;
 	if (v.expected !== undefined && (typeof v.expected !== "number" || !Number.isInteger(v.expected))) return undefined;
 	if (v.landed !== undefined && (typeof v.landed !== "number" || !Number.isInteger(v.landed))) return undefined;
@@ -801,6 +886,7 @@ function parseReservation(v: unknown): ScrubReservation | null | undefined {
 		...(v.spentAt !== undefined ? { spentAt: v.spentAt } : {})
 	};
 	const set = parseDestructionSet(v.destructionSet);
+	if (common.kind === "batch") return parseBatchReservation(v, common);
 	if (common.kind === "open") {
 		if (!isObject(v.budgets)) return undefined;
 		const budgets: Record<string, number> = {};
@@ -831,6 +917,112 @@ function parseReservation(v: unknown): ScrubReservation | null | undefined {
 	return { ...common, kind: "npm_ack", packages: [...v.packages], destructionSet: set };
 }
 
+/** One batch reservation item's parse (§3c): the recorded id, canonical name and
+ * per-step payload. */
+function parseBatchItemPayload(v: unknown): BatchItemPayload | undefined {
+	if (!isObject(v)) return undefined;
+	if (!isCount(v.id) || typeof v.name !== "string" || !v.name) return undefined;
+	if (typeof v.destructionSet !== "object" || v.destructionSet === null) return undefined;
+	const destructionSet = parseDestructionSet(v.destructionSet);
+	if (!destructionSet) return undefined;
+	if (v.budgets !== undefined && !isBudgetMap(v.budgets)) return undefined;
+	if (v.sessionLengthSeconds !== undefined && !isCount(v.sessionLengthSeconds)) return undefined;
+	if (v.globalShare !== undefined && !(typeof v.globalShare === "number" && Number.isFinite(v.globalShare) && v.globalShare > 0))
+		return undefined;
+	if (v.issueCount !== undefined && !isCount(v.issueCount)) return undefined;
+	if (v.npmProvenance !== undefined && typeof v.npmProvenance !== "boolean") return undefined;
+	if (v.packages !== undefined && (!Array.isArray(v.packages) || !v.packages.every((x) => typeof x === "string"))) return undefined;
+	return {
+		id: v.id,
+		name: v.name,
+		destructionSet,
+		...(v.budgets !== undefined ? { budgets: v.budgets } : {}),
+		...(v.sessionLengthSeconds !== undefined ? { sessionLengthSeconds: v.sessionLengthSeconds } : {}),
+		...(v.globalShare !== undefined ? { globalShare: v.globalShare } : {}),
+		...(v.issueCount !== undefined ? { issueCount: v.issueCount } : {}),
+		...(v.npmProvenance !== undefined ? { npmProvenance: v.npmProvenance } : {}),
+		...(v.packages !== undefined ? { packages: v.packages } : {})
+	};
+}
+
+/** The batch reservation (§3c): the step, the scrub id and the item list. */
+function parseBatchReservation(raw: unknown, common: ReservationCommon): ScrubReservation | undefined {
+	const v = asRecord(raw);
+	if (!v) return undefined;
+	if (v.step !== "open" && v.step !== "delete" && v.step !== "npm_ack") return undefined;
+	if (typeof v.scrubId !== "string" || !v.scrubId) return undefined;
+	if (!Array.isArray(v.items) || v.items.length === 0) return undefined;
+	const items: BatchItemPayload[] = [];
+	for (const item of v.items) {
+		const parsed = parseBatchItemPayload(item);
+		if (!parsed) return undefined;
+		items.push(parsed);
+	}
+	return { ...common, kind: "batch", step: v.step, scrubId: v.scrubId, items };
+}
+
+/**
+/** A budget map (design §3): one non-negative integer per budget name. */
+const isBudgetMap = (v: unknown): v is Record<string, number> => isObject(v) && Object.values(v).every((n) => isCount(n));
+
+/** One batch grant item, as the store holds it (§3c). */
+function parseBatchItem(v: unknown): BatchGrantItem | undefined {
+	if (!isObject(v)) return undefined;
+	if (!isCount(v.id) || typeof v.name !== "string" || !v.name) return undefined;
+	if (v.status !== "ready" && v.status !== "drawn" && v.status !== "dropped") return undefined;
+	if (v.reason !== undefined && typeof v.reason !== "string") return undefined;
+	if (typeof v.destructionSet !== "object" || v.destructionSet === null) return undefined;
+	const destructionSet = parseDestructionSet(v.destructionSet);
+	if (!destructionSet) return undefined;
+	if (v.budgets !== undefined && !isBudgetMap(v.budgets)) return undefined;
+	if (v.sessionLengthSeconds !== undefined && !isCount(v.sessionLengthSeconds)) return undefined;
+	if (v.globalShare !== undefined && !(typeof v.globalShare === "number" && Number.isFinite(v.globalShare) && v.globalShare > 0))
+		return undefined;
+	if (v.issueCount !== undefined && !isCount(v.issueCount)) return undefined;
+	if (v.npmProvenance !== undefined && typeof v.npmProvenance !== "boolean") return undefined;
+	if (v.packages !== undefined && (!Array.isArray(v.packages) || !v.packages.every((x) => typeof x === "string"))) return undefined;
+	return {
+		id: v.id,
+		name: v.name,
+		status: v.status,
+		...(v.reason !== undefined ? { reason: v.reason } : {}),
+		destructionSet,
+		...(v.budgets !== undefined ? { budgets: v.budgets } : {}),
+		...(v.sessionLengthSeconds !== undefined ? { sessionLengthSeconds: v.sessionLengthSeconds } : {}),
+		...(v.globalShare !== undefined ? { globalShare: v.globalShare } : {}),
+		...(v.issueCount !== undefined ? { issueCount: v.issueCount } : {}),
+		...(v.npmProvenance !== undefined ? { npmProvenance: v.npmProvenance } : {}),
+		...(v.packages !== undefined ? { packages: v.packages } : {})
+	};
+}
+
+/** One batch grant, as the store holds it (§3c). */
+function parseBatchGrant(v: unknown): BatchGrantRecord | undefined {
+	if (!isObject(v)) return undefined;
+	const isNonEmptyString = (x: unknown): x is string => typeof x === "string" && x !== "";
+	if (!isNonEmptyString(v.grantId) || !isNonEmptyString(v.scrubId)) return undefined;
+	if (v.step !== "open" && v.step !== "delete" && v.step !== "npm_ack") return undefined;
+	if (!isNonEmptyString(v.session) || !isNonEmptyString(v.connectionId) || !isNonEmptyString(v.tokenHash)) return undefined;
+	if (!isIso(v.createdAt) || !isIso(v.expiresAt)) return undefined;
+	if (v.revoked !== undefined && !isNonEmptyString(v.revoked)) return undefined;
+	if (!Array.isArray(v.items) || !v.items.every((i) => parseBatchItem(i) !== undefined)) return undefined;
+	return {
+		grantId: v.grantId,
+		step: v.step,
+		scrubId: v.scrubId,
+		session: v.session,
+		connectionId: v.connectionId,
+		tokenHash: v.tokenHash,
+		createdAt: v.createdAt,
+		expiresAt: v.expiresAt,
+		...(v.revoked !== undefined ? { revoked: v.revoked as BatchRevocation } : {}),
+		items: v.items.flatMap((i) => {
+			const parsed = parseBatchItem(i);
+			return parsed ? [parsed] : [];
+		})
+	};
+}
+
 /**
  * Validate a parsed store file. The top-level contract is checked in full; a malformed
  * scrub, chain, session, destruction set or reservation rejects the file, and the daemon
@@ -848,7 +1040,18 @@ export function parseScrubState(raw: unknown): ScrubState | undefined {
 		if (!s || s.scrubId !== id) return undefined;
 		scrubs[id] = s;
 	}
-	return { version: 1, clockFloorMs: raw.clockFloorMs, cooldownUntilMs: raw.cooldownUntilMs, reservation, scrubs };
+	// The batch grants (§3c): a store written before BR has no field — it parses as empty
+	// (a pre-BR file cannot name a grant). A malformed entry rejects the file (fail closed).
+	const grants: BatchGrantRecord[] = [];
+	if (raw.grants !== undefined) {
+		if (!Array.isArray(raw.grants)) return undefined;
+		for (const g of raw.grants) {
+			const parsed = parseBatchGrant(g);
+			if (!parsed) return undefined;
+			grants.push(parsed);
+		}
+	}
+	return { version: 1, clockFloorMs: raw.clockFloorMs, cooldownUntilMs: raw.cooldownUntilMs, reservation, scrubs, grants };
 }
 
 /** Whether `v` is a well-formed version 1 scrub state: the same acceptance as {@link parseScrubState}. */
