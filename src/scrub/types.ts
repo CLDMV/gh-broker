@@ -816,7 +816,6 @@ function parseClaim(v: unknown): ChainRecord["claim"] | undefined {
 	return { number: v.number, intent: v.intent, at: v.at };
 }
 
-/** The halt record: the shape the resume applies must be exactly the design's. */
 /**
  * The accumulated halts (design §3): every entry must parse, or the file is rejected —
  * a silently dropped reason would let `resume --after-batch` un-halt a chain that is
@@ -834,6 +833,7 @@ function parseHalts(v: unknown): HaltRecord[] | undefined {
 	return halts;
 }
 
+/** The halt record: the shape the resume applies must be exactly the design's. */
 function parseHalt(v: unknown): ChainRecord["halt"] | undefined {
 	if (v === null || v === undefined) return null;
 	if (!isObject(v)) return undefined;
