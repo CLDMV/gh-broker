@@ -750,6 +750,29 @@ describe("the batched reservations (design #291 §3c)", () => {
 		expect(grant.items[0]!.status).toBe("dropped");
 	});
 
+	it("a walk-capped destruction read refuses the approve before the code is spent (round-2 item 4)", async () => {
+		const h = harness();
+		await h.call({
+			action: "reserve",
+			kind: "batch",
+			step: "delete",
+			scrubId: "scrub-1",
+			session: "sess-1",
+			scrubToken: "tok-1",
+			items: [{ owner: "example-org", repo: "repo" }]
+		});
+		const reservationId = h.readState().reservation!.id;
+		const gateCalls = (h.gate.authorizeOnce as ReturnType<typeof vi.fn>).mock.calls.length;
+		// The approve's re-read capped: pullRequests is unknown — "not grown" cannot be
+		// proven, so the code must not be spent.
+		(h.github.destructionSet as ReturnType<typeof vi.fn>).mockResolvedValue(READ_SET({ pullRequests: null }));
+		await expect(h.call({ action: "batch_approve", reservationId, otp: "123456", session: "sess-1", scrubToken: "tok-1" })).rejects.toThrow(
+			/the destruction read hit the walk cap — pullRequests is unknown/
+		);
+		expect((h.gate.authorizeOnce as ReturnType<typeof vi.fn>).mock.calls.length).toBe(gateCalls); // no code spent
+		expect(h.readState().reservation).toBeNull(); // voided
+	});
+
 	it("a batch delete reserve runs the coverage proof per item — an incomplete list refuses the batch", async () => {
 		const h = harness();
 		// The delete reserve's DC coverage proof: the old id must be visible in a complete

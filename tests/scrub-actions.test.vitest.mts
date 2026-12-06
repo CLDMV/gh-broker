@@ -1346,6 +1346,42 @@ describe("repo_create (proven create)", () => {
 		expect(chain.sessions[0]!.remaining.create).toBe(0); // the create spent the first op, the description restore the second (L3)
 	});
 
+	it("a halt landing at the post-422 identity read refuses the create's write (round-2 item 2)", async () => {
+		const h = harness(scrubFixture([deletedChain()]));
+		// The POST loses (the name exists); the post-422 identity read records a halt
+		// (what a concurrent PC halt's revoke path does mid-call) — the create's section
+		// validator sees it and refuses; the halt survives, nothing is appended or proven.
+		(h.github.repoCreate as ReturnType<typeof vi.fn>).mockRejectedValueOnce(
+			Object.assign(new Error("name already exists"), { status: 422 })
+		);
+		(h.github.identity as ReturnType<typeof vi.fn>)
+			.mockResolvedValueOnce(undefined) // the pre-POST read: the name is free
+			.mockImplementationOnce(async () => {
+				const state = h.readState();
+				h.store.write({
+					...state,
+					scrubs: {
+						...state.scrubs,
+						"scrub-1": {
+							...state.scrubs!["scrub-1"]!,
+							chains: state.scrubs!["scrub-1"]!.chains.map((c) => ({
+								...c,
+								halt: { at: iso(T0), reason: "a foreign issue", kind: "foreign" as const }
+							}))
+						}
+					}
+				});
+				return { id: 42, fullName: "example-org/repo" };
+			});
+		// The session scope's halt gate fires (repo_create runs on the live session): the
+		// halt landed mid-call and the gate reads it.
+		await expect(h.call(actionArgs({ action: "repo_create" }))).rejects.toThrow(/the chain is halted: a foreign issue/);
+		const chain = h.readState().scrubs!["scrub-1"]!.chains[0]!;
+		expect(chain.halt?.reason).toBe("a foreign issue"); // the halt survived the race
+		expect(chain.phase).toBe("deleted"); // nothing was proven
+		expect(chain.create.attempts ?? []).toHaveLength(1); // the 422's own attempt is recorded; nothing appended by the refused call
+	});
+
 	it("refuses in every phase after created, with zero upstream writes (round-4 H-A)", async () => {
 		for (const phase of ["created", "walked", "restored", "actions-on"] as const) {
 			const h = harness(scrubFixture([deletedChain({ phase, newId: 42, create: { attempted: iso(T0), confirmed: iso(T0) } })]));

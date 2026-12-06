@@ -479,7 +479,12 @@ describe("the consuming reserves", () => {
 		// The record is attempted (the crash path) and the LIVE provenance read says
 		// attested with an unacked package — the crash confirmation is NOT blocked: the
 		// repo is gone, there is nothing left to ack.
-		const h = harness(chainFixture({ delete: { attempted: iso(T0), confirmed: null, retries: 0 } }));
+		const h = harness(
+			chainFixture({
+				delete: { attempted: iso(T0), confirmed: null, retries: 0 },
+				npmAck: { acknowledgedAt: iso(T0), packages: ["pkg-late"] }
+			})
+		);
 		(h.github.npmProvenance as ReturnType<typeof vi.fn>).mockResolvedValue({ provenance: true, packages: ["pkg-late"] });
 		// The crash left the record attempted with the ORIGINAL reservation still pending:
 		// the agent spends that code. The repo is still there at check (2) (the broker died
@@ -524,6 +529,44 @@ describe("the consuming reserves", () => {
 		await h.call({ action: "repo_delete", reservationId: "res-crash-1", otp: "123456", session: "sess-1", scrubToken: "tok-1" });
 		const chain = h.readState().scrubs!["scrub-1"]!.chains[0]!;
 		expect(chain.delete.confirmed).not.toBeNull(); // the crash recovery confirmed
+	});
+
+	it("the one retry refuses an unacked post-ack attestation before the DELETE (round-2 item 1)", async () => {
+		// The record is attempted and the repo is STILL THERE (the one retry): the retry
+		// deletes, so the live provenance re-read applies to it — an attested package the
+		// ack does not cover refuses before the code is spent.
+		const h = harness(
+			chainFixture({
+				delete: { attempted: iso(T0), confirmed: null, retries: 0 },
+				npmAck: { acknowledgedAt: iso(T0), packages: ["pkg-a"] }
+			})
+		);
+		(h.github.identity as ReturnType<typeof vi.fn>).mockResolvedValue({ id: 11, fullName: "example-org/repo" });
+		(h.github.ownerRepoList as ReturnType<typeof vi.fn>).mockResolvedValue([{ id: 11, fullName: "example-org/repo" }]);
+		(h.github.npmProvenance as ReturnType<typeof vi.fn>).mockResolvedValue({ provenance: true, packages: ["pkg-a", "pkg-late"] });
+		h.store.write({
+			...h.readState(),
+			reservation: {
+				id: "res-retry-1",
+				kind: "delete",
+				owner: "example-org",
+				repo: "repo",
+				repoId: 11,
+				agent: "repo",
+				connectionId: "c1a2b3c4d5e6f7a8",
+				session: "sess-1",
+				tokenHash: hashToken("tok-1"),
+				createdAt: iso(T0),
+				expiresAt: iso(T0 + 900_000),
+				issueCount: 0,
+				npmProvenance: false,
+				destructionSet: READ_SET()
+			}
+		});
+		await expect(
+			h.call({ action: "repo_delete", reservationId: "res-retry-1", otp: "123456", session: "sess-1", scrubToken: "tok-1" })
+		).rejects.toThrow(/does not cover pkg-late — packages attested after the ack need a new one/);
+		expect(h.github.repoDelete as ReturnType<typeof vi.fn>).not.toHaveBeenCalled();
 	});
 
 	it("an abort keeps the retry counter — the one-retry allowance is not re-armed (SF7)", async () => {

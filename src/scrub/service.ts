@@ -1801,6 +1801,13 @@ export class ScrubService implements ScrubVerbs {
 					`item ${i + 1} (${item.name}): the destruction set could not be read (${errMessage(err)}) — the broker must read it to approve`
 				);
 			}
+			// Should-fix 2: a capped read cannot prove "not grown" — the code must not be
+			// spent on a set the broker could not fully read.
+			const unknownKey = unknownDestructionKey(after);
+			if (unknownKey)
+				return refuse(
+					`item ${i + 1} (${item.name}): the destruction read hit the walk cap — ${unknownKey} is unknown, so the set cannot be compared`
+				);
 			if (destructionGrown(item.destructionSet, after))
 				return refuse(
 					`item ${i + 1} (${item.name}): the destruction set has grown since the reserve — the code was for the list as it stood`
@@ -3134,8 +3141,15 @@ export class ScrubService implements ScrubVerbs {
 				refuseHere(
 					`the live repo at ${fullName} is id ${identity.id}, not the reserved id ${r2.repoId} — the name changed hands since the reserve`
 				);
-			if (destructionGrown(r2.destructionSet, destruction))
-				refuseHere("the destruction set grew since the reserve — reserve again so the user sees the new set");
+			// Should-fix 2: a capped read cannot prove "not grown" either. The check runs on
+			// the LIVE read only — the continuation's recorded fallback (nothing was live to
+			// read at the reserve) is null by design and compares against itself.
+			if (identity) {
+				const unknownKey = unknownDestructionKey(destruction);
+				if (unknownKey) refuseHere(`the destruction read hit the walk cap — ${unknownKey} is unknown, so the set cannot be compared`);
+				if (destructionGrown(r2.destructionSet, destruction))
+					refuseHere("the destruction set grew since the reserve — reserve again so the user sees the new set");
+			}
 
 			// The code: one from the SCRUB seed, spent at once. The gate writes its own state
 			// first (§3a's order: OTP state, then the store, then GitHub). Every refusal — a
@@ -4918,9 +4932,6 @@ export class ScrubService implements ScrubVerbs {
 		if (destructionGrown(r.destructionSet, destruction))
 			return refuse("the destruction set grew since the reserve — reserve again so the user sees the new set");
 		// (5) npm: a provenance repo needs its ack recorded first — re-read live (M3).
-		// Skipped on the crash path (item 10): an already-attempted delete's recovery
-		// must confirm even when an attestation landed after the reserve — the repo is
-		// gone, there is nothing left to ack.
 		if (chain.delete.attempted === null) {
 			const provWhy = await this.provenanceRefusal(github, fullName, chain);
 			if (provWhy) return refuse(provWhy);
@@ -4939,6 +4950,13 @@ export class ScrubService implements ScrubVerbs {
 				return refuse(
 					`a different repo (id ${stillThere.id}) sits at ${fullName} — the delete's outcome is not settled; the record stays attempted. Remove the repo at the name, or retire the chain.`
 				);
+			if (stillThere) {
+				// The one retry still DELETES: the live provenance re-read applies to it too
+				// (round-2 item 1) — a package attested after the ack must not be deleted
+				// unacked. The confirm branch (the repo gone) skips it: nothing is left to ack.
+				const provWhy = await this.provenanceRefusal(github, fullName, chain);
+				if (provWhy) return refuse(provWhy);
+			}
 			if (!stillThere) {
 				// Round-DC: the name 404s, but the NAME is not proof — the confirm needs the
 				// old id absent from the owner's complete repo list.
@@ -5225,6 +5243,9 @@ export class ScrubService implements ScrubVerbs {
 			() => this.gh.destructionSet(`${r.owner}/${r.repo}`, r.repoId),
 			(err) => `the destruction set could not be re-read (${err})`
 		);
+		// Should-fix 2: a capped read cannot prove "not grown" either.
+		const unknownKey = unknownDestructionKey(destruction);
+		if (unknownKey) return refuse(`the destruction read hit the walk cap — ${unknownKey} is unknown, so the set cannot be compared`);
 		if (destructionGrown(r.destructionSet, destruction))
 			return refuse("the destruction set grew since the reserve — reserve again so the user sees the new set");
 		// PC (design #291 §4c): the halt check runs before the code (a halt recorded since

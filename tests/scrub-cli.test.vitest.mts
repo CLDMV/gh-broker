@@ -428,6 +428,28 @@ describe("the root-side scrub CLI (design #291 §3c/§4c)", () => {
 		expect(chain.haltMore ?? []).toHaveLength(0);
 	});
 
+	it("resume --after-squat refuses a batch-kind primary (round-2 item 3)", async () => {
+		const h = harness({
+			...emptyScrubState(T0),
+			scrubs: {
+				"scrub-1": {
+					scrubId: "scrub-1",
+					tokenHash: hashToken("tok-1"),
+					holdingLock: null,
+					chains: [
+						chainFixture({
+							halt: { at: iso(T0), reason: "the repo still has issues (batch-refused)", kind: "batch-refused", grantId: "grant-1" }
+						})
+					]
+				}
+			},
+			grants: []
+		} as unknown as ScrubState);
+		await expect(scrubCommand("resume", ["example-org/repo", "--after-squat"], h.config, h.deps)).rejects.toThrow(
+			/is a batch halt \(batch-refused\); resume --after-batch is its recovery/
+		);
+	});
+
 	it("resume --after-batch refuses a chain with no batch halt", async () => {
 		const h = harness({
 			...emptyScrubState(T0),
