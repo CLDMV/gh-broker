@@ -264,6 +264,65 @@ describe("the store file", () => {
 		expect(parseScrubState(badId)).toBeUndefined();
 	});
 
+	it("a batch grant parses fail closed on identities, and a valid one round-trips (SF1)", () => {
+		const good = deepState();
+		const chain = good.scrubs!["scrub-1"]!.chains[0] as { destructionSet: Record<string, unknown> };
+		chain.destructionSet = { ...chain.destructionSet, identities: { forks: ["101", "102"], secrets: { repo: ["SECRET_A"] } } };
+		const parsed = parseScrubState(good);
+		expect(parsed).toBeDefined();
+		expect((parsed!.scrubs!["scrub-1"]!.chains[0]!.destructionSet.identities as { forks: string[] }).forks).toEqual(["101", "102"]);
+		// A malformed identities block rejects the file.
+		const bad = deepState();
+		const badChain = bad.scrubs!["scrub-1"]!.chains[0] as { destructionSet: Record<string, unknown> };
+		badChain.destructionSet = { ...badChain.destructionSet, identities: { forks: "bogus" } };
+		expect(parseScrubState(bad)).toBeUndefined();
+	});
+
+	it("a grant item's name must be owner/repo (SF9)", () => {
+		const bad = deepState();
+		const chain = bad.scrubs!["scrub-1"]!.chains[0] as { haltMore: unknown };
+		chain.haltMore = undefined;
+		void chain;
+		bad.grants = [
+			{
+				grantId: "g1",
+				step: "delete",
+				scrubId: "scrub-1",
+				session: "sess-1",
+				connectionId: "c1a2b3c4d5e6f7a8",
+				tokenHash: "t".repeat(64),
+				createdAt: new Date(1000).toISOString(),
+				expiresAt: new Date(2000).toISOString(),
+				agent: "repo",
+				items: [
+					{
+						id: 11,
+						name: "a/b/c",
+						status: "ready",
+						destructionSet: {
+							forks: 0,
+							pullRequests: 0,
+							discussions: 0,
+							wiki: false,
+							projects: 0,
+							releases: 0,
+							releaseAssets: 0,
+							packages: 0,
+							pages: false,
+							actionsArtifacts: 0,
+							securityAdvisories: 0,
+							secrets: { repo: 0, environment: 0, dependabot: 0, codespaces: 0 },
+							deployKeys: 0,
+							stars: 0,
+							watchers: 0
+						}
+					}
+				]
+			}
+		] as never;
+		expect(parseScrubState(bad)).toBeUndefined();
+	});
+
 	it("a chain's haltMore parses like its siblings: a non-array or a malformed entry rejects the file (BR review item 8)", () => {
 		const notArray = deepState();
 		(notArray.scrubs!["scrub-1"]!.chains[0] as { haltMore: unknown }).haltMore = "bogus";

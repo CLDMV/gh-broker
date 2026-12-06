@@ -43,20 +43,22 @@ const OWNER = { uid: process.getuid?.() ?? 0, gid: process.getgid?.() ?? 0 };
 const iso = (ms: number): string => new Date(ms).toISOString();
 
 /** The destruction set as the reads answer it (six fields read, the rest null). */
+// No nulls: null is the walk cap (unknown total), which the draw and the consume now
+// refuse — a fixture with nulls would read as a capped read.
 const READ_SET = (over: Record<string, unknown> = {}) => ({
 	forks: 0,
-	pullRequests: null,
-	discussions: null,
+	pullRequests: 0,
+	discussions: 0,
 	wiki: false,
 	projects: 0,
-	releases: null,
-	releaseAssets: null,
-	packages: null,
+	releases: 0,
+	releaseAssets: 0,
+	packages: 0,
 	pages: false,
-	actionsArtifacts: null,
-	securityAdvisories: null,
-	secrets: { repo: null, environment: null, dependabot: null, codespaces: null },
-	deployKeys: null,
+	actionsArtifacts: 0,
+	securityAdvisories: 0,
+	secrets: { repo: 0, environment: 0, dependabot: 0, codespaces: 0 },
+	deployKeys: 0,
 	stars: 2,
 	watchers: 2,
 	...over

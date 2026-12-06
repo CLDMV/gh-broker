@@ -434,6 +434,7 @@ export class FakeGitHub {
 		} catch {
 			/* an unparseable query gets the error answer below */
 		}
+
 		const out = this.graphqlOp(body.query ?? "", body.variables ?? {});
 		res.writeHead(out.status ?? 200, { "content-type": "application/json" });
 		res.end(JSON.stringify(out.body ?? {}));
@@ -1124,7 +1125,10 @@ export class FakeGitHub {
 	readonly dispatchedRuns: Array<{ repo: string; workflow: string; runId: number; inputs: Record<string, unknown> }> = [];
 
 	private graphqlOp(query: string, variables: Record<string, unknown>): { status?: number; body?: unknown } {
-		const op = /(?:query|mutation)(?:\([^)]*\))?\{\s*(\w+)/.exec(query)?.[1] ?? "";
+		// The document's formatting is irrelevant (GitHub's API is formatting-agnostic):
+		// the destruction document is written pretty (indented, spaced), so the op must
+		// read past the spaces too.
+		const op = /(?:query|mutation)\s*(?:\([^)]*\))?\s*\{\s*(\w+)/.exec(query)?.[1] ?? "";
 		if (op === "transferIssue") {
 			const issueNodeId = String(variables.issueId ?? "");
 			const targetRepoNodeId = String(variables.repositoryId ?? "");
@@ -1254,6 +1258,9 @@ export class FakeGitHub {
 				return { body: { data: { repository: { pinnedIssues: { nodes: pinned.map((i) => ({ issue: { number: i.number } })) } } } } };
 			}
 			if (query.includes("pullRequests")) {
+				console.error(
+					`fake-probe: pullRequests branch repo=${repo.owner}/${repo.name} counts=${repo.pullRequests}/${repo.discussions}/${repo.packages}`
+				);
 				return {
 					body: {
 						data: {

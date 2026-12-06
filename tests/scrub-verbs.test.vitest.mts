@@ -64,9 +64,9 @@ const DESTRUCTION_ROUTES: Record<string, unknown> = {
 	"GET /repos/{owner}/{repo}/dependabot/secrets": { total_count: 0 },
 	"GET /repos/{owner}/{repo}/codespaces/secrets": { total_count: 0 },
 	"GET /repos/{owner}/{repo}/forks": [
-		{ full_name: "example-org/fork-a" },
-		{ full_name: "example-org/fork-b" },
-		{ full_name: "example-org/fork-c" }
+		{ id: 101, full_name: "example-org/fork-a" },
+		{ id: 102, full_name: "example-org/fork-b" },
+		{ id: 103, full_name: "example-org/fork-c" }
 	],
 	"GET /repos/{owner}/{repo}/keys": [],
 	"GET /repos/{owner}/{repo}/security-advisories": [],
@@ -125,7 +125,8 @@ describe("the destruction-set read", () => {
 		});
 		expect(set.secrets).toEqual({ repo: 0, environment: 0, dependabot: 0, codespaces: 0 }); // counts only, never values
 		expect(set.identities).toEqual({
-			forks: ["example-org/fork-a", "example-org/fork-b", "example-org/fork-c"],
+			// The identities are the entries' NUMERIC ids (should-fix 2).
+			forks: ["101", "102", "103"],
 			deployKeys: [],
 			securityAdvisories: [],
 			releases: [],

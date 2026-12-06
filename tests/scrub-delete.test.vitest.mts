@@ -41,20 +41,22 @@ const T0 = Date.parse("2026-12-01T12:00:00.000Z");
 const OWNER = { uid: process.getuid?.() ?? 0, gid: process.getgid?.() ?? 0 };
 const iso = (ms: number): string => new Date(ms).toISOString();
 
+// No nulls: null is the walk cap (unknown total), which the draw and the consume now
+// refuse — a fixture with nulls would read as a capped read.
 const READ_SET = (over: Record<string, unknown> = {}) => ({
 	forks: 0,
-	pullRequests: null,
-	discussions: null,
+	pullRequests: 0,
+	discussions: 0,
 	wiki: false,
 	projects: 0,
-	releases: null,
-	releaseAssets: null,
-	packages: null,
+	releases: 0,
+	releaseAssets: 0,
+	packages: 0,
 	pages: false,
-	actionsArtifacts: null,
-	securityAdvisories: null,
-	secrets: { repo: null, environment: null, dependabot: null, codespaces: null },
-	deployKeys: null,
+	actionsArtifacts: 0,
+	securityAdvisories: 0,
+	secrets: { repo: 0, environment: 0, dependabot: 0, codespaces: 0 },
+	deployKeys: 0,
 	stars: 2,
 	watchers: 2,
 	...over
@@ -455,6 +457,50 @@ describe("the consuming reserves", () => {
 		);
 		const chain = h.readState().scrubs!["scrub-1"]!.chains[0]!;
 		expect(chain.delete.confirmed).toBeNull(); // the record stays attempted
+	});
+
+	it("a fork swap fails the per-step consume, not only the approve (§9)", async () => {
+		// The reserve rendered one fork; the consume re-reads one fork under a DIFFERENT
+		// id — the count is unchanged, the identity is new: growth.
+		const h = harness(chainFixture());
+		(h.github.identity as ReturnType<typeof vi.fn>).mockResolvedValue({ id: 11, fullName: "example-org/repo" });
+		// The reserve reads the OLD fork set; the consume re-reads the SWAPPED one.
+		(h.github.destructionSet as ReturnType<typeof vi.fn>)
+			.mockResolvedValueOnce(READ_SET({ forks: 1, identities: { forks: ["100"] } }))
+			.mockResolvedValue(READ_SET({ forks: 1, identities: { forks: ["999"] } }));
+		await h.call({ action: "reserve", kind: "delete", owner: "example-org", repo: "repo", session: "sess-1", scrubToken: "tok-1" });
+		const reservationId = h.readState().reservation!.id;
+		await expect(h.call({ action: "repo_delete", reservationId, otp: "123456", session: "sess-1", scrubToken: "tok-1" })).rejects.toThrow(
+			/the destruction set grew since the reserve/
+		);
+	});
+
+	it("an abort keeps the retry counter — the one-retry allowance is not re-armed (SF7)", async () => {
+		// The chain carries a spent retry; the abort clears the attempted record (the crash
+		// recovery's clearAttempted) — the counter survives the clear.
+		const h = harness(
+			chainFixture({
+				delete: { attempted: iso(T0), confirmed: null, retries: 1 },
+				sessions: [
+					{
+						openedAt: iso(T0),
+						expiresAt: iso(T0 + 4_965_000),
+						declared: { transfersOut: 5, abortTransfers: 5 },
+						remaining: { transfersOut: 2, abortTransfers: 5 },
+						globalShare: 500
+					}
+				]
+			})
+		);
+		// The repo is STILL THERE with zero issues: the abort's crash path puts the record
+		// back to moved-out and clears the attempted record (round-3 item 4) — with the
+		// counter carried (SF7).
+		(h.github.identity as ReturnType<typeof vi.fn>).mockResolvedValue({ id: 11, fullName: "example-org/repo" });
+		(h.github.ownerRepoList as ReturnType<typeof vi.fn>).mockResolvedValue([{ id: 11, fullName: "example-org/repo" }]);
+		await h.call({ action: "abort", scrubToken: "tok-1" });
+		const chain = h.readState().scrubs!["scrub-1"]!.chains[0]!;
+		expect(chain.delete.attempted).toBeNull(); // the record cleared
+		expect(chain.delete.retries).toBe(1); // the counter carried through the abort
 	});
 
 	it("a malformed recorded name fails closed at the abort's crash read — it refuses, never confirms (round-16 item 2)", async () => {

@@ -21,7 +21,7 @@
  */
 
 import { describe, it, expect, vi, beforeEach, afterEach, afterAll } from "vitest";
-import { mkdirSync, mkdtempSync, readdirSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readdirSync, renameSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { scrubCommand, writeScrubFile, type ScrubDeps } from "../src/cli/scrub.ts";
 import { readScrubFile } from "../src/scrub/store.ts";
@@ -94,20 +94,20 @@ const grantFixture = (over: Record<string, unknown> = {}): Record<string, unknow
 			status: "ready",
 			destructionSet: {
 				forks: 0,
-				pullRequests: null,
-				discussions: null,
+				pullRequests: 0,
+				discussions: 0,
 				wiki: false,
 				projects: 0,
-				releases: null,
-				releaseAssets: null,
-				packages: null,
+				releases: 0,
+				releaseAssets: 0,
+				packages: 0,
 				pages: false,
-				actionsArtifacts: null,
-				securityAdvisories: null,
-				secrets: { repo: null, environment: null, dependabot: null, codespaces: null },
-				deployKeys: null,
-				stars: null,
-				watchers: null
+				actionsArtifacts: 0,
+				securityAdvisories: 0,
+				secrets: { repo: 0, environment: 0, dependabot: 0, codespaces: 0 },
+				deployKeys: 0,
+				stars: 0,
+				watchers: 0
 			}
 		}
 	],
@@ -126,10 +126,8 @@ function harness(state: ScrubState) {
 		now: () => T0,
 		readStore: (path) => readScrubFile(path),
 		writeStore: (path, s, expected) => writeScrubFile(path, s, OWNER, { expected }),
-		rename: (from, to) => {
-			void from;
-			void to;
-		},
+		// A real rename: the reset's guard expects the old file gone when the fresh write runs.
+		rename: (from, to) => renameSync(from, to),
 		readArchive: () => {
 			throw new Error("not used");
 		},
@@ -165,6 +163,15 @@ const readdirSafe = (): string[] => {
 };
 
 describe("the root-side scrub CLI (design #291 §3c/§4c)", () => {
+	it("reset moves the store aside and leaves no live grants (§9)", async () => {
+		const h = harness({ ...emptyScrubState(T0), grants: [grantFixture()] });
+		const code = await scrubCommand("reset", [], h.config, h.deps);
+		expect(code).toBe(0);
+		const state = readScrubFile(h.statePath).state;
+		expect(state.grants).toHaveLength(0); // the live grants went with the old file
+		expect(h.logs.some((l) => l.includes("scrub state reset"))).toBe(true);
+	});
+
 	it("batch-revoke ends one live grant, and a second run is a no-op", async () => {
 		const h = harness({ ...emptyScrubState(T0), grants: [grantFixture()] });
 		const code = await scrubCommand("batch-revoke", ["grant-1"], h.config, h.deps);
@@ -284,6 +291,83 @@ describe("the root-side scrub CLI (design #291 §3c/§4c)", () => {
 			/does not match the chain's record/
 		);
 		expect(readScrubFile(h2.statePath).state.scrubs!["scrub-1"]!.chains[0]!.halt?.kind).toBe("batch-identity");
+	});
+
+	it("resume --after-batch promotes the next remaining halt (M2)", async () => {
+		// The §9 case: the primary halt is create-unproven (a squat-kind halt with the
+		// label) and a batch-identity sits in haltMore. --after-batch removes the batch
+		// reason and promotes create-unproven to the primary — the chain stays halted.
+		const h = harness({
+			...emptyScrubState(T0),
+			scrubs: {
+				"scrub-1": {
+					scrubId: "scrub-1",
+					tokenHash: hashToken("tok-1"),
+					holdingLock: null,
+					chains: [
+						chainFixture({
+							halt: { at: iso(T0), reason: "the create is attempted and not proven (PC)", kind: "squat", label: "create-unproven" },
+							haltMore: [
+								{ at: iso(T0), reason: "the repo at the name is id 99 (batch-identity)", kind: "batch-identity", grantId: "grant-1" }
+							]
+						})
+					]
+				}
+			},
+			grants: []
+		} as unknown as ScrubState);
+		(h.deps.identity as ReturnType<typeof vi.fn>).mockResolvedValue({ id: 11, fullName: "example-org/repo" });
+		const code = await scrubCommand("resume", ["example-org/repo", "--after-batch"], h.config, h.deps);
+		expect(code).toBe(0);
+		const chain = readScrubFile(h.statePath).state.scrubs!["scrub-1"]!.chains[0]!;
+		expect(chain.halt?.label).toBe("create-unproven"); // promoted to the primary
+		expect(chain.haltMore ?? []).toHaveLength(0); // the batch reason is gone
+	});
+
+	it("resume --accept-shift refuses a batch-kind primary, then --after-batch promotes the shift (M2)", async () => {
+		// The batch halt is the primary and a shift halt sits in haltMore.
+		const mk = (halt: Record<string, unknown>, haltMore: Array<Record<string, unknown>>) =>
+			harness({
+				...emptyScrubState(T0),
+				scrubs: {
+					"scrub-1": {
+						scrubId: "scrub-1",
+						tokenHash: hashToken("tok-1"),
+						holdingLock: null,
+						chains: [chainFixture({ halt, haltMore })]
+					}
+				},
+				grants: []
+			} as unknown as ScrubState);
+		const shiftHalt = {
+			at: iso(T0),
+			reason: "a foreign issue landed at the next number",
+			kind: "shift",
+			expected: 8,
+			landed: 9,
+			originalNumber: 8,
+			nodeId: "node-9"
+		};
+		const h = mk({ at: iso(T0), reason: "the repo still has issues (batch-refused)", kind: "batch-refused", grantId: "grant-1" }, [
+			shiftHalt
+		]);
+		// --accept-shift on a batch-kind primary is refused: --after-batch is the recovery.
+		await expect(scrubCommand("resume", ["example-org/repo", "--accept-shift"], h.config, h.deps)).rejects.toThrow(
+			/is a batch halt \(batch-refused\); resume --after-batch is its recovery/
+		);
+		// --after-batch promotes the shift halt to the primary.
+		const code = await scrubCommand("resume", ["example-org/repo", "--after-batch"], h.config, h.deps);
+		expect(code).toBe(0);
+		const chain = readScrubFile(h.statePath).state.scrubs!["scrub-1"]!.chains[0]!;
+		expect(chain.halt?.kind).toBe("shift");
+		expect(chain.haltMore ?? []).toHaveLength(0);
+		// The promoted shift halt's recovery then runs.
+		const h2 = mk(chain.halt as unknown as Record<string, unknown>, []);
+		(h2.deps.identity as ReturnType<typeof vi.fn>).mockResolvedValue(undefined);
+		const code2 = await scrubCommand("resume", ["example-org/repo", "--accept-shift"], h2.config, h2.deps);
+		expect(code2).toBe(0);
+		const chain2 = readScrubFile(h2.statePath).state.scrubs!["scrub-1"]!.chains[0]!;
+		expect(chain2.halt).toBeNull(); // the shift recovery unhalted the chain
 	});
 
 	it("resume --after-batch refuses a chain with no batch halt", async () => {
