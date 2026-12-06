@@ -109,6 +109,7 @@ const grantFixture = (over: Record<string, unknown> = {}): Record<string, unknow
 	tokenHash: hashToken("tok-1"),
 	createdAt: iso(T0),
 	expiresAt: iso(T0 + 86_400_000),
+	agent: "repo",
 	items: [
 		{
 			id: 11,
@@ -834,6 +835,9 @@ describe("the batched reservations (design #291 §3c)", () => {
 				})
 			]
 		});
+		// A second scrub's grant approved by ANOTHER agent: hidden from this caller.
+		const other = grantFixture({ grantId: "grant-2", step: "open", agent: "other-agent" });
+		const h2 = harness({ chains: [], secondScrub: true, grants: [grantFixture(), other] });
 		const status = (await h.call({ action: "session_status" })) as { grants?: Array<Record<string, unknown>> };
 		const grant = status.grants?.find((g) => g.grantId === "grant-1");
 		expect(grant).toBeDefined();
@@ -842,6 +846,12 @@ describe("the batched reservations (design #291 §3c)", () => {
 		const items = grant?.items as Array<Record<string, unknown>>;
 		expect(items[0]).toMatchObject({ name: "example-org/repo", status: "drawn", reason: "failed: the delete failed" });
 		expect(items[1]).toMatchObject({ name: "example-org/other", status: "ready", reason: null });
+		// The other agent's grant never shows.
+		expect(status.grants?.some((g) => g.grantId === "grant-2")).toBe(false);
+		// `pending` shows the same caller-scoped view.
+		const p = (await h2.call({ action: "pending" })) as { grants?: Array<Record<string, unknown>> };
+		expect(p.grants?.some((g) => g.grantId === "grant-1")).toBe(true);
+		expect(p.grants?.some((g) => g.grantId === "grant-2")).toBe(false);
 	});
 
 	it("a draw with retries already spent keeps the counter — the one-retry allowance is not re-armed", async () => {

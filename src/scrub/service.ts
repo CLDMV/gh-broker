@@ -407,7 +407,7 @@ export class ScrubService implements ScrubVerbs {
 			case "session_status":
 				return { result: this.sessionStatus(caller), audit: { action } };
 			case "pending":
-				return this.pending(rawArgs);
+				return this.pending(rawArgs, caller);
 			case "reserve":
 				return this.reserve(rawArgs, caller);
 			case "cancel":
@@ -1791,6 +1791,7 @@ export class ScrubService implements ScrubVerbs {
 				tokenHash: r2.tokenHash,
 				createdAt: iso(now),
 				expiresAt: iso(grantExpiry(now, this.limits)),
+				agent: caller.user,
 				items: r2.items.map((p) => ({ ...p, status: "ready" as const }))
 			};
 			this.store.write({
@@ -2644,10 +2645,23 @@ export class ScrubService implements ScrubVerbs {
 	}
 
 	/** `pending` (design #291 §3b): the slot's holder; the reservation id only for the right scrub token. */
-	private pending(rawArgs: Record<string, unknown>): ScrubCallOutcome {
+	private pending(rawArgs: Record<string, unknown>, caller: Caller): ScrubCallOutcome {
 		const state = this.mustRead();
 		const r = state.reservation;
-		if (!r) return { result: { reservation: null }, audit: { action: "pending" } };
+		// The caller's grants (§3c): only the grants this agent approved, with each item's
+		// status — the same view session_status shows.
+		const grants = state.grants
+			.filter((g) => g.agent === caller.user)
+			.map((g) => ({
+				grantId: g.grantId,
+				step: g.step,
+				scrubId: g.scrubId,
+				session: g.session,
+				expiresAt: g.expiresAt,
+				revoked: g.revoked ?? null,
+				items: g.items.map((i) => ({ name: i.name, id: i.id, status: i.status, reason: i.reason ?? null }))
+			}));
+		if (!r) return { result: { reservation: null, grants }, audit: { action: "pending" } };
 		const now = this.effectiveNow(state);
 		const view = {
 			kind: r.kind,
@@ -2660,7 +2674,10 @@ export class ScrubService implements ScrubVerbs {
 		};
 		const token = rawArgs.scrubToken;
 		if (token === undefined || token === null || token === "")
-			return { result: { reservation: view }, audit: { action: "pending", session: r.session, target: `${r.owner}/${r.repo}` } };
+			return {
+				result: { reservation: view, grants },
+				audit: { action: "pending", session: r.session, target: `${r.owner}/${r.repo}` }
+			};
 		if (typeof token !== "string" || hashToken(token) !== r.tokenHash)
 			throw new ScrubRefusal("the scrub token does not match the pending reservation", {
 				scrub: {
@@ -2671,7 +2688,7 @@ export class ScrubService implements ScrubVerbs {
 				}
 			});
 		return {
-			result: { reservation: { ...view, id: r.id } },
+			result: { reservation: { ...view, id: r.id }, grants },
 			audit: { action: "pending", ...(r.kind === "open" ? { scrubId: r.scrubId } : {}), session: r.session, target: `${r.owner}/${r.repo}` }
 		};
 	}
@@ -2713,18 +2730,19 @@ export class ScrubService implements ScrubVerbs {
 				});
 			}
 		}
-		// The caller's grants (§3c), each with its items' statuses and reasons. A grant is
-		// the caller's when its scrub token hash matches a scrub the caller can name —
-		// shown by session, like the rest of the status view.
-		const grants = state.grants.map((g) => ({
-			grantId: g.grantId,
-			step: g.step,
-			scrubId: g.scrubId,
-			session: g.session,
-			expiresAt: g.expiresAt,
-			revoked: g.revoked ?? null,
-			items: g.items.map((i) => ({ name: i.name, id: i.id, status: i.status, reason: i.reason ?? null }))
-		}));
+		// The caller's grants (§3c), each with its items' statuses and reasons: only the
+		// grants this agent approved (the grant's agent is recorded at batch_approve).
+		const grants = state.grants
+			.filter((g) => g.agent === caller.user)
+			.map((g) => ({
+				grantId: g.grantId,
+				step: g.step,
+				scrubId: g.scrubId,
+				session: g.session,
+				expiresAt: g.expiresAt,
+				revoked: g.revoked ?? null,
+				items: g.items.map((i) => ({ name: i.name, id: i.id, status: i.status, reason: i.reason ?? null }))
+			}));
 		return { chains, grants };
 	}
 

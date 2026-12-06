@@ -344,6 +344,8 @@ export interface BatchGrantRecord {
 	createdAt: string;
 	/** Fixed at approval: approval + scrub.batchGrantSeconds, shown in the reserve result. */
 	expiresAt: string;
+	/** The agent the approve authenticated — the caller `session_status`/`pending` show. */
+	agent: string;
 	/** Set when the grant is no longer live, with the reason. */
 	revoked?: BatchRevocation;
 	items: BatchGrantItem[];
@@ -1019,6 +1021,7 @@ function parseBatchGrant(v: unknown): BatchGrantRecord | undefined {
 	if (!isNonEmptyString(v.grantId) || !isNonEmptyString(v.scrubId)) return undefined;
 	if (v.step !== "open" && v.step !== "delete" && v.step !== "npm_ack") return undefined;
 	if (!isNonEmptyString(v.session) || !isNonEmptyString(v.connectionId) || !isNonEmptyString(v.tokenHash)) return undefined;
+	if (!isNonEmptyString(v.agent)) return undefined;
 	if (!isIso(v.createdAt) || !isIso(v.expiresAt)) return undefined;
 	if (v.revoked !== undefined && !isBatchRevocation(v.revoked)) return undefined;
 	if (!Array.isArray(v.items) || !v.items.every((i) => parseBatchItem(i) !== undefined)) return undefined;
@@ -1031,6 +1034,7 @@ function parseBatchGrant(v: unknown): BatchGrantRecord | undefined {
 		tokenHash: v.tokenHash,
 		createdAt: v.createdAt,
 		expiresAt: v.expiresAt,
+		agent: v.agent,
 		...(v.revoked !== undefined && BATCH_REVOCATIONS.includes(v.revoked) ? { revoked: v.revoked } : {}),
 		items: v.items.flatMap((i) => {
 			const parsed = parseBatchItem(i);

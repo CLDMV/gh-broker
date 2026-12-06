@@ -86,6 +86,7 @@ const grantFixture = (over: Record<string, unknown> = {}): Record<string, unknow
 	tokenHash: hashToken("tok-1"),
 	createdAt: iso(T0),
 	expiresAt: iso(T0 + 86_400_000),
+	agent: "repo",
 	items: [
 		{
 			id: 11,
