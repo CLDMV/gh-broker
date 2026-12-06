@@ -80,6 +80,13 @@ describe("the owner repo list routes (round-DC)", () => {
 				const repoRef = spec.paths["/orgs/{org}/repos"].get.responses["200"].content["application/json"].schema.items.$ref;
 				const repoSchema = spec.components.schemas[repoRef.split("/").pop()!];
 				for (const row of page1) for (const key of Object.keys(row)) expect(Object.keys(repoSchema.properties)).toContain(key);
+				// Every required key of the org route's minimal-repository schema is present
+				// (round-13 item 5c)...
+				for (const key of repoSchema.required ?? []) expect(Object.keys(page1[0]!)).toContain(key);
+				// ...and every required key of the user route's repository schema too.
+				const repoFullRef = spec.paths["/user/repos"].get.responses["200"].content["application/json"].schema.items.$ref;
+				const repoFull = spec.components.schemas[repoFullRef.split("/").pop()!];
+				for (const key of repoFull.required ?? []) expect(Object.keys(userRows[0]!)).toContain(key);
 				// Both routes and their parameters exist in the openapi description (round-12
 				// item 3): the org route takes `type`, the user route takes `affiliation`.
 				const orgParams = spec.paths["/orgs/{org}/repos"].get;

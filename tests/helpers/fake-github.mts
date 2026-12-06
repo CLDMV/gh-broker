@@ -29,6 +29,8 @@
  */
 
 import { createServer, type Server, type IncomingMessage, type ServerResponse } from "node:http";
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
 
 export interface FakeIssue {
 	number: number;
@@ -52,8 +54,34 @@ export interface FakeIssue {
 	user?: { login: string };
 }
 
+/** The list rows must carry every key the description's `repository` schema requires
+ * (round-13 item 5c): the org route's `minimal-repository` requirements are a subset, so
+ * one shape serves both routes. The defaults are type-driven and empty; repoShape's own
+ * fields override them with meaningful values. */
+const REQUIRED_REPO_DEFAULTS: Record<string, unknown> = (() => {
+	const spec = JSON.parse(readFileSync(join("node_modules", "@octokit", "openapi", "generated", "api.github.com.json"), "utf8")) as {
+		components: {
+			schemas: Record<
+				string,
+				{ required?: string[]; properties: Record<string, { type?: string; anyOf?: Array<{ type?: string; nullable?: boolean }> }> }
+			>;
+		};
+	};
+	const schema = spec.components.schemas["repository"];
+	const out: Record<string, unknown> = {};
+	for (const key of schema.required ?? []) {
+		const prop = schema.properties[key] ?? {};
+		const t = prop.anyOf?.map((a) => a.type).find(Boolean) ?? prop.type;
+		out[key] = t === "number" || t === "integer" ? 0 : t === "boolean" ? false : t === "string" ? "" : null;
+	}
+	return out;
+})();
+
 export interface FakeRepo {
 	id: number;
+	/** The owner's GitHub type (round-13 item 6): the fake varies it per repo so a test
+	 * can record a user-owned repo whose login differs from the token's. */
+	ownerType?: "User" | "Organization";
 	/** The repository's registered GraphQL node id (stable across reads). */
 	node_id: string;
 	name: string;
@@ -119,6 +147,11 @@ export class FakeGitHub {
 	/** Round-12 item 3: when set, the org list's Nth page answers 500 — a later page
 	 * failing must read as incomplete, never as absent. */
 	failOrgListPage: number | undefined = undefined;
+	/** Round-13 item 7: when set, a different repo slides into the org list during the
+	 * FIRST walk, so two walks can agree on length while disagreeing on ids — the old id
+	 * can slide across a page boundary. */
+	shiftOnFirstWalk = false;
+	private orgListWalk = 0;
 	readonly orgSecrets = {
 		actions: [] as Array<{ name: string; repos: number[] }>,
 		dependabot: [] as Array<{ name: string; repos: number[] }>,
@@ -403,7 +436,13 @@ export class FakeGitHub {
 			const org = seg(1).toLowerCase();
 			const page = Math.max(1, Number(query.get("page") ?? "1") || 1);
 			const perPage = Math.max(1, Number(query.get("per_page") ?? "30") || 30);
-			const rows = [...this.repos.values()].filter((r) => r.owner.toLowerCase() === org);
+			if (page === 1) this.orgListWalk++;
+			let rows = [...this.repos.values()].filter((r) => r.owner.toLowerCase() === org);
+			if (this.shiftOnFirstWalk && this.orgListWalk === 1 && rows.length > 0) {
+				const shifted = [...rows];
+				shifted[0] = { ...shifted[0]!, id: 99999, name: "shifted-in" };
+				rows = shifted;
+			}
 			if (this.failOrgListPage !== undefined && page === this.failOrgListPage) return { status: 500, body: { message: "boom" } };
 			return { body: rows.slice((page - 1) * perPage, page * perPage).map((r) => this.repoShape(r)) };
 		}
@@ -973,6 +1012,7 @@ export class FakeGitHub {
 
 	private repoShape(repo: FakeRepo): Record<string, unknown> {
 		return {
+			...REQUIRED_REPO_DEFAULTS,
 			id: repo.id,
 			name: repo.name,
 			full_name: `${repo.owner}/${repo.name}`,
@@ -990,7 +1030,7 @@ export class FakeGitHub {
 			forks_count: repo.forks,
 			stargazers_count: repo.stars,
 			subscribers_count: repo.watchers,
-			owner: { login: repo.owner, type: "Organization" },
+			owner: { login: repo.owner, type: repo.ownerType ?? "Organization" },
 			visibility: repo.private ? "private" : "public",
 			security_and_analysis: { secret_scanning: { status: "enabled" } },
 			...(repo.packages > 0 ? { packages: repo.packages } : {})

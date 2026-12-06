@@ -213,6 +213,72 @@ describe("the crash test (design #291 §9)", () => {
 		}
 	});
 
+	it("same-length owner-list walks that disagree stay unconfirmed (round-13 item 7)", { timeout: 120_000 }, async () => {
+		const c = await startCase({});
+		try {
+			// The fake's walk-shift knob: during the FIRST walk a different repo slides into
+			// the org list, so the two walks have the same length but different id sets —
+			// the old id can slide across a page boundary, and equal lengths are not proof.
+			// A length-only compare (m07) would confirm here.
+			c.fake.shiftOnFirstWalk = true;
+			const opened = await openChain({ fake: c.fake, daemon: c.daemon!, client: c.client!, scrubSeed: SCRUB_SEED });
+			expect(opened.opened.ok).toBe(true);
+			const step = await call(c.client!, "reserve", {
+				kind: "delete",
+				owner: "example-org",
+				repo: "example-repo",
+				session: SESSION,
+				scrubToken: SCRUB_TOKEN
+			});
+			expect(step.ok).toBe(false);
+			expect(step.error).toMatch(/could not be shown complete|not visible in a complete owner list/);
+		} finally {
+			await stopCase(c);
+		}
+	});
+
+	it("the delete coverage proves the user route for the token's own repos (round-13 item 5b)", { timeout: 120_000 }, async () => {
+		const c = await startCase({});
+		try {
+			// The chain's repo is owned by the scrub token's own user, so the coverage proof
+			// must go to GET /user/repos?affiliation=owner — a broker that drops the
+			// parameter makes the fake refuse the list, and the reserve fails.
+			c.fake.repo("scrub-bot/own-repo");
+			const openStep = await call(c.client!, "reserve", {
+				kind: "open",
+				owner: "scrub-bot",
+				repo: "own-repo",
+				session: SESSION,
+				scrubToken: SCRUB_TOKEN,
+				scrubId: "scrub-crash-1",
+				budgets: theBudgets()
+			});
+			expect(openStep.ok, `open: ${openStep.error ?? ""}`).toBe(true);
+			// The open reservation is spent by its session_open, freeing the global slot.
+			const reservationId = String(
+				((openStep.result as { detail?: { reservation?: { id?: string } } }).detail?.reservation as { id?: string } | undefined)?.id ?? ""
+			);
+			const sessionStep = await call(c.client!, "session_open", {
+				reservationId,
+				session: SESSION,
+				scrubToken: SCRUB_TOKEN,
+				otp: scrubCode(SCRUB_SEED)
+			});
+			expect(sessionStep.ok, `session: ${sessionStep.error ?? ""}`).toBe(true);
+			const deleteStep = await call(c.client!, "reserve", {
+				kind: "delete",
+				owner: "scrub-bot",
+				repo: "own-repo",
+				session: SESSION,
+				scrubToken: SCRUB_TOKEN
+			});
+			expect(deleteStep.ok, `delete: ${deleteStep.error ?? ""}`).toBe(true);
+			expect(c.fake.requests.some((r) => r.startsWith("GET /user/repos"))).toBe(true); // the user route ran
+		} finally {
+			await stopCase(c);
+		}
+	});
+
 	it("an upstream call held open: nothing is written, and the restart resumes clean", { timeout: 120_000 }, async () => {
 		const c = await startCase({});
 		try {
