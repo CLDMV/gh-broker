@@ -710,7 +710,13 @@ export class FakeGitHub {
 						}
 					}
 				}
-				if (rest[1] === "secrets" && method === "GET") return { body: { total_count: repo.repoSecrets, secrets: [] } };
+				if (rest[1] === "secrets" && method === "GET")
+					return {
+						body: {
+							total_count: repo.repoSecrets,
+							secrets: Array.from({ length: repo.repoSecrets }, (_, i) => ({ name: `REPO_SECRET_${i + 1}` }))
+						}
+					};
 				if (rest[1] === "workflows" && rest[3] === "dispatches" && method === "POST") {
 					// The run id rides ONLY on the docs' return_run_details body field; without
 					// it the answer is a bare 204 and the run is unbound.
@@ -730,10 +736,22 @@ export class FakeGitHub {
 				}
 			}
 			if (head === "dependabot" && rest[1] === "secrets" && method === "GET")
-				return { body: { total_count: repo.dependabotSecrets, secrets: [] } };
+				return {
+					body: {
+						total_count: repo.dependabotSecrets,
+						secrets: Array.from({ length: repo.dependabotSecrets }, (_, i) => ({ name: `DEPENDABOT_SECRET_${i + 1}` }))
+					}
+				};
 			if (head === "codespaces" && rest[1] === "secrets" && method === "GET")
-				return { body: { total_count: repo.codespacesSecrets, secrets: [] } };
-			if (head === "keys" && method === "GET") return { body: Array.from({ length: repo.deployKeys }, (_, i) => ({ id: i + 1 })) };
+				return {
+					body: {
+						total_count: repo.codespacesSecrets,
+						secrets: Array.from({ length: repo.codespacesSecrets }, (_, i) => ({ name: `CODESPACES_SECRET_${i + 1}` }))
+					}
+				};
+			if (head === "keys" && method === "GET")
+				return { body: Array.from({ length: repo.deployKeys }, (_, i) => ({ id: i + 1, title: `deploy-key-${i + 1}` })) };
+			if (head === "forks" && method === "GET") return { body: [] }; // no forks under test yet (the BR identity reads walk it)
 			if (head === "releases" && method === "GET")
 				return {
 					body: Array.from({ length: repo.releases }, (_, i) => ({
@@ -742,7 +760,7 @@ export class FakeGitHub {
 					}))
 				};
 			if (head === "security-advisories" && method === "GET")
-				return { body: Array.from({ length: repo.advisories }, (_, i) => ({ id: i + 1 })) };
+				return { body: Array.from({ length: repo.advisories }, (_, i) => ({ id: i + 1, ghsa_id: `GHSA-test-${i + 1}` })) };
 			if (head === "projects" && method === "GET") return { body: Array.from({ length: repo.projects }, (_, i) => ({ id: i + 1 })) };
 			if (head === "hooks") {
 				if (method === "GET" && rest.length === 1)
