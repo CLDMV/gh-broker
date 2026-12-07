@@ -1550,17 +1550,11 @@ export class ScrubService implements ScrubVerbs {
 							{ scrub: { action: "reserve" } }
 						);
 					// The owner type is recorded onto an existing chain that lacks it, like the
-					// single reserve does (M5).
-					if (chain && identity.ownerType && chain.ownerType === undefined) {
-						const chainFound = chain;
-						await this.store.run(() => {
-							const state = this.mustRead();
-							const scrub2 = state.scrubs[scrubId];
-							if (!scrub2) return;
-							const chain2 = this.findUnfinishedChain(scrub2.chains, (c) => c.oldId === chainFound.oldId);
-							if (chain2 && chain2.ownerType === undefined) this.writeChain(state, scrubId, { ...chain2, ownerType: identity.ownerType });
-						});
-					}
+					// single reserve does (M5) — COLLECTED here, written after the loop, so a
+					// later item's refusal does not leave an owner type behind on an otherwise
+					// refused batch.
+					if (chain && identity.ownerType && chain.ownerType === undefined)
+						ownerTypes.push({ oldId: chain.oldId, ownerType: identity.ownerType });
 				}
 			}
 			// The reads (§3c): the destruction set for open and delete, the npm-provenance
@@ -2650,6 +2644,8 @@ export class ScrubService implements ScrubVerbs {
 				throw new ScrubRefusal("the chain is not in the moved-out phase anymore", { scrub: context });
 			if (this.isHalted(chain))
 				throw new ScrubRefusal(`the chain is halted: ${this.haltReason(chain)} — the attempted write refuses`, { scrub: context });
+			// The PC-window arm is unreachable while the phase gate above holds (the window
+			// requires the deleted phase) — kept fail-closed, like the settle validators.
 			if (this.createUnprovenWindow(chain))
 				throw new ScrubRefusal("the chain is in the PC window (create attempted, not proven) — the attempted write refuses", {
 					scrub: context
