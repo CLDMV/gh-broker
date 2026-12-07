@@ -1531,6 +1531,25 @@ describe("the batched reservations (design #291 §3c)", () => {
 		await expect(
 			h.call({ action: "reserve", kind: "delete", owner: "example-org", repo: "repo", session: "sess-1", scrubToken: "tok-1" })
 		).rejects.toThrow(/the chain is halted/);
+		// A chain whose primary is clear and whose halt sits ONLY in haltMore (what the
+		// resume promotion leaves mid-sequence) is equally halted — the gate reads both.
+		h.store.write({
+			...h.readState(),
+			scrubs: {
+				...h.readState().scrubs,
+				"scrub-1": {
+					...h.readState().scrubs!["scrub-1"]!,
+					chains: h.readState().scrubs!["scrub-1"]!.chains.map((c) => ({
+						...c,
+						halt: null,
+						haltMore: [{ at: iso(T0), reason: "the repo still has issues (batch-refused)", kind: "batch-refused" as const }]
+					}))
+				}
+			}
+		});
+		await expect(
+			h.call({ action: "reserve", kind: "delete", owner: "example-org", repo: "repo", session: "sess-1", scrubToken: "tok-1" })
+		).rejects.toThrow(/the chain is halted/);
 	});
 
 	it("a recreated repo at the name is not the chain's own repo — the batch refuses and the draw drops (M5's H6 backstop)", async () => {
