@@ -1393,6 +1393,15 @@ export class ScrubService implements ScrubVerbs {
 					scrub: { action: "reserve" }
 				});
 		}
+		// Round-3 nit: a scrub with a PC-halted chain cannot approve a batch (the approve
+		// refuses before the spend), so the reserve refuses too — a user is never shown a
+		// batch they cannot approve.
+		const pcHalted = (existingScrub?.chains ?? []).find((c) => this.isLiveChain(c) && this.hasPcHalt(c));
+		if (pcHalted)
+			throw new ScrubRefusal(
+				`scrub ${scrubId} has a PC-halted chain at ${pcHalted.oldName} (${this.pcHaltOf(pcHalted)!.label}) — only the create's retry runs against a PC halt; resume it first. Nothing was reserved.`,
+				{ scrub: { action: "reserve" } }
+			);
 		const ids = this.repoIds();
 		if (!ids)
 			throw new ScrubRefusal("the repo ids are not resolved (the id gate passed, but the closure raced) — refusing fail closed", {
@@ -1851,10 +1860,10 @@ export class ScrubService implements ScrubVerbs {
 		// per-item loop above already refused the item's own halted chains (any reason);
 		// this scrub-wide check catches the unrelated ones, before the spend.
 		const scrubChains = pre.state.scrubs[r.scrubId]?.chains ?? [];
-		const pcHalted = scrubChains.find((c) => this.isLiveChain(c) && this.isHalted(c) && c.halt?.label !== undefined);
+		const pcHalted = scrubChains.find((c) => this.isLiveChain(c) && this.hasPcHalt(c));
 		if (pcHalted)
 			return refuse(
-				`scrub ${r.scrubId} has a PC-halted chain at ${pcHalted.oldName} (${pcHalted.halt?.label}) — only the create's retry runs against a PC halt; resume it first. Nothing was spent.`
+				`scrub ${r.scrubId} has a PC-halted chain at ${pcHalted.oldName} (${this.pcHaltOf(pcHalted)!.label}) — only the create's retry runs against a PC halt; resume it first. Nothing was spent.`
 			);
 		// The code, once: notBefore = the reserve's step boundary (§3b).
 		const otpAudit = await this.authorizeConsuming(r.id, context, action, otp, caller.user, Date.parse(r.createdAt));
@@ -1905,10 +1914,10 @@ export class ScrubService implements ScrubVerbs {
 				// A PC-labelled halt on an UNRELATED chain still voids scrub-wide: the whole
 				// scrub is in the create-continuation window (SF4's original ask), and the
 				// code is already spent — the void is the recovery, not a refund.
-				if (!own && this.isHalted(c) && c.halt?.label !== undefined)
+				if (!own && this.hasPcHalt(c))
 					this.voidHere(
 						state,
-						`scrub ${r2.scrubId} has a PC-halted chain at ${c.oldName} (${c.halt?.label}) — nothing is approved`,
+						`scrub ${r2.scrubId} has a PC-halted chain at ${c.oldName} (${this.pcHaltOf(c)!.label}) — nothing is approved`,
 						context
 					);
 			}
@@ -2234,11 +2243,8 @@ export class ScrubService implements ScrubVerbs {
 			);
 		if (chain && chain.create.attempted !== null && chain.create.confirmed === null)
 			return await bucket3(`the chain at ${item.name} has an attempted create that is not proven yet (PC)`, undefined);
-		if (
-			chain?.halt &&
-			(chain.halt.label === "create-unproven" || chain.halt.label === "create-squatted" || chain.halt.label === "create-quieting")
-		)
-			return await bucket3(`the chain at ${item.name} carries a PC halt: ${chain.halt.reason}`, undefined);
+		if (chain && this.hasPcHalt(chain))
+			return await bucket3(`the chain at ${item.name} carries a PC halt: ${this.pcHaltOf(chain)!.reason}`, undefined);
 		// ---- Bucket 4: the per-repo readiness, every per-repo check of the per-step action,
 		// in its own order. Failure: the item drops with the reason, the repo's chain (of
 		// this scrub) halts batch-refused with its ready items dropped everywhere, and
@@ -3489,6 +3495,17 @@ export class ScrubService implements ScrubVerbs {
 	/** M1: a halt lands on the primary slot first; later ones accumulate in haltMore. */
 	private applyHalt(c: ChainRecord, halt: HaltRecord): ChainRecord {
 		return c.halt === null ? { ...c, halt } : { ...c, haltMore: [...(c.haltMore ?? []), halt] };
+	}
+
+	/** Round-3 SF2: the chain's first PC-labelled halt — the primary or an accumulated one.
+	 * The primary-only reads missed a PC halt buried in haltMore; this is the one PC
+	 * question, asked the same way everywhere (and the label the messages name). */
+	private pcHaltOf(c: ChainRecord): HaltRecord | undefined {
+		return [c.halt, ...(c.haltMore ?? [])].find((h): h is HaltRecord => h !== null && h !== undefined && h.label !== undefined);
+	}
+
+	private hasPcHalt(c: ChainRecord): boolean {
+		return this.pcHaltOf(c) !== undefined;
 	}
 
 	/** Whether `chain` is still live (round-5 H1): a retired or finished chain is history —
@@ -5090,8 +5107,10 @@ export class ScrubService implements ScrubVerbs {
 			// here inside the section.
 			if (this.isHalted(chain2)) this.voidHere(state, `the chain is halted: ${this.haltReason(chain2)} — nothing was spent`, context);
 			// The attempted check matches the draw path's second-record guard — EXCEPT the
-			// crash-path retry, which legitimately re-records `attempted` for its own delete.
-			if (!crashRetry && chain2.delete.attempted !== null)
+			// §3b crash-path retry, which legitimately re-records `attempted` for its own
+			// delete; the exemption covers exactly that retry (the same attempted value the
+			// pre-read chain carried into the crash path).
+			if (chain2.delete.attempted !== null && !(crashRetry && chain2.delete.attempted === chain.delete.attempted))
 				this.voidHere(state, "the chain's delete is already attempted — the attempted write refuses a second record", context);
 			const spent: ScrubReservation = { ...r2, spentAt: iso(this.now()) };
 			this.store.write({
