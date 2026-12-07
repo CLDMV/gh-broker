@@ -1666,12 +1666,17 @@ describe("the batched reservations (design #291 §3c)", () => {
 						c.oldId === 82
 							? {
 									...c,
-									halt: {
-										at: iso(T0),
-										reason: "the create is attempted and not proven (PC)",
-										kind: "squat" as const,
-										label: "create-unproven" as const
-									}
+									// The PC halt sits in haltMore behind an unlabelled primary: the
+									// reserve site must walk the accumulated halts too (item 5).
+									halt: { at: iso(T0), reason: "an unlabelled halt", kind: "foreign" as const },
+									haltMore: [
+										{
+											at: iso(T0),
+											reason: "the create is attempted and not proven (PC)",
+											kind: "squat" as const,
+											label: "create-unproven" as const
+										}
+									]
 								}
 							: c
 					)

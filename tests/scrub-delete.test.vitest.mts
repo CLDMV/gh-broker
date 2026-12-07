@@ -459,6 +459,38 @@ describe("the consuming reserves", () => {
 		expect(chain.delete.confirmed).toBeNull(); // the record stays attempted
 	});
 
+	it("the crash-path retry's exemption covers exactly its own attempted value (item 5)", async () => {
+		// The chain carries a crash record (attempted, unconfirmed); the crash path finds
+		// the repo still ours (200, same id) and retries. A DIFFERENT attempted value lands
+		// between the crash path's identity read and the section (the authorizeOnce mock
+		// writes it): the retry's exemption must not cover a second record — the old
+		// `!crashRetry` condition let it through.
+		const h = harness(chainFixture({ delete: { attempted: iso(T0), confirmed: null, retries: 0 } }));
+		(h.gate.authorizeOnce as ReturnType<typeof vi.fn>).mockImplementation(() => {
+			const state = h.readState();
+			h.store.write({
+				...state,
+				scrubs: {
+					...state.scrubs,
+					"scrub-1": {
+						...state.scrubs!["scrub-1"]!,
+						chains: state.scrubs!["scrub-1"]!.chains.map((c) => ({
+							...c,
+							delete: { attempted: iso(T0 + 5_000), confirmed: c.delete.confirmed, retries: c.delete.retries }
+						}))
+					}
+				}
+			});
+			return { otp: "single-use" as const };
+		});
+		await h.call({ action: "reserve", kind: "delete", owner: "example-org", repo: "repo", session: "sess-1", scrubToken: "tok-1" });
+		const reservationId = h.readState().reservation!.id;
+		await expect(h.call({ action: "repo_delete", reservationId, otp: "123456", session: "sess-1", scrubToken: "tok-1" })).rejects.toThrow(
+			/already attempted — the attempted write refuses a second record/
+		);
+		expect(h.github.repoDelete as ReturnType<typeof vi.fn>).not.toHaveBeenCalled();
+	});
+
 	it("an attempted record landing mid-spend is caught inside the spend section (round 3)", async () => {
 		// The fresh (non-crash) path: the pre-read chain has no attempted record, so the
 		// crash path is skipped — and a concurrent writer lands one during the consume's
