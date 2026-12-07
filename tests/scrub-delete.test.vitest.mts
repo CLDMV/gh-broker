@@ -459,6 +459,41 @@ describe("the consuming reserves", () => {
 		expect(chain.delete.confirmed).toBeNull(); // the record stays attempted
 	});
 
+	it("an attempted record landing mid-spend is caught inside the spend section (round 3)", async () => {
+		// The fresh (non-crash) path: the pre-read chain has no attempted record, so the
+		// crash path is skipped — and a concurrent writer lands one during the consume's
+		// check (2). The section's own re-check refuses before any DELETE.
+		const h = harness(chainFixture());
+		let identityCalls = 0;
+		(h.github.identity as ReturnType<typeof vi.fn>).mockImplementation(async () => {
+			identityCalls++;
+			if (identityCalls < 2) return { id: 11, fullName: "example-org/repo" };
+			const state = h.readState();
+			h.store.write({
+				...state,
+				scrubs: {
+					...state.scrubs,
+					"scrub-1": {
+						...state.scrubs!["scrub-1"]!,
+						chains: state.scrubs!["scrub-1"]!.chains.map((c) => ({
+							...c,
+							delete: { attempted: iso(T0), confirmed: c.delete.confirmed, retries: c.delete.retries }
+						}))
+					}
+				}
+			});
+			return { id: 11, fullName: "example-org/repo" };
+		});
+		await h.call({ action: "reserve", kind: "delete", owner: "example-org", repo: "repo", session: "sess-1", scrubToken: "tok-1" });
+		const reservationId = h.readState().reservation!.id;
+		await expect(h.call({ action: "repo_delete", reservationId, otp: "123456", session: "sess-1", scrubToken: "tok-1" })).rejects.toThrow(
+			/already attempted — the attempted write refuses a second record/
+		);
+		expect(h.github.repoDelete as ReturnType<typeof vi.fn>).not.toHaveBeenCalled();
+		const chain = h.readState().scrubs!["scrub-1"]!.chains[0]!;
+		expect(chain.delete.confirmed).toBeNull(); // nothing confirmed
+	});
+
 	it("a halt landing mid-spend is caught inside the spend section (should-fix 2)", async () => {
 		// The halt check before the code reads the pre-read chain; a halt written by the
 		// identity mock (what a concurrent halting action does) lands after it — the

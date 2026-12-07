@@ -26,13 +26,13 @@ import { describe, it, expect, vi, beforeEach, afterEach, afterAll } from "vites
 // runs a hook the tests set — the deterministic injection point between the CAS and the
 // step's section, where no github mock can run (there are no calls between the two).
 // The hook's state lives here (vi.hoisted), not on a fabricated crash.ts export.
-const crashHook = vi.hoisted(() => ({ fn: null as (() => void) | null }));
+const crashHook = vi.hoisted(() => ({ fn: null as ((point: string) => void) | null }));
 vi.mock("../src/scrub/crash.ts", async (importOriginal) => {
 	const actual = await importOriginal<typeof import("../src/scrub/crash.ts")>();
 	return {
 		...actual,
-		crashPoint: async () => {
-			crashHook.fn?.();
+		crashPoint: async (point: string) => {
+			crashHook.fn?.(point);
 		}
 	};
 });
@@ -1120,8 +1120,9 @@ describe("the batched reservations (design #291 §3c)", () => {
 			h.call({ action: "batch_draw", grantId: "grant-1", owner: "example-org", repo: "repo", session: "sess-1", scrubToken: "tok-1" })
 		).rejects.toThrow(/has an attempted delete — a crashed delete's retry is a §3b recovery, not a batch draw/);
 		// The step section re-checks attempted/liveness too (should-fix 2): the window
-		// between the CAS and the attempted write is closed for a concurrent store writer,
-		// though no in-process test can reach it — the draw-side guard above fires first.
+		// between the CAS and the attempted write is closed for a concurrent store writer —
+		// the crash hook's tests below reach it ("a halt landing between the CAS and the
+		// attempted write refuses the draw" and its attempted/liveness siblings).
 		expect(h.readState().grants![0]!.items[0]!.status).toBe("dropped");
 		expect(h.github.repoDelete as ReturnType<typeof vi.fn>).not.toHaveBeenCalled();
 	});
@@ -1592,6 +1593,107 @@ describe("the batched reservations (design #291 §3c)", () => {
 		).resolves.toBeTruthy();
 	});
 
+	it("a PC-labelled halt buried in haltMore refuses the approve before the code (round 3)", async () => {
+		// The N1 checks read the primary halt's label only; hasPcHalt walks the accumulated
+		// halts too — an unlabelled primary with a PC-labelled haltMore entry is still a PC
+		// halt, and the approve refuses before the spend.
+		const h = harness();
+		await h.call({
+			action: "reserve",
+			kind: "batch",
+			step: "delete",
+			scrubId: "scrub-1",
+			session: "sess-1",
+			scrubToken: "tok-1",
+			items: [{ owner: "example-org", repo: "repo" }]
+		});
+		const gateCalls = (h.gate.authorizeOnce as ReturnType<typeof vi.fn>).mock.calls.length;
+		// An UNRELATED chain: an unlabelled primary halt with a PC-labelled accumulated one.
+		h.store.write({
+			...h.readState(),
+			scrubs: {
+				...h.readState().scrubs,
+				"scrub-1": {
+					...h.readState().scrubs!["scrub-1"]!,
+					chains: [
+						...h.readState().scrubs!["scrub-1"]!.chains,
+						chainFixture({ oldId: 81, oldName: "example-org/created", phase: "deleted", create: { attempted: iso(T0), confirmed: null } })
+					].map((c) =>
+						c.oldId === 81
+							? {
+									...c,
+									halt: { at: iso(T0), reason: "an unlabelled halt", kind: "foreign" as const },
+									haltMore: [
+										{
+											at: iso(T0),
+											reason: "the create is attempted and not proven (PC)",
+											kind: "squat" as const,
+											label: "create-unproven" as const
+										}
+									]
+								}
+							: c
+					)
+				}
+			}
+		});
+		await expect(
+			h.call({
+				action: "batch_approve",
+				reservationId: h.readState().reservation!.id,
+				otp: "123456",
+				session: "sess-1",
+				scrubToken: "tok-1"
+			})
+		).rejects.toThrow(/has a PC-halted chain at example-org\/created \(create-unproven\) — only the create's retry runs against a PC halt/);
+		expect((h.gate.authorizeOnce as ReturnType<typeof vi.fn>).mock.calls.length).toBe(gateCalls); // no code spent
+	});
+
+	it("a batch reserve refuses while the scrub carries a PC-labelled halt (round 3)", async () => {
+		// The approve would refuse before the spend — the reserve refuses up front, so the
+		// user is never shown a batch they cannot approve.
+		const h = harness();
+		h.store.write({
+			...h.readState(),
+			scrubs: {
+				...h.readState().scrubs,
+				"scrub-1": {
+					...h.readState().scrubs!["scrub-1"]!,
+					chains: [
+						...h.readState().scrubs!["scrub-1"]!.chains,
+						chainFixture({ oldId: 82, oldName: "example-org/created", phase: "deleted", create: { attempted: iso(T0), confirmed: null } })
+					].map((c) =>
+						c.oldId === 82
+							? {
+									...c,
+									halt: {
+										at: iso(T0),
+										reason: "the create is attempted and not proven (PC)",
+										kind: "squat" as const,
+										label: "create-unproven" as const
+									}
+								}
+							: c
+					)
+				}
+			}
+		});
+		await expect(
+			h.call({
+				action: "reserve",
+				kind: "batch",
+				step: "delete",
+				scrubId: "scrub-1",
+				session: "sess-1",
+				scrubToken: "tok-1",
+				items: [{ owner: "example-org", repo: "repo" }]
+			})
+		).rejects.toThrow(
+			/has a PC-halted chain at example-org\/created \(create-unproven\) — only the create's retry runs against a PC halt; resume it first. Nothing was reserved/
+		);
+		expect(h.readState().reservation).toBeNull();
+	});
+
 	it("a pre-existing PC halt anywhere in the scrub refuses the approve before the code (N1)", async () => {
 		const h = harness();
 		await h.call({
@@ -1699,12 +1801,59 @@ describe("the batched reservations (design #291 §3c)", () => {
 		expect(h.readState().reservation).toBeNull(); // voided
 	});
 
+	it("a stale attempted record landing in the draw window refuses the attempted write (round 3)", async () => {
+		// The CAS has no attempted check; a concurrent store writer lands one after the CAS
+		// wrote drawn — the section's own re-check refuses before any upstream call.
+		const h = harness({ grants: [grantFixture()] });
+		crashHook.fn = (point) => {
+			if (point !== "batch-drawn") return;
+			const state = h.readState();
+			h.store.write({
+				...state,
+				scrubs: {
+					...state.scrubs,
+					"scrub-1": {
+						...state.scrubs!["scrub-1"]!,
+						chains: state.scrubs!["scrub-1"]!.chains.map((c) => ({
+							...c,
+							delete: { attempted: iso(T0), confirmed: c.delete.confirmed, retries: c.delete.retries }
+						}))
+					}
+				}
+			});
+		};
+		await expect(
+			h.call({ action: "batch_draw", grantId: "grant-1", owner: "example-org", repo: "repo", session: "sess-1", scrubToken: "tok-1" })
+		).rejects.toThrow(/the chain's delete is already attempted — the attempted write refuses a second record/);
+		expect(h.github.repoDelete as ReturnType<typeof vi.fn>).not.toHaveBeenCalled();
+		expect(h.readState().grants![0]!.items[0]!.status).toBe("drawn"); // the CAS wrote drawn; the step refused after
+	});
+
+	it("a grant revoked in the draw window refuses the attempted write (round 3)", async () => {
+		// The CAS checked liveness; a concurrent root revoke lands between the CAS and the
+		// section — the section's own grantLive re-check refuses.
+		const h = harness({ grants: [grantFixture()] });
+		crashHook.fn = (point) => {
+			if (point !== "batch-drawn") return;
+			const state = h.readState();
+			h.store.write({
+				...state,
+				grants: state.grants.map((g) => (g.grantId === "grant-1" ? { ...g, revoked: "connection" as const } : g))
+			});
+		};
+		await expect(
+			h.call({ action: "batch_draw", grantId: "grant-1", owner: "example-org", repo: "repo", session: "sess-1", scrubToken: "tok-1" })
+		).rejects.toThrow(/the grant is no longer live \(revoked: connection or expired\) — the attempted write refuses/);
+		expect(h.github.repoDelete as ReturnType<typeof vi.fn>).not.toHaveBeenCalled();
+	});
+
 	it("a halt landing between the CAS and the attempted write refuses the draw (should-fix 2)", async () => {
 		// The CAS wrote `drawn`; a concurrent store writer (root's import) lands a halt
 		// before the step's section runs — the section's own re-check refuses, the item
 		// stays drawn, and no upstream call runs.
 		const h = harness({ grants: [grantFixture()] });
-		crashHook.fn = () => {
+		crashHook.fn = (point) => {
+			if (point !== "batch-drawn") return; // only the draw window's own point
 			const state = h.readState();
 			h.store.write({
 				...state,
