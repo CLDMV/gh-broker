@@ -195,7 +195,14 @@ async function resume(rest: string[], config: ConfigLayer, d: ScrubDeps): Promis
 	}
 	const chains = scrub.chains.map((c) => (c === chain ? updated : c)); // by identity: a finished chain of the same name is left alone
 	d.writeStore(path, { ...reading.state, scrubs: { ...reading.state.scrubs, [scrub.scrubId]: { ...scrub, chains } } }, seen);
-	d.log(`resumed ${chainName}: the halt is cleared${acceptShift ? `, offset ${updated.offset}, nextNumber ${updated.nextNumber}` : ""}.`);
+	// The resume either clears the halt outright or promotes the next accumulated one
+	// (M2): the print names which, so the operator knows a halt is still standing.
+	const promoted = updated.halt !== null;
+	d.log(
+		promoted
+			? `resumed ${chainName}: the halt is cleared, but ${updated.halt!.reason} is still standing (the next accumulated halt is now primary)${acceptShift ? `, offset ${updated.offset}, nextNumber ${updated.nextNumber}` : ""}.`
+			: `resumed ${chainName}: the halt is cleared${acceptShift ? `, offset ${updated.offset}, nextNumber ${updated.nextNumber}` : ""}.`
+	);
 	return 0;
 }
 

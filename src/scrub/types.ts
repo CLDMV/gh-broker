@@ -625,7 +625,7 @@ function parseChain(v: unknown): ChainRecord | undefined {
 	// the shape rejects the file, fail closed.
 	const movedOut = parseMovedOut(v.movedOut);
 	if (movedOut === undefined) return undefined;
-	const halt = parseHalt(v.halt);
+	let halt = parseHalt(v.halt);
 	if (halt === undefined) return undefined;
 	const claim = parseClaim(v.claim);
 	if (claim === undefined) return undefined;
@@ -689,6 +689,15 @@ function parseChain(v: unknown): ChainRecord | undefined {
 		haltMore = parseHalts(v.haltMore);
 		if (haltMore === undefined) return undefined;
 	}
+	// A null primary halt with a non-empty haltMore is normalized: haltMore[0] is
+	// promoted to the primary (the accumulated halts are ordered, so the head is the
+	// oldest). Without this the resume CLI's "not halted" throw would reject a chain the
+	// parser itself accepts.
+	if (halt === null && haltMore && haltMore.length > 0) {
+		const [promoted, ...rest] = haltMore;
+		halt = promoted;
+		haltMore = rest.length > 0 ? rest : undefined;
+	}
 	return {
 		oldId: v.oldId,
 		oldName: v.oldName,
@@ -721,7 +730,7 @@ function parseChain(v: unknown): ChainRecord | undefined {
 			...(v.create.attempts !== undefined ? { attempts: v.create.attempts } : {})
 		},
 		movedOut,
-		halt,
+		halt: halt ?? null,
 		claim,
 		nonce: v.nonce,
 		rebuilt: v.rebuilt,

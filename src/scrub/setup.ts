@@ -132,9 +132,9 @@ export function scrubRepoNames(config: Config): string[] {
 }
 
 /** Wire the scrub integration. A state-folder failure leaves scrub unavailable; the awaited
- * startup revocation is the one failure that PROPAGATES (should-fix 8): a store that
- * cannot record the grant revocations rejects createScrub, and the daemon's main fails
- * visibly rather than serving with live grants. */
+ * startup revocation is awaited before anything reads (should-fix 8): a store that
+ * cannot record the grant revocations leaves scrub UNAVAILABLE with the reason — the
+ * rest of the broker starts, and scrub fails closed for every action. */
 export async function createScrub(
 	config: Config,
 	secrets: SecretStore,
@@ -176,16 +176,22 @@ export async function createScrub(
 	// A restart ends every grant (design #291 §3c): the connections they were bound to
 	// are gone, so the grants are revoked at startup, before anything reads them — the
 	// design's value is `connection`, the same reason a socket close uses (should-fix 8).
-	// The write is one section, AWAITED so a failure surfaces and the revocation really
-	// runs before anything reads; a store that will not read stays as it is (scrub is
-	// unavailable with its reason either way) and the error propagates.
-	await store.run(() => {
-		const read = store.read();
-		if (!read.ok) return;
-		const now = effectiveNow(read.state, Date.now());
-		const grants = read.state.grants.map((g) => (grantLive(g, now) ? { ...g, revoked: "connection" as const } : g));
-		if (grants.some((g, i) => g !== read.state.grants[i])) store.write({ ...read.state, grants });
-	});
+	// The write is one section, AWAITED so the revocation really runs before anything
+	// reads; a failure leaves scrub UNAVAILABLE with the reason (fail closed for scrub
+	// only) — the rest of the broker starts, and the grants stay live on disk for root's
+	// import to restore, but scrub refuses every action until the store is fixed.
+	try {
+		await store.run(() => {
+			const read = store.read();
+			if (!read.ok) return;
+			const now = effectiveNow(read.state, Date.now());
+			const grants = read.state.grants.map((g) => (grantLive(g, now) ? { ...g, revoked: "connection" as const } : g));
+			if (grants.some((g, i) => g !== read.state.grants[i])) store.write({ ...read.state, grants });
+		});
+	} catch (err) {
+		const problem = `its state store refused the startup grant revocation (${errMessage(err)}) — fix the store, then restart`;
+		return { service: undefined, problem: () => problem, listingProblem: () => problem, settleIds: async () => {} };
+	}
 	return {
 		service,
 		problem: () => state,
