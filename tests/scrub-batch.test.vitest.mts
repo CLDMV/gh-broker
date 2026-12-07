@@ -1465,6 +1465,44 @@ describe("the batched reservations (design #291 §3c)", () => {
 		);
 		expect(h.readState().reservation).toBeNull(); // voided
 		expect((h.gate.authorizeOnce as ReturnType<typeof vi.fn>).mock.calls.length).toBe(gateCalls); // no code spent
+
+		// The section's own re-check: a halt landing DURING the approve's reads (the
+		// destruction-set mock writes it) is invisible to the pre-section chain check,
+		// which reads the approve's start state — the section's re-read catches it.
+		const h2 = harness();
+		await h2.call({
+			action: "reserve",
+			kind: "batch",
+			step: "delete",
+			scrubId: "scrub-1",
+			session: "sess-1",
+			scrubToken: "tok-1",
+			items: [{ owner: "example-org", repo: "repo" }]
+		});
+		const reservationId2 = h2.readState().reservation!.id;
+		const gateCalls2 = (h2.gate.authorizeOnce as ReturnType<typeof vi.fn>).mock.calls.length;
+		(h2.github.destructionSet as ReturnType<typeof vi.fn>).mockImplementation(async () => {
+			const state = h2.readState();
+			h2.store.write({
+				...state,
+				scrubs: {
+					...state.scrubs,
+					"scrub-1": {
+						...state.scrubs!["scrub-1"]!,
+						chains: state.scrubs!["scrub-1"]!.chains.map((c) => ({
+							...c,
+							halt: { at: iso(T0), reason: "a mid-approve halt", kind: "foreign" as const }
+						}))
+					}
+				}
+			});
+			return READ_SET();
+		});
+		await expect(
+			h2.call({ action: "batch_approve", reservationId2, otp: "123456", session: "sess-1", scrubToken: "tok-1" })
+		).rejects.toThrow(/the chain at example-org\/repo is halted: a mid-approve halt — nothing is approved/);
+		expect(h2.readState().reservation).toBeNull(); // voided by the section's re-check
+		expect((h2.gate.authorizeOnce as ReturnType<typeof vi.fn>).mock.calls.length).toBe(gateCalls2); // no code spent
 	});
 
 	it("a batch reserve against a chain past moved-out refuses; open and snapshotted may batch (SF3)", async () => {
