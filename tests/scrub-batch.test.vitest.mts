@@ -22,9 +22,26 @@
  */
 
 import { describe, it, expect, vi, beforeEach, afterEach, afterAll } from "vitest";
+// The crash hook's mock: crashPoint resolves immediately (the unarmed behavior) and
+// runs a hook the tests set — the deterministic injection point between the CAS and the
+// step's section, where no github mock can run (there are no calls between the two).
+vi.mock("../src/scrub/crash.ts", async (importOriginal) => {
+	const actual = await importOriginal<typeof import("../src/scrub/crash.ts")>();
+	let hook: (() => void) | null = null;
+	return {
+		...actual,
+		crashPoint: async () => {
+			hook?.();
+		},
+		setCrashHook: (fn: (() => void) | null) => {
+			hook = fn;
+		}
+	};
+});
 import { mkdirSync, mkdtempSync, readdirSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { ScrubService } from "../src/scrub/service.ts";
+import { setCrashHook } from "../src/scrub/crash.ts";
 import { ScrubStore, readScrubFile } from "../src/scrub/store.ts";
 import { destructionGrown, hashToken } from "../src/scrub/reservations.ts";
 import { type ScrubState } from "../src/scrub/types.ts";
@@ -235,6 +252,7 @@ beforeEach(() => {
 	mkdirSync(ROOT, { recursive: true });
 });
 afterEach(() => {
+	setCrashHook(null);
 	for (const dir of readdirSafe()) rmSync(dir, { recursive: true, force: true });
 });
 afterAll(() => {
@@ -1104,6 +1122,9 @@ describe("the batched reservations (design #291 §3c)", () => {
 		await expect(
 			h.call({ action: "batch_draw", grantId: "grant-1", owner: "example-org", repo: "repo", session: "sess-1", scrubToken: "tok-1" })
 		).rejects.toThrow(/has an attempted delete — a crashed delete's retry is a §3b recovery, not a batch draw/);
+		// The step section re-checks attempted/liveness too (should-fix 2): the window
+		// between the CAS and the attempted write is closed for a concurrent store writer,
+		// though no in-process test can reach it — the draw-side guard above fires first.
 		expect(h.readState().grants![0]!.items[0]!.status).toBe("dropped");
 		expect(h.github.repoDelete as ReturnType<typeof vi.fn>).not.toHaveBeenCalled();
 	});
@@ -1290,14 +1311,15 @@ describe("the batched reservations (design #291 §3c)", () => {
 		expect(h.readState().grants![0]!.revoked).toBe("connection");
 	});
 
-	it("an unlisted-repo draw is refused with an audit row (§9)", async () => {
+	it("an unlisted-repo draw is refused with no effect (§9)", async () => {
 		const h = harness({ grants: [grantFixture()] });
 		await expect(
 			h.call({ action: "batch_draw", grantId: "grant-1", owner: "example-org", repo: "unlisted", session: "sess-1", scrubToken: "tok-1" })
 		).rejects.toThrow(/is not listed in grant grant-1/);
 		// Nothing was written: the grant is untouched.
 		expect(h.readState().grants![0]!.items[0]!.status).toBe("ready");
-		// The audit row is the router's (scrub-router pins the refusal rows' shape).
+		// The refusal's audit row is the router's: scrub-router pins it
+		// ("a batch_draw for a repo that is not in the grant audits the refusal row").
 	});
 
 	it("a session name containing a newline is refused (§9)", async () => {
@@ -1341,8 +1363,23 @@ describe("the batched reservations (design #291 §3c)", () => {
 	});
 
 	it("a fork swap fails the draw and the per-step consume, not only the approve (§9)", async () => {
-		// The draw: the fork set's count is unchanged but the identity is new — growth.
-		const h = harness({ grants: [grantFixture()] });
+		// The draw: the fork count is unchanged but the identity is DIFFERENT — growth by
+		// identity (the swap), not by count.
+		const h = harness({
+			grants: [
+				grantFixture({
+					items: [
+						{
+							id: 11,
+							name: "example-org/repo",
+							status: "ready",
+							destructionSet: READ_SET({ forks: 1, identities: { forks: ["100"] } }),
+							issueCount: 0
+						}
+					]
+				})
+			]
+		});
 		(h.github.destructionSet as ReturnType<typeof vi.fn>).mockResolvedValue(READ_SET({ forks: 1, identities: { forks: ["999"] } }));
 		await expect(
 			h.call({ action: "batch_draw", grantId: "grant-1", owner: "example-org", repo: "repo", session: "sess-1", scrubToken: "tok-1" })
@@ -1433,6 +1470,253 @@ describe("the batched reservations (design #291 §3c)", () => {
 		expect(h.readState().reservation).toBeNull(); // voided
 	});
 
+	it("an unrelated batch-refused or shift halt elsewhere in the scrub lets the approve through (N1)", async () => {
+		// The batch's own item is clean; another chain of the scrub carries an unrelated
+		// halt (batch-refused, then shift) — the approve proceeds and the grant lands.
+		const h = harness();
+		await h.call({
+			action: "reserve",
+			kind: "batch",
+			step: "delete",
+			scrubId: "scrub-1",
+			session: "sess-1",
+			scrubToken: "tok-1",
+			items: [{ owner: "example-org", repo: "repo" }]
+		});
+		const reservationId = h.readState().reservation!.id;
+		// An unrelated chain with a batch-refused halt.
+		h.store.write({
+			...h.readState(),
+			scrubs: {
+				...h.readState().scrubs,
+				"scrub-1": {
+					...h.readState().scrubs!["scrub-1"]!,
+					chains: [...h.readState().scrubs!["scrub-1"]!.chains, chainFixture({ oldId: 77, oldName: "example-org/other" })].map((c) =>
+						c.oldId === 77
+							? { ...c, halt: { at: iso(T0), reason: "the repo still has issues (batch-refused)", kind: "batch-refused" as const } }
+							: c
+					)
+				}
+			}
+		});
+		const approve = (await h.callFull({
+			action: "batch_approve",
+			reservationId,
+			otp: "123456",
+			session: "sess-1",
+			scrubToken: "tok-1"
+		})) as { result: { grantId: string } };
+		expect(approve.result.grantId).toBeDefined(); // the approve went through
+		// A shift halt elsewhere: the approve still goes through (a fresh reserve).
+		const h2 = harness();
+		await h2.call({
+			action: "reserve",
+			kind: "batch",
+			step: "delete",
+			scrubId: "scrub-1",
+			session: "sess-1",
+			scrubToken: "tok-1",
+			items: [{ owner: "example-org", repo: "repo" }]
+		});
+		h2.store.write({
+			...h2.readState(),
+			scrubs: {
+				...h2.readState().scrubs,
+				"scrub-1": {
+					...h2.readState().scrubs!["scrub-1"]!,
+					chains: [...h2.readState().scrubs!["scrub-1"]!.chains, chainFixture({ oldId: 78, oldName: "example-org/third" })].map((c) =>
+						c.oldId === 78
+							? {
+									...c,
+									halt: {
+										at: iso(T0),
+										reason: "a foreign issue landed at the next number",
+										kind: "shift" as const,
+										expected: 8,
+										landed: 9,
+										originalNumber: 8,
+										nodeId: "node-9"
+									}
+								}
+							: c
+					)
+				}
+			}
+		});
+		await expect(
+			h2.call({
+				action: "batch_approve",
+				reservationId: h2.readState().reservation!.id,
+				otp: "123456",
+				session: "sess-1",
+				scrubToken: "tok-1"
+			})
+		).resolves.toBeTruthy();
+	});
+
+	it("a pre-existing PC halt anywhere in the scrub refuses the approve before the code (N1)", async () => {
+		const h = harness();
+		await h.call({
+			action: "reserve",
+			kind: "batch",
+			step: "delete",
+			scrubId: "scrub-1",
+			session: "sess-1",
+			scrubToken: "tok-1",
+			items: [{ owner: "example-org", repo: "repo" }]
+		});
+		const gateCalls = (h.gate.authorizeOnce as ReturnType<typeof vi.fn>).mock.calls.length;
+		// An UNRELATED chain carries a PC-labelled halt (the create-unproven recovery).
+		h.store.write({
+			...h.readState(),
+			scrubs: {
+				...h.readState().scrubs,
+				"scrub-1": {
+					...h.readState().scrubs!["scrub-1"]!,
+					chains: [
+						...h.readState().scrubs!["scrub-1"]!.chains,
+						chainFixture({ oldId: 79, oldName: "example-org/created", phase: "deleted", create: { attempted: iso(T0), confirmed: null } })
+					].map((c) =>
+						c.oldId === 79
+							? {
+									...c,
+									halt: {
+										at: iso(T0),
+										reason: "the create is attempted and not proven (PC)",
+										kind: "squat" as const,
+										label: "create-unproven" as const
+									}
+								}
+							: c
+					)
+				}
+			}
+		});
+		await expect(
+			h.call({
+				action: "batch_approve",
+				reservationId: h.readState().reservation!.id,
+				otp: "123456",
+				session: "sess-1",
+				scrubToken: "tok-1"
+			})
+		).rejects.toThrow(/has a PC-halted chain at example-org\/created \(create-unproven\) — only the create's retry runs against a PC halt/);
+		expect((h.gate.authorizeOnce as ReturnType<typeof vi.fn>).mock.calls.length).toBe(gateCalls); // no code spent
+		// The approve's refusals uniformly void (voidAndRefuse): the agent re-reserves
+		// after root resumes the PC-halted chain.
+		expect(h.readState().reservation).toBeNull();
+	});
+
+	it("a PC halt landing mid-approve still voids the approval (N1)", async () => {
+		const h = harness();
+		await h.call({
+			action: "reserve",
+			kind: "batch",
+			step: "delete",
+			scrubId: "scrub-1",
+			session: "sess-1",
+			scrubToken: "tok-1",
+			items: [{ owner: "example-org", repo: "repo" }]
+		});
+		// The approve's destruction-set read writes a PC-labelled halt on an UNRELATED
+		// chain: the section's scrub-wide PC check voids (the code was already spent).
+		(h.github.destructionSet as ReturnType<typeof vi.fn>).mockImplementation(async () => {
+			const state = h.readState();
+			h.store.write({
+				...state,
+				scrubs: {
+					...state.scrubs,
+					"scrub-1": {
+						...state.scrubs!["scrub-1"]!,
+						chains: [
+							...state.scrubs!["scrub-1"]!.chains,
+							chainFixture({ oldId: 80, oldName: "example-org/created", phase: "deleted", create: { attempted: iso(T0), confirmed: null } })
+						].map((c) =>
+							c.oldId === 80
+								? {
+										...c,
+										halt: {
+											at: iso(T0),
+											reason: "the create is attempted and not proven (PC)",
+											kind: "squat" as const,
+											label: "create-unproven" as const
+										}
+									}
+								: c
+						)
+					}
+				}
+			});
+			return READ_SET();
+		});
+		await expect(
+			h.call({
+				action: "batch_approve",
+				reservationId: h.readState().reservation!.id,
+				otp: "123456",
+				session: "sess-1",
+				scrubToken: "tok-1"
+			})
+		).rejects.toThrow(/has a PC-halted chain at example-org\/created \(create-unproven\) — nothing is approved/);
+		expect(h.readState().reservation).toBeNull(); // voided
+	});
+
+	it("a halt landing between the CAS and the attempted write refuses the draw (should-fix 2)", async () => {
+		// The CAS wrote `drawn`; a concurrent store writer (root's import) lands a halt
+		// before the step's section runs — the section's own re-check refuses, the item
+		// stays drawn, and no upstream call runs.
+		const h = harness({ grants: [grantFixture()] });
+		setCrashHook(() => {
+			const state = h.readState();
+			h.store.write({
+				...state,
+				scrubs: {
+					...state.scrubs,
+					"scrub-1": {
+						...state.scrubs!["scrub-1"]!,
+						chains: state.scrubs!["scrub-1"]!.chains.map((c) => ({
+							...c,
+							halt: { at: iso(T0), reason: "a foreign issue", kind: "foreign" as const }
+						}))
+					}
+				}
+			});
+		});
+		await expect(
+			h.call({ action: "batch_draw", grantId: "grant-1", owner: "example-org", repo: "repo", session: "sess-1", scrubToken: "tok-1" })
+		).rejects.toThrow(/the chain is halted: a foreign issue — the attempted write refuses/);
+		expect(h.github.repoDelete as ReturnType<typeof vi.fn>).not.toHaveBeenCalled();
+		expect(h.readState().grants![0]!.items[0]!.status).toBe("drawn"); // the CAS wrote drawn; the step refused after
+	});
+
+	it("a halt that does not revoke the grant stops the draw at the CAS (should-fix 1)", async () => {
+		const h = harness({ grants: [grantFixture()] });
+		// The bucket-4 read records a foreign halt (no revocation) mid-draw: the CAS's
+		// isHalted re-check refuses before writing drawn, and the step never runs.
+		(h.github.destructionSet as ReturnType<typeof vi.fn>).mockImplementation(async () => {
+			const state = h.readState();
+			h.store.write({
+				...state,
+				scrubs: {
+					...state.scrubs,
+					"scrub-1": {
+						...state.scrubs!["scrub-1"]!,
+						chains: state.scrubs!["scrub-1"]!.chains.map((c) => ({
+							...c,
+							halt: { at: iso(T0), reason: "a foreign issue", kind: "foreign" as const }
+						}))
+					}
+				}
+			});
+			return READ_SET();
+		});
+		await expect(
+			h.call({ action: "batch_draw", grantId: "grant-1", owner: "example-org", repo: "repo", session: "sess-1", scrubToken: "tok-1" })
+		).rejects.toThrow(/the chain at example-org\/repo is halted: a foreign issue — the item is not drawn/);
+		expect(h.readState().grants![0]!.items[0]!.status).toBe("ready"); // the CAS never wrote
+		expect(h.github.repoDelete as ReturnType<typeof vi.fn>).not.toHaveBeenCalled();
+	});
+
 	it("a chain halted between the reserve and the approve voids it (SF4)", async () => {
 		const h = harness();
 		await h.call({
@@ -1466,9 +1750,10 @@ describe("the batched reservations (design #291 §3c)", () => {
 		expect(h.readState().reservation).toBeNull(); // voided
 		expect((h.gate.authorizeOnce as ReturnType<typeof vi.fn>).mock.calls.length).toBe(gateCalls); // no code spent
 
-		// The section's own re-check: a halt landing DURING the approve's reads (the
-		// destruction-set mock writes it) is invisible to the pre-section chain check,
-		// which reads the approve's start state — the section's re-read catches it.
+		// The section's own re-check: a halt landing DURING the approve's reads is invisible
+		// to the pre-section chain check (it reads the approve's start state) — the
+		// section's re-read catches it. The reserve's destruction-set read answers plainly
+		// (the first call); the APPROVE's re-read is the second, and it writes the halt.
 		const h2 = harness();
 		await h2.call({
 			action: "reserve",
@@ -1481,28 +1766,23 @@ describe("the batched reservations (design #291 §3c)", () => {
 		});
 		const reservationId2 = h2.readState().reservation!.id;
 		const gateCalls2 = (h2.gate.authorizeOnce as ReturnType<typeof vi.fn>).mock.calls.length;
-		// The reserve's own destruction-set read answers plainly; the APPROVE's re-read is
-		// the one that writes the halt.
+		// The mock is installed AFTER the reserve, so every call it sees is the approve's:
+		// the destruction-set re-read is what lands the halt (mid-approve for the approve).
 		(h2.github.destructionSet as ReturnType<typeof vi.fn>).mockImplementation(async () => {
-			console.error("sf4-debug: destructionSet call");
 			const state = h2.readState();
-			const approveRunning = state.reservation !== null; // the reserve has lapsed its slot? no — the approve runs while the reservation is pending
-			if (approveRunning) {
-				h2.store.write({
-					...state,
-					scrubs: {
-						...state.scrubs,
-						"scrub-1": {
-							...state.scrubs!["scrub-1"]!,
-							chains: state.scrubs!["scrub-1"]!.chains.map((c) => ({
-								...c,
-								halt: { at: iso(T0), reason: "a mid-approve halt", kind: "foreign" as const }
-							}))
-						}
+			h2.store.write({
+				...state,
+				scrubs: {
+					...state.scrubs,
+					"scrub-1": {
+						...state.scrubs!["scrub-1"]!,
+						chains: state.scrubs!["scrub-1"]!.chains.map((c) => ({
+							...c,
+							halt: { at: iso(T0), reason: "a mid-approve halt", kind: "foreign" as const }
+						}))
 					}
-				});
-				console.error(`sf4-debug: post-write halt=${JSON.stringify(h2.readState().scrubs!["scrub-1"]!.chains[0]!.halt)}`);
-			}
+				}
+			});
 			return READ_SET();
 		});
 		await expect(

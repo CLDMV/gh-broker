@@ -21,7 +21,7 @@
  */
 
 import { describe, it, expect, vi, beforeEach, afterEach, afterAll } from "vitest";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { loadConfig } from "../src/config.ts";
 import { parseConfigLib, parseScrubConfig, SCRUB_DEFAULTS } from "../src/core/config.ts";
@@ -216,6 +216,53 @@ describe("the scrub availability facts", () => {
 			resolve: (ref: string) => (ref === "cred:scrub-seed" ? "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB" : same)
 		};
 		expect(cheapScrubProblem(config(), different)).toBeUndefined();
+	});
+
+	it("a store write that throws at startup leaves scrub unavailable, and the rest of the broker starts (should-fix 3)", async () => {
+		// The state file pre-holds a live grant; the store FOLDER is made read-only, so the
+		// awaited revocation's write throws — the failure is caught and scrub comes up
+		// UNAVAILABLE with the reason, while createScrub still resolves (the broker starts).
+		const cfg = wiredConfig();
+		const stateDir = dirname(cfg.otp.statePath);
+		const statePath = join(stateDir, "scrub-state.json");
+		writeScrubFile(
+			statePath,
+			{
+				...emptyScrubState(Date.now()),
+				grants: [
+					{
+						grantId: "grant-1",
+						step: "delete",
+						scrubId: "scrub-1",
+						session: "sess-1",
+						connectionId: "c1a2b3c4d5e6f7a8",
+						tokenHash: hashToken("tok-1"),
+						createdAt: new Date(Date.now() - 60_000).toISOString(),
+						expiresAt: new Date(Date.now() + 86_400_000).toISOString(),
+						agent: "repo",
+						items: []
+					}
+				]
+			},
+			{ uid: process.getuid!(), gid: process.getgid!() }
+		);
+		// The store's own folders must pre-exist (the constructor creates the archive and
+		// chmods it): only the STATE WRITE is what fails — the temp file cannot be created
+		// in a 0500 folder.
+		mkdirSync(join(stateDir, "archive"), { recursive: true });
+		chmodSync(stateDir, 0o500); // read + execute only: the write's temp file cannot be created
+		try {
+			const wiring = await createScrub(
+				cfg,
+				secrets({ "cred:scrub-pat": true, "cred:scrub-seed": true }, { "cred:scrub-seed": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA" }),
+				resolver({ "example-org/infra": 1, "example-org/scrub-holding": 2 }),
+				{ resolveLogin: async () => "repo-scrub" }
+			);
+			expect(wiring.service).toBeUndefined(); // scrub is down
+			expect(wiring.problem()).toMatch(/refused the startup grant revocation/);
+		} finally {
+			chmodSync(stateDir, 0o700); // the sweep must be able to remove the folder
+		}
 	});
 
 	it("the awaited startup revocation ends every live grant with the design's value (SF8)", async () => {

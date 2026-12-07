@@ -337,6 +337,19 @@ describe("the store file", () => {
 			{ at: new Date(1000).toISOString(), reason: "the repo still has issues (batch-refused)", kind: "batch-refused", grantId: "g" }
 		];
 		expect(parseScrubState(good)).toBeDefined();
+		// A null primary halt with a non-empty haltMore normalizes: haltMore[0] is promoted
+		// to the primary and the rest stays haltMore (the resume CLI's "not halted" throw
+		// must not reject a chain the parser accepts).
+		const promoted = deepState();
+		const promotedChain = promoted.scrubs!["scrub-1"]!.chains[0] as { halt: unknown; haltMore: unknown };
+		promotedChain.halt = null;
+		promotedChain.haltMore = [
+			{ at: new Date(1000).toISOString(), reason: "first", kind: "foreign" },
+			{ at: new Date(2000).toISOString(), reason: "second", kind: "foreign" }
+		];
+		const parsed = parseScrubState(promoted)!.scrubs!["scrub-1"]!.chains[0]!;
+		expect(parsed.halt).toEqual({ at: new Date(1000).toISOString(), reason: "first", kind: "foreign" });
+		expect(parsed.haltMore).toEqual([{ at: new Date(2000).toISOString(), reason: "second", kind: "foreign" }]);
 	});
 
 	it("a batch grant parses fail closed: a missing or non-string agent rejects the file (BR review round-2 item 2)", () => {

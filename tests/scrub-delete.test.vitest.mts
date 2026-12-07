@@ -459,6 +459,49 @@ describe("the consuming reserves", () => {
 		expect(chain.delete.confirmed).toBeNull(); // the record stays attempted
 	});
 
+	it("a halt landing mid-spend is caught inside the spend section (should-fix 2)", async () => {
+		// The halt check before the code reads the pre-read chain; a halt written by the
+		// identity mock (what a concurrent halting action does) lands after it — the
+		// section's own re-check catches it and voids with nothing spent.
+		const h = harness(chainFixture());
+		// The reserve's identity reads see the plain repo; the CONSUME's check (2) is the
+		// second read onward — that is when the halt lands (mid-spend for the consume).
+		let identityCalls = 0;
+		(h.github.identity as ReturnType<typeof vi.fn>).mockImplementation(async () => {
+			identityCalls++;
+			if (identityCalls < 2) return { id: 11, fullName: "example-org/repo" };
+			const state = h.readState();
+			h.store.write({
+				...state,
+				scrubs: {
+					...state.scrubs,
+					"scrub-1": {
+						...state.scrubs!["scrub-1"]!,
+						chains: state.scrubs!["scrub-1"]!.chains.map((c) => ({
+							...c,
+							halt: { at: iso(T0), reason: "a foreign issue", kind: "foreign" as const }
+						}))
+					}
+				}
+			});
+			return { id: 11, fullName: "example-org/repo" };
+		});
+		await h.call({ action: "reserve", kind: "delete", owner: "example-org", repo: "repo", session: "sess-1", scrubToken: "tok-1" });
+		const reservationId = h.readState().reservation!.id;
+		const gateCalls = (h.gate.authorizeOnce as ReturnType<typeof vi.fn>).mock.calls.length;
+		await expect(h.call({ action: "repo_delete", reservationId, otp: "123456", session: "sess-1", scrubToken: "tok-1" })).rejects.toThrow(
+			/the chain is halted: a foreign issue — nothing was spent/
+		);
+		// The halt landed during the consume's check (2): the pre-spend check reads the
+		// pre-read chain (no halt yet), so the code is spent — and the section's own
+		// re-check voids it. The void does not refund a spent code (the spend-then-void
+		// semantics the mid-approve pin asserts).
+		expect((h.gate.authorizeOnce as ReturnType<typeof vi.fn>).mock.calls.length).toBe(gateCalls + 1);
+		const chain = h.readState().scrubs!["scrub-1"]!.chains[0]!;
+		expect(chain.delete.attempted).toBeNull(); // the section refused before the attempted write
+		expect(chain.delete.confirmed).toBeNull();
+	});
+
 	it("a fork swap fails the per-step consume, not only the approve (§9)", async () => {
 		// The reserve rendered one fork; the consume re-reads one fork under a DIFFERENT
 		// id — the count is unchanged, the identity is new: growth.

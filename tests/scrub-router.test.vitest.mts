@@ -166,6 +166,29 @@ describe("the router's scrub branch", () => {
 		).toMatchObject({ detail: "otp hard lock", otp: "hard-locked" });
 	});
 
+	it("a batch_draw for a repo that is not in the grant audits the refusal row (should-fix 5)", async () => {
+		// The scrub handle throws the dispatcher refusal the real service produces for an
+		// unlisted repo; the router's row carries the scrub context with the action.
+		const { ScrubRefusal } = await import("../src/scrub/service.ts");
+		const handle = vi.fn(async () => {
+			throw new ScrubRefusal("example-org/unlisted is not listed in grant g1 — nothing was drawn", {
+				scrub: { action: "batch_draw", scrubId: "scrub-1", session: "s", target: "grant g1" }
+			});
+		});
+		const h = harness({ scrub: { handle } });
+		await expect(
+			h.router.call("scrub", { action: "batch_draw", grantId: "g1", owner: "example-org", repo: "unlisted" }, { user: "repo" })
+		).rejects.toThrow(/is not listed in grant g1/);
+		const row = auditLines().at(-1)!;
+		expect(row).toMatchObject({
+			tool: "scrub",
+			user: "repo",
+			decision: "deny",
+			scrub: { action: "batch_draw", scrubId: "scrub-1", target: "grant g1" }
+		});
+		expect(String(row.detail)).toContain("is not listed in grant g1");
+	});
+
 	it("the single-use gate's audit fields ride on the success and refusal rows", async () => {
 		const success = fakeHarness();
 		success.handle.mockResolvedValueOnce({ result: { opened: true }, audit: { action: "session_open" }, otp: { otp: "single-use" } });
