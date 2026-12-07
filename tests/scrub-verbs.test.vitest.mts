@@ -93,8 +93,8 @@ describe("the destruction-set read", () => {
 	it("a user-owned repo never walks the environments route: its environment secrets read zero", async () => {
 		const ok = octokit({
 			...DESTRUCTION_ROUTES,
-			// The repo GET answers a USER owner; the environments routes are absent, so any
-			// walk would throw "unexpected route".
+			// The repo GET answers a USER owner; the environments routes are present in the
+			// spread — the explicit assertion below is what enforces that no walk happened.
 			"GET /repos/{owner}/{repo}": {
 				forks_count: 0,
 				stargazers_count: 1,

@@ -426,6 +426,7 @@ describe("session_open consumes a code and opens the chain", () => {
 		// so the code is not spent and the reservation voids.
 		(h.github.destructionSet as ReturnType<typeof vi.fn>).mockResolvedValue(READ_SET({ pullRequests: null }));
 		await expect(h.call(args, h.caller)).rejects.toThrow(/the destruction read hit the walk cap — pullRequests is unknown/);
+		expect(h.gate.authorizeOnce).not.toHaveBeenCalled(); // the cap check runs before the code
 		expect(h.readState().reservation).toBeNull();
 	});
 
