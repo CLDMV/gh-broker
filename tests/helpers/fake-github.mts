@@ -1258,9 +1258,6 @@ export class FakeGitHub {
 				return { body: { data: { repository: { pinnedIssues: { nodes: pinned.map((i) => ({ issue: { number: i.number } })) } } } } };
 			}
 			if (query.includes("pullRequests")) {
-				console.error(
-					`fake-probe: pullRequests branch repo=${repo.owner}/${repo.name} counts=${repo.pullRequests}/${repo.discussions}/${repo.packages}`
-				);
 				return {
 					body: {
 						data: {

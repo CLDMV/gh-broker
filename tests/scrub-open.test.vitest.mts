@@ -47,21 +47,22 @@ const KEY2 = Buffer.from("abcdefghijklmnopqrst", "ascii"); // the scrub seed
 const SEED = base32Encode(KEY);
 const SEED2 = base32Encode(KEY2);
 
-/** The destruction set as this slice's reads answer it: six fields read, the rest null. */
+// No nulls: null is the walk cap (unknown total), which the consume now refuses — a
+// fixture with nulls would read as a capped read.
 const READ_SET = (over: Record<string, unknown> = {}) => ({
 	forks: 0,
-	pullRequests: null,
-	discussions: null,
+	pullRequests: 0,
+	discussions: 0,
 	wiki: false,
 	projects: 0,
-	releases: null,
-	releaseAssets: null,
-	packages: null,
+	releases: 0,
+	releaseAssets: 0,
+	packages: 0,
 	pages: false,
-	actionsArtifacts: null,
-	securityAdvisories: null,
-	secrets: { repo: null, environment: null, dependabot: null, codespaces: null },
-	deployKeys: null,
+	actionsArtifacts: 0,
+	securityAdvisories: 0,
+	secrets: { repo: 0, environment: 0, dependabot: 0, codespaces: 0 },
+	deployKeys: 0,
 	stars: 2,
 	watchers: 2,
 	...over

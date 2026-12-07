@@ -54,21 +54,22 @@ let n = 0;
 const T0 = Date.parse("2026-12-01T12:00:00.000Z"); // an exact 30 s step boundary
 const OWNER = { uid: process.getuid?.() ?? 0, gid: process.getgid?.() ?? 0 };
 
-/** The destruction set as this slice's reads answer it: six fields read, the rest null. */
+// No nulls by default (null is the walk cap, which the consume refuses) — the cap
+// behaviour itself is tested with explicit nulls below.
 const READ_SET = (over: Record<string, unknown> = {}) => ({
 	forks: 0,
-	pullRequests: null,
-	discussions: null,
+	pullRequests: 0,
+	discussions: 0,
 	wiki: false,
 	projects: 0,
-	releases: null,
-	releaseAssets: null,
-	packages: null,
+	releases: 0,
+	releaseAssets: 0,
+	packages: 0,
 	pages: false,
-	actionsArtifacts: null,
-	securityAdvisories: null,
-	secrets: { repo: null, environment: null, dependabot: null, codespaces: null },
-	deployKeys: null,
+	actionsArtifacts: 0,
+	securityAdvisories: 0,
+	secrets: { repo: 0, environment: 0, dependabot: 0, codespaces: 0 },
+	deployKeys: 0,
 	stars: 2,
 	watchers: 2,
 	...over
@@ -754,10 +755,13 @@ describe("the destruction set helpers", () => {
 
 	it("the summary lists what was read and marks the rest", () => {
 		const line = destructionSummary(READ_SET());
-		expect(line).toContain("Lost if the repo is deleted: 0 forks, 0 projects, 2 stars, 2 watchers; wiki none, pages none.");
+		// The null-free fixture reads every field: nothing is marked not-yet-read.
 		expect(line).toContain(
-			"Not yet read: pull requests, discussions, releases, release assets, packages, Actions artifacts, security advisories, deploy keys, repo secrets, environment secrets, Dependabot secrets, Codespaces secrets."
+			"Lost if the repo is deleted: 0 forks, 0 pull requests, 0 discussions, 0 projects, 0 releases, 0 release assets, 0 packages, 0 Actions artifacts, 0 security advisories, 0 deploy keys, 2 stars, 2 watchers, 0 repo secrets, 0 environment secrets, 0 Dependabot secrets, 0 Codespaces secrets; wiki none, pages none."
 		);
+		// A null field is the walk cap: the summary marks it not yet read.
+		const capped = destructionSummary(READ_SET({ pullRequests: null }));
+		expect(capped).toContain("Not yet read: pull requests.");
 	});
 });
 
@@ -796,8 +800,11 @@ describe("reserve", () => {
 		expect(line1).toBe(
 			`SCRUB OPEN example-org/repo (id 11) — reservation ${reservation.id} — session sess-1 (self-reported), connection c1a2`
 		);
-		expect(line2).toContain("Lost if the repo is deleted: 0 forks, 0 projects, 2 stars, 2 watchers");
-		expect(line2).toContain("Not yet read:");
+		// The null-free fixture reads every field: the line lists them all, none marked.
+		expect(line2).toContain(
+			"Lost if the repo is deleted: 0 forks, 0 pull requests, 0 discussions, 0 projects, 0 releases, 0 release assets, 0 packages, 0 Actions artifacts, 0 security advisories, 0 deploy keys, 2 stars, 2 watchers, 0 repo secrets, 0 environment secrets, 0 Dependabot secrets, 0 Codespaces secrets; wiki none, pages none."
+		);
+		expect(line2).not.toContain("Not yet read:");
 		expect(line2).toContain("point of no return: the first issue transfer out. Abort renumbers returned issues.");
 		expect(line3).toMatch(/^Give ONE code from the gh-broker SCRUB authenticator entry, only in reply to this call, before .+ PST\.$/);
 		// The detail carries the budgets, the length they buy, and the full set.
