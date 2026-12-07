@@ -279,6 +279,10 @@ export async function readDestructionSet(
 				};
 		}
 		set.secrets.environment = complete ? envSecrets : null;
+	} else {
+		// A USER-owned repo has no environments at all: zero environment secrets is a
+		// known total, not an unknown one (the same reasoning as projects being off).
+		set.secrets.environment = 0;
 	}
 
 	// The GraphQL counts: PRs, discussions and Packages share the repository object.
