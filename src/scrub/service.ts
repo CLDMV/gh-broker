@@ -1397,9 +1397,10 @@ export class ScrubService implements ScrubVerbs {
 		// refuses before the spend), so the reserve refuses too — a user is never shown a
 		// batch they cannot approve.
 		const pcHalted = (existingScrub?.chains ?? []).find((c) => this.isLiveChain(c) && this.hasPcHalt(c));
-		if (pcHalted)
+		const pcHalt = pcHalted ? this.pcHaltOf(pcHalted) : undefined;
+		if (pcHalted && pcHalt)
 			throw new ScrubRefusal(
-				`scrub ${scrubId} has a PC-halted chain at ${pcHalted.oldName} (${this.pcHaltOf(pcHalted)!.label}) — only the create's retry runs against a PC halt; resume it first. Nothing was reserved.`,
+				`scrub ${scrubId} has a PC-halted chain at ${pcHalted.oldName} (${pcHalt.label}) — only the create's retry runs against a PC halt; resume it first. Nothing was reserved.`,
 				{ scrub: { action: "reserve" } }
 			);
 		const ids = this.repoIds();
@@ -1861,9 +1862,10 @@ export class ScrubService implements ScrubVerbs {
 		// this scrub-wide check catches the unrelated ones, before the spend.
 		const scrubChains = pre.state.scrubs[r.scrubId]?.chains ?? [];
 		const pcHalted = scrubChains.find((c) => this.isLiveChain(c) && this.hasPcHalt(c));
-		if (pcHalted)
+		const pcHalt = pcHalted ? this.pcHaltOf(pcHalted) : undefined;
+		if (pcHalted && pcHalt)
 			return refuse(
-				`scrub ${r.scrubId} has a PC-halted chain at ${pcHalted.oldName} (${this.pcHaltOf(pcHalted)!.label}) — only the create's retry runs against a PC halt; resume it first. Nothing was spent.`
+				`scrub ${r.scrubId} has a PC-halted chain at ${pcHalted.oldName} (${pcHalt.label}) — only the create's retry runs against a PC halt; resume it first. Nothing was spent.`
 			);
 		// The code, once: notBefore = the reserve's step boundary (§3b).
 		const otpAudit = await this.authorizeConsuming(r.id, context, action, otp, caller.user, Date.parse(r.createdAt));
@@ -1914,12 +1916,9 @@ export class ScrubService implements ScrubVerbs {
 				// A PC-labelled halt on an UNRELATED chain still voids scrub-wide: the whole
 				// scrub is in the create-continuation window (SF4's original ask), and the
 				// code is already spent — the void is the recovery, not a refund.
-				if (!own && this.hasPcHalt(c))
-					this.voidHere(
-						state,
-						`scrub ${r2.scrubId} has a PC-halted chain at ${c.oldName} (${this.pcHaltOf(c)!.label}) — nothing is approved`,
-						context
-					);
+				const pc = this.pcHaltOf(c);
+				if (!own && pc)
+					this.voidHere(state, `scrub ${r2.scrubId} has a PC-halted chain at ${c.oldName} (${pc.label}) — nothing is approved`, context);
 			}
 			const grant: BatchGrantRecord = {
 				grantId: randomBytes(6).toString("hex"),
@@ -2243,8 +2242,8 @@ export class ScrubService implements ScrubVerbs {
 			);
 		if (chain && chain.create.attempted !== null && chain.create.confirmed === null)
 			return await bucket3(`the chain at ${item.name} has an attempted create that is not proven yet (PC)`, undefined);
-		if (chain && this.hasPcHalt(chain))
-			return await bucket3(`the chain at ${item.name} carries a PC halt: ${this.pcHaltOf(chain)!.reason}`, undefined);
+		const pcHalt = chain ? this.pcHaltOf(chain) : undefined;
+		if (pcHalt) return await bucket3(`the chain at ${item.name} carries a PC halt: ${pcHalt.reason}`, undefined);
 		// ---- Bucket 4: the per-repo readiness, every per-repo check of the per-step action,
 		// in its own order. Failure: the item drops with the reason, the repo's chain (of
 		// this scrub) halts batch-refused with its ready items dropped everywhere, and
