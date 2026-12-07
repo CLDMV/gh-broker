@@ -25,23 +25,20 @@ import { describe, it, expect, vi, beforeEach, afterEach, afterAll } from "vites
 // The crash hook's mock: crashPoint resolves immediately (the unarmed behavior) and
 // runs a hook the tests set — the deterministic injection point between the CAS and the
 // step's section, where no github mock can run (there are no calls between the two).
+// The hook's state lives here (vi.hoisted), not on a fabricated crash.ts export.
+const crashHook = vi.hoisted(() => ({ fn: null as (() => void) | null }));
 vi.mock("../src/scrub/crash.ts", async (importOriginal) => {
 	const actual = await importOriginal<typeof import("../src/scrub/crash.ts")>();
-	let hook: (() => void) | null = null;
 	return {
 		...actual,
 		crashPoint: async () => {
-			hook?.();
-		},
-		setCrashHook: (fn: (() => void) | null) => {
-			hook = fn;
+			crashHook.fn?.();
 		}
 	};
 });
 import { mkdirSync, mkdtempSync, readdirSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { ScrubService } from "../src/scrub/service.ts";
-import { setCrashHook } from "../src/scrub/crash.ts";
 import { ScrubStore, readScrubFile } from "../src/scrub/store.ts";
 import { destructionGrown, hashToken } from "../src/scrub/reservations.ts";
 import { type ScrubState } from "../src/scrub/types.ts";
@@ -252,7 +249,7 @@ beforeEach(() => {
 	mkdirSync(ROOT, { recursive: true });
 });
 afterEach(() => {
-	setCrashHook(null);
+	crashHook.fn = null;
 	for (const dir of readdirSafe()) rmSync(dir, { recursive: true, force: true });
 });
 afterAll(() => {
@@ -1362,6 +1359,47 @@ describe("the batched reservations (design #291 §3c)", () => {
 		expect(h.readState().reservation).not.toBeNull();
 	});
 
+	it("the batch reserve records owner types after the loop: a later item's refusal leaves none behind", async () => {
+		// Item 1's chain lacks an owner type; item 2 is the holding id and refuses the
+		// batch — the recordings collected for item 1 are never written.
+		const h = harness({ chains: [chainFixture()] });
+		(h.github.identity as ReturnType<typeof vi.fn>).mockImplementation(async (fullName: string) =>
+			fullName === "example-org/repo"
+				? { id: 11, fullName, ownerType: "Organization" }
+				: fullName === "example-org/second"
+					? { id: 2, fullName, ownerType: "Organization" }
+					: undefined
+		);
+		await expect(
+			h.call({
+				action: "reserve",
+				kind: "batch",
+				step: "delete",
+				scrubId: "scrub-1",
+				session: "sess-1",
+				scrubToken: "tok-1",
+				items: [
+					{ owner: "example-org", repo: "repo" },
+					{ owner: "example-org", repo: "second" }
+				]
+			})
+		).rejects.toThrow(/is the holding repo or a protected repo — it is never scrubbed/);
+		expect(h.readState().scrubs!["scrub-1"]!.chains[0]!.ownerType).toBeUndefined(); // nothing recorded
+		// A successful reserve records the owner type on the chain that lacked it.
+		const h2 = harness({ chains: [chainFixture()] });
+		(h2.github.identity as ReturnType<typeof vi.fn>).mockResolvedValue({ id: 11, fullName: "example-org/repo", ownerType: "Organization" });
+		await h2.call({
+			action: "reserve",
+			kind: "batch",
+			step: "delete",
+			scrubId: "scrub-1",
+			session: "sess-1",
+			scrubToken: "tok-1",
+			items: [{ owner: "example-org", repo: "repo" }]
+		});
+		expect(h2.readState().scrubs!["scrub-1"]!.chains[0]!.ownerType).toBe("Organization");
+	});
+
 	it("a fork swap fails the draw and the per-step consume, not only the approve (§9)", async () => {
 		// The draw: the fork count is unchanged but the identity is DIFFERENT — growth by
 		// identity (the swap), not by count.
@@ -1666,7 +1704,7 @@ describe("the batched reservations (design #291 §3c)", () => {
 		// before the step's section runs — the section's own re-check refuses, the item
 		// stays drawn, and no upstream call runs.
 		const h = harness({ grants: [grantFixture()] });
-		setCrashHook(() => {
+		crashHook.fn = () => {
 			const state = h.readState();
 			h.store.write({
 				...state,
@@ -1681,7 +1719,7 @@ describe("the batched reservations (design #291 §3c)", () => {
 					}
 				}
 			});
-		});
+		};
 		await expect(
 			h.call({ action: "batch_draw", grantId: "grant-1", owner: "example-org", repo: "repo", session: "sess-1", scrubToken: "tok-1" })
 		).rejects.toThrow(/the chain is halted: a foreign issue — the attempted write refuses/);
