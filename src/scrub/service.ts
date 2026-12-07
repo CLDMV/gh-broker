@@ -2511,12 +2511,15 @@ export class ScrubService implements ScrubVerbs {
 	): Promise<{ present: boolean; complete: boolean; capHit?: boolean; currentFullName?: string }> {
 		try {
 			const isOrg = ownerType ? ownerType === "Organization" : (await this.gh.authenticatedLogin()).toLowerCase() !== owner.toLowerCase();
+			// BOTH walks always run (round-15 item 1): the confirm needs the old id absent
+			// from a complete list that is also STABLE — a target in either walk, or walks
+			// that disagree while their lengths agree, is not that. The presence verdict is
+			// either walk's hit; the completeness verdict is the two walks' agreement.
 			const first = await this.gh.ownerRepoList(owner, isOrg);
-			const hit = first.find((r) => r.id === id);
-			if (hit) return { present: true, complete: true, currentFullName: hit.fullName };
-			// The absent case: a second complete walk whose id set matches the first's.
 			const second = await this.gh.ownerRepoList(owner, isOrg);
 			const same = first.length === second.length && first.every((r, i) => r.id === second[i]?.id);
+			const hit = first.find((r) => r.id === id) ?? second.find((r) => r.id === id);
+			if (hit) return { present: true, complete: same, currentFullName: hit.fullName };
 			return { present: false, complete: same };
 		} catch (err) {
 			if (err instanceof Error && /more than 1000/.test(err.message)) return { present: false, complete: false, capHit: true };
@@ -2530,7 +2533,14 @@ export class ScrubService implements ScrubVerbs {
 	 * the list could not be shown complete (a failed page, a rate limit, the cap), the
 	 * answer is "unconfirmed, retry". Root's retire is NOT the recovery anywhere a fresh
 	 * reserve can still work. */
-	private unconfirmedDeleteWhy(present: boolean, complete: boolean, capHit = false, currentFullName?: string, retrySpent = false): string {
+	private unconfirmedDeleteWhy(
+		present: boolean,
+		complete: boolean,
+		capHit = false,
+		currentFullName?: string,
+		retrySpent = false,
+		chainName?: string
+	): string {
 		const list = capHit
 			? "has more than 1000 repos — too many to prove coverage"
 			: complete
@@ -2538,11 +2548,17 @@ export class ScrubService implements ScrubVerbs {
 					? "still shows the old id"
 					: "does not show the old id"
 				: "could not be shown complete";
-		const how = retrySpent
-			? "the retry is already spent — the delete was already retried once with the repo still there, and a fresh per-step reserve refuses a second retry; the recovery now needs root"
-			: complete && present && currentFullName
-				? `the recovery is to reserve again under \`${currentFullName}\` — the design's one retry`
-				: "the recovery is a fresh delete reserve, whose crash read re-checks";
+		// Round-15 item 2: the spent-retry wording fires only when the list is complete AND
+		// still shows the old id — there, a fresh reserve under the current name hits the
+		// spent-retry refusal (service.ts:1043), so root is the recovery. When the list was
+		// incomplete, capped or lagging, a fresh reserve under the OLD name still works
+		// (the name 404s, so it goes back to the crash read's list check first).
+		const how =
+			retrySpent && complete && present
+				? `the retry is already spent — the delete was already retried once with the repo still there, and a fresh per-step reserve refuses a second retry; the recovery is root's: remove the repo at the name by hand (the crash read then confirms), or \`sudo gh-broker scrub retire ${chainName ?? "<chain>"}\``
+				: complete && present && currentFullName
+					? `the recovery is to reserve again under \`${currentFullName}\` — the design's one retry`
+					: "the recovery is a fresh delete reserve, whose crash read re-checks";
 		return `the delete's outcome is not settled: the owner's repo list ${list} — the record stays attempted, unconfirmed; ${how}`;
 	}
 
@@ -3581,7 +3597,7 @@ export class ScrubService implements ScrubVerbs {
 				const retrySpent = (scope.chain.delete.retries ?? 0) >= 1;
 				if (!(listed.complete && !listed.present))
 					throw new ScrubRefusal(
-						`${this.unconfirmedDeleteWhy(listed.present, listed.complete, listed.capHit, retrySpent ? undefined : listed.currentFullName, retrySpent)} — before treating a delete confirmed after a crash as final, check the original wasn't transferred`,
+						`${this.unconfirmedDeleteWhy(listed.present, listed.complete, listed.capHit, retrySpent ? undefined : listed.currentFullName, retrySpent, scope.chain.oldName)} — before treating a delete confirmed after a crash as final, check the original wasn't transferred`,
 						{ scrub: context }
 					);
 				await this.store.run(() => {
@@ -3908,7 +3924,7 @@ export class ScrubService implements ScrubVerbs {
 				if (!(listed.complete && !listed.present))
 					await this.voidAndRefuse(
 						r.id,
-						`${this.unconfirmedDeleteWhy(listed.present, listed.complete, listed.capHit, retrySpent ? undefined : listed.currentFullName, retrySpent)} — before treating a delete confirmed after a crash as final, check the original wasn't transferred`,
+						`${this.unconfirmedDeleteWhy(listed.present, listed.complete, listed.capHit, retrySpent ? undefined : listed.currentFullName, retrySpent, chainForType?.oldName)} — before treating a delete confirmed after a crash as final, check the original wasn't transferred`,
 						context
 					);
 				// 404 and absent: the delete landed — record confirmed (and the phase) without deleting again.
