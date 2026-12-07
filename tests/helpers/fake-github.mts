@@ -147,14 +147,19 @@ export class FakeGitHub {
 	/** Round-12 item 3: when set, the org list's Nth page answers 500 — a later page
 	 * failing must read as incomplete, never as absent. */
 	failOrgListPage: number | undefined = undefined;
-	/** Round-13 item 7: when set, the org list's row 0 is REPLACED with a shifted-in repo
-	 * on every odd walk (1st, 3rd, …) — so two walks can carry different id sets while
-	 * their lengths agree. A length-only compare (m07) would read them as the same list. */
-	shiftOnFirstWalk = false;
-	/** Round-14 item 1: the per_page the org list route honours, capped — set it small
-	 * (1 or 2) so a broker walk runs several pages over a short list. */
-	listPerPageCap: number | undefined = undefined;
+	/** Round-15 item 1: when set, the owner list's row at this index is REPLACED with a
+	 * shifted-in repo on the ODD walks (1st, 3rd, …) — so two walks carry different id
+	 * sets while their lengths agree. The broker's walks then read as unstable
+	 * (complete=false), never as confirmed-absent. */
+	shiftRowOnOddWalk: number | undefined = undefined;
+	/** The same, for the EVEN walks (2nd, 4th, …): the mirror direction. */
+	shiftRowOnEvenWalk: number | undefined = undefined;
+	/** Round-15 item 1: how many WALKS a deleted repo stays in the owner lists after its
+	 * DELETE (the listing's lag). A repo deleted with this set > 0 appears in the first
+	 * walks' rows and disappears after, so a walk pair can disagree about it. */
+	listLagWalks = 0;
 	private orgListWalk = 0;
+	private listGhosts: Array<{ repo: FakeRepo; walksLeft: number }> = [];
 	readonly orgSecrets = {
 		actions: [] as Array<{ name: string; repos: number[] }>,
 		dependabot: [] as Array<{ name: string; repos: number[] }>,
@@ -444,17 +449,25 @@ export class FakeGitHub {
 			if (query.get("type") !== "all") return { status: 422, body: { message: "type must be all" } };
 			const org = seg(1).toLowerCase();
 			const page = Math.max(1, Number(query.get("page") ?? "1") || 1);
-			let perPage = Math.max(1, Number(query.get("per_page") ?? "30") || 30);
-			// Round-14 item 1: the broker's per_page honoured but capped, so a short list
-			// still walks several pages when the test sets the cap.
-			if (this.listPerPageCap !== undefined) perPage = Math.min(perPage, this.listPerPageCap);
-			if (page === 1) this.orgListWalk++;
+			// The requested per_page honoured as-is (up to 100): the broker's walks must see
+			// real pages, so a walk over a >100-row list crosses a page boundary.
+			const perPage = Math.min(100, Math.max(1, Number(query.get("per_page") ?? "30") || 30));
+			const walkStart = page === 1;
+			if (walkStart) {
+				this.orgListWalk++;
+				// A lagging ghost's walk is consumed on the walk's first page.
+				for (const ghost of this.listGhosts) if (ghost.walksLeft > 0) ghost.walksLeft--;
+			}
 			let rows = [...this.repos.values()].filter((r) => r.owner.toLowerCase() === org);
-			if (this.shiftOnFirstWalk && this.orgListWalk % 2 === 1 && rows.length > 0) {
+			// The lagging ghosts ride along until their walks run out.
+			rows = rows.concat(this.listGhosts.filter((g) => g.walksLeft > 0).map((g) => g.repo));
+			const shiftRow = this.orgListWalk % 2 === 1 ? this.shiftRowOnOddWalk : this.shiftRowOnEvenWalk;
+			if (shiftRow !== undefined && rows.length > shiftRow) {
 				const shifted = [...rows];
-				shifted[0] = { ...shifted[0]!, id: 99999, name: "shifted-in" };
+				shifted[shiftRow] = { ...shifted[shiftRow]!, id: 99999 + shiftRow, name: `shifted-in-${shiftRow}` };
 				rows = shifted;
-				if (process.env.GH_BROKER_FAKE_TRACE === "1") console.error(`fake: orgList walk ${this.orgListWalk} shifted (page ${page})`);
+				if (process.env.GH_BROKER_FAKE_TRACE === "1")
+					console.error(`fake: orgList walk ${this.orgListWalk} shifted row ${shiftRow} (page ${page})`);
 			}
 			if (this.failOrgListPage !== undefined && page === this.failOrgListPage) return { status: 500, body: { message: "boom" } };
 			return { body: rows.slice((page - 1) * perPage, page * perPage).map((r) => this.repoShape(r)) };
@@ -466,7 +479,13 @@ export class FakeGitHub {
 			if (query.get("affiliation") !== "owner") return { status: 422, body: { message: "affiliation must be owner" } };
 			const page = Math.max(1, Number(query.get("page") ?? "1") || 1);
 			const perPage = Math.max(1, Number(query.get("per_page") ?? "30") || 30);
-			const rows = [...this.repos.values()].filter((r) => r.owner.toLowerCase() === "scrub-bot");
+			const walkStart = page === 1;
+			if (walkStart) {
+				this.orgListWalk++;
+				for (const ghost of this.listGhosts) if (ghost.walksLeft > 0) ghost.walksLeft--;
+			}
+			let rows = [...this.repos.values()].filter((r) => r.owner.toLowerCase() === "scrub-bot");
+			rows = rows.concat(this.listGhosts.filter((g) => g.walksLeft > 0).map((g) => g.repo));
 			return { body: rows.slice((page - 1) * perPage, page * perPage).map((r) => this.repoShape(r)) };
 		}
 
@@ -476,6 +495,9 @@ export class FakeGitHub {
 			if (method === "DELETE" && p.length === 3) {
 				if (!repo) return notFound;
 				this.repos.delete(`${seg(1)}/${seg(2)}`.toLowerCase());
+				// The listing's lag (round-15 item 1): the deleted repo stays in the owner
+				// lists for the configured number of walks.
+				if (this.listLagWalks > 0) this.listGhosts.push({ repo, walksLeft: this.listLagWalks });
 				return { status: 204 };
 			}
 			if (!repo) return notFound;
