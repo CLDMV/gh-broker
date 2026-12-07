@@ -1481,28 +1481,37 @@ describe("the batched reservations (design #291 §3c)", () => {
 		});
 		const reservationId2 = h2.readState().reservation!.id;
 		const gateCalls2 = (h2.gate.authorizeOnce as ReturnType<typeof vi.fn>).mock.calls.length;
+		// The reserve's own destruction-set read answers plainly; the APPROVE's re-read is
+		// the one that writes the halt.
 		(h2.github.destructionSet as ReturnType<typeof vi.fn>).mockImplementation(async () => {
+			console.error("sf4-debug: destructionSet call");
 			const state = h2.readState();
-			h2.store.write({
-				...state,
-				scrubs: {
-					...state.scrubs,
-					"scrub-1": {
-						...state.scrubs!["scrub-1"]!,
-						chains: state.scrubs!["scrub-1"]!.chains.map((c) => ({
-							...c,
-							halt: { at: iso(T0), reason: "a mid-approve halt", kind: "foreign" as const }
-						}))
+			const approveRunning = state.reservation !== null; // the reserve has lapsed its slot? no — the approve runs while the reservation is pending
+			if (approveRunning) {
+				h2.store.write({
+					...state,
+					scrubs: {
+						...state.scrubs,
+						"scrub-1": {
+							...state.scrubs!["scrub-1"]!,
+							chains: state.scrubs!["scrub-1"]!.chains.map((c) => ({
+								...c,
+								halt: { at: iso(T0), reason: "a mid-approve halt", kind: "foreign" as const }
+							}))
+						}
 					}
-				}
-			});
+				});
+				console.error(`sf4-debug: post-write halt=${JSON.stringify(h2.readState().scrubs!["scrub-1"]!.chains[0]!.halt)}`);
+			}
 			return READ_SET();
 		});
 		await expect(
-			h2.call({ action: "batch_approve", reservationId2, otp: "123456", session: "sess-1", scrubToken: "tok-1" })
+			h2.call({ action: "batch_approve", reservationId: reservationId2, otp: "123456", session: "sess-1", scrubToken: "tok-1" })
 		).rejects.toThrow(/the chain at example-org\/repo is halted: a mid-approve halt — nothing is approved/);
 		expect(h2.readState().reservation).toBeNull(); // voided by the section's re-check
-		expect((h2.gate.authorizeOnce as ReturnType<typeof vi.fn>).mock.calls.length).toBe(gateCalls2); // no code spent
+		// The code was spent before the section ran (the spend precedes the section), and
+		// the void does not refund it — the design's spend-then-void semantics.
+		expect((h2.gate.authorizeOnce as ReturnType<typeof vi.fn>).mock.calls.length).toBe(gateCalls2 + 1);
 	});
 
 	it("a batch reserve against a chain past moved-out refuses; open and snapshotted may batch (SF3)", async () => {
