@@ -477,8 +477,8 @@ describe("the consuming reserves", () => {
 
 	it("a crashed delete confirms even when an attestation landed after the reserve (item 10)", async () => {
 		// The record is attempted (the crash path) and the LIVE provenance read says
-		// attested with an unacked package — the crash confirmation is NOT blocked: the
-		// repo is gone, there is nothing left to ack.
+		// attested — the retry's live re-read runs and passes, because the ack covers
+		// pkg-late; the confirm branch (the repo gone) is the only one that skips it.
 		const h = harness(
 			chainFixture({
 				delete: { attempted: iso(T0), confirmed: null, retries: 0 },
@@ -489,8 +489,8 @@ describe("the consuming reserves", () => {
 		// The crash left the record attempted with the ORIGINAL reservation still pending:
 		// the agent spends that code. The repo is still there at check (2) (the broker died
 		// between the DELETE and the confirm — the repo was re-listed), and the DELETE then
-		// 404s: the confirm path runs. The post-reserve attestation must not block it
-		// (item 10) — the provenance check is skipped on the crash path.
+		// 404s: the confirm path runs. The retry's live provenance re-read runs and
+		// passes — the ack covers pkg-late (item 10).
 		// The identity reads see the repo until the DELETE fires; the follow-up read (after
 		// the 404) finds it gone — the repo was deleted mid-call.
 		let deleteFired = false;
@@ -1152,6 +1152,17 @@ describe("npm_ack", () => {
 		h.clock.t = T0 + 30_000 + 120_000 + 1;
 		const deleteArgs = await h.reserveConsuming("delete");
 		await expect(h.call(deleteArgs)).resolves.toBeTruthy();
+	});
+
+	it("an npm_ack consume refuses a walk-capped destruction read before the code, and voids", async () => {
+		const h = harness();
+		const args = await h.reserveConsuming("npm_ack", { packages: ["p"] });
+		// The live re-read capped: pullRequests is unknown — "not grown" cannot be proven,
+		// so the code is not spent and the reservation voids.
+		(h.github.destructionSet as ReturnType<typeof vi.fn>).mockResolvedValue(READ_SET({ pullRequests: null }));
+		await expect(h.call(args)).rejects.toThrow(/the destruction read hit the walk cap — pullRequests is unknown/);
+		expect(h.gate.authorizeOnce).not.toHaveBeenCalled(); // the cap check runs before the code
+		expect(h.readState().reservation).toBeNull();
 	});
 
 	it("an npm_ack consume refuses a grown destruction set before the code, and voids", async () => {

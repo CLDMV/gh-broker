@@ -419,6 +419,16 @@ describe("session_open consumes a code and opens the chain", () => {
 		expect(h.readState().reservation).toBeNull();
 	});
 
+	it("a walk-capped destruction read refuses and voids the open consume (should-fix 2)", async () => {
+		const h = harness();
+		const args = await h.reserveThenOpen();
+		// The live re-read capped: pullRequests is unknown — "not grown" cannot be proven,
+		// so the code is not spent and the reservation voids.
+		(h.github.destructionSet as ReturnType<typeof vi.fn>).mockResolvedValue(READ_SET({ pullRequests: null }));
+		await expect(h.call(args, h.caller)).rejects.toThrow(/the destruction read hit the walk cap — pullRequests is unknown/);
+		expect(h.readState().reservation).toBeNull();
+	});
+
 	it("the open refuses when the live repo's id is not the reserved one (a name that changed hands)", async () => {
 		const h = harness();
 		const args = await h.reserveThenOpen();

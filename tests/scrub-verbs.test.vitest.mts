@@ -90,6 +90,27 @@ const octokit = (routes: Record<string, unknown>): any => ({
 });
 
 describe("the destruction-set read", () => {
+	it("a user-owned repo never walks the environments route: its environment secrets read zero", async () => {
+		const ok = octokit({
+			...DESTRUCTION_ROUTES,
+			// The repo GET answers a USER owner; the environments routes are absent, so any
+			// walk would throw "unexpected route".
+			"GET /repos/{owner}/{repo}": {
+				forks_count: 0,
+				stargazers_count: 1,
+				subscribers_count: 1,
+				has_wiki: false,
+				has_pages: false,
+				has_projects: false,
+				owner: { type: "User" }
+			}
+		});
+		const set = await readDestructionSet(ok, "scrub-bot", "own-repo", 11);
+		// A user-owned repo has no environments at all: zero is a known total, not unknown.
+		expect(set.secrets.environment).toBe(0);
+		expect(ok.request).not.toHaveBeenCalledWith("GET /repos/{owner}/{repo}/environments", expect.anything());
+	});
+
 	it("maps the repo GET's fields and reads the projects list only when projects are on", async () => {
 		const ok = octokit({
 			...DESTRUCTION_ROUTES,
