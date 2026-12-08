@@ -40,7 +40,29 @@ const CHAIN_PHASES: ReadonlySet<string> = new Set<string>([
 ]);
 
 /** Where a transferred-out issue sits (design #291 §3a's moved-out map). */
-export type MovedOutResolution = "in-holding" | "transferred-back" | "rebuilt" | "returned";
+export type MovedOutResolution = "in-holding" | "transferred-back" | "rebuilt-pending" | "rebuilt" | "returned";
+
+/**
+ * A chain's halt (design #291 §4c, Halt and resume): every action but `session_status` is
+ * refused until root resumes the chain. The record carries what the resume applies.
+ */
+export interface HaltRecord {
+	at: string;
+	reason: string;
+	/** What halted the walk: a foreign issue, a 410 on the expected number, our own issue
+	 * landing on another number, or a squatter holding the chain's name at repo_create. */
+	kind: "foreign" | "gone" | "shift" | "squat";
+	/** The action that was pending when the halt fired (a shift records its landing). */
+	intent?: "transfer-back" | "rebuild" | "placeholder";
+	/** The number the walk expected (foreign/gone) or the original number (shift). */
+	expected?: number;
+	/** The number the issue landed on, when known (a shift). */
+	landed?: number;
+	/** The node id involved: the foreign issue's (foreign/gone) or ours (shift). */
+	nodeId?: string;
+	/** The original number of our own issue that landed on another number (a shift). */
+	originalNumber?: number;
+}
 
 /** One session of a chain: fixed times, declared and remaining budgets. */
 export interface SessionRecord {
@@ -104,6 +126,28 @@ export interface ChainSnapshot {
 	orgSecretAccess?: { actions: string[]; dependabot: string[]; variables: string[] };
 }
 
+/** One archived issue (design #291 §4c, holding_delete's N4 archive): everything the
+ * original carried, for `sudo gh-broker scrub show-archive <chain>`. */
+export interface ArchivedIssue {
+	originalNumber: number;
+	nodeId: string;
+	title: string | null;
+	body: string | null;
+	state: string;
+	createdAt: string | null;
+	closedAt: string | null;
+	labels: string[];
+	comments: Array<{ id: number; author: string; body: string; createdAt: string }>;
+	archivedAt: string;
+}
+
+/** A chain's archive file (design #291 §3a): archive/<encoded chain>.json, 0600. */
+export interface ChainArchive {
+	version: 1;
+	chain: string;
+	issues: ArchivedIssue[];
+}
+
 /** One chain: the source repo's identity, its sessions, its walk state (design #291 §3a). */
 export interface ChainRecord {
 	oldId: number;
@@ -126,10 +170,24 @@ export interface ChainRecord {
 	npmAck: NpmAckRecord | null;
 	delete: { attempted: string | null; confirmed: string | null; retries?: number };
 	create: { attempted: string | null; confirmed: string | null };
-	/** node id → where the original issue sits and its original number. */
-	/** Keyed by node id; `pending:<number>` while a transfer is in flight (the adoption
-	 * resolves it), carrying the original issue's creation time as the adoption key. */
-	movedOut: Record<string, { originalNumber: number; resolution: MovedOutResolution; createdAt?: string }>;
+	/** Keyed by node id; `pending:<source node id>` while a transfer is in flight (the
+	 * adoption resolves it), carrying the original issue's creation time as the adoption
+	 * key and, once it lands back, the number it landed on. */
+	movedOut: Record<string, { originalNumber: number; resolution: MovedOutResolution; createdAt?: string; landedNumber?: number }>;
+	/** The chain's halt, if any (design #291 §4c): every action but session_status is
+	 * refused until root resumes with --accept-shift or --after-squat. */
+	halt: HaltRecord | null;
+	/** The per-chain marker nonce (design #291 §4c, Number-consuming actions): the broker
+	 * appends it to every rebuild and placeholder body, so a body from the agent cannot
+	 * fake a marker. Stored in the 0600 store like the scrub token's hash. */
+	nonce: string;
+	/** The number a number-consuming action has claimed and is calling upstream for (the
+	 * concurrency guard for the walk): set under the mutex with the spend, cleared on the
+	 * record or the refund. A second number-consuming call while a claim is held refuses.
+	 * `at` is when the claim was taken: a claim whose holder died (a crash, a non-refundable
+	 * error) would wedge the walk for good, so a retry may take over a STALE claim on the
+	 * same number once the pre-check proves nothing landed there. */
+	claim: { number: number; intent: "transfer-back" | "rebuild" | "placeholder"; at: string } | null;
 	/** original number → the rebuilt issue's node id. */
 	rebuilt: Record<string, string>;
 	/** Placeholder node ids this chain created. */
@@ -138,6 +196,11 @@ export interface ChainRecord {
 	restoreKinds: Record<string, string[]>;
 	/** The single-use steps accepted for this chain. */
 	stepsAccepted: number[];
+	/** The foreign issues the walk found at numbers it expected to fill, recorded by
+	 * `resume --accept-shift` (design #291 §4c: "the foreign node is recorded"). A `gone`
+	 * number (a deleted issue held it) has no node to name — the record stands without
+	 * one. */
+	foreign: Array<{ nodeId?: string; number: number; at: string }>;
 }
 
 /** The broker-held lock on the holding repo (design #291 §4a): one per scrub, no token. */
@@ -309,6 +372,18 @@ function parseChain(v: unknown): ChainRecord | undefined {
 	if (v.newId !== null && !isCount(v.newId)) return undefined;
 	if (!isCount(v.maxNumber) || typeof v.agent !== "string") return undefined;
 	if (typeof v.phase !== "string" || !CHAIN_PHASES.has(v.phase) || !isCount(v.nextNumber) || !isCount(v.offset)) return undefined;
+	// A missing nonce would leave a chain's markers forgeable (design #291 §4c): every
+	// chain carries one, so a pre-nonce store fails closed (§3a: `sudo gh-broker scrub
+	// reset` names the recovery).
+	if (typeof v.nonce !== "string" || !v.nonce) return undefined;
+	// The moved-out map and the halt must parse exactly (design #291 §3a): anything off
+	// the shape rejects the file, fail closed.
+	const movedOut = parseMovedOut(v.movedOut);
+	if (movedOut === undefined) return undefined;
+	const halt = parseHalt(v.halt);
+	if (halt === undefined) return undefined;
+	const claim = parseClaim(v.claim);
+	if (claim === undefined) return undefined;
 	if (v.npmProvenance !== undefined && typeof v.npmProvenance !== "boolean") return undefined;
 	if (!Array.isArray(v.sessions) || !v.sessions.every((s) => parseSession(s) !== undefined)) return undefined;
 	if (v.snapshot !== null && !isObject(v.snapshot)) return undefined;
@@ -349,11 +424,107 @@ function parseChain(v: unknown): ChainRecord | undefined {
 			...((v.delete as { retries?: number }).retries !== undefined ? { retries: (v.delete as { retries: number }).retries } : {})
 		},
 		create: v.create as ChainRecord["create"],
-		movedOut: v.movedOut as ChainRecord["movedOut"],
+		movedOut,
+		halt,
+		claim,
+		nonce: v.nonce as string,
 		rebuilt: v.rebuilt as ChainRecord["rebuilt"],
 		placeholders: [...v.placeholders],
+		foreign: Array.isArray(v.foreign)
+			? (v.foreign as unknown[]).flatMap((f) =>
+					isObject(f) &&
+					typeof (f as { number?: unknown }).number === "number" &&
+					(typeof (f as { nodeId?: unknown }).nodeId === "string" || (f as { nodeId?: unknown }).nodeId === undefined)
+						? [
+								{
+									...((f as { nodeId?: string }).nodeId !== undefined ? { nodeId: (f as { nodeId: string }).nodeId } : {}),
+									number: (f as { number: number }).number,
+									at: String((f as { at?: unknown }).at ?? "")
+								}
+							]
+						: []
+				)
+			: [],
 		restoreKinds: v.restoreKinds as ChainRecord["restoreKinds"],
 		stepsAccepted: [...v.stepsAccepted]
+	};
+}
+
+/** The moved-out map: every entry must be a number, a known resolution, and (when set)
+ * a string creation time and a numeric landing. Anything else rejects the file. */
+function parseMovedOut(v: unknown): ChainRecord["movedOut"] {
+	if (!isObject(v)) return undefined as never;
+	const out: ChainRecord["movedOut"] = {};
+	for (const [key, value] of Object.entries(v)) {
+		if (!isObject(value)) return undefined as never;
+		const m = value as { originalNumber?: unknown; resolution?: unknown; createdAt?: unknown; landedNumber?: unknown };
+		if (typeof m.originalNumber !== "number" || !Number.isInteger(m.originalNumber) || m.originalNumber <= 0) return undefined as never;
+		if (
+			m.resolution !== "in-holding" &&
+			m.resolution !== "transferred-back" &&
+			m.resolution !== "rebuilt-pending" &&
+			m.resolution !== "rebuilt" &&
+			m.resolution !== "returned"
+		)
+			return undefined as never;
+		if (m.createdAt !== undefined && typeof m.createdAt !== "string") return undefined as never;
+		if (m.landedNumber !== undefined && (typeof m.landedNumber !== "number" || !Number.isInteger(m.landedNumber)))
+			return undefined as never;
+		out[key] = {
+			originalNumber: m.originalNumber,
+			resolution: m.resolution,
+			...(m.createdAt !== undefined ? { createdAt: m.createdAt } : {}),
+			...(m.landedNumber !== undefined ? { landedNumber: m.landedNumber } : {})
+		};
+	}
+	return out;
+}
+
+/** The walk's number claim: the expected number, the pending intent and when it was
+ * taken. A claim without `at` (an old store, pre-timestamp) parses as null rather than
+ * trusted — a retry then re-runs the pre-check and re-claims. */
+function parseClaim(v: unknown): ChainRecord["claim"] {
+	if (v === null || v === undefined) return null;
+	if (!isObject(v)) return undefined as never;
+	const c = v as { number?: unknown; intent?: unknown; at?: unknown };
+	if (!isCount(c.number)) return undefined as never;
+	if (c.intent !== "transfer-back" && c.intent !== "rebuild" && c.intent !== "placeholder") return undefined as never;
+	if (typeof c.at !== "string" || c.at === "") return null;
+	return { number: c.number, intent: c.intent, at: c.at };
+}
+
+/** The halt record: the shape the resume applies must be exactly the design's. */
+function parseHalt(v: unknown): ChainRecord["halt"] {
+	if (v === null || v === undefined) return null;
+	if (!isObject(v)) return undefined as never;
+	const h = v as {
+		at?: unknown;
+		reason?: unknown;
+		kind?: unknown;
+		intent?: unknown;
+		expected?: unknown;
+		landed?: unknown;
+		nodeId?: unknown;
+		originalNumber?: unknown;
+	};
+	if (typeof h.at !== "string" || !h.at || typeof h.reason !== "string" || !h.reason) return undefined as never;
+	if (h.kind !== "foreign" && h.kind !== "gone" && h.kind !== "shift" && h.kind !== "squat") return undefined as never;
+	if (h.intent !== undefined && h.intent !== "transfer-back" && h.intent !== "rebuild" && h.intent !== "placeholder")
+		return undefined as never;
+	if (h.expected !== undefined && (typeof h.expected !== "number" || !Number.isInteger(h.expected))) return undefined as never;
+	if (h.landed !== undefined && (typeof h.landed !== "number" || !Number.isInteger(h.landed))) return undefined as never;
+	if (h.nodeId !== undefined && typeof h.nodeId !== "string") return undefined as never;
+	if (h.originalNumber !== undefined && (typeof h.originalNumber !== "number" || !Number.isInteger(h.originalNumber)))
+		return undefined as never;
+	return {
+		at: h.at,
+		reason: h.reason,
+		kind: h.kind,
+		...(h.intent !== undefined ? { intent: h.intent } : {}),
+		...(h.expected !== undefined ? { expected: h.expected } : {}),
+		...(h.landed !== undefined ? { landed: h.landed } : {}),
+		...(h.nodeId !== undefined ? { nodeId: h.nodeId } : {}),
+		...(h.originalNumber !== undefined ? { originalNumber: h.originalNumber } : {})
 	};
 }
 

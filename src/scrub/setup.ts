@@ -142,7 +142,7 @@ export function createScrub(
 		store,
 		() => repoIds,
 		() => state,
-		{ gate: deps.gate, github: deps.github, limits: scrubLimits(config.scrub) }
+		{ gate: deps.gate, github: deps.github, limits: scrubLimits(config.scrub), holdingRepo: config.scrub.holdingRepo }
 	);
 	return {
 		service,

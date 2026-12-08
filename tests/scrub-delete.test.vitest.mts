@@ -76,6 +76,8 @@ const chainFixture = (over: Record<string, unknown> = {}): Record<string, unknow
 	phase: "moved-out",
 	nextNumber: 1,
 	offset: 0,
+	halt: null,
+	nonce: "nonce-1",
 	sessions: [
 		{
 			openedAt: iso(T0),

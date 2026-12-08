@@ -212,6 +212,20 @@ export function destructionGrown(before: DestructionSet, after: DestructionSet):
 	return false;
 }
 
+/**
+ * Whether the walk is done (design #291 §4c, the walked definition): every number up to
+ * the highest the chain must preserve is consumed, every moved-out node is transferred
+ * back or rebuilt (pending or done), and no placeholder remains. Shared by the service's
+ * walk writes and the CLI's resume, which must reach walked the same way.
+ */
+export function walkComplete(chain: ChainRecord): boolean {
+	const highestMovedOut = Math.max(0, ...Object.values(chain.movedOut).map((m) => m.originalNumber));
+	const bound = Math.max(chain.maxNumber, highestMovedOut) + chain.offset;
+	if (chain.nextNumber <= bound) return false;
+	if (chain.placeholders.length > 0) return false;
+	return Object.values(chain.movedOut).every((m) => m.resolution !== "in-holding");
+}
+
 /** The label for a destruction field (every field has one). */
 function label(key: string): string {
 	return DESTRUCTION_LABELS[key] ?? key;

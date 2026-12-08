@@ -157,6 +157,8 @@ const chainFixture = (over: Partial<ChainRecord> = {}): ChainRecord => ({
 	phase: "open",
 	nextNumber: 1,
 	offset: 0,
+	halt: null,
+	nonce: "nonce-1",
 	sessions: [],
 	snapshot: null,
 	destructionSet: READ_SET(),

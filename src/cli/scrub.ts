@@ -27,7 +27,191 @@ import { SCRUB_DEFAULTS } from "../core/config.ts";
 import { fileSignature, writeFileAtomic, type AtomicWriteIo } from "./otp.ts";
 import type { ScrubFileReading } from "../scrub/store.ts";
 import { scrubStatePath } from "../scrub/paths.ts";
-import { emptyScrubState, type ScrubState } from "../scrub/types.ts";
+import { appendFileSync } from "node:fs";
+import { dirname, join } from "node:path";
+import { walkComplete } from "../scrub/reservations.ts";
+import { emptyScrubState, type ChainRecord, type ScrubState } from "../scrub/types.ts";
+
+/**
+ * `sudo gh-broker scrub resume <chain> --accept-shift | --after-squat` (design #291 §4c,
+ * Halt and resume): the only recovery after the delete. --accept-shift applies the halt's
+ * shift — a foreign issue or a 410 moves nextNumber past it and raises offset by one; our
+ * own issue that landed on another number is recorded as the pending action intended, with
+ * offset = landed − original and nextNumber = landed + 1. --after-squat clears a squatter
+ * halt once a human has removed the squatter. Either way the mapping goes to manual.md.
+ */
+function resume(rest: string[], config: ConfigLayer, d: ScrubDeps): number {
+	const chainName = rest.find((a) => !a.startsWith("-"));
+	const acceptShift = rest.includes("--accept-shift");
+	const afterSquat = rest.includes("--after-squat");
+	if (!chainName || acceptShift === afterSquat)
+		throw new Error("name the chain and one mode: sudo gh-broker scrub resume <chain> --accept-shift | --after-squat");
+	const path = scrubStatePath(config);
+	const seen = fileSignature(path);
+	const reading = d.readStore(path);
+	if (reading.status !== "ok") throw new Error(`no readable scrub state at ${path}`);
+	const matches = Object.values(reading.state.scrubs).flatMap((s) =>
+		s.chains.filter((c) => c.oldName.toLowerCase() === chainName.toLowerCase()).map((c) => ({ scrub: s, chain: c }))
+	);
+	const live = matches.filter((m) => m.chain.phase !== "finished" && m.chain.phase !== "aborted");
+	if (live.length === 0) throw new Error(`no unfinished chain at ${chainName} in the scrub store (a finished or aborted chain is history)`);
+	if (live.length > 1) throw new Error(`${live.length} unfinished chains at ${chainName} — name them apart or retire one first`);
+	const { scrub, chain } = live[0]!;
+	if (!chain.halt) throw new Error(`the chain at ${chainName} is not halted`);
+	const halt = chain.halt;
+	let updated: typeof chain;
+	if (afterSquat) {
+		if (halt.kind !== "squat")
+			throw new Error(`the halt at ${chainName} is not a squatter halt (${halt.kind}); --accept-shift is the recovery`);
+		updated = { ...chain, halt: null };
+	} else {
+		if (halt.kind === "squat")
+			throw new Error(`the halt at ${chainName} is a squatter halt; remove the squatter, then resume --after-squat`);
+		// The shift accumulates (design #291 §4c, Halt and resume): a foreign issue or a
+		// 410 adds one to the chain's offset; our own issue landing elsewhere sets it to
+		// landed − original, which is the accumulated total after a clean sequence.
+		const offset = halt.kind === "shift" ? halt.landed! - halt.originalNumber! : chain.offset + 1;
+		const nextNumber = halt.kind === "shift" ? halt.landed! + 1 : halt.expected! + 1;
+		const movedOut = { ...chain.movedOut };
+		const rebuilt = { ...chain.rebuilt };
+		let foreign: ChainRecord["foreign"] = [...(chain.foreign ?? [])];
+		if (halt.kind === "shift") {
+			// The landed issue is recorded as the pending action intended (design #291 §4c).
+			// A transfer back keeps the issue's node: the map's entry (keyed by the holding
+			// node id) records the landing, with the record's own creation time preserved.
+			// A rebuild's landing is a NEW node: it goes in the rebuilt map and the original
+			// node in holding is marked rebuilt-pending. A placeholder is just its node id.
+			if (halt.intent === "rebuild") {
+				rebuilt[String(halt.originalNumber)] = halt.nodeId!;
+				const originalEntry = Object.entries(movedOut).find(([, m]) => m.originalNumber === halt.originalNumber);
+				if (originalEntry) movedOut[originalEntry[0]] = { ...originalEntry[1], resolution: "rebuilt-pending", landedNumber: halt.landed };
+			} else if (halt.intent === "placeholder") {
+				// The placeholder's node goes to the chain's placeholders (below).
+			} else {
+				const existing = Object.entries(movedOut).find(([, m]) => m.originalNumber === halt.originalNumber);
+				delete movedOut[`pending:${halt.nodeId}`];
+				movedOut[halt.nodeId!] = {
+					...(existing?.[1] ?? {}),
+					originalNumber: halt.originalNumber!,
+					resolution: "transferred-back",
+					landedNumber: halt.landed
+				};
+			}
+		} else {
+			// The foreign node is recorded durably (design #291 §4c: "the foreign node is
+			// recorded"), so the record survives the halt's clearing. A `gone` number has
+			// no node to name — the record stands without one.
+			foreign = [
+				...(chain.foreign ?? []),
+				...(halt.nodeId !== undefined
+					? [{ nodeId: halt.nodeId, number: halt.expected!, at: halt.at }]
+					: [{ number: halt.expected!, at: halt.at }])
+			];
+		}
+		const placeholders =
+			halt.intent === "placeholder" && halt.kind === "shift" ? [...chain.placeholders, halt.nodeId!] : chain.placeholders;
+		updated = {
+			...chain,
+			halt: null,
+			offset,
+			nextNumber,
+			movedOut,
+			rebuilt,
+			foreign,
+			placeholders,
+			phase: walkComplete({ ...chain, offset, nextNumber, movedOut, rebuilt, foreign, placeholders }) ? "walked" : chain.phase
+		};
+		manualLine(
+			config,
+			halt.kind === "shift"
+				? `${chain.oldName}: issue #${halt.originalNumber} landed as #${halt.landed} (a shift, the ${halt.intent ?? "action"}'s landing); offset ${offset}, nextNumber ${nextNumber}`
+				: `${chain.oldName}: number ${halt.expected} is ${halt.kind === "gone" ? "held by a deleted issue (410)" : `a foreign issue (node ${halt.nodeId})`} — accepted shift +1; offset ${offset}, nextNumber ${nextNumber}`
+		);
+	}
+	const chains = scrub.chains.map((c) => (c === chain ? updated : c)); // by identity: a finished chain of the same name is left alone
+	d.writeStore(path, { ...reading.state, scrubs: { ...reading.state.scrubs, [scrub.scrubId]: { ...scrub, chains } } }, seen);
+	d.log(`resumed ${chainName}: the halt is cleared${acceptShift ? `, offset ${updated.offset}, nextNumber ${updated.nextNumber}` : ""}.`);
+	return 0;
+}
+
+/**
+ * `sudo gh-broker scrub resolve <chain> <record>` (design #291 §4c, the adoption's named
+ * recovery): settle an unresolved `pending:<node id>` transfer record once a human has
+ * established where the issue is. `--adopted <node id>` records it in holding under the
+ * node id the human found; `--not-transferred` drops it (the issue never left the old
+ * repo). The walk continues on the next action.
+ */
+function resolve(rest: string[], config: ConfigLayer, d: ScrubDeps): number {
+	const positional = rest.filter((a) => !a.startsWith("--"));
+	const chainName = positional[0];
+	const record = positional[1];
+	const adoptedAt = rest.indexOf("--adopted");
+	const adopted = adoptedAt >= 0 ? rest[adoptedAt + 1] : undefined;
+	const notTransferred = rest.includes("--not-transferred");
+	if (!chainName || !record || (record !== "claim" && !adopted && !notTransferred))
+		throw new Error(
+			"name the chain and the record, and one outcome: sudo gh-broker scrub resolve <chain> <record> --adopted <node id> | --not-transferred (or `resolve <chain> claim` to clear a wedging claim)"
+		);
+	if (record !== "claim" && adopted && notTransferred) throw new Error("give one outcome: --adopted <node id> or --not-transferred");
+	const path = scrubStatePath(config);
+	const seen = fileSignature(path);
+	const reading = d.readStore(path);
+	if (reading.status !== "ok") throw new Error(`no readable scrub state at ${path}`);
+	const matches = Object.values(reading.state.scrubs).flatMap((s) =>
+		s.chains.filter((c) => c.oldName.toLowerCase() === chainName.toLowerCase()).map((c) => ({ scrub: s, chain: c }))
+	);
+	const live = matches.filter((m) => m.chain.phase !== "finished" && m.chain.phase !== "aborted");
+	if (live.length === 0) throw new Error(`no unfinished chain at ${chainName} in the scrub store (a finished or aborted chain is history)`);
+	if (live.length > 1) throw new Error(`${live.length} unfinished chains at ${chainName} — name them apart or retire one first`);
+	const { scrub, chain } = live[0]!;
+	if (record === "claim") {
+		// Root's claim clear (design §4c): a claim whose holder died for good (a crash, a
+		// non-refundable error with no takeover) wedges the walk; this drops it. The next
+		// number-consuming call re-runs the pre-check and re-claims.
+		if (!chain.claim) throw new Error(`no claim is held at ${chainName}`);
+		const chains = scrub.chains.map((c) => (c === chain ? { ...chain, claim: null } : c)); // by identity
+		d.writeStore(path, { ...reading.state, scrubs: { ...reading.state.scrubs, [scrub.scrubId]: { ...scrub, chains } } }, seen);
+		manualLine(config, `${chain.oldName}: the number claim on #${chain.claim.number} (${chain.claim.intent}) was cleared by root`);
+		d.log(`cleared the claim on #${chain.claim.number} at ${chainName}.`);
+		return 0;
+	}
+	const key = `pending:${record}`;
+	const pending = chain.movedOut[key];
+	if (!pending) throw new Error(`no pending transfer record "pending:${record}" at ${chainName}`);
+	const movedOut = { ...chain.movedOut };
+	delete movedOut[key];
+	if (adopted) movedOut[adopted] = { originalNumber: pending.originalNumber, resolution: "in-holding", createdAt: pending.createdAt ?? "" };
+	const chains = scrub.chains.map((c) => (c === chain ? { ...chain, movedOut } : c)); // by identity
+	d.writeStore(path, { ...reading.state, scrubs: { ...reading.state.scrubs, [scrub.scrubId]: { ...scrub, chains } } }, seen);
+	manualLine(
+		config,
+		`${chain.oldName}: transfer record for issue #${pending.originalNumber} resolved ${adopted ? `as adopted (node ${adopted})` : "as never transferred"}`
+	);
+	d.log(`resolved ${key} at ${chainName}${adopted ? ` as in-holding under ${adopted}` : " as never transferred"}.`);
+	return 0;
+}
+
+/** `sudo gh-broker scrub show-archive <chain>`: print the chain's issue archive (root reads it). */
+function showArchive(rest: string[], config: ConfigLayer, d: ScrubDeps): number {
+	const chainName = rest.find((a) => !a.startsWith("-"));
+	if (!chainName) throw new Error("name the chain: sudo gh-broker scrub show-archive <chain>");
+	d.log(d.readArchive(archiveFilePath(config, chainName)));
+	return 0;
+}
+
+/** The archive file's path for a chain (the store's own encoding, without needing a store). */
+function archiveFilePath(config: ConfigLayer, chainName: string): string {
+	return join(dirname(scrubStatePath(config)), "archive", `${encodeURIComponent(chainName)}.json`);
+}
+
+/** Append one line to the store's manual.md (the same file the service writes). */
+function manualLine(config: ConfigLayer, line: string): void {
+	try {
+		appendFileSync(join(dirname(scrubStatePath(config)), "manual.md"), `- ${line}\n`);
+	} catch {
+		/* the manual is best-effort from the CLI too */
+	}
+}
 
 /** The effects the `scrub` commands use. */
 export interface ScrubDeps {
@@ -47,13 +231,18 @@ export interface ScrubDeps {
 	writeStore: (path: string, state: ScrubState, expected: string, aside?: string) => void;
 	/** Renames a file (moving the old store aside). */
 	rename: (from: string, to: string) => void;
+	/** Reads a chain's archive file as text (design #291 §4c): throws when it is missing. */
+	readArchive: (path: string) => string;
 }
 
 /** Run one `scrub` subcommand. Returns the exit code; throws on a failure the dispatcher reports. */
 export function scrubCommand(command: string, rest: string[], config: ConfigLayer, d: ScrubDeps): number {
 	if (command === "reset") return reset(config, d);
 	if (command === "import") return importStore(config, rest, d);
-	throw new Error(`unknown scrub command "${command}" (expected "reset" or "import <file>")`);
+	if (command === "resume") return resume(rest, config, d);
+	if (command === "resolve") return resolve(rest, config, d);
+	if (command === "show-archive") return showArchive(rest, config, d);
+	throw new Error(`unknown scrub command "${command}" (expected "reset", "import <file>", "resume", "resolve" or "show-archive")`);
 }
 
 /** The cooldown the fresh store records (design #291 §3b). */
