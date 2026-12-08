@@ -27,6 +27,24 @@ import { HOLDING_MARKER, holdingIssueCount, readHoldingMarker, writeHoldingMarke
 import { scrubGithub } from "../src/scrub/github.ts";
 
 /** A fake Octokit that answers by route; a function answer receives the request params. */
+/** The extra routes the completed destruction read walks (slice 3): totals, lists, GraphQL. */
+const DESTRUCTION_ROUTES: Record<string, unknown> = {
+	"GET /repos/{owner}/{repo}/actions/artifacts": { total_count: 0 },
+	"GET /repos/{owner}/{repo}/actions/secrets": { total_count: 0 },
+	"GET /repos/{owner}/{repo}/dependabot/secrets": { total_count: 0 },
+	"GET /repos/{owner}/{repo}/codespaces/secrets": { total_count: 0 },
+	"GET /repos/{owner}/{repo}/keys": [],
+	"GET /repos/{owner}/{repo}/security-advisories": [],
+	"GET /repos/{owner}/{repo}/releases": [],
+	"GET /repos/{owner}/{repo}/environments": { environments: [{ name: "prod" }] },
+	"GET /repos/{owner}/{repo}/environments/{environment_name}": {},
+	"GET /repos/{owner}/{repo}/environments/{environment_name}/variables": { total_count: 0, variables: [] },
+	"GET /repos/{owner}/{repo}/environments/{environment_name}/secrets": { total_count: 0 },
+	"POST /graphql": {
+		data: { repository: { pullRequests: { totalCount: 0 }, discussions: { totalCount: 0 }, packages: { totalCount: 0 } } }
+	}
+};
+
 const octokit = (routes: Record<string, unknown>): any => ({
 	request: vi.fn(async (route: string, params: Record<string, unknown>) => {
 		const answer = routes[route];
@@ -39,40 +57,76 @@ const octokit = (routes: Record<string, unknown>): any => ({
 describe("the destruction-set read", () => {
 	it("maps the repo GET's fields and reads the projects list only when projects are on", async () => {
 		const ok = octokit({
+			...DESTRUCTION_ROUTES,
 			"GET /repos/{owner}/{repo}": {
 				forks_count: 3,
 				stargazers_count: 9,
 				subscribers_count: 4,
 				has_wiki: true,
 				has_pages: true,
-				has_projects: true
+				has_projects: true,
+				owner: { type: "Organization" }
 			},
 			"GET /repos/{owner}/{repo}/projects": [{ id: 1 }, { id: 2 }]
 		});
-		const set = await readDestructionSet(ok, "example-org", "repo");
-		expect(set).toMatchObject({ forks: 3, stars: 9, watchers: 4, wiki: true, pages: true, projects: 2 });
-		// The fields this slice's reads don't cover stay null, and the summary marks them.
-		expect(set.pullRequests).toBeNull();
-		expect(set.secrets).toEqual({ repo: null, environment: null, dependabot: null, codespaces: null });
-		expect(ok.request).toHaveBeenCalledWith("GET /repos/{owner}/{repo}/projects", { owner: "example-org", repo: "repo", per_page: 100 });
+		const set = await readDestructionSet(ok, "example-org", "repo", 11);
+		expect(set).toMatchObject({
+			forks: 3,
+			stars: 9,
+			watchers: 4,
+			wiki: true,
+			pages: true,
+			projects: 2,
+			// The completed read (slice 3): PRs, discussions and Packages via GraphQL, the
+			// secret counts from the totals endpoints, deploy keys and advisories from the lists.
+			pullRequests: 0,
+			discussions: 0,
+			packages: 0,
+			actionsArtifacts: 0,
+			deployKeys: 0,
+			securityAdvisories: 0,
+			releases: 0,
+			releaseAssets: 0
+		});
+		expect(set.secrets).toEqual({ repo: 0, environment: 0, dependabot: 0, codespaces: 0 }); // counts only, never values
+		expect(ok.request).toHaveBeenCalledWith("GET /repos/{owner}/{repo}/projects", {
+			owner: "example-org",
+			repo: "repo",
+			per_page: 100,
+			page: 1
+		});
 	});
 
 	it("counts zero projects when they are off, and nulls what the repo GET omits", async () => {
 		const off = octokit({
+			...DESTRUCTION_ROUTES,
 			"GET /repos/{owner}/{repo}": { has_wiki: false, has_pages: false, has_projects: false }
 		});
-		const set = await readDestructionSet(off, "example-org", "repo");
+		const set = await readDestructionSet(off, "example-org", "repo", 11);
 		expect(set.projects).toBe(0);
 		expect(set.forks).toBeNull();
 		expect(set.wiki).toBe(false);
-		const sparse = octokit({ "GET /repos/{owner}/{repo}": {} });
-		const bare = await readDestructionSet(sparse, "example-org", "repo");
+		const sparse = octokit({ ...DESTRUCTION_ROUTES, "GET /repos/{owner}/{repo}": {} });
+		const bare = await readDestructionSet(sparse, "example-org", "repo", 11);
 		expect(bare.wiki).toBe(false);
 		expect(bare.stars).toBeNull();
 	});
 });
 
-describe("the open-issue count", () => {
+describe("the all-issues count", () => {
+	it("counts closed issues too (state: all), PRs excluded — a closed issue is destroyed just as dead", async () => {
+		const ok = octokit({
+			"GET /repos/{owner}/{repo}/issues": [
+				{ number: 1, state: "open" },
+				{ number: 2, state: "closed", pull_request: { url: "x" } },
+				{ number: 3, state: "closed" }
+			]
+		});
+		const gh = scrubGithub(() => ok, "example-org/holding");
+		await expect(gh.allIssues("example-org/repo")).resolves.toEqual({ count: 2, lowest: 1 });
+		expect(ok.request).toHaveBeenCalledWith("GET /repos/{owner}/{repo}/issues", expect.objectContaining({ state: "all" }));
+	});
+
 	it("paginates past an all-PR page — a page of 100 PRs is not zero issues", async () => {
 		const prPage = Array.from({ length: 100 }, (_, i) => ({ number: i + 1, pull_request: { url: `x/${i}` } }));
 		const ok = octokit({
@@ -117,6 +171,192 @@ describe("the daemon implementation bounds its reads", () => {
 		const unbounded = scrubGithub(fake, "example-org/holding");
 		await unbounded.identity("example-org/holding");
 		expect("signal" in capture.at(-1)!).toBe(false);
+	});
+});
+
+describe("the abort transfer back", () => {
+	it("resolves the destination by the OLD REPO's id and asserts the node id before transferring", async () => {
+		// GET /repositories/{id} answers GitHub's real shape (id, node_id, full_name, ...).
+		const ok = octokit({
+			"GET /repositories/{repo_id}": { id: 11, node_id: "R_kgDOOld", full_name: "example-org/repo", owner: { login: "example-org" } },
+			"POST /graphql": (params: Record<string, unknown>) => {
+				const query = String(params.query ?? "");
+				if (query.includes("transferIssue")) return { data: { transferIssue: { issue: { number: 9 } } } };
+				return { data: { repository: { id: "R_kgDOOld" } } }; // the destination's node id
+			}
+		});
+		const gh = scrubGithub(() => ok, "example-org/holding");
+		const out = await gh.transferNode("I_kwDOIssue", 11); // the chain's OLD REPO's id
+		expect(out).toEqual({ number: 9, fullName: "example-org/repo" });
+		const [, mutation] = ok.request.mock.calls.find(([, p]) => String((p as Record<string, unknown>).query).includes("transferIssue"))!;
+		expect((mutation as Record<string, unknown>).variables).toEqual({ issueId: "I_kwDOIssue", repositoryId: "R_kgDOOld" });
+		// The node id was resolved from the id-resolved name, never from holding.
+		expect(ok.request).toHaveBeenCalledWith(
+			"POST /graphql",
+			expect.objectContaining({ variables: { owner: "example-org", repo: "repo" } })
+		);
+	});
+
+	it("a gone old id throws 404 (refundable) — a squatter at the old name is never consulted", async () => {
+		const ok = octokit({ "GET /repositories/{repo_id}": Object.assign(new Error("Not Found"), { status: 404 }) });
+		const gh = scrubGithub(() => ok, "example-org/holding");
+		await expect(gh.transferNode("I_kwDOIssue", 11)).rejects.toMatchObject({ status: 404 });
+		expect(ok.request).toHaveBeenCalledTimes(1); // no GraphQL call at all
+	});
+});
+
+describe("the id-resolved identity", () => {
+	it("GET /repositories/{id} gives the current name (a rename follows the id); 404 is none", async () => {
+		const ok = octokit({
+			"GET /repositories/{repo_id}": { id: 11, node_id: "R_kgDO", full_name: "example-org/renamed", owner: { login: "example-org" } }
+		});
+		const gh = scrubGithub(() => ok, "example-org/holding");
+		await expect(gh.identityById(11)).resolves.toEqual({ id: 11, fullName: "example-org/renamed" });
+		const gone = octokit({ "GET /repositories/{repo_id}": Object.assign(new Error("Not Found"), { status: 404 }) });
+		await expect(scrubGithub(() => gone, "example-org/holding").identityById(11)).resolves.toBeUndefined();
+		const broken = octokit({ "GET /repositories/{repo_id}": Object.assign(new Error("boom"), { status: 500 }) });
+		await expect(scrubGithub(() => broken, "example-org/holding").identityById(11)).rejects.toMatchObject({ status: 500 });
+	});
+});
+
+describe("the issue node read", () => {
+	it("reads the node id, the repository's databaseId and the creation time — one query", async () => {
+		// GitHub's Issue.id is a STRING node id; the numeric id is Repository.databaseId.
+		const ok = octokit({
+			"POST /graphql": { data: { repository: { databaseId: 11, issue: { id: "I_kwDOA", createdAt: "2026-11-01T10:00:00Z" } } } }
+		});
+		const gh = scrubGithub(() => ok, "example-org/holding");
+		await expect(gh.issueNode("example-org/repo", 4)).resolves.toEqual({
+			nodeId: "I_kwDOA",
+			repoId: 11,
+			createdAt: "2026-11-01T10:00:00Z"
+		});
+		const [, q] = ok.request.mock.calls[0]!;
+		expect(String((q as Record<string, unknown>).query)).toContain("databaseId");
+	});
+
+	it("a string repository id (the old shape) is refused: databaseId is the numeric id", async () => {
+		const ok = octokit({ "POST /graphql": { data: { repository: { databaseId: "R_kgDO", issue: { id: "I_kwDOA", createdAt: "x" } } } } });
+		const gh = scrubGithub(() => ok, "example-org/holding");
+		await expect(gh.issueNode("example-org/repo", 4)).rejects.toThrow(/could not be read/);
+	});
+});
+
+describe("the transfer to holding", () => {
+	it("is the GraphQL transferIssue mutation, with the node id the service already checked (no re-read by number)", async () => {
+		const ok = octokit({
+			"POST /graphql": (params: Record<string, unknown>) => {
+				const query = String(params.query ?? "");
+				if (query.includes("transferIssue")) return { data: { transferIssue: { issue: { id: "I_newNode", number: 1 } } } };
+				return { data: { repository: { id: "R_kgDOHolding" } } };
+			}
+		});
+		const gh = scrubGithub(() => ok, "example-org/holding");
+		await expect(gh.transferIssueToHolding("I_checkedNode")).resolves.toEqual({ nodeId: "I_newNode", number: 1 });
+		// Only two calls: the destination node id and the mutation — no issue re-read.
+		expect(ok.request).toHaveBeenCalledTimes(2);
+		const [, mutation] = ok.request.mock.calls.find(([, p]) => String((p as Record<string, unknown>).query).includes("transferIssue"))!;
+		expect((mutation as Record<string, unknown>).variables).toEqual({ issueId: "I_checkedNode", repositoryId: "R_kgDOHolding" });
+	});
+});
+
+describe("the node lookup by id", () => {
+	it("node(id) answers the issue's number and its repository's databaseId", async () => {
+		const ok = octokit({ "POST /graphql": { data: { node: { id: "I_kwDOA", number: 4, repository: { databaseId: 2 } } } } });
+		const gh = scrubGithub(() => ok, "example-org/holding");
+		await expect(gh.issueNodeById("I_kwDOA")).resolves.toEqual({ nodeId: "I_kwDOA", number: 4, repoDatabaseId: 2 });
+	});
+
+	it("a node that does not resolve (errors, or not an issue) is undefined — the fallback decides", async () => {
+		const errors = octokit({ "POST /graphql": { data: { errors: [{ message: "Could not resolve to a node" }] } } });
+		await expect(scrubGithub(() => errors, "example-org/holding").issueNodeById("I_gone")).resolves.toBeUndefined();
+		const notIssue = octokit({ "POST /graphql": { data: { node: { id: "R_kgDO" } } } });
+		await expect(scrubGithub(() => notIssue, "example-org/holding").issueNodeById("R_kgDO")).resolves.toBeUndefined();
+	});
+});
+
+describe("the adoption search", () => {
+	const node = (id: string, number: number, fromDatabaseId: number | undefined) => ({
+		id,
+		number,
+		createdAt: "2026-11-01T10:00:00Z",
+		timelineItems: { nodes: fromDatabaseId === undefined ? [] : [{ fromRepository: { databaseId: fromDatabaseId } }] }
+	});
+
+	it("matches on the TransferredEvent's fromRepository (the docs' field name)", async () => {
+		const ok = octokit({
+			"POST /graphql": {
+				data: {
+					repository: {
+						issues: {
+							pageInfo: { hasNextPage: false, endCursor: null },
+							nodes: [node("I_other", 5, 99), node("I_mine", 1, 11)] // another chain's repo, then mine
+						}
+					}
+				}
+			}
+		});
+		const gh = scrubGithub(() => ok, "example-org/holding");
+		await expect(gh.findTransferredIssue(11, "2026-11-01T10:00:00Z")).resolves.toEqual({ nodeId: "I_mine", number: 1 });
+		const [, q] = ok.request.mock.calls[0]!;
+		expect(String((q as Record<string, unknown>).query)).toContain("fromRepository");
+	});
+
+	it("walks every page before answering — no-match is only real at the end of the list", async () => {
+		let page = 0;
+		const ok = octokit({
+			"POST /graphql": () => {
+				page++;
+				if (page === 1)
+					return { data: { repository: { issues: { pageInfo: { hasNextPage: true, endCursor: "c1" }, nodes: [node("I_a", 1, 99)] } } } };
+				return { data: { repository: { issues: { pageInfo: { hasNextPage: false, endCursor: null }, nodes: [node("I_b", 2, 11)] } } } };
+			}
+		});
+		const gh = scrubGithub(() => ok, "example-org/holding");
+		await expect(gh.findTransferredIssue(11, "2026-11-01T10:00:00Z")).resolves.toEqual({ nodeId: "I_b", number: 2 });
+		expect(ok.request).toHaveBeenCalledTimes(2); // the walk continued past page 1
+	});
+
+	it("a list still paginating at the cap is a failed read, never a no-match", async () => {
+		const ok = octokit({
+			"POST /graphql": {
+				data: { repository: { issues: { pageInfo: { hasNextPage: true, endCursor: "c" }, nodes: [node("I_a", 1, 99)] } } }
+			}
+		});
+		const gh = scrubGithub(() => ok, "example-org/holding");
+		await expect(gh.findTransferredIssue(11, "2026-11-01T10:00:00Z")).rejects.toThrow(/page cap/);
+	});
+
+	it("no match is undefined; two matches are a failed read", async () => {
+		const none = octokit({
+			"POST /graphql": { data: { repository: { issues: { pageInfo: { hasNextPage: false }, nodes: [] } } } }
+		});
+		await expect(scrubGithub(() => none, "example-org/holding").findTransferredIssue(11, "2026-11-01T10:00:00Z")).resolves.toBeUndefined();
+		const two = octokit({
+			"POST /graphql": {
+				data: { repository: { issues: { pageInfo: { hasNextPage: false }, nodes: [node("I_a", 1, 11), node("I_b", 2, 11)] } } }
+			}
+		});
+		await expect(scrubGithub(() => two, "example-org/holding").findTransferredIssue(11, "2026-11-01T10:00:00Z")).rejects.toThrow(
+			/ambiguous/
+		);
+	});
+});
+
+describe("the all-issues walk", () => {
+	it("paginates past 1,000 issues — a large repo is in scope", async () => {
+		const ok = octokit({
+			"GET /repos/{owner}/{repo}/issues": (params: Record<string, unknown>) => {
+				const page = Number(params.page ?? 1);
+				if (page <= 10) return Array.from({ length: 100 }, (_, i) => ({ number: page * 100 - i })); // full pages
+				return [{ number: 1 }]; // the short page ends the walk
+			}
+		});
+		const gh = scrubGithub(() => ok, "example-org/holding");
+		const out = await gh.allIssues("example-org/repo");
+		expect(out.count).toBe(1001);
+		expect(out.lowest).toBe(1);
+		expect(ok.request).toHaveBeenCalledTimes(11);
 	});
 });
 

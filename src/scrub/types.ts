@@ -55,6 +55,9 @@ export interface SessionRecord {
 	 * Sessions opened before the pacer landed carry none.
 	 */
 	globalShare?: number;
+	/** When `session_close` closed the session (design #291 §4): a closed session is no
+	 * longer live — a continuation doesn't wait out the clock. */
+	closedAt?: string;
 }
 
 /**
@@ -95,7 +98,10 @@ export interface ChainSnapshot {
 	takenAt: string;
 	kinds: Partial<Record<SnapshotKind, unknown>>;
 	/** Per-issue lock and pin state, by original number. */
-	issueState: Record<string, { locked: boolean; pinned: boolean }>;
+	issueState: Record<string, { locked: boolean; pinned: boolean; activeLockReason: string | null }>;
+	/** The org secrets and variables whose selected-repos list held the repo (what
+	 * `secret_access` re-grants) — an access-granting list, intersected on a retake. */
+	orgSecretAccess?: { actions: string[]; dependabot: string[]; variables: string[] };
 }
 
 /** One chain: the source repo's identity, its sessions, its walk state (design #291 §3a). */
@@ -107,6 +113,9 @@ export interface ChainRecord {
 	maxNumber: number;
 	agent: string;
 	phase: ChainPhase;
+	/** Whether the repo has npm provenance (recorded at the delete reserve, checked at the
+	 * delete consume: a provenance repo needs its npm ack recorded first). */
+	npmProvenance?: boolean;
 	/** The number the next transfer back, rebuild or placeholder must land on. */
 	nextNumber: number;
 	/** The number shift accepted with `resume --accept-shift` (design #291 §4). */
@@ -115,10 +124,12 @@ export interface ChainRecord {
 	snapshot: ChainSnapshot | null;
 	destructionSet: DestructionSet | null;
 	npmAck: NpmAckRecord | null;
-	delete: { attempted: string | null; confirmed: string | null };
+	delete: { attempted: string | null; confirmed: string | null; retries?: number };
 	create: { attempted: string | null; confirmed: string | null };
 	/** node id → where the original issue sits and its original number. */
-	movedOut: Record<string, { originalNumber: number; resolution: MovedOutResolution }>;
+	/** Keyed by node id; `pending:<number>` while a transfer is in flight (the adoption
+	 * resolves it), carrying the original issue's creation time as the adoption key. */
+	movedOut: Record<string, { originalNumber: number; resolution: MovedOutResolution; createdAt?: string }>;
 	/** original number → the rebuilt issue's node id. */
 	rebuilt: Record<string, string>;
 	/** Placeholder node ids this chain created. */
@@ -281,12 +292,14 @@ function parseSession(v: unknown): SessionRecord | undefined {
 	// fractional); sessions opened before the pacer landed carry none.
 	if (v.globalShare !== undefined && !(typeof v.globalShare === "number" && Number.isFinite(v.globalShare) && v.globalShare > 0))
 		return undefined;
+	if (v.closedAt !== undefined && !isIso(v.closedAt)) return undefined;
 	return {
 		openedAt: v.openedAt,
 		expiresAt: v.expiresAt,
 		declared,
 		remaining,
-		...(v.globalShare !== undefined ? { globalShare: v.globalShare as number } : {})
+		...(v.globalShare !== undefined ? { globalShare: v.globalShare as number } : {}),
+		...(v.closedAt !== undefined ? { closedAt: v.closedAt as string } : {})
 	};
 }
 
@@ -296,6 +309,7 @@ function parseChain(v: unknown): ChainRecord | undefined {
 	if (v.newId !== null && !isCount(v.newId)) return undefined;
 	if (!isCount(v.maxNumber) || typeof v.agent !== "string") return undefined;
 	if (typeof v.phase !== "string" || !CHAIN_PHASES.has(v.phase) || !isCount(v.nextNumber) || !isCount(v.offset)) return undefined;
+	if (v.npmProvenance !== undefined && typeof v.npmProvenance !== "boolean") return undefined;
 	if (!Array.isArray(v.sessions) || !v.sessions.every((s) => parseSession(s) !== undefined)) return undefined;
 	if (v.snapshot !== null && !isObject(v.snapshot)) return undefined;
 	if (v.destructionSet !== null && parseDestructionSet(v.destructionSet) === undefined) return undefined;
@@ -322,13 +336,18 @@ function parseChain(v: unknown): ChainRecord | undefined {
 		maxNumber: v.maxNumber,
 		agent: v.agent,
 		phase: v.phase as ChainPhase,
+		...(v.npmProvenance !== undefined ? { npmProvenance: v.npmProvenance as boolean } : {}),
 		nextNumber: v.nextNumber,
 		offset: v.offset,
 		sessions: v.sessions.map((s) => parseSession(s)!) as SessionRecord[],
 		snapshot: (v.snapshot as ChainSnapshot | null) ?? null,
 		destructionSet: v.destructionSet ? (parseDestructionSet(v.destructionSet) as DestructionSet) : null,
 		npmAck: v.npmAck ? { acknowledgedAt: v.npmAck.acknowledgedAt as string, packages: [...(v.npmAck.packages as string[])] } : null,
-		delete: v.delete as ChainRecord["delete"],
+		delete: {
+			attempted: (v.delete as { attempted: string | null }).attempted,
+			confirmed: (v.delete as { confirmed: string | null }).confirmed,
+			...((v.delete as { retries?: number }).retries !== undefined ? { retries: (v.delete as { retries: number }).retries } : {})
+		},
 		create: v.create as ChainRecord["create"],
 		movedOut: v.movedOut as ChainRecord["movedOut"],
 		rebuilt: v.rebuilt as ChainRecord["rebuilt"],

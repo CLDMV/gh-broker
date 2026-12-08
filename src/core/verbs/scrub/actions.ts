@@ -121,9 +121,13 @@ export const SCRUB_ACTIONS: readonly ScrubActionDecl[] = [
 			properties: {
 				reservationId: { type: "string" },
 				otp: { type: "string", description: "one code from the gh-broker SCRUB entry, only for this call" },
+				session: {
+					type: "string",
+					description: "the exact session name the reserve was made with (the binding is connection + session + token)"
+				},
 				...token
 			},
-			required: ["reservationId", "otp", "scrubToken"]
+			required: ["reservationId", "otp", "session", "scrubToken"]
 		}
 	},
 	{
@@ -137,16 +141,29 @@ export const SCRUB_ACTIONS: readonly ScrubActionDecl[] = [
 			properties: {
 				reservationId: { type: "string" },
 				otp: { type: "string", description: "one code from the gh-broker SCRUB entry, only for this call" },
+				session: {
+					type: "string",
+					description: "the exact session name the reserve was made with (the binding is connection + session + token)"
+				},
 				...token
 			},
-			required: ["reservationId", "otp", "scrubToken"]
+			required: ["reservationId", "otp", "session", "scrubToken"]
 		}
 	},
 	{
 		action: "session_close",
 		budget: null,
-		description: "Close the caller's live session in this chain, so a continuation doesn't wait out the clock.",
-		schema: { type: "object", additionalProperties: false, properties: { ...token }, required: ["scrubToken"] }
+		description:
+			"Close the caller's live session in this chain, so a continuation doesn't wait out the clock. With several live sessions, name the chain's repo to disambiguate.",
+		schema: {
+			type: "object",
+			additionalProperties: false,
+			properties: {
+				repo: { type: "string", description: "the chain's repo (owner/repo), when several of your chains have live sessions" },
+				...token
+			},
+			required: ["scrubToken"]
+		}
 	},
 	{
 		action: "session_status",
@@ -367,7 +384,7 @@ export const SCRUB_ACTIONS: readonly ScrubActionDecl[] = [
 		action: "lock_release",
 		budget: null,
 		description:
-			"Release the scrub's lock on the holding repo: refused while holding has issues or any chain of the scrub is unfinished. An abandoned scrub's lock is cleared with: sudo gh-broker scrub lock-clear <scrubId>.",
+			"Release the scrub's lock on the holding repo: refused while holding has issues or any chain of the scrub is unfinished. An abandoned scrub's lock is cleared by root.",
 		schema: { type: "object", additionalProperties: false, properties: { ...token }, required: ["scrubToken"] }
 	}
 ];

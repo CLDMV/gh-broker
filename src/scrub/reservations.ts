@@ -130,8 +130,10 @@ export function keepAliveUntil(chain: ChainRecord, state: ScrubState): number | 
 	return Date.parse(reservation.expiresAt);
 }
 
-/** The instant `session` stops being live: its own fixed expiry, extended by a keep-alive. */
+/** The instant `session` stops being live: its own fixed expiry, extended by a keep-alive —
+ * unless `session_close` closed it first (a closed session is never live again). */
 export function sessionLiveUntil(chain: ChainRecord, session: SessionRecord, state: ScrubState): number {
+	if (session.closedAt !== undefined) return 0;
 	return Math.max(Date.parse(session.expiresAt), keepAliveUntil(chain, state) ?? 0);
 }
 
@@ -186,20 +188,26 @@ const DESTRUCTION_LABELS: Record<string, string> = {
 
 /**
  * Whether the live destruction set grew since the reservation (design #291 §3b): a count
- * that rose, or a flag that turned on, among the fields BOTH sides read — a field unread
- * on either side (`null`) can't be compared and doesn't count as growth.
+ * that rose, or a flag that turned on. A count that CHANGED between readable and unread
+ * counts as grown too — a field that became unreadable (or capped) may be hiding growth,
+ * and a field that became readable may have brought it into the open — so it voids the
+ * reservation like any other growth.
  */
 export function destructionGrown(before: DestructionSet, after: DestructionSet): boolean {
 	for (const key of DESTRUCTION_COUNTS) {
 		const a = before[key];
 		const b = after[key];
-		if (a !== null && b !== null && b > a) return true;
+		if (a === null || b === null) {
+			if (a !== b) return true;
+		} else if (b > a) return true;
 	}
 	for (const key of DESTRUCTION_FLAGS) if (!before[key] && after[key]) return true;
 	for (const key of Object.keys(before.secrets) as Array<keyof DestructionSet["secrets"]>) {
 		const a = before.secrets[key];
 		const b = after.secrets[key];
-		if (a !== null && b !== null && b > a) return true;
+		if (a === null || b === null) {
+			if (a !== b) return true;
+		} else if (b > a) return true;
 	}
 	return false;
 }
@@ -257,7 +265,7 @@ export function shortConnection(connectionId: string): string {
 export function reserveResult(input: {
 	reservation: ScrubReservation;
 	identity: { id: number; fullName: string };
-	budgets: Record<string, number>;
+	budgets?: Record<string, number>;
 	chainPhase?: string;
 }): { summary: [string, string, string]; detail: Record<string, unknown> } {
 	const { reservation, identity } = input;
@@ -281,6 +289,13 @@ export function reserveResult(input: {
 		detail.globalShare = reservation.globalShare;
 		detail.continuation = reservation.continuation;
 		detail.chainPhase = input.chainPhase ?? null;
+	}
+	if (reservation.kind === "delete") {
+		detail.issueCount = reservation.issueCount;
+		detail.npmProvenance = reservation.npmProvenance;
+	}
+	if (reservation.kind === "npm_ack") {
+		detail.packages = [...reservation.packages];
 	}
 	return { summary: [line1, line2, line3], detail };
 }

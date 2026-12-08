@@ -295,18 +295,29 @@ describe("the share calculator", () => {
 });
 
 describe("the destruction set helpers", () => {
-	it("growth is a count that rose or a flag that turned on, among the fields both sides read", () => {
+	it("growth is a count that rose or a flag that turned on; a change to or from null counts too", () => {
 		const base = READ_SET();
 		expect(destructionGrown(base, READ_SET())).toBe(false);
 		expect(destructionGrown(base, READ_SET({ forks: 1 }))).toBe(true);
 		expect(destructionGrown(base, READ_SET({ wiki: true }))).toBe(true);
 		expect(destructionGrown(base, READ_SET({ stars: 1 }))).toBe(false); // shrinking is not growth
-		// Unread fields can't be compared and never count as growth.
-		expect(destructionGrown(READ_SET({ pullRequests: 5 }), READ_SET({ pullRequests: null }))).toBe(false);
+		// A field that became unreadable (or capped) may be hiding growth — it voids.
+		expect(destructionGrown(READ_SET({ pullRequests: 5 }), READ_SET({ pullRequests: null }))).toBe(true);
+		// A field that became readable brought growth into the open — it voids too.
+		expect(destructionGrown(READ_SET({ pullRequests: null }), READ_SET({ pullRequests: 5 }))).toBe(true);
+		// Unread on both sides: nothing to compare, no growth.
+		expect(destructionGrown(READ_SET({ pullRequests: null }), READ_SET({ pullRequests: null }))).toBe(false);
 		expect(
 			destructionGrown(
 				READ_SET({ secrets: { repo: 1, environment: null, dependabot: null, codespaces: null } }),
 				READ_SET({ secrets: { repo: 2, environment: null, dependabot: null, codespaces: null } })
+			)
+		).toBe(true);
+		// A secret count that became unreadable voids the same way.
+		expect(
+			destructionGrown(
+				READ_SET({ secrets: { repo: 1, environment: null, dependabot: null, codespaces: null } }),
+				READ_SET({ secrets: { repo: null, environment: null, dependabot: null, codespaces: null } })
 			)
 		).toBe(true);
 	});
@@ -398,13 +409,13 @@ describe("reserve", () => {
 		expect(h.readState().reservation!.globalShare).toBe(250);
 	});
 
-	it("refuses the delete and npm_ack kinds as not implemented yet, with their context", async () => {
+	it("the consuming reserve kinds refuse on their arguments, with their context", async () => {
 		const h = harness();
-		const refused = await h.call(h.reserveArgs({ kind: "delete" }), h.caller).catch((err: unknown) => err);
+		// A delete/npm_ack reserve names an existing scrub's chain: without the token's scrub
+		// it refuses with the target named.
+		const refused = await h.call(h.reserveArgs({ kind: "delete", scrubId: undefined }), h.caller).catch((err: unknown) => err);
 		expect(refused).toBeInstanceOf(ScrubRefusal);
-		expect((refused as ScrubRefusal).scrub).toEqual({ action: "reserve" });
-		await expect(h.call(h.reserveArgs({ kind: "npm_ack" }), h.caller)).rejects.toThrow(/kind "npm_ack" is not implemented yet/);
-		expect(h.readState().reservation).toBeNull();
+		expect((refused as ScrubRefusal).scrub).toMatchObject({ action: "reserve" });
 	});
 
 	it("argument refusals carry their action's context, so the row is a deny", async () => {

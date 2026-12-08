@@ -1,0 +1,343 @@
+/**
+ *
+ *	@Project: @cldmv/gh-broker
+ *	@Filename: src/core/verbs/scrub/snapshot.ts
+ *	@Date: 2026-12-02T00:00:00-08:00 (1796208000)
+ *	@Author: Nate Corcoran <CLDMV>
+ *	@Email: <Shinrai@users.noreply.github.com>
+ *	-----
+ *	@Last modified by: Nate Corcoran <CLDMV> (Shinrai@users.noreply.github.com)
+ *	@Last modified time: 2026-12-02T00:00:00-08:00 (1796208000)
+ *	-----
+ *	@Copyright: Copyright (c) 2013-2026 Catalyzed Motivation Inc. All rights reserved.
+ *
+ */
+
+/**
+ * The snapshot read (design #291 §4b, "Snapshot kinds"): every kind the restore applies —
+ * meta, features, default_branch, merge (with security-and-analysis), labels, milestones
+ * (with state and due date), custom properties, variables, environments (reviewers,
+ * variables, protection rules — never secret values), webhooks, collaborators (direct
+ * only, with role_name), teams, Actions permissions — plus the per-issue lock and pin
+ * state, and the org secret-access lists (the org Actions secrets, Dependabot secrets and
+ * variables whose selected-repos list held the repo: what `secret_access` re-grants).
+ *
+ * Pure: the Octokit client is injected, every request bounded by the caller's signal.
+ * Values stay here whole — the store holds them (0600), the audit never sees them. Any
+ * failed or incomplete read THROWS: the caller records the snapshot only when every read
+ * succeeded. Rulesets and branch protection are NOT read here — they are recorded for
+ * settings_diff only, by a later slice.
+ */
+
+import type { Octokit } from "@octokit/core";
+
+export interface SnapshotRead {
+	kinds: {
+		meta: unknown;
+		features: unknown;
+		default_branch: unknown;
+		merge: unknown;
+		labels: unknown[];
+		milestones: unknown[];
+		custom_properties: unknown[];
+		variables: unknown;
+		environments: unknown;
+		webhooks: unknown[];
+		collaborators: unknown[];
+		teams: unknown[];
+		actions: unknown;
+	};
+	/** Per-issue lock and pin state, by number. */
+	issueState: Record<string, { locked: boolean; pinned: boolean; activeLockReason: string | null }>;
+	/** The org secrets and variables whose selected-repos list held the repo. */
+	orgSecretAccess: { actions: string[]; dependabot: string[]; variables: string[] };
+}
+
+const PAGE = 100;
+/** How many pages an array endpoint walks before the read is incomplete (and throws). */
+const PAGES = 10;
+
+const signalOf = (opts: { signal?: AbortSignal }): Record<string, unknown> => (opts.signal ? { signal: opts.signal } : {});
+
+/** Collect a paginated list; the page items come from `pick` (bare arrays by default). */
+async function collect(
+	octokit: Octokit,
+	route: string,
+	params: Record<string, unknown>,
+	opts: { signal?: AbortSignal },
+	pick?: (data: unknown) => unknown[],
+	pages = PAGES
+): Promise<unknown[]> {
+	const items: unknown[] = [];
+	for (let page = 1; page <= pages; page++) {
+		const res = await octokit.request(route, { ...params, per_page: PAGE, page, ...signalOf(opts) });
+		const data = res.data;
+		const pageItems = pick ? pick(data) : Array.isArray(data) ? data : [];
+		items.push(...pageItems);
+		if (pageItems.length < PAGE) return items;
+	}
+	throw new Error(`${route} has more than ${pages * PAGE} items — the snapshot would be silently partial`);
+}
+
+/** One GraphQL query's data.repository, or undefined on errors (the caller treats it as a failed read). */
+async function repositoryQuery(
+	octokit: Octokit,
+	query: string,
+	variables: Record<string, unknown>,
+	opts: { signal?: AbortSignal }
+): Promise<Record<string, unknown> | undefined> {
+	const res = (await octokit.request("POST /graphql", { query, variables, ...signalOf(opts) })) as { data?: unknown };
+	const data = res.data as { data?: { repository?: Record<string, unknown> }; errors?: unknown } | undefined;
+	if (!data || data.errors !== undefined) return undefined;
+	return data.data?.repository;
+}
+
+/**
+ * Read the whole snapshot for `owner/repo`. `repoId` selects the org secrets whose
+ * selected-repos list held the repo. Throws on any failed request — the caller records
+ * the snapshot only when every read succeeded.
+ */
+export async function readSnapshot(
+	octokit: Octokit,
+	owner: string,
+	repo: string,
+	repoId: number,
+	opts: { signal?: AbortSignal } = {}
+): Promise<SnapshotRead> {
+	const repoRes = await octokit.request("GET /repos/{owner}/{repo}", { owner, repo, ...signalOf(opts) });
+	const d = repoRes.data as Record<string, unknown> & { owner?: { type?: unknown } };
+	const mergeKeys = [
+		"allow_squash_merge",
+		"allow_merge_commit",
+		"allow_rebase_merge",
+		"allow_auto_merge",
+		"allow_update_branch",
+		"delete_branch_on_merge",
+		"use_squash_pr_title_as_default",
+		"squash_merge_commit_title",
+		"squash_merge_commit_message",
+		"merge_commit_title",
+		"merge_commit_message",
+		"security_and_analysis"
+	];
+	const merge: Record<string, unknown> = {};
+	for (const key of mergeKeys) if (d[key] !== undefined) merge[key] = d[key];
+
+	const [labels, milestones, webhooks, collaborators, teams] = await Promise.all([
+		collect(octokit, "GET /repos/{owner}/{repo}/labels", { owner, repo }, opts),
+		collect(octokit, "GET /repos/{owner}/{repo}/milestones", { owner, repo, state: "all" }, opts),
+		collect(octokit, "GET /repos/{owner}/{repo}/hooks", { owner, repo }, opts),
+		collect(octokit, "GET /repos/{owner}/{repo}/collaborators", { owner, repo, affiliation: "direct" }, opts),
+		collect(octokit, "GET /repos/{owner}/{repo}/teams", { owner, repo }, opts)
+	]);
+
+	// Custom properties, variables, environments.
+	const props = await octokit.request("GET /repos/{owner}/{repo}/properties/values", { owner, repo, ...signalOf(opts) });
+	const customProperties = Array.isArray(props.data) ? props.data : [];
+	const variableItems = await collect(
+		octokit,
+		"GET /repos/{owner}/{repo}/actions/variables",
+		{ owner, repo },
+		opts,
+		(data) => (data as { variables?: unknown[] })?.variables ?? []
+	);
+	const variables = { total_count: variableItems.length, variables: variableItems };
+
+	// Environments: the list plus, per environment, its variables (paginated to the cap),
+	// its secret COUNT, its protection rules, and its deployment branch policies — the
+	// detail response's `deployment_branch_policy` plus, when custom, the policies list
+	// (https://docs.github.com/en/rest/deployments/branch-policies).
+	const envItems = await collect(octokit, "GET /repos/{owner}/{repo}/environments", { owner, repo }, opts, (data) =>
+		Array.isArray(data) ? data : ((data as { environments?: unknown[] })?.environments ?? [])
+	);
+	const environments: Array<Record<string, unknown>> = [];
+	for (const item of envItems) {
+		const env = item as { name?: unknown };
+		if (typeof env.name !== "string") continue;
+		const detail = await octokit.request("GET /repos/{owner}/{repo}/environments/{environment_name}", {
+			owner,
+			repo,
+			environment_name: env.name,
+			...signalOf(opts)
+		});
+		const envVarItems = await collect(
+			octokit,
+			"GET /repos/{owner}/{repo}/environments/{environment_name}/variables",
+			{ owner, repo, environment_name: env.name },
+			opts,
+			(data) => (data as { variables?: unknown[] })?.variables ?? []
+		);
+		const envSecrets = await octokit.request("GET /repos/{owner}/{repo}/environments/{environment_name}/secrets", {
+			owner,
+			repo,
+			environment_name: env.name,
+			per_page: 1,
+			...signalOf(opts)
+		});
+		let branchPolicies: Record<string, unknown> | undefined;
+		const policy = (detail.data as { deployment_branch_policy?: { custom_branch_policies?: unknown } }).deployment_branch_policy;
+		if (policy?.custom_branch_policies === true) {
+			const policyItems = await collect(
+				octokit,
+				"GET /repos/{owner}/{repo}/environments/{environment_name}/deployment-branch-policies",
+				{ owner, repo, environment_name: env.name },
+				opts,
+				(data) => (data as { branch_policies?: unknown[] })?.branch_policies ?? []
+			);
+			branchPolicies = { total_count: policyItems.length, branch_policies: policyItems };
+		}
+		environments.push({
+			name: env.name,
+			detail: detail.data,
+			variables: { total_count: envVarItems.length, variables: envVarItems },
+			secretCount: (envSecrets.data as { total_count?: unknown }).total_count,
+			...(branchPolicies ? { branchPolicies } : {})
+		});
+	}
+
+	// Actions permissions (+ the selected-actions list when the policy is "selected").
+	const actionsRes = await octokit.request("GET /repos/{owner}/{repo}/actions/permissions", { owner, repo, ...signalOf(opts) });
+	const actions: Record<string, unknown> = { permissions: actionsRes.data };
+	if ((actionsRes.data as { allowed_actions?: unknown }).allowed_actions === "selected") {
+		const selected = await octokit.request("GET /repos/{owner}/{repo}/actions/permissions/selected-actions", {
+			owner,
+			repo,
+			...signalOf(opts)
+		});
+		actions.selected_actions = selected.data;
+	}
+
+	// Per-issue lock and pin state, over every issue (state=all — they share the sequence).
+	// The walk is UNBOUNDED: a cap here would throw after the code is spent, making a large
+	// repo unscrubbable — the reserve is where a size refusal belongs, not here.
+	const issues = await collect(
+		octokit,
+		"GET /repos/{owner}/{repo}/issues",
+		{ owner, repo, state: "all" },
+		opts,
+		undefined,
+		Number.POSITIVE_INFINITY
+	);
+	const pinned = new Set<number>();
+	// A failed pin query is a FAILED READ (an all-unpinned snapshot would silently lose the
+	// pins) — repositoryQuery's undefined propagates as a throw here.
+	const pinQuery = await repositoryQuery(
+		octokit,
+		`query($owner:String!$repo:String!){repository(owner:$owner name:$repo){pinnedIssues(first:100){nodes{issue{number}}}}}`,
+		{ owner, repo },
+		opts
+	);
+	if (!pinQuery) throw new Error("the pinned-issues query failed — the snapshot would be silently partial");
+	for (const node of ((pinQuery.pinnedIssues as { nodes?: unknown[] })?.nodes ?? []) as Array<Record<string, unknown>>) {
+		const issue = node.issue as { number?: unknown } | undefined;
+		if (issue && typeof issue.number === "number") pinned.add(issue.number);
+	}
+	const issueState: Record<string, { locked: boolean; pinned: boolean; activeLockReason: string | null }> = {};
+	for (const item of issues) {
+		const issue = item as { number?: unknown; pull_request?: unknown; locked?: unknown; active_lock_reason?: unknown };
+		if (typeof issue.number !== "number" || issue.pull_request !== undefined) continue;
+		// There is no GET for an issue's lock: the issue objects the list just returned
+		// carry `locked` (and active_lock_reason) directly
+		// (https://docs.github.com/en/rest/issues/issues#list-repository-issues).
+		const activeLockReason = issue.active_lock_reason;
+		issueState[String(issue.number)] = {
+			locked: issue.locked === true,
+			pinned: pinned.has(issue.number),
+			activeLockReason: typeof activeLockReason === "string" ? activeLockReason : null
+		};
+	}
+
+	// The org secret-access lists (an org-owned repo only; a user repo has none).
+	const orgSecretAccess = { actions: [] as string[], dependabot: [] as string[], variables: [] as string[] };
+	if (d.owner?.type === "Organization") {
+		const families: Array<{ list: string; detail: (name: string) => { route: string; params: Record<string, unknown> }; into: string[] }> =
+			[
+				{
+					list: "GET /orgs/{org}/actions/secrets",
+					detail: (name) => ({ route: "GET /orgs/{org}/actions/secrets/{secret_name}", params: { org: owner, secret_name: name } }),
+					into: orgSecretAccess.actions
+				},
+				{
+					list: "GET /orgs/{org}/dependabot/secrets",
+					detail: (name) => ({ route: "GET /orgs/{org}/dependabot/secrets/{secret_name}", params: { org: owner, secret_name: name } }),
+					into: orgSecretAccess.dependabot
+				},
+				{
+					list: "GET /orgs/{org}/variables",
+					detail: (name) => ({ route: "GET /orgs/{org}/variables/{name}", params: { org: owner, name } }),
+					into: orgSecretAccess.variables
+				}
+			];
+		for (const family of families) {
+			const names = await collect(
+				octokit,
+				family.list,
+				{ org: owner },
+				opts,
+				(data) => (data as { secrets?: unknown[]; variables?: unknown[] })?.secrets ?? (data as { variables?: unknown[] })?.variables ?? []
+			);
+			for (const item of names) {
+				const record = item as { name?: unknown };
+				if (typeof record.name !== "string") continue;
+				const target = family.detail(record.name);
+				const detail = await octokit.request(target.route, { ...target.params, ...signalOf(opts) });
+				const selected = detail.data as {
+					visibility?: unknown;
+					selected_repositories_url?: unknown;
+					selected_repositories?: { repositories?: Array<{ id?: unknown }> } | null;
+				};
+				if (selected.visibility !== "selected") continue;
+				// The selected-repos list is paginated at its own URL; the detail response
+				// carries the first page when it carries one at all. Follow the URL with the
+				// same page cap as the other lists; with no URL AND no inline list the read
+				// has failed — an all-clear here would be a silently partial snapshot.
+				let repos: Array<{ id?: unknown }>;
+				if (typeof selected.selected_repositories_url === "string" && selected.selected_repositories_url !== "") {
+					const pages = await collect(
+						octokit,
+						selected.selected_repositories_url,
+						{},
+						opts,
+						(data) => (data as { repositories?: unknown[] })?.repositories ?? []
+					);
+					repos = pages as Array<{ id?: unknown }>;
+				} else if (selected.selected_repositories !== undefined && selected.selected_repositories !== null) {
+					repos = selected.selected_repositories.repositories ?? [];
+				} else {
+					throw new Error(
+						`the org secret "${record.name}"'s selected-repos list could not be read (no url and no inline list) — the snapshot would be silently partial`
+					);
+				}
+				if (repos.some((r) => r.id === repoId)) family.into.push(record.name);
+			}
+		}
+	}
+
+	return {
+		kinds: {
+			meta: {
+				description: d.description ?? null,
+				homepage: d.homepage ?? null,
+				private: d.private,
+				visibility: d.visibility ?? null,
+				has_issues: d.has_issues,
+				is_template: d.is_template,
+				web_commit_signoff_required: d.web_commit_signoff_required
+			},
+			features: { has_issues: d.has_issues, has_wiki: d.has_wiki, has_projects: d.has_projects, has_discussions: d.has_discussions },
+			default_branch: d.default_branch,
+			merge,
+			labels,
+			milestones,
+			custom_properties: customProperties,
+			variables,
+			environments,
+			webhooks,
+			collaborators,
+			teams,
+			actions
+		},
+		issueState,
+		orgSecretAccess
+	};
+}

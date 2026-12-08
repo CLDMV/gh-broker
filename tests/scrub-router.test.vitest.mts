@@ -263,11 +263,11 @@ describe("the scrub service", () => {
 	it("refuses every other action name as not implemented yet", async () => {
 		const h = harness();
 		const call = (action: unknown) => h.router.call("scrub", { action }, { user: "repo" });
-		// reserve and session_open are implemented now: they refuse on their arguments, not
-		// on their name. repo_delete and npm_ack are still to come.
+		// reserve, session_open, repo_delete and npm_ack are implemented now: they refuse on
+		// their arguments, not on their name.
 		await expect(call("session_open")).rejects.toThrow(/scrub session_open needs "reservationId", "session"/);
-		await expect(call("repo_delete")).rejects.toThrow(/not implemented yet/);
-		await expect(call("npm_ack")).rejects.toThrow(/not implemented yet/);
+		await expect(call("repo_delete")).rejects.toThrow(/scrub repo_delete needs "reservationId", "session"/);
+		await expect(call("npm_ack")).rejects.toThrow(/scrub npm_ack needs "reservationId", "session"/);
 		await expect(call("reserve")).rejects.toThrow(/scrub reserve needs a "kind"/);
 		await expect(call("demolish")).rejects.toThrow(/not one of this broker's scrub actions/);
 		await expect(h.router.call("scrub", {}, { user: "repo" })).rejects.toThrow(/requires "action"/);
