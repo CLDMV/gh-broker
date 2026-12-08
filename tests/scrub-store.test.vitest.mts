@@ -72,6 +72,7 @@ const deepState = (): ScrubState => ({
 		kind: "open",
 		owner: "example-org",
 		repo: "repo",
+		repoId: 11,
 		agent: "repo",
 		connectionId: "c1",
 		session: "s1",
@@ -82,6 +83,7 @@ const deepState = (): ScrubState => ({
 		budgets: { transfersOut: 5 },
 		sessionLengthSeconds: 900,
 		continuation: false,
+		globalShare: 500,
 		destructionSet: DESTRUCTION_SET
 	},
 	scrubs: {

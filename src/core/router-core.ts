@@ -25,7 +25,7 @@
 
 import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
 import { Octokit } from "@octokit/core";
-import type { Caller, NpmConfig, TokenResolver, ToolRule } from "./types.ts";
+import type { Caller, NpmConfig, OtpAudit, TokenResolver, ToolRule } from "./types.ts";
 
 // The dispatch verbs are imported through the old src/verbs/* re-export shims, not their
 // src/core/verbs/ homes, so the suite's module mocks keep intercepting: tests mock the old
@@ -91,8 +91,29 @@ export interface GhcrVerbs {
  * response. A Router without one refuses scrub calls fail closed, like the missing ghcr
  * service; a library host has none at all — invoke refuses the tool outright.
  */
+/** The scrub audit context a handled call carries (design #291 §8), for the Router's row. */
+export interface ScrubAudit {
+	action: string;
+	scrubId?: string;
+	chain?: string;
+	session?: string;
+	target?: string;
+}
+
+/** What a handled scrub call gives the Router: the tool result, and its audit context. */
+export interface ScrubCallOutcome {
+	/** The tool result the Router JSON-serializes into the content. */
+	result: unknown;
+	/** The call's scrub audit context, merged into the Router's row as `scrub`. Per call —
+	 * never shared mutable state, so a slow call can't put its context on another's row. */
+	audit?: ScrubAudit;
+	/** The single-use gate's audit fields on a consuming call (design #291 §2): the success
+	 * row keeps `otp: "single-use"`. */
+	otp?: OtpAudit;
+}
+
 export interface ScrubVerbs {
-	handle(args: Record<string, unknown>, caller: Caller): Promise<unknown>;
+	handle(args: Record<string, unknown>, caller: Caller): Promise<ScrubCallOutcome>;
 }
 
 /** What the dispatch layer runs with — today's shapes, nothing invented. */

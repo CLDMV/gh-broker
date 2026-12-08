@@ -30,7 +30,7 @@ import { createBroker } from "../src/core/invoke.ts";
 import { dispatchCall } from "../src/core/router-core.ts";
 import { permissivePolicy } from "../src/core/manifest.ts";
 import { SCRUB_ACTIONS } from "../src/core/verbs/scrub/actions.ts";
-import { ScrubService } from "../src/scrub/service.ts";
+import { ScrubRefusal, ScrubService } from "../src/scrub/service.ts";
 import { ScrubStore } from "../src/scrub/store.ts";
 
 const ROOT = join(process.cwd(), "tmp", "scrub-router-tests");
@@ -107,7 +107,7 @@ afterAll(() => {
 
 /** A router with a recording fake service, for the router-branch behavior. */
 function fakeHarness(opts: { config?: any; scrubProblem?: () => string | undefined; hardLock?: OtpRefusal } = {}) {
-	const handle = vi.fn(async (args: Record<string, unknown>) => ({ echoed: args }));
+	const handle = vi.fn(async (args: Record<string, unknown>) => ({ result: { echoed: args } }));
 	const h = harness({ ...opts, scrub: { handle } });
 	return { ...h, handle };
 }
@@ -163,6 +163,57 @@ describe("the router's scrub branch", () => {
 		).toMatchObject({ detail: "otp hard lock", otp: "hard-locked" });
 	});
 
+	it("the single-use gate's audit fields ride on the success and refusal rows", async () => {
+		const success = fakeHarness();
+		success.handle.mockResolvedValueOnce({ result: { opened: true }, audit: { action: "session_open" }, otp: { otp: "single-use" } });
+		await success.router.call("scrub", { action: "session_open" }, { user: "repo", connection: "c1" });
+		expect(auditLines().at(-1)).toMatchObject({ tool: "scrub", decision: "custom", ok: true, otp: "single-use" });
+		const refused = fakeHarness();
+		refused.handle.mockRejectedValueOnce(
+			new ScrubRefusal("the code was refused: bad code", { scrub: { action: "session_open" }, otp: { otp: "single-use" } })
+		);
+		await expect(refused.router.call("scrub", { action: "session_open" }, { user: "repo", connection: "c1" })).rejects.toBeInstanceOf(
+			ScrubRefusal
+		);
+		expect(auditLines().at(-1)).toMatchObject({
+			tool: "scrub",
+			decision: "deny",
+			ok: false,
+			otp: "single-use",
+			scrub: { action: "session_open" }
+		});
+	});
+
+	it("a coalesced refusal writes no audit row; a plain refusal writes deny with its scrub context", async () => {
+		const coalesced = fakeHarness();
+		coalesced.handle.mockRejectedValueOnce(
+			new ScrubRefusal("a reservation is already pending", { coalesced: true, scrub: { action: "reserve" } })
+		);
+		const before = auditLines().length;
+		await expect(coalesced.router.call("scrub", { action: "reserve" }, { user: "repo", connection: "c1" })).rejects.toBeInstanceOf(
+			ScrubRefusal
+		);
+		// One row per minute: the repeat refusal is suppressed, so deleting the skip in
+		// router.ts fails this test.
+		expect(auditLines().length).toBe(before);
+		// A plain dispatcher refusal: the row is a deny, carrying the refusal's context.
+		const refusing = fakeHarness();
+		refusing.handle.mockRejectedValueOnce(
+			new ScrubRefusal("no reservation is pending", { scrub: { action: "reserve", target: "example-org/repo" } })
+		);
+		await expect(refusing.router.call("scrub", { action: "reserve" }, { user: "repo", connection: "c1" })).rejects.toBeInstanceOf(
+			ScrubRefusal
+		);
+		expect(auditLines().at(-1)).toMatchObject({
+			tool: "scrub",
+			user: "repo",
+			decision: "deny",
+			ok: false,
+			detail: "no reservation is pending",
+			scrub: { action: "reserve", target: "example-org/repo" }
+		});
+	});
+
 	it("fails closed when no scrub service was injected", async () => {
 		const h = harness({ noService: true });
 		await expect(h.router.call("scrub", { action: "help" }, { user: "repo" })).rejects.toThrow(/no ScrubVerbs implementation was injected/);
@@ -212,10 +263,12 @@ describe("the scrub service", () => {
 	it("refuses every other action name as not implemented yet", async () => {
 		const h = harness();
 		const call = (action: unknown) => h.router.call("scrub", { action }, { user: "repo" });
-		await expect(call("session_open")).rejects.toThrow(/scrub action "session_open" is not implemented yet/);
+		// reserve and session_open are implemented now: they refuse on their arguments, not
+		// on their name. repo_delete and npm_ack are still to come.
+		await expect(call("session_open")).rejects.toThrow(/scrub session_open needs "reservationId", "session"/);
 		await expect(call("repo_delete")).rejects.toThrow(/not implemented yet/);
 		await expect(call("npm_ack")).rejects.toThrow(/not implemented yet/);
-		await expect(call("reserve")).rejects.toThrow(/not implemented yet/);
+		await expect(call("reserve")).rejects.toThrow(/scrub reserve needs a "kind"/);
 		await expect(call("demolish")).rejects.toThrow(/not one of this broker's scrub actions/);
 		await expect(h.router.call("scrub", {}, { user: "repo" })).rejects.toThrow(/requires "action"/);
 	});

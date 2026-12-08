@@ -283,6 +283,8 @@ export interface AuditEntry {
 	until?: string;
 	/** Window id (an HMAC of the code under a per-process key), for window/opened. Never the code. */
 	window?: string;
+	/** The scrub tool's audit context (design #291 §8): the action, its scrub/chain/session and target. */
+	scrub?: { action: string; scrubId?: string; chain?: string; session?: string; target?: string };
 }
 
 /**
@@ -348,6 +350,12 @@ export interface OtpGate {
 	 * scrub integration's gate omits it, and the scrub dispatcher refuses fail closed.
 	 */
 	authorizeOnce?(tool: string, code: unknown, user: string, notBefore: number): OtpAudit;
+	/**
+	 * The scrub seed's last accepted step (design #291 §3a), for the chain's accepted-steps
+	 * record after a successful consume. Optional on the seam; a gate without it leaves the
+	 * record empty. Undefined when the gate has no scrub half or its state is unreadable.
+	 */
+	lastScrubStep?(): number | undefined;
 	/** The otp_status payload for a user. */
 	status(user: string): unknown;
 }

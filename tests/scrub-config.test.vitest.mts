@@ -29,6 +29,7 @@ import { DEFAULT_DISABLED, isEnabled, unavailableReason } from "../src/core/avai
 import { isGated } from "../src/core/otp-policy.ts";
 import { cheapScrubProblem, createScrub } from "../src/scrub/setup.ts";
 import { repoIdentity, splitFullName } from "../src/core/verbs/scrub/repo-id.ts";
+import { daemonCatalog } from "../src/server.ts";
 
 const ROOT = join(process.cwd(), "tmp", "scrub-config-tests");
 mkdirSync(ROOT, { recursive: true });
@@ -267,7 +268,7 @@ describe("the scrub availability facts", () => {
 		await expect(call("help")).resolves.toBeTruthy();
 		// The ids settle in the background: the same call is accepted, and the ids are in.
 		await wiring.settleIds();
-		await expect(call("session_status")).resolves.toEqual({ chains: [] });
+		await expect(call("session_status")).resolves.toMatchObject({ result: { chains: [] } });
 		expect(wiring.service!.repoIds()!.holdingId).toBe(2);
 	});
 
@@ -319,6 +320,54 @@ describe("the scrub availability facts", () => {
 		await blockedWiring.settleIds();
 		expect(blockedWiring.problem()).toMatch(/state folder could not be created/);
 		expect(blockedWiring.service).toBeUndefined();
+	});
+});
+
+describe("the startup catalog wiring", () => {
+	// A full daemon config for buildCatalog; the seeds decode so the OTP setup check passes.
+	const catalogConfig = (): any => ({
+		listen: "agents:/run/gh-broker/agents",
+		upstream: "https://api.githubcopilot.com/mcp/",
+		tools: [
+			{ name: "scrub", mode: "write", custom: true, enabled: true },
+			{ name: "otp_status", mode: "read", custom: true }
+		],
+		owners: { "example-org": { read: "cred:r", write: "cred:w" } },
+		otp: { seed: "cred:otp-seed" },
+		scrub: { ...VALID }
+	});
+	const validSeed = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+	// The main seed must differ from the scrub seed (cheapScrubProblem refuses equal keys).
+	const catalogSecrets = (): any => ({
+		has: () => true,
+		resolve: (ref: string) =>
+			ref === "cred:otp-seed" ? "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB" : ref === "cred:scrub-seed" ? validSeed : "token"
+	});
+	const idResolver = (result: Record<string, number | undefined>): any => vi.fn(async (name: string) => result[name]);
+
+	it("lists scrub on the static facts while the ids resolve, and serves it per agent", async () => {
+		const dir = mkdtempSync(join(ROOT, "startup-catalog-"));
+		const wiring = createScrub(
+			{ scrub: { ...VALID }, otp: { seed: "cred:otp-seed", statePath: join(dir, "otp-state.json") } } as any,
+			catalogSecrets(),
+			idResolver({ "example-org/infra": 1, "example-org/scrub-holding": 2 })
+		);
+		expect(wiring.problem()).toBe("resolving repo ids");
+		const upstream = { listToolsFor: vi.fn(async () => []) };
+		// The startup path passes the LISTING closure: the catalog is built once, before the
+		// background id check lands, so scrub is listed while the ids resolve.
+		const { shared, extraToolsFor } = await daemonCatalog(catalogConfig(), catalogSecrets(), upstream as any, wiring.listingProblem);
+		expect(shared.map((t) => t.name)).not.toContain("scrub");
+		expect(extraToolsFor("repo").map((t) => t.name)).toEqual(["scrub"]);
+		expect(extraToolsFor("other")).toEqual([]);
+		// The negative proves the closure is what decided it: had the startup path passed the
+		// call-time problem instead, the same catalog build would have dropped scrub.
+		const callTime = await daemonCatalog(catalogConfig(), catalogSecrets(), upstream as any, wiring.problem);
+		expect(callTime.extraToolsFor("repo")).toEqual([]);
+		// After the ids settle the listing decision is unchanged — it was made at build time.
+		await wiring.settleIds();
+		const settled = await daemonCatalog(catalogConfig(), catalogSecrets(), upstream as any, wiring.listingProblem);
+		expect(settled.extraToolsFor("repo").map((t) => t.name)).toEqual(["scrub"]);
 	});
 });
 

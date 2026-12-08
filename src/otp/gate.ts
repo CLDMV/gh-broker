@@ -615,6 +615,17 @@ export class OtpGate implements OtpGateSeam {
 	}
 
 	/**
+	 * The scrub seed's last accepted step (design #291 §3a), for the chain's accepted-steps
+	 * record after a successful consume. Undefined when the gate has no scrub half or its
+	 * state file is unreadable — the caller records nothing rather than guess.
+	 */
+	lastScrubStep(): number | undefined {
+		if (!this.config.scrub) return undefined;
+		const read = this.state.read();
+		return read.ok ? scrubHalf(read.state).lastAcceptedStep : undefined;
+	}
+
+	/**
 	 * `state` tidied for a write: every user's lockouts pruned to the last 24 h, expired short
 	 * lockouts cleared, and users left with nothing to record dropped — under both seeds.
 	 */

@@ -101,9 +101,13 @@ export const SCRUB_ACTIONS: readonly ScrubActionDecl[] = [
 			properties: {
 				reservationId: { type: "string" },
 				otp: { type: "string", description: "one code from the gh-broker SCRUB entry, only for this call" },
+				session: {
+					type: "string",
+					description: "the exact session name the reserve was made with (the binding is connection + session + token)"
+				},
 				...token
 			},
-			required: ["reservationId", "otp", "scrubToken"]
+			required: ["reservationId", "otp", "session", "scrubToken"]
 		}
 	},
 	{
@@ -370,6 +374,14 @@ export const SCRUB_ACTIONS: readonly ScrubActionDecl[] = [
 
 /** The action names in {@link SCRUB_ACTIONS}, for the dispatcher and config checks. */
 export const SCRUB_ACTION_NAMES: ReadonlySet<string> = new Set(SCRUB_ACTIONS.map((a) => a.action));
+
+/**
+ * The budget vocabulary (design #291 §4): every budget an action spends. A reserve's
+ * budgets must name exactly these — an unknown name is a plan the broker can't check.
+ */
+export const SCRUB_BUDGETS: ReadonlySet<string> = new Set(
+	SCRUB_ACTIONS.map((a) => a.budget).filter((b): b is string => b !== null && b !== "reservation")
+);
 
 /** The scrub tool's own schema: every action names itself in `action`. */
 export const SCRUB_SCHEMA: ToolInputSchema = {
