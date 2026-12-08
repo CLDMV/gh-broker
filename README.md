@@ -19,10 +19,11 @@ It runs as a dedicated `gh-broker` system user, holds a read-scoped and a write-
 
 ## ✨ What's New
 
-### Latest: v0.19.1 (December 2026)
+### Latest: v0.20.0 (December 2026)
 
-- **Dev tooling.** `@cldmv/configs` 1.6.0, `@cldmv/fix-headers` 2.6.3 and `@cldmv/vitest-runner` 1.11.6. No change to the daemon or the CLI.
-- [View full v0.19.1 Changelog](https://github.com/CLDMV/gh-broker/blob/master/docs/changelog/v0/v0.19.1.md)
+- **`scrub`.** A new write tool rebuilds a repository in place: every issue moves to a private holding repository, the repository is deleted and recreated, and every issue comes back on its original number with its comments, labels, milestone, pin and lock. Settings, environments, webhooks, collaborators, teams and the org secret grants are restored from a snapshot taken first; secret values are never read, and a `manual.md` checklist lists what to re-enter. Each irreversible step needs one single-use code from a separate SCRUB authenticator entry, and the tool stays off until `config.json` has a `scrub` block. See [docs/scrub.md](https://github.com/CLDMV/gh-broker/blob/master/docs/scrub.md).
+- **Dev tooling.** `@cldmv/configs` 1.6.0, `@cldmv/fix-headers` 2.6.3 and `@cldmv/vitest-runner` 1.11.6 (0.19.1 was never released; they ship here).
+- [View full v0.20.0 Changelog](https://github.com/CLDMV/gh-broker/blob/master/docs/changelog/v0/v0.20.0.md)
 
 ### Recent Releases
 

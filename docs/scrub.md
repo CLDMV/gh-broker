@@ -36,7 +36,7 @@ Add a `scrub` block to the broker's `config.json`. (`config.example.json` is pla
 "scrub": {
 	// The agent users (their Claude Code session users) that see the scrub tool. Everyone
 	// else never sees it in tools/list and cannot call it.
-	"agents": ["repo"],
+	"agents": ["your-agent"],
 	// REQUIRED. A dedicated fine-grained PAT, stored like every other credential (a
 	// "cred:" reference into the secrets backend). The scrub's GitHub calls run on this
 	// PAT and no other — its powers stay off the PAT the other tools use.
