@@ -7,7 +7,7 @@
  *	@Email: <Shinrai@users.noreply.github.com>
  *	-----
  *	@Last modified by: Nate Corcoran <CLDMV> (Shinrai@users.noreply.github.com)
- *	@Last modified time: 2026-11-28T22:54:26-08:00 (1795935266)
+ *	@Last modified time: 2026-12-01T22:21:37-08:00 (1796192497)
  *	-----
  *	@Copyright: Copyright (c) 2013-2026 Catalyzed Motivation Inc. All rights reserved.
  *
@@ -95,12 +95,15 @@ describe("otp unlock", () => {
 
 	it("clears one user's hard lock, leaves the others, spends recent codes and audits it", async () => {
 		const other = { ...emptyUser(), failures: 1 };
-		const { d, out } = makeDeps({ readState: () => stateWith({ repo: hard, glmtest: other }) });
+		const { d, out } = makeDeps({ readState: () => stateWith({ repo: hard, "other-user": other }) });
 		expect(await otpCommand("unlock", ["repo"], config, d)).toBe(0);
+		// The spend now covers the scrub seed's marker too (design #291 §2), so the written
+		// state carries the scrub half with it.
 		expect(d.writeState).toHaveBeenCalledWith("/var/lib/gh-broker/otp-state.json", {
 			version: 1,
 			lastAcceptedStep: STEP,
-			users: { glmtest: other }
+			users: { "other-user": other },
+			scrub: { lastAcceptedStep: STEP, users: {} }
 		});
 		expect(out[0]).toBe(
 			"unlocked repo. The code the authenticator shows now won't work, nor the one after it: wait 60 s for a fresh code."
@@ -144,7 +147,12 @@ describe("otp unlock", () => {
 	it("--all clears every user", async () => {
 		const { d, out } = makeDeps({ readState: () => stateWith({ repo: hard, glmtest: hard }) });
 		await otpCommand("unlock", ["--all"], config, d);
-		expect(d.writeState).toHaveBeenCalledWith(expect.any(String), { version: 1, lastAcceptedStep: STEP, users: {} });
+		expect(d.writeState).toHaveBeenCalledWith(expect.any(String), {
+			version: 1,
+			lastAcceptedStep: STEP,
+			users: {},
+			scrub: { lastAcceptedStep: STEP, users: {} }
+		});
 		expect(out[0]).toContain("every user");
 		expect(d.audit).toHaveBeenCalledWith(expect.objectContaining({ user: "*" }));
 	});
@@ -158,7 +166,11 @@ describe("otp unlock", () => {
 		expect(one.d.writeState).not.toHaveBeenCalled();
 		const all = makeDeps({ readState: corrupt });
 		await otpCommand("unlock", ["--all"], config, all.d);
-		expect(all.d.writeState).toHaveBeenCalledWith(expect.any(String), { ...emptyState(), lastAcceptedStep: STEP });
+		expect(all.d.writeState).toHaveBeenCalledWith(expect.any(String), {
+			...emptyState(),
+			lastAcceptedStep: STEP,
+			scrub: { lastAcceptedStep: STEP, users: {} }
+		});
 		expect(all.out[0]).toContain("rewrote the corrupt state file");
 		expect(all.d.audit).toHaveBeenCalledWith(expect.objectContaining({ user: "*", detail: "rewrote a corrupt state file" }));
 	});
@@ -243,5 +255,64 @@ describe("otp rotate", () => {
 		});
 		await expect(otpCommand("rotate", [], config, d)).rejects.toThrow("tty gone");
 		expect(d.storeSeed).not.toHaveBeenCalled();
+	});
+});
+
+const scrubStateWith = (users: Record<string, unknown>, scrubUsers: Record<string, unknown> = {}, over: Record<string, unknown> = {}) => ({
+	status: "ok",
+	state: { ...emptyState(), lastAcceptedStep: 9, users, scrub: { lastAcceptedStep: 4, users: scrubUsers }, ...over }
+});
+
+describe("otp status and list: the scrub seed's half (design 291 section 2)", () => {
+	it("status shows a user's scrub counter and short lockout under their block, and skips users with none", async () => {
+		const { d, out } = makeDeps({
+			readState: () =>
+				scrubStateWith(
+					{ repo: { ...emptyUser(), failures: 1 } },
+					{ repo: { ...emptyUser(), failures: 2, lockedUntil: "2026-11-01T12:20:00.000Z" } }
+				)
+		});
+		await otpCommand("status", [], config, d);
+		const joined = out.join("\n");
+		expect(joined).toMatch(
+			/scrub \(separate seed\): bad codes so far: 2 of 5, short lockouts in the last 24 h: 0 of 3, short lockout until 2026-11-01T12:20:00\.000Z/
+		);
+		// A user with no scrub record gets no scrub line: exactly one scrub line, and it is repo's.
+		expect(joined.match(/scrub \(separate seed\)/g)).toHaveLength(1);
+	});
+
+	it("status carries the scrub facts in --json too", async () => {
+		const { d, out } = makeDeps({
+			readState: () => scrubStateWith({}, { repo: { ...emptyUser(), failures: 2 } })
+		});
+		await otpCommand("status", ["--json"], config, d);
+		const j = JSON.parse(out[0]);
+		expect(j.scrub.find((u: any) => u.user === "repo")).toMatchObject({ failures: 2, locked: false });
+	});
+
+	it("list reports a scrub short lockout as scrub-locked, with the unlock command", async () => {
+		const { d, out } = makeDeps({
+			readState: () =>
+				scrubStateWith(
+					{ repo: { ...emptyUser(), failures: 1 } },
+					{ repo: { ...emptyUser(), failures: 5, lockedUntil: "2026-11-01T12:20:00.000Z" } }
+				)
+		});
+		await otpCommand("list", [], config, d);
+		expect(out.join("\n")).toContain(
+			"repo  scrub-locked until 2026-11-01T12:20:00.000Z (the scrub seed's own lockout)  unlock: sudo gh-broker otp unlock repo"
+		);
+	});
+
+	it("unlock clears the scrub counters with the normal ones, under both spend markers", async () => {
+		const scrub = { ...emptyUser(), failures: 4, lockedUntil: "2026-11-01T12:20:00.000Z" };
+		const { d } = makeDeps({ readState: () => scrubStateWith({ repo: { ...emptyUser(), failures: 1 } }, { repo: scrub }) });
+		await otpCommand("unlock", ["repo"], config, d);
+		expect(d.writeState).toHaveBeenCalledWith("/var/lib/gh-broker/otp-state.json", {
+			version: 1,
+			lastAcceptedStep: STEP,
+			users: {},
+			scrub: { lastAcceptedStep: STEP, users: {} }
+		});
 	});
 });

@@ -7,7 +7,7 @@
  *	@Email: <Shinrai@users.noreply.github.com>
  *	-----
  *	@Last modified by: Nate Corcoran <CLDMV> (Shinrai@users.noreply.github.com)
- *	@Last modified time: 2026-11-28T22:54:18-08:00 (1795935258)
+ *	@Last modified time: 2026-12-01T22:21:30-08:00 (1796192490)
  *	-----
  *	@Copyright: Copyright (c) 2013-2026 Catalyzed Motivation Inc. All rights reserved.
  *
@@ -51,7 +51,9 @@ export {
 	DEFAULT_MAX_FAILURES,
 	DEFAULT_MAX_LOCKOUTS,
 	describeUser,
+	describeScrubUsers,
 	describeUsers,
+	scrubRecordMeaningful,
 	emptyState,
 	emptyUser,
 	formatStatus,
@@ -87,6 +89,18 @@ export function otpauthUri(seed: string, host: string): string {
 	return libOtpauthUri(seed, host, "gh-broker");
 }
 
+/**
+ * The scrub seed's authenticator entry label (design #291 §2): its own entry, named so it
+ * can't be mistaken for the normal gh-broker one — a code from the wrong entry satisfies
+ * nothing.
+ */
+export const SCRUB_ENTRY = "gh-broker SCRUB";
+
+/** The scrub seed's otpauth URI, labelled {@link SCRUB_ENTRY}. */
+export function scrubOtpauthUri(seed: string): string {
+	return libOtpauthUri(seed, SCRUB_ENTRY, "gh-broker");
+}
+
 /** The URI as a terminal QR code. `toString` defaults to the qrcode library's (through lib-otp), injectable for tests. */
 export async function renderQr(
 	uri: string,
@@ -103,27 +117,35 @@ export async function renderQr(
 /**
  * The one-time reveal: QR, the base32 key as text, and the URI. This is the only place the seed
  * is printed; callers hand it a `log` that writes to the operator's terminal and nowhere else.
+ * `entry` names the authenticator entry the seed belongs to: the scrub seed's entry is
+ * "gh-broker SCRUB" (design #291 §2), so it can't be mistaken for the normal one.
  */
 export async function showSeed({
 	seed,
 	host,
 	log,
-	qr = renderQr
+	qr = renderQr,
+	entry
 }: {
 	seed: string;
 	host: string;
 	log: (line: string) => void;
 	qr?: (uri: string) => Promise<string>;
+	entry?: string;
 }): Promise<void> {
-	const uri = otpauthUri(seed, host);
+	const uri = entry === undefined ? otpauthUri(seed, host) : scrubOtpauthUri(seed);
 	log("");
-	log("  OTP seed (shown once). Scan the QR code with an authenticator app, or enter the key by hand:");
+	log(`  ${entry ? `${entry} seed` : "OTP seed"} (shown once). Scan the QR code with an authenticator app, or enter the key by hand:`);
 	log("");
 	for (const line of (await qr(uri)).split("\n")) log(`  ${line}`);
 	log(`  key: ${seed}`);
 	log(`  uri: ${uri}`);
 	log("");
-	log("  Store it in the authenticator now; it is not shown again (`sudo gh-broker otp rotate` makes a new one).");
+	log(
+		entry
+			? `  Store it in the authenticator now as an entry named "${entry}"; it is not shown again (\`sudo gh-broker otp setup --scrub\` makes a new one).`
+			: "  Store it in the authenticator now; it is not shown again (`sudo gh-broker otp rotate` makes a new one)."
+	);
 }
 
 /** The cred name the config's `otp.seed` ref points at, or undefined when OTP isn't configured. */
@@ -221,6 +243,12 @@ export interface AtomicWriteIo {
 	fchown?: (fd: number, uid: number, gid: number) => void;
 	random?: (size: number) => Buffer;
 	beforeRename?: () => void;
+	/**
+	 * fsync the containing folder after the rename, so the rename itself is durable —
+	 * temp → fsync → rename → fsync the folder, the same discipline the stores use.
+	 * Default false (the OTP state file's writer keeps today's shape).
+	 */
+	syncDir?: boolean;
 }
 
 /**
@@ -236,7 +264,7 @@ export function writeFileAtomic(
 	path: string,
 	text: string,
 	{ uid, gid, mode = 0o600 }: { uid: number; gid: number; mode?: number },
-	{ fchown = fchownSync, random = randomBytes, beforeRename }: AtomicWriteIo = {}
+	{ fchown = fchownSync, random = randomBytes, beforeRename, syncDir = false }: AtomicWriteIo = {}
 ): void {
 	const tmp = join(dirname(path), `.${basename(path)}.${random(8).toString("hex")}.tmp`);
 	const fd = openSync(tmp, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW, 0o600);
@@ -251,9 +279,24 @@ export function writeFileAtomic(
 		}
 		beforeRename?.();
 		renameSync(tmp, path);
+		if (syncDir) syncDirSync(dirname(path));
 	} catch (err) {
 		rmSync(tmp, { force: true });
 		throw err;
+	}
+}
+
+/** fsync the directory so the rename itself is durable. Best-effort, like the stores'. */
+function syncDirSync(dir: string): void {
+	try {
+		const fd = openSync(dir, "r");
+		try {
+			fsyncSync(fd);
+		} finally {
+			closeSync(fd);
+		}
+	} catch {
+		/* the file itself is already synced and renamed into place */
 	}
 }
 

@@ -139,7 +139,7 @@ The gate's state for the calling agent user, plus every hard-locked user. Read, 
 	"hardLock": null,
 	"unlockCommand": "sudo gh-broker otp unlock repo",
 	"lockedUsers": [
-		{ "user": "glmtest", "since": "2026-11-01T11:00:00.000Z", "lockouts": 3, "unlockCommand": "sudo gh-broker otp unlock glmtest" }
+		{ "user": "your-agent", "since": "2026-11-01T11:00:00.000Z", "lockouts": 3, "unlockCommand": "sudo gh-broker otp unlock your-agent" }
 	],
 	"host": "broker-host"
 }

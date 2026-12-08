@@ -19,17 +19,18 @@ It runs as a dedicated `gh-broker` system user, holds a read-scoped and a write-
 
 ## ✨ What's New
 
-### Latest: v0.19.0 (November 2026)
+### Latest: v0.20.0 (December 2026)
 
-- **`content_edit_history`.** A new read verb returns the edit revisions GitHub keeps for an issue body, a PR body or a comment, which REST doesn't expose. It takes one item or a batch of up to 25, and caps each diff and the call's total output. It's meant for scanning old text out of revisions before a repository goes public, and for checking that deleted revisions are gone.
-- [View full v0.19.0 Changelog](https://github.com/CLDMV/gh-broker/blob/master/docs/changelog/v0/v0.19.0.md)
+- **`scrub`.** A new write tool rebuilds a repository in place: every issue moves to a private holding repository, the repository is deleted and recreated, and every issue comes back on its original number with its comments, labels, milestone, pin and lock. Settings, environments, webhooks, collaborators, teams and the org secret grants are restored from a snapshot taken first; secret values are never read, and a `manual.md` checklist lists what to re-enter. Each irreversible step needs one single-use code from a separate SCRUB authenticator entry, and the tool stays off until `config.json` has a `scrub` block. See [docs/scrub.md](https://github.com/CLDMV/gh-broker/blob/master/docs/scrub.md).
+- **Dev tooling.** `@cldmv/configs` 1.6.0, `@cldmv/fix-headers` 2.6.3 and `@cldmv/vitest-runner` 1.11.6 (0.19.1 was never released; they ship here).
+- [View full v0.20.0 Changelog](https://github.com/CLDMV/gh-broker/blob/master/docs/changelog/v0/v0.20.0.md)
 
 ### Recent Releases
 
+- **v0.19.0** (November 2026) — `content_edit_history`, a read verb for the edit revisions GitHub keeps on issue bodies, PR bodies and comments ([Changelog](https://github.com/CLDMV/gh-broker/blob/master/docs/changelog/v0/v0.19.0.md))
 - **v0.18.0** (November 2026) — a CommonJS entry, and `dist/` built one file per module instead of bundled, with `gh-broker upgrade` deploying the runtime `node_modules` ([Changelog](https://github.com/CLDMV/gh-broker/blob/master/docs/changelog/v0/v0.18.0.md))
 - **v0.17.2** (November 2026) — a session on its own `CLAUDE_CONFIG_DIR` only gets that folder's broker key, and is skipped with the `agent sync --claude-config` fix when it has none ([Changelog](https://github.com/CLDMV/gh-broker/blob/master/docs/changelog/v0/v0.17.2.md))
 - **v0.17.1** (November 2026) — panes already on the connect bridge print `on the connect bridge (nothing to do)` instead of `skipped` ([Changelog](https://github.com/CLDMV/gh-broker/blob/master/docs/changelog/v0/v0.17.1.md))
-- **v0.17.0** (November 2026) — `agent reconnect` leaves sessions on the connect bridge alone, names each pane's tmux session and folder, and takes `--session` ([Changelog](https://github.com/CLDMV/gh-broker/blob/master/docs/changelog/v0/v0.17.0.md))
 
 📚 For the complete version history, see the [docs/changelog/](https://github.com/CLDMV/gh-broker/tree/master/docs/changelog/) folder.
 
@@ -281,6 +282,7 @@ config.sample.json   a full config with placeholder values, for reference only
 - **[Tools Reference](docs/TOOLS.md)** — every custom and augmented tool: `report_unlabeled`, `report_security_alerts`, `report_alert_status`, `report_release_prs`, `report_release_changes`, `report_dependents`, `report_custom_properties`, `report_ci_status`, `content_edit_history`, the `pull_request_read` and `list_pull_requests` `ciVerbosity` extensions, `issue_labels`, `npm_scaffold`, `resolve_review_thread`/`reply_review_thread`, `minimize_comment`, `delete_branch`, `dismiss_alert`, `ghcr_push`/`ghcr_push_status`/`ghcr_tags`, `otp_status`, the OTP gate and the deny list, and how to add a new one
 - **[Agent-as-Separate-User Model](docs/agent-user-model.md)** — the isolation model behind "use ≠ possession": users, groups, filesystem permissions, verified against a real host
 - **[Deploy Architecture](docs/deploy-architecture.md)** — config merge, secret store backends, node handling, the installer's full flow
+- **[Repo Scrub](docs/scrub.md)** — move a repository to a new name without losing issue numbers, threads or settings: the config block, the scrub PAT's permissions, the root commands, and the user's part in the loop
 - **[Install Guide](deploy/README.md)** — prerequisites, PAT scopes, install/upgrade command, flags
 - **[Changelog](docs/changelog/)** — per-version release notes
 

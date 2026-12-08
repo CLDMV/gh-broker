@@ -1,0 +1,1160 @@
+/**
+ *
+ *	@Project: @cldmv/gh-broker
+ *	@Filename: src/scrub/types.ts
+ *	@Date: 2026-12-01T00:00:00-08:00 (1796112000)
+ *	@Author: Nate Corcoran <CLDMV>
+ *	@Email: <Shinrai@users.noreply.github.com>
+ *	-----
+ *	@Last modified by: Nate Corcoran <CLDMV> (Shinrai@users.noreply.github.com)
+ *	@Last modified time: 2026-12-01T22:00:01-08:00 (1796191201)
+ *	-----
+ *	@Copyright: Copyright (c) 2013-2026 Catalyzed Motivation Inc. All rights reserved.
+ *
+ */
+
+/**
+ * The scrub store's shape (design #291 §3/§3a): one file, scrub-state.json, holding every
+ * live scrub, its chains and sessions, the single reservation slot, the cooldown and the
+ * clock floor. This slice defines the shape and serves only empty collections — the
+ * actions that fill them land in their own slices. A repo is identified by its numeric id
+ * (§3); names are recorded beside the ids for the audit and the user's view.
+ */
+
+/** The chain's phases, in the order the broker enforces them (design #291 §4). */
+export type ChainPhase =
+	"open" | "snapshotted" | "moved-out" | "deleted" | "created" | "walked" | "restored" | "actions-on" | "finished" | "aborted";
+
+/** The phase values the store accepts — an unknown one rejects the file. */
+const CHAIN_PHASES: ReadonlySet<string> = new Set<string>([
+	"open",
+	"snapshotted",
+	"moved-out",
+	"deleted",
+	"created",
+	"walked",
+	"restored",
+	"actions-on",
+	"finished",
+	"aborted"
+]);
+
+/** Where a transferred-out issue sits (design #291 §3a's moved-out map). */
+export type MovedOutResolution = "in-holding" | "transferred-back" | "rebuilt-pending" | "rebuilt" | "returned";
+
+/**
+ * A chain's halt (design #291 §4c, Halt and resume): every action but `session_status` is
+ * refused until root resumes the chain. The record carries what the resume applies.
+ */
+export interface HaltRecord {
+	at: string;
+	reason: string;
+	/** What halted the walk: a foreign issue, a 410 on the expected number, our own issue
+	 * landing on another number, a squatter holding the chain's name at repo_create — or
+	 * a batch draw (§3c): a per-repo readiness failure halts `batch-refused`, the ground
+	 * moving under the approval halts `batch-identity`. */
+	kind: "foreign" | "gone" | "shift" | "squat" | "batch-refused" | "batch-identity";
+	/** The grant whose draw recorded the halt (§3c), so the audit row names it. */
+	grantId?: string;
+	/** The item that failed, as the reserve rendered it. */
+	item?: string;
+	/** The action that was pending when the halt fired (a shift records its landing). */
+	intent?: "transfer-back" | "rebuild" | "placeholder";
+	/** The number the walk expected (foreign/gone) or the original number (shift). */
+	expected?: number;
+	/** The number the issue landed on, when known (a shift). */
+	landed?: number;
+	/** The node id involved: the foreign issue's (foreign/gone) or ours (shift). */
+	nodeId?: string;
+	/** The original number of our own issue that landed on another number (a shift). */
+	originalNumber?: number;
+	/** The create halt's own label (round-5 M1): the create halts carry which recovery
+	 * applies — a squatter halt needs the repo at the name gone, a quieting halt recovers
+	 * with the broker's own proven repo still there. */
+	label?: "create-squatted" | "create-unproven" | "create-quieting";
+}
+
+/** One session of a chain: fixed times, declared and remaining budgets. */
+export interface SessionRecord {
+	openedAt: string;
+	expiresAt: string;
+	/** One non-negative integer per budget name, as the reservation declared them. */
+	declared: Record<string, number>;
+	remaining: Record<string, number>;
+	/**
+	 * The session's share of the broker-wide hourly write cap, in ops/hour (design #291 §3):
+	 * fixed at its reserve, persisted here — the global pacer enforces it per session.
+	 * Sessions opened before the pacer landed carry none.
+	 */
+	globalShare?: number;
+	/** When `session_close` closed the session (design #291 §4): a closed session is no
+	 * longer live — a continuation doesn't wait out the clock. */
+	closedAt?: string;
+}
+
+/**
+ * The destruction set the broker reads itself (design #291 §3b): counts and flags only.
+ * Defined with the read that produces it (src/core/verbs/scrub/destruction.ts, so the
+ * library boundary holds) and re-exported here, where the store and the chain record use
+ * it. A `null` count is a field this slice's reads don't cover — the reserve result marks
+ * it "not yet read" instead of claiming a count, and the growth check compares only the
+ * fields both sides read.
+ */
+export type { DestructionSet, DestructionIdentities } from "../core/verbs/scrub/destruction.ts";
+import type { DestructionSet, DestructionIdentities } from "../core/verbs/scrub/destruction.ts";
+import { isLockReason, type LockReason } from "../core/verbs/scrub/lock-reason.ts";
+
+/** The npm ack recorded on a chain (design #291 §6). */
+export interface NpmAckRecord {
+	acknowledgedAt: string;
+	packages: string[];
+}
+
+/** One chain's snapshot: kinds only are listed here; the values live per kind. */
+export type SnapshotKind =
+	| "meta"
+	| "features"
+	| "default_branch"
+	| "merge"
+	| "labels"
+	| "milestones"
+	| "custom_properties"
+	| "variables"
+	| "environments"
+	| "webhooks"
+	| "collaborators"
+	| "teams"
+	| "actions";
+
+/** A chain's snapshot as the store holds it (design #291 §3a/§4): values stay opaque here. */
+export interface ChainSnapshot {
+	takenAt: string;
+	kinds: Partial<Record<SnapshotKind, unknown>>;
+	/** Per-issue lock and pin state, by original number. */
+	issueState: Record<string, { locked: boolean; pinned: boolean; activeLockReason: LockReason | null }>;
+	/** The org secrets and variables whose selected-repos list held the repo (what
+	 * `secret_access` re-grants) — an access-granting list, intersected on a retake. */
+	orgSecretAccess?: { actions: string[]; dependabot: string[]; variables: string[] };
+}
+
+/** One archived issue (design #291 §4c, holding_delete's N4 archive): everything the
+ * original carried, for `sudo gh-broker scrub show-archive <chain>`. */
+export interface ArchivedIssue {
+	originalNumber: number;
+	nodeId: string;
+	title: string | null;
+	body: string | null;
+	state: string;
+	createdAt: string | null;
+	closedAt: string | null;
+	labels: string[];
+	comments: Array<{ id: number; author: string; body: string; createdAt: string }>;
+	archivedAt: string;
+}
+
+/** A chain's archive file (design #291 §3a): archive/<encoded chain>.json, 0600. */
+export interface ChainArchive {
+	version: 1;
+	chain: string;
+	issues: ArchivedIssue[];
+}
+
+/** One chain: the source repo's identity, its sessions, its walk state (design #291 §3a). */
+export interface ChainRecord {
+	oldId: number;
+	oldName: string;
+	newId: number | null;
+	/** The highest issue, PR or discussion number seen (they share the sequence). */
+	maxNumber: number;
+	agent: string;
+	phase: ChainPhase;
+	/** Whether the repo has npm provenance (recorded at the delete reserve, checked at the
+	 * delete consume: a provenance repo needs its npm ack recorded first). */
+	npmProvenance?: boolean;
+	/** The repo's owner's GitHub type, recorded at the delete coverage proof (round-12
+	 * item 7): the owner-list reads after the repo is gone use the recorded type, not a
+	 * login comparison. */
+	ownerType?: "User" | "Organization";
+	/** The number the next transfer back, rebuild or placeholder must land on. */
+	nextNumber: number;
+	/** The number shift accepted with `resume --accept-shift` (design #291 §4). */
+	offset: number;
+	sessions: SessionRecord[];
+	snapshot: ChainSnapshot | null;
+	destructionSet: DestructionSet | null;
+	npmAck: NpmAckRecord | null;
+	delete: { attempted: string | null; confirmed: string | null; retries?: number };
+	create: {
+		attempted: string | null;
+		confirmed: string | null;
+		/** Round-9 M1: the stage-one write's unique id (random hex per call), beside the
+		 * confirmed time. The settled compare-and-set uses it: two stage-one writes can
+		 * share a millisecond, so the timestamp alone cannot tell them apart. Optional so
+		 * a chain proven before this change still parses (undefined === undefined
+		 * compares equal; the in-process guard is the first line anyway). */
+		proofId?: string;
+		/** Every create attempt (design #291 §4, PC): the durable `attempted` time and the
+		 * 128-bit nonce whose marker the create carried. Append-only; the adoption matches
+		 * the repo's description against one of these and its window. */
+		attempts?: Array<{ at: string; nonce: string }>;
+	};
+	/** Keyed by node id; `pending:<source node id>` while a transfer is in flight (the
+	 * adoption resolves it), carrying the original issue's creation time as the adoption
+	 * key and, once it lands back, the number it landed on. */
+	movedOut: Record<string, { originalNumber: number; resolution: MovedOutResolution; createdAt?: string; landedNumber?: number }>;
+	/** The chain's halt, if any (design #291 §4c): every action but session_status is
+	 * refused until root resumes with --accept-shift or --after-squat (the live session
+	 * can still be closed — it writes nothing upstream, round-4 M-C). */
+	halt: HaltRecord | null;
+	/** The halts beyond the first (§3c: halts accumulate — a chain keeps every halt
+	 * reason it has been given; each resume removes only its own reason and the chain
+	 * stays halted while any remains). */
+	haltMore?: HaltRecord[];
+	/** The per-chain marker nonce (design #291 §4c, Number-consuming actions): the HMAC
+	 * key for every walk marker's authenticator (rebuild, placeholder, comment). It never
+	 * appears in any body or request — the authenticator does. Stored in the 0600 store
+	 * like the scrub token's hash. */
+	nonce: string;
+	/** The number a number-consuming action has claimed and is calling upstream for (the
+	 * concurrency guard for the walk): set under the mutex with the spend, cleared on the
+	 * record or the refund. A second number-consuming call while a claim is held refuses.
+	 * `at` is when the claim was taken: a claim whose holder died (a crash, a non-refundable
+	 * error) would wedge the walk for good, so a retry may take over a STALE claim on the
+	 * same number once the pre-check proves nothing landed there. */
+	claim: { number: number; intent: "transfer-back" | "rebuild" | "placeholder"; at: string } | null;
+	/** original number → the rebuilt issue's node id. */
+	rebuilt: Record<string, string>;
+	/** Placeholder node ids this chain created. */
+	placeholders: string[];
+	/** The restore kinds applied, with the items applied under each. */
+	restoreKinds: Record<string, string[]>;
+	/** Restore items the caller waived, per kind (design §4c, restore_waive): only for an
+	 * item whose restore the broker itself saw fail with a recorded 404 or 422. */
+	waivedItems: Record<string, Array<{ item: string; reason: string; by?: "root" | "agent" }>>;
+	/** The restore failures the broker itself recorded, per kind (design §4c, B2): the
+	 * only thing that authorizes a waive. */
+	restoreFailures: Record<string, Array<{ item: string; status: number; kind?: "mapping" | "protected-env" }>>;
+	/** The org secret-access re-grant (design §4c, secret_access): when it ran and what
+	 * was done (a gone secret or variable is recorded done and listed in manual.md). */
+	secretAccess: { at: string; done: Array<{ kind: string; name: string; gone: boolean }> } | null;
+	/** The onboarding run (design §4c, dispatch, M5): the org-onboarding dispatch with
+	 * dry_run=false, bound ONLY by the run id the dispatch response returned. An unbound
+	 * dispatch can never satisfy finish. `repo` is the org repo the run lives on. */
+	onboarding: { workflow: string; repo: string; runId: number | null; bound: boolean; dispatchedAt: string } | null;
+	/** Every dispatch this chain started, bound or not (the audit trail). */
+	dispatches: Array<{ entry: string; workflow: string; repo: string; ref: string; runId: number | null; bound: boolean; at: string }>;
+	/** When settings_diff ran (design §4c: restored onward). */
+	settingsDiffAt: string | null;
+	/** When the chain finished (design §4c, finish). */
+	finishedAt: string | null;
+	/** When the chain aborted (design §4b, abort): the retention clock for an aborted chain
+	 * (§3a Retention — a finished chain ages from finishedAt, an aborted one from here). */
+	abortedAt: string | null;
+	/** The single-use steps accepted for this chain. */
+	stepsAccepted: number[];
+	/** The foreign issues the walk found at numbers it expected to fill, recorded by
+	 * `resume --accept-shift` (design #291 §4c: "the foreign node is recorded"). A `gone`
+	 * number (a deleted issue held it) has no node to name — the record stands without
+	 * one. */
+	foreign: Array<{ nodeId?: string; number: number; at: string }>;
+}
+
+/** The broker-held lock on the holding repo (design #291 §4a): one per scrub, no token. */
+export interface HoldingLock {
+	scrubId: string;
+	acquiredAt: string;
+	/** The holder's user (design #291 §4a): the marker's `user` survives a phase change
+	 * even when its merge cannot read the branch file — the store is the durable copy. */
+	user?: string;
+}
+
+/** One scrub: its token hash, the holding lock, its chains (design #291 §3a). */
+export interface ScrubRecord {
+	scrubId: string;
+	/** SHA-256 of the scrub token — the token itself never lands on disk. */
+	tokenHash: string;
+	holdingLock: HoldingLock | null;
+	chains: ChainRecord[];
+}
+
+/** The reservation's kinds (design #291 §3b): each backs exactly one consuming call;
+ * `batch` backs `batch_approve` (§3c). */
+export type ReservationKind = "open" | "delete" | "npm_ack" | "batch";
+
+/** The batched reservation's steps (§3c): exactly one step type per batch. */
+export type BatchStep = ReservationKind;
+
+/** One batch item's recorded payload (§3c): the per-step values as for the kind in §3b,
+ * minus the grant status. Shared by the reservation and the grant. */
+export type BatchItemPayload = Omit<BatchGrantItem, "status" | "reason">;
+
+/** One batch grant item's status (§3c): ready → drawn or dropped; drawn never moves back. */
+export type BatchItemStatus = "ready" | "drawn" | "dropped";
+
+/** One recorded item of a batch grant (§3c): the repo id and canonical name the broker
+ * read itself, its status, and the per-step payload as for the kind in §3b. */
+export interface BatchGrantItem {
+	id: number;
+	name: string;
+	status: BatchItemStatus;
+	/** Why it dropped (§3c): the bucket-4 reason, `aborted`, `halted`, `revoked`, or
+	 * the agent's own cancel. A drawn item keeps its step outcome here. */
+	reason?: string;
+	/** The destruction set the broker read at reserve, re-read at every later check. */
+	destructionSet: DestructionSet;
+	/** `open`: the item's budgets and session length (an estimate; recomputed at draw). */
+	budgets?: Record<string, number>;
+	sessionLengthSeconds?: number;
+	globalShare?: number;
+	/** `delete`: the issue count that must be zero and the npm-provenance state. */
+	issueCount?: number;
+	npmProvenance?: boolean;
+	/** `npm_ack`: the package list checked at reserve (§6). */
+	packages?: string[];
+}
+
+/** Why a grant is no longer live (§3c). */
+export type BatchRevocation = "connection" | "restart" | "reset" | "import" | "revoke" | "cancel" | "halt" | "expiry";
+
+/** The revocation values, for the parse (checked membership, no cast). */
+export const BATCH_REVOCATIONS: readonly BatchRevocation[] = [
+	"connection",
+	"restart",
+	"reset",
+	"import",
+	"revoke",
+	"cancel",
+	"halt",
+	"expiry"
+];
+
+/** Whether `v` names one of the revocation reasons (the parse's narrowing). */
+const revocationNames: ReadonlySet<string> = new Set(BATCH_REVOCATIONS);
+export const isBatchRevocation = (v: unknown): v is BatchRevocation => typeof v === "string" && revocationNames.has(v);
+
+/** One batch grant (§3c): one code approved one step type for a named repo list. */
+export interface BatchGrantRecord {
+	grantId: string;
+	step: BatchStep;
+	scrubId: string;
+	/** The Claude Code session and the broker connection the approval bound. */
+	session: string;
+	connectionId: string;
+	tokenHash: string;
+	createdAt: string;
+	/** Fixed at approval: approval + scrub.batchGrantSeconds, shown in the reserve result. */
+	expiresAt: string;
+	/** The agent the approve authenticated — the caller `session_status`/`pending` show. */
+	agent: string;
+	/** Set when the grant is no longer live, with the reason. */
+	revoked?: BatchRevocation;
+	items: BatchGrantItem[];
+}
+
+/** What every reservation records, whatever its kind (design #291 §3b). */
+export interface ReservationCommon {
+	id: string;
+	kind: ReservationKind;
+	owner: string;
+	repo: string;
+	/**
+	 * The repo's numeric id at reserve (design #291 §3: repos are identified by id). The
+	 * consuming call re-reads the live repo and refuses when the id differs — a delete and
+	 * recreate of the name inside the hold can't spend the code against the squatter.
+	 */
+	repoId: number;
+	/** The agent user that reserved, and the broker connection it reserved on. */
+	agent: string;
+	connectionId: string;
+	/** The Claude Code session the agent named (self-reported). */
+	session: string;
+	/** SHA-256 of the scrub token presented at reserve. */
+	tokenHash: string;
+	createdAt: string;
+	expiresAt: string;
+	/**
+	 * When the reservation's code was spent (design #291 review: a failed open write must
+	 * not leave the reservation consumable after its code was spent). Set BEFORE the open's
+	 * own write; a spent reservation is never consumable again.
+	 */
+	spentAt?: string;
+}
+
+/** The kind-specific payload: `open` buys a session, `delete`/`npm_ack` carry their checks. */
+export type ScrubReservation = ReservationCommon &
+	(
+		| {
+				kind: "open";
+				scrubId: string;
+				budgets: Record<string, number>;
+				sessionLengthSeconds: number;
+				continuation: boolean;
+				/** The session's share of the broker-wide write cap (ops/hour), fixed at reserve (§3). */
+				globalShare: number;
+				destructionSet: DestructionSet;
+		  }
+		| { kind: "delete"; issueCount: number; npmProvenance: boolean; destructionSet: DestructionSet }
+		| { kind: "npm_ack"; packages: string[]; destructionSet: DestructionSet }
+		| {
+				kind: "batch";
+				/** The one step type the code approves (§3c). */
+				step: BatchStep;
+				scrubId: string;
+				items: BatchItemPayload[];
+		  }
+	);
+
+/** The store file's whole content (design #291 §3a). */
+/** The checked record narrowing for values read out of the store or a snapshot: the
+ * guard (typeof) and the narrowing sit together, so a mistyped value reads as undefined
+ * instead of a wrong-typed value. */
+export const asRecord = (v: unknown): Record<string, unknown> | undefined => (isObject(v) ? v : undefined);
+
+/** The checked list narrowing: only the object items survive; a mistyped list is empty. */
+export const asRecords = (v: unknown): Array<Record<string, unknown>> =>
+	Array.isArray(v) ? v.filter((i): i is Record<string, unknown> => typeof i === "object" && i !== null) : [];
+
+export interface ScrubState {
+	version: 1;
+	/**
+	 * The highest wall time the store has seen (design #291 §3a): expiry and cooldown
+	 * checks use the larger of this and now, so a clock that jumps back can't un-expire
+	 * anything. Bumped on every write.
+	 */
+	clockFloorMs: number;
+	/**
+	 * When the current cooldown ends (design #291 §3b), as ms since the epoch; 0 when none
+	 * runs. Started on every lapse, void, consume and cancel — and on create, reset and
+	 * import — and measured against the clock floor.
+	 */
+	cooldownUntilMs: number;
+	/** The single pending reservation (one global slot), or null. */
+	reservation: ScrubReservation | null;
+	/** Live scrubs by id. */
+	scrubs: Record<string, ScrubRecord>;
+	/** The batch grants (§3c), newest last. A grant is live until revoked or expired. */
+	grants: BatchGrantRecord[];
+}
+
+export function emptyScrubState(now = Date.now()): ScrubState {
+	return { version: 1, clockFloorMs: now, cooldownUntilMs: 0, reservation: null, scrubs: {}, grants: [] };
+}
+
+const isIso = (v: unknown): v is string => typeof v === "string" && !Number.isNaN(Date.parse(v));
+const isIssueState = (v: unknown): v is ChainSnapshot["issueState"] =>
+	isObject(v) &&
+	Object.entries(v).every(([number, entry]) => {
+		if (!isObject(entry) || typeof entry.locked !== "boolean" || typeof entry.pinned !== "boolean") return false;
+		// The lock reason is one of GitHub's own values, or absent — anything else rejects
+		// the file (fail closed), so no foreign string ever reaches the PATCH
+		// (round-3 item 5).
+		const reason = entry.activeLockReason;
+		return isCount(Number(number)) && (reason === undefined || reason === null || isLockReason(reason));
+	});
+/** The store's issueState entries carry `activeLockReason: string | null`; an entry that
+ * predates the field normalizes its undefined to null (round-3 item 10). */
+function normalizeIssueState(v: ChainSnapshot["issueState"]): ChainSnapshot["issueState"] {
+	const out: ChainSnapshot["issueState"] = {};
+	for (const [number, entry] of Object.entries(v)) out[number] = { ...entry, activeLockReason: entry.activeLockReason ?? null };
+	return out;
+}
+const isChainSnapshot = (v: unknown): v is ChainSnapshot =>
+	isObject(v) &&
+	isIso(v.takenAt) &&
+	isObject(v.kinds) &&
+	isIssueState(v.issueState) &&
+	(v.orgSecretAccess === undefined ||
+		(isObject(v.orgSecretAccess) &&
+			Array.isArray(v.orgSecretAccess.actions) &&
+			v.orgSecretAccess.actions.every((x) => typeof x === "string") &&
+			Array.isArray(v.orgSecretAccess.dependabot) &&
+			v.orgSecretAccess.dependabot.every((x) => typeof x === "string") &&
+			Array.isArray(v.orgSecretAccess.variables) &&
+			v.orgSecretAccess.variables.every((x) => typeof x === "string")));
+const isChainPhase = (v: unknown): v is ChainPhase => typeof v === "string" && CHAIN_PHASES.has(v);
+/** A map whose values are all strings (the rebuilt map's shape). */
+const isStringMap = (v: unknown): v is Record<string, string> =>
+	isObject(v) && Object.values(v).every((value) => typeof value === "string");
+/** A map whose values are all string arrays (the restoreKinds' shape). */
+const isStringArrayList = (v: unknown): v is Record<string, string[]> =>
+	isObject(v) && Object.values(v).every((value) => Array.isArray(value) && value.every((item) => typeof item === "string"));
+/** The delete/create stamps' shape (validated, then built without a cast). */
+const isStampable = (
+	v: Record<string, unknown>
+): v is {
+	attempted: string | null;
+	confirmed: string | null;
+	proofId?: string;
+	retries?: number;
+	/** Not validated here — the create attempts have their own guard at the call site. */
+	attempts?: unknown;
+} =>
+	(v.attempted === null || isIso(v.attempted)) &&
+	(v.confirmed === null || isIso(v.confirmed)) &&
+	// Round-9 M1: optional, so a state file proven before proofId existed still parses.
+	(v.proofId === undefined || typeof v.proofId === "string") &&
+	(v.retries === undefined || isCount(v.retries));
+/** The create attempts' shape (design #291 §4, PC): an ISO time and a non-empty nonce,
+ * or the file is corrupt (fail closed). */
+const isCreateAttempts = (v: unknown): v is Array<{ at: string; nonce: string }> =>
+	Array.isArray(v) && v.every((a) => isObject(a) && isIso(a.at) && typeof a.nonce === "string" && a.nonce !== "");
+const isCount = (v: unknown): v is number => typeof v === "number" && Number.isSafeInteger(v) && v >= 0;
+const isObject = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null && !Array.isArray(v);
+
+/** The destructive-set shape as the validator sees it: counts may be null (not read yet), flags may not. */
+function parseDestructionSet(v: unknown): DestructionSet | undefined {
+	if (!isObject(v)) return undefined;
+	const n = (x: unknown): x is number | null => x === null || isCount(x);
+	const s = v.secrets;
+	if (!isObject(s) || !n(s.repo) || !n(s.environment) || !n(s.dependabot) || !n(s.codespaces)) return undefined;
+	if (
+		!n(v.forks) ||
+		!n(v.pullRequests) ||
+		!n(v.discussions) ||
+		typeof v.wiki !== "boolean" ||
+		!n(v.projects) ||
+		!n(v.releases) ||
+		!n(v.releaseAssets) ||
+		!n(v.packages) ||
+		typeof v.pages !== "boolean" ||
+		!n(v.actionsArtifacts) ||
+		!n(v.securityAdvisories) ||
+		!n(v.deployKeys) ||
+		!n(v.stars) ||
+		!n(v.watchers)
+	)
+		return undefined;
+	// The identities (should-fix 1): a deleted fork replaced by a new one is growth — the
+	// field must survive the store's round-trip, else a reload reads false growth and
+	// halts chains. Present but malformed rejects the file (fail closed).
+	let identities: DestructionIdentities | undefined;
+	if (v.identities !== undefined) {
+		const iv = v.identities;
+		if (!isObject(iv)) return undefined;
+		const isStrList = (x: unknown): x is string[] => Array.isArray(x) && x.every((t) => typeof t === "string");
+		const optList = (x: unknown): x is string[] | undefined => x === undefined || isStrList(x);
+		if (!optList(iv.forks) || !optList(iv.releases) || !optList(iv.deployKeys) || !optList(iv.packages) || !optList(iv.securityAdvisories))
+			return undefined;
+		let secrets: DestructionIdentities["secrets"];
+		if (iv.secrets !== undefined) {
+			if (!isObject(iv.secrets)) return undefined;
+			if (
+				!optList(iv.secrets.repo) ||
+				!optList(iv.secrets.environment) ||
+				!optList(iv.secrets.dependabot) ||
+				!optList(iv.secrets.codespaces)
+			)
+				return undefined;
+			const { repo, environment, dependabot, codespaces } = iv.secrets;
+			secrets = {
+				...(repo !== undefined ? { repo } : {}),
+				...(environment !== undefined ? { environment } : {}),
+				...(dependabot !== undefined ? { dependabot } : {}),
+				...(codespaces !== undefined ? { codespaces } : {})
+			};
+		}
+		identities = {
+			...(iv.forks !== undefined ? { forks: iv.forks } : {}),
+			...(iv.releases !== undefined ? { releases: iv.releases } : {}),
+			...(iv.deployKeys !== undefined ? { deployKeys: iv.deployKeys } : {}),
+			...(iv.packages !== undefined ? { packages: iv.packages } : {}),
+			...(iv.securityAdvisories !== undefined ? { securityAdvisories: iv.securityAdvisories } : {}),
+			...(secrets !== undefined ? { secrets } : {})
+		};
+	}
+	return {
+		forks: v.forks,
+		pullRequests: v.pullRequests,
+		discussions: v.discussions,
+		wiki: v.wiki,
+		projects: v.projects,
+		releases: v.releases,
+		releaseAssets: v.releaseAssets,
+		packages: v.packages,
+		pages: v.pages,
+		actionsArtifacts: v.actionsArtifacts,
+		securityAdvisories: v.securityAdvisories,
+		secrets: { repo: s.repo, environment: s.environment, dependabot: s.dependabot, codespaces: s.codespaces },
+		deployKeys: v.deployKeys,
+		stars: v.stars,
+		watchers: v.watchers,
+		...(identities !== undefined ? { identities } : {})
+	};
+}
+
+function parseSession(v: unknown): SessionRecord | undefined {
+	if (!isObject(v) || !isIso(v.openedAt) || !isIso(v.expiresAt) || !isObject(v.declared) || !isObject(v.remaining)) return undefined;
+	const budgets = (b: Record<string, unknown>): Record<string, number> | undefined => {
+		const out: Record<string, number> = {};
+		for (const [name, n] of Object.entries(b)) {
+			if (!isCount(n)) return undefined;
+			out[name] = n;
+		}
+		return out;
+	};
+	const declared = budgets(v.declared);
+	const remaining = budgets(v.remaining);
+	if (!declared || !remaining) return undefined;
+	// The share is a positive finite number (the cap divided by live sessions + 1 can be
+	// fractional); sessions opened before the pacer landed carry none.
+	const globalShare = v.globalShare;
+	if (globalShare !== undefined && !(typeof globalShare === "number" && Number.isFinite(globalShare) && globalShare > 0)) return undefined;
+	const closedAt = v.closedAt;
+	if (closedAt !== undefined && !isIso(closedAt)) return undefined;
+	return {
+		openedAt: v.openedAt,
+		expiresAt: v.expiresAt,
+		declared,
+		remaining,
+		...(globalShare !== undefined ? { globalShare } : {}),
+		...(closedAt !== undefined ? { closedAt } : {})
+	};
+}
+
+function parseChain(v: unknown): ChainRecord | undefined {
+	if (!isObject(v)) return undefined;
+	if (!isCount(v.oldId) || typeof v.oldName !== "string") return undefined;
+	if (v.newId !== null && !isCount(v.newId)) return undefined;
+	if (!isCount(v.maxNumber) || typeof v.agent !== "string") return undefined;
+	if (!isChainPhase(v.phase) || !isCount(v.nextNumber) || !isCount(v.offset)) return undefined;
+	// A missing nonce would leave a chain's markers forgeable (design #291 §4c): every
+	// chain carries one, so a pre-nonce store fails closed (§3a: `sudo gh-broker scrub
+	// reset` names the recovery).
+	if (typeof v.nonce !== "string" || !v.nonce) return undefined;
+	// The moved-out map and the halt must parse exactly (design #291 §3a): anything off
+	// the shape rejects the file, fail closed.
+	const movedOut = parseMovedOut(v.movedOut);
+	if (movedOut === undefined) return undefined;
+	let halt = parseHalt(v.halt);
+	if (halt === undefined) return undefined;
+	const claim = parseClaim(v.claim);
+	if (claim === undefined) return undefined;
+	if (v.npmProvenance !== undefined && typeof v.npmProvenance !== "boolean") return undefined;
+	// The owner type (round-12 item 7): optional, and one of the two GitHub values.
+	if (v.ownerType !== undefined && v.ownerType !== "User" && v.ownerType !== "Organization") return undefined;
+	if (!Array.isArray(v.sessions) || !v.sessions.every((s) => parseSession(s) !== undefined)) return undefined;
+	if (v.snapshot !== null && !isChainSnapshot(v.snapshot)) return undefined;
+	if (v.destructionSet !== null && parseDestructionSet(v.destructionSet) === undefined) return undefined;
+	let npmAck: NpmAckRecord | null = null;
+	if (v.npmAck !== null) {
+		if (!isObject(v.npmAck)) return undefined;
+		const acknowledgedAt = v.npmAck.acknowledgedAt;
+		if (!isIso(acknowledgedAt)) return undefined;
+		if (!Array.isArray(v.npmAck.packages) || !v.npmAck.packages.every((p) => typeof p === "string")) return undefined;
+		npmAck = { acknowledgedAt, packages: v.npmAck.packages.filter((p): p is string => typeof p === "string") };
+	}
+	if (!isStringMap(v.rebuilt) || !Array.isArray(v.placeholders) || !isStringArrayList(v.restoreKinds)) return undefined;
+	if (!Array.isArray(v.stepsAccepted) || !v.stepsAccepted.every(isCount)) return undefined;
+	if (!isObject(v.delete) || !isObject(v.create) || !isStampable(v.delete) || !isStampable(v.create)) return undefined;
+	// The create attempts (design #291 §4, PC): a malformed list rejects the file (fail closed).
+	if (v.create.attempts !== undefined && !isCreateAttempts(v.create.attempts)) return undefined;
+	// The foreign records: one per number a foreign issue or a 410 holds, the node id
+	// optional (a 410 has none). Malformed entries reject the file (fail closed).
+	const foreign: ChainRecord["foreign"] = [];
+	if (v.foreign !== undefined) {
+		if (!Array.isArray(v.foreign)) return undefined;
+		for (const f of v.foreign) {
+			if (!isObject(f) || !isCount(f.number)) return undefined;
+			const nodeId = f.nodeId;
+			if (nodeId !== undefined && typeof nodeId !== "string") return undefined;
+			const at = f.at;
+			if (at !== undefined && typeof at !== "string") return undefined;
+			foreign.push({ ...(nodeId !== undefined ? { nodeId } : {}), number: f.number, at: at ?? "" });
+		}
+	}
+	// The dispatch rows: one per dispatched workflow, the run id null when unbound.
+	const dispatches: ChainRecord["dispatches"] = [];
+	if (v.dispatches !== undefined) {
+		if (!Array.isArray(v.dispatches)) return undefined;
+		for (const d of v.dispatches) {
+			if (
+				!isObject(d) ||
+				typeof d.entry !== "string" ||
+				typeof d.workflow !== "string" ||
+				typeof d.repo !== "string" ||
+				typeof d.ref !== "string" ||
+				(d.runId !== null && typeof d.runId !== "number") ||
+				typeof d.bound !== "boolean" ||
+				typeof d.at !== "string"
+			)
+				return undefined;
+			dispatches.push({ entry: d.entry, workflow: d.workflow, repo: d.repo, ref: d.ref, runId: d.runId, bound: d.bound, at: d.at });
+		}
+	}
+	// haltMore parses like its siblings (BR review item 8): a non-array, or an entry
+	// that is not a halt, rejects the file — a silently dropped reason could un-halt a
+	// chain through `resume --after-batch`.
+	let haltMore: HaltRecord[] | undefined;
+	if (v.haltMore !== undefined) {
+		haltMore = parseHalts(v.haltMore);
+		if (haltMore === undefined) return undefined;
+	}
+	// A null primary halt with a non-empty haltMore is normalized: haltMore[0] is
+	// promoted to the primary (the accumulated halts are ordered, so the head is the
+	// oldest). Without this the resume CLI's "not halted" throw would reject a chain the
+	// parser itself accepts.
+	if (halt === null && haltMore && haltMore.length > 0) {
+		const [promoted, ...rest] = haltMore;
+		halt = promoted;
+		haltMore = rest.length > 0 ? rest : undefined;
+	}
+	return {
+		oldId: v.oldId,
+		oldName: v.oldName,
+		...(haltMore !== undefined ? { haltMore } : {}),
+		newId: v.newId,
+		maxNumber: v.maxNumber,
+		agent: v.agent,
+		phase: v.phase,
+		...(v.npmProvenance !== undefined ? { npmProvenance: v.npmProvenance } : {}),
+		...(v.ownerType !== undefined ? { ownerType: v.ownerType } : {}),
+		nextNumber: v.nextNumber,
+		offset: v.offset,
+		sessions: v.sessions.flatMap((s) => {
+			const parsed = parseSession(s);
+			return parsed ? [parsed] : [];
+		}),
+		snapshot: v.snapshot ? { ...v.snapshot, issueState: normalizeIssueState(v.snapshot.issueState) } : null,
+		destructionSet: v.destructionSet === null ? null : (parseDestructionSet(v.destructionSet) ?? null),
+		npmAck,
+		delete: {
+			attempted: v.delete.attempted,
+			confirmed: v.delete.confirmed,
+			...(v.delete.retries !== undefined ? { retries: v.delete.retries } : {})
+		},
+		create: {
+			attempted: v.create.attempted,
+			confirmed: v.create.confirmed,
+			...(v.create.proofId !== undefined ? { proofId: v.create.proofId } : {}),
+			...(v.create.retries !== undefined ? { retries: v.create.retries } : {}),
+			...(v.create.attempts !== undefined ? { attempts: v.create.attempts } : {})
+		},
+		movedOut,
+		halt: halt ?? null,
+		claim,
+		nonce: v.nonce,
+		rebuilt: v.rebuilt,
+		placeholders: [...v.placeholders],
+		foreign,
+		restoreKinds: v.restoreKinds,
+		// The parsers return undefined on a malformed entry, and the caller rejects the
+		// whole file (fail closed) before this object is ever built.
+		waivedItems: parseWaivedItems(v.waivedItems) ?? {}, // the guard above rejected undefined already
+		restoreFailures: parseRestoreFailures(v.restoreFailures) ?? {},
+		secretAccess: parseSecretAccess(v.secretAccess) ?? null,
+		onboarding: parseOnboarding(v.onboarding) ?? null,
+		dispatches,
+		settingsDiffAt: typeof v.settingsDiffAt === "string" ? v.settingsDiffAt : null,
+		finishedAt: typeof v.finishedAt === "string" ? v.finishedAt : null,
+		abortedAt: typeof v.abortedAt === "string" ? v.abortedAt : null,
+		stepsAccepted: [...v.stepsAccepted]
+	};
+}
+
+/** The waived restore items, per kind. A malformed entry rejects the file (fail closed). */
+function parseWaivedItems(v: unknown): ChainRecord["waivedItems"] | undefined {
+	if (v === undefined) return {};
+	if (!isObject(v)) return undefined;
+	const out: ChainRecord["waivedItems"] = {};
+	for (const [kind, items] of Object.entries(v)) {
+		if (!Array.isArray(items)) return undefined;
+		const parsed: Array<{ item: string; reason: string }> = [];
+		for (const item of items) {
+			if (!isObject(item) || typeof item.item !== "string" || typeof item.reason !== "string") return undefined;
+			const by = item.by;
+			parsed.push({
+				item: item.item,
+				reason: item.reason,
+				...(by === "root" || by === "agent" ? { by } : {})
+			});
+		}
+		out[kind] = parsed;
+	}
+	return out;
+}
+
+/** The broker-recorded restore failures, per kind. A malformed entry rejects the file. */
+function parseRestoreFailures(v: unknown): ChainRecord["restoreFailures"] | undefined {
+	if (v === undefined) return {};
+	if (!isObject(v)) return undefined;
+	const out: ChainRecord["restoreFailures"] = {};
+	for (const [kind, items] of Object.entries(v)) {
+		if (!Array.isArray(items)) return undefined;
+		const parsed: Array<{ item: string; status: number; kind?: "mapping" | "protected-env" }> = [];
+		for (const item of items) {
+			if (!isObject(item) || typeof item.item !== "string" || typeof item.status !== "number") return undefined;
+			const failureKind = item.kind;
+			parsed.push({
+				item: item.item,
+				status: item.status,
+				...(failureKind === "mapping" || failureKind === "protected-env" ? { kind: failureKind } : {})
+			});
+		}
+		out[kind] = parsed;
+	}
+	return out;
+}
+
+/** The org secret-access record. A malformed entry rejects the file. */
+function parseSecretAccess(v: unknown): ChainRecord["secretAccess"] | undefined {
+	if (v === undefined || v === null) return null;
+	if (!isObject(v) || typeof v.at !== "string") return undefined;
+	if (!Array.isArray(v.done)) return undefined;
+	const done: Array<{ kind: string; name: string; gone: boolean }> = [];
+	for (const d of v.done) {
+		if (!isObject(d) || typeof d.kind !== "string" || typeof d.name !== "string") return undefined;
+		done.push({ kind: d.kind, name: d.name, gone: d.gone === true });
+	}
+	return { at: v.at, done };
+}
+
+/** The onboarding run's record. A malformed entry rejects the file. */
+function parseOnboarding(v: unknown): ChainRecord["onboarding"] | undefined {
+	if (v === undefined || v === null) return null;
+	if (!isObject(v)) return undefined;
+	if (
+		typeof v.workflow !== "string" ||
+		typeof v.repo !== "string" ||
+		(v.runId !== null && typeof v.runId !== "number") ||
+		typeof v.bound !== "boolean" ||
+		typeof v.dispatchedAt !== "string"
+	)
+		return undefined;
+	return { workflow: v.workflow, repo: v.repo, runId: v.runId, bound: v.bound, dispatchedAt: v.dispatchedAt };
+}
+
+/** The moved-out map: every entry must be a number, a known resolution, and (when set)
+ * a string creation time and a numeric landing. Anything else rejects the file. */
+function parseMovedOut(v: unknown): ChainRecord["movedOut"] | undefined {
+	if (!isObject(v)) return undefined;
+	const out: ChainRecord["movedOut"] = {};
+	for (const [key, value] of Object.entries(v)) {
+		if (!isObject(value)) return undefined;
+		const m = value;
+		if (typeof m.originalNumber !== "number" || !Number.isInteger(m.originalNumber) || m.originalNumber <= 0) return undefined;
+		if (
+			m.resolution !== "in-holding" &&
+			m.resolution !== "transferred-back" &&
+			m.resolution !== "rebuilt-pending" &&
+			m.resolution !== "rebuilt" &&
+			m.resolution !== "returned"
+		)
+			return undefined;
+		if (m.createdAt !== undefined && typeof m.createdAt !== "string") return undefined;
+		if (m.landedNumber !== undefined && (typeof m.landedNumber !== "number" || !Number.isInteger(m.landedNumber))) return undefined;
+		out[key] = {
+			originalNumber: m.originalNumber,
+			resolution: m.resolution,
+			...(m.createdAt !== undefined ? { createdAt: m.createdAt } : {}),
+			...(m.landedNumber !== undefined ? { landedNumber: m.landedNumber } : {})
+		};
+	}
+	return out;
+}
+
+/** The walk's number claim: the expected number, the pending intent and when it was
+ * taken. A claim without `at` (an old store, pre-timestamp) parses as null rather than
+ * trusted — a retry then re-runs the pre-check and re-claims. */
+function parseClaim(v: unknown): ChainRecord["claim"] | undefined {
+	if (v === null || v === undefined) return null;
+	if (!isObject(v)) return undefined;
+	if (!isCount(v.number)) return undefined;
+	if (v.intent !== "transfer-back" && v.intent !== "rebuild" && v.intent !== "placeholder") return undefined;
+	if (typeof v.at !== "string" || v.at === "") return null;
+	return { number: v.number, intent: v.intent, at: v.at };
+}
+
+/**
+ * The accumulated halts (design §3): every entry must parse, or the file is rejected —
+ * a silently dropped reason would let `resume --after-batch` un-halt a chain that is
+ * still halted for another reason.
+ */
+function parseHalts(v: unknown): HaltRecord[] | undefined {
+	if (!Array.isArray(v)) return undefined;
+	const halts: HaltRecord[] = [];
+	for (const h of v) {
+		const parsed = parseHalt(h);
+		// A haltMore entry is always a record — a null primary halt is a different field.
+		if (parsed === undefined || parsed === null) return undefined;
+		halts.push(parsed);
+	}
+	return halts;
+}
+
+/** The halt record: the shape the resume applies must be exactly the design's. */
+function parseHalt(v: unknown): ChainRecord["halt"] | undefined {
+	if (v === null || v === undefined) return null;
+	if (!isObject(v)) return undefined;
+	if (typeof v.at !== "string" || !v.at || typeof v.reason !== "string" || !v.reason) return undefined;
+	if (
+		v.kind !== "foreign" &&
+		v.kind !== "gone" &&
+		v.kind !== "shift" &&
+		v.kind !== "squat" &&
+		v.kind !== "batch-refused" &&
+		v.kind !== "batch-identity"
+	)
+		return undefined;
+	if (v.grantId !== undefined && typeof v.grantId !== "string") return undefined;
+	if (v.item !== undefined && typeof v.item !== "string") return undefined;
+	if (v.intent !== undefined && v.intent !== "transfer-back" && v.intent !== "rebuild" && v.intent !== "placeholder") return undefined;
+	if (v.expected !== undefined && (typeof v.expected !== "number" || !Number.isInteger(v.expected))) return undefined;
+	if (v.landed !== undefined && (typeof v.landed !== "number" || !Number.isInteger(v.landed))) return undefined;
+	if (v.nodeId !== undefined && typeof v.nodeId !== "string") return undefined;
+	if (v.originalNumber !== undefined && (typeof v.originalNumber !== "number" || !Number.isInteger(v.originalNumber))) return undefined;
+	if (v.label !== undefined && v.label !== "create-squatted" && v.label !== "create-unproven" && v.label !== "create-quieting")
+		return undefined;
+	return {
+		at: v.at,
+		reason: v.reason,
+		kind: v.kind,
+		...(v.intent !== undefined ? { intent: v.intent } : {}),
+		...(v.expected !== undefined ? { expected: v.expected } : {}),
+		...(v.landed !== undefined ? { landed: v.landed } : {}),
+		...(v.nodeId !== undefined ? { nodeId: v.nodeId } : {}),
+		...(v.originalNumber !== undefined ? { originalNumber: v.originalNumber } : {}),
+		...(v.label !== undefined ? { label: v.label } : {})
+	};
+}
+
+function parseScrub(v: unknown): ScrubRecord | undefined {
+	if (!isObject(v) || typeof v.scrubId !== "string" || !v.scrubId || typeof v.tokenHash !== "string") return undefined;
+	let holdingLock: ScrubRecord["holdingLock"] = null;
+	if (v.holdingLock !== null) {
+		if (!isObject(v.holdingLock) || typeof v.holdingLock.scrubId !== "string" || !isIso(v.holdingLock.acquiredAt)) return undefined;
+		if (v.holdingLock.user !== undefined && typeof v.holdingLock.user !== "string") return undefined;
+		holdingLock = { scrubId: v.holdingLock.scrubId, acquiredAt: v.holdingLock.acquiredAt };
+	}
+	if (!Array.isArray(v.chains)) return undefined;
+	const chains: ChainRecord[] = [];
+	for (const c of v.chains) {
+		const parsed = parseChain(c);
+		// A malformed chain rejects the whole file (fail closed, design §3a) — never a
+		// silent drop.
+		if (!parsed) return undefined;
+		chains.push(parsed);
+	}
+	return { scrubId: v.scrubId, tokenHash: v.tokenHash, holdingLock, chains };
+}
+
+function parseReservation(v: unknown): ScrubReservation | null | undefined {
+	if (v === null) return null;
+	if (!isObject(v)) return undefined;
+	// The common fields: every string field is non-empty, the id a count, the kind one of
+	// the three — each checked as its own narrowing, no casts.
+	const isNonEmptyString = (x: unknown): x is string => typeof x === "string" && x !== "";
+	if (
+		!isNonEmptyString(v.id) ||
+		!isNonEmptyString(v.owner) ||
+		!isNonEmptyString(v.repo) ||
+		!isNonEmptyString(v.agent) ||
+		!isNonEmptyString(v.connectionId) ||
+		!isNonEmptyString(v.session) ||
+		!isNonEmptyString(v.tokenHash)
+	)
+		return undefined;
+	// The timestamps are ISO or the file is corrupt (fail closed, design §3a): a non-date
+	// createdAt reaches authorizeOnce as notBefore (NaN passes nothing), and a non-date
+	// expiry makes every lapse and keep-alive comparison NaN.
+	if (!isIso(v.createdAt) || !isIso(v.expiresAt)) return undefined;
+	if (v.spentAt !== undefined && !isIso(v.spentAt)) return undefined;
+	if (!isCount(v.repoId)) return undefined;
+	if (v.kind !== "open" && v.kind !== "delete" && v.kind !== "npm_ack" && v.kind !== "batch") return undefined;
+	const common: ReservationCommon = {
+		id: v.id,
+		kind: v.kind,
+		owner: v.owner,
+		repo: v.repo,
+		repoId: v.repoId,
+		agent: v.agent,
+		connectionId: v.connectionId,
+		session: v.session,
+		tokenHash: v.tokenHash,
+		createdAt: v.createdAt,
+		expiresAt: v.expiresAt,
+		...(v.spentAt !== undefined ? { spentAt: v.spentAt } : {})
+	};
+	const set = parseDestructionSet(v.destructionSet);
+	if (common.kind === "batch") return parseBatchReservation(v, common);
+	if (common.kind === "open") {
+		if (!isObject(v.budgets)) return undefined;
+		const budgets: Record<string, number> = {};
+		for (const [name, n] of Object.entries(v.budgets)) {
+			if (!isCount(n)) return undefined;
+			budgets[name] = n;
+		}
+		if (!isCount(v.sessionLengthSeconds) || !set || typeof v.continuation !== "boolean") return undefined;
+		// The share is fixed at reserve (design #291 §3) and rides on the reservation.
+		if (!(typeof v.globalShare === "number" && Number.isFinite(v.globalShare) && v.globalShare > 0)) return undefined;
+		if (typeof v.scrubId !== "string" || !v.scrubId) return undefined;
+		return {
+			...common,
+			kind: "open",
+			scrubId: v.scrubId,
+			budgets,
+			sessionLengthSeconds: v.sessionLengthSeconds,
+			continuation: v.continuation,
+			globalShare: v.globalShare,
+			destructionSet: set
+		};
+	}
+	if (common.kind === "delete") {
+		if (!isCount(v.issueCount) || typeof v.npmProvenance !== "boolean" || !set) return undefined;
+		return { ...common, kind: "delete", issueCount: v.issueCount, npmProvenance: v.npmProvenance, destructionSet: set };
+	}
+	if (!Array.isArray(v.packages) || !v.packages.every((p) => typeof p === "string") || !set) return undefined;
+	return { ...common, kind: "npm_ack", packages: [...v.packages], destructionSet: set };
+}
+
+/** One batch reservation item's parse (§3c): the recorded id, canonical name and
+ * per-step payload. */
+function parseBatchItemPayload(v: unknown): BatchItemPayload | undefined {
+	if (!isObject(v)) return undefined;
+	if (!isCount(v.id) || typeof v.name !== "string" || !v.name) return undefined;
+	if (!/^[^/]+\/[^/]+$/.test(v.name)) return undefined;
+	if (typeof v.destructionSet !== "object" || v.destructionSet === null) return undefined;
+	const destructionSet = parseDestructionSet(v.destructionSet);
+	if (!destructionSet) return undefined;
+	if (v.budgets !== undefined && !isBudgetMap(v.budgets)) return undefined;
+	if (v.sessionLengthSeconds !== undefined && !isCount(v.sessionLengthSeconds)) return undefined;
+	if (v.globalShare !== undefined && !(typeof v.globalShare === "number" && Number.isFinite(v.globalShare) && v.globalShare > 0))
+		return undefined;
+	if (v.issueCount !== undefined && !isCount(v.issueCount)) return undefined;
+	if (v.npmProvenance !== undefined && typeof v.npmProvenance !== "boolean") return undefined;
+	if (v.packages !== undefined && (!Array.isArray(v.packages) || !v.packages.every((x) => typeof x === "string"))) return undefined;
+	return {
+		id: v.id,
+		name: v.name,
+		destructionSet,
+		...(v.budgets !== undefined ? { budgets: v.budgets } : {}),
+		...(v.sessionLengthSeconds !== undefined ? { sessionLengthSeconds: v.sessionLengthSeconds } : {}),
+		...(v.globalShare !== undefined ? { globalShare: v.globalShare } : {}),
+		...(v.issueCount !== undefined ? { issueCount: v.issueCount } : {}),
+		...(v.npmProvenance !== undefined ? { npmProvenance: v.npmProvenance } : {}),
+		...(v.packages !== undefined ? { packages: v.packages } : {})
+	};
+}
+
+/** The batch reservation (§3c): the step, the scrub id and the item list. */
+function parseBatchReservation(raw: unknown, common: ReservationCommon): ScrubReservation | undefined {
+	const v = asRecord(raw);
+	if (!v) return undefined;
+	if (v.step !== "open" && v.step !== "delete" && v.step !== "npm_ack") return undefined;
+	if (typeof v.scrubId !== "string" || !v.scrubId) return undefined;
+	if (!Array.isArray(v.items) || v.items.length === 0) return undefined;
+	const items: BatchItemPayload[] = [];
+	for (const item of v.items) {
+		const parsed = parseBatchItemPayload(item);
+		if (!parsed) return undefined;
+		items.push(parsed);
+	}
+	return { ...common, kind: "batch", step: v.step, scrubId: v.scrubId, items };
+}
+
+/**
+/** A budget map (design §3): one non-negative integer per budget name. */
+const isBudgetMap = (v: unknown): v is Record<string, number> => isObject(v) && Object.values(v).every((n) => isCount(n));
+
+/** One batch grant item, as the store holds it (§3c). */
+function parseBatchItem(v: unknown): BatchGrantItem | undefined {
+	if (!isObject(v)) return undefined;
+	if (!isCount(v.id) || typeof v.name !== "string" || !v.name) return undefined;
+	// Should-fix 9: the item name is owner/repo — anything else would walk a wrong
+	// owner's list at the confirmation.
+	if (!/^[^/]+\/[^/]+$/.test(v.name)) return undefined;
+	if (v.status !== "ready" && v.status !== "drawn" && v.status !== "dropped") return undefined;
+	if (v.reason !== undefined && typeof v.reason !== "string") return undefined;
+	if (typeof v.destructionSet !== "object" || v.destructionSet === null) return undefined;
+	const destructionSet = parseDestructionSet(v.destructionSet);
+	if (!destructionSet) return undefined;
+	if (v.budgets !== undefined && !isBudgetMap(v.budgets)) return undefined;
+	if (v.sessionLengthSeconds !== undefined && !isCount(v.sessionLengthSeconds)) return undefined;
+	if (v.globalShare !== undefined && !(typeof v.globalShare === "number" && Number.isFinite(v.globalShare) && v.globalShare > 0))
+		return undefined;
+	if (v.issueCount !== undefined && !isCount(v.issueCount)) return undefined;
+	if (v.npmProvenance !== undefined && typeof v.npmProvenance !== "boolean") return undefined;
+	if (v.packages !== undefined && (!Array.isArray(v.packages) || !v.packages.every((x) => typeof x === "string"))) return undefined;
+	return {
+		id: v.id,
+		name: v.name,
+		status: v.status,
+		...(v.reason !== undefined ? { reason: v.reason } : {}),
+		destructionSet,
+		...(v.budgets !== undefined ? { budgets: v.budgets } : {}),
+		...(v.sessionLengthSeconds !== undefined ? { sessionLengthSeconds: v.sessionLengthSeconds } : {}),
+		...(v.globalShare !== undefined ? { globalShare: v.globalShare } : {}),
+		...(v.issueCount !== undefined ? { issueCount: v.issueCount } : {}),
+		...(v.npmProvenance !== undefined ? { npmProvenance: v.npmProvenance } : {}),
+		...(v.packages !== undefined ? { packages: v.packages } : {})
+	};
+}
+
+/** One batch grant, as the store holds it (§3c). */
+function parseBatchGrant(v: unknown): BatchGrantRecord | undefined {
+	if (!isObject(v)) return undefined;
+	const isNonEmptyString = (x: unknown): x is string => typeof x === "string" && x !== "";
+	if (!isNonEmptyString(v.grantId) || !isNonEmptyString(v.scrubId)) return undefined;
+	if (v.step !== "open" && v.step !== "delete" && v.step !== "npm_ack") return undefined;
+	if (!isNonEmptyString(v.session) || !isNonEmptyString(v.connectionId) || !isNonEmptyString(v.tokenHash)) return undefined;
+	if (!isNonEmptyString(v.agent)) return undefined;
+	if (!isIso(v.createdAt) || !isIso(v.expiresAt)) return undefined;
+	if (v.revoked !== undefined && !isBatchRevocation(v.revoked)) return undefined;
+	if (!Array.isArray(v.items) || !v.items.every((i) => parseBatchItem(i) !== undefined)) return undefined;
+	return {
+		grantId: v.grantId,
+		step: v.step,
+		scrubId: v.scrubId,
+		session: v.session,
+		connectionId: v.connectionId,
+		tokenHash: v.tokenHash,
+		createdAt: v.createdAt,
+		expiresAt: v.expiresAt,
+		agent: v.agent,
+		...(v.revoked !== undefined && BATCH_REVOCATIONS.includes(v.revoked) ? { revoked: v.revoked } : {}),
+		items: v.items.flatMap((i) => {
+			const parsed = parseBatchItem(i);
+			return parsed ? [parsed] : [];
+		})
+	};
+}
+
+/**
+ * Validate a parsed store file. The top-level contract is checked in full; a malformed
+ * scrub, chain, session, destruction set or reservation rejects the file, and the daemon
+ * fails closed for scrub only (src/scrub/store.ts). Unknown extra keys are ignored.
+ */
+export function parseScrubState(raw: unknown): ScrubState | undefined {
+	if (!isObject(raw) || raw.version !== 1 || !isCount(raw.clockFloorMs) || !isCount(raw.cooldownUntilMs)) return undefined;
+	const reservation = parseReservation(raw.reservation);
+	if (reservation === undefined) return undefined;
+	if (!isObject(raw.scrubs)) return undefined;
+	const scrubs: Record<string, ScrubRecord> = {};
+	for (const [id, record] of Object.entries(raw.scrubs)) {
+		const s = parseScrub(record);
+		// The key must agree with the record's id: a renamed key would orphan the scrub.
+		if (!s || s.scrubId !== id) return undefined;
+		scrubs[id] = s;
+	}
+	// The batch grants (§3c): a store written before BR has no field — it parses as empty
+	// (a pre-BR file cannot name a grant). A malformed entry rejects the file (fail closed).
+	const grants: BatchGrantRecord[] = [];
+	if (raw.grants !== undefined) {
+		if (!Array.isArray(raw.grants)) return undefined;
+		for (const g of raw.grants) {
+			const parsed = parseBatchGrant(g);
+			if (!parsed) return undefined;
+			grants.push(parsed);
+		}
+	}
+	return { version: 1, clockFloorMs: raw.clockFloorMs, cooldownUntilMs: raw.cooldownUntilMs, reservation, scrubs, grants };
+}
+
+/** Whether `v` is a well-formed version 1 scrub state: the same acceptance as {@link parseScrubState}. */
+export function validScrubState(v: unknown): v is ScrubState {
+	return parseScrubState(v) !== undefined;
+}
+
+/** The effective now for expiry and cooldown checks: the larger of the floor and now (§3a). */
+export function effectiveNow(state: ScrubState, now: number): number {
+	return Math.max(state.clockFloorMs, now);
+}

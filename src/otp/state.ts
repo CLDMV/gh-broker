@@ -7,7 +7,7 @@
  *	@Email: <Shinrai@users.noreply.github.com>
  *	-----
  *	@Last modified by: Nate Corcoran <CLDMV> (Shinrai@users.noreply.github.com)
- *	@Last modified time: 2026-11-28T22:54:21-08:00 (1795935261)
+ *	@Last modified time: 2026-12-01T22:21:33-08:00 (1796192493)
  *	-----
  *	@Copyright: Copyright (c) 2013-2026 Catalyzed Motivation Inc. All rights reserved.
  *
@@ -59,6 +59,14 @@ export interface OtpState {
 	/** Highest TOTP step that opened a window; a code at or below it can't open another. */
 	lastAcceptedStep: number;
 	users: Record<string, UserState>;
+	/**
+	 * The scrub seed's half (design #291 §2): the separate TOTP seed's own spend marker and
+	 * per-user bad-code counters. Optional (absent on files written before scrub existed —
+	 * read as all-zero), so the version stays 1. The hard lock is NOT here: it is shared
+	 * across both seeds and lives in the normal `users` record, so a hard lock from either
+	 * seed blocks the user everywhere.
+	 */
+	scrub?: { lastAcceptedStep: number; users: Record<string, UserState> };
 }
 
 /**
@@ -109,6 +117,14 @@ export interface StateReading {
 
 export function emptyState(): OtpState {
 	return { version: 1, lastAcceptedStep: 0, users: {} };
+}
+
+/**
+ * The scrub half of `state` with its defaults filled in: all-zero when the file predates
+ * the scrub gate. `lastAcceptedStep` is the scrub seed's own spend marker.
+ */
+export function scrubHalf(state: OtpState): { lastAcceptedStep: number; users: Record<string, UserState> } {
+	return state.scrub ?? { lastAcceptedStep: 0, users: {} };
 }
 
 export function emptyUser(): UserState {
@@ -164,7 +180,8 @@ function parseUser(raw: unknown): UserState | undefined {
 
 /**
  * Validate a parsed state file. Unknown extra keys are ignored; a malformed user entry, or a key
- * that isn't a valid agent user name (see isAgentUser), rejects the file.
+ * that isn't a valid agent user name (see isAgentUser), rejects the file. The optional scrub
+ * half (design #291 §2) must be well-formed too when present; an absent one reads as all-zero.
  */
 export function parseState(raw: unknown): OtpState | undefined {
 	if (!isObject(raw) || raw.version !== 1 || !isCount(raw.lastAcceptedStep) || !isObject(raw.users)) return undefined;
@@ -174,7 +191,18 @@ export function parseState(raw: unknown): OtpState | undefined {
 		if (!u || !isAgentUser(name)) return undefined;
 		users[name] = u;
 	}
-	return { version: 1, lastAcceptedStep: raw.lastAcceptedStep, users };
+	let scrub: OtpState["scrub"];
+	if (raw.scrub !== undefined) {
+		if (!isObject(raw.scrub) || !isCount(raw.scrub.lastAcceptedStep) || !isObject(raw.scrub.users)) return undefined;
+		const scrubUsers: Record<string, UserState> = {};
+		for (const [name, entry] of Object.entries(raw.scrub.users)) {
+			const u = parseUser(entry);
+			if (!u || !isAgentUser(name)) return undefined;
+			scrubUsers[name] = u;
+		}
+		scrub = { lastAcceptedStep: raw.scrub.lastAcceptedStep, users: scrubUsers };
+	}
+	return { version: 1, lastAcceptedStep: raw.lastAcceptedStep, users, ...(scrub ? { scrub } : {}) };
 }
 
 /** Whether `v` is a well-formed per-user entry: the same acceptance as {@link parseState}. */
@@ -187,28 +215,42 @@ export function validState(v: unknown): v is OtpState {
 	return parseState(v) !== undefined;
 }
 
-/** The state with one user's entry cleared (no entry means all-zero). `lastAcceptedStep` is kept so a spent code can't be replayed. */
+/** The state with one user's entry cleared (no entry means all-zero), under both seeds. `lastAcceptedStep` is kept so a spent code can't be replayed. */
 export function withoutUser(state: OtpState, user: string): OtpState {
 	const { [user]: _gone, ...users } = state.users;
-	return { ...state, users };
+	const scrub = scrubHalf(state);
+	const { [user]: _goneScrub, ...scrubUsers } = scrub.users;
+	return {
+		...state,
+		users,
+		...(state.scrub || Object.keys(scrubUsers).length > 0 ? { scrub: { lastAcceptedStep: scrub.lastAcceptedStep, users: scrubUsers } } : {})
+	};
 }
 
-/** The state with every user cleared. */
+/** The state with every user cleared, under both seeds. */
 export function withoutUsers(state: OtpState): OtpState {
-	return { ...state, users: {} };
+	return { ...state, users: {}, ...(state.scrub ? { scrub: { lastAcceptedStep: state.scrub.lastAcceptedStep, users: {} } } : {}) };
 }
 
 /**
  * `state` ready to be written by the CLI: every code up to one step ahead of `now` counts as
- * spent. The spend is the package's spendThrough at the machine defaults (period 30 s, skew 1
- * step — the daemon's fixed numbers), which is exactly the old `floor(now / 30 s) + 1`. The CLI
- * rewrites the whole file while the daemon may be accepting a code (it accepts at most one step
- * ahead), so this keeps a write from handing back a code the daemon just used. The cost is that
- * the code an authenticator shows now, and the one after it, can't open a window; see
+ * spent — under BOTH seeds (design #291 §2: the scrub seed's own spend marker moves with it,
+ * so an unlock or a corrupt-file rewrite can't hand a scrub code back either). The spend is
+ * the package's spendThrough at the machine defaults (period 30 s, skew 1 step — the daemon's
+ * fixed numbers), which is exactly the old `floor(now / 30 s) + 1`. The CLI rewrites the whole
+ * file while the daemon may be accepting a code (it accepts at most one step ahead), so this
+ * keeps a write from handing back a code the daemon just used. The cost is that the code an
+ * authenticator shows now, and the one after it, can't open a window; see
  * secondsUntilFreshCode.
  */
 export function spendRecentCodes(state: OtpState, now: number): OtpState {
-	return { ...state, lastAcceptedStep: Math.max(state.lastAcceptedStep, spendThrough(now, DEFAULTS)) };
+	const spent = spendThrough(now, DEFAULTS);
+	const scrub = scrubHalf(state);
+	return {
+		...state,
+		lastAcceptedStep: Math.max(state.lastAcceptedStep, spent),
+		scrub: { lastAcceptedStep: Math.max(scrub.lastAcceptedStep, spent), users: scrub.users }
+	};
 }
 
 /** Seconds from `now` until an authenticator shows a code spendRecentCodes(…, now) didn't spend (31 to 60). */
@@ -288,6 +330,42 @@ export function describeUsers({ status, state }: StateReading, users: string[], 
 				}
 			: { user, ...describeUser(userOf(state, user), limits, now) }
 	);
+}
+
+/**
+ * The scrub seed's per-user facts (design #291 §2), the same shape over the scrub records:
+ * its own bad-code counter and short lockouts, kept separately per seed. The hard lock is
+ * shared and lives in the normal record, so it never appears here. A corrupt file locks
+ * every one of them, as the daemon does.
+ */
+export function describeScrubUsers(
+	{ status, state }: StateReading,
+	users: string[],
+	limits: OtpLimits = {},
+	now = Date.now()
+): UserStatus[] {
+	const half = scrubHalf(state);
+	const names = [...new Set([...users, ...Object.keys(half.users)])].sort();
+	return names.map((user): UserStatus =>
+		status === "corrupt"
+			? {
+					user,
+					corrupt: true,
+					locked: true,
+					failures: null,
+					maxFailures: limits.maxFailures ?? DEFAULT_MAX_FAILURES,
+					lockedUntil: null,
+					lockoutsLast24h: null,
+					maxLockouts: limits.maxLockouts ?? DEFAULT_MAX_LOCKOUTS,
+					hardLock: null
+				}
+			: { user, ...describeUser(Object.hasOwn(half.users, user) ? half.users[user]! : emptyUser(), limits, now) }
+	);
+}
+
+/** Whether a scrub record carries anything worth showing (a counter, a lockout, or a lock). */
+export function scrubRecordMeaningful(u: UserStatus): boolean {
+	return Boolean(u.corrupt || u.failures || u.lockedUntil || u.hardLock);
 }
 
 /** `d`'s facts in the package formatter's shape (it names the field `lockoutsInWindow`). */

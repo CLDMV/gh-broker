@@ -40,7 +40,7 @@
  * The result is validated by the real loader (`--check`) before anything is deployed, and a
  * --config file may hold only `cred:` references, never token values.
  */
-import type { AppConfig, NpmConfig, OtpConfig, OwnerCreds, SecretsConfig, ToolRule } from "../types.ts";
+import type { AppConfig, NpmConfig, OtpConfig, OwnerCreds, ScrubConfig, SecretsConfig, ToolRule } from "../types.ts";
 import type { GhcrConfig } from "../verbs/ghcr/config.ts";
 import type { InstallArgs } from "./install-args.ts";
 import { assertAgentName, DEFAULT_LISTEN } from "./agents.ts";
@@ -64,6 +64,7 @@ export interface ConfigLayer {
 	npm?: Partial<NpmConfig>;
 	ghcr?: Partial<GhcrConfig>;
 	otp?: Partial<OtpConfig>;
+	scrub?: Partial<ScrubConfig>;
 	claudeConfigDirs?: ClaudeConfigDirs;
 }
 
@@ -75,7 +76,7 @@ type Keyed = Record<string, unknown>;
 
 export const DEFAULT_GHCR_DROP_DIR = "/srv/gh-broker/ghcr-drop";
 
-const OPERATOR_KEYS = ["listen", "upstream", "defaultOwner", "owners", "app", "secrets", "npm", "ghcr", "otp", "claudeConfigDirs"];
+const OPERATOR_KEYS = ["listen", "upstream", "defaultOwner", "owners", "app", "secrets", "npm", "ghcr", "otp", "scrub", "claudeConfigDirs"];
 const isObject = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null && !Array.isArray(v);
 /** Shapes of live GitHub / npm tokens (classic, fine-grained, app, npm granular). */
 const TOKEN_SHAPE = /\b(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|npm_[A-Za-z0-9]{30,})\b/;
@@ -117,6 +118,10 @@ export function mergeConfig(example: ConfigLayer, current: ConfigLayer | null | 
 	// user's own limits or state path survive an upgrade and new default fields still arrive.
 	if (current.otp !== undefined) out.otp = { ...(example.otp ?? {}), ...structuredClone(current.otp) };
 
+	// scrub: operator data the same way (design #291 §7) — the example ships none, so a
+	// deployed scrub section survives an upgrade untouched and the daemon validates it.
+	if (current.scrub !== undefined) out.scrub = { ...(example.scrub ?? {}), ...structuredClone(current.scrub) };
+
 	return out;
 }
 
@@ -131,7 +136,7 @@ export function layerConfig(base: ConfigLayer, overlay: ConfigLayer): ConfigLaye
 	for (const k of ["listen", "upstream", "defaultOwner"]) {
 		if (over[k] !== undefined) outKeyed[k] = over[k];
 	}
-	for (const k of ["app", "secrets", "npm", "otp"]) {
+	for (const k of ["app", "secrets", "npm", "otp", "scrub"]) {
 		if (over[k] !== undefined) outKeyed[k] = { ...((outKeyed[k] as object | undefined) ?? {}), ...structuredClone(over[k] as object) };
 	}
 	if (overlay.owners !== undefined) {

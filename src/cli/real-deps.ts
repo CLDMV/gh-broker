@@ -7,7 +7,7 @@
  *	@Email: <Shinrai@users.noreply.github.com>
  *	-----
  *	@Last modified by: Nate Corcoran <CLDMV> (Shinrai@users.noreply.github.com)
- *	@Last modified time: 2026-11-28T22:54:18-08:00 (1795935258)
+ *	@Last modified time: 2026-12-01T22:40:28-08:00 (1796193628)
  *	-----
  *	@Copyright: Copyright (c) 2013-2026 Catalyzed Motivation Inc. All rights reserved.
  *
@@ -30,6 +30,8 @@ import { nodeFloorMin, NODE_LINK_DIR, type NodeSourceDeps } from "./system.ts";
 import { distBinMember, distTarballName, expectedSha, latestLts, sha256Hex, verifyExtracted, verifyTarball } from "./node-dist.ts";
 import { SEMVER } from "./upgrade.ts";
 import { stateStore, writeFileAtomic, storeSeed } from "./otp.ts";
+import { ensureStoreDirs, readScrubFile } from "../scrub/store.ts";
+import { writeScrubFile } from "./scrub.ts";
 import { pinner, readOwnedFile, scanConfigFolders, sessionConfigFolders } from "./mcp-config.ts";
 import { tmuxPaneText, tmuxPanes, tmuxSend, tmuxSockets } from "./tmux.ts";
 import { WAIT_UNIT } from "./reconnect.ts";
@@ -213,6 +215,22 @@ export function nodeSourceDeps(log: (m: string) => void): NodeSourceDeps {
 export function realDeps(): CliDeps {
 	let store: ReturnType<typeof stateStore> | undefined;
 	const states = (): ReturnType<typeof stateStore> => (store ??= stateStore({ uid: requireUid(SVC), gid: requireGid(SVC) }));
+	/** The scrub GitHub client root's commands use (lock-clear's live count and the
+	 * marker read/write), built lazily from the config's scrub credential. */
+	async function scrubGithubForRoot(): Promise<import("../scrub/github.ts").ScrubGithub> {
+		const { loadSecretStore } = await import("../secrets.ts");
+		const { Octokit } = await import("@octokit/core");
+		const { scrubGithub } = await import("../scrub/github.ts");
+		const cfg: ConfigLayer = JSON.parse(readFileSync(configPath(), "utf8"));
+		if (!cfg.scrub?.credential || !cfg.scrub?.holdingRepo)
+			throw new Error("config.scrub needs its credential and holdingRepo — the scrub credential is required");
+		const scrub = cfg.scrub as { credential: string; holdingRepo: string };
+		const secrets = loadSecretStore(cfg as never);
+		return scrubGithub(() => new Octokit({ auth: secrets.resolve(scrub.credential) }), scrub.holdingRepo, {
+			timeoutMs: Number(process.env.GH_BROKER_SCRUB_TIMEOUT_MS ?? 10_000)
+		});
+	}
+
 	return {
 		log: (m) => console.log(m),
 		error: (m) => console.error(m),
@@ -244,6 +262,25 @@ export function realDeps(): CliDeps {
 		versions: () => ({ pkg: JSON.parse(readFileSync(join(PKG_ROOT, "package.json"), "utf8")).version, deployed: deployedVersion() }),
 		readState: (path) => states().read(path),
 		writeState: (path, state) => states().write(path, state),
+		// The scrub store commands (src/cli/scrub.ts): the same service-user ownership the OTP
+		// state gets, with the atomic writer at 0600 — and the 0700 store + archive folders
+		// created AND CHOWNED to the service user first, so a first reset (run as root) can't
+		// leave root-owned folders that brick the daemon's own ensure with EPERM.
+		readStore: (path) => readScrubFile(path),
+		writeStore: (path, state, expected, aside) => {
+			// The 0700 archive folder (and the store file's folder, when this call creates it)
+			// go to the service user; the compare-and-swap rides in the writer's beforeRename.
+			ensureStoreDirs(path, { uid: requireUid(SVC), gid: requireGid(SVC) });
+			writeScrubFile(path, state, { uid: requireUid(SVC), gid: requireGid(SVC) }, { expected, ...(aside ? { aside } : {}) });
+		},
+		rename: renameSync,
+		readArchive: (path) => readFileSync(path, "utf8"),
+		// lock-clear's live holding count (design #291 §8): the same read lock_release does,
+		// over the scrub credential, through the same seam the daemon uses.
+		holdingIssueCount: async () => (await scrubGithubForRoot()).holdingIssues(),
+		holdingMarkerRead: async () => (await scrubGithubForRoot()).holdingMarker(),
+		holdingMarkerWrite: async (content, sha) => (await scrubGithubForRoot()).writeHoldingMarker(content, sha),
+		identity: async (fullName) => (await scrubGithubForRoot()).identity(fullName) ?? undefined,
 		storeSeed: (cfg, name, seed) => {
 			const secrets = cfg.secrets?.path || process.env.GH_BROKER_SECRETS || join(configDir(), "secrets.json");
 			const gid = requireGid(SVC);
@@ -350,6 +387,9 @@ export function realDeps(): CliDeps {
 		},
 		sudoUser: () => process.env.SUDO_USER,
 		// Same journal identifier as the daemon (SyslogIdentifier=gh-broker), so `journalctl -t gh-broker` shows both.
-		audit: (entry) => run("systemd-cat", ["--identifier=gh-broker", "--priority=notice"], { input: `${JSON.stringify(entry)}\n` })
+		// The wide entry shape: the daemon-shaped rows (the otp unlock) AND the scrub
+		// rows (the root waive) ride the same journal identifier.
+		audit: (entry: { ts: string; decision: string; by?: string; user?: string; detail?: string }) =>
+			run("systemd-cat", ["--identifier=gh-broker", "--priority=notice"], { input: `${JSON.stringify(entry)}\n` })
 	};
 }

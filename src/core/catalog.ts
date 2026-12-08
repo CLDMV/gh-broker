@@ -25,7 +25,7 @@ import { OTP_ARG, isGated, otpSettings, windowText } from "./otp-policy.ts";
  * injects anything that fetches the same way. Declared here instead of imported from
  * the host module so the library's import graph stays inside src/core/.
  */
-interface CatalogUpstream {
+export interface CatalogUpstream {
 	listToolsFor(token: string): Promise<Tool[]>;
 }
 

@@ -173,16 +173,18 @@ describe("agent remove", () => {
 	};
 
 	it("removes the MCP entry (backup first), the group and the user's lock state, then restarts", async () => {
-		const state = { status: "ok", state: { ...emptyState(), users: { repo: emptyUser(), glmtest: emptyUser() } } };
+		const state = { status: "ok", state: { ...emptyState(), users: { repo: emptyUser(), "other-user": emptyUser() } } };
 		const { d, out, files } = makeDeps({ readState: () => state }, registered.files);
 		expect(await agentCommand("remove", ["repo"], config, d)).toBe(0);
 		expect(JSON.parse(files[claude("repo")])).toEqual({ mcpServers: { x: { command: "npx" } } });
 		expect(files["/home/repo/.claude.json.gh-broker.bak"]).toBeDefined();
 		expect(d.removeGroup).toHaveBeenCalledWith("repo");
+		// The spend covers the scrub seed's marker too (design 291 section 2).
 		expect(d.writeState).toHaveBeenCalledWith("/var/lib/gh-broker/otp-state.json", {
 			version: 1,
 			lastAcceptedStep: Math.floor(NOW / 30000) + 1,
-			users: { glmtest: emptyUser() }
+			users: { "other-user": emptyUser() },
+			scrub: { lastAcceptedStep: Math.floor(NOW / 30000) + 1, users: {} }
 		});
 		expect(d.restart).toHaveBeenCalled();
 		expect(out.join("\n")).toContain("removed the broker entry from /home/repo/.claude.json");

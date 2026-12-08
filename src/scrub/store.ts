@@ -1,0 +1,402 @@
+/**
+ *
+ *	@Project: @cldmv/gh-broker
+ *	@Filename: src/scrub/store.ts
+ *	@Date: 2026-12-01T00:00:00-08:00 (1796112000)
+ *	@Author: Nate Corcoran <CLDMV>
+ *	@Email: <Shinrai@users.noreply.github.com>
+ *	-----
+ *	@Last modified by: Nate Corcoran <CLDMV> (Shinrai@users.noreply.github.com)
+ *	@Last modified time: 2026-12-01T22:21:33-08:00 (1796192493)
+ *	-----
+ *	@Copyright: Copyright (c) 2013-2026 Catalyzed Motivation Inc. All rights reserved.
+ *
+ */
+
+/**
+ * The scrub store (design #291 §3a): scrub-state.json next to the OTP state, plus the
+ * archive folder beside it. The folder is 0700 and the file 0600. Every write is atomic —
+ * a temp file in the same directory, fsync, rename, then fsync of the directory — and the
+ * one store mutex is held across it: a check-decrement-write section runs to completion
+ * before the next one starts, and the write inside is synchronous, so a durable state is
+ * on disk before any upstream call the mutex was held for.
+ *
+ * A corrupt store fails closed for scrub only: read() reports it and the dispatcher
+ * refuses every action, naming `sudo gh-broker scrub reset` as the fix. The store itself
+ * never rewrites the file (the CLI's reset moves it aside and import brings it back), so
+ * tampering can't unlock anything and a broken file survives until the operator acts.
+ */
+
+import {
+	chmodSync,
+	chownSync,
+	closeSync,
+	existsSync,
+	fstatSync,
+	fsyncSync,
+	mkdirSync,
+	openSync,
+	readFileSync,
+	renameSync,
+	statSync,
+	unlinkSync,
+	writeSync
+} from "node:fs";
+import { randomBytes } from "node:crypto";
+import { dirname, join } from "node:path";
+import { SCRUB_DEFAULTS } from "../core/config.ts";
+import {
+	effectiveNow,
+	emptyScrubState,
+	parseScrubState,
+	type ArchivedIssue,
+	type ChainArchive,
+	type ScrubRecord,
+	type ScrubState
+} from "./types.ts";
+import { errnoCode, errMessage, isChainArchive } from "./narrow.ts";
+
+/** The archive folder's name, inside the store's directory (design #291 §3a). */
+export const ARCHIVE_DIR = "archive";
+
+/** The retention window for finished and aborted chains (design #291 §3a Retention: "Finished chains and their archives are kept 30 days"). */
+export const SCRUB_RETENTION_MS = 30 * 24 * 60 * 60 * 1000;
+
+/** What a read returns: the state, or a marker that the file is unusable. */
+export type StoreRead = { ok: true; state: ScrubState } | { ok: false; since: string };
+
+/** How a store file stands for the CLI: ok (parses), missing, or corrupt (refused). */
+export type ScrubFileReading = { status: "ok" | "missing" | "corrupt"; state: ScrubState };
+
+/**
+ * Read a store file. A missing file is the empty state; an unparseable one is "corrupt" —
+ * the daemon fails closed on it and only `scrub reset` rewrites it. A permission problem
+ * reads the same way: the recovery is the same root command (reset moves the file aside
+ * whatever its owner), so an unreadable file never surfaces as a bare EACCES.
+ */
+export function readScrubFile(path: string, read: (path: string, encoding: "utf8") => string = readFileSync): ScrubFileReading {
+	let text: string;
+	try {
+		text = read(path, "utf8");
+	} catch (err) {
+		const code = errnoCode(err);
+		if (code === "ENOENT") return { status: "missing", state: emptyScrubState() };
+		if (code === "EACCES" || code === "EPERM") return { status: "corrupt", state: emptyScrubState() };
+		throw err;
+	}
+	try {
+		const parsed = JSON.parse(text);
+		const state = parseScrubState(parsed);
+		if (state) return { status: "ok", state };
+	} catch {
+		// falls through to corrupt
+	}
+	return { status: "corrupt", state: emptyScrubState() };
+}
+
+/** Identity of one version of the file on disk; any change means re-read. */
+function signature(path: string): string {
+	try {
+		const st = statSync(path);
+		return `${st.ino}:${st.mtimeMs}:${st.size}`;
+	} catch (err) {
+		const code = errnoCode(err);
+		if (code === "ENOENT") return "missing";
+		return `error:${code ?? "unknown"}`;
+	}
+}
+
+/** fsync the directory so the rename itself is durable. */
+function syncDir(dir: string): void {
+	try {
+		const fd = openSync(dir, "r");
+		try {
+			fsyncSync(fd);
+		} finally {
+			closeSync(fd);
+		}
+	} catch {
+		/* best-effort: the file itself is already synced and renamed into place */
+	}
+}
+
+/**
+ * Ensure the scrub store's folders: the archive folder (always the store's own) at mode
+ * 0700, and the store file's folder — but only when this call CREATES it, and only then
+ * mode/owned by us. A folder that already exists may hold other files (the OTP state, or,
+ * with a custom otp.statePath, the config and secrets), and the scrub store must never
+ * change another folder's mode or owner. `owner` hands the folders it touches to the
+ * service user — the CLI runs as root, and without the chown a first reset would leave
+ * them root-owned, so the daemon's own ensure would throw EPERM at every start. The
+ * daemon (the service user) omits it.
+ */
+export function ensureStoreDirs(path: string, owner?: { uid: number; gid: number }): void {
+	const dir = dirname(path);
+	const dedicated = !existsSync(dir);
+	mkdirSync(dir, { recursive: true });
+	if (dedicated) chmodSync(dir, 0o700);
+	mkdirSync(join(dir, ARCHIVE_DIR), { recursive: true });
+	chmodSync(join(dir, ARCHIVE_DIR), 0o700);
+	if (owner) {
+		if (dedicated) chownSync(dir, owner.uid, owner.gid);
+		chownSync(join(dir, ARCHIVE_DIR), owner.uid, owner.gid);
+	}
+}
+
+export class ScrubStore {
+	readonly path: string;
+	readonly archiveDir: string;
+	private readonly now: () => number;
+	/** The cooldown a freshly created store starts with (design #291 §3b). */
+	private readonly cooldownSeconds: number;
+	private sig: string | undefined;
+	private cached: StoreRead | undefined;
+	/** The highest wall time this process has seen, from its own writes and every file it read. */
+	private highWater = 0;
+	/** The one store mutex: sections run strictly in order, and a section's write is synchronous. */
+	private chain: Promise<unknown> = Promise.resolve();
+
+	constructor(path: string, now: () => number = Date.now, cooldownSeconds: number = SCRUB_DEFAULTS.cooldownSeconds) {
+		this.path = path;
+		this.archiveDir = join(dirname(path), ARCHIVE_DIR);
+		this.now = now;
+		this.cooldownSeconds = cooldownSeconds;
+		ensureStoreDirs(path);
+		// The compare-and-swap baseline: the file as it stood when this store was built.
+		this.sig = signature(path);
+	}
+
+	/** The current state, re-read from disk only when the file changed. */
+	read(): StoreRead {
+		const sig = signature(this.path);
+		if (this.cached && sig === this.sig) return this.cached;
+		this.sig = sig;
+		this.cached = this.load(sig);
+		return this.cached;
+	}
+
+	private load(sig: string): StoreRead {
+		if (sig === "missing") {
+			// A fresh store starts its cooldown at creation (design #291 §3b): it is recorded
+			// here and persisted by the first write, so no reservation can start inside it.
+			const now = this.now();
+			return { ok: true, state: { ...emptyScrubState(now), cooldownUntilMs: now + this.cooldownSeconds * 1000 } };
+		}
+		let state: ScrubState | undefined;
+		let why = "unexpected shape";
+		try {
+			state = parseScrubState(JSON.parse(readFileSync(this.path, "utf8")));
+		} catch (err) {
+			why = errMessage(err);
+		}
+		if (state) {
+			this.highWater = Math.max(this.highWater, state.clockFloorMs);
+			return { ok: true, state };
+		}
+		const since = new Date(this.now()).toISOString();
+		// Scrub-only fail closed (design #291 §3a): name the fix, never rewrite the file here.
+		console.error(
+			`gh-broker: scrub state file ${this.path} is unreadable or corrupt (${why}); failing closed: every scrub action is refused until "sudo gh-broker scrub reset" moves it aside ("sudo gh-broker scrub import" brings it back)`
+		);
+		return { ok: false, since };
+	}
+
+	/**
+	 * Run `fn` under the store mutex. Every read-modify-write the dispatcher does — check,
+	 * decrement, durable write — runs inside one of these, and the write inside is
+	 * synchronous, so the mutex is held across it (design #291 §3). Sections are serialized
+	 * across awaits; a section that throws doesn't wedge the mutex.
+	 */
+	run<T>(fn: () => T | Promise<T>): Promise<T> {
+		const next = this.chain.then(fn, fn);
+		this.chain = next.catch(() => {});
+		return next;
+	}
+
+	/**
+	 * Persist `state` atomically (0600), with the clock floor advanced to the highest wall
+	 * time seen. On success the cache holds the new state; on failure the error is thrown,
+	 * so the caller can refuse anything that depended on the write having landed.
+	 *
+	 * The write is a compare-and-swap: the file this store last read is the only thing it
+	 * may replace. A CLI `scrub reset`/`import` that landed since the read is never
+	 * clobbered — the write refuses, and the cache is dropped, so the next read serves the
+	 * file that is actually there (the service re-reads at the start of every section).
+	 */
+	write(state: ScrubState): void {
+		if (signature(this.path) !== this.sig) {
+			this.cached = undefined;
+			throw new Error(
+				`scrub state at ${this.path} changed since it was last read (a reset or import landed); nothing was written, re-read and retry`
+			);
+		}
+		// The state as it stood before this write: a failed write restores it, so no unsaved
+		// state is ever visible through read() (the file is unchanged — the rename either
+		// landed, or nothing else moved).
+		const previous = this.cached;
+		// The floor never goes back: the highest wall time this process has seen (from its own
+		// writes and every file it read) is what the file carries forward (design #291 §3a).
+		const floor = Math.max(state.clockFloorMs, this.highWater, this.now());
+		this.highWater = floor;
+		const stamped = { ...state, clockFloorMs: floor };
+		this.cached = { ok: true, state: stamped };
+		const tmp = `${this.path}.tmp-${process.pid}-${randomBytes(6).toString("hex")}`;
+		let written: string;
+		try {
+			const fd = openSync(tmp, "wx", 0o600);
+			try {
+				writeSync(fd, `${JSON.stringify(stamped, null, "\t")}\n`);
+				fsyncSync(fd);
+				// The signature of this file, taken now: the rename keeps its inode and mtime.
+				const st = fstatSync(fd);
+				written = `${st.ino}:${st.mtimeMs}:${st.size}`;
+			} finally {
+				closeSync(fd);
+			}
+			renameSync(tmp, this.path);
+		} catch (err) {
+			try {
+				unlinkSync(tmp);
+			} catch {
+				/* the temp file was never created */
+			}
+			this.cached = previous; // nothing unsaved is visible: the pre-write state is what read() serves
+			this.sig = signature(this.path); // the file is unchanged, so this stays the CAS baseline
+			throw new Error(`scrub state could not be saved to ${this.path}: ${errMessage(err)}`, { cause: err });
+		}
+		this.sig = written;
+		syncDir(dirname(this.path));
+	}
+
+	/** The effective now for expiry and cooldown checks: the larger of the floor and now. */
+	effectiveNow(state: ScrubState): number {
+		return effectiveNow(state, this.now());
+	}
+
+	/** The per-chain issue archive's path (design #291 §3a): archive/<encoded chain>.json
+	 * beside the store. The chain name is percent-encoded so "a-b/c" and "a/b-c" cannot
+	 * collide and no slash reaches the filesystem. */
+	archivePath(chainName: string): string {
+		return join(this.archiveDir, `${encodeURIComponent(chainName)}.json`);
+	}
+
+	/**
+	 * Append one archived issue to the chain's archive file (design #291 §4c, holding_delete):
+	 * a read-modify-write over the whole file, 0600, atomic like the store's own write.
+	 * Runs under the store mutex (the caller's section), so two holding_deletes of one
+	 * chain cannot interleave.
+	 */
+	appendArchive(chainName: string, issue: ArchivedIssue): void {
+		const path = this.archivePath(chainName);
+		// The archive is the only copy of deleted issues: a file that exists but cannot be
+		// read is a failure (like readArchive), never silently replaced. Only a missing
+		// file starts a fresh archive.
+		let archive: ChainArchive = { version: 1, chain: chainName, issues: [] };
+		try {
+			const raw = readFileSync(path, "utf8");
+			const parsed: unknown = JSON.parse(raw);
+			if (!isChainArchive(parsed)) throw new Error("not an archive file");
+			archive = parsed;
+		} catch (err) {
+			if (errnoCode(err) !== "ENOENT") throw new Error(`the chain's archive at ${path} is unreadable: ${errMessage(err)}`, { cause: err });
+		}
+		archive.issues = [...archive.issues.filter((i) => i.originalNumber !== issue.originalNumber), issue];
+		const tmp = `${path}.tmp-${process.pid}-${randomBytes(6).toString("hex")}`;
+		try {
+			const fd = openSync(tmp, "wx", 0o600);
+			try {
+				writeSync(fd, `${JSON.stringify(archive, null, "\t")}\n`);
+				fsyncSync(fd);
+			} finally {
+				closeSync(fd);
+			}
+			renameSync(tmp, path);
+		} catch (err) {
+			try {
+				unlinkSync(tmp);
+			} catch {
+				/* the temp file was never created */
+			}
+			throw new Error(`the chain's archive could not be saved to ${path}: ${errMessage(err)}`, { cause: err });
+		}
+		syncDir(this.archiveDir);
+	}
+
+	/** The chain's archive, or undefined when there is none. A corrupt archive is an error. */
+	readArchive(chainName: string): ChainArchive | undefined {
+		try {
+			const parsed: unknown = JSON.parse(readFileSync(this.archivePath(chainName), "utf8"));
+			if (!isChainArchive(parsed)) throw new Error("not an archive file");
+			return parsed;
+		} catch (err) {
+			if (errnoCode(err) === "ENOENT") return undefined;
+			throw new Error(`the chain's archive at ${this.archivePath(chainName)} is unreadable: ${errMessage(err)}`, { cause: err });
+		}
+	}
+
+	/**
+	 * Prune the chains past the retention window (design #291 §3a Retention: finished
+	 * chains and their archives are kept 30 days): a `finished` chain ages from
+	 * `finishedAt`, an `aborted` one from `abortedAt`, both measured against the store's
+	 * effective now (the clock floor included). The chain record and its archive file go
+	 * together; an unfinished chain, and a terminal one whose stamp is missing or
+	 * unparseable (a hand-edited store), are kept — nothing is pruned on a guess. Runs
+	 * under the store mutex and writes only when something was pruned; the archives are
+	 * unlinked only after that write landed, so a failed write never orphans a kept
+	 * chain's archive. Returns what went, for the audit.
+	 */
+	async prune(): Promise<Array<{ scrubId: string; chain: string }>> {
+		return this.run(() => {
+			const read = this.read();
+			if (!read.ok) return [];
+			const now = effectiveNow(read.state, this.now());
+			const pruned: Array<{ scrubId: string; chain: string }> = [];
+			const archives: string[] = [];
+			const scrubs: Record<string, ScrubRecord> = {};
+			let changed = false;
+			for (const [id, scrub] of Object.entries(read.state.scrubs)) {
+				const kept = scrub.chains.filter((c) => {
+					const stamp = c.phase === "finished" ? c.finishedAt : c.phase === "aborted" ? c.abortedAt : null;
+					const at = stamp === null ? NaN : Date.parse(stamp);
+					// An aborted chain whose issues are still IN HOLDING is the only record of
+					// them (design #291 §4b: retire keeps the holding issues for a later
+					// cycle) — it never prunes, however old it is (round-3 item 1). A finished
+					// chain's issues are all restored or rebuilt; its record goes at 30 days.
+					const holdsIssues = c.phase === "aborted" && Object.values(c.movedOut).some((m) => m.resolution === "in-holding");
+					if (holdsIssues) return true;
+					if (!Number.isFinite(at) || now - at <= SCRUB_RETENTION_MS) return true;
+					pruned.push({ scrubId: id, chain: c.oldName });
+					archives.push(c.oldName);
+					return false;
+				});
+				if (kept.length !== scrub.chains.length) {
+					changed = true;
+					scrubs[id] = { ...scrub, chains: kept };
+				} else {
+					scrubs[id] = scrub;
+				}
+			}
+			if (changed) this.write({ ...read.state, scrubs });
+			// An archive is unlinked only when no chain left in the state references its
+			// chain's name (round-3 item 6): a second cycle's live chain at the same repo
+			// name appends to the same file, and the pruned cycle's sweep must not take it.
+			for (const name of archives) {
+				const taken = Object.values(scrubs).some((s) => s.chains.some((c) => c.oldName.toLowerCase() === name.toLowerCase()));
+				if (taken) continue;
+				this.removeArchive(name);
+			}
+			return pruned;
+		});
+	}
+
+	/** Remove a pruned chain's archive file. Best-effort: a missing file is fine; anything
+	 * else is logged — the archive's loss is bounded by the retention window either way. */
+	private removeArchive(chainName: string): void {
+		try {
+			unlinkSync(this.archivePath(chainName));
+		} catch (err) {
+			if (errnoCode(err) !== "ENOENT")
+				console.error(`gh-broker: the pruned chain's archive at ${this.archivePath(chainName)} could not be removed (${errMessage(err)})`);
+		}
+	}
+}
