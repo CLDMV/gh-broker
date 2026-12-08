@@ -7,7 +7,7 @@
  *	@Email: <Shinrai@users.noreply.github.com>
  *	-----
  *	@Last modified by: Nate Corcoran <CLDMV> (Shinrai@users.noreply.github.com)
- *	@Last modified time: 2026-11-28T22:54:21-08:00 (1795935261)
+ *	@Last modified time: 2026-12-01T22:40:30-08:00 (1796193630)
  *	-----
  *	@Copyright: Copyright (c) 2013-2026 Catalyzed Motivation Inc. All rights reserved.
  *
@@ -27,6 +27,10 @@ import { buildCatalog } from "./catalog.ts";
 import { permissivePolicy } from "./manifest.ts";
 import { startServer } from "./server.ts";
 import { resolveConfigPath } from "./paths.ts";
+import { Octokit } from "@octokit/core";
+import { repoIdentity } from "./core/verbs/scrub/repo-id.ts";
+import { createScrub } from "./scrub/setup.ts";
+import { splitPerAgentTools } from "./server.ts";
 
 function argConfig(): string {
 	const i = process.argv.indexOf("--config");
@@ -109,10 +113,42 @@ async function main(): Promise<void> {
 	// writes today's exact audit fields; the enqueue row stays inside the service.
 	const gate = new OtpGate(config, secrets);
 	const ghcr = new GhcrService(config.ghcr, secrets, { onJobDone: (entry) => audit(entry) });
-	const router = new Router(config, secrets, upstream, appAuth, gate, ghcr);
+	// The scrub integration (design #291 §1): wired once here — the service over its store
+	// (the config's cooldown), and the availability closure the router and catalog read.
+	// The id resolution is a set of GitHub reads, so it runs in the BACKGROUND after the
+	// sockets are up (repos in parallel, each bounded so a black-holed network cannot hang
+	// startup): until it lands scrub is unavailable with "resolving repo ids", and
+	// afterwards the service works by the resolved ids (design #291 §3). Fails closed: an
+	// unresolved name, unstored credential, undecodable seed or an unusable state folder
+	// leaves scrub unavailable with the reason, never a daemon that won't start.
+	const scrubWiring = createScrub(config, secrets, async (fullName) => {
+		// The id seam's daemon implementation: a GET through the scrub credential (the only
+		// credential kind the scrub calls use).
+		const octokit = new Octokit({ auth: secrets.resolve(config.scrub!.credential) });
+		const idTimeoutMs = Number(process.env.GH_BROKER_SCRUB_ID_TIMEOUT_MS ?? 10_000);
+		return (await repoIdentity(octokit, fullName, { signal: AbortSignal.timeout(idTimeoutMs) }))?.id;
+	});
+	const router = new Router(
+		config,
+		secrets,
+		upstream,
+		appAuth,
+		gate,
+		ghcr,
+		undefined,
+		scrubWiring.service,
+		config.scrub ? scrubWiring.listingProblem : undefined
+	);
 	// The availability facts over the store (design §2a's capability object): ref presence
-	// plus the OTP setup check, which decodes the stored seed and so stays host-side.
-	const capability = { has: (ref: string) => secrets.has(ref), otpProblem: () => otpSetupProblem(config, secrets) };
+	// plus the OTP setup check, which decodes the stored seed and so stays host-side — and,
+	// for scrub, the STATIC facts only (design #291 §3): the catalog is built once, before
+	// the background id check lands, and no tools/list_changed follows it, so the id state
+	// must never gate the listing. It gates the calls, inside the service.
+	const capability = {
+		has: (ref: string) => secrets.has(ref),
+		otpProblem: () => otpSetupProblem(config, secrets),
+		...(config.scrub ? { scrubProblem: scrubWiring.listingProblem } : {})
+	};
 	// The daemon picks the permissive policy explicitly (design #175 §2h): config.json keeps
 	// today's authority, so a config that widens a manifest tool's mode or turns off its OTP
 	// gate is served as configured — never refused — but each such fact warns here at startup.
@@ -131,7 +167,14 @@ async function main(): Promise<void> {
 		log: (message) => console.error(message),
 		unavailable: (rule) => unavailableReason(rule, config, capability)
 	});
-	const agents = await startServer(config, router, catalog);
+	// The scrub tool is served per agent (design #291 §1): split out of the shared catalog
+	// and appended only on the sockets of the users config.scrub.agents lists. When scrub is
+	// unavailable the catalog already omits it, so the extras list is empty.
+	const { shared: sharedCatalog, extraToolsFor } = splitPerAgentTools(catalog, config.scrub?.agents);
+	const agents = await startServer(config, router, sharedCatalog, { extraToolsFor });
+	// The sockets are up: the id check settles in the background, so it can never block
+	// another tool's first call. It never throws.
+	void scrubWiring.settleIds();
 	console.log(
 		JSON.stringify({
 			ts: new Date().toISOString(),

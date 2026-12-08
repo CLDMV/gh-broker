@@ -7,7 +7,7 @@
  *	@Email: <Shinrai@users.noreply.github.com>
  *	-----
  *	@Last modified by: Nate Corcoran <CLDMV> (Shinrai@users.noreply.github.com)
- *	@Last modified time: 2026-11-28T22:54:19-08:00 (1795935259)
+ *	@Last modified time: 2026-12-01T22:21:31-08:00 (1796192491)
  *	-----
  *	@Copyright: Copyright (c) 2013-2026 Catalyzed Motivation Inc. All rights reserved.
  *
@@ -121,6 +121,55 @@ export interface OtpConfig {
 	statePath?: string;
 }
 
+/**
+ * One configured workflow a scrub session may dispatch (design #291 §7): the repo,
+ * workflow, phase and input allowlist are the config's — a call can never name a workflow
+ * or an input the config doesn't list.
+ */
+export interface ScrubDispatchEntry {
+	/** The repo to dispatch in; the placeholder "<session>" means the session repo. */
+	repo: string;
+	/** The workflow file name. */
+	workflow: string;
+	/** The chain phase the entry runs in. */
+	phase: "walked" | "actions-on";
+	/** The dispatch input that names the session repo, or null when there is none. */
+	repoInput: string | null;
+	/** The allowlisted values per input name; an input outside its allowlist refuses the dispatch. */
+	inputs: Record<string, string[]>;
+}
+
+/**
+ * The repo-scrub integration (design #291 §7). Optional: without it the scrub tool is
+ * unavailable and nothing else changes. Credential and seed are required refs; the id
+ * fields resolve at startup (unresolvable ones make scrub unavailable — see
+ * availability.ts). Every numeric field is a positive integer.
+ */
+export interface ScrubConfig {
+	/** The agent users the scrub tool is served to (per-agent catalog). */
+	agents: string[];
+	/** Credential reference (e.g. "cred:scrub-pat") for the scrub-only PAT. */
+	credential: string;
+	/** Credential reference (e.g. "cred:scrub-otp-seed") for the separate scrub TOTP seed. */
+	otpSeed: string;
+	/** The holding repo (owner/name) the issues move through. Required. */
+	holdingRepo: string;
+	/** Repos the scrub may never touch (owner/name), resolved to ids at startup. Required. */
+	protectedRepos: string[];
+	pacingSeconds?: number;
+	hourlyWriteCap?: number;
+	marginPercent?: number;
+	minSeconds?: number;
+	onboardingAllowanceSeconds?: number;
+	maxSeconds?: number;
+	maxOps?: number;
+	/** How long a reservation is held pending. Default 900 (15 minutes). */
+	reservationSeconds?: number;
+	/** How long the slot stays claimed after a lapse, void, consume or cancel. Default 120. */
+	cooldownSeconds?: number;
+	dispatch?: ScrubDispatchEntry[];
+}
+
 export interface Config {
 	/**
 	 * "agents:<abs dir>", e.g. "agents:/run/gh-broker/agents": one socket per registered agent
@@ -153,11 +202,21 @@ export interface Config {
 	ghcr?: GhcrConfig;
 	/** Optional OTP gate for risky tools (src/otp/). */
 	otp?: OtpConfig;
+	/** Optional repo-scrub integration (design #291). */
+	scrub?: ScrubConfig;
 }
 
 /** Who made a call: the agent user whose socket it arrived on. */
 export interface Caller {
 	user: string;
+	/**
+	 * The broker connection's own random id, assigned when the socket connection was
+	 * accepted (src/server.ts) and never returned to the agent. A scrub call that consumes
+	 * a reservation is bound to it (design #291 §3b); every other call ignores it.
+	 * Optional: hosts that don't track connections omit it, and a consuming scrub call
+	 * without one is refused.
+	 */
+	connection?: string;
 }
 
 /** Resolves a "cred:<name>" reference to a token, never logging it. */
@@ -176,7 +235,9 @@ export interface TokenRequest {
 	person: string;
 	owner?: string;
 	mode: Mode;
-	kind: "github" | "ghcr" | "npm";
+	/** "scrub" is the scrub-only PAT (config.scrub.credential, design #291 §7) — not
+	 * per-owner and not mode-scoped, like the npm token. */
+	kind: "github" | "ghcr" | "npm" | "scrub";
 	/** The call's cancellation signal (design #175 §2b), for resolvers that fetch. The
 	 * daemon's resolver ignores it (its store reads are local). */
 	signal?: AbortSignal;
@@ -214,8 +275,10 @@ export interface AuditEntry {
 	decision: "forward" | "custom" | "augment" | "deny" | "error";
 	ok?: boolean;
 	detail?: string;
-	/** OTP gate outcome, on gated and hard-locked calls (src/otp/gate.ts). */
-	otp?: "window" | "opened" | "refused" | "locked" | "hard-locked" | "lockout" | "hard-lock";
+	/** OTP gate outcome, on gated and hard-locked calls (src/otp/gate.ts). "single-use" is
+	 * the scrub tool's own gate (design #291 §2): one code from the separate SCRUB seed,
+	 * spent at once, never a window. */
+	otp?: "window" | "opened" | "refused" | "locked" | "hard-locked" | "lockout" | "hard-lock" | "single-use";
 	/** When a window opened by this call closes, or when a short lockout started by it ends. */
 	until?: string;
 	/** Window id (an HMAC of the code under a per-process key), for window/opened. Never the code. */
@@ -245,7 +308,7 @@ export interface AuditSink {
 }
 
 /** The audit fields a gated (or hard-locked) call adds to its log line (src/otp/gate.ts). */
-export type OtpOutcome = "window" | "opened" | "refused" | "locked" | "hard-locked";
+export type OtpOutcome = "window" | "opened" | "refused" | "locked" | "hard-locked" | "single-use";
 
 export interface OtpAudit {
 	otp: OtpOutcome;
@@ -279,6 +342,12 @@ export interface OtpGate {
 	hardLockRefusal(user: string): OtpRefusal | undefined;
 	/** Check a gated call's code; throws OtpRefusal when the code is refused. */
 	authorize(tool: string, code: unknown, user: string): OtpAudit;
+	/**
+	 * The scrub tool's own single-use gate (design #291 §2), against the separate scrub
+	 * seed: one code, spent at once, no window. Optional on the seam — a host without the
+	 * scrub integration's gate omits it, and the scrub dispatcher refuses fail closed.
+	 */
+	authorizeOnce?(tool: string, code: unknown, user: string, notBefore: number): OtpAudit;
 	/** The otp_status payload for a user. */
 	status(user: string): unknown;
 }

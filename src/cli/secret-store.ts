@@ -7,7 +7,7 @@
  *	@Email: <Shinrai@users.noreply.github.com>
  *	-----
  *	@Last modified by: Nate Corcoran <CLDMV> (Shinrai@users.noreply.github.com)
- *	@Last modified time: 2026-11-28T22:54:18-08:00 (1795935258)
+ *	@Last modified time: 2026-12-01T22:21:30-08:00 (1796192490)
  *	-----
  *	@Copyright: Copyright (c) 2013-2026 Catalyzed Motivation Inc. All rights reserved.
  *
@@ -98,6 +98,12 @@ export function referencedCredNames(config: ConfigLayer): string[] {
 	if (config.app) add(config.app.privateKey);
 	if (config.npm) add(config.npm.token);
 	if (config.otp) add(config.otp.seed);
+	// The scrub integration (design #291 §7): the scrub-only PAT and the separate scrub
+	// seed, so the installer offers to set them up like every other credential.
+	if (config.scrub) {
+		add(config.scrub.credential);
+		add(config.scrub.otpSeed);
+	}
 	for (const owner of Object.values(config.ghcr?.owners ?? {})) add(owner.credential);
 	return [...names];
 }
@@ -105,8 +111,8 @@ export function referencedCredNames(config: ConfigLayer): string[] {
 /**
  * The referenced cred names that are OPTIONAL: the broker hides the tools that need them
  * when they aren't stored (src/availability.ts) instead of refusing to start, so the
- * installer may skip them: the npm token and the GHCR credentials. The owners' PATs and
- * the App key stay required.
+ * installer may skip them: the npm token, the GHCR credentials and the scrub PAT. The
+ * owners' PATs and the App key stay required.
  */
 export function optionalCredNames(config: ConfigLayer): string[] {
 	const names: string[] = [];
@@ -115,6 +121,7 @@ export function optionalCredNames(config: ConfigLayer): string[] {
 	};
 	add(config.npm?.token);
 	for (const owner of Object.values(config.ghcr?.owners ?? {})) add(owner.credential);
+	if (config.scrub) add(config.scrub.credential);
 	return names;
 }
 

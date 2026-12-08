@@ -7,18 +7,38 @@
  *	@Email: <Shinrai@users.noreply.github.com>
  *	-----
  *	@Last modified by: Nate Corcoran <CLDMV> (Shinrai@users.noreply.github.com)
- *	@Last modified time: 2026-11-28T22:54:19-08:00 (1795935259)
+ *	@Last modified time: 2026-12-01T22:21:31-08:00 (1796192491)
  *	-----
  *	@Copyright: Copyright (c) 2013-2026 Catalyzed Motivation Inc. All rights reserved.
  *
  */
 
-import type { Config, Mode, ToolRule } from "./types.ts";
+import type { Config, Mode, ScrubConfig, ToolRule } from "./types.ts";
 import { parseGhcrConfig } from "./verbs/ghcr/config.ts";
 import { OTP_STATUS } from "./otp-policy.ts";
+import { SCRUB_TOOL } from "./verbs/scrub/actions.ts";
+import { isAgentUser } from "./agents.ts";
 import { deniedReason } from "./denylist.ts";
 
 const MODES: readonly Mode[] = ["read", "write"];
+
+/**
+ * config.scrub's numeric defaults (design #291 §7): the reservation is held 15 minutes, a
+ * lapse/void/consume/cancel keeps the slot claimed for 120 s, and the session-length
+ * formula's knobs match the design's worked example. The required refs (credential,
+ * otpSeed) and the agent list have no defaults — validation refuses their absence.
+ */
+export const SCRUB_DEFAULTS = {
+	pacingSeconds: 2,
+	hourlyWriteCap: 500,
+	marginPercent: 25,
+	minSeconds: 900,
+	onboardingAllowanceSeconds: 1800,
+	maxSeconds: 21600,
+	maxOps: 10000,
+	reservationSeconds: 900,
+	cooldownSeconds: 120
+} as const;
 
 /**
  * The library half of a parsed config: everything {@link parseConfigLib} validates. The
@@ -64,6 +84,15 @@ export function parseConfigLib(raw: unknown, host: { afterApp?: () => void; afte
 			if (o.otp === true) throw new Error(`config.tools[${i}] ("${OTP_STATUS}"): can't be gated (otp: true)`);
 			if (o.enabled === false) throw new Error(`config.tools[${i}] ("${OTP_STATUS}"): can't be disabled (enabled: false)`);
 			if (!custom) throw new Error(`config.tools[${i}] ("${OTP_STATUS}"): must be custom: true`);
+		}
+		if (o.name === SCRUB_TOOL) {
+			// scrub runs its own single-use OTP gate (design #291 §1): a generic gate here would
+			// turn a scrub code into a general 5-minute window, so no otp setting is accepted.
+			if (o.otp !== undefined)
+				throw new Error(
+					`config.tools[${i}] ("${SCRUB_TOOL}"): can't be gated — any "otp" setting is refused (scrub runs its own single-use OTP)`
+				);
+			if (!custom) throw new Error(`config.tools[${i}] ("${SCRUB_TOOL}"): must be custom: true`);
 		}
 		return {
 			name: o.name,
@@ -151,7 +180,100 @@ export function parseConfigLib(raw: unknown, host: { afterApp?: () => void; afte
 		...(app ? { app } : {}),
 		...(defaultOwner ? { defaultOwner } : {}),
 		...(npm ? { npm } : {}),
-		...(c.ghcr !== undefined ? { ghcr: parseGhcrConfig(c.ghcr) } : {})
+		...(c.ghcr !== undefined ? { ghcr: parseGhcrConfig(c.ghcr) } : {}),
+		...(c.scrub !== undefined ? { scrub: parseScrubConfig(c.scrub) } : {})
+	};
+}
+
+const isPositiveInt = (v: unknown): v is number => typeof v === "number" && Number.isSafeInteger(v) && v > 0;
+
+/**
+ * Validate config.scrub (design #291 §7). Refused: any empty `agents`, a missing or
+ * non-"cred:" `credential` or `otpSeed`, a `dispatch` entry without an input allowlist,
+ * and a missing `holdingRepo` or `protectedRepos` — both are required, since an
+ * unprotected repo would fail open exactly where protection matters. Names that can't be
+ * resolved to repo ids make scrub unavailable instead (availability.ts). Omitted numeric
+ * fields take {@link SCRUB_DEFAULTS}.
+ */
+export function parseScrubConfig(raw: unknown): ScrubConfig {
+	if (typeof raw !== "object" || raw === null || Array.isArray(raw)) throw new Error("config.scrub: must be an object");
+	const s = raw as Record<string, unknown>;
+
+	if (!Array.isArray(s.agents) || s.agents.length === 0) throw new Error("config.scrub.agents: must be a non-empty array of agent users");
+	const agents = s.agents.map((a, i) => {
+		if (typeof a !== "string" || !isAgentUser(a))
+			throw new Error(`config.scrub.agents[${i}]: must be an agent user name (see "sudo gh-broker agent add")`);
+		return a;
+	});
+
+	if (typeof s.credential !== "string" || !s.credential.startsWith("cred:"))
+		throw new Error('config.scrub.credential: must be a "cred:<name>" ref');
+	if (typeof s.otpSeed !== "string" || !s.otpSeed.startsWith("cred:")) throw new Error('config.scrub.otpSeed: must be a "cred:<name>" ref');
+	if (s.otpSeed === s.credential)
+		throw new Error("config.scrub.otpSeed: must be a separate credential from scrub.credential (the scrub seed is its own seed)");
+
+	// Both are required: the holding repo is where the issues move through, and an
+	// unlisted-but-unprotected repo would fail open exactly where protection matters.
+	if (typeof s.holdingRepo !== "string" || !/^[^/\s]+\/[^/\s]+$/.test(s.holdingRepo)) {
+		throw new Error('config.scrub.holdingRepo: required, "owner/name"');
+	}
+	if (!Array.isArray(s.protectedRepos) || !s.protectedRepos.every((r) => typeof r === "string" && /^[^/\s]+\/[^/\s]+$/.test(r))) {
+		throw new Error('config.scrub.protectedRepos: required, an array of "owner/name" strings');
+	}
+
+	const numbers = { ...SCRUB_DEFAULTS } as Record<string, number>;
+	for (const key of Object.keys(SCRUB_DEFAULTS) as Array<keyof typeof SCRUB_DEFAULTS>) {
+		if (s[key] === undefined) continue;
+		if (!isPositiveInt(s[key])) throw new Error(`config.scrub.${key}: must be a positive integer`);
+		numbers[key] = s[key] as number;
+	}
+
+	let dispatch: ScrubConfig["dispatch"];
+	if (s.dispatch !== undefined) {
+		if (!Array.isArray(s.dispatch)) throw new Error("config.scrub.dispatch: must be an array of entries");
+		dispatch = s.dispatch.map((e, i) => {
+			if (typeof e !== "object" || e === null) throw new Error(`config.scrub.dispatch[${i}]: must be an object`);
+			const d = e as Record<string, unknown>;
+			if (typeof d.repo !== "string" || !d.repo)
+				throw new Error(`config.scrub.dispatch[${i}].repo: required ("owner/name" or "<session>")`);
+			if (typeof d.workflow !== "string" || !d.workflow)
+				throw new Error(`config.scrub.dispatch[${i}].workflow: required (the workflow file name)`);
+			if (d.phase !== "walked" && d.phase !== "actions-on") {
+				throw new Error(`config.scrub.dispatch[${i}].phase: must be "walked" or "actions-on"`);
+			}
+			if (d.repoInput !== null && typeof d.repoInput !== "string") {
+				throw new Error(`config.scrub.dispatch[${i}].repoInput: must be the input name that takes the session repo, or null`);
+			}
+			// The allowlist is the point of the entry: an input the config doesn't allowlist can
+			// never be dispatched, so an entry without one is refused outright.
+			if (typeof d.inputs !== "object" || d.inputs === null || Array.isArray(d.inputs) || Object.keys(d.inputs).length === 0) {
+				throw new Error(`config.scrub.dispatch[${i}].inputs: must be a non-empty object allowlisting each input's values`);
+			}
+			const inputs: Record<string, string[]> = {};
+			for (const [name, values] of Object.entries(d.inputs)) {
+				if (!Array.isArray(values) || values.length === 0 || !values.every((v) => typeof v === "string")) {
+					throw new Error(`config.scrub.dispatch[${i}].inputs.${name}: must be a non-empty array of allowed strings`);
+				}
+				inputs[name] = [...values];
+			}
+			return {
+				repo: d.repo,
+				workflow: d.workflow,
+				phase: d.phase,
+				repoInput: d.repoInput as string | null,
+				inputs
+			};
+		});
+	}
+
+	return {
+		agents,
+		credential: s.credential,
+		otpSeed: s.otpSeed,
+		holdingRepo: s.holdingRepo as string,
+		protectedRepos: s.protectedRepos as string[],
+		...numbers,
+		...(dispatch ? { dispatch } : {})
 	};
 }
 

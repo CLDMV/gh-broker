@@ -1,0 +1,63 @@
+/**
+ *
+ *	@Project: @cldmv/gh-broker
+ *	@Filename: src/core/verbs/scrub/repo-id.ts
+ *	@Date: 2026-12-01T00:00:00-08:00 (1796112000)
+ *	@Author: Nate Corcoran <CLDMV>
+ *	@Email: <Shinrai@users.noreply.github.com>
+ *	-----
+ *	@Last modified by: Nate Corcoran <CLDMV> (Shinrai@users.noreply.github.com)
+ *	@Last modified time: 2026-12-01T22:00:00-08:00 (1796191200)
+ *	-----
+ *	@Copyright: Copyright (c) 2013-2026 Catalyzed Motivation Inc. All rights reserved.
+ *
+ */
+
+/**
+ * The scrub identity read (design #291 §3): repos are identified by their numeric id,
+ * never by name, so the config's protected and holding repos are resolved to ids when the
+ * config loads. Pure: the Octokit client is injected, nothing here touches a store.
+ */
+
+import type { Octokit } from "@octokit/core";
+
+/** Split "owner/name" (or return undefined when the shape is wrong). */
+export function splitFullName(fullName: string): { owner: string; repo: string } | undefined {
+	const m = /^([^/\s]+)\/([^/\s]+)$/.exec(fullName.trim());
+	return m ? { owner: m[1]!, repo: m[2]! } : undefined;
+}
+
+/** One repo's identity as GitHub reports it: the numeric id and the canonical full_name. */
+export interface RepoIdentity {
+	id: number;
+	fullName: string;
+}
+
+/**
+ * GET the repo by name and return its identity, or undefined when there is no such repo
+ * (404 — the name is free). A redirect (the name was renamed) still returns the repo: the
+ * id is the identity that matters here; the canonical-name check against the request is
+ * the chain's own concern (design #291 §3). Any other failure propagates. `signal` bounds
+ * the request — a black-holed network must not hang the startup that runs this.
+ */
+export async function repoIdentity(
+	octokit: Octokit,
+	fullName: string,
+	opts: { signal?: AbortSignal } = {}
+): Promise<RepoIdentity | undefined> {
+	const parsed = splitFullName(fullName);
+	if (!parsed) return undefined;
+	try {
+		const res = await octokit.request("GET /repos/{owner}/{repo}", {
+			owner: parsed.owner,
+			repo: parsed.repo,
+			...(opts.signal ? { signal: opts.signal } : {})
+		});
+		const data = res.data as { id?: unknown; full_name?: unknown };
+		if (typeof data.id !== "number") return undefined;
+		return { id: data.id, fullName: typeof data.full_name === "string" ? data.full_name : fullName };
+	} catch (err) {
+		if ((err as { status?: number }).status === 404) return undefined;
+		throw err;
+	}
+}

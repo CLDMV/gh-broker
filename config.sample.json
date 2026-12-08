@@ -34,5 +34,43 @@
 				"images": ["your-image", "your-image-worker-*"]
 			}
 		}
+	},
+	"scrub": {
+		"agents": ["your-agent"],
+		"credential": "cred:your-org-scrub-pat",
+		"otpSeed": "cred:your-org-scrub-otp-seed",
+		"holdingRepo": "your-org/your-holding",
+		"protectedRepos": ["your-org/your-infra", "your-org/your-holding"],
+		"pacingSeconds": 2,
+		"hourlyWriteCap": 500,
+		"marginPercent": 25,
+		"minSeconds": 900,
+		"onboardingAllowanceSeconds": 1800,
+		"maxSeconds": 21600,
+		"maxOps": 10000,
+		"reservationSeconds": 900,
+		"cooldownSeconds": 120,
+		"dispatch": [
+			{
+				"repo": "your-org/your-infra",
+				"workflow": "org-onboarding.yml",
+				"phase": "walked",
+				"repoInput": "repos",
+				"inputs": {
+					"dry_run": ["true", "false"]
+				}
+			},
+			{
+				"repo": "<session>",
+				"workflow": "sync-release-notes.yml",
+				"phase": "actions-on",
+				"repoInput": null,
+				"inputs": {
+					"create_missing_releases": ["true"],
+					"publish_drafts": ["true", "false"],
+					"create_missing_tags": ["true", "false"]
+				}
+			}
+		]
 	}
 }

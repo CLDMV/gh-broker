@@ -379,6 +379,11 @@
 			"name": "otp_status",
 			"mode": "read",
 			"custom": true
+		},
+		{
+			"name": "scrub",
+			"mode": "write",
+			"custom": true
 		}
 	],
 	"otp": {

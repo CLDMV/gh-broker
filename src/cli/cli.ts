@@ -21,13 +21,14 @@
  */
 import { otpCommand, type OtpDeps } from "./otp-cli.ts";
 import { agentCommand, type AgentDeps } from "./agent-cli.ts";
+import { scrubCommand, type ScrubDeps } from "./scrub.ts";
 import { RECONNECT_HELP, reconnect, type ReconnectDeps } from "./reconnect.ts";
 import { UPGRADE_HELP, upgradeCommand, type UpgradeDeps } from "./upgrade.ts";
 import { CONNECT_HELP, runBridge, type ConnectDeps } from "./connect.ts";
 import type { ConfigLayer } from "./config-merge.ts";
 
 /** Every effect the `gh-broker` CLI uses: every command set's effects, plus the root check and the config read. */
-export interface CliDeps extends OtpDeps, AgentDeps, ReconnectDeps, UpgradeDeps {
+export interface CliDeps extends OtpDeps, AgentDeps, ScrubDeps, ReconnectDeps, UpgradeDeps {
 	isRoot: () => boolean;
 	readConfig: () => ConfigLayer;
 	/** The `connect` bridge's own effects (see ConnectDeps): it runs as the agent user, before the root gate. */
@@ -51,11 +52,16 @@ Commands:
   otp list [--json]          who is locked out now, and the command that clears each
   otp unlock <user>|--all    clear an agent's lockout and hard lock (--all: everyone)
   otp rotate                 make a new OTP seed, store it, show it once, restart the service
+  otp setup --scrub          make the scrub seed (its own "gh-broker SCRUB" authenticator
+                             entry), store it, show it once, restart the service
+  scrub reset                move the scrub state aside and start fresh (a fresh cooldown runs)
+  scrub import <file>        restore a moved-aside scrub state file (a fresh cooldown runs)
   connect <socket>           stdio bridge to an agent socket (runs as the agent user; the MCP entry uses it)`;
 
 const COMMANDS: Record<string, string[]> = {
-	otp: ["unlock", "status", "list", "rotate"],
+	otp: ["unlock", "status", "list", "rotate", "setup"],
 	agent: ["add", "remove", "list", "sync", "reconnect"],
+	scrub: ["reset", "import"],
 	upgrade: [],
 	connect: []
 };
@@ -110,6 +116,7 @@ export async function runCli(argv: string[], d: CliDeps): Promise<number> {
 	try {
 		if (group === "upgrade") return upgradeCommand(command === undefined ? rest : [command, ...rest], config, d);
 		if (group === "agent" && command === "reconnect") return reconnect(rest, config, d);
+		if (group === "scrub") return scrubCommand(command!, rest, config, d);
 		return await (group === "otp" ? otpCommand : agentCommand)(command!, rest, config, d);
 	} catch (err) {
 		d.error(`gh-broker ${name}: ${(err as Error).message}`);

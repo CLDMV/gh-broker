@@ -7,7 +7,7 @@
  *	@Email: <Shinrai@users.noreply.github.com>
  *	-----
  *	@Last modified by: Nate Corcoran <CLDMV> (Shinrai@users.noreply.github.com)
- *	@Last modified time: 2026-11-29T23:17:02-08:00 (1796023022)
+ *	@Last modified time: 2026-12-01T21:41:41-08:00 (1796190101)
  *	-----
  *	@Copyright: Copyright (c) 2013-2026 Catalyzed Motivation Inc. All rights reserved.
  *
@@ -49,6 +49,8 @@ export * from "./verbs/npm-registry.ts";
 export * from "./verbs/npm-tarball.ts";
 export * from "./verbs/npm_scaffold.ts";
 export * from "./verbs/otp_status.ts";
+export * from "./verbs/scrub/actions.ts";
+export * from "./verbs/scrub/repo-id.ts";
 export * from "./verbs/release-analysis.ts";
 export * from "./verbs/report_alert_status.ts";
 export * from "./verbs/report_ci_status.ts";

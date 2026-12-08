@@ -7,7 +7,7 @@
  *	@Email: <Shinrai@users.noreply.github.com>
  *	-----
  *	@Last modified by: Nate Corcoran <CLDMV> (Shinrai@users.noreply.github.com)
- *	@Last modified time: 2026-11-28T22:54:18-08:00 (1795935258)
+ *	@Last modified time: 2026-12-01T22:40:28-08:00 (1796193628)
  *	-----
  *	@Copyright: Copyright (c) 2013-2026 Catalyzed Motivation Inc. All rights reserved.
  *
@@ -30,6 +30,8 @@ import { nodeFloorMin, NODE_LINK_DIR, type NodeSourceDeps } from "./system.ts";
 import { distBinMember, distTarballName, expectedSha, latestLts, sha256Hex, verifyExtracted, verifyTarball } from "./node-dist.ts";
 import { SEMVER } from "./upgrade.ts";
 import { stateStore, writeFileAtomic, storeSeed } from "./otp.ts";
+import { ensureStoreDirs, readScrubFile } from "../scrub/store.ts";
+import { writeScrubFile } from "./scrub.ts";
 import { pinner, readOwnedFile, scanConfigFolders, sessionConfigFolders } from "./mcp-config.ts";
 import { tmuxPaneText, tmuxPanes, tmuxSend, tmuxSockets } from "./tmux.ts";
 import { WAIT_UNIT } from "./reconnect.ts";
@@ -244,6 +246,18 @@ export function realDeps(): CliDeps {
 		versions: () => ({ pkg: JSON.parse(readFileSync(join(PKG_ROOT, "package.json"), "utf8")).version, deployed: deployedVersion() }),
 		readState: (path) => states().read(path),
 		writeState: (path, state) => states().write(path, state),
+		// The scrub store commands (src/cli/scrub.ts): the same service-user ownership the OTP
+		// state gets, with the atomic writer at 0600 — and the 0700 store + archive folders
+		// created AND CHOWNED to the service user first, so a first reset (run as root) can't
+		// leave root-owned folders that brick the daemon's own ensure with EPERM.
+		readStore: (path) => readScrubFile(path),
+		writeStore: (path, state, expected, aside) => {
+			// The 0700 archive folder (and the store file's folder, when this call creates it)
+			// go to the service user; the compare-and-swap rides in the writer's beforeRename.
+			ensureStoreDirs(path, { uid: requireUid(SVC), gid: requireGid(SVC) });
+			writeScrubFile(path, state, { uid: requireUid(SVC), gid: requireGid(SVC) }, { expected, ...(aside ? { aside } : {}) });
+		},
+		rename: renameSync,
 		storeSeed: (cfg, name, seed) => {
 			const secrets = cfg.secrets?.path || process.env.GH_BROKER_SECRETS || join(configDir(), "secrets.json");
 			const gid = requireGid(SVC);
