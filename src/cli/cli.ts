@@ -21,7 +21,7 @@
  */
 import { otpCommand, type OtpDeps } from "./otp-cli.ts";
 import { agentCommand, type AgentDeps } from "./agent-cli.ts";
-import { scrubCommand, type ScrubDeps } from "./scrub.ts";
+import { lockClearCommand, scrubCommand, type ScrubDeps } from "./scrub.ts";
 import { RECONNECT_HELP, reconnect, type ReconnectDeps } from "./reconnect.ts";
 import { UPGRADE_HELP, upgradeCommand, type UpgradeDeps } from "./upgrade.ts";
 import { CONNECT_HELP, runBridge, type ConnectDeps } from "./connect.ts";
@@ -116,7 +116,11 @@ export async function runCli(argv: string[], d: CliDeps): Promise<number> {
 	try {
 		if (group === "upgrade") return upgradeCommand(command === undefined ? rest : [command, ...rest], config, d);
 		if (group === "agent" && command === "reconnect") return reconnect(rest, config, d);
-		if (group === "scrub") return scrubCommand(command!, rest, config, d);
+		if (group === "scrub") {
+			// lock-clear checks the LIVE holding count (a GitHub read), so it runs async.
+			if (command === "lock-clear") return await lockClearCommand(rest, config, d);
+			return scrubCommand(command!, rest, config, d);
+		}
 		return await (group === "otp" ? otpCommand : agentCommand)(command!, rest, config, d);
 	} catch (err) {
 		d.error(`gh-broker ${name}: ${(err as Error).message}`);

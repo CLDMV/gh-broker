@@ -30,6 +30,8 @@ import { scrubStatePath } from "../scrub/paths.ts";
 import { appendFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { walkComplete } from "../scrub/reservations.ts";
+import { asRecord, type ChainPhase } from "../scrub/types.ts";
+import { restoreCompleteOf } from "../scrub/service.ts";
 import { emptyScrubState, type ChainRecord, type ScrubState } from "../scrub/types.ts";
 
 /**
@@ -199,6 +201,160 @@ function showArchive(rest: string[], config: ConfigLayer, d: ScrubDeps): number 
 	return 0;
 }
 
+/** `sudo gh-broker scrub show-snapshot <chain>`: print the chain's snapshot kinds (root
+ * reads the 0600 store, so values are root's to see; the audit never sees them). */
+function showSnapshot(rest: string[], config: ConfigLayer, d: ScrubDeps): number {
+	const chainName = rest.find((a) => !a.startsWith("-"));
+	if (!chainName) throw new Error("name the chain: sudo gh-broker scrub show-snapshot <chain>");
+	const path = scrubStatePath(config);
+	const reading = d.readStore(path);
+	if (reading.status !== "ok") throw new Error(`no readable scrub state at ${path}`);
+	const matches = Object.values(reading.state.scrubs)
+		.flatMap((s) => s.chains)
+		.filter((c) => c.oldName.toLowerCase() === chainName.toLowerCase());
+	const live = matches.filter((c) => c.phase !== "finished" && c.phase !== "aborted");
+	if (live.length === 0) throw new Error(`no unfinished chain at ${chainName} in the scrub store (a finished or aborted chain is history)`);
+	if (live.length > 1) throw new Error(`${live.length} unfinished chains at ${chainName} — name them apart or retire one first`);
+	const chain = live[0]!;
+	if (!chain.snapshot) throw new Error(`the chain at ${chainName} has no snapshot yet — settings_snapshot runs first`);
+	d.log(
+		JSON.stringify(
+			{
+				takenAt: chain.snapshot.takenAt,
+				kinds: chain.snapshot.kinds,
+				issueState: chain.snapshot.issueState,
+				orgSecretAccess: chain.snapshot.orgSecretAccess
+			},
+			null,
+			2
+		)
+	);
+	return 0;
+}
+
+/** `sudo gh-broker scrub lock-clear <scrubId>`: the live holding count decides (the store's
+ * in-holding records are a first gate). The command is async because the check is a live
+ * GitHub read. */
+export async function lockClearCommand(rest: string[], config: ConfigLayer, d: ScrubDeps): Promise<number> {
+	const scrubId = rest.find((a) => !a.startsWith("-"));
+	if (!scrubId) throw new Error("name the scrub: sudo gh-broker scrub lock-clear <scrubId>");
+	const path = scrubStatePath(config);
+	const reading = d.readStore(path);
+	if (reading.status !== "ok") throw new Error(`no readable scrub state at ${path}`);
+	const scrub = reading.state.scrubs[scrubId];
+	if (!scrub) throw new Error(`no scrub "${scrubId}" in the scrub store`);
+	if (!scrub.holdingLock) throw new Error(`scrub ${scrubId} holds no lock on holding`);
+	// A first, records-shaped gate: an in-holding record IS an issue sitting in holding
+	// (`returned` ones went back to the old repo — they are not here any more).
+	const holding = scrub.chains.flatMap((c) =>
+		Object.entries(c.movedOut)
+			.filter(([, m]) => m.resolution === "in-holding")
+			.map(([nodeId, m]) => `${c.oldName} #${m.originalNumber} (${nodeId})`)
+	);
+	if (holding.length > 0)
+		throw new Error(
+			`the store still records in-holding issue(s) of this scrub's (${holding.join(", ")}) — lock-clear is refused while holding has issues`
+		);
+	// Then the live truth, exactly like lock_release's check.
+	const issues = await d.holdingIssueCount();
+	if (issues > 0) throw new Error(`the holding repo has at least ${issues} issue(s) — the lock clears only from a zero-issue holding`);
+	const seen = fileSignature(path);
+	const current = d.readStore(path);
+	if (current.status !== "ok") throw new Error(`no readable scrub state at ${path}`);
+	const live = current.state.scrubs[scrubId];
+	if (!live?.holdingLock) throw new Error(`scrub ${scrubId} holds no lock on holding`);
+	d.writeStore(path, { ...current.state, scrubs: { ...current.state.scrubs, [scrubId]: { ...live, holdingLock: null } } }, seen);
+	manualLine(config, `scrub ${scrubId}: the abandoned holding lock (acquired ${live.holdingLock.acquiredAt}) was cleared by root`);
+	d.log(
+		`cleared the holding lock of scrub ${scrubId}. The stale SCRUB-LOCK.json marker on holding needs a hand delete before the next scrub acquires.`
+	);
+	return 0;
+}
+
+/** `sudo gh-broker scrub retire <chain>`: abandon a scrub cycle — the chain goes to
+ * aborted, the guard lifts, and the holding issues stay for a later cycle. */
+function retire(rest: string[], config: ConfigLayer, d: ScrubDeps): number {
+	const chainName = rest.find((a) => !a.startsWith("-"));
+	if (!chainName) throw new Error("name the chain: sudo gh-broker scrub retire <chain>");
+	const path = scrubStatePath(config);
+	const seen = fileSignature(path);
+	const reading = d.readStore(path);
+	if (reading.status !== "ok") throw new Error(`no readable scrub state at ${path}`);
+	const matches = Object.values(reading.state.scrubs).flatMap((s) =>
+		s.chains.filter((c) => c.oldName.toLowerCase() === chainName.toLowerCase()).map((c) => ({ scrub: s, chain: c }))
+	);
+	const live = matches.filter((m) => m.chain.phase !== "finished" && m.chain.phase !== "aborted");
+	if (live.length === 0) throw new Error(`no unfinished chain at ${chainName} in the scrub store (a finished or aborted chain is history)`);
+	if (live.length > 1) throw new Error(`${live.length} unfinished chains at ${chainName} — name them apart or retire one first`);
+	const { scrub, chain } = live[0]!;
+	const chains = scrub.chains.map((c) => (c === chain ? { ...chain, phase: "aborted" as const, claim: null } : c)); // by identity
+	d.writeStore(path, { ...reading.state, scrubs: { ...reading.state.scrubs, [scrub.scrubId]: { ...scrub, chains } } }, seen);
+	manualLine(config, `${chain.oldName}: the chain was retired by root — phase aborted, the holding issues stay for a later cycle`);
+	d.log(`retired ${chainName}: phase aborted. The holding issues stay; a later cycle starts with a fresh open.`);
+	return 0;
+}
+
+/** `sudo gh-broker scrub waive <chain> <kind> <item> --reason <text>`: ROOT waives a
+ * restore item the agent is not allowed to waive — a recorded non-rate-limit 403, a
+ * mapping failure, or a snapshot environment with protection rules that is neither
+ * applied nor waived (the agent's waive covers only a broker-recorded 404/422, so a
+ * misconfigured PAT cannot waive away access). The waive is recorded on the chain,
+ * listed in manual.md, and `finish` treats it like any other waived item. */
+export function waive(rest: string[], config: ConfigLayer, d: ScrubDeps): number {
+	const positional = rest.filter((a) => !a.startsWith("--"));
+	const reasonIndex = rest.indexOf("--reason");
+	const reason = reasonIndex >= 0 ? rest[reasonIndex + 1] : undefined;
+	if (positional.length < 3 || !reason) throw new Error("usage: sudo gh-broker scrub waive <chain> <kind> <item> --reason <text>");
+	const [chainName, kind, item] = positional as [string, string, string];
+	const path = scrubStatePath(config);
+	const seen = fileSignature(path);
+	const reading = d.readStore(path);
+	if (reading.status !== "ok") throw new Error(`no readable scrub state at ${path}`);
+	const matches = Object.values(reading.state.scrubs).flatMap((s) =>
+		s.chains.filter((c) => c.oldName.toLowerCase() === chainName.toLowerCase()).map((c) => ({ scrub: s, chain: c }))
+	);
+	const live = matches.filter((m) => m.chain.phase !== "finished" && m.chain.phase !== "aborted");
+	if (live.length === 0) throw new Error(`no unfinished chain at ${chainName} in the scrub store (a finished or aborted chain is history)`);
+	if (live.length > 1) throw new Error(`${live.length} unfinished chains at ${chainName} — name them apart or waive per scrub`);
+	const { scrub, chain } = live[0]!;
+	// What root may waive: a recorded non-rate-limit 403, a mapping failure, or a
+	// snapshot environment with protection rules that is neither applied nor waived.
+	const recorded = (chain.restoreFailures[kind] ?? []).find((f) => f.item === item);
+	// What root may waive: a recorded non-rate-limit 403, a mapping failure, or a
+	// protected environment — and the environment branch applies ONLY when the item has a
+	// recorded failure (a 404/422 on the env PUT), so root's waive tracks what the broker
+	// actually saw fail (round-5 item 4).
+	const protectedEnvWithFailure =
+		recorded !== undefined &&
+		kind === "environments" &&
+		((chain.snapshot?.kinds.environments ?? []) as Array<Record<string, unknown>>).some((e) => {
+			const detail = asRecord(e.detail);
+			return String(e.name ?? "") === item && Array.isArray(detail?.protection_rules) && detail.protection_rules.length > 0;
+		});
+	const rootWaivable = (recorded !== undefined && (recorded.status === 403 || recorded.kind === "mapping")) || protectedEnvWithFailure;
+	if (!rootWaivable)
+		throw new Error(
+			`"${item}" under ${kind} is not root-waivable (root waives a recorded 403, a mapping failure, or a protected environment with a recorded failure; the agent's waive covers a recorded 404/422)`
+		);
+	const waivedItems = { ...chain.waivedItems };
+	waivedItems[kind] = [...(waivedItems[kind] ?? []).filter((w) => w.item !== item), { item, reason, by: "root" as const }];
+	// Completeness, exactly like the service's waive: once every snapshot kind's items are
+	// applied or waived, walked moves to restored.
+	const phase: ChainPhase = chain.phase === "walked" && restoreCompleteOf({ ...chain, waivedItems }) ? "restored" : chain.phase;
+	const chains = scrub.chains.map((c) => (c === chain ? { ...chain, waivedItems, phase } : c)); // by identity
+	d.writeStore(path, { ...reading.state, scrubs: { ...reading.state.scrubs, [scrub.scrubId]: { ...scrub, chains } } }, seen);
+	manualLine(config, `${chain.oldName}: the restore of ${kind} "${item}" was waived BY ROOT: ${reason}`);
+	// The audit row rides the same journal sink as the daemon's audit log.
+	d.audit({
+		ts: new Date(d.now()).toISOString(),
+		decision: "scrub-waive",
+		by: "root",
+		detail: `${chain.oldName}: ${kind} "${item}" — ${reason}`
+	});
+	d.log(`waived ${kind} "${item}" on ${chainName} (by root): ${reason}${phase !== chain.phase ? ` — the chain is ${phase}` : ""}`);
+	return 0;
+}
+
 /** The archive file's path for a chain (the store's own encoding, without needing a store). */
 function archiveFilePath(config: ConfigLayer, chainName: string): string {
 	return join(dirname(scrubStatePath(config)), "archive", `${encodeURIComponent(chainName)}.json`);
@@ -233,6 +389,12 @@ export interface ScrubDeps {
 	rename: (from: string, to: string) => void;
 	/** Reads a chain's archive file as text (design #291 §4c): throws when it is missing. */
 	readArchive: (path: string) => string;
+	/** The LIVE issue count on holding (open and closed, PRs excluded) — lock-clear's
+	 * "holding has zero issues" rule is checked against the repo, not the records. */
+	holdingIssueCount: () => Promise<number>;
+	/** The journal audit (the same systemd-cat sink the daemon's audit log uses). The
+	 * shape matches OtpDeps.audit's so CliDeps carries one implementation for both. */
+	audit: (entry: { ts: string; decision: string; by?: string; user?: string; detail?: string }) => void;
 }
 
 /** Run one `scrub` subcommand. Returns the exit code; throws on a failure the dispatcher reports. */
@@ -242,7 +404,12 @@ export function scrubCommand(command: string, rest: string[], config: ConfigLaye
 	if (command === "resume") return resume(rest, config, d);
 	if (command === "resolve") return resolve(rest, config, d);
 	if (command === "show-archive") return showArchive(rest, config, d);
-	throw new Error(`unknown scrub command "${command}" (expected "reset", "import <file>", "resume", "resolve" or "show-archive")`);
+	if (command === "show-snapshot") return showSnapshot(rest, config, d);
+	if (command === "retire") return retire(rest, config, d);
+	if (command === "waive") return waive(rest, config, d);
+	throw new Error(
+		`unknown scrub command "${command}" (expected "reset", "import", "resume", "resolve", "show-archive", "show-snapshot", "lock-clear", "retire" or "waive")`
+	);
 }
 
 /** The cooldown the fresh store records (design #291 §3b). */

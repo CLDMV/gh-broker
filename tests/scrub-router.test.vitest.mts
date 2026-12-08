@@ -46,6 +46,7 @@ function makeConfig(overrides: Record<string, unknown> = {}): any {
 		tools: [
 			{ name: "scrub", mode: "write", custom: true, enabled: true },
 			{ name: "merge_pull_request", mode: "write", otp: true },
+			{ name: "issue_write", mode: "write" },
 			{ name: "otp_status", mode: "read", custom: true }
 		],
 		owners: { cldmv: { read: "cred:r", write: "cred:w" } },
@@ -72,7 +73,7 @@ function harness({
 			window: "w",
 			until: "2026-12-01T12:05:00.000Z"
 		})),
-		status: vi.fn(() => ({}))
+		status: vi.fn(() => ({ host: "test-host", gatedTools: [] }))
 	};
 	const store = new ScrubStore(join(mkdtempSync(join(ROOT, `case-${n++}-`)), "scrub-state.json"), () => 1000);
 	const service = new ScrubService(store);
@@ -108,8 +109,10 @@ afterAll(() => {
 /** A router with a recording fake service, for the router-branch behavior. */
 function fakeHarness(opts: { config?: any; scrubProblem?: () => string | undefined; hardLock?: OtpRefusal } = {}) {
 	const handle = vi.fn(async (args: Record<string, unknown>) => ({ result: { echoed: args } }));
-	const h = harness({ ...opts, scrub: { handle } });
-	return { ...h, handle };
+	const guardWrite = vi.fn(async () => null);
+	const scrubSessionCounts = vi.fn(() => ({ liveSessions: 0, chains: [] }));
+	const h = harness({ ...opts, scrub: { handle, guardWrite, scrubSessionCounts } });
+	return { ...h, handle, guardWrite };
 }
 
 describe("the router's scrub branch", () => {
@@ -258,6 +261,34 @@ describe("the scrub service", () => {
 		expect(JSON.parse(status.content[0]!.text)).toEqual({ chains: [] });
 		const pending = (await h.router.call("scrub", { action: "pending" }, { user: "repo" })) as { content: Array<{ text: string }> };
 		expect(JSON.parse(pending.content[0]!.text)).toEqual({ reservation: null });
+	});
+
+	it("the guard runs for writes and never for reads", async () => {
+		const h = fakeHarness();
+		// A write reaches guardWrite (the stub returns null: allowed), and the write resolves.
+		await h.router.call("issue_write", { owner: "cldmv", repo: "repo", issue_number: 1, title: "t" }, { user: "repo", connection: "c1" });
+		expect(h.guardWrite).toHaveBeenCalledWith("issue_write", expect.anything());
+		// A read never reaches guardWrite (design #291 §4c: reads are unaffected).
+		await h.router.call("otp_status", {}, { user: "repo", connection: "c1" });
+		expect(h.guardWrite).toHaveBeenCalledTimes(1);
+	});
+
+	it("a guard refusal sits before the gate: no code is asked for a refused write", async () => {
+		const h = fakeHarness();
+		h.guardWrite.mockResolvedValueOnce("scrub guard: refused");
+		await expect(
+			h.router.call("issue_write", { owner: "cldmv", repo: "repo", issue_number: 1 }, { user: "repo", connection: "c1" })
+		).rejects.toThrow(/scrub guard/);
+		expect(h.gate.authorize).not.toHaveBeenCalled(); // the refusal never spends a code
+	});
+
+	it("otp_status carries the caller's scrubSessions alongside the gate's report", async () => {
+		const h = harness();
+		const out = await h.router.call("otp_status", {}, { user: "repo", connection: "c1" });
+		const status = JSON.parse((out.content[0] as { text: string }).text);
+		expect(status.scrubSessions).toEqual({ liveSessions: 0, chains: [] }); // the stub's counts
+		// The gate's own report is still there and names its fields for real.
+		expect(Object.keys(status)).toEqual(expect.arrayContaining(["host", "gatedTools"]));
 	});
 
 	it("refuses every other action name as not implemented yet", async () => {

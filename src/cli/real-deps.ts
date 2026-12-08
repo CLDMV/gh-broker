@@ -259,6 +259,22 @@ export function realDeps(): CliDeps {
 		},
 		rename: renameSync,
 		readArchive: (path) => readFileSync(path, "utf8"),
+		// lock-clear's live holding count (design #291 §8): the same read lock_release does,
+		// over the scrub credential, through the same seam the daemon uses.
+		holdingIssueCount: async () => {
+			const { loadSecretStore } = await import("../secrets.ts");
+			const { Octokit } = await import("@octokit/core");
+			const { scrubGithub } = await import("../scrub/github.ts");
+			const cfg: ConfigLayer = JSON.parse(readFileSync(configPath(), "utf8"));
+			if (!cfg.scrub?.credential || !cfg.scrub?.holdingRepo)
+				throw new Error("config.scrub needs its credential and holdingRepo — the live holding count needs the scrub credential");
+			const scrub = cfg.scrub as { credential: string; holdingRepo: string };
+			const secrets = loadSecretStore(cfg as never);
+			const gh = scrubGithub(() => new Octokit({ auth: secrets.resolve(scrub.credential) }), scrub.holdingRepo, {
+				timeoutMs: Number(process.env.GH_BROKER_SCRUB_TIMEOUT_MS ?? 10_000)
+			});
+			return gh.holdingIssues();
+		},
 		storeSeed: (cfg, name, seed) => {
 			const secrets = cfg.secrets?.path || process.env.GH_BROKER_SECRETS || join(configDir(), "secrets.json");
 			const gid = requireGid(SVC);
@@ -365,6 +381,9 @@ export function realDeps(): CliDeps {
 		},
 		sudoUser: () => process.env.SUDO_USER,
 		// Same journal identifier as the daemon (SyslogIdentifier=gh-broker), so `journalctl -t gh-broker` shows both.
-		audit: (entry) => run("systemd-cat", ["--identifier=gh-broker", "--priority=notice"], { input: `${JSON.stringify(entry)}\n` })
+		// The wide entry shape: the daemon-shaped rows (the otp unlock) AND the scrub
+		// rows (the root waive) ride the same journal identifier.
+		audit: (entry: { ts: string; decision: string; by?: string; user?: string; detail?: string }) =>
+			run("systemd-cat", ["--identifier=gh-broker", "--priority=notice"], { input: `${JSON.stringify(entry)}\n` })
 	};
 }

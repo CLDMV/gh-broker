@@ -167,10 +167,12 @@ describe("the daemon implementation bounds its reads", () => {
 	it("passes an abort signal when a timeout is configured, and none when it is not", async () => {
 		const bounded = scrubGithub(fake, "example-org/holding", { timeoutMs: 5_000 });
 		await bounded.holdingIssues();
-		expect("signal" in capture.at(-1)!).toBe(true);
+		// The signal rides in Octokit's own `request` option (`request: { signal }`), never
+		// smeared across the endpoint's params.
+		expect((capture.at(-1) as { request?: { signal?: unknown } }).request?.signal).toBeDefined();
 		const unbounded = scrubGithub(fake, "example-org/holding");
 		await unbounded.identity("example-org/holding");
-		expect("signal" in capture.at(-1)!).toBe(false);
+		expect((capture.at(-1) as { request?: { signal?: unknown } }).request?.signal).toBeUndefined();
 	});
 });
 
@@ -238,7 +240,8 @@ describe("the issue node read", () => {
 	it("a string repository id (the old shape) is refused: databaseId is the numeric id", async () => {
 		const ok = octokit({ "POST /graphql": { data: { repository: { databaseId: "R_kgDO", issue: { id: "I_kwDOA", createdAt: "x" } } } } });
 		const gh = scrubGithub(() => ok, "example-org/holding");
-		await expect(gh.issueNode("example-org/repo", 4)).rejects.toThrow(/could not be read/);
+		// The checked read fails closed: a mistyped databaseId THROWS (round-4 A2).
+		await expect(gh.issueNode("example-org/repo", 4)).rejects.toThrow(/missing or mistyped/);
 	});
 });
 
@@ -440,7 +443,8 @@ describe("the walk's reads", () => {
 			userContentEdits: 1,
 			createdAt: "2026-11-01T10:00:00Z"
 		});
-		// A numeric id (a stale expectation) still validates — the id is not used.
+		// A numeric id is a MISTYPED read now (GitHub's Issue.id is a string node id): the
+		// checked read fails closed instead of silently tolerating it (round-4 A2).
 		const numeric = octokit({
 			"POST /graphql": {
 				data: {
@@ -450,9 +454,7 @@ describe("the walk's reads", () => {
 				}
 			}
 		});
-		await expect(scrubGithub(() => numeric, "example-org/holding").issueMeta("example-org/repo", 4)).resolves.toMatchObject({
-			comments: 0
-		});
+		await expect(scrubGithub(() => numeric, "example-org/holding").issueMeta("example-org/repo", 4)).rejects.toThrow(/missing or mistyped/);
 	});
 
 	it("commitResolves: the sha must start with the token, and no branch or tag may be named it", async () => {
@@ -654,7 +656,7 @@ describe("the holding reads", () => {
 	it("reads the marker's sha and content, and 404 means none", async () => {
 		const content = Buffer.from(JSON.stringify({ scrubId: "scrub-1", user: "repo" }), "utf8").toString("base64");
 		const ok = octokit({
-			"GET /repos/{owner}/{repo}/contents/{path}": { sha: "abc123", content }
+			"GET /repos/{owner}/{repo}/contents/{path}": { type: "file", sha: "abc123", content } // the docs' file shape
 		});
 		const marker = await readHoldingMarker(ok, "example-org", "repo");
 		expect(marker).toEqual({ sha: "abc123", content: { scrubId: "scrub-1", user: "repo" } });

@@ -1297,7 +1297,9 @@ describe("settings_restore (pre-walk)", () => {
 		(h.github.identity as ReturnType<typeof vi.fn>).mockResolvedValue({ id: 42, fullName: "example-org/repo" }); // the live id is the new id
 		(h.github.labels as ReturnType<typeof vi.fn>).mockResolvedValue([{ name: "bug" }]);
 		const out = (await h.call(actionArgs({ action: "settings_restore", kinds: ["labels"] }))) as { restored: Record<string, string[]> };
-		expect(out.restored).toEqual({ labels: [] }); // the label is already there
+		// An already-present item (GitHub's default labels) counts as applied — the skip IS
+		// the satisfaction, or the completeness rule would deadlock on it.
+		expect(out.restored).toEqual({ labels: ["bug"] });
 		await expect(h.call(actionArgs({ action: "settings_restore", kinds: ["webhooks"] }))).rejects.toThrow(/only labels and milestones/);
 		// The live id must be the recorded new id (B1).
 		const h2 = harness(scrubFixture([deletedChain({ phase: "created", create: { attempted: iso(T0), confirmed: iso(T0) }, newId: 42 })]));
@@ -1333,11 +1335,14 @@ describe("settings_restore (pre-walk)", () => {
 		(h.github.labels as ReturnType<typeof vi.fn>).mockResolvedValue([]);
 		(h.github.createLabel as ReturnType<typeof vi.fn>).mockResolvedValueOnce({}); // the first label lands
 		(h.github.createLabel as ReturnType<typeof vi.fn>).mockRejectedValueOnce(Object.assign(new Error("boom"), { status: 502 })); // the second fails
-		// A 5xx rethrows as-is: the outcome is unknown, the op stays spent.
-		await expect(h.call(actionArgs({ action: "settings_restore", kinds: ["labels"] }))).rejects.toThrow(/boom/);
+		// A per-item 5xx is RECORDED (retriable) and the kind continues — no wedge.
+		const out = (await h.call(actionArgs({ action: "settings_restore", kinds: ["labels"] }))) as {
+			failed: Record<string, Array<{ item: string; status: number }>>;
+		};
+		expect(out.failed.labels).toEqual([{ item: "infra", status: 502 }]);
 		const chain = h.readState().scrubs!["scrub-1"]!.chains[0]!;
 		expect(chain.restoreKinds).toEqual({ labels: ["bug"] }); // what was created before the failure is recorded
-		expect(chain.sessions[0]!.remaining.settings).toBe(1); // stays spent — a 5xx proves nothing about writes
+		expect(chain.sessions[0]!.remaining.settings).toBe(1); // stays spent — the op wrote
 	});
 
 	it("a refundable failure refunds AND records what was created before it", async () => {

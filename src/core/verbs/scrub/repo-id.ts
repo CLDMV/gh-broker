@@ -20,6 +20,7 @@
  */
 
 import type { Octokit } from "@octokit/core";
+import { req, withSignal } from "./rest.ts";
 
 /** Split "owner/name" (or return undefined when the shape is wrong). */
 export function splitFullName(fullName: string): { owner: string; repo: string } | undefined {
@@ -48,14 +49,13 @@ export async function repoIdentity(
 	const parsed = splitFullName(fullName);
 	if (!parsed) return undefined;
 	try {
-		const res = await octokit.request("GET /repos/{owner}/{repo}", {
+		const res = await req(octokit, "GET /repos/{owner}/{repo}", {
 			owner: parsed.owner,
 			repo: parsed.repo,
-			...(opts.signal ? { signal: opts.signal } : {})
+			...withSignal({ signal: opts.signal })
 		});
-		const data = res.data as { id?: unknown; full_name?: unknown };
-		if (typeof data.id !== "number") return undefined;
-		return { id: data.id, fullName: typeof data.full_name === "string" ? data.full_name : fullName };
+		if (typeof res.data.id !== "number") return undefined;
+		return { id: res.data.id, fullName: typeof res.data.full_name === "string" ? res.data.full_name : fullName };
 	} catch (err) {
 		if ((err as { status?: number }).status === 404) return undefined;
 		throw err;

@@ -264,6 +264,14 @@ export function parseScrubConfig(raw: unknown): ScrubConfig {
 				inputs
 			};
 		});
+		// One entry per workflow: a duplicate would make the guard's repo check ambiguous and
+		// the dispatch's entry lookup order-dependent.
+		const seenWorkflows = new Set<string>();
+		for (const e of dispatch) {
+			if (seenWorkflows.has(e.workflow))
+				throw new Error(`config.scrub.dispatch: workflow "${e.workflow}" is listed more than once — one entry per workflow`);
+			seenWorkflows.add(e.workflow);
+		}
 	}
 
 	return {

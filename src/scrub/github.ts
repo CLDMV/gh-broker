@@ -22,6 +22,20 @@
  */
 
 import type { Octokit } from "@octokit/core";
+import {
+	collectList,
+	gql,
+	gqlArray,
+	gqlNumber,
+	gqlObject,
+	gqlOptional,
+	gqlString,
+	GraphqlReadError,
+	recordOf,
+	req,
+	withSignal,
+	type Endpoints
+} from "../core/verbs/scrub/rest.ts";
 import type { RepoIdentity } from "../core/verbs/scrub/repo-id.ts";
 import { repoIdentity, splitFullName } from "../core/verbs/scrub/repo-id.ts";
 import { readDestructionSet } from "../core/verbs/scrub/destruction.ts";
@@ -47,6 +61,19 @@ export class GraphqlNoDataError extends Error {
 }
 
 /** The GitHub calls the scrub service needs, by full name (owner/repo) or on the holding repo. */
+/** The environment create-or-update body's own fields (the docs' contract:
+ * https://docs.github.com/en/rest/deployments/environments#create-or-update-an-environment).
+ * The reviewers and wait timer are projected from the detail's protection_rules[] by the
+ * service; everything server-assigned never rides back. */
+export interface EnvironmentConfig {
+	wait_timer?: number;
+	prevent_self_review?: boolean;
+	reviewers?: Array<{ type?: "User" | "Team"; id?: number }>;
+	// The endpoint's type carries both flags as required booleans (they are always sent
+	// together); the snapshot's detail shape matches it.
+	deployment_branch_policy?: { protected_branches: boolean; custom_branch_policies: boolean };
+}
+
 export interface ScrubGithub {
 	/** The repo's identity, or undefined when there is no such repo (404). Throws on any other failure. */
 	identity(fullName: string): Promise<RepoIdentity | undefined>;
@@ -62,7 +89,7 @@ export interface ScrubGithub {
 	destructionSet(fullName: string, repoId: number): Promise<DestructionSet>;
 	/** The whole snapshot (§4b): every kind, the per-issue lock/pin state and the org
 	 * secret-access lists. Throws on any failed or incomplete read. */
-	readSnapshot(fullName: string, repoId: number): Promise<SnapshotRead>;
+	readSnapshot(fullName: string, repoId: number, opts?: { light?: boolean }): Promise<SnapshotRead>;
 	/** The issue count over EVERY issue (open and closed — a scrub that leaves closed
 	 * issues behind would destroy them), PRs excluded, and the lowest issue's number (a
 	 * transfer-out picks it). Throws on a failed or over-cap read. */
@@ -143,8 +170,10 @@ export interface ScrubGithub {
 	repoCreate(fullName: string, opts: { description: string | null; homepage: string | null }): Promise<RepoIdentity>;
 	/** The labels and milestones a repo has, and create-if-absent for one — by name, so
 	 * they serve the pre-walk restore on the recreated repo as well as holding. */
-	labels(fullName: string): Promise<unknown[]>;
-	milestones(fullName: string): Promise<unknown[]>;
+	/** The repo's label rows (the docs' GET shape). */
+	labels(fullName: string): Promise<Array<Endpoints["GET /repos/{owner}/{repo}/labels"]["response"]["data"][number]>>;
+	/** The repo's milestone rows (the docs' GET shape). */
+	milestones(fullName: string): Promise<Array<Endpoints["GET /repos/{owner}/{repo}/milestones"]["response"]["data"][number]>>;
 	createLabel(fullName: string, label: { name: string; color?: string; description?: string }): Promise<void>;
 	createMilestone(fullName: string, milestone: { title: string; state?: string; due_on?: string; description?: string }): Promise<void>;
 	/** The issue at a number in the repo (design #291 §4c, B3's pre-check read): present
@@ -221,6 +250,142 @@ export interface ScrubGithub {
 	/** Add the sub-issue relation: the parent's number and the child's numeric id
 	 * (POST /repos/{owner}/{repo}/issues/{n}/sub_issues). */
 	addSubIssue(fullName: string, parentNumber: number, childId: number): Promise<void>;
+
+	// --- Slice 5: the restore kinds, secret access, dispatch, diff (design #291 §4c) ---
+
+	/** Set the repo's default branch (PATCH /repos/{owner}/{repo} { default_branch }) —
+	 * `settings_restore default_branch`, after the agent's push. */
+	setDefaultBranch(fullName: string, branch: string): Promise<void>;
+	/** PATCH the repo's meta (description, homepage). */
+	setRepoMeta(fullName: string, patch: { description?: string | null; homepage?: string | null }): Promise<void>;
+	/** PATCH the repo's features (has_issues, has_wiki, has_projects, has_discussions). */
+	setRepoFeatures(
+		fullName: string,
+		patch: { has_issues?: boolean; has_wiki?: boolean; has_projects?: boolean; has_discussions?: boolean }
+	): Promise<void>;
+	/** PATCH the merge settings and security-and-analysis (design §4c, the `merge` kind). */
+	setMergeSettings(fullName: string, patch: Record<string, unknown>): Promise<void>;
+	/** PUT the repo's custom properties (PATCH /repos/{owner}/{repo}/properties/values). */
+	setCustomProperties(fullName: string, properties: Array<{ property_name: string; value?: unknown }>): Promise<void>;
+	/** The repo's Actions variables, name and value (GET /repos/{owner}/{repo}/actions/
+	 * variables — the list carries values, per the docs' example response). */
+	listVariables(fullName: string): Promise<Array<{ name: string; value: string }>>;
+	/** Update one repo Actions variable (PATCH /repos/{owner}/{repo}/actions/variables/
+	 * {name}) — the snapshot's value wins (design §4c, Order step 10). */
+	updateVariable(fullName: string, name: string, value: string): Promise<void>;
+	/** Create one repo Actions variable (POST /repos/{owner}/{repo}/actions/variables). */
+	createVariable(fullName: string, v: { name: string; value: string }): Promise<void>;
+	/** Create one environment with the detail's actual body fields (POST /repos/{owner}/
+	 * {repo}/environments/{name} — the docs' contract is wait_timer, prevent_self_review,
+	 * reviewers and deployment_branch_policy); secrets are never restored (design §4c). */
+	createEnvironment(fullName: string, name: string, config: EnvironmentConfig): Promise<void>;
+	/** Create one environment variable (POST /repos/{owner}/{repo}/environments/{name}/
+	 * variables). */
+	createEnvironmentVariable(fullName: string, name: string, v: { name: string; value: string }): Promise<void>;
+	/** Create one deployment branch policy (POST /repos/{owner}/{repo}/environments/
+	 * {name}/deployment-branch-policies { name }). */
+	/** Create one deployment branch policy (POST /repos/{owner}/{repo}/environments/
+	 * {name}/deployment-branch-policies { name, type } — the type (branch|tag) is kept
+	 * from the snapshot). */
+	createDeploymentBranchPolicy(fullName: string, name: string, policy: { name: string; type: "branch" | "tag" }): Promise<void>;
+	/** The repo's webhook config URLs (GET /repos/{owner}/{repo}/hooks) — the resume
+	 * re-apply's dedupe key. */
+	/** The repo's webhook TARGET HOSTS only (GET /repos/{owner}/{repo}/hooks — the
+	 * config's url is parsed to its host; a full URL never leaves the seam). */
+	/** The repo's live webhooks — the whole row (id, config, events, active) so a restore
+	 * can match an existing hook on its ENTIRE config (not just its host) and update it. */
+	listWebhooks(fullName: string): Promise<
+		Array<{
+			id: number;
+			config: Record<string, unknown>;
+			events?: unknown[];
+			active?: unknown;
+		}>
+	>;
+	/** Patch a live webhook (the snapshot's `active`) — never a re-create. */
+	updateWebhook(fullName: string, id: number, patch: { active: boolean }): Promise<void>;
+	/** The database ids of a repo's issues (open and closed, PRs excluded), bounded to ten
+	 * pages — the guard's numeric sub_issue_id resolution. */
+	listIssueDatabaseIds(fullName: string): Promise<number[]>;
+	/** Create one webhook INACTIVE (POST /repos/{owner}/{repo}/hooks, active: false). */
+	/** Create one webhook INACTIVE and SECRETLESS (POST /repos/{owner}/{repo}/hooks,
+	 * active: false; the docs' config carries url/content_type/insecure_ssl — the secret
+	 * is never sent, it goes on manual.md for re-entry). */
+	createWebhook(
+		fullName: string,
+		hook: { config: { url: string; content_type?: string; insecure_ssl?: string | number }; events?: string[] }
+	): Promise<{ id: number }>;
+	/** Invite a direct collaborator with their captured role (PUT /repos/{owner}/{repo}/
+	 * collaborators/{username} { permission }). */
+	addCollaborator(fullName: string, username: string, permission: string): Promise<void>;
+	/** Grant a team access with its captured role (PUT /repos/{owner}/{repo}/teams/{slug}). */
+	/** Grant a team access with its captured role
+	 * (PUT /orgs/{org}/teams/{team_slug}/repos/{owner}/{repo} — the permission comes from
+	 * the snapshot's ladder: pull/triage/push/maintain/admin). */
+	addTeam(org: string, slug: string, owner: string, repo: string, permission: string): Promise<void>;
+	/** PATCH the repo's Actions permissions (settings_restore actions). */
+	/** PUT the repo's Actions permissions — the endpoint's body fields only:
+	 * https://docs.github.com/en/rest/actions/permissions#set-github-actions-permissions-for-a-repository */
+	setActionsPermissions(
+		fullName: string,
+		patch: { enabled: boolean; allowed_actions?: "all" | "selected" | "local_only"; sha_pinning_required?: boolean }
+	): Promise<void>;
+	/** PUT the repo's allowed-actions pattern list
+	 * (PUT /repos/{owner}/{repo}/actions/permissions/selected-actions). */
+	/** PUT the repo's allowed-actions selection
+	 * (PUT /repos/{owner}/{repo}/actions/permissions/selected-actions — the body fields
+	 * are github_owned_allowed / verified_allowed / patterns_allowed). */
+	setSelectedActions(
+		fullName: string,
+		selection: { github_owned_allowed?: boolean; verified_allowed?: boolean; patterns_allowed?: string[] }
+	): Promise<void>;
+	/** The ORG's Actions permissions (the org-policy fallback reads what is allowed). */
+	/** The ORG's Actions permissions (the org-policy read): the docs' shape carries
+	 * `enabled_repositories` ("all"/"selected"/"none"), not `enabled`.
+	 * https://docs.github.com/en/rest/actions/permissions#get-github-actions-permissions-for-an-organization */
+	orgActionsPermissions(org: string): Promise<{ enabled_repositories?: "all" | "selected" | "none"; allowed_actions?: string }>;
+	/** The repo ids an org secret's or variable's selected-repos list holds
+	 * (GET /orgs/{org}/{kind}/{name}/repositories). kind: "actions/secrets" |
+	 * "dependabot/secrets" | "actions/variables". */
+
+	/** Replace an org secret's or variable's selected-repos list (PUT …/repositories). */
+	/** Grant one org secret's or variable's access to one repository (design §4c): per
+	 * item, on the family's own route — never a whole-list PUT, never a live-list read. */
+	grantOrgSecretRepo(
+		org: string,
+		kind: "actions-secret" | "dependabot-secret" | "org-variable",
+		name: string,
+		repositoryId: number
+	): Promise<void>;
+	/** Dispatch one workflow (POST /repos/{owner}/{repo}/actions/workflows/{workflow}/
+	 * dispatches). The run is bound ONLY by a run id the response returns: the docs' shape
+	 * is a bare 204 with no id, so absent means unbound. */
+	dispatchWorkflow(
+		owner: string,
+		repo: string,
+		workflow: string,
+		ref: string,
+		inputs: Record<string, string>
+	): Promise<{ runId: number | null }>;
+	/** One workflow run's state (GET /repos/{owner}/{repo}/actions/runs/{run_id}). */
+	runState(owner: string, repo: string, runId: number): Promise<{ status: string | null; conclusion: string | null }>;
+	/** The repo a node id resolves to, for the guard's node-id writes — null when the
+	 * lookup cannot settle (the guard refuses). */
+	repoNameOfNode(nodeId: string): Promise<string | null>;
+	/** The repo's rulesets (GET /repos/{owner}/{repo}/rulesets) — settings_diff records
+	 * what is present. */
+	listRulesets(fullName: string): Promise<Array<Record<string, unknown>>>;
+	/** The branch's protection (GET /repos/{owner}/{repo}/branches/{branch}/protection) —
+	 * null when unprotected. */
+	/** The branch's protection (GET /repos/{owner}/{repo}/branches/{branch}/protection):
+	 * null when unprotected; "unknown" when the read cannot settle (a 403 — the token may
+	 * not see it — is NOT the same as unprotected). */
+	/** The branch's protection object (the docs' GET shape), null when unprotected, and
+	 * the string "unknown" when the token cannot see it — NOT the same as unprotected. */
+	branchProtection(
+		fullName: string,
+		branch: string
+	): Promise<Endpoints["GET /repos/{owner}/{repo}/branches/{branch}/protection"]["response"]["data"] | null | "unknown">;
 }
 
 /** The daemon's implementation: every call gets a fresh Octokit over the scrub credential,
@@ -248,9 +413,9 @@ export function scrubGithub(octokit: () => Octokit, holdingRepo: string, opts: {
 			const { owner, repo } = split(fullName);
 			return readDestructionSet(octokit(), owner, repo, repoId, signal());
 		},
-		readSnapshot: (fullName, repoId) => {
+		readSnapshot: (fullName, repoId, opts) => {
 			const { owner, repo } = split(fullName);
-			return readSnapshot(octokit(), owner, repo, repoId, signal());
+			return readSnapshot(octokit(), owner, repo, repoId, { ...withSignal(signal()), ...(opts ?? {}) });
 		},
 		allIssues: (fullName) => {
 			const { owner, repo } = split(fullName);
@@ -273,30 +438,26 @@ export function scrubGithub(octokit: () => Octokit, holdingRepo: string, opts: {
 		holdingMilestones: () =>
 			collectList(octokit(), "GET /repos/{owner}/{repo}/milestones", { owner: holding.owner, repo: holding.repo, state: "all" }, signal()),
 		createHoldingLabel: (label) =>
-			octokit()
-				.request("POST /repos/{owner}/{repo}/labels", { owner: holding.owner, repo: holding.repo, ...label, ...signal() })
-				.then(() => undefined),
+			req(octokit(), "POST /repos/{owner}/{repo}/labels", { owner: holding.owner, repo: holding.repo, ...label, ...signal() }).then(
+				() => undefined
+			),
 		createHoldingMilestone: (milestone) =>
-			octokit()
-				.request("POST /repos/{owner}/{repo}/milestones", {
-					owner: holding.owner,
-					repo: holding.repo,
-					title: milestone.title,
-					...(milestone.state ? { state: milestone.state as "open" | "closed" } : {}),
-					...(milestone.due_on ? { due_on: milestone.due_on } : {}),
-					...(milestone.description ? { description: milestone.description } : {}),
-					...signal()
-				})
-				.then(() => undefined),
+			req(octokit(), "POST /repos/{owner}/{repo}/milestones", {
+				owner: holding.owner,
+				repo: holding.repo,
+				title: milestone.title,
+				...(milestone.state ? { state: milestone.state as "open" | "closed" } : {}),
+				...(milestone.due_on ? { due_on: milestone.due_on } : {}),
+				...(milestone.description ? { description: milestone.description } : {}),
+				...signal()
+			}).then(() => undefined),
 		holdingIssues: () => holdingIssueCount(octokit(), holding.owner, holding.repo, signal()),
 		holdingMarker: () => readHoldingMarker(octokit(), holding.owner, holding.repo, signal()),
 		writeHoldingMarker: (content, sha) => writeHoldingMarker(octokit(), holding.owner, holding.repo, content, sha, signal()),
 		deleteHoldingMarker: (sha) => deleteHoldingMarkerOf(octokit(), holding.owner, holding.repo, sha, signal()),
 		repoDelete: (fullName) => {
 			const { owner, repo } = split(fullName);
-			return octokit()
-				.request("DELETE /repos/{owner}/{repo}", { owner, repo, ...signal() })
-				.then(() => undefined);
+			return req(octokit(), "DELETE /repos/{owner}/{repo}", { owner, repo, ...signal() }).then(() => undefined);
 		},
 		npmProvenance: (fullName) => npmProvenanceOf(octokit(), fullName, signal()),
 		repoFacts: (fullName) => repoFactsOf(octokit(), fullName, signal()),
@@ -308,23 +469,22 @@ export function scrubGithub(octokit: () => Octokit, holdingRepo: string, opts: {
 			// https://docs.github.com/en/rest/repos/repos#check-if-automated-security-fixes-are-enabled-for-a-repository):
 			// the state rides in the BODY, not the status code. A 404 means the feature is
 			// not available for the repo — treat it as off.
-			const securityFixes = octokit()
-				.request("GET /repos/{owner}/{repo}/automated-security-fixes", {
-					owner: parsed.owner,
-					repo: parsed.repo,
-					...(signal() ?? {})
-				})
-				.then((res) => {
-					const data = res.data as { enabled?: unknown };
-					return data.enabled === true;
-				})
+			const securityFixes = req(octokit(), "GET /repos/{owner}/{repo}/automated-security-fixes", {
+				owner: parsed.owner,
+				repo: parsed.repo,
+				...withSignal(signal())
+			})
+				.then((res) => res.data.enabled === true)
 				.catch((err) => {
 					if ((err as { status?: number }).status === 404) return false;
 					throw err;
 				});
 			// Vulnerability alerts answer 204 (enabled) / 404 (disabled).
-			const alerts = octokit()
-				.request("GET /repos/{owner}/{repo}/vulnerability-alerts", { owner: parsed.owner, repo: parsed.repo, ...(signal() ?? {}) })
+			const alerts = req(octokit(), "GET /repos/{owner}/{repo}/vulnerability-alerts", {
+				owner: parsed.owner,
+				repo: parsed.repo,
+				...withSignal(signal())
+			})
 				.then(() => true)
 				.catch((err) => {
 					if ((err as { status?: number }).status === 404) return false;
@@ -335,12 +495,12 @@ export function scrubGithub(octokit: () => Octokit, holdingRepo: string, opts: {
 		actionsEnabled: (fullName) => {
 			const parsed = splitFullName(fullName);
 			if (!parsed) throw new Error(`"${fullName}" is not an owner/repo name`);
-			return octokit()
-				.request("GET /repos/{owner}/{repo}/actions/permissions", { owner: parsed.owner, repo: parsed.repo, ...(signal() ?? {}) })
-				.then((res) => {
-					const data = res.data as { enabled?: unknown };
-					return data.enabled === true;
-				})
+			return req(octokit(), "GET /repos/{owner}/{repo}/actions/permissions", {
+				owner: parsed.owner,
+				repo: parsed.repo,
+				...withSignal(signal())
+			})
+				.then((res) => res.data.enabled === true)
 				.catch((err) => {
 					const status = (err as { status?: number }).status;
 					if (status === 403 || status === 404) return null; // unverifiable: the adoption refuses
@@ -359,9 +519,7 @@ export function scrubGithub(octokit: () => Octokit, holdingRepo: string, opts: {
 		},
 		createLabel: (fullName, label) => {
 			const { owner, repo } = split(fullName);
-			return octokit()
-				.request("POST /repos/{owner}/{repo}/labels", { owner, repo, ...label, ...signal() })
-				.then(() => undefined);
+			return req(octokit(), "POST /repos/{owner}/{repo}/labels", { owner, repo, ...label, ...signal() }).then(() => undefined);
 		},
 		issueAt: (fullName, number) => {
 			const { owner, repo } = split(fullName);
@@ -369,30 +527,22 @@ export function scrubGithub(octokit: () => Octokit, holdingRepo: string, opts: {
 		},
 		createIssue: (fullName, title, body) => {
 			const { owner, repo } = split(fullName);
-			return octokit()
-				.request("POST /repos/{owner}/{repo}/issues", { owner, repo, title, body, ...(signal() ?? {}) })
-				.then((res) => {
-					const data = res.data as { node_id?: unknown; number?: unknown };
-					if (typeof data.node_id !== "string" || typeof data.number !== "number")
-						throw new Error("the create-issue response carried no node id or number");
-					return { nodeId: data.node_id, number: data.number };
-				});
+			return req(octokit(), "POST /repos/{owner}/{repo}/issues", { owner, repo, title, body, ...withSignal(signal()) }).then((res) => {
+				if (typeof res.data.node_id !== "string" || typeof res.data.number !== "number")
+					throw new Error("the create-issue response carried no node id or number");
+				return { nodeId: res.data.node_id, number: res.data.number };
+			});
 		},
 		deleteIssue: (nodeId) =>
-			octokit()
-				.request("POST /graphql", {
-					query: `mutation($issueId:ID!){deleteIssue(input:{issueId:$issueId}){clientMutationId}}`,
-					variables: { issueId: nodeId },
-					...(signal() ?? {})
-				})
-				.then((res) => {
-					const data = res.data as { errors?: unknown };
-					if (data?.errors !== undefined)
+			gql(octokit(), `mutation($issueId:ID!){deleteIssue(input:{issueId:$issueId}){clientMutationId}}`, { issueId: nodeId }, signal()).then(
+				(envelope) => {
+					if (envelope?.errors !== undefined)
 						throw new GraphqlNoDataError(
-							`the issue could not be deleted (${JSON.stringify(data.errors)})`,
-							data.errors as Array<Record<string, unknown>>
+							`the issue could not be deleted (${JSON.stringify(envelope.errors)})`,
+							(envelope.errors as Array<Record<string, unknown>>) ?? []
 						);
-				}),
+				}
+			),
 		issueArchive: (fullName, number) => {
 			const { owner, repo } = split(fullName);
 			return issueArchiveOf(octokit(), owner, repo, number, signal());
@@ -409,45 +559,39 @@ export function scrubGithub(octokit: () => Octokit, holdingRepo: string, opts: {
 				{ owner, repo, issue_number: number },
 				signal()
 			).then((items) =>
-				(items as Array<Record<string, unknown>>)
-					.filter((c) => typeof c.id === "number" && typeof c.body === "string")
-					.map((c) => ({ id: c.id as number, body: c.body as string }))
+				// The map's typed comment rows; a row whose id/body is mistyped is skipped.
+				items.flatMap((c) => (typeof c.id === "number" && typeof c.body === "string" ? [{ id: c.id, body: c.body }] : []))
 			);
 		},
 		addComment: (fullName, number, body) => {
 			const { owner, repo } = split(fullName);
-			return octokit()
-				.request("POST /repos/{owner}/{repo}/issues/{issue_number}/comments", {
-					owner,
-					repo,
-					issue_number: number,
-					body,
-					...(signal() ?? {})
-				})
-				.then((res) => {
-					const data = res.data as { id?: unknown };
-					if (typeof data.id !== "number") throw new Error("the comment response carried no id");
-					return { id: data.id };
-				});
+			return req(octokit(), "POST /repos/{owner}/{repo}/issues/{issue_number}/comments", {
+				owner,
+				repo,
+				issue_number: number,
+				body,
+				...withSignal(signal())
+			}).then((res) => {
+				if (typeof res.data.id !== "number") throw new Error("the comment response carried no id");
+				return { id: res.data.id };
+			});
 		},
 		commitResolves: (fullName, token) => {
 			const { owner, repo } = split(fullName);
 			const refMissing = async (ref: string): Promise<boolean> => {
 				try {
-					await octokit().request("GET /repos/{owner}/{repo}/git/ref/{ref}", { owner, repo, ref, ...(signal() ?? {}) });
+					await req(octokit(), "GET /repos/{owner}/{repo}/git/ref/{ref}", { owner, repo, ref, ...withSignal(signal()) });
 					return false; // the branch or tag exists: the token is not a sha
 				} catch (err) {
 					if ((err as { status?: number }).status === 404) return true;
 					throw err;
 				}
 			};
-			return octokit()
-				.request("GET /repos/{owner}/{repo}/commits/{ref}", { owner, repo, ref: token, ...(signal() ?? {}) })
+			return req(octokit(), "GET /repos/{owner}/{repo}/commits/{ref}", { owner, repo, ref: token, ...withSignal(signal()) })
 				.then((res) => {
-					const data = res.data as { sha?: unknown };
 					// The commit read also resolves branch and tag names — the answer must be a
 					// COMMIT whose sha starts with the token, and nothing may be NAMED it.
-					if (typeof data.sha !== "string" || !data.sha.startsWith(token)) return false;
+					if (!res.data.sha.startsWith(token)) return false;
 					return refMissing(`heads/${token}`).then((noBranch) => (noBranch ? refMissing(`tags/${token}`) : false));
 				})
 				.catch((err) => {
@@ -458,185 +602,480 @@ export function scrubGithub(octokit: () => Octokit, holdingRepo: string, opts: {
 		},
 		defaultBranch: (fullName) => {
 			const { owner, repo } = split(fullName);
-			return octokit()
-				.request("GET /repos/{owner}/{repo}", { owner, repo, ...(signal() ?? {}) })
-				.then((res) => {
-					const data = res.data as { default_branch?: unknown };
-					return typeof data.default_branch === "string" && data.default_branch ? data.default_branch : null;
-				});
+			return req(octokit(), "GET /repos/{owner}/{repo}", { owner, repo, ...withSignal(signal()) }).then(
+				(res) => res.data.default_branch || null
+			);
 		},
 		commentIssue: (fullName, commentId) => {
 			const { owner, repo } = split(fullName);
 			// A REST comment id is not a GraphQL node id: the REST comment read carries
 			// issue_url (https://docs.github.com/en/rest/issues/comments#get-an-issue-comment).
-			return octokit()
-				.request("GET /repos/{owner}/{repo}/issues/comments/{comment_id}", { owner, repo, comment_id: commentId, ...(signal() ?? {}) })
-				.then((res) => {
-					const data = res.data as { issue_url?: unknown };
-					if (typeof data.issue_url !== "string") throw new Error(`comment ${commentId}'s issue_url is missing`);
-					const m = /\/issues\/(\d+)$/.exec(data.issue_url);
-					if (!m) throw new Error(`comment ${commentId}'s issue_url (${data.issue_url}) carries no issue number`);
-					return Number(m[1]);
-				});
+			return req(octokit(), "GET /repos/{owner}/{repo}/issues/comments/{comment_id}", {
+				owner,
+				repo,
+				comment_id: commentId,
+				...withSignal(signal())
+			}).then((res) => {
+				const issueUrl = res.data.issue_url;
+				if (typeof issueUrl !== "string") throw new Error(`comment ${commentId}'s issue_url is missing`);
+				const m = /\/issues\/(\d+)$/.exec(issueUrl);
+				if (!m) throw new Error(`comment ${commentId}'s issue_url (${issueUrl}) carries no issue number`);
+				return Number(m[1]);
+			});
 		},
 		issueBody: (fullName, number) => {
 			const { owner, repo } = split(fullName);
-			return octokit()
-				.request("GET /repos/{owner}/{repo}/issues/{issue_number}", { owner, repo, issue_number: number, ...(signal() ?? {}) })
-				.then((res) => {
-					const data = res.data as { body?: unknown };
-					return typeof data.body === "string" ? data.body : null;
-				});
+			return req(octokit(), "GET /repos/{owner}/{repo}/issues/{issue_number}", {
+				owner,
+				repo,
+				issue_number: number,
+				...withSignal(signal())
+			}).then((res) => res.data.body ?? null);
 		},
 		commentBody: (fullName, commentId) => {
 			const { owner, repo } = split(fullName);
-			return octokit()
-				.request("GET /repos/{owner}/{repo}/issues/comments/{comment_id}", { owner, repo, comment_id: commentId, ...(signal() ?? {}) })
-				.then((res) => {
-					const data = res.data as { body?: unknown };
-					if (typeof data.body !== "string") throw new Error("the comment response carried no body");
-					return data.body;
-				});
+			return req(octokit(), "GET /repos/{owner}/{repo}/issues/comments/{comment_id}", {
+				owner,
+				repo,
+				comment_id: commentId,
+				...withSignal(signal())
+			}).then((res) => {
+				if (typeof res.data.body !== "string") throw new Error("the comment response carried no body");
+				return res.data.body;
+			});
 		},
 		setIssueBody: (fullName, number, body) => {
 			const { owner, repo } = split(fullName);
-			return octokit()
-				.request("PATCH /repos/{owner}/{repo}/issues/{issue_number}", { owner, repo, issue_number: number, body, ...(signal() ?? {}) })
-				.then(() => undefined);
+			return req(octokit(), "PATCH /repos/{owner}/{repo}/issues/{issue_number}", {
+				owner,
+				repo,
+				issue_number: number,
+				body,
+				...withSignal(signal())
+			}).then(() => undefined);
 		},
 		setCommentBody: (fullName, commentId, body) => {
 			const { owner, repo } = split(fullName);
-			return octokit()
-				.request("PATCH /repos/{owner}/{repo}/issues/comments/{comment_id}", {
-					owner,
-					repo,
-					comment_id: commentId,
-					body,
-					...(signal() ?? {})
-				})
-				.then(() => undefined);
+			return req(octokit(), "PATCH /repos/{owner}/{repo}/issues/comments/{comment_id}", {
+				owner,
+				repo,
+				comment_id: commentId,
+				body,
+				...withSignal(signal())
+			}).then(() => undefined);
 		},
 		setIssueState: (fullName, number, state) => {
 			const { owner, repo } = split(fullName);
-			return octokit()
-				.request("PATCH /repos/{owner}/{repo}/issues/{issue_number}", { owner, repo, issue_number: number, state, ...(signal() ?? {}) })
-				.then(() => undefined);
+			return req(octokit(), "PATCH /repos/{owner}/{repo}/issues/{issue_number}", {
+				owner,
+				repo,
+				issue_number: number,
+				state,
+				...withSignal(signal())
+			}).then(() => undefined);
 		},
 		lockIssue: (fullName, number, reason) => {
 			const { owner, repo } = split(fullName);
-			return octokit()
-				.request("PUT /repos/{owner}/{repo}/issues/{issue_number}/lock", {
-					owner,
-					repo,
-					issue_number: number,
-					...(reason ? { lock_reason: reason as "off-topic" | "too heated" | "resolved" | "spam" } : {}),
-					...(signal() ?? {})
-				})
-				.then(() => undefined);
+			return req(octokit(), "PUT /repos/{owner}/{repo}/issues/{issue_number}/lock", {
+				owner,
+				repo,
+				issue_number: number,
+				...(reason ? { lock_reason: reason as "off-topic" | "too heated" | "resolved" | "spam" } : {}),
+				...withSignal(signal())
+			}).then(() => undefined);
 		},
 		unlockIssue: (fullName, number) => {
 			const { owner, repo } = split(fullName);
-			return octokit()
-				.request("DELETE /repos/{owner}/{repo}/issues/{issue_number}/lock", { owner, repo, issue_number: number, ...(signal() ?? {}) })
-				.then(() => undefined);
+			return req(octokit(), "DELETE /repos/{owner}/{repo}/issues/{issue_number}/lock", {
+				owner,
+				repo,
+				issue_number: number,
+				...withSignal(signal())
+			}).then(() => undefined);
 		},
 		pinIssue: (nodeId) =>
-			octokit()
-				.request("POST /graphql", {
-					query: `mutation($issueId:ID!){pinIssue(input:{issueId:$issueId}){issue{id}}}`,
-					variables: { issueId: nodeId },
-					...(signal() ?? {})
-				})
-				.then(({ data }) => {
-					if (data?.errors !== undefined) throw new GraphqlNoDataError(`pin issue ${nodeId}`, data.errors);
-				}),
+			gql(octokit(), `mutation($issueId:ID!){pinIssue(input:{issueId:$issueId}){issue{id}}}`, { issueId: nodeId }, signal()).then(
+				(envelope) => {
+					if (envelope?.errors !== undefined)
+						throw new GraphqlNoDataError(`pin issue ${nodeId}`, envelope.errors as Array<Record<string, unknown>>);
+				}
+			),
 		unpinIssue: (nodeId) =>
-			octokit()
-				.request("POST /graphql", {
-					query: `mutation($issueId:ID!){unpinIssue(input:{issueId:$issueId}){issue{id}}}`,
-					variables: { issueId: nodeId },
-					...(signal() ?? {})
-				})
-				.then(({ data }) => {
-					if (data?.errors !== undefined) throw new GraphqlNoDataError(`unpin issue ${nodeId}`, data.errors);
-				}),
+			gql(octokit(), `mutation($issueId:ID!){unpinIssue(input:{issueId:$issueId}){issue{id}}}`, { issueId: nodeId }, signal()).then(
+				(envelope) => {
+					if (envelope?.errors !== undefined)
+						throw new GraphqlNoDataError(`unpin issue ${nodeId}`, envelope.errors as Array<Record<string, unknown>>);
+				}
+			),
 		setLabels: (fullName, number, labels) => {
 			const { owner, repo } = split(fullName);
-			return octokit()
-				.request("PATCH /repos/{owner}/{repo}/issues/{issue_number}", { owner, repo, issue_number: number, labels, ...(signal() ?? {}) })
-				.then(() => undefined);
+			return req(octokit(), "PATCH /repos/{owner}/{repo}/issues/{issue_number}", {
+				owner,
+				repo,
+				issue_number: number,
+				labels,
+				...withSignal(signal())
+			}).then(() => undefined);
 		},
 		setMilestone: (fullName, number, milestone) => {
 			const { owner, repo } = split(fullName);
-			return octokit()
-				.request("PATCH /repos/{owner}/{repo}/issues/{issue_number}", { owner, repo, issue_number: number, milestone, ...(signal() ?? {}) })
-				.then(() => undefined);
+			return req(octokit(), "PATCH /repos/{owner}/{repo}/issues/{issue_number}", {
+				owner,
+				repo,
+				issue_number: number,
+				milestone,
+				...withSignal(signal())
+			}).then(() => undefined);
 		},
 		setIssueType: (fullName, number, type) => {
 			const { owner, repo } = split(fullName);
-			return octokit()
-				.request("PATCH /repos/{owner}/{repo}/issues/{issue_number}", { owner, repo, issue_number: number, type, ...(signal() ?? {}) })
-				.then(() => undefined);
+			return req(octokit(), "PATCH /repos/{owner}/{repo}/issues/{issue_number}", {
+				owner,
+				repo,
+				issue_number: number,
+				type,
+				...withSignal(signal())
+			}).then(() => undefined);
 		},
 		orgIssueTypes: (org) =>
-			octokit()
-				.request("GET /orgs/{org}/issue-types", { org, ...(signal() ?? {}) })
-				.then((res) => {
-					const data = res.data as unknown;
-					const items = Array.isArray(data) ? data : ((data as { issue_types?: unknown[] })?.issue_types ?? []);
-					return items.map((t) => String((t as { name?: unknown }).name ?? "")).filter(Boolean);
-				}),
+			req(octokit(), "GET /orgs/{org}/issue-types", { org, ...withSignal(signal()) }).then((res) =>
+				res.data.map((t) => t?.name).filter((n): n is string => typeof n === "string" && n.length > 0)
+			),
 		addSubIssue: (fullName, parentNumber, childId) => {
 			const { owner, repo } = split(fullName);
-			return octokit()
-				.request("POST /repos/{owner}/{repo}/issues/{issue_number}/sub_issues", {
-					owner,
-					repo,
-					issue_number: parentNumber,
-					sub_issue_id: childId,
-					...(signal() ?? {})
-				})
-				.then(() => undefined);
+			return req(octokit(), "POST /repos/{owner}/{repo}/issues/{issue_number}/sub_issues", {
+				owner,
+				repo,
+				issue_number: parentNumber,
+				sub_issue_id: childId,
+				...withSignal(signal())
+			}).then(() => undefined);
 		},
 		createMilestone: (fullName, milestone) => {
 			const { owner, repo } = split(fullName);
-			return octokit()
-				.request("POST /repos/{owner}/{repo}/milestones", {
+			return req(octokit(), "POST /repos/{owner}/{repo}/milestones", {
+				owner,
+				repo,
+				title: milestone.title,
+				...(milestone.state ? { state: milestone.state as "open" | "closed" } : {}),
+				...(milestone.due_on ? { due_on: milestone.due_on } : {}),
+				...(milestone.description ? { description: milestone.description } : {}),
+				...signal()
+			}).then(() => undefined);
+		},
+
+		// --- Slice 5: the restore kinds, secret access, dispatch, diff (design #291 §4c) ---
+
+		setDefaultBranch: (fullName, branch) => {
+			const { owner, repo } = split(fullName);
+			return req(octokit(), "PATCH /repos/{owner}/{repo}", { owner, repo, default_branch: branch, ...withSignal(signal()) }).then(
+				() => undefined
+			);
+		},
+		setRepoMeta: (fullName, patch) => {
+			const { owner, repo } = split(fullName);
+			const body = Object.fromEntries(Object.entries(patch).filter(([, v]) => v !== null));
+			return req(octokit(), "PATCH /repos/{owner}/{repo}", { owner, repo, ...body, ...withSignal(signal()) }).then(() => undefined);
+		},
+		setRepoFeatures: (fullName, patch) => {
+			const { owner, repo } = split(fullName);
+			return req(octokit(), "PATCH /repos/{owner}/{repo}", { owner, repo, ...patch, ...withSignal(signal()) }).then(() => undefined);
+		},
+		setMergeSettings: (fullName, patch) => {
+			const { owner, repo } = split(fullName);
+			return req(octokit(), "PATCH /repos/{owner}/{repo}", { owner, repo, ...patch, ...withSignal(signal()) }).then(() => undefined);
+		},
+		setCustomProperties: (fullName, properties) => {
+			const { owner, repo } = split(fullName);
+			return req(octokit(), "PATCH /repos/{owner}/{repo}/properties/values", {
+				owner,
+				repo,
+				properties: properties as Array<{ property_name: string; value: string | string[] | null }>,
+				...withSignal(signal())
+			}).then(() => undefined);
+		},
+		listVariables: async (fullName) => {
+			const { owner, repo } = split(fullName);
+			// The list response is an OBJECT carrying the variables array (the docs' shape),
+			// so the pagination reads .variables off each page.
+			const out: Array<{ name: string; value: string }> = [];
+			for (let page = 1; page <= 10; page++) {
+				const res = await req(octokit(), "GET /repos/{owner}/{repo}/actions/variables", {
 					owner,
 					repo,
-					title: milestone.title,
-					...(milestone.state ? { state: milestone.state as "open" | "closed" } : {}),
-					...(milestone.due_on ? { due_on: milestone.due_on } : {}),
-					...(milestone.description ? { description: milestone.description } : {}),
-					...signal()
-				})
-				.then(() => undefined);
+					per_page: 100,
+					page,
+					...withSignal(signal())
+				});
+				const vars = res.data.variables ?? [];
+				for (const v of vars) {
+					const name = String(v.name ?? "");
+					if (name !== "") out.push({ name, value: String(v.value ?? "") });
+				}
+				if (vars.length < 100) return out;
+			}
+			throw new Error("GET /repos/{owner}/{repo}/actions/variables has more than 1000 items");
+		},
+		updateVariable: (fullName, name, value) => {
+			const { owner, repo } = split(fullName);
+			return req(octokit(), "PATCH /repos/{owner}/{repo}/actions/variables/{name}", {
+				owner,
+				repo,
+				name,
+				value,
+				...withSignal(signal())
+			}).then(() => undefined);
+		},
+		createVariable: (fullName, v) => {
+			const { owner, repo } = split(fullName);
+			return req(octokit(), "POST /repos/{owner}/{repo}/actions/variables", {
+				owner,
+				repo,
+				name: v.name,
+				value: v.value,
+				...withSignal(signal())
+			}).then(() => undefined);
+		},
+		createEnvironment: (fullName, name, config) => {
+			const { owner, repo } = split(fullName);
+			// The endpoint's body contract (the docs' "Create or update an environment",
+			// https://docs.github.com/en/rest/deployments/environments#create-or-update-an-environment):
+			// wait_timer, prevent_self_review, reviewers, deployment_branch_policy. Everything
+			// else the detail carries (ids, urls, timestamps) is server-assigned and must not
+			// be sent back.
+			return req(octokit(), "PUT /repos/{owner}/{repo}/environments/{environment_name}", {
+				owner,
+				repo,
+				environment_name: name,
+				...(config.wait_timer !== undefined ? { wait_timer: config.wait_timer } : {}),
+				...(config.prevent_self_review !== undefined ? { prevent_self_review: config.prevent_self_review } : {}),
+				...(config.reviewers !== undefined ? { reviewers: config.reviewers } : {}),
+				...(config.deployment_branch_policy !== undefined ? { deployment_branch_policy: config.deployment_branch_policy } : {}),
+				...withSignal(signal())
+			}).then(() => undefined);
+		},
+		createEnvironmentVariable: (fullName, name, v) => {
+			const { owner, repo } = split(fullName);
+			return req(octokit(), "POST /repos/{owner}/{repo}/environments/{environment_name}/variables", {
+				owner,
+				repo,
+				environment_name: name,
+				name: v.name,
+				value: v.value,
+				...withSignal(signal())
+			}).then(() => undefined);
+		},
+		createDeploymentBranchPolicy: (fullName, name, policy) => {
+			const { owner, repo } = split(fullName);
+			return req(octokit(), "POST /repos/{owner}/{repo}/environments/{environment_name}/deployment-branch-policies", {
+				owner,
+				repo,
+				environment_name: name,
+				name: policy.name,
+				type: policy.type,
+				...withSignal(signal())
+			}).then(() => undefined);
+		},
+		listIssueDatabaseIds: (fullName) => {
+			const { owner, repo } = split(fullName);
+			return collectList(octokit(), "GET /repos/{owner}/{repo}/issues", { owner, repo, state: "all" }, signal()).then((items) =>
+				// The map's typed issue rows: id is a number, pull_request marks a PR.
+				// The map's issue id is number | bigint — the seam's contract is number.
+				items.filter((i) => i.pull_request === undefined).map((i) => Number(i.id))
+			);
+		},
+		listWebhooks: (fullName) => {
+			const { owner, repo } = split(fullName);
+			return collectList(octokit(), "GET /repos/{owner}/{repo}/hooks", { owner, repo }, signal()).then((items) =>
+				// The map's typed hook rows: id, config, events, active.
+				items.map((h) => ({
+					id: h.id,
+					config: h.config,
+					...(Array.isArray(h.events) ? { events: [...h.events] } : {}),
+					...(h.active !== undefined ? { active: h.active } : {})
+				}))
+			);
+		},
+		updateWebhook: (fullName, id, patch) => {
+			const { owner, repo } = split(fullName);
+			return req(octokit(), "PATCH /repos/{owner}/{repo}/hooks/{hook_id}", {
+				owner,
+				repo,
+				hook_id: id,
+				active: patch.active,
+				...withSignal(signal())
+			}).then(() => undefined);
+		},
+		createWebhook: (fullName, hook) => {
+			const { owner, repo } = split(fullName);
+			return req(octokit(), "POST /repos/{owner}/{repo}/hooks", {
+				owner,
+				repo,
+				name: "web",
+				// The secret is deliberately NOT sent (design #291 §4c): a masked secret
+				// would 422, a real one never belongs in a restore — manual.md carries it.
+				config: {
+					url: hook.config.url,
+					...(hook.config.content_type !== undefined ? { content_type: hook.config.content_type } : {}),
+					...(hook.config.insecure_ssl !== undefined ? { insecure_ssl: hook.config.insecure_ssl } : {})
+				},
+				...(hook.events !== undefined ? { events: hook.events } : {}),
+				active: false, // recreated inactive (design #291 §4c): the agent turns it on
+				...withSignal(signal())
+			}).then((res) => {
+				if (typeof res.data.id !== "number") throw new Error("the webhook create carried no id");
+				return { id: res.data.id };
+			});
+		},
+		addCollaborator: (fullName, username, permission) => {
+			const { owner, repo } = split(fullName);
+			return req(octokit(), "PUT /repos/{owner}/{repo}/collaborators/{username}", {
+				owner,
+				repo,
+				username,
+				permission,
+				...withSignal(signal())
+			}).then(() => undefined);
+		},
+		addTeam: (org, slug, owner, repo, permission) => {
+			// The docs' team-repo access route (the service maps the snapshot's ladder):
+			// https://docs.github.com/en/rest/teams/teams#add-or-update-team-repository-permissions
+			return req(octokit(), "PUT /orgs/{org}/teams/{team_slug}/repos/{owner}/{repo}", {
+				org,
+				team_slug: slug,
+				owner,
+				repo,
+				permission,
+				...withSignal(signal())
+			}).then(() => undefined);
+		},
+		setActionsPermissions: (fullName, patch) => {
+			const { owner, repo } = split(fullName);
+			// The docs' endpoint is PUT ("Set GitHub Actions permissions for a repository"):
+			// https://docs.github.com/en/rest/actions/permissions#set-github-actions-permissions-for-a-repository
+			return req(octokit(), "PUT /repos/{owner}/{repo}/actions/permissions", {
+				owner,
+				repo,
+				enabled: patch.enabled,
+				...(patch.allowed_actions !== undefined ? { allowed_actions: patch.allowed_actions } : {}),
+				...(patch.sha_pinning_required !== undefined ? { sha_pinning_required: patch.sha_pinning_required } : {}),
+				...withSignal(signal())
+			}).then(() => undefined);
+		},
+		setSelectedActions: (fullName, selection) => {
+			const { owner, repo } = split(fullName);
+			// The docs' body fields ("Set allowed actions for a repository"):
+			// https://docs.github.com/en/rest/actions/permissions#set-allowed-actions-for-a-repository
+			return req(octokit(), "PUT /repos/{owner}/{repo}/actions/permissions/selected-actions", {
+				owner,
+				repo,
+				...(selection.github_owned_allowed !== undefined ? { github_owned_allowed: selection.github_owned_allowed } : {}),
+				...(selection.verified_allowed !== undefined ? { verified_allowed: selection.verified_allowed } : {}),
+				...(selection.patterns_allowed !== undefined ? { patterns_allowed: selection.patterns_allowed } : {}),
+				...withSignal(signal())
+			}).then(() => undefined);
+		},
+		orgActionsPermissions: (org) =>
+			req(octokit(), "GET /orgs/{org}/actions/permissions", { org, ...withSignal(signal()) }).then((res) => res.data),
+		// The per-item grants (design §4c, secret_access): the snapshot is the authority, so
+		// the broker never reads the live list and never PUTs a whole one — one repository
+		// is added per call, on the family's own route:
+		// https://docs.github.com/en/rest/actions/secrets#add-selected-repository-to-an-organization-secret
+		// https://docs.github.com/en/rest/dependabot/secrets#add-selected-repository-to-an-organization-secret
+		// https://docs.github.com/en/rest/actions/variables#add-selected-repository-to-an-organization-variable
+		grantOrgSecretRepo: (org, kind, name, repositoryId) => {
+			const routes = {
+				"actions-secret": "PUT /orgs/{org}/actions/secrets/{secret_name}/repositories/{repository_id}",
+				"dependabot-secret": "PUT /orgs/{org}/dependabot/secrets/{secret_name}/repositories/{repository_id}",
+				"org-variable": "PUT /orgs/{org}/actions/variables/{name}/repositories/{repository_id}"
+			} as const;
+			const route = routes[kind];
+			const params =
+				kind === "org-variable"
+					? { org, name, repository_id: repositoryId, ...withSignal(signal()) }
+					: { org, secret_name: name, repository_id: repositoryId, ...withSignal(signal()) };
+			return req(octokit(), route, params).then(() => undefined);
+		},
+		dispatchWorkflow: (owner, repo, workflow, ref, inputs) =>
+			req(octokit(), "POST /repos/{owner}/{repo}/actions/workflows/{workflow_id}/dispatches", {
+				owner,
+				repo,
+				workflow_id: workflow,
+				ref,
+				inputs,
+				// The docs' body field ("Whether the response should include the workflow
+				// run ID and URLs"): https://docs.github.com/en/rest/actions/workflows#create-a-workflow-dispatch-event
+				return_run_details: true,
+				...withSignal(signal())
+			}).then((res) => {
+				// The run is bound ONLY by the run id the response returns (design §4c):
+				// the docs' 200 body carries workflow_run_id; a 204 (no run details) is
+				// unbound and can never satisfy the onboarding requirement.
+				const runId = res.data?.workflow_run_id;
+				return { runId: typeof runId === "number" && Number.isInteger(runId) ? runId : null };
+			}),
+		runState: (owner, repo, runId) =>
+			req(octokit(), "GET /repos/{owner}/{repo}/actions/runs/{run_id}", { owner, repo, run_id: runId, ...withSignal(signal()) }).then(
+				(res) => ({ status: res.data.status ?? null, conclusion: res.data.conclusion ?? null })
+			),
+		repoNameOfNode: (nodeId) =>
+			gql(
+				octokit(),
+				// DiscussionComment, CommitComment and PullRequestReview nodes resolve to
+				// their repository too (finding: don't over-block — the guard refuses only
+				// when the repo IS a chain's repo or holding).
+				`query($id:ID!){node(id:$id){__typename ... on Repository{owner{login} name} ... on Issue{repository{owner{login} name}} ... on PullRequest{repository{owner{login} name}} ... on IssueComment{repository{owner{login} name}} ... on PullRequestReviewComment{repository{owner{login} name}} ... on PullRequestReviewThread{repository{owner{login} name}} ... on DiscussionComment{discussion{repository{owner{login} name}}} ... on CommitComment{repository{owner{login} name}} ... on PullRequestReview{repository{owner{login} name}}}}`,
+				{ id: nodeId },
+				signal()
+			).then((envelope) => {
+				if (envelope?.errors !== undefined) return null; // the guard refuses an unsettled lookup
+				if (envelope === undefined) return null;
+				// Checked reads; the node's variants are optional (the query unions them), so
+				// absence is meaningful here — only a MISTYPED present field fails closed.
+				const node = envelope.data?.node;
+				if (node === undefined) return null;
+				if (typeof node !== "object" || node === null) return null; // an unsettled shape
+				const record = node as Record<string, unknown>; // the checked narrowing (typeof above)
+				const direct = gqlOptional(record, "repository");
+				const viaDiscussion = gqlOptional(gqlOptional(record, "discussion") as Record<string, unknown> | undefined, "repository");
+				// A DiscussionComment reaches its repository through .discussion (GitHub's
+				// schema has no direct repository field on it); the other kinds carry
+				// .repository directly; a Repository node is the repo itself.
+				const repository =
+					typeof direct === "object" && direct !== null
+						? direct
+						: typeof viaDiscussion === "object" && viaDiscussion !== null
+							? viaDiscussion
+							: { owner: gqlOptional(record, "owner"), name: gqlOptional(record, "name") };
+				const repo = recordOf(repository);
+				const ownerRecord = repo ? recordOf(gqlOptional(repo, "owner")) : undefined;
+				const login = ownerRecord ? gqlOptional(ownerRecord, "login") : undefined;
+				const name = gqlOptional(repo, "name");
+				if (typeof login !== "string" || typeof name !== "string") return null;
+				return `${login}/${name}`.toLowerCase();
+			}),
+		listRulesets: (fullName) => {
+			const { owner, repo } = split(fullName);
+			return collectList(octokit(), "GET /repos/{owner}/{repo}/rulesets", { owner, repo }, signal()).then(
+				(items) => items as Array<Record<string, unknown>>
+			);
+		},
+		branchProtection: (fullName, branch) => {
+			const { owner, repo } = split(fullName);
+			return req(octokit(), "GET /repos/{owner}/{repo}/branches/{branch}/protection", { owner, repo, branch, ...withSignal(signal()) })
+				.then((res) => res.data)
+				.catch((err) => {
+					const status = (err as { status?: number }).status;
+					if (status === 404) return null; // unprotected
+					if (status === 403) return "unknown"; // the token cannot see it: NOT the same as unprotected
+					throw err;
+				});
 		}
 	};
 }
 
 // ---- The seam's local implementations over the injected client. The pure ones live in
 // src/core/verbs/scrub/; these are small enough to stay beside the seam.
-
-async function collectList(
-	octokit: Octokit,
-	route: string,
-	params: Record<string, unknown>,
-	signal: { signal: AbortSignal } | undefined,
-	pages = 10
-): Promise<unknown[]> {
-	const items: unknown[] = [];
-	for (let page = 1; page <= pages; page++) {
-		const res = await octokit.request(route, { ...params, per_page: 100, page, ...(signal ?? {}) });
-		const data = res.data as unknown;
-		const pageItems = Array.isArray(data)
-			? data
-			: ((data as { labels?: unknown[]; milestones?: unknown[] })?.labels ?? (data as { milestones?: unknown[] })?.milestones ?? []);
-		items.push(...pageItems);
-		if (pageItems.length < 100) return items;
-	}
-	throw new Error(`${route} has more than ${pages * 100} items`);
-}
 
 /** The issue count over EVERY issue (open and closed — closed issues are destroyed just
  * as dead), PRs excluded. Paginates to the END of the list (large repos are in scope — a
@@ -650,15 +1089,16 @@ async function allIssuesOf(
 	let count = 0;
 	let lowest: number | undefined;
 	for (let page = 1; ; page++) {
-		const res = await octokit.request("GET /repos/{owner}/{repo}/issues", {
+		const res = await req(octokit, "GET /repos/{owner}/{repo}/issues", {
 			owner,
 			repo,
 			state: "all",
 			per_page: 100,
 			page,
-			...(signal ?? {})
+			...withSignal(signal)
 		});
-		const data = Array.isArray(res.data) ? (res.data as Array<{ number?: unknown; pull_request?: unknown }>) : [];
+		// The map's data IS the issue array; the item shape is checked as it is read.
+		const data = Array.isArray(res.data) ? res.data : [];
 		for (const item of data) {
 			if (typeof item.number !== "number" || item.pull_request !== undefined) continue;
 			count++;
@@ -678,22 +1118,21 @@ async function issueNodeOf(
 	issueNumber: number,
 	signal: { signal: AbortSignal } | undefined
 ): Promise<{ nodeId: string; repoId: number; createdAt: string }> {
-	const res = (await octokit.request("POST /graphql", {
-		query: `query($owner:String!$repo:String!$number:Int!){repository(owner:$owner name:$repo){databaseId issue(number:$number){id createdAt}}}`,
-		variables: { owner, repo, number: issueNumber },
-		...(signal ?? {})
-	})) as { data?: unknown };
-	const data = res.data as
-		{ data?: { repository?: { databaseId?: unknown; issue?: { id?: unknown; createdAt?: unknown } } }; errors?: unknown } | undefined;
-	const repository = data?.data?.repository;
-	const nodeId = repository?.issue?.id;
-	const repoId = repository?.databaseId;
-	const createdAt = repository?.issue?.createdAt;
-	if (data?.errors !== undefined || typeof nodeId !== "string" || typeof repoId !== "number" || typeof createdAt !== "string")
-		throw new GraphqlNoDataError(
-			`the issue's node could not be read (${JSON.stringify(data?.errors ?? "no data")})`,
-			(data?.errors as Array<Record<string, unknown>>) ?? []
-		);
+	const envelope = await gql(
+		octokit,
+		`query($owner:String!$repo:String!$number:Int!){repository(owner:$owner name:$repo){databaseId issue(number:$number){id createdAt}}}`,
+		{ owner, repo, number: issueNumber },
+		signal
+	);
+	const errors = envelope?.errors;
+	if (envelope === undefined || errors !== undefined)
+		throw new GraphqlNoDataError(`the issue's node could not be read (${JSON.stringify(errors ?? "no data")})`, errors ?? []);
+	// Checked reads: a missing or mistyped field THROWS (fail closed, the round-4 A2).
+	const repository = gqlObject(gqlOptional(envelope.data, "repository"), "repository");
+	const issue = gqlObject(gqlOptional(repository, "issue"), "repository.issue");
+	const nodeId = gqlString(issue, "id", "repository.issue");
+	const repoId = gqlNumber(repository, "databaseId", "repository");
+	const createdAt = gqlString(issue, "createdAt", "repository.issue");
 	return { nodeId, repoId, createdAt };
 }
 
@@ -711,19 +1150,19 @@ async function transferIssueOf(
 	signal: { signal: AbortSignal } | undefined
 ): Promise<{ nodeId: string; number: number }> {
 	const targetRepoNodeId = await repoNodeIdOf(octokit, targetOwner, targetRepo, signal);
-	const res = (await octokit.request("POST /graphql", {
-		query: `mutation($issueId:ID!$repositoryId:ID!){transferIssue(input:{issueId:$issueId repositoryId:$repositoryId}){issue{id number}}}`,
-		variables: { issueId: issueNodeId, repositoryId: targetRepoNodeId },
-		...(signal ?? {})
-	})) as { data?: unknown };
-	const data = res.data as { data?: { transferIssue?: { issue?: { id?: unknown; number?: unknown } } }; errors?: unknown } | undefined;
-	const nodeId = data?.data?.transferIssue?.issue?.id;
-	const number = data?.data?.transferIssue?.issue?.number;
-	if (data?.errors !== undefined || typeof nodeId !== "string" || typeof number !== "number")
-		throw new GraphqlNoDataError(
-			`the transfer could not be read (${JSON.stringify(data?.errors ?? "no data")})`,
-			(data?.errors as Array<Record<string, unknown>>) ?? []
-		);
+	const envelope = await gql(
+		octokit,
+		`mutation($issueId:ID!$repositoryId:ID!){transferIssue(input:{issueId:$issueId repositoryId:$repositoryId}){issue{id number}}}`,
+		{ issueId: issueNodeId, repositoryId: targetRepoNodeId },
+		signal
+	);
+	const errors = envelope?.errors;
+	if (envelope === undefined || errors !== undefined)
+		throw new GraphqlNoDataError(`the transfer could not be read (${JSON.stringify(errors ?? "no data")})`, errors ?? []);
+	const transfer = gqlObject(gqlOptional(envelope.data, "transferIssue"), "transferIssue");
+	const issue = gqlObject(gqlOptional(transfer, "issue"), "transferIssue.issue");
+	const nodeId = gqlString(issue, "id", "transferIssue.issue");
+	const number = gqlNumber(issue, "number", "transferIssue.issue");
 	return { nodeId, number };
 }
 
@@ -746,18 +1185,18 @@ async function transferNodeBack(
 	const destParts = splitFullName(dest.fullName);
 	if (!destParts) throw new Error(`"${dest.fullName}" is not an owner/repo name`);
 	const targetRepoNodeId = await repoNodeIdOf(octokit, destParts.owner, destParts.repo, signal);
-	const res = (await octokit.request("POST /graphql", {
-		query: `mutation($issueId:ID!$repositoryId:ID!){transferIssue(input:{issueId:$issueId repositoryId:$repositoryId}){issue{number}}}`,
-		variables: { issueId: nodeId, repositoryId: targetRepoNodeId },
-		...(signal ?? {})
-	})) as { data?: unknown };
-	const data = res.data as { data?: { transferIssue?: { issue?: { number?: unknown } } }; errors?: unknown } | undefined;
-	const number = data?.data?.transferIssue?.issue?.number;
-	if (data?.errors !== undefined || typeof number !== "number")
-		throw new GraphqlNoDataError(
-			`the transfer back could not be read (${JSON.stringify(data?.errors ?? "no data")})`,
-			(data?.errors as Array<Record<string, unknown>>) ?? []
-		);
+	const envelope = await gql(
+		octokit,
+		`mutation($issueId:ID!$repositoryId:ID!){transferIssue(input:{issueId:$issueId repositoryId:$repositoryId}){issue{number}}}`,
+		{ issueId: nodeId, repositoryId: targetRepoNodeId },
+		signal
+	);
+	const errors = envelope?.errors;
+	if (envelope === undefined || errors !== undefined)
+		throw new GraphqlNoDataError(`the transfer back could not be read (${JSON.stringify(errors ?? "no data")})`, errors ?? []);
+	const transfer = gqlObject(gqlOptional(envelope.data, "transferIssue"), "transferIssue");
+	const issue = gqlObject(gqlOptional(transfer, "issue"), "transferIssue.issue");
+	const number = gqlNumber(issue, "number", "transferIssue.issue");
 	return { number, fullName: dest.fullName };
 }
 
@@ -769,10 +1208,9 @@ async function repoIdentityById(
 	signal: { signal: AbortSignal } | undefined
 ): Promise<RepoIdentity | undefined> {
 	try {
-		const res = await octokit.request("GET /repositories/{repo_id}", { repo_id: id, ...(signal ?? {}) });
-		const data = res.data as { id?: unknown; full_name?: unknown };
-		if (typeof data.id !== "number" || typeof data.full_name !== "string") return undefined;
-		return { id: data.id, fullName: data.full_name };
+		const res = await req(octokit, "GET /repositories/{repo_id}", { repo_id: id, ...withSignal(signal) });
+		if (typeof res.data.id !== "number" || typeof res.data.full_name !== "string") return undefined;
+		return { id: res.data.id, fullName: res.data.full_name };
 	} catch (err) {
 		if ((err as { status?: number }).status === 404) return undefined;
 		throw err;
@@ -788,28 +1226,24 @@ async function issueNodeByIdOf(
 	nodeId: string,
 	signal: { signal: AbortSignal } | undefined
 ): Promise<{ nodeId: string; number: number; repoDatabaseId: number } | undefined> {
-	const res = (await octokit.request("POST /graphql", {
-		query: `query($id:ID!){node(id:$id){... on Issue{id number repository{databaseId}}}}`,
-		variables: { id: nodeId },
-		...(signal ?? {})
-	})) as { data?: unknown };
+	const envelope = await gql(
+		octokit,
+		`query($id:ID!){node(id:$id){... on Issue{id number repository{databaseId}}}}`,
+		{ id: nodeId },
+		signal
+	);
 	// Only a PROVEN absence counts as gone (design §4c): a GraphQL `NOT_FOUND` error type,
 	// or a node-less response with no errors (the docs' node lookup returns data.node =
 	// null for an id that does not exist). Anything else — a server error, a rate limit,
 	// a shape the code does not recognise — must refuse with "outcome unknown", never
 	// masquerade as gone: the callers treat gone as "the earlier write landed".
-	const data = res.data as
-		| {
-				data?: { node?: { id?: unknown; number?: unknown; repository?: { databaseId?: unknown } } | null };
-				errors?: Array<{ type?: unknown; message?: unknown }>;
-		  }
-		| undefined;
-	if (data?.errors !== undefined) {
-		const notFound = data.errors.some((e) => e.type === "NOT_FOUND");
+	const nodeErrors = envelope?.errors;
+	if (nodeErrors !== undefined) {
+		const notFound = nodeErrors.some((e) => (e as { type?: unknown }).type === "NOT_FOUND");
 		if (!notFound)
 			throw Object.assign(
 				new Error(
-					`the node read gave an unsettled outcome (outcome unknown: ${data.errors.map((e) => String(e.message ?? e.type)).join("; ")})`
+					`the node read gave an unsettled outcome (outcome unknown: ${nodeErrors.map((e) => String((e as { message?: unknown }).message ?? (e as { type?: unknown }).type)).join("; ")})`
 				),
 				{
 					outcomeUnknown: true
@@ -817,11 +1251,30 @@ async function issueNodeByIdOf(
 			);
 		return undefined; // NOT_FOUND: the node id does not exist
 	}
-	const node = data?.data?.node;
-	if (!node) return undefined; // a clean response with no node: the id does not exist
-	if (typeof node.id !== "string" || typeof node.number !== "number" || typeof node.repository?.databaseId !== "number")
-		throw Object.assign(new Error("the node read gave a shape this broker does not recognise (outcome unknown)"), { outcomeUnknown: true });
-	return { nodeId: node.id, number: node.number, repoDatabaseId: node.repository.databaseId };
+	if (envelope === undefined) throw new Error("the node read gave no envelope (outcome unknown)");
+	const nodeRaw = gqlOptional(envelope.data, "node");
+	if (nodeRaw === null) return undefined; // the docs' node lookup: null = no such id
+	// A MISSING node field (not null) is a mistyped read: fail closed, as an
+	// outcome-unknown refusal — the write that produced this node may have landed, so the
+	// caller must treat it as uncertain, never as gone.
+	try {
+		const node = gqlObject(nodeRaw, "node");
+		const repository = gqlObject(gqlOptional(node, "repository"), "node.repository");
+		return {
+			nodeId: gqlString(node, "id", "node"),
+			number: gqlNumber(node, "number", "node"),
+			repoDatabaseId: gqlNumber(repository, "databaseId", "node.repository")
+		};
+	} catch (err) {
+		if (err instanceof GraphqlReadError)
+			throw Object.assign(
+				new Error(`the node read gave a shape this broker does not recognise (outcome unknown: ${(err as Error).message})`),
+				{
+					outcomeUnknown: true
+				}
+			);
+		throw err;
+	}
 }
 
 /**
@@ -847,56 +1300,60 @@ async function findTransferredIssueOf(
 	const matches: Array<{ nodeId: string; number: number }> = [];
 	let cursor: string | undefined;
 	for (let page = 0; page < ADOPTION_PAGES; page++) {
-		const res = (await octokit.request("POST /graphql", { query, variables: { owner, repo, cursor }, ...(signal ?? {}) })) as {
-			data?: unknown;
-		};
-		const data = res.data as
-			| {
-					data?: { repository?: { issues?: { pageInfo?: { hasNextPage?: unknown; endCursor?: unknown }; nodes?: unknown[] } } };
-					errors?: unknown;
-			  }
-			| undefined;
-		const conn = data?.data?.repository?.issues;
-		if (data?.errors !== undefined || !conn)
-			throw new GraphqlNoDataError(
-				`holding's issues could not be read (${JSON.stringify(data?.errors ?? "no data")})`,
-				(data?.errors as Array<Record<string, unknown>>) ?? []
-			);
-		for (const node of (conn.nodes ?? []) as Array<Record<string, unknown>>) {
-			const id = node.id;
-			const number = node.number;
-			if (typeof id !== "string" || typeof number !== "number") continue;
+		const envelope = await gql(octokit, query, { owner, repo, cursor }, signal);
+		const walkErrors = envelope?.errors;
+		if (envelope === undefined || walkErrors !== undefined)
+			throw new GraphqlNoDataError(`holding's issues could not be read (${JSON.stringify(walkErrors ?? "no data")})`, walkErrors ?? []);
+		// Checked reads: a mistyped field throws (fail closed).
+		const repository = gqlObject(gqlOptional(envelope.data, "repository"), "repository");
+		const conn = gqlObject(gqlOptional(repository, "issues"), "repository.issues");
+		const pageInfo = gqlObject(gqlOptional(conn, "pageInfo"), "repository.issues.pageInfo");
+		for (const raw of gqlArray(conn, "nodes", "repository.issues")) {
+			const node = gqlObject(raw, "repository.issues.nodes[]");
+			let id: string;
+			let number: number;
+			try {
+				id = gqlString(node, "id", "node");
+				number = gqlNumber(node, "number", "node");
+			} catch {
+				continue; // a node without an id/number is not a holding issue
+			}
 			if (node.createdAt !== createdAt) continue;
-			const events = ((node.timelineItems as { nodes?: unknown[] })?.nodes ?? []) as Array<Record<string, unknown>>;
-			const fromRepo = events.some((e) => (e.fromRepository as { databaseId?: unknown })?.databaseId === repoId);
+			const timeline = gqlObject(gqlOptional(node, "timelineItems"), "node.timelineItems");
+			const events = gqlArray(timeline, "nodes", "node.timelineItems.nodes");
+			const fromRepo = events.some((e) => {
+				const event = typeof e === "object" && e !== null ? (e as Record<string, unknown>) : undefined;
+				const from = event ? gqlOptional(event, "fromRepository") : undefined;
+				return typeof from === "object" && from !== null && (from as Record<string, unknown>).databaseId === repoId;
+			});
 			if (fromRepo) matches.push({ nodeId: id, number });
 		}
-		if (conn.pageInfo?.hasNextPage !== true) {
+		if (gqlOptional(pageInfo, "hasNextPage") !== true) {
 			if (matches.length === 1) return matches[0]!;
 			if (matches.length > 1)
 				throw new Error(`more than one holding issue came from repo id ${repoId} at ${createdAt} — the adoption is ambiguous`);
 			return undefined;
 		}
-		cursor = typeof conn.pageInfo?.endCursor === "string" ? conn.pageInfo.endCursor : undefined;
-		if (cursor === undefined)
+		const endCursor = gqlOptional(pageInfo, "endCursor");
+		if (typeof endCursor !== "string")
 			throw new Error(`holding's issue list is longer than the walk could follow (no end cursor) — the adoption is incomplete`);
+		cursor = endCursor;
 	}
 	throw new Error(`holding has more than ${ADOPTION_PAGES * 100} issues — the adoption search hit its page cap`);
 }
 
 async function repoNodeIdOf(octokit: Octokit, owner: string, repo: string, signal: { signal: AbortSignal } | undefined): Promise<string> {
-	const res = (await octokit.request("POST /graphql", {
-		query: `query($owner:String!$repo:String!){repository(owner:$owner name:$repo){id}}`,
-		variables: { owner, repo },
-		...(signal ?? {})
-	})) as {
-		data?: unknown;
-	};
-	const data = res.data as { data?: { repository?: { id?: unknown } }; errors?: unknown } | undefined;
-	const id = data?.data?.repository?.id;
-	if (data?.errors !== undefined || typeof id !== "string")
-		throw new Error(`the repo's node id could not be read (${JSON.stringify(data?.errors ?? "no data")})`);
-	return id;
+	const envelope = await gql(
+		octokit,
+		`query($owner:String!$repo:String!){repository(owner:$owner name:$repo){id}}`,
+		{ owner, repo },
+		signal
+	);
+	const idErrors = envelope?.errors;
+	if (envelope === undefined || idErrors !== undefined)
+		throw new Error(`the repo's node id could not be read (${JSON.stringify(idErrors ?? "no data")})`);
+	const repository = gqlObject(gqlOptional(envelope.data, "repository"), "repository");
+	return gqlString(repository, "id", "repository.id");
 }
 
 async function deleteHoldingMarkerOf(
@@ -906,13 +1363,13 @@ async function deleteHoldingMarkerOf(
 	sha: string,
 	signal: { signal: AbortSignal } | undefined
 ): Promise<void> {
-	await octokit.request("DELETE /repos/{owner}/{repo}/contents/{path}", {
+	await req(octokit, "DELETE /repos/{owner}/{repo}/contents/{path}", {
 		owner,
 		repo,
 		path: "SCRUB-LOCK.json",
 		message: "repo-scrub: release the holding lock",
 		sha,
-		...(signal ?? {})
+		...withSignal(signal)
 	});
 }
 
@@ -929,29 +1386,21 @@ async function issueAtOf(
 	{ gone: true } | { gone: false; nodeId: string; id: number; number: number; body: string | null; createdAt: string } | undefined
 > {
 	try {
-		const res = await octokit.request("GET /repos/{owner}/{repo}/issues/{issue_number}", {
+		const res = await req(octokit, "GET /repos/{owner}/{repo}/issues/{issue_number}", {
 			owner,
 			repo,
 			issue_number: number,
-			...(signal ?? {})
+			...withSignal(signal)
 		});
-		const data = res.data as {
-			node_id?: unknown;
-			id?: unknown;
-			number?: unknown;
-			body?: unknown;
-			created_at?: unknown;
-			pull_request?: unknown;
-		};
-		if (typeof data.node_id !== "string" || typeof data.id !== "number" || typeof data.number !== "number")
+		if (typeof res.data.node_id !== "string" || typeof res.data.id !== "number" || typeof res.data.number !== "number")
 			throw new Error(`issue #${number} did not read back with its ids`);
 		return {
 			gone: false,
-			nodeId: data.node_id,
-			id: data.id,
-			number: data.number,
-			body: typeof data.body === "string" ? data.body : null,
-			createdAt: typeof data.created_at === "string" ? data.created_at : ""
+			nodeId: res.data.node_id,
+			id: res.data.id,
+			number: res.data.number,
+			body: typeof res.data.body === "string" ? res.data.body : null,
+			createdAt: typeof res.data.created_at === "string" ? res.data.created_at : ""
 		};
 	} catch (err) {
 		const status = (err as { status?: number }).status;
@@ -980,35 +1429,26 @@ async function issueArchiveOf(
 	labels: string[];
 	comments: Array<{ id: number; author: string; body: string; createdAt: string }>;
 }> {
-	const res = await octokit.request("GET /repos/{owner}/{repo}/issues/{issue_number}", {
+	const res = await req(octokit, "GET /repos/{owner}/{repo}/issues/{issue_number}", {
 		owner,
 		repo,
 		issue_number: number,
-		...(signal ?? {})
+		...withSignal(signal)
 	});
-	const data = res.data as {
-		node_id?: unknown;
-		number?: unknown;
-		title?: unknown;
-		body?: unknown;
-		state?: unknown;
-		created_at?: unknown;
-		closed_at?: unknown;
-		labels?: unknown;
-	};
+	const data = res.data;
 	if (typeof data.node_id !== "string" || typeof data.number !== "number")
 		throw new Error(`issue #${number} did not read back with its ids`);
 	const comments: Array<{ id: number; author: string; body: string; createdAt: string }> = [];
 	for (let page = 1; ; page++) {
-		const cres = await octokit.request("GET /repos/{owner}/{repo}/issues/{issue_number}/comments", {
+		const cres = await req(octokit, "GET /repos/{owner}/{repo}/issues/{issue_number}/comments", {
 			owner,
 			repo,
 			issue_number: number,
 			per_page: 100,
 			page,
-			...(signal ?? {})
+			...withSignal(signal)
 		});
-		const items = Array.isArray(cres.data) ? (cres.data as Array<Record<string, unknown>>) : [];
+		const items = Array.isArray(cres.data) ? cres.data : [];
 		for (const c of items)
 			if (typeof c.id === "number" && typeof c.body === "string")
 				comments.push({
@@ -1044,39 +1484,35 @@ async function issueMetaOf(
 	number: number,
 	signal: { signal: AbortSignal } | undefined
 ): Promise<{ id: string | number; comments: number; userContentEdits: number; createdAt: string }> {
-	const res = (await octokit.request("POST /graphql", {
-		query: `query($owner:String!$repo:String!$number:Int!){repository(owner:$owner name:$repo){issue(number:$number){id createdAt comments{totalCount} userContentEdits{totalCount}}}}`,
-		variables: { owner, repo, number },
-		...(signal ?? {})
-	})) as { data?: unknown };
-	const data = res.data as
-		| {
-				data?: {
-					repository?: {
-						issue?: { id?: unknown; createdAt?: unknown; comments?: { totalCount?: unknown }; userContentEdits?: { totalCount?: unknown } };
-					};
-				};
-				errors?: unknown;
-		  }
-		| undefined;
-	const issue = data?.data?.repository?.issue;
+	const envelope = await gql(
+		octokit,
+		`query($owner:String!$repo:String!$number:Int!){repository(owner:$owner name:$repo){issue(number:$number){id createdAt comments{totalCount} userContentEdits{totalCount}}}}`,
+		{ owner, repo, number },
+		signal
+	);
+	const metaErrors = envelope?.errors;
+	if (envelope === undefined || metaErrors !== undefined)
+		throw new GraphqlNoDataError(
+			`issue #${number}'s metadata could not be read (${JSON.stringify(metaErrors ?? "no data")})`,
+			metaErrors ?? []
+		);
+	// Checked reads: a missing or mistyped field THROWS (fail closed).
+	const repository = gqlObject(gqlOptional(envelope.data, "repository"), "repository");
+	const issue = gqlObject(gqlOptional(repository, "issue"), "repository.issue");
 	// GitHub's Issue.id is a STRING node id (https://docs.github.com/en/graphql/reference/objects#issue);
 	// the caller never uses it here — it is validated, not typed as a number.
-	if (
-		data?.errors !== undefined ||
-		!issue ||
-		(typeof issue.id !== "string" && typeof issue.id !== "number") ||
-		typeof issue.createdAt !== "string"
-	)
-		throw new GraphqlNoDataError(
-			`issue #${number}'s metadata could not be read (${JSON.stringify(data?.errors ?? "no data")})`,
-			(data?.errors as Array<Record<string, unknown>>) ?? []
-		);
+	const id = gqlString(issue, "id", "repository.issue.id");
 	return {
-		id: issue.id as string | number,
-		comments: typeof issue.comments?.totalCount === "number" ? issue.comments.totalCount : 0,
-		userContentEdits: typeof issue.userContentEdits?.totalCount === "number" ? issue.userContentEdits.totalCount : 0,
-		createdAt: issue.createdAt
+		id,
+		comments: (() => {
+			const comments = gqlObject(gqlOptional(issue, "comments"), "repository.issue.comments");
+			return gqlNumber(comments, "totalCount", "repository.issue.comments.totalCount");
+		})(),
+		userContentEdits: (() => {
+			const edits = gqlObject(gqlOptional(issue, "userContentEdits"), "repository.issue.userContentEdits");
+			return gqlNumber(edits, "totalCount", "repository.issue.userContentEdits.totalCount");
+		})(),
+		createdAt: gqlString(issue, "createdAt", "repository.issue.createdAt")
 	};
 }
 
@@ -1089,15 +1525,14 @@ async function repoFactsOf(
 	const parsed = splitFullName(fullName);
 	if (!parsed) throw new Error(`"${fullName}" is not an owner/repo name`);
 	try {
-		const res = await octokit.request("GET /repos/{owner}/{repo}", { owner: parsed.owner, repo: parsed.repo, ...(signal ?? {}) });
-		const data = res.data as { id?: unknown; full_name?: unknown; private?: unknown; created_at?: unknown; has_discussions?: unknown };
-		if (typeof data.id !== "number" || typeof data.full_name !== "string") return undefined;
+		const res = await req(octokit, "GET /repos/{owner}/{repo}", { owner: parsed.owner, repo: parsed.repo, ...withSignal(signal) });
+		if (typeof res.data.id !== "number" || typeof res.data.full_name !== "string") return undefined;
 		return {
-			id: data.id,
-			fullName: data.full_name,
-			private: data.private === true,
-			createdAt: typeof data.created_at === "string" ? data.created_at : null,
-			hasDiscussions: typeof data.has_discussions === "boolean" ? data.has_discussions : null
+			id: res.data.id,
+			fullName: res.data.full_name,
+			private: res.data.private === true,
+			createdAt: typeof res.data.created_at === "string" ? res.data.created_at : null,
+			hasDiscussions: typeof res.data.has_discussions === "boolean" ? res.data.has_discussions : null
 		};
 	} catch (err) {
 		if ((err as { status?: number }).status === 404) return undefined;
@@ -1110,9 +1545,9 @@ async function quietRepoOf(octokit: Octokit, fullName: string, signal: { signal:
 	const parsed = splitFullName(fullName);
 	if (!parsed) throw new Error(`"${fullName}" is not an owner/repo name`);
 	const { owner, repo } = parsed;
-	await octokit.request("PUT /repos/{owner}/{repo}/actions/permissions", { owner, repo, enabled: false, ...(signal ?? {}) });
-	await octokit.request("DELETE /repos/{owner}/{repo}/automated-security-fixes", { owner, repo, ...(signal ?? {}) });
-	await octokit.request("DELETE /repos/{owner}/{repo}/vulnerability-alerts", { owner, repo, ...(signal ?? {}) });
+	await req(octokit, "PUT /repos/{owner}/{repo}/actions/permissions", { owner, repo, enabled: false, ...withSignal(signal) });
+	await req(octokit, "DELETE /repos/{owner}/{repo}/automated-security-fixes", { owner, repo, ...withSignal(signal) });
+	await req(octokit, "DELETE /repos/{owner}/{repo}/vulnerability-alerts", { owner, repo, ...withSignal(signal) });
 }
 
 /**
@@ -1131,20 +1566,21 @@ async function repoCreateOf(
 	const parsed = splitFullName(fullName);
 	if (!parsed) throw new Error(`"${fullName}" is not an owner/repo name`);
 	const { owner, repo } = parsed;
-	const created = await octokit.request("POST /orgs/{org}/repos", {
+	// The create body carries only the fields the docs' schema accepts (has_discussions is
+	// NOT one of them — the create-or-update repo PATCH and the quieting handle the rest):
+	// https://docs.github.com/en/rest/repos/repos#create-an-organization-repository
+	const created = await req(octokit, "POST /orgs/{org}/repos", {
 		org: owner,
 		name: repo,
 		private: true,
 		has_issues: true,
-		has_discussions: false,
 		...(opts.description ? { description: opts.description } : {}),
 		...(opts.homepage ? { homepage: opts.homepage } : {}),
-		...(signal ?? {})
+		...withSignal(signal)
 	});
-	const data = created.data as { id?: unknown; full_name?: unknown };
-	if (typeof data.id !== "number" || typeof data.full_name !== "string")
+	if (typeof created.data.id !== "number" || typeof created.data.full_name !== "string")
 		throw new Error(`the create response carried no id or full name for ${fullName}`);
-	return { id: data.id, fullName: data.full_name };
+	return { id: created.data.id, fullName: created.data.full_name };
 }
 
 /** The npm-provenance check: the repo's root package.json against the registry. */
@@ -1158,13 +1594,16 @@ async function npmProvenanceOf(
 	const { owner, repo } = parsed;
 	let manifest: { name?: unknown; workspaces?: unknown };
 	try {
-		const res = await octokit.request("GET /repos/{owner}/{repo}/contents/{path}", {
+		const res = await req(octokit, "GET /repos/{owner}/{repo}/contents/{path}", {
 			owner,
 			repo,
 			path: "package.json",
-			...(signal ?? {})
+			...withSignal(signal)
 		});
-		const raw = (res.data as { content?: unknown; encoding?: unknown }).content;
+		// The contents response is a union (file | dir | symlink | submodule | array): the
+		// discriminant picks the file variant, whose content carries the base64 manifest.
+		const file = Array.isArray(res.data) ? undefined : res.data.type === "file" ? res.data : undefined;
+		const raw = file?.content;
 		if (typeof raw !== "string") return { provenance: false, packages: [] };
 		manifest = JSON.parse(Buffer.from(raw, "base64").toString("utf8")) as { name?: unknown; workspaces?: unknown };
 	} catch (err) {

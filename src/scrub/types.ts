@@ -194,6 +194,25 @@ export interface ChainRecord {
 	placeholders: string[];
 	/** The restore kinds applied, with the items applied under each. */
 	restoreKinds: Record<string, string[]>;
+	/** Restore items the caller waived, per kind (design §4c, restore_waive): only for an
+	 * item whose restore the broker itself saw fail with a recorded 404 or 422. */
+	waivedItems: Record<string, Array<{ item: string; reason: string; by?: "root" | "agent" }>>;
+	/** The restore failures the broker itself recorded, per kind (design §4c, B2): the
+	 * only thing that authorizes a waive. */
+	restoreFailures: Record<string, Array<{ item: string; status: number; kind?: "mapping" | "protected-env" }>>;
+	/** The org secret-access re-grant (design §4c, secret_access): when it ran and what
+	 * was done (a gone secret or variable is recorded done and listed in manual.md). */
+	secretAccess: { at: string; done: Array<{ kind: string; name: string; gone: boolean }> } | null;
+	/** The onboarding run (design §4c, dispatch, M5): the org-onboarding dispatch with
+	 * dry_run=false, bound ONLY by the run id the dispatch response returned. An unbound
+	 * dispatch can never satisfy finish. `repo` is the org repo the run lives on. */
+	onboarding: { workflow: string; repo: string; runId: number | null; bound: boolean; dispatchedAt: string } | null;
+	/** Every dispatch this chain started, bound or not (the audit trail). */
+	dispatches: Array<{ entry: string; workflow: string; repo: string; ref: string; runId: number | null; bound: boolean; at: string }>;
+	/** When settings_diff ran (design §4c: restored onward). */
+	settingsDiffAt: string | null;
+	/** When the chain finished (design §4c, finish). */
+	finishedAt: string | null;
 	/** The single-use steps accepted for this chain. */
 	stepsAccepted: number[];
 	/** The foreign issues the walk found at numbers it expected to fill, recorded by
@@ -268,6 +287,16 @@ export type ScrubReservation = ReservationCommon &
 	);
 
 /** The store file's whole content (design #291 §3a). */
+/** The checked record narrowing for values read out of the store or a snapshot: the
+ * guard (typeof) and the narrowing sit together, so a mistyped value reads as undefined
+ * instead of a wrong-typed value. */
+export const asRecord = (v: unknown): Record<string, unknown> | undefined =>
+	typeof v === "object" && v !== null ? (v as Record<string, unknown>) : undefined;
+
+/** The checked list narrowing: only the object items survive; a mistyped list is empty. */
+export const asRecords = (v: unknown): Array<Record<string, unknown>> =>
+	Array.isArray(v) ? v.filter((i): i is Record<string, unknown> => typeof i === "object" && i !== null) : [];
+
 export interface ScrubState {
 	version: 1;
 	/**
@@ -446,19 +475,135 @@ function parseChain(v: unknown): ChainRecord | undefined {
 				)
 			: [],
 		restoreKinds: v.restoreKinds as ChainRecord["restoreKinds"],
+		// The parsers return undefined on a malformed entry, and the caller rejects the
+		// whole file (fail closed) before this object is ever built.
+		waivedItems: parseWaivedItems(v.waivedItems) ?? {}, // the guard above rejected undefined already
+		restoreFailures: parseRestoreFailures(v.restoreFailures) ?? {},
+		secretAccess: parseSecretAccess(v.secretAccess) ?? null,
+		onboarding: parseOnboarding(v.onboarding) ?? null,
+		dispatches: Array.isArray(v.dispatches)
+			? (v.dispatches as unknown[]).flatMap((d) =>
+					isObject(d) &&
+					typeof (d as { entry?: unknown }).entry === "string" &&
+					typeof (d as { workflow?: unknown }).workflow === "string" &&
+					typeof (d as { repo?: unknown }).repo === "string" &&
+					typeof (d as { ref?: unknown }).ref === "string" &&
+					((d as { runId?: unknown }).runId === null || typeof (d as { runId?: unknown }).runId === "number") &&
+					typeof (d as { bound?: unknown }).bound === "boolean" &&
+					typeof (d as { at?: unknown }).at === "string"
+						? [
+								{
+									entry: (d as { entry: string }).entry,
+									workflow: (d as { workflow: string }).workflow,
+									repo: (d as { repo: string }).repo,
+									ref: (d as { ref: string }).ref,
+									runId: (d as { runId: number | null }).runId,
+									bound: (d as { bound: boolean }).bound,
+									at: (d as { at: string }).at
+								}
+							]
+						: []
+				)
+			: [],
+		settingsDiffAt: typeof v.settingsDiffAt === "string" ? v.settingsDiffAt : null,
+		finishedAt: typeof v.finishedAt === "string" ? v.finishedAt : null,
 		stepsAccepted: [...v.stepsAccepted]
 	};
 }
 
+/** The waived restore items, per kind. A malformed entry rejects the file (fail closed). */
+function parseWaivedItems(v: unknown): ChainRecord["waivedItems"] | undefined {
+	if (v === undefined) return {};
+	if (!isObject(v)) return undefined;
+	const out: ChainRecord["waivedItems"] = {};
+	for (const [kind, items] of Object.entries(v)) {
+		if (!Array.isArray(items)) return undefined;
+		const parsed: Array<{ item: string; reason: string }> = [];
+		for (const item of items) {
+			if (
+				!isObject(item) ||
+				typeof (item as { item?: unknown }).item !== "string" ||
+				typeof (item as { reason?: unknown }).reason !== "string"
+			)
+				return undefined;
+			const by = (item as { by?: unknown }).by;
+			parsed.push({
+				item: (item as { item: string }).item,
+				reason: (item as { reason: string }).reason,
+				...(by === "root" || by === "agent" ? { by } : {})
+			});
+		}
+		out[kind] = parsed;
+	}
+	return out;
+}
+
+/** The broker-recorded restore failures, per kind. A malformed entry rejects the file. */
+function parseRestoreFailures(v: unknown): ChainRecord["restoreFailures"] | undefined {
+	if (v === undefined) return {};
+	if (!isObject(v)) return undefined;
+	const out: ChainRecord["restoreFailures"] = {};
+	for (const [kind, items] of Object.entries(v)) {
+		if (!Array.isArray(items)) return undefined;
+		const parsed: Array<{ item: string; status: number; kind?: "mapping" | "protected-env" }> = [];
+		for (const item of items) {
+			if (
+				!isObject(item) ||
+				typeof (item as { item?: unknown }).item !== "string" ||
+				typeof (item as { status?: unknown }).status !== "number"
+			)
+				return undefined;
+			const failureKind = (item as { kind?: unknown }).kind;
+			parsed.push({
+				item: (item as { item: string }).item,
+				status: (item as { status: number }).status,
+				...(failureKind === "mapping" || failureKind === "protected-env" ? { kind: failureKind } : {})
+			});
+		}
+		out[kind] = parsed;
+	}
+	return out;
+}
+
+/** The org secret-access record. A malformed entry rejects the file. */
+function parseSecretAccess(v: unknown): ChainRecord["secretAccess"] | undefined {
+	if (v === undefined || v === null) return null;
+	if (!isObject(v) || typeof (v as { at?: unknown }).at !== "string") return undefined;
+	if (!Array.isArray((v as { done?: unknown }).done)) return undefined;
+	const done: Array<{ kind: string; name: string; gone: boolean }> = [];
+	for (const d of (v as { done: unknown[] }).done) {
+		if (!isObject(d) || typeof (d as { kind?: unknown }).kind !== "string" || typeof (d as { name?: unknown }).name !== "string")
+			return undefined;
+		done.push({ kind: (d as { kind: string }).kind, name: (d as { name: string }).name, gone: (d as { gone?: unknown }).gone === true });
+	}
+	return { at: (v as { at: string }).at, done };
+}
+
+/** The onboarding run's record. A malformed entry rejects the file. */
+function parseOnboarding(v: unknown): ChainRecord["onboarding"] | undefined {
+	if (v === undefined || v === null) return null;
+	if (!isObject(v)) return undefined;
+	const o = v as { workflow?: unknown; repo?: unknown; runId?: unknown; bound?: unknown; dispatchedAt?: unknown };
+	if (
+		typeof o.workflow !== "string" ||
+		typeof o.repo !== "string" ||
+		(o.runId !== null && typeof o.runId !== "number") ||
+		typeof o.bound !== "boolean" ||
+		typeof o.dispatchedAt !== "string"
+	)
+		return undefined;
+	return { workflow: o.workflow, repo: o.repo, runId: o.runId, bound: o.bound, dispatchedAt: o.dispatchedAt };
+}
+
 /** The moved-out map: every entry must be a number, a known resolution, and (when set)
  * a string creation time and a numeric landing. Anything else rejects the file. */
-function parseMovedOut(v: unknown): ChainRecord["movedOut"] {
-	if (!isObject(v)) return undefined as never;
+function parseMovedOut(v: unknown): ChainRecord["movedOut"] | undefined {
+	if (!isObject(v)) return undefined;
 	const out: ChainRecord["movedOut"] = {};
 	for (const [key, value] of Object.entries(v)) {
-		if (!isObject(value)) return undefined as never;
+		if (!isObject(value)) return undefined;
 		const m = value as { originalNumber?: unknown; resolution?: unknown; createdAt?: unknown; landedNumber?: unknown };
-		if (typeof m.originalNumber !== "number" || !Number.isInteger(m.originalNumber) || m.originalNumber <= 0) return undefined as never;
+		if (typeof m.originalNumber !== "number" || !Number.isInteger(m.originalNumber) || m.originalNumber <= 0) return undefined;
 		if (
 			m.resolution !== "in-holding" &&
 			m.resolution !== "transferred-back" &&
@@ -466,10 +611,9 @@ function parseMovedOut(v: unknown): ChainRecord["movedOut"] {
 			m.resolution !== "rebuilt" &&
 			m.resolution !== "returned"
 		)
-			return undefined as never;
-		if (m.createdAt !== undefined && typeof m.createdAt !== "string") return undefined as never;
-		if (m.landedNumber !== undefined && (typeof m.landedNumber !== "number" || !Number.isInteger(m.landedNumber)))
-			return undefined as never;
+			return undefined;
+		if (m.createdAt !== undefined && typeof m.createdAt !== "string") return undefined;
+		if (m.landedNumber !== undefined && (typeof m.landedNumber !== "number" || !Number.isInteger(m.landedNumber))) return undefined;
 		out[key] = {
 			originalNumber: m.originalNumber,
 			resolution: m.resolution,
@@ -483,20 +627,20 @@ function parseMovedOut(v: unknown): ChainRecord["movedOut"] {
 /** The walk's number claim: the expected number, the pending intent and when it was
  * taken. A claim without `at` (an old store, pre-timestamp) parses as null rather than
  * trusted — a retry then re-runs the pre-check and re-claims. */
-function parseClaim(v: unknown): ChainRecord["claim"] {
+function parseClaim(v: unknown): ChainRecord["claim"] | undefined {
 	if (v === null || v === undefined) return null;
-	if (!isObject(v)) return undefined as never;
+	if (!isObject(v)) return undefined;
 	const c = v as { number?: unknown; intent?: unknown; at?: unknown };
-	if (!isCount(c.number)) return undefined as never;
-	if (c.intent !== "transfer-back" && c.intent !== "rebuild" && c.intent !== "placeholder") return undefined as never;
+	if (!isCount(c.number)) return undefined;
+	if (c.intent !== "transfer-back" && c.intent !== "rebuild" && c.intent !== "placeholder") return undefined;
 	if (typeof c.at !== "string" || c.at === "") return null;
 	return { number: c.number, intent: c.intent, at: c.at };
 }
 
 /** The halt record: the shape the resume applies must be exactly the design's. */
-function parseHalt(v: unknown): ChainRecord["halt"] {
+function parseHalt(v: unknown): ChainRecord["halt"] | undefined {
 	if (v === null || v === undefined) return null;
-	if (!isObject(v)) return undefined as never;
+	if (!isObject(v)) return undefined;
 	const h = v as {
 		at?: unknown;
 		reason?: unknown;
@@ -507,15 +651,13 @@ function parseHalt(v: unknown): ChainRecord["halt"] {
 		nodeId?: unknown;
 		originalNumber?: unknown;
 	};
-	if (typeof h.at !== "string" || !h.at || typeof h.reason !== "string" || !h.reason) return undefined as never;
-	if (h.kind !== "foreign" && h.kind !== "gone" && h.kind !== "shift" && h.kind !== "squat") return undefined as never;
-	if (h.intent !== undefined && h.intent !== "transfer-back" && h.intent !== "rebuild" && h.intent !== "placeholder")
-		return undefined as never;
-	if (h.expected !== undefined && (typeof h.expected !== "number" || !Number.isInteger(h.expected))) return undefined as never;
-	if (h.landed !== undefined && (typeof h.landed !== "number" || !Number.isInteger(h.landed))) return undefined as never;
-	if (h.nodeId !== undefined && typeof h.nodeId !== "string") return undefined as never;
-	if (h.originalNumber !== undefined && (typeof h.originalNumber !== "number" || !Number.isInteger(h.originalNumber)))
-		return undefined as never;
+	if (typeof h.at !== "string" || !h.at || typeof h.reason !== "string" || !h.reason) return undefined;
+	if (h.kind !== "foreign" && h.kind !== "gone" && h.kind !== "shift" && h.kind !== "squat") return undefined;
+	if (h.intent !== undefined && h.intent !== "transfer-back" && h.intent !== "rebuild" && h.intent !== "placeholder") return undefined;
+	if (h.expected !== undefined && (typeof h.expected !== "number" || !Number.isInteger(h.expected))) return undefined;
+	if (h.landed !== undefined && (typeof h.landed !== "number" || !Number.isInteger(h.landed))) return undefined;
+	if (h.nodeId !== undefined && typeof h.nodeId !== "string") return undefined;
+	if (h.originalNumber !== undefined && (typeof h.originalNumber !== "number" || !Number.isInteger(h.originalNumber))) return undefined;
 	return {
 		at: h.at,
 		reason: h.reason,

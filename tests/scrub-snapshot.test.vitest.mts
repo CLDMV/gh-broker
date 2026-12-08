@@ -23,6 +23,7 @@
 import { describe, it, expect, vi } from "vitest";
 
 import { readSnapshot } from "../src/core/verbs/scrub/snapshot.ts";
+import { responseFixture } from "./helpers/openapi-fixtures.mts";
 
 /** A fake Octokit answering by route; a function answer receives the params. */
 const octokit = (routes: Record<string, unknown>): any => ({
@@ -65,7 +66,12 @@ const BASE: Record<string, unknown> = {
 	"GET /repos/{owner}/{repo}/properties/values": [{ property_name: "team", value: "core" }],
 	"GET /repos/{owner}/{repo}/actions/variables": { total_count: 1, variables: [{ name: "V", value: "secret-value" }] },
 	"GET /repos/{owner}/{repo}/environments": { environments: [{ name: "prod" }] },
-	"GET /repos/{owner}/{repo}/environments/{environment_name}": { protection_rules: [{ type: "wait_timer" }] },
+	// The env detail is the docs' GET shape (the spec's own example: the wait_timer rule
+	// carries wait_timer in MINUTES): https://docs.github.com/en/rest/deployments/environments#get-an-environment
+	"GET /repos/{owner}/{repo}/environments/{environment_name}": responseFixture(
+		"/repos/{owner}/{repo}/environments/{environment_name}",
+		"get"
+	),
 	"GET /repos/{owner}/{repo}/environments/{environment_name}/variables": { total_count: 0, variables: [] },
 	"GET /repos/{owner}/{repo}/environments/{environment_name}/secrets": { total_count: 2 },
 	"GET /repos/{owner}/{repo}/actions/permissions": { enabled: true, allowed_actions: "selected" },
@@ -81,6 +87,12 @@ const BASE: Record<string, unknown> = {
 	},
 	"GET /orgs/{org}/actions/secrets": { secrets: [{ name: "ORG_SECRET" }] },
 	"GET /orgs/{org}/actions/secrets/{secret_name}": { visibility: "selected", selected_repositories: { repositories: [{ id: 11 }] } },
+	// The selected-repos walk reads the typed per-secret repositories route now (the
+	// detail's inline list is only a first page):
+	// https://docs.github.com/en/rest/actions/secrets#list-selected-repositories-for-an-organization-secret
+	"GET /orgs/{org}/actions/secrets/{secret_name}/repositories": { total_count: 1, repositories: [{ id: 11 }] },
+	"GET /orgs/{org}/dependabot/secrets/{secret_name}/repositories": { total_count: 0, repositories: [] },
+	"GET /orgs/{org}/actions/variables/{name}/repositories": { total_count: 0, repositories: [] },
 	"GET /orgs/{org}/dependabot/secrets": { secrets: [] },
 	"GET /orgs/{org}/variables": { variables: [{ name: "ORG_VAR" }] },
 	"GET /orgs/{org}/variables/{name}": { visibility: "private" }
@@ -190,28 +202,27 @@ describe("the snapshot read", () => {
 		expect(pages).toBe(52); // 51 full pages plus the short one
 	});
 
+	it("a MISSING pinnedIssues is a failed read too (a throw, never an all-unpinned snapshot)", async () => {
+		const routes: Record<string, unknown> = { ...BASE };
+		routes["POST /graphql"] = { data: { repository: {} } }; // no pinnedIssues field at all
+		await expect(readSnapshot(octokit(routes), "example-org", "repo", 11)).rejects.toThrow(/no pinnedIssues/);
+	});
+
 	it("a failed pinned-issues query is a failed read, not an all-unpinned snapshot", async () => {
 		const routes: Record<string, unknown> = { ...BASE };
 		routes["POST /graphql"] = { data: { errors: [{ message: "bad pinned query" }] } };
 		await expect(readSnapshot(octokit(routes), "example-org", "repo", 11)).rejects.toThrow(/pinned-issues query failed/);
 	});
 
-	it("follows the secret's selected_repositories_url with pagination; a missing list is a failed read", async () => {
+	it("paginates the secret's selected-repositories route fully (the inline list is only a first page)", async () => {
 		const routes: Record<string, unknown> = { ...BASE };
-		routes["GET /orgs/{org}/actions/secrets/{secret_name}"] = {
-			visibility: "selected",
-			selected_repositories_url: "https://api.example.com/orgs/example-org/actions/secrets/ORG_SECRET/repositories"
-		};
-		// The repo id sits on the SECOND page: the inline-first-page read would miss it.
-		routes["https://api.example.com/orgs/example-org/actions/secrets/ORG_SECRET/repositories"] = (params: Record<string, unknown>) =>
+		routes["GET /orgs/{org}/actions/secrets/{secret_name}"] = { visibility: "selected" };
+		// The repo id sits on the SECOND page: a first-page-only read would miss it.
+		routes["GET /orgs/{org}/actions/secrets/{secret_name}/repositories"] = (params: Record<string, unknown>) =>
 			Number(params.page ?? 1) === 1
-				? { repositories: Array.from({ length: 100 }, (_, i) => ({ id: 1000 + i })) }
-				: { repositories: [{ id: 11 }] };
+				? { total_count: 101, repositories: Array.from({ length: 100 }, (_, i) => ({ id: 1000 + i })) }
+				: { total_count: 101, repositories: [{ id: 11 }] };
 		const snap = await readSnapshot(octokit(routes), "example-org", "repo", 11);
 		expect(snap.orgSecretAccess.actions).toEqual(["ORG_SECRET"]);
-		// No URL and no inline list: the read has failed — an all-clear would be silently partial.
-		const broken: Record<string, unknown> = { ...BASE };
-		broken["GET /orgs/{org}/actions/secrets/{secret_name}"] = { visibility: "selected" };
-		await expect(readSnapshot(octokit(broken), "example-org", "repo", 11)).rejects.toThrow(/selected-repos list could not be read/);
 	});
 });
