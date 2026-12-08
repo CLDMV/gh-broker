@@ -28,6 +28,7 @@ import { readDestructionSet } from "../core/verbs/scrub/destruction.ts";
 import { readSnapshot, type SnapshotRead } from "../core/verbs/scrub/snapshot.ts";
 import { holdingIssueCount, readHoldingMarker, writeHoldingMarker, type HoldingMarker } from "../core/verbs/scrub/holding-lock.ts";
 import { maxIssueNumber } from "../core/verbs/scrub/max-number.ts";
+import { npmRegistryPath } from "../core/verbs/scrub/npm-path.ts";
 import type { DestructionSet } from "./types.ts";
 
 /**
@@ -504,7 +505,7 @@ async function npmProvenanceOf(
 	// `@scope%2fname` — the @ stays literal and the / is percent-encoded
 	// (https://docs.npmjs.com/registry-package-format; encodeURIComponent would also
 	// encode the @, which the registry answers 404).
-	const encoded = manifest.name.includes("@") ? manifest.name.replace("/", "%2F") : encodeURIComponent(manifest.name);
+	const encoded = npmRegistryPath(manifest.name);
 	const packumentRes = await fetch(`https://registry.npmjs.org/${encoded}`, { signal: signal?.signal });
 	if (packumentRes.status === 404) return { provenance: false, packages: [] }; // never published: nothing to ack
 	if (!packumentRes.ok)
