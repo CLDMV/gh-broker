@@ -25,8 +25,9 @@ import { permissivePolicy } from "./manifest.ts";
 import { startServer, daemonCatalog } from "./server.ts";
 import { resolveConfigPath } from "./paths.ts";
 import { Octokit } from "@octokit/core";
-import { repoIdentity } from "./core/verbs/scrub/repo-id.ts";
+import { authenticatedLogin, repoIdentity } from "./core/verbs/scrub/repo-id.ts";
 import { createScrub } from "./scrub/setup.ts";
+import { testHooksEnabled } from "./scrub/crash.ts";
 import { scrubGithub } from "./scrub/github.ts";
 
 function argConfig(): string {
@@ -118,13 +119,21 @@ async function main(): Promise<void> {
 	// afterwards the service works by the resolved ids (design #291 §3). Fails closed: an
 	// unresolved name, unstored credential, undecodable seed or an unusable state folder
 	// leaves scrub unavailable with the reason, never a daemon that won't start.
-	const scrubWiring = createScrub(
+	// The scrub seams' GitHub API base: the crash/e2e harness points it at its fake
+	// GitHub (127.0.0.1 in-pod only). The override is a TEST HOOK (round-2 review item 6):
+	// it applies only when the harness arms GH_BROKER_SCRUB_TEST_HOOKS, which the
+	// installed service never sets; production keeps api.github.com whatever the
+	// environment carries.
+	const scrubApiBaseUrl = testHooksEnabled() ? process.env.GH_BROKER_SCRUB_API_BASE_URL : undefined;
+	const scrubOctokit = (): Octokit =>
+		new Octokit({ auth: secrets.resolve(config.scrub!.credential), ...(scrubApiBaseUrl ? { baseUrl: scrubApiBaseUrl } : {}) });
+	const scrubWiring = await createScrub(
 		config,
 		secrets,
 		async (fullName) => {
 			// The id seam's daemon implementation: a GET through the scrub credential (the only
 			// credential kind the scrub calls use).
-			const octokit = new Octokit({ auth: secrets.resolve(config.scrub!.credential) });
+			const octokit = scrubOctokit();
 			const idTimeoutMs = Number(process.env.GH_BROKER_SCRUB_ID_TIMEOUT_MS ?? 10_000);
 			return (await repoIdentity(octokit, fullName, { signal: AbortSignal.timeout(idTimeoutMs) }))?.id;
 		},
@@ -135,9 +144,19 @@ async function main(): Promise<void> {
 			gate,
 			// The service's GitHub reads are bounded like the id seam's: a hung request must
 			// not wedge the store mutex other sessions' ops queue behind.
-			github: scrubGithub(() => new Octokit({ auth: secrets.resolve(config.scrub!.credential) }), config.scrub!.holdingRepo, {
+			github: scrubGithub(scrubOctokit, config.scrub!.holdingRepo, {
 				timeoutMs: Number(process.env.GH_BROKER_SCRUB_TIMEOUT_MS ?? 10_000)
-			})
+			}),
+			// The marker adoption needs the scrub credential's own login (design #291 §4c, B3):
+			// a pasted marker on a squatter's issue is refused by the author, not just the HMAC.
+			resolveLogin: async () => {
+				const octokit = scrubOctokit();
+				const idTimeoutMs = Number(process.env.GH_BROKER_SCRUB_ID_TIMEOUT_MS ?? 10_000);
+				return await authenticatedLogin(octokit, { signal: AbortSignal.timeout(idTimeoutMs) });
+			},
+			// The create attempt's window (design #291 §4, PC) runs to the attempt's time
+			// plus THIS timeout — the same value the GitHub seam calls with.
+			timeoutMs: Number(process.env.GH_BROKER_SCRUB_TIMEOUT_MS ?? 10_000)
 		}
 	);
 	const router = new Router(
@@ -167,7 +186,14 @@ async function main(): Promise<void> {
 		shared: sharedCatalog,
 		extraToolsFor
 	} = await daemonCatalog(config, secrets, upstream, config.scrub ? scrubWiring.listingProblem : undefined);
-	const agents = await startServer(config, router, sharedCatalog, { extraToolsFor });
+	const agents = await startServer(config, router, sharedCatalog, {
+		extraToolsFor,
+		// The agent groups come from /etc/group; the harness's override is a TEST HOOK
+		// (round-2 review item 6), armed only under GH_BROKER_SCRUB_TEST_HOOKS.
+		groupFile: testHooksEnabled() ? process.env.GH_BROKER_GROUP_FILE : undefined,
+		// A closing socket ends the scrub grants bound to it (design #291 §3c).
+		onConnectionClose: (connectionId) => void scrubWiring.service?.revokeGrantsForConnection(connectionId)
+	});
 	// The sockets are up: the id check settles in the background, so it can never block
 	// another tool's first call. It never throws.
 	void scrubWiring.settleIds();

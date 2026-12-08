@@ -41,39 +41,6 @@ declare module "@octokit/types" {
 				headers: Record<string, unknown>;
 			};
 		};
-		// The org Actions variables routes (the map carries only the org secrets):
-		// https://docs.github.com/en/rest/actions/variables#list-organization-variables
-		"GET /orgs/{org}/variables": {
-			parameters: { org: string; per_page?: number; page?: number };
-			response: {
-				data: { total_count: number; variables: Array<Record<string, unknown>> };
-				status: number;
-				url: string;
-				headers: Record<string, unknown>;
-			};
-		};
-		// https://docs.github.com/en/rest/repos/repos#get-a-repository-by-id — the map
-		// carries only the by-name GET; the by-id one exists in the docs (its response is
-		// the same repository object).
-		"GET /repositories/{repo_id}": {
-			parameters: { repo_id: number };
-			response: {
-				data: { id: number; full_name: string; [key: string]: unknown };
-				status: number;
-				url: string;
-				headers: Record<string, unknown>;
-			};
-		};
-		// https://docs.github.com/en/rest/actions/variables#get-an-organization-variable
-		"GET /orgs/{org}/variables/{name}": {
-			parameters: { org: string; name: string };
-			response: {
-				data: Record<string, unknown>;
-				status: number;
-				url: string;
-				headers: Record<string, unknown>;
-			};
-		};
 		// The GraphQL endpoint (its body is dynamic by nature — the queries are validated
 		// against GitHub's published schema by the gate test):
 		// https://docs.github.com/en/graphql/guides/forming-calls-with-graphql
@@ -124,18 +91,32 @@ export function req<R extends keyof Endpoints>(
  * mistyped — the read fails CLOSED (the review's round-4 A2), never silently partial. */
 export class GraphqlReadError extends Error {}
 
+/** An unknown error value's HTTP status, when it carries one (Octokit's RequestError).
+ * The core verbs cannot import outside src/core (the boundary test), so the seam's
+ * shared narrowings live beside the bridge. */
+export function errStatus(err: unknown): number | undefined {
+	if (!isRecord(err) || typeof err.status !== "number") return undefined;
+	return err.status;
+}
+
 /** Checked reads over GraphQL data: every accessor validates at runtime and THROWS on a
  * missing or mistyped field. The single checked narrowing (typeof object → a string-key
  * map) sits right after its own check, in gqlObject — nothing else casts. */
+export function isRecord(value: unknown): value is Record<string, unknown> {
+	// Arrays are not records (round-3 note): a JSON array reaching a record guard must
+	// read as absent, the way src/scrub/types.ts's isObject treats it, so a mistyped list
+	// never masquerades as an object with index keys.
+	return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
 export function gqlObject(value: unknown, what: string): Record<string, unknown> {
-	if (typeof value !== "object" || value === null) throw new GraphqlReadError(`the GraphQL read's ${what} is missing or mistyped`);
-	return value as Record<string, unknown>;
+	if (!isRecord(value)) throw new GraphqlReadError(`the GraphQL read's ${what} is missing or mistyped`);
+	return value;
 }
 
 /** The checked record narrowing for values read out of a response (typeof-guarded): a
  * mistyped value reads as undefined, never as a wrong-typed object. */
-export const recordOf = (v: unknown): Record<string, unknown> | undefined =>
-	typeof v === "object" && v !== null ? (v as Record<string, unknown>) : undefined;
+export const recordOf = (v: unknown): Record<string, unknown> | undefined => (isRecord(v) ? v : undefined);
 
 /** The checked list narrowing: only the object items survive. */
 export const recordsOf = (v: unknown): Array<Record<string, unknown>> =>
@@ -202,8 +183,10 @@ export async function collectList<R extends keyof Endpoints>(
 		// `Endpoints[R]["parameters"]` still satisfies that same generic type.
 		const pageParams = { ...params, per_page: 100 as const, page, ...withSignal(signal) } as Endpoints[R]["parameters"] & SignalOption;
 		const res = await req(octokit, route, pageParams);
-		// Array.isArray is the guard; the route's own item type is the checked result.
-		const pageItems: Item[] = Array.isArray(res.data) ? (res.data as Item[]) : [];
+		// A 200 whose body is not an array is NOT an empty last page (round-12 item 5):
+		// the list cannot be shown complete — throw, so the caller reads "incomplete".
+		if (!Array.isArray(res.data)) throw new Error(`${String(route)} page ${page} did not return an array`);
+		const pageItems = res.data as Item[];
 		items.push(...pageItems);
 		if (pageItems.length < 100) return items;
 	}

@@ -29,10 +29,12 @@ import type { ScrubFileReading } from "../scrub/store.ts";
 import { scrubStatePath } from "../scrub/paths.ts";
 import { appendFileSync } from "node:fs";
 import { dirname, join } from "node:path";
-import { walkComplete } from "../scrub/reservations.ts";
+import { closeOpenSessions, walkComplete } from "../scrub/reservations.ts";
 import { asRecord, type ChainPhase } from "../scrub/types.ts";
-import { restoreCompleteOf } from "../scrub/service.ts";
-import { emptyScrubState, type ChainRecord, type ScrubState } from "../scrub/types.ts";
+import type { HoldingMarker } from "../core/verbs/scrub/holding-lock.ts";
+import { errStatus } from "../scrub/narrow.ts";
+import { mergeMarkerContent, restoreCompleteOf } from "../scrub/service.ts";
+import { emptyScrubState, type ChainRecord, type HaltRecord, type ScrubState } from "../scrub/types.ts";
 
 /**
  * `sudo gh-broker scrub resume <chain> --accept-shift | --after-squat` (design #291 §4c,
@@ -42,12 +44,14 @@ import { emptyScrubState, type ChainRecord, type ScrubState } from "../scrub/typ
  * offset = landed − original and nextNumber = landed + 1. --after-squat clears a squatter
  * halt once a human has removed the squatter. Either way the mapping goes to manual.md.
  */
-function resume(rest: string[], config: ConfigLayer, d: ScrubDeps): number {
+async function resume(rest: string[], config: ConfigLayer, d: ScrubDeps): Promise<number> {
 	const chainName = rest.find((a) => !a.startsWith("-"));
 	const acceptShift = rest.includes("--accept-shift");
 	const afterSquat = rest.includes("--after-squat");
-	if (!chainName || acceptShift === afterSquat)
-		throw new Error("name the chain and one mode: sudo gh-broker scrub resume <chain> --accept-shift | --after-squat");
+	const afterBatch = rest.includes("--after-batch");
+	const modes = [acceptShift, afterSquat, afterBatch].filter(Boolean).length;
+	if (!chainName || modes !== 1)
+		throw new Error("name the chain and one mode: sudo gh-broker scrub resume <chain> --accept-shift | --after-squat | --after-batch");
 	const path = scrubStatePath(config);
 	const seen = fileSignature(path);
 	const reading = d.readStore(path);
@@ -62,11 +66,67 @@ function resume(rest: string[], config: ConfigLayer, d: ScrubDeps): number {
 	if (!chain.halt) throw new Error(`the chain at ${chainName} is not halted`);
 	const halt = chain.halt;
 	let updated: typeof chain;
+	if (afterBatch) {
+		// --after-batch (design #291 §3c): removes the chain's `batch-refused` and
+		// `batch-identity` halt reasons only — halts accumulate, so any other reason keeps
+		// the chain halted. For `batch-identity` it first re-reads the repo at the chain's
+		// recorded name and refuses unless the id and canonical name match the chain's
+		// record (the old id before the delete, the proven new id after it). It lists
+		// every reason it removes.
+		const all = [chain.halt, ...(chain.haltMore ?? [])].filter((h): h is HaltRecord => h !== null && h !== undefined);
+		const batchHalts = all.filter((h) => h.kind === "batch-refused" || h.kind === "batch-identity");
+		if (batchHalts.length === 0)
+			throw new Error(
+				`the chain at ${chainName} carries no batch halt (${chain.halt?.kind ?? "none"}${(chain.haltMore ?? []).length > 0 ? ` + ${(chain.haltMore ?? []).length} more` : ""}); --after-batch is not its recovery`
+			);
+		if (batchHalts.some((h) => h.kind === "batch-identity")) {
+			const expectedId = chain.delete.confirmed !== null ? chain.newId : chain.oldId;
+			const still = await d.identity(chain.oldName);
+			if (!still || still.id !== expectedId || still.fullName.toLowerCase() !== chain.oldName.toLowerCase())
+				throw new Error(
+					`the repo at ${chain.oldName} does not match the chain's record (expected id ${expectedId}${still ? `, got id ${still.id} at ${still.fullName}` : ", none there"}) — the ground has not moved back; --after-batch refuses`
+				);
+		}
+		const remaining = all.filter((h) => !(h.kind === "batch-refused" || h.kind === "batch-identity"));
+		updated = { ...chain, halt: remaining[0] ?? null, haltMore: remaining.slice(1) };
+		manualLine(
+			config,
+			`${chain.oldName}: the batch halt(s) lifted (${batchHalts.map((h) => h.kind).join(", ")}); ${remaining.length} halt(s) remain`
+		);
+		const chains = scrub.chains.map((c) => (c === chain ? updated : c)); // by identity
+		d.writeStore(path, { ...reading.state, scrubs: { ...reading.state.scrubs, [scrub.scrubId]: { ...scrub, chains } } }, seen);
+		d.log(
+			`resumed ${chainName}: removed ${batchHalts.map((h) => h.kind).join(", ")}${remaining.length > 0 ? `; ${remaining.length} halt(s) remain (the chain stays halted)` : "; the chain is unhalted"}.`
+		);
+		return 0;
+	}
 	if (afterSquat) {
+		// M2: a batch-kind primary is --after-batch's recovery, never this one.
+		if (halt.kind === "batch-refused" || halt.kind === "batch-identity")
+			throw new Error(`the halt at ${chainName} is a batch halt (${halt.kind}); resume --after-batch is its recovery`);
 		if (halt.kind !== "squat")
 			throw new Error(`the halt at ${chainName} is not a squatter halt (${halt.kind}); --accept-shift is the recovery`);
-		updated = { ...chain, halt: null };
+		// PC (design #291 §4c): the recovery checks the name is actually free — a human
+		// deleted the repo at the name. While it still resolves there is nothing to resume
+		// past, and the next attempt would halt again. A create-quieting halt is the
+		// exception (round-5 M1, carried as the halt's own label): the repo at the name IS
+		// the broker's own proven repo — the resume checks it is still the recorded new id,
+		// clears the halt, and the next repo_create adopts it and re-runs the quieting.
+		const quieting = halt.label === "create-quieting";
+		const still = await d.identity(chain.oldName);
+		if (quieting && (!still || still.id !== chain.newId))
+			throw new Error(
+				`the repo at ${chain.oldName} is not the chain's proven repo (id ${chain.newId}) — the quieting halt's recovery no longer applies; retire the chain and scrub again`
+			);
+		if (!quieting && still)
+			throw new Error(`the repo at ${chain.oldName} (id ${still.id}) is still there — delete it first, then resume --after-squat`);
+		// M2: halts accumulate — the next remaining halt becomes the primary, like
+		// --after-batch promotes its remainder.
+		const remaining = chain.haltMore ?? [];
+		updated = { ...chain, halt: remaining[0] ?? null, haltMore: remaining.slice(1) };
 	} else {
+		if (halt.kind === "batch-refused" || halt.kind === "batch-identity")
+			throw new Error(`the halt at ${chainName} is a batch halt (${halt.kind}); resume --after-batch is its recovery`);
 		if (halt.kind === "squat")
 			throw new Error(`the halt at ${chainName} is a squatter halt; remove the squatter, then resume --after-squat`);
 		// The shift accumulates (design #291 §4c, Halt and resume): a foreign issue or a
@@ -112,9 +172,12 @@ function resume(rest: string[], config: ConfigLayer, d: ScrubDeps): number {
 		}
 		const placeholders =
 			halt.intent === "placeholder" && halt.kind === "shift" ? [...chain.placeholders, halt.nodeId!] : chain.placeholders;
+		// M2: the next remaining halt becomes the primary, like --after-batch.
+		const remaining = chain.haltMore ?? [];
 		updated = {
 			...chain,
-			halt: null,
+			halt: remaining[0] ?? null,
+			haltMore: remaining.slice(1),
 			offset,
 			nextNumber,
 			movedOut,
@@ -132,7 +195,14 @@ function resume(rest: string[], config: ConfigLayer, d: ScrubDeps): number {
 	}
 	const chains = scrub.chains.map((c) => (c === chain ? updated : c)); // by identity: a finished chain of the same name is left alone
 	d.writeStore(path, { ...reading.state, scrubs: { ...reading.state.scrubs, [scrub.scrubId]: { ...scrub, chains } } }, seen);
-	d.log(`resumed ${chainName}: the halt is cleared${acceptShift ? `, offset ${updated.offset}, nextNumber ${updated.nextNumber}` : ""}.`);
+	// The resume either clears the halt outright or promotes the next accumulated one
+	// (M2): the print names which, so the operator knows a halt is still standing.
+	const promoted = updated.halt !== null;
+	d.log(
+		promoted
+			? `resumed ${chainName}: the halt is cleared, but ${updated.halt!.reason} is still standing (the next accumulated halt is now primary)${acceptShift ? `, offset ${updated.offset}, nextNumber ${updated.nextNumber}` : ""}.`
+			: `resumed ${chainName}: the halt is cleared${acceptShift ? `, offset ${updated.offset}, nextNumber ${updated.nextNumber}` : ""}.`
+	);
 	return 0;
 }
 
@@ -287,7 +357,19 @@ function retire(rest: string[], config: ConfigLayer, d: ScrubDeps): number {
 	if (live.length === 0) throw new Error(`no unfinished chain at ${chainName} in the scrub store (a finished or aborted chain is history)`);
 	if (live.length > 1) throw new Error(`${live.length} unfinished chains at ${chainName} — name them apart or retire one first`);
 	const { scrub, chain } = live[0]!;
-	const chains = scrub.chains.map((c) => (c === chain ? { ...chain, phase: "aborted" as const, claim: null } : c)); // by identity
+	const chains = scrub.chains.map((c) =>
+		c === chain
+			? {
+					...chain,
+					// The chain's open sessions close with it (round-3 item 3): a retired chain
+					// frees its share of the cap, like abort and finish do.
+					sessions: closeOpenSessions(chain, new Date(d.now()).toISOString()),
+					phase: "aborted" as const,
+					abortedAt: new Date(d.now()).toISOString(),
+					claim: null
+				}
+			: c
+	); // by identity
 	d.writeStore(path, { ...reading.state, scrubs: { ...reading.state.scrubs, [scrub.scrubId]: { ...scrub, chains } } }, seen);
 	manualLine(config, `${chain.oldName}: the chain was retired by root — phase aborted, the holding issues stay for a later cycle`);
 	d.log(`retired ${chainName}: phase aborted. The holding issues stay; a later cycle starts with a fresh open.`);
@@ -300,7 +382,7 @@ function retire(rest: string[], config: ConfigLayer, d: ScrubDeps): number {
  * applied nor waived (the agent's waive covers only a broker-recorded 404/422, so a
  * misconfigured PAT cannot waive away access). The waive is recorded on the chain,
  * listed in manual.md, and `finish` treats it like any other waived item. */
-export function waive(rest: string[], config: ConfigLayer, d: ScrubDeps): number {
+export async function waive(rest: string[], config: ConfigLayer, d: ScrubDeps): Promise<number> {
 	const positional = rest.filter((a) => !a.startsWith("--"));
 	const reasonIndex = rest.indexOf("--reason");
 	const reason = reasonIndex >= 0 ? rest[reasonIndex + 1] : undefined;
@@ -344,7 +426,8 @@ export function waive(rest: string[], config: ConfigLayer, d: ScrubDeps): number
 	const chains = scrub.chains.map((c) => (c === chain ? { ...chain, waivedItems, phase } : c)); // by identity
 	d.writeStore(path, { ...reading.state, scrubs: { ...reading.state.scrubs, [scrub.scrubId]: { ...scrub, chains } } }, seen);
 	manualLine(config, `${chain.oldName}: the restore of ${kind} "${item}" was waived BY ROOT: ${reason}`);
-	// The audit row rides the same journal sink as the daemon's audit log.
+	// The audit row rides the same journal sink as the daemon's audit log — written BEFORE
+	// the marker step, so a marker failure can never lose it (round-3 item 2).
 	d.audit({
 		ts: new Date(d.now()).toISOString(),
 		decision: "scrub-waive",
@@ -352,6 +435,53 @@ export function waive(rest: string[], config: ConfigLayer, d: ScrubDeps): number
 		detail: `${chain.oldName}: ${kind} "${item}" — ${reason}`
 	});
 	d.log(`waived ${kind} "${item}" on ${chainName} (by root): ${reason}${phase !== chain.phase ? ` — the chain is ${phase}` : ""}`);
+	if (phase !== chain.phase) {
+		// The walked→restored transition updates the SCRUB-LOCK.json marker (design #291
+		// §4a): the marker's own phase entry moves with the store's, built from a FRESH
+		// store read — the daemon may have written the store since the command's first
+		// read, and the marker must never roll it back — merged with the branch marker's
+		// newer phases, exactly like the daemon's own marker writes. A 409 (a concurrent
+		// write landed between the sha read and the PUT) re-reads and rebuilds once. A
+		// marker that is absent (a hand delete after a failed write) is recreated; another
+		// scrub's marker is never replaced: the store is authoritative, and root's
+		// lock-clear owns that marker.
+		for (let attempt = 0; attempt < 2; attempt++) {
+			const [reread, marker] = await Promise.all([d.readStore(path), d.holdingMarkerRead()]);
+			if (reread.status !== "ok") throw new Error(`the scrub state at ${path} became unreadable (${reread.status})`);
+			const scrub2 = reread.state.scrubs[scrub.scrubId];
+			// Round-5 H1: the marker is built from the LIVE chain with this old id — a retired
+			// chain sharing it is history and its entry carries its own phase.
+			const chain2 = scrub2?.chains.find((c) => c.phase !== "finished" && c.phase !== "aborted" && c.oldId === chain.oldId);
+			if (!scrub2 || !chain2) throw new Error(`the chain at ${chain.oldName} vanished while its marker was written`);
+			const fresh: HoldingMarker = {
+				scrubId: scrub2.scrubId,
+				tokenHash: scrub2.tokenHash,
+				...(scrub2.holdingLock?.user !== undefined ? { user: scrub2.holdingLock.user } : {}),
+				...(scrub2.holdingLock ? { acquiredAt: scrub2.holdingLock.acquiredAt } : {}),
+				chains: scrub2.chains.map((c) => ({ repo: c.oldName, phase: c.phase, id: c.oldId }))
+			};
+			const ours = marker && marker.content.tokenHash === scrub2.tokenHash ? marker : undefined;
+			if (marker && !ours) {
+				// Another scrub's marker: the store is authoritative, and root's lock-clear owns
+				// that marker — root's waive leaves it alone.
+				d.log("the SCRUB-LOCK.json marker belongs to another scrub — left alone");
+				break;
+			}
+			const content = ours ? mergeMarkerContent(ours.content, fresh) : fresh;
+			try {
+				await d.holdingMarkerWrite(content, ours?.sha);
+				d.log(
+					ours
+						? `the SCRUB-LOCK.json marker's phase entry for ${chain.oldName} is now ${chain2.phase}`
+						: `the SCRUB-LOCK.json marker was absent — recreated with ${chain.oldName} at ${chain2.phase}`
+				);
+				break;
+			} catch (err) {
+				if (errStatus(err) === 409 && attempt === 0) continue;
+				throw err;
+			}
+		}
+	}
 	return 0;
 }
 
@@ -392,23 +522,32 @@ export interface ScrubDeps {
 	/** The LIVE issue count on holding (open and closed, PRs excluded) — lock-clear's
 	 * "holding has zero issues" rule is checked against the repo, not the records. */
 	holdingIssueCount: () => Promise<number>;
+	/** The SCRUB-LOCK.json marker on holding (design #291 §4a): its sha and content, or
+	 * undefined when there is none. The walked→restored transition reads it. */
+	holdingMarkerRead: () => Promise<{ sha: string; content: HoldingMarker } | undefined>;
+	/** Writes the marker (design #291 §4a), replacing the given sha when present. */
+	holdingMarkerWrite: (content: HoldingMarker, sha: string | undefined) => Promise<void>;
 	/** The journal audit (the same systemd-cat sink the daemon's audit log uses). The
 	 * shape matches OtpDeps.audit's so CliDeps carries one implementation for both. */
 	audit: (entry: { ts: string; decision: string; by?: string; user?: string; detail?: string }) => void;
+	/** The repo at a full name, or undefined when there is none (404) — resume
+	 * --after-squat's check that a human really removed the squatter (design #291 §4, PC). */
+	identity: (fullName: string) => Promise<{ id: number; fullName: string } | undefined>;
 }
 
 /** Run one `scrub` subcommand. Returns the exit code; throws on a failure the dispatcher reports. */
-export function scrubCommand(command: string, rest: string[], config: ConfigLayer, d: ScrubDeps): number {
+export async function scrubCommand(command: string, rest: string[], config: ConfigLayer, d: ScrubDeps): Promise<number> {
 	if (command === "reset") return reset(config, d);
 	if (command === "import") return importStore(config, rest, d);
 	if (command === "resume") return resume(rest, config, d);
+	if (command === "batch-revoke") return batchRevoke(rest, config, d);
 	if (command === "resolve") return resolve(rest, config, d);
 	if (command === "show-archive") return showArchive(rest, config, d);
 	if (command === "show-snapshot") return showSnapshot(rest, config, d);
 	if (command === "retire") return retire(rest, config, d);
-	if (command === "waive") return waive(rest, config, d);
+	if (command === "waive") return await waive(rest, config, d);
 	throw new Error(
-		`unknown scrub command "${command}" (expected "reset", "import", "resume", "resolve", "show-archive", "show-snapshot", "lock-clear", "retire" or "waive")`
+		`unknown scrub command "${command}" (expected "reset", "import", "resume", "resolve", "show-archive", "show-snapshot", "lock-clear", "retire", "waive" or "batch-revoke")`
 	);
 }
 
@@ -461,6 +600,28 @@ function reset(config: ConfigLayer, d: ScrubDeps): number {
 	return 0;
 }
 
+/** `sudo gh-broker scrub batch-revoke <grantId>` (design #291 §3c): end one batch grant. */
+function batchRevoke(rest: string[], config: ConfigLayer, d: ScrubDeps): number {
+	const grantId = rest.find((a) => !a.startsWith("-"));
+	if (!grantId) throw new Error("name the grant: sudo gh-broker scrub batch-revoke <grantId>");
+	const path = scrubStatePath(config);
+	const seen = fileSignature(path);
+	const reading = d.readStore(path);
+	if (reading.status !== "ok") throw new Error(`no readable scrub state at ${path}`);
+	const grant = reading.state.grants.find((g) => g.grantId === grantId);
+	if (!grant) throw new Error(`no batch grant with id ${grantId} in the scrub store`);
+	if (grant.revoked !== undefined) {
+		d.log(`grant ${grantId} is already revoked (${grant.revoked}); nothing to do.`);
+		return 0;
+	}
+	const grants = reading.state.grants.map((g) => (g.grantId === grantId ? { ...g, revoked: "revoke" as const } : g));
+	d.writeStore(path, { ...reading.state, grants }, seen);
+	d.log(
+		`revoked grant ${grantId} (${grant.step}, scrub ${grant.scrubId}, ${grant.items.filter((i) => i.status === "ready").length} ready item(s) left).`
+	);
+	return 0;
+}
+
 /** `sudo gh-broker scrub import <file>`: restore a store file, start a cooldown. */
 function importStore(config: ConfigLayer, rest: string[], d: ScrubDeps): number {
 	const from = rest.find((a) => !a.startsWith("-"));
@@ -476,10 +637,16 @@ function importStore(config: ConfigLayer, rest: string[], d: ScrubDeps): number 
 	if (reading.status === "corrupt")
 		throw new Error(`${from} is not a valid scrub state file; import refuses it (reset starts fresh instead)`);
 	const { aside, expected } = replaceStore(d, path, seen, now);
+	// The imported grants were bound to connections that no longer exist (design #291
+	// §3c): every live grant is revoked on import, the same way a restart ends them.
+	const importedGrants = reading.state.grants.map((g) =>
+		g.revoked === undefined && Date.parse(g.expiresAt) > now ? { ...g, revoked: "import" as const } : g
+	);
 	d.writeStore(
 		path,
 		{
 			...reading.state,
+			grants: importedGrants,
 			clockFloorMs: Math.max(current.status === "ok" ? current.state.clockFloorMs : 0, reading.state.clockFloorMs, now),
 			cooldownUntilMs: cooldownMs(config, now)
 		},

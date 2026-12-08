@@ -31,7 +31,19 @@
  */
 
 import type { Octokit } from "@octokit/core";
-import { gql, gqlOptional, recordOf, req, withSignal, type Endpoints, type SignalOption } from "./rest.ts";
+import { errStatus, gql, gqlOptional, recordOf, req, withSignal, type Endpoints, type SignalOption } from "./rest.ts";
+
+/** Each entry's identity for the entries whose growth is judged by identity as well as
+ * count (design §3c, "How grown is judged"): the id or name, never a value. A field the
+ * read could not answer is absent — the growth check then compares counts only. */
+export interface DestructionIdentities {
+	forks?: string[];
+	releases?: string[];
+	deployKeys?: string[];
+	packages?: string[];
+	securityAdvisories?: string[];
+	secrets?: { repo?: string[]; environment?: string[]; dependabot?: string[]; codespaces?: string[] };
+}
 
 export interface DestructionSet {
 	forks: number | null;
@@ -48,8 +60,11 @@ export interface DestructionSet {
 	/** Whose values are lost for good — only the counts are ever recorded. */
 	secrets: { repo: number | null; environment: number | null; dependabot: number | null; codespaces: number | null };
 	deployKeys: number | null;
+	/** Shown only: their growth never counts as the set having grown (user ruling). */
 	stars: number | null;
 	watchers: number | null;
+	/** The entries' identities (§3c): a deleted fork replaced by a new one is growth. */
+	identities?: DestructionIdentities;
 }
 
 const count = (v: unknown): number | null => (typeof v === "number" && Number.isSafeInteger(v) && v >= 0 ? v : null);
@@ -63,8 +78,8 @@ const PAGES = 10;
  * in `environments`); the checked narrowing (typeof) sits right here, in one place. */
 function destructItems(data: unknown): unknown[] {
 	if (Array.isArray(data)) return data;
-	if (typeof data !== "object" || data === null) return [];
-	const record = data as Record<string, unknown>; // the checked narrowing (typeof above)
+	const record = recordOf(data);
+	if (!record) return []; // the checked narrowing (a non-object reads as empty)
 	const wrapped = record.environments;
 	return Array.isArray(wrapped) ? wrapped : [];
 }
@@ -102,10 +117,7 @@ async function countAll<R extends keyof Endpoints>(
 const graphql = (octokit: Octokit, query: string, variables: Record<string, unknown>): Promise<Record<string, unknown> | undefined> =>
 	gql(octokit, query, variables).then((envelope) => (envelope?.errors === undefined ? envelope?.data : undefined));
 
-const totalCount = (node: unknown): number | null => {
-	if (typeof node !== "object" || node === null) return null;
-	return count(gqlOptional(node as Record<string, unknown>, "totalCount"));
-};
+const totalCount = (node: unknown): number | null => count(gqlOptional(recordOf(node), "totalCount"));
 
 /**
  * Read the destruction set for `owner/repo`. `repoId` selects the org secrets whose
@@ -121,8 +133,9 @@ export async function readDestructionSet(
 ): Promise<DestructionSet> {
 	const res = await req(octokit, "GET /repos/{owner}/{repo}", { owner, repo, ...withSignal(opts) });
 	const d = res.data; // the map's typed repo shape
+	const forkItems = await collectAll(octokit, "GET /repos/{owner}/{repo}/forks", { owner, repo, ...withSignal(opts) });
 	const set: DestructionSet = {
-		forks: count(d.forks_count),
+		forks: forkItems === null ? count(d.forks_count) : forkItems.length,
 		pullRequests: null,
 		discussions: null,
 		wiki: d.has_wiki === true,
@@ -138,12 +151,26 @@ export async function readDestructionSet(
 		stars: count(d.stargazers_count),
 		watchers: count(d.subscribers_count)
 	};
+	// The entries' identities (§3c), collected into one local object and attached to the
+	// set once at the end of the read — a field the read could not answer stays absent.
+	const identities: DestructionIdentities = {};
+	// The identities are the entries' NUMERIC ids (should-fix 2): a full_name, a release
+	// name or a deploy-key title can be renamed without the entry changing — the id is
+	// the identity, and a swapped entry must read as growth. The secrets routes expose no
+	// id, so their names stay.
+	if (forkItems !== null) identities.forks = forkItems.map((f) => String(recordOf(f)?.id ?? "")).filter((t) => t !== "");
 
 	// The counts with their own totals.
 	const artifacts = await req(octokit, "GET /repos/{owner}/{repo}/actions/artifacts", { owner, repo, per_page: 1, ...withSignal(opts) });
 	set.actionsArtifacts = count(artifacts.data.total_count);
 	const repoSecrets = await req(octokit, "GET /repos/{owner}/{repo}/actions/secrets", { owner, repo, per_page: 1, ...withSignal(opts) });
 	set.secrets.repo = count(repoSecrets.data.total_count);
+	const repoSecretNames = await collectAll(octokit, "GET /repos/{owner}/{repo}/actions/secrets", { owner, repo, ...withSignal(opts) });
+	if (repoSecretNames !== null)
+		identities.secrets = {
+			...identities.secrets,
+			repo: repoSecretNames.map((s) => String(recordOf(s)?.name ?? "")).filter((t) => t !== "")
+		};
 	const dependabotSecrets = await req(octokit, "GET /repos/{owner}/{repo}/dependabot/secrets", {
 		owner,
 		repo,
@@ -151,6 +178,16 @@ export async function readDestructionSet(
 		...withSignal(opts)
 	});
 	set.secrets.dependabot = count(dependabotSecrets.data.total_count);
+	const dependabotSecretNames = await collectAll(octokit, "GET /repos/{owner}/{repo}/dependabot/secrets", {
+		owner,
+		repo,
+		...withSignal(opts)
+	});
+	if (dependabotSecretNames !== null)
+		identities.secrets = {
+			...identities.secrets,
+			dependabot: dependabotSecretNames.map((s) => String(recordOf(s)?.name ?? "")).filter((t) => t !== "")
+		};
 	const codespacesSecrets = await req(octokit, "GET /repos/{owner}/{repo}/codespaces/secrets", {
 		owner,
 		repo,
@@ -158,10 +195,27 @@ export async function readDestructionSet(
 		...withSignal(opts)
 	});
 	set.secrets.codespaces = count(codespacesSecrets.data.total_count);
-	const keys = await countAll(octokit, "GET /repos/{owner}/{repo}/keys", { owner, repo, ...withSignal(opts) });
-	set.deployKeys = keys;
-	const advisories = await countAll(octokit, "GET /repos/{owner}/{repo}/security-advisories", { owner, repo, ...withSignal(opts) });
-	set.securityAdvisories = advisories;
+	const codespacesSecretNames = await collectAll(octokit, "GET /repos/{owner}/{repo}/codespaces/secrets", {
+		owner,
+		repo,
+		...withSignal(opts)
+	});
+	if (codespacesSecretNames !== null)
+		identities.secrets = {
+			...identities.secrets,
+			codespaces: codespacesSecretNames.map((s) => String(recordOf(s)?.name ?? "")).filter((t) => t !== "")
+		};
+	const keyItems = await collectAll(octokit, "GET /repos/{owner}/{repo}/keys", { owner, repo, ...withSignal(opts) });
+	set.deployKeys = keyItems === null ? null : keyItems.length;
+	if (keyItems !== null) identities.deployKeys = keyItems.map((k) => String(recordOf(k)?.id ?? "")).filter((t) => t !== "");
+	const advisoryItems = await collectAll(octokit, "GET /repos/{owner}/{repo}/security-advisories", {
+		owner,
+		repo,
+		...withSignal(opts)
+	});
+	set.securityAdvisories = advisoryItems === null ? null : advisoryItems.length;
+	if (advisoryItems !== null)
+		identities.securityAdvisories = advisoryItems.map((a) => String(recordOf(a)?.ghsa_id ?? "")).filter((t) => t !== "");
 
 	// Releases and their assets, from one walk.
 	const releaseItems = await collectAll(octokit, "GET /repos/{owner}/{repo}/releases", { owner, repo, ...withSignal(opts) });
@@ -171,11 +225,19 @@ export async function readDestructionSet(
 			const assets = recordOf(item)?.assets;
 			return sum + (Array.isArray(assets) ? assets.length : 0);
 		}, 0);
+		identities.releases = releaseItems.map((r) => String(recordOf(r)?.id ?? "")).filter((t) => t !== "");
 	}
 
-	// Projects (only when they are on; off means zero).
+	// Projects (only when they are on; off means zero). The classic projects API is
+	// RETIRED upstream (the route is gone from @octokit/openapi): GitHub answers 410 Gone
+	// or 404 — a repo whose flag survived reads as zero projects, not a failed read.
 	if (d.has_projects === true) {
-		set.projects = await countAll(octokit, "GET /repos/{owner}/{repo}/projects", { owner, repo, ...withSignal(opts) });
+		try {
+			set.projects = await countAll(octokit, "GET /repos/{owner}/{repo}/projects", { owner, repo, ...withSignal(opts) });
+		} catch (err) {
+			if (errStatus(err) === 404 || errStatus(err) === 410) set.projects = 0;
+			else throw err;
+		}
 	} else {
 		set.projects = 0;
 	}
@@ -201,8 +263,26 @@ export async function readDestructionSet(
 				break;
 			}
 			envSecrets += total;
+			const envSecretNames = await collectAll(octokit, "GET /repos/{owner}/{repo}/environments/{environment_name}/secrets", {
+				owner,
+				repo,
+				environment_name: env.name,
+				...withSignal(opts)
+			});
+			if (envSecretNames !== null)
+				identities.secrets = {
+					...identities.secrets,
+					environment: [
+						...(identities.secrets?.environment ?? []),
+						...envSecretNames.map((s) => String(recordOf(s)?.name ?? "")).filter((t) => t !== "")
+					]
+				};
 		}
 		set.secrets.environment = complete ? envSecrets : null;
+	} else {
+		// A USER-owned repo has no environments at all: zero environment secrets is a
+		// known total, not an unknown one (the same reasoning as projects being off).
+		set.secrets.environment = 0;
 	}
 
 	// The GraphQL counts: PRs, discussions and Packages share the repository object.
@@ -219,6 +299,9 @@ export async function readDestructionSet(
 					}
 					packages {
 						totalCount
+						nodes {
+							name
+						}
 					}
 				}
 			}
@@ -228,12 +311,17 @@ export async function readDestructionSet(
 	if (graph) {
 		// The document's repository node: checked (a non-object is a mistyped read).
 		const repositoryRaw = gqlOptional(graph, "repository");
-		const repository = typeof repositoryRaw === "object" && repositoryRaw !== null ? (repositoryRaw as Record<string, unknown>) : undefined;
+		const repository = recordOf(repositoryRaw);
 		if (repository) {
 			set.pullRequests = totalCount(gqlOptional(repository, "pullRequests"));
 			set.discussions = totalCount(gqlOptional(repository, "discussions"));
-			set.packages = totalCount(gqlOptional(repository, "packages"));
+			const packagesNode = recordOf(gqlOptional(repository, "packages"));
+			set.packages = totalCount(packagesNode);
+			const packageNodes = gqlOptional(packagesNode, "nodes");
+			if (Array.isArray(packageNodes))
+				identities.packages = packageNodes.map((n) => String(recordOf(n)?.name ?? "")).filter((t) => t !== "");
 		}
 	}
+	set.identities = identities;
 	return set;
 }

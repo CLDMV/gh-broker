@@ -25,6 +25,7 @@ import { createHash } from "node:crypto";
 import { STEP_SECONDS } from "@cldmv/lib-otp";
 import { SCRUB_DEFAULTS } from "../core/config.ts";
 import type { ChainRecord, DestructionSet, ScrubState, ScrubReservation, SessionRecord } from "./types.ts";
+import { keysOf } from "./narrow.ts";
 
 /** One step, in ms. */
 export const STEP_MS = STEP_SECONDS * 1000;
@@ -40,14 +41,20 @@ export interface ScrubLimits {
 	reservationSeconds: number;
 	cooldownSeconds: number;
 	onboardingAllowanceSeconds: number;
+	/** Batched reservations (§3c): the list cap (at most 50) and the fixed grant expiry
+	 * (at most 48 h). */
+	batchMaxRepos: number;
+	batchGrantSeconds: number;
 }
 
 /** The limits a config (or nothing) yields: every omitted numeric field takes its default. */
 export function scrubLimits(config?: Partial<Record<keyof ScrubLimits, unknown>>): ScrubLimits {
 	const out: ScrubLimits = { ...SCRUB_DEFAULTS };
 	if (config)
-		for (const key of Object.keys(SCRUB_DEFAULTS) as Array<keyof ScrubLimits>)
-			if (typeof config[key] === "number") out[key] = config[key] as ScrubLimits[keyof ScrubLimits];
+		for (const key of keysOf(SCRUB_DEFAULTS)) {
+			const value = config[key];
+			if (typeof value === "number") out[key] = value;
+		}
 	return out;
 }
 
@@ -67,13 +74,51 @@ export function nextStepBoundary(now: number): number {
 }
 
 /**
- * The session's share of the broker-wide hourly write cap (design #291 §3): the cap
- * divided by the number of live scrub sessions at reserve time, plus this one. Fixed at
- * reserve — a later session gets the share left over, so earlier sessions never slow below
- * the rate their length assumed.
+ * The next session's share of the broker-wide hourly write cap (design #291 §3): the cap
+ * MINUS the shares the live sessions already hold, fixed at reserve. A later session gets
+ * what is left over — so earlier sessions never slow below the rate their length assumed,
+ * and the sum of the live shares never exceeds the cap. `undefined` (and the reserve's
+ * refusal, round-2 review item 9) when too little is left: `minShare` is the session's
+ * OWN floor — the share that fits its declared writes within `maxSeconds`
+ * (round-3 item 8) — not a global constant.
  */
-export function globalShare(hourlyWriteCap: number, liveSessions: number): number {
-	return hourlyWriteCap / (liveSessions + 1);
+export function globalShare(hourlyWriteCap: number, liveShares: number[], minShare: number): number | undefined {
+	const taken = liveShares.reduce((a, b) => a + b, 0);
+	const left = hourlyWriteCap - taken;
+	if (left < minShare) return undefined;
+	return left;
+}
+
+/**
+ * The shares the store's live sessions hold (design #291 §3), for globalShare. A session
+ * opened before the share existed carries none — it predates the cap's bookkeeping and
+ * counts as holding the FULL cap (round-3 item 8), so a new reserve finds nothing left.
+ * One chain's own sessions can be excluded (`exclude`): a continuation of that chain
+ * supersedes them — it is the same work resuming, not a competitor for the cap — so the
+ * chain does not count its own committed share against its continuation. The exclusion
+ * is by SCRUB ID plus chain id (round-3 item 3): a second cycle's chain at the same
+ * repo, in another scrub or later in the same one, is a different chain and never
+ * inherits the exclusion.
+ */
+export function liveShares(state: ScrubState, now: number, cap: number, exclude?: { scrubId: string; chainOldId: number }): number[] {
+	const shares: number[] = [];
+	for (const scrub of Object.values(state.scrubs))
+		for (const chain of scrub.chains) {
+			// The exclusion removes the RESERVING chain's own share from the cap count. A
+			// retired chain sharing the old id contributes nothing anyway: its sessions are
+			// never live (sessionIsLive's terminal-chain guard, round-5 H1), so the match
+			// by old id alone is safe here (round-7 X10, commented round-8).
+			if (exclude && scrub.scrubId === exclude.scrubId && chain.oldId === exclude.chainOldId) continue;
+			for (const session of chain.sessions) if (sessionIsLive(chain, session, state, now)) shares.push(session.globalShare ?? cap);
+		}
+	return shares;
+}
+
+/** Close a chain's open sessions (design #291 §3): an aborted or finished chain's
+ * sessions stop being live, freeing their share of the cap for the next chain. The
+ * caller stamps them with the moment the chain reached its terminal state. */
+export function closeOpenSessions(chain: ChainRecord, closedAt: string): SessionRecord[] {
+	return chain.sessions.map((s) => (s.closedAt === undefined ? { ...s, closedAt } : s));
 }
 
 /**
@@ -139,6 +184,10 @@ export function sessionLiveUntil(chain: ChainRecord, session: SessionRecord, sta
 
 /** Whether `session` is live right now (a closed session stays in the record as history). */
 export function sessionIsLive(chain: ChainRecord, session: SessionRecord, state: ScrubState, now: number): boolean {
+	// A session on a terminal chain is history (round-5 H1): a retired or finished chain's
+	// sessions hold no share, block no action, and never make a second cycle's chain the
+	// second live one.
+	if (chain.phase === "finished" || chain.phase === "aborted") return false;
 	return sessionLiveUntil(chain, session, state) > now;
 }
 
@@ -192,9 +241,25 @@ const DESTRUCTION_LABELS: Record<string, string> = {
  * counts as grown too — a field that became unreadable (or capped) may be hiding growth,
  * and a field that became readable may have brought it into the open — so it voids the
  * reservation like any other growth.
+ *
+ * Stars and watchers are shown only: their growth never counts as grown (user ruling
+ * 2026-12-04, BR review #7). "Grown" is also judged by identity (design §3c): for forks,
+ * releases, deploy keys, repo-linked packages, security advisories and the secret
+ * entries, an entry holding an identity the reserve didn't record is growth — deleting
+ * one fork and creating another still counts.
  */
+/** The fields the walk cap can leave unknown (should-fix 2): a null total means the
+ * read hit the cap, so identities are absent and "not grown" cannot be proven. */
+export function unknownDestructionKey(after: DestructionSet): string | null {
+	for (const key of DESTRUCTION_COUNTS) if (key !== "stars" && key !== "watchers" && after[key] === null) return key;
+	for (const key of ["repo", "environment", "dependabot", "codespaces"] as const) if (after.secrets[key] === null) return `secrets.${key}`;
+	return null;
+}
+
 export function destructionGrown(before: DestructionSet, after: DestructionSet): boolean {
 	for (const key of DESTRUCTION_COUNTS) {
+		// Shown only: growth in these two never fails a consume or a draw.
+		if (key === "stars" || key === "watchers") continue;
 		const a = before[key];
 		const b = after[key];
 		if (a === null || b === null) {
@@ -202,15 +267,44 @@ export function destructionGrown(before: DestructionSet, after: DestructionSet):
 		} else if (b > a) return true;
 	}
 	for (const key of DESTRUCTION_FLAGS) if (!before[key] && after[key]) return true;
-	for (const key of Object.keys(before.secrets) as Array<keyof DestructionSet["secrets"]>) {
+	for (const key of keysOf(before.secrets)) {
 		const a = before.secrets[key];
 		const b = after.secrets[key];
 		if (a === null || b === null) {
 			if (a !== b) return true;
 		} else if (b > a) return true;
 	}
+	// The identity check (§3c): an entry holding an identity that wasn't recorded is
+	// growth, even at the same count. Stars and watchers have no identity list at all.
+	if (after.identities) {
+		const beforeIds = before.identities;
+		const live = after.identities;
+		const check = (beforeList: string[] | undefined, liveList: string[] | undefined): boolean =>
+			liveList !== undefined && liveList.some((id) => !(beforeList ?? []).includes(id));
+		if (check(beforeIds?.forks, live.forks)) return true;
+		if (check(beforeIds?.releases, live.releases)) return true;
+		if (check(beforeIds?.deployKeys, live.deployKeys)) return true;
+		if (check(beforeIds?.packages, live.packages)) return true;
+		if (check(beforeIds?.securityAdvisories, live.securityAdvisories)) return true;
+		for (const secretKey of ["repo", "environment", "dependabot", "codespaces"] as const)
+			if (check(beforeIds?.secrets?.[secretKey], live.secrets?.[secretKey])) return true;
+	}
 	return false;
 }
+
+/**
+ * The Claude Code session name grammar (design §3c): every reserve — per-step and
+ * batch — validates it. `session` is shown to the user as "self-reported"; anything
+ * outside the grammar can't be told apart from another session's text.
+ */
+export const SESSION_RE = /^[A-Za-z0-9._-]{1,64}$/;
+
+/**
+ * npm's package-name grammar (design §3c): what the registry accepts — lowercase,
+ * URL-safe, no leading dot or underscore, an optional `@scope/` prefix. The reserve's
+ * `packages` must match it, or the reserve is refused.
+ */
+export const PACKAGE_NAME_RE = /^(@[a-z0-9-~][a-z0-9-._~]*\/)?[a-z0-9-~][a-z0-9-._~]*$/;
 
 /**
  * Whether the walk is done (design #291 §4c, the walked definition): every number up to
@@ -226,6 +320,51 @@ export function walkComplete(chain: ChainRecord): boolean {
 	return Object.values(chain.movedOut).every((m) => m.resolution !== "in-holding");
 }
 
+/** The batched reservation grant's helpers (design §3c), pure like the rest of this
+ * module: the fixed expiry, the live check, and the reserve result's rendering. */
+
+/** A grant's fixed expiry (§3c): approval + `scrub.batchGrantSeconds`, never extended. */
+export function grantExpiry(approvalMs: number, limits: { batchGrantSeconds: number }): number {
+	return approvalMs + limits.batchGrantSeconds * 1000;
+}
+
+/** Whether a grant is live (§3c): not revoked, and unexpired against the given clock. */
+export function grantLive(grant: { revoked?: string; expiresAt: string }, nowMs: number): boolean {
+	if (grant.revoked !== undefined) return false;
+	return Date.parse(grant.expiresAt) > nowMs;
+}
+
+/** The batch reserve result's first lines (design §3c, the user's view): the step, the
+ * count and the instruction first, then every repo line, then the end marker. */
+export function batchResultLines(args: {
+	step: string;
+	items: Array<{ name: string; id: number }>;
+	session: string;
+	connectionId: string;
+	reservationId: string;
+	expiresAt: string;
+	/** scrub.batchGrantSeconds: the grant window the approved code buys. */
+	grantSeconds: number;
+	perItem: (index: number) => string;
+}): string[] {
+	const n = args.items.length;
+	const verb =
+		args.step === "open" ? "opens a first scrub session on" : args.step === "delete" ? "DELETES" : "acknowledges broken npm provenance for";
+	// The grant window is honest (BR review item 5): the reservation expires when its
+	// code must be given, but the GRANT runs for the batch window AFTER that code is
+	// spent — never label the reservation's 15 minutes as the grant's expiry.
+	const grantHours = Math.round(args.grantSeconds / 3600);
+	const lines = [
+		`SCRUB BATCH ${args.step.toUpperCase()} — ${n} repos — reservation ${args.reservationId} — session ${args.session} (self-reported), connection ${args.connectionId}`,
+		`Give ONE code from the gh-broker SCRUB entry, only in reply to this call, before ${pacificStamp(args.expiresAt)}, and only after reading all ${n} repo lines below. This one code ${verb} every listed repo, with no further code, for ${grantHours} h after this code is spent (the grant cannot be extended).`
+	];
+	if (args.step === "open") lines.push("point of no return: the first issue transfer out. Abort renumbers returned issues.");
+	if (args.step === "delete") lines.push("Each delete still runs only once that repo's scrub has reached moved-out with zero issues.");
+	args.items.forEach((item, i) => lines.push(`${i + 1}. ${item.name} (id ${item.id})${args.perItem(i)}`));
+	lines.push(`END OF LIST (${n} repos)`);
+	return lines;
+}
+
 /** The label for a destruction field (every field has one). */
 function label(key: string): string {
 	return DESTRUCTION_LABELS[key] ?? key;
@@ -239,7 +378,7 @@ export function destructionSummary(set: DestructionSet): string {
 		if (n === null) continue;
 		parts.push(`${n} ${label(key)}`);
 	}
-	for (const key of Object.keys(set.secrets) as Array<keyof DestructionSet["secrets"]>) {
+	for (const key of keysOf(set.secrets)) {
 		const n = set.secrets[key];
 		if (n === null) continue;
 		parts.push(`${n} ${label(`secrets.${key}`)}`);
@@ -247,8 +386,7 @@ export function destructionSummary(set: DestructionSet): string {
 	const flags = DESTRUCTION_FLAGS.map((key) => `${label(key)} ${set[key] ? "kept" : "none"}`).join(", ");
 	const unread: string[] = [];
 	for (const key of DESTRUCTION_COUNTS) if (set[key] === null) unread.push(label(key));
-	for (const key of Object.keys(set.secrets) as Array<keyof DestructionSet["secrets"]>)
-		if (set.secrets[key] === null) unread.push(label(`secrets.${key}`));
+	for (const key of keysOf(set.secrets)) if (set.secrets[key] === null) unread.push(label(`secrets.${key}`));
 	const read = parts.length > 0 ? parts.join(", ") : "nothing counted";
 	const marked = unread.length > 0 ? ` Not yet read: ${unread.join(", ")}.` : "";
 	return `Lost if the repo is deleted: ${read}; ${flags}.${marked}`;
@@ -281,21 +419,52 @@ export function reserveResult(input: {
 	identity: { id: number; fullName: string };
 	budgets?: Record<string, number>;
 	chainPhase?: string;
-}): { summary: [string, string, string]; detail: Record<string, unknown> } {
+	/** scrub.batchGrantSeconds, for the batch grant window's honest rendering. */
+	grantSeconds?: number;
+}): { summary: string[]; detail: Record<string, unknown> } {
 	const { reservation, identity } = input;
+	const detail: Record<string, unknown> = {
+		kind: reservation.kind,
+		reservation: { id: reservation.id, createdAt: reservation.createdAt, expiresAt: reservation.expiresAt },
+		session: reservation.session
+	};
+	if (reservation.kind === "batch") {
+		// The batch reserve result (§3c): the step, the count and the instruction first,
+		// then every repo line (the broker-read canonical name and id), then the end marker.
+		const items = reservation.items;
+		const perItem = (i: number): string => {
+			const item = items[i];
+			if (!item) return " — (item missing)"; // unreachable: batchResultLines numbers 1..items.length
+			if (reservation.step === "open")
+				return ` — ${item.budgets ? `${Object.values(item.budgets).reduce((a, b) => a + b, 0)} ops, ~${item.sessionLengthSeconds ?? 0}s` : ""}`;
+			const counts = destructionSummary(item.destructionSet);
+			const provenance = reservation.step === "delete" ? ` — npm provenance: ${item.npmProvenance ? "attested" : "none"}` : "";
+			const packages = reservation.step === "npm_ack" ? ` — packages: ${(item.packages ?? []).join(", ")}` : "";
+			return ` — ${counts}${provenance}${packages}`;
+		};
+		const summary = batchResultLines({
+			step: reservation.step,
+			items: items.map((i) => ({ name: i.name, id: i.id })),
+			session: reservation.session,
+			connectionId: shortConnection(reservation.connectionId),
+			reservationId: reservation.id,
+			expiresAt: reservation.expiresAt,
+			grantSeconds: input.grantSeconds ?? 0,
+			perItem
+		});
+		detail.step = reservation.step;
+		detail.scrubId = reservation.scrubId;
+		detail.items = items;
+		return { summary, detail };
+	}
 	const kind = reservation.kind.toUpperCase();
 	const line1 = `SCRUB ${kind} ${identity.fullName} (id ${identity.id}) — reservation ${reservation.id} — session ${reservation.session} (self-reported), connection ${shortConnection(reservation.connectionId)}`;
 	const openLine = reservation.kind === "open" ? " point of no return: the first issue transfer out. Abort renumbers returned issues." : "";
 	const line2 = `${destructionSummary(reservation.destructionSet)}${openLine}`;
 	const line3 = `Give ONE code from the gh-broker SCRUB authenticator entry, only in reply to this call, before ${pacificStamp(reservation.expiresAt)}.`;
-	const detail: Record<string, unknown> = {
-		kind: reservation.kind,
-		repo: identity.fullName,
-		repoId: identity.id,
-		reservation: { id: reservation.id, createdAt: reservation.createdAt, expiresAt: reservation.expiresAt },
-		session: reservation.session,
-		destructionSet: reservation.destructionSet
-	};
+	detail.repo = identity.fullName;
+	detail.repoId = identity.id;
+	detail.destructionSet = reservation.destructionSet;
 	if (reservation.kind === "open") {
 		detail.scrubId = reservation.scrubId;
 		detail.budgets = input.budgets;

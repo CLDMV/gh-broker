@@ -36,7 +36,9 @@ import { ScrubService, type ScrubServiceOptions } from "./service.ts";
 import { ScrubStore } from "./store.ts";
 import { scrubStatePath } from "./paths.ts";
 import type { ScrubGithub } from "./github.ts";
-import { scrubLimits } from "./reservations.ts";
+import { grantLive, scrubLimits } from "./reservations.ts";
+import { effectiveNow } from "./types.ts";
+import { errMessage } from "./narrow.ts";
 
 /**
  * The id seam (design #291 §7): a full name ("owner/repo") to its numeric repo id, or
@@ -45,10 +47,20 @@ import { scrubLimits } from "./reservations.ts";
  */
 export type RepoIdResolver = (fullName: string) => Promise<number | undefined>;
 
-/** The resolved identities (design #291 §3): the holding repo's id, and the protected repos' by id. */
+/**
+ * The login seam (design #291 §4c, B3): the scrub credential's own GitHub login, or
+ * undefined when the read fails. The daemon backs it with authenticatedLogin over the
+ * scrub credential; the adoption of a rebuild/placeholder marker requires the issue's
+ * author to be this login.
+ */
+export type RepoLoginResolver = () => Promise<string | undefined>;
+
+/** The resolved identities (design #291 §3): the holding repo's id, the protected repos' by id, and the scrub credential's own login. */
 export interface ScrubRepoIds {
 	holdingId: number;
 	protectedIds: ReadonlySet<number>;
+	/** The scrub PAT's login: the author the marker adoption requires (§4c, B3). */
+	scrubLogin: string;
 }
 
 /**
@@ -114,17 +126,27 @@ export function cheapScrubProblem(config: Config, secrets: SecretStore): string 
 
 /** The names the id check resolves: every protected repo, plus the holding repo. */
 export function scrubRepoNames(config: Config): string[] {
-	const scrub = config.scrub!;
+	const scrub = config.scrub;
+	if (!scrub) return [];
 	return [...(scrub.protectedRepos ?? []), ...(scrub.holdingRepo ? [scrub.holdingRepo] : [])];
 }
 
-/** Wire the scrub integration. Never throws; a state-folder failure leaves scrub unavailable. */
-export function createScrub(
+/** Wire the scrub integration. A state-folder failure leaves scrub unavailable; the awaited
+ * startup revocation is awaited before anything reads (should-fix 8): a store that
+ * cannot record the grant revocations leaves scrub UNAVAILABLE with the reason — the
+ * rest of the broker starts, and scrub fails closed for every action. */
+export async function createScrub(
 	config: Config,
 	secrets: SecretStore,
 	resolveId: RepoIdResolver,
-	deps: { gate?: ScrubServiceOptions["gate"]; github?: ScrubGithub } = {}
-): ScrubWiring {
+	deps: {
+		gate?: ScrubServiceOptions["gate"];
+		github?: ScrubGithub;
+		resolveLogin?: RepoLoginResolver;
+		/** The GitHub calls' timeout (design #291 §4, PC): the create attempt's window bound. */
+		timeoutMs?: number;
+	} = {}
+): Promise<ScrubWiring> {
 	const idle = { service: undefined, problem: () => undefined, listingProblem: () => undefined, settleIds: async () => {} };
 	const cheap = cheapScrubProblem(config, secrets);
 	if (!config.scrub) return idle;
@@ -133,7 +155,7 @@ export function createScrub(
 	try {
 		store = new ScrubStore(scrubStatePath(config), Date.now, config.scrub.cooldownSeconds ?? SCRUB_DEFAULTS.cooldownSeconds);
 	} catch (err) {
-		const problem = `its state folder could not be created (${(err as Error).message})`;
+		const problem = `its state folder could not be created (${errMessage(err)})`;
 		return { service: undefined, problem: () => problem, listingProblem: () => problem, settleIds: async () => {} };
 	}
 	let repoIds: ScrubRepoIds | undefined;
@@ -147,39 +169,89 @@ export function createScrub(
 			github: deps.github,
 			limits: scrubLimits(config.scrub),
 			holdingRepo: config.scrub.holdingRepo,
-			dispatch: config.scrub.dispatch
+			dispatch: config.scrub.dispatch,
+			createTimeoutMs: deps.timeoutMs
 		}
 	);
+	// A restart ends every grant (design #291 §3c): the connections they were bound to
+	// are gone, so the grants are revoked at startup, before anything reads them — the
+	// design's value is `connection`, the same reason a socket close uses (should-fix 8).
+	// The write is one section, AWAITED so the revocation really runs before anything
+	// reads; a failure leaves scrub UNAVAILABLE with the reason (fail closed for scrub
+	// only) — the rest of the broker starts, and the grants stay live on disk for root's
+	// import to restore, but scrub refuses every action until the store is fixed.
+	try {
+		await store.run(() => {
+			const read = store.read();
+			if (!read.ok) return;
+			const now = effectiveNow(read.state, Date.now());
+			const grants = read.state.grants.map((g) => (grantLive(g, now) ? { ...g, revoked: "connection" as const } : g));
+			if (grants.some((g, i) => g !== read.state.grants[i])) store.write({ ...read.state, grants });
+		});
+	} catch (err) {
+		const problem = `its state store refused the startup grant revocation (${errMessage(err)}) — fix the store, then restart`;
+		return { service: undefined, problem: () => problem, listingProblem: () => problem, settleIds: async () => {} };
+	}
 	return {
 		service,
 		problem: () => state,
 		listingProblem: () => undefined,
 		settleIds: async () => {
 			// Repos in parallel (design #291 §11's background check): one slow name must not
-			// stretch the whole check, and one failure must not hide the others.
+			// stretch the whole check, and one failure must not hide the others. The scrub
+			// credential's own login resolves alongside (design #291 §4c, B3: the marker
+			// adoption needs it).
 			const names = scrubRepoNames(config);
-			const settled = await Promise.all(
-				names.map(async (name) => {
+			const [repos, login] = await Promise.all([
+				Promise.all(
+					names.map(async (name): Promise<{ name: string; id: number | undefined }> => {
+						try {
+							return { name, id: await resolveId(name) };
+						} catch {
+							return { name, id: undefined };
+						}
+					})
+				),
+				(async (): Promise<string | undefined> => {
 					try {
-						return { name, id: await resolveId(name) };
+						return await deps.resolveLogin?.();
 					} catch {
-						return { name, id: undefined };
+						return undefined;
 					}
-				})
-			);
-			const unresolved = settled.filter((r) => r.id === undefined).map((r) => r.name);
+				})()
+			]);
+			const unresolved = repos.filter((r) => r.id === undefined).map((r) => r.name);
 			if (unresolved.length > 0) {
 				state = `these protected/holding repos could not be resolved to repo ids: ${unresolved.join(", ")} — check the names and the scrub credential's access, then restart the broker`;
+			} else if (typeof login !== "string" || !login) {
+				state =
+					"the scrub credential's GitHub login could not be resolved — the marker adoption needs it; check the credential's access, then restart the broker";
 			} else {
 				// The protected set is the config's own list, by id — the holding repo is often in
-				// it too (it is protected like any other repo), and both sets carry it.
-				const protectedNames = new Set(config.scrub!.protectedRepos ?? []);
-				const holding = settled.find((r) => r.name === config.scrub!.holdingRepo)!;
-				repoIds = {
-					holdingId: holding.id!,
-					protectedIds: new Set(settled.filter((r) => protectedNames.has(r.name)).map((r) => r.id!))
-				};
-				state = undefined;
+				// it too (it is protected like any other repo), and both sets carry it. The ids
+				// resolved above, so the guards here cannot trip (fail closed if they do).
+				const scrub = config.scrub;
+				if (!scrub) {
+					state = "the scrub config vanished while the ids resolved — refusing fail closed";
+				} else {
+					const holding = repos.find((r) => r.name === scrub.holdingRepo);
+					if (!holding || holding.id === undefined) {
+						state = "the holding repo's id is missing from the settled list — refusing fail closed";
+					} else {
+						const protectedNames = new Set(scrub.protectedRepos ?? []);
+						const ids = repos.map((r) => (protectedNames.has(r.name) ? r.id : undefined));
+						if (ids.some((id) => id === undefined)) {
+							state = "a protected repo's id is missing from the settled list — refusing fail closed";
+						} else {
+							repoIds = {
+								holdingId: holding.id,
+								protectedIds: new Set(ids.filter((id): id is number => id !== undefined)),
+								scrubLogin: login
+							};
+							state = undefined;
+						}
+					}
+				}
 			}
 			if (state) console.error(`gh-broker: scrub is not exposed: ${state}`);
 		}

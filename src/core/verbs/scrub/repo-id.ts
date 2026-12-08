@@ -21,17 +21,23 @@
 
 import type { Octokit } from "@octokit/core";
 import { req, withSignal } from "./rest.ts";
+import { errStatus } from "./rest.ts";
 
 /** Split "owner/name" (or return undefined when the shape is wrong). */
 export function splitFullName(fullName: string): { owner: string; repo: string } | undefined {
 	const m = /^([^/\s]+)\/([^/\s]+)$/.exec(fullName.trim());
-	return m ? { owner: m[1]!, repo: m[2]! } : undefined;
+	const owner = m?.[1];
+	const repo = m?.[2];
+	return owner && repo ? { owner, repo } : undefined;
 }
 
-/** One repo's identity as GitHub reports it: the numeric id and the canonical full_name. */
+/** One repo's identity as GitHub reports it: the numeric id, the canonical full_name and
+ * the owner's type (round-12 item 7: the delete coverage proof records it for the later
+ * owner-list reads). */
 export interface RepoIdentity {
 	id: number;
 	fullName: string;
+	ownerType?: "User" | "Organization";
 }
 
 /**
@@ -55,9 +61,32 @@ export async function repoIdentity(
 			...withSignal({ signal: opts.signal })
 		});
 		if (typeof res.data.id !== "number") return undefined;
-		return { id: res.data.id, fullName: typeof res.data.full_name === "string" ? res.data.full_name : fullName };
+		const ownerType = res.data.owner?.type;
+		return {
+			id: res.data.id,
+			fullName: typeof res.data.full_name === "string" ? res.data.full_name : fullName,
+			...(ownerType === "User" || ownerType === "Organization" ? { ownerType } : {})
+		};
 	} catch (err) {
-		if ((err as { status?: number }).status === 404) return undefined;
+		if (errStatus(err) === 404) return undefined;
+		throw err;
+	}
+}
+
+/**
+ * The scrub credential's own GitHub login (design #291 §4c, B3): the adoption of a
+ * rebuild/placeholder marker requires the issue to have been CREATED BY THE SCRUB PAT —
+ * the marker authenticates the content, not the issuer, so a repo-writer squatter can
+ * paste a copied marker into their own issue and the login is what refuses it. Undefined
+ * when the read fails or the shape is off (the wiring treats that as unresolvable and
+ * fails closed). `signal` bounds the request like repoIdentity's.
+ */
+export async function authenticatedLogin(octokit: Octokit, opts: { signal?: AbortSignal } = {}): Promise<string | undefined> {
+	try {
+		const res = await req(octokit, "GET /user", { ...withSignal({ signal: opts.signal }) });
+		return typeof res.data.login === "string" && res.data.login ? res.data.login : undefined;
+	} catch (err) {
+		if (errStatus(err) === 404) return undefined;
 		throw err;
 	}
 }

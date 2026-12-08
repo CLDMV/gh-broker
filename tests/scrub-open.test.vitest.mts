@@ -29,7 +29,7 @@ import { join } from "node:path";
 import { ScrubRefusal, ScrubService } from "../src/scrub/service.ts";
 import { OtpRefusal } from "../src/types.ts";
 import { ScrubStore, readScrubFile } from "../src/scrub/store.ts";
-import { hashToken } from "../src/scrub/reservations.ts";
+import { hashToken, liveShares } from "../src/scrub/reservations.ts";
 import { emptyScrubState, type ScrubState } from "../src/scrub/types.ts";
 import { writeScrubFile } from "../src/cli/scrub.ts";
 import type { ScrubGithub } from "../src/scrub/github.ts";
@@ -47,21 +47,22 @@ const KEY2 = Buffer.from("abcdefghijklmnopqrst", "ascii"); // the scrub seed
 const SEED = base32Encode(KEY);
 const SEED2 = base32Encode(KEY2);
 
-/** The destruction set as this slice's reads answer it: six fields read, the rest null. */
+// No nulls: null is the walk cap (unknown total), which the consume now refuses — a
+// fixture with nulls would read as a capped read.
 const READ_SET = (over: Record<string, unknown> = {}) => ({
 	forks: 0,
-	pullRequests: null,
-	discussions: null,
+	pullRequests: 0,
+	discussions: 0,
 	wiki: false,
 	projects: 0,
-	releases: null,
-	releaseAssets: null,
-	packages: null,
+	releases: 0,
+	releaseAssets: 0,
+	packages: 0,
 	pages: false,
-	actionsArtifacts: null,
-	securityAdvisories: null,
-	secrets: { repo: null, environment: null, dependabot: null, codespaces: null },
-	deployKeys: null,
+	actionsArtifacts: 0,
+	securityAdvisories: 0,
+	secrets: { repo: 0, environment: 0, dependabot: 0, codespaces: 0 },
+	deployKeys: 0,
 	stars: 2,
 	watchers: 2,
 	...over
@@ -81,6 +82,7 @@ function harness() {
 	const github: ScrubGithub = {
 		identity: vi.fn(async (fullName: string) => (fullName === "example-org/repo" ? { id: 11, fullName: "example-org/repo" } : undefined)),
 		maxIssueNumber: vi.fn(async () => 7),
+		pullCount: vi.fn(async () => 0),
 		destructionSet: vi.fn(async () => READ_SET()),
 		readSnapshot: vi.fn(async () => ({
 			kinds: {
@@ -105,7 +107,7 @@ function harness() {
 		holdingMarker: vi.fn(async () => undefined),
 		writeHoldingMarker: vi.fn(async () => {})
 	};
-	const repoIds = { holdingId: 2, protectedIds: new Set([1, 2]) };
+	const repoIds = { holdingId: 2, protectedIds: new Set([1, 2]), scrubLogin: "repo-scrub" };
 	const service = new ScrubService(
 		store,
 		() => repoIds,
@@ -282,7 +284,7 @@ describe("session_open consumes a code and opens the chain", () => {
 			scrubId: "scrub-1",
 			tokenHash: hashToken("tok-1"),
 			user: "repo",
-			chains: [{ repo: "example-org/repo", phase: "open" }],
+			chains: [{ repo: "example-org/repo", phase: "open", id: 11 }], // round-6 X8: ids ride every builder
 			acquiredAt: iso(T0 + 30_000)
 		});
 		expect(JSON.stringify(content)).not.toContain("tok-1");
@@ -326,6 +328,20 @@ describe("session_open consumes a code and opens the chain", () => {
 		expect(h.readState().reservation).toBeNull();
 	});
 
+	it("a first open whose repo is gone refuses before the code is spent (round-2 item 3)", async () => {
+		const h = harness();
+		// The repo vanished between the reserve and the open: the identity read answers
+		// undefined (a 404 the seam reports as a missing repo) while the holding reads
+		// still succeed.
+		const args = await h.reserveThenOpen();
+		h.github.identity = vi.fn(async () => undefined);
+		await expect(h.call(args, h.caller)).rejects.toThrow(/could not be re-read at open/);
+		// The code was never presented to the gate: no spend, no counter movement.
+		expect(h.gate.authorizeOnce).not.toHaveBeenCalled();
+		// The refusal voided the reservation (a legitimate caller's refusal voids it).
+		expect(h.readState().reservation).toBeNull();
+	});
+
 	it("a code from the step before createdAt is refused without spending it (notBefore)", async () => {
 		const h = harness();
 		const dir = h.dir;
@@ -344,7 +360,7 @@ describe("session_open consumes a code and opens the chain", () => {
 		const realGate = new OtpGate(config as never, secrets as never, { now: () => h.clock.t, host: "box" });
 		const wired = new ScrubService(
 			h.store,
-			() => ({ holdingId: 2, protectedIds: new Set([1, 2]) }),
+			() => ({ holdingId: 2, protectedIds: new Set([1, 2]), scrubLogin: "repo-scrub" }),
 			() => undefined,
 			{
 				gate: realGate,
@@ -403,6 +419,17 @@ describe("session_open consumes a code and opens the chain", () => {
 		expect(h.readState().reservation).toBeNull();
 	});
 
+	it("a walk-capped destruction read refuses and voids the open consume (should-fix 2)", async () => {
+		const h = harness();
+		const args = await h.reserveThenOpen();
+		// The live re-read capped: pullRequests is unknown — "not grown" cannot be proven,
+		// so the code is not spent and the reservation voids.
+		(h.github.destructionSet as ReturnType<typeof vi.fn>).mockResolvedValue(READ_SET({ pullRequests: null }));
+		await expect(h.call(args, h.caller)).rejects.toThrow(/the destruction read hit the walk cap — pullRequests is unknown/);
+		expect(h.gate.authorizeOnce).not.toHaveBeenCalled(); // the cap check runs before the code
+		expect(h.readState().reservation).toBeNull();
+	});
+
 	it("the open refuses when the live repo's id is not the reserved one (a name that changed hands)", async () => {
 		const h = harness();
 		const args = await h.reserveThenOpen();
@@ -444,8 +471,10 @@ describe("session_open consumes a code and opens the chain", () => {
 		await expect(h.call(args, h.caller)).resolves.toBeTruthy();
 		expect(h.readState().scrubs!["scrub-1"]!.chains[0]!.maxNumber).toBe(7);
 		// A failed maxNumber read: the code was already spent (it ran first), and the
-		// reservation voids. Past the first consume's cooldown first.
-		h.clock.t = T0 + 30_000 + 120_000 + 1;
+		// reservation voids. Past the first consume's cooldown — and past the first
+		// session's own expiry, so its hold on the write cap is gone and the second repo's
+		// reserve is not refused (round-2 item 9).
+		h.clock.t = T0 + 30_000 + 4_965_000 + 1;
 		// A second repo (the one-chain rule keeps the first repo's chain exclusive).
 		(h.github.identity as ReturnType<typeof vi.fn>).mockImplementation(async (fullName: string) =>
 			fullName === "example-org/repo"
@@ -673,6 +702,18 @@ describe("the holding lock", () => {
 		expect(h.github.writeHoldingMarker).toHaveBeenCalledTimes(3);
 		expect(h.readState().scrubs!["scrub-1"]!.holdingLock).not.toBeNull();
 	});
+
+	it("a marker GET that fails at the phase change still writes the holder's user (round-3 item 7)", async () => {
+		const h = harness();
+		// The acquire's marker read answers, the phase change's fails: the merge cannot
+		// carry the user over, so it must come from the store's own holding lock.
+		(h.github.holdingMarker as ReturnType<typeof vi.fn>).mockResolvedValueOnce(undefined).mockRejectedValueOnce(new Error("502"));
+		const args = await h.reserveThenOpen();
+		await h.call(args, h.caller);
+		const calls = (h.github.writeHoldingMarker as ReturnType<typeof vi.fn>).mock.calls;
+		expect(calls).toHaveLength(2);
+		expect(calls[1]![0]).toMatchObject({ scrubId: "scrub-1", user: "repo" });
+	});
 });
 
 describe("continuations", () => {
@@ -690,6 +731,24 @@ describe("continuations", () => {
 		expect(chain.phase).toBe("snapshotted"); // unchanged by the continuation
 		expect(h.github.writeHoldingMarker).toHaveBeenCalledTimes(2); // only the first open wrote it (acquire + the phase change)
 		expect(h.github.holdingIssues).toHaveBeenCalledTimes(1); // the continuation skips the holding reads
+	});
+
+	it("a continuation supersedes the chain's earlier live sessions (round-3 item 2)", async () => {
+		const h = harness();
+		const first = await h.reserveThenOpen();
+		await h.call(first, h.caller);
+		const before = h.readState().scrubs!["scrub-1"]!.chains[0]!.sessions;
+		expect(before[0]!.closedAt).toBeUndefined();
+		h.clock.t = T0 + 30_000 + 120_000 + 60_000; // past the first consume's cooldown
+		const args = await h.reserveThenOpen({ continuation: true });
+		await h.call(args, h.caller);
+		const sessions = h.readState().scrubs!["scrub-1"]!.chains[0]!.sessions;
+		expect(sessions).toHaveLength(2);
+		// The prior session is stamped superseded at the open: it stops being live, so the
+		// chain holds ONE share of the cap — the sum of the live sessions' shares never
+		// exceeds what the cap allows (the continuation inherited it at its reserve).
+		expect(sessions[0]!.closedAt).toEqual(expect.any(String));
+		expect(liveShares(h.readState(), h.clock.t)).toEqual([500]);
 	});
 
 	it("a continuation with no chain of its scrub is refused at reserve, and reserves nothing", async () => {

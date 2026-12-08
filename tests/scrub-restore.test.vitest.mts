@@ -174,7 +174,6 @@ const scrubFixture = (chains: ChainRecord[]): ScrubState => ({
 function githubMock(over: Partial<ScrubGithub> = {}): ScrubGithub {
 	const base: ScrubGithub = {
 		identity: vi.fn(async () => ({ id: 42, fullName: "example-org/repo" })),
-		identityById: vi.fn(async () => undefined),
 		maxIssueNumber: vi.fn(async () => 7),
 		destructionSet: vi.fn(async () => ({}) as never),
 		readSnapshot: vi.fn(async () => snapshot()), // the live read, for the diff
@@ -195,10 +194,18 @@ function githubMock(over: Partial<ScrubGithub> = {}): ScrubGithub {
 		deleteHoldingMarker: vi.fn(async () => undefined),
 		repoDelete: vi.fn(async () => undefined),
 		npmProvenance: vi.fn(async () => false),
-		repoFacts: vi.fn(async () => ({ id: 42, fullName: "example-org/repo", private: true, createdAt: iso(T0), hasDiscussions: false })),
-		dependabotEnabled: vi.fn(async () => ({ securityUpdates: false, alerts: false })),
-		actionsEnabled: vi.fn(async () => false),
-		quietRepo: vi.fn(async () => undefined),
+		pullCount: vi.fn(async () => 0),
+		repoFacts: vi.fn(async () => ({
+			id: 42,
+			fullName: "example-org/repo",
+			private: true,
+			createdAt: iso(T0),
+			hasDiscussions: false,
+			description: null
+		})),
+		setSecurityUpdates: vi.fn(async () => undefined),
+		setVulnerabilityAlerts: vi.fn(async () => undefined),
+		commitCount: vi.fn(async () => 0),
 		repoCreate: vi.fn(async () => ({ id: 42, fullName: "example-org/repo" })),
 		labels: vi.fn(async () => []),
 		milestones: vi.fn(async () => []),
@@ -270,7 +277,20 @@ function githubMock(over: Partial<ScrubGithub> = {}): ScrubGithub {
 	return base;
 }
 
-function harness(seedState: ScrubState | undefined = scrubFixture([chain()]), gh: Partial<ScrubGithub> = {}, dispatch: unknown[] = []) {
+/** A recording pacer (round-5 M4): the webhook-activation slot test counts its acquires. */
+class CountingPacer {
+	acquires = 0;
+	async acquire(): Promise<void> {
+		this.acquires++;
+	}
+}
+
+function harness(
+	seedState: ScrubState | undefined = scrubFixture([chain()]),
+	gh: Partial<ScrubGithub> = {},
+	dispatch: unknown[] = [],
+	pacer?: CountingPacer
+) {
 	const dir = mkdtempSync(join(ROOT, `case-${n++}-`));
 	const statePath = join(dir, "scrub-state.json");
 	const clock = { t: T0 };
@@ -298,7 +318,8 @@ function harness(seedState: ScrubState | undefined = scrubFixture([chain()]), gh
 			now: () => clock.t,
 			sleep: async () => {},
 			holdingRepo: "example-org/holding",
-			dispatch: dispatch as never
+			dispatch: dispatch as never,
+			pacer
 		}
 	);
 	const call = async (args: Record<string, unknown>) => (await service.handle({ scrubToken: "tok-1", ...args }, caller)).result;
@@ -325,6 +346,11 @@ const scrubCommandIo = (h: ReturnType<typeof harness>) => ({
 	writeStore: (path: string, state: ScrubState, expected: string) => writeScrubFile(path, state, OWNER, { expected }),
 	rename: () => {},
 	readArchive: (path: string) => readFileSync(path, "utf8"),
+	// The walked→restored transition reads the marker (design §4a); these tests assert the
+	// store, not the marker, so the absent-marker path is the honest stand-in.
+	holdingMarkerRead: async () => undefined,
+	holdingMarkerWrite: async () => {},
+	identity: async () => undefined,
 	audit: () => {} // the journal sink (the audit-row tests override it)
 });
 
@@ -883,9 +909,17 @@ describe("settings_restore", () => {
 		// A hook WITHOUT a secret and active in the snapshot is switched on (PATCHed).
 		const noSecret = JSON.parse(JSON.stringify(snapshot()));
 		delete noSecret.kinds.webhooks[0].config.secret;
-		const h2 = harness(scrubFixture([chain({ ...mkChain(), snapshot: noSecret })]), { createWebhook: vi.fn(async () => ({ id: 501 })) });
+		const pacer = new CountingPacer();
+		const h2 = harness(
+			scrubFixture([chain({ ...mkChain(), snapshot: noSecret })]),
+			{ createWebhook: vi.fn(async () => ({ id: 501 })) },
+			[],
+			pacer
+		);
 		await h2.call(actionArgs({ action: "settings_restore", kinds: ["webhooks"] }));
 		expect(h2.github.updateWebhook).toHaveBeenCalledWith("example-org/repo", 501, { active: true });
+		// The create and the activation are TWO upstream writes: two pacer slots (round-5 M4).
+		expect(pacer.acquires).toBe(2);
 		// A PRE-EXISTING hook with a matching config is left exactly as it is — its active
 		// is the operator's, never ours to flip — and the leave-alone is recorded.
 		const h3 = harness(scrubFixture([chain(mkChain())]), {
@@ -1091,13 +1125,13 @@ describe("settings_restore", () => {
 		const h = harness(scrubFixture([chain({ phase: "restored", restoreFailures: { labels: [{ item: "bug", status: 403 }] } })]));
 		const audits: Array<{ decision: string; detail?: string }> = [];
 		// No failure recorded for prod: root's env branch does not apply.
-		expect(() =>
+		await expect(
 			waive(["example-org/repo", "environments", "prod", "--reason", "nope"], { otp: { statePath: join(h.dir, "otp.json") } } as never, {
 				...scrubCommandIo(h),
 				rename: () => {},
 				audit: (e) => audits.push(e)
 			})
-		).toThrow(/not root-waivable/);
+		).rejects.toThrow(/not root-waivable/);
 		expect(audits).toEqual([]);
 		// A recorded 403 on a label IS root-waivable: the row lands in the journal sink.
 		waive(["example-org/repo", "labels", "bug", "--reason", "permission wall"], { otp: { statePath: join(h.dir, "otp.json") } } as never, {
@@ -1191,9 +1225,9 @@ describe("settings_restore", () => {
 		]);
 		expect(h.manual()).toContain("waived BY ROOT");
 		// An item with no root-waivable basis is refused.
-		expect(() =>
+		await expect(
 			waive(["example-org/repo", "teams", "infra", "--reason", "nope"], config, { ...scrubCommandIo(h), rename: () => {} })
-		).toThrow(/not root-waivable/);
+		).rejects.toThrow(/not root-waivable/);
 	});
 
 	it("the actions restore NEVER widens: an unappliable setting leaves Actions OFF, recorded and waivable", async () => {
@@ -1640,36 +1674,36 @@ describe("the router guard", () => {
 });
 
 describe("the root commands", () => {
-	it("show-snapshot picks the UNFINISHED chain and refuses on several", () => {
+	it("show-snapshot picks the UNFINISHED chain and refuses on several", async () => {
 		const h = harness(
 			scrubFixture([chain({ phase: "finished" }), chain({ newId: 43, oldId: 12, oldName: "example-org/repo", movedOut: {} })])
 		);
 		const logged: string[] = [];
-		const code = scrubCommand("show-snapshot", ["example-org/repo"], { otp: { statePath: join(h.dir, "otp.json") } } as never, {
+		const code = await scrubCommand("show-snapshot", ["example-org/repo"], { otp: { statePath: join(h.dir, "otp.json") } } as never, {
 			...scrubCommandIo(h),
 			log: (line: string) => logged.push(line)
 		});
 		expect(code).toBe(0); // the finished chain was skipped, the live one answered
 		expect(logged.join("\n")).toContain('"takenAt"');
 		const h2 = harness(scrubFixture([chain(), chain({ newId: 43, oldId: 12, oldName: "example-org/repo", movedOut: {} })]));
-		expect(() =>
+		await expect(
 			scrubCommand("show-snapshot", ["example-org/repo"], { otp: { statePath: join(h2.dir, "otp.json") } } as never, scrubCommandIo(h2))
-		).toThrow(/unfinished chains at/);
+		).rejects.toThrow(/unfinished chains at/);
 	});
 
-	it("show-snapshot prints the snapshot; it refuses without one", () => {
+	it("show-snapshot prints the snapshot; it refuses without one", async () => {
 		const h = harness(scrubFixture([chain()]));
 		const logged: string[] = [];
-		const code = scrubCommand("show-snapshot", ["example-org/repo"], { otp: { statePath: join(h.dir, "otp.json") } } as never, {
+		const code = await scrubCommand("show-snapshot", ["example-org/repo"], { otp: { statePath: join(h.dir, "otp.json") } } as never, {
 			...scrubCommandIo(h),
 			log: (line: string) => logged.push(line)
 		});
 		expect(code).toBe(0);
 		expect(logged.join("\n")).toContain('"takenAt"');
 		const h2 = harness(scrubFixture([chain({ snapshot: null })]));
-		expect(() =>
+		await expect(
 			scrubCommand("show-snapshot", ["example-org/repo"], { otp: { statePath: join(h2.dir, "otp.json") } } as never, scrubCommandIo(h2))
-		).toThrow(/has no snapshot yet/);
+		).rejects.toThrow(/has no snapshot yet/);
 	});
 
 	it("lock-clear is refused while holding has issues (the live count decides), and clears at zero", async () => {
@@ -1697,14 +1731,19 @@ describe("the root commands", () => {
 		expect(h3.readState().scrubs!["scrub-1"]!.holdingLock).toBeNull();
 	});
 
-	it("retire aborts the chain and refuses one that is already finished", () => {
+	it("retire aborts the chain and refuses one that is already finished", async () => {
 		const h = harness(scrubFixture([chain()]));
-		const code = scrubCommand("retire", ["example-org/repo"], { otp: { statePath: join(h.dir, "otp.json") } } as never, scrubCommandIo(h));
+		const code = await scrubCommand(
+			"retire",
+			["example-org/repo"],
+			{ otp: { statePath: join(h.dir, "otp.json") } } as never,
+			scrubCommandIo(h)
+		);
 		expect(code).toBe(0);
 		expect(h.readState().scrubs!["scrub-1"]!.chains[0]!.phase).toBe("aborted");
 		const h2 = harness(scrubFixture([chain({ phase: "finished" })]));
-		expect(() =>
+		await expect(
 			scrubCommand("retire", ["example-org/repo"], { otp: { statePath: join(h2.dir, "otp.json") } } as never, scrubCommandIo(h2))
-		).toThrow(/no unfinished chain/);
+		).rejects.toThrow(/no unfinished chain/);
 	});
 });

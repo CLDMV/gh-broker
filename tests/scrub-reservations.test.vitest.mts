@@ -24,7 +24,7 @@
  */
 
 import { describe, it, expect, vi, beforeEach, afterEach, afterAll } from "vitest";
-import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, renameSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { ScrubRefusal, ScrubService } from "../src/scrub/service.ts";
 import { ScrubStore, readScrubFile } from "../src/scrub/store.ts";
@@ -35,6 +35,7 @@ import {
 	globalShare,
 	hashToken,
 	keepAliveUntil,
+	liveShares,
 	nextStepBoundary,
 	pacificStamp,
 	remainingReservations,
@@ -43,8 +44,8 @@ import {
 	scrubLimits
 } from "../src/scrub/reservations.ts";
 import { emptyScrubState, type ChainRecord, type ScrubState } from "../src/scrub/types.ts";
-import { writeScrubFile } from "../src/cli/scrub.ts";
-import type { ScrubGithub } from "../src/scrub/github.ts";
+import { scrubCommand, writeScrubFile } from "../src/cli/scrub.ts";
+import { scrubGithub, type ScrubGithub } from "../src/scrub/github.ts";
 
 const ROOT = join(process.cwd(), "tmp", "scrub-reservations-tests");
 mkdirSync(ROOT, { recursive: true });
@@ -53,21 +54,22 @@ let n = 0;
 const T0 = Date.parse("2026-12-01T12:00:00.000Z"); // an exact 30 s step boundary
 const OWNER = { uid: process.getuid?.() ?? 0, gid: process.getgid?.() ?? 0 };
 
-/** The destruction set as this slice's reads answer it: six fields read, the rest null. */
+// No nulls by default (null is the walk cap, which the consume refuses) — the cap
+// behaviour itself is tested with explicit nulls below.
 const READ_SET = (over: Record<string, unknown> = {}) => ({
 	forks: 0,
-	pullRequests: null,
-	discussions: null,
+	pullRequests: 0,
+	discussions: 0,
 	wiki: false,
 	projects: 0,
-	releases: null,
-	releaseAssets: null,
-	packages: null,
+	releases: 0,
+	releaseAssets: 0,
+	packages: 0,
 	pages: false,
-	actionsArtifacts: null,
-	securityAdvisories: null,
-	secrets: { repo: null, environment: null, dependabot: null, codespaces: null },
-	deployKeys: null,
+	actionsArtifacts: 0,
+	securityAdvisories: 0,
+	secrets: { repo: 0, environment: 0, dependabot: 0, codespaces: 0 },
+	deployKeys: 0,
 	stars: 2,
 	watchers: 2,
 	...over
@@ -92,12 +94,21 @@ function harness() {
 			return undefined;
 		}),
 		maxIssueNumber: vi.fn(async () => 7),
+		pullCount: vi.fn(async () => 0),
 		destructionSet: vi.fn(async () => READ_SET()),
 		holdingIssues: vi.fn(async () => 0),
 		holdingMarker: vi.fn(async () => undefined),
-		writeHoldingMarker: vi.fn(async () => {})
+		writeHoldingMarker: vi.fn(async () => {}),
+		// Round-DC: the owner-list coverage check's seams — the org's list sees the repo
+		// (the coverage proof passes), and the token's login is not the repo's owner (the
+		// org route).
+		authenticatedLogin: vi.fn(async () => "scrub-bot"),
+		ownerRepoList: vi.fn(async () => [{ id: 11, fullName: "example-org/repo" }]),
+		npmProvenance: vi.fn(async () => ({ provenance: false, packages: [] })),
+		allIssues: vi.fn(async () => ({ count: 0, lowest: undefined })),
+		maxIssueNumber: vi.fn(async () => undefined)
 	};
-	const repoIds = { holdingId: 2, protectedIds: new Set([1, 2]) };
+	const repoIds = { holdingId: 2, protectedIds: new Set([1, 2]), scrubLogin: "repo-scrub" };
 	const service = new ScrubService(
 		store,
 		() => repoIds,
@@ -207,10 +218,250 @@ describe("the length formula", () => {
 });
 
 describe("the share calculator", () => {
-	it("divides the cap by the live sessions plus this one", () => {
-		expect(globalShare(500, 0)).toBe(500);
-		expect(globalShare(500, 1)).toBe(250);
-		expect(globalShare(500, 19)).toBe(25);
+	it("gives the next session the cap minus the shares the live sessions hold (round-2 item 9)", () => {
+		expect(globalShare(500, [], 1)).toBe(500);
+		expect(globalShare(500, [250], 1)).toBe(250);
+		expect(
+			globalShare(
+				500,
+				Array.from({ length: 19 }, () => 25),
+				1
+			)
+		).toBe(25);
+	});
+
+	it("refuses when too little is left, so the sum of the live shares never exceeds the cap", () => {
+		// At the floor (1 write/hour) the last session still fits; below it the reserve
+		// refuses with undefined and the caller turns it into a clear refusal.
+		expect(
+			globalShare(
+				500,
+				Array.from({ length: 499 }, () => 1),
+				1
+			)
+		).toBe(1);
+		expect(
+			globalShare(
+				500,
+				Array.from({ length: 500 }, () => 1),
+				1
+			)
+		).toBeUndefined();
+		// The invariant: a session's share is what the live ones left, so the held total
+		// never passes the cap — and once it is committed, the next reserve is refused.
+		const held = [300, 100, 50];
+		let taken = held.reduce((a, b) => a + b, 0);
+		const share = globalShare(500, held, 1);
+		expect(share).toBe(50); // 500 - 450
+		taken += share;
+		expect(taken).toBeLessThanOrEqual(500);
+		expect(globalShare(500, [...held, share], 1)).toBeUndefined();
+	});
+
+	it("the exclusion is by scrub id plus chain id, never by repo id alone (round-3 item 3)", () => {
+		// Scrub a holds two chains (a second cycle at another repo id's name); scrub b holds
+		// one at oldId 11 too. Excluding scrub a's chain 11 must leave a's chain 12 and b's
+		// chain 11 in the sum — a repo id alone would exclude both 11s.
+		const state: ScrubState = {
+			version: 1,
+			clockFloorMs: T0,
+			cooldownUntilMs: 0,
+			reservation: null,
+			scrubs: {
+				a: {
+					scrubId: "a",
+					tokenHash: "h",
+					holdingLock: null,
+					chains: [
+						chainFixture({
+							sessions: [{ openedAt: iso(T0), expiresAt: iso(T0 + 60_000), declared: {}, remaining: {}, globalShare: 300 }]
+						}),
+						chainFixture({
+							oldId: 12,
+							oldName: "example-org/other",
+							sessions: [{ openedAt: iso(T0), expiresAt: iso(T0 + 60_000), declared: {}, remaining: {}, globalShare: 100 }]
+						})
+					]
+				},
+				b: {
+					scrubId: "b",
+					tokenHash: "h2",
+					holdingLock: null,
+					chains: [
+						chainFixture({
+							sessions: [{ openedAt: iso(T0), expiresAt: iso(T0 + 60_000), declared: {}, remaining: {}, globalShare: 50 }]
+						})
+					]
+				}
+			}
+		};
+		expect(liveShares(state, T0, 500)).toEqual([300, 100, 50]);
+		expect(liveShares(state, T0, 500, { scrubId: "a", chainOldId: 11 })).toEqual([100, 50]);
+		expect(liveShares(state, T0, 500, { scrubId: "b", chainOldId: 11 })).toEqual([300, 100]);
+	});
+
+	it("abort closes the chain's live sessions and frees their share (round-4 M-F/R3)", async () => {
+		const h = harness();
+		// A first chain reserves and opens: its session holds a share of the cap.
+		const first = (await h.call(h.reserveArgs(), h.caller)) as { detail: { reservation: { id: string } } };
+		const gh = h.github as unknown as Record<string, ReturnType<typeof vi.fn>>;
+		gh.readSnapshot = vi.fn(async () => ({
+			kinds: { meta: {}, features: {}, default_branch: "main", merge: {}, labels: [], milestones: [] },
+			issueState: {},
+			orgSecretAccess: { actions: [], dependabot: [], variables: [] }
+		}));
+		gh.maxIssueNumber = vi.fn(async () => 7);
+		await h.call({
+			action: "session_open",
+			reservationId: first.detail.reservation.id,
+			otp: "123456",
+			session: "sess-1",
+			scrubToken: "tok-1"
+		});
+		// A second chain at another repo reserves: the leftover is the cap minus the first
+		// session's share (500) — refused at the floor. (The open's lapse set the slot
+		// cooldown; the clock moves past it first.)
+		h.clock.t += 120_000 + 1;
+		(h.github.identity as ReturnType<typeof vi.fn>).mockResolvedValue({ id: 13, fullName: "example-org/other" });
+		await expect(h.call(h.reserveArgs({ repo: "other" }), h.caller)).rejects.toThrow(/cannot give this session its/);
+		// The REAL abort: the first chain aborts and its sessions close with it.
+		await expect(h.call({ action: "abort", scrubToken: "tok-1" }, h.caller)).resolves.toBeTruthy();
+		const chain = h.readState().scrubs!["scrub-1"]!.chains[0]!;
+		expect(chain.phase).toBe("aborted");
+		for (const s of chain.sessions) expect(s.closedAt).not.toBeUndefined(); // every session closed
+		// The share freed: the second chain's reserve now gets the full cap.
+		const out = (await h.call(h.reserveArgs({ repo: "other" }), h.caller)) as { detail: Record<string, unknown> };
+		expect(out.detail.globalShare).toBe(500);
+	});
+
+	it("finish closes the chain's live sessions and frees their share (round-4 M-F/R3)", async () => {
+		const h = harness();
+		h.seed({
+			...emptyScrubState(T0),
+			scrubs: {
+				"scrub-1": {
+					scrubId: "scrub-1",
+					tokenHash: hashToken("tok-1"),
+					holdingLock: { scrubId: "scrub-1", acquiredAt: iso(T0) },
+					chains: [
+						chainFixture({
+							phase: "actions-on",
+							secretAccess: { at: iso(T0), done: [] },
+							// The onboarding run: bound, and the run-state read concludes success.
+							onboarding: { workflow: "onboarding.yml", repo: "example-org/example-repo", runId: 5, bound: true, dispatchedAt: iso(T0) },
+							snapshot: {
+								takenAt: iso(T0),
+								kinds: {
+									meta: {},
+									features: {},
+									default_branch: "main",
+									merge: {},
+									labels: [],
+									milestones: [],
+									custom_properties: [],
+									variables: {},
+									environments: [],
+									webhooks: [],
+									collaborators: [],
+									teams: [],
+									actions: {}
+								},
+								issueState: {},
+								orgSecretAccess: { actions: [], dependabot: [], variables: [] }
+							},
+							restoreKinds: {
+								features: ["has_issues", "has_wiki", "has_projects", "has_discussions"],
+								default_branch: ["main"],
+								labels: [],
+								milestones: [],
+								meta: [],
+								merge: [],
+								custom_properties: [],
+								variables: [],
+								environments: [],
+								webhooks: [],
+								collaborators: [],
+								teams: [],
+								actions: []
+							},
+							sessions: [
+								{
+									openedAt: iso(T0),
+									expiresAt: iso(T0 + 600_000),
+									declared: { transfersOut: 5 },
+									remaining: { transfersOut: 5 },
+									globalShare: 500
+								}
+							]
+						})
+					]
+				}
+			}
+		});
+		(h.github as unknown as Record<string, ReturnType<typeof vi.fn>>).runState = vi.fn(async () => ({
+			status: "completed",
+			conclusion: "success"
+		}));
+		await expect(h.call({ action: "finish", scrubToken: "tok-1" }, h.caller)).resolves.toBeTruthy();
+		const chain = h.readState().scrubs!["scrub-1"]!.chains[0]!;
+		expect(chain.phase).toBe("finished");
+		for (const s of chain.sessions) expect(s.closedAt).not.toBeUndefined();
+		// The share freed: a new chain's reserve gets the full cap.
+		(h.github.identity as ReturnType<typeof vi.fn>).mockResolvedValue({ id: 13, fullName: "example-org/other" });
+		const out = (await h.call(h.reserveArgs({ repo: "other" }), h.caller)) as { detail: Record<string, unknown> };
+		expect(out.detail.globalShare).toBe(500);
+	});
+
+	it("retire closes the chain's live sessions and frees their share (round-4 M-F/R3)", async () => {
+		const h = harness();
+		h.seed({
+			...emptyScrubState(T0),
+			scrubs: {
+				"scrub-1": {
+					scrubId: "scrub-1",
+					tokenHash: hashToken("tok-1"),
+					holdingLock: { scrubId: "scrub-1", acquiredAt: iso(T0) },
+					chains: [
+						chainFixture({
+							phase: "open",
+							sessions: [
+								{
+									openedAt: iso(T0),
+									expiresAt: iso(T0 + 600_000),
+									declared: { transfersOut: 5 },
+									remaining: { transfersOut: 5 },
+									globalShare: 500
+								}
+							]
+						})
+					]
+				}
+			}
+		});
+		const cliDeps = {
+			log: () => {},
+			error: () => {},
+			now: () => T0,
+			readStore: (path: string) => readScrubFile(path),
+			writeStore: (path: string, state: ScrubState) => writeScrubFile(path, state, OWNER),
+			rename: (from: string, to: string) => renameSync(from, to),
+			readArchive: () => "",
+			holdingIssueCount: async () => 0,
+			holdingMarkerRead: async () => undefined,
+			holdingMarkerWrite: async () => {},
+			audit: () => {},
+			identity: async () => undefined
+		};
+		await expect(
+			scrubCommand("retire", ["example-org/repo"], { otp: { statePath: join(h.dir, "otp-state.json") } }, cliDeps as never)
+		).resolves.toBe(0);
+		const chain = h.readState().scrubs!["scrub-1"]!.chains[0]!;
+		expect(chain.phase).toBe("aborted");
+		for (const s of chain.sessions) expect(s.closedAt).not.toBeUndefined();
+		// The share freed: a new chain's reserve gets the full cap.
+		(h.github.identity as ReturnType<typeof vi.fn>).mockResolvedValue({ id: 13, fullName: "example-org/other" });
+		const out = (await h.call(h.reserveArgs({ repo: "other" }), h.caller)) as { detail: Record<string, unknown> };
+		expect(out.detail.globalShare).toBe(500);
 	});
 
 	it("counts live sessions across every scrub, never expired ones", () => {
@@ -294,6 +545,184 @@ describe("the share calculator", () => {
 		const elsewhere = { ...deleteReservation, owner: "example-org", repo: "other" };
 		expect(keepAliveUntil(chain, state(elsewhere))).toBeUndefined();
 	});
+
+	it("a persisted session with no stored share counts as the full cap (round-3 item 8)", () => {
+		const state: ScrubState = {
+			version: 1,
+			clockFloorMs: T0,
+			cooldownUntilMs: 0,
+			reservation: null,
+			scrubs: {
+				a: {
+					scrubId: "a",
+					tokenHash: "h",
+					holdingLock: null,
+					chains: [
+						chainFixture({
+							// A session opened before the share existed: no globalShare at all.
+							sessions: [{ openedAt: iso(T0), expiresAt: iso(T0 + 60_000), declared: {}, remaining: {} }]
+						})
+					]
+				}
+			}
+		};
+		// It holds the whole cap: a new reserve finds nothing left.
+		expect(liveShares(state, T0, 500)).toEqual([500]);
+	});
+
+	it("the floor is the session's own: the share that fits its writes within maxSeconds (round-3 item 8)", () => {
+		// The reserve refuses below the session's own floor, not a global constant: with
+		// budgets {transfersOut: 10} the floor is ceil(10*3600/21600) = 2, so a leftover of
+		// 1 refuses and a leftover of 2 fits.
+		const share = globalShare(500, [498], 2);
+		expect(share).toBe(2); // exactly the floor: allowed
+		expect(globalShare(500, [499], 2)).toBeUndefined(); // below the floor: refused
+		// A session with no declared writes needs no share: any positive leftover works.
+		expect(globalShare(500, [499], 0)).toBe(1);
+	});
+
+	it("the floor includes the fixed waits and the margin (round-4 L7)", async () => {
+		const h = harness();
+		// The defaults: 2 remaining reservations x (120 cooldown + 900 reservation + 30)
+		// + 1800 onboarding = 3900 fixed waits; the margin-25 budget: 21600/1.25 - 3900 =
+		// 13380; the floor for sum 10: ceil(36000/13380) = 3.
+		const floor = Math.ceil((10 * 3600) / (21600 / 1.25 - 3900));
+		expect(floor).toBe(3);
+		// A live session holding exactly cap - 14 leaves the floor: the reserve fits.
+		(h.github.identity as ReturnType<typeof vi.fn>).mockResolvedValue({ id: 13, fullName: "example-org/repo" });
+		h.seed({
+			...emptyScrubState(T0),
+			scrubs: {
+				other: {
+					scrubId: "other",
+					tokenHash: "h2",
+					holdingLock: null,
+					chains: [
+						chainFixture({
+							oldId: 12,
+							oldName: "example-org/held",
+							sessions: [{ openedAt: iso(T0), expiresAt: iso(T0 + 600_000), declared: {}, remaining: {}, globalShare: 500 - floor }]
+						})
+					]
+				}
+			}
+		});
+		const out = (await h.call(h.reserveArgs({ budgets: { transfersOut: 10 } }), h.caller)) as { detail: Record<string, unknown> };
+		expect(out.detail.globalShare).toBe(floor); // exactly the floor: allowed
+		// One more held op: below the floor, refused.
+		const h2 = harness();
+		(h2.github.identity as ReturnType<typeof vi.fn>).mockResolvedValue({ id: 13, fullName: "example-org/repo" });
+		h2.seed({
+			...emptyScrubState(T0),
+			scrubs: {
+				other: {
+					scrubId: "other",
+					tokenHash: "h2",
+					holdingLock: null,
+					chains: [
+						chainFixture({
+							oldId: 12,
+							oldName: "example-org/held",
+							sessions: [{ openedAt: iso(T0), expiresAt: iso(T0 + 600_000), declared: {}, remaining: {}, globalShare: 500 - floor + 1 }]
+						})
+					]
+				}
+			}
+		});
+		await expect(h2.call(h2.reserveArgs({ budgets: { transfersOut: 10 } }), h2.caller)).rejects.toThrow(
+			/cannot give this session its 3\/h floor/
+		);
+	});
+
+	it("a plan with no writes needs no share, and one that cannot fit names it (round-4 L7)", async () => {
+		// budgets {}: the floor is 0 — any positive leftover works. A holder at 499 leaves 1.
+		const h = harness();
+		(h.github.identity as ReturnType<typeof vi.fn>).mockResolvedValue({ id: 13, fullName: "example-org/repo" });
+		h.seed({
+			...emptyScrubState(T0),
+			scrubs: {
+				other: {
+					scrubId: "other",
+					tokenHash: "h2",
+					holdingLock: null,
+					chains: [
+						chainFixture({
+							oldId: 12,
+							oldName: "example-org/held",
+							sessions: [{ openedAt: iso(T0), expiresAt: iso(T0 + 600_000), declared: {}, remaining: {}, globalShare: 499 }]
+						})
+					]
+				}
+			}
+		});
+		const out = (await h.call(h.reserveArgs({ budgets: {} }), h.caller)) as { detail: Record<string, unknown> };
+		expect(out.detail.globalShare).toBe(1);
+		// The no-fit case: an onboarding allowance so large that no share fits.
+		const h2 = harness();
+		h2.seed({
+			...emptyScrubState(T0),
+			scrubs: {
+				other: {
+					scrubId: "other",
+					tokenHash: "h2",
+					holdingLock: null,
+					chains: [
+						chainFixture({
+							oldId: 12,
+							oldName: "example-org/held",
+							sessions: [{ openedAt: iso(T0), expiresAt: iso(T0 + 600_000), declared: {}, remaining: {}, globalShare: 499 }]
+						})
+					]
+				}
+			}
+		});
+		const service2 = new ScrubService(
+			h2.store,
+			() => ({ holdingId: 2, protectedIds: new Set([1, 2]), scrubLogin: "repo-scrub" }),
+			() => undefined,
+			{
+				gate: h2.gate,
+				github: h2.github,
+				now: () => h2.clock.t,
+				sleep: h2.sleep,
+				limits: { ...scrubLimits(), onboardingAllowanceSeconds: 16000 }
+			}
+		);
+		(h2.github.identity as ReturnType<typeof vi.fn>).mockResolvedValue({ id: 13, fullName: "example-org/repo" });
+		await expect(service2.handle(h2.reserveArgs({ budgets: { transfersOut: 10 } }), h2.caller)).rejects.toThrow(
+			/no share can fit; finish or retire a chain, or have root raise maxSeconds/
+		);
+	});
+
+	it("a chain's own sessions do not count against its continuation (round-2 item 9)", () => {
+		const state: ScrubState = {
+			version: 1,
+			clockFloorMs: T0,
+			cooldownUntilMs: 0,
+			reservation: null,
+			scrubs: {
+				a: {
+					scrubId: "a",
+					tokenHash: "h",
+					holdingLock: null,
+					chains: [
+						chainFixture({
+							sessions: [{ openedAt: iso(T0), expiresAt: iso(T0 + 60_000), declared: {}, remaining: {}, globalShare: 500 }]
+						}),
+						chainFixture({
+							oldId: 12,
+							oldName: "example-org/other",
+							sessions: [{ openedAt: iso(T0), expiresAt: iso(T0 + 60_000), declared: {}, remaining: {}, globalShare: 200 }]
+						})
+					]
+				}
+			}
+		};
+		// Without the exclusion both live sessions hold; excluding scrub a's chain 11 leaves
+		// the other chain's 200 — the continuation of chain 11 inherits its own 500.
+		expect(liveShares(state, T0, 500)).toEqual([500, 200]);
+		expect(liveShares(state, T0, 500, { scrubId: "a", chainOldId: 11 })).toEqual([200]);
+	});
 });
 
 describe("the destruction set helpers", () => {
@@ -326,10 +755,13 @@ describe("the destruction set helpers", () => {
 
 	it("the summary lists what was read and marks the rest", () => {
 		const line = destructionSummary(READ_SET());
-		expect(line).toContain("Lost if the repo is deleted: 0 forks, 0 projects, 2 stars, 2 watchers; wiki none, pages none.");
+		// The null-free fixture reads every field: nothing is marked not-yet-read.
 		expect(line).toContain(
-			"Not yet read: pull requests, discussions, releases, release assets, packages, Actions artifacts, security advisories, deploy keys, repo secrets, environment secrets, Dependabot secrets, Codespaces secrets."
+			"Lost if the repo is deleted: 0 forks, 0 pull requests, 0 discussions, 0 projects, 0 releases, 0 release assets, 0 packages, 0 Actions artifacts, 0 security advisories, 0 deploy keys, 2 stars, 2 watchers, 0 repo secrets, 0 environment secrets, 0 Dependabot secrets, 0 Codespaces secrets; wiki none, pages none."
 		);
+		// A null field is the walk cap: the summary marks it not yet read.
+		const capped = destructionSummary(READ_SET({ pullRequests: null }));
+		expect(capped).toContain("Not yet read: pull requests.");
 	});
 });
 
@@ -368,8 +800,11 @@ describe("reserve", () => {
 		expect(line1).toBe(
 			`SCRUB OPEN example-org/repo (id 11) — reservation ${reservation.id} — session sess-1 (self-reported), connection c1a2`
 		);
-		expect(line2).toContain("Lost if the repo is deleted: 0 forks, 0 projects, 2 stars, 2 watchers");
-		expect(line2).toContain("Not yet read:");
+		// The null-free fixture reads every field: the line lists them all, none marked.
+		expect(line2).toContain(
+			"Lost if the repo is deleted: 0 forks, 0 pull requests, 0 discussions, 0 projects, 0 releases, 0 release assets, 0 packages, 0 Actions artifacts, 0 security advisories, 0 deploy keys, 2 stars, 2 watchers, 0 repo secrets, 0 environment secrets, 0 Dependabot secrets, 0 Codespaces secrets; wiki none, pages none."
+		);
+		expect(line2).not.toContain("Not yet read:");
 		expect(line2).toContain("point of no return: the first issue transfer out. Abort renumbers returned issues.");
 		expect(line3).toMatch(/^Give ONE code from the gh-broker SCRUB authenticator entry, only in reply to this call, before .+ PST\.$/);
 		// The detail carries the budgets, the length they buy, and the full set.
@@ -386,7 +821,32 @@ describe("reserve", () => {
 		expect(outcome.audit).toMatchObject({ action: "reserve", scrubId: "scrub-1", session: "sess-1" });
 	});
 
-	it("the share shrinks when a session is already live, and rides on the reservation", async () => {
+	it("the share is what the live sessions left, and rides on the reservation (round-2 item 9)", async () => {
+		const h = harness();
+		h.seed({
+			...emptyScrubState(T0),
+			scrubs: {
+				other: {
+					scrubId: "other",
+					tokenHash: "h",
+					holdingLock: null,
+					chains: [
+						chainFixture({
+							oldId: 12,
+							oldName: "example-org/other",
+							agent: "repo",
+							sessions: [{ openedAt: iso(T0), expiresAt: iso(T0 + 600_000), declared: {}, remaining: {}, globalShare: 300 }]
+						})
+					]
+				}
+			}
+		});
+		const out = (await h.call(h.reserveArgs(), h.caller)) as { detail: Record<string, unknown> };
+		expect(out.detail.globalShare).toBe(200); // 500 - the 300 the live session holds
+		expect(h.readState().reservation!.globalShare).toBe(200);
+	});
+
+	it("a reserve is refused when the live sessions have committed the whole cap", async () => {
 		const h = harness();
 		h.seed({
 			...emptyScrubState(T0),
@@ -406,9 +866,250 @@ describe("reserve", () => {
 				}
 			}
 		});
-		const out = (await h.call(h.reserveArgs(), h.caller)) as { detail: Record<string, unknown> };
-		expect(out.detail.globalShare).toBe(250); // 500 / (1 live + this one)
-		expect(h.readState().reservation!.globalShare).toBe(250);
+		await expect(h.call(h.reserveArgs(), h.caller)).rejects.toThrow(/cannot give this session its 3\/h floor/);
+		expect(h.readState().reservation).toBeNull(); // nothing was reserved
+	});
+
+	it("a real 404 through repoIdentity refuses the reserve (round-3 item 9)", async () => {
+		// The identity read runs through the real seam's repoIdentity, whose octokit
+		// answers a genuine 404: the reserve refuses with the user's view, nothing recorded.
+		const h2 = harness();
+		const github: ScrubGithub = {
+			...h2.github,
+			identity: scrubGithub(
+				() => ({
+					request: async () => {
+						throw Object.assign(new Error("Not Found"), { status: 404 });
+					}
+				}),
+				"example-org/holding"
+			).identity
+		};
+		const service2 = new ScrubService(
+			h2.store,
+			() => ({ holdingId: 2, protectedIds: new Set([1, 2]), scrubLogin: "repo-scrub" }),
+			() => undefined,
+			{
+				gate: h2.gate,
+				github,
+				now: () => h2.clock.t,
+				sleep: h2.sleep
+			}
+		);
+		await expect(service2.handle(h2.reserveArgs(), h2.caller)).rejects.toThrow(
+			/scrub reserve: no repo at example-org\/repo \(or the scrub credential cannot see it\)/
+		);
+		expect(h2.readState().reservation).toBeNull(); // nothing was reserved
+	});
+
+	it("a delete reserve under a renamed repo's new name still runs the coverage proof (round-12 item 1)", async () => {
+		const h = harness();
+		// The repo was renamed (the same id, the owner unchanged) and the reserve names the
+		// NEW name: the chain is found by the id at the name, and the coverage proof still
+		// runs — an owner list without the id refuses the reserve.
+		h.seed({
+			...emptyScrubState(T0),
+			scrubs: {
+				"scrub-1": {
+					scrubId: "scrub-1",
+					tokenHash: hashToken("tok-1"),
+					holdingLock: { scrubId: "scrub-1", acquiredAt: iso(T0) },
+					chains: [chainFixture({ oldName: "example-org/repo" })]
+				}
+			}
+		});
+		(h.github.identity as ReturnType<typeof vi.fn>).mockImplementation(async (fullName: string) =>
+			fullName === "example-org/renamed-repo" ? { id: 11, fullName: "example-org/renamed-repo" } : undefined
+		);
+		(h.github.ownerRepoList as ReturnType<typeof vi.fn>).mockResolvedValue([]); // the list without the id
+		const refused = await h
+			.call(h.reserveArgs({ kind: "delete", scrubToken: "tok-1", session: "sess-1", owner: "example-org", repo: "renamed-repo" }), h.caller)
+			.catch((err: unknown) => err);
+		expect(refused).toBeInstanceOf(ScrubRefusal);
+		expect((refused as ScrubRefusal).message).toMatch(/not visible in a complete owner list/);
+		expect(h.readState().reservation).toBeNull();
+	});
+
+	it("a delete reserve is refused when the old id is absent from the owner list (round-DC)", async () => {
+		const h = harness();
+		// A scrub with an unattempted chain: the coverage proof applies to the pre-delete
+		// reserve — the reserve requires the old id to appear in a complete owner list — a
+		// token that cannot see the repo (the list omits it) is refused up front.
+		h.seed({
+			...emptyScrubState(T0),
+			scrubs: {
+				"scrub-1": {
+					scrubId: "scrub-1",
+					tokenHash: hashToken("tok-1"),
+					holdingLock: { scrubId: "scrub-1", acquiredAt: iso(T0) },
+					chains: [chainFixture()]
+				}
+			}
+		});
+		(h.github.ownerRepoList as ReturnType<typeof vi.fn>).mockResolvedValue([]);
+		const refused = await h
+			.call(h.reserveArgs({ kind: "delete", scrubToken: "tok-1", session: "sess-1" }), h.caller)
+			.catch((err: unknown) => err);
+		expect(refused).toBeInstanceOf(ScrubRefusal);
+		expect((refused as ScrubRefusal).message).toMatch(/not visible in a complete owner list/);
+		expect(h.readState().reservation).toBeNull(); // nothing was reserved
+	});
+
+	it("a delete reserve is refused with the cap's text when the owner list is over the cap (round-12 item 11)", async () => {
+		const h = harness();
+		h.seed({
+			...emptyScrubState(T0),
+			scrubs: {
+				"scrub-1": {
+					scrubId: "scrub-1",
+					tokenHash: hashToken("tok-1"),
+					holdingLock: { scrubId: "scrub-1", acquiredAt: iso(T0) },
+					chains: [chainFixture()]
+				}
+			}
+		});
+		(h.github.ownerRepoList as ReturnType<typeof vi.fn>).mockRejectedValue(new Error("GET /orgs/{org}/repos has more than 1000 items"));
+		const refused = await h
+			.call(h.reserveArgs({ kind: "delete", scrubToken: "tok-1", session: "sess-1" }), h.caller)
+			.catch((err: unknown) => err);
+		expect(refused).toBeInstanceOf(ScrubRefusal);
+		expect((refused as ScrubRefusal).message).toMatch(/too many to prove coverage/);
+	});
+
+	it("a delete reserve is refused when a row has no integer id (round-12 item 5)", async () => {
+		const h = harness();
+		h.seed({
+			...emptyScrubState(T0),
+			scrubs: {
+				"scrub-1": {
+					scrubId: "scrub-1",
+					tokenHash: hashToken("tok-1"),
+					holdingLock: { scrubId: "scrub-1", acquiredAt: iso(T0) },
+					chains: [chainFixture()]
+				}
+			}
+		});
+		(h.github.ownerRepoList as ReturnType<typeof vi.fn>).mockRejectedValue(new Error("a repo row in the owner list has no integer id"));
+		const refused = await h
+			.call(h.reserveArgs({ kind: "delete", scrubToken: "tok-1", session: "sess-1" }), h.caller)
+			.catch((err: unknown) => err);
+		expect(refused).toBeInstanceOf(ScrubRefusal);
+		expect((refused as ScrubRefusal).message).toMatch(/not visible in a complete owner list/);
+	});
+
+	it("the halt refusal comes before the identity read (round-13 item 8)", async () => {
+		const h = harness();
+		// A halted chain: the reserve must refuse with the halt refusal even when the
+		// identity read at the requested name fails — a 5xx must not surface as a raw
+		// error past the halt check.
+		h.seed({
+			...emptyScrubState(T0),
+			scrubs: {
+				"scrub-1": {
+					scrubId: "scrub-1",
+					tokenHash: hashToken("tok-1"),
+					holdingLock: { scrubId: "scrub-1", acquiredAt: iso(T0) },
+					chains: [chainFixture({ phase: "moved-out", halt: { at: iso(T0), reason: "test halt", kind: "foreign" } })]
+				}
+			}
+		});
+		(h.github.identity as ReturnType<typeof vi.fn>).mockRejectedValue(Object.assign(new Error("boom"), { status: 500 }));
+		const refused = await h
+			.call(h.reserveArgs({ kind: "delete", scrubToken: "tok-1", session: "sess-1" }), h.caller)
+			.catch((err: unknown) => err);
+		expect(refused).toBeInstanceOf(ScrubRefusal);
+		expect((refused as ScrubRefusal).message).toMatch(/the chain is halted/);
+	});
+
+	it("the coverage proof runs on the chain the reservation lands on (round-13 item 2)", async () => {
+		const h = harness();
+		// X was example-org/repo (id 11) and was renamed away; Y was example-org/b (id 22)
+		// and was renamed to example-org/repo. Y comes first, so the id-or-name claim takes
+		// Y — the proof must run for Y's id, not for the name match X, or the reservation
+		// lands on a chain the owner list never covered.
+		h.seed({
+			...emptyScrubState(T0),
+			scrubs: {
+				"scrub-1": {
+					scrubId: "scrub-1",
+					tokenHash: hashToken("tok-1"),
+					holdingLock: { scrubId: "scrub-1", acquiredAt: iso(T0) },
+					chains: [
+						chainFixture({ oldId: 22, oldName: "example-org/b", phase: "moved-out" }),
+						chainFixture({ oldName: "example-org/repo", phase: "moved-out" })
+					]
+				}
+			}
+		});
+		(h.github.identity as ReturnType<typeof vi.fn>).mockResolvedValue({ id: 22, fullName: "example-org/repo" });
+		(h.github.ownerRepoList as ReturnType<typeof vi.fn>).mockResolvedValue([{ id: 11, fullName: "example-org/renamed-x" }]);
+		const refused = await h
+			.call(h.reserveArgs({ kind: "delete", scrubToken: "tok-1", session: "sess-1" }), h.caller)
+			.catch((err: unknown) => err);
+		expect(refused).toBeInstanceOf(ScrubRefusal);
+		expect((refused as ScrubRefusal).message).toMatch(/not visible in a complete owner list/);
+		expect(h.readState().reservation).toBeNull();
+	});
+
+	it("the coverage proof uses the org route from the recorded owner type (round-12 item 7)", async () => {
+		const h = harness();
+		// The owner is an organization whose login differs from the token's user: the list
+		// read goes to the org route, and the type is recorded on the chain for the later
+		// reads (including the crash reads after the repo is gone).
+		h.seed({
+			...emptyScrubState(T0),
+			scrubs: {
+				"scrub-1": {
+					scrubId: "scrub-1",
+					tokenHash: hashToken("tok-1"),
+					holdingLock: { scrubId: "scrub-1", acquiredAt: iso(T0) },
+					chains: [chainFixture({ phase: "moved-out" })]
+				}
+			}
+		});
+		(h.github.identity as ReturnType<typeof vi.fn>).mockResolvedValue({
+			id: 11,
+			fullName: "example-org/repo",
+			ownerType: "Organization"
+		});
+		(h.github.ownerRepoList as ReturnType<typeof vi.fn>).mockResolvedValue([{ id: 11, fullName: "example-org/repo" }]);
+		const writeLog: string[] = [];
+		const storeAny = h.store as unknown as { write: (s: unknown) => void };
+		const origWrite = storeAny.write.bind(h.store);
+		storeAny.write = (s: unknown): void => {
+			writeLog.push(`scrubs=${Object.keys((s as { scrubs?: Record<string, unknown> }).scrubs ?? {}).join(",")}`);
+			origWrite(s);
+		};
+		await expect(h.call(h.reserveArgs({ kind: "delete", scrubToken: "tok-1", session: "sess-1" }), h.caller)).resolves.toBeTruthy();
+		expect(h.github.ownerRepoList).toHaveBeenCalledWith("example-org", true); // the org route
+		const stateAfter = h.readState();
+		const scrubKeys = Object.keys(stateAfter.scrubs ?? {});
+		expect(scrubKeys, `r12 writes: ${writeLog.join(" | ")}`).toContain("scrub-1");
+		expect(h.readState().scrubs!["scrub-1"]!.chains[0]!.ownerType).toBe("Organization"); // recorded
+	});
+
+	it("a delete reserve is refused when the owner list cannot be shown complete (round-DC)", async () => {
+		const h = harness();
+		// A failed page, a rate limit, an over-cap list: the list cannot be shown complete
+		// — the coverage is unproven, so the reserve is refused.
+		h.seed({
+			...emptyScrubState(T0),
+			scrubs: {
+				"scrub-1": {
+					scrubId: "scrub-1",
+					tokenHash: hashToken("tok-1"),
+					holdingLock: { scrubId: "scrub-1", acquiredAt: iso(T0) },
+					chains: [chainFixture()]
+				}
+			}
+		});
+		(h.github.ownerRepoList as ReturnType<typeof vi.fn>).mockRejectedValue(Object.assign(new Error("rate limited"), { status: 429 }));
+		const refused = await h
+			.call(h.reserveArgs({ kind: "delete", scrubToken: "tok-1", session: "sess-1" }), h.caller)
+			.catch((err: unknown) => err);
+		expect(refused).toBeInstanceOf(ScrubRefusal);
+		expect((refused as ScrubRefusal).message).toMatch(/not visible in a complete owner list/);
+		expect(h.readState().reservation).toBeNull();
 	});
 
 	it("the consuming reserve kinds refuse on their arguments, with their context", async () => {
@@ -623,7 +1324,8 @@ describe("cancel", () => {
 describe("pending", () => {
 	it("reports the holder without the id, and the id only for the right token", async () => {
 		const h = harness();
-		await expect(h.call({ action: "pending" }, h.caller)).resolves.toEqual({ reservation: null });
+		// The result also carries the caller's grants (BR review item 4) — none here.
+		await expect(h.call({ action: "pending" }, h.caller)).resolves.toEqual({ reservation: null, grants: [] });
 		await h.call(h.reserveArgs(), h.caller);
 		const reservation = h.readState().reservation!;
 		const anonymous = (await h.call({ action: "pending" }, h.caller)) as { reservation: Record<string, unknown> };

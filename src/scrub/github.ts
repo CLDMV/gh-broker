@@ -41,9 +41,11 @@ import { repoIdentity, splitFullName } from "../core/verbs/scrub/repo-id.ts";
 import { readDestructionSet } from "../core/verbs/scrub/destruction.ts";
 import { readSnapshot, type SnapshotRead } from "../core/verbs/scrub/snapshot.ts";
 import { holdingIssueCount, readHoldingMarker, writeHoldingMarker, type HoldingMarker } from "../core/verbs/scrub/holding-lock.ts";
+import type { LockReason } from "../core/verbs/scrub/lock-reason.ts";
 import { maxIssueNumber } from "../core/verbs/scrub/max-number.ts";
 import { npmRegistryPath } from "../core/verbs/scrub/npm-path.ts";
 import type { DestructionSet } from "./types.ts";
+import { errMessage, errStatus, isRecord, isRecordArray } from "./narrow.ts";
 
 /**
  * The error a GraphQL helper throws when the mutation/query has no usable data: the parsed
@@ -77,11 +79,6 @@ export interface EnvironmentConfig {
 export interface ScrubGithub {
 	/** The repo's identity, or undefined when there is no such repo (404). Throws on any other failure. */
 	identity(fullName: string): Promise<RepoIdentity | undefined>;
-	/** The repo's identity by NUMERIC ID (GET /repositories/{id} — the docs' "Get a
-	 * repository using the repository ID"), or undefined when there is no repo with that id
-	 * (404 — the id is gone, however the names have moved). The response's full_name is the
-	 * repo's CURRENT name, renames included. Throws on any other failure. */
-	identityById(id: number): Promise<RepoIdentity | undefined>;
 	/** The highest issue/PR number (0 when none). Throws on a failed request. */
 	maxIssueNumber(fullName: string): Promise<number>;
 	/** The destruction set (unread fields stay null). `repoId` selects the org secrets whose
@@ -94,6 +91,11 @@ export interface ScrubGithub {
 	 * issues behind would destroy them), PRs excluded, and the lowest issue's number (a
 	 * transfer-out picks it). Throws on a failed or over-cap read. */
 	allIssues(fullName: string): Promise<{ count: number; lowest: number | undefined }>;
+	/** Whether the repo has any PR, open or closed — 1 when it does, 0 when it does not
+	 * (the read stops at the first PR; design #291 §4c, PC's adoption: the emptiness is
+	 * zero issues AND PRs — the issues read deliberately skips PRs, which §5's zero-issue
+	 * delete check wants). */
+	pullCount(fullName: string): Promise<number>;
 	/** An issue's node id, its repository's numeric database id and its creation time (the
 	 * adoption key). design #291 §4b: the broker reads the node and requires its repository
 	 * id = the old id. */
@@ -108,13 +110,10 @@ export interface ScrubGithub {
 	 * repository's numeric database id. Undefined when the node does not resolve (GraphQL
 	 * errors or no data — the fallback search decides then). Network failures throw. */
 	issueNodeById(nodeId: string): Promise<{ nodeId: string; number: number; repoDatabaseId: number } | undefined>;
-	/** Transfer an issue BY NODE id back to the chain's old repo, resolved from the OLD
-	 * REPO's id: GET /repositories/{oldRepoId} gives the id's current name (a rename
-	 * follows, a squatter at the old name does not matter), its node id is resolved from
-	 * that, and only then does the mutation run — the transfer can never land on a repo
-	 * other than the one the id names. The response carries the issue's number in the
-	 * destination and the destination's current full name. Throws on a failed request. */
-	transferNode(nodeId: string, oldRepoId: number): Promise<{ number: number; fullName: string }>;
+	/** The transfer back lands on the DESTINATION NAME the caller resolved (the live
+	 * repo at the chain's name, its id already compared): the destination's node id is
+	 * resolved from the name and the mutation names it. Throws on a failed request. */
+	transferNode(nodeId: string, destFullName: string): Promise<{ number: number; fullName: string }>;
 	/** The holding issue a transfer-out left behind, found by the fallback search: the
 	 * issue on the holding repo whose timeline carries a TransferredEvent whose
 	 * `fromRepository.databaseId` is `repoId` (the docs' TransferredEvent names only the
@@ -131,7 +130,7 @@ export interface ScrubGithub {
 	holdingLabels(): Promise<unknown[]>;
 	holdingMilestones(): Promise<unknown[]>;
 	createHoldingLabel(label: { name: string; color?: string; description?: string }): Promise<void>;
-	createHoldingMilestone(milestone: { title: string; state?: string; due_on?: string; description?: string }): Promise<void>;
+	createHoldingMilestone(milestone: { title: string; state?: "open" | "closed"; due_on?: string; description?: string }): Promise<void>;
 	/** The open, non-PR issue count on the holding repo. Throws on a failed request. */
 	holdingIssues(): Promise<number>;
 	holdingMarker(): Promise<{ sha: string; content: HoldingMarker } | undefined>;
@@ -139,6 +138,15 @@ export interface ScrubGithub {
 	deleteHoldingMarker(sha: string): Promise<void>;
 	/** DELETE the repo (design #291 §5). Throws on a failed request. */
 	repoDelete(fullName: string): Promise<void>;
+	/** The authenticated login (GET /user — the docs' "Get the authenticated user"),
+	 * which tells an owner-list check whether the repo's owner is the token's own user
+	 * (the /user/repos route) or an org they admin (the /orgs/{org}/repos route). */
+	authenticatedLogin(): Promise<string>;
+	/** The owner's complete repo list (round-DC): every page of GET /orgs/{org}/repos
+	 * with type=all for an org owner, or GET /user/repos with affiliation=owner for a
+	 * user owner. Any failed page, rate limit or over-cap list THROWS — a partial list
+	 * is never returned, so a caller that catches knows the list was not complete. */
+	ownerRepoList(owner: string, isOrg: boolean): Promise<Array<{ id: number; fullName: string }>>;
 	/** The npm-provenance check (design #291 §6): the repo's root package.json package
 	 * against the registry — whether any visible version is provenance-attested, and the
 	 * package names the ack list must cover. Workspace members are taken as declared. */
@@ -147,26 +155,36 @@ export interface ScrubGithub {
 	 * "Get a repository"): the id, the canonical name, private, the creation time and
 	 * whether discussions are on. Undefined when there is no repo (404); other failures
 	 * throw. */
-	repoFacts(
-		fullName: string
-	): Promise<{ id: number; fullName: string; private: boolean; createdAt: string | null; hasDiscussions: boolean | null } | undefined>;
-	/** Whether GitHub Actions is enabled on the repo (GET /repos/{owner}/{repo}/actions/
-	 * permissions — the docs' "Get GitHub Actions permissions for a repository"), or null
-	 * when the read cannot be made (403/404 — the adoption refuses on a null). */
-	actionsEnabled(fullName: string): Promise<boolean | null>;
-	/** Whether Dependabot security updates (GET /repos/{owner}/{repo}/automated-security-
-	 * fixes — 204 when enabled, 404 when not) and vulnerability alerts (the same shape)
-	 * are on. */
-	dependabotEnabled(fullName: string): Promise<{ securityUpdates: boolean; alerts: boolean }>;
-	/** Disable Actions, Dependabot security updates and vulnerability alerts on the repo —
-	 * idempotent, so the create's retry can re-apply the quieting (design #291 §4c). */
-	quietRepo(fullName: string): Promise<void>;
+	repoFacts(fullName: string): Promise<
+		| {
+				id: number;
+				fullName: string;
+				private: boolean;
+				createdAt: string | null;
+				hasDiscussions: boolean | null;
+				/** The repo's description (null when unset) — the create marker's carrier (PC). */
+				description: string | null;
+		  }
+		| undefined
+	>;
+	/** The quieting's four writes (round-4 H-B ruling), each its OWN upstream write so the
+	 * pacer takes one slot per write: Actions off (the restore's setActionsPermissions),
+	 * discussions off (the restore's setRepoFeatures), Dependabot security updates off,
+	 * vulnerability alerts off. Each is idempotent, so the create's retry re-applies the
+	 * quieting (design #291 §4c). */
+	setSecurityUpdates(fullName: string, enabled: boolean): Promise<void>;
+	setVulnerabilityAlerts(fullName: string, enabled: boolean): Promise<void>;
+	/** The repo's commit count, short-circuited at one (the adoption's emptiness check
+	 * wants zero-or-not — round-4 H-B ruling): 0 for an empty repo (GitHub answers the
+	 * commits list with 409), 1 or more otherwise. Other failures throw. */
+	commitCount(fullName: string): Promise<number>;
 	/** Create the repo under `fullName`'s owner with the chain's canonical name (design
-	 * #291 §4c): private, issues on, discussions off. The QUIETING (Actions, Dependabot
-	 * security updates, vulnerability alerts) is a separate idempotent step
-	 * ({@link ScrubGithub.quietRepo}), so a failure after the POST leaves a repo that
-	 * exists and is recorded as such. Returns the created repo's identity. Throws on a
-	 * failed request. */
+	 * #291 §4c): private, issues on. The create body cannot set discussions or Actions —
+	 * the repo starts with GitHub's defaults, and the QUIETING (Actions, discussions,
+	 * Dependabot security updates, vulnerability alerts) is the separate idempotent step
+	 * that follows the proven record (round-4 H-B ruling), so a failure after the POST
+	 * leaves a repo that exists and is recorded as such. Returns the created repo's
+	 * identity. Throws on a failed request. */
 	repoCreate(fullName: string, opts: { description: string | null; homepage: string | null }): Promise<RepoIdentity>;
 	/** The labels and milestones a repo has, and create-if-absent for one — by name, so
 	 * they serve the pre-walk restore on the recreated repo as well as holding. */
@@ -175,16 +193,23 @@ export interface ScrubGithub {
 	/** The repo's milestone rows (the docs' GET shape). */
 	milestones(fullName: string): Promise<Array<Endpoints["GET /repos/{owner}/{repo}/milestones"]["response"]["data"][number]>>;
 	createLabel(fullName: string, label: { name: string; color?: string; description?: string }): Promise<void>;
-	createMilestone(fullName: string, milestone: { title: string; state?: string; due_on?: string; description?: string }): Promise<void>;
+	createMilestone(
+		fullName: string,
+		milestone: { title: string; state?: "open" | "closed"; due_on?: string; description?: string }
+	): Promise<void>;
 	/** The issue at a number in the repo (design #291 §4c, B3's pre-check read): present
-	 * with its node id, its numeric id, body and creation time; `{ gone: true }` when the
-	 * number is held by a DELETED issue (410 — a soft-deleted issue keeps its number);
-	 * undefined when the number is free (404). Other failures throw. */
+	 * with its node id, its numeric id, body, creation time and AUTHOR login (empty when
+	 * the author is unknown — the marker adoption requires it, so an unknown author never
+	 * adopts); `{ gone: true }` when the number is held by a DELETED issue (410 — a
+	 * soft-deleted issue keeps its number); undefined when the number is free (404). Other
+	 * failures throw. */
 	issueAt(
 		fullName: string,
 		number: number
 	): Promise<
-		{ gone: true } | { gone: false; nodeId: string; id: number; number: number; body: string | null; createdAt: string } | undefined
+		| { gone: true }
+		| { gone: false; nodeId: string; id: number; number: number; body: string | null; createdAt: string; author: string }
+		| undefined
 	>;
 	/** Create an issue with a title and body; the response is the new issue's node id and
 	 * number there. Throws on a failed request. */
@@ -238,7 +263,7 @@ export interface ScrubGithub {
 	setCommentBody(fullName: string, commentId: number, body: string): Promise<void>;
 	/** The relations relink re-applies (design #291 §4c). */
 	setIssueState(fullName: string, number: number, state: "open" | "closed"): Promise<void>;
-	lockIssue(fullName: string, number: number, reason: string | null): Promise<void>;
+	lockIssue(fullName: string, number: number, reason: LockReason | null): Promise<void>;
 	unlockIssue(fullName: string, number: number): Promise<void>;
 	pinIssue(nodeId: string): Promise<void>;
 	unpinIssue(nodeId: string): Promise<void>;
@@ -257,7 +282,10 @@ export interface ScrubGithub {
 	 * `settings_restore default_branch`, after the agent's push. */
 	setDefaultBranch(fullName: string, branch: string): Promise<void>;
 	/** PATCH the repo's meta (description, homepage). */
-	setRepoMeta(fullName: string, patch: { description?: string | null; homepage?: string | null }): Promise<void>;
+	setRepoMeta(
+		fullName: string,
+		patch: { description?: string | null; homepage?: string | null; is_template?: boolean; web_commit_signoff_required?: boolean }
+	): Promise<void>;
 	/** PATCH the repo's features (has_issues, has_wiki, has_projects, has_discussions). */
 	setRepoFeatures(
 		fullName: string,
@@ -266,7 +294,7 @@ export interface ScrubGithub {
 	/** PATCH the merge settings and security-and-analysis (design §4c, the `merge` kind). */
 	setMergeSettings(fullName: string, patch: Record<string, unknown>): Promise<void>;
 	/** PUT the repo's custom properties (PATCH /repos/{owner}/{repo}/properties/values). */
-	setCustomProperties(fullName: string, properties: Array<{ property_name: string; value?: unknown }>): Promise<void>;
+	setCustomProperties(fullName: string, properties: Array<{ property_name: string; value: string | string[] | null }>): Promise<void>;
 	/** The repo's Actions variables, name and value (GET /repos/{owner}/{repo}/actions/
 	 * variables — the list carries values, per the docs' example response). */
 	listVariables(fullName: string): Promise<Array<{ name: string; value: string }>>;
@@ -404,7 +432,6 @@ export function scrubGithub(octokit: () => Octokit, holdingRepo: string, opts: {
 			const parsed = split(fullName);
 			return repoIdentity(octokit(), `${parsed.owner}/${parsed.repo}`, signal());
 		},
-		identityById: (id) => repoIdentityById(octokit(), id, signal()),
 		maxIssueNumber: (fullName) => {
 			const { owner, repo } = split(fullName);
 			return maxIssueNumber(octokit(), owner, repo, signal());
@@ -420,6 +447,10 @@ export function scrubGithub(octokit: () => Octokit, holdingRepo: string, opts: {
 		allIssues: (fullName) => {
 			const { owner, repo } = split(fullName);
 			return allIssuesOf(octokit(), owner, repo, signal());
+		},
+		pullCount: (fullName) => {
+			const { owner, repo } = split(fullName);
+			return pullCountOf(octokit(), owner, repo, signal());
 		},
 		issueNode: (fullName, issueNumber) => {
 			const { owner, repo } = split(fullName);
@@ -446,7 +477,7 @@ export function scrubGithub(octokit: () => Octokit, holdingRepo: string, opts: {
 				owner: holding.owner,
 				repo: holding.repo,
 				title: milestone.title,
-				...(milestone.state ? { state: milestone.state as "open" | "closed" } : {}),
+				...(milestone.state ? { state: milestone.state } : {}),
 				...(milestone.due_on ? { due_on: milestone.due_on } : {}),
 				...(milestone.description ? { description: milestone.description } : {}),
 				...signal()
@@ -459,55 +490,19 @@ export function scrubGithub(octokit: () => Octokit, holdingRepo: string, opts: {
 			const { owner, repo } = split(fullName);
 			return req(octokit(), "DELETE /repos/{owner}/{repo}", { owner, repo, ...signal() }).then(() => undefined);
 		},
+		authenticatedLogin: async () => {
+			const res = await req(octokit(), "GET /user", { ...signal() });
+			return typeof res.data.login === "string" ? res.data.login : "";
+		},
+		ownerRepoList: (owner, isOrg) =>
+			isOrg
+				? collectList(octokit(), "GET /orgs/{org}/repos", { org: owner, type: "all" }, signal()).then((rows) => rows.map(rowWithId))
+				: collectList(octokit(), "GET /user/repos", { affiliation: "owner" }, signal()).then((rows) => rows.map(rowWithId)),
 		npmProvenance: (fullName) => npmProvenanceOf(octokit(), fullName, signal()),
 		repoFacts: (fullName) => repoFactsOf(octokit(), fullName, signal()),
-		dependabotEnabled: (fullName) => {
-			const parsed = splitFullName(fullName);
-			if (!parsed) throw new Error(`"${fullName}" is not an owner/repo name`);
-			// Automated security fixes answer 200 {enabled, paused} (the docs' "Check if
-			// automated security fixes are enabled for a repository",
-			// https://docs.github.com/en/rest/repos/repos#check-if-automated-security-fixes-are-enabled-for-a-repository):
-			// the state rides in the BODY, not the status code. A 404 means the feature is
-			// not available for the repo — treat it as off.
-			const securityFixes = req(octokit(), "GET /repos/{owner}/{repo}/automated-security-fixes", {
-				owner: parsed.owner,
-				repo: parsed.repo,
-				...withSignal(signal())
-			})
-				.then((res) => res.data.enabled === true)
-				.catch((err) => {
-					if ((err as { status?: number }).status === 404) return false;
-					throw err;
-				});
-			// Vulnerability alerts answer 204 (enabled) / 404 (disabled).
-			const alerts = req(octokit(), "GET /repos/{owner}/{repo}/vulnerability-alerts", {
-				owner: parsed.owner,
-				repo: parsed.repo,
-				...withSignal(signal())
-			})
-				.then(() => true)
-				.catch((err) => {
-					if ((err as { status?: number }).status === 404) return false;
-					throw err;
-				});
-			return Promise.all([securityFixes, alerts]).then(([securityUpdates, on]) => ({ securityUpdates, alerts: on }));
-		},
-		actionsEnabled: (fullName) => {
-			const parsed = splitFullName(fullName);
-			if (!parsed) throw new Error(`"${fullName}" is not an owner/repo name`);
-			return req(octokit(), "GET /repos/{owner}/{repo}/actions/permissions", {
-				owner: parsed.owner,
-				repo: parsed.repo,
-				...withSignal(signal())
-			})
-				.then((res) => res.data.enabled === true)
-				.catch((err) => {
-					const status = (err as { status?: number }).status;
-					if (status === 403 || status === 404) return null; // unverifiable: the adoption refuses
-					throw err;
-				});
-		},
-		quietRepo: (fullName) => quietRepoOf(octokit(), fullName, signal()),
+		setSecurityUpdates: (fullName, enabled) => setSecurityUpdatesOf(octokit(), fullName, enabled, signal()),
+		setVulnerabilityAlerts: (fullName, enabled) => setVulnerabilityAlertsOf(octokit(), fullName, enabled, signal()),
+		commitCount: (fullName) => commitCountOf(octokit(), fullName, signal()),
 		repoCreate: (fullName, opts) => repoCreateOf(octokit(), fullName, opts, signal()),
 		labels: (fullName) => {
 			const { owner, repo } = split(fullName);
@@ -539,7 +534,7 @@ export function scrubGithub(octokit: () => Octokit, holdingRepo: string, opts: {
 					if (envelope?.errors !== undefined)
 						throw new GraphqlNoDataError(
 							`the issue could not be deleted (${JSON.stringify(envelope.errors)})`,
-							(envelope.errors as Array<Record<string, unknown>>) ?? []
+							isRecordArray(envelope.errors) ? envelope.errors : []
 						);
 				}
 			),
@@ -583,7 +578,7 @@ export function scrubGithub(octokit: () => Octokit, holdingRepo: string, opts: {
 					await req(octokit(), "GET /repos/{owner}/{repo}/git/ref/{ref}", { owner, repo, ref, ...withSignal(signal()) });
 					return false; // the branch or tag exists: the token is not a sha
 				} catch (err) {
-					if ((err as { status?: number }).status === 404) return true;
+					if (errStatus(err) === 404) return true;
 					throw err;
 				}
 			};
@@ -595,7 +590,7 @@ export function scrubGithub(octokit: () => Octokit, holdingRepo: string, opts: {
 					return refMissing(`heads/${token}`).then((noBranch) => (noBranch ? refMissing(`tags/${token}`) : false));
 				})
 				.catch((err) => {
-					const status = (err as { status?: number }).status;
+					const status = errStatus(err);
 					if (status === 404 || status === 422) return false; // no such commit, or not a sha
 					throw err;
 				});
@@ -680,7 +675,7 @@ export function scrubGithub(octokit: () => Octokit, holdingRepo: string, opts: {
 				owner,
 				repo,
 				issue_number: number,
-				...(reason ? { lock_reason: reason as "off-topic" | "too heated" | "resolved" | "spam" } : {}),
+				...(reason ? { lock_reason: reason } : {}),
 				...withSignal(signal())
 			}).then(() => undefined);
 		},
@@ -697,14 +692,14 @@ export function scrubGithub(octokit: () => Octokit, holdingRepo: string, opts: {
 			gql(octokit(), `mutation($issueId:ID!){pinIssue(input:{issueId:$issueId}){issue{id}}}`, { issueId: nodeId }, signal()).then(
 				(envelope) => {
 					if (envelope?.errors !== undefined)
-						throw new GraphqlNoDataError(`pin issue ${nodeId}`, envelope.errors as Array<Record<string, unknown>>);
+						throw new GraphqlNoDataError(`pin issue ${nodeId}`, isRecordArray(envelope.errors) ? envelope.errors : []);
 				}
 			),
 		unpinIssue: (nodeId) =>
 			gql(octokit(), `mutation($issueId:ID!){unpinIssue(input:{issueId:$issueId}){issue{id}}}`, { issueId: nodeId }, signal()).then(
 				(envelope) => {
 					if (envelope?.errors !== undefined)
-						throw new GraphqlNoDataError(`unpin issue ${nodeId}`, envelope.errors as Array<Record<string, unknown>>);
+						throw new GraphqlNoDataError(`unpin issue ${nodeId}`, isRecordArray(envelope.errors) ? envelope.errors : []);
 				}
 			),
 		setLabels: (fullName, number, labels) => {
@@ -757,7 +752,7 @@ export function scrubGithub(octokit: () => Octokit, holdingRepo: string, opts: {
 				owner,
 				repo,
 				title: milestone.title,
-				...(milestone.state ? { state: milestone.state as "open" | "closed" } : {}),
+				...(milestone.state ? { state: milestone.state } : {}),
 				...(milestone.due_on ? { due_on: milestone.due_on } : {}),
 				...(milestone.description ? { description: milestone.description } : {}),
 				...signal()
@@ -790,7 +785,7 @@ export function scrubGithub(octokit: () => Octokit, holdingRepo: string, opts: {
 			return req(octokit(), "PATCH /repos/{owner}/{repo}/properties/values", {
 				owner,
 				repo,
-				properties: properties as Array<{ property_name: string; value: string | string[] | null }>,
+				properties: properties.map((p) => ({ property_name: p.property_name, value: p.value })),
 				...withSignal(signal())
 			}).then(() => undefined);
 		},
@@ -1035,9 +1030,11 @@ export function scrubGithub(octokit: () => Octokit, holdingRepo: string, opts: {
 				const node = envelope.data?.node;
 				if (node === undefined) return null;
 				if (typeof node !== "object" || node === null) return null; // an unsettled shape
-				const record = node as Record<string, unknown>; // the checked narrowing (typeof above)
+				const record = recordOf(node);
+				if (!record) return null; // the checked narrowing (typeof above)
 				const direct = gqlOptional(record, "repository");
-				const viaDiscussion = gqlOptional(gqlOptional(record, "discussion") as Record<string, unknown> | undefined, "repository");
+				const discussionRecord = recordOf(gqlOptional(record, "discussion"));
+				const viaDiscussion = discussionRecord ? gqlOptional(discussionRecord, "repository") : undefined;
 				// A DiscussionComment reaches its repository through .discussion (GitHub's
 				// schema has no direct repository field on it); the other kinds carry
 				// .repository directly; a Repository node is the repo itself.
@@ -1056,16 +1053,14 @@ export function scrubGithub(octokit: () => Octokit, holdingRepo: string, opts: {
 			}),
 		listRulesets: (fullName) => {
 			const { owner, repo } = split(fullName);
-			return collectList(octokit(), "GET /repos/{owner}/{repo}/rulesets", { owner, repo }, signal()).then(
-				(items) => items as Array<Record<string, unknown>>
-			);
+			return collectList(octokit(), "GET /repos/{owner}/{repo}/rulesets", { owner, repo }, signal());
 		},
 		branchProtection: (fullName, branch) => {
 			const { owner, repo } = split(fullName);
 			return req(octokit(), "GET /repos/{owner}/{repo}/branches/{branch}/protection", { owner, repo, branch, ...withSignal(signal()) })
 				.then((res) => res.data)
 				.catch((err) => {
-					const status = (err as { status?: number }).status;
+					const status = errStatus(err);
 					if (status === 404) return null; // unprotected
 					if (status === 403) return "unknown"; // the token cannot see it: NOT the same as unprotected
 					throw err;
@@ -1105,6 +1100,29 @@ async function allIssuesOf(
 			lowest = lowest === undefined ? item.number : Math.min(lowest, item.number);
 		}
 		if (data.length < 100) return { count, lowest };
+	}
+}
+
+/** Whether the repo has ANY pull request (open or closed — PC's adoption needs zero PRs
+ * as much as zero issues): 1 at the first PR, 0 when there is none (round-4 L8 — the
+ * walk stops at the answer). The REST pulls list's item shape is not read beyond its
+ * number. */
+async function pullCountOf(octokit: Octokit, owner: string, repo: string, signal: { signal?: AbortSignal } | undefined): Promise<number> {
+	// The only consumer is the adoption's zero-check, so the walk stops at the FIRST PR
+	// (round-4 L8): a repo with PRs reads 1, an empty one 0 — no page walk past the answer.
+	for (let page = 1; ; page++) {
+		const res = await req(octokit, "GET /repos/{owner}/{repo}/pulls", {
+			owner,
+			repo,
+			state: "all",
+			per_page: 100,
+			page,
+			...withSignal(signal)
+		});
+		const data = Array.isArray(res.data) ? res.data : [];
+		const hasNumber = (v: unknown): v is { number: unknown } => typeof v === "object" && v !== null && "number" in v;
+		if (data.some(hasNumber)) return 1;
+		if (data.length < 100) return 0;
 	}
 }
 
@@ -1166,24 +1184,17 @@ async function transferIssueOf(
 	return { nodeId, number };
 }
 
-/** The abort transfer back, addressed by the OLD REPO's id: GET /repositories/{id} (the
- * docs' "Get a repository using the repository ID") resolves the id's CURRENT name — a
- * rename follows it, a squatter at the old name does not exist here — the destination's
- * node id is resolved from that name, and the mutation names it. A gone id throws 404
- * (refundable). */
+/** The abort transfer back, addressed by the DESTINATION NAME the caller resolved (the
+ * live repo at the chain's name, its id compared by the service): the destination's
+ * node id is resolved from that name and the mutation names it. */
 async function transferNodeBack(
 	octokit: Octokit,
 	nodeId: string,
-	oldRepoId: number,
+	destFullName: string,
 	signal: { signal: AbortSignal } | undefined
 ): Promise<{ number: number; fullName: string }> {
-	const dest = await repoIdentityById(octokit, oldRepoId, signal);
-	if (!dest)
-		throw Object.assign(new Error(`the chain's old repo (id ${oldRepoId}) is gone — the transfer back has nowhere to land`), {
-			status: 404
-		});
-	const destParts = splitFullName(dest.fullName);
-	if (!destParts) throw new Error(`"${dest.fullName}" is not an owner/repo name`);
+	const destParts = splitFullName(destFullName);
+	if (!destParts) throw new Error(`"${destFullName}" is not an owner/repo name`);
 	const targetRepoNodeId = await repoNodeIdOf(octokit, destParts.owner, destParts.repo, signal);
 	const envelope = await gql(
 		octokit,
@@ -1197,24 +1208,7 @@ async function transferNodeBack(
 	const transfer = gqlObject(gqlOptional(envelope.data, "transferIssue"), "transferIssue");
 	const issue = gqlObject(gqlOptional(transfer, "issue"), "transferIssue.issue");
 	const number = gqlNumber(issue, "number", "transferIssue.issue");
-	return { number, fullName: dest.fullName };
-}
-
-/** GET a repo by its numeric id (GET /repositories/{id}), or undefined when there is none
- * (404). Any other failure propagates. */
-async function repoIdentityById(
-	octokit: Octokit,
-	id: number,
-	signal: { signal: AbortSignal } | undefined
-): Promise<RepoIdentity | undefined> {
-	try {
-		const res = await req(octokit, "GET /repositories/{repo_id}", { repo_id: id, ...withSignal(signal) });
-		if (typeof res.data.id !== "number" || typeof res.data.full_name !== "string") return undefined;
-		return { id: res.data.id, fullName: res.data.full_name };
-	} catch (err) {
-		if ((err as { status?: number }).status === 404) return undefined;
-		throw err;
-	}
+	return { number, fullName: destFullName };
 }
 
 /** Where an issue node lives now: node(id) resolved
@@ -1239,11 +1233,11 @@ async function issueNodeByIdOf(
 	// masquerade as gone: the callers treat gone as "the earlier write landed".
 	const nodeErrors = envelope?.errors;
 	if (nodeErrors !== undefined) {
-		const notFound = nodeErrors.some((e) => (e as { type?: unknown }).type === "NOT_FOUND");
+		const notFound = nodeErrors.some((e) => e.type === "NOT_FOUND");
 		if (!notFound)
 			throw Object.assign(
 				new Error(
-					`the node read gave an unsettled outcome (outcome unknown: ${nodeErrors.map((e) => String((e as { message?: unknown }).message ?? (e as { type?: unknown }).type)).join("; ")})`
+					`the node read gave an unsettled outcome (outcome unknown: ${nodeErrors.map((e) => String(e.message ?? e.type)).join("; ")})`
 				),
 				{
 					outcomeUnknown: true
@@ -1267,12 +1261,9 @@ async function issueNodeByIdOf(
 		};
 	} catch (err) {
 		if (err instanceof GraphqlReadError)
-			throw Object.assign(
-				new Error(`the node read gave a shape this broker does not recognise (outcome unknown: ${(err as Error).message})`),
-				{
-					outcomeUnknown: true
-				}
-			);
+			throw Object.assign(new Error(`the node read gave a shape this broker does not recognise (outcome unknown: ${errMessage(err)})`), {
+				outcomeUnknown: true
+			});
 		throw err;
 	}
 }
@@ -1322,14 +1313,16 @@ async function findTransferredIssueOf(
 			const timeline = gqlObject(gqlOptional(node, "timelineItems"), "node.timelineItems");
 			const events = gqlArray(timeline, "nodes", "node.timelineItems.nodes");
 			const fromRepo = events.some((e) => {
-				const event = typeof e === "object" && e !== null ? (e as Record<string, unknown>) : undefined;
-				const from = event ? gqlOptional(event, "fromRepository") : undefined;
-				return typeof from === "object" && from !== null && (from as Record<string, unknown>).databaseId === repoId;
+				const event = recordOf(e);
+				if (!event) return false;
+				const from = gqlOptional(event, "fromRepository");
+				return typeof from === "object" && from !== null && "databaseId" in from && from.databaseId === repoId;
 			});
 			if (fromRepo) matches.push({ nodeId: id, number });
 		}
 		if (gqlOptional(pageInfo, "hasNextPage") !== true) {
-			if (matches.length === 1) return matches[0]!;
+			const firstMatch = matches[0];
+			if (matches.length === 1 && firstMatch) return firstMatch;
 			if (matches.length > 1)
 				throw new Error(`more than one holding issue came from repo id ${repoId} at ${createdAt} — the adoption is ambiguous`);
 			return undefined;
@@ -1383,7 +1376,9 @@ async function issueAtOf(
 	number: number,
 	signal: { signal: AbortSignal } | undefined
 ): Promise<
-	{ gone: true } | { gone: false; nodeId: string; id: number; number: number; body: string | null; createdAt: string } | undefined
+	| { gone: true }
+	| { gone: false; nodeId: string; id: number; number: number; body: string | null; createdAt: string; author: string }
+	| undefined
 > {
 	try {
 		const res = await req(octokit, "GET /repos/{owner}/{repo}/issues/{issue_number}", {
@@ -1394,16 +1389,22 @@ async function issueAtOf(
 		});
 		if (typeof res.data.node_id !== "string" || typeof res.data.id !== "number" || typeof res.data.number !== "number")
 			throw new Error(`issue #${number} did not read back with its ids`);
+		// The author login (design #291 §4c, B3): the adoption requires the scrub PAT's own
+		// login, so a copied marker on a squatter's issue is refused by the author. Unknown
+		// (ghosted, or a shape the read does not recognise) reads as "" — never a match.
+		const user = isRecord(res.data.user) ? res.data.user : undefined;
+		const login = user?.login;
 		return {
 			gone: false,
 			nodeId: res.data.node_id,
 			id: res.data.id,
 			number: res.data.number,
 			body: typeof res.data.body === "string" ? res.data.body : null,
-			createdAt: typeof res.data.created_at === "string" ? res.data.created_at : ""
+			createdAt: typeof res.data.created_at === "string" ? res.data.created_at : "",
+			author: typeof login === "string" ? login : ""
 		};
 	} catch (err) {
-		const status = (err as { status?: number }).status;
+		const status = errStatus(err);
 		if (status === 404) return undefined; // the number is free
 		if (status === 410) return { gone: true }; // a deleted issue still holds its number
 		throw err;
@@ -1449,14 +1450,16 @@ async function issueArchiveOf(
 			...withSignal(signal)
 		});
 		const items = Array.isArray(cres.data) ? cres.data : [];
-		for (const c of items)
+		for (const c of items) {
+			const user = recordOf(c.user);
 			if (typeof c.id === "number" && typeof c.body === "string")
 				comments.push({
 					id: c.id,
-					author: String((c.user as { login?: unknown } | undefined)?.login ?? ""),
+					author: String(user?.login ?? ""),
 					body: c.body,
 					createdAt: typeof c.created_at === "string" ? c.created_at : ""
 				});
+		}
 		if (items.length < 100) break;
 	}
 	return {
@@ -1467,9 +1470,7 @@ async function issueArchiveOf(
 		state: typeof data.state === "string" ? data.state : "open",
 		createdAt: typeof data.created_at === "string" ? data.created_at : null,
 		closedAt: typeof data.closed_at === "string" ? data.closed_at : null,
-		labels: Array.isArray(data.labels)
-			? (data.labels as Array<Record<string, unknown>>).map((l) => String(l.name ?? "")).filter(Boolean)
-			: [],
+		labels: Array.isArray(data.labels) ? data.labels.map((l) => (isRecord(l) ? String(l.name ?? "") : "")).filter(Boolean) : [],
 		comments
 	};
 }
@@ -1521,7 +1522,17 @@ async function repoFactsOf(
 	octokit: Octokit,
 	fullName: string,
 	signal: { signal: AbortSignal } | undefined
-): Promise<{ id: number; fullName: string; private: boolean; createdAt: string | null; hasDiscussions: boolean | null } | undefined> {
+): Promise<
+	| {
+			id: number;
+			fullName: string;
+			private: boolean;
+			createdAt: string | null;
+			hasDiscussions: boolean | null;
+			description: string | null;
+	  }
+	| undefined
+> {
 	const parsed = splitFullName(fullName);
 	if (!parsed) throw new Error(`"${fullName}" is not an owner/repo name`);
 	try {
@@ -1532,29 +1543,77 @@ async function repoFactsOf(
 			fullName: res.data.full_name,
 			private: res.data.private === true,
 			createdAt: typeof res.data.created_at === "string" ? res.data.created_at : null,
-			hasDiscussions: typeof res.data.has_discussions === "boolean" ? res.data.has_discussions : null
+			hasDiscussions: typeof res.data.has_discussions === "boolean" ? res.data.has_discussions : null,
+			description: typeof res.data.description === "string" ? res.data.description : null
 		};
 	} catch (err) {
-		if ((err as { status?: number }).status === 404) return undefined;
+		if (errStatus(err) === 404) return undefined;
 		throw err;
 	}
 }
 
-/** Disable Actions, Dependabot security updates and vulnerability alerts (idempotent). */
-async function quietRepoOf(octokit: Octokit, fullName: string, signal: { signal: AbortSignal } | undefined): Promise<void> {
+/** Dependabot security updates on or off (PUT/DELETE /repos/{owner}/{repo}/automated-
+ * security-fixes). */
+async function setSecurityUpdatesOf(
+	octokit: Octokit,
+	fullName: string,
+	enabled: boolean,
+	signal: { signal: AbortSignal } | undefined
+): Promise<void> {
 	const parsed = splitFullName(fullName);
 	if (!parsed) throw new Error(`"${fullName}" is not an owner/repo name`);
-	const { owner, repo } = parsed;
-	await req(octokit, "PUT /repos/{owner}/{repo}/actions/permissions", { owner, repo, enabled: false, ...withSignal(signal) });
-	await req(octokit, "DELETE /repos/{owner}/{repo}/automated-security-fixes", { owner, repo, ...withSignal(signal) });
-	await req(octokit, "DELETE /repos/{owner}/{repo}/vulnerability-alerts", { owner, repo, ...withSignal(signal) });
+	const route = enabled ? "PUT /repos/{owner}/{repo}/automated-security-fixes" : "DELETE /repos/{owner}/{repo}/automated-security-fixes";
+	await req(octokit, route, { owner: parsed.owner, repo: parsed.repo, ...withSignal(signal) });
+}
+
+/** Vulnerability alerts on or off (PUT/DELETE /repos/{owner}/{repo}/vulnerability-alerts). */
+async function setVulnerabilityAlertsOf(
+	octokit: Octokit,
+	fullName: string,
+	enabled: boolean,
+	signal: { signal: AbortSignal } | undefined
+): Promise<void> {
+	const parsed = splitFullName(fullName);
+	if (!parsed) throw new Error(`"${fullName}" is not an owner/repo name`);
+	const route = enabled ? "PUT /repos/{owner}/{repo}/vulnerability-alerts" : "DELETE /repos/{owner}/{repo}/vulnerability-alerts";
+	await req(octokit, route, { owner: parsed.owner, repo: parsed.repo, ...withSignal(signal) });
+}
+
+/** The repo's commit count, short-circuited at one. GitHub answers the commits list of an
+ * EMPTY repo with 409 Conflict — that is zero. */
+async function commitCountOf(octokit: Octokit, fullName: string, signal: { signal: AbortSignal } | undefined): Promise<number> {
+	const parsed = splitFullName(fullName);
+	if (!parsed) throw new Error(`"${fullName}" is not an owner/repo name`);
+	try {
+		const res = await req(octokit, "GET /repos/{owner}/{repo}/commits", {
+			owner: parsed.owner,
+			repo: parsed.repo,
+			per_page: 1,
+			...withSignal(signal)
+		});
+		const data = Array.isArray(res.data) ? res.data : [];
+		return data.length > 0 ? 1 : 0;
+	} catch (err) {
+		if (errStatus(err) === 409) return 0; // an empty repo
+		throw err;
+	}
+}
+
+/** A list row's id must be an integer (round-12 item 5): a missing or non-numeric id
+ * reads as NaN and would match nothing — the list cannot be shown complete, so throw.
+ * A plain Number() turns null, "" and [] into 0 (round-13 item 4), so the type is
+ * checked first. */
+export function rowWithId(r: { id: unknown; full_name: unknown }): { id: number; fullName: string } {
+	if (typeof r.id !== "number" || !Number.isInteger(r.id)) throw new Error("a repo row in the owner list has no integer id");
+	return { id: r.id, fullName: typeof r.full_name === "string" ? r.full_name : "" };
 }
 
 /**
  * Create the chain's repo (design #291 §4c): POST /orgs/{org}/repos
  * (https://docs.github.com/en/rest/repos/repos#create-an-organization-repository) with
- * private, issues on, discussions off. The quieting is NOT here — it is
- * {@link quietRepoOf}'s idempotent step, so a failure after the POST never leaves the
+ * private, issues on. The body cannot set discussions (the create-or-update PATCH
+ * handles those), and the quieting is the separate idempotent step that follows the
+ * proven record (round-4 H-B ruling), so a failure after the POST never leaves the
  * broker unsure whether the repo exists.
  */
 async function repoCreateOf(
@@ -1605,9 +1664,10 @@ async function npmProvenanceOf(
 		const file = Array.isArray(res.data) ? undefined : res.data.type === "file" ? res.data : undefined;
 		const raw = file?.content;
 		if (typeof raw !== "string") return { provenance: false, packages: [] };
-		manifest = JSON.parse(Buffer.from(raw, "base64").toString("utf8")) as { name?: unknown; workspaces?: unknown };
+		const parsedManifest: unknown = JSON.parse(Buffer.from(raw, "base64").toString("utf8"));
+		manifest = isRecord(parsedManifest) ? parsedManifest : {};
 	} catch (err) {
-		if ((err as { status?: number }).status === 404) return { provenance: false, packages: [] }; // no package.json: nothing to ack
+		if (errStatus(err) === 404) return { provenance: false, packages: [] }; // no package.json: nothing to ack
 		throw err;
 	}
 	if (typeof manifest.name !== "string" || !manifest.name) return { provenance: false, packages: [] };
@@ -1621,9 +1681,11 @@ async function npmProvenanceOf(
 	if (packumentRes.status === 404) return { provenance: false, packages: [] }; // never published: nothing to ack
 	if (!packumentRes.ok)
 		throw new Error(`the npm registry returned ${packumentRes.status} for ${manifest.name} — the provenance gate cannot read it`);
-	const packument = (await packumentRes.json()) as { versions?: Record<string, { dist?: { attestations?: { provenance?: unknown } } }> };
-	const versions = packument.versions ?? {};
-	const provenance = Object.values(versions).some((v) => v?.dist?.attestations?.provenance != null);
+	const parsedPackument: unknown = await packumentRes.json();
+	const versions = isRecord(parsedPackument) && isRecord(parsedPackument.versions) ? parsedPackument.versions : {};
+	const provenance = Object.values(versions).some(
+		(v) => isRecord(v) && isRecord(v.dist) && isRecord(v.dist.attestations) && v.dist.attestations.provenance != null
+	);
 	// Workspace members are taken as declared: only the root package is checked.
 	return { provenance, packages: provenance ? [manifest.name] : [] };
 }

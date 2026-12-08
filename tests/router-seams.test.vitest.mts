@@ -93,6 +93,40 @@ describe("the Router dispatches through the injected OtpGate seam (design #175 �
 		expect(row).toMatchObject({ tool: "otp_status", ok: true });
 	});
 
+	it("the hard lock blocks a scrub draw too — only session_status and pending are exempt (design #291 §3c)", async () => {
+		const refusal = new OtpRefusal("hard locked", { otp: "hard-locked" });
+		const log: string[] = [];
+		const handle = vi.fn(async () => ({ result: {}, audit: { action: "batch_draw" } }));
+		const base = makeConfig();
+		const r = new Router(
+			makeConfig({
+				tools: [...base.tools, { name: "scrub", mode: "write", enabled: true }],
+				scrub: { agents: ["tester"] }
+			}),
+			secrets as any,
+			upstream as any,
+			undefined,
+			fakeGate(log, refusal),
+			undefined,
+			undefined,
+			{ handle, guardWrite: () => null } as any
+		);
+		// A batch draw is a consuming call: the hard lock refuses it before the scrub
+		// service ever runs — the grant's clock keeps running while the lock holds.
+		await expect(
+			r.call(
+				"scrub",
+				{ action: "batch_draw", grantId: "g1", owner: "Alpha", repo: "thing", session: "s", scrubToken: "t" },
+				{ user: "tester" }
+			)
+		).rejects.toBe(refusal);
+		expect(handle).not.toHaveBeenCalled();
+		const row = JSON.parse(logLines.find((l) => l.includes('"decision":"deny"'))!);
+		expect(row).toMatchObject({ tool: "scrub", decision: "deny", detail: "otp hard lock" });
+		// The read-only scrub actions stay reachable under a hard lock.
+		await r.call("scrub", { action: "session_status" }, { user: "tester" });
+		expect(handle).toHaveBeenCalledTimes(1);
+	});
 	it("the injected gate's hardLockRefusal blocks every tool except otp_status", async () => {
 		const refusal = new OtpRefusal("hard locked", { otp: "hard-locked" });
 		const log: string[] = [];

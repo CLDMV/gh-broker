@@ -21,7 +21,15 @@
  */
 
 import { describe, expect, it, vi } from "vitest";
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
 import { scrubGithub } from "../src/scrub/github.ts";
+
+/** The spec's paths object, read without a require(): @octokit/openapi's generated
+ * deref file is JSON, and the paths live at its top level. */
+const specPaths = JSON.parse(
+	readFileSync(join(process.cwd(), "node_modules", "@octokit", "openapi", "generated", "api.github.com.deref.json"), "utf8")
+).paths as Record<string, unknown>;
 
 type Sent = { route: string; params: Record<string, unknown> };
 
@@ -274,5 +282,53 @@ describe("the slice-5 REST routes, at the Octokit level", () => {
 		await expect(scrubGithub(forbidden.octokit, "example-org/holding", {}).branchProtection("example-org/repo", "main")).resolves.toBe(
 			"unknown"
 		);
+	});
+});
+
+describe("the hand-added route extensions, checked against @octokit/openapi (round-2 item 5)", () => {
+	// The routes rest.ts's `declare module "@octokit/types"` block adds by hand. The test
+	it("the classic projects route is retired upstream and absent from the spec", () => {
+		// https://docs.github.com/en/rest/projects/projects — GitHub retired the classic
+		// projects API; the spec (api.github.com) no longer carries the path, which is why
+		// rest.ts declares it by hand and the destruction walk treats 404/410 as zero.
+		expect(specPaths["/repos/{owner}/{repo}/projects"]).toBeUndefined();
+	});
+
+	it("the by-id repository GET is absent from the spec and dropped from the seam (round-3 item 4)", () => {
+		// The spec only has the by-name GET /repos/{owner}/{repo}; the by-id read is NOT in
+		// it, so the seam does not declare it and every crash read goes by the recorded
+		// NAME with the id compared (a rename follows the old name's redirect with the same
+		// id; a squatter at the name has a different one).
+		expect(specPaths["/repositories/{repo_id}"]).toBeUndefined();
+		expect(specPaths["/repos/{owner}/{repo}"]).toBeDefined();
+	});
+
+	it("the GraphQL endpoint is absent from the spec; the walk's node reads declare it by hand", () => {
+		// The third hand-added route (round-3 item 9): POST /graphql has no operation in
+		// the spec's path map (GraphQL is documented outside the REST spec), so the seam
+		// declares it with the envelope response type and this pin keeps the gap honest.
+		expect(specPaths["/graphql"]).toBeUndefined();
+	});
+
+	it("the projects read answers 410 Gone as zero projects, not a failed read", async () => {
+		const { readDestructionSet } = await import("../src/core/verbs/scrub/destruction.ts");
+		const sent: Sent[] = [];
+		const octokit = {
+			request: vi.fn(async (route: string, params: Record<string, unknown>) => {
+				sent.push({ route, params });
+				if (route === "GET /repos/{owner}/{repo}") {
+					return { data: { id: 11, has_projects: true, owner: { type: "Organization" } }, status: 200, headers: {}, url: "" };
+				}
+				if (route === "GET /repos/{owner}/{repo}/projects") {
+					const err = new Error("Gone") as Error & { status: number };
+					err.status = 410;
+					throw err;
+				}
+				// Every other list route reads as one short page.
+				return { data: [], status: 200, headers: {}, url: "" };
+			})
+		};
+		const set = await readDestructionSet(octokit as never, "example-org", "repo", 11, {});
+		expect(set.projects).toBe(0);
 	});
 });

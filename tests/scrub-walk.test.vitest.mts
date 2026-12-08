@@ -24,6 +24,7 @@
  */
 
 import { describe, it, expect, vi, beforeEach, afterEach, afterAll } from "vitest";
+import { createHmac } from "node:crypto";
 import { mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { ScrubService } from "../src/scrub/service.ts";
@@ -35,6 +36,14 @@ import { type ChainRecord, type ScrubState } from "../src/scrub/types.ts";
 import type { ScrubGithub } from "../src/scrub/github.ts";
 
 const ROOT = join(process.cwd(), "tmp", "scrub-walk-tests");
+
+/** The marker's authenticator the service computes (round-2 item 4): HMAC-SHA256
+ * keyed by the chain's nonce over the marker's fields, truncated to 128 bits. */
+const markerAuth = (kind: string, chain: string, original: number, seq?: number): string =>
+	createHmac("sha256", "nonce-1")
+		.update(`${kind}|${chain}|${original}${seq !== undefined ? `|${seq}` : ""}`)
+		.digest("hex")
+		.slice(0, 32);
 mkdirSync(ROOT, { recursive: true });
 let n = 0;
 
@@ -65,7 +74,7 @@ const BUDGETS = {
 	holdingMeta: 2,
 	snapshot: 2,
 	abortTransfers: 5,
-	create: 1,
+	create: 2,
 	settings: 5,
 	transfersBack: 5,
 	rebuilds: 5,
@@ -131,7 +140,16 @@ const scrubFixture = (chains: ChainRecord[]): ScrubState => ({
 	}
 });
 
-function harness(seedState: ScrubState | undefined = scrubFixture([chainFixture()])) {
+/** A counting pacer (round-4 M-B's test): every acquire is counted, so a flow can assert
+ * slots == upstream writes. */
+class CountingPacer {
+	acquires = 0;
+	async acquire(): Promise<void> {
+		this.acquires++;
+	}
+}
+
+function harness(seedState: ScrubState | undefined = scrubFixture([chainFixture()]), pacer?: CountingPacer) {
 	const dir = mkdtempSync(join(ROOT, `case-${n++}-`));
 	const statePath = join(dir, "scrub-state.json");
 	const clock = { t: T0 };
@@ -140,9 +158,10 @@ function harness(seedState: ScrubState | undefined = scrubFixture([chainFixture(
 		clock.t += ms;
 	});
 	const gate = { authorizeOnce: vi.fn(() => ({ otp: "single-use" as const })), lastScrubStep: vi.fn(() => 4242) };
+	let deleted = false; // a DELETE ran in this process: the owner list no longer shows the repo
 	const github: ScrubGithub = {
 		identity: vi.fn(async () => ({ id: 42, fullName: "example-org/repo" })), // the live id is the new id
-		identityById: vi.fn(async (id: number) => (id === 11 ? { id: 11, fullName: "example-org/repo" } : undefined)),
+		runState: vi.fn(async () => ({ status: "completed", conclusion: "success" })),
 		maxIssueNumber: vi.fn(async () => 7),
 		destructionSet: vi.fn(async () => READ_SET()),
 		readSnapshot: vi.fn(async () => ({
@@ -151,11 +170,12 @@ function harness(seedState: ScrubState | undefined = scrubFixture([chainFixture(
 			orgSecretAccess: { actions: [], dependabot: [], variables: [] }
 		})),
 		allIssues: vi.fn(async () => ({ count: 0, lowest: undefined })),
+		pullCount: vi.fn(async () => 0),
 		issueNode: vi.fn(async () => ({ nodeId: "node-4", repoId: 11, createdAt: "2026-11-01T10:00:00Z" })),
 		issueNodeById: vi.fn(async () => ({ nodeId: "node-4", number: 4, repoDatabaseId: 2 })), // on holding (id 2)
 		transferIssueToHolding: vi.fn(async () => ({ nodeId: "n", number: 1 })),
-		transferNode: vi.fn(async (_nodeId: string, toRepoId: number) => {
-			expect(toRepoId).toBe(42); // the destination is the NEW repo, by id
+		transferNode: vi.fn(async (_nodeId: string, toRepoName: string) => {
+			expect(toRepoName).toBe("example-org/repo"); // the destination is the live repo at the chain's name
 			return { number: 1, fullName: "example-org/repo" };
 		}),
 		findTransferredIssue: vi.fn(async () => undefined),
@@ -170,11 +190,24 @@ function harness(seedState: ScrubState | undefined = scrubFixture([chainFixture(
 		createMilestone: vi.fn(async () => {}),
 		holdingIssues: vi.fn(async () => 0),
 		holdingMarker: vi.fn(async () => ({ sha: "m1", content: { scrubId: "scrub-1", tokenHash: hashToken("tok-1") } })),
+		// Round-DC: the owner-list coverage check's seams — the list sees the repo until a
+		// DELETE ran in this process (the fake's real semantics), and the token's login is
+		// not the repo's owner (the org route).
+		authenticatedLogin: vi.fn(async () => "scrub-bot"),
+		ownerRepoList: vi.fn(async () => (deleted ? [] : [{ id: 11, fullName: "example-org/repo" }])),
 		writeHoldingMarker: vi.fn(async () => {}),
 		deleteHoldingMarker: vi.fn(async () => {}),
-		repoDelete: vi.fn(async () => {}),
-		repoFacts: vi.fn(async () => ({ id: 42, fullName: "example-org/repo", private: true, createdAt: iso(T0) })),
-		quietRepo: vi.fn(async () => {}),
+		repoDelete: vi.fn(async () => {
+			deleted = true; // the owner list no longer shows the repo (round-DC)
+		}),
+		repoFacts: vi.fn(async () => ({ id: 42, fullName: "example-org/repo", private: true, createdAt: iso(T0), description: null })),
+		setRepoMeta: vi.fn(async () => {}),
+		setActionsPermissions: vi.fn(async () => undefined),
+		setRepoFeatures: vi.fn(async () => undefined),
+		setMergeSettings: vi.fn(async () => undefined),
+		setSecurityUpdates: vi.fn(async () => undefined),
+		setVulnerabilityAlerts: vi.fn(async () => undefined),
+		commitCount: vi.fn(async () => 0),
 		repoCreate: vi.fn(async () => ({ id: 42, fullName: "example-org/repo" })),
 		issueAt: vi.fn(async () => undefined), // every number is free: the walk proceeds
 		createIssue: vi.fn(async (_fullName: string, title: string) => ({ nodeId: `new-${title.slice(0, 8)}`, number: 1 })),
@@ -212,12 +245,19 @@ function harness(seedState: ScrubState | undefined = scrubFixture([chainFixture(
 		addSubIssue: vi.fn(async () => {}),
 		npmProvenance: vi.fn(async () => ({ provenance: false, packages: [] }))
 	};
-	const repoIds = { holdingId: 2, protectedIds: new Set([1, 2]) };
+	const repoIds = { holdingId: 2, protectedIds: new Set([1, 2]), scrubLogin: "repo-scrub" };
 	const service = new ScrubService(
 		store,
 		() => repoIds,
 		() => undefined,
-		{ gate, github, now: () => clock.t, sleep, holdingRepo: "example-org/holding" }
+		{
+			gate,
+			github,
+			now: () => clock.t,
+			sleep,
+			holdingRepo: "example-org/holding",
+			pacer
+		}
 	);
 	const caller = { user: "repo", connection: "c1a2b3c4d5e6f7a8" };
 	const call = (args: Record<string, unknown>, who: { user: string; connection?: string } = caller): Promise<unknown> =>
@@ -228,14 +268,14 @@ function harness(seedState: ScrubState | undefined = scrubFixture([chainFixture(
 	};
 	if (seedState !== undefined) seed(seedState);
 	const readState = (): ScrubState => readScrubFile(statePath).state;
-	return { dir, statePath, clock, store, sleep, gate, github, service, caller, call, seed, readState };
+	return { dir, statePath, clock, store, sleep, gate, github, service, caller, call, seed, readState, pacer };
 }
 
 const actionArgs = (over: Record<string, unknown> = {}): Record<string, unknown> => ({ scrubToken: "tok-1", ...over });
 
 /** Root's `resume <chain> --accept-shift` through the real store writer. */
-const resumeShift = (h: ReturnType<typeof harness>, chainName: string): void => {
-	const code = scrubCommand("resume", [chainName, "--accept-shift"], { otp: { statePath: join(h.dir, "otp.json") } } as never, {
+const resumeShift = async (h: ReturnType<typeof harness>, chainName: string): Promise<void> => {
+	const code = await scrubCommand("resume", [chainName, "--accept-shift"], { otp: { statePath: join(h.dir, "otp.json") } } as never, {
 		log: () => {},
 		error: (line: string) => {
 			throw new Error(line);
@@ -260,6 +300,131 @@ afterAll(() => {
 	rmSync(ROOT, { recursive: true, force: true });
 });
 
+describe("the pacer counts every upstream write (round-4 M-B)", () => {
+	/**
+	 * EVERY write member the flow can touch (round-5 M4): the wrapper covers the whole
+	 * set, so a GitHub write that runs without a pacer slot fails the test — not only the
+	 * nine this flow happens to exercise. The create leg is FIVE writes (the fixture is
+	 * already proven, so the POST never fires): the quieting's four and the restore.
+	 */
+	const WRITES = [
+		"writeHoldingMarker",
+		"deleteHoldingMarker",
+		"createIssue",
+		"deleteIssue",
+		"transferIssueToHolding",
+		"transferNode",
+		"repoCreate",
+		"repoDelete",
+		"setRepoMeta",
+		"setRepoFeatures",
+		"setDefaultBranch",
+		"setActionsPermissions",
+		"setSelectedActions",
+		"setSecurityUpdates",
+		"setVulnerabilityAlerts",
+		"setCustomProperties",
+		"createVariable",
+		"updateVariable",
+		"createEnvironment",
+		"createEnvironmentVariable",
+		"createDeploymentBranchPolicy",
+		"createWebhook",
+		"updateWebhook",
+		"addCollaborator",
+		"addTeam",
+		"grantOrgSecretRepo",
+		"dispatchWorkflow",
+		"createLabel",
+		"createMilestone",
+		"createHoldingLabel",
+		"createHoldingMilestone",
+		"addComment",
+		"setIssueBody",
+		"setCommentBody",
+		"setIssueState",
+		"setLabels",
+		"setMilestone",
+		"pinIssue",
+		"addSubIssue",
+		"setIssueType",
+		"lockIssue",
+		"setMergeSettings"
+	] as const;
+
+	it("every upstream write the driven actions make takes exactly one slot", async () => {
+		const pacer = new CountingPacer();
+		const h = harness(
+			scrubFixture([
+				chainFixture({
+					phase: "deleted",
+					delete: { attempted: iso(T0), confirmed: iso(T0) },
+					movedOut: { "node-1": { originalNumber: 1, resolution: "in-holding", createdAt: iso(T0) } },
+					snapshot: {
+						takenAt: iso(T0),
+						kinds: { labels: [], milestones: [] },
+						issueState: { "1": { locked: true, pinned: false, activeLockReason: "off-topic" } },
+						orgSecretAccess: { actions: [], dependabot: [], variables: [] }
+					}
+				})
+			]),
+			pacer
+		);
+		let writes = 0;
+		for (const name of WRITES) {
+			const original = h.github[name] as unknown as (...args: unknown[]) => Promise<unknown>;
+			(h.github[name] as unknown as ReturnType<typeof vi.fn>) = vi.fn(async (...args: unknown[]) => {
+				writes++;
+				return await original(...args);
+			});
+		}
+		// The create leg is five writes: the quieting's four and the description restore —
+		// the fixture is already proven, so there is no POST (round-5 X5), and the dead
+		// repoCreate/repoFacts mocks are gone (round-6 L2). The reads mocked below are not
+		// WRITES members, so no mockResolvedValue replaces a counting wrapper here.
+		(h.github.commitCount as ReturnType<typeof vi.fn>).mockResolvedValue(0);
+		(h.github.allIssues as ReturnType<typeof vi.fn>).mockResolvedValue({ count: 0, lowest: undefined });
+		(h.github.pullCount as ReturnType<typeof vi.fn>).mockResolvedValue(0);
+		await h.call(actionArgs({ action: "repo_create" }));
+		expect(h.readState().scrubs!["scrub-1"]!.chains[0]!.phase).toBe("created");
+		// The walk: a rebuild (two writes), a relink's lock (one), and a holding delete (one).
+		// The transfer out and the delete consume live earlier in the chain (the moved-out
+		// phase) and take their own slots there; their files' tests cover them.
+		(h.github.issueNode as ReturnType<typeof vi.fn>).mockResolvedValue({ nodeId: "node-1", repoId: 11, createdAt: iso(T0) });
+		await h.call(actionArgs({ action: "issue_rebuild", original_number: 1, title: "t", body: "b" })); // createIssue + writeHoldingMarker
+		await h.call(actionArgs({ action: "relink", original: 1, field: "lock" })); // lockIssue (round-7 L4)
+		await h.call(actionArgs({ action: "holding_delete", node: "node-1" })); // deleteIssue
+		// Every upstream write took exactly one pacer slot, and nothing else did.
+		expect(writes).toBeGreaterThan(0);
+		expect(pacer.acquires).toBe(writes);
+		expect(h.github.lockIssue).toHaveBeenCalledWith("example-org/repo", 1, "off-topic");
+	});
+
+	it("the settings restore's merge kind drives setMergeSettings with its own slot (round-7 L4)", async () => {
+		const pacer = new CountingPacer();
+		const h = harness(
+			scrubFixture([
+				chainFixture({
+					phase: "walked",
+					onboarding: { workflow: "org-onboarding.yml", repo: "org/tools", runId: 5, bound: true, dispatchedAt: iso(T0) },
+					snapshot: {
+						takenAt: iso(T0),
+						kinds: { labels: [], milestones: [], merge: { allow_squash_merge: true } },
+						issueState: {},
+						orgSecretAccess: { actions: [], dependabot: [], variables: [] }
+					}
+				})
+			]),
+			pacer
+		);
+		(h.github.runState as ReturnType<typeof vi.fn>).mockResolvedValue({ status: "completed", conclusion: "success" });
+		await h.call(actionArgs({ action: "settings_restore", kinds: ["merge"] }));
+		expect(h.github.setMergeSettings).toHaveBeenCalledWith("example-org/repo", { allow_squash_merge: true });
+		expect(h.github.writeHoldingMarker).toHaveBeenCalled(); // the restore records the kind in the marker (round-8 L-d)
+		expect(pacer.acquires).toBe(2); // the merge write and the restore's marker write, one slot each
+	});
+});
+
 describe("issue_transfer_back", () => {
 	it("transfers the next in-holding issue back, records it, and advances nextNumber", async () => {
 		const h = harness(
@@ -267,7 +432,7 @@ describe("issue_transfer_back", () => {
 		);
 		const out = (await h.call(actionArgs({ action: "issue_transfer_back", originalNumber: 1 }))) as { transferred: number; landed: number };
 		expect(out).toMatchObject({ transferred: 1, landed: 1 });
-		expect(h.github.transferNode).toHaveBeenCalledWith("node-1", 42); // to the NEW repo, by id
+		expect(h.github.transferNode).toHaveBeenCalledWith("node-1", "example-org/repo"); // to the live repo at the chain's name
 		const chain = h.readState().scrubs!["scrub-1"]!.chains[0]!;
 		expect(chain.movedOut["node-1"]).toMatchObject({ originalNumber: 1, resolution: "transferred-back", landedNumber: 1 });
 		expect(chain.nextNumber).toBe(2);
@@ -300,7 +465,8 @@ describe("issue_transfer_back", () => {
 			id: 900,
 			number: 1,
 			body: "the body",
-			createdAt: iso(T0 + 60_000)
+			createdAt: iso(T0 + 60_000),
+			author: "repo-scrub"
 		});
 		const out = (await h.call(actionArgs({ action: "issue_transfer_back", originalNumber: 1 }))) as { adopted: boolean; landed: number };
 		expect(out).toMatchObject({ adopted: true, landed: 1 });
@@ -328,7 +494,8 @@ describe("issue_transfer_back", () => {
 			id: 901,
 			number: 1,
 			body: "not ours",
-			createdAt: iso(T0 - 500_000)
+			createdAt: iso(T0 - 500_000),
+			author: "repo-scrub"
 		});
 		await expect(h.call(actionArgs({ action: "issue_transfer_back", originalNumber: 1 }))).rejects.toThrow(
 			/not ours \(a foreign issue took the number\)/
@@ -360,6 +527,41 @@ describe("issue_transfer_back", () => {
 });
 
 describe("issue_rebuild", () => {
+	it("the marker body never carries the chain's nonce, and a create attempt's nonce verifies no walk marker (round-3 PC answer B)", async () => {
+		const h = harness(scrubFixture([chainFixture({ movedOut: { "node-1": { originalNumber: 1, resolution: "in-holding" } } })]));
+		await h.call(actionArgs({ action: "issue_rebuild", original_number: 1, title: "t", body: "b" }));
+		const [, , body] = (h.github.createIssue as ReturnType<typeof vi.fn>).mock.calls[0]!;
+		// The body carries the authenticator, never the nonce it is keyed by.
+		expect(String(body)).not.toContain("nonce-1");
+		// A marker built with a CREATE ATTEMPT's nonce (a different secret) verifies
+		// nothing: the adoption refuses it as foreign.
+		const createNonce = "create-attempt-nonce-abcdef";
+		const fakeAuth = createHmac("sha256", createNonce).update(`rebuild|example-org/repo|1`).digest("hex").slice(0, 32);
+		const h2 = harness(
+			scrubFixture([
+				chainFixture({
+					movedOut: { "node-1": { originalNumber: 1, resolution: "in-holding" } },
+					// The create is PROVEN (its own nonce stays recorded as history); the walk
+					// marker is keyed by the chain's own nonce, not by any attempt's.
+					create: { attempted: iso(T0), confirmed: iso(T0), attempts: [{ at: iso(T0), nonce: createNonce }] }
+				})
+			])
+		);
+		(h2.github.issueAt as ReturnType<typeof vi.fn>).mockResolvedValue({
+			gone: false,
+			nodeId: "new-fake",
+			id: 908,
+			number: 1,
+			body: `<!-- repo-scrub rebuild example-org/repo 1 ${fakeAuth} -->`,
+			createdAt: iso(T0 + 60_000),
+			author: "repo-scrub"
+		});
+		await expect(h2.call(actionArgs({ action: "issue_rebuild", original_number: 1, title: "t", body: "b" }))).rejects.toThrow(
+			/not ours \(a foreign issue took the number\)/
+		);
+		expect(h2.readState().scrubs!["scrub-1"]!.chains[0]!.halt).toMatchObject({ kind: "foreign" });
+	});
+
 	it("creates the rebuild with the broker's marker (kind, chain, number, nonce) and records it", async () => {
 		const h = harness(scrubFixture([chainFixture({ movedOut: { "node-1": { originalNumber: 1, resolution: "in-holding" } } })]));
 		const out = (await h.call(actionArgs({ action: "issue_rebuild", original_number: 1, title: "the leak", body: "the body" }))) as {
@@ -368,7 +570,7 @@ describe("issue_rebuild", () => {
 		};
 		expect(out).toMatchObject({ rebuilt: 1, landed: 1 });
 		const [, , body] = (h.github.createIssue as ReturnType<typeof vi.fn>).mock.calls[0]!;
-		expect(String(body)).toContain("<!-- repo-scrub rebuild example-org/repo 1 nonce-1 -->");
+		expect(String(body)).toContain(`<!-- repo-scrub rebuild example-org/repo 1 ${markerAuth("rebuild", "example-org/repo", 1)} -->`);
 		const chain = h.readState().scrubs!["scrub-1"]!.chains[0]!;
 		expect(chain.rebuilt).toEqual({ "1": expect.stringContaining("new-") });
 		expect(chain.movedOut["node-1"]).toMatchObject({ originalNumber: 1, resolution: "rebuilt-pending", landedNumber: 1 }); // the original node
@@ -391,8 +593,9 @@ describe("issue_rebuild", () => {
 			nodeId: "new-adopted",
 			id: 902,
 			number: 1,
-			body: `the body\n\n<!-- repo-scrub rebuild example-org/repo 1 nonce-1 -->`,
-			createdAt: iso(T0 + 60_000)
+			body: `the body\n\n<!-- repo-scrub rebuild example-org/repo 1 ${markerAuth("rebuild", "example-org/repo", 1)} -->`,
+			createdAt: iso(T0 + 60_000),
+			author: "repo-scrub"
 		});
 		const out = (await h.call(actionArgs({ action: "issue_rebuild", original_number: 1, title: "t", body: "b" }))) as { adopted: boolean };
 		expect(out.adopted).toBe(true);
@@ -409,12 +612,51 @@ describe("issue_rebuild", () => {
 			id: 903,
 			number: 1,
 			body: `the body\n\n<!-- repo-scrub rebuild example-org/repo 1 FORGED-NONCE -->`,
-			createdAt: iso(T0 + 60_000)
+			createdAt: iso(T0 + 60_000),
+			author: "repo-scrub"
 		});
 		await expect(h2.call(actionArgs({ action: "issue_rebuild", original_number: 1, title: "t", body: "b" }))).rejects.toThrow(
 			/not ours \(a foreign issue took the number\)/
 		);
 		expect(h2.readState().scrubs!["scrub-1"]!.chains[0]!.halt).toMatchObject({ kind: "foreign" });
+	});
+
+	it("a marker copied from another KIND is not ours (round-4 L4): the authenticator is bound to the kind", async () => {
+		const h = harness(scrubFixture([chainFixture({ movedOut: { "node-1": { originalNumber: 1, resolution: "in-holding" } } })]));
+		// The body's SHAPE is a rebuild marker on #1 (the kind word matches, so the parse
+		// reaches the authenticator), but the authenticator is the VALID one computed for a
+		// PLACEHOLDER on #1, copied verbatim: only the HMAC compare can refuse this.
+		(h.github.issueAt as ReturnType<typeof vi.fn>).mockResolvedValue({
+			gone: false,
+			nodeId: "new-kind",
+			id: 907,
+			number: 1,
+			body: `the body\n\n<!-- repo-scrub rebuild example-org/repo 1 ${markerAuth("placeholder", "example-org/repo", 1)} -->`,
+			createdAt: iso(T0 + 60_000),
+			author: "repo-scrub"
+		});
+		await expect(h.call(actionArgs({ action: "issue_rebuild", original_number: 1, title: "t", body: "b" }))).rejects.toThrow(
+			/not ours \(a foreign issue took the number\)/
+		);
+		expect(h.readState().scrubs!["scrub-1"]!.chains[0]!.halt).toMatchObject({ kind: "foreign" });
+	});
+
+	it("a marker COPIED from another number is not ours (round-2 item 4): the authenticator is bound to the number", async () => {
+		const h = harness(scrubFixture([chainFixture({ movedOut: { "node-1": { originalNumber: 1, resolution: "in-holding" } } })]));
+		// The body carries a VALID authenticator — but computed for #2, pasted onto #1.
+		(h.github.issueAt as ReturnType<typeof vi.fn>).mockResolvedValue({
+			gone: false,
+			nodeId: "new-copied",
+			id: 904,
+			number: 1,
+			body: `the body\n\n<!-- repo-scrub rebuild example-org/repo 1 ${markerAuth("rebuild", "example-org/repo", 2)} -->`,
+			createdAt: iso(T0 + 60_000),
+			author: "repo-scrub"
+		});
+		await expect(h.call(actionArgs({ action: "issue_rebuild", original_number: 1, title: "t", body: "b" }))).rejects.toThrow(
+			/not ours \(a foreign issue took the number\)/
+		);
+		expect(h.readState().scrubs!["scrub-1"]!.chains[0]!.halt).toMatchObject({ kind: "foreign" });
 	});
 
 	it("a landed number that doesn't match halts with the rebuild's intent recorded", async () => {
@@ -436,7 +678,9 @@ describe("placeholder_create and placeholder_delete", () => {
 		// The broker sets the title (design §4c); the marker rides in the body.
 		const [, createdTitle, body] = (h.github.createIssue as ReturnType<typeof vi.fn>).mock.calls[0]!;
 		expect(createdTitle).toBe("placeholder for #1 (repo-scrub)");
-		expect(String(body)).toContain("<!-- repo-scrub placeholder example-org/repo 1 nonce-1 -->");
+		expect(String(body)).toContain(
+			`<!-- repo-scrub placeholder example-org/repo 1 ${markerAuth("placeholder", "example-org/repo", 1)} -->`
+		);
 		const chain = h.readState().scrubs!["scrub-1"]!.chains[0]!;
 		expect(chain.placeholders).toHaveLength(1);
 		expect(chain.nextNumber).toBe(2);
@@ -579,7 +823,7 @@ describe("comment_rebuild", () => {
 		};
 		expect(out).toMatchObject({ sourceComment: 77, commentId: 555 });
 		const [, , body] = (h.github.addComment as ReturnType<typeof vi.fn>).mock.calls[0]!;
-		expect(String(body)).toContain("<!-- repo-scrub comment example-org/repo 1 77 nonce-1 -->");
+		expect(String(body)).toContain(`<!-- repo-scrub comment example-org/repo 1 77 ${markerAuth("comment", "example-org/repo", 1, 77)} -->`);
 	});
 
 	it("comment_rebuild refuses without the original comment's id", async () => {
@@ -655,7 +899,8 @@ describe("relink", () => {
 			id: 933,
 			number: 3,
 			body: null,
-			createdAt: iso(T0)
+			createdAt: iso(T0),
+			author: "repo-scrub"
 		});
 		await h.call(actionArgs({ action: "relink", original: 1, field: "sub_issue", value: 2 }));
 		expect(h.github.addSubIssue).toHaveBeenCalledWith("example-org/repo", 2, 933); // the parent's landing, the child's id
@@ -828,14 +1073,15 @@ describe("a foreign halt and the accepted shift", () => {
 			id: 901,
 			number: 1,
 			body: "not ours",
-			createdAt: iso(T0 - 500_000)
+			createdAt: iso(T0 - 500_000),
+			author: "repo-scrub"
 		});
 		await expect(h.call(actionArgs({ action: "issue_transfer_back", originalNumber: 1 }))).rejects.toThrow(/not ours/);
 		let chain = h.readState().scrubs!["scrub-1"]!.chains[0]!;
 		expect(chain.halt).toMatchObject({ kind: "foreign", expected: 1, nodeId: "I_foreign" });
 		// Root accepts the shift: nextNumber moves past the foreign issue, offset +1.
 		expect(
-			scrubCommand("resume", ["example-org/repo", "--accept-shift"], { otp: { statePath: join(h.dir, "otp.json") } } as never, {
+			await scrubCommand("resume", ["example-org/repo", "--accept-shift"], { otp: { statePath: join(h.dir, "otp.json") } } as never, {
 				log: () => {},
 				error: () => {},
 				now: () => h.clock.t,
@@ -850,8 +1096,8 @@ describe("a foreign halt and the accepted shift", () => {
 		expect(chain.nextNumber).toBe(2); // past the foreign issue
 		expect(chain.offset).toBe(1);
 		// The walk now compares original + offset: #1 lands on #2, and the walk completes.
-		(h.github.transferNode as ReturnType<typeof vi.fn>).mockImplementation(async (nodeId: string, to: number) => {
-			expect(to).toBe(42);
+		(h.github.transferNode as ReturnType<typeof vi.fn>).mockImplementation(async (nodeId: string, to: string) => {
+			expect(to).toBe("example-org/repo"); // the live repo at the chain's name
 			return { number: nodeId === "node-1" ? 2 : 3, fullName: "example-org/repo" };
 		});
 		await h.call(actionArgs({ action: "issue_transfer_back", originalNumber: 1 })); // 1 + offset 1 = 2: lands 2
@@ -882,10 +1128,11 @@ describe("halt and resume", () => {
 			id: 901,
 			number: 1,
 			body: "not ours",
-			createdAt: iso(T0 - 500_000)
+			createdAt: iso(T0 - 500_000),
+			author: "repo-scrub"
 		});
 		await expect(h.call(actionArgs({ action: "issue_transfer_back", originalNumber: 1 }))).rejects.toThrow(/not ours/);
-		resumeShift(h, "example-org/repo");
+		await resumeShift(h, "example-org/repo");
 		let chain = h.readState().scrubs!["scrub-1"]!.chains[0]!;
 		expect(chain.offset).toBe(1);
 		// Second halt: a foreign issue at #2 (nextNumber 2 after the first resume).
@@ -895,10 +1142,11 @@ describe("halt and resume", () => {
 			id: 902,
 			number: 2,
 			body: "also not ours",
-			createdAt: iso(T0 - 500_000)
+			createdAt: iso(T0 - 500_000),
+			author: "repo-scrub"
 		});
 		await expect(h.call(actionArgs({ action: "issue_transfer_back", originalNumber: 1 }))).rejects.toThrow(/not ours/);
-		resumeShift(h, "example-org/repo");
+		await resumeShift(h, "example-org/repo");
 		chain = h.readState().scrubs!["scrub-1"]!.chains[0]!;
 		expect(chain.offset).toBe(2); // accumulated, not reset to 1
 		expect(chain.nextNumber).toBe(3);
@@ -917,7 +1165,7 @@ describe("halt and resume", () => {
 		(h.github.createIssue as ReturnType<typeof vi.fn>).mockResolvedValue({ nodeId: "ph-1", number: 2 });
 		await expect(h.call(actionArgs({ action: "placeholder_create" }))).rejects.toThrow(/landed on #2, not the expected #1/);
 		expect(h.readState().scrubs!["scrub-1"]!.chains[0]!.halt).toMatchObject({ kind: "shift", intent: "placeholder" });
-		resumeShift(h, "example-org/repo");
+		await resumeShift(h, "example-org/repo");
 		const chain = h.readState().scrubs!["scrub-1"]!.chains[0]!;
 		expect(chain.placeholders).toEqual(["ph-1"]); // recorded as a placeholder
 		expect(Object.values(chain.movedOut).some((m) => m.resolution === "in-holding" && m.originalNumber === 1)).toBe(false);
@@ -950,7 +1198,8 @@ describe("halt and resume", () => {
 			id: 933,
 			number: 2,
 			body: null,
-			createdAt: iso(T0 + 60_000)
+			createdAt: iso(T0 + 60_000),
+			author: "repo-scrub"
 		});
 		const out = (await h.call(actionArgs({ action: "issue_transfer_back", originalNumber: 2 }))) as { adopted: boolean; phase: string };
 		expect(out).toMatchObject({ adopted: true, phase: "walked" });
@@ -981,10 +1230,15 @@ describe("halt and resume", () => {
 		};
 		expect(first).toMatchObject({ commentId: 555 });
 		const [, , firstBody] = (h.github.addComment as ReturnType<typeof vi.fn>).mock.calls[0]!;
-		expect(String(firstBody)).toContain("<!-- repo-scrub comment example-org/repo 1 42 nonce-1 -->");
+		expect(String(firstBody)).toContain(
+			`<!-- repo-scrub comment example-org/repo 1 42 ${markerAuth("comment", "example-org/repo", 1, 42)} -->`
+		);
 		// The POST's outcome was uncertain: the comment landed. The retry sees it and adopts.
 		(h.github.issueComments as ReturnType<typeof vi.fn>).mockResolvedValue([
-			{ id: 555, body: "the comment\n\n<!-- repo-scrub comment example-org/repo 1 42 nonce-1 -->" }
+			{
+				id: 555,
+				body: `the comment\n\n<!-- repo-scrub comment example-org/repo 1 42 ${markerAuth("comment", "example-org/repo", 1, 42)} -->`
+			}
 		]);
 		(h.github.addComment as ReturnType<typeof vi.fn>).mockClear();
 		const retry = (await h.call(actionArgs({ action: "comment_rebuild", issue_number: 1, comment: 42, body: "the comment" }))) as {
@@ -1009,7 +1263,10 @@ describe("halt and resume", () => {
 		// prefix, and only the full marker (ending `<n> <id> <nonce> -->`) identifies a
 		// comment's own retry.
 		(h.github.issueComments as ReturnType<typeof vi.fn>).mockResolvedValue([
-			{ id: 555, body: "the comment\n\n<!-- repo-scrub comment example-org/repo 1 123 nonce-1 -->" }
+			{
+				id: 555,
+				body: `the comment\n\n<!-- repo-scrub comment example-org/repo 1 123 ${markerAuth("comment", "example-org/repo", 1, 123)} -->`
+			}
 		]);
 		(h.github.addComment as ReturnType<typeof vi.fn>).mockResolvedValueOnce({ id: 556 });
 		const out = (await h.call(actionArgs({ action: "comment_rebuild", issue_number: 1, comment: 12, body: "the comment" }))) as {
@@ -1029,7 +1286,10 @@ describe("halt and resume", () => {
 		]);
 		const h = harness(state);
 		(h.github.issueComments as ReturnType<typeof vi.fn>).mockResolvedValue([
-			{ id: 555, body: "the same text\n\n<!-- repo-scrub comment example-org/repo 1 42 nonce-1 -->" }
+			{
+				id: 555,
+				body: `the same text\n\n<!-- repo-scrub comment example-org/repo 1 42 ${markerAuth("comment", "example-org/repo", 1, 42)} -->`
+			}
 		]);
 		(h.github.addComment as ReturnType<typeof vi.fn>).mockResolvedValueOnce({ id: 556 });
 		const out = (await h.call(actionArgs({ action: "comment_rebuild", issue_number: 1, comment: 43, body: "the same text" }))) as {
@@ -1209,8 +1469,8 @@ describe("the walked transition", () => {
 			])
 		);
 		const landings: Record<string, number> = { "node-2": 2, "node-3": 3 };
-		(h.github.transferNode as ReturnType<typeof vi.fn>).mockImplementation(async (nodeId: string, to: number) => {
-			expect(to).toBe(42);
+		(h.github.transferNode as ReturnType<typeof vi.fn>).mockImplementation(async (nodeId: string, to: string) => {
+			expect(to).toBe("example-org/repo"); // the live repo at the chain's name
 			return { number: landings[nodeId]!, fullName: "example-org/repo" };
 		});
 		// #1 was a PR: a placeholder holds its number, and the walk moves past it.
@@ -1298,7 +1558,8 @@ describe("the walk's claims and recovery", () => {
 			id: 900,
 			number: 1,
 			body: "x",
-			createdAt: iso(T0)
+			createdAt: iso(T0),
+			author: "repo-scrub"
 		});
 		const out = (await h.call(actionArgs({ action: "issue_transfer_back", originalNumber: 1 }))) as { adopted: boolean };
 		expect(out).toMatchObject({ adopted: true });
@@ -1323,7 +1584,8 @@ describe("the walk's claims and recovery", () => {
 			id: 900,
 			number: 1,
 			body: "x",
-			createdAt: iso(T0)
+			createdAt: iso(T0),
+			author: "repo-scrub"
 		});
 		await expect(h.call(actionArgs({ action: "issue_rebuild", original_number: 1, title: "t", body: "b" }))).rejects.toThrow(
 			/claimed by an in-flight transfer-back call/
@@ -1340,7 +1602,7 @@ describe("the walk's claims and recovery", () => {
 				})
 			])
 		);
-		const code = scrubCommand("resolve", ["example-org/repo", "claim"], { otp: { statePath: join(h.dir, "otp.json") } } as never, {
+		const code = await scrubCommand("resolve", ["example-org/repo", "claim"], { otp: { statePath: join(h.dir, "otp.json") } } as never, {
 			log: () => {},
 			error: (line: string) => {
 				throw new Error(line);
@@ -1440,7 +1702,7 @@ describe("the walk's claims and recovery", () => {
 			}
 		});
 		const h = harness(scrubFixture([finished, live]));
-		resumeShift(h, "example-org/repo"); // no "not halted" error: the live chain was found, not the finished one
+		await resumeShift(h, "example-org/repo"); // no "not halted" error: the live chain was found, not the finished one
 		const chains = h.readState().scrubs!["scrub-1"]!.chains;
 		expect(chains[0]!.phase).toBe("finished"); // the finished chain was left alone
 		expect(chains[1]!.halt).toBeNull(); // the live chain's halt was cleared by the resume
@@ -1453,7 +1715,7 @@ describe("the walk's claims and recovery", () => {
 		);
 		let failed = "";
 		try {
-			resumeShift(h2, "example-org/repo");
+			await resumeShift(h2, "example-org/repo");
 		} catch (err) {
 			failed = (err as Error).message;
 		}
@@ -1467,7 +1729,7 @@ describe("the walk's claims and recovery", () => {
 			holding: ["node-9"]
 		});
 		const h = harness(scrubFixture([finished, live]));
-		const code = scrubCommand(
+		const code = await scrubCommand(
 			"resolve",
 			["example-org/repo", "node-9", "--adopted", "node-9b"],
 			{ otp: { statePath: join(h.dir, "otp.json") } } as never,
@@ -1487,5 +1749,44 @@ describe("the walk's claims and recovery", () => {
 		const chains = h.readState().scrubs!["scrub-1"]!.chains;
 		expect(chains[0]!.movedOut["pending:node-9"]).toBeDefined(); // the finished chain was left alone
 		expect(chains[1]!.movedOut["node-9b"]).toMatchObject({ resolution: "in-holding" }); // the live chain resolved
+	});
+});
+
+describe("the adoption's author check (round-3 item 1)", () => {
+	it("a pasted copy of the REAL marker on a squatter's issue is not adopted: the author must be the scrub PAT", async () => {
+		const h = harness(scrubFixture([chainFixture({ movedOut: { "node-1": { originalNumber: 1, resolution: "in-holding" } } })]));
+		// The body carries this chain's VALID marker for #1 (copied from the real rebuild,
+		// which landed somewhere else) and it is fresh enough — but the issue is the
+		// squatter's, not the scrub PAT's: the author refuses the adoption.
+		(h.github.issueAt as ReturnType<typeof vi.fn>).mockResolvedValue({
+			gone: false,
+			nodeId: "new-squatted",
+			id: 905,
+			number: 1,
+			body: `the body\n\n<!-- repo-scrub rebuild example-org/repo 1 ${markerAuth("rebuild", "example-org/repo", 1)} -->`,
+			createdAt: iso(T0 + 60_000),
+			author: "squatter"
+		});
+		await expect(h.call(actionArgs({ action: "issue_rebuild", original_number: 1, title: "t", body: "b" }))).rejects.toThrow(
+			/not ours \(a foreign issue took the number\)/
+		);
+		expect(h.readState().scrubs!["scrub-1"]!.chains[0]!.halt).toMatchObject({ kind: "foreign", nodeId: "new-squatted" });
+		expect(h.github.createIssue).not.toHaveBeenCalled();
+	});
+
+	it("the scrub PAT's own issue with the right marker adopts; an unresolved login never does", async () => {
+		const h = harness(scrubFixture([chainFixture({ movedOut: { "node-1": { originalNumber: 1, resolution: "in-holding" } } })]));
+		(h.github.issueAt as ReturnType<typeof vi.fn>).mockResolvedValue({
+			gone: false,
+			nodeId: "new-ours",
+			id: 906,
+			number: 1,
+			body: `the body\n\n<!-- repo-scrub rebuild example-org/repo 1 ${markerAuth("rebuild", "example-org/repo", 1)} -->`,
+			createdAt: iso(T0 + 60_000),
+			author: "repo-scrub"
+		});
+		const out = (await h.call(actionArgs({ action: "issue_rebuild", original_number: 1, title: "t", body: "b" }))) as { adopted: boolean };
+		expect(out.adopted).toBe(true);
+		expect(h.readState().scrubs!["scrub-1"]!.chains[0]!.rebuilt["1"]).toBe("new-ours");
 	});
 });

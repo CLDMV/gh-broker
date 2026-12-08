@@ -21,13 +21,17 @@
  */
 
 import { describe, it, expect, vi, beforeEach, afterEach, afterAll } from "vitest";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { dirname, join } from "node:path";
 import { loadConfig } from "../src/config.ts";
 import { parseConfigLib, parseScrubConfig, SCRUB_DEFAULTS } from "../src/core/config.ts";
 import { DEFAULT_DISABLED, isEnabled, unavailableReason } from "../src/core/availability.ts";
 import { isGated } from "../src/core/otp-policy.ts";
 import { cheapScrubProblem, createScrub } from "../src/scrub/setup.ts";
+import { readScrubFile } from "../src/scrub/store.ts";
+import { writeScrubFile } from "../src/cli/scrub.ts";
+import { hashToken } from "../src/scrub/reservations.ts";
+import { emptyScrubState } from "../src/scrub/types.ts";
 import { repoIdentity, splitFullName } from "../src/core/verbs/scrub/repo-id.ts";
 import { daemonCatalog } from "../src/server.ts";
 
@@ -214,11 +218,96 @@ describe("the scrub availability facts", () => {
 		expect(cheapScrubProblem(config(), different)).toBeUndefined();
 	});
 
+	it("a store write that throws at startup leaves scrub unavailable, and the rest of the broker starts (should-fix 3)", async () => {
+		// The state file pre-holds a live grant; the store FOLDER is made read-only, so the
+		// awaited revocation's write throws — the failure is caught and scrub comes up
+		// UNAVAILABLE with the reason, while createScrub still resolves (the broker starts).
+		const cfg = wiredConfig();
+		const stateDir = dirname(cfg.otp.statePath);
+		const statePath = join(stateDir, "scrub-state.json");
+		writeScrubFile(
+			statePath,
+			{
+				...emptyScrubState(Date.now()),
+				grants: [
+					{
+						grantId: "grant-1",
+						step: "delete",
+						scrubId: "scrub-1",
+						session: "sess-1",
+						connectionId: "c1a2b3c4d5e6f7a8",
+						tokenHash: hashToken("tok-1"),
+						createdAt: new Date(Date.now() - 60_000).toISOString(),
+						expiresAt: new Date(Date.now() + 86_400_000).toISOString(),
+						agent: "repo",
+						items: []
+					}
+				]
+			},
+			{ uid: process.getuid!(), gid: process.getgid!() }
+		);
+		// The store's own folders must pre-exist (the constructor creates the archive and
+		// chmods it): only the STATE WRITE is what fails — the temp file cannot be created
+		// in a 0500 folder.
+		mkdirSync(join(stateDir, "archive"), { recursive: true });
+		chmodSync(stateDir, 0o500); // read + execute only: the write's temp file cannot be created
+		try {
+			const wiring = await createScrub(
+				cfg,
+				secrets({ "cred:scrub-pat": true, "cred:scrub-seed": true }, { "cred:scrub-seed": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA" }),
+				resolver({ "example-org/infra": 1, "example-org/scrub-holding": 2 }),
+				{ resolveLogin: async () => "repo-scrub" }
+			);
+			expect(wiring.service).toBeUndefined(); // scrub is down
+			expect(wiring.problem()).toMatch(/refused the startup grant revocation/);
+		} finally {
+			chmodSync(stateDir, 0o700); // the sweep must be able to remove the folder
+		}
+	});
+
+	it("the awaited startup revocation ends every live grant with the design's value (SF8)", async () => {
+		// The state file pre-holds a live grant; createScrub's awaited revocation marks it
+		// `connection` before anything reads.
+		const cfg = wiredConfig();
+		const statePath = join(dirname(cfg.otp.statePath), "scrub-state.json");
+		writeScrubFile(
+			statePath,
+			{
+				...emptyScrubState(Date.parse("2026-12-01T12:00:00.000Z")),
+				grants: [
+					{
+						grantId: "grant-1",
+						step: "delete",
+						scrubId: "scrub-1",
+						session: "sess-1",
+						connectionId: "c1a2b3c4d5e6f7a8",
+						tokenHash: hashToken("tok-1"),
+						createdAt: new Date(Date.now() - 60_000).toISOString(),
+						expiresAt: new Date(Date.now() + 86_400_000).toISOString(),
+						agent: "repo",
+						items: []
+					}
+				]
+			},
+			{ uid: process.getuid!(), gid: process.getgid!() }
+		);
+		const wiring = await createScrub(
+			cfg,
+			secrets({ "cred:scrub-pat": true, "cred:scrub-seed": true }, { "cred:scrub-seed": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA" }),
+			resolver({ "example-org/infra": 1, "example-org/scrub-holding": 2 }),
+			{ resolveLogin: async () => "repo-scrub" }
+		);
+		const state = readScrubFile(statePath).state;
+		expect(state.grants[0]!.revoked).toBe("connection");
+		void wiring;
+	});
+
 	it("the wiring serves a service whose availability says resolving until the ids settle", async () => {
-		const wiring = createScrub(
+		const wiring = await createScrub(
 			wiredConfig(),
 			secrets({ "cred:scrub-pat": true, "cred:scrub-seed": true }, { "cred:scrub-seed": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA" }),
-			resolver({ "example-org/infra": 1, "example-org/scrub-holding": 2 })
+			resolver({ "example-org/infra": 1, "example-org/scrub-holding": 2 }),
+			{ resolveLogin: async () => "repo-scrub" }
 		);
 		expect(wiring.service).toBeDefined();
 		expect(wiring.problem()).toBe("resolving repo ids");
@@ -232,29 +321,47 @@ describe("the scrub availability facts", () => {
 
 	it("the wiring resolves the repos in parallel and names every unresolved one", async () => {
 		const resolve = resolver({ "example-org/infra": 12, "example-org/scrub-holding": undefined });
-		const wiring = createScrub(
+		const wiring = await createScrub(
 			wiredConfig(),
 			secrets({ "cred:scrub-pat": true, "cred:scrub-seed": true }, { "cred:scrub-seed": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA" }),
-			resolve
+			resolve,
+			{ resolveLogin: async () => "repo-scrub" }
 		);
 		await wiring.settleIds();
 		expect(wiring.problem()).toMatch(/could not be resolved to repo ids: example-org\/scrub-holding, example-org\/scrub-holding/);
 		expect(resolve).toHaveBeenCalledTimes(3); // both protectedRepos entries and the holding repo
 		const failing = resolver({}, ["example-org/infra"]);
-		const failingWiring = createScrub(
+		const failingWiring = await createScrub(
 			wiredConfig(),
 			secrets({ "cred:scrub-pat": true, "cred:scrub-seed": true }, { "cred:scrub-seed": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA" }),
-			failing
+			failing,
+			{ resolveLogin: async () => "repo-scrub" }
 		);
 		await failingWiring.settleIds();
 		expect(failingWiring.problem()).toMatch(/example-org\/infra, example-org\/scrub-holding/);
 	});
 
-	it("the startup path lists scrub while the ids resolve, refuses calls, and accepts them after the settle", async () => {
-		const wiring = createScrub(
+	it("a scrub credential whose login cannot be resolved leaves scrub unavailable — the adoption needs it", async () => {
+		const wiring = await createScrub(
 			wiredConfig(),
 			secrets({ "cred:scrub-pat": true, "cred:scrub-seed": true }, { "cred:scrub-seed": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA" }),
-			resolver({ "example-org/infra": 1, "example-org/scrub-holding": 2 })
+			resolver({ "example-org/infra": 1, "example-org/scrub-holding": 2 }),
+			{ resolveLogin: async () => undefined }
+		);
+		await wiring.settleIds();
+		expect(wiring.problem()).toMatch(/the scrub credential's GitHub login could not be resolved/);
+		await expect(wiring.service!.handle({ action: "help" }, { user: "repo" })).resolves.toBeTruthy();
+		await expect(wiring.service!.handle({ action: "session_status" }, { user: "repo" })).rejects.toThrow(
+			/unavailable right now: the scrub credential's GitHub login could not be resolved/
+		);
+	});
+
+	it("the startup path lists scrub while the ids resolve, refuses calls, and accepts them after the settle", async () => {
+		const wiring = await createScrub(
+			wiredConfig(),
+			secrets({ "cred:scrub-pat": true, "cred:scrub-seed": true }, { "cred:scrub-seed": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA" }),
+			resolver({ "example-org/infra": 1, "example-org/scrub-holding": 2 }),
+			{ resolveLogin: async () => "repo-scrub" }
 		);
 		// The catalog's listing decision is the STATIC check only: while the ids are still
 		// resolving, scrub is listed (buildCatalog would keep it).
@@ -273,10 +380,11 @@ describe("the scrub availability facts", () => {
 	});
 
 	it("after a failed resolution scrub stays listed but every call but help refuses, naming the reason", async () => {
-		const wiring = createScrub(
+		const wiring = await createScrub(
 			wiredConfig(),
 			secrets({ "cred:scrub-pat": true, "cred:scrub-seed": true }, { "cred:scrub-seed": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA" }),
-			resolver({}, ["example-org/infra"])
+			resolver({}, ["example-org/infra"]),
+			{ resolveLogin: async () => "repo-scrub" }
 		);
 		const rule = { name: "scrub", mode: "write" as const, enabled: true };
 		const capability = { has: () => true, otpProblem: () => undefined, scrubProblem: wiring.listingProblem };
@@ -295,10 +403,11 @@ describe("the scrub availability facts", () => {
 		const dir = mkdtempSync(join(ROOT, `wiring-`));
 		const cfg = config({ cooldownSeconds: 300 });
 		cfg.otp.statePath = join(dir, "otp-state.json");
-		const wiring = createScrub(
+		const wiring = await createScrub(
 			cfg,
 			secrets({ "cred:scrub-pat": true, "cred:scrub-seed": true }, { "cred:scrub-seed": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA" }),
-			resolver({ "example-org/infra": 1, "example-org/scrub-holding": 2 })
+			resolver({ "example-org/infra": 1, "example-org/scrub-holding": 2 }),
+			{ resolveLogin: async () => "repo-scrub" }
 		);
 		await wiring.settleIds();
 		expect(wiring.problem()).toBeUndefined();
@@ -312,10 +421,11 @@ describe("the scrub availability facts", () => {
 		writeFileSync(blocked, "not a folder");
 		const blockedCfg = config();
 		blockedCfg.otp.statePath = join(blocked, "otp-state.json");
-		const blockedWiring = createScrub(
+		const blockedWiring = await createScrub(
 			blockedCfg,
 			secrets({ "cred:scrub-pat": true, "cred:scrub-seed": true }, { "cred:scrub-seed": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA" }),
-			resolver({ "example-org/infra": 1, "example-org/scrub-holding": 2 })
+			resolver({ "example-org/infra": 1, "example-org/scrub-holding": 2 }),
+			{ resolveLogin: async () => "repo-scrub" }
 		);
 		await blockedWiring.settleIds();
 		expect(blockedWiring.problem()).toMatch(/state folder could not be created/);
@@ -347,7 +457,7 @@ describe("the startup catalog wiring", () => {
 
 	it("lists scrub on the static facts while the ids resolve, and serves it per agent", async () => {
 		const dir = mkdtempSync(join(ROOT, "startup-catalog-"));
-		const wiring = createScrub(
+		const wiring = await createScrub(
 			{ scrub: { ...VALID }, otp: { seed: "cred:otp-seed", statePath: join(dir, "otp-state.json") } } as any,
 			catalogSecrets(),
 			idResolver({ "example-org/infra": 1, "example-org/scrub-holding": 2 })

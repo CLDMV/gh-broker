@@ -23,17 +23,42 @@
 
 import type { Octokit } from "@octokit/core";
 import { req, withSignal } from "./rest.ts";
+import { errStatus, isRecord } from "./rest.ts";
 
 /** The marker file's path on the holding repo's default branch. */
 export const HOLDING_MARKER = "SCRUB-LOCK.json";
 
 /** The marker's content — never the scrub token (the hash is not the token). */
+/** The marker's shape as the lock reads it: every field the readers touch is
+ * validated, so a mistyped marker reads as absent (fail closed). */
+export function isHoldingMarker(v: unknown): v is HoldingMarker {
+	if (!isRecord(v) || typeof v.scrubId !== "string" || !v.scrubId) return false;
+	if (v.tokenHash !== undefined && typeof v.tokenHash !== "string") return false;
+	if (v.user !== undefined && typeof v.user !== "string") return false;
+	if (v.acquiredAt !== undefined && typeof v.acquiredAt !== "string") return false;
+	if (
+		v.chains !== undefined &&
+		(!Array.isArray(v.chains) ||
+			!v.chains.every(
+				(c) =>
+					isRecord(c) &&
+					typeof c.repo === "string" &&
+					typeof c.phase === "string" &&
+					// The chain id rides since the merge keyed by it (round-3 item 7); a marker
+					// written before it carries none, and the merge falls back to the name.
+					(c.id === undefined || typeof c.id === "number")
+			))
+	)
+		return false;
+	return true;
+}
+
 export interface HoldingMarker {
 	scrubId: string;
 	/** SHA-256 of the holder's scrub token: the lock is recognised by it (design #291 §4a). */
 	tokenHash?: string;
 	user?: string;
-	chains?: Array<{ repo: string; phase: string }>;
+	chains?: Array<{ repo: string; phase: string; /** The chain's old id: the merge's key (round-3 item 7). */ id?: number }>;
 	acquiredAt?: string;
 }
 
@@ -94,11 +119,11 @@ export async function readHoldingMarker(
 		// submodule): narrow to the file shape by its discriminant.
 		const file = Array.isArray(res.data) ? undefined : res.data.type === "file" ? res.data : undefined;
 		if (!file || typeof file.content !== "string") return undefined;
-		const parsed = JSON.parse(Buffer.from(file.content, "base64").toString("utf8")) as HoldingMarker;
-		if (!parsed || typeof parsed.scrubId !== "string" || !parsed.scrubId) return undefined;
+		const parsed: unknown = JSON.parse(Buffer.from(file.content, "base64").toString("utf8"));
+		if (!isHoldingMarker(parsed)) return undefined;
 		return { sha: file.sha, content: parsed };
 	} catch (err) {
-		if ((err as { status?: number }).status === 404) return undefined;
+		if (errStatus(err) === 404) return undefined;
 		throw err;
 	}
 }

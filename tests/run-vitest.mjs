@@ -19,11 +19,38 @@
  * blob-per-file + `--mergeReports` strategy so a single process never holds
  * coverage for the whole suite.
  */
+import { execFileSync } from "node:child_process";
+import { readdirSync, statSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { run } from "@cldmv/vitest-runner";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+
+/** The newest modification time of any file under `dir` (0 when it has none). */
+function newestMtime(dir) {
+	let newest = 0;
+	for (const entry of readdirSync(dir, { withFileTypes: true, recursive: true })) {
+		if (entry.isFile()) newest = Math.max(newest, statSync(path.join(entry.parentPath, entry.name)).mtimeMs);
+	}
+	return newest;
+}
+
+// The daemon tests spawn the compiled broker (dist/index.mjs), so dist/ has to exist and
+// match src/ before any test file starts. Building here, once, in the parent process keeps
+// the per-file test processes from racing each other over dist/. CI runs the tests before
+// its own build step, and a local dist/ left over from an older checkout would run old code.
+const entry = path.join(root, "dist", "index.mjs");
+let built = 0;
+try {
+	built = statSync(entry).mtimeMs;
+} catch {
+	/* no dist/ yet */
+}
+if (built < newestMtime(path.join(root, "src"))) {
+	console.log("dist/ is missing or older than src/; building it first (node scripts/build.mjs)");
+	execFileSync(process.execPath, [path.join(root, "scripts", "build.mjs")], { cwd: root, stdio: "inherit" });
+}
 const argv = process.argv.slice(2);
 
 const delimiter = argv.indexOf("--");

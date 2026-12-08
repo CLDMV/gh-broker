@@ -215,6 +215,22 @@ export function nodeSourceDeps(log: (m: string) => void): NodeSourceDeps {
 export function realDeps(): CliDeps {
 	let store: ReturnType<typeof stateStore> | undefined;
 	const states = (): ReturnType<typeof stateStore> => (store ??= stateStore({ uid: requireUid(SVC), gid: requireGid(SVC) }));
+	/** The scrub GitHub client root's commands use (lock-clear's live count and the
+	 * marker read/write), built lazily from the config's scrub credential. */
+	async function scrubGithubForRoot(): Promise<import("../scrub/github.ts").ScrubGithub> {
+		const { loadSecretStore } = await import("../secrets.ts");
+		const { Octokit } = await import("@octokit/core");
+		const { scrubGithub } = await import("../scrub/github.ts");
+		const cfg: ConfigLayer = JSON.parse(readFileSync(configPath(), "utf8"));
+		if (!cfg.scrub?.credential || !cfg.scrub?.holdingRepo)
+			throw new Error("config.scrub needs its credential and holdingRepo — the scrub credential is required");
+		const scrub = cfg.scrub as { credential: string; holdingRepo: string };
+		const secrets = loadSecretStore(cfg as never);
+		return scrubGithub(() => new Octokit({ auth: secrets.resolve(scrub.credential) }), scrub.holdingRepo, {
+			timeoutMs: Number(process.env.GH_BROKER_SCRUB_TIMEOUT_MS ?? 10_000)
+		});
+	}
+
 	return {
 		log: (m) => console.log(m),
 		error: (m) => console.error(m),
@@ -261,20 +277,10 @@ export function realDeps(): CliDeps {
 		readArchive: (path) => readFileSync(path, "utf8"),
 		// lock-clear's live holding count (design #291 §8): the same read lock_release does,
 		// over the scrub credential, through the same seam the daemon uses.
-		holdingIssueCount: async () => {
-			const { loadSecretStore } = await import("../secrets.ts");
-			const { Octokit } = await import("@octokit/core");
-			const { scrubGithub } = await import("../scrub/github.ts");
-			const cfg: ConfigLayer = JSON.parse(readFileSync(configPath(), "utf8"));
-			if (!cfg.scrub?.credential || !cfg.scrub?.holdingRepo)
-				throw new Error("config.scrub needs its credential and holdingRepo — the live holding count needs the scrub credential");
-			const scrub = cfg.scrub as { credential: string; holdingRepo: string };
-			const secrets = loadSecretStore(cfg as never);
-			const gh = scrubGithub(() => new Octokit({ auth: secrets.resolve(scrub.credential) }), scrub.holdingRepo, {
-				timeoutMs: Number(process.env.GH_BROKER_SCRUB_TIMEOUT_MS ?? 10_000)
-			});
-			return gh.holdingIssues();
-		},
+		holdingIssueCount: async () => (await scrubGithubForRoot()).holdingIssues(),
+		holdingMarkerRead: async () => (await scrubGithubForRoot()).holdingMarker(),
+		holdingMarkerWrite: async (content, sha) => (await scrubGithubForRoot()).writeHoldingMarker(content, sha),
+		identity: async (fullName) => (await scrubGithubForRoot()).identity(fullName) ?? undefined,
 		storeSeed: (cfg, name, seed) => {
 			const secrets = cfg.secrets?.path || process.env.GH_BROKER_SECRETS || join(configDir(), "secrets.json");
 			const gid = requireGid(SVC);

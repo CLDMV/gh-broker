@@ -95,14 +95,14 @@ describe("otp unlock", () => {
 
 	it("clears one user's hard lock, leaves the others, spends recent codes and audits it", async () => {
 		const other = { ...emptyUser(), failures: 1 };
-		const { d, out } = makeDeps({ readState: () => stateWith({ repo: hard, glmtest: other }) });
+		const { d, out } = makeDeps({ readState: () => stateWith({ repo: hard, "other-user": other }) });
 		expect(await otpCommand("unlock", ["repo"], config, d)).toBe(0);
 		// The spend now covers the scrub seed's marker too (design #291 §2), so the written
 		// state carries the scrub half with it.
 		expect(d.writeState).toHaveBeenCalledWith("/var/lib/gh-broker/otp-state.json", {
 			version: 1,
 			lastAcceptedStep: STEP,
-			users: { glmtest: other },
+			users: { "other-user": other },
 			scrub: { lastAcceptedStep: STEP, users: {} }
 		});
 		expect(out[0]).toBe(
