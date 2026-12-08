@@ -31,6 +31,7 @@ import {
 	gqlOptional,
 	gqlString,
 	GraphqlReadError,
+	recordOf,
 	req,
 	withSignal,
 	type Endpoints
@@ -1045,8 +1046,9 @@ export function scrubGithub(octokit: () => Octokit, holdingRepo: string, opts: {
 						: typeof viaDiscussion === "object" && viaDiscussion !== null
 							? viaDiscussion
 							: { owner: gqlOptional(record, "owner"), name: gqlOptional(record, "name") };
-				const repo = typeof repository === "object" && repository !== null ? (repository as Record<string, unknown>) : undefined;
-				const login = gqlOptional(gqlOptional(repo, "owner") as Record<string, unknown> | undefined, "login");
+				const repo = recordOf(repository);
+				const ownerRecord = repo ? recordOf(gqlOptional(repo, "owner")) : undefined;
+				const login = ownerRecord ? gqlOptional(ownerRecord, "login") : undefined;
 				const name = gqlOptional(repo, "name");
 				if (typeof login !== "string" || typeof name !== "string") return null;
 				return `${login}/${name}`.toLowerCase();
