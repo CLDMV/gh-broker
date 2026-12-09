@@ -184,6 +184,8 @@ describe("the crash test (design #291 §9)", () => {
 				await awaitSockets(daemon2);
 				const client2 = new SocketClient();
 				await client2.connect(daemon2.sockets.repo);
+				// The restarted daemon resolves repo ids in the background; every scrub call refuses until that lands.
+				await awaitScrubReady(client2);
 				const { state: afterState, chain: afterChain } = chainOf(c.dir);
 				// The session is live on disk: the phase, the session row and the snapshot all
 				// survived (the write landed before the hook); the reservation was consumed by
@@ -276,6 +278,8 @@ describe("the crash test (design #291 §9)", () => {
 			await awaitSockets(daemon2);
 			const client2 = new SocketClient();
 			await client2.connect(daemon2.sockets.repo);
+			// The restarted daemon resolves repo ids in the background; every scrub call refuses until that lands.
+			await awaitScrubReady(client2);
 			// The open chain's spent reservation holds the slot until its expiry, then the
 			// cooldown runs — the reserve retries until the slot frees (1 s in the harness).
 			let step;
@@ -451,6 +455,8 @@ describe("the crash test (design #291 §9)", () => {
 					await awaitSockets(daemon2);
 					const client2 = new SocketClient();
 					await client2.connect(daemon2.sockets.repo);
+					// The restarted daemon resolves repo ids in the background; every scrub call refuses until that lands.
+					await awaitScrubReady(client2);
 					const after = await call(client2, "batch_draw", {
 						grantId,
 						owner: "example-org",
@@ -545,6 +551,8 @@ describe("the crash test (design #291 §9)", () => {
 				await awaitSockets(daemon2);
 				const client2 = new SocketClient();
 				await client2.connect(daemon2.sockets.repo);
+				// The restarted daemon resolves repo ids in the background; every scrub call refuses until that lands.
+				await awaitScrubReady(client2);
 				const { state, chain } = chainOf(c.dir);
 				expect(fieldsOf(state, chain)).toEqual(fieldsOf(before.state, before.chain));
 				// The retry lands the transfer (the held read answers now).
@@ -596,6 +604,8 @@ describe("the crash test (design #291 §9)", () => {
 					await awaitSockets(daemon2);
 					const client2 = new SocketClient();
 					await client2.connect(daemon2.sockets.repo);
+					// The restarted daemon resolves repo ids in the background; every scrub call refuses until that lands.
+					await awaitScrubReady(client2);
 					const { state, chain } = chainOf(c.dir);
 					// The delete record is untouched (still attempted); the fields survive.
 					expect((chain.delete as Record<string, unknown>).attempted).toEqual((before.chain.delete as Record<string, unknown>).attempted);
@@ -679,6 +689,8 @@ describe("the crash test (design #291 §9)", () => {
 				await awaitSockets(daemon2);
 				const client2 = new SocketClient();
 				await client2.connect(daemon2.sockets.repo);
+				// The restarted daemon resolves repo ids in the background; every scrub call refuses until that lands.
+				await awaitScrubReady(client2);
 				// The crash recovery: a fresh reserve reads the gone repo and CONFIRMS the
 				// delete (design §5). The crashed attempt's reservation holds the slot until
 				// the expiry it showed (reservationSeconds 5 here) plus the cooldown — the
@@ -749,6 +761,8 @@ describe("the crash test (design #291 §9)", () => {
 				await awaitSockets(daemon2);
 				const client2 = new SocketClient();
 				await client2.connect(daemon2.sockets.repo);
+				// The restarted daemon resolves repo ids in the background; every scrub call refuses until that lands.
+				await awaitScrubReady(client2);
 				const { state, chain } = chainOf(c.dir);
 				expect(fieldsOf(state, chain)).toEqual(fieldsOf(before.state, before.chain)); // identical
 				// The retry: a continuation session buys the create budget back (a crash
@@ -798,6 +812,8 @@ describe("the crash test (design #291 §9)", () => {
 					await awaitSockets(daemon2);
 					const client2 = new SocketClient();
 					await client2.connect(daemon2.sockets.repo);
+					// The restarted daemon resolves repo ids in the background; every scrub call refuses until that lands.
+					await awaitScrubReady(client2);
 					// The retry: a continuation buys the create budget back, the POST runs, and the
 					// second crash point (create-confirmed) hangs before the proven record.
 					const continued = await continueSession({ fake: c.fake, daemon: daemon2, client: client2, scrubSeed: SCRUB_SEED }, { create: 2 });
@@ -822,6 +838,8 @@ describe("the crash test (design #291 §9)", () => {
 						await awaitSockets(daemon3);
 						const client3 = new SocketClient();
 						await client3.connect(daemon3.sockets.repo);
+						// The restarted daemon resolves repo ids in the background; every scrub call refuses until that lands.
+						await awaitScrubReady(client3);
 						// The next continuation: repo_create adopts the real create (the marker
 						// matches the retry's attempt) and finishes the quieting and the restore.
 						// The reserve's own cooldown (1 s in the harness) must pass first.
@@ -874,6 +892,8 @@ describe("the crash test (design #291 §9)", () => {
 				await awaitSockets(daemon2);
 				const client2 = new SocketClient();
 				await client2.connect(daemon2.sockets.repo);
+				// The restarted daemon resolves repo ids in the background; every scrub call refuses until that lands.
+				await awaitScrubReady(client2);
 				const { state, chain } = chainOf(c.dir);
 				expect(fieldsOf(state, chain)).toEqual(fieldsOf(before.state, before.chain)); // identical
 				// The retry ADOPTS the recreated repo (B3/the crash path): no second create.
@@ -921,6 +941,8 @@ describe("the crash test (design #291 §9)", () => {
 				await awaitSockets(daemon2);
 				const client2 = new SocketClient();
 				await client2.connect(daemon2.sockets.repo);
+				// The restarted daemon resolves repo ids in the background; every scrub call refuses until that lands.
+				await awaitScrubReady(client2);
 				const { state, chain } = chainOf(c.dir);
 				expect(fieldsOf(state, chain)).toEqual(fieldsOf(before.state, before.chain)); // identical
 				// The original is STILL on holding (the delete never ran): the retry deletes
@@ -975,6 +997,8 @@ describe("the crash test (design #291 §9)", () => {
 				await awaitSockets(daemon2);
 				const client2 = new SocketClient();
 				await client2.connect(daemon2.sockets.repo);
+				// The restarted daemon resolves repo ids in the background; every scrub call refuses until that lands.
+				await awaitScrubReady(client2);
 				const { state, chain } = chainOf(c.dir);
 				// Everything except the walk's own fields is identical.
 				const beforeFields = fieldsOf(before.state, before.chain);

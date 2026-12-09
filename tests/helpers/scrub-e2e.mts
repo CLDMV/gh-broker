@@ -76,7 +76,11 @@ export async function awaitScrubReady(client: SocketClient, deadlineMs = 30_000)
 			await client.call("scrub", { action: "pending" });
 			return;
 		} catch (err) {
-			if (Date.now() > deadline || !/unavailable/i.test((err as Error).message)) throw err;
+			const message = (err as Error).message;
+			if (!/unavailable/i.test(message)) throw err;
+			if (Date.now() > deadline) {
+				throw new Error(`the scrub integration did not come up within ${deadlineMs}ms; last refusal: ${message}`, { cause: err });
+			}
 			await new Promise((r) => setTimeout(r, 250));
 		}
 	}
