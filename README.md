@@ -21,7 +21,7 @@ It runs as a dedicated `gh-broker` system user, holds a read-scoped and a write-
 
 ### Latest: v0.20.1 (December 2026)
 
-- **Fork CLA check.** Pull requests from forks now get a CLA check: a `cla-fork` job runs with no secrets and passes once every commit author is exempt or has posted the CLA sentence on the PR. Dev tooling moves to `@cldmv/fix-headers` 2.6.4 and `@cldmv/configs` 1.7.0. No runtime code changed.
+- **Fork CLA check.** Pull requests from forks now get a CLA check: a `cla-fork` job runs with no secrets and passes once every commit author is exempt or has posted the CLA sentence on the PR. A flaky scrub crash test that raced the restarted daemon's repo-id check is fixed, and dev tooling moves to `@cldmv/fix-headers` 2.6.4, `@cldmv/configs` 1.7.0 and `@cldmv/vitest-runner` 1.11.7. No runtime code changed.
 - [View full v0.20.1 Changelog](https://github.com/CLDMV/gh-broker/blob/master/docs/changelog/v0/v0.20.1.md)
 
 ### Recent Releases
