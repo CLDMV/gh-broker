@@ -1,3 +1,18 @@
+/**
+ *
+ *	@Project: @cldmv/gh-broker
+ *	@Filename: tests/scrub-verbs.test.vitest.mts
+ *	@Date: 2026-12-08T16:59:31+00:00 (1796749171)
+ *	@Author: Nate Corcoran <CLDMV>
+ *	@Email: <Shinrai@users.noreply.github.com>
+ *	-----
+ *	@Last modified by: Nate Corcoran <CLDMV> (Shinrai@users.noreply.github.com)
+ *	@Last modified time: 2026-12-08T23:49:39-08:00 (1796802579)
+ *	-----
+ *	@Copyright: Copyright (c) 2013-2026 Catalyzed Motivation Inc. All rights reserved.
+ *
+ */
+
 describe("the abort transfer back", () => {
 	it("resolves the destination's node id from the NAME the caller resolved, then transfers", async () => {
 		// The destination name is the live repo at the chain's name, its id compared by the

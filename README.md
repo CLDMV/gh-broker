@@ -19,18 +19,17 @@ It runs as a dedicated `gh-broker` system user, holds a read-scoped and a write-
 
 ## ✨ What's New
 
-### Latest: v0.20.0 (December 2026)
+### Latest: v0.20.1 (December 2026)
 
-- **`scrub`.** A new write tool rebuilds a repository in place: every issue moves to a private holding repository, the repository is deleted and recreated, and every issue comes back on its original number with its comments, labels, milestone, pin and lock. Settings, environments, webhooks, collaborators, teams and the org secret grants are restored from a snapshot taken first; secret values are never read, and a `manual.md` checklist lists what to re-enter. Each irreversible step needs one single-use code from a separate SCRUB authenticator entry, and the tool stays off until `config.json` has a `scrub` block. See [docs/scrub.md](https://github.com/CLDMV/gh-broker/blob/master/docs/scrub.md).
-- **Dev tooling.** `@cldmv/configs` 1.6.0, `@cldmv/fix-headers` 2.6.3 and `@cldmv/vitest-runner` 1.11.6 (0.19.1 was never released; they ship here).
-- [View full v0.20.0 Changelog](https://github.com/CLDMV/gh-broker/blob/master/docs/changelog/v0/v0.20.0.md)
+- **Fork CLA check.** Pull requests from forks now get a CLA check: a `cla-fork` job runs with no secrets and passes once every commit author is exempt or has posted the CLA sentence on the PR. A flaky scrub crash test that raced the restarted daemon's repo-id check is fixed, and dev tooling moves to `@cldmv/fix-headers` 2.6.4, `@cldmv/configs` 1.7.0 and `@cldmv/vitest-runner` 1.11.7. No runtime code changed.
+- [View full v0.20.1 Changelog](https://github.com/CLDMV/gh-broker/blob/master/docs/changelog/v0/v0.20.1.md)
 
 ### Recent Releases
 
+- **v0.20.0** (December 2026) — `scrub`, a write tool that rebuilds a repository in place and brings every issue back on its original number, gated by a separate single-use authenticator code ([Changelog](https://github.com/CLDMV/gh-broker/blob/master/docs/changelog/v0/v0.20.0.md))
 - **v0.19.0** (November 2026) — `content_edit_history`, a read verb for the edit revisions GitHub keeps on issue bodies, PR bodies and comments ([Changelog](https://github.com/CLDMV/gh-broker/blob/master/docs/changelog/v0/v0.19.0.md))
 - **v0.18.0** (November 2026) — a CommonJS entry, and `dist/` built one file per module instead of bundled, with `gh-broker upgrade` deploying the runtime `node_modules` ([Changelog](https://github.com/CLDMV/gh-broker/blob/master/docs/changelog/v0/v0.18.0.md))
 - **v0.17.2** (November 2026) — a session on its own `CLAUDE_CONFIG_DIR` only gets that folder's broker key, and is skipped with the `agent sync --claude-config` fix when it has none ([Changelog](https://github.com/CLDMV/gh-broker/blob/master/docs/changelog/v0/v0.17.2.md))
-- **v0.17.1** (November 2026) — panes already on the connect bridge print `on the connect bridge (nothing to do)` instead of `skipped` ([Changelog](https://github.com/CLDMV/gh-broker/blob/master/docs/changelog/v0/v0.17.1.md))
 
 📚 For the complete version history, see the [docs/changelog/](https://github.com/CLDMV/gh-broker/tree/master/docs/changelog/) folder.
 

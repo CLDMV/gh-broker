@@ -2,12 +2,12 @@
  *
  *	@Project: @cldmv/gh-broker
  *	@Filename: tests/helpers/scrub-e2e.mts
- *	@Date: 2026-12-02T00:00:00-08:00 (1796208000)
+ *	@Date: 2026-12-02T00:00:00-08:00 (1796198400)
  *	@Author: Nate Corcoran <CLDMV>
  *	@Email: <Shinrai@users.noreply.github.com>
  *	-----
  *	@Last modified by: Nate Corcoran <CLDMV> (Shinrai@users.noreply.github.com)
- *	@Last modified time: 2026-12-02T00:00:00-08:00 (1796208000)
+ *	@Last modified time: 2026-12-08T23:49:36-08:00 (1796802576)
  *	-----
  *	@Copyright: Copyright (c) 2013-2026 Catalyzed Motivation Inc. All rights reserved.
  *
@@ -76,7 +76,11 @@ export async function awaitScrubReady(client: SocketClient, deadlineMs = 30_000)
 			await client.call("scrub", { action: "pending" });
 			return;
 		} catch (err) {
-			if (Date.now() > deadline || !/unavailable/i.test((err as Error).message)) throw err;
+			const message = (err as Error).message;
+			if (!/unavailable/i.test(message)) throw err;
+			if (Date.now() > deadline) {
+				throw new Error(`the scrub integration did not come up within ${deadlineMs}ms; last refusal: ${message}`, { cause: err });
+			}
 			await new Promise((r) => setTimeout(r, 250));
 		}
 	}
