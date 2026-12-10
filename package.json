@@ -91,7 +91,7 @@
 		"@cldmv/fix-headers": "^2.6.4",
 		"@cldmv/jsonv": "^1.2.4",
 		"@cldmv/prettier-plugin-jsonv": "^1.2.4",
-		"@cldmv/vitest-runner": "^1.11.7",
+		"@cldmv/vitest-runner": "^2.0.0",
 		"@eslint/css": "^2.0.1",
 		"@eslint/js": "^10.0.1",
 		"@eslint/json": "^2.1.1",
@@ -100,14 +100,14 @@
 		"@octokit/openapi": "^24.0.0",
 		"@octokit/types": "^18.0.0",
 		"@types/node": "^26.6.6",
-		"@vitest/coverage-v8": "^5.0.5",
+		"@vitest/coverage-v8": "^5.1.2",
 		"esbuild": "^0.28.2",
 		"eslint": "^10.15.0",
 		"globals": "^17.14.0",
 		"prettier": "^3.10.1",
 		"typescript": "^6.0.3",
 		"typescript-eslint": "^8.73.0",
-		"vitest": "^5.0.5"
+		"vitest": "^5.1.2"
 	},
 	"dependencies": {
 		"@cldmv/lib-otp": "^0.2.0",
