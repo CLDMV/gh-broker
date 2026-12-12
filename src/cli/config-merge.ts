@@ -43,7 +43,9 @@
 import type { AppConfig, NpmConfig, OtpConfig, OwnerCreds, ScrubConfig, SecretsConfig, ToolRule } from "../types.ts";
 import type { GhcrConfig } from "../verbs/ghcr/config.ts";
 import type { InstallArgs } from "./install-args.ts";
+import { NPM_SCOPE } from "./install-args.ts";
 import { assertAgentName, DEFAULT_LISTEN } from "./agents.ts";
+import { isNpmPackageName } from "../core/config.ts";
 
 /** Each agent user's extra Claude config folders (absolute paths). */
 export type ClaudeConfigDirs = Record<string, string[]>;
@@ -75,6 +77,9 @@ export type DeployConfig = ConfigLayer & { owners: Record<string, Partial<OwnerC
 type Keyed = Record<string, unknown>;
 
 export const DEFAULT_GHCR_DROP_DIR = "/srv/gh-broker/ghcr-drop";
+
+/** The credential the npm token is stored under when the installer creates it. */
+export const NPM_TOKEN_REF = "cred:npm-token";
 
 const OPERATOR_KEYS = ["listen", "upstream", "defaultOwner", "owners", "app", "secrets", "npm", "ghcr", "otp", "scrub", "claudeConfigDirs"];
 const isObject = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null && !Array.isArray(v);
@@ -324,4 +329,101 @@ export function secretsBlock(provider: "systemd-creds" | "file", existing: Secre
 		throw new Error(`secrets.path (${existing.path}) is only used by the "file" provider — use --secrets-provider file, or drop the path`);
 	}
 	return { provider, ...(existing?.path ? { path: existing.path } : {}) };
+}
+
+/** The decision the installer's npm step makes: the flags plus the saved config produce the
+ * new npm block, the step's log lines, and whether a new token must be created. Pure apart
+ * from the two injected prompts, so the decision is testable (see planNpm's tests). */
+export interface NpmPlan {
+	/** The npm block to deploy; undefined when the run leaves the integration as it is. */
+	npm?: Partial<NpmConfig>;
+	/** Whether a new npm token must be created (an --npm run, or a first-install opt-in). */
+	mint: boolean;
+	/** The installer's npm log lines, in order. */
+	logs: string[];
+}
+
+/** "scope a, b, c, name1, name2" — the approved names a config's npm block allows. */
+const npmNameList = (n: Partial<NpmConfig> | undefined): string => [...(n?.scopes ?? []), ...(n?.packages ?? [])].join(", ");
+
+/** Whether two optional name lists hold the same entries in the same order. */
+const sameList = (a?: string[], b?: string[]): boolean => JSON.stringify(a ?? []) === JSON.stringify(b ?? []);
+
+/**
+ * Decide the npm step from the flags and the saved config. Throws on a bad scope or package
+ * name (the caller turns that into its usual fatal message). The prompts are injected:
+ * `ask` reads the scopes to allow, `confirmEnable` offers the integration on a first
+ * interactive install.
+ */
+export async function planNpm({
+	opts,
+	current,
+	merged,
+	ask,
+	confirmEnable
+}: {
+	opts: InstallArgs;
+	current: ConfigLayer | null;
+	merged: ConfigLayer;
+	/** Prompts for the scopes to allow; undefined behaves like --non-interactive. */
+	ask?: (q: string) => Promise<string>;
+	/** Offers the integration on a first interactive install (defaults to no). */
+	confirmEnable?: (q: string) => Promise<boolean>;
+}): Promise<NpmPlan> {
+	const saved = current?.npm;
+	const enable =
+		opts.npm ||
+		(!merged.npm &&
+			current === null &&
+			!opts.nonInteractive &&
+			confirmEnable !== undefined &&
+			(await confirmEnable("Enable npm_scaffold (create new npm packages and their trusted publishers)?")));
+	if (!enable) {
+		const logs = [
+			merged.npm ? `  enabled for ${npmNameList(merged.npm)} (rotate the token with --npm)` : "  not enabled (enable with --npm)"
+		];
+		// A run that changes the approved names without --npm leaves the stored token covering
+		// the old ones, so say that a rotation is needed.
+		if (saved && merged.npm && (!sameList(saved.scopes, merged.npm.scopes) || !sameList(saved.packages, merged.npm.packages)))
+			logs.push("  note: the approved scopes or packages changed; rotate the npm token with --npm so it covers the new names");
+		return { mint: false, logs };
+	}
+
+	// Approved unscoped names: the flags' list, else what is already configured.
+	const packages = opts.npmPackages.length ? opts.npmPackages : (merged.npm?.packages ?? []);
+	for (const p of packages)
+		if (!isNpmPackageName(p)) throw new Error(`npm package name must be a lowercase unscoped npm name like "example-pkg", got "${p}"`);
+	let scopes = opts.npmScopes.length ? opts.npmScopes : merged.npm?.scopes;
+	if (!scopes?.length && !packages.length) {
+		// The @<first owner> default only applies when neither scopes nor packages are set.
+		const fallback = `@${Object.keys(merged.owners ?? {})[0] ?? ""}`.toLowerCase();
+		const answer =
+			opts.nonInteractive || !ask ? fallback : (await ask(`  npm scope(s) to allow, comma-separated [${fallback}]: `)) || fallback;
+		scopes = answer
+			.split(",")
+			.map((s) => s.trim())
+			.filter(Boolean);
+	}
+	for (const s of scopes ?? []) if (!NPM_SCOPE.test(s)) throw new Error(`npm scope must be a lowercase npm scope like "@acme", got "${s}"`);
+	// The all-packages grant: the flag wins; with neither flag the saved setting stays.
+	const packagesAll = opts.npmPackagesAll === true || (opts.npmPackagesAll === undefined && merged.npm?.tokenPackagesAll === true);
+	const npm: Partial<NpmConfig> = {
+		...(merged.npm ?? {}),
+		token: merged.npm?.token ?? NPM_TOKEN_REF,
+		// An empty scopes list is left out of the saved config (parseConfigLib materializes it);
+		// packages only appear when the list is non-empty.
+		...(scopes?.length ? { scopes } : {}),
+		...(packages.length ? { packages } : {}),
+		...(opts.npmRegistry ? { registry: opts.npmRegistry } : {})
+	};
+	const tokenOrgs = opts.npmOrgs.length ? opts.npmOrgs : (merged.npm?.tokenOrgs ?? []);
+	if (tokenOrgs.length) npm.tokenOrgs = tokenOrgs;
+	else delete npm.tokenOrgs;
+	if (packagesAll) npm.tokenPackagesAll = true;
+	else delete npm.tokenPackagesAll;
+	const allowed = [...(scopes ?? []), ...packages].join(", ");
+	const logs = [
+		`  ${saved ? "rotating the npm token" : "enabling"} for ${allowed}${packagesAll ? " (all packages)" : ""}${tokenOrgs.length ? ` (plus org read-write on ${tokenOrgs.join(", ")})` : ""}`
+	];
+	return { npm, mint: true, logs };
 }

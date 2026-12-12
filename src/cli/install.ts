@@ -61,7 +61,7 @@ import {
 	ensureDropDir
 } from "./system.ts";
 import { promptLine, promptHidden, confirm, choose } from "./prompt.ts";
-import { buildConfig, readOperatorConfig, secretsBlock, type ConfigLayer, type DeployConfig } from "./config-merge.ts";
+import { buildConfig, readOperatorConfig, secretsBlock, planNpm, type ConfigLayer, type DeployConfig } from "./config-merge.ts";
 import {
 	writeSecretsFile,
 	readSecretsFile,
@@ -70,7 +70,7 @@ import {
 	optionalCredNames,
 	detectSecretsProvider
 } from "./secret-store.ts";
-import { parseArgs, NPM_SCOPE, envSecretKey, type InstallArgs } from "./install-args.ts";
+import { parseArgs, envSecretKey, type InstallArgs } from "./install-args.ts";
 import { SCRUB_ENTRY, generateSeed, seedCredName, seedExists, showSeed, writeFileAtomic } from "./otp.ts";
 import { scrubSeedCredName } from "./otp-cli.ts";
 import { credentialPlan } from "./credentials.ts";
@@ -140,7 +140,17 @@ Flags:
   --npm                   set up the npm integration (npm_scaffold), or rotate its
                           token: walks through an npm web login and creates the token
   --npm-scope <@scope>    scope npm_scaffold may create packages in (repeatable;
-                          default: the existing setting, else @<first owner>)
+                          default: the saved setting; the @<first owner> default
+                          applies only when neither scopes nor packages are set)
+  --npm-package <name>    unscoped npm package name npm_scaffold may create
+                          (repeatable; REPLACES the saved list, so repeat every
+                          name; default: the saved list)
+  --npm-packages-all      the npm token is granted read-write on all of the
+                          account's packages, not a selected grant (needed only if
+                          npm refuses a selected-packages grant for a new unscoped
+                          name); every write still needs an OTP
+  --no-npm-packages-all   drop that grant: the token covers the saved scopes and
+                          package names only
   --npm-org <org>         also grant the new npm token org read-write on <org>
                           (repeatable; default: the existing setting, else none)
   --npm-token-days <n>    lifetime of a newly created npm token (default 90)
@@ -184,8 +194,6 @@ Example (unattended):
   sudo GH_BROKER_SECRET_ACME_READ=… GH_BROKER_SECRET_ACME_WRITE=… \\
     gh-broker install --agent-user repo --owner acme \\
     --secrets-provider systemd-creds --non-interactive`;
-
-const NPM_TOKEN_REF = "cred:npm-token";
 
 /** parseArgs with installer-style failure (the parser itself throws). */
 function parseArgsOrDie(argv: string[]): InstallArgs {
@@ -345,40 +353,19 @@ async function runInstall(argv: string[]): Promise<void> {
 	// supplied one through --secrets-file/env.
 	step("npm integration");
 	let npmMint = false;
-	if (
-		opts.npm ||
-		(!merged.npm &&
-			current === null &&
-			!opts.nonInteractive &&
-			(await confirm("Enable npm_scaffold (create new npm packages and their trusted publishers)?")))
-	) {
-		let scopes = opts.npmScopes.length ? opts.npmScopes : merged.npm?.scopes;
-		if (!scopes?.length) {
-			const fallback = `@${Object.keys(merged.owners ?? {})[0] ?? ""}`.toLowerCase();
-			const answer = opts.nonInteractive
-				? fallback
-				: (await promptLine(`  npm scope(s) to allow, comma-separated [${fallback}]: `)) || fallback;
-			scopes = answer
-				.split(",")
-				.map((s) => s.trim())
-				.filter(Boolean);
-		}
-		for (const s of scopes) if (!NPM_SCOPE.test(s)) die(`npm scope must be a lowercase npm scope like "@acme", got "${s}"`);
-		const tokenOrgs = opts.npmOrgs.length ? opts.npmOrgs : (merged.npm?.tokenOrgs ?? []);
-		merged.npm = {
-			...(merged.npm ?? {}),
-			token: merged.npm?.token ?? NPM_TOKEN_REF,
-			scopes,
-			...(opts.npmRegistry ? { registry: opts.npmRegistry } : {})
-		};
-		if (tokenOrgs.length) merged.npm.tokenOrgs = tokenOrgs;
-		else delete merged.npm.tokenOrgs;
-		npmMint = true;
-		log(
-			`  ${current?.npm ? "rotating the npm token" : "enabling"} for ${scopes.join(", ")}${tokenOrgs.length ? ` (plus org read-write on ${tokenOrgs.join(", ")})` : ""}`
-		);
-	} else {
-		log(merged.npm ? `  enabled for ${merged.npm.scopes!.join(", ")} (rotate the token with --npm)` : "  not enabled (enable with --npm)");
+	try {
+		const plan = await planNpm({
+			opts,
+			current,
+			merged,
+			ask: promptLine,
+			confirmEnable: (q) => confirm(q)
+		});
+		if (plan.npm) merged.npm = plan.npm;
+		for (const line of plan.logs) log(line);
+		npmMint = plan.mint;
+	} catch (err) {
+		die((err as Error).message);
 	}
 	const npmTokenName = merged.npm?.token?.startsWith("cred:") ? merged.npm.token.slice("cred:".length) : undefined;
 
@@ -489,7 +476,9 @@ async function runInstall(argv: string[]): Promise<void> {
 				try {
 					const out = await createNpmToken({
 						...(merged.npm!.registry ? { registry: merged.npm!.registry } : {}),
-						scopes: merged.npm!.scopes!,
+						scopes: merged.npm!.scopes ?? [],
+						...(merged.npm!.packages?.length ? { packages: merged.npm!.packages } : {}),
+						...(merged.npm!.tokenPackagesAll === true ? { packagesAll: true } : {}),
 						...(merged.npm!.tokenOrgs?.length ? { orgs: merged.npm!.tokenOrgs } : {}),
 						tokenName: `gh-broker ${hostname()} ${new Date().toISOString().slice(0, 10)}`,
 						...(opts.npmTokenDays ? { days: opts.npmTokenDays } : {}),

@@ -20,6 +20,7 @@
 	"npm": {
 		"token": "cred:npm-token",
 		"scopes": ["@your-org"],
+		"packages": ["example-pkg"],
 		"registry": "https://registry.npmjs.org",
 		"tokenOrgs": ["your-org"]
 	},

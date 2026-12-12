@@ -94,12 +94,16 @@ export interface SecretsConfig {
 export interface NpmConfig {
 	/** Credential reference (e.g. "cred:npm-token") for the granular access token. */
 	token: string;
-	/** Scopes the verb may create packages in, e.g. ["@cldmv"]. */
+	/** Scopes the verb may create packages in, e.g. ["@cldmv"]. Empty when only unscoped names are approved. */
 	scopes: string[];
+	/** Approved unscoped package names the verb may create, e.g. ["polyfillme"]. Optional. */
+	packages?: string[];
 	/** Registry base URL. Defaults to https://registry.npmjs.org. */
 	registry?: string;
 	/** Installer only: npm orgs the token is also granted org read-write on when it is created. */
 	tokenOrgs?: string[];
+	/** Installer only: a rotation requests read-write on all of the account's packages, not a selected grant. */
+	tokenPackagesAll?: boolean;
 }
 
 /**

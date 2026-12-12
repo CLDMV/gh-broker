@@ -97,6 +97,12 @@ describe("parseConfigLib — same accepted values as loadConfig", () => {
 		expect(parseConfigLib(raw)).toEqual(libOf(loaded));
 	});
 
+	it("over a config with approved unscoped packages and no scopes, deep-equals the lib fields loadConfig returns", () => {
+		const raw = { ...baseConfig(), npm: { token: "cred:npm-token", packages: ["polyfillme"] } };
+		const loaded = loadConfig(writeConfig(raw));
+		expect(parseConfigLib(raw)).toEqual(libOf(loaded));
+	});
+
 	it("over config.example.json with an owner added, deep-equals the lib fields loadConfig returns", () => {
 		const raw = {
 			...JSON.parse(readFileSync(join(process.cwd(), "config.example.json"), "utf8")),
@@ -215,11 +221,27 @@ describe("parseConfigLib — same error texts as loadConfig", () => {
 			}
 		],
 		[
-			"npm empty scopes",
+			"npm empty scopes and packages",
 			{
 				tools: [{ name: "get_me", mode: "read" }],
 				owners: { c: { read: "cred:r", write: "cred:w" } },
 				npm: { token: "cred:npm-token", scopes: [] }
+			}
+		],
+		[
+			"npm bad package name",
+			{
+				tools: [{ name: "get_me", mode: "read" }],
+				owners: { c: { read: "cred:r", write: "cred:w" } },
+				npm: { token: "cred:npm-token", packages: ["@cldmv/thing"] }
+			}
+		],
+		[
+			"npm packages not an array",
+			{
+				tools: [{ name: "get_me", mode: "read" }],
+				owners: { c: { read: "cred:r", write: "cred:w" } },
+				npm: { token: "cred:npm-token", packages: "polyfillme" }
 			}
 		],
 		[

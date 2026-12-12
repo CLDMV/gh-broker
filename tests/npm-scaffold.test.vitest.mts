@@ -32,6 +32,7 @@ const TOKEN = "npm_SECRETTOKENVALUE";
 const OTP = "123456";
 const OTP2 = "654321";
 const PKG = "@cldmv/new-thing";
+const UPKG = "polyfillme";
 
 /** Read the ustar entries back out of a gzipped tarball. */
 function untar(tgz: Buffer): Record<string, string> {
@@ -77,9 +78,12 @@ type RegistryOpts = {
 	trustCreatedBody?: string;
 	/** Raw GET-trust reply instead of the list. */
 	trustListReply?: { status: number; body: string };
+	/** The package name the registry serves; defaults to the scoped PKG. */
+	pkgName?: string;
 };
 
 function fakeRegistry(opts: RegistryOpts = {}) {
+	const PKG = opts.pkgName ?? "@cldmv/new-thing";
 	const packages = new Map<string, any>(Object.entries(opts.existing ?? {}));
 	const valid = [...(opts.otps ?? [OTP])];
 	const trust: any[] = [...(opts.existingTrust ?? [])];
@@ -216,10 +220,11 @@ function fakeGitHub(o: RepoOpts = {}) {
 
 const args = (extra: Record<string, unknown> = {}) => ({ owner: "cldmv", repo: "new-thing", package: PKG, npm_otp: OTP, ...extra });
 const sleeps: number[] = [];
-const deps = (gh: ReturnType<typeof fakeGitHub>, reg: ReturnType<typeof fakeRegistry>, scopes = ["@cldmv"]) => ({
+const deps = (gh: ReturnType<typeof fakeGitHub>, reg: ReturnType<typeof fakeRegistry>, scopes = ["@cldmv"], packages: string[] = []) => ({
 	octokit: gh.octokit,
 	registry: reg.registry,
 	scopes,
+	packages,
 	sleep: async (ms: number) => void sleeps.push(ms)
 });
 
@@ -288,6 +293,22 @@ describe("placeholderDocument", () => {
 		const doc = placeholderDocument(PKG, { repository: "CLDMV/new-thing", isPrivate: true }, "restricted", "https://registry.npmjs.org");
 		expect(doc.versions[PLACEHOLDER_VERSION]!.license).toBe("UNLICENSED");
 		expect(doc.access).toBe("restricted");
+	});
+
+	it("builds the right document for an unscoped name (#313)", () => {
+		const doc = placeholderDocument(
+			"polyfillme",
+			{ repository: "CLDMV/polyfillme", isPrivate: false, license: "Apache-2.0" },
+			"public",
+			"https://registry.npmjs.org"
+		);
+		expect(doc._id).toBe("polyfillme");
+		expect(doc.name).toBe("polyfillme");
+		const v = doc.versions[PLACEHOLDER_VERSION]!;
+		expect(v._id).toBe(`polyfillme@${PLACEHOLDER_VERSION}`);
+		expect(v.dist.tarball).toBe(`https://registry.npmjs.org/polyfillme/-/polyfillme-${PLACEHOLDER_VERSION}.tgz`);
+		const att = doc._attachments[`polyfillme-${PLACEHOLDER_VERSION}.tgz`]!;
+		expect(att.length).toBe(Buffer.from(att.data, "base64").length);
 	});
 });
 
@@ -653,6 +674,61 @@ describe("npm_scaffold", () => {
 		expect(reg.fetch).not.toHaveBeenCalled();
 	});
 
+	it("scaffolds an approved unscoped name through the full two-call flow (#313)", async () => {
+		const reg = fakeRegistry({ otps: [OTP, OTP2], pkgName: UPKG });
+		const gh = fakeGitHub({ pkg: { name: UPKG, license: "Apache-2.0", description: "A package." } });
+		const first = await npmScaffold(args({ package: UPKG }), deps(gh, reg, ["@cldmv"], [UPKG]));
+		expect(first).toMatchObject({ status: "needs_otp", done: ["publish"], remaining: ["trust"], repository: "CLDMV/new-thing" });
+		const put = reg.calls.find((c) => c.method === "PUT")!;
+		expect(put.body._id).toBe(UPKG);
+		expect(put.body.name).toBe(UPKG);
+		expect(Object.keys(put.body._attachments)).toEqual([`${UPKG}-${PLACEHOLDER_VERSION}.tgz`]);
+		expect(put.body.versions[PLACEHOLDER_VERSION].dist.tarball).toBe(
+			`https://registry.npmjs.org/${UPKG}/-/${UPKG}-${PLACEHOLDER_VERSION}.tgz`
+		);
+		const second = await npmScaffold(args({ package: UPKG, npm_otp: OTP2 }), deps(gh, reg, ["@cldmv"], [UPKG]));
+		expect(second).toMatchObject({ status: "done", done: ["trust"], skipped: ["publish"] });
+		expect(reg.trust).toEqual([
+			{ type: "github", claims: { repository: "CLDMV/new-thing", workflow_ref: { file: "publish.yml" } }, permissions: ["createPackage"] }
+		]);
+	});
+
+	it("refuses an unscoped name that is not approved, before any npm write (#313)", async () => {
+		const gh = fakeGitHub();
+		const reg = fakeRegistry();
+		await expect(npmScaffold(args({ package: "other-name" }), deps(gh, reg))).rejects.toThrow(
+			/package other-name is not in config\.npm\.packages/
+		);
+		expect(gh.request).not.toHaveBeenCalled();
+		expect(reg.fetch).not.toHaveBeenCalled();
+	});
+
+	it("renders the refusal's allowed list only when one exists (#313)", async () => {
+		const gh = fakeGitHub();
+		const reg = fakeRegistry();
+		// A packages-only config: empty scopes and an empty packages list must not render "()".
+		await expect(npmScaffold(args({ package: "@other/thing" }), deps(gh, reg, [], []))).rejects.toThrow(
+			/^npm_scaffold: scope @other is not in config\.npm\.scopes$/
+		);
+		await expect(npmScaffold(args({ package: "other-name" }), deps(gh, reg, [], []))).rejects.toThrow(
+			/^npm_scaffold: package other-name is not in config\.npm\.packages$/
+		);
+		await expect(npmScaffold(args({ package: "other-name" }), deps(gh, reg, [], ["polyfillme"]))).rejects.toThrow(
+			/^npm_scaffold: package other-name is not in config\.npm\.packages \(polyfillme\)$/
+		);
+		expect(gh.request).not.toHaveBeenCalled();
+		expect(reg.fetch).not.toHaveBeenCalled();
+	});
+
+	it("refuses an unscoped name for a private repo, before any npm write (#313)", async () => {
+		const gh = fakeGitHub({ private: true, pkg: { name: UPKG, license: "Apache-2.0" } });
+		const reg = fakeRegistry({ pkgName: UPKG });
+		await expect(npmScaffold(args({ package: UPKG }), deps(gh, reg, ["@cldmv"], [UPKG]))).rejects.toThrow(
+			/unscoped npm packages are always public, but CLDMV\/new-thing is private — use a scoped name/
+		);
+		expect(reg.fetch).not.toHaveBeenCalled();
+	});
+
 	it.each([
 		[{ missing: true }, /repository cldmv\/new-thing not found/],
 		[{ archived: true }, /is archived/],
@@ -767,7 +843,8 @@ describe("npm_scaffold", () => {
 		[{ ...args(), extra: 1 }, /unknown argument\(s\): extra/],
 		[{ ...args(), owner: "bad/owner" }, /"owner"/],
 		[{ ...args(), repo: "../x" }, /"repo"/],
-		[{ ...args(), package: "unscoped" }, /"package"/],
+		[{ ...args(), package: "bad/name" }, /"package"/],
+		[{ ...args(), package: "Polyfill!" }, /"package"/],
 		[{ ...args(), package: "@CLDMV/Upper" }, /"package"/],
 		[{ ...args(), npm_otp: "12ab56" }, /"npm_otp"/],
 		[{ ...args(), npm_otp: 123456 }, /"npm_otp"/],

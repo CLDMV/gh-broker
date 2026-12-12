@@ -77,6 +77,8 @@ The hosted MCP's `issue_write` takes `labels` as a full replacement, so changing
 
 npm only accepts a trusted publisher on a package that already exists, so every new package used to need a hand-run first publish and a form on npmjs.com. `npm_scaffold` does both: it publishes a broker-built placeholder (`0.0.1-placeholder`, no code) and registers the repo's publish workflow as the trusted publisher, after which CI publishes every release through OIDC. The broker's npm token has no 2FA bypass, so every npm write needs a one-time password from the user: one call publishes, a second call with the next code adds the trusted publisher. The verb refuses any package that already exists.
 
+The name must be pre-approved in the config: a scoped name under a scope in `npm.scopes` (e.g. the package `@cldmv/new-thing`), or an unscoped name in `npm.packages` (e.g. `example-pkg`). The npm token must cover the approved names too — through the installer's `--npm-package` (npm's selected-packages grant) or `--npm-packages-all` when npm refuses a selected grant for a name that does not exist yet.
+
 ```json
 { "owner": "cldmv", "repo": "new-thing", "package": "@cldmv/new-thing", "otp": "123456" }
 ```
