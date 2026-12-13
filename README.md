@@ -19,17 +19,17 @@ It runs as a dedicated `gh-broker` system user, holds a read-scoped and a write-
 
 ## ✨ What's New
 
-### Latest: v0.20.1 (December 2026)
+### Latest: v0.20.2 (December 2026)
 
-- **Fork CLA check.** Pull requests from forks now get a CLA check: a `cla-fork` job runs with no secrets and passes once every commit author is exempt or has posted the CLA sentence on the PR. A flaky scrub crash test that raced the restarted daemon's repo-id check is fixed, and dev tooling moves to `@cldmv/fix-headers` 2.6.4, `@cldmv/configs` 1.7.0 and `@cldmv/vitest-runner` 1.11.7. No runtime code changed.
-- [View full v0.20.1 Changelog](https://github.com/CLDMV/gh-broker/blob/master/docs/changelog/v0/v0.20.1.md)
+- **Test and tooling fixes.** A scrub crash test that could compare against a read of the store taken before the daemon's write is fixed, and dev tooling moves to `@cldmv/vitest-runner` 2.1.0 and `@cldmv/configs` 1.7.1. No runtime code changed.
+- [View full v0.20.2 Changelog](https://github.com/CLDMV/gh-broker/blob/master/docs/changelog/v0/v0.20.2.md)
 
 ### Recent Releases
 
+- **v0.20.1** (December 2026) — a CLA check for pull requests from forks, and a fix for a flaky scrub crash test that raced the restarted daemon's repo-id check ([Changelog](https://github.com/CLDMV/gh-broker/blob/master/docs/changelog/v0/v0.20.1.md))
 - **v0.20.0** (December 2026) — `scrub`, a write tool that rebuilds a repository in place and brings every issue back on its original number, gated by a separate single-use authenticator code ([Changelog](https://github.com/CLDMV/gh-broker/blob/master/docs/changelog/v0/v0.20.0.md))
 - **v0.19.0** (November 2026) — `content_edit_history`, a read verb for the edit revisions GitHub keeps on issue bodies, PR bodies and comments ([Changelog](https://github.com/CLDMV/gh-broker/blob/master/docs/changelog/v0/v0.19.0.md))
 - **v0.18.0** (November 2026) — a CommonJS entry, and `dist/` built one file per module instead of bundled, with `gh-broker upgrade` deploying the runtime `node_modules` ([Changelog](https://github.com/CLDMV/gh-broker/blob/master/docs/changelog/v0/v0.18.0.md))
-- **v0.17.2** (November 2026) — a session on its own `CLAUDE_CONFIG_DIR` only gets that folder's broker key, and is skipped with the `agent sync --claude-config` fix when it has none ([Changelog](https://github.com/CLDMV/gh-broker/blob/master/docs/changelog/v0/v0.17.2.md))
 
 📚 For the complete version history, see the [docs/changelog/](https://github.com/CLDMV/gh-broker/tree/master/docs/changelog/) folder.
 

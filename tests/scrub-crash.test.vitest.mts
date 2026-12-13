@@ -1086,7 +1086,8 @@ async function waitFor(check: (dir: string) => boolean, dir: string, deadlineMs 
 	while (Date.now() < deadline) {
 		try {
 			last = chainOf(dir);
-			if (check(dir)) return last!;
+			// Read again: the write may have landed between the read above and the check's own.
+			if (check(dir)) return chainOf(dir);
 		} catch {
 			/* the store file may not exist yet */
 		}
