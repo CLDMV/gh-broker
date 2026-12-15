@@ -1004,6 +1004,26 @@ A dismissal needs a `reason`, spelled the way GitHub's API takes it for that kin
 
 ---
 
+## `merge_pull_request`
+
+Merge a PR into its base branch. Proxied to the hosted MCP, `mode: "write"`, gated by default. On a clean run the upstream result comes back unchanged.
+
+GitHub sometimes fails the merge call with a 5xx or a "merge already in progress" error while completing the merge anyway, and then never creates the push event for the merge commit — so no check suite appears on it and no CI runs on the base branch. On such a failure the broker does not retry the merge (the one-time approval code was already spent): it polls the PR for up to 60 seconds until it shows `merged: true`, stopping early if the PR is closed unmerged or in a merge conflict, then waits up to another 60 seconds for a check suite on the merge commit. When the merge landed, the answer is a recovered result instead of the error:
+
+```json
+{
+	"merged": true,
+	"merge_commit_sha": "abc123…",
+	"recovered": true,
+	"push_event": "present",
+	"note": "merge call returned 502; the merge completed on GitHub. A check suite is on abc123…; base-branch CI should run."
+}
+```
+
+`push_event` is `present` when a check suite landed on the merge commit, `missing` when none appeared within the window (no push event, so base-branch CI didn't run), or `unknown` when the check-suite read couldn't be answered — for example a token without Checks read; the HTTP status is in the `note`. When the PR never merges within the window, the original error comes back unchanged with a note that the merge wasn't seen during polling.
+
+---
+
 ## `create_repository` / `fork_repository`
 
 Both are proxied and gated by default, with two rules on top. `organization` is required and must be a configured owner: upstream creates the repo in the token owner's personal account when it's left out. Repos are only created in orgs: a configured user-owner passes this check but GitHub then refuses the call, since upstream sends the name to the org endpoint. `organization` also picks the write PAT, so for a fork the PAT is the destination org's, not the source repo owner's, and the audit line adds `source` for the repo that was forked. `create_repository` also needs `private` given as `true` or `false`, so a repo's visibility is never left to a default. These checks run before the OTP gate, so a call that fails them never asks for a code. The advertised schemas mark these fields required.

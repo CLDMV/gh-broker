@@ -7,7 +7,7 @@
  *	@Email: <Shinrai@users.noreply.github.com>
  *	-----
  *	@Last modified by: Nate Corcoran <CLDMV> (Shinrai@users.noreply.github.com)
- *	@Last modified time: 2026-11-29T23:17:02-08:00 (1796023022)
+ *	@Last modified time: 2026-12-15T05:53:16-08:00 (1797342796)
  *	-----
  *	@Copyright: Copyright (c) 2013-2026 Catalyzed Motivation Inc. All rights reserved.
  *
@@ -64,6 +64,7 @@ import { minimizeComment, type MinimizeCommentInput } from "../verbs/minimize_co
 import { deleteBranch, type DeleteBranchInput } from "../verbs/delete_branch.ts";
 import { dismissAlert, type DismissAlertInput } from "../verbs/dismiss_alert.ts";
 import { NpmRegistry } from "../verbs/npm-registry.ts";
+import { mergePullRequestWithRecovery, type MergeRecoveryOptions } from "./verbs/merge-recovery.ts";
 
 /** What the router needs from the upstream (hosted-MCP) client pool. */
 export interface Upstream {
@@ -153,6 +154,13 @@ export interface RouteDeps {
 	 * assume it is present there.
 	 */
 	npm?: NpmConfig;
+	/**
+	 * merge_pull_request's failure-recovery tuning (issue #322): the poll intervals and
+	 * windows for the post-5xx wait. Optional — the built-in defaults (3 s / 5 s polls,
+	 * 60 s windows) apply when absent; hosts and tests that need an instant run pass
+	 * smaller values.
+	 */
+	mergeRecovery?: MergeRecoveryOptions;
 }
 
 /**
@@ -240,6 +248,19 @@ export async function dispatchCall(
 	token: string,
 	person: string
 ): Promise<CallToolResult> {
+	if (tool === "merge_pull_request" && !rule.custom && !rule.augment) {
+		// Issue #322: this one forwarded tool recovers from a 5xx / "merge already in
+		// progress" failure GitHub completes anyway. The forward itself is the exact
+		// plain-forward shape below; the recovery only ever reads (the merge is never
+		// retried — the one-time approval code was spent on the first call).
+		return mergePullRequestWithRecovery(
+			() => forwardCall(deps.upstream, tool, args, token, deps.signal, deps.timeoutMs),
+			() => client(deps, token),
+			args,
+			deps.signal,
+			deps.mergeRecovery
+		);
+	}
 	return rule.custom
 		? dispatchCustom(deps, tool, args, owner, token, person)
 		: rule.augment
