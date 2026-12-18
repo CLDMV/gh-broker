@@ -33,6 +33,13 @@
 export interface CreateNpmTokenOptions {
 	registry?: string;
 	scopes: string[];
+	/** Approved unscoped package names, granted alongside the scopes (npm's selected-packages grant). */
+	packages?: string[];
+	/**
+	 * Grant read-write on all of the account's packages instead of a selected grant — the
+	 * fallback when npm refuses a selected-packages grant for a name that does not exist yet.
+	 */
+	packagesAll?: boolean;
 	orgs?: string[];
 	tokenName: string;
 	days?: number;
@@ -88,7 +95,9 @@ export function wantsOtp(res: Response, body: unknown): boolean {
 }
 
 /**
- * @param o.scopes          e.g. ["@cldmv"]
+ * @param o.scopes          e.g. ["@cldmv"]; left out of the request when empty
+ * @param o.packages        approved unscoped package names, granted next to the scopes
+ * @param o.packagesAll     grant read-write on all of the account's packages instead
  * @param o.orgs            npm orgs to also grant read-write on (org permission)
  * @param o.tokenName       shown in the npm token list
  * @param o.days            token lifetime
@@ -128,8 +137,11 @@ async function webLogin(registry: string, doFetch: typeof fetch, o: CreateNpmTok
 	if (res.status < 200 || res.status >= 300 || !isHttpsUrl(body.loginUrl) || !isHttpsUrl(body.doneUrl)) {
 		throw new Error(`npm web login could not start (HTTP ${res.status})${detail(body)}`);
 	}
+	// The prompt states the all-packages grant too, so the operator knows what they are
+	// approving when the token is wider than the listed names.
+	const owns = [...o.scopes, ...(o.packages ?? [])].join(", ");
 	o.log(
-		`  Log in to npm in a browser (as the account that owns ${o.scopes.join(", ")}):\n\n    ${body.loginUrl}\n\n  Waiting for the login to be approved…`
+		`  Log in to npm in a browser (as the account that owns ${owns}${o.packagesAll ? "; the token will be granted read-write on all of the account's packages" : ""}):\n\n    ${body.loginUrl}\n\n  Waiting for the login to be approved…`
 	);
 	const deadline = Date.now() + (o.pollTimeoutMs ?? 10 * 60_000);
 	for (;;) {
@@ -157,7 +169,11 @@ async function createToken(
 	let otp = await o.promptHidden("  npm one-time password (input hidden): ");
 	const request = {
 		name: o.tokenName,
-		scopes: o.scopes,
+		// An empty scopes list is left out: a packages-only (or packages-all) grant needs no scope.
+		...(o.scopes.length ? { scopes: o.scopes } : {}),
+		// packages_all covers every package on the account, including ones that do not exist
+		// yet — the fallback when npm refuses a selected-packages grant for a new name.
+		...(o.packagesAll ? { packages_all: true } : o.packages?.length ? { packages: o.packages } : {}),
 		packages_and_scopes_permission: "read-write",
 		...(o.orgs?.length ? { orgs: o.orgs, orgs_permission: "read-write" } : {}),
 		expires: o.days

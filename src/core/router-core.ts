@@ -148,8 +148,9 @@ export interface RouteDeps {
 	 */
 	timeoutMs?: number;
 	/**
-	 * The npm integration — npm_scaffold's registry base + scopes. Availability required
-	 * it before the tool was served, so the dispatch may assume it is present there.
+	 * The npm integration — npm_scaffold's registry base, scopes and approved unscoped
+	 * packages. Availability required it before the tool was served, so the dispatch may
+	 * assume it is present there.
 	 */
 	npm?: NpmConfig;
 }
@@ -380,7 +381,7 @@ export async function dispatchCustom(
 			if (!npmToken) throw new Error(`no npm token configured — add npm.token to the config`);
 			const octokit = client(deps, githubToken);
 			const registry = new NpmRegistry({ token: npmToken, signal: deps.signal, ...(npm.registry ? { registry: npm.registry } : {}) });
-			const out = await npmScaffold(args, { octokit, registry, scopes: npm.scopes });
+			const out = await npmScaffold(args, { octokit, registry, scopes: npm.scopes, ...(npm.packages ? { packages: npm.packages } : {}) });
 			return { content: [{ type: "text", text: JSON.stringify(out) }] };
 		}
 		case "minimize_comment": {

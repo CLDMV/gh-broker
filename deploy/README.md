@@ -113,21 +113,21 @@ Settings are layered, lowest precedence first:
 
 A scalar is replaced by a higher layer. `owners` and `ghcr.owners` are merged per owner, so adding an owner never drops the deployed ones. `tools` always comes from the example: the allowlist is a security control, so a `--config` file that contains `tools` is refused. The `--config` file is JSON in the deployed config's shape, holds only `cred:` references (a value shaped like a token is refused), and the merged result is validated by the real loader before anything is deployed. An upgrade run with no config flags keeps the deployed owners, `ghcr` and everything else as they are.
 
-| Flag                                                                                | Sets                                                                  |
-| ----------------------------------------------------------------------------------- | --------------------------------------------------------------------- |
-| `--config <file>`                                                                   | JSON config file merged on top of the deployed config                 |
-| `--owner <org>` (repeatable)                                                        | `owners.<org>` = `cred:<org>-read` / `cred:<org>-write`               |
-| `--installation-id <org>=<id>` (repeatable)                                         | `owners.<org>.installationId`                                         |
-| `--default-owner <org>`                                                             | `defaultOwner` (a first install with a single owner defaults to it)   |
-| `--listen <unix:path>`                                                              | `listen`                                                              |
-| `--upstream <url>`                                                                  | `upstream`                                                            |
-| `--app-id <n>`, `--app-private-key <cred-name>`                                     | `app.appId`, `app.privateKey` (`cred:gh-app-key` unless named)        |
-| `--secrets-provider <p>`, `--secrets-path <path>`                                   | `secrets.provider`, `secrets.path` (path is for the `file` provider)  |
-| `--npm`, `--npm-scope`, `--npm-org`, `--npm-registry <url>`, `--npm-token-days`     | the `npm` block, see [npm integration](#npm-integration-npm_scaffold) |
-| `--ghcr-owner <org>`, `--ghcr-username <login>`, `--ghcr-image <glob>` (repeatable) | `ghcr.owners.<org>`; the credential is `cred:<org>-packages`          |
-| `--ghcr-drop-dir <path>`                                                            | `ghcr.dropDir` (default `/srv/gh-broker/ghcr-drop`)                   |
-| `--ghcr-max-archive-bytes <n>`                                                      | `ghcr.maxArchiveBytes`                                                |
-| `--protect-release-tags`, `--no-protect-release-tags`                               | `ghcr.protectReleaseTags`                                             |
+| Flag                                                                                                                                            | Sets                                                                  |
+| ----------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------- |
+| `--config <file>`                                                                                                                               | JSON config file merged on top of the deployed config                 |
+| `--owner <org>` (repeatable)                                                                                                                    | `owners.<org>` = `cred:<org>-read` / `cred:<org>-write`               |
+| `--installation-id <org>=<id>` (repeatable)                                                                                                     | `owners.<org>.installationId`                                         |
+| `--default-owner <org>`                                                                                                                         | `defaultOwner` (a first install with a single owner defaults to it)   |
+| `--listen <unix:path>`                                                                                                                          | `listen`                                                              |
+| `--upstream <url>`                                                                                                                              | `upstream`                                                            |
+| `--app-id <n>`, `--app-private-key <cred-name>`                                                                                                 | `app.appId`, `app.privateKey` (`cred:gh-app-key` unless named)        |
+| `--secrets-provider <p>`, `--secrets-path <path>`                                                                                               | `secrets.provider`, `secrets.path` (path is for the `file` provider)  |
+| `--npm`, `--npm-scope`, `--npm-package`, `--npm-packages-all`, `--no-npm-packages-all`, `--npm-org`, `--npm-registry <url>`, `--npm-token-days` | the `npm` block, see [npm integration](#npm-integration-npm_scaffold) |
+| `--ghcr-owner <org>`, `--ghcr-username <login>`, `--ghcr-image <glob>` (repeatable)                                                             | `ghcr.owners.<org>`; the credential is `cred:<org>-packages`          |
+| `--ghcr-drop-dir <path>`                                                                                                                        | `ghcr.dropDir` (default `/srv/gh-broker/ghcr-drop`)                   |
+| `--ghcr-max-archive-bytes <n>`                                                                                                                  | `ghcr.maxArchiveBytes`                                                |
+| `--protect-release-tags`, `--no-protect-release-tags`                                                                                           | `ghcr.protectReleaseTags`                                             |
 
 Flags that build a single GHCR owner do so for one owner per run; use `--config` for several, or for a credential name other than the derived one.
 
@@ -185,13 +185,15 @@ Optional. It lets `npm_scaffold` create new npm packages and their trusted publi
 
 **Enable or rotate:** re-run the installer with `--npm` (a first interactive install also offers it). The installer then:
 
-1. asks which scopes to allow (`--npm-scope @your-org`, repeatable; defaults to the existing setting, else `@<first owner>`),
-   and, with `--npm-org your-org` (repeatable), also grants the token org read-write on those orgs; the choice is saved as `npm.tokenOrgs` so a later rotation creates the same kind of token,
+1. works out the approved names: the flags win, a flag-less run keeps the saved setting. Scopes come from `--npm-scope @your-org` (repeatable); the scope prompt only appears when neither scopes nor packages are set, and defaults to `@<first owner>`. Unscoped names come only from `--npm-package example-pkg` (repeatable) — there is no prompt for them, and the flag **replaces** the saved list, so repeat every name. Either list may be left empty as long as the other is not.
+   With `--npm-org your-org` (repeatable) the token is also granted org read-write on those orgs (saved as `npm.tokenOrgs` so a rotation repeats it). With `--npm-packages-all` the token is granted read-write on all of the account's packages instead (saved as `npm.tokenPackagesAll` so a rotation repeats it); `--no-npm-packages-all` drops that grant again, back to the saved scopes and package names,
 2. starts an npm web login and shows the login link, then **waits** until you approve it in a browser (the same flow as `npm login --auth-type=web`),
-3. asks for your npm password and a one-time password (both hidden; the password is used for this one request and never stored), and creates a granular token: those scopes read-write, `--npm-token-days` lifetime (default 90), **no 2FA bypass**,
-4. revokes the login session, stores the token as `npm-token` in the chosen credential backend, and adds `"npm": { "token": "cred:npm-token", "scopes": [...] }` to the config.
+3. asks for your npm password and a one-time password (both hidden; the password is used for this one request and never stored), and creates a granular token: those scopes and package names read-write (or all packages with `--npm-packages-all`), `--npm-token-days` lifetime (default 90), **no 2FA bypass**,
+4. revokes the login session, stores the token as `npm-token` in the chosen credential backend, and adds `"npm": { "token": "cred:npm-token", "scopes": [...], "packages": [...] }` to the config (a list is left out when it is empty).
 
 Without 2FA bypass the token can't publish or change trust settings on its own: every npm write `npm_scaffold` makes carries its own one-time password from you (one for the publish, one for the trusted publisher). Running `--npm` again creates a fresh token and replaces the stored one. The installer does not revoke the old token; it says so, and the old one stays valid until it expires or you revoke it in your npm account's Access Tokens settings.
+
+The token must cover the names `npm_scaffold` may create: the approved scopes and unscoped package names. `--npm-package` grants those names explicitly (npm's selected-packages grant); if npm refuses a selected-packages grant for a new unscoped name that does not exist yet, re-run the rotation with `--npm-packages-all` so the token covers every package on the account — every write still needs a one-time password either way.
 
 **Unattended:** the web login needs a browser, so `--non-interactive --npm` takes an existing token instead, via `--secrets-file` (`{ "npm-token": "npm_…" }`) or env `GH_BROKER_SECRET_NPM_TOKEN`.
 

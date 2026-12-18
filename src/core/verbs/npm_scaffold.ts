@@ -27,7 +27,9 @@ import { buildTarball, tarballDigests } from "./npm-tarball.ts";
  * call, which the agent passes through. The token alone can do nothing here.
  *
  * Guardrails, all checked before any npm write:
- *  - the package is under a scope listed in config.npm.scopes;
+ *  - the package is under a scope listed in config.npm.scopes, or its unscoped name is
+ *    listed in config.npm.packages; an unscoped package additionally needs a public repo,
+ *    since unscoped npm packages are always public;
  *  - the repo belongs to the routed owner, is not archived, its package.json on the default
  *    branch names this package, and the publish workflow file exists there;
  *  - the package does not exist yet, or exists only as this verb's own placeholder (resume).
@@ -68,12 +70,12 @@ const DEFAULT_PATH = "package.json";
 const PACKAGE_JSON_PATH = /^(?:[A-Za-z0-9_@-][A-Za-z0-9._@-]*\/)*package\.json$/;
 /** A branch name: git's ref-name rules, narrowed to the characters CLDMV branches use. */
 const BRANCH_NAME = /^[A-Za-z0-9_][A-Za-z0-9._/-]*$/;
-const PACKAGE_NAME = /^@[a-z0-9][a-z0-9._~-]*\/[a-z0-9][a-z0-9._~-]*$/;
+const PACKAGE_NAME = /^(?:@[a-z0-9][a-z0-9._~-]*\/)?[a-z0-9][a-z0-9._~-]*$/;
 
 export interface NpmScaffoldInput {
 	owner: string;
 	repo: string;
-	/** Scoped package name, e.g. "@cldmv/new-thing". */
+	/** Lowercase npm package name: scoped, e.g. "@cldmv/new-thing", or unscoped, e.g. "polyfillme". */
 	package: string;
 	/**
 	 * npm one-time password from the user's authenticator. Named npm_otp because `otp` is the
@@ -93,7 +95,11 @@ export const NPM_SCAFFOLD_SCHEMA = {
 	properties: {
 		owner: { type: "string", description: "Repository owner (a configured owner)." },
 		repo: { type: "string", description: "Repository whose package.json names the package." },
-		package: { type: "string", description: 'Scoped package name, e.g. "@cldmv/new-thing". Must be under a scope in config.npm.scopes.' },
+		package: {
+			type: "string",
+			description:
+				'Lowercase npm package name — scoped, e.g. "@cldmv/new-thing" (under a scope in config.npm.scopes), or unscoped, e.g. "polyfillme" (listed in config.npm.packages).'
+		},
 		npm_otp: {
 			type: "string",
 			description:
@@ -147,6 +153,8 @@ export interface NpmScaffoldDeps {
 	octokit: Octokit;
 	registry: NpmRegistry;
 	scopes: string[];
+	/** Approved unscoped package names, from config.npm.packages. Empty (or left out) allows none. */
+	packages?: string[];
 	/** How long to wait for a staged first publish to go live, and how often to look. */
 	liveWaitMs?: number;
 	livePollMs?: number;
@@ -212,7 +220,7 @@ function validate(input: unknown): ValidInput {
 	if (typeof a.owner !== "string" || !/^[A-Za-z0-9-]+$/.test(a.owner)) fail('"owner" must be a GitHub owner name');
 	if (typeof a.repo !== "string" || !/^[A-Za-z0-9._-]+$/.test(a.repo)) fail('"repo" must be a repository name');
 	if (typeof a.package !== "string" || a.package.length > 214 || !PACKAGE_NAME.test(a.package))
-		fail('"package" must be a lowercase scoped npm package name, e.g. "@cldmv/new-thing"');
+		fail('"package" must be a lowercase npm package name, scoped like "@cldmv/new-thing" or unscoped like "polyfillme"');
 	// Never echo the value: it is a live credential.
 	if (typeof a.npm_otp !== "string" || !/^[0-9]{6,8}$/.test(a.npm_otp))
 		fail('"npm_otp" must be the 6-8 digit npm code from the authenticator');
@@ -347,7 +355,9 @@ export function placeholderDocument(name: string, facts: RepoFacts, access: "pub
 	]);
 	const { integrity, shasum } = tarballDigests(tarball);
 	const tarballName = `${name}-${PLACEHOLDER_VERSION}.tgz`;
-	const unscoped = name.split("/")[1]!;
+	// The tarball file name carries the last name segment: "new-thing" for "@cldmv/new-thing",
+	// the whole name for an unscoped one like "polyfillme".
+	const unscoped = name.split("/").pop()!;
 	return {
 		_id: name,
 		name,
@@ -368,10 +378,23 @@ export function placeholderDocument(name: string, facts: RepoFacts, access: "pub
 
 export async function npmScaffold(input: unknown, deps: NpmScaffoldDeps): Promise<NpmScaffoldResult> {
 	const args = validate(input);
-	const scope = args.package.split("/")[0]!;
-	if (!deps.scopes.includes(scope)) fail(`scope ${scope} is not in config.npm.scopes (${deps.scopes.join(", ")})`);
+	// The allowed list follows the refusal only when it is non-empty (a packages-only config's
+	// scopes are []), so an empty refusal never renders a bare "()" parenthetical.
+	const listNote = (list: string[]) => (list.length ? ` (${list.join(", ")})` : "");
+	if (args.package.startsWith("@")) {
+		const scope = args.package.split("/")[0]!;
+		if (!deps.scopes.includes(scope)) fail(`scope ${scope} is not in config.npm.scopes${listNote(deps.scopes)}`);
+	} else {
+		const packages = deps.packages ?? [];
+		if (!packages.includes(args.package)) fail(`package ${args.package} is not in config.npm.packages${listNote(packages)}`);
+	}
 
 	const facts = await checkRepo(deps.octokit, args);
+	// npm has no restricted access for unscoped packages (its own publish code refuses with
+	// "Can't restrict access to unscoped packages."), so a private repo's URL and description
+	// would go out on a public package. Refuse before anything touches the registry.
+	if (!args.package.startsWith("@") && facts.isPrivate)
+		fail(`unscoped npm packages are always public, but ${facts.repository} is private — use a scoped name`);
 	const access = facts.isPrivate ? "restricted" : "public";
 	const base = {
 		package: args.package,

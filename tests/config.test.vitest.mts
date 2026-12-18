@@ -402,12 +402,57 @@ describe("loadConfig — npm", () => {
 		expect(loadConfig(writeConfig({ ...baseConfig(), npm })).npm).toEqual(npm);
 	});
 
+	it("accepts approved unscoped package names next to scopes", () => {
+		const npm = { token: "cred:npm-token", scopes: ["@cldmv"], packages: ["polyfillme", "example-pkg"] };
+		expect(loadConfig(writeConfig({ ...baseConfig(), npm })).npm).toEqual(npm);
+	});
+
+	it("accepts unscoped package names alone, with scopes left out", () => {
+		expect(loadConfig(writeConfig({ ...baseConfig(), npm: { token: "cred:npm-token", packages: ["polyfillme"] } })).npm).toEqual({
+			token: "cred:npm-token",
+			scopes: [],
+			packages: ["polyfillme"]
+		});
+	});
+
+	it("carries a boolean tokenPackagesAll and refuses anything else", () => {
+		expect(
+			loadConfig(writeConfig({ ...baseConfig(), npm: { token: "cred:npm-token", scopes: ["@cldmv"], tokenPackagesAll: true } })).npm
+		).toEqual({ token: "cred:npm-token", scopes: ["@cldmv"], tokenPackagesAll: true });
+		expect(
+			loadConfig(writeConfig({ ...baseConfig(), npm: { token: "cred:npm-token", scopes: ["@cldmv"], tokenPackagesAll: false } })).npm
+		).toEqual({ token: "cred:npm-token", scopes: ["@cldmv"], tokenPackagesAll: false });
+		// A hand-edited "false" string must not widen the grant (it is truthy in the installer).
+		expect(() =>
+			loadConfig(writeConfig({ ...baseConfig(), npm: { token: "cred:npm-token", scopes: ["@cldmv"], tokenPackagesAll: "false" } }))
+		).toThrow(/config.npm.tokenPackagesAll: must be true or false/);
+	});
+
+	it.each([
+		["a scoped name", "@cldmv/thing"],
+		["an uppercase name", "Polyfillme"],
+		["a name with a slash", "poly/fillme"],
+		["a name that is too long", "a".repeat(215)]
+	])("refuses %s in npm.packages", (_, name) => {
+		expect(() => loadConfig(writeConfig({ ...baseConfig(), npm: { token: "cred:npm-token", packages: [name] } }))).toThrow(
+			/config.npm.packages\[0\]: must be a lowercase unscoped npm package name like "polyfillme"/
+		);
+	});
+
+	it("refuses a non-array npm.packages", () => {
+		expect(() => loadConfig(writeConfig({ ...baseConfig(), npm: { token: "cred:npm-token", packages: "polyfillme" } }))).toThrow(
+			/config.npm.packages: must be an array/
+		);
+	});
+
 	it.each([
 		[[], /config.npm: must be an object/],
 		[{ scopes: ["@cldmv"] }, /config.npm.token/],
 		[{ token: "npm_inline_secret", scopes: ["@cldmv"] }, /config.npm.token/],
-		[{ token: "cred:npm-token" }, /config.npm.scopes: must be a non-empty array/],
-		[{ token: "cred:npm-token", scopes: [] }, /config.npm.scopes: must be a non-empty array/],
+		[{ token: "cred:npm-token" }, /config.npm: needs at least one entry in scopes or packages/],
+		[{ token: "cred:npm-token", scopes: [] }, /config.npm: needs at least one entry in scopes or packages/],
+		[{ token: "cred:npm-token", packages: [] }, /config.npm: needs at least one entry in scopes or packages/],
+		[{ token: "cred:npm-token", scopes: "cldmv" }, /config.npm.scopes: must be an array/],
 		[{ token: "cred:npm-token", scopes: ["cldmv"] }, /config.npm.scopes\[0\]/],
 		[{ token: "cred:npm-token", scopes: ["@CLDMV"] }, /config.npm.scopes\[0\]/],
 		[{ token: "cred:npm-token", scopes: ["@cldmv"], registry: "http://registry.npmjs.org" }, /config.npm.registry: must be an https URL/],

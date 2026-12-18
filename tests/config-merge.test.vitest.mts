@@ -23,8 +23,10 @@ import {
 	secretsBlock,
 	addClaudeConfigDirs,
 	checkClaudeConfigDirs,
+	planNpm,
 	DEFAULT_GHCR_DROP_DIR
 } from "../src/cli/config-merge.ts";
+import type { InstallArgs } from "../src/cli/install-args.ts";
 
 const example = {
 	listen: "agents:/run/gh-broker/agents",
@@ -121,6 +123,19 @@ describe("mergeConfig", () => {
 		const npm = { token: "cred:npm-token", scopes: ["@cldmv"] };
 		expect(mergeConfig(example, { ...example, npm }).npm).toEqual(npm);
 		expect(mergeConfig(example, { ...example }).npm).toBeUndefined();
+	});
+
+	it("keeps npm.packages through the merge, next to scopes and alone", () => {
+		const withPackages = { token: "cred:npm-token", scopes: ["@cldmv"], packages: ["polyfillme"], tokenPackagesAll: true };
+		expect(mergeConfig(example, { ...example, npm: withPackages }).npm).toEqual(withPackages);
+		const packagesOnly = { token: "cred:npm-token", packages: ["polyfillme"] };
+		expect(mergeConfig(example, { ...example, npm: packagesOnly }).npm).toEqual(packagesOnly);
+		// layerConfig (a --config file / flags) merges the npm block per field, packages included.
+		expect(layerConfig({ npm: { token: "cred:t", scopes: ["@a"] } }, { npm: { packages: ["polyfillme"] } }).npm).toEqual({
+			token: "cred:t",
+			scopes: ["@a"],
+			packages: ["polyfillme"]
+		});
 	});
 
 	it("keeps the example's scalars when current omits them, and tolerates configs with no owners", () => {
@@ -565,5 +580,112 @@ describe("claudeConfigDirs (#163)", () => {
 		);
 		expect(() => readOperatorConfig("/c.json", read('{"claudeConfigDirs":{"repo":"/x"}}'))).toThrow(/must be a list of absolute paths/);
 		expect(() => checkClaudeConfigDirs({ "Bad Name": ["/x"] }, "x")).toThrow(/not a valid agent user name/);
+	});
+});
+
+describe("planNpm (#313)", () => {
+	const base = { tools: [], owners: { acme: { read: "cred:r", write: "cred:w" } } };
+	const savedNpm = { token: "cred:npm-token", scopes: ["@cldmv"] };
+	const saved = { ...base, npm: savedNpm };
+	const opts = (extra: Partial<InstallArgs> = {}): InstallArgs => ({
+		positional: [],
+		nonInteractive: true,
+		createAgentUser: false,
+		noMcpConfig: false,
+		npm: true,
+		npmScopes: [],
+		npmPackages: [],
+		npmOrgs: [],
+		cliSecrets: {},
+		...extra
+	});
+
+	it("builds the block from the flags, logs the names, and rotates when a token exists", async () => {
+		const plan = await planNpm({
+			opts: opts({ npmScopes: ["@cldmv"], npmPackages: ["example-pkg"], npmOrgs: ["cldmv"] }),
+			current: saved,
+			merged: saved
+		});
+		expect(plan.mint).toBe(true);
+		expect(plan.npm).toEqual({
+			token: "cred:npm-token",
+			scopes: ["@cldmv"],
+			packages: ["example-pkg"],
+			tokenOrgs: ["cldmv"]
+		});
+		expect(plan.logs[0]).toContain("rotating the npm token for @cldmv, example-pkg (plus org read-write on cldmv)");
+	});
+
+	it("logs the all-packages grant from the SAVED config when no flag is given", async () => {
+		const withSaved = { ...saved, npm: { ...savedNpm, tokenPackagesAll: true } };
+		const plan = await planNpm({ opts: opts(), current: withSaved, merged: withSaved });
+		expect(plan.npm?.tokenPackagesAll).toBe(true);
+		expect(plan.logs[0]).toContain("(all packages)");
+	});
+
+	it("--no-npm-packages-all drops the saved all-packages grant, and neither flag keeps it", async () => {
+		const withSaved = { ...saved, npm: { ...savedNpm, tokenPackagesAll: true } };
+		const off = await planNpm({ opts: opts({ npmPackagesAll: false }), current: withSaved, merged: withSaved });
+		expect(off.npm).not.toHaveProperty("tokenPackagesAll");
+		expect(off.logs[0]).not.toContain("(all packages)");
+		const kept = await planNpm({ opts: opts(), current: withSaved, merged: withSaved });
+		expect(kept.npm?.tokenPackagesAll).toBe(true);
+	});
+
+	it("the flag turns the grant on over a saved off/false value", async () => {
+		const withFalse = { ...saved, npm: { ...savedNpm, tokenPackagesAll: false } };
+		const on = await planNpm({ opts: opts({ npmPackagesAll: true }), current: withFalse, merged: withFalse });
+		expect(on.npm?.tokenPackagesAll).toBe(true);
+	});
+
+	it("leaves empty scopes out of the saved block, and the @<first owner> default only applies when both lists are empty", async () => {
+		const asked: string[] = [];
+		const withPackages = await planNpm({
+			opts: opts({ npmPackages: ["example-pkg"] }),
+			current: null,
+			merged: { ...base, npm: { token: "cred:npm-token" } },
+			ask: async (q) => (asked.push(q), "@never")
+		});
+		expect(asked).toEqual([]); // no scope prompt when packages are set
+		expect(withPackages.npm).toEqual({ token: "cred:npm-token", packages: ["example-pkg"] });
+		const fallback = await planNpm({ opts: opts(), current: null, merged: { ...base, npm: { token: "cred:npm-token" } } });
+		expect(fallback.npm?.scopes).toEqual(["@acme"]);
+		expect(fallback.logs[0]).toContain("enabling for @acme");
+	});
+
+	it("prompts for scopes when nothing else sets them, and validates the answers", async () => {
+		const plan = await planNpm({
+			opts: opts({ nonInteractive: false }),
+			current: null,
+			merged: { ...base, npm: { token: "cred:npm-token" } },
+			ask: async () => "@other, @two"
+		});
+		expect(plan.npm?.scopes).toEqual(["@other", "@two"]);
+		await expect(
+			planNpm({
+				opts: opts({ nonInteractive: false }),
+				current: null,
+				merged: { ...base, npm: { token: "cred:npm-token" } },
+				ask: async () => "Bad"
+			})
+		).rejects.toThrow(/npm scope must be a lowercase npm scope like "@acme"/);
+		await expect(planNpm({ opts: opts({ npmPackages: ["Example"] }), current: null, merged: base })).rejects.toThrow(
+			/npm package name must be a lowercase unscoped npm name like "example-pkg"/
+		);
+	});
+
+	it("notes a rotation is needed when a --config changes the approved names without --npm", async () => {
+		const plan = await planNpm({
+			opts: opts({ npm: false }),
+			current: saved,
+			merged: { ...base, npm: { ...savedNpm, packages: ["example-pkg"] } }
+		});
+		expect(plan.mint).toBe(false);
+		expect(plan.logs.join("\n")).toMatch(/the approved scopes or packages changed; rotate the npm token with --npm/);
+	});
+
+	it("says nothing about a rotation when the approved names are unchanged", async () => {
+		const plan = await planNpm({ opts: opts({ npm: false }), current: saved, merged: saved });
+		expect(plan.logs).toEqual(["  enabled for @cldmv (rotate the token with --npm)"]);
 	});
 });
