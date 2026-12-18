@@ -64,6 +64,7 @@ import { minimizeComment, type MinimizeCommentInput } from "../verbs/minimize_co
 import { deleteBranch, type DeleteBranchInput } from "../verbs/delete_branch.ts";
 import { dismissAlert, type DismissAlertInput } from "../verbs/dismiss_alert.ts";
 import { NpmRegistry } from "../verbs/npm-registry.ts";
+import { MANIFEST } from "./manifest.ts";
 import { mergePullRequestWithRecovery, type MergeRecoveryOptions } from "./verbs/merge-recovery.ts";
 // The recovery options ride the public seams below (RouteDeps.merge.recovery), so the
 // type is part of this module's surface too.
@@ -72,6 +73,14 @@ export type { MergeRecoveryOptions };
 /** What the router needs from the upstream (hosted-MCP) client pool. */
 export interface Upstream {
 	forward(tool: string, args: Record<string, unknown>, token: string, signal?: AbortSignal, timeoutMs?: number): Promise<CallToolResult>;
+	/**
+	 * Optional: the forward for a write-mode call (issue #326). A write may already have run
+	 * on GitHub when the transport throws, so a pooled upstream implements this to resend it
+	 * only when the request provably never ran. An upstream without it gets writes through
+	 * `forward`, call shape unchanged. An upstream whose `forward` retries internally MUST
+	 * implement this too: without it, a write it forwards is not protected from being resent.
+	 */
+	write?: { forward: Upstream["forward"] };
 }
 
 /**
@@ -286,6 +295,10 @@ export async function dispatchCall(
 	person: string,
 	notes?: MergeDispatchNotes
 ): Promise<CallToolResult> {
+	// Issue #326: a write-mode forward goes through the upstream's write forward, so the pool
+	// never resends it after the request may have reached GitHub. The manifest's own mode
+	// counts too, so a write tool configured as read still gets the protection.
+	const write = rule.mode === "write" || MANIFEST[tool]?.mode === "write";
 	if (tool === "merge_pull_request" && !rule.custom && !rule.augment) {
 		// Issue #322: this one forwarded tool recovers from a 5xx / "merge already in
 		// progress" failure GitHub completes anyway. The forward itself is the exact
@@ -310,7 +323,7 @@ export async function dispatchCall(
 		if (pacer) paced = await pacer.wait(owner, deps.signal);
 		try {
 			return await mergePullRequestWithRecovery(
-				() => forwardCall(deps.upstream, tool, args, token, deps.signal, deps.timeoutMs),
+				() => forwardCall(deps.upstream, tool, args, token, deps.signal, deps.timeoutMs, write),
 				() => client(deps, token),
 				args,
 				deps.signal,
@@ -325,8 +338,8 @@ export async function dispatchCall(
 	return rule.custom
 		? dispatchCustom(deps, tool, args, owner, token, person)
 		: rule.augment
-			? dispatchAugmented(deps, tool, args, owner, token)
-			: forwardCall(deps.upstream, tool, args, token, deps.signal, deps.timeoutMs);
+			? dispatchAugmented(deps, tool, args, owner, token, write)
+			: forwardCall(deps.upstream, tool, args, token, deps.signal, deps.timeoutMs, write);
 }
 
 /**
@@ -340,14 +353,18 @@ export function forwardCall(
 	args: Record<string, unknown>,
 	token: string,
 	signal?: AbortSignal,
-	timeoutMs?: number
+	timeoutMs?: number,
+	write?: boolean
 ): Promise<CallToolResult> {
+	// A write goes through the upstream's write forward when it has one (issue #326); the call
+	// shape is the same either way.
+	const target = write && upstream.write ? upstream.write : upstream;
 	// Each optional argument appears only when set — a signal-only call stays today's exact
 	// four-argument shape, and the daemon (neither set) stays at three.
-	if (signal !== undefined && timeoutMs !== undefined) return upstream.forward(tool, args, token, signal, timeoutMs);
-	if (signal !== undefined) return upstream.forward(tool, args, token, signal);
-	if (timeoutMs !== undefined) return upstream.forward(tool, args, token, undefined, timeoutMs);
-	return upstream.forward(tool, args, token);
+	if (signal !== undefined && timeoutMs !== undefined) return target.forward(tool, args, token, signal, timeoutMs);
+	if (signal !== undefined) return target.forward(tool, args, token, signal);
+	if (timeoutMs !== undefined) return target.forward(tool, args, token, undefined, timeoutMs);
+	return target.forward(tool, args, token);
 }
 
 /**
@@ -536,12 +553,13 @@ export async function dispatchAugmented(
 	tool: string,
 	args: Record<string, unknown>,
 	owner: string,
-	token: string
+	token: string,
+	write?: boolean
 ): Promise<CallToolResult> {
 	switch (tool) {
 		case "pull_request_read": {
 			const { ciVerbosity, logLines, ...upstreamArgs } = args as Record<string, unknown> & { ciVerbosity?: number; logLines?: number };
-			const result = await forwardCall(deps.upstream, tool, upstreamArgs, token, deps.signal, deps.timeoutMs);
+			const result = await forwardCall(deps.upstream, tool, upstreamArgs, token, deps.signal, deps.timeoutMs, write);
 			if (ciVerbosity === undefined) return result;
 			if ((upstreamArgs.method ?? "get") !== "get") return result; // only the single-PR "get" shape is augmentable
 
@@ -574,7 +592,7 @@ export async function dispatchAugmented(
 				logLines?: number;
 				maxDetail?: number;
 			};
-			const result = await forwardCall(deps.upstream, tool, upstreamArgs, token, deps.signal, deps.timeoutMs);
+			const result = await forwardCall(deps.upstream, tool, upstreamArgs, token, deps.signal, deps.timeoutMs, write);
 			if (ciVerbosity === undefined) return result;
 
 			const textBlock = result.content?.find((c) => (c as { type?: string }).type === "text") as { text?: string } | undefined;
@@ -609,6 +627,6 @@ export async function dispatchAugmented(
 			return result;
 		}
 		default:
-			return forwardCall(deps.upstream, tool, args, token, deps.signal, deps.timeoutMs);
+			return forwardCall(deps.upstream, tool, args, token, deps.signal, deps.timeoutMs, write);
 	}
 }
