@@ -19,17 +19,17 @@ It runs as a dedicated `gh-broker` system user, holds a read-scoped and a write-
 
 ## ✨ What's New
 
-### Latest: v0.20.2 (December 2026)
+### Latest: v0.20.3 (December 2026)
 
-- **Test and tooling fixes.** A scrub crash test that could compare against a read of the store taken before the daemon's write is fixed, and dev tooling moves to `@cldmv/vitest-runner` 2.1.0 and `@cldmv/configs` 1.7.1. No runtime code changed.
-- [View full v0.20.2 Changelog](https://github.com/CLDMV/gh-broker/blob/master/docs/changelog/v0/v0.20.2.md)
+- **Test runner bump, no runtime change** — `@cldmv/vitest-runner` moves to 2.2.2, which loads `flatted` from its own dependencies and passes a `--config` through to the coverage merge ([#320](https://github.com/CLDMV/gh-broker/pull/320), [#323](https://github.com/CLDMV/gh-broker/pull/323)). Dev dependency only; no runtime code changed.
+- [View full v0.20.3 Changelog](https://github.com/CLDMV/gh-broker/blob/master/docs/changelog/v0/v0.20.3.md)
 
 ### Recent Releases
 
+- **v0.20.2** (December 2026) — a scrub crash test fix, `@cldmv/vitest-runner` 2.1.0 and `@cldmv/configs` 1.7.1; no runtime change ([Changelog](https://github.com/CLDMV/gh-broker/blob/master/docs/changelog/v0/v0.20.2.md))
 - **v0.20.1** (December 2026) — a CLA check for pull requests from forks, and a fix for a flaky scrub crash test that raced the restarted daemon's repo-id check ([Changelog](https://github.com/CLDMV/gh-broker/blob/master/docs/changelog/v0/v0.20.1.md))
 - **v0.20.0** (December 2026) — `scrub`, a write tool that rebuilds a repository in place and brings every issue back on its original number, gated by a separate single-use authenticator code ([Changelog](https://github.com/CLDMV/gh-broker/blob/master/docs/changelog/v0/v0.20.0.md))
 - **v0.19.0** (November 2026) — `content_edit_history`, a read verb for the edit revisions GitHub keeps on issue bodies, PR bodies and comments ([Changelog](https://github.com/CLDMV/gh-broker/blob/master/docs/changelog/v0/v0.19.0.md))
-- **v0.18.0** (November 2026) — a CommonJS entry, and `dist/` built one file per module instead of bundled, with `gh-broker upgrade` deploying the runtime `node_modules` ([Changelog](https://github.com/CLDMV/gh-broker/blob/master/docs/changelog/v0/v0.18.0.md))
 
 📚 For the complete version history, see the [docs/changelog/](https://github.com/CLDMV/gh-broker/tree/master/docs/changelog/) folder.
 
