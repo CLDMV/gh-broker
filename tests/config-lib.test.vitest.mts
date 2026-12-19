@@ -7,7 +7,7 @@
  *	@Email: <Shinrai@users.noreply.github.com>
  *	-----
  *	@Last modified by: Nate Corcoran <CLDMV> (Shinrai@users.noreply.github.com)
- *	@Last modified time: 2026-11-28T22:54:24-08:00 (1795935264)
+ *	@Last modified time: 2026-12-18T16:08:15-08:00 (1797638895)
  *	-----
  *	@Copyright: Copyright (c) 2013-2026 Catalyzed Motivation Inc. All rights reserved.
  *
@@ -45,7 +45,8 @@ function baseConfig(): Record<string, unknown> {
 
 /** The lib fields of a loaded config, in parseConfigLib's terms. */
 function libOf(config: ReturnType<typeof loadConfig>) {
-	const { listen: _listen, upstream: _upstream, secrets: _secrets, otp: _otp, ...lib } = config;
+	// The daemon-only fields, per parseConfigLib's Omit list (merge joined with the pacing).
+	const { listen: _listen, upstream: _upstream, secrets: _secrets, otp: _otp, merge: _merge, ...lib } = config;
 	return lib;
 }
 

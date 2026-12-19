@@ -1008,7 +1008,17 @@ A dismissal needs a `reason`, spelled the way GitHub's API takes it for that kin
 
 Merge a PR into its base branch. Proxied to the hosted MCP, `mode: "write"`, gated by default. On a clean run the upstream result comes back unchanged.
 
-GitHub sometimes fails the merge call with a 5xx or a "merge already in progress" error while completing the merge anyway, and then never creates the push event for the merge commit — so no check suite appears on it and no CI runs on the base branch. On such a failure the broker does not retry the merge (the one-time approval code was already spent): it polls the PR for up to 60 seconds until it shows `merged: true`, stopping early if the PR is closed unmerged or in a merge conflict, then waits up to another 60 seconds for a check suite on the merge commit. When the merge landed, the answer is a recovered result instead of the error:
+**Merge pacing.** In production data, a merge that started within a few seconds of the previous merge on the same account finishing hung ~11 s and came back 502/504, while merges with a gap of 5 s or more never did. A merge therefore waits until at least `config.merge.pacing` (default 8000) milliseconds have passed since the previous `merge_pull_request` for the same owner finished — whatever that one returned. Merges for the same owner that arrive together go through one at a time, in arrival order, each spaced from the previous one's finish; other owners and other tools never wait, and a merge with no recent previous merge doesn't wait either. Pacing is per configured owner — the owner the call names, not the GitHub account behind the PAT — so calls under different configured owners never wait for each other. The wait sits after the OTP check (a call that is waiting has already passed the gate, so waiting never shortens the code's 300 s window) and before the merge call. The lane is released as soon as the merge has landed or failed for good, so the recovery's check-suite poll (below) runs outside it and the next same-owner merge waits only the pacing interval from the merge itself finishing, never the check-suite window. A library host's aborted call stops waiting at once, without holding up the merges behind it; the daemon doesn't pass a call's cancellation into the dispatch yet (issue #329). `pacing: 0` turns pacing off.
+
+```json
+"merge": {
+	"pacing": 8000
+}
+```
+
+When a merge waited, its audit row says so (`"detail": "paced 6.2 s"` on the success row, `paced 6.2 s; …` before the error detail), so a slow batch is explainable afterwards. The figure is the whole wait, from the call's arrival to its merge starting — time queued behind an earlier same-owner merge included — and a wait under 50 ms records no detail.
+
+**Failure recovery.** GitHub sometimes fails the merge call with a 5xx or a "merge already in progress" error while completing the merge anyway, and then never creates the push event for the merge commit — so no check suite appears on it and no CI runs on the base branch. A thrown timeout or network error from the merge call is recovered the same way. On such a failure the broker does not retry the merge (the one-time approval code was already spent): it polls the PR for up to 60 seconds until it shows `merged: true`, stopping early if the PR is closed unmerged or in a merge conflict, then waits up to another 60 seconds for a check suite on the merge commit. When the merge landed, the answer is a recovered result instead of the error:
 
 ```json
 {
@@ -1020,7 +1030,9 @@ GitHub sometimes fails the merge call with a 5xx or a "merge already in progress
 }
 ```
 
-`push_event` is `present` when a check suite landed on the merge commit, `missing` when none appeared within the window (no push event, so base-branch CI didn't run), or `unknown` when the check-suite read couldn't be answered — for example a token without Checks read; the HTTP status is in the `note`. When the PR never merges within the window, the original error comes back unchanged with a note that the merge wasn't seen during polling.
+`push_event` is `present` when a check suite landed on the merge commit. It is `missing` when no check suite appeared within the window — an observation, not a proof: the push event may be missing, so base-branch CI may not have run (a base branch with no push-triggered checks looks the same). It is `unknown` when the outcome was never observed: the check-suite read couldn't be answered (for example a token without Checks read — the HTTP status is in the `note`), no read ever succeeded through the window, the merge result carried no `merge_commit_sha`, or polling was aborted.
+
+When the PR never merges within the window, the original error comes back with a note that the merge wasn't seen during polling. The other exits return the original error exactly as it was, with no note: a PR that closed unmerged or sits in a merge conflict (the merge will not land without a new, human merge call), a PR that vanished (404 during polling), and a call that was aborted.
 
 ---
 

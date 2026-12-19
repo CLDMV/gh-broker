@@ -7,7 +7,7 @@
  *	@Email: <Shinrai@users.noreply.github.com>
  *	-----
  *	@Last modified by: Nate Corcoran <CLDMV> (Shinrai@users.noreply.github.com)
- *	@Last modified time: 2026-11-28T22:54:17-08:00 (1795935257)
+ *	@Last modified time: 2026-12-18T17:07:42-08:00 (1797642462)
  *	-----
  *	@Copyright: Copyright (c) 2013-2026 Catalyzed Motivation Inc. All rights reserved.
  *
@@ -28,8 +28,8 @@
  *     exception is each deployed tool's boolean `otp` and `enabled`, which carry onto the same
  *     tool in the new list (they never add a tool).
  *   - Everything else is operator data and the deployed copy wins over the example: `listen`,
- *     `upstream`, `defaultOwner`, `owners`, `ghcr`, `app`, `secrets`, `npm`, `otp`,
- *     `claudeConfigDirs` (each agent's extra Claude config folders, #163; layers add to it). The example ships
+ *     `upstream`, `defaultOwner`, `owners`, `ghcr`, `app`, `secrets`, `npm`, `otp`, `scrub`,
+ *     `merge` (#322), `claudeConfigDirs` (each agent's extra Claude config folders, #163; layers add to it). The example ships
  *     none of the owner-specific ones, so a fresh install has no owners until the operator
  *     supplies one (--owner, --config, or the interactive prompt).
  *   - Layers 3 and 4 are merged on top of what is deployed rather than replacing it: scalars are
@@ -40,7 +40,7 @@
  * The result is validated by the real loader (`--check`) before anything is deployed, and a
  * --config file may hold only `cred:` references, never token values.
  */
-import type { AppConfig, NpmConfig, OtpConfig, OwnerCreds, ScrubConfig, SecretsConfig, ToolRule } from "../types.ts";
+import type { AppConfig, MergeConfig, NpmConfig, OtpConfig, OwnerCreds, ScrubConfig, SecretsConfig, ToolRule } from "../types.ts";
 import type { GhcrConfig } from "../verbs/ghcr/config.ts";
 import type { InstallArgs } from "./install-args.ts";
 import { NPM_SCOPE } from "./install-args.ts";
@@ -67,6 +67,8 @@ export interface ConfigLayer {
 	ghcr?: Partial<GhcrConfig>;
 	otp?: Partial<OtpConfig>;
 	scrub?: Partial<ScrubConfig>;
+	/** Per-owner merge pacing (#322) — operator data like the other optional blocks. */
+	merge?: Partial<MergeConfig>;
 	claudeConfigDirs?: ClaudeConfigDirs;
 }
 
@@ -81,7 +83,20 @@ export const DEFAULT_GHCR_DROP_DIR = "/srv/gh-broker/ghcr-drop";
 /** The credential the npm token is stored under when the installer creates it. */
 export const NPM_TOKEN_REF = "cred:npm-token";
 
-const OPERATOR_KEYS = ["listen", "upstream", "defaultOwner", "owners", "app", "secrets", "npm", "ghcr", "otp", "scrub", "claudeConfigDirs"];
+const OPERATOR_KEYS = [
+	"listen",
+	"upstream",
+	"defaultOwner",
+	"owners",
+	"app",
+	"secrets",
+	"npm",
+	"ghcr",
+	"otp",
+	"scrub",
+	"merge",
+	"claudeConfigDirs"
+];
 const isObject = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null && !Array.isArray(v);
 /** Shapes of live GitHub / npm tokens (classic, fine-grained, app, npm granular). */
 const TOKEN_SHAPE = /\b(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|npm_[A-Za-z0-9]{30,})\b/;
@@ -127,6 +142,10 @@ export function mergeConfig(example: ConfigLayer, current: ConfigLayer | null | 
 	// deployed scrub section survives an upgrade untouched and the daemon validates it.
 	if (current.scrub !== undefined) out.scrub = { ...(example.scrub ?? {}), ...structuredClone(current.scrub) };
 
+	// merge: operator data the same way (#322) — the example ships none, so a deployed
+	// merge section survives an upgrade untouched and the daemon validates it.
+	if (current.merge !== undefined) out.merge = { ...(example.merge ?? {}), ...structuredClone(current.merge) };
+
 	return out;
 }
 
@@ -141,7 +160,7 @@ export function layerConfig(base: ConfigLayer, overlay: ConfigLayer): ConfigLaye
 	for (const k of ["listen", "upstream", "defaultOwner"]) {
 		if (over[k] !== undefined) outKeyed[k] = over[k];
 	}
-	for (const k of ["app", "secrets", "npm", "otp", "scrub"]) {
+	for (const k of ["app", "secrets", "npm", "otp", "scrub", "merge"]) {
 		if (over[k] !== undefined) outKeyed[k] = { ...((outKeyed[k] as object | undefined) ?? {}), ...structuredClone(over[k] as object) };
 	}
 	if (overlay.owners !== undefined) {

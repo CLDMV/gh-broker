@@ -7,7 +7,7 @@
  *	@Email: <Shinrai@users.noreply.github.com>
  *	-----
  *	@Last modified by: Nate Corcoran <CLDMV> (Shinrai@users.noreply.github.com)
- *	@Last modified time: 2026-12-15T06:11:04-08:00 (1797343864)
+ *	@Last modified time: 2026-12-18T17:07:44-08:00 (1797642464)
  *	-----
  *	@Copyright: Copyright (c) 2013-2026 Catalyzed Motivation Inc. All rights reserved.
  *
@@ -23,42 +23,61 @@
  *
  * On a recoverable failure the PR is polled until it shows merged (a closed-unmerged PR
  * or a merge conflict stops the wait early), then the merge commit is read and the
- * check-suite list is polled: one or more suites means the push event landed, none
- * within the window means it did not, and an unanswered read (for example a token
- * without Checks read) is reported as unknown rather than as an error. Intervals and
- * windows are injectable so hosts and tests can shrink them; the call's signal, when
- * there is one, stops the polling at once.
+ * check-suite list is polled: one or more suites means the push event landed, no suite
+ * by the window's end means none was seen (the push event may be missing, so base-branch
+ * CI may not have run), and an unanswered read (for example a token without Checks read)
+ * is reported as unknown rather than as an error. Intervals, windows and the per-read
+ * time limit are injectable so tests and direct dispatchCall callers can shrink them;
+ * the call's signal, when there is one, stops the polling at once.
  */
 
 import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
 import type { Octokit } from "@octokit/core";
 
-/** Poll intervals and windows, all injectable for tests and hosts. */
+/**
+ * The recovery's intervals, windows and per-read time limit, all in milliseconds and all
+ * injectable — for tests and direct dispatchCall callers that need an instant or bounded
+ * run. The daemon passes nothing and runs the defaults.
+ */
 export interface MergeRecoveryOptions {
-	/** Milliseconds between PR polls. Default 3000. */
-	prPollMs?: number;
-	/** Milliseconds to keep waiting for the PR to show merged. Default 60000. */
-	prWindowMs?: number;
-	/** Milliseconds between check-suite polls. Default 5000. */
-	checkPollMs?: number;
-	/** Milliseconds to keep waiting for a check suite on the merge commit. Default 60000. */
-	checkWindowMs?: number;
+	/** The PR poll: interval and window, milliseconds. Defaults: poll 3000, window 60000. */
+	pr?: { poll?: number; window?: number };
+	/** The check-suite poll: interval and window, milliseconds. Defaults: poll 5000, window 60000. */
+	check?: { poll?: number; window?: number };
+	/** One poll read's own time limit, milliseconds — one hung read must not stretch the
+	 * window out to the HTTP stack's own (undici's ~300 s) default. Default 10000. */
+	read?: { timeout?: number };
 }
 
-const DEFAULTS: Required<MergeRecoveryOptions> = { prPollMs: 3000, prWindowMs: 60_000, checkPollMs: 5000, checkWindowMs: 60_000 };
+/** The resolved shape: every field filled from the defaults. */
+interface ResolvedOptions {
+	pr: { poll: number; window: number };
+	check: { poll: number; window: number };
+	read: { timeout: number };
+}
+
+const DEFAULTS: ResolvedOptions = {
+	pr: { poll: 3000, window: 60_000 },
+	check: { poll: 5000, window: 60_000 },
+	read: { timeout: 10_000 }
+};
 
 /**
- * The failure texts recovery waits out, matched case-insensitively against the error
- * text the hosted MCP returns. The hosted MCP wraps the REST error as
- * "failed to merge pull request: <go-github's ErrorResponse.Error()>", whose shape is
- * "METHOD url: STATUS Message []" — so a 5xx is anchored on the colon before the status
- * (a PR number inside the URL never reads as one), plus the GitHub body's own phrases.
+ * The failure texts recovery waits out. The status is anchored to the position it holds
+ * in go-github's ErrorResponse.Error() — "METHOD url: STATUS Message []", the colon right
+ * after the request URL — so a 4xx body that happens to mention a number (a check named
+ * "shard: 500 tests") never reads as a 5xx. The GitHub body phrases ("server error",
+ * "couldn't respond") therefore need no pattern of their own: they only ever ride on a
+ * 5xx in the status position, which the first two patterns already match. The hosted
+ * MCP's non-JSON-body variant ("unexpected status 502: …") is anchored on its own
+ * prefix, and "merge already in progress" counts only together with a 405/409 in the
+ * status position.
  */
 const RECOVERABLE: Array<RegExp> = [
-	/:\s*5\d\d(?:\s|$)/,
-	/\bstatus\s*[:= ]\s*5\d\d\b/i,
-	/\b(?:internal server error|server error|bad gateway|gateway timeout|service unavailable)\b/i,
-	/already in progress/i
+	/https?:\/\/\S+:\s*5\d\d\b/,
+	/\/merge:\s*5\d\d\b/,
+	/\bunexpected status\s+5\d\d\b/,
+	/(?:https?:\/\/\S+|\/merge):\s*(?:405|409)\b[^\n]*\balready in progress\b/i
 ];
 
 /** Thrown transport failures recovery waits out: a gateway/SDK timeout or a dead connection. */
@@ -96,13 +115,13 @@ function isRecoverableFailure(text: string): boolean {
 	return RECOVERABLE.some((re) => re.test(text));
 }
 
-/** The one-line "what failed" the recovered note names. */
+/** The one-line "what failed" the recovered note names — anchored like RECOVERABLE. */
 function failureSummary(text: string): string {
-	const code = /:\s*(5\d\d)(?:\s|$)/.exec(text)?.[1] ?? /\bstatus\s*[:= ]\s*(5\d\d)\b/i.exec(text)?.[1];
+	const code = /(?:https?:\/\/\S+|\/merge):\s*(5\d\d)\b/.exec(text)?.[1] ?? /\bunexpected status\s+(5\d\d)\b/.exec(text)?.[1];
 	if (code) return `merge call returned ${code}`;
-	const keyword = /\b(internal server error|server error|bad gateway|gateway timeout|service unavailable)\b/i.exec(text)?.[1];
-	if (keyword) return `merge call failed with "${keyword.toLowerCase()}"`;
 	if (/already in progress/i.test(text)) return 'merge call failed with "merge already in progress"';
+	const keyword = /\b(?:internal server error|server error|bad gateway|gateway timeout|service unavailable)\b/i.exec(text)?.[1];
+	if (keyword) return `merge call failed with "${keyword.toLowerCase()}"`;
 	return `merge call failed (${truncate(text, 160)})`;
 }
 
@@ -131,6 +150,30 @@ function seconds(ms: number): number {
 	return Math.round(ms / 1000);
 }
 
+/**
+ * One poll read, under its own time limit. The read runs on a fresh controller's signal
+ * that the read timeout and the call's signal (when there is one) both abort — the
+ * equivalent of `AbortSignal.any([AbortSignal.timeout(ms), callSignal])`, built on a
+ * controller so the timer is torn down in the finally and nothing outlives the read. A
+ * read timeout fails that one read (the poll retries to the window); it never aborts the
+ * whole recovery.
+ */
+async function pollRead<T>(run: (perRead: AbortSignal) => Promise<T>, signal: AbortSignal | undefined, timeoutMs: number): Promise<T> {
+	const controller = new AbortController();
+	const timer = setTimeout(() => controller.abort(), timeoutMs);
+	const onAbort = (): void => controller.abort(signal!.reason);
+	if (signal) {
+		if (signal.aborted) onAbort();
+		else signal.addEventListener("abort", onAbort, { once: true });
+	}
+	try {
+		return await run(controller.signal);
+	} finally {
+		clearTimeout(timer);
+		signal?.removeEventListener("abort", onAbort);
+	}
+}
+
 interface PullRow {
 	merged?: boolean;
 	state?: string;
@@ -143,86 +186,142 @@ interface PullRow {
  * in one of the ways GitHub finishes the merge anyway — the read-only recovery. Every
  * other failure (405 "not mergeable", 409 "head branch was modified", 422, 403, …) and
  * every success comes back exactly as the forward produced it.
+ *
+ * `onLanded` (issue #322) fires exactly once, when the merge has landed or failed for
+ * good: after the forward returns, or when Phase 1 ends — a PR seen merged, a
+ * pass-through, a give-up, or an abort. The check-suite poll (Phase 2) runs after it, so
+ * a host that releases a per-owner lane there (the merge pacer's `finish`) never holds
+ * that lane through the check-suite window. The callback is guarded, so a caller that
+ * also finishes in its own `finally` cannot double-fire it.
  */
 export async function mergePullRequestWithRecovery(
 	forward: () => Promise<CallToolResult>,
 	newClient: () => Octokit,
 	args: Record<string, unknown>,
 	signal: AbortSignal | undefined,
-	options: MergeRecoveryOptions | undefined
+	options: MergeRecoveryOptions | undefined,
+	onLanded?: () => void
 ): Promise<CallToolResult> {
-	let original: CallToolResult | undefined;
-	let thrown: Error | undefined;
-	let summary: string;
+	let notified = false;
+	const landed = (): void => {
+		if (notified) return;
+		notified = true;
+		onLanded?.();
+	};
+
+	// The forward, the triage and Phase 1 — everything up to and including the wait for
+	// the merge to land. Phase 2 (the check-suite poll) runs after the callback below.
+	let settled: {
+		result?: CallToolResult;
+		sha?: string | null;
+		octokit?: Octokit;
+		owner?: string;
+		repo?: string;
+		summary?: string;
+		opts?: ResolvedOptions;
+	};
 	try {
-		const result = await forward();
-		if (!isErrorResult(result)) return result; // success (or a non-error shape) — unchanged
-		const text = firstText(result);
-		if (!text || !isRecoverableFailure(text)) return result; // 405/409/422/403 etc. — unchanged
-		original = result;
-		summary = failureSummary(text);
-	} catch (err) {
-		if (abortedByCaller(signal)) throw err;
-		if (!isTimeoutOrNetworkError(err)) throw err;
-		thrown = err as Error;
-		summary = `merge call failed (${truncate(err instanceof Error ? err.message : String(err), 160)})`;
+		settled = await (async (): Promise<typeof settled> => {
+			let original: CallToolResult | undefined;
+			let thrown: Error | undefined;
+			let summary: string;
+			try {
+				const result = await forward();
+				if (!isErrorResult(result)) return { result }; // success (or a non-error shape) — unchanged
+				const text = firstText(result);
+				if (!text || !isRecoverableFailure(text)) return { result }; // 405/409/422/403 etc. — unchanged
+				original = result;
+				summary = failureSummary(text);
+			} catch (err) {
+				if (abortedByCaller(signal)) throw err;
+				if (!isTimeoutOrNetworkError(err)) throw err;
+				thrown = err as Error;
+				summary = `merge call failed (${truncate(err instanceof Error ? err.message : String(err), 160)})`;
+			}
+
+			// Without a named target there is nothing to poll — the failure passes through.
+			const owner = typeof args.owner === "string" ? args.owner : "";
+			const repo = typeof args.repo === "string" ? args.repo : "";
+			const pullNumber = typeof args.pullNumber === "number" ? args.pullNumber : Number.NaN;
+			if (!owner || !repo || !Number.isInteger(pullNumber) || pullNumber <= 0) {
+				if (thrown) throw thrown;
+				return { result: original! };
+			}
+
+			const opts: ResolvedOptions = {
+				pr: { ...DEFAULTS.pr, ...options?.pr },
+				check: { ...DEFAULTS.check, ...options?.check },
+				read: { ...DEFAULTS.read, ...options?.read }
+			};
+			const octokit = newClient();
+
+			// Phase 1 — wait for the merge to land. Never a second merge call: reads only.
+			const prDeadline = Date.now() + opts.pr.window;
+			for (;;) {
+				if (signal?.aborted) return { result: passThrough(original, thrown) };
+				let pr: PullRow;
+				try {
+					pr = (
+						await pollRead(
+							(perRead) =>
+								octokit.request("GET /repos/{owner}/{repo}/pulls/{pull_number}", {
+									owner,
+									repo,
+									pull_number: pullNumber,
+									request: { signal: perRead }
+								}),
+							signal,
+							opts.read.timeout
+						)
+					).data as PullRow;
+				} catch (err) {
+					// A vanished PR can't be recovered; any other read error is retried to the window.
+					if ((err as { status?: number }).status === 404) return { result: passThrough(original, thrown) };
+					if (Date.now() >= prDeadline)
+						return { result: giveUp(original, thrown, `; the merge was not seen within ${seconds(opts.pr.window)} s of polling`) };
+					if (!(await sleep(opts.pr.poll, signal))) return { result: passThrough(original, thrown) };
+					continue;
+				}
+				if (pr.merged) {
+					return {
+						sha: typeof pr.merge_commit_sha === "string" ? pr.merge_commit_sha : null,
+						octokit,
+						owner,
+						repo,
+						summary,
+						opts
+					};
+				}
+				// A clear failure: the merge will not land without a new (human) merge call.
+				if (pr.state === "closed" || pr.mergeable_state === "dirty") return { result: passThrough(original, thrown) };
+				if (Date.now() >= prDeadline)
+					return { result: giveUp(original, thrown, `; the merge was not seen within ${seconds(opts.pr.window)} s of polling`) };
+				if (!(await sleep(opts.pr.poll, signal))) return { result: passThrough(original, thrown) };
+			}
+		})();
+	} finally {
+		landed();
 	}
+	if (settled.result !== undefined) return settled.result; // success or a final failure — unchanged
 
-	// Without a named target there is nothing to poll — the failure passes through.
-	const owner = typeof args.owner === "string" ? args.owner : "";
-	const repo = typeof args.repo === "string" ? args.repo : "";
-	const pullNumber = typeof args.pullNumber === "number" ? args.pullNumber : Number.NaN;
-	if (!owner || !repo || !Number.isInteger(pullNumber) || pullNumber <= 0) {
-		if (thrown) throw thrown;
-		return original!;
-	}
-
-	const opts = { ...DEFAULTS, ...options };
-	const octokit = newClient();
-
-	// Phase 1 — wait for the merge to land. Never a second merge call: reads only.
-	const prDeadline = Date.now() + opts.prWindowMs;
-	let sha: string | null;
-	for (;;) {
-		if (signal?.aborted) return passThrough(original, thrown);
-		let pr: PullRow;
-		try {
-			pr = (await octokit.request("GET /repos/{owner}/{repo}/pulls/{pull_number}", { owner, repo, pull_number: pullNumber }))
-				.data as PullRow;
-		} catch (err) {
-			// A vanished PR can't be recovered; any other read error is retried to the window.
-			if ((err as { status?: number }).status === 404) return passThrough(original, thrown);
-			if (Date.now() >= prDeadline)
-				return giveUp(original, thrown, `; the merge was not seen within ${seconds(opts.prWindowMs)} s of polling`);
-			if (!(await sleep(opts.prPollMs, signal))) return passThrough(original, thrown);
-			continue;
-		}
-		if (pr.merged) {
-			sha = typeof pr.merge_commit_sha === "string" ? pr.merge_commit_sha : null;
-			break;
-		}
-		// A clear failure: the merge will not land without a new (human) merge call.
-		if (pr.state === "closed" || pr.mergeable_state === "dirty") return passThrough(original, thrown);
-		if (Date.now() >= prDeadline)
-			return giveUp(original, thrown, `; the merge was not seen within ${seconds(opts.prWindowMs)} s of polling`);
-		if (!(await sleep(opts.prPollMs, signal))) return passThrough(original, thrown);
-	}
-
-	// Phase 2 — did the push event land?
+	// Phase 2 — did the push event land? This runs OUTSIDE the host's pacing lane: the
+	// callback above has already released it.
 	let event: SuiteOutcome["event"];
 	let detail: string;
-	if (!sha) {
+	if (!settled.sha) {
 		event = "unknown";
 		detail = " The merge result carried no merge_commit_sha, so push-event presence is unknown.";
 	} else {
-		const outcome = await pollCheckSuites(octokit, owner, repo, sha, opts, signal);
+		const outcome = await pollCheckSuites(settled.octokit!, settled.owner!, settled.repo!, settled.sha, settled.opts!, signal);
 		event = outcome.event;
 		detail = outcome.detail;
 	}
 
-	const note = `${summary}; the merge completed on GitHub.${detail}`;
+	const note = `${settled.summary}; the merge completed on GitHub.${detail}`;
 	return {
-		content: [{ type: "text", text: JSON.stringify({ merged: true, merge_commit_sha: sha, recovered: true, push_event: event, note }) }]
+		content: [
+			{ type: "text", text: JSON.stringify({ merged: true, merge_commit_sha: settled.sha, recovered: true, push_event: event, note }) }
+		]
 	};
 }
 
@@ -233,51 +332,66 @@ interface SuiteOutcome {
 }
 
 /**
- * Phase 2: did the push event land? One or more check suites says yes; none by the
- * deadline says no — but only if at least one read ever succeeded: a window of
- * nothing-but-failed reads (a token without Checks read, a persistent 5xx on the read)
- * means the outcome was never observed, so it is unknown with the last HTTP status,
- * never a claim that CI didn't run. An unanswered read (403/404, a token that can't
- * read checks at all) is unknown immediately, never an error.
+ * Phase 2: did the push event land? One or more check suites says yes. None by the
+ * deadline is an observation, not a proof — "missing" means no suite was SEEN, and it
+ * requires a read that ever succeeded: a window of nothing-but-failed reads (a token
+ * without Checks read, a persistent 5xx on the read) was never observed, so it is
+ * unknown with the last HTTP status, never a claim that CI didn't run. An unanswered
+ * read (403/404, a token that can't read checks at all) is unknown immediately, never
+ * an error, and so is a poll aborted before anything was seen.
  */
 async function pollCheckSuites(
 	octokit: Octokit,
 	owner: string,
 	repo: string,
 	sha: string,
-	opts: Required<MergeRecoveryOptions>,
+	opts: ResolvedOptions,
 	signal: AbortSignal | undefined
 ): Promise<SuiteOutcome> {
-	const deadline = Date.now() + opts.checkWindowMs;
+	const deadline = Date.now() + opts.check.window;
 	let sawSuccess = false;
+	let lastStatus: number | undefined;
 	for (;;) {
 		if (signal?.aborted)
 			return { event: "unknown", detail: ` Polling was aborted before a check suite was seen on ${sha}; push-event presence is unknown.` };
 		try {
-			const suites = (await octokit.request("GET /repos/{owner}/{repo}/commits/{ref}/check-suites", { owner, repo, ref: sha })).data as {
-				total_count?: number;
-			};
+			const suites = (
+				await pollRead(
+					(perRead) =>
+						octokit.request("GET /repos/{owner}/{repo}/commits/{ref}/check-suites", {
+							owner,
+							repo,
+							ref: sha,
+							request: { signal: perRead }
+						}),
+					signal,
+					opts.read.timeout
+				)
+			).data as { total_count?: number };
 			sawSuccess = true;
 			if ((suites.total_count ?? 0) > 0) return { event: "present", detail: ` A check suite is on ${sha}; base-branch CI should run.` };
 		} catch (err) {
 			const status = (err as { status?: number }).status;
 			if (status === 403 || status === 404)
 				return { event: "unknown", detail: ` The check-suite read returned HTTP ${status} for ${sha}, so push-event presence is unknown.` };
-			// A failed read at the deadline: without a single success the outcome was never
-			// observed — unknown, not missing.
-			if (Date.now() >= deadline && !sawSuccess)
+			lastStatus = status;
+		}
+		// Both a successful read with no suites and a retryable failed read fall through
+		// here; the deadline decides below.
+		if (Date.now() >= deadline) {
+			// "Missing" needs a read that ever succeeded: a window of nothing-but-failed
+			// reads was never observed — unknown with the last HTTP status, not missing.
+			if (!sawSuccess)
 				return {
 					event: "unknown",
-					detail: ` The check-suite read never succeeded for ${sha}${status === undefined ? "" : ` (last read returned HTTP ${status})`}, so push-event presence is unknown.`
+					detail: ` The check-suite read never succeeded for ${sha}${lastStatus === undefined ? "" : ` (last read returned HTTP ${lastStatus})`}, so push-event presence is unknown.`
 				};
-		}
-		// Only a read that succeeded (with no suites) falls through here.
-		if (Date.now() >= deadline)
 			return {
 				event: "missing",
-				detail: ` No check suite appeared on ${sha} within ${seconds(opts.checkWindowMs)} s: no push event, so base-branch CI didn't run.`
+				detail: ` No check suite appeared on ${sha} within ${seconds(opts.check.window)} s; the push event may be missing, so base-branch CI may not have run.`
 			};
-		if (!(await sleep(opts.checkPollMs, signal)))
+		}
+		if (!(await sleep(opts.check.poll, signal)))
 			return { event: "unknown", detail: ` Polling was aborted before a check suite was seen on ${sha}; push-event presence is unknown.` };
 	}
 }
@@ -291,8 +405,17 @@ function passThrough(original: CallToolResult | undefined, thrown: Error | undef
 /** The original failure with the polling outcome appended, so the caller knows recovery ran. */
 function giveUp(original: CallToolResult | undefined, thrown: Error | undefined, note: string): CallToolResult {
 	if (thrown) {
-		thrown.message += note;
-		throw thrown;
+		// thrown.message can be getter-only (a DOMException's is), so wrap instead of
+		// mutating: the caller sees the original text with the note appended, cause intact.
+		const wrapped = new Error(`${thrown.message}${note}`, { cause: thrown });
+		wrapped.name = thrown.name;
+		// The wrapper must not drop the original error's own fields (an McpError's `code`,
+		// its `data`): copy them over. name, message and cause are already set above; the
+		// `in` guard keeps an own property from shadowing those.
+		for (const [key, value] of Object.entries(thrown)) {
+			if (!(key in wrapped)) (wrapped as unknown as Record<string, unknown>)[key] = value;
+		}
+		throw wrapped;
 	}
 	const text = firstText(original!) ?? "";
 	const content = (original!.content ?? []).map((block) =>

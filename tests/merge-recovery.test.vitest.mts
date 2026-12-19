@@ -7,7 +7,7 @@
  *	@Email: <Shinrai@users.noreply.github.com>
  *	-----
  *	@Last modified by: Nate Corcoran <CLDMV> (Shinrai@users.noreply.github.com)
- *	@Last modified time: 2026-12-15T06:11:10-08:00 (1797343870)
+ *	@Last modified time: 2026-12-18T17:07:49-08:00 (1797642469)
  *	-----
  *	@Copyright: Copyright (c) 2013-2026 Catalyzed Motivation Inc. All rights reserved.
  *
@@ -38,21 +38,40 @@ import { dispatchCall } from "../src/core/router-core.ts";
 
 const ARGS = { owner: "example-org", repo: "example-repo", pullNumber: 7 };
 
-/** The hosted MCP's text for a 502 from the merge endpoint (github-mcp-server + go-github shapes). */
+/**
+ * The exact production strings (issue #322's data: one result per line, from the merge
+ * results recorded in issue #322). The hosted MCP wraps the REST
+ * error as "failed to merge pull request: <go-github's ErrorResponse.Error()>", whose
+ * shape is "METHOD url: STATUS Message []", and the client appends its own schema tail
+ * when the call didn't match the advertised schema. The 504 body and the schema tail are
+ * as recorded — the audit log truncates the detail, so those two stop mid-sentence.
+ */
 const TEXT_502 =
-	"failed to merge pull request: PUT https://api.github.com/repos/example-org/example-repo/pulls/7/merge: 502 Server Error []";
-const TEXT_504 =
-	"failed to merge pull request: PUT https://api.github.com/repos/example-org/example-repo/pulls/7/merge: 504 Gateway Timeout []";
+	"failed to merge pull request: PUT https://api.github.com/repos/example-org/example-repo/pulls/71/merge: 502 Server Error []";
+const TEXT_500 = "failed to merge pull request: PUT https://api.github.com/repos/example-org/example-repo/pulls/545/merge: 500 []";
+const TEXT_502_GLB =
+	"failed to merge pull request: PUT https://glb-api.service.gc-cus-02.github.net/repos/example-org/example-repo/pulls/102/merge: 502 Server Error []";
+const TEXT_504_GLB =
+	"failed to merge pull request: PUT https://glb-api.service.gc-cus-02.github.net/repos/example-org/example-repo/pulls/104/merge: 504 We couldn't respond to your request in time. Sorry about that. Please try resubmitting your reques";
+const TEXT_405_IN_PROGRESS =
+	"failed to merge pull request: PUT https://api.github.com/repos/example-org/example-repo/pulls/12/merge: 405 Merge already in progress []";
 const TEXT_409_IN_PROGRESS =
 	"failed to merge pull request: PUT https://api.github.com/repos/example-org/example-repo/pulls/7/merge: 409 merge already in progress []";
+const TEXT_405_CONFLICTS =
+	"failed to merge pull request: PUT https://api.github.com/repos/example-org/example-repo/pulls/630/merge: 405 Pull Request has merge conflicts []";
+const TEXT_405_CONFLICTS_TAIL =
+	"failed to merge pull request: PUT https://api.github.com/repos/example-org/example-repo/pulls/215/merge: 405 Pull Request has merge conflicts [] This tool's input schema was not in your prompt when you called it. The input schema is: {\"t";
+const TEXT_405_SHARD =
+	'failed to merge pull request: PUT https://api.github.com/repos/example-org/example-repo/pulls/7/merge: 405 Repository rule violations found\n\nRequired status check "shard: 500 tests" is expected. []';
+const TEXT_UNEXPECTED_STATUS_502 = "failed to merge pull request: unexpected status 502: upstream refused the connection";
 const TEXT_405_NOT_MERGEABLE =
-	"failed to merge pull request: PUT https://api.github.com/repos/example-org/example-repo/pulls/7/merge: 405 Pull Request is not mergeable []";
+	"failed to merge pull request: PUT https://api.github.com/repos/example-org/example-repo/pulls/89/merge: 405 Pull Request is not mergeable []";
 
 const errorResult = (text: string) => ({ isError: true, content: [{ type: "text", text }] });
 const okResult = (text: string) => ({ content: [{ type: "text", text }] });
 
 /** Insta-windows: every poll interval is 1 ms and every window tens of ms — nothing sleeps for real. */
-const FAST: MergeRecoveryOptions = { prPollMs: 1, prWindowMs: 60, checkPollMs: 1, checkWindowMs: 60 };
+const FAST: MergeRecoveryOptions = { pr: { poll: 1, window: 60 }, check: { poll: 1, window: 60 } };
 
 /** The merge always succeeds on the second PR poll at sha ABC; the check-suite route is the caller's. */
 function pollMergesAt(suites: () => unknown): void {
@@ -96,7 +115,9 @@ describe("merge_pull_request recovery", () => {
 		const out = await mergePullRequestWithRecovery(forward, newClient, ARGS, undefined, FAST);
 		const parsed = JSON.parse((out.content[0] as { text: string }).text);
 		expect(parsed).toMatchObject({ merged: true, merge_commit_sha: "abc123", recovered: true, push_event: "missing" });
-		expect(parsed.note).toMatch(/No check suite appeared on abc123 within \d+ s: no push event, so base-branch CI didn't run\.$/);
+		expect(parsed.note).toMatch(
+			/No check suite appeared on abc123 within \d+ s; the push event may be missing, so base-branch CI may not have run\.$/
+		);
 	});
 
 	it("reports an unknown push event (still a non-error result) when the check-suite read is refused", async () => {
@@ -135,24 +156,51 @@ describe("merge_pull_request recovery", () => {
 		const out = await mergePullRequestWithRecovery(forward, newClient, ARGS, undefined, FAST);
 		const parsed = JSON.parse((out.content[0] as { text: string }).text);
 		expect(parsed).toMatchObject({ recovered: true, push_event: "missing" });
-		expect(parsed.note).toContain("no push event, so base-branch CI didn't run");
+		expect(parsed.note).toContain("the push event may be missing");
 	});
 
-	it("a 'merge already in progress' (409) triggers the same recovery", async () => {
-		const forward = vi.fn().mockResolvedValue(errorResult(TEXT_409_IN_PROGRESS));
+	it("a 'merge already in progress' failure (the production 405, and a 409) triggers the same recovery", async () => {
 		pollMergesAt(() => ({ data: { total_count: 1, check_suites: [{ id: 1 }] } }));
-		const out = await mergePullRequestWithRecovery(forward, newClient, ARGS, undefined, FAST);
-		const parsed = JSON.parse((out.content[0] as { text: string }).text);
-		expect(parsed).toMatchObject({ merged: true, recovered: true, push_event: "present" });
-		expect(parsed.note).toMatch(/^merge call failed with "merge already in progress"; the merge completed on GitHub\./);
-		expect(forward).toHaveBeenCalledTimes(1);
+		for (const text of [TEXT_405_IN_PROGRESS, TEXT_409_IN_PROGRESS]) {
+			const forward = vi.fn().mockResolvedValue(errorResult(text));
+			const out = await mergePullRequestWithRecovery(forward, newClient, ARGS, undefined, FAST);
+			const parsed = JSON.parse((out.content[0] as { text: string }).text);
+			expect(parsed).toMatchObject({ merged: true, recovered: true, push_event: "present" });
+			expect(parsed.note).toMatch(/^merge call failed with "merge already in progress"; the merge completed on GitHub\./);
+			expect(forward).toHaveBeenCalledTimes(1);
+		}
 	});
 
 	it("a gateway-timeout (504) triggers recovery too", async () => {
-		const forward = vi.fn().mockResolvedValue(errorResult(TEXT_504));
+		const forward = vi.fn().mockResolvedValue(errorResult(TEXT_504_GLB));
 		pollMergesAt(() => ({ data: { total_count: 1, check_suites: [{ id: 1 }] } }));
 		const out = await mergePullRequestWithRecovery(forward, newClient, ARGS, undefined, FAST);
 		expect(JSON.parse((out.content[0] as { text: string }).text)).toMatchObject({ recovered: true, push_event: "present" });
+	});
+
+	it.each([TEXT_502, TEXT_500, TEXT_502_GLB, TEXT_UNEXPECTED_STATUS_502] as const)(
+		"the remaining production 5xx texts trigger the recovery with the status as the summary (%#)",
+		async (text) => {
+			const forward = vi.fn().mockResolvedValue(errorResult(text));
+			pollMergesAt(() => ({ data: { total_count: 1, check_suites: [{ id: 1 }] } }));
+			const out = await mergePullRequestWithRecovery(forward, newClient, ARGS, undefined, FAST);
+			const parsed = JSON.parse((out.content[0] as { text: string }).text);
+			expect(parsed).toMatchObject({ merged: true, recovered: true, push_event: "present" });
+			// Every one of these is a 5xx in the status position, so the note names it.
+			expect(parsed.note).toMatch(/^merge call returned \d{3}; the merge completed on GitHub\./);
+			expect(forward).toHaveBeenCalledTimes(1);
+		}
+	);
+
+	it("a thrown timeout with a live signal still runs the recovery (the signal did not cause the throw)", async () => {
+		const controller = new AbortController();
+		const forward = vi.fn().mockRejectedValue(new Error("MCP error -32001: Request timed out"));
+		pollMergesAt(() => ({ data: { total_count: 1, check_suites: [{ id: 1 }] } }));
+		const out = await mergePullRequestWithRecovery(forward, newClient, ARGS, controller.signal, FAST);
+		const parsed = JSON.parse((out.content[0] as { text: string }).text);
+		expect(parsed).toMatchObject({ merged: true, recovered: true, push_event: "present" });
+		expect(parsed.note).toMatch(/^merge call failed \(MCP error -32001: Request timed out\); the merge completed on GitHub\./);
+		expect(controller.signal.aborted).toBe(false);
 	});
 
 	it("a thrown timeout runs the recovery instead of surfacing raw", async () => {
@@ -171,6 +219,66 @@ describe("merge_pull_request recovery", () => {
 		const out = await mergePullRequestWithRecovery(forward, newClient, ARGS, undefined, FAST);
 		expect(out).toEqual(original);
 		expect(requestMock).not.toHaveBeenCalled();
+	});
+
+	it.each([TEXT_405_CONFLICTS, TEXT_405_CONFLICTS_TAIL] as const)(
+		"the production 405 'merge conflicts' texts pass through unchanged, with no polling (%#)",
+		async (text) => {
+			const original = errorResult(text);
+			const forward = vi.fn().mockResolvedValue(original);
+			const out = await mergePullRequestWithRecovery(forward, newClient, ARGS, undefined, FAST);
+			expect(out).toEqual(original);
+			expect(requestMock).not.toHaveBeenCalled();
+		}
+	);
+
+	it("a 405 body that mentions a 5xx-looking number (a check named 'shard: 500 tests') passes through unchanged", async () => {
+		const original = errorResult(TEXT_405_SHARD);
+		const forward = vi.fn().mockResolvedValue(original);
+		const out = await mergePullRequestWithRecovery(forward, newClient, ARGS, undefined, FAST);
+		expect(out).toEqual(original);
+		expect(requestMock).not.toHaveBeenCalled();
+	});
+
+	it("a hung read times out on its own signal and counts as a failed read, not an abort", async () => {
+		const original = errorResult(TEXT_502);
+		const forward = vi.fn().mockResolvedValue(original);
+		// A read that hangs until its per-read signal aborts — Octokit rejects the request
+		// when the signal fires; the mock mirrors that so the timeout is observable.
+		requestMock.mockImplementation((_route: string, options?: { request?: { signal?: AbortSignal } }) => {
+			const signal = options?.request?.signal;
+			return new Promise((_resolve, reject) => {
+				signal?.addEventListener("abort", () => reject(new Error("read aborted")), { once: true });
+			});
+		});
+		const out = await mergePullRequestWithRecovery(forward, newClient, ARGS, undefined, { ...FAST, read: { timeout: 5 } });
+		// Every read timed out into the window's expiry: the original error with the note.
+		expect(out.isError).toBe(true);
+		expect((out.content[0] as { text: string }).text).toContain(TEXT_502);
+		expect((out.content[0] as { text: string }).text).toMatch(/; the merge was not seen within \d+ s of polling$/);
+		// The read carried its own time-limit signal.
+		expect(requestMock).toHaveBeenCalled();
+		const first = requestMock.mock.calls[0] as unknown[];
+		expect((first[1] as { request?: { signal?: AbortSignal } }).request?.signal).toBeInstanceOf(AbortSignal);
+	});
+
+	it("a hung check-suite read times out too, and a window of timed-out reads is unknown, never missing", async () => {
+		const forward = vi.fn().mockResolvedValue(errorResult(TEXT_502));
+		requestMock.mockImplementation(async (route: string, options?: { request?: { signal?: AbortSignal } }) => {
+			if (route === "GET /repos/{owner}/{repo}/pulls/{pull_number}") return { data: { merged: true, merge_commit_sha: "abc123" } };
+			const signal = options?.request?.signal;
+			return new Promise((_resolve, reject) => {
+				signal?.addEventListener("abort", () => reject(new Error("read aborted")), { once: true });
+			});
+		});
+		const out = await mergePullRequestWithRecovery(forward, newClient, ARGS, undefined, { ...FAST, read: { timeout: 5 } });
+		const parsed = JSON.parse((out.content[0] as { text: string }).text);
+		expect(parsed).toMatchObject({ merged: true, recovered: true, push_event: "unknown" });
+		expect(parsed.note).toContain("The check-suite read never succeeded for abc123");
+		expect(parsed.note).not.toContain("may be missing");
+		// The check-suite read carried its own time-limit signal too.
+		const suiteCall = requestMock.mock.calls.find((c) => (c[0] as string).includes("check-suites")) as unknown[];
+		expect((suiteCall[1] as { request?: { signal?: AbortSignal } }).request?.signal).toBeInstanceOf(AbortSignal);
 	});
 
 	it("a 404 on the PR poll passes through unchanged after a single read", async () => {
@@ -210,6 +318,23 @@ describe("merge_pull_request recovery", () => {
 		await expect(mergePullRequestWithRecovery(forward, newClient, ARGS, undefined, FAST)).rejects.toThrow(
 			/^The operation was aborted due to timeout; the merge was not seen within \d+ s of polling$/
 		);
+	});
+
+	it("the give-up wrap keeps the thrown error's own fields (an McpError's code and data)", async () => {
+		// An McpError carries its own `code` (and sometimes `data`); the wrap must not
+		// drop them onto `cause` only.
+		const original = Object.assign(new Error("The operation was aborted due to timeout"), { code: -32001, data: { reason: "gateway" } });
+		const forward = vi.fn(async () => {
+			throw original;
+		});
+		requestMock.mockResolvedValue({ data: { merged: false, state: "open", mergeable_state: "clean" } });
+		const err = await mergePullRequestWithRecovery(forward, newClient, ARGS, undefined, FAST).catch((e: Error) => e);
+		expect(err).toBeInstanceOf(Error);
+		expect(err.message).toMatch(/^The operation was aborted due to timeout; the merge was not seen within \d+ s of polling$/);
+		expect(err.code).toBe(-32001);
+		expect(err.data).toEqual({ reason: "gateway" });
+		expect(err.name).toBe("Error");
+		expect(err.cause).toBe(original);
 	});
 
 	it("a closed-unmerged PR stops the poll early and returns the original error", async () => {
@@ -270,7 +395,7 @@ describe("merge_pull_request recovery", () => {
 			throw new Error(`unexpected route ${route}`);
 		});
 		const upstream = { forward: vi.fn().mockResolvedValue(errorResult(TEXT_502)) };
-		const deps = { resolveToken: vi.fn(), upstream, mergeRecovery: FAST };
+		const deps = { resolveToken: vi.fn(), upstream, merge: { recovery: FAST } };
 		const rule = { name: "merge_pull_request", mode: "write" };
 		const out = await dispatchCall(deps as any, rule as any, "merge_pull_request", ARGS, "example-org", "token:write", "tester");
 		expect(JSON.parse((out.content[0] as { text: string }).text)).toMatchObject({ merged: true, recovered: true, push_event: "present" });

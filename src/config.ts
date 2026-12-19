@@ -7,7 +7,7 @@
  *	@Email: <Shinrai@users.noreply.github.com>
  *	-----
  *	@Last modified by: Nate Corcoran <CLDMV> (Shinrai@users.noreply.github.com)
- *	@Last modified time: 2026-11-28T22:54:18-08:00 (1795935258)
+ *	@Last modified time: 2026-12-18T17:07:43-08:00 (1797642463)
  *	-----
  *	@Copyright: Copyright (c) 2013-2026 Catalyzed Motivation Inc. All rights reserved.
  *
@@ -23,7 +23,7 @@
 
 import { readFileSync } from "node:fs";
 import { isAbsolute } from "node:path";
-import type { Config, OtpConfig, SecretsConfig } from "./types.ts";
+import type { Config, MergeConfig, OtpConfig, SecretsConfig } from "./types.ts";
 import { agentsDir } from "./agents.ts";
 
 import { parseConfigLib, parseScrubConfig, indexTools, SCRUB_DEFAULTS } from "./core/config.ts";
@@ -77,6 +77,9 @@ export function loadConfig(path: string): Config {
 		);
 	}
 
+	// Merge pacing (issue #322) is a daemon-only field, like the secrets provider and otp.
+	const merge = c.merge !== undefined ? parseMergeConfig(c.merge) : undefined;
+
 	return {
 		listen: c.listen,
 		upstream: c.upstream,
@@ -88,6 +91,7 @@ export function loadConfig(path: string): Config {
 		...(lib.npm ? { npm: lib.npm } : {}),
 		...(lib.ghcr !== undefined ? { ghcr: lib.ghcr } : {}),
 		...(otp ? { otp } : {}),
+		...(merge ? { merge } : {}),
 		...(lib.scrub ? { scrub: lib.scrub } : {})
 	};
 }
@@ -139,4 +143,20 @@ function parseOtpConfig(raw: unknown): OtpConfig {
 		out.statePath = o.statePath;
 	}
 	return out;
+}
+
+/**
+ * Validate config.merge (issue #322): the per-owner pacing between merge_pull_request
+ * calls, in milliseconds. 0 turns pacing off; without the section the daemon runs the
+ * default (src/merge-pacer.ts DEFAULT_MERGE_PACING_MS).
+ */
+function parseMergeConfig(raw: unknown): MergeConfig {
+	if (typeof raw !== "object" || raw === null || Array.isArray(raw)) throw new Error("config.merge: must be an object");
+	const m = raw as Record<string, unknown>;
+	if (typeof m.pacing !== "number" || !Number.isSafeInteger(m.pacing) || m.pacing < 0)
+		throw new Error("config.merge.pacing: must be a non-negative integer number of milliseconds (0 turns pacing off)");
+	// A pacing longer than ten minutes is almost certainly a typo, and it would hold every
+	// same-owner merge for that long before it even starts.
+	if (m.pacing > 600_000) throw new Error("config.merge.pacing: must be at most 600000 milliseconds (10 minutes)");
+	return { pacing: m.pacing };
 }

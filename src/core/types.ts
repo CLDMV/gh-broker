@@ -7,7 +7,7 @@
  *	@Email: <Shinrai@users.noreply.github.com>
  *	-----
  *	@Last modified by: Nate Corcoran <CLDMV> (Shinrai@users.noreply.github.com)
- *	@Last modified time: 2026-12-01T22:21:31-08:00 (1796192491)
+ *	@Last modified time: 2026-12-18T16:08:10-08:00 (1797638890)
  *	-----
  *	@Copyright: Copyright (c) 2013-2026 Catalyzed Motivation Inc. All rights reserved.
  *
@@ -174,6 +174,19 @@ export interface ScrubConfig {
 	dispatch?: ScrubDispatchEntry[];
 }
 
+/**
+ * Merge pacing (issue #322's production data): a merge that starts within a few seconds
+ * of the previous merge_pull_request on the same account finishing hangs ~11 s and comes
+ * back 502/504. `pacing` is the minimum gap, in milliseconds, between one merge finishing
+ * and the next starting for the same owner — whatever the previous one returned. The
+ * daemon runs the default (8000) without this section; `pacing: 0` turns pacing off.
+ * Daemon-only: the library paces nothing (its pacer is injected).
+ */
+export interface MergeConfig {
+	/** Milliseconds between one merge finishing and the next starting, per owner. Default 8000; 0 turns it off. */
+	pacing: number;
+}
+
 export interface Config {
 	/**
 	 * "agents:<abs dir>", e.g. "agents:/run/gh-broker/agents": one socket per registered agent
@@ -206,6 +219,8 @@ export interface Config {
 	ghcr?: GhcrConfig;
 	/** Optional OTP gate for risky tools (src/otp/). */
 	otp?: OtpConfig;
+	/** Per-owner pacing between merge_pull_request calls (issue #322). */
+	merge?: MergeConfig;
 	/** Optional repo-scrub integration (design #291). */
 	scrub?: ScrubConfig;
 }

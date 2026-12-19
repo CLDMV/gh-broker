@@ -7,7 +7,7 @@
  *	@Email: <Shinrai@users.noreply.github.com>
  *	-----
  *	@Last modified by: Nate Corcoran <CLDMV> (Shinrai@users.noreply.github.com)
- *	@Last modified time: 2026-11-28T22:54:24-08:00 (1795935264)
+ *	@Last modified time: 2026-12-18T17:07:47-08:00 (1797642467)
  *	-----
  *	@Copyright: Copyright (c) 2013-2026 Catalyzed Motivation Inc. All rights reserved.
  *
@@ -581,5 +581,54 @@ describe("loadConfig — otp", () => {
 		expect(c.otp).toEqual({ seed: "cred:otp-seed" });
 		expect(c.tools.find((t) => t.name === "otp_status")).toEqual({ name: "otp_status", mode: "read", custom: true, augment: false });
 		expect(c.tools.filter((t) => t.otp !== undefined)).toEqual([]);
+	});
+});
+
+describe("loadConfig — merge", () => {
+	it("omits merge when the section is absent", () => {
+		expect(loadConfig(writeConfig(baseConfig())).merge).toBeUndefined();
+	});
+
+	it("carries merge.pacing through", () => {
+		expect(loadConfig(writeConfig({ ...baseConfig(), merge: { pacing: 8000 } })).merge).toEqual({ pacing: 8000 });
+	});
+
+	it("carries pacing 0 through (pacing off)", () => {
+		expect(loadConfig(writeConfig({ ...baseConfig(), merge: { pacing: 0 } })).merge).toEqual({ pacing: 0 });
+	});
+
+	it("caps pacing at ten minutes", () => {
+		expect(loadConfig(writeConfig({ ...baseConfig(), merge: { pacing: 600_000 } })).merge).toEqual({ pacing: 600_000 });
+		expect(() => loadConfig(writeConfig({ ...baseConfig(), merge: { pacing: 600_001 } }))).toThrow(
+			/config\.merge\.pacing: must be at most 600000 milliseconds \(10 minutes\)/
+		);
+	});
+
+	it.each([
+		[[], /config\.merge: must be an object/],
+		[null, /config\.merge: must be an object/],
+		["8000", /config\.merge: must be an object/],
+		[{}, /config\.merge\.pacing: must be a non-negative integer number of milliseconds/],
+		[{ pacing: "8000" }, /config\.merge\.pacing: must be a non-negative integer number of milliseconds/],
+		[{ pacing: -1 }, /config\.merge\.pacing: must be a non-negative integer number of milliseconds/],
+		[{ pacing: 1.5 }, /config\.merge\.pacing: must be a non-negative integer number of milliseconds/]
+	] as Array<[unknown, RegExp]>)("rejects a bad merge block (%#)", (merge, msg) => {
+		expect(() => loadConfig(writeConfig({ ...baseConfig(), merge }))).toThrow(msg);
+	});
+
+	it("the shipped config.sample.json's merge block parses", () => {
+		const sample = JSON.parse(readFileSync(join(process.cwd(), "config.sample.json"), "utf8"));
+		// The sample is documentation-only: tools come from the example list, and
+		// defaultOwner must name a configured owner, so both placeholders are swapped out.
+		const example = JSON.parse(readFileSync(join(process.cwd(), "config.example.json"), "utf8"));
+		const c = loadConfig(
+			writeConfig({
+				...sample,
+				tools: example.tools,
+				defaultOwner: "acme",
+				owners: { acme: { read: "cred:acme-read", write: "cred:acme-write" } }
+			})
+		);
+		expect(c.merge).toEqual({ pacing: 8000 });
 	});
 });
