@@ -19,17 +19,18 @@ It runs as a dedicated `gh-broker` system user, holds a read-scoped and a write-
 
 ## ✨ What's New
 
-### Latest: v0.20.2 (December 2026)
+### Latest: v0.21.0 (December 2026)
 
-- **Test and tooling fixes.** A scrub crash test that could compare against a read of the store taken before the daemon's write is fixed, and dev tooling moves to `@cldmv/vitest-runner` 2.1.0 and `@cldmv/configs` 1.7.1. No runtime code changed.
-- [View full v0.20.2 Changelog](https://github.com/CLDMV/gh-broker/blob/master/docs/changelog/v0/v0.20.2.md)
+- **Unscoped npm packages.** `npm_scaffold` can now create an unscoped package when its exact name is listed in `npm.packages`; scoped names under `npm.scopes` work as before, and a private repo is refused for an unscoped name because those packages are always public. The installer's new `--npm-package` flag sets the list and requests npm's selected-packages grant for it, with `--npm-packages-all` as the fallback when npm won't grant a name that doesn't exist yet.
+- **Safer merges and writes.** `merge_pull_request` spaces back-to-back merges on the same owner (8 seconds by default, `merge.pacing`) and recovers when GitHub answers a merge with a 5xx but completes it anyway, reporting whether the merge commit's CI was triggered. Write tools are no longer resent after a timeout or dropped connection, so a slow call can't create a duplicate issue, comment or merge.
+- [View full v0.21.0 Changelog](https://github.com/CLDMV/gh-broker/blob/master/docs/changelog/v0/v0.21.0.md)
 
 ### Recent Releases
 
+- **v0.20.2** (December 2026) — a fix for a scrub crash test that could compare against a stale read of the store, and dev tooling on `@cldmv/vitest-runner` 2.1.0 and `@cldmv/configs` 1.7.1 ([Changelog](https://github.com/CLDMV/gh-broker/blob/master/docs/changelog/v0/v0.20.2.md))
 - **v0.20.1** (December 2026) — a CLA check for pull requests from forks, and a fix for a flaky scrub crash test that raced the restarted daemon's repo-id check ([Changelog](https://github.com/CLDMV/gh-broker/blob/master/docs/changelog/v0/v0.20.1.md))
 - **v0.20.0** (December 2026) — `scrub`, a write tool that rebuilds a repository in place and brings every issue back on its original number, gated by a separate single-use authenticator code ([Changelog](https://github.com/CLDMV/gh-broker/blob/master/docs/changelog/v0/v0.20.0.md))
 - **v0.19.0** (November 2026) — `content_edit_history`, a read verb for the edit revisions GitHub keeps on issue bodies, PR bodies and comments ([Changelog](https://github.com/CLDMV/gh-broker/blob/master/docs/changelog/v0/v0.19.0.md))
-- **v0.18.0** (November 2026) — a CommonJS entry, and `dist/` built one file per module instead of bundled, with `gh-broker upgrade` deploying the runtime `node_modules` ([Changelog](https://github.com/CLDMV/gh-broker/blob/master/docs/changelog/v0/v0.18.0.md))
 
 📚 For the complete version history, see the [docs/changelog/](https://github.com/CLDMV/gh-broker/tree/master/docs/changelog/) folder.
 
