@@ -22,7 +22,7 @@ It runs as a dedicated `gh-broker` system user, holds a read-scoped and a write-
 ### Latest: v0.21.0 (December 2026)
 
 - **Unscoped npm packages.** `npm_scaffold` can now create an unscoped package when its exact name is listed in `npm.packages`; scoped names under `npm.scopes` work as before, and a private repo is refused for an unscoped name because those packages are always public. The installer's new `--npm-package` flag sets the list and requests npm's selected-packages grant for it, with `--npm-packages-all` as the fallback when npm won't grant a name that doesn't exist yet.
-- **Safer merges and writes.** `merge_pull_request` spaces back-to-back merges on the same owner (8 seconds by default, `merge.pacing`) and recovers when GitHub answers a merge with a 5xx but completes it anyway, reporting whether the merge commit's CI was triggered. Write tools are no longer resent after a timeout or dropped connection, so a slow call can't create a duplicate issue, comment or merge.
+- **Safer merges and writes.** `merge_pull_request` spaces back-to-back merges on the same owner (8 seconds by default, `merge.pacing`) and recovers when GitHub answers a merge with a 5xx but completes it anyway, reporting whether the merge commit's CI was triggered. Write tools are no longer resent after a timeout or dropped connection, so a slow call can't create a duplicate issue, comment or merge, and a call the agent cancels stops instead of going out later.
 - [View full v0.21.0 Changelog](https://github.com/CLDMV/gh-broker/blob/master/docs/changelog/v0/v0.21.0.md)
 
 ### Recent Releases
