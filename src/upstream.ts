@@ -85,16 +85,18 @@ export class UpstreamPool implements Upstream {
 		signal?: AbortSignal,
 		retryable?: (err: unknown) => boolean
 	): Promise<CallToolResult> {
-		// The signal (design #175 §2b) reaches the MCP request when a caller passes one; the
-		// daemon never does (no timeout, no ctx signal on its path), so its calls are
-		// byte-identical to before — one argument, pinned by tests/upstream.test.vitest.mts.
+		// The signal reaches the MCP request when a caller passes one. A library host may pass
+		// none (the one-argument callTool, pinned by tests/upstream.test.vitest.mts); the daemon
+		// always passes its MCP request's cancel signal (issue #329), so its calls carry
+		// `{ signal }` as the request options (pinned by tests/cancel-signal.test.vitest.mts).
 		return this.withReconnect(
 			token,
 			(client) =>
 				signal
 					? (client.callTool({ name: tool, arguments: args }, undefined, { signal }) as Promise<CallToolResult>)
 					: (client.callTool({ name: tool, arguments: args }) as Promise<CallToolResult>),
-			retryable
+			retryable,
+			signal
 		);
 	}
 
@@ -112,17 +114,30 @@ export class UpstreamPool implements Upstream {
 	 * client and retry ONCE with a fresh connection. A genuinely broken call (bad
 	 * token, real upstream error) fails the retry too and propagates.
 	 *
+	 * A call whose `signal` was cancelled (not timed out) is rethrown at once: a cancel is not a sign of a bad
+	 * session, so the pooled client stays and nothing is retried.
+	 *
 	 * `retryable` narrows which thrown errors earn the retry; absent, every error does
 	 * (reads are idempotent). A write passes {@link isSessionRejected}: a timeout, a reset
 	 * or an HTTP error after the POST went out may mean the tool already ran, and resending
 	 * would run it twice (issue #326).
 	 */
-	private async withReconnect<T>(token: string, op: (client: Client) => Promise<T>, retryable?: (err: unknown) => boolean): Promise<T> {
+	private async withReconnect<T>(
+		token: string,
+		op: (client: Client) => Promise<T>,
+		retryable?: (err: unknown) => boolean,
+		signal?: AbortSignal
+	): Promise<T> {
 		for (let attempt = 0; ; attempt++) {
 			const client = await this.connect(token);
 			try {
 				return await op(client);
 			} catch (err) {
+				// A cancelled call says nothing about the session's health: the SDK rejects with a
+				// request timeout carrying the abort reason. Keep the pooled client and don't retry.
+				// A timeout abort (a library host's AbortSignal.timeout) is not a cancel: that session
+				// may be hung, so it is evicted as before.
+				if (signal?.aborted && !(signal.reason instanceof Error && signal.reason.name === "TimeoutError")) throw err;
 				// Evict the (possibly stale) session so this retry / the next call reconnects.
 				this.clients.delete(token);
 				if (attempt >= 1 || (retryable && !retryable(err))) throw err;

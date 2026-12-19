@@ -119,9 +119,11 @@ function handleConnection(
 	const server = new Server(SERVER_INFO, { capabilities: { tools: { listChanged: true } } });
 
 	server.setRequestHandler(ListToolsRequestSchema, async () => ({ tools: catalog }));
-	server.setRequestHandler(CallToolRequestSchema, async (req) => {
+	server.setRequestHandler(CallToolRequestSchema, async (req, extra) => {
 		const args = (req.params.arguments ?? {}) as Record<string, unknown>;
-		return router.call(req.params.name, args, { user, connection });
+		// extra.signal is the SDK's per-request AbortSignal: it fires on notifications/cancelled
+		// (and when the transport closes), so a cancelled call stops waiting (issue #329).
+		return router.call(req.params.name, args, { user, connection, signal: extra.signal });
 	});
 
 	const transport = new StdioServerTransport(socket, socket);
