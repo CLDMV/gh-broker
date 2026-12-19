@@ -7,7 +7,7 @@
  *	@Email: <Shinrai@users.noreply.github.com>
  *	-----
  *	@Last modified by: Nate Corcoran <CLDMV> (Shinrai@users.noreply.github.com)
- *	@Last modified time: 2026-11-28T22:54:24-08:00 (1795935264)
+ *	@Last modified time: 2026-12-18T17:07:47-08:00 (1797642467)
  *	-----
  *	@Copyright: Copyright (c) 2013-2026 Catalyzed Motivation Inc. All rights reserved.
  *
@@ -402,12 +402,57 @@ describe("loadConfig — npm", () => {
 		expect(loadConfig(writeConfig({ ...baseConfig(), npm })).npm).toEqual(npm);
 	});
 
+	it("accepts approved unscoped package names next to scopes", () => {
+		const npm = { token: "cred:npm-token", scopes: ["@cldmv"], packages: ["polyfillme", "example-pkg"] };
+		expect(loadConfig(writeConfig({ ...baseConfig(), npm })).npm).toEqual(npm);
+	});
+
+	it("accepts unscoped package names alone, with scopes left out", () => {
+		expect(loadConfig(writeConfig({ ...baseConfig(), npm: { token: "cred:npm-token", packages: ["polyfillme"] } })).npm).toEqual({
+			token: "cred:npm-token",
+			scopes: [],
+			packages: ["polyfillme"]
+		});
+	});
+
+	it("carries a boolean tokenPackagesAll and refuses anything else", () => {
+		expect(
+			loadConfig(writeConfig({ ...baseConfig(), npm: { token: "cred:npm-token", scopes: ["@cldmv"], tokenPackagesAll: true } })).npm
+		).toEqual({ token: "cred:npm-token", scopes: ["@cldmv"], tokenPackagesAll: true });
+		expect(
+			loadConfig(writeConfig({ ...baseConfig(), npm: { token: "cred:npm-token", scopes: ["@cldmv"], tokenPackagesAll: false } })).npm
+		).toEqual({ token: "cred:npm-token", scopes: ["@cldmv"], tokenPackagesAll: false });
+		// A hand-edited "false" string must not widen the grant (it is truthy in the installer).
+		expect(() =>
+			loadConfig(writeConfig({ ...baseConfig(), npm: { token: "cred:npm-token", scopes: ["@cldmv"], tokenPackagesAll: "false" } }))
+		).toThrow(/config.npm.tokenPackagesAll: must be true or false/);
+	});
+
+	it.each([
+		["a scoped name", "@cldmv/thing"],
+		["an uppercase name", "Polyfillme"],
+		["a name with a slash", "poly/fillme"],
+		["a name that is too long", "a".repeat(215)]
+	])("refuses %s in npm.packages", (_, name) => {
+		expect(() => loadConfig(writeConfig({ ...baseConfig(), npm: { token: "cred:npm-token", packages: [name] } }))).toThrow(
+			/config.npm.packages\[0\]: must be a lowercase unscoped npm package name like "polyfillme"/
+		);
+	});
+
+	it("refuses a non-array npm.packages", () => {
+		expect(() => loadConfig(writeConfig({ ...baseConfig(), npm: { token: "cred:npm-token", packages: "polyfillme" } }))).toThrow(
+			/config.npm.packages: must be an array/
+		);
+	});
+
 	it.each([
 		[[], /config.npm: must be an object/],
 		[{ scopes: ["@cldmv"] }, /config.npm.token/],
 		[{ token: "npm_inline_secret", scopes: ["@cldmv"] }, /config.npm.token/],
-		[{ token: "cred:npm-token" }, /config.npm.scopes: must be a non-empty array/],
-		[{ token: "cred:npm-token", scopes: [] }, /config.npm.scopes: must be a non-empty array/],
+		[{ token: "cred:npm-token" }, /config.npm: needs at least one entry in scopes or packages/],
+		[{ token: "cred:npm-token", scopes: [] }, /config.npm: needs at least one entry in scopes or packages/],
+		[{ token: "cred:npm-token", packages: [] }, /config.npm: needs at least one entry in scopes or packages/],
+		[{ token: "cred:npm-token", scopes: "cldmv" }, /config.npm.scopes: must be an array/],
 		[{ token: "cred:npm-token", scopes: ["cldmv"] }, /config.npm.scopes\[0\]/],
 		[{ token: "cred:npm-token", scopes: ["@CLDMV"] }, /config.npm.scopes\[0\]/],
 		[{ token: "cred:npm-token", scopes: ["@cldmv"], registry: "http://registry.npmjs.org" }, /config.npm.registry: must be an https URL/],
@@ -536,5 +581,54 @@ describe("loadConfig — otp", () => {
 		expect(c.otp).toEqual({ seed: "cred:otp-seed" });
 		expect(c.tools.find((t) => t.name === "otp_status")).toEqual({ name: "otp_status", mode: "read", custom: true, augment: false });
 		expect(c.tools.filter((t) => t.otp !== undefined)).toEqual([]);
+	});
+});
+
+describe("loadConfig — merge", () => {
+	it("omits merge when the section is absent", () => {
+		expect(loadConfig(writeConfig(baseConfig())).merge).toBeUndefined();
+	});
+
+	it("carries merge.pacing through", () => {
+		expect(loadConfig(writeConfig({ ...baseConfig(), merge: { pacing: 8000 } })).merge).toEqual({ pacing: 8000 });
+	});
+
+	it("carries pacing 0 through (pacing off)", () => {
+		expect(loadConfig(writeConfig({ ...baseConfig(), merge: { pacing: 0 } })).merge).toEqual({ pacing: 0 });
+	});
+
+	it("caps pacing at ten minutes", () => {
+		expect(loadConfig(writeConfig({ ...baseConfig(), merge: { pacing: 600_000 } })).merge).toEqual({ pacing: 600_000 });
+		expect(() => loadConfig(writeConfig({ ...baseConfig(), merge: { pacing: 600_001 } }))).toThrow(
+			/config\.merge\.pacing: must be at most 600000 milliseconds \(10 minutes\)/
+		);
+	});
+
+	it.each([
+		[[], /config\.merge: must be an object/],
+		[null, /config\.merge: must be an object/],
+		["8000", /config\.merge: must be an object/],
+		[{}, /config\.merge\.pacing: must be a non-negative integer number of milliseconds/],
+		[{ pacing: "8000" }, /config\.merge\.pacing: must be a non-negative integer number of milliseconds/],
+		[{ pacing: -1 }, /config\.merge\.pacing: must be a non-negative integer number of milliseconds/],
+		[{ pacing: 1.5 }, /config\.merge\.pacing: must be a non-negative integer number of milliseconds/]
+	] as Array<[unknown, RegExp]>)("rejects a bad merge block (%#)", (merge, msg) => {
+		expect(() => loadConfig(writeConfig({ ...baseConfig(), merge }))).toThrow(msg);
+	});
+
+	it("the shipped config.sample.json's merge block parses", () => {
+		const sample = JSON.parse(readFileSync(join(process.cwd(), "config.sample.json"), "utf8"));
+		// The sample is documentation-only: tools come from the example list, and
+		// defaultOwner must name a configured owner, so both placeholders are swapped out.
+		const example = JSON.parse(readFileSync(join(process.cwd(), "config.example.json"), "utf8"));
+		const c = loadConfig(
+			writeConfig({
+				...sample,
+				tools: example.tools,
+				defaultOwner: "acme",
+				owners: { acme: { read: "cred:acme-read", write: "cred:acme-write" } }
+			})
+		);
+		expect(c.merge).toEqual({ pacing: 8000 });
 	});
 });

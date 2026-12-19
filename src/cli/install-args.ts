@@ -21,6 +21,7 @@
 
 import { assertSafeCredName } from "./secret-store.ts";
 import { assertAgentName } from "./agents.ts";
+import { isNpmPackageName } from "../core/config.ts";
 
 export const NPM_SCOPE = /^@[a-z0-9][a-z0-9._~-]*$/;
 export const NPM_ORG = /^[a-z0-9][a-z0-9._~-]*$/;
@@ -45,6 +46,10 @@ export interface InstallArgs {
 	cliSecrets: Record<string, string>;
 	npm: boolean;
 	npmScopes: string[];
+	/** Approved unscoped package names (--npm-package, repeatable). */
+	npmPackages: string[];
+	/** A rotation grants read-write on all of the account's packages instead of a selected grant. */
+	npmPackagesAll?: boolean;
 	npmOrgs: string[];
 	npmTokenDays?: number;
 	configFile?: string;
@@ -74,6 +79,7 @@ export function parseArgs(argv: string[]): InstallArgs {
 		noMcpConfig: false,
 		npm: false,
 		npmScopes: [],
+		npmPackages: [],
 		npmOrgs: [],
 		cliSecrets: {}
 	};
@@ -104,7 +110,14 @@ export function parseArgs(argv: string[]): InstallArgs {
 			const s = value(++i, a);
 			if (!NPM_SCOPE.test(s)) throw new Error(`--npm-scope must be a lowercase npm scope like "@cldmv", got "${s}"`);
 			o.npmScopes.push(s);
-		} else if (a === "--npm-org") {
+		} else if (a === "--npm-package") {
+			const s = value(++i, a);
+			if (!isNpmPackageName(s))
+				throw new Error(`--npm-package must be a lowercase unscoped npm package name like "example-pkg", got "${s}"`);
+			o.npmPackages.push(s);
+		} else if (a === "--npm-packages-all") o.npmPackagesAll = true;
+		else if (a === "--no-npm-packages-all") o.npmPackagesAll = false;
+		else if (a === "--npm-org") {
 			const org = value(++i, a);
 			if (!NPM_ORG.test(org)) throw new Error(`--npm-org must be a lowercase npm org name like "cldmv", got "${org}"`);
 			o.npmOrgs.push(org);
@@ -187,6 +200,8 @@ export function parseArgs(argv: string[]): InstallArgs {
 		throw new Error(`--secrets-provider must be "systemd-creds" or "file"`);
 	}
 	if (o.npmRegistry !== undefined && !o.npm) throw new Error("--npm-registry only applies together with --npm");
+	if ((o.npmPackages.length > 0 || o.npmPackagesAll !== undefined) && !o.npm)
+		throw new Error("--npm-package, --npm-packages-all and --no-npm-packages-all only apply together with --npm");
 	if (o.appPrivateKey !== undefined && o.appId === undefined) throw new Error("--app-private-key needs --app-id");
 	if (o.ghcrOwner !== undefined && (o.ghcrUsername === undefined || !o.ghcrImages)) {
 		throw new Error("--ghcr-owner needs --ghcr-username and at least one --ghcr-image");

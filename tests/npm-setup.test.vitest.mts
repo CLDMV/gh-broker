@@ -204,6 +204,44 @@ describe("createNpmToken", () => {
 		});
 	});
 
+	it("grants the approved unscoped packages next to the scopes (#313)", async () => {
+		const npm = fakeNpm({});
+		const { done, logs } = run(npm, undefined, { packages: ["polyfillme"] });
+		await done;
+		expect(npm.calls.find((c) => c.url.endsWith("/tokens"))!.body).toMatchObject({
+			scopes: ["@cldmv"],
+			packages: ["polyfillme"],
+			packages_and_scopes_permission: "read-write"
+		});
+		// The browser-login prompt names the packages too.
+		expect(logs.join("\n")).toContain("as the account that owns @cldmv, polyfillme");
+	});
+
+	it("sends packages_all instead of a selected grant when asked (#313)", async () => {
+		const npm = fakeNpm({});
+		await run(npm, undefined, { packages: ["polyfillme"], packagesAll: true }).done;
+		const body = npm.calls.find((c) => c.url.endsWith("/tokens"))!.body;
+		expect(body).toMatchObject({ scopes: ["@cldmv"], packages_all: true });
+		expect(body).not.toHaveProperty("packages");
+	});
+
+	it("leaves scopes out of the request when the grant is packages-only (#313)", async () => {
+		const npm = fakeNpm({});
+		await run(npm, undefined, { scopes: [], packages: ["polyfillme"] }).done;
+		const body = npm.calls.find((c) => c.url.endsWith("/tokens"))!.body;
+		expect(body).not.toHaveProperty("scopes");
+		expect(body.packages).toEqual(["polyfillme"]);
+	});
+
+	it("says the token covers all packages in the browser-login prompt when packagesAll is set (#313)", async () => {
+		const npm = fakeNpm({});
+		const { done, logs } = run(npm, undefined, { packagesAll: true });
+		await done;
+		expect(logs.join("\n")).toMatch(
+			/as the account that owns @cldmv; the token will be granted read-write on all of the account's packages/
+		);
+	});
+
 	it("rejects a login URL that does not parse", async () => {
 		const npm = fakeNpm({ login: { status: 200, body: { loginUrl: "not a url", doneUrl: "https://registry.npmjs.org/-/v1/done" } } });
 		await expect(run(npm).done).rejects.toThrow(/could not start/);

@@ -153,6 +153,12 @@ Windows, counts and `hardLock` are the caller's own. `hardLock` is `{ "since", "
 
 ---
 
+## Upstream reconnects and write tools
+
+The daemon keeps one MCP session per token with the hosted GitHub MCP. When a proxied call throws, the pool drops that session and retries once on a fresh one, which recovers from an idle session the server has already expired. That retry applies to read-mode tools as is. A write-mode tool (the rule's `mode`, or the manifest's for a tool configured as read) is retried only when the error shows the session was rejected before the tool ran: any HTTP 404 on the request (no tool runs on a 404), or a 400 saying the server isn't initialized or the `Mcp-Session-Id` header is missing. A request timeout, a reset connection, a 5xx or any other HTTP error can happen after the request reached GitHub, so those errors come back to the caller unchanged and the write is never sent twice. After such an error, check GitHub for the result before repeating the call.
+
+---
+
 ## `report_unlabeled`
 
 Issues and/or PRs with no labels, for one repo or every non-archived repo an owner has. Read-only, `mode: "read"`.
@@ -898,7 +904,7 @@ A package published from a subfolder, before its `package.json` reaches the defa
 | ---------- | ------ | ------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
 | `owner`    | string | — (required)       | A configured owner. Its **read** PAT does the GitHub reads; the verb never writes to GitHub.                                                                                                                                         |
 | `repo`     | string | — (required)       | The repo whose `package.json` (see `path`) names the package.                                                                                                                                                                        |
-| `package`  | string | — (required)       | Lowercase scoped name, e.g. `@cldmv/new-thing`. Must be under a scope in `config.npm.scopes`.                                                                                                                                        |
+| `package`  | string | — (required)       | Lowercase npm name — scoped, e.g. `@cldmv/new-thing`, under a scope in `config.npm.scopes`, or unscoped, e.g. `example-pkg`, listed in `config.npm.packages`.                                                                        |
 | `npm_otp`  | string | — (required)       | 6–8 digit npm one-time password. Never logged or returned. (Named `npm_otp` because `otp` is the broker's own gate code, see [OTP gate](#otp-gate-and-otp_status); a gated `npm_scaffold` call carries both.)                        |
 | `workflow` | string | `publish.yml`      | The repo's publish workflow file in `.github/workflows`; the trusted publisher names it.                                                                                                                                             |
 | `path`     | string | `package.json`     | Repo-relative path of the `package.json` that names the package, for a package published from a subfolder (e.g. `packaging/thing/package.json`). No leading `/`, no `.` or `..` segments, and the file must be named `package.json`. |
@@ -906,13 +912,13 @@ A package published from a subfolder, before its `package.json` reaches the defa
 
 **Guardrails, checked before any npm write.**
 
-- The scope is allowed by `config.npm.scopes`.
-- The repo exists under exactly the owner and name given (a renamed or transferred repo, which GitHub answers with a redirect, is refused), isn't archived, the `package.json` at `path` on `ref` (the root `package.json` on the default branch unless given) names exactly this package and is not `"private": true`, and `.github/workflows/<workflow>` exists on that same branch. A `ref` that isn't a branch of the repo is refused.
-- The package does not exist on the registry yet. A package that exists is refused unless it is this verb's own placeholder from an earlier call (every version is a `0.0.0-…`/`0.0.1-…` prerelease marked `scaffoldedBy: "gh-broker"`, or npm's own `0.0.0-stage`, which may be the only version while a staged first publish goes live), which is how an interrupted call resumes. `0.0.0-stage` records no repository, so a package holding only that is guarded by the scope and repo checks alone. npm's placeholder is left next to ours by every staged first publish. Every placeholder's recorded repository must be the one in this call. The lookup uses `?write=true`, so it reads the registry's primary copy rather than a possibly stale cache. The verb can never publish a version of a real package.
+- The name is allowed by the config: a scoped name under one of `config.npm.scopes`, or an unscoped name listed in `config.npm.packages`. The npm token must cover the approved names — the installer grants it through `--npm-package` (npm's selected-packages grant) or, when npm refuses a selected-packages grant for a name that does not exist yet, through `--npm-packages-all`.
+- The repo exists under exactly the owner and name given (a renamed or transferred repo, which GitHub answers with a redirect, is refused), isn't archived, the `package.json` at `path` on `ref` (the root `package.json` on the default branch unless given) names exactly this package and is not `"private": true`, and `.github/workflows/<workflow>` exists on that same branch. A `ref` that isn't a branch of the repo is refused. An unscoped name additionally needs a public repo: unscoped npm packages are always public (npm has no restricted access for them), so a private repo refuses one before anything is written.
+- The package does not exist on the registry yet. A package that exists is refused unless it is this verb's own placeholder from an earlier call (every version is a `0.0.0-…`/`0.0.1-…` prerelease marked `scaffoldedBy: "gh-broker"`, or npm's own `0.0.0-stage`, which may be the only version while a staged first publish goes live), which is how an interrupted call resumes. `0.0.0-stage` records no repository, so a package holding only that is guarded by the name and repo checks alone. npm's placeholder is left next to ours by every staged first publish. Every placeholder's recorded repository must be the one in this call. The lookup uses `?write=true`, so it reads the registry's primary copy rather than a possibly stale cache. The verb can never publish a version of a real package.
 
 **What it writes.**
 
-1. **Placeholder publish** (`PUT /<package>`, the request `npm publish` sends). The broker builds the tarball itself, so the agent supplies no files: a `package.json` (name, `0.0.1-placeholder`, the repo's `license` or `UNLICENSED`, repository, homepage, the `scaffoldedBy` marker) and a README pointing at the repo. The broker then reads the package back from the registry and only reports the publish as done once the placeholder is there. npm stages a new package's first publish: it answers `202`, creates the package with its own `0.0.0-stage` version, and makes the real version live by itself shortly after (77 s in one case; nothing needs approving). Either version means the package exists and its trusted publisher can be added, so the call waits up to two minutes, checking every 5 s, for either one. If neither shows, the result is `status: "pending"` with `done: ["publish"]` and `remaining: ["trust"]`, not an error: call again a minute later with a fresh code. A call that finds the package holding only npm's `0.0.0-stage` goes straight to the trust step; it never publishes a second placeholder. Access is `public` for a public repo and `restricted` for a private one, the rule the CI publish uses too.
+1. **Placeholder publish** (`PUT /<package>`, the request `npm publish` sends). The broker builds the tarball itself, so the agent supplies no files: a `package.json` (name, `0.0.1-placeholder`, the repo's `license` or `UNLICENSED`, repository, homepage, the `scaffoldedBy` marker) and a README pointing at the repo. The broker then reads the package back from the registry and only reports the publish as done once the placeholder is there. npm stages a new package's first publish: it answers `202`, creates the package with its own `0.0.0-stage` version, and makes the real version live by itself shortly after (77 s in one case; nothing needs approving). Either version means the package exists and its trusted publisher can be added, so the call waits up to two minutes, checking every 5 s, for either one. If neither shows, the result is `status: "pending"` with `done: ["publish"]` and `remaining: ["trust"]`, not an error: call again a minute later with a fresh code. A call that finds the package holding only npm's `0.0.0-stage` goes straight to the trust step; it never publishes a second placeholder. Access is `public` for a public repo and `restricted` for a private one — scoped names only, since unscoped packages are always public (which is why a private repo refuses an unscoped name) — the rule the CI publish uses too.
 2. **Trusted publisher** (`POST /-/package/<package>/trust`, the request `npm trust github <package> --repo <owner>/<repo> --file <workflow> --allow-publish` sends). Permission `createPackage` is npm's internal name for publish.
 
 **One code per write, so two calls.** npm requires a one-time password for every write, and a code works once. The first call publishes the placeholder and returns `status: "needs_otp"` with `done: ["publish"]` and `remaining: ["trust"]`, without sending the spent code again. Ask the user for the next code (after the authenticator changes) and call again: the publish is skipped, since the placeholder now exists, and the trusted publisher is added. A refused or expired code also returns `needs_otp` with what is left, and when npm answers that the package already has a trusted publisher (HTTP 409), the verb reads the existing configuration: if it is this repo and workflow the call is done, otherwise it fails naming what is configured (and if npm wants another code just to show it, it says so and points at the package's access page).
@@ -1001,6 +1007,38 @@ A dismissal needs a `reason`, spelled the way GitHub's API takes it for that kin
 | `secret_scanning` | `false_positive`, `wont_fix`, `revoked`, `used_in_tests` (the alert is marked resolved) |
 
 `reopen: true` (no reason) sets the alert back to open. `comment` is optional; on a reopen only secret scanning stores one, so it's refused for the other two kinds. The answer is `{ kind, number, state, reason, url }` and nothing else: a secret scanning alert's API response carries the secret, which is never returned.
+
+---
+
+## `merge_pull_request`
+
+Merge a PR into its base branch. Proxied to the hosted MCP, `mode: "write"`, gated by default, and never resent after a timeout (see [Upstream reconnects and write tools](#upstream-reconnects-and-write-tools)). On a clean run the upstream result comes back unchanged.
+
+**Merge pacing.** In production data, a merge that started within a few seconds of the previous merge on the same account finishing hung ~11 s and came back 502/504, while merges with a gap of 5 s or more never did. A merge therefore waits until at least `config.merge.pacing` (default 8000) milliseconds have passed since the previous `merge_pull_request` for the same owner finished — whatever that one returned. Merges for the same owner that arrive together go through one at a time, in arrival order, each spaced from the previous one's finish; other owners and other tools never wait, and a merge with no recent previous merge doesn't wait either. Pacing is per configured owner — the owner the call names, not the GitHub account behind the PAT — so calls under different configured owners never wait for each other. The wait sits after the OTP check (a call that is waiting has already passed the gate, so waiting never shortens the code's 300 s window) and before the merge call. The lane is released as soon as the merge has landed or failed for good, so the recovery's check-suite poll (below) runs outside it and the next same-owner merge waits only the pacing interval from the merge itself finishing, never the check-suite window. An aborted call stops waiting at once, on the daemon and in a library host alike (the daemon passes the MCP request's cancel signal into the call), without holding up the merges behind it; a merge aborted while it waits in the pacer never reaches GitHub and is audited as an error row. A client disconnect cancels that connection's in-flight calls, a queued merge included. `pacing: 0` turns pacing off.
+
+```json
+"merge": {
+	"pacing": 8000
+}
+```
+
+When a merge waited, its audit row says so (`"detail": "paced 6.2 s"` on the success row, `paced 6.2 s; …` before the error detail), so a slow batch is explainable afterwards. The figure is the whole wait, from the call's arrival to its merge starting — time queued behind an earlier same-owner merge included — and a wait under 50 ms records no detail.
+
+**Failure recovery.** GitHub sometimes fails the merge call with a 5xx or a "merge already in progress" error while completing the merge anyway, and then never creates the push event for the merge commit — so no check suite appears on it and no CI runs on the base branch. A thrown timeout or network error from the merge call is recovered the same way. On such a failure the broker does not retry the merge (the one-time approval code was already spent): it polls the PR for up to 60 seconds until it shows `merged: true`, stopping early if the PR is closed unmerged or in a merge conflict, then waits up to another 60 seconds for a check suite on the merge commit. When the merge landed, the answer is a recovered result instead of the error:
+
+```json
+{
+	"merged": true,
+	"merge_commit_sha": "abc123…",
+	"recovered": true,
+	"push_event": "present",
+	"note": "merge call returned 502; the merge completed on GitHub. A check suite is on abc123…; base-branch CI should run."
+}
+```
+
+`push_event` is `present` when a check suite landed on the merge commit. It is `missing` when no check suite appeared within the window — an observation, not a proof: the push event may be missing, so base-branch CI may not have run (a base branch with no push-triggered checks looks the same). It is `unknown` when the outcome was never observed: the check-suite read couldn't be answered (for example a token without Checks read — the HTTP status is in the `note`), no read ever succeeded through the window, the merge result carried no `merge_commit_sha`, or polling was aborted.
+
+When the PR never merges within the window, the original error comes back with a note that the merge wasn't seen during polling. The other exits return the original error exactly as it was, with no note: a PR that closed unmerged or sits in a merge conflict (the merge will not land without a new, human merge call), a PR that vanished (404 during polling), and a call that was aborted.
 
 ---
 

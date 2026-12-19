@@ -7,7 +7,7 @@
  *	@Email: <Shinrai@users.noreply.github.com>
  *	-----
  *	@Last modified by: Nate Corcoran <CLDMV> (Shinrai@users.noreply.github.com)
- *	@Last modified time: 2026-12-01T22:21:31-08:00 (1796192491)
+ *	@Last modified time: 2026-12-18T16:08:10-08:00 (1797638890)
  *	-----
  *	@Copyright: Copyright (c) 2013-2026 Catalyzed Motivation Inc. All rights reserved.
  *
@@ -94,12 +94,16 @@ export interface SecretsConfig {
 export interface NpmConfig {
 	/** Credential reference (e.g. "cred:npm-token") for the granular access token. */
 	token: string;
-	/** Scopes the verb may create packages in, e.g. ["@cldmv"]. */
+	/** Scopes the verb may create packages in, e.g. ["@cldmv"]. Empty when only unscoped names are approved. */
 	scopes: string[];
+	/** Approved unscoped package names the verb may create, e.g. ["polyfillme"]. Optional. */
+	packages?: string[];
 	/** Registry base URL. Defaults to https://registry.npmjs.org. */
 	registry?: string;
 	/** Installer only: npm orgs the token is also granted org read-write on when it is created. */
 	tokenOrgs?: string[];
+	/** Installer only: a rotation requests read-write on all of the account's packages, not a selected grant. */
+	tokenPackagesAll?: boolean;
 }
 
 /**
@@ -170,6 +174,19 @@ export interface ScrubConfig {
 	dispatch?: ScrubDispatchEntry[];
 }
 
+/**
+ * Merge pacing (issue #322's production data): a merge that starts within a few seconds
+ * of the previous merge_pull_request on the same account finishing hangs ~11 s and comes
+ * back 502/504. `pacing` is the minimum gap, in milliseconds, between one merge finishing
+ * and the next starting for the same owner — whatever the previous one returned. The
+ * daemon runs the default (8000) without this section; `pacing: 0` turns pacing off.
+ * Daemon-only: the library paces nothing (its pacer is injected).
+ */
+export interface MergeConfig {
+	/** Milliseconds between one merge finishing and the next starting, per owner. Default 8000; 0 turns it off. */
+	pacing: number;
+}
+
 export interface Config {
 	/**
 	 * "agents:<abs dir>", e.g. "agents:/run/gh-broker/agents": one socket per registered agent
@@ -202,6 +219,8 @@ export interface Config {
 	ghcr?: GhcrConfig;
 	/** Optional OTP gate for risky tools (src/otp/). */
 	otp?: OtpConfig;
+	/** Per-owner pacing between merge_pull_request calls (issue #322). */
+	merge?: MergeConfig;
 	/** Optional repo-scrub integration (design #291). */
 	scrub?: ScrubConfig;
 }
@@ -217,6 +236,15 @@ export interface Caller {
 	 * without one is refused.
 	 */
 	connection?: string;
+	/**
+	 * The call's cancellation signal (issue #329): the daemon passes the MCP request's own
+	 * `extra.signal`, which fires when the agent cancels the request or its client times
+	 * out. Router.call puts it in the call's route deps, so the merge pacing wait, the 5xx
+	 * recovery polling, the credential lookup and the upstream forward (plain, write and
+	 * augmented) and the npm_scaffold registry calls stop at once. The scrub and GHCR tools do not honour it yet. Optional: a
+	 * Caller without one dispatches without a signal, as a library host without one does.
+	 */
+	signal?: AbortSignal;
 }
 
 /** Resolves a "cred:<name>" reference to a token, never logging it. */

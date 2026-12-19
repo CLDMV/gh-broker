@@ -19,17 +19,18 @@ It runs as a dedicated `gh-broker` system user, holds a read-scoped and a write-
 
 ## ✨ What's New
 
-### Latest: v0.20.2 (December 2026)
+### Latest: v0.21.0 (December 2026)
 
-- **Test and tooling fixes.** A scrub crash test that could compare against a read of the store taken before the daemon's write is fixed, and dev tooling moves to `@cldmv/vitest-runner` 2.1.0 and `@cldmv/configs` 1.7.1. No runtime code changed.
-- [View full v0.20.2 Changelog](https://github.com/CLDMV/gh-broker/blob/master/docs/changelog/v0/v0.20.2.md)
+- **Unscoped npm packages.** `npm_scaffold` can now create an unscoped package when its exact name is listed in `npm.packages`; scoped names under `npm.scopes` work as before, and a private repo is refused for an unscoped name because those packages are always public. The installer's new `--npm-package` flag sets the list and requests npm's selected-packages grant for it, with `--npm-packages-all` as the fallback when npm won't grant a name that doesn't exist yet.
+- **Safer merges and writes.** `merge_pull_request` spaces back-to-back merges on the same owner (8 seconds by default, `merge.pacing`) and recovers when GitHub answers a merge with a 5xx but completes it anyway, reporting whether the merge commit's CI was triggered. Write tools are no longer resent after a timeout or dropped connection, so a slow call can't create a duplicate issue, comment or merge, and a call the agent cancels stops instead of going out later.
+- [View full v0.21.0 Changelog](https://github.com/CLDMV/gh-broker/blob/master/docs/changelog/v0/v0.21.0.md)
 
 ### Recent Releases
 
+- **v0.20.2** (December 2026) — a fix for a scrub crash test that could compare against a stale read of the store, and dev tooling on `@cldmv/vitest-runner` 2.1.0 and `@cldmv/configs` 1.7.1 ([Changelog](https://github.com/CLDMV/gh-broker/blob/master/docs/changelog/v0/v0.20.2.md))
 - **v0.20.1** (December 2026) — a CLA check for pull requests from forks, and a fix for a flaky scrub crash test that raced the restarted daemon's repo-id check ([Changelog](https://github.com/CLDMV/gh-broker/blob/master/docs/changelog/v0/v0.20.1.md))
 - **v0.20.0** (December 2026) — `scrub`, a write tool that rebuilds a repository in place and brings every issue back on its original number, gated by a separate single-use authenticator code ([Changelog](https://github.com/CLDMV/gh-broker/blob/master/docs/changelog/v0/v0.20.0.md))
 - **v0.19.0** (November 2026) — `content_edit_history`, a read verb for the edit revisions GitHub keeps on issue bodies, PR bodies and comments ([Changelog](https://github.com/CLDMV/gh-broker/blob/master/docs/changelog/v0/v0.19.0.md))
-- **v0.18.0** (November 2026) — a CommonJS entry, and `dist/` built one file per module instead of bundled, with `gh-broker upgrade` deploying the runtime `node_modules` ([Changelog](https://github.com/CLDMV/gh-broker/blob/master/docs/changelog/v0/v0.18.0.md))
 
 📚 For the complete version history, see the [docs/changelog/](https://github.com/CLDMV/gh-broker/tree/master/docs/changelog/) folder.
 
@@ -76,6 +77,8 @@ The hosted MCP's `issue_write` takes `labels` as a full replacement, so changing
 ### 📦 **New npm Packages Without a Manual First Publish**
 
 npm only accepts a trusted publisher on a package that already exists, so every new package used to need a hand-run first publish and a form on npmjs.com. `npm_scaffold` does both: it publishes a broker-built placeholder (`0.0.1-placeholder`, no code) and registers the repo's publish workflow as the trusted publisher, after which CI publishes every release through OIDC. The broker's npm token has no 2FA bypass, so every npm write needs a one-time password from the user: one call publishes, a second call with the next code adds the trusted publisher. The verb refuses any package that already exists.
+
+The name must be pre-approved in the config: a scoped name under a scope in `npm.scopes` (e.g. the package `@cldmv/new-thing`), or an unscoped name in `npm.packages` (e.g. `example-pkg`). The npm token must cover the approved names too — through the installer's `--npm-package` (npm's selected-packages grant) or `--npm-packages-all` when npm refuses a selected grant for a name that does not exist yet.
 
 ```json
 { "owner": "cldmv", "repo": "new-thing", "package": "@cldmv/new-thing", "otp": "123456" }

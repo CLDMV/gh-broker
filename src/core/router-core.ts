@@ -7,7 +7,7 @@
  *	@Email: <Shinrai@users.noreply.github.com>
  *	-----
  *	@Last modified by: Nate Corcoran <CLDMV> (Shinrai@users.noreply.github.com)
- *	@Last modified time: 2026-11-29T23:17:02-08:00 (1796023022)
+ *	@Last modified time: 2026-12-18T17:07:43-08:00 (1797642463)
  *	-----
  *	@Copyright: Copyright (c) 2013-2026 Catalyzed Motivation Inc. All rights reserved.
  *
@@ -64,10 +64,23 @@ import { minimizeComment, type MinimizeCommentInput } from "../verbs/minimize_co
 import { deleteBranch, type DeleteBranchInput } from "../verbs/delete_branch.ts";
 import { dismissAlert, type DismissAlertInput } from "../verbs/dismiss_alert.ts";
 import { NpmRegistry } from "../verbs/npm-registry.ts";
+import { MANIFEST } from "./manifest.ts";
+import { mergePullRequestWithRecovery, type MergeRecoveryOptions } from "./verbs/merge-recovery.ts";
+// The recovery options ride the public seams below (RouteDeps.merge.recovery), so the
+// type is part of this module's surface too.
+export type { MergeRecoveryOptions };
 
 /** What the router needs from the upstream (hosted-MCP) client pool. */
 export interface Upstream {
 	forward(tool: string, args: Record<string, unknown>, token: string, signal?: AbortSignal, timeoutMs?: number): Promise<CallToolResult>;
+	/**
+	 * Optional: the forward for a write-mode call (issue #326). A write may already have run
+	 * on GitHub when the transport throws, so a pooled upstream implements this to resend it
+	 * only when the request provably never ran. An upstream without it gets writes through
+	 * `forward`, call shape unchanged. An upstream whose `forward` retries internally MUST
+	 * implement this too: without it, a write it forwards is not protected from being resent.
+	 */
+	write?: { forward: Upstream["forward"] };
 }
 
 /**
@@ -81,6 +94,38 @@ export interface GhcrVerbs {
 	push(input: unknown): Promise<unknown>;
 	status(input: unknown): unknown;
 	tags(input: unknown): Promise<unknown>;
+}
+
+/**
+ * Per-owner merge pacing (issue #322's production data): a merge that starts within a few
+ * seconds of the previous merge_pull_request on the same account finishing hangs ~11 s and
+ * comes back 502/504. The host injects a pacer — core holds no state and reads no clock of
+ * its own — and the merge dispatch waits for its turn before the forward. Without one
+ * (the library default), nothing is paced.
+ */
+export interface MergePacer {
+	/**
+	 * Wait until the owner's previous merge has been finished for at least the pacing
+	 * interval, queueing same-owner merges one at a time in arrival order. Resolves with
+	 * the milliseconds actually waited (0 when there was nothing to wait for). The caller
+	 * MUST call {@link MergePacer.finish} once the merge has landed or failed for good —
+	 * before the recovery's check-suite poll — so the lane is never held through that
+	 * window and the next merge is spaced from the merge itself finishing. Rejects at once
+	 * when signal fires while waiting, freeing the queue for the merges behind it.
+	 */
+	wait(owner: string, signal?: AbortSignal): Promise<number>;
+	/** Record the merge's finish for owner, releasing the next same-owner waiter. */
+	finish(owner: string): void;
+}
+
+/**
+ * The pacing outcome a merge dispatch hands back to the host's audit row (issue #322):
+ * set when the merge waited for the pacer, so a slow batch is explainable afterwards.
+ * Per call, never shared state.
+ */
+export interface MergeDispatchNotes {
+	/** Milliseconds the merge waited before its forward; undefined when it didn't wait. */
+	paced?: number;
 }
 
 /**
@@ -136,22 +181,32 @@ export interface RouteDeps {
 	/**
 	 * The call's cancellation signal (design #175 §2b): invoke's ctx.signal combined with
 	 * its timeoutMs via AbortSignal.any. It reaches Octokit as request.signal and the MCP
-	 * transport as its signal. Absent on the daemon path — the daemon passes no signal
-	 * today, and its behavior is pinned unchanged.
+	 * transport as its signal. On the daemon path it is the MCP request's own cancel signal
+	 * (issue #329), carried in Router.call's Caller; absent when the Caller has none.
 	 */
 	signal?: AbortSignal;
 	/**
 	 * The caller's timeoutMs (design #175 §2b), reaching the MCP transport's callTool
 	 * request options so the SDK's own 60 s default can't cap a longer caller timeout.
-	 * Absent on the daemon path. Only meaningful together with the signal, which carries
-	 * the AbortSignal.timeout half.
+	 * Absent on the daemon path (which has no per-call timeout). Only meaningful together
+	 * with the signal, which carries the AbortSignal.timeout half.
 	 */
 	timeoutMs?: number;
 	/**
-	 * The npm integration — npm_scaffold's registry base + scopes. Availability required
-	 * it before the tool was served, so the dispatch may assume it is present there.
+	 * The npm integration — npm_scaffold's registry base, scopes and approved unscoped
+	 * packages. Availability required it before the tool was served, so the dispatch may
+	 * assume it is present there.
 	 */
 	npm?: NpmConfig;
+	/**
+	 * merge_pull_request's host-injected extras (issue #322): the per-owner pacer for
+	 * back-to-back merges, and the failure-recovery tuning for the post-5xx wait. Both
+	 * optional — without a pacer nothing is paced, and without recovery options the
+	 * built-in defaults apply (3 s / 5 s polls, 60 s windows, a 10 s read limit). The
+	 * recovery options are for tests and direct dispatchCall callers: neither the daemon's
+	 * Router (it injects only the pacer) nor invoke passes them today.
+	 */
+	merge?: { pacing?: MergePacer; recovery?: MergeRecoveryOptions };
 }
 
 /**
@@ -237,19 +292,61 @@ export async function dispatchCall(
 	args: Record<string, unknown>,
 	owner: string,
 	token: string,
-	person: string
+	person: string,
+	notes?: MergeDispatchNotes
 ): Promise<CallToolResult> {
+	// Issue #326: a write-mode forward goes through the upstream's write forward, so the pool
+	// never resends it after the request may have reached GitHub. The manifest's own mode
+	// counts too, so a write tool configured as read still gets the protection.
+	const write = rule.mode === "write" || MANIFEST[tool]?.mode === "write";
+	if (tool === "merge_pull_request" && !rule.custom && !rule.augment) {
+		// Issue #322: this one forwarded tool recovers from a 5xx / "merge already in
+		// progress" failure GitHub completes anyway. The forward itself is the exact
+		// plain-forward shape below; the recovery only ever reads (the merge is never
+		// retried — the one-time approval code was spent on the first call).
+		// Before the forward, the merge waits out the owner's pacing interval (the host's
+		// per-owner pacer; issue #322's data: back-to-back merges hang ~11 s and come back
+		// 502/504). It sits here — after the OTP gate, which the Router checks before
+		// dispatchCall, so a waiting call never spends its 300 s window. The lane is
+		// released as soon as the merge has landed or failed for good — the recovery's
+		// onLanded callback, so the check-suite poll never holds the lane — and the
+		// finally covers the exits before the recovery ran. The call-once guard keeps
+		// those two from finishing the lane twice.
+		const pacer = deps.merge?.pacing;
+		let paced = 0;
+		let laneReleased = false;
+		const releaseLane = (): void => {
+			if (laneReleased) return;
+			laneReleased = true;
+			pacer?.finish(owner);
+		};
+		if (pacer) paced = await pacer.wait(owner, deps.signal);
+		try {
+			return await mergePullRequestWithRecovery(
+				() => forwardCall(deps.upstream, tool, args, token, deps.signal, deps.timeoutMs, write),
+				() => client(deps, token),
+				args,
+				deps.signal,
+				deps.merge?.recovery,
+				releaseLane
+			);
+		} finally {
+			releaseLane();
+			if (paced > 0 && notes) notes.paced = paced;
+		}
+	}
 	return rule.custom
 		? dispatchCustom(deps, tool, args, owner, token, person)
 		: rule.augment
-			? dispatchAugmented(deps, tool, args, owner, token)
-			: forwardCall(deps.upstream, tool, args, token, deps.signal, deps.timeoutMs);
+			? dispatchAugmented(deps, tool, args, owner, token, write)
+			: forwardCall(deps.upstream, tool, args, token, deps.signal, deps.timeoutMs, write);
 }
 
 /**
  * A plain forward, with the call's signal when there is one (design #175 §2b). Without a
- * signal this is today's exact three-argument call — the daemon path, whose call shape
- * is pinned byte-identical by the router suite.
+ * signal this is the exact three-argument call — the library default when a host passes no
+ * signal. The daemon always passes its MCP request's cancel signal (issue #329), so its
+ * forwards are the four-argument shape.
  */
 export function forwardCall(
 	upstream: Upstream,
@@ -257,14 +354,18 @@ export function forwardCall(
 	args: Record<string, unknown>,
 	token: string,
 	signal?: AbortSignal,
-	timeoutMs?: number
+	timeoutMs?: number,
+	write?: boolean
 ): Promise<CallToolResult> {
+	// A write goes through the upstream's write forward when it has one (issue #326); the call
+	// shape is the same either way.
+	const target = write && upstream.write ? upstream.write : upstream;
 	// Each optional argument appears only when set — a signal-only call stays today's exact
-	// four-argument shape, and the daemon (neither set) stays at three.
-	if (signal !== undefined && timeoutMs !== undefined) return upstream.forward(tool, args, token, signal, timeoutMs);
-	if (signal !== undefined) return upstream.forward(tool, args, token, signal);
-	if (timeoutMs !== undefined) return upstream.forward(tool, args, token, undefined, timeoutMs);
-	return upstream.forward(tool, args, token);
+	// four-argument shape, and a call with neither set stays at three (the library default).
+	if (signal !== undefined && timeoutMs !== undefined) return target.forward(tool, args, token, signal, timeoutMs);
+	if (signal !== undefined) return target.forward(tool, args, token, signal);
+	if (timeoutMs !== undefined) return target.forward(tool, args, token, undefined, timeoutMs);
+	return target.forward(tool, args, token);
 }
 
 /**
@@ -380,7 +481,7 @@ export async function dispatchCustom(
 			if (!npmToken) throw new Error(`no npm token configured — add npm.token to the config`);
 			const octokit = client(deps, githubToken);
 			const registry = new NpmRegistry({ token: npmToken, signal: deps.signal, ...(npm.registry ? { registry: npm.registry } : {}) });
-			const out = await npmScaffold(args, { octokit, registry, scopes: npm.scopes });
+			const out = await npmScaffold(args, { octokit, registry, scopes: npm.scopes, ...(npm.packages ? { packages: npm.packages } : {}) });
 			return { content: [{ type: "text", text: JSON.stringify(out) }] };
 		}
 		case "minimize_comment": {
@@ -453,12 +554,13 @@ export async function dispatchAugmented(
 	tool: string,
 	args: Record<string, unknown>,
 	owner: string,
-	token: string
+	token: string,
+	write?: boolean
 ): Promise<CallToolResult> {
 	switch (tool) {
 		case "pull_request_read": {
 			const { ciVerbosity, logLines, ...upstreamArgs } = args as Record<string, unknown> & { ciVerbosity?: number; logLines?: number };
-			const result = await forwardCall(deps.upstream, tool, upstreamArgs, token, deps.signal, deps.timeoutMs);
+			const result = await forwardCall(deps.upstream, tool, upstreamArgs, token, deps.signal, deps.timeoutMs, write);
 			if (ciVerbosity === undefined) return result;
 			if ((upstreamArgs.method ?? "get") !== "get") return result; // only the single-PR "get" shape is augmentable
 
@@ -491,7 +593,7 @@ export async function dispatchAugmented(
 				logLines?: number;
 				maxDetail?: number;
 			};
-			const result = await forwardCall(deps.upstream, tool, upstreamArgs, token, deps.signal, deps.timeoutMs);
+			const result = await forwardCall(deps.upstream, tool, upstreamArgs, token, deps.signal, deps.timeoutMs, write);
 			if (ciVerbosity === undefined) return result;
 
 			const textBlock = result.content?.find((c) => (c as { type?: string }).type === "text") as { text?: string } | undefined;
@@ -526,6 +628,6 @@ export async function dispatchAugmented(
 			return result;
 		}
 		default:
-			return forwardCall(deps.upstream, tool, args, token, deps.signal, deps.timeoutMs);
+			return forwardCall(deps.upstream, tool, args, token, deps.signal, deps.timeoutMs, write);
 	}
 }

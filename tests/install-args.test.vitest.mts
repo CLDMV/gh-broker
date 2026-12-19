@@ -25,6 +25,7 @@ describe("parseArgs", () => {
 			noMcpConfig: false,
 			npm: false,
 			npmScopes: [],
+			npmPackages: [],
 			npmOrgs: [],
 			cliSecrets: {}
 		});
@@ -48,6 +49,11 @@ describe("parseArgs", () => {
 			"@cldmv",
 			"--npm-scope",
 			"@other",
+			"--npm-package",
+			"example-pkg",
+			"--npm-package",
+			"polyfillme",
+			"--npm-packages-all",
 			"--npm-org",
 			"cldmv",
 			"--npm-token-days",
@@ -64,6 +70,8 @@ describe("parseArgs", () => {
 			secretsFile: "/x/s.json",
 			npm: true,
 			npmScopes: ["@cldmv", "@other"],
+			npmPackages: ["example-pkg", "polyfillme"],
+			npmPackagesAll: true,
 			npmOrgs: ["cldmv"],
 			npmTokenDays: 30,
 			cliSecrets: {}
@@ -154,6 +162,10 @@ describe("parseArgs", () => {
 		[["--agent-user", "--secrets-provider", "file"], /--agent-user requires a value/],
 		[["--secrets-provider", "vault"], /--secrets-provider must be "systemd-creds" or "file"/],
 		[["--npm-scope", "cldmv"], /--npm-scope must be a lowercase npm scope/],
+		[["--npm-package", "@cldmv/thing"], /--npm-package must be a lowercase unscoped npm package name/],
+		[["--npm-package", "Example"], /--npm-package must be a lowercase unscoped npm package name/],
+		[["--npm-package", "a".repeat(215)], /--npm-package must be a lowercase unscoped npm package name/],
+		[["--npm-package"], /--npm-package requires a value/],
 		[["--npm-org", "@cldmv"], /--npm-org must be a lowercase npm org name/],
 		[["--npm-token-days", "0"], /--npm-token-days must be a whole number of days/],
 		[["--npm-token-days", "1.5"], /--npm-token-days must be a whole number of days/],
@@ -191,6 +203,17 @@ describe("parseArgs", () => {
 		[["--bogus"], /unknown flag: --bogus/]
 	] as Array<[string[], RegExp]>)("refuses %j", (argv, msg) => {
 		expect(() => parseArgs(argv)).toThrow(msg);
+	});
+
+	it("requires --npm for the npm package flags (#313)", () => {
+		const msg = /--npm-package, --npm-packages-all and --no-npm-packages-all only apply together with --npm/;
+		expect(() => parseArgs(["--npm-package", "example-pkg"])).toThrow(msg);
+		expect(() => parseArgs(["--npm-packages-all"])).toThrow(msg);
+		expect(() => parseArgs(["--no-npm-packages-all"])).toThrow(msg);
+		// With --npm the off flag wins over an earlier --npm-packages-all (last one wins).
+		expect(parseArgs(["--npm", "--no-npm-packages-all"]).npmPackagesAll).toBe(false);
+		expect(parseArgs(["--npm", "--npm-packages-all", "--no-npm-packages-all"]).npmPackagesAll).toBe(false);
+		expect(parseArgs(["--npm", "--no-npm-packages-all", "--npm-packages-all"]).npmPackagesAll).toBe(true);
 	});
 });
 

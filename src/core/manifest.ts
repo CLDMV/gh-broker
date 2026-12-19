@@ -7,7 +7,7 @@
  *	@Email: <Shinrai@users.noreply.github.com>
  *	-----
  *	@Last modified by: Nate Corcoran <CLDMV> (Shinrai@users.noreply.github.com)
- *	@Last modified time: 2026-11-29T23:17:02-08:00 (1796023022)
+ *	@Last modified time: 2026-12-15T05:53:16-08:00 (1797342796)
  *	-----
  *	@Copyright: Copyright (c) 2013-2026 Catalyzed Motivation Inc. All rights reserved.
  *
@@ -390,6 +390,10 @@ export const MANIFEST: Readonly<Record<string, ToolDecl>> = {
 		owner: "creationOwner",
 		request: { op: "mcp", target: "fork_repository" }
 	},
+	// merge_pull_request also recovers from a 5xx or "merge already in progress" failure
+	// GitHub completes anyway (issue #322): it polls the PR until it shows merged, then
+	// reports whether a check suite (a push event) landed on the merge commit. The merge
+	// itself is never retried — the one-time approval code was spent on the first call.
 	merge_pull_request: {
 		kind: "forwarded",
 		mode: "write",

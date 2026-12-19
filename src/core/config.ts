@@ -7,7 +7,7 @@
  *	@Email: <Shinrai@users.noreply.github.com>
  *	-----
  *	@Last modified by: Nate Corcoran <CLDMV> (Shinrai@users.noreply.github.com)
- *	@Last modified time: 2026-12-01T22:21:31-08:00 (1796192491)
+ *	@Last modified time: 2026-12-18T16:08:09-08:00 (1797638889)
  *	-----
  *	@Copyright: Copyright (c) 2013-2026 Catalyzed Motivation Inc. All rights reserved.
  *
@@ -21,6 +21,12 @@ import { isAgentUser } from "./agents.ts";
 import { deniedReason } from "./denylist.ts";
 
 const MODES: readonly Mode[] = ["read", "write"];
+
+/** npm's lowercase unscoped package name rule, shared by config.npm.packages and the
+ * installer's --npm-package; npm caps names at 214 characters. The regex already
+ * excludes "@" and "/". */
+export const NPM_PACKAGE = /^[a-z0-9][a-z0-9._~-]*$/;
+export const isNpmPackageName = (name: unknown): name is string => typeof name === "string" && name.length <= 214 && NPM_PACKAGE.test(name);
 
 /**
  * config.scrub's numeric defaults (design #291 §7): the reservation is held 15 minutes, a
@@ -48,10 +54,10 @@ export const SCRUB_BATCH_CAPS = { batchMaxRepos: 50, batchGrantSeconds: 172_800 
 
 /**
  * The library half of a parsed config: everything {@link parseConfigLib} validates. The
- * daemon-only fields — listen, upstream, the secrets provider and all of config.otp — are
- * the host's (see {@link loadConfig}).
+ * daemon-only fields — listen, upstream, the secrets provider, all of config.otp and the
+ * merge pacing — are the host's (see {@link loadConfig}).
  */
-export type ConfigLib = Omit<Config, "listen" | "upstream" | "secrets" | "otp">;
+export type ConfigLib = Omit<Config, "listen" | "upstream" | "secrets" | "otp" | "merge">;
 
 /**
  * Validate the library half of a config: tools, owners, defaultOwner, app, npm and ghcr —
@@ -154,13 +160,27 @@ export function parseConfigLib(raw: unknown, host: { afterApp?: () => void; afte
 		if (typeof c.npm !== "object" || c.npm === null || Array.isArray(c.npm)) throw new Error("config.npm: must be an object");
 		const n = c.npm as Record<string, unknown>;
 		if (typeof n.token !== "string" || !n.token.startsWith("cred:")) throw new Error('config.npm.token: must be a "cred:<name>" ref');
-		if (!Array.isArray(n.scopes) || n.scopes.length === 0)
-			throw new Error('config.npm.scopes: must be a non-empty array of scopes, e.g. ["@cldmv"]');
-		const scopes = n.scopes.map((s, i) => {
-			if (typeof s !== "string" || !/^@[a-z0-9][a-z0-9._~-]*$/.test(s))
-				throw new Error(`config.npm.scopes[${i}]: must be a lowercase npm scope like "@cldmv"`);
-			return s;
-		});
+		let scopes: string[] = [];
+		if (n.scopes !== undefined) {
+			if (!Array.isArray(n.scopes)) throw new Error('config.npm.scopes: must be an array of scopes, e.g. ["@cldmv"]');
+			scopes = n.scopes.map((s, i) => {
+				if (typeof s !== "string" || !/^@[a-z0-9][a-z0-9._~-]*$/.test(s))
+					throw new Error(`config.npm.scopes[${i}]: must be a lowercase npm scope like "@cldmv"`);
+				return s;
+			});
+		}
+		let packages: string[] = [];
+		if (n.packages !== undefined) {
+			if (!Array.isArray(n.packages))
+				throw new Error('config.npm.packages: must be an array of unscoped package names, e.g. ["polyfillme"]');
+			packages = n.packages.map((p, i) => {
+				if (!isNpmPackageName(p))
+					throw new Error(`config.npm.packages[${i}]: must be a lowercase unscoped npm package name like "polyfillme"`);
+				return p;
+			});
+		}
+		// Either list may be empty or left out, but not both: without one the verb has nothing it may create.
+		if (scopes.length === 0 && packages.length === 0) throw new Error("config.npm: needs at least one entry in scopes or packages");
 		if (n.registry !== undefined && (typeof n.registry !== "string" || !/^https:\/\//.test(n.registry))) {
 			throw new Error("config.npm.registry: must be an https URL");
 		}
@@ -170,11 +190,15 @@ export function parseConfigLib(raw: unknown, host: { afterApp?: () => void; afte
 		) {
 			throw new Error('config.npm.tokenOrgs: must be an array of lowercase npm org names, e.g. ["cldmv"]');
 		}
+		if (n.tokenPackagesAll !== undefined && typeof n.tokenPackagesAll !== "boolean")
+			throw new Error("config.npm.tokenPackagesAll: must be true or false");
 		npm = {
 			token: n.token,
 			scopes,
+			...(packages.length ? { packages } : {}),
 			...(typeof n.registry === "string" ? { registry: n.registry } : {}),
-			...(Array.isArray(n.tokenOrgs) ? { tokenOrgs: n.tokenOrgs as string[] } : {})
+			...(Array.isArray(n.tokenOrgs) ? { tokenOrgs: n.tokenOrgs as string[] } : {}),
+			...(typeof n.tokenPackagesAll === "boolean" ? { tokenPackagesAll: n.tokenPackagesAll } : {})
 		};
 	}
 

@@ -7,7 +7,7 @@
  *	@Email: <Shinrai@users.noreply.github.com>
  *	-----
  *	@Last modified by: Nate Corcoran <CLDMV> (Shinrai@users.noreply.github.com)
- *	@Last modified time: 2026-12-01T22:40:30-08:00 (1796193630)
+ *	@Last modified time: 2026-12-18T16:08:12-08:00 (1797638892)
  *	-----
  *	@Copyright: Copyright (c) 2013-2026 Catalyzed Motivation Inc. All rights reserved.
  *
@@ -29,6 +29,7 @@ import { authenticatedLogin, repoIdentity } from "./core/verbs/scrub/repo-id.ts"
 import { createScrub } from "./scrub/setup.ts";
 import { testHooksEnabled } from "./scrub/crash.ts";
 import { scrubGithub } from "./scrub/github.ts";
+import { DEFAULT_MERGE_PACING_MS, MergePacer } from "./merge-pacer.ts";
 
 function argConfig(): string {
 	const i = process.argv.indexOf("--config");
@@ -159,6 +160,11 @@ async function main(): Promise<void> {
 			timeoutMs: Number(process.env.GH_BROKER_SCRUB_TIMEOUT_MS ?? 10_000)
 		}
 	);
+	// The merge pacer (issue #322): one per process, from config.merge.pacing — the
+	// minimum gap in milliseconds between one merge_pull_request finishing and the next
+	// starting for the same owner (default 8000; 0 turns pacing off). The daemon passes
+	// it to the Router, which injects it into the dispatch layer's RouteDeps.
+	const mergePacingMs = config.merge?.pacing ?? DEFAULT_MERGE_PACING_MS;
 	const router = new Router(
 		config,
 		secrets,
@@ -168,7 +174,8 @@ async function main(): Promise<void> {
 		ghcr,
 		undefined,
 		scrubWiring.service,
-		config.scrub ? scrubWiring.listingProblem : undefined
+		config.scrub ? scrubWiring.listingProblem : undefined,
+		mergePacingMs > 0 ? new MergePacer(mergePacingMs) : undefined
 	);
 	// The daemon picks the permissive policy explicitly (design #175 §2h): config.json keeps
 	// today's authority, so a config that widens a manifest tool's mode or turns off its OTP

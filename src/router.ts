@@ -7,7 +7,7 @@
  *	@Email: <Shinrai@users.noreply.github.com>
  *	-----
  *	@Last modified by: Nate Corcoran <CLDMV> (Shinrai@users.noreply.github.com)
- *	@Last modified time: 2026-12-01T22:00:00-08:00 (1796191200)
+ *	@Last modified time: 2026-12-18T17:07:45-08:00 (1797642465)
  *	-----
  *	@Copyright: Copyright (c) 2013-2026 Catalyzed Motivation Inc. All rights reserved.
  *
@@ -26,8 +26,12 @@ import { OTP_ARG, OTP_STATUS, SCRUB_LOCK_EXEMPT, SCRUB_TOOL, isGated } from "./o
 // The dispatch layer (custom verbs, augmented forwards) is the library-facing router
 // core (src/router-core.ts, design #175 §1's split row); this wrapper owns the
 // allowlist, the gate, owner resolution and every audit row, and calls the core.
-import { type GhcrVerbs, type RouteDeps, type ScrubVerbs, type Upstream } from "./router-core.ts";
+import { type GhcrVerbs, type MergeDispatchNotes, type RouteDeps, type ScrubVerbs, type Upstream } from "./router-core.ts";
 import { ScrubRefusal } from "./scrub/service.ts";
+// The daemon's per-owner merge pacer (issue #322): the daemon builds one per process and
+// hands it to this Router, which injects it into the dispatch layer's RouteDeps. src/core
+// holds no state and reads no clock of its own.
+import { MergePacer } from "./merge-pacer.ts";
 // The owner-extraction + input-validation helpers are library surface (invoke shares them,
 // and router.ts must not be on the library's import path) — they live in the router core
 // (src/router-core.ts) and are re-exported here so the old import path keeps working.
@@ -117,7 +121,8 @@ export class Router {
 		ghcr?: GhcrVerbs,
 		resolveToken?: TokenResolver,
 		scrub?: ScrubVerbs,
-		scrubProblem?: () => string | undefined
+		scrubProblem?: () => string | undefined,
+		mergePacer?: MergePacer
 	) {
 		this.config = config;
 		this.secrets = secrets;
@@ -131,7 +136,15 @@ export class Router {
 		// The 7th parameter lets a host (or a test spy) supply the resolver — the daemon
 		// omits it and gets hostTokenResolver. Additive; no existing call site changes.
 		this.resolveToken = resolveToken ?? hostTokenResolver(config, secrets);
-		this.routeDeps = { resolveToken: this.resolveToken, upstream, ...(config.npm ? { npm: config.npm } : {}) };
+		// The merge pacer (issue #322) is the 10th parameter: the daemon creates one per
+		// process (src/index.ts, from config.merge.pacing) and passes it here; a Router
+		// without one paces nothing.
+		this.routeDeps = {
+			resolveToken: this.resolveToken,
+			upstream,
+			...(config.npm ? { npm: config.npm } : {}),
+			...(mergePacer ? { merge: { pacing: mergePacer } } : {})
+		};
 		this.otp = otp;
 		this.ghcr = ghcr;
 		this.scrub = scrub;
@@ -283,7 +296,8 @@ export class Router {
 		}
 		// The token comes from the resolver (design §2a) — the owner+mode→PAT lookup lives
 		// there, not here. null (unconfigured owner) is the typed no-access refusal below.
-		const token = await this.resolveToken({ person: user, owner, mode: rule.mode, kind: "github" });
+		const signal = caller.signal;
+		const token = await this.resolveToken({ person: user, owner, mode: rule.mode, kind: "github", ...(signal ? { signal } : {}) });
 		if (token === null) {
 			audit({ tool, user, owner, decision: "error", detail: "no creds for owner" });
 			throw new Error(`no credentials configured for owner "${owner}" — add it to config.owners + creds`);
@@ -294,12 +308,39 @@ export class Router {
 		const forked = tool === "fork_repository" ? { source: `${String(args.owner)}/${String(args.repo)}` } : {};
 
 		const decision = rule.custom ? "custom" : rule.augment ? "augment" : "forward";
+		// The merge dispatch reports a pacing wait here (issue #322), so a slow batch is
+		// explainable afterwards. Per call, never shared state. The wait is the whole time
+		// from the call's arrival to its forward, queueing behind an earlier same-owner
+		// merge included; a wait under 50 ms is noise and records nothing.
+		const notes: MergeDispatchNotes = {};
+		const pacedDetail = (): string | undefined => {
+			const ms = notes.paced;
+			return ms !== undefined && ms >= 50 ? `paced ${(ms / 1000).toFixed(1)} s` : undefined;
+		};
 		try {
-			const out = await dispatchCall(this.routeDeps, rule, tool, args, owner, token, user);
-			audit({ tool, user, owner, mode: rule.mode, repo, ...forked, decision, ok: true, ...otp });
+			// The call's own deps: a per-call copy carrying the caller's signal (issue #329), so the
+			// shared routeDeps is never mutated. Without a signal it is the shared object itself.
+			const deps = signal ? { ...this.routeDeps, signal } : this.routeDeps;
+			const out = await dispatchCall(deps, rule, tool, args, owner, token, user, notes);
+			const paced = pacedDetail();
+			audit({ tool, user, owner, mode: rule.mode, repo, ...forked, decision, ok: true, ...(paced ? { detail: paced } : {}), ...otp });
 			return out;
-		} catch (err) {
-			audit({ tool, user, owner, mode: rule.mode, repo, ...forked, decision, ok: false, detail: (err as Error).message, ...otp });
+		} catch (thrown) {
+			// Anything thrown becomes an Error with a message, so the audit detail is never undefined.
+			const err = thrown instanceof Error ? thrown : new Error(String(thrown));
+			const paced = pacedDetail();
+			audit({
+				tool,
+				user,
+				owner,
+				mode: rule.mode,
+				repo,
+				...forked,
+				decision,
+				ok: false,
+				detail: paced ? `${paced}; ${err.message}` : err.message,
+				...otp
+			});
 			throw err;
 		}
 	}
