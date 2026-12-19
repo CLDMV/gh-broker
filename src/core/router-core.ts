@@ -181,15 +181,15 @@ export interface RouteDeps {
 	/**
 	 * The call's cancellation signal (design #175 §2b): invoke's ctx.signal combined with
 	 * its timeoutMs via AbortSignal.any. It reaches Octokit as request.signal and the MCP
-	 * transport as its signal. Absent on the daemon path — the daemon passes no signal
-	 * today, and its behavior is pinned unchanged.
+	 * transport as its signal. On the daemon path it is the MCP request's own cancel signal
+	 * (issue #329), carried in Router.call's Caller; absent when the Caller has none.
 	 */
 	signal?: AbortSignal;
 	/**
 	 * The caller's timeoutMs (design #175 §2b), reaching the MCP transport's callTool
 	 * request options so the SDK's own 60 s default can't cap a longer caller timeout.
-	 * Absent on the daemon path. Only meaningful together with the signal, which carries
-	 * the AbortSignal.timeout half.
+	 * Absent on the daemon path (which has no per-call timeout). Only meaningful together
+	 * with the signal, which carries the AbortSignal.timeout half.
 	 */
 	timeoutMs?: number;
 	/**
@@ -344,8 +344,9 @@ export async function dispatchCall(
 
 /**
  * A plain forward, with the call's signal when there is one (design #175 §2b). Without a
- * signal this is today's exact three-argument call — the daemon path, whose call shape
- * is pinned byte-identical by the router suite.
+ * signal this is the exact three-argument call — the library default when a host passes no
+ * signal. The daemon always passes its MCP request's cancel signal (issue #329), so its
+ * forwards are the four-argument shape.
  */
 export function forwardCall(
 	upstream: Upstream,
@@ -360,7 +361,7 @@ export function forwardCall(
 	// shape is the same either way.
 	const target = write && upstream.write ? upstream.write : upstream;
 	// Each optional argument appears only when set — a signal-only call stays today's exact
-	// four-argument shape, and the daemon (neither set) stays at three.
+	// four-argument shape, and a call with neither set stays at three (the library default).
 	if (signal !== undefined && timeoutMs !== undefined) return target.forward(tool, args, token, signal, timeoutMs);
 	if (signal !== undefined) return target.forward(tool, args, token, signal);
 	if (timeoutMs !== undefined) return target.forward(tool, args, token, undefined, timeoutMs);

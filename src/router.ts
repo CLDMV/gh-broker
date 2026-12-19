@@ -296,7 +296,8 @@ export class Router {
 		}
 		// The token comes from the resolver (design §2a) — the owner+mode→PAT lookup lives
 		// there, not here. null (unconfigured owner) is the typed no-access refusal below.
-		const token = await this.resolveToken({ person: user, owner, mode: rule.mode, kind: "github" });
+		const signal = caller.signal;
+		const token = await this.resolveToken({ person: user, owner, mode: rule.mode, kind: "github", ...(signal ? { signal } : {}) });
 		if (token === null) {
 			audit({ tool, user, owner, decision: "error", detail: "no creds for owner" });
 			throw new Error(`no credentials configured for owner "${owner}" — add it to config.owners + creds`);
@@ -317,11 +318,16 @@ export class Router {
 			return ms !== undefined && ms >= 50 ? `paced ${(ms / 1000).toFixed(1)} s` : undefined;
 		};
 		try {
-			const out = await dispatchCall(this.routeDeps, rule, tool, args, owner, token, user, notes);
+			// The call's own deps: a per-call copy carrying the caller's signal (issue #329), so the
+			// shared routeDeps is never mutated. Without a signal it is the shared object itself.
+			const deps = signal ? { ...this.routeDeps, signal } : this.routeDeps;
+			const out = await dispatchCall(deps, rule, tool, args, owner, token, user, notes);
 			const paced = pacedDetail();
 			audit({ tool, user, owner, mode: rule.mode, repo, ...forked, decision, ok: true, ...(paced ? { detail: paced } : {}), ...otp });
 			return out;
-		} catch (err) {
+		} catch (thrown) {
+			// Anything thrown becomes an Error with a message, so the audit detail is never undefined.
+			const err = thrown instanceof Error ? thrown : new Error(String(thrown));
 			const paced = pacedDetail();
 			audit({
 				tool,
@@ -332,7 +338,7 @@ export class Router {
 				...forked,
 				decision,
 				ok: false,
-				detail: paced ? `${paced}; ${(err as Error).message}` : (err as Error).message,
+				detail: paced ? `${paced}; ${err.message}` : err.message,
 				...otp
 			});
 			throw err;

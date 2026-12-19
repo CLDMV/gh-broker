@@ -46,6 +46,18 @@ interface OwnerLane {
 	releaseRunning: (() => void) | undefined;
 }
 
+/**
+ * An abort reason as an Error. The MCP SDK's cancel notification carries the reason as a
+ * string, so `signal.reason` is not always an Error; a rejection must be one so callers
+ * and the audit row can read a message. An Error reason is passed through unchanged.
+ */
+export function abortError(reason: unknown): Error {
+	if (reason instanceof Error) return reason;
+	const err = new Error(`aborted: ${String(reason)}`);
+	err.name = "AbortError";
+	return err;
+}
+
 /** Sleep that resolves as soon as the signal fires, so an aborted wait stops at once. */
 function defaultSleep(ms: number, signal?: AbortSignal): Promise<void> {
 	if (signal?.aborted) return Promise.resolve();
@@ -96,7 +108,7 @@ export class MergePacer implements MergePacerSeam {
 				if (settled) return;
 				settled = true;
 				signal?.removeEventListener("abort", onAbort);
-				reject(signal!.reason);
+				reject(abortError(signal!.reason));
 				// The aborted merge never runs, so it is not the next merge's "previous
 				// merge" — but the lane must not move ahead of the merge that IS running:
 				// this arrival's chain slot ends when the one ahead of it is done. (A second

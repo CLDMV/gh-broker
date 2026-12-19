@@ -236,6 +236,15 @@ export interface Caller {
 	 * without one is refused.
 	 */
 	connection?: string;
+	/**
+	 * The call's cancellation signal (issue #329): the daemon passes the MCP request's own
+	 * `extra.signal`, which fires when the agent cancels the request or its client times
+	 * out. Router.call puts it in the call's route deps, so the merge pacing wait, the 5xx
+	 * recovery polling, the credential lookup and the upstream forward (plain, write and
+	 * augmented) and the npm_scaffold registry calls stop at once. The scrub and GHCR tools do not honour it yet. Optional: a
+	 * Caller without one dispatches without a signal, as a library host without one does.
+	 */
+	signal?: AbortSignal;
 }
 
 /** Resolves a "cred:<name>" reference to a token, never logging it. */
