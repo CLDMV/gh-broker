@@ -153,6 +153,12 @@ Windows, counts and `hardLock` are the caller's own. `hardLock` is `{ "since", "
 
 ---
 
+## Upstream reconnects and write tools
+
+The daemon keeps one MCP session per token with the hosted GitHub MCP. When a proxied call throws, the pool drops that session and retries once on a fresh one, which recovers from an idle session the server has already expired. That retry applies to read-mode tools as is. A write-mode tool (the rule's `mode`, or the manifest's for a tool configured as read) is retried only when the error shows the session was rejected before the tool ran: any HTTP 404 on the request (no tool runs on a 404), or a 400 saying the server isn't initialized or the `Mcp-Session-Id` header is missing. A request timeout, a reset connection, a 5xx or any other HTTP error can happen after the request reached GitHub, so those errors come back to the caller unchanged and the write is never sent twice. After such an error, check GitHub for the result before repeating the call.
+
+---
+
 ## `report_unlabeled`
 
 Issues and/or PRs with no labels, for one repo or every non-archived repo an owner has. Read-only, `mode: "read"`.
@@ -1006,7 +1012,7 @@ A dismissal needs a `reason`, spelled the way GitHub's API takes it for that kin
 
 ## `merge_pull_request`
 
-Merge a PR into its base branch. Proxied to the hosted MCP, `mode: "write"`, gated by default. On a clean run the upstream result comes back unchanged.
+Merge a PR into its base branch. Proxied to the hosted MCP, `mode: "write"`, gated by default, and never resent after a timeout (see [Upstream reconnects and write tools](#upstream-reconnects-and-write-tools)). On a clean run the upstream result comes back unchanged.
 
 **Merge pacing.** In production data, a merge that started within a few seconds of the previous merge on the same account finishing hung ~11 s and came back 502/504, while merges with a gap of 5 s or more never did. A merge therefore waits until at least `config.merge.pacing` (default 8000) milliseconds have passed since the previous `merge_pull_request` for the same owner finished — whatever that one returned. Merges for the same owner that arrive together go through one at a time, in arrival order, each spaced from the previous one's finish; other owners and other tools never wait, and a merge with no recent previous merge doesn't wait either. Pacing is per configured owner — the owner the call names, not the GitHub account behind the PAT — so calls under different configured owners never wait for each other. The wait sits after the OTP check (a call that is waiting has already passed the gate, so waiting never shortens the code's 300 s window) and before the merge call. The lane is released as soon as the merge has landed or failed for good, so the recovery's check-suite poll (below) runs outside it and the next same-owner merge waits only the pacing interval from the merge itself finishing, never the check-suite window. A library host's aborted call stops waiting at once, without holding up the merges behind it; the daemon doesn't pass a call's cancellation into the dispatch yet (issue #329). `pacing: 0` turns pacing off.
 
