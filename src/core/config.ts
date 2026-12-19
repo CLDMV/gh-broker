@@ -7,7 +7,7 @@
  *	@Email: <Shinrai@users.noreply.github.com>
  *	-----
  *	@Last modified by: Nate Corcoran <CLDMV> (Shinrai@users.noreply.github.com)
- *	@Last modified time: 2026-12-01T22:21:31-08:00 (1796192491)
+ *	@Last modified time: 2026-12-18T16:08:09-08:00 (1797638889)
  *	-----
  *	@Copyright: Copyright (c) 2013-2026 Catalyzed Motivation Inc. All rights reserved.
  *
@@ -54,10 +54,10 @@ export const SCRUB_BATCH_CAPS = { batchMaxRepos: 50, batchGrantSeconds: 172_800 
 
 /**
  * The library half of a parsed config: everything {@link parseConfigLib} validates. The
- * daemon-only fields — listen, upstream, the secrets provider and all of config.otp — are
- * the host's (see {@link loadConfig}).
+ * daemon-only fields — listen, upstream, the secrets provider, all of config.otp and the
+ * merge pacing — are the host's (see {@link loadConfig}).
  */
-export type ConfigLib = Omit<Config, "listen" | "upstream" | "secrets" | "otp">;
+export type ConfigLib = Omit<Config, "listen" | "upstream" | "secrets" | "otp" | "merge">;
 
 /**
  * Validate the library half of a config: tools, owners, defaultOwner, app, npm and ghcr —

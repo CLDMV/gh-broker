@@ -7,7 +7,7 @@
  *	@Email: <Shinrai@users.noreply.github.com>
  *	-----
  *	@Last modified by: Nate Corcoran <CLDMV> (Shinrai@users.noreply.github.com)
- *	@Last modified time: 2026-11-28T22:54:24-08:00 (1795935264)
+ *	@Last modified time: 2026-12-18T17:07:47-08:00 (1797642467)
  *	-----
  *	@Copyright: Copyright (c) 2013-2026 Catalyzed Motivation Inc. All rights reserved.
  *
@@ -503,6 +503,43 @@ describe("otp block (#143)", () => {
 			ask: async () => ""
 		});
 		expect(up.config.otp).toEqual({ seed: "cred:otp-seed", maxFailures: 3 });
+	});
+});
+
+describe("merge block (#322)", () => {
+	const exampleMerge = { ...example, merge: { pacing: 8000 } };
+	const flags = { owners: [], installationIds: {}, ghcrImages: [] };
+	const build = (current: unknown, file?: unknown) =>
+		buildConfig({
+			example,
+			current: current as any,
+			file: file as any,
+			opts: flags as any,
+			nonInteractive: true,
+			ask: async () => ""
+		});
+
+	it("carries the example's merge block into an existing install that has none", () => {
+		expect(mergeConfig(exampleMerge, { ...example }).merge).toEqual({ pacing: 8000 });
+		expect(mergeConfig(exampleMerge, null).merge).toEqual({ pacing: 8000 });
+	});
+
+	it("lets the deployed merge block win, so an operator's pacing (and pacing 0) survives an upgrade", () => {
+		expect(mergeConfig(exampleMerge, { ...example, merge: { pacing: 15000 } }).merge).toEqual({ pacing: 15000 });
+		expect(mergeConfig(example, { ...example, merge: { pacing: 0 } }).merge).toEqual({ pacing: 0 });
+	});
+
+	it("accepts `merge` as an operator --config key and layers it per field", () => {
+		expect(readOperatorConfig("c.json", () => JSON.stringify({ merge: { pacing: 3000 } }))).toEqual({ merge: { pacing: 3000 } });
+		expect(layerConfig({ ...example, merge: { pacing: 8000 } }, { merge: { pacing: 3000 } }).merge).toEqual({ pacing: 3000 });
+		expect(layerConfig({ ...example }, { merge: { pacing: 3000 } }).merge).toEqual({ pacing: 3000 });
+		expect(layerConfig({ ...example, merge: { pacing: 8000 } }, {})).toEqual({ ...example, merge: { pacing: 8000 } });
+	});
+
+	it("buildConfig keeps a deployed merge block on upgrade and takes one from a --config file", async () => {
+		expect((await build({ ...example, merge: { pacing: 12000 } })).config.merge).toEqual({ pacing: 12000 });
+		expect((await build(null, { merge: { pacing: 4000 } })).config.merge).toEqual({ pacing: 4000 });
+		expect((await build({ ...example })).config.merge).toBeUndefined();
 	});
 });
 

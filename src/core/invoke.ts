@@ -7,7 +7,7 @@
  *	@Email: <Shinrai@users.noreply.github.com>
  *	-----
  *	@Last modified by: Nate Corcoran <CLDMV> (Shinrai@users.noreply.github.com)
- *	@Last modified time: 2026-12-01T21:41:42-08:00 (1796190102)
+ *	@Last modified time: 2026-12-18T16:08:09-08:00 (1797638889)
  *	-----
  *	@Copyright: Copyright (c) 2013-2026 Catalyzed Motivation Inc. All rights reserved.
  *
@@ -46,6 +46,8 @@ import {
 	indexTools,
 	refuseLogDeletion,
 	REPO_CREATING,
+	type MergePacer,
+	type MergeRecoveryOptions,
 	type RouteDeps,
 	type Upstream
 } from "./router-core.ts";
@@ -97,6 +99,14 @@ export interface InvokeCtx {
 	 * fail closed. The daemon always injects its pooled implementation.
 	 */
 	upstream?: Upstream;
+	/**
+	 * merge_pull_request's host-injected extras (issue #322): a per-owner pacer for
+	 * back-to-back merges and/or the recovery tuning. Optional — without a pacer nothing
+	 * is paced, and without recovery options the built-in defaults apply. The pacer is
+	 * the host's (core holds no state and reads no clock of its own): build one per host
+	 * and pass the same instance on every call.
+	 */
+	merge?: { pacing?: MergePacer; recovery?: MergeRecoveryOptions };
 	/**
 	 * The OTP elicitation seam (round-3 M5): called for every manifest-gated tool.
 	 * Returns "ok", or a typed refusal — which invoke rethrows verbatim as its own
@@ -375,7 +385,8 @@ export function createBroker(config: ConfigLib, opts: BrokerOptions = {}): { inv
 			},
 			signal,
 			...(ctx.timeoutMs !== undefined ? { timeoutMs: ctx.timeoutMs } : {}),
-			...(config.npm ? { npm: config.npm } : {})
+			...(config.npm ? { npm: config.npm } : {}),
+			...(ctx.merge ? { merge: ctx.merge } : {})
 		};
 		const result = await dispatchCall(deps, rule, name, callArgs, owner, token, ctx.person);
 		// mcpTarget, where the verb yields one: the manifest's declared request target for

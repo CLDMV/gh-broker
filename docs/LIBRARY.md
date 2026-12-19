@@ -79,6 +79,7 @@ Runs one call, in this order: policy, availability, input validation, owner reso
 - `signal`, `timeoutMs`: both reach the approve hook, the resolver, Octokit, the MCP transport and npm registry requests. A `timeoutMs` that isn't a positive number fails with `bad-args`.
 - `now`: the caller's clock, in ms.
 - `upstream`, `audit`: optional, as above.
+- `merge`: optional, for `merge_pull_request` hosts (issue #322). `merge.pacing` is the host's own per-owner pacer (the `MergePacer` seam: `wait(owner, signal)` returning the waited milliseconds, `finish(owner)` after each merge) — the host owns the state and the clock, passes the same instance on every call, and back-to-back merges then wait the pacing interval from the previous one's finish. `merge.recovery` tunes the post-5xx polling. Without a pacer nothing is paced.
 
 The result is `{ tool, mode, mcpTarget?, result }`. `result` is the verb's or the upstream's own output, JSON-safe. `mcpTarget` is set when the call was forwarded to the hosted MCP. `invoke` builds no MCP content blocks.
 

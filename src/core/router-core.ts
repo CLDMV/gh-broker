@@ -7,7 +7,7 @@
  *	@Email: <Shinrai@users.noreply.github.com>
  *	-----
  *	@Last modified by: Nate Corcoran <CLDMV> (Shinrai@users.noreply.github.com)
- *	@Last modified time: 2026-11-29T23:17:02-08:00 (1796023022)
+ *	@Last modified time: 2026-12-18T17:07:43-08:00 (1797642463)
  *	-----
  *	@Copyright: Copyright (c) 2013-2026 Catalyzed Motivation Inc. All rights reserved.
  *
@@ -64,6 +64,10 @@ import { minimizeComment, type MinimizeCommentInput } from "../verbs/minimize_co
 import { deleteBranch, type DeleteBranchInput } from "../verbs/delete_branch.ts";
 import { dismissAlert, type DismissAlertInput } from "../verbs/dismiss_alert.ts";
 import { NpmRegistry } from "../verbs/npm-registry.ts";
+import { mergePullRequestWithRecovery, type MergeRecoveryOptions } from "./verbs/merge-recovery.ts";
+// The recovery options ride the public seams below (RouteDeps.merge.recovery), so the
+// type is part of this module's surface too.
+export type { MergeRecoveryOptions };
 
 /** What the router needs from the upstream (hosted-MCP) client pool. */
 export interface Upstream {
@@ -81,6 +85,38 @@ export interface GhcrVerbs {
 	push(input: unknown): Promise<unknown>;
 	status(input: unknown): unknown;
 	tags(input: unknown): Promise<unknown>;
+}
+
+/**
+ * Per-owner merge pacing (issue #322's production data): a merge that starts within a few
+ * seconds of the previous merge_pull_request on the same account finishing hangs ~11 s and
+ * comes back 502/504. The host injects a pacer — core holds no state and reads no clock of
+ * its own — and the merge dispatch waits for its turn before the forward. Without one
+ * (the library default), nothing is paced.
+ */
+export interface MergePacer {
+	/**
+	 * Wait until the owner's previous merge has been finished for at least the pacing
+	 * interval, queueing same-owner merges one at a time in arrival order. Resolves with
+	 * the milliseconds actually waited (0 when there was nothing to wait for). The caller
+	 * MUST call {@link MergePacer.finish} once the merge has landed or failed for good —
+	 * before the recovery's check-suite poll — so the lane is never held through that
+	 * window and the next merge is spaced from the merge itself finishing. Rejects at once
+	 * when signal fires while waiting, freeing the queue for the merges behind it.
+	 */
+	wait(owner: string, signal?: AbortSignal): Promise<number>;
+	/** Record the merge's finish for owner, releasing the next same-owner waiter. */
+	finish(owner: string): void;
+}
+
+/**
+ * The pacing outcome a merge dispatch hands back to the host's audit row (issue #322):
+ * set when the merge waited for the pacer, so a slow batch is explainable afterwards.
+ * Per call, never shared state.
+ */
+export interface MergeDispatchNotes {
+	/** Milliseconds the merge waited before its forward; undefined when it didn't wait. */
+	paced?: number;
 }
 
 /**
@@ -153,6 +189,15 @@ export interface RouteDeps {
 	 * assume it is present there.
 	 */
 	npm?: NpmConfig;
+	/**
+	 * merge_pull_request's host-injected extras (issue #322): the per-owner pacer for
+	 * back-to-back merges, and the failure-recovery tuning for the post-5xx wait. Both
+	 * optional — without a pacer nothing is paced, and without recovery options the
+	 * built-in defaults apply (3 s / 5 s polls, 60 s windows, a 10 s read limit). The
+	 * recovery options are for tests and direct dispatchCall callers: neither the daemon's
+	 * Router (it injects only the pacer) nor invoke passes them today.
+	 */
+	merge?: { pacing?: MergePacer; recovery?: MergeRecoveryOptions };
 }
 
 /**
@@ -238,8 +283,45 @@ export async function dispatchCall(
 	args: Record<string, unknown>,
 	owner: string,
 	token: string,
-	person: string
+	person: string,
+	notes?: MergeDispatchNotes
 ): Promise<CallToolResult> {
+	if (tool === "merge_pull_request" && !rule.custom && !rule.augment) {
+		// Issue #322: this one forwarded tool recovers from a 5xx / "merge already in
+		// progress" failure GitHub completes anyway. The forward itself is the exact
+		// plain-forward shape below; the recovery only ever reads (the merge is never
+		// retried — the one-time approval code was spent on the first call).
+		// Before the forward, the merge waits out the owner's pacing interval (the host's
+		// per-owner pacer; issue #322's data: back-to-back merges hang ~11 s and come back
+		// 502/504). It sits here — after the OTP gate, which the Router checks before
+		// dispatchCall, so a waiting call never spends its 300 s window. The lane is
+		// released as soon as the merge has landed or failed for good — the recovery's
+		// onLanded callback, so the check-suite poll never holds the lane — and the
+		// finally covers the exits before the recovery ran. The call-once guard keeps
+		// those two from finishing the lane twice.
+		const pacer = deps.merge?.pacing;
+		let paced = 0;
+		let laneReleased = false;
+		const releaseLane = (): void => {
+			if (laneReleased) return;
+			laneReleased = true;
+			pacer?.finish(owner);
+		};
+		if (pacer) paced = await pacer.wait(owner, deps.signal);
+		try {
+			return await mergePullRequestWithRecovery(
+				() => forwardCall(deps.upstream, tool, args, token, deps.signal, deps.timeoutMs),
+				() => client(deps, token),
+				args,
+				deps.signal,
+				deps.merge?.recovery,
+				releaseLane
+			);
+		} finally {
+			releaseLane();
+			if (paced > 0 && notes) notes.paced = paced;
+		}
+	}
 	return rule.custom
 		? dispatchCustom(deps, tool, args, owner, token, person)
 		: rule.augment
