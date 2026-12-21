@@ -88,7 +88,7 @@
 	"devDependencies": {
 		"@cldmv/configs": "^1.8.0",
 		"@cldmv/eslint-plugin-jsonv": "^1.1.2",
-		"@cldmv/fix-headers": "^2.7.1",
+		"@cldmv/fix-headers": "^2.8.0",
 		"@cldmv/jsonv": "^1.2.4",
 		"@cldmv/prettier-plugin-jsonv": "^1.2.4",
 		"@cldmv/vitest-runner": "^2.2.3",
