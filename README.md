@@ -21,7 +21,7 @@ It runs as a dedicated `gh-broker` system user, holds a read-scoped and a write-
 
 ### Latest: v0.21.1 (December 2026)
 
-- **Dev tooling only.** The pre-commit lint and format hook now installs from a git worktree as well as a normal clone, and the dev tools move to `@cldmv/fix-headers` 2.8.0, `@cldmv/configs` 1.8.0 and `@cldmv/vitest-runner` 2.2.4. The broker behaves exactly as it did in v0.21.0.
+- **Dev tooling only.** The pre-commit lint and format hook now installs from a git worktree as well as a normal clone, and the dev tools move to `@cldmv/fix-headers` 2.9.0, `@cldmv/configs` 1.8.1 and `@cldmv/vitest-runner` 2.2.4. The broker behaves exactly as it did in v0.21.0.
 - [View full v0.21.1 Changelog](https://github.com/CLDMV/gh-broker/blob/master/docs/changelog/v0/v0.21.1.md)
 
 ### Recent Releases
