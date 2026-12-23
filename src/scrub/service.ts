@@ -890,7 +890,9 @@ export class ScrubService implements ScrubVerbs {
 				// name and id are the user's view (the design's resolution rule).
 				identity: claimed.identity ?? { id: claimed.chain?.oldId ?? 0, fullName: claimed.chain?.oldName ?? "" },
 				budgets,
-				chainPhase: claimed.chain?.phase
+				chainPhase: claimed.chain?.phase,
+				repoGone: claimed.identity === undefined,
+				holding: Object.values(claimed.chain?.movedOut ?? {}).filter((m) => m.resolution === "in-holding").length
 			}),
 			audit: claimed.audit
 		};

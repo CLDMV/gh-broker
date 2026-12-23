@@ -353,16 +353,32 @@ export function batchResultLines(args: {
 	// The grant window is honest (BR review item 5): the reservation expires when its
 	// code must be given, but the GRANT runs for the batch window AFTER that code is
 	// spent — never label the reservation's 15 minutes as the grant's expiry.
-	const grantHours = Math.round(args.grantSeconds / 3600);
+	const grantFor = durationText(args.grantSeconds);
+	// The grant starts when the code is spent, which is at the latest when the reservation
+	// expires, so that plus the window is the latest the approval can still be running.
+	const grantEnd = pacificStamp(new Date(Date.parse(args.expiresAt) + args.grantSeconds * 1000).toISOString());
 	const lines = [
 		`SCRUB BATCH ${args.step.toUpperCase()} — ${n} repos — reservation ${args.reservationId} — session ${args.session} (self-reported), connection ${args.connectionId}`,
-		`Give ONE code from the gh-broker SCRUB entry, only in reply to this call, before ${pacificStamp(args.expiresAt)}, and only after reading all ${n} repo lines below. This one code ${verb} every listed repo, with no further code, for ${grantHours} h after this code is spent (the grant cannot be extended).`
+		`Give ONE code from the gh-broker SCRUB entry, only in reply to this call, before ${pacificStamp(args.expiresAt)}, and only after reading all ${n} repo lines below. This one code ${verb} every listed repo, with no further code, for ${grantFor} after this code is spent (the grant cannot be extended). Latest end: ${grantEnd}.`
 	];
 	if (args.step === "open") lines.push("point of no return: the first issue transfer out. Abort renumbers returned issues.");
 	if (args.step === "delete") lines.push("Each delete still runs only once that repo's scrub has reached moved-out with zero issues.");
 	args.items.forEach((item, i) => lines.push(`${i + 1}. ${item.name} (id ${item.id})${args.perItem(i)}`));
 	lines.push(`END OF LIST (${n} repos)`);
 	return lines;
+}
+
+/** A duration as the person reads it: whole hours as "24 h", otherwise hours, minutes and seconds ("1 h 30 min", "20 min", "45 s"). */
+export function durationText(totalSeconds: number): string {
+	const total = Math.max(0, Math.round(totalSeconds));
+	const hours = Math.floor(total / 3600);
+	const minutes = Math.floor((total % 3600) / 60);
+	const seconds = total % 60;
+	const parts: string[] = [];
+	if (hours > 0) parts.push(`${hours} h`);
+	if (minutes > 0) parts.push(`${minutes} min`);
+	if (seconds > 0 || parts.length === 0) parts.push(`${seconds} s`);
+	return parts.join(" ");
 }
 
 /** The label for a destruction field (every field has one). */
@@ -383,7 +399,7 @@ export function destructionSummary(set: DestructionSet): string {
 		if (n === null) continue;
 		parts.push(`${n} ${label(`secrets.${key}`)}`);
 	}
-	const flags = DESTRUCTION_FLAGS.map((key) => `${label(key)} ${set[key] ? "kept" : "none"}`).join(", ");
+	const flags = DESTRUCTION_FLAGS.map((key) => `${label(key)} ${set[key] ? "will be lost" : "none"}`).join(", ");
 	const unread: string[] = [];
 	for (const key of DESTRUCTION_COUNTS) if (set[key] === null) unread.push(label(key));
 	for (const key of keysOf(set.secrets)) if (set.secrets[key] === null) unread.push(label(`secrets.${key}`));
@@ -421,6 +437,10 @@ export function reserveResult(input: {
 	chainPhase?: string;
 	/** scrub.batchGrantSeconds, for the batch grant window's honest rendering. */
 	grantSeconds?: number;
+	/** A continuation reserved after the delete: the repo is gone, so there is nothing to list as lost. */
+	repoGone?: boolean;
+	/** The chain's issues still in the holding repo (a continuation's text). */
+	holding?: number;
 }): { summary: string[]; detail: Record<string, unknown> } {
 	const { reservation, identity } = input;
 	const detail: Record<string, unknown> = {
@@ -460,7 +480,13 @@ export function reserveResult(input: {
 	const kind = reservation.kind.toUpperCase();
 	const line1 = `SCRUB ${kind} ${identity.fullName} (id ${identity.id}) — reservation ${reservation.id} — session ${reservation.session} (self-reported), connection ${shortConnection(reservation.connectionId)}`;
 	const openLine = reservation.kind === "open" ? " point of no return: the first issue transfer out. Abort renumbers returned issues." : "";
-	const line2 = `${destructionSummary(reservation.destructionSet)}${openLine}`;
+	const continuedAfterDelete = reservation.kind === "open" && reservation.continuation && input.repoGone === true;
+	// A further session after the delete has no loss list: the repo is already gone and
+	// this code destroys nothing. It shows where the chain stands and what the session does.
+	const line2 =
+		reservation.kind === "open" && continuedAfterDelete
+			? `CONTINUATION of scrub ${reservation.scrubId}: ${identity.fullName} is already deleted, so this code destroys nothing. Chain phase: ${input.chainPhase ?? "unknown"}; ${input.holding ?? 0} issue${input.holding === 1 ? "" : "s"} in holding. The session continues this chain's own remaining steps only (recreating the repo, moving issues back, restoring settings), within ${Object.values(reservation.budgets).reduce((a, b) => a + b, 0)} ops and about ${durationText(reservation.sessionLengthSeconds)}.`
+			: `${destructionSummary(reservation.destructionSet)}${openLine}`;
 	const line3 = `Give ONE code from the gh-broker SCRUB authenticator entry, only in reply to this call, before ${pacificStamp(reservation.expiresAt)}.`;
 	detail.repo = identity.fullName;
 	detail.repoId = identity.id;
