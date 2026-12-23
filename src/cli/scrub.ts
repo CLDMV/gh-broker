@@ -26,7 +26,7 @@ import type { ConfigLayer } from "./config-merge.ts";
 import { randomBytes } from "node:crypto";
 import { SCRUB_DEFAULTS } from "../core/config.ts";
 import { appendFileOwned, fileSignature, writeFileAtomic, type AtomicWriteIo } from "./otp.ts";
-import { lstatSync, readdirSync } from "node:fs";
+import { lstatSync, readdirSync, readFileSync } from "node:fs";
 import { archiveFileName, type ScrubFileReading } from "../scrub/store.ts";
 import { errnoCode, isChainArchive } from "../scrub/narrow.ts";
 import { scrubStatePath } from "../scrub/paths.ts";
@@ -34,7 +34,7 @@ import { dirname, join } from "node:path";
 import { closeOpenSessions, walkComplete } from "../scrub/reservations.ts";
 import { asRecord, type ArchiveIdentity, type ChainPhase } from "../scrub/types.ts";
 import type { HoldingMarker } from "../core/verbs/scrub/holding-lock.ts";
-import { errMessage } from "../scrub/narrow.ts";
+import { errMessage, errnoCode, errStatus } from "../scrub/narrow.ts";
 import { requireReadableKinds, restoreCompleteOf } from "../scrub/service.ts";
 import { emptyScrubState, type ChainRecord, type HaltRecord, type ScrubState } from "../scrub/types.ts";
 
@@ -549,6 +549,11 @@ export async function lockClearCommand(rest: string[], config: ConfigLayer, d: S
 	try {
 		await d.holdingMarkerDelete(marker.sha);
 	} catch (err) {
+		// A 404: the broker deleted the marker itself between the save and this call.
+		if (errStatus(err) === 404) {
+			d.log(`the SCRUB-LOCK.json marker of scrub ${scrubId} on holding was already gone.`);
+			return 0;
+		}
 		d.error(
 			`${stateHolds ? "The lock is cleared in the state, but the" : "The"} SCRUB-LOCK.json marker on holding is still there (${errMessage(err)}). Run the same command again to delete it.`
 		);
@@ -685,7 +690,16 @@ function archiveFilePath(config: ConfigLayer, chainName: string, identity?: Arch
 export function appendManualLine(statePath: string, line: string, io: Pick<AtomicWriteIo, "fchown"> = {}): void {
 	const st = lstatSync(statePath);
 	if (!st.isFile()) throw new Error(`${statePath} is not a regular file, so manual.md has no owner to follow`);
-	appendFileOwned(join(dirname(statePath), "manual.md"), `- ${line}\n`, { uid: st.uid, gid: st.gid, mode: 0o600 }, io);
+	const file = join(dirname(statePath), "manual.md");
+	// A cut-off last line (a write that stopped short) gets its newline first.
+	let prefix = "";
+	try {
+		const text = readFileSync(file);
+		if (text.length > 0 && text[text.length - 1] !== 10) prefix = "\n";
+	} catch (err) {
+		if (errnoCode(err) !== "ENOENT") throw err;
+	}
+	appendFileOwned(file, `${prefix}- ${line}\n`, { uid: st.uid, gid: st.gid, mode: 0o600 }, io);
 }
 
 /**
@@ -706,6 +720,8 @@ function saveWithLine(d: ScrubDeps, config: ConfigLayer, path: string, state: Sc
  */
 function flushManual(d: ScrubDeps, path: string): void {
 	const file = join(dirname(path), "manual.md");
+	// The signature first, so a broker write that lands during the appends is never replaced.
+	const seen = fileSignature(path);
 	const reading = d.readStore(path);
 	if (reading.status !== "ok") return;
 	const queued = reading.state.manual ?? [];
@@ -724,9 +740,10 @@ function flushManual(d: ScrubDeps, path: string): void {
 	if (rest.length > 0) next.manual = rest;
 	else delete next.manual;
 	try {
-		d.writeStore(path, next, fileSignature(path));
+		d.writeStore(path, next, seen);
 	} catch {
-		// The lines are in the file already; the broker removes them from the queue without appending them again.
+		// Refused because the broker wrote meanwhile: the lines are in the file, and the broker removes them from the queue
+		// later (it can't tell they were appended, so a line may appear twice).
 	}
 }
 

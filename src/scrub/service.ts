@@ -2727,6 +2727,12 @@ export class ScrubService implements ScrubVerbs {
 			const chain2 = this.findUnfinishedChain(scrub.chains, (c) => c.oldId === item.id);
 			if (!chain2) throw new ScrubRefusal("the chain vanished while the snapshot ran", { scrub: context });
 			const phase = snapshot ? "snapshotted" : chain2.phase;
+			// The single open writes the snapshot's manual lines; the draw writes the one that
+			// names a webhook the restore cannot recreate.
+			const urlless = snapshot
+				? this.urllessWebhooksLine({ takenAt: iso(this.now()), kinds: snapshot.kinds, issueState: snapshot.issueState })
+				: undefined;
+			if (urlless) this.manualLine(grant.scrubId, fullName, urlless);
 			this.store.write({
 				...state,
 				scrubs: {
@@ -2756,12 +2762,6 @@ export class ScrubService implements ScrubVerbs {
 				}
 			});
 		});
-		// The single open writes the snapshot's manual lines; the draw writes the one that
-		// names a webhook the restore cannot recreate.
-		const urlless = snapshot
-			? this.urllessWebhooksLine({ takenAt: iso(this.now()), kinds: snapshot.kinds, issueState: snapshot.issueState })
-			: undefined;
-		if (urlless) this.manualLine(grant.scrubId, fullName, urlless);
 		return {
 			result: {
 				opened: fullName,
@@ -4105,16 +4105,22 @@ export class ScrubService implements ScrubVerbs {
 		return `the snapshot carries custom role(s) ${[...roles].map((r) => `"${r}"`).join(", ")} — their definitions are org-level and can change before the restore`;
 	}
 
-	/** Queues a line for manual.md: it is saved with the change's state write, or when the action ends, and appended soon after. */
+	/** Queues a line for manual.md: saved with the state write of the section it is called in, or at once. Never throws. */
 	private manualLine(scrubId: string, chainName: string, line: string): void {
-		this.store.stage(`${scrubId} ${chainName}: ${line}`);
+		this.store.queue(`${scrubId} ${chainName}: ${line}`, (err) => this.manualFailed(err));
 	}
 
-	/** Saves what the action staged and appends everything queued; a failure is logged, never thrown. */
+	private manualFailed(err: unknown): void {
+		console.error(`gh-broker: the manual entry could not be written (${errMessage(err)})`);
+	}
+
+	/** Appends everything queued; a failure is logged, never thrown (the timer calls this with no one to catch it). */
 	private async settleManual(): Promise<void> {
-		const failed = (err: unknown): void => console.error(`gh-broker: the manual entry could not be written (${errMessage(err)})`);
-		this.store.commitStaged(failed);
-		await this.store.flush(failed);
+		try {
+			await this.store.flush((err) => this.manualFailed(err));
+		} catch (err) {
+			this.manualFailed(err);
+		}
 	}
 
 	/**
@@ -4162,6 +4168,22 @@ export class ScrubService implements ScrubVerbs {
 				buildSession(openR2, now)
 			];
 			const phase = snapshot ? "snapshotted" : chain.phase;
+			// The snapshot names its custom roles in manual.md (their definitions are
+			// org-level and can change before the restore).
+			if (snapshot) {
+				const customRoles = this.customRolesLine({
+					takenAt: iso(now),
+					kinds: snapshot.kinds,
+					issueState: snapshot.issueState,
+					orgSecretAccess: snapshot.orgSecretAccess
+				});
+				if (customRoles) this.manualLine(section1.record.scrubId, chain.oldName, customRoles);
+				for (const line of this.manualItemsLines(
+					{ takenAt: iso(now), kinds: snapshot.kinds, issueState: snapshot.issueState, orgSecretAccess: snapshot.orgSecretAccess },
+					chain.npmProvenance === true
+				))
+					this.manualLine(section1.record.scrubId, chain.oldName, line);
+			}
 			try {
 				this.store.write({
 					...state,
@@ -4205,22 +4227,6 @@ export class ScrubService implements ScrubVerbs {
 					`the open's write failed (${errMessage(err)}) — the code's spend IS recorded, so this reservation can never be consumed; reserve again`,
 					{ scrub: context, ...(section1.otpAudit ? { otp: section1.otpAudit } : {}) }
 				);
-			}
-			// The snapshot names its custom roles in manual.md (their definitions are
-			// org-level and can change before the restore).
-			if (snapshot) {
-				const customRoles = this.customRolesLine({
-					takenAt: iso(now),
-					kinds: snapshot.kinds,
-					issueState: snapshot.issueState,
-					orgSecretAccess: snapshot.orgSecretAccess
-				});
-				if (customRoles) this.manualLine(section1.record.scrubId, chain.oldName, customRoles);
-				for (const line of this.manualItemsLines(
-					{ takenAt: iso(now), kinds: snapshot.kinds, issueState: snapshot.issueState, orgSecretAccess: snapshot.orgSecretAccess },
-					chain.npmProvenance === true
-				))
-					this.manualLine(section1.record.scrubId, chain.oldName, line);
 			}
 			return {
 				result: {
@@ -4473,13 +4479,13 @@ export class ScrubService implements ScrubVerbs {
 				issueState,
 				orgSecretAccess: read.orgSecretAccess
 			};
-			this.writeChain(state, scope2.scrub.scrubId, { ...scope2.chain, snapshot });
 			// The snapshot names its custom roles in manual.md (their definitions are
 			// org-level and can change before the restore).
 			const customRoles = this.customRolesLine(snapshot);
 			if (customRoles) this.manualLine(scope2.scrub.scrubId, scope2.chain.oldName, customRoles);
 			for (const line of this.manualItemsLines(snapshot, scope2.chain.npmProvenance === true))
 				this.manualLine(scope2.scrub.scrubId, scope2.chain.oldName, line);
+			this.writeChain(state, scope2.scrub.scrubId, { ...scope2.chain, snapshot });
 		});
 		return {
 			result: { retaken: true, takenAt: iso(this.now()), kinds: Object.keys(read.kinds), ...(accessGranting ? { accessGranting } : {}) },
@@ -4966,6 +4972,11 @@ export class ScrubService implements ScrubVerbs {
 			const phase = stillPending ? scope2.chain.phase : "aborted";
 			phaseChanged = phase !== scope2.chain.phase;
 			const at = iso(this.effectiveNow(state));
+			this.manualLine(
+				scope.scrub.scrubId,
+				scope.chain.oldName,
+				`issue #${used.originalNumber} returned as #${returned.number} (references to #${used.originalNumber} break)`
+			);
 			this.writeChain(state, scope2.scrub.scrubId, {
 				...scope2.chain,
 				sessions: phase === "aborted" ? closeOpenSessions(scope2.chain, at) : scope2.chain.sessions,
@@ -4974,11 +4985,6 @@ export class ScrubService implements ScrubVerbs {
 				...(phase === "aborted" ? { abortedAt: at } : {})
 			});
 		});
-		this.manualLine(
-			scope.scrub.scrubId,
-			scope.chain.oldName,
-			`issue #${transfer.originalNumber} returned as #${returned.number} (references to #${transfer.originalNumber} break)`
-		);
 		return {
 			result: {
 				returned: transfer.originalNumber,
@@ -6379,8 +6385,9 @@ export class ScrubService implements ScrubVerbs {
 				await this.store.run(() => {
 					const state = this.mustRead();
 					const scope2 = this.resolveActionScope(state, caller, action);
-					const partial = this.recordRestoreResult(state, scope2, appliedSoFar, failed);
-					for (const line of partial.manual) this.manualLine(scope.scrub.scrubId, scope.chain.oldName, line);
+					this.recordRestoreResult(state, scope2, appliedSoFar, failed, (line) =>
+						this.manualLine(scope.scrub.scrubId, scope.chain.oldName, line)
+					);
 				});
 			}
 			if (this.isRefundable(err)) {
@@ -6392,15 +6399,14 @@ export class ScrubService implements ScrubVerbs {
 			throw err;
 		}
 		let nextPhase: ChainPhase = phase;
-		const manualLines: string[] = [];
 		await this.store.run(() => {
 			const state = this.mustRead();
 			const scope2 = this.resolveActionScope(state, caller, action);
-			const result = this.recordRestoreResult(state, scope2, applied, failed);
+			const result = this.recordRestoreResult(state, scope2, applied, failed, (line) =>
+				this.manualLine(scope.scrub.scrubId, scope.chain.oldName, line)
+			);
 			nextPhase = result.phase;
-			manualLines.push(...result.manual);
 		});
-		for (const line of manualLines) this.manualLine(scope.scrub.scrubId, scope.chain.oldName, line);
 		return {
 			result: { restored: applied, failed, phase: nextPhase },
 			audit: { ...context, target: `${scope.chain.oldName} (id ${scope.chain.newId})` }
@@ -6409,27 +6415,27 @@ export class ScrubService implements ScrubVerbs {
 
 	/** Record one restore call's applied items and broker-seen failures, and settle the
 	 * phase (walked → restored once every non-actions item is applied or waived; the
-	 * actions kind moves restored → actions-on). Returns the new phase and the manual
-	 * lines the recorded failures earn. */
+	 * actions kind moves restored → actions-on). Returns the new phase; the manual lines the
+	 * recorded failures earn go to `emit` before the write, so they are saved with it. */
 	private recordRestoreResult(
 		state: ScrubState,
 		scope2: { scrub: ScrubRecord; chain: ChainRecord },
 		applied: Record<string, string[]>,
-		failed: Record<string, Array<{ item: string; status: number; kind?: "mapping" | "protected-env" }>>
-	): { phase: ChainPhase; manual: string[] } {
+		failed: Record<string, Array<{ item: string; status: number; kind?: "mapping" | "protected-env" }>>,
+		emit: (line: string) => void
+	): { phase: ChainPhase } {
 		const chain = scope2.chain;
 		const restoreKinds = { ...chain.restoreKinds };
 		for (const [kind, items] of Object.entries(applied))
 			if (items.length) restoreKinds[kind] = [...new Set([...(restoreKinds[kind] ?? []), ...items])];
 		const restoreFailures = { ...chain.restoreFailures };
-		const manual: string[] = [];
 		for (const [kind, items] of Object.entries(failed)) {
 			if (!items.length) continue;
 			const known = restoreFailures[kind] ?? [];
 			for (const f of items) {
 				if (known.some((k) => k.item === f.item && k.status === f.status)) continue;
 				known.push(f);
-				manual.push(`the restore of ${kind} "${f.item}" failed with ${f.status} — waivable with restore_waive`);
+				emit(`the restore of ${kind} "${f.item}" failed with ${f.status} — waivable with restore_waive`);
 			}
 			restoreFailures[kind] = known;
 		}
@@ -6442,7 +6448,7 @@ export class ScrubService implements ScrubVerbs {
 			restoreFailures,
 			...(phase !== chain.phase ? { phase } : {})
 		});
-		return { phase, manual };
+		return { phase };
 	}
 
 	/** Refuse, before anything is spent or written, when a snapshot kind is present but cannot
@@ -7231,13 +7237,13 @@ export class ScrubService implements ScrubVerbs {
 			waivedItems[kind] = [...(waivedItems[kind] ?? []).filter((w) => w.item !== item), { item, reason, by: "agent" }];
 			const complete = this.restoreComplete({ ...chain, waivedItems });
 			resultPhase = complete && chain.phase === "walked" ? "restored" : chain.phase;
+			this.manualLine(scope.scrub.scrubId, scope.chain.oldName, `the restore of ${kind} "${item}" was waived: ${reason}`);
 			this.writeChain(state, scope2.scrub.scrubId, {
 				...chain,
 				waivedItems,
 				...(resultPhase !== chain.phase ? { phase: resultPhase } : {})
 			});
 		});
-		this.manualLine(scope.scrub.scrubId, scope.chain.oldName, `the restore of ${kind} "${item}" was waived: ${reason}`);
 		return {
 			result: { waived: { kind, item }, phase: resultPhase },
 			audit: { ...context, target: `${scope.chain.oldName} ${kind}/${item}` }
@@ -7517,10 +7523,10 @@ export class ScrubService implements ScrubVerbs {
 			);
 		if (protection === "unknown") manual.push(`the default branch (${branch})'s protection could not be read (403) — check it by hand`);
 		else if (protection) manual.push(`the default branch (${branch}) has branch protection — compare with the org's standard`);
-		for (const line of manual) this.manualLine(scope.scrub.scrubId, scope.chain.oldName, line);
 		await this.store.run(() => {
 			const state = this.mustRead();
 			const scope2 = this.resolveActionScope(state, caller, action);
+			for (const line of manual) this.manualLine(scope.scrub.scrubId, scope.chain.oldName, line);
 			this.writeChain(state, scope2.scrub.scrubId, { ...scope2.chain, settingsDiffAt: iso(this.now()) });
 		});
 		return {
@@ -7750,6 +7756,11 @@ export class ScrubService implements ScrubVerbs {
 			// The sessions close with the chain (round-3 item 3): a finished chain frees its
 			// share of the cap.
 			const at = iso(this.effectiveNow(state));
+			this.manualLine(
+				scope.scrub.scrubId,
+				chain.oldName,
+				"the chain finished — verify passed, switching visibility back to public is a human step (manual)"
+			);
 			this.writeChain(state, scope2.scrub.scrubId, {
 				...scope2.chain,
 				sessions: closeOpenSessions(scope2.chain, at),
@@ -7757,11 +7768,6 @@ export class ScrubService implements ScrubVerbs {
 				finishedAt: at
 			});
 		});
-		this.manualLine(
-			scope.scrub.scrubId,
-			chain.oldName,
-			"the chain finished — verify passed, switching visibility back to public is a human step (manual)"
-		);
 		return { result: { finished: chain.oldName, phase: "finished" }, audit: { ...context, target: chain.oldName } };
 	}
 
@@ -8172,13 +8178,13 @@ export class ScrubService implements ScrubVerbs {
 				const movedOut = { ...scope2.chain.movedOut };
 				movedOut[sourceNodeId] = { ...entry[1], resolution: "transferred-back", landedNumber: landed };
 				phase = walkComplete({ ...scope2.chain, movedOut, nextNumber: landed + 1, claim: null }) ? "walked" : scope2.chain.phase;
+				this.manualLine(
+					scope.scrub.scrubId,
+					scope.chain.oldName,
+					`issue #${original} landed as #${landed} (adopted from an earlier transfer)`
+				);
 				this.writeChain(state, scope2.scrub.scrubId, { ...scope2.chain, movedOut, nextNumber: landed + 1, phase, claim: null });
 			});
-			this.manualLine(
-				scope.scrub.scrubId,
-				scope.chain.oldName,
-				`issue #${original} landed as #${landed} (adopted from an earlier transfer)`
-			);
 			return { result: { transferred: original, landed, adopted: true, phase }, audit: context };
 		}
 		// The node must live on holding (N1) — a node that moved elsewhere is refused.
@@ -8267,9 +8273,9 @@ export class ScrubService implements ScrubVerbs {
 			};
 			const nextNumber = landed + 1;
 			const phase = walkComplete({ ...scope2.chain, movedOut, nextNumber, claim: null }) ? "walked" : scope2.chain.phase;
+			this.manualLine(scope.scrub.scrubId, scope.chain.oldName, `issue #${original} landed as #${landed}`);
 			this.writeChain(state, scope2.scrub.scrubId, { ...scope2.chain, movedOut, nextNumber, phase, claim: null });
 		});
-		this.manualLine(scope.scrub.scrubId, scope.chain.oldName, `issue #${original} landed as #${landed}`);
 		return { result: { transferred: original, landed, phase: walkComplete(scope.chain) ? "walked" : "created" }, audit: context };
 	}
 
@@ -8327,6 +8333,11 @@ export class ScrubService implements ScrubVerbs {
 					[entry[0]]: { ...entry[1], resolution: "rebuilt-pending" as const, landedNumber: landed }
 				};
 				phase = walkComplete({ ...scope2.chain, movedOut, nextNumber: landed + 1, claim: null }) ? "walked" : scope2.chain.phase;
+				this.manualLine(
+					scope.scrub.scrubId,
+					scope.chain.oldName,
+					`issue #${original} rebuilt as #${landed} (adopted from an earlier rebuild)`
+				);
 				this.writeChain(state, scope2.scrub.scrubId, {
 					...scope2.chain,
 					movedOut,
@@ -8336,11 +8347,6 @@ export class ScrubService implements ScrubVerbs {
 					claim: null
 				});
 			});
-			this.manualLine(
-				scope.scrub.scrubId,
-				scope.chain.oldName,
-				`issue #${original} rebuilt as #${landed} (adopted from an earlier rebuild)`
-			);
 			return { result: { rebuilt: original, landed, adopted: true, phase }, audit: context };
 		}
 		const spentSession = await this.claimInAction(scope, caller, action, context, tokenHash, "rebuilds", scope.chain.nextNumber, "rebuild");
@@ -8395,6 +8401,7 @@ export class ScrubService implements ScrubVerbs {
 				[entry[0]]: { ...entry[1], resolution: "rebuilt-pending" as const, landedNumber: landed }
 			};
 			const phase = walkComplete({ ...scope2.chain, movedOut, nextNumber, claim: null }) ? "walked" : scope2.chain.phase;
+			this.manualLine(scope.scrub.scrubId, scope.chain.oldName, `issue #${original} rebuilt as #${landed}`);
 			this.writeChain(state, scope2.scrub.scrubId, {
 				...scope2.chain,
 				movedOut,
@@ -8404,7 +8411,6 @@ export class ScrubService implements ScrubVerbs {
 				claim: null
 			});
 		});
-		this.manualLine(scope.scrub.scrubId, scope.chain.oldName, `issue #${original} rebuilt as #${landed}`);
 		return { result: { rebuilt: original, landed, phase: walkComplete(scope.chain) ? "walked" : "created" }, audit: context };
 	}
 
