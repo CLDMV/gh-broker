@@ -79,7 +79,7 @@ describe("the batch approval's duration and end time", () => {
 
 	it("gives the latest end: the reservation's expiry plus the window", () => {
 		// 12:00Z + 90 min = 13:30Z = 5:30 AM Pacific.
-		expect(lines(5400)).toMatch(/Latest end: Dec 23, 2026, 5:30:00 AM PST\./);
+		expect(lines(5400)).toMatch(/Latest end if the code is given before the expiry above: Dec 23, 2026, 5:30:00 AM PST\./);
 	});
 
 	it("formats durations", () => {

@@ -354,12 +354,13 @@ export function batchResultLines(args: {
 	// code must be given, but the GRANT runs for the batch window AFTER that code is
 	// spent — never label the reservation's 15 minutes as the grant's expiry.
 	const grantFor = durationText(args.grantSeconds);
-	// The grant starts when the code is spent, which is at the latest when the reservation
-	// expires, so that plus the window is the latest the approval can still be running.
+	// The grant starts when the code is spent. If that is before the reservation's expiry
+	// (printed earlier in the same line), the approval ends no later than the expiry plus
+	// the window; the text says "if", because a code given later starts a later window.
 	const grantEnd = pacificStamp(new Date(Date.parse(args.expiresAt) + args.grantSeconds * 1000).toISOString());
 	const lines = [
 		`SCRUB BATCH ${args.step.toUpperCase()} — ${n} repos — reservation ${args.reservationId} — session ${args.session} (self-reported), connection ${args.connectionId}`,
-		`Give ONE code from the gh-broker SCRUB entry, only in reply to this call, before ${pacificStamp(args.expiresAt)}, and only after reading all ${n} repo lines below. This one code ${verb} every listed repo, with no further code, for ${grantFor} after this code is spent (the grant cannot be extended). Latest end: ${grantEnd}.`
+		`Give ONE code from the gh-broker SCRUB entry, only in reply to this call, before ${pacificStamp(args.expiresAt)}, and only after reading all ${n} repo lines below. This one code ${verb} every listed repo, with no further code, for ${grantFor} after this code is spent (the grant cannot be extended). Latest end if the code is given before the expiry above: ${grantEnd}.`
 	];
 	if (args.step === "open") lines.push("point of no return: the first issue transfer out. Abort renumbers returned issues.");
 	if (args.step === "delete") lines.push("Each delete still runs only once that repo's scrub has reached moved-out with zero issues.");

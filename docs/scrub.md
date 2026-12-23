@@ -142,7 +142,7 @@ Scrubbing many repositories one at a time takes at least two codes each. A batch
 
 `batch_cancel` drops some or all of the repositories a grant has left.
 
-The reserve text states the grant's real length (for example `20 min` or `1 h 30 min`, not a rounded hour count) and a latest end time: the reservation's expiry plus the grant window. It assumes the code is given before the reservation expires, since the window starts when the code is spent.
+The reserve text states the grant's real length (for example `20 min` or `1 h 30 min`, not a rounded hour count) and a latest end time: the reservation's expiry plus the grant window. The line reads "Latest end if the code is given before the expiry above": the window starts when the code is spent, so the end time holds only for a code given before that expiry.
 
 **Run the repositories one after another.** Scrub's other actions work on whichever chain has a live session, and refuse if there are two. So approve the lists at the start, then draw one repository's `open`, work through that chain to `finish`, and only then draw the next. A `delete` list can be approved before any chain has started, because each repository's phase is checked when it's drawn.
 
