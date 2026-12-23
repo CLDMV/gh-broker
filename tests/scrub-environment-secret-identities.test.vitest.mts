@@ -11,6 +11,7 @@
  *	-----
  *	@Copyright: Copyright (c) 2013-2026 Catalyzed Motivation Inc. All rights reserved.
  *
+ */
 
 /**
  * Environment secrets are recorded as `<environment>/<name>`, so a secret that moves
@@ -150,5 +151,14 @@ describe("a partial environment read leaves the identities unknown", () => {
 		const set = await read({ prod: ["A"], staging: ["B"] }, { env: "staging", kind: "walk" });
 		expect(set.secrets.environment).toBeNull();
 		expect(set.identities?.secrets?.environment).toBeUndefined();
+	});
+
+	it("more environments than the page cap: count and identities unknown", async () => {
+		const envs: Record<string, string[]> = {};
+		for (let i = 0; i < 1001; i++) envs[`env-${i}`] = [];
+		const set = await read(envs);
+		expect(set.secrets.environment).toBeNull();
+		expect(set.identities?.secrets?.environment).toBeUndefined();
+		expect(unknownDestructionKey(set)).toBe("secrets.environment");
 	});
 });
