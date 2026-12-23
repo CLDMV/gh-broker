@@ -18,7 +18,7 @@
  * make it overlap with a root command. Run with `node --experimental-strip-types`, one JSON
  * argument:
  *
- * - `{ mode: "pause" }` makes one `authorize` call. The first time the gate reads the seed it
+ * - `{ mode: "pause" }` makes one `authorize` call. On the first read of the seed (or the one named by `pauseOn`) it
  *   writes `<dir>/ready` and waits until `<dir>/go` exists. That is after the gate has read the
  *   state and before it writes, the gap the test needs.
  * - `{ mode: "loop" }` accepts one fresh code per step for `iterations` steps, retrying a call
@@ -40,6 +40,8 @@ const arg = JSON.parse(process.argv[2]!) as {
 	iterations?: number;
 	/** Pause mode: a wrong code (counted as a bad one) instead of the right one. */
 	wrong?: boolean;
+	/** Pause mode: pause on this call of the seed read (default the first). The second is under the lock. */
+	pauseOn?: number;
 };
 
 const KEY = Buffer.from("12345678901234567890", "ascii");
@@ -47,12 +49,12 @@ const TOOL = "merge_pull_request";
 const clock = { t: arg.now };
 const sleep = (ms: number): void => void Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
 
-let paused = false;
+let reads = 0;
 const secrets = {
 	has: () => true,
 	resolve: () => {
-		if (arg.mode === "pause" && !paused) {
-			paused = true;
+		reads++;
+		if (arg.mode === "pause" && reads === (arg.pauseOn ?? 1)) {
 			writeFileSync(join(arg.dir, "ready"), "");
 			for (let i = 0; i < 4000 && !existsSync(join(arg.dir, "go")); i++) sleep(5);
 		}

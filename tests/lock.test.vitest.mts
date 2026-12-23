@@ -165,6 +165,19 @@ describe("withLock", () => {
 		}
 	});
 
+	it("waits by a clock that doesn't jump: a wall clock set back doesn't lengthen the wait or let the work run beside a live holder", () => {
+		plant(`${LIVE}:held`);
+		const real = Date.now.bind(Date);
+		let calls = 0;
+		vi.spyOn(Date, "now").mockImplementation(() => (calls++ === 0 ? real() : real() - 20_000));
+		const started = performance.now();
+		const work = vi.fn();
+		const r = withLock(path, 200, work);
+		expect(performance.now() - started).toBeLessThan(2000);
+		expect(r.busy).toBe(true);
+		expect(work).not.toHaveBeenCalled();
+	});
+
 	it("only removes a lock that is still its own, and the work can tell it lost it", () => {
 		const r = withLock(path, 0, (l) => {
 			rmSync(lock);

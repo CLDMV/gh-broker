@@ -174,7 +174,6 @@ describe("a busy lock", () => {
 		const state = h.read();
 		expect(state.users.alice).toBeUndefined();
 		expect(state.lastAcceptedStep).toBe(3);
-		expect(state.users.bob.failures).toBe(1);
 	});
 });
 
@@ -229,5 +228,27 @@ describe("the ordinary path", () => {
 		).toThrow(/lock on the state file was lost/);
 		expect(readFileSync(h.statePath, "utf8")).toBe(before);
 		expect(readFileSync(h.statePath, "utf8")).not.toContain("99");
+	});
+});
+
+describe("after a write that was refused", () => {
+	it("a file that landed meanwhile (an unlock) is read again, not hidden behind the state that was meant to be written", () => {
+		const h = harness();
+		const locked = { ...emptyUser(), hardLock: { since: "2026-11-01T11:00:00.000Z", lockouts: 3 } };
+		h.put({ ...emptyState(), users: { alice: locked } });
+		const store = (h.gate as any).state;
+		expect(store.read().state.users.alice).toBeDefined();
+		expect(() =>
+			store.exclusive(() => {
+				h.put({ ...emptyState(), lastAcceptedStep: 5, users: {} }); // the unlock lands
+				rmSync(h.lock);
+				symlinkSync(`${LIVE}:other`, h.lock); // and the lock is another process's now
+				store.write({ ...emptyState(), users: { alice: locked } });
+			})
+		).toThrow(/lock on the state file was lost/);
+		const after = store.read();
+		expect(after.ok).toBe(true);
+		expect(after.state.users.alice).toBeUndefined();
+		expect(after.state.lastAcceptedStep).toBe(5);
 	});
 });

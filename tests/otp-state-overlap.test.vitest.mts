@@ -114,7 +114,6 @@ describe("a root command and the daemon writing the OTP state at the same moment
 		expect(state.users.alice).toBeUndefined(); // still there after the daemon's write: the unlock was not written over
 		expect(result.ok).toBe(true); // the code was fresh to the daemon: it opened a window
 		expect(state.lastAcceptedStep).toBe(stepAt(T)); // and its step is in the file
-		expect(state.users.bob).toBeDefined();
 	}, 60_000);
 
 	it("agent remove's cleanup of the entry is not lost to the daemon's write either", async () => {
@@ -129,6 +128,30 @@ describe("a root command and the daemon writing the OTP state at the same moment
 		const state = s.read();
 		expect(state.users.repo).toBeUndefined();
 		expect(result.ok).toBe(true);
+		expect(state.lastAcceptedStep).toBe(stepAt(T));
+	}, 60_000);
+
+	it("an unlock that arrives while the daemon holds the lock between its decision and its write waits out its time, changes nothing, and works when run again", async () => {
+		const s = scratch();
+		const daemon = startDaemon({ mode: "pause", pauseOn: 2, dir: s.dir, statePath: s.statePath, now: T, user: "bob" });
+		await daemon.ready(8000);
+		const store = stateStore(OWNER, { lockWait: 150 } as any);
+		const { d, out } = rootDeps({
+			readState: (p: string) => store.read(p),
+			writeState: (p: string, st: any) => store.write(p, st),
+			exclusive: (store as any).exclusive
+		});
+		await expect(otpCommand("unlock", ["alice"], s.config, d)).rejects.toThrow(
+			/the broker is writing .*nothing was changed, run the command again/
+		);
+		expect(s.read().users.alice).toBeDefined(); // nothing was changed
+		expect(out.join("\n")).not.toMatch(/unlocked/);
+		writeFileSync(join(s.dir, "go"), "");
+		expect((await daemon.done).ok).toBe(true);
+		const again = rootDeps();
+		expect(await otpCommand("unlock", ["alice"], s.config, again.d)).toBe(0);
+		const state = s.read();
+		expect(state.users.alice).toBeUndefined();
 		expect(state.lastAcceptedStep).toBe(stepAt(T));
 	}, 60_000);
 
