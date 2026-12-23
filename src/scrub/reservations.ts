@@ -392,6 +392,27 @@ export function destructionSummary(set: DestructionSet): string {
 	return `Lost if the repo is deleted: ${read}; ${flags}.${marked}`;
 }
 
+/** Characters that can end a line, reorder text or hide it: C1 controls, line and paragraph
+ * separators, zero-width and bidirectional marks and isolates. */
+const UNSAFE_CHARS = /[\u007f-\u009f\u061c\u200b-\u200f\u2028-\u202e\u2060-\u2069\ufeff]/g;
+
+/** A name in quotes, with every control, line-separator and bidirectional character written as \uXXXX. */
+function quoteName(name: string): string {
+	return JSON.stringify(name).replace(UNSAFE_CHARS, (c) => `\\u${c.charCodeAt(0).toString(16).padStart(4, "0")}`);
+}
+
+/**
+ * An npm_ack package list as shown to the user, by the batch lines and the single reserve's
+ * summary. Reserve refuses an empty list and a name off npm's grammar, so both cases below
+ * are a defensive fallback for a record that did not come through reserve (the store is
+ * read from disk). A name off the grammar is shown quoted with control, line-separator and
+ * bidirectional characters escaped, so it cannot end the line or start a fake one.
+ */
+export function packageList(packages: string[] | undefined): string {
+	if (!packages || packages.length === 0) return "none";
+	return packages.map((p) => (PACKAGE_NAME_RE.test(p) ? p : quoteName(p))).join(", ");
+}
+
 /** The expiry shown to the user, in Pacific time with the zone abbreviation (design #291 §3b, R1). */
 const PACIFIC = new Intl.DateTimeFormat("en-US", {
 	timeZone: "America/Los_Angeles",
@@ -437,10 +458,12 @@ export function reserveResult(input: {
 			if (!item) return " — (item missing)"; // unreachable: batchResultLines numbers 1..items.length
 			if (reservation.step === "open")
 				return ` — ${item.budgets ? `${Object.values(item.budgets).reduce((a, b) => a + b, 0)} ops, ~${item.sessionLengthSeconds ?? 0}s — ` : ""}${destructionSummary(item.destructionSet)}`;
+			// npm_ack reads no destruction set (the item carries an empty placeholder), so it
+			// shows what the ack covers instead: the packages, or plainly that there are none.
+			if (reservation.step === "npm_ack") return ` — packages: ${packageList(item.packages)}`;
 			const counts = destructionSummary(item.destructionSet);
 			const provenance = reservation.step === "delete" ? ` — npm provenance: ${item.npmProvenance ? "attested" : "none"}` : "";
-			const packages = reservation.step === "npm_ack" ? ` — packages: ${(item.packages ?? []).join(", ")}` : "";
-			return ` — ${counts}${provenance}${packages}`;
+			return ` — ${counts}${provenance}`;
 		};
 		const summary = batchResultLines({
 			step: reservation.step,
@@ -454,7 +477,8 @@ export function reserveResult(input: {
 		});
 		detail.step = reservation.step;
 		detail.scrubId = reservation.scrubId;
-		detail.items = items;
+		// An npm_ack item's destruction set is an unread placeholder: it is not returned.
+		detail.items = reservation.step === "npm_ack" ? items.map(({ destructionSet: ___unread, ...rest }) => rest) : items;
 		return { summary, detail };
 	}
 	const kind = reservation.kind.toUpperCase();
