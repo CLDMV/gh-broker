@@ -176,7 +176,9 @@ describe("the format number an open stamps (24)", () => {
 
 	it("an npm ack reserve does not look at the number", async () => {
 		const h = harness({ chains: [chainFixture({ snapshot: snapshotWith() })] });
-		await h.call({ action: "reserve", kind: "npm_ack", owner: "example-org", repo: "repo", packages: ["@example/pkg"], ...ARGS });
+		await expect(
+			h.call({ action: "reserve", kind: "npm_ack", owner: "example-org", repo: "repo", packages: ["@example/pkg"], ...ARGS })
+		).resolves.toBeDefined();
 		expect(h.readState().reservation).not.toBeNull();
 	});
 });
@@ -322,6 +324,7 @@ describe("the up-front check goes through every kind, not up to the first one no
 			phase: "walked",
 			newId: 42,
 			create: { attempted: iso(T0), confirmed: iso(T0) },
+			waivedItems: {},
 			sessions,
 			snapshot: snapshotWith({ kinds }),
 			...over
@@ -390,6 +393,7 @@ describe("an older snapshot's malformed environment protection is refused, never
 			{ name: "prod", deployment_branch_policy: { protected_branches: "no", custom_branch_policies: false } }
 		],
 		["a detail that is not an object", "prod"],
+		["a detail that is null", null],
 		["a required_reviewers rule with no reviewers", { name: "prod", protection_rules: [{ id: 1, type: "required_reviewers" }] }],
 		[
 			"a required_reviewers rule with an empty reviewers list",
@@ -442,6 +446,7 @@ describe("after abort and a new open, the delete reserve passes (24)", () => {
 		const aborted = (await h.call({ action: "abort", scrubToken: "tok-1" })) as { phase: string };
 		expect(aborted.phase).toBe("aborted");
 		await openSingle(h);
+		h.clock.t += 300_000; // past the reservation slot's cooldown
 		const state = h.readState();
 		const chains = state.scrubs!["scrub-1"]!.chains;
 		expect(chains).toHaveLength(2);
