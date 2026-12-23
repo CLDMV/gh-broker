@@ -120,6 +120,56 @@ const graphql = (octokit: Octokit, query: string, variables: Record<string, unkn
 
 const totalCount = (node: unknown): number | null => count(gqlOptional(recordOf(node), "totalCount"));
 
+/** The most pages the package walk reads (100 names a page); past it the names are unknown. */
+const PACKAGES_PAGES = 10;
+
+/**
+ * Every package name on the repository: the first page came with the count query, the
+ * rest follow `pageInfo`. Returns null when the names cannot be read in full (a page that
+ * fails, a missing cursor, a walk past the cap), so the caller reports the packages as
+ * unknown. A first page with no `nodes` and no `pageInfo` is a count-only answer: no names.
+ */
+async function readPackageNames(
+	octokit: Octokit,
+	owner: string,
+	repo: string,
+	firstPage: Record<string, unknown> | undefined
+): Promise<string[] | null> {
+	const names: string[] = [];
+	let page = firstPage;
+	for (let pages = 0; pages < PACKAGES_PAGES; pages++) {
+		const nodes = gqlOptional(page, "nodes");
+		if (Array.isArray(nodes)) names.push(...nodes.map((n) => String(recordOf(n)?.name ?? "")).filter((t) => t !== ""));
+		const info = recordOf(gqlOptional(page, "pageInfo"));
+		if (gqlOptional(info, "hasNextPage") !== true) return names;
+		const cursor = gqlOptional(info, "endCursor");
+		if (typeof cursor !== "string" || cursor === "") return null;
+		const next = await graphql(
+			octokit,
+			`
+				query ($owner: String!, $repo: String!, $after: String!) {
+					repository(owner: $owner, name: $repo) {
+						packages(first: 100, after: $after) {
+							totalCount
+							pageInfo {
+								hasNextPage
+								endCursor
+							}
+							nodes {
+								name
+							}
+						}
+					}
+				}
+			`,
+			{ owner, repo, after: cursor }
+		);
+		page = recordOf(gqlOptional(recordOf(gqlOptional(next, "repository")), "packages"));
+		if (!page) return null;
+	}
+	return null;
+}
+
 /**
  * Read the destruction set for `owner/repo`. `repoId` selects the org secrets whose
  * selected-repos list held the repo. Throws on any failed request — the caller refuses
@@ -302,7 +352,9 @@ export async function readDestructionSet(
 		set.secrets.environment = 0;
 	}
 
-	// The GraphQL counts: PRs, discussions and Packages share the repository object.
+	// The GraphQL counts: PRs, discussions and Packages share the repository object. The
+	// packages connection names its nodes, and GitHub's rule is that a connection read
+	// for nodes carries `first` or `last`, so it asks for a page of 100 and walks the rest.
 	const graph = await graphql(
 		octokit,
 		`
@@ -314,8 +366,12 @@ export async function readDestructionSet(
 					discussions {
 						totalCount
 					}
-					packages {
+					packages(first: 100) {
 						totalCount
+						pageInfo {
+							hasNextPage
+							endCursor
+						}
 						nodes {
 							name
 						}
@@ -333,10 +389,12 @@ export async function readDestructionSet(
 			set.pullRequests = totalCount(gqlOptional(repository, "pullRequests"));
 			set.discussions = totalCount(gqlOptional(repository, "discussions"));
 			const packagesNode = recordOf(gqlOptional(repository, "packages"));
-			set.packages = totalCount(packagesNode);
-			const packageNodes = gqlOptional(packagesNode, "nodes");
-			if (Array.isArray(packageNodes))
-				identities.packages = packageNodes.map((n) => String(recordOf(n)?.name ?? "")).filter((t) => t !== "");
+			const total = totalCount(packagesNode);
+			const names = await readPackageNames(octokit, owner, repo, packagesNode);
+			// The names must agree with the total: when they don't (or can't be read) the
+			// packages are unknown, never "unchanged".
+			set.packages = total !== null && names !== null && names.length === total ? total : null;
+			if (names !== null && Array.isArray(gqlOptional(packagesNode, "nodes"))) identities.packages = names;
 		}
 	}
 	set.identities = identities;
