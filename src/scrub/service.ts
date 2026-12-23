@@ -112,6 +112,9 @@ export class ScrubRefusal extends Error {
 	}
 }
 
+/** An approval whose "used" mark could not be saved: no code was checked, and the caller voids the reservation from outside the section. */
+class ApprovalNotSaved extends ScrubRefusal {}
+
 /** What a host injects: the gate and GitHub reads are the daemon's; clock and sleep are the tests'. */
 export interface ScrubServiceOptions {
 	/** The single-use gate (design #291 §2). Absent: the consuming actions refuse fail closed. */
@@ -393,10 +396,11 @@ export class ScrubService implements ScrubVerbs {
 	readonly markers: MarkerKeeper;
 	private manualTimer: ReturnType<typeof setInterval> | undefined;
 	/**
-	 * Reservations whose code was spent but whose spend could not be recorded durably: every
-	 * later consume is refused in-process (the disk may still hold them pending). Process-local.
+	 * The reservations whose call has used the approval and is still running, by id (#383, #403):
+	 * `lapse` leaves them alone, the slot check counts them as pending, and `cancel` marks them
+	 * so a running open knows it was withdrawn. Process-local; nothing is running after a restart.
 	 */
-	private readonly burned = new Set<string>();
+	private readonly running = new Map<string, { cancelled: boolean }>();
 
 	constructor(
 		store: ScrubStore,
@@ -605,6 +609,8 @@ export class ScrubService implements ScrubVerbs {
 		if (!reservation) return state;
 		const now = this.effectiveNow(state);
 		if (Date.parse(reservation.expiresAt) > now) return state;
+		// A call that has used the approval and is still running keeps its reservation.
+		if (this.running.has(reservation.id)) return state;
 		audit({
 			tool: SCRUB_TOOL,
 			user: reservation.agent,
@@ -634,7 +640,10 @@ export class ScrubService implements ScrubVerbs {
 		// cooldown that follows (from the expiry itself) is what this check then reports. The
 		// cooldown is honored HERE, before any lapse runs: a code generated for the expired
 		// reservation is still valid until its expiry plus the cooldown.
-		const pending = state.reservation && Date.parse(state.reservation.expiresAt) > now ? state.reservation : undefined;
+		const pending =
+			state.reservation && (Date.parse(state.reservation.expiresAt) > now || this.running.has(state.reservation.id))
+				? state.reservation
+				: undefined;
 		if (pending) {
 			const r = pending;
 			const key = `${caller.connection ?? ""}:reserve`;
@@ -1912,8 +1921,9 @@ export class ScrubService implements ScrubVerbs {
 		};
 		const refuse: (message: string, otpAudit?: OtpAudit) => Promise<never> = (message, otpAudit) =>
 			this.voidAndRefuse(r.id, message, context, otpAudit);
-		if (this.burned.has(r.id) || r.spentAt !== undefined)
+		if (r.spentAt !== undefined)
 			return refuse("this reservation's code was already spent (an earlier open failed after the spend); reserve again");
+		await this.refuseIfExpired(pre.state, r, context);
 		if (r.kind !== "batch")
 			return refuse(`reservation ${r.id} is a ${r.kind} reservation, not a batch one — a batch code never consumes a per-step reservation`);
 		if (caller.user !== r.agent) return refuse(`the reservation belongs to agent ${r.agent}, not ${caller.user}`);
@@ -1993,81 +2003,90 @@ export class ScrubService implements ScrubVerbs {
 			return refuse(
 				`scrub ${r.scrubId} has a PC-halted chain at ${pcHalted.oldName} (${pcHalt.label}) — only the create's retry runs against a PC halt; resume it first. Nothing was spent.`
 			);
-		// The code, once: notBefore = the reserve's step boundary (§3b).
-		const otpAudit = await this.authorizeConsuming(r.id, context, action, otp, caller.user, Date.parse(r.createdAt));
-		// One durable write: the reservation consumed (the cooldown as usual) and the grant
-		// created; a batch open registers a new scrubId here, with its token hash.
-		const claimed = await this.store.run(() => {
-			const state = this.mustRead();
-			const r2 = state.reservation;
-			if (!r2 || r2.id !== r.id || r2.kind !== "batch")
-				throw new ScrubRefusal("no batch reservation is pending — it cleared while the checks ran; nothing was spent", { scrub: context });
-			if (r2.spentAt !== undefined || this.burned.has(r2.id))
-				this.voidHere(state, "this reservation's code was already spent (an earlier open failed after the spend); reserve again", context);
-			const now = this.effectiveNow(state);
-			let scrubs = state.scrubs;
-			if (!scrubs[r2.scrubId]) {
-				// One token = one scrub (should-fix 6): a NEW scrubId cannot register on a
-				// token an existing scrub already holds.
-				const tokenClash = Object.values(state.scrubs).find((s) => s.tokenHash === r2.tokenHash);
-				if (tokenClash)
-					this.voidHere(state, `this scrub token already belongs to scrub ${tokenClash.scrubId} — one scrub per token`, context);
-				// A batch open registers the new scrubId (§3c), under the same token-hash
-				// check as §3b.
-				scrubs = {
-					...scrubs,
-					[r2.scrubId]: { scrubId: r2.scrubId, tokenHash: r2.tokenHash, holdingLock: null, chains: [] }
+		// One section: every check on the saved state, the approval used, the code checked, and the
+		// grant written (a batch open registers a new scrubId here, with its token hash). The code is
+		// the one for the whole list: notBefore = the reserve's step boundary (§3b).
+		const claimed = await this.voidIfUnsaved(r.id, () =>
+			this.store.run(() => {
+				const approved = this.useApproval({
+					reservationId: r.id,
+					kind: "batch",
+					wrongKind: "not a batch one — a batch code never consumes a per-step reservation",
+					caller,
+					sessionName,
+					tokenHash,
+					tool: action,
+					otp,
+					context,
+					check: (state: ScrubState, r2: ScrubReservation, refuseHere: (message: string) => never): void => {
+						if (r2.kind !== "batch") return refuseHere("the pending reservation is not a batch one — refusing fail closed");
+						const existing = state.scrubs[r2.scrubId];
+						if (!existing) {
+							// One token = one scrub (should-fix 6): a NEW scrubId cannot register on a
+							// token an existing scrub already holds.
+							const tokenClash = Object.values(state.scrubs).find((s) => s.tokenHash === r2.tokenHash);
+							if (tokenClash) refuseHere(`this scrub token already belongs to scrub ${tokenClash.scrubId} — one scrub per token`);
+						} else if (existing.tokenHash !== r2.tokenHash) refuseHere(`scrub ${r2.scrubId} already exists with a different scrub token`);
+						// N1: the section re-checks the batch's OWN item chains before the grant is
+						// written — a halt (any reason) or a PC window landing on one of them since the
+						// reads costs no code. Unrelated chains' halts are the agents' ongoing
+						// business: an unrelated batch-refused halt does not block this batch.
+						const itemChains = new Set(r2.items.map((item) => item.id));
+						for (const c of existing?.chains ?? []) {
+							if (!this.isLiveChain(c)) continue;
+							const own = itemChains.has(c.oldId) || r2.items.some((item) => item.name.toLowerCase() === c.oldName.toLowerCase());
+							if (own && this.isHalted(c)) refuseHere(`the chain at ${c.oldName} is halted: ${this.haltReason(c)} — nothing is approved`);
+							if (own && this.createUnprovenWindow(c))
+								refuseHere(`the chain at ${c.oldName} is in the PC window (create attempted, not proven) — nothing is approved`);
+							// A PC-labelled halt on an UNRELATED chain still refuses scrub-wide: the whole
+							// scrub is in the create-continuation window (SF4's original ask).
+							const pc = this.pcHaltOf(c);
+							if (!own && pc) refuseHere(`scrub ${r2.scrubId} has a PC-halted chain at ${c.oldName} (${pc.label}) — nothing is approved`);
+						}
+					}
+				});
+				const state = approved.state;
+				const r2 = approved.reservation;
+				if (r2.kind !== "batch")
+					throw new ScrubRefusal("the pending reservation is not a batch one — refusing fail closed", {
+						scrub: context,
+						otp: approved.otpAudit
+					});
+				const now = this.effectiveNow(state);
+				// A batch open registers the new scrubId (§3c), under the same token-hash check as §3b.
+				const scrubs = state.scrubs[r2.scrubId]
+					? state.scrubs
+					: { ...state.scrubs, [r2.scrubId]: { scrubId: r2.scrubId, tokenHash: r2.tokenHash, holdingLock: null, chains: [] } };
+				const grant: BatchGrantRecord = {
+					grantId: randomBytes(6).toString("hex"),
+					step: r2.step,
+					scrubId: r2.scrubId,
+					session: r2.session,
+					connectionId: r2.connectionId,
+					tokenHash: r2.tokenHash,
+					createdAt: iso(now),
+					expiresAt: iso(grantExpiry(now, this.limits)),
+					agent: caller.user,
+					items: r2.items.map((p) => ({ ...p, status: "ready" as const }))
 				};
-			} else {
-				const existing = scrubs[r2.scrubId];
-				if (existing && existing.tokenHash !== r2.tokenHash)
-					this.voidHere(state, `scrub ${r2.scrubId} already exists with a different scrub token`, context);
-			}
-			// N1: the section re-checks the batch's OWN item chains before the grant is
-			// written — a halt (any reason) or a PC window landing on one of them since the
-			// reads voids the approval. Unrelated chains' halts are the agents' ongoing
-			// business: an unrelated batch-refused halt does not block this batch.
-			const itemChains = new Set(r2.items.map((item) => item.id));
-			for (const c of state.scrubs[r2.scrubId]?.chains ?? []) {
-				if (!this.isLiveChain(c)) continue;
-				const own = itemChains.has(c.oldId) || r2.items.some((item) => item.name.toLowerCase() === c.oldName.toLowerCase());
-				if (own && this.isHalted(c))
-					this.voidHere(state, `the chain at ${c.oldName} is halted: ${this.haltReason(c)} — nothing is approved`, context);
-				if (own && this.createUnprovenWindow(c))
-					this.voidHere(
-						state,
-						`the chain at ${c.oldName} is in the PC window (create attempted, not proven) — nothing is approved`,
-						context
+				try {
+					this.store.write({
+						...state,
+						reservation: null,
+						cooldownUntilMs: now + this.limits.cooldownSeconds * 1000,
+						scrubs,
+						grants: [...state.grants, grant]
+					});
+				} catch (err) {
+					throw new ScrubRefusal(
+						`the grant could not be recorded (${errMessage(err)}). The code was used and the reservation is spent; reserve again.`,
+						{ scrub: context, otp: approved.otpAudit }
 					);
-				// A PC-labelled halt on an UNRELATED chain still voids scrub-wide: the whole
-				// scrub is in the create-continuation window (SF4's original ask), and the
-				// code is already spent — the void is the recovery, not a refund.
-				const pc = this.pcHaltOf(c);
-				if (!own && pc)
-					this.voidHere(state, `scrub ${r2.scrubId} has a PC-halted chain at ${c.oldName} (${pc.label}) — nothing is approved`, context);
-			}
-			const grant: BatchGrantRecord = {
-				grantId: randomBytes(6).toString("hex"),
-				step: r2.step,
-				scrubId: r2.scrubId,
-				session: r2.session,
-				connectionId: r2.connectionId,
-				tokenHash: r2.tokenHash,
-				createdAt: iso(now),
-				expiresAt: iso(grantExpiry(now, this.limits)),
-				agent: caller.user,
-				items: r2.items.map((p) => ({ ...p, status: "ready" as const }))
-			};
-			this.store.write({
-				...state,
-				reservation: null,
-				cooldownUntilMs: now + this.limits.cooldownSeconds * 1000,
-				scrubs,
-				grants: [...state.grants, grant]
-			});
-			const audit: ScrubAudit = { ...context, target: `${context.target ?? ""} — grant ${grant.grantId}` };
-			return { grant, audit, otpAudit };
-		});
+				}
+				const audit: ScrubAudit = { ...context, target: `${context.target ?? ""} — grant ${grant.grantId}` };
+				return { grant, audit, otpAudit: approved.otpAudit };
+			})
+		);
 		return {
 			result: {
 				grantId: claimed.grant.grantId,
@@ -3018,6 +3037,9 @@ export class ScrubService implements ScrubVerbs {
 			// user has seen holds the slot that long), then the cooldown runs (design #291 §3b, H1).
 			const cooldownUntil = Date.parse(r.expiresAt) + this.limits.cooldownSeconds * 1000;
 			this.store.write({ ...state, reservation: null, cooldownUntilMs: cooldownUntil });
+			// A running call that has used this approval learns it was withdrawn (an open then refuses).
+			const running = this.running.get(r.id);
+			if (running) running.cancelled = true;
 			const audit: ScrubAudit = {
 				action: "cancel",
 				...(r.kind === "open" ? { scrubId: r.scrubId } : {}),
@@ -3196,11 +3218,11 @@ export class ScrubService implements ScrubVerbs {
 	 * short section), and the mutex is taken only for the re-checks, the code spend and the
 	 * writes — so a slow read can never wedge another session's ops.
 	 *
-	 * The code's spend is recorded durably BEFORE the open's own write: once
-	 * `authorizeOnce` has accepted a code, the reservation can never be consumed again,
-	 * whatever happens to the open — a failed final write leaves a spent reservation that
-	 * every later consume refuses. If even the spend record cannot be written, the
-	 * reservation is burned in-process and voided.
+	 * The approval is saved as used BEFORE the code is checked (`useApproval`): once the code
+	 * has been accepted, the reservation can never be consumed again, whatever happens to the
+	 * open — a failed final write leaves a spent reservation that every later consume
+	 * refuses. If the "used" mark itself cannot be saved, no code is checked and the
+	 * reservation is voided.
 	 */
 	private async sessionOpen(rawArgs: Record<string, unknown>, caller: Caller): Promise<ScrubCallOutcome> {
 		const reservationId = str(rawArgs.reservationId);
@@ -3249,10 +3271,11 @@ export class ScrubService implements ScrubVerbs {
 		};
 		const refuse: (message: string, otpAudit?: OtpAudit) => Promise<never> = (message, otpAudit) =>
 			this.voidAndRefuse(r.id, message, context, otpAudit);
-		// A spent reservation (its code was accepted but the open failed) is never consumable
-		// again — on disk when the spend record landed, in-process when it could not.
-		if (this.burned.has(r.id) || r.spentAt !== undefined)
+		// A spent reservation (its code was accepted but the open failed) is never consumable again.
+		if (r.spentAt !== undefined)
 			return refuse("this reservation's code was already spent (an earlier open failed after the spend); reserve again");
+		// An expired reservation is refused before any read.
+		await this.refuseIfExpired(pre.state, r, context);
 		if (r.kind !== "open")
 			return refuse(`reservation ${r.id} is a ${r.kind} reservation, not an open one — an open code never deletes or acks`);
 		const openReservation = r;
@@ -3332,53 +3355,52 @@ export class ScrubService implements ScrubVerbs {
 					(err) => `the repo's highest issue number could not be read (${err})`
 				);
 
-		// ---- The short section: re-check, spend, record the spend, write the open.
-		let section1: OpenSection1;
+		// ---- The short section: the checks, the approval used, the chain written. From the moment
+		// the approval is used until the call ends, a repeated call can't take the reservation
+		// away from this one (`running`).
+		const run = { cancelled: false };
 		try {
-			section1 = await this.openSection(caller, sessionName, otp, r, context, fullName, destruction, identity, issues, marker, maxNumber);
-		} catch (err) {
-			// A burned reservation (its code spent but not durably recordable) is voided from
-			// OUTSIDE the section; the original refusal is what the caller sees either way.
-			if (err instanceof ScrubRefusal && this.burned.has(r.id)) {
-				const voided = await this.voidReservation(r.id).catch(() => false);
-				if (!voided)
-					console.error(`gh-broker: the burned reservation ${r.id} could not be voided; every consume of it is refused in-process`);
+			const section1 = await this.voidIfUnsaved(r.id, () =>
+				this.openSection(caller, sessionName, tokenHash, otp, r, context, fullName, destruction, identity, issues, marker, maxNumber, run)
+			);
+			// The marker write for the acquire (design #291 §4a): after the store and outside the
+			// store mutex, logged, retried once, and never blocking the scrub. The content is
+			// built inside the mutex from the store's committed state (review item 7).
+			if (section1.acquired) await this.markers.sync({ wait: true });
+			// The snapshot (design #291 §4b): the chain's FIRST session takes it, every kind plus
+			// the per-issue lock and pin state, recorded only when every read succeeded — a
+			// failed read fails the open, and the code stays spent (the recovery is a
+			// continuation reserve, which retakes it).
+			let snapshot: SnapshotRead | undefined;
+			if (section1.firstOpen) {
+				try {
+					snapshot = await this.gh.readSnapshot(fullName, r.repoId);
+				} catch (err) {
+					throw new ScrubRefusal(
+						`the snapshot read failed (${errMessage(err)}) — the open failed and the code is spent; the recovery is a continuation reserve (it retakes the snapshot)`,
+						{ scrub: context, otp: section1.otpAudit }
+					);
+				}
 			}
-			throw err;
-		}
-		// The marker write for the acquire (design #291 §4a): after the store and outside the
-		// store mutex, logged, retried once, and never blocking the scrub. The content is
-		// built inside the mutex from the store's committed state (review item 7).
-		if (section1.acquired) await this.markers.sync({ wait: true });
-		// The snapshot (design #291 §4b): the chain's FIRST session takes it, every kind plus
-		// the per-issue lock and pin state, recorded only when every read succeeded — a
-		// failed read fails the open, and the code stays spent (the recovery is a
-		// continuation reserve, which retakes it).
-		let snapshot: SnapshotRead | undefined;
-		if (section1.firstOpen) {
-			try {
-				snapshot = await this.gh.readSnapshot(fullName, r.repoId);
-			} catch (err) {
-				throw new ScrubRefusal(
-					`the snapshot read failed (${errMessage(err)}) — the open failed and the code is spent; the recovery is a continuation reserve (it retakes the snapshot)`,
-					{ scrub: context }
-				);
-			}
-		}
-		const opened = await this.openConsume(openReservation, section1, fullName, snapshot);
+			const opened = await this.openConsume(openReservation, section1, fullName, snapshot);
 
-		// The marker write for the phase change to snapshotted.
-		return { result: opened.result, audit: opened.audit, otp: opened.otp };
+			// The marker write for the phase change to snapshotted.
+			return { result: opened.result, audit: opened.audit, otp: opened.otp };
+		} finally {
+			// Only this call's own entry: a refused repeated call never took the reservation's.
+			if (this.running.get(r.id) === run) this.running.delete(r.id);
+		}
 	}
 
 	/**
-	 * The open's store section: the re-checks, the code spend, the durable spend record and
-	 * the consume+open write. Short by construction — every GitHub read ran outside the
-	 * mutex; the only other write inside is the gate's own state file.
+	 * The open's store section: the checks on the saved state, the approval used, the chain
+	 * written. Short by construction — every GitHub read ran outside the mutex; the only other
+	 * write inside is the gate's own state file.
 	 */
 	private async openSection(
 		caller: Caller,
 		sessionName: string,
+		tokenHash: string,
 		otp: unknown,
 		r: ScrubReservation,
 		context: ScrubAudit,
@@ -3387,213 +3409,194 @@ export class ScrubService implements ScrubVerbs {
 		identity: RepoIdentity | undefined,
 		issues: number | undefined,
 		marker: { sha: string; content: HoldingMarker } | undefined,
-		maxNumber: number | undefined
+		maxNumber: number | undefined,
+		running: { cancelled: boolean }
 	): Promise<OpenSection1> {
-		return this.store.run(async () => {
-			let state = this.mustRead();
-			state = this.lapse(state);
-			const now = this.effectiveNow(state);
-			const r2 = state.reservation;
-			if (!r2 || r2.id !== r.id)
-				throw new ScrubRefusal("no reservation is pending — it cleared while the checks ran; nothing was spent", { scrub: context });
-			// The spent check runs HERE, under the mutex: two interleaved opens with the first
-			// one's final write failing must not let the second through (its phase-A snapshot
-			// predates the spend, so only the section sees the durable spentAt).
-			if (this.burned.has(r2.id) || r2.spentAt !== undefined)
-				this.voidHere(state, "this reservation's code was already spent (an earlier open failed after the spend); reserve again", context);
-			// The re-checks (the reads ran outside the mutex, so the state may have moved).
-			const refuseHere: (message: string, otpAudit?: OtpAudit) => never = (message, otpAudit) =>
-				this.voidHere(state, message, context, otpAudit);
-			if (r2.kind !== "open")
-				refuseHere(`reservation ${r2.id} is a ${r2.kind} reservation, not an open one — an open code never deletes or acks`);
-			if (caller.user !== r2.agent) refuseHere(`the reservation belongs to agent ${r2.agent}, not ${caller.user}`);
-			if (!caller.connection || caller.connection !== r2.connectionId)
-				refuseHere(
-					"the reservation is bound to the connection that reserved it — a reconnect or another session cannot consume it; recover it with pending + cancel"
-				);
-			// The session name, exact, before the code is spent (design #291 §3b).
-			if (sessionName !== r2.session)
-				refuseHere(`the session name does not match the reservation — the reserve was made for "${r2.session}" (self-reported)`);
-			if (identity && identity.id !== r2.repoId && !r2.continuation)
-				refuseHere(
-					`the live repo at ${fullName} is id ${identity.id}, not the reserved id ${r2.repoId} — the name changed hands since the reserve`
-				);
-			// Should-fix 2: a capped read cannot prove "not grown" either. The check runs on
-			// the LIVE read only — the continuation's recorded fallback (nothing was live to
-			// read at the reserve) is null by design and compares against itself.
-			if (identity) {
-				const unknownText = unknownDestructionText(destruction);
-				if (unknownText) refuseHere(`the destruction read ${unknownText}, so the set cannot be compared`);
-				if (destructionGrown(r2.destructionSet, destruction))
-					refuseHere("the destruction set grew since the reserve — reserve again so the user sees the new set");
-			}
-
-			// The code: one from the SCRUB seed, spent at once. The gate writes its own state
-			// first (§3a's order: OTP state, then the store, then GitHub). Every refusal — a
-			// PC (design #291 §4c): no code is ever spent against a halted chain — the halt
-			// check runs before the gate and voids the reservation here (inside the section).
-			const foundNow = identity ? this.findChains(state, fullName, identity.id) : this.findChains(state, fullName, -1);
-			const haltNow = (r2.continuation ? foundNow.find((f) => f.scrubId === r2.scrubId)?.chain : foundNow[0]?.chain) ?? undefined;
-			if (haltNow && this.isHalted(haltNow))
-				this.voidHere(state, `the chain is halted: ${this.haltReason(haltNow)} — nothing was spent`, context);
-
-			// bad, spent or too-old code included — voids the reservation, and carries the
-			// gate's audit fields (otp: "single-use") onto the row.
-			let otpAudit: OtpAudit;
-			try {
-				otpAudit = this.authorizeOnce("session_open", otp, caller.user, Date.parse(r2.createdAt));
-			} catch (err) {
-				// Busy: the code was not looked at, so the reservation stays and the code is sent again.
-				if (err instanceof OtpRefusal && err.busy) throw new ScrubRefusal(err.message, { scrub: context, otp: err.audit });
-				refuseHere(`the code was refused: ${errMessage(err)}`, err instanceof OtpRefusal ? err.audit : undefined);
-			}
-
-			// The durable spend: the section's write (below) marks the reservation spent AND
-			// creates the chain, so once a code has been accepted it can never be consumed
-			// again — a failed later write leaves a SPENT reservation every consume refuses.
-			const spent: ScrubReservation = { ...r2, spentAt: iso(now) };
-
-			// The chain (design #291 §3/§4): a continuation resolves its own chain; a first
-			// open needs a repo with no unfinished chain anywhere.
-			// The chain resolves by the live id, or — when the repo is gone (a continuation
-			// past the delete) — by the recorded name alone.
-			const found = identity ? this.findChains(state, fullName, identity.id) : this.findChains(state, fullName, -1);
-			// The record exists for a continuation (the reserve wrote it) and is created here
-			// for a first open — its absence is the normal path, never a refusal.
-			const existing = state.scrubs[r2.scrubId];
-			let chain: ChainRecord;
-			let record: {
-				scrubId: string;
-				tokenHash: string;
-				holdingLock: { scrubId: string; acquiredAt: string; user?: string } | null;
-				chains: ChainRecord[];
-			};
-			if (r2.continuation) {
-				const mine = found.filter((f) => f.scrubId === r2.scrubId);
-				const mineEntry = mine[0];
-				if (!mineEntry)
-					refuseHere(
-						found.length === 0
-							? `no unfinished chain of scrub ${r2.scrubId} at ${fullName} — a continuation names an existing chain`
-							: `the unfinished chain at ${fullName} belongs to scrub ${found[0]?.scrubId}, not ${r2.scrubId}`
-					);
-				// One unfinished chain per repo (design §3, N10) makes this unreachable; a
-				// second one would make the continuation's target ambiguous — refuse, never
-				// pick silently.
-				if (mine.length > 1) refuseHere(`${mine.length} unfinished chains of scrub ${r2.scrubId} at ${fullName} — refusing fail closed`);
-				const foundChain = mineEntry.chain;
-				if (foundChain.agent !== caller.user) refuseHere(`the chain belongs to agent ${foundChain.agent}`);
-				// The unproven-create window (round-4 M-D's one predicate) is the one case
-				// where the live id may be neither the old nor the recorded new one: the
-				// broker's own POST landed but died before the record. repo_create's adoption
-				// verifies the live repo by its create marker — refusing the session here
-				// would make that recovery unreachable (design §4c, PC's uncertain outcome).
-				const createUncertain = this.createUnprovenWindow(foundChain);
-				if (
-					identity &&
-					identity.id !== foundChain.oldId &&
-					!(foundChain.newId !== null && identity.id === foundChain.newId) &&
-					!createUncertain
-				)
-					refuseHere(`the live repo (id ${identity.id}) is neither the chain's old id (${foundChain.oldId}) nor its new id`);
-				const scrubRecord = state.scrubs[r2.scrubId];
-				if (!scrubRecord) refuseHere("the scrub's record vanished while the checks ran — refusing fail closed");
-				chain = { ...foundChain };
-				// The chain was found under this scrub, so the scrub record exists; fresh copies,
-				// so a failed write leaves the state exactly as it was.
-				record = { ...scrubRecord, chains: scrubRecord.chains.map((c) => (c === foundChain ? chain : c)) };
-			} else {
-				const clash = found[0];
-				if (clash)
-					refuseHere(
-						`${fullName} already has an unfinished scrub chain (scrub ${clash.scrubId}, phase ${clash.chain.phase})${this.createUnprovenWindow(clash.chain) ? " — its create is attempted and not proven yet (PC): only a continuation of that chain may open, and its session may run only the repo_create retry" : ""} — one unfinished chain per repo`
-					);
-				if (existing && existing.tokenHash !== r2.tokenHash) refuseHere(`scrub ${r2.scrubId} already exists with a different scrub token`);
-				// maxNumber was read outside the mutex (phase A). NOTE: that read counts issues
-				// and PRs but not discussions (GraphQL-only) — the snapshot slice re-derives
-				// maxNumber at its first use and must not trust this stored value.
-				const openIdentity = identity;
-				if (!openIdentity) refuseHere("the repo could not be re-read at open");
-				if (maxNumber === undefined) refuseHere("the repo's highest issue number could not be read at open");
-				chain = {
-					oldId: openIdentity.id,
-					oldName: openIdentity.fullName,
-					newId: null,
-					maxNumber,
-					agent: caller.user,
-					phase: "open",
-					nextNumber: 1,
-					offset: 0,
-					halt: null,
-					nonce: randomBytes(16).toString("hex"),
-					sessions: [],
-					snapshot: null,
-					destructionSet: r2.destructionSet,
-					npmAck: null,
-					delete: { attempted: null, confirmed: null },
-					create: { attempted: null, confirmed: null },
-					movedOut: {},
-					rebuilt: {},
-					placeholders: [],
-					foreign: [],
-					claim: null,
-					restoreKinds: {},
-					waivedItems: {},
-					restoreFailures: {},
-					secretAccess: null,
-					onboarding: null,
-					dispatches: [],
-					settingsDiffAt: null,
-					finishedAt: null,
-					abortedAt: null,
-					stepsAccepted: []
-				};
-				record = existing
-					? { ...existing, chains: [...existing.chains, chain] }
-					: { scrubId: r2.scrubId, tokenHash: r2.tokenHash, holdingLock: null, chains: [chain] };
-			}
-
-			// The first open of a scrub acquires the holding lock (design #291 §4a): zero
-			// issues on holding, and no other scrub's lock — in the store or on the marker,
-			// both recognised by the TOKEN HASH (the scrub id is the agent's choice).
+		return this.store.run(() => {
+			// What the checks work out, for the write after the code.
+			let chain: ChainRecord | undefined;
+			let record:
+				| {
+						scrubId: string;
+						tokenHash: string;
+						holdingLock: { scrubId: string; acquiredAt: string; user?: string } | null;
+						chains: ChainRecord[];
+				  }
+				| undefined;
 			let acquired = false;
-			if (record.holdingLock === null) {
-				const lockText = stateLockRefusal(state.scrubs, r2.tokenHash);
-				if (lockText) refuseHere(lockText);
-				if (issues === undefined) refuseHere("the holding repo's issue count was not read — reserve again");
-				if (issues > 0) refuseHere(`the holding repo has at least ${issues} issue(s) — a scrub lock needs a zero-issue holding`);
-				const markerText = markerRefusal(marker?.content, r2.tokenHash, state.scrubs);
-				if (markerText) refuseHere(markerText);
-				acquired = true;
-			}
-			if (acquired) record.holdingLock = { scrubId: r2.scrubId, acquiredAt: iso(acquiredAtOf(now, marker?.content)), user: caller.user };
+			const approved = this.useApproval({
+				reservationId: r.id,
+				kind: "open",
+				wrongKind: "not an open one — an open code never deletes or acks",
+				caller,
+				sessionName,
+				tokenHash,
+				tool: "session_open",
+				otp,
+				context,
+				running,
+				check: (state: ScrubState, r2: ScrubReservation, refuseHere: (message: string) => never): void => {
+					if (r2.kind !== "open") return refuseHere("the pending reservation is not an open one — refusing fail closed");
+					const now = this.effectiveNow(state);
+					// The re-checks (the reads ran outside the mutex, so the state may have moved).
+					if (identity && identity.id !== r2.repoId && !r2.continuation)
+						refuseHere(
+							`the live repo at ${fullName} is id ${identity.id}, not the reserved id ${r2.repoId} — the name changed hands since the reserve`
+						);
+					// Should-fix 2: a capped read cannot prove "not grown" either. The check runs on
+					// the LIVE read only — the continuation's recorded fallback (nothing was live to
+					// read at the reserve) is null by design and compares against itself.
+					if (identity) {
+						const unknownText = unknownDestructionText(destruction);
+						if (unknownText) refuseHere(`the destruction read ${unknownText}, so the set cannot be compared`);
+						if (destructionGrown(r2.destructionSet, destruction))
+							refuseHere("the destruction set grew since the reserve — reserve again so the user sees the new set");
+					}
+
+					// PC (design #291 §4c): no code is ever spent against a halted chain.
+					const foundNow = identity ? this.findChains(state, fullName, identity.id) : this.findChains(state, fullName, -1);
+					const haltNow = (r2.continuation ? foundNow.find((f) => f.scrubId === r2.scrubId)?.chain : foundNow[0]?.chain) ?? undefined;
+					if (haltNow && this.isHalted(haltNow)) refuseHere(`the chain is halted: ${this.haltReason(haltNow)} — nothing was spent`);
+
+					// The chain (design #291 §3/§4): a continuation resolves its own chain; a first
+					// open needs a repo with no unfinished chain anywhere.
+					// The chain resolves by the live id, or — when the repo is gone (a continuation
+					// past the delete) — by the recorded name alone.
+					const found = identity ? this.findChains(state, fullName, identity.id) : this.findChains(state, fullName, -1);
+					// The record exists for a continuation (the reserve wrote it) and is created here
+					// for a first open — its absence is the normal path, never a refusal.
+					const existing = state.scrubs[r2.scrubId];
+					if (r2.continuation) {
+						const mine = found.filter((f) => f.scrubId === r2.scrubId);
+						const mineEntry = mine[0];
+						if (!mineEntry)
+							refuseHere(
+								found.length === 0
+									? `no unfinished chain of scrub ${r2.scrubId} at ${fullName} — a continuation names an existing chain`
+									: `the unfinished chain at ${fullName} belongs to scrub ${found[0]?.scrubId}, not ${r2.scrubId}`
+							);
+						// One unfinished chain per repo (design §3, N10) makes this unreachable; a
+						// second one would make the continuation's target ambiguous — refuse, never
+						// pick silently.
+						if (mine.length > 1)
+							refuseHere(`${mine.length} unfinished chains of scrub ${r2.scrubId} at ${fullName} — refusing fail closed`);
+						const foundChain = mineEntry.chain;
+						if (foundChain.agent !== caller.user) refuseHere(`the chain belongs to agent ${foundChain.agent}`);
+						// The unproven-create window (round-4 M-D's one predicate) is the one case
+						// where the live id may be neither the old nor the recorded new one: the
+						// broker's own POST landed but died before the record. repo_create's adoption
+						// verifies the live repo by its create marker — refusing the session here
+						// would make that recovery unreachable (design §4c, PC's uncertain outcome).
+						const createUncertain = this.createUnprovenWindow(foundChain);
+						if (
+							identity &&
+							identity.id !== foundChain.oldId &&
+							!(foundChain.newId !== null && identity.id === foundChain.newId) &&
+							!createUncertain
+						)
+							refuseHere(`the live repo (id ${identity.id}) is neither the chain's old id (${foundChain.oldId}) nor its new id`);
+						const scrubRecord = state.scrubs[r2.scrubId];
+						if (!scrubRecord) refuseHere("the scrub's record vanished while the checks ran — refusing fail closed");
+						chain = { ...foundChain };
+						const own = chain;
+						// The chain was found under this scrub, so the scrub record exists; fresh copies,
+						// so a failed write leaves the state exactly as it was.
+						record = { ...scrubRecord, chains: scrubRecord.chains.map((c) => (c === foundChain ? own : c)) };
+					} else {
+						const clash = found[0];
+						if (clash)
+							refuseHere(
+								`${fullName} already has an unfinished scrub chain (scrub ${clash.scrubId}, phase ${clash.chain.phase})${this.createUnprovenWindow(clash.chain) ? " — its create is attempted and not proven yet (PC): only a continuation of that chain may open, and its session may run only the repo_create retry" : ""} — one unfinished chain per repo`
+							);
+						if (existing && existing.tokenHash !== r2.tokenHash)
+							refuseHere(`scrub ${r2.scrubId} already exists with a different scrub token`);
+						// maxNumber was read outside the mutex (phase A). NOTE: that read counts issues
+						// and PRs but not discussions (GraphQL-only) — the snapshot slice re-derives
+						// maxNumber at its first use and must not trust this stored value.
+						const openIdentity = identity;
+						if (!openIdentity) refuseHere("the repo could not be re-read at open");
+						if (maxNumber === undefined) refuseHere("the repo's highest issue number could not be read at open");
+						chain = {
+							oldId: openIdentity.id,
+							oldName: openIdentity.fullName,
+							newId: null,
+							maxNumber,
+							agent: caller.user,
+							phase: "open",
+							nextNumber: 1,
+							offset: 0,
+							halt: null,
+							nonce: randomBytes(16).toString("hex"),
+							sessions: [],
+							snapshot: null,
+							destructionSet: r2.destructionSet,
+							npmAck: null,
+							delete: { attempted: null, confirmed: null },
+							create: { attempted: null, confirmed: null },
+							movedOut: {},
+							rebuilt: {},
+							placeholders: [],
+							foreign: [],
+							claim: null,
+							restoreKinds: {},
+							waivedItems: {},
+							restoreFailures: {},
+							secretAccess: null,
+							onboarding: null,
+							dispatches: [],
+							settingsDiffAt: null,
+							finishedAt: null,
+							abortedAt: null,
+							stepsAccepted: []
+						};
+						record = existing
+							? { ...existing, chains: [...existing.chains, chain] }
+							: { scrubId: r2.scrubId, tokenHash: r2.tokenHash, holdingLock: null, chains: [chain] };
+					}
+
+					// The first open of a scrub acquires the holding lock (design #291 §4a): zero
+					// issues on holding, and no other scrub's lock — in the store or on the marker,
+					// both recognised by the TOKEN HASH (the scrub id is the agent's choice).
+					if (record.holdingLock === null) {
+						const lockText = stateLockRefusal(state.scrubs, r2.tokenHash);
+						if (lockText) refuseHere(lockText);
+						if (issues === undefined) refuseHere("the holding repo's issue count was not read — reserve again");
+						if (issues > 0) refuseHere(`the holding repo has at least ${issues} issue(s) — a scrub lock needs a zero-issue holding`);
+						const markerText = markerRefusal(marker?.content, r2.tokenHash, state.scrubs);
+						if (markerText) refuseHere(markerText);
+						acquired = true;
+					}
+					if (acquired)
+						record.holdingLock = { scrubId: r2.scrubId, acquiredAt: iso(acquiredAtOf(now, marker?.content)), user: caller.user };
+				}
+			});
+			// The checks all ran, so both exist; a missing one would be a hole in them, refused fail closed.
+			if (!chain || !record)
+				throw new ScrubRefusal("the open's chain was not worked out — refusing fail closed", { scrub: context, otp: approved.otpAudit });
+			const opening = chain;
 
 			// The accepted step joins the chain's record (design #291 §3a), when the gate can say it.
 			const step = this.gate?.lastScrubStep?.();
-			if (step !== undefined && !chain.stepsAccepted.includes(step)) chain.stepsAccepted = [...chain.stepsAccepted, step];
+			if (step !== undefined && !opening.stepsAccepted.includes(step)) opening.stepsAccepted = [...opening.stepsAccepted, step];
 
-			// Write #1 — the spend AND the chain: the reservation stays pending but durably
-			// marked spent, the chain exists (phase open, no session yet), and the lock is
-			// held. The consume and the session belong to section 2, AFTER the snapshot reads
-			// (a failed snapshot fails the open, and the code stays spent).
+			// The chain, the lock and the reservation (still pending, marked used) in one write. The
+			// consume and the session belong to section 2, AFTER the snapshot reads (a failed
+			// snapshot fails the open, and the code stays spent).
 			try {
-				this.store.write({ ...state, reservation: spent, scrubs: { ...state.scrubs, [r2.scrubId]: record } });
+				this.store.write({ ...approved.state, scrubs: { ...approved.state.scrubs, [record.scrubId]: record } });
 			} catch (err) {
-				// No nested store.run here (it would deadlock on the mutex): burn in-process,
-				// throw, and void from OUTSIDE the section (the caller's catch does it).
-				this.burned.add(r2.id);
 				throw new ScrubRefusal(
-					`the code was spent, but the spend could not be recorded (${errMessage(err)}) — every consume of this reservation is refused; reserve again`,
-					{ scrub: context, ...(otpAudit ? { otp: otpAudit } : {}) }
+					`the open's write failed (${errMessage(err)}) — the code's spend IS recorded, so this reservation can never be consumed; reserve again`,
+					{ scrub: context, otp: approved.otpAudit }
 				);
 			}
 			return {
 				record,
-				chain,
-				firstOpen: chain.sessions.length === 0,
+				chain: opening,
+				firstOpen: opening.sessions.length === 0,
 				acquired,
-				otpAudit,
-				context: { ...context, chain: chain.oldName, target: `${fullName} (id ${chain.oldId})` }
+				otpAudit: approved.otpAudit,
+				context: { ...context, chain: opening.oldName, target: `${fullName} (id ${opening.oldId})` }
 			};
 		});
 	}
@@ -4132,23 +4135,34 @@ export class ScrubService implements ScrubVerbs {
 			const state = this.mustRead();
 			const now = this.effectiveNow(state);
 			const r2 = state.reservation;
-			if (!r2 || r2.id !== r.id)
+			const run = this.running.get(r.id);
+			// A repeated call can clear this reservation while the open runs ("already spent" voids
+			// it). The open goes on without it while the slot is still empty and nobody called
+			// `cancel`; with the slot taken by someone else, or after a `cancel`, it refuses.
+			const clearedByRepeat = r2 === null && run !== undefined && !run.cancelled;
+			if (!clearedByRepeat && (!r2 || r2.id !== r.id))
 				throw new ScrubRefusal("no reservation is pending — it cleared while the snapshot ran; the code is spent and the open failed", {
-					scrub: context
+					scrub: context,
+					otp: section1.otpAudit
 				});
-			if (r2.spentAt === undefined) this.voidHere(state, "the reservation's spend record vanished — refusing fail closed", context);
+			if (r2 && r2.spentAt === undefined)
+				this.voidHere(state, "the reservation's spend record vanished — refusing fail closed", context, section1.otpAudit);
 			// The reservation is the same one section 1 spent (checked above); the open kind
 			// is pinned by the state the reserve wrote.
-			if (r2.kind !== "open")
-				throw new ScrubRefusal("the pending reservation is not an open one — refusing fail closed", { scrub: context });
-			const openR2 = r2;
+			if (r2 && r2.kind !== "open")
+				throw new ScrubRefusal("the pending reservation is not an open one — refusing fail closed", {
+					scrub: context,
+					otp: section1.otpAudit
+				});
+			const openR2 = r2 ?? r;
 			const scrub = state.scrubs[section1.record.scrubId];
 			if (!scrub)
 				throw new ScrubRefusal("the scrub's record vanished while the section ran — refusing fail closed", {
-					scrub: { action: "reserve" }
+					scrub: { action: "reserve" },
+					otp: section1.otpAudit
 				});
 			const chain = this.findUnfinishedChain(scrub.chains, (c) => c.oldId === section1.chain.oldId);
-			if (!chain) throw new ScrubRefusal("the chain vanished while the snapshot ran", { scrub: context });
+			if (!chain) throw new ScrubRefusal("the chain vanished while the snapshot ran", { scrub: context, otp: section1.otpAudit });
 			// One durable write covers the consume and the open (design #291 §3b): reservation
 			// gone, cooldown started, session + snapshot + phase persisted.
 			// A continuation supersedes the chain's earlier sessions (round-3 item 2): the new
@@ -4243,48 +4257,141 @@ export class ScrubService implements ScrubVerbs {
 	}
 
 	/**
-	 * Spend the consuming call's code (design #291 §2): one from the SCRUB seed, spent at
-	 * once. A refusal voids the reservation (a short section) and carries the gate's audit
-	 * fields onto the row.
+	 * The one place an approval is used (#383, #403): inside one locked section, every check
+	 * on the saved state, then the approval is saved as used, then the code is checked. There
+	 * is no await between the steps, so nothing else can run in between. `session_open`,
+	 * `repo_delete`, `npm_ack` and `batch_approve` all go through it.
+	 *
+	 * - The reservation must be this one, not used, not expired, and match the kind, the user,
+	 *   the connection, the session name and the token.
+	 * - `check` is the action's own checks on the same state. Its `refuse` voids the reservation:
+	 *   no code was checked, so nothing was spent.
+	 * - The "used" mark is saved first. If that fails the code is not checked (`ApprovalNotSaved`;
+	 *   the caller voids the reservation from outside the section).
+	 * - A refused code voids the reservation and carries the gate's audit fields.
+	 *
+	 * It returns the state as it is now (read again, after the code check) and the code's result,
+	 * which every refusal after this point has to carry.
 	 */
-	private async authorizeConsuming(
-		reservationId: string,
-		context: ScrubAudit,
-		tool: string,
-		otp: unknown,
-		user: string,
-		notBefore: number
-	): Promise<OtpAudit> {
+	private useApproval(a: {
+		reservationId: string;
+		kind: ScrubReservation["kind"];
+		/** The text after "reservation <id> is a <kind> reservation, " when the kind is wrong. */
+		wrongKind: string;
+		caller: Caller;
+		sessionName: string;
+		tokenHash: string;
+		tool: string;
+		otp: unknown;
+		context: ScrubAudit;
+		check?: (state: ScrubState, reservation: ScrubReservation, refuse: (message: string) => never) => void;
+		/** Keep the reservation in `running` under this entry until the caller removes it (a call that goes on after this section). */
+		running?: { cancelled: boolean };
+	}): { state: ScrubState; reservation: ScrubReservation; otpAudit: OtpAudit } {
+		let state = this.mustRead();
+		const r2 = state.reservation;
+		if (!r2 || r2.id !== a.reservationId)
+			throw new ScrubRefusal("no reservation is pending — it cleared while the checks ran; nothing was spent", { scrub: a.context });
+		const refuse = (message: string, otpAudit?: OtpAudit): never => this.voidHere(state, message, a.context, otpAudit);
+		if (r2.spentAt !== undefined)
+			refuse("this reservation's code was already spent (an earlier open failed after the spend); reserve again");
+		const now = this.effectiveNow(state);
+		if (Date.parse(r2.expiresAt) <= now) {
+			this.lapse(state);
+			throw new ScrubRefusal(`The reservation expired at ${r2.expiresAt}. The code was not checked. Reserve again.`, { scrub: a.context });
+		}
+		if (r2.kind !== a.kind) refuse(`reservation ${r2.id} is a ${r2.kind} reservation, ${a.wrongKind}`);
+		if (a.caller.user !== r2.agent) refuse(`the reservation belongs to agent ${r2.agent}, not ${a.caller.user}`);
+		if (!a.caller.connection || a.caller.connection !== r2.connectionId)
+			refuse(
+				"the reservation is bound to the connection that reserved it — a reconnect or another session cannot consume it; recover it with pending + cancel"
+			);
+		if (a.sessionName !== r2.session)
+			refuse(`the session name does not match the reservation — the reserve was made for "${r2.session}" (self-reported)`);
+		if (r2.tokenHash !== a.tokenHash) refuse("the scrub token does not match the pending reservation");
+		a.check?.(state, r2, refuse);
+		// The approval is used from here: saved before the code is checked, so a code that was
+		// accepted can never be used a second time, whatever happens to the rest of the call.
+		const spent: ScrubReservation = { ...r2, spentAt: iso(now) };
 		try {
-			return this.authorizeOnce(tool, otp, user, notBefore);
+			this.store.write({ ...state, reservation: spent });
 		} catch (err) {
-			// Busy: the code was not looked at, so the reservation stays and the code is sent again.
-			if (err instanceof OtpRefusal && err.busy) throw new ScrubRefusal(err.message, { scrub: context, otp: err.audit });
-			await this.voidAndRefuse(
-				reservationId,
-				`the code was refused: ${errMessage(err)}`,
-				context,
-				err instanceof OtpRefusal ? err.audit : undefined
+			throw new ApprovalNotSaved(
+				`The approval could not be marked as used (${errMessage(err)}), so the code was not checked. Reserve again.`,
+				{ scrub: a.context }
 			);
 		}
-		// Unreachable: voidAndRefuse always throws.
-		throw new Error("unreachable");
+		state = this.mustRead();
+		let otpAudit: OtpAudit;
+		try {
+			otpAudit = this.authorizeOnce(a.tool, a.otp, a.caller.user, Date.parse(r2.createdAt));
+		} catch (err) {
+			// Busy: the code was not looked at, so the reservation stays and the code is sent again. The
+			// used mark is taken back for that (still inside the same section).
+			if (err instanceof OtpRefusal && err.busy) {
+				try {
+					this.store.write({ ...state, reservation: r2 });
+				} catch (writeErr) {
+					return refuse(
+						`${err.message} The used mark could not be taken back (${errMessage(writeErr)}), so this reservation can't be used again.`,
+						err.audit
+					);
+				}
+				throw new ScrubRefusal(err.message, { scrub: a.context, otp: err.audit });
+			}
+			return refuse(`the code was refused: ${errMessage(err)}`, err instanceof OtpRefusal ? err.audit : undefined);
+		}
+		if (a.running) this.running.set(r2.id, a.running);
+		return { state: this.mustRead(), reservation: spent, otpAudit };
+	}
+
+	/**
+	 * An approval that could not be marked as used checked no code: void its reservation from
+	 * outside the section (a nested section would deadlock), and let the refusal through.
+	 */
+	private async voidIfUnsaved<T>(reservationId: string, run: () => Promise<T>): Promise<T> {
+		try {
+			return await run();
+		} catch (err) {
+			if (err instanceof ApprovalNotSaved) {
+				const voided = await this.voidReservation(reservationId).catch(() => false);
+				if (!voided)
+					console.error(`gh-broker: the reservation ${reservationId} could not be voided after its approval could not be marked as used`);
+			}
+			throw err;
+		}
+	}
+
+	/**
+	 * The start of a consuming call, before any read: an expired reservation is lapsed through the
+	 * existing `lapse` (the slot frees exactly as it does for an open) and refused. Nothing is
+	 * written outside the section, and nothing when the reservation is not past its expiry.
+	 */
+	private async refuseIfExpired(state: ScrubState, r: ScrubReservation, context: ScrubAudit): Promise<void> {
+		if (Date.parse(r.expiresAt) > this.effectiveNow(state)) return;
+		await this.store.run(() => {
+			const fresh = this.mustRead();
+			if (fresh.reservation?.id === r.id) this.lapse(fresh);
+		});
+		throw new ScrubRefusal(`The reservation expired at ${r.expiresAt}. The code was not checked. Reserve again.`, { scrub: context });
 	}
 
 	/**
 	 * Run one GitHub read for an open, OUTSIDE the store mutex; a failure voids the
-	 * reservation (a short section, never across I/O) and refuses.
+	 * reservation (a short section, never across I/O) and refuses. After the code was used the
+	 * refusal carries the code's result.
 	 */
 	private async readForOpen<T>(
 		reservationId: string,
 		context: ScrubAudit,
 		read: () => Promise<T>,
-		message: (err: string) => string
+		message: (err: string) => string,
+		otpAudit?: OtpAudit
 	): Promise<T> {
 		try {
 			return await read();
 		} catch (err) {
-			await this.voidAndRefuse(reservationId, message(errMessage(err)), context);
+			await this.voidAndRefuse(reservationId, message(errMessage(err)), context, otpAudit);
 		}
 		// Unreachable: voidAndRefuse always throws.
 		throw new Error("unreachable");
@@ -5070,8 +5177,9 @@ export class ScrubService implements ScrubVerbs {
 		};
 		const refuse: (message: string, otpAudit?: OtpAudit) => Promise<never> = (message, otpAudit) =>
 			this.voidAndRefuse(r.id, message, context, otpAudit);
-		if (this.burned.has(r.id) || r.spentAt !== undefined)
+		if (r.spentAt !== undefined)
 			return refuse("this reservation's code was already spent (an earlier open failed after the spend); reserve again");
+		await this.refuseIfExpired(pre.state, r, context);
 		if (r.kind !== "delete")
 			return refuse(`reservation ${r.id} is a ${r.kind} reservation, not a delete one — a delete code never opens or acks`);
 		if (caller.user !== r.agent) return refuse(`the reservation belongs to agent ${r.agent}, not ${caller.user}`);
@@ -5244,190 +5352,246 @@ export class ScrubService implements ScrubVerbs {
 				);
 			}
 		}
-		// The code, then `attempted` (one durable write), then the TOCTOU re-check, then the
-		// DELETE, then `confirmed` (the consume rides on it).
-		// PC (design #291 §4c): the halt check runs before the code (a halt recorded since
-		// the reserve blocks the consume and voids it).
-		if (this.isHalted(chain)) await this.voidAndRefuse(r.id, `the chain is halted: ${this.haltReason(chain)} — nothing was spent`, context);
-		const otpAudit = await this.authorizeConsuming(r.id, context, "repo_delete", otp, caller.user, Date.parse(r.createdAt));
-		await this.store.run(() => {
-			const state = this.mustRead();
-			const r2 = state.reservation;
-			if (!r2 || r2.id !== r.id)
-				throw new ScrubRefusal("no reservation is pending — it cleared while the checks ran; nothing was spent", { scrub: context });
-			if (r2.spentAt !== undefined || this.burned.has(r2.id))
-				this.voidHere(state, "this reservation's code was already spent (an earlier open failed after the spend); reserve again", context);
-			const scrub2 = state.scrubs[scrub.scrubId];
-			if (!scrub2)
-				throw new ScrubRefusal("the scrub's record vanished while the section ran — refusing fail closed", {
-					scrub: { action: "reserve" }
-				});
-			const chain2 = this.findUnfinishedChain(scrub2.chains, (c) => c.oldId === r.repoId);
-			if (!chain2 || chain2.phase !== "moved-out")
-				throw new ScrubRefusal("the chain is not in the moved-out phase anymore", { scrub: context });
-			// Should-fix 2: the section re-checks what the pre-read chain check saw — a
-			// halt landing while the code was spent, or an already-attempted record, refuses
-			// here inside the section.
-			if (this.isHalted(chain2)) this.voidHere(state, `the chain is halted: ${this.haltReason(chain2)} — nothing was spent`, context);
-			// The attempted check matches the draw path's second-record guard — EXCEPT the
-			// §3b crash-path retry, which legitimately re-records `attempted` for its own
-			// delete; the exemption covers exactly that retry (the same attempted value the
-			// pre-read chain carried into the crash path).
-			if (chain2.delete.attempted !== null && !(crashRetry && chain2.delete.attempted === chain.delete.attempted))
-				this.voidHere(state, "the chain's delete is already attempted — the attempted write refuses a second record", context);
-			const spent: ScrubReservation = { ...r2, spentAt: iso(this.now()) };
-			this.store.write({
-				...state,
-				reservation: spent,
-				scrubs: {
-					...state.scrubs,
-					[scrub.scrubId]: {
-						...scrub2,
-						chains: scrub2.chains.map((c) =>
-							this.isLiveChain(c) && c.oldId === r.repoId
-								? { ...c, delete: { attempted: iso(this.now()), confirmed: c.delete.confirmed, retries: c.delete.retries } }
-								: c
-						)
+		// Every check on the saved state, then the approval is used, then the code is checked (one
+		// section). `attempted` follows in a second one, then the TOCTOU re-check, the DELETE and
+		// `confirmed` (the consume rides on it).
+		const run = { cancelled: false };
+		const approved = await this.voidIfUnsaved(r.id, () =>
+			this.store.run(() =>
+				this.useApproval({
+					reservationId: r.id,
+					kind: "delete",
+					wrongKind: "not a delete one — a delete code never opens or acks",
+					caller,
+					sessionName,
+					tokenHash,
+					tool: "repo_delete",
+					otp,
+					context,
+					running: run,
+					check: (state: ScrubState, _r2: ScrubReservation, refuseHere: (message: string) => never): void => {
+						const scrub2 = state.scrubs[scrub.scrubId];
+						if (!scrub2)
+							throw new ScrubRefusal("the scrub's record vanished while the section ran — refusing fail closed", {
+								scrub: { action: "reserve" }
+							});
+						const chain2 = this.findUnfinishedChain(scrub2.chains, (c) => c.oldId === r.repoId);
+						if (!chain2 || chain2.phase !== "moved-out")
+							throw new ScrubRefusal("the chain is not in the moved-out phase anymore", { scrub: context });
+						// A halt landing during the reads, or an attempted record that is not the one
+						// this call saw, costs no code.
+						if (this.isHalted(chain2)) refuseHere(`the chain is halted: ${this.haltReason(chain2)} — nothing was spent`);
+						// The attempted check matches the draw path's second-record guard — EXCEPT the
+						// §3b crash-path retry, which legitimately re-records `attempted` for its own
+						// delete; the exemption covers exactly that retry (the same attempted value the
+						// pre-read chain carried into the crash path).
+						if (chain2.delete.attempted !== null && !(crashRetry && chain2.delete.attempted === chain.delete.attempted))
+							refuseHere("the chain's delete is already attempted — the attempted write refuses a second record");
 					}
-				}
-			});
-		});
-		// The crash point: the delete is on disk as `attempted`, the call has not run.
-		await crashPoint("delete-attempted");
-		// The write slot is taken BEFORE the TOCTOU re-check: the re-check reads and the
-		// DELETE share one slot, so a slow read cannot give the slot away between them.
-		await this.pacer.acquire();
-		// The TOCTOU re-check: the id, the issue count and maxNumber, again (design #291 §5).
-		const tocIdentity = await this.readForOpen(
-			r.id,
-			context,
-			() => github.identity(fullName),
-			(err) => `the TOCTOU re-check failed (${err})`
+				})
+			)
 		);
-		if (!tocIdentity || tocIdentity.id !== r.repoId)
-			return refuse(`the live repo is not the reserved id ${r.repoId} anymore — the TOCTOU re-check refuses the delete`);
-		const tocIssues = await this.readForOpen(
-			r.id,
-			context,
-			() => github.allIssues(fullName),
-			(err) => `the TOCTOU issue count failed (${err})`
-		);
-		if (tocIssues.count > 0) return refuse(`the repo gained issue(s) since the checks — the TOCTOU re-check refuses the delete`);
-		const tocMax = await this.readForOpen(
-			r.id,
-			context,
-			() => github.maxIssueNumber(fullName),
-			(err) => `the TOCTOU maxNumber failed (${err})`
-		);
-		if (tocMax > chain.maxNumber)
-			return refuse(`the repo's highest number grew to ${tocMax} since the reserve — the TOCTOU re-check refuses the delete`);
-		// The DELETE is addressed by the id-resolved CURRENT name: the id is the identity,
-		// and the name may have moved since the checks. If the id is already gone here, the
-		// repo was deleted out from under us — the crash recovery (the reserve) confirms it.
-		const dest = await this.readForOpen(
-			r.id,
-			context,
-			() => github.identity(fullName),
-			(err) => `the repo's current name could not be resolved (${err})`
-		);
-		if (!dest || dest.id !== r.repoId)
-			return refuse(`the repo (id ${r.repoId}) is gone before the delete — the crash recovery confirms it; the next step is repo_create`);
+		const otpAudit = approved.otpAudit;
+		// After the code was used every refusal carries its result.
+		const refuseUsed = (message: string): Promise<never> => this.voidAndRefuse(r.id, message, context, otpAudit);
 		try {
-			await github.repoDelete(dest.fullName);
-		} catch (err) {
-			// A 404 on the DELETE is NOT confirmation on its own: the record confirms only
-			// when the repo with the old id is really gone.
-			const gone = await this.readForOpen(
+			await this.store.run(() => {
+				const state = this.mustRead();
+				const r2 = state.reservation;
+				if (!r2 || r2.id !== r.id)
+					throw new ScrubRefusal("the reservation cleared after its code was used; nothing was deleted and nothing is recorded as sent", {
+						scrub: context,
+						otp: otpAudit
+					});
+				const scrub2 = state.scrubs[scrub.scrubId];
+				if (!scrub2)
+					throw new ScrubRefusal("the scrub's record vanished while the section ran — refusing fail closed", {
+						scrub: { action: "reserve" },
+						otp: otpAudit
+					});
+				const chain2 = this.findUnfinishedChain(scrub2.chains, (c) => c.oldId === r.repoId);
+				if (!chain2 || chain2.phase !== "moved-out")
+					throw new ScrubRefusal("the chain is not in the moved-out phase anymore", { scrub: context, otp: otpAudit });
+				// The code was used, so these refusals carry its result and don't say that nothing
+				// was spent. What the call saw of `attempted` was taken before the code was checked.
+				if (this.isHalted(chain2))
+					this.voidHere(
+						state,
+						`the chain is halted: ${this.haltReason(chain2)}. The code was used; nothing was deleted.`,
+						context,
+						otpAudit
+					);
+				if (chain2.delete.attempted !== null && !(crashRetry && chain2.delete.attempted === chain.delete.attempted))
+					this.voidHere(
+						state,
+						"the chain's delete is already attempted — the attempted write refuses a second record. The code was used; nothing was deleted.",
+						context,
+						otpAudit
+					);
+				this.store.write({
+					...state,
+					scrubs: {
+						...state.scrubs,
+						[scrub.scrubId]: {
+							...scrub2,
+							chains: scrub2.chains.map((c) =>
+								this.isLiveChain(c) && c.oldId === r.repoId
+									? { ...c, delete: { attempted: iso(this.now()), confirmed: c.delete.confirmed, retries: c.delete.retries } }
+									: c
+							)
+						}
+					}
+				});
+			});
+			// The crash point: the delete is on disk as `attempted`, the call has not run.
+			await crashPoint("delete-attempted");
+			// The write slot is taken BEFORE the TOCTOU re-check: the re-check reads and the
+			// DELETE share one slot, so a slow read cannot give the slot away between them.
+			await this.pacer.acquire();
+			// The TOCTOU re-check: the id, the issue count and maxNumber, again (design #291 §5).
+			const tocIdentity = await this.readForOpen(
 				r.id,
 				context,
 				() => github.identity(fullName),
-				(err) => `the delete's follow-up read failed (${err})`
+				(err) => `the TOCTOU re-check failed (${err})`,
+				otpAudit
 			);
-			// M-E (round 4): only a 404 confirms here — a different id at the name means the
-			// delete's outcome is not settled (the old repo may live renamed).
-			if (!gone) {
-				// The name is gone: the goal state is reached, the record confirms below.
-			} else if (gone.id !== r.repoId) {
-				throw new ScrubRefusal(
-					`a different repo (id ${gone.id}) sits at ${fullName} — the delete's outcome is not settled; the record stays attempted. Remove the repo at the name, or retire the chain.`,
-					{ scrub: context }
-				);
-			} else {
-				// The repo is still there — that is itself the proof nothing was written,
-				// whatever the error looked like. The record stays attempted; the one retry
-				// (a fresh reserve) or the crash recovery settles it.
-				return refuse(`the delete failed (${errMessage(err)}) — the repo is still there, nothing was written`);
-			}
-		}
-		// The crash point: GitHub answered the delete, the `confirmed` record has not run.
-		await crashPoint("delete-confirmed");
-		// Round-DC (step 5's follow-up): the listing can lag just after a delete, so the
-		// record confirms only once the old id is absent from the owner's complete repo
-		// list, after a short wait. Until then the record stays attempted.
-		await this.sleep(2_000); // the design's "short wait": a delete can lag the list a moment
-		const followUp = await this.ownerListHas(
-			r.owner,
-			r.repoId,
-			scrub.chains.find((c) => this.isLiveChain(c) && c.oldId === r.repoId)?.ownerType
-		);
-		if (!(followUp.complete && !followUp.present)) {
-			// The list still shows the old id (lag), or could not be shown complete: the
-			// record stays attempted, the reservation voids, and a fresh reserve's crash
-			// read re-checks.
-			await this.voidAndRefuse(
+			if (!tocIdentity || tocIdentity.id !== r.repoId)
+				return refuseUsed(`the live repo is not the reserved id ${r.repoId} anymore — the TOCTOU re-check refuses the delete`);
+			const tocIssues = await this.readForOpen(
 				r.id,
-				// Round-14 item 2: the id hit here is the JUST-DELETED repo (the listing can
-				// lag), so the round-13 wording ("reserve again under <name> — the design's
-				// one retry") would be wrong: it is not a retry, and the original no longer
-				// exists. The current name is not passed, so the round-12 wording stands.
-				`the delete landed, but ${this.unconfirmedDeleteWhy(followUp.present, followUp.complete, followUp.capHit)}`,
-				context
+				context,
+				() => github.allIssues(fullName),
+				(err) => `the TOCTOU issue count failed (${err})`,
+				otpAudit
 			);
-		}
-		await this.store.run(() => {
-			const state = this.mustRead();
-			const scrub2 = state.scrubs[scrub.scrubId];
-			if (!scrub2)
-				throw new ScrubRefusal("the scrub's record vanished while the section ran — refusing fail closed", {
-					scrub: { action: "reserve" }
-				});
-			const chain2 = this.findUnfinishedChain(scrub2.chains, (c) => c.oldId === r.repoId);
-			if (!chain2) throw new ScrubRefusal("the chain vanished while the delete ran", { scrub: context });
-			// The final write re-checks the phase under the mutex: a delete confirms only on
-			// a moved-out chain (an abort that got past its own guards cannot have moved it).
-			if (chain2.phase !== "moved-out")
-				throw new ScrubRefusal(
-					`the chain is not in the moved-out phase anymore (it is ${chain2.phase}) — the delete's record does not confirm`,
-					{
-						scrub: context
-					}
+			if (tocIssues.count > 0) return refuseUsed(`the repo gained issue(s) since the checks — the TOCTOU re-check refuses the delete`);
+			const tocMax = await this.readForOpen(
+				r.id,
+				context,
+				() => github.maxIssueNumber(fullName),
+				(err) => `the TOCTOU maxNumber failed (${err})`,
+				otpAudit
+			);
+			if (tocMax > chain.maxNumber)
+				return refuseUsed(`the repo's highest number grew to ${tocMax} since the reserve — the TOCTOU re-check refuses the delete`);
+			// The DELETE is addressed by the id-resolved CURRENT name: the id is the identity,
+			// and the name may have moved since the checks. If the id is already gone here, the
+			// repo was deleted out from under us — the crash recovery (the reserve) confirms it.
+			const dest = await this.readForOpen(
+				r.id,
+				context,
+				() => github.identity(fullName),
+				(err) => `the repo's current name could not be resolved (${err})`,
+				otpAudit
+			);
+			if (!dest || dest.id !== r.repoId)
+				return refuseUsed(
+					`the repo (id ${r.repoId}) is gone before the delete — the crash recovery confirms it; the next step is repo_create`
 				);
-			this.store.write({
-				...state,
-				reservation: null,
-				cooldownUntilMs: this.effectiveNow(state) + this.limits.cooldownSeconds * 1000,
-				scrubs: {
-					...state.scrubs,
-					[scrub.scrubId]: {
-						...scrub2,
-						chains: scrub2.chains.map((c) =>
-							this.isLiveChain(c) && c.oldId === r.repoId
-								? {
-										...c,
-										phase: "deleted",
-										delete: { attempted: c.delete.attempted, confirmed: iso(this.now()), retries: c.delete.retries }
-									}
-								: c
-						)
-					}
+			try {
+				await github.repoDelete(dest.fullName);
+			} catch (err) {
+				// A 404 on the DELETE is NOT confirmation on its own: the record confirms only
+				// when the repo with the old id is really gone.
+				const gone = await this.readForOpen(
+					r.id,
+					context,
+					() => github.identity(fullName),
+					(err) => `the delete's follow-up read failed (${err})`,
+					otpAudit
+				);
+				// M-E (round 4): only a 404 confirms here — a different id at the name means the
+				// delete's outcome is not settled (the old repo may live renamed).
+				if (!gone) {
+					// The name is gone: the goal state is reached, the record confirms below.
+				} else if (gone.id !== r.repoId) {
+					throw new ScrubRefusal(
+						`a different repo (id ${gone.id}) sits at ${fullName} — the delete's outcome is not settled; the record stays attempted. Remove the repo at the name, or retire the chain.`,
+						{ scrub: context, otp: otpAudit }
+					);
+				} else {
+					// The repo is still there — that is itself the proof nothing was written,
+					// whatever the error looked like. The record stays attempted; the one retry
+					// (a fresh reserve) or the crash recovery settles it.
+					return refuseUsed(`the delete failed (${errMessage(err)}) — the repo is still there, nothing was written`);
 				}
+			}
+			// The crash point: GitHub answered the delete, the `confirmed` record has not run.
+			await crashPoint("delete-confirmed");
+			// Round-DC (step 5's follow-up): the listing can lag just after a delete, so the
+			// record confirms only once the old id is absent from the owner's complete repo
+			// list, after a short wait. Until then the record stays attempted.
+			await this.sleep(2_000); // the design's "short wait": a delete can lag the list a moment
+			const followUp = await this.ownerListHas(
+				r.owner,
+				r.repoId,
+				scrub.chains.find((c) => this.isLiveChain(c) && c.oldId === r.repoId)?.ownerType
+			);
+			if (!(followUp.complete && !followUp.present)) {
+				// The list still shows the old id (lag), or could not be shown complete: the
+				// record stays attempted, the reservation voids, and a fresh reserve's crash
+				// read re-checks.
+				await this.voidAndRefuse(
+					r.id,
+					// Round-14 item 2: the id hit here is the JUST-DELETED repo (the listing can
+					// lag), so the round-13 wording ("reserve again under <name> — the design's
+					// one retry") would be wrong: it is not a retry, and the original no longer
+					// exists. The current name is not passed, so the round-12 wording stands.
+					`the delete landed, but ${this.unconfirmedDeleteWhy(followUp.present, followUp.complete, followUp.capHit)}`,
+					context,
+					otpAudit
+				);
+			}
+			await this.store.run(() => {
+				const state = this.mustRead();
+				const scrub2 = state.scrubs[scrub.scrubId];
+				if (!scrub2)
+					throw new ScrubRefusal("the scrub's record vanished while the section ran — refusing fail closed", {
+						scrub: { action: "reserve" },
+						otp: otpAudit
+					});
+				const chain2 = this.findUnfinishedChain(scrub2.chains, (c) => c.oldId === r.repoId);
+				if (!chain2) throw new ScrubRefusal("the chain vanished while the delete ran", { scrub: context, otp: otpAudit });
+				// The final write re-checks the phase under the mutex: a delete confirms only on
+				// a moved-out chain (an abort that got past its own guards cannot have moved it).
+				if (chain2.phase !== "moved-out")
+					throw new ScrubRefusal(
+						`the chain is not in the moved-out phase anymore (it is ${chain2.phase}) — the delete's record does not confirm`,
+						{
+							scrub: context,
+							otp: otpAudit
+						}
+					);
+				this.store.write({
+					...state,
+					reservation: null,
+					cooldownUntilMs: this.effectiveNow(state) + this.limits.cooldownSeconds * 1000,
+					scrubs: {
+						...state.scrubs,
+						[scrub.scrubId]: {
+							...scrub2,
+							chains: scrub2.chains.map((c) =>
+								this.isLiveChain(c) && c.oldId === r.repoId
+									? {
+											...c,
+											phase: "deleted",
+											delete: { attempted: c.delete.attempted, confirmed: iso(this.now()), retries: c.delete.retries }
+										}
+									: c
+							)
+						}
+					}
+				});
 			});
-		});
-		return {
-			result: { deleted: fullName, repoId: r.repoId, phase: "deleted" },
-			audit: { ...context, target: `${fullName} (id ${r.repoId})` },
-			otp: otpAudit
-		};
+			return {
+				result: { deleted: fullName, repoId: r.repoId, phase: "deleted" },
+				audit: { ...context, target: `${fullName} (id ${r.repoId})` },
+				otp: otpAudit
+			};
+		} finally {
+			if (this.running.get(r.id) === run) this.running.delete(r.id);
+		}
 	}
 
 	/** `npm_ack` (design #291 §6): record that the repo's npm provenance is acknowledged —
@@ -5466,8 +5630,9 @@ export class ScrubService implements ScrubVerbs {
 		};
 		const refuse: (message: string, otpAudit?: OtpAudit) => Promise<never> = (message, otpAudit) =>
 			this.voidAndRefuse(r.id, message, context, otpAudit);
-		if (this.burned.has(r.id) || r.spentAt !== undefined)
+		if (r.spentAt !== undefined)
 			return refuse("this reservation's code was already spent (an earlier open failed after the spend); reserve again");
+		await this.refuseIfExpired(pre.state, r, context);
 		if (r.kind !== "npm_ack")
 			return refuse(`reservation ${r.id} is a ${r.kind} reservation, not an npm_ack one — an ack code never opens or deletes`);
 		const ackReservation = r;
@@ -5500,42 +5665,67 @@ export class ScrubService implements ScrubVerbs {
 		if (unknownText) return refuse(`the destruction read ${unknownText}, so the set cannot be compared`);
 		if (destructionGrown(r.destructionSet, destruction))
 			return refuse("the destruction set grew since the reserve — reserve again so the user sees the new set");
-		// PC (design #291 §4c): the halt check runs before the code (a halt recorded since
-		// the reserve blocks the consume and voids it).
-		if (this.isHalted(chain)) await this.voidAndRefuse(r.id, `the chain is halted: ${this.haltReason(chain)} — nothing was spent`, context);
-		const otpAudit = await this.authorizeConsuming(r.id, context, "npm_ack", otp, caller.user, Date.parse(r.createdAt));
-		await this.store.run(() => {
-			const state = this.mustRead();
-			const r2 = state.reservation;
-			if (!r2 || r2.id !== r.id)
-				throw new ScrubRefusal("no reservation is pending — it cleared while the checks ran; nothing was spent", { scrub: context });
-			if (r2.spentAt !== undefined || this.burned.has(r2.id))
-				this.voidHere(state, "this reservation's code was already spent (an earlier open failed after the spend); reserve again", context);
-			const scrub2 = state.scrubs[scrub.scrubId];
-			if (!scrub2)
-				throw new ScrubRefusal("the scrub's record vanished while the section ran — refusing fail closed", {
-					scrub: { action: "reserve" }
-				});
-			const chain2 = this.findUnfinishedChain(scrub2.chains, (c) => c.oldId === r.repoId);
-			if (!chain2 || chain2.phase !== "moved-out")
-				throw new ScrubRefusal("the chain is not in the moved-out phase anymore", { scrub: context });
-			this.store.write({
-				...state,
-				reservation: null,
-				cooldownUntilMs: this.effectiveNow(state) + this.limits.cooldownSeconds * 1000,
-				scrubs: {
-					...state.scrubs,
-					[scrub.scrubId]: {
-						...scrub2,
-						chains: scrub2.chains.map((c) =>
-							this.isLiveChain(c) && c.oldId === r.repoId
-								? { ...c, npmAck: { acknowledgedAt: iso(this.now()), packages: [...ackReservation.packages] } }
-								: c
-						)
+		// Every check on the saved state, the approval used and the ack recorded, in one section: a
+		// repeated call can't end it in between. PC (design #291 §4c): a halt recorded since the
+		// reserve costs no code.
+		const otpAudit = await this.voidIfUnsaved(r.id, () =>
+			this.store.run(() => {
+				const approved = this.useApproval({
+					reservationId: r.id,
+					kind: "npm_ack",
+					wrongKind: "not an npm_ack one — an ack code never opens or deletes",
+					caller,
+					sessionName,
+					tokenHash,
+					tool: "npm_ack",
+					otp,
+					context,
+					check: (state: ScrubState, _r2: ScrubReservation, refuseHere: (message: string) => never): void => {
+						const scrub2 = state.scrubs[scrub.scrubId];
+						if (!scrub2)
+							throw new ScrubRefusal("the scrub's record vanished while the section ran — refusing fail closed", {
+								scrub: { action: "reserve" }
+							});
+						const chain2 = this.findUnfinishedChain(scrub2.chains, (c) => c.oldId === r.repoId);
+						if (!chain2 || chain2.phase !== "moved-out")
+							throw new ScrubRefusal("the chain is not in the moved-out phase anymore", { scrub: context });
+						if (this.isHalted(chain2)) refuseHere(`the chain is halted: ${this.haltReason(chain2)} — nothing was spent`);
+						if (chain2.npmAck !== null) refuseHere("the npm ack is already recorded");
 					}
+				});
+				const state = approved.state;
+				const scrub2 = state.scrubs[scrub.scrubId];
+				if (!scrub2)
+					throw new ScrubRefusal("the scrub's record vanished while the section ran — refusing fail closed", {
+						scrub: { action: "reserve" },
+						otp: approved.otpAudit
+					});
+				try {
+					this.store.write({
+						...state,
+						reservation: null,
+						cooldownUntilMs: this.effectiveNow(state) + this.limits.cooldownSeconds * 1000,
+						scrubs: {
+							...state.scrubs,
+							[scrub.scrubId]: {
+								...scrub2,
+								chains: scrub2.chains.map((c) =>
+									this.isLiveChain(c) && c.oldId === r.repoId
+										? { ...c, npmAck: { acknowledgedAt: iso(this.now()), packages: [...ackReservation.packages] } }
+										: c
+								)
+							}
+						}
+					});
+				} catch (err) {
+					throw new ScrubRefusal(
+						`the ack could not be recorded (${errMessage(err)}). The code was used and the reservation is spent; reserve again.`,
+						{ scrub: context, otp: approved.otpAudit }
+					);
 				}
-			});
-		});
+				return approved.otpAudit;
+			})
+		);
 		return {
 			result: { acknowledged: `${r.owner}/${r.repo}`, packages: [...ackReservation.packages], phase: "moved-out" },
 			audit: { ...context, target: `${r.owner}/${r.repo} (id ${r.repoId})` },
