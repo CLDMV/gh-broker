@@ -1626,7 +1626,7 @@ export class ScrubService implements ScrubVerbs {
 				this.refuseUnknownDestruction(destruction, `item ${i + 1}: `, { scrub: { action: "reserve" } });
 			}
 			let npmProvenance: boolean | undefined;
-			const itemContext = { scrub: { action: "reserve" } as ScrubAudit };
+			const itemContext: { scrub: ScrubAudit } = { scrub: { action: "reserve" } };
 			const itemPrefix = `item ${i + 1}: `;
 			if (step === "delete")
 				npmProvenance = (await this.readOrRefuse("the npm provenance", itemContext, () => github.npmProvenance(fullName), itemPrefix))
@@ -2358,15 +2358,7 @@ export class ScrubService implements ScrubVerbs {
 			if (scrubRec?.holdingLock === null) {
 				const otherLock = Object.values(pre.state.scrubs).find((s) => s.holdingLock !== null && s.tokenHash !== grant.tokenHash);
 				if (otherLock) return await bucket4(`another scrub (${otherLock.scrubId}) holds the holding lock`);
-				const issues = await drawRead("the holding repo's issue count", () => github.holdingIssues());
-				if (issues > 0) return await bucket4(`the holding repo has at least ${issues} issue(s) — a scrub lock needs a zero-issue holding`);
-				const marker = await drawRead("the holding lock marker", () => github.holdingMarker());
-				if (marker && marker.content.tokenHash !== undefined && marker.content.tokenHash !== grant.tokenHash)
-					return await bucket4(`another scrub (${marker.content.scrubId}) holds the holding lock`);
-				openReads = { issues, marker, maxNumber: 0 };
 			}
-			const maxNumber = await drawRead("the repo's highest number", () => github.maxIssueNumber(item.name));
-			openReads = { issues: openReads?.issues, marker: openReads?.marker, maxNumber };
 		}
 		if (grant.step === "delete") {
 			// The §5 checks, in their own order: the phase, the live session, the snapshot,
@@ -2429,6 +2421,23 @@ export class ScrubService implements ScrubVerbs {
 			if (unknownText) return await bucket4(`${item.name}'s destruction read ${unknownText}, so the set cannot be compared`);
 			if (destructionGrown(item.destructionSet, after)) return await bucket4(`${item.name}'s destruction set has grown since the reserve`);
 		}
+		if (grant.step === "open") {
+			// The open step's reads come last, right before the CAS (session_open's order): an issue put
+			// in holding, or another scrub's marker written, while the destruction set was read is seen.
+			// A failed read refuses here, before anything is drawn.
+			const lockFree = !pre.state.scrubs[grant.scrubId]?.holdingLock;
+			let issues: number | undefined;
+			let marker: OpenReads["marker"];
+			if (lockFree) {
+				issues = await drawRead("the holding repo's issue count", () => github.holdingIssues());
+				if (issues > 0) return await bucket4(`the holding repo has at least ${issues} issue(s) — a scrub lock needs a zero-issue holding`);
+				marker = await drawRead("the holding lock marker", () => github.holdingMarker());
+				if (marker && marker.content.tokenHash !== undefined && marker.content.tokenHash !== grant.tokenHash)
+					return await bucket4(`another scrub (${marker.content.scrubId}) holds the holding lock`);
+			}
+			const maxNumber = await drawRead("the repo's highest number", () => github.maxIssueNumber(item.name));
+			openReads = { issues, marker, maxNumber };
+		}
 		// ---- The CAS: ready → drawn under the store mutex, durably before any upstream
 		// call. Two concurrent draws of one item run the step once.
 		await this.store.run(() => {
@@ -2458,6 +2467,11 @@ export class ScrubService implements ScrubVerbs {
 				throw new ScrubRefusal(`the chain at ${fullName} is in the PC window (create attempted, not proven) — the item is not drawn`, {
 					scrub: context
 				});
+			if (grant.step === "open" && !state.scrubs[grant.scrubId]?.holdingLock && openReads?.issues === undefined)
+				throw new ScrubRefusal(
+					`${fullName}: the lock became free after the holding repo was looked at, and it was not read. Nothing was drawn; the item stays ready, so draw it again.`,
+					{ scrub: context }
+				);
 			if (grant.step === "delete" && (!chainNow || chainNow.phase !== "moved-out"))
 				throw new ScrubRefusal(`the chain at ${fullName} is not in moved-out — the item is not drawn`, { scrub: context });
 			this.store.write({
@@ -2729,14 +2743,17 @@ export class ScrubService implements ScrubVerbs {
 		await this.pacer.acquire();
 		// A read that fails here settles nothing: the record is already attempted, so the refusal
 		// says plainly that nothing was deleted and how to go on.
+		// The way on depends on the chain's retry: a spent one is root's.
+		const retrySpent = (() => {
+			const now = this.store.read();
+			const rec = now.ok ? this.findUnfinishedChain(now.state.scrubs[grant.scrubId]?.chains ?? [], (c) => c.oldId === item.id) : undefined;
+			return (rec?.delete.retries ?? 0) >= 1;
+		})();
+		const tocTail = retrySpent
+			? `Nothing was deleted and the delete stays recorded as attempted. The one retry is already spent, so the way on is root's: check the repo at ${fullName}, then \`sudo gh-broker scrub retire ${item.name}\` if it can't go on.`
+			: "Nothing was deleted and the delete stays recorded as attempted. Reserve the delete again: the one retry covers it.";
 		const tocRead = <T>(what: string, read: () => Promise<T>): Promise<T> =>
-			this.readOrRefuse(
-				what,
-				{ scrub: context },
-				read,
-				"the TOCTOU re-check: ",
-				"Nothing was deleted and the delete stays recorded as attempted. Reserve the delete again: the one retry covers it."
-			);
+			this.readOrRefuse(what, { scrub: context }, read, "the TOCTOU re-check: ", tocTail);
 		const tocIdentity = await tocRead("the repo's identity", () => github.identity(fullName));
 		if (!tocIdentity || tocIdentity.id !== item.id)
 			throw new ScrubRefusal(`the live repo is not the recorded id ${item.id} anymore — the TOCTOU re-check refuses the delete`, {
@@ -5123,11 +5140,12 @@ export class ScrubService implements ScrubVerbs {
 		// (5) npm: a provenance repo needs its ack recorded first — re-read live (M3).
 		if (chain.delete.attempted === null) {
 			const provWhy = this.provenanceRefusal(
-				await this.readForOpen(
-					r.id,
-					context,
+				await this.readOrRefuse(
+					"the npm provenance",
+					{ scrub: context },
 					() => github.npmProvenance(fullName),
-					(err) => `the npm provenance could not be re-read (${err})`
+					"repo_delete: ",
+					"The reservation is still pending and nothing was spent; give the code again."
 				),
 				fullName,
 				chain
@@ -5144,11 +5162,14 @@ export class ScrubService implements ScrubVerbs {
 			// retry; a DIFFERENT id at the name is not a settled delete — the original may
 			// live renamed — so refuse and keep the record attempted (round-5 X1, matching
 			// round-4 M-E).
-			const stillThere = await this.readForOpen(
-				r.id,
-				context,
+			// A read that fails here costs nothing: the reservation stays pending (the one retry is
+			// counted at the reserve, and a void would use it up), so the call can be repeated.
+			const stillThere = await this.readOrRefuse(
+				`the crash check's read of ${fullName}`,
+				{ scrub: context },
 				() => github.identity(fullName),
-				(err) => `the crash check's read of ${fullName} failed (${err})`
+				"repo_delete: ",
+				"The reservation is still pending and nothing was spent; give the code again."
 			);
 			if (stillThere && stillThere.id !== r.repoId)
 				return refuse(
@@ -5159,11 +5180,12 @@ export class ScrubService implements ScrubVerbs {
 				// (round-2 item 1) — a package attested after the ack must not be deleted
 				// unacked. The confirm branch (the repo gone) skips it: nothing is left to ack.
 				const provWhy = this.provenanceRefusal(
-					await this.readForOpen(
-						r.id,
-						context,
+					await this.readOrRefuse(
+						"the npm provenance",
+						{ scrub: context },
 						() => github.npmProvenance(fullName),
-						(err) => `the npm provenance could not be re-read (${err})`
+						"repo_delete: ",
+						"The reservation is still pending and nothing was spent; give the code again."
 					),
 					fullName,
 					chain
@@ -9157,7 +9179,7 @@ export class ScrubService implements ScrubVerbs {
 			marker = await this.gh.holdingMarker();
 		} catch (err) {
 			throw new ScrubRefusal(
-				`the holding lock marker could not be read (${errMessage(err)}). The lock is not released and nothing changed; try again, or ask root to check the marker on the holding repo.`,
+				`the holding lock marker could not be read (${errMessage(err)}). The lock is not released and nothing changed. Fix or delete the SCRUB-LOCK.json file on the holding repo and try again, or ask root to run \`sudo gh-broker scrub lock-clear ${scrub.scrubId}\`.`,
 				{ scrub: context }
 			);
 		}
