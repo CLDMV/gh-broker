@@ -39,7 +39,7 @@ import { join } from "node:path";
 
 const mode = vi.hoisted(() => ({ kind: "full" as "full" | "zero" | "enospc" | "fsync" | "rename" | "ebusy" }));
 /** The paths whose descriptor was fsynced, in order. */
-const synced = vi.hoisted(() => ({ paths: [] as string[], fds: new Map<number, string>() }));
+const synced = vi.hoisted(() => ({ paths: [] as string[], fds: new Map<number, string>(), failDir: null as string | null }));
 
 vi.mock("node:fs", async (importOriginal) => {
 	const real = await importOriginal<typeof import("node:fs")>();
@@ -55,6 +55,8 @@ vi.mock("node:fs", async (importOriginal) => {
 		return real.writeSync(fd, buffer, off, len, position);
 	}) as typeof real.writeSync;
 	const openSync = ((path: any, ...rest: any[]): number => {
+		if (synced.failDir !== null && String(path) === synced.failDir)
+			throw Object.assign(new Error("EACCES: permission denied"), { code: "EACCES" });
 		const fd = (real.openSync as any)(path, ...rest);
 		synced.fds.set(fd, String(path));
 		return fd;
@@ -92,6 +94,7 @@ let dir = "";
 beforeEach(() => {
 	mode.kind = "full";
 	synced.paths.length = 0;
+	synced.failDir = null;
 	dir = mkdtempSync(join(ROOT, "case-"));
 	vi.spyOn(console, "error").mockImplementation(() => {});
 });
@@ -160,6 +163,18 @@ describe("the folder is synced after the rename", () => {
 		synced.paths.length = 0;
 		writeConfigFile(join(dir, "c.json"), { a: 1 }, MY_GROUP, own);
 		expect(synced.paths.at(-1)).toBe(dir);
+	});
+});
+
+describe("a folder sync that fails", () => {
+	it("is reported, and the file is written all the same", () => {
+		const warn = vi.fn();
+		synced.failDir = dir;
+		const p = join(dir, "s.json");
+		writeSecretsFile(p, { a: "b" }, {}, { ...own, warn });
+		expect(readFileSync(p, "utf8")).toContain('"a": "b"');
+		expect(warn).toHaveBeenCalledTimes(1);
+		expect(warn.mock.calls[0]![0]).toContain(`couldn't sync the folder ${dir} (EACCES)`);
 	});
 });
 

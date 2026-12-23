@@ -20,7 +20,7 @@
  * never replaces a newer `.cred`. The disk is a small model.
  */
 import { describe, it, expect } from "vitest";
-import { credentialPlan } from "../src/cli/credentials.ts";
+import { credentialPlan, credentialConflicts, deployedUsesSystemdCreds } from "../src/cli/credentials.ts";
 import { storeSecrets, type StoreSecretsIo } from "../src/cli/store-secrets.ts";
 
 type Disk = {
@@ -197,5 +197,59 @@ describe("storeSecrets on a switch of backend", () => {
 		await storeSecrets({ provider: "systemd-creds", plan: planFor(disk, { credWins: true }), io });
 		expect(calls).toContain("removeLeftovers");
 		expect(calls).not.toContain("removePlaintext");
+	});
+});
+
+describe("a run with a new value that stops at any step", () => {
+	const GIVEN = "GIVEN-R";
+	const start = (from: Disk["config"]): Disk =>
+		from === "file"
+			? {
+					config: "file",
+					plaintext: { "owner-read": "A1", "owner-write": "B1" },
+					creds: { "owner-read": "OLD-CRED", "owner-write": "B1" },
+					dropin: null
+				}
+			: { config: "systemd-creds", plaintext: null, creds: { "owner-read": "A1", "owner-write": "B1" }, dropin: NAMES };
+
+	/** One install run toward `to`, with the value of owner-read given or not. Stops with the way out on a conflict. */
+	async function install(disk: Disk, to: Disk["config"], given: boolean, io: StoreSecretsIo & { setBackend(p: Disk["config"]): void }) {
+		const cliSecrets = given ? { "owner-read": GIVEN } : {};
+		const decrypt = (n: string) => disk.creds[n];
+		const conflicts = credentialConflicts({ needed: NAMES, existingFile: disk.plaintext ?? {}, decrypt, given: (n) => n in cliSecrets });
+		if (conflicts.length > 0) return { stopped: conflicts };
+		io.setBackend(to);
+		const plan = planFor(disk, { cliSecrets, credWins: deployedUsesSystemdCreds({ secrets: { provider: disk.config } }), decrypt });
+		await storeSecrets({ provider: to, plan, io });
+		return { stopped: [] as string[] };
+	}
+
+	it.each([
+		["file", "systemd-creds" as const],
+		["systemd-creds", "file" as const]
+	] as const)("%s to %s: the next run finishes or stops, and the way out finishes it", async (from, to) => {
+		const probe = start(from);
+		const p = make(probe);
+		await install(probe, to, true, p.io);
+		const steps = p.calls.length;
+		expect(steps).toBeGreaterThan(2);
+		for (let k = 1; k <= steps; k++) {
+			const disk = start(from);
+			const first = make(disk, { failAt: k });
+			await expect(install(disk, to, true, first.io)).rejects.toThrow(/stopped at step/);
+			// the next run has no value to give
+			const second = make(disk);
+			const r = await install(disk, to, false, second.io);
+			if (r.stopped.length > 0) {
+				expect(r.stopped.every((n) => NAMES.includes(n))).toBe(true);
+				const third = make(disk);
+				const again = await install(disk, to, true, third.io);
+				expect(again.stopped, `stopped at step ${k}`).toEqual([]);
+			}
+			expect(usable(disk), `stopped at step ${k}`).toBe(true);
+			expect(disk.config, `stopped at step ${k}`).toBe(to);
+			const stored = to === "file" ? disk.plaintext! : disk.creds;
+			expect(stored["owner-read"], `stopped at step ${k}`).toBe(r.stopped.length > 0 ? GIVEN : stored["owner-read"]);
+		}
 	});
 });

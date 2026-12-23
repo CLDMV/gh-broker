@@ -19,7 +19,7 @@
  * costs the plaintext value, which may be the last copy.
  */
 import { describe, it, expect, vi } from "vitest";
-import { credentialPlan, deployedUsesSystemdCreds } from "../src/cli/credentials.ts";
+import { credentialPlan, deployedUsesSystemdCreds, credentialConflicts, conflictMessage, explicitValue } from "../src/cli/credentials.ts";
 
 const NAMES = ["owner-read", "owner-write"];
 
@@ -85,4 +85,88 @@ describe("deployedUsesSystemdCreds", () => {
 		expect(deployedUsesSystemdCreds({ secrets: {} })).toBe(true);
 	});
 	it("file: no", () => expect(deployedUsesSystemdCreds({ secrets: { provider: "file" } })).toBe(false));
+});
+
+describe("credentialConflicts: different values in the plaintext file and in the .cred", () => {
+	const base = {
+		needed: NAMES,
+		existingFile: { "owner-read": "PLAIN-R", "owner-write": "PLAIN-W" } as Record<string, string>,
+		decrypt: (n: string) => ({ "owner-read": "CRED-R", "owner-write": "CRED-W" })[n],
+		given: () => false
+	};
+
+	it("names every credential whose two values differ", () => {
+		expect(credentialConflicts(base)).toEqual(NAMES);
+	});
+
+	it("equal values go through silently", () => {
+		expect(credentialConflicts({ ...base, decrypt: (n) => base.existingFile[n] })).toEqual([]);
+	});
+
+	it("a .cred that can't be decrypted is not different", () => {
+		expect(credentialConflicts({ ...base, decrypt: () => undefined })).toEqual([]);
+		expect(credentialConflicts({ ...base, decrypt: () => null })).toEqual([]);
+	});
+
+	it("a name with only one of the two is not different", () => {
+		expect(credentialConflicts({ ...base, existingFile: {} })).toEqual([]);
+		expect(
+			credentialConflicts({ ...base, existingFile: { "owner-read": "PLAIN-R" }, decrypt: (n) => (n === "owner-write" ? "X" : undefined) })
+		).toEqual([]);
+	});
+
+	it("a name whose value is given again is not compared", () => {
+		expect(credentialConflicts({ ...base, given: (n) => n === "owner-read" })).toEqual(["owner-write"]);
+	});
+
+	it("the message names the credentials and the way out, and holds no value", () => {
+		const msg = conflictMessage(NAMES, "/etc/x/secrets.json");
+		expect(msg).toContain("owner-read, owner-write");
+		expect(msg).toContain("/etc/x/secrets.json");
+		expect(msg).toContain("Nothing was changed.");
+		expect(msg).toContain("--secret owner-read=<token>");
+		expect(msg).toContain("GH_BROKER_SECRET_OWNER_READ");
+		expect(msg).toContain("--secrets-file");
+		for (const v of ["PLAIN-R", "CRED-R", "PLAIN-W", "CRED-W"]) expect(msg).not.toContain(v);
+	});
+});
+
+describe("the way out of a conflict works without a terminal", () => {
+	const existingFile = { "owner-read": "PLAIN-R", "owner-write": "PLAIN-W" };
+	const decrypt = (n: string) => ({ "owner-read": "CRED-R", "owner-write": "CRED-W" })[n];
+
+	it("explicitValue sees --secret, the imported file and the environment", () => {
+		expect(explicitValue("owner-read", { cliSecrets: { "owner-read": "A" }, imported: {}, env: {} })).toBe("A");
+		expect(explicitValue("owner-read", { cliSecrets: {}, imported: { "owner-read": "B" }, env: {} })).toBe("B");
+		expect(explicitValue("owner-read", { cliSecrets: {}, imported: {}, env: { GH_BROKER_SECRET_OWNER_READ: "C" } })).toBe("C");
+		expect(explicitValue("owner-read", { cliSecrets: {}, imported: {}, env: {} })).toBeUndefined();
+	});
+
+	it.each([[true], [false]])("the given value wins over both stores (credWins %s), on the file backend", async (credWins) => {
+		const plan = planFor({ existingFile, decrypt, credWins, cliSecrets: { "owner-read": "GIVEN" } });
+		expect(await plan.storeFile()).toEqual({ "owner-read": "GIVEN", "owner-write": credWins ? "CRED-W" : "PLAIN-W" });
+	});
+
+	it.each([[true], [false]])("the given value wins over both stores (credWins %s), on systemd-creds", async (credWins) => {
+		const plan = planFor({ existingFile, decrypt, credWins, env: { GH_BROKER_SECRET_OWNER_READ: "GIVEN" } });
+		const encrypt = vi.fn();
+		await plan.storeSystemd({ exists: () => true, encrypt });
+		expect(encrypt).toHaveBeenCalledWith("owner-read", "GIVEN");
+	});
+});
+
+describe("log lines", () => {
+	it("a switch to the file says which values came from systemd-creds", async () => {
+		const log = vi.fn();
+		const plan = planFor({ existingFile: {}, credWins: true, decrypt: (n: string) => `V-${n}`, log });
+		await plan.storeFile();
+		expect(log).toHaveBeenCalledWith("  owner-read: migrated from systemd-creds");
+	});
+
+	it("a .cred that can't be read is replaced from the plaintext value, and the log says why", async () => {
+		const log = vi.fn();
+		const plan = planFor({ existingFile: { "owner-read": "P", "owner-write": "P" }, credWins: true, decrypt: () => undefined, log });
+		await plan.storeSystemd({ exists: () => true, encrypt: () => {} });
+		expect(log).toHaveBeenCalledWith("  owner-read: the encrypted credential can't be read; encrypted again from the plaintext file");
+	});
 });
