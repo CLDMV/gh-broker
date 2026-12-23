@@ -183,7 +183,11 @@ describe("the repo variables list", () => {
 		["a variable without a value", { total_count: 1, variables: [{ name: "V" }] }, /has an entry without its name, id or value/],
 		["no variables key", { total_count: 0 }, /did not return an array/],
 		["a bare list", [], /did not return an array/],
-		["a short list", { total_count: 2, variables: [{ name: "V", value: "x" }] }, /gave the same entry twice/]
+		[
+			"a short list",
+			(p: Params) => ({ total_count: 2, variables: Number(p.page ?? 1) === 1 ? [{ name: "V", value: "x" }] : [] }),
+			/gave a total of 2 and 1 entries/
+		]
 	])("%s throws instead of being left out", async (_what, body, pattern) => {
 		await expect(read(body)).rejects.toThrow(pattern);
 	});
