@@ -119,7 +119,12 @@ export const SCRUB_ACTIONS: readonly ScrubActionDecl[] = [
 							owner: { type: "string", description: "the repo owner" },
 							repo: { type: "string", description: "the repo name" },
 							budgets: { type: "object", description: 'step "open": one non-negative integer per budget name, their sum ≤ maxOps' },
-							packages: { type: "array", items: { type: "string" }, description: 'step "npm_ack": the packages the ack covers, non-empty' }
+							packages: {
+								type: "array",
+								items: { type: "string" },
+								description:
+									'step "npm_ack": the packages the ack covers, non-empty, including every package with a provenance-attested version on the registry'
+							}
 						},
 						required: ["owner", "repo"]
 					}

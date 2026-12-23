@@ -59,6 +59,8 @@ interface Variant {
 	refuses?: Json;
 	/** Optional arguments the reads suite also sends, so a read of one can be seen. */
 	optional?: Json;
+	/** Calls the reads suite makes first, on the same harness and the variant's own chain (a pending reservation, say). */
+	prepare?: Json[];
 }
 
 const BATCH_ITEM = { owner: "example-org", repo: "repo" };
@@ -138,7 +140,27 @@ const CASES: Record<string, Variant[]> = {
 	npm_ack: [{ name: "reservation, code, session, token", chain: "none", args: CONSUME, gated: ["otp"] }],
 	session_close: [{ ...ONLY_TOKEN, optional: { repo: "example-org/repo" } }],
 	session_status: [{ name: "no arguments", chain: "none", args: {} }],
-	pending: [{ name: "no arguments", chain: "none", args: {}, optional: { scrubToken: TOKEN } }],
+	pending: [
+		{
+			name: "no arguments",
+			chain: "none",
+			args: {},
+			optional: { scrubToken: TOKEN },
+			// pending reads its token only when a reservation is pending, which one reserve call builds.
+			prepare: [
+				{
+					action: "reserve",
+					kind: "open",
+					owner: "example-org",
+					repo: "repo",
+					session: "sess-1",
+					scrubToken: TOKEN,
+					scrubId: "scrub-1",
+					budgets: {}
+				}
+			]
+		}
+	],
 	repo_create: [ONLY_TOKEN],
 	settings_snapshot: [ONLY_TOKEN],
 	settings_restore: [{ name: "kinds and token", chain: "none", args: { kinds: ["labels"], scrubToken: TOKEN } }],
@@ -231,10 +253,11 @@ const createdChain = () =>
 	});
 
 /** Run one scrub call on a harness holding the given chain; the refusal, or undefined when it ran. */
-async function run(chain: Variant["chain"], args: Json): Promise<Error | undefined> {
+async function run(chain: Variant["chain"], args: Json, prepare: Json[] = []): Promise<Error | undefined> {
 	const chains = chain === "none" ? [] : chain === "created" ? [createdChain()] : undefined;
 	const h = harness(chains ? { chains } : {});
 	try {
+		for (const call of prepare) await h.call(call);
 		await h.call(args);
 		return undefined;
 	} catch (err) {
@@ -343,6 +366,11 @@ describe("what the entries say about the arguments the issue names", () => {
 		expect(props("reserve").packages!.description).toMatch(/every package with a provenance-attested version/);
 	});
 
+	it("reserve batch items say a package list must include every package with provenance", () => {
+		const item = (props("reserve").items as unknown as { items: { properties: Record<string, { description?: string }> } }).items;
+		expect(item.properties.packages!.description).toMatch(/every package with a provenance-attested version/);
+	});
+
 	it("restore_waive describes its kind, item and reason", () => {
 		for (const name of ["kind", "item", "reason"]) expect(props("restore_waive")[name]!.description, name).toBeTruthy();
 	});
@@ -359,10 +387,10 @@ describe("what the entries say about the arguments the issue names", () => {
 });
 
 /** What a comparison of the keys a handler reads with the keys its entry declares finds. */
-function compareReads(declared: string[], read: Set<string>, unreadOk: string[] = []): { undeclared: string[]; unread: string[] } {
+function compareReads(declared: string[], read: Set<string>): { undeclared: string[]; unread: string[] } {
 	return {
 		undeclared: [...read].filter((key) => key !== "action" && !declared.includes(key)).sort(),
-		unread: declared.filter((key) => !read.has(key) && !unreadOk.includes(key)).sort()
+		unread: declared.filter((key) => !read.has(key)).sort()
 	};
 }
 
@@ -389,15 +417,9 @@ async function readsOf(variant: Variant, args: Json): Promise<Set<string>> {
 			return Reflect.ownKeys(target);
 		}
 	});
-	await run(variant.chain === "none" ? "created" : variant.chain, proxy);
+	await run(variant.prepare || variant.chain !== "none" ? variant.chain : "created", proxy, variant.prepare);
 	return read;
 }
-
-/** Declared arguments that are read only in a situation the suite cannot build, and why. */
-const UNREAD_OK: Record<string, string[]> = {
-	// pending reads the token only when a reservation is pending, and the harness cannot seed one.
-	pending: ["scrubToken"]
-};
 
 describe.each(SCRUB_ACTIONS.map((a) => a.action))("the arguments the service reads for %s", (action) => {
 	const variants = CASES[action] ?? [];
@@ -408,11 +430,9 @@ describe.each(SCRUB_ACTIONS.map((a) => a.action))("the arguments the service rea
 		for (const variant of variants)
 			for (const key of await readsOf(variant, { action, ...variant.args, ...variant.optional })) read.add(key);
 		expect(read.has("*"), "a handler enumerates its arguments").toBe(false);
-		const { undeclared, unread } = compareReads(declared, read, UNREAD_OK[action]);
+		const { undeclared, unread } = compareReads(declared, read);
 		expect(undeclared, `${action} reads arguments its entry does not declare`).toEqual([]);
 		expect(unread, `${action} declares arguments it never reads`).toEqual([]);
-		// An exemption has to stay true, so a handler that starts reading one is noticed.
-		for (const key of UNREAD_OK[action] ?? []) expect(read.has(key), `${key} is read now: drop it from UNREAD_OK`).toBe(false);
 	});
 
 	it("are all sent by the cases, so a declared argument cannot go unexercised", () => {
