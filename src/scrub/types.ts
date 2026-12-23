@@ -317,7 +317,7 @@ export interface BatchGrantItem {
 	issueCount?: number;
 	npmProvenance?: boolean;
 	/** `delete`: why the provenance answer is `none` when the registry doesn't know the package. */
-	npmNote?: string;
+	npm?: { note: string };
 	/** `npm_ack`: the package list checked at reserve (§6). */
 	packages?: string[];
 }
@@ -402,7 +402,7 @@ export type ScrubReservation = ReservationCommon &
 				globalShare: number;
 				destructionSet: DestructionSet;
 		  }
-		| { kind: "delete"; issueCount: number; npmProvenance: boolean; npmNote?: string; destructionSet: DestructionSet }
+		| { kind: "delete"; issueCount: number; npmProvenance: boolean; npm?: { note: string }; destructionSet: DestructionSet }
 		| { kind: "npm_ack"; packages: string[]; destructionSet: DestructionSet }
 		| {
 				kind: "batch";
@@ -1013,18 +1013,23 @@ function parseReservation(v: unknown): ScrubReservation | null | undefined {
 	}
 	if (common.kind === "delete") {
 		if (!isCount(v.issueCount) || typeof v.npmProvenance !== "boolean" || !set) return undefined;
-		if (v.npmNote !== undefined && typeof v.npmNote !== "string") return undefined;
+		if (v.npm !== undefined && !parseNpmNote(v.npm)) return undefined;
 		return {
 			...common,
 			kind: "delete",
 			issueCount: v.issueCount,
 			npmProvenance: v.npmProvenance,
-			...(v.npmNote !== undefined ? { npmNote: v.npmNote } : {}),
+			...(v.npm !== undefined ? { npm: { note: parseNpmNote(v.npm)!.note } } : {}),
 			destructionSet: set
 		};
 	}
 	if (!Array.isArray(v.packages) || !v.packages.every((p) => typeof p === "string") || !set) return undefined;
 	return { ...common, kind: "npm_ack", packages: [...v.packages], destructionSet: set };
+}
+
+/** The npm note of a delete reserve: `{ note: text }`, nothing else. */
+function parseNpmNote(v: unknown): { note: string } | undefined {
+	return isObject(v) && typeof v.note === "string" && v.note !== "" ? { note: v.note } : undefined;
 }
 
 /** One batch reservation item's parse (§3c): the recorded id, canonical name and
@@ -1042,7 +1047,7 @@ function parseBatchItemPayload(v: unknown): BatchItemPayload | undefined {
 		return undefined;
 	if (v.issueCount !== undefined && !isCount(v.issueCount)) return undefined;
 	if (v.npmProvenance !== undefined && typeof v.npmProvenance !== "boolean") return undefined;
-	if (v.npmNote !== undefined && typeof v.npmNote !== "string") return undefined;
+	if (v.npm !== undefined && !parseNpmNote(v.npm)) return undefined;
 	if (v.packages !== undefined && (!Array.isArray(v.packages) || !v.packages.every((x) => typeof x === "string"))) return undefined;
 	return {
 		id: v.id,
@@ -1053,7 +1058,7 @@ function parseBatchItemPayload(v: unknown): BatchItemPayload | undefined {
 		...(v.globalShare !== undefined ? { globalShare: v.globalShare } : {}),
 		...(v.issueCount !== undefined ? { issueCount: v.issueCount } : {}),
 		...(v.npmProvenance !== undefined ? { npmProvenance: v.npmProvenance } : {}),
-		...(v.npmNote !== undefined ? { npmNote: v.npmNote } : {}),
+		...(v.npm !== undefined ? { npm: { note: parseNpmNote(v.npm)!.note } } : {}),
 		...(v.packages !== undefined ? { packages: v.packages } : {})
 	};
 }
@@ -1096,7 +1101,7 @@ function parseBatchItem(v: unknown): BatchGrantItem | undefined {
 		return undefined;
 	if (v.issueCount !== undefined && !isCount(v.issueCount)) return undefined;
 	if (v.npmProvenance !== undefined && typeof v.npmProvenance !== "boolean") return undefined;
-	if (v.npmNote !== undefined && typeof v.npmNote !== "string") return undefined;
+	if (v.npm !== undefined && !parseNpmNote(v.npm)) return undefined;
 	if (v.packages !== undefined && (!Array.isArray(v.packages) || !v.packages.every((x) => typeof x === "string"))) return undefined;
 	return {
 		id: v.id,
@@ -1109,7 +1114,7 @@ function parseBatchItem(v: unknown): BatchGrantItem | undefined {
 		...(v.globalShare !== undefined ? { globalShare: v.globalShare } : {}),
 		...(v.issueCount !== undefined ? { issueCount: v.issueCount } : {}),
 		...(v.npmProvenance !== undefined ? { npmProvenance: v.npmProvenance } : {}),
-		...(v.npmNote !== undefined ? { npmNote: v.npmNote } : {}),
+		...(v.npm !== undefined ? { npm: { note: parseNpmNote(v.npm)!.note } } : {}),
 		...(v.packages !== undefined ? { packages: v.packages } : {})
 	};
 }

@@ -101,7 +101,9 @@ const isCount = (value: unknown): value is number => typeof value === "number" &
  * type that is not checked here, and `can_admins_bypass`, are kept as they are. */
 function checkEnvironmentDetail(name: string, detail: unknown): void {
 	const refuse = (why: string): never => {
-		throw new Error(`environment "${name}" ${why} — the snapshot would restore it with less protection`);
+		throw new Error(
+			`environment "${name}" ${why} — the snapshot would restore it with less protection. Fix that environment's setting on the repo first: every open refuses it again until it reads.`
+		);
 	};
 	if (!isRecord(detail)) return refuse("did not read back as an object");
 	if (detail.name === undefined && detail.protection_rules === undefined && detail.deployment_branch_policy === undefined)
@@ -192,7 +194,14 @@ export async function readSnapshot(
 
 	const [labelRead, milestoneRead, webhookRead, collaboratorRead, teamRead] = await Promise.all([
 		listOf(octokit, "GET /repos/{owner}/{repo}/labels", { owner, repo }, { id: (row) => row.name }, opts),
-		listOf(octokit, "GET /repos/{owner}/{repo}/milestones", { owner, repo, state: "all" }, { id: (row) => row.number }, opts),
+		listOf(
+			octokit,
+			"GET /repos/{owner}/{repo}/milestones",
+			{ owner, repo, state: "all" },
+			// The restore names a milestone by its title, so a row needs both.
+			{ id: (row) => (typeof row.title === "string" && row.title !== "" ? row.number : undefined) },
+			opts
+		),
 		listOf(octokit, "GET /repos/{owner}/{repo}/hooks", { owner, repo }, { id: (row) => row.id }, opts),
 		listOf(octokit, "GET /repos/{owner}/{repo}/collaborators", { owner, repo, affiliation: "direct" }, { id: (row) => row.login }, opts),
 		listOf(octokit, "GET /repos/{owner}/{repo}/teams", { owner, repo }, { id: (row) => row.slug }, opts)

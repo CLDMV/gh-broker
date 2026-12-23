@@ -1493,6 +1493,15 @@ async function issueArchiveOf(
 		const counted = data.comments;
 		if (typeof counted !== "number" || !Number.isInteger(counted) || counted < 0)
 			throw new Error(`issue #${number} did not read back with its comment count`);
+		// A label may be a plain string (GitHub's schema allows both forms) or an object with a
+		// name; one that has neither is refused, as the title is: the issue is deleted after.
+		if (!Array.isArray(data.labels)) throw new Error(`issue #${number} did not read back with its labels`);
+		const labels: string[] = [];
+		for (const label of data.labels) {
+			const labelName = typeof label === "string" ? label : isRecord(label) ? label.name : undefined;
+			if (typeof labelName !== "string" || labelName === "") throw new Error(`issue #${number} has a label without a name`);
+			labels.push(labelName);
+		}
 		const walk = await walkList(
 			octokit,
 			commentsRoute,
@@ -1519,7 +1528,7 @@ async function issueArchiveOf(
 		if (new Set(walk.ids).size !== walk.ids.length) return { clean: false as const, why: "gave the same comment twice" };
 		if (comments.length !== counted)
 			return { clean: false as const, why: `GitHub counts ${counted} comments on ${url} but lists ${comments.length}` };
-		return { clean: true as const, data, node: data.node_id, comments, ids: walk.ids };
+		return { clean: true as const, data, node: data.node_id, comments, ids: walk.ids, labels };
 	};
 	let why = "";
 	let mismatched = false;
@@ -1553,10 +1562,7 @@ async function issueArchiveOf(
 			state: typeof data.state === "string" ? data.state : "open",
 			createdAt: typeof data.created_at === "string" ? data.created_at : null,
 			closedAt: typeof data.closed_at === "string" ? data.closed_at : null,
-			// A label may be a plain string (GitHub's schema allows both forms) or an object with a name.
-			labels: Array.isArray(data.labels)
-				? data.labels.map((l) => (typeof l === "string" ? l : isRecord(l) ? String(l.name ?? "") : "")).filter(Boolean)
-				: [],
+			labels: chosen.labels,
 			comments: chosen.comments
 		};
 	}

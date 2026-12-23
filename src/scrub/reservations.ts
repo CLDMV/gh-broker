@@ -501,7 +501,7 @@ export function reserveResult(input: {
 			const counts = destructionSummary(item.destructionSet);
 			const provenance =
 				reservation.step === "delete"
-					? ` — npm provenance: ${item.npmProvenance ? "attested" : "none"}${item.npmNote ? ` [${item.npmNote}]` : ""}`
+					? ` — npm provenance: ${item.npmProvenance ? "attested" : "none"}${item.npm ? ` [${item.npm.note}]` : ""}`
 					: "";
 			return ` — ${counts}${provenance}`;
 		};
@@ -540,7 +540,7 @@ export function reserveResult(input: {
 	if (reservation.kind === "delete") {
 		detail.issueCount = reservation.issueCount;
 		detail.npmProvenance = reservation.npmProvenance;
-		if (reservation.npmNote) detail.npm = { note: reservation.npmNote };
+		if (reservation.npm) detail.npm = { note: reservation.npm.note };
 	}
 	if (reservation.kind === "npm_ack") {
 		detail.packages = [...reservation.packages];
