@@ -20,7 +20,7 @@
  */
 
 import { describe, it, expect, vi, beforeEach, afterEach, afterAll } from "vitest";
-import { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { appendFileSync, chmodSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { execFileSync, spawnSync } from "node:child_process";
 import { dirname, join } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -182,6 +182,25 @@ describe("a line goes into the queue with the change (#384)", () => {
 			// A reset landed since the read: the write is refused.
 			writeScrubFile(h.statePath, { ...read.state, cooldownUntilMs: 7 }, OWNER);
 			expect(() => h.store.write(read.state)).toThrow(/changed since it was last read/);
+		});
+		expect(queued(h)).toEqual(["scrub-1 example-org/repo: outside a section, saved at once"]);
+	});
+
+	// A folder the user can't write to makes the write fail on the disk; root ignores the mode, so the check can't run there.
+	it.skipIf(process.getuid?.() === 0)("19: a write that fails on the disk takes only its own lines with it", async () => {
+		const h = harness({ chains: [walked()] });
+		h.store.queue("scrub-1 example-org/repo: outside a section, saved at once");
+		const dir = dirname(h.statePath);
+		await h.store.run(() => {
+			h.store.queue("scrub-1 example-org/repo: a line for a change that can't be saved");
+			const read = h.store.read();
+			if (!read.ok) throw new Error("unreadable");
+			chmodSync(dir, 0o500);
+			try {
+				expect(() => h.store.write({ ...read.state, cooldownUntilMs: 8 })).toThrow(/could not be saved/);
+			} finally {
+				chmodSync(dir, 0o700);
+			}
 		});
 		expect(queued(h)).toEqual(["scrub-1 example-org/repo: outside a section, saved at once"]);
 	});
