@@ -46,7 +46,7 @@ import type { InstallArgs } from "./install-args.ts";
 import { NPM_SCOPE } from "./install-args.ts";
 import { assertAgentName, DEFAULT_LISTEN } from "./agents.ts";
 import { isNpmPackageName } from "../core/config.ts";
-import { jsonProblem, readProblem } from "../core/json-file.ts";
+import { readJsonFile } from "../core/json-file.ts";
 
 /** Each agent user's extra Claude config folders (absolute paths). */
 export type ClaudeConfigDirs = Record<string, string[]>;
@@ -242,22 +242,12 @@ export function overlayFromFlags(opts: InstallArgs): ConfigLayer {
  * `read` is the file reader (injected so the check is testable). Throws on any problem.
  */
 export function readOperatorConfig(path: string, read: (path: string) => string): ConfigLayer {
-	let text = "";
-	let problem: string | undefined; // what to say; the parser's own message quotes the file and is never passed on
-	try {
-		text = read(path);
-	} catch (err) {
-		problem = readProblem(err);
-	}
 	let raw: unknown;
-	if (problem === undefined) {
-		try {
-			raw = JSON.parse(text);
-		} catch (err) {
-			problem = jsonProblem(text, err);
-		}
+	try {
+		raw = readJsonFile(path, read);
+	} catch (err) {
+		throw new Error(`--config: cannot read/parse ${path}: ${(err as Error).message}`, { cause: err });
 	}
-	if (problem !== undefined) throw new Error(`--config: cannot read/parse ${path}: ${problem}`);
 	if (!isObject(raw)) throw new Error(`--config: ${path} must be a JSON object`);
 	if (raw["tools"] !== undefined) throw new Error("--config: `tools` is the shipped allowlist and cannot be set from a config file");
 	const unknown = Object.keys(raw).filter((k) => !OPERATOR_KEYS.includes(k));

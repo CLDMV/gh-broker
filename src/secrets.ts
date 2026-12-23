@@ -16,7 +16,7 @@
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import type { Config, SecretStore } from "./types.ts";
-import { jsonProblem, readProblem } from "./core/json-file.ts";
+import { readJsonFile } from "./core/json-file.ts";
 import { resolveSecretsPath } from "./paths.ts";
 import { ghcrCredRefs } from "./verbs/ghcr/config.ts";
 
@@ -93,8 +93,11 @@ export function credName(ref: string): string {
  */
 function validateRefs(config: Config, read: (name: string) => string): void {
 	for (const [owner, creds] of Object.entries(config.owners)) {
-		for (const ref of [creds.read, creds.write]) {
-			if (!ref.startsWith(CRED_PREFIX)) throw new Error(`secrets: owner "${owner}" ref must be "cred:<name>", got "${ref}"`);
+		for (const [field, ref] of [
+			["read", creds.read],
+			["write", creds.write]
+		] as const) {
+			if (!ref.startsWith(CRED_PREFIX)) throw new Error(`secrets: owner "${owner}" ${field} ref must be "cred:<name>"`);
 			read(assertSafeName(ref.slice(CRED_PREFIX.length)));
 		}
 	}
@@ -102,13 +105,12 @@ function validateRefs(config: Config, read: (name: string) => string): void {
 		// The App key is a secret too — it must be a cred: ref, never inlined in the
 		// token-free config. Reject a non-cred ref rather than silently accepting it.
 		if (!config.app.privateKey.startsWith(CRED_PREFIX)) {
-			throw new Error(`secrets: config.app.privateKey must be a "cred:<name>" ref, got "${config.app.privateKey}"`);
+			throw new Error(`secrets: config.app.privateKey must be a "cred:<name>" ref`);
 		}
 		read(assertSafeName(config.app.privateKey.slice(CRED_PREFIX.length)));
 	}
 	if (config.npm) {
-		if (!config.npm.token.startsWith(CRED_PREFIX))
-			throw new Error(`secrets: config.npm.token must be a "cred:<name>" ref, got "${config.npm.token}"`);
+		if (!config.npm.token.startsWith(CRED_PREFIX)) throw new Error(`secrets: config.npm.token must be a "cred:<name>" ref`);
 		assertSafeName(config.npm.token.slice(CRED_PREFIX.length));
 	}
 	// GHCR credentials are optional too: format-checked here, and the ghcr_* tools are hidden
@@ -153,22 +155,12 @@ function systemdCredsStore(config: Config): SecretStore {
 /** file provider: read tokens from a JSON `{ "<name>": "<token>" }` map. */
 function fileStore(config: Config): SecretStore {
 	const path = resolveSecretsPath(config.secrets?.path);
-	let text = "";
-	let problem: string | undefined; // what to say; the parser's own message quotes the file and is never passed on
-	try {
-		text = readFileSync(path, "utf8");
-	} catch (err) {
-		problem = readProblem(err);
-	}
 	let raw: unknown;
-	if (problem === undefined) {
-		try {
-			raw = JSON.parse(text);
-		} catch (err) {
-			problem = jsonProblem(text, err);
-		}
+	try {
+		raw = readJsonFile(path);
+	} catch (err) {
+		throw new Error(`secrets: cannot read/parse secrets file ${path}: ${(err as Error).message}`, { cause: err });
 	}
-	if (problem !== undefined) throw new Error(`secrets: cannot read/parse secrets file ${path}: ${problem}`);
 	if (typeof raw !== "object" || raw === null || Array.isArray(raw)) {
 		throw new Error(`secrets: ${path} must be a JSON object of { "<name>": "<token>" }`);
 	}

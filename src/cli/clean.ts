@@ -47,6 +47,16 @@ const UNSAFE = /[\x00-\x1f\x7f\x80-\x9f\u061c\u180e\u200b-\u200f\u2028-\u202e\u2
 
 export const clean = (s: string = ""): string => s.replace(UNSAFE, "?");
 
+/** The longest a line of a plain error's message is printed. */
+const MAX_LINE = 500;
+/** One line of an error message: cleaned, runs of blanks reduced to one space, at most {@link MAX_LINE} characters. */
+const tidy = (s: string): string => {
+	const t = clean(s)
+		.replace(/[ \t]+/g, " ")
+		.trim();
+	return t.length > MAX_LINE ? `${t.slice(0, MAX_LINE)}...` : t;
+};
+
 /** What is printed in place of an agent's name that is not shown. */
 export const NOT_SHOWN = "(name not shown)" as Line;
 
@@ -68,7 +78,7 @@ export const snippet = (entry: McpEntry): Line => JSON.stringify({ github: entry
 /** The frame of our own code a thrown error came from, as `file:line`, or undefined. */
 const thrownAt = (err: Error): string | undefined => {
 	const stack = typeof err.stack === "string" ? err.stack : "";
-	// The frames come after the message, so a message can't put a frame of its own in front of them.
+	// The frames are read from the stack after the message.
 	const head = err.message ? `${err.name}: ${err.message}` : err.name;
 	if (!stack.startsWith(head)) return undefined;
 	for (const row of stack.slice(head.length).split("\n")) {
@@ -84,7 +94,7 @@ const thrownAt = (err: Error): string | undefined => {
  * An error as printed, built from its known fields and never by searching a message. A `Told` is
  * its text; a system error is Node's own text, with its paths through {@link shown}; a plain
  * `Error` is its message, cleaned; any other error is its code or name and where it was thrown,
- * without the message, which can quote a file an agent wrote.
+ * without the message.
  */
 export function why(err: unknown): Line {
 	if (err instanceof Told) return err.text;
@@ -96,7 +106,7 @@ export function why(err: unknown): Line {
 		const paths = (typeof e.path === "string" ? ` '${shown(e.path)}'` : "") + (typeof e.dest === "string" ? ` -> '${shown(e.dest)}'` : "");
 		return `${e.code}${text ? `: ${text}` : ""}${/^\w+$/.test(call) ? `, ${call}` : ""}${paths}` as Line;
 	}
-	if (err.name === "Error" && !("code" in err)) return clean(err.message) as Line;
+	if (err.name === "Error" && !("code" in err)) return tidy(err.message) as Line;
 	const kind = typeof e.code === "string" && /^[A-Z0-9_]+$/.test(e.code) ? e.code : /^[A-Za-z]{1,40}$/.test(err.name) ? err.name : "error";
 	const at = thrownAt(err);
 	return `${kind}${at ? ` at ${at}` : ""}, details not shown` as Line;
@@ -120,7 +130,7 @@ export class Told extends Error {
 export function asTold(err: unknown): Told {
 	if (err instanceof Told) return err;
 	if (err instanceof Error && err.name === "Error" && !("code" in err))
-		return new Told(err.message.split("\n").map(clean).join("\n") as Line, { cause: err });
+		return new Told(err.message.split("\n").map(tidy).join("\n") as Line, { cause: err });
 	return new Told(why(err), { cause: err });
 }
 

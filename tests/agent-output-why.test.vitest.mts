@@ -20,7 +20,7 @@ import { fchownSync, lstatSync, openSync, readlinkSync, readSync, renameSync } f
 import { spawnSync } from "node:child_process";
 import { asTold, NOT_SHOWN, renamed, Told, why, line } from "../src/cli/clean.ts";
 
-const PADDED = `main${" ".repeat(60)}fake line of text`;
+const PADDED = `main${" ".repeat(60)}more text`;
 const caught = (fn: () => unknown): unknown => {
 	try {
 		fn();
@@ -47,7 +47,7 @@ describe("why: a system error", () => {
 	}
 	it("shows a path that is not plain as a name that is not shown", () => {
 		const e = caught(() => openSync(`/nonexistent-agent-output/${PADDED}`, "r")) as Error;
-		expect(e.message).toContain("fake line");
+		expect(e.message).toContain("more text");
 		expect(why(e)).toBe(`ENOENT: no such file or directory, open '${NOT_SHOWN}'`);
 		const r = caught(() => renameSync(`/nonexistent-agent-output/${PADDED}`, "/nonexistent-agent-output/b"));
 		expect(why(r)).toBe(`ENOENT: no such file or directory, rename '${NOT_SHOWN}' -> '/nonexistent-agent-output/b'`);
@@ -60,7 +60,7 @@ describe("why: a system error", () => {
 		const e = spawnSync(`/nonexistent-agent-output/${PADDED}`, []).error!;
 		const text = why(e);
 		expect(text).toMatch(/^ENOENT: no such file or directory, spawnSync /);
-		expect(text).not.toContain("fake line");
+		expect(text).not.toContain("more text");
 	});
 });
 
@@ -71,6 +71,10 @@ describe("why: the other errors", () => {
 	it("is a plain Error's message, cleaned", () => {
 		expect(why(new Error("gpasswd exited 3"))).toBe("gpasswd exited 3");
 		expect(why(new Error("a\nb\x1b[31m"))).toBe("a?b?[31m");
+	});
+	it("shortens a plain Error's message: runs of blanks become one space, a line is at most 500 characters", () => {
+		expect(why(new Error(`a${" ".repeat(60)}b\t\tc`))).toBe("a b c");
+		expect(why(new Error("x".repeat(600)))).toBe(`${"x".repeat(500)}...`);
 	});
 	it("is the name and where it was thrown for any other error, without the message", () => {
 		const text = why(new SyntaxError(`${PADDED}\n    at fake (/etc/evil.mjs:1:1)`));
@@ -95,6 +99,9 @@ describe("asTold and renamed", () => {
 		expect(told).toBeInstanceOf(Told);
 		expect(told.message).toBe("gpasswd failed\nline two?[31m");
 		expect(told.cause).toBe(original);
+	});
+	it("shortens each line of a plain Error the same way", () => {
+		expect(asTold(new Error(`a${" ".repeat(60)}b\nc  d`)).message).toBe("a b\nc d");
 	});
 	it("prints any other error through why, and passes a Told on as it is", () => {
 		expect(asTold(new TypeError(PADDED)).message).toMatch(/^TypeError at /);

@@ -15,7 +15,7 @@
 
 /**
  * A secrets file that doesn't parse is reported by its path and, where it can be worked out, its
- * line. No part of what the file holds is repeated: not Node's quoted context, not a value.
+ * line.
  * Every value here is made up.
  */
 
@@ -53,7 +53,7 @@ describe("loadSecretStore: a secrets file that doesn't parse", () => {
 	beforeEach(() => mockRead.mockReset());
 
 	for (const [name, text, line] of CASES) {
-		it(`names the file and keeps the value out (${name})`, () => {
+		it(`names the file and the line (${name})`, () => {
 			mockRead.mockReturnValue(text as never);
 			let message = "";
 			try {
@@ -65,7 +65,7 @@ describe("loadSecretStore: a secrets file that doesn't parse", () => {
 			expect(message).toContain(`cannot read/parse secrets file ${SECRETS}: not valid JSON`);
 			expect(message).not.toContain("MADEUP");
 			expect(message).not.toContain("ghp_");
-			expect(message).not.toContain("..."); // Node's quoted context
+			expect(message).not.toContain("..."); // no context of the parse error
 			if (line !== undefined) expect(message).toContain(`(line ${line})`);
 		});
 	}
@@ -83,9 +83,32 @@ describe("loadSecretStore: a secrets file that doesn't parse", () => {
 	});
 });
 
+describe("loadSecretStore: a ref that is not a cred: name", () => {
+	beforeEach(() => mockRead.mockReset());
+	const refs: Array<[string, Record<string, unknown>, string]> = [
+		["an owner's read ref", { owners: { cldmv: { read: VALUE, write: "cred:w" } } }, 'owner "cldmv" read ref must be "cred:<name>"'],
+		["an owner's write ref", { owners: { cldmv: { read: "cred:r", write: VALUE } } }, 'owner "cldmv" write ref must be "cred:<name>"'],
+		["the app key", { app: { privateKey: VALUE } }, 'config.app.privateKey must be a "cred:<name>" ref'],
+		["the npm token", { npm: { token: VALUE } }, 'config.npm.token must be a "cred:<name>" ref']
+	];
+	for (const [name, over, text] of refs) {
+		it(`names the entry (${name})`, () => {
+			mockRead.mockReturnValue(JSON.stringify({ r: "x", w: "y" }) as never);
+			let message = "";
+			try {
+				loadSecretStore({ ...config(), ...over });
+			} catch (err) {
+				message = (err as Error).message;
+			}
+			expect(message).toContain(text);
+			expect(message).not.toContain("MADEUP");
+		});
+	}
+});
+
 describe("readOperatorConfig: a --config file that doesn't parse", () => {
 	for (const [name, text, line] of CASES) {
-		it(`names the file and keeps the content out (${name})`, () => {
+		it(`names the file and the line (${name})`, () => {
 			let message = "";
 			try {
 				readOperatorConfig("/c.json", () => text);
@@ -117,10 +140,16 @@ describe("the line of a parse error", () => {
 	it("is left out when the quoted context isn't in the text", () => {
 		expect(errorLine("{}", new SyntaxError(`Unexpected token 'g', ..."elsewhere text"... is not valid JSON`))).toBeUndefined();
 	});
+	it("is left out when the context is in the text twice", () => {
+		const err = new SyntaxError(`Unexpected token 'g', ..."abcdefghijgklmnopqrst"... is not valid JSON`);
+		expect(errorLine("abcdefghijgklmnopqrst\nabcdefghijgklmnopqrst", err)).toBeUndefined();
+		expect(errorLine("xx\nabcdefghijgklmnopqrst", err)).toBe(2);
+	});
 	it("names only a code for a read error", () => {
 		expect(readProblem(Object.assign(new Error("x"), { code: "ENOENT" }))).toBe("ENOENT");
 		expect(readProblem(new Error("ENOENT: no such file"))).toBe("ENOENT");
 		expect(readProblem(new Error(`x ${VALUE}`))).toBe("could not be read");
+		expect(readProblem(new Error("OOPS: x"))).toBe("could not be read");
 		expect(readProblem(Object.assign(new Error("x"), { code: "not a code" }))).toBe("could not be read");
 		expect(readProblem(null)).toBe("could not be read");
 	});
