@@ -60,7 +60,7 @@ export const SCRUB_ACTIONS: readonly ScrubActionDecl[] = [
 		action: "reserve",
 		budget: null,
 		description:
-			'Open the single reservation slot for one consuming call: kind "open" (session_open), "delete" (repo_delete) or "npm_ack" (npm_ack), or kind "batch" for one step over a list of repos (batch_approve). No OTP. The arguments are the user\'s view — the broker reads the destruction set itself, and the result tells the user to give ONE code from the gh-broker SCRUB authenticator entry for this call. Kinds "open", "delete" and "npm_ack" name their one repo in owner and repo; kind "batch" names its repos in items and ignores owner and repo.',
+			'Open the single reservation slot for one consuming call: kind "open" (session_open), "delete" (repo_delete) or "npm_ack" (npm_ack), or kind "batch" for one step over a list of repos (batch_approve). No OTP. The arguments are the user\'s view — the broker reads the destruction set itself, and the result tells the user to give ONE code from the gh-broker SCRUB authenticator entry for this call. Kinds "open", "delete" and "npm_ack" name their one repo in owner and repo; kind "batch" names its repos in items and ignores owner and repo. Beyond kind, session and scrubToken: kind "open" also needs scrubId and budgets; kind "npm_ack" also needs packages; kind "delete" needs nothing more; kind "batch" needs step, scrubId and items. The session name matches [A-Za-z0-9._-]{1,64}.',
 		schema: {
 			type: "object",
 			additionalProperties: false,
@@ -76,16 +76,32 @@ export const SCRUB_ACTIONS: readonly ScrubActionDecl[] = [
 					description:
 						'the repo name as the reservation should show it; required for kinds "open", "delete" and "npm_ack", unused for "batch"'
 				},
-				session: { type: "string", description: "this Claude Code session's name, shown to the user as self-reported" },
+				session: {
+					type: "string",
+					description:
+						"this Claude Code session's name, shown to the user as self-reported; letters, digits, dot, underscore and hyphen, 1 to 64 characters"
+				},
 				...token,
 				scrubId: {
 					type: "string",
 					description:
-						'kind "open": the scrub id, when the scrub already exists; kind "batch": the scrub id the approval opens or extends, required'
+						'kind "open": the scrub id, required (the CLI generates it); kind "batch": the scrub id the approval opens or extends, required; unused for "delete" and "npm_ack"'
 				},
-				budgets: { type: "object", description: 'kind "open": one non-negative integer per budget name, their sum ≤ maxOps' },
-				continuation: { type: "boolean", description: 'kind "open": true when this opens a continuation session of an existing chain' },
-				packages: { type: "array", items: { type: "string" }, description: 'kind "npm_ack": the packages the ack covers' },
+				budgets: {
+					type: "object",
+					description:
+						'kind "open": required; one non-negative integer per budget name, their sum ≤ maxOps (an empty object asks for none); unused for the other kinds'
+				},
+				continuation: {
+					type: "boolean",
+					description: 'kind "open": true when this opens a continuation session of an existing chain; a batch refuses it'
+				},
+				packages: {
+					type: "array",
+					items: { type: "string" },
+					description:
+						'kind "npm_ack": required, non-empty; the npm package names the ack covers, and the list must include every package with a provenance-attested version on the registry (a batch lists them per item instead)'
+				},
 				step: {
 					type: "string",
 					enum: ["open", "delete", "npm_ack"],
@@ -103,7 +119,12 @@ export const SCRUB_ACTIONS: readonly ScrubActionDecl[] = [
 							owner: { type: "string", description: "the repo owner" },
 							repo: { type: "string", description: "the repo name" },
 							budgets: { type: "object", description: 'step "open": one non-negative integer per budget name, their sum ≤ maxOps' },
-							packages: { type: "array", items: { type: "string" }, description: 'step "npm_ack": the packages the ack covers, non-empty' }
+							packages: {
+								type: "array",
+								items: { type: "string" },
+								description:
+									'step "npm_ack": the packages the ack covers, non-empty, including every package with a provenance-attested version on the registry'
+							}
 						},
 						required: ["owner", "repo"]
 					}
@@ -115,6 +136,14 @@ export const SCRUB_ACTIONS: readonly ScrubActionDecl[] = [
 					if: { properties: { kind: { const: "batch" } }, required: ["kind"] },
 					then: { required: ["scrubId", "step", "items"] },
 					else: { required: ["owner", "repo"] }
+				},
+				{
+					if: { properties: { kind: { const: "open" } }, required: ["kind"] },
+					then: { required: ["scrubId", "budgets"] }
+				},
+				{
+					if: { properties: { kind: { const: "npm_ack" } }, required: ["kind"] },
+					then: { required: ["packages"] }
 				}
 			]
 		}
@@ -155,7 +184,7 @@ export const SCRUB_ACTIONS: readonly ScrubActionDecl[] = [
 		action: "batch_draw",
 		budget: null,
 		description:
-			"Run an approved batch's step for one repo, with no code. One call per repo; a repo already drawn is not run again. Needs the grant's own session name and scrub token.",
+			"Run an approved batch's step for one repo, with no code. One call per repo; a repo already drawn is not run again. Needs the approving connection, the grant's own session name and the scrub token: a draw from another connection or under another session name ends the whole grant (every repo not yet drawn is dropped, no chain is halted).",
 		schema: {
 			type: "object",
 			additionalProperties: false,
@@ -173,7 +202,7 @@ export const SCRUB_ACTIONS: readonly ScrubActionDecl[] = [
 		action: "batch_cancel",
 		budget: null,
 		description:
-			"Drop the repos of an approved batch that have not been drawn yet: the named ones, or all of them when items is left out. The grant ends once nothing in it is left to draw.",
+			"Drop the repos of an approved batch that have not been drawn yet: the named ones, or all of them when items is left out. The grant ends once nothing in it is left to draw. Must come from the approving connection under the approving session name; from another it is refused and the grant stays as it was.",
 		schema: {
 			type: "object",
 			additionalProperties: false,
@@ -301,7 +330,32 @@ export const SCRUB_ACTIONS: readonly ScrubActionDecl[] = [
 		schema: {
 			type: "object",
 			additionalProperties: false,
-			properties: { kinds: { type: "array", items: { type: "string" }, description: "the snapshot kinds to apply" }, ...token },
+			properties: {
+				kinds: {
+					type: "array",
+					minItems: 1,
+					items: {
+						type: "string",
+						enum: [
+							"labels",
+							"milestones",
+							"default_branch",
+							"meta",
+							"features",
+							"merge",
+							"custom_properties",
+							"variables",
+							"environments",
+							"webhooks",
+							"collaborators",
+							"teams",
+							"actions"
+						]
+					},
+					description: "the snapshot kinds to apply, required and non-empty; any other name is refused"
+				},
+				...token
+			},
 			required: ["kinds", "scrubToken"]
 		}
 	},
@@ -333,8 +387,11 @@ export const SCRUB_ACTIONS: readonly ScrubActionDecl[] = [
 		schema: {
 			type: "object",
 			additionalProperties: false,
-			properties: { originalNumber: { type: "integer", description: "the original number of the issue to transfer back" }, ...token },
-			required: ["scrubToken"]
+			properties: {
+				originalNumber: { type: "integer", description: "the original number of the issue to transfer back, a positive integer" },
+				...token
+			},
+			required: ["originalNumber", "scrubToken"]
 		}
 	},
 	{
@@ -346,9 +403,9 @@ export const SCRUB_ACTIONS: readonly ScrubActionDecl[] = [
 			type: "object",
 			additionalProperties: false,
 			properties: {
-				original_number: { type: "integer", description: "the original issue number this rebuild recreates" },
-				title: { type: "string" },
-				body: { type: "string" },
+				original_number: { type: "integer", description: "the original issue number this rebuild recreates, a positive integer" },
+				title: { type: "string", description: "the rebuilt issue's title" },
+				body: { type: "string", description: "the rebuilt issue's body; the broker appends its own hidden marker" },
 				...token
 			},
 			required: ["original_number", "title", "body", "scrubToken"]
@@ -363,19 +420,24 @@ export const SCRUB_ACTIONS: readonly ScrubActionDecl[] = [
 			type: "object",
 			additionalProperties: false,
 			properties: {
-				issue_number: { type: "integer", description: "the original number of the rebuilt issue" },
-				body: { type: "string" },
+				issue_number: { type: "integer", description: "the original number of the rebuilt issue, a positive integer" },
+				comment: {
+					type: "integer",
+					description:
+						"the original comment's id, a positive integer; the hidden marker keys on it, so a retry finds the comment it already posted"
+				},
+				body: { type: "string", description: "the comment's text" },
 				...token
 			},
-			required: ["issue_number", "body", "scrubToken"]
+			required: ["issue_number", "comment", "body", "scrubToken"]
 		}
 	},
 	{
 		action: "placeholder_create",
 		budget: "placeholders",
 		description:
-			"Create a placeholder issue so a PR's number isn't reused: only when nextNumber has no moved-out node, and never past the highest number the chain must preserve.",
-		schema: { type: "object", additionalProperties: false, properties: { title: { type: "string" }, ...token }, required: ["scrubToken"] }
+			"Create a placeholder issue so a PR's number isn't reused: only when nextNumber has no moved-out node, and never past the highest number the chain must preserve. Takes no title: the broker writes it.",
+		schema: { type: "object", additionalProperties: false, properties: { ...token }, required: ["scrubToken"] }
 	},
 	{
 		action: "placeholder_delete",
@@ -405,17 +467,26 @@ export const SCRUB_ACTIONS: readonly ScrubActionDecl[] = [
 		action: "relink",
 		budget: "relinks",
 		description:
-			"Re-apply one relation on a rebuilt issue: sub_issue, issue_type, labels, milestone, state, lock or pin — the last two only from the snapshot's per-issue state.",
+			"Re-apply one relation on a rebuilt or transferred-back issue, named by its original number. sub_issue, issue_type, labels and milestone take a value. state (rebuilt issues only, from the archive), lock and pin (from the snapshot's per-issue state) take none, and lock and pin refuse one.",
 		schema: {
 			type: "object",
 			additionalProperties: false,
 			properties: {
-				original: { type: "integer", description: "the original number of the rebuilt issue" },
+				original: { type: "integer", description: "the original number of the issue, a positive integer" },
 				field: { type: "string", enum: ["sub_issue", "issue_type", "labels", "milestone", "state", "lock", "pin"] },
-				value: { description: "the relation's new value, from the snapshot only" },
+				value: {
+					description:
+						"required for sub_issue (the child's original number; original is the parent), issue_type (the type's name), labels (a non-empty array of label names) and milestone (the milestone's title); state, lock and pin take no value, and lock and pin refuse one"
+				},
 				...token
 			},
-			required: ["original", "field", "value", "scrubToken"]
+			required: ["original", "field", "scrubToken"],
+			allOf: [
+				{
+					if: { properties: { field: { enum: ["sub_issue", "issue_type", "labels", "milestone"] } }, required: ["field"] },
+					then: { required: ["value"] }
+				}
+			]
 		}
 	},
 	{
@@ -428,8 +499,12 @@ export const SCRUB_ACTIONS: readonly ScrubActionDecl[] = [
 			additionalProperties: false,
 			properties: {
 				issue: { type: "integer", description: "the original number of the transferred-back issue" },
-				comment: { type: "integer", description: "the comment id, for a comment edit" },
-				body: { type: "string" },
+				comment: {
+					type: "integer",
+					description:
+						"the comment's id in the recreated repo, for a comment edit; it must be a number, and with none the issue's own text is edited"
+				},
+				body: { type: "string", description: "the new text, the old one with same-length hex tokens swapped" },
 				...token
 			},
 			required: ["issue", "body", "scrubToken"]
@@ -446,11 +521,19 @@ export const SCRUB_ACTIONS: readonly ScrubActionDecl[] = [
 		action: "dispatch",
 		budget: "dispatches",
 		description:
-			"Dispatch one configured workflow entry: the repo, workflow, ref (the repo's default branch) and inputs are the config's, the input naming the session repo must match it exactly, and only a run id the dispatch returns binds the run.",
+			"Dispatch one configured workflow entry: the repo, workflow and ref (the repo's default branch) are the config's, only the config's allowlisted inputs and values are sent, the input naming the session repo must match it exactly, and only a run id the dispatch returns binds the run. The onboarding run counts only when it is sent with inputs { dry_run: \"false\" }: a dry run, or a dispatch that leaves dry_run out, never does.",
 		schema: {
 			type: "object",
 			additionalProperties: false,
-			properties: { entry: { type: "string", description: "the config.scrub.dispatch entry's workflow" }, ...token },
+			properties: {
+				entry: { type: "string", description: "the config.scrub.dispatch entry's workflow" },
+				inputs: {
+					type: "object",
+					description:
+						'optional workflow inputs by name, e.g. { "dry_run": "false" }; each name and value must be in the entry\'s allowlist, values are sent as strings, and the input naming the session repo must equal it exactly when sent; left out, the broker fills it in with the session repo'
+				},
+				...token
+			},
 			required: ["entry", "scrubToken"]
 		}
 	},
@@ -462,7 +545,12 @@ export const SCRUB_ACTIONS: readonly ScrubActionDecl[] = [
 		schema: {
 			type: "object",
 			additionalProperties: false,
-			properties: { kind: { type: "string" }, item: { type: "string" }, reason: { type: "string" }, ...token },
+			properties: {
+				kind: { type: "string", description: "the snapshot kind the item belongs to, e.g. labels or environments" },
+				item: { type: "string", description: "the item's name as the restore recorded its failure" },
+				reason: { type: "string", description: "why the restore is waived; it is written into manual.md" },
+				...token
+			},
 			required: ["kind", "item", "reason", "scrubToken"]
 		}
 	},
