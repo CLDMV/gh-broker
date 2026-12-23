@@ -162,6 +162,9 @@ describe("a row without its name or id refuses the snapshot", () => {
 	it.each([
 		["labels", LABELS, [{ color: "ff0000" }]],
 		["milestones", MILESTONES, [{ title: "no number" }]],
+		["a milestone without a title", MILESTONES, [{ number: 1 }]],
+		["a milestone with an empty title", MILESTONES, [{ number: 1, title: "" }]],
+		["a milestone whose title is a number", MILESTONES, [{ number: 1, title: 5 }]],
 		["hooks", HOOKS, [{ config: {} }]],
 		["collaborators", COLLABORATORS, [{ role_name: "write" }]],
 		["teams", TEAMS, [{ permission: "push" }]],
@@ -337,11 +340,23 @@ describe("an environment's protection is checked the way the restore uses it", (
 		["a negative wait timer", withRules([{ id: 1, type: "wait_timer", wait_timer: -1 }])],
 		["protection rules that are not a list", withRules({})],
 		["a detail with none of its own fields", { id: 9 }],
-		["a detail that is not an object", []]
+		["a detail with a rule that is not an object", { ...ENV_FIXTURE, protection_rules: ["x"] }]
 	])("%s refuses and names the environment", async (_what, detail) => {
 		await expect(read({ [ENV_DETAIL]: detail })).rejects.toThrow(
 			/environment "prod" .* — the snapshot would restore it with less protection/
 		);
+	});
+
+	it.each([
+		["a list", []],
+		["text", "staging"],
+		["null", null]
+	])("a detail that is %s is not an object", async (_what, detail) => {
+		await expect(read({ [ENV_DETAIL]: detail })).rejects.toThrow(/environment "prod" did not read back as an object/);
+	});
+
+	it("the refusal tells to fix the environment's setting on the repo first", async () => {
+		await expect(read({ [ENV_DETAIL]: { id: 9 } })).rejects.toThrow(/Fix that environment's setting on the repo first/);
 	});
 
 	it("GitHub's own example is read as it is", async () => {
