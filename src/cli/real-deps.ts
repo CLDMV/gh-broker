@@ -37,6 +37,7 @@ import { tmuxPaneText, tmuxPanes, tmuxSend, tmuxSockets } from "./tmux.ts";
 import { WAIT_UNIT } from "./reconnect.ts";
 import { readSecretsFile, writeSecretsFile } from "./secret-store.ts";
 import { smokeTest } from "./smoke.ts";
+import { credName, loadSecretStore } from "../secrets.ts";
 import type { CliDeps } from "./cli.ts";
 import type { ConfigLayer } from "./config-merge.ts";
 import type { FileOwner } from "./mcp-config.ts";
@@ -216,12 +217,10 @@ export function nodeSourceDeps(log: (m: string) => void): NodeSourceDeps {
 export function realDeps(): CliDeps {
 	let store: ReturnType<typeof stateStore> | undefined;
 	const states = (): ReturnType<typeof stateStore> => (store ??= stateStore({ uid: requireUid(SVC), gid: requireGid(SVC) }));
-	/** The scrub GitHub client root's commands use (lock-clear's live count and the
-	 * marker read/write), built lazily from the config's scrub credential. */
-	async function scrubGithubForRoot(): Promise<import("../scrub/github.ts").ScrubGithub> {
-		const { loadSecretStore, credName } = await import("../secrets.ts");
-		const { Octokit } = await import("@octokit/core");
-		const { scrubGithub } = await import("../scrub/github.ts");
+	/** The scrub credential and holding repo from the config, read synchronously (root's
+	 * commands read the credential here, and `scrub waive` checks it before it saves). The
+	 * token is only ever handed to the Octokit client. */
+	function scrubCredential(): { token: string; holdingRepo: string } {
 		const cfg: ConfigLayer = JSON.parse(readFileSync(configPath(), "utf8"));
 		if (!cfg.scrub?.credential || !cfg.scrub?.holdingRepo)
 			throw new Error("config.scrub needs its credential and holdingRepo — the scrub credential is required");
@@ -229,7 +228,7 @@ export function realDeps(): CliDeps {
 		// systemd only sets $CREDENTIALS_DIRECTORY for the service, never for a sudo shell, so
 		// the systemd-creds store can't be loaded here. As root, decrypt the one credential
 		// straight from its .cred file, the way the installer does; the file store reads its
-		// secrets file as usual. The token only ever goes to the Octokit client.
+		// secrets file as usual.
 		let token: string;
 		if ((cfg.secrets?.provider ?? "systemd-creds") === "systemd-creds") {
 			const name = credName(scrub.credential);
@@ -240,7 +239,15 @@ export function realDeps(): CliDeps {
 		} else {
 			token = loadSecretStore(cfg as never).resolve(scrub.credential);
 		}
-		return scrubGithub(() => new Octokit({ auth: token }), scrub.holdingRepo, {
+		return { token, holdingRepo: scrub.holdingRepo };
+	}
+	/** The scrub GitHub client root's commands use (lock-clear's live count and the
+	 * marker read/write), built lazily from the config's scrub credential. */
+	async function scrubGithubForRoot(): Promise<import("../scrub/github.ts").ScrubGithub> {
+		const { Octokit } = await import("@octokit/core");
+		const { scrubGithub } = await import("../scrub/github.ts");
+		const { token, holdingRepo } = scrubCredential();
+		return scrubGithub(() => new Octokit({ auth: token }), holdingRepo, {
 			timeoutMs: Number(process.env.GH_BROKER_SCRUB_TIMEOUT_MS ?? 10_000)
 		});
 	}
@@ -292,6 +299,7 @@ export function realDeps(): CliDeps {
 		// lock-clear's live holding count (design #291 §8): the same read lock_release does,
 		// over the scrub credential, through the same seam the daemon uses.
 		holdingIssueCount: async () => (await scrubGithubForRoot()).holdingIssues(),
+		credentialCheck: () => void scrubCredential(),
 		holdingMarkerRead: async () => (await scrubGithubForRoot()).holdingMarker(),
 		holdingMarkerWrite: async (content, sha) => (await scrubGithubForRoot()).writeHoldingMarker(content, sha),
 		identity: async (fullName) => (await scrubGithubForRoot()).identity(fullName) ?? undefined,
