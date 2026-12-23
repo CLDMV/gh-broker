@@ -502,6 +502,29 @@ describe("the file is only appended to, and a line is always whole in it (#384)"
 		expect(queued(h)).toEqual([]);
 	});
 
+	it("38: a line with a lone surrogate is appended once, not on every retry", async () => {
+		const h = harness({ chains: [walked()] });
+		h.store.queue("scrub-1 example-org/repo: the restore was waived: half an emoji \ud800 in the reason");
+		await h.store.flush();
+		later(h, 2);
+		await h.store.flush();
+		expect(manualText(h).match(/half an emoji/g)).toHaveLength(1);
+		expect(queued(h)).toEqual([]);
+	});
+
+	it("39: a refused write logs the lines it drops", async () => {
+		const h = harness({ chains: [walked()] });
+		await h.store.run(() => {
+			const read = h.store.read();
+			if (!read.ok) throw new Error("unreadable");
+			h.store.queue("scrub-1 example-org/repo: dropped with a refused write");
+			writeScrubFile(h.statePath, { ...read.state, cooldownUntilMs: 7 }, OWNER);
+			expect(() => h.store.write(read.state)).toThrow(/changed since it was last read/);
+		});
+		expect(errors.join("\n")).toMatch(/dropped with a refused write/);
+		expect(queued(h)).toEqual([]);
+	});
+
 	it("37: a FIFO at manual.md is refused for root's append too, without blocking", () => {
 		const h = harness({ chains: [walked()] });
 		execFileSync("mkfifo", [manualPath(h)]);
