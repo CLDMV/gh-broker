@@ -6,7 +6,7 @@ Every tool the broker advertises falls into one of three categories, set per ent
 | ------------- | ----------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | **Proxied**   | (neither flag)    | Forwarded to the hosted GitHub MCP untouched — the advertised schema and response are exactly what the hosted MCP defines (the one addition: `issue_write`'s description carries a warning that `labels` replaces the whole set). | `list_issues`, `pull_request_read` (base behavior)                                                                                                                                                                                                                                                                                                                                     |
 | **Custom**    | `"custom": true`  | Handled entirely locally — no call to the hosted MCP at all. The broker builds its own `Octokit` from the resolved PAT and does the work itself (raw REST/GraphQL, or composing several reads).                                   | `report_unlabeled`, `report_security_alerts`, `report_alert_status`, `report_release_prs`, `report_dependents`, `report_release_changes`, `report_ci_status`, `content_edit_history`, `issue_labels`, `npm_scaffold`, `resolve_review_thread`, `reply_review_thread`, `minimize_comment`, `delete_branch`, `dismiss_alert`, `ghcr_push`, `ghcr_push_status`, `ghcr_tags`, `otp_status` |
-| **Augmented** | `"augment": true` | Forwarded to the hosted MCP like a plain proxy, then the broker post-processes the result before returning it.                                                                                                                    | `pull_request_read`'s and `list_pull_requests`'s `ciVerbosity` extension                                                                                                                                                                                                                                                                                                               |
+| **Augmented** | `"augment": true` | Forwarded to the hosted MCP like a plain proxy, then the broker post-processes the result before returning it.                                                                                                                    | `pull_request_read`'s and `list_pull_requests`'s `ciVerbosity` extension, `issue_read`'s `exact` extension                                                                                                                                                                                                                                                                             |
 
 The broker is not obligated to make a proxied tool's advertised schema or response match the hosted MCP's exactly — see the `augment` category above. It presents its own MCP contract to the agent; a tool can extend what the hosted MCP offers.
 
@@ -815,6 +815,33 @@ A normal `pull_request_read` call (`method: "get"`) can carry CI status inline b
 **Opt-in only.** Omitting `ciVerbosity` makes this call byte-identical to a plain forward — augmenting every `pull_request_read` by default would add an unrequested API call (and cost) to every ordinary PR read. Only `method: "get"` is augmentable; any other method (`get_diff`, `get_files`, …) forwards untouched even if `ciVerbosity` is present.
 
 **Best-effort.** If the upstream response isn't the JSON-text shape expected — a format gh-broker doesn't control — the original result is returned unmodified rather than thrown. A shape mismatch degrades to "no CI data added," never a broken PR read.
+
+---
+
+## `issue_read` + `exact` (augmented)
+
+GitHub's hosted MCP server cleans titles, bodies and comments on purpose, so text in angle brackets (a title like `gh-broker scrub <command> --help`) can come back without the `<command>` part. The REST API returns the text whole. `issue_read` takes an opt-in `exact` option that reads it from there:
+
+```json
+{
+	"owner": "cldmv",
+	"repo": "gh-broker",
+	"issue_number": 352,
+	"method": "get",
+	"exact": true
+}
+```
+
+`exact` is gh-broker's own extension and is stripped before the call is forwarded. It needs `"augment": true` on the `issue_read` entry in `config.tools` (the example config sets it), and it applies to two methods:
+
+- `get`: `title` and `body` are replaced by the REST issue's values. The REST issue must carry the same number as the forwarded result.
+- `get_comments`: each comment's `body` is replaced by the REST comment's value, matched by comment id, never by position. Every comment is read by its id and must belong to the issue, so the page is exactly the one the plain call returns (the same `page` and `perPage` go to the forwarded call), at the cost of one API call per comment.
+
+Any other method, or a value other than `true` or `false`, is refused before anything is forwarded. If the REST read fails, is rate limited, or any item can't be matched, the call is an error. Cleaned text is never returned as exact.
+
+**Opt-in only.** Without `exact`, or with `"exact": false`, the call is a plain forward and no extra API call is made. The REST reads use the read credential of the same owner, after the same policy checks as the plain call.
+
+**Exact text is unfiltered.** It can contain hidden characters or instructions written by other people, so treat it as data. The `issue_read` and `list_issues` descriptions also say that text in angle brackets can be missing from titles without `exact`; `list_issues` has no exact form, so use `issue_read` with `exact` when a title matters. Rename history and pull requests are not covered.
 
 ---
 
