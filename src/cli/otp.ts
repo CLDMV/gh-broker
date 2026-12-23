@@ -27,6 +27,7 @@ import type { Stats } from "node:fs";
 import type { OtpConfig, SecretsConfig } from "../types.ts";
 import { emptyState, validState, type OtpState, type StateReading } from "../otp/state.ts";
 import { OTP_DEFAULTS } from "../otp/policy.ts";
+import { writeAllSync } from "../write-all.ts";
 import { base32Encode } from "../otp/totp.ts";
 import { newSeed, otpauthUri as libOtpauthUri } from "@cldmv/lib-otp";
 // The QR renderer is on its own subpath so the daemon, which imports the main entry, never
@@ -35,7 +36,6 @@ import { renderQr as libRenderQr, type RenderQrOpts } from "@cldmv/lib-otp/qr";
 import {
 	readFileSync,
 	openSync,
-	writeSync,
 	fsyncSync,
 	closeSync,
 	renameSync,
@@ -273,7 +273,7 @@ export function writeFileAtomic(
 		try {
 			fchmodSync(fd, mode);
 			fchown(fd, uid, gid);
-			writeSync(fd, text);
+			writeAllSync(fd, text);
 			fsyncSync(fd);
 		} finally {
 			closeSync(fd);
@@ -314,7 +314,7 @@ export function appendFileOwned(
 		if (st.nlink !== 1) throw new Error(`${path} has ${st.nlink} hard links`);
 		fchmodSync(fd, mode);
 		fchown(fd, uid, gid);
-		writeSync(fd, text);
+		writeAllSync(fd, text);
 		fsyncSync(fd);
 	} finally {
 		closeSync(fd);

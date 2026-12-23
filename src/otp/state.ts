@@ -31,12 +31,13 @@
  * contract has exactly one implementation (the CLI re-exports them at its old path).
  */
 
-import { closeSync, fstatSync, fsyncSync, openSync, readFileSync, renameSync, statSync, unlinkSync, writeSync } from "node:fs";
+import { closeSync, fstatSync, fsyncSync, openSync, readFileSync, renameSync, statSync, unlinkSync } from "node:fs";
 import { randomBytes } from "node:crypto";
 import { dirname } from "node:path";
 import { DEFAULTS, describeUser as libDescribeUser, formatStatus as libFormatStatus, spendThrough } from "@cldmv/lib-otp";
 import { isAgentUser } from "../agents.ts";
 import { STEP_SECONDS } from "./totp.ts";
+import { writeAllSync } from "../write-all.ts";
 
 export interface HardLock {
 	since: string;
@@ -488,7 +489,7 @@ export class OtpStateFile implements LockStateStore {
 		try {
 			const fd = openSync(tmp, "wx", 0o600);
 			try {
-				writeSync(fd, `${JSON.stringify(state, null, "\t")}\n`);
+				writeAllSync(fd, `${JSON.stringify(state, null, "\t")}\n`);
 				fsyncSync(fd);
 				// The signature of this file, taken now: the rename keeps its inode and mtime. Taking it
 				// after the rename could pick up a CLI write that landed in between and treat it as ours.

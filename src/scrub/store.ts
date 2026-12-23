@@ -39,12 +39,12 @@ import {
 	readFileSync,
 	renameSync,
 	statSync,
-	unlinkSync,
-	writeSync
+	unlinkSync
 } from "node:fs";
 import { randomBytes } from "node:crypto";
 import { dirname, join } from "node:path";
 import { SCRUB_DEFAULTS } from "../core/config.ts";
+import { writeAllSync } from "../write-all.ts";
 import {
 	effectiveNow,
 	emptyScrubState,
@@ -245,7 +245,7 @@ export class ScrubStore {
 		try {
 			const fd = openSync(tmp, "wx", 0o600);
 			try {
-				writeSync(fd, `${JSON.stringify(stamped, null, "\t")}\n`);
+				writeAllSync(fd, `${JSON.stringify(stamped, null, "\t")}\n`);
 				fsyncSync(fd);
 				// The signature of this file, taken now: the rename keeps its inode and mtime.
 				const st = fstatSync(fd);
@@ -301,16 +301,23 @@ export class ScrubStore {
 			if (errnoCode(err) !== "ENOENT") throw new Error(`the chain's archive at ${path} is unreadable: ${errMessage(err)}`, { cause: err });
 		}
 		archive.issues = [...archive.issues.filter((i) => i.originalNumber !== issue.originalNumber), issue];
+		const text = `${JSON.stringify(archive, null, "\t")}\n`;
 		const tmp = `${path}.tmp-${process.pid}-${randomBytes(6).toString("hex")}`;
 		try {
 			const fd = openSync(tmp, "wx", 0o600);
 			try {
-				writeSync(fd, `${JSON.stringify(archive, null, "\t")}\n`);
+				writeAllSync(fd, text);
 				fsyncSync(fd);
 			} finally {
 				closeSync(fd);
 			}
+			// Read the temp file back before it replaces the good archive: it must be exactly the
+			// text just written (older entries may be the only copy), or the good file stays and the
+			// delete never runs.
+			this.verifyArchive(tmp, text);
 			renameSync(tmp, path);
+			// And once more from its final place, since the delete of the original follows.
+			this.verifyArchive(path, text);
 		} catch (err) {
 			try {
 				unlinkSync(tmp);
@@ -320,6 +327,11 @@ export class ScrubStore {
 			throw new Error(`the chain's archive could not be saved to ${path}: ${errMessage(err)}`, { cause: err });
 		}
 		syncDir(this.archiveDir);
+	}
+
+	/** Read an archive file back from disk and require it to be exactly the text just written. */
+	private verifyArchive(path: string, text: string): void {
+		if (readFileSync(path, "utf8") !== text) throw new Error("the archive read back from disk is not what was written");
 	}
 
 	/** The chain's archive, or undefined when there is none. A corrupt archive is an error. */
