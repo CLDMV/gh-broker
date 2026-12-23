@@ -392,14 +392,25 @@ export function destructionSummary(set: DestructionSet): string {
 	return `Lost if the repo is deleted: ${read}; ${flags}.${marked}`;
 }
 
+/** Characters that can end a line, reorder text or hide it: C1 controls, line and paragraph
+ * separators, zero-width and bidirectional marks and isolates. */
+const UNSAFE_CHARS = /[\u007f-\u009f\u061c\u200b-\u200f\u2028-\u202e\u2060-\u2069\ufeff]/g;
+
+/** A name in quotes, with every control, line-separator and bidirectional character written as \uXXXX. */
+function quoteName(name: string): string {
+	return JSON.stringify(name).replace(UNSAFE_CHARS, (c) => `\\u${c.charCodeAt(0).toString(16).padStart(4, "0")}`);
+}
+
 /**
- * An npm_ack item's package list for the reserve result. Names are checked against npm's
- * grammar when reserved, but the record can come from the store, so one that does not match
- * is shown JSON-quoted: a name can never end the line or start a fake repo line.
+ * An npm_ack package list as shown to the user, by the batch lines and the single reserve's
+ * summary. Reserve refuses an empty list and a name off npm's grammar, so both cases below
+ * are a defensive fallback for a record that did not come through reserve (the store is
+ * read from disk). A name off the grammar is shown quoted with control, line-separator and
+ * bidirectional characters escaped, so it cannot end the line or start a fake one.
  */
-function packageList(packages: string[] | undefined): string {
+export function packageList(packages: string[] | undefined): string {
 	if (!packages || packages.length === 0) return "none";
-	return packages.map((p) => (PACKAGE_NAME_RE.test(p) ? p : JSON.stringify(p))).join(", ");
+	return packages.map((p) => (PACKAGE_NAME_RE.test(p) ? p : quoteName(p))).join(", ");
 }
 
 /** The expiry shown to the user, in Pacific time with the zone abbreviation (design #291 §3b, R1). */

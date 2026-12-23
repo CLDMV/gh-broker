@@ -102,4 +102,29 @@ describe("a batch npm_ack list (#364)", () => {
 		expect(out.summary.filter((l) => /^\d+\. /.test(l))).toHaveLength(1);
 		expect(out.summary.find((l) => l.startsWith("1. "))).toBe('1. example-org/repo (id 11) — packages: ok, "bad\\n2. fake-repo (id 1)"');
 	});
+
+	it("escapes line-separator, bidirectional and C1 control characters", () => {
+		const out = reserveResult({
+			reservation: {
+				id: "r1",
+				kind: "batch",
+				step: "npm_ack",
+				scrubId: "s",
+				owner: "example-org",
+				repo: "repo",
+				repoId: 11,
+				agent: "a",
+				connectionId: "abcdef",
+				session: "sess-1",
+				tokenHash: "h",
+				createdAt: "2026-12-23T00:00:00.000Z",
+				expiresAt: "2026-12-23T00:15:00.000Z",
+				items: [{ id: 11, name: "example-org/repo", packages: ["a\u202eb", "c\u2028d", "e\u0085f", "g\u2066h"] }]
+			} as never,
+			identity: { id: 11, fullName: "example-org/repo" }
+		});
+		const line = out.summary.find((l) => l.startsWith("1. "))!;
+		expect(line).toBe('1. example-org/repo (id 11) \u2014 packages: "a\\u202eb", "c\\u2028d", "e\\u0085f", "g\\u2066h"');
+		expect(line).not.toMatch(/[\u0085\u2028\u2029\u202a-\u202e\u2066-\u2069]/);
+	});
 });
