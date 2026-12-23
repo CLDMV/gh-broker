@@ -20,6 +20,7 @@
  * (the contents of /etc/group, a `getent passwd` line), so it is testable without a host.
  */
 import { join } from "node:path";
+import { line, shown, type Line } from "./clean.ts";
 
 export const SVC_USER = "gh-broker";
 export const AGENT_GROUP_PREFIX = "gh-broker-agent-";
@@ -143,9 +144,9 @@ export function classifyInstall(packageDir: string): "global" | "nvm" | "checkou
 }
 
 /** A warning when the npm package and the deployed /opt copy differ, else undefined. */
-export function versionWarning(pkgVersion: string | undefined, deployedVersion: string | undefined): string | undefined {
+export function versionWarning(pkgVersion: string | undefined, deployedVersion: string | undefined): Line | undefined {
 	if (!deployedVersion || !pkgVersion || pkgVersion === deployedVersion) return undefined;
-	return `warning: the installed package is ${pkgVersion} but the deployed service is ${deployedVersion}; run "sudo gh-broker upgrade"`;
+	return line`warning: the installed package is ${shown(pkgVersion)} but the deployed service is ${shown(deployedVersion)}; run "sudo gh-broker upgrade"`;
 }
 
 export const NPM_INSTALL_COMMAND = "sudo npm install -g --prefix /usr/local --ignore-scripts @cldmv/gh-broker@latest";
