@@ -205,7 +205,7 @@ export function snapshotRows(kind: string, value: unknown, nameKey?: string): Ar
  * that is not an object is unreadable. */
 function snapshotBlock(kind: string, value: unknown): Record<string, unknown> {
 	if (value === undefined) return {};
-	if (!isRecord(value)) throw new Error(`the snapshot's ${kind} cannot be read — nothing is counted as restored`);
+	if (!isRecord(value) || Array.isArray(value)) throw new Error(`the snapshot's ${kind} cannot be read — nothing is counted as restored`);
 	return value;
 }
 

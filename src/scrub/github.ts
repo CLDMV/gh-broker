@@ -1749,7 +1749,7 @@ async function npmProvenanceOf(
 	const parsed = splitFullName(fullName);
 	if (!parsed) throw new Error(`"${fullName}" is not an owner/repo name`);
 	const { owner, repo } = parsed;
-	const none = { provenance: false, packages: [] as string[] };
+	const none: { provenance: boolean; packages: string[] } = { provenance: false, packages: [] };
 	let manifest: Record<string, unknown>;
 	try {
 		const res = await req(octokit, "GET /repos/{owner}/{repo}/contents/{path}", {
@@ -1774,7 +1774,7 @@ async function npmProvenanceOf(
 		} catch {
 			throw new Error("package.json is not valid JSON — the provenance gate cannot read it");
 		}
-		if (!isRecord(json)) throw new Error("package.json is not a JSON object — the provenance gate cannot read it");
+		if (!isRecordRest(json)) throw new Error("package.json is not a JSON object — the provenance gate cannot read it");
 		manifest = json;
 	} catch (err) {
 		if (errStatus(err) === 404) return none; // no package.json: nothing to ack
@@ -1797,11 +1797,11 @@ async function npmProvenanceOf(
 	} catch {
 		throw new Error(`the npm registry's answer for ${name} is not JSON — the provenance gate cannot read it`);
 	}
-	if (!isRecord(packument) || packument.name !== name)
+	if (!isRecordRest(packument) || packument.name !== name)
 		throw new Error(`the npm registry's answer for ${name} is not that package's record — the provenance gate cannot read it`);
-	if (!isRecord(packument.versions)) {
+	if (!isRecordRest(packument.versions)) {
 		// An unpublished package keeps its record with a time.unpublished entry and no versions.
-		if (isRecord(packument.time) && isRecord(packument.time.unpublished)) return none;
+		if (isRecordRest(packument.time) && isRecordRest(packument.time.unpublished)) return none;
 		throw new Error(`the npm registry's record for ${name} has no versions — the provenance gate cannot read it`);
 	}
 	const provenance = Object.values(packument.versions).some(
