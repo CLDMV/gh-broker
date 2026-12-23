@@ -103,8 +103,13 @@ async function walk<R extends keyof Endpoints>(
 
 /** One GraphQL query's data, or undefined when the response carries errors or no data
  * (the envelope's parse lives in the bridge's gql). */
-const graphql = (octokit: Octokit, query: string, variables: Record<string, unknown>): Promise<Record<string, unknown> | undefined> =>
-	gql(octokit, query, variables).then((envelope) => (envelope?.errors === undefined ? envelope?.data : undefined));
+const graphql = (
+	octokit: Octokit,
+	query: string,
+	variables: Record<string, unknown>,
+	signal: { signal?: AbortSignal }
+): Promise<Record<string, unknown> | undefined> =>
+	gql(octokit, query, variables, signal).then((envelope) => (envelope?.errors === undefined ? envelope?.data : undefined));
 
 const totalCount = (node: unknown): number | null => count(gqlOptional(recordOf(node), "totalCount"));
 
@@ -122,7 +127,8 @@ async function readPackageNames(
 	octokit: Octokit,
 	owner: string,
 	repo: string,
-	firstPage: Record<string, unknown> | undefined
+	firstPage: Record<string, unknown> | undefined,
+	signal: { signal?: AbortSignal }
 ): Promise<string[] | null> {
 	const total = totalCount(firstPage);
 	if (total === null) return null;
@@ -167,7 +173,8 @@ async function readPackageNames(
 					}
 				}
 			`,
-			{ owner, repo, after: cursor }
+			{ owner, repo, after: cursor },
+			signal
 		);
 		page = recordOf(gqlOptional(recordOf(gqlOptional(next, "repository")), "packages"));
 		if (!page) return null;
@@ -387,7 +394,8 @@ export async function readDestructionSet(
 				}
 			}
 		`,
-		{ owner, repo }
+		{ owner, repo },
+		opts
 	);
 	if (graph) {
 		// The document's repository node: checked (a non-object is a mistyped read).
@@ -398,7 +406,7 @@ export async function readDestructionSet(
 			set.discussions = totalCount(gqlOptional(repository, "discussions"));
 			const packagesNode = recordOf(gqlOptional(repository, "packages"));
 			const total = totalCount(packagesNode);
-			const names = await readPackageNames(octokit, owner, repo, packagesNode);
+			const names = await readPackageNames(octokit, owner, repo, packagesNode, opts);
 			// The names must agree with the total: when they don't (or can't be read) the
 			// packages are unknown, never "unchanged".
 			set.packages = total !== null && names !== null ? total : null;
