@@ -152,11 +152,27 @@ export interface ArchivedIssue {
 	archivedAt: string;
 }
 
-/** A chain's archive file (design #291 §3a): archive/<encoded chain>.json, 0600. */
+/**
+ * A chain's archive file, 0600. Version 2 (archive/<scrub id>-<old repo id>.json) belongs to
+ * one chain of one scrub: it names both, and its entries are matched by the original issue's
+ * node id. Version 1 (archive/<encoded chain>.json) was keyed by repo name alone, so a second
+ * scrub of the same name wrote into the first one's file: it stays readable for show-archive
+ * but is never proof for any scrub.
+ */
 export interface ChainArchive {
-	version: 1;
+	version: 1 | 2;
 	chain: string;
+	/** Version 2 only. */
+	scrubId?: string;
+	/** The chain's old repo id. Version 2 only. */
+	oldId?: number;
 	issues: ArchivedIssue[];
+}
+
+/** Which scrub and which old repo an archive file belongs to. */
+export interface ArchiveIdentity {
+	scrubId: string;
+	oldId: number;
 }
 
 /** One chain: the source repo's identity, its sessions, its walk state (design #291 §3a). */

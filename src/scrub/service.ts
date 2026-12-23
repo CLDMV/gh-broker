@@ -8607,7 +8607,11 @@ export class ScrubService implements ScrubVerbs {
 			(err) => `the original's node could not be read (${err})`
 		);
 		if (!nodeRead) {
-			const archived = this.store.readArchive(scope.chain.oldName)?.issues.some((i) => i.originalNumber === record.originalNumber);
+			// The proof is this scrub's own archive for this old repo id, and this original's node:
+			// an older name-keyed archive, or another scrub's, never counts.
+			const archived = this.store
+				.readArchive(scope.chain.oldName, { scrubId: scope.scrub.scrubId, oldId: scope.chain.oldId })
+				?.issues.some((i) => i.nodeId === node);
 			if (archived) {
 				let phase: ChainPhase = scope.chain.phase;
 				await this.store.run(() => {
@@ -8644,18 +8648,22 @@ export class ScrubService implements ScrubVerbs {
 		// The archive write runs under the store mutex, so two holding_deletes of one chain
 		// cannot interleave their file writes.
 		await this.store.run(() => {
-			this.store.appendArchive(scope.chain.oldName, {
-				originalNumber: record.originalNumber,
-				nodeId: node,
-				title: original.title,
-				body: original.body,
-				state: original.state,
-				createdAt: original.createdAt,
-				closedAt: original.closedAt,
-				labels: original.labels,
-				comments: original.comments,
-				archivedAt: iso(this.now())
-			});
+			this.store.appendArchive(
+				scope.chain.oldName,
+				{
+					originalNumber: record.originalNumber,
+					nodeId: node,
+					title: original.title,
+					body: original.body,
+					state: original.state,
+					createdAt: original.createdAt,
+					closedAt: original.closedAt,
+					labels: original.labels,
+					comments: original.comments,
+					archivedAt: iso(this.now())
+				},
+				{ scrubId: scope.scrub.scrubId, oldId: scope.chain.oldId }
+			);
 		});
 		// The crash point: the archive is written, the delete has not run.
 		await crashPoint("holding-archived");
@@ -8817,10 +8825,14 @@ export class ScrubService implements ScrubVerbs {
 		} else if (field === "state") {
 			// The design (§4c): state applies only to REBUILT issues, and the state comes
 			// from the ARCHIVE — the original's recorded state, never from the caller.
-			const record = Object.values(scope.chain.movedOut).find((m) => m.originalNumber === original);
-			if (!record || (record.resolution !== "rebuilt" && record.resolution !== "rebuilt-pending"))
+			const found = Object.entries(scope.chain.movedOut).find(([, m]) => m.originalNumber === original);
+			const record = found?.[1];
+			if (!found || !record || (record.resolution !== "rebuilt" && record.resolution !== "rebuilt-pending"))
 				throw new ScrubRefusal(`relink state applies only to rebuilt issues — #${original} was not rebuilt`, { scrub: context });
-			const archived = this.store.readArchive(scope.chain.oldName)?.issues.find((i) => i.originalNumber === original);
+			// This scrub's own archive for this old repo id, and this original's node (the record's key).
+			const archived = this.store
+				.readArchive(scope.chain.oldName, { scrubId: scope.scrub.scrubId, oldId: scope.chain.oldId })
+				?.issues.find((i) => i.nodeId === found[0]);
 			if (!archived)
 				throw new ScrubRefusal(`issue #${original}'s original is not in the archive — holding_delete records it first`, { scrub: context });
 			const state = archived.state;

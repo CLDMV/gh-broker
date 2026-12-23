@@ -26,11 +26,12 @@ import type { ConfigLayer } from "./config-merge.ts";
 import { SCRUB_DEFAULTS } from "../core/config.ts";
 import { appendFileOwned, fileSignature, writeFileAtomic, type AtomicWriteIo } from "./otp.ts";
 import { lstatSync } from "node:fs";
-import type { ScrubFileReading } from "../scrub/store.ts";
+import { archiveFileName, type ScrubFileReading } from "../scrub/store.ts";
+import { errnoCode } from "../scrub/narrow.ts";
 import { scrubStatePath } from "../scrub/paths.ts";
 import { dirname, join } from "node:path";
 import { closeOpenSessions, walkComplete } from "../scrub/reservations.ts";
-import { asRecord, type ChainPhase } from "../scrub/types.ts";
+import { asRecord, type ArchiveIdentity, type ChainPhase } from "../scrub/types.ts";
 import type { HoldingMarker } from "../core/verbs/scrub/holding-lock.ts";
 import { errStatus } from "../scrub/narrow.ts";
 import { mergeMarkerContent, restoreCompleteOf } from "../scrub/service.ts";
@@ -382,7 +383,38 @@ function resolve(rest: string[], config: ConfigLayer, d: ScrubDeps): number {
 function showArchive(rest: string[], config: ConfigLayer, d: ScrubDeps): number {
 	const chainName = parseArgs("show-archive", rest).words[0];
 	if (!chainName) throw new Error("name the chain: sudo gh-broker scrub show-archive <chain>");
-	d.log(d.readArchive(archiveFilePath(config, chainName)));
+	// The old name-keyed file (written before archives carried a scrub id) and every scrub's own
+	// archive for this repo name. The old file is history only: it is never proof for a scrub.
+	const sections: Array<{ label: string; text: string }> = [];
+	let legacyError: unknown;
+	try {
+		sections.push({
+			label: "archive written before scrubs had their own archive (history only, not proof)",
+			text: d.readArchive(archiveFilePath(config, chainName))
+		});
+	} catch (err) {
+		if (errnoCode(err) !== "ENOENT") throw err;
+		legacyError = err;
+	}
+	const reading = d.readStore(scrubStatePath(config));
+	if (reading.status === "ok") {
+		for (const scrub of Object.values(reading.state.scrubs)) {
+			for (const chain of scrub.chains) {
+				if (chain.oldName.toLowerCase() !== chainName.toLowerCase()) continue;
+				try {
+					sections.push({
+						label: `scrub ${scrub.scrubId}, old repo id ${chain.oldId}`,
+						text: d.readArchive(archiveFilePath(config, chain.oldName, { scrubId: scrub.scrubId, oldId: chain.oldId }))
+					});
+				} catch (err) {
+					if (errnoCode(err) !== "ENOENT") throw err;
+				}
+			}
+		}
+	}
+	if (sections.length === 0) throw legacyError;
+	if (sections.length === 1) d.log(sections[0]!.text);
+	else for (const s of sections) d.log(`# ${s.label}\n${s.text}`);
 	return 0;
 }
 
@@ -600,8 +632,8 @@ export async function waive(rest: string[], config: ConfigLayer, d: ScrubDeps): 
 }
 
 /** The archive file's path for a chain (the store's own encoding, without needing a store). */
-function archiveFilePath(config: ConfigLayer, chainName: string): string {
-	return join(dirname(scrubStatePath(config)), "archive", `${encodeURIComponent(chainName)}.json`);
+function archiveFilePath(config: ConfigLayer, chainName: string, identity?: ArchiveIdentity): string {
+	return join(dirname(scrubStatePath(config)), "archive", archiveFileName(chainName, identity));
 }
 
 /**
