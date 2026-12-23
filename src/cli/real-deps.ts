@@ -26,6 +26,7 @@ import { fileURLToPath } from "node:url";
 import { connect as netConnect } from "node:net";
 import { CLI_PATH, parseGroups, parsePasswd } from "./agents.ts";
 import type { ConnectDeps } from "./connect.ts";
+import { line, Told } from "./clean.ts";
 import { nodeFloorMin, NODE_LINK_DIR, type NodeSourceDeps } from "./system.ts";
 import { distBinMember, distTarballName, expectedSha, latestLts, sha256Hex, verifyExtracted, verifyTarball } from "./node-dist.ts";
 import { SEMVER } from "./upgrade.ts";
@@ -354,9 +355,9 @@ export function realDeps(): CliDeps {
 					{ allowFail: true }
 				);
 			} catch {
-				throw new Error("systemd-run did not run");
+				throw new Told(line`systemd-run did not run`);
 			}
-			if (r.status !== 0) throw new Error(`systemd-run exited ${r.status}`);
+			if (r.status !== 0) throw new Told(line`systemd-run exited ${r.status ?? "none"}`);
 		},
 		installedVersion: () => {
 			try {
