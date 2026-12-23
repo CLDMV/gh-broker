@@ -208,11 +208,21 @@ export async function readDestructionSet(
 	const keyItems = await collectAll(octokit, "GET /repos/{owner}/{repo}/keys", { owner, repo, ...withSignal(opts) });
 	set.deployKeys = keyItems === null ? null : keyItems.length;
 	if (keyItems !== null) identities.deployKeys = keyItems.map((k) => String(recordOf(k)?.id ?? "")).filter((t) => t !== "");
-	const advisoryItems = await collectAll(octokit, "GET /repos/{owner}/{repo}/security-advisories", {
-		owner,
-		repo,
-		...withSignal(opts)
-	});
+	// Repository advisories only exist on public repos: GitHub answers 404 for a private
+	// one. That 404 (and only that, read against the repo's own `private` flag above) is a
+	// known zero with no identities, so a repo that turns public between the reserve and
+	// the approve reads its new advisories as growth. Any other failure still fails the read.
+	let advisoryItems: unknown[] | null;
+	try {
+		advisoryItems = await collectAll(octokit, "GET /repos/{owner}/{repo}/security-advisories", {
+			owner,
+			repo,
+			...withSignal(opts)
+		});
+	} catch (err) {
+		if (d.private === true && errStatus(err) === 404) advisoryItems = [];
+		else throw err;
+	}
 	set.securityAdvisories = advisoryItems === null ? null : advisoryItems.length;
 	if (advisoryItems !== null)
 		identities.securityAdvisories = advisoryItems.map((a) => String(recordOf(a)?.ghsa_id ?? "")).filter((t) => t !== "");
