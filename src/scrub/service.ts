@@ -288,6 +288,10 @@ const LADDER: ReadonlyMap<string, string> = new Map(
 
 const str = (v: unknown): string | undefined => (typeof v === "string" && v.length > 0 ? v : undefined);
 const iso = (ms: number): string => new Date(ms).toISOString();
+/** Mask GitHub and npm token shapes in text that is shown to an agent (a defence for halt
+ * reasons, which can carry an upstream error message). */
+const maskTokens = (text: string): string =>
+	text.replace(/\b(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|npm_[A-Za-z0-9]{20,})\b/g, "[masked]");
 
 /**
  * The daemon's concrete scrub service — the host implementation of the {@link ScrubVerbs}
@@ -2946,7 +2950,8 @@ export class ScrubService implements ScrubVerbs {
 					onboarding: chain.onboarding
 						? { workflow: chain.onboarding.workflow, runId: chain.onboarding.runId, bound: chain.onboarding.bound }
 						: null,
-					pendingReservation: this.pendingForChain(state, scrub.scrubId, chain)
+					pendingReservation: this.pendingForChain(state, scrub.scrubId, chain),
+					...this.chainOutcomes(chain)
 				});
 			}
 		}
@@ -2965,6 +2970,32 @@ export class ScrubService implements ScrubVerbs {
 				items: g.items.map((i) => ({ name: i.name, id: i.id, status: i.status, reason: i.reason ?? null }))
 			}));
 		return { chains, grants };
+	}
+
+	/**
+	 * The parts of a chain's report that say what has happened to it, shared by `session_status`
+	 * and the locked-out `otp_status` view so the two never drift (issue #361):
+	 * - `halts`: every halt the chain holds (the primary and the accumulated ones), the
+	 *   same set `isHalted` and `haltReason` read; empty when the chain is not halted.
+	 * - `npm`: whether the npm acknowledgement is recorded, and the packages it covers.
+	 * - `recreated`: the new repo's id once the create is PROVEN (the id and the proof
+	 *   stamp are written together); null while it is not started, attempted or ambiguous.
+	 * Halt reasons are broker-built text (names, numbers, node ids) and the quieting halt's
+	 * upstream error message; token-shaped strings are masked on the way out regardless.
+	 */
+	private chainOutcomes(chain: ChainRecord): {
+		halts: Array<{ kind: HaltRecord["kind"]; reason: string }>;
+		npm: { recorded: boolean; packages: string[] };
+		recreated: { id: number } | null;
+	} {
+		const halts = [chain.halt, ...(chain.haltMore ?? [])]
+			.filter((h): h is HaltRecord => h !== null && h !== undefined)
+			.map((h) => ({ kind: h.kind, reason: maskTokens(h.reason) }));
+		return {
+			halts,
+			npm: { recorded: chain.npmAck !== null, packages: chain.npmAck ? [...chain.npmAck.packages] : [] },
+			recreated: chain.newId !== null && chain.create.confirmed !== null ? { id: chain.newId } : null
+		};
 	}
 
 	/** The pending reservation's user-facing part for one chain, or null. Never the connection id. */
@@ -6957,7 +6988,8 @@ export class ScrubService implements ScrubVerbs {
 					repo: chain.oldName,
 					phase: chain.phase,
 					live: live !== undefined,
-					expiry: live ? iso(sessionLiveUntil(chain, live, state)) : null
+					expiry: live ? iso(sessionLiveUntil(chain, live, state)) : null,
+					...this.chainOutcomes(chain)
 				});
 			}
 		}
