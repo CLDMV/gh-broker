@@ -24,10 +24,10 @@
 
 import type { ConfigLayer } from "./config-merge.ts";
 import { SCRUB_DEFAULTS } from "../core/config.ts";
-import { fileSignature, writeFileAtomic, type AtomicWriteIo } from "./otp.ts";
+import { appendFileOwned, fileSignature, writeFileAtomic, type AtomicWriteIo } from "./otp.ts";
+import { lstatSync } from "node:fs";
 import type { ScrubFileReading } from "../scrub/store.ts";
 import { scrubStatePath } from "../scrub/paths.ts";
-import { appendFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { closeOpenSessions, walkComplete } from "../scrub/reservations.ts";
 import { asRecord, type ChainPhase } from "../scrub/types.ts";
@@ -177,6 +177,7 @@ async function resume(rest: string[], config: ConfigLayer, d: ScrubDeps): Promis
 	if (!chain.halt) throw new Error(`the chain at ${chainName} is not halted`);
 	const halt = chain.halt;
 	let updated: typeof chain;
+	let shiftLine: string | undefined;
 	if (afterBatch) {
 		// --after-batch (design #291 §3c): removes the chain's `batch-refused` and
 		// `batch-identity` halt reasons only — halts accumulate, so any other reason keeps
@@ -200,12 +201,15 @@ async function resume(rest: string[], config: ConfigLayer, d: ScrubDeps): Promis
 		}
 		const remaining = all.filter((h) => !(h.kind === "batch-refused" || h.kind === "batch-identity"));
 		updated = { ...chain, halt: remaining[0] ?? null, haltMore: remaining.slice(1) };
+		const chains = scrub.chains.map((c) => (c === chain ? updated : c)); // by identity
+		d.writeStore(path, { ...reading.state, scrubs: { ...reading.state.scrubs, [scrub.scrubId]: { ...scrub, chains } } }, seen);
+		// The checklist line goes in only once the save went through: a refused save (the
+		// store changed under the command) must not leave a line for something that didn't happen.
 		manualLine(
+			d,
 			config,
 			`${chain.oldName}: the batch halt(s) lifted (${batchHalts.map((h) => h.kind).join(", ")}); ${remaining.length} halt(s) remain`
 		);
-		const chains = scrub.chains.map((c) => (c === chain ? updated : c)); // by identity
-		d.writeStore(path, { ...reading.state, scrubs: { ...reading.state.scrubs, [scrub.scrubId]: { ...scrub, chains } } }, seen);
 		d.log(
 			`resumed ${chainName}: removed ${batchHalts.map((h) => h.kind).join(", ")}${remaining.length > 0 ? `; ${remaining.length} halt(s) remain (the chain stays halted)` : "; the chain is unhalted"}.`
 		);
@@ -297,15 +301,14 @@ async function resume(rest: string[], config: ConfigLayer, d: ScrubDeps): Promis
 			placeholders,
 			phase: walkComplete({ ...chain, offset, nextNumber, movedOut, rebuilt, foreign, placeholders }) ? "walked" : chain.phase
 		};
-		manualLine(
-			config,
+		shiftLine =
 			halt.kind === "shift"
 				? `${chain.oldName}: issue #${halt.originalNumber} landed as #${halt.landed} (a shift, the ${halt.intent ?? "action"}'s landing); offset ${offset}, nextNumber ${nextNumber}`
-				: `${chain.oldName}: number ${halt.expected} is ${halt.kind === "gone" ? "held by a deleted issue (410)" : `a foreign issue (node ${halt.nodeId})`} — accepted shift +1; offset ${offset}, nextNumber ${nextNumber}`
-		);
+				: `${chain.oldName}: number ${halt.expected} is ${halt.kind === "gone" ? "held by a deleted issue (410)" : `a foreign issue (node ${halt.nodeId})`} — accepted shift +1; offset ${offset}, nextNumber ${nextNumber}`;
 	}
 	const chains = scrub.chains.map((c) => (c === chain ? updated : c)); // by identity: a finished chain of the same name is left alone
 	d.writeStore(path, { ...reading.state, scrubs: { ...reading.state.scrubs, [scrub.scrubId]: { ...scrub, chains } } }, seen);
+	if (shiftLine !== undefined) manualLine(d, config, shiftLine); // after the save, like every other command's line
 	// The resume either clears the halt outright or promotes the next accumulated one
 	// (M2): the print names which, so the operator knows a halt is still standing.
 	const promoted = updated.halt !== null;
@@ -354,7 +357,7 @@ function resolve(rest: string[], config: ConfigLayer, d: ScrubDeps): number {
 		if (!chain.claim) throw new Error(`no claim is held at ${chainName}`);
 		const chains = scrub.chains.map((c) => (c === chain ? { ...chain, claim: null } : c)); // by identity
 		d.writeStore(path, { ...reading.state, scrubs: { ...reading.state.scrubs, [scrub.scrubId]: { ...scrub, chains } } }, seen);
-		manualLine(config, `${chain.oldName}: the number claim on #${chain.claim.number} (${chain.claim.intent}) was cleared by root`);
+		manualLine(d, config, `${chain.oldName}: the number claim on #${chain.claim.number} (${chain.claim.intent}) was cleared by root`);
 		d.log(`cleared the claim on #${chain.claim.number} at ${chainName}.`);
 		return 0;
 	}
@@ -367,6 +370,7 @@ function resolve(rest: string[], config: ConfigLayer, d: ScrubDeps): number {
 	const chains = scrub.chains.map((c) => (c === chain ? { ...chain, movedOut } : c)); // by identity
 	d.writeStore(path, { ...reading.state, scrubs: { ...reading.state.scrubs, [scrub.scrubId]: { ...scrub, chains } } }, seen);
 	manualLine(
+		d,
 		config,
 		`${chain.oldName}: transfer record for issue #${pending.originalNumber} resolved ${adopted ? `as adopted (node ${adopted})` : "as never transferred"}`
 	);
@@ -445,7 +449,7 @@ export async function lockClearCommand(rest: string[], config: ConfigLayer, d: S
 	const live = current.state.scrubs[scrubId];
 	if (!live?.holdingLock) throw new Error(`scrub ${scrubId} holds no lock on holding`);
 	d.writeStore(path, { ...current.state, scrubs: { ...current.state.scrubs, [scrubId]: { ...live, holdingLock: null } } }, seen);
-	manualLine(config, `scrub ${scrubId}: the abandoned holding lock (acquired ${live.holdingLock.acquiredAt}) was cleared by root`);
+	manualLine(d, config, `scrub ${scrubId}: the abandoned holding lock (acquired ${live.holdingLock.acquiredAt}) was cleared by root`);
 	d.log(
 		`cleared the holding lock of scrub ${scrubId}. The stale SCRUB-LOCK.json marker on holding needs a hand delete before the next scrub acquires.`
 	);
@@ -482,7 +486,7 @@ function retire(rest: string[], config: ConfigLayer, d: ScrubDeps): number {
 			: c
 	); // by identity
 	d.writeStore(path, { ...reading.state, scrubs: { ...reading.state.scrubs, [scrub.scrubId]: { ...scrub, chains } } }, seen);
-	manualLine(config, `${chain.oldName}: the chain was retired by root — phase aborted, the holding issues stay for a later cycle`);
+	manualLine(d, config, `${chain.oldName}: the chain was retired by root — phase aborted, the holding issues stay for a later cycle`);
 	d.log(`retired ${chainName}: phase aborted. The holding issues stay; a later cycle starts with a fresh open.`);
 	return 0;
 }
@@ -535,7 +539,7 @@ export async function waive(rest: string[], config: ConfigLayer, d: ScrubDeps): 
 	const phase: ChainPhase = chain.phase === "walked" && restoreCompleteOf({ ...chain, waivedItems }) ? "restored" : chain.phase;
 	const chains = scrub.chains.map((c) => (c === chain ? { ...chain, waivedItems, phase } : c)); // by identity
 	d.writeStore(path, { ...reading.state, scrubs: { ...reading.state.scrubs, [scrub.scrubId]: { ...scrub, chains } } }, seen);
-	manualLine(config, `${chain.oldName}: the restore of ${kind} "${item}" was waived BY ROOT: ${reason}`);
+	manualLine(d, config, `${chain.oldName}: the restore of ${kind} "${item}" was waived BY ROOT: ${reason}`);
 	// The audit row rides the same journal sink as the daemon's audit log — written BEFORE
 	// the marker step, so a marker failure can never lose it (round-3 item 2).
 	d.audit({
@@ -600,12 +604,30 @@ function archiveFilePath(config: ConfigLayer, chainName: string): string {
 	return join(dirname(scrubStatePath(config)), "archive", `${encodeURIComponent(chainName)}.json`);
 }
 
-/** Append one line to the store's manual.md (the same file the service writes). */
-function manualLine(config: ConfigLayer, line: string): void {
+/**
+ * Append one line to the store's manual.md (the same file the service writes), created 0600
+ * and owned like the state file, so the daemon's own appends work. The owner is read from
+ * the state file with an lstat: every caller has just saved it through writeStore, which
+ * leaves it owned by the service user. A state file that can't be lstat'd or isn't a regular
+ * file is an error (manualLine turns it into the warning). `fchown` is injectable for tests.
+ */
+export function appendManualLine(statePath: string, line: string, io: Pick<AtomicWriteIo, "fchown"> = {}): void {
+	const st = lstatSync(statePath);
+	if (!st.isFile()) throw new Error(`${statePath} is not a regular file, so manual.md has no owner to follow`);
+	appendFileOwned(join(dirname(statePath), "manual.md"), `- ${line}\n`, { uid: st.uid, gid: st.gid, mode: 0o600 }, io);
+}
+
+/** The line goes in after a save; when it can't be written the command still succeeds and says so. */
+function manualLine(d: ScrubDeps, config: ConfigLayer, line: string): void {
+	const statePath = scrubStatePath(config);
 	try {
-		appendFileSync(join(dirname(scrubStatePath(config)), "manual.md"), `- ${line}\n`);
-	} catch {
-		/* the manual is best-effort from the CLI too */
+		appendManualLine(statePath, line);
+	} catch (err) {
+		// The command's change is saved; only the checklist line is missing. Say so, with the
+		// line, so it can be added by hand.
+		d.error(
+			`warning: the change was saved but its line could not be added to ${join(dirname(statePath), "manual.md")} (${err instanceof Error ? err.message : String(err)}). Add it by hand:\n- ${line}`
+		);
 	}
 }
 

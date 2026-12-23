@@ -42,6 +42,7 @@ import {
 	rmSync,
 	fchmodSync,
 	fchownSync,
+	fstatSync,
 	statSync,
 	constants
 } from "node:fs";
@@ -283,6 +284,40 @@ export function writeFileAtomic(
 	} catch (err) {
 		rmSync(tmp, { force: true });
 		throw err;
+	}
+}
+
+/**
+ * Append text to a file the way the state file is written: created 0600, and the mode and
+ * owner set on the open descriptor, so a file a root command creates is the service user's
+ * and the daemon's own appends keep working. The folder is one the service user controls, so
+ * the path is opened once and everything after goes through that descriptor: O_NOFOLLOW
+ * refuses a symlink, O_NONBLOCK keeps a FIFO from blocking the open, and before the mode,
+ * owner or text is touched the descriptor must be a regular file with a single link (a hard
+ * link would have another file appended to, set to 0600 and handed to the service user).
+ * `fchown` (it needs root) is injectable for tests.
+ */
+export function appendFileOwned(
+	path: string,
+	text: string,
+	{ uid, gid, mode = 0o600 }: { uid: number; gid: number; mode?: number },
+	{ fchown = fchownSync }: Pick<AtomicWriteIo, "fchown"> = {}
+): void {
+	const fd = openSync(
+		path,
+		constants.O_WRONLY | constants.O_APPEND | constants.O_CREAT | constants.O_NOFOLLOW | constants.O_NONBLOCK,
+		0o600
+	);
+	try {
+		const st = fstatSync(fd);
+		if (!st.isFile()) throw new Error(`${path} is not a regular file`);
+		if (st.nlink !== 1) throw new Error(`${path} has ${st.nlink} hard links`);
+		fchmodSync(fd, mode);
+		fchown(fd, uid, gid);
+		writeSync(fd, text);
+		fsyncSync(fd);
+	} finally {
+		closeSync(fd);
 	}
 }
 
