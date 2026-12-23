@@ -295,6 +295,13 @@ export function realDeps(): CliDeps {
 		holdingMarkerRead: async () => (await scrubGithubForRoot()).holdingMarker(),
 		holdingMarkerWrite: async (content, sha) => (await scrubGithubForRoot()).writeHoldingMarker(content, sha),
 		identity: async (fullName) => (await scrubGithubForRoot()).identity(fullName) ?? undefined,
+		holdingRepoId: async () => {
+			const holdingRepo = (JSON.parse(readFileSync(configPath(), "utf8")) as ConfigLayer).scrub?.holdingRepo;
+			if (!holdingRepo) throw new Error("config.scrub.holdingRepo is not set");
+			return (await (await scrubGithubForRoot()).identity(holdingRepo))?.id;
+		},
+		issueNodeById: async (nodeId) => (await scrubGithubForRoot()).issueNodeById(nodeId),
+		findTransferredIssue: async (repoId, createdAt) => (await scrubGithubForRoot()).findTransferredIssue(repoId, createdAt),
 		storeSeed: (cfg, name, seed) => {
 			const secrets = cfg.secrets?.path || process.env.GH_BROKER_SECRETS || join(configDir(), "secrets.json");
 			const gid = requireGid(SVC);

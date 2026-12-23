@@ -327,7 +327,7 @@ async function resume(rest: string[], config: ConfigLayer, d: ScrubDeps): Promis
  * node id the human found; `--not-transferred` drops it (the issue never left the old
  * repo). The walk continues on the next action.
  */
-function resolve(rest: string[], config: ConfigLayer, d: ScrubDeps): number {
+async function resolve(rest: string[], config: ConfigLayer, d: ScrubDeps): Promise<number> {
 	const args = parseArgs("resolve", rest);
 	const [chainName, record] = args.words;
 	const adopted = args.values["--adopted"];
@@ -364,6 +364,10 @@ function resolve(rest: string[], config: ConfigLayer, d: ScrubDeps): number {
 	const key = `pending:${record}`;
 	const pending = chain.movedOut[key];
 	if (!pending) throw new Error(`no pending transfer record "pending:${record}" at ${chainName}`);
+	// Root's word is not enough: GitHub is asked first, and a read that fails or settles
+	// nothing refuses with the store untouched (the CAS signature was taken before the reads).
+	if (adopted) await proveAdopted(d, chain, record, adopted, pending);
+	else await proveNotTransferred(d, chain, record, pending);
 	const movedOut = { ...chain.movedOut };
 	delete movedOut[key];
 	if (adopted) movedOut[adopted] = { originalNumber: pending.originalNumber, resolution: "in-holding", createdAt: pending.createdAt ?? "" };
@@ -376,6 +380,60 @@ function resolve(rest: string[], config: ConfigLayer, d: ScrubDeps): number {
 	);
 	d.log(`resolved ${key} at ${chainName}${adopted ? ` as in-holding under ${adopted}` : " as never transferred"}.`);
 	return 0;
+}
+
+type PendingRecord = ChainRecord["movedOut"][string];
+
+/** Runs one GitHub read for `resolve`; a failure is a refusal that names the read. */
+async function readFor<T>(what: string, read: () => Promise<T>): Promise<T> {
+	try {
+		return await read();
+	} catch (err) {
+		throw new Error(`could not ${what} (${err instanceof Error ? err.message : String(err)}) — nothing was changed`, { cause: err });
+	}
+}
+
+/**
+ * `resolve --adopted <node id>`: the node must be an issue that sits in the configured
+ * holding repo and came from this chain's old repo. The origin proof is the daemon's own
+ * adoption search (`findTransferredIssue`: the holding issue whose TransferredEvent names
+ * the old repo's id and whose creation time is the one the pending record holds), and the
+ * node it finds must be the one root named.
+ */
+async function proveAdopted(d: ScrubDeps, chain: ChainRecord, record: string, adopted: string, pending: PendingRecord) {
+	if (!pending.createdAt)
+		throw new Error(
+			`the pending record for node ${record} holds no creation time, so nothing can prove where ${adopted} came from — nothing was changed`
+		);
+	if (chain.movedOut[adopted]) throw new Error(`node ${adopted} is already recorded at ${chain.oldName} — nothing was changed`);
+	const holdingId = await readFor("read the holding repo", () => d.holdingRepoId());
+	if (holdingId === undefined) throw new Error("the holding repo does not resolve — nothing was changed");
+	const node = await readFor(`read node ${adopted}`, () => d.issueNodeById(adopted));
+	if (!node || node.nodeId !== adopted) throw new Error(`node ${adopted} is not an issue GitHub can find — nothing was changed`);
+	if (node.repoDatabaseId !== holdingId)
+		throw new Error(`node ${adopted} is an issue in repo id ${node.repoDatabaseId}, not in the holding repo — nothing was changed`);
+	const found = await readFor("search holding for the transferred issue", () => d.findTransferredIssue(chain.oldId, pending.createdAt!));
+	if (!found || found.nodeId !== adopted)
+		throw new Error(
+			`node ${adopted} is not the holding issue that came from ${chain.oldName} (repo id ${chain.oldId}) with the recorded creation time — nothing was changed`
+		);
+}
+
+/** `resolve --not-transferred`: the source node (the record's key) must still be the recorded issue in the old repo, by repo id. */
+async function proveNotTransferred(d: ScrubDeps, chain: ChainRecord, record: string, pending: PendingRecord) {
+	const node = await readFor(`read node ${record}`, () => d.issueNodeById(record));
+	if (!node)
+		throw new Error(
+			`node ${record} is not an issue GitHub can find, so it is not shown to still be in ${chain.oldName} — nothing was changed`
+		);
+	if (node.repoDatabaseId !== chain.oldId)
+		throw new Error(
+			`node ${record} is an issue in repo id ${node.repoDatabaseId}, not ${chain.oldName} (repo id ${chain.oldId}) — it did move; resolve it with --adopted — nothing was changed`
+		);
+	if (node.number !== pending.originalNumber)
+		throw new Error(
+			`node ${record} is issue #${node.number} in ${chain.oldName}, not the recorded #${pending.originalNumber} — nothing was changed`
+		);
 }
 
 /** `sudo gh-broker scrub show-archive <chain>`: print the chain's issue archive (root reads it). */
@@ -665,6 +723,14 @@ export interface ScrubDeps {
 	/** The repo at a full name, or undefined when there is none (404) — resume
 	 * --after-squat's check that a human really removed the squatter (design #291 §4, PC). */
 	identity: (fullName: string) => Promise<{ id: number; fullName: string } | undefined>;
+	/** The configured holding repo's numeric id, or undefined when it does not resolve. */
+	holdingRepoId: () => Promise<number | undefined>;
+	/** Where an issue node lives now (its number and its repository's database id), or
+	 * undefined when it does not resolve — `resolve` checks the issue it is told about. */
+	issueNodeById: (nodeId: string) => Promise<{ nodeId: string; number: number; repoDatabaseId: number } | undefined>;
+	/** The holding issue that came from the repo id with that creation time (the daemon's
+	 * adoption search) — `resolve --adopted`'s proof of origin. */
+	findTransferredIssue: (repoId: number, createdAt: string) => Promise<{ nodeId: string; number: number } | undefined>;
 }
 
 /** Run one `scrub` subcommand. Returns the exit code; throws on a failure the dispatcher reports. */
