@@ -153,7 +153,7 @@ export interface ScrubGithub {
 	/** The npm-provenance check (design #291 §6): the repo's root package.json package
 	 * against the registry — whether any visible version is provenance-attested, and the
 	 * package names the ack list must cover. Workspace members are taken as declared. */
-	npmProvenance(fullName: string): Promise<{ provenance: boolean; packages: string[] }>;
+	npmProvenance(fullName: string): Promise<{ provenance: boolean; packages: string[]; note?: string }>;
 	/** A repo's facts for the create's adoption (GET /repos/{owner}/{repo} — the docs'
 	 * "Get a repository"): the id, the canonical name, private, the creation time and
 	 * whether discussions are on. Undefined when there is no repo (404); other failures
@@ -1731,16 +1731,20 @@ async function repoCreateOf(
 	return { id: created.data.id, fullName: created.data.full_name };
 }
 
-/** The npm-provenance check: the repo's root package.json against the registry. */
+/** The npm-provenance check: the repo's root package.json against the registry. Only an
+ * answer that is clearly "there is no package" reads as `none`; a file that can't be read, a
+ * manifest that isn't an object and a registry answer of any unknown shape throw, so the
+ * gate never reads "none" from something it did not understand. */
 async function npmProvenanceOf(
 	octokit: Octokit,
 	fullName: string,
 	signal: { signal: AbortSignal } | undefined
-): Promise<{ provenance: boolean; packages: string[] }> {
+): Promise<{ provenance: boolean; packages: string[]; note?: string }> {
 	const parsed = splitFullName(fullName);
 	if (!parsed) throw new Error(`"${fullName}" is not an owner/repo name`);
 	const { owner, repo } = parsed;
-	let manifest: { name?: unknown; workspaces?: unknown };
+	const none = { provenance: false, packages: [] as string[] };
+	let manifest: Record<string, unknown>;
 	try {
 		const res = await req(octokit, "GET /repos/{owner}/{repo}/contents/{path}", {
 			owner,
@@ -1748,33 +1752,55 @@ async function npmProvenanceOf(
 			path: "package.json",
 			...withSignal(signal)
 		});
-		// The contents response is a union (file | dir | symlink | submodule | array): the
-		// discriminant picks the file variant, whose content carries the base64 manifest.
-		const file = Array.isArray(res.data) ? undefined : res.data.type === "file" ? res.data : undefined;
-		const raw = file?.content;
-		if (typeof raw !== "string") return { provenance: false, packages: [] };
-		const parsedManifest: unknown = JSON.parse(Buffer.from(raw, "base64").toString("utf8"));
-		manifest = isRecord(parsedManifest) ? parsedManifest : {};
+		// The contents response is a union (file | dir | symlink | submodule | array): a folder
+		// or a submodule at that path is no manifest.
+		if (Array.isArray(res.data)) return none;
+		if (res.data.type === "submodule") return none;
+		if (res.data.type !== "file")
+			throw new Error(`package.json is a ${String(res.data.type)}, not a file — the provenance gate cannot read it`);
+		const raw = res.data.content;
+		// A file over 1 MB comes back with no content: it can't be read here, so it isn't "none".
+		if (typeof raw !== "string" || raw.length === 0)
+			throw new Error("package.json came back with no readable content — the provenance gate cannot read it");
+		let json: unknown;
+		try {
+			json = JSON.parse(Buffer.from(raw, "base64").toString("utf8"));
+		} catch {
+			throw new Error("package.json is not valid JSON — the provenance gate cannot read it");
+		}
+		if (!isRecord(json)) throw new Error("package.json is not a JSON object — the provenance gate cannot read it");
+		manifest = json;
 	} catch (err) {
-		if (errStatus(err) === 404) return { provenance: false, packages: [] }; // no package.json: nothing to ack
+		if (errStatus(err) === 404) return none; // no package.json: nothing to ack
 		throw err;
 	}
-	if (typeof manifest.name !== "string" || !manifest.name) return { provenance: false, packages: [] };
+	const name = manifest.name;
+	if (typeof name !== "string" || !name) return none;
 	// The registry is public; a plain fetch (the signal still bounds it).
 	// The registry URL form: an unscoped name goes in as-is, a scoped one as
 	// `@scope%2fname` — the @ stays literal and the / is percent-encoded
 	// (https://docs.npmjs.com/registry-package-format; encodeURIComponent would also
 	// encode the @, which the registry answers 404).
-	const encoded = npmRegistryPath(manifest.name);
-	const packumentRes = await fetch(`https://registry.npmjs.org/${encoded}`, { signal: signal?.signal });
-	if (packumentRes.status === 404) return { provenance: false, packages: [] }; // never published: nothing to ack
+	const packumentRes = await fetch(`https://registry.npmjs.org/${npmRegistryPath(name)}`, { signal: signal?.signal });
+	if (packumentRes.status === 404) return { ...none, note: `${name} is not on the public registry; a private package answers the same` };
 	if (!packumentRes.ok)
-		throw new Error(`the npm registry returned ${packumentRes.status} for ${manifest.name} — the provenance gate cannot read it`);
-	const parsedPackument: unknown = await packumentRes.json();
-	const versions = isRecord(parsedPackument) && isRecord(parsedPackument.versions) ? parsedPackument.versions : {};
-	const provenance = Object.values(versions).some(
+		throw new Error(`the npm registry returned ${packumentRes.status} for ${name} — the provenance gate cannot read it`);
+	let packument: unknown;
+	try {
+		packument = await packumentRes.json();
+	} catch {
+		throw new Error(`the npm registry's answer for ${name} is not JSON — the provenance gate cannot read it`);
+	}
+	if (!isRecord(packument) || packument.name !== name)
+		throw new Error(`the npm registry's answer for ${name} is not that package's record — the provenance gate cannot read it`);
+	if (!isRecord(packument.versions)) {
+		// An unpublished package keeps its record with a time.unpublished entry and no versions.
+		if (isRecord(packument.time) && isRecord(packument.time.unpublished)) return none;
+		throw new Error(`the npm registry's record for ${name} has no versions — the provenance gate cannot read it`);
+	}
+	const provenance = Object.values(packument.versions).some(
 		(v) => isRecord(v) && isRecord(v.dist) && isRecord(v.dist.attestations) && v.dist.attestations.provenance != null
 	);
 	// Workspace members are taken as declared: only the root package is checked.
-	return { provenance, packages: provenance ? [manifest.name] : [] };
+	return { provenance, packages: provenance ? [name] : [] };
 }

@@ -1219,13 +1219,16 @@ export class ScrubService implements ScrubVerbs {
 				);
 		}
 		let provenance = false;
+		let npmNote: string | undefined;
 		let issueCount = 0;
 		if (kind === "delete") {
 			// The npm-provenance state and the live issue count, read by the broker (§5's
 			// checks 3 and 5 consume them; the reserve result shows the count). Issues left
 			// behind — open or closed — would be destroyed, so the reserve refuses until
 			// they are moved out.
-			provenance = (await this.readOrRefuse("the npm provenance", { scrub: context }, () => github.npmProvenance(fullName))).provenance;
+			const npmRead = await this.readOrRefuse("the npm provenance", { scrub: context }, () => github.npmProvenance(fullName));
+			provenance = npmRead.provenance;
+			npmNote = npmRead.note;
 			issueCount = (await this.readOrRefuse("the repo's issues", { scrub: context }, () => github.allIssues(fullName))).count;
 			if (issueCount > 0)
 				throw new ScrubRefusal(
@@ -1291,7 +1294,9 @@ export class ScrubService implements ScrubVerbs {
 				destructionSet: destruction
 			};
 			const reservation: ScrubReservation =
-				kind === "delete" ? { ...base, kind: "delete", issueCount, npmProvenance: provenance } : { ...base, kind: "npm_ack", packages };
+				kind === "delete"
+					? { ...base, kind: "delete", issueCount, npmProvenance: provenance, ...(npmNote !== undefined ? { npmNote } : {}) }
+					: { ...base, kind: "npm_ack", packages };
 			this.store.write({
 				...state,
 				reservation,
@@ -1639,11 +1644,14 @@ export class ScrubService implements ScrubVerbs {
 				this.refuseUnknownDestruction(destruction, `item ${i + 1}: `, { scrub: { action: "reserve" } });
 			}
 			let npmProvenance: boolean | undefined;
+			let npmNote: string | undefined;
 			const itemContext: { scrub: ScrubAudit } = { scrub: { action: "reserve" } };
 			const itemPrefix = `item ${i + 1}: `;
-			if (step === "delete")
-				npmProvenance = (await this.readOrRefuse("the npm provenance", itemContext, () => github.npmProvenance(fullName), itemPrefix))
-					.provenance;
+			if (step === "delete") {
+				const npmRead = await this.readOrRefuse("the npm provenance", itemContext, () => github.npmProvenance(fullName), itemPrefix);
+				npmProvenance = npmRead.provenance;
+				npmNote = npmRead.note;
+			}
 			if (step === "npm_ack" && entry.packages) {
 				const provenance = await this.readOrRefuse("the npm provenance", itemContext, () => github.npmProvenance(fullName), itemPrefix);
 				if (provenance.provenance && provenance.packages.some((p) => !(entry.packages ?? []).includes(p)))
@@ -1690,6 +1698,7 @@ export class ScrubService implements ScrubVerbs {
 				...(entry.budgets !== undefined ? { budgets: entry.budgets } : {}),
 				...(lengthEstimate !== undefined ? { sessionLengthSeconds: lengthEstimate, globalShare: shareEstimate } : {}),
 				...(npmProvenance !== undefined ? { npmProvenance } : {}),
+				...(npmNote !== undefined ? { npmNote } : {}),
 				...(entry.packages !== undefined ? { packages: entry.packages } : {})
 			});
 		}
