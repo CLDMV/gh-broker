@@ -86,7 +86,9 @@ describe("the zero-issue gate reads twice (16)", () => {
 			count: 0,
 			lowest: undefined
 		});
-		const query = String((ok.request.mock.calls.find(([route]: [string]) => route === "POST /graphql")![1] as Params).query);
+		const gql = ok.request.mock.calls.find(([route]: [string]) => route === "POST /graphql");
+		expect(gql, "the second count is asked over GraphQL").toBeDefined();
+		const query = String((gql![1] as Params).query);
 		expect(query).toContain("issues(first:100");
 		expect(query).toContain("totalCount");
 	});

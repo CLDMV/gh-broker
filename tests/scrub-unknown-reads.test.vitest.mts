@@ -159,7 +159,13 @@ describe("a malformed list is unknown, with its reason, and nothing else changes
 
 	it("a total that does not match the names is unknown", async () => {
 		const set = await read(
-			octokitWith({ "GET /repos/{owner}/{repo}/actions/secrets": { total_count: 3, secrets: [{ name: "A" }, { name: "B" }] } })
+			octokitWith({
+				// Two names under a total of 3 asks for a next page, which is empty: the total and the names never agree.
+				"GET /repos/{owner}/{repo}/actions/secrets": (params: Params) => ({
+					total_count: 3,
+					secrets: params.page === 1 ? [{ name: "A" }, { name: "B" }] : []
+				})
+			})
 		);
 		expect(set.secrets.repo).toBeNull();
 		expect(set.unread?.["secrets.repo"]).toBe("gave a total of 3 and 2 entries");
@@ -171,7 +177,7 @@ describe("a malformed list is unknown, with its reason, and nothing else changes
 			octokitWith({ "GET /repos/{owner}/{repo}/security-advisories": Array.from({ length: 100 }, (_, i) => ({ ghsa_id: `GHSA-${i}` })) })
 		);
 		expect(set.securityAdvisories).toBeNull();
-		expect(set.unread?.securityAdvisories).toMatch(/hit the walk cap/);
+		expect(String(set.unread?.securityAdvisories)).toMatch(/hit the walk cap/);
 	});
 
 	it.each([
@@ -181,7 +187,7 @@ describe("a malformed list is unknown, with its reason, and nothing else changes
 		const repo = { [field]: undefined };
 		const set = await read(octokitWith({}, repo));
 		expect(set[key as "wiki" | "pages"]).toBe(false);
-		expect(set.unread?.[key]).toMatch(/no has_/);
+		expect(String(set.unread?.[key])).toMatch(/no has_/);
 		expect(unknownDestructionText(set)).toMatch(new RegExp(` — ${key} is unknown$`));
 	});
 

@@ -135,7 +135,7 @@ describe("an unknown field at the consuming steps, with the reasons (11, 15)", (
 		const h = harness({ grants: [grantFixture()] });
 		(h.github.destructionSet as Mock).mockResolvedValue(live());
 		await expect(h.call({ action: "batch_draw", grantId: "grant-1", owner: "example-org", repo: "repo", ...ARGS })).rejects.toThrow(
-			new RegExp(`example-org/repo's ${text.source}`)
+			new RegExp(`example-org/repo's ${text.source.replace(/^the /, "")}`)
 		);
 		expect(h.github.repoDelete).not.toHaveBeenCalled();
 	});
@@ -343,12 +343,30 @@ describe("what the delete draw and repo_delete say and spend when a read fails",
 		await h.call({ action: "reserve", kind: "delete", owner: "example-org", repo: "repo", ...ARGS });
 		const reservationId = h.readState().reservation!.id;
 		const retries = h.readState().scrubs!["scrub-1"]!.chains[0]!.delete.retries;
-		(h.github.identity as Mock).mockRejectedValue(new Error("read down"));
+		// The first identity read (the reserved id) answers; the crash check's read is the one that fails.
+		const live = await (h.github.identity as Mock)("example-org/repo");
+		(h.github.identity as Mock).mockReset().mockResolvedValueOnce(live).mockRejectedValue(new Error("read down"));
 		await expect(h.call({ action: "repo_delete", reservationId, ...CONSUME })).rejects.toThrow(
 			/repo_delete: the crash check's read of example-org\/repo could not be read \(read down\)\. The reservation is still pending and nothing was spent/
 		);
 		expect(h.readState().reservation?.id).toBe(reservationId);
 		expect(h.readState().scrubs!["scrub-1"]!.chains[0]!.delete.retries).toBe(retries);
+	});
+
+	it.each([
+		["identity", "the repo's identity"],
+		["allIssues", "the issue count"],
+		["destructionSet", "the destruction set"]
+	])("repo_delete: a failed %s read before the code keeps the reservation", async (verb, what) => {
+		const h = harness();
+		await h.call({ action: "reserve", kind: "delete", owner: "example-org", repo: "repo", ...ARGS });
+		const reservationId = h.readState().reservation!.id;
+		(h.github[verb as "identity"] as Mock).mockRejectedValue(new Error("read down"));
+		await expect(h.call({ action: "repo_delete", reservationId, ...CONSUME })).rejects.toThrow(
+			new RegExp(`repo_delete: ${what} could not be read \\(read down\\)\\. The reservation is still pending and nothing was spent`)
+		);
+		expect(h.readState().reservation?.id).toBe(reservationId);
+		expect(h.github.repoDelete).not.toHaveBeenCalled();
 	});
 
 	it("lock_release's refusal names root's lock-clear", async () => {
