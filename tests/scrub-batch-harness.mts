@@ -65,6 +65,7 @@ export const READ_SET = (over: Record<string, unknown> = {}) => ({
 
 const SNAPSHOT = {
 	takenAt: iso(T0),
+	format: 1,
 	kinds: { labels: [] },
 	issueState: {},
 	orgSecretAccess: { actions: [], dependabot: [], variables: [] }
