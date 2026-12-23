@@ -78,7 +78,7 @@ function assertSafeName(name: string): string {
 	return name;
 }
 
-function credName(ref: string): string {
+export function credName(ref: string): string {
 	if (!ref.startsWith(CRED_PREFIX)) throw new Error(`secrets: bad credential ref "${ref}"`);
 	return assertSafeName(ref.slice(CRED_PREFIX.length));
 }

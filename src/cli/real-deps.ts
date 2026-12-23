@@ -46,6 +46,7 @@ import {
 	requireUid,
 	requireGid,
 	systemdCredsEncrypt,
+	trySystemdCredDecrypt,
 	writeCredsDropin,
 	restartService,
 	ensureAgentGroup,
@@ -218,15 +219,28 @@ export function realDeps(): CliDeps {
 	/** The scrub GitHub client root's commands use (lock-clear's live count and the
 	 * marker read/write), built lazily from the config's scrub credential. */
 	async function scrubGithubForRoot(): Promise<import("../scrub/github.ts").ScrubGithub> {
-		const { loadSecretStore } = await import("../secrets.ts");
+		const { loadSecretStore, credName } = await import("../secrets.ts");
 		const { Octokit } = await import("@octokit/core");
 		const { scrubGithub } = await import("../scrub/github.ts");
 		const cfg: ConfigLayer = JSON.parse(readFileSync(configPath(), "utf8"));
 		if (!cfg.scrub?.credential || !cfg.scrub?.holdingRepo)
 			throw new Error("config.scrub needs its credential and holdingRepo — the scrub credential is required");
 		const scrub = cfg.scrub as { credential: string; holdingRepo: string };
-		const secrets = loadSecretStore(cfg as never);
-		return scrubGithub(() => new Octokit({ auth: secrets.resolve(scrub.credential) }), scrub.holdingRepo, {
+		// systemd only sets $CREDENTIALS_DIRECTORY for the service, never for a sudo shell, so
+		// the systemd-creds store can't be loaded here. As root, decrypt the one credential
+		// straight from its .cred file, the way the installer does; the file store reads its
+		// secrets file as usual. The token only ever goes to the Octokit client.
+		let token: string;
+		if ((cfg.secrets?.provider ?? "systemd-creds") === "systemd-creds") {
+			const name = credName(scrub.credential);
+			const credFile = join(dirname(configPath()), "creds", `${name}.cred`);
+			const decrypted = trySystemdCredDecrypt(name, credFile);
+			if (!decrypted) throw new Error(`secrets: the scrub credential "${name}" could not be decrypted from ${credFile}`);
+			token = decrypted;
+		} else {
+			token = loadSecretStore(cfg as never).resolve(scrub.credential);
+		}
+		return scrubGithub(() => new Octokit({ auth: token }), scrub.holdingRepo, {
 			timeoutMs: Number(process.env.GH_BROKER_SCRUB_TIMEOUT_MS ?? 10_000)
 		});
 	}
