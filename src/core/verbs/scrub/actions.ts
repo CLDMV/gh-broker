@@ -269,7 +269,7 @@ export const SCRUB_ACTIONS: readonly ScrubActionDecl[] = [
 		action: "session_status",
 		budget: null,
 		description:
-			"Report the caller's chains: phase, each budget used and remaining, the expiry, nextNumber/maxNumber and the snapshot as counts and kinds only, plus any halts (kind and reason), whether the npm ack is recorded and for which packages, and the recreated repo's id once the create is proven. No OTP, no token; works under the hard lock.",
+			"Report the caller's chains: phase, each budget used and remaining, the expiry, nextNumber/maxNumber and the snapshot as counts and kinds only, plus any halts (kind and reason), any unresolved transfer records (they refuse the next action like a halt but are not halts), whether the npm ack is recorded and for which packages, and the recreated repo's id once the create is proven. No OTP, no token; works under the hard lock.",
 		schema: { type: "object", additionalProperties: false, properties: {} }
 	},
 	{

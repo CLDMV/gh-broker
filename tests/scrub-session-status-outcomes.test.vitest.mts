@@ -250,3 +250,38 @@ describe("the locked-out view (otp_status) carries the same fields", () => {
 		});
 	});
 });
+
+describe("session_status unresolved transfer records", () => {
+	it("reports a pending record the next action cannot settle, without a halt", async () => {
+		const h = harness();
+		h.seed([
+			chainFixture({
+				movedOut: {
+					"pending:node-4": { originalNumber: 4, resolution: "in-holding" },
+					"node-5": { originalNumber: 5, resolution: "in-holding" }
+				}
+			})
+		]);
+		const chain = (await h.status())[0]!;
+		expect(chain.halts).toEqual([]);
+		expect(chain.unresolved).toEqual({ count: 1, items: [{ issue: 4, node: "node-4" }] });
+	});
+
+	it("reports none when every record is settled", async () => {
+		const h = harness();
+		h.seed([chainFixture()]);
+		expect((await h.status())[0]!.unresolved).toEqual({ count: 0, items: [] });
+	});
+});
+
+describe("session_status masks every token shape in a halt reason", () => {
+	const shapes = ["ghp_", "gho_", "ghu_", "ghs_", "ghr_", "github_pat_", "npm_"];
+	it.each(shapes)("masks %s", async (prefix) => {
+		const h = harness();
+		const secret = `${prefix}${"A1b2C3d4E5".repeat(4)}`;
+		h.seed([chainFixture({ halt: { at, kind: "squat", reason: `failed with ${secret} here` } })]);
+		const out = JSON.stringify(await h.status());
+		expect(out).not.toContain(secret);
+		expect(out).toContain("[masked]");
+	});
+});
