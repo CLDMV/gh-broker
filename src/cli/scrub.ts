@@ -570,8 +570,9 @@ export async function waive(rest: string[], config: ConfigLayer, d: ScrubDeps): 
 				)
 			]);
 			if ("error" in markerRead) {
-				d.log(
-					`the waive is saved, but the SCRUB-LOCK.json marker could not be read (${errMessage(markerRead.error)}) — the marker was not updated. Check it on the holding repo by hand.`
+				const status = errStatus(markerRead.error);
+				d.error(
+					`warning: the waive is saved, but the SCRUB-LOCK.json marker could not be read (${status === undefined ? "" : `HTTP ${status}: `}${errMessage(markerRead.error)}) — the marker was not updated. Check it on the holding repo by hand.`
 				);
 				break;
 			}
