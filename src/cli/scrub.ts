@@ -457,21 +457,25 @@ function showSnapshot(rest: string[], config: ConfigLayer, d: ScrubDeps): number
 	return 0;
 }
 
-/** `sudo gh-broker scrub lock-clear <scrubId>`: the live holding count decides (the store's
- * in-holding records are a first gate). The command is async because the check is a live
- * GitHub read. */
+/**
+ * `sudo gh-broker scrub lock-clear <scrubId>`: clears the lock of a scrub and the
+ * SCRUB-LOCK.json marker that carries its id, once holding has no issue. The live count
+ * decides (the store's in-holding records are a first gate). The state is saved before the
+ * marker is deleted: a transfer records itself in the state before it moves anything, so
+ * one that starts after the count makes the save refuse and the marker stays. A missing
+ * state file is fine: the marker alone is cleared, and no state file is created.
+ */
 export async function lockClearCommand(rest: string[], config: ConfigLayer, d: ScrubDeps): Promise<number> {
 	const scrubId = parseArgs("lock-clear", rest).words[0];
 	if (!scrubId) throw new Error("name the scrub: sudo gh-broker scrub lock-clear <scrubId>");
 	const path = scrubStatePath(config);
+	const seen = fileSignature(path);
 	const reading = d.readStore(path);
-	if (reading.status !== "ok") throw new Error(`no readable scrub state at ${path}`);
-	const scrub = reading.state.scrubs[scrubId];
-	if (!scrub) throw new Error(`no scrub "${scrubId}" in the scrub store`);
-	if (!scrub.holdingLock) throw new Error(`scrub ${scrubId} holds no lock on holding`);
+	if (reading.status === "corrupt") throw new Error(`no readable scrub state at ${path}`);
+	const scrub = reading.status === "ok" ? reading.state.scrubs[scrubId] : undefined;
 	// A first, records-shaped gate: an in-holding record IS an issue sitting in holding
 	// (`returned` ones went back to the old repo — they are not here any more).
-	const holding = scrub.chains.flatMap((c) =>
+	const holding = (scrub?.chains ?? []).flatMap((c) =>
 		Object.entries(c.movedOut)
 			.filter(([, m]) => m.resolution === "in-holding")
 			.map(([nodeId, m]) => `${c.oldName} #${m.originalNumber} (${nodeId})`)
@@ -483,16 +487,53 @@ export async function lockClearCommand(rest: string[], config: ConfigLayer, d: S
 	// Then the live truth, exactly like lock_release's check.
 	const issues = await d.holdingIssueCount();
 	if (issues > 0) throw new Error(`the holding repo has at least ${issues} issue(s) — the lock clears only from a zero-issue holding`);
-	const seen = fileSignature(path);
-	const current = d.readStore(path);
-	if (current.status !== "ok") throw new Error(`no readable scrub state at ${path}`);
-	const live = current.state.scrubs[scrubId];
-	if (!live?.holdingLock) throw new Error(`scrub ${scrubId} holds no lock on holding`);
-	d.writeStore(path, { ...current.state, scrubs: { ...current.state.scrubs, [scrubId]: { ...live, holdingLock: null } } }, seen);
-	manualLine(d, config, `scrub ${scrubId}: the abandoned holding lock (acquired ${live.holdingLock.acquiredAt}) was cleared by root`);
-	d.log(
-		`cleared the holding lock of scrub ${scrubId}. The stale SCRUB-LOCK.json marker on holding needs a hand delete before the next scrub acquires.`
-	);
+	let marker: Awaited<ReturnType<ScrubDeps["holdingMarkerRead"]>>;
+	try {
+		marker = await d.holdingMarkerRead();
+	} catch (err) {
+		throw new Error(
+			`the SCRUB-LOCK.json marker on the holding repo could not be read (${errMessage(err)}) — nothing was changed. Fix or delete that file by hand, then run this again`,
+			{ cause: err }
+		);
+	}
+	const stateHolds = Boolean(scrub?.holdingLock);
+	const markerIs = marker?.content.scrubId === scrubId;
+	if (!stateHolds && !markerIs) {
+		const on = marker ? ` (the marker on holding is of scrub ${marker.content.scrubId})` : "";
+		throw new Error((scrub ? `scrub ${scrubId} holds no lock on holding` : `no scrub "${scrubId}" in the scrub store`) + on);
+	}
+	if (scrub?.holdingLock && reading.status === "ok") {
+		const lock = scrub.holdingLock;
+		d.writeStore(path, { ...reading.state, scrubs: { ...reading.state.scrubs, [scrubId]: { ...scrub, holdingLock: null } } }, seen);
+		manualLine(d, config, `scrub ${scrubId}: the abandoned holding lock (acquired ${lock.acquiredAt}) was cleared by root`);
+		d.log(`cleared the holding lock of scrub ${scrubId} in the state.`);
+	}
+	if (!marker) return 0;
+	if (!markerIs) {
+		d.log(`The SCRUB-LOCK.json marker on holding is of scrub ${marker.content.scrubId}, not this one; it was left alone.`);
+		return 0;
+	}
+	if (stateHolds && scrub && marker.content.tokenHash !== scrub.tokenHash) {
+		d.log(
+			`The SCRUB-LOCK.json marker on holding carries another token than scrub ${scrubId} in the state, so it was left alone. Another broker may hold the lock; clear it there.`
+		);
+		return 0;
+	}
+	if (!stateHolds) {
+		const repos = (marker.content.chains ?? []).map((c) => `${c.repo} (${c.phase})`).join(", ") || "none";
+		d.log(
+			`The state does not hold this lock. The marker names user ${marker.content.user ?? "unknown"}, acquired ${marker.content.acquiredAt ?? "at an unknown time"}, repos: ${repos}. Deleting it is right only if no other broker runs this scrub; this command can't check that.`
+		);
+	}
+	try {
+		await d.holdingMarkerDelete(marker.sha);
+	} catch (err) {
+		d.error(
+			`${stateHolds ? "The lock is cleared in the state, but the" : "The"} SCRUB-LOCK.json marker on holding is still there (${errMessage(err)}). Run the same command again to delete it.`
+		);
+		return 1;
+	}
+	d.log(`deleted the SCRUB-LOCK.json marker of scrub ${scrubId} on holding.`);
 	return 0;
 }
 
@@ -720,6 +761,8 @@ export interface ScrubDeps {
 	holdingMarkerRead: () => Promise<{ sha: string; content: HoldingMarker } | undefined>;
 	/** Writes the marker (design #291 §4a), replacing the given sha when present. */
 	holdingMarkerWrite: (content: HoldingMarker, sha: string | undefined) => Promise<void>;
+	/** Deletes the marker by its sha (lock-clear). */
+	holdingMarkerDelete: (sha: string) => Promise<void>;
 	/** The journal audit (the same systemd-cat sink the daemon's audit log uses). The
 	 * shape matches OtpDeps.audit's so CliDeps carries one implementation for both. */
 	audit: (entry: { ts: string; decision: string; by?: string; user?: string; detail?: string }) => void;

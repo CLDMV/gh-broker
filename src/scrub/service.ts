@@ -67,6 +67,7 @@ import {
 import { crashPoint } from "./crash.ts";
 import type { RepoIdentity } from "../core/verbs/scrub/repo-id.ts";
 import type { HoldingMarker } from "../core/verbs/scrub/holding-lock.ts";
+import { acquiredAtOf, markerRefusal, stateLockRefusal } from "./lock-check.ts";
 import type { SnapshotRead } from "../core/verbs/scrub/snapshot.ts";
 import type { ScrubGithub } from "./github.ts";
 import { Pacer } from "./pacer.ts";
@@ -2400,8 +2401,8 @@ export class ScrubService implements ScrubVerbs {
 				);
 			const scrubRec = pre.state.scrubs[grant.scrubId];
 			if (scrubRec?.holdingLock === null) {
-				const otherLock = Object.values(pre.state.scrubs).find((s) => s.holdingLock !== null && s.tokenHash !== grant.tokenHash);
-				if (otherLock) return await bucket4(`another scrub (${otherLock.scrubId}) holds the holding lock`);
+				const lockText = stateLockRefusal(pre.state.scrubs, grant.tokenHash);
+				if (lockText) return await bucket4(lockText);
 			}
 		}
 		if (grant.step === "delete") {
@@ -2476,8 +2477,8 @@ export class ScrubService implements ScrubVerbs {
 				issues = await drawRead("the holding repo's issue count", () => github.holdingIssues());
 				if (issues > 0) return await bucket4(`the holding repo has at least ${issues} issue(s) — a scrub lock needs a zero-issue holding`);
 				marker = await drawRead("the holding lock marker", () => github.holdingMarker());
-				if (marker && marker.content.tokenHash !== undefined && marker.content.tokenHash !== grant.tokenHash)
-					return await bucket4(`another scrub (${marker.content.scrubId}) holds the holding lock`);
+				const markerText = markerRefusal(marker?.content, grant.tokenHash, pre.state.scrubs);
+				if (markerText) return await bucket4(markerText);
 			}
 			const maxNumber = await drawRead("the repo's highest number", () => github.maxIssueNumber(item.name));
 			openReads = { issues, marker, maxNumber };
@@ -2642,18 +2643,22 @@ export class ScrubService implements ScrubVerbs {
 			// The lock acquire (design #291 §4a), re-checked under the mutex.
 			let acquired = false;
 			if (record.holdingLock === null) {
-				const otherLock = Object.values(state.scrubs).find((s) => s.holdingLock !== null && s.tokenHash !== grant.tokenHash);
-				if (otherLock) throw new ScrubRefusal(`another scrub (${otherLock.scrubId}) holds the holding lock`, { scrub: context });
+				const lockText = stateLockRefusal(state.scrubs, grant.tokenHash);
+				if (lockText) throw new ScrubRefusal(lockText, { scrub: context });
 				if (issues === undefined) throw new ScrubRefusal("the holding repo's issue count was not read — draw again", { scrub: context });
 				if (issues > 0)
 					throw new ScrubRefusal(`the holding repo has at least ${issues} issue(s) — a scrub lock needs a zero-issue holding`, {
 						scrub: context
 					});
-				if (marker && marker.content.tokenHash !== undefined && marker.content.tokenHash !== grant.tokenHash)
-					throw new ScrubRefusal(`another scrub (${marker.content.scrubId}) holds the holding lock`, { scrub: context });
+				const markerText = markerRefusal(marker?.content, grant.tokenHash, state.scrubs);
+				if (markerText) throw new ScrubRefusal(markerText, { scrub: context });
 				acquired = true;
 			}
-			if (acquired) record = { ...record, holdingLock: { scrubId: grant.scrubId, acquiredAt: iso(now), user: caller.user } };
+			if (acquired)
+				record = {
+					...record,
+					holdingLock: { scrubId: grant.scrubId, acquiredAt: iso(acquiredAtOf(now, marker?.content)), user: caller.user }
+				};
 			const sessions: SessionRecord[] = [
 				{
 					openedAt: iso(now),
@@ -3524,24 +3529,15 @@ export class ScrubService implements ScrubVerbs {
 			// both recognised by the TOKEN HASH (the scrub id is the agent's choice).
 			let acquired = false;
 			if (record.holdingLock === null) {
-				const otherLock = Object.values(state.scrubs).find((s) => s.holdingLock !== null && s.tokenHash !== r2.tokenHash);
-				if (otherLock)
-					refuseHere(
-						`another scrub (${otherLock.scrubId}) holds the holding lock — clear it with: sudo gh-broker scrub lock-clear ${otherLock.scrubId}`
-					);
+				const lockText = stateLockRefusal(state.scrubs, r2.tokenHash);
+				if (lockText) refuseHere(lockText);
 				if (issues === undefined) refuseHere("the holding repo's issue count was not read — reserve again");
 				if (issues > 0) refuseHere(`the holding repo has at least ${issues} issue(s) — a scrub lock needs a zero-issue holding`);
-				if (marker && marker.content.tokenHash === undefined)
-					refuseHere(
-						`a holding lock marker without a token hash (scrub ${marker.content.scrubId}) cannot be verified — root removes it before this scrub can acquire`
-					);
-				if (marker && marker.content.tokenHash !== r2.tokenHash)
-					refuseHere(
-						`another scrub (${marker.content.scrubId}) holds the holding lock — clear it with: sudo gh-broker scrub lock-clear ${marker.content.scrubId}`
-					);
+				const markerText = markerRefusal(marker?.content, r2.tokenHash, state.scrubs);
+				if (markerText) refuseHere(markerText);
 				acquired = true;
 			}
-			if (acquired) record.holdingLock = { scrubId: r2.scrubId, acquiredAt: iso(now), user: caller.user };
+			if (acquired) record.holdingLock = { scrubId: r2.scrubId, acquiredAt: iso(acquiredAtOf(now, marker?.content)), user: caller.user };
 
 			// The accepted step joins the chain's record (design #291 §3a), when the gate can say it.
 			const step = this.gate?.lastScrubStep?.();
