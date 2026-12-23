@@ -21,7 +21,7 @@
  */
 import { otpCommand, type OtpDeps } from "./otp-cli.ts";
 import { agentCommand, type AgentDeps } from "./agent-cli.ts";
-import { lockClearCommand, scrubCommand, waive, type ScrubDeps } from "./scrub.ts";
+import { lockClearCommand, scrubCommand, scrubHelp, waive, type ScrubDeps } from "./scrub.ts";
 import { RECONNECT_HELP, reconnect, type ReconnectDeps } from "./reconnect.ts";
 import { UPGRADE_HELP, upgradeCommand, type UpgradeDeps } from "./upgrade.ts";
 import { CONNECT_HELP, runBridge, type ConnectDeps } from "./connect.ts";
@@ -108,6 +108,12 @@ export async function runCli(argv: string[], d: CliDeps): Promise<number> {
 	// the flags — "upgrade --force --help" is a help request too).
 	if (group === "upgrade" && [command, ...rest].some((a) => a === "-h" || a === "--help")) {
 		d.log(UPGRADE_HELP);
+		return 0;
+	}
+	// A scrub command's help is printed before anything runs: scrub commands act on the live
+	// store, so a `--help` must never reach one.
+	if (group === "scrub" && rest.some((a) => a === "-h" || a === "--help")) {
+		d.log(scrubHelp(command!));
 		return 0;
 	}
 	if (group === "agent" && command === "reconnect" && rest.some((a) => a === "-h" || a === "--help")) {
