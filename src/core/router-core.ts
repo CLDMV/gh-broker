@@ -339,7 +339,7 @@ export async function dispatchCall(
 	if (tool === "issue_read" && !rule.custom && !rule.augment && args.exact !== undefined && args.exact !== false) {
 		// Without augment the option would go upstream and come back as cleaned text with no error.
 		throw new Error(
-			'issue_read: "exact" is not enabled on this broker; set "augment": true on the issue_read entry in config.tools (config.example.json shows it) and restart gh-broker'
+			'issue_read: "exact" is not enabled on this broker; set "augment": true on the issue_read entry in config.tools (config.example.json shows it) and restart gh-broker; `sudo gh-broker upgrade` adds the setting without a hand edit'
 		);
 	}
 	return rule.custom

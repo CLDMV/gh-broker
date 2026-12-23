@@ -197,6 +197,20 @@ describe("issue_read exact", () => {
 		expect(requestMock).not.toHaveBeenCalled();
 	});
 
+	it("errors when the REST comment id differs while html_url and issue_url match", async () => {
+		upstream.forward.mockResolvedValue(text([{ id: 11, body: "c", html_url: `${ISSUE_URL}#issuecomment-11` }]));
+		requestMock.mockResolvedValue({
+			data: {
+				id: 12,
+				body: "x",
+				html_url: `${ISSUE_URL}#issuecomment-11`,
+				issue_url: "https://api.github.com/repos/cldmv/gh-broker/issues/352"
+			},
+			headers: {}
+		});
+		await expect(router().call("issue_read", { ...base, method: "get_comments", exact: true })).rejects.toThrow(/exact/);
+	});
+
 	it("errors when a comment belongs to another issue or cannot be read", async () => {
 		upstream.forward.mockResolvedValue(text([{ id: 11, body: "c", html_url: `${ISSUE_URL}#issuecomment-11` }]));
 		requestMock.mockResolvedValue({
