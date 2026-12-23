@@ -46,6 +46,7 @@ import type { InstallArgs } from "./install-args.ts";
 import { NPM_SCOPE } from "./install-args.ts";
 import { assertAgentName, DEFAULT_LISTEN } from "./agents.ts";
 import { isNpmPackageName } from "../core/config.ts";
+import { readJsonFile } from "../core/json-file.ts";
 
 /** Each agent user's extra Claude config folders (absolute paths). */
 export type ClaudeConfigDirs = Record<string, string[]>;
@@ -243,7 +244,7 @@ export function overlayFromFlags(opts: InstallArgs): ConfigLayer {
 export function readOperatorConfig(path: string, read: (path: string) => string): ConfigLayer {
 	let raw: unknown;
 	try {
-		raw = JSON.parse(read(path));
+		raw = readJsonFile(path, read);
 	} catch (err) {
 		throw new Error(`--config: cannot read/parse ${path}: ${(err as Error).message}`, { cause: err });
 	}

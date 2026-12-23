@@ -41,6 +41,7 @@ import { smokeTest } from "./smoke.ts";
 import type { CliDeps } from "./cli.ts";
 import type { ConfigLayer } from "./config-merge.ts";
 import type { FileOwner } from "./mcp-config.ts";
+import { readJsonFile } from "../core/json-file.ts";
 import {
 	run,
 	isRoot,
@@ -59,6 +60,16 @@ const SVC = "gh-broker";
 const PKG_ROOT = fileURLToPath(new URL("../..", import.meta.url));
 const configDir = (): string => process.env.GH_BROKER_CONFIG_DIR || "/etc/gh-broker";
 const configPath = (): string => process.env.GH_BROKER_CONFIG || join(configDir(), "config.json");
+
+/** The broker config, read from its path; a problem names the file and says only the code or the line. */
+function readConfigFile(): ConfigLayer {
+	const path = configPath();
+	try {
+		return readJsonFile(path) as ConfigLayer;
+	} catch (err) {
+		throw new Error(`${path}: ${(err as Error).message}`, { cause: err });
+	}
+}
 const readText = (p: string): string | undefined => {
 	try {
 		return readFileSync(p, "utf8");
@@ -223,7 +234,7 @@ export function realDeps(): CliDeps {
 		const { loadSecretStore, credName } = await import("../secrets.ts");
 		const { Octokit } = await import("@octokit/core");
 		const { scrubGithub } = await import("../scrub/github.ts");
-		const cfg: ConfigLayer = JSON.parse(readFileSync(configPath(), "utf8"));
+		const cfg = readConfigFile();
 		if (!cfg.scrub?.credential || !cfg.scrub?.holdingRepo)
 			throw new Error("config.scrub needs its credential and holdingRepo — the scrub credential is required");
 		const scrub = cfg.scrub as { credential: string; holdingRepo: string };
@@ -233,7 +244,7 @@ export function realDeps(): CliDeps {
 		// secrets file as usual. The token only ever goes to the Octokit client.
 		let token: string;
 		if ((cfg.secrets?.provider ?? "systemd-creds") === "systemd-creds") {
-			const name = credName(scrub.credential);
+			const name = credName(scrub.credential, "config.scrub.credential");
 			const credFile = join(dirname(configPath()), "creds", `${name}.cred`);
 			const decrypted = trySystemdCredDecrypt(name, credFile);
 			if (!decrypted) throw new Error(`secrets: the scrub credential "${name}" could not be decrypted from ${credFile}`);
@@ -253,7 +264,7 @@ export function realDeps(): CliDeps {
 		now: () => Date.now(),
 		isRoot,
 		host: () => hostname(),
-		readConfig: (): ConfigLayer => JSON.parse(readFileSync(configPath(), "utf8")),
+		readConfig: readConfigFile,
 		// Atomic: agent commands now write the live config, and a torn file would stop the daemon.
 		writeConfig: (cfg) =>
 			writeFileAtomic(configPath(), JSON.stringify(cfg, null, "\t") + "\n", { uid: 0, gid: requireGid(SVC), mode: 0o640 }),

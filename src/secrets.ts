@@ -16,6 +16,7 @@
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import type { Config, SecretStore } from "./types.ts";
+import { readJsonFile } from "./core/json-file.ts";
 import { resolveSecretsPath } from "./paths.ts";
 import { ghcrCredRefs } from "./verbs/ghcr/config.ts";
 
@@ -43,7 +44,7 @@ export function loadSecretStore(config: Config): SecretStore {
 		case "file":
 			return fileStore(config);
 		default:
-			throw new Error(`secrets: unknown provider "${provider}" (expected "systemd-creds" or "file")`);
+			throw new Error(`secrets: unknown provider (expected "systemd-creds" or "file")`);
 	}
 }
 
@@ -71,16 +72,18 @@ function storeFrom(read: (name: string) => string): SecretStore {
  * no path separators, "..", colons, or control characters — to prevent reads
  * outside $CREDENTIALS_DIRECTORY and malformed drop-ins.
  */
-function assertSafeName(name: string): string {
+function assertSafeName(name: string, entry: string): string {
 	if (name === "." || name === ".." || !SAFE_CRED_NAME.test(name)) {
-		throw new Error(`secrets: unsafe credential name "${name}" (allowed: letters, digits, ".", "_", "-")`);
+		// Reported by the entry that holds the ref, never by its text.
+		throw new Error(`secrets: unsafe credential name in ${entry} (allowed: letters, digits, ".", "_", "-")`);
 	}
 	return name;
 }
 
-export function credName(ref: string): string {
-	if (!ref.startsWith(CRED_PREFIX)) throw new Error(`secrets: bad credential ref "${ref}"`);
-	return assertSafeName(ref.slice(CRED_PREFIX.length));
+/** The name in a `cred:<name>` ref. `entry` says where the ref came from, for the message. */
+export function credName(ref: string, entry = "the ref"): string {
+	if (!ref.startsWith(CRED_PREFIX)) throw new Error(`secrets: bad credential ref in ${entry}, must be "cred:<name>"`);
+	return assertSafeName(ref.slice(CRED_PREFIX.length), entry);
 }
 
 /**
@@ -92,34 +95,36 @@ export function credName(ref: string): string {
  */
 function validateRefs(config: Config, read: (name: string) => string): void {
 	for (const [owner, creds] of Object.entries(config.owners)) {
-		for (const ref of [creds.read, creds.write]) {
-			if (!ref.startsWith(CRED_PREFIX)) throw new Error(`secrets: owner "${owner}" ref must be "cred:<name>", got "${ref}"`);
-			read(assertSafeName(ref.slice(CRED_PREFIX.length)));
+		for (const [field, ref] of [
+			["read", creds.read],
+			["write", creds.write]
+		] as const) {
+			if (!ref.startsWith(CRED_PREFIX)) throw new Error(`secrets: owner "${owner}" ${field} ref must be "cred:<name>"`);
+			read(assertSafeName(ref.slice(CRED_PREFIX.length), `owners.${owner}.${field}`));
 		}
 	}
 	if (config.app) {
 		// The App key is a secret too — it must be a cred: ref, never inlined in the
 		// token-free config. Reject a non-cred ref rather than silently accepting it.
 		if (!config.app.privateKey.startsWith(CRED_PREFIX)) {
-			throw new Error(`secrets: config.app.privateKey must be a "cred:<name>" ref, got "${config.app.privateKey}"`);
+			throw new Error(`secrets: config.app.privateKey must be a "cred:<name>" ref`);
 		}
-		read(assertSafeName(config.app.privateKey.slice(CRED_PREFIX.length)));
+		read(assertSafeName(config.app.privateKey.slice(CRED_PREFIX.length), "config.app.privateKey"));
 	}
 	if (config.npm) {
-		if (!config.npm.token.startsWith(CRED_PREFIX))
-			throw new Error(`secrets: config.npm.token must be a "cred:<name>" ref, got "${config.npm.token}"`);
-		assertSafeName(config.npm.token.slice(CRED_PREFIX.length));
+		if (!config.npm.token.startsWith(CRED_PREFIX)) throw new Error(`secrets: config.npm.token must be a "cred:<name>" ref`);
+		assertSafeName(config.npm.token.slice(CRED_PREFIX.length), "config.npm.token");
 	}
 	// GHCR credentials are optional too: format-checked here, and the ghcr_* tools are hidden
 	// while none is stored (availability.ts).
-	for (const ref of ghcrCredRefs(config.ghcr)) credName(ref);
+	for (const ref of ghcrCredRefs(config.ghcr)) credName(ref, "config.ghcr");
 	// The OTP seed is optional as well: without it the gated tools are hidden (availability.ts).
-	if (config.otp) credName(config.otp.seed);
+	if (config.otp) credName(config.otp.seed, "config.otp.seed");
 	// The scrub credential and seed (design #291 §7) are optional the same way: format-checked
 	// here, and the scrub tool is hidden while either isn't stored (availability.ts).
 	if (config.scrub) {
-		credName(config.scrub.credential);
-		credName(config.scrub.otpSeed);
+		credName(config.scrub.credential, "config.scrub.credential");
+		credName(config.scrub.otpSeed, "config.scrub.otpSeed");
 	}
 }
 
@@ -154,7 +159,7 @@ function fileStore(config: Config): SecretStore {
 	const path = resolveSecretsPath(config.secrets?.path);
 	let raw: unknown;
 	try {
-		raw = JSON.parse(readFileSync(path, "utf8"));
+		raw = readJsonFile(path);
 	} catch (err) {
 		throw new Error(`secrets: cannot read/parse secrets file ${path}: ${(err as Error).message}`, { cause: err });
 	}
