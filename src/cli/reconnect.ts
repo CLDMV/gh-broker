@@ -29,6 +29,7 @@
  * Every effect is injected.
  */
 import { isPlain } from "../core/plain.ts";
+import { clean, shown } from "./clean.ts";
 import { agentsDir, assertAgentName, registeredAgents, type Group, type UserInfo } from "./agents.ts";
 import { brokerKeyOf, extraFolders, inFolder, MCP_FILE, type FolderIo, type Place } from "./mcp-config.ts";
 import { TmuxTimeout, type Pane, type TmuxServer, type TmuxServers } from "./tmux.ts";
@@ -190,10 +191,6 @@ export function composerState(text: string): "empty" | "typing" | "none" {
  */
 export const safeKey = (key: string): boolean => /^[A-Za-z0-9_.-]{1,64}$/.test(key);
 
-/** Control characters never reach root's terminal in a log line: a socket path, pane id or a tmux error message carrying C0 or C1 controls (U+009B is CSI on some terminals) is blanked out. */
-// eslint-disable-next-line no-control-regex -- blanking control characters is the point
-const clean = (s: string): string => s.replace(/[\x00-\x1f\x7f\x80-\x9f]/g, "?");
-
 /** One pane a backgrounded --wait retries: `<user>:<pane>@<socket>` on its command line. */
 interface Retry {
 	user: string;
@@ -325,10 +322,10 @@ export function reconnect(rest: string[], config: ConfigLayer, d: ReconnectDeps)
 	};
 	// The pane's session and working directory, cleaned, printed after its id. Computed once at
 	// selection time: the waiting loop holds no Pane, so --wait lines carry it on the entry.
-	const where = (pane: Pane): string => ` (${clean(pane.session)}, ${clean(pane.cwd)})`;
+	const where = (pane: Pane): string => ` (${shown(pane.session)}, ${shown(pane.cwd)})`;
 	// The shape every per-pane line shares: user, socket, pane, where it sits, key, verdict.
 	const line = (user: string, socket: string, pane: string, key: string | undefined, verdict: string, loc = ""): string =>
-		`${user} ${clean(socket)} ${clean(pane)}${loc} ${key ?? "-"} ${verdict}`;
+		`${user} ${shown(socket)} ${clean(pane)}${loc} ${key ?? "-"} ${verdict}`;
 	const skip = (user: string, socket: string, pane: string, key: string | undefined, why: string, loc = ""): void => {
 		d.log(line(user, socket, pane, key, `skipped (${why})`, loc));
 		skipped++;
@@ -388,7 +385,7 @@ export function reconnect(rest: string[], config: ConfigLayer, d: ReconnectDeps)
 				panesOnServer = d.tmuxPanes(server, info, dir);
 			} catch (err) {
 				if (err instanceof TmuxTimeout) {
-					d.log(`${user} ${clean(socket)} - skipped (tmux timed out)`);
+					d.log(`${user} ${shown(socket)} - skipped (tmux timed out)`);
 					skipped++;
 					continue;
 				}

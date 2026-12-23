@@ -51,6 +51,7 @@ import { statePathOf, type OtpDeps } from "./otp-cli.ts";
 import { addClaudeConfigDirs, type ConfigLayer } from "./config-merge.ts";
 import { spendRecentCodes, withoutUser } from "./otp.ts";
 import type { SmokeResult } from "./smoke.ts";
+import { clean, shown } from "./clean.ts";
 
 /** The effects the `agent` commands (and the installer's agent step) use. */
 export interface AgentDeps extends Pick<OtpDeps, "log" | "error" | "now" | "readState" | "writeState" | "versions" | "restart"> {
@@ -180,8 +181,8 @@ export function configureMcp(user: string, config: ConfigLayer, d: AgentDeps, { 
 function configureFolder(user: string, place: Place, info: UserInfo, dir: string, entry: McpEntry, d: AgentDeps): FolderResult {
 	const { folder } = place;
 	const isHome = folder === info.home;
-	const file = isHome ? "the user's ~/.claude.json" : `${folder}/${MCP_FILE}`;
-	const where = isHome ? "" : ` in ${folder}/${MCP_FILE}`;
+	const file = isHome ? "the user's ~/.claude.json" : `${shown(folder)}/${MCP_FILE}`;
+	const where = isHome ? "" : ` in ${shown(folder)}/${MCP_FILE}`;
 	let r: ReturnType<typeof applyMcpConfig> | { status: "no-file"; path?: undefined; reason?: undefined; key?: undefined };
 	try {
 		r = inFolder(place, info, d, (io) =>
@@ -189,30 +190,32 @@ function configureFolder(user: string, place: Place, info: UserInfo, dir: string
 		) ?? { status: "no-file" };
 	} catch (err) {
 		if (err instanceof SkippedFolder) {
-			d.error(`${user}: skipped ${err.message}`);
+			d.error(`${user}: skipped ${clean(err.message)}`);
 			return "skipped";
 		}
 		// Root is working in a folder the agent owns, so a write can fail on anything the agent puts
 		// in the way (a directory where the backup goes). Report it; it must not stop the caller.
-		d.error(`${user}: could not write the MCP config${where}: ${(err as Error).message}. Add this under "mcpServers" in ${file} by hand:`);
+		d.error(
+			`${user}: could not write the MCP config${where}: ${clean((err as Error).message)}. Add this under "mcpServers" in ${file} by hand:`
+		);
 		d.log(JSON.stringify({ github: entry }, null, "\t"));
 		return "failed";
 	}
 	if (r.status === "no-file") return "no-file";
 	if (r.status === "unsafe") {
 		d.error(
-			`${user}: ${r.reason}, so it was left alone (root won't read or replace it). Make it a plain file the user owns and run "sudo gh-broker agent sync ${user}", or add this under "mcpServers" by hand:`
+			`${user}: ${clean(r.reason)}, so it was left alone (root won't read or replace it). Make it a plain file the user owns and run "sudo gh-broker agent sync ${user}", or add this under "mcpServers" by hand:`
 		);
 		d.log(JSON.stringify({ github: entry }, null, "\t"));
 		return "unsafe";
 	}
 	if (r.status === "unreadable") {
-		d.log(`${user}: ${r.path} is not valid JSON, so it was left alone. Add this under "mcpServers" by hand:`);
+		d.log(`${user}: ${shown(r.path)} is not valid JSON, so it was left alone. Add this under "mcpServers" by hand:`);
 		d.log(JSON.stringify({ github: entry }, null, "\t"));
 		return "unreadable";
 	}
 	d.log(
-		`${user}: MCP config ${r.status === "unchanged" ? "already up to date" : r.status} in ${r.path} (entry "${r.key}")${r.status === "written" ? `; previous file saved as ${MCP_BACKUP}` : ""}`
+		`${user}: MCP config ${r.status === "unchanged" ? "already up to date" : r.status} in ${shown(r.path)} (entry "${shown(r.key)}")${r.status === "written" ? `; previous file saved as ${MCP_BACKUP}` : ""}`
 	);
 	return r.status;
 }
@@ -225,7 +228,9 @@ export async function smokeAgent(user: string, config: ConfigLayer, d: Pick<Agen
 		d.log(`${user}: broker answered on ${sock} (${r.tools.length} tools)`);
 		return true;
 	} catch (err) {
-		d.error(`${user}: smoke test failed on ${sock}: ${(err as Error).message}\n  check: journalctl -u gh-broker -n 30 --no-pager`);
+		d.error(
+			`${user}: smoke test failed on ${clean(sock)}: ${clean((err as Error).message)}\n  check: journalctl -u gh-broker -n 30 --no-pager`
+		);
 		return false;
 	}
 }
@@ -261,20 +266,20 @@ function remove(config: ConfigLayer, user: string, d: AgentDeps): number {
 				const r = inFolder(place, info, d, (io) => removeMcpConfig({ folder, dir, uid: info.uid }, io));
 				if (!r || (!isHome && r.status === "no-file")) continue;
 				const what = {
-					removed: `removed the broker entry from ${r.path} (backup: ${MCP_BACKUP})`,
-					absent: `no broker entry in ${r.path}`,
+					removed: `removed the broker entry from ${shown(r.path)} (backup: ${MCP_BACKUP})`,
+					absent: `no broker entry in ${shown(r.path)}`,
 					"no-file": `no ${MCP_FILE} to edit`,
-					unreadable: `${r.path} is not valid JSON, so it was left alone`,
-					unsafe: `${r.reason}, so it was left alone`
+					unreadable: `${shown(r.path)} is not valid JSON, so it was left alone`,
+					unsafe: `${clean(r.reason)}, so it was left alone`
 				};
 				d.log(`${user}: ${what[r.status]}`);
 			} catch (err) {
 				if (err instanceof SkippedFolder) {
-					d.error(`${user}: skipped ${err.message}`);
+					d.error(`${user}: skipped ${clean(err.message)}`);
 					continue;
 				}
 				d.error(
-					`${user}: could not remove the broker entry from ${folder}/${MCP_FILE}: ${(err as Error).message}. The agent is unregistered anyway; remove the entry by hand.`
+					`${user}: could not remove the broker entry from ${shown(folder)}/${MCP_FILE}: ${clean((err as Error).message)}. The agent is unregistered anyway; remove the entry by hand.`
 				);
 			}
 		}
@@ -316,7 +321,7 @@ function list(config: ConfigLayer, d: AgentDeps): number {
 			try {
 				mcp = mcpFileStatus({ folder: info.home, user: a.user, dir, uid: info.uid }, d.mcpIO);
 			} catch (err) {
-				mcp = `can't read (${(err as Error).message})`; // one agent's file must not hide the others
+				mcp = `can't read (${clean((err as Error).message)})`; // one agent's file must not hide the others
 			}
 			const others: string[] = [];
 			for (const place of extraFolders(info, d, config, a.user)) {
@@ -325,9 +330,9 @@ function list(config: ConfigLayer, d: AgentDeps): number {
 				try {
 					status = inFolder(place, info, d, (io) => mcpFileStatus({ folder, user: a.user, dir, uid: info.uid, ifAbsent: null }, io));
 				} catch (err) {
-					status = err instanceof SkippedFolder ? `skipped (${err.message})` : `can't read (${(err as Error).message})`;
+					status = err instanceof SkippedFolder ? `skipped (${clean(err.message)})` : `can't read (${clean((err as Error).message)})`;
 				}
-				if (status) others.push(`${folder}: ${status}`);
+				if (status) others.push(`${shown(folder)}: ${status}`);
 			}
 			if (others.length) mcp += ` (${others.join(", ")})`;
 		}
