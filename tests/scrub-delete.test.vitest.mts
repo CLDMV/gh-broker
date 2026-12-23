@@ -392,10 +392,10 @@ describe("the consuming reserves", () => {
 		});
 		const args = await h.reserveConsuming("delete", { owner: "other-user", repo: "repo" });
 		(h.github.ownerRepoList as ReturnType<typeof vi.fn>).mockResolvedValue([{ id: 11, fullName: "other-user/renamed-repo" }]);
-		// The reserve's crash path took the one retry (the repo was still there), so the
-		// consume's crash read sees the retry already spent (round-14 item 3).
+		// The reserve doesn't count the retry, only a sent delete does, so the consume's
+		// crash read still offers it.
 		await expect(h.call(args)).rejects.toThrow(
-			/the owner's repo list still shows the old id.*the retry is already spent.*remove the repo at `other-user\/renamed-repo` by hand/
+			/the owner's repo list still shows the old id.*reserve again under `other-user\/renamed-repo`/
 		);
 		expect(h.github.ownerRepoList).toHaveBeenCalledWith("other-user", false); // the user route
 		const chain = h.readState().scrubs!["scrub-1"]!.chains[0]!;
@@ -743,17 +743,17 @@ describe("the consuming reserves", () => {
 	});
 
 	it("a consume's failed delete keeps the retry counter — a third reserve is refused (BR review item 3)", async () => {
-		// The crash path's one retry: the reserve on an attempted, unconfirmed chain bumps
-		// retries to 1; the consume's delete then FAILS (the repo is still there), and the
+		// The crash path's one retry: sending the second delete bumps retries to 1, not the
+		// reserve; the consume's delete then FAILS (the repo is still there), and the
 		// record stays attempted with the counter carried. A third reserve hits the
 		// one-retry gate — root's recovery, never a second self-serve retry.
 		const h = harness(chainFixture({ delete: { attempted: iso(T0), confirmed: null, retries: 0 } }));
 		(h.github.identity as ReturnType<typeof vi.fn>).mockResolvedValue({ id: 11, fullName: "example-org/repo" });
-		// Reserve 1: the one retry (the repo is still there) — the counter bumps to 1.
+		// Reserve 1: the one retry (the repo is still there) — nothing is counted yet.
 		await h.call({ action: "reserve", kind: "delete", owner: "example-org", repo: "repo", session: "sess-1", scrubToken: "tok-1" });
 		const r1 = h.readState();
 		const chain1 = r1.scrubs!["scrub-1"]!.chains[0]!;
-		expect(chain1.delete.retries).toBe(1);
+		expect(chain1.delete.retries).toBe(0);
 		const reservationId = r1.reservation!.id;
 		// The consume's delete FAILS: the repo is still there after the DELETE.
 		(h.github.repoDelete as ReturnType<typeof vi.fn>).mockRejectedValue(new Error("500 boom"));
@@ -835,11 +835,11 @@ describe("the consuming reserves", () => {
 			return seq <= 1 ? { id: 11, fullName: "example-org/repo" } : undefined; // the §5 read sees the repo; the crash read finds the name gone
 		});
 		// The owner list still shows the old id, under the original's current name. The
-		// reserve's crash path took the design's one retry (the repo was still there), so
-		// the consume's crash read sees the retry already spent (round-14 item 3).
+		// reserve doesn't count the retry, only a sent delete does, so the consume's
+		// crash read still offers it.
 		(h.github.ownerRepoList as ReturnType<typeof vi.fn>).mockResolvedValue([{ id: 11, fullName: "example-org/renamed-repo" }]);
 		await expect(h.call(args)).rejects.toThrow(
-			/the owner's repo list still shows the old id.*the retry is already spent.*remove the repo at `example-org\/renamed-repo` by hand/
+			/the owner's repo list still shows the old id.*reserve again under `example-org\/renamed-repo`/
 		);
 		const chain = h.readState().scrubs!["scrub-1"]!.chains[0]!;
 		expect(chain.delete.confirmed).toBeNull(); // the record stays attempted
@@ -903,19 +903,19 @@ describe("the consuming reserves", () => {
 		expect(h.readState().reservation).toBeNull();
 	});
 
-	it("the one-retry gate: the first retry reserve bumps the counter, a second is refused", async () => {
+	it("the one-retry gate: a reserve that never sent a delete doesn't use up the retry", async () => {
 		const h = harness(chainFixture({ delete: { attempted: iso(T0), confirmed: null } }));
 		await expect(
 			h.call({ action: "reserve", kind: "delete", owner: "example-org", repo: "repo", session: "sess-1", scrubToken: "tok-1" })
 		).resolves.toBeTruthy();
-		expect(h.readState().scrubs!["scrub-1"]!.chains[0]!.delete.retries).toBe(1); // bumped durably
+		expect(h.readState().scrubs!["scrub-1"]!.chains[0]!.delete.retries ?? 0).toBe(0); // nothing was sent
 		// Cancel to free the slot (it stays held until the original expiry plus the cooldown).
 		const { id } = h.readState().reservation!;
 		await h.call({ action: "cancel", reservationId: id, scrubToken: "tok-1" });
 		h.clock.t = T0 + 30_000 + 900_000 + 120_000 + 1;
 		await expect(
 			h.call({ action: "reserve", kind: "delete", owner: "example-org", repo: "repo", session: "sess-1", scrubToken: "tok-1" })
-		).rejects.toThrow(/the delete was already retried once with the repo still there/);
+		).resolves.toBeTruthy();
 	});
 
 	it("a finished chain does not block a consuming reserve for the second cycle's chain", async () => {
