@@ -54,10 +54,10 @@ const octokit = (graph: GraphAnswer): any => ({
 	})
 });
 
-const names = (from: number, to: number): Array<{ name: string }> =>
-	Array.from({ length: to - from }, (_, i) => ({ name: `pkg-${from + i}` }));
+const names = (from: number, to: number): Array<{ id: string; name: string }> =>
+	Array.from({ length: to - from }, (_, i) => ({ id: `id-${from + i}`, name: `pkg-${from + i}` }));
 
-const page = (total: number, nodes: Array<{ name: string }>, next?: string): Record<string, unknown> => ({
+const page = (total: number, nodes: Array<Record<string, unknown>>, next?: string): Record<string, unknown> => ({
 	totalCount: total,
 	pageInfo: { hasNextPage: next !== undefined, endCursor: next ?? null },
 	nodes
@@ -136,5 +136,54 @@ describe("the packages connection in the destruction read", () => {
 		const set = await read(() => ({ errors: [{ message: "You must provide a first or last value" }] }));
 		expect(set.packages).toBeNull();
 		expect(set.pullRequests).toBeNull();
+	});
+
+	it("one package twice, one missing, with the total still matching: unknown", async () => {
+		const set = await read((_q, v) =>
+			v.after === undefined
+				? answer(page(150, names(0, 100), "c1"))
+				: { data: { repository: { packages: page(150, [{ id: "id-99", name: "pkg-99" }, ...names(100, 149)]) } } }
+		);
+		expect(set.packages).toBeNull();
+	});
+
+	it("packages of different types sharing a name are two packages", async () => {
+		const set = await read(() =>
+			answer(
+				page(2, [
+					{ id: "id-a", name: "same" },
+					{ id: "id-b", name: "same" }
+				])
+			)
+		);
+		expect(set.packages).toBe(2);
+		expect(set.identities?.packages).toEqual(["same", "same"]);
+	});
+
+	it("an entry with no name or no id is unknown", async () => {
+		expect((await read(() => answer(page(2, [{ id: "a", name: "a" }, { id: "b" }])))).packages).toBeNull();
+		expect((await read(() => answer(page(2, [{ id: "a", name: "a" }, { name: "b" }])))).packages).toBeNull();
+	});
+
+	it("a later page with another total, or none, is unknown", async () => {
+		const other = await read((_q, v) =>
+			v.after === undefined ? answer(page(150, names(0, 100), "c1")) : { data: { repository: { packages: page(151, names(100, 150)) } } }
+		);
+		expect(other.packages).toBeNull();
+		const missing = await read((_q, v) =>
+			v.after === undefined
+				? answer(page(150, names(0, 100), "c1"))
+				: { data: { repository: { packages: { pageInfo: { hasNextPage: false }, nodes: names(100, 150) } } } }
+		);
+		expect(missing.packages).toBeNull();
+	});
+
+	it("zero packages is 0", async () => {
+		expect((await read(() => answer(page(0, [])))).packages).toBe(0);
+	});
+
+	it("data together with errors is unknown for all three counts", async () => {
+		const set = await read(() => ({ ...answer(page(0, [])), errors: [{ message: "FORBIDDEN" }] }));
+		expect([set.packages, set.pullRequests, set.discussions]).toEqual([null, null, null]);
 	});
 });
