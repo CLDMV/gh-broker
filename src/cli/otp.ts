@@ -27,7 +27,7 @@ import type { Stats } from "node:fs";
 import type { OtpConfig, SecretsConfig } from "../types.ts";
 import { emptyState, validState, type OtpState, type StateReading } from "../otp/state.ts";
 import { OTP_DEFAULTS } from "../otp/policy.ts";
-import { writeAllSync, writeFileAtomic, type AtomicWriteIo } from "../write-all.ts";
+import { writeFileAtomic, type AtomicWriteIo } from "../write-all.ts";
 import { withLock, type LockHandle } from "../lock.ts";
 
 export { writeFileAtomic, type AtomicWriteIo };
@@ -36,8 +36,10 @@ import { newSeed, otpauthUri as libOtpauthUri } from "@cldmv/lib-otp";
 // The QR renderer is on its own subpath so the daemon, which imports the main entry, never
 // loads qrcode (CommonJS) — see #208. Only this CLI imports it.
 import { renderQr as libRenderQr, type RenderQrOpts } from "@cldmv/lib-otp/qr";
-import { readFileSync, openSync, fsyncSync, closeSync, fchmodSync, fchownSync, fstatSync, statSync, constants } from "node:fs";
+import { readFileSync, statSync } from "node:fs";
 import { join } from "node:path";
+
+export { appendFileOwned } from "../append-owned.ts";
 
 export {
 	DEFAULT_MAX_FAILURES,
@@ -228,40 +230,6 @@ export function readState(path: string, read: (path: string, encoding: "utf8") =
 		// falls through to corrupt
 	}
 	return { status: "corrupt", state: emptyState() };
-}
-
-/**
- * Append text to a file the way the state file is written: created 0600, and the mode and
- * owner set on the open descriptor, so a file a root command creates is the service user's
- * and the daemon's own appends keep working. The folder is one the service user controls, so
- * the path is opened once and everything after goes through that descriptor: O_NOFOLLOW
- * refuses a symlink, O_NONBLOCK keeps a FIFO from blocking the open, and before the mode,
- * owner or text is touched the descriptor must be a regular file with a single link (a hard
- * link would have another file appended to, set to 0600 and handed to the service user).
- * `fchown` (it needs root) is injectable for tests.
- */
-export function appendFileOwned(
-	path: string,
-	text: string,
-	{ uid, gid, mode = 0o600 }: { uid: number; gid: number; mode?: number },
-	{ fchown = fchownSync }: Pick<AtomicWriteIo, "fchown"> = {}
-): void {
-	const fd = openSync(
-		path,
-		constants.O_WRONLY | constants.O_APPEND | constants.O_CREAT | constants.O_NOFOLLOW | constants.O_NONBLOCK,
-		0o600
-	);
-	try {
-		const st = fstatSync(fd);
-		if (!st.isFile()) throw new Error(`${path} is not a regular file`);
-		if (st.nlink !== 1) throw new Error(`${path} has ${st.nlink} hard links`);
-		fchmodSync(fd, mode);
-		fchown(fd, uid, gid);
-		writeAllSync(fd, text);
-		fsyncSync(fd);
-	} finally {
-		closeSync(fd);
-	}
 }
 
 /** Write the state file atomically as 0600, chowned to the service user. */
