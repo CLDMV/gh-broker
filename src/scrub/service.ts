@@ -1952,7 +1952,8 @@ export class ScrubService implements ScrubVerbs {
 				expiresAt: claimed.grant.expiresAt,
 				items: claimed.grant.items.map((i) => ({ name: i.name, id: i.id, status: i.status }))
 			},
-			audit: claimed.audit
+			audit: claimed.audit,
+			otp: claimed.otpAudit
 		};
 	}
 
