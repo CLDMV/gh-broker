@@ -254,7 +254,19 @@ export class ScrubStore {
 	 * clobbered — the write refuses, and the cache is dropped, so the next read serves the
 	 * file that is actually there (the service re-reads at the start of every section).
 	 */
-	write(state: ScrubState, lines: ManualEntry[] = this.section.getStore()?.lines.splice(0) ?? []): void {
+	write(state: ScrubState, lines?: ManualEntry[]): void {
+		const own = lines === undefined;
+		const mine = lines ?? this.section.getStore()?.lines.splice(0) ?? [];
+		try {
+			this.writeState(state, mine);
+		} catch (err) {
+			// The section's own lines go with a refused write; their text is logged. Lines handed in are the caller's to keep.
+			if (own) this.logLines("dropped with the write that was refused", mine);
+			throw err;
+		}
+	}
+
+	private writeState(state: ScrubState, lines: ManualEntry[]): void {
 		if (signature(this.path) !== this.sig) {
 			this.cached = undefined;
 			throw new Error(
