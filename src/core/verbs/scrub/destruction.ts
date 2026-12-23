@@ -74,13 +74,14 @@ const PAGE = 100;
 const PAGES = 10;
 
 /** Collect an array endpoint until a short page; past the cap the total is unknown (null). */
-/** The page-item extraction for an array route (the environments route wraps its items
- * in `environments`); the checked narrowing (typeof) sits right here, in one place. */
+/** The page-item extraction for an array route. The environments route wraps its items in
+ * `environments` and the secrets routes in `secrets` (both beside a `total_count`); the
+ * checked narrowing (typeof) sits right here, in one place. */
 function destructItems(data: unknown): unknown[] {
 	if (Array.isArray(data)) return data;
 	const record = recordOf(data);
 	if (!record) return []; // the checked narrowing (a non-object reads as empty)
-	const wrapped = record.environments;
+	const wrapped = record.environments ?? record.secrets;
 	return Array.isArray(wrapped) ? wrapped : [];
 }
 
