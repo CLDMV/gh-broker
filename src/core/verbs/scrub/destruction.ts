@@ -120,14 +120,15 @@ const graphql = (octokit: Octokit, query: string, variables: Record<string, unkn
 
 const totalCount = (node: unknown): number | null => count(gqlOptional(recordOf(node), "totalCount"));
 
-/** The most pages the package walk reads (100 names a page); past it the names are unknown. */
+/** The most pages the package walk reads (100 a page); past it the names are unknown. */
 const PACKAGES_PAGES = 10;
 
 /**
- * Every package name on the repository: the first page came with the count query, the
- * rest follow `pageInfo`. Returns null when the names cannot be read in full (a page that
- * fails, a missing cursor, a walk past the cap), so the caller reports the packages as
- * unknown. A first page with no `nodes` and no `pageInfo` is a count-only answer: no names.
+ * Every package on the repository: the first page came with the count query, the rest
+ * follow `pageInfo`. Returns the names (several packages of different types may share
+ * one) once the read is proven complete, else null, so the caller reports the packages as
+ * unknown. Complete means: every page repeats the same total, every entry has a name and
+ * an id, the ids are unique, and the number of unique ids is the total.
  */
 async function readPackageNames(
 	octokit: Octokit,
@@ -135,13 +136,28 @@ async function readPackageNames(
 	repo: string,
 	firstPage: Record<string, unknown> | undefined
 ): Promise<string[] | null> {
+	const total = totalCount(firstPage);
+	if (total === null) return null;
 	const names: string[] = [];
+	const ids = new Set<string>();
 	let page = firstPage;
 	for (let pages = 0; pages < PACKAGES_PAGES; pages++) {
+		if (totalCount(page) !== total) return null; // a total that moves between pages or is missing
 		const nodes = gqlOptional(page, "nodes");
-		if (Array.isArray(nodes)) names.push(...nodes.map((n) => String(recordOf(n)?.name ?? "")).filter((t) => t !== ""));
+		if (nodes !== undefined) {
+			if (!Array.isArray(nodes)) return null;
+			for (const node of nodes) {
+				const entry = recordOf(node);
+				const name = entry?.name;
+				const id = entry?.id;
+				if (typeof name !== "string" || name === "" || typeof id !== "string" || id === "") return null;
+				if (ids.has(id)) return null; // the same package twice can't stand in for a missing one
+				ids.add(id);
+				names.push(name);
+			}
+		}
 		const info = recordOf(gqlOptional(page, "pageInfo"));
-		if (gqlOptional(info, "hasNextPage") !== true) return names;
+		if (gqlOptional(info, "hasNextPage") !== true) return ids.size === total ? names : null;
 		const cursor = gqlOptional(info, "endCursor");
 		if (typeof cursor !== "string" || cursor === "") return null;
 		const next = await graphql(
@@ -156,6 +172,7 @@ async function readPackageNames(
 								endCursor
 							}
 							nodes {
+								id
 								name
 							}
 						}
@@ -373,6 +390,7 @@ export async function readDestructionSet(
 							endCursor
 						}
 						nodes {
+							id
 							name
 						}
 					}
@@ -393,7 +411,7 @@ export async function readDestructionSet(
 			const names = await readPackageNames(octokit, owner, repo, packagesNode);
 			// The names must agree with the total: when they don't (or can't be read) the
 			// packages are unknown, never "unchanged".
-			set.packages = total !== null && names !== null && names.length === total ? total : null;
+			set.packages = total !== null && names !== null ? total : null;
 			if (names !== null && Array.isArray(gqlOptional(packagesNode, "nodes"))) identities.packages = names;
 		}
 	}
