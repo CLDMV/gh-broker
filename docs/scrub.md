@@ -1,6 +1,6 @@
 # Repo scrub
 
-`scrub` is one tool the broker exposes to a short list of agents. It moves one repository to a new org (or a new account) without losing issue numbers, comment threads, labels, milestones, pins, locks or repo settings — by transferring every issue to a private holding repository, deleting the original, recreating it under the new name, and moving everything back. The agent drives it; the broker holds the pen on every destructive step; the user approves each destructive step with a single one-time code.
+`scrub` is one tool the broker exposes to a short list of agents. It moves one repository to a new org (or a new account) without losing issue numbers, comment threads, labels, milestones, pins, locks or repo settings — by transferring every issue to a private holding repository, deleting the original, recreating it under the new name, and moving everything back. The agent drives it; the broker holds the pen on every destructive step; the user approves each destructive step with a one-time code, given for one repository or for a [named list of them](#approving-a-list-of-repositories).
 
 This page is the operator's and the user's guide. It covers what scrub does, how to configure and authorize it, the root commands, and the user's part in the loop. There is one scrub chain at a time, and it follows one repository from start to finish.
 
@@ -22,7 +22,7 @@ Three rules hold the whole thing together:
 
 - **Values are never restored.** Repo, environment and Dependabot secret _values_, webhook secrets and deploy keys are never moved — `manual.md` lists what must be re-entered by hand.
 - **The archive is the backstop.** Every issue is archived (title, body, comments, labels, state, timestamps) before its original is deleted from holding, so a crash mid-move loses nothing.
-- **The user approves each irreversible step.** `session_open` (the snapshot acknowledgement), `repo_delete` and `npm_ack` each consume one single-use code from the **SCRUB** authenticator entry, and each code is bound to one reservation the user can see in the transcript.
+- **The user approves each irreversible step.** `session_open` (the snapshot acknowledgement), `repo_delete` and `npm_ack` each need a single-use code from the **SCRUB** authenticator entry, and each code is bound to one reservation the user can see in the transcript. A reservation covers one repository, or one step for a [list of repositories](#approving-a-list-of-repositories).
 
 While a chain is unfinished, the broker refuses every _other_ tool's writes that touch the chain's repo or the holding repo — no issue edits, no repository forks, no Actions triggers, no forks _of_ the chain's name. The guard lifts when the chain finishes.
 
@@ -62,6 +62,10 @@ Add a `scrub` block to the broker's `config.json`. (`config.example.json` is pla
 	"maxOps": 10000,
 	"reservationSeconds": 900,
 	"cooldownSeconds": 120,
+	// Batch approvals: the most repositories one list may name (at most 50), and how long
+	// an approved list can be used, in seconds (at most 172800, 48 hours).
+	"batchMaxRepos": 25,
+	"batchGrantSeconds": 86400,
 	"onboardingAllowanceSeconds": 1800,
 	// ↑ how long the dispatched onboarding run may take before the chain treats it as
 	// failed and the access-granting restores stay locked.
@@ -108,12 +112,36 @@ Store it in the secrets backend under the name `scrub.credential` names. The PAT
 
 ---
 
+## Approving a list of repositories
+
+Scrubbing many repositories one at a time takes at least two codes each. A batch reservation covers one step for a named list of repositories with a single code. The per-repository path stays available, and a continuation session always uses it.
+
+1. **`reserve` with `kind: "batch"`** names the step (`open`, `delete` or `npm_ack`), the `scrubId`, the `session`, the `scrubToken` and the `items`. It takes no code. Each item is an `owner` and a `repo`, plus `budgets` for `open` or `packages` for `npm_ack`. If any item fails a check, the whole list is refused and nothing is reserved. The result prints every repository on its own numbered line, ending with `END OF LIST (<N> repos)`.
+2. **`batch_approve`** spends the code. The broker first checks every listed repository again. If one has changed, or would now lose more than when the list was reserved, the whole reservation is void. Otherwise it creates a grant: permission to run that one step, once, for each repository on the list.
+3. **`batch_draw`** runs the step for one repository, with no code. Every check the per-repository call makes still runs at that moment.
+
+`batch_cancel` drops some or all of the repositories a grant has left.
+
+**Run the repositories one after another.** Scrub's other actions work on whichever chain has a live session, and refuse if there are two. So approve the lists at the start, then draw one repository's `open`, work through that chain to `finish`, and only then draw the next. A `delete` list can be approved before any chain has started, because each repository's phase is checked when it's drawn.
+
+**What a grant can't do.** It covers one step only, so an approved `open` list never allows a delete. Nothing can be added to it and its time can't be extended. It works only on the connection and session that approved it, so a reconnect or a broker restart ends it, and the repositories left need a new approval.
+
+**When a repository fails its draw:**
+
+- **It isn't ready** (it's in the wrong phase, still has issues, or would lose more than was approved): that repository is dropped and its chain is halted. The rest of the list carries on.
+- **It isn't the repository that was approved** (it's gone, renamed, or has a different id): the whole grant ends, and that repository's chain is halted.
+- **The call comes from another connection or session name:** the whole grant ends. No chain is halted.
+- **Another scrub owns the chain, or its recreate isn't confirmed yet:** the whole grant ends, with no new halt.
+- **It was already drawn or dropped:** the call is refused and nothing changes. A step that fails after its draw stays drawn, so retrying it needs a per-repository reservation.
+
+---
+
 ## The user's part in the loop
 
 The agent does the driving; three things stay with the user:
 
 1. **Check the rendered `reserve` call.** The call's arguments are the user's view: the kind, the repo, and (for a session) the budgets. The broker reads the destruction set itself and shows it in the result — the user's code says "yes, I have read what will be destroyed".
-2. **Give ONE code from the SCRUB authenticator entry**, only in reply to the call that asked for it, before the expiry the result shows. Each code is single-use and bound to that one reservation; a code from the main broker entry is refused.
+2. **Give ONE code from the SCRUB authenticator entry**, only in reply to the call that asked for it, before the expiry the result shows. Each code is single-use and bound to that one reservation; a code from the main broker entry is refused. For a batch, read the whole numbered list first: one code approves the step for every repository on it, deletes included. If the numbers don't run from 1 to the count in the `END OF LIST` line, don't give a code.
 3. **Work the `manual.md` checklist** after the chain finishes (see below).
 
 The first lines of a `reserve` result are what survives a collapsed transcript: the kind, the repo, the reservation id, the session name (marked self-reported) and the expiry. Everything else — the full destruction set, the budgets, the phase — follows.
@@ -141,6 +169,8 @@ Every command is `sudo gh-broker scrub <command>`; they run as root and read the
 | `import <file>`                                                     | Replace the state with a known-good copy (the same move-aside rules as `reset`).                                                                                                                                                |
 | `resume <chain> --accept-shift`                                     | Clear a halt the walk took (a rebuilt issue landed on a shifted number) and let the walk continue with the recorded mapping.                                                                                                    |
 | `resume <chain> --after-squat`                                      | Clear a halt taken because another repo took the chain's name, after the squatter is gone.                                                                                                                                      |
+| `resume <chain> --after-batch`                                      | Clear a halt a failed batch draw left on a chain. If the repo had changed identity, it must match the chain's record again first. Other halts on the chain stay. The dropped step then needs a new approval.                    |
+| `batch-revoke <grantId>`                                            | End a batch grant now. Steps already run are not undone.                                                                                                                                                                        |
 | `resolve <chain> <record> --adopted <node id> \| --not-transferred` | Settle a transfer record the walk could not resolve by itself. `resolve <chain> claim` clears a wedging number claim.                                                                                                           |
 | `show-archive <chain>`                                              | Print the chain's issue archive — the only copy of an issue whose original is gone.                                                                                                                                             |
 | `show-snapshot <chain>`                                             | Print the chain's snapshot (kinds only, no values) — the checklist the restore works from.                                                                                                                                      |
