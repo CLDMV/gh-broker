@@ -61,7 +61,7 @@ export function appendFileOwned(
 			readSync(fd, last, 0, 1, size - 1);
 			if (last[0] !== 10) prefix = "\n";
 		}
-		writeAllSync(fd, `${prefix}${text}`);
+		writeAllSync(fd, Buffer.from(`${prefix}${text}`, "utf8"));
 		fsyncSync(fd);
 		const after = fstatSync(fd).size;
 		const tail = Buffer.alloc(Math.max(0, after - size));
@@ -71,7 +71,7 @@ export function appendFileOwned(
 			if (n <= 0) break;
 			got += n;
 		}
-		if (!tail.subarray(0, got).toString("utf8").includes(text)) throw new Error(`${path}: the appended text is not in one piece`);
+		if (!tail.subarray(0, got).includes(Buffer.from(text, "utf8"))) throw new Error(`${path}: the appended text is not in one piece`);
 	} finally {
 		closeSync(fd);
 	}
