@@ -560,11 +560,9 @@ describe("the consuming reserves", () => {
 		await expect(h.call({ action: "repo_delete", reservationId, otp: "123456", session: "sess-1", scrubToken: "tok-1" })).rejects.toThrow(
 			/the chain is halted: a foreign issue — nothing was spent/
 		);
-		// The halt landed during the consume's check (2): the pre-spend check reads the
-		// pre-read chain (no halt yet), so the code is spent — and the section's own
-		// re-check voids it. The void does not refund a spent code (the spend-then-void
-		// semantics the mid-approve pin asserts).
-		expect((h.gate.authorizeOnce as ReturnType<typeof vi.fn>).mock.calls.length).toBe(gateCalls + 1);
+		// The halt landed during the consume's check (2). The section reads the chain again
+		// before the code is checked, so the reservation is voided and no code is used.
+		expect((h.gate.authorizeOnce as ReturnType<typeof vi.fn>).mock.calls.length).toBe(gateCalls);
 		const chain = h.readState().scrubs!["scrub-1"]!.chains[0]!;
 		expect(chain.delete.attempted).toBeNull(); // the section refused before the attempted write
 		expect(chain.delete.confirmed).toBeNull();
