@@ -22,7 +22,7 @@
 
 import { describe, it, expect, vi } from "vitest";
 import { readDestructionSet } from "../src/core/verbs/scrub/destruction.ts";
-import { destructionGrown, unknownDestructionKey } from "../src/scrub/reservations.ts";
+import { destructionGrown, unknownDestructionKey, unknownReadText } from "../src/scrub/reservations.ts";
 
 type Params = Record<string, unknown>;
 type Handler = (params: Params, call: number) => unknown;
@@ -41,7 +41,8 @@ const ROUTES = {
 	repo: "GET /repos/{owner}/{repo}/actions/secrets",
 	dependabot: "GET /repos/{owner}/{repo}/dependabot/secrets",
 	codespaces: "GET /repos/{owner}/{repo}/codespaces/secrets",
-	environment: "GET /repos/{owner}/{repo}/environments/{environment_name}/secrets"
+	environment: "GET /repos/{owner}/{repo}/environments/{environment_name}/secrets",
+	environments: "GET /repos/{owner}/{repo}/environments"
 } as const;
 type Kind = keyof typeof ROUTES;
 
@@ -125,3 +126,84 @@ for (const kind of ["repo", "dependabot", "codespaces", "environment"] as const)
 		});
 	});
 }
+
+const entries = (n: number): unknown[] => Array.from({ length: n }, (_, i) => secret(`S${String(i).padStart(4, "0")}`));
+
+for (const kind of ["repo", "dependabot", "codespaces", "environment"] as const) {
+	describe(`${kind} secrets: the other ways a list can disagree with its total`, () => {
+		it("duplicate names don't count as distinct secrets", async () => {
+			const before = await read({ [kind]: paged("secrets", [secret("A"), secret("B")]) });
+			const after = await read({ [kind]: paged("secrets", [secret("A"), secret("A")], 2) });
+			expect(before.secrets[kind]).toBe(2);
+			expect(after.secrets[kind]).toBeNull();
+			expect(destructionGrown(before, after)).toBe(true);
+		});
+
+		it("a total below the entries read past the page cap is unknown", async () => {
+			const after = await read({ [kind]: paged("secrets", entries(1001), 1) });
+			expect(after.secrets[kind]).toBeNull();
+			expect(unknownDestructionKey(after)).toBe(`secrets.${kind}`);
+		});
+
+		it("pages that report different totals are unknown", async () => {
+			const after = await read({
+				[kind]: (params: Params) =>
+					Number(params.page ?? 1) === 1 ? { total_count: 100, secrets: entries(100) } : { total_count: 101, secrets: [] }
+			});
+			expect(after.secrets[kind]).toBeNull();
+			expect(unknownDestructionKey(after)).toBe(`secrets.${kind}`);
+		});
+	});
+}
+
+describe("the environments list itself", () => {
+	const twoEnvs = [
+		{ id: 1, name: "prod" },
+		{ id: 2, name: "staging" }
+	];
+	const withSecrets = { environment: paged("secrets", [secret("A")]) };
+
+	it("a total of 2 listing only one environment is unknown, not a smaller count", async () => {
+		const before = await read({ environments: paged("environments", twoEnvs), ...withSecrets });
+		const after = await read({ environments: paged("environments", [twoEnvs[0]], 2), ...withSecrets });
+		expect(before.secrets.environment).toBe(2);
+		expect(after.secrets.environment).toBeNull();
+		expect(after.identities?.secrets?.environment).toBeUndefined();
+		expect(destructionGrown(before, after)).toBe(true);
+	});
+
+	it("an environment without a name is unknown, not skipped", async () => {
+		const after = await read({ environments: paged("environments", [twoEnvs[0], { id: 9 }]), ...withSecrets });
+		expect(after.secrets.environment).toBeNull();
+		expect(unknownDestructionKey(after)).toBe("secrets.environment");
+	});
+
+	it("a route that reports no total is not a mismatch", async () => {
+		const after = await read({
+			environments: () => ({ environments: twoEnvs }),
+			...withSecrets
+		});
+		expect(after.secrets.environment).toBe(2);
+		expect(unknownDestructionKey(after)).toBeNull();
+	});
+
+	it("a mismatch that one clean re-read clears reads normally", async () => {
+		const after = await read({
+			environments: (params: Params, call: number) =>
+				call === 1 ? paged("environments", [twoEnvs[0]], 2)(params) : paged("environments", twoEnvs)(params),
+			...withSecrets
+		});
+		expect(after.secrets.environment).toBe(2);
+	});
+});
+
+describe("the refusal text", () => {
+	it("a secrets field does not claim the walk cap", () => {
+		expect(unknownReadText("secrets.repo")).toBe("could not read the full list");
+		expect(unknownReadText("secrets.environment")).toBe("could not read the full list");
+	});
+
+	it("the other fields keep the walk cap wording", () => {
+		expect(unknownReadText("pullRequests")).toBe("hit the walk cap");
+	});
+});

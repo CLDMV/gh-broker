@@ -72,6 +72,7 @@ import {
 	closeOpenSessions,
 	liveShares,
 	destructionGrown,
+	unknownReadText,
 	globalShare,
 	grantExpiry,
 	grantLive,
@@ -1829,7 +1830,7 @@ export class ScrubService implements ScrubVerbs {
 			const unknownKey = unknownDestructionKey(after);
 			if (unknownKey)
 				return refuse(
-					`item ${i + 1} (${item.name}): the destruction read hit the walk cap — ${unknownKey} is unknown, so the set cannot be compared`
+					`item ${i + 1} (${item.name}): the destruction read ${unknownReadText(unknownKey)} — ${unknownKey} is unknown, so the set cannot be compared`
 				);
 			// An npm_ack item has no recorded set to compare (the reserve reads one only for
 			// open and delete), so the check applies to those steps alone.
@@ -2372,7 +2373,9 @@ export class ScrubService implements ScrubVerbs {
 			const after = await github.destructionSet(item.name, item.id);
 			const unknownKey = unknownDestructionKey(after);
 			if (unknownKey)
-				return await bucket4(`${item.name}'s destruction read hit the walk cap — ${unknownKey} is unknown, so the set cannot be compared`);
+				return await bucket4(
+					`${item.name}'s destruction read ${unknownReadText(unknownKey)} — ${unknownKey} is unknown, so the set cannot be compared`
+				);
 			if (destructionGrown(item.destructionSet, after)) return await bucket4(`${item.name}'s destruction set has grown since the reserve`);
 		}
 		// ---- The CAS: ready → drawn under the store mutex, durably before any upstream
@@ -3215,7 +3218,8 @@ export class ScrubService implements ScrubVerbs {
 			// read at the reserve) is null by design and compares against itself.
 			if (identity) {
 				const unknownKey = unknownDestructionKey(destruction);
-				if (unknownKey) refuseHere(`the destruction read hit the walk cap — ${unknownKey} is unknown, so the set cannot be compared`);
+				if (unknownKey)
+					refuseHere(`the destruction read ${unknownReadText(unknownKey)} — ${unknownKey} is unknown, so the set cannot be compared`);
 				if (destructionGrown(r2.destructionSet, destruction))
 					refuseHere("the destruction set grew since the reserve — reserve again so the user sees the new set");
 			}
@@ -5008,7 +5012,8 @@ export class ScrubService implements ScrubVerbs {
 		// Should-fix 2: a capped read cannot prove "not grown" — checked first, it is the
 		// more precise refusal.
 		const unknownKey = unknownDestructionKey(destruction);
-		if (unknownKey) return refuse(`the destruction read hit the walk cap — ${unknownKey} is unknown, so the set cannot be compared`);
+		if (unknownKey)
+			return refuse(`the destruction read ${unknownReadText(unknownKey)} — ${unknownKey} is unknown, so the set cannot be compared`);
 		if (destructionGrown(r.destructionSet, destruction))
 			return refuse("the destruction set grew since the reserve — reserve again so the user sees the new set");
 		// (5) npm: a provenance repo needs its ack recorded first — re-read live (M3).
@@ -5337,7 +5342,8 @@ export class ScrubService implements ScrubVerbs {
 		);
 		// Should-fix 2: a capped read cannot prove "not grown" either.
 		const unknownKey = unknownDestructionKey(destruction);
-		if (unknownKey) return refuse(`the destruction read hit the walk cap — ${unknownKey} is unknown, so the set cannot be compared`);
+		if (unknownKey)
+			return refuse(`the destruction read ${unknownReadText(unknownKey)} — ${unknownKey} is unknown, so the set cannot be compared`);
 		if (destructionGrown(r.destructionSet, destruction))
 			return refuse("the destruction set grew since the reserve — reserve again so the user sees the new set");
 		// PC (design #291 §4c): the halt check runs before the code (a halt recorded since

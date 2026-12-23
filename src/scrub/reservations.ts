@@ -256,6 +256,15 @@ export function unknownDestructionKey(after: DestructionSet): string | null {
 	return null;
 }
 
+/**
+ * Why a field is unknown, for the refusal text. A secrets field reads unknown when the
+ * walk cap was hit or when a list disagrees with its own count, so it names neither
+ * cause; the other fields can only hit the cap.
+ */
+export function unknownReadText(key: string): string {
+	return key.startsWith("secrets.") ? "could not read the full list" : "hit the walk cap";
+}
+
 export function destructionGrown(before: DestructionSet, after: DestructionSet): boolean {
 	for (const key of DESTRUCTION_COUNTS) {
 		// Shown only: growth in these two never fails a consume or a draw.
