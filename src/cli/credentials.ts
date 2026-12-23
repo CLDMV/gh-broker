@@ -20,7 +20,10 @@
  *
  * Precedence for a value: explicit (--secret, then --secrets-file, then env
  * GH_BROKER_SECRET_<NAME>) → a newly created npm token (when this run creates one) → the
- * plaintext secrets file → decrypting an existing .cred → an interactive prompt. An explicit
+ * plaintext secrets file → decrypting an existing .cred → an interactive prompt. When the plaintext
+ * file and a .cred hold different values for a name the installer doesn't choose: it stops (see
+ * credentialConflicts) unless the value is given again, which then wins over both. With systemd-creds
+ * in the deployed config a .cred that decrypts is used before the plaintext file. An explicit
  * value, or a newly created token, replaces a stored one (rotation); otherwise a stored value
  * is kept. Optional credentials (their tools are hidden without them) can be skipped and never
  * fail the install. Every problem throws; install.ts reports it and exits.
@@ -67,17 +70,54 @@ export function deployedUsesSystemdCreds(config: { secrets?: { provider?: string
 	return (config.secrets?.provider ?? "systemd-creds") === "systemd-creds";
 }
 
+/** A value given for this run: --secret, then --secrets-file, then the environment. */
+export function explicitValue(
+	name: string,
+	o: { cliSecrets: Record<string, string>; imported?: Record<string, unknown>; env: Record<string, string | undefined> }
+): string | undefined {
+	for (const v of [o.cliSecrets[name], o.imported?.[name], o.env[envSecretKey(name)]]) {
+		if (typeof v === "string" && v) return v;
+	}
+	return undefined;
+}
+
+/**
+ * The credentials with different values in the plaintext secrets file and in their `.cred`. The
+ * installer can't tell which one is newer, so it stops and names them (never a value, nor anything
+ * about one). A `.cred` that can't be decrypted isn't different, and a name whose value is given
+ * for this run isn't compared.
+ */
+export function credentialConflicts(o: {
+	needed: string[];
+	existingFile: Record<string, string>;
+	decrypt: (name: string) => string | null | undefined;
+	given: (name: string) => boolean;
+}): string[] {
+	const out: string[] = [];
+	for (const name of o.needed) {
+		const plain = o.existingFile[name];
+		if (!plain || o.given(name)) continue;
+		const enc = o.decrypt(name);
+		if (enc && enc !== plain) out.push(name);
+	}
+	return out;
+}
+
+/** The stop for {@link credentialConflicts}: what differs, what was left alone and how to decide. */
+export function conflictMessage(names: string[], secretsPath: string): string {
+	return (
+		`${names.join(", ")}: the secrets file ${secretsPath} and the encrypted credentials hold different values. Nothing was changed. ` +
+		`To decide, give the value again, which then wins over both: --secret ${names[0]}=<token>, ` +
+		`the environment variable ${envSecretKey(names[0]!)}, or --secrets-file with a file that holds it.`
+	);
+}
+
 export function credentialPlan(o: CredentialPlanOptions) {
 	const unknown = Object.keys(o.cliSecrets).filter((n) => !o.needed.includes(n));
 	if (unknown.length)
 		throw new Error(`--secret names no credential this config uses: ${unknown.join(", ")} (it uses: ${o.needed.join(", ")})`);
 
-	const explicit = (name: string): string | undefined => {
-		for (const v of [o.cliSecrets[name], o.imported?.[name], o.env[envSecretKey(name)]]) {
-			if (typeof v === "string" && v) return v;
-		}
-		return undefined;
-	};
+	const explicit = (name: string): string | undefined => explicitValue(name, o);
 	const minting = (name: string): boolean => o.mints(name) && explicit(name) === undefined;
 	/** A new value is supplied for this run, so a stored one is replaced. */
 	const replaces = (name: string): boolean => explicit(name) !== undefined || minting(name);
@@ -92,14 +132,6 @@ export function credentialPlan(o: CredentialPlanOptions) {
 					`creating the npm token needs a browser login and prompts — run interactively, or supply an existing token via --secret, --secrets-file or env ${envSecretKey(name)}`
 				);
 			return o.mint(name);
-		}
-		// A deployed config that uses systemd-creds makes the `.cred` the newer copy.
-		if (o.credWins) {
-			const dec = o.decrypt(name);
-			if (dec) {
-				o.log(`  ${name}: migrated from systemd-creds`);
-				return dec;
-			}
 		}
 		const fromFile = o.existingFile[name];
 		if (typeof fromFile === "string" && fromFile) return fromFile;
@@ -145,7 +177,8 @@ export function credentialPlan(o: CredentialPlanOptions) {
 			// A plaintext entry (file → creds migration) or a new value re-encrypts; otherwise keep.
 			// With systemd-creds in force a `.cred` that decrypts is the newer copy; one that doesn't is
 			// replaced from the plaintext value, which may be the last copy.
-			const keep = !o.existingFile[name] || (o.credWins === true && Boolean(o.decrypt(name)));
+			const readable = o.credWins === true && existed && Boolean(o.existingFile[name]) && Boolean(o.decrypt(name));
+			const keep = !o.existingFile[name] || readable;
 			if (existed && keep && !replaces(name)) {
 				o.log(`  ${name}: existing systemd-creds kept`);
 				stored.push(name);
@@ -153,6 +186,8 @@ export function credentialPlan(o: CredentialPlanOptions) {
 			}
 			// Only a missing optional cred can resolve to nothing here: a re-encrypt always has a
 			// value (the explicit one, the new npm token, or the plaintext entry).
+			if (existed && o.credWins === true && o.existingFile[name] && !readable && !replaces(name))
+				o.log(`  ${name}: the encrypted credential can't be read; encrypted again from the plaintext file`);
 			const value = await resolve(name);
 			if (value === undefined) {
 				skipped(name);
@@ -173,7 +208,9 @@ export function credentialPlan(o: CredentialPlanOptions) {
 			// systemd-creds is in force: its values are newer than a plaintext file left behind.
 			for (const name of o.needed) {
 				const dec = replaces(name) ? undefined : o.decrypt(name);
-				if (dec) tokens[name] = dec;
+				if (!dec) continue;
+				if (!tokens[name]) o.log(`  ${name}: migrated from systemd-creds`);
+				tokens[name] = dec;
 			}
 		}
 		for (const name of o.needed) {

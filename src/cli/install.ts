@@ -83,7 +83,7 @@ import {
 import { parseArgs, envSecretKey, type InstallArgs } from "./install-args.ts";
 import { SCRUB_ENTRY, generateSeed, seedCredName, seedExists, showSeed, writeFileAtomic } from "./otp.ts";
 import { scrubSeedCredName } from "./otp-cli.ts";
-import { credentialPlan, deployedUsesSystemdCreds } from "./credentials.ts";
+import { credentialPlan, credentialConflicts, conflictMessage, deployedUsesSystemdCreds, explicitValue } from "./credentials.ts";
 import { storeSecrets } from "./store-secrets.ts";
 import { removeLeftoverTemps, resolveWriteTarget, syncDirSync } from "../write-all.ts";
 import { createNpmToken } from "./npm-setup.ts";
@@ -418,6 +418,17 @@ async function runInstall(argv: string[]): Promise<void> {
 	step("secrets");
 	const needed = referencedCredNames(merged);
 	const optional = new Set(optionalCredNames(merged));
+	// Different values in the plaintext file and in a `.cred`: the installer can't tell which is newer,
+	// so it stops before anything is written, unless the value is given again (it then wins over both).
+	const conflicts = credentialConflicts({
+		needed,
+		existingFile,
+		decrypt: (name) => trySystemdCredDecrypt(name, join(credsDir, `${name}.cred`)),
+		given: (name) =>
+			explicitValue(name, { cliSecrets: opts.cliSecrets, imported: importTokens ?? {}, env: process.env }) !== undefined ||
+			(name === npmTokenName && npmMint)
+	});
+	if (conflicts.length > 0) die(conflictMessage(conflicts, paths.secrets));
 	const priorProvider = merged.secrets?.provider ?? "systemd-creds";
 	let provider = opts.provider;
 	if (!provider) {
@@ -550,7 +561,10 @@ async function runInstall(argv: string[]): Promise<void> {
 				credExists: (name) => existsSync(join(credsDir, `${name}.cred`)),
 				encrypt: (name, value) => systemdCredsReplace(name, value, join(credsDir, `${name}.cred`)),
 				decrypt: (name) => trySystemdCredDecrypt(name, join(credsDir, `${name}.cred`)),
-				syncCreds: () => syncDirSync(credsDir),
+				syncCreds: () => {
+					const failed = syncDirSync(credsDir);
+					if (failed) log(`  ${failed}`);
+				},
 				writeDropin: (names) => writeCredsDropin(names, credsDir),
 				writeSecrets: (tokens) => writeSecretsFile(paths.secrets, tokens, { gid: requireGid(SVC_GROUP) }),
 				writeConfig: () => writeConfigFile(paths.config, merged, SVC_GROUP),

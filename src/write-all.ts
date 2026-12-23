@@ -67,6 +67,8 @@ export interface AtomicWriteIo {
 	 * Default false (the OTP state file's writer keeps today's shape).
 	 */
 	syncDir?: boolean;
+	/** Where a failed folder sync is reported (default: stderr). The file is written either way. */
+	warn?: (message: string) => void;
 }
 
 /**
@@ -83,7 +85,7 @@ export function writeFileAtomic(
 	path: string,
 	text: string,
 	{ uid, gid, mode = 0o600 }: { uid?: number; gid?: number; mode?: number },
-	{ fchown = fchownSync, random = randomBytes, beforeRename, syncDir = false }: AtomicWriteIo = {}
+	{ fchown = fchownSync, random = randomBytes, beforeRename, syncDir = false, warn = (m) => console.error(m) }: AtomicWriteIo = {}
 ): void {
 	const tmp = join(dirname(path), `.${basename(path)}.${random(8).toString("hex")}.tmp`);
 	const fd = openSync(tmp, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW, 0o600);
@@ -98,7 +100,10 @@ export function writeFileAtomic(
 		}
 		beforeRename?.();
 		renameSync(tmp, path);
-		if (syncDir) syncDirSync(dirname(path));
+		if (syncDir) {
+			const failed = syncDirSync(dirname(path));
+			if (failed) warn(failed);
+		}
 	} catch (err) {
 		rmSync(tmp, { force: true });
 		throw err;
@@ -115,8 +120,11 @@ export function fsyncPath(path: string): void {
 	}
 }
 
-/** fsync the directory so the rename itself is durable. Best-effort, like the stores'. */
-export function syncDirSync(dir: string): void {
+/**
+ * fsync the directory so the rename itself is durable. Never throws: the file is already synced and
+ * renamed into place. Returns the sentence to report when the folder can't be synced.
+ */
+export function syncDirSync(dir: string): string | undefined {
 	try {
 		const fd = openSync(dir, "r");
 		try {
@@ -124,8 +132,9 @@ export function syncDirSync(dir: string): void {
 		} finally {
 			closeSync(fd);
 		}
-	} catch {
-		/* the file itself is already synced and renamed into place */
+		return undefined;
+	} catch (err) {
+		return `couldn't sync the folder ${dir} (${(err as NodeJS.ErrnoException).code ?? "error"}); the file is written but may not survive a power cut`;
 	}
 }
 
