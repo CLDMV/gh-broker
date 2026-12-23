@@ -256,6 +256,16 @@ export function unknownDestructionKey(after: DestructionSet): string | null {
 	return null;
 }
 
+/** The first field the read left unknown, with why: `<why> — <key> is unknown`, or null when
+ * everything is known. It looks at the null counts and at `unread`, so a missing `wiki` or
+ * `pages` flag counts too. A null with no recorded reason (a fixture's bare null) reads as
+ * the walk cap, the wording it always had. Stars and watchers are shown only. */
+export function unknownDestructionText(set: DestructionSet): string | null {
+	const key = unknownDestructionKey(set) ?? Object.keys(set.unread ?? {}).find((k) => k !== "stars" && k !== "watchers") ?? null;
+	if (key === null) return null;
+	return `${set.unread?.[key] ?? "hit the walk cap"} — ${key} is unknown`;
+}
+
 export function destructionGrown(before: DestructionSet, after: DestructionSet): boolean {
 	for (const key of DESTRUCTION_COUNTS) {
 		// Shown only: growth in these two never fails a consume or a draw.
@@ -398,7 +408,12 @@ export function destructionSummary(set: DestructionSet): string {
 	for (const key of DESTRUCTION_COUNTS) {
 		const n = set[key];
 		if (n === null) continue;
-		parts.push(`${n} ${label(key)}`);
+		const hidden = key === "forks" ? (set.hidden?.forks ?? 0) : 0;
+		parts.push(
+			hidden > 0
+				? `${n} ${label(key)} (GitHub counts ${n + hidden}; ${hidden} ${hidden === 1 ? "is" : "are"} not visible to the scrub credential)`
+				: `${n} ${label(key)}`
+		);
 	}
 	for (const key of keysOf(set.secrets)) {
 		const n = set.secrets[key];
