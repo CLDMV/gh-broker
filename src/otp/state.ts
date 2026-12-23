@@ -508,6 +508,8 @@ export class OtpStateFile implements LockStateStore {
 	 */
 	write(state: OtpState): void {
 		this.cached = { ok: true, state };
+		// Without an earlier read there is no signature yet: take the file as it stands now.
+		this.sig ??= signature(this.path);
 		const tmp = `${this.path}.tmp-${process.pid}-${randomBytes(6).toString("hex")}`;
 		let written: string;
 		try {
