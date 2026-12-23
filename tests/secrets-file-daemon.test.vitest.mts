@@ -32,7 +32,7 @@ describe("the compiled daemon, started on a secrets file that doesn't parse", ()
 	afterAll(() => rmSync(ROOT, { recursive: true, force: true }));
 
 	for (const [name, text, line] of CASES) {
-		it(`prints the file and line and nothing of its content (${name})`, async () => {
+		it(`prints the file and the line (${name})`, async () => {
 			const dir = join(ROOT, name.replace(/\W+/g, "-"));
 			rmSync(dir, { recursive: true, force: true });
 			mkdirSync(dir, { recursive: true });

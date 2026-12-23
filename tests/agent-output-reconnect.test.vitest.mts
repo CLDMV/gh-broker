@@ -25,8 +25,8 @@ import { makeDeps, config } from "./helpers/cli-deps.mjs";
 const DIR = "/run/gh-broker/agents";
 const IDLE = "❯ \n";
 const TYPING = "❯ a draft of something\n";
-/** A name that would put text on a line of its own, if it were printed. */
-const PADDED = `main${" ".repeat(60)}fake line of text`;
+/** A name with spaces in it. */
+const PADDED = `main${" ".repeat(60)}more text`;
 const SOCK = `/tmp/tmux-1000/${PADDED}`;
 const home = (key = "github") => ({ "/home/repo/.claude.json": JSON.stringify({ mcpServers: { [key]: mcpEntry("repo", DIR) } }) });
 
@@ -55,7 +55,7 @@ const OUTCOMES: Outcome[] = [
 	{ name: "timed out", pane: { timedOut: true } },
 	{ name: "copy mode", pane: { inMode: true } },
 	{ name: "synchronized", pane: { synchronized: true } },
-	{ name: "an unsafe pane id", pane: { id: `%1${" ".repeat(60)}fake line of text` } },
+	{ name: "an unsafe pane id", pane: { id: `%1${" ".repeat(60)}more text` } },
 	{ name: "no config folder", pane: { configDir: `/x/${PADDED}` } },
 	{ name: "an unsafe key", key: PADDED },
 	{ name: "not in the foreground", pane: { foreground: false } },
@@ -98,7 +98,7 @@ describe("agent reconnect: every outcome in every mode", () => {
 				reconnect(["repo", ...args], config, d);
 				expect([...out, ...err].length).toBeGreaterThan(0);
 				for (const l of [...out, ...err]) {
-					expect(l).not.toContain("fake line");
+					expect(l).not.toContain("more text");
 					// eslint-disable-next-line no-control-regex -- the point of the test
 					expect(l).not.toMatch(/[\x00-\x09\x0b-\x1f\x7f-\x9f]/);
 				}

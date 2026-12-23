@@ -97,16 +97,27 @@ export function castsToLine(checker: ts.TypeChecker, sf: ts.SourceFile, strict: 
 	return found;
 }
 
-/** Rule 2: no `new Error(`, no console, process.stdout or process.stderr, and `.message` is neither read nor assigned. */
+/**
+ * Rule 2: no `new Error(` or `Error(`, no console, process.stdout or process.stderr, no write to
+ * descriptor 1 or 2, `.message` is neither read nor assigned, and nothing is cast to `never` or
+ * silenced with a `@ts-ignore` or `@ts-expect-error` comment.
+ */
 export function printsOrReads(sf: ts.SourceFile): Finding[] {
 	const found: Finding[] = [];
 	walk(sf, (n) => {
 		if (ts.isNewExpression(n) && n.expression.getText() === "Error") found.push(`${where(n)}: new Error`);
+		else if (ts.isCallExpression(n) && /^[A-Za-z]*Error$/.test(n.expression.getText())) found.push(`${where(n)}: Error called without new`);
+		else if (ts.isCallExpression(n) && /(^|\.)writeSync$/.test(n.expression.getText()) && /^[12]$/.test(n.arguments[0]?.getText() ?? ""))
+			found.push(`${where(n)}: a write to descriptor 1 or 2`);
 		else if (ts.isIdentifier(n) && n.text === "console") found.push(`${where(n)}: console`);
 		else if (ts.isPropertyAccessExpression(n) && /^process\.(stdout|stderr)$/.test(n.getText().replace(/\.write.*$/s, "")))
 			found.push(`${where(n)}: a stream`);
 		else if (ts.isPropertyAccessExpression(n) && n.name.text === "message") found.push(`${where(n)}: .message`);
+		else if ((ts.isAsExpression(n) || ts.isTypeAssertionExpression(n)) && n.type.kind === ts.SyntaxKind.NeverKeyword)
+			found.push(`${where(n)}: a cast to never`);
 	});
+	for (const m of sf.text.matchAll(/@ts-(ignore|expect-error)/g))
+		found.push(`${basename(sf.fileName)}:${sf.getLineAndCharacterOfPosition(m.index).line + 1}: @ts-${m[1]}`);
 	return found;
 }
 
@@ -167,20 +178,30 @@ export function callsOf(files: ts.SourceFile[], name: string): number {
 	return count;
 }
 
-/** Which names each file imports from the four files: "file <- module: a, b". */
+/** Which names each file takes from the four files, by import, `export ... from` or `import()`: "file <- module: a, b". */
 export function importsOfAgentFiles(files: ts.SourceFile[]): string[] {
 	const modules = new Set(AGENT_FILES.map((f) => basename(f)));
 	const out: string[] = [];
 	for (const sf of files) {
+		const note = (specifier: string, names: string[]): void => {
+			const module = basename(specifier);
+			if (modules.has(module)) out.push(`${basename(sf.fileName)} <- ${module}: ${names.sort().join(", ")}`);
+		};
 		walk(sf, (n) => {
-			if (!ts.isImportDeclaration(n) || !ts.isStringLiteral(n.moduleSpecifier)) return;
-			const module = basename(n.moduleSpecifier.text);
-			if (!modules.has(module)) return;
-			const names: string[] = [];
-			const bindings = n.importClause?.namedBindings;
-			if (n.importClause?.name) names.push("default");
-			if (bindings && ts.isNamedImports(bindings)) for (const e of bindings.elements) names.push(e.name.text);
-			out.push(`${basename(sf.fileName)} <- ${module}: ${names.sort().join(", ")}`);
+			if (ts.isImportDeclaration(n) && ts.isStringLiteral(n.moduleSpecifier)) {
+				const names: string[] = [];
+				const bindings = n.importClause?.namedBindings;
+				if (n.importClause?.name) names.push("default");
+				if (bindings && ts.isNamedImports(bindings)) for (const e of bindings.elements) names.push((e.propertyName ?? e.name).text);
+				if (bindings && ts.isNamespaceImport(bindings)) names.push("*");
+				note(n.moduleSpecifier.text, names);
+			} else if (ts.isExportDeclaration(n) && n.moduleSpecifier && ts.isStringLiteral(n.moduleSpecifier)) {
+				const names =
+					n.exportClause && ts.isNamedExports(n.exportClause) ? n.exportClause.elements.map((e) => (e.propertyName ?? e.name).text) : ["*"];
+				note(n.moduleSpecifier.text, names);
+			} else if (ts.isCallExpression(n) && n.expression.kind === ts.SyntaxKind.ImportKeyword && ts.isStringLiteralLike(n.arguments[0]!)) {
+				note((n.arguments[0] as ts.StringLiteral).text, ["import()"]);
+			}
 		});
 	}
 	return out.sort();

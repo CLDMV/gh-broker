@@ -45,7 +45,7 @@ import * as sys from "../src/cli/system.ts";
 
 const f = vi.mocked(fs) as any;
 const NODE_DIR = "/usr/local/lib/gh-broker";
-const PADDED = `user${" ".repeat(60)}fake line of text`;
+const PADDED = `user${" ".repeat(60)}more text`;
 const logs: string[] = [];
 const dir = (uid = 0) => ({ uid, gid: uid, mode: 0o040755, isFile: () => false, isDirectory: () => true });
 const file = { uid: 0, gid: 0, mode: 0o100755, isFile: () => true, isDirectory: () => false };
@@ -95,12 +95,12 @@ describe("broker node: a skipped candidate", () => {
 	it("does not show the folder of another user when it is padded", async () => {
 		await search("/usr/local/bin/node", `/home/${PADDED}/node`, `/home/${PADDED}`);
 		expect(logs).toContain("broker node: skipping /usr/local/bin/node: sits under (name not shown), owned by uid 1000");
-		for (const l of logs) expect(l).not.toContain("fake line");
+		for (const l of logs) expect(l).not.toContain("more text");
 	});
 	it("does not show the candidate's own name when it is padded", async () => {
 		await search(`/opt/${PADDED}/node`, `/opt/${PADDED}/node`, `/opt/${PADDED}`);
 		expect(logs).toContain("broker node: skipping (name not shown): sits under (name not shown), owned by uid 1000");
-		for (const l of logs) expect(l).not.toContain("fake line");
+		for (const l of logs) expect(l).not.toContain("more text");
 	});
 	it("does not show the path of a system error", async () => {
 		const failure = Object.assign(new Error(`ENOENT: no such file or directory, realpath '/home/${PADDED}/node'`), {
@@ -111,7 +111,7 @@ describe("broker node: a skipped candidate", () => {
 		});
 		await search("/usr/local/bin/node", "/usr/local/bin/node", "/nowhere", 1000, failure);
 		expect(logs).toContain("broker node: skipping /usr/local/bin/node: ENOENT: no such file or directory, realpath '(name not shown)'");
-		for (const l of logs) expect(l).not.toContain("fake line");
+		for (const l of logs) expect(l).not.toContain("more text");
 	});
 	it("keeps a plain reason exactly as it was", async () => {
 		await search("/usr/local/bin/node", "/home/user/node", "/home/user");

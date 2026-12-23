@@ -13,7 +13,7 @@
  *
  */
 
-/** What the agent commands print for places that used to show an agent's text as it came. */
+/** What the agent commands print for names, folders and failed commands. */
 
 import { describe, expect, it, vi } from "vitest";
 import { mkdtempSync, rmSync } from "node:fs";
@@ -29,8 +29,8 @@ import { makeDeps, config } from "./helpers/cli-deps.mjs";
 const DIR = "/run/gh-broker/agents";
 const SOCK = "/tmp/tmux-1000/default";
 const IDLE = "❯ \n";
-/** A name that would put text on a line of its own, if it were printed. */
-const PADDED = `main${" ".repeat(60)}fake line of text`;
+/** A name with spaces in it. */
+const PADDED = `main${" ".repeat(60)}more text`;
 const FILES = { "/home/repo/.claude.json": JSON.stringify({ mcpServers: { github: mcpEntry("repo", DIR) } }) };
 
 const pane = (over: Partial<Pane>): Pane => ({
@@ -48,14 +48,14 @@ const pane = (over: Partial<Pane>): Pane => ({
 /** No printed line carries the padded text, and none a control character. */
 const clean = (lines: string[]): void => {
 	for (const l of lines) {
-		expect(l).not.toContain("fake line");
+		expect(l).not.toContain("more text");
 		// eslint-disable-next-line no-control-regex -- the point of the test
 		expect(l).not.toMatch(/[\x00-\x09\x0b-\x1f\x7f-\x9f]/);
 	}
 };
 
 describe("agent reconnect: the pane id", () => {
-	const PADDED_ID = `%1${" ".repeat(60)}fake line of text`;
+	const PADDED_ID = `%1${" ".repeat(60)}more text`;
 	const outcomes: Array<[string, Partial<Pane>, string]> = [
 		["on the connect bridge", { brokerChild: "bridge" }, "on the connect bridge (nothing to do)"],
 		["timed out", { timedOut: true }, "skipped (tmux timed out)"],

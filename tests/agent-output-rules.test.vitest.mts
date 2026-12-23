@@ -14,9 +14,21 @@
  */
 
 /**
- * What the compiler can't refuse about printed text, checked on the sources with the compiler's own
- * types: where a Line is made, what is printed or read, where `any` gets in, and who may reach the
- * agent files. Each rule is also run on small samples that break it.
+ * Checks on the sources, with the compiler's own types, of what the compiler doesn't refuse about
+ * printed text. Each rule is also run on small samples that break it.
+ *
+ * What is covered: (1) a Line is made only in clean.ts: no cast to a type that holds a Line, no
+ * `x is Line`, and in the four agent files no cast to a type parameter; (2) in the four agent
+ * files: no `new Error(` or `Error(`, no console, `process.stdout`, `process.stderr` or write to
+ * descriptor 1 or 2, `.message` neither read nor assigned, no cast to `never`, no `@ts-ignore` or
+ * `@ts-expect-error`; (3) no expression of type `any` in those files, except in `parse()` of
+ * mcp-config.ts, and in the functions of system.ts and real-deps.ts that print through a Line;
+ * (4) `typed` is called three times and `snippet` four; (5) only the files that import the four
+ * agent files today do, by `import`, `export ... from` or `import()`, with the same names.
+ *
+ * What is not covered: a helper that takes a `{ log(m: string): void }` and is handed the
+ * dependencies, a cast to a function type that takes a string, a cast through `unknown`, other ways
+ * of reaching a stream (`process["stdout"]`, a destructured `stdout`) and file appends.
  */
 
 import { beforeAll, describe, expect, it } from "vitest";
@@ -61,7 +73,18 @@ const SAMPLES: Record<string, string> = {
 	"any-in-a-tag": "import { line } from './clean.ts';\nlog(line`${parsed}`);",
 	"a-parse-typed-by-hand":
 		"import { line } from './clean.ts';\nconst q = JSON.parse(text) as { status: 'ok' | 'bad' };\nlog(line`${q.status}`);",
-	"an-import": "import { MCP_FILE } from './mcp-config.ts';\nexport const a = MCP_FILE;"
+	"an-import": "import { MCP_FILE } from './mcp-config.ts';\nexport const a = MCP_FILE;",
+	"cast-to-never": "export const a = text as never;",
+	"ts-ignore": "// @ts-ignore\nexport const a: number = text;",
+	"ts-expect-error": "// @ts-expect-error\nexport const a: number = text;",
+	"error-without-new": "export const f = () => {\n\tthrow Error(text);\n};",
+	"type-error": "export const f = () => {\n\tthrow TypeError(text);\n};",
+	"write-to-1": "import { writeSync } from 'node:fs';\nwriteSync(1, text);",
+	"write-to-2": "import * as fs from 'node:fs';\nfs.writeSync(2, text);",
+	"an-export-from": "export { MCP_FILE } from './mcp-config.ts';",
+	"an-export-star": "export * from './mcp-config.ts';",
+	"a-namespace-import": "import * as m from './mcp-config.ts';\nexport const a = m;",
+	"a-dynamic-import": "export const a = import('./mcp-config.ts');"
 };
 const sample = (name: string): string => `sample-${name}.ts`;
 
@@ -93,7 +116,21 @@ describe("source rules", () => {
 
 	describe("2. the agent files print and read nothing by hand", () => {
 		for (const f of AGENT_FILES) it(`holds in ${f}`, () => expect(printsOrReads(file(f))).toEqual([]));
-		for (const k of ["new-error", "console", "stdout", "stderr", "message-read", "message-assigned"])
+		for (const k of [
+			"new-error",
+			"error-without-new",
+			"type-error",
+			"write-to-1",
+			"write-to-2",
+			"cast-to-never",
+			"ts-ignore",
+			"ts-expect-error",
+			"console",
+			"stdout",
+			"stderr",
+			"message-read",
+			"message-assigned"
+		])
 			it(`finds ${k}`, () => expect(printsOrReads(sampleFile(k)).length).toBeGreaterThan(0));
 	});
 
@@ -144,5 +181,12 @@ describe("source rules", () => {
 		it("finds a new file that imports one", () => {
 			expect(importsOfAgentFiles([sampleFile("an-import")])).toEqual(["sample-an-import.ts <- mcp-config.ts: MCP_FILE"]);
 		});
+		for (const [k, names] of [
+			["an-export-from", "MCP_FILE"],
+			["an-export-star", "*"],
+			["a-namespace-import", "*"],
+			["a-dynamic-import", "import()"]
+		] as const)
+			it(`finds ${k}`, () => expect(importsOfAgentFiles([sampleFile(k)])).toEqual([`sample-${k}.ts <- mcp-config.ts: ${names}`]));
 	});
 });

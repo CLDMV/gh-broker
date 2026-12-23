@@ -22,8 +22,8 @@ import type { Pane } from "../src/cli/tmux.ts";
 import { makeDeps } from "./helpers/cli-deps.mjs";
 
 const DIR = "/run/gh-broker/agents";
-/** A name that would put text on a line of its own, if it were printed. */
-const PADDED = `main${" ".repeat(60)}fake line of text`;
+/** A name with spaces in it. */
+const PADDED = `main${" ".repeat(60)}more text`;
 const FILES = { "/home/repo/.claude.json": JSON.stringify({ mcpServers: { github: mcpEntry("repo", DIR) } }) };
 const COMMANDS: string[][] = [
 	["agent", "sync", "repo"],
@@ -42,7 +42,7 @@ const PANE: Pane = {
 	session: "main",
 	cwd: "/home/repo"
 };
-/** A system error whose path is padded, and a parse error whose message quotes a file. */
+/** A system error whose path is padded, and a parse error. */
 const FAILURES: Array<[string, () => Error]> = [
 	[
 		"a system error",
@@ -79,7 +79,7 @@ describe("runCli: an effect that fails", () => {
 					await runCli(argv, d);
 					printed.push(...out, ...err);
 				}
-				for (const l of printed) expect(l).not.toContain("fake line");
+				for (const l of printed) expect(l).not.toContain("more text");
 			});
 		}
 	}

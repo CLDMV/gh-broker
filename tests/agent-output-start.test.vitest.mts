@@ -22,8 +22,8 @@ vi.mock("node:child_process", () => ({ spawnSync: h.spawnSync }));
 
 import { realDeps } from "../src/cli/real-deps.ts";
 
-/** A socket name that would put text on a line of its own, if it were printed. */
-const PADDED = `/tmp/tmux-1000/main${" ".repeat(60)}fake line of text`;
+/** A socket name with spaces in it. */
+const PADDED = `/tmp/tmux-1000/main${" ".repeat(60)}more text`;
 
 const started = (): string => {
 	try {
