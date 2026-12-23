@@ -149,24 +149,35 @@ const FORMAT = [
 /** One tmux command that would not answer in time. */
 export class TmuxTimeout extends Error {}
 
-/** Run one tmux command as the agent user against its server socket. */
-function tmux(server: TmuxServer, info: UserInfo, args: string[], exec: typeof run, hasCmd: typeof has): ReturnType<typeof run> {
+/** The tmux commands root runs for an agent. */
+type Sub = "list-panes" | "capture-pane" | "send-keys";
+
+/**
+ * Run one tmux command as the agent user against its server socket. A failure says which command
+ * and how it ended, and nothing else: the binary's path and its output are the agent's.
+ */
+function tmux(server: TmuxServer, info: UserInfo, sub: Sub, args: string[], exec: typeof run, hasCmd: typeof has): ReturnType<typeof run> {
 	// Runs in a session of its own, without a controlling terminal.
 	const opts = { env: agentEnv(info), cwd: "/", timeout: TMUX_TIMEOUT_MS, allowFail: true, detached: true };
-	// setpriv (by absolute path) keeps the agent's supplementary groups (a uid/gid spawn drops
-	// them, which breaks a -S socket reachable only through a group); without it, fall back to
-	// the uid/gid spawn.
-	const r = hasCmd("/usr/bin/setpriv")
-		? exec(
-				"/usr/bin/setpriv",
-				[`--reuid=${info.uid}`, `--regid=${info.gid}`, "--init-groups", "--", server.binary, "-S", server.socket, ...args],
-				opts
-			)
-		: exec(server.binary, ["-S", server.socket, ...args], { ...opts, uid: info.uid, gid: info.gid });
+	let r: ReturnType<typeof run>;
+	try {
+		// setpriv (by absolute path) keeps the agent's supplementary groups (a uid/gid spawn drops
+		// them, which breaks a -S socket reachable only through a group); without it, fall back to
+		// the uid/gid spawn.
+		r = hasCmd("/usr/bin/setpriv")
+			? exec(
+					"/usr/bin/setpriv",
+					[`--reuid=${info.uid}`, `--regid=${info.gid}`, "--init-groups", "--", server.binary, "-S", server.socket, sub, ...args],
+					opts
+				)
+			: exec(server.binary, ["-S", server.socket, sub, ...args], { ...opts, uid: info.uid, gid: info.gid });
+	} catch {
+		throw new Error(`tmux ${sub} did not run or did not answer`);
+	}
 	// A timed-out or killed command reports status null: it is not "exited null", it never
 	// answered — the caller skips this server or pane and carries on.
-	if (r.status === null && r.signal !== null) throw new TmuxTimeout(`tmux did not answer within ${TMUX_TIMEOUT_MS} ms: ${server.binary}`);
-	if (r.status !== 0) throw new Error(`${server.binary} ${args.join(" ")} exited ${r.status}: ${(r.stderr || r.stdout || "").trim()}`);
+	if (r.status === null && r.signal !== null) throw new TmuxTimeout(`tmux did not answer within ${TMUX_TIMEOUT_MS} ms`);
+	if (r.status !== 0) throw new Error(`tmux ${sub} exited ${r.status}`);
 	return r;
 }
 
@@ -401,7 +412,7 @@ export function tmuxPanes(server: TmuxServer, info: UserInfo, dir: string, opts:
 		// -J joins a line the terminal wrapped (a long working-indicator line in a narrow pane
 		// otherwise splits past the detectors); the format also carries the flags the skip
 		// decisions need.
-		listing = tmux(server, info, ["list-panes", "-a", "-F", FORMAT], exec, hasCmd).stdout;
+		listing = tmux(server, info, "list-panes", ["-a", "-F", FORMAT], exec, hasCmd).stdout;
 	} catch (err) {
 		if (err instanceof TmuxTimeout) throw err; // the server didn't answer: the caller skips it and carries on
 		return []; // not a tmux socket the agent can reach (or no tmux): no panes
@@ -434,7 +445,7 @@ export function tmuxPanes(server: TmuxServer, info: UserInfo, dir: string, opts:
 		let text = "";
 		let timedOut: boolean | undefined;
 		try {
-			text = tmux(server, info, ["capture-pane", "-p", "-e", "-J", "-t", id], exec, hasCmd).stdout;
+			text = tmux(server, info, "capture-pane", ["-p", "-e", "-J", "-t", id], exec, hasCmd).stdout;
 		} catch (err) {
 			if (err instanceof TmuxTimeout) timedOut = true; // tmux didn't answer: skip this pane, judge the rest
 			// else the pane died or can't be captured: an empty screen reads as "no prompt", so it is skipped
@@ -465,7 +476,7 @@ export function tmuxPanes(server: TmuxServer, info: UserInfo, dir: string, opts:
 export function tmuxPaneText(server: TmuxServer, pane: string, info: UserInfo, opts: TmuxOptions = {}): string | undefined {
 	const { exec, hasCmd } = resolve(opts);
 	try {
-		return tmux(server, info, ["capture-pane", "-p", "-e", "-J", "-t", pane], exec, hasCmd).stdout;
+		return tmux(server, info, "capture-pane", ["-p", "-e", "-J", "-t", pane], exec, hasCmd).stdout;
 	} catch {
 		return undefined;
 	}
@@ -474,8 +485,8 @@ export function tmuxPaneText(server: TmuxServer, pane: string, info: UserInfo, o
 /** Send literal text to a pane as the agent, then press Enter in a separate send-keys (so the text can't be eaten as key names). */
 export function tmuxSend(server: TmuxServer, pane: string, text: string, info: UserInfo, opts: TmuxOptions = {}): void {
 	const { exec, hasCmd } = resolve(opts);
-	tmux(server, info, ["send-keys", "-t", pane, "-l", text], exec, hasCmd);
-	tmux(server, info, ["send-keys", "-t", pane, "Enter"], exec, hasCmd);
+	tmux(server, info, "send-keys", ["-t", pane, "-l", text], exec, hasCmd);
+	tmux(server, info, "send-keys", ["-t", pane, "Enter"], exec, hasCmd);
 }
 
 /** The CLAUDE_CONFIG_DIR a process runs with (root can read another user's environ), or undefined. */

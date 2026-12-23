@@ -34,6 +34,7 @@ import {
 } from "node:fs";
 import { join, dirname } from "node:path";
 import { NODE_PATH } from "./agents.ts";
+import { shown, why } from "./clean.ts";
 import { copyRuntimeDeps, runtimeDepDirs } from "./runtime-deps.ts";
 
 /** The directory the broker's node (NODE_PATH) lives in: root:root 0755, never service-user-owned. */
@@ -259,8 +260,8 @@ const vetNodePath = (bin: string): string => {
 	}
 	for (let dir = dirname(real); ; dir = dirname(dir)) {
 		const d = lstatSync(dir);
-		if (d.uid !== 0) throw new Error(`sits under ${dir}, owned by uid ${d.uid}`);
-		if ((d.mode & 0o022) !== 0) throw new Error(`sits under ${dir}, which is group/world writable`);
+		if (d.uid !== 0) throw new Error(`sits under ${shown(dir)}, owned by uid ${d.uid}`);
+		if ((d.mode & 0o022) !== 0) throw new Error(`sits under ${shown(dir)}, which is group/world writable`);
 		if (dir === "/") break;
 	}
 	return real;
@@ -388,7 +389,7 @@ export async function ensureBrokerNodeLink(nodeBin: string, deps: NodeSourceDeps
 			// between the vet and the run can only ever reach the path that was vetted.
 			real = vetNodePath(bin);
 		} catch (err) {
-			deps.log(`broker node: skipping ${bin}: ${(err as Error).message}`);
+			deps.log(`broker node: skipping ${shown(bin)}: ${why(err)}`);
 			continue;
 		}
 		let v: string;

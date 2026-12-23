@@ -335,17 +335,28 @@ export function realDeps(): CliDeps {
 			// failed or not; its output stays in the journal under the unit's name.
 			run("systemctl", ["stop", `${WAIT_UNIT}.service`], { allowFail: true });
 			run("systemctl", ["reset-failed", `${WAIT_UNIT}.service`], { allowFail: true });
-			run("systemd-run", [
-				`--unit=${WAIT_UNIT}`,
-				"--collect",
-				"--quiet",
-				`--description=gh-broker agent reconnect --wait`,
-				process.execPath,
-				process.argv[1]!,
-				"agent",
-				"reconnect",
-				...args
-			]);
+			// The arguments hold socket paths, so a failure says only how the command ended.
+			let r: ReturnType<typeof run>;
+			try {
+				r = run(
+					"systemd-run",
+					[
+						`--unit=${WAIT_UNIT}`,
+						"--collect",
+						"--quiet",
+						`--description=gh-broker agent reconnect --wait`,
+						process.execPath,
+						process.argv[1]!,
+						"agent",
+						"reconnect",
+						...args
+					],
+					{ allowFail: true }
+				);
+			} catch {
+				throw new Error("systemd-run did not run");
+			}
+			if (r.status !== 0) throw new Error(`systemd-run exited ${r.status}`);
 		},
 		installedVersion: () => {
 			try {
