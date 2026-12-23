@@ -446,7 +446,7 @@ describe("holding_delete", () => {
 		gone(h);
 		plant(h);
 		await expect(h.call(actionArgs({ action: "holding_delete", node: "node-3" }))).rejects.toThrow(
-			/gone from holding and not archived.*finished or retired/
+			/gone from holding and not archived.*has to be retired/
 		);
 		expect(h.readState().scrubs!["scrub-1"]!.chains[0]!.movedOut["node-3"]).toMatchObject({ resolution: "rebuilt-pending" });
 	});
