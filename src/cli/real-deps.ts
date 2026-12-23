@@ -299,7 +299,6 @@ export function realDeps(): CliDeps {
 		// over the scrub credential, through the same seam the daemon uses.
 		holdingIssueCount: async () => (await scrubGithubForRoot()).holdingIssues(),
 		holdingMarkerRead: async () => (await scrubGithubForRoot()).holdingMarker(),
-		holdingMarkerWrite: async (content, sha) => (await scrubGithubForRoot()).writeHoldingMarker(content, sha),
 		holdingMarkerDelete: async (sha) => (await scrubGithubForRoot()).deleteHoldingMarker(sha),
 		identity: async (fullName) => (await scrubGithubForRoot()).identity(fullName) ?? undefined,
 		storeSeed: (cfg, name, seed) => {
