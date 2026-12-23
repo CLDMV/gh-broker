@@ -188,13 +188,19 @@ function unlock(config: ConfigLayer, rest: string[], d: OtpDeps): number {
 	if (all === Boolean(user)) throw new Error('name the agent to unlock ("sudo gh-broker otp unlock <user>") or pass --all');
 	if (user) assertAgentName(user);
 	const statePath = statePathOf(config);
-	return d.exclusive ? d.exclusive(statePath, () => unlockLocked(statePath, user, all, d)) : unlockLocked(statePath, user, all, d);
+	// The journal entry and the output come after the lock is released: they can be slow.
+	const after: Array<() => void> = [];
+	const code = d.exclusive
+		? d.exclusive(statePath, () => unlockLocked(statePath, user, all, d, after))
+		: unlockLocked(statePath, user, all, d, after);
+	for (const f of after) f();
+	return code;
 }
 
-function unlockLocked(statePath: string, user: string | undefined, all: boolean, d: OtpDeps): number {
+function unlockLocked(statePath: string, user: string | undefined, all: boolean, d: OtpDeps, after: Array<() => void>): number {
 	const read = d.readState(statePath);
 	if (read.status === "missing") {
-		d.log(`nothing to unlock: no state file at ${statePath}`);
+		after.push(() => d.log(`nothing to unlock: no state file at ${statePath}`));
 		return 0;
 	}
 	const now = d.now();
@@ -203,18 +209,18 @@ function unlockLocked(statePath: string, user: string | undefined, all: boolean,
 			throw new Error(`${statePath} is corrupt, so every user is locked; run "sudo gh-broker otp unlock --all" to rewrite it clean`);
 		// The old lastAcceptedStep can't be read back, so spend everything up to now instead.
 		d.writeState(statePath, spendRecentCodes(emptyState(), now));
-		auditUnlock(d, "*", "rewrote a corrupt state file");
-		d.log(`rewrote the corrupt state file at ${statePath}; everyone is unlocked. ${afterUnlock(now)}`);
+		after.push(() => auditUnlock(d, "*", "rewrote a corrupt state file"));
+		after.push(() => d.log(`rewrote the corrupt state file at ${statePath}; everyone is unlocked. ${afterUnlock(now)}`));
 		return 0;
 	}
 	if (all) {
 		d.writeState(statePath, spendRecentCodes(withoutUsers(read.state), now));
-		auditUnlock(d, "*");
-		d.log(`cleared the lock state of every user in ${statePath}. ${afterUnlock(now)}`);
+		after.push(() => auditUnlock(d, "*"));
+		after.push(() => d.log(`cleared the lock state of every user in ${statePath}. ${afterUnlock(now)}`));
 		return 0;
 	}
 	if (!Object.hasOwn(read.state.users, user!)) {
-		d.log(`${user} has no lock state; nothing to clear`);
+		after.push(() => d.log(`${user} has no lock state; nothing to clear`));
 		return 0;
 	}
 	// The unlock runs through the machine's admin-unlock event (its spend lands on the record's
@@ -229,8 +235,8 @@ function unlockLocked(statePath: string, user: string | undefined, all: boolean,
 	);
 	const result = outcome?.reason === "unlocked" ? `unlocked ${user}` : `cleared ${user}'s counters (not hard-locked)`;
 	d.writeState(statePath, spendRecentCodes(withoutUser(read.state, user!), now));
-	auditUnlock(d, user!);
-	d.log(`${result}. ${afterUnlock(now)}`);
+	after.push(() => auditUnlock(d, user!));
+	after.push(() => d.log(`${result}. ${afterUnlock(now)}`));
 	return 0;
 }
 

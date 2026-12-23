@@ -164,10 +164,12 @@ const NONE: LockHandle = { held: false, still: () => true };
 export function withLock<T>(path: string, wait: number, work: (lock: LockHandle) => T): LockResult<T> {
 	const file = `${path}.lock`;
 	const mine = `${process.pid}:${randomBytes(8).toString("hex")}`;
-	const deadline = Date.now() + wait;
+	// The wait runs on the monotonic clock; only a lock file's age is wall-clock time.
+	const deadline = performance.now() + wait;
 	let handle: LockHandle = NONE;
 	for (let tries = 0; ; tries++) {
-		if (tries > MAX_TRIES) break;
+		// Never go on without the lock beside a holder that was seen: refuse after the last try.
+		if (tries > MAX_TRIES) return { busy: true, holder: undefined, lockFile: file };
 		try {
 			symlinkSync(mine, file);
 			gaveUp.delete(file);
@@ -190,7 +192,7 @@ export function withLock<T>(path: string, wait: number, work: (lock: LockHandle)
 			continue;
 		}
 		const id = seen.target ?? `${seen.link}:${seen.mtime}`;
-		if (gaveUp.get(file) === id || Date.now() >= deadline) {
+		if (gaveUp.get(file) === id || performance.now() >= deadline) {
 			gaveUp.set(file, id);
 			return { busy: true, holder: holderOf(seen.target), lockFile: file };
 		}

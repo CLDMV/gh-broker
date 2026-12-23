@@ -352,6 +352,16 @@ export function fileSignature(path: string, stat: (path: string) => Pick<Stats, 
 	}
 }
 
+/** A live process holds the state file's lock, and kept it for the whole wait. */
+export class StateBusy extends Error {
+	readonly path: string;
+	constructor(path: string) {
+		super(`the broker is writing ${path}; nothing was changed, run the command again`);
+		this.name = "StateBusy";
+		this.path = path;
+	}
+}
+
 /** The CLI's state-file reader and writer (see {@link stateStore}). */
 export interface StateStore {
 	read: (path: string) => StateReading;
@@ -395,7 +405,7 @@ export function stateStore(
 					lock = undefined;
 				}
 			});
-			if (r.busy) throw new Error(`the broker is writing ${path}; nothing was changed, run the command again`);
+			if (r.busy) throw new StateBusy(path);
 			return r.value;
 		},
 		read(path: string): StateReading {

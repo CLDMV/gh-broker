@@ -531,7 +531,8 @@ export class OtpStateFile implements LockStateStore {
 			} catch {
 				/* the temp file was never created */
 			}
-			this.sig = signature(this.path); // keep serving the in-memory state while the file is unchanged
+			// this.sig stays the signature of the last read: while the file is unchanged the attempted state is
+			// served, and a file that landed meanwhile (an unlock, or the one that holds the lock now) is read again.
 			throw new Error(`OTP state could not be saved to ${this.path}: ${(err as Error).message}`, { cause: err });
 		}
 		this.sig = written;
