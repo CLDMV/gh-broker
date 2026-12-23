@@ -52,6 +52,23 @@ const expectSpent = (err: ScrubRefusal, action: string, text?: RegExp): void => 
 	if (text) expect(err.message).toMatch(text);
 };
 
+/**
+ * After the DELETE may have gone out a new code is not the recovery: the refusal says the
+ * code was used, the delete may have gone through, the record stays attempted, and a fresh
+ * delete reserve re-checks it. It never claims nothing happened.
+ */
+const expectSent = (err: ScrubRefusal, text?: RegExp): void => {
+	expect(err.otp).toEqual({ otp: "single-use" });
+	expect(err.scrub).toMatchObject({ action: "repo_delete" });
+	expect(err.message).toMatch(/The code was used\./);
+	expect(err.message).toMatch(/may have gone through/);
+	expect(err.message).toMatch(/fresh delete reserve/);
+	expect(err.message).not.toMatch(/a new one is needed\./);
+	expect(err.message).not.toMatch(NOT_SPENT_WORDING);
+	expect(err.message).not.toMatch(/nothing was written|re-read and retry|Nothing was run/);
+	if (text) expect(err.message).toMatch(text);
+};
+
 /** Change the stored state at the moment the gate accepts the code: the checks that follow run on it. */
 const afterGate = (h: H, change: (state: ScrubState) => ScrubState): void => {
 	(h.gate.authorizeOnce as ReturnType<typeof vi.fn>).mockImplementationOnce(() => {
@@ -256,13 +273,17 @@ describe("repo_delete after the code is accepted (#365)", () => {
 		(h.github.identity as ReturnType<typeof vi.fn>).mockImplementation(async (n: string) =>
 			deleteCalled ? { id: 77, fullName: "example-org/repo" } : base(n)
 		);
-		expectSpent(await refusalOf(h.call(args)), "repo_delete", /a different repo \(id 77\) sits at example-org\/repo/);
+		expectSent(await refusalOf(h.call(args)), /a different repo \(id 77\) sits at example-org\/repo/);
 	});
 	it("an owner list that still shows the deleted repo", async () => {
 		const h = harness();
 		const args = await reserveDelete(h);
 		(h.github.repoDelete as ReturnType<typeof vi.fn>).mockImplementationOnce(async () => {}); // the list keeps the repo
-		expectSpent(await refusalOf(h.call(args)), "repo_delete", /the delete landed, but/);
+		const err = await refusalOf(h.call(args));
+		expect(err.otp).toEqual({ otp: "single-use" });
+		expect(err.message).toMatch(/the delete landed, but.*a fresh delete reserve/);
+		expect(err.message).toMatch(/The code was used\./);
+		expect(err.message).not.toMatch(/a new one is needed/);
 	});
 	it("a chain moved out of moved-out while the DELETE ran", async () => {
 		const h = harness();
@@ -271,7 +292,7 @@ describe("repo_delete after the code is accepted (#365)", () => {
 			h.store.write(withChain(h.readState(), (c) => ({ ...c, phase: "open" })));
 			(h.github.ownerRepoList as ReturnType<typeof vi.fn>).mockResolvedValue([]);
 		});
-		expectSpent(await refusalOf(h.call(args)), "repo_delete", /does not confirm/);
+		expectSent(await refusalOf(h.call(args)), /does not confirm/);
 	});
 	it("a failed write of the confirmed record", async () => {
 		const h = harness();
@@ -285,7 +306,52 @@ describe("repo_delete after the code is accepted (#365)", () => {
 		});
 		const err = await refusalOf(h.call(args));
 		h.store.write = realWrite;
-		expectSpent(err, "repo_delete", /disk full/);
+		expectSent(err, /disk full/);
+	});
+	it("a state file that changed under the confirmed write does not say nothing was written", async () => {
+		const h = harness();
+		const args = await reserveDelete(h);
+		const realWrite = h.store.write.bind(h.store);
+		(h.github.repoDelete as ReturnType<typeof vi.fn>).mockImplementationOnce(async () => {
+			(h.github.ownerRepoList as ReturnType<typeof vi.fn>).mockResolvedValue([]);
+			h.store.write = (() => {
+				throw new Error(
+					"scrub state at /x changed since it was last read (a reset or import landed); nothing was written, re-read and retry"
+				);
+			}) as typeof h.store.write;
+		});
+		const err = await refusalOf(h.call(args));
+		h.store.write = realWrite;
+		expectSent(err, /changed since it was last read/);
+	});
+	it("a follow-up read that fails after a failed DELETE leaves the outcome open", async () => {
+		const h = harness();
+		const args = await reserveDelete(h);
+		let sent = false;
+		(h.github.repoDelete as ReturnType<typeof vi.fn>).mockImplementationOnce(async () => {
+			sent = true;
+			throw new Error("socket hang up");
+		});
+		const base = (h.github.identity as ReturnType<typeof vi.fn>).getMockImplementation()!;
+		(h.github.identity as ReturnType<typeof vi.fn>).mockImplementation(async (n: string) => {
+			if (sent) throw new Error("502");
+			return base(n);
+		});
+		expectSent(await refusalOf(h.call(args)), /the delete's follow-up read failed \(502\)/);
+	});
+	it("a repo found gone just before the DELETE needs no new code either", async () => {
+		const h = harness();
+		const args = await reserveDelete(h);
+		let after = false;
+		(h.gate.authorizeOnce as ReturnType<typeof vi.fn>).mockImplementationOnce(() => {
+			after = true;
+			return { otp: "single-use" as const };
+		});
+		const base = (h.github.identity as ReturnType<typeof vi.fn>).getMockImplementation()!;
+		let calls = 0;
+		(h.github.identity as ReturnType<typeof vi.fn>).mockImplementation(async (n: string) => (after && ++calls === 2 ? undefined : base(n)));
+		expectSent(await refusalOf(h.call(args)), /is gone before the delete/);
+		expect(h.github.repoDelete).not.toHaveBeenCalled();
 	});
 });
 
@@ -352,6 +418,34 @@ describe("session_open after the code is accepted (#365)", () => {
 			content: { scrubId: "other", tokenHash: hashToken("tok-2") }
 		});
 		expectSpent(await refusalOf(h.call(args)), "session_open", /another scrub \(other\) holds the holding lock/);
+	});
+	it("a void write that fails after the code still reports the used code, and the reservation stays unconsumable", async () => {
+		const h = harness({ chains: [] });
+		noLock(h);
+		const args = await reserveOpen(h);
+		(h.github.holdingIssues as ReturnType<typeof vi.fn>).mockResolvedValue(3);
+		const realWrite = h.store.write.bind(h.store);
+		(h.gate.authorizeOnce as ReturnType<typeof vi.fn>).mockImplementationOnce(() => {
+			h.store.write = (() => {
+				throw new Error("disk full");
+			}) as typeof h.store.write;
+			return { otp: "single-use" as const };
+		});
+		const err = await refusalOf(h.call(args));
+		h.store.write = realWrite;
+		expectSpent(err, "session_open", /the holding repo has at least 3 issue/);
+		// The void never reached the disk, but a second code is refused in process.
+		expect(h.readState().reservation).not.toBeNull();
+		expect(await refusalOf(h.call({ ...args, otp: "654321" }))).toMatchObject({ message: expect.stringMatching(/already spent/) });
+	});
+	it("a plain error escaping the section after the code", async () => {
+		const h = harness({ chains: [] });
+		const args = await reserveOpen(h);
+		(h.gate.lastScrubStep as ReturnType<typeof vi.fn>).mockImplementationOnce(() => {
+			throw new Error("boom");
+		});
+		expectSpent(await refusalOf(h.call(args)), "session_open", /the call failed after its code was accepted \(boom\)/);
+		expect(h.readState().reservation).toBeNull(); // voided from outside the section
 	});
 	it("a failed snapshot read after the code", async () => {
 		const h = harness({ chains: [] });
