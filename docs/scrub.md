@@ -21,7 +21,7 @@ A scrub chain runs through fixed phases:
 Three rules hold the whole thing together:
 
 - **Values are never restored.** Repo, environment and Dependabot secret _values_, webhook secrets and deploy keys are never moved — `manual.md` lists what must be re-entered by hand.
-- **The archive is the backstop.** Every issue is archived (title, body, comments, labels, state, timestamps) before its original is deleted from holding, so a crash mid-move loses nothing.
+- **The archive is the backstop.** Every issue is archived (title, body, comments, labels, state, timestamps) before its original is deleted from holding, so a crash mid-move loses nothing. The archive file is written whole or not at all: every byte is written (a short write is continued, a write that makes no progress fails), the temp file is read back, and only then does it replace the old archive. The entry just written is read back from the final file before the original is deleted, so a failure leaves the previous archive in place and the original untouched. The scrub state and OTP state files are written the same way.
 - **The user approves each irreversible step.** `session_open` (the snapshot acknowledgement), `repo_delete` and `npm_ack` each need a single-use code from the **SCRUB** authenticator entry, and each code is bound to one reservation the user can see in the transcript. A reservation covers one repository, or one step for a [list of repositories](#approving-a-list-of-repositories).
 
 While a chain is unfinished, the broker refuses every _other_ tool's writes that touch the chain's repo or the holding repo — no issue edits, no repository forks, no Actions triggers, no forks _of_ the chain's name. The guard lifts when the chain finishes.

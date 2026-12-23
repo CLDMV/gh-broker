@@ -39,12 +39,12 @@ import {
 	readFileSync,
 	renameSync,
 	statSync,
-	unlinkSync,
-	writeSync
+	unlinkSync
 } from "node:fs";
 import { randomBytes } from "node:crypto";
 import { dirname, join } from "node:path";
 import { SCRUB_DEFAULTS } from "../core/config.ts";
+import { writeAllSync } from "../write-all.ts";
 import {
 	effectiveNow,
 	emptyScrubState,
@@ -245,7 +245,7 @@ export class ScrubStore {
 		try {
 			const fd = openSync(tmp, "wx", 0o600);
 			try {
-				writeSync(fd, `${JSON.stringify(stamped, null, "\t")}\n`);
+				writeAllSync(fd, `${JSON.stringify(stamped, null, "\t")}\n`);
 				fsyncSync(fd);
 				// The signature of this file, taken now: the rename keeps its inode and mtime.
 				const st = fstatSync(fd);
@@ -305,12 +305,17 @@ export class ScrubStore {
 		try {
 			const fd = openSync(tmp, "wx", 0o600);
 			try {
-				writeSync(fd, `${JSON.stringify(archive, null, "\t")}\n`);
+				writeAllSync(fd, `${JSON.stringify(archive, null, "\t")}\n`);
 				fsyncSync(fd);
 			} finally {
 				closeSync(fd);
 			}
+			// Read the temp file back before it replaces the good archive: it must parse and hold
+			// the entry just written, or the good file stays and the delete never runs.
+			this.verifyArchive(tmp, chainName, issue);
 			renameSync(tmp, path);
+			// And once more from its final place, since the delete of the original follows.
+			this.verifyArchive(path, chainName, issue);
 		} catch (err) {
 			try {
 				unlinkSync(tmp);
@@ -320,6 +325,16 @@ export class ScrubStore {
 			throw new Error(`the chain's archive could not be saved to ${path}: ${errMessage(err)}`, { cause: err });
 		}
 		syncDir(this.archiveDir);
+	}
+
+	/** Read an archive file back from disk and require the entry just written to be in it, unchanged. */
+	private verifyArchive(path: string, chainName: string, issue: ArchivedIssue): void {
+		const parsed: unknown = JSON.parse(readFileSync(path, "utf8"));
+		if (!isChainArchive(parsed) || parsed.chain !== chainName) throw new Error("the archive read back from disk is not valid");
+		const found = parsed.issues.find((i) => i.originalNumber === issue.originalNumber);
+		if (found === undefined || JSON.stringify(found) !== JSON.stringify(issue)) {
+			throw new Error("the archive read back from disk does not contain the entry just written");
+		}
 	}
 
 	/** The chain's archive, or undefined when there is none. A corrupt archive is an error. */
