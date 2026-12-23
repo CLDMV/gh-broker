@@ -95,42 +95,50 @@ async function listOf<R extends keyof Endpoints>(
 /** The whole-number test the counts and timers share. */
 const isCount = (value: unknown): value is number => typeof value === "number" && Number.isInteger(value) && value >= 0;
 
-/** Check an environment's detail the way the restore will use it. The restore skips what it
- * cannot use, so a wrong shape would come back as an environment with less protection that
- * counts as applied: the snapshot is refused instead, naming the environment. A rule of a
- * type that is not checked here, and `can_admins_bypass`, are kept as they are. */
-function checkEnvironmentDetail(name: string, detail: unknown): void {
-	const refuse = (why: string): never => {
-		throw new Error(
-			`environment "${name}" ${why} — the snapshot would restore it with less protection. Fix that environment's setting on the repo first: every open refuses it again until it reads.`
-		);
-	};
-	if (!isRecord(detail)) return refuse("did not read back as an object");
+/** Why an environment's detail cannot be restored whole, or undefined when it can: the one
+ * definition of the rule checks, shared by the snapshot read and the restore's up-front check.
+ * The restore skips what it cannot use, so a wrong shape would come back as an environment with
+ * less protection that counts as applied. A rule of a type that is not checked here, and
+ * `can_admins_bypass`, are kept as they are. The per-reviewer check is the snapshot read's alone:
+ * a reviewer without an id in an older snapshot is reported by the restore itself. */
+export function environmentProblem(detail: unknown, opts: { reviewers: boolean }): string | undefined {
+	if (!isRecord(detail) || Array.isArray(detail)) return "did not read back as an object";
 	if (detail.name === undefined && detail.protection_rules === undefined && detail.deployment_branch_policy === undefined)
-		return refuse("read back with none of name, protection_rules or deployment_branch_policy");
+		return "read back with none of name, protection_rules or deployment_branch_policy";
 	const policy = detail.deployment_branch_policy;
 	if (policy !== undefined && policy !== null) {
 		if (!isRecord(policy) || typeof policy.protected_branches !== "boolean" || typeof policy.custom_branch_policies !== "boolean")
-			return refuse("has a deployment_branch_policy without both protected_branches and custom_branch_policies as booleans");
+			return "has a deployment_branch_policy without both protected_branches and custom_branch_policies as booleans";
 	}
-	if (detail.protection_rules === undefined) return;
-	if (!Array.isArray(detail.protection_rules)) return refuse("has protection_rules that are not a list");
+	if (detail.protection_rules === undefined) return undefined;
+	if (!Array.isArray(detail.protection_rules)) return "has protection_rules that are not a list";
 	for (const rule of detail.protection_rules) {
-		if (!isRecord(rule) || typeof rule.type !== "string") return refuse("has a protection rule without a type");
-		if (rule.type === "wait_timer" && !isCount(rule.wait_timer)) return refuse("has a wait_timer rule without a whole-number wait_timer");
-		if (rule.type === "branch_policy" && !isRecord(policy)) return refuse("has a branch_policy rule but no deployment_branch_policy");
+		if (!isRecord(rule) || typeof rule.type !== "string") return "has a protection rule without a type";
+		if (rule.type === "wait_timer" && !isCount(rule.wait_timer)) return "has a wait_timer rule without a whole-number wait_timer";
+		if (rule.type === "branch_policy" && !isRecord(policy)) return "has a branch_policy rule but no deployment_branch_policy";
 		if (rule.type === "required_reviewers") {
 			if (rule.prevent_self_review !== undefined && typeof rule.prevent_self_review !== "boolean")
-				return refuse("has a required_reviewers rule whose prevent_self_review is not a boolean");
-			if (!Array.isArray(rule.reviewers) || rule.reviewers.length === 0)
-				return refuse("has a required_reviewers rule without a list of reviewers");
+				return "has a required_reviewers rule whose prevent_self_review is not a boolean";
+			if (!Array.isArray(rule.reviewers) || rule.reviewers.length === 0) return "has a required_reviewers rule without a list of reviewers";
+			if (!opts.reviewers) continue;
 			for (const entry of rule.reviewers) {
 				const reviewer = isRecord(entry) ? entry.reviewer : undefined;
 				if (!isRecord(entry) || (entry.type !== "User" && entry.type !== "Team") || !isRecord(reviewer) || typeof reviewer.id !== "number")
-					return refuse("has a reviewer without a User or Team type and a numeric id");
+					return "has a reviewer without a User or Team type and a numeric id";
 			}
 		}
 	}
+	return undefined;
+}
+
+/** Check an environment's detail the way the restore will use it: the snapshot is refused,
+ * naming the environment, instead of recording one that would come back with less protection. */
+function checkEnvironmentDetail(name: string, detail: unknown): void {
+	const why = environmentProblem(detail, { reviewers: true });
+	if (why === undefined) return;
+	throw new Error(
+		`environment "${name}" ${why} — the snapshot would restore it with less protection. Fix that environment's setting on the repo first: every open refuses it again until it reads.`
+	);
 }
 
 /** One GraphQL query's data.repository, or undefined on errors (the caller treats it as a failed read). */
