@@ -88,7 +88,8 @@ function destructItems(data: unknown): unknown[] {
 async function collectAll<R extends keyof Endpoints>(
 	octokit: Octokit,
 	route: R,
-	params: Endpoints[R]["parameters"] & SignalOption
+	params: Endpoints[R]["parameters"] & SignalOption,
+	firstPage?: (data: unknown) => void
 ): Promise<unknown[] | null> {
 	const items: unknown[] = [];
 	for (let page = 1; page <= PAGES; page++) {
@@ -96,11 +97,45 @@ async function collectAll<R extends keyof Endpoints>(
 		// a generic params still satisfies the generic type.
 		const pageParams = { ...params, per_page: PAGE, page } as Endpoints[R]["parameters"] & SignalOption;
 		const res = await req(octokit, route, pageParams);
+		if (page === 1) firstPage?.(res.data);
 		const pageItems = destructItems(res.data);
 		items.push(...pageItems);
 		if (pageItems.length < PAGE) return items;
 	}
 	return null; // past the cap: unknown, marked
+}
+
+/**
+ * One secrets route: its `total_count` and its names. The two must agree. A secret added
+ * between the pages can make them differ for a moment, so a mismatch (or an entry with no
+ * name) is read once more; if it still disagrees the answer is inconsistent and `names`
+ * is `undefined`, which the caller records as an unknown count. `names` is `null` when the
+ * walk cap was hit (the total still answers, as before).
+ */
+async function readSecrets<R extends keyof Endpoints>(
+	octokit: Octokit,
+	route: R,
+	params: Endpoints[R]["parameters"] & SignalOption
+): Promise<{ total: number | null; names: string[] | null | undefined }> {
+	for (let attempt = 0; attempt < 2; attempt++) {
+		// The total comes from the first page of the very walk that lists the names.
+		const seen: { total: number | null } = { total: null };
+		const items = await collectAll(octokit, route, params, (data) => {
+			seen.total = count(recordOf(data)?.total_count);
+		});
+		const { total } = seen;
+		if (items === null) return { total, names: null };
+		const names: string[] = [];
+		let nameless = false;
+		for (const item of items) {
+			const name = recordOf(item)?.name;
+			if (typeof name === "string" && name !== "") names.push(name);
+			else nameless = true;
+		}
+		if (total === null) return { total, names: nameless ? undefined : names };
+		if (!nameless && names.length === total) return { total, names };
+	}
+	return { total: null, names: undefined };
 }
 
 /** A paginated count; past the cap, unknown (null). */
@@ -164,48 +199,15 @@ export async function readDestructionSet(
 	// The counts with their own totals.
 	const artifacts = await req(octokit, "GET /repos/{owner}/{repo}/actions/artifacts", { owner, repo, per_page: 1, ...withSignal(opts) });
 	set.actionsArtifacts = count(artifacts.data.total_count);
-	const repoSecrets = await req(octokit, "GET /repos/{owner}/{repo}/actions/secrets", { owner, repo, per_page: 1, ...withSignal(opts) });
-	set.secrets.repo = count(repoSecrets.data.total_count);
-	const repoSecretNames = await collectAll(octokit, "GET /repos/{owner}/{repo}/actions/secrets", { owner, repo, ...withSignal(opts) });
-	if (repoSecretNames !== null)
-		identities.secrets = {
-			...identities.secrets,
-			repo: repoSecretNames.map((s) => String(recordOf(s)?.name ?? "")).filter((t) => t !== "")
-		};
-	const dependabotSecrets = await req(octokit, "GET /repos/{owner}/{repo}/dependabot/secrets", {
-		owner,
-		repo,
-		per_page: 1,
-		...withSignal(opts)
-	});
-	set.secrets.dependabot = count(dependabotSecrets.data.total_count);
-	const dependabotSecretNames = await collectAll(octokit, "GET /repos/{owner}/{repo}/dependabot/secrets", {
-		owner,
-		repo,
-		...withSignal(opts)
-	});
-	if (dependabotSecretNames !== null)
-		identities.secrets = {
-			...identities.secrets,
-			dependabot: dependabotSecretNames.map((s) => String(recordOf(s)?.name ?? "")).filter((t) => t !== "")
-		};
-	const codespacesSecrets = await req(octokit, "GET /repos/{owner}/{repo}/codespaces/secrets", {
-		owner,
-		repo,
-		per_page: 1,
-		...withSignal(opts)
-	});
-	set.secrets.codespaces = count(codespacesSecrets.data.total_count);
-	const codespacesSecretNames = await collectAll(octokit, "GET /repos/{owner}/{repo}/codespaces/secrets", {
-		owner,
-		repo,
-		...withSignal(opts)
-	});
-	if (codespacesSecretNames !== null)
-		identities.secrets = {
-			...identities.secrets,
-			codespaces: codespacesSecretNames.map((s) => String(recordOf(s)?.name ?? "")).filter((t) => t !== "")
-		};
+	const repoRead = await readSecrets(octokit, "GET /repos/{owner}/{repo}/actions/secrets", { owner, repo, ...withSignal(opts) });
+	set.secrets.repo = repoRead.total;
+	if (repoRead.names) identities.secrets = { ...identities.secrets, repo: repoRead.names };
+	const dependabotRead = await readSecrets(octokit, "GET /repos/{owner}/{repo}/dependabot/secrets", { owner, repo, ...withSignal(opts) });
+	set.secrets.dependabot = dependabotRead.total;
+	if (dependabotRead.names) identities.secrets = { ...identities.secrets, dependabot: dependabotRead.names };
+	const codespacesRead = await readSecrets(octokit, "GET /repos/{owner}/{repo}/codespaces/secrets", { owner, repo, ...withSignal(opts) });
+	set.secrets.codespaces = codespacesRead.total;
+	if (codespacesRead.names) identities.secrets = { ...identities.secrets, codespaces: codespacesRead.names };
 	const keyItems = await collectAll(octokit, "GET /repos/{owner}/{repo}/keys", { owner, repo, ...withSignal(opts) });
 	set.deployKeys = keyItems === null ? null : keyItems.length;
 	if (keyItems !== null) identities.deployKeys = keyItems.map((k) => String(recordOf(k)?.id ?? "")).filter((t) => t !== "");
@@ -266,33 +268,20 @@ export async function readDestructionSet(
 		for (const item of environments ?? []) {
 			const env = recordOf(item);
 			if (typeof env?.name !== "string") continue;
-			const envRes = await req(octokit, "GET /repos/{owner}/{repo}/environments/{environment_name}/secrets", {
+			const envRead = await readSecrets(octokit, "GET /repos/{owner}/{repo}/environments/{environment_name}/secrets", {
 				owner,
 				repo,
 				environment_name: env.name,
-				per_page: 1,
 				...withSignal(opts)
 			});
-			const total = count(envRes.data.total_count);
-			if (total === null) {
+			// An unreadable total, a list past the cap or one that disagrees with its total
+			// leaves the environment, and so the whole answer, unknown.
+			if (envRead.total === null || !envRead.names) {
 				complete = false;
 				break;
 			}
-			envSecrets += total;
-			const envSecretNames = await collectAll(octokit, "GET /repos/{owner}/{repo}/environments/{environment_name}/secrets", {
-				owner,
-				repo,
-				environment_name: env.name,
-				...withSignal(opts)
-			});
-			if (envSecretNames === null) {
-				complete = false;
-				continue;
-			}
-			for (const entry of envSecretNames) {
-				const name = String(recordOf(entry)?.name ?? "");
-				if (name !== "") envIdentities.push(`${env.name}/${name}`);
-			}
+			envSecrets += envRead.total;
+			for (const name of envRead.names) envIdentities.push(`${env.name}/${name}`);
 		}
 		if (complete) identities.secrets = { ...identities.secrets, environment: envIdentities };
 		set.secrets.environment = complete ? envSecrets : null;
