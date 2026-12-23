@@ -99,7 +99,8 @@ export const SCRUB_ACTIONS: readonly ScrubActionDecl[] = [
 				packages: {
 					type: "array",
 					items: { type: "string" },
-					description: 'kind "npm_ack": required, non-empty; the npm package names the ack covers (a batch lists them per item instead)'
+					description:
+						'kind "npm_ack": required, non-empty; the npm package names the ack covers, and the list must include every package with a provenance-attested version on the registry (a batch lists them per item instead)'
 				},
 				step: {
 					type: "string",
@@ -524,7 +525,7 @@ export const SCRUB_ACTIONS: readonly ScrubActionDecl[] = [
 				inputs: {
 					type: "object",
 					description:
-						'optional workflow inputs by name, e.g. { "dry_run": "false" }; each name and value must be in the entry\'s allowlist, values are sent as strings, and the input naming the session repo must equal it exactly'
+						'optional workflow inputs by name, e.g. { "dry_run": "false" }; each name and value must be in the entry\'s allowlist, values are sent as strings, and the input naming the session repo must equal it exactly when sent; left out, the broker fills it in with the session repo'
 				},
 				...token
 			},
@@ -539,7 +540,12 @@ export const SCRUB_ACTIONS: readonly ScrubActionDecl[] = [
 		schema: {
 			type: "object",
 			additionalProperties: false,
-			properties: { kind: { type: "string" }, item: { type: "string" }, reason: { type: "string" }, ...token },
+			properties: {
+				kind: { type: "string", description: "the snapshot kind the item belongs to, e.g. labels or environments" },
+				item: { type: "string", description: "the item's name as the restore recorded its failure" },
+				reason: { type: "string", description: "why the restore is waived; it is written into manual.md" },
+				...token
+			},
 			required: ["kind", "item", "reason", "scrubToken"]
 		}
 	},
