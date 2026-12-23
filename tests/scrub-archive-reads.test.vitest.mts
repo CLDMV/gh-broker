@@ -112,27 +112,31 @@ describe("the issue archive counts the comments it was given", () => {
 
 	it("a comment id served twice is refused, not archived twice", async () => {
 		const { run } = archive({ [COMMENTS]: [comment(1), comment(2), comment(2)] });
-		await expect(run()).rejects.toThrow(/same comment twice|3 comments|differ/);
+		await expect(run()).rejects.toThrow(/gave the same comment twice/);
 	});
 
 	it.each([
-		["no comment count", issue({ comments: undefined })],
-		["a comment count that is not a whole number", issue({ comments: "3" })],
-		["no title", issue({ title: undefined })],
-		["a body that is a number", issue({ body: 5 })],
-		["no node id", issue({ node_id: undefined })]
-	])("an issue with %s throws, nothing is archived", async (_what, bad) => {
+		["no comment count", issue({ comments: undefined }), /did not read back with its comment count/],
+		["a comment count that is not a whole number", issue({ comments: "3" }), /did not read back with its comment count/],
+		["no title", issue({ title: undefined }), /did not read back with a title/],
+		["a body that is a number", issue({ body: 5 }), /did not read back with a body/],
+		["no node id", issue({ node_id: undefined }), /did not read back with its ids/],
+		["no labels", issue({ labels: undefined }), /did not read back with its labels/],
+		["a label that is a number", issue({ labels: ["bug", 5] }), /has a label without a name/],
+		["a label object without a name", issue({ labels: [{ color: "ff0000" }] }), /has a label without a name/],
+		["a label with an empty name", issue({ labels: [{ name: "" }] }), /has a label without a name/]
+	])("an issue with %s throws, nothing is archived", async (_what, bad, pattern) => {
 		const { run } = archive({ [ISSUE]: bad });
-		await expect(run()).rejects.toThrow();
+		await expect(run()).rejects.toThrow(pattern);
 	});
 
 	it.each([
-		["a comment without an id", [comment(1), { body: "x" }, comment(3)]],
-		["a comment without a body", [comment(1), { id: 2 }, comment(3)]],
-		["a comment whose body is a number", [comment(1), comment(2, { body: 4 }), comment(3)]]
-	])("%s throws instead of being skipped", async (_what, rows) => {
+		["a comment without an id", [comment(1), { body: "x" }, comment(3)], /has an entry without its name, id or value/],
+		["a comment without a body", [comment(1), { id: 2 }, comment(3)], /gave a comment without its body/],
+		["a comment whose body is a number", [comment(1), comment(2, { body: 4 }), comment(3)], /gave a comment without its body/]
+	])("%s throws instead of being skipped", async (_what, rows, pattern) => {
 		const { run } = archive({ [COMMENTS]: rows });
-		await expect(run()).rejects.toThrow();
+		await expect(run()).rejects.toThrow(pattern);
 	});
 
 	it("a comments answer that is not a list throws", async () => {
@@ -153,12 +157,12 @@ describe("issueComments never skips a comment it cannot read", () => {
 	});
 
 	it.each([
-		["a comment without an id", [comment(1), { body: "x" }]],
-		["a comment without a body", [comment(1), { id: 2 }]],
-		["a comment with a null body", [comment(1), comment(2, { body: null })]],
-		["a row that is not an object", [comment(1), "x"]]
-	])("%s throws", async (_what, rows) => {
-		await expect(read(rows)).rejects.toThrow();
+		["a comment without an id", [comment(1), { body: "x" }], /has an entry without its name, id or value/],
+		["a comment without a body", [comment(1), { id: 2 }], /gave a comment without a numeric id or a text body/],
+		["a comment with a null body", [comment(1), comment(2, { body: null })], /gave a comment without a numeric id or a text body/],
+		["a row that is not an object", [comment(1), "x"], /has an entry without its name, id or value/]
+	])("%s throws", async (_what, rows, pattern) => {
+		await expect(read(rows)).rejects.toThrow(pattern);
 	});
 });
 
@@ -176,13 +180,13 @@ describe("the repo variables list", () => {
 	});
 
 	it.each([
-		["a variable without a name", { total_count: 1, variables: [{ value: "x" }] }],
-		["a variable without a value", { total_count: 1, variables: [{ name: "V" }] }],
-		["no variables key", { total_count: 0 }],
-		["a bare list", []],
-		["a short list", { total_count: 2, variables: [{ name: "V", value: "x" }] }]
-	])("%s throws instead of being left out", async (_what, body) => {
-		await expect(read(body)).rejects.toThrow();
+		["a variable without a name", { total_count: 1, variables: [{ value: "x" }] }, /has an entry without its name, id or value/],
+		["a variable without a value", { total_count: 1, variables: [{ name: "V" }] }, /has an entry without its name, id or value/],
+		["no variables key", { total_count: 0 }, /did not return an array/],
+		["a bare list", [], /did not return an array/],
+		["a short list", { total_count: 2, variables: [{ name: "V", value: "x" }] }, /gave a total of 2 and 1 entries/]
+	])("%s throws instead of being left out", async (_what, body, pattern) => {
+		await expect(read(body)).rejects.toThrow(pattern);
 	});
 });
 
@@ -195,10 +199,10 @@ describe("the org's issue types", () => {
 	});
 
 	it.each([
-		["a type without a name", [{ name: "Bug" }, {}]],
-		["a type with an empty name", [{ name: "" }]],
-		["an answer that is not a list", {}]
-	])("%s throws, so the type is never judged missing", async (_what, body) => {
-		await expect(read(body)).rejects.toThrow();
+		["a type without a name", [{ name: "Bug" }, {}], /has an entry without its name, id or value/],
+		["a type with an empty name", [{ name: "" }], /has an entry without its name, id or value/],
+		["an answer that is not a list", {}, /page 1 did not return an array/]
+	])("%s throws, so the type is never judged missing", async (_what, body, pattern) => {
+		await expect(read(body)).rejects.toThrow(pattern);
 	});
 });

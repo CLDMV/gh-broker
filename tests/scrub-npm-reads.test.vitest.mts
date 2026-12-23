@@ -73,15 +73,15 @@ describe("what the manifest read says is no package", () => {
 
 describe("what the manifest read cannot understand throws", () => {
 	it.each([
-		["a file with no readable content (over 1 MB)", file(undefined)],
-		["a file that is not JSON", file("{ not json")],
-		["a file that is a JSON list", file("[1, 2]")],
-		["a file that is a JSON string", file('"pkg"')],
-		["a symlink", { type: "symlink" }],
-		["a server error", Object.assign(new Error("boom"), { status: 500 })]
-	])("%s throws, never none", async (_what, answer) => {
+		["a file with no readable content (over 1 MB)", file(undefined), /no readable content/],
+		["a file that is not JSON", file("{ not json"), /is not valid JSON/],
+		["a file that is a JSON list", file("[1, 2]"), /is not a JSON object/],
+		["a file that is a JSON string", file('"pkg"'), /is not a JSON object/],
+		["a symlink", { type: "symlink" }, /is a symlink, not a file/],
+		["a server error", Object.assign(new Error("boom"), { status: 500 }), /boom/]
+	])("%s throws, never none", async (_what, answer, pattern) => {
 		const { run, fetchMock } = read(answer);
-		await expect(run()).rejects.toThrow();
+		await expect(run()).rejects.toThrow(pattern);
 		expect(fetchMock).not.toHaveBeenCalled();
 	});
 });
@@ -111,17 +111,17 @@ describe("what the registry says", () => {
 	});
 
 	it.each([
-		["a 200 with no versions and no unpublished time", reply(200, { name: "@example/pkg" })],
-		["a 200 for another package's name", reply(200, { name: "@example/other", versions: {} })],
-		["a 200 with no name", reply(200, { versions: {} })],
-		["a 200 whose versions is a list", reply(200, { name: "@example/pkg", versions: [] })],
-		["a 200 that is not an object", reply(200, "ok")],
-		["a 200 that is not JSON", { status: 200, ok: true, json: async () => Promise.reject(new SyntaxError("x")) }],
-		["a 429", reply(429, { name: "@example/pkg", versions: {} })],
-		["a 500", reply(500, { name: "@example/pkg", versions: {} })]
-	])("%s throws", async (_what, registry) => {
+		["a 200 with no versions and no unpublished time", reply(200, { name: "@example/pkg" }), /has no versions/],
+		["a 200 for another package's name", reply(200, { name: "@example/other", versions: {} }), /is not that package's record/],
+		["a 200 with no name", reply(200, { versions: {} }), /is not that package's record/],
+		["a 200 whose versions is a list", reply(200, { name: "@example/pkg", versions: [] }), /has no versions/],
+		["a 200 that is not an object", reply(200, "ok"), /is not that package's record/],
+		["a 200 that is not JSON", { status: 200, ok: true, json: async () => Promise.reject(new SyntaxError("x")) }, /is not JSON/],
+		["a 429", reply(429, { name: "@example/pkg", versions: {} }), /returned 429/],
+		["a 500", reply(500, { name: "@example/pkg", versions: {} }), /returned 500/]
+	])("%s throws", async (_what, registry, pattern) => {
 		const { run } = read(manifest(), registry);
-		await expect(run()).rejects.toThrow();
+		await expect(run()).rejects.toThrow(pattern);
 	});
 });
 
@@ -178,6 +178,10 @@ describe("the note is shown next to the none", () => {
 			items: [{ owner: "example-org", repo: "repo" }]
 		})) as { summary: string[] };
 		expect(out.summary.join("\n")).toContain(`npm provenance: none [${NOTE}]`);
+		// The note is stored nested, `npm: { note }`, on the items the result returns too: no other new key.
+		const items = (out as unknown as { detail: { items: Array<Record<string, unknown>> } }).detail.items;
+		expect(items[0]).toMatchObject({ npm: { note: NOTE } });
+		expect(items[0]).not.toHaveProperty("npmNote");
 	});
 
 	it("a batch delete line with no note is unchanged", async () => {
