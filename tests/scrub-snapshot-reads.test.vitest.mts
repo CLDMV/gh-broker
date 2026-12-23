@@ -378,9 +378,13 @@ describe("an environment's protection is checked the way the restore uses it", (
 	it("a tag policy and a branch policy that share a name are two policies", async () => {
 		const detail = { ...ENV_FIXTURE, deployment_branch_policy: { protected_branches: false, custom_branch_policies: true } };
 		const policies = [{ name: "release", type: "branch" }, { name: "release", type: "tag" }, { name: "main" }];
-		const snapshot = await read({ [ENV_DETAIL]: detail, [ENV_POLICIES]: { total_count: 3, branch_policies: policies } });
-		const env = snapshot.kinds.environments as Array<{ branchPolicies: { branch_policies: unknown[] } }>;
-		expect(env[0]!.branchPolicies.branch_policies).toEqual(policies);
+		const snapshot = read({ [ENV_DETAIL]: detail, [ENV_POLICIES]: { total_count: 3, branch_policies: policies } });
+		await expect(
+			snapshot.then(
+				(taken) =>
+					(taken.kinds.environments as Array<{ branchPolicies: { branch_policies: unknown[] } }>)[0]!.branchPolicies.branch_policies
+			)
+		).resolves.toEqual(policies);
 	});
 });
 

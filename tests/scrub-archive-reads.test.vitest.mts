@@ -69,9 +69,8 @@ const archive = (routes: Record<string, Answer>) => {
 describe("the issue archive counts the comments it was given", () => {
 	it("an issue that counts 3 and a list of 3 archives all three, labels given as text kept", async () => {
 		const { run } = archive({ [ISSUE]: issue({ labels: ["bug", { name: "help" }] }) });
-		const out = await run();
-		expect(out.comments.map((c) => c.id)).toEqual([1, 2, 3]);
-		expect(out.labels).toEqual(["bug", "help"]);
+		await expect(run().then((out) => out.labels)).resolves.toEqual(["bug", "help"]);
+		await expect(run().then((out) => out.comments.map((c) => c.id))).resolves.toEqual([1, 2, 3]);
 	});
 
 	it("a comment whose body is null is archived as empty text", async () => {
@@ -184,7 +183,7 @@ describe("the repo variables list", () => {
 		["a variable without a value", { total_count: 1, variables: [{ name: "V" }] }, /has an entry without its name, id or value/],
 		["no variables key", { total_count: 0 }, /did not return an array/],
 		["a bare list", [], /did not return an array/],
-		["a short list", { total_count: 2, variables: [{ name: "V", value: "x" }] }, /gave a total of 2 and 1 entries/]
+		["a short list", { total_count: 2, variables: [{ name: "V", value: "x" }] }, /gave the same entry twice/]
 	])("%s throws instead of being left out", async (_what, body, pattern) => {
 		await expect(read(body)).rejects.toThrow(pattern);
 	});
