@@ -460,6 +460,14 @@ export interface ScrubState {
 	scrubs: Record<string, ScrubRecord>;
 	/** The batch grants (§3c), newest last. A grant is live until revoked or expired. */
 	grants: BatchGrantRecord[];
+	/** The lines for manual.md that are saved but not yet written to the file. Absent means none. */
+	manual?: ManualEntry[];
+}
+
+/** One line queued for manual.md: its text (without the leading "- ") and an id that tells it apart. */
+export interface ManualEntry {
+	id: string;
+	line: string;
 }
 
 export function emptyScrubState(now = Date.now()): ScrubState {
@@ -1196,7 +1204,24 @@ export function parseScrubState(raw: unknown): ScrubState | undefined {
 			grants.push(parsed);
 		}
 	}
-	return { version: 1, clockFloorMs: raw.clockFloorMs, cooldownUntilMs: raw.cooldownUntilMs, reservation, scrubs, grants };
+	// The manual.md queue: absent means empty, a malformed one rejects the file (as grants do).
+	const manual: ManualEntry[] = [];
+	if (raw.manual !== undefined) {
+		if (!Array.isArray(raw.manual)) return undefined;
+		for (const entry of raw.manual) {
+			if (!isObject(entry) || typeof entry.id !== "string" || entry.id === "" || typeof entry.line !== "string") return undefined;
+			manual.push({ id: entry.id, line: entry.line });
+		}
+	}
+	return {
+		version: 1,
+		clockFloorMs: raw.clockFloorMs,
+		cooldownUntilMs: raw.cooldownUntilMs,
+		reservation,
+		scrubs,
+		grants,
+		...(manual.length > 0 ? { manual } : {})
+	};
 }
 
 /** Whether `v` is a well-formed version 1 scrub state: the same acceptance as {@link parseScrubState}. */
