@@ -51,10 +51,13 @@ import { statePathOf, type OtpDeps } from "./otp-cli.ts";
 import { addClaudeConfigDirs, type ConfigLayer } from "./config-merge.ts";
 import { spendRecentCodes, withoutUser } from "./otp.ts";
 import type { SmokeResult } from "./smoke.ts";
-import { clean, shown, why } from "./clean.ts";
+import { asTold, line, list as listOf, shown, snippet, Told, typed, why, type Line } from "./clean.ts";
 
 /** The effects the `agent` commands (and the installer's agent step) use. */
-export interface AgentDeps extends Pick<OtpDeps, "log" | "error" | "now" | "readState" | "writeState" | "versions" | "restart"> {
+export interface AgentDeps extends Pick<OtpDeps, "now" | "readState" | "writeState" | "versions" | "restart"> {
+	/** Only a finished {@link Line} is printed. */
+	log: (m: Line) => void;
+	error: (m: Line) => void;
 	groups: () => Group[];
 	userInfo: (user: string) => UserInfo | undefined;
 	ensureGroup: (user: string) => void;
@@ -73,25 +76,34 @@ type FolderResult = "created" | "written" | "unchanged" | "unreadable" | "unsafe
 
 /** Run one `agent` subcommand. Returns the exit code; throws on a failure the dispatcher reports. */
 export async function agentCommand(command: string, rest: string[], config: ConfigLayer, d: AgentDeps): Promise<number> {
+	try {
+		return await agentRun(command, rest, config, d);
+	} catch (err) {
+		throw asTold(err); // what leaves this file is printable
+	}
+}
+
+async function agentRun(command: string, rest: string[], config: ConfigLayer, d: AgentDeps): Promise<number> {
 	const { names, noMcp, claudeConfigs } = parseAgentArgs(rest);
-	if (claudeConfigs.length && !["add", "sync"].includes(command)) throw new Error("--claude-config only goes with agent add or agent sync");
+	if (claudeConfigs.length && !["add", "sync"].includes(command))
+		throw new Told(line`--claude-config only goes with agent add or agent sync`);
 	if (command === "list") return list(config, d);
 	if (command === "sync") {
 		if (claudeConfigs.length && names.length !== 1)
-			throw new Error("--claude-config needs the agent named: sudo gh-broker agent sync <user> --claude-config <dir>");
+			throw new Told(line`--claude-config needs the agent named: sudo gh-broker agent sync <user> --claude-config <dir>`);
 		if (claudeConfigs.length) {
 			assertAgentName(names[0]);
-			if (!registry(d).some((a) => a.user === names[0])) throw new Error(`"${names[0]}" is not a registered agent`);
+			if (!registry(d).some((a) => a.user === names[0])) throw new Told(line`"${shown(names[0])}" is not a registered agent`);
 			config = rememberFolders(config, names[0]!, claudeConfigs, d);
 		}
 		return sync(config, names[0], noMcp, d);
 	}
-	if (names.length !== 1) throw new Error(`name the agent user: sudo gh-broker agent ${command} <user>`);
+	if (names.length !== 1) throw new Told(line`name the agent user: sudo gh-broker agent ${shown(command)} <user>`);
 	if (command === "add") {
 		assertAgentName(names[0]);
 		if (!d.userInfo(names[0]!))
-			throw new Error(
-				`user "${names[0]}" does not exist; create it first (the installer can: sudo gh-broker install --agent-user ${names[0]} --create-agent-user)`
+			throw new Told(
+				line`user "${shown(names[0])}" does not exist; create it first (the installer can: sudo gh-broker install --agent-user ${shown(names[0])} --create-agent-user)`
 			);
 		if (claudeConfigs.length) {
 			// Refuse before saving: add's MCP config needs the bridge binaries (see add), and a command
@@ -114,9 +126,9 @@ function parseAgentArgs(rest: string[]): { names: string[]; noMcp: boolean; clau
 		if (a === "--no-mcp-config") noMcp = true;
 		else if (a === "--claude-config" || a.startsWith("--claude-config=")) {
 			const dir = a === "--claude-config" ? rest[++i] : a.slice("--claude-config=".length);
-			if (!dir?.startsWith("/")) throw new Error("--claude-config takes an absolute folder: --claude-config /path/to/claude-config");
+			if (!dir?.startsWith("/")) throw new Told(line`--claude-config takes an absolute folder: --claude-config /path/to/claude-config`);
 			claudeConfigs.push(dir.replace(/(.)\/+$/, "$1"));
-		} else if (a.startsWith("-")) throw new Error(`unknown flag: ${a}`);
+		} else if (a.startsWith("-")) throw new Told(line`unknown flag: ${typed(a)}`);
 		else names.push(a);
 	}
 	return { names, noMcp, claudeConfigs };
@@ -126,7 +138,9 @@ function parseAgentArgs(rest: string[]): { names: string[]; noMcp: boolean; clau
 function rememberFolders(config: ConfigLayer, user: string, dirs: string[], d: AgentDeps): ConfigLayer {
 	const next = { ...config, claudeConfigDirs: addClaudeConfigDirs(config.claudeConfigDirs, { [user]: dirs }) };
 	d.writeConfig(next);
-	d.log(`${user}: Claude config folders kept in the broker config: ${next.claudeConfigDirs[user]!.map((f) => shown(f)).join(", ")}`);
+	d.log(
+		line`${shown(user)}: Claude config folders kept in the broker config: ${listOf(next.claudeConfigDirs[user]!.map((f) => shown(f)))}`
+	);
 	return next;
 }
 
@@ -134,10 +148,10 @@ const registry = (d: Pick<AgentDeps, "groups">): RegisteredAgent[] => registered
 
 /** The MCP entries run the global CLI on the maintained node; throw naming the missing one when either is missing. */
 export function assertBridgeBinaries(d: Pick<AgentDeps, "binaryExists">): void {
-	const missing = [CLI_PATH, NODE_PATH].find((p) => !d.binaryExists(p));
+	const missing = ([CLI_PATH, NODE_PATH] as const).find((p) => !d.binaryExists(p));
 	if (missing !== undefined)
-		throw new Error(
-			`the MCP entry would run ${NODE_PATH} ${CLI_PATH} connect, but ${missing} is not there. Get one with: ${NPM_INSTALL_COMMAND}`
+		throw new Told(
+			line`the MCP entry would run ${NODE_PATH} ${CLI_PATH} connect, but ${missing} is not there. Get one with: ${NPM_INSTALL_COMMAND}`
 		);
 }
 
@@ -147,15 +161,23 @@ const BAD = ["failed", "unsafe", "unreadable"];
  * Write (or, with `noMcp`, just print) one agent's MCP config and explain the restart. Shared with
  * the installer. Returns the lines it logged through `d.log`.
  */
-export function configureMcp(user: string, config: ConfigLayer, d: AgentDeps, { noMcp = false }: { noMcp?: boolean } = {}): FolderResult {
+export function configureMcp(user: string, config: ConfigLayer, d: AgentDeps, opts: { noMcp?: boolean } = {}): FolderResult {
+	try {
+		return configure(user, config, d, opts);
+	} catch (err) {
+		throw asTold(err); // what leaves this file is printable
+	}
+}
+
+function configure(user: string, config: ConfigLayer, d: AgentDeps, { noMcp = false }: { noMcp?: boolean }): FolderResult {
 	const dir = agentsDir(config.listen);
 	const entry = mcpEntry(user, dir);
 	const info = d.userInfo(user);
 	if (noMcp || !info) {
 		d.log(
-			`${user}: not writing the MCP config${info ? " (--no-mcp-config)" : " (no such user)"}. Add this under "mcpServers" in the user's ~/.claude.json:`
+			line`${shown(user)}: not writing the MCP config${info ? " (--no-mcp-config)" : " (no such user)"}. Add this under "mcpServers" in the user's ~/.claude.json:`
 		);
-		d.log(JSON.stringify({ github: entry }, null, "\t"));
+		d.log(snippet(entry));
 		return "skipped";
 	}
 	// The entries run the global CLI on the maintained node; writing them without either binary
@@ -168,7 +190,7 @@ export function configureMcp(user: string, config: ConfigLayer, d: AgentDeps, { 
 		if (BAD.includes(r) && !BAD.includes(worst)) worst = r;
 	}
 	d.log(
-		`${user}: restart the user's running Claude sessions to pick it up. If a running session overwrites the file, "sudo gh-broker agent sync ${user}" puts it back.`
+		line`${shown(user)}: restart the user's running Claude sessions to pick it up. If a running session overwrites the file, "sudo gh-broker agent sync ${shown(user)}" puts it back.`
 	);
 	return worst;
 }
@@ -181,8 +203,8 @@ export function configureMcp(user: string, config: ConfigLayer, d: AgentDeps, { 
 function configureFolder(user: string, place: Place, info: UserInfo, dir: string, entry: McpEntry, d: AgentDeps): FolderResult {
 	const { folder } = place;
 	const isHome = folder === info.home;
-	const file = isHome ? "the user's ~/.claude.json" : `${shown(folder)}/${MCP_FILE}`;
-	const where = isHome ? "" : ` in ${shown(folder)}/${MCP_FILE}`;
+	const file = isHome ? line`the user's ~/.claude.json` : line`${shown(folder)}/${MCP_FILE}`;
+	const where = isHome ? line`` : line` in ${shown(folder)}/${MCP_FILE}`;
 	let r: ReturnType<typeof applyMcpConfig> | { status: "no-file"; path?: undefined; reason?: undefined; key?: undefined };
 	try {
 		r = inFolder(place, info, d, (io) =>
@@ -190,30 +212,30 @@ function configureFolder(user: string, place: Place, info: UserInfo, dir: string
 		) ?? { status: "no-file" };
 	} catch (err) {
 		if (err instanceof SkippedFolder) {
-			d.error(`${user}: skipped ${clean(err.message)}`);
+			d.error(line`${shown(user)}: skipped ${err.text}`);
 			return "skipped";
 		}
 		// Root is working in a folder the agent owns, so a write can fail on anything the agent puts
 		// in the way (a directory where the backup goes). Report it; it must not stop the caller.
-		d.error(`${user}: could not write the MCP config${where}: ${why(err)}. Add this under "mcpServers" in ${file} by hand:`);
-		d.log(JSON.stringify({ github: entry }, null, "\t"));
+		d.error(line`${shown(user)}: could not write the MCP config${where}: ${why(err)}. Add this under "mcpServers" in ${file} by hand:`);
+		d.log(snippet(entry));
 		return "failed";
 	}
 	if (r.status === "no-file") return "no-file";
 	if (r.status === "unsafe") {
 		d.error(
-			`${user}: ${clean(r.reason)}, so it was left alone (root won't read or replace it). Make it a plain file the user owns and run "sudo gh-broker agent sync ${user}", or add this under "mcpServers" by hand:`
+			line`${shown(user)}: ${r.reason ?? line`a file root won't use`}, so it was left alone (root won't read or replace it). Make it a plain file the user owns and run "sudo gh-broker agent sync ${shown(user)}", or add this under "mcpServers" by hand:`
 		);
-		d.log(JSON.stringify({ github: entry }, null, "\t"));
+		d.log(snippet(entry));
 		return "unsafe";
 	}
 	if (r.status === "unreadable") {
-		d.log(`${user}: ${shown(r.path)} is not valid JSON, so it was left alone. Add this under "mcpServers" by hand:`);
-		d.log(JSON.stringify({ github: entry }, null, "\t"));
+		d.log(line`${shown(user)}: ${shown(r.path)} is not valid JSON, so it was left alone. Add this under "mcpServers" by hand:`);
+		d.log(snippet(entry));
 		return "unreadable";
 	}
 	d.log(
-		`${user}: MCP config ${r.status === "unchanged" ? "already up to date" : r.status} in ${shown(r.path)} (entry "${shown(r.key)}")${r.status === "written" ? `; previous file saved as ${MCP_BACKUP}` : ""}`
+		line`${shown(user)}: MCP config ${r.status === "unchanged" ? "already up to date" : r.status} in ${shown(r.path)} (entry "${shown(r.key)}")${r.status === "written" ? line`; previous file saved as ${MCP_BACKUP}` : ""}`
 	);
 	return r.status;
 }
@@ -223,10 +245,10 @@ export async function smokeAgent(user: string, config: ConfigLayer, d: Pick<Agen
 	const sock = socketPath(agentsDir(config.listen), user);
 	try {
 		const r = await d.smoke(sock);
-		d.log(`${user}: broker answered on ${sock} (${r.tools.length} tools)`);
+		d.log(line`${shown(user)}: broker answered on ${shown(sock)} (${r.tools.length} tools)`);
 		return true;
 	} catch (err) {
-		d.error(`${user}: smoke test failed on ${shown(sock)}: ${why(err)}\n  check: journalctl -u gh-broker -n 30 --no-pager`);
+		d.error(line`${shown(user)}: smoke test failed on ${shown(sock)}: ${why(err)}\n  check: journalctl -u gh-broker -n 30 --no-pager`);
 		return false;
 	}
 }
@@ -237,7 +259,7 @@ async function add(config: ConfigLayer, user: string, noMcp: boolean, d: AgentDe
 	// entry and no restart).
 	if (!noMcp) assertBridgeBinaries(d);
 	d.ensureGroup(user);
-	d.log(`${user}: registered (group ${agentGroup(user)})`);
+	d.log(line`${shown(user)}: registered (group ${shown(agentGroup(user))})`);
 	configureMcp(user, config, d, { noMcp });
 	d.restart();
 	return (await smokeAgent(user, config, d)) ? 0 : 1;
@@ -245,13 +267,15 @@ async function add(config: ConfigLayer, user: string, noMcp: boolean, d: AgentDe
 
 function remove(config: ConfigLayer, user: string, d: AgentDeps): number {
 	assertAgentName(user);
-	if (!registry(d).some((a) => a.user === user)) throw new Error(`"${user}" is not a registered agent`);
+	if (!registry(d).some((a) => a.user === user)) throw new Told(line`"${shown(user)}" is not a registered agent`);
 	// The group and the restart go first: they are what close the agent's socket, so nothing the
 	// agent can do to its own home directory (which the MCP cleanup below edits) can stop that.
 	d.removeGroup(user);
-	d.log(`${user}: unregistered (group ${agentGroup(user)} emptied; it is kept so its id is never given to another agent)`);
+	d.log(
+		line`${shown(user)}: unregistered (group ${shown(agentGroup(user))} emptied; it is kept so its id is never given to another agent)`
+	);
 	d.restart();
-	d.log("service restarted");
+	d.log(line`service restarted`);
 	const info = d.userInfo(user);
 	if (info) {
 		const dir = agentsDir(config.listen);
@@ -262,20 +286,20 @@ function remove(config: ConfigLayer, user: string, d: AgentDeps): number {
 				const r = inFolder(place, info, d, (io) => removeMcpConfig({ folder, dir, uid: info.uid }, io));
 				if (!r || (!isHome && r.status === "no-file")) continue;
 				const what = {
-					removed: `removed the broker entry from ${shown(r.path)} (backup: ${MCP_BACKUP})`,
-					absent: `no broker entry in ${shown(r.path)}`,
-					"no-file": `no ${MCP_FILE} to edit`,
-					unreadable: `${shown(r.path)} is not valid JSON, so it was left alone`,
-					unsafe: `${clean(r.reason)}, so it was left alone`
+					removed: line`removed the broker entry from ${shown(r.path)} (backup: ${MCP_BACKUP})`,
+					absent: line`no broker entry in ${shown(r.path)}`,
+					"no-file": line`no ${MCP_FILE} to edit`,
+					unreadable: line`${shown(r.path)} is not valid JSON, so it was left alone`,
+					unsafe: line`${r.reason ?? line`a file root won't use`}, so it was left alone`
 				};
-				d.log(`${user}: ${what[r.status]}`);
+				d.log(line`${shown(user)}: ${what[r.status]}`);
 			} catch (err) {
 				if (err instanceof SkippedFolder) {
-					d.error(`${user}: skipped ${clean(err.message)}`);
+					d.error(line`${shown(user)}: skipped ${err.text}`);
 					continue;
 				}
 				d.error(
-					`${user}: could not remove the broker entry from ${shown(folder)}/${MCP_FILE}: ${why(err)}. The agent is unregistered anyway; remove the entry by hand.`
+					line`${shown(user)}: could not remove the broker entry from ${shown(folder)}/${MCP_FILE}: ${why(err)}. The agent is unregistered anyway; remove the entry by hand.`
 				);
 			}
 		}
@@ -284,9 +308,11 @@ function remove(config: ConfigLayer, user: string, d: AgentDeps): number {
 		try {
 			const { [user]: _gone, ...rest } = config.claudeConfigDirs;
 			d.writeConfig({ ...config, claudeConfigDirs: rest });
-			d.log(`${user}: saved Claude config folders removed from the broker config`);
+			d.log(line`${shown(user)}: saved Claude config folders removed from the broker config`);
 		} catch (err) {
-			d.error(`${user}: could not update the broker config: ${(err as Error).message}. Remove claudeConfigDirs.${user} from it by hand.`);
+			d.error(
+				line`${shown(user)}: could not update the broker config: ${why(err)}. Remove claudeConfigDirs.${shown(user)} from it by hand.`
+			);
 		}
 	}
 	try {
@@ -294,13 +320,13 @@ function remove(config: ConfigLayer, user: string, d: AgentDeps): number {
 		const read = d.readState(statePath);
 		if (read.status === "ok" && Object.hasOwn(read.state.users, user)) {
 			d.writeState(statePath, spendRecentCodes(withoutUser(read.state, user), d.now()));
-			d.log(`${user}: cleared from ${statePath}`);
+			d.log(line`${shown(user)}: cleared from ${shown(statePath)}`);
 		} else if (read.status === "corrupt") {
-			d.error(`${statePath} is corrupt, so ${user}'s entry was not cleared; run "sudo gh-broker otp unlock --all"`);
+			d.error(line`${shown(statePath)} is corrupt, so ${shown(user)}'s entry was not cleared; run "sudo gh-broker otp unlock --all"`);
 		}
 	} catch (err) {
 		// The agent is already unregistered and its socket closed; a leftover entry is harmless.
-		d.error(`${user}: lock state not cleared: ${(err as Error).message}. "sudo gh-broker otp unlock ${user}" clears it later.`);
+		d.error(line`${shown(user)}: lock state not cleared: ${why(err)}. "sudo gh-broker otp unlock ${shown(user)}" clears it later.`);
 	}
 	return 0;
 }
@@ -308,32 +334,32 @@ function remove(config: ConfigLayer, user: string, d: AgentDeps): number {
 function list(config: ConfigLayer, d: AgentDeps): number {
 	const dir = agentsDir(config.listen);
 	const agents = registry(d);
-	if (agents.length === 0) d.log("no agents registered (add one with: sudo gh-broker agent add <user>)");
+	if (agents.length === 0) d.log(line`no agents registered (add one with: sudo gh-broker agent add <user>)`);
 	for (const a of agents) {
 		const sock = socketPath(dir, a.user);
 		const info = d.userInfo(a.user);
-		let mcp = "no such user";
+		let mcp: Line = line`no such user`;
 		if (info) {
 			try {
 				mcp = mcpFileStatus({ folder: info.home, user: a.user, dir, uid: info.uid }, d.mcpIO);
 			} catch (err) {
-				mcp = `can't read (${why(err)})`; // one agent's file must not hide the others
+				mcp = line`can't read (${why(err)})`; // one agent's file must not hide the others
 			}
-			const others: string[] = [];
+			const others: Line[] = [];
 			for (const place of extraFolders(info, d, config, a.user)) {
 				const { folder } = place;
-				let status: string | null | undefined;
+				let status: Line | null | undefined;
 				try {
 					status = inFolder(place, info, d, (io) => mcpFileStatus({ folder, user: a.user, dir, uid: info.uid, ifAbsent: null }, io));
 				} catch (err) {
-					status = err instanceof SkippedFolder ? `skipped (${clean(err.message)})` : `can't read (${why(err)})`;
+					status = err instanceof SkippedFolder ? line`skipped (${err.text})` : line`can't read (${why(err)})`;
 				}
-				if (status) others.push(`${shown(folder)}: ${status}`);
+				if (status) others.push(line`${shown(folder)}: ${status}`);
 			}
-			if (others.length) mcp += ` (${others.join(", ")})`;
+			if (others.length) mcp = line`${mcp} (${listOf(others)})`;
 		}
 		d.log(
-			`${a.user}  ${sock}  socket: ${d.socketExists(sock) ? "yes" : "no"}  mcp: ${mcp}${a.complete ? "" : "  (group members incomplete; run agent add)"}`
+			line`${shown(a.user)}  ${shown(sock)}  socket: ${d.socketExists(sock) ? "yes" : "no"}  mcp: ${mcp}${a.complete ? "" : "  (group members incomplete; run agent add)"}`
 		);
 	}
 	const warn = versionWarning(d.versions().pkg, d.versions().deployed);
@@ -345,7 +371,7 @@ function sync(config: ConfigLayer, only: string | undefined, noMcp: boolean, d: 
 	const agents = registry(d).map((a) => a.user);
 	if (only) {
 		assertAgentName(only);
-		if (!agents.includes(only)) throw new Error(`"${only}" is not a registered agent`);
+		if (!agents.includes(only)) throw new Told(line`"${shown(only)}" is not a registered agent`);
 	}
 	let ok = true;
 	for (const user of only ? [only] : agents) if (BAD.includes(configureMcp(user, config, d, { noMcp }))) ok = false;

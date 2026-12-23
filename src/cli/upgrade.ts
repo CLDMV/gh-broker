@@ -30,7 +30,10 @@ import { parseWait, type ReconnectDeps } from "./reconnect.ts";
 import type { ConfigLayer } from "./config-merge.ts";
 
 /** The effects `gh-broker upgrade` uses (the reconnect effects for its last step, plus its own). */
-export interface UpgradeDeps extends ReconnectDeps {
+export interface UpgradeDeps extends Omit<ReconnectDeps, "log" | "error"> {
+	/** Any text: `upgrade` prints versions, the operator's flags and exit codes, nothing an agent chooses. */
+	log: (m: string) => void;
+	error: (m: string) => void;
 	/** The version of the globally installed npm package, when there is one. */
 	installedVersion: () => string | undefined;
 	/** The version the DEPLOYED service runs (the /opt copy), when known. */
