@@ -36,8 +36,6 @@
 
 import { environmentProblem } from "../core/verbs/scrub/snapshot.ts";
 import { createHmac, randomBytes, timingSafeEqual } from "node:crypto";
-import { appendFileSync } from "node:fs";
-import { dirname, join } from "node:path";
 import { audit } from "../audit.ts";
 import { OtpRefusal, type Caller, type OtpAudit } from "../types.ts";
 import type { ScrubAudit, ScrubCallOutcome, ScrubVerbs } from "../router-core.ts";
@@ -68,7 +66,7 @@ import { crashPoint } from "./crash.ts";
 import type { RepoIdentity } from "../core/verbs/scrub/repo-id.ts";
 import type { HoldingMarker } from "../core/verbs/scrub/holding-lock.ts";
 import { acquiredAtOf, markerRefusal, stateLockRefusal } from "./lock-check.ts";
-import { MarkerKeeper, markerSignature } from "./marker.ts";
+import { MARKER_TICK_MS, MarkerKeeper, markerSignature } from "./marker.ts";
 import type { SnapshotRead } from "../core/verbs/scrub/snapshot.ts";
 import type { ScrubGithub } from "./github.ts";
 import { Pacer } from "./pacer.ts";
@@ -393,6 +391,7 @@ export class ScrubService implements ScrubVerbs {
 	private readonly dispatchEntries: ScrubDispatchEntry[];
 	/** The one place that keeps SCRUB-LOCK.json in line with the state file. */
 	readonly markers: MarkerKeeper;
+	private manualTimer: ReturnType<typeof setInterval> | undefined;
 	/**
 	 * Reservations whose code was spent but whose spend could not be recorded durably: every
 	 * later consume is refused in-process (the disk may still hold them pending). Process-local.
@@ -423,10 +422,16 @@ export class ScrubService implements ScrubVerbs {
 	/** Starts the marker's own checks: one now, then every minute. Call once the repo ids are settled. */
 	start(): void {
 		this.markers.start();
+		if (this.manualTimer) return;
+		void this.settleManual();
+		this.manualTimer = setInterval(() => void this.settleManual(), MARKER_TICK_MS);
+		this.manualTimer.unref();
 	}
 
 	/** Stops the timer and waits for a marker run in progress. */
 	async stop(): Promise<void> {
+		if (this.manualTimer) clearInterval(this.manualTimer);
+		this.manualTimer = undefined;
 		await this.markers.stop();
 	}
 
@@ -467,6 +472,7 @@ export class ScrubService implements ScrubVerbs {
 		try {
 			return await this.dispatch(action, rawArgs, caller);
 		} finally {
+			await this.settleManual();
 			// An action that changed what the marker should say brings it up to date, a refusal included.
 			const after = this.store.read();
 			if (after.ok && markerSignature(after.state) !== before && !this.markers.confirms(after.state)) await this.markers.sync();
@@ -4099,12 +4105,16 @@ export class ScrubService implements ScrubVerbs {
 		return `the snapshot carries custom role(s) ${[...roles].map((r) => `"${r}"`).join(", ")} — their definitions are org-level and can change before the restore`;
 	}
 
+	/** Queues a line for manual.md: it is saved with the change's state write, or when the action ends, and appended soon after. */
 	private manualLine(scrubId: string, chainName: string, line: string): void {
-		try {
-			appendFileSync(join(dirname(this.store.path), "manual.md"), `- ${scrubId} ${chainName}: ${line}\n`);
-		} catch (err) {
-			console.error(`gh-broker: the manual entry could not be written (${errMessage(err)})`);
-		}
+		this.store.stage(`${scrubId} ${chainName}: ${line}`);
+	}
+
+	/** Saves what the action staged and appends everything queued; a failure is logged, never thrown. */
+	private async settleManual(): Promise<void> {
+		const failed = (err: unknown): void => console.error(`gh-broker: the manual entry could not be written (${errMessage(err)})`);
+		this.store.commitStaged(failed);
+		await this.store.flush(failed);
 	}
 
 	/**
@@ -6369,7 +6379,8 @@ export class ScrubService implements ScrubVerbs {
 				await this.store.run(() => {
 					const state = this.mustRead();
 					const scope2 = this.resolveActionScope(state, caller, action);
-					this.recordRestoreResult(state, scope2, appliedSoFar, failed);
+					const partial = this.recordRestoreResult(state, scope2, appliedSoFar, failed);
+					for (const line of partial.manual) this.manualLine(scope.scrub.scrubId, scope.chain.oldName, line);
 				});
 			}
 			if (this.isRefundable(err)) {

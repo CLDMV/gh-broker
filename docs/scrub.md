@@ -201,6 +201,8 @@ A wiki or Pages site that exists is listed as `will be lost`.
 
 The broker writes `manual.md` next to its state file when the snapshot is taken, and keeps appending as the chain runs. The standing items it opens with:
 
+A line reaches `manual.md` through a queue in the state file (`manual`: `{ id, line }` entries, absent when empty). The line is saved in the same write as the change when the command is a root command, and by the end of the action when it is a daemon action; a write that is refused takes the staged lines with it, so a line never describes a change that wasn't saved. The broker then appends the queued lines, syncs the file and removes them from the queue. That runs at the end of every action, at start and every minute, so a line left by a root command with the broker stopped, or by an append that failed, is written later. A line whose append worked but whose removal failed isn't appended again by the same process; after a restart it can appear a second time. If `manual.md` ends in a cut-off line, the next append starts on a new line. `reset` and `import` keep the queue. A broker from before this change drops the queue at its first write.
+
 - repo, environment and Dependabot secret **values** are never restored — re-enter them by hand;
 - webhook **secrets** are never restored — re-enter them by hand (the hooks themselves are recreated **inactive**; switch each one on only after its secret is back);
 - deploy keys are not restored — re-add them by hand;

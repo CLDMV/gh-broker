@@ -37,6 +37,7 @@ import {
 	mkdirSync,
 	openSync,
 	readFileSync,
+	readSync,
 	renameSync,
 	statSync,
 	unlinkSync
@@ -52,6 +53,7 @@ import {
 	type ArchiveIdentity,
 	type ArchivedIssue,
 	type ChainArchive,
+	type ManualEntry,
 	type ScrubRecord,
 	type ScrubState
 } from "./types.ts";
@@ -156,6 +158,12 @@ export class ScrubStore {
 	private highWater = 0;
 	/** The one store mutex: sections run strictly in order, and a section's write is synchronous. */
 	private chain: Promise<unknown> = Promise.resolve();
+	/** The manual.md lines that are in the state file and not yet removed from it. */
+	private entries: ManualEntry[] = [];
+	/** Lines staged by the action in progress: the next state write carries them. */
+	private staged: ManualEntry[] = [];
+	/** Ids already appended to manual.md whose removal from the state is still to do. */
+	private readonly appended = new Set<string>();
 
 	constructor(path: string, now: () => number = Date.now, cooldownSeconds: number = SCRUB_DEFAULTS.cooldownSeconds) {
 		this.path = path;
@@ -192,6 +200,7 @@ export class ScrubStore {
 		}
 		if (state) {
 			this.highWater = Math.max(this.highWater, state.clockFloorMs);
+			this.entries = state.manual ?? [];
 			return { ok: true, state };
 		}
 		const since = new Date(this.now()).toISOString();
@@ -227,6 +236,7 @@ export class ScrubStore {
 	write(state: ScrubState): void {
 		if (signature(this.path) !== this.sig) {
 			this.cached = undefined;
+			this.staged = []; // the lines belonged to the change that isn't being saved
 			throw new Error(
 				`scrub state at ${this.path} changed since it was last read (a reset or import landed); nothing was written, re-read and retry`
 			);
@@ -239,7 +249,12 @@ export class ScrubStore {
 		// writes and every file it read) is what the file carries forward (design #291 §3a).
 		const floor = Math.max(state.clockFloorMs, this.highWater, this.now());
 		this.highWater = floor;
-		const stamped = { ...state, clockFloorMs: floor };
+		// The queue is the store's own: a section that read the state before a line was queued
+		// would otherwise write it away.
+		const manual = [...this.entries, ...this.staged];
+		const stamped: ScrubState = { ...state, clockFloorMs: floor };
+		if (manual.length > 0) stamped.manual = manual;
+		else delete stamped.manual;
 		this.cached = { ok: true, state: stamped };
 		const tmp = `${this.path}.tmp-${process.pid}-${randomBytes(6).toString("hex")}`;
 		let written: string;
@@ -261,12 +276,96 @@ export class ScrubStore {
 			} catch {
 				/* the temp file was never created */
 			}
+			this.staged = []; // the lines belonged to the change that wasn't saved
 			this.cached = previous; // nothing unsaved is visible: the pre-write state is what read() serves
 			this.sig = signature(this.path); // the file is unchanged, so this stays the CAS baseline
 			throw new Error(`scrub state could not be saved to ${this.path}: ${errMessage(err)}`, { cause: err });
 		}
 		this.sig = written;
+		this.entries = manual;
+		this.staged = [];
 		syncDir(dirname(this.path));
+	}
+
+	/** Stages a line for manual.md: it is saved with the next state write, or when the action ends. */
+	stage(line: string): void {
+		this.staged.push({ id: randomBytes(8).toString("hex"), line });
+	}
+
+	/**
+	 * Saves the staged lines in a small state write. When that write is refused the lines are
+	 * appended to manual.md directly, so they are never lost, and `failed` says why.
+	 */
+	commitStaged(failed: (err: unknown) => void): void {
+		if (this.staged.length === 0) return;
+		const lines = this.staged.map((e) => e.line);
+		try {
+			const read = this.read();
+			if (!read.ok) throw new Error("the state file is unreadable");
+			this.write(read.state);
+		} catch (err) {
+			this.staged = [];
+			failed(err);
+			this.appendLines(lines);
+		}
+	}
+
+	/** Appends to manual.md (0600), starting a new line if the file ends in a cut-off one, and syncs it. */
+	private appendLines(lines: string[]): void {
+		const file = join(dirname(this.path), "manual.md");
+		let prefix = "";
+		try {
+			const st = statSync(file);
+			if (st.size > 0) {
+				const fd = openSync(file, "r");
+				try {
+					const last = Buffer.alloc(1);
+					readSync(fd, last, 0, 1, st.size - 1);
+					if (last[0] !== 10) prefix = "\n";
+				} finally {
+					closeSync(fd);
+				}
+			}
+		} catch (err) {
+			if (errnoCode(err) !== "ENOENT") throw err;
+		}
+		const fd = openSync(file, "a", 0o600);
+		try {
+			writeSync(fd, `${prefix}${lines.map((l) => `- ${l}\n`).join("")}`);
+			fsyncSync(fd);
+		} finally {
+			closeSync(fd);
+		}
+	}
+
+	/**
+	 * Writes the queued lines to manual.md, syncs the file, then removes them from the state.
+	 * Runs under the store's lock. A line already appended whose removal failed is only removed
+	 * again, never appended again. Never throws: a failure is passed to `failed`.
+	 */
+	flush(failed: (err: unknown) => void): Promise<void> {
+		return this.run(() => {
+			const read = this.read();
+			if (!read.ok || this.entries.length === 0) return;
+			const fresh = this.entries.filter((e) => !this.appended.has(e.id));
+			try {
+				if (fresh.length > 0) this.appendLines(fresh.map((e) => e.line));
+			} catch (err) {
+				failed(err);
+				return;
+			}
+			for (const e of fresh) this.appended.add(e.id);
+			const done = new Set(this.appended);
+			const before = this.entries;
+			try {
+				this.entries = before.filter((e) => !done.has(e.id));
+				this.write(read.state);
+				for (const id of done) this.appended.delete(id);
+			} catch (err) {
+				this.entries = before; // the removal is tried again next time; the lines are not appended again
+				failed(err);
+			}
+		});
 	}
 
 	/** The effective now for expiry and cooldown checks: the larger of the floor and now. */
