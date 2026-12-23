@@ -21,8 +21,8 @@
  */
 
 import { describe, it, expect, vi, beforeEach, afterEach, afterAll } from "vitest";
-import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
-import { join } from "node:path";
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { dirname, join } from "node:path";
 import { ScrubService } from "../src/scrub/service.ts";
 import { scrubCommand } from "../src/cli/scrub.ts";
 import { ScrubStore, readScrubFile } from "../src/scrub/store.ts";
@@ -289,6 +289,12 @@ const entry = (originalNumber: number, nodeId: string, title = "t") => ({
 });
 const rebuiltPending = (): ScrubState =>
 	scrubFixture([chainFixture({ movedOut: { "node-3": { originalNumber: 3, resolution: "rebuilt-pending" } } })]);
+/** An archive file in the old format: keyed by the repo's name alone, as older versions wrote it. */
+const legacy = (store: { archivePath: (name: string) => string }, ...issues: Array<ReturnType<typeof entry>>): void => {
+	const path = store.archivePath(REPO);
+	mkdirSync(dirname(path), { recursive: true });
+	writeFileSync(path, `${JSON.stringify({ version: 1, chain: REPO, issues }, null, "\t")}\n`);
+};
 const gone = (h: ReturnType<typeof harness>): void => {
 	(h.github.issueNodeById as ReturnType<typeof vi.fn>).mockResolvedValue(undefined);
 };
@@ -319,11 +325,10 @@ describe("the archive store", () => {
 
 	it("the old name-keyed file is not a scrub's archive, and a scrub's file at the wrong identity is refused", () => {
 		const h = harness(undefined);
-		h.store.appendArchive(REPO, entry(3, "node-3")); // the old, name-keyed file
+		legacy(h.store, entry(3, "node-3")); // the old, name-keyed file
 		expect(h.store.readArchive(REPO, IDENTITY)).toBeUndefined();
-		expect(h.store.readArchive(REPO)?.issues).toHaveLength(1);
 		h.store.appendArchive(REPO, entry(4, "node-4"), IDENTITY);
-		expect(h.store.readArchive(REPO)?.issues.map((i) => i.nodeId)).toEqual(["node-3"]); // untouched
+		expect(JSON.parse(readFileSync(h.store.archivePath(REPO), "utf8")).issues.map((i: { nodeId: string }) => i.nodeId)).toEqual(["node-3"]); // untouched
 		// A file planted at one identity's name but naming another is an error, not that archive.
 		copyFileSync(h.store.archivePath(REPO, IDENTITY), h.store.archivePath(REPO, { scrubId: "scrub-9", oldId: 11 }));
 		expect(() => h.store.readArchive(REPO, { scrubId: "scrub-9", oldId: 11 })).toThrow(/unreadable/);
@@ -364,11 +369,44 @@ describe("the archive store", () => {
 		store.read();
 		store.appendArchive(REPO, entry(1, "node-1"), IDENTITY);
 		store.appendArchive(REPO, entry(1, "node-9"), { scrubId: "scrub-2", oldId: 42 });
-		store.appendArchive(REPO, entry(1, "node-old")); // the old name-keyed file
+		legacy(store, entry(1, "node-old")); // the old name-keyed file
 		expect(await store.prune()).toEqual([{ scrubId: "scrub-1", chain: REPO }]);
 		expect(existsSync(store.archivePath(REPO, IDENTITY))).toBe(false);
 		expect(existsSync(store.archivePath(REPO, { scrubId: "scrub-2", oldId: 42 }))).toBe(true);
 		expect(existsSync(store.archivePath(REPO))).toBe(true); // scrub-2's live chain carries the name
+	});
+});
+
+describe("the 30-day cleanup with a chain that shares the pair", () => {
+	const DAY = 86_400_000;
+	const stateOf = (chains: Array<ReturnType<typeof chainFixture>>): ScrubState => ({
+		version: 1,
+		clockFloorMs: T0,
+		cooldownUntilMs: 0,
+		reservation: null,
+		scrubs: { "scrub-1": { scrubId: "scrub-1", tokenHash: hashToken("tok-1"), holdingLock: null, chains } }
+	});
+
+	it("keeps the archive while a remaining chain has the same scrub id and old repo id", async () => {
+		// A chain retired before its delete, then opened again under the same scrub: same pair, one file.
+		const h = harness(
+			stateOf([chainFixture({ phase: "aborted", abortedAt: iso(T0 - 31 * DAY), nonce: "nonce-old" }), chainFixture({ nonce: "nonce-2" })])
+		);
+		h.store.appendArchive(REPO, entry(3, "node-3"), IDENTITY);
+		await h.store.prune();
+		expect(h.readState().scrubs!["scrub-1"]!.chains).toHaveLength(1);
+		expect(existsSync(h.store.archivePath(REPO, IDENTITY))).toBe(true);
+	});
+
+	it("removes the archive once no chain with that pair remains", async () => {
+		const h = harness(
+			stateOf([chainFixture({ phase: "aborted", abortedAt: iso(T0 - 31 * DAY) }), chainFixture({ oldId: 99, nonce: "nonce-2" })])
+		);
+		h.store.appendArchive(REPO, entry(3, "node-3"), IDENTITY);
+		h.store.appendArchive(REPO, entry(4, "node-4"), { scrubId: "scrub-1", oldId: 99 });
+		await h.store.prune();
+		expect(existsSync(h.store.archivePath(REPO, IDENTITY))).toBe(false);
+		expect(existsSync(h.store.archivePath(REPO, { scrubId: "scrub-1", oldId: 99 }))).toBe(true);
 	});
 });
 
@@ -378,7 +416,7 @@ describe("holding_delete", () => {
 		(h.github.issueNodeById as ReturnType<typeof vi.fn>).mockResolvedValue({ nodeId: "node-3", number: 3, repoDatabaseId: 2 });
 		await h.call(actionArgs({ action: "holding_delete", node: "node-3" }));
 		expect(h.store.readArchive(REPO, IDENTITY)?.issues.map((i) => i.nodeId)).toEqual(["node-3"]);
-		expect(h.store.readArchive(REPO)).toBeUndefined(); // no name-keyed file is written any more
+		expect(existsSync(h.store.archivePath(REPO))).toBe(false); // no name-keyed file is written any more
 	});
 
 	it("recovers a gone original only from this scrub's own archive entry for that node", async () => {
@@ -390,10 +428,7 @@ describe("holding_delete", () => {
 	});
 
 	it.each([
-		[
-			"an old name-keyed archive with the same number and node",
-			(h: ReturnType<typeof harness>) => h.store.appendArchive(REPO, entry(3, "node-3"))
-		],
+		["an old name-keyed archive with the same number and node", (h: ReturnType<typeof harness>) => legacy(h.store, entry(3, "node-3"))],
 		[
 			"another scrub's archive with the same number and node",
 			(h: ReturnType<typeof harness>) => h.store.appendArchive(REPO, entry(3, "node-3"), { scrubId: "scrub-0", oldId: 11 })
@@ -410,7 +445,9 @@ describe("holding_delete", () => {
 		const h = harness(rebuiltPending());
 		gone(h);
 		plant(h);
-		await expect(h.call(actionArgs({ action: "holding_delete", node: "node-3" }))).rejects.toThrow(/gone from holding and not archived/);
+		await expect(h.call(actionArgs({ action: "holding_delete", node: "node-3" }))).rejects.toThrow(
+			/gone from holding and not archived.*finished or retired/
+		);
 		expect(h.readState().scrubs!["scrub-1"]!.chains[0]!.movedOut["node-3"]).toMatchObject({ resolution: "rebuilt-pending" });
 	});
 });
@@ -435,7 +472,7 @@ describe("relink state", () => {
 	});
 
 	it.each([
-		["an old name-keyed archive", (h: ReturnType<typeof harness>) => h.store.appendArchive(REPO, entry(2, "node-2"))],
+		["an old name-keyed archive", (h: ReturnType<typeof harness>) => legacy(h.store, entry(2, "node-2"))],
 		[
 			"another scrub's archive",
 			(h: ReturnType<typeof harness>) => h.store.appendArchive(REPO, entry(2, "node-2"), { scrubId: "scrub-0", oldId: 11 })
@@ -453,35 +490,85 @@ describe("relink state", () => {
 });
 
 describe("show-archive", () => {
-	const showFor = async (h: ReturnType<typeof harness>) => {
+	const showFor = async (h: ReturnType<typeof harness>, readArchive?: (path: string) => string) => {
 		const logs: string[] = [];
+		const errors: string[] = [];
 		const config = { otp: { statePath: join(h.dir, "otp.json") } } as never;
 		const code = await scrubCommand("show-archive", [REPO], config, {
 			log: (line: string) => logs.push(line),
-			error: (line: string) => logs.push(`err: ${line}`),
+			error: (line: string) => errors.push(line),
 			now: () => T0,
 			readStore: (path: string) => readScrubFile(path),
 			writeStore: () => {},
 			rename: () => {},
-			readArchive: (path: string) => readFileSync(path, "utf8")
+			readArchive: readArchive ?? ((path: string) => readFileSync(path, "utf8"))
 		} as never);
-		return { code, text: logs.join("\n") };
+		return { code, logs, errors, text: logs.join("\n") };
 	};
+	const emptyState = (): ScrubState => ({ version: 1, clockFloorMs: T0, cooldownUntilMs: 0, reservation: null, scrubs: {} });
 
-	it("prints an old name-keyed archive and every scrub's own archive of that name", async () => {
+	it("prints an old name-keyed archive and every scrub's own archive of that name, each under its label", async () => {
 		const h = harness(rebuiltPending());
-		h.store.appendArchive(REPO, entry(3, "node-old", "from an old version"));
+		legacy(h.store, entry(3, "node-old", "from an old version"));
 		h.store.appendArchive(REPO, entry(3, "node-3", "from this scrub"), IDENTITY);
+		h.store.appendArchive(REPO, entry(3, "node-b", "from another scrub"), { scrubId: "scrub-2", oldId: 42 });
+		h.store.appendArchive("example-org/other", entry(3, "node-c", "another repo"), { scrubId: "scrub-3", oldId: 7 });
+		const { code, logs, text } = await showFor(h);
+		expect(code).toBe(0);
+		expect(logs).toContain("# archive written by an older version (history only, not proof for any scrub)");
+		expect(logs).toContain("# scrub scrub-1, old repo id 11");
+		expect(logs).toContain("# scrub scrub-2, old repo id 42");
+		expect(text).toContain("from an old version");
+		expect(text).toContain("from this scrub");
+		expect(text).toContain("from another scrub");
+		expect(text).not.toContain("another repo");
+		// The label is its own log call, never glued to the text.
+		expect(logs.every((l) => !(l.startsWith("#") && l.includes("\n")))).toBe(true);
+	});
+
+	it("labels a single scrub archive too", async () => {
+		const h = harness(rebuiltPending());
+		h.store.appendArchive(REPO, entry(3, "node-3", "from this scrub"), IDENTITY);
+		const { code, logs } = await showFor(h);
+		expect(code).toBe(0);
+		expect(logs[0]).toBe("# scrub scrub-1, old repo id 11");
+	});
+
+	it("an old archive alone is printed with its history-only label, and no archive at all is still an error", async () => {
+		const h = harness(rebuiltPending());
+		await expect(showFor(h)).rejects.toThrow(/ENOENT/);
+		legacy(h.store, entry(3, "node-old", "from an old version"));
+		const { logs } = await showFor(h);
+		expect(logs[0]).toMatch(/history only/);
+		expect(logs.join("\n")).toContain("from an old version");
+	});
+
+	it("still finds a scrub's archive after a state reset", async () => {
+		const h = harness(rebuiltPending());
+		h.store.appendArchive(REPO, entry(3, "node-3", "from this scrub"), IDENTITY);
+		h.seed(emptyState());
 		const { code, text } = await showFor(h);
 		expect(code).toBe(0);
-		expect(text).toContain("from an old version");
 		expect(text).toContain("from this scrub");
 	});
 
-	it("an old archive alone is still printed, and no archive at all is still an error", async () => {
+	it("still finds a scrub's archive when the state file is unreadable", async () => {
 		const h = harness(rebuiltPending());
-		await expect(showFor(h)).rejects.toThrow(/ENOENT/);
-		h.store.appendArchive(REPO, entry(3, "node-old", "from an old version"));
-		expect((await showFor(h)).text).toContain("from an old version");
+		h.store.appendArchive(REPO, entry(3, "node-3", "from this scrub"), IDENTITY);
+		writeFileSync(h.statePath, "{ not json");
+		const { code, text } = await showFor(h);
+		expect(code).toBe(0);
+		expect(text).toContain("from this scrub");
+	});
+
+	it("reports an unreadable archive, shows the others, and exits non-zero", async () => {
+		const h = harness(rebuiltPending());
+		h.store.appendArchive(REPO, entry(3, "node-3", "from this scrub"), IDENTITY);
+		const broken = h.store.archivePath(REPO, { scrubId: "scrub-9", oldId: 5 });
+		writeFileSync(broken, "{ not json");
+		const { code, text, errors } = await showFor(h);
+		expect(code).toBe(1);
+		expect(text).toContain("from this scrub");
+		expect(errors.join("\n")).toContain(broken);
 	});
 });

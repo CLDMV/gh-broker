@@ -25,9 +25,9 @@
 import type { ConfigLayer } from "./config-merge.ts";
 import { SCRUB_DEFAULTS } from "../core/config.ts";
 import { appendFileOwned, fileSignature, writeFileAtomic, type AtomicWriteIo } from "./otp.ts";
-import { lstatSync } from "node:fs";
+import { lstatSync, readdirSync } from "node:fs";
 import { archiveFileName, type ScrubFileReading } from "../scrub/store.ts";
-import { errnoCode } from "../scrub/narrow.ts";
+import { errnoCode, isChainArchive } from "../scrub/narrow.ts";
 import { scrubStatePath } from "../scrub/paths.ts";
 import { dirname, join } from "node:path";
 import { closeOpenSessions, walkComplete } from "../scrub/reservations.ts";
@@ -379,43 +379,51 @@ function resolve(rest: string[], config: ConfigLayer, d: ScrubDeps): number {
 	return 0;
 }
 
-/** `sudo gh-broker scrub show-archive <chain>`: print the chain's issue archive (root reads it). */
+/** `sudo gh-broker scrub show-archive <chain>`: print the chain's issue archives (root reads them). */
 function showArchive(rest: string[], config: ConfigLayer, d: ScrubDeps): number {
 	const chainName = parseArgs("show-archive", rest).words[0];
 	if (!chainName) throw new Error("name the chain: sudo gh-broker scrub show-archive <chain>");
-	// The old name-keyed file (written before archives carried a scrub id) and every scrub's own
-	// archive for this repo name. The old file is history only: it is never proof for a scrub.
-	const sections: Array<{ label: string; text: string }> = [];
-	let legacyError: unknown;
+	// Two kinds of file: a scrub's own archive (version 2, found by scanning the archive folder, so
+	// it is shown after a reset or with an unreadable state too), and the old name-keyed file an
+	// older version wrote, which is history only and never proof for a scrub.
+	const found: Array<{ label: string; text: string }> = [];
+	const problems: string[] = [];
+	let missing: unknown;
 	try {
-		sections.push({
-			label: "archive written before scrubs had their own archive (history only, not proof)",
+		found.push({
+			label: "archive written by an older version (history only, not proof for any scrub)",
 			text: d.readArchive(archiveFilePath(config, chainName))
 		});
 	} catch (err) {
-		if (errnoCode(err) !== "ENOENT") throw err;
-		legacyError = err;
+		if (errnoCode(err) === "ENOENT") missing = err;
+		else problems.push(`the older archive for ${chainName} could not be read: ${err instanceof Error ? err.message : String(err)}`);
 	}
-	const reading = d.readStore(scrubStatePath(config));
-	if (reading.status === "ok") {
-		for (const scrub of Object.values(reading.state.scrubs)) {
-			for (const chain of scrub.chains) {
-				if (chain.oldName.toLowerCase() !== chainName.toLowerCase()) continue;
-				try {
-					sections.push({
-						label: `scrub ${scrub.scrubId}, old repo id ${chain.oldId}`,
-						text: d.readArchive(archiveFilePath(config, chain.oldName, { scrubId: scrub.scrubId, oldId: chain.oldId }))
-					});
-				} catch (err) {
-					if (errnoCode(err) !== "ENOENT") throw err;
-				}
-			}
+	const dir = dirname(archiveFilePath(config, chainName));
+	let names: string[] = [];
+	try {
+		names = readdirSync(dir).filter((f) => SCRUB_ARCHIVE_FILE.test(f));
+	} catch (err) {
+		if (errnoCode(err) !== "ENOENT")
+			problems.push(`the archive folder ${dir} could not be listed: ${err instanceof Error ? err.message : String(err)}`);
+	}
+	for (const name of names.sort()) {
+		const path = join(dir, name);
+		try {
+			const parsed: unknown = JSON.parse(d.readArchive(path));
+			if (!isChainArchive(parsed)) throw new Error("not an archive file");
+			if (parsed.version !== 2 || parsed.chain.toLowerCase() !== chainName.toLowerCase()) continue;
+			found.push({ label: `scrub ${parsed.scrubId}, old repo id ${parsed.oldId}`, text: d.readArchive(path) });
+		} catch (err) {
+			problems.push(`the archive ${path} could not be read: ${err instanceof Error ? err.message : String(err)}`);
 		}
 	}
-	if (sections.length === 0) throw legacyError;
-	if (sections.length === 1) d.log(sections[0]!.text);
-	else for (const s of sections) d.log(`# ${s.label}\n${s.text}`);
-	return 0;
+	for (const f of found) {
+		d.log(`# ${f.label}`);
+		d.log(f.text);
+	}
+	for (const p of problems) d.error(p);
+	if (found.length === 0 && problems.length === 0) throw missing;
+	return problems.length > 0 ? 1 : 0;
 }
 
 /** `sudo gh-broker scrub show-snapshot <chain>`: print the chain's snapshot kinds (root
@@ -630,6 +638,9 @@ export async function waive(rest: string[], config: ConfigLayer, d: ScrubDeps): 
 	}
 	return 0;
 }
+
+/** A scrub's own archive file name (see archiveFileName). */
+const SCRUB_ARCHIVE_FILE = /^scrub-[0-9a-f]{32}-\d+\.json$/;
 
 /** The archive file's path for a chain (the store's own encoding, without needing a store). */
 function archiveFilePath(config: ConfigLayer, chainName: string, identity?: ArchiveIdentity): string {

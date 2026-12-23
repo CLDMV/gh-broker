@@ -206,8 +206,12 @@ Status reporting lives in the agent's own `session_status` and `pending` actions
 
 ---
 
+## Upgrading while a scrub is running
+
+Finish or retire every running scrub before upgrading. A scrub that was mid-walk when the broker was upgraded has its earlier archives in the old name-keyed file, and those do not count: `holding_delete` refuses to recover an original that is already gone from holding, and `relink state` refuses an original that was archived by the older version. `show-archive` still prints those files.
+
 ## Where the state lives
 
-A repo scrubbed twice has one archive per scrub. An archive written by an older version (keyed by repo name only) is still printed by `show-archive`, but it is never proof for a scrub: `holding_delete`'s recovery and `relink state` read only the archive of their own scrub and old repo id, and match the original by its node id.
+Each chain of each scrub has its own archive file, `archive/scrub-<hash>-<old repo id>.json`, where `<hash>` is the first 32 hex characters of the SHA-256 of the scrub id, so a repo scrubbed twice has one archive per scrub. `show-archive` finds them by scanning the archive folder, so they show up after a `reset` or with an unreadable state too; each is printed under a `# scrub <id>, old repo id <n>` line. An archive that cannot be read is reported and the others are still printed, and the command exits non-zero. Archives written by older versions (`archive/<repo name>.json`) are printed under a "history only" line but are never proof for a scrub: `holding_delete`'s recovery and `relink state` read only the archive of their own scrub and old repo id, and match the original by its node id.
 
 Next to the OTP state file (`config.otp.statePath`): `scrub-state.json` (the chains, the sessions, the reservation slot, the cooldown), the `archive/` folder (one issue archive per chain of each scrub, named by the scrub id and the old repo id; its entries are matched by the original issue's node id), and `manual.md` (the human checklist). All of it is 0600 and owned by the broker's service user; root reads it through `sudo gh-broker scrub …` (the commands run as root and the sudo wrapper grants the access). The agents never read the state directly — they see it through the tool's own status actions.

@@ -8623,7 +8623,10 @@ export class ScrubService implements ScrubVerbs {
 				});
 				return { result: { deleted: node, recovered: true, phase }, audit: context };
 			}
-			throw new ScrubRefusal(`the original (node ${node}) is gone from holding and not archived — nothing to delete`, { scrub: context });
+			throw new ScrubRefusal(
+				`the original (node ${node}) is gone from holding and not archived — nothing to delete. An archive an older version wrote does not count as proof (show-archive prints it): a scrub that was mid-walk during an upgrade has to be finished or retired`,
+				{ scrub: context }
+			);
 		}
 		if (nodeRead.repoDatabaseId !== holdingDatabaseId)
 			throw new ScrubRefusal(`the original (node ${node}) is not on holding (its repo is id ${nodeRead.repoDatabaseId})`, {
@@ -8834,7 +8837,10 @@ export class ScrubService implements ScrubVerbs {
 				.readArchive(scope.chain.oldName, { scrubId: scope.scrub.scrubId, oldId: scope.chain.oldId })
 				?.issues.find((i) => i.nodeId === found[0]);
 			if (!archived)
-				throw new ScrubRefusal(`issue #${original}'s original is not in the archive — holding_delete records it first`, { scrub: context });
+				throw new ScrubRefusal(
+					`issue #${original}'s original is not in the archive of this scrub — holding_delete records it first, unless the original was already deleted under an older version: that archive does not count as proof, and such a scrub has to be finished or retired`,
+					{ scrub: context }
+				);
 			const state = archived.state;
 			if (state !== "open" && state !== "closed")
 				throw new ScrubRefusal(`issue #${original}'s archived state ("${state}") is not settable`, { scrub: context });

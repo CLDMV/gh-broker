@@ -153,11 +153,12 @@ export interface ArchivedIssue {
 }
 
 /**
- * A chain's archive file, 0600. Version 2 (archive/<scrub id>-<old repo id>.json) belongs to
- * one chain of one scrub: it names both, and its entries are matched by the original issue's
- * node id. Version 1 (archive/<encoded chain>.json) was keyed by repo name alone, so a second
- * scrub of the same name wrote into the first one's file: it stays readable for show-archive
- * but is never proof for any scrub.
+ * A chain's archive file, 0600. Version 2 (archive/scrub-<hash of the scrub id>-<old repo id>.json,
+ * the hash being the first 32 hex characters of the id's SHA-256) belongs to one chain of one
+ * scrub: it names both, and its entries are matched by the original issue's node id. Version 1
+ * (archive/<encoded chain>.json) was keyed by repo name alone, so a second scrub of the same
+ * name wrote into the first one's file: it stays readable for show-archive but is never proof
+ * for any scrub.
  */
 export interface ChainArchive {
 	version: 1 | 2;
