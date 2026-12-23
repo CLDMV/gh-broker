@@ -52,6 +52,7 @@ function make(disk: Disk, { failAt = Infinity, decryptWrong = false }: { failAt?
 			disk.creds[n] = v;
 		},
 		decrypt: (n) => (decryptWrong ? "something else" : (disk.creds[n] ?? null)),
+		syncCreds: () => tick("syncCreds"),
 		writeDropin: (names) => {
 			tick("writeDropin");
 			disk.dropin = names;
@@ -141,6 +142,16 @@ describe("storeSecrets on a switch of backend", () => {
 		expect(calls.indexOf("writeConfig")).toBeGreaterThan(-1);
 		expect(calls.indexOf("removePlaintext")).toBeGreaterThan(calls.indexOf("writeConfig"));
 		expect(calls.indexOf("removeLeftovers")).toBeGreaterThan(calls.indexOf("writeConfig"));
+	});
+
+	it("the credentials are synced after the last encrypt and before the config; the plaintext goes after the config", async () => {
+		const disk: Disk = { config: "file", plaintext: { "owner-read": "A1", "owner-write": "B1" }, creds: {}, dropin: null };
+		const { io, calls } = make(disk);
+		io.setBackend("systemd-creds");
+		await storeSecrets({ provider: "systemd-creds", plan: planFor(disk), io });
+		expect(calls.indexOf("syncCreds")).toBeGreaterThan(calls.lastIndexOf("encrypt"));
+		expect(calls.indexOf("writeConfig")).toBeGreaterThan(calls.indexOf("syncCreds"));
+		expect(calls.indexOf("removePlaintext")).toBeGreaterThan(calls.indexOf("writeConfig"));
 	});
 
 	it("on a switch to the file the systemd drop-in goes only after the config is written", async () => {

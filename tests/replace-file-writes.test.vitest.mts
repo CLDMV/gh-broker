@@ -38,6 +38,8 @@ import {
 import { join } from "node:path";
 
 const mode = vi.hoisted(() => ({ kind: "full" as "full" | "zero" | "enospc" | "fsync" | "rename" | "ebusy" }));
+/** The paths whose descriptor was fsynced, in order. */
+const synced = vi.hoisted(() => ({ paths: [] as string[], fds: new Map<number, string>() }));
 
 vi.mock("node:fs", async (importOriginal) => {
 	const real = await importOriginal<typeof import("node:fs")>();
@@ -52,7 +54,13 @@ vi.mock("node:fs", async (importOriginal) => {
 		}
 		return real.writeSync(fd, buffer, off, len, position);
 	}) as typeof real.writeSync;
+	const openSync = ((path: any, ...rest: any[]): number => {
+		const fd = (real.openSync as any)(path, ...rest);
+		synced.fds.set(fd, String(path));
+		return fd;
+	}) as typeof real.openSync;
 	const fsyncSync = ((fd: number): void => {
+		synced.paths.push(synced.fds.get(fd) ?? "?");
 		if (mode.kind === "fsync") throw Object.assign(new Error("EIO: i/o error, fsync"), { code: "EIO" });
 		real.fsyncSync(fd);
 	}) as typeof real.fsyncSync;
@@ -61,7 +69,7 @@ vi.mock("node:fs", async (importOriginal) => {
 		if (mode.kind === "ebusy") throw Object.assign(new Error("EBUSY: resource busy or locked"), { code: "EBUSY" });
 		real.renameSync(from, to);
 	}) as typeof real.renameSync;
-	return { ...real, writeSync, fsyncSync, renameSync, default: { ...real, writeSync, fsyncSync, renameSync } };
+	return { ...real, writeSync, openSync, fsyncSync, renameSync, default: { ...real, writeSync, openSync, fsyncSync, renameSync } };
 });
 
 const { writeSecretsFile, readSecretsFile } = await import("../src/cli/secret-store.ts");
@@ -83,6 +91,7 @@ const own = { trustedUid: ME };
 let dir = "";
 beforeEach(() => {
 	mode.kind = "full";
+	synced.paths.length = 0;
 	dir = mkdtempSync(join(ROOT, "case-"));
 	vi.spyOn(console, "error").mockImplementation(() => {});
 });
@@ -140,6 +149,17 @@ describe("a write that works", () => {
 		expect(readFileSync(p, "utf8")).toBe('{\n\t"a": 1\n}\n');
 		expect(statSync(p).mode & 0o777).toBe(0o640);
 		expect(chown).toHaveBeenCalledWith(expect.any(Number), 0, MY_GID);
+	});
+});
+
+describe("the folder is synced after the rename", () => {
+	it("writeSecretsFile and writeConfigFile sync the file, then its folder", () => {
+		writeSecretsFile(join(dir, "s.json"), { a: "b" }, {}, own);
+		expect(synced.paths.at(-1)).toBe(dir);
+		expect(synced.paths.some((p) => p.includes(".s.json."))).toBe(true);
+		synced.paths.length = 0;
+		writeConfigFile(join(dir, "c.json"), { a: 1 }, MY_GROUP, own);
+		expect(synced.paths.at(-1)).toBe(dir);
 	});
 });
 
@@ -255,6 +275,18 @@ describe("a link at the path", () => {
 		expect(files(real)).toEqual(["secrets.json"]);
 		expect(files()).toEqual(["real", "secrets.json"]);
 		expect(JSON.stringify([...files(), ...files(real)])).not.toContain("OLD");
+	});
+
+	it("a link in a folder that belongs to someone else is refused even when only the owner can write it", () => {
+		const real = join(dir, "real");
+		mkdirSync(real);
+		writeFileSync(join(real, "secrets.json"), OLD);
+		chmodSync(dir, 0o755);
+		symlinkSync(join(real, "secrets.json"), join(dir, "secrets.json"));
+		expect(() => writeSecretsFile(join(dir, "secrets.json"), { a: "b" }, {}, { trustedUid: ME + 1 })).toThrow(
+			/is a link in a folder that others can write to/
+		);
+		expect(readFileSync(join(real, "secrets.json"), "utf8")).toBe(OLD);
 	});
 
 	it("a chain of links is followed to the end", () => {
