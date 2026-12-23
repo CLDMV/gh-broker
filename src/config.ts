@@ -21,10 +21,10 @@
  * import path keeps working.
  */
 
-import { readFileSync } from "node:fs";
 import { isAbsolute } from "node:path";
 import type { Config, MergeConfig, OtpConfig, SecretsConfig } from "./types.ts";
 import { agentsDir } from "./agents.ts";
+import { readJsonFile } from "./core/json-file.ts";
 
 import { parseConfigLib, parseScrubConfig, indexTools, SCRUB_DEFAULTS } from "./core/config.ts";
 
@@ -35,7 +35,7 @@ export type { ConfigLib } from "./core/config.ts";
 export function loadConfig(path: string): Config {
 	let raw: unknown;
 	try {
-		raw = JSON.parse(readFileSync(path, "utf8"));
+		raw = readJsonFile(path);
 	} catch (err) {
 		throw new Error(`config: cannot read/parse ${path}: ${(err as Error).message}`, { cause: err });
 	}

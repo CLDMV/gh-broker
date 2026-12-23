@@ -74,9 +74,10 @@ const SAFE_CRED_NAME = /^[A-Za-z0-9._-]+$/;
  * and is interpolated into a systemd drop-in line written as root, so a name with
  * path separators, "..", colons, or control characters must be rejected.
  */
-export function assertSafeCredName(name: string): string {
+export function assertSafeCredName(name: string, entry: string): string {
 	if (name === "." || name === ".." || !SAFE_CRED_NAME.test(name)) {
-		throw new Error(`gh-broker: unsafe credential name "${name}" (allowed: letters, digits, ".", "_", "-")`);
+		// Reported by the entry that holds the name, never by its text.
+		throw new Error(`gh-broker: unsafe credential name in ${entry} (allowed: letters, digits, ".", "_", "-")`);
 	}
 	return name;
 }
@@ -88,23 +89,23 @@ export function assertSafeCredName(name: string): string {
  */
 export function referencedCredNames(config: ConfigLayer): string[] {
 	const names = new Set<string>();
-	const add = (ref: unknown): void => {
-		if (typeof ref === "string" && ref.startsWith("cred:")) names.add(assertSafeCredName(ref.slice("cred:".length)));
+	const add = (ref: unknown, entry: string): void => {
+		if (typeof ref === "string" && ref.startsWith("cred:")) names.add(assertSafeCredName(ref.slice("cred:".length), entry));
 	};
-	for (const owner of Object.values(config.owners ?? {})) {
-		add(owner.read);
-		add(owner.write);
+	for (const [key, owner] of Object.entries(config.owners ?? {})) {
+		add(owner.read, `owners.${key}.read`);
+		add(owner.write, `owners.${key}.write`);
 	}
-	if (config.app) add(config.app.privateKey);
-	if (config.npm) add(config.npm.token);
-	if (config.otp) add(config.otp.seed);
+	if (config.app) add(config.app.privateKey, "app.privateKey");
+	if (config.npm) add(config.npm.token, "npm.token");
+	if (config.otp) add(config.otp.seed, "otp.seed");
 	// The scrub integration (design #291 §7): the scrub-only PAT and the separate scrub
 	// seed, so the installer offers to set them up like every other credential.
 	if (config.scrub) {
-		add(config.scrub.credential);
-		add(config.scrub.otpSeed);
+		add(config.scrub.credential, "scrub.credential");
+		add(config.scrub.otpSeed, "scrub.otpSeed");
 	}
-	for (const owner of Object.values(config.ghcr?.owners ?? {})) add(owner.credential);
+	for (const [key, owner] of Object.entries(config.ghcr?.owners ?? {})) add(owner.credential, `ghcr.owners.${key}.credential`);
 	return [...names];
 }
 
@@ -116,12 +117,12 @@ export function referencedCredNames(config: ConfigLayer): string[] {
  */
 export function optionalCredNames(config: ConfigLayer): string[] {
 	const names: string[] = [];
-	const add = (ref: unknown): void => {
-		if (typeof ref === "string" && ref.startsWith("cred:")) names.push(assertSafeCredName(ref.slice("cred:".length)));
+	const add = (ref: unknown, entry: string): void => {
+		if (typeof ref === "string" && ref.startsWith("cred:")) names.push(assertSafeCredName(ref.slice("cred:".length), entry));
 	};
-	add(config.npm?.token);
-	for (const owner of Object.values(config.ghcr?.owners ?? {})) add(owner.credential);
-	if (config.scrub) add(config.scrub.credential);
+	add(config.npm?.token, "npm.token");
+	for (const [key, owner] of Object.entries(config.ghcr?.owners ?? {})) add(owner.credential, `ghcr.owners.${key}.credential`);
+	if (config.scrub) add(config.scrub.credential, "scrub.credential");
 	return names;
 }
 

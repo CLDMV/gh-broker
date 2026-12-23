@@ -104,7 +104,7 @@ export function parseArgs(argv: string[]): InstallArgs {
 			const pair = value(++i, a);
 			const eq = pair.indexOf("=");
 			if (eq <= 0 || eq === pair.length - 1) throw new Error("--secret takes <cred-name>=<token> (see --help)");
-			o.cliSecrets[assertSafeCredName(pair.slice(0, eq))] = pair.slice(eq + 1);
+			o.cliSecrets[assertSafeCredName(pair.slice(0, eq), "--secret")] = pair.slice(eq + 1);
 		} else if (a === "--npm") o.npm = true;
 		else if (a === "--npm-scope") {
 			const s = value(++i, a);
@@ -154,7 +154,7 @@ export function parseArgs(argv: string[]): InstallArgs {
 			const id = value(++i, a);
 			if (!/^[1-9][0-9]{0,14}$/.test(id)) throw new Error("--app-id must be the numeric GitHub App id");
 			o.appId = Number(id);
-		} else if (a === "--app-private-key") o.appPrivateKey = assertSafeCredName(value(++i, a).replace(/^cred:/, ""));
+		} else if (a === "--app-private-key") o.appPrivateKey = assertSafeCredName(value(++i, a).replace(/^cred:/, ""), "--app-private-key");
 		else if (a === "--secrets-path") {
 			const path = value(++i, a);
 			if (!path.startsWith("/")) throw new Error(`--secrets-path must be an absolute path, got "${path}"`);
