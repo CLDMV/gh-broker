@@ -22,8 +22,7 @@
  */
 
 import type { Octokit } from "@octokit/core";
-import { req, withSignal } from "./rest.ts";
-import { errStatus, isRecord } from "./rest.ts";
+import { errStatus, isRecord, req, walkList, withSignal } from "./rest.ts";
 
 /** The marker file's path on the holding repo's default branch. */
 export const HOLDING_MARKER = "SCRUB-LOCK.json";
@@ -84,48 +83,59 @@ export async function holdingIssueCount(
 	repo: string,
 	opts: { signal?: AbortSignal } = {}
 ): Promise<number> {
-	let count = 0;
-	for (let page = 1; page <= HOLDING_ISSUE_PAGES; page++) {
-		const res = await req(octokit, "GET /repos/{owner}/{repo}/issues", {
-			owner,
-			repo,
-			state: "all",
-			per_page: HOLDING_ISSUE_PAGE,
-			page,
-			...withSignal({ signal: opts.signal })
-		});
-		const items = Array.isArray(res.data) ? res.data : [];
-		count += items.filter((item) => !item.pull_request).length;
-		if (items.length < HOLDING_ISSUE_PAGE) break;
-	}
+	// A repeated row can't turn zero into something else, so the walk skips the distinct check;
+	// a malformed page, total or row throws, never reads as zero.
+	const route = "GET /repos/{owner}/{repo}/issues";
+	const walk = await walkList(
+		octokit,
+		route,
+		{ owner, repo, state: "all" },
+		{ id: (row) => row.number, pages: HOLDING_ISSUE_PAGES },
+		{ signal: opts.signal }
+	);
+	if ("why" in walk) throw new Error(`${route} ${walk.why}`);
+	// `pull_request` marks a PR only when it is an object.
+	const count = walk.rows.filter((item) => !isRecord(item.pull_request)).length;
+	// A list capped while every row seen was a PR can't show whether an issue follows.
+	if (walk.capped && count === 0)
+		throw new Error(`the first ${walk.rows.length} entries of ${route} are all pull requests, so the issues cannot be counted`);
 	return count;
 }
 
-/** The marker as it stands on holding, or undefined when there is none (404). Other failures propagate. */
+/** The marker as it stands on holding, or undefined when there is none (404). Any other answer that
+ * isn't a readable marker (a folder, a file with no content, text that isn't JSON, JSON that isn't a
+ * marker) and any other failure throw: only a 404 reads as "no marker", so the lock never looks free
+ * because the file was unreadable. */
 export async function readHoldingMarker(
 	octokit: Octokit,
 	owner: string,
 	repo: string,
 	opts: { signal?: AbortSignal } = {}
 ): Promise<{ sha: string; content: HoldingMarker } | undefined> {
+	let res;
 	try {
-		const res = await req(octokit, "GET /repos/{owner}/{repo}/contents/{path}", {
+		res = await req(octokit, "GET /repos/{owner}/{repo}/contents/{path}", {
 			owner,
 			repo,
 			path: HOLDING_MARKER,
 			...withSignal({ signal: opts.signal })
 		});
-		// The contents GET's response is a union (a file, a dir listing, a symlink, a
-		// submodule): narrow to the file shape by its discriminant.
-		const file = Array.isArray(res.data) ? undefined : res.data.type === "file" ? res.data : undefined;
-		if (!file || typeof file.content !== "string") return undefined;
-		const parsed: unknown = JSON.parse(Buffer.from(file.content, "base64").toString("utf8"));
-		if (!isHoldingMarker(parsed)) return undefined;
-		return { sha: file.sha, content: parsed };
 	} catch (err) {
 		if (errStatus(err) === 404) return undefined;
 		throw err;
 	}
+	// The contents GET's response is a union (a file, a dir listing, a symlink, a
+	// submodule): narrow to the file shape by its discriminant.
+	const file = Array.isArray(res.data) ? undefined : res.data.type === "file" ? res.data : undefined;
+	if (!file || typeof file.content !== "string") throw new Error(`${HOLDING_MARKER} on the holding repo is not a file with content`);
+	let parsed: unknown;
+	try {
+		parsed = JSON.parse(Buffer.from(file.content, "base64").toString("utf8"));
+	} catch {
+		throw new Error(`${HOLDING_MARKER} on the holding repo is not JSON`);
+	}
+	if (!isHoldingMarker(parsed)) throw new Error(`${HOLDING_MARKER} on the holding repo is not a scrub marker`);
+	return { sha: file.sha, content: parsed };
 }
 
 /** Write the marker (contents API). `sha` replaces an existing file; absent, it creates. Throws on failure. */

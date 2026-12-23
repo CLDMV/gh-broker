@@ -60,7 +60,8 @@ export async function repoIdentity(
 			repo: parsed.repo,
 			...withSignal({ signal: opts.signal })
 		});
-		if (typeof res.data.id !== "number") return undefined;
+		// Only a 404 means "no such repo": a 200 without a numeric id is a wrong read.
+		if (typeof res.data.id !== "number") throw new Error(`GET /repos/${parsed.owner}/${parsed.repo} answered without a numeric id`);
 		const ownerType = res.data.owner?.type;
 		return {
 			id: res.data.id,

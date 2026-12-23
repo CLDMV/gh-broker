@@ -2717,7 +2717,16 @@ export class ScrubService implements ScrubVerbs {
 		try {
 			await github.repoDelete(dest.fullName);
 		} catch (err) {
-			const gone = await github.identity(fullName).catch(() => undefined);
+			// A follow-up read that fails settles nothing: the record stays attempted, as the
+			// single delete's does.
+			let gone: Awaited<ReturnType<typeof github.identity>>;
+			try {
+				gone = await github.identity(fullName);
+			} catch (readErr) {
+				throw new ScrubRefusal(`the delete's follow-up read failed (${errMessage(readErr)}) — the record stays attempted`, {
+					scrub: context
+				});
+			}
 			if (!gone) {
 				// The name is gone: the goal state is reached, the record confirms below.
 			} else if (gone.id !== item.id) {
