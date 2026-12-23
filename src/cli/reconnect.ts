@@ -28,6 +28,7 @@
  * queues what is typed while it works; skipped panes are listed with their id and a reason so they can be retried.
  * Every effect is injected.
  */
+import { isPlain } from "../core/plain.ts";
 import { agentsDir, assertAgentName, registeredAgents, type Group, type UserInfo } from "./agents.ts";
 import { brokerKeyOf, extraFolders, inFolder, MCP_FILE, type FolderIo, type Place } from "./mcp-config.ts";
 import { TmuxTimeout, type Pane, type TmuxServer, type TmuxServers } from "./tmux.ts";
@@ -442,7 +443,9 @@ export function reconnect(rest: string[], config: ConfigLayer, d: ReconnectDeps)
 						pane.id,
 						undefined,
 						cfg
-							? `its CLAUDE_CONFIG_DIR ${cfg} ${why}: sudo gh-broker agent sync ${user} --claude-config ${cfg}`
+							? pane.configDir && isPlain(pane.configDir)
+								? `its CLAUDE_CONFIG_DIR ${cfg} ${why}: sudo gh-broker agent sync ${user} --claude-config ${cfg}`
+								: `its CLAUDE_CONFIG_DIR ${why}; the folder's name has unusual characters, so it isn't shown and no command is given`
 							: "no broker MCP entry in its .claude.json file",
 						where(pane)
 					);

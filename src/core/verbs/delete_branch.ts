@@ -14,6 +14,7 @@
  */
 
 import type { Octokit } from "@octokit/core";
+import { isPlain } from "../plain.ts";
 
 /**
  * Custom verb: delete_branch — delete one branch on GitHub. Gated by default (#146).
@@ -93,11 +94,14 @@ export async function deleteBranch(octokit: Octokit, input: DeleteBranchInput): 
 	if (typeof sha !== "string") throw missing;
 
 	await octokit.request("DELETE /repos/{owner}/{repo}/git/refs/{ref}", { owner, repo, ref: `heads/${branch}` });
-	return { deleted: branch, sha, restore: `git push origin ${sha}:refs/heads/${branch}` };
+	const restore = isPlain(branch)
+		? `git push origin ${sha}:refs/heads/${branch}`
+		: "recreate the branch from the sha above; its name has characters a shell would act on, so no command is given";
+	return { deleted: branch, sha, restore };
 }
 
 export const DELETE_BRANCH_DESCRIPTION =
-	"Delete one branch on GitHub. Refuses the repo's default branch, the release-flow branches (master, main, next, hotfixes, dev, badges, gh-pages), and any branch that is the head or base of an open PR, including a PR from a fork into its parent or the root of its fork network (deleting it would close the PR). Rulesets still apply. Returns the deleted tip's sha and the git command that restores it. Runs on the write PAT (Contents: write).";
+	"Delete one branch on GitHub. Refuses the repo's default branch, the release-flow branches (master, main, next, hotfixes, dev, badges, gh-pages), and any branch that is the head or base of an open PR, including a PR from a fork into its parent or the root of its fork network (deleting it would close the PR). Rulesets still apply. Returns the deleted tip's sha and the git command that restores it (for a branch name with characters a shell would act on, a note to recreate it from the sha instead). Runs on the write PAT (Contents: write).";
 
 export const DELETE_BRANCH_SCHEMA = {
 	type: "object" as const,
