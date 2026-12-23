@@ -91,18 +91,38 @@ Config validation refuses an empty `agents` list, a missing `credential` or `otp
 
 Create the PAT as a fine-grained PAT with **All repositories** access, and give it:
 
-- **Administration** (delete the repo, create it in the org, edit its settings);
-- **Issues** (read and write — transfers, rebuilds, comments, locks);
-- **Contents** (read and write — the holding lock marker in holding and the provenance read of the repo's root `package.json`; the issue archive is a local file the broker writes itself, not a GitHub object);
-- **Actions** (read and write — permissions, variables, secrets counts, artifacts count, the onboarding dispatch);
-- **Variables** (org and repo variables);
-- **Webhooks** (read and write);
-- **Environments** (read and write — protection rules, branch policies, variables);
-- **Custom properties** (read and write);
-- **Organization secrets** and **organization Dependabot secrets** (read and write — the selected-repositories grants);
-- **Organization variables** (read and write);
-- **Repository-level secret READS**: Actions secrets, Dependabot secrets and Codespaces secrets are each their own permission family (they are not covered by "Actions" or "Dependabot") — the destruction set counts them per repo, and the pre-run gate on throwaway repos verifies the reads work before a real chain starts;
-- **Organization members** (read-only — the team restore).
+**Repository permissions, read and write**
+
+- **Actions:** artifact counts, reading environments and their branch policies, and the workflow dispatches and their results
+- **Administration:** delete, create and edit the repo, its Actions permissions, its environments' protection rules and branch policies, its collaborators and teams, and its deploy key list
+- **Codespaces secrets:** counted for what a delete loses. GitHub offers no read-only level for it.
+- **Contents:** issue transfers, the lock marker in the holding repo, the release list, commit checks and the root `package.json`
+- **Custom properties:** saved and put back
+- **Environments:** environment variables, and counting environment secrets
+- **Issues:** transfers, rebuilds, comments, locks and deletes
+- **Variables:** saved and put back
+- **Webhooks:** saved and recreated, without their secrets
+
+**Repository permissions, read-only**, all for listing what a delete loses
+
+- **Dependabot secrets**
+- **Discussions**
+- **Pull requests**
+- **Repository security advisories**
+- **Secrets:** the Actions secrets
+
+**Organization permissions**
+
+- **Dependabot secrets**, **Secrets** and **Variables**, read and write: which repos each one is shared with
+- **Administration**, read-only: the organization's Actions settings
+- **Issue Types**, read-only: putting an issue's type back
+- **Members**, read-only: restoring team access
+
+**Contents has to be read and write for issue transfers.** GitHub doesn't document this. With Contents read-only, a transfer fails with `Resource not accessible by personal access token`, even when Issues and Administration are both read and write.
+
+### Turn on issue deletion
+
+GitHub doesn't let anyone delete issues in an organization's repositories until an owner allows it, and scrub deletes the placeholder issues it creates, and the originals of rebuilt issues left in the holding repo. In the organization's settings, under **Member privileges**, turn on **Issue deletion**. It applies to every repository in the organization: anyone with admin access to one can then delete its issues.
 
 Store it in the secrets backend under the name `scrub.credential` names. The PAT's powers are the scrub's powers; nobody else's tool resolves that credential kind.
 
