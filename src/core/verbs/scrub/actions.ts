@@ -60,22 +60,63 @@ export const SCRUB_ACTIONS: readonly ScrubActionDecl[] = [
 		action: "reserve",
 		budget: null,
 		description:
-			'Open the single reservation slot for one consuming call: kind "open" (session_open), "delete" (repo_delete) or "npm_ack" (npm_ack). No OTP. The arguments are the user\'s view — the broker reads the destruction set itself, and the result tells the user to give ONE code from the gh-broker SCRUB authenticator entry for this call.',
+			'Open the single reservation slot for one consuming call: kind "open" (session_open), "delete" (repo_delete) or "npm_ack" (npm_ack), or kind "batch" for one step over a list of repos (batch_approve). No OTP. The arguments are the user\'s view — the broker reads the destruction set itself, and the result tells the user to give ONE code from the gh-broker SCRUB authenticator entry for this call. Kinds "open", "delete" and "npm_ack" name their one repo in owner and repo; kind "batch" names its repos in items and ignores owner and repo.',
 		schema: {
 			type: "object",
 			additionalProperties: false,
 			properties: {
-				kind: { type: "string", enum: ["open", "delete", "npm_ack"], description: "which consuming call this reservation backs" },
-				owner: { type: "string", description: "the repo owner as the reservation should show it" },
-				repo: { type: "string", description: "the repo name as the reservation should show it" },
+				kind: { type: "string", enum: ["open", "delete", "npm_ack", "batch"], description: "which consuming call this reservation backs" },
+				owner: {
+					type: "string",
+					description:
+						'the repo owner as the reservation should show it; required for kinds "open", "delete" and "npm_ack", unused for "batch"'
+				},
+				repo: {
+					type: "string",
+					description:
+						'the repo name as the reservation should show it; required for kinds "open", "delete" and "npm_ack", unused for "batch"'
+				},
 				session: { type: "string", description: "this Claude Code session's name, shown to the user as self-reported" },
 				...token,
-				scrubId: { type: "string", description: 'kind "open": the scrub id, when the scrub already exists' },
+				scrubId: {
+					type: "string",
+					description:
+						'kind "open": the scrub id, when the scrub already exists; kind "batch": the scrub id the approval opens or extends, required'
+				},
 				budgets: { type: "object", description: 'kind "open": one non-negative integer per budget name, their sum ≤ maxOps' },
 				continuation: { type: "boolean", description: 'kind "open": true when this opens a continuation session of an existing chain' },
-				packages: { type: "array", items: { type: "string" }, description: 'kind "npm_ack": the packages the ack covers' }
+				packages: { type: "array", items: { type: "string" }, description: 'kind "npm_ack": the packages the ack covers' },
+				step: {
+					type: "string",
+					enum: ["open", "delete", "npm_ack"],
+					description: 'kind "batch": the one step type the approval covers, required'
+				},
+				items: {
+					type: "array",
+					minItems: 1,
+					description:
+						'kind "batch": the repos the approval covers, required and non-empty (at most scrub.batchMaxRepos). For step "open" each item may carry budgets (as for kind "open"); for step "npm_ack" each item needs packages.',
+					items: {
+						type: "object",
+						additionalProperties: false,
+						properties: {
+							owner: { type: "string", description: "the repo owner" },
+							repo: { type: "string", description: "the repo name" },
+							budgets: { type: "object", description: 'step "open": one non-negative integer per budget name, their sum ≤ maxOps' },
+							packages: { type: "array", items: { type: "string" }, description: 'step "npm_ack": the packages the ack covers, non-empty' }
+						},
+						required: ["owner", "repo"]
+					}
+				}
 			},
-			required: ["kind", "owner", "repo", "session", "scrubToken"]
+			required: ["kind", "session", "scrubToken"],
+			allOf: [
+				{
+					if: { properties: { kind: { const: "batch" } }, required: ["kind"] },
+					then: { required: ["scrubId", "step", "items"] },
+					else: { required: ["owner", "repo"] }
+				}
+			]
 		}
 	},
 	{
@@ -88,6 +129,65 @@ export const SCRUB_ACTIONS: readonly ScrubActionDecl[] = [
 			additionalProperties: false,
 			properties: { reservationId: { type: "string", description: "the id the reserve result showed" }, ...token },
 			required: ["reservationId", "scrubToken"]
+		}
+	},
+	{
+		action: "batch_approve",
+		budget: "reservation",
+		description:
+			"Consume a batch reservation and approve its step for every listed repo at once, with a single-use code from the gh-broker SCRUB entry. The broker re-checks every repo first; the result carries the grantId that batch_draw and batch_cancel take.",
+		schema: {
+			type: "object",
+			additionalProperties: false,
+			properties: {
+				reservationId: { type: "string", description: "the id the batch reserve result showed" },
+				otp: { type: "string", description: "one code from the gh-broker SCRUB entry, only for this call" },
+				session: {
+					type: "string",
+					description: "the exact session name the reserve was made with (the binding is connection + session + token)"
+				},
+				...token
+			},
+			required: ["reservationId", "otp", "session", "scrubToken"]
+		}
+	},
+	{
+		action: "batch_draw",
+		budget: null,
+		description:
+			"Run an approved batch's step for one repo, with no code. One call per repo; a repo already drawn is not run again. Needs the grant's own session name and scrub token.",
+		schema: {
+			type: "object",
+			additionalProperties: false,
+			properties: {
+				grantId: { type: "string", description: "the grant batch_approve returned" },
+				owner: { type: "string", description: "the owner of the repo to draw, as listed in the batch" },
+				repo: { type: "string", description: "the name of the repo to draw, as listed in the batch" },
+				session: { type: "string", description: "the session name the batch was approved for" },
+				...token
+			},
+			required: ["grantId", "owner", "repo", "session", "scrubToken"]
+		}
+	},
+	{
+		action: "batch_cancel",
+		budget: null,
+		description:
+			"Drop the repos of an approved batch that have not been drawn yet: the named ones, or all of them when items is left out. The grant ends once nothing in it is left to draw.",
+		schema: {
+			type: "object",
+			additionalProperties: false,
+			properties: {
+				grantId: { type: "string", description: "the grant batch_approve returned" },
+				session: { type: "string", description: "the session name the batch was approved for" },
+				items: {
+					type: "array",
+					items: { type: "string" },
+					description: "the repos to drop, as owner/repo names; leave out to drop every repo not yet drawn"
+				},
+				...token
+			},
+			required: ["grantId", "session", "scrubToken"]
 		}
 	},
 	{
