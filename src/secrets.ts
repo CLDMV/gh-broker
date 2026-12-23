@@ -16,6 +16,7 @@
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import type { Config, SecretStore } from "./types.ts";
+import { jsonProblem, readProblem } from "./core/json-file.ts";
 import { resolveSecretsPath } from "./paths.ts";
 import { ghcrCredRefs } from "./verbs/ghcr/config.ts";
 
@@ -152,12 +153,22 @@ function systemdCredsStore(config: Config): SecretStore {
 /** file provider: read tokens from a JSON `{ "<name>": "<token>" }` map. */
 function fileStore(config: Config): SecretStore {
 	const path = resolveSecretsPath(config.secrets?.path);
-	let raw: unknown;
+	let text = "";
+	let problem: string | undefined; // what to say; the parser's own message quotes the file and is never passed on
 	try {
-		raw = JSON.parse(readFileSync(path, "utf8"));
+		text = readFileSync(path, "utf8");
 	} catch (err) {
-		throw new Error(`secrets: cannot read/parse secrets file ${path}: ${(err as Error).message}`, { cause: err });
+		problem = readProblem(err);
 	}
+	let raw: unknown;
+	if (problem === undefined) {
+		try {
+			raw = JSON.parse(text);
+		} catch (err) {
+			problem = jsonProblem(text, err);
+		}
+	}
+	if (problem !== undefined) throw new Error(`secrets: cannot read/parse secrets file ${path}: ${problem}`);
 	if (typeof raw !== "object" || raw === null || Array.isArray(raw)) {
 		throw new Error(`secrets: ${path} must be a JSON object of { "<name>": "<token>" }`);
 	}
