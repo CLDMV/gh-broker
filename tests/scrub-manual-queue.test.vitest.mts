@@ -105,7 +105,7 @@ describe("a line goes into the queue with the change (#384)", () => {
 		await expect(r.run("waive", ["example-org/repo", "labels", "bug", "--reason", "a permission wall"])).resolves.toBe(0);
 		// The first save carries the change and the line together.
 		expect(saved[0]!.scrubs["scrub-1"]!.chains[0]!.phase).toBe("restored");
-		expect(saved[0]!.manual!.map((e) => e.line)).toEqual([
+		expect(saved[0]!.manual?.map((e) => e.line)).toEqual([
 			'example-org/repo: the restore of labels "bug" was waived BY ROOT: a permission wall'
 		]);
 		// With the broker stopped the line is then in manual.md and out of the queue.
