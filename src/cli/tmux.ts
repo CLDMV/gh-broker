@@ -151,7 +151,8 @@ export class TmuxTimeout extends Error {}
 
 /** Run one tmux command as the agent user against its server socket. */
 function tmux(server: TmuxServer, info: UserInfo, args: string[], exec: typeof run, hasCmd: typeof has): ReturnType<typeof run> {
-	const opts = { env: agentEnv(info), cwd: "/", timeout: TMUX_TIMEOUT_MS, allowFail: true };
+	// Runs in a session of its own, without a controlling terminal.
+	const opts = { env: agentEnv(info), cwd: "/", timeout: TMUX_TIMEOUT_MS, allowFail: true, detached: true };
 	// setpriv (by absolute path) keeps the agent's supplementary groups (a uid/gid spawn drops
 	// them, which breaks a -S socket reachable only through a group); without it, fall back to
 	// the uid/gid spawn.
