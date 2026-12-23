@@ -43,6 +43,11 @@ export interface CredentialPlanOptions {
 	existingFile: Record<string, string>;
 	/** an existing .cred's value, if any */
 	decrypt: (name: string) => string | null | undefined;
+	/**
+	 * The deployed config already uses systemd-creds: a `.cred` that exists wins over the same name in a
+	 * plaintext file left behind, which may be older (an `otp rotate` after the switch, say).
+	 */
+	credWins?: boolean;
 	/** whether this run creates `name` (the npm token) */
 	mints: (name: string) => boolean;
 	mint: (name: string) => Promise<string>;
@@ -121,7 +126,7 @@ export function credentialPlan(o: CredentialPlanOptions) {
 		for (const name of o.needed) {
 			const existed = io.exists(name);
 			// A plaintext entry (file → creds migration) or a new value re-encrypts; otherwise keep.
-			if (existed && !o.existingFile[name] && !replaces(name)) {
+			if (existed && (o.credWins || !o.existingFile[name]) && !replaces(name)) {
 				o.log(`  ${name}: existing systemd-creds kept`);
 				stored.push(name);
 				continue;
