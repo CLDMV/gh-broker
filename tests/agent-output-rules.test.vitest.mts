@@ -157,7 +157,7 @@ describe("source rules", () => {
 			expect(callsOf(files(), "snippet")).toBe(4);
 		});
 		it("counts calls by name", () => {
-			expect(callsOf([sampleFile("any-in-a-tag")], "line")).toBe(1);
+			expect(callsOf([sampleFile("any-in-a-tag")], "log")).toBe(1);
 			expect(callsOf([sampleFile("any-in-a-tag")], "typed")).toBe(0);
 		});
 	});

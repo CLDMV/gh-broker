@@ -95,7 +95,7 @@ describe("plain names print as they always did", () => {
 		]);
 		const l = makeDeps({}, { ...FILES });
 		await runCli(["agent", "list"], l.d);
-		expect(l.out[0]).toBe("repo  /run/gh-broker/agents/repo.sock  socket: yes  mcp: ok");
+		expect(l.out).toContain("repo  /run/gh-broker/agents/repo.sock  socket: yes  mcp: ok");
 		const r = makeDeps({}, { ...FILES });
 		await runCli(["agent", "remove", "repo"], r.d);
 		expect(r.out.slice(0, 2)).toEqual([

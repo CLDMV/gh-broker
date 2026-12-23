@@ -73,15 +73,17 @@ describe("loadSecretStore: a secrets file that doesn't parse", () => {
 	}
 
 	it("gives the code of a file that can't be read, not its message", () => {
-		mockRead.mockImplementation(() => {
+		// Once: a read that fails for every caller would also fail the test runner's own reads.
+		mockRead.mockImplementationOnce(() => {
 			throw Object.assign(new Error(`EACCES: permission denied, open '${SECRETS}' ${VALUE}`), { code: "EACCES" });
 		});
-		expect(() => loadSecretStore(config())).toThrow(`cannot read/parse secrets file ${SECRETS}: EACCES`);
+		let message = "";
 		try {
 			loadSecretStore(config());
 		} catch (err) {
-			expect((err as Error).message).not.toContain("MADEUP");
+			message = (err as Error).message;
 		}
+		expect(message).toBe(`secrets: cannot read/parse secrets file ${SECRETS}: EACCES`);
 	});
 });
 

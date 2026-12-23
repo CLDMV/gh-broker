@@ -26,7 +26,7 @@ import { fileURLToPath } from "node:url";
 import { connect as netConnect } from "node:net";
 import { CLI_PATH, parseGroups, parsePasswd } from "./agents.ts";
 import type { ConnectDeps } from "./connect.ts";
-import { line, Told } from "./clean.ts";
+import { line, shown, Told, why } from "./clean.ts";
 import { nodeFloorMin, NODE_LINK_DIR, type NodeSourceDeps } from "./system.ts";
 import { distBinMember, distTarballName, expectedSha, latestLts, sha256Hex, verifyExtracted, verifyTarball } from "./node-dist.ts";
 import { SEMVER } from "./upgrade.ts";
@@ -215,8 +215,8 @@ export function nodeSourceDeps(log: (m: string) => void): NodeSourceDeps {
 		// A candidate's version is read by running it (never from its path), at most 5s each.
 		version: (bin) => {
 			const r = spawnSync(bin, ["--version"], { encoding: "utf8", timeout: 5000 });
-			if (r.error) return Promise.reject(new Error(`${bin} --version: ${r.error.message}`));
-			if (r.status !== 0) return Promise.reject(new Error(`${bin} --version exited ${r.status ?? `on signal ${r.signal}`}`));
+			if (r.error) return Promise.reject(new Told(line`${shown(bin)} --version: ${why(r.error)}`));
+			if (r.status !== 0) return Promise.reject(new Told(line`${shown(bin)} --version exited ${r.status ?? "none"}`));
 			return Promise.resolve(r.stdout);
 		},
 		download: (dest) => downloadLatestLts(dest),

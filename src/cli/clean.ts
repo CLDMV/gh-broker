@@ -112,11 +112,12 @@ export function why(err: unknown): Line {
 
 /** An error whose message is already a {@link Line}: the agent files throw these, so what leaves them is printable. */
 export class Told extends Error {
-	/** The message, as the {@link Line} it is. */
-	readonly text: Line;
+	/** The message, as the {@link Line} it is (read from the message, so a renamed error reads as renamed). */
+	get text(): Line {
+		return this.message as Line;
+	}
 	constructor(message: Line, options?: ErrorOptions) {
 		super(message, options);
-		this.text = message;
 	}
 }
 

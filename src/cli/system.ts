@@ -216,13 +216,13 @@ export function nodeFloorMin(range: string): string {
 /** `v22.12.0` (or with surrounding whitespace) → `22.12.0`; anything else a node could print is rejected. */
 const normalizeVersion = (v: string): string => {
 	const m = /^v?(\d+\.\d+\.\d+)/.exec(v.trim());
-	if (!m) throw new Error(`not a node version: "${v}"`);
+	if (!m) throw new Error("not a node version");
 	return m[1]!;
 };
 
 const versionParts = (v: string): [number, number, number] => {
 	const m = /^v?(\d+)\.(\d+)\.(\d+)/.exec(v);
-	if (!m) throw new Error(`not a node version: "${v}"`);
+	if (!m) throw new Error("not a node version");
 	return [Number(m[1]!), Number(m[2]!), Number(m[3]!)];
 };
 const compareVersions = (a: string, b: string): number => {

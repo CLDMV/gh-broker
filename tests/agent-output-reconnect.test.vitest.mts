@@ -65,7 +65,12 @@ const OUTCOMES: Outcome[] = [
 	{
 		name: "a send that fails",
 		send: () => {
-			throw new Error(PADDED);
+			throw Object.assign(new Error(`EACCES: permission denied, open '${SOCK}'`), {
+				code: "EACCES",
+				errno: -13,
+				syscall: "open",
+				path: SOCK
+			});
 		}
 	},
 	{
