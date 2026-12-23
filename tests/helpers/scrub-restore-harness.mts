@@ -1,42 +1,40 @@
 /**
  *
  *	@Project: @cldmv/gh-broker
- *	@Filename: tests/scrub-restore-failure.test.vitest.mts
- *	@Date: 2026-12-02T00:00:00-08:00 (1796198400)
+ *	@Filename: tests/helpers/scrub-restore-harness.mts
+ *	@Date: 2026-12-23T00:00:00-08:00 (1798012800)
  *	@Author: Nate Corcoran <CLDMV>
  *	@Email: <Shinrai@users.noreply.github.com>
  *	-----
  *	@Last modified by: Nate Corcoran <CLDMV> (Shinrai@users.noreply.github.com)
- *	@Last modified time: 2026-12-08T23:49:39-08:00 (1796802579)
+ *	@Last modified time: 2026-12-23T00:00:00-08:00 (1798012800)
  *	-----
  *	@Copyright: Copyright (c) 2013-2026 Catalyzed Motivation Inc. All rights reserved.
  *
  */
 
 /**
- * Slice 5: the restore kinds, `restore_waive`, `secret_access`, `dispatch` (the onboarding
- * run and the release-notes entry), `settings_diff`, `finish`, the router guard, and the
- * root commands. Every GitHub-facing test uses payloads shaped like the docs, with the
- * docs URL cited in a comment.
+ * A service wired to a stubbed GitHub seam and a chain that has walked, with one item under
+ * each restore kind: enough to drive `settings_restore`, the waive and the completeness rule.
  */
 
-import { describe, it, expect, vi, beforeEach, afterEach, afterAll } from "vitest";
+import { vi } from "vitest";
 import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { ScrubService } from "../src/scrub/service.ts";
-import { ScrubStore, readScrubFile } from "../src/scrub/store.ts";
-import { hashToken } from "../src/scrub/reservations.ts";
-import { type ChainRecord, type ChainSnapshot, type ScrubState } from "../src/scrub/types.ts";
-import type { ScrubGithub } from "../src/scrub/github.ts";
-import type { Caller } from "../src/types.ts";
-import { responseFixture } from "./helpers/openapi-fixtures.mts";
+import { ScrubService } from "../../src/scrub/service.ts";
+import { ScrubStore, readScrubFile } from "../../src/scrub/store.ts";
+import { hashToken } from "../../src/scrub/reservations.ts";
+import { type ChainRecord, type ChainSnapshot, type ScrubState } from "../../src/scrub/types.ts";
+import type { ScrubGithub } from "../../src/scrub/github.ts";
+import type { Caller } from "../../src/types.ts";
+import { responseFixture } from "./openapi-fixtures.mts";
 
-const T0 = Date.parse("2026-12-01T10:00:00Z");
+export const T0 = Date.parse("2026-12-01T10:00:00Z");
 const ROOT = mkdtempSync(join(tmpdir(), "gh-broker-scrub-restore-"));
 let n = 0;
-const iso = (ms: number): string => new Date(ms).toISOString();
-const caller: Caller = { user: "repo", connection: "c1" };
+export const iso = (ms: number): string => new Date(ms).toISOString();
+export const caller: Caller = { user: "repo", connection: "c1" };
 
 const BUDGETS = {
 	transfersOut: 5,
@@ -57,8 +55,6 @@ const BUDGETS = {
 	dispatches: 5
 };
 
-/** A small snapshot with one item under each access kind — enough to drive the restore,
- * the waive and the completeness rule. */
 /** The spec-derived base shapes (GitHub's own OpenAPI description), modified per test. */
 const openapiFixtures = {
 	envDetail: responseFixture("/repos/{owner}/{repo}/environments/{environment_name}", "get"),
@@ -118,7 +114,7 @@ const snapshot = (): ChainSnapshot => ({
 	orgSecretAccess: { actions: ["DEPLOY_TOKEN"], dependabot: [], variables: ["ORG_VAR"] }
 });
 
-const chain = (over: Partial<ChainRecord> = {}): ChainRecord => ({
+export const chain = (over: Partial<ChainRecord> = {}): ChainRecord => ({
 	oldId: 11,
 	oldName: "example-org/repo",
 	newId: 42,
@@ -152,7 +148,7 @@ const chain = (over: Partial<ChainRecord> = {}): ChainRecord => ({
 	...over
 });
 
-const scrubFixture = (chains: ChainRecord[]): ScrubState => ({
+export const scrubFixture = (chains: ChainRecord[]): ScrubState => ({
 	version: 1,
 	clockFloorMs: T0,
 	cooldownUntilMs: 0,
@@ -168,7 +164,7 @@ const scrubFixture = (chains: ChainRecord[]): ScrubState => ({
 });
 
 /** The service's GitHub seam, stubbed for the slice-5 actions. */
-function githubMock(over: Partial<ScrubGithub> = {}): ScrubGithub {
+export function githubMock(over: Partial<ScrubGithub> = {}): ScrubGithub {
 	const base: ScrubGithub = {
 		identity: vi.fn(async () => ({ id: 42, fullName: "example-org/repo" })),
 		maxIssueNumber: vi.fn(async () => 7),
@@ -282,7 +278,7 @@ class CountingPacer {
 	}
 }
 
-function harness(
+export function restoreHarness(
 	seedState: ScrubState | undefined = scrubFixture([chain()]),
 	gh: Partial<ScrubGithub> = {},
 	dispatch: unknown[] = [],
@@ -331,32 +327,9 @@ function harness(
 	return { dir, statePath, clock, store, github, service, call, readState, manual };
 }
 
-const actionArgs = (over: Record<string, unknown> = {}): Record<string, unknown> => ({ scrubToken: "tok-1", ...over });
+export const actionArgs = (over: Record<string, unknown> = {}): Record<string, unknown> => ({ scrubToken: "tok-1", ...over });
 
-beforeEach(() => {
-	vi.spyOn(console, "log").mockImplementation(() => {});
-	vi.spyOn(console, "error").mockImplementation(() => {});
-});
-afterEach(() => {
-	vi.restoreAllMocks();
-});
-afterAll(() => {
+/** Removes the folders the harness made. */
+export function cleanRestoreDirs(): void {
 	rmSync(ROOT, { recursive: true, force: true });
-});
-
-describe("settings_restore that fails halfway (#384)", () => {
-	it("keeps what was applied and every line written so far, and the failure still comes back", async () => {
-		const h = harness(scrubFixture([chain()]), {
-			listVariables: vi.fn(async () => {
-				throw Object.assign(new Error("Server Error"), { status: 500 });
-			})
-		});
-		// The webhook is recreated first (its line says the secret is not restored); then the
-		// variables read fails with a 500, which is neither a recorded item failure nor a refund.
-		await expect(h.call(actionArgs({ action: "settings_restore", kinds: ["webhooks", "variables"] }))).rejects.toThrow(/Server Error/);
-		expect(h.github.createWebhook).toHaveBeenCalledTimes(1);
-		expect(h.readState().scrubs["scrub-1"]!.chains[0]!.restoreKinds.webhooks).toEqual(["9@hooks.example.com"]);
-		expect(h.manual()).toContain("stays INACTIVE");
-		expect(h.readState().manual).toBeUndefined();
-	});
-});
+}
