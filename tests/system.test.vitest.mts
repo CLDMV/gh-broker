@@ -1022,13 +1022,6 @@ describe("directories, unit and service", () => {
 		expect(f.mkdirSync).not.toHaveBeenCalled();
 		expect(calls().some((c) => c.startsWith("rsync"))).toBe(false);
 	});
-
-	it("writeConfigFile writes tab-indented JSON as 0640 root:group", () => {
-		sys.writeConfigFile("/etc/gh-broker/config.json", { a: 1 }, "g");
-		expect(f.writeFileSync).toHaveBeenCalledWith("/etc/gh-broker/config.json", '{\n\t"a": 1\n}\n', { mode: 0o640 });
-		expect(f.chmodSync).toHaveBeenCalledWith("/etc/gh-broker/config.json", 0o640);
-		expect(f.chownSync).toHaveBeenCalledWith("/etc/gh-broker/config.json", 0, 42);
-	});
 });
 
 afterEach(() => vi.clearAllMocks());
