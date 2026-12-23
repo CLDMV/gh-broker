@@ -64,6 +64,7 @@ import { minimizeComment, type MinimizeCommentInput } from "../verbs/minimize_co
 import { deleteBranch, type DeleteBranchInput } from "../verbs/delete_branch.ts";
 import { dismissAlert, type DismissAlertInput } from "../verbs/dismiss_alert.ts";
 import { NpmRegistry } from "../verbs/npm-registry.ts";
+import { applyExact, checkExactArgs } from "./verbs/issue-read-exact.ts";
 import { MANIFEST } from "./manifest.ts";
 import { mergePullRequestWithRecovery, type MergeRecoveryOptions } from "./verbs/merge-recovery.ts";
 // The recovery options ride the public seams below (RouteDeps.merge.recovery), so the
@@ -335,6 +336,12 @@ export async function dispatchCall(
 			if (paced > 0 && notes) notes.paced = paced;
 		}
 	}
+	if (tool === "issue_read" && !rule.custom && !rule.augment && args.exact !== undefined && args.exact !== false) {
+		// Without augment the option would go upstream and come back as cleaned text with no error.
+		throw new Error(
+			'issue_read: "exact" is not enabled on this broker; set "augment": true on the issue_read entry in config.tools (config.example.json shows it) and restart gh-broker; `sudo gh-broker upgrade` adds the setting without a hand edit'
+		);
+	}
 	return rule.custom
 		? dispatchCustom(deps, tool, args, owner, token, person)
 		: rule.augment
@@ -537,8 +544,9 @@ function makeJobLogsFetcher(upstream: Upstream, owner: string, repo: string, tok
  * Forwards to the hosted MCP like a plain proxy, then post-processes the result.
  * gh-broker presents its own MCP contract — a proxied tool's response is not
  * required to match the hosted MCP's shape verbatim (see [[broker-owns-its-mcp-contract]]
- * in project memory). `ciVerbosity`/`logLines` are gh-broker's own extension
- * params, stripped before forwarding since the upstream schema doesn't know them.
+ * in project memory). `ciVerbosity`/`logLines` (and `issue_read`'s `exact`) are
+ * gh-broker's own extension params, stripped before forwarding since the upstream
+ * schema doesn't know them.
  *
  * Opt-in only: with no `ciVerbosity`, this is byte-identical to a plain forward —
  * augmenting every `pull_request_read` call by default would add an unrequested
@@ -558,6 +566,17 @@ export async function dispatchAugmented(
 	write?: boolean
 ): Promise<CallToolResult> {
 	switch (tool) {
+		case "issue_read": {
+			// The opt-in "exact" option (issue #362): exact title/body/comment text from the REST
+			// API in place of the hosted MCP's cleaned text. Without it (or false) this is a
+			// plain forward with no extra call. Refusals happen before anything is forwarded.
+			const { exact, ...upstreamArgs } = args;
+			if (exact === undefined || exact === false)
+				return forwardCall(deps.upstream, tool, upstreamArgs, token, deps.signal, deps.timeoutMs, write);
+			const issueNumber = checkExactArgs(upstreamArgs, exact);
+			const result = await forwardCall(deps.upstream, tool, upstreamArgs, token, deps.signal, deps.timeoutMs, write);
+			return applyExact(client(deps, token), owner, String(upstreamArgs.repo), issueNumber, String(upstreamArgs.method), result);
+		}
 		case "pull_request_read": {
 			const { ciVerbosity, logLines, ...upstreamArgs } = args as Record<string, unknown> & { ciVerbosity?: number; logLines?: number };
 			const result = await forwardCall(deps.upstream, tool, upstreamArgs, token, deps.signal, deps.timeoutMs, write);
