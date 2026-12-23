@@ -34,6 +34,8 @@ export interface StoreSecretsIo {
 	encrypt(name: string, value: string): void;
 	/** The decrypted value of a `.cred`, or null if it can't be read. */
 	decrypt(name: string): string | null;
+	/** Sync the credentials folder, so the renamed `.cred` files survive a power cut. */
+	syncCreds(): void;
 	writeDropin(names: string[]): void;
 	writeSecrets(tokens: Record<string, string>): void;
 	/** Writes the config that names the backend. */
@@ -78,6 +80,7 @@ export async function storeSecrets({
 					`the encrypted credential "${name}" doesn't decrypt to the value that was stored; nothing was removed. Run the installer again.`
 				);
 		}
+		io.syncCreds(); // the credentials are on disk before the config or the plaintext file changes
 		io.writeDropin(stored);
 		io.writeConfig();
 		// Only now that the config names systemd-creds: leftovers, then the plaintext file, which would

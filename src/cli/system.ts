@@ -34,7 +34,7 @@ import {
 } from "node:fs";
 import { join, dirname } from "node:path";
 import { NODE_PATH } from "./agents.ts";
-import { writeFileFollowingLink, type FollowIo } from "../write-all.ts";
+import { fsyncPath, writeFileFollowingLink, type FollowIo } from "../write-all.ts";
 import { copyRuntimeDeps, runtimeDepDirs } from "./runtime-deps.ts";
 
 /** The directory the broker's node (NODE_PATH) lives in: root:root 0755, never service-user-owned. */
@@ -167,12 +167,19 @@ export function systemdCredsEncrypt(name: string, plaintext: string, credFile: s
 
 /**
  * Encrypt a token into `<credFile>.new` and rename it over the `.cred`, so a failed encrypt
- * leaves the old credential and the one in the drop-in whole.
+ * leaves the old credential and the one in the drop-in whole. The folder is synced by the caller
+ * once all credentials are in place.
  */
 export function systemdCredsReplace(name: string, plaintext: string, credFile: string): void {
 	const next = `${credFile}.new`;
 	rmSync(next, { force: true });
-	systemdCredsEncrypt(name, plaintext, next);
+	try {
+		systemdCredsEncrypt(name, plaintext, next);
+		fsyncPath(next); // on disk before it replaces the old one
+	} catch (err) {
+		rmSync(next, { force: true });
+		throw err;
+	}
 	renameSync(next, credFile);
 }
 

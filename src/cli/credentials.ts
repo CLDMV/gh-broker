@@ -58,6 +58,15 @@ export interface CredentialPlanOptions {
 	log: (m: string) => void;
 }
 
+/**
+ * Whether the deployed config puts the credentials in systemd-creds. A config that names no
+ * provider means systemd-creds to the daemon; no config (a first install) means nothing is stored.
+ */
+export function deployedUsesSystemdCreds(config: { secrets?: { provider?: string } } | null): boolean {
+	if (!config) return false;
+	return (config.secrets?.provider ?? "systemd-creds") === "systemd-creds";
+}
+
 export function credentialPlan(o: CredentialPlanOptions) {
 	const unknown = Object.keys(o.cliSecrets).filter((n) => !o.needed.includes(n));
 	if (unknown.length)
@@ -83,6 +92,14 @@ export function credentialPlan(o: CredentialPlanOptions) {
 					`creating the npm token needs a browser login and prompts — run interactively, or supply an existing token via --secret, --secrets-file or env ${envSecretKey(name)}`
 				);
 			return o.mint(name);
+		}
+		// A deployed config that uses systemd-creds makes the `.cred` the newer copy.
+		if (o.credWins) {
+			const dec = o.decrypt(name);
+			if (dec) {
+				o.log(`  ${name}: migrated from systemd-creds`);
+				return dec;
+			}
 		}
 		const fromFile = o.existingFile[name];
 		if (typeof fromFile === "string" && fromFile) return fromFile;
@@ -126,7 +143,10 @@ export function credentialPlan(o: CredentialPlanOptions) {
 		for (const name of o.needed) {
 			const existed = io.exists(name);
 			// A plaintext entry (file → creds migration) or a new value re-encrypts; otherwise keep.
-			if (existed && (o.credWins || !o.existingFile[name]) && !replaces(name)) {
+			// With systemd-creds in force a `.cred` that decrypts is the newer copy; one that doesn't is
+			// replaced from the plaintext value, which may be the last copy.
+			const keep = !o.existingFile[name] || (o.credWins === true && Boolean(o.decrypt(name)));
+			if (existed && keep && !replaces(name)) {
 				o.log(`  ${name}: existing systemd-creds kept`);
 				stored.push(name);
 				continue;
@@ -149,6 +169,13 @@ export function credentialPlan(o: CredentialPlanOptions) {
 	/** file backend: the token map to write. */
 	const storeFile = async (): Promise<Record<string, string>> => {
 		const tokens: Record<string, string> = { ...o.existingFile };
+		if (o.credWins) {
+			// systemd-creds is in force: its values are newer than a plaintext file left behind.
+			for (const name of o.needed) {
+				const dec = replaces(name) ? undefined : o.decrypt(name);
+				if (dec) tokens[name] = dec;
+			}
+		}
 		for (const name of o.needed) {
 			if (tokens[name] && !replaces(name)) continue;
 			const had = Boolean(tokens[name]);

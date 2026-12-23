@@ -83,9 +83,9 @@ import {
 import { parseArgs, envSecretKey, type InstallArgs } from "./install-args.ts";
 import { SCRUB_ENTRY, generateSeed, seedCredName, seedExists, showSeed, writeFileAtomic } from "./otp.ts";
 import { scrubSeedCredName } from "./otp-cli.ts";
-import { credentialPlan } from "./credentials.ts";
+import { credentialPlan, deployedUsesSystemdCreds } from "./credentials.ts";
 import { storeSecrets } from "./store-secrets.ts";
-import { removeLeftoverTemps, resolveWriteTarget } from "../write-all.ts";
+import { removeLeftoverTemps, resolveWriteTarget, syncDirSync } from "../write-all.ts";
 import { createNpmToken } from "./npm-setup.ts";
 import { hostname } from "node:os";
 import {
@@ -513,7 +513,7 @@ async function runInstall(argv: string[]): Promise<void> {
 			},
 			env: process.env,
 			existingFile,
-			credWins: current?.secrets?.provider === "systemd-creds",
+			credWins: deployedUsesSystemdCreds(current),
 			decrypt: (name) => trySystemdCredDecrypt(name, join(credsDir, `${name}.cred`)),
 			mints: (name) => name === npmTokenName && npmMint,
 			mint: async (name) => {
@@ -550,6 +550,7 @@ async function runInstall(argv: string[]): Promise<void> {
 				credExists: (name) => existsSync(join(credsDir, `${name}.cred`)),
 				encrypt: (name, value) => systemdCredsReplace(name, value, join(credsDir, `${name}.cred`)),
 				decrypt: (name) => trySystemdCredDecrypt(name, join(credsDir, `${name}.cred`)),
+				syncCreds: () => syncDirSync(credsDir),
 				writeDropin: (names) => writeCredsDropin(names, credsDir),
 				writeSecrets: (tokens) => writeSecretsFile(paths.secrets, tokens, { gid: requireGid(SVC_GROUP) }),
 				writeConfig: () => writeConfigFile(paths.config, merged, SVC_GROUP),

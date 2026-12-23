@@ -105,8 +105,18 @@ export function writeFileAtomic(
 	}
 }
 
+/** fsync a file by path, so what was written to it is on disk before it is renamed or relied on. */
+export function fsyncPath(path: string): void {
+	const fd = openSync(path, "r");
+	try {
+		fsyncSync(fd);
+	} finally {
+		closeSync(fd);
+	}
+}
+
 /** fsync the directory so the rename itself is durable. Best-effort, like the stores'. */
-function syncDirSync(dir: string): void {
+export function syncDirSync(dir: string): void {
 	try {
 		const fd = openSync(dir, "r");
 		try {
@@ -173,6 +183,7 @@ export function writeFileFollowingLink(
 	{ trustedUid, ...io }: FollowIo = {}
 ): void {
 	const target = resolveWriteTarget(path, trustedUid);
+	io = { syncDir: true, ...io }; // the rename itself must survive a power cut
 	try {
 		writeFileAtomic(target, text, owner, io);
 	} catch (err) {
