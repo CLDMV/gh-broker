@@ -36,6 +36,116 @@ import { errStatus } from "../scrub/narrow.ts";
 import { mergeMarkerContent, restoreCompleteOf } from "../scrub/service.ts";
 import { emptyScrubState, type ChainRecord, type HaltRecord, type ScrubState } from "../scrub/types.ts";
 
+/** What each scrub command takes: how many words, which flags take a value, which are switches. */
+const COMMAND_FORMS: Record<string, { words: number; values: string[]; switches: string[]; usage: string; summary: string }> = {
+	reset: {
+		words: 0,
+		values: [],
+		switches: [],
+		usage: "reset",
+		summary: "Move the scrub state aside and start fresh (a fresh cooldown runs)."
+	},
+	import: {
+		words: 1,
+		values: [],
+		switches: [],
+		usage: "import <file>",
+		summary: "Restore a moved-aside scrub state file (a fresh cooldown runs)."
+	},
+	resume: {
+		words: 1,
+		values: [],
+		switches: ["--accept-shift", "--after-squat", "--after-batch"],
+		usage: "resume <chain> --accept-shift | --after-squat | --after-batch",
+		summary: "Clear a halted chain's halt (--after-batch lifts only the batch halts)."
+	},
+	resolve: {
+		words: 2,
+		values: ["--adopted"],
+		switches: ["--not-transferred"],
+		usage: "resolve <chain> <record> --adopted <node id> | --not-transferred   (or: resolve <chain> claim)",
+		summary: "Settle a pending transfer record; `resolve <chain> claim` clears a wedging claim."
+	},
+	waive: {
+		words: 3,
+		values: ["--reason"],
+		switches: [],
+		usage: "waive <chain> <kind> <item> --reason <text>",
+		summary: "Waive a restore item that failed with a 403, a mapping failure or a protected environment (quote the reason)."
+	},
+	"lock-clear": {
+		words: 1,
+		values: [],
+		switches: [],
+		usage: "lock-clear <scrubId>",
+		summary: "Clear a holding lock a dead scrub left behind (refused while holding has issues)."
+	},
+	retire: {
+		words: 1,
+		values: [],
+		switches: [],
+		usage: "retire <chain>",
+		summary: "Abandon a scrub cycle: the chain goes to aborted, the guard lifts."
+	},
+	"show-archive": { words: 1, values: [], switches: [], usage: "show-archive <chain>", summary: "Print the chain's issue archive." },
+	"show-snapshot": {
+		words: 1,
+		values: [],
+		switches: [],
+		usage: "show-snapshot <chain>",
+		summary: "Print the chain's settings snapshot (kinds only, no values)."
+	},
+	"batch-revoke": { words: 1, values: [], switches: [], usage: "batch-revoke <grantId>", summary: "End one batch grant." }
+};
+
+/** The usage text `scrub <command> --help` prints (nothing else runs). */
+export function scrubHelp(command: string): string {
+	const form = COMMAND_FORMS[command];
+	return form ? `Usage: sudo gh-broker scrub ${form.usage}\n\n${form.summary}` : `gh-broker: unknown scrub command "${command}"`;
+}
+
+/** What parseArgs returns: the command's words and flag values, in whatever order they were typed. */
+interface ParsedArgs {
+	words: string[];
+	values: Record<string, string>;
+	switches: Set<string>;
+}
+
+/**
+ * Parse a scrub command's arguments, before it reads or writes anything. Refused: a flag it
+ * doesn't know, a flag given twice, a flag that needs a value and has none (no next
+ * argument, an empty one, or one that is another flag; `--adopted` takes a node id, which
+ * never starts with `-`), and words beyond the command's own. The result is the only thing
+ * a command reads its arguments from: a flag's value is never one of its words, and the
+ * flags may come before or after them. A command's missing words keep their own messages.
+ */
+function parseArgs(command: string, rest: string[]): ParsedArgs {
+	const form = COMMAND_FORMS[command];
+	const parsed: ParsedArgs = { words: [], values: {}, switches: new Set() };
+	if (!form) return parsed;
+	const usage = `usage: sudo gh-broker scrub ${form.usage}`;
+	for (let i = 0; i < rest.length; i++) {
+		const arg = rest[i]!;
+		if (!arg.startsWith("-")) {
+			if (parsed.words.length >= form.words) throw new Error(`unexpected extra argument "${arg}" — ${usage}`);
+			parsed.words.push(arg);
+			continue;
+		}
+		const takesValue = form.values.includes(arg);
+		if (!takesValue && !form.switches.includes(arg)) throw new Error(`unknown flag "${arg}" — ${usage}`);
+		if (arg in parsed.values || parsed.switches.has(arg)) throw new Error(`${arg} was given twice — ${usage}`);
+		if (!takesValue) {
+			parsed.switches.add(arg);
+			continue;
+		}
+		const value = rest[++i];
+		if (value === undefined || value.trim() === "" || value.startsWith("--") || (arg === "--adopted" && value.startsWith("-")))
+			throw new Error(`${arg} needs a value — ${usage}`);
+		parsed.values[arg] = value;
+	}
+	return parsed;
+}
+
 /**
  * `sudo gh-broker scrub resume <chain> --accept-shift | --after-squat` (design #291 §4c,
  * Halt and resume): the only recovery after the delete. --accept-shift applies the halt's
@@ -45,10 +155,11 @@ import { emptyScrubState, type ChainRecord, type HaltRecord, type ScrubState } f
  * halt once a human has removed the squatter. Either way the mapping goes to manual.md.
  */
 async function resume(rest: string[], config: ConfigLayer, d: ScrubDeps): Promise<number> {
-	const chainName = rest.find((a) => !a.startsWith("-"));
-	const acceptShift = rest.includes("--accept-shift");
-	const afterSquat = rest.includes("--after-squat");
-	const afterBatch = rest.includes("--after-batch");
+	const args = parseArgs("resume", rest);
+	const chainName = args.words[0];
+	const acceptShift = args.switches.has("--accept-shift");
+	const afterSquat = args.switches.has("--after-squat");
+	const afterBatch = args.switches.has("--after-batch");
 	const modes = [acceptShift, afterSquat, afterBatch].filter(Boolean).length;
 	if (!chainName || modes !== 1)
 		throw new Error("name the chain and one mode: sudo gh-broker scrub resume <chain> --accept-shift | --after-squat | --after-batch");
@@ -214,17 +325,17 @@ async function resume(rest: string[], config: ConfigLayer, d: ScrubDeps): Promis
  * repo). The walk continues on the next action.
  */
 function resolve(rest: string[], config: ConfigLayer, d: ScrubDeps): number {
-	const positional = rest.filter((a) => !a.startsWith("--"));
-	const chainName = positional[0];
-	const record = positional[1];
-	const adoptedAt = rest.indexOf("--adopted");
-	const adopted = adoptedAt >= 0 ? rest[adoptedAt + 1] : undefined;
-	const notTransferred = rest.includes("--not-transferred");
+	const args = parseArgs("resolve", rest);
+	const [chainName, record] = args.words;
+	const adopted = args.values["--adopted"];
+	const notTransferred = args.switches.has("--not-transferred");
 	if (!chainName || !record || (record !== "claim" && !adopted && !notTransferred))
 		throw new Error(
 			"name the chain and the record, and one outcome: sudo gh-broker scrub resolve <chain> <record> --adopted <node id> | --not-transferred (or `resolve <chain> claim` to clear a wedging claim)"
 		);
-	if (record !== "claim" && adopted && notTransferred) throw new Error("give one outcome: --adopted <node id> or --not-transferred");
+	if (adopted && notTransferred) throw new Error("give one outcome: --adopted <node id> or --not-transferred");
+	if (record === "claim" && (adopted || notTransferred))
+		throw new Error("`resolve <chain> claim` clears a claim and takes no outcome flag: drop --adopted / --not-transferred");
 	const path = scrubStatePath(config);
 	const seen = fileSignature(path);
 	const reading = d.readStore(path);
@@ -265,7 +376,7 @@ function resolve(rest: string[], config: ConfigLayer, d: ScrubDeps): number {
 
 /** `sudo gh-broker scrub show-archive <chain>`: print the chain's issue archive (root reads it). */
 function showArchive(rest: string[], config: ConfigLayer, d: ScrubDeps): number {
-	const chainName = rest.find((a) => !a.startsWith("-"));
+	const chainName = parseArgs("show-archive", rest).words[0];
 	if (!chainName) throw new Error("name the chain: sudo gh-broker scrub show-archive <chain>");
 	d.log(d.readArchive(archiveFilePath(config, chainName)));
 	return 0;
@@ -274,7 +385,7 @@ function showArchive(rest: string[], config: ConfigLayer, d: ScrubDeps): number 
 /** `sudo gh-broker scrub show-snapshot <chain>`: print the chain's snapshot kinds (root
  * reads the 0600 store, so values are root's to see; the audit never sees them). */
 function showSnapshot(rest: string[], config: ConfigLayer, d: ScrubDeps): number {
-	const chainName = rest.find((a) => !a.startsWith("-"));
+	const chainName = parseArgs("show-snapshot", rest).words[0];
 	if (!chainName) throw new Error("name the chain: sudo gh-broker scrub show-snapshot <chain>");
 	const path = scrubStatePath(config);
 	const reading = d.readStore(path);
@@ -306,7 +417,7 @@ function showSnapshot(rest: string[], config: ConfigLayer, d: ScrubDeps): number
  * in-holding records are a first gate). The command is async because the check is a live
  * GitHub read. */
 export async function lockClearCommand(rest: string[], config: ConfigLayer, d: ScrubDeps): Promise<number> {
-	const scrubId = rest.find((a) => !a.startsWith("-"));
+	const scrubId = parseArgs("lock-clear", rest).words[0];
 	if (!scrubId) throw new Error("name the scrub: sudo gh-broker scrub lock-clear <scrubId>");
 	const path = scrubStatePath(config);
 	const reading = d.readStore(path);
@@ -344,7 +455,7 @@ export async function lockClearCommand(rest: string[], config: ConfigLayer, d: S
 /** `sudo gh-broker scrub retire <chain>`: abandon a scrub cycle — the chain goes to
  * aborted, the guard lifts, and the holding issues stay for a later cycle. */
 function retire(rest: string[], config: ConfigLayer, d: ScrubDeps): number {
-	const chainName = rest.find((a) => !a.startsWith("-"));
+	const chainName = parseArgs("retire", rest).words[0];
 	if (!chainName) throw new Error("name the chain: sudo gh-broker scrub retire <chain>");
 	const path = scrubStatePath(config);
 	const seen = fileSignature(path);
@@ -383,11 +494,10 @@ function retire(rest: string[], config: ConfigLayer, d: ScrubDeps): number {
  * misconfigured PAT cannot waive away access). The waive is recorded on the chain,
  * listed in manual.md, and `finish` treats it like any other waived item. */
 export async function waive(rest: string[], config: ConfigLayer, d: ScrubDeps): Promise<number> {
-	const positional = rest.filter((a) => !a.startsWith("--"));
-	const reasonIndex = rest.indexOf("--reason");
-	const reason = reasonIndex >= 0 ? rest[reasonIndex + 1] : undefined;
-	if (positional.length < 3 || !reason) throw new Error("usage: sudo gh-broker scrub waive <chain> <kind> <item> --reason <text>");
-	const [chainName, kind, item] = positional as [string, string, string];
+	const args = parseArgs("waive", rest);
+	const reason = args.values["--reason"];
+	if (args.words.length < 3 || !reason) throw new Error("usage: sudo gh-broker scrub waive <chain> <kind> <item> --reason <text>");
+	const [chainName, kind, item] = args.words as [string, string, string];
 	const path = scrubStatePath(config);
 	const seen = fileSignature(path);
 	const reading = d.readStore(path);
@@ -537,7 +647,10 @@ export interface ScrubDeps {
 
 /** Run one `scrub` subcommand. Returns the exit code; throws on a failure the dispatcher reports. */
 export async function scrubCommand(command: string, rest: string[], config: ConfigLayer, d: ScrubDeps): Promise<number> {
-	if (command === "reset") return reset(config, d);
+	if (command === "reset") {
+		parseArgs("reset", rest);
+		return reset(config, d);
+	}
 	if (command === "import") return importStore(config, rest, d);
 	if (command === "resume") return resume(rest, config, d);
 	if (command === "batch-revoke") return batchRevoke(rest, config, d);
@@ -602,7 +715,7 @@ function reset(config: ConfigLayer, d: ScrubDeps): number {
 
 /** `sudo gh-broker scrub batch-revoke <grantId>` (design #291 §3c): end one batch grant. */
 function batchRevoke(rest: string[], config: ConfigLayer, d: ScrubDeps): number {
-	const grantId = rest.find((a) => !a.startsWith("-"));
+	const grantId = parseArgs("batch-revoke", rest).words[0];
 	if (!grantId) throw new Error("name the grant: sudo gh-broker scrub batch-revoke <grantId>");
 	const path = scrubStatePath(config);
 	const seen = fileSignature(path);
@@ -624,7 +737,7 @@ function batchRevoke(rest: string[], config: ConfigLayer, d: ScrubDeps): number 
 
 /** `sudo gh-broker scrub import <file>`: restore a store file, start a cooldown. */
 function importStore(config: ConfigLayer, rest: string[], d: ScrubDeps): number {
-	const from = rest.find((a) => !a.startsWith("-"));
+	const from = parseArgs("import", rest).words[0];
 	if (!from) throw new Error("name the store file to import: sudo gh-broker scrub import <file>");
 	const now = d.now();
 	const path = scrubStatePath(config);
