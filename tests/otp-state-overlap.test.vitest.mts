@@ -162,6 +162,7 @@ describe("a root command and the daemon writing the OTP state at the same moment
 		const { d } = rootDeps({
 			// Called between the command's read and its write: the daemon's whole call runs here.
 			sudoUser: () => {
+				if (result) return "admin"; // the journal entry asks too, after the lock is released: only the first call counts
 				const started = Date.now();
 				const r = spawnSync(
 					process.execPath,

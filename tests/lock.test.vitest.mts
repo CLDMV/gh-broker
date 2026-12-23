@@ -178,6 +178,14 @@ describe("withLock", () => {
 		expect(work).not.toHaveBeenCalled();
 	});
 
+	it("refuses, and doesn't run the work, when the tries run out beside a live holder", () => {
+		plant(`${LIVE}:held`);
+		const work = vi.fn();
+		const r = withLock(path, 60_000, work); // longer than the tries last
+		expect(r.busy).toBe(true);
+		expect(work).not.toHaveBeenCalled();
+	}, 30_000);
+
 	it("only removes a lock that is still its own, and the work can tell it lost it", () => {
 		const r = withLock(path, 0, (l) => {
 			rmSync(lock);
