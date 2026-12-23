@@ -306,7 +306,7 @@ describe("the open draw reads holding last, right before the compare-and-set", (
 		const h = harness({ chains: [], grants: [openGrant()] });
 		(h.github.destructionSet as Mock).mockResolvedValue(READ_SET({ unread: { wiki: "got no has_wiki flag from the repository" } }));
 		await expect(draw(h)).rejects.toThrow(
-			/the destruction read got no has_wiki flag from the repository — wiki is unknown, so the set cannot be compared/
+			/example-org\/repo's destruction read got no has_wiki flag from the repository — wiki is unknown, so the set cannot be compared/
 		);
 	});
 });
@@ -361,12 +361,17 @@ describe("what the delete draw and repo_delete say and spend when a read fails",
 		const h = harness();
 		await h.call({ action: "reserve", kind: "delete", owner: "example-org", repo: "repo", ...ARGS });
 		const reservationId = h.readState().reservation!.id;
-		(h.github[verb as "identity"] as Mock).mockRejectedValue(new Error("read down"));
+		(h.github[verb as "identity"] as Mock).mockRejectedValueOnce(new Error("read down"));
 		await expect(h.call({ action: "repo_delete", reservationId, ...CONSUME })).rejects.toThrow(
 			new RegExp(`repo_delete: ${what} could not be read \\(read down\\)\\. The reservation is still pending and nothing was spent`)
 		);
 		expect(h.readState().reservation?.id).toBe(reservationId);
 		expect(h.github.repoDelete).not.toHaveBeenCalled();
+		expect(h.gate.authorizeOnce).not.toHaveBeenCalled();
+		// The same call again, with the same reservation, goes through, and the code is spent once.
+		await expect(h.call({ action: "repo_delete", reservationId, ...CONSUME })).resolves.toBeTruthy();
+		expect(h.gate.authorizeOnce).toHaveBeenCalledTimes(1);
+		expect(h.github.repoDelete).toHaveBeenCalledTimes(1);
 	});
 
 	it("lock_release's refusal names root's lock-clear", async () => {
