@@ -50,6 +50,8 @@ Three independent gates, each verifiable:
 2. **Socket** — `0660 gh-broker:gh-broker-agent-<user>`, one per agent. The agent is in its own group, so it can `connect()` to its socket and no other; a user outside the group cannot. The socket speaks MCP frames only — no credential material is ever written to it.
 3. **Process** — the broker runs under the hardened unit (`ProtectHome`, `ProtectSystem=strict`, `PrivateTmp`, `NoNewPrivileges`, restricted syscalls). A separate user can't `ptrace` it or read `/proc/<pid>/environ`, so the in-memory token isn't reachable that way either.
 
+The agent commands (`agent add`, `sync`, `list`, `remove` and `reconnect`) print an agent's folder, file and session names only when they are plain, and show `(name not shown)` otherwise. To find such a name, `sudo ls -Ab ~<user>` lists the names in the user's home with everything unusual escaped.
+
 ## The OTP gate depends on the same split
 
 The OTP gate for risky tools only means something because of this boundary. The agent passes the code, but it can only get one from you: the seed sits in the token store, out of its reach, and a code is valid for 30 seconds. After repeated bad codes the broker hard-locks, and the only thing that clears the lock is `sudo gh-broker otp unlock` on the host. The agent has no sudo, so it can't clear its own lock; a locked agent can only tell you what happened and which command to run. Giving the agent sudo, or putting it in the `gh-broker` group, would let it read the seed or edit the state file and defeat the gate along with everything else.
