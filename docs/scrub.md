@@ -142,6 +142,8 @@ Scrubbing many repositories one at a time takes at least two codes each. A batch
 
 `batch_cancel` drops some or all of the repositories a grant has left.
 
+The reserve text states the grant's real length (for example `20 min` or `1 h 30 min`, not a rounded hour count) and a latest end time: the reservation's expiry plus the grant window. It assumes the code is given before the reservation expires, since the window starts when the code is spent.
+
 **Run the repositories one after another.** Scrub's other actions work on whichever chain has a live session, and refuse if there are two. So approve the lists at the start, then draw one repository's `open`, work through that chain to `finish`, and only then draw the next. A `delete` list can be approved before any chain has started, because each repository's phase is checked when it's drawn.
 
 **What a grant can't do.** It covers one step only, so an approved `open` list never allows a delete. Nothing can be added to it and its time can't be extended. It works only on the connection and session that approved it, so a reconnect or a broker restart ends it, and the repositories left need a new approval.
@@ -165,6 +167,8 @@ The agent does the driving; three things stay with the user:
 3. **Work the `manual.md` checklist** after the chain finishes (see below).
 
 The first lines of a `reserve` result are what survives a collapsed transcript: the kind, the repo, the reservation id, the session name (marked self-reported) and the expiry. Everything else — the full destruction set, the budgets, the phase — follows.
+
+A wiki or Pages site that exists is listed as `will be lost`.
 
 ### The manual.md items
 
