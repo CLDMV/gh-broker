@@ -5081,11 +5081,14 @@ export class ScrubService implements ScrubVerbs {
 		const fullName = `${r.owner}/${r.repo}`;
 		// (2) The repo: the live id is the old id, the canonical name matches, neither holding
 		// nor protected — by id (design #291 §5).
-		const identity = await this.readForOpen(
-			r.id,
-			context,
+		// The reads before the code is spent cost nothing when they fail: the reservation stays
+		// pending, so the call can be repeated.
+		const identity = await this.readOrRefuse(
+			"the repo's identity",
+			{ scrub: context },
 			() => github.identity(fullName),
-			(err) => `the repo could not be read (${err})`
+			"repo_delete: ",
+			"The reservation is still pending and nothing was spent; give the code again."
 		);
 		if (!identity || identity.fullName.toLowerCase() !== fullName.toLowerCase())
 			return refuse(`the repo could not be read as ${fullName} for the delete`);
@@ -5117,19 +5120,21 @@ export class ScrubService implements ScrubVerbs {
 				`${unresolvedTransfers.length} transfer record(s) are still unresolved — run issue_transfer_out (or abort) to adopt them before the delete`
 			);
 		// (3) The live issue count: zero, PRs excluded.
-		const issues = await this.readForOpen(
-			r.id,
-			context,
+		const issues = await this.readOrRefuse(
+			"the issue count",
+			{ scrub: context },
 			() => github.allIssues(fullName),
-			(err) => `the issue count could not be read (${err})`
+			"repo_delete: ",
+			"The reservation is still pending and nothing was spent; give the code again."
 		);
 		if (issues.count > 0) return refuse(`the repo still has at least ${issues.count} issue(s) — repo_delete needs zero`);
 		// (4) The destruction set has not grown.
-		const destruction = await this.readForOpen(
-			r.id,
-			context,
+		const destruction = await this.readOrRefuse(
+			"the destruction set",
+			{ scrub: context },
 			() => github.destructionSet(fullName, r.repoId),
-			(err) => `the destruction set could not be re-read (${err})`
+			"repo_delete: ",
+			"The reservation is still pending and nothing was spent; give the code again."
 		);
 		// Should-fix 2: a capped read cannot prove "not grown" — checked first, it is the
 		// more precise refusal.
