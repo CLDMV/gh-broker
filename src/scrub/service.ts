@@ -34,6 +34,7 @@
  *   once the startup id check settles; a corrupt store fails closed for scrub.
  */
 
+import { environmentProblem } from "../core/verbs/scrub/snapshot.ts";
 import { createHmac, randomBytes, timingSafeEqual } from "node:crypto";
 import { appendFileSync } from "node:fs";
 import { dirname, join } from "node:path";
@@ -272,18 +273,7 @@ export function requireReadableKinds(chain: ChainRecord): void {
 		for (const env of snapshotRows(kind, value, "name")) {
 			const detail = env.detail;
 			if (detail === undefined) continue;
-			const policy = isRecord(detail) ? detail.deployment_branch_policy : undefined;
-			if (
-				!isRecord(detail) ||
-				Array.isArray(detail) ||
-				(detail.protection_rules !== undefined && !isRecordArray(detail.protection_rules)) ||
-				(policy !== undefined &&
-					policy !== null &&
-					(!isRecord(policy) ||
-						Array.isArray(policy) ||
-						typeof policy.protected_branches !== "boolean" ||
-						typeof policy.custom_branch_policies !== "boolean"))
-			)
+			if (environmentProblem(detail, { reviewers: false }) !== undefined)
 				throw new Error(`the snapshot's environment "${String(env.name)}" protection cannot be read — nothing is counted as restored`);
 		}
 	}
