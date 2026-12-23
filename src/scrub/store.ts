@@ -42,6 +42,7 @@ import {
 	statSync,
 	unlinkSync
 } from "node:fs";
+import { AsyncLocalStorage } from "node:async_hooks";
 import { createHash, randomBytes } from "node:crypto";
 import { dirname, join } from "node:path";
 import { SCRUB_DEFAULTS } from "../core/config.ts";
@@ -160,8 +161,10 @@ export class ScrubStore {
 	private chain: Promise<unknown> = Promise.resolve();
 	/** The manual.md lines that are in the state file and not yet removed from it. */
 	private entries: ManualEntry[] = [];
-	/** Lines staged by the action in progress: the next state write carries them. */
-	private staged: ManualEntry[] = [];
+	/** The section running now: the lines queued inside it go out with its next state write. */
+	private readonly section = new AsyncLocalStorage<{ lines: ManualEntry[] }>();
+	/** Lines whose state write and direct append both failed: kept, and tried again by the next flush. */
+	private stranded: ManualEntry[] = [];
 	/** Ids already appended to manual.md whose removal from the state is still to do. */
 	private readonly appended = new Set<string>();
 
@@ -218,7 +221,17 @@ export class ScrubStore {
 	 * across awaits; a section that throws doesn't wedge the mutex.
 	 */
 	run<T>(fn: () => T | Promise<T>): Promise<T> {
-		const next = this.chain.then(fn, fn);
+		const body = (): Promise<T> =>
+			this.section.run({ lines: [] }, async () => {
+				try {
+					return await fn();
+				} finally {
+					// A section that queued lines and never wrote: they get their own small write.
+					const left = this.section.getStore()?.lines ?? [];
+					if (left.length > 0) this.saveLines(left.splice(0), () => {});
+				}
+			});
+		const next = this.chain.then(body, body);
 		this.chain = next.catch(() => {});
 		return next;
 	}
@@ -233,10 +246,10 @@ export class ScrubStore {
 	 * clobbered — the write refuses, and the cache is dropped, so the next read serves the
 	 * file that is actually there (the service re-reads at the start of every section).
 	 */
-	write(state: ScrubState): void {
+	write(state: ScrubState, lines: ManualEntry[] = this.section.getStore()?.lines.splice(0) ?? []): void {
 		if (signature(this.path) !== this.sig) {
 			this.cached = undefined;
-			this.staged = []; // the lines belonged to the change that isn't being saved
+			this.section.getStore()?.lines.splice(0); // the lines belonged to the change that isn't being saved
 			throw new Error(
 				`scrub state at ${this.path} changed since it was last read (a reset or import landed); nothing was written, re-read and retry`
 			);
@@ -251,7 +264,7 @@ export class ScrubStore {
 		this.highWater = floor;
 		// The queue is the store's own: a section that read the state before a line was queued
 		// would otherwise write it away.
-		const manual = [...this.entries, ...this.staged];
+		const manual = [...this.entries, ...lines];
 		const stamped: ScrubState = { ...state, clockFloorMs: floor };
 		if (manual.length > 0) stamped.manual = manual;
 		else delete stamped.manual;
@@ -276,37 +289,45 @@ export class ScrubStore {
 			} catch {
 				/* the temp file was never created */
 			}
-			this.staged = []; // the lines belonged to the change that wasn't saved
 			this.cached = previous; // nothing unsaved is visible: the pre-write state is what read() serves
 			this.sig = signature(this.path); // the file is unchanged, so this stays the CAS baseline
 			throw new Error(`scrub state could not be saved to ${this.path}: ${errMessage(err)}`, { cause: err });
 		}
 		this.sig = written;
 		this.entries = manual;
-		this.staged = [];
 		syncDir(dirname(this.path));
 	}
 
-	/** Stages a line for manual.md: it is saved with the next state write, or when the action ends. */
-	stage(line: string): void {
-		this.staged.push({ id: randomBytes(8).toString("hex"), line });
+	/**
+	 * Queues a line for manual.md. Inside a section it goes out with that section's next state
+	 * write (or a small write when the section ends without one), so a refused write drops only
+	 * its own lines. Outside a section it is saved at once. Never throws.
+	 */
+	queue(line: string, failed: (err: unknown) => void): void {
+		const entry = { id: randomBytes(8).toString("hex"), line };
+		const section = this.section.getStore();
+		if (section) section.lines.push(entry);
+		else this.saveLines([entry], failed);
 	}
 
 	/**
-	 * Saves the staged lines in a small state write. When that write is refused the lines are
-	 * appended to manual.md directly, so they are never lost, and `failed` says why.
+	 * Saves lines in a small state write. When that is refused they are appended directly; when
+	 * that fails too they are kept, their text goes to `failed`, and the next flush tries again.
 	 */
-	commitStaged(failed: (err: unknown) => void): void {
-		if (this.staged.length === 0) return;
-		const lines = this.staged.map((e) => e.line);
+	private saveLines(entries: ManualEntry[], failed: (err: unknown) => void): void {
 		try {
 			const read = this.read();
 			if (!read.ok) throw new Error("the state file is unreadable");
-			this.write(read.state);
+			this.write(read.state, entries);
 		} catch (err) {
-			this.staged = [];
 			failed(err);
-			this.appendLines(lines);
+			try {
+				this.appendLines(entries.map((e) => e.line));
+			} catch (second) {
+				failed(second);
+				failed(new Error(`not written: ${entries.map((e) => e.line).join(" | ")}`));
+				this.stranded.push(...entries);
+			}
 		}
 	}
 
@@ -346,7 +367,10 @@ export class ScrubStore {
 	flush(failed: (err: unknown) => void): Promise<void> {
 		return this.run(() => {
 			const read = this.read();
-			if (!read.ok || this.entries.length === 0) return;
+			if (!read.ok) return;
+			const stranded = this.stranded.splice(0);
+			if (stranded.length > 0) this.saveLines(stranded, failed);
+			if (this.entries.length === 0) return;
 			const fresh = this.entries.filter((e) => !this.appended.has(e.id));
 			try {
 				if (fresh.length > 0) this.appendLines(fresh.map((e) => e.line));

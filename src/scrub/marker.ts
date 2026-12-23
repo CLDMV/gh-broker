@@ -221,7 +221,7 @@ export class MarkerKeeper {
 				this.lastCheckAt = this.deps.now();
 				this.confirmed = look.signature;
 				this.current = look.status;
-				if (look.wrote) this.recheckAt = this.deps.now() + MARKER_CHECK_MS;
+				this.recheckAt = look.wrote ? this.deps.now() + MARKER_CHECK_MS : 0;
 				const after = this.deps.store.read();
 				const moved = after.ok && markerSignature(after.state) !== look.signature;
 				if (!this.dirty && !moved) return;
@@ -332,10 +332,16 @@ export class MarkerKeeper {
 		this.known = JSON.stringify(content);
 	}
 
-	/** The old chains go to the log when the write replaces content this process didn't write, or drops a chain. */
+	/** The old chains go to the log when the write replaces content this process didn't write, drops a chain, or moves a phase back. */
 	private logReplaced(old: HoldingMarker, next: HoldingMarker): void {
-		const dropped = (old.chains ?? []).some((c) => !(next.chains ?? []).some((n) => n.id === c.id && n.repo === c.repo));
-		if (!dropped && JSON.stringify(old) === this.known) return;
+		const order = ["open", "snapshotted", "moved-out", "deleted", "created", "walked", "restored", "actions-on", "finished", "aborted"];
+		const same = (a: { id?: number; repo: string }, b: { id?: number; repo: string }): boolean => a.id === b.id && a.repo === b.repo;
+		const dropped = (old.chains ?? []).some((c) => !(next.chains ?? []).some((n) => same(n, c)));
+		const back = (old.chains ?? []).some((c) => {
+			const n = (next.chains ?? []).find((x) => same(x, c));
+			return n !== undefined && order.indexOf(n.phase) < order.indexOf(c.phase);
+		});
+		if (!dropped && !back && JSON.stringify(old) === this.known) return;
 		console.error(
 			`gh-broker: SCRUB-LOCK.json of scrub ${old.scrubId} is replaced by what the state says; the chains it had: ${(old.chains ?? []).map(chainText).join(", ") || "none"}`
 		);
