@@ -36,6 +36,10 @@ export async function maxIssueNumber(octokit: Octokit, owner: string, repo: stri
 		per_page: 1,
 		...withSignal({ signal: opts.signal })
 	});
-	const first = Array.isArray(res.data) ? res.data[0] : undefined;
-	return first && typeof first.number === "number" ? first.number : 0;
+	// Only an array is an answer: anything else is a wrong read, never "no issues".
+	if (!Array.isArray(res.data)) throw new Error("GET /repos/{owner}/{repo}/issues did not return an array");
+	const first = res.data[0];
+	if (first === undefined) return 0;
+	if (!Number.isInteger(first.number) || first.number < 0) throw new Error("the newest issue has no valid number");
+	return first.number;
 }

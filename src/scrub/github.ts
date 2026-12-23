@@ -32,8 +32,10 @@ import {
 	gqlOptional,
 	gqlString,
 	GraphqlReadError,
+	isRecord as isRecordRest,
 	recordOf,
 	req,
+	walkList,
 	withSignal,
 	type Endpoints
 } from "../core/verbs/scrub/rest.ts";
@@ -1101,56 +1103,64 @@ export function scrubGithub(octokit: () => Octokit, holdingRepo: string, opts: {
 
 /** The issue count over EVERY issue (open and closed — closed issues are destroyed just
  * as dead), PRs excluded. Paginates to the END of the list (large repos are in scope — a
- * cap here would make a big repo unscrubbable), so the read only ends on a short page. */
+ * cap here would make a big repo unscrubbable). The answer is only ever compared with zero,
+ * so a repeated row can't change it and the walk skips the distinct check; a page, total or
+ * row that isn't well-formed throws, never reads as zero. When the REST list finds no issue
+ * a second, independent count (GraphQL's `issues.totalCount`) must also be zero. */
 async function allIssuesOf(
 	octokit: Octokit,
 	owner: string,
 	repo: string,
 	signal: { signal: AbortSignal } | undefined
 ): Promise<{ count: number; lowest: number | undefined }> {
-	let count = 0;
-	let lowest: number | undefined;
-	for (let page = 1; ; page++) {
-		const res = await req(octokit, "GET /repos/{owner}/{repo}/issues", {
-			owner,
-			repo,
-			state: "all",
-			per_page: 100,
-			page,
-			...withSignal(signal)
-		});
-		// The map's data IS the issue array; the item shape is checked as it is read.
-		const data = Array.isArray(res.data) ? res.data : [];
-		for (const item of data) {
-			if (typeof item.number !== "number" || item.pull_request !== undefined) continue;
-			count++;
-			lowest = lowest === undefined ? item.number : Math.min(lowest, item.number);
-		}
-		if (data.length < 100) return { count, lowest };
+	const route = "GET /repos/{owner}/{repo}/issues";
+	const walk = await walkList(
+		octokit,
+		route,
+		{ owner, repo, state: "all" },
+		{ id: (row) => row.number, pages: Number.POSITIVE_INFINITY },
+		signal
+	);
+	if ("why" in walk) throw new Error(`${route} ${walk.why}`);
+	// `pull_request` marks a PR only when it is an object.
+	const numbers = walk.rows.filter((item) => !isRecordRest(item.pull_request)).map((item) => Number(item.number));
+	if (numbers.length === 0) await expectNoIssues(octokit, owner, repo, signal);
+	return { count: numbers.length, lowest: numbers.length === 0 ? undefined : Math.min(...numbers) };
+}
+
+/** The second count behind an empty issue list: GitHub's own `issues.totalCount` must be zero. */
+async function expectNoIssues(octokit: Octokit, owner: string, repo: string, signal: { signal: AbortSignal } | undefined): Promise<void> {
+	const envelope = await gql(
+		octokit,
+		`query($owner:String!$repo:String!){repository(owner:$owner name:$repo){issues(first:100){totalCount}}}`,
+		{ owner, repo },
+		signal
+	);
+	const errors = envelope?.errors;
+	if (envelope === undefined || errors !== undefined)
+		throw new Error(`the issue list is empty but GitHub's second count could not be read (${JSON.stringify(errors ?? "no data")})`);
+	let total: number;
+	try {
+		const repository = gqlObject(gqlOptional(envelope.data, "repository"), "repository");
+		const issues = gqlObject(gqlOptional(repository, "issues"), "repository.issues");
+		total = gqlNumber(issues, "totalCount", "repository.issues");
+	} catch (err) {
+		if (err instanceof GraphqlReadError)
+			throw new Error(`the issue list is empty but GitHub's second count is unreadable (${err.message})`, { cause: err });
+		throw err;
 	}
+	if (!Number.isInteger(total) || total < 0) throw new Error("the issue list is empty but GitHub's second count is not a whole number");
+	if (total > 0) throw new Error(`the issue list is empty but GitHub counts ${total} issue${total === 1 ? "" : "s"}`);
 }
 
 /** Whether the repo has ANY pull request (open or closed — PC's adoption needs zero PRs
- * as much as zero issues): 1 at the first PR, 0 when there is none (round-4 L8 — the
- * walk stops at the answer). The REST pulls list's item shape is not read beyond its
- * number. */
+ * as much as zero issues): 1 when the first page has a row, 0 when it is empty. One page
+ * decides, so a page that isn't well-formed throws rather than reading as zero. */
 async function pullCountOf(octokit: Octokit, owner: string, repo: string, signal: { signal?: AbortSignal } | undefined): Promise<number> {
-	// The only consumer is the adoption's zero-check, so the walk stops at the FIRST PR
-	// (round-4 L8): a repo with PRs reads 1, an empty one 0 — no page walk past the answer.
-	for (let page = 1; ; page++) {
-		const res = await req(octokit, "GET /repos/{owner}/{repo}/pulls", {
-			owner,
-			repo,
-			state: "all",
-			per_page: 100,
-			page,
-			...withSignal(signal)
-		});
-		const data = Array.isArray(res.data) ? res.data : [];
-		const hasNumber = (v: unknown): v is { number: unknown } => typeof v === "object" && v !== null && "number" in v;
-		if (data.some(hasNumber)) return 1;
-		if (data.length < 100) return 0;
-	}
+	const route = "GET /repos/{owner}/{repo}/pulls";
+	const walk = await walkList(octokit, route, { owner, repo, state: "all" }, { id: (row) => row.number, pages: 1 }, signal);
+	if ("why" in walk) throw new Error(`${route} ${walk.why}`);
+	return walk.rows.length > 0 ? 1 : 0;
 }
 
 /** An issue's node id, its repository's numeric database id, and its creation time — one
@@ -1328,14 +1338,9 @@ async function findTransferredIssueOf(
 		const pageInfo = gqlObject(gqlOptional(conn, "pageInfo"), "repository.issues.pageInfo");
 		for (const raw of gqlArray(conn, "nodes", "repository.issues")) {
 			const node = gqlObject(raw, "repository.issues.nodes[]");
-			let id: string;
-			let number: number;
-			try {
-				id = gqlString(node, "id", "node");
-				number = gqlNumber(node, "number", "node");
-			} catch {
-				continue; // a node without an id/number is not a holding issue
-			}
+			// A node without an id or number can't be told from the one being looked for: the read throws.
+			const id = gqlString(node, "id", "node");
+			const number = gqlNumber(node, "number", "node");
 			if (node.createdAt !== createdAt) continue;
 			const timeline = gqlObject(gqlOptional(node, "timelineItems"), "node.timelineItems");
 			const events = gqlArray(timeline, "nodes", "node.timelineItems.nodes");
@@ -1347,7 +1352,10 @@ async function findTransferredIssueOf(
 			});
 			if (fromRepo) matches.push({ nodeId: id, number });
 		}
-		if (gqlOptional(pageInfo, "hasNextPage") !== true) {
+		const hasNext = gqlOptional(pageInfo, "hasNextPage");
+		if (typeof hasNext !== "boolean")
+			throw new GraphqlReadError("the GraphQL read's repository.issues.pageInfo.hasNextPage is missing or mistyped");
+		if (!hasNext) {
 			const firstMatch = matches[0];
 			if (matches.length === 1 && firstMatch) return firstMatch;
 			if (matches.length > 1)
@@ -1618,8 +1626,9 @@ async function commitCountOf(octokit: Octokit, fullName: string, signal: { signa
 			per_page: 1,
 			...withSignal(signal)
 		});
-		const data = Array.isArray(res.data) ? res.data : [];
-		return data.length > 0 ? 1 : 0;
+		// Only an array is an answer: anything else is a wrong read, never "no commits".
+		if (!Array.isArray(res.data)) throw new Error("GET /repos/{owner}/{repo}/commits did not return an array");
+		return res.data.length > 0 ? 1 : 0;
 	} catch (err) {
 		if (errStatus(err) === 409) return 0; // an empty repo
 		throw err;

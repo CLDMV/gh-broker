@@ -32,7 +32,7 @@ import { dirname, join } from "node:path";
 import { closeOpenSessions, walkComplete } from "../scrub/reservations.ts";
 import { asRecord, type ChainPhase } from "../scrub/types.ts";
 import type { HoldingMarker } from "../core/verbs/scrub/holding-lock.ts";
-import { errStatus } from "../scrub/narrow.ts";
+import { errMessage, errStatus } from "../scrub/narrow.ts";
 import { mergeMarkerContent, restoreCompleteOf } from "../scrub/service.ts";
 import { emptyScrubState, type ChainRecord, type HaltRecord, type ScrubState } from "../scrub/types.ts";
 
@@ -560,7 +560,22 @@ export async function waive(rest: string[], config: ConfigLayer, d: ScrubDeps): 
 		// scrub's marker is never replaced: the store is authoritative, and root's
 		// lock-clear owns that marker.
 		for (let attempt = 0; attempt < 2; attempt++) {
-			const [reread, marker] = await Promise.all([d.readStore(path), d.holdingMarkerRead()]);
+			// The change is already saved and audited: a marker that can't be read (the file
+			// isn't a marker, or GitHub failed) must not turn that into a failed command.
+			const [reread, markerRead] = await Promise.all([
+				d.readStore(path),
+				d.holdingMarkerRead().then(
+					(found) => ({ found }),
+					(error: unknown) => ({ error })
+				)
+			]);
+			if ("error" in markerRead) {
+				d.log(
+					`the waive is saved, but the SCRUB-LOCK.json marker could not be read (${errMessage(markerRead.error)}) — the marker was not updated. Check it on the holding repo by hand.`
+				);
+				break;
+			}
+			const marker = markerRead.found;
 			if (reread.status !== "ok") throw new Error(`the scrub state at ${path} became unreadable (${reread.status})`);
 			const scrub2 = reread.state.scrubs[scrub.scrubId];
 			// Round-5 H1: the marker is built from the LIVE chain with this old id — a retired
