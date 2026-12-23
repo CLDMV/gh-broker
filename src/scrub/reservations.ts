@@ -274,6 +274,11 @@ export function destructionGrown(before: DestructionSet, after: DestructionSet):
 			if (a !== b) return true;
 		} else if (b > a) return true;
 	}
+	// Environment secret identities are `<environment>/<name>`, and a secret name never
+	// holds a "/". A recorded entry without one is a bare name from state saved by an older
+	// version: it cannot be compared with the live entries, so it never passes as unchanged
+	// and the reservation must be made again.
+	if (before.identities?.secrets?.environment?.some((id) => !id.includes("/"))) return true;
 	// The identity check (§3c): an entry holding an identity that wasn't recorded is
 	// growth, even at the same count. Stars and watchers have no identity list at all.
 	if (after.identities) {

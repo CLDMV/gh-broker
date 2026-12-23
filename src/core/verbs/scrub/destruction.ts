@@ -255,10 +255,15 @@ export async function readDestructionSet(
 
 	// Environment secrets: the sum of the per-environment counts (values are never read).
 	if (d.owner?.type === "Organization") {
-		const environments = (await collectAll(octokit, "GET /repos/{owner}/{repo}/environments", { owner, repo, ...withSignal(opts) })) ?? [];
+		const environments = await collectAll(octokit, "GET /repos/{owner}/{repo}/environments", { owner, repo, ...withSignal(opts) });
 		let envSecrets = 0;
-		let complete = true;
-		for (const item of environments) {
+		// An environment list that could not be read in full means some environment is
+		// unseen: the total and the identities are unknown, never a partial answer.
+		let complete = environments !== null;
+		// Identities are `<environment>/<name>`: a secret name never holds a "/", so the
+		// LAST slash is always the separator, even when the environment name has one.
+		const envIdentities: string[] = [];
+		for (const item of environments ?? []) {
 			const env = recordOf(item);
 			if (typeof env?.name !== "string") continue;
 			const envRes = await req(octokit, "GET /repos/{owner}/{repo}/environments/{environment_name}/secrets", {
@@ -280,15 +285,16 @@ export async function readDestructionSet(
 				environment_name: env.name,
 				...withSignal(opts)
 			});
-			if (envSecretNames !== null)
-				identities.secrets = {
-					...identities.secrets,
-					environment: [
-						...(identities.secrets?.environment ?? []),
-						...envSecretNames.map((s) => String(recordOf(s)?.name ?? "")).filter((t) => t !== "")
-					]
-				};
+			if (envSecretNames === null) {
+				complete = false;
+				continue;
+			}
+			for (const entry of envSecretNames) {
+				const name = String(recordOf(entry)?.name ?? "");
+				if (name !== "") envIdentities.push(`${env.name}/${name}`);
+			}
 		}
+		if (complete) identities.secrets = { ...identities.secrets, environment: envIdentities };
 		set.secrets.environment = complete ? envSecrets : null;
 	} else {
 		// A USER-owned repo has no environments at all: zero environment secrets is a
