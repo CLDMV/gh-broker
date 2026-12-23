@@ -55,6 +55,11 @@ function describeError(err: unknown): string {
 	return `the REST read failed${status ? ` (${status})` : ""}`;
 }
 
+function withoutTitle(o: Record<string, unknown>): Record<string, unknown> {
+	const { title: _title, ...rest } = o;
+	return rest;
+}
+
 function isRecord(v: unknown): v is Record<string, unknown> {
 	return typeof v === "object" && v !== null && !Array.isArray(v);
 }
@@ -69,8 +74,14 @@ export async function applyExact(
 	result: CallToolResult
 ): Promise<CallToolResult> {
 	if (result.isError) return result; // an upstream error carries no text to replace
-	const block = result.content?.find((c) => (c as { type?: string }).type === "text") as { text?: string } | undefined;
-	if (!block?.text) fail("the upstream result has no text");
+	// Exactly one text block and nothing else: structured content or extra blocks would carry
+	// the cleaned text past the rewrite.
+	if (result.structuredContent !== undefined) fail("the upstream result carries structured content");
+	if (!Array.isArray(result.content) || result.content.length !== 1 || (result.content[0] as { type?: string }).type !== "text") {
+		fail("the upstream result is not a single text block");
+	}
+	const block = result.content[0] as { text?: string };
+	if (!block.text) fail("the upstream result has no text");
 	let parsed: unknown;
 	try {
 		parsed = JSON.parse(block.text);
@@ -80,7 +91,7 @@ export async function applyExact(
 	const budget = new CallBudget(MAX_COMMENTS + 1);
 
 	if (method === "get") {
-		if (!isRecord(parsed) || parsed.number !== issueNumber || typeof parsed.title !== "string") {
+		if (!isRecord(parsed) || parsed.number !== issueNumber || typeof parsed.title !== "string" || typeof parsed.html_url !== "string") {
 			fail("the upstream result is not the requested issue");
 		}
 		let rest: unknown;
@@ -92,6 +103,7 @@ export async function applyExact(
 		if (
 			!isRecord(rest) ||
 			rest.number !== issueNumber ||
+			rest.html_url !== parsed.html_url ||
 			typeof rest.title !== "string" ||
 			(rest.body !== null && typeof rest.body !== "string")
 		) {
@@ -99,6 +111,15 @@ export async function applyExact(
 		}
 		const body = rest.body ?? "";
 		const next: Record<string, unknown> = { ...parsed, title: rest.title };
+		// Nested titles (the parent issue, the pull requests that close this one) are cleaned too and
+		// have no REST value read here, so they are dropped; number and URL stay.
+		if (isRecord(next.parent)) next.parent = withoutTitle(next.parent);
+		if (isRecord(next.closed_by_pull_requests) && Array.isArray(next.closed_by_pull_requests.references)) {
+			next.closed_by_pull_requests = {
+				...next.closed_by_pull_requests,
+				references: next.closed_by_pull_requests.references.map((r: unknown) => (isRecord(r) ? withoutTitle(r) : r))
+			};
+		}
 		if ("body" in parsed || body !== "") next.body = body;
 		block.text = JSON.stringify(next);
 		return result;
@@ -109,6 +130,7 @@ export async function applyExact(
 	if (parsed.length > MAX_COMMENTS) fail("the upstream page holds more comments than one exact read covers");
 	const ids = parsed.map((c) => (isRecord(c) && typeof c.id === "number" ? c.id : undefined));
 	if (ids.some((id) => id === undefined)) fail("a comment has no id");
+	const urls = new Map<number, unknown>(parsed.map((c: Record<string, unknown>) => [c.id as number, c.html_url]));
 	const bodies = new Map<number, string>();
 	for (let i = 0; i < ids.length; i += CONCURRENCY) {
 		await Promise.all(
@@ -127,6 +149,8 @@ export async function applyExact(
 				if (
 					!isRecord(rest) ||
 					rest.id !== id ||
+					typeof urls.get(id as number) !== "string" ||
+					rest.html_url !== urls.get(id as number) ||
 					typeof rest.body !== "string" ||
 					typeof issueUrl !== "string" ||
 					!issueUrl.endsWith(`/issues/${issueNumber}`)
