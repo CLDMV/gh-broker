@@ -392,6 +392,16 @@ export function destructionSummary(set: DestructionSet): string {
 	return `Lost if the repo is deleted: ${read}; ${flags}.${marked}`;
 }
 
+/**
+ * An npm_ack item's package list for the reserve result. Names are checked against npm's
+ * grammar when reserved, but the record can come from the store, so one that does not match
+ * is shown JSON-quoted: a name can never end the line or start a fake repo line.
+ */
+function packageList(packages: string[] | undefined): string {
+	if (!packages || packages.length === 0) return "none";
+	return packages.map((p) => (PACKAGE_NAME_RE.test(p) ? p : JSON.stringify(p))).join(", ");
+}
+
 /** The expiry shown to the user, in Pacific time with the zone abbreviation (design #291 §3b, R1). */
 const PACIFIC = new Intl.DateTimeFormat("en-US", {
 	timeZone: "America/Los_Angeles",
@@ -437,10 +447,12 @@ export function reserveResult(input: {
 			if (!item) return " — (item missing)"; // unreachable: batchResultLines numbers 1..items.length
 			if (reservation.step === "open")
 				return ` — ${item.budgets ? `${Object.values(item.budgets).reduce((a, b) => a + b, 0)} ops, ~${item.sessionLengthSeconds ?? 0}s — ` : ""}${destructionSummary(item.destructionSet)}`;
+			// npm_ack reads no destruction set (the item carries an empty placeholder), so it
+			// shows what the ack covers instead: the packages, or plainly that there are none.
+			if (reservation.step === "npm_ack") return ` — packages: ${packageList(item.packages)}`;
 			const counts = destructionSummary(item.destructionSet);
 			const provenance = reservation.step === "delete" ? ` — npm provenance: ${item.npmProvenance ? "attested" : "none"}` : "";
-			const packages = reservation.step === "npm_ack" ? ` — packages: ${(item.packages ?? []).join(", ")}` : "";
-			return ` — ${counts}${provenance}${packages}`;
+			return ` — ${counts}${provenance}`;
 		};
 		const summary = batchResultLines({
 			step: reservation.step,
@@ -454,7 +466,8 @@ export function reserveResult(input: {
 		});
 		detail.step = reservation.step;
 		detail.scrubId = reservation.scrubId;
-		detail.items = items;
+		// An npm_ack item's destruction set is an unread placeholder: it is not returned.
+		detail.items = reservation.step === "npm_ack" ? items.map(({ destructionSet: ___unread, ...rest }) => rest) : items;
 		return { summary, detail };
 	}
 	const kind = reservation.kind.toUpperCase();
