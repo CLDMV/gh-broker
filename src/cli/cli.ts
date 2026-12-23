@@ -56,12 +56,25 @@ Commands:
                              entry), store it, show it once, restart the service
   scrub reset                move the scrub state aside and start fresh (a fresh cooldown runs)
   scrub import <file>        restore a moved-aside scrub state file (a fresh cooldown runs)
+  scrub resume <chain> --accept-shift | --after-squat | --after-batch
+                             clear a halted chain's halt (--after-batch lifts only the batch halts)
+  scrub resolve <chain> <record> --adopted <node id> | --not-transferred
+                             settle a pending transfer record (\`resolve <chain> claim\` clears a wedging claim)
+  scrub waive <chain> <kind> <item> --reason <text>
+                             waive a restore item that failed with a 403, a mapping failure or a protected environment
+  scrub lock-clear <scrubId> clear a holding lock a dead scrub left behind (refused while holding has issues)
+  scrub retire <chain>       abandon a scrub cycle: the chain goes to aborted, the guard lifts
+  scrub show-archive <chain> print the chain's issue archive
+  scrub show-snapshot <chain>
+                             print the chain's settings snapshot (kinds only, no values)
+  scrub batch-revoke <grantId>
+                             end one batch grant
   connect <socket>           stdio bridge to an agent socket (runs as the agent user; the MCP entry uses it)`;
 
 const COMMANDS: Record<string, string[]> = {
 	otp: ["unlock", "status", "list", "rotate", "setup"],
 	agent: ["add", "remove", "list", "sync", "reconnect"],
-	scrub: ["reset", "import"],
+	scrub: ["reset", "import", "resume", "resolve", "waive", "lock-clear", "retire", "show-archive", "show-snapshot", "batch-revoke"],
 	upgrade: [],
 	connect: []
 };
@@ -121,7 +134,7 @@ export async function runCli(argv: string[], d: CliDeps): Promise<number> {
 			// the SCRUB-LOCK.json marker (a GitHub read/write), so both run async.
 			if (command === "lock-clear") return await lockClearCommand(rest, config, d);
 			if (command === "waive") return await waive(rest, config, d);
-			return scrubCommand(command!, rest, config, d);
+			return await scrubCommand(command!, rest, config, d);
 		}
 		return await (group === "otp" ? otpCommand : agentCommand)(command!, rest, config, d);
 	} catch (err) {
