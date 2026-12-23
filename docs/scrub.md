@@ -168,7 +168,7 @@ The agent does the driving; three things stay with the user:
 
 The first lines of a `reserve` result are what survives a collapsed transcript: the kind, the repo, the reservation id, the session name (marked self-reported) and the expiry. Everything else — the full destruction set, the budgets, the phase — follows.
 
-A wiki or Pages site that exists is listed as `will be lost`. A further session reserved after the delete (`continuation: true`, repo already gone) gets its own text instead of a loss list: the chain phase, how many issues are still in holding, and that the session only continues the chain's remaining steps within the shown budget.
+A wiki or Pages site that exists is listed as `will be lost`. A further session (`continuation: true`) gets its own text chosen by the chain's phase, not by whether a repo answers: the phase, the issues still in holding, and what the session may run in that phase with the budgets it asked for. Before the delete it keeps the loss list. When the chain records the delete as confirmed it says the original repo is already deleted (or deleted and recreated, from `created` on) and can't be deleted again, and it names `holding_delete` and `placeholder_delete`, which remove data, when they are in the session. A repo that can't be read with no confirmed delete is reported as exactly that (gone, or the credential lost access), with the loss list marked unknown. While a create is unproven only `repo_create` and `session_close` run, and the text says so.
 
 ### The manual.md items
 

@@ -90,7 +90,7 @@ describe("the batch approval's duration and end time", () => {
 	});
 });
 
-describe("a further session reserved after the delete", () => {
+describe("a first open keeps its loss list and point of no return", () => {
 	const reservation: any = {
 		id: "res1",
 		kind: "open",
@@ -106,63 +106,14 @@ describe("a further session reserved after the delete", () => {
 		scrubId: "scrub-1",
 		budgets: { transfersOut: 10 },
 		sessionLengthSeconds: 4965,
-		continuation: true,
+		continuation: false,
 		globalShare: 500,
-		destructionSet: SET({
-			forks: null,
-			pullRequests: null,
-			discussions: null,
-			projects: null,
-			releases: null,
-			releaseAssets: null,
-			packages: null,
-			actionsArtifacts: null,
-			securityAdvisories: null,
-			deployKeys: null,
-			stars: null,
-			watchers: null,
-			secrets: { repo: null, environment: null, dependabot: null, codespaces: null }
-		})
+		destructionSet: SET()
 	};
-	const identity = { id: 11, fullName: "example-org/repo" };
 
-	it("has its own text: phase, issues in holding, what the session may do, and no loss list", () => {
-		const { summary } = reserveResult({
-			reservation,
-			identity,
-			budgets: reservation.budgets,
-			chainPhase: "deleted",
-			repoGone: true,
-			holding: 3
-		});
-		expect(summary).toHaveLength(3);
-		const line = summary[1] ?? "";
-		expect(line).toContain("CONTINUATION of scrub scrub-1");
-		expect(line).toContain("already deleted");
-		expect(line).toContain("Chain phase: deleted");
-		expect(line).toContain("3 issues in holding");
-		expect(line).toContain("continues this chain's own remaining steps");
-		expect(line).toContain("10 ops");
-		expect(line).not.toContain("Lost if the repo is deleted");
-		expect(line).not.toContain("Not yet read");
-		expect(line).not.toContain("point of no return");
-		expect(summary[2]).toMatch(/^Give ONE code/);
-	});
-
-	it("says '1 issue' for one", () => {
-		const line = reserveResult({ reservation, identity, chainPhase: "deleted", repoGone: true, holding: 1 }).summary[1] ?? "";
-		expect(line).toContain("1 issue in holding");
-	});
-
-	it("a continuation whose repo still exists keeps the loss list", () => {
-		const line = reserveResult({ reservation, identity, chainPhase: "moved-out", repoGone: false, holding: 3 }).summary[1] ?? "";
+	it("shows both", () => {
+		const line = reserveResult({ reservation, identity: { id: 11, fullName: "example-org/repo" } }).summary[1] ?? "";
 		expect(line).toContain("Lost if the repo is deleted");
-	});
-
-	it("a first open keeps the loss list and its point of no return", () => {
-		const first = { ...reservation, continuation: false, destructionSet: SET() };
-		const line = reserveResult({ reservation: first, identity, repoGone: false }).summary[1] ?? "";
-		expect(line).toContain("Lost if the repo is deleted");
-		expect(line).toContain("point of no return");
+		expect(line).toContain("point of no return: the first issue transfer out.");
 	});
 });

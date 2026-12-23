@@ -891,8 +891,17 @@ export class ScrubService implements ScrubVerbs {
 				identity: claimed.identity ?? { id: claimed.chain?.oldId ?? 0, fullName: claimed.chain?.oldName ?? "" },
 				budgets,
 				chainPhase: claimed.chain?.phase,
-				repoGone: claimed.identity === undefined,
-				holding: Object.values(claimed.chain?.movedOut ?? {}).filter((m) => m.resolution === "in-holding").length
+				...(claimed.chain
+					? {
+							continuation: {
+								phase: claimed.chain.phase,
+								holding: Object.values(claimed.chain.movedOut).filter((m) => m.resolution === "in-holding").length,
+								deleteConfirmed: claimed.chain.delete.confirmed !== null,
+								repoReadable: claimed.identity !== undefined,
+								createUnproven: this.createUnprovenWindow(claimed.chain)
+							}
+						}
+					: {})
 			}),
 			audit: claimed.audit
 		};

@@ -408,6 +408,117 @@ export function destructionSummary(set: DestructionSet): string {
 	return `Lost if the repo is deleted: ${read}; ${flags}.${marked}`;
 }
 
+/** What the reserve text needs to know about the chain a continuation resumes. */
+export interface ContinuationView {
+	phase: string;
+	/** Issues still in the holding repo. */
+	holding: number;
+	/** The chain records its delete as confirmed. */
+	deleteConfirmed: boolean;
+	/** The live repo answered the identity read (a 404 and a lost credential both read as no). */
+	repoReadable: boolean;
+	/** The chain's create is attempted and not proven (PC): only repo_create and session_close run. */
+	createUnproven: boolean;
+}
+
+/** The actions a session can run in each phase, with the budget each spends (null: none).
+ * Taken from the phase checks in the service, not from the docs. */
+const PHASE_ACTIONS: Record<string, Array<[string, string | null]>> = {
+	open: [],
+	snapshotted: [
+		["settings_snapshot", "snapshot"],
+		["holding_labels", "holdingMeta"],
+		["issue_transfer_out", "transfersOut"],
+		["abort", "abortTransfers"]
+	],
+	"moved-out": [
+		["settings_snapshot", "snapshot"],
+		["issue_transfer_out", "transfersOut"],
+		["abort", "abortTransfers"]
+	],
+	deleted: [["repo_create", "create"]],
+	created: [
+		["issue_transfer_back", "transfersBack"],
+		["issue_rebuild", "rebuilds"],
+		["comment_rebuild", "rebuildComments"],
+		["placeholder_create", "placeholders"],
+		["placeholder_delete", "placeholderDeletes"],
+		["holding_delete", "holdingDeletes"],
+		["relink", "relinks"],
+		["settings_restore", "settings"]
+	],
+	walked: [
+		["comment_rebuild", "rebuildComments"],
+		["holding_delete", "holdingDeletes"],
+		["relink", "relinks"],
+		["issue_edit", "edits"],
+		["settings_restore", "settings"],
+		["secret_access", "secretAccess"],
+		["restore_waive", null]
+	],
+	restored: [
+		["settings_restore", "settings"],
+		["secret_access", "secretAccess"],
+		["restore_waive", null],
+		["settings_diff", null]
+	],
+	"actions-on": [
+		["settings_restore", "settings"],
+		["secret_access", "secretAccess"],
+		["restore_waive", null],
+		["settings_diff", null],
+		["finish", null]
+	]
+};
+
+/** A further session's reserve text (a continuation): where the chain stands, what is
+ * still at risk (the loss list only while the repo can still be deleted), and what the
+ * session may run, from the phase and the budgets it asked for. */
+function continuationLine(
+	reservation: { scrubId: string; budgets: Record<string, number>; destructionSet: DestructionSet },
+	name: string,
+	c: ContinuationView
+): string {
+	const parts: string[] = [
+		`CONTINUATION of scrub ${reservation.scrubId} at ${name}: chain phase ${c.phase}, ${c.holding} issue${c.holding === 1 ? "" : "s"} in holding.`
+	];
+	const beforeDelete = c.phase === "open" || c.phase === "snapshotted" || c.phase === "moved-out";
+	if (c.deleteConfirmed) {
+		parts.push(
+			c.phase === "deleted"
+				? "The original repo is already deleted (the delete is confirmed on the chain) and can't be deleted again."
+				: "The original repo was deleted and recreated (the delete is confirmed on the chain); the new repo is live and can't be deleted again by this chain."
+		);
+	} else if (c.repoReadable) {
+		parts.push(destructionSummary(reservation.destructionSet));
+	} else {
+		parts.push(
+			`The repo can't be read now and the chain has no confirmed delete: it may be gone, or the scrub credential may have lost access to it. Lost if the repo is deleted: not read, unknown.`
+		);
+	}
+	if (c.createUnproven) {
+		parts.push("The create is attempted and not proven yet: this session can run only repo_create and session_close.");
+		return parts.join(" ");
+	}
+	const budget = (key: string): number => reservation.budgets[key] ?? 0;
+	const runnable = (PHASE_ACTIONS[c.phase] ?? []).filter(([, key]) => key === null || budget(key) > 0);
+	parts.push(
+		c.phase === "open"
+			? "Opening the session retakes the snapshot."
+			: runnable.length > 0
+				? `The session may run: ${runnable.map(([action, key]) => (key === null ? action : `${action} (${budget(key)})`)).join(", ")}.`
+				: "None of its budgets covers an action valid in this phase."
+	);
+	// Deletes inside the session: the repo itself is never deleted again, but these remove data.
+	const deletes: string[] = [];
+	if (runnable.some(([action]) => action === "holding_delete"))
+		deletes.push("holding_delete removes rebuilt originals from the holding repo after archiving them");
+	if (runnable.some(([action]) => action === "placeholder_delete")) deletes.push("placeholder_delete removes placeholder issues");
+	if (deletes.length > 0) parts.push(`${deletes.join("; ")}.`);
+	if (!beforeDelete) parts.push("This code does not delete the repo.");
+	return parts.join(" ");
+}
+
 /** The expiry shown to the user, in Pacific time with the zone abbreviation (design #291 §3b, R1). */
 const PACIFIC = new Intl.DateTimeFormat("en-US", {
 	timeZone: "America/Los_Angeles",
@@ -437,10 +548,8 @@ export function reserveResult(input: {
 	chainPhase?: string;
 	/** scrub.batchGrantSeconds, for the batch grant window's honest rendering. */
 	grantSeconds?: number;
-	/** A continuation reserved after the delete: the repo is gone, so there is nothing to list as lost. */
-	repoGone?: boolean;
-	/** The chain's issues still in the holding repo (a continuation's text). */
-	holding?: number;
+	/** The chain a continuation resumes, for its own text (see continuationLine). */
+	continuation?: ContinuationView;
 }): { summary: string[]; detail: Record<string, unknown> } {
 	const { reservation, identity } = input;
 	const detail: Record<string, unknown> = {
@@ -480,12 +589,11 @@ export function reserveResult(input: {
 	const kind = reservation.kind.toUpperCase();
 	const line1 = `SCRUB ${kind} ${identity.fullName} (id ${identity.id}) — reservation ${reservation.id} — session ${reservation.session} (self-reported), connection ${shortConnection(reservation.connectionId)}`;
 	const openLine = reservation.kind === "open" ? " point of no return: the first issue transfer out. Abort renumbers returned issues." : "";
-	const continuedAfterDelete = reservation.kind === "open" && reservation.continuation && input.repoGone === true;
-	// A further session after the delete has no loss list: the repo is already gone and
-	// this code destroys nothing. It shows where the chain stands and what the session does.
+	// A continuation has its own text: it resumes a chain at a phase, so the loss list and
+	// the first open's point of no return only appear where they are true (continuationLine).
 	const line2 =
-		reservation.kind === "open" && continuedAfterDelete
-			? `CONTINUATION of scrub ${reservation.scrubId}: ${identity.fullName} is already deleted, so this code destroys nothing. Chain phase: ${input.chainPhase ?? "unknown"}; ${input.holding ?? 0} issue${input.holding === 1 ? "" : "s"} in holding. The session continues this chain's own remaining steps only (recreating the repo, moving issues back, restoring settings), within ${Object.values(reservation.budgets).reduce((a, b) => a + b, 0)} ops and about ${durationText(reservation.sessionLengthSeconds)}.`
+		reservation.kind === "open" && reservation.continuation && input.continuation
+			? continuationLine(reservation, identity.fullName, input.continuation)
 			: `${destructionSummary(reservation.destructionSet)}${openLine}`;
 	const line3 = `Give ONE code from the gh-broker SCRUB authenticator entry, only in reply to this call, before ${pacificStamp(reservation.expiresAt)}.`;
 	detail.repo = identity.fullName;
