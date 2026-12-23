@@ -22,7 +22,7 @@ import { describe, it, expect, beforeEach, afterAll, vi } from "vitest";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 
-const mode = vi.hoisted(() => ({ kind: "full" as "full" | "short" | "zero" | "enospc" | "lie" }));
+const mode = vi.hoisted(() => ({ kind: "full" as "full" | "short" | "zero" | "enospc" | "lie" | "alter" | "damage-final" }));
 
 vi.mock("node:fs", async (importOriginal) => {
 	const real = await importOriginal<typeof import("node:fs")>();
@@ -36,6 +36,16 @@ vi.mock("node:fs", async (importOriginal) => {
 			real.writeSync(fd, buffer, off, Math.min(len, 3)); // a cut-off file is left behind
 			throw Object.assign(new Error("ENOSPC: no space left on device"), { code: "ENOSPC" });
 		}
+		if (mode.kind === "alter") {
+			// a same-length edit of an older entry: the file still parses and the new entry is intact
+			const edited = Buffer.from(
+				Buffer.from(buffer)
+					.subarray(off, off + len)
+					.toString("utf8")
+					.replace("first entry", "FIRST entry")
+			);
+			return real.writeSync(fd, edited, 0, edited.length);
+		}
 		if (mode.kind === "lie") {
 			// writes less than asked on disk, but reports success for everything: the read-back must catch it
 			real.writeSync(fd, buffer, off, Math.max(1, len - 5));
@@ -43,7 +53,11 @@ vi.mock("node:fs", async (importOriginal) => {
 		}
 		return real.writeSync(fd, buffer, off, len, position);
 	}) as typeof real.writeSync;
-	return { ...real, writeSync, default: { ...real, writeSync } };
+	const renameSync = ((from: string, to: string): void => {
+		real.renameSync(from, to);
+		if (mode.kind === "damage-final") real.writeFileSync(to, "{}\n"); // the file as it reads after the rename
+	}) as typeof real.renameSync;
+	return { ...real, writeSync, renameSync, default: { ...real, writeSync, renameSync } };
 });
 
 const { ScrubStore, ensureStoreDirs } = await import("../src/scrub/store.ts");
@@ -127,6 +141,32 @@ describe("the scrub archive", () => {
 		mode.kind = "full";
 		expect(readFileSync(store.archivePath("example-org/repo"), "utf8")).toBe(before);
 		expect(leftovers(join(dir, "archive"))).toEqual([]);
+	});
+});
+
+describe("the archive read-back", () => {
+	it("compares the whole file: an edited older entry that still parses is refused, and the old file stays", () => {
+		const dir = caseDir();
+		const statePath = join(dir, "scrub-state.json");
+		ensureStoreDirs(statePath);
+		const store = new ScrubStore(statePath);
+		store.appendArchive("example-org/repo", { ...issue, title: "first entry" });
+		const before = readFileSync(store.archivePath("example-org/repo"), "utf8");
+		mode.kind = "alter";
+		expect(() => store.appendArchive("example-org/repo", { ...issue, originalNumber: 5, nodeId: "I_b" })).toThrow(/could not be saved/);
+		mode.kind = "full";
+		expect(readFileSync(store.archivePath("example-org/repo"), "utf8")).toBe(before);
+		expect(leftovers(join(dir, "archive"))).toEqual([]);
+	});
+
+	it("reads the file back again after the rename: a file that reads differently there is an error", () => {
+		const dir = caseDir();
+		const statePath = join(dir, "scrub-state.json");
+		ensureStoreDirs(statePath);
+		const store = new ScrubStore(statePath);
+		mode.kind = "damage-final";
+		expect(() => store.appendArchive("example-org/repo", issue)).toThrow(/could not be saved/);
+		mode.kind = "full";
 	});
 });
 

@@ -301,21 +301,23 @@ export class ScrubStore {
 			if (errnoCode(err) !== "ENOENT") throw new Error(`the chain's archive at ${path} is unreadable: ${errMessage(err)}`, { cause: err });
 		}
 		archive.issues = [...archive.issues.filter((i) => i.originalNumber !== issue.originalNumber), issue];
+		const text = `${JSON.stringify(archive, null, "\t")}\n`;
 		const tmp = `${path}.tmp-${process.pid}-${randomBytes(6).toString("hex")}`;
 		try {
 			const fd = openSync(tmp, "wx", 0o600);
 			try {
-				writeAllSync(fd, `${JSON.stringify(archive, null, "\t")}\n`);
+				writeAllSync(fd, text);
 				fsyncSync(fd);
 			} finally {
 				closeSync(fd);
 			}
-			// Read the temp file back before it replaces the good archive: it must parse and hold
-			// the entry just written, or the good file stays and the delete never runs.
-			this.verifyArchive(tmp, chainName, issue);
+			// Read the temp file back before it replaces the good archive: it must be exactly the
+			// text just written (older entries may be the only copy), or the good file stays and the
+			// delete never runs.
+			this.verifyArchive(tmp, text);
 			renameSync(tmp, path);
 			// And once more from its final place, since the delete of the original follows.
-			this.verifyArchive(path, chainName, issue);
+			this.verifyArchive(path, text);
 		} catch (err) {
 			try {
 				unlinkSync(tmp);
@@ -327,14 +329,9 @@ export class ScrubStore {
 		syncDir(this.archiveDir);
 	}
 
-	/** Read an archive file back from disk and require the entry just written to be in it, unchanged. */
-	private verifyArchive(path: string, chainName: string, issue: ArchivedIssue): void {
-		const parsed: unknown = JSON.parse(readFileSync(path, "utf8"));
-		if (!isChainArchive(parsed) || parsed.chain !== chainName) throw new Error("the archive read back from disk is not valid");
-		const found = parsed.issues.find((i) => i.originalNumber === issue.originalNumber);
-		if (found === undefined || JSON.stringify(found) !== JSON.stringify(issue)) {
-			throw new Error("the archive read back from disk does not contain the entry just written");
-		}
+	/** Read an archive file back from disk and require it to be exactly the text just written. */
+	private verifyArchive(path: string, text: string): void {
+		if (readFileSync(path, "utf8") !== text) throw new Error("the archive read back from disk is not what was written");
 	}
 
 	/** The chain's archive, or undefined when there is none. A corrupt archive is an error. */
