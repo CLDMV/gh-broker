@@ -24,6 +24,7 @@
 import type { Octokit } from "@octokit/core";
 import {
 	collectList,
+	fullList,
 	gql,
 	gqlArray,
 	gqlNumber,
@@ -465,9 +466,22 @@ export function scrubGithub(octokit: () => Octokit, holdingRepo: string, opts: {
 			const { owner, repo } = split(fullName);
 			return repoNodeIdOf(octokit(), owner, repo, signal());
 		},
-		holdingLabels: () => collectList(octokit(), "GET /repos/{owner}/{repo}/labels", { owner: holding.owner, repo: holding.repo }, signal()),
+		holdingLabels: () =>
+			fullList(
+				octokit(),
+				"GET /repos/{owner}/{repo}/labels",
+				{ owner: holding.owner, repo: holding.repo },
+				{ id: (row) => row.name },
+				signal()
+			),
 		holdingMilestones: () =>
-			collectList(octokit(), "GET /repos/{owner}/{repo}/milestones", { owner: holding.owner, repo: holding.repo, state: "all" }, signal()),
+			fullList(
+				octokit(),
+				"GET /repos/{owner}/{repo}/milestones",
+				{ owner: holding.owner, repo: holding.repo, state: "all" },
+				{ id: (row) => row.number },
+				signal()
+			),
 		createHoldingLabel: (label) =>
 			req(octokit(), "POST /repos/{owner}/{repo}/labels", { owner: holding.owner, repo: holding.repo, ...label, ...signal() }).then(
 				() => undefined
@@ -506,11 +520,17 @@ export function scrubGithub(octokit: () => Octokit, holdingRepo: string, opts: {
 		repoCreate: (fullName, opts) => repoCreateOf(octokit(), fullName, opts, signal()),
 		labels: (fullName) => {
 			const { owner, repo } = split(fullName);
-			return collectList(octokit(), "GET /repos/{owner}/{repo}/labels", { owner, repo }, signal());
+			return fullList(octokit(), "GET /repos/{owner}/{repo}/labels", { owner, repo }, { id: (row) => row.name }, signal());
 		},
 		milestones: (fullName) => {
 			const { owner, repo } = split(fullName);
-			return collectList(octokit(), "GET /repos/{owner}/{repo}/milestones", { owner, repo, state: "all" }, signal());
+			return fullList(
+				octokit(),
+				"GET /repos/{owner}/{repo}/milestones",
+				{ owner, repo, state: "all" },
+				{ id: (row) => row.number },
+				signal()
+			);
 		},
 		createLabel: (fullName, label) => {
 			const { owner, repo } = split(fullName);
@@ -548,10 +568,11 @@ export function scrubGithub(octokit: () => Octokit, holdingRepo: string, opts: {
 		},
 		issueComments: (fullName, number) => {
 			const { owner, repo } = split(fullName);
-			return collectList(
+			return fullList(
 				octokit(),
 				"GET /repos/{owner}/{repo}/issues/{issue_number}/comments",
 				{ owner, repo, issue_number: number },
+				{ id: (row) => row.id },
 				signal()
 			).then((items) =>
 				// The map's typed comment rows; a row whose id/body is mistyped is skipped.
@@ -873,7 +894,13 @@ export function scrubGithub(octokit: () => Octokit, holdingRepo: string, opts: {
 		},
 		listIssueDatabaseIds: (fullName) => {
 			const { owner, repo } = split(fullName);
-			return collectList(octokit(), "GET /repos/{owner}/{repo}/issues", { owner, repo, state: "all" }, signal()).then((items) =>
+			return fullList(
+				octokit(),
+				"GET /repos/{owner}/{repo}/issues",
+				{ owner, repo, state: "all" },
+				{ id: (row) => row.number },
+				signal()
+			).then((items) =>
 				// The map's typed issue rows: id is a number, pull_request marks a PR.
 				// The map's issue id is number | bigint — the seam's contract is number.
 				items.filter((i) => i.pull_request === undefined).map((i) => Number(i.id))
@@ -881,7 +908,7 @@ export function scrubGithub(octokit: () => Octokit, holdingRepo: string, opts: {
 		},
 		listWebhooks: (fullName) => {
 			const { owner, repo } = split(fullName);
-			return collectList(octokit(), "GET /repos/{owner}/{repo}/hooks", { owner, repo }, signal()).then((items) =>
+			return fullList(octokit(), "GET /repos/{owner}/{repo}/hooks", { owner, repo }, { id: (row) => row.id }, signal()).then((items) =>
 				// The map's typed hook rows: id, config, events, active.
 				items.map((h) => ({
 					id: h.id,
@@ -1053,7 +1080,7 @@ export function scrubGithub(octokit: () => Octokit, holdingRepo: string, opts: {
 			}),
 		listRulesets: (fullName) => {
 			const { owner, repo } = split(fullName);
-			return collectList(octokit(), "GET /repos/{owner}/{repo}/rulesets", { owner, repo }, signal());
+			return fullList(octokit(), "GET /repos/{owner}/{repo}/rulesets", { owner, repo }, { id: (row) => row.id }, signal());
 		},
 		branchProtection: (fullName, branch) => {
 			const { owner, repo } = split(fullName);
