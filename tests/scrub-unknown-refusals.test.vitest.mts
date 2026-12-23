@@ -201,16 +201,16 @@ describe("a read that fails around a draw (M1, M2)", () => {
 
 	it("the delete draw's re-check read fails: nothing is deleted and the text says what to do", async () => {
 		const h = harness({ grants: [grantFixture()] });
-		// The checks before the CAS read the identity too: it fails only once the attempted write is down.
+		// The checks before the CAS read the identity too: it fails only once the item is drawn.
 		(h.github.identity as Mock).mockImplementation(async () => {
-			if (h.readState().scrubs!["scrub-1"]!.chains[0]!.delete.attempted !== null) throw new Error("read down");
+			if (h.readState().grants![0]!.items[0]!.status === "drawn") throw new Error("read down");
 			return { id: 11, fullName: "example-org/repo" };
 		});
 		await expect(h.call({ action: "batch_draw", grantId: "grant-1", owner: "example-org", repo: "repo", ...ARGS })).rejects.toThrow(
-			/the TOCTOU re-check: the repo's identity could not be read \(read down\)\. Nothing was deleted and the delete stays recorded as attempted\. Reserve the delete again: the one retry covers it\./
+			/the TOCTOU re-check: the repo's identity could not be read \(read down\)\. Nothing was deleted and nothing is recorded as sent\. The batch item is used up; reserve the delete on its own\./
 		);
 		expect(h.github.repoDelete).not.toHaveBeenCalled();
-		expect(h.readState().scrubs!["scrub-1"]!.chains[0]!.delete.attempted).not.toBeNull();
+		expect(h.readState().scrubs!["scrub-1"]!.chains[0]!.delete.attempted).toBeNull();
 	});
 
 	it("the delete reserve's provenance read fails: refused, nothing reserved", async () => {
@@ -312,17 +312,17 @@ describe("the open draw reads holding last, right before the compare-and-set", (
 });
 
 describe("what the delete draw and repo_delete say and spend when a read fails", () => {
-	it("a spent retry is named: the way on is root's", async () => {
+	it("a spent retry doesn't matter when no delete was sent: reserve it on its own", async () => {
 		const h = harness({
 			chains: [chainFixture({ delete: { attempted: null, confirmed: null, retries: 1 } })],
 			grants: [grantFixture()]
 		});
 		(h.github.identity as Mock).mockImplementation(async () => {
-			if (h.readState().scrubs!["scrub-1"]!.chains[0]!.delete.attempted !== null) throw new Error("read down");
+			if (h.readState().grants![0]!.items[0]!.status === "drawn") throw new Error("read down");
 			return { id: 11, fullName: "example-org/repo" };
 		});
 		await expect(h.call({ action: "batch_draw", grantId: "grant-1", owner: "example-org", repo: "repo", ...ARGS })).rejects.toThrow(
-			/The one retry is already spent, so the way on is root's: check the repo at example-org\/repo, then `sudo gh-broker scrub retire example-org\/repo`/
+			/nothing is recorded as sent\. The batch item is used up; reserve the delete on its own\./
 		);
 	});
 
