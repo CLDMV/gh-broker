@@ -126,9 +126,16 @@ export type SnapshotKind =
 	| "teams"
 	| "actions";
 
+/** The format of the snapshots this version takes. A snapshot with no number, or a lower one,
+ * was taken by a reader that could cut a list short without saying so: the delete reserve
+ * refuses it, and the way out is abort and a new open. */
+export const SNAPSHOT_FORMAT = 1;
+
 /** A chain's snapshot as the store holds it (design #291 §3a/§4): values stay opaque here. */
 export interface ChainSnapshot {
 	takenAt: string;
+	/** The format number the open stamped; absent on a snapshot an older version took. */
+	format?: number;
 	kinds: Partial<Record<SnapshotKind, unknown>>;
 	/** Per-issue lock and pin state, by original number. */
 	issueState: Record<string, { locked: boolean; pinned: boolean; activeLockReason: LockReason | null }>;
@@ -461,6 +468,7 @@ function normalizeIssueState(v: ChainSnapshot["issueState"]): ChainSnapshot["iss
 const isChainSnapshot = (v: unknown): v is ChainSnapshot =>
 	isObject(v) &&
 	isIso(v.takenAt) &&
+	(v.format === undefined || (typeof v.format === "number" && Number.isInteger(v.format))) &&
 	isObject(v.kinds) &&
 	isIssueState(v.issueState) &&
 	(v.orgSecretAccess === undefined ||

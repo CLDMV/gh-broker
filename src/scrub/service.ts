@@ -59,6 +59,7 @@ import {
 	type ScrubState,
 	type SessionRecord,
 	type HaltRecord,
+	SNAPSHOT_FORMAT,
 	asRecord,
 	asRecords
 } from "./types.ts";
@@ -189,8 +190,27 @@ function recordMappingFailure(failed: Array<{ item: string; status: number; kind
 	failed.push({ item, status: 0, kind: "mapping" });
 }
 
+/** The rows one snapshot kind holds. A kind or an inner list that is absent is empty. One that
+ * is present but is not a list of objects, or has a row without its name (`nameKey`), makes the
+ * snapshot unreadable: it throws, so a malformed kind can never be counted as an empty one and
+ * the restore reported complete over it. */
+export function snapshotRows(kind: string, value: unknown, nameKey?: string): Array<Record<string, unknown>> {
+	if (value === undefined) return [];
+	if (!isRecordArray(value) || (nameKey !== undefined && !value.every((row) => typeof row[nameKey] === "string" && row[nameKey] !== "")))
+		throw new Error(`the snapshot's ${kind} cannot be read — nothing is counted as restored`);
+	return value;
+}
+
+/** A block that holds an inner list (`{ variables: [...] }`): absent is empty, a present value
+ * that is not an object is unreadable. */
+function snapshotBlock(kind: string, value: unknown): Record<string, unknown> {
+	if (value === undefined) return {};
+	if (!isRecord(value)) throw new Error(`the snapshot's ${kind} cannot be read — nothing is counted as restored`);
+	return value;
+}
+
 /** The item names one snapshot kind holds — what "applied or waived" is counted over.
- * Values never leave here; only names. */
+ * Values never leave here; only names. Throws when the kind is present but unreadable. */
 export function restoreItemsOf(kind: string, value: unknown): string[] {
 	if (kind === "meta") {
 		const m = isRecord(value) ? value : {};
@@ -198,36 +218,24 @@ export function restoreItemsOf(kind: string, value: unknown): string[] {
 	}
 	if (kind === "features") return ["has_issues", "has_wiki", "has_projects", "has_discussions"];
 	if (kind === "merge") return Object.keys(isRecord(value) ? value : {});
-	if (kind === "custom_properties") return (isRecordArray(value) ? value : []).map((p) => String(p.property_name ?? "")).filter(Boolean);
-	if (kind === "variables") {
-		const outer = isRecord(value) ? value : {};
-		const vars = isRecordArray(outer.variables) ? outer.variables : [];
-		return vars.map((v) => String(v.name ?? "")).filter(Boolean);
-	}
+	const names = (rows: Array<Record<string, unknown>>, key: string): string[] => rows.map((row) => String(row[key]));
+	if (kind === "custom_properties") return names(snapshotRows(kind, value, "property_name"), "property_name");
+	if (kind === "variables") return names(snapshotRows(kind, snapshotBlock(kind, value).variables, "name"), "name");
 	if (kind === "environments")
-		return (isRecordArray(value) ? value : []).flatMap((e) => {
-			const name = String(e.name ?? "");
-			if (!name) return [];
-			const varsBlock = isRecord(e.variables) ? e.variables : {};
-			const vars = isRecordArray(varsBlock.variables) ? varsBlock.variables : [];
-			const policiesBlock = isRecord(e.branchPolicies) ? e.branchPolicies : {};
-			const policies = isRecordArray(policiesBlock.branch_policies) ? policiesBlock.branch_policies : [];
-			return [
-				name,
-				...vars
-					.map((v) => String(v.name ?? ""))
-					.filter(Boolean)
-					.map((v) => `${name}/var/${v}`),
-				...policies
-					.map((p) => String(p.name ?? ""))
-					.filter(Boolean)
-					.map((p) => `${name}/policy/${p}`)
-			];
+		return snapshotRows(kind, value, "name").flatMap((e) => {
+			const name = String(e.name);
+			const vars = snapshotRows(`${kind} variables`, snapshotBlock(`${kind} variables`, e.variables).variables, "name");
+			const policies = snapshotRows(
+				`${kind} branch policies`,
+				snapshotBlock(`${kind} branch policies`, e.branchPolicies).branch_policies,
+				"name"
+			);
+			return [name, ...names(vars, "name").map((v) => `${name}/var/${v}`), ...names(policies, "name").map((p) => `${name}/policy/${p}`)];
 		});
 	if (kind === "webhooks")
 		// The item key is the snapshot's hook id plus the TARGET HOST only (design §4c):
 		// a full URL never becomes an item name, an audit target or a manual line.
-		return (isRecordArray(value) ? value : [])
+		return snapshotRows(kind, value)
 			.map((h) => {
 				const id = String(h.id ?? "");
 				const url = String((isRecord(h.config) ? h.config : {}).url ?? "");
@@ -241,10 +249,10 @@ export function restoreItemsOf(kind: string, value: unknown): string[] {
 				return id && host ? `${id}@${host}` : "";
 			})
 			.filter(Boolean);
-	if (kind === "collaborators") return (isRecordArray(value) ? value : []).map((c) => String(c.login ?? "")).filter(Boolean);
-	if (kind === "teams") return (isRecordArray(value) ? value : []).map((t) => String(t.slug ?? "")).filter(Boolean);
-	if (kind === "labels") return (isRecordArray(value) ? value : []).map((l) => String(l.name ?? "")).filter(Boolean);
-	if (kind === "milestones") return (isRecordArray(value) ? value : []).map((m) => String(m.title ?? "")).filter(Boolean);
+	if (kind === "collaborators") return names(snapshotRows(kind, value, "login"), "login");
+	if (kind === "teams") return names(snapshotRows(kind, value, "slug"), "slug");
+	if (kind === "labels") return names(snapshotRows(kind, value, "name"), "name");
+	if (kind === "milestones") return names(snapshotRows(kind, value, "title"), "title");
 	if (kind === "default_branch") return typeof value === "string" && value ? [value] : [];
 	return [];
 }
@@ -1182,6 +1190,7 @@ export class ScrubService implements ScrubVerbs {
 					`${unresolvedTransfers.length} transfer record(s) are still unresolved — run issue_transfer_out (or abort) to adopt them before the delete. Nothing was reserved.`,
 					{ scrub: context }
 				);
+			if (this.oldSnapshot(chain)) throw new ScrubRefusal(this.oldSnapshotText(fullName), { scrub: context });
 		}
 		if (kind === "npm_ack" && chain.npmAck !== null)
 			throw new ScrubRefusal(`the npm ack at ${fullName} is already recorded — nothing to ack. Nothing was reserved.`, { scrub: context });
@@ -1563,6 +1572,10 @@ export class ScrubService implements ScrubVerbs {
 							`item ${i + 1}: the chain at ${fullName} has an attempted delete — a crashed delete's retry needs a §3b reservation, not a batch. Nothing was reserved.`,
 							{ scrub: { action: "reserve", scrubId, chain: chain.oldName } }
 						);
+					if (step === "delete" && this.oldSnapshot(chain))
+						throw new ScrubRefusal(`item ${i + 1}: ${this.oldSnapshotText(fullName)}`, {
+							scrub: { action: "reserve", scrubId, chain: chain.oldName }
+						});
 					// H6 (M5's id switch dropped the per-step backstop): the live repo at the
 					// name must be the chain's old id — a delete+recreate at the name is not
 					// this chain's repo, and a batch would delete the wrong repo.
@@ -2656,6 +2669,7 @@ export class ScrubService implements ScrubVerbs {
 											? {
 													snapshot: {
 														takenAt: iso(now),
+														format: SNAPSHOT_FORMAT,
 														kinds: snapshot.kinds,
 														issueState: snapshot.issueState,
 														orgSecretAccess: snapshot.orgSecretAccess
@@ -2672,6 +2686,12 @@ export class ScrubService implements ScrubVerbs {
 			return { phaseChanged: phase === "snapshotted" };
 		});
 		if (opened.phaseChanged) await this.writeMarker(() => this.markerPhaseContent(grant.scrubId));
+		// The single open writes the snapshot's manual lines; the draw writes the one that
+		// names a webhook the restore cannot recreate.
+		const urlless = snapshot
+			? this.urllessWebhooksLine({ takenAt: iso(this.now()), kinds: snapshot.kinds, issueState: snapshot.issueState })
+			: undefined;
+		if (urlless) this.manualLine(grant.scrubId, fullName, urlless);
 		return {
 			result: {
 				opened: fullName,
@@ -3029,7 +3049,7 @@ export class ScrubService implements ScrubVerbs {
 							}))
 						: [],
 					snapshotKinds: chain.snapshot ? Object.keys(chain.snapshot.kinds) : [],
-					restoreComplete: this.restoreComplete(chain),
+					restoreComplete: this.restoreCompleteShown(chain),
 					secretAccessRun: chain.secretAccess !== null,
 					onboarding: chain.onboarding
 						? { workflow: chain.onboarding.workflow, runId: chain.onboarding.runId, bound: chain.onboarding.bound }
@@ -3983,7 +4003,33 @@ export class ScrubService implements ScrubVerbs {
 		if (hooks > 0)
 			lines.push(`the snapshot holds ${hooks} webhook(s) — they are recreated inactive; turn each on by hand when its secret is back`);
 		if (npmProvenance) lines.push("the repo has npm provenance — check the npm Trusted Publisher registration by hand");
+		const urlless = this.urllessWebhooksLine(snapshot);
+		if (urlless) lines.push(urlless);
 		return lines;
+	}
+
+	/** Whether the chain holds a snapshot an older version took (no format number, or a lower
+	 * one): its lists can be short with nothing to show it. A chain with no snapshot at all is
+	 * refused where it is today, at the consume and the draw. */
+	private oldSnapshot(chain: ChainRecord): boolean {
+		return chain.snapshot !== null && (chain.snapshot.format ?? 0) < SNAPSHOT_FORMAT;
+	}
+
+	private oldSnapshotText(fullName: string): string {
+		return `the snapshot at ${fullName} was taken by an older version and can miss settings — run abort until the issues are back (they get new numbers), then open the scrub again. settings_snapshot does not repair it. Nothing was reserved.`;
+	}
+
+	/** The ids of the webhooks the snapshot holds without a URL: GitHub's schema allows one, it
+	 * cannot be created again, and the restore skips it. Ids only, never a URL. */
+	private urllessWebhooksLine(snapshot: ChainSnapshot): string | undefined {
+		const ids = snapshotRows("webhooks", snapshot.kinds.webhooks)
+			.filter((hook) => {
+				const url = (isRecord(hook.config) ? hook.config : {}).url;
+				return typeof url !== "string" || url === "";
+			})
+			.map((hook) => String(hook.id));
+		if (ids.length === 0) return undefined;
+		return `webhook(s) ${ids.join(", ")} have no URL in the snapshot and are not recreated — check them by hand`;
 	}
 
 	private customRolesLine(snapshot: ChainSnapshot): string | undefined {
@@ -4173,6 +4219,7 @@ export class ScrubService implements ScrubVerbs {
 												? {
 														snapshot: {
 															takenAt: iso(now),
+															format: SNAPSHOT_FORMAT,
 															kinds: snapshot.kinds,
 															issueState: snapshot.issueState,
 															orgSecretAccess: snapshot.orgSecretAccess
@@ -4457,6 +4504,8 @@ export class ScrubService implements ScrubVerbs {
 				for (const [number, record] of Object.entries(open.issueState)) if (issueState[number] === undefined) issueState[number] = record;
 			const snapshot: ChainSnapshot = {
 				takenAt: iso(this.now()),
+				// A retake keeps the open-time snapshot's format number: an old snapshot stays old.
+				...(open?.format !== undefined ? { format: open.format } : {}),
 				kinds, // the access-granting kinds filtered in place above
 				issueState,
 				orgSecretAccess: read.orgSecretAccess
@@ -4499,6 +4548,7 @@ export class ScrubService implements ScrubVerbs {
 		if (scope.scrub.holdingLock === null)
 			throw new ScrubRefusal("the holding lock is not held — the first open of the scrub acquires it", { scrub: context });
 		if (scope.chain.snapshot === null) throw new ScrubRefusal("the chain has no snapshot — the first open takes it", { scrub: context });
+		this.requireReadableSnapshot(scope.chain, context);
 		await this.store.run(() => {
 			const state = this.mustRead();
 			const scope2 = this.resolveActionScope(state, caller, action);
@@ -4551,7 +4601,7 @@ export class ScrubService implements ScrubVerbs {
 				throw err;
 			}
 		};
-		for (const item of isRecordArray(snapshot.kinds.labels) ? snapshot.kinds.labels : []) {
+		for (const item of snapshotRows("labels", snapshot.kinds.labels)) {
 			const name = item.name;
 			if (typeof name !== "string" || labelNames.has(name.toLowerCase())) continue;
 			await create(`the label "${name}"`, () =>
@@ -4562,7 +4612,7 @@ export class ScrubService implements ScrubVerbs {
 				})
 			);
 		}
-		for (const item of isRecordArray(snapshot.kinds.milestones) ? snapshot.kinds.milestones : []) {
+		for (const item of snapshotRows("milestones", snapshot.kinds.milestones)) {
 			const title = item.title;
 			if (typeof title !== "string" || milestoneTitles.has(title)) continue;
 			await create(`the milestone "${title}"`, () =>
@@ -6286,6 +6336,7 @@ export class ScrubService implements ScrubVerbs {
 		const context: ScrubAudit = { action, scrubId: scope.scrub.scrubId, chain: scope.chain.oldName, target: scope.chain.oldName };
 		this.requireToken(scope, tokenHash, context);
 		this.requireCreateDone(scope, context);
+		this.requireReadableSnapshot(scope.chain, context);
 		const phase = scope.chain.phase;
 		const later = kinds.filter((k) => k !== "labels" && k !== "milestones" && k !== "actions");
 		if (phase === "created") {
@@ -6303,7 +6354,7 @@ export class ScrubService implements ScrubVerbs {
 			// or root-waived (design §4c — the agent's waive cannot reach a protected env).
 			if (kinds.includes("actions")) {
 				const envRows = isRecord(scope.chain.snapshot?.kinds) ? scope.chain.snapshot.kinds.environments : undefined;
-				const envs = (isRecordArray(envRows) ? envRows : []).filter((e) => {
+				const envs = snapshotRows("environments", envRows).filter((e) => {
 					const detail = isRecord(e.detail) ? e.detail : {};
 					return Array.isArray(detail.protection_rules) && detail.protection_rules.length > 0;
 				});
@@ -6441,6 +6492,30 @@ export class ScrubService implements ScrubVerbs {
 		return { phase, manual };
 	}
 
+	/** Refuse, before anything is spent or written, when a snapshot kind is present but cannot
+	 * be read. A malformed kind is never counted as an empty one, so a restore over it could
+	 * not be shown complete. */
+	private requireReadableSnapshot(chain: ChainRecord, context: ScrubAudit): void {
+		try {
+			restoreCompleteOf(chain);
+		} catch (err) {
+			throw new ScrubRefusal(
+				`${errMessage(err)}. Nothing was run. The chain cannot finish with it: ask root to end it with "sudo gh-broker scrub retire ${chain.oldName}".`,
+				{ scrub: context }
+			);
+		}
+	}
+
+	/** `session_status` shows one chain's completeness; a snapshot that cannot be read shows
+	 * "unreadable" for that chain only, so one bad snapshot does not hide the others. */
+	private restoreCompleteShown(chain: ChainRecord): boolean | "unreadable" {
+		try {
+			return this.restoreComplete(chain);
+		} catch {
+			return "unreadable";
+		}
+	}
+
 	/** The completeness rule (design §4c, settings_restore): every item of every snapshot
 	 * kind except `actions` is applied or waived. */
 	private restoreComplete(chain: ChainRecord): boolean {
@@ -6569,7 +6644,7 @@ export class ScrubService implements ScrubVerbs {
 		}
 		if (kind === "custom_properties") {
 			const customProps = kinds.custom_properties;
-			for (const prop of isRecordArray(customProps) ? customProps : []) {
+			for (const prop of snapshotRows("custom_properties", customProps)) {
 				// The snapshot's rows are opaque here; a row off the docs' shape (a string
 				// name, a string/string[]/null value) is a recorded failure, never a cast.
 				const propertyName = typeof prop.property_name === "string" ? prop.property_name : "";
@@ -6593,8 +6668,8 @@ export class ScrubService implements ScrubVerbs {
 			// The SNAPSHOT's value wins (design §4c, Order step 10): a variable that exists
 			// with the same value is satisfied; one that differs is UPDATED, never skipped.
 			const live = new Map((await this.gh.listVariables(chain.oldName)).map((v) => [v.name, v.value]));
-			const variablesOuter = isRecord(kinds.variables) ? kinds.variables : {};
-			const variableRows = isRecordArray(variablesOuter.variables) ? variablesOuter.variables : [];
+			const variablesOuter = snapshotBlock("variables", kinds.variables);
+			const variableRows = snapshotRows("variables", variablesOuter.variables);
 			for (const v of variableRows) {
 				const name = String(v.name ?? "");
 				const value = String(v.value ?? "");
@@ -6615,7 +6690,7 @@ export class ScrubService implements ScrubVerbs {
 			return;
 		}
 		if (kind === "environments") {
-			for (const env of isRecordArray(kinds.environments) ? kinds.environments : []) {
+			for (const env of snapshotRows("environments", kinds.environments)) {
 				const name = String(env.name ?? "");
 				if (!name) continue;
 				// The wait timer and the reviewers come from the detail's protection_rules[]
@@ -6690,8 +6765,8 @@ export class ScrubService implements ScrubVerbs {
 				applied.push(name);
 				// The environment's variables and branch policies are part of the item: they
 				// restore through their own endpoints, and the completeness rule counts them.
-				const envVarsOuter = isRecord(env.variables) ? env.variables : {};
-				const envVarRows = isRecordArray(envVarsOuter.variables) ? envVarsOuter.variables : [];
+				const envVarsOuter = snapshotBlock("environment variables", env.variables);
+				const envVarRows = snapshotRows("environment variables", envVarsOuter.variables);
 				for (const v of envVarRows) {
 					const varName = String(v.name ?? "");
 					if (!varName) continue;
@@ -6704,8 +6779,8 @@ export class ScrubService implements ScrubVerbs {
 						recordFailure(item, err);
 					}
 				}
-				const policiesOuter = isRecord(env.branchPolicies) ? env.branchPolicies : {};
-				const policyRows = isRecordArray(policiesOuter.branch_policies) ? policiesOuter.branch_policies : [];
+				const policiesOuter = snapshotBlock("environment branch policies", env.branchPolicies);
+				const policyRows = snapshotRows("environment branch policies", policiesOuter.branch_policies);
 				for (const policy of policyRows) {
 					const pattern = String(policy.name ?? "");
 					if (!pattern) continue;
@@ -6730,7 +6805,7 @@ export class ScrubService implements ScrubVerbs {
 			// response, an audit target or manual.md. The hook's content_type and
 			// insecure_ssl live UNDER config (the docs' GET shape).
 			const live = await this.gh.listWebhooks(chain.oldName);
-			for (const hook of isRecordArray(kinds.webhooks) ? kinds.webhooks : []) {
+			for (const hook of snapshotRows("webhooks", kinds.webhooks)) {
 				const id = String(hook.id ?? "");
 				const hookConfig = isRecord(hook.config) ? hook.config : {};
 				const url = String(hookConfig.url ?? "");
@@ -6802,7 +6877,7 @@ export class ScrubService implements ScrubVerbs {
 			return;
 		}
 		if (kind === "collaborators") {
-			for (const c of isRecordArray(kinds.collaborators) ? kinds.collaborators : []) {
+			for (const c of snapshotRows("collaborators", kinds.collaborators)) {
 				const login = String(c.login ?? "");
 				if (!login) continue;
 				// The docs' permission ladder for the collaborators PUT
@@ -6834,7 +6909,7 @@ export class ScrubService implements ScrubVerbs {
 				recordFailure("teams", new Error("the chain's name is not owner/repo"));
 				return;
 			}
-			for (const t of isRecordArray(kinds.teams) ? kinds.teams : []) {
+			for (const t of snapshotRows("teams", kinds.teams)) {
 				const slug = String(t.slug ?? "");
 				if (!slug) continue;
 				// The docs' team permission ladder (pull/triage/push/maintain/admin); the
@@ -7158,6 +7233,7 @@ export class ScrubService implements ScrubVerbs {
 		this.requireToken(scope, tokenHash, context);
 		if (scope.chain.phase !== "walked" && scope.chain.phase !== "restored" && scope.chain.phase !== "actions-on")
 			throw new ScrubRefusal(`restore_waive runs from the walked phase on (the chain is ${scope.chain.phase})`, { scrub: context });
+		this.requireReadableSnapshot(scope.chain, context);
 		// The actions kind is waivable too: a snapshot setting the org policy refuses is
 		// recorded and waivable like any other item (never widened past it).
 		// B2: the waive is authorized ONLY by a failure this broker recorded.
@@ -7174,7 +7250,7 @@ export class ScrubService implements ScrubVerbs {
 		const envRows = isRecord(scope.chain.snapshot?.kinds) ? scope.chain.snapshot.kinds.environments : undefined;
 		const protectedEnv =
 			kind === "environments" &&
-			(isRecordArray(envRows) ? envRows : []).some((e) => {
+			snapshotRows("environments", envRows).some((e) => {
 				const detail = asRecord(e.detail);
 				return String(e.name ?? "") === item && Array.isArray(detail?.protection_rules) && detail.protection_rules.length > 0;
 			});
@@ -7689,6 +7765,7 @@ export class ScrubService implements ScrubVerbs {
 			);
 		if (chain.placeholders.length > 0)
 			throw new ScrubRefusal(`${chain.placeholders.length} placeholder(s) remain — delete them first`, { scrub: context });
+		this.requireReadableSnapshot(chain, context);
 		if (!this.restoreComplete(chain))
 			throw new ScrubRefusal("not every restore item is applied or waived — settings_restore and restore_waive first", { scrub: context });
 		if (!chain.secretAccess) throw new ScrubRefusal("secret_access has not run", { scrub: context });
@@ -7744,7 +7821,7 @@ export class ScrubService implements ScrubVerbs {
 		applied: string[],
 		failed: Array<{ item: string; status: number; kind?: "mapping" | "protected-env" }>
 	): Promise<void> {
-		const snapshotLabels = asRecords(chain.snapshot?.kinds.labels ?? []);
+		const snapshotLabels = snapshotRows("labels", chain.snapshot?.kinds.labels);
 		const have = new Set((await this.gh.labels(chain.oldName)).map((l) => l.name.toLowerCase()));
 		for (const label of snapshotLabels) {
 			const name = typeof label.name === "string" ? label.name : "";
@@ -7778,7 +7855,7 @@ export class ScrubService implements ScrubVerbs {
 		applied: string[],
 		failed: Array<{ item: string; status: number; kind?: "mapping" | "protected-env" }>
 	): Promise<void> {
-		const snapshotMilestones = asRecords(chain.snapshot?.kinds.milestones ?? []);
+		const snapshotMilestones = snapshotRows("milestones", chain.snapshot?.kinds.milestones);
 		const have = new Set((await this.gh.milestones(chain.oldName)).map((m) => m.title));
 		for (const milestone of snapshotMilestones) {
 			const title = typeof milestone.title === "string" ? milestone.title : "";
