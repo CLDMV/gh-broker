@@ -325,7 +325,7 @@ export function reconnect(rest: string[], config: ConfigLayer, d: ReconnectDeps)
 	const where = (pane: Pane): string => ` (${shown(pane.session)}, ${shown(pane.cwd)})`;
 	// The shape every per-pane line shares: user, socket, pane, where it sits, key, verdict.
 	const line = (user: string, socket: string, pane: string, key: string | undefined, verdict: string, loc = ""): string =>
-		`${user} ${shown(socket)} ${clean(pane)}${loc} ${key ?? "-"} ${verdict}`;
+		`${user} ${shown(socket)} ${shown(pane)}${loc} ${key ?? "-"} ${verdict}`;
 	const skip = (user: string, socket: string, pane: string, key: string | undefined, why: string, loc = ""): void => {
 		d.log(line(user, socket, pane, key, `skipped (${why})`, loc));
 		skipped++;

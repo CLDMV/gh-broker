@@ -51,7 +51,7 @@ import { statePathOf, type OtpDeps } from "./otp-cli.ts";
 import { addClaudeConfigDirs, type ConfigLayer } from "./config-merge.ts";
 import { spendRecentCodes, withoutUser } from "./otp.ts";
 import type { SmokeResult } from "./smoke.ts";
-import { clean, shown } from "./clean.ts";
+import { clean, shown, why } from "./clean.ts";
 
 /** The effects the `agent` commands (and the installer's agent step) use. */
 export interface AgentDeps extends Pick<OtpDeps, "log" | "error" | "now" | "readState" | "writeState" | "versions" | "restart"> {
@@ -126,7 +126,7 @@ function parseAgentArgs(rest: string[]): { names: string[]; noMcp: boolean; clau
 function rememberFolders(config: ConfigLayer, user: string, dirs: string[], d: AgentDeps): ConfigLayer {
 	const next = { ...config, claudeConfigDirs: addClaudeConfigDirs(config.claudeConfigDirs, { [user]: dirs }) };
 	d.writeConfig(next);
-	d.log(`${user}: Claude config folders kept in the broker config: ${next.claudeConfigDirs[user]!.join(", ")}`);
+	d.log(`${user}: Claude config folders kept in the broker config: ${next.claudeConfigDirs[user]!.map((f) => shown(f)).join(", ")}`);
 	return next;
 }
 
@@ -195,9 +195,7 @@ function configureFolder(user: string, place: Place, info: UserInfo, dir: string
 		}
 		// Root is working in a folder the agent owns, so a write can fail on anything the agent puts
 		// in the way (a directory where the backup goes). Report it; it must not stop the caller.
-		d.error(
-			`${user}: could not write the MCP config${where}: ${clean((err as Error).message)}. Add this under "mcpServers" in ${file} by hand:`
-		);
+		d.error(`${user}: could not write the MCP config${where}: ${why(err)}. Add this under "mcpServers" in ${file} by hand:`);
 		d.log(JSON.stringify({ github: entry }, null, "\t"));
 		return "failed";
 	}
@@ -228,9 +226,7 @@ export async function smokeAgent(user: string, config: ConfigLayer, d: Pick<Agen
 		d.log(`${user}: broker answered on ${sock} (${r.tools.length} tools)`);
 		return true;
 	} catch (err) {
-		d.error(
-			`${user}: smoke test failed on ${clean(sock)}: ${clean((err as Error).message)}\n  check: journalctl -u gh-broker -n 30 --no-pager`
-		);
+		d.error(`${user}: smoke test failed on ${shown(sock)}: ${why(err)}\n  check: journalctl -u gh-broker -n 30 --no-pager`);
 		return false;
 	}
 }
@@ -279,7 +275,7 @@ function remove(config: ConfigLayer, user: string, d: AgentDeps): number {
 					continue;
 				}
 				d.error(
-					`${user}: could not remove the broker entry from ${shown(folder)}/${MCP_FILE}: ${clean((err as Error).message)}. The agent is unregistered anyway; remove the entry by hand.`
+					`${user}: could not remove the broker entry from ${shown(folder)}/${MCP_FILE}: ${why(err)}. The agent is unregistered anyway; remove the entry by hand.`
 				);
 			}
 		}
@@ -321,7 +317,7 @@ function list(config: ConfigLayer, d: AgentDeps): number {
 			try {
 				mcp = mcpFileStatus({ folder: info.home, user: a.user, dir, uid: info.uid }, d.mcpIO);
 			} catch (err) {
-				mcp = `can't read (${clean((err as Error).message)})`; // one agent's file must not hide the others
+				mcp = `can't read (${why(err)})`; // one agent's file must not hide the others
 			}
 			const others: string[] = [];
 			for (const place of extraFolders(info, d, config, a.user)) {
@@ -330,7 +326,7 @@ function list(config: ConfigLayer, d: AgentDeps): number {
 				try {
 					status = inFolder(place, info, d, (io) => mcpFileStatus({ folder, user: a.user, dir, uid: info.uid, ifAbsent: null }, io));
 				} catch (err) {
-					status = err instanceof SkippedFolder ? `skipped (${clean(err.message)})` : `can't read (${clean((err as Error).message)})`;
+					status = err instanceof SkippedFolder ? `skipped (${clean(err.message)})` : `can't read (${why(err)})`;
 				}
 				if (status) others.push(`${shown(folder)}: ${status}`);
 			}
