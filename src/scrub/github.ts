@@ -896,16 +896,17 @@ export function scrubGithub(octokit: () => Octokit, holdingRepo: string, opts: {
 		},
 		listIssueDatabaseIds: (fullName) => {
 			const { owner, repo } = split(fullName);
-			return fullList(
-				octokit(),
-				"GET /repos/{owner}/{repo}/issues",
-				{ owner, repo, state: "all" },
-				{ id: (row) => row.number },
-				signal()
-			).then((items) =>
-				// The map's typed issue rows: id is a number, pull_request marks a PR.
-				// The map's issue id is number | bigint — the seam's contract is number.
-				items.filter((i) => i.pull_request === undefined).map((i) => Number(i.id))
+			return fullList(octokit(), "GET /repos/{owner}/{repo}/issues", { owner, repo, state: "all" }, { id: (row) => row.id }, signal()).then(
+				(items) =>
+					// A row's id is what the sub-issue guard compares: it must be a whole number. A row
+					// is a PR only when `pull_request` is an object.
+					items
+						.filter((i) => !isRecordRest(i.pull_request))
+						.map((i) => {
+							const id = Number(i.id);
+							if (!Number.isInteger(id)) throw new Error("GET /repos/{owner}/{repo}/issues returned an issue without a numeric id");
+							return id;
+						})
 			);
 		},
 		listWebhooks: (fullName) => {
@@ -1125,7 +1126,7 @@ async function allIssuesOf(
 	// `pull_request` marks a PR only when it is an object.
 	const numbers = walk.rows.filter((item) => !isRecordRest(item.pull_request)).map((item) => Number(item.number));
 	if (numbers.length === 0) await expectNoIssues(octokit, owner, repo, signal);
-	return { count: numbers.length, lowest: numbers.length === 0 ? undefined : Math.min(...numbers) };
+	return { count: numbers.length, lowest: numbers.length === 0 ? undefined : numbers.reduce((a, b) => (b < a ? b : a)) };
 }
 
 /** The second count behind an empty issue list: GitHub's own `issues.totalCount` must be zero. */
