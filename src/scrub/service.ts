@@ -257,6 +257,38 @@ export function restoreItemsOf(kind: string, value: unknown): string[] {
 	return [];
 }
 
+/** Throws unless every snapshot kind (actions aside) can be read: it goes through every kind's
+ * items without stopping at the first one not yet restored, so a malformed kind behind an
+ * unrestored one is found at the first call. An environment's protection is read the way the
+ * restore reads it: a `protection_rules` that is not a list of objects, or a
+ * `deployment_branch_policy` that is not an object with both booleans, would come back as an
+ * environment with no rules, so a snapshot holding one is unreadable. */
+export function requireReadableKinds(chain: ChainRecord): void {
+	if (!chain.snapshot) return;
+	for (const [kind, value] of Object.entries(chain.snapshot.kinds)) {
+		if (kind === "actions") continue;
+		restoreItemsOf(kind, value);
+		if (kind !== "environments") continue;
+		for (const env of snapshotRows(kind, value, "name")) {
+			const detail = env.detail;
+			if (detail === undefined) continue;
+			const policy = isRecord(detail) ? detail.deployment_branch_policy : undefined;
+			if (
+				!isRecord(detail) ||
+				Array.isArray(detail) ||
+				(detail.protection_rules !== undefined && !isRecordArray(detail.protection_rules)) ||
+				(policy !== undefined &&
+					policy !== null &&
+					(!isRecord(policy) ||
+						Array.isArray(policy) ||
+						typeof policy.protected_branches !== "boolean" ||
+						typeof policy.custom_branch_policies !== "boolean"))
+			)
+				throw new Error(`the snapshot's environment "${String(env.name)}" protection cannot be read — nothing is counted as restored`);
+		}
+	}
+}
+
 /** Whether every snapshot kind's items (except actions) are applied or waived — the
  * completeness rule the restore's phase ladder and `finish` both count on. */
 export function restoreCompleteOf(chain: ChainRecord): boolean {
@@ -1295,7 +1327,7 @@ export class ScrubService implements ScrubVerbs {
 			};
 			const reservation: ScrubReservation =
 				kind === "delete"
-					? { ...base, kind: "delete", issueCount, npmProvenance: provenance, ...(npmNote !== undefined ? { npmNote } : {}) }
+					? { ...base, kind: "delete", issueCount, npmProvenance: provenance, ...(npmNote !== undefined ? { npm: { note: npmNote } } : {}) }
 					: { ...base, kind: "npm_ack", packages };
 			this.store.write({
 				...state,
@@ -1698,7 +1730,7 @@ export class ScrubService implements ScrubVerbs {
 				...(entry.budgets !== undefined ? { budgets: entry.budgets } : {}),
 				...(lengthEstimate !== undefined ? { sessionLengthSeconds: lengthEstimate, globalShare: shareEstimate } : {}),
 				...(npmProvenance !== undefined ? { npmProvenance } : {}),
-				...(npmNote !== undefined ? { npmNote } : {}),
+				...(npmNote !== undefined ? { npm: { note: npmNote } } : {}),
 				...(entry.packages !== undefined ? { packages: entry.packages } : {})
 			});
 		}
@@ -6506,7 +6538,7 @@ export class ScrubService implements ScrubVerbs {
 	 * not be shown complete. */
 	private requireReadableSnapshot(chain: ChainRecord, context: ScrubAudit): void {
 		try {
-			restoreCompleteOf(chain);
+			requireReadableKinds(chain);
 		} catch (err) {
 			throw new ScrubRefusal(
 				`${errMessage(err)}. Nothing was run. The chain cannot finish with it: ask root to end it with "sudo gh-broker scrub retire ${chain.oldName}".`,
@@ -6519,6 +6551,7 @@ export class ScrubService implements ScrubVerbs {
 	 * "unreadable" for that chain only, so one bad snapshot does not hide the others. */
 	private restoreCompleteShown(chain: ChainRecord): boolean | "unreadable" {
 		try {
+			requireReadableKinds(chain);
 			return this.restoreComplete(chain);
 		} catch {
 			return "unreadable";
