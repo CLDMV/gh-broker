@@ -93,8 +93,8 @@ describe("a swapped secret is growth", () => {
 			const after = await read({ [kind]: ["NEW"] });
 			expect(before.secrets[kind]).toBe(1);
 			expect(after.secrets[kind]).toBe(1);
-			expect(before.identities?.secrets?.[kind]).toEqual(["OLD"]);
-			expect(after.identities?.secrets?.[kind]).toEqual(["NEW"]);
+			expect(before.identities?.secrets?.[kind]).toEqual([kind === "environment" ? "prod/OLD" : "OLD"]);
+			expect(after.identities?.secrets?.[kind]).toEqual([kind === "environment" ? "prod/NEW" : "NEW"]);
 			expect(destructionGrown(before, after)).toBe(true);
 		});
 
