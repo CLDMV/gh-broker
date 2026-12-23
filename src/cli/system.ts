@@ -34,7 +34,7 @@ import {
 } from "node:fs";
 import { join, dirname } from "node:path";
 import { NODE_PATH } from "./agents.ts";
-import { line, shown, Told, why } from "./clean.ts";
+import { line, shown, Told, why, type Line } from "./clean.ts";
 import { copyRuntimeDeps, runtimeDepDirs } from "./runtime-deps.ts";
 
 /** The directory the broker's node (NODE_PATH) lives in: root:root 0755, never service-user-owned. */
@@ -202,7 +202,8 @@ export interface NodeSourceDeps {
 	version: (bin: string) => Promise<string>;
 	/** Download the latest LTS node into `dest` (verified against the release's SHASUMS256.txt) and report the version and source. */
 	download: (dest: string) => Promise<string>; // the source description for the one-line verdict; the binary itself reports its version
-	log: (m: string) => void;
+	/** Only a finished {@link Line} is printed. */
+	log: (m: Line) => void;
 }
 
 /** One semver literal out of an engines range (">=22.0.0", "^22.0.0" → "22.0.0"; the first literal is the minimum). */
@@ -333,10 +334,10 @@ export async function ensureBrokerNodeLink(nodeBin: string, deps: NodeSourceDeps
 	 * `expected.version` when given (a swap between vetting and copying is refused) and must be an
 	 * even (LTS) major at or above the floor.
 	 */
-	const install = async (from: (dest: string) => Promise<string>, expected: { version?: string } = {}): Promise<void> => {
+	const install = async (from: (dest: string) => Promise<Line>, expected: { version?: string } = {}): Promise<void> => {
 		const temp = `${NODE_LINK_DIR}/node.tmp-${process.pid}`;
 		try {
-			const why = await from(temp);
+			const source = await from(temp);
 			chmodSync(temp, 0o755); // root:root 0755, like the directory
 			const v = normalizeVersion(await deps.version(temp)); // the copy must actually run
 			if (expected.version !== undefined && v !== expected.version)
@@ -345,7 +346,7 @@ export async function ensureBrokerNodeLink(nodeBin: string, deps: NodeSourceDeps
 			if (compareVersions(v, deps.floor) < 0)
 				throw new Error(`broker node: the copied node is v${v}, below the ${deps.floor} floor; not replacing it`);
 			renameSync(temp, NODE_PATH); // running bridges keep the old inode until this instant
-			deps.log(`broker node: v${v} ${why}`);
+			deps.log(line`broker node: v${shown(v)} ${source}`);
 		} catch (err) {
 			rmSync(temp, { force: true });
 			throw err;
@@ -389,7 +390,7 @@ export async function ensureBrokerNodeLink(nodeBin: string, deps: NodeSourceDeps
 			// between the vet and the run can only ever reach the path that was vetted.
 			real = vetNodePath(bin);
 		} catch (err) {
-			deps.log(`broker node: skipping ${shown(bin)}: ${why(err)}`);
+			deps.log(line`broker node: skipping ${shown(bin)}: ${why(err)}`);
 			continue;
 		}
 		let v: string;
@@ -412,13 +413,13 @@ export async function ensureBrokerNodeLink(nodeBin: string, deps: NodeSourceDeps
 	const existingUsable = existing !== undefined && isEvenMajor(existing) && compareVersions(existing, deps.floor) >= 0;
 	if (existingUsable) {
 		if (!best || compareVersions(best.version, existing!) <= 0) {
-			deps.log(`broker node: kept v${existing} (nothing newer on this box)`);
+			deps.log(line`broker node: kept v${shown(existing)} (nothing newer on this box)`);
 			return;
 		}
 		await install(
 			async (dest) => {
 				copyFileSync(best!.real, dest);
-				return `from ${best!.bin}`;
+				return line`from ${shown(best!.bin)}`;
 			},
 			{ version: best!.version }
 		);
@@ -428,13 +429,13 @@ export async function ensureBrokerNodeLink(nodeBin: string, deps: NodeSourceDeps
 	// download. The running copy here is provably unusable, so whatever the download brings — even,
 	// at or above the floor — replaces it.
 	if (!best) {
-		await install(async (dest) => `downloaded (${await deps.download(dest)})`);
+		await install(async (dest) => line`downloaded (${shown(await deps.download(dest))})`);
 		return;
 	}
 	await install(
 		async (dest) => {
 			copyFileSync(best.real, dest);
-			return `from ${best.bin}`;
+			return line`from ${shown(best.bin)}`;
 		},
 		{ version: best.version } // the copy must still be the binary that was vetted
 	);
