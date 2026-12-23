@@ -388,9 +388,32 @@ describe("an older snapshot's malformed environment protection is refused, never
 			"a deployment_branch_policy without a boolean",
 			{ name: "prod", deployment_branch_policy: { protected_branches: "no", custom_branch_policies: false } }
 		],
-		["a detail that is not an object", "prod"]
+		["a detail that is not an object", "prod"],
+		["a required_reviewers rule with no reviewers", { name: "prod", protection_rules: [{ id: 1, type: "required_reviewers" }] }],
+		[
+			"a required_reviewers rule with an empty reviewers list",
+			{ name: "prod", protection_rules: [{ type: "required_reviewers", reviewers: [] }] }
+		],
+		[
+			"a required_reviewers rule whose reviewers is not a list",
+			{ name: "prod", protection_rules: [{ type: "required_reviewers", reviewers: {} }] }
+		],
+		[
+			"a required_reviewers rule whose prevent_self_review is not a boolean",
+			{ name: "prod", protection_rules: [{ type: "required_reviewers", prevent_self_review: "yes", reviewers: [{ type: "User" }] }] }
+		],
+		["a wait_timer rule whose timer is not a whole number", { name: "prod", protection_rules: [{ type: "wait_timer", wait_timer: "5" }] }],
+		["a wait_timer rule with no timer", { name: "prod", protection_rules: [{ type: "wait_timer" }] }],
+		["a rule without a type", { name: "prod", protection_rules: [{ id: 3 }] }],
+		["a branch_policy rule with no deployment_branch_policy", { name: "prod", protection_rules: [{ type: "branch_policy" }] }],
+		["a detail with none of its fields", { id: 9 }]
 	])("requireReadableKinds refuses %s", (_what, detail) => {
 		expect(() => requireReadableKinds(chainWith(detail) as never)).toThrow(PROTECTION);
+	});
+
+	it("a reviewer without an id is not this check's to refuse: the restore reports it", () => {
+		const detail = { name: "prod", protection_rules: [{ type: "required_reviewers", reviewers: [{ type: "User", reviewer: {} }] }] };
+		expect(() => requireReadableKinds(chainWith(detail) as never)).not.toThrow();
 	});
 
 	it("rules that are a list, a null policy and a missing detail are readable", () => {
