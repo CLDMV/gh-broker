@@ -68,6 +68,7 @@ import { crashPoint } from "./crash.ts";
 import type { RepoIdentity } from "../core/verbs/scrub/repo-id.ts";
 import type { HoldingMarker } from "../core/verbs/scrub/holding-lock.ts";
 import { acquiredAtOf, markerRefusal, stateLockRefusal } from "./lock-check.ts";
+import { MarkerKeeper, markerSignature } from "./marker.ts";
 import type { SnapshotRead } from "../core/verbs/scrub/snapshot.ts";
 import type { ScrubGithub } from "./github.ts";
 import { Pacer } from "./pacer.ts";
@@ -390,6 +391,8 @@ export class ScrubService implements ScrubVerbs {
 	/** The GitHub calls' timeout (design #291 §4, PC): the create attempt's window bound. */
 	private readonly createTimeoutMs: number;
 	private readonly dispatchEntries: ScrubDispatchEntry[];
+	/** The one place that keeps SCRUB-LOCK.json in line with the state file. */
+	readonly markers: MarkerKeeper;
 	/**
 	 * Reservations whose code was spent but whose spend could not be recorded durably: every
 	 * later consume is refused in-process (the disk may still hold them pending). Process-local.
@@ -414,6 +417,22 @@ export class ScrubService implements ScrubVerbs {
 		this.holdingRepoName = options.holdingRepo;
 		this.createTimeoutMs = options.createTimeoutMs ?? 10_000;
 		this.dispatchEntries = options.dispatch ?? [];
+		this.markers = new MarkerKeeper({ store, github: () => this.github, pacer: this.pacer, now: this.now });
+	}
+
+	/** Starts the marker's own checks: one now, then every minute. Call once the repo ids are settled. */
+	start(): void {
+		this.markers.start();
+	}
+
+	/** Stops the timer and waits for a marker run in progress. */
+	async stop(): Promise<void> {
+		await this.markers.stop();
+	}
+
+	/** Waits until no marker run is in progress. */
+	async settleMarker(): Promise<void> {
+		await this.markers.idle();
 	}
 
 	async handle(rawArgs: Record<string, unknown>, caller: Caller): Promise<ScrubCallOutcome> {
@@ -444,6 +463,18 @@ export class ScrubService implements ScrubVerbs {
 		// only writer, so this is the cadence the design's single-store model gives — and is
 		// best-effort: a failure is logged and never blocks the action.
 		if (action !== "help") await this.pruneRetention();
+		const before = markerSignature(read.state);
+		try {
+			return await this.dispatch(action, rawArgs, caller);
+		} finally {
+			// An action that changed what the marker should say brings it up to date, a refusal included.
+			const after = this.store.read();
+			if (after.ok && markerSignature(after.state) !== before && !this.markers.confirms(after.state)) await this.markers.sync();
+		}
+	}
+
+	/** The action's own body. */
+	private async dispatch(action: string, rawArgs: Record<string, unknown>, caller: Caller): Promise<ScrubCallOutcome> {
 		switch (action) {
 			case "help":
 				return { result: { actions: SCRUB_ACTIONS }, audit: { action } };
@@ -1131,7 +1162,6 @@ export class ScrubService implements ScrubVerbs {
 						delete: { attempted: chain2.delete.attempted, confirmed: iso(this.now()), retries: chain2.delete.retries }
 					});
 				});
-				await this.writeMarker(() => this.markerPhaseContent(scrub.scrubId));
 				throw new ScrubRefusal(
 					"the delete landed while its record was still attempted — the crash recovery confirmed it (the old id is absent from the owner's complete repo list); before treating this as final, check the original wasn't transferred. The next step is repo_create. Nothing was reserved.",
 					{ scrub: { action: "reserve", scrubId: scrub.scrubId, chain: chainByName.oldName, target: fullName } }
@@ -2674,7 +2704,7 @@ export class ScrubService implements ScrubVerbs {
 			this.store.write({ ...state, scrubs });
 			return { record, chain, acquired, firstOpen: true };
 		});
-		if (section.acquired) await this.writeMarker(() => this.markerAcquireContent(grant.scrubId, caller.user));
+		if (section.acquired) await this.markers.sync({ wait: true });
 		// The snapshot: the chain's first session takes it; a failed read fails the open and
 		// the item stays drawn with the outcome recorded.
 		let snapshot: SnapshotRead | undefined;
@@ -2683,7 +2713,7 @@ export class ScrubService implements ScrubVerbs {
 		} catch (err) {
 			throw new ScrubRefusal(`the snapshot read failed (${errMessage(err)}) — the open failed; the item stays drawn`, { scrub: context });
 		}
-		const opened = await this.store.run(() => {
+		await this.store.run(() => {
 			const state = this.mustRead();
 			const now = this.effectiveNow(state);
 			const scrub = state.scrubs[grant.scrubId];
@@ -2719,9 +2749,7 @@ export class ScrubService implements ScrubVerbs {
 					}
 				}
 			});
-			return { phaseChanged: phase === "snapshotted" };
 		});
-		if (opened.phaseChanged) await this.writeMarker(() => this.markerPhaseContent(grant.scrubId));
 		// The single open writes the snapshot's manual lines; the draw writes the one that
 		// names a webhook the restore cannot recreate.
 		const urlless = snapshot
@@ -2906,7 +2934,6 @@ export class ScrubService implements ScrubVerbs {
 				}
 			});
 		});
-		await this.writeMarker(() => this.markerPhaseContent(grant.scrubId));
 		return {
 			result: { deleted: fullName, repoId: item.id, phase: "deleted", grantId: grant.grantId },
 			audit: { ...context, chain: item.name, target: `${fullName} (id ${item.id})` }
@@ -3109,7 +3136,8 @@ export class ScrubService implements ScrubVerbs {
 				revoked: g.revoked ?? null,
 				items: g.items.map((i) => ({ name: i.name, id: i.id, status: i.status, reason: i.reason ?? null }))
 			}));
-		return { chains, grants };
+		const marker = this.markers.status();
+		return { chains, grants, ...(marker ? { marker } : {}) };
 	}
 
 	/**
@@ -3319,7 +3347,7 @@ export class ScrubService implements ScrubVerbs {
 		// The marker write for the acquire (design #291 §4a): after the store and outside the
 		// store mutex, logged, retried once, and never blocking the scrub. The content is
 		// built inside the mutex from the store's committed state (review item 7).
-		if (section1.acquired) await this.writeMarker(() => this.markerAcquireContent(section1.record.scrubId, caller.user));
+		if (section1.acquired) await this.markers.sync({ wait: true });
 		// The snapshot (design #291 §4b): the chain's FIRST session takes it, every kind plus
 		// the per-issue lock and pin state, recorded only when every read succeeded — a
 		// failed read fails the open, and the code stays spent (the recovery is a
@@ -3338,7 +3366,6 @@ export class ScrubService implements ScrubVerbs {
 		const opened = await this.openConsume(openReservation, section1, fullName, snapshot);
 
 		// The marker write for the phase change to snapshotted.
-		if (opened.phaseChanged) await this.writeMarker(() => this.markerPhaseContent(section1.record.scrubId));
 		return { result: opened.result, audit: opened.audit, otp: opened.otp };
 	}
 
@@ -4081,111 +4108,6 @@ export class ScrubService implements ScrubVerbs {
 	}
 
 	/**
-	 * The holding marker write (design #291 §4a): the content comes from the caller's
-	 * `build`, which runs INSIDE the store mutex off the store's committed state (review
-	 * item 7) — two overlapping phase changes therefore each see both moves. The write
-	 * itself runs outside the mutex, is logged, retried once, and never blocks the scrub.
-	 * The current marker's sha is read at each attempt (a phase change replaces the file;
-	 * the acquire creates it), and the marker's phase list is MERGED in per chain: the
-	 * branch file may already carry a move the built content predates, and an older phase
-	 * list is never written over a newer one. A 409 — the file moved between the sha read
-	 * and the write, a concurrent phase change landed first — re-reads the sha and REBUILDS
-	 * from the store's current state.
-	 */
-	private async writeMarker(build: () => Promise<HoldingMarker | undefined>): Promise<void> {
-		let content = await build();
-		if (!content) return; // the state is unusable or the scrub has gone: the marker waits for the next change
-		let lastErr: unknown;
-		for (let attempt = 0; attempt < 2; attempt++) {
-			let sha: string | undefined;
-			try {
-				const marker = await this.gh.holdingMarker();
-				// Only OUR marker's sha is carried: another scrub's lock is never replaced here.
-				if (marker && marker.content.tokenHash === content.tokenHash) {
-					sha = marker.sha;
-					content = mergeMarkerContent(marker.content, content);
-				}
-			} catch (readErr) {
-				// A marker that can't be read has an unknown sha, and a write without one is refused by
-				// GitHub: skip this attempt rather than write blind.
-				lastErr = readErr;
-				console.error(`gh-broker: the SCRUB-LOCK.json marker could not be read before the write (${errMessage(readErr)}); retrying once`);
-				continue;
-			}
-			await this.pacer.acquire();
-			try {
-				await this.gh.writeHoldingMarker(content, sha);
-				return;
-			} catch (err) {
-				if (errStatus(err) === 409 && attempt === 0) {
-					// The file moved under the write (a concurrent phase change landed first):
-					// rebuild from the store's CURRENT state, so the retry carries every
-					// committed move — never an older phase list over a newer one.
-					console.error(
-						`gh-broker: the SCRUB-LOCK.json marker write conflicted (${errMessage(err)}); rebuilding from the store's current state`
-					);
-					const rebuilt = await build();
-					if (!rebuilt) return;
-					content = rebuilt;
-					continue;
-				}
-				lastErr = err;
-				console.error(`gh-broker: the SCRUB-LOCK.json marker write failed (${errMessage(err)}); retrying once`);
-			}
-		}
-		console.error(
-			`gh-broker: the SCRUB-LOCK.json marker write failed again (${errMessage(lastErr)}); the scrub continues, the marker is written at the next phase change`
-		);
-	}
-
-	/**
-	 * The marker content for a phase change, built INSIDE the store mutex from the store's
-	 * committed state (review item 7): the chains as the store last wrote them — a
-	 * concurrent phase change that committed first is already in the list — with this
-	 * chain's phase set, and the acquire time from the holding lock. Undefined when the
-	 * state is unusable or the scrub has gone (a reset, a retire of its last chain): the
-	 * marker write never blocks the scrub.
-	 */
-	private async markerPhaseContent(scrubId: string): Promise<HoldingMarker | undefined> {
-		return this.store.run(() => {
-			const read = this.store.read();
-			if (!read.ok) return undefined;
-			const scrub = read.state.scrubs[scrubId];
-			if (!scrub) return undefined;
-			// The marker carries the STORE's own phases (round-5 H1): every caller writes the
-			// store first, so the override this builder used to take would have stamped BOTH
-			// same-oldId chains (a retired one and its second cycle) with the live one's phase.
-			return {
-				scrubId: scrub.scrubId,
-				tokenHash: scrub.tokenHash,
-				...(scrub.holdingLock?.user !== undefined ? { user: scrub.holdingLock.user } : {}),
-				...(scrub.holdingLock ? { acquiredAt: scrub.holdingLock.acquiredAt } : {}),
-				chains: scrub.chains.map((c) => ({ repo: c.oldName, phase: c.phase, id: c.oldId }))
-			};
-		});
-	}
-
-	/** The acquire's marker content, built inside the store mutex like a phase change's,
-	 * with the holder's user and the acquire time the store recorded (review item 7). */
-	private async markerAcquireContent(scrubId: string, user: string): Promise<HoldingMarker | undefined> {
-		return this.store.run(() => {
-			const read = this.store.read();
-			if (!read.ok) return undefined;
-			const scrub = read.state.scrubs[scrubId];
-			if (!scrub) return undefined;
-			return {
-				scrubId: scrub.scrubId,
-				tokenHash: scrub.tokenHash,
-				...(scrub.holdingLock?.user !== undefined ? { user: scrub.holdingLock.user } : { user }),
-				...(scrub.holdingLock ? { acquiredAt: scrub.holdingLock.acquiredAt } : {}),
-				// Round-6 X8: the entries carry the chains' ids like every other builder —
-				// the merge's ambiguity guards never see an id-less fresh entry.
-				chains: scrub.chains.map((c) => ({ repo: c.oldName, phase: c.phase, id: c.oldId }))
-			};
-		});
-	}
-
-	/**
 	 * The open's SECOND section: consume the (durably spent) reservation and open the
 	 * session — the session record, the snapshot taken in between, and the phase change to
 	 * `snapshotted` all land in one durable write with the consume. The reservation's spent
@@ -4580,6 +4502,7 @@ export class ScrubService implements ScrubVerbs {
 			throw new ScrubRefusal("the holding lock is not held — the first open of the scrub acquires it", { scrub: context });
 		if (scope.chain.snapshot === null) throw new ScrubRefusal("the chain has no snapshot — the first open takes it", { scrub: context });
 		this.requireReadableSnapshot(scope.chain, context);
+		await this.requireOurMarker(context);
 		await this.store.run(() => {
 			const state = this.mustRead();
 			const scope2 = this.resolveActionScope(state, caller, action);
@@ -4695,18 +4618,13 @@ export class ScrubService implements ScrubVerbs {
 		// transition the design ties to this action), spending nothing.
 		const before = await this.gh.allIssues(scope.chain.oldName);
 		if (before.count === 0) {
-			let phaseChanged = false;
 			await this.store.run(() => {
 				const state = this.mustRead();
 				const scope2 = this.resolveActionScope(state, caller, action);
 				const sectionContext: ScrubAudit = { ...context, scrubId: scope2.scrub.scrubId };
 				this.requireToken(scope2, tokenHash, sectionContext);
-				if (scope2.chain.phase === "snapshotted") {
-					phaseChanged = true;
-					this.writeChain(state, scope2.scrub.scrubId, { ...scope2.chain, phase: "moved-out" });
-				}
+				if (scope2.chain.phase === "snapshotted") this.writeChain(state, scope2.scrub.scrubId, { ...scope2.chain, phase: "moved-out" });
 			});
-			if (phaseChanged) await this.writeMarker(() => this.markerPhaseContent(scope.scrub.scrubId));
 			return { result: { transferred: 0, phase: "moved-out" }, audit: context };
 		}
 		// The budget is checked before any upstream call: an exhausted budget refuses here
@@ -4726,6 +4644,7 @@ export class ScrubService implements ScrubVerbs {
 			throw new ScrubRefusal(`issue #${lowest}'s repository is id ${node.repoId}, not the chain's old id ${scope.chain.oldId}`, {
 				scrub: context
 			});
+		await this.requireOurMarker(context);
 		await this.store.run(() => {
 			const state = this.mustRead();
 			const scope2 = this.resolveActionScope(state, caller, action);
@@ -4807,7 +4726,6 @@ export class ScrubService implements ScrubVerbs {
 			// The transfer landed and is recorded; the phase change happens on the next call.
 			console.error(`gh-broker: the zero-issues check failed after the transfer (${errMessage(err)})`);
 		}
-		if (phaseChanged) await this.writeMarker(() => this.markerPhaseContent(scope.scrub.scrubId));
 		return {
 			result: {
 				transferred: before.lowest,
@@ -4914,8 +4832,6 @@ export class ScrubService implements ScrubVerbs {
 						delete: { attempted: chain2.delete.attempted, confirmed: iso(this.now()), retries: chain2.delete.retries }
 					});
 				});
-				// Item 8: abort's confirm rewrites the holding marker, like every other confirm path.
-				await this.writeMarker(() => this.markerPhaseContent(scope.scrub.scrubId));
 				throw new ScrubRefusal(
 					"the delete landed while its record was still attempted — abort's check confirmed it (the old id is absent from the owner's complete repo list); before treating this as final, check the original wasn't transferred. repo_create continues",
 					{ scrub: context }
@@ -5003,7 +4919,6 @@ export class ScrubService implements ScrubVerbs {
 			});
 		});
 		if (!transfer) {
-			if (aborted) await this.writeMarker(() => this.markerPhaseContent(scope.scrub.scrubId));
 			return { result: { returned: 0, phase: aborted ? "aborted" : scope.chain.phase }, audit: context };
 		}
 		await this.pacer.acquire();
@@ -5054,7 +4969,6 @@ export class ScrubService implements ScrubVerbs {
 			scope.chain.oldName,
 			`issue #${transfer.originalNumber} returned as #${returned.number} (references to #${transfer.originalNumber} break)`
 		);
-		if (phaseChanged) await this.writeMarker(() => this.markerPhaseContent(scope.scrub.scrubId));
 		return {
 			result: {
 				returned: transfer.originalNumber,
@@ -5315,7 +5229,6 @@ export class ScrubService implements ScrubVerbs {
 						delete: { attempted: chain2.delete.attempted, confirmed: iso(this.now()), retries: chain2.delete.retries }
 					});
 				});
-				await this.writeMarker(() => this.markerPhaseContent(scrub.scrubId));
 				await this.voidAndRefuse(
 					r.id,
 					"the delete landed while its record was still attempted — the crash recovery confirmed it (the old id is absent from the owner's complete repo list); before treating this as final, check the original wasn't transferred. The next step is repo_create",
@@ -5502,7 +5415,6 @@ export class ScrubService implements ScrubVerbs {
 				}
 			});
 		});
-		await this.writeMarker(() => this.markerPhaseContent(scrub.scrubId));
 		return {
 			result: { deleted: fullName, repoId: r.repoId, phase: "deleted" },
 			audit: { ...context, target: `${fullName} (id ${r.repoId})` },
@@ -6478,7 +6390,6 @@ export class ScrubService implements ScrubVerbs {
 			manualLines.push(...result.manual);
 		});
 		for (const line of manualLines) this.manualLine(scope.scrub.scrubId, scope.chain.oldName, line);
-		if (nextPhase !== phase) await this.writeMarker(() => this.markerPhaseContent(scope.scrub.scrubId));
 		return {
 			result: { restored: applied, failed, phase: nextPhase },
 			audit: { ...context, target: `${scope.chain.oldName} (id ${scope.chain.newId})` }
@@ -7835,8 +7746,6 @@ export class ScrubService implements ScrubVerbs {
 				finishedAt: at
 			});
 		});
-		// The holding marker follows the chain's phase (design §4c): finished.
-		await this.writeMarker(() => this.markerPhaseContent(scope.scrub.scrubId));
 		this.manualLine(
 			scope.scrub.scrubId,
 			chain.oldName,
@@ -9277,6 +9186,31 @@ export class ScrubService implements ScrubVerbs {
 	}
 
 	/**
+	 * Only chains of the scrub that holds the lock may touch holding (design #291 §4a), and the
+	 * marker is what another broker's lock looks like from here: another scrub's marker stops
+	 * the call before anything is spent. A marker of any scrub in this state goes on: a failed
+	 * marker write never blocks a scrub. A marker that can't be read stops it too, to try again.
+	 */
+	private async requireOurMarker(context: ScrubAudit): Promise<void> {
+		let found: Awaited<ReturnType<ScrubGithub["holdingMarker"]>>;
+		try {
+			found = await this.gh.holdingMarker();
+		} catch (err) {
+			throw new ScrubRefusal(`the holding lock marker could not be read (${errMessage(err)}) — nothing was spent; try again`, {
+				scrub: context
+			});
+		}
+		if (!found) return;
+		const hash = found.content.tokenHash;
+		if (hash !== undefined && Object.values(this.mustRead().scrubs).some((s) => s.tokenHash === hash)) return;
+		const id = found.content.scrubId;
+		throw new ScrubRefusal(
+			`another scrub (${id}) holds the lock on the holding repo — nothing was spent. Moving issues back and abort still work; once holding is empty, clear it with: sudo gh-broker scrub lock-clear ${id}`,
+			{ scrub: context }
+		);
+	}
+
+	/**
 	 * `lock_release` (design #291 §4a): release the scrub's lock on the holding repo —
 	 * refused while holding has issues or any chain of the scrub is unfinished. The marker
 	 * is deleted after the store, logged, retried once, and never blocking.
@@ -9306,9 +9240,8 @@ export class ScrubService implements ScrubVerbs {
 				scrub: context
 			});
 		// An unreadable marker means the lock's state on holding is unknown: refuse, release nothing.
-		let marker: Awaited<ReturnType<ScrubGithub["holdingMarker"]>>;
 		try {
-			marker = await this.gh.holdingMarker();
+			await this.gh.holdingMarker();
 		} catch (err) {
 			throw new ScrubRefusal(
 				`the holding lock marker could not be read (${errMessage(err)}). The lock is not released and nothing changed. Fix or delete the SCRUB-LOCK.json file on the holding repo and try again, or ask root to run \`sudo gh-broker scrub lock-clear ${scrub.scrubId}\`.`,
@@ -9325,23 +9258,17 @@ export class ScrubService implements ScrubVerbs {
 			if (!scrub2 || scrub2.holdingLock === null) return;
 			this.store.write({ ...state, scrubs: { ...state.scrubs, [scrub.scrubId]: { ...scrub2, holdingLock: null } } });
 		});
-		if (marker && marker.content.tokenHash === tokenHash) {
-			await this.pacer.acquire();
-			try {
-				await this.gh.deleteHoldingMarker(marker.sha);
-			} catch (err) {
-				console.error(`gh-broker: the SCRUB-LOCK.json marker delete failed (${errMessage(err)}); retrying once`);
-				try {
-					await this.pacer.acquire(); // the retry is its own upstream write (M-B, round 4)
-					await this.gh.deleteHoldingMarker(marker.sha);
-				} catch (retryErr) {
-					console.error(
-						`gh-broker: the SCRUB-LOCK.json marker delete failed again (${errMessage(retryErr)}); the lock is released in the store — the stale marker on holding needs root before the next scrub acquires`
-					);
-				}
-			}
-		}
-		return { result: { released: scrub.scrubId, chains: scrub.chains.map((c) => ({ repo: c.oldName, phase: c.phase })) }, audit: context };
+		// The marker follows the state: this run deletes it, or says why it is still there.
+		await this.markers.sync({ wait: true });
+		const markerStatus = this.markers.status();
+		return {
+			result: {
+				released: scrub.scrubId,
+				chains: scrub.chains.map((c) => ({ repo: c.oldName, phase: c.phase })),
+				...(markerStatus ? { marker: markerStatus } : {})
+			},
+			audit: context
+		};
 	}
 }
 
@@ -9353,74 +9280,5 @@ function buildSession(reservation: ScrubReservation & { kind: "open" }, now: num
 		declared: { ...reservation.budgets },
 		remaining: { ...reservation.budgets },
 		globalShare: reservation.globalShare
-	};
-}
-
-/** The phases' ladder (design #291 §4), for the marker merge: a later phase outranks an
- * earlier one. `aborted` is reachable only before `deleted`, so it ranks between moved-out
- * and deleted — a chain that aborted never regresses below it, and the impossible
- * deleted-after-aborted pair would still not lower the marker's phase. */
-const PHASE_RANK: Record<string, number> = {
-	open: 0,
-	snapshotted: 1,
-	"moved-out": 2,
-	aborted: 3,
-	deleted: 4,
-	created: 5,
-	walked: 6,
-	restored: 7,
-	"actions-on": 8,
-	finished: 9
-};
-
-/**
- * Merge the marker's existing content into the content about to be written (review item 7):
- * per chain the NEWER phase wins, so a write never lowers a phase the branch file already
- * carries, and the holder's user and acquire time survive a phase change (the store does
- * not hold the user). Chains the store no longer has are not resurrected — the store is
- * the truth on which chains exist.
- */
-/** Exported for the CLI's waive, whose marker write follows the same rule. */
-export function mergeMarkerContent(existing: HoldingMarker, next: HoldingMarker): HoldingMarker {
-	// The merge keys chains by their ID (round-3 item 7): two chains can sit at the same
-	// repo name (a second cycle), and keying by name let the old chain's terminal phase
-	// bleed into the new chain's entry. A marker written before the id existed is matched
-	// by name only when that name is unique among the chains being written.
-	//
-	// The ambiguity guards (round-4 R2): an id can be SHARED by two live chains (the
-	// retire-then-continue case — the retired chain is pre-delete, the lock stays held,
-	// the next cycle appends a chain with the same old id and name). Where the id or the
-	// legacy name is ambiguous on either side, the merge takes NO phase from the marker:
-	// the fresh store state is authoritative and a terminal phase must never bleed into
-	// a live chain's entry.
-	const keyOf = (id: number | undefined, repo: string): string => (id !== undefined ? `#${id}` : repo.toLowerCase());
-	const theirs = new Map((existing.chains ?? []).map((c) => [keyOf(c.id, c.repo), c]));
-	const legacyByName = new Map((existing.chains ?? []).filter((c) => c.id === undefined).map((c) => [c.repo.toLowerCase(), c] as const));
-	const nameCounts = new Map<string, number>();
-	for (const c of next.chains ?? []) nameCounts.set(c.repo.toLowerCase(), (nameCounts.get(c.repo.toLowerCase()) ?? 0) + 1);
-	const nextIdCounts = new Map<number | undefined, number>();
-	for (const c of next.chains ?? []) if (c.id !== undefined) nextIdCounts.set(c.id, (nextIdCounts.get(c.id) ?? 0) + 1);
-	const existingIdCounts = new Map<number | undefined, number>();
-	for (const c of existing.chains ?? []) if (c.id !== undefined) existingIdCounts.set(c.id, (existingIdCounts.get(c.id) ?? 0) + 1);
-	const legacyNameCounts = new Map<string, number>();
-	for (const c of existing.chains ?? [])
-		if (c.id === undefined) legacyNameCounts.set(c.repo.toLowerCase(), (legacyNameCounts.get(c.repo.toLowerCase()) ?? 0) + 1);
-	const chains = next.chains?.map((c) => {
-		const ambiguous = c.id !== undefined && ((nextIdCounts.get(c.id) ?? 0) > 1 || (existingIdCounts.get(c.id) ?? 0) > 1);
-		const name = c.repo.toLowerCase();
-		const other = ambiguous
-			? undefined
-			: (theirs.get(keyOf(c.id, c.repo)) ??
-				(nameCounts.get(name) === 1 && (legacyNameCounts.get(name) ?? 0) === 1 ? legacyByName.get(name) : undefined));
-		if (!other) return c;
-		const mine = PHASE_RANK[c.phase] ?? 0;
-		const otherRank = PHASE_RANK[other.phase] ?? 0;
-		return otherRank > mine ? { ...c, phase: other.phase } : c;
-	});
-	return {
-		...next,
-		...(next.user === undefined && existing.user !== undefined ? { user: existing.user } : {}),
-		...(next.acquiredAt === undefined && existing.acquiredAt !== undefined ? { acquiredAt: existing.acquiredAt } : {}),
-		...(chains !== undefined ? { chains } : {})
 	};
 }
