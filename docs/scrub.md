@@ -21,6 +21,8 @@ A scrub chain runs through fixed phases:
 6. **restored → actions-on** — labels, milestones, custom properties, variables, environments (wait timer, reviewers, branch policies), webhooks, collaborators, teams, merge settings, metadata, features and the default branch go back from the snapshot; the org secrets and variables that had the old repo selected are re-granted per item; the onboarding workflow is dispatched (the run counts only when the dispatch sends `dry_run` as `"false"`; a dry run, or a dispatch that leaves it out, never does); and only then do Actions come back on.
 7. **finished** — `finish` refuses until every moved-out issue is accounted for, no placeholder remains, every restore item is applied or root-waived, the secret re-grants ran, and the onboarding run concluded success.
 
+Repo-linked packages are read through GraphQL, 100 names a page, and the names are compared with the total GitHub reports. When they don't add up, or a page can't be read, the packages count as unknown: the reserve shows them as not yet read and the delete is refused, never treated as unchanged.
+
 Three rules hold the whole thing together:
 
 - **Values are never restored.** Repo, environment and Dependabot secret _values_, webhook secrets and deploy keys are never moved — `manual.md` lists what must be re-entered by hand.
