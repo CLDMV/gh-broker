@@ -34,7 +34,7 @@ import {
 } from "node:fs";
 import { join, dirname } from "node:path";
 import { NODE_PATH } from "./agents.ts";
-import { shown, why } from "./clean.ts";
+import { line, shown, Told, why } from "./clean.ts";
 import { copyRuntimeDeps, runtimeDepDirs } from "./runtime-deps.ts";
 
 /** The directory the broker's node (NODE_PATH) lives in: root:root 0755, never service-user-owned. */
@@ -247,21 +247,21 @@ const vetNodePath = (bin: string): string => {
 	const fd = openSync(real, constants.O_RDONLY | constants.O_NOFOLLOW);
 	try {
 		const st = fstatSync(fd);
-		if (!st.isFile()) throw new Error("not a regular file");
-		if (st.uid !== 0) throw new Error(`owned by uid ${st.uid}, not root`);
-		if ((st.mode & 0o022) !== 0) throw new Error("is group/world writable");
+		if (!st.isFile()) throw new Told(line`not a regular file`);
+		if (st.uid !== 0) throw new Told(line`owned by uid ${st.uid}, not root`);
+		if ((st.mode & 0o022) !== 0) throw new Told(line`is group/world writable`);
 		// and it must actually be an ELF binary: a root-owned shell wrapper could exec an unvetted
 		// node from anywhere — read straight from the pinned descriptor
 		const magic = Buffer.alloc(4);
 		readSync(fd, magic, 0, 4, 0);
-		if (!magic.equals(Buffer.from([0x7f, 0x45, 0x4c, 0x46]))) throw new Error("is not an ELF binary");
+		if (!magic.equals(Buffer.from([0x7f, 0x45, 0x4c, 0x46]))) throw new Told(line`is not an ELF binary`);
 	} finally {
 		closeSync(fd);
 	}
 	for (let dir = dirname(real); ; dir = dirname(dir)) {
 		const d = lstatSync(dir);
-		if (d.uid !== 0) throw new Error(`sits under ${shown(dir)}, owned by uid ${d.uid}`);
-		if ((d.mode & 0o022) !== 0) throw new Error(`sits under ${shown(dir)}, which is group/world writable`);
+		if (d.uid !== 0) throw new Told(line`sits under ${shown(dir)}, owned by uid ${d.uid}`);
+		if ((d.mode & 0o022) !== 0) throw new Told(line`sits under ${shown(dir)}, which is group/world writable`);
 		if (dir === "/") break;
 	}
 	return real;

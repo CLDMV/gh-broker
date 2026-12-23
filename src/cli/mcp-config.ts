@@ -37,7 +37,7 @@ import {
 } from "node:fs";
 import { basename } from "node:path";
 import { absoluteFolders } from "./config-merge.ts";
-import { shown } from "./clean.ts";
+import { line, renamed, shown, Told, type Line } from "./clean.ts";
 import { agentGroup, CLI_PATH, NODE_PATH, socketPath, type UserInfo } from "./agents.ts";
 import type { ConfigLayer } from "./config-merge.ts";
 
@@ -87,10 +87,10 @@ const BROKER_PATH = "/run/gh-broker/";
 export const MAX_CONFIG_BYTES = 16 * 1024 * 1024;
 
 /** A file root must not read or replace: a symlink, not a regular file, not the user's, hard-linked, or oversized. */
-export class UnsafeFile extends Error {}
+export class UnsafeFile extends Told {}
 
 /** A config folder root won't work in (a symlink, not the agent's, outside the agent's home). It is skipped with a warning, not an error. */
-export class SkippedFolder extends Error {}
+export class SkippedFolder extends Told {}
 
 /** Most of `/proc/<pid>/cmdline` read (only argv[0] and argv[1] are looked at). */
 export const MAX_CMDLINE_BYTES = 64 * 1024;
@@ -127,19 +127,19 @@ export function readOwnedFile(path: string, uid: number): OwnedFile | undefined 
 		fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
 	} catch (err) {
 		if ((err as NodeJS.ErrnoException).code === "ENOENT") return undefined;
-		if ((err as NodeJS.ErrnoException).code === "ELOOP") throw new UnsafeFile(`${shown(path)} is a symlink`);
+		if ((err as NodeJS.ErrnoException).code === "ELOOP") throw new UnsafeFile(line`${shown(path)} is a symlink`);
 		throw err;
 	}
 	try {
 		const st = fstatSync(fd);
-		if (!st.isFile()) throw new UnsafeFile(`${shown(path)} is not a regular file`);
-		if (st.uid !== uid) throw new UnsafeFile(`${shown(path)} is owned by uid ${st.uid}, not the agent user (uid ${uid})`);
-		if (st.nlink !== 1) throw new UnsafeFile(`${shown(path)} has ${st.nlink} hard links`);
+		if (!st.isFile()) throw new UnsafeFile(line`${shown(path)} is not a regular file`);
+		if (st.uid !== uid) throw new UnsafeFile(line`${shown(path)} is owned by uid ${st.uid}, not the agent user (uid ${uid})`);
+		if (st.nlink !== 1) throw new UnsafeFile(line`${shown(path)} has ${st.nlink} hard links`);
 		// Read at most one byte past the limit ourselves: the owner can grow the file after fstat.
 		const buf = Buffer.alloc(MAX_CONFIG_BYTES + 1);
 		let length = 0;
 		for (let n: number; length < buf.length && (n = readSync(fd, buf, length, buf.length - length, null)) > 0;) length += n;
-		if (length > MAX_CONFIG_BYTES) throw new UnsafeFile(`${shown(path)} is over the ${MAX_CONFIG_BYTES}-byte limit`);
+		if (length > MAX_CONFIG_BYTES) throw new UnsafeFile(line`${shown(path)} is over the ${MAX_CONFIG_BYTES}-byte limit`);
 		return { text: buf.toString("utf8", 0, length), stat: { uid: st.uid, gid: st.gid, mode: st.mode } };
 	} finally {
 		closeSync(fd);
@@ -147,11 +147,11 @@ export function readOwnedFile(path: string, uid: number): OwnedFile | undefined 
 }
 
 /** `io.read`, with an unsafe file turned into `{ unsafe: reason }`. */
-function load(io: McpIo, path: string, uid: number): OwnedFile | { unsafe: string } | undefined {
+function load(io: McpIo, path: string, uid: number): OwnedFile | { unsafe: Line } | undefined {
 	try {
 		return io.read(path, uid);
 	} catch (err) {
-		if (err instanceof UnsafeFile) return { unsafe: err.message };
+		if (err instanceof UnsafeFile) return { unsafe: err.text };
 		throw err;
 	}
 }
@@ -272,7 +272,7 @@ export function applyMcpConfig(
 ): {
 	status: "created" | "written" | "unchanged" | "unreadable" | "unsafe" | "no-file";
 	key?: string;
-	reason?: string;
+	reason?: Line;
 	entry: McpEntry;
 	path: string;
 } {
@@ -293,7 +293,7 @@ export function applyMcpConfig(
 	io.write(path, merged.text, target);
 	const after = load(io, path, owner.uid);
 	if (after?.unsafe || mcpStatus((after as OwnedFile | undefined)?.text, user, dir) !== "ok")
-		throw new Error(`${shown(path)}: the broker entry is not there after writing; restore ${MCP_BACKUP} if the file looks wrong`);
+		throw new Told(line`${shown(path)}: the broker entry is not there after writing; restore ${MCP_BACKUP} if the file looks wrong`);
 	return { status: file === undefined ? "created" : "written", key: merged.key, entry, path };
 }
 
@@ -303,7 +303,7 @@ export function applyMcpConfig(
 export function removeMcpConfig(
 	{ folder, dir, uid }: { folder: string; dir: string; uid: number },
 	io: McpIo
-): { status: "removed" | "absent" | "no-file" | "unreadable" | "unsafe"; keys?: string[]; reason?: string; path: string } {
+): { status: "removed" | "absent" | "no-file" | "unreadable" | "unsafe"; keys?: string[]; reason?: Line; path: string } {
 	const path = `${folder}/${MCP_FILE}`;
 	const before = load(io, path, uid);
 	if (before === undefined) return { status: "no-file", path };
@@ -318,18 +318,18 @@ export function removeMcpConfig(
 }
 
 /** The MCP status of the file in `folder` for `agent list`: mcpStatus, "unsafe (<reason>)", or `ifAbsent` when there is no file and that is given. */
-export function mcpFileStatus(args: { folder: string; user: string; dir: string; uid: number; ifAbsent?: undefined }, io: McpIo): string;
+export function mcpFileStatus(args: { folder: string; user: string; dir: string; uid: number; ifAbsent?: undefined }, io: McpIo): Line;
 export function mcpFileStatus(
-	args: { folder: string; user: string; dir: string; uid: number; ifAbsent: string | null },
+	args: { folder: string; user: string; dir: string; uid: number; ifAbsent: Line | null },
 	io: McpIo
-): string | null;
+): Line | null;
 export function mcpFileStatus(
-	{ folder, user, dir, uid, ifAbsent }: { folder: string; user: string; dir: string; uid: number; ifAbsent?: string | null },
+	{ folder, user, dir, uid, ifAbsent }: { folder: string; user: string; dir: string; uid: number; ifAbsent?: Line | null },
 	io: McpIo
-): string | null {
+): Line | null {
 	const got = load(io, `${folder}/${MCP_FILE}`, uid);
 	if (got === undefined && ifAbsent !== undefined) return ifAbsent;
-	return got?.unsafe ? `unsafe (${got.unsafe})` : mcpStatus((got as OwnedFile | undefined)?.text, user, dir);
+	return got?.unsafe ? line`unsafe (${got.unsafe})` : line`${mcpStatus((got as OwnedFile | undefined)?.text, user, dir)}`;
 }
 
 /**
@@ -431,26 +431,26 @@ export function pinFolder(
 	} catch (err) {
 		const code = (err as NodeJS.ErrnoException).code;
 		if (code === "ENOENT") return undefined;
-		if (code === "ELOOP" || code === "ENOTDIR") throw new SkippedFolder(`${shown(folder)} is a symlink or not a directory`);
+		if (code === "ELOOP" || code === "ENOTDIR") throw new SkippedFolder(line`${shown(folder)} is a symlink or not a directory`);
 		throw err;
 	}
 	const base = `/proc/self/fd/${fd}`;
-	const refuse = (why: string): never => {
+	const refuse = (reason: Line): never => {
 		close(fd);
-		throw new SkippedFolder(why);
+		throw new SkippedFolder(reason);
 	};
 	const uidOf = fstat(fd).uid;
-	if (uidOf !== uid) refuse(`${shown(folder)} is owned by uid ${uidOf}, not the agent user (uid ${uid})`);
+	if (uidOf !== uid) refuse(line`${shown(folder)} is owned by uid ${uidOf}, not the agent user (uid ${uid})`);
 	if (within !== undefined) {
 		const real = readlink(base);
-		if (real !== within && !real.startsWith(`${within}/`)) refuse(`${shown(folder)} is outside the agent's home directory`);
+		if (real !== within && !real.startsWith(`${within}/`)) refuse(line`${shown(folder)} is outside the agent's home directory`);
 	}
 	const at = (p: string): string => base + p.slice(folder.length);
 	const named = <T>(fn: () => T): T => {
 		try {
 			return fn();
 		} catch (err) {
-			if (err instanceof Error) err.message = err.message.split(base).join(shown(folder));
+			renamed(err, base, folder);
 			throw err;
 		}
 	};
