@@ -577,8 +577,13 @@ export function scrubGithub(octokit: () => Octokit, holdingRepo: string, opts: {
 				{ id: (row) => row.id },
 				signal()
 			).then((items) =>
-				// The map's typed comment rows; a row whose id/body is mistyped is skipped.
-				items.flatMap((c) => (typeof c.id === "number" && typeof c.body === "string" ? [{ id: c.id, body: c.body }] : []))
+				// A comment the broker cannot name or read is never skipped: a rebuild could post
+				// its comment a second time.
+				items.map((c) => {
+					if (typeof c.id !== "number" || typeof c.body !== "string")
+						throw new Error("GET /repos/{owner}/{repo}/issues/{issue_number}/comments gave a comment without a numeric id or a text body");
+					return { id: c.id, body: c.body };
+				})
 			);
 		},
 		addComment: (fullName, number, body) => {
@@ -755,10 +760,18 @@ export function scrubGithub(octokit: () => Octokit, holdingRepo: string, opts: {
 				...withSignal(signal())
 			}).then(() => undefined);
 		},
-		orgIssueTypes: (org) =>
-			req(octokit(), "GET /orgs/{org}/issue-types", { org, ...withSignal(signal()) }).then((res) =>
-				res.data.map((t) => t?.name).filter((n): n is string => typeof n === "string" && n.length > 0)
-			),
+		orgIssueTypes: async (org) => {
+			// Not a paged route, so a list of 100 or more is complete: only its rows are checked.
+			const walk = await walkList(
+				octokit(),
+				"GET /orgs/{org}/issue-types",
+				{ org },
+				{ id: (row) => (typeof row.name === "string" ? row.name : undefined), pages: 1 },
+				signal()
+			);
+			if ("why" in walk) throw new Error(`GET /orgs/{org}/issue-types ${walk.why}`);
+			return walk.ids;
+		},
 		addSubIssue: (fullName, parentNumber, childId) => {
 			const { owner, repo } = split(fullName);
 			return req(octokit(), "POST /repos/{owner}/{repo}/issues/{issue_number}/sub_issues", {
@@ -814,25 +827,16 @@ export function scrubGithub(octokit: () => Octokit, holdingRepo: string, opts: {
 		},
 		listVariables: async (fullName) => {
 			const { owner, repo } = split(fullName);
-			// The list response is an OBJECT carrying the variables array (the docs' shape),
-			// so the pagination reads .variables off each page.
-			const out: Array<{ name: string; value: string }> = [];
-			for (let page = 1; page <= 10; page++) {
-				const res = await req(octokit(), "GET /repos/{owner}/{repo}/actions/variables", {
-					owner,
-					repo,
-					per_page: 100,
-					page,
-					...withSignal(signal())
-				});
-				const vars = res.data.variables ?? [];
-				for (const v of vars) {
-					const name = String(v.name ?? "");
-					if (name !== "") out.push({ name, value: String(v.value ?? "") });
-				}
-				if (vars.length < 100) return out;
-			}
-			throw new Error("GET /repos/{owner}/{repo}/actions/variables has more than 1000 items");
+			// The list response is an OBJECT carrying the variables array (the docs' shape). A
+			// row is named only when its value is text; GitHub serves 30 a page.
+			const rows = await fullList(
+				octokit(),
+				"GET /repos/{owner}/{repo}/actions/variables",
+				{ owner, repo },
+				{ key: "variables", id: (row) => (typeof row.value === "string" ? row.name : undefined), pages: 34 },
+				signal()
+			);
+			return rows.map((v) => ({ name: String(v.name), value: String(v.value) }));
 		},
 		updateVariable: (fullName, name, value) => {
 			const { owner, repo } = split(fullName);
@@ -1447,8 +1451,13 @@ async function issueAtOf(
 	}
 }
 
+type ArchivedComment = { id: number; author: string; body: string; createdAt: string };
+
 /** One issue's whole original record, for the archive (N4): the issue read plus every
- * comment page. */
+ * comment page. The issue's own `comments` is the list's total: an archive is written only
+ * when the comments listed are exactly the ones GitHub counts, so a short archive never
+ * exists. A malformed answer throws at once; a count that doesn't match is read again, a
+ * fresh pair of equal, matching reads deciding, 3 tries in all. */
 async function issueArchiveOf(
 	octokit: Octokit,
 	owner: string,
@@ -1464,51 +1473,94 @@ async function issueArchiveOf(
 	createdAt: string | null;
 	closedAt: string | null;
 	labels: string[];
-	comments: Array<{ id: number; author: string; body: string; createdAt: string }>;
+	comments: ArchivedComment[];
 }> {
-	const res = await req(octokit, "GET /repos/{owner}/{repo}/issues/{issue_number}", {
-		owner,
-		repo,
-		issue_number: number,
-		...withSignal(signal)
-	});
-	const data = res.data;
-	if (typeof data.node_id !== "string" || typeof data.number !== "number")
-		throw new Error(`issue #${number} did not read back with its ids`);
-	const comments: Array<{ id: number; author: string; body: string; createdAt: string }> = [];
-	for (let page = 1; ; page++) {
-		const cres = await req(octokit, "GET /repos/{owner}/{repo}/issues/{issue_number}/comments", {
+	const url = `https://github.com/${owner}/${repo}/issues/${number}`;
+	const commentsRoute = "GET /repos/{owner}/{repo}/issues/{issue_number}/comments";
+	/** One read of the issue and its comments: clean, or why not (a count that doesn't match, or a repeat). */
+	const once = async () => {
+		const res = await req(octokit, "GET /repos/{owner}/{repo}/issues/{issue_number}", {
 			owner,
 			repo,
 			issue_number: number,
-			per_page: 100,
-			page,
 			...withSignal(signal)
 		});
-		const items = Array.isArray(cres.data) ? cres.data : [];
-		for (const c of items) {
-			const user = recordOf(c.user);
-			if (typeof c.id === "number" && typeof c.body === "string")
-				comments.push({
-					id: c.id,
-					author: String(user?.login ?? ""),
-					body: c.body,
-					createdAt: typeof c.created_at === "string" ? c.created_at : ""
-				});
+		const data = res.data;
+		if (typeof data.node_id !== "string" || typeof data.number !== "number")
+			throw new Error(`issue #${number} did not read back with its ids`);
+		if (typeof data.title !== "string") throw new Error(`issue #${number} did not read back with a title`);
+		if (data.body !== null && typeof data.body !== "string") throw new Error(`issue #${number} did not read back with a body`);
+		const counted = data.comments;
+		if (typeof counted !== "number" || !Number.isInteger(counted) || counted < 0)
+			throw new Error(`issue #${number} did not read back with its comment count`);
+		const walk = await walkList(
+			octokit,
+			commentsRoute,
+			{ owner, repo, issue_number: number },
+			{ id: (row) => (typeof row.id === "number" ? row.id : undefined), pages: Number.POSITIVE_INFINITY },
+			signal
+		);
+		if ("why" in walk) {
+			if (!walk.mismatch) throw new Error(`${commentsRoute} ${walk.why}`);
+			return { clean: false as const, why: walk.why };
 		}
-		if (items.length < 100) break;
-	}
-	return {
-		nodeId: data.node_id,
-		number: data.number,
-		title: typeof data.title === "string" ? data.title : null,
-		body: typeof data.body === "string" ? data.body : null,
-		state: typeof data.state === "string" ? data.state : "open",
-		createdAt: typeof data.created_at === "string" ? data.created_at : null,
-		closedAt: typeof data.closed_at === "string" ? data.closed_at : null,
-		labels: Array.isArray(data.labels) ? data.labels.map((l) => (isRecord(l) ? String(l.name ?? "") : "")).filter(Boolean) : [],
-		comments
+		const comments: ArchivedComment[] = [];
+		for (const row of walk.rows) {
+			// A body that is null counts as empty text; one that is missing is refused.
+			if (row.body !== null && typeof row.body !== "string") throw new Error(`${commentsRoute} gave a comment without its body`);
+			const user = recordOf(row.user);
+			comments.push({
+				id: Number(row.id),
+				author: String(user?.login ?? ""),
+				body: row.body ?? "",
+				createdAt: typeof row.created_at === "string" ? row.created_at : ""
+			});
+		}
+		if (new Set(walk.ids).size !== walk.ids.length) return { clean: false as const, why: "gave the same comment twice" };
+		if (comments.length !== counted)
+			return { clean: false as const, why: `GitHub counts ${counted} comments on ${url} but lists ${comments.length}` };
+		return { clean: true as const, data, node: data.node_id, comments, ids: walk.ids };
 	};
+	let why = "";
+	let mismatched = false;
+	for (let attempt = 1; attempt <= 3; attempt++) {
+		const first = await once();
+		if (!first.clean) {
+			why = first.why;
+			mismatched = true;
+			continue;
+		}
+		// One clean read decides only before any mismatch: the issue's count is the total.
+		let chosen = first;
+		if (mismatched) {
+			const second = await once();
+			if (!second.clean) {
+				why = second.why;
+				continue;
+			}
+			if (first.ids.length !== second.ids.length || !first.ids.every((id, i) => id === second.ids[i])) {
+				why = `the comments on ${url} differ between two reads`;
+				continue;
+			}
+			chosen = second;
+		}
+		const data = chosen.data;
+		return {
+			nodeId: chosen.node,
+			number: data.number,
+			title: data.title,
+			body: typeof data.body === "string" ? data.body : null,
+			state: typeof data.state === "string" ? data.state : "open",
+			createdAt: typeof data.created_at === "string" ? data.created_at : null,
+			closedAt: typeof data.closed_at === "string" ? data.closed_at : null,
+			// A label may be a plain string (GitHub's schema allows both forms) or an object with a name.
+			labels: Array.isArray(data.labels)
+				? data.labels.map((l) => (typeof l === "string" ? l : isRecord(l) ? String(l.name ?? "") : "")).filter(Boolean)
+				: [],
+			comments: chosen.comments
+		};
+	}
+	throw new Error(why);
 }
 
 /** One issue's metadata for placeholder_delete: the comment count, the user content edit
