@@ -499,7 +499,10 @@ export function reserveResult(input: {
 			// shows what the ack covers instead: the packages, or plainly that there are none.
 			if (reservation.step === "npm_ack") return ` — packages: ${packageList(item.packages)}`;
 			const counts = destructionSummary(item.destructionSet);
-			const provenance = reservation.step === "delete" ? ` — npm provenance: ${item.npmProvenance ? "attested" : "none"}` : "";
+			const provenance =
+				reservation.step === "delete"
+					? ` — npm provenance: ${item.npmProvenance ? "attested" : "none"}${item.npmNote ? ` [${item.npmNote}]` : ""}`
+					: "";
 			return ` — ${counts}${provenance}`;
 		};
 		const summary = batchResultLines({
@@ -537,6 +540,7 @@ export function reserveResult(input: {
 	if (reservation.kind === "delete") {
 		detail.issueCount = reservation.issueCount;
 		detail.npmProvenance = reservation.npmProvenance;
+		if (reservation.npmNote) detail.npm = { note: reservation.npmNote };
 	}
 	if (reservation.kind === "npm_ack") {
 		detail.packages = [...reservation.packages];
