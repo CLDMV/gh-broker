@@ -33,7 +33,7 @@ import { closeOpenSessions, walkComplete } from "../scrub/reservations.ts";
 import { asRecord, type ChainPhase } from "../scrub/types.ts";
 import type { HoldingMarker } from "../core/verbs/scrub/holding-lock.ts";
 import { errMessage, errStatus } from "../scrub/narrow.ts";
-import { mergeMarkerContent, restoreCompleteOf } from "../scrub/service.ts";
+import { mergeMarkerContent, requireReadableKinds, restoreCompleteOf } from "../scrub/service.ts";
 import { emptyScrubState, type ChainRecord, type HaltRecord, type ScrubState } from "../scrub/types.ts";
 
 /** What each scrub command takes: how many words, which flags take a value, which are switches. */
@@ -513,6 +513,8 @@ export async function waive(rest: string[], config: ConfigLayer, d: ScrubDeps): 
 	if (live.length === 0) throw new Error(`no unfinished chain at ${chainName} in the scrub store (a finished or aborted chain is history)`);
 	if (live.length > 1) throw new Error(`${live.length} unfinished chains at ${chainName} — name them apart or waive per scrub`);
 	const { scrub, chain } = live[0]!;
+	// A snapshot kind that cannot be read stops the waive before anything is saved, as the agent's calls do.
+	requireReadableKinds(chain);
 	// What root may waive: a recorded non-rate-limit 403, a mapping failure, or a
 	// snapshot environment with protection rules that is neither applied nor waived.
 	const recorded = (chain.restoreFailures[kind] ?? []).find((f) => f.item === item);
