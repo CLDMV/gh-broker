@@ -198,6 +198,14 @@ describe("lock-clear (#384)", () => {
 		expect(raced.m.box.content).toBeUndefined();
 	});
 
+	it("3: a 404 on the delete means the broker deleted the marker itself: exit 0", async () => {
+		const h = setup(stateOf(true), marker());
+		h.m.del.mockRejectedValueOnce(Object.assign(new Error("404 not found"), { status: 404 }));
+		await expect(h.run()).resolves.toBe(0);
+		expect(h.errs).toEqual([]);
+		expect(h.read().scrubs["scrub-1"]!.holdingLock).toBeNull();
+	});
+
 	it("4: the state holds the lock but the marker carries another token: the state is cleared, the marker stays, and that is said", async () => {
 		const h = setup(stateOf(true), marker({ tokenHash: hashToken("another-broker") }));
 		await expect(h.run()).resolves.toBe(0);

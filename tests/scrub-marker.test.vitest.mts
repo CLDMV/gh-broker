@@ -376,6 +376,27 @@ describe("found against wanted (#384)", () => {
 		expect(vi.mocked(h.github.holdingIssues)).not.toHaveBeenCalled();
 	});
 
+	it("9: an imported copy with the same chain at an earlier phase is logged too", async () => {
+		const gh = fakeMarker();
+		const h = rig(chains(), gh);
+		await sync(h);
+		const newer = h.readState();
+		const copy: ScrubState = {
+			...newer,
+			scrubs: {
+				"scrub-1": {
+					...newer.scrubs["scrub-1"]!,
+					chains: [chainOf("a", 11, "snapshotted"), chainOf("b", 12, "snapshotted")] as unknown as ChainRecord[]
+				}
+			}
+		};
+		writeScrubFile(h.statePath, copy, OWNER);
+		logged.length = 0;
+		await sync(h);
+		expect(gh.content?.chains).toEqual([entry("a", "snapshotted", 11), entry("b", "snapshotted", 12)]);
+		expect(logged.join("\n")).toMatch(/example-org\/a#11:moved-out/);
+	});
+
 	it("9: an older state copy imported while the broker runs: the state wins, and the log has the old chains", async () => {
 		const gh = fakeMarker();
 		const h = rig(chains(), gh);
@@ -777,6 +798,27 @@ describe("the timer (#384)", () => {
 		expect(timer.hasRef()).toBe(false);
 		await (h.service as { stop?: () => Promise<void> }).stop?.();
 		spy.mockRestore();
+	});
+
+	it("17: after a write the marker is looked at once more 15 minutes later, not on every tick after that", async () => {
+		const gh = fakeMarker();
+		const h = rig([chainOf("a", 11, "moved-out")], gh);
+		await sync(h); // a write: the marker is created
+		h.clock.t += MARKER_CHECK_MS;
+		await keeper(h.service).tick();
+		const reads = gh.reads.count;
+		h.clock.t += MARKER_TICK_MS;
+		await keeper(h.service).tick();
+		expect(gh.reads.count).toBe(reads);
+		// With no lock held the marker is gone after the check, and later ticks call nothing at all.
+		withScrub1(h, (s) => ({ ...s, holdingLock: null, chains: [chainOf("a", 11, "finished")] as never }));
+		await keeper(h.service).tick();
+		const after = gh.reads.count;
+		h.clock.t += MARKER_CHECK_MS * 2;
+		await keeper(h.service).tick();
+		h.clock.t += MARKER_TICK_MS;
+		await keeper(h.service).tick();
+		expect(gh.reads.count - after).toBeLessThanOrEqual(1);
 	});
 
 	it("17: a state that moved is looked at on the next tick", async () => {
