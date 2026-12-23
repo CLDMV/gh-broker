@@ -37,6 +37,7 @@ import {
 } from "node:fs";
 import { basename } from "node:path";
 import { absoluteFolders } from "./config-merge.ts";
+import { shown } from "./clean.ts";
 import { agentGroup, CLI_PATH, NODE_PATH, socketPath, type UserInfo } from "./agents.ts";
 import type { ConfigLayer } from "./config-merge.ts";
 
@@ -126,19 +127,19 @@ export function readOwnedFile(path: string, uid: number): OwnedFile | undefined 
 		fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
 	} catch (err) {
 		if ((err as NodeJS.ErrnoException).code === "ENOENT") return undefined;
-		if ((err as NodeJS.ErrnoException).code === "ELOOP") throw new UnsafeFile(`${path} is a symlink`);
+		if ((err as NodeJS.ErrnoException).code === "ELOOP") throw new UnsafeFile(`${shown(path)} is a symlink`);
 		throw err;
 	}
 	try {
 		const st = fstatSync(fd);
-		if (!st.isFile()) throw new UnsafeFile(`${path} is not a regular file`);
-		if (st.uid !== uid) throw new UnsafeFile(`${path} is owned by uid ${st.uid}, not the agent user (uid ${uid})`);
-		if (st.nlink !== 1) throw new UnsafeFile(`${path} has ${st.nlink} hard links`);
+		if (!st.isFile()) throw new UnsafeFile(`${shown(path)} is not a regular file`);
+		if (st.uid !== uid) throw new UnsafeFile(`${shown(path)} is owned by uid ${st.uid}, not the agent user (uid ${uid})`);
+		if (st.nlink !== 1) throw new UnsafeFile(`${shown(path)} has ${st.nlink} hard links`);
 		// Read at most one byte past the limit ourselves: the owner can grow the file after fstat.
 		const buf = Buffer.alloc(MAX_CONFIG_BYTES + 1);
 		let length = 0;
 		for (let n: number; length < buf.length && (n = readSync(fd, buf, length, buf.length - length, null)) > 0;) length += n;
-		if (length > MAX_CONFIG_BYTES) throw new UnsafeFile(`${path} is over the ${MAX_CONFIG_BYTES}-byte limit`);
+		if (length > MAX_CONFIG_BYTES) throw new UnsafeFile(`${shown(path)} is over the ${MAX_CONFIG_BYTES}-byte limit`);
 		return { text: buf.toString("utf8", 0, length), stat: { uid: st.uid, gid: st.gid, mode: st.mode } };
 	} finally {
 		closeSync(fd);
@@ -292,7 +293,7 @@ export function applyMcpConfig(
 	io.write(path, merged.text, target);
 	const after = load(io, path, owner.uid);
 	if (after?.unsafe || mcpStatus((after as OwnedFile | undefined)?.text, user, dir) !== "ok")
-		throw new Error(`${path}: the broker entry is not there after writing; restore ${MCP_BACKUP} if the file looks wrong`);
+		throw new Error(`${shown(path)}: the broker entry is not there after writing; restore ${MCP_BACKUP} if the file looks wrong`);
 	return { status: file === undefined ? "created" : "written", key: merged.key, entry, path };
 }
 
@@ -430,7 +431,7 @@ export function pinFolder(
 	} catch (err) {
 		const code = (err as NodeJS.ErrnoException).code;
 		if (code === "ENOENT") return undefined;
-		if (code === "ELOOP" || code === "ENOTDIR") throw new SkippedFolder(`${folder} is a symlink or not a directory`);
+		if (code === "ELOOP" || code === "ENOTDIR") throw new SkippedFolder(`${shown(folder)} is a symlink or not a directory`);
 		throw err;
 	}
 	const base = `/proc/self/fd/${fd}`;
@@ -439,17 +440,17 @@ export function pinFolder(
 		throw new SkippedFolder(why);
 	};
 	const uidOf = fstat(fd).uid;
-	if (uidOf !== uid) refuse(`${folder} is owned by uid ${uidOf}, not the agent user (uid ${uid})`);
+	if (uidOf !== uid) refuse(`${shown(folder)} is owned by uid ${uidOf}, not the agent user (uid ${uid})`);
 	if (within !== undefined) {
 		const real = readlink(base);
-		if (real !== within && !real.startsWith(`${within}/`)) refuse(`${folder} is outside the agent's home directory`);
+		if (real !== within && !real.startsWith(`${within}/`)) refuse(`${shown(folder)} is outside the agent's home directory`);
 	}
 	const at = (p: string): string => base + p.slice(folder.length);
 	const named = <T>(fn: () => T): T => {
 		try {
 			return fn();
 		} catch (err) {
-			if (err instanceof Error) err.message = err.message.split(base).join(folder);
+			if (err instanceof Error) err.message = err.message.split(base).join(shown(folder));
 			throw err;
 		}
 	};
