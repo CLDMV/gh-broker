@@ -25,16 +25,18 @@
 import type { ConfigLayer } from "./config-merge.ts";
 import { randomBytes } from "node:crypto";
 import { SCRUB_DEFAULTS } from "../core/config.ts";
-import { appendFileOwned, fileSignature, writeFileAtomic, type AtomicWriteIo } from "./otp.ts";
-import { lstatSync, readdirSync, readFileSync } from "node:fs";
+import { fileSignature, writeFileAtomic, type AtomicWriteIo } from "./otp.ts";
+import { appendManualLine } from "../append-owned.ts";
+import { readdirSync } from "node:fs";
 import { archiveFileName, type ScrubFileReading } from "../scrub/store.ts";
-import { errnoCode, isChainArchive } from "../scrub/narrow.ts";
+
+export { appendManualLine };
 import { scrubStatePath } from "../scrub/paths.ts";
 import { dirname, join } from "node:path";
 import { closeOpenSessions, walkComplete } from "../scrub/reservations.ts";
 import { asRecord, type ArchiveIdentity, type ChainPhase } from "../scrub/types.ts";
 import type { HoldingMarker } from "../core/verbs/scrub/holding-lock.ts";
-import { errMessage, errnoCode, errStatus } from "../scrub/narrow.ts";
+import { errMessage, errnoCode, errStatus, isChainArchive } from "../scrub/narrow.ts";
 import { requireReadableKinds, restoreCompleteOf } from "../scrub/service.ts";
 import { emptyScrubState, type ChainRecord, type HaltRecord, type ScrubState } from "../scrub/types.ts";
 
@@ -681,28 +683,6 @@ function archiveFilePath(config: ConfigLayer, chainName: string, identity?: Arch
 }
 
 /**
- * Append one line to the store's manual.md (the same file the service writes), created 0600
- * and owned like the state file, so the daemon's own appends work. The owner is read from
- * the state file with an lstat: every caller has just saved it through writeStore, which
- * leaves it owned by the service user. A state file that can't be lstat'd or isn't a regular
- * file is an error (manualLine turns it into the warning). `fchown` is injectable for tests.
- */
-export function appendManualLine(statePath: string, line: string, io: Pick<AtomicWriteIo, "fchown"> = {}): void {
-	const st = lstatSync(statePath);
-	if (!st.isFile()) throw new Error(`${statePath} is not a regular file, so manual.md has no owner to follow`);
-	const file = join(dirname(statePath), "manual.md");
-	// A cut-off last line (a write that stopped short) gets its newline first.
-	let prefix = "";
-	try {
-		const text = readFileSync(file);
-		if (text.length > 0 && text[text.length - 1] !== 10) prefix = "\n";
-	} catch (err) {
-		if (errnoCode(err) !== "ENOENT") throw err;
-	}
-	appendFileOwned(file, `${prefix}- ${line}\n`, { uid: st.uid, gid: st.gid, mode: 0o600 }, io);
-}
-
-/**
  * Saves the command's change with its manual.md line in the same state write, then appends
  * the queued lines to manual.md. A refused save leaves neither the change nor the line.
  */
@@ -727,7 +707,10 @@ function flushManual(d: ScrubDeps, path: string): void {
 	const queued = reading.state.manual ?? [];
 	if (queued.length === 0) return;
 	try {
-		for (const entry of queued) appendManualLine(path, entry.line);
+		appendManualLine(
+			path,
+			queued.map((e) => e.line)
+		);
 	} catch (err) {
 		d.error(
 			`warning: the change was saved but its line could not be added to ${file} (${err instanceof Error ? err.message : String(err)}). The broker adds it later, or add it by hand:\n${queued.map((e) => `- ${e.line}`).join("\n")}`

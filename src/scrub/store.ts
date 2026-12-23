@@ -37,7 +37,6 @@ import {
 	mkdirSync,
 	openSync,
 	readFileSync,
-	readSync,
 	renameSync,
 	statSync,
 	unlinkSync
@@ -46,6 +45,7 @@ import { AsyncLocalStorage } from "node:async_hooks";
 import { createHash, randomBytes } from "node:crypto";
 import { dirname, join } from "node:path";
 import { SCRUB_DEFAULTS } from "../core/config.ts";
+import { appendManualLine } from "../append-owned.ts";
 import { writeAllSync } from "../write-all.ts";
 import {
 	effectiveNow,
@@ -163,10 +163,13 @@ export class ScrubStore {
 	private entries: ManualEntry[] = [];
 	/** The section running now: the lines queued inside it go out with its next state write. */
 	private readonly section = new AsyncLocalStorage<{ lines: ManualEntry[] }>();
-	/** Lines whose state write and direct append both failed: kept, and tried again by the next flush. */
-	private stranded: ManualEntry[] = [];
-	/** Ids already appended to manual.md whose removal from the state is still to do. */
+	/** Lines whose own save was refused: kept in memory, saved by the next flush. */
+	private waiting: ManualEntry[] = [];
+	/** Ids that are in manual.md and not yet out of the state; the next state write removes them. */
 	private readonly appended = new Set<string>();
+	/** The wait after a failed append, doubled each time up to an hour, and when the next try is due. */
+	private appendWait = 0;
+	private retryAt = 0;
 
 	constructor(path: string, now: () => number = Date.now, cooldownSeconds: number = SCRUB_DEFAULTS.cooldownSeconds) {
 		this.path = path;
@@ -223,13 +226,18 @@ export class ScrubStore {
 	run<T>(fn: () => T | Promise<T>): Promise<T> {
 		const body = (): Promise<T> =>
 			this.section.run({ lines: [] }, async () => {
+				const mine = this.section.getStore()?.lines ?? [];
+				let result: T;
 				try {
-					return await fn();
-				} finally {
-					// A section that queued lines and never wrote: they get their own small write.
-					const left = this.section.getStore()?.lines ?? [];
-					if (left.length > 0) this.saveLines(left.splice(0), () => {});
+					result = await fn();
+				} catch (err) {
+					// The lines belong to a change that wasn't saved: they are dropped, and their text is logged.
+					if (mine.length > 0) this.logLines("dropped with the change that was not saved", mine.splice(0));
+					throw err;
 				}
+				// A section that queued lines and never wrote: they are saved on their own.
+				if (mine.length > 0) this.save(mine.splice(0));
+				return result;
 			});
 		const next = this.chain.then(body, body);
 		this.chain = next.catch(() => {});
@@ -249,7 +257,6 @@ export class ScrubStore {
 	write(state: ScrubState, lines: ManualEntry[] = this.section.getStore()?.lines.splice(0) ?? []): void {
 		if (signature(this.path) !== this.sig) {
 			this.cached = undefined;
-			this.section.getStore()?.lines.splice(0); // the lines belonged to the change that isn't being saved
 			throw new Error(
 				`scrub state at ${this.path} changed since it was last read (a reset or import landed); nothing was written, re-read and retry`
 			);
@@ -264,7 +271,7 @@ export class ScrubStore {
 		this.highWater = floor;
 		// The queue is the store's own: a section that read the state before a line was queued
 		// would otherwise write it away.
-		const manual = [...this.entries, ...lines];
+		const manual = [...this.entries.filter((e) => !this.appended.has(e.id)), ...lines];
 		const stamped: ScrubState = { ...state, clockFloorMs: floor };
 		if (manual.length > 0) stamped.manual = manual;
 		else delete stamped.manual;
@@ -295,100 +302,71 @@ export class ScrubStore {
 		}
 		this.sig = written;
 		this.entries = manual;
+		this.appended.clear(); // the ones in manual.md are out of the state now
 		syncDir(dirname(this.path));
 	}
 
 	/**
 	 * Queues a line for manual.md. Inside a section it goes out with that section's next state
-	 * write (or a small write when the section ends without one), so a refused write drops only
-	 * its own lines. Outside a section it is saved at once. Never throws.
+	 * write, so a refused write takes only its own lines with it; a section that ends without a
+	 * write saves them on its own, and one that throws drops them. Outside a section it is saved
+	 * at once. Never throws.
 	 */
-	queue(line: string, failed: (err: unknown) => void): void {
+	queue(line: string): void {
 		const entry = { id: randomBytes(8).toString("hex"), line };
 		const section = this.section.getStore();
 		if (section) section.lines.push(entry);
-		else this.saveLines([entry], failed);
+		else this.save([entry]);
 	}
 
 	/**
-	 * Saves lines in a small state write. When that is refused they are appended directly; when
-	 * that fails too they are kept, their text goes to `failed`, and the next flush tries again.
+	 * Saves lines, and the lines still waiting, in a state write made right after a fresh read,
+	 * so nothing another writer saved is replaced by an older copy. When the save is refused the
+	 * lines are logged and kept for the next flush. Never throws.
 	 */
-	private saveLines(entries: ManualEntry[], failed: (err: unknown) => void): void {
+	private save(lines: ManualEntry[]): void {
+		const all = [...this.waiting, ...lines];
+		this.waiting = [];
 		try {
 			const read = this.read();
 			if (!read.ok) throw new Error("the state file is unreadable");
-			this.write(read.state, entries);
+			this.write(read.state, all);
 		} catch (err) {
-			failed(err);
-			try {
-				this.appendLines(entries.map((e) => e.line));
-			} catch (second) {
-				failed(second);
-				failed(new Error(`not written: ${entries.map((e) => e.line).join(" | ")}`));
-				this.stranded.push(...entries);
-			}
+			this.logLines(`not saved (${errMessage(err)}); kept for the next flush`, lines);
+			this.waiting = all;
 		}
 	}
 
-	/** Appends to manual.md (0600), starting a new line if the file ends in a cut-off one, and syncs it. */
-	private appendLines(lines: string[]): void {
-		const file = join(dirname(this.path), "manual.md");
-		let prefix = "";
-		try {
-			const st = statSync(file);
-			if (st.size > 0) {
-				const fd = openSync(file, "r");
-				try {
-					const last = Buffer.alloc(1);
-					readSync(fd, last, 0, 1, st.size - 1);
-					if (last[0] !== 10) prefix = "\n";
-				} finally {
-					closeSync(fd);
-				}
-			}
-		} catch (err) {
-			if (errnoCode(err) !== "ENOENT") throw err;
-		}
-		const fd = openSync(file, "a", 0o600);
-		try {
-			writeSync(fd, `${prefix}${lines.map((l) => `- ${l}\n`).join("")}`);
-			fsyncSync(fd);
-		} finally {
-			closeSync(fd);
-		}
+	private logLines(why: string, lines: ManualEntry[]): void {
+		for (const e of lines) console.error(`gh-broker: the manual entry could not be written, ${why}: ${e.line}`);
 	}
 
 	/**
-	 * Writes the queued lines to manual.md, syncs the file, then removes them from the state.
-	 * Runs under the store's lock. A line already appended whose removal failed is only removed
-	 * again, never appended again. Never throws: a failure is passed to `failed`.
+	 * Appends the queued lines to manual.md, syncs the file, and takes them out of the state.
+	 * Runs under the store's lock. The file is only ever appended to, so a line is in it at least
+	 * once; a failure repeats after a growing wait (a minute up to an hour). A line already
+	 * appended whose removal failed is only removed again by a later write. Never throws.
 	 */
-	flush(failed: (err: unknown) => void): Promise<void> {
+	flush(): Promise<void> {
 		return this.run(() => {
 			const read = this.read();
-			if (!read.ok) return;
-			const stranded = this.stranded.splice(0);
-			if (stranded.length > 0) this.saveLines(stranded, failed);
-			if (this.entries.length === 0) return;
-			const fresh = this.entries.filter((e) => !this.appended.has(e.id));
-			try {
-				if (fresh.length > 0) this.appendLines(fresh.map((e) => e.line));
-			} catch (err) {
-				failed(err);
-				return;
+			const todo = [...this.entries, ...this.waiting].filter((e) => !this.appended.has(e.id));
+			if (todo.length > 0 && this.now() >= this.retryAt) {
+				try {
+					appendManualLine(
+						this.path,
+						todo.map((e) => e.line)
+					);
+					for (const e of this.entries) if (todo.includes(e)) this.appended.add(e.id);
+					this.waiting = this.waiting.filter((e) => !todo.includes(e));
+					this.appendWait = 0;
+				} catch (err) {
+					console.error(`gh-broker: the manual entry could not be written (${errMessage(err)})`);
+					this.appendWait = Math.min(Math.max(this.appendWait * 2, 60_000), 3_600_000);
+					this.retryAt = this.now() + this.appendWait;
+				}
 			}
-			for (const e of fresh) this.appended.add(e.id);
-			const done = new Set(this.appended);
-			const before = this.entries;
-			try {
-				this.entries = before.filter((e) => !done.has(e.id));
-				this.write(read.state);
-				for (const id of done) this.appended.delete(id);
-			} catch (err) {
-				this.entries = before; // the removal is tried again next time; the lines are not appended again
-				failed(err);
-			}
+			if (read.ok && (this.appended.size > 0 || this.waiting.length > 0)) this.save([]);
 		});
 	}
 

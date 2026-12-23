@@ -1356,6 +1356,11 @@ export class ScrubService implements ScrubVerbs {
 				kind === "delete"
 					? { ...base, kind: "delete", issueCount, npmProvenance: provenance, ...(npmNote !== undefined ? { npm: { note: npmNote } } : {}) }
 					: { ...base, kind: "npm_ack", packages };
+			// The Trusted Publisher check is human work (design §4c, Manual): the delete reserve is
+			// where provenance is first known, so the manual line is saved with the reservation —
+			// not only at the snapshot, whose npmProvenance field is only set by this very reserve.
+			if (kind === "delete" && provenance)
+				this.manualLine(scrub.scrubId, fullName, "the repo has npm provenance — check the npm Trusted Publisher registration by hand");
 			this.store.write({
 				...state,
 				reservation,
@@ -1383,15 +1388,6 @@ export class ScrubService implements ScrubVerbs {
 			const audit: ScrubAudit = { ...context, session, target: `${fullName} (id ${identity.id})` };
 			return { reservation, createdAt, identity, audit, provenance, kind, chainName: fullName };
 		});
-		// The Trusted Publisher check is human work (design §4c, Manual): the delete reserve is
-		// where provenance is first known, so the manual line lands here too — not only at the
-		// snapshot, whose npmProvenance field is only set by this very reserve.
-		if (claimed.kind === "delete" && claimed.provenance)
-			this.manualLine(
-				claimed.audit.scrubId ?? "",
-				claimed.chainName,
-				"the repo has npm provenance — check the npm Trusted Publisher registration by hand"
-			);
 		await this.sleep(Math.max(0, claimed.createdAt - this.now()));
 		return {
 			result: reserveResult({ reservation: claimed.reservation, identity: claimed.identity }),
@@ -4107,19 +4103,15 @@ export class ScrubService implements ScrubVerbs {
 
 	/** Queues a line for manual.md: saved with the state write of the section it is called in, or at once. Never throws. */
 	private manualLine(scrubId: string, chainName: string, line: string): void {
-		this.store.queue(`${scrubId} ${chainName}: ${line}`, (err) => this.manualFailed(err));
-	}
-
-	private manualFailed(err: unknown): void {
-		console.error(`gh-broker: the manual entry could not be written (${errMessage(err)})`);
+		this.store.queue(`${scrubId} ${chainName}: ${line}`);
 	}
 
 	/** Appends everything queued; a failure is logged, never thrown (the timer calls this with no one to catch it). */
 	private async settleManual(): Promise<void> {
 		try {
-			await this.store.flush((err) => this.manualFailed(err));
+			await this.store.flush();
 		} catch (err) {
-			this.manualFailed(err);
+			console.error(`gh-broker: the manual entry could not be written (${errMessage(err)})`);
 		}
 	}
 
@@ -6431,7 +6423,7 @@ export class ScrubService implements ScrubVerbs {
 		const restoreFailures = { ...chain.restoreFailures };
 		for (const [kind, items] of Object.entries(failed)) {
 			if (!items.length) continue;
-			const known = restoreFailures[kind] ?? [];
+			const known = [...(restoreFailures[kind] ?? [])];
 			for (const f of items) {
 				if (known.some((k) => k.item === f.item && k.status === f.status)) continue;
 				known.push(f);
