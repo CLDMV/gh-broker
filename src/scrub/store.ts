@@ -396,9 +396,10 @@ export class ScrubStore {
 				}
 			}
 			if (changed) this.write({ ...read.state, scrubs });
-			// An archive is unlinked only when no chain left in the state references its
-			// chain's name (round-3 item 6): a second cycle's live chain at the same repo
-			// name appends to the same file, and the pruned cycle's sweep must not take it.
+			// A scrub's archive is unlinked only when no chain left in the state has its scrub id
+			// and old repo id (see below). An old name-keyed file, which several scrubs of one repo
+			// name may have shared, is unlinked only when no chain left in the state carries the name
+			// (round-3 item 6): a later cycle's live chain must not lose it to the pruned cycle's sweep.
 			for (const { name, identity } of archives) {
 				// The pruned chain's own archive goes, unless a chain still in the state has the same
 				// scrub id and old repo id (a chain retired before its delete, then opened again under

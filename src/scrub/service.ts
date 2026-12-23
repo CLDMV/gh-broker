@@ -8624,7 +8624,7 @@ export class ScrubService implements ScrubVerbs {
 				return { result: { deleted: node, recovered: true, phase }, audit: context };
 			}
 			throw new ScrubRefusal(
-				`the original (node ${node}) is gone from holding and not archived — nothing to delete. An archive an older version wrote does not count as proof (show-archive prints it): a scrub that was mid-walk during an upgrade has to be finished or retired`,
+				`the original (node ${node}) is gone from holding and not archived — nothing to delete. An archive an older version wrote does not count as proof (show-archive prints it): a scrub that was mid-walk during an upgrade has to be retired`,
 				{ scrub: context }
 			);
 		}
