@@ -201,69 +201,81 @@ describe("the delete draw's follow-up read (23)", () => {
 });
 
 describe("root's waive with a marker that cannot be read (#363)", () => {
-	it("the change is saved, the marker is left alone, and the command exits 0", async () => {
-		const snapshot = {
-			takenAt: iso(T0),
-			kinds: { labels: [{ name: "bug" }] },
-			issueState: {},
-			orgSecretAccess: { actions: [], dependabot: [], variables: [] }
-		};
-		const h = harness({
-			chains: [
-				chainFixture({
-					phase: "walked",
-					newId: 42,
-					nextNumber: 8,
-					snapshot,
-					delete: { attempted: iso(T0), confirmed: iso(T0) },
-					create: { attempted: iso(T0), confirmed: iso(T0) },
-					movedOut: { "node-1": { originalNumber: 1, resolution: "transferred-back", landedNumber: 1 } },
-					restoreKinds: {},
-					waivedItems: {},
-					restoreFailures: { labels: [{ item: "bug", status: 403 }] },
-					foreign: [],
-					claim: null,
-					secretAccess: null,
-					onboarding: null,
-					dispatches: [],
-					settingsDiffAt: null,
-					finishedAt: null
-				})
-			]
+	const walkedChain = () =>
+		chainFixture({
+			phase: "walked",
+			newId: 42,
+			nextNumber: 8,
+			snapshot: {
+				takenAt: iso(T0),
+				kinds: { labels: [{ name: "bug" }] },
+				issueState: {},
+				orgSecretAccess: { actions: [], dependabot: [], variables: [] }
+			},
+			delete: { attempted: iso(T0), confirmed: iso(T0) },
+			create: { attempted: iso(T0), confirmed: iso(T0) },
+			movedOut: { "node-1": { originalNumber: 1, resolution: "transferred-back", landedNumber: 1 } },
+			restoreFailures: { labels: [{ item: "bug", status: 403 }] }
 		});
-		const lines: string[] = [];
+
+	/** The command's deps: output goes to `out`/`err`, the marker calls to the given functions. */
+	const deps = (h: ReturnType<typeof harness>, marker: { read: () => Promise<unknown>; write: () => Promise<void> }) => {
+		const out: string[] = [];
+		const err: string[] = [];
 		const audits: unknown[] = [];
-		const write = vi.fn(async () => {});
 		const owner = { uid: process.getuid?.() ?? 0, gid: process.getgid?.() ?? 0 };
-		const code = await waive(
-			["example-org/repo", "labels", "bug", "--reason", "permission wall"],
-			{ otp: { statePath: join(dirname(h.statePath), "otp.json") } } as never,
-			{
-				log: (line: string) => lines.push(line),
-				error: (line: string) => {
-					throw new Error(line);
-				},
-				now: () => h.clock.t,
-				readStore: (path: string) => readScrubFile(path),
-				writeStore: (path, state, expected) => writeScrubFile(path, state, owner, { expected }),
-				rename: () => {},
-				readArchive: (path: string) => readFileSync(path, "utf8"),
-				holdingMarkerRead: async () => {
-					throw new Error("SCRUB-LOCK.json on the holding repo is not a scrub marker");
-				},
-				holdingMarkerWrite: write,
-				identity: async () => undefined,
-				audit: (entry) => audits.push(entry)
-			} as never
-		);
-		expect(code).toBe(0);
+		const io = {
+			log: (line: string) => out.push(line),
+			error: (line: string) => err.push(line),
+			now: () => h.clock.t,
+			readStore: (path: string) => readScrubFile(path),
+			writeStore: (path: string, state: never, expected: string) => writeScrubFile(path, state, owner, { expected }),
+			rename: () => {},
+			readArchive: (path: string) => readFileSync(path, "utf8"),
+			holdingMarkerRead: marker.read,
+			holdingMarkerWrite: marker.write,
+			identity: async () => undefined,
+			audit: (entry: unknown) => audits.push(entry)
+		};
+		return { io: io as never, out, err, audits };
+	};
+	const args = ["example-org/repo", "labels", "bug", "--reason", "permission wall"];
+	const config = (h: ReturnType<typeof harness>) => ({ otp: { statePath: join(dirname(h.statePath), "otp.json") } }) as never;
+
+	it.each([
+		["a marker that isn't a marker", new Error("SCRUB-LOCK.json on the holding repo is not a scrub marker"), /not a scrub marker/],
+		["a missing credential", new Error("no scrub credential is configured"), /no scrub credential/],
+		["a 401", Object.assign(new Error("Bad credentials"), { status: 401 }), /HTTP 401: Bad credentials/],
+		["a 500", Object.assign(new Error("Server Error"), { status: 500 }), /HTTP 500: Server Error/]
+	])("%s: the change is saved, the warning goes to stderr with the reason, and the command exits 0", async (_what, failure, reason) => {
+		const h = harness({ chains: [walkedChain()] });
+		const write = vi.fn(async () => {});
+		const d = deps(h, {
+			read: async () => {
+				throw failure;
+			},
+			write
+		});
+		await expect(waive(args, config(h), d.io)).resolves.toBe(0);
 		const chain = h.readState().scrubs!["scrub-1"]!.chains[0]!;
 		expect(chain.phase).toBe("restored"); // the change is saved
 		expect(chain.waivedItems.labels).toEqual([{ item: "bug", reason: "permission wall", by: "root" }]);
-		expect(audits).toHaveLength(1);
+		expect(d.audits).toHaveLength(1);
 		expect(write).not.toHaveBeenCalled();
-		expect(lines.join("\n")).toMatch(
-			/the waive is saved, but the SCRUB-LOCK\.json marker could not be read \(.*not a scrub marker\) — the marker was not updated/
-		);
+		expect(d.err.join("\n")).toMatch(/warning: the waive is saved, but the SCRUB-LOCK\.json marker could not be read/);
+		expect(d.err.join("\n")).toMatch(reason);
+		expect(d.err.join("\n")).toMatch(/the marker was not updated/);
+		expect(d.out.join("\n")).not.toMatch(/could not be read/); // stdout stays clean
+	});
+
+	it("a marker write that fails still exits non-zero", async () => {
+		const h = harness({ chains: [walkedChain()] });
+		const d = deps(h, {
+			read: async () => undefined,
+			write: async () => {
+				throw Object.assign(new Error("Server Error"), { status: 500 });
+			}
+		});
+		await expect(waive(args, config(h), d.io)).rejects.toThrow(/Server Error/);
 	});
 });
