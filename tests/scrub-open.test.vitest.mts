@@ -537,7 +537,7 @@ describe("session_open consumes a code and opens the chain", () => {
 		expect(h.readState().cooldownUntilMs).toBeGreaterThan(T0);
 	});
 
-	it("a spend that cannot even be recorded burns the reservation in-process", async () => {
+	it("an approval that cannot be marked as used voids the reservation and checks no code", async () => {
 		const h = harness();
 		const args = await h.reserveThenOpen();
 		const realWrite = h.store.write.bind(h.store);
@@ -546,7 +546,9 @@ describe("session_open consumes a code and opens the chain", () => {
 			if (++calls === 1) throw new Error("disk full");
 			realWrite(state);
 		}) as typeof h.store.write;
-		await expect(h.call(args, h.caller)).rejects.toThrow(/the code was spent, but the spend could not be recorded/);
+		await expect(h.call(args, h.caller)).rejects.toThrow(
+			/The approval could not be marked as used \(disk full\), so the code was not checked/
+		);
 		h.store.write = realWrite;
 		// The retry is refused (the void landed in the section's catch), and nothing opened.
 		await expect(h.call({ ...args, otp: "654321" }, h.caller)).rejects.toThrow(/no reservation is pending/);
