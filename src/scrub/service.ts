@@ -1831,7 +1831,9 @@ export class ScrubService implements ScrubVerbs {
 				return refuse(
 					`item ${i + 1} (${item.name}): the destruction read hit the walk cap — ${unknownKey} is unknown, so the set cannot be compared`
 				);
-			if (destructionGrown(item.destructionSet, after))
+			// An npm_ack item has no recorded set to compare (the reserve reads one only for
+			// open and delete), so the check applies to those steps alone.
+			if (r.step !== "npm_ack" && destructionGrown(item.destructionSet, after))
 				return refuse(
 					`item ${i + 1} (${item.name}): the destruction set has grown since the reserve — the code was for the list as it stood`
 				);
