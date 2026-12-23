@@ -20,7 +20,9 @@
 
 import { afterAll, describe, expect, it, vi } from "vitest";
 import { scrubGithub } from "../src/scrub/github.ts";
-import { chainFixture, cleanHarnessDirs, grantFixture, harness, READ_SET } from "./scrub-batch-harness.mjs";
+import { writeScrubFile } from "../src/cli/scrub.ts";
+import { hashToken } from "../src/scrub/reservations.ts";
+import { chainFixture, cleanHarnessDirs, grantFixture, harness, iso, READ_SET, T0 } from "./scrub-batch-harness.mjs";
 
 afterAll(() => cleanHarnessDirs());
 
@@ -227,5 +229,131 @@ describe("a read that fails around a draw (M1, M2)", () => {
 			/the holding lock marker could not be read \(not a scrub marker\)\. The lock is not released and nothing changed/
 		);
 		expect(h.readState().scrubs!["scrub-1"]!.holdingLock).not.toBeNull();
+	});
+});
+
+describe("the open draw reads holding last, right before the compare-and-set", () => {
+	const openGrant = () =>
+		grantFixture({
+			step: "open",
+			items: [
+				{
+					id: 11,
+					name: "example-org/repo",
+					status: "ready",
+					destructionSet: READ_SET(),
+					npmProvenance: false,
+					budgets: { transfersOut: 1 }
+				}
+			]
+		});
+	const OWNER = { uid: process.getuid?.() ?? 0, gid: process.getgid?.() ?? 0 };
+	/** A harness whose scrub does not hold the holding lock yet. */
+	const lockFree = () => {
+		const h = harness({ chains: [], grants: [openGrant()] });
+		const state = h.readState();
+		state.scrubs!["scrub-1"]!.holdingLock = null;
+		writeScrubFile(h.statePath, state, OWNER);
+		h.store.read();
+		return h;
+	};
+	const draw = (h: ReturnType<typeof harness>) =>
+		h.call({ action: "batch_draw", grantId: "grant-1", owner: "example-org", repo: "repo", ...ARGS });
+
+	it("an issue put in holding while the destruction set is read is refused", async () => {
+		const h = lockFree();
+		let after = false;
+		(h.github.destructionSet as Mock).mockImplementation(async () => {
+			after = true; // the window: the issue appears while this read runs
+			return READ_SET();
+		});
+		(h.github.holdingIssues as Mock).mockImplementation(async () => (after ? 1 : 0));
+		await expect(draw(h)).rejects.toThrow(/the holding repo has at least 1 issue\(s\)/);
+		expect(h.readState().scrubs!["scrub-1"]!.chains).toHaveLength(0);
+		expect(h.readState().scrubs!["scrub-1"]!.holdingLock).toBeNull();
+	});
+
+	it("another scrub's marker written while the destruction set is read is refused", async () => {
+		const h = lockFree();
+		let after = false;
+		(h.github.destructionSet as Mock).mockImplementation(async () => {
+			after = true;
+			return READ_SET();
+		});
+		(h.github.holdingMarker as Mock).mockImplementation(async () =>
+			after ? { sha: "m9", content: { scrubId: "scrub-9", tokenHash: hashToken("tok-9") } } : undefined
+		);
+		await expect(draw(h)).rejects.toThrow(/another scrub \(scrub-9\) holds the holding lock/);
+		expect(h.readState().scrubs!["scrub-1"]!.chains).toHaveLength(0);
+	});
+
+	it("a lock that went free after holding was looked at is refused inside the compare-and-set", async () => {
+		const h = harness({ chains: [], grants: [openGrant()] }); // the lock is held when the draw looks
+		(h.github.destructionSet as Mock).mockImplementation(async () => {
+			const state = h.readState();
+			state.scrubs!["scrub-1"]!.holdingLock = null; // released while the destruction set is read
+			writeScrubFile(h.statePath, state, OWNER);
+			h.store.read();
+			return READ_SET();
+		});
+		await expect(draw(h)).rejects.toThrow(
+			/the lock became free after the holding repo was looked at, and it was not read\. Nothing was drawn/
+		);
+		expect(h.readState().grants![0]!.items[0]!.status).toBe("ready");
+	});
+
+	it("an unknown field refuses an open draw too", async () => {
+		const h = harness({ chains: [], grants: [openGrant()] });
+		(h.github.destructionSet as Mock).mockResolvedValue(READ_SET({ unread: { wiki: "got no has_wiki flag from the repository" } }));
+		await expect(draw(h)).rejects.toThrow(
+			/the destruction read got no has_wiki flag from the repository — wiki is unknown, so the set cannot be compared/
+		);
+	});
+});
+
+describe("what the delete draw and repo_delete say and spend when a read fails", () => {
+	it("a spent retry is named: the way on is root's", async () => {
+		const h = harness({
+			chains: [chainFixture({ delete: { attempted: null, confirmed: null, retries: 1 } })],
+			grants: [grantFixture()]
+		});
+		(h.github.identity as Mock).mockImplementation(async () => {
+			if (h.readState().scrubs!["scrub-1"]!.chains[0]!.delete.attempted !== null) throw new Error("read down");
+			return { id: 11, fullName: "example-org/repo" };
+		});
+		await expect(h.call({ action: "batch_draw", grantId: "grant-1", owner: "example-org", repo: "repo", ...ARGS })).rejects.toThrow(
+			/The one retry is already spent, so the way on is root's: check the repo at example-org\/repo, then `sudo gh-broker scrub retire example-org\/repo`/
+		);
+	});
+
+	it("repo_delete: a failed provenance read keeps the reservation pending and spends nothing", async () => {
+		const h = harness();
+		await h.call({ action: "reserve", kind: "delete", owner: "example-org", repo: "repo", ...ARGS });
+		const reservationId = h.readState().reservation!.id;
+		(h.github.npmProvenance as Mock).mockRejectedValue(new Error("registry down"));
+		await expect(h.call({ action: "repo_delete", reservationId, ...CONSUME })).rejects.toThrow(
+			/repo_delete: the npm provenance could not be read \(registry down\)\. The reservation is still pending and nothing was spent/
+		);
+		expect(h.readState().reservation?.id).toBe(reservationId);
+		expect(h.github.repoDelete).not.toHaveBeenCalled();
+	});
+
+	it("repo_delete's crash path: a failed identity read keeps the reservation and the one retry", async () => {
+		const h = harness({ chains: [chainFixture({ delete: { attempted: iso(T0), confirmed: null } })] });
+		await h.call({ action: "reserve", kind: "delete", owner: "example-org", repo: "repo", ...ARGS });
+		const reservationId = h.readState().reservation!.id;
+		const retries = h.readState().scrubs!["scrub-1"]!.chains[0]!.delete.retries;
+		(h.github.identity as Mock).mockRejectedValue(new Error("read down"));
+		await expect(h.call({ action: "repo_delete", reservationId, ...CONSUME })).rejects.toThrow(
+			/repo_delete: the crash check's read of example-org\/repo could not be read \(read down\)\. The reservation is still pending and nothing was spent/
+		);
+		expect(h.readState().reservation?.id).toBe(reservationId);
+		expect(h.readState().scrubs!["scrub-1"]!.chains[0]!.delete.retries).toBe(retries);
+	});
+
+	it("lock_release's refusal names root's lock-clear", async () => {
+		const h = harness({ chains: [] });
+		(h.github.holdingMarker as Mock).mockRejectedValue(new Error("not a scrub marker"));
+		await expect(h.call({ action: "lock_release", scrubToken: "tok-1" })).rejects.toThrow(/sudo gh-broker scrub lock-clear scrub-1/);
 	});
 });

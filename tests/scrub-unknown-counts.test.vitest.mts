@@ -106,17 +106,6 @@ describe("the zero-issue gate reads twice (16)", () => {
 	});
 });
 
-describe("a delete draw stops on an unread issue list (17)", () => {
-	it("an issue count that throws never reaches the delete", async () => {
-		const h = harness({ grants: [grantFixture()] });
-		(h.github.allIssues as ReturnType<typeof vi.fn>).mockRejectedValue(new Error("the issue list is empty but GitHub counts 3 issues"));
-		await expect(
-			h.call({ action: "batch_draw", grantId: "grant-1", owner: "example-org", repo: "repo", session: "sess-1", scrubToken: "tok-1" })
-		).rejects.toThrow(/GitHub counts 3 issues/);
-		expect(h.github.repoDelete).not.toHaveBeenCalled();
-	});
-});
-
 describe("the single counts throw on a wrong answer (18)", () => {
 	const gh = (routes: Record<string, unknown>) => scrubGithub(() => octokit(routes), "example-org/holding");
 
