@@ -166,6 +166,8 @@ The agent does the driving; three things stay with the user:
 
 The first lines of a `reserve` result are what survives a collapsed transcript: the kind, the repo, the reservation id, the session name (marked self-reported) and the expiry. Everything else — the full destruction set, the budgets, the phase — follows.
 
+A consuming call (`session_open`, `batch_approve`, `repo_delete`, `npm_ack`) that refuses or fails after the broker accepted the code has used that code up, whatever happens next. The refusal says so ("The code was used; a new one is needed.") and its audit row carries the single-use result like a successful call's row does. A refusal before the code is accepted (a wrong token, a stale reservation, a halted chain found in the pre-checks) says nothing was spent, and the audit row has no single-use result.
+
 ### The manual.md items
 
 The broker writes `manual.md` next to its state file when the snapshot is taken, and keeps appending as the chain runs. The standing items it opens with:
