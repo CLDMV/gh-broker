@@ -436,7 +436,7 @@ export function reserveResult(input: {
 			const item = items[i];
 			if (!item) return " — (item missing)"; // unreachable: batchResultLines numbers 1..items.length
 			if (reservation.step === "open")
-				return ` — ${item.budgets ? `${Object.values(item.budgets).reduce((a, b) => a + b, 0)} ops, ~${item.sessionLengthSeconds ?? 0}s` : ""}`;
+				return ` — ${item.budgets ? `${Object.values(item.budgets).reduce((a, b) => a + b, 0)} ops, ~${item.sessionLengthSeconds ?? 0}s — ` : ""}${destructionSummary(item.destructionSet)}`;
 			const counts = destructionSummary(item.destructionSet);
 			const provenance = reservation.step === "delete" ? ` — npm provenance: ${item.npmProvenance ? "attested" : "none"}` : "";
 			const packages = reservation.step === "npm_ack" ? ` — packages: ${(item.packages ?? []).join(", ")}` : "";
