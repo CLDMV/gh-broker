@@ -128,37 +128,50 @@ describe("a line goes into the queue with the change (#384)", () => {
 		expect(manualText(h)).toBe("");
 	});
 
-	it("19: a daemon write that is refused drops the lines staged for it", () => {
+	it("19: a daemon write that is refused takes only its own lines with it", async () => {
 		const h = harness({ chains: [walked()] });
-		h.store.stage("scrub-1 example-org/repo: a line for a change that isn't saved");
-		const read = h.store.read();
-		if (!read.ok) throw new Error("unreadable");
-		// A reset landed since the read: the write is refused.
-		writeScrubFile(h.statePath, { ...read.state, cooldownUntilMs: 7 }, OWNER);
-		expect(() => h.store.write(read.state)).toThrow(/changed since it was last read/);
-		const fresh = h.store.read();
-		if (!fresh.ok) throw new Error("unreadable");
-		h.store.write(fresh.state);
-		expect(queued(h)).toEqual([]);
-		expect(manualText(h)).toBe("");
+		const noop = (): void => {};
+		h.store.queue("scrub-1 example-org/repo: outside a section, saved at once", noop);
+		await h.store.run(() => {
+			h.store.queue("scrub-1 example-org/repo: a line for a change that isn't saved", noop);
+			const read = h.store.read();
+			if (!read.ok) throw new Error("unreadable");
+			// A reset landed since the read: the write is refused.
+			writeScrubFile(h.statePath, { ...read.state, cooldownUntilMs: 7 }, OWNER);
+			expect(() => h.store.write(read.state)).toThrow(/changed since it was last read/);
+		});
+		expect(queued(h)).toEqual(["scrub-1 example-org/repo: outside a section, saved at once"]);
 	});
 
-	it("19: a line staged before a write is saved with that write", () => {
+	it("19: a line queued in a section is saved with that section's state write, in one write", async () => {
 		const h = harness({ chains: [walked()] });
-		const read = h.store.read();
-		if (!read.ok) throw new Error("unreadable");
-		h.store.stage("scrub-1 example-org/repo: with the change");
-		h.store.write({ ...read.state, cooldownUntilMs: 9 });
+		const write = vi.spyOn(h.store, "write");
+		await h.store.run(() => {
+			const read = h.store.read();
+			if (!read.ok) throw new Error("unreadable");
+			h.store.queue("scrub-1 example-org/repo: with the change", () => {});
+			h.store.write({ ...read.state, cooldownUntilMs: 9 });
+		});
+		expect(write).toHaveBeenCalledTimes(1);
 		expect(h.readState().cooldownUntilMs).toBe(9);
 		expect(queued(h)).toEqual(["scrub-1 example-org/repo: with the change"]);
+	});
+
+	it("19: a daemon action saves its line with its change: the waive and its line are in the file before anything is appended", async () => {
+		const h = harness({
+			chains: [walked({ agent: "repo", restoreFailures: { labels: [{ item: "bug", status: 404 }] } })]
+		});
+		mkdirSync(manualPath(h)); // nothing can be appended
+		await h.call({ action: "restore_waive", kind: "labels", item: "bug", reason: "the label is gone", scrubToken: "tok-1" });
+		expect(h.readState().scrubs["scrub-1"]!.chains[0]!.phase).toBe("restored");
+		expect(queued(h)).toEqual(['scrub-1 example-org/repo: the restore of labels "bug" was waived: the label is gone']);
 	});
 });
 
 describe("the queue is appended once, however the state write fares (#384)", () => {
 	it("20: the append works and the removal keeps failing: ten flushes append one line, a restart at most one more", async () => {
 		const h = harness({ chains: [walked()] });
-		h.store.stage("scrub-1 example-org/repo: once");
-		h.store.commitStaged(() => {});
+		h.store.queue("scrub-1 example-org/repo: once", () => {});
 		expect(queued(h)).toHaveLength(1);
 		const realWrite = h.store.write.bind(h.store);
 		h.store.write = () => {
@@ -180,8 +193,7 @@ describe("the queue is appended once, however the state write fares (#384)", () 
 	it("21: a failed append keeps the line, and a cut-off last line gets its newline first", async () => {
 		const h = harness({ chains: [walked()] });
 		mkdirSync(manualPath(h)); // manual.md can't be appended to
-		h.store.stage("scrub-1 example-org/repo: kept");
-		h.store.commitStaged(() => {});
+		h.store.queue("scrub-1 example-org/repo: kept", () => {});
 		const failed = failedTo();
 		await h.store.flush(failed.fn);
 		expect(failed.seen).toHaveLength(1);
@@ -199,23 +211,6 @@ describe("the daemon's actions (#384)", () => {
 	const waive = (h: Harness) =>
 		h.call({ action: "restore_waive", kind: "labels", item: "bug", reason: "the label is gone", scrubToken: "tok-1" });
 
-	it("22: a queue write that fails in the middle of an action doesn't stop it: the item is recorded and the line is in the file", async () => {
-		const h = harness({ chains: [waivable()] });
-		const realWrite = h.store.write.bind(h.store);
-		let writes = 0;
-		h.store.write = (state: ScrubState) => {
-			writes++;
-			// The waive's own save is the first write; the line's small write is the second.
-			if (writes === 2) throw new Error("the disk is full");
-			realWrite(state);
-		};
-		await expect(waive(h)).resolves.toBeTruthy();
-		h.store.write = realWrite;
-		expect(h.readState().scrubs["scrub-1"]!.chains[0]!.phase).toBe("restored");
-		expect(manualText(h)).toMatch(/example-org\/repo: the restore of labels "bug" was waived: the label is gone\n$/);
-		expect(errors.join("\n")).toMatch(/the manual entry could not be written/);
-	});
-
 	it("22: with every write working the action's line is in the file and the queue is empty when it ends", async () => {
 		const h = harness({ chains: [waivable()] });
 		await waive(h);
@@ -223,13 +218,41 @@ describe("the daemon's actions (#384)", () => {
 		expect(queued(h)).toEqual([]);
 	});
 
-	it("23: a line staged during an action is written when the action ends, whatever it returns", async () => {
+	it("22: an append that fails never turns a finished action into an error, and the line is written once manual.md can be", async () => {
 		const h = harness({ chains: [waivable()] });
+		mkdirSync(manualPath(h));
+		await expect(waive(h)).resolves.toBeTruthy();
+		expect(h.readState().scrubs["scrub-1"]!.chains[0]!.phase).toBe("restored");
+		expect(errors.join("\n")).toMatch(/the manual entry could not be written/);
+		expect(queued(h)).toHaveLength(1);
+		rmSync(manualPath(h), { recursive: true });
+		await h.store.flush(() => {});
+		expect(manualText(h).match(/was waived: the label is gone/g)).toHaveLength(1);
+		expect(queued(h)).toEqual([]);
+	});
+
+	it("22: when the state write and the append both fail the line is kept and reported, then written", async () => {
+		const h = harness({ chains: [waivable()] });
+		mkdirSync(manualPath(h));
 		const realWrite = h.store.write.bind(h.store);
-		h.store.stage("scrub-1 example-org/repo: applied before the failure");
-		await expect(h.call({ action: "session_status", scrubToken: "tok-1" })).resolves.toBeTruthy();
+		h.store.write = () => {
+			throw new Error("the disk is full");
+		};
+		const failed = failedTo();
+		expect(() => h.store.queue("scrub-1 example-org/repo: kept through a full disk", failed.fn)).not.toThrow();
 		h.store.write = realWrite;
-		expect(manualText(h)).toMatch(/applied before the failure\n$/);
+		expect(failed.seen.map(String).join("\n")).toMatch(/kept through a full disk/); // the text is reported
+		rmSync(manualPath(h), { recursive: true });
+		await h.store.flush(failed.fn);
+		expect(manualText(h).match(/kept through a full disk/g)).toHaveLength(1);
+		expect(queued(h)).toEqual([]);
+	});
+
+	it("23: a line queued outside a section is on disk at once, before any append", () => {
+		const h = harness({ chains: [waivable()] });
+		mkdirSync(manualPath(h));
+		h.store.queue("scrub-1 example-org/repo: mid-action", () => {});
+		expect(queued(h)).toEqual(["scrub-1 example-org/repo: mid-action"]);
 	});
 });
 
@@ -261,10 +284,32 @@ describe("root commands (#384)", () => {
 		expect(queued(h)).toEqual([]);
 	});
 
+	it("19: a broker save between root's read and its removal of the lines is never replaced", async () => {
+		const h = harness({ chains: [walked()] });
+		let reads = 0;
+		const r = root(h, {
+			afterRead: () => {
+				// The command reads once to change, once to remove the lines it appended: the broker saves after the second.
+				reads++;
+				if (reads === 2) writeScrubFile(h.statePath, { ...h.readState(), cooldownUntilMs: 77 }, OWNER);
+			}
+		});
+		await expect(r.run("retire", ["example-org/repo"])).resolves.toBe(0);
+		expect(h.readState().cooldownUntilMs).toBe(77);
+		expect(manualText(h)).toMatch(/the chain was retired by root/);
+	});
+
+	it("21: root's append also starts a new line after a cut-off one", async () => {
+		const h = harness({ chains: [walked()] });
+		writeFileSync(manualPath(h), "- cut off");
+		const r = root(h);
+		await expect(r.run("retire", ["example-org/repo"])).resolves.toBe(0);
+		expect(manualText(h)).toMatch(/^- cut off\n- example-org\/repo: the chain was retired by root/);
+	});
+
 	it("25: reset and import carry the queue over", async () => {
 		const h = harness({ chains: [walked()] });
-		h.store.stage("scrub-1 example-org/repo: waiting");
-		h.store.commitStaged(() => {});
+		h.store.queue("scrub-1 example-org/repo: waiting", () => {});
 		const r = root(h);
 		await expect(r.run("reset", [])).resolves.toBe(0);
 		expect(queued(h)).toEqual(["scrub-1 example-org/repo: waiting"]);
