@@ -29,6 +29,9 @@ import type { ConfigLayer } from "./config-merge.ts";
 
 /** Every effect the `gh-broker` CLI uses: every command set's effects, plus the root check and the config read. */
 export interface CliDeps extends OtpDeps, AgentDeps, ScrubDeps, ReconnectDeps, UpgradeDeps {
+	/** Any text. The agent commands print only a finished line. */
+	log: (m: string) => void;
+	error: (m: string) => void;
 	isRoot: () => boolean;
 	readConfig: () => ConfigLayer;
 	/** The `connect` bridge's own effects (see ConnectDeps): it runs as the agent user, before the root gate. */

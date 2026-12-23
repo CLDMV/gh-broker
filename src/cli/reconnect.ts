@@ -28,8 +28,7 @@
  * queues what is typed while it works; skipped panes are listed with their id and a reason so they can be retried.
  * Every effect is injected.
  */
-import { isPlain } from "../core/plain.ts";
-import { clean, shown } from "./clean.ts";
+import { asTold, line, NOT_SHOWN, shown, Told, typed, why, type Line } from "./clean.ts";
 import { agentsDir, assertAgentName, registeredAgents, type Group, type UserInfo } from "./agents.ts";
 import { brokerKeyOf, extraFolders, inFolder, MCP_FILE, type FolderIo, type Place } from "./mcp-config.ts";
 import { TmuxTimeout, type Pane, type TmuxServer, type TmuxServers } from "./tmux.ts";
@@ -38,7 +37,7 @@ import type { ConfigLayer } from "./config-merge.ts";
 /** The systemd unit a backgrounded --wait runs as. */
 export const WAIT_UNIT = "gh-broker-reconnect-wait";
 
-export const RECONNECT_HELP = `agent reconnect [<user>] [--dry-run] [--wait <time> [--foreground]]
+export const RECONNECT_HELP = line`agent reconnect [<user>] [--dry-run] [--wait <time> [--foreground]]
 [--session <name|%pane>] [--all]
 
 Sends "/mcp reconnect <key>" to the running Claude Code sessions of a
@@ -74,8 +73,9 @@ no pane.`;
 
 /** The effects `agent reconnect` (and `upgrade`'s last step) use. */
 export interface ReconnectDeps {
-	log: (m: string) => void;
-	error: (m: string) => void;
+	/** Only a finished {@link Line} is printed. */
+	log: (m: Line) => void;
+	error: (m: Line) => void;
 	groups: () => Group[];
 	userInfo: (user: string) => UserInfo | undefined;
 	mcpIO: FolderIo;
@@ -231,30 +231,30 @@ function parseReconnectArgs(rest: string[]): {
 			// A bare --session followed by another flag (or nothing) is a mistake, not a
 			// session called "--dry-run": refuse it. --session=-x names that one explicitly.
 			if (v === undefined || v === "" || (a === "--session" && v.startsWith("-")))
-				throw new Error("--session takes a tmux session name or a pane id, e.g. --session main or --session %3");
+				throw new Told(line`--session takes a tmux session name or a pane id, e.g. --session main or --session %3`);
 			sessions.push(v);
 		} else if (a === "--retry") {
 			// Internal: the backgrounded --wait run gets the panes it waits on this way, and
 			// touches no other pane.
 			const m = RETRY.exec(rest[++i] ?? "");
-			if (!m) throw new Error("--retry takes <user>:<pane>@<socket>");
+			if (!m) throw new Told(line`--retry takes <user>:<pane>@<socket>`);
 			(retry ??= []).push({ user: m[1]!, pane: m[2]!, socket: m[3]! });
 		} else if (a === "--wait" || a.startsWith("--wait=")) {
 			const v = a === "--wait" ? rest[++i] : a.slice("--wait=".length);
 			const ms = v === undefined ? undefined : parseWait(v);
-			if (ms === undefined) throw new Error("--wait takes a time up to 30m, e.g. --wait 90s or --wait 5m");
+			if (ms === undefined) throw new Told(line`--wait takes a time up to 30m, e.g. --wait 90s or --wait 5m`);
 			waitMs = ms;
 			wait = v;
-		} else if (a.startsWith("-")) throw new Error(`unknown flag: ${a}`);
+		} else if (a.startsWith("-")) throw new Told(line`unknown flag: ${typed(a)}`);
 		else users.push(a);
 	}
-	if (users.length > 1) throw new Error("name at most one agent user: sudo gh-broker agent reconnect [<user>]");
-	if (foreground && waitMs === 0) throw new Error("--foreground is for --wait");
-	if (retry && (waitMs === 0 || !foreground || users.length || dryRun)) throw new Error("--retry is for the background --wait run");
+	if (users.length > 1) throw new Told(line`name at most one agent user: sudo gh-broker agent reconnect [<user>]`);
+	if (foreground && waitMs === 0) throw new Told(line`--foreground is for --wait`);
+	if (retry && (waitMs === 0 || !foreground || users.length || dryRun)) throw new Told(line`--retry is for the background --wait run`);
 	// The background run already has its exact panes (--retry); the foreground run never forwards
 	// --session to it, and --all would widen it to panes it was never handed.
-	if (retry && sessions.length) throw new Error("--session is not for the background --wait run");
-	if (retry && all) throw new Error("--all is not for the background --wait run");
+	if (retry && sessions.length) throw new Told(line`--session is not for the background --wait run`);
+	if (retry && all) throw new Told(line`--all is not for the background --wait run`);
 	return { users, dryRun, help, waitMs, foreground, sessions, all, ...(wait !== undefined ? { wait } : {}), ...(retry ? { retry } : {}) };
 }
 
@@ -292,6 +292,14 @@ function keyFor(pane: Pane, info: UserInfo, keys: Map<string, string>): string |
  * or a --session matched no pane.
  */
 export function reconnect(rest: string[], config: ConfigLayer, d: ReconnectDeps): number {
+	try {
+		return reconnectRun(rest, config, d);
+	} catch (err) {
+		throw asTold(err); // what leaves this file is printable
+	}
+}
+
+function reconnectRun(rest: string[], config: ConfigLayer, d: ReconnectDeps): number {
 	const { users, dryRun, help, waitMs, wait, foreground, retry, sessions, all } = parseReconnectArgs(rest);
 	if (help) {
 		d.log(RECONNECT_HELP);
@@ -301,7 +309,7 @@ export function reconnect(rest: string[], config: ConfigLayer, d: ReconnectDeps)
 	const registered = registeredAgents(d.groups()).map((a) => a.user);
 	for (const user of users.length ? users : [...new Set(retry?.map((r) => r.user))]) {
 		assertAgentName(user);
-		if (!registered.includes(user)) throw new Error(`"${user}" is not a registered agent`);
+		if (!registered.includes(user)) throw new Told(line`"${shown(user)}" is not a registered agent`);
 	}
 	let sent = 0;
 	let skipped = 0;
@@ -320,14 +328,14 @@ export function reconnect(rest: string[], config: ConfigLayer, d: ReconnectDeps)
 		for (const s of hit) matched.add(s);
 		return hit.length > 0;
 	};
-	// The pane's session and working directory, cleaned, printed after its id. Computed once at
-	// selection time: the waiting loop holds no Pane, so --wait lines carry it on the entry.
-	const where = (pane: Pane): string => ` (${shown(pane.session)}, ${shown(pane.cwd)})`;
+	// The pane's session and working directory, printed after its id. Computed once at selection
+	// time: the waiting loop holds no Pane, so --wait lines carry it on the entry.
+	const where = (pane: Pane): Line => line` (${shown(pane.session)}, ${shown(pane.cwd)})`;
 	// The shape every per-pane line shares: user, socket, pane, where it sits, key, verdict.
-	const line = (user: string, socket: string, pane: string, key: string | undefined, verdict: string, loc = ""): string =>
-		`${user} ${shown(socket)} ${shown(pane)}${loc} ${key ?? "-"} ${verdict}`;
-	const skip = (user: string, socket: string, pane: string, key: string | undefined, why: string, loc = ""): void => {
-		d.log(line(user, socket, pane, key, `skipped (${why})`, loc));
+	const row = (user: string, socket: string, pane: string, key: string | undefined, verdict: Line, loc: Line = line``): Line =>
+		line`${shown(user)} ${shown(socket)} ${shown(pane)}${loc} ${key === undefined ? "-" : shown(key)} ${verdict}`;
+	const skip = (user: string, socket: string, pane: string, key: string | undefined, reason: Line, loc: Line = line``): void => {
+		d.log(row(user, socket, pane, key, line`skipped (${reason})`, loc));
 		skipped++;
 	};
 	// With --wait, a pane blocked only by text in its input box or a dialog is set aside and
@@ -339,8 +347,8 @@ export function reconnect(rest: string[], config: ConfigLayer, d: ReconnectDeps)
 		info: UserInfo;
 		pane: string;
 		key: string;
-		why: string;
-		loc: string;
+		reason: Line;
+		loc: Line;
 	}[] = [];
 	const blocked = (
 		user: string,
@@ -349,13 +357,13 @@ export function reconnect(rest: string[], config: ConfigLayer, d: ReconnectDeps)
 		info: UserInfo,
 		pane: string,
 		key: string,
-		why: string,
-		loc: string
+		reason: Line,
+		loc: Line
 	): void => {
 		if (waitMs > 0 && !dryRun) {
-			d.log(line(user, socket, pane, key, `waiting (${why})`, loc));
-			waiting.push({ user, socket, server, info, pane, key, why, loc });
-		} else skip(user, socket, pane, key, why, loc);
+			d.log(row(user, socket, pane, key, line`waiting (${reason})`, loc));
+			waiting.push({ user, socket, server, info, pane, key, reason, loc });
+		} else skip(user, socket, pane, key, reason, loc);
 	};
 	// A background run looks only at the users and panes it was handed.
 	const retrying = (user: string, socket: string, pane: string): boolean =>
@@ -363,7 +371,7 @@ export function reconnect(rest: string[], config: ConfigLayer, d: ReconnectDeps)
 	for (const user of users.length ? users : retry ? [...new Set(retry.map((r) => r.user))] : registered) {
 		const info = d.userInfo(user);
 		if (!info) {
-			d.error(`${user}: no such user`);
+			d.error(line`${shown(user)}: no such user`);
 			skipped++;
 			missing++;
 			continue;
@@ -376,7 +384,7 @@ export function reconnect(rest: string[], config: ConfigLayer, d: ReconnectDeps)
 		// Socket files whose tmux server has exited are leftovers, not sessions: one count line, not one line each.
 		if (deadSockets.length)
 			d.log(
-				`${user}: ${deadSockets.length} stale tmux socket${deadSockets.length === 1 ? "" : "s"} ignored (no tmux server running on ${deadSockets.length === 1 ? "it" : "them"})`
+				line`${shown(user)}: ${deadSockets.length} stale tmux socket${deadSockets.length === 1 ? "" : "s"} ignored (no tmux server running on ${deadSockets.length === 1 ? "it" : "them"})`
 			);
 		for (const server of servers) {
 			const socket = server.socket;
@@ -385,7 +393,7 @@ export function reconnect(rest: string[], config: ConfigLayer, d: ReconnectDeps)
 				panesOnServer = d.tmuxPanes(server, info, dir);
 			} catch (err) {
 				if (err instanceof TmuxTimeout) {
-					d.log(`${user} ${shown(socket)} - skipped (tmux timed out)`);
+					d.log(line`${shown(user)} ${shown(socket)} - skipped (tmux timed out)`);
 					skipped++;
 					continue;
 				}
@@ -400,26 +408,26 @@ export function reconnect(rest: string[], config: ConfigLayer, d: ReconnectDeps)
 					// Already running the connect bridge: the session recovers from a broker restart
 					// on its own, so typing into it is noise. Not a skip (see onBridge) and not a
 					// --wait candidate — it isn't blocked, there is nothing to wait for.
-					d.log(line(user, socket, pane.id, undefined, "on the connect bridge (nothing to do)", where(pane)));
+					d.log(row(user, socket, pane.id, undefined, line`on the connect bridge (nothing to do)`, where(pane)));
 					onBridge++;
 					continue;
 				}
 				if (pane.timedOut) {
-					skip(user, socket, pane.id, undefined, "tmux timed out", where(pane));
+					skip(user, socket, pane.id, undefined, line`tmux timed out`, where(pane));
 					continue;
 				}
 				if (pane.inMode) {
-					skip(user, socket, pane.id, undefined, "pane is in copy mode", where(pane));
+					skip(user, socket, pane.id, undefined, line`pane is in copy mode`, where(pane));
 					continue;
 				}
 				if (pane.synchronized) {
-					skip(user, socket, pane.id, undefined, "synchronize-panes is on", where(pane));
+					skip(user, socket, pane.id, undefined, line`synchronize-panes is on`, where(pane));
 					continue;
 				}
 				// tmux pane ids are %<number>; anything else from the (agent-controlled) server is
 				// not typed at, and only its cleaned form reaches the log.
 				if (!/^%\d+$/.test(pane.id)) {
-					skip(user, socket, pane.id, undefined, "unsafe pane id", where(pane));
+					skip(user, socket, pane.id, undefined, line`unsafe pane id`, where(pane));
 					continue;
 				}
 				const key = keyFor(pane, info, keys);
@@ -431,29 +439,29 @@ export function reconnect(rest: string[], config: ConfigLayer, d: ReconnectDeps)
 					// CLAUDE_CONFIG_DIR at all is skipped only when even the home file has no entry.
 					// A folder the broker reads was looked at and has no entry; one it doesn't read was never
 					// looked at, so the line says that instead of claiming what its file holds.
-					const cfg = pane.configDir && clean(pane.configDir);
+					const folder = pane.configDir ? shown(pane.configDir) : undefined;
 					const read = pane.configDir !== undefined && places.some((p) => p.folder === pane.configDir);
-					const why = read ? "has no broker MCP entry" : "is not a config folder the broker manages";
+					const cause = read ? line`has no broker MCP entry` : line`is not a config folder the broker manages`;
 					skip(
 						user,
 						socket,
 						pane.id,
 						undefined,
-						cfg
-							? pane.configDir && isPlain(pane.configDir)
-								? `its CLAUDE_CONFIG_DIR ${cfg} ${why}: sudo gh-broker agent sync ${user} --claude-config ${cfg}`
-								: `its CLAUDE_CONFIG_DIR ${why}; the folder's name has unusual characters, so it isn't shown and no command is given`
-							: "no broker MCP entry in its .claude.json file",
+						folder === undefined
+							? line`no broker MCP entry in its .claude.json file`
+							: folder === NOT_SHOWN
+								? line`its CLAUDE_CONFIG_DIR ${cause}; the folder's name has unusual characters, so it isn't shown and no command is given`
+								: line`its CLAUDE_CONFIG_DIR ${folder} ${cause}: sudo gh-broker agent sync ${shown(user)} --claude-config ${folder}`,
 						where(pane)
 					);
 					continue;
 				}
 				if (!safeKey(key)) {
-					skip(user, socket, pane.id, undefined, "unsafe MCP key", where(pane));
+					skip(user, socket, pane.id, undefined, line`unsafe MCP key`, where(pane));
 					continue;
 				}
 				if (!pane.foreground) {
-					skip(user, socket, pane.id, key, "claude is not the pane's foreground job", where(pane));
+					skip(user, socket, pane.id, key, line`claude is not the pane's foreground job`, where(pane));
 					continue;
 				}
 				const composer = composerState(pane.text);
@@ -465,13 +473,13 @@ export function reconnect(rest: string[], config: ConfigLayer, d: ReconnectDeps)
 						info,
 						pane.id,
 						key,
-						composer === "typing" ? "composer not empty, or a dialog is showing" : "no Claude Code prompt on screen",
+						composer === "typing" ? line`composer not empty, or a dialog is showing` : line`no Claude Code prompt on screen`,
 						where(pane)
 					);
 					continue;
 				}
 				if (dryRun) {
-					d.log(line(user, socket, pane.id, key, "would send", where(pane)));
+					d.log(row(user, socket, pane.id, key, line`would send`, where(pane)));
 				} else {
 					// Re-capture between the check and the send: the operator may have started
 					// typing (or the pane died) while the checks ran.
@@ -480,24 +488,24 @@ export function reconnect(rest: string[], config: ConfigLayer, d: ReconnectDeps)
 						fresh = d.tmuxPaneText(server, pane.id, info);
 					} catch (err) {
 						if (!(err instanceof TmuxTimeout)) throw err;
-						skip(user, socket, pane.id, key, "tmux timed out", where(pane));
+						skip(user, socket, pane.id, key, line`tmux timed out`, where(pane));
 						continue;
 					}
 					if (fresh === undefined) {
-						skip(user, socket, pane.id, key, "gone since capture", where(pane));
+						skip(user, socket, pane.id, key, line`gone since capture`, where(pane));
 						continue;
 					}
 					if (composerState(fresh) !== "empty") {
-						blocked(user, socket, server, info, pane.id, key, "changed since capture", where(pane));
+						blocked(user, socket, server, info, pane.id, key, line`changed since capture`, where(pane));
 						continue;
 					}
 					try {
 						d.tmuxSend(server, pane.id, `/mcp reconnect ${key}`, info);
 					} catch (err) {
-						skip(user, socket, pane.id, key, `send failed: ${clean((err as Error).message)}`, where(pane));
+						skip(user, socket, pane.id, key, line`send failed: ${why(err)}`, where(pane));
 						continue;
 					}
-					d.log(line(user, socket, pane.id, key, "sent", where(pane)));
+					d.log(row(user, socket, pane.id, key, line`sent`, where(pane)));
 				}
 				sent++;
 			}
@@ -508,8 +516,8 @@ export function reconnect(rest: string[], config: ConfigLayer, d: ReconnectDeps)
 		if (panes === 0 && (sessions.length === 0 || listed === 0))
 			d.log(
 				retry
-					? `${user}: the panes waited on are gone`
-					: `${user}: no Claude Code sessions running${servers.length ? "" : " (no tmux server)"}`
+					? line`${shown(user)}: the panes waited on are gone`
+					: line`${shown(user)}: no Claude Code sessions running${servers.length ? "" : " (no tmux server)"}`
 			);
 	}
 	let backgrounded = 0;
@@ -519,15 +527,15 @@ export function reconnect(rest: string[], config: ConfigLayer, d: ReconnectDeps)
 			d.startBackground(args);
 			backgrounded = waiting.length;
 			d.log(
-				`waiting up to ${wait} in the background for ${waiting.length} pane${waiting.length === 1 ? "" : "s"} to clear: journalctl -u ${WAIT_UNIT} -f`
+				line`waiting up to ${shown(wait)} in the background for ${waiting.length} pane${waiting.length === 1 ? "" : "s"} to clear: journalctl -u ${WAIT_UNIT} -f`
 			);
 			waiting.length = 0;
 		} catch (err) {
-			d.error(`couldn't start the background wait (${clean((err as Error).message)}); waiting here instead`);
+			d.error(line`couldn't start the background wait (${why(err)}); waiting here instead`);
 		}
 	}
 	if (waiting.length > 0) {
-		d.log(`waiting up to ${wait} for ${waiting.length} pane${waiting.length === 1 ? "" : "s"} to clear`);
+		d.log(line`waiting up to ${shown(wait)} for ${waiting.length} pane${waiting.length === 1 ? "" : "s"} to clear`);
 		const deadline = d.now() + waitMs;
 		while (waiting.length > 0 && d.now() < deadline) {
 			d.sleep(Math.min(WAIT_POLL_MS, Math.max(0, deadline - d.now())));
@@ -542,7 +550,7 @@ export function reconnect(rest: string[], config: ConfigLayer, d: ReconnectDeps)
 				}
 				if (text === undefined) {
 					waiting.splice(i, 1);
-					skip(w.user, w.socket, w.pane, w.key, "gone while waiting", w.loc);
+					skip(w.user, w.socket, w.pane, w.key, line`gone while waiting`, w.loc);
 					continue;
 				}
 				if (composerState(text) !== "empty") continue;
@@ -550,25 +558,25 @@ export function reconnect(rest: string[], config: ConfigLayer, d: ReconnectDeps)
 				try {
 					d.tmuxSend(w.server, w.pane, `/mcp reconnect ${w.key}`, w.info);
 				} catch (err) {
-					skip(w.user, w.socket, w.pane, w.key, `send failed: ${clean((err as Error).message)}`, w.loc);
+					skip(w.user, w.socket, w.pane, w.key, line`send failed: ${why(err)}`, w.loc);
 					continue;
 				}
-				d.log(line(w.user, w.socket, w.pane, w.key, "sent", w.loc));
+				d.log(row(w.user, w.socket, w.pane, w.key, line`sent`, w.loc));
 				sent++;
 			}
 		}
-		for (const w of waiting) skip(w.user, w.socket, w.pane, w.key, `${w.why}; still after waiting ${wait}`, w.loc);
+		for (const w of waiting) skip(w.user, w.socket, w.pane, w.key, line`${w.reason}; still after waiting ${shown(wait)}`, w.loc);
 	}
 	// A --session that matched no pane anywhere is the operator's typo to see, not a silent zero.
 	const unmatched = sessions.filter((s) => !matched.has(s));
-	for (const s of unmatched) d.error(`no pane matched --session ${clean(s)}`);
+	for (const s of unmatched) d.error(line`no pane matched --session ${typed(s)}`);
 	// The bridge panes are their own count, in brackets after the tail: they were listed (in a dry
 	// run too), but they are not skips — the sessions need nothing.
-	const bridge = onBridge > 0 ? ` (${onBridge} already on the bridge)` : "";
+	const bridge = onBridge > 0 ? line` (${onBridge} already on the bridge)` : "";
 	d.log(
 		dryRun
-			? `dry run: ${sent} pane(s) would get "/mcp reconnect"${bridge}`
-			: `sent ${sent}, skipped ${skipped}${bridge}${backgrounded ? `, waiting on ${backgrounded} in the background` : ""}`
+			? line`dry run: ${sent} pane(s) would get "/mcp reconnect"${bridge}`
+			: line`sent ${sent}, skipped ${skipped}${bridge}${backgrounded ? line`, waiting on ${backgrounded} in the background` : ""}`
 	);
 	if (unmatched.length) return 1;
 	if (skipped === 0) return 0;
