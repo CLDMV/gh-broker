@@ -126,33 +126,38 @@ describe("readList: a wrong answer is read again, and only a fresh equal pair se
 	const two = (total = 3): Reply => ({ data: { total_count: total, secrets: [{ name: "a" }, { name: "b" }] } });
 	const three = (last = "c"): Reply => ({ data: { total_count: 3, secrets: [{ name: "a" }, { name: "b" }, { name: last }] } });
 
+	// A list of 2 rows under a total of 3 asks for a next page (design 382, step 4); the next page is empty, so
+	// each such read is two requests: the short page and the empty one.
+	const none: Reply = { data: { total_count: 3, secrets: [] } };
+	const short = (_call: number, page: number): Reply => (page === 1 ? two() : none);
+
 	it("a total of 3 with 2 entries, always, is unknown after exactly three reads", async () => {
-		const s = stub(() => two());
+		const s = stub(short);
 		const read = await readList(s.octokit, SECRETS, PARAMS, secrets);
 		expect(read).toEqual({ known: false, why: "gave a total of 3 and 2 entries" });
-		expect(s.pages).toHaveLength(3);
+		expect(s.pages).toEqual([1, 2, 1, 2, 1, 2]);
 	});
 
 	it("wrong once, then right twice with the same ids, is known after three reads", async () => {
-		const s = script([two(), three(), three()]);
+		const s = script([two(), none, three(), three()]);
 		const read = await readList(s.octokit, SECRETS, PARAMS, secrets);
 		expect(read).toMatchObject({ known: true, ids: ["a", "b", "c"], total: 3 });
-		expect(s.pages).toHaveLength(3);
+		expect(s.pages).toEqual([1, 2, 1, 1]);
 	});
 
 	it("wrong once, a clean pair that differs, then an equal pair is known after five reads", async () => {
-		const s = script([two(), three("c"), three("d"), three("c"), three("c")]);
+		const s = script([two(), none, three("c"), three("d"), three("c"), three("c")]);
 		const read = await readList(s.octokit, SECRETS, PARAMS, secrets);
 		expect(read).toMatchObject({ known: true, ids: ["a", "b", "c"] });
-		expect(s.pages).toHaveLength(5);
+		expect(s.pages).toEqual([1, 2, 1, 1, 1, 1]);
 	});
 
 	it("a clean read right after a wrong one never decides alone", async () => {
 		// Wrong, then one clean read and a wrong one (no pair), then a wrong read that ends the last try.
-		const s = script([two(), three(), two(), two()]);
+		const s = script([two(), none, three(), two(), none, two(), none]);
 		const read = await readList(s.octokit, SECRETS, PARAMS, secrets);
 		expect(read).toEqual({ known: false, why: "gave a total of 3 and 2 entries" });
-		expect(s.pages).toHaveLength(4);
+		expect(s.pages).toEqual([1, 2, 1, 1, 2, 1, 2]);
 	});
 
 	it("the same id on two pages, always, is unknown", async () => {
