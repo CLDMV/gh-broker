@@ -333,6 +333,8 @@ export class ScrubStore {
 			this.write(read.state, all);
 		} catch (err) {
 			this.logLines(`not saved (${errMessage(err)}); kept for the next flush`, lines);
+			if (lines.length === 0)
+				console.error(`gh-broker: the manual queue could not be saved (${errMessage(err)}); tried again at the next flush`);
 			this.waiting = all;
 		}
 	}

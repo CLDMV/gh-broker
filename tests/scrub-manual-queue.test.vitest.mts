@@ -505,7 +505,7 @@ describe("the file is only appended to, and a line is always whole in it (#384)"
 	it("37: a FIFO at manual.md is refused for root's append too, without blocking", () => {
 		const h = harness({ chains: [walked()] });
 		execFileSync("mkfifo", [manualPath(h)]);
-		const scrub = pathToFileURL(join(process.cwd(), "src", "cli", "scrub.ts")).href;
+		const scrub = pathToFileURL(join(process.cwd(), "src", "append-owned.ts")).href;
 		const code = `import { appendManualLine } from ${JSON.stringify(scrub)}; try { appendManualLine(${JSON.stringify(h.statePath)}, ["x"]); } catch (e) { console.error(e.code ?? e.message); process.exit(3); }`;
 		const res = spawnSync(process.execPath, ["--input-type=module", "-e", code], {
 			encoding: "utf8",
@@ -514,7 +514,7 @@ describe("the file is only appended to, and a line is always whole in it (#384)"
 		});
 		expect(res.error).toBeUndefined();
 		expect(res.signal).toBeNull();
-		expect(res.status).toBe(3);
+		expect(res.status, res.stderr).toBe(3);
 	});
 });
 
@@ -553,34 +553,39 @@ describe("a line goes out in the same write as its change (#384)", () => {
 });
 
 describe("settings_restore failures reach manual.md (#384)", () => {
+	// Labels are not an access-granting kind, so no onboarding run is needed.
+	const withLabel = () => {
+		const c = restoreChain();
+		return { ...c, snapshot: c.snapshot && { ...c.snapshot, kinds: { ...c.snapshot.kinds, labels: [{ name: "bug" }] } } };
+	};
 	const failing = (status: number) => async () => {
 		throw Object.assign(new Error("failed"), { status });
 	};
 
 	it("22: halfway through, an item that failed with a 422 is in manual.md before the 500 comes back", async () => {
-		const h = restoreHarness(scrubFixture([restoreChain()]), {
-			addCollaborator: vi.fn(failing(422)),
+		const h = restoreHarness(scrubFixture([withLabel()]), {
+			createLabel: vi.fn(failing(422)),
 			listVariables: vi.fn(failing(500))
 		});
-		await expect(h.call(actionArgs({ action: "settings_restore", kinds: ["collaborators", "variables"] }))).rejects.toThrow(/failed/);
-		expect(h.manual()).toMatch(/the restore of collaborators "alice" failed with 422 — waivable with restore_waive/);
+		await expect(h.call(actionArgs({ action: "settings_restore", kinds: ["labels", "variables"] }))).rejects.toThrow(/failed/);
+		expect(h.manual()).toMatch(/the restore of labels "bug" failed with 422 — waivable with restore_waive/);
 		expect(h.readState().manual).toBeUndefined();
 	});
 
 	it("36: a refused save of the failure, then the retry: the line is in manual.md", async () => {
-		const h = restoreHarness(scrubFixture([restoreChain()]), { addCollaborator: vi.fn(failing(422)) });
+		const h = restoreHarness(scrubFixture([withLabel()]), { createLabel: vi.fn(failing(422)) });
 		const realWrite = h.store.write.bind(h.store);
 		let armed = true;
 		h.store.write = (state, lines) => {
-			if (armed && (state.scrubs["scrub-1"]?.chains[0]?.restoreFailures.collaborators ?? []).length > 0) {
+			if (armed && (state.scrubs["scrub-1"]?.chains[0]?.restoreFailures.labels ?? []).length > 0) {
 				armed = false;
 				throw new Error("the disk is full");
 			}
 			realWrite(state, lines);
 		};
-		await expect(h.call(actionArgs({ action: "settings_restore", kinds: ["collaborators"] }))).rejects.toThrow(/disk is full/);
+		await expect(h.call(actionArgs({ action: "settings_restore", kinds: ["labels"] }))).rejects.toThrow(/disk is full/);
 		expect(armed).toBe(false);
-		await h.call(actionArgs({ action: "settings_restore", kinds: ["collaborators"] }));
-		expect(h.manual()).toMatch(/the restore of collaborators "alice" failed with 422 — waivable with restore_waive/);
+		await h.call(actionArgs({ action: "settings_restore", kinds: ["labels"] }));
+		expect(h.manual()).toMatch(/the restore of labels "bug" failed with 422 — waivable with restore_waive/);
 	});
 });
