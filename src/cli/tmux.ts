@@ -50,6 +50,7 @@ import { lstatSync, readdirSync, readlinkSync } from "node:fs";
 import { has, run } from "./system.ts";
 import { isClaude, MAX_CMDLINE_BYTES, MAX_ENVIRON_BYTES, readHead } from "./mcp-config.ts";
 import type { UserInfo } from "./agents.ts";
+import { line, Told } from "./clean.ts";
 
 /** A tmux server: its socket and the binary that owns it. */
 export interface TmuxServer {
@@ -147,7 +148,7 @@ const FORMAT = [
 ].join(SEP);
 
 /** One tmux command that would not answer in time. */
-export class TmuxTimeout extends Error {}
+export class TmuxTimeout extends Told {}
 
 /** The tmux commands root runs for an agent. */
 type Sub = "list-panes" | "capture-pane" | "send-keys";
@@ -172,12 +173,12 @@ function tmux(server: TmuxServer, info: UserInfo, sub: Sub, args: string[], exec
 				)
 			: exec(server.binary, ["-S", server.socket, sub, ...args], { ...opts, uid: info.uid, gid: info.gid });
 	} catch {
-		throw new Error(`tmux ${sub} did not run or did not answer`);
+		throw new Told(line`tmux ${sub} did not run or did not answer`);
 	}
 	// A timed-out or killed command reports status null: it is not "exited null", it never
 	// answered — the caller skips this server or pane and carries on.
-	if (r.status === null && r.signal !== null) throw new TmuxTimeout(`tmux did not answer within ${TMUX_TIMEOUT_MS} ms`);
-	if (r.status !== 0) throw new Error(`tmux ${sub} exited ${r.status}`);
+	if (r.status === null && r.signal !== null) throw new TmuxTimeout(line`tmux did not answer within ${TMUX_TIMEOUT_MS} ms`);
+	if (r.status !== 0) throw new Told(line`tmux ${sub} exited ${r.status ?? "none"}`);
 	return r;
 }
 
