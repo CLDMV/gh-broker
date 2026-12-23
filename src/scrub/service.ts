@@ -3274,6 +3274,8 @@ export class ScrubService implements ScrubVerbs {
 			try {
 				otpAudit = this.authorizeOnce("session_open", otp, caller.user, Date.parse(r2.createdAt));
 			} catch (err) {
+				// Busy: the code was not looked at, so the reservation stays and the code is sent again.
+				if (err instanceof OtpRefusal && err.busy) throw new ScrubRefusal(err.message, { scrub: context, otp: err.audit });
 				refuseHere(`the code was refused: ${errMessage(err)}`, err instanceof OtpRefusal ? err.audit : undefined);
 			}
 
@@ -4165,6 +4167,8 @@ export class ScrubService implements ScrubVerbs {
 		try {
 			return this.authorizeOnce(tool, otp, user, notBefore);
 		} catch (err) {
+			// Busy: the code was not looked at, so the reservation stays and the code is sent again.
+			if (err instanceof OtpRefusal && err.busy) throw new ScrubRefusal(err.message, { scrub: context, otp: err.audit });
 			await this.voidAndRefuse(
 				reservationId,
 				`the code was refused: ${errMessage(err)}`,

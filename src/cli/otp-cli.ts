@@ -62,6 +62,8 @@ export interface OtpDeps {
 	groups: () => Group[];
 	readState: (path: string) => StateReading;
 	writeState: (path: string, state: OtpState) => void;
+	/** Runs a read, a decision and a write with the state file's lock held; throws if the broker holds it. Without it the command runs unlocked. */
+	exclusive?: <T>(path: string, work: () => T) => T;
 	versions: () => { pkg: string | undefined; deployed: string | undefined };
 	/** Journal entry for an unlock (never fatal when it fails). */
 	audit: (entry: { ts: string; decision: string; by?: string; user?: string; detail?: string }) => void;
@@ -186,6 +188,10 @@ function unlock(config: ConfigLayer, rest: string[], d: OtpDeps): number {
 	if (all === Boolean(user)) throw new Error('name the agent to unlock ("sudo gh-broker otp unlock <user>") or pass --all');
 	if (user) assertAgentName(user);
 	const statePath = statePathOf(config);
+	return d.exclusive ? d.exclusive(statePath, () => unlockLocked(statePath, user, all, d)) : unlockLocked(statePath, user, all, d);
+}
+
+function unlockLocked(statePath: string, user: string | undefined, all: boolean, d: OtpDeps): number {
 	const read = d.readState(statePath);
 	if (read.status === "missing") {
 		d.log(`nothing to unlock: no state file at ${statePath}`);

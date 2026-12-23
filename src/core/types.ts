@@ -350,10 +350,13 @@ export interface OtpAudit {
 /** A call the gate refused. Its message is safe to return to the agent. */
 export class OtpRefusal extends Error {
 	readonly audit: OtpAudit;
-	constructor(message: string, audit: OtpAudit) {
+	/** True when the code was not looked at because another process held the state lock: the code is unused and may be sent again. */
+	readonly busy: boolean;
+	constructor(message: string, audit: OtpAudit, opts: { busy?: boolean } = {}) {
 		super(message);
 		this.name = "OtpRefusal";
 		this.audit = audit;
+		this.busy = opts.busy ?? false;
 	}
 }
 

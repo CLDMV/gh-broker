@@ -38,6 +38,7 @@ import { DEFAULTS, describeUser as libDescribeUser, formatStatus as libFormatSta
 import { isAgentUser } from "../agents.ts";
 import { STEP_SECONDS } from "./totp.ts";
 import { writeAllSync } from "../write-all.ts";
+import { withLock, type LockHandle, type LockResult } from "../lock.ts";
 
 export interface HardLock {
 	since: string;
@@ -108,6 +109,11 @@ export type StateRead = { ok: true; state: OtpState } | { ok: false; since: stri
 export interface LockStateStore {
 	read(): StateRead;
 	write(state: OtpState): void;
+	/**
+	 * Run `work` (a read, a decision and a write) under the lock the root commands take too, so
+	 * neither side writes over the other. Optional: a store without it works as it always did.
+	 */
+	exclusive?<T>(work: () => T, wait?: number): LockResult<T>;
 }
 
 /** What the CLI's {@link readState} (src/cli/otp.ts) returns: how the file stood, and the state to use. */
@@ -445,6 +451,8 @@ export class OtpStateFile implements LockStateStore {
 	private readonly now: () => number;
 	private sig: string | undefined;
 	private cached: StateRead | undefined;
+	/** The lock the running `exclusive` work holds, so `write` can check it is still its own. */
+	private lock: LockHandle | undefined;
 
 	constructor(path: string, now: () => number = Date.now) {
 		this.path = path;
@@ -478,6 +486,22 @@ export class OtpStateFile implements LockStateStore {
 	}
 
 	/**
+	 * Run `work` with the state file's lock held. The daemon waits half a second at most for
+	 * another holder, then reports it busy. Without a lock file (disk full, no permission) the
+	 * work runs as it always did.
+	 */
+	exclusive<T>(work: () => T, wait = 500): LockResult<T> {
+		return withLock(this.path, wait, (lock) => {
+			this.lock = lock;
+			try {
+				return work();
+			} finally {
+				this.lock = undefined;
+			}
+		});
+	}
+
+	/**
 	 * Persist `state` atomically. On success the cache holds the new state; on failure the
 	 * cache still holds it (so in-process counters keep counting) and the error is thrown,
 	 * so the caller can refuse anything that depends on the write having landed.
@@ -498,6 +522,8 @@ export class OtpStateFile implements LockStateStore {
 			} finally {
 				closeSync(fd);
 			}
+			// A process that slept past the lock's age and lost it must not write over the new holder.
+			if (this.lock?.held && !this.lock.still()) throw new Error("the lock on the state file was lost");
 			renameSync(tmp, this.path);
 		} catch (err) {
 			try {
