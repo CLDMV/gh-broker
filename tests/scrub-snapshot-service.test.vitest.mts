@@ -23,7 +23,8 @@ import { afterAll, describe, expect, it, vi } from "vitest";
 import { existsSync, readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { requireReadableKinds, restoreCompleteOf, restoreItemsOf } from "../src/scrub/service.ts";
-import { writeScrubFile } from "../src/cli/scrub.ts";
+import { waive, writeScrubFile } from "../src/cli/scrub.ts";
+import { readScrubFile } from "../src/scrub/store.ts";
 import { chainFixture, cleanHarnessDirs, grantFixture, harness, iso, READ_SET, T0 } from "./scrub-batch-harness.mjs";
 
 afterAll(() => cleanHarnessDirs());
@@ -451,5 +452,53 @@ describe("after abort and a new open, the delete reserve passes (24)", () => {
 		h.store.read();
 		await h.call({ action: "reserve", kind: "delete", owner: "example-org", repo: "repo", ...ARGS });
 		expect(h.readState().reservation).toMatchObject({ kind: "delete" });
+	});
+});
+
+describe("root's scrub waive reads the snapshot the same way (S1)", () => {
+	it("a malformed kind behind an unrestored one exits non-zero, saves nothing and leaves the marker alone", async () => {
+		const chain = chainFixture({
+			phase: "walked",
+			newId: 42,
+			create: { attempted: iso(T0), confirmed: iso(T0) },
+			snapshot: snapshotWith({ kinds: { features: {}, teams: {} } }),
+			restoreFailures: { features: [{ item: "has_issues", status: 403 }] }
+		});
+		const h = harness({ chains: [chain] });
+		const before = readFileSync(h.statePath, "utf8");
+		const owner = { uid: process.getuid?.() ?? 0, gid: process.getgid?.() ?? 0 };
+		const writes: string[] = [];
+		const io = {
+			log: () => {},
+			error: (line: string) => {
+				throw new Error(line);
+			},
+			now: () => h.clock.t,
+			readStore: (path: string) => readScrubFile(path),
+			writeStore: (path: string, state: never, expected: string) => {
+				writes.push("store");
+				writeScrubFile(path, state, owner, { expected });
+			},
+			rename: () => writes.push("rename"),
+			readArchive: (path: string) => readFileSync(path, "utf8"),
+			holdingMarkerRead: async () => {
+				writes.push("marker read");
+				return undefined;
+			},
+			holdingMarkerWrite: async () => {
+				writes.push("marker write");
+			},
+			identity: async () => undefined,
+			audit: () => writes.push("audit")
+		};
+		await expect(
+			waive(
+				["example-org/repo", "features", "has_issues", "--reason", "permission wall"],
+				{ otp: { statePath: join(dirname(h.statePath), "otp.json") } } as never,
+				io as never
+			)
+		).rejects.toThrow(/the snapshot's teams cannot be read/);
+		expect(writes).toEqual([]);
+		expect(readFileSync(h.statePath, "utf8")).toBe(before);
 	});
 });
