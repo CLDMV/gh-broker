@@ -2978,8 +2978,7 @@ export class ScrubService implements ScrubVerbs {
 	 * - `halts`: every halt the chain holds (the primary and the accumulated ones), the
 	 *   same set `isHalted` and `haltReason` read; empty when the chain is not halted.
 	 * - `npm`: whether the npm acknowledgement is recorded, and the packages it covers.
-	 * - `unresolved`: the transfer records still `pending:` (a lost transfer-out); the next
-	 *   action refuses until each resolves, though no halt is recorded for them.
+	 * - `unresolved`: the `pending:` transfer records, transfer records whose outcome isn't settled yet; the next `issue_transfer_out` or `abort` settles them, and refuses, naming root's `resolve`, only if it can't; the delete refuses while any remain. They are not halts.
 	 * - `recreated`: the new repo's id once the create is PROVEN (the id and the proof
 	 *   stamp are written together); null while it is not started, attempted or ambiguous.
 	 * Halt reasons are broker-built text (names, numbers, node ids) and the quieting halt's
@@ -2994,8 +2993,8 @@ export class ScrubService implements ScrubVerbs {
 		const halts = [chain.halt, ...(chain.haltMore ?? [])]
 			.filter((h): h is HaltRecord => h !== null && h !== undefined)
 			.map((h) => ({ kind: h.kind, reason: maskTokens(h.reason) }));
-		// A `pending:` transfer record the next action cannot settle refuses it ("halted until
-		// the record resolves") without writing a halt, so it is reported apart from `halts`.
+		// A `pending:` record is normal during a transfer and is settled by the next
+		// issue_transfer_out or abort; it is not a halt, so it is reported apart from `halts`.
 		const pending = Object.entries(chain.movedOut)
 			.filter(([key]) => key.startsWith("pending:"))
 			.map(([key, record]) => ({ issue: record.originalNumber, node: key.slice("pending:".length) }));
