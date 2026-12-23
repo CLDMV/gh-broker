@@ -110,6 +110,16 @@ export interface ScrubGithub {
 	 * repository's numeric database id. Undefined when the node does not resolve (GraphQL
 	 * errors or no data — the fallback search decides then). Network failures throw. */
 	issueNodeById(nodeId: string): Promise<{ nodeId: string; number: number; repoDatabaseId: number } | undefined>;
+	/** An issue node with where it came from: its number, repository database id and creation
+	 * time, and the source repository id of each TransferredEvent on its timeline (null when
+	 * GitHub hides the source, e.g. the repo is gone). Undefined when the node does not
+	 * resolve. Anything unsettled throws. */
+	issueOrigin(
+		nodeId: string
+	): Promise<{ nodeId: string; number: number; repoDatabaseId: number; createdAt: string; from: Array<number | null> } | undefined>;
+	/** The node ids of every issue on holding created at that exact second (GitHub's search,
+	 * `created:T..T`). An incomplete or truncated answer throws: nothing is guessed. */
+	holdingIssuesAt(createdAt: string): Promise<string[]>;
 	/** The transfer back lands on the DESTINATION NAME the caller resolved (the live
 	 * repo at the chain's name, its id already compared): the destination's node id is
 	 * resolved from the name and the mutation names it. Throws on a failed request. */
@@ -458,6 +468,8 @@ export function scrubGithub(octokit: () => Octokit, holdingRepo: string, opts: {
 		},
 		transferIssueToHolding: (issueNodeId) => transferIssueOf(octokit(), issueNodeId, holding.owner, holding.repo, signal()),
 		issueNodeById: (nodeId) => issueNodeByIdOf(octokit(), nodeId, signal()),
+		issueOrigin: (nodeId) => issueOriginOf(octokit(), nodeId, signal()),
+		holdingIssuesAt: (createdAt) => holdingIssuesAtOf(octokit(), holding.owner, holding.repo, createdAt, signal()),
 		transferNode: (nodeId, oldRepoId) => transferNodeBack(octokit(), nodeId, oldRepoId, signal()),
 		findTransferredIssue: (repoId, createdAt) =>
 			findTransferredIssueOf(octokit(), holding.owner, holding.repo, repoId, createdAt, signal()),
@@ -1266,6 +1278,74 @@ async function issueNodeByIdOf(
 			});
 		throw err;
 	}
+}
+
+/** An issue node with its own transfer history (see ScrubGithub.issueOrigin). A node that is
+ * not an issue answers with an empty object: that is a shape this code does not recognise, so
+ * it throws as an unknown outcome, like issueNodeByIdOf. */
+async function issueOriginOf(
+	octokit: Octokit,
+	nodeId: string,
+	signal: { signal: AbortSignal } | undefined
+): Promise<{ nodeId: string; number: number; repoDatabaseId: number; createdAt: string; from: Array<number | null> } | undefined> {
+	const envelope = await gql(
+		octokit,
+		`query($id:ID!){node(id:$id){... on Issue{id number createdAt repository{databaseId} timelineItems(first:20 itemTypes:[TRANSFERRED_EVENT]){nodes{... on TransferredEvent{fromRepository{databaseId}}}}}}}`,
+		{ id: nodeId },
+		signal
+	);
+	const errors = envelope?.errors;
+	if (errors !== undefined) {
+		if (errors.length > 0 && errors.every((e) => e.type === "NOT_FOUND")) return undefined;
+		throw new Error(`the node read gave an unsettled outcome (${errors.map((e) => String(e.message ?? e.type)).join("; ")})`);
+	}
+	if (envelope === undefined) throw new Error("the node read gave no envelope");
+	const raw = gqlOptional(envelope.data, "node");
+	if (raw === null) return undefined;
+	const node = gqlObject(raw, "node");
+	const timeline = gqlObject(gqlOptional(node, "timelineItems"), "node.timelineItems");
+	const from = gqlArray(timeline, "nodes", "node.timelineItems").map((e) => {
+		const source = recordOf(e) ? gqlOptional(recordOf(e)!, "fromRepository") : null;
+		return typeof source === "object" && source !== null && "databaseId" in source && typeof source.databaseId === "number"
+			? source.databaseId
+			: null;
+	});
+	return {
+		nodeId: gqlString(node, "id", "node"),
+		number: gqlNumber(node, "number", "node"),
+		repoDatabaseId: gqlNumber(gqlObject(gqlOptional(node, "repository"), "node.repository"), "databaseId", "node.repository"),
+		createdAt: gqlString(node, "createdAt", "node"),
+		from
+	};
+}
+
+/** Every holding issue created at one exact second, by the search API's `created:T..T`. */
+async function holdingIssuesAtOf(
+	octokit: Octokit,
+	owner: string,
+	repo: string,
+	createdAt: string,
+	signal: { signal: AbortSignal } | undefined
+): Promise<string[]> {
+	const at = createdAt.replace(/\.\d+Z$/, "Z");
+	const res = await req(octokit, "GET /search/issues", {
+		q: `repo:${owner}/${repo} is:issue created:${at}..${at}`,
+		per_page: 100,
+		...withSignal(signal)
+	});
+	const data = res.data as { total_count?: unknown; incomplete_results?: unknown; items?: unknown };
+	if (
+		data.incomplete_results !== false ||
+		!Array.isArray(data.items) ||
+		typeof data.total_count !== "number" ||
+		data.total_count > data.items.length
+	)
+		throw new Error("GitHub's search gave an incomplete answer for the holding issues at that second");
+	return data.items.map((i: unknown) => {
+		const id = isRecord(i) ? i.node_id : undefined;
+		if (typeof id !== "string") throw new Error("a search hit carried no node id");
+		return id;
+	});
 }
 
 /**

@@ -301,7 +301,8 @@ export function realDeps(): CliDeps {
 			return (await (await scrubGithubForRoot()).identity(holdingRepo))?.id;
 		},
 		issueNodeById: async (nodeId) => (await scrubGithubForRoot()).issueNodeById(nodeId),
-		findTransferredIssue: async (repoId, createdAt) => (await scrubGithubForRoot()).findTransferredIssue(repoId, createdAt),
+		issueOrigin: async (nodeId) => (await scrubGithubForRoot()).issueOrigin(nodeId),
+		holdingIssuesAt: async (createdAt) => (await scrubGithubForRoot()).holdingIssuesAt(createdAt),
 		storeSeed: (cfg, name, seed) => {
 			const secrets = cfg.secrets?.path || process.env.GH_BROKER_SECRETS || join(configDir(), "secrets.json");
 			const gid = requireGid(SVC);

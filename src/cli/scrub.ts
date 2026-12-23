@@ -366,7 +366,7 @@ async function resolve(rest: string[], config: ConfigLayer, d: ScrubDeps): Promi
 	if (!pending) throw new Error(`no pending transfer record "pending:${record}" at ${chainName}`);
 	// Root's word is not enough: GitHub is asked first, and a read that fails or settles
 	// nothing refuses with the store untouched (the CAS signature was taken before the reads).
-	if (adopted) await proveAdopted(d, chain, record, adopted, pending);
+	if (adopted) await proveAdopted(d, reading.state, chain, record, adopted, pending);
 	else await proveNotTransferred(d, chain, record, pending);
 	const movedOut = { ...chain.movedOut };
 	delete movedOut[key];
@@ -394,29 +394,67 @@ async function readFor<T>(what: string, read: () => Promise<T>): Promise<T> {
 }
 
 /**
- * `resolve --adopted <node id>`: the node must be an issue that sits in the configured
- * holding repo and came from this chain's old repo. The origin proof is the daemon's own
- * adoption search (`findTransferredIssue`: the holding issue whose TransferredEvent names
- * the old repo's id and whose creation time is the one the pending record holds), and the
- * node it finds must be the one root named.
+ * `resolve --adopted <node id>`: the named node must be an issue on the holding repo whose
+ * own TransferredEvent names this chain's old repo and whose creation time is the record's.
+ * GitHub's API shows the source REPOSITORY of a transfer, not the source issue, so two
+ * issues from one repo created in the same second cannot be told apart by GitHub alone: the
+ * check leaves out every node any chain already records, refuses when another unrecorded
+ * holding issue or another pending record (any chain, same old repo, same second) fits too,
+ * and refuses when the source issue is still in the old repo. The way out of a real tie is #386.
  */
-async function proveAdopted(d: ScrubDeps, chain: ChainRecord, record: string, adopted: string, pending: PendingRecord) {
+async function proveAdopted(d: ScrubDeps, state: ScrubState, chain: ChainRecord, record: string, adopted: string, pending: PendingRecord) {
 	if (!pending.createdAt)
 		throw new Error(
 			`the pending record for node ${record} holds no creation time, so nothing can prove where ${adopted} came from — nothing was changed`
 		);
-	if (chain.movedOut[adopted]) throw new Error(`node ${adopted} is already recorded at ${chain.oldName} — nothing was changed`);
+	const createdAt = pending.createdAt;
+	const chains = Object.values(state.scrubs).flatMap((sc) => sc.chains);
+	const recorded = new Set(chains.flatMap((c) => Object.keys(c.movedOut)));
+	if (recorded.has(adopted)) throw new Error(`node ${adopted} is already recorded in the scrub store — nothing was changed`);
+	const rivals = chains.flatMap((c) =>
+		Object.entries(c.movedOut)
+			.filter(([k, m]) => k.startsWith("pending:") && k !== `pending:${record}` && c.oldId === chain.oldId && m.createdAt === createdAt)
+			.map(([k]) => k)
+	);
+	if (rivals.length > 0)
+		throw new Error(
+			`another pending record (${rivals.join(", ")}) from ${chain.oldName} has the same creation time, so GitHub cannot tell which issue ${adopted} is — nothing was changed`
+		);
 	const holdingId = await readFor("read the holding repo", () => d.holdingRepoId());
 	if (holdingId === undefined) throw new Error("the holding repo does not resolve — nothing was changed");
-	const node = await readFor(`read node ${adopted}`, () => d.issueNodeById(adopted));
+	const source = await readFor(`read node ${record}`, () => d.issueNodeById(record));
+	if (source) {
+		if (source.repoDatabaseId === chain.oldId)
+			throw new Error(
+				`node ${record} is still issue #${source.number} in ${chain.oldName}: it did not transfer; use --not-transferred — nothing was changed`
+			);
+		if (source.repoDatabaseId !== holdingId)
+			throw new Error(`node ${record} is in repo id ${source.repoDatabaseId}, neither ${chain.oldName} nor holding — nothing was changed`);
+		if (source.nodeId !== adopted)
+			throw new Error(
+				`node ${record} itself sits in holding (the transfer kept its id), so ${adopted} is not its issue — nothing was changed`
+			);
+	}
+	const fits = (n: { repoDatabaseId: number; createdAt: string; from: Array<number | null> }) =>
+		n.repoDatabaseId === holdingId && n.createdAt === createdAt && n.from.includes(chain.oldId);
+	const node = await readFor(`read node ${adopted}`, () => d.issueOrigin(adopted));
 	if (!node || node.nodeId !== adopted) throw new Error(`node ${adopted} is not an issue GitHub can find — nothing was changed`);
 	if (node.repoDatabaseId !== holdingId)
 		throw new Error(`node ${adopted} is an issue in repo id ${node.repoDatabaseId}, not in the holding repo — nothing was changed`);
-	const found = await readFor("search holding for the transferred issue", () => d.findTransferredIssue(chain.oldId, pending.createdAt!));
-	if (!found || found.nodeId !== adopted)
+	if (node.createdAt !== createdAt)
+		throw new Error(`node ${adopted} was created at ${node.createdAt}, not at the recorded ${createdAt} — nothing was changed`);
+	if (!node.from.includes(chain.oldId))
 		throw new Error(
-			`node ${adopted} is not the holding issue that came from ${chain.oldName} (repo id ${chain.oldId}) with the recorded creation time — nothing was changed`
+			`node ${adopted} has no transfer from ${chain.oldName} (repo id ${chain.oldId}) on its timeline${node.from.includes(null) ? " (GitHub hides the source of one of its transfers)" : ""} — nothing was changed`
 		);
+	const others = await readFor("search the holding issues created at that time", () => d.holdingIssuesAt(createdAt));
+	for (const id of others.filter((o) => o !== adopted && !recorded.has(o))) {
+		const other = await readFor(`read node ${id}`, () => d.issueOrigin(id));
+		if (other && fits(other))
+			throw new Error(
+				`holding issue ${id} is unrecorded and fits as well as ${adopted}: the two cannot be told apart — nothing was changed`
+			);
+	}
 }
 
 /** `resolve --not-transferred`: the source node (the record's key) must still be the recorded issue in the old repo, by repo id. */
@@ -426,10 +464,12 @@ async function proveNotTransferred(d: ScrubDeps, chain: ChainRecord, record: str
 		throw new Error(
 			`node ${record} is not an issue GitHub can find, so it is not shown to still be in ${chain.oldName} — nothing was changed`
 		);
-	if (node.repoDatabaseId !== chain.oldId)
+	if (node.repoDatabaseId !== chain.oldId) {
+		const holdingId = await readFor("read the holding repo", () => d.holdingRepoId());
 		throw new Error(
-			`node ${record} is an issue in repo id ${node.repoDatabaseId}, not ${chain.oldName} (repo id ${chain.oldId}) — it did move; resolve it with --adopted — nothing was changed`
+			`node ${record} is an issue in repo id ${node.repoDatabaseId}${node.repoDatabaseId === holdingId ? " (the holding repo): it did move; resolve it with --adopted" : `, neither ${chain.oldName} (repo id ${chain.oldId}) nor holding`} — nothing was changed`
 		);
+	}
 	if (node.number !== pending.originalNumber)
 		throw new Error(
 			`node ${record} is issue #${node.number} in ${chain.oldName}, not the recorded #${pending.originalNumber} — nothing was changed`
@@ -728,9 +768,13 @@ export interface ScrubDeps {
 	/** Where an issue node lives now (its number and its repository's database id), or
 	 * undefined when it does not resolve — `resolve` checks the issue it is told about. */
 	issueNodeById: (nodeId: string) => Promise<{ nodeId: string; number: number; repoDatabaseId: number } | undefined>;
-	/** The holding issue that came from the repo id with that creation time (the daemon's
-	 * adoption search) — `resolve --adopted`'s proof of origin. */
-	findTransferredIssue: (repoId: number, createdAt: string) => Promise<{ nodeId: string; number: number } | undefined>;
+	/** An issue node with its creation time and the source repo id of each transfer on its
+	 * timeline — `resolve --adopted`'s proof of origin. */
+	issueOrigin: (
+		nodeId: string
+	) => Promise<{ nodeId: string; number: number; repoDatabaseId: number; createdAt: string; from: Array<number | null> } | undefined>;
+	/** Node ids of the holding issues created at one exact second. */
+	holdingIssuesAt: (createdAt: string) => Promise<string[]>;
 }
 
 /** Run one `scrub` subcommand. Returns the exit code; throws on a failure the dispatcher reports. */
