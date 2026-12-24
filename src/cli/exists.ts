@@ -1,0 +1,32 @@
+/**
+ *
+ *	@Project: @cldmv/gh-broker
+ *	@Filename: src/cli/exists.ts
+ *	@Date: 2026-12-23T00:00:00-08:00 (1798012800)
+ *	@Author: Nate Corcoran <CLDMV>
+ *	@Email: <Shinrai@users.noreply.github.com>
+ *	-----
+ *	@Last modified by: Nate Corcoran <CLDMV> (Shinrai@users.noreply.github.com)
+ *	@Last modified time: 2026-12-23T00:00:00-08:00 (1798012800)
+ *	-----
+ *	@Copyright: Copyright (c) 2013-2026 Catalyzed Motivation Inc. All rights reserved.
+ *
+ */
+
+import { statSync } from "node:fs";
+
+/**
+ * Whether a file is there, where only "no such file" (ENOENT) means it isn't. `existsSync` answers
+ * false for every error, so a disk or network error looks like an absent file; here any other error
+ * (a path through a file, EIO, ESTALE, EACCES) is thrown, so the caller stops instead of going on as
+ * if the file was never there. A link is followed, as `existsSync` does.
+ */
+export function isThere(path: string): boolean {
+	try {
+		statSync(path);
+		return true;
+	} catch (err) {
+		if ((err as NodeJS.ErrnoException).code === "ENOENT") return false;
+		throw err;
+	}
+}

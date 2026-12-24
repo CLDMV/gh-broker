@@ -84,7 +84,9 @@ import { parseArgs, envSecretKey, type InstallArgs } from "./install-args.ts";
 import { SCRUB_ENTRY, generateSeed, seedCredName, seedExists, showSeed, writeFileAtomic } from "./otp.ts";
 import { scrubSeedCredName } from "./otp-cli.ts";
 import { credentialPlan } from "./credentials.ts";
-import { removeLeftoverTemps, resolveWriteTarget, syncDirSync } from "../write-all.ts";
+import { isThere } from "./exists.ts";
+import { installPlaces, type InstallPlaces } from "./places.ts";
+import { removeLeftoverTemps, syncDirSync } from "../write-all.ts";
 import { createNpmToken } from "./npm-setup.ts";
 import { hostname } from "node:os";
 import {
@@ -135,7 +137,7 @@ function readExistingSecrets(path: string, config: ConfigLayer, credsDir: string
 	} catch (err) {
 		if (!(err instanceof SecretsFileError)) throw err;
 		const optional = new Set(optionalCredNames(config));
-		const missing = referencedCredNames(config).filter((n) => !optional.has(n) && !existsSync(join(credsDir, `${n}.cred`)));
+		const missing = referencedCredNames(config).filter((n) => !optional.has(n) && !isThere(join(credsDir, `${n}.cred`)));
 		const advice = secretsAdvice({ backend: backend === "file" ? "file" : "systemd-creds", reason: err.reason, missing });
 		return die(`${err.base} ${advice}`);
 	}
@@ -362,13 +364,15 @@ async function runInstall(argv: string[]): Promise<void> {
 	if (!example) die("config.example.json missing or invalid");
 	// Both files the install replaces are checked first, before a seed is made or a token is asked for:
 	// a link that points nowhere, or sits in a folder others can write to, and a file that can't be used.
-	for (const file of [paths.config, paths.secrets]) {
-		try {
-			resolveWriteTarget(file);
-		} catch (err) {
-			die((err as Error).message);
-		}
+	// The places are worked out here, once. Every later write, and the look for leftover temp files, uses them; the reads open the
+	// configured path, and the write compares that with its place before it renames.
+	let places: InstallPlaces;
+	try {
+		places = installPlaces(paths);
+	} catch (err) {
+		return die((err as Error).message);
 	}
+	const { config: configPlace, secrets: secretsPlace, secretsFolderMissing } = places;
 	let current: ConfigLayer | null;
 	try {
 		current = readDeployedConfig(paths.config); // null on first install
@@ -453,6 +457,7 @@ async function runInstall(argv: string[]): Promise<void> {
 				);
 	}
 	log(`  backend: ${provider}`);
+	if (provider === "file" && secretsFolderMissing) die(secretsFolderMissing.message);
 	try {
 		merged.secrets = secretsBlock(provider, merged.secrets);
 	} catch (err) {
@@ -473,7 +478,7 @@ async function runInstall(argv: string[]): Promise<void> {
 	let generatedSeed: string | undefined;
 	if (seedName) {
 		const supplied = opts.cliSecrets[seedName] || importTokens?.[seedName] || process.env[envSecretKey(seedName)];
-		const stored = seedExists({ name: seedName, existingFile, credFileExists: (n) => existsSync(join(credsDir, `${n}.cred`)) });
+		const stored = seedExists({ name: seedName, existingFile, credFileExists: (n) => isThere(join(credsDir, `${n}.cred`)) });
 		if (!supplied && !stored) generatedSeed = generateSeed();
 	}
 	if (generatedSeed) {
@@ -490,7 +495,7 @@ async function runInstall(argv: string[]): Promise<void> {
 	let generatedScrubSeed: string | undefined;
 	if (scrubSeedName) {
 		const supplied = opts.cliSecrets[scrubSeedName] || importTokens?.[scrubSeedName] || process.env[envSecretKey(scrubSeedName)];
-		const stored = seedExists({ name: scrubSeedName, existingFile, credFileExists: (n) => existsSync(join(credsDir, `${n}.cred`)) });
+		const stored = seedExists({ name: scrubSeedName, existingFile, credFileExists: (n) => isThere(join(credsDir, `${n}.cred`)) });
 		if (!supplied && !stored) generatedScrubSeed = generateSeed();
 	}
 	if (generatedScrubSeed) {
@@ -543,7 +548,7 @@ async function runInstall(argv: string[]): Promise<void> {
 		if (provider === "systemd-creds") {
 			ensureCredsDir(configDir, SVC_GROUP);
 			const stored = await plan.storeSystemd({
-				exists: (name) => existsSync(join(credsDir, `${name}.cred`)),
+				exists: (name) => isThere(join(credsDir, `${name}.cred`)),
 				encrypt: (name, value) => systemdCredsReplace(name, value, join(credsDir, `${name}.cred`))
 			});
 			// The renamed .cred files must survive a power cut before the plaintext file goes.
@@ -553,19 +558,19 @@ async function runInstall(argv: string[]): Promise<void> {
 			// Now that creds are encrypted, a plaintext secrets file from a previous
 			// `file` install must not linger — it would defeat "encrypted at rest".
 			// A crashed write leaves temp files with tokens beside the file; they go even when it isn't there.
-			removeLeftoverTemps(paths.secrets);
+			if (secretsPlace !== undefined) removeLeftoverTemps(paths.secrets, 0, secretsPlace); // a folder that is gone has none
 			if (existsSync(paths.secrets)) {
 				removeSecretsFile(paths.secrets);
 				log(`  removed plaintext secrets file (now using systemd-creds)`);
 			}
 		} else {
-			writeSecretsFile(paths.secrets, await plan.storeFile(), { gid: requireGid(SVC_GROUP) });
+			writeSecretsFile(paths.secrets, await plan.storeFile(), { gid: requireGid(SVC_GROUP) }, { place: secretsPlace! });
 			removeCredsDropin(); // no systemd-creds delivery under the file provider
 		}
 	} catch (err) {
 		die((err as Error).message);
 	}
-	writeConfigFile(paths.config, merged, SVC_GROUP);
+	writeConfigFile(paths.config, merged, SVC_GROUP, { place: configPlace });
 
 	// --- validate with the real loader before deploying ---
 	step("validate config");

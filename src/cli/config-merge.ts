@@ -40,7 +40,8 @@
  * The result is validated by the real loader (`--check`) before anything is deployed, and a
  * --config file may hold only `cred:` references, never token values.
  */
-import { existsSync, readFileSync } from "node:fs";
+import { readFileSync } from "node:fs";
+import { isThere } from "./exists.ts";
 import type { AppConfig, MergeConfig, NpmConfig, OtpConfig, OwnerCreds, ScrubConfig, SecretsConfig, ToolRule } from "../types.ts";
 import type { GhcrConfig } from "../verbs/ghcr/config.ts";
 import type { InstallArgs } from "./install-args.ts";
@@ -454,7 +455,7 @@ export async function planNpm({
  * it by the example's. The error never repeats the file's content.
  */
 export function readDeployedConfig(path: string): ConfigLayer | null {
-	if (!existsSync(path)) return null;
+	if (!isThere(path)) return null;
 	let reason: string;
 	try {
 		const v = JSON.parse(readFileSync(path, "utf8"));
