@@ -231,7 +231,7 @@ describe("source", () => {
 		expect(count(/catch \{|\.catch\(\(\) =>/)).toEqual({
 			"cli/connect.ts": 1,
 			"cli/install.ts": 1,
-			"cli/mcp-config.ts": 4,
+			"cli/mcp-config.ts": 1,
 			"cli/npm-setup.ts": 2,
 			"cli/otp.ts": 1,
 			"cli/real-deps.ts": 5,
