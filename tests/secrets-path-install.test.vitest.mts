@@ -356,7 +356,7 @@ describe("install.ts uses the result", () => {
 				},
 				// Only asked for a path that isn't new: the path in force, whose place was worked out above.
 				placeOf: () => secretsPlace,
-				toBeMade: places.toBeMade,
+				folders,
 				service: { ...(svcUid !== undefined ? { uid: svcUid } : {}), ...(svcGid !== undefined ? { gid: svcGid } : {}) },
 				...(o.trustedUid !== undefined ? { trustedUid: o.trustedUid } : {}),
 				...(o.hidden ? { hidden: o.hidden } : {})

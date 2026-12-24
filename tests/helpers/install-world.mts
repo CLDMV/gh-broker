@@ -105,6 +105,8 @@ export function check(w: World, argv: string[], extra: Extra = {}): Promise<Pref
 		example,
 		operatorFile: undefined,
 		paths: { config: w.config, secrets: w.secrets },
+		appDir: join(w.dir, "app"),
+		nodeDir: join(w.dir, "node"),
 		service: { uid: ME, gid: GID },
 		command: ["sudo", "gh-broker"],
 		ask: async (q) => (events.push(`ask ${q}`), ""),

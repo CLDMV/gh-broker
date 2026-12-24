@@ -23,6 +23,7 @@ import { join } from "node:path";
 import { parseArgs } from "../src/cli/install-args.ts";
 import { commandWith, UNCHANGED } from "../src/cli/preflight.ts";
 import {
+	GID,
 	ME,
 	check,
 	deploy,
@@ -141,56 +142,98 @@ describe("a stop before the first change", () => {
 	});
 });
 
-describe("the config folder, whose group and mode the install sets itself", () => {
-	// no service ids: the folders are entered by the others' bit
+describe("the folders the install sets, judged as it leaves them", () => {
+	const gid = { gid: GID };
 	const run = (w: World, path: string, extra: Extra = {}) =>
-		check(w, ["-y", "--secrets-provider", "file", "--secrets-path", path], { imported: both, service: {}, ...extra });
-
-	it.each([0o700, 0o777])("there with mode %s: a new path in it goes through", async (mode) => {
-		const w = at();
+		check(w, ["-y", "--secrets-provider", "file", "--secrets-path", path], { imported: both, service: gid, ...extra });
+	/** A scratch install whose folders can be entered. */
+	const open = (made = true): World => {
+		const w = at(made);
 		chmodSync(w.dir, 0o755);
+		return w;
+	};
+	const folder = (w: World, name: string, mode: number): string => {
+		const path = join(w.dir, name);
+		mkdirSync(path);
+		chmodSync(path, mode);
+		return path;
+	};
+	// "not root's" is a folder of this user while another one stands for root
+	const states: Array<[string, number, number]> = [
+		["closed to the group", 0o700, ME],
+		["open to everyone", 0o777, ME],
+		["open to its group", 0o770, ME],
+		["not root's", 0o750, ME + 1]
+	];
+
+	it.each(states)("config folder %s: a new path in it goes through", async (_what, mode, root) => {
+		const w = open();
 		chmodSync(w.etc, mode);
 		const path = join(w.etc, "tokens.json");
-		expect((await run(w, path)).places.secrets).toBe(path);
+		expect((await run(w, path, { trustedUid: root })).places.secrets).toBe(path);
 	});
 
-	it.each([
-		[0o700, "the service user can't enter"],
-		[0o777, "can be changed by other users"]
-	])("another folder with mode %s still stops the run", async (mode, text) => {
-		const w = at();
-		chmodSync(w.dir, 0o755);
-		const other = join(w.dir, "other");
-		mkdirSync(other);
-		chmodSync(other, mode);
+	// a folder open to its group is fine there when the group is the service's, as it is here
+	it.each(states.filter(([, mode]) => mode !== 0o770))("another folder %s: stops", async (_what, mode, root) => {
+		const w = open();
+		const path = join(folder(w, "other", mode), "tokens.json");
 		const before = snapshot(w.dir);
-		await expect(run(w, join(other, "tokens.json"))).rejects.toThrow(text);
+		await expect(run(w, path, { trustedUid: root })).rejects.toThrow(
+			mode === 0o700 ? "the service user can't enter" : "can be changed by other users"
+		);
 		expect(snapshot(w.dir)).toEqual(before);
 	});
 
-	it("still has to be root's", async () => {
-		const w = at();
-		chmodSync(w.dir, 0o755);
-		await expect(run(w, join(w.etc, "tokens.json"), { trustedUid: ME + 1 })).rejects.toThrow("can be changed by other users");
+	it.each([
+		["open to everyone", 0o777, ME],
+		["not root's", 0o750, ME + 1]
+	])("config folder %s with links in it: the run goes through", async (_what, mode, root) => {
+		const w = open();
+		writeFileSync(join(w.dir, "real.json"), JSON.stringify({ ...example, secrets: { provider: "file" } }));
+		symlinkSync(join(w.dir, "real.json"), w.config);
+		writeFileSync(join(w.dir, "tokens.json"), JSON.stringify(both));
+		symlinkSync(join(w.dir, "tokens.json"), w.secrets);
+		chmodSync(w.etc, mode);
+		const ready = await check(w, ["-y"], { trustedUid: root });
+		expect(ready.places.config).toBe(join(w.dir, "real.json"));
+		expect(ready.places.secrets).toBe(join(w.dir, "tokens.json"));
 	});
 
-	it("missing: a new path in the folder to be made goes through, and nothing is made", async () => {
-		const w = at(false);
-		chmodSync(w.dir, 0o755);
+	it("config folder open to everyone with a link at the new path: the run goes through", async () => {
+		const w = open();
+		writeFileSync(join(w.dir, "tokens.json"), "{}");
+		symlinkSync(join(w.dir, "tokens.json"), join(w.etc, "new.json"));
+		chmodSync(w.etc, 0o777);
+		expect((await run(w, join(w.etc, "new.json"))).places.secrets).toBe(join(w.dir, "tokens.json"));
+	});
+
+	it("another folder open to everyone with a link at the new path: stops", async () => {
+		const w = open();
+		const other = folder(w, "other", 0o777);
+		writeFileSync(join(w.dir, "tokens.json"), "{}");
+		symlinkSync(join(w.dir, "tokens.json"), join(other, "tokens.json"));
+		await expect(run(w, join(other, "tokens.json"))).rejects.toThrow("is a link in a folder that others can write to");
+	});
+
+	it.each(["app", "node"])("the %s folder, closed or not there yet: a new path in it goes through", async (name) => {
+		const w = open();
+		const path = join(w.dir, name, "tokens.json");
+		expect((await run(w, path)).places.secrets).toBe(path);
+		expect(existsSync(join(w.dir, name))).toBe(false);
+		folder(w, name, 0o700);
+		expect((await run(w, path)).places.secrets).toBe(path);
+	});
+
+	it("the config folder not there yet: a new path in it goes through, and nothing is made", async () => {
+		const w = open(false);
 		const path = join(w.etc, "tokens.json");
-		const ready = await run(w, path);
-		expect(ready.places.secrets).toBe(path);
+		expect((await run(w, path)).places.secrets).toBe(path);
 		expect(existsSync(w.etc)).toBe(false);
 	});
 
-	it("open to others with a link in it: stops, and names the line that helps", async () => {
-		const w = at();
-		writeFileSync(join(w.dir, "real.json"), JSON.stringify(example));
-		symlinkSync(join(w.dir, "real.json"), w.config);
-		chmodSync(w.etc, 0o777);
-		const message = await stops(w, ["-y"], { imported: both });
-		expect(message).toContain("is a link in a folder that others can write to");
-		expect(message).toContain(`\`sudo chown root ${w.etc} && sudo chmod 0750 ${w.etc}\` puts the folder right.`);
+	it("another folder that isn't there stops", async () => {
+		const w = open();
+		await expect(run(w, join(w.dir, "nowhere", "tokens.json"))).rejects.toThrow("doesn't exist");
 	});
 });
 

@@ -234,6 +234,7 @@ describe("source", () => {
 			"cli/mcp-config.ts": 4,
 			"cli/npm-setup.ts": 2,
 			"cli/otp.ts": 1,
+			"cli/preflight.ts": 2,
 			"cli/real-deps.ts": 5,
 			"cli/reconnect.ts": 1,
 			"cli/scrub.ts": 1,

@@ -210,8 +210,8 @@ describe("the lock is checked directly before each write", () => {
 		const w = worldOf(ready.run.paths.config);
 		const real = effects(w, ready, events);
 		const message = await run({
-			[before]: () => {
-				const value = (real[before] as () => unknown)();
+			[before]: (...args: unknown[]) => {
+				const value = (real[before] as (...a: unknown[]) => unknown)(...args);
 				hold(w);
 				return value;
 			}
