@@ -72,7 +72,8 @@ export function errnoCode(err: unknown): string | undefined {
 /** The archive file's shape as the store reads it: every issue is validated whole, so
  * the archive — the only copy of deleted issues — fails closed on any drift. */
 export function isChainArchive(v: unknown): v is ChainArchive {
-	if (!isRecord(v) || v.version !== 1 || typeof v.chain !== "string" || !Array.isArray(v.issues)) return false;
+	if (!isRecord(v) || (v.version !== 1 && v.version !== 2) || typeof v.chain !== "string" || !Array.isArray(v.issues)) return false;
+	if (v.version === 2 && (typeof v.scrubId !== "string" || typeof v.oldId !== "number" || !Number.isSafeInteger(v.oldId))) return false;
 	return v.issues.every((issue) => {
 		if (!isRecord(issue) || typeof issue.originalNumber !== "number" || typeof issue.nodeId !== "string") return false;
 		if (issue.title !== null && typeof issue.title !== "string") return false;

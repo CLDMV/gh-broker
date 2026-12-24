@@ -629,23 +629,27 @@ describe("the archive's integrity", () => {
 		ensureStoreDirs(statePath);
 		const store = new ScrubStore(statePath);
 		mkdirSync(join(dir, "archive"), { recursive: true });
-		writeFileSync(join(dir, "archive", `${encodeURIComponent("example-org/repo")}.json`), "{ not json");
+		writeFileSync(store.archivePath("example-org/repo", { scrubId: "scrub-1", oldId: 11 }), "{ not json");
 		expect(() =>
-			store.appendArchive("example-org/repo", {
-				originalNumber: 4,
-				nodeId: "I_a",
-				title: "t",
-				body: null,
-				state: "open",
-				createdAt: null,
-				closedAt: null,
-				labels: [],
-				comments: [],
-				archivedAt: "2026-12-01T12:00:00Z"
-			})
+			store.appendArchive(
+				"example-org/repo",
+				{
+					originalNumber: 4,
+					nodeId: "I_a",
+					title: "t",
+					body: null,
+					state: "open",
+					createdAt: null,
+					closedAt: null,
+					labels: [],
+					comments: [],
+					archivedAt: "2026-12-01T12:00:00Z"
+				},
+				{ scrubId: "scrub-1", oldId: 11 }
+			)
 		).toThrow(/is unreadable/);
 		// The corrupt file is untouched: the archive is the only copy of deleted issues.
-		expect(readFileSync(join(dir, "archive", `${encodeURIComponent("example-org/repo")}.json`), "utf8")).toBe("{ not json");
+		expect(readFileSync(store.archivePath("example-org/repo", { scrubId: "scrub-1", oldId: 11 }), "utf8")).toBe("{ not json");
 	});
 });
 
@@ -917,56 +921,68 @@ describe("root resume, resolve and show-archive", () => {
 });
 
 describe("the chain archive", () => {
-	it("appends per issue at 0600, replaces on the same number, and reads back", () => {
+	it("appends per issue at 0600, replaces on the same node, and reads back", () => {
 		const { dir, statePath } = caseDir();
 		ensureStoreDirs(statePath);
 		const store = new ScrubStore(statePath);
 		const path = store.archivePath("example-org/repo");
 		expect(path).toContain("example-org%2Frepo.json"); // no slash reaches the filesystem
-		store.appendArchive("example-org/repo", {
-			originalNumber: 4,
-			nodeId: "I_a",
-			title: "t",
-			body: "b",
-			state: "open",
-			createdAt: "2026-11-01T10:00:00Z",
-			closedAt: null,
-			labels: ["bug"],
-			comments: [{ id: 1, author: "alice", body: "c", createdAt: "2026-11-01T11:00:00Z" }],
-			archivedAt: "2026-12-01T12:00:00Z"
-		});
-		store.appendArchive("example-org/repo", {
-			originalNumber: 5,
-			nodeId: "I_b",
-			title: "t2",
-			body: null,
-			state: "closed",
-			createdAt: "2026-11-02T10:00:00Z",
-			closedAt: "2026-11-03T10:00:00Z",
-			labels: [],
-			comments: [],
-			archivedAt: "2026-12-01T12:00:00Z"
-		});
-		expect(statSync(path).mode & 0o777).toBe(0o600);
-		let archive = store.readArchive("example-org/repo")!;
+		store.appendArchive(
+			"example-org/repo",
+			{
+				originalNumber: 4,
+				nodeId: "I_a",
+				title: "t",
+				body: "b",
+				state: "open",
+				createdAt: "2026-11-01T10:00:00Z",
+				closedAt: null,
+				labels: ["bug"],
+				comments: [{ id: 1, author: "alice", body: "c", createdAt: "2026-11-01T11:00:00Z" }],
+				archivedAt: "2026-12-01T12:00:00Z"
+			},
+			{ scrubId: "scrub-1", oldId: 11 }
+		);
+		store.appendArchive(
+			"example-org/repo",
+			{
+				originalNumber: 5,
+				nodeId: "I_b",
+				title: "t2",
+				body: null,
+				state: "closed",
+				createdAt: "2026-11-02T10:00:00Z",
+				closedAt: "2026-11-03T10:00:00Z",
+				labels: [],
+				comments: [],
+				archivedAt: "2026-12-01T12:00:00Z"
+			},
+			{ scrubId: "scrub-1", oldId: 11 }
+		);
+		expect(statSync(store.archivePath("example-org/repo", { scrubId: "scrub-1", oldId: 11 })).mode & 0o777).toBe(0o600);
+		let archive = store.readArchive("example-org/repo", { scrubId: "scrub-1", oldId: 11 })!;
 		expect(archive.issues).toHaveLength(2);
 		expect(archive.issues[0]!.comments[0]!.author).toBe("alice");
-		// The same original number replaces its record.
-		store.appendArchive("example-org/repo", {
-			originalNumber: 4,
-			nodeId: "I_a2",
-			title: "t",
-			body: "b",
-			state: "open",
-			createdAt: "2026-11-01T10:00:00Z",
-			closedAt: null,
-			labels: [],
-			comments: [],
-			archivedAt: "2026-12-01T12:30:00Z"
-		});
-		archive = store.readArchive("example-org/repo")!;
+		// The same original node replaces its record.
+		store.appendArchive(
+			"example-org/repo",
+			{
+				originalNumber: 4,
+				nodeId: "I_a",
+				title: "t",
+				body: "b",
+				state: "open",
+				createdAt: "2026-11-01T10:00:00Z",
+				closedAt: null,
+				labels: [],
+				comments: [],
+				archivedAt: "2026-12-01T12:30:00Z"
+			},
+			{ scrubId: "scrub-1", oldId: 11 }
+		);
+		archive = store.readArchive("example-org/repo", { scrubId: "scrub-1", oldId: 11 })!;
 		expect(archive.issues).toHaveLength(2);
-		expect(archive.issues.find((i) => i.originalNumber === 4)!.nodeId).toBe("I_a2");
+		expect(archive.issues.find((i) => i.originalNumber === 4)!.archivedAt).toBe("2026-12-01T12:30:00Z");
 		// A chain with no archive reads undefined.
 		expect(store.readArchive("example-org/other")).toBeUndefined();
 		// The archive dir is 0700.
@@ -1303,9 +1319,9 @@ describe("retention (design #291 §3a: finished and aborted chains are kept 30 d
 			])
 		);
 		store.read();
-		store.appendArchive("example-org/old", issue(1));
-		store.appendArchive("example-org/fresh", issue(2));
-		store.appendArchive("example-org/aborted-old", issue(3));
+		store.appendArchive("example-org/old", issue(1), { scrubId: "scrub-1", oldId: 11 });
+		store.appendArchive("example-org/fresh", issue(2), { scrubId: "scrub-1", oldId: 12 });
+		store.appendArchive("example-org/aborted-old", issue(3), { scrubId: "scrub-1", oldId: 13 });
 		const pruned = await store.prune();
 		expect(pruned).toEqual([
 			{ scrubId: "scrub-1", chain: "example-org/old" },
@@ -1320,9 +1336,9 @@ describe("retention (design #291 §3a: finished and aborted chains are kept 30 d
 			"example-org/aborted-nostamp",
 			"example-org/exact"
 		]);
-		expect(existsSync(store.archivePath("example-org/old"))).toBe(false);
-		expect(existsSync(store.archivePath("example-org/aborted-old"))).toBe(false);
-		expect(existsSync(store.archivePath("example-org/fresh"))).toBe(true);
+		expect(existsSync(store.archivePath("example-org/old", { scrubId: "scrub-1", oldId: 11 }))).toBe(false);
+		expect(existsSync(store.archivePath("example-org/aborted-old", { scrubId: "scrub-1", oldId: 13 }))).toBe(false);
+		expect(existsSync(store.archivePath("example-org/fresh", { scrubId: "scrub-1", oldId: 12 }))).toBe(true);
 		// A second sweep has nothing to do.
 		expect(await store.prune()).toEqual([]);
 	});
@@ -1350,7 +1366,7 @@ describe("retention (design #291 §3a: finished and aborted chains are kept 30 d
 			}
 		});
 		store.read();
-		store.appendArchive("example-org/repo", issue(1));
+		writeFileSync(store.archivePath("example-org/repo"), "{}");
 		const pruned = await store.prune();
 		expect(pruned).toEqual([{ scrubId: "a", chain: "example-org/repo" }]);
 		expect(existsSync(store.archivePath("example-org/repo"))).toBe(true); // b's chain still appends here
@@ -1380,7 +1396,7 @@ describe("retention (design #291 §3a: finished and aborted chains are kept 30 d
 			])
 		);
 		store.read();
-		store.appendArchive("example-org/retired", issue(1));
+		store.appendArchive("example-org/retired", issue(1), { scrubId: "scrub-1", oldId: 11 });
 		const pruned = await store.prune();
 		// The retired chain with issues in holding is the only record of them: it survives,
 		// however old; the empty retired one and the finished one go.
@@ -1390,7 +1406,7 @@ describe("retention (design #291 §3a: finished and aborted chains are kept 30 d
 		]);
 		const chains = readScrubFile(statePath).state.scrubs!["scrub-1"]!.chains;
 		expect(chains.map((c) => c.oldName)).toEqual(["example-org/retired"]);
-		expect(existsSync(store.archivePath("example-org/retired"))).toBe(true); // the archive stands with it
+		expect(existsSync(store.archivePath("example-org/retired", { scrubId: "scrub-1", oldId: 11 }))).toBe(true); // the archive stands with it
 	});
 
 	it("the sweep rides a scrub call: an expired chain goes on the next action", async () => {

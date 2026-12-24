@@ -86,6 +86,7 @@ const issue = {
 	comments: [],
 	archivedAt: "2026-12-01T12:00:00Z"
 };
+const ID = { scrubId: "scrub-1", oldId: 11 };
 const leftovers = (dir: string): string[] => readdirSync(dir).filter((f) => f.includes(".tmp"));
 const owner = { uid: process.getuid?.() ?? 0, gid: process.getgid?.() ?? 0 };
 
@@ -108,9 +109,9 @@ describe("the scrub archive", () => {
 		ensureStoreDirs(statePath);
 		const store = new ScrubStore(statePath);
 		mode.kind = "short";
-		store.appendArchive("example-org/repo", issue);
+		store.appendArchive("example-org/repo", issue, ID);
 		mode.kind = "full";
-		expect(store.readArchive("example-org/repo")?.issues).toEqual([issue]);
+		expect(store.readArchive("example-org/repo", ID)?.issues).toEqual([issue]);
 	});
 
 	it("keeps the good archive and removes the temp file when a write fails", () => {
@@ -118,13 +119,15 @@ describe("the scrub archive", () => {
 		const statePath = join(dir, "scrub-state.json");
 		ensureStoreDirs(statePath);
 		const store = new ScrubStore(statePath);
-		store.appendArchive("example-org/repo", issue);
-		const before = readFileSync(store.archivePath("example-org/repo"), "utf8");
+		store.appendArchive("example-org/repo", issue, ID);
+		const before = readFileSync(store.archivePath("example-org/repo", ID), "utf8");
 		for (const kind of ["enospc", "zero"] as const) {
 			mode.kind = kind;
-			expect(() => store.appendArchive("example-org/repo", { ...issue, originalNumber: 5, nodeId: "I_b" })).toThrow(/could not be saved/);
+			expect(() => store.appendArchive("example-org/repo", { ...issue, originalNumber: 5, nodeId: "I_b" }, ID)).toThrow(
+				/could not be saved/
+			);
 			mode.kind = "full";
-			expect(readFileSync(store.archivePath("example-org/repo"), "utf8")).toBe(before);
+			expect(readFileSync(store.archivePath("example-org/repo", ID), "utf8")).toBe(before);
 			expect(leftovers(join(dir, "archive"))).toEqual([]);
 		}
 	});
@@ -134,12 +137,12 @@ describe("the scrub archive", () => {
 		const statePath = join(dir, "scrub-state.json");
 		ensureStoreDirs(statePath);
 		const store = new ScrubStore(statePath);
-		store.appendArchive("example-org/repo", issue);
-		const before = readFileSync(store.archivePath("example-org/repo"), "utf8");
+		store.appendArchive("example-org/repo", issue, ID);
+		const before = readFileSync(store.archivePath("example-org/repo", ID), "utf8");
 		mode.kind = "lie";
-		expect(() => store.appendArchive("example-org/repo", { ...issue, originalNumber: 5, nodeId: "I_b" })).toThrow(/could not be saved/);
+		expect(() => store.appendArchive("example-org/repo", { ...issue, originalNumber: 5, nodeId: "I_b" }, ID)).toThrow(/could not be saved/);
 		mode.kind = "full";
-		expect(readFileSync(store.archivePath("example-org/repo"), "utf8")).toBe(before);
+		expect(readFileSync(store.archivePath("example-org/repo", ID), "utf8")).toBe(before);
 		expect(leftovers(join(dir, "archive"))).toEqual([]);
 	});
 });
@@ -150,12 +153,12 @@ describe("the archive read-back", () => {
 		const statePath = join(dir, "scrub-state.json");
 		ensureStoreDirs(statePath);
 		const store = new ScrubStore(statePath);
-		store.appendArchive("example-org/repo", { ...issue, title: "first entry" });
-		const before = readFileSync(store.archivePath("example-org/repo"), "utf8");
+		store.appendArchive("example-org/repo", { ...issue, title: "first entry" }, ID);
+		const before = readFileSync(store.archivePath("example-org/repo", ID), "utf8");
 		mode.kind = "alter";
-		expect(() => store.appendArchive("example-org/repo", { ...issue, originalNumber: 5, nodeId: "I_b" })).toThrow(/could not be saved/);
+		expect(() => store.appendArchive("example-org/repo", { ...issue, originalNumber: 5, nodeId: "I_b" }, ID)).toThrow(/could not be saved/);
 		mode.kind = "full";
-		expect(readFileSync(store.archivePath("example-org/repo"), "utf8")).toBe(before);
+		expect(readFileSync(store.archivePath("example-org/repo", ID), "utf8")).toBe(before);
 		expect(leftovers(join(dir, "archive"))).toEqual([]);
 	});
 
@@ -165,7 +168,7 @@ describe("the archive read-back", () => {
 		ensureStoreDirs(statePath);
 		const store = new ScrubStore(statePath);
 		mode.kind = "damage-final";
-		expect(() => store.appendArchive("example-org/repo", issue)).toThrow(/could not be saved/);
+		expect(() => store.appendArchive("example-org/repo", issue, ID)).toThrow(/could not be saved/);
 		mode.kind = "full";
 	});
 });

@@ -41,7 +41,7 @@ import {
 	statSync,
 	unlinkSync
 } from "node:fs";
-import { randomBytes } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import { dirname, join } from "node:path";
 import { SCRUB_DEFAULTS } from "../core/config.ts";
 import { writeAllSync } from "../write-all.ts";
@@ -49,6 +49,7 @@ import {
 	effectiveNow,
 	emptyScrubState,
 	parseScrubState,
+	type ArchiveIdentity,
 	type ArchivedIssue,
 	type ChainArchive,
 	type ScrubRecord,
@@ -273,11 +274,12 @@ export class ScrubStore {
 		return effectiveNow(state, this.now());
 	}
 
-	/** The per-chain issue archive's path (design #291 §3a): archive/<encoded chain>.json
-	 * beside the store. The chain name is percent-encoded so "a-b/c" and "a/b-c" cannot
-	 * collide and no slash reaches the filesystem. */
-	archivePath(chainName: string): string {
-		return join(this.archiveDir, `${encodeURIComponent(chainName)}.json`);
+	/** An archive's path beside the store. With an identity it is the scrub's own file
+	 * (scrub-<hash of the scrub id>-<old repo id>.json). Without one it is the old name-keyed
+	 * file (<encoded chain>.json), which exists only for listing and pruning files an older
+	 * version wrote: nothing writes it any more and nothing counts it as proof. */
+	archivePath(chainName: string, identity?: ArchiveIdentity): string {
+		return join(this.archiveDir, archiveFileName(chainName, identity));
 	}
 
 	/**
@@ -286,21 +288,22 @@ export class ScrubStore {
 	 * Runs under the store mutex (the caller's section), so two holding_deletes of one
 	 * chain cannot interleave.
 	 */
-	appendArchive(chainName: string, issue: ArchivedIssue): void {
-		const path = this.archivePath(chainName);
+	appendArchive(chainName: string, issue: ArchivedIssue, identity: ArchiveIdentity): void {
+		const path = this.archivePath(chainName, identity);
 		// The archive is the only copy of deleted issues: a file that exists but cannot be
 		// read is a failure (like readArchive), never silently replaced. Only a missing
 		// file starts a fresh archive.
-		let archive: ChainArchive = { version: 1, chain: chainName, issues: [] };
+		let archive: ChainArchive = { version: 2, chain: chainName, scrubId: identity.scrubId, oldId: identity.oldId, issues: [] };
 		try {
 			const raw = readFileSync(path, "utf8");
 			const parsed: unknown = JSON.parse(raw);
-			if (!isChainArchive(parsed)) throw new Error("not an archive file");
+			if (!isChainArchive(parsed) || !archiveMatches(parsed, identity)) throw new Error("not this scrub's archive file");
 			archive = parsed;
 		} catch (err) {
 			if (errnoCode(err) !== "ENOENT") throw new Error(`the chain's archive at ${path} is unreadable: ${errMessage(err)}`, { cause: err });
 		}
-		archive.issues = [...archive.issues.filter((i) => i.originalNumber !== issue.originalNumber), issue];
+		// A scrub's archive keys its entries by the original's node id.
+		archive.issues = [...archive.issues.filter((i) => i.nodeId !== issue.nodeId), issue];
 		const text = `${JSON.stringify(archive, null, "\t")}\n`;
 		const tmp = `${path}.tmp-${process.pid}-${randomBytes(6).toString("hex")}`;
 		try {
@@ -334,15 +337,19 @@ export class ScrubStore {
 		if (readFileSync(path, "utf8") !== text) throw new Error("the archive read back from disk is not what was written");
 	}
 
-	/** The chain's archive, or undefined when there is none. A corrupt archive is an error. */
-	readArchive(chainName: string): ChainArchive | undefined {
+	/**
+	 * The scrub's archive for this chain, or undefined when there is none. A corrupt archive is
+	 * an error, and so is a file naming another scrub or old repo id. The old name-keyed file is
+	 * never read here: it is not proof for any scrub.
+	 */
+	readArchive(chainName: string, identity: ArchiveIdentity): ChainArchive | undefined {
 		try {
-			const parsed: unknown = JSON.parse(readFileSync(this.archivePath(chainName), "utf8"));
-			if (!isChainArchive(parsed)) throw new Error("not an archive file");
+			const parsed: unknown = JSON.parse(readFileSync(this.archivePath(chainName, identity), "utf8"));
+			if (!isChainArchive(parsed) || !archiveMatches(parsed, identity)) throw new Error("not this scrub's archive file");
 			return parsed;
 		} catch (err) {
 			if (errnoCode(err) === "ENOENT") return undefined;
-			throw new Error(`the chain's archive at ${this.archivePath(chainName)} is unreadable: ${errMessage(err)}`, { cause: err });
+			throw new Error(`the chain's archive at ${this.archivePath(chainName, identity)} is unreadable: ${errMessage(err)}`, { cause: err });
 		}
 	}
 
@@ -363,7 +370,7 @@ export class ScrubStore {
 			if (!read.ok) return [];
 			const now = effectiveNow(read.state, this.now());
 			const pruned: Array<{ scrubId: string; chain: string }> = [];
-			const archives: string[] = [];
+			const archives: Array<{ name: string; identity: ArchiveIdentity }> = [];
 			const scrubs: Record<string, ScrubRecord> = {};
 			let changed = false;
 			for (const [id, scrub] of Object.entries(read.state.scrubs)) {
@@ -378,7 +385,7 @@ export class ScrubStore {
 					if (holdsIssues) return true;
 					if (!Number.isFinite(at) || now - at <= SCRUB_RETENTION_MS) return true;
 					pruned.push({ scrubId: id, chain: c.oldName });
-					archives.push(c.oldName);
+					archives.push({ name: c.oldName, identity: { scrubId: id, oldId: c.oldId } });
 					return false;
 				});
 				if (kept.length !== scrub.chains.length) {
@@ -389,10 +396,18 @@ export class ScrubStore {
 				}
 			}
 			if (changed) this.write({ ...read.state, scrubs });
-			// An archive is unlinked only when no chain left in the state references its
-			// chain's name (round-3 item 6): a second cycle's live chain at the same repo
-			// name appends to the same file, and the pruned cycle's sweep must not take it.
-			for (const name of archives) {
+			// A scrub's archive is unlinked only when no chain left in the state has its scrub id
+			// and old repo id (see below). An old name-keyed file, which several scrubs of one repo
+			// name may have shared, is unlinked only when no chain left in the state carries the name
+			// (round-3 item 6): a later cycle's live chain must not lose it to the pruned cycle's sweep.
+			for (const { name, identity } of archives) {
+				// The pruned chain's own archive goes, unless a chain still in the state has the same
+				// scrub id and old repo id (a chain retired before its delete, then opened again under
+				// the same scrub): that chain writes to the same file.
+				const shared = (scrubs[identity.scrubId]?.chains ?? []).some((c) => c.oldId === identity.oldId);
+				if (!shared) this.removeArchive(name, identity);
+				// The old name-keyed file may be shared with a later cycle's live chain: it goes only
+				// when no chain left in the state carries the name.
 				const taken = Object.values(scrubs).some((s) => s.chains.some((c) => c.oldName.toLowerCase() === name.toLowerCase()));
 				if (taken) continue;
 				this.removeArchive(name);
@@ -403,12 +418,31 @@ export class ScrubStore {
 
 	/** Remove a pruned chain's archive file. Best-effort: a missing file is fine; anything
 	 * else is logged — the archive's loss is bounded by the retention window either way. */
-	private removeArchive(chainName: string): void {
+	private removeArchive(chainName: string, identity?: ArchiveIdentity): void {
 		try {
-			unlinkSync(this.archivePath(chainName));
+			unlinkSync(this.archivePath(chainName, identity));
 		} catch (err) {
 			if (errnoCode(err) !== "ENOENT")
-				console.error(`gh-broker: the pruned chain's archive at ${this.archivePath(chainName)} could not be removed (${errMessage(err)})`);
+				console.error(
+					`gh-broker: the pruned chain's archive at ${this.archivePath(chainName, identity)} could not be removed (${errMessage(err)})`
+				);
 		}
 	}
+}
+
+/**
+ * An archive file's name. A scrub's archive (given an identity) is named by the scrub id
+ * (hashed, so no id can reach the filesystem or look like a repo name's encoded file) and the
+ * old repo id. The old name-keyed file is the encoded repo name; a repo name always encodes to
+ * a name with "%2F", which a scrub's file never has, so the two never share a file.
+ */
+export function archiveFileName(chainName: string, identity?: ArchiveIdentity): string {
+	if (identity === undefined) return `${encodeURIComponent(chainName)}.json`;
+	const key = createHash("sha256").update(identity.scrubId).digest("hex").slice(0, 32);
+	return `scrub-${key}-${identity.oldId}.json`;
+}
+
+/** Whether an archive file is the scrub's own: version 2, same scrub id and old repo id. */
+function archiveMatches(archive: ChainArchive, identity: ArchiveIdentity): boolean {
+	return archive.version === 2 && archive.scrubId === identity.scrubId && archive.oldId === identity.oldId;
 }

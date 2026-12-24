@@ -25,12 +25,13 @@
 import type { ConfigLayer } from "./config-merge.ts";
 import { SCRUB_DEFAULTS } from "../core/config.ts";
 import { appendFileOwned, fileSignature, writeFileAtomic, type AtomicWriteIo } from "./otp.ts";
-import { lstatSync } from "node:fs";
-import type { ScrubFileReading } from "../scrub/store.ts";
+import { lstatSync, readdirSync } from "node:fs";
+import { archiveFileName, type ScrubFileReading } from "../scrub/store.ts";
+import { errnoCode, isChainArchive } from "../scrub/narrow.ts";
 import { scrubStatePath } from "../scrub/paths.ts";
 import { dirname, join } from "node:path";
 import { closeOpenSessions, walkComplete } from "../scrub/reservations.ts";
-import { asRecord, type ChainPhase } from "../scrub/types.ts";
+import { asRecord, type ArchiveIdentity, type ChainPhase } from "../scrub/types.ts";
 import type { HoldingMarker } from "../core/verbs/scrub/holding-lock.ts";
 import { errStatus } from "../scrub/narrow.ts";
 import { mergeMarkerContent, restoreCompleteOf } from "../scrub/service.ts";
@@ -378,12 +379,51 @@ function resolve(rest: string[], config: ConfigLayer, d: ScrubDeps): number {
 	return 0;
 }
 
-/** `sudo gh-broker scrub show-archive <chain>`: print the chain's issue archive (root reads it). */
+/** `sudo gh-broker scrub show-archive <chain>`: print the chain's issue archives (root reads them). */
 function showArchive(rest: string[], config: ConfigLayer, d: ScrubDeps): number {
 	const chainName = parseArgs("show-archive", rest).words[0];
 	if (!chainName) throw new Error("name the chain: sudo gh-broker scrub show-archive <chain>");
-	d.log(d.readArchive(archiveFilePath(config, chainName)));
-	return 0;
+	// Two kinds of file: a scrub's own archive (version 2, found by scanning the archive folder, so
+	// it is shown after a reset or with an unreadable state too), and the old name-keyed file an
+	// older version wrote, which is history only and never proof for a scrub.
+	const found: Array<{ label: string; text: string }> = [];
+	const problems: string[] = [];
+	let missing: unknown;
+	try {
+		found.push({
+			label: "archive written by an older version (history only, not proof for any scrub)",
+			text: d.readArchive(archiveFilePath(config, chainName))
+		});
+	} catch (err) {
+		if (errnoCode(err) === "ENOENT") missing = err;
+		else problems.push(`the older archive for ${chainName} could not be read: ${err instanceof Error ? err.message : String(err)}`);
+	}
+	const dir = dirname(archiveFilePath(config, chainName));
+	let names: string[] = [];
+	try {
+		names = readdirSync(dir).filter((f) => SCRUB_ARCHIVE_FILE.test(f));
+	} catch (err) {
+		if (errnoCode(err) !== "ENOENT")
+			problems.push(`the archive folder ${dir} could not be listed: ${err instanceof Error ? err.message : String(err)}`);
+	}
+	for (const name of names.sort()) {
+		const path = join(dir, name);
+		try {
+			const parsed: unknown = JSON.parse(d.readArchive(path));
+			if (!isChainArchive(parsed)) throw new Error("not an archive file");
+			if (parsed.version !== 2 || parsed.chain.toLowerCase() !== chainName.toLowerCase()) continue;
+			found.push({ label: `scrub ${parsed.scrubId}, old repo id ${parsed.oldId}`, text: d.readArchive(path) });
+		} catch (err) {
+			problems.push(`the archive ${path} could not be read: ${err instanceof Error ? err.message : String(err)}`);
+		}
+	}
+	for (const f of found) {
+		d.log(`# ${f.label}`);
+		d.log(f.text);
+	}
+	for (const p of problems) d.error(p);
+	if (found.length === 0 && problems.length === 0) throw missing;
+	return problems.length > 0 ? 1 : 0;
 }
 
 /** `sudo gh-broker scrub show-snapshot <chain>`: print the chain's snapshot kinds (root
@@ -599,9 +639,12 @@ export async function waive(rest: string[], config: ConfigLayer, d: ScrubDeps): 
 	return 0;
 }
 
+/** A scrub's own archive file name (see archiveFileName). */
+const SCRUB_ARCHIVE_FILE = /^scrub-[0-9a-f]{32}-\d+\.json$/;
+
 /** The archive file's path for a chain (the store's own encoding, without needing a store). */
-function archiveFilePath(config: ConfigLayer, chainName: string): string {
-	return join(dirname(scrubStatePath(config)), "archive", `${encodeURIComponent(chainName)}.json`);
+function archiveFilePath(config: ConfigLayer, chainName: string, identity?: ArchiveIdentity): string {
+	return join(dirname(scrubStatePath(config)), "archive", archiveFileName(chainName, identity));
 }
 
 /**
