@@ -237,3 +237,28 @@ describe("settings_snapshot in the open phase", () => {
 		expect(stored.phase).toBe("snapshotted");
 	});
 });
+
+describe("a snapshot that cannot be read", () => {
+	it("an unreadable snapshot leaves a walked chain where it is and does not fail the call", async () => {
+		const h = harness(
+			scrubFixture([
+				chainFixture({
+					phase: "walked",
+					nextNumber: 8,
+					movedOut: { "node-3": { originalNumber: 3, resolution: "rebuilt-pending" } },
+					snapshot: {
+						takenAt: iso(T0),
+						kinds: { labels: "bug" },
+						issueState: {},
+						orgSecretAccess: { actions: [], dependabot: [], variables: [] }
+					}
+				})
+			])
+		);
+		(h.github.issueNodeById as ReturnType<typeof vi.fn>).mockResolvedValue({ nodeId: "node-3", number: 3, repoDatabaseId: 2 });
+		await expect(h.call(actionArgs({ action: "holding_delete", node: "node-3" }))).resolves.toMatchObject({
+			deleted: "node-3",
+			phase: "walked"
+		});
+	});
+});
