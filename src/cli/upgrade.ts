@@ -147,6 +147,55 @@ export function nearOwnFlag(flag: string): string | undefined {
 export interface UpgradeStep {
 	name: string;
 	command: string;
+	/** What the command leaves out of what was typed, and how to give it again. */
+	notes?: string[];
+}
+
+/** Flags that match the pattern below but carry a name, a path or a number, never a token. */
+const NOT_TOKEN_FLAGS = new Set(["--secrets-file", "--secrets-path", "--secrets-provider", "--npm-token-days", "--app-private-key"]);
+const TOKEN_FLAG = /secret|token|passw|credential/i;
+
+/** A credential name as printed: itself when plain and short, else a name that is not shown. */
+const credLabel = (name: string): string => (name.length > 0 && name.length <= 64 && isPlain(name) ? name : "(name not shown)");
+
+/**
+ * The install flags as they may be printed: a value given with `--secret` (as `--secret name=value`
+ * or `--secret=name=value`), and the value of any other `--flag=value` pass-through whose name
+ * says secret, token, password or credential, is left out. `notes` says what was left out and how
+ * to give it again; the command is still runnable, the installer takes the value from the
+ * environment or asks for it.
+ */
+export function printableFlags(flags: string[]): { flags: string[]; notes: string[] } {
+	const kept: string[] = [];
+	const notes: string[] = [];
+	const note = (name: string): void => {
+		const label = credLabel(name);
+		notes.push(
+			label === "(name not shown)"
+				? "the value of a --secret is not shown: run the step with it in the environment as GH_BROKER_SECRET_<NAME>, or enter it at the prompt"
+				: `the value of --secret for ${label} is not shown: run the step with GH_BROKER_SECRET_${label.toUpperCase().replace(/[^A-Z0-9]/g, "_")} set in its environment, or enter it at the prompt`
+		);
+	};
+	for (let i = 0; i < flags.length; i++) {
+		const f = flags[i]!;
+		if (f === "--secret") {
+			const pair = flags[i + 1] ?? "";
+			note(pair.slice(0, Math.max(pair.indexOf("="), 0)));
+			i++;
+		} else if (f.startsWith("--secret=")) {
+			const rest = f.slice("--secret=".length);
+			note(rest.slice(0, Math.max(rest.indexOf("="), 0)));
+		} else if (
+			f.startsWith("--") &&
+			f.includes("=") &&
+			TOKEN_FLAG.test(f.slice(0, f.indexOf("="))) &&
+			!NOT_TOKEN_FLAGS.has(f.slice(0, f.indexOf("=")))
+		) {
+			const name = f.slice(0, f.indexOf("="));
+			notes.push(`the value of ${credLabel(name.slice(2))} is not shown: give it again when you run the step`);
+		} else kept.push(f);
+	}
+	return { flags: kept, notes };
 }
 
 /** Quote one argument for a shell command line (bare when it needs no quoting). */
@@ -157,10 +206,11 @@ export const shellQuote = (arg: string): string => (isPlain(arg) ? arg : `'${arg
  * `reconnect` is false). The commands are also what the failure report tells the operator to run.
  */
 export function upgradeSteps(target: string, installFlags: string[], reconnect: boolean, wait?: string): UpgradeStep[] {
-	const flags = installFlags.length ? ` ${installFlags.map(shellQuote).join(" ")}` : "";
-	const steps = [
+	const printable = printableFlags(installFlags);
+	const flags = printable.flags.length ? ` ${printable.flags.map(shellQuote).join(" ")}` : "";
+	const steps: UpgradeStep[] = [
 		{ name: "npm install", command: NPM_INSTALL_COMMAND.replace(/@latest$/, `@${target}`) },
-		{ name: "install", command: `sudo gh-broker install${flags}` }
+		{ name: "install", command: `sudo gh-broker install${flags}`, ...(printable.notes.length ? { notes: printable.notes } : {}) }
 	];
 	if (reconnect)
 		steps.push({ name: "agent reconnect", command: `sudo gh-broker agent reconnect${wait !== undefined ? ` --wait ${wait}` : ""}` });
@@ -172,7 +222,8 @@ export function finishLines(steps: UpgradeStep[], failed: number, why: string): 
 	return [
 		`step ${failed + 1}/${steps.length} (${steps[failed]!.name}) failed: ${why}`,
 		"finish by running:",
-		...steps.slice(failed).map((s) => `  ${s.command}`)
+		...steps.slice(failed).map((s) => `  ${s.command}`),
+		...steps.slice(failed).flatMap((s) => (s.notes ?? []).map((n) => `note: ${n}`))
 	];
 }
 

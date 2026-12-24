@@ -42,6 +42,7 @@ import type { CliDeps } from "./cli.ts";
 import type { ConfigLayer } from "./config-merge.ts";
 import type { FileOwner } from "./mcp-config.ts";
 import { readJsonFile } from "../core/json-file.ts";
+import { auditJson } from "../audit.ts";
 import {
 	run,
 	isRoot,
@@ -60,6 +61,12 @@ const SVC = "gh-broker";
 const PKG_ROOT = fileURLToPath(new URL("../..", import.meta.url));
 const configDir = (): string => process.env.GH_BROKER_CONFIG_DIR || "/etc/gh-broker";
 const configPath = (): string => process.env.GH_BROKER_CONFIG || join(configDir(), "config.json");
+
+/** The words of a command before its first flag (`install`, `agent reconnect`): what is printed of a child run, never its flags or their values. */
+const commandWords = (args: string[]): string => {
+	const end = args.findIndex((a) => a.startsWith("-"));
+	return (end < 0 ? args : args.slice(0, end)).join(" ");
+};
 
 /** The broker config, read from its path; a problem names the file and says only the code or the line. */
 function readConfigFile(): ConfigLayer {
@@ -418,7 +425,7 @@ export function realDeps(): CliDeps {
 			const r = spawnSync(process.execPath, [CLI_PATH, ...args], { stdio: "inherit" });
 			if (r.error) throw new Error(`${CLI_PATH} ${args[0]}: ${r.error.message}`);
 			if (r.status !== 0)
-				throw Object.assign(new Error(`${CLI_PATH} ${args.join(" ")} exited ${r.status ?? `on signal ${r.signal}`}`), {
+				throw Object.assign(new Error(`${CLI_PATH} ${commandWords(args)} exited ${r.status ?? `on signal ${r.signal}`}`), {
 					status: r.status
 				});
 		},
@@ -427,6 +434,6 @@ export function realDeps(): CliDeps {
 		// The wide entry shape: the daemon-shaped rows (the otp unlock) AND the scrub
 		// rows (the root waive) ride the same journal identifier.
 		audit: (entry: { ts: string; decision: string; by?: string; user?: string; detail?: string }) =>
-			run("systemd-cat", ["--identifier=gh-broker", "--priority=notice"], { input: `${JSON.stringify(entry)}\n` })
+			run("systemd-cat", ["--identifier=gh-broker", "--priority=notice"], { input: `${auditJson(entry)}\n` })
 	};
 }
