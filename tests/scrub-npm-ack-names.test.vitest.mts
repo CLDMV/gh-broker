@@ -45,9 +45,9 @@ const batch = (h: ReturnType<typeof harness>, packages: string[]): Promise<unkno
 describe("a single npm_ack (#377)", () => {
 	it("names every package in the second summary line, before the counts", async () => {
 		const packages = ["@example/one", "two", ...Array.from({ length: 12 }, (_, i) => `pkg-${i}`)];
-		const r = (await single(setup(), packages)) as { summary: string[]; destructionSet: never };
+		const r = (await single(setup(), packages)) as { summary: string[]; detail: { destructionSet: never } };
 		expect(r.summary).toHaveLength(3);
-		expect(r.summary[1]).toBe(`npm packages acknowledged (14): ${packages.join(", ")}. ${destructionSummary(r.destructionSet)}`);
+		expect(r.summary[1]).toBe(`npm packages acknowledged (14): ${packages.join(", ")}. ${destructionSummary(r.detail.destructionSet)}`);
 	});
 });
 
