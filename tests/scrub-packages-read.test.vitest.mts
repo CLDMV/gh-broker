@@ -453,7 +453,7 @@ describe("the destruction set's packages", () => {
 				scrubToken: "tok-1"
 			})
 		).rejects.toThrow(/got no packages credential \(scrub\.packages\.credential\) — packages is unknown/);
-		expect(h.readState().reservation).toBeUndefined();
+		expect(h.readState().reservation).toBeNull();
 		expect(h.github.transferIssueToHolding).not.toHaveBeenCalled();
 	});
 
@@ -474,6 +474,7 @@ describe("the destruction set's packages", () => {
 				{
 					tools: [{ name: "scrub", mode: "write", custom: true, enabled: true }],
 					owners: {},
+					otp: { seed: "cred:otp-seed" },
 					scrub: { agents: ["repo"], credential: "cred:scrub-pat", otpSeed: "cred:scrub-seed" }
 				} as never,
 				{ has: () => true, resolve: () => "unused" } as never,
