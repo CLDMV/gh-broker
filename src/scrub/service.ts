@@ -2044,11 +2044,12 @@ export class ScrubService implements ScrubVerbs {
 				session,
 				target: `batch ${step}, ${payloads.length} repos`
 			};
-			const closed = payloads.filter((p) => {
+			// The draw's own test: without a live session it drops the item.
+			const idle = payloads.filter((p) => {
 				const chain = this.findChains(state, p.name, p.id).find((f) => f.scrubId === scrubId)?.chain;
-				return chain !== undefined && this.lastSessionClosed(chain);
+				return chain !== undefined && !this.startSessionLive(state, chain, chain.sessions.at(-1));
 			});
-			return { reservation, createdAt, audit, closed: closed.map((p) => p.name) };
+			return { reservation, createdAt, audit, idle: idle.map((p) => p.name) };
 		});
 		// The mutex is released: the wait runs outside it (§3b).
 		await this.sleep(Math.max(0, claimed.createdAt - this.now()));
@@ -2057,8 +2058,8 @@ export class ScrubService implements ScrubVerbs {
 			identity: { id: claimed.reservation.repoId, fullName: claimed.reservation.owner + "/" + claimed.reservation.repo },
 			grantSeconds: this.limits.batchGrantSeconds
 		});
-		if (claimed.closed.length > 0)
-			result.detail.note = `the last session was closed at ${claimed.closed.join(", ")}. After batch_approve, open a continuation session there before the draw: a draw without a live session drops the item and halts the chain`;
+		if (claimed.idle.length > 0)
+			result.detail.note = `no live session at ${claimed.idle.join(", ")}. After batch_approve, open a continuation session there before the draw: a draw without a live session drops the item and halts the chain`;
 		return { result, audit: claimed.audit };
 	}
 
@@ -3335,11 +3336,9 @@ export class ScrubService implements ScrubVerbs {
 				throw new ScrubRefusal(`the chain is halted: ${this.haltReason(chain)} — the ack write refuses`, { scrub: context });
 			if (ackCovers(chain.npmAck, provenance)) throw new ScrubRefusal("the npm ack is already recorded", { scrub: context });
 			if (!this.startSessionLive(state, chain, started.sessions.at(-1)))
-				throw new ScrubRefusal(
-					this.putBack(state, grant.grantId, item.name) ??
-						"the session this call started in was closed or ran out while the call ran — the ack write refuses",
-					{ scrub: context }
-				);
+				throw new ScrubRefusal(this.putBack(state, grant.grantId, item.name) ?? this.sessionEndedText("the ack write refuses"), {
+					scrub: context
+				});
 			this.store.write({
 				...state,
 				scrubs: {
@@ -5620,13 +5619,9 @@ export class ScrubService implements ScrubVerbs {
 		return `the session this call started in was closed or ran out while the call ran — ${done}; open ${REOPEN}`;
 	}
 
-	private lastSessionClosed(chain: ChainRecord): boolean {
-		return chain.sessions.at(-1)?.closedAt !== undefined;
-	}
-
 	/** A closed session is never live again, so no delete or ack reservation brings it back. */
 	private refuseClosedSession(chain: ChainRecord, context: ScrubAudit, then: string): void {
-		if (!this.lastSessionClosed(chain)) return;
+		if (chain.sessions.at(-1)?.closedAt === undefined) return;
 		throw new ScrubRefusal(`the chain has no live session: the last one was closed. Open ${REOPEN}. ${then}`, { scrub: context });
 	}
 
