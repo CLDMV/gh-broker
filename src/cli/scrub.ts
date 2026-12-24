@@ -82,7 +82,8 @@ import {
 	waiveRefusal
 } from "../scrub/service.ts";
 import { HALT_WAYS, haltsOf, resumeCommand, type ResumeWay } from "../scrub/phases.ts";
-import { emptyScrubState, type ChainRecord, type HaltRecord, type ScrubState } from "../scrub/types.ts";
+import { emptyScrubState, type ChainRecord, type HaltRecord, type ScrubRecord, type ScrubState } from "../scrub/types.ts";
+import { lateDeleteLine, openDeletes, openTransfers, releaseTime, TEN_MINUTES_MS, withoutTransfer } from "../scrub/unanswered.ts";
 
 /** What each scrub command takes: how many words, which flags take a value, which are switches. */
 const COMMAND_FORMS: Record<string, { words: number; values: string[]; switches: string[]; usage: string; summary: string }> = {
@@ -113,8 +114,9 @@ const COMMAND_FORMS: Record<string, { words: number; values: string[]; switches:
 		values: ["--adopted", "--reason"],
 		switches: ["--not-transferred", "--gone"],
 		usage:
-			"resolve <chain> <record> --adopted <node id> [--reason <text>] | --gone --reason <text> | --not-transferred   (or: resolve <chain> claim)",
-		summary: "Settle a pending transfer record; `resolve <chain> claim` clears a wedging claim."
+			"resolve <chain> <record> --adopted <node id> [--reason <text>] | --gone --reason <text> | --not-transferred   (or: resolve <chain> claim | resolve <chain> delete)",
+		summary:
+			"Settle a pending transfer record; `resolve <chain> claim` clears a wedging claim; `resolve <chain> delete` releases a delete that never got an answer, a day after the last one."
 	},
 	waive: {
 		words: 3,
@@ -399,20 +401,27 @@ async function resolve(rest: string[], config: ConfigLayer, d: ScrubDeps): Promi
 	const notTransferred = args.switches.has("--not-transferred");
 	const gone = args.switches.has("--gone");
 	const outcomes = [adopted !== undefined, notTransferred, gone].filter(Boolean).length;
-	if (!chainName || !record || (record !== "claim" && outcomes === 0))
+	if (!chainName || !record || (record !== "claim" && record !== "delete" && outcomes === 0))
 		throw new Error(
 			"name the chain and the record, and one outcome: sudo gh-broker scrub resolve <chain> <record> --adopted <node id> [--reason <text>] | --gone --reason <text> | --not-transferred (or `resolve <chain> claim` to clear a wedging claim)"
 		);
 	if (outcomes > 1) throw new Error("give one outcome: --adopted <node id>, --gone or --not-transferred");
 	const reason = args.values["--reason"];
-	if (record === "claim" && (outcomes > 0 || reason !== undefined))
-		throw new Error("`resolve <chain> claim` clears a claim and takes no outcome flag: drop --adopted / --gone / --not-transferred");
+	if ((record === "claim" || record === "delete") && (outcomes > 0 || reason !== undefined))
+		throw new Error(`\`resolve <chain> ${record}\` takes no outcome flag: drop --adopted / --gone / --not-transferred`);
 	if (notTransferred && reason !== undefined) throw new Error("--not-transferred takes no --reason: GitHub has to show it");
 	if (gone && reason === undefined) throw new Error('--gone needs --reason "<why it is lost>"');
 	if (reason !== undefined && reason.length > ROOT_REASON_MAX)
 		throw new Error(`a reason is at most ${ROOT_REASON_MAX} characters (this one has ${reason.length})`);
 	const read = unfinishedChain(config, d, chainName);
 	const { scrub, chain } = read;
+	if (record === "delete") return await resolveDelete(scrub, chain, read.state, read.path, read.seen, config, d);
+	// A transfer sent less than 10 minutes ago can still land: "not transferred" waits for it.
+	const sentAt = notTransferred ? chain.transfers?.[record] : undefined;
+	if (sentAt !== undefined && d.now() < Date.parse(sentAt) + TEN_MINUTES_MS)
+		throw new Error(
+			`The transfer of this issue was sent at ${sentAt} and got no answer. Run this again after ${new Date(Date.parse(sentAt) + TEN_MINUTES_MS).toISOString()}. Nothing was changed.`
+		);
 	if (record === "claim") {
 		// Root's claim clear (design §4c): a claim whose holder died for good (a crash, a
 		// non-refundable error with no takeover) wedges the walk; this drops it. The next
@@ -436,13 +445,14 @@ async function resolve(rest: string[], config: ConfigLayer, d: ScrubDeps): Promi
 	// untouched. `seen` was taken before the reads, so a change meanwhile stops the save.
 	const movedOut = { ...chain.movedOut };
 	delete movedOut[key];
+	const settled = withoutTransfer(chain, record);
 	if (adopted === undefined) {
 		await proveNotTransferred(d, chain, record, pending);
 		saveChain(
 			config,
 			d,
 			read,
-			{ ...chain, movedOut },
+			{ ...settled, movedOut },
 			`${chain.oldName}: transfer record for issue #${pending.originalNumber} resolved as never transferred`
 		);
 		d.log(`resolved ${key} at ${chainName} as never transferred.`);
@@ -459,7 +469,7 @@ async function resolve(rest: string[], config: ConfigLayer, d: ScrubDeps): Promi
 			config,
 			d,
 			read,
-			{ ...chain, movedOut },
+			{ ...settled, movedOut },
 			`${chain.oldName}: transfer record for issue #${pending.originalNumber} resolved as adopted (node ${adopted})`
 		);
 		d.log(`resolved ${key} at ${chainName} as in-holding under ${adopted}.`);
@@ -761,6 +771,84 @@ async function proveNotTransferred(d: ScrubDeps, chain: ChainRecord, record: str
 		);
 }
 
+/** The pages root looks at before going on after a delete that never got an answer (none of them shows a request that is still waiting). */
+function releasePages(chain: ChainRecord, first: string): string[] {
+	const [owner = "", name = ""] = chain.oldName.split("/");
+	const audit =
+		chain.ownerType === "User"
+			? "https://github.com/settings/security-log?q=action:repo.destroy"
+			: `https://github.com/organizations/${owner}/settings/audit-log?q=action:repo.destroy`;
+	const gone = chain.delete.confirmed !== null;
+	return [
+		gone ? `https://github.com/${owner}/${name} must show "not found".` : `https://github.com/${owner}/${name} must show the repo.`,
+		gone
+			? `${audit} must list ${chain.oldName} exactly once since ${first} (the first of these deletes). If it isn't listed, the repo wasn't deleted but moved or hidden: don't go on, find it first.`
+			: `${audit} must not list ${chain.oldName} since ${first}. If it does, the repo was deleted and moved: don't go on, find out first.`,
+		"https://www.githubstatus.com must show no open incident.",
+		"None of these pages shows a delete that is still waiting."
+	];
+}
+
+/**
+ * `sudo gh-broker scrub resolve <chain> delete` (design #383): release the DELETEs that never got an answer,
+ * a day after the last one, once the repo at the name is what it should be. Moves nothing; going on takes a
+ * further session.
+ */
+async function resolveDelete(
+	scrub: ScrubRecord,
+	chain: ChainRecord,
+	state: ScrubState,
+	path: string,
+	seen: string,
+	config: ConfigLayer,
+	d: ScrubDeps
+): Promise<number> {
+	if (chain.phase !== "moved-out" && chain.phase !== "deleted")
+		throw new Error(`resolve delete runs in the moved-out or deleted phase (the chain is ${chain.phase}). Nothing was changed.`);
+	const open = openDeletes(chain);
+	if (open.length === 0) throw new Error(`No delete of ${chain.oldName} without an answer is open. Nothing was changed.`);
+	const first = open[0]!;
+	const last = open[open.length - 1]!;
+	const ready = releaseTime(open);
+	const pages = releasePages(chain, first).join(" ");
+	if (d.now() < ready)
+		throw new Error(
+			`The last delete without an answer was sent at ${last}. Run this again after ${new Date(ready).toISOString()}. Nothing was changed. Until then, look on GitHub: ${pages}`
+		);
+	let live: { id: number; fullName: string } | undefined;
+	try {
+		live = await d.identity(chain.oldName);
+	} catch (err) {
+		throw new Error(`The repo at ${chain.oldName} could not be read (${errMessage(err)}). Nothing was changed.`, { cause: err });
+	}
+	if (chain.delete.confirmed === null) {
+		if (!live) throw new Error(`The repo is gone, so the delete did finish. Reserve the delete, which confirms it. Nothing was changed.`);
+		if (live.id !== chain.oldId)
+			throw new Error(
+				`There is a repo at ${chain.oldName} (id ${live.id}), but the old repo has id ${chain.oldId}. Find out who made it and remove or rename it, then run this again. Nothing was changed.`
+			);
+	} else if (live) {
+		throw new Error(
+			`There is a repo at ${chain.oldName} (id ${live.id}), but the old one was deleted and the new one isn't created yet. Find out who made it and remove or rename it, then run this again. Nothing was changed.`
+		);
+	}
+	const at = new Date(d.now()).toISOString();
+	const chains = scrub.chains.map((c) => (c === chain ? { ...chain, deleteCleared: at } : c)); // by identity
+	saveWithLine(
+		d,
+		config,
+		path,
+		{ ...state, scrubs: { ...state.scrubs, [scrub.scrubId]: { ...scrub, chains } } },
+		seen,
+		`${chain.oldName}: the delete sent at ${last} that never got an answer was released by root`
+	);
+	const hours = Math.floor((d.now() - Date.parse(last)) / 3_600_000);
+	d.log(
+		`Released: the repo at ${chain.oldName} is ${chain.delete.confirmed === null ? `there with its old id, as it should be` : "gone, as it should be"}, ${hours} hours after the last delete without an answer. Before you go on, look at these pages: ${pages} If they don't fit, don't open a session. If they do: open a session, then ${chain.delete.confirmed === null ? "abort" : "repo_create"}.`
+	);
+	return 0;
+}
+
 /** `sudo gh-broker scrub show-archive <chain>`: print the chain's issue archives (root reads them). */
 function showArchive(rest: string[], config: ConfigLayer, d: ScrubDeps): number {
 	const chainName = parseArgs("show-archive", rest).words[0];
@@ -794,7 +882,14 @@ function showArchive(rest: string[], config: ConfigLayer, d: ScrubDeps): number 
 			const parsed: unknown = JSON.parse(d.readArchive(path));
 			if (!isChainArchive(parsed)) throw new Error("not an archive file");
 			if (parsed.version !== 2 || parsed.chain.toLowerCase() !== chainName.toLowerCase()) continue;
-			found.push({ label: `scrub ${parsed.scrubId}, old repo id ${parsed.oldId}`, text: d.readArchive(path) });
+			found.push({
+				label: `scrub ${parsed.scrubId}, old repo id ${parsed.oldId}${
+					parsed.issues.some((i) => i.movedBack === true)
+						? ' (entries with "movedBack": true were archived right before the issue went back into the repo, because a delete of it never got an answer; they are copies for a restore, not proof that holding_delete ran)'
+						: ""
+				}`,
+				text: d.readArchive(path)
+			});
 		} catch (err) {
 			problems.push(`the archive ${path} could not be read: ${err instanceof Error ? err.message : String(err)}`);
 		}
@@ -1049,6 +1144,22 @@ function retire(rest: string[], config: ConfigLayer, d: ScrubDeps): number {
 	if (!chainName) throw new Error("name the chain: sudo gh-broker scrub retire <chain>");
 	const read = unfinishedChain(config, d, chainName);
 	const { scrub, chain } = read;
+	// A request that can still be on its way: wait for it, even with --strand (retire moves nothing, so no day is needed).
+	const recentDelete = (chain.deleteSent ?? []).find((at) => d.now() < Date.parse(at) + TEN_MINUTES_MS);
+	if (recentDelete !== undefined)
+		throw new Error(
+			`A delete of ${chain.oldName} was sent at ${recentDelete} and got no answer. Run this again after ${new Date(Date.parse(recentDelete) + TEN_MINUTES_MS).toISOString()}. Nothing was changed.`
+		);
+	const recentTransfer = openTransfers(chain, d.now())[0];
+	if (recentTransfer)
+		throw new Error(
+			`A transfer was sent at ${recentTransfer.at} and got no answer. Run this again after ${new Date(Date.parse(recentTransfer.at) + TEN_MINUTES_MS).toISOString()}. Nothing was changed.`
+		);
+	const stillOpen = openDeletes(chain);
+	const lateLine =
+		(chain.deleteSent ?? []).length > 0
+			? ` ${lateDeleteLine(chain, false)}${stillOpen.length > 0 ? ` Don't put issues into a repo of that name before ${new Date(releaseTime(stillOpen)).toISOString()}.` : ""}`
+			: "";
 	const count = issuesInHolding(chain).length;
 	const strands = count > 0 || chain.delete.attempted !== null;
 	const left = strands ? leftBehind(chain) : [];
@@ -1086,7 +1197,13 @@ function retire(rest: string[], config: ConfigLayer, d: ScrubDeps): number {
 		d,
 		read,
 		retiredChain,
-		strands ? [`${retired}, left behind for good:`, ...left.map((line) => `${chain.oldName}: ${line}`)] : retired
+		strands
+			? [
+					`${retired}, left behind for good:`,
+					...left.map((line) => `${chain.oldName}: ${line}`),
+					...(lateLine ? [`${chain.oldName}:${lateLine}`] : [])
+				]
+			: `${retired}${lateLine ? `.${lateLine}` : ""}`
 	);
 	if (!strands) {
 		d.log(`retired ${chainName}: phase aborted. A later cycle starts with a fresh open.`);
