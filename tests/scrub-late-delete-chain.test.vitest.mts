@@ -19,6 +19,9 @@ import { describe, it, expect, afterAll, vi } from "vitest";
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { harness, cleanHarnessDirs, chainFixture, grantFixture, iso, T0 } from "./scrub-batch-harness.mjs";
+import { withTransfer } from "../src/scrub/unanswered.ts";
+import type { ChainRecord } from "../src/scrub/types.ts";
+import { holdingHarness } from "./scrub-holding-harness.mjs";
 import { answerWith, noAnswer, realError } from "./scrub-real-errors.mjs";
 
 afterAll(() => cleanHarnessDirs());
@@ -32,7 +35,7 @@ const DAY = 86_400_000;
 const IDENTITY = { scrubId: "scrub-1", oldId: 11 };
 type Harness = ReturnType<typeof harness>;
 const chainOf = (h: Harness) => h.readState().scrubs["scrub-1"]!.chains[0]!;
-const rig = (chains: Array<Record<string, unknown>>) => harness({ chains, holdingRepo: HOLDING });
+const rig = (chains: Array<Record<string, unknown>>) => holdingHarness({ chains }, HOLDING);
 
 const longSession = {
 	openedAt: iso(T0),
@@ -200,8 +203,14 @@ describe("35, 36, 38, 39: abort and the archive", () => {
 			...over
 		});
 
-	it("35: a delete that was answered and confirmed leaves no archive in abort", async () => {
+	it("35: a DELETE that GitHub refused leaves no entry, and abort moves back with no archive and no late line", async () => {
 		const h = rig([chainFixture({ sessions: [longSession], movedOut: two })]);
+		repoStays(h);
+		fn(h.github.repoDelete).mockRejectedValue(await realError(answerWith(422)));
+		await reserve(h);
+		await expect(deleteCall(h)).rejects.toThrow(/the delete failed/);
+		expect(chainOf(h).deleteSent ?? []).toEqual([]);
+		h.clock.t += DAY;
 		await h.call({ action: "abort", ...ARGS });
 		expect(fn(h.github.transferNode)).toHaveBeenCalledTimes(1);
 		expect(issues(h)).toEqual([]);
@@ -303,7 +312,7 @@ describe("35, 36, 38, 39: abort and the archive", () => {
 		await h.call({ action: "abort", ...ARGS });
 		repoGone(h);
 		await expect(h.call({ action: "abort", ...ARGS })).rejects.toThrow(
-			`the transfer back of #2 failed (the chain's old repo (id 11) is gone — the transfer back has nowhere to land. A delete of ${NAME} was sent at ${at} and got no answer. It may have finished late. manual.md says how to restore the repo) — nothing was written, and the op is refunded`
+			`the transfer back of #2 failed (the chain's old repo (id 11) is gone — the transfer back has nowhere to land. A delete of ${NAME} was sent at ${at} and GitHub didn't confirm it. It may have finished late. manual.md says how to restore the repo) — nothing was written, and the op is refunded`
 		);
 		expect(chainOf(h).movedOut["node-2"]!.resolution).toBe("in-holding");
 	});
@@ -462,5 +471,168 @@ describe("44: clean-up of a finished or aborted chain", () => {
 		h.clock.t = T0 + 30 * DAY;
 		await h.store.prune();
 		expect(names(h)).toEqual([NAME, "example-org/plain"]);
+	});
+});
+
+describe("the holding repo's count before the DELETE", () => {
+	/** A reserved delete; `during` runs while the last count of the holding repo is read, which then answers `count`. */
+	async function reserved(chains: Array<Record<string, unknown>>, count: number, during: (movedOut: Record<string, unknown>) => void) {
+		const h = rig(chains);
+		await reserve(h);
+		fn(h.github.holdingIssues).mockImplementation(async () => {
+			await h.store.run(() => {
+				const read = h.store.read();
+				if (!read.ok) throw new Error("state unreadable");
+				const state = structuredClone(read.state);
+				during(state.scrubs["scrub-1"]!.chains[0]!.movedOut as Record<string, unknown>);
+				h.store.write(state);
+			});
+			return count;
+		});
+		return h;
+	}
+
+	it("a record saved while GitHub counts is counted", async () => {
+		const h = await reserved([chainFixture()], 2, (movedOut) => {
+			movedOut["node-2"] = { originalNumber: 2, resolution: "in-holding" };
+		});
+		await deleteCall(h);
+		expect(fn(h.github.repoDelete)).toHaveBeenCalledTimes(1);
+	});
+
+	it("the holding repo is counted after the repo's issues and before its highest number", async () => {
+		const h = rig([chainFixture()]);
+		await reserve(h);
+		await deleteCall(h);
+		const last = (mock: unknown): number => fn(mock).mock.invocationCallOrder.at(-1)!;
+		expect(last(h.github.allIssues)).toBeLessThan(last(h.github.holdingIssues));
+		expect(last(h.github.holdingIssues)).toBeLessThan(last(h.github.maxIssueNumber));
+	});
+});
+
+describe("the retention audit line", () => {
+	it("says 90 days for a chain with an unanswered DELETE and 30 for one without", async () => {
+		const ended = (days: number) => ({ phase: "aborted", abortedAt: iso(T0 - days * DAY), sessions: [] });
+		const h = rig([
+			chainFixture({ ...ended(91), deleteSent: [iso(T0 - 92 * DAY)] }),
+			chainFixture({ ...ended(31), oldId: 12, oldName: "example-org/other", nonce: "nonce-2" })
+		]);
+		const log = vi.spyOn(console, "log").mockImplementation(() => {});
+		await h.call({ action: "pending", ...ARGS });
+		const lines = log.mock.calls.map((c) => String(c[0]));
+		log.mockRestore();
+		expect(lines.filter((l) => l.includes(`scrub chain ${NAME} passed its 90-day retention`))).toHaveLength(1);
+		expect(lines.filter((l) => l.includes("scrub chain example-org/other passed its 30-day retention"))).toHaveLength(1);
+	});
+});
+
+describe("an entry taken over onto a chain that has only its snapshot", () => {
+	it("abort with the repo gone says an earlier scrub's delete finished, and names retire", async () => {
+		const h = rig([chainFixture({ phase: "snapshotted", movedOut: {}, deleteSent: [iso(T0 - 2 * DAY)] })]);
+		repoGone(h);
+		await expect(h.call({ action: "abort", ...ARGS })).rejects.toThrow(
+			/a delete that an earlier scrub of it sent at .* has finished\..*sudo gh-broker scrub retire example-org\/repo\. Nothing was moved\.$/
+		);
+	});
+});
+
+describe("an open DELETE on another chain of the scrub", () => {
+	it("is named by the holding repo's refusal, so no issue is moved back into a repo that may go", async () => {
+		const at = iso(T0 - MINUTE);
+		const h = rig([
+			chainFixture(),
+			chainFixture({
+				oldId: 12,
+				oldName: "example-org/other",
+				nonce: "nonce-2",
+				phase: "aborted",
+				movedOut: {},
+				sessions: [],
+				deleteSent: [at]
+			})
+		]);
+		fn(h.github.holdingIssues).mockResolvedValue(3);
+		await expect(reserve(h)).rejects.toThrow(
+			`A delete of example-org/other was sent at ${at} and GitHub didn't confirm it. Don't transfer anything back to it before ${iso(Date.parse(at) + DAY)}.`
+		);
+	});
+});
+
+describe("abort after an earlier transfer back arrived", () => {
+	it("says where the issue is instead of calling it safe in the holding repo", async () => {
+		const at = iso(T0 - 2 * DAY);
+		const h = rig([
+			chainFixture({
+				sessions: [longSession],
+				movedOut: two,
+				delete: { attempted: at, confirmed: null, retries: 0 },
+				deleteSent: [at],
+				deleteCleared: at
+			})
+		]);
+		repoStays(h);
+		fn(h.github.issueNodeById).mockImplementation(async (nodeId: string) => ({ nodeId, number: 1, repoDatabaseId: 11 }));
+		await expect(h.call({ action: "abort", ...ARGS })).rejects.toThrow(
+			/^Issue #1 is not in the holding repo: it is already back in example-org\/repo \(an earlier transfer arrived\)\. Nothing was moved\. .*sudo gh-broker scrub retire example-org\/repo\.$/
+		);
+		expect(fn(h.github.transferNode)).not.toHaveBeenCalled();
+	});
+});
+
+describe("abort's line about a late DELETE", () => {
+	const released = (abortTransfers: number) => {
+		const at = iso(T0 - 2 * DAY);
+		return chainFixture({
+			sessions: [{ ...longSession, remaining: { abortTransfers } }],
+			movedOut: two,
+			delete: { attempted: at, confirmed: null, retries: 0 },
+			deleteSent: [at],
+			deleteCleared: at
+		});
+	};
+
+	it("is not written when the budget lets nothing move", async () => {
+		const h = rig([released(0)]);
+		repoStays(h);
+		archiveReads(h);
+		await expect(h.call({ action: "abort", ...ARGS })).rejects.toThrow(/abortTransfers/);
+		expect(manual(h)).not.toContain(LATE_LINE);
+	});
+
+	it("is not written again by a retry after a transfer with no answer", async () => {
+		const h = rig([released(3)]);
+		repoStays(h);
+		archiveReads(h);
+		fn(h.github.transferNode).mockRejectedValue(await noAnswer());
+		await expect(h.call({ action: "abort", ...ARGS })).rejects.toThrow();
+		h.clock.t += 10 * MINUTE;
+		await expect(h.call({ action: "abort", ...ARGS })).rejects.toThrow();
+		expect(count(manual(h), LATE_LINE)).toBe(1);
+	});
+});
+
+describe("a refused DELETE whose entry cannot be taken off", () => {
+	it("still reports GitHub's answer", async () => {
+		const h = rig([chainFixture()]);
+		repoStays(h);
+		const refused = await realError(answerWith(422));
+		fn(h.github.repoDelete).mockImplementation(async () => {
+			vi.spyOn(h.store, "write").mockImplementationOnce(() => {
+				throw new Error("disk full");
+			});
+			throw refused;
+		});
+		const errors = vi.spyOn(console, "error").mockImplementation(() => {});
+		await reserve(h);
+		await expect(deleteCall(h)).rejects.toThrow(/the delete failed \(.*status 422/);
+		errors.mockRestore();
+		expect(chainOf(h).deleteSent).toHaveLength(1);
+	});
+});
+
+describe("transfer entries", () => {
+	it("an entry older than 10 minutes is dropped when another is saved", () => {
+		const chain = { transfers: { "node-old": iso(T0 - 10 * MINUTE), "node-new": iso(T0 - MINUTE) } } as unknown as ChainRecord;
+		expect(Object.keys(withTransfer(chain, "node-9", iso(T0)).chain.transfers!).sort()).toEqual(["node-9", "node-new"]);
 	});
 });

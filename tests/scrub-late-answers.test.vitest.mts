@@ -102,7 +102,7 @@ describe("deleteSent: one entry per DELETE that is not settled", () => {
 			fullName === "example-org/repo" && !sent ? { id: 11, fullName } : undefined
 		);
 		fn(h.github.ownerRepoList).mockImplementation(async () => (sent ? [] : [{ id: 11, fullName: "example-org/repo" }]));
-		await reserveAndDelete(h).catch(() => undefined);
+		await reserveAndDelete(h);
 		const chain = chainOf(h);
 		expect(chain.delete.confirmed).not.toBeNull();
 		expect(chain.deleteSent).toEqual([chain.delete.attempted]);
@@ -139,7 +139,7 @@ describe("abort and repo_create wait for an open DELETE", () => {
 			chains: [chainFixture({ phase: "deleted", delete: { attempted: first, confirmed: second }, deleteSent: [first, second] })]
 		});
 		await expect(h.call({ action: "repo_create", ...ARGS })).rejects.toThrow(
-			/^2 deletes of example-org\/repo were sent, and at least one got no answer \(last at .*\)\. The repo is gone, but the other one can still arrive, and it goes by name\. Nothing was created\./
+			/^2 deletes of example-org\/repo were sent without GitHub confirming them \(last at .*\)\. The repo is gone, but one of them can still arrive, and it goes by name\. Nothing was created\./
 		);
 		expect(fn(h.github.repoCreate)).not.toHaveBeenCalled();
 	});
@@ -162,7 +162,7 @@ describe("a transfer without an answer holds the delete for 10 minutes", () => {
 	it("the delete reserve refuses, naming the time it waits until", async () => {
 		const h = harness({ chains: [chainFixture({ transfers: { "node-9": sentAt } })] });
 		await expect(h.call({ action: "reserve", kind: "delete", owner: "example-org", repo: "repo", ...ARGS })).rejects.toThrow(
-			`A transfer of an issue was sent at ${sentAt} and got no answer. The delete waits until ${iso(T0 - MINUTE + 10 * MINUTE)}. Nothing was deleted. Nothing was reserved.`
+			`A transfer of an issue of example-org/repo was sent at ${sentAt} and got no answer. It can still arrive. Run this again after ${iso(T0 - MINUTE + 10 * MINUTE)}. Nothing was reserved.`
 		);
 		expect(h.readState().reservation).toBeNull();
 	});
@@ -177,14 +177,14 @@ describe("a transfer without an answer holds the delete for 10 minutes", () => {
 	it("a time in the future counts as open", async () => {
 		const h = harness({ chains: [chainFixture({ transfers: { "node-9": iso(T0 + 30 * MINUTE) } })] });
 		await expect(h.call({ action: "reserve", kind: "delete", owner: "example-org", repo: "repo", ...ARGS })).rejects.toThrow(
-			/got no answer\. The delete waits until/
+			/got no answer\. It can still arrive\. Run this again after/
 		);
 	});
 
 	it("a batch draw refuses the same way and the item stays ready", async () => {
 		const h = harness({ chains: [chainFixture({ transfers: { "node-9": sentAt } })], grants: [grantFixture()] });
 		await expect(h.call({ action: "batch_draw", grantId: "grant-1", owner: "example-org", repo: "repo", ...ARGS })).rejects.toThrow(
-			/got no answer\. The delete waits until/
+			/got no answer\. It can still arrive\. Run this again after/
 		);
 		expect(h.readState().grants[0]!.items[0]!.status).toBe("ready");
 		expect(fn(h.github.repoDelete)).not.toHaveBeenCalled();
@@ -209,5 +209,27 @@ describe("cancel after the code was used", () => {
 		expect(reservation.spentAt).toBeUndefined();
 		const plain = (await h.call({ action: "cancel", reservationId: reservation.id, ...ARGS })) as { note?: string };
 		expect(plain.note).toBeUndefined();
+	});
+
+	it("while the DELETE is out, the note says it isn't stopped", async () => {
+		const h = harness({ chains: [chainFixture()] });
+		let reached: () => void = () => {};
+		let finish: () => void = () => {};
+		const entered = new Promise<void>((resolve) => (reached = resolve));
+		fn(h.github.repoDelete).mockImplementation(
+			() =>
+				new Promise<void>((resolve) => {
+					finish = resolve;
+					reached();
+				})
+		);
+		await h.call({ action: "reserve", kind: "delete", owner: "example-org", repo: "repo", ...ARGS });
+		const id = h.readState().reservation!.id;
+		const running = h.call({ action: "repo_delete", reservationId: id, otp: "123456", ...ARGS }).catch((err: unknown) => err);
+		await entered;
+		const cancelled = (await h.call({ action: "cancel", reservationId: id, ...ARGS })) as { note?: string };
+		expect(cancelled.note).toBe("Its code was already used. A delete that was already sent isn't stopped by this.");
+		finish();
+		await running;
 	});
 });

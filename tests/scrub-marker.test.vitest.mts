@@ -517,7 +517,7 @@ describe("failures (#384)", () => {
 
 	it("11: a 403 gets no second attempt, actions wait for the pause, and session_status says behind with the reason", async () => {
 		const gh = fakeMarker();
-		gh.plans.put.push({ error: failure(403) });
+		gh.plans.put.push({ error: Object.assign(failure(403), { response: { status: 403 } }) });
 		const h = rig(one(), gh);
 		await sync(h);
 		expect(gh.puts).toHaveLength(1);
