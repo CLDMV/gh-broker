@@ -16,7 +16,8 @@
 /**
  * What the broker knows about requests that may still be on their way: DELETEs that got no
  * answer (`deleteSent`, `deleteCleared`) and transfers that were sent and not yet recorded
- * (`transfers`). Pure helpers over a chain record; the texts that name times live here too,
+ * (`transfers`). `unanswered` is the one answer to "what is still open"; every action and every
+ * root command that depends on such a request asks it. The texts that name times live here too,
  * so the daemon and the CLI say the same thing.
  */
 
@@ -27,31 +28,114 @@ export const TEN_MINUTES_MS = 10 * 60_000;
 /** How long after the last unanswered DELETE root waits before releasing it. */
 export const DAY_MS = 24 * 3_600_000;
 
-const time = (iso: string): number => Date.parse(iso);
+const time = (stamp: string): number => Date.parse(stamp);
+const isoOf = (ms: number): string => new Date(ms).toISOString();
 
-/** The DELETEs sent for the chain that nobody has released: later than `deleteCleared`, oldest first. */
-export function openDeletes(chain: Pick<ChainRecord, "deleteSent" | "deleteCleared">): string[] {
-	const cleared = chain.deleteCleared === undefined ? Number.NEGATIVE_INFINITY : time(chain.deleteCleared);
-	return (chain.deleteSent ?? []).filter((at) => time(at) > cleared).sort((a, b) => time(a) - time(b));
+/** The part of a chain record that says what is still on its way. */
+type Requests = Pick<ChainRecord, "movedOut" | "transfers" | "deleteSent" | "deleteCleared">;
+
+/** A move of an issue that got no answer and can still arrive. */
+export interface OpenMove {
+	nodeId: string;
+	/** The issue's original number, when the chain has a record for the node. */
+	number: number | undefined;
+	at: string;
+	/** From this time on, seeing the old state is proof enough. */
+	until: number;
 }
 
-/** The time a day after the last open DELETE, which is when root may release it. */
-export function releaseTime(open: string[]): number {
-	const last = open.at(-1);
-	return last === undefined ? 0 : time(last) + DAY_MS;
+/** The DELETEs that are not settled: each can still delete whatever repo has the name. */
+export interface OpenDeletes {
+	/** The times they were sent, oldest first. */
+	sent: string[];
+	first: string;
+	last: string;
+	/** When root may release them: a day after the last. */
+	release: number;
+	/** Set while the last one is younger than 10 minutes: until when. */
+	recent: number | undefined;
 }
 
-/** The transfers still open at `now`: sent less than 10 minutes ago, or sent in the future (a clock that went back). */
-export function openTransfers(chain: Pick<ChainRecord, "transfers">, now: number): Array<{ nodeId: string; at: string }> {
-	return Object.entries(chain.transfers ?? {})
-		.filter(([, at]) => now < time(at) + TEN_MINUTES_MS)
-		.map(([nodeId, at]) => ({ nodeId, at }))
+export interface Unanswered {
+	move?: OpenMove;
+	deletes?: OpenDeletes;
+}
+
+/**
+ * What is still unanswered for the chain: `about` an issue's original number, only a move of that
+ * issue; about the repo, a move of any issue (the last one sent) and the DELETEs. A move is open
+ * for 10 minutes after it was sent (or longer, when the clock went back), and no longer once the
+ * record shows the issue back. A DELETE is open until it is confirmed or released.
+ */
+export function unanswered(chain: Requests, about: number | "repo", now: number): Unanswered {
+	const moves = Object.entries(chain.transfers ?? {})
+		.map(([nodeId, at]) => {
+			const record = chain.movedOut[`pending:${nodeId}`] ?? chain.movedOut[nodeId];
+			return { nodeId, at, number: record?.originalNumber, resolution: record?.resolution, until: time(at) + TEN_MINUTES_MS };
+		})
+		// Seeing the new state settles a move at once: an issue recorded as back has arrived.
+		.filter((m) => now < m.until && m.resolution !== "transferred-back" && m.resolution !== "returned")
+		.filter((m) => about === "repo" || m.number === about)
 		.sort((a, b) => time(a.at) - time(b.at));
+	const last = moves.at(-1);
+	const found: Unanswered = {};
+	if (last) found.move = { nodeId: last.nodeId, number: last.number, at: last.at, until: last.until };
+	if (about !== "repo") return found;
+	const cleared = chain.deleteCleared === undefined ? Number.NEGATIVE_INFINITY : time(chain.deleteCleared);
+	const sent = (chain.deleteSent ?? []).filter((at) => time(at) > cleared).sort((a, b) => time(a) - time(b));
+	const latest = sent.at(-1);
+	if (latest !== undefined)
+		found.deletes = {
+			sent,
+			first: sent[0]!,
+			last: latest,
+			release: time(latest) + DAY_MS,
+			recent: now < time(latest) + TEN_MINUTES_MS ? time(latest) + TEN_MINUTES_MS : undefined
+		};
+	return found;
 }
 
-/** The chain with `transfers[nodeId]` set to `at`, and the entry it replaced. */
+/** The refusal for anything that waits on a move with no answer, or undefined when nothing does. `tail` says what did not happen. */
+export function moveWaits(
+	chain: Requests & Pick<ChainRecord, "oldName">,
+	about: number | "repo",
+	now: number,
+	tail: string
+): string | undefined {
+	const move = unanswered(chain, about, now).move;
+	if (!move) return undefined;
+	const issue = move.number === undefined ? "an issue" : `issue #${move.number}`;
+	return `A transfer of ${issue} of ${chain.oldName} was sent at ${move.at} and got no answer. It can still arrive. Run this again after ${isoOf(move.until)}. ${tail}`;
+}
+
+/** The step only root can take for DELETEs that are not settled. */
+export function askRootForDelete(chain: Pick<ChainRecord, "oldName">, deletes: OpenDeletes): string {
+	return `Ask root to check it after ${isoOf(deletes.release)}: sudo gh-broker scrub resolve ${chain.oldName} delete.`;
+}
+
+const restorePlace = (chain: Pick<ChainRecord, "ownerType">): string =>
+	chain.ownerType === "User"
+		? "under your Settings, Repositories, Deleted repositories"
+		: "under the organization's Settings, Deleted repositories";
+
+/**
+ * The repo is gone and this chain never sent a DELETE: one an earlier scrub of the name sent has
+ * finished. Nothing in this chain can confirm it, so the ways out are a restore or `retire`.
+ * Undefined when that is not the case. The caller has seen that the repo is gone.
+ */
+export function goneByEarlierDelete(
+	chain: Requests & Pick<ChainRecord, "oldName" | "ownerType" | "delete">,
+	now: number
+): string | undefined {
+	const deletes = unanswered(chain, "repo", now).deletes;
+	if (!deletes || chain.delete.attempted !== null) return undefined;
+	return `${chain.oldName} is gone: a delete that an earlier scrub of it sent at ${deletes.first} has finished. This chain cannot confirm it, and no issue can be moved back. The issues already in the holding repo stay there. Restore the repo within 90 days ${restorePlace(chain)} and run this again, or ask root to end this chain: sudo gh-broker scrub retire ${chain.oldName}.`;
+}
+
+/** The chain with `transfers[nodeId]` set to `at` and entries that are no longer open dropped, and the entry it replaced. */
 export function withTransfer(chain: ChainRecord, nodeId: string, at: string): { chain: ChainRecord; previous: string | undefined } {
-	return { chain: { ...chain, transfers: { ...chain.transfers, [nodeId]: at } }, previous: chain.transfers?.[nodeId] };
+	const rest = Object.fromEntries(Object.entries(chain.transfers ?? {}).filter(([, sent]) => time(at) < time(sent) + TEN_MINUTES_MS));
+	return { chain: { ...chain, transfers: { ...rest, [nodeId]: at } }, previous: chain.transfers?.[nodeId] };
 }
 
 /** The chain with `transfers[nodeId]` put back to `previous`, or taken out when there was none. */
@@ -88,10 +172,6 @@ export function afterConfirm(chain: ChainRecord, answered: boolean): ChainRecord
 
 /** The `manual.md` line for a repo that may still be deleted late: what happened, and where to restore it (GitHub keeps it 90 days). */
 export function lateDeleteLine(chain: ChainRecord, afterCreate: boolean): string {
-	const first = openDeletes(chain)[0] ?? chain.deleteSent?.[0] ?? "?";
-	const where =
-		chain.ownerType === "User"
-			? "under your Settings, Repositories, Deleted repositories"
-			: "under the organization's Settings, Deleted repositories";
-	return `A delete of ${chain.oldName} was sent at ${first} and was never confirmed by its answer. If the repo disappears without anyone deleting it, that request finished late. Restore it within 90 days ${where}. The issues' texts: sudo gh-broker scrub show-archive ${chain.oldName}. They are deleted 90 days after the scrub ends.${afterCreate ? " Restore the one that was deleted last. The other one of that name is the repo that was scrubbed." : ""}`;
+	const first = unanswered(chain, "repo", 0).deletes?.first ?? chain.deleteSent?.[0] ?? "?";
+	return `A delete of ${chain.oldName} was sent at ${first} and was never confirmed by its answer. If the repo disappears without anyone deleting it, that request finished late. Restore it within 90 days ${restorePlace(chain)}. The issues' texts: sudo gh-broker scrub show-archive ${chain.oldName}. They are deleted 90 days after the scrub ends.${afterCreate ? " Restore the one that was deleted last. The other one of that name is the repo that was scrubbed." : ""}`;
 }
