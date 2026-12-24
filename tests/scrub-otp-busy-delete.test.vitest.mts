@@ -60,6 +60,7 @@ const READ_SET = (over: Record<string, unknown> = {}) => ({
 });
 
 const SNAPSHOT = {
+	format: 1,
 	takenAt: iso(T0),
 	kinds: { labels: [] },
 	issueState: {},
