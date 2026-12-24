@@ -521,6 +521,22 @@ describe("planSecretsPath", () => {
 			).toThrow(`is under ${d}, which the service doesn't see`);
 	});
 
+	it("an empty secrets.path in the new config is no path: the one in force is written", () => {
+		const planned = planInstallSecretsPath({
+			current: null,
+			merged: { secrets: { path: "" } },
+			printed: oldPath,
+			configPath: CONFIG,
+			readExisting: () => ({}),
+			placeOf: () => oldPath,
+			service: { uid: ME, gid: GID },
+			trustedUid: ME,
+			hidden: []
+		});
+		expect(planned.path).toBe(oldPath);
+		expect(planned.place).toBe(oldPath);
+	});
+
 	describe("the place is checked before any stop that prints a command", () => {
 		it("file in force, a named path the service can't see: the place stops it, with no cp line", () => {
 			writeFileSync(oldPath, '{"a": "x"}');
