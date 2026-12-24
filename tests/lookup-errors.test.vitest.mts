@@ -204,4 +204,13 @@ describe("/proc that can't be read", () => {
 		expect(warn).toHaveBeenCalledTimes(1);
 		expect(warn.mock.calls[0]![0]).toMatch(/\(EISDIR\), so Claude config folders/);
 	});
+
+	it("passes over a process that ends while it is read", () => {
+		const warn = vi.fn();
+		const gone = (): never => {
+			throw Object.assign(new Error("ESRCH: no such process"), { code: "ESRCH" });
+		};
+		expect(sessionConfigFolders(uid, { warn, fs: { readdirSync: () => ["1"], statSync: () => ({ uid }), readHead: gone } })).toEqual([]);
+		expect(warn).not.toHaveBeenCalled();
+	});
 });
