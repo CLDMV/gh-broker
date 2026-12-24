@@ -265,6 +265,7 @@ export interface ScrubGithub {
 		closedAt: string | null;
 		labels: string[];
 		comments: Array<{ id: number; author: string; body: string; createdAt: string }>;
+		author?: string;
 	}>;
 	/** One issue's lightweight metadata (design #291 §4c, placeholder_delete): its numeric
 	 * id, comment count, user content edit count and creation time. */
@@ -1542,6 +1543,7 @@ async function issueArchiveOf(
 	closedAt: string | null;
 	labels: string[];
 	comments: ArchivedComment[];
+	author?: string;
 }> {
 	const url = `https://github.com/${owner}/${repo}/issues/${number}`;
 	const commentsRoute = "GET /repos/{owner}/{repo}/issues/{issue_number}/comments";
@@ -1622,7 +1624,9 @@ async function issueArchiveOf(
 			chosen = second;
 		}
 		const data = chosen.data;
+		const author = recordOf(data.user)?.login;
 		return {
+			...(typeof author === "string" && author !== "" ? { author } : {}),
 			nodeId: chosen.node,
 			number: data.number,
 			title: data.title,

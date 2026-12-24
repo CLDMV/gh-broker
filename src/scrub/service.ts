@@ -117,6 +117,16 @@ import { PACKAGE_NAME_MAX } from "../core/verbs/npm-registry.ts";
 import { answerStatus, errMessage, errStatus, isRecord, isRecordArray } from "./narrow.ts";
 import { cleanHaltText, escapeText, UPSTREAM_LIMIT } from "../escape-text.ts";
 import { shellQuote } from "../shell-quote.ts";
+import {
+	afterConfirm,
+	lateDeleteLine,
+	openDeletes,
+	openTransfers,
+	releaseTime,
+	withoutOwnDelete,
+	withoutTransfer,
+	withTransfer
+} from "./unanswered.ts";
 
 /**
  * A refusal the scrub dispatcher produced. `scrub` carries the audit context (design #291
@@ -1024,6 +1034,12 @@ export class ScrubService implements ScrubVerbs {
 	 */
 	private async pruneRetention(): Promise<void> {
 		let pruned: Array<{ scrubId: string; chain: string }>;
+		// The chains that sent a DELETE nobody settled are kept 90 days, not 30: the audit line says which.
+		const before = this.store.read();
+		const lateDelete = new Set<string>();
+		if (before.ok)
+			for (const [id, scrub] of Object.entries(before.state.scrubs))
+				for (const c of scrub.chains) if ((c.deleteSent ?? []).length > 0) lateDelete.add(`${id}:${c.oldName}`);
 		try {
 			pruned = await this.store.prune();
 		} catch (err) {
@@ -1035,7 +1051,7 @@ export class ScrubService implements ScrubVerbs {
 				tool: SCRUB_TOOL,
 				decision: "custom",
 				ok: true,
-				detail: `scrub chain ${p.chain} passed its 30-day retention — pruned with its archive`,
+				detail: `scrub chain ${p.chain} passed its ${lateDelete.has(`${p.scrubId}:${p.chain}`) ? "90" : "30"}-day retention — pruned with its archive`,
 				scrub: { action: "prune", scrubId: p.scrubId, chain: p.chain }
 			});
 	}
@@ -1659,11 +1675,18 @@ export class ScrubService implements ScrubVerbs {
 							scrub: { action: "reserve", target: fullName }
 						});
 					if (chain2.delete.attempted === null || chain2.delete.confirmed !== null) return;
-					this.writeChain(state, scrub.scrubId, {
-						...chain2,
-						phase: "deleted",
-						delete: { attempted: chain2.delete.attempted, confirmed: iso(this.now()), retries: chain2.delete.retries }
-					});
+					this.writeChain(
+						state,
+						scrub.scrubId,
+						afterConfirm(
+							{
+								...chain2,
+								phase: "deleted",
+								delete: { attempted: chain2.delete.attempted, confirmed: iso(this.now()), retries: chain2.delete.retries }
+							},
+							false
+						)
+					);
 				});
 				throw new ScrubRefusal(
 					"the delete landed while its record was still attempted — the crash recovery confirmed it (the old id is absent from the owner's complete repo list); before treating this as final, check the original wasn't transferred. The next step is repo_create. Nothing was reserved.",
@@ -1744,6 +1767,8 @@ export class ScrubService implements ScrubVerbs {
 					`${unresolvedTransfers.length} transfer record(s) are still unresolved — run issue_transfer_out (or abort) to adopt them before the delete. Nothing was reserved.`,
 					{ scrub: context }
 				);
+			const waiting = openTransfers(chain, this.now())[0];
+			if (waiting) throw new ScrubRefusal(`${this.openTransferText(chain, waiting)} Nothing was reserved.`, { scrub: context });
 			if (this.oldSnapshot(chain)) throw new ScrubRefusal(this.oldSnapshotText(fullName), { scrub: context });
 		}
 		// npm_ack: the packages argument and the registry check (design #291 §6).
@@ -1785,6 +1810,8 @@ export class ScrubService implements ScrubVerbs {
 		let provenance = false;
 		let npmNote: string | undefined;
 		let issueCount = 0;
+		let recordedBefore = 0;
+		let holdingBefore = 0;
 		if (kind === "delete") {
 			// The npm-provenance state and the live issue count, read by the broker (§5's
 			// checks 3 and 5 consume them; the reserve result shows the count). Issues left
@@ -1799,6 +1826,11 @@ export class ScrubService implements ScrubVerbs {
 					`the repo still has ${issueCount} issue(s) — transfer them out (issue_transfer_out) before the delete. Nothing was reserved.`,
 					{ scrub: context }
 				);
+			// Holding must not have more issues than the scrub recorded: one may be a transfer that finished late.
+			recordedBefore = this.recordedInHolding(scrub);
+			holdingBefore = await this.readOrRefuse("the holding repo's issue count", { scrub: context }, () => github.holdingIssues());
+			if (holdingBefore > recordedBefore)
+				throw new ScrubRefusal(`${this.holdingExtraText(holdingBefore, recordedBefore, chain)} Nothing was reserved.`, { scrub: context });
 		}
 		// The destruction set, read by the broker.
 		let destruction: DestructionSet;
@@ -1838,6 +1870,11 @@ export class ScrubService implements ScrubVerbs {
 			this.refuseClosedSession(chain2, context, "Nothing was reserved.");
 			if (kind === "npm_ack" && ackLive !== undefined && ackCovers(chain2.npmAck, ackLive))
 				throw new ScrubRefusal(`the npm ack at ${fullName} is already recorded. Nothing was reserved.`, { scrub: context });
+			if (kind === "delete") {
+				const recorded = Math.max(recordedBefore, this.recordedInHolding(scrub2));
+				if (holdingBefore > recorded)
+					throw new ScrubRefusal(`${this.holdingExtraText(holdingBefore, recorded, chain2)} Nothing was reserved.`, { scrub: context });
+			}
 			const createdAt = nextStepBoundary(now);
 			const connection = caller.connection;
 			if (!connection) throw new ScrubRefusal("reserve runs on the caller's own connection — it is not connected", { scrub: context });
@@ -3010,6 +3047,11 @@ export class ScrubService implements ScrubVerbs {
 			if (unresolved.length > 0) return await bucket4(`${unresolved.length} transfer record(s) are still unresolved at ${item.name}`);
 			const issues = await drawRead("the repo's issues", () => github.allIssues(item.name));
 			if (issues.count > 0) return await bucket4(`${item.name} still has at least ${issues.count} issue(s)`);
+			// Holding must not hold more than the scrub recorded (#408): the item stays ready, nothing is halted.
+			const holdingCount = await drawRead("the holding repo's issue count", () => github.holdingIssues());
+			const recordedCount = this.recordedInHolding(pre.state.scrubs[grant.scrubId]);
+			if (holdingCount > recordedCount)
+				throw new ScrubRefusal(`${this.holdingExtraText(holdingCount, recordedCount, chain)} The item stays ready.`, { scrub: context });
 			const provWhy = this.provenanceRefusal(
 				await drawRead("the npm provenance", () => github.npmProvenance(item.name)),
 				item.name,
@@ -3070,6 +3112,8 @@ export class ScrubService implements ScrubVerbs {
 		}
 		// The write slot is taken before the item is marked drawn, so the wait can't use the item up.
 		if (grant.step === "delete") await this.pacer.acquire();
+		// A delete draw takes the repo's one running slot in the section that marks the item drawn, and is
+		// refused there, with the item still ready, when something else is running.
 		// ---- The CAS: ready → drawn under the store mutex, durably before any upstream
 		// call. Two concurrent draws of one item run the step once.
 		let release: (() => void) | undefined;
@@ -3111,6 +3155,11 @@ export class ScrubService implements ScrubVerbs {
 			sameGround(state);
 			// A session can run out on the clock alone during the reads, which changes no record.
 			requireSession(state, chainNow);
+			if (grant.step === "delete" && chainNow) {
+				const openTransfer = openTransfers(chainNow, this.now())[0];
+				if (openTransfer)
+					throw new ScrubRefusal(`${this.openTransferText(chainNow, openTransfer)} The item stays ready.`, { scrub: context });
+			}
 			this.store.write({
 				...state,
 				grants: state.grants.map((g) =>
@@ -3147,9 +3196,9 @@ export class ScrubService implements ScrubVerbs {
 		const { grantId } = grant;
 		const fullName = item.name;
 		// The crash point (design #291 §9): between the `drawn` record and the step.
-		await crashPoint("batch-drawn");
 		// ---- The step runs (§3c): the per-step action's body, with no code.
 		try {
+			await crashPoint("batch-drawn");
 			if (grant.step === "open" && openReads) return await this.drawOpenStep(grant, item, caller, context, identity, openReads);
 			if (grant.step === "delete") {
 				if (!chain) throw new ScrubRefusal(`no chain of scrub ${grant.scrubId} at ${item.name} for the delete`, { scrub: context });
@@ -3236,6 +3285,7 @@ export class ScrubService implements ScrubVerbs {
 				npmProvenance: item.npmProvenance,
 				npmAck: null,
 				delete: { attempted: null, confirmed: null },
+				...this.takenOverDeletes(state, item.id, item.name),
 				create: { attempted: null, confirmed: null },
 				movedOut: {},
 				rebuilt: {},
@@ -3407,6 +3457,11 @@ export class ScrubService implements ScrubVerbs {
 			return fail(`the live repo is not the ${idWord} id ${a.repoId} anymore — the TOCTOU re-check refuses the delete`);
 		const tocIssues = await lastRead("the repo's issues", () => github.allIssues(fullName));
 		if (tocIssues.count > 0) return fail("the repo gained issue(s) since the checks — the TOCTOU re-check refuses the delete");
+		const recordedBefore = await this.store.run(() => {
+			const scrubNow = this.mustRead().scrubs[a.start.scrub.scrubId];
+			return scrubNow ? this.recordedInHolding(scrubNow) : 0;
+		});
+		const holdingNow = await lastRead("the holding repo's issue count", () => github.holdingIssues());
 		const tocMax = await lastRead("the repo's highest number", () => github.maxIssueNumber(fullName));
 		if (tocMax > a.maxNumber)
 			return fail(`the repo's highest number grew to ${tocMax} since the reserve — the TOCTOU re-check refuses the delete`);
@@ -3453,6 +3508,10 @@ export class ScrubService implements ScrubVerbs {
 				return refuseSave(
 					`${unresolved.length} transfer record(s) are still unresolved — run issue_transfer_out (or abort) to adopt them before the delete`
 				);
+			const openTransfer = openTransfers(chain2, this.now())[0];
+			if (openTransfer) return refuseSave(this.openTransferText(chain2, openTransfer));
+			const recordedSave = Math.max(recordedBefore, this.recordedInHolding(scrub2));
+			if (holdingNow > recordedSave) return refuseSave(this.holdingExtraText(holdingNow, recordedSave, chain2));
 			if (chain2.delete.attempted !== a.saw)
 				return refuseSave("the chain's delete is already attempted — the attempted write refuses a second record");
 			if (!this.startSessionLive(state, chain2, a.start.session)) {
@@ -3471,7 +3530,11 @@ export class ScrubService implements ScrubVerbs {
 							...scrub2,
 							chains: scrub2.chains.map((c) =>
 								this.isLiveChain(c) && c.oldId === chain2.oldId
-									? { ...c, delete: { attempted, confirmed: c.delete.confirmed, retries } }
+									? {
+											...c,
+											delete: { attempted, confirmed: c.delete.confirmed, retries },
+											deleteSent: [...(c.deleteSent ?? []), attempted]
+										}
 									: c
 							)
 						}
@@ -3509,6 +3572,9 @@ export class ScrubService implements ScrubVerbs {
 			await github.repoDelete(dest.fullName);
 		} catch (err) {
 			deleteFailed = { err };
+			// GitHub clearly refused it (404, 422, 429, a rate-limit 403): nothing was written, so its entry goes at once.
+			// `attempted` stays for the retry.
+			if (this.isRefundable(err)) await this.patchChain(a.start.scrub.scrubId, a.repoId, (c) => withoutOwnDelete(c, sent.attempted));
 			// A 404 on the DELETE is NOT confirmation on its own: the record confirms only when the repo
 			// with the old id is really gone. A follow-up read that fails settles nothing.
 			const gone = await (async () => {
@@ -3574,11 +3640,14 @@ export class ScrubService implements ScrubVerbs {
 							...scrub2,
 							chains: scrub2.chains.map((c) =>
 								this.isLiveChain(c) && c.oldId === chain2.oldId
-									? {
-											...c,
-											phase: "deleted",
-											delete: { attempted: c.delete.attempted, confirmed: iso(this.now()), retries: c.delete.retries }
-										}
+									? afterConfirm(
+											{
+												...c,
+												phase: "deleted",
+												delete: { attempted: c.delete.attempted, confirmed: iso(this.now()), retries: c.delete.retries }
+											},
+											deleteFailed === undefined
+										)
 									: c
 							)
 						}
@@ -3721,7 +3790,8 @@ export class ScrubService implements ScrubVerbs {
 					kind: r.kind,
 					repo: `${r.owner}/${r.repo}`,
 					slotHeldUntil: r.expiresAt,
-					cooldownUntil: iso(cooldownUntil)
+					cooldownUntil: iso(cooldownUntil),
+					...(r.spentAt !== undefined ? { note: "Its code was already used. A delete that was already sent isn't stopped by this." } : {})
 				},
 				audit
 			};
@@ -4231,6 +4301,7 @@ export class ScrubService implements ScrubVerbs {
 							destructionSet: r2.destructionSet,
 							npmAck: null,
 							delete: { attempted: null, confirmed: null },
+							...this.takenOverDeletes(state, openIdentity.id, openIdentity.fullName),
 							create: { attempted: null, confirmed: null },
 							movedOut: {},
 							rebuilt: {},
@@ -4771,6 +4842,7 @@ export class ScrubService implements ScrubVerbs {
 		const settled: Array<{ from: string; to?: string; searched?: boolean; record: ChainRecord["movedOut"][string] }> = [];
 		const unfound: Array<[string, ChainRecord["movedOut"][string]]> = [];
 		const context = { action, scrubId: scope.scrub.scrubId, chain: scope.chain.oldName, target: scope.chain.oldName };
+		const now = this.now();
 		for (const key of pendingKeys) {
 			const record = scope.chain.movedOut[key];
 			if (!record)
@@ -4792,6 +4864,14 @@ export class ScrubService implements ScrubVerbs {
 					{ scrub: { action, scrubId: scope.scrub.scrubId, chain: scope.chain.oldName, target: scope.chain.oldName } }
 				);
 			if (place.at === "old") {
+				// Seeing the old state proves nothing for 10 minutes after a request that got no answer: GitHub
+				// may still move the issue. Only a record with no entry (an older version's) drops at once.
+				const sentAt = scope.chain.transfers?.[sourceNodeId];
+				if (sentAt !== undefined && now < Date.parse(sentAt) + ScrubService.CLAIM_STALE_MS)
+					throw new ScrubRefusal(
+						`The transfer of issue #${record.originalNumber} was sent at ${sentAt} and got no answer. It is still in ${scope.chain.oldName}, but GitHub may still move it. Run this again after ${iso(Date.parse(sentAt) + ScrubService.CLAIM_STALE_MS)}.`,
+						{ scrub: { action, scrubId: scope.scrub.scrubId, chain: scope.chain.oldName, target: scope.chain.oldName } }
+					);
 				// A match: the transfer never landed, and the next transfer-out will find
 				// the issue again. Dropping is provably safe here.
 				settled.push({ from: key, record });
@@ -4844,11 +4924,14 @@ export class ScrubService implements ScrubVerbs {
 					scrub: context
 				});
 			const movedOut = { ...chain2.movedOut };
+			let settledChain: ChainRecord = chain2;
 			for (const a of settled) {
 				delete movedOut[a.from];
 				if (a.to) movedOut[a.to] = a.record;
+				// Settled, one way or the other: the request's entry is done.
+				settledChain = withoutTransfer(settledChain, a.from.slice("pending:".length));
 			}
-			this.writeChain(state, scope.scrub.scrubId, { ...chain2, movedOut });
+			this.writeChain(state, scope.scrub.scrubId, { ...settledChain, movedOut });
 		});
 	}
 
@@ -4856,7 +4939,13 @@ export class ScrubService implements ScrubVerbs {
 	 * Undo a transfer-out's pre-record and refund the op (a short section): the pre-record
 	 * exists only while the transfer is in flight, so the undo removes exactly that entry.
 	 */
-	private undoTransferRecord(start: StartScope, key: string, session: SessionRecord, budget: string): Promise<string> {
+	private undoTransferRecord(
+		start: StartScope,
+		key: string,
+		session: SessionRecord,
+		budget: string,
+		entry?: { nodeId: string; previous: string | undefined }
+	): Promise<string> {
 		return this.savingAfter((state) => {
 			const scrubId = start.scrub.scrubId;
 			// Round-6 H2: only the unfinished chain the action started on — a retired chain
@@ -4870,7 +4959,8 @@ export class ScrubService implements ScrubVerbs {
 			const sessions = live.sessions.map((s) =>
 				s.openedAt === session.openedAt ? { ...s, remaining: { ...s.remaining, [budget]: (s.remaining[budget] ?? 0) + 1 } } : s
 			);
-			this.writeChain(state, scrubId, { ...live, movedOut, sessions });
+			const undone = entry ? withoutTransfer(live, entry.nodeId, entry.previous) : live;
+			this.writeChain(state, scrubId, { ...undone, movedOut, sessions });
 			return REFUNDED;
 		}, refundUnsaved);
 	}
@@ -5075,7 +5165,7 @@ export class ScrubService implements ScrubVerbs {
 				: `issues back: ${was}, now among ${now}; which is which can't be told (references to ${was} break)`
 		);
 		this.writeChain(state, scope.scrub.scrubId, {
-			...chain,
+			...keys.reduce((c, k) => withoutTransfer(c, k), chain),
 			sessions: phase === "aborted" ? closeOpenSessions(chain, at) : chain.sessions,
 			movedOut,
 			retry: chain.retry?.filter((n) => !keys.includes(n)),
@@ -5084,6 +5174,166 @@ export class ScrubService implements ScrubVerbs {
 			...(phase === "aborted" ? { abortedAt: at } : {})
 		});
 		return phase !== chain.phase;
+	}
+
+	/** Change the live chain with this old id in a short section of its own. Returns false when there is none. */
+	private async patchChain(scrubId: string, oldId: number, change: (chain: ChainRecord) => ChainRecord): Promise<boolean> {
+		return this.store.run(() => this.changeChain(this.mustRead(), scrubId, oldId, change));
+	}
+
+	/** Change the live chain with this old id in the state given. False when there is none. */
+	private changeChain(state: ScrubState, scrubId: string, oldId: number, change: (chain: ChainRecord) => ChainRecord): boolean {
+		const chain = state.scrubs[scrubId]?.chains.find((c) => this.isLiveChain(c) && c.oldId === oldId);
+		if (!chain) return false;
+		this.writeChain(state, scrubId, change(chain));
+		return true;
+	}
+
+	/**
+	 * Archive one in-holding issue before it goes back into a repo a late DELETE may still hit (design #383):
+	 * the archive is read once first (a broken file stops the call with its own text), then the issue is
+	 * archived, marked `movedBack` so neither holding_delete nor the relink treats it as proof of a delete.
+	 * Only a chain that has a \`deleteSent\` needs it. Nothing is sent or spent when it fails.
+	 */
+	private async archiveBeforeMoveBack(
+		scope: { scrub: ScrubRecord; chain: ChainRecord },
+		nodeId: string,
+		original: number,
+		context: ScrubAudit
+	): Promise<void> {
+		if ((scope.chain.deleteSent ?? []).length === 0) return;
+		const identity = { scrubId: scope.scrub.scrubId, oldId: scope.chain.oldId };
+		const archiveFile = this.store.archivePath(scope.chain.oldName, identity);
+		try {
+			this.store.readArchive(scope.chain.oldName, identity);
+		} catch (err) {
+			throw new ScrubRefusal(
+				`The archive ${archiveFile} can't be read (${errMessage(err)}), so issue #${original} was not moved back. It is safe in the holding repo. Ask root to look at that file and to move it aside, not delete it: it may hold the only copy of other issues. Then run this again.`,
+				{ scrub: context }
+			);
+		}
+		const fail = (why: string): never => {
+			throw new ScrubRefusal(
+				`Issue #${original} could not be archived (${why}), so it was not moved back. A delete of ${scope.chain.oldName} was never answered, and without the archive the issue could be lost with the repo. It is safe in the holding repo. Try again.`,
+				{ scrub: context }
+			);
+		};
+		let read: Awaited<ReturnType<ScrubGithub["issueArchive"]>>;
+		try {
+			const node = await this.gh.issueNodeById(nodeId);
+			if (!node) return fail("its node was not found");
+			read = await this.gh.issueArchive(this.holdingName(), node.number);
+		} catch (err) {
+			if (err instanceof ScrubRefusal) throw err;
+			return fail(errMessage(err));
+		}
+		if (read.nodeId !== nodeId) return fail("the issue read back is not the recorded one");
+		try {
+			await this.store.run(() => {
+				this.store.appendArchive(
+					scope.chain.oldName,
+					{
+						originalNumber: original,
+						nodeId,
+						title: read.title,
+						body: read.body,
+						state: read.state,
+						createdAt: read.createdAt,
+						closedAt: read.closedAt,
+						labels: read.labels,
+						comments: read.comments,
+						archivedAt: iso(this.now()),
+						...(read.author !== undefined ? { author: read.author } : {}),
+						movedBack: true
+					},
+					identity
+				);
+			});
+		} catch (err) {
+			return fail(errMessage(err));
+		}
+	}
+
+	/**
+	 * The DELETEs a new chain takes over from chains that ended for the same old repo (same id or same name; the name
+	 * counts because a DELETE goes by name, and a repo created again has a new id). With open entries it takes the open ones
+	 * of all of them, and \`deleteCleared\` only when none is open, so a retire does not get around the stop.
+	 */
+	private takenOverDeletes(state: ScrubState, oldId: number, oldName: string): Partial<Pick<ChainRecord, "deleteSent" | "deleteCleared">> {
+		const ended = Object.values(state.scrubs)
+			.flatMap((sc) => sc.chains)
+			.filter((c) => !this.isLiveChain(c) && (c.oldId === oldId || c.oldName.toLowerCase() === oldName.toLowerCase()))
+			.filter((c) => (c.deleteSent ?? []).length > 0);
+		if (ended.length === 0) return {};
+		const open = ended.flatMap((c) => openDeletes(c)).sort();
+		if (open.length > 0) return { deleteSent: open };
+		const cleared = ended
+			.map((c) => c.deleteCleared)
+			.filter((at): at is string => at !== undefined)
+			.sort()
+			.at(-1);
+		return { deleteSent: ended.flatMap((c) => c.deleteSent ?? []).sort(), ...(cleared !== undefined ? { deleteCleared: cleared } : {}) };
+	}
+
+	/** The issues the scrub's chains have recorded as in holding: moved out and not yet back or deleted, rebuilt-pending, or pending adoption. */
+	private recordedInHolding(scrub: ScrubRecord | undefined): number {
+		let count = 0;
+		for (const chain of scrub?.chains ?? [])
+			for (const [key, record] of Object.entries(chain.movedOut))
+				if (key.startsWith("pending:") || record.resolution === "in-holding" || record.resolution === "rebuilt-pending") count++;
+		return count;
+	}
+
+	/** The refusal for a holding repo with more issues than the scrub recorded (#408): one may be a transfer that finished late. */
+	private holdingExtraText(holding: number, recorded: number, chain: ChainRecord): string {
+		const open = openDeletes(chain);
+		return `The holding repo has ${holding} issues, but only ${recorded} are recorded. One may be a transfer that finished late, so nothing was deleted. Find it in https://github.com/${this.holdingName()}/issues. Its timeline names the repo it came from. Transfer it back there, then run issue_transfer_out for that repo.${
+			open.length > 0
+				? ` A delete was sent at ${open[0]} and got no answer. Don't transfer anything back before ${iso(releaseTime(open))}.`
+				: ""
+		}`;
+	}
+
+	/** What a repo that vanished during a move back adds when a DELETE of its name never got an answer. */
+	private lateDeleteSuffix(chain: ChainRecord): string {
+		const sent = chain.deleteSent?.[0];
+		return sent === undefined
+			? ""
+			: `. A delete of ${chain.oldName} was sent at ${sent} and got no answer. It may have finished late. manual.md says how to restore the repo`;
+	}
+
+	/** Save a transfer's entry (the time it is sent) in a short section of its own, directly before the request. Returns the entry it replaced. */
+	private async markTransfer(scrubId: string, oldId: number, nodeId: string, at: string): Promise<{ previous: string | undefined }> {
+		let previous: string | undefined;
+		const done = await this.patchChain(scrubId, oldId, (c) => {
+			const marked = withTransfer(c, nodeId, at);
+			previous = marked.previous;
+			return marked.chain;
+		});
+		if (!done) throw new Error("the chain vanished before the transfer's entry was saved");
+		return { previous };
+	}
+
+	/** Put a transfer's entry back to what it was, after a refusal that proves nothing was written. */
+	private unmarkTransfer(scrubId: string, oldId: number, nodeId: string, previous: string | undefined): Promise<string> {
+		return this.savingAfter(
+			(state) => {
+				this.changeChain(state, scrubId, oldId, (c) => withoutTransfer(c, nodeId, previous));
+				return "";
+			},
+			(why) => `; the transfer's entry could not be taken back (${why})`
+		);
+	}
+
+	/** The issue number a transfer entry belongs to, for the texts ("#4"), or "an issue". */
+	private transferIssue(chain: ChainRecord, nodeId: string): string {
+		const record = chain.movedOut[`pending:${nodeId}`] ?? chain.movedOut[nodeId];
+		return record ? `issue #${record.originalNumber}` : "an issue";
+	}
+
+	/** The refusal text for a delete while a transfer is open (the delete waits for it). */
+	private openTransferText(chain: ChainRecord, entry: { nodeId: string; at: string }): string {
+		return `A transfer of ${this.transferIssue(chain, entry.nodeId)} was sent at ${entry.at} and got no answer. The delete waits until ${iso(Date.parse(entry.at) + ScrubService.CLAIM_STALE_MS)}. Nothing was deleted.`;
 	}
 
 	/** Write the section's chain back with fresh copies (a failed write leaves the state
@@ -5919,11 +6169,17 @@ export class ScrubService implements ScrubVerbs {
 		// re-read by number (a re-read could pick up a different issue).
 		await this.pacer.acquire();
 		let transferred: { nodeId: string; number: number };
+		// The request's time goes into the chain right before it is sent: a request that gets no answer
+		// may still be carried out, and the delete and the adoption wait for it.
+		const sentMark = await this.markTransfer(scope.scrub.scrubId, scope.chain.oldId, node.nodeId, iso(this.now()));
 		try {
 			transferred = await this.gh.transferIssueToHolding(node.nodeId);
 		} catch (err) {
 			if (this.isRefundable(err)) {
-				const refund = await this.undoTransferRecord(scope, `pending:${node.nodeId}`, scope.session, "transfersOut");
+				const refund = await this.undoTransferRecord(scope, `pending:${node.nodeId}`, scope.session, "transfersOut", {
+					nodeId: node.nodeId,
+					previous: sentMark.previous
+				});
 				throw new ScrubRefusal(`the transfer of #${before.lowest} failed (${errMessage(err)}) — nothing was written, and ${refund}`, {
 					scrub: context
 				});
@@ -5945,7 +6201,7 @@ export class ScrubService implements ScrubVerbs {
 			delete movedOut[`pending:${node.nodeId}`];
 			movedOut[transferred.nodeId] = recorded;
 			this.writeChain(state, scope2.scrub.scrubId, {
-				...scope2.chain,
+				...withoutTransfer(scope2.chain, node.nodeId),
 				movedOut,
 				maxNumber: Math.max(scope2.chain.maxNumber, lowest)
 			});
@@ -6056,11 +6312,18 @@ export class ScrubService implements ScrubVerbs {
 				await this.savingAnswer(`the delete landed: the old repo is gone`, (state) => {
 					const chain2 = this.resolveSentScope(state, action, scope).chain;
 					if (chain2.delete.attempted === null || chain2.delete.confirmed !== null) return;
-					this.writeChain(state, scope.scrub.scrubId, {
-						...chain2,
-						phase: "deleted",
-						delete: { attempted: chain2.delete.attempted, confirmed: iso(this.now()), retries: chain2.delete.retries }
-					});
+					this.writeChain(
+						state,
+						scope.scrub.scrubId,
+						afterConfirm(
+							{
+								...chain2,
+								phase: "deleted",
+								delete: { attempted: chain2.delete.attempted, confirmed: iso(this.now()), retries: chain2.delete.retries }
+							},
+							false
+						)
+					);
 				});
 				throw new ScrubRefusal(
 					"the delete landed while its record was still attempted — abort's check confirmed it (the old id is absent from the owner's complete repo list); before treating this as final, check the original wasn't transferred. repo_create continues",
@@ -6074,6 +6337,13 @@ export class ScrubService implements ScrubVerbs {
 				});
 			clearAttempted = true;
 		}
+		// A DELETE nobody has settled can still finish: moving an issue back now could lose it with the repo.
+		const stillOpen = openDeletes(scope.chain);
+		if (stillOpen.length > 0)
+			throw new ScrubRefusal(
+				`A delete of ${scope.chain.oldName} was sent at ${stillOpen[0]} and GitHub didn't confirm it. It can still finish, so no issue was moved back. They are safe in the holding repo. Ask root to check it after ${iso(releaseTime(stillOpen))}: sudo gh-broker scrub resolve ${scope.chain.oldName} delete. Then open a session again and run abort.`,
+				{ scrub: context }
+			);
 		// Settle any `pending:` transfer record first: abort must never transfer by a
 		// `pending:` key, and nothing downstream may see one.
 		await this.adoptPendingRecords(scope, action);
@@ -6085,6 +6355,17 @@ export class ScrubService implements ScrubVerbs {
 				`abort can't return what is left on ${chain.oldName}, and sent nothing: ${next.skipped.join("; ")}${next.retire ? retireWay(chain) : ""}`,
 				{ scrub: context }
 			);
+		// With a DELETE that was never settled, an issue still in holding is archived before it goes back. The section
+		// below checks that it is still the one to send.
+		let archivedNode: string | undefined;
+		if ((scope.chain.deleteSent ?? []).length > 0 && next.pick !== undefined && !next.back) {
+			const live = this.resolveActionScope(caller, action);
+			const record = live.chain.movedOut[next.pick];
+			if (record) {
+				await this.archiveBeforeMoveBack(live, next.pick, record.originalNumber, context);
+				archivedNode = next.pick;
+			}
+		}
 		let aborted = false;
 		let transfer: { nodeId: string; originalNumber: number } | undefined;
 		// The retry list as it was before this call, and whether GitHub already showed the issue back.
@@ -6145,6 +6426,16 @@ export class ScrubService implements ScrubVerbs {
 			if (!first)
 				throw new ScrubRefusal("the pending transfers vanished while the section ran — refusing fail closed", { scrub: sectionContext });
 			const [nodeId, record] = first;
+			if ((scope2.chain.deleteSent ?? []).length > 0) {
+				if (!next.back && archivedNode !== nodeId)
+					throw new ScrubRefusal(
+						`the issue to move back changed while #${record.originalNumber} was being archived. Nothing was moved. Run this again.`,
+						{ scrub: sectionContext }
+					);
+				// The first issue back: the line that says what to do if the repo disappears later.
+				if (!Object.values(scope2.chain.movedOut).some((v) => v.resolution === "returned"))
+					this.manualLine(scope2.scrub.scrubId, scope2.chain.oldName, lateDeleteLine(scope2.chain, false));
+			}
 			transfer = { nodeId, originalNumber: record.originalNumber };
 			const reset = clearAttempted ? { attempted: null, confirmed: null, retries: scope2.chain.delete.retries } : scope2.chain.delete;
 			if (next.back) {
@@ -6178,6 +6469,7 @@ export class ScrubService implements ScrubVerbs {
 		await this.pacer.acquire();
 		let returned: { number: number; nodeId?: string };
 		let gone = false;
+		let backMark: { previous: string | undefined } | undefined;
 		try {
 			// The destination is the live repo at the chain's recorded name, its id compared
 			// (a squatter at the name has a different id; a rename follows the redirect with
@@ -6185,10 +6477,16 @@ export class ScrubService implements ScrubVerbs {
 			const dest = await this.gh.identity(scope.chain.oldName);
 			if (!dest || dest.id !== scope.chain.oldId) {
 				gone = true;
-				throw Object.assign(new Error(`the chain's old repo (id ${scope.chain.oldId}) is gone — the transfer back has nowhere to land`), {
-					status: 404
-				});
+				throw Object.assign(
+					new Error(
+						`the chain's old repo (id ${scope.chain.oldId}) is gone — the transfer back has nowhere to land${this.lateDeleteSuffix(scope.chain)}`
+					),
+					{
+						status: 404
+					}
+				);
 			}
+			backMark = await this.markTransfer(scope.scrub.scrubId, scope.chain.oldId, transfer.nodeId, iso(this.now()));
 			returned = await this.gh.transferNode(transfer.nodeId, dest.fullName);
 		} catch (err) {
 			const refundable = this.isRefundable(err);
@@ -6201,11 +6499,15 @@ export class ScrubService implements ScrubVerbs {
 			if (refundable) {
 				// A rate limit or a missing old repo says nothing about the issue, so it isn't one to read first.
 				const unmarked = gone || this.isRateLimit(err) ? { retry: retryBefore } : undefined;
+				const marked = backMark
+					? await this.unmarkTransfer(scope.scrub.scrubId, scope.chain.oldId, transfer.nodeId, backMark.previous)
+					: "";
 				const refund = await this.refundBudget(scope, scope.session, "abortTransfers", unmarked);
-				const failure = `the transfer back of #${transfer.originalNumber} failed (${errMessage(err)}) — nothing was written, and ${refund}`;
+				const failure = `the transfer back of #${transfer.originalNumber} failed (${errMessage(err)}) — nothing was written, and ${refund}${marked}`;
 				// The steps by hand say nothing of the refund, so one that was not saved is added.
 				const unsaved = byHand !== undefined && !wasRefunded(refund) ? `\n${refund}` : "";
-				throw new ScrubRefusal(byHand !== undefined ? `${byHand}${unsaved}` : `${failure}${gone ? retireWay(scope.chain) : ""}`, {
+				// An entry that could not be taken back is said after either text.
+				throw new ScrubRefusal(byHand !== undefined ? `${byHand}${unsaved}${marked}` : `${failure}${gone ? retireWay(scope.chain) : ""}`, {
 					scrub: context
 				});
 			}
@@ -6398,6 +6700,8 @@ export class ScrubService implements ScrubVerbs {
 			return refuse(
 				`${unresolvedTransfers.length} transfer record(s) are still unresolved — run issue_transfer_out (or abort) to adopt them before the delete`
 			);
+		const waitingTransfer = openTransfers(chain, this.now())[0];
+		if (waitingTransfer) return refuse(this.openTransferText(chain, waitingTransfer));
 		// (3) The live issue count: zero, PRs excluded.
 		const issues = await this.readOrRefuse(
 			"the issue count",
@@ -6505,11 +6809,18 @@ export class ScrubService implements ScrubVerbs {
 					const chain2 = this.startedChain(state, { scrub, chain })?.chain;
 					if (!chain2) throw new ScrubRefusal("the chain vanished while the delete was looked up — nothing was saved", { scrub: context });
 					if (chain2.delete.attempted === null || chain2.delete.confirmed !== null) return;
-					this.writeChain(state, scrub.scrubId, {
-						...chain2,
-						phase: "deleted",
-						delete: { attempted: chain2.delete.attempted, confirmed: iso(this.now()), retries: chain2.delete.retries }
-					});
+					this.writeChain(
+						state,
+						scrub.scrubId,
+						afterConfirm(
+							{
+								...chain2,
+								phase: "deleted",
+								delete: { attempted: chain2.delete.attempted, confirmed: iso(this.now()), retries: chain2.delete.retries }
+							},
+							false
+						)
+					);
 				});
 				await this.voidAndRefuse(
 					r.id,
@@ -6827,16 +7138,6 @@ export class ScrubService implements ScrubVerbs {
 		const tokenHash = hashToken(token);
 		const scope = this.resolveActionScope(caller, action);
 		const context: ScrubAudit = { action, scrubId: scope.scrub.scrubId, chain: scope.chain.oldName, target: scope.chain.oldName };
-		return await this.repoCreateInner(caller, action, tokenHash, scope, context);
-	}
-
-	private async repoCreateInner(
-		caller: Caller,
-		action: string,
-		tokenHash: string,
-		scope: { scrub: ScrubRecord; chain: ChainRecord; session: SessionRecord },
-		context: ScrubAudit
-	): Promise<ScrubCallOutcome> {
 		this.requireToken(scope, tokenHash, context);
 		if (scope.chain.delete.confirmed === null)
 			throw new ScrubRefusal("the delete is not confirmed — repo_create runs once the delete is confirmed", { scrub: context });
@@ -6845,6 +7146,16 @@ export class ScrubService implements ScrubVerbs {
 		// here would reset the proven record, re-run the quieting on the live repo and
 		// rewind nextNumber, with no budget spent.
 		this.requirePhase("repo_create", scope.chain, context, " — nothing was run");
+		// A DELETE that was sent and never settled goes by name: a repo created now is the one it would hit.
+		const stillOpen = openDeletes(scope.chain);
+		if (stillOpen.length > 0) {
+			const sent = scope.chain.deleteSent?.length ?? stillOpen.length;
+			const last = stillOpen[stillOpen.length - 1];
+			throw new ScrubRefusal(
+				`${sent === 1 ? "A delete" : `${sent} deletes`} of ${scope.chain.oldName} ${sent === 1 ? "was" : "were"} sent, and ${sent === 1 ? "it" : "at least one"} got no answer (last at ${last}). The repo is gone, but ${sent === 1 ? "it" : "the other one"} can still arrive, and it goes by name. Nothing was created. The issues are safe in the holding repo. Ask root to check it after ${iso(releaseTime(stillOpen))}: sudo gh-broker scrub resolve ${scope.chain.oldName} delete. Until then, don't create a repo of that name by hand. Then open a session again and run repo_create.`,
+				{ scrub: context }
+			);
+		}
 		const identity = await this.readForOpen(
 			"repo_create",
 			context,
@@ -6886,6 +7197,8 @@ export class ScrubService implements ScrubVerbs {
 					{ scrub: sectionContext }
 				);
 			const spentSession = this.spendBudget(scope2.session, "create", sectionContext);
+			if ((scope2.chain.deleteSent ?? []).length > 0)
+				this.manualLine(scope2.scrub.scrubId, scope2.chain.oldName, lateDeleteLine(scope2.chain, true));
 			const sessions = scope2.chain.sessions.map((s) => (s === scope2.session ? spentSession : s));
 			this.writeChain(state, scope2.scrub.scrubId, {
 				...scope2.chain,
@@ -9354,6 +9667,7 @@ export class ScrubService implements ScrubVerbs {
 			throw new ScrubRefusal(`issue #${original} (node ${sourceNodeId}) is not on holding (its repo is id ${node.repoDatabaseId})`, {
 				scrub: context
 			});
+		await this.archiveBeforeMoveBack(scope, sourceNodeId, original, context);
 		const spentSession = await this.claimInAction(
 			scope,
 			caller,
@@ -9366,23 +9680,31 @@ export class ScrubService implements ScrubVerbs {
 		);
 		await this.pacer.acquire();
 		let landed: number;
+		let marked = false;
+		let markPrevious: string | undefined;
 		try {
 			// The destination is the live repo at the chain's recorded name, its id compared
 			// against the proven new id (round-3 item 4).
 			const newId = this.requireCreateDone(scope, context);
 			const dest = await this.gh.identity(scope.chain.oldName);
 			if (!dest || dest.id !== newId)
-				throw Object.assign(new Error(`the recreated repo (id ${newId}) is gone — the transfer back has nowhere to land`), {
-					status: 404
-				});
+				throw Object.assign(
+					new Error(
+						`the recreated repo (id ${newId}) is gone — the transfer back has nowhere to land${this.lateDeleteSuffix(scope.chain)}`
+					),
+					{ status: 404 }
+				);
+			markPrevious = (await this.markTransfer(scope.scrub.scrubId, scope.chain.oldId, sourceNodeId, iso(this.now()))).previous;
+			marked = true;
 			const transferred = await this.gh.transferNode(sourceNodeId, dest.fullName);
 			landed = transferred.number;
 		} catch (err) {
 			if (this.isRefundable(err)) {
+				const unmarked = marked ? await this.unmarkTransfer(scope.scrub.scrubId, scope.chain.oldId, sourceNodeId, markPrevious) : "";
 				const claim = await this.releaseClaim(scope, caller, action);
 				const refund = await this.refundBudget(scope, spentSession, "transfersBack");
 				throw new ScrubRefusal(
-					`the transfer back of #${original} failed (${errMessage(err)}) — nothing was written, and ${refund}${claim}`,
+					`the transfer back of #${original} failed (${errMessage(err)}) — nothing was written, and ${refund}${claim}${unmarked}`,
 					{
 						scrub: context
 					}
@@ -9428,7 +9750,13 @@ export class ScrubService implements ScrubVerbs {
 			const phase = advance({ ...scope2.chain, movedOut, nextNumber, claim: null }).phase;
 			writtenPhase = phase;
 			this.manualLine(scope.scrub.scrubId, scope.chain.oldName, `issue #${original} landed as #${landed}`);
-			this.writeChain(state, scope2.scrub.scrubId, { ...scope2.chain, movedOut, nextNumber, phase, claim: null });
+			this.writeChain(state, scope2.scrub.scrubId, {
+				...withoutTransfer(scope2.chain, sourceNodeId),
+				movedOut,
+				nextNumber,
+				phase,
+				claim: null
+			});
 		});
 		return { result: { transferred: original, landed, phase: writtenPhase }, audit: context };
 	}
@@ -9906,7 +10234,7 @@ export class ScrubService implements ScrubVerbs {
 			// an older name-keyed archive, or another scrub's, never counts.
 			const archived = this.store
 				.readArchive(scope.chain.oldName, { scrubId: scope.scrub.scrubId, oldId: scope.chain.oldId })
-				?.issues.some((i) => i.nodeId === node);
+				?.issues.some((i) => i.nodeId === node && i.movedBack !== true);
 			if (archived) {
 				let phase: ChainPhase = scope.chain.phase;
 				await this.store.run(() => {
@@ -10134,7 +10462,7 @@ export class ScrubService implements ScrubVerbs {
 			// This scrub's own archive for this old repo id, and this original's node (the record's key).
 			const archived = this.store
 				.readArchive(scope.chain.oldName, { scrubId: scope.scrub.scrubId, oldId: scope.chain.oldId })
-				?.issues.find((i) => i.nodeId === found[0]);
+				?.issues.find((i) => i.nodeId === found[0] && i.movedBack !== true);
 			if (!archived)
 				throw new ScrubRefusal(
 					`issue #${original}'s original is not in the archive of this scrub — holding_delete records it first, unless the original was already deleted under an older version: that archive does not count as proof, and such a scrub has to be finished or retired`,
