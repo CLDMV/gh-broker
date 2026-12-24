@@ -167,6 +167,10 @@ function relativeStop(path: string, where: string): string {
 	return `secrets.path must be an absolute path, got "${path}". The service reads it as ${resolve("/", path)}. Write the full path in ${where}, then run this again.`;
 }
 
+function dotDotStop(path: string): string {
+	return `${path} has a .. part; give the path without .. . No secrets file or config was written.`;
+}
+
 function brokenStop(path: string): string {
 	return `The secrets file ${path} exists but can't be used (it isn't a list of names and tokens, or it can't be read). Nothing from it is shown here. Fix it or restore it from a copy, then run this again. No secrets file or config was written.`;
 }
@@ -194,8 +198,7 @@ export function planSecretsPath(
 	if (o.next === o.inForce) return { path: o.next };
 	// A path given anew is checked first, before any stop that prints a command: one the service can't use must
 	// never be offered as the place to copy to. Text is never compared: only the device and file number say "same".
-	if (o.next.split("/").includes(".."))
-		throw new Error(`${o.next} has a .. part; give the path without .. . No secrets file or config was written.`);
+	if (o.next.split("/").includes("..")) throw new Error(dotDotStop(o.next));
 	if (io.isDir(o.next)) throw new Error(`${o.next} is a folder; name the file inside it. No secrets file or config was written.`);
 	const folder = dirname(o.next);
 	if (!io.folderExists(folder))
@@ -289,6 +292,24 @@ export function secretsPathInForce(current: { secrets?: { path?: string } } | nu
 }
 
 /**
+ * The path in force and the path the new config names, with the stops that look only at their text. The
+ * installer makes these before it changes anything; every look at the disk comes later.
+ */
+export function namedSecretsPath(o: {
+	current: { secrets?: { path?: string } } | null;
+	merged: { secrets?: { path?: string } };
+	printed: string;
+	configPath: string;
+}): { inForce: string; next: string } {
+	const inForce = secretsPathInForce(o.current, o.printed, o.configPath);
+	// An empty path is no path, as before.
+	const next = o.merged.secrets?.path || inForce;
+	if (!isAbsolute(next)) throw new Error(relativeStop(next, "the --config file, or give --secrets-path"));
+	if (next !== inForce && next.split("/").includes("..")) throw new Error(dotDotStop(next));
+	return { inForce, next };
+}
+
+/**
  * What the installer does about the secrets file's path, in one function so a test can drive it:
  * the path in force (the deployed config's own, else the one the daemon printed), the path the new
  * config names, the stop or the plan, the real place of the path that will be written, and the file
@@ -306,10 +327,7 @@ export function planInstallSecretsPath(
 		io?: SecretsPathIo;
 	} & PathPolicy
 ): { path: string; place: string | undefined; existingFile: Record<string, string>; after: () => string[] } {
-	const inForce = secretsPathInForce(o.current, o.printed, o.configPath);
-	// An empty path is no path, as before.
-	const next = o.merged.secrets?.path || inForce;
-	if (!isAbsolute(next)) throw new Error(relativeStop(next, "the --config file, or give --secrets-path"));
+	const { inForce, next } = namedSecretsPath(o);
 	const io = o.io ?? realSecretsPathIo;
 	const planned = planSecretsPath(
 		{

@@ -43,14 +43,6 @@ export function lookFailed(path: string, err: unknown): Error {
 	return new Error(`couldn't look at ${path} (${(err as NodeJS.ErrnoException).code ?? "error"}).`, { cause: err });
 }
 
-function looked<T>(path: string, look: () => T): T {
-	try {
-		return look();
-	} catch (err) {
-		throw lookFailed(path, err);
-	}
-}
-
 /** The text of the config, undefined when there is none. */
 export function configText(path: string): string | undefined {
 	try {
@@ -61,19 +53,21 @@ export function configText(path: string): string | undefined {
 	}
 }
 
-export const secretsSignature = (path: string): string => looked(path, () => fileSignature(path));
+/** A file's signature, or the code of what keeps it from being looked at: whether that matters is said where it is read. */
+export function secretsSignature(file: string): string {
+	try {
+		return fileSignature(file);
+	} catch (err) {
+		return (err as NodeJS.ErrnoException).code ?? "error";
+	}
+}
 
 /**
- * The signatures of the `.cred` files of these names, "missing" for one that isn't there. Only the names the
- * config uses are looked at: another file in the folder is none of this run's business.
+ * The signatures of the `.cred` files of the names the config uses, as {@link secretsSignature} gives them.
+ * Nothing stops here: with the secrets file as storage a `.cred` may never be needed.
  */
 export function credsSignature(credsDir: string, names: string[]): string {
-	return names
-		.map((name) => {
-			const file = join(credsDir, `${name}.cred`);
-			return `${name}=${looked(file, () => fileSignature(file))}`;
-		})
-		.join("\n");
+	return names.map((name) => `${name}=${secretsSignature(join(credsDir, `${name}.cred`))}`).join("\n");
 }
 
 /** What changed since `before`, or undefined. */

@@ -14,15 +14,16 @@
  */
 
 /**
- * The read-only part of an install: the places of the two files, the config of this run, the secrets
- * path, which storage counts, every check and every question. Nothing on the system is changed here,
+ * The read-only part of an install: the config of this run, the secrets path, which storage counts, the
+ * checks of what the files hold and every question, and after it the checks of folders and links
+ * ({@link checkPlaces}), which run once the folders are set. Nothing on the system is changed here,
  * except that the encryption test makes systemd's host key on a host that has none yet.
  * `install.ts` and the tests call this same function.
  */
 import { realpathSync } from "node:fs";
 import { dirname, join } from "node:path";
-import { installedFolders, installPlaces, type InstallPlaces } from "./places.ts";
-import { planInstallSecretsPath, secretsPathInForce } from "./secrets-path.ts";
+import { installPlaces } from "./places.ts";
+import { namedSecretsPath, planInstallSecretsPath, secretsPathInForce } from "./secrets-path.ts";
 import { buildConfig, readDeployedConfig, secretsBlock, planNpm, type ConfigLayer, type DeployConfig } from "./config-merge.ts";
 import {
 	readSecretsFile,
@@ -57,11 +58,6 @@ export interface PreflightInput {
 	operatorFile: ConfigLayer | undefined;
 	/** The paths the daemon printed. */
 	paths: { config: string; secrets: string };
-	/** The app folder and the folder of the broker's node, which the install sets. */
-	appDir: string;
-	nodeDir: string;
-	/** The service user's ids, when it exists already. */
-	service: { uid?: number; gid?: number };
 	/** How this run is started again, up to `install`. */
 	command: string[];
 	ask: (q: string) => Promise<string>;
@@ -73,18 +69,14 @@ export interface PreflightInput {
 	decrypt: (name: string, file: string) => string | null | undefined;
 	/** Encrypt a short text; throws when systemd-creds can't. */
 	testEncrypt: () => void;
-	/** Only for tests: the user whose folders count as root's, and the places the service doesn't see. */
-	trustedUid?: number;
-	hidden?: string[];
 }
 
 export interface Preflight {
-	places: InstallPlaces;
 	merged: DeployConfig;
-	/** What to say about an old secrets file, asked after the install. */
-	oldFileNotes: () => string[];
-	/** What the store step gets. */
-	run: StoreRun;
+	/** What the store step gets; the config's place comes from {@link checkPlaces}. */
+	run: Omit<StoreRun, "configPlace">;
+	/** What {@link checkPlaces} needs. */
+	places: { current: ConfigLayer | null; inForce: string };
 }
 
 const PLAIN = /^[A-Za-z0-9_./:=@-]+$/;
@@ -191,15 +183,6 @@ async function checks(o: PreflightInput): Promise<Preflight> {
 
 	// --- config: merge(example, current) ---
 	o.step("config (example + deployed + --config + flags)");
-	// Both files the install replaces are checked first, before a seed is made or a token is asked for:
-	// a link that points nowhere, or sits in a folder others can write to, and a file that can't be used.
-	// The places are worked out here, once. Every later write, and the look for leftover temp files, uses them; the reads open the
-	// configured path, and the write compares that with its place before it renames.
-	// The folders the install sets are judged as it leaves them; it sets them after these checks.
-	const folders = installedFolders({ config: configDir, app: o.appDir, node: o.nodeDir, root: o.trustedUid ?? 0, service: o.service });
-	const places = installPlaces(paths, o.trustedUid, folders);
-	const { config: configPlace } = places;
-	let { secrets: secretsPlace, secretsFolderMissing } = places;
 	let seenSecrets = secretsSignature(paths.secrets); // before reading, like every signature
 	let existingFile = readExistingSecrets(paths.secrets, current ?? o.example, credsDir, current?.secrets?.provider);
 	const built = await buildConfig({
@@ -212,34 +195,16 @@ async function checks(o: PreflightInput): Promise<Preflight> {
 	});
 	const merged = built.config;
 	for (const n of built.notes) log(`  ${n}`);
-	// --secrets-path (or secrets.path in a --config file): the file is written where the new config
-	// says, whole, and a file already there is read first.
-	const svcUid = o.service.uid;
-	const svcGid = o.service.gid;
-	const planned = planInstallSecretsPath({
-		current,
-		merged,
-		printed: paths.secrets,
-		configPath: paths.config,
-		readExisting: (file) => {
-			seenSecrets = secretsSignature(file);
-			return readExistingSecrets(file, merged, credsDir, current?.secrets?.provider);
-		},
-		// Only asked for a path that isn't new: the path in force, whose place was worked out above.
-		placeOf: () => secretsPlace,
-		folders,
-		service: { ...(svcUid !== undefined ? { uid: svcUid } : {}), ...(svcGid !== undefined ? { gid: svcGid } : {}) },
-		...(o.trustedUid !== undefined ? { trustedUid: o.trustedUid } : {}),
-		...(o.hidden ? { hidden: o.hidden } : {})
-	});
-	const oldFileNotes = planned.after;
-	if (planned.path !== paths.secrets) {
-		log(`  secrets: ${planned.path}`);
-		secretsFolderMissing = undefined; // it was about the old path; the new one's folder is checked above
+	// --secrets-path (or secrets.path in a --config file): a file already there is read, as before. What is
+	// wrong with its place is said by checkPlaces.
+	const inForce = paths.secrets;
+	const { next } = namedSecretsPath({ current, merged, printed: inForce, configPath: paths.config });
+	if (next !== inForce) {
+		log(`  secrets: ${next}`);
+		seenSecrets = secretsSignature(next);
+		existingFile = readExistingSecrets(next, merged, credsDir, current?.secrets?.provider);
 	}
-	paths.secrets = planned.path;
-	secretsPlace = planned.place;
-	existingFile = planned.existingFile;
+	paths.secrets = next;
 
 	// --- npm integration (npm_scaffold): opt-in ---
 	// Offered on a first interactive install; afterwards `--npm` enables it or, when it is
@@ -286,7 +251,6 @@ async function checks(o: PreflightInput): Promise<Preflight> {
 	}
 	if (!provider) provider = opts.nonInteractive ? priorProvider : await o.choose(priorProvider === "file" ? "file" : "systemd-creds");
 	log(`  backend: ${provider}`);
-	if (provider === "file" && secretsFolderMissing) throw secretsFolderMissing;
 	merged.secrets = secretsBlock(provider, merged.secrets);
 	if (provider === "file") assertTexts(paths.secrets);
 
@@ -359,13 +323,11 @@ async function checks(o: PreflightInput): Promise<Preflight> {
 	}
 
 	return {
-		places: { ...places, secrets: secretsPlace },
 		merged,
-		oldFileNotes,
+		places: { current, inForce },
 		run: {
 			provider,
 			paths: { config: paths.config, secrets: paths.secrets, credsDir },
-			configPlace,
 			seen: { config: seenConfig, secrets: seenSecrets, creds: seenCreds },
 			seedName,
 			scrubSeedName,
@@ -373,4 +335,51 @@ async function checks(o: PreflightInput): Promise<Preflight> {
 			credExists
 		}
 	};
+}
+
+/**
+ * The checks that look at folders and links. They run where they always have: after the folders are set, and
+ * before a key is made, a token is created or anything is stored.
+ */
+export function checkPlaces(
+	ready: Preflight,
+	o: {
+		/** The service user's and group's ids; they exist by now. */
+		service: { uid: number | undefined; gid: number | undefined };
+		/** Only for tests: the user whose folders count as root's, and the places the service doesn't see. */
+		trustedUid?: number;
+		hidden?: string[];
+	}
+): { configPlace: string; secretsPlace: string | undefined; oldFileNotes: () => string[] } {
+	const { current } = ready.places;
+	const { merged } = ready;
+	const { provider } = ready.run;
+	const { credsDir } = ready.run.paths;
+	const paths = { ...ready.run.paths, secrets: ready.places.inForce };
+	const { uid: svcUid, gid: svcGid } = o.service;
+	// Both files the install replaces are checked first, before a seed is made or a token is asked for:
+	// a link that points nowhere, or sits in a folder others can write to, and a file that can't be used.
+	// The places are worked out here, once. Every later write, and the look for leftover temp files, uses them; the reads open the
+	// configured path, and the write compares that with its place before it renames.
+	const places = installPlaces(paths, o.trustedUid);
+	const { config: configPlace } = places;
+	let { secrets: secretsPlace, secretsFolderMissing } = places;
+	const planned = planInstallSecretsPath({
+		current,
+		merged,
+		printed: paths.secrets,
+		configPath: paths.config,
+		readExisting: (file) => readExistingSecrets(file, merged, credsDir, current?.secrets?.provider),
+		// Only asked for a path that isn't new: the path in force, whose place was worked out above.
+		placeOf: () => secretsPlace,
+		service: { ...(svcUid !== undefined ? { uid: svcUid } : {}), ...(svcGid !== undefined ? { gid: svcGid } : {}) },
+		...(o.trustedUid !== undefined ? { trustedUid: o.trustedUid } : {}),
+		...(o.hidden ? { hidden: o.hidden } : {})
+	});
+	const oldFileNotes = planned.after;
+	if (planned.path !== paths.secrets) secretsFolderMissing = undefined; // it was about the old path; the new one's folder is checked above
+	paths.secrets = planned.path;
+	secretsPlace = planned.place;
+	if (provider === "file" && secretsFolderMissing) throw secretsFolderMissing;
+	return { configPlace, secretsPlace, oldFileNotes };
 }
