@@ -91,6 +91,8 @@ export function isChainArchive(v: unknown): v is ChainArchive {
 		if (issue.title !== null && typeof issue.title !== "string") return false;
 		if (issue.body !== null && typeof issue.body !== "string") return false;
 		if (typeof issue.state !== "string") return false;
+		if (issue.author !== undefined && typeof issue.author !== "string") return false;
+		if (issue.movedBack !== undefined && typeof issue.movedBack !== "boolean") return false;
 		if (issue.createdAt !== null && typeof issue.createdAt !== "string") return false;
 		if (issue.closedAt !== null && typeof issue.closedAt !== "string") return false;
 		if (!Array.isArray(issue.labels) || !issue.labels.every((l) => typeof l === "string")) return false;

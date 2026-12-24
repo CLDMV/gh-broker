@@ -65,6 +65,8 @@ export const ARCHIVE_DIR = "archive";
 
 /** The retention window for finished and aborted chains (design #291 §3a Retention: "Finished chains and their archives are kept 30 days"). */
 export const SCRUB_RETENTION_MS = 30 * 24 * 60 * 60 * 1000;
+/** A chain that sent a DELETE nobody settled keeps its record and archive longer: GitHub can restore a deleted repo for 90 days. */
+export const SCRUB_LATE_DELETE_RETENTION_MS = 90 * 24 * 60 * 60 * 1000;
 
 /** What a read returns: the state, or a marker that the file is unusable. */
 export type StoreRead = { ok: true; state: ScrubState } | { ok: false; since: string };
@@ -498,7 +500,8 @@ export class ScrubStore {
 					// chain's issues are all restored or rebuilt; its record goes at 30 days.
 					const holdsIssues = c.phase === "aborted" && Object.values(c.movedOut).some((m) => m.resolution === "in-holding");
 					if (holdsIssues) return true;
-					if (!Number.isFinite(at) || now - at <= SCRUB_RETENTION_MS) return true;
+					if (!Number.isFinite(at) || now - at <= ((c.deleteSent ?? []).length > 0 ? SCRUB_LATE_DELETE_RETENTION_MS : SCRUB_RETENTION_MS))
+						return true;
 					pruned.push({ scrubId: id, chain: c.oldName });
 					archives.push({ name: c.oldName, identity: { scrubId: id, oldId: c.oldId } });
 					return false;
