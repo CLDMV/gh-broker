@@ -49,6 +49,7 @@ describe("a delete or ack reserve after the last session was closed", () => {
 		await close();
 		await expect(reserve()).rejects.toThrow(CLOSED);
 		expect(h.readState().reservation).toBeNull();
+		expect(h.github.destructionSet).not.toHaveBeenCalled();
 	});
 
 	it.each(kinds)("$kind: refused when the session is closed while the reserve reads", async (row) => {
@@ -79,7 +80,7 @@ describe("a delete or ack reserve after the last session was closed", () => {
 	it.each(kinds)("$kind: a session that only ran out is still reserved for, which keeps it alive", async (row) => {
 		const { h, reserve } = start(row);
 		h.clock.t = T0 + 5_000_000;
-		await reserve();
+		await expect(reserve()).resolves.toBeTruthy();
 		expect(h.readState().reservation?.kind).toBe(row.kind);
 	});
 });
