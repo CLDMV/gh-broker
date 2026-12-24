@@ -75,9 +75,9 @@ import { scrubGithub } from "../src/scrub/github.ts";
 /** The extra routes the completed destruction read walks (slice 3): totals, lists, GraphQL. */
 const DESTRUCTION_ROUTES: Record<string, unknown> = {
 	"GET /repos/{owner}/{repo}/actions/artifacts": { total_count: 0 },
-	"GET /repos/{owner}/{repo}/actions/secrets": { total_count: 0 },
-	"GET /repos/{owner}/{repo}/dependabot/secrets": { total_count: 0 },
-	"GET /repos/{owner}/{repo}/codespaces/secrets": { total_count: 0 },
+	"GET /repos/{owner}/{repo}/actions/secrets": { total_count: 0, secrets: [] },
+	"GET /repos/{owner}/{repo}/dependabot/secrets": { total_count: 0, secrets: [] },
+	"GET /repos/{owner}/{repo}/codespaces/secrets": { total_count: 0, secrets: [] },
 	"GET /repos/{owner}/{repo}/forks": [
 		{ id: 101, full_name: "example-org/fork-a" },
 		{ id: 102, full_name: "example-org/fork-b" },
@@ -89,7 +89,7 @@ const DESTRUCTION_ROUTES: Record<string, unknown> = {
 	"GET /repos/{owner}/{repo}/environments": { environments: [{ name: "prod" }] },
 	"GET /repos/{owner}/{repo}/environments/{environment_name}": {},
 	"GET /repos/{owner}/{repo}/environments/{environment_name}/variables": { total_count: 0, variables: [] },
-	"GET /repos/{owner}/{repo}/environments/{environment_name}/secrets": { total_count: 0 },
+	"GET /repos/{owner}/{repo}/environments/{environment_name}/secrets": { total_count: 0, secrets: [] },
 	"POST /graphql": {
 		data: { repository: { pullRequests: { totalCount: 0 }, discussions: { totalCount: 0 }, packages: { totalCount: 0 } } }
 	}
@@ -105,7 +105,7 @@ const octokit = (routes: Record<string, unknown>): any => ({
 });
 
 describe("the destruction-set read", () => {
-	it("a user-owned repo never walks the environments route: its environment secrets read zero", async () => {
+	it("a user-owned repo never walks the environments route: its environment secrets read unknown", async () => {
 		const ok = octokit({
 			...DESTRUCTION_ROUTES,
 			// The repo GET answers a USER owner; the environments routes are present in the
@@ -121,8 +121,8 @@ describe("the destruction-set read", () => {
 			}
 		});
 		const set = await readDestructionSet(ok, "scrub-bot", "own-repo", 11);
-		// A user-owned repo has no environments at all: zero is a known total, not unknown.
-		expect(set.secrets.environment).toBe(0);
+		// The environments of a repo no organization owns are not read, so the count is unknown.
+		expect(set.secrets.environment).toBeNull();
 		expect(ok.request).not.toHaveBeenCalledWith("GET /repos/{owner}/{repo}/environments", expect.anything());
 	});
 
@@ -445,7 +445,8 @@ describe("the walk's reads", () => {
 				state: "closed",
 				created_at: "2026-11-01T10:00:00Z",
 				closed_at: "2026-11-02T10:00:00Z",
-				labels: [{ name: "bug" }]
+				labels: [{ name: "bug" }],
+				comments: 101
 			},
 			"GET /repos/{owner}/{repo}/issues/{issue_number}/comments": () => {
 				page++;

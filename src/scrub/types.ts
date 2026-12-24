@@ -126,9 +126,16 @@ export type SnapshotKind =
 	| "teams"
 	| "actions";
 
+/** The format of the snapshots this version takes. A snapshot with no number, or a lower one,
+ * was taken by a reader that could cut a list short without saying so: the delete reserve
+ * refuses it, and the way out is abort and a new open. */
+export const SNAPSHOT_FORMAT = 1;
+
 /** A chain's snapshot as the store holds it (design #291 §3a/§4): values stay opaque here. */
 export interface ChainSnapshot {
 	takenAt: string;
+	/** The format number the open stamped; absent on a snapshot an older version took. */
+	format?: number;
 	kinds: Partial<Record<SnapshotKind, unknown>>;
 	/** Per-issue lock and pin state, by original number. */
 	issueState: Record<string, { locked: boolean; pinned: boolean; activeLockReason: LockReason | null }>;
@@ -326,6 +333,8 @@ export interface BatchGrantItem {
 	/** `delete`: the issue count that must be zero and the npm-provenance state. */
 	issueCount?: number;
 	npmProvenance?: boolean;
+	/** `delete`: why the provenance answer is `none` when the registry doesn't know the package. */
+	npm?: { note: string };
 	/** `npm_ack`: the package list checked at reserve (§6). */
 	packages?: string[];
 }
@@ -410,7 +419,7 @@ export type ScrubReservation = ReservationCommon &
 				globalShare: number;
 				destructionSet: DestructionSet;
 		  }
-		| { kind: "delete"; issueCount: number; npmProvenance: boolean; destructionSet: DestructionSet }
+		| { kind: "delete"; issueCount: number; npmProvenance: boolean; npm?: { note: string }; destructionSet: DestructionSet }
 		| { kind: "npm_ack"; packages: string[]; destructionSet: DestructionSet }
 		| {
 				kind: "batch";
@@ -478,6 +487,7 @@ function normalizeIssueState(v: ChainSnapshot["issueState"]): ChainSnapshot["iss
 const isChainSnapshot = (v: unknown): v is ChainSnapshot =>
 	isObject(v) &&
 	isIso(v.takenAt) &&
+	(v.format === undefined || (typeof v.format === "number" && Number.isInteger(v.format))) &&
 	isObject(v.kinds) &&
 	isIssueState(v.issueState) &&
 	(v.orgSecretAccess === undefined ||
@@ -579,6 +589,8 @@ function parseDestructionSet(v: unknown): DestructionSet | undefined {
 			...(secrets !== undefined ? { secrets } : {})
 		};
 	}
+	// `hidden` is shown, never compared: kept when well-formed, dropped otherwise.
+	const hiddenForks = isObject(v.hidden) && isCount(v.hidden.forks) && v.hidden.forks > 0 ? v.hidden.forks : undefined;
 	return {
 		forks: v.forks,
 		pullRequests: v.pullRequests,
@@ -595,7 +607,8 @@ function parseDestructionSet(v: unknown): DestructionSet | undefined {
 		deployKeys: v.deployKeys,
 		stars: v.stars,
 		watchers: v.watchers,
-		...(identities !== undefined ? { identities } : {})
+		...(identities !== undefined ? { identities } : {}),
+		...(hiddenForks !== undefined ? { hidden: { forks: hiddenForks } } : {})
 	};
 }
 
@@ -1017,10 +1030,24 @@ function parseReservation(v: unknown): ScrubReservation | null | undefined {
 	}
 	if (common.kind === "delete") {
 		if (!isCount(v.issueCount) || typeof v.npmProvenance !== "boolean" || !set) return undefined;
-		return { ...common, kind: "delete", issueCount: v.issueCount, npmProvenance: v.npmProvenance, destructionSet: set };
+		const npm = v.npm === undefined ? undefined : parseNpmNote(v.npm);
+		if (v.npm !== undefined && !npm) return undefined;
+		return {
+			...common,
+			kind: "delete",
+			issueCount: v.issueCount,
+			npmProvenance: v.npmProvenance,
+			...(npm ? { npm } : {}),
+			destructionSet: set
+		};
 	}
 	if (!Array.isArray(v.packages) || !v.packages.every((p) => typeof p === "string") || !set) return undefined;
 	return { ...common, kind: "npm_ack", packages: [...v.packages], destructionSet: set };
+}
+
+/** The npm note of a delete reserve: `{ note: text }`, nothing else. */
+function parseNpmNote(v: unknown): { note: string } | undefined {
+	return isObject(v) && typeof v.note === "string" && v.note !== "" ? { note: v.note } : undefined;
 }
 
 /** One batch reservation item's parse (§3c): the recorded id, canonical name and
@@ -1038,6 +1065,8 @@ function parseBatchItemPayload(v: unknown): BatchItemPayload | undefined {
 		return undefined;
 	if (v.issueCount !== undefined && !isCount(v.issueCount)) return undefined;
 	if (v.npmProvenance !== undefined && typeof v.npmProvenance !== "boolean") return undefined;
+	const npm = v.npm === undefined ? undefined : parseNpmNote(v.npm);
+	if (v.npm !== undefined && !npm) return undefined;
 	if (v.packages !== undefined && (!Array.isArray(v.packages) || !v.packages.every((x) => typeof x === "string"))) return undefined;
 	return {
 		id: v.id,
@@ -1048,6 +1077,7 @@ function parseBatchItemPayload(v: unknown): BatchItemPayload | undefined {
 		...(v.globalShare !== undefined ? { globalShare: v.globalShare } : {}),
 		...(v.issueCount !== undefined ? { issueCount: v.issueCount } : {}),
 		...(v.npmProvenance !== undefined ? { npmProvenance: v.npmProvenance } : {}),
+		...(npm ? { npm } : {}),
 		...(v.packages !== undefined ? { packages: v.packages } : {})
 	};
 }
@@ -1090,6 +1120,8 @@ function parseBatchItem(v: unknown): BatchGrantItem | undefined {
 		return undefined;
 	if (v.issueCount !== undefined && !isCount(v.issueCount)) return undefined;
 	if (v.npmProvenance !== undefined && typeof v.npmProvenance !== "boolean") return undefined;
+	const npm = v.npm === undefined ? undefined : parseNpmNote(v.npm);
+	if (v.npm !== undefined && !npm) return undefined;
 	if (v.packages !== undefined && (!Array.isArray(v.packages) || !v.packages.every((x) => typeof x === "string"))) return undefined;
 	return {
 		id: v.id,
@@ -1102,6 +1134,7 @@ function parseBatchItem(v: unknown): BatchGrantItem | undefined {
 		...(v.globalShare !== undefined ? { globalShare: v.globalShare } : {}),
 		...(v.issueCount !== undefined ? { issueCount: v.issueCount } : {}),
 		...(v.npmProvenance !== undefined ? { npmProvenance: v.npmProvenance } : {}),
+		...(npm ? { npm } : {}),
 		...(v.packages !== undefined ? { packages: v.packages } : {})
 	};
 }

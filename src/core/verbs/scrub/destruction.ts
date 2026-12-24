@@ -23,15 +23,14 @@
  * list, releases and their assets, deploy keys, Actions artifacts, the repo/secret counts
  * (repo, environment, Dependabot, Codespaces — counts only, never values), repository
  * security advisories, and — via one GraphQL query — the PR, discussion and Packages
- * counts. A field the API cannot answer stays `null`: the reserve result marks it "not
- * yet read" instead of claiming a count, and the growth check compares only the fields
- * both sides read. Array endpoints paginate until a short page, up to a cap past which
- * the field reads as a lower bound... a lower bound understates a destruction set, so
- * past the cap the field is `null` (marked) instead.
+ * counts. Every list goes through the strict reader (rest.ts readList): a list the API
+ * answers wrongly, or one past its walk cap, is `null` with its reason in `unread`, never
+ * zero or short. The growth check compares only the fields both sides read; a reserve over
+ * an unknown field is refused before any code is asked for.
  */
 
 import type { Octokit } from "@octokit/core";
-import { errStatus, gql, gqlOptional, recordOf, req, withSignal, type Endpoints, type SignalOption } from "./rest.ts";
+import { errStatus, gql, gqlOptional, readList, recordOf, req, withSignal, type Endpoints, type ListSpec, type RowOf } from "./rest.ts";
 
 /** Each entry's identity for the entries whose growth is judged by identity as well as
  * count (design §3c, "How grown is judged"): the id or name, never a value. A field the
@@ -65,60 +64,123 @@ export interface DestructionSet {
 	watchers: number | null;
 	/** The entries' identities (§3c): a deleted fork replaced by a new one is growth. */
 	identities?: DestructionIdentities;
+	/** What the credential cannot see: `forks` is how many more forks GitHub counts than the list shows. Shown, never compared. */
+	hidden?: { forks: number };
+	/** Why a field is unknown, keyed like `unknownDestructionKey` (`releases`, `secrets.repo`). Never stored: a set with a reason is never reserved. */
+	unread?: Record<string, string>;
 }
 
 const count = (v: unknown): number | null => (typeof v === "number" && Number.isSafeInteger(v) && v >= 0 ? v : null);
 
-const PAGE = 100;
-/** How many pages an array endpoint walks before the field reads as null (marked). */
-const PAGES = 10;
+/** A row's name when it is a string (the secrets, environments and similar routes name their rows). */
+const named = (row: Record<string, unknown>): unknown => (typeof row.name === "string" ? row.name : undefined);
 
-/** Collect an array endpoint until a short page; past the cap the total is unknown (null). */
-/** The page-item extraction for an array route. The environments route wraps its items in
- * `environments` and the secrets routes in `secrets` (both beside a `total_count`); the
- * checked narrowing (typeof) sits right here, in one place. */
-function destructItems(data: unknown): unknown[] {
-	if (Array.isArray(data)) return data;
-	const record = recordOf(data);
-	if (!record) return []; // the checked narrowing (a non-object reads as empty)
-	const wrapped = record.environments ?? record.secrets;
-	return Array.isArray(wrapped) ? wrapped : [];
-}
+/** The lists the destruction read walks. Where GitHub documents a limit, the cap covers it (secrets: 100 a repo or environment). */
+const LISTS = {
+	secrets: { key: "secrets", id: named },
+	environments: { key: "environments", id: named },
+	id: { id: (row: Record<string, unknown>) => row.id },
+	forks: { id: (row: Record<string, unknown>) => row.id, pages: 50 },
+	releases: { id: (row: Record<string, unknown>) => row.id, pages: 50 },
+	advisories: { id: (row: Record<string, unknown>) => row.ghsa_id, pages: 1 }
+} satisfies Record<string, ListSpec>;
 
-async function collectAll<R extends keyof Endpoints>(
+/** One list through the reader. A list the reader cannot vouch for is `null`, with its reason in `unread[key]`. */
+async function walk<R extends keyof Endpoints>(
 	octokit: Octokit,
 	route: R,
-	params: Endpoints[R]["parameters"] & SignalOption
-): Promise<unknown[] | null> {
-	const items: unknown[] = [];
-	for (let page = 1; page <= PAGES; page++) {
-		// The same spread-narrowing as collectList (rest.ts): TS cannot prove the spread of
-		// a generic params still satisfies the generic type.
-		const pageParams = { ...params, per_page: PAGE, page } as Endpoints[R]["parameters"] & SignalOption;
-		const res = await req(octokit, route, pageParams);
-		const pageItems = destructItems(res.data);
-		items.push(...pageItems);
-		if (pageItems.length < PAGE) return items;
-	}
-	return null; // past the cap: unknown, marked
-}
-
-/** A paginated count; past the cap, unknown (null). */
-async function countAll<R extends keyof Endpoints>(
-	octokit: Octokit,
-	route: R,
-	params: Endpoints[R]["parameters"] & SignalOption
-): Promise<number | null> {
-	const items = await collectAll(octokit, route, params);
-	return items === null ? null : items.length;
+	params: Endpoints[R]["parameters"],
+	list: ListSpec,
+	key: string,
+	unread: Record<string, string>,
+	signal: { signal?: AbortSignal }
+): Promise<RowOf<R>[] | null> {
+	const read = await readList(octokit, route, params, list, signal);
+	if (read.known) return read.items;
+	unread[key] = read.why;
+	return null;
 }
 
 /** One GraphQL query's data, or undefined when the response carries errors or no data
  * (the envelope's parse lives in the bridge's gql). */
-const graphql = (octokit: Octokit, query: string, variables: Record<string, unknown>): Promise<Record<string, unknown> | undefined> =>
-	gql(octokit, query, variables).then((envelope) => (envelope?.errors === undefined ? envelope?.data : undefined));
+const graphql = (
+	octokit: Octokit,
+	query: string,
+	variables: Record<string, unknown>,
+	signal: { signal?: AbortSignal }
+): Promise<Record<string, unknown> | undefined> =>
+	gql(octokit, query, variables, signal).then((envelope) => (envelope?.errors === undefined ? envelope?.data : undefined));
 
 const totalCount = (node: unknown): number | null => count(gqlOptional(recordOf(node), "totalCount"));
+
+/** The most pages the package walk reads (100 a page); past it the names are unknown. */
+const PACKAGES_PAGES = 10;
+
+/**
+ * Every package on the repository: the first page came with the count query, the rest
+ * follow `pageInfo`. Returns the names (several packages of different types may share
+ * one) once the read is proven complete, else null, so the caller reports the packages as
+ * unknown. Complete means: every page repeats the same total, every entry has a name and
+ * an id, the ids are unique, and the number of unique ids is the total.
+ */
+async function readPackageNames(
+	octokit: Octokit,
+	owner: string,
+	repo: string,
+	firstPage: Record<string, unknown> | undefined,
+	signal: { signal?: AbortSignal }
+): Promise<string[] | null> {
+	const total = totalCount(firstPage);
+	if (total === null) return null;
+	const names: string[] = [];
+	const ids = new Set<string>();
+	let page = firstPage;
+	for (let pages = 0; pages < PACKAGES_PAGES; pages++) {
+		if (totalCount(page) !== total) return null; // a total that moves between pages or is missing
+		const nodes = gqlOptional(page, "nodes");
+		if (nodes !== undefined) {
+			if (!Array.isArray(nodes)) return null;
+			for (const node of nodes) {
+				const entry = recordOf(node);
+				const name = entry?.name;
+				const id = entry?.id;
+				if (typeof name !== "string" || name === "" || typeof id !== "string" || id === "") return null;
+				if (ids.has(id)) return null; // the same package twice can't stand in for a missing one
+				ids.add(id);
+				names.push(name);
+			}
+		}
+		const info = recordOf(gqlOptional(page, "pageInfo"));
+		if (gqlOptional(info, "hasNextPage") !== true) return ids.size === total ? names : null;
+		const cursor = gqlOptional(info, "endCursor");
+		if (typeof cursor !== "string" || cursor === "") return null;
+		const next = await graphql(
+			octokit,
+			`
+				query ($owner: String!, $repo: String!, $after: String!) {
+					repository(owner: $owner, name: $repo) {
+						packages(first: 100, after: $after) {
+							totalCount
+							pageInfo {
+								hasNextPage
+								endCursor
+							}
+							nodes {
+								id
+								name
+							}
+						}
+					}
+				}
+			`,
+			{ owner, repo, after: cursor },
+			signal
+		);
+		page = recordOf(gqlOptional(recordOf(gqlOptional(next, "repository")), "packages"));
+		if (!page) return null;
+	}
+	return null;
+}
 
 /**
  * Read the destruction set for `owner/repo`. `repoId` selects the org secrets whose
@@ -134,17 +196,19 @@ export async function readDestructionSet(
 ): Promise<DestructionSet> {
 	const res = await req(octokit, "GET /repos/{owner}/{repo}", { owner, repo, ...withSignal(opts) });
 	const d = res.data; // the map's typed repo shape
-	const forkItems = await collectAll(octokit, "GET /repos/{owner}/{repo}/forks", { owner, repo, ...withSignal(opts) });
+	// What could not be read, and why (keyed like unknownDestructionKey).
+	const unread: Record<string, string> = {};
+	const base = { owner, repo };
 	const set: DestructionSet = {
-		forks: forkItems === null ? count(d.forks_count) : forkItems.length,
+		forks: null,
 		pullRequests: null,
 		discussions: null,
-		wiki: d.has_wiki === true,
+		wiki: false,
 		projects: null,
 		releases: null,
 		releaseAssets: null,
 		packages: null,
-		pages: d.has_pages === true,
+		pages: false,
 		actionsArtifacts: null,
 		securityAdvisories: null,
 		secrets: { repo: null, environment: null, dependabot: null, codespaces: null },
@@ -152,6 +216,16 @@ export async function readDestructionSet(
 		stars: count(d.stargazers_count),
 		watchers: count(d.subscribers_count)
 	};
+	// GitHub's schema requires both flags. One that is missing still reads false, with a
+	// reason, so the reserve refuses instead of treating "unknown" as "none".
+	for (const [flag, field] of [
+		["wiki", "has_wiki"],
+		["pages", "has_pages"]
+	] as const) {
+		const value = d[field];
+		if (typeof value === "boolean") set[flag] = value;
+		else unread[flag] = `got no ${field} flag from the repository`;
+	}
 	// The entries' identities (§3c), collected into one local object and attached to the
 	// set once at the end of the read — a field the read could not answer stays absent.
 	const identities: DestructionIdentities = {};
@@ -159,150 +233,142 @@ export async function readDestructionSet(
 	// name or a deploy-key title can be renamed without the entry changing — the id is
 	// the identity, and a swapped entry must read as growth. The secrets routes expose no
 	// id, so their names stay.
-	if (forkItems !== null) identities.forks = forkItems.map((f) => String(recordOf(f)?.id ?? "")).filter((t) => t !== "");
+	const forkItems = await walk(octokit, "GET /repos/{owner}/{repo}/forks", base, LISTS.forks, "forks", unread, opts);
+	if (forkItems !== null) {
+		set.forks = forkItems.length;
+		identities.forks = forkItems.map((f) => String(f.id));
+		// The credential sees only some forks (a private fork of a private repo, say), and
+		// deleting a private repo deletes its private forks: the gap is shown, never compared.
+		const counted = count(d.forks_count);
+		if (counted !== null && counted > forkItems.length) set.hidden = { forks: counted - forkItems.length };
+	}
 
-	// The counts with their own totals.
+	// One row, the count only: the Actions artifacts move with every CI run.
 	const artifacts = await req(octokit, "GET /repos/{owner}/{repo}/actions/artifacts", { owner, repo, per_page: 1, ...withSignal(opts) });
 	set.actionsArtifacts = count(artifacts.data.total_count);
-	const repoSecrets = await req(octokit, "GET /repos/{owner}/{repo}/actions/secrets", { owner, repo, per_page: 1, ...withSignal(opts) });
-	set.secrets.repo = count(repoSecrets.data.total_count);
-	const repoSecretNames = await collectAll(octokit, "GET /repos/{owner}/{repo}/actions/secrets", { owner, repo, ...withSignal(opts) });
-	if (repoSecretNames !== null)
-		identities.secrets = {
-			...identities.secrets,
-			repo: repoSecretNames.map((s) => String(recordOf(s)?.name ?? "")).filter((t) => t !== "")
-		};
-	const dependabotSecrets = await req(octokit, "GET /repos/{owner}/{repo}/dependabot/secrets", {
-		owner,
-		repo,
-		per_page: 1,
-		...withSignal(opts)
-	});
-	set.secrets.dependabot = count(dependabotSecrets.data.total_count);
-	const dependabotSecretNames = await collectAll(octokit, "GET /repos/{owner}/{repo}/dependabot/secrets", {
-		owner,
-		repo,
-		...withSignal(opts)
-	});
-	if (dependabotSecretNames !== null)
-		identities.secrets = {
-			...identities.secrets,
-			dependabot: dependabotSecretNames.map((s) => String(recordOf(s)?.name ?? "")).filter((t) => t !== "")
-		};
-	const codespacesSecrets = await req(octokit, "GET /repos/{owner}/{repo}/codespaces/secrets", {
-		owner,
-		repo,
-		per_page: 1,
-		...withSignal(opts)
-	});
-	set.secrets.codespaces = count(codespacesSecrets.data.total_count);
-	const codespacesSecretNames = await collectAll(octokit, "GET /repos/{owner}/{repo}/codespaces/secrets", {
-		owner,
-		repo,
-		...withSignal(opts)
-	});
-	if (codespacesSecretNames !== null)
-		identities.secrets = {
-			...identities.secrets,
-			codespaces: codespacesSecretNames.map((s) => String(recordOf(s)?.name ?? "")).filter((t) => t !== "")
-		};
-	const keyItems = await collectAll(octokit, "GET /repos/{owner}/{repo}/keys", { owner, repo, ...withSignal(opts) });
-	set.deployKeys = keyItems === null ? null : keyItems.length;
-	if (keyItems !== null) identities.deployKeys = keyItems.map((k) => String(recordOf(k)?.id ?? "")).filter((t) => t !== "");
+	if (set.actionsArtifacts === null) unread.actionsArtifacts = "gave a total that is not a number";
+
+	// The secrets: one walk each, which carries the total (matched against the names).
+	for (const [field, route] of [
+		["repo", "GET /repos/{owner}/{repo}/actions/secrets"],
+		["dependabot", "GET /repos/{owner}/{repo}/dependabot/secrets"],
+		["codespaces", "GET /repos/{owner}/{repo}/codespaces/secrets"]
+	] as const) {
+		const items = await walk(octokit, route, base, LISTS.secrets, `secrets.${field}`, unread, opts);
+		if (items === null) continue;
+		set.secrets[field] = items.length;
+		identities.secrets = { ...identities.secrets, [field]: items.map((item) => String(item.name)) };
+	}
+
+	const keyItems = await walk(octokit, "GET /repos/{owner}/{repo}/keys", base, LISTS.id, "deployKeys", unread, opts);
+	if (keyItems !== null) {
+		set.deployKeys = keyItems.length;
+		identities.deployKeys = keyItems.map((k) => String(k.id));
+	}
 	// Repository advisories only exist on public repos: GitHub answers 404 for a private
 	// one. That 404 (and only that, read against the repo's own `private` flag above) is a
 	// known zero with no identities, so a repo that turns public between the reserve and
 	// the approve reads its new advisories as growth. Any other failure still fails the read.
-	let advisoryItems: unknown[] | null;
+	// One page is read: 100 or more advisories cannot be shown complete, so they are unknown.
+	let advisoryItems: Array<Record<string, unknown>> | null;
 	try {
-		advisoryItems = await collectAll(octokit, "GET /repos/{owner}/{repo}/security-advisories", {
-			owner,
-			repo,
-			...withSignal(opts)
-		});
+		advisoryItems = await walk(
+			octokit,
+			"GET /repos/{owner}/{repo}/security-advisories",
+			base,
+			LISTS.advisories,
+			"securityAdvisories",
+			unread,
+			opts
+		);
 	} catch (err) {
 		if (d.private === true && errStatus(err) === 404) advisoryItems = [];
 		else throw err;
 	}
-	set.securityAdvisories = advisoryItems === null ? null : advisoryItems.length;
-	if (advisoryItems !== null)
-		identities.securityAdvisories = advisoryItems.map((a) => String(recordOf(a)?.ghsa_id ?? "")).filter((t) => t !== "");
+	if (advisoryItems !== null) {
+		set.securityAdvisories = advisoryItems.length;
+		identities.securityAdvisories = advisoryItems.map((a) => String(a.ghsa_id));
+	}
 
-	// Releases and their assets, from one walk.
-	const releaseItems = await collectAll(octokit, "GET /repos/{owner}/{repo}/releases", { owner, repo, ...withSignal(opts) });
+	// Releases and their assets, from one walk. A release without an assets list leaves
+	// the asset total unknown, never short.
+	const releaseItems = await walk(octokit, "GET /repos/{owner}/{repo}/releases", base, LISTS.releases, "releases", unread, opts);
 	if (releaseItems !== null) {
 		set.releases = releaseItems.length;
-		set.releaseAssets = releaseItems.reduce((sum: number, item) => {
-			const assets = recordOf(item)?.assets;
-			return sum + (Array.isArray(assets) ? assets.length : 0);
-		}, 0);
-		identities.releases = releaseItems.map((r) => String(recordOf(r)?.id ?? "")).filter((t) => t !== "");
-	}
+		identities.releases = releaseItems.map((r) => String(r.id));
+		let assets = 0;
+		for (const item of releaseItems) {
+			if (!Array.isArray(item.assets)) {
+				unread.releaseAssets = "has a release without an assets list";
+				break;
+			}
+			assets += item.assets.length;
+		}
+		if (unread.releaseAssets === undefined) set.releaseAssets = assets;
+	} else unread.releaseAssets = String(unread.releases); // the walk above recorded why
 
 	// Projects (only when they are on; off means zero). The classic projects API is
 	// RETIRED upstream (the route is gone from @octokit/openapi): GitHub answers 410 Gone
 	// or 404 — a repo whose flag survived reads as zero projects, not a failed read.
 	if (d.has_projects === true) {
 		try {
-			set.projects = await countAll(octokit, "GET /repos/{owner}/{repo}/projects", { owner, repo, ...withSignal(opts) });
+			const projects = await walk(octokit, "GET /repos/{owner}/{repo}/projects", base, LISTS.id, "projects", unread, opts);
+			set.projects = projects === null ? null : projects.length;
 		} catch (err) {
 			if (errStatus(err) === 404 || errStatus(err) === 410) set.projects = 0;
 			else throw err;
 		}
-	} else {
+	} else if (d.has_projects === false) {
 		set.projects = 0;
+	} else {
+		unread.projects = "got no has_projects flag from the repository";
 	}
 
 	// Environment secrets: the sum of the per-environment counts (values are never read).
+	// Only an organization's repos are read; for any other owner type the answer is unknown.
 	if (d.owner?.type === "Organization") {
-		const environments = await collectAll(octokit, "GET /repos/{owner}/{repo}/environments", { owner, repo, ...withSignal(opts) });
+		const environments = await walk(
+			octokit,
+			"GET /repos/{owner}/{repo}/environments",
+			base,
+			LISTS.environments,
+			"secrets.environment",
+			unread,
+			opts
+		);
 		let envSecrets = 0;
-		// An environment list that could not be read in full means some environment is
-		// unseen: the total and the identities are unknown, never a partial answer.
-		let complete = environments !== null;
 		// Identities are `<environment>/<name>`: a secret name never holds a "/", so the
 		// LAST slash is always the separator, even when the environment name has one.
 		const envIdentities: string[] = [];
-		for (const item of environments ?? []) {
-			const env = recordOf(item);
-			if (typeof env?.name !== "string") continue;
-			const envRes = await req(octokit, "GET /repos/{owner}/{repo}/environments/{environment_name}/secrets", {
-				owner,
-				repo,
-				environment_name: env.name,
-				per_page: 1,
-				...withSignal(opts)
-			});
-			const total = count(envRes.data.total_count);
-			if (total === null) {
+		let complete = environments !== null;
+		for (const env of environments ?? []) {
+			const names = await walk(
+				octokit,
+				"GET /repos/{owner}/{repo}/environments/{environment_name}/secrets",
+				{ ...base, environment_name: String(env.name) },
+				LISTS.secrets,
+				"secrets.environment",
+				unread,
+				opts
+			);
+			if (names === null) {
 				complete = false;
 				break;
 			}
-			envSecrets += total;
-			const envSecretNames = await collectAll(octokit, "GET /repos/{owner}/{repo}/environments/{environment_name}/secrets", {
-				owner,
-				repo,
-				environment_name: env.name,
-				...withSignal(opts)
-			});
-			if (envSecretNames === null) {
-				complete = false;
-				continue;
-			}
-			for (const entry of envSecretNames) {
-				const name = String(recordOf(entry)?.name ?? "");
-				if (name !== "") envIdentities.push(`${env.name}/${name}`);
-			}
+			envSecrets += names.length;
+			for (const entry of names) envIdentities.push(`${String(env.name)}/${String(entry.name)}`);
 		}
-		if (complete) identities.secrets = { ...identities.secrets, environment: envIdentities };
-		set.secrets.environment = complete ? envSecrets : null;
+		if (complete) {
+			identities.secrets = { ...identities.secrets, environment: envIdentities };
+			set.secrets.environment = envSecrets;
+		}
 	} else {
-		// A USER-owned repo has no environments at all: zero environment secrets is a
-		// known total, not an unknown one (the same reasoning as projects being off).
-		set.secrets.environment = 0;
+		unread["secrets.environment"] = "did not cover environments: the owner is not an organization";
 	}
 
-	// The GraphQL counts: PRs, discussions and Packages share the repository object.
+	// The GraphQL counts: PRs, discussions and Packages share the repository object. The
+	// packages connection names its nodes, and GitHub's rule is that a connection read
+	// for nodes carries `first` or `last`, so it asks for a page of 100 and walks the rest.
 	const graph = await graphql(
 		octokit,
 		`
@@ -314,16 +380,22 @@ export async function readDestructionSet(
 					discussions {
 						totalCount
 					}
-					packages {
+					packages(first: 100) {
 						totalCount
+						pageInfo {
+							hasNextPage
+							endCursor
+						}
 						nodes {
+							id
 							name
 						}
 					}
 				}
 			}
 		`,
-		{ owner, repo }
+		{ owner, repo },
+		opts
 	);
 	if (graph) {
 		// The document's repository node: checked (a non-object is a mistyped read).
@@ -333,12 +405,18 @@ export async function readDestructionSet(
 			set.pullRequests = totalCount(gqlOptional(repository, "pullRequests"));
 			set.discussions = totalCount(gqlOptional(repository, "discussions"));
 			const packagesNode = recordOf(gqlOptional(repository, "packages"));
-			set.packages = totalCount(packagesNode);
-			const packageNodes = gqlOptional(packagesNode, "nodes");
-			if (Array.isArray(packageNodes))
-				identities.packages = packageNodes.map((n) => String(recordOf(n)?.name ?? "")).filter((t) => t !== "");
+			const total = totalCount(packagesNode);
+			const names = await readPackageNames(octokit, owner, repo, packagesNode, opts);
+			// The names must agree with the total: when they don't (or can't be read) the
+			// packages are unknown, never "unchanged".
+			set.packages = total !== null && names !== null ? total : null;
+			if (names !== null && Array.isArray(gqlOptional(packagesNode, "nodes"))) identities.packages = names;
 		}
 	}
+	// Whatever is still unknown has its reason (stars and watchers are shown, never compared).
+	for (const key of ["pullRequests", "discussions", "packages"] as const)
+		if (set[key] === null) unread[key] = "got no count from the GraphQL read";
+	if (Object.keys(unread).length > 0) set.unread = unread;
 	set.identities = identities;
 	return set;
 }

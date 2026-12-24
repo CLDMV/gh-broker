@@ -133,7 +133,7 @@ describe("secret names across pages", () => {
 
 	it("past the page cap the names are left out (unknown), never a truncated list", async () => {
 		const set = await read({ repo: many(1001) });
-		expect(set.secrets.repo).toBe(1001); // the total_count read still answers
+		expect(set.secrets.repo).toBeNull(); // past the cap the whole field is unknown
 		expect(set.identities?.secrets?.repo).toBeUndefined();
 	});
 

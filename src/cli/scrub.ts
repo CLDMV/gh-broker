@@ -33,8 +33,8 @@ import { dirname, join } from "node:path";
 import { closeOpenSessions, walkComplete } from "../scrub/reservations.ts";
 import { asRecord, type ArchiveIdentity, type ChainPhase } from "../scrub/types.ts";
 import type { HoldingMarker } from "../core/verbs/scrub/holding-lock.ts";
-import { errStatus } from "../scrub/narrow.ts";
-import { mergeMarkerContent, restoreCompleteOf } from "../scrub/service.ts";
+import { errMessage, errStatus } from "../scrub/narrow.ts";
+import { mergeMarkerContent, requireReadableKinds, restoreCompleteOf } from "../scrub/service.ts";
 import { emptyScrubState, type ChainRecord, type HaltRecord, type ScrubState } from "../scrub/types.ts";
 
 /** What each scrub command takes: how many words, which flags take a value, which are switches. */
@@ -553,6 +553,8 @@ export async function waive(rest: string[], config: ConfigLayer, d: ScrubDeps): 
 	if (live.length === 0) throw new Error(`no unfinished chain at ${chainName} in the scrub store (a finished or aborted chain is history)`);
 	if (live.length > 1) throw new Error(`${live.length} unfinished chains at ${chainName} — name them apart or waive per scrub`);
 	const { scrub, chain } = live[0]!;
+	// A snapshot kind that cannot be read stops the waive before anything is saved, as the agent's calls do.
+	requireReadableKinds(chain);
 	// What root may waive: a recorded non-rate-limit 403, a mapping failure, or a
 	// snapshot environment with protection rules that is neither applied nor waived.
 	const recorded = (chain.restoreFailures[kind] ?? []).find((f) => f.item === item);
@@ -600,7 +602,23 @@ export async function waive(rest: string[], config: ConfigLayer, d: ScrubDeps): 
 		// scrub's marker is never replaced: the store is authoritative, and root's
 		// lock-clear owns that marker.
 		for (let attempt = 0; attempt < 2; attempt++) {
-			const [reread, marker] = await Promise.all([d.readStore(path), d.holdingMarkerRead()]);
+			// The change is already saved and audited: a marker that can't be read (the file
+			// isn't a marker, or GitHub failed) must not turn that into a failed command.
+			const [reread, markerRead] = await Promise.all([
+				d.readStore(path),
+				d.holdingMarkerRead().then(
+					(found) => ({ found }),
+					(error: unknown) => ({ error })
+				)
+			]);
+			if ("error" in markerRead) {
+				const status = errStatus(markerRead.error);
+				d.error(
+					`warning: the waive is saved, but the SCRUB-LOCK.json marker could not be read (${status === undefined ? "" : `HTTP ${status}: `}${errMessage(markerRead.error)}) — the marker was not updated. Check it on the holding repo by hand.`
+				);
+				break;
+			}
+			const marker = markerRead.found;
 			if (reread.status !== "ok") throw new Error(`the scrub state at ${path} became unreadable (${reread.status})`);
 			const scrub2 = reread.state.scrubs[scrub.scrubId];
 			// Round-5 H1: the marker is built from the LIVE chain with this old id — a retired

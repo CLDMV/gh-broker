@@ -83,24 +83,6 @@ describe("the typed REST bridge is binding", () => {
 				count: 1,
 				reason:
 					"the typed bridge's collectList: TypeScript cannot prove a spread of the generic Endpoints[R] parameters still satisfies that same generic type"
-			},
-			{
-				file: "src/core/verbs/scrub/rest.ts",
-				text: "res.data as Item[]",
-				count: 1,
-				reason: "the typed bridge's collectList: the route's data is the item array by the bridge's own list-route contract"
-			},
-			{
-				file: "src/core/verbs/scrub/snapshot.ts",
-				text: '{ ...params, per_page: PAGE, page, ...withSignal(opts) } as Endpoints[R]["parameters"] & SignalOption',
-				count: 1,
-				reason: "the snapshot's collect: the same generic spread as collectList"
-			},
-			{
-				file: "src/core/verbs/scrub/destruction.ts",
-				text: '{ ...params, per_page: PAGE, page } as Endpoints[R]["parameters"] & SignalOption',
-				count: 1,
-				reason: "the destruction walk's collect: the same generic spread as collectList"
 			}
 		];
 		// The cast's EXACT text, whitespace-normalized (round-4 L1): a prefix would exempt a

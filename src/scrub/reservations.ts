@@ -256,6 +256,16 @@ export function unknownDestructionKey(after: DestructionSet): string | null {
 	return null;
 }
 
+/** The first field the read left unknown, with why: `<why> — <key> is unknown`, or null when
+ * everything is known. It looks at the null counts and at `unread`, so a missing `wiki` or
+ * `pages` flag counts too. A null with no recorded reason (a fixture's bare null) reads as
+ * the walk cap, the wording it always had. Stars and watchers are shown only. */
+export function unknownDestructionText(set: DestructionSet): string | null {
+	const key = unknownDestructionKey(set) ?? Object.keys(set.unread ?? {}).find((k) => k !== "stars" && k !== "watchers") ?? null;
+	if (key === null) return null;
+	return `${set.unread?.[key] ?? "hit the walk cap"} — ${key} is unknown`;
+}
+
 export function destructionGrown(before: DestructionSet, after: DestructionSet): boolean {
 	for (const key of DESTRUCTION_COUNTS) {
 		// Shown only: growth in these two never fails a consume or a draw.
@@ -398,7 +408,12 @@ export function destructionSummary(set: DestructionSet): string {
 	for (const key of DESTRUCTION_COUNTS) {
 		const n = set[key];
 		if (n === null) continue;
-		parts.push(`${n} ${label(key)}`);
+		const hidden = key === "forks" ? (set.hidden?.forks ?? 0) : 0;
+		parts.push(
+			hidden > 0
+				? `${n} ${label(key)} (GitHub counts ${n + hidden}; ${hidden} ${hidden === 1 ? "is" : "are"} not visible to the scrub credential)`
+				: `${n} ${label(key)}`
+		);
 	}
 	for (const key of keysOf(set.secrets)) {
 		const n = set.secrets[key];
@@ -484,7 +499,10 @@ export function reserveResult(input: {
 			// shows what the ack covers instead: the packages, or plainly that there are none.
 			if (reservation.step === "npm_ack") return ` — packages: ${packageList(item.packages)}`;
 			const counts = destructionSummary(item.destructionSet);
-			const provenance = reservation.step === "delete" ? ` — npm provenance: ${item.npmProvenance ? "attested" : "none"}` : "";
+			const provenance =
+				reservation.step === "delete"
+					? ` — npm provenance: ${item.npmProvenance ? "attested" : "none"}${item.npm ? ` [${item.npm.note}]` : ""}`
+					: "";
 			return ` — ${counts}${provenance}`;
 		};
 		const summary = batchResultLines({
@@ -522,6 +540,7 @@ export function reserveResult(input: {
 	if (reservation.kind === "delete") {
 		detail.issueCount = reservation.issueCount;
 		detail.npmProvenance = reservation.npmProvenance;
+		if (reservation.npm) detail.npm = { note: reservation.npm.note };
 	}
 	if (reservation.kind === "npm_ack") {
 		detail.packages = [...reservation.packages];

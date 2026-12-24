@@ -24,6 +24,7 @@
 import type { Octokit } from "@octokit/core";
 import {
 	collectList,
+	fullList,
 	gql,
 	gqlArray,
 	gqlNumber,
@@ -31,8 +32,10 @@ import {
 	gqlOptional,
 	gqlString,
 	GraphqlReadError,
+	isRecord as isRecordRest,
 	recordOf,
 	req,
+	walkList,
 	withSignal,
 	type Endpoints
 } from "../core/verbs/scrub/rest.ts";
@@ -150,7 +153,7 @@ export interface ScrubGithub {
 	/** The npm-provenance check (design #291 §6): the repo's root package.json package
 	 * against the registry — whether any visible version is provenance-attested, and the
 	 * package names the ack list must cover. Workspace members are taken as declared. */
-	npmProvenance(fullName: string): Promise<{ provenance: boolean; packages: string[] }>;
+	npmProvenance(fullName: string): Promise<{ provenance: boolean; packages: string[]; note?: string }>;
 	/** A repo's facts for the create's adoption (GET /repos/{owner}/{repo} — the docs'
 	 * "Get a repository"): the id, the canonical name, private, the creation time and
 	 * whether discussions are on. Undefined when there is no repo (404); other failures
@@ -465,9 +468,22 @@ export function scrubGithub(octokit: () => Octokit, holdingRepo: string, opts: {
 			const { owner, repo } = split(fullName);
 			return repoNodeIdOf(octokit(), owner, repo, signal());
 		},
-		holdingLabels: () => collectList(octokit(), "GET /repos/{owner}/{repo}/labels", { owner: holding.owner, repo: holding.repo }, signal()),
+		holdingLabels: () =>
+			fullList(
+				octokit(),
+				"GET /repos/{owner}/{repo}/labels",
+				{ owner: holding.owner, repo: holding.repo },
+				{ id: (row) => row.name },
+				signal()
+			),
 		holdingMilestones: () =>
-			collectList(octokit(), "GET /repos/{owner}/{repo}/milestones", { owner: holding.owner, repo: holding.repo, state: "all" }, signal()),
+			fullList(
+				octokit(),
+				"GET /repos/{owner}/{repo}/milestones",
+				{ owner: holding.owner, repo: holding.repo, state: "all" },
+				{ id: (row) => row.number },
+				signal()
+			),
 		createHoldingLabel: (label) =>
 			req(octokit(), "POST /repos/{owner}/{repo}/labels", { owner: holding.owner, repo: holding.repo, ...label, ...signal() }).then(
 				() => undefined
@@ -506,11 +522,17 @@ export function scrubGithub(octokit: () => Octokit, holdingRepo: string, opts: {
 		repoCreate: (fullName, opts) => repoCreateOf(octokit(), fullName, opts, signal()),
 		labels: (fullName) => {
 			const { owner, repo } = split(fullName);
-			return collectList(octokit(), "GET /repos/{owner}/{repo}/labels", { owner, repo }, signal());
+			return fullList(octokit(), "GET /repos/{owner}/{repo}/labels", { owner, repo }, { id: (row) => row.name }, signal());
 		},
 		milestones: (fullName) => {
 			const { owner, repo } = split(fullName);
-			return collectList(octokit(), "GET /repos/{owner}/{repo}/milestones", { owner, repo, state: "all" }, signal());
+			return fullList(
+				octokit(),
+				"GET /repos/{owner}/{repo}/milestones",
+				{ owner, repo, state: "all" },
+				{ id: (row) => row.number },
+				signal()
+			);
 		},
 		createLabel: (fullName, label) => {
 			const { owner, repo } = split(fullName);
@@ -548,14 +570,20 @@ export function scrubGithub(octokit: () => Octokit, holdingRepo: string, opts: {
 		},
 		issueComments: (fullName, number) => {
 			const { owner, repo } = split(fullName);
-			return collectList(
+			return fullList(
 				octokit(),
 				"GET /repos/{owner}/{repo}/issues/{issue_number}/comments",
 				{ owner, repo, issue_number: number },
+				{ id: (row) => row.id },
 				signal()
 			).then((items) =>
-				// The map's typed comment rows; a row whose id/body is mistyped is skipped.
-				items.flatMap((c) => (typeof c.id === "number" && typeof c.body === "string" ? [{ id: c.id, body: c.body }] : []))
+				// A comment the broker cannot name or read is never skipped: a rebuild could post
+				// its comment a second time.
+				items.map((c) => {
+					if (typeof c.id !== "number" || typeof c.body !== "string")
+						throw new Error("GET /repos/{owner}/{repo}/issues/{issue_number}/comments gave a comment without a numeric id or a text body");
+					return { id: c.id, body: c.body };
+				})
 			);
 		},
 		addComment: (fullName, number, body) => {
@@ -732,10 +760,18 @@ export function scrubGithub(octokit: () => Octokit, holdingRepo: string, opts: {
 				...withSignal(signal())
 			}).then(() => undefined);
 		},
-		orgIssueTypes: (org) =>
-			req(octokit(), "GET /orgs/{org}/issue-types", { org, ...withSignal(signal()) }).then((res) =>
-				res.data.map((t) => t?.name).filter((n): n is string => typeof n === "string" && n.length > 0)
-			),
+		orgIssueTypes: async (org) => {
+			// Not a paged route, so a list of 100 or more is complete: only its rows are checked.
+			const walk = await walkList(
+				octokit(),
+				"GET /orgs/{org}/issue-types",
+				{ org },
+				{ id: (row) => (typeof row.name === "string" ? row.name : undefined), pages: 1 },
+				signal()
+			);
+			if ("why" in walk) throw new Error(`GET /orgs/{org}/issue-types ${walk.why}`);
+			return walk.ids;
+		},
 		addSubIssue: (fullName, parentNumber, childId) => {
 			const { owner, repo } = split(fullName);
 			return req(octokit(), "POST /repos/{owner}/{repo}/issues/{issue_number}/sub_issues", {
@@ -791,25 +827,16 @@ export function scrubGithub(octokit: () => Octokit, holdingRepo: string, opts: {
 		},
 		listVariables: async (fullName) => {
 			const { owner, repo } = split(fullName);
-			// The list response is an OBJECT carrying the variables array (the docs' shape),
-			// so the pagination reads .variables off each page.
-			const out: Array<{ name: string; value: string }> = [];
-			for (let page = 1; page <= 10; page++) {
-				const res = await req(octokit(), "GET /repos/{owner}/{repo}/actions/variables", {
-					owner,
-					repo,
-					per_page: 100,
-					page,
-					...withSignal(signal())
-				});
-				const vars = res.data.variables ?? [];
-				for (const v of vars) {
-					const name = String(v.name ?? "");
-					if (name !== "") out.push({ name, value: String(v.value ?? "") });
-				}
-				if (vars.length < 100) return out;
-			}
-			throw new Error("GET /repos/{owner}/{repo}/actions/variables has more than 1000 items");
+			// The list response is an OBJECT carrying the variables array (the docs' shape). A
+			// row is named only when its value is text; GitHub serves 30 a page.
+			const rows = await fullList(
+				octokit(),
+				"GET /repos/{owner}/{repo}/actions/variables",
+				{ owner, repo },
+				{ key: "variables", id: (row) => (typeof row.value === "string" ? row.name : undefined), pages: 34 },
+				signal()
+			);
+			return rows.map((v) => ({ name: String(v.name), value: String(v.value) }));
 		},
 		updateVariable: (fullName, name, value) => {
 			const { owner, repo } = split(fullName);
@@ -873,15 +900,22 @@ export function scrubGithub(octokit: () => Octokit, holdingRepo: string, opts: {
 		},
 		listIssueDatabaseIds: (fullName) => {
 			const { owner, repo } = split(fullName);
-			return collectList(octokit(), "GET /repos/{owner}/{repo}/issues", { owner, repo, state: "all" }, signal()).then((items) =>
-				// The map's typed issue rows: id is a number, pull_request marks a PR.
-				// The map's issue id is number | bigint — the seam's contract is number.
-				items.filter((i) => i.pull_request === undefined).map((i) => Number(i.id))
+			return fullList(octokit(), "GET /repos/{owner}/{repo}/issues", { owner, repo, state: "all" }, { id: (row) => row.id }, signal()).then(
+				(items) =>
+					// A row's id is what the sub-issue guard compares: it must be a whole number. A row
+					// is a PR only when `pull_request` is an object.
+					items
+						.filter((i) => !isRecordRest(i.pull_request))
+						.map((i) => {
+							const id = Number(i.id);
+							if (!Number.isInteger(id)) throw new Error("GET /repos/{owner}/{repo}/issues returned an issue without a numeric id");
+							return id;
+						})
 			);
 		},
 		listWebhooks: (fullName) => {
 			const { owner, repo } = split(fullName);
-			return collectList(octokit(), "GET /repos/{owner}/{repo}/hooks", { owner, repo }, signal()).then((items) =>
+			return fullList(octokit(), "GET /repos/{owner}/{repo}/hooks", { owner, repo }, { id: (row) => row.id }, signal()).then((items) =>
 				// The map's typed hook rows: id, config, events, active.
 				items.map((h) => ({
 					id: h.id,
@@ -1053,7 +1087,7 @@ export function scrubGithub(octokit: () => Octokit, holdingRepo: string, opts: {
 			}),
 		listRulesets: (fullName) => {
 			const { owner, repo } = split(fullName);
-			return collectList(octokit(), "GET /repos/{owner}/{repo}/rulesets", { owner, repo }, signal());
+			return fullList(octokit(), "GET /repos/{owner}/{repo}/rulesets", { owner, repo }, { id: (row) => row.id }, signal());
 		},
 		branchProtection: (fullName, branch) => {
 			const { owner, repo } = split(fullName);
@@ -1074,56 +1108,64 @@ export function scrubGithub(octokit: () => Octokit, holdingRepo: string, opts: {
 
 /** The issue count over EVERY issue (open and closed — closed issues are destroyed just
  * as dead), PRs excluded. Paginates to the END of the list (large repos are in scope — a
- * cap here would make a big repo unscrubbable), so the read only ends on a short page. */
+ * cap here would make a big repo unscrubbable). The answer is only ever compared with zero,
+ * so a repeated row can't change it and the walk skips the distinct check; a page, total or
+ * row that isn't well-formed throws, never reads as zero. When the REST list finds no issue
+ * a second, independent count (GraphQL's `issues.totalCount`) must also be zero. */
 async function allIssuesOf(
 	octokit: Octokit,
 	owner: string,
 	repo: string,
 	signal: { signal: AbortSignal } | undefined
 ): Promise<{ count: number; lowest: number | undefined }> {
-	let count = 0;
-	let lowest: number | undefined;
-	for (let page = 1; ; page++) {
-		const res = await req(octokit, "GET /repos/{owner}/{repo}/issues", {
-			owner,
-			repo,
-			state: "all",
-			per_page: 100,
-			page,
-			...withSignal(signal)
-		});
-		// The map's data IS the issue array; the item shape is checked as it is read.
-		const data = Array.isArray(res.data) ? res.data : [];
-		for (const item of data) {
-			if (typeof item.number !== "number" || item.pull_request !== undefined) continue;
-			count++;
-			lowest = lowest === undefined ? item.number : Math.min(lowest, item.number);
-		}
-		if (data.length < 100) return { count, lowest };
+	const route = "GET /repos/{owner}/{repo}/issues";
+	const walk = await walkList(
+		octokit,
+		route,
+		{ owner, repo, state: "all" },
+		{ id: (row) => row.number, pages: Number.POSITIVE_INFINITY },
+		signal
+	);
+	if ("why" in walk) throw new Error(`${route} ${walk.why}`);
+	// `pull_request` marks a PR only when it is an object.
+	const numbers = walk.rows.filter((item) => !isRecordRest(item.pull_request)).map((item) => Number(item.number));
+	if (numbers.length === 0) await expectNoIssues(octokit, owner, repo, signal);
+	return { count: numbers.length, lowest: numbers.length === 0 ? undefined : numbers.reduce((a, b) => (b < a ? b : a)) };
+}
+
+/** The second count behind an empty issue list: GitHub's own `issues.totalCount` must be zero. */
+async function expectNoIssues(octokit: Octokit, owner: string, repo: string, signal: { signal: AbortSignal } | undefined): Promise<void> {
+	const envelope = await gql(
+		octokit,
+		`query($owner:String!$repo:String!){repository(owner:$owner name:$repo){issues(first:100){totalCount}}}`,
+		{ owner, repo },
+		signal
+	);
+	const errors = envelope?.errors;
+	if (envelope === undefined || errors !== undefined)
+		throw new Error(`the issue list is empty but GitHub's second count could not be read (${JSON.stringify(errors ?? "no data")})`);
+	let total: number;
+	try {
+		const repository = gqlObject(gqlOptional(envelope.data, "repository"), "repository");
+		const issues = gqlObject(gqlOptional(repository, "issues"), "repository.issues");
+		total = gqlNumber(issues, "totalCount", "repository.issues");
+	} catch (err) {
+		if (err instanceof GraphqlReadError)
+			throw new Error(`the issue list is empty but GitHub's second count is unreadable (${err.message})`, { cause: err });
+		throw err;
 	}
+	if (!Number.isInteger(total) || total < 0) throw new Error("the issue list is empty but GitHub's second count is not a whole number");
+	if (total > 0) throw new Error(`the issue list is empty but GitHub counts ${total} issue${total === 1 ? "" : "s"}`);
 }
 
 /** Whether the repo has ANY pull request (open or closed — PC's adoption needs zero PRs
- * as much as zero issues): 1 at the first PR, 0 when there is none (round-4 L8 — the
- * walk stops at the answer). The REST pulls list's item shape is not read beyond its
- * number. */
+ * as much as zero issues): 1 when the first page has a row, 0 when it is empty. One page
+ * decides, so a page that isn't well-formed throws rather than reading as zero. */
 async function pullCountOf(octokit: Octokit, owner: string, repo: string, signal: { signal?: AbortSignal } | undefined): Promise<number> {
-	// The only consumer is the adoption's zero-check, so the walk stops at the FIRST PR
-	// (round-4 L8): a repo with PRs reads 1, an empty one 0 — no page walk past the answer.
-	for (let page = 1; ; page++) {
-		const res = await req(octokit, "GET /repos/{owner}/{repo}/pulls", {
-			owner,
-			repo,
-			state: "all",
-			per_page: 100,
-			page,
-			...withSignal(signal)
-		});
-		const data = Array.isArray(res.data) ? res.data : [];
-		const hasNumber = (v: unknown): v is { number: unknown } => typeof v === "object" && v !== null && "number" in v;
-		if (data.some(hasNumber)) return 1;
-		if (data.length < 100) return 0;
-	}
+	const route = "GET /repos/{owner}/{repo}/pulls";
+	const walk = await walkList(octokit, route, { owner, repo, state: "all" }, { id: (row) => row.number, pages: 1 }, signal);
+	if ("why" in walk) throw new Error(`${route} ${walk.why}`);
+	return walk.rows.length > 0 ? 1 : 0;
 }
 
 /** An issue's node id, its repository's numeric database id, and its creation time — one
@@ -1301,14 +1343,9 @@ async function findTransferredIssueOf(
 		const pageInfo = gqlObject(gqlOptional(conn, "pageInfo"), "repository.issues.pageInfo");
 		for (const raw of gqlArray(conn, "nodes", "repository.issues")) {
 			const node = gqlObject(raw, "repository.issues.nodes[]");
-			let id: string;
-			let number: number;
-			try {
-				id = gqlString(node, "id", "node");
-				number = gqlNumber(node, "number", "node");
-			} catch {
-				continue; // a node without an id/number is not a holding issue
-			}
+			// A node without an id or number can't be told from the one being looked for: the read throws.
+			const id = gqlString(node, "id", "node");
+			const number = gqlNumber(node, "number", "node");
 			if (node.createdAt !== createdAt) continue;
 			const timeline = gqlObject(gqlOptional(node, "timelineItems"), "node.timelineItems");
 			const events = gqlArray(timeline, "nodes", "node.timelineItems.nodes");
@@ -1320,7 +1357,10 @@ async function findTransferredIssueOf(
 			});
 			if (fromRepo) matches.push({ nodeId: id, number });
 		}
-		if (gqlOptional(pageInfo, "hasNextPage") !== true) {
+		const hasNext = gqlOptional(pageInfo, "hasNextPage");
+		if (typeof hasNext !== "boolean")
+			throw new GraphqlReadError("the GraphQL read's repository.issues.pageInfo.hasNextPage is missing or mistyped");
+		if (!hasNext) {
 			const firstMatch = matches[0];
 			if (matches.length === 1 && firstMatch) return firstMatch;
 			if (matches.length > 1)
@@ -1411,8 +1451,13 @@ async function issueAtOf(
 	}
 }
 
+type ArchivedComment = { id: number; author: string; body: string; createdAt: string };
+
 /** One issue's whole original record, for the archive (N4): the issue read plus every
- * comment page. */
+ * comment page. The issue's own `comments` is the list's total: an archive is written only
+ * when the comments listed are exactly the ones GitHub counts, so a short archive never
+ * exists. A malformed answer throws at once; a count that doesn't match is read again, a
+ * fresh pair of equal, matching reads deciding, 3 tries in all. */
 async function issueArchiveOf(
 	octokit: Octokit,
 	owner: string,
@@ -1428,51 +1473,100 @@ async function issueArchiveOf(
 	createdAt: string | null;
 	closedAt: string | null;
 	labels: string[];
-	comments: Array<{ id: number; author: string; body: string; createdAt: string }>;
+	comments: ArchivedComment[];
 }> {
-	const res = await req(octokit, "GET /repos/{owner}/{repo}/issues/{issue_number}", {
-		owner,
-		repo,
-		issue_number: number,
-		...withSignal(signal)
-	});
-	const data = res.data;
-	if (typeof data.node_id !== "string" || typeof data.number !== "number")
-		throw new Error(`issue #${number} did not read back with its ids`);
-	const comments: Array<{ id: number; author: string; body: string; createdAt: string }> = [];
-	for (let page = 1; ; page++) {
-		const cres = await req(octokit, "GET /repos/{owner}/{repo}/issues/{issue_number}/comments", {
+	const url = `https://github.com/${owner}/${repo}/issues/${number}`;
+	const commentsRoute = "GET /repos/{owner}/{repo}/issues/{issue_number}/comments";
+	/** One read of the issue and its comments: clean, or why not (a count that doesn't match, or a repeat). */
+	const once = async () => {
+		const res = await req(octokit, "GET /repos/{owner}/{repo}/issues/{issue_number}", {
 			owner,
 			repo,
 			issue_number: number,
-			per_page: 100,
-			page,
 			...withSignal(signal)
 		});
-		const items = Array.isArray(cres.data) ? cres.data : [];
-		for (const c of items) {
-			const user = recordOf(c.user);
-			if (typeof c.id === "number" && typeof c.body === "string")
-				comments.push({
-					id: c.id,
-					author: String(user?.login ?? ""),
-					body: c.body,
-					createdAt: typeof c.created_at === "string" ? c.created_at : ""
-				});
+		const data = res.data;
+		if (typeof data.node_id !== "string" || typeof data.number !== "number")
+			throw new Error(`issue #${number} did not read back with its ids`);
+		if (typeof data.title !== "string") throw new Error(`issue #${number} did not read back with a title`);
+		if (data.body !== null && typeof data.body !== "string") throw new Error(`issue #${number} did not read back with a body`);
+		const counted = data.comments;
+		if (typeof counted !== "number" || !Number.isInteger(counted) || counted < 0)
+			throw new Error(`issue #${number} did not read back with its comment count`);
+		// A label may be a plain string (GitHub's schema allows both forms) or an object with a
+		// name; one that has neither is refused, as the title is: the issue is deleted after.
+		if (!Array.isArray(data.labels)) throw new Error(`issue #${number} did not read back with its labels`);
+		const labels: string[] = [];
+		for (const label of data.labels) {
+			const labelName = typeof label === "string" ? label : isRecord(label) ? label.name : undefined;
+			if (typeof labelName !== "string" || labelName === "") throw new Error(`issue #${number} has a label without a name`);
+			labels.push(labelName);
 		}
-		if (items.length < 100) break;
-	}
-	return {
-		nodeId: data.node_id,
-		number: data.number,
-		title: typeof data.title === "string" ? data.title : null,
-		body: typeof data.body === "string" ? data.body : null,
-		state: typeof data.state === "string" ? data.state : "open",
-		createdAt: typeof data.created_at === "string" ? data.created_at : null,
-		closedAt: typeof data.closed_at === "string" ? data.closed_at : null,
-		labels: Array.isArray(data.labels) ? data.labels.map((l) => (isRecord(l) ? String(l.name ?? "") : "")).filter(Boolean) : [],
-		comments
+		const walk = await walkList(
+			octokit,
+			commentsRoute,
+			{ owner, repo, issue_number: number },
+			{ id: (row) => (typeof row.id === "number" ? row.id : undefined), pages: Number.POSITIVE_INFINITY },
+			signal
+		);
+		if ("why" in walk) {
+			if (!walk.mismatch) throw new Error(`${commentsRoute} ${walk.why}`);
+			return { clean: false as const, why: walk.why };
+		}
+		const comments: ArchivedComment[] = [];
+		for (const row of walk.rows) {
+			// A body that is null counts as empty text; one that is missing is refused.
+			if (row.body !== null && typeof row.body !== "string") throw new Error(`${commentsRoute} gave a comment without its body`);
+			const user = recordOf(row.user);
+			comments.push({
+				id: Number(row.id),
+				author: String(user?.login ?? ""),
+				body: row.body ?? "",
+				createdAt: typeof row.created_at === "string" ? row.created_at : ""
+			});
+		}
+		if (new Set(walk.ids).size !== walk.ids.length) return { clean: false as const, why: "gave the same comment twice" };
+		if (comments.length !== counted)
+			return { clean: false as const, why: `GitHub counts ${counted} comments on ${url} but lists ${comments.length}` };
+		return { clean: true as const, data, node: data.node_id, comments, ids: walk.ids, labels };
 	};
+	let why = "";
+	let mismatched = false;
+	for (let attempt = 1; attempt <= 3; attempt++) {
+		const first = await once();
+		if (!first.clean) {
+			why = first.why;
+			mismatched = true;
+			continue;
+		}
+		// One clean read decides only before any mismatch: the issue's count is the total.
+		let chosen = first;
+		if (mismatched) {
+			const second = await once();
+			if (!second.clean) {
+				why = second.why;
+				continue;
+			}
+			if (first.ids.length !== second.ids.length || !first.ids.every((id, i) => id === second.ids[i])) {
+				why = `the comments on ${url} differ between two reads`;
+				continue;
+			}
+			chosen = second;
+		}
+		const data = chosen.data;
+		return {
+			nodeId: chosen.node,
+			number: data.number,
+			title: data.title,
+			body: typeof data.body === "string" ? data.body : null,
+			state: typeof data.state === "string" ? data.state : "open",
+			createdAt: typeof data.created_at === "string" ? data.created_at : null,
+			closedAt: typeof data.closed_at === "string" ? data.closed_at : null,
+			labels: chosen.labels,
+			comments: chosen.comments
+		};
+	}
+	throw new Error(why);
 }
 
 /** One issue's metadata for placeholder_delete: the comment count, the user content edit
@@ -1591,8 +1685,9 @@ async function commitCountOf(octokit: Octokit, fullName: string, signal: { signa
 			per_page: 1,
 			...withSignal(signal)
 		});
-		const data = Array.isArray(res.data) ? res.data : [];
-		return data.length > 0 ? 1 : 0;
+		// Only an array is an answer: anything else is a wrong read, never "no commits".
+		if (!Array.isArray(res.data)) throw new Error("GET /repos/{owner}/{repo}/commits did not return an array");
+		return res.data.length > 0 ? 1 : 0;
 	} catch (err) {
 		if (errStatus(err) === 409) return 0; // an empty repo
 		throw err;
@@ -1642,16 +1737,20 @@ async function repoCreateOf(
 	return { id: created.data.id, fullName: created.data.full_name };
 }
 
-/** The npm-provenance check: the repo's root package.json against the registry. */
+/** The npm-provenance check: the repo's root package.json against the registry. Only an
+ * answer that is clearly "there is no package" reads as `none`; a file that can't be read, a
+ * manifest that isn't an object and a registry answer of any unknown shape throw, so the
+ * gate never reads "none" from something it did not understand. */
 async function npmProvenanceOf(
 	octokit: Octokit,
 	fullName: string,
 	signal: { signal: AbortSignal } | undefined
-): Promise<{ provenance: boolean; packages: string[] }> {
+): Promise<{ provenance: boolean; packages: string[]; note?: string }> {
 	const parsed = splitFullName(fullName);
 	if (!parsed) throw new Error(`"${fullName}" is not an owner/repo name`);
 	const { owner, repo } = parsed;
-	let manifest: { name?: unknown; workspaces?: unknown };
+	const none: { provenance: boolean; packages: string[] } = { provenance: false, packages: [] };
+	let manifest: Record<string, unknown>;
 	try {
 		const res = await req(octokit, "GET /repos/{owner}/{repo}/contents/{path}", {
 			owner,
@@ -1659,33 +1758,55 @@ async function npmProvenanceOf(
 			path: "package.json",
 			...withSignal(signal)
 		});
-		// The contents response is a union (file | dir | symlink | submodule | array): the
-		// discriminant picks the file variant, whose content carries the base64 manifest.
-		const file = Array.isArray(res.data) ? undefined : res.data.type === "file" ? res.data : undefined;
-		const raw = file?.content;
-		if (typeof raw !== "string") return { provenance: false, packages: [] };
-		const parsedManifest: unknown = JSON.parse(Buffer.from(raw, "base64").toString("utf8"));
-		manifest = isRecord(parsedManifest) ? parsedManifest : {};
+		// The contents response is a union (file | dir | symlink | submodule | array): a folder
+		// or a submodule at that path is no manifest.
+		if (Array.isArray(res.data)) return none;
+		if (res.data.type === "submodule") return none;
+		if (res.data.type !== "file")
+			throw new Error(`package.json is a ${String(res.data.type)}, not a file — the provenance gate cannot read it`);
+		const raw = res.data.content;
+		// A file over 1 MB comes back with no content: it can't be read here, so it isn't "none".
+		if (typeof raw !== "string" || raw.length === 0)
+			throw new Error("package.json came back with no readable content — the provenance gate cannot read it");
+		let json: unknown;
+		try {
+			json = JSON.parse(Buffer.from(raw, "base64").toString("utf8"));
+		} catch {
+			throw new Error("package.json is not valid JSON — the provenance gate cannot read it");
+		}
+		if (!isRecordRest(json)) throw new Error("package.json is not a JSON object — the provenance gate cannot read it");
+		manifest = json;
 	} catch (err) {
-		if (errStatus(err) === 404) return { provenance: false, packages: [] }; // no package.json: nothing to ack
+		if (errStatus(err) === 404) return none; // no package.json: nothing to ack
 		throw err;
 	}
-	if (typeof manifest.name !== "string" || !manifest.name) return { provenance: false, packages: [] };
+	const name = manifest.name;
+	if (typeof name !== "string" || !name) return none;
 	// The registry is public; a plain fetch (the signal still bounds it).
 	// The registry URL form: an unscoped name goes in as-is, a scoped one as
 	// `@scope%2fname` — the @ stays literal and the / is percent-encoded
 	// (https://docs.npmjs.com/registry-package-format; encodeURIComponent would also
 	// encode the @, which the registry answers 404).
-	const encoded = npmRegistryPath(manifest.name);
-	const packumentRes = await fetch(`https://registry.npmjs.org/${encoded}`, { signal: signal?.signal });
-	if (packumentRes.status === 404) return { provenance: false, packages: [] }; // never published: nothing to ack
+	const packumentRes = await fetch(`https://registry.npmjs.org/${npmRegistryPath(name)}`, { signal: signal?.signal });
+	if (packumentRes.status === 404) return { ...none, note: `${name} is not on the public registry; a private package answers the same` };
 	if (!packumentRes.ok)
-		throw new Error(`the npm registry returned ${packumentRes.status} for ${manifest.name} — the provenance gate cannot read it`);
-	const parsedPackument: unknown = await packumentRes.json();
-	const versions = isRecord(parsedPackument) && isRecord(parsedPackument.versions) ? parsedPackument.versions : {};
-	const provenance = Object.values(versions).some(
+		throw new Error(`the npm registry returned ${packumentRes.status} for ${name} — the provenance gate cannot read it`);
+	let packument: unknown;
+	try {
+		packument = await packumentRes.json();
+	} catch {
+		throw new Error(`the npm registry's answer for ${name} is not JSON — the provenance gate cannot read it`);
+	}
+	if (!isRecordRest(packument) || packument.name !== name)
+		throw new Error(`the npm registry's answer for ${name} is not that package's record — the provenance gate cannot read it`);
+	if (!isRecordRest(packument.versions)) {
+		// An unpublished package keeps its record with a time.unpublished entry and no versions.
+		if (isRecordRest(packument.time) && isRecordRest(packument.time.unpublished)) return none;
+		throw new Error(`the npm registry's record for ${name} has no versions — the provenance gate cannot read it`);
+	}
+	const provenance = Object.values(packument.versions).some(
 		(v) => isRecord(v) && isRecord(v.dist) && isRecord(v.dist.attestations) && v.dist.attestations.provenance != null
 	);
 	// Workspace members are taken as declared: only the root package is checked.
-	return { provenance, packages: provenance ? [manifest.name] : [] };
+	return { provenance, packages: provenance ? [name] : [] };
 }
