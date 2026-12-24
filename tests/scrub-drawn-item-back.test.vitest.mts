@@ -145,8 +145,8 @@ const withSecond = (h: Harness): void => {
 	h.store.write({ ...state, grants: [{ ...grant!, items }] });
 };
 
-const cancel = (h: Harness, items?: string[]) =>
-	h.call({ action: "batch_cancel", grantId: "grant-1", session: "sess-1", scrubToken: "tok-1", ...(items ? { items } : {}) }) as Promise<{
+const cancel = (h: Harness, items?: string[], grantId = "grant-1") =>
+	h.call({ action: "batch_cancel", grantId, session: "sess-1", scrubToken: "tok-1", ...(items ? { items } : {}) }) as Promise<{
 		note?: string;
 	}>;
 
@@ -159,18 +159,42 @@ describe("a batch_cancel while the item is being drawn", () => {
 		});
 		withSecond(h);
 		await expect(h.call(draw)).rejects.toThrow(/closed or ran out while the call ran/);
-		expect(answer?.note).toMatch(/already being drawn: example-org\/repo\..*not put back to ready/);
+		expect(answer).toMatchObject({
+			note: expect.stringMatching(/already being drawn: example-org\/repo\..*may still finish.*not put back to ready/)
+		});
 		expect(h.readState().grants![0]!.items.map((i) => i.status)).toEqual(["drawn", "ready"]);
 		expect(h.github.repoDelete).not.toHaveBeenCalled();
 	});
 
-	it.each(steps)("$step: a cancel of the whole grant leaves the item used up", async ({ make }) => {
+	it.each([
+		{ step: "delete", make: deleteDraw, refused: /the grant is no longer live/ },
+		{ step: "npm_ack", make: ackDraw, refused: /closed or ran out while the call ran/ }
+	])("$step: a cancel of the whole grant leaves the item used up", async ({ make, refused }) => {
 		const h = make(async (at) => {
 			await cancel(at);
 			await close(at);
 		});
 		withSecond(h);
-		await expect(h.call(draw)).rejects.toThrow(/closed or ran out while the call ran/);
+		await expect(h.call(draw)).rejects.toThrow(refused);
 		expect(h.readState().grants![0]!.items.map((i) => i.status)).toEqual(["drawn", "dropped"]);
+	});
+
+	it.each(steps)("$step: a step that finishes after a cancel says when the cancel came", async ({ make }) => {
+		const h = make(async (at) => void (await cancel(at, ["example-org/repo"])));
+		withSecond(h);
+		await expect(h.call(draw)).resolves.toBeTruthy();
+		expect(item(h).status).toBe("drawn");
+		expect(item(h).reason).toBe("cancel came while it was being drawn");
+	});
+
+	it("a cancel in another grant leaves that grant's recorded outcome", async () => {
+		const h = deleteDraw(async (at) => void (await cancel(at, ["example-org/repo"], "grant-2")));
+		const state = h.readState();
+		const [grant] = state.grants;
+		const used = { ...grant!.items[0]!, status: "drawn" as const, reason: "failed: earlier" };
+		const spare = { ...grant!.items[0]!, id: 12, name: "example-org/clean" };
+		h.store.write({ ...state, grants: [grant!, { ...grant!, grantId: "grant-2", items: [used, spare] }] });
+		await expect(h.call(draw)).resolves.toBeTruthy();
+		expect(h.readState().grants![1]!.items[0]!.reason).toBe("failed: earlier");
 	});
 });
