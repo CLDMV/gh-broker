@@ -107,8 +107,10 @@ export function commandWith(command: string[], argv: string[], provider: Backend
 function editable(path: string): string {
 	try {
 		return quoted(realpathSync(path));
-	} catch {
-		return quoted(path); // not there, or out of reach: the name as given
+	} catch (err) {
+		// not there, or out of reach: the name as given
+		if (["ENOENT", "ENOTDIR", "ELOOP", "EACCES"].includes((err as NodeJS.ErrnoException).code ?? "")) return quoted(path);
+		throw err;
 	}
 }
 
@@ -257,7 +259,7 @@ async function checks(o: PreflightInput): Promise<Preflight> {
 	const optional = new Set(optionalCredNames(merged));
 	for (const name of needed)
 		if (Object.hasOwn(o.imported, name) && typeof o.imported[name] !== "string") throw notText(name, opts.secretsFile!);
-	const seenCreds = credsSignature(credsDir);
+	const seenCreds = credsSignature(credsDir, needed);
 	const priorProvider = merged.secrets?.provider ?? "systemd-creds";
 	let provider: Backend | undefined = opts.provider;
 	if (!provider) {

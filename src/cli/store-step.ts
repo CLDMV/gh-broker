@@ -21,7 +21,6 @@
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { credentialPlan, type CredentialPlanOptions } from "./credentials.ts";
-import { listIfThere } from "./exists.ts";
 import { fileSignature, generateSeed } from "./otp.ts";
 import { withStoreLock, StoreBusy, StoreLockLost } from "./store-lock.ts";
 
@@ -64,19 +63,24 @@ export function configText(path: string): string | undefined {
 
 export const secretsSignature = (path: string): string => looked(path, () => fileSignature(path));
 
-/** The `.cred` files by name, each with its signature. */
-export function credsSignature(credsDir: string): string {
-	const names = looked(credsDir, () => listIfThere(credsDir))
-		.filter((f) => f.endsWith(".cred"))
-		.sort();
-	return names.map((f) => `${f}=${looked(join(credsDir, f), () => fileSignature(join(credsDir, f)))}`).join("\n");
+/**
+ * The signatures of the `.cred` files of these names, "missing" for one that isn't there. Only the names the
+ * config uses are looked at: another file in the folder is none of this run's business.
+ */
+export function credsSignature(credsDir: string, names: string[]): string {
+	return names
+		.map((name) => {
+			const file = join(credsDir, `${name}.cred`);
+			return `${name}=${looked(file, () => fileSignature(file))}`;
+		})
+		.join("\n");
 }
 
 /** What changed since `before`, or undefined. */
-export function changedSince(before: Seen, paths: StorePaths): string | undefined {
+export function changedSince(before: Seen, paths: StorePaths, names: string[]): string | undefined {
 	if (configText(paths.config) !== before.config) return `the config ${paths.config}`;
 	if (secretsSignature(paths.secrets) !== before.secrets) return `the secrets file ${paths.secrets}`;
-	if (credsSignature(paths.credsDir) !== before.creds) return `the credentials folder ${paths.credsDir}`;
+	if (credsSignature(paths.credsDir, names) !== before.creds) return `the credentials folder ${paths.credsDir}`;
 	return undefined;
 }
 
@@ -129,7 +133,7 @@ export async function storeStep(run: StoreRun, io: StoreEffects): Promise<void> 
 	const minted: string[] = [];
 	const written: string[] = [];
 	const meanwhile = (): void => {
-		const what = changedSince(seen, paths);
+		const what = changedSince(seen, paths, run.plan.needed);
 		if (what) throw new Changed(what);
 	};
 	try {
