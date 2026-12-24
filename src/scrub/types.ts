@@ -157,6 +157,10 @@ export interface ArchivedIssue {
 	labels: string[];
 	comments: Array<{ id: number; author: string; body: string; createdAt: string }>;
 	archivedAt: string;
+	/** The issue's author, from the read the archive makes anyway. An archive written before this field exists still reads. */
+	author?: string;
+	/** Set when the entry was written right before the issue was moved back into a repo a late DELETE may still hit. Such an entry is a copy for the restore: it is never proof that holding_delete ran. */
+	movedBack?: boolean;
 }
 
 /**
@@ -208,6 +212,12 @@ export interface ChainRecord {
 	destructionSet: DestructionSet | null;
 	npmAck: NpmAckRecord | null;
 	delete: { attempted: string | null; confirmed: string | null; retries?: number };
+	/** The DELETEs sent for this chain that aren't settled, one time each (the time `delete.attempted` had when it was sent). A call takes its own entry out after a refusal that proves nothing was written, or in the save that confirms its own successful DELETE. */
+	deleteSent?: string[];
+	/** Set by root's `resolve <chain> delete`, or by the save that confirms a lone unanswered DELETE: every entry up to this time is settled. An entry is open when it is later than this. */
+	deleteCleared?: string;
+	/** Transfers sent and not yet recorded, by the issue's node id: the time the request was sent. Each is open for 10 minutes. */
+	transfers?: Record<string, string>;
 	create: {
 		attempted: string | null;
 		confirmed: string | null;
@@ -684,6 +694,18 @@ function parseChain(v: unknown): ChainRecord | undefined {
 	if (!isStringMap(v.rebuilt) || !Array.isArray(v.placeholders) || !isStringArrayList(v.restoreKinds)) return undefined;
 	if (!Array.isArray(v.stepsAccepted) || !v.stepsAccepted.every(isCount)) return undefined;
 	if (!isObject(v.delete) || !isObject(v.create) || !isStampable(v.delete) || !isStampable(v.create)) return undefined;
+	// The unanswered-DELETE and transfer records: times only, or the file is corrupt (fail closed).
+	if (v.deleteSent !== undefined && !(Array.isArray(v.deleteSent) && v.deleteSent.every(isIso))) return undefined;
+	if (v.deleteCleared !== undefined && !isIso(v.deleteCleared)) return undefined;
+	let transfers: Record<string, string> | undefined;
+	if (v.transfers !== undefined) {
+		if (!isObject(v.transfers)) return undefined;
+		transfers = {};
+		for (const [key, at] of Object.entries(v.transfers)) {
+			if (!isIso(at)) return undefined;
+			transfers[key] = at;
+		}
+	}
 	// The create attempts (design #291 §4, PC): a malformed list rejects the file (fail closed).
 	if (v.create.attempts !== undefined && !isCreateAttempts(v.create.attempts)) return undefined;
 	// The foreign records: one per number a foreign issue or a 410 holds, the node id
@@ -760,6 +782,9 @@ function parseChain(v: unknown): ChainRecord | undefined {
 			confirmed: v.delete.confirmed,
 			...(v.delete.retries !== undefined ? { retries: v.delete.retries } : {})
 		},
+		...(v.deleteSent !== undefined ? { deleteSent: [...v.deleteSent] } : {}),
+		...(v.deleteCleared !== undefined ? { deleteCleared: v.deleteCleared } : {}),
+		...(transfers !== undefined ? { transfers } : {}),
 		create: {
 			attempted: v.create.attempted,
 			confirmed: v.create.confirmed,
