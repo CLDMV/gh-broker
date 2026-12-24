@@ -16,7 +16,7 @@
 /** The refusals and the batch reserve name the continuation session that is needed (#462). */
 
 import { afterAll, describe, expect, it, vi } from "vitest";
-import { chainFixture, cleanHarnessDirs, harness } from "./scrub-batch-harness.mts";
+import { T0, chainFixture, cleanHarnessDirs, harness, iso } from "./scrub-batch-harness.mts";
 import { actionArgs, chain, cleanRestoreDirs, restoreHarness, scrubFixture } from "./helpers/scrub-restore-harness.mts";
 
 afterAll(() => {
@@ -81,6 +81,8 @@ describe("a single call whose session ends while it runs", () => {
 	});
 });
 
+const NOTE = /^no live session at example-org\/repo\. After batch_approve, open a continuation session/;
+
 describe("a batch reserve", () => {
 	it.each(["delete", "npm_ack"] as const)("%s: names a chain whose last session was closed", async (step) => {
 		const h = harness({ chains: [chainFixture(step === "npm_ack" ? { npmAck: null, npmProvenance: false } : {})] });
@@ -89,7 +91,41 @@ describe("a batch reserve", () => {
 		);
 		await h.call({ action: "session_close", scrubToken: "tok-1" });
 		const out = await batch(h, step);
-		expect(out.detail.note).toMatch(/closed at example-org\/repo\. After batch_approve, open a continuation session/);
+		expect(out.detail.note).toMatch(NOTE);
+	});
+
+	it("names a chain whose session ran out", async () => {
+		const h = harness();
+		h.clock.t = T0 + 5_000_000;
+		const out = await batch(h, "delete");
+		expect(out.detail.note).toMatch(NOTE);
+	});
+
+	it("names every chain without a live session in a mixed list, and no other", async () => {
+		const repos = ["repo", "clean", "other"];
+		const base = chainFixture() as { sessions: Array<Record<string, unknown>> };
+		const session = base.sessions[0]!;
+		const sessions = [{ ...session, closedAt: iso(T0) }, { ...session, expiresAt: iso(T0 - 1) }, session];
+		const h = harness({
+			chains: repos.map((repo, i) => chainFixture({ oldId: 11 + i, oldName: `example-org/${repo}`, sessions: [sessions[i]] }))
+		});
+		(h.github.identity as ReturnType<typeof vi.fn>).mockImplementation(async (fullName: string) => ({
+			id: 11 + repos.indexOf(fullName.split("/")[1]!),
+			fullName
+		}));
+		(h.github.ownerRepoList as ReturnType<typeof vi.fn>).mockResolvedValue(
+			repos.map((repo, i) => ({ id: 11 + i, fullName: `example-org/${repo}` }))
+		);
+		const out = (await h.call({
+			action: "reserve",
+			kind: "batch",
+			step: "delete",
+			scrubId: "scrub-1",
+			session: "sess-1",
+			scrubToken: "tok-1",
+			items: repos.map((repo) => ({ owner: "example-org", repo }))
+		})) as { detail: { note?: string } };
+		expect(out.detail.note).toMatch(/^no live session at example-org\/repo, example-org\/clean\. After batch_approve/);
 	});
 
 	it("says nothing while the session is live", async () => {
