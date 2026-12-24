@@ -66,7 +66,7 @@ describe("a transfer to holding that got no answer", () => {
 		const before = chainOf(h);
 		await expect(h.call({ action: "issue_transfer_out", ...ARGS })).rejects.toThrow(
 			new RegExp(
-				`^The transfer of issue #4 was sent at ${before.transfers!["node-4"]} and got no answer\\. It is still in example-org/repo, but GitHub may still move it\\. Run this again after `
+				`^A transfer of issue #4 of example-org/repo was sent at ${before.transfers!["node-4"]} and got no answer\\. It can still arrive\\. Run this again after `
 			)
 		);
 		expect(chainOf(h).movedOut["pending:node-4"]).toBeDefined();
@@ -93,7 +93,7 @@ describe("a transfer to holding that got no answer", () => {
 		inHolding(h);
 		fn(h.github.allIssues).mockResolvedValue({ count: 0, lowest: undefined });
 		h.clock.t += 5 * MINUTE;
-		await h.call({ action: "issue_transfer_out", ...ARGS }).catch(() => undefined);
+		await expect(h.call({ action: "issue_transfer_out", ...ARGS })).rejects.toThrow();
 		expect(chainOf(h).movedOut["node-4"]).toMatchObject({ originalNumber: 4, resolution: "in-holding" });
 		expect(chainOf(h).movedOut["pending:node-4"]).toBeUndefined();
 		expect(chainOf(h).transfers ?? {}).toEqual({});
@@ -157,7 +157,7 @@ describe("abort's transfer back that got no answer", () => {
 		writeFileSync(h.statePath, JSON.stringify(state));
 		h.store.read();
 		await expect(reserve(h)).rejects.toThrow(
-			`A transfer of an issue was sent at ${sentAt} and got no answer. The delete waits until ${iso(Date.parse(sentAt) + 10 * MINUTE)}. Nothing was deleted. Nothing was reserved.`
+			`A transfer of an issue of example-org/repo was sent at ${sentAt} and got no answer. It can still arrive. Run this again after ${iso(Date.parse(sentAt) + 10 * MINUTE)}. Nothing was reserved.`
 		);
 		h.clock.t += 10 * MINUTE;
 		await reserve(h);
@@ -177,7 +177,7 @@ describe("abort's transfer back that got no answer", () => {
 		const h = harness({ chains: [backChain()] });
 		await reserve(h);
 		addTransfer(h, iso(T0));
-		await expect(repoDelete(h)).rejects.toThrow(/got no answer\. The delete waits until/);
+		await expect(repoDelete(h)).rejects.toThrow(/got no answer\. It can still arrive\. Run this again after/);
 		expect(h.gate.authorizeOnce).not.toHaveBeenCalled();
 		expect(fn(h.github.repoDelete)).not.toHaveBeenCalled();
 	});
@@ -189,7 +189,7 @@ describe("abort's transfer back that got no answer", () => {
 			if (fn(h.gate.authorizeOnce).mock.calls.length > 0) addTransfer(h, iso(T0));
 			return 0;
 		});
-		await expect(repoDelete(h)).rejects.toThrow(/got no answer\. The delete waits until/);
+		await expect(repoDelete(h)).rejects.toThrow(/got no answer\. It can still arrive\. Run this again after/);
 		expect(h.gate.authorizeOnce).toHaveBeenCalled();
 		expect(fn(h.github.repoDelete)).not.toHaveBeenCalled();
 		expect(chainOf(h).delete.attempted).toBeNull();

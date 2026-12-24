@@ -131,13 +131,7 @@ export const grantFixture = (over: Record<string, unknown> = {}): Record<string,
 });
 
 export function harness(
-	seed: {
-		chains?: Array<Record<string, unknown>>;
-		grants?: Array<Record<string, unknown>>;
-		secondScrub?: boolean;
-		/** The holding repo's full name, for the texts and reads that name it. Absent: not resolved, as before. */
-		holdingRepo?: string;
-	} = {}
+	seed: { chains?: Array<Record<string, unknown>>; grants?: Array<Record<string, unknown>>; secondScrub?: boolean } = {}
 ) {
 	mkdirSync(ROOT, { recursive: true });
 	const dir = mkdtempSync(join(ROOT, `case-${n++}-`));
@@ -209,7 +203,7 @@ export function harness(
 		store,
 		() => repoIds,
 		() => undefined,
-		{ gate, github, now: () => clock.t, sleep, ...(seed.holdingRepo ? { holdingRepo: seed.holdingRepo } : {}) }
+		{ gate, github, now: () => clock.t, sleep }
 	);
 	const caller = { user: "repo", connection: "c1a2b3c4d5e6f7a8" };
 	const call = (args: Record<string, unknown>, who: { user: string; connection?: string } = caller): Promise<unknown> =>
