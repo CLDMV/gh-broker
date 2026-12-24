@@ -137,6 +137,11 @@ describe("config.scrub.packages in the installer", () => {
 		expect(layerConfig(names, { scrub: { packages: null } as never }).scrub).toEqual({ ...SCRUB, packages: null });
 	});
 
+	it("replaces a base value that isn't an object", () => {
+		const wrong = { scrub: { ...SCRUB, packages: "cred:wrong" } } as never;
+		expect(layerConfig(wrong, { scrub: { packages: PACKAGES } }).scrub).toEqual(names.scrub);
+	});
+
 	it("stays when a layer changes another key of scrub", () => {
 		expect(layerConfig(names, { scrub: { maxOps: 5 } }).scrub).toEqual({ ...names.scrub, maxOps: 5 });
 	});
