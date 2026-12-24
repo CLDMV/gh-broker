@@ -36,7 +36,9 @@ import { writeScrubFile } from "./scrub.ts";
 import { pinner, readOwnedFile, scanConfigFolders, sessionConfigFolders } from "./mcp-config.ts";
 import { tmuxPaneText, tmuxPanes, tmuxSend, tmuxSockets } from "./tmux.ts";
 import { WAIT_UNIT } from "./reconnect.ts";
-import { readSecretsFile, writeSecretsFile } from "./secret-store.ts";
+import { readSecretsFile, writeSecretsFile, referencedCredNames, optionalCredNames } from "./secret-store.ts";
+import { guardedConfig, checkedSeedIo, configPlaceOf, withStoreLock } from "./store-lock.ts";
+import { cantStartNames } from "./store-step.ts";
 import { smokeTest } from "./smoke.ts";
 import type { CliDeps } from "./cli.ts";
 import type { ConfigLayer } from "./config-merge.ts";
@@ -53,7 +55,7 @@ import {
 	ensureAgentGroup,
 	removeAgentGroup
 } from "./system.ts";
-import { listIfThere } from "./exists.ts";
+import { isThere, listIfThere } from "./exists.ts";
 
 const SVC = "gh-broker";
 // The package root: this module is src/cli/*.ts, built to dist/cli/*.mjs, two folders below it either way.
@@ -250,6 +252,19 @@ export function realDeps(): CliDeps {
 		});
 	}
 
+	// One read and write of the config per command: the write is under the lock and only over what was read.
+	const configFile = guardedConfig({
+		path: configPath,
+		write: (path, text, place) => writeFileFollowingLink(path, text, { uid: 0, gid: requireGid(SVC), mode: 0o640 }, { place })
+	});
+	const secretsPathOf = (cfg: ConfigLayer): string =>
+		cfg.secrets?.path || process.env.GH_BROKER_SECRETS || join(configDir(), "secrets.json");
+	/** The names that have a `.cred` file. */
+	const credNames = (dir: string): string[] =>
+		listIfThere(dir)
+			.filter((f) => f.endsWith(".cred"))
+			.map((f) => f.slice(0, -".cred".length));
+
 	return {
 		log: (m) => console.log(m),
 		error: (m) => console.error(m),
@@ -257,11 +272,10 @@ export function realDeps(): CliDeps {
 		now: () => Date.now(),
 		isRoot,
 		host: () => hostname(),
-		readConfig: (): ConfigLayer => JSON.parse(readFileSync(configPath(), "utf8")),
+		readConfig: (): ConfigLayer => JSON.parse(configFile.read()),
 		// Atomic: agent commands now write the live config, and a torn file would stop the daemon.
 		// A link at the config path is followed when its folder is root's, as the installer does.
-		writeConfig: (cfg) =>
-			writeFileFollowingLink(configPath(), JSON.stringify(cfg, null, "\t") + "\n", { uid: 0, gid: requireGid(SVC), mode: 0o640 }),
+		writeConfig: (cfg) => configFile.write(JSON.stringify(cfg, null, "\t") + "\n"),
 		groups: () => parseGroups(readText("/etc/group") ?? ""),
 		userInfo: (user) => {
 			const r = run("getent", ["passwd", user], { allowFail: true });
@@ -303,31 +317,52 @@ export function realDeps(): CliDeps {
 		holdingMarkerDelete: async (sha) => (await scrubGithubForRoot()).deleteHoldingMarker(sha),
 		identity: async (fullName) => (await scrubGithubForRoot()).identity(fullName) ?? undefined,
 		storeSeed: (cfg, name, seed) => {
-			const secrets = cfg.secrets?.path || process.env.GH_BROKER_SECRETS || join(configDir(), "secrets.json");
+			const secrets = secretsPathOf(cfg);
 			const gid = requireGid(SVC);
 			// One place per run: read from it and write to it, and the write only compares before its rename.
 			const place = cfg.secrets?.provider === "file" ? resolveWriteTarget(secrets) : undefined;
-			return storeSeed({
-				config: cfg,
-				name,
-				seed,
-				paths: { secrets, credsDir: join(dirname(configPath()), "creds") },
-				io: {
-					readSecretsFile: (p) => readSecretsFile(place ?? p),
-					writeSecretsFile: (p, v) => writeSecretsFile(p, v, { gid }, place === undefined ? {} : { place }),
-					removeFile: (f) => rmSync(f, { force: true }),
-					// The new .cred is on disk before it replaces the old one, and the folder is synced after.
-					encrypt: (n, v, f) => {
-						systemdCredsEncrypt(n, v, f);
-						fsyncPath(f);
-					},
-					rename: (from, to) => renameSynced(from, to),
-					listCreds: (dir) =>
-						listIfThere(dir)
-							.filter((f) => f.endsWith(".cred"))
-							.map((f) => f.slice(0, -".cred".length)),
-					writeDropin: writeCredsDropin
-				}
+			return withStoreLock(configPlaceOf(configPath()), (check) => {
+				configFile.assertUnchanged();
+				// A missing secrets file is not an empty one: a write would leave only the new key in it.
+				if (place !== undefined && !isThere(place)) throw new Error(`the secrets file ${secrets} is missing`);
+				const used = new Set(referencedCredNames(cfg));
+				return storeSeed({
+					config: cfg,
+					name,
+					seed,
+					paths: { secrets, credsDir: join(dirname(configPath()), "creds") },
+					io: checkedSeedIo(
+						{
+							readSecretsFile: (p) => readSecretsFile(place ?? p),
+							writeSecretsFile: (p, v) => writeSecretsFile(p, v, { gid }, place === undefined ? {} : { place }),
+							removeFile: (f) => rmSync(f, { force: true }),
+							// The new .cred is on disk before it replaces the old one, and the folder is synced after.
+							encrypt: (n, v, f) => {
+								systemdCredsEncrypt(n, v, f);
+								fsyncPath(f);
+							},
+							rename: (from, to) => renameSynced(from, to),
+							listCreds: (dir) =>
+								listIfThere(dir)
+									.filter((f) => f.endsWith(".cred"))
+									.map((f) => f.slice(0, -".cred".length))
+									.filter((n) => used.has(n)),
+							writeDropin: writeCredsDropin
+						},
+						check
+					)
+				});
+			});
+		},
+		cantStart: (cfg) => {
+			const provider = cfg.secrets?.provider === "file" ? "file" : "systemd-creds";
+			const credsDir = join(dirname(configPath()), "creds");
+			return cantStartNames({
+				provider,
+				needed: referencedCredNames(cfg),
+				optional: new Set(optionalCredNames(cfg)),
+				stored: provider === "file" ? Object.keys(readSecretsFile(secretsPathOf(cfg))) : credNames(credsDir),
+				decrypts: (n) => Boolean(trySystemdCredDecrypt(n, join(credsDir, `${n}.cred`)))
 			});
 		},
 		restart: restartService,

@@ -75,6 +75,8 @@ export interface OtpDeps {
 	qr?: (uri: string) => Promise<string>;
 	storeSeed: (config: ConfigLayer, name: string, seed: string) => unknown;
 	restart: () => void;
+	/** The names that keep the service from starting with what is stored. Without it the service is restarted. */
+	cantStart?: (config: ConfigLayer) => string[];
 }
 
 export const statePathOf = (config: ConfigLayer): string => config.otp?.statePath ?? DEFAULT_STATE_PATH;
@@ -254,6 +256,16 @@ function seedStored(what: "seed" | "SCRUB seed", reason: string, command: string
 	return `the new ${what} is stored, but a later step failed (${reason}); ${next}`;
 }
 
+/** A restart would stop a running service that couldn't start again: it is left running, and told. */
+function leftRunning(config: ConfigLayer, d: OtpDeps): boolean {
+	const names = d.cantStart?.(config) ?? [];
+	if (names.length === 0) return false;
+	d.error(
+		`stored, not restarted, because ${names.join(", ")} can't be decrypted or ${names.length === 1 ? "is" : "are"} missing; the running service still takes codes from the old entry until its next start, so keep both entries until then`
+	);
+	return true;
+}
+
 async function rotate(config: ConfigLayer, d: OtpDeps): Promise<number> {
 	const name = seedCredName(config);
 	if (!name) throw new Error("OTP is not configured (no otp.seed in the config); re-run the installer first");
@@ -270,6 +282,7 @@ async function rotate(config: ConfigLayer, d: OtpDeps): Promise<number> {
 			{ cause: err }
 		);
 	}
+	if (leftRunning(config, d)) return 1;
 	d.restart();
 	d.log("service restarted. The old authenticator entry no longer works; remove it from your app.");
 	return 0;
@@ -305,6 +318,7 @@ async function setup(config: ConfigLayer, rest: string[], d: OtpDeps): Promise<n
 			{ cause: err }
 		);
 	}
+	if (leftRunning(config, d)) return 1;
 	d.restart();
 	d.log("service restarted. The old SCRUB authenticator entry no longer works; remove it from your app.");
 	return 0;

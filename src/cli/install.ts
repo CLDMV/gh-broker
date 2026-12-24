@@ -63,32 +63,18 @@ import {
 	ensureDropDir
 } from "./system.ts";
 import { promptLine, promptHidden, confirm, choose } from "./prompt.ts";
-import {
-	buildConfig,
-	readDeployedConfig,
-	readOperatorConfig,
-	secretsBlock,
-	planNpm,
-	type ConfigLayer,
-	type DeployConfig
-} from "./config-merge.ts";
+import { readOperatorConfig, type ConfigLayer } from "./config-merge.ts";
+// prettier-ignore
 import {
 	writeSecretsFile,
 	readSecretsFile,
 	removeSecretsFile,
-	SecretsFileError,
-	secretsAdvice,
-	referencedCredNames,
-	optionalCredNames,
-	detectSecretsProvider
 } from "./secret-store.ts";
-import { parseArgs, envSecretKey, type InstallArgs } from "./install-args.ts";
-import { SCRUB_ENTRY, generateSeed, seedCredName, seedExists, showSeed, writeFileAtomic } from "./otp.ts";
-import { scrubSeedCredName } from "./otp-cli.ts";
-import { credentialPlan } from "./credentials.ts";
-import { isThere, listIfThere } from "./exists.ts";
-import { installPlaces, type InstallPlaces } from "./places.ts";
-import { planInstallSecretsPath, secretsPathInForce } from "./secrets-path.ts";
+import { parseArgs, type InstallArgs } from "./install-args.ts";
+import { SCRUB_ENTRY, showSeed, writeFileAtomic } from "./otp.ts";
+import { isThere } from "./exists.ts";
+import { preflight, UNCHANGED, type Backend, type Preflight } from "./preflight.ts";
+import { storeStep } from "./store-step.ts";
 import { removeLeftoverTemps, syncDirSync } from "../write-all.ts";
 import { createNpmToken } from "./npm-setup.ts";
 import { hostname } from "node:os";
@@ -126,23 +112,6 @@ function readJson(path: string): any {
 		return JSON.parse(readFileSync(path, "utf8"));
 	} catch {
 		return null;
-	}
-}
-
-/**
- * The plaintext secrets file ({} if none). One that is there but can't be used stops the install,
- * with advice that depends on the backend in the deployed config and on which needed credentials
- * already have a `.cred` file.
- */
-function readExistingSecrets(path: string, config: ConfigLayer, credsDir: string, backend: string | undefined): Record<string, string> {
-	try {
-		return readSecretsFile(path);
-	} catch (err) {
-		if (!(err instanceof SecretsFileError)) throw err;
-		const optional = new Set(optionalCredNames(config));
-		const missing = referencedCredNames(config).filter((n) => !optional.has(n) && !isThere(join(credsDir, `${n}.cred`)));
-		const advice = secretsAdvice({ backend: backend === "file" ? "file" : "systemd-creds", reason: err.reason, missing });
-		return die(`${err.base} ${advice}`);
 	}
 }
 
@@ -294,10 +263,12 @@ async function runInstall(argv: string[]): Promise<void> {
 	const migration = migrationPlan(groups, registered);
 	for (const name of migration.skipped) log(`  skipping ${LEGACY_CLIENTS_GROUP} member "${name}": not a valid agent user name`);
 	let requested = opts.agentUser || opts.positional[0] || "";
+	// Confirmed here, created only after every check and question.
+	let createRequested = false;
 	if (!requested && registered.length === 0 && migration.add.length === 0) {
-		if (opts.nonInteractive) die("no agent user — pass --agent-user <name>");
+		if (opts.nonInteractive) die(`no agent user — pass --agent-user <name>\n${UNCHANGED}`);
 		requested = await promptLine("Which unprivileged user does the agent run as? ");
-		if (!requested) die("no agent user given");
+		if (!requested) die(`no agent user given\n${UNCHANGED}`);
 	}
 	if (requested) {
 		try {
@@ -309,9 +280,8 @@ async function runInstall(argv: string[]): Promise<void> {
 			const create =
 				opts.createAgentUser ||
 				(!opts.nonInteractive && (await confirm(`User "${requested}" does not exist. Create it (plain, no sudo)?`)));
-			if (!create) die(`agent user "${requested}" missing — create it first or pass --create-agent-user`);
-			createAgentUser(requested);
-			log(`  created "${requested}"`);
+			if (!create) die(`agent user "${requested}" missing — create it first or pass --create-agent-user\n${UNCHANGED}`);
+			createRequested = true;
 		}
 	}
 	const agents = [
@@ -347,17 +317,55 @@ async function runInstall(argv: string[]): Promise<void> {
 	const paths = JSON.parse(run(currentNodeBin(), [DIST_ENTRY, "--print-paths"]).stdout);
 	const configDir = dirname(paths.config);
 	log(`  config:  ${paths.config}`);
-	// The path in force is the deployed config's own, read directly: --print-paths falls back to the
-	// default when the config doesn't pass the loader.
-	try {
-		paths.secrets = secretsPathInForce(readDeployedConfig(paths.config), paths.secrets, paths.config);
-	} catch (err) {
-		die((err as Error).message);
-	}
-	log(`  secrets: ${paths.secrets}`);
 
-	// --- users, groups, dirs, the broker's own node ---
+	const example = readJson(join(REPO, "config.example.json"));
+	if (!example) die("config.example.json missing or invalid");
+	// Everything that only reads, with every check and question, is in preflight.ts.
+	const svcUid = uidOf(SVC_USER);
+	const svcGid = gidOf(SVC_GROUP);
+	let ready: Preflight;
+	try {
+		ready = await preflight({
+			argv,
+			opts,
+			imported: importTokens ?? {},
+			env: process.env,
+			example,
+			operatorFile,
+			paths,
+			service: { ...(svcUid !== undefined ? { uid: svcUid } : {}), ...(svcGid !== undefined ? { gid: svcGid } : {}) },
+			command: where === "global" ? ["sudo", "gh-broker"] : ["sudo", process.execPath, join(REPO, "bin", "gh-broker.mjs")],
+			ask: promptLine,
+			confirm: (q) => confirm(q),
+			choose: (preselect) =>
+				choose<Backend>(
+					"How should the PAT credentials be stored at rest?",
+					[
+						{ key: "systemd-creds", label: "systemd-creds — encrypted, host-bound (recommended; Linux/systemd)" },
+						{ key: "file", label: "file — plaintext JSON 0640 root:gh-broker (portable, platform-neutral)" }
+					],
+					preselect === "file" ? 2 : 1
+				),
+			promptHidden,
+			log,
+			step,
+			decrypt: trySystemdCredDecrypt,
+			testEncrypt: () => void run("systemd-creds", ["encrypt", "--name=gh-broker-test", "-", "-"], { input: "test" })
+		});
+	} catch (err) {
+		return die((err as Error).message);
+	}
+	const { merged, oldFileNotes } = ready;
+	const { config: configPlace, secrets: secretsPlace } = ready.places;
+	const { credsDir } = ready.run.paths;
+	paths.secrets = ready.secrets;
+
+	// --- users, groups, dirs, the broker's own node: the first changes ---
 	step("service user, groups, directories");
+	if (createRequested) {
+		createAgentUser(requested);
+		log(`  created "${requested}"`);
+	}
 	ensureServiceUser(SVC_USER, SVC_GROUP);
 	for (const name of agents) ensureAgentGroup(name, SVC_USER);
 	ensureDirs(configDir, APP_DIR, SVC_USER, SVC_GROUP);
@@ -367,197 +375,21 @@ async function runInstall(argv: string[]): Promise<void> {
 		currentNodeBin(),
 		nodeSourceDeps((m) => log(`  ${m}`))
 	);
-
-	// --- config: merge(example, current) ---
-	step("config (example + deployed + --config + flags)");
-	const example = readJson(join(REPO, "config.example.json"));
-	if (!example) die("config.example.json missing or invalid");
-	// Both files the install replaces are checked first, before a seed is made or a token is asked for:
-	// a link that points nowhere, or sits in a folder others can write to, and a file that can't be used.
-	// The places are worked out here, once. Every later write, and the look for leftover temp files, uses them; the reads open the
-	// configured path, and the write compares that with its place before it renames.
-	let places: InstallPlaces;
-	try {
-		places = installPlaces(paths);
-	} catch (err) {
-		return die((err as Error).message);
-	}
-	const { config: configPlace } = places;
-	let { secrets: secretsPlace, secretsFolderMissing } = places;
-	let current: ConfigLayer | null;
-	try {
-		current = readDeployedConfig(paths.config); // null on first install
-	} catch (err) {
-		die((err as Error).message);
-	}
-	const credsDir = join(configDir, "creds"); // systemd-creds location
-	let existingFile = readExistingSecrets(paths.secrets, current ?? example, credsDir, current?.secrets?.provider);
-	let merged: DeployConfig;
-	try {
-		const built = await buildConfig({ example, current, file: operatorFile, opts, nonInteractive: opts.nonInteractive, ask: promptLine });
-		merged = built.config;
-		for (const n of built.notes) log(`  ${n}`);
-	} catch (err) {
-		die((err as Error).message);
-	}
-	// --secrets-path (or secrets.path in a --config file): the file is written where the new config
-	// says, whole, and a file already there is read first.
-	const svcUid = uidOf(SVC_USER);
-	const svcGid = gidOf(SVC_GROUP);
-	let oldFileNotes: () => string[] = () => [];
-	try {
-		const planned = planInstallSecretsPath({
-			current,
-			merged,
-			printed: paths.secrets,
-			configPath: paths.config,
-			readExisting: (file) => readExistingSecrets(file, merged, credsDir, current?.secrets?.provider),
-			// Only asked for a path that isn't new: the path in force, whose place was worked out above.
-			placeOf: () => secretsPlace,
-			service: { ...(svcUid !== undefined ? { uid: svcUid } : {}), ...(svcGid !== undefined ? { gid: svcGid } : {}) }
-		});
-		oldFileNotes = planned.after;
-		if (planned.path !== paths.secrets) {
-			log(`  secrets: ${planned.path}`);
-			secretsFolderMissing = undefined; // it was about the old path; the new one's folder is checked above
-		}
-		paths.secrets = planned.path;
-		secretsPlace = planned.place;
-		existingFile = planned.existingFile;
-	} catch (err) {
-		die((err as Error).message);
-	}
 	if (merged.ghcr?.dropDir) {
 		const { created } = ensureDropDir(merged.ghcr.dropDir, dropOwner, SVC_GROUP);
 		log(`  ghcr drop dir: ${merged.ghcr.dropDir} (2750 ${created ? dropOwner : "existing owner"}:${SVC_GROUP})`);
 	}
 
-	// --- npm integration (npm_scaffold): opt-in ---
-	// Offered on a first interactive install; afterwards `--npm` enables it or, when it is
-	// already enabled, rotates the token. Either way a new token is created by driving the
-	// npm web login + token creation from here (see npm-setup.ts), unless the operator
-	// supplied one through --secrets-file/env.
-	step("npm integration");
-	let npmMint = false;
+	// --- the new values and the config, written together under one lock ---
+	step("storing the credentials and the config");
 	try {
-		const plan = await planNpm({
-			opts,
-			current,
-			merged,
-			ask: promptLine,
-			confirmEnable: (q) => confirm(q)
-		});
-		if (plan.npm) merged.npm = plan.npm;
-		for (const line of plan.logs) log(line);
-		npmMint = plan.mint;
-	} catch (err) {
-		die((err as Error).message);
-	}
-	const npmTokenName = merged.npm?.token?.startsWith("cred:") ? merged.npm.token.slice("cred:".length) : undefined;
-
-	// --- secrets: operator chooses the backend, then tokens are stored in it ---
-	step("secrets");
-	const needed = referencedCredNames(merged);
-	const optional = new Set(optionalCredNames(merged));
-	const priorProvider = merged.secrets?.provider ?? "systemd-creds";
-	let provider = opts.provider;
-	if (!provider) {
-		// An existing install already has a backend — keep it rather than asking again. Only a
-		// first install (or an ambiguous one) falls through to the prompt.
-		let credNames: string[] = [];
-		try {
-			// No creds folder yet means nothing is encrypted on disk.
-			credNames = listIfThere(credsDir)
-				.filter((f) => f.endsWith(".cred"))
-				.map((f) => f.slice(0, -".cred".length));
-		} catch (err) {
-			die((err as Error).message);
-		}
-		const detected = detectSecretsProvider({
-			configured: current?.secrets?.provider,
-			credNames,
-			fileTokenNames: Object.keys(existingFile)
-		});
-		if (detected) {
-			provider = detected;
-			log(`  keeping existing backend: ${provider} (change it with --secrets-provider)`);
-		}
-	}
-	if (!provider) {
-		provider = opts.nonInteractive
-			? priorProvider
-			: await choose<"systemd-creds" | "file">(
-					"How should the PAT credentials be stored at rest?",
-					[
-						{ key: "systemd-creds", label: "systemd-creds — encrypted, host-bound (recommended; Linux/systemd)" },
-						{ key: "file", label: "file — plaintext JSON 0640 root:gh-broker (portable, platform-neutral)" }
-					],
-					priorProvider === "file" ? 2 : 1
-				);
-	}
-	log(`  backend: ${provider}`);
-	if (provider === "file" && secretsFolderMissing) die(secretsFolderMissing.message);
-	try {
-		merged.secrets = secretsBlock(provider, merged.secrets);
-	} catch (err) {
-		die((err as Error).message);
-	}
-
-	// The App private key (if config.app is ever set) is a multi-line PEM the
-	// single-line prompt can't accept — it must be supplied out-of-band.
-	const appKeyName = merged.app?.privateKey?.startsWith("cred:") ? merged.app.privateKey.slice("cred:".length) : undefined;
-
-	// OTP seed (#143): generated on a first install and whenever none is stored, never over an
-	// existing one (that is `gh-broker otp rotate`). An operator-supplied seed is used as is and
-	// not shown again. The generated one rides in as an explicit value so the normal storage path
-	// (either backend) writes it. It is shown before it is stored: if a later step fails after the
-	// store, the next run finds a seed and won't make (or show) a new one, so showing it last
-	// could leave a seed nobody has.
-	const seedName = seedCredName(merged);
-	let generatedSeed: string | undefined;
-	if (seedName) {
-		const supplied = opts.cliSecrets[seedName] || importTokens?.[seedName] || process.env[envSecretKey(seedName)];
-		const stored = seedExists({ name: seedName, existingFile, credFileExists: (n) => isThere(join(credsDir, `${n}.cred`)) });
-		if (!supplied && !stored) generatedSeed = generateSeed();
-	}
-	if (generatedSeed) {
-		step("OTP seed");
-		await showSeed({ seed: generatedSeed, host: hostname(), log });
-		log("  If this install fails and the next run shows a different key, use that one instead.");
-	}
-
-	// The scrub seed (design #291 §2): generated and shown the same way the main seed is,
-	// as its own authenticator entry ("gh-broker SCRUB") — never over a stored one, and an
-	// operator-supplied seed rides in without being shown. `otp setup --scrub` makes a new
-	// one later.
-	const scrubSeedName = scrubSeedCredName(merged);
-	let generatedScrubSeed: string | undefined;
-	if (scrubSeedName) {
-		const supplied = opts.cliSecrets[scrubSeedName] || importTokens?.[scrubSeedName] || process.env[envSecretKey(scrubSeedName)];
-		const stored = seedExists({ name: scrubSeedName, existingFile, credFileExists: (n) => isThere(join(credsDir, `${n}.cred`)) });
-		if (!supplied && !stored) generatedScrubSeed = generateSeed();
-	}
-	if (generatedScrubSeed) {
-		step("scrub OTP seed");
-		await showSeed({ seed: generatedScrubSeed, host: hostname(), log, entry: SCRUB_ENTRY });
-		log("  If this install fails and the next run shows a different key, use that one instead.");
-	}
-
-	let plan: ReturnType<typeof credentialPlan>;
-	try {
-		plan = credentialPlan({
-			needed,
-			optional,
-			cliSecrets: opts.cliSecrets,
-			imported: {
-				...(importTokens ?? {}),
-				...(generatedSeed ? { [seedName!]: generatedSeed } : {}),
-				...(generatedScrubSeed ? { [scrubSeedName!]: generatedScrubSeed } : {})
+		await storeStep(ready.run, {
+			log,
+			showKey: async (seed, scrub) => {
+				step(scrub ? "scrub OTP seed" : "OTP seed");
+				await showSeed({ seed, host: hostname(), log, ...(scrub ? { entry: SCRUB_ENTRY } : {}) });
+				log("  If this install fails and the next run shows a different key, use that one instead.");
 			},
-			env: process.env,
-			existingFile,
-			decrypt: (name) => trySystemdCredDecrypt(name, join(credsDir, `${name}.cred`)),
-			mints: (name) => name === npmTokenName && npmMint,
 			mint: async (name) => {
 				try {
 					const out = await createNpmToken({
@@ -578,22 +410,19 @@ async function runInstall(argv: string[]): Promise<void> {
 					throw new Error(`npm token setup failed: ${(err as Error).message}`);
 				}
 			},
-			appKeyName,
-			nonInteractive: opts.nonInteractive,
-			promptHidden,
-			log
+			ensureCredsDir: () => ensureCredsDir(configDir, SVC_GROUP),
+			replaceCred: (name, value) => systemdCredsReplace(name, value, join(credsDir, `${name}.cred`)),
+			syncCreds: () => syncDirSync(credsDir),
+			readCred: (name) => trySystemdCredDecrypt(name, join(credsDir, `${name}.cred`)),
+			writeDropin: (names) => writeCredsDropin(names, credsDir),
+			removePlaintext,
+			writeSecrets: (tokens) => writeSecretsFile(paths.secrets, tokens, { gid: requireGid(SVC_GROUP) }, { place: secretsPlace! }),
+			readSecrets: () => readSecretsFile(paths.secrets),
+			removeDropin: () => removeCredsDropin(), // no systemd-creds delivery under the file provider
+			writeConfig: () => writeConfigFile(paths.config, merged, SVC_GROUP, { place: configPlace })
 		});
-
-		if (provider === "systemd-creds") {
-			ensureCredsDir(configDir, SVC_GROUP);
-			const stored = await plan.storeSystemd({
-				exists: (name) => isThere(join(credsDir, `${name}.cred`)),
-				encrypt: (name, value) => systemdCredsReplace(name, value, join(credsDir, `${name}.cred`))
-			});
-			// The renamed .cred files must survive a power cut before the plaintext file goes.
-			const failed = syncDirSync(credsDir);
-			if (failed) log(`  ${failed}`);
-			writeCredsDropin(stored, credsDir);
+		// Under systemd-creds only; called by the store step, after the drop-in.
+		function removePlaintext(): void {
 			// Now that creds are encrypted, a plaintext secrets file from a previous
 			// `file` install must not linger — it would defeat "encrypted at rest".
 			// A crashed write leaves temp files with tokens beside the file; they go even when it isn't there.
@@ -602,14 +431,10 @@ async function runInstall(argv: string[]): Promise<void> {
 				removeSecretsFile(paths.secrets);
 				log(`  removed plaintext secrets file (now using systemd-creds)`);
 			}
-		} else {
-			writeSecretsFile(paths.secrets, await plan.storeFile(), { gid: requireGid(SVC_GROUP) }, { place: secretsPlace! });
-			removeCredsDropin(); // no systemd-creds delivery under the file provider
 		}
 	} catch (err) {
 		die((err as Error).message);
 	}
-	writeConfigFile(paths.config, merged, SVC_GROUP, { place: configPlace });
 
 	// --- validate with the real loader before deploying ---
 	step("validate config");
