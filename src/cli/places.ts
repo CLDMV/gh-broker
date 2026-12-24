@@ -29,7 +29,7 @@ export interface InstallPlaces {
  * exception is a secrets folder that doesn't exist, which is returned for the caller to decide.
  */
 export function installPlaces(paths: { config: string; secrets: string }, trustedUid?: number): InstallPlaces {
-	const config = resolveWriteTarget(paths.config, trustedUid);
+	const config = resolveWriteTarget(paths.config, trustedUid, "GH_BROKER_CONFIG");
 	try {
 		return { config, secrets: resolveWriteTarget(paths.secrets, trustedUid), secretsFolderMissing: undefined };
 	} catch (err) {
