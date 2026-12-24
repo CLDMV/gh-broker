@@ -27,27 +27,17 @@ import type { Stats } from "node:fs";
 import type { OtpConfig, SecretsConfig } from "../types.ts";
 import { emptyState, validState, type OtpState, type StateReading } from "../otp/state.ts";
 import { OTP_DEFAULTS } from "../otp/policy.ts";
-import { writeAllSync } from "../write-all.ts";
+import { writeAllSync, writeFileAtomic, type AtomicWriteIo } from "../write-all.ts";
 import { withLock, type LockHandle } from "../lock.ts";
+
+export { writeFileAtomic, type AtomicWriteIo };
 import { base32Encode } from "../otp/totp.ts";
 import { newSeed, otpauthUri as libOtpauthUri } from "@cldmv/lib-otp";
 // The QR renderer is on its own subpath so the daemon, which imports the main entry, never
 // loads qrcode (CommonJS) — see #208. Only this CLI imports it.
 import { renderQr as libRenderQr, type RenderQrOpts } from "@cldmv/lib-otp/qr";
-import {
-	readFileSync,
-	openSync,
-	fsyncSync,
-	closeSync,
-	renameSync,
-	rmSync,
-	fchmodSync,
-	fchownSync,
-	fstatSync,
-	statSync,
-	constants
-} from "node:fs";
-import { dirname, join, basename } from "node:path";
+import { readFileSync, openSync, fsyncSync, closeSync, fchmodSync, fchownSync, fstatSync, statSync, constants } from "node:fs";
+import { join } from "node:path";
 
 export {
 	DEFAULT_MAX_FAILURES,
@@ -240,54 +230,6 @@ export function readState(path: string, read: (path: string, encoding: "utf8") =
 	return { status: "corrupt", state: emptyState() };
 }
 
-/** Injectable effects of {@link writeFileAtomic}. */
-export interface AtomicWriteIo {
-	fchown?: (fd: number, uid: number, gid: number) => void;
-	random?: (size: number) => Buffer;
-	beforeRename?: () => void;
-	/**
-	 * fsync the containing folder after the rename, so the rename itself is durable —
-	 * temp → fsync → rename → fsync the folder, the same discipline the stores use.
-	 * Default false (the OTP state file's writer keeps today's shape).
-	 */
-	syncDir?: boolean;
-}
-
-/**
- * Write a file atomically: a temp file in the same directory, fsync, rename; the given mode,
- * chowned to uid:gid. The directory can belong to someone else (an agent user's home), so the
- * temp file has a random name and is opened with O_EXCL|O_NOFOLLOW (never an existing file or a
- * planted symlink), and the mode and owner are set on the open descriptor, not the path. The
- * rename replaces a symlink at `path` rather than following it. `beforeRename`, when given, runs
- * just before the rename and can throw to abandon the write. `fchown` (it needs root) and
- * `random` are injectable for tests.
- */
-export function writeFileAtomic(
-	path: string,
-	text: string,
-	{ uid, gid, mode = 0o600 }: { uid: number; gid: number; mode?: number },
-	{ fchown = fchownSync, random = randomBytes, beforeRename, syncDir = false }: AtomicWriteIo = {}
-): void {
-	const tmp = join(dirname(path), `.${basename(path)}.${random(8).toString("hex")}.tmp`);
-	const fd = openSync(tmp, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW, 0o600);
-	try {
-		try {
-			fchmodSync(fd, mode);
-			fchown(fd, uid, gid);
-			writeAllSync(fd, text);
-			fsyncSync(fd);
-		} finally {
-			closeSync(fd);
-		}
-		beforeRename?.();
-		renameSync(tmp, path);
-		if (syncDir) syncDirSync(dirname(path));
-	} catch (err) {
-		rmSync(tmp, { force: true });
-		throw err;
-	}
-}
-
 /**
  * Append text to a file the way the state file is written: created 0600, and the mode and
  * owner set on the open descriptor, so a file a root command creates is the service user's
@@ -319,20 +261,6 @@ export function appendFileOwned(
 		fsyncSync(fd);
 	} finally {
 		closeSync(fd);
-	}
-}
-
-/** fsync the directory so the rename itself is durable. Best-effort, like the stores'. */
-function syncDirSync(dir: string): void {
-	try {
-		const fd = openSync(dir, "r");
-		try {
-			fsyncSync(fd);
-		} finally {
-			closeSync(fd);
-		}
-	} catch {
-		/* the file itself is already synced and renamed into place */
 	}
 }
 
