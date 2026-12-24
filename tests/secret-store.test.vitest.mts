@@ -48,9 +48,10 @@ describe("readSecretsFile", () => {
 	});
 
 	it("returns {} when the file is absent", () => {
-		mockExists.mockReturnValueOnce(false);
+		mockRead.mockImplementationOnce(() => {
+			throw Object.assign(new Error("ENOENT"), { code: "ENOENT" });
+		});
 		expect(readSecretsFile("/x")).toEqual({});
-		expect(mockRead).not.toHaveBeenCalled();
 	});
 
 	it("throws for a non-object or unparseable file", () => {
