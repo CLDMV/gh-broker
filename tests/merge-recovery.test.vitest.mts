@@ -145,6 +145,28 @@ describe("merge_pull_request recovery", () => {
 		expect(out.isError).toBeUndefined();
 	});
 
+	it("a check-suite read that got no answer (Octokit's own 500) never says HTTP 500", async () => {
+		const forward = vi.fn().mockResolvedValue(errorResult(TEXT_502));
+		pollMergesAt(() => {
+			throw Object.assign(new Error("fetch failed"), { status: 500 });
+		});
+		const out = await mergePullRequestWithRecovery(forward, newClient, ARGS, undefined, FAST);
+		const parsed = JSON.parse((out.content[0] as { text: string }).text);
+		expect(parsed).toMatchObject({ recovered: true, push_event: "unknown" });
+		expect(parsed.note).toContain("The check-suite read never succeeded for abc123 (its last read got no answer from GitHub)");
+		expect(parsed.note).not.toContain("HTTP 500");
+	});
+
+	it("a check-suite read answered with a real 500 says HTTP 500", async () => {
+		const forward = vi.fn().mockResolvedValue(errorResult(TEXT_502));
+		pollMergesAt(() => {
+			throw Object.assign(new Error("server error"), { status: 500, response: { status: 500, headers: {}, url: "", data: {} } });
+		});
+		const out = await mergePullRequestWithRecovery(forward, newClient, ARGS, undefined, FAST);
+		const parsed = JSON.parse((out.content[0] as { text: string }).text);
+		expect(parsed.note).toContain("(last read returned HTTP 500)");
+	});
+
 	it("a check-suite read that succeeded at least once but then keeps failing still reports missing", async () => {
 		const forward = vi.fn().mockResolvedValue(errorResult(TEXT_502));
 		let suiteCalls = 0;
