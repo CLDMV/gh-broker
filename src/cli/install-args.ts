@@ -43,6 +43,12 @@ export interface InstallArgs {
 	agentUser?: string;
 	provider?: "systemd-creds" | "file";
 	secretsFile?: string;
+	/** Credentials to take from the store that isn't in force (--use-copy, repeatable). */
+	useCopy?: string[];
+	/** Copies in the store that isn't in force to delete (--delete-copy, repeatable). */
+	deleteCopy?: string[];
+	/** Give up the credentials that are lost in the store in force (--replace-lost). */
+	replaceLost?: boolean;
 	cliSecrets: Record<string, string>;
 	npm: boolean;
 	npmScopes: string[];
@@ -105,7 +111,10 @@ export function parseArgs(argv: string[]): InstallArgs {
 			const eq = pair.indexOf("=");
 			if (eq <= 0 || eq === pair.length - 1) throw new Error("--secret takes <cred-name>=<token> (see --help)");
 			o.cliSecrets[assertSafeCredName(pair.slice(0, eq))] = pair.slice(eq + 1);
-		} else if (a === "--npm") o.npm = true;
+		} else if (a === "--use-copy") (o.useCopy ??= []).push(assertSafeCredName(value(++i, a)));
+		else if (a === "--delete-copy") (o.deleteCopy ??= []).push(assertSafeCredName(value(++i, a)));
+		else if (a === "--replace-lost") o.replaceLost = true;
+		else if (a === "--npm") o.npm = true;
 		else if (a === "--npm-scope") {
 			const s = value(++i, a);
 			if (!NPM_SCOPE.test(s)) throw new Error(`--npm-scope must be a lowercase npm scope like "@cldmv", got "${s}"`);

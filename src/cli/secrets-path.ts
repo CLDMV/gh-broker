@@ -23,7 +23,8 @@
  */
 import { readFileSync, statSync, type Stats } from "node:fs";
 import { dirname, isAbsolute, resolve } from "node:path";
-import { PlaceRuleError, resolveWriteTarget } from "../write-all.ts";
+import { MissingFolderError, PlaceRuleError, resolveWriteTarget } from "../write-all.ts";
+import { placeToBe } from "./places.ts";
 
 export interface DirStat {
 	mode: number;
@@ -110,6 +111,8 @@ export interface PathPolicy {
 	trustedUid?: number;
 	/** The places the service doesn't see. Tests that work in a checkout under /home pass their own list. */
 	hidden?: string[];
+	/** The config folder, when it doesn't exist yet and this run will make it. */
+	toBeMade?: string | undefined;
 }
 
 function copyText(inForce: string, next: string, configPath: string, newExists: boolean, deployed: boolean): string {
@@ -163,6 +166,19 @@ export function checkServicePath(next: string, io: SecretsPathIo, policy: PathPo
 	}
 }
 
+/** The place of a new path that lies in the folder this run will make, else undefined. */
+function inTheNewFolder(o: { next: string } & PathPolicy, io: SecretsPathIo): string | undefined {
+	if (o.toBeMade === undefined) return undefined;
+	try {
+		io.place(o.next, o.trustedUid);
+	} catch (err) {
+		if (!(err instanceof MissingFolderError)) return undefined;
+		const planned = placeToBe(o.next);
+		if (planned !== undefined && dirname(planned) === o.toBeMade) return planned;
+	}
+	return undefined;
+}
+
 function relativeStop(path: string, where: string): string {
 	return `secrets.path must be an absolute path, got "${path}". The service reads it as ${resolve("/", path)}. Write the full path in ${where}, then run this again.`;
 }
@@ -198,13 +214,15 @@ export function planSecretsPath(
 		throw new Error(`${o.next} has a .. part; give the path without .. . No secrets file or config was written.`);
 	if (io.isDir(o.next)) throw new Error(`${o.next} is a folder; name the file inside it. No secrets file or config was written.`);
 	const folder = dirname(o.next);
-	if (!io.folderExists(folder))
+	const there = io.folderExists(folder);
+	const made = there ? undefined : inTheNewFolder(o, io);
+	if (!there && made === undefined)
 		throw new Error(`the folder ${folder} doesn't exist; the installer doesn't create it. No secrets file or config was written.`);
 	// What the system means by the new path is asked once, and every later step uses that place. The service
 	// opens the text as it stands, so the place is checked as the text and as the real place both.
 	let place: string;
 	try {
-		place = io.place(o.next, o.trustedUid);
+		place = made ?? io.place(o.next, o.trustedUid);
 	} catch (err) {
 		if (err instanceof PlaceRuleError) throw err;
 		throw new Error(
@@ -301,6 +319,8 @@ export function planInstallSecretsPath(
 		printed: string;
 		configPath: string;
 		readExisting: (path: string) => Record<string, string>;
+		/** The config folder, when this run will make it. */
+		toBeMade?: string | undefined;
 		/** The real place of the path the run writes; a new path's own is worked out by {@link planSecretsPath}. */
 		placeOf: () => string | undefined;
 		io?: SecretsPathIo;
@@ -320,7 +340,8 @@ export function planInstallSecretsPath(
 			provider: o.current?.secrets?.provider === "file" ? "file" : "systemd-creds",
 			...(o.service ? { service: o.service } : {}),
 			...(o.trustedUid !== undefined ? { trustedUid: o.trustedUid } : {}),
-			...(o.hidden ? { hidden: o.hidden } : {})
+			...(o.hidden ? { hidden: o.hidden } : {}),
+			toBeMade: o.toBeMade
 		},
 		io
 	);

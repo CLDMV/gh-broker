@@ -327,43 +327,51 @@ describe("a deployed config the loader refuses", () => {
 	});
 
 	it("is read for the path before the users and folders step", () => {
-		const src = readFileSync(join(process.cwd(), "src", "cli", "install.ts"), "utf8");
-		const at = src.indexOf("paths.secrets = secretsPathInForce(readDeployedConfig(paths.config), paths.secrets, paths.config);");
-		expect(at).toBeGreaterThan(-1);
-		expect(at).toBeLessThan(src.indexOf("ensureServiceUser("));
+		const read = (file: string): string => readFileSync(join(process.cwd(), "src", "cli", file), "utf8");
+		expect(read("preflight.ts")).toContain(
+			"paths.secrets = secretsPathInForce(readDeployedConfig(paths.config), paths.secrets, paths.config);"
+		);
+		const src = read("install.ts");
+		expect(src.indexOf("await preflight(")).toBeGreaterThan(-1);
+		expect(src.indexOf("await preflight(")).toBeLessThan(src.indexOf("ensureServiceUser("));
 	});
 });
 
 describe("install.ts uses the result", () => {
 	const squash = (t: string): string => t.replace(/\s+/g, " ").trim();
 	const src = readFileSync(join(process.cwd(), "src", "cli", "install.ts"), "utf8");
+	const pre = readFileSync(join(process.cwd(), "src", "cli", "preflight.ts"), "utf8");
 
 	it("passes exactly these arguments to planInstallSecretsPath", () => {
-		const start = src.indexOf("planInstallSecretsPath({");
-		const end = src.indexOf("\n\t\t});", start);
+		const start = pre.indexOf("planInstallSecretsPath({");
+		const end = pre.indexOf("\n\t});", start);
 		expect(start).toBeGreaterThan(-1);
-		expect(squash(src.slice(start, end + "\n\t\t});".length))).toBe(
+		expect(squash(pre.slice(start, end + "\n\t});".length))).toBe(
 			squash(`planInstallSecretsPath({
 				current,
 				merged,
 				printed: paths.secrets,
 				configPath: paths.config,
-				readExisting: (file) => readExistingSecrets(file, merged, credsDir, current?.secrets?.provider),
+				readExisting: () => ({}),
 				// Only asked for a path that isn't new: the path in force, whose place was worked out above.
 				placeOf: () => secretsPlace,
-				service: { ...(svcUid !== undefined ? { uid: svcUid } : {}), ...(svcGid !== undefined ? { gid: svcGid } : {}) }
+				toBeMade: places.toBeMade,
+				service: { ...(svcUid !== undefined ? { uid: svcUid } : {}), ...(svcGid !== undefined ? { gid: svcGid } : {}) },
+				...(own.trustedUid !== undefined ? { trustedUid: own.trustedUid } : {}),
+				...(own.hidden ? { hidden: own.hidden } : {})
 			});`)
 		);
 	});
 
 	it("takes the path and the file read from it, after the config is merged and before the plan", () => {
-		expect(src).toContain("paths.secrets = planned.path;");
-		expect(src).toContain("secretsPlace = planned.place;");
-		expect(src).toContain("secretsFolderMissing = undefined;");
-		expect(src).toContain("existingFile = planned.existingFile;");
-		expect(src).toContain("oldFileNotes = planned.after;");
-		expect(src.indexOf("planInstallSecretsPath({")).toBeGreaterThan(src.indexOf("await buildConfig("));
-		expect(src.indexOf("planInstallSecretsPath({")).toBeLessThan(src.indexOf("credentialPlan({"));
+		expect(pre).toContain("paths.secrets = planned.path;");
+		expect(pre).toContain("secretsPlace = planned.place;");
+		expect(pre).toContain("secretsFolderMissing = undefined;");
+		expect(pre).toContain("oldFileNotes = planned.after;");
+		expect(pre.indexOf("planInstallSecretsPath({")).toBeGreaterThan(pre.indexOf("await buildConfig("));
+		expect(pre.indexOf("planInstallSecretsPath({")).toBeLessThan(pre.indexOf("checkBeforeChanges(flow"));
+		expect(src).toContain("paths.secrets = ready.secrets;");
+		expect(src.indexOf("paths.secrets = ready.secrets;")).toBeLessThan(src.indexOf("stagePlan(checked"));
 	});
 
 	it("prints the notes about the old file last, after the restart and the smoke tests, and never after a failed run", () => {

@@ -240,6 +240,8 @@ describe("source", () => {
 			"cli/secret-store.ts": 2,
 			"cli/secrets-path.ts": 2,
 			"cli/smoke.ts": 1,
+			"cli/stores-real.ts": 2,
+			"cli/stores.ts": 1,
 			"cli/system.ts": 4,
 			"cli/tmux.ts": 11,
 			"index.ts": 1,
@@ -250,7 +252,7 @@ describe("source", () => {
 	});
 
 	it("lists the .cred files with listIfThere, in the installer and for the otp commands", () => {
-		expect(read("cli/install.ts")).toContain("credNames = listIfThere(credsDir)");
+		expect(read("cli/stores-real.ts")).toContain('return code === "ENOENT" ? { state: "missing" } : { state: "unreadable", code };');
 		expect(read("cli/real-deps.ts")).toMatch(/listCreds: \(dir\) =>\s+listIfThere\(dir\)/);
 	});
 });

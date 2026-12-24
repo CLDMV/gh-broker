@@ -46,7 +46,7 @@ export interface Mods {
 		| ((
 				paths: { config: string; secrets: string },
 				trustedUid?: number
-		  ) => { config: string; secrets: string | undefined; secretsFolderMissing?: Error })
+		  ) => { config: string; secrets: string | undefined; secretsFolderMissing?: Error; toBeMade?: string })
 		| undefined;
 	writeStateAtomic: (path: string, state: any, owner: { uid: number; gid: number }, io?: any) => void;
 	resolveWriteTarget: (path: string, trustedUid?: number) => string;
@@ -532,7 +532,7 @@ const EXTRA_ROWS: Row[] = [
 		}
 	},
 	{
-		id: "installPlaces: only a missing secrets folder is returned, every other error throws",
+		id: "installPlaces: a folder that is simply missing is told, every other error throws",
 		run: (m, d) => {
 			put(`${d}/cfg/config.json`, OLD);
 			writeFileSync(`${d}/file`, "x");
@@ -543,7 +543,9 @@ const EXTRA_ROWS: Row[] = [
 				return "a missing secrets folder isn't told";
 			return (
 				throwsWith(() => m.installPlaces!({ config, secrets: `${d}/file/s.json` }, ME), /ENOTDIR/) ??
-				throwsWith(() => m.installPlaces!({ config: `${d}/nope/config.json`, secrets: `${d}/cfg/s.json` }, ME), /doesn't exist/)
+				(m.installPlaces({ config: `${d}/nope/config.json`, secrets: `${d}/cfg/s.json` }, ME).toBeMade === `${realpathSync(d)}/nope`
+					? null
+					: "a config folder that is simply missing isn't told")
 			);
 		}
 	},
@@ -573,15 +575,20 @@ const EXTRA_ROWS: Row[] = [
 		id: "the installer works its places out once and hands them on",
 		run: (m) => {
 			const src = readFileSync(`${m.srcDir}/cli/install.ts`, "utf8");
-			const need = [
-				"{ place: secretsPlace! }",
-				"{ place: configPlace }",
-				"removeLeftoverTemps(paths.secrets, 0, secretsPlace)",
-				'if (provider === "file" && secretsFolderMissing) die(secretsFolderMissing.message);'
-			];
-			for (const n of need) if (!src.includes(n)) return `install.ts lacks: ${n}`;
-			if ((src.match(/\binstallPlaces\(paths\)/g) ?? []).length !== 1 || /\bresolveWriteTarget\(/.test(src))
-				return "install.ts works the places out other than once, through installPlaces";
+			const pre = readFileSync(`${m.srcDir}/cli/preflight.ts`, "utf8");
+			const flow = readFileSync(`${m.srcDir}/cli/stores-flow.ts`, "utf8");
+			for (const n of ["filePlace: secretsPlace,", "o.writeConfig(merged, configPlace)", "folderMissing: secretsFolderMissing,"])
+				if (!pre.includes(n)) return `preflight.ts lacks: ${n}`;
+			if (!src.includes("{ place }")) return "install.ts doesn't hand the config's place to the write";
+			if (!flow.includes('if (found.provider === "file" && o.folderMissing) throw o.folderMissing;'))
+				return "a missing secrets folder doesn't stop the file backend";
+			// the store step writes and looks for leftover temp files at that place
+			const stores = readFileSync(`${m.srcDir}/cli/stores-real.ts`, "utf8");
+			for (const n of ["{ place: o.filePlace }", "removeLeftoverTemps(o.filePath, ov.trustedUid, o.filePlace)"])
+				if (!stores.includes(n)) return `stores-real.ts lacks: ${n}`;
+			const calls = (text: string): number => (text.match(/\binstallPlaces\(/g) ?? []).length;
+			if (calls(pre) !== 1 || calls(src) !== 0 || /\bresolveWriteTarget\(/.test(src + pre))
+				return "the places are worked out other than once, through installPlaces";
 			if (/existsSync\(join\(credsDir/.test(src)) return "install.ts takes an error on a .cred file for 'not there'";
 			return null;
 		}
