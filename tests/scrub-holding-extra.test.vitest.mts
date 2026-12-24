@@ -17,6 +17,7 @@
 
 import { describe, it, expect, afterAll, vi } from "vitest";
 import { harness, cleanHarnessDirs, chainFixture, grantFixture, iso, T0 } from "./scrub-batch-harness.mjs";
+import { holdingHarness } from "./scrub-holding-harness.mjs";
 
 afterAll(() => cleanHarnessDirs());
 
@@ -25,7 +26,7 @@ const ARGS = { session: "sess-1", scrubToken: "tok-1" };
 const HOLDING = "example-org/holding";
 /** A harness that knows its holding repo, so the texts can name it. */
 const rig = (chains: Array<Record<string, unknown>>, grants: Array<Record<string, unknown>> = []) =>
-	harness({ chains, grants, holdingRepo: HOLDING });
+	holdingHarness({ chains, grants }, HOLDING);
 const reserve = (h: ReturnType<typeof harness>) =>
 	h.call({ action: "reserve", kind: "delete", owner: "example-org", repo: "repo", ...ARGS });
 
@@ -45,7 +46,7 @@ describe("the delete reserve counts the holding repo's issues", () => {
 		const h = rig([chainFixture({ deleteSent: [sentAt] })]);
 		fn(h.github.holdingIssues).mockResolvedValue(2);
 		await expect(reserve(h)).rejects.toThrow(
-			`A delete was sent at ${sentAt} and got no answer. Don't transfer anything back before ${iso(T0 - 60_000 + 86_400_000)}. Nothing was reserved.`
+			`A delete of example-org/repo was sent at ${sentAt} and GitHub didn't confirm it. Don't transfer anything back to it before ${iso(T0 - 60_000 + 86_400_000)}. Nothing was reserved.`
 		);
 	});
 

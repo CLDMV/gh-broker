@@ -27,6 +27,8 @@ import { ScrubService } from "../src/scrub/service.ts";
 import { ScrubStore, readScrubFile } from "../src/scrub/store.ts";
 import { hashToken } from "../src/scrub/reservations.ts";
 import { writeScrubFile } from "../src/cli/scrub.ts";
+import { scrubCommand, type ScrubDeps } from "../src/cli/scrub.ts";
+import { dirname } from "node:path";
 import { SCRUB_ACTIONS } from "../src/core/verbs/scrub/actions.ts";
 import { type ChainRecord, type ScrubState } from "../src/scrub/types.ts";
 import type { ScrubGithub } from "../src/scrub/github.ts";
@@ -1710,4 +1712,213 @@ describe("each save after a wait asks for the chain it started on (#440)", () =>
 		await expect(held.running).rejects.toThrow(/the chain is halted: .*not recorded in it/);
 		expect(JSON.stringify(h.chain())).toBe(x);
 	});
+});
+
+/**
+ * #383, the owner's rule: while a move or a delete has no answer from GitHub, nothing that depends on it runs,
+ * and the text names the way out. Every action and root's commands, against every kind of open request. A call
+ * that is not listed as refused must end exactly as it does on the same chain without the open request.
+ */
+type Open = "move out" | "move back" | "own delete" | "taken-over delete, repo there" | "taken-over delete, repo gone";
+const OPEN: Open[] = ["move out", "move back", "own delete", "taken-over delete, repo there", "taken-over delete, repo gone"];
+type Why = "move" | "delete" | "earlier" | "day" | "recent";
+const WHY: Record<Why, RegExp> = {
+	move: /got no answer\. It can still arrive\. Run this again after /,
+	delete: /GitHub didn't confirm it|without GitHub confirming/,
+	earlier: /a delete that an earlier scrub of it sent at .* has finished/,
+	day: /^The last delete without an answer was sent at .*Run this again after /,
+	recent: /^A delete of .* GitHub didn't confirm it\. Run this again after /
+};
+const BOTH_MOVES = { "move out": "move", "move back": "move" } as const;
+const REFUSED: Record<string, Partial<Record<Open, Why>>> = {
+	issue_transfer_out: { "move out": "move" },
+	abort: {
+		"move out": "move",
+		"own delete": "delete",
+		"taken-over delete, repo there": "delete",
+		"taken-over delete, repo gone": "earlier"
+	},
+	"reserve delete": { ...BOTH_MOVES, "taken-over delete, repo gone": "earlier" },
+	"reserve npm_ack": { "taken-over delete, repo gone": "earlier" },
+	repo_delete: BOTH_MOVES,
+	batch_draw: BOTH_MOVES,
+	issue_transfer_back: { "move back": "move" },
+	issue_rebuild: { "move back": "move" },
+	repo_create: { "own delete": "delete", "taken-over delete, repo there": "delete", "taken-over delete, repo gone": "delete" },
+	"resolve claim": { "move back": "move" },
+	"resolve not-transferred": { "move out": "move" },
+	"resolve delete": { "own delete": "day", "taken-over delete, repo there": "day", "taken-over delete, repo gone": "earlier" },
+	retire: { ...BOTH_MOVES, "own delete": "recent", "taken-over delete, repo there": "recent", "taken-over delete, repo gone": "recent" }
+};
+
+interface Caller383 {
+	name: string;
+	action: string;
+	state: () => ScrubState;
+	args?: Record<string, unknown>;
+	root?: [string, string[]];
+}
+
+const CALLERS: Caller383[] = [
+	...Object.entries(TABLE).flatMap(([action, row]): Caller383[] => {
+		if (action === "reserve")
+			return [...row.calls, row.open!.args].map((args) => ({
+				name: `reserve ${String(args.kind)}`,
+				action,
+				state: on(chainOf()),
+				args: { action, ...args }
+			}));
+		const state = row.hold?.state ?? on(action === "restore_waive" ? recreated() : chainOf());
+		return [{ name: action, action, state, args: { action, ...(row.hold?.args ?? row.calls[0]) } }];
+	}),
+	{
+		name: "resolve claim",
+		action: "resolve",
+		state: on(recreated({ claim: { number: 1, intent: "transfer-back", at: iso(T0) }, movedOut: inHolding })),
+		root: ["resolve", [REPO, "claim"]]
+	},
+	{
+		name: "resolve not-transferred",
+		action: "resolve",
+		state: on(chainOf({ movedOut: { "pending:node-4": { originalNumber: 4, resolution: "in-holding", createdAt: iso(T0) } } })),
+		root: ["resolve", [REPO, "node-4", "--not-transferred"]]
+	},
+	{ name: "resolve delete", action: "resolve", state: on(chainOf()), root: ["resolve", [REPO, "delete"]] },
+	{ name: "retire", action: "retire", state: on(chainOf()), root: ["retire", [REPO]] },
+	{
+		name: "waive",
+		action: "waive",
+		state: on(recreated({ phase: "walked", restoreFailures: { labels: [{ item: "bug", status: 403 }] } })),
+		root: ["waive", [REPO, "labels", "bug", "--reason", "r"]]
+	},
+	{
+		name: "resume",
+		action: "resume",
+		state: on(recreated({ halt: { at: iso(T0), reason: "x", kind: "foreign", expected: 1, nodeId: "n-x", intent: "rebuild" } })),
+		root: ["resume", [REPO, "--accept-shift"]]
+	}
+];
+
+const SENT = iso(T0 - 60_000);
+const DAY = 86_400_000;
+const TEN_MINUTES = 600_000;
+
+/** The caller's chain with the open request, or with everything but the entry that makes it open. */
+function rigged(caller: Caller383, open: Open, unanswered: boolean): ReturnType<typeof harness> {
+	const state = caller.state();
+	const chain = state.scrubs["scrub-1"]!.chains.find((c) => c.oldName === REPO) as ChainRecord | undefined;
+	if (chain) {
+		if (open === "move out") {
+			chain.movedOut["pending:node-4"] = { originalNumber: 4, resolution: "in-holding", createdAt: iso(T0) };
+			if (unanswered) chain.transfers = { "node-4": SENT };
+		} else if (open === "move back") {
+			chain.movedOut["node-1"] ??= { originalNumber: 1, resolution: "in-holding", createdAt: iso(T0) };
+			if (unanswered) chain.transfers = { "node-1": SENT };
+		} else {
+			if (open === "own delete" && chain.delete.confirmed === null) chain.delete = { attempted: SENT, confirmed: null };
+			if (unanswered) chain.deleteSent = [SENT];
+		}
+	}
+	const h = harness(state);
+	if (open === "move out") {
+		const real = h.mocks.issueNodeById.getMockImplementation()!;
+		h.mocks.issueNodeById.mockImplementation(async (node: string) =>
+			node === "node-4" ? { nodeId: node, number: 4, repoDatabaseId: 11 } : real(node)
+		);
+	}
+	if (open === "taken-over delete, repo gone" || caller.name === "repo_create") {
+		const real = h.mocks.identity.getMockImplementation()!;
+		h.mocks.identity.mockImplementation((async (name: string) => (name === REPO ? undefined : real(name))) as never);
+		h.mocks.ownerRepoList.mockImplementation(async () => []);
+	}
+	if (!caller.root && caller.action !== "reserve") prepare(h, caller.action);
+	return h;
+}
+
+async function root(h: ReturnType<typeof harness>, command: string, words: string[]): Promise<void> {
+	const logs: string[] = [];
+	const deps: ScrubDeps = {
+		log: (line) => logs.push(line),
+		error: (line) => logs.push(line),
+		now: () => h.clock.t,
+		readStore: (path) => readScrubFile(path),
+		writeStore: (path, s, expected) => writeScrubFile(path, s, OWNER, { expected }),
+		rename: () => {},
+		readArchive: () => {
+			throw new Error("not used");
+		},
+		holdingIssueCount: async () => 0,
+		holdingMarkerRead: async () => undefined,
+		holdingMarkerWrite: async () => {},
+		audit: () => {},
+		identity: h.mocks.identity as unknown as ScrubDeps["identity"]
+	};
+	expect(await scrubCommand(command, words, { otp: { statePath: join(dirname(h.statePath), "otp-state.json") } }, deps)).toBe(0);
+}
+
+/** How the call ends: "ok", or its refusal with the ids taken out. */
+const ending = (h: ReturnType<typeof harness>, caller: Caller383): Promise<string> =>
+	(caller.root ? root(h, ...caller.root) : h.call(caller.args!)).then(
+		() => "ok",
+		(err: unknown) => (err as Error).message.replaceAll(dirname(h.statePath), "<dir>").replace(/[0-9a-f]{8}-?[0-9a-f-]{8,}/g, "<id>")
+	);
+
+/** A further session on the chain, the way "open a session again" means it. */
+async function openAgain(h: ReturnType<typeof harness>): Promise<void> {
+	await h.call({ action: "reserve", kind: "open", scrubId: "scrub-1", budgets: { ...BUDGETS }, continuation: true, ...reserveArgs });
+	await h.call({ action: "session_open", reservationId: h.readState().reservation!.id, session: "sess-1", otp: "123456" });
+}
+
+/** Do what the refusal says, and see that the call then runs. */
+async function wayOut(h: ReturnType<typeof harness>, caller: Caller383, open: Open, why: Why): Promise<void> {
+	if (why === "move") {
+		const control = rigged(caller, open, false);
+		h.clock.t += TEN_MINUTES;
+		control.clock.t += TEN_MINUTES;
+		// A refused consuming call voided its reservation: it is reserved again, as the agent would.
+		if (!caller.root && caller.action !== "reserve") prepare(h, caller.action);
+		expect(await ending(h, caller)).toBe(await ending(control, caller));
+	} else if (why === "recent") {
+		h.clock.t += TEN_MINUTES;
+		expect(await ending(h, caller)).toBe("ok");
+	} else if (why === "day") {
+		h.clock.t += DAY;
+		expect(await ending(h, caller)).toBe("ok");
+	} else if (why === "earlier") {
+		h.clock.t += TEN_MINUTES;
+		await root(h, "retire", [REPO]);
+		expect(h.chain().phase).toBe("aborted");
+	} else {
+		h.clock.t += DAY;
+		await root(h, "resolve", [REPO, "delete"]);
+		await openAgain(h);
+		const after = await ending(h, caller);
+		for (const pattern of Object.values(WHY)) expect(after).not.toMatch(pattern);
+		expect(caller.name === "abort" ? h.mocks.transferNode : h.mocks.repoCreate).toHaveBeenCalled();
+	}
+}
+
+describe("nothing that depends on an unanswered move or delete runs (#383)", () => {
+	it("the table covers every action in the code's list, and root's commands", () => {
+		const actions = CALLERS.filter((c) => !c.root).map((c) => c.action);
+		expect([...new Set(actions)].sort()).toEqual([...SCRUB_ACTIONS].sort());
+		expect(Object.keys(REFUSED).filter((name) => !CALLERS.some((c) => c.name === name))).toEqual([]);
+	});
+
+	it.each(CALLERS.flatMap((caller) => OPEN.map((open) => [caller.name, open, caller] as const)))(
+		"%s with an open %s",
+		async (name, open, caller) => {
+			const why = REFUSED[name]?.[open];
+			const h = rigged(caller, open, true);
+			const got = await ending(h, caller);
+			const control = await ending(rigged(caller, open, false), caller);
+			if (!why) {
+				expect(got).toBe(control);
+				return;
+			}
+			expect(got).toMatch(WHY[why]);
+			expect(control).not.toMatch(WHY[why]);
+			await wayOut(h, caller, open, why);
+		}
+	);
 });

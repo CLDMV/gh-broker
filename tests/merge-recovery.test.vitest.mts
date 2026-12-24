@@ -123,7 +123,7 @@ describe("merge_pull_request recovery", () => {
 	it("reports an unknown push event (still a non-error result) when the check-suite read is refused", async () => {
 		const forward = vi.fn().mockResolvedValue(errorResult(TEXT_502));
 		pollMergesAt(() => {
-			throw Object.assign(new Error("Must have admin rights"), { status: 403 });
+			throw Object.assign(new Error("Must have admin rights"), { status: 403, response: { status: 403 } });
 		});
 		const out = await mergePullRequestWithRecovery(forward, newClient, ARGS, undefined, FAST);
 		const parsed = JSON.parse((out.content[0] as { text: string }).text);
@@ -135,7 +135,7 @@ describe("merge_pull_request recovery", () => {
 	it("a check-suite read that never succeeds reports unknown, never a claim that CI didn't run", async () => {
 		const forward = vi.fn().mockResolvedValue(errorResult(TEXT_502));
 		pollMergesAt(() => {
-			throw Object.assign(new Error("Bad credentials"), { status: 401 });
+			throw Object.assign(new Error("Bad credentials"), { status: 401, response: { status: 401 } });
 		});
 		const out = await mergePullRequestWithRecovery(forward, newClient, ARGS, undefined, FAST);
 		const parsed = JSON.parse((out.content[0] as { text: string }).text);
