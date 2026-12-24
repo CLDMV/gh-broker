@@ -2853,7 +2853,11 @@ export class ScrubService implements ScrubVerbs {
 		// us — the crash recovery (the reserve) confirms it.
 		const dest = await lastRead("the repo's current name", () => github.identity(fullName));
 		if (!dest || dest.id !== a.repoId)
-			return fail(`the repo (id ${a.repoId}) is gone before the delete — the crash recovery confirms it; the next step is repo_create`);
+			return fail(
+				a.saw === null
+					? `the repo (id ${a.repoId}) was gone before this call sent a delete, so this call did not delete it and nothing was recorded. Find out whether the repo was deleted or moved. If that can't be told, ask root to run \`sudo gh-broker scrub retire ${fullName}\`.`
+					: `the repo (id ${a.repoId}) is gone before the delete — the crash recovery confirms it; the next step is repo_create`
+			);
 		// ---- The one save: it checks the ground again and writes `attempted`.
 		const sent = await this.store.run(() => {
 			const state = this.mustRead();
@@ -2896,18 +2900,25 @@ export class ScrubService implements ScrubVerbs {
 				return refuseSave("the chain's delete is already attempted — the attempted write refuses a second record");
 			const attempted = iso(this.now());
 			const retries = a.saw !== null ? (chain2.delete.retries ?? 0) + 1 : chain2.delete.retries;
-			this.store.write({
-				...state,
-				scrubs: {
-					...state.scrubs,
-					[a.scrubId]: {
-						...scrub2,
-						chains: scrub2.chains.map((c) =>
-							this.isLiveChain(c) && c.oldId === a.repoId ? { ...c, delete: { attempted, confirmed: c.delete.confirmed, retries } } : c
-						)
+			try {
+				this.store.write({
+					...state,
+					scrubs: {
+						...state.scrubs,
+						[a.scrubId]: {
+							...scrub2,
+							chains: scrub2.chains.map((c) =>
+								this.isLiveChain(c) && c.oldId === a.repoId ? { ...c, delete: { attempted, confirmed: c.delete.confirmed, retries } } : c
+							)
+						}
 					}
-				}
-			});
+				});
+			} catch (err) {
+				throw new ScrubRefusal(
+					`the attempted record could not be saved (${errMessage(err)}). Nothing was sent. ${single ? "The code was used; reserve the delete again." : "The batch item is used up; reserve the delete on its own."}`,
+					{ scrub: context, ...(otpAudit ? { otp: otpAudit } : {}) }
+				);
+			}
 			return { attempted, retriesUsed: (retries ?? 0) >= 1, ownerType: chain2.ownerType ?? a.ownerType };
 		});
 		// The crash point: the delete is on disk as `attempted`, the call has not run.
@@ -2932,18 +2943,20 @@ export class ScrubService implements ScrubVerbs {
 					{ scrub: context, ...(otpAudit ? { otp: otpAudit } : {}) }
 				);
 			if (gone) {
-				// The repo is still there. If GitHub clearly refused, nothing is on its way; otherwise the
-				// request may still be carried out, so the repo is not touched by hand until it is settled.
+				// The repo is still there. "Nothing is on its way" holds only for a first DELETE that GitHub
+				// clearly refused: with an earlier DELETE open (this one replaced an attempt), that one can
+				// still be carried out, so the repo is left alone until the time below.
 				const base = `the delete failed (${errMessage(err)}) — the repo is still there.`;
-				const way = sent.retriesUsed
-					? " The one retry is used: delete the repo on GitHub, then reserve the delete, which confirms it."
-					: this.isRefundable(err)
-						? " Reserve the delete again: the one retry covers it."
-						: ` Reserve the delete again after ${iso(Date.parse(sent.attempted) + ScrubService.CLAIM_STALE_MS)}: if the repo is gone by then, that confirms it.`;
+				const refused = this.isRefundable(err);
+				if (refused && a.saw === null)
+					return fail(`${base} GitHub refused the delete, so nothing is on its way. Reserve the delete again: the one retry covers it.`);
+				const time = iso(Date.parse(sent.attempted) + ScrubService.CLAIM_STALE_MS);
+				const why = refused ? "GitHub refused this one, but the earlier delete may still be on its way." : "GitHub may still finish it.";
+				const next = sent.retriesUsed
+					? `The one retry is used. After ${time}, reserve the delete: if the repo is gone, that confirms it; if it is still there, delete it on GitHub, then reserve the delete again.`
+					: `After ${time}, reserve the delete again: if the repo is gone, that confirms it.`;
 				return fail(
-					this.isRefundable(err)
-						? `${base} GitHub refused the delete, so nothing is on its way.${way}`
-						: `${base} GitHub may still finish it. Don't delete, rename or transfer the repo by hand now.${way}`
+					`${base} ${why} Until ${time} do nothing: no abort, and no deleting, renaming or transferring the repo by hand. ${next} Before repo_create, look at the repo.`
 				);
 			}
 			// The name is gone: the goal state is reached, the record confirms below.
@@ -2969,25 +2982,33 @@ export class ScrubService implements ScrubVerbs {
 				throw fresh(`the chain is not in the moved-out phase anymore (it is ${chain2.phase}) — the delete's record does not confirm`);
 			// The reservation clears only if it is this call's own.
 			const own = single && state.reservation?.id === a.reservationId;
-			this.store.write({
-				...state,
-				...(own ? { reservation: null, cooldownUntilMs: this.effectiveNow(state) + this.limits.cooldownSeconds * 1000 } : {}),
-				scrubs: {
-					...state.scrubs,
-					[a.scrubId]: {
-						...scrub2,
-						chains: scrub2.chains.map((c) =>
-							this.isLiveChain(c) && c.oldId === a.repoId
-								? {
-										...c,
-										phase: "deleted",
-										delete: { attempted: c.delete.attempted, confirmed: iso(this.now()), retries: c.delete.retries }
-									}
-								: c
-						)
+			try {
+				this.store.write({
+					...state,
+					...(own ? { reservation: null, cooldownUntilMs: this.effectiveNow(state) + this.limits.cooldownSeconds * 1000 } : {}),
+					scrubs: {
+						...state.scrubs,
+						[a.scrubId]: {
+							...scrub2,
+							chains: scrub2.chains.map((c) =>
+								this.isLiveChain(c) && c.oldId === a.repoId
+									? {
+											...c,
+											phase: "deleted",
+											delete: { attempted: c.delete.attempted, confirmed: iso(this.now()), retries: c.delete.retries }
+										}
+									: c
+							)
+						}
 					}
-				}
-			});
+				});
+			} catch (err) {
+				throw fresh(
+					`the delete was sent and the repo is gone, but its confirmed record could not be saved (${errMessage(err)}). ${
+						single ? "Reserve the delete again: that confirms it." : "Reserve the delete on its own: that confirms it."
+					}`
+				);
+			}
 		});
 		return {
 			result: single
@@ -4257,7 +4278,11 @@ export class ScrubService implements ScrubVerbs {
 				this.store.write({
 					...state,
 					reservation: null,
-					cooldownUntilMs: now + this.limits.cooldownSeconds * 1000,
+					// A reservation that isn't this call's own was cleared by a repeated call: the cooldown
+					// that follows can't be made shorter by this save.
+					cooldownUntilMs: r2
+						? now + this.limits.cooldownSeconds * 1000
+						: Math.max(state.cooldownUntilMs, now + this.limits.cooldownSeconds * 1000),
 					scrubs: {
 						...state.scrubs,
 						[section1.record.scrubId]: {
@@ -4391,8 +4416,46 @@ export class ScrubService implements ScrubVerbs {
 		} catch (err) {
 			return refuse(`the code was refused: ${errMessage(err)}`, err instanceof OtpRefusal ? err.audit : undefined);
 		}
+		// After the code, the state is read again and the action's own checks run once more on it: a
+		// change that landed while the code was checked (a halt, a retire or a reset by root) is seen
+		// instead of being written over. Every refusal from here carries the code's result.
+		let fresh: ScrubState;
+		try {
+			fresh = this.mustRead();
+		} catch (err) {
+			throw new ScrubRefusal(
+				`The state could not be read after the code was checked (${errMessage(err)}). The code was used; reserve again.`,
+				{
+					scrub: a.context,
+					otp: otpAudit
+				}
+			);
+		}
+		state = fresh;
+		const current = fresh.reservation;
+		if (!current || current.id !== r2.id)
+			throw new ScrubRefusal("The reservation cleared while the code was checked. The code was used; nothing was done.", {
+				scrub: a.context,
+				otp: otpAudit
+			});
+		if (a.check) {
+			const refuseAfter = (message: string): never =>
+				refuse(
+					`${message
+						.replace(/\s*(—\s*)?nothing (was spent|is approved)\.?/gi, "")
+						.trim()
+						.replace(/\.$/, "")}. The code was used; nothing was done.`,
+					otpAudit
+				);
+			try {
+				a.check(fresh, current, refuseAfter);
+			} catch (err) {
+				if (err instanceof ScrubRefusal && !err.otp) throw new ScrubRefusal(err.message, { scrub: err.scrub, otp: otpAudit });
+				throw err;
+			}
+		}
 		if (a.running) this.running.set(r2.id, a.running);
-		return { state: this.mustRead(), reservation: spent, otpAudit };
+		return { state: fresh, reservation: spent, otpAudit };
 	}
 
 	/**
@@ -4482,11 +4545,18 @@ export class ScrubService implements ScrubVerbs {
 	 */
 	private voidHere(state: ScrubState, message: string, context: ScrubAudit, otpAudit?: OtpAudit): never {
 		const now = this.effectiveNow(state);
-		this.store.write({
-			...state,
-			reservation: null,
-			cooldownUntilMs: now + this.limits.cooldownSeconds * 1000
-		});
+		try {
+			this.store.write({
+				...state,
+				reservation: null,
+				cooldownUntilMs: now + this.limits.cooldownSeconds * 1000
+			});
+		} catch (err) {
+			throw new ScrubRefusal(`${message} The reservation could not be voided (${errMessage(err)}).`, {
+				scrub: context,
+				...(otpAudit ? { otp: otpAudit } : {})
+			});
+		}
 		throw new ScrubRefusal(`${message} The reservation is voided.`, { scrub: context, ...(otpAudit ? { otp: otpAudit } : {}) });
 	}
 
@@ -5153,7 +5223,10 @@ export class ScrubService implements ScrubVerbs {
 	 */
 	private refuseDeleteInFlight(state: ScrubState, chain: ChainRecord, context: ScrubAudit): void {
 		const reservation = state.reservation;
-		const inFlight = reservation && Date.parse(reservation.expiresAt) > this.effectiveNow(state) ? reservation : undefined;
+		const inFlight =
+			reservation && (Date.parse(reservation.expiresAt) > this.effectiveNow(state) || this.running.has(reservation.id))
+				? reservation
+				: undefined;
 		if (
 			inFlight &&
 			inFlight.kind === "delete" &&
@@ -5405,39 +5478,39 @@ export class ScrubService implements ScrubVerbs {
 		// Every check on the saved state, then the approval is used, then the code is checked (one
 		// section). The last reads, `attempted`, the DELETE and `confirmed` follow in `sendDelete`.
 		const run = { cancelled: false };
-		const approved = await this.voidIfUnsaved(r.id, () =>
-			this.store.run(() =>
-				this.useApproval({
-					reservationId: r.id,
-					kind: "delete",
-					wrongKind: "not a delete one — a delete code never opens or acks",
-					caller,
-					sessionName,
-					tokenHash,
-					tool: "repo_delete",
-					otp,
-					context,
-					running: run,
-					check: (state: ScrubState, _r2: ScrubReservation, refuseHere: (message: string) => never): void => {
-						const scrub2 = state.scrubs[scrub.scrubId];
-						if (!scrub2)
-							throw new ScrubRefusal("the scrub's record vanished while the section ran — refusing fail closed", {
-								scrub: { action: "reserve" }
-							});
-						const chain2 = this.findUnfinishedChain(scrub2.chains, (c) => c.oldId === r.repoId);
-						if (!chain2 || chain2.phase !== "moved-out")
-							throw new ScrubRefusal("the chain is not in the moved-out phase anymore", { scrub: context });
-						// A halt landing during the reads, or an attempted record that is not the one
-						// this call saw (the crash-path retry sees its own), costs no code.
-						if (this.isHalted(chain2)) refuseHere(`the chain is halted: ${this.haltReason(chain2)} — nothing was spent`);
-						if (chain2.delete.attempted !== chain.delete.attempted)
-							refuseHere("the chain's delete is already attempted — the attempted write refuses a second record");
-					}
-				})
-			)
-		);
-		const otpAudit = approved.otpAudit;
 		try {
+			const approved = await this.voidIfUnsaved(r.id, () =>
+				this.store.run(() =>
+					this.useApproval({
+						reservationId: r.id,
+						kind: "delete",
+						wrongKind: "not a delete one — a delete code never opens or acks",
+						caller,
+						sessionName,
+						tokenHash,
+						tool: "repo_delete",
+						otp,
+						context,
+						running: run,
+						check: (state: ScrubState, _r2: ScrubReservation, refuseHere: (message: string) => never): void => {
+							const scrub2 = state.scrubs[scrub.scrubId];
+							if (!scrub2)
+								throw new ScrubRefusal("the scrub's record vanished while the section ran — refusing fail closed", {
+									scrub: { action: "reserve" }
+								});
+							const chain2 = this.findUnfinishedChain(scrub2.chains, (c) => c.oldId === r.repoId);
+							if (!chain2 || chain2.phase !== "moved-out")
+								throw new ScrubRefusal("the chain is not in the moved-out phase anymore", { scrub: context });
+							// A halt landing during the reads, or an attempted record that is not the one
+							// this call saw (the crash-path retry sees its own), costs no code.
+							if (this.isHalted(chain2)) refuseHere(`the chain is halted: ${this.haltReason(chain2)} — nothing was spent`);
+							if (chain2.delete.attempted !== chain.delete.attempted)
+								refuseHere("the chain's delete is already attempted — the attempted write refuses a second record");
+						}
+					})
+				)
+			);
+			const otpAudit = approved.otpAudit;
 			return await this.sendDelete({
 				mode: "single",
 				fullName,
