@@ -37,6 +37,7 @@ import {
 } from "node:fs";
 import { basename } from "node:path";
 import { absoluteFolders } from "./config-merge.ts";
+import { listIfThere } from "./exists.ts";
 import { agentGroup, CLI_PATH, NODE_PATH, socketPath, type UserInfo } from "./agents.ts";
 import type { ConfigLayer } from "./config-merge.ts";
 
@@ -346,11 +347,11 @@ export function scanConfigFolders(
 ): string[] {
 	let entries: Dirent[];
 	try {
-		entries = readdir(home, { withFileTypes: true });
+		entries = listIfThere(home, (dir) => readdir(dir, { withFileTypes: true }));
 	} catch (err) {
-		// Either way only ~/.claude.json is tried.
+		// Only ~/.claude.json is tried then.
 		const code = (err as NodeJS.ErrnoException).code;
-		if (code !== "ENOENT") warn(`could not list ${home} (${code ?? "error"}), so any other Claude config folders in it are left out`);
+		warn(`could not list ${home} (${code ?? "error"}), so any other Claude config folders in it are left out`);
 		return [];
 	}
 	return entries
@@ -393,7 +394,7 @@ export function sessionConfigFolders(
 	};
 	let pids: string[];
 	try {
-		pids = fs.readdirSync(proc).filter((n) => /^\d+$/.test(n));
+		pids = listIfThere(proc, fs.readdirSync).filter((n) => /^\d+$/.test(n));
 	} catch (err) {
 		note(proc, err);
 		report();
