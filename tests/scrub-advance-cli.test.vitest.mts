@@ -62,26 +62,48 @@ const chain = (over: Record<string, unknown> = {}): Record<string, unknown> => (
 	...over
 });
 
+/** A store holding one chain, and the CLI's dependencies on it. */
+const storeWith = (given: Record<string, unknown>) => {
+	const dir = mkdtempSync(join(ROOT, "case-"));
+	const statePath = join(dir, "scrub-state.json");
+	const state = {
+		...emptyScrubState(T0),
+		scrubs: { "scrub-1": { scrubId: "scrub-1", tokenHash: hashToken("tok-1"), holdingLock: null, chains: [given] } },
+		grants: []
+	} as unknown as ScrubState;
+	writeScrubFile(statePath, state, OWNER);
+	const { d } = makeDeps({
+		readConfig: () => ({ otp: { statePath: join(dir, "otp-state.json") } }),
+		now: () => T0,
+		readStore: (path: string) => readScrubFile(path),
+		writeStore: (path: string, s: ScrubState, expected: string) => writeScrubFile(path, s, OWNER, { expected }),
+		rename: (from: string, to: string) => renameSync(from, to),
+		readArchive: () => "",
+		identity: async (name: string) => (name === REPO ? { id: 42, fullName: REPO } : undefined)
+	});
+	return { d, statePath };
+};
+const storedPhase = (statePath: string): string => readScrubFile(statePath).state.scrubs["scrub-1"]!.chains[0]!.phase;
+
 describe("root's waive", () => {
 	it("moves a restored chain to actions-on once actions is waived", async () => {
-		const dir = mkdtempSync(join(ROOT, "case-"));
-		const statePath = join(dir, "scrub-state.json");
-		const state = {
-			...emptyScrubState(T0),
-			scrubs: { "scrub-1": { scrubId: "scrub-1", tokenHash: hashToken("tok-1"), holdingLock: null, chains: [chain()] } },
-			grants: []
-		} as unknown as ScrubState;
-		writeScrubFile(statePath, state, OWNER);
-		const { d } = makeDeps({
-			readConfig: () => ({ otp: { statePath: join(dir, "otp-state.json") } }),
-			now: () => T0,
-			readStore: (path: string) => readScrubFile(path),
-			writeStore: (path: string, s: ScrubState, expected: string) => writeScrubFile(path, s, OWNER, { expected }),
-			rename: (from: string, to: string) => renameSync(from, to),
-			readArchive: () => "",
-			identity: async (name: string) => (name === REPO ? { id: 42, fullName: REPO } : undefined)
-		});
+		const { d, statePath } = storeWith(chain());
 		expect(await runCli(["scrub", "waive", REPO, "actions", "actions", "--reason", "owner confirmed"], d)).toBe(0);
-		expect(readScrubFile(statePath).state.scrubs["scrub-1"]!.chains[0]!.phase).toBe("actions-on");
+		expect(storedPhase(statePath)).toBe("actions-on");
 	});
+});
+
+describe("root's resume", () => {
+	const halt = { at: new Date(T0).toISOString(), reason: "a deleted issue holds number 1", kind: "gone", expected: 1 };
+
+	for (const [from, to] of [
+		["created", "walked"],
+		["restored", "restored"]
+	] as const) {
+		it(`--accept-shift leaves a ${from} chain whose walk is complete in ${to}`, async () => {
+			const { d, statePath } = storeWith(chain({ phase: from, halt }));
+			expect(await runCli(["scrub", "resume", REPO, "--accept-shift"], d)).toBe(0);
+			expect(storedPhase(statePath)).toBe(to);
+		});
+	}
 });

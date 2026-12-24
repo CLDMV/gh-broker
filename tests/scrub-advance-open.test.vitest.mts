@@ -18,7 +18,7 @@
  */
 
 import { describe, it, expect, vi, beforeEach, afterEach, afterAll } from "vitest";
-import { readFileSync, rmSync } from "node:fs";
+import { existsSync, readFileSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { ROOT, T0, chainFixture, harness, iso, scrubFixture } from "./helpers/scrub-advance-open-harness.mts";
 
@@ -59,6 +59,7 @@ describe("a further session open", () => {
 		expect(stored.phase).toBe("snapshotted");
 		expect(stored.snapshot).not.toBeNull();
 		expect(h.github.readSnapshot).toHaveBeenCalledTimes(1);
+		expect(existsSync(join(h.dir, "manual.md")), "manual.md is written").toBe(true);
 		const manual = readFileSync(join(h.dir, "manual.md"), "utf8");
 		expect(manual).toContain("deploy keys are not restored");
 	});
@@ -97,5 +98,43 @@ describe("a further session open", () => {
 		const args = await h.reserveThenOpen({ continuation: true });
 		await h.call(args, h.caller);
 		expect(h.readState().scrubs!["scrub-1"]!.chains[0]!.phase).toBe("walked");
+	});
+
+	it("moves a restored chain on whose actions item was waived", async () => {
+		const h = harness();
+		(h.github.identity as ReturnType<typeof vi.fn>).mockResolvedValue({ id: 42, fullName: "example-org/repo" });
+		h.seed({
+			version: 1,
+			clockFloorMs: T0 - 600_000,
+			cooldownUntilMs: 0,
+			reservation: null,
+			scrubs: {
+				"scrub-1": scrubFixture({
+					holdingLock: lock,
+					chains: [
+						chainFixture({
+							phase: "restored",
+							newId: 42,
+							maxNumber: 0,
+							sessions: [priorSession],
+							snapshot: {
+								takenAt: iso(T0 - 600_000),
+								format: 99,
+								kinds: {},
+								issueState: {},
+								orgSecretAccess: { actions: [], dependabot: [], variables: [] }
+							},
+							delete: { attempted: iso(T0 - 500_000), confirmed: iso(T0 - 500_000) },
+							create: { attempted: iso(T0 - 400_000), confirmed: iso(T0 - 400_000) },
+							restoreFailures: { actions: [{ item: "actions", status: 422 }] },
+							waivedItems: { actions: [{ item: "actions", reason: "the org policy refuses it", by: "root" }] }
+						})
+					]
+				})
+			}
+		} as never);
+		const args = await h.reserveThenOpen({ continuation: true });
+		await h.call(args, h.caller);
+		expect(h.readState().scrubs!["scrub-1"]!.chains[0]!.phase).toBe("actions-on");
 	});
 });

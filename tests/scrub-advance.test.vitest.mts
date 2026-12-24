@@ -147,8 +147,7 @@ describe("holding_delete in the later phases", () => {
 				scrubFixture([chainFixture({ phase, nextNumber: 8, movedOut: { "node-3": { originalNumber: 3, resolution: "rebuilt-pending" } } })])
 			);
 			(h.github.issueNodeById as ReturnType<typeof vi.fn>).mockResolvedValue({ nodeId: "node-3", number: 3, repoDatabaseId: 2 });
-			const out = (await h.call(actionArgs({ action: "holding_delete", node: "node-3" }))) as { deleted: string; phase: string };
-			expect(out).toMatchObject({ deleted: "node-3", phase });
+			await expect(h.call(actionArgs({ action: "holding_delete", node: "node-3" }))).resolves.toMatchObject({ deleted: "node-3", phase });
 			const stored = h.readState().scrubs!["scrub-1"]!.chains[0]!;
 			expect(stored.movedOut["node-3"]).toMatchObject({ resolution: "rebuilt" });
 			expect(stored.phase).toBe(phase);
@@ -193,6 +192,14 @@ describe("the onboarding dispatch in the later phases", () => {
 		await expect(h.call(dispatchArgs)).rejects.toThrow(
 			'the "org-onboarding.yml" run already concluded success, so it is not dispatched again (the chain is restored)'
 		);
+	});
+
+	it("is refused when the onboarding run cannot be read", async () => {
+		const dispatchWorkflow = vi.fn(async () => ({ runId: 6 }));
+		const h = restoreHarness(restoreScrub([restoreChain({ phase: "restored", onboarding: run })]), { dispatchWorkflow }, [onboarding]);
+		(h.github.runState as ReturnType<typeof vi.fn>).mockRejectedValue(new Error("the run is unreadable"));
+		await expect(h.call(dispatchArgs)).rejects.toThrow("the onboarding run could not be read");
+		expect(dispatchWorkflow).not.toHaveBeenCalled();
 	});
 
 	it("another entry is still refused outside its phase", async () => {
