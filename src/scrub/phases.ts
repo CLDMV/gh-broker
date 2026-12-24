@@ -85,10 +85,11 @@ const is = (phase: ChainPhase) => `(the chain is ${phase})`;
 
 export const ACTIONS: Readonly<Record<ActionName, ActionSpec>> = {
 	settings_snapshot: {
-		phases: ["snapshotted", "moved-out"],
+		phases: ["open", "snapshotted", "moved-out"],
 		budget: "snapshot",
-		leadsTo: [],
-		refusal: (p) => `the snapshot can be retaken in the snapshotted or moved-out phase ${is(p)}`
+		leadsTo: ["snapshotted"],
+		refusal: (p) =>
+			`the snapshot can be taken in the open phase (when none exists yet) and retaken in the snapshotted or moved-out phase ${is(p)}`
 	},
 	holding_labels: {
 		phases: ["snapshotted"],
@@ -125,7 +126,7 @@ export const ACTIONS: Readonly<Record<ActionName, ActionSpec>> = {
 		phases: ["deleted"],
 		budget: "create",
 		least: 2,
-		leadsTo: ["created"],
+		leadsTo: ["created", "walked"],
 		refusal: (p) => `repo_create runs in the deleted phase ${is(p)}`
 	},
 	issue_transfer_back: {
@@ -166,11 +167,11 @@ export const ACTIONS: Readonly<Record<ActionName, ActionSpec>> = {
 		refusal: (p) => `relink runs in the created or walked phase ${is(p)}`
 	},
 	holding_delete: {
-		phases: ["created", "walked"],
+		phases: ["created", "walked", "restored", "actions-on"],
 		budget: "holdingDeletes",
 		leadsTo: ["walked"],
 		deletes: "the rebuilt original in the holding repo",
-		refusal: (p) => `holding_delete runs in the created or walked phase ${is(p)}`
+		refusal: (p) => `holding_delete runs in the created, walked, restored or actions-on phase ${is(p)}`
 	},
 	issue_edit: {
 		phases: ["walked"],
@@ -192,7 +193,7 @@ export const ACTIONS: Readonly<Record<ActionName, ActionSpec>> = {
 		refusal: (p) => `secret_access runs from the walked phase on ${is(p)}`
 	},
 	dispatch: {
-		phases: ["walked", "actions-on"],
+		phases: ["walked", "restored", "actions-on"],
 		budget: "dispatches",
 		leadsTo: [],
 		starts: "the workflow",
@@ -231,7 +232,27 @@ export function phaseRefusal(action: ActionName, phase: ChainPhase): string | un
 	return phaseAllowed(action, phase) ? undefined : ACTIONS[action].refusal(phase);
 }
 
-/** The refusal for a dispatch whose config entry runs in another phase, or undefined. */
-export function dispatchRefusal(entry: { workflow: string; phase: ChainPhase }, phase: ChainPhase): string | undefined {
-	return phase === entry.phase ? undefined : `the "${entry.workflow}" dispatch runs in the ${entry.phase} phase ${is(phase)}`;
+/** Whether a dispatch entry is the onboarding workflow, the one whose success the chain needs. */
+export function isOnboardingEntry(entry: { workflow: string }): boolean {
+	return entry.workflow.endsWith("org-onboarding.yml");
+}
+
+/** Whether the phase comes after the entry's own and is one a live chain can still be in. */
+export function dispatchLater(entry: { workflow: string; phase: ChainPhase }, phase: ChainPhase): boolean {
+	if (!isOnboardingEntry(entry)) return false;
+	const at = PHASE_ORDER.indexOf(phase);
+	return at > PHASE_ORDER.indexOf(entry.phase) && at <= PHASE_ORDER.indexOf("actions-on");
+}
+
+/**
+ * The refusal for a dispatch outside the phase its config entry names, or undefined. The onboarding entry
+ * also runs in the later phases until a run of it has concluded success (`onboarded`), because `finish`
+ * needs that run and a chain past `walked` has no other way to get one.
+ */
+export function dispatchRefusal(entry: { workflow: string; phase: ChainPhase }, phase: ChainPhase, onboarded = false): string | undefined {
+	if (phase === entry.phase) return undefined;
+	if (dispatchLater(entry, phase)) {
+		return onboarded ? `the "${entry.workflow}" run already concluded success, so it is not dispatched again ${is(phase)}` : undefined;
+	}
+	return `the "${entry.workflow}" dispatch runs in the ${entry.phase} phase ${is(phase)}`;
 }

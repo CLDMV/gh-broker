@@ -126,12 +126,14 @@ export function closeOpenSessions(chain: ChainRecord, closedAt: string): Session
  * its delete until one is confirmed, its npm ack until one is recorded — a first open has
  * no chain yet and counts both. A finished or aborted chain needs no more reservations.
  */
-export function remainingReservations(chain: ChainRecord | undefined): number {
+export function remainingReservations(chain: ChainRecord | undefined, live?: { provenance: boolean; packages: string[] }): number {
 	if (!chain) return 2;
 	if (chain.phase === "finished" || chain.phase === "aborted") return 0;
 	let n = 0;
 	if (chain.delete.confirmed === null) n++;
-	if (chain.npmAck === null) n++;
+	// An ack that leaves out a package the registry shows now is renewed, so it still needs its reservation.
+	const ack = chain.npmAck;
+	if (ack === null || (live?.provenance === true && live.packages.some((pkg) => !ack.packages.includes(pkg)))) n++;
 	return n;
 }
 
