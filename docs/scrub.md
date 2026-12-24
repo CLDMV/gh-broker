@@ -156,7 +156,7 @@ Create the PAT as a fine-grained PAT with **All repositories** access, and give 
 
 - It is a **classic** personal access token, because GitHub's packages REST API takes no other kind: "[you must authenticate using a personal access token (classic)](https://docs.github.com/en/rest/packages/packages)".
 - Give it **only `read:packages`**. It never needs `repo`.
-- The account that owns the organization, or an organization owner, creates it. Give it an expiry date, and authorize it for SSO where the organization uses that.
+- An organization owner creates it; for a personal account, its owner does. Give it an expiry date, and authorize it for SSO where the organization uses that.
 - It can't be limited to one repository or one owner: it can read every package its account can, in every organization that account belongs to.
 - The name must not be used by any other `cred:` key in the config. `sudo gh-broker install` asks for it at a hidden prompt, and it can be skipped.
 
