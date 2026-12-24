@@ -271,3 +271,37 @@ describe("the ways out of the entries that stop", () => {
 		expect(run(store(), store(tokens), { moved: true }, { ...plain, secrets: { provider: "file" } }).atOnce).toBe(false);
 	});
 });
+
+describe("in a move the copy is the one the service uses", () => {
+	const inFile: ConfigLayer = { ...plain, secrets: { provider: "file" } };
+	const npmInFile: ConfigLayer = { ...withNpm, secrets: { provider: "file" } };
+	const withToken = { ...tokens, "npm-token": "T" };
+	const rows: Array<[string, Parameters<typeof run>, string, string, string[]]> = [
+		[
+			"C7, from systemd-creds to the secrets file",
+			[store(withToken), store(tokens), { named: "file" }, withNpm],
+			"npm-token",
+			"C7",
+			["use", "leave"]
+		],
+		[
+			"C7, from the secrets file to systemd-creds",
+			[store(tokens), store(withToken), { named: "systemd-creds", deployed: npmInFile }, withNpm],
+			"npm-token",
+			"C7",
+			["use", "leave"]
+		],
+		[
+			"C8, to another path of the secrets file",
+			[store({ "acme-read": "X" }), store(tokens), { moved: true }, inFile],
+			"acme-read",
+			"C8",
+			["use", "leave"]
+		]
+	];
+
+	it.each(rows)("%s", (_what, input, name, state, choices) => {
+		const entry = run(...input).credentials.find((e) => e.name === name)!;
+		expect([entry.state, entry.choices]).toEqual([state, choices]);
+	});
+});
