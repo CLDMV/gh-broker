@@ -21,7 +21,7 @@
 import { readFileSync, existsSync, readdirSync, rmSync, renameSync, mkdtempSync, copyFileSync } from "node:fs";
 import { spawnSync } from "node:child_process";
 import { hostname, userInfo as osUserInfo } from "node:os";
-import { join, dirname } from "node:path";
+import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { connect as netConnect } from "node:net";
 import { CLI_PATH, parseGroups, parsePasswd } from "./agents.ts";
@@ -37,7 +37,9 @@ import { pinner, readOwnedFile, scanConfigFolders, sessionConfigFolders } from "
 import { tmuxPaneText, tmuxPanes, tmuxSend, tmuxSockets } from "./tmux.ts";
 import { WAIT_UNIT } from "./reconnect.ts";
 import { readSecretsFile, writeSecretsFile, referencedCredNames } from "./secret-store.ts";
-import { startCredNames } from "../secrets.ts";
+import { backendOf, startCredNames, tokenFrom } from "../secrets.ts";
+import { resolveSecretsPath } from "../paths.ts";
+import { credFile, credNamesIn, credsDirOf } from "./cred-files.ts";
 import type { Config } from "../types.ts";
 import { guardedConfig, checkedSeedIo, configPlaceOf, withStoreLock } from "./store-lock.ts";
 import { cantStartNames } from "./store-step.ts";
@@ -57,22 +59,13 @@ import {
 	ensureAgentGroup,
 	removeAgentGroup
 } from "./system.ts";
-import { isThere, listIfThere } from "./exists.ts";
+import { isThere, textIfThere } from "./exists.ts";
 
 const SVC = "gh-broker";
 // The package root: this module is src/cli/*.ts, built to dist/cli/*.mjs, two folders below it either way.
 const PKG_ROOT = fileURLToPath(new URL("../..", import.meta.url));
 const configDir = (): string => process.env.GH_BROKER_CONFIG_DIR || "/etc/gh-broker";
 const configPath = (): string => process.env.GH_BROKER_CONFIG || join(configDir(), "config.json");
-const readText = (p: string): string | undefined => {
-	try {
-		return readFileSync(p, "utf8");
-	} catch (err) {
-		if ((err as NodeJS.ErrnoException).code === "ENOENT") return undefined;
-		throw err;
-	}
-};
-
 /** The version `install` recorded in /opt/gh-broker (root's own plain file; anything else there is ignored, never followed). */
 const deployedVersion = (): string | undefined => {
 	try {
@@ -240,11 +233,11 @@ export function realDeps(): CliDeps {
 		// straight from its .cred file, the way the installer does; the file store reads its
 		// secrets file as usual. The token only ever goes to the Octokit client.
 		let token: string;
-		if ((cfg.secrets?.provider ?? "systemd-creds") === "systemd-creds") {
+		if (backendOf(cfg) === "systemd-creds") {
 			const name = credName(scrub.credential);
-			const credFile = join(dirname(configPath()), "creds", `${name}.cred`);
-			const decrypted = trySystemdCredDecrypt(name, credFile);
-			if (!decrypted) throw new Error(`secrets: the scrub credential "${name}" could not be decrypted from ${credFile}`);
+			const file = credFile(credsDirOf(configPath()), name);
+			const decrypted = trySystemdCredDecrypt(name, file);
+			if (!decrypted) throw new Error(`secrets: the scrub credential "${name}" could not be decrypted from ${file}`);
 			token = decrypted;
 		} else {
 			token = loadSecretStore(cfg as never).resolve(scrub.credential);
@@ -259,14 +252,6 @@ export function realDeps(): CliDeps {
 		path: configPath,
 		write: (path, text, place) => writeFileFollowingLink(path, text, { uid: 0, gid: requireGid(SVC), mode: 0o640 }, { place })
 	});
-	const secretsPathOf = (cfg: ConfigLayer): string =>
-		cfg.secrets?.path || process.env.GH_BROKER_SECRETS || join(configDir(), "secrets.json");
-	/** The names that have a `.cred` file. */
-	const credNames = (dir: string): string[] =>
-		listIfThere(dir)
-			.filter((f) => f.endsWith(".cred"))
-			.map((f) => f.slice(0, -".cred".length));
-
 	return {
 		log: (m) => console.log(m),
 		error: (m) => console.error(m),
@@ -278,7 +263,7 @@ export function realDeps(): CliDeps {
 		// Atomic: agent commands now write the live config, and a torn file would stop the daemon.
 		// A link at the config path is followed when its folder is root's, as the installer does.
 		writeConfig: (cfg) => configFile.write(JSON.stringify(cfg, null, "\t") + "\n"),
-		groups: () => parseGroups(readText("/etc/group") ?? ""),
+		groups: () => parseGroups(textIfThere("/etc/group") ?? ""),
 		userInfo: (user) => {
 			const r = run("getent", ["passwd", user], { allowFail: true });
 			return r.status === 0 ? parsePasswd(r.stdout) : undefined;
@@ -319,10 +304,10 @@ export function realDeps(): CliDeps {
 		holdingMarkerDelete: async (sha) => (await scrubGithubForRoot()).deleteHoldingMarker(sha),
 		identity: async (fullName) => (await scrubGithubForRoot()).identity(fullName) ?? undefined,
 		storeSeed: (cfg, name, seed) => {
-			const secrets = secretsPathOf(cfg);
+			const secrets = resolveSecretsPath(cfg.secrets?.path);
 			const gid = requireGid(SVC);
 			// One place per run: read from it and write to it, and the write only compares before its rename.
-			const place = cfg.secrets?.provider === "file" ? resolveWriteTarget(secrets) : undefined;
+			const place = backendOf(cfg) === "file" ? resolveWriteTarget(secrets) : undefined;
 			return withStoreLock(configPlaceOf(configPath()), (check) => {
 				configFile.assertUnchanged();
 				// A missing secrets file is not an empty one: a write would leave only the new key in it.
@@ -332,7 +317,7 @@ export function realDeps(): CliDeps {
 					config: cfg,
 					name,
 					seed,
-					paths: { secrets, credsDir: join(dirname(configPath()), "creds") },
+					paths: { secrets, credsDir: credsDirOf(configPath()) },
 					io: checkedSeedIo(
 						{
 							readSecretsFile: (p) => readSecretsFile(place ?? p),
@@ -344,11 +329,7 @@ export function realDeps(): CliDeps {
 								fsyncPath(f);
 							},
 							rename: (from, to) => renameSynced(from, to),
-							listCreds: (dir) =>
-								listIfThere(dir)
-									.filter((f) => f.endsWith(".cred"))
-									.map((f) => f.slice(0, -".cred".length))
-									.filter((n) => used.has(n)),
+							listCreds: (dir) => credNamesIn(dir).filter((n) => used.has(n)),
 							writeDropin: writeCredsDropin
 						},
 						check
@@ -357,16 +338,15 @@ export function realDeps(): CliDeps {
 			});
 		},
 		cantStart: (cfg) => {
-			const provider = cfg.secrets?.provider === "file" ? "file" : "systemd-creds";
-			const credsDir = join(dirname(configPath()), "creds");
-			const nonEmpty = (tokens: Record<string, string>): string[] =>
-				Object.keys(tokens).filter((n) => tokens[n]!.replace(/\r?\n$/, "") !== "");
+			const provider = backendOf(cfg);
+			const credsDir = credsDirOf(configPath());
+			const nonEmpty = (tokens: Record<string, string>): string[] => Object.keys(tokens).filter((n) => tokenFrom(tokens[n]!) !== undefined);
 			return cantStartNames({
 				provider,
 				used: referencedCredNames(cfg),
 				needed: startCredNames({ owners: {}, ...cfg } as Config),
-				stored: provider === "file" ? nonEmpty(readSecretsFile(secretsPathOf(cfg))) : credNames(credsDir),
-				decrypts: (n) => Boolean(trySystemdCredDecrypt(n, join(credsDir, `${n}.cred`)))
+				stored: provider === "file" ? nonEmpty(readSecretsFile(resolveSecretsPath(cfg.secrets?.path))) : credNamesIn(credsDir),
+				decrypts: (n) => Boolean(trySystemdCredDecrypt(n, credFile(credsDir, n)))
 			});
 		},
 		restart: restartService,

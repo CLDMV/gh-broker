@@ -21,6 +21,7 @@
 import { readFileSync } from "node:fs";
 import { withLock } from "../lock.ts";
 import { resolveWriteTarget } from "../write-all.ts";
+import { textIfThere } from "./exists.ts";
 import type { SeedIo } from "./otp.ts";
 
 /** How long a command waits for the lock, in ms. */
@@ -59,11 +60,15 @@ export function withStoreLock<T>(configPlace: string, work: (check: () => void) 
 	return r.value;
 }
 
-/** The config changed since the command read it. */
-function assertUnchanged(path: string, seen: string | undefined, read: (path: string) => string): void {
-	if (seen !== undefined && read(path) !== seen)
-		throw new Error(`the config ${path} was changed meanwhile; nothing was written over it. Run the command again.`);
-}
+/**
+ * Whether the config is no longer what a command read: other text, or one that has appeared or
+ * disappeared since. `seen` is undefined when there was none.
+ */
+export const configChanged = (
+	path: string,
+	seen: string | undefined,
+	textOf: (path: string) => string | undefined = textIfThere
+): boolean => textOf(path) !== seen;
 
 /**
  * A command's read and write of the config: the write is made under the lock, and only over the text
@@ -77,20 +82,30 @@ export function guardedConfig(o: {
 }): { read: () => string; write: (text: string) => void; assertUnchanged: () => void } {
 	const read = o.read ?? ((path: string) => readFileSync(path, "utf8"));
 	const placeOf = o.placeOf ?? configPlaceOf;
-	let seen: string | undefined;
+	/** What the command read; unset while it has read nothing, and then there is nothing to compare. */
+	let seen: { text: string | undefined } | undefined;
+	const assertUnchanged = (): void => {
+		const path = o.path();
+		if (seen && configChanged(path, seen.text, (p) => textIfThere(p, read)))
+			throw new Error(`the config ${path} was changed meanwhile; nothing was written over it. Run the command again.`);
+	};
 	return {
-		read: () => (seen = read(o.path())),
+		read(): string {
+			const path = o.path();
+			seen = { text: textIfThere(path, read) };
+			return seen.text ?? read(path); // no config: the read's own error
+		},
 		write(text: string): void {
 			const path = o.path();
 			const place = placeOf(path);
 			withStoreLock(place, (check) => {
-				assertUnchanged(path, seen, read);
+				assertUnchanged();
 				check();
 				o.write(path, text, place);
-				seen = text;
+				seen = { text };
 			});
 		},
-		assertUnchanged: () => assertUnchanged(o.path(), seen, read)
+		assertUnchanged
 	};
 }
 

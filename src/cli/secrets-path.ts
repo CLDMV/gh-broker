@@ -21,6 +21,8 @@
  * where the service reads. The installer never moves a secrets file and never deletes an old path;
  * it only says, at the very end of a successful install, what it sees there.
  */
+import { backendOf } from "../secrets.ts";
+import type { SecretsConfig } from "../types.ts";
 import { readFileSync, statSync, type Stats } from "node:fs";
 import { dirname, isAbsolute, resolve } from "node:path";
 import { PlaceRuleError, resolveWriteTarget } from "../write-all.ts";
@@ -335,7 +337,7 @@ export function planInstallSecretsPath(
 			next,
 			configPath: o.configPath,
 			deployed: o.current !== null,
-			provider: o.current?.secrets?.provider === "file" ? "file" : "systemd-creds",
+			provider: backendOf(o.current as { secrets?: SecretsConfig } | null),
 			...(o.service ? { service: o.service } : {}),
 			...(o.trustedUid !== undefined ? { trustedUid: o.trustedUid } : {}),
 			...(o.hidden ? { hidden: o.hidden } : {})

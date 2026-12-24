@@ -13,7 +13,7 @@
  *
  */
 
-import { readdirSync, statSync } from "node:fs";
+import { readdirSync, readFileSync, statSync } from "node:fs";
 
 /**
  * Whether a file is there, where only "no such file" (ENOENT) means it isn't. `existsSync` answers
@@ -40,6 +40,16 @@ export function listIfThere(dir: string): string[] {
 		return readdirSync(dir);
 	} catch (err) {
 		if ((err as NodeJS.ErrnoException).code === "ENOENT") return [];
+		throw err;
+	}
+}
+
+/** The text of a file, undefined only when there is none (ENOENT). Any other error is thrown. */
+export function textIfThere(path: string, read: (path: string) => string = (p) => readFileSync(p, "utf8")): string | undefined {
+	try {
+		return read(path);
+	} catch (err) {
+		if ((err as NodeJS.ErrnoException).code === "ENOENT") return undefined;
 		throw err;
 	}
 }

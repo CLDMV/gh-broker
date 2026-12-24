@@ -18,11 +18,11 @@
  * and shown, the values are collected without writing anything, and then everything is written under
  * one lock, only if the config and both storages are still as they were read.
  */
-import { readFileSync } from "node:fs";
-import { join } from "node:path";
 import { credentialPlan, type CredentialPlanOptions } from "./credentials.ts";
 import { fileSignature, generateSeed } from "./otp.ts";
-import { withStoreLock, StoreBusy, StoreLockLost } from "./store-lock.ts";
+import { configChanged, withStoreLock, StoreBusy, StoreLockLost } from "./store-lock.ts";
+import { textIfThere } from "./exists.ts";
+import { credFile } from "./cred-files.ts";
 
 /** Where the config and the two storages are. */
 export interface StorePaths {
@@ -46,9 +46,8 @@ export function lookFailed(path: string, err: unknown): Error {
 /** The text of the config, undefined when there is none. */
 export function configText(path: string): string | undefined {
 	try {
-		return readFileSync(path, "utf8");
+		return textIfThere(path);
 	} catch (err) {
-		if ((err as NodeJS.ErrnoException).code === "ENOENT") return undefined;
 		throw lookFailed(path, err);
 	}
 }
@@ -67,12 +66,12 @@ export function secretsSignature(file: string): string {
  * Nothing stops here: with the secrets file as storage a `.cred` may never be needed.
  */
 export function credsSignature(credsDir: string, names: string[]): string {
-	return names.map((name) => `${name}=${secretsSignature(join(credsDir, `${name}.cred`))}`).join("\n");
+	return names.map((name) => `${name}=${secretsSignature(credFile(credsDir, name))}`).join("\n");
 }
 
 /** What changed since `before`, or undefined. */
 export function changedSince(before: Seen, paths: StorePaths, names: string[]): string | undefined {
-	if (configText(paths.config) !== before.config) return `the config ${paths.config}`;
+	if (configChanged(paths.config, before.config, configText)) return `the config ${paths.config}`;
 	if (secretsSignature(paths.secrets) !== before.secrets) return `the secrets file ${paths.secrets}`;
 	if (credsSignature(paths.credsDir, names) !== before.creds) return `the credentials folder ${paths.credsDir}`;
 	return undefined;

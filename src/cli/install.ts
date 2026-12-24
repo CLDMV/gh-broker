@@ -32,6 +32,7 @@
  * --non-interactive for a single unattended command. See --help and
  * docs/deploy-architecture.md.
  */
+import { credFile } from "./cred-files.ts";
 import { readFileSync, existsSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { dirname, join } from "node:path";
@@ -357,7 +358,7 @@ async function runInstall(argv: string[]): Promise<void> {
 	const { merged } = ready;
 	const { paths: storePaths } = ready.run;
 	const { credsDir } = storePaths;
-	paths.secrets = storePaths.secrets;
+	paths.secrets = ready.run.paths.secrets;
 
 	// --- users, groups, dirs, the broker's own node: the first changes ---
 	step("service user, groups, directories");
@@ -391,48 +392,46 @@ async function runInstall(argv: string[]): Promise<void> {
 
 	// --- the new values and the config, written together under one lock ---
 	step("storing the credentials and the config");
+	const storeRun = { ...ready.run, configPlace };
 	try {
-		await storeStep(
-			{ ...ready.run, configPlace },
-			{
-				log,
-				showKey: async (seed, scrub) => {
-					step(scrub ? "scrub OTP seed" : "OTP seed");
-					await showSeed({ seed, host: hostname(), log, ...(scrub ? { entry: SCRUB_ENTRY } : {}) });
-					log("  If this install fails and the next run shows a different key, use that one instead.");
-				},
-				mint: async (name) => {
-					try {
-						const out = await createNpmToken({
-							...(merged.npm!.registry ? { registry: merged.npm!.registry } : {}),
-							scopes: merged.npm!.scopes ?? [],
-							...(merged.npm!.packages?.length ? { packages: merged.npm!.packages } : {}),
-							...(merged.npm!.tokenPackagesAll === true ? { packagesAll: true } : {}),
-							...(merged.npm!.tokenOrgs?.length ? { orgs: merged.npm!.tokenOrgs } : {}),
-							tokenName: `gh-broker ${hostname()} ${new Date().toISOString().slice(0, 10)}`,
-							...(opts.npmTokenDays ? { days: opts.npmTokenDays } : {}),
-							promptHidden,
-							log
-						});
-						log(`  ${name}: created${out.expires ? ` (expires ${out.expires.slice(0, 10)})` : ""}`);
-						return out.token;
-					} catch (err) {
-						// eslint-disable-next-line preserve-caught-error -- the registry error object holds the request (credentials); its message is enough
-						throw new Error(`npm token setup failed: ${(err as Error).message}`);
-					}
-				},
-				ensureCredsDir: () => ensureCredsDir(configDir, SVC_GROUP),
-				replaceCred: (name, value) => systemdCredsReplace(name, value, join(credsDir, `${name}.cred`)),
-				syncCreds: () => syncDirSync(credsDir),
-				readCred: (name) => trySystemdCredDecrypt(name, join(credsDir, `${name}.cred`)),
-				writeDropin: (names) => writeCredsDropin(names, credsDir),
-				removePlaintext,
-				writeSecrets: (tokens) => writeSecretsFile(paths.secrets, tokens, { gid: requireGid(SVC_GROUP) }, { place: secretsPlace! }),
-				readSecrets: () => readSecretsFile(paths.secrets),
-				removeDropin: () => removeCredsDropin(), // no systemd-creds delivery under the file provider
-				writeConfig: () => writeConfigFile(paths.config, merged, SVC_GROUP, { place: configPlace })
-			}
-		);
+		await storeStep(storeRun, {
+			log,
+			showKey: async (seed, scrub) => {
+				step(scrub ? "scrub OTP seed" : "OTP seed");
+				await showSeed({ seed, host: hostname(), log, ...(scrub ? { entry: SCRUB_ENTRY } : {}) });
+				log("  If this install fails and the next run shows a different key, use that one instead.");
+			},
+			mint: async (name) => {
+				try {
+					const out = await createNpmToken({
+						...(merged.npm!.registry ? { registry: merged.npm!.registry } : {}),
+						scopes: merged.npm!.scopes ?? [],
+						...(merged.npm!.packages?.length ? { packages: merged.npm!.packages } : {}),
+						...(merged.npm!.tokenPackagesAll === true ? { packagesAll: true } : {}),
+						...(merged.npm!.tokenOrgs?.length ? { orgs: merged.npm!.tokenOrgs } : {}),
+						tokenName: `gh-broker ${hostname()} ${new Date().toISOString().slice(0, 10)}`,
+						...(opts.npmTokenDays ? { days: opts.npmTokenDays } : {}),
+						promptHidden,
+						log
+					});
+					log(`  ${name}: created${out.expires ? ` (expires ${out.expires.slice(0, 10)})` : ""}`);
+					return out.token;
+				} catch (err) {
+					// eslint-disable-next-line preserve-caught-error -- the registry error object holds the request (credentials); its message is enough
+					throw new Error(`npm token setup failed: ${(err as Error).message}`);
+				}
+			},
+			ensureCredsDir: () => ensureCredsDir(configDir, SVC_GROUP),
+			replaceCred: (name, value) => systemdCredsReplace(name, value, credFile(credsDir, name)),
+			syncCreds: () => syncDirSync(credsDir),
+			readCred: (name) => trySystemdCredDecrypt(name, credFile(credsDir, name)),
+			writeDropin: (names) => writeCredsDropin(names, credsDir),
+			removePlaintext,
+			writeSecrets: (tokens) => writeSecretsFile(paths.secrets, tokens, { gid: requireGid(SVC_GROUP) }, { place: secretsPlace! }),
+			readSecrets: () => readSecretsFile(paths.secrets),
+			removeDropin: () => removeCredsDropin(), // no systemd-creds delivery under the file provider
+			writeConfig: () => writeConfigFile(paths.config, merged, SVC_GROUP, { place: configPlace })
+		});
 		// Under systemd-creds only; called by the store step, after the drop-in.
 		function removePlaintext(): void {
 			// Now that creds are encrypted, a plaintext secrets file from a previous

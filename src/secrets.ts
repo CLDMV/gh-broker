@@ -21,6 +21,16 @@ import { ghcrCredRefs } from "./verbs/ghcr/config.ts";
 
 const CRED_PREFIX = "cred:";
 
+/** The storage a config names: nothing named means systemd-creds. */
+export function backendOf(config: { secrets?: Config["secrets"] | undefined } | null | undefined): "systemd-creds" | "file" {
+	return config?.secrets?.provider ?? "systemd-creds";
+}
+
+/** A stored value as it is used: one line end doesn't count, and what is empty then is no value. */
+export function tokenFrom(stored: string): string | undefined {
+	return stored.replace(/\r?\n$/, "") || undefined;
+}
+
 /**
  * Loads PATs from the configured secret store and returns a resolver mapping
  * "cred:<name>" refs to token values. Never writes or logs a token.
@@ -142,9 +152,9 @@ function systemdCredsStore(config: Config): SecretStore {
 	const read = (name: string): string => {
 		const cached = cache.get(name);
 		if (cached !== undefined) return cached;
-		let val: string;
+		let val: string | undefined;
 		try {
-			val = readFileSync(join(dir, name), "utf8").replace(/\r?\n$/, "");
+			val = tokenFrom(readFileSync(join(dir, name), "utf8"));
 		} catch (err) {
 			throw new Error(`secrets: credential "${name}" not available: ${(err as Error).message}`, { cause: err });
 		}
@@ -176,8 +186,8 @@ function fileStore(config: Config): SecretStore {
 		// Normalize like the systemd-creds provider: strip a single trailing newline
 		// (common when a token is copy/pasted into the JSON) so it isn't silently
 		// mismatched at auth time. A value that is only a newline then reads as empty.
-		const token = val.replace(/\r?\n$/, "");
-		if (token.length === 0) throw new Error(`secrets: credential "${name}" missing or empty in ${path}`);
+		const token = tokenFrom(val);
+		if (!token) throw new Error(`secrets: credential "${name}" missing or empty in ${path}`);
 		return token;
 	};
 	validateRefs(config, read);

@@ -22,6 +22,8 @@
  * the copy accessor, the spend/clear transforms and the `otp status` prose) have one
  * implementation in src/otp/state.ts, re-exported here at this module's old path.
  */
+import { credFile } from "./cred-files.ts";
+import { backendOf } from "../secrets.ts";
 import { randomBytes } from "node:crypto";
 import type { Stats } from "node:fs";
 import type { OtpConfig, SecretsConfig } from "../types.ts";
@@ -200,21 +202,21 @@ export function storeSeed({
 	paths: { secrets: string; credsDir: string };
 	io: SeedIo;
 }): "file" | "systemd-creds" {
-	if (config.secrets?.provider === "file") {
+	if (backendOf(config) === "file") {
 		io.writeSecretsFile(paths.secrets, { ...io.readSecretsFile(paths.secrets), [name]: seed });
 		return "file";
 	}
 	// Encrypt to a side file and rename it over the old one, so a failed encrypt leaves the old
 	// seed (and the unit's LoadCredentialEncrypted) intact. systemd-creds won't overwrite a file,
 	// so a leftover side file from an earlier failure is removed first.
-	const credFile = join(paths.credsDir, `${name}.cred`);
-	const next = `${credFile}.new`;
+	const file = credFile(paths.credsDir, name);
+	const next = `${file}.new`;
 	// Listed before anything changes: a folder that can't be listed stops here, with the old seed still in place.
 	const names = new Set(io.listCreds(paths.credsDir));
 	names.add(name);
 	io.removeFile(next);
 	io.encrypt(name, seed, next);
-	io.rename(next, credFile);
+	io.rename(next, file);
 	// From here on the new seed is the stored one, so a failure is told as that.
 	try {
 		io.writeDropin([...names].sort(), paths.credsDir);

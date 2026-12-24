@@ -13,6 +13,7 @@
  *
  */
 
+import { credFile, credsIn } from "./cred-files.ts";
 import { spawnSync, type SpawnSyncOptionsWithStringEncoding, type SpawnSyncReturns } from "node:child_process";
 import {
 	existsSync,
@@ -185,14 +186,14 @@ export function systemdCredsReplace(name: string, plaintext: string, credFile: s
 
 /** Ensure the creds dir exists (0750 root:group) for the systemd-creds provider. */
 export function ensureCredsDir(configDir: string, svcGroup: string): void {
-	mkdirp(join(configDir, "creds"), 0o750, 0, requireGid(svcGroup));
+	mkdirp(credsIn(configDir), 0o750, 0, requireGid(svcGroup));
 }
 
 /** Write a unit drop-in with LoadCredentialEncrypted lines for the given creds, and reload. */
 export function writeCredsDropin(names: string[], credsDir: string, unitName = "gh-broker.service"): void {
 	const dir = `/etc/systemd/system/${unitName}.d`;
 	mkdirp(dir, 0o755, 0, 0);
-	const lines = ["[Service]", ...names.map((n) => `LoadCredentialEncrypted=${n}:${join(credsDir, `${n}.cred`)}`), ""];
+	const lines = ["[Service]", ...names.map((n) => `LoadCredentialEncrypted=${n}:${credFile(credsDir, n)}`), ""];
 	writeFileSync(join(dir, "creds.conf"), lines.join("\n"), { mode: 0o644 });
 	run("systemctl", ["daemon-reload"]);
 }
