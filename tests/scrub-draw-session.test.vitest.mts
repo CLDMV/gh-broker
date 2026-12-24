@@ -41,7 +41,8 @@ const steps = [
 	}
 ] as const;
 
-const WAY_ON = /has no live session anymore — nothing was drawn and the item stays ready\. Open a continuation session first/;
+const WAY_ON =
+	/has no live session anymore — nothing was drawn and nothing was saved; the item stays ready\. Open a continuation session first, while the grant is still live, then draw it again under the session name the grant was approved for \("sess-1"\)/;
 
 /** A continuation on the chain: its reserve, then its session_open. */
 const reopen = async (h: ReturnType<typeof harness>) => {
