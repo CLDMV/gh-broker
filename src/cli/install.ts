@@ -136,8 +136,10 @@ Flags:
                           another Claude config folder (CLAUDE_CONFIG_DIR) that agent uses,
                           kept in the config so every sync updates it (repeatable). Folders
                           in the agent's home are found without it
-  --secrets-provider <p>  systemd-creds | file   (skips the prompt)
-  --secrets-file <path>   JSON { "<cred-name>": "<token>" } to import tokens from
+  --secrets-provider <p>  systemd-creds | file: where the credentials are kept. Naming
+                          the other storage moves there; a script takes no value
+                          from the old one by itself
+  --secrets-file <path>   JSON { "<cred-name>": "<token>" } to take values from
   --secret <name>=<tok>   one token on the command line (repeatable). Visible in
                           the process list and shell history: prefer the file or env
   --create-agent-user     create the agent user if missing (no confirm)
@@ -361,7 +363,13 @@ async function runInstall(argv: string[]): Promise<void> {
 			showKey,
 			put: (deployed, name, value, unchanged, leaveOut) =>
 				void storeCredential({ config: deployed, name, value, configPath: paths.config, unchanged, leaveOut }),
-			drop: (from, name, secrets, unchanged) => dropCredential({ from, name, secrets, configPath: paths.config, unchanged })
+			drop: (from, name, secrets, unchanged) => dropCredential({ from, name, secrets, configPath: paths.config, unchanged }),
+			forget: () => {
+				const dep = realDeps();
+				const config = dep.readConfig();
+				delete config.secrets?.leftover;
+				dep.writeConfig(config);
+			}
 		});
 	} catch (err) {
 		return die((err as Error).message);
@@ -405,6 +413,11 @@ async function runInstall(argv: string[]): Promise<void> {
 	step("storing the credentials and the config");
 	const storeRun = { ...ready.run, configPlace };
 	let synced = false;
+	// after a move its values would replace what is stored, also a key made later
+	const again =
+		opts.secretsFile && ready.run.moving
+			? "From now on run the install without --secrets-file: its values would replace the stored ones."
+			: "";
 	try {
 		synced = await storeStep(storeRun, {
 			log,
@@ -446,8 +459,9 @@ async function runInstall(argv: string[]): Promise<void> {
 			writeConfig: () => writeConfigFile(paths.config, merged, SVC_GROUP, { place: configPlace })
 		});
 	} catch (err) {
-		die(`${(err as Error).message}${ready.settledNote}`);
+		die(`${(err as Error).message}${ready.settledNote}${again && `\n${again}`}`);
 	}
+	if (again) log(`  ${again}`);
 
 	for (const note of ready.notes()) log(`  ${note}`);
 

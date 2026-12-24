@@ -35,7 +35,7 @@ Secrets never live in the config — the config carries only `cred:<name>` refer
 
 The **agent-read boundary is identical either way** — it's filesystem permissions (the agent isn't in the `gh-broker` group), not encryption. The choice trades _at-rest protection_ (systemd-creds) against _portability_ (file); it does not weaken the agent boundary. This is a genuine trade because the daemon must auto-start, so any decryption key must be available without a human at boot — which only a host/TPM-bound key (systemd-creds) achieves without leaving the key beside the ciphertext.
 
-The installer moves tokens between backends without re-entry where it can: switching to `file` decrypts the existing host-bound `.cred` files (as root, same host) into the JSON; switching to `systemd-creds` encrypts the tokens into `.cred` files. It prompts only for tokens it can't find. Further providers (OS keychain, DPAPI, encrypted vault) slot into the same seam without touching the daemon's call sites.
+`--secrets-provider` says where values are kept and `--secrets-file` where they come from. Naming the other backend moves there. At a terminal the installer offers to copy the missing values from the backend used until now; in a script it takes none by itself. It prompts only for tokens that neither backend has, and after the service test it deletes what the old backend has equal to what is in use. Further providers (OS keychain, DPAPI, encrypted vault) slot into the same seam without touching the daemon's call sites.
 
 ## Paths: resolved, not hardcoded
 
@@ -71,7 +71,7 @@ The only things that can't be Node are bootstrapping node itself and building a 
 2. **register the agents** — migrate members of the old `gh-broker-clients` group, add the user named on the command line (creating it if asked), give each a `gh-broker-agent-<user>` group — hard stop if it can't (no silent warn-and-continue),
 3. ensure node on a stable path: a root-owned copy of a qualifying node at `/usr/local/lib/gh-broker/node` (root:root 0755 directory, atomic replace; nothing under `/usr/local/bin` is touched),
 4. **regenerate the config** by layering the example, the deployed config, `--config` and the flags (a first install with no owner asks for one),
-5. **choose the secret backend and store the PATs** — keep existing, migrate a legacy `systemd-creds` token, or take it from `--secrets-file` / env / a prompt (see the Secrets section),
+5. **choose the secret backend and store the PATs**: keep what the backend in use has, take values from `--secrets-file` / env / a prompt, or copy them from the other backend when you answer so at a terminal (see the Secrets section),
 6. validate the config with the real loader (`node dist/index.mjs --check`),
 7. deploy (unit → `/etc/systemd/system/gh-broker.service` running the broker's own node copy, `dist/`, `package.json`, the runtime dependencies in `node_modules/` and a version marker in `/opt/gh-broker`, config, secrets), generating the OTP seed on the way if none is stored,
 8. write each agent's MCP config, then **smoke test** each agent's own socket — MCP `initialize` + one real read → ✅/❌.

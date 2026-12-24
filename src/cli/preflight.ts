@@ -24,7 +24,7 @@ import { realpathSync } from "node:fs";
 import { installPlaces } from "./places.ts";
 import { namedSecretsPath, planInstallSecretsPath, secretsPathInForce } from "./secrets-path.ts";
 import { buildConfig, readDeployedConfig, planNpm, type ConfigLayer, type DeployConfig } from "./config-merge.ts";
-import { referencedCredNames, optionalCredNames } from "./secret-store.ts";
+import { referencedCredNames, optionalCredNames, secretsAt } from "./secret-store.ts";
 import { type InstallArgs } from "./install-args.ts";
 import { seedCredName } from "./otp.ts";
 import { scrubSeedCredName } from "./otp-cli.ts";
@@ -55,6 +55,8 @@ export interface PreflightInput extends Pick<SettleInput, Shared> {
 	command: string[];
 	confirm: (q: string) => Promise<boolean>;
 	step: (name: string) => void;
+	/** Takes `secrets.leftover` out of the config. */
+	forget: () => void;
 	/** Whether there is a terminal to answer on. */
 	tty?: boolean;
 	/** Parts of an earlier install are there. */
@@ -163,6 +165,11 @@ async function checks(o: PreflightInput): Promise<Preflight> {
 	// wrong with its place is said by checkPlaces.
 	const inForce = paths.secrets;
 	const { next } = namedSecretsPath({ current, merged, printed: inForce, configPath: paths.config });
+	// the config still names that place and it holds something: another path would leave it unnamed
+	if (next !== inForce && current?.secrets?.leftover && secretsAt(inForce) === "something")
+		throw new Error(
+			`secrets.leftover names ${inForce}, which holds something, and this run names ${next}. Leave out the new path (--secrets-path, or secrets.path in the --config file), or take secrets.leftover out of the config.`
+		);
 	if (next !== inForce) log(`  secrets: ${next}`);
 	paths.secrets = next;
 
@@ -227,7 +234,13 @@ async function checks(o: PreflightInput): Promise<Preflight> {
 		places: { current, inForce },
 		settledNote,
 		dropCopies: () =>
-			dropEqualCopies({ paths: { config: paths.config, secrets: paths.secrets, credsDir }, decrypt: o.decrypt, drop: o.drop, log }),
+			dropEqualCopies({
+				paths: { config: paths.config, secrets: paths.secrets, credsDir },
+				decrypt: o.decrypt,
+				drop: o.drop,
+				forget: o.forget,
+				log
+			}),
 		notes: () => storeNotes({ config: merged, paths: { secrets: paths.secrets, credsDir }, decrypt: o.decrypt, before: states }),
 		run: {
 			provider,
@@ -244,7 +257,6 @@ async function checks(o: PreflightInput): Promise<Preflight> {
 				imported: { ...o.imported, ...values },
 				env: o.env,
 				existingFile,
-				decrypt: () => null,
 				mints: (name) => name === npmTokenName && npmMint,
 				appKeyName,
 				nonInteractive: opts.nonInteractive

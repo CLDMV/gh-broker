@@ -99,7 +99,7 @@ export interface StoreRun {
 	/** What `credentialPlan` gets; `imported` holds what was typed. */
 	plan: Pick<
 		CredentialPlanOptions,
-		"needed" | "optional" | "cliSecrets" | "imported" | "env" | "existingFile" | "decrypt" | "mints" | "appKeyName" | "nonInteractive"
+		"needed" | "optional" | "cliSecrets" | "imported" | "env" | "existingFile" | "mints" | "appKeyName" | "nonInteractive"
 	>;
 	/** Whether a `.cred` of this name is there. */
 	credExists: (name: string) => boolean;
@@ -132,6 +132,7 @@ export async function storeStep(run: StoreRun, io: StoreEffects): Promise<boolea
 	const minted: string[] = [];
 	const written: string[] = [];
 	let synced = true;
+	let configured = false;
 	const meanwhile = (): void => {
 		const what = changedSince(seen, paths, run.used);
 		if (what) throw new Changed(what);
@@ -189,6 +190,9 @@ export async function storeStep(run: StoreRun, io: StoreEffects): Promise<boolea
 						if (!sameValue(io.readCred(name) ?? "", value)) throw new Error(`${name} couldn't be read back after it was stored.`);
 					check();
 					io.writeDropin(stored);
+					check();
+					io.writeConfig();
+					configured = true;
 				} else {
 					check();
 					const failed = io.writeSecrets(tokens);
@@ -198,11 +202,13 @@ export async function storeStep(run: StoreRun, io: StoreEffects): Promise<boolea
 					const back = io.readSecrets();
 					for (const [name, value] of Object.entries(tokens))
 						if (back[name] !== value) throw new Error(`${name} couldn't be read back after it was stored.`);
+					// the config first: without the drop-in, a config still on systemd-creds doesn't start
+					check();
+					io.writeConfig();
+					configured = true;
 					check();
 					io.removeDropin();
 				}
-				check();
-				io.writeConfig();
 			},
 			io.wait
 		);
@@ -220,7 +226,7 @@ export async function storeStep(run: StoreRun, io: StoreEffects): Promise<boolea
 					: [`${(err as Error).message} Stored so far: ${soFar}.`];
 		for (const name of keys)
 			text.push(written.includes(name) ? `The key shown above (${name}) is stored.` : `The key shown above (${name}) is not in use.`);
-		if (run.moving && keys.some((name) => written.includes(name)))
+		if (run.moving && !configured && keys.some((name) => written.includes(name)))
 			text.push(
 				`It is stored in ${backendName(provider)}, but the service still uses ${backendName(run.moving)}. Keep both entries, run the same command again and choose the one in ${backendName(provider)}.`
 			);

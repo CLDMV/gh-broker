@@ -282,12 +282,17 @@ export function oldFileNote(old: string | undefined, next: string, io: SecretsPa
 }
 
 /**
- * The secrets path in force: the deployed config's own, else the one the daemon printed. The daemon prints the
+ * The secrets path in force: the deployed config's own (`secrets.path`, else `secrets.leftover`), else the one
+ * the daemon printed. The daemon prints the
  * default for a config its loader refuses, so the deployed config is asked first. A relative path in it stops the
  * run, whatever the run names: the service reads it from `/`, so nothing is looked at under the text as written.
  */
-export function secretsPathInForce(current: { secrets?: { path?: string } } | null, printed: string, configPath: string): string {
-	const own = current?.secrets?.path;
+export function secretsPathInForce(
+	current: { secrets?: { path?: string; leftover?: string } } | null,
+	printed: string,
+	configPath: string
+): string {
+	const own = current?.secrets?.path || current?.secrets?.leftover;
 	if (typeof own !== "string" || own === "") return printed;
 	if (!isAbsolute(own)) throw new Error(relativeStop(own, configPath));
 	return own;

@@ -81,6 +81,8 @@ export interface AppConfig {
  * without touching call sites. Omit to use the systemd-creds provider.
  */
 export interface SecretsConfig {
+	/** Where a secrets file of its own path was, once systemd-creds is the storage. The service ignores it. */
+	leftover?: string;
 	provider?: "systemd-creds" | "file";
 	/** For provider "file": path to the JSON secrets file. Defaults to <configDir>/secrets.json. */
 	path?: string;

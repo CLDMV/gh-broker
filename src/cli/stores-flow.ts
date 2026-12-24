@@ -25,7 +25,7 @@ import { generateSeed, SeedStoredError } from "./otp.ts";
 import { configChanged } from "./store-lock.ts";
 import { backendName, Changed, configText, sameValue } from "./store-step.ts";
 import { scrubSeedCredName } from "./otp-cli.ts";
-import { referencedCredNames } from "./secret-store.ts";
+import { referencedCredNames, secretsAt } from "./secret-store.ts";
 import {
 	about,
 	credentialStates,
@@ -238,6 +238,7 @@ export async function settle(o: SettleInput): Promise<Settled> {
 		let named = o.named;
 		let encrypts = true;
 		let tested = false;
+		let askedForAll = false;
 		let why = "";
 		for (;;) {
 			const read = readStores({ paths: o.paths, used, decrypt: o.decrypt });
@@ -285,7 +286,9 @@ export async function settle(o: SettleInput): Promise<Settled> {
 				}
 				throw new Error(stopText(problemText(problem, st, o, why), problem.ways, st, o));
 			}
-			o.config.secrets = secretsBlock(st.store, o.config.secrets);
+			o.config.secrets = secretsBlock(st.store, o.config.secrets, o.deployed?.secrets?.path);
+			// the last copy there is gone: the config doesn't keep the path any more
+			if (o.config.secrets.leftover && secretsAt(o.config.secrets.leftover) === "empty") delete o.config.secrets.leftover;
 			const appKey = st.credentials.find((e) => e.name === o.appKeyName && e.source === "to be typed");
 			if (appKey) throw new Error(appKeyStop(appKey.name));
 			if (!o.terminal) {
@@ -300,6 +303,23 @@ export async function settle(o: SettleInput): Promise<Settled> {
 								: `only in ${storageName(st.other, o.paths)} (--secrets-file takes it)`;
 						o.log(`  ${e.name}: ${reason}; going on without it`);
 					}
+			}
+			// in a move, one question for everything that can be copied, when a needed one is among it
+			const copies = st.credentials.filter((e) => e.choices.includes("use") && e.state !== "C8m");
+			if (o.terminal && !askedForAll && st.inUse !== undefined && st.inUse !== st.store && copies.some((e) => e.need !== "optional")) {
+				askedForAll = true;
+				const said = await pick(
+					`Missing in ${storageName(st.store, o.paths)}, with a copy in ${storageName(st.other, o.paths)}: ${copies.map((e) => e.name).join(", ")}.\ncopy the missing ones from the storage used until now?`,
+					[
+						["yes", "copy them"],
+						["no", "no, ask for each one"],
+						["cancel", "cancel"]
+					],
+					o
+				);
+				if (said === "cancel") throw new Error("Cancelled.");
+				if (said === "yes") for (const { name } of copies) answers.set(name, { what: "use", about: about(read.stores, st.store, name) });
+				continue;
 			}
 			if (o.terminal && open) {
 				const labels = LABELS(open, st, o);
@@ -389,6 +409,8 @@ export function storeNotes(o: { config: ConfigLayer; paths: StorePlaces; decrypt
 				notes.push(`nothing uses ${e.name} in ${other}; to remove it: ${removal(e.name, st.other, o.paths)}`);
 			if (e.badCopy) notes.push(`the copy of ${e.name} in ${other} can't be used; to remove it: ${removal(e.name, st.other, o.paths)}`);
 		}
+		const old = o.config.secrets?.leftover;
+		if (old && secretsAt(old) === "nothing") notes.push(`nothing is at ${old}, which secrets.leftover names. Is a disk not mounted?`);
 		for (const e of o.before.credentials)
 			if (e.state === "C8m" && e.need === "key" && e.source === "S") {
 				const older = e.dates.s && e.dates.o && e.dates.s < e.dates.o ? "older " : "";
@@ -410,6 +432,8 @@ export function dropEqualCopies(o: {
 	paths: SettleInput["paths"];
 	decrypt: Decrypt;
 	drop: SettleInput["drop"];
+	/** Takes `secrets.leftover` out of the config. */
+	forget: () => void;
 	log: (message: string) => void;
 }): void {
 	try {
@@ -422,6 +446,11 @@ export function dropEqualCopies(o: {
 			const unchanged = unchangedCheck(o, st.store, e.name, about(stores, st.store, e.name), seenConfig);
 			o.drop(st.other, e.name, o.paths.secrets, unchanged);
 			o.log(`  ${e.name}: the equal copy in ${storageName(st.other, o.paths)} is deleted.`);
+		}
+		const old = config.secrets?.leftover;
+		if (old && secretsAt(old) === "empty") {
+			o.forget();
+			o.log(`  secrets.leftover is taken out of the config: nothing is left in ${old}.`);
 		}
 	} catch (err) {
 		o.log(`  note: not every equal copy was deleted (${(err as Error).message}). The next install does the rest.`);

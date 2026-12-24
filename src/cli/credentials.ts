@@ -20,8 +20,7 @@
  *
  * Precedence for a value: explicit (--secret, then --secrets-file, then env
  * GH_BROKER_SECRET_<NAME>) → a newly created npm token (when this run creates one) → the
- * plaintext secrets file → decrypting an existing .cred → an interactive prompt. An explicit
- * value, or a newly created token, replaces a stored one (rotation); otherwise a stored value
+ * secrets file → an interactive prompt. An explicit value, or a newly created token, replaces a stored one (rotation); otherwise a stored value
  * is kept. Optional credentials (their tools are hidden without them) can be skipped and never
  * fail the install. Every problem throws; install.ts reports it and exits.
  */
@@ -41,8 +40,6 @@ export interface CredentialPlanOptions {
 	env: Record<string, string | undefined>;
 	/** current plaintext secrets file ({} when none) */
 	existingFile: Record<string, string>;
-	/** an existing .cred's value, if any */
-	decrypt: (name: string) => string | null | undefined;
 	/** whether this run creates `name` (the npm token) */
 	mints: (name: string) => boolean;
 	mint: (name: string) => Promise<string>;
@@ -111,11 +108,6 @@ export function credentialPlan(o: CredentialPlanOptions) {
 		}
 		const fromFile = o.existingFile[name];
 		if (typeof fromFile === "string" && fromFile) return fromFile;
-		const dec = o.decrypt(name);
-		if (dec) {
-			o.log(`  ${name}: migrated from systemd-creds`);
-			return dec;
-		}
 		if (o.nonInteractive) {
 			if (o.optional.has(name)) return undefined;
 			throw new Error(missingStop(name));
@@ -140,14 +132,14 @@ export function credentialPlan(o: CredentialPlanOptions) {
 		const stored: string[] = [];
 		for (const name of o.needed) {
 			const existed = io.exists(name);
-			// A plaintext entry (file → creds migration) or a new value re-encrypts; otherwise keep.
-			if (existed && !o.existingFile[name] && !replaces(name)) {
+			// A new value re-encrypts; otherwise the stored one is kept.
+			if (existed && !replaces(name)) {
 				o.log(`  ${name}: existing systemd-creds kept`);
 				stored.push(name);
 				continue;
 			}
 			// Only a missing optional cred can resolve to nothing here: a re-encrypt always has a
-			// value (the explicit one, the new npm token, or the plaintext entry).
+			// value (the explicit one or the new npm token).
 			const value = await resolve(name);
 			if (value === undefined) {
 				skipped(name);

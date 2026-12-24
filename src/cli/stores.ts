@@ -388,7 +388,9 @@ export function credentialStates(i: StatesInput): States {
 		problem("P4", store, elsewhere, true, entryName === undefined ? {} : { name: entryName });
 	const nothing = required.length > 0 && required.every((n) => !S.names.has(n) && i.given[n] === undefined);
 	// at a path the service doesn't read yet, nothing there is how it starts
-	if (S.state === "damaged" || (store === inUse && nothing && !(store === "file" && i.moved)))
+	// a secrets file the config only keeps as `leftover` isn't in use, and nothing there stops all the same
+	const fromLeftover = store === "file" && !i.moved && !!i.deployed?.secrets?.leftover;
+	if (S.state === "damaged" || (nothing && (fromLeftover || (store === inUse && !(store === "file" && i.moved)))))
 		problem("P3", store, [...elsewhere, giving(store)]);
 	if (!i.encrypts && writes)
 		problem("P5", store, [named("file", true, goes("file", "file")), ...(goes("file", "file") ? [] : [giving("file")]), ...unnamed]);

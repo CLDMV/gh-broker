@@ -66,9 +66,23 @@ sudo GH_BROKER_SECRET_ACME_READ=… GH_BROKER_SECRET_ACME_WRITE=… \
   --secrets-provider systemd-creds --non-interactive
 ```
 
-Re-running on an existing install needs no `--owner`: the deployed owners are kept. Migrating an existing `systemd-creds` install needs **no tokens** — `--secrets-provider systemd-creds --non-interactive` keeps the existing `.cred` files (nothing to prompt). `--help` lists every flag.
+Re-running on an existing install needs no `--owner`: the deployed owners are kept. `--help` lists every flag.
 
-**Upgrade** is just re-running it: config merged (edits kept), your previously-chosen storage backend pre-selected, existing tokens kept. You can **switch backends** on any run — pick `file` and it decrypts the existing `systemd-creds` tokens into the file (no re-entry); pick `systemd-creds` and it encrypts the tokens into `.cred` files. `launch.sh` is no longer used — remove it after a successful run: `sudo rm -f /opt/gh-broker/launch.sh` (and `sudo rm -rf /etc/gh-broker/creds` only if you've moved fully to the `file` backend).
+**Upgrade** is just re-running it: config merged (edits kept), the storage you chose before stays, existing tokens are kept. `launch.sh` is no longer used; remove it after a successful run: `sudo rm -f /opt/gh-broker/launch.sh`.
+
+### Moving to the other storage
+
+Two options say everything: `--secrets-provider` says where values are kept, `--secrets-file` says where they come from. Naming the other storage moves there.
+
+- **At a terminal** the installer asks to "copy the missing ones from the storage used until now?"; Enter cancels, and after a no it asks about each one. Where the two have different values it asks which one counts. Nothing is written until every question is answered.
+- **In a script** (`-y`) no value is taken from the old storage by itself. Give the values with `--secrets-file`. Moving from the secrets file to `systemd-creds`, that is the file itself: `sudo gh-broker install -y --secrets-provider systemd-creds --secrets-file /etc/gh-broker/secrets.json`. Leave `--secrets-file` out of later runs, or its values replace the stored ones again.
+- **To the file from `systemd-creds`** a script has no file to name, so do it at a terminal, or give the values in a file of your own.
+
+After the service test the installer deletes what the old storage has equal to what is now in use. Anything that differs stays, and the output names it on every run. A secrets file at a path of its own (`--secrets-path`) stays known to the config as `secrets.leftover` while `systemd-creds` is the storage, so a move back uses it again.
+
+### Questions the installer asks
+
+Before it changes anything, the installer looks at both storages. At a terminal it asks about each credential that needs a decision (a copy to use or delete, two different values, a missing key); no value is shown, and Enter alone never deletes anything. With `-y` it stops instead, before any change, and prints the commands that go on.
 
 ## OTP gate (`gh-broker otp`)
 

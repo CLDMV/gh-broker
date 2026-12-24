@@ -37,6 +37,18 @@ export function writeSecretsFile(
 	writeFileFollowingLink(path, json, { mode, ...(gid !== undefined ? { uid, gid } : {}) }, io);
 }
 
+/** What is at a secrets file's place. A file that can't be used counts as holding something. */
+export function secretsAt(path: string): "nothing" | "empty" | "something" {
+	try {
+		const entries = secretsEntries(path);
+		if (entries === undefined) return "nothing";
+		return Object.keys(entries).length ? "something" : "empty";
+	} catch (err) {
+		if (err instanceof SecretsFileError) return "something";
+		throw err;
+	}
+}
+
 /** One name out of the secrets file: read from and written to one place. The last one leaves `{}`. */
 export function dropSecretsEntry(path: string, name: string, { gid }: { gid: number }, io: FollowIo = {}): void {
 	const place = resolveWriteTarget(path, io.trustedUid);
