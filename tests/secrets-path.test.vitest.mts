@@ -26,6 +26,7 @@ import {
 	planSecretsPath,
 	realSecretsPathIo,
 	checkServicePath,
+	planInstallSecretsPath,
 	oldFileNote,
 	HIDDEN_FROM_SERVICE,
 	type SecretsPathIo
@@ -503,13 +504,21 @@ describe("planSecretsPath", () => {
 	});
 
 	it("hidden places are refused by default: install.ts passes no list", () => {
-		const { hidden: _unused, ...noList } = policy;
 		// the looks before the hidden check answer for a folder that needn't be there, or can't be looked at
 		const io = { ...realSecretsPathIo, isDir: () => false, folderExists: () => true, place: (p: string) => p };
 		for (const d of HIDDEN_FROM_SERVICE)
-			expect(() => planSecretsPath({ ...base(), ...noList, next: `${d}/x/secrets.json`, deployed: false, provider: "file" }, io)).toThrow(
-				`is under ${d}, which the service doesn't see`
-			);
+			expect(() =>
+				planInstallSecretsPath({
+					current: null,
+					merged: { secrets: { path: `${d}/x/secrets.json` } },
+					printed: oldPath,
+					configPath: CONFIG,
+					readExisting: () => ({}),
+					placeOf: () => undefined,
+					service: { uid: ME, gid: GID },
+					io
+				})
+			).toThrow(`is under ${d}, which the service doesn't see`);
 	});
 
 	describe("the place is checked before any stop that prints a command", () => {
