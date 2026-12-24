@@ -3053,7 +3053,9 @@ describe("settings_restore (pre-walk)", () => {
 		(h.github.identity as ReturnType<typeof vi.fn>).mockResolvedValue({ id: 42, fullName: "example-org/repo" });
 		(h.github.labels as ReturnType<typeof vi.fn>).mockResolvedValue([]);
 		(h.github.createLabel as ReturnType<typeof vi.fn>).mockResolvedValueOnce({}); // the first label lands
-		(h.github.createLabel as ReturnType<typeof vi.fn>).mockRejectedValueOnce(Object.assign(new Error("boom"), { status: 502 })); // the second fails
+		(h.github.createLabel as ReturnType<typeof vi.fn>).mockRejectedValueOnce(
+			Object.assign(new Error("boom"), { status: 502, response: { status: 502 } })
+		); // the second fails
 		// A per-item 5xx is RECORDED (retriable) and the kind continues — no wedge.
 		const out = (await h.call(actionArgs({ action: "settings_restore", kinds: ["labels"] }))) as {
 			failed: Record<string, Array<{ item: string; status: number }>>;
