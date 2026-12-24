@@ -13,7 +13,7 @@
  *
  */
 
-import { statSync } from "node:fs";
+import { readdirSync, statSync } from "node:fs";
 
 /**
  * Whether a file is there, where only "no such file" (ENOENT) means it isn't. `existsSync` answers
@@ -27,6 +27,19 @@ export function isThere(path: string): boolean {
 		return true;
 	} catch (err) {
 		if ((err as NodeJS.ErrnoException).code === "ENOENT") return false;
+		throw err;
+	}
+}
+
+/**
+ * The names in a folder, where only a folder that doesn't exist (ENOENT) has none. Any other error is
+ * thrown: a folder that can't be listed is not an empty one.
+ */
+export function listIfThere(dir: string): string[] {
+	try {
+		return readdirSync(dir);
+	} catch (err) {
+		if ((err as NodeJS.ErrnoException).code === "ENOENT") return [];
 		throw err;
 	}
 }

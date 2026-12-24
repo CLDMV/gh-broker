@@ -24,6 +24,7 @@ import type { Group } from "./agents.ts";
 import type { StateReading } from "./otp.ts";
 import { parseOtpOptions, stepOtp } from "@cldmv/lib-otp";
 import {
+	SeedStoredError,
 	DEFAULT_STATE_PATH,
 	DEFAULT_MAX_FAILURES,
 	DEFAULT_MAX_LOCKOUTS,
@@ -240,6 +241,19 @@ function unlockLocked(statePath: string, user: string | undefined, all: boolean,
 	return 0;
 }
 
+/**
+ * What to say when the new seed is stored and a step after it failed: the key shown is the one to keep. A rotated
+ * seed is already named in the unit's drop-in, so the next start delivers it; a first scrub seed may not be yet.
+ */
+function seedStored(what: "seed" | "SCRUB seed", reason: string, command: string): string {
+	const again = `run "sudo gh-broker otp ${command}" again. That shows another new key, which then replaces this one`;
+	const next =
+		what === "seed"
+			? `keep the key above, it is the one in use from the next start of the service. The service wasn't restarted; ${again}`
+			: `keep the key above. The service wasn't restarted and may not get the new seed yet; ${again}`;
+	return `the new ${what} is stored, but a later step failed (${reason}); ${next}`;
+}
+
 async function rotate(config: ConfigLayer, d: OtpDeps): Promise<number> {
 	const name = seedCredName(config);
 	if (!name) throw new Error("OTP is not configured (no otp.seed in the config); re-run the installer first");
@@ -250,6 +264,7 @@ async function rotate(config: ConfigLayer, d: OtpDeps): Promise<number> {
 	try {
 		d.storeSeed(config, name, seed);
 	} catch (err) {
+		if (err instanceof SeedStoredError) throw new Error(seedStored("seed", err.message, "rotate"), { cause: err });
 		throw new Error(
 			`storing the new seed failed (${(err as Error).message}); the key above is not in use and the old seed is still the stored one. Nothing was restarted; run "sudo gh-broker otp rotate" again`,
 			{ cause: err }
@@ -284,6 +299,7 @@ async function setup(config: ConfigLayer, rest: string[], d: OtpDeps): Promise<n
 	try {
 		d.storeSeed(config, name, seed);
 	} catch (err) {
+		if (err instanceof SeedStoredError) throw new Error(seedStored("SCRUB seed", err.message, "setup --scrub"), { cause: err });
 		throw new Error(
 			`storing the new SCRUB seed failed (${(err as Error).message}); the key above is not in use and the old seed is still the stored one. Nothing was restarted; run "sudo gh-broker otp setup --scrub" again`,
 			{ cause: err }
