@@ -57,6 +57,8 @@ export const ARCHIVE_DIR = "archive";
 
 /** The retention window for finished and aborted chains (design #291 §3a Retention: "Finished chains and their archives are kept 30 days"). */
 export const SCRUB_RETENTION_MS = 30 * 24 * 60 * 60 * 1000;
+/** A chain that sent a DELETE nobody settled keeps its record and archive longer: GitHub can restore a deleted repo for 90 days. */
+export const SCRUB_LATE_DELETE_RETENTION_MS = 90 * 24 * 60 * 60 * 1000;
 
 /**
  * The last moment a chain's record and archive are kept. Infinity for a chain that isn't over, and for an aborted one
@@ -67,7 +69,8 @@ function keptUntil(c: ChainRecord): number {
 	// Kept for good: issues still in holding are on record nowhere else, and a stranded chain's snapshot is the only copy of the settings.
 	const kept = (c.phase === "aborted" && issuesInHolding(c).length > 0) || strandedChain(c);
 	const at = stamp === null || kept ? NaN : Date.parse(stamp);
-	return Number.isFinite(at) ? at + SCRUB_RETENTION_MS : Infinity;
+	const window = (c.deleteSent ?? []).length > 0 ? SCRUB_LATE_DELETE_RETENTION_MS : SCRUB_RETENTION_MS;
+	return Number.isFinite(at) ? at + window : Infinity;
 }
 
 /** The day the sweep deletes a chain's archive and what to say about it. Undefined for a chain that is kept. */
