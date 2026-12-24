@@ -167,6 +167,7 @@ export function effects(w: World, ready: Preflight, events: string[] = [], over:
 		writeSecrets: (tokens) => {
 			note("write secrets");
 			writeFileSync(secrets, JSON.stringify(tokens));
+			return undefined;
 		},
 		readSecrets: () => JSON.parse(readFileSync(secrets, "utf8")),
 		removeDropin: () => note("remove dropin"),

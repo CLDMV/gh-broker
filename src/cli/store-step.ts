@@ -117,7 +117,7 @@ export interface StoreEffects {
 	readCred: (name: string) => string | null | undefined;
 	writeDropin: (names: string[]) => void;
 	/** Returns what went wrong with the sync, to be told. */
-	writeSecrets: (tokens: Record<string, string>) => string | undefined | void;
+	writeSecrets: (tokens: Record<string, string>) => string | undefined;
 	readSecrets: () => Record<string, string>;
 	removeDropin: () => void;
 	writeConfig: () => void;
