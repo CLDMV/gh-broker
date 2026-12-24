@@ -273,6 +273,41 @@ describe("the question round", () => {
 		expect(t.out.join("\n")).not.toContain("use the copy");
 	});
 
+	it.each([
+		["a missing token with a copy", () => oneMissing()],
+		["a missing key", () => inUse({ otp })]
+	])("encrypting fails and %s waits for an answer: the other storage is offered", async (_what, make) => {
+		const t = terminal([], { testEncrypt: noHostKey });
+		expect(await failed(make(), [], t)).toBe(`Cancelled.\n${UNCHANGED}`);
+		expect(t.out.join("\n")).toContain("systemd-creds can't encrypt here (no host key)");
+		expect(t.out.join("\n")).toContain("1) use the secrets file");
+	});
+
+	it.each([
+		["a missing token with a copy", () => oneMissing()],
+		["a missing key", () => inUse({ otp })]
+	])("encrypting fails in a script with %s: the printed lines go on", async (_what, make) => {
+		const message = await goesOn(make(), ["-y"], { testEncrypt: noHostKey });
+		expect(message).toContain("systemd-creds can't encrypt here (no host key)");
+	});
+
+	it("encrypting fails: a copy that is there is still named", async () => {
+		const w = inUse(npm);
+		putSecrets(w, { "npm-token": "T" });
+		const t = terminal([], { testEncrypt: noHostKey });
+		await check(w, [], t);
+		expect(t.out.join("\n")).toContain("There is a copy in the secrets file");
+		expect(t.out.join("\n")).not.toContain("There is no copy.");
+	});
+
+	it("a file with an entry that isn't a text isn't named in a line", async () => {
+		const w = at();
+		deploy(w, creds);
+		putCred(w, "acme-write", "W");
+		putSecrets(w, { "acme-read": "R", "acme-write": 5 });
+		expect(await goesOn(w, ["-y"])).toContain("acme-read is missing in systemd-creds");
+	});
+
 	it("a token that is missing everywhere is typed", async () => {
 		const w = at();
 		deploy(w, creds);
@@ -288,6 +323,16 @@ describe("the question round", () => {
 		await check(w, ["-y"], { decrypt: (name, file) => (opened.push(name), decrypt(name, file)) });
 		expect(opened).toContain("acme-read");
 		expect(opened).not.toContain("old");
+	});
+
+	it("install.ts deletes copies only after the service test, with a synced store and a service that runs", () => {
+		const src = readFileSync(join(process.cwd(), "src", "cli", "install.ts"), "utf8");
+		const smoke = src.indexOf('die("smoke test failed (see above)")');
+		const dropping = src.indexOf("ready.dropCopies()");
+		expect(smoke).toBeGreaterThan(-1);
+		expect(dropping).toBeGreaterThan(smoke);
+		expect(src.slice(smoke, dropping)).toContain("if (synced");
+		expect(src.slice(smoke, dropping)).toContain('serviceActive() === "active"');
 	});
 
 	it("install.ts tells what was settled after a later stop too", () => {
@@ -515,6 +560,16 @@ describe("after the service test only equal copies are deleted", () => {
 		const w = inUse();
 		const ready = await check(w, ["-y"]);
 		expect(await storeStep(runOf(ready), effects(w, ready, [], { syncCreds: () => "not synced" }))).toBe(false);
+	});
+
+	it("a failed sync of the secrets file is told to the caller too", async () => {
+		const w = inUse();
+		deploy(w, { secrets: { provider: "file" } });
+		putSecrets(w, both);
+		const ready = await check(w, ["-y"]);
+		const events: string[] = [];
+		expect(await storeStep(runOf(ready), effects(w, ready, events, { writeSecrets: () => "not synced" }))).toBe(false);
+		expect(events).toContain("log not synced");
 	});
 });
 

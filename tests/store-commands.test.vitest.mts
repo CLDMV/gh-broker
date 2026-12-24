@@ -271,6 +271,26 @@ describe("the two writes of the installer's question round", () => {
 		expect(existsSync(join(w.creds, "acme-read.cred"))).toBe(false);
 	});
 
+	it("a removal whose folder sync fails is printed, not thrown", () => {
+		const w = at();
+		putCred(w, "acme-read", "R");
+		const printed = vi.spyOn(console, "error").mockImplementation(() => {});
+		const sync = (): string => "not synced";
+		dropCredential({ from: "systemd-creds", name: "acme-read", secrets: w.secrets, configPath: w.config, unchanged: free, sync });
+		expect(existsSync(join(w.creds, "acme-read.cred"))).toBe(false);
+		expect(printed).toHaveBeenCalledWith("not synced");
+		printed.mockRestore();
+	});
+
+	it("a secrets file with an entry that isn't a text is left as it is", () => {
+		const w = at();
+		const text = JSON.stringify({ "acme-read": "R", "acme-write": 5 });
+		writeFileSync(w.secrets, text);
+		const run = (): void => dropSecretsEntry(w.secrets, "acme-read", { gid: GID }, { fchown: () => {}, trustedUid: ME });
+		expect(run).toThrow("isn't a text");
+		expect(readFileSync(w.secrets, "utf8")).toBe(text);
+	});
+
 	it("the last copy in the secrets file leaves the empty file", () => {
 		const w = at();
 		writeFileSync(w.secrets, JSON.stringify({ "acme-read": "R" }));
