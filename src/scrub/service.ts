@@ -184,8 +184,12 @@ function recordItemFailure(
 	item: string,
 	err: unknown
 ): void {
-	const status = errStatus(err);
-	failed.push({ item, status: typeof status === "number" ? status : 0 });
+	failed.push({ item, status: itemStatus(err) });
+}
+
+/** The status recorded for a failed restore item: GitHub's answer, or 0 when none came (Octokit's own network errors carry 500). */
+function itemStatus(err: unknown): number {
+	return answerStatus(err) ?? 0;
 }
 
 /** A mapping failure (a snapshot field that cannot be read or mapped onto the API's
@@ -2924,12 +2928,15 @@ export class ScrubService implements ScrubVerbs {
 		// The one message for a DELETE that did not clearly succeed. Facts only: GitHub's answer as it came,
 		// what the read after it saw, and always the same step (wait, then reserve the delete).
 		const time = iso(Date.parse(sent.attempted) + ScrubService.CLAIM_STALE_MS);
-		const notDone = (deleteErr: unknown, readErr?: { err: unknown }): string => {
+		const answerText = (deleteErr: unknown): string => {
 			const status = answerStatus(deleteErr);
+			return status !== undefined ? `GitHub answered ${status}.` : "No answer came from GitHub.";
+		};
+		const notDone = (deleteErr: unknown, readErr?: { err: unknown }): string => {
 			const seen = readErr
 				? `the repo could not be read afterwards: the delete's follow-up read failed (${errMessage(readErr.err)}) — the record stays attempted`
 				: "the repo is still there";
-			const answer = status !== undefined ? `GitHub answered ${status}.` : "No answer came from GitHub.";
+			const answer = answerText(deleteErr);
 			const next = sent.retriesUsed
 				? `The one retry is used. After ${time}, reserve the delete: if the repo is gone, that confirms it; if it is still there, delete it on GitHub, then reserve the delete again.`
 				: `After ${time}, reserve the delete again: if the repo is gone, that confirms it.`;
@@ -2937,9 +2944,11 @@ export class ScrubService implements ScrubVerbs {
 		};
 		// The crash point: the delete is on disk as `attempted`, the call has not run.
 		await crashPoint("delete-attempted");
+		let deleteFailed: { err: unknown } | undefined;
 		try {
 			await github.repoDelete(dest.fullName);
 		} catch (err) {
+			deleteFailed = { err };
 			// A 404 on the DELETE is NOT confirmation on its own: the record confirms only when the repo
 			// with the old id is really gone. A follow-up read that fails settles nothing.
 			const gone = await (async () => {
@@ -2965,8 +2974,23 @@ export class ScrubService implements ScrubVerbs {
 		// absent from the owner's complete repo list, after a short wait. Until then it stays attempted.
 		await this.sleep(2_000); // the design's "short wait": a delete can lag the list a moment
 		const followUp = await this.ownerListHas(a.owner, a.repoId, sent.ownerType);
-		if (!(followUp.complete && !followUp.present))
-			return fail(`the delete landed, but ${this.unconfirmedDeleteWhy(followUp.present, followUp.complete, followUp.capHit)}`);
+		if (!(followUp.complete && !followUp.present)) {
+			// "The delete landed" is said only when the DELETE itself succeeded. After a failed DELETE the name is
+			// gone, which is all that is known: GitHub's answer comes first, and the next step follows the repo's
+			// current name (when the list shows it) and the retry.
+			if (!deleteFailed)
+				return fail(`the delete landed, but ${this.unconfirmedDeleteWhy(followUp.present, followUp.complete, followUp.capHit)}`);
+			return fail(
+				`the delete failed (${errMessage(deleteFailed.err)}) — ${answerText(deleteFailed.err)} The name ${fullName} is gone, but ${this.unconfirmedDeleteWhy(
+					followUp.present,
+					followUp.complete,
+					followUp.capHit,
+					followUp.currentFullName,
+					sent.retriesUsed,
+					fullName
+				)}`
+			);
+		}
 		await this.store.run(() => {
 			const state = this.mustRead();
 			const fresh = (message: string): ScrubRefusal =>
@@ -6565,7 +6589,11 @@ export class ScrubService implements ScrubVerbs {
 			for (const f of items) {
 				if (known.some((k) => k.item === f.item && k.status === f.status)) continue;
 				known.push(f);
-				emit(`the restore of ${kind} "${f.item}" failed with ${f.status} — waivable with restore_waive`);
+				emit(
+					f.status === 0 && f.kind === undefined
+						? `the restore of ${kind} "${f.item}" got no answer from GitHub — retry settings_restore`
+						: `the restore of ${kind} "${f.item}" failed with ${f.status} — waivable with restore_waive`
+				);
 			}
 			restoreFailures[kind] = known;
 		}
@@ -7058,8 +7086,7 @@ export class ScrubService implements ScrubVerbs {
 		} catch (err) {
 			// Never widen: Actions stays OFF (the quieted state), the failure is recorded so
 			// the item can be retried — or waived — and manual.md matches reality.
-			const status = errStatus(err);
-			failed.push({ item: "actions", status: typeof status === "number" ? status : 0 });
+			failed.push({ item: "actions", status: itemStatus(err) });
 			this.manualLine(
 				"",
 				chain.oldName,
@@ -7080,11 +7107,9 @@ export class ScrubService implements ScrubVerbs {
 				await this.gh.setActionsPermissions(chain.oldName, { enabled: false, ...(shaPinning ? { sha_pinning_required: true } : {}) });
 				undid = true;
 			} catch (undoErr) {
-				const undoStatus = errStatus(undoErr);
-				failed.push({ item: "actions:off", status: undoStatus ?? 0 });
+				failed.push({ item: "actions:off", status: itemStatus(undoErr) });
 			}
-			const status = errStatus(err);
-			failed.push({ item: "actions", status: typeof status === "number" ? status : 0 });
+			failed.push({ item: "actions", status: itemStatus(err) });
 			this.manualLine(
 				"",
 				chain.oldName,
