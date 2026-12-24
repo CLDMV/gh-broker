@@ -72,7 +72,8 @@ function octokitWith(over: Record<string, unknown> = {}, repoOver: Record<string
 	};
 }
 
-const read = (octokit: any): Promise<DestructionSet> => readDestructionSet(octokit, "example-org", "repo", 11, {});
+const read = (octokit: any): Promise<DestructionSet> =>
+	readDestructionSet(octokit, "example-org", "repo", 11, { packages: async () => ({ known: true, items: [] }) });
 
 const COUNTS = [
 	"forks",
