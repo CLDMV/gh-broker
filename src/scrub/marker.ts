@@ -23,7 +23,7 @@
 
 import type { HoldingMarker } from "../core/verbs/scrub/holding-lock.ts";
 import type { ScrubGithub } from "./github.ts";
-import { errMessage, errStatus } from "./narrow.ts";
+import { answerStatus, errMessage, errStatus } from "./narrow.ts";
 import { ownWrite, type OwnWrite } from "./own-write.ts";
 import type { Pacer } from "./pacer.ts";
 import type { ScrubStore } from "./store.ts";
@@ -240,11 +240,12 @@ export class MarkerKeeper {
 
 	private fail(err: unknown): void {
 		const status = errStatus(err);
+		const answered = answerStatus(err);
 		this.failures += 1;
 		const wait = Math.min(BACKOFF_FIRST_MS * 2 ** (this.failures - 1), BACKOFF_LAST_MS);
 		this.nextTryAt = this.deps.now() + wait;
 		this.blocked = status === 401 || status === 403 || status === 429;
-		const why = `${status !== undefined ? `GitHub answered ${status}` : errMessage(err)}; next try in ${minutes(wait)}`;
+		const why = `${answered !== undefined ? `GitHub answered ${answered}` : errMessage(err)}; next try in ${minutes(wait)}`;
 		this.current = { state: "behind", why };
 		console.error(`gh-broker: the SCRUB-LOCK.json marker is not up to date (${errMessage(err)}); next try in ${minutes(wait)}`);
 	}

@@ -52,12 +52,15 @@ export function errStatus(err: unknown): number | undefined {
 }
 
 /**
- * The status of a real answer from GitHub: only an error that carries `response` has one. Octokit gives its own
- * network errors and timeouts status 500 without a `response`, and those are no answer.
+ * The status of an answer GitHub really gave. A real answer carries `response`. Octokit gives its own
+ * network errors and timeouts status 500 without a `response`, and those are no answer. The library never
+ * makes any other status without a `response` itself; one that arrives (a test double, another client) counts as answered.
  */
 export function answerStatus(err: unknown): number | undefined {
-	if (!isRecord(err) || !isRecord(err.response) || typeof err.response.status !== "number") return undefined;
-	return err.response.status;
+	if (!isRecord(err)) return undefined;
+	if (isRecord(err.response) && typeof err.response.status === "number") return err.response.status;
+	if (typeof err.status === "number" && err.status !== 500) return err.status;
+	return undefined;
 }
 
 /** A record's string field, undefined when absent or mistyped. */
