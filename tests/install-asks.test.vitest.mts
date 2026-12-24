@@ -18,7 +18,8 @@
  * stops of a run without a terminal and the lines after the install, on real files.
  */
 import { describe, it, expect, afterAll } from "vitest";
-import { existsSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import { symlinkSync } from "node:fs";
 import { join } from "node:path";
 import { cantStartFrom } from "../src/cli/stores.ts";
 import { UNCHANGED, type Preflight } from "../src/cli/preflight.ts";
@@ -924,5 +925,25 @@ describe("a move with --secrets-file: when the run says to leave it out", () => 
 			throw new Error("busy.");
 		};
 		await expect(storeStep(runOf(ready), effects(w, ready, [], { removeDropin }))).rejects.toThrow(NOT_AGAIN);
+	});
+});
+
+describe("a failed smoke test", () => {
+	it("still gets the note about the older key, and only that one", async () => {
+		const w = inUse({ otp });
+		putCred(w, "otp-seed", "NEWER");
+		putSecrets(w, { ...both, "otp-seed": "OLDER", stale: "x" });
+		const ready = await check(w, ["-y", "--secrets-provider", "file"]);
+		await storeStep(runOf(ready), effects(w, ready));
+		expect(ready.keyNotes()).toEqual([expect.stringContaining("otp-seed: the codes now come from the ")]);
+		expect(ready.notes().length).toBeGreaterThan(1);
+		expect(ready.notes()).toEqual(expect.arrayContaining(ready.keyNotes()));
+	});
+
+	it("install.ts prints it before it stops", () => {
+		const text = readFileSync(join(process.cwd(), "src", "cli", "install.ts"), "utf8");
+		const printed = text.indexOf("ready.keyNotes()");
+		expect(printed).toBeGreaterThan(text.indexOf("await smokeAgent("));
+		expect(printed).toBeLessThan(text.indexOf('die("smoke test failed (see above)")'));
 	});
 });
