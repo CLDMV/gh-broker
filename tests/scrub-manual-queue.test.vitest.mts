@@ -448,7 +448,13 @@ describe("the file is only appended to, and a line is always whole in it (#384)"
 		h.store.queue(LINE);
 		fault.chunk = 1000;
 		fault.between = () => writeScrubFile(h.statePath, { ...h.readState(), cooldownUntilMs: 55 }, OWNER);
-		await h.store.flush();
+		// A refused write inside the flush would reject it; that is the fault, so it is an assertion.
+		expect(
+			await h.store.flush().then(
+				() => "ok",
+				(err: unknown) => String(err)
+			)
+		).toBe("ok");
 		expect(h.readState().cooldownUntilMs).toBe(55);
 		expect(queued(h)).toEqual([]);
 		expect(manualText(h)).toBe(`- ${LINE}\n`);
@@ -463,7 +469,13 @@ describe("the file is only appended to, and a line is always whole in it (#384)"
 		expect(queued(h)).toEqual([]);
 		fault.chunk = 1000;
 		fault.between = () => writeScrubFile(h.statePath, { ...h.readState(), cooldownUntilMs: 56 }, OWNER);
-		await h.store.flush();
+		// A refused write inside the flush would reject it; that is the fault, so it is an assertion.
+		expect(
+			await h.store.flush().then(
+				() => "ok",
+				(err: unknown) => String(err)
+			)
+		).toBe("ok");
 		expect(h.readState().cooldownUntilMs).toBe(56);
 		expect(manualText(h)).toBe(`- ${LINE}\n`);
 	});
@@ -529,7 +541,7 @@ describe("the file is only appended to, and a line is always whole in it (#384)"
 		const h = harness({ chains: [walked()] });
 		execFileSync("mkfifo", [manualPath(h)]);
 		const scrub = pathToFileURL(join(process.cwd(), "src", "append-owned.ts")).href;
-		const code = `import { appendManualLine } from ${JSON.stringify(scrub)}; try { appendManualLine(${JSON.stringify(h.statePath)}, ["x"]); } catch (e) { console.error(e.code ?? e.message); process.exit(3); }`;
+		const code = `let m; try { m = await import(${JSON.stringify(scrub)}); } catch { console.error("import failed"); process.exit(4); } try { m.appendManualLine(${JSON.stringify(h.statePath)}, ["x"]); } catch (e) { console.error(e.code ?? e.message); process.exit(3); }`;
 		const res = spawnSync(process.execPath, ["--input-type=module", "-e", code], {
 			encoding: "utf8",
 			timeout: 15000,
@@ -577,16 +589,21 @@ describe("a line goes out in the same write as its change (#384)", () => {
 
 describe("settings_restore failures reach manual.md (#384)", () => {
 	// Labels are not an access-granting kind, so no onboarding run is needed.
-	const withLabel = () => {
+	const withLabel = (restoreFailures: Record<string, Array<{ item: string; status: number }>> = {}) => {
 		const c = restoreChain();
-		return { ...c, snapshot: c.snapshot && { ...c.snapshot, kinds: { ...c.snapshot.kinds, labels: [{ name: "bug" }] } } };
+		return { ...c, restoreFailures, snapshot: c.snapshot && { ...c.snapshot, kinds: { ...c.snapshot.kinds, labels: [{ name: "bug" }] } } };
 	};
+	// Variables are an access-granting kind: the restore waits for a concluded onboarding run, which the harness's runState reports as success.
+	const onboarded = <T extends object>(c: T): T => ({
+		...c,
+		onboarding: { workflow: "org-onboarding.yml", repo: "org/tools", runId: 5, bound: true, dispatchedAt: iso(T0) }
+	});
 	const failing = (status: number) => async () => {
 		throw Object.assign(new Error("failed"), { status });
 	};
 
 	it("22: halfway through, an item that failed with a 422 is in manual.md before the 500 comes back", async () => {
-		const h = restoreHarness(scrubFixture([withLabel()]), {
+		const h = restoreHarness(scrubFixture([onboarded(withLabel())]), {
 			createLabel: vi.fn(failing(422)),
 			listVariables: vi.fn(failing(500))
 		});
@@ -596,11 +613,15 @@ describe("settings_restore failures reach manual.md (#384)", () => {
 	});
 
 	it("36: a refused save of the failure, then the retry: the line is in manual.md", async () => {
-		const h = restoreHarness(scrubFixture([withLabel()]), { createLabel: vi.fn(failing(422)) });
+		const h = restoreHarness(
+			// The chain already holds a failure list for labels, the array a shared copy would grow.
+			scrubFixture([withLabel({ labels: [{ item: "old", status: 404 }] })]),
+			{ createLabel: vi.fn(failing(422)) }
+		);
 		const realWrite = h.store.write.bind(h.store);
 		let armed = true;
 		h.store.write = (state, lines) => {
-			if (armed && (state.scrubs["scrub-1"]?.chains[0]?.restoreFailures.labels ?? []).length > 0) {
+			if (armed && (state.scrubs["scrub-1"]?.chains[0]?.restoreFailures.labels ?? []).some((f) => f.item === "bug")) {
 				armed = false;
 				throw new Error("the disk is full");
 			}
