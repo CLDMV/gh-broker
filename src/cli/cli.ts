@@ -19,7 +19,7 @@
  * it gets here. Root check, config read and error reporting live here; the commands are in
  * otp-cli.ts, agent-cli.ts, reconnect.ts, upgrade.ts and connect.ts.
  */
-import { argument } from "../core/plain.ts";
+import { argument } from "./clean.ts";
 import { otpCommand, type OtpDeps } from "./otp-cli.ts";
 import { agentCommand, type AgentDeps } from "./agent-cli.ts";
 import { lockClearCommand, scrubCommand, scrubHelp, waive, type ScrubDeps } from "./scrub.ts";
@@ -105,8 +105,10 @@ export async function runCli(argv: string[], d: CliDeps): Promise<number> {
 	}
 	// `upgrade` takes its flags as [command, ...rest]; the rest take a subcommand name.
 	if (group !== "upgrade" && !COMMANDS[group]?.includes(command as string)) {
-		// Only the command words are named: the rest of the line may hold a value that must not be printed.
-		const named = Object.hasOwn(COMMANDS, group) ? [group, command ?? ""].filter((w) => w !== "").map(argument) : [argument(group)];
+		// The words up to the first flag, each as argument() prints it: what follows a flag may be its value.
+		const flagAt = argv.findIndex((w) => w.startsWith("-"));
+		const named = (flagAt < 0 ? argv : argv.slice(0, flagAt)).map((w) => argument(w));
+		if (named.length === 0) named.push(argument(argv[0] ?? ""));
 		d.error(`gh-broker: unknown command "${named.join(" ")}"\n${USAGE}`);
 		return 2;
 	}

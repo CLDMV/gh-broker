@@ -22,7 +22,7 @@
 import { assertSafeCredName } from "./secret-store.ts";
 import { assertAgentName } from "./agents.ts";
 import { isNpmPackageName } from "../core/config.ts";
-import { argument } from "../core/plain.ts";
+import { argument } from "./clean.ts";
 
 export const NPM_SCOPE = /^@[a-z0-9][a-z0-9._~-]*$/;
 export const NPM_ORG = /^[a-z0-9][a-z0-9._~-]*$/;
@@ -129,18 +129,17 @@ export function parseArgs(argv: string[]): InstallArgs {
 		} else if (a === "--npm") o.npm = true;
 		else if (a === "--npm-scope") {
 			const s = value(++i, a);
-			if (!NPM_SCOPE.test(s)) throw new Error(`--npm-scope must be a lowercase npm scope like "@cldmv", got "${s}"`);
+			if (!NPM_SCOPE.test(s)) throw new Error(`--npm-scope must be a lowercase npm scope like "@cldmv"`);
 			o.npmScopes.push(s);
 		} else if (a === "--npm-package") {
 			const s = value(++i, a);
-			if (!isNpmPackageName(s))
-				throw new Error(`--npm-package must be a lowercase unscoped npm package name like "example-pkg", got "${s}"`);
+			if (!isNpmPackageName(s)) throw new Error(`--npm-package must be a lowercase unscoped npm package name like "example-pkg"`);
 			o.npmPackages.push(s);
 		} else if (a === "--npm-packages-all") o.npmPackagesAll = true;
 		else if (a === "--no-npm-packages-all") o.npmPackagesAll = false;
 		else if (a === "--npm-org") {
 			const org = value(++i, a);
-			if (!NPM_ORG.test(org)) throw new Error(`--npm-org must be a lowercase npm org name like "cldmv", got "${org}"`);
+			if (!NPM_ORG.test(org)) throw new Error(`--npm-org must be a lowercase npm org name like "cldmv"`);
 			o.npmOrgs.push(org);
 		} else if (a === "--npm-token-days") {
 			const days = value(++i, a);
@@ -149,7 +148,7 @@ export function parseArgs(argv: string[]): InstallArgs {
 		} else if (a === "--config") o.configFile = value(++i, a);
 		else if (a === "--owner") {
 			const org = value(++i, a);
-			if (!GH_OWNER.test(org)) throw new Error(`--owner must be a lowercase GitHub owner name like "acme", got "${org}"`);
+			if (!GH_OWNER.test(org)) throw new Error(`--owner must be a lowercase GitHub owner name like "acme"`);
 			(o.owners ??= []).push(org);
 		} else if (a === "--installation-id") {
 			const pair = value(++i, a);
@@ -161,11 +160,11 @@ export function parseArgs(argv: string[]): InstallArgs {
 			(o.installationIds ??= {})[org] = Number(id);
 		} else if (a === "--default-owner") {
 			const org = value(++i, a);
-			if (!GH_OWNER.test(org)) throw new Error(`--default-owner must be a lowercase GitHub owner name like "acme", got "${org}"`);
+			if (!GH_OWNER.test(org)) throw new Error(`--default-owner must be a lowercase GitHub owner name like "acme"`);
 			o.defaultOwner = org;
 		} else if (a === "--listen") {
 			const addr = value(++i, a);
-			if (!/^agents:\/.+/.test(addr)) throw new Error(`--listen must be an "agents:<absolute directory>" address, got "${addr}"`);
+			if (!/^agents:\/.+/.test(addr)) throw new Error(`--listen must be an "agents:<absolute directory>" address`);
 			o.listen = addr;
 		} else if (a === "--upstream") {
 			const url = value(++i, a);
@@ -179,7 +178,7 @@ export function parseArgs(argv: string[]): InstallArgs {
 		} else if (a === "--app-private-key") o.appPrivateKey = assertSafeCredName(value(++i, a).replace(/^cred:/, ""), "--app-private-key");
 		else if (a === "--secrets-path") {
 			const path = value(++i, a);
-			if (!path.startsWith("/")) throw new Error(`--secrets-path must be an absolute path, got "${path}"`);
+			if (!path.startsWith("/")) throw new Error(`--secrets-path must be an absolute path`);
 			o.secretsPath = path;
 		} else if (a === "--npm-registry") {
 			const url = value(++i, a);
@@ -188,20 +187,20 @@ export function parseArgs(argv: string[]): InstallArgs {
 			o.npmRegistry = url;
 		} else if (a === "--ghcr-owner") {
 			const org = value(++i, a);
-			if (!GH_OWNER.test(org)) throw new Error(`--ghcr-owner must be a lowercase GitHub owner name like "acme", got "${org}"`);
+			if (!GH_OWNER.test(org)) throw new Error(`--ghcr-owner must be a lowercase GitHub owner name like "acme"`);
 			o.ghcrOwner = org;
 		} else if (a === "--ghcr-username") {
 			const login = value(++i, a);
-			if (!GH_LOGIN.test(login)) throw new Error(`--ghcr-username must be a GitHub login, got "${login}"`);
+			if (!GH_LOGIN.test(login)) throw new Error(`--ghcr-username must be a GitHub login`);
 			o.ghcrUsername = login;
 		} else if (a === "--ghcr-image") {
 			const img = value(++i, a);
 			if (img.length > 255 || !IMAGE_GLOB.test(img))
-				throw new Error(`--ghcr-image must be a lowercase image name or glob like "app" or "app-*", got "${img}"`);
+				throw new Error(`--ghcr-image must be a lowercase image name or glob like "app" or "app-*"`);
 			(o.ghcrImages ??= []).push(img);
 		} else if (a === "--ghcr-drop-dir") {
 			const dir = value(++i, a);
-			if (!dir.startsWith("/")) throw new Error(`--ghcr-drop-dir must be an absolute path, got "${dir}"`);
+			if (!dir.startsWith("/")) throw new Error(`--ghcr-drop-dir must be an absolute path`);
 			o.ghcrDropDir = dir;
 		} else if (a === "--ghcr-max-archive-bytes") {
 			const n = value(++i, a);
@@ -212,7 +211,8 @@ export function parseArgs(argv: string[]): InstallArgs {
 			const pair = value(++i, a);
 			const colon = pair.indexOf(":");
 			const dir = pair.slice(colon + 1);
-			if (colon <= 0 || !dir.startsWith("/")) throw new Error(`--claude-config takes <agent user>:<absolute folder>, got "${pair}"`);
+			if (colon <= 0 || !dir.startsWith("/"))
+				throw new Error(`--claude-config takes <agent user>:<absolute folder>${pair.startsWith("/") ? `, got "${argument(pair)}"` : ""}`);
 			(o.claudeConfigs ??= []).push({ user: assertAgentName(pair.slice(0, colon)), dir: dir.replace(/(.)\/+$/, "$1") });
 		} else if (a === "--protect-release-tags") o.protectReleaseTags = true;
 		else if (a === "--no-protect-release-tags") o.protectReleaseTags = false;

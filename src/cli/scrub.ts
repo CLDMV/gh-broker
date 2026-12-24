@@ -23,6 +23,7 @@
  */
 
 import type { ConfigLayer } from "./config-merge.ts";
+import { argument } from "./clean.ts";
 import { SCRUB_DEFAULTS } from "../core/config.ts";
 import { appendFileOwned, fileSignature, writeFileAtomic, type AtomicWriteIo } from "./otp.ts";
 import { lstatSync } from "node:fs";
@@ -127,12 +128,12 @@ function parseArgs(command: string, rest: string[]): ParsedArgs {
 	for (let i = 0; i < rest.length; i++) {
 		const arg = rest[i]!;
 		if (!arg.startsWith("-")) {
-			if (parsed.words.length >= form.words) throw new Error(`unexpected extra argument "${arg}" — ${usage}`);
+			if (parsed.words.length >= form.words) throw new Error(`unexpected extra argument "${argument(arg)}" — ${usage}`);
 			parsed.words.push(arg);
 			continue;
 		}
 		const takesValue = form.values.includes(arg);
-		if (!takesValue && !form.switches.includes(arg)) throw new Error(`unknown flag "${arg}" — ${usage}`);
+		if (!takesValue && !form.switches.includes(arg)) throw new Error(`unknown flag "${argument(arg)}" — ${usage}`);
 		if (arg in parsed.values || parsed.switches.has(arg)) throw new Error(`${arg} was given twice — ${usage}`);
 		if (!takesValue) {
 			parsed.switches.add(arg);
@@ -171,10 +172,11 @@ async function resume(rest: string[], config: ConfigLayer, d: ScrubDeps): Promis
 		s.chains.filter((c) => c.oldName.toLowerCase() === chainName.toLowerCase()).map((c) => ({ scrub: s, chain: c }))
 	);
 	const live = matches.filter((m) => m.chain.phase !== "finished" && m.chain.phase !== "aborted");
-	if (live.length === 0) throw new Error(`no unfinished chain at ${chainName} in the scrub store (a finished or aborted chain is history)`);
-	if (live.length > 1) throw new Error(`${live.length} unfinished chains at ${chainName} — name them apart or retire one first`);
+	if (live.length === 0)
+		throw new Error(`no unfinished chain at ${argument(chainName)} in the scrub store (a finished or aborted chain is history)`);
+	if (live.length > 1) throw new Error(`${live.length} unfinished chains at ${argument(chainName)} — name them apart or retire one first`);
 	const { scrub, chain } = live[0]!;
-	if (!chain.halt) throw new Error(`the chain at ${chainName} is not halted`);
+	if (!chain.halt) throw new Error(`the chain at ${argument(chainName)} is not halted`);
 	const halt = chain.halt;
 	let updated: typeof chain;
 	let shiftLine: string | undefined;
@@ -218,9 +220,9 @@ async function resume(rest: string[], config: ConfigLayer, d: ScrubDeps): Promis
 	if (afterSquat) {
 		// M2: a batch-kind primary is --after-batch's recovery, never this one.
 		if (halt.kind === "batch-refused" || halt.kind === "batch-identity")
-			throw new Error(`the halt at ${chainName} is a batch halt (${halt.kind}); resume --after-batch is its recovery`);
+			throw new Error(`the halt at ${argument(chainName)} is a batch halt (${halt.kind}); resume --after-batch is its recovery`);
 		if (halt.kind !== "squat")
-			throw new Error(`the halt at ${chainName} is not a squatter halt (${halt.kind}); --accept-shift is the recovery`);
+			throw new Error(`the halt at ${argument(chainName)} is not a squatter halt (${halt.kind}); --accept-shift is the recovery`);
 		// PC (design #291 §4c): the recovery checks the name is actually free — a human
 		// deleted the repo at the name. While it still resolves there is nothing to resume
 		// past, and the next attempt would halt again. A create-quieting halt is the
@@ -241,9 +243,9 @@ async function resume(rest: string[], config: ConfigLayer, d: ScrubDeps): Promis
 		updated = { ...chain, halt: remaining[0] ?? null, haltMore: remaining.slice(1) };
 	} else {
 		if (halt.kind === "batch-refused" || halt.kind === "batch-identity")
-			throw new Error(`the halt at ${chainName} is a batch halt (${halt.kind}); resume --after-batch is its recovery`);
+			throw new Error(`the halt at ${argument(chainName)} is a batch halt (${halt.kind}); resume --after-batch is its recovery`);
 		if (halt.kind === "squat")
-			throw new Error(`the halt at ${chainName} is a squatter halt; remove the squatter, then resume --after-squat`);
+			throw new Error(`the halt at ${argument(chainName)} is a squatter halt; remove the squatter, then resume --after-squat`);
 		// The shift accumulates (design #291 §4c, Halt and resume): a foreign issue or a
 		// 410 adds one to the chain's offset; our own issue landing elsewhere sets it to
 		// landed − original, which is the accumulated total after a clean sequence.
@@ -347,23 +349,24 @@ function resolve(rest: string[], config: ConfigLayer, d: ScrubDeps): number {
 		s.chains.filter((c) => c.oldName.toLowerCase() === chainName.toLowerCase()).map((c) => ({ scrub: s, chain: c }))
 	);
 	const live = matches.filter((m) => m.chain.phase !== "finished" && m.chain.phase !== "aborted");
-	if (live.length === 0) throw new Error(`no unfinished chain at ${chainName} in the scrub store (a finished or aborted chain is history)`);
-	if (live.length > 1) throw new Error(`${live.length} unfinished chains at ${chainName} — name them apart or retire one first`);
+	if (live.length === 0)
+		throw new Error(`no unfinished chain at ${argument(chainName)} in the scrub store (a finished or aborted chain is history)`);
+	if (live.length > 1) throw new Error(`${live.length} unfinished chains at ${argument(chainName)} — name them apart or retire one first`);
 	const { scrub, chain } = live[0]!;
 	if (record === "claim") {
 		// Root's claim clear (design §4c): a claim whose holder died for good (a crash, a
 		// non-refundable error with no takeover) wedges the walk; this drops it. The next
 		// number-consuming call re-runs the pre-check and re-claims.
-		if (!chain.claim) throw new Error(`no claim is held at ${chainName}`);
+		if (!chain.claim) throw new Error(`no claim is held at ${argument(chainName)}`);
 		const chains = scrub.chains.map((c) => (c === chain ? { ...chain, claim: null } : c)); // by identity
 		d.writeStore(path, { ...reading.state, scrubs: { ...reading.state.scrubs, [scrub.scrubId]: { ...scrub, chains } } }, seen);
 		manualLine(d, config, `${chain.oldName}: the number claim on #${chain.claim.number} (${chain.claim.intent}) was cleared by root`);
-		d.log(`cleared the claim on #${chain.claim.number} at ${chainName}.`);
+		d.log(`cleared the claim on #${chain.claim.number} at ${argument(chainName)}.`);
 		return 0;
 	}
 	const key = `pending:${record}`;
 	const pending = chain.movedOut[key];
-	if (!pending) throw new Error(`no pending transfer record "pending:${record}" at ${chainName}`);
+	if (!pending) throw new Error(`no pending transfer record "pending:${argument(record)}" at ${argument(chainName)}`);
 	const movedOut = { ...chain.movedOut };
 	delete movedOut[key];
 	if (adopted) movedOut[adopted] = { originalNumber: pending.originalNumber, resolution: "in-holding", createdAt: pending.createdAt ?? "" };
@@ -374,7 +377,7 @@ function resolve(rest: string[], config: ConfigLayer, d: ScrubDeps): number {
 		config,
 		`${chain.oldName}: transfer record for issue #${pending.originalNumber} resolved ${adopted ? `as adopted (node ${adopted})` : "as never transferred"}`
 	);
-	d.log(`resolved ${key} at ${chainName}${adopted ? ` as in-holding under ${adopted}` : " as never transferred"}.`);
+	d.log(`resolved ${argument(key)} at ${argument(chainName)}${adopted ? ` as in-holding under ${adopted}` : " as never transferred"}.`);
 	return 0;
 }
 
@@ -398,10 +401,11 @@ function showSnapshot(rest: string[], config: ConfigLayer, d: ScrubDeps): number
 		.flatMap((s) => s.chains)
 		.filter((c) => c.oldName.toLowerCase() === chainName.toLowerCase());
 	const live = matches.filter((c) => c.phase !== "finished" && c.phase !== "aborted");
-	if (live.length === 0) throw new Error(`no unfinished chain at ${chainName} in the scrub store (a finished or aborted chain is history)`);
-	if (live.length > 1) throw new Error(`${live.length} unfinished chains at ${chainName} — name them apart or retire one first`);
+	if (live.length === 0)
+		throw new Error(`no unfinished chain at ${argument(chainName)} in the scrub store (a finished or aborted chain is history)`);
+	if (live.length > 1) throw new Error(`${live.length} unfinished chains at ${argument(chainName)} — name them apart or retire one first`);
 	const chain = live[0]!;
-	if (!chain.snapshot) throw new Error(`the chain at ${chainName} has no snapshot yet — settings_snapshot runs first`);
+	if (!chain.snapshot) throw new Error(`the chain at ${argument(chainName)} has no snapshot yet — settings_snapshot runs first`);
 	d.log(
 		JSON.stringify(
 			{
@@ -427,8 +431,8 @@ export async function lockClearCommand(rest: string[], config: ConfigLayer, d: S
 	const reading = d.readStore(path);
 	if (reading.status !== "ok") throw new Error(`no readable scrub state at ${path}`);
 	const scrub = reading.state.scrubs[scrubId];
-	if (!scrub) throw new Error(`no scrub "${scrubId}" in the scrub store`);
-	if (!scrub.holdingLock) throw new Error(`scrub ${scrubId} holds no lock on holding`);
+	if (!scrub) throw new Error(`no scrub "${argument(scrubId)}" in the scrub store`);
+	if (!scrub.holdingLock) throw new Error(`scrub ${argument(scrubId)} holds no lock on holding`);
 	// A first, records-shaped gate: an in-holding record IS an issue sitting in holding
 	// (`returned` ones went back to the old repo — they are not here any more).
 	const holding = scrub.chains.flatMap((c) =>
@@ -447,7 +451,7 @@ export async function lockClearCommand(rest: string[], config: ConfigLayer, d: S
 	const current = d.readStore(path);
 	if (current.status !== "ok") throw new Error(`no readable scrub state at ${path}`);
 	const live = current.state.scrubs[scrubId];
-	if (!live?.holdingLock) throw new Error(`scrub ${scrubId} holds no lock on holding`);
+	if (!live?.holdingLock) throw new Error(`scrub ${argument(scrubId)} holds no lock on holding`);
 	d.writeStore(path, { ...current.state, scrubs: { ...current.state.scrubs, [scrubId]: { ...live, holdingLock: null } } }, seen);
 	manualLine(d, config, `scrub ${scrubId}: the abandoned holding lock (acquired ${live.holdingLock.acquiredAt}) was cleared by root`);
 	d.log(
@@ -469,8 +473,9 @@ function retire(rest: string[], config: ConfigLayer, d: ScrubDeps): number {
 		s.chains.filter((c) => c.oldName.toLowerCase() === chainName.toLowerCase()).map((c) => ({ scrub: s, chain: c }))
 	);
 	const live = matches.filter((m) => m.chain.phase !== "finished" && m.chain.phase !== "aborted");
-	if (live.length === 0) throw new Error(`no unfinished chain at ${chainName} in the scrub store (a finished or aborted chain is history)`);
-	if (live.length > 1) throw new Error(`${live.length} unfinished chains at ${chainName} — name them apart or retire one first`);
+	if (live.length === 0)
+		throw new Error(`no unfinished chain at ${argument(chainName)} in the scrub store (a finished or aborted chain is history)`);
+	if (live.length > 1) throw new Error(`${live.length} unfinished chains at ${argument(chainName)} — name them apart or retire one first`);
 	const { scrub, chain } = live[0]!;
 	const chains = scrub.chains.map((c) =>
 		c === chain
@@ -487,7 +492,7 @@ function retire(rest: string[], config: ConfigLayer, d: ScrubDeps): number {
 	); // by identity
 	d.writeStore(path, { ...reading.state, scrubs: { ...reading.state.scrubs, [scrub.scrubId]: { ...scrub, chains } } }, seen);
 	manualLine(d, config, `${chain.oldName}: the chain was retired by root — phase aborted, the holding issues stay for a later cycle`);
-	d.log(`retired ${chainName}: phase aborted. The holding issues stay; a later cycle starts with a fresh open.`);
+	d.log(`retired ${argument(chainName)}: phase aborted. The holding issues stay; a later cycle starts with a fresh open.`);
 	return 0;
 }
 
@@ -510,8 +515,9 @@ export async function waive(rest: string[], config: ConfigLayer, d: ScrubDeps): 
 		s.chains.filter((c) => c.oldName.toLowerCase() === chainName.toLowerCase()).map((c) => ({ scrub: s, chain: c }))
 	);
 	const live = matches.filter((m) => m.chain.phase !== "finished" && m.chain.phase !== "aborted");
-	if (live.length === 0) throw new Error(`no unfinished chain at ${chainName} in the scrub store (a finished or aborted chain is history)`);
-	if (live.length > 1) throw new Error(`${live.length} unfinished chains at ${chainName} — name them apart or waive per scrub`);
+	if (live.length === 0)
+		throw new Error(`no unfinished chain at ${argument(chainName)} in the scrub store (a finished or aborted chain is history)`);
+	if (live.length > 1) throw new Error(`${live.length} unfinished chains at ${argument(chainName)} — name them apart or waive per scrub`);
 	const { scrub, chain } = live[0]!;
 	// What root may waive: a recorded non-rate-limit 403, a mapping failure, or a
 	// snapshot environment with protection rules that is neither applied nor waived.
@@ -548,7 +554,9 @@ export async function waive(rest: string[], config: ConfigLayer, d: ScrubDeps): 
 		by: "root",
 		detail: `${chain.oldName}: ${kind} "${item}" — ${reason}`
 	});
-	d.log(`waived ${kind} "${item}" on ${chainName} (by root): ${reason}${phase !== chain.phase ? ` — the chain is ${phase}` : ""}`);
+	d.log(
+		`waived ${argument(kind)} "${argument(item)}" on ${argument(chainName)} (by root): ${reason}${phase !== chain.phase ? ` — the chain is ${phase}` : ""}`
+	);
 	if (phase !== chain.phase) {
 		// The walked→restored transition updates the SCRUB-LOCK.json marker (design #291
 		// §4a): the marker's own phase entry moves with the store's, built from a FRESH
@@ -744,9 +752,9 @@ function batchRevoke(rest: string[], config: ConfigLayer, d: ScrubDeps): number 
 	const reading = d.readStore(path);
 	if (reading.status !== "ok") throw new Error(`no readable scrub state at ${path}`);
 	const grant = reading.state.grants.find((g) => g.grantId === grantId);
-	if (!grant) throw new Error(`no batch grant with id ${grantId} in the scrub store`);
+	if (!grant) throw new Error(`no batch grant with id ${argument(grantId)} in the scrub store`);
 	if (grant.revoked !== undefined) {
-		d.log(`grant ${grantId} is already revoked (${grant.revoked}); nothing to do.`);
+		d.log(`grant ${argument(grantId)} is already revoked (${grant.revoked}); nothing to do.`);
 		return 0;
 	}
 	const grants = reading.state.grants.map((g) => (g.grantId === grantId ? { ...g, revoked: "revoke" as const } : g));
@@ -768,9 +776,9 @@ function importStore(config: ConfigLayer, rest: string[], d: ScrubDeps): number 
 	// The old readable store's floor survives the import too: neither command may lower it.
 	const current = d.readStore(path);
 	const reading = d.readStore(from);
-	if (reading.status === "missing") throw new Error(`${from} does not exist`);
+	if (reading.status === "missing") throw new Error(`${argument(from)} does not exist`);
 	if (reading.status === "corrupt")
-		throw new Error(`${from} is not a valid scrub state file; import refuses it (reset starts fresh instead)`);
+		throw new Error(`${argument(from)} is not a valid scrub state file; import refuses it (reset starts fresh instead)`);
 	const { aside, expected } = replaceStore(d, path, seen, now);
 	// The imported grants were bound to connections that no longer exist (design #291
 	// §3c): every live grant is revoked on import, the same way a restart ends them.

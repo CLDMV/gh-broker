@@ -46,6 +46,7 @@ import type { InstallArgs } from "./install-args.ts";
 import { NPM_SCOPE } from "./install-args.ts";
 import { assertAgentName, DEFAULT_LISTEN } from "./agents.ts";
 import { isNpmPackageName } from "../core/config.ts";
+import { argument } from "./clean.ts";
 import { readJsonFile } from "../core/json-file.ts";
 
 /** Each agent user's extra Claude config folders (absolute paths). */
@@ -318,12 +319,15 @@ export async function buildConfig({
 			throw new Error("no GitHub owner configured — pass --owner <org> (repeatable) or --config <file> with an owners block");
 		}
 		const name = (await ask("GitHub owner (user or org) the broker serves, e.g. your-org: ")).trim().toLowerCase();
-		if (!/^[a-z0-9](?:[a-z0-9-]{0,38})$/.test(name)) throw new Error(`"${name}" is not a valid GitHub owner name — or pass --owner <org>`);
+		if (!/^[a-z0-9](?:[a-z0-9-]{0,38})$/.test(name))
+			throw new Error(`"${argument(name)}" is not a valid GitHub owner name — or pass --owner <org>`);
 		owners[name] = { read: `cred:${name}-read`, write: `cred:${name}-write` };
 	}
 	for (const [name, creds] of Object.entries(owners)) {
 		if (typeof creds.read !== "string" || typeof creds.write !== "string") {
-			throw new Error(`owner "${name}" has no credentials — add it with --owner ${name}, or give "read" and "write" cred refs in --config`);
+			throw new Error(
+				`owner "${argument(name)}" has no credentials — add it with --owner ${argument(name)}, or give "read" and "write" cred refs in --config`
+			);
 		}
 	}
 
@@ -412,7 +416,7 @@ export async function planNpm({
 	// Approved unscoped names: the flags' list, else what is already configured.
 	const packages = opts.npmPackages.length ? opts.npmPackages : (merged.npm?.packages ?? []);
 	for (const p of packages)
-		if (!isNpmPackageName(p)) throw new Error(`npm package name must be a lowercase unscoped npm name like "example-pkg", got "${p}"`);
+		if (!isNpmPackageName(p)) throw new Error(`npm package name must be a lowercase unscoped npm name like "example-pkg"`);
 	let scopes = opts.npmScopes.length ? opts.npmScopes : merged.npm?.scopes;
 	if (!scopes?.length && !packages.length) {
 		// The @<first owner> default only applies when neither scopes nor packages are set.
@@ -424,7 +428,7 @@ export async function planNpm({
 			.map((s) => s.trim())
 			.filter(Boolean);
 	}
-	for (const s of scopes ?? []) if (!NPM_SCOPE.test(s)) throw new Error(`npm scope must be a lowercase npm scope like "@acme", got "${s}"`);
+	for (const s of scopes ?? []) if (!NPM_SCOPE.test(s)) throw new Error(`npm scope must be a lowercase npm scope like "@acme"`);
 	// The all-packages grant: the flag wins; with neither flag the saved setting stays.
 	const packagesAll = opts.npmPackagesAll === true || (opts.npmPackagesAll === undefined && merged.npm?.tokenPackagesAll === true);
 	const npm: Partial<NpmConfig> = {

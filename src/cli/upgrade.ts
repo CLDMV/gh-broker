@@ -23,7 +23,8 @@
  * must be a real semver, and "already installed" is judged against the DEPLOYED service (a run
  * where npm succeeded but install never did must still install). Every effect is injected.
  */
-import { argument, isPlain } from "../core/plain.ts";
+import { isPlain } from "../core/plain.ts";
+import { argument } from "./clean.ts";
 import { NPM_INSTALL_COMMAND } from "./agents.ts";
 import { envSecretKey, parseArgs, UnknownFlag } from "./install-args.ts";
 import { parseWait, type ReconnectDeps } from "./reconnect.ts";
@@ -164,41 +165,59 @@ const PRINT_SWITCHES = new Set([
 	"-y"
 ]);
 
-/** Install flags that carry a name, a path, a number or a URL without a login, never a token: they and their value may be printed in a step. */
-const PRINT_VALUES = new Set([
-	"--agent-user",
-	"--app-id",
-	"--app-private-key",
-	"--claude-config",
-	"--config",
+/** A folder or file given as an absolute path of ordinary characters. */
+const PLAIN_PATH = /^\/[A-Za-z0-9_./-]{1,200}$/;
+/** An agent name as the installer takes it: short, with no `=`, `@` or `://`, and nothing but printable characters. */
+const AGENT_VALUE = /^[^=@\p{C}]{1,32}$/u;
+
+/**
+ * The install flags whose value may be printed in a step, each with the check the value has to
+ * pass. Every other flag with a value (URLs, owners, orgs, credential pairs, free text) is left out.
+ */
+const PRINT_VALUES: Record<string, (v: string) => boolean> = {
+	"--agent-user": (v) => AGENT_VALUE.test(v),
+	"--claude-config": (v) => {
+		const colon = v.indexOf(":");
+		return colon > 0 && AGENT_VALUE.test(v.slice(0, colon)) && PLAIN_PATH.test(v.slice(colon + 1));
+	},
+	"--secrets-provider": (v) => v === "systemd-creds" || v === "file",
+	"--secrets-file": (v) => PLAIN_PATH.test(v),
+	"--secrets-path": (v) => PLAIN_PATH.test(v),
+	"--config": (v) => PLAIN_PATH.test(v),
+	"--ghcr-drop-dir": (v) => PLAIN_PATH.test(v),
+	"--npm-token-days": (v) => /^[0-9]{1,3}$/.test(v),
+	"--app-id": (v) => /^[0-9]{1,15}$/.test(v),
+	"--ghcr-max-archive-bytes": (v) => /^[0-9]{1,16}$/.test(v)
+};
+
+/** The install flags this release knows, which only take their value as the next word (never `--flag=value`). */
+const KNOWN_FLAGS = new Set([
+	...PRINT_SWITCHES,
+	...Object.keys(PRINT_VALUES),
+	"--secret",
+	"--owner",
 	"--default-owner",
-	"--ghcr-drop-dir",
-	"--ghcr-image",
-	"--ghcr-max-archive-bytes",
-	"--ghcr-owner",
-	"--ghcr-username",
 	"--installation-id",
 	"--listen",
-	"--npm-org",
-	"--npm-package",
+	"--upstream",
 	"--npm-registry",
 	"--npm-scope",
-	"--npm-token-days",
-	"--owner",
-	"--secrets-file",
-	"--secrets-path",
-	"--secrets-provider",
-	"--upstream"
+	"--npm-package",
+	"--npm-org",
+	"--app-private-key",
+	"--ghcr-owner",
+	"--ghcr-username",
+	"--ghcr-image"
 ]);
 
 /** A credential name as printed: itself when plain and short, else a name that is not shown. */
 const credLabel = (name: string): string => (name.length > 0 && name.length <= 64 && isPlain(name) ? name : "(name not shown)");
 
 /**
- * The install flags as they may be printed: only the flags of a fixed list that carry nothing
- * secret, with their values. A value given with `--secret`, and every other flag (a pass-through
- * `--flag=value` this release doesn't know, a single-dash flag), is left out; `notes` says what was
- * left out and how to give it again.
+ * The install flags as they may be printed in a step: switches, and the flags of PRINT_VALUES whose
+ * value passed its check, in the `--flag value` form only. Everything else is left out: a value
+ * given with `--secret`, every `--flag=value`, a flag this release doesn't list, every URL. `notes`
+ * names what was left out, so the person adds it again, and how to give a token again.
  */
 export function printableFlags(flags: string[]): { flags: string[]; notes: string[] } {
 	const kept: string[] = [];
@@ -216,20 +235,21 @@ export function printableFlags(flags: string[]): { flags: string[]; notes: strin
 			i++;
 		} else if (f.startsWith("--secret=")) addName(f.slice("--secret=".length));
 		else if (PRINT_SWITCHES.has(f)) kept.push(f);
-		else if (PRINT_VALUES.has(f) && i + 1 < flags.length) kept.push(f, flags[++i]!);
-		else if (PRINT_VALUES.has(f.slice(0, Math.max(f.indexOf("="), 0)))) kept.push(f);
-		else others.push(argument(f));
+		else if (Object.hasOwn(PRINT_VALUES, f) && i + 1 < flags.length && PRINT_VALUES[f]!(flags[i + 1]!)) kept.push(f, flags[++i]!);
+		else {
+			others.push(argument(f));
+			// the value that follows a bare flag goes with it
+			if (KNOWN_FLAGS.has(f) && !f.includes("=") && i + 1 < flags.length && !PRINT_SWITCHES.has(f)) i++;
+		}
 	}
 	for (const name of names) {
 		const label = credLabel(name);
+		const key = label === "(name not shown)" ? "GH_BROKER_SECRET_<NAME>" : envSecretKey(label);
 		notes.push(
-			label === "(name not shown)"
-				? "the value of a --secret is not shown, and the stored token stays as it is until you give it again: set GH_BROKER_SECRET_<NAME> and run the step as `sudo --preserve-env=GH_BROKER_SECRET_<NAME> gh-broker install ...`, or add --secrets-file <file>"
-				: `the value of --secret for ${label} is not shown, and the stored token stays as it is until you give it again: set ${envSecretKey(label)} and run the step as \`sudo --preserve-env=${envSecretKey(label)} gh-broker install ...\`, or add --secrets-file <file>`
+			`the value of ${label === "(name not shown)" ? "a --secret" : `--secret for ${label}`} is not shown, and the stored token stays as it is until you give it again: export ${key} and run the step as \`sudo --preserve-env=${key} gh-broker install ...\`, or add --secrets-file <file> (use that if sudo refuses --preserve-env)`
 		);
 	}
-	if (others.length)
-		notes.push(`flags left out of the step because this version doesn't list them as safe to print: ${[...new Set(others)].join(", ")}`);
+	if (others.length) notes.push(`flags left out of the step, add them again: ${[...new Set(others)].join(", ")}`);
 	return { flags: kept, notes };
 }
 
@@ -294,6 +314,8 @@ export function upgradeCommand(rest: string[], config: ConfigLayer, d: UpgradeDe
 				const unknown = err instanceof UnknownFlag ? err.flag : undefined;
 				if (!unknown || !pending.includes(unknown)) throw new Error(`install flags: ${(err as Error).message}`, { cause: err });
 				const name = unknown.includes("=") ? unknown.slice(0, unknown.indexOf("=")) : unknown;
+				if (unknown.includes("=") && KNOWN_FLAGS.has(name))
+					throw new Error(`${argument(unknown)} takes its value as the next word, not as ${argument(unknown)}=<value>`, { cause: err });
 				const near = nearOwnFlag(name);
 				if (near) throw new Error(`unknown flag: ${argument(unknown)} — did you mean ${near}?`, { cause: err });
 				if (!unknown.includes("="))
@@ -305,7 +327,7 @@ export function upgradeCommand(rest: string[], config: ConfigLayer, d: UpgradeDe
 	const installArgs = validated();
 	if (installArgs.positional.length)
 		throw new Error(
-			`upgrade takes only flags — "${installArgs.positional.map(argument).join(" ")}" would be an install argument; pass --agent-user <name> instead`
+			`upgrade takes only flags — "${installArgs.positional.map((w) => argument(w)).join(" ")}" would be an install argument; pass --agent-user <name> instead`
 		);
 	const target = args.version ?? d.latestVersion() ?? "latest";
 	const installed = d.installedVersion();

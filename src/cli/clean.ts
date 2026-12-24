@@ -15,7 +15,7 @@
 
 import { basename } from "node:path";
 import { getSystemErrorMap } from "node:util";
-import { argument, isPlain } from "../core/plain.ts";
+import { isPlain } from "../core/plain.ts";
 import type { McpEntry } from "./mcp-config.ts";
 
 declare const checked: unique symbol;
@@ -67,7 +67,28 @@ export const shown = (s: string = ""): Line => (isPlain(s) && s.length <= MAX_SH
 /** What the operator typed on this command line, cleaned. */
 export const typed = (s: string): Line => clean(s) as Line;
 
-/** A command-line argument as it may be printed (see `argument`): a flag by its name up to `=`, a plain word, else "(argument not shown)". */
+/** What is printed in place of a command-line argument that is not shown. */
+export const ARGUMENT_NOT_SHOWN = "(argument not shown)";
+
+/**
+ * How a typed command-line argument is printed, decided here and nowhere else.
+ * A flag (it starts with `-`) is named by what comes before its first `=`, and only when that is
+ * `--` and lowercase letters and hyphens; its value is never printed, in either form, and a flag
+ * of any other shape is not shown. A plain word is quoted as typed with control characters
+ * blanked, except that a word with `://` or `@` in it is not shown, and a word with an `=` is
+ * shown only up to the `=`, and only when that part is one of `known` (a credential name).
+ * Values of options and pairs, including the ones given with `=`, are never passed here as words.
+ */
+export function argument(arg: string, known: readonly string[] = []): string {
+	const eq = arg.indexOf("=");
+	const head = eq >= 0 ? arg.slice(0, eq) : arg;
+	if (arg.startsWith("-")) return /^--[a-z]+(?:-[a-z]+)*$/.test(head) ? head : ARGUMENT_NOT_SHOWN;
+	if (arg === "" || arg.includes("://") || arg.includes("@")) return ARGUMENT_NOT_SHOWN;
+	if (eq >= 0) return known.includes(head) ? head : ARGUMENT_NOT_SHOWN;
+	return clean(arg);
+}
+
+/** {@link argument} as a {@link Line}, for the agent commands. */
 export const arg = (s: string): Line => argument(s) as Line;
 
 /** Lines joined with a comma. */
