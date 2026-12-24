@@ -7830,8 +7830,12 @@ export class ScrubService implements ScrubVerbs {
 					(err) => `the onboarding run could not be read (${err})`
 				)
 			: false;
-		const dispatchPhase = dispatchRefusal(entry, scope.chain.phase, onboarded);
-		if (dispatchPhase !== undefined) throw new ScrubRefusal(dispatchPhase, { scrub: context });
+		// Asked here and again before the dispatch is spent, as the phase can move while the reads run.
+		const requireEntryPhase = (chain: ChainRecord, at: ScrubAudit): void => {
+			const why = dispatchRefusal(entry, chain.phase, onboarded);
+			if (why !== undefined) throw new ScrubRefusal(why, { scrub: at });
+		};
+		requireEntryPhase(scope.chain, context);
 		this.requireCreateDone(scope, context);
 		// The target repo: a "<session>" entry dispatches the session repo itself; a fixed
 		// entry dispatches the org repo the config names.
@@ -7888,7 +7892,7 @@ export class ScrubService implements ScrubVerbs {
 		// The budget is spent BEFORE the dispatch, under the usual refund rules: a retry
 		// loop that never pays would hammer real org runs for free (each dispatch is a
 		// genuine workflow run on the org's repo).
-		const spentSession = await this.spendInAction(scope, caller, action, context, tokenHash, "dispatches");
+		const spentSession = await this.spendInAction(scope, caller, action, context, tokenHash, "dispatches", requireEntryPhase);
 		await this.pacer.acquire();
 		let runId: number | null;
 		try {
@@ -8358,16 +8362,20 @@ export class ScrubService implements ScrubVerbs {
 	private async spendInAction(
 		scope: { scrub: ScrubRecord; chain: ChainRecord; session: SessionRecord },
 		caller: Caller,
-		action: string,
+		action: ActionName,
 		context: ScrubAudit,
 		tokenHash: string,
-		budget: string
+		budget: string,
+		// root's waive can move the phase while the call reads. dispatch brings its own check: its phase is its config entry's.
+		phaseCheck = (chain: ChainRecord, at: ScrubAudit): void =>
+			this.requirePhase(action, chain, at, ". Nothing was sent to GitHub by this call.")
 	): Promise<SessionRecord> {
 		return this.store.run(() => {
 			const state = this.mustRead();
 			const scope2 = this.resolveStartedScope(state, caller, action, scope, "Nothing was sent to GitHub by this call.");
 			const sectionContext: ScrubAudit = { ...context, scrubId: scope2.scrub.scrubId };
 			this.requireToken(scope2, tokenHash, sectionContext);
+			phaseCheck(scope2.chain, sectionContext);
 			const spentSession = this.spendBudget(scope2.session, budget, sectionContext);
 			const sessions = scope2.chain.sessions.map((s) => (s === scope2.session ? spentSession : s));
 			this.writeChain(state, scope2.scrub.scrubId, { ...scope2.chain, sessions });
