@@ -26,7 +26,7 @@ const ANY: ChainPhase[] = PHASE_LIST;
 
 /** The phases each action runs in, as the service enforces them. */
 export const PHASES: Record<string, ChainPhase[]> = {
-	settings_snapshot: ["snapshotted", "moved-out"],
+	settings_snapshot: ["open", "snapshotted", "moved-out"],
 	holding_labels: ["snapshotted"],
 	issue_transfer_out: ["snapshotted", "moved-out"],
 	abort: ["snapshotted", "moved-out"],
@@ -39,11 +39,11 @@ export const PHASES: Record<string, ChainPhase[]> = {
 	placeholder_delete: ["created"],
 	comment_rebuild: ["created", "walked"],
 	relink: ["created", "walked"],
-	holding_delete: ["created", "walked"],
+	holding_delete: ["created", "walked", "restored", "actions-on"],
 	issue_edit: ["walked"],
 	settings_restore: ["created", "walked", "restored", "actions-on"],
 	secret_access: ["walked", "restored", "actions-on"],
-	dispatch: ["walked", "actions-on"],
+	dispatch: ["walked", "restored", "actions-on"],
 	restore_waive: ["walked", "restored", "actions-on"],
 	settings_diff: ["restored", "actions-on", "finished"],
 	finish: ["actions-on"],
@@ -80,7 +80,8 @@ export const BUDGET: Record<string, string | null> = {
 
 /** The refusal words, from the service's own checks. */
 export const WORDS: Partial<Record<string, (p: ChainPhase) => string>> = {
-	settings_snapshot: (p) => `the snapshot can be retaken in the snapshotted or moved-out phase (the chain is ${p})`,
+	settings_snapshot: (p) =>
+		`the snapshot can be taken in the open phase (when none exists yet) and retaken in the snapshotted or moved-out phase (the chain is ${p})`,
 	holding_labels: (p) => `holding_labels runs in the snapshotted phase (the chain is ${p})`,
 	issue_transfer_out: (p) => `issues transfer out in the snapshotted or moved-out phase (the chain is ${p})`,
 	abort: (p) => `abort runs before any delete is attempted (the chain is ${p})`,
@@ -93,7 +94,7 @@ export const WORDS: Partial<Record<string, (p: ChainPhase) => string>> = {
 	placeholder_delete: (p) => `placeholder_delete runs in the created phase (the chain is ${p})`,
 	comment_rebuild: (p) => `comment_rebuild runs in the created or walked phase (the chain is ${p})`,
 	relink: (p) => `relink runs in the created or walked phase (the chain is ${p})`,
-	holding_delete: (p) => `holding_delete runs in the created or walked phase (the chain is ${p})`,
+	holding_delete: (p) => `holding_delete runs in the created, walked, restored or actions-on phase (the chain is ${p})`,
 	issue_edit: (p) => `issue_edit runs once the walk is done (the chain is ${p})`,
 	settings_restore: (p) => `settings_restore runs in the created, walked, restored or actions-on phase (the chain is ${p})`,
 	secret_access: (p) => `secret_access runs from the walked phase on (the chain is ${p})`,
