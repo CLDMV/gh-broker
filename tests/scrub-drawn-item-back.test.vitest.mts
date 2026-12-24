@@ -136,3 +136,41 @@ describe("a drawn item whose session ends before anything is sent or recorded", 
 		expect(item(h).status).toBe("drawn");
 	});
 });
+
+/** A second ready item, so that canceling the first doesn't end the grant. */
+const withSecond = (h: Harness): void => {
+	const state = h.readState();
+	const [grant] = state.grants;
+	const items = [...grant!.items, { ...grant!.items[0]!, id: 12, name: "example-org/clean" }];
+	h.store.write({ ...state, grants: [{ ...grant!, items }] });
+};
+
+const cancel = (h: Harness, items?: string[]) =>
+	h.call({ action: "batch_cancel", grantId: "grant-1", session: "sess-1", scrubToken: "tok-1", ...(items ? { items } : {}) }) as Promise<{
+		note?: string;
+	}>;
+
+describe("a batch_cancel while the item is being drawn", () => {
+	it.each(steps)("$step: a cancel of one item during its draw is kept", async ({ make }) => {
+		let answer: { note?: string } | undefined;
+		const h = make(async (at) => {
+			answer = await cancel(at, ["example-org/repo"]);
+			await close(at);
+		});
+		withSecond(h);
+		await expect(h.call(draw)).rejects.toThrow(/closed or ran out while the call ran/);
+		expect(answer?.note).toMatch(/already being drawn: example-org\/repo\..*not put back to ready/);
+		expect(h.readState().grants![0]!.items.map((i) => i.status)).toEqual(["drawn", "ready"]);
+		expect(h.github.repoDelete).not.toHaveBeenCalled();
+	});
+
+	it.each(steps)("$step: a cancel of the whole grant leaves the item used up", async ({ make }) => {
+		const h = make(async (at) => {
+			await cancel(at);
+			await close(at);
+		});
+		withSecond(h);
+		await expect(h.call(draw)).rejects.toThrow(/closed or ran out while the call ran/);
+		expect(h.readState().grants![0]!.items.map((i) => i.status)).toEqual(["drawn", "dropped"]);
+	});
+});
