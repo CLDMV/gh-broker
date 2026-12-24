@@ -23,7 +23,7 @@
 
 import { createHash } from "node:crypto";
 import { STEP_SECONDS } from "@cldmv/lib-otp";
-import { SCRUB_DEFAULTS } from "../core/config.ts";
+import { PACKAGE_NAME_MAX, SCRUB_DEFAULTS } from "../core/config.ts";
 import type { ChainRecord, DestructionSet, ScrubState, ScrubReservation, SessionRecord } from "./types.ts";
 import { keysOf } from "./narrow.ts";
 
@@ -321,9 +321,6 @@ export const SESSION_RE = /^[A-Za-z0-9._-]{1,64}$/;
  */
 export const PACKAGE_NAME_RE = /^(@[a-z0-9-~][a-z0-9-._~]*\/)?[a-z0-9-~][a-z0-9-._~]*$/;
 
-/** npm's limit on a package name's length, scope included. */
-export const PACKAGE_NAME_MAX = 214;
-
 /** Whether `name` is a package name reserve accepts: npm's grammar and length limit. */
 export const isPackageName = (name: string): boolean => name.length <= PACKAGE_NAME_MAX && PACKAGE_NAME_RE.test(name);
 
@@ -453,7 +450,8 @@ function quoteName(name: string): string {
  */
 export function packageList(packages: string[] | undefined): string {
 	if (!packages || packages.length === 0) return "none";
-	return packages.map((p) => (isPackageName(p) ? p : quoteName(p))).join(", ");
+	// A package really called "none" must not read as the empty list.
+	return packages.map((p) => (isPackageName(p) && p !== "none" ? p : quoteName(p))).join(", ");
 }
 
 /** The expiry shown to the user, in Pacific time with the zone abbreviation (design #291 §3b, R1). */
@@ -530,7 +528,10 @@ export function reserveResult(input: {
 	const kind = reservation.kind.toUpperCase();
 	const line1 = `SCRUB ${kind} ${identity.fullName} (id ${identity.id}) — reservation ${reservation.id} — session ${reservation.session} (self-reported), connection ${shortConnection(reservation.connectionId)}`;
 	const openLine = reservation.kind === "open" ? " point of no return: the first issue transfer out. Abort renumbers returned issues." : "";
-	const acked = reservation.kind === "npm_ack" ? `npm packages acknowledged: ${packageList(reservation.packages)}. ` : "";
+	const acked =
+		reservation.kind === "npm_ack"
+			? `npm packages acknowledged (${reservation.packages.length}): ${packageList(reservation.packages)}. `
+			: "";
 	const line2 = `${acked}${destructionSummary(reservation.destructionSet)}${openLine}`;
 	const line3 = `Give ONE code from the gh-broker SCRUB authenticator entry, only in reply to this call, before ${pacificStamp(reservation.expiresAt)}.`;
 	detail.repo = identity.fullName;

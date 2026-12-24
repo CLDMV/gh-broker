@@ -84,7 +84,7 @@ import {
 	reserveResult,
 	SESSION_RE,
 	isPackageName,
-	PACKAGE_NAME_MAX,
+	packageList,
 	sessionIsLive,
 	sessionLengthSeconds,
 	sessionLiveUntil,
@@ -92,6 +92,7 @@ import {
 	type ScrubLimits,
 	walkComplete
 } from "./reservations.ts";
+import { PACKAGE_NAME_MAX } from "../core/config.ts";
 import { answerStatus, errMessage, errStatus, isRecord, isRecordArray } from "./narrow.ts";
 
 /**
@@ -1276,7 +1277,7 @@ export class ScrubService implements ScrubVerbs {
 			const bad = packages.filter((p) => !isPackageName(p));
 			if (bad.length > 0)
 				throw new ScrubRefusal(
-					`the package names must match npm's package-name grammar and be at most ${PACKAGE_NAME_MAX} characters (bad: ${bad.join(", ")})`,
+					`the package names must match npm's package-name grammar and be at most ${PACKAGE_NAME_MAX} characters (bad: ${packageList(bad)})`,
 					{
 						scrub: { action: "reserve", target: fullName }
 					}
@@ -1490,7 +1491,7 @@ export class ScrubService implements ScrubVerbs {
 				const bad = rawPackages.filter((x) => !isPackageName(String(x)));
 				if (bad.length > 0)
 					throw new ScrubRefusal(
-						`items[${i}]'s package names must match npm's package-name grammar and be at most ${PACKAGE_NAME_MAX} characters (bad: ${bad.join(", ")})`,
+						`items[${i}]'s package names must match npm's package-name grammar and be at most ${PACKAGE_NAME_MAX} characters (bad: ${packageList(bad.map(String))})`,
 						{
 							scrub: { action: "reserve" }
 						}

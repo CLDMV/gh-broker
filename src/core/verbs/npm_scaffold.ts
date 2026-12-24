@@ -16,6 +16,7 @@
 import type { Octokit } from "@octokit/core";
 import { NpmOtpRequired, type NpmRegistry } from "./npm-registry.ts";
 import { buildTarball, tarballDigests } from "./npm-tarball.ts";
+import { PACKAGE_NAME_MAX } from "../config.ts";
 
 /**
  * Custom verb: npm_scaffold — create a new npm package and register its GitHub Actions
@@ -219,7 +220,7 @@ function validate(input: unknown): ValidInput {
 	if (unknown.length) fail(`unknown argument(s): ${unknown.join(", ")} — expected ${[...INPUT_KEYS].join(", ")}`);
 	if (typeof a.owner !== "string" || !/^[A-Za-z0-9-]+$/.test(a.owner)) fail('"owner" must be a GitHub owner name');
 	if (typeof a.repo !== "string" || !/^[A-Za-z0-9._-]+$/.test(a.repo)) fail('"repo" must be a repository name');
-	if (typeof a.package !== "string" || a.package.length > 214 || !PACKAGE_NAME.test(a.package))
+	if (typeof a.package !== "string" || a.package.length > PACKAGE_NAME_MAX || !PACKAGE_NAME.test(a.package))
 		fail('"package" must be a lowercase npm package name, scoped like "@cldmv/new-thing" or unscoped like "polyfillme"');
 	// Never echo the value: it is a live credential.
 	if (typeof a.npm_otp !== "string" || !/^[0-9]{6,8}$/.test(a.npm_otp))
