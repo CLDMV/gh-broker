@@ -29,7 +29,6 @@ import {
 	readSync,
 	closeSync,
 	fstatSync,
-	statSync,
 	constants
 } from "node:fs";
 import { join, dirname } from "node:path";
@@ -199,7 +198,7 @@ export function writeCredsDropin(names: string[], credsDir: string, unitName = "
 	const file = join(dir, "creds.conf");
 	const place = resolveWriteTarget(file);
 	// A link to /dev/null masks a drop-in, and a rename would replace the device itself.
-	const there = statSync(place, { throwIfNoEntry: false });
+	const there = lstatSync(place, { throwIfNoEntry: false });
 	if (there && !there.isFile()) throw new Error(`${file} means ${place}, which isn't a file; nothing was written there.`);
 	writeFileFollowingLink(file, lines.join("\n"), { mode: 0o644 }, { place });
 	run("systemctl", ["daemon-reload"]);

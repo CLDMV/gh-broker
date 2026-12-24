@@ -44,12 +44,19 @@ vi.mock("node:fs", async (importOriginal) => {
 			if (st && String(at(a[0])).includes("creds-dropin-tests")) st.uid = 0;
 			return st;
 		};
+	// Nothing may be written in /dev, whatever the code under test does.
+	const notDev = (p: string): void => {
+		if (p.startsWith("/dev/")) throw new Error(`the test refused a write to ${p}`);
+	};
 	const hooked: Record<string, unknown> = {
 		existsSync: redirect(real.existsSync),
 		mkdirSync: redirect(real.mkdirSync),
 		chmodSync: redirect(real.chmodSync),
 		chownSync: () => {},
-		openSync: redirect(real.openSync),
+		openSync: (p: string, flags: unknown, mode?: never) => {
+			if (flags !== "r") notDev(at(p));
+			return real.openSync(at(p), flags as never, mode);
+		},
 		rmSync: redirect(real.rmSync),
 		readlinkSync: redirect(real.readlinkSync),
 		lstatSync: redirect(real.lstatSync),
@@ -57,6 +64,7 @@ vi.mock("node:fs", async (importOriginal) => {
 		realpathSync: Object.assign(redirect(real.realpathSync), { native: redirect(real.realpathSync.native) }),
 		renameSync: (from: string, to: string) => {
 			if (h.stopped) throw new Error("stopped before the rename");
+			notDev(at(to));
 			real.renameSync(at(from), at(to));
 		},
 		// A full disk: part of the text reaches the file, then the write fails, however it is written.
@@ -66,6 +74,7 @@ vi.mock("node:fs", async (importOriginal) => {
 			return noSpace();
 		},
 		writeFileSync: (p: string, data: string, options?: never) => {
+			if (real.existsSync(at(p)) && real.statSync(at(p)).isCharacterDevice()) throw new Error("the test refused a write to a device");
 			if (!h.full) return real.writeFileSync(at(p), data, options);
 			real.writeFileSync(at(p), data.slice(0, 3), options);
 			return noSpace();
@@ -155,10 +164,9 @@ describe("writing the credentials drop-in", () => {
 	it("writes nothing through a link to something that isn't a file", () => {
 		real.mkdirSync(folder, { recursive: true, mode: 0o755 });
 		real.chmodSync(folder, 0o755);
-		const target = join(h.etc, "not-a-file");
-		real.mkdirSync(target);
-		real.symlinkSync(target, file);
-		expect(write).toThrow(`${UNIT_FILE} means ${real.realpathSync(target)}, which isn't a file; nothing was written there.`);
+		real.symlinkSync("/dev/null", file);
+		expect(write).toThrow(`${UNIT_FILE} means /dev/null, which isn't a file; nothing was written there.`);
+		expect(real.statSync("/dev/null").isCharacterDevice()).toBe(true);
 		expect(h.commands).toEqual([]);
 	});
 });
