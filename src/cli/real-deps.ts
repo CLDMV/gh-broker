@@ -30,7 +30,7 @@ import { nodeFloorMin, NODE_LINK_DIR, type NodeSourceDeps } from "./system.ts";
 import { distBinMember, distTarballName, expectedSha, latestLts, sha256Hex, verifyExtracted, verifyTarball } from "./node-dist.ts";
 import { SEMVER } from "./upgrade.ts";
 import { stateStore, writeFileAtomic, storeSeed } from "./otp.ts";
-import { fsyncPath, renameSynced, writeFileFollowingLink } from "../write-all.ts";
+import { fsyncPath, renameSynced, resolveWriteTarget, writeFileFollowingLink } from "../write-all.ts";
 import { ensureStoreDirs, readScrubFile } from "../scrub/store.ts";
 import { writeScrubFile } from "./scrub.ts";
 import { pinner, readOwnedFile, scanConfigFolders, sessionConfigFolders } from "./mcp-config.ts";
@@ -304,14 +304,16 @@ export function realDeps(): CliDeps {
 		storeSeed: (cfg, name, seed) => {
 			const secrets = cfg.secrets?.path || process.env.GH_BROKER_SECRETS || join(configDir(), "secrets.json");
 			const gid = requireGid(SVC);
+			// One place per run: read from it and write to it, and the write only compares before its rename.
+			const place = cfg.secrets?.provider === "file" ? resolveWriteTarget(secrets) : undefined;
 			return storeSeed({
 				config: cfg,
 				name,
 				seed,
 				paths: { secrets, credsDir: join(dirname(configPath()), "creds") },
 				io: {
-					readSecretsFile,
-					writeSecretsFile: (p, v) => writeSecretsFile(p, v, { gid }),
+					readSecretsFile: (p) => readSecretsFile(place ?? p),
+					writeSecretsFile: (p, v) => writeSecretsFile(p, v, { gid }, place === undefined ? {} : { place }),
 					removeFile: (f) => rmSync(f, { force: true }),
 					// The new .cred is on disk before it replaces the old one, and the folder is synced after.
 					encrypt: (n, v, f) => {
