@@ -377,6 +377,8 @@ interface Row {
 	calls: Array<Record<string, unknown>>;
 	/** Why the register never refuses this action. Only an action with a reason here is free. */
 	free?: string;
+	/** A call of this action the register never refuses, and why. */
+	open?: { args: Record<string, unknown>; free: string };
 }
 
 const on = (chain: ChainRecord, over: Partial<ScrubState> = {}): (() => ScrubState) => {
@@ -456,7 +458,11 @@ const TABLE: Record<string, Row> = {
 			{ kind: "delete", ...reserveArgs },
 			{ kind: "npm_ack", packages: ["@example-org/pkg"], ...reserveArgs },
 			{ kind: "batch", step: "delete", scrubId: "scrub-1", session: "sess-1", items: [{ owner: "example-org", repo: "repo" }] }
-		]
+		],
+		open: {
+			args: { kind: "open", scrubId: "scrub-1", budgets: { transfersOut: 5 }, continuation: true, ...reserveArgs },
+			free: "it saves the reservation alone; its session_open is what is refused while an action runs"
+		}
 	},
 	npm_ack: {
 		hold: {
@@ -516,6 +522,8 @@ describe("one action at a time per repo (#440)", () => {
 		const rank = (action: string, row: Row): number => (action === name ? 0 : row.free ? 2 : 1);
 		const rows = Object.entries(TABLE).sort((a, b) => rank(...a) - rank(...b));
 		for (const [action, row] of rows) {
+			// Its repeat clears the reservation, so it has its own test below.
+			if (name === "session_open" && action === "session_open") continue;
 			for (const args of row.calls) {
 				prepare(h, action);
 				const file = readFileSync(h.statePath, "utf8");
@@ -529,12 +537,7 @@ describe("one action at a time per repo (#440)", () => {
 					if (action === "cancel" || action === "batch_cancel") expect(outcome, `${action} during ${name}`).toBe("ran");
 					continue;
 				}
-				const expected =
-					name === "session_open" && action === "session_open"
-						? /already spent/
-						: name === "session_open" && BY_SESSION.includes(action)
-							? /no live session/
-							: IN_FLIGHT;
+				const expected = name === "session_open" && BY_SESSION.includes(action) ? /no live session/ : IN_FLIGHT;
 				expect(outcome, `${action} during ${name}`).toMatch(expected);
 				expect(h.githubCalls(), `${action} during ${name} reached GitHub`).toBe(calls);
 				expect(readFileSync(h.statePath, "utf8"), `${action} during ${name} changed the file`).toBe(file);
@@ -543,6 +546,34 @@ describe("one action at a time per repo (#440)", () => {
 		open.release("error");
 		await open.running.catch(() => undefined);
 		expect(h.held()).toBe(0);
+	});
+
+	it("a repeated session_open answers already spent, takes the reservation off and the open goes through", async () => {
+		const hold = TABLE.session_open!.hold!;
+		const h = harness(hold.state());
+		const open = await h.start({ action: "session_open", ...hold.args }, "readSnapshot");
+		const chains = JSON.stringify(h.readState().scrubs);
+		const calls = h.githubCalls();
+		await expect(h.call({ action: "session_open", ...hold.args })).rejects.toThrow(/already spent/);
+		expect(h.githubCalls()).toBe(calls);
+		expect(JSON.stringify(h.readState().scrubs)).toBe(chains);
+		expect(h.readState().reservation).toBeNull();
+		open.release("end");
+		await open.running;
+		expect(h.chain().sessions).toHaveLength(1);
+		expect(h.chain().phase).toBe("snapshotted");
+		expect(h.held()).toBe(0);
+	});
+
+	it("a reserve of kind open goes through while an action runs", async () => {
+		const open = TABLE.reserve!.open!;
+		expect(open.free).not.toBe("");
+		const h = harness(on(chainOf())());
+		const held = await h.start({ action: "settings_snapshot" }, "readSnapshot");
+		await h.call({ action: "reserve", ...open.args });
+		expect(h.readState().reservation?.kind).toBe("open");
+		held.release("end");
+		await held.running;
 	});
 
 	it.each(HOLDERS)("%s: another repo goes through, and the repo is free after an error and after the end", async (name, hold) => {
@@ -813,7 +844,9 @@ type Moved =
 	/** It saves nothing of the chain after its first section. */
 	| "keeps"
 	/** From this call on the write is under way: the chain ends as if nothing had moved. */
-	| { from: string }
+	| { from: string; refusal?: RegExp }
+	/** Nothing is saved at any wait, and the call says why in these words. */
+	| { never: RegExp }
 	/** Either as it was left or as if nothing had moved. */
 	| "either"
 	| "create";
@@ -837,10 +870,10 @@ const MOVED: Record<string, Moved> = {
 	secret_access: { from: "grantOrgSecretRepo#1" },
 	dispatch: { from: "dispatchWorkflow#1" },
 	finish: "never",
-	repo_delete: { from: "identity#1" },
-	npm_ack: { from: "destructionSet#1" },
+	repo_delete: { from: "repoDelete#1", refusal: /closed or ran out/ },
+	npm_ack: { never: /closed or ran out/ },
 	session_open: { from: "identity#1" },
-	batch_draw: { from: "identity#2" },
+	batch_draw: { from: "repoDelete#1", refusal: /nothing was saved|closed or ran out/ },
 	reserve: "either"
 };
 
@@ -929,6 +962,20 @@ const comparable = (chain: ChainRecord | undefined): unknown => {
 	return rest;
 };
 
+type Budgets = { declared: Record<string, number>; remaining: Record<string, number> };
+
+/** The budgets of the session every holder here starts in. */
+const budgetsOf = (chain: ChainRecord | undefined): Budgets | undefined => {
+	const own = chain?.sessions.find((s) => s.openedAt === iso(T0));
+	return own ? ({ declared: own.declared, remaining: own.remaining } as Budgets) : undefined;
+};
+
+/** Nothing was spent after `left`; an op that was not sent may have come back. */
+const unspent = (now: Budgets | undefined, left: Budgets | undefined, label: string): void => {
+	expect(now?.declared, label).toEqual(left?.declared);
+	for (const [name, n] of Object.entries(left?.remaining ?? {})) expect([n, n + 1], `${label} (${name})`).toContain(now?.remaining[name]);
+};
+
 /** A run of `name` parked at `at`, ready for the state to be changed under it. */
 const parked = async (name: string, hold: Holder, at: string) => {
 	const h = harness(twoChains(hold));
@@ -949,7 +996,7 @@ const undisturbed = async (name: string, hold: Holder) => {
 	prime(h, name);
 	// Some holders end in a refusal of their own past the wait; what they saved is compared all the same.
 	await h.call({ action: name, ...hold.args }).catch(() => undefined);
-	return { calls: callsOf(h), x: h.chainAt(11) };
+	return { calls: callsOf(h), x: h.chainAt(11), budgets: budgetsOf(h.chainAt(11)) };
 };
 
 const setY = (h: Harness, live: boolean): void => {
@@ -976,6 +1023,7 @@ describe("an action's saves go to the chain it started on, never to another (#44
 			setY(h, true);
 			const y = JSON.stringify(h.chainAt(12));
 			const left = comparable(h.chainAt(11));
+			const leftBudgets = budgetsOf(h.chainAt(11));
 			release();
 			const outcome = await running;
 			const label = `${name} at ${at}: ${outcome}`;
@@ -983,22 +1031,35 @@ describe("an action's saves go to the chain it started on, never to another (#44
 			for (const [method, mock] of Object.entries(h.mocks))
 				expect(JSON.stringify(mock.mock.calls), `${label} (${method})`).not.toContain(Y_REPO);
 			const x = comparable(h.chainAt(11));
-			if (moved === "keeps") expect(x, label).toEqual(left);
-			else if (moved === "never") {
+			const spent = budgetsOf(h.chainAt(11));
+			if (moved === "keeps") {
+				expect(x, label).toEqual(left);
+				unspent(spent, leftBudgets, label);
+			} else if (moved === "never") {
 				expect(outcome, label).toMatch(/nothing was saved here/);
 				expect(x, label).toEqual(left);
-			} else if (moved === "either") expect([left, comparable(clean.x)], label).toContainEqual(x);
-			else if (moved === "create") {
+				unspent(spent, leftBudgets, label);
+			} else if (moved === "either") {
+				expect([left, comparable(clean.x)], label).toContainEqual(x);
+				expect(spent, label).toEqual(leftBudgets);
+			} else if (moved === "create") {
 				const chain = h.chainAt(11)!;
 				if (at === "identity#1") expect(x, label).toEqual(left);
 				else {
 					expect(chain.newId, label).toBe(42);
 					expect(chain.phase, label).toBe(at === "setRepoMeta#1" ? "created" : "deleted");
 				}
-			} else if (index >= clean.calls.indexOf(moved.from)) expect(x, label).toEqual(comparable(clean.x));
-			else {
-				expect(outcome, label).toMatch(/nothing was saved/);
+			} else if ("never" in moved) {
+				expect(outcome, label).toMatch(moved.never);
 				expect(x, label).toEqual(left);
+				unspent(spent, leftBudgets, label);
+			} else if (index >= clean.calls.indexOf(moved.from)) {
+				expect(x, label).toEqual(comparable(clean.x));
+				expect(spent, label).toEqual(clean.budgets);
+			} else {
+				expect(outcome, label).toMatch(moved.refusal ?? /nothing was saved/);
+				expect(x, label).toEqual(left);
+				unspent(spent, leftBudgets, label);
 			}
 		}
 	});
@@ -1428,5 +1489,213 @@ describe("a chain replaced while a lookup waits takes nothing (#440)", () => {
 		gate.release();
 		expect(await running).toMatch(refusal);
 		expect(JSON.stringify(h.chainAt(11))).toBe(x);
+	});
+});
+
+/** A live session of another opening on X. */
+const reopened = (h: Harness): void => {
+	const state = h.readState();
+	const scrub = state.scrubs["scrub-1"]!;
+	const chains = scrub.chains.map((c) => (c.oldId === 11 ? { ...c, sessions: [{ ...session(), openedAt: iso(T0 + 1) }] as never } : c));
+	h.write({ ...state, scrubs: { ...state.scrubs, "scrub-1": { ...scrub, chains } } });
+};
+
+const ackArgs = { action: "npm_ack", reservationId: "r-1", session: "sess-1", otp: "123456" };
+const deleteArgs = { action: "repo_delete", reservationId: "r-1", session: "sess-1", otp: "123456" };
+
+describe("a DELETE and an npm ack need the session the call started in (#440)", () => {
+	const needing: Array<[string, () => ScrubState, Record<string, unknown>]> = [
+		["repo_delete", on(chainOf(), { reservation: deleteReservation() as never }), deleteArgs],
+		["a delete draw", on(chainOf(), { grants: [grant("grant-1", "delete")] as never }), { action: "batch_draw", ...drawArgs("grant-1") }],
+		["npm_ack", on(chainOf(), { reservation: ackReservation() as never }), ackArgs],
+		[
+			"an npm_ack draw",
+			on(chainOf(), { grants: [grant("grant-1", "npm_ack" as never)] as never }),
+			{ action: "batch_draw", ...drawArgs("grant-1") }
+		]
+	];
+	const endings: Array<[string, (h: Harness) => unknown]> = [
+		["closed", (h) => h.call({ action: "session_close" })],
+		["run out", (h) => (h.clock.t = T0 + 4_965_001)],
+		["replaced by another", reopened]
+	];
+	const cases = needing.flatMap(([name, state, args]) => endings.map(([how, end]) => [name, how, state, args, end] as const));
+
+	it.each(cases)("%s: the session is %s at a wait, and nothing is sent or recorded", async (name, how, state, args, end) => {
+		const clean = harness(state());
+		await clean.call(args);
+		const calls = callsOf(clean);
+		const before = calls.includes("repoDelete#1") ? calls.slice(0, calls.indexOf("repoDelete#1")) : calls;
+		expect(before.length).toBeGreaterThan(0);
+		for (const at of before) {
+			const h = harness(state());
+			const gate = parkAt(h, at);
+			const running = h.call(args).then(
+				() => "ran",
+				(e: unknown) => (e as Error).message
+			);
+			await gate.entered;
+			await end(h);
+			const checked = h.gate.authorizeOnce.mock.calls.length;
+			gate.release();
+			const label = `${name}, ${how} at ${at}`;
+			expect(await running, label).toMatch(/closed or ran out|expired|no live session|changed while this call ran/);
+			expect(h.mocks.repoDelete, label).not.toHaveBeenCalled();
+			expect(h.chain().delete.attempted, label).toBeNull();
+			expect(h.chain().npmAck, label).toBeNull();
+			// A call refused before its code was checked leaves the code unused.
+			if (checked === 0) expect(h.gate.authorizeOnce, label).not.toHaveBeenCalled();
+		}
+	});
+});
+
+describe("a save goes to the chain found, whatever id the approval carries (#440)", () => {
+	const elsewhere = (h: Harness): void => {
+		h.mocks.identity.mockImplementation(async () => ({ id: 99, fullName: REPO, ownerType: "Organization" }));
+	};
+
+	it("npm_ack", async () => {
+		const h = harness(on(chainOf(), { reservation: { ...ackReservation(), repoId: 99 } as never })());
+		await h.call(ackArgs);
+		expect(h.chain().npmAck).not.toBeNull();
+	});
+
+	it("an npm_ack draw", async () => {
+		const given = grant("grant-1", "npm_ack" as never);
+		const h = harness(on(chainOf(), { grants: [{ ...given, items: [{ ...given.items[0]!, id: 99 }] }] as never })());
+		elsewhere(h);
+		await h.call({ action: "batch_draw", ...drawArgs("grant-1") });
+		expect(h.chain().npmAck).not.toBeNull();
+	});
+
+	it("repo_delete", async () => {
+		const h = harness(on(chainOf(), { reservation: { ...deleteReservation(), repoId: 99 } as never })());
+		elsewhere(h);
+		await h.call(deleteArgs);
+		expect(h.chain().delete.attempted).not.toBeNull();
+		expect(h.chain().delete.confirmed).not.toBeNull();
+		expect(h.chain().phase).toBe("deleted");
+	});
+});
+
+describe("the looks that decide who holds the repo (#440)", () => {
+	it("an action whose first look was refused does not run", async () => {
+		const h = harness(on(chainOf())());
+		const service = h.service as unknown as { resolveActionScope: (...args: unknown[]) => unknown };
+		const look = vi.spyOn(service, "resolveActionScope").mockImplementationOnce(() => {
+			throw new Error("the first look refuses");
+		});
+		await expect(h.call({ action: "settings_snapshot" })).rejects.toThrow("the first look refuses");
+		expect(h.githubCalls()).toBe(0);
+		expect(h.held()).toBe(0);
+		await expect(h.call({ action: "settings_snapshot" })).resolves.toMatchObject({ retaken: true });
+		look.mockRestore();
+	});
+
+	it("a continuation with no chain is refused before anything is read", async () => {
+		const h = harness(stateOf([], { reservation: openReservation(true) as never }));
+		await expect(h.call({ action: "session_open", reservationId: "r-1", session: "sess-1", otp: "123456" })).rejects.toThrow(
+			/a continuation names an existing chain/
+		);
+		expect(h.mocks.identity).not.toHaveBeenCalled();
+		expect(h.gate.authorizeOnce).not.toHaveBeenCalled();
+		expect(h.readState().reservation).toBeNull();
+	});
+
+	it("a draw whose mark could not be saved holds nothing", async () => {
+		const h = harness(on(chainOf(), { grants: [grant("grant-1", "delete")] as never })());
+		const write = h.store.write.bind(h.store);
+		const failing = vi.spyOn(h.store, "write").mockImplementation((state) => {
+			if (state.grants.some((g) => g.items.some((i) => i.status === "drawn"))) throw new Error("disk full");
+			return write(state);
+		});
+		await expect(h.call({ action: "batch_draw", ...drawArgs("grant-1") })).rejects.toThrow(/disk full/);
+		expect(h.held()).toBe(0);
+		expect(h.mocks.repoDelete).not.toHaveBeenCalled();
+		failing.mockRestore();
+	});
+});
+
+describe("each save after a wait asks for the chain it started on (#440)", () => {
+	const replaceX = (h: Harness, over: Record<string, unknown> = { nonce: "nonce-new" }): string => {
+		const state = h.readState();
+		const scrub = state.scrubs["scrub-1"]!;
+		const chains = scrub.chains.map((c) => (c.oldId === 11 ? ({ ...c, ...over } as ChainRecord) : c));
+		h.write({ ...state, scrubs: { ...state.scrubs, "scrub-1": { ...scrub, chains } } });
+		return JSON.stringify(h.chain());
+	};
+	const refundable = (status: number) => Object.assign(new Error("refused upstream"), { status });
+	const back = { action: "issue_transfer_back", originalNumber: 1 };
+
+	it("an npm_ack draw", async () => {
+		const h = harness(on(chainOf(), { grants: [grant("grant-1", "npm_ack" as never)] as never })());
+		const gate = parkAt(h, "npmProvenance#2");
+		const running = h.call({ action: "batch_draw", ...drawArgs("grant-1") }).catch((e: unknown) => (e as Error).message);
+		await gate.entered;
+		const x = replaceX(h);
+		gate.release();
+		expect(await running).toMatch(/not in the moved-out phase anymore/);
+		expect(JSON.stringify(h.chain())).toBe(x);
+	});
+
+	it("the undo of a transfer that was refused upstream", async () => {
+		const h = harness(on(chainOf())());
+		prime(h, "issue_transfer_out");
+		const held = await h.start({ action: "issue_transfer_out" }, "transferIssueToHolding");
+		const x = replaceX(h);
+		held.release(refundable(422));
+		await expect(held.running).rejects.toThrow(/the op is not refunded and nothing was saved/);
+		expect(JSON.stringify(h.chain())).toBe(x);
+	});
+
+	it("the release of a claim", async () => {
+		const h = harness(on(recreated({ movedOut: inHolding }))());
+		const held = await h.start(back, "transferNode");
+		const x = replaceX(h);
+		held.release(refundable(404));
+		await expect(held.running).rejects.toThrow(/not recorded in it/);
+		expect(JSON.stringify(h.chain())).toBe(x);
+	});
+
+	it("the halt of a chain", async () => {
+		const h = harness(on(recreated({ movedOut: inHolding }))());
+		h.mocks.transferNode.mockImplementation(async () => ({ number: 9, fullName: REPO }));
+		const held = await h.start(back, "transferNode");
+		const x = replaceX(h);
+		held.release("end");
+		await expect(held.running).rejects.toThrow(/not recorded in it/);
+		expect(JSON.stringify(h.chain())).toBe(x);
+	});
+
+	it("the halt of a create", async () => {
+		const h = harness(TABLE.repo_create!.hold!.state());
+		prime(h, "repo_create");
+		const held = await h.start({ action: "repo_create" }, "setActionsPermissions");
+		const x = replaceX(h);
+		held.release("error");
+		await expect(held.running).rejects.toThrow(/not recorded in it/);
+		expect(JSON.stringify(h.chain())).toBe(x);
+	});
+
+	it("session_close", async () => {
+		const h = harness(on(chainOf())());
+		const service = h.service as unknown as { pcGate: (...args: unknown[]) => void };
+		let x = "";
+		const gate = vi.spyOn(service, "pcGate").mockImplementationOnce(() => {
+			x = replaceX(h);
+		});
+		await expect(h.call({ action: "session_close" })).rejects.toThrow(/the chain vanished while the close ran/);
+		expect(JSON.stringify(h.chain())).toBe(x);
+		gate.mockRestore();
+	});
+
+	it("a result sent to a chain that is halted by now", async () => {
+		const h = harness(on(chainOf())());
+		prime(h, "issue_transfer_out");
+		const held = await h.start({ action: "issue_transfer_out" }, "transferIssueToHolding");
+		const x = replaceX(h, { halt: { at: iso(T0), reason: "stopped by the test", kind: "squat" } });
+		held.release("end");
+		await expect(held.running).rejects.toThrow(/the chain is halted: .*not recorded in it/);
+		expect(JSON.stringify(h.chain())).toBe(x);
 	});
 });
