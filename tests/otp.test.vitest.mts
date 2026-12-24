@@ -101,12 +101,6 @@ describe("seed credential", () => {
 		expect(otp.seedCredName(undefined)).toBeUndefined();
 	});
 
-	it("knows whether a seed is already stored in either backend", () => {
-		expect(otp.seedExists({ name: "s", existingFile: { s: "x" }, credFileExists: () => false })).toBe(true);
-		expect(otp.seedExists({ name: "s", existingFile: {}, credFileExists: (n: string) => n === "s" })).toBe(true);
-		expect(otp.seedExists({ name: "s", existingFile: {}, credFileExists: () => false })).toBe(false);
-	});
-
 	function io(creds: string[] = []) {
 		const calls: string[] = [];
 		return {

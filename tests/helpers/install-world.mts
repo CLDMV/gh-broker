@@ -118,6 +118,22 @@ export function check(w: World, argv: string[], extra: Extra = {}): Promise<Pref
 		step: () => {},
 		decrypt,
 		testEncrypt: () => void events.push("test-encrypt"),
+		showKey: async (_seed, scrub) => void events.push(scrub ? "show scrub key" : "show key"),
+		// as the real ones: nothing is written when what the answer was about has changed
+		put: (deployed, name, value, unchanged) => {
+			unchanged();
+			events.push(`put ${name}`);
+			if (deployed.secrets?.provider === "file")
+				writeFileSync(w.secrets, JSON.stringify({ ...JSON.parse(readFileSync(w.secrets, "utf8")), [name]: value }));
+			else putCred(w, name, value);
+		},
+		drop: (from, name, secrets, unchanged) => {
+			unchanged();
+			events.push(`drop ${from} ${name}`);
+			if (from === "systemd-creds") return rmSync(join(w.creds, `${name}.cred`));
+			const { [name]: _gone, ...rest } = JSON.parse(readFileSync(secrets, "utf8"));
+			writeFileSync(secrets, JSON.stringify(rest));
+		},
 		...input
 	});
 }

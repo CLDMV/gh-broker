@@ -90,7 +90,6 @@ async function install({ argv, deployed = null, file, linkOwner = ME, printed = 
 		merged,
 		printed,
 		configPath: CONFIG_PATH,
-		readExisting: (f) => readSecretsFile(f),
 		placeOf: () => resolveWriteTarget(deployed?.secrets?.path ?? printed, linkOwner),
 		service: { uid: ME, gid: GID },
 		trustedUid: linkOwner,
@@ -103,7 +102,7 @@ async function install({ argv, deployed = null, file, linkOwner = ME, printed = 
 		cliSecrets: opts.cliSecrets,
 		imported: {},
 		env: {},
-		existingFile: planned.existingFile,
+		existingFile: readSecretsFile(planned.path),
 		decrypt: () => undefined,
 		mints: () => false,
 		mint: async () => "",
@@ -350,8 +349,6 @@ describe("install.ts uses the result", () => {
 				merged,
 				printed: paths.secrets,
 				configPath: paths.config,
-				// read already, before the first change
-				readExisting: () => existingFile,
 				// Only asked for a path that isn't new: the path in force, whose place was worked out above.
 				placeOf: () => secretsPlace,
 				service: { ...(svcUid !== undefined ? { uid: svcUid } : {}), ...(svcGid !== undefined ? { gid: svcGid } : {}) },
@@ -365,7 +362,6 @@ describe("install.ts uses the result", () => {
 		expect(pre).toContain("paths.secrets = planned.path;");
 		expect(pre).toContain("secretsPlace = planned.place;");
 		expect(pre).toContain("secretsFolderMissing = undefined;");
-		expect(pre).toContain("readExisting: () => existingFile,");
 		expect(pre).toContain("const oldFileNotes = planned.after;");
 		expect(pre.indexOf("planInstallSecretsPath({")).toBeGreaterThan(pre.indexOf("await buildConfig("));
 		expect(src.indexOf("checkPlaces(ready")).toBeLessThan(src.indexOf("await storeStep("));

@@ -97,7 +97,9 @@ describe("a stop before the first change", () => {
 		deploy(w, { secrets: { provider: "systemd-creds" } });
 		putCred(w, "acme-read", "R");
 		symlinkSync(join(w.creds, "acme-write.cred"), join(w.creds, "acme-write.cred"));
-		expect(await stops(w, ["-y"])).toContain(`couldn't look at ${join(w.creds, "acme-write.cred")} (ELOOP)`);
+		const message = await stops(w, ["-y"]);
+		expect(message).toContain('missing credential "acme-write"');
+		expect(message).toContain("It can't be used there.");
 	});
 
 	it("a secrets path with systemd-creds", async () => {
@@ -257,16 +259,7 @@ describe("what the checks hand on", () => {
 		expect(ready.run.plan.imported).toEqual({ "acme-read": "R", "acme-write": "W" });
 		expect(ready.run.seedName).toBe("otp-seed");
 		// no storage is named or found: that is asked first
-		expect(events).toEqual(["choose", "typed acme-read", "typed acme-write", "test-encrypt"]);
-	});
-
-	it("a value taken from the other storage isn't handed on as a given one", async () => {
-		const w = at();
-		deploy(w, { secrets: { provider: "systemd-creds" } });
-		putCred(w, "acme-read", "R");
-		putCred(w, "acme-write", "W");
-		const ready = await check(w, ["-y", "--secrets-provider", "file"]);
-		expect(ready.run.plan.imported).toEqual({});
+		expect(events).toEqual(["choose", "test-encrypt", "typed acme-read", "typed acme-write"]);
 	});
 
 	it("an upgrade with nothing to store doesn't test the encryption", async () => {

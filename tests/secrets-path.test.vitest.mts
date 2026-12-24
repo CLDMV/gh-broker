@@ -513,7 +513,6 @@ describe("planSecretsPath", () => {
 					merged: { secrets: { path: `${d}/x/secrets.json` } },
 					printed: oldPath,
 					configPath: CONFIG,
-					readExisting: () => ({}),
 					placeOf: () => undefined,
 					service: { uid: ME, gid: GID },
 					io
@@ -527,7 +526,6 @@ describe("planSecretsPath", () => {
 			merged: { secrets: { path: "" } },
 			printed: oldPath,
 			configPath: CONFIG,
-			readExisting: () => ({}),
 			placeOf: () => oldPath,
 			service: { uid: ME, gid: GID },
 			trustedUid: ME,

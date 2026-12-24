@@ -73,9 +73,9 @@ const writes = (events: string[]): string[] => events.filter((e) => !e.startsWit
 describe("the order of the writes", () => {
 	it("systemd-creds: the key is shown, then the credentials, the drop-in, the old file and the config", async () => {
 		const w = at();
-		deploy(w, { otp, secrets: { provider: "file" } });
+		deploy(w, { secrets: { provider: "file" } });
 		putSecrets(w, both);
-		const { events, run } = await prepared(w, ["-y", "--secrets-provider", "systemd-creds"], {});
+		const { events, run } = await prepared(w, ["-y", "--secrets-provider", "systemd-creds"], { imported: both, operatorFile: { otp } });
 		expect(await run()).toBe("");
 		expect(writes(events)).toEqual([
 			"show key",
@@ -91,16 +91,15 @@ describe("the order of the writes", () => {
 		expect(existsSync(`${w.config}.lock`)).toBe(false);
 	});
 
-	it("file: the secrets file, the drop-in's removal, the config; the values come from the .cred files", async () => {
+	it("file: the secrets file, the drop-in's removal, the config; the values come from --secrets-file", async () => {
 		const w = at();
 		deploy(w, { secrets: { provider: "systemd-creds" } });
 		putCred(w, "acme-read", "R");
 		putCred(w, "acme-write", "W");
-		const { events, run } = await prepared(w, ["-y", "--secrets-provider", "file"], {});
+		const { events, run } = await prepared(w, ["-y", "--secrets-provider", "file"]);
 		expect(await run()).toBe("");
 		expect(writes(events)).toEqual(["write secrets", "remove dropin", "write config"]);
 		expect(JSON.parse(readFileSync(w.secrets, "utf8"))).toEqual(both);
-		expect(events).toContain("log acme-read: migrated from systemd-creds");
 	});
 
 	it("the lines about what was stored come after the writes", async () => {

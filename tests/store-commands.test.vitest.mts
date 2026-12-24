@@ -35,9 +35,8 @@ vi.mock("../src/cli/system.ts", async (importOriginal) => {
 	};
 });
 
-const { realDeps } = await import("../src/cli/real-deps.ts");
+const { realDeps, storeCredential, dropCredential } = await import("../src/cli/real-deps.ts");
 const { otpCommand } = await import("../src/cli/otp-cli.ts");
-const { cantStartNames } = await import("../src/cli/store-step.ts");
 const { guardedConfig, checkedSeedIo } = await import("../src/cli/store-lock.ts");
 const { makeDeps, config } = await import("./helpers/cli-deps.mjs");
 const { world, drop, deploy, putCred } = await import("./helpers/install-world.mts");
@@ -214,28 +213,6 @@ describe("the real commands take the lock", () => {
 	}, 20_000);
 });
 
-describe("cantStartNames", () => {
-	const names = (provider: "file" | "systemd-creds", stored: string[], bad: string[] = []) =>
-		cantStartNames({
-			provider,
-			used: ["needed", "extra"],
-			needed: ["needed"],
-			stored,
-			decrypts: (n) => !bad.includes(n)
-		});
-
-	it("everything fine", () => {
-		expect(names("systemd-creds", ["needed", "extra"])).toEqual([]);
-		expect(names("file", ["needed"])).toEqual([]);
-	});
-
-	it("an optional one that is stored and can't be decrypted, and a needed one that is missing", () => {
-		expect(names("systemd-creds", ["needed", "extra"], ["extra"])).toEqual(["extra"]);
-		expect(names("systemd-creds", [])).toEqual(["needed"]);
-		expect(names("file", ["extra"], ["extra"])).toEqual(["needed"]);
-	});
-});
-
 describe.each([
 	["rotate", [] as string[]],
 	["setup", ["--scrub"]]
@@ -264,5 +241,39 @@ describe.each([
 		const { d } = makeDeps({ cantStart: () => [] });
 		expect(await otpCommand(command, rest, cfg, d)).toBe(0);
 		expect(d.restart).toHaveBeenCalled();
+	});
+});
+
+describe("the two writes of the installer's question round", () => {
+	const stale = (): never => {
+		throw new Error("changed");
+	};
+	const free = (): void => {};
+
+	it("a value that changed since the question isn't written over", () => {
+		const w = at();
+		putCred(w, "acme-read", "R");
+		expect(() => storeCredential({ config: {}, name: "acme-read", value: "NEW", configPath: w.config, unchanged: stale })).toThrow(
+			"changed"
+		);
+		expect(() =>
+			dropCredential({ from: "systemd-creds", name: "acme-read", secrets: w.secrets, configPath: w.config, unchanged: stale })
+		).toThrow("changed");
+		expect(readFileSync(join(w.creds, "acme-read.cred"), "utf8")).toBe("R");
+		expect(existsSync(`${w.config}.lock`)).toBe(false);
+	});
+
+	it("a copy in the credentials folder is removed", () => {
+		const w = at();
+		putCred(w, "acme-read", "R");
+		dropCredential({ from: "systemd-creds", name: "acme-read", secrets: w.secrets, configPath: w.config, unchanged: free });
+		expect(existsSync(join(w.creds, "acme-read.cred"))).toBe(false);
+	});
+
+	it("the last copy in the secrets file leaves the empty file", () => {
+		const w = at();
+		writeFileSync(w.secrets, JSON.stringify({ "acme-read": "R" }));
+		dropCredential({ from: "file", name: "acme-read", secrets: w.secrets, configPath: w.config, unchanged: free });
+		expect(JSON.parse(readFileSync(w.secrets, "utf8"))).toEqual({});
 	});
 });

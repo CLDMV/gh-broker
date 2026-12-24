@@ -20,7 +20,7 @@ import { join } from "node:path";
 import { backendOf, tokenFrom } from "../src/secrets.ts";
 import { credFile, credNamesIn, credsDirOf, credsIn } from "../src/cli/cred-files.ts";
 import { textIfThere } from "../src/cli/exists.ts";
-import { credentialPlan, explicitValue, type CredentialPlanOptions } from "../src/cli/credentials.ts";
+import { explicitValue } from "../src/cli/credentials.ts";
 import { configChanged, guardedConfig } from "../src/cli/store-lock.ts";
 import { drop, world } from "./helpers/install-world.mts";
 
@@ -85,27 +85,6 @@ describe("where a value comes from", () => {
 		expect(explicitValue("a", { cliSecrets: {}, imported: { a: "file" }, env })).toBe("file");
 		expect(explicitValue("a", { cliSecrets: {}, imported: { a: 1 }, env })).toBe("env");
 		expect(explicitValue("a", { cliSecrets: {}, env: {} })).toBeUndefined();
-	});
-
-	it("is said by the plan for each name", async () => {
-		const options: CredentialPlanOptions = {
-			needed: ["given", "minted", "file", "decrypted", "typed", "optional", "skipped"],
-			optional: new Set(["optional", "skipped"]),
-			cliSecrets: { given: "g" },
-			imported: {},
-			env: {},
-			existingFile: { file: "f" },
-			decrypt: (name) => (name === "decrypted" ? "d" : null),
-			mints: (name) => name === "minted",
-			mint: async () => "m",
-			appKeyName: undefined,
-			nonInteractive: false,
-			promptHidden: async (q) => (q.includes("skipped") ? "" : "t"),
-			log: () => {}
-		};
-		const plan = credentialPlan(options);
-		await plan.storeSystemd({ exists: () => false, encrypt: () => {} });
-		expect(options.needed.map((n) => plan.source(n))).toEqual(["given", "minted", "file", "decrypted", "typed", "typed", undefined]);
 	});
 });
 
