@@ -207,6 +207,17 @@ describe("changed since it was read: nothing is written", () => {
 		expect(message).toContain("The npm token created in this run isn't stored; revoke it in your npm account's Access Tokens settings.");
 	});
 
+	it("a second installer that stored between the checks and the store step keeps its values", async () => {
+		const w = at();
+		const first = await prepared(w);
+		const second = await prepared(w, ["-y"], { imported: { "acme-read": "R2", "acme-write": "W2" } });
+		expect(await second.run()).toBe("");
+		const left = snapshot(w.dir);
+		expect(await first.run()).toContain("was changed meanwhile");
+		expect(snapshot(w.dir)).toEqual(left);
+		expect(writes(first.events)).toEqual([]);
+	});
+
 	it("a config write of `agent add` between the checks and the store step stays", async () => {
 		const w = at();
 		deploy(w);
