@@ -161,6 +161,14 @@ export function seedExists({
 	return Boolean(existingFile[name]) || credFileExists(name);
 }
 
+/** Thrown by {@link storeSeed} when the new seed is already stored and a later step failed. */
+export class SeedStoredError extends Error {
+	constructor(cause: unknown) {
+		super((cause as Error).message, { cause });
+		this.name = "SeedStoredError";
+	}
+}
+
 /** The effects {@link storeSeed} needs. */
 export interface SeedIo {
 	writeSecretsFile: (path: string, secrets: Record<string, string>) => void;
@@ -201,12 +209,18 @@ export function storeSeed({
 	// so a leftover side file from an earlier failure is removed first.
 	const credFile = join(paths.credsDir, `${name}.cred`);
 	const next = `${credFile}.new`;
+	// Listed before anything changes: a folder that can't be listed stops here, with the old seed still in place.
+	const names = new Set(io.listCreds(paths.credsDir));
+	names.add(name);
 	io.removeFile(next);
 	io.encrypt(name, seed, next);
 	io.rename(next, credFile);
-	const names = new Set(io.listCreds(paths.credsDir));
-	names.add(name);
-	io.writeDropin([...names].sort(), paths.credsDir);
+	// From here on the new seed is the stored one, so a failure is told as that.
+	try {
+		io.writeDropin([...names].sort(), paths.credsDir);
+	} catch (err) {
+		throw new SeedStoredError(err);
+	}
 	return "systemd-creds";
 }
 
