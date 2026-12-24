@@ -38,6 +38,11 @@ export interface Seen {
 	creds: string;
 }
 
+/** Two stored values that differ only in line ends at the end are one value. */
+export const sameValue = (a: string, b: string): boolean => a.replace(/[\r\n]+$/, "") === b.replace(/[\r\n]+$/, "");
+
+export const backendName = (backend: "file" | "systemd-creds"): string => (backend === "file" ? "the secrets file" : backend);
+
 /** A look that failed. It is never taken for "not there". */
 function lookFailed(path: string, err: unknown): Error {
 	return new Error(`couldn't look at ${path} (${(err as NodeJS.ErrnoException).code ?? "error"}).`, { cause: err });
@@ -87,7 +92,7 @@ export interface StoreRun {
 	/** Every name the config uses: what `seen` covers. */
 	used: string[];
 	/** The storage the service uses now, when the run stores into the other one. */
-	moving?: string | undefined;
+	moving?: "file" | "systemd-creds" | undefined;
 	/** The names of the keys to make. */
 	seedName: string | undefined;
 	scrubSeedName: string | undefined;
@@ -111,8 +116,6 @@ export interface StoreEffects {
 	syncCreds: () => string | undefined;
 	readCred: (name: string) => string | null | undefined;
 	writeDropin: (names: string[]) => void;
-	/** Under systemd-creds, after the drop-in. */
-	removePlaintext: () => void;
 	writeSecrets: (tokens: Record<string, string>) => void;
 	readSecrets: () => Record<string, string>;
 	removeDropin: () => void;
@@ -121,14 +124,13 @@ export interface StoreEffects {
 	wait?: number;
 }
 
-const trimEnd = (value: string): string => value.replace(/[\r\n]+$/, "");
-
-/** Steps 7 and 8 of the install. Every problem throws. */
-export async function storeStep(run: StoreRun, io: StoreEffects): Promise<void> {
+/** Steps 7 and 8 of the install. Every problem throws. False: stored, but the sync of the folder failed. */
+export async function storeStep(run: StoreRun, io: StoreEffects): Promise<boolean> {
 	const { provider, paths, seen } = run;
 	const keys: string[] = [];
 	const minted: string[] = [];
 	const written: string[] = [];
+	let synced = true;
 	const meanwhile = (): void => {
 		const what = changedSince(seen, paths, run.used);
 		if (what) throw new Changed(what);
@@ -178,15 +180,14 @@ export async function storeStep(run: StoreRun, io: StoreEffects): Promise<void> 
 						io.replaceCred(name, value);
 						written.push(name);
 					}
-					// The renamed .cred files must survive a power cut before the plaintext file goes.
+					// The renamed .cred files must survive a power cut before an equal copy is deleted.
 					const failed = io.syncCreds();
+					synced = !failed;
 					if (failed) io.log(`  ${failed}`); // told at once: a later stop keeps the other lines back
 					for (const [name, value] of collected)
-						if (trimEnd(io.readCred(name) ?? "") !== trimEnd(value)) throw new Error(`${name} couldn't be read back after it was stored.`);
+						if (!sameValue(io.readCred(name) ?? "", value)) throw new Error(`${name} couldn't be read back after it was stored.`);
 					check();
 					io.writeDropin(stored);
-					check();
-					io.removePlaintext();
 				} else {
 					check();
 					io.writeSecrets(tokens);
@@ -203,6 +204,7 @@ export async function storeStep(run: StoreRun, io: StoreEffects): Promise<void> 
 			io.wait
 		);
 		for (const line of lines) io.log(line);
+		return synced;
 	} catch (err) {
 		const named = err instanceof Changed || err instanceof StoreBusy || err instanceof StoreLockLost;
 		if (!named && keys.length + written.length + minted.length === 0) throw err;
@@ -217,7 +219,7 @@ export async function storeStep(run: StoreRun, io: StoreEffects): Promise<void> 
 			text.push(written.includes(name) ? `The key shown above (${name}) is stored.` : `The key shown above (${name}) is not in use.`);
 		if (run.moving && keys.some((name) => written.includes(name)))
 			text.push(
-				`It is stored in ${provider}, but the service still uses ${run.moving}. Keep both entries, run the same command again and choose the one in ${provider}.`
+				`It is stored in ${backendName(provider)}, but the service still uses ${backendName(run.moving)}. Keep both entries, run the same command again and choose the one in ${backendName(provider)}.`
 			);
 		if (minted.some((name) => !written.includes(name)))
 			text.push("The npm token created in this run isn't stored; revoke it in your npm account's Access Tokens settings.");

@@ -216,6 +216,8 @@ export function storeCredential(o: {
 	name: string;
 	value: string;
 	configPath: string;
+	/** Names that stay out of the drop-in. */
+	leaveOut?: string[];
 	/** Throws when what this write is based on has changed. */
 	unchanged: () => void;
 }): "file" | "systemd-creds" {
@@ -229,6 +231,7 @@ export function storeCredential(o: {
 		// A missing secrets file is not an empty one: a write would leave only the new key in it.
 		if (place !== undefined && !isThere(place)) throw new Error(`the secrets file ${secrets} is missing`);
 		const used = new Set(referencedCredNames(cfg));
+		for (const name of o.leaveOut ?? []) used.delete(name);
 		return storeSeed({
 			config: cfg,
 			name: o.name,

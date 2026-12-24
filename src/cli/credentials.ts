@@ -78,6 +78,21 @@ export const missingStop = (name: string): string =>
 export const appKeyStop = (name: string): string =>
 	`credential "${name}" is a GitHub App private key (multi-line PEM); the single-line prompt can't accept it — supply it via --secrets-file or env ${envSecretKey(name)}`;
 
+/** One hidden value from the terminal; undefined for an optional one that is skipped. */
+export async function askHidden(
+	name: string,
+	o: { optional: boolean; appKeyName: string | undefined; promptHidden: (q: string) => Promise<string> }
+): Promise<string | undefined> {
+	if (o.optional) return (await o.promptHidden(`  ${name} (input hidden; Enter to skip — its tools stay hidden): `)) || undefined;
+	if (name === o.appKeyName) throw new Error(appKeyStop(name));
+	const entered = await o.promptHidden(`  ${name} (input hidden): `);
+	if (!entered) throw new Error(`empty value for "${name}"`);
+	return entered;
+}
+
+export const skippedNote = (name: string): string =>
+	`  ${name}: not stored — its tools stay hidden until it is (re-run the installer to add it)`;
+
 export function credentialPlan(o: CredentialPlanOptions) {
 	assertKnownSecrets(o.cliSecrets, o.needed);
 
@@ -101,22 +116,14 @@ export function credentialPlan(o: CredentialPlanOptions) {
 			o.log(`  ${name}: migrated from systemd-creds`);
 			return dec;
 		}
-		if (o.optional.has(name)) {
-			if (o.nonInteractive) return undefined;
-			const answer = await o.promptHidden(`  ${name} (input hidden; Enter to skip — its tools stay hidden): `);
-			return answer || undefined;
+		if (o.nonInteractive) {
+			if (o.optional.has(name)) return undefined;
+			throw new Error(missingStop(name));
 		}
-		if (o.nonInteractive) throw new Error(missingStop(name));
-		if (name === o.appKeyName) {
-			throw new Error(appKeyStop(name));
-		}
-		const entered = await o.promptHidden(`  ${name} (input hidden): `);
-		if (!entered) throw new Error(`empty value for "${name}"`);
-		return entered;
+		return askHidden(name, { optional: o.optional.has(name), appKeyName: o.appKeyName, promptHidden: o.promptHidden });
 	};
 
-	const skipped = (name: string): void =>
-		o.log(`  ${name}: not stored — its tools stay hidden until it is (re-run the installer to add it)`);
+	const skipped = (name: string): void => o.log(skippedNote(name));
 	const replacedNote = (name: string): void => {
 		if (minting(name))
 			o.log(`  note: the previous ${name} is still valid until it expires — revoke it in your npm account's Access Tokens settings`);

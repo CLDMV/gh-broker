@@ -158,6 +158,9 @@ export class SeedStoredError extends Error {
 	}
 }
 
+/** Whether a failed store left the new value stored all the same. */
+export const storedAnyway = (err: unknown): boolean => err instanceof SeedStoredError;
+
 /** The effects {@link storeSeed} needs. */
 export interface SeedIo {
 	writeSecretsFile: (path: string, secrets: Record<string, string>) => void;

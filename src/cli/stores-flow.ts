@@ -17,13 +17,13 @@
  * The installer's side of the two storages (#428): the menu, the question round, the stops and the notes.
  * Nothing here decides where a credential lives or what is open: that is {@link credentialStates}.
  */
-import { secretsBlock, type ConfigLayer } from "./config-merge.ts";
+import { readDeployedConfig, secretsBlock, type ConfigLayer } from "./config-merge.ts";
 import type { SecretsConfig } from "../types.ts";
-import { credentialPlan, mintStop, missingStop, appKeyStop } from "./credentials.ts";
+import { askHidden, mintStop, missingStop, appKeyStop, skippedNote } from "./credentials.ts";
 import { credFile } from "./cred-files.ts";
-import { generateSeed } from "./otp.ts";
+import { generateSeed, SeedStoredError, storedAnyway } from "./otp.ts";
 import { configChanged } from "./store-lock.ts";
-import { Changed, configText } from "./store-step.ts";
+import { backendName, Changed, configText, sameValue } from "./store-step.ts";
 import { scrubSeedCredName } from "./otp-cli.ts";
 import { referencedCredNames } from "./secret-store.ts";
 import {
@@ -43,14 +43,12 @@ import {
 	type Way
 } from "./stores.ts";
 
-export interface SettleInput extends Pick<StatesInput, "deployed" | "earlier" | "named" | "given" | "creates"> {
+export interface SettleInput extends Pick<StatesInput, "deployed" | "earlier" | "named" | "given" | "creates" | "moved"> {
 	/** The config of this run; `secrets` is set here. */
 	config: ConfigLayer & { secrets?: SecretsConfig };
 	/** `secrets.provider` of the `--config` file, when that is what named the storage. */
 	fromFile: Backend | undefined;
 	paths: StorePlaces & { config: string };
-	/** The path of the secrets file the deployed config's service reads. */
-	inForce: string;
 	/** No `-y` and a terminal to answer on. */
 	terminal: boolean;
 	decrypt: Decrypt;
@@ -64,7 +62,7 @@ export interface SettleInput extends Pick<StatesInput, "deployed" | "earlier" | 
 	line: (provider: Backend | undefined, secretsFile: string | undefined) => string;
 	showKey: (seed: string, scrub: boolean) => Promise<void>;
 	/** One value into the storage in use. `unchanged` throws when what the answer was about has changed. */
-	put: (deployed: ConfigLayer, name: string, value: string, unchanged: () => void) => void;
+	put: (deployed: ConfigLayer, name: string, value: string, unchanged: () => void, leaveOut: string[]) => void;
 	/** One name out of the other storage. */
 	drop: (from: Backend, name: string, secrets: string, unchanged: () => void) => void;
 	/** The config's text as it was read. */
@@ -76,28 +74,31 @@ export interface SettleInput extends Pick<StatesInput, "deployed" | "earlier" | 
 export interface Settled {
 	states: States;
 	seen: { secrets: string; creds: string };
-	/** What was typed or copied, to be stored with the rest. */
-	values: Record<string, string>;
 	/** What was carried out already. */
 	settled: string[];
+	/** The lines that follow a stop after that; empty when nothing was carried out. */
+	settledNote: string;
 }
+
+const settledLines = (settled: string[], key: boolean): string =>
+	settled.length === 0
+		? ""
+		: `\nSettled: ${settled.join(", ")}. That is stored or deleted already, and the running service goes on.${
+				key
+					? " The new key is stored and counts from the next start of the service on this storage; until then codes come from the old entry, so keep both."
+					: ""
+			}`;
 
 /** An install that stopped after answers were carried out: "nothing was changed" wouldn't be true. */
 export class SettledStop extends Error {
-	constructor(cause: unknown, settled: string[], key: boolean) {
-		const stored = key
-			? " The new key is stored and counts from the next start of the service on this storage; until then codes come from the old entry, so keep both."
-			: "";
-		super(
-			`${(cause as Error).message}\nSettled: ${settled.join(", ")}. Everything else is unchanged and the service keeps running.${stored}`,
-			{ cause }
-		);
+	constructor(cause: unknown, note: string) {
+		super(`${(cause as Error).message}${note}`, { cause });
 		this.name = "SettledStop";
 	}
 }
 
 const storageName = (backend: Backend, paths: StorePlaces): string =>
-	backend === "file" ? `the secrets file ${paths.secrets}` : "systemd-creds";
+	backend === "file" ? `${backendName(backend)} ${paths.secrets}` : backendName(backend);
 
 const RETRY = "Try again after a restart, or restore the host key.";
 
@@ -136,8 +137,11 @@ function printed(way: Way, st: States, o: SettleInput): string {
 	return `  ${label}: ${o.line(way.use, file)}${note}${fromConfig}`;
 }
 
-const goesOn = (ways: Way[], st: States, o: SettleInput): string =>
-	["To go on:", ...ways.filter((w) => w.line).map((w) => printed(w, st, o))].join("\n");
+/** What a stop says, and after it the lines that go on, when there is one. */
+function stopText(text: string, ways: Way[], st: States, o: SettleInput): string {
+	const lines = ways.filter((w) => w.line).map((w) => printed(w, st, o));
+	return lines.length ? `${text}\nTo go on:\n${lines.join("\n")}` : text;
+}
 
 /** What a state of the storage says. */
 function problemText(p: Problem, st: States, o: SettleInput, why: string): string {
@@ -171,20 +175,19 @@ function entryText(e: Entry, st: States, o: SettleInput): string {
 	if (e.state === "C3") return `${e.name} is missing in ${at}; there is a copy in ${other}.${restore}`;
 	if (e.state !== "C5") return `${missingStop(e.name)}${restore}`;
 	const scrub = e.name === scrubSeedCredName(o.config);
-	const make =
-		e.deployedKey && st.inUse === st.store
-			? ` Or make a new one: \`sudo gh-broker otp ${scrub ? "setup --scrub" : "rotate"}\``
-			: e.deployedKey
-				? ""
-				: ` Or remove what is left of an earlier one: ${removal(e.name, e.broken ? st.store : st.other, o.paths)}`;
+	let make = "";
+	if (e.deployedKey) {
+		if (st.inUse === st.store) make = ` Or make a new one: \`sudo gh-broker otp ${scrub ? "setup --scrub" : "rotate"}\``;
+	} else if (e.left.length)
+		make = ` Or remove what is left of an earlier one: ${e.left.map((b) => removal(e.name, b, o.paths)).join(" and ")}`;
 	return `the key ${e.name} is missing in ${at}.${restore}${make}`;
 }
 
 const LABELS = (e: Entry, st: States, o: SettleInput): Record<Choice, string> => ({
 	use:
-		st.store === st.inUse || e.state !== "C8m"
+		e.state !== "C8m"
 			? "use the copy"
-			: `use the one in ${storageName(st.other, o.paths)}${st.inUse ? " (the one the service has now)" : ""}`,
+			: `use the one in ${storageName(st.other, o.paths)}${st.inUse === st.other ? " (the one the service has now)" : ""}`,
 	new: "make a new key (you add it to your authenticator)",
 	delete: "delete the copy",
 	leave: e.state === "C7" ? "leave it and go on without" : `leave both; ${storageName(st.store, o.paths)} goes on being used`,
@@ -195,11 +198,32 @@ const LABELS = (e: Entry, st: States, o: SettleInput): Record<Choice, string> =>
 function question(e: Entry, st: States, o: SettleInput): string {
 	const at = storageName(st.store, o.paths);
 	const other = storageName(st.other, o.paths);
-	if (e.state === "C8" || e.state === "C8m")
-		return `${e.name} is different in the two storages.\n  in use:  ${at}${changed(e.dates.s, st.store)}\n  copy:    ${other}${changed(e.dates.o, st.other)}`;
+	if (e.state === "C8" || e.state === "C8m") {
+		const head = `${e.name} is different in the two storages.`;
+		const here = `${at}${changed(e.dates.s, st.store)}`;
+		const there = `${other}${changed(e.dates.o, st.other)}`;
+		if (st.inUse === st.store) return `${head}\n  in use:    ${here}\n  copy:      ${there}`;
+		if (st.inUse === st.other) return `${head}\n  in use:    ${there}\n  moving to: ${here}`;
+		return `${head}\n  ${here}\n  ${there}`;
+	}
 	const first = e.broken ? `${RETRY} ` : "";
 	const copy = e.choices.includes("use") ? ` There is a copy in ${other}${changed(e.dates.o, st.other)}.` : " There is no copy.";
 	return `${first}${e.name} is missing in ${at}.${copy}`;
+}
+
+/** Throws when the config or either value of `name` is no longer what was read. */
+function unchangedCheck(
+	o: { paths: SettleInput["paths"]; decrypt: Decrypt },
+	store: Backend,
+	name: string,
+	was: string,
+	seenConfig: string | undefined
+): () => void {
+	return () => {
+		if (configChanged(o.paths.config, seenConfig, configText)) throw new Changed(`the config ${o.paths.config}`);
+		const now = readStores({ paths: o.paths, used: [name], decrypt: o.decrypt }).stores;
+		if (about(now, store, name) !== was) throw new Changed(name);
+	};
 }
 
 /** The question round: read, ask about the first open entry, carry out or remember, start again. */
@@ -208,7 +232,6 @@ export async function settle(o: SettleInput): Promise<Settled> {
 	let storedKey = false;
 	try {
 		const answers = new Map<string, Answer>();
-		const values: Record<string, string> = {};
 		const used = referencedCredNames(o.config);
 		const asked = new Set<string>();
 		const noted = new Set<string>();
@@ -260,17 +283,23 @@ export async function settle(o: SettleInput): Promise<Settled> {
 					named = chosen;
 					continue;
 				}
-				throw new Error(`${problemText(problem, st, o, why)}\n${goesOn(problem.ways, st, o)}`);
+				throw new Error(stopText(problemText(problem, st, o, why), problem.ways, st, o));
 			}
 			o.config.secrets = secretsBlock(st.store, o.config.secrets);
 			const appKey = st.credentials.find((e) => e.name === o.appKeyName && e.source === "to be typed");
 			if (appKey) throw new Error(appKeyStop(appKey.name));
 			if (!o.terminal) {
 				const stopping = st.credentials.filter((e) => e.stops);
-				if (stopping.length) throw new Error(`${stopping.map((e) => entryText(e, st, o)).join("\n")}\n${goesOn(st.ways, st, o)}`);
+				if (stopping.length) throw new Error(stopText(stopping.map((e) => entryText(e, st, o)).join("\n"), st.ways, st, o));
 				for (const e of st.credentials)
-					if (e.state === "C7" && e.source === "none")
-						o.log(`  ${e.name}: only in ${storageName(st.other, o.paths)}; going on without it (--secrets-file takes it)`);
+					if (e.need === "optional" && !e.has) {
+						const why = e.broken
+							? `what ${storageName(st.store, o.paths)} has can't be used`
+							: e.copy === undefined
+								? "not stored"
+								: `only in ${storageName(st.other, o.paths)} (--secrets-file takes it)`;
+						o.log(`  ${e.name}: ${why}; going on without it`);
+					}
 			}
 			if (o.terminal && open) {
 				const labels = LABELS(open, st, o);
@@ -281,73 +310,64 @@ export async function settle(o: SettleInput): Promise<Settled> {
 				);
 				if (choice === "cancel") throw new Error("Cancelled.");
 				const was = about(read.stores, st.store, open.name);
-				const unchanged = (): void => {
-					if (configChanged(o.paths.config, o.seenConfig, configText)) throw new Changed(`the config ${o.paths.config}`);
-					const now = readStores({ paths: o.paths, used: [open.name], decrypt: o.decrypt }).stores;
-					if (about(now, st.store, open.name) !== was) throw new Changed(open.name);
-				};
-				const atOnce =
-					st.store === st.inUse &&
-					read.stores[st.store].state === "fine" &&
-					(st.store === "systemd-creds" || o.paths.secrets === o.inForce);
-				const copy = read.stores[st.other].names.get(open.name);
-				const copied = copy?.state === "value" ? copy.value : undefined;
+				const unchanged = unchangedCheck(o, st.store, open.name, was, o.seenConfig);
 				if (choice === "delete") {
 					o.drop(st.other, open.name, o.paths.secrets, unchanged);
 					settled.push(open.name);
 					o.log(`  ${open.name}: the copy is deleted.`);
-				} else if ((choice === "use" || choice === "new") && atOnce) {
+				} else if ((choice === "use" || choice === "new") && st.atOnce) {
 					unchanged();
-					let value = copied!;
-					if (choice === "new") {
-						value = generateSeed();
-						await o.showKey(value, open.name === scrubSeedCredName(o.config));
-					}
+					const made = choice === "new";
+					const value = made ? generateSeed() : open.copy!;
+					if (made) await o.showKey(value, open.name === scrubSeedCredName(o.config));
+					// an optional one that can't be used stays out of what the service is handed
+					const leaveOut = st.credentials.filter((e) => e.broken && e.need !== "required" && e.name !== open.name);
 					try {
-						o.put(o.deployed!, open.name, value, unchanged);
+						o.put(
+							o.deployed!,
+							open.name,
+							value,
+							unchanged,
+							leaveOut.map((e) => e.name)
+						);
+						const back = readStores({ paths: o.paths, used: [open.name], decrypt: o.decrypt }).stores[st.store].names.get(open.name);
+						if (back?.state !== "value" || !sameValue(back.value, value))
+							throw new SeedStoredError(new Error(`${open.name} couldn't be read back after it was stored.`));
 					} catch (err) {
-						if (choice !== "new") throw err;
-						throw new Error(`${(err as Error).message} The key above is not in use.`, { cause: err });
+						const { message } = err as Error;
+						if (storedAnyway(err)) {
+							settled.push(open.name);
+							storedKey ||= made;
+							throw new Error(`${message} ${open.name} is stored all the same.`, { cause: err });
+						}
+						if (!made) throw err;
+						throw new Error(`${message} The key above is not in use.`, { cause: err });
 					}
-					storedKey ||= choice === "new";
+					storedKey ||= made;
 					settled.push(open.name);
 					o.log(`  ${open.name}: stored in ${storageName(st.store, o.paths)}.`);
-				} else answers.set(open.name, { what: choice, about: was, ...(choice === "use" ? { value: copied! } : {}) });
+				} else answers.set(open.name, { what: choice, about: was });
 				continue;
 			}
-			const type = st.credentials.filter((e) => e.source === "to be typed").map((e) => e.name);
+			const type = st.credentials.filter((e) => e.source === "to be typed");
 			if (type.length && o.terminal) {
-				const typed = await credentialPlan({
-					needed: type,
-					optional: new Set(st.credentials.filter((e) => e.need === "optional").map((e) => e.name)),
-					cliSecrets: {},
-					imported: {},
-					env: {},
-					existingFile: {},
-					decrypt: () => null,
-					mints: () => false,
-					mint: async () => "",
-					appKeyName: o.appKeyName,
-					nonInteractive: false,
-					promptHidden: o.promptHidden,
-					log: o.log
-				}).storeFile();
-				for (const name of type) {
-					const value = typed[name];
-					answers.set(name, {
-						what: value === undefined ? "leave" : "typed",
-						about: about(read.stores, st.store, name),
-						...(value === undefined ? {} : { value })
+				for (const { name, need } of type) {
+					const value = await askHidden(name, {
+						optional: need === "optional",
+						appKeyName: o.appKeyName,
+						promptHidden: o.promptHidden
 					});
+					if (value === undefined) o.log(skippedNote(name));
+					const was = about(read.stores, st.store, name);
+					answers.set(name, value === undefined ? { what: "leave", about: was } : { what: "typed", about: was, value });
 				}
 				continue;
 			}
-			for (const e of st.credentials) if (e.source === "answer") values[e.name] = e.value!;
-			return { states: st, seen: read.seen, values, settled };
+			return { states: st, seen: read.seen, settled, settledNote: settledLines(settled, storedKey) };
 		}
 	} catch (err) {
 		if (settled.length === 0) throw err;
-		throw new SettledStop(err, settled, storedKey);
+		throw new SettledStop(err, settledLines(settled, storedKey));
 	}
 }
 
@@ -379,5 +399,31 @@ export function storeNotes(o: { config: ConfigLayer; paths: StorePlaces; decrypt
 		return notes;
 	} catch (err) {
 		return [`the storages couldn't be looked at for notes (${(err as Error).message}).`];
+	}
+}
+
+/**
+ * The last step, once the service has been seen to work: what the other storage has equal to what is in use
+ * is deleted, each one compared right before. A read that fails deletes nothing.
+ */
+export function dropEqualCopies(o: {
+	paths: SettleInput["paths"];
+	decrypt: Decrypt;
+	drop: SettleInput["drop"];
+	log: (message: string) => void;
+}): void {
+	try {
+		const seenConfig = configText(o.paths.config);
+		const config = readDeployedConfig(o.paths.config);
+		if (!config) return;
+		const { stores, states: st } = deployedStates({ config, paths: o.paths, decrypt: o.decrypt });
+		for (const e of st.credentials) {
+			if (!e.equal) continue;
+			const unchanged = unchangedCheck(o, st.store, e.name, about(stores, st.store, e.name), seenConfig);
+			o.drop(st.other, e.name, o.paths.secrets, unchanged);
+			o.log(`  ${e.name}: the equal copy in ${storageName(st.other, o.paths)} is deleted.`);
+		}
+	} catch (err) {
+		o.log(`  note: not every equal copy was deleted (${(err as Error).message}). The next install does the rest.`);
 	}
 }

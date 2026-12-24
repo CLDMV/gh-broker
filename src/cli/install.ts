@@ -32,8 +32,8 @@
  * --non-interactive for a single unattended command. See --help and
  * docs/deploy-architecture.md.
  */
-import { credFile, credsDirOf } from "./cred-files.ts";
-import { readFileSync, existsSync } from "node:fs";
+import { credFile } from "./cred-files.ts";
+import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { dirname, join } from "node:path";
 import {
@@ -71,7 +71,6 @@ import { readOperatorConfig, type ConfigLayer } from "./config-merge.ts";
 import {
 	writeSecretsFile,
 	readSecretsFile,
-	removeSecretsFile,
 } from "./secret-store.ts";
 import { parseArgs, type InstallArgs } from "./install-args.ts";
 import { SCRUB_ENTRY, showSeed, writeFileAtomic } from "./otp.ts";
@@ -93,8 +92,6 @@ import {
 } from "./agents.ts";
 import { configureMcp, smokeAgent } from "./agent-cli.ts";
 import { realDeps, nodeSourceDeps, storeCredential, dropCredential } from "./real-deps.ts";
-import { backendOf } from "../secrets.ts";
-import { resolveSecretsPath } from "../paths.ts";
 
 // The package root: this module is src/cli/*.ts, built to dist/cli/*.mjs, two folders below it either way.
 const REPO = fileURLToPath(new URL("../..", import.meta.url));
@@ -362,14 +359,8 @@ async function runInstall(argv: string[]): Promise<void> {
 			tty: Boolean(process.stdin.isTTY),
 			earlier: isThere(join(APP_DIR, "version")) || isThere(credsDropinPath()),
 			showKey,
-			put: (deployed, name, value, unchanged) => {
-				storeCredential({ config: deployed, name, value, configPath: paths.config, unchanged });
-				const stored =
-					backendOf(deployed) === "file"
-						? readSecretsFile(resolveSecretsPath(deployed.secrets?.path))[name]
-						: trySystemdCredDecrypt(name, credFile(credsDirOf(paths.config), name));
-				if (stored?.trimEnd() !== value.trimEnd()) throw new Error(`${name} couldn't be read back after it was stored.`);
-			},
+			put: (deployed, name, value, unchanged, leaveOut) =>
+				void storeCredential({ config: deployed, name, value, configPath: paths.config, unchanged, leaveOut }),
 			drop: (from, name, secrets, unchanged) => dropCredential({ from, name, secrets, configPath: paths.config, unchanged })
 		});
 	} catch (err) {
@@ -402,8 +393,7 @@ async function runInstall(argv: string[]): Promise<void> {
 			service: { uid: uidOf(SVC_USER), gid: gidOf(SVC_GROUP) }
 		});
 	} catch (err) {
-		const settled = ready.settled.length ? `\nSettled before this stop: ${ready.settled.join(", ")}.` : "";
-		return die(`${(err as Error).message}${settled}`);
+		return die(`${(err as Error).message}${ready.settledNote}`);
 	}
 	const { configPlace, secretsPlace, oldFileNotes } = checked;
 	if (merged.ghcr?.dropDir) {
@@ -414,8 +404,9 @@ async function runInstall(argv: string[]): Promise<void> {
 	// --- the new values and the config, written together under one lock ---
 	step("storing the credentials and the config");
 	const storeRun = { ...ready.run, configPlace };
+	let synced = false;
 	try {
-		await storeStep(storeRun, {
+		synced = await storeStep(storeRun, {
 			log,
 			showKey,
 			mint: async (name) => {
@@ -443,25 +434,13 @@ async function runInstall(argv: string[]): Promise<void> {
 			syncCreds: () => syncDirSync(credsDir),
 			readCred: (name) => trySystemdCredDecrypt(name, credFile(credsDir, name)),
 			writeDropin: (names) => writeCredsDropin(names, credsDir),
-			removePlaintext,
 			writeSecrets: (tokens) => writeSecretsFile(paths.secrets, tokens, { gid: requireGid(SVC_GROUP) }, { place: secretsPlace! }),
 			readSecrets: () => readSecretsFile(paths.secrets),
 			removeDropin: () => removeCredsDropin(), // no systemd-creds delivery under the file provider
 			writeConfig: () => writeConfigFile(paths.config, merged, SVC_GROUP, { place: configPlace })
 		});
-		// Under systemd-creds only; called by the store step, after the drop-in.
-		function removePlaintext(): void {
-			// Now that creds are encrypted, a plaintext secrets file from a previous
-			// `file` install must not linger — it would defeat "encrypted at rest".
-			// A crashed write leaves temp files with tokens beside the file; they go even when it isn't there.
-			if (secretsPlace !== undefined) removeLeftoverTemps(paths.secrets, 0, secretsPlace); // a folder that is gone has none
-			if (existsSync(paths.secrets)) {
-				removeSecretsFile(paths.secrets);
-				log(`  removed plaintext secrets file (now using systemd-creds)`);
-			}
-		}
 	} catch (err) {
-		die((err as Error).message);
+		die(`${(err as Error).message}${ready.settledNote}`);
 	}
 
 	for (const note of ready.notes()) log(`  ${note}`);
@@ -495,6 +474,13 @@ async function runInstall(argv: string[]): Promise<void> {
 	let smokeFailed = false;
 	for (const name of agents) if (!(await smokeAgent(name, merged, dep))) smokeFailed = true;
 	if (smokeFailed) die("smoke test failed (see above)");
+
+	// Only now, with the service seen to work, and only what is equal to what it uses.
+	if (synced) {
+		// A crashed write leaves temp files beside the secrets file; with systemd-creds as storage they go.
+		if (ready.run.provider === "systemd-creds" && secretsPlace !== undefined) removeLeftoverTemps(paths.secrets, 0, secretsPlace);
+		ready.dropCopies();
+	}
 
 	log(
 		`\n✅ gh-broker installed. Manage agents with: sudo gh-broker agent add|remove|list|sync|reconnect, OTP with: sudo gh-broker otp status|unlock|rotate`

@@ -27,7 +27,7 @@ import { isThere } from "./exists.ts";
 import { seedCredName } from "./otp.ts";
 import { scrubSeedCredName } from "./otp-cli.ts";
 import { optionalCredNames, referencedCredNames, secretsEntries, SecretsFileError } from "./secret-store.ts";
-import { credsSignature, secretsSignature } from "./store-step.ts";
+import { credsSignature, sameValue, secretsSignature } from "./store-step.ts";
 
 export type Backend = "systemd-creds" | "file";
 
@@ -82,9 +82,8 @@ function credStore(dir: string, used: string[], decrypt: Decrypt): Store {
 			const date = statSync(file).mtime;
 			const value = decrypt(name, file);
 			names.set(name, value && tokenFrom(value) !== undefined ? { state: "value", value, date } : { state: "unusable", date });
-		} catch (err) {
+		} catch {
 			// it stays unusable: whatever went wrong, it isn't "not there"
-			if (!codeOf(err)) throw err;
 		}
 	}
 	return { state: "fine", names };
@@ -127,6 +126,8 @@ export interface StatesInput {
 	deployed: ConfigLayer | null;
 	/** Parts of an earlier install are there. */
 	earlier: boolean;
+	/** The run names a path for the secrets file that the service doesn't read yet. */
+	moved?: boolean;
 	/** The storage the run names: by option, by `--config`, or by the choice in a menu. */
 	named: Backend | undefined;
 	/** The values given in this run. */
@@ -166,6 +167,12 @@ export interface Entry {
 	badCopy: boolean;
 	/** The deployed config names this key. */
 	deployedKey: boolean;
+	/** What the other storage has under the name. */
+	copy?: string;
+	/** Both storages have the same value, and the other one's may be deleted once the service has been seen to work. */
+	equal: boolean;
+	/** For a missing key: where something of an earlier one is left, when both storages can be read. */
+	left: Backend[];
 	/** The dates, in the storage of the run and in the other one. */
 	dates: { s: Date | undefined; o: Date | undefined };
 }
@@ -206,9 +213,10 @@ export interface States {
 	ways: Way[];
 	/** Something will be written to systemd-creds whatever is answered. */
 	writes: boolean;
+	/** An answer is carried out at once: the storage of the run is the one the service reads, and it is there. */
+	atOnce: boolean;
 }
 
-const bare = (value: string): string => value.replace(/[\r\n]+$/, "");
 const valueOf = (h: Held | undefined): string | undefined => (h?.state === "value" ? h.value : undefined);
 const notText = (store: Store): string | undefined => [...store.names].find(([, h]) => h.state === "not-text")?.[0];
 
@@ -219,6 +227,7 @@ export function credentialStates(i: StatesInput): States {
 	const S = i.stores[store];
 	const O = i.stores[other];
 	const firstInstall = !i.deployed && !i.earlier;
+	const atOnce = store === inUse && S.state === "fine" && !(store === "file" && i.moved);
 
 	const used = referencedCredNames(i.config);
 	const optional = new Set(optionalCredNames(i.config));
@@ -227,29 +236,45 @@ export function credentialStates(i: StatesInput): States {
 	const startNames = new Set(startCredNames({ owners: {}, ...i.config } as Config));
 	const needOf = (name: string): Need =>
 		!used.includes(name) ? "unused" : keys.has(name) ? "key" : optional.has(name) ? "optional" : "required";
+	/** With a config that is gone, every key the new one names was in use. */
+	const wasInUse = (name: string): boolean => (i.deployed ? deployedKeys.has(name) : i.earlier);
 
-	const entry = (name: string): Entry => {
+	/** What holds for `name` in a run that stores into `where` and names `named`. */
+	const look = (name: string, where: Backend, named: Backend | undefined) => {
 		const need = needOf(name);
-		const s = S.names.get(name);
+		const s = i.stores[where].names.get(name);
+		const O = i.stores[otherThan(where)];
 		const o = O.names.get(name);
 		const sv = valueOf(s);
 		const ov = valueOf(o);
-		const given = i.given[name];
-		// with a config that is gone, every key the new one names was in use
-		const deployedKey = need === "key" && (i.deployed ? deployedKeys.has(name) : i.earlier);
+		const deployedKey = need === "key" && wasInUse(name);
 		const state: State = ((): State => {
 			if (need === "unused") return "C9";
-			if (given !== undefined) return "C1";
+			if (i.given[name] !== undefined) return "C1";
 			if (name === i.creates) return "C1n";
-			if (sv !== undefined) return firstInstall || ov === undefined || bare(ov) === bare(sv) ? "C2" : store === inUse ? "C8" : "C8m";
+			if (sv !== undefined) return firstInstall || ov === undefined || sameValue(sv, ov) ? "C2" : where === inUse ? "C8" : "C8m";
 			if (firstInstall) return "F1";
 			if (need === "optional") return "C7";
 			if (need === "key") return deployedKey || s || o || O.state === "damaged" || O.state === "unreadable" ? "C5" : "C6";
 			return ov === undefined ? "C4" : "C3";
 		})();
+		const stops =
+			state === "C1n" ||
+			state === "C3" ||
+			state === "C4" ||
+			state === "C5" ||
+			(state === "C7" && ov !== undefined && named === undefined) ||
+			(state === "F1" && need === "required");
+		return { need, s, o, sv, ov, deployedKey, state, stops };
+	};
+
+	const entry = (name: string): Entry => {
+		const { need, s, o, sv, ov, deployedKey, state, stops } = look(name, store, i.named);
+		const given = i.given[name];
 		const kept = need !== "unused" && need !== "optional" && sv === undefined;
+		const removable = notText(O) === undefined;
 		// only a copy the service doesn't use, and only where it goes at once
-		const dropNow = o !== undefined && store === inUse && !kept && notText(O) === undefined;
+		const dropNow = o !== undefined && atOnce && !kept && removable;
 		const writable = i.encrypts || store === "file";
 		const can = (...choices: Array<Choice | false>): Choice[] =>
 			choices.filter((c): c is Choice => c !== false && (writable || (c !== "use" && c !== "new")));
@@ -278,13 +303,7 @@ export function credentialStates(i: StatesInput): States {
 		else if (ov !== undefined) [source, choices] = ["none", can("use", dropNow && "delete", "leave")];
 		else source = "to be typed";
 
-		const stops =
-			state === "C1n" ||
-			state === "C3" ||
-			state === "C4" ||
-			state === "C5" ||
-			(state === "C7" && ov !== undefined && i.named === undefined) ||
-			(state === "F1" && need === "required");
+		const readable = [S, O].every((x) => x.state === "fine" || x.state === "gone");
 		return {
 			name,
 			need,
@@ -292,6 +311,7 @@ export function credentialStates(i: StatesInput): States {
 			source,
 			...(sv === undefined ? {} : { kept: sv }),
 			...(value === undefined ? {} : { value }),
+			...(ov === undefined ? {} : { copy: ov }),
 			choices,
 			stops,
 			has: source !== "none" && !(need === "optional" && source === "to be typed"),
@@ -301,6 +321,8 @@ export function credentialStates(i: StatesInput): States {
 			broken: s?.state === "unusable",
 			badCopy: need !== "unused" && o?.state === "unusable",
 			deployedKey,
+			equal: need !== "unused" && sv !== undefined && ov !== undefined && sameValue(sv, ov) && removable,
+			left: state === "C5" && readable ? [...(s ? [store] : []), ...(o ? [other] : [])] : [],
 			dates: { s: s?.date, o: o?.date }
 		};
 	};
@@ -312,58 +334,72 @@ export function credentialStates(i: StatesInput): States {
 	const has = (where: Backend, name: string): boolean =>
 		i.given[name] !== undefined || valueOf(i.stores[where].names.get(name)) !== undefined;
 	const required = used.filter((n) => needOf(n) === "required");
-	const needed = used.filter((n) => required.includes(n) || (needOf(n) === "key" && (i.deployed ? deployedKeys.has(n) : i.earlier)));
-	const everything = (where: Backend): boolean => needed.every((n) => has(where, n));
-	/** The storage named, with what it lacks in one file (all names at once: the option exists once). */
+	/** Whether a run that stores into `where`, naming `named`, gets past the checks: only then is its line printed. */
+	const goes = (where: Backend, named: Backend | undefined): boolean => {
+		const s = i.stores[where];
+		return (s.state === "fine" || s.state === "gone") && notText(s) === undefined && used.every((n) => !look(n, where, named).stops);
+	};
+	/** The storage named, with what stops there in one file (all names at once: the option exists once). */
 	const giving = (where: Backend): Way => {
 		const from = otherThan(where);
 		const value = (b: Backend, n: string): string | undefined => valueOf(i.stores[b].names.get(n));
-		const give = used.filter((n) => value(where, n) === undefined && (needed.includes(n) || value(from, n) !== undefined));
+		const give = used.filter((n) => {
+			const here = value(where, n);
+			const given = i.given[n];
+			// this line replaces the run's own --secrets-file, so what that changes goes into the new one
+			if (given !== undefined) return here === undefined || !sameValue(here, given);
+			return here === undefined && (look(n, where, where).stops || value(from, n) !== undefined);
+		});
+		const inOtherFile = (n: string): boolean => {
+			const there = value(from, n);
+			return there !== undefined && (i.given[n] === undefined || sameValue(there, i.given[n]));
+		};
 		const differs = (n: string): boolean => {
 			const [a, b] = [value(where, n), value(from, n)];
-			return a !== undefined && b !== undefined && bare(a) !== bare(b);
+			return a !== undefined && b !== undefined && !sameValue(a, b);
 		};
-		const otherFile = from === "file" && give.every((n) => value(from, n) !== undefined) && !(where === inUse && used.some(differs));
+		const otherFile = from === "file" && give.every(inOtherFile) && !(where === inUse && used.some(differs));
 		return { use: where, give, otherFile, menu: false, line: true };
 	};
 	const named = (use: Backend | undefined, menu: boolean, line: boolean): Way => ({ use, give: [], otherFile: false, menu, line });
-	/** The run named a storage the config doesn't, and the config's has everything: also without the option. */
+	/** The run named a storage the config doesn't: also without the option, if that run goes on. */
 	const unnamed =
-		i.named !== undefined && inUse !== undefined && inUse !== i.named && everything(inUse) ? [named(undefined, false, true)] : [];
+		i.named !== undefined && inUse !== undefined && inUse !== i.named && goes(inUse, undefined) ? [named(undefined, false, true)] : [];
 
-	const writes =
-		store === "systemd-creds" && credentials.some((e) => (e.source !== "S" && e.source !== "none") || ["C3", "C4", "C5"].includes(e.state));
+	const writes = store === "systemd-creds" && credentials.some((e) => e.has && e.source !== "S");
 
 	const problems: Problem[] = [];
 	const problem = (id: Problem["id"], at: Backend, ways: Way[], stops = true, extra: { reason?: string; name?: string } = {}): void =>
 		void problems.push({ id, store: at, ways, stops, reason: extra.reason ?? i.stores[at].reason, name: extra.name });
-	const either = [named("systemd-creds", true, true), named("file", true, true)];
 	if (!i.deployed && i.named === undefined) {
-		if (i.earlier) problem("P2", store, either);
-		else problem("F1", store, either, i.stores.file.state !== "gone" && (i.stores.file.names.size > 0 || i.stores.file.state !== "fine"));
+		const either = (["systemd-creds", "file"] as const).map((b) => named(b, true, goes(b, b)));
+		const ways = either.some((w) => w.line) ? either : [...either, giving("systemd-creds")];
+		if (i.earlier) problem("P2", store, ways);
+		else problem("F1", store, ways, i.stores.file.state !== "gone" && (i.stores.file.names.size > 0 || i.stores.file.state !== "fine"));
 	}
-	const elsewhere = required.some((n) => has(other, n)) ? [named(other, true, everything(other)), ...unnamed] : unnamed;
+	const elsewhere = required.some((n) => has(other, n)) ? [named(other, true, goes(other, other)), ...unnamed] : unnamed;
 	const entryName = notText(S);
 	if (S.state === "unreadable" || entryName !== undefined)
 		problem("P4", store, elsewhere, true, entryName === undefined ? {} : { name: entryName });
 	const nothing = required.length > 0 && required.every((n) => !S.names.has(n) && i.given[n] === undefined);
-	if (S.state === "damaged" || (store === inUse && nothing)) problem("P3", store, [...elsewhere, giving(store)]);
+	// at a path the service doesn't read yet, nothing there is how it starts
+	if (S.state === "damaged" || (store === inUse && nothing && !(store === "file" && i.moved)))
+		problem("P3", store, [...elsewhere, giving(store)]);
 	if (!i.encrypts && writes)
-		problem("P5", store, [named("file", true, everything("file")), ...(everything("file") ? [] : [giving("file")]), ...unnamed]);
+		problem("P5", store, [named("file", true, goes("file", "file")), ...(goes("file", "file") ? [] : [giving("file")]), ...unnamed]);
 	if (O.state === "unreadable" || O.state === "damaged") problem("P8", other, [], false);
 	const otherName = notText(O);
 	if (otherName !== undefined) problem("P9", other, [], false, { name: otherName });
 
-	const stopping = credentials.filter((e) => e.stops);
-	const ways = stopping.length
+	const ways = credentials.some((e) => e.stops)
 		? [
-				...(stopping.some((e) => e.state === "C7") ? [named(store, false, true)] : []),
-				...(required.length > 0 && everything(other) && stopping.some((e) => e.state !== "C7") ? [named(other, false, true)] : []),
+				...(goes(store, store) ? [named(store, false, true)] : []),
+				...(goes(other, other) ? [named(other, false, true)] : []),
 				giving(store),
 				...unnamed
 			]
 		: [];
-	return { inUse, store, other, problems, credentials, ways, writes };
+	return { inUse, store, other, problems, credentials, ways, writes, atOnce };
 }
 
 /** What holds with `config` deployed and nothing given: after an install, and for the `otp` commands. */

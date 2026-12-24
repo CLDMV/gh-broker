@@ -14,10 +14,10 @@
  */
 
 /**
- * The read-only part of an install: the config of this run, the secrets path, which storage counts, the
- * checks of what the files hold and every question, and after it the checks of folders and links
- * ({@link checkPlaces}), which run once the folders are set. Nothing on the system is changed here,
- * except that the encryption test makes systemd's host key on a host that has none yet.
+ * The part of an install before its first change: the config of this run, the secrets path, which storage
+ * counts, the checks of what the files hold and every question, and after it the checks of folders and links
+ * ({@link checkPlaces}), which run once the folders are set. Here only an answer in the question round
+ * writes, and the encryption test makes systemd's host key on a host that has none yet.
  * `install.ts` and the tests call this same function.
  */
 import { realpathSync } from "node:fs";
@@ -31,14 +31,16 @@ import { scrubSeedCredName } from "./otp-cli.ts";
 import { assertKnownSecrets, explicitValue } from "./credentials.ts";
 import { credsDirOf } from "./cred-files.ts";
 import { configText, type StoreRun } from "./store-step.ts";
-import { settle, storeNotes, SettledStop, type SettleInput } from "./stores-flow.ts";
+import { dropEqualCopies, settle, storeNotes, SettledStop, type SettleInput } from "./stores-flow.ts";
 import type { Backend } from "./stores.ts";
 
 export const UNCHANGED = "Nothing was changed; the installed version keeps running.";
 
 export type { Backend };
 
-export interface PreflightInput {
+type Shared = "ask" | "choose" | "promptHidden" | "log" | "decrypt" | "testEncrypt" | "showKey" | "put" | "drop";
+
+export interface PreflightInput extends Pick<SettleInput, Shared> {
 	argv: string[];
 	opts: InstallArgs;
 	/** Tokens from `--secrets-file`. */
@@ -51,23 +53,12 @@ export interface PreflightInput {
 	paths: { config: string; secrets: string };
 	/** How this run is started again, up to `install`. */
 	command: string[];
-	ask: (q: string) => Promise<string>;
 	confirm: (q: string) => Promise<boolean>;
-	choose: (preselect: Backend) => Promise<Backend>;
-	promptHidden: (q: string) => Promise<string>;
-	log: (message: string) => void;
 	step: (name: string) => void;
-	decrypt: (name: string, file: string) => string | null | undefined;
-	/** Encrypt a short text; throws when systemd-creds can't. */
-	testEncrypt: () => void;
 	/** Whether there is a terminal to answer on. */
 	tty?: boolean;
 	/** Parts of an earlier install are there. */
 	earlier?: boolean;
-	/** What the question round carries out at once. */
-	showKey: SettleInput["showKey"];
-	put: SettleInput["put"];
-	drop: SettleInput["drop"];
 }
 
 export interface Preflight {
@@ -76,10 +67,12 @@ export interface Preflight {
 	run: Omit<StoreRun, "configPlace">;
 	/** What {@link checkPlaces} needs. */
 	places: { current: ConfigLayer | null; inForce: string };
-	/** What the question round carried out already. */
-	settled: string[];
+	/** The lines that follow a later stop, when the question round carried something out. */
+	settledNote: string;
 	/** The lines about the storages once the install is done. */
 	notes: () => string[];
+	/** Deletes the equal copies, once the service has been seen to work. */
+	dropCopies: () => void;
 }
 
 const PLAIN = /^[A-Za-z0-9_./:=@-]+$/;
@@ -132,7 +125,7 @@ function deployedConfig(path: string): ConfigLayer | null {
 	return current;
 }
 
-/** Every check and question of an install. Every stop throws and says that nothing was changed. */
+/** Every check and question of an install. Every stop throws and says what was changed, if anything. */
 export async function preflight(o: PreflightInput): Promise<Preflight> {
 	try {
 		return await checks(o);
@@ -200,7 +193,8 @@ async function checks(o: PreflightInput): Promise<Preflight> {
 	// The App private key (if config.app is ever set) is a multi-line PEM the
 	// single-line prompt can't accept — it must be supplied out-of-band.
 	const appKeyName = merged.app?.privateKey?.startsWith("cred:") ? merged.app.privateKey.slice("cred:".length) : undefined;
-	const { states, seen, values, settled } = await settle({
+	const { states, seen, settledNote } = await settle({
+		...o,
 		config: merged,
 		deployed: current,
 		earlier: o.earlier ?? false,
@@ -208,20 +202,11 @@ async function checks(o: PreflightInput): Promise<Preflight> {
 		fromFile: opts.provider ? undefined : fromFile,
 		given,
 		creates: npmMint ? npmTokenName : undefined,
+		moved: paths.secrets !== inForce,
 		paths: { config: paths.config, secrets: paths.secrets, credsDir },
-		inForce,
 		terminal: !opts.nonInteractive && (o.tty ?? true),
-		decrypt: o.decrypt,
-		testEncrypt: o.testEncrypt,
-		choose: o.choose,
-		ask: o.ask,
-		promptHidden: o.promptHidden,
-		log,
 		appKeyName,
 		line: (provider, file) => commandWith(o.command, o.argv, provider, file),
-		showKey: o.showKey,
-		put: o.put,
-		drop: o.drop,
 		seenConfig,
 		notText: (name) => notText(name, paths.secrets).message
 	});
@@ -233,12 +218,16 @@ async function checks(o: PreflightInput): Promise<Preflight> {
 	const toMake = (name: string | undefined): string | undefined => stays.find((e) => e.name === name && e.source === "to be made")?.name;
 	const existingFile: Record<string, string> = {};
 	if (provider === "file") for (const e of states.credentials) if (e.kept !== undefined) existingFile[e.name] = e.kept;
+	const values: Record<string, string> = {};
+	for (const e of states.credentials) if (e.source === "answer") values[e.name] = e.value!;
 	const inStorage = new Set(states.credentials.filter((e) => e.kept !== undefined || e.broken).map((e) => e.name));
 
 	return {
 		merged,
 		places: { current, inForce },
-		settled,
+		settledNote,
+		dropCopies: () =>
+			dropEqualCopies({ paths: { config: paths.config, secrets: paths.secrets, credsDir }, decrypt: o.decrypt, drop: o.drop, log }),
 		notes: () => storeNotes({ config: merged, paths: { secrets: paths.secrets, credsDir }, decrypt: o.decrypt, before: states }),
 		run: {
 			provider,
