@@ -54,6 +54,7 @@ export function daemonSetup(dir: string, opts: { fakeApi: string; fakeMcp: strin
 			"example-org-scrub-pat": "scrub-pat-token",
 			"example-org-otp-seed": "JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP",
 			"example-org-scrub-otp-seed": "KRSXG5CTMVRXEZLUKRSXG5CTMVRXEZLU",
+			"example-org-scrub-packages": "scrub-packages-token",
 			"example-org-packages": "packages-token"
 		})
 	);
@@ -93,6 +94,7 @@ export function daemonSetup(dir: string, opts: { fakeApi: string; fakeMcp: strin
 			agents: ["repo"], // the OTHER agent is deliberately not listed
 			credential: "cred:example-org-scrub-pat",
 			otpSeed: "cred:example-org-scrub-otp-seed",
+			packages: { credential: "cred:example-org-scrub-packages" },
 			holdingRepo: "example-org/example-holding",
 			protectedRepos: ["example-org/example-infra", "example-org/example-holding"],
 			pacingSeconds: 1,

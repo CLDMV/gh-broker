@@ -140,7 +140,7 @@ describe("the destruction-set read", () => {
 			},
 			"GET /repos/{owner}/{repo}/projects": [{ id: 1 }, { id: 2 }]
 		});
-		const set = await readDestructionSet(ok, "example-org", "repo", 11);
+		const set = await readDestructionSet(ok, "example-org", "repo", 11, { packages: async () => ({ known: true, items: [] }) });
 		expect(set).toMatchObject({
 			forks: 3,
 			stars: 9,
@@ -148,8 +148,8 @@ describe("the destruction-set read", () => {
 			wiki: true,
 			pages: true,
 			projects: 2,
-			// The completed read (slice 3): PRs, discussions and Packages via GraphQL, the
-			// secret counts from the totals endpoints, deploy keys and advisories from the lists.
+			// The completed read (slice 3): PRs and discussions via GraphQL, Packages from their
+			// own reader, the secret counts from the totals endpoints, deploy keys and advisories from the lists.
 			pullRequests: 0,
 			discussions: 0,
 			packages: 0,
