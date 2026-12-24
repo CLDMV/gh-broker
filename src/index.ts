@@ -121,13 +121,13 @@ async function main(): Promise<void> {
 	// afterwards the service works by the resolved ids (design #291 §3). Fails closed: an
 	// unresolved name, unstored credential, undecodable seed or an unusable state folder
 	// leaves scrub unavailable with the reason, never a daemon that won't start.
+	// The bound on each of the scrub service's GitHub calls.
+	const scrubTimeoutMs = Number(process.env.GH_BROKER_SCRUB_TIMEOUT_MS ?? 10_000);
 	// The scrub seams' GitHub API base: the crash/e2e harness points it at its fake
 	// GitHub (127.0.0.1 in-pod only). The override is a TEST HOOK (round-2 review item 6):
 	// it applies only when the harness arms GH_BROKER_SCRUB_TEST_HOOKS, which the
 	// installed service never sets; production keeps api.github.com whatever the
 	// environment carries.
-	// The bound on each of the scrub service's GitHub calls.
-	const scrubTimeoutMs = Number(process.env.GH_BROKER_SCRUB_TIMEOUT_MS ?? 10_000);
 	const scrubApiBaseUrl = testHooksEnabled() ? process.env.GH_BROKER_SCRUB_API_BASE_URL : undefined;
 	const scrubOctokit = (scrub: NonNullable<typeof config.scrub>): Octokit =>
 		new Octokit({ auth: secrets.resolve(scrub.credential), ...(scrubApiBaseUrl ? { baseUrl: scrubApiBaseUrl } : {}) });
