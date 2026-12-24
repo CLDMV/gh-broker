@@ -24,6 +24,9 @@ import { cantStartFrom } from "../src/cli/stores.ts";
 import { UNCHANGED, type Preflight } from "../src/cli/preflight.ts";
 import { storeStep } from "../src/cli/store-step.ts";
 import { SeedStoredError } from "../src/cli/otp.ts";
+import { secretsBlock } from "../src/cli/config-merge.ts";
+import { secretsAt } from "../src/cli/secret-store.ts";
+import { secretsPathInForce } from "../src/cli/secrets-path.ts";
 import type { ConfigLayer } from "../src/cli/config-merge.ts";
 import {
 	check,
@@ -221,8 +224,8 @@ describe("the question round", () => {
 		const w = inUse({ otp });
 		const before = snapshot(w.dir);
 		const events: string[] = [];
-		// use the copy, use the copy, make a new key
-		const ready = await check(w, ["--secrets-provider", "file"], terminal(["1", "1", "1"], { events }));
+		// copy the missing ones, make a new key
+		const ready = await check(w, ["--secrets-provider", "file"], terminal(["1", "1"], { events }));
 		expect(events).toEqual([]);
 		expect(snapshot(w.dir)).toEqual(before);
 		expect(ready.run.plan.imported).toEqual(both);
@@ -234,7 +237,7 @@ describe("the question round", () => {
 
 	it("a key that was stored, in a move that fails later: the message says which storage has it", async () => {
 		const w = inUse({ otp });
-		const ready = await check(w, ["--secrets-provider", "file"], terminal(["1", "1", "1"]));
+		const ready = await check(w, ["--secrets-provider", "file"], terminal(["1", "1"]));
 		const stop = (): never => {
 			throw new Error("disk full.");
 		};
@@ -615,5 +618,231 @@ describe("what keeps the service from starting", () => {
 		writeFileSync(w.secrets, "nope");
 		const config = { ...example, secrets: { provider: "file" as const } };
 		expect(() => cantStartFrom({ config, paths: { secrets: w.secrets, credsDir: w.creds }, decrypt })).toThrow("(not valid JSON)");
+	});
+});
+
+const QUESTION = "copy the missing ones from the storage used until now?";
+const TO_FILE = ["--secrets-provider", "file"];
+
+describe("a move: one question for all that is missing", () => {
+	it("yes takes every copy, and nothing is written yet", async () => {
+		const w = inUse();
+		const before = snapshot(w.dir);
+		const t = terminal(["1"]);
+		const ready = await check(w, TO_FILE, t);
+		expect(t.out.join("\n")).toContain(QUESTION);
+		expect(ready.run.plan.imported).toEqual(both);
+		expect(snapshot(w.dir)).toEqual(before);
+	});
+
+	it("Enter cancels, and nothing changed", async () => {
+		const w = inUse();
+		const before = snapshot(w.dir);
+		expect(await failed(w, TO_FILE, terminal([]))).toBe(`Cancelled.\n${UNCHANGED}`);
+		expect(snapshot(w.dir)).toEqual(before);
+	});
+
+	it("after a no each one is asked", async () => {
+		const t = terminal(["2", "1", "1"]);
+		const ready = await check(inUse(), TO_FILE, t);
+		const out = t.out.join("\n");
+		expect(out.split(QUESTION)).toHaveLength(2);
+		expect(out).toContain("acme-read is missing in the secrets file");
+		expect(out).toContain("acme-write is missing in the secrets file");
+		expect(ready.run.plan.imported).toEqual(both);
+	});
+
+	it("only optional ones are missing: no question for all", async () => {
+		const w = inUse(npm);
+		putCred(w, "npm-token", "T");
+		putSecrets(w, both);
+		const t = terminal(["2"]);
+		await check(w, TO_FILE, t);
+		const out = t.out.join("\n");
+		expect(out).not.toContain(QUESTION);
+		expect(out).toContain("npm-token is missing in the secrets file");
+	});
+
+	it("the drop-in can't be removed after the config is written: no text says the service still uses the old storage", async () => {
+		const w = inUse({ otp });
+		const ready = await check(w, TO_FILE, terminal(["1", "1"]));
+		const removeDropin = (): never => {
+			throw new Error("busy.");
+		};
+		const message = await storeStep(runOf(ready), effects(w, ready, [], { removeDropin })).then(
+			() => "",
+			(err: Error) => err.message
+		);
+		expect(message).toContain("The key shown above (otp-seed) is stored.");
+		expect(message).not.toContain("still uses");
+	});
+});
+
+/** A config on systemd-creds that still names where a secrets file of its own path was. */
+function withLeftover(tokens?: unknown): { w: World; old: string } {
+	const w = at();
+	const old = join(w.dir, "own.json");
+	deploy(w, { secrets: { provider: "systemd-creds", leftover: old } });
+	putCred(w, "acme-read", "R");
+	putCred(w, "acme-write", "W");
+	if (tokens) writeFileSync(old, JSON.stringify(tokens));
+	return { w, old };
+}
+const secretsIn = (w: World): unknown => JSON.parse(readFileSync(w.config, "utf8")).secrets;
+
+describe("a secrets file at a path of its own", () => {
+	it("a move to systemd-creds keeps the path, until the last copy there is deleted", async () => {
+		const w = at();
+		const own = join(w.dir, "own.json");
+		deploy(w, { secrets: { provider: "file", path: own } });
+		writeFileSync(own, JSON.stringify(both));
+		const events: string[] = [];
+		const argv = ["-y", "--secrets-provider", "systemd-creds", "--secrets-file", own];
+		const ready = await check(w, argv, { imported: both, events });
+		expect(ready.merged.secrets).toEqual({ provider: "systemd-creds", leftover: own });
+		await storeStep(runOf(ready), effects(w, ready));
+		expect(secretsIn(w)).toEqual({ provider: "systemd-creds", leftover: own });
+		ready.dropCopies();
+		expect(JSON.parse(readFileSync(own, "utf8"))).toEqual({});
+		expect(events).toContain("forget");
+		expect(secretsIn(w)).toEqual({ provider: "systemd-creds" });
+	});
+
+	it("a move back to the file uses that path again", async () => {
+		const { w, old } = withLeftover(both);
+		const ready = await check(w, ["-y", ...TO_FILE]);
+		expect(ready.run.paths.secrets).toBe(old);
+		expect(ready.merged.secrets).toEqual({ provider: "file", path: old });
+	});
+
+	it("nothing at that path: naming the file stops, and the lines go on", async () => {
+		const { w, old } = withLeftover();
+		const message = await goesOn(w, ["-y", ...TO_FILE]);
+		expect(message).toContain(`the secrets file ${old} holds none of the tokens the config needs.`);
+	});
+
+	it("another path while that one holds something stops", async () => {
+		const { w, old } = withLeftover(both);
+		const argv = ["-y", ...TO_FILE, "--secrets-path", join(w.dir, "new.json")];
+		const message = await failed(w, argv, {});
+		expect(message).toContain(`secrets.leftover names ${old}, which holds something`);
+		expect(message).toContain(UNCHANGED);
+	});
+
+	it("the last copy deleted by an answer: the config of this run doesn't keep the path", async () => {
+		const { w } = withLeftover({ "acme-read": "OLD" });
+		const ready = await check(w, [], terminal(["2"]));
+		expect(ready.merged.secrets).toEqual({ provider: "systemd-creds" });
+	});
+
+	it("nothing found there is noted, and the path is kept", async () => {
+		const { w, old } = withLeftover();
+		const ready = await check(w, ["-y"]);
+		expect(ready.merged.secrets).toEqual({ provider: "systemd-creds", leftover: old });
+		expect(ready.notes()).toEqual([`nothing is at ${old}, which secrets.leftover names. Is a disk not mounted?`]);
+	});
+
+	it("secretsBlock moves the path to leftover and back", () => {
+		expect(secretsBlock("systemd-creds", { path: "/s.json" }, "/s.json")).toEqual({ provider: "systemd-creds", leftover: "/s.json" });
+		expect(secretsBlock("systemd-creds", { leftover: "/s.json" })).toEqual({ provider: "systemd-creds", leftover: "/s.json" });
+		expect(secretsBlock("file", { leftover: "/s.json" })).toEqual({ provider: "file", path: "/s.json" });
+		expect(secretsBlock("file", { path: "/n.json", leftover: "/s.json" })).toEqual({ provider: "file", path: "/n.json" });
+		expect(() => secretsBlock("systemd-creds", { path: "/n.json" }, "/s.json")).toThrow(/only used by the "file" provider/);
+	});
+
+	it("the path in force is the leftover one when the config names no other", () => {
+		expect(secretsPathInForce({ secrets: { leftover: "/s.json" } }, "/d.json", "/c.json")).toBe("/s.json");
+		expect(secretsPathInForce({ secrets: { path: "/p.json", leftover: "/s.json" } }, "/d.json", "/c.json")).toBe("/p.json");
+	});
+
+	it.each([
+		[undefined, "nothing"],
+		["{}", "empty"],
+		['{"a":5}', "something"],
+		["nope", "something"]
+	])("what is at a secrets file's place: %s is %s", (text, what) => {
+		const path = join(at().dir, "s.json");
+		if (text !== undefined) writeFileSync(path, text);
+		expect(secretsAt(path)).toBe(what);
+	});
+});
+
+describe("in a move every printed line goes on", () => {
+	const toCreds = ["-y", "--secrets-provider", "systemd-creds"];
+	const toFile = ["-y", ...TO_FILE];
+	const fromFile = (): World => {
+		const w = at();
+		deploy(w, { secrets: { provider: "file" } });
+		putSecrets(w, both);
+		return w;
+	};
+	const rows: Array<[string, () => World, string[], Extra?]> = [
+		[
+			"a token nowhere",
+			() => {
+				const w = at();
+				deploy(w, creds);
+				putCred(w, "acme-write", "W");
+				return w;
+			},
+			toFile
+		],
+		["from the secrets file", fromFile, toCreds],
+		["a key nowhere", () => inUse({ otp }), toFile],
+		["the npm token to be created", () => inUse(npm), [...toFile, "--npm"]],
+		[
+			"an optional one beside the tokens",
+			() => {
+				const w = inUse(npm);
+				putCred(w, "npm-token", "T");
+				return w;
+			},
+			toFile
+		],
+		[
+			"an entry that isn't a text in the named file",
+			() => {
+				const w = inUse();
+				putSecrets(w, { "acme-read": 5 });
+				return w;
+			},
+			toFile
+		],
+		[
+			"a credentials folder that can't be listed",
+			() => {
+				const w = fromFile();
+				writeFileSync(w.creds, "");
+				return w;
+			},
+			toCreds
+		],
+		[
+			"systemd-creds can't encrypt",
+			fromFile,
+			toCreds,
+			{
+				testEncrypt: noHostKey
+			}
+		]
+	];
+
+	it.each(rows)("%s", async (_what, make, argv, extra) => {
+		await goesOn(make(), argv, extra);
+	});
+});
+
+describe("install.ts", () => {
+	const src = (): string => readFileSync(join(process.cwd(), "src", "cli", "install.ts"), "utf8");
+
+	it("a failed folder sync of the secrets file reaches the store step", () => {
+		const text = src();
+		const write = text.slice(text.indexOf("writeSecrets: "), text.indexOf("readSecrets: "));
+		expect(write).toContain("io.warn = (m) => void (failed = m);");
+		expect(write).toContain("return failed;");
+	});
+
+	it("says to leave --secrets-file out from then on", () => {
+		expect(src()).toContain("From now on run the install without --secrets-file");
 	});
 });

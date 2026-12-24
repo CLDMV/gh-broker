@@ -103,7 +103,6 @@ async function install({ argv, deployed = null, file, linkOwner = ME, printed = 
 		imported: {},
 		env: {},
 		existingFile: readSecretsFile(planned.path),
-		decrypt: () => undefined,
 		mints: () => false,
 		mint: async () => "",
 		appKeyName: undefined,

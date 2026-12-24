@@ -29,7 +29,6 @@ function plan(over: Partial<Opts> = {}, answers: string[] = []) {
 		imported: {},
 		env: {},
 		existingFile: {},
-		decrypt: () => undefined,
 		mints: () => false,
 		mint,
 		appKeyName: undefined,
@@ -74,12 +73,9 @@ describe("credentialPlan", () => {
 		expect(plan({ imported: { "cldmv-read": "" }, env: { GH_BROKER_SECRET_CLDMV_READ: "" } }).p.explicit("cldmv-read")).toBeUndefined();
 	});
 
-	it("resolves explicit → stored file → decrypt → prompt", async () => {
+	it("resolves explicit → stored file → prompt", async () => {
 		expect(await plan({ cliSecrets: { "cldmv-read": "cli" }, existingFile: { "cldmv-read": "old" } }).p.resolve("cldmv-read")).toBe("cli");
-		expect(await plan({ existingFile: { "cldmv-read": "old" }, decrypt: () => "dec" }).p.resolve("cldmv-read")).toBe("old");
-		const d = plan({ decrypt: () => "dec" });
-		expect(await d.p.resolve("cldmv-read")).toBe("dec");
-		expect(d.logs).toContain("  cldmv-read: migrated from systemd-creds");
+		expect(await plan({ existingFile: { "cldmv-read": "old" } }).p.resolve("cldmv-read")).toBe("old");
 		const prompted = plan({}, ["typed"]);
 		expect(await prompted.p.resolve("cldmv-read")).toBe("typed");
 		expect(prompted.promptHidden).toHaveBeenCalledWith("  cldmv-read (input hidden): ");
@@ -127,11 +123,10 @@ describe("credentialPlan", () => {
 			]);
 		});
 
-		it("rotates on an explicit value or a plaintext entry, and notes a replaced npm token", async () => {
+		it("rotates on an explicit value, and notes a replaced npm token", async () => {
 			const c = creds(["cldmv-read", "cldmv-write", "npm-token"]);
 			const { p, logs } = plan({
-				cliSecrets: { "cldmv-read": "new-read" },
-				existingFile: { "cldmv-write": "file-write" },
+				cliSecrets: { "cldmv-read": "new-read", "cldmv-write": "file-write" },
 				mints: (n) => n === "npm-token"
 			});
 			expect(await p.storeSystemd(c.io)).toEqual(["cldmv-read", "cldmv-write", "npm-token"]);

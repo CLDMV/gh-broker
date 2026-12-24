@@ -119,6 +119,12 @@ export function check(w: World, argv: string[], extra: Extra = {}): Promise<Pref
 		decrypt,
 		testEncrypt: () => void events.push("test-encrypt"),
 		showKey: async (_seed, scrub) => void events.push(scrub ? "show scrub key" : "show key"),
+		forget: () => {
+			events.push("forget");
+			const config = JSON.parse(readFileSync(w.config, "utf8"));
+			delete config.secrets.leftover;
+			writeFileSync(w.config, JSON.stringify(config));
+		},
 		// as the real ones: nothing is written when what the answer was about has changed
 		put: (deployed, name, value, unchanged) => {
 			unchanged();

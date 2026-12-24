@@ -92,14 +92,14 @@ describe("the order of the writes", () => {
 		expect(existsSync(`${w.config}.lock`)).toBe(false);
 	});
 
-	it("file: the secrets file, the drop-in's removal, the config; the values come from --secrets-file", async () => {
+	it("file: the secrets file, the config, the drop-in's removal; the values come from --secrets-file", async () => {
 		const w = at();
 		deploy(w, { secrets: { provider: "systemd-creds" } });
 		putCred(w, "acme-read", "R");
 		putCred(w, "acme-write", "W");
 		const { events, run } = await prepared(w, ["-y", "--secrets-provider", "file"]);
 		expect(await run()).toBe("");
-		expect(writes(events)).toEqual(["write secrets", "remove dropin", "write config"]);
+		expect(writes(events)).toEqual(["write secrets", "write config", "remove dropin"]);
 		expect(JSON.parse(readFileSync(w.secrets, "utf8"))).toEqual(both);
 	});
 
@@ -205,8 +205,8 @@ describe("the lock is checked directly before each write", () => {
 	it.each([
 		["systemd-creds", "the drop-in", "syncCreds", "dropin"],
 		["systemd-creds", "the config", "writeDropin", "write config"],
-		["file", "the drop-in's removal", "readSecrets", "remove dropin"],
-		["file", "the config", "removeDropin", "write config"]
+		["file", "the config", "readSecrets", "write config"],
+		["file", "the drop-in's removal", "writeConfig", "remove dropin"]
 	] as const)("%s, taken over just before %s", async (provider, _what, before, write) => {
 		const { ready, events, run } = await prepared(at(), ["-y", "--secrets-provider", provider]);
 		const w = worldOf(ready.run.paths.config);
