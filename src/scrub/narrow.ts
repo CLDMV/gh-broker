@@ -44,6 +44,15 @@ export function errStatus(err: unknown): number | undefined {
 	return err.status;
 }
 
+/**
+ * The status of a real answer from GitHub: only an error that carries `response` has one. Octokit gives its own
+ * network errors and timeouts status 500 without a `response`, and those are no answer.
+ */
+export function answerStatus(err: unknown): number | undefined {
+	if (!isRecord(err) || !isRecord(err.response) || typeof err.response.status !== "number") return undefined;
+	return err.response.status;
+}
+
 /** A record's string field, undefined when absent or mistyped. */
 export function str(value: unknown): string | undefined {
 	return typeof value === "string" ? value : undefined;
