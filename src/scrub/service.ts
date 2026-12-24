@@ -2507,7 +2507,7 @@ export class ScrubService implements ScrubVerbs {
 		const requireSession = (state: ScrubState, now: ChainRecord | undefined): void => {
 			if (grant.step !== "open" && now && !this.startSessionLive(state, now, now.sessions.at(-1)))
 				throw new ScrubRefusal(
-					`the chain at ${fullName} has no live session anymore — nothing was drawn and the item stays ready. Open a continuation session first, then draw it again: a draw without a live session drops the item and halts the chain`,
+					`the chain at ${fullName} has no live session anymore — nothing was drawn and nothing was saved; the item stays ready. Open a continuation session first, while the grant is still live, then draw it again under the session name the grant was approved for ("${grant.session}"): another name revokes the whole grant, and a draw without a live session drops the item and halts the chain`,
 					{ scrub: context }
 				);
 		};
