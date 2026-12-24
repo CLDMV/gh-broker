@@ -18,7 +18,7 @@
  * stops of a run without a terminal and the lines after the install, on real files.
  */
 import { describe, it, expect, afterAll } from "vitest";
-import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { cantStartFrom } from "../src/cli/stores.ts";
 import { UNCHANGED, type Preflight } from "../src/cli/preflight.ts";
@@ -27,6 +27,7 @@ import { SeedStoredError } from "../src/cli/otp.ts";
 import { secretsBlock } from "../src/cli/config-merge.ts";
 import { secretsAt } from "../src/cli/secret-store.ts";
 import { secretsPathInForce } from "../src/cli/secrets-path.ts";
+import { namedSecretsFile } from "../src/secrets.ts";
 import type { ConfigLayer } from "../src/cli/config-merge.ts";
 import {
 	check,
@@ -742,17 +743,74 @@ describe("a secrets file at a path of its own", () => {
 		expect(ready.notes()).toEqual([`nothing is at ${old}, which secrets.leftover names. Is a disk not mounted?`]);
 	});
 
-	it("secretsBlock moves the path to leftover and back", () => {
-		expect(secretsBlock("systemd-creds", { path: "/s.json" }, "/s.json")).toEqual({ provider: "systemd-creds", leftover: "/s.json" });
-		expect(secretsBlock("systemd-creds", { leftover: "/s.json" })).toEqual({ provider: "systemd-creds", leftover: "/s.json" });
-		expect(secretsBlock("file", { leftover: "/s.json" })).toEqual({ provider: "file", path: "/s.json" });
-		expect(secretsBlock("file", { path: "/n.json", leftover: "/s.json" })).toEqual({ provider: "file", path: "/n.json" });
-		expect(() => secretsBlock("systemd-creds", { path: "/n.json" }, "/s.json")).toThrow(/only used by the "file" provider/);
+	it.each([
+		["an empty file", {}],
+		["only an unused entry", { old: "x" }]
+	])("a move back at a terminal with %s there reaches the question for all", async (_what, tokens) => {
+		const { w } = withLeftover(tokens);
+		const t = terminal(["1"]);
+		const ready = await check(w, TO_FILE, t);
+		expect(t.out.join("\n")).toContain(QUESTION);
+		expect(ready.run.plan.imported).toEqual(both);
 	});
 
-	it("the path in force is the leftover one when the config names no other", () => {
-		expect(secretsPathInForce({ secrets: { leftover: "/s.json" } }, "/d.json", "/c.json")).toBe("/s.json");
-		expect(secretsPathInForce({ secrets: { path: "/p.json", leftover: "/s.json" } }, "/d.json", "/c.json")).toBe("/p.json");
+	it("with the secrets file as the storage, a leftover path doesn't count", async () => {
+		const w = at();
+		const old = join(w.dir, "own.json");
+		deploy(w, { secrets: { provider: "file", leftover: old } });
+		putSecrets(w, both);
+		writeFileSync(old, JSON.stringify({ "acme-read": "OLD-R", "acme-write": "OLD-W" }));
+		const ready = await check(w, ["-y"]);
+		expect(ready.run.paths.secrets).toBe(w.secrets);
+		expect(ready.run.plan.existingFile).toEqual(both);
+		expect(ready.merged.secrets).toEqual({ provider: "file" });
+	});
+
+	it("the config names a secrets file by path, or by leftover only on systemd-creds", () => {
+		expect(namedSecretsFile({ secrets: { leftover: "/s.json" } })).toEqual({ key: "secrets.leftover", path: "/s.json" });
+		expect(namedSecretsFile({ secrets: { provider: "file", leftover: "/s.json" } })).toBeUndefined();
+		expect(namedSecretsFile({ secrets: { path: "/p.json", leftover: "/s.json" } })).toEqual({ key: "secrets.path", path: "/p.json" });
+		expect(namedSecretsFile(null)).toBeUndefined();
+	});
+
+	it("the otp commands ask the same function", () => {
+		const text = readFileSync(join(process.cwd(), "src", "cli", "real-deps.ts"), "utf8");
+		expect(text.split("resolveSecretsPath(namedSecretsFile(cfg)?.path)")).toHaveLength(3);
+	});
+
+	it("a relative leftover path is named as that", () => {
+		expect(() => secretsPathInForce({ secrets: { leftover: "s.json" } }, "/d.json", "/c.json")).toThrow(
+			'secrets.leftover must be an absolute path, got "s.json"'
+		);
+	});
+
+	it("secretsBlock moves the path to leftover and back", () => {
+		const own = { provider: "file" as const, path: "/s.json" };
+		const kept = { provider: "systemd-creds" as const, leftover: "/s.json" };
+		const byHand = { provider: "file" as const, leftover: "/s.json" };
+		expect(secretsBlock("systemd-creds", { path: "/s.json" }, own)).toEqual(kept);
+		expect(secretsBlock("systemd-creds", kept, kept)).toEqual(kept);
+		expect(secretsBlock("file", kept, kept)).toEqual(own);
+		expect(secretsBlock("file", byHand, byHand)).toEqual({ provider: "file" });
+		expect(secretsBlock("file", { path: "/n.json", leftover: "/s.json" }, kept)).toEqual({ provider: "file", path: "/n.json" });
+		expect(() => secretsBlock("systemd-creds", { path: "/n.json" }, own)).toThrow(/only used by the "file" provider/);
+	});
+
+	it("a forget that fails is told as that", async () => {
+		const w = at();
+		const own = join(w.dir, "own.json");
+		deploy(w, { secrets: { provider: "file", path: own } });
+		writeFileSync(own, JSON.stringify(both));
+		const forget = (): never => {
+			throw new Error("busy.");
+		};
+		const t = terminal([], { imported: both, forget });
+		const ready = await check(w, ["-y", "--secrets-provider", "systemd-creds", "--secrets-file", own], t);
+		await storeStep(runOf(ready), effects(w, ready));
+		ready.dropCopies();
+		const out = t.out.join("\n");
+		expect(out).toContain("secrets.leftover couldn't be taken out of the config (busy.)");
+		expect(out).not.toContain("not every equal copy was deleted");
 	});
 
 	it.each([
@@ -832,17 +890,39 @@ describe("in a move every printed line goes on", () => {
 	});
 });
 
-describe("install.ts", () => {
-	const src = (): string => readFileSync(join(process.cwd(), "src", "cli", "install.ts"), "utf8");
+const NOT_AGAIN = "From now on run the install without --secrets-file";
 
-	it("a failed folder sync of the secrets file reaches the store step", () => {
-		const text = src();
-		const write = text.slice(text.indexOf("writeSecrets: "), text.indexOf("readSecrets: "));
-		expect(write).toContain("io.warn = (m) => void (failed = m);");
-		expect(write).toContain("return failed;");
+describe("a move with --secrets-file: when the run says to leave it out", () => {
+	const moving = async (): Promise<{ w: World; ready: Preflight }> => {
+		const w = inUse();
+		const file = join(w.dir, "tokens.json");
+		writeFileSync(file, JSON.stringify(both));
+		const ready = await check(w, ["-y", ...TO_FILE, "--secrets-file", file], { imported: both });
+		return { w, ready };
+	};
+
+	it("after the install", async () => {
+		const { ready } = await moving();
+		expect(ready.run.again).toContain(NOT_AGAIN);
 	});
 
-	it("says to leave --secrets-file out from then on", () => {
-		expect(src()).toContain("From now on run the install without --secrets-file");
+	it("not after a busy lock: nothing is stored yet", async () => {
+		const { w, ready } = await moving();
+		const run = runOf(ready);
+		symlinkSync("1:held", `${w.config}.lock`);
+		const message = await storeStep(run, effects(w, ready, [], { wait: 20 })).then(
+			() => "",
+			(err: Error) => err.message
+		);
+		expect(message).toContain("No credential and no config was written.");
+		expect(message).not.toContain(NOT_AGAIN);
+	});
+
+	it("after a failure that follows the config write", async () => {
+		const { w, ready } = await moving();
+		const removeDropin = (): never => {
+			throw new Error("busy.");
+		};
+		await expect(storeStep(runOf(ready), effects(w, ready, [], { removeDropin }))).rejects.toThrow(NOT_AGAIN);
 	});
 });

@@ -74,7 +74,7 @@ vi.mock("node:fs", async (importOriginal) => {
 	return { ...real, writeSync, openSync, fsyncSync, renameSync, default: { ...real, writeSync, openSync, fsyncSync, renameSync } };
 });
 
-const { writeSecretsFile, readSecretsFile } = await import("../src/cli/secret-store.ts");
+const { writeSecretsFile, writeSecretsNoting, readSecretsFile } = await import("../src/cli/secret-store.ts");
 const { writeConfigFile } = await import("../src/cli/system.ts");
 const { storeSeed } = await import("../src/cli/otp.ts");
 const { readDeployedConfig } = await import("../src/cli/config-merge.ts");
@@ -178,6 +178,15 @@ describe("a folder sync that fails", () => {
 		expect(readFileSync(p, "utf8")).toContain('"a": "b"');
 		expect(warn).toHaveBeenCalledTimes(1);
 		expect(warn.mock.calls[0]![0]).toContain(`couldn't sync the folder ${dir} (EACCES)`);
+	});
+});
+
+describe("writeSecretsNoting (the installer's write)", () => {
+	it("gives back a folder sync that failed, and nothing otherwise", () => {
+		const p = join(dir, "s.json");
+		expect(writeSecretsNoting(p, { a: "b" }, {}, own)).toBeUndefined();
+		synced.failDir = dir;
+		expect(writeSecretsNoting(p, { a: "c" }, {}, own)).toContain(`couldn't sync the folder ${dir} (EACCES)`);
 	});
 });
 
