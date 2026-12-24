@@ -30,7 +30,7 @@ import { nodeFloorMin, NODE_LINK_DIR, type NodeSourceDeps } from "./system.ts";
 import { distBinMember, distTarballName, expectedSha, latestLts, sha256Hex, verifyExtracted, verifyTarball } from "./node-dist.ts";
 import { SEMVER } from "./upgrade.ts";
 import { stateStore, writeFileAtomic, storeSeed } from "./otp.ts";
-import { fsyncPath, syncDirSync, writeFileFollowingLink } from "../write-all.ts";
+import { fsyncPath, renameSynced, writeFileFollowingLink } from "../write-all.ts";
 import { ensureStoreDirs, readScrubFile } from "../scrub/store.ts";
 import { writeScrubFile } from "./scrub.ts";
 import { pinner, readOwnedFile, scanConfigFolders, sessionConfigFolders } from "./mcp-config.ts";
@@ -315,10 +315,7 @@ export function realDeps(): CliDeps {
 						systemdCredsEncrypt(n, v, f);
 						fsyncPath(f);
 					},
-					rename: (from, to) => {
-						renameSync(from, to);
-						syncDirSync(dirname(to));
-					},
+					rename: (from, to) => renameSynced(from, to),
 					listCreds: (dir) =>
 						existsSync(dir)
 							? readdirSync(dir)

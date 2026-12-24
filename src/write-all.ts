@@ -138,6 +138,13 @@ export function syncDirSync(dir: string): string | undefined {
 	}
 }
 
+/** Rename, then sync the folder; a failed folder sync is reported (default: stderr) and the rename stands. */
+export function renameSynced(from: string, to: string, warn: (message: string) => void = (m) => console.error(m)): void {
+	renameSync(from, to);
+	const failed = syncDirSync(dirname(to));
+	if (failed) warn(failed);
+}
+
 /** Effects of {@link writeFileFollowingLink}. */
 export interface FollowIo extends AtomicWriteIo {
 	/** The user a link's folder must belong to. Root, except in tests. */
