@@ -84,7 +84,7 @@ describe("the phase moves on while a call reads", () => {
 
 	it("dispatch: the onboarding entry still runs in a later phase", async () => {
 		const { h, call } = run({ action: "dispatch", entry: "org-onboarding.yml" }, "defaultBranch", "walked", "restored");
-		await call;
+		await expect(call).resolves.toBeTruthy();
 		expect(h.github.dispatchWorkflow).toHaveBeenCalledTimes(1);
 	});
 });
