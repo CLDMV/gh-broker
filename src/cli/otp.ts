@@ -36,8 +36,8 @@ import { newSeed, otpauthUri as libOtpauthUri } from "@cldmv/lib-otp";
 // The QR renderer is on its own subpath so the daemon, which imports the main entry, never
 // loads qrcode (CommonJS) — see #208. Only this CLI imports it.
 import { renderQr as libRenderQr, type RenderQrOpts } from "@cldmv/lib-otp/qr";
-import { readFileSync, statSync } from "node:fs";
-import { join } from "node:path";
+import { readFileSync, realpathSync, statSync } from "node:fs";
+import { basename, dirname, join } from "node:path";
 
 export { appendFileOwned } from "../append-owned.ts";
 
@@ -234,7 +234,13 @@ export function readState(path: string, read: (path: string, encoding: "utf8") =
 
 /** Write the state file atomically as 0600, chowned to the service user. */
 export function writeStateAtomic(path: string, state: OtpState, owner: { uid: number; gid: number }, io?: AtomicWriteIo): void {
-	writeFileAtomic(path, JSON.stringify(state, null, "\t") + "\n", { ...owner, mode: 0o600 }, io);
+	// The temp file lies in the real folder of the state file, so `..` behind a linked folder can't put it in
+	// another one. A link as the last part is not followed: the state folder belongs to the service user.
+	// A folder that can't be worked out stops the write; the text is never used instead.
+	// basename drops a trailing slash, which would write a file the path doesn't name.
+	if (path.endsWith("/")) throw new Error(`${path} doesn't name a file; it was not written.`);
+	const place = join(realpathSync.native(dirname(path)), basename(path));
+	writeFileAtomic(place, JSON.stringify(state, null, "\t") + "\n", { ...owner, mode: 0o600 }, io);
 }
 
 /** Identity of one version of a file on disk ("missing" when there is none); the daemon uses the same test. */

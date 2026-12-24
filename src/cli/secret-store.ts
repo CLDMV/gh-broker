@@ -33,7 +33,7 @@ export function writeSecretsFile(
 	io: FollowIo = {}
 ): void {
 	const json = JSON.stringify(secrets, null, "\t") + "\n";
-	removeLeftoverTemps(path, io.trustedUid);
+	removeLeftoverTemps(path, io.trustedUid, io.place);
 	writeFileFollowingLink(path, json, { mode, ...(gid !== undefined ? { uid, gid } : {}) }, io);
 }
 
@@ -86,12 +86,14 @@ export function secretsAdvice({
  * write replace it with a file holding only the new token.
  */
 export function readSecretsFile(path: string, advice: string = DEFAULT_SECRETS_ADVICE): Record<string, string> {
-	if (!existsSync(path)) return {};
 	let text: string;
 	try {
 		text = String(readFileSync(path, "utf8"));
 	} catch (err) {
-		throw new SecretsFileError(path, (err as NodeJS.ErrnoException).code ?? "unreadable", advice);
+		const code = (err as NodeJS.ErrnoException).code;
+		// Only "no such file" means absent. Any other error (a path through a file, EIO, EACCES) is not "not there".
+		if (code === "ENOENT") return {};
+		throw new SecretsFileError(path, code ?? "unreadable", advice);
 	}
 	if (text.length > 0 && /^\0+$/.test(text)) throw new SecretsFileError(path, "only zeros", advice);
 	let v: unknown;

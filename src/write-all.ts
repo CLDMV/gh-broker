@@ -32,13 +32,14 @@ import {
 	openSync,
 	readdirSync,
 	readlinkSync,
+	realpathSync,
 	renameSync,
 	rmSync,
 	statSync,
 	unlinkSync,
 	writeSync
 } from "node:fs";
-import { basename, dirname, join, resolve } from "node:path";
+import { basename, dirname, join } from "node:path";
 
 /** The shape of `fs.writeSync` this helper uses: the descriptor, the buffer, offset and length. */
 export type WriteFn = (fd: number, buffer: Uint8Array, offset: number, length: number) => number;
@@ -149,42 +150,110 @@ export function renameSynced(from: string, to: string, warn: (message: string) =
 export interface FollowIo extends AtomicWriteIo {
 	/** The user a link's folder must belong to. Root, except in tests. */
 	trustedUid?: number;
+	/**
+	 * The place {@link resolveWriteTarget} gave earlier in this run. When it is given, the write uses it and
+	 * does not work the place out again; it only compares, just before the rename, and stops if it changed.
+	 */
+	place?: string;
 }
 
 const MAX_LINKS = 40;
 
+/** A refusal of the link rules of {@link resolveWriteTarget}: nothing was written. */
+export class PlaceRuleError extends Error {
+	constructor(message: string, options?: ErrorOptions) {
+		super(message, options);
+		this.name = "PlaceRuleError";
+	}
+}
+
+/** The folder of a path doesn't exist. A kind of {@link PlaceRuleError}, so a caller that can go on without the file can tell it apart. */
+export class MissingFolderError extends PlaceRuleError {
+	constructor(folder: string, options?: ErrorOptions) {
+		super(`the folder ${folder} doesn't exist; nothing was changed.`, options);
+		this.name = "MissingFolderError";
+	}
+}
+
+/** Whether a folder path that doesn't exist goes through a link on its way. */
+function throughLink(folder: string): boolean {
+	let prefix = folder.startsWith("/") ? "" : ".";
+	for (const part of folder.split("/").filter(Boolean)) {
+		prefix += `/${part}`;
+		try {
+			if (lstatSync(prefix).isSymbolicLink()) return true;
+		} catch (err) {
+			if ((err as NodeJS.ErrnoException).code === "ENOENT") return false;
+			throw err;
+		}
+	}
+	return false;
+}
+
 /**
- * The file a write to `path` has to replace. A plain file or an absent path is `path` itself. A
- * symlink is followed to what it points to, so the link stays and no old copy is left at its
- * target. Each link on the way, chains included, must lie in a folder that belongs to
- * `trustedUid` and that nobody else can write to: a link planted in a folder somebody else may
- * write could otherwise make root replace any file on the system. A link that points nowhere
- * is refused. Nothing is written.
+ * The real place a path means, worked out once by the system, so that every later step (the write, the
+ * temp file beside it, the look for leftover temp files) uses that place and never the text.
+ *
+ * The folder is made real by the system (`realpathSync.native`, which resolves `..` after the links,
+ * unlike `realpathSync`, which removes it from the text first). A last part that is a link is followed:
+ * a relative target is put behind the real folder with a plain "/", and the folder of that is made real
+ * again, at most {@link MAX_LINKS} times. An absent file is its real folder plus its name. What is returned
+ * has no link and no `..` left in it, so `dirname` and `join` are safe from there on.
+ *
+ * Each link that is followed as a last part must lie in a folder that belongs to `trustedUid` and that nobody
+ * else can write to: a link planted in a folder somebody else may write could otherwise make root replace any
+ * file on the system. A linked folder on the way is followed by the system without that check. A link that
+ * points nowhere is refused, and so is a missing folder behind a link. An error from the system other than "no such file"
+ * for the last part (a folder that can't be looked at, say) is thrown as it is, and never taken for "not
+ * there". Nothing is written.
  */
 export function resolveWriteTarget(path: string, trustedUid = 0): string {
 	let current = path;
 	let followed = false;
 	for (let hops = 0; hops <= MAX_LINKS; hops++) {
-		let st;
+		const name = basename(current);
+		// A trailing slash is no file name: the system answers ENOTDIR for it, and basename would drop it.
+		if (current.endsWith("/") || name === "" || name === "." || name === "..")
+			throw new PlaceRuleError(
+				`${current === path ? path : `${path} (through a link to ${current})`} doesn't name a file; nothing was changed.`
+			);
+		let folder: string;
 		try {
-			st = lstatSync(current);
+			folder = realpathSync.native(dirname(current));
 		} catch (err) {
 			if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
-			if (!followed) return current; // a first write
-			throw new Error(`${path} is a link to ${current}, which doesn't exist; nothing was changed. Fix or remove the link.`, { cause: err });
+			// Only a folder reached without any link is simply missing. Behind a link it may only be out of reach (a disk
+			// that isn't mounted), so that is a link to nowhere.
+			if (!followed && !throughLink(dirname(current))) throw new MissingFolderError(dirname(current), { cause: err });
+			const what =
+				current === path
+					? `the folder of ${path} is behind a link and doesn't exist`
+					: `${path} is a link to ${current}, which doesn't exist`;
+			throw new PlaceRuleError(`${what}; nothing was changed. Fix or remove the link.`, { cause: err });
 		}
-		if (!st.isSymbolicLink()) return current;
-		const folder = dirname(current);
+		const place = folder === "/" ? `/${name}` : `${folder}/${name}`;
+		let st;
+		try {
+			st = lstatSync(place);
+		} catch (err) {
+			if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
+			if (!followed) return place; // a first write
+			throw new PlaceRuleError(`${path} is a link to ${place}, which doesn't exist; nothing was changed. Fix or remove the link.`, {
+				cause: err
+			});
+		}
+		if (!st.isSymbolicLink()) return place;
 		const fst = statSync(folder);
 		if (fst.uid !== trustedUid || (fst.mode & 0o022) !== 0) {
-			throw new Error(
-				`${current} is a link in a folder that others can write to (${folder}); nothing was changed. Put the file itself there, or set secrets.path to the real place.`
+			throw new PlaceRuleError(
+				`${place} is a link in a folder that others can write to (${folder}); nothing was changed. Put the file itself there, or set secrets.path to the real place.`
 			);
 		}
-		current = resolve(folder, readlinkSync(current));
+		const target = readlinkSync(place);
+		current = target.startsWith("/") ? target : `${folder}/${target}`;
 		followed = true;
 	}
-	throw new Error(`${path} is a chain of more than ${MAX_LINKS} links; nothing was changed.`);
+	throw new PlaceRuleError(`${path} is a chain of more than ${MAX_LINKS} links; nothing was changed.`);
 }
 
 /**
@@ -196,10 +265,25 @@ export function writeFileFollowingLink(
 	path: string,
 	text: string,
 	owner: { uid?: number; gid?: number; mode?: number },
-	{ trustedUid, ...io }: FollowIo = {}
+	{ trustedUid, place, ...io }: FollowIo = {}
 ): void {
-	const target = resolveWriteTarget(path, trustedUid);
-	io = { syncDir: true, ...io }; // the rename itself must survive a power cut
+	const target = place ?? resolveWriteTarget(path, trustedUid);
+	const before = io.beforeRename;
+	io = {
+		syncDir: true, // the rename itself must survive a power cut
+		...io,
+		// The place is worked out again just before the rename. If it moved (a link was changed meanwhile), nothing is
+		// written. What is left is the time between this check and the rename itself: the temp file lies in the real
+		// folder of the place, so the rename can only replace a file in that folder, but a folder swapped in that gap
+		// can't be told from here.
+		beforeRename: () => {
+			before?.();
+			if (resolveWriteTarget(path, trustedUid) !== target)
+				throw new PlaceRuleError(
+					`${path} now means another file than when this ${place === undefined ? "write" : "run"} began; this file was not changed.`
+				);
+		}
+	};
 	try {
 		writeFileAtomic(target, text, owner, io);
 	} catch (err) {
@@ -215,29 +299,34 @@ export function writeFileFollowingLink(
 
 /**
  * Remove the temp files an interrupted {@link writeFileAtomic} of `path` left beside it
- * (`.<file>.<16 hex>.tmp`). They are unlinked by name and never opened. Best effort: a folder
- * that can't be read has nothing to remove.
+ * (`.<file>.<16 hex>.tmp`). They are unlinked by name and never opened. A folder that doesn't
+ * exist, or a path the link rules refuse, has nothing to remove; a folder that can't be read throws.
  */
-export function removeLeftoverTemps(path: string, trustedUid = 0): void {
+export function removeLeftoverTemps(path: string, trustedUid = 0, place?: string): void {
 	let target: string;
 	try {
-		target = resolveWriteTarget(path, trustedUid);
-	} catch {
-		return;
+		target = place ?? resolveWriteTarget(path, trustedUid);
+	} catch (err) {
+		// A refusal of the link rules or a place that isn't there has no temp files to look for (the write itself
+		// stops on a refusal). Any other error means the place can't be looked at, and that is not "nothing there".
+		const code = (err as NodeJS.ErrnoException).code;
+		if (err instanceof PlaceRuleError || code === "ENOENT" || code === "ENOTDIR") return;
+		throw err;
 	}
 	const mine = new RegExp(`^\\.${basename(target).replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\.[0-9a-f]{16}\\.tmp$`);
 	let names: string[];
 	try {
 		names = readdirSync(dirname(target));
-	} catch {
-		return;
+	} catch (err) {
+		if ((err as NodeJS.ErrnoException).code === "ENOENT") return;
+		throw err;
 	}
 	for (const name of names) {
 		if (!mine.test(name)) continue;
 		try {
 			unlinkSync(join(dirname(target), name));
-		} catch {
-			/* already gone */
+		} catch (err) {
+			if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
 		}
 	}
 }
