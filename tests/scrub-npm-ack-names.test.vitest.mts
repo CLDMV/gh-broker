@@ -17,7 +17,7 @@
 
 import { describe, it, expect, afterAll, vi } from "vitest";
 import { harness, chainFixture, cleanHarnessDirs } from "./scrub-batch-harness.mjs";
-import { destructionSummary, packageList } from "../src/scrub/reservations.ts";
+import { destructionSummary, packageList, reserveResult } from "../src/scrub/reservations.ts";
 
 afterAll(() => cleanHarnessDirs());
 
@@ -47,7 +47,7 @@ describe("a single npm_ack (#377)", () => {
 		const packages = ["@example/one", "two", ...Array.from({ length: 12 }, (_, i) => `pkg-${i}`)];
 		const r = (await single(setup(), packages)) as { summary: string[]; destructionSet: never };
 		expect(r.summary).toHaveLength(3);
-		expect(r.summary[1]).toBe(`npm packages acknowledged: ${packages.join(", ")}. ${destructionSummary(r.destructionSet)}`);
+		expect(r.summary[1]).toBe(`npm packages acknowledged (14): ${packages.join(", ")}. ${destructionSummary(r.destructionSet)}`);
 	});
 });
 
@@ -71,5 +71,33 @@ describe.each([
 describe("a name over the limit in a stored record", () => {
 	it("is shown quoted, as any name reserve doesn't accept", () => {
 		expect(packageList([AT_LIMIT, OVER])).toBe(`${AT_LIMIT}, "${OVER}"`);
+	});
+});
+
+describe("a name the line could be misread by", () => {
+	it('quotes a package called "none", which is what an empty list shows', () => {
+		expect(packageList(["none", "none-such"])).toBe('"none", none-such');
+		expect(packageList([])).toBe("none");
+	});
+
+	it("is shown in the single line as packageList shows it", async () => {
+		const h = setup();
+		const r = (await single(h, ["none"])) as { summary: string[] };
+		const stored = h.readState().reservation!;
+		const out = reserveResult({
+			reservation: { ...stored, packages: ["ok", "bad\n2. fake"] } as never,
+			identity: { id: 11, fullName: "example-org/repo" }
+		});
+		expect(r.summary[1]).toContain('npm packages acknowledged (1): "none". ');
+		expect(out.summary[1]).toContain('npm packages acknowledged (2): ok, "bad\\n2. fake". ');
+	});
+});
+
+describe.each([
+	["single", single],
+	["batch", batch]
+])("a refused name in a %s npm_ack reserve", (_kind, reserve) => {
+	it("is quoted, with a line break escaped", async () => {
+		await expect(reserve(setup(), ["ok", "Bad\nName", "Other"])).rejects.toThrow('(bad: "Bad\\nName", "Other")');
 	});
 });
