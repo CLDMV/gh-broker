@@ -299,6 +299,13 @@ export function restoreCompleteOf(chain: ChainRecord): boolean {
 	return true;
 }
 
+/** Whether a recorded npm ack covers what the registry shows now: an ack exists and names every package with
+ * provenance. An ack that leaves one out, or no ack, covers nothing, and a new one may be given. */
+export function ackCovers(ack: ChainRecord["npmAck"], live: { provenance: boolean; packages: string[] }): boolean {
+	if (ack === null) return false;
+	return !live.provenance || live.packages.every((pkg) => ack.packages.includes(pkg));
+}
+
 /** Whether `actions` is applied or waived: the last item that moves a restored chain on. */
 function actionsSettled(chain: ChainRecord): boolean {
 	if ((chain.restoreKinds.actions ?? []).includes("actions")) return true;
@@ -1420,10 +1427,9 @@ export class ScrubService implements ScrubVerbs {
 				);
 			if (this.oldSnapshot(chain)) throw new ScrubRefusal(this.oldSnapshotText(fullName), { scrub: context });
 		}
-		if (kind === "npm_ack" && chain.npmAck !== null)
-			throw new ScrubRefusal(`the npm ack at ${fullName} is already recorded — nothing to ack. Nothing was reserved.`, { scrub: context });
 		// npm_ack: the packages argument and the registry check (design #291 §6).
 		let packages: string[] = [];
+		let ackLive: { provenance: boolean; packages: string[] } | undefined;
 		if (kind === "npm_ack") {
 			const raw = rawArgs.packages;
 			if (!Array.isArray(raw) || raw.length === 0 || !raw.every((p) => typeof p === "string" && p.length > 0))
@@ -1440,6 +1446,13 @@ export class ScrubService implements ScrubVerbs {
 			const provenance = await this.readOrRefuse("the npm provenance", { scrub: { action: "reserve", target: fullName } }, () =>
 				github.npmProvenance(fullName)
 			);
+			ackLive = provenance;
+			// An ack that already names every package with provenance needs no new one; one that leaves a package
+			// out is replaced by the new ack once its code is accepted.
+			if (ackCovers(chain.npmAck, provenance))
+				throw new ScrubRefusal(`the npm ack at ${fullName} is already recorded — nothing to ack. Nothing was reserved.`, {
+					scrub: context
+				});
 			if (provenance.provenance && provenance.packages.some((p) => !packages.includes(p)))
 				throw new ScrubRefusal(
 					`the ack list leaves out ${provenance.packages.filter((p) => !packages.includes(p)).join(", ")}, which ${provenance.packages.length > 1 ? "have" : "has"} a provenance-attested version on the registry — ack every package with provenance. Nothing was reserved.`,
@@ -1502,7 +1515,7 @@ export class ScrubService implements ScrubVerbs {
 				throw new ScrubRefusal(`the chain at ${fullName} vanished while the reserve ran. Nothing was reserved.`, { scrub: context });
 			if (chain2.phase !== "moved-out")
 				throw new ScrubRefusal(`the chain at ${fullName} is not in the moved-out phase anymore. Nothing was reserved.`, { scrub: context });
-			if (kind === "npm_ack" && chain2.npmAck !== null)
+			if (kind === "npm_ack" && ackLive !== undefined && ackCovers(chain2.npmAck, ackLive))
 				throw new ScrubRefusal(`the npm ack at ${fullName} is already recorded. Nothing was reserved.`, { scrub: context });
 			const createdAt = nextStepBoundary(now);
 			const connection = caller.connection;
@@ -1712,6 +1725,8 @@ export class ScrubService implements ScrubVerbs {
 		const ownerTypes: Array<{ oldId: number; nonce: string; ownerType: "User" | "Organization" }> = [];
 		for (const [i, entry] of parsed.entries()) {
 			const fullName = `${entry.owner}/${entry.repo}`;
+			// The chain's recorded npm ack, judged against the registry once that is read below.
+			let recordedAck: ChainRecord["npmAck"] = null;
 			// Should-fix 9: the owner/repo grammar is refused at the reserve too — the item
 			// never reaches a grant with a name whose confirmation walk would misfire.
 			if (!/^[^/]+\/[^/]+$/.test(fullName))
@@ -1818,13 +1833,7 @@ export class ScrubService implements ScrubVerbs {
 						);
 					// Nit: an already-acked chain acks nothing — the reserve refuses before the
 					// item can land in a grant and fail after the CAS.
-					if (step === "npm_ack" && chain.npmAck !== null)
-						throw new ScrubRefusal(
-							`item ${i + 1}: the npm ack at ${fullName} is already recorded — nothing to ack. Nothing was reserved.`,
-							{
-								scrub: { action: "reserve", scrubId, chain: chain.oldName }
-							}
-						);
+					if (step === "npm_ack") recordedAck = chain.npmAck;
 				}
 				// The DC coverage proof, per delete item (M5: whether or not a chain exists): a
 				// delete reserve requires the id to appear in a complete owner list — this
@@ -1881,6 +1890,11 @@ export class ScrubService implements ScrubVerbs {
 			}
 			if (step === "npm_ack" && entry.packages) {
 				const provenance = await this.readOrRefuse("the npm provenance", itemContext, () => github.npmProvenance(fullName), itemPrefix);
+				// An ack that names every package with provenance acks nothing more; one that leaves a package out is renewed.
+				if (ackCovers(recordedAck, provenance))
+					throw new ScrubRefusal(`item ${i + 1}: the npm ack at ${fullName} is already recorded — nothing to ack. Nothing was reserved.`, {
+						scrub: { action: "reserve", scrubId }
+					});
 				if (provenance.provenance && provenance.packages.some((p) => !(entry.packages ?? []).includes(p)))
 					throw new ScrubRefusal(
 						`item ${i + 1}: the ack list leaves out ${provenance.packages.filter((p) => !(entry.packages ?? []).includes(p)).join(", ")}, which have a provenance-attested version on the registry — ack every package with provenance. Nothing was reserved.`,
@@ -2692,7 +2706,7 @@ export class ScrubService implements ScrubVerbs {
 				);
 			// The already-acked check is unconditional and runs BEFORE the CAS (nit): an
 			// acked repo acks nothing, whatever the live provenance says.
-			if (chain.npmAck !== null) return await bucket4(`the npm ack at ${item.name} is already recorded — nothing to ack`);
+			if (ackCovers(chain.npmAck, provenance)) return await bucket4(`the npm ack at ${item.name} is already recorded — nothing to ack`);
 		}
 		if (grant.step === "open" || grant.step === "delete") {
 			// The destruction set has not grown since the reserve (identities included),
@@ -3280,7 +3294,7 @@ export class ScrubService implements ScrubVerbs {
 			// step sections do the same).
 			if (this.isHalted(chain))
 				throw new ScrubRefusal(`the chain is halted: ${this.haltReason(chain)} — the ack write refuses`, { scrub: context });
-			if (chain.npmAck !== null) throw new ScrubRefusal("the npm ack is already recorded", { scrub: context });
+			if (ackCovers(chain.npmAck, provenance)) throw new ScrubRefusal("the npm ack is already recorded", { scrub: context });
 			if (!this.startSessionLive(state, chain, started.sessions.at(-1)))
 				throw new ScrubRefusal("the session this call started in was closed or ran out while the call ran — the ack write refuses", {
 					scrub: context
@@ -5910,7 +5924,14 @@ export class ScrubService implements ScrubVerbs {
 		const session = this.requireLiveSession(pre.state, chain, caller, context);
 		const ackPhase = phaseRefusal("npm_ack", chain.phase);
 		if (ackPhase !== undefined) return refuse(ackPhase);
-		if (chain.npmAck !== null) return refuse("the npm ack is already recorded");
+		// The registry is read first: an ack that leaves a package out no longer covers it, and a new one may be given.
+		const live = await this.readForOpen(
+			r.id,
+			context,
+			() => this.gh.npmProvenance(`${r.owner}/${r.repo}`),
+			(err) => `the npm provenance could not be read (${err})`
+		);
+		if (ackCovers(chain.npmAck, live)) return refuse("the npm ack is already recorded");
 		// The destruction set has not grown since the reserve (§3b: every consuming call).
 		const destruction = await this.readForOpen(
 			r.id,
@@ -5948,7 +5969,7 @@ export class ScrubService implements ScrubVerbs {
 						if (!chain2 || chain2.phase !== "moved-out")
 							throw new ScrubRefusal("the chain is not in the moved-out phase anymore", { scrub: context });
 						if (this.isHalted(chain2)) refuseHere(`the chain is halted: ${this.haltReason(chain2)} — nothing was spent`);
-						if (chain2.npmAck !== null) refuseHere("the npm ack is already recorded");
+						if (ackCovers(chain2.npmAck, live)) refuseHere("the npm ack is already recorded");
 						if (!this.startSessionLive(state, chain2, session))
 							refuseHere("the session this call started in was closed or ran out while the call ran — nothing was spent");
 					}
