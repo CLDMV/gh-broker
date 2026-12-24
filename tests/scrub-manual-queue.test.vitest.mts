@@ -612,6 +612,22 @@ describe("settings_restore failures reach manual.md (#384)", () => {
 		expect(h.readState().manual).toBeUndefined();
 	});
 
+	it('22b: an item that got no answer from GitHub (status 500 without a response) says so, not "failed with 500"', async () => {
+		const h = restoreHarness(scrubFixture([onboarded(withLabel())]), { createLabel: vi.fn(failing(500)) });
+		await expect(h.call(actionArgs({ action: "settings_restore", kinds: ["labels"] }))).rejects.toThrow(/failed/);
+		expect(h.manual()).toMatch(/the restore of labels "bug" got no answer from GitHub — retry settings_restore/);
+		expect(h.manual()).not.toMatch(/failed with 500/);
+	});
+
+	it('22c: an item with a real 500 answer keeps "failed with 500"', async () => {
+		const real = async () => {
+			throw Object.assign(new Error("failed"), { status: 500, response: { status: 500, headers: {}, url: "", data: {} } });
+		};
+		const h = restoreHarness(scrubFixture([onboarded(withLabel())]), { createLabel: vi.fn(real) });
+		await expect(h.call(actionArgs({ action: "settings_restore", kinds: ["labels"] }))).rejects.toThrow(/failed/);
+		expect(h.manual()).toMatch(/the restore of labels "bug" failed with 500 — waivable with restore_waive/);
+	});
+
 	it("36: a refused save of the failure, then the retry: the line is in manual.md", async () => {
 		const h = restoreHarness(
 			// The chain already holds a failure list for labels, the array a shared copy would grow.
