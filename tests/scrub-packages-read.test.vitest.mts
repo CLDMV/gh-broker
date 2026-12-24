@@ -20,6 +20,7 @@
 import { Octokit } from "@octokit/core";
 import { afterAll, describe, expect, it, vi } from "vitest";
 import { readFileSync, writeFileSync } from "node:fs";
+import { Router } from "../src/router.ts";
 import { readDestructionSet } from "../src/core/verbs/scrub/destruction.ts";
 import { destructionGrown } from "../src/scrub/reservations.ts";
 import { cleanHarnessDirs, harness, READ_SET } from "./scrub-batch-harness.mjs";
@@ -48,6 +49,8 @@ const row = (id: number, type: string, over: Record<string, unknown> = {}): Reco
 
 interface Fake {
 	token?: string;
+	/** Reading the stored credential fails. */
+	unreadable?: boolean;
 	login?: string;
 	scopes?: string | null;
 	role?: string;
@@ -80,7 +83,10 @@ function github(fake: Fake = {}) {
 	};
 	const read = async (repo: Record<string, unknown> = REPO): Promise<any> =>
 		reader?.packagesReader({
-			token: () => ("token" in fake ? fake.token : TOKEN),
+			token: () => {
+				if (fake.unreadable) throw new Error(`cannot decrypt ${TOKEN}`);
+				return "token" in fake ? fake.token : TOKEN;
+			},
 			scrubOctokit: () => new Octokit({ auth: SCRUB, request: { fetch } }),
 			timeoutMs: 1000,
 			fetch
@@ -137,6 +143,20 @@ describe("the packages reader (#390)", () => {
 					: undefined
 		});
 		expect(await endless.read()).toEqual(unknown(/more than 10000 items/));
+	});
+
+	it("a list that stops exactly at the cap, with no total to check, is unknown", async () => {
+		const gh = github({
+			answer: (path, query) =>
+				path.endsWith("/packages") && query.get("package_type") === "npm"
+					? {
+							status: 200,
+							body: Array.from({ length: 100 }, (_, i) => row(Number(query.get("page")) * 100 + i, "npm")),
+							headers: { link: `<https://api.github.com/x>; rel="${Number(query.get("page")) < 100 ? "next" : "prev"}"` }
+						}
+					: undefined
+		});
+		expect(await gh.read()).toEqual(unknown(/stops at GitHub's limit of 10000 items/));
 	});
 
 	it("a package of another repo id is not counted, whatever it is called", async () => {
@@ -211,6 +231,12 @@ describe("the packages token is checked on every read", () => {
 	it("no token stored is unknown with the key to set", async () => {
 		const gh = github({ token: undefined });
 		expect(await gh.read()).toEqual(unknown(/no packages credential \(scrub\.packages\.credential\)/));
+		expect(gh.requests).toEqual([]);
+	});
+
+	it("a stored credential that can't be read has its own reason", async () => {
+		const gh = github({ unreadable: true });
+		expect(await gh.read()).toEqual({ known: false, why: "got no readable packages credential (scrub.packages.credential)" });
 		expect(gh.requests).toEqual([]);
 	});
 
@@ -290,14 +316,14 @@ describe("the packages token is checked on every read", () => {
 });
 
 /** A repo whose other reads are empty and well-formed, and whose GraphQL answer says 0 packages. */
-function repository(queries: string[] = [], graph?: unknown): any {
+function repository(queries: string[] = [], graph?: unknown, owner: Record<string, unknown> = {}): any {
 	const routes: Record<string, unknown> = {
 		"GET /repos/{owner}/{repo}": {
 			forks_count: 0,
 			has_wiki: false,
 			has_pages: false,
 			has_projects: false,
-			owner: { type: "Organization" }
+			owner: { type: "Organization", ...owner }
 		},
 		"GET /repos/{owner}/{repo}/actions/artifacts": { total_count: 0 },
 		"GET /repos/{owner}/{repo}/actions/secrets": { total_count: 0, secrets: [] },
@@ -349,6 +375,20 @@ describe("the destruction set's packages", () => {
 		expect(two.packages).toBe(2);
 	});
 
+	it("a repo that answers with another owner has unknown packages, and no list is read for the old one", async () => {
+		const packages = vi.fn(async () => ({ known: true, items: [] }));
+		const moved: any = await readDestructionSet(repository([], undefined, { login: "other-org" }), "example-org", "example-repo", 11, {
+			packages
+		} as never);
+		expect(moved.packages).toBeNull();
+		expect(moved.unread?.packages).toBe("found that the repository now belongs to another owner than example-org");
+		expect(packages).not.toHaveBeenCalled();
+		const same = await readDestructionSet(repository([], undefined, { login: "Example-Org" }), "example-org", "example-repo", 11, {
+			packages
+		} as never);
+		expect(same.packages).toBe(0);
+	});
+
 	it.each([
 		["a new id under an old name", [pkg(1)], [pkg(2)]],
 		["more versions", [pkg(1, 2)], [pkg(1, 3)]]
@@ -394,5 +434,67 @@ describe("the destruction set's packages", () => {
 		await expect(
 			h.call({ action: "reserve", kind: "delete", owner: "example-org", repo: "repo", session: "sess-1", scrubToken: "tok-1" })
 		).rejects.toThrow(/got no packages credential \(scrub\.packages\.credential\) — packages is unknown/);
+	});
+
+	it("an open over unknown packages is refused, and no issue moves", async () => {
+		const h = harness({ chains: [] });
+		(h.github.destructionSet as ReturnType<typeof vi.fn>).mockImplementation(async () =>
+			readDestructionSet(repository(), "example-org", "repo", 11)
+		);
+		await expect(
+			h.call({
+				action: "reserve",
+				kind: "open",
+				owner: "example-org",
+				repo: "repo",
+				scrubId: "scrub-1",
+				budgets: { transfersOut: 5 },
+				session: "sess-1",
+				scrubToken: "tok-1"
+			})
+		).rejects.toThrow(/got no packages credential \(scrub\.packages\.credential\) — packages is unknown/);
+		expect(h.readState().reservation).toBeUndefined();
+		expect(h.github.transferIssueToHolding).not.toHaveBeenCalled();
+	});
+
+	it("the refusal's log and audit lines carry the reason and never the token", async () => {
+		const lines: string[] = [];
+		const collect = (...args: unknown[]): void => void lines.push(args.map(String).join(" "));
+		const spies = (["log", "error", "warn"] as const).map((level) => vi.spyOn(console, level).mockImplementation(collect));
+		try {
+			const h = harness();
+			const gh = github({
+				answer: (path) =>
+					path.endsWith("/packages") ? { status: 403, body: { message: `bad ${TOKEN}` }, headers: { "x-example": TOKEN } } : undefined
+			});
+			(h.github.destructionSet as ReturnType<typeof vi.fn>).mockImplementation(async () =>
+				readDestructionSet(repository(), "example-org", "repo", 11, { packages: (repo: any) => gh.read(repo) } as never)
+			);
+			const router = new Router(
+				{
+					tools: [{ name: "scrub", mode: "write", custom: true, enabled: true }],
+					owners: {},
+					scrub: { agents: ["repo"], credential: "cred:scrub-pat", otpSeed: "cred:scrub-seed" }
+				} as never,
+				{ has: () => true, resolve: () => "unused" } as never,
+				{ forward: vi.fn() } as never,
+				undefined,
+				{ enabled: true, hardLockRefusal: () => undefined } as never,
+				undefined,
+				undefined,
+				h.service
+			);
+			await expect(
+				router.call(
+					"scrub",
+					{ action: "reserve", kind: "delete", owner: "example-org", repo: "repo", session: "sess-1", scrubToken: "tok-1" },
+					{ user: "repo", connection: "c1a2b3c4d5e6f7a8" }
+				)
+			).rejects.toThrow(/status 403/);
+			expect(lines.filter((line) => line.includes('"tool":"scrub"') && line.includes("status 403"))).not.toEqual([]);
+			expect(lines.join("\n")).not.toContain(TOKEN);
+		} finally {
+			for (const spy of spies) spy.mockRestore();
+		}
 	});
 });
