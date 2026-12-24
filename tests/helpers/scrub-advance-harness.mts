@@ -18,7 +18,7 @@
  * GitHub call mocked, a chain fixture that starts in the created phase, and the budgets of a full session.
  */
 
-import { vi } from "vitest";
+import { expect, vi } from "vitest";
 import { mkdirSync, mkdtempSync } from "node:fs";
 import { join } from "node:path";
 import { ScrubService } from "../../src/scrub/service.ts";
