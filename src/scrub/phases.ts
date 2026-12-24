@@ -16,7 +16,8 @@
 /**
  * The scrub's action table: per action, the chain phases it runs in, the budget it spends,
  * the phase it can lead to, and what it deletes or starts. No I/O. The service's phase
- * checks read it, so a phase that is allowed or refused is written down once.
+ * checks read it. The draws and reserves compare their phase themselves, and a dispatch's phase comes from its
+ * config entry.
  */
 
 import type { ChainPhase } from "./types.ts";

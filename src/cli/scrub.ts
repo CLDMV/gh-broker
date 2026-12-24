@@ -33,7 +33,7 @@ import { archiveFileName, type ScrubFileReading } from "../scrub/store.ts";
 export { appendManualLine };
 import { scrubStatePath } from "../scrub/paths.ts";
 import { dirname, join } from "node:path";
-import { closeOpenSessions, walkComplete } from "../scrub/reservations.ts";
+import { closeOpenSessions } from "../scrub/reservations.ts";
 import { asRecord, type ArchiveIdentity, type ChainPhase } from "../scrub/types.ts";
 import type { HoldingMarker } from "../core/verbs/scrub/holding-lock.ts";
 import { errMessage, errnoCode, errStatus, isChainArchive } from "../scrub/narrow.ts";
@@ -303,7 +303,7 @@ async function resume(rest: string[], config: ConfigLayer, d: ScrubDeps): Promis
 			rebuilt,
 			foreign,
 			placeholders,
-			phase: walkComplete({ ...chain, offset, nextNumber, movedOut, rebuilt, foreign, placeholders }) ? "walked" : chain.phase
+			phase: advance({ ...chain, offset, nextNumber, movedOut, rebuilt, foreign, placeholders }).phase
 		};
 		shiftLine =
 			halt.kind === "shift"

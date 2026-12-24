@@ -121,6 +121,17 @@ export function closeOpenSessions(chain: ChainRecord, closedAt: string): Session
 	return chain.sessions.map((s) => (s.closedAt === undefined ? { ...s, closedAt } : s));
 }
 
+/** The packages with a provenance-attested version on the registry that `list` doesn't name. */
+export function packagesLeftOut(list: readonly string[], live: { provenance: boolean; packages: string[] }): string[] {
+	return live.provenance ? live.packages.filter((pkg) => !list.includes(pkg)) : [];
+}
+
+/** Whether a recorded npm ack covers what the registry shows now: an ack exists and names every package with
+ * provenance. An ack that leaves one out, or no ack, covers nothing, and a new one may be given. */
+export function ackCovers(ack: ChainRecord["npmAck"], live: { provenance: boolean; packages: string[] }): boolean {
+	return ack !== null && packagesLeftOut(ack.packages, live).length === 0;
+}
+
 /**
  * How many reservations the chain still has to make (design #291 §3 Length's fixed waits):
  * its delete until one is confirmed, its npm ack until one is recorded — a first open has
@@ -132,8 +143,7 @@ export function remainingReservations(chain: ChainRecord | undefined, live?: { p
 	let n = 0;
 	if (chain.delete.confirmed === null) n++;
 	// An ack that leaves out a package the registry shows now is renewed, so it still needs its reservation.
-	const ack = chain.npmAck;
-	if (ack === null || (live?.provenance === true && live.packages.some((pkg) => !ack.packages.includes(pkg)))) n++;
+	if (!ackCovers(chain.npmAck, live ?? { provenance: false, packages: [] })) n++;
 	return n;
 }
 

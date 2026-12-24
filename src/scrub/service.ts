@@ -90,7 +90,9 @@ import {
 	sessionLiveUntil,
 	scrubLimits,
 	type ScrubLimits,
-	walkComplete
+	walkComplete,
+	ackCovers,
+	packagesLeftOut
 } from "./reservations.ts";
 import { answerStatus, errMessage, errStatus, isRecord, isRecordArray } from "./narrow.ts";
 
@@ -297,13 +299,6 @@ export function restoreCompleteOf(chain: ChainRecord): boolean {
 		for (const item of restoreItemsOf(kind, value)) if (!applied.has(item) && !waived.has(item)) return false;
 	}
 	return true;
-}
-
-/** Whether a recorded npm ack covers what the registry shows now: an ack exists and names every package with
- * provenance. An ack that leaves one out, or no ack, covers nothing, and a new one may be given. */
-export function ackCovers(ack: ChainRecord["npmAck"], live: { provenance: boolean; packages: string[] }): boolean {
-	if (ack === null) return false;
-	return !live.provenance || live.packages.every((pkg) => ack.packages.includes(pkg));
 }
 
 /** Whether `actions` is applied or waived: the last item that moves a restored chain on. */
@@ -1453,9 +1448,10 @@ export class ScrubService implements ScrubVerbs {
 				throw new ScrubRefusal(`the npm ack at ${fullName} is already recorded — nothing to ack. Nothing was reserved.`, {
 					scrub: context
 				});
-			if (provenance.provenance && provenance.packages.some((p) => !packages.includes(p)))
+			const leftOut = packagesLeftOut(packages, provenance);
+			if (leftOut.length > 0)
 				throw new ScrubRefusal(
-					`the ack list leaves out ${provenance.packages.filter((p) => !packages.includes(p)).join(", ")}, which ${provenance.packages.length > 1 ? "have" : "has"} a provenance-attested version on the registry — ack every package with provenance. Nothing was reserved.`,
+					`the ack list leaves out ${leftOut.join(", ")}, which ${provenance.packages.length > 1 ? "have" : "has"} a provenance-attested version on the registry — ack every package with provenance. Nothing was reserved.`,
 					{ scrub: { action: "reserve", target: fullName } }
 				);
 		}
@@ -1895,9 +1891,10 @@ export class ScrubService implements ScrubVerbs {
 					throw new ScrubRefusal(`item ${i + 1}: the npm ack at ${fullName} is already recorded — nothing to ack. Nothing was reserved.`, {
 						scrub: { action: "reserve", scrubId }
 					});
-				if (provenance.provenance && provenance.packages.some((p) => !(entry.packages ?? []).includes(p)))
+				const leftOut = packagesLeftOut(entry.packages ?? [], provenance);
+				if (leftOut.length > 0)
 					throw new ScrubRefusal(
-						`item ${i + 1}: the ack list leaves out ${provenance.packages.filter((p) => !(entry.packages ?? []).includes(p)).join(", ")}, which have a provenance-attested version on the registry — ack every package with provenance. Nothing was reserved.`,
+						`item ${i + 1}: the ack list leaves out ${leftOut.join(", ")}, which have a provenance-attested version on the registry — ack every package with provenance. Nothing was reserved.`,
 						{ scrub: { action: "reserve" } }
 					);
 			}
@@ -2700,12 +2697,9 @@ export class ScrubService implements ScrubVerbs {
 			if (!liveSession || !sessionIsLive(chain, liveSession, pre.state, preNow))
 				return await bucket4(`the chain at ${item.name} has no live session — the ack draws only into one`);
 			const provenance = await drawRead("the npm provenance", () => github.npmProvenance(item.name));
-			if (provenance.provenance && provenance.packages.some((p) => !(item.packages ?? []).includes(p)))
-				return await bucket4(
-					`${item.name}'s ack list leaves out ${provenance.packages.filter((p) => !(item.packages ?? []).includes(p)).join(", ")} — provenance appeared where the reserve rendered none`
-				);
-			// The already-acked check is unconditional and runs BEFORE the CAS (nit): an
-			// acked repo acks nothing, whatever the live provenance says.
+			const leftOut = packagesLeftOut(item.packages ?? [], provenance);
+			if (leftOut.length > 0) return await bucket4(this.ackShortText(item.name, leftOut));
+			// Checked before the CAS: an ack that covers what the registry shows now acks nothing more.
 			if (ackCovers(chain.npmAck, provenance)) return await bucket4(`the npm ack at ${item.name} is already recorded — nothing to ack`);
 		}
 		if (grant.step === "open" || grant.step === "delete") {
@@ -2962,7 +2956,7 @@ export class ScrubService implements ScrubVerbs {
 			snapshot = await github.readSnapshot(fullName, item.id);
 		} catch (err) {
 			throw new ScrubRefusal(
-				`the snapshot read failed (${errMessage(err)}) — the open failed; the item stays drawn. The session is live: run settings_snapshot to take the snapshot`,
+				`the snapshot read failed (${errMessage(err)}) — the open failed; the item stays drawn. The session is live: run settings_snapshot to take the snapshot, or reserve a further session`,
 				{ scrub: context }
 			);
 		}
@@ -3277,11 +3271,8 @@ export class ScrubService implements ScrubVerbs {
 		const github = this.github;
 		if (!github) throw new ScrubRefusal("scrub's GitHub reads are not wired on this broker", { scrub: { action: "batch_draw" } });
 		const provenance = await github.npmProvenance(item.name);
-		if (provenance.provenance && provenance.packages.some((p) => !(item.packages ?? []).includes(p)))
-			throw new ScrubRefusal(
-				`${item.name}'s ack list leaves out ${provenance.packages.filter((p) => !(item.packages ?? []).includes(p)).join(", ")} — provenance appeared where the reserve rendered none`,
-				{ scrub: context }
-			);
+		const leftOut = packagesLeftOut(item.packages ?? [], provenance);
+		if (leftOut.length > 0) throw new ScrubRefusal(this.ackShortText(item.name, leftOut), { scrub: context });
 		await this.store.run(() => {
 			const state = this.mustRead();
 			const scrub = state.scrubs[grant.scrubId];
@@ -4106,6 +4097,11 @@ export class ScrubService implements ScrubVerbs {
 		return chains.find((c) => this.isLiveChain(c) && match(c));
 	}
 
+	/** The refusal for an approved ack list that no longer names every package with provenance. */
+	private ackShortText(fullName: string, leftOut: string[]): string {
+		return `${fullName}'s ack list leaves out ${leftOut.join(", ")} — provenance appeared where the reserve rendered none`;
+	}
+
 	/** M3: the §5 check 5, live: re-read npm provenance at the name; a provenance-attested
 	 * repo deletes only with a recorded ack whose packages cover every live one. Returns
 	 * the refusal reason, or null to allow. */
@@ -4113,7 +4109,7 @@ export class ScrubService implements ScrubVerbs {
 		if (!live.provenance) return null;
 		const ack = chain.npmAck;
 		if (ack === null) return `${fullName} has npm provenance and no recorded npm_ack — ack it before the delete`;
-		const missing = live.packages.filter((pkg) => !ack.packages.includes(pkg));
+		const missing = packagesLeftOut(ack.packages, live);
 		if (missing.length > 0)
 			return `${fullName}'s npm ack does not cover ${missing.join(", ")} — packages attested after the ack need a new one`;
 		return null;
@@ -5932,6 +5928,9 @@ export class ScrubService implements ScrubVerbs {
 			(err) => `the npm provenance could not be read (${err})`
 		);
 		if (ackCovers(chain.npmAck, live)) return refuse("the npm ack is already recorded");
+		// A package attested since the reserve would make the ack short: refused before the code is used.
+		const leftOut = packagesLeftOut(r.packages ?? [], live);
+		if (leftOut.length > 0) return refuse(this.ackShortText(`${r.owner}/${r.repo}`, leftOut));
 		// The destruction set has not grown since the reserve (§3b: every consuming call).
 		const destruction = await this.readForOpen(
 			r.id,
