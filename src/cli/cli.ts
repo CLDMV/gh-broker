@@ -19,6 +19,7 @@
  * it gets here. Root check, config read and error reporting live here; the commands are in
  * otp-cli.ts, agent-cli.ts, reconnect.ts, upgrade.ts and connect.ts.
  */
+import { argument } from "../core/plain.ts";
 import { otpCommand, type OtpDeps } from "./otp-cli.ts";
 import { agentCommand, type AgentDeps } from "./agent-cli.ts";
 import { lockClearCommand, scrubCommand, scrubHelp, waive, type ScrubDeps } from "./scrub.ts";
@@ -104,7 +105,9 @@ export async function runCli(argv: string[], d: CliDeps): Promise<number> {
 	}
 	// `upgrade` takes its flags as [command, ...rest]; the rest take a subcommand name.
 	if (group !== "upgrade" && !COMMANDS[group]?.includes(command as string)) {
-		d.error(`gh-broker: unknown command "${argv.join(" ")}"\n${USAGE}`);
+		// Only the command words are named: the rest of the line may hold a value that must not be printed.
+		const named = Object.hasOwn(COMMANDS, group) ? [group, command ?? ""].filter((w) => w !== "").map(argument) : [argument(group)];
+		d.error(`gh-broker: unknown command "${named.join(" ")}"\n${USAGE}`);
 		return 2;
 	}
 	// --help works without root and without a readable config: it only prints (anywhere among

@@ -51,7 +51,7 @@ import { statePathOf, type OtpDeps } from "./otp-cli.ts";
 import { addClaudeConfigDirs, type ConfigLayer } from "./config-merge.ts";
 import { spendRecentCodes, withoutUser } from "./otp.ts";
 import type { SmokeResult } from "./smoke.ts";
-import { asTold, line, list as listOf, shown, snippet, Told, typed, why, type Line } from "./clean.ts";
+import { arg, asTold, line, list as listOf, shown, snippet, Told, why, type Line } from "./clean.ts";
 
 /** The effects the `agent` commands (and the installer's agent step) use. */
 export interface AgentDeps extends Pick<OtpDeps, "now" | "readState" | "writeState" | "versions" | "restart"> {
@@ -128,7 +128,7 @@ function parseAgentArgs(rest: string[]): { names: string[]; noMcp: boolean; clau
 			const dir = a === "--claude-config" ? rest[++i] : a.slice("--claude-config=".length);
 			if (!dir?.startsWith("/")) throw new Told(line`--claude-config takes an absolute folder: --claude-config /path/to/claude-config`);
 			claudeConfigs.push(dir.replace(/(.)\/+$/, "$1"));
-		} else if (a.startsWith("-")) throw new Told(line`unknown flag: ${typed(a)}`);
+		} else if (a.startsWith("-")) throw new Told(line`unknown flag: ${arg(a)}`);
 		else names.push(a);
 	}
 	return { names, noMcp, claudeConfigs };

@@ -15,7 +15,7 @@
 
 import { basename } from "node:path";
 import { getSystemErrorMap } from "node:util";
-import { isPlain } from "../core/plain.ts";
+import { argument, isPlain } from "../core/plain.ts";
 import type { McpEntry } from "./mcp-config.ts";
 
 declare const checked: unique symbol;
@@ -66,6 +66,9 @@ export const shown = (s: string = ""): Line => (isPlain(s) && s.length <= MAX_SH
 
 /** What the operator typed on this command line, cleaned. */
 export const typed = (s: string): Line => clean(s) as Line;
+
+/** A command-line argument as it may be printed (see `argument`): a flag by its name up to `=`, a plain word, else "(argument not shown)". */
+export const arg = (s: string): Line => argument(s) as Line;
 
 /** Lines joined with a comma. */
 export const list = (lines: readonly Line[]): Line => lines.join(", ") as Line;

@@ -28,7 +28,7 @@
  * queues what is typed while it works; skipped panes are listed with their id and a reason so they can be retried.
  * Every effect is injected.
  */
-import { asTold, line, NOT_SHOWN, shown, Told, typed, why, type Line } from "./clean.ts";
+import { arg, asTold, line, NOT_SHOWN, shown, Told, typed, why, type Line } from "./clean.ts";
 import { agentsDir, assertAgentName, registeredAgents, type Group, type UserInfo } from "./agents.ts";
 import { brokerKeyOf, extraFolders, inFolder, MCP_FILE, type FolderIo, type Place } from "./mcp-config.ts";
 import { TmuxTimeout, type Pane, type TmuxServer, type TmuxServers } from "./tmux.ts";
@@ -245,7 +245,7 @@ function parseReconnectArgs(rest: string[]): {
 			if (ms === undefined) throw new Told(line`--wait takes a time up to 30m, e.g. --wait 90s or --wait 5m`);
 			waitMs = ms;
 			wait = v;
-		} else if (a.startsWith("-")) throw new Told(line`unknown flag: ${typed(a)}`);
+		} else if (a.startsWith("-")) throw new Told(line`unknown flag: ${arg(a)}`);
 		else users.push(a);
 	}
 	if (users.length > 1) throw new Told(line`name at most one agent user: sudo gh-broker agent reconnect [<user>]`);

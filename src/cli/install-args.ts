@@ -22,6 +22,7 @@
 import { assertSafeCredName } from "./secret-store.ts";
 import { assertAgentName } from "./agents.ts";
 import { isNpmPackageName } from "../core/config.ts";
+import { argument } from "../core/plain.ts";
 
 export const NPM_SCOPE = /^@[a-z0-9][a-z0-9._~-]*$/;
 export const NPM_ORG = /^[a-z0-9][a-z0-9._~-]*$/;
@@ -32,6 +33,26 @@ const IMAGE_GLOB = /^[a-z0-9*](?:[a-z0-9._*-]*[a-z0-9*])?(?:\/[a-z0-9*](?:[a-z0-
 
 /** env var that supplies the token for cred `name`: GH_BROKER_SECRET_<NAME>. */
 export const envSecretKey = (name: string): string => "GH_BROKER_SECRET_" + name.toUpperCase().replace(/[^A-Z0-9]/g, "_");
+
+/** An argument the installer doesn't know. The message names it as `argument` does; `flag` holds it whole, for the caller that sets it aside. */
+export class UnknownFlag extends Error {
+	constructor(readonly flag: string) {
+		super(`unknown flag: ${argument(flag)} (see --help)`);
+		this.name = "UnknownFlag";
+	}
+}
+
+/** Refuses a URL that carries a user name or password, without quoting it. */
+const assertNoLogin = (flag: string, url: string): void => {
+	try {
+		const u = new URL(url);
+		if (u.username !== "" || u.password !== "")
+			throw new Error(`${flag} must not contain a login (user name or password); remove it from the URL`);
+	} catch (err) {
+		if (err instanceof TypeError) return;
+		throw err;
+	}
+};
 
 /** What the installer's command line parses to. Optional fields are set only when their flag is given. */
 export interface InstallArgs {
@@ -148,7 +169,8 @@ export function parseArgs(argv: string[]): InstallArgs {
 			o.listen = addr;
 		} else if (a === "--upstream") {
 			const url = value(++i, a);
-			if (!/^https?:\/\/\S+$/.test(url)) throw new Error(`--upstream must be an http(s) URL, got "${url}"`);
+			if (!/^https?:\/\/\S+$/.test(url)) throw new Error("--upstream must be an http(s) URL");
+			assertNoLogin(a, url);
 			o.upstream = url;
 		} else if (a === "--app-id") {
 			const id = value(++i, a);
@@ -161,7 +183,8 @@ export function parseArgs(argv: string[]): InstallArgs {
 			o.secretsPath = path;
 		} else if (a === "--npm-registry") {
 			const url = value(++i, a);
-			if (!/^https:\/\/\S+$/.test(url)) throw new Error(`--npm-registry must be an https URL, got "${url}"`);
+			if (!/^https:\/\/\S+$/.test(url)) throw new Error("--npm-registry must be an https URL");
+			assertNoLogin(a, url);
 			o.npmRegistry = url;
 		} else if (a === "--ghcr-owner") {
 			const org = value(++i, a);
@@ -193,7 +216,7 @@ export function parseArgs(argv: string[]): InstallArgs {
 			(o.claudeConfigs ??= []).push({ user: assertAgentName(pair.slice(0, colon)), dir: dir.replace(/(.)\/+$/, "$1") });
 		} else if (a === "--protect-release-tags") o.protectReleaseTags = true;
 		else if (a === "--no-protect-release-tags") o.protectReleaseTags = false;
-		else if (a.startsWith("-")) throw new Error(`unknown flag: ${a} (see --help)`);
+		else if (a.startsWith("-")) throw new UnknownFlag(a);
 		else o.positional.push(a);
 	}
 	if (o.provider !== undefined && o.provider !== "systemd-creds" && o.provider !== "file") {

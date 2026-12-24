@@ -23,7 +23,7 @@
  * descriptor 1 or 2, `.message` neither read nor assigned, no cast to `never`, no `@ts-ignore` or
  * `@ts-expect-error`; (3) no expression of type `any` in those files, except in `parse()` of
  * mcp-config.ts, and in the functions of system.ts and real-deps.ts that print through a Line;
- * (4) `typed` is called three times and `snippet` four; (5) only the files that import the four
+ * (4) `typed` is called once, `arg` twice and `snippet` four times; (5) only the files that import the four
  * agent files today do, by `import`, `export ... from` or `import()`, with the same names.
  *
  * What is not covered: a helper that takes a `{ log(m: string): void }` and is handed the
@@ -152,8 +152,9 @@ describe("source rules", () => {
 
 	describe("4. the few uses of typed and snippet", () => {
 		const files = (): ts.SourceFile[] => all.map(file);
-		it("typed is called three times and snippet four", () => {
-			expect(callsOf(files(), "typed")).toBe(3);
+		it("typed is called once, arg twice and snippet four times", () => {
+			expect(callsOf(files(), "typed")).toBe(1);
+			expect(callsOf(files(), "arg")).toBe(2);
 			expect(callsOf(files(), "snippet")).toBe(4);
 		});
 		it("counts calls by name", () => {
