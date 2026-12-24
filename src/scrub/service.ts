@@ -2383,9 +2383,15 @@ export class ScrubService implements ScrubVerbs {
 			// Drop the wanted items (all of them when none were named), and revoke the
 			// grant when nothing is left ready.
 			const names = wanted ? new Set(wanted.map((n) => n.toLowerCase())) : undefined;
+			// A drawn item can go back to ready while its step runs: the cancel is kept on it, so it doesn't.
+			const running: string[] = [];
 			const items = grant.items.map((item) => {
-				if (item.status !== "ready") return item;
 				if (names && !names.has(item.name.toLowerCase())) return item;
+				if (item.status === "drawn" && [...this.createInFlight.values()].some((r) => r.action === "batch_draw" && r.repo === item.name)) {
+					running.push(item.name);
+					return { ...item, reason: "cancelled" };
+				}
+				if (item.status !== "ready") return item;
 				return { ...item, status: "dropped" as const, reason: "cancelled" };
 			});
 			const anyReady = items.some((i) => i.status === "ready");
@@ -2394,8 +2400,10 @@ export class ScrubService implements ScrubVerbs {
 			);
 			this.store.write({ ...state, grants });
 			const dropped = items.filter((i) => i.status === "dropped" && i.reason === "cancelled").map((i) => i.name);
+			const note = `already being drawn: ${running.join(", ")}. That step is running and is not stopped; the item is not put back to ready`;
+			const extra = { ...(anyReady ? {} : { revoked: true }), ...(running.length > 0 ? { note } : {}) };
 			return {
-				result: { grantId, dropped, ...(anyReady ? {} : { revoked: true }), items: items.map((i) => ({ name: i.name, status: i.status })) },
+				result: { grantId, dropped, ...extra, items: items.map((i) => ({ name: i.name, status: i.status })) },
 				audit: { ...context, target: `grant ${grantId} — dropped ${dropped.length} item(s)` }
 			};
 		});
@@ -2407,7 +2415,8 @@ export class ScrubService implements ScrubVerbs {
 	 * `ready → drawn` is a compare-and-set under the store mutex, written durably before
 	 * any upstream call, so two concurrent draws of one item run the step once. A step
 	 * that fails after that follows the per-step action's own rules; the item stays
-	 * `drawn` with the outcome recorded, never `dropped`.
+	 * `drawn` with the outcome recorded, never `dropped`. The exception is `putBack`: a session
+	 * that ended before anything was sent or recorded leaves the item `ready`.
 	 */
 	private async batchDraw(rawArgs: Record<string, unknown>, caller: Caller): Promise<ScrubCallOutcome> {
 		const action = "batch_draw";
@@ -2828,7 +2837,7 @@ export class ScrubService implements ScrubVerbs {
 			if (!chain) throw new ScrubRefusal(`no chain of scrub ${grant.scrubId} at ${item.name} for the ack`, { scrub: context });
 			return await this.drawNpmAckStep(grant, item, caller, context, chain);
 		} catch (err) {
-			// The step failed after the CAS: the item stays drawn with the outcome recorded
+			// The step failed after the CAS: a drawn item stays drawn with the outcome recorded
 			// (never dropped), and the per-step action's own rules govern the ground.
 			const reason = errMessage(err).slice(0, 200);
 			await this.store
@@ -5601,10 +5610,12 @@ export class ScrubService implements ScrubVerbs {
 	}
 
 	/** A drawn item whose session ended before anything was sent or recorded goes back to ready, in the
-	 * caller's own section, and the refusal's text is returned. Under a grant that isn't live it stays used up. */
+	 * caller's own section, and the refusal's text is returned. A canceled item, or one under a grant that isn't
+	 * live, stays used up. */
 	private putBack(state: ScrubState, grantId: string | undefined, fullName: string): string | undefined {
 		const grant = state.grants.find((g) => g.grantId === grantId);
 		if (!grant || !grantLive(grant, this.effectiveNow(state))) return undefined;
+		if (grant.items.some((i) => i.name.toLowerCase() === fullName.toLowerCase() && i.reason === "cancelled")) return undefined;
 		const items = grant.items.map((i) => (i.name.toLowerCase() === fullName.toLowerCase() ? { ...i, status: "ready" as const } : i));
 		this.store.write({ ...state, grants: state.grants.map((g) => (g === grant ? { ...g, items } : g)) });
 		return this.drawSessionText(fullName, grant.session);
