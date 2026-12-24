@@ -120,7 +120,7 @@ describe("37: issue_transfer_back after a released delete", () => {
 		const h = rig(walkChain());
 		fn(h.github.identity).mockResolvedValue(undefined);
 		await expect(back(h)).rejects.toThrow(
-			`the recreated repo (id 42) is gone — the transfer back has nowhere to land. A delete of ${NAME} was sent at ${AT} and got no answer. It may have finished late. manual.md says how to restore the repo) — nothing was written, and the op is refunded`
+			`the recreated repo (id 42) is gone — the transfer back has nowhere to land. A delete of ${NAME} was sent at ${AT} and GitHub didn't confirm it. It may have finished late. manual.md says how to restore the repo) — nothing was written, and the op is refunded`
 		);
 		expect(chainOf(h).movedOut["node-1"]!.resolution).toBe("in-holding");
 	});
