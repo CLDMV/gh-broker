@@ -37,9 +37,9 @@ import { closeOpenSessions } from "../scrub/reservations.ts";
 import { asRecord, type ArchiveIdentity, type ChainPhase } from "../scrub/types.ts";
 import type { HoldingMarker } from "../core/verbs/scrub/holding-lock.ts";
 import { errMessage, errnoCode, errStatus, isChainArchive } from "../scrub/narrow.ts";
-import { advance, requireReadableKinds, restoreCompleteOf } from "../scrub/service.ts";
+import { advance, requireReadableKinds } from "../scrub/service.ts";
 import { emptyScrubState, type ChainRecord, type HaltRecord, type ScrubRecord, type ScrubState } from "../scrub/types.ts";
-import { lateDeleteLine, openDeletes, openTransfers, releaseTime, TEN_MINUTES_MS } from "../scrub/unanswered.ts";
+import { goneByEarlierDelete, lateDeleteLine, moveWaits, unanswered, withoutTransfer } from "../scrub/unanswered.ts";
 
 /** What each scrub command takes: how many words, which flags take a value, which are switches. */
 const COMMAND_FORMS: Record<string, { words: number; values: string[]; switches: string[]; usage: string; summary: string }> = {
@@ -363,17 +363,14 @@ async function resolve(rest: string[], config: ConfigLayer, d: ScrubDeps): Promi
 	if (live.length > 1) throw new Error(`${live.length} unfinished chains at ${chainName} — name them apart or retire one first`);
 	const { scrub, chain } = live[0]!;
 	if (record === "delete") return await resolveDelete(scrub, chain, reading.state, path, seen, config, d);
-	// A transfer sent less than 10 minutes ago can still land: "not transferred" waits for it.
-	const sentAt = notTransferred ? chain.transfers?.[record] : undefined;
-	if (sentAt !== undefined && d.now() < Date.parse(sentAt) + TEN_MINUTES_MS)
-		throw new Error(
-			`The transfer of this issue was sent at ${sentAt} and got no answer. Run this again after ${new Date(Date.parse(sentAt) + TEN_MINUTES_MS).toISOString()}. Nothing was changed.`
-		);
 	if (record === "claim") {
 		// Root's claim clear (design §4c): a claim whose holder died for good (a crash, a
 		// non-refundable error with no takeover) wedges the walk; this drops it. The next
 		// number-consuming call re-runs the pre-check and re-claims.
 		if (!chain.claim) throw new Error(`no claim is held at ${chainName}`);
+		// A move of the claimed number with no answer keeps the number held: clearing it would let another call take it.
+		const waits = moveWaits(chain, chain.claim.number - chain.offset, d.now(), "Nothing was changed.");
+		if (waits) throw new Error(waits);
 		const chains = scrub.chains.map((c) => (c === chain ? { ...chain, claim: null } : c)); // by identity
 		saveWithLine(
 			d,
@@ -389,15 +386,13 @@ async function resolve(rest: string[], config: ConfigLayer, d: ScrubDeps): Promi
 	const key = `pending:${record}`;
 	const pending = chain.movedOut[key];
 	if (!pending) throw new Error(`no pending transfer record "pending:${record}" at ${chainName}`);
+	// "Not transferred" waits while the transfer can still arrive.
+	const waits = notTransferred ? moveWaits(chain, pending.originalNumber, d.now(), "Nothing was changed.") : undefined;
+	if (waits) throw new Error(waits);
 	const movedOut = { ...chain.movedOut };
 	delete movedOut[key];
 	if (adopted) movedOut[adopted] = { originalNumber: pending.originalNumber, resolution: "in-holding", createdAt: pending.createdAt ?? "" };
-	const { [record]: _settled, ...transfersLeft } = chain.transfers ?? {};
-	const settledChain: ChainRecord = { ...chain, movedOut };
-	if (chain.transfers) {
-		if (Object.keys(transfersLeft).length > 0) settledChain.transfers = transfersLeft;
-		else delete settledChain.transfers;
-	}
+	const settledChain = withoutTransfer({ ...chain, movedOut }, record);
 	const chains = scrub.chains.map((c) => (c === chain ? settledChain : c)); // by identity
 	saveWithLine(
 		d,
@@ -419,10 +414,12 @@ function releasePages(chain: ChainRecord, first: string): string[] {
 			? "https://github.com/settings/security-log?q=action:repo.destroy"
 			: `https://github.com/organizations/${owner}/settings/audit-log?q=action:repo.destroy`;
 	const gone = chain.delete.confirmed !== null;
+	// With a DELETE an earlier scrub of the name sent, the log can list that name more than once.
+	const earlier = first < (chain.sessions[0]?.openedAt ?? first);
 	return [
 		gone ? `https://github.com/${owner}/${name} must show "not found".` : `https://github.com/${owner}/${name} must show the repo.`,
 		gone
-			? `${audit} must list ${chain.oldName} exactly once since ${first} (the first of these deletes). If it isn't listed, the repo wasn't deleted but moved or hidden: don't go on, find it first.`
+			? `${audit} must list ${chain.oldName} ${earlier ? "" : "exactly once "}since ${first} (the first of these deletes)${earlier ? ", and every entry must be a delete you know of, this scrub's or an earlier one's" : ""}. If it isn't listed, the repo wasn't deleted but moved or hidden: don't go on, find it first.`
 			: `${audit} must not list ${chain.oldName} since ${first}. If it does, the repo was deleted and moved: don't go on, find out first.`,
 		"https://www.githubstatus.com must show no open incident.",
 		"None of these pages shows a delete that is still waiting."
@@ -443,13 +440,10 @@ async function resolveDelete(
 	config: ConfigLayer,
 	d: ScrubDeps
 ): Promise<number> {
-	if (chain.phase !== "moved-out" && chain.phase !== "deleted")
-		throw new Error(`resolve delete runs in the moved-out or deleted phase (the chain is ${chain.phase}). Nothing was changed.`);
-	const open = openDeletes(chain);
-	if (open.length === 0) throw new Error(`No delete of ${chain.oldName} without an answer is open. Nothing was changed.`);
-	const first = open[0]!;
-	const last = open[open.length - 1]!;
-	const ready = releaseTime(open);
+	// Any phase: a delete taken over from an earlier scrub is open before this chain has deleted anything.
+	const deletes = unanswered(chain, "repo", d.now()).deletes;
+	if (!deletes) throw new Error(`No delete of ${chain.oldName} without an answer is open. Nothing was changed.`);
+	const { first, last, release: ready } = deletes;
 	const pages = releasePages(chain, first).join(" ");
 	if (d.now() < ready)
 		throw new Error(
@@ -462,7 +456,10 @@ async function resolveDelete(
 		throw new Error(`The repo at ${chain.oldName} could not be read (${errMessage(err)}). Nothing was changed.`, { cause: err });
 	}
 	if (chain.delete.confirmed === null) {
-		if (!live) throw new Error(`The repo is gone, so the delete did finish. Reserve the delete, which confirms it. Nothing was changed.`);
+		if (!live)
+			throw new Error(
+				`${goneByEarlierDelete(chain, d.now()) ?? "The repo is gone, so the delete did finish. Reserve the delete, which confirms it."} Nothing was changed.`
+			);
 		if (live.id !== chain.oldId)
 			throw new Error(
 				`There is a repo at ${chain.oldName} (id ${live.id}), but the old repo has id ${chain.oldId}. Find out who made it and remove or rename it, then run this again. Nothing was changed.`
@@ -681,21 +678,17 @@ function retire(rest: string[], config: ConfigLayer, d: ScrubDeps): number {
 	if (live.length === 0) throw new Error(`no unfinished chain at ${chainName} in the scrub store (a finished or aborted chain is history)`);
 	if (live.length > 1) throw new Error(`${live.length} unfinished chains at ${chainName} — name them apart or retire one first`);
 	const { scrub, chain } = live[0]!;
-	// A request that can still be on its way: wait for it, even with --strand (retire moves nothing, so no day is needed).
-	const recentDelete = (chain.deleteSent ?? []).find((at) => d.now() < Date.parse(at) + TEN_MINUTES_MS);
-	if (recentDelete !== undefined)
+	// A request that can still be on its way: wait for it (retire moves nothing, so no day is needed).
+	const open = unanswered(chain, "repo", d.now());
+	if (open.deletes?.recent !== undefined)
 		throw new Error(
-			`A delete of ${chain.oldName} was sent at ${recentDelete} and got no answer. Run this again after ${new Date(Date.parse(recentDelete) + TEN_MINUTES_MS).toISOString()}. Nothing was changed.`
+			`A delete of ${chain.oldName} was sent at ${open.deletes.last} and GitHub didn't confirm it. Run this again after ${new Date(open.deletes.recent).toISOString()}. Nothing was changed.`
 		);
-	const recentTransfer = openTransfers(chain, d.now())[0];
-	if (recentTransfer)
-		throw new Error(
-			`A transfer was sent at ${recentTransfer.at} and got no answer. Run this again after ${new Date(Date.parse(recentTransfer.at) + TEN_MINUTES_MS).toISOString()}. Nothing was changed.`
-		);
-	const stillOpen = openDeletes(chain);
+	const waits = moveWaits(chain, "repo", d.now(), "Nothing was changed.");
+	if (waits) throw new Error(waits);
 	const lateLine =
 		(chain.deleteSent ?? []).length > 0
-			? ` ${lateDeleteLine(chain, false)}${stillOpen.length > 0 ? ` Don't put issues into a repo of that name before ${new Date(releaseTime(stillOpen)).toISOString()}.` : ""}`
+			? ` ${lateDeleteLine(chain, false)}${open.deletes ? ` Don't put issues into a repo of that name before ${new Date(open.deletes.release).toISOString()}.` : ""}`
 			: "";
 	const chains = scrub.chains.map((c) =>
 		c === chain
@@ -959,6 +952,19 @@ function reset(config: ConfigLayer, d: ScrubDeps): number {
 		aside
 	);
 	d.log(`scrub state reset at ${path}; a fresh cooldown is running. Every scrub reservation, chain and budget from before is gone.`);
+	// What can still arrive is forgotten with the chains: say so.
+	const forgotten = reading.status === "ok" ? Object.values(reading.state.scrubs).flatMap((s) => s.chains) : [];
+	for (const chain of forgotten) {
+		const open = unanswered(chain, "repo", now);
+		if (open.deletes)
+			d.log(
+				`Warning: a delete of ${chain.oldName} was sent at ${open.deletes.last} and GitHub didn't confirm it. It can still finish, and the broker no longer knows of it: don't create a repo of that name or move issues into it before ${new Date(open.deletes.release).toISOString()}. ${lateDeleteLine(chain, false)}`
+			);
+		if (open.move)
+			d.log(
+				`Warning: a transfer of an issue of ${chain.oldName} was sent at ${open.move.at} and got no answer. It can still arrive, and the broker no longer knows of it. Look where the issue is after ${new Date(open.move.until).toISOString()}.`
+			);
+	}
 	return 0;
 }
 
