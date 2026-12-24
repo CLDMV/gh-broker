@@ -20,8 +20,8 @@
 import { mkdirSync, mkdtempSync, readFileSync, readdirSync, lstatSync, readlinkSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { parseArgs } from "../../src/cli/install-args.ts";
-import { preflight, type Preflight, type PreflightInput } from "../../src/cli/preflight.ts";
-import type { StoreEffects } from "../../src/cli/store-step.ts";
+import { preflight, checkPlaces, type Preflight, type PreflightInput } from "../../src/cli/preflight.ts";
+import type { StoreEffects, StoreRun } from "../../src/cli/store-step.ts";
 import type { ConfigLayer } from "../../src/cli/config-merge.ts";
 
 export const ME = process.getuid?.() ?? 0;
@@ -105,9 +105,6 @@ export function check(w: World, argv: string[], extra: Extra = {}): Promise<Pref
 		example,
 		operatorFile: undefined,
 		paths: { config: w.config, secrets: w.secrets },
-		appDir: join(w.dir, "app"),
-		nodeDir: join(w.dir, "node"),
-		service: { uid: ME, gid: GID },
 		command: ["sudo", "gh-broker"],
 		ask: async (q) => (events.push(`ask ${q}`), ""),
 		confirm: async (q) => (events.push(`confirm ${q}`), false),
@@ -121,12 +118,18 @@ export function check(w: World, argv: string[], extra: Extra = {}): Promise<Pref
 		step: () => {},
 		decrypt,
 		testEncrypt: () => void events.push("test-encrypt"),
-		trustedUid: ME,
-		// the scratch folder is in the checkout, which is under /home on GitHub's runners
-		hidden: [],
 		...input
 	});
 }
+
+/** The checks of folders and links, which install.ts runs once the folders are set. */
+export function placed(ready: Preflight, extra: Partial<Parameters<typeof checkPlaces>[1]> = {}): ReturnType<typeof checkPlaces> {
+	// the scratch folder is in the checkout, which is under /home on GitHub's runners
+	return checkPlaces(ready, { service: { uid: ME, gid: GID }, trustedUid: ME, hidden: [], ...extra });
+}
+
+/** What the store step gets, after those checks. */
+export const runOf = (ready: Preflight): StoreRun => ({ ...ready.run, configPlace: placed(ready).configPlace });
 
 /** The store step's effects on the scratch install; every one is recorded. */
 export function effects(w: World, ready: Preflight, events: string[] = [], over: Partial<StoreEffects> = {}): StoreEffects {

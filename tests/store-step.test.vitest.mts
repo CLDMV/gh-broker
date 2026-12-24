@@ -31,6 +31,7 @@ import {
 	example,
 	putCred,
 	putSecrets,
+	runOf,
 	snapshot,
 	world,
 	type Extra,
@@ -58,8 +59,10 @@ const MEANWHILE =
 async function prepared(w: World, argv: string[] = ["-y"], extra: Extra = { imported: both }) {
 	const ready = await check(w, argv, extra);
 	const events: string[] = [];
+	// the folders and links are looked at once, before anything the test changes
+	const input = runOf(ready);
 	const run = (over: Partial<StoreEffects> = {}): Promise<string> =>
-		storeStep(ready.run, effects(w, ready, events, over)).then(
+		storeStep(input, effects(w, ready, events, over)).then(
 			() => "",
 			(err: Error) => err.message
 		);

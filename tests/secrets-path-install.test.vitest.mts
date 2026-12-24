@@ -350,13 +350,9 @@ describe("install.ts uses the result", () => {
 				merged,
 				printed: paths.secrets,
 				configPath: paths.config,
-				readExisting: (file) => {
-					seenSecrets = secretsSignature(file);
-					return readExistingSecrets(file, merged, credsDir, current?.secrets?.provider);
-				},
+				readExisting: (file) => readExistingSecrets(file, merged, credsDir, current?.secrets?.provider),
 				// Only asked for a path that isn't new: the path in force, whose place was worked out above.
 				placeOf: () => secretsPlace,
-				folders,
 				service: { ...(svcUid !== undefined ? { uid: svcUid } : {}), ...(svcGid !== undefined ? { gid: svcGid } : {}) },
 				...(o.trustedUid !== undefined ? { trustedUid: o.trustedUid } : {}),
 				...(o.hidden ? { hidden: o.hidden } : {})
@@ -368,10 +364,10 @@ describe("install.ts uses the result", () => {
 		expect(pre).toContain("paths.secrets = planned.path;");
 		expect(pre).toContain("secretsPlace = planned.place;");
 		expect(pre).toContain("secretsFolderMissing = undefined;");
-		expect(pre).toContain("existingFile = planned.existingFile;");
+		expect(pre).toContain("readExisting: (file) => readExistingSecrets(");
 		expect(pre).toContain("const oldFileNotes = planned.after;");
 		expect(pre.indexOf("planInstallSecretsPath({")).toBeGreaterThan(pre.indexOf("await buildConfig("));
-		expect(pre.indexOf("planInstallSecretsPath({")).toBeLessThan(pre.indexOf("credentialPlan({"));
+		expect(src.indexOf("checkPlaces(ready")).toBeLessThan(src.indexOf("await storeStep("));
 		expect(src).toContain("paths.secrets = ready.run.paths.secrets;");
 	});
 

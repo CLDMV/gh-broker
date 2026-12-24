@@ -23,8 +23,7 @@
  */
 import { readFileSync, statSync, type Stats } from "node:fs";
 import { dirname, isAbsolute, resolve } from "node:path";
-import { MissingFolderError, PlaceRuleError, resolveWriteTarget } from "../write-all.ts";
-import { ID_TO_BE, installedAs, placeToBe, willBeMade, type InstalledFolder } from "./places.ts";
+import { PlaceRuleError, resolveWriteTarget } from "../write-all.ts";
 
 export interface DirStat {
 	mode: number;
@@ -40,7 +39,7 @@ export interface SecretsPathIo {
 	/** Device, file number and times. Only ENOENT and ENOTDIR are "missing"; any other error is "error". */
 	look(path: string): Look;
 	/** The real place the system means by a path, with no link or `..` left in it. Throws when it can't be worked out. */
-	place(path: string, trustedUid?: number, folders?: InstalledFolder[]): string;
+	place(path: string, trustedUid?: number): string;
 	isDir(path: string): boolean;
 	/** What a secrets file holds. A file that can't be read, or isn't a list of entries, is "unreadable". */
 	entries(path: string): "entries" | "empty" | "unreadable";
@@ -71,7 +70,7 @@ export const realSecretsPathIo: SecretsPathIo = {
 			return code === "ENOENT" || code === "ENOTDIR" ? { kind: "missing" } : { kind: "error" };
 		}
 	},
-	place: (p, trustedUid, folders) => resolveWriteTarget(p, trustedUid, (folder) => installedAs(folder, folders)),
+	place: (p, trustedUid) => resolveWriteTarget(p, trustedUid),
 	isDir: (p) => statIfThere(p)?.isDirectory() ?? false,
 	entries(p) {
 		try {
@@ -111,8 +110,6 @@ export interface PathPolicy {
 	trustedUid?: number;
 	/** The places the service doesn't see. Tests that work in a checkout under /home pass their own list. */
 	hidden?: string[];
-	/** The folders the run makes or sets itself, judged as it leaves them. */
-	folders?: InstalledFolder[];
 }
 
 function copyText(inForce: string, next: string, configPath: string, newExists: boolean, deployed: boolean): string {
@@ -141,41 +138,29 @@ export function checkServicePath(next: string, io: SecretsPathIo, policy: PathPo
 			`${next} is under ${hidden}, which the service doesn't see (its unit has PrivateTmp and ProtectHome). Use another folder. No secrets file or config was written.`
 		);
 	const folder = dirname(next);
-	const statDir = (dir: string): { mode: number; uid: number; gid: number } | undefined =>
-		installedAs(dir, policy.folders) ?? io.statDir(dir);
-	const uid = policy.service?.uid ?? ID_TO_BE;
-	const gid = policy.service?.gid ?? ID_TO_BE;
 	const parts = folder.split("/").filter(Boolean);
 	for (let i = 1; i <= parts.length; i++) {
 		const dir = "/" + parts.slice(0, i).join("/");
-		const st = statDir(dir);
+		const st = io.statDir(dir);
 		if (!st) break; // a missing folder is its own stop
+		const { uid, gid } = policy.service ?? {};
 		const searchable =
-			(st.mode & 0o001) !== 0 || (st.gid === gid && (st.mode & 0o010) !== 0) || (st.uid === uid && (st.mode & 0o100) !== 0);
+			(st.mode & 0o001) !== 0 ||
+			(gid !== undefined && st.gid === gid && (st.mode & 0o010) !== 0) ||
+			(uid !== undefined && st.uid === uid && (st.mode & 0o100) !== 0);
 		if (!searchable)
 			throw new Error(`the service user can't enter ${dir}, so it couldn't read ${next}. No secrets file or config was written.`);
 	}
-	const st = statDir(folder);
+	const st = io.statDir(folder);
 	if (st) {
-		const ownerOk = st.uid === trusted || st.uid === uid;
-		const groupWritableByOthers = (st.mode & 0o020) !== 0 && st.gid !== 0 && st.gid !== gid;
+		const { uid, gid } = policy.service ?? {};
+		const ownerOk = st.uid === trusted || (uid !== undefined && st.uid === uid);
+		const groupWritableByOthers = (st.mode & 0o020) !== 0 && st.gid !== 0 && (gid === undefined || st.gid !== gid);
 		if (!ownerOk || (st.mode & 0o002) !== 0 || groupWritableByOthers)
 			throw new Error(
 				`${folder} can be changed by other users, who could replace the secrets file. No secrets file or config was written.`
 			);
 	}
-}
-
-/** The place of a new path that lies in a folder this run will make, else undefined. */
-function inTheNewFolder(o: { next: string } & PathPolicy, io: SecretsPathIo): string | undefined {
-	try {
-		io.place(o.next, o.trustedUid, o.folders);
-	} catch (err) {
-		if (!(err instanceof MissingFolderError)) return undefined;
-		const planned = placeToBe(o.next);
-		if (planned !== undefined && willBeMade(dirname(planned), o.folders)) return planned;
-	}
-	return undefined;
 }
 
 function relativeStop(path: string, where: string): string {
@@ -213,15 +198,13 @@ export function planSecretsPath(
 		throw new Error(`${o.next} has a .. part; give the path without .. . No secrets file or config was written.`);
 	if (io.isDir(o.next)) throw new Error(`${o.next} is a folder; name the file inside it. No secrets file or config was written.`);
 	const folder = dirname(o.next);
-	const there = io.folderExists(folder);
-	const made = there ? undefined : inTheNewFolder(o, io);
-	if (!there && made === undefined)
+	if (!io.folderExists(folder))
 		throw new Error(`the folder ${folder} doesn't exist; the installer doesn't create it. No secrets file or config was written.`);
 	// What the system means by the new path is asked once, and every later step uses that place. The service
 	// opens the text as it stands, so the place is checked as the text and as the real place both.
 	let place: string;
 	try {
-		place = made ?? io.place(o.next, o.trustedUid, o.folders);
+		place = io.place(o.next, o.trustedUid);
 	} catch (err) {
 		if (err instanceof PlaceRuleError) throw err;
 		throw new Error(
@@ -337,8 +320,7 @@ export function planInstallSecretsPath(
 			provider: o.current?.secrets?.provider === "file" ? "file" : "systemd-creds",
 			...(o.service ? { service: o.service } : {}),
 			...(o.trustedUid !== undefined ? { trustedUid: o.trustedUid } : {}),
-			...(o.hidden ? { hidden: o.hidden } : {}),
-			...(o.folders ? { folders: o.folders } : {})
+			...(o.hidden ? { hidden: o.hidden } : {})
 		},
 		io
 	);

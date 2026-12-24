@@ -24,12 +24,12 @@ import { parseArgs } from "../src/cli/install-args.ts";
 import { commandWith, UNCHANGED } from "../src/cli/preflight.ts";
 import { storeStep } from "../src/cli/store-step.ts";
 import {
-	GID,
-	ME,
 	check,
 	deploy,
 	drop,
 	effects,
+	placed,
+	runOf,
 	example,
 	putCred,
 	putSecrets,
@@ -100,12 +100,6 @@ describe("a stop before the first change", () => {
 		expect(await stops(w, ["-y"])).toContain(`couldn't look at ${join(w.creds, "acme-write.cred")} (ELOOP)`);
 	});
 
-	it("a secrets folder that is missing, with the file as storage", async () => {
-		const w = at();
-		const path = join(w.dir, "nowhere", "secrets.json");
-		expect(await stops(w, ["-y", "--secrets-provider", "file"], { paths: { config: w.config, secrets: path } })).toContain("doesn't exist");
-	});
-
 	it("a secrets path with systemd-creds", async () => {
 		const w = at();
 		expect(await stops(w, ["-y", "--secrets-provider", "systemd-creds", "--secrets-path", w.secrets])).toContain(
@@ -144,98 +138,95 @@ describe("a stop before the first change", () => {
 	});
 });
 
-describe("the folders the install sets, judged as it leaves them", () => {
-	const gid = { gid: GID };
-	const run = (w: World, path: string, extra: Extra = {}) =>
-		check(w, ["-y", "--secrets-provider", "file", "--secrets-path", path], { imported: both, service: gid, ...extra });
+describe("folders and links are looked at after the folders are set", () => {
+	const file = (path: string): string[] => ["-y", "--secrets-provider", "file", "--secrets-path", path];
 	/** A scratch install whose folders can be entered. */
 	const open = (made = true): World => {
 		const w = at(made);
 		chmodSync(w.dir, 0o755);
 		return w;
 	};
-	const folder = (w: World, name: string, mode: number): string => {
-		const path = join(w.dir, name);
-		mkdirSync(path);
-		chmodSync(path, mode);
-		return path;
-	};
-	// "not root's" is a folder of this user while another one stands for root
-	const states: Array<[string, number, number]> = [
-		["closed to the group", 0o700, ME],
-		["open to everyone", 0o777, ME],
-		["open to its group", 0o770, ME],
-		["not root's", 0o750, ME + 1]
-	];
+	/** The checks before the first change, then what step 6 does to the config folder, then the later checks. */
+	async function install(w: World, path: string, folders: string[] = []): Promise<string | undefined> {
+		const ready = await check(w, file(path), { imported: both });
+		for (const folder of [w.etc, ...folders]) {
+			mkdirSync(folder, { recursive: true });
+			chmodSync(folder, 0o750);
+		}
+		return placed(ready).secretsPlace;
+	}
 
-	it.each(states)("config folder %s: a new path in it goes through", async (_what, mode, root) => {
+	it.each([0o700, 0o777, 0o770])("a config folder found with mode %s: a new path in it goes through", async (mode) => {
 		const w = open();
 		chmodSync(w.etc, mode);
-		const path = join(w.etc, "tokens.json");
-		expect((await run(w, path, { trustedUid: root })).places.secrets).toBe(path);
+		expect(await install(w, join(w.etc, "tokens.json"))).toBe(join(w.etc, "tokens.json"));
 	});
 
-	// a folder open to its group is fine there when the group is the service's, as it is here
-	it.each(states.filter(([, mode]) => mode !== 0o770))("another folder %s: stops", async (_what, mode, root) => {
-		const w = open();
-		const path = join(folder(w, "other", mode), "tokens.json");
-		const before = snapshot(w.dir);
-		await expect(run(w, path, { trustedUid: root })).rejects.toThrow(
-			mode === 0o700 ? "the service user can't enter" : "can be changed by other users"
-		);
-		expect(snapshot(w.dir)).toEqual(before);
-	});
-
-	it.each([
-		["open to everyone", 0o777, ME],
-		["not root's", 0o750, ME + 1]
-	])("config folder %s with links in it: the run goes through", async (_what, mode, root) => {
-		const w = open();
-		writeFileSync(join(w.dir, "real.json"), JSON.stringify({ ...example, secrets: { provider: "file" } }));
-		symlinkSync(join(w.dir, "real.json"), w.config);
-		writeFileSync(join(w.dir, "tokens.json"), JSON.stringify(both));
-		symlinkSync(join(w.dir, "tokens.json"), w.secrets);
-		chmodSync(w.etc, mode);
-		const ready = await check(w, ["-y"], { trustedUid: root });
-		expect(ready.places.config).toBe(join(w.dir, "real.json"));
-		expect(ready.places.secrets).toBe(join(w.dir, "tokens.json"));
-	});
-
-	it("config folder open to everyone with a link at the new path: the run goes through", async () => {
-		const w = open();
-		writeFileSync(join(w.dir, "tokens.json"), "{}");
-		symlinkSync(join(w.dir, "tokens.json"), join(w.etc, "new.json"));
-		chmodSync(w.etc, 0o777);
-		expect((await run(w, join(w.etc, "new.json"))).places.secrets).toBe(join(w.dir, "tokens.json"));
-	});
-
-	it("another folder open to everyone with a link at the new path: stops", async () => {
-		const w = open();
-		const other = folder(w, "other", 0o777);
-		writeFileSync(join(w.dir, "tokens.json"), "{}");
-		symlinkSync(join(w.dir, "tokens.json"), join(other, "tokens.json"));
-		await expect(run(w, join(other, "tokens.json"))).rejects.toThrow("is a link in a folder that others can write to");
-	});
-
-	it.each(["app", "node"])("the %s folder, closed or not there yet: a new path in it goes through", async (name) => {
-		const w = open();
-		const path = join(w.dir, name, "tokens.json");
-		expect((await run(w, path)).places.secrets).toBe(path);
-		expect(existsSync(join(w.dir, name))).toBe(false);
-		folder(w, name, 0o700);
-		expect((await run(w, path)).places.secrets).toBe(path);
-	});
-
-	it("the config folder not there yet: a new path in it goes through, and nothing is made", async () => {
+	it.each(["config", "app"])("the %s folder, missing behind a linked folder: goes through", async (which) => {
 		const w = open(false);
-		const path = join(w.etc, "tokens.json");
-		expect((await run(w, path)).places.secrets).toBe(path);
-		expect(existsSync(w.etc)).toBe(false);
+		mkdirSync(join(w.dir, "data"));
+		chmodSync(join(w.dir, "data"), 0o755);
+		symlinkSync(join(w.dir, "data"), join(w.dir, "opt"));
+		const folder = join(w.dir, "opt", "gh-broker");
+		if (which === "config") {
+			const linked = { ...w, etc: folder, config: join(folder, "config.json"), secrets: join(folder, "secrets.json") };
+			expect(await install(linked, linked.secrets)).toBe(join(w.dir, "data", "gh-broker", "secrets.json"));
+		} else {
+			expect(await install(w, join(folder, "tokens.json"), [folder])).toBe(join(w.dir, "data", "gh-broker", "tokens.json"));
+		}
 	});
 
-	it("another folder that isn't there stops", async () => {
+	it("a folder behind a link that leads nowhere stops", async () => {
 		const w = open();
-		await expect(run(w, join(w.dir, "nowhere", "tokens.json"))).rejects.toThrow("doesn't exist");
+		symlinkSync(join(w.dir, "gone"), join(w.dir, "opt"));
+		await expect(install(w, join(w.dir, "opt", "gh-broker", "tokens.json"))).rejects.toThrow("the installer doesn't create it");
+	});
+
+	it("a secrets folder that is missing", async () => {
+		const w = open();
+		await expect(install(w, join(w.dir, "nowhere", "tokens.json"))).rejects.toThrow("doesn't exist");
+	});
+
+	it("the folder of the path in force that is missing, with the file as storage", async () => {
+		const w = open();
+		deploy(w, { secrets: { provider: "file", path: join(w.dir, "nowhere", "tokens.json") } });
+		const ready = await check(w, ["-y"], { imported: both });
+		expect(() => placed(ready)).toThrow("doesn't exist");
+	});
+
+	it("another folder that others can write to", async () => {
+		const w = open();
+		mkdirSync(join(w.dir, "other"));
+		chmodSync(join(w.dir, "other"), 0o777);
+		await expect(install(w, join(w.dir, "other", "tokens.json"))).rejects.toThrow("can be changed by other users");
+	});
+
+	it("a `..` in a path given anew stops before the first change, by its text", async () => {
+		const w = open();
+		expect(await stops(w, file(`${w.etc}/../etc/tokens.json`), { imported: both })).toContain("has a .. part");
+	});
+
+	it.each(["ELOOP", "not a folder"])("the secrets file in use and a used .cred that is %s: goes through", async (what) => {
+		const w = open();
+		deploy(w, { secrets: { provider: "file" } });
+		putSecrets(w, both);
+		if (what === "ELOOP") {
+			mkdirSync(w.creds);
+			symlinkSync(join(w.creds, "acme-read.cred"), join(w.creds, "acme-read.cred"));
+		} else writeFileSync(w.creds, "");
+		const ready = await check(w, ["-y"]);
+		expect(ready.run.seen.creds).toContain(what === "ELOOP" ? "acme-read=ELOOP" : "acme-read=ENOTDIR");
+		await storeStep(runOf(ready), effects(w, ready));
+		expect(JSON.parse(readFileSync(w.secrets, "utf8"))).toEqual(both);
+	});
+});
+
+describe("install.ts looks at folders and links between the folders and the store", () => {
+	it("in that order", () => {
+		const src = readFileSync(join(process.cwd(), "src", "cli", "install.ts"), "utf8");
+		const at = ["ensureDirs(", "checkPlaces(ready", "ensureDropDir(merged", "await storeStep("].map((call) => src.indexOf(call));
+		expect(at).toEqual([...at].sort((a, b) => a - b));
+		expect(at[0]).toBeGreaterThan(src.indexOf("await preflight("));
 	});
 });
 
@@ -253,9 +244,7 @@ describe("what the checks hand on", () => {
 		const before = snapshot(w.dir);
 		const ready = await check(w, ["-y"], { imported: both });
 		expect(snapshot(w.dir)).toEqual(before);
-		expect(ready.places.config).toBe(w.config);
-		expect(ready.places.secrets).toBe(w.secrets);
-		expect(ready.places.toBeMade).toBe(w.etc);
+		expect(ready.run.paths.secrets).toBe(w.secrets);
 		expect(ready.run.seen).toEqual({ config: undefined, secrets: "missing", creds: "acme-read=missing\nacme-write=missing" });
 	});
 
@@ -298,7 +287,7 @@ describe("what the checks hand on", () => {
 		writeFileSync(own, JSON.stringify(both));
 		const ready = await check(w, ["-y"]);
 		expect(ready.run.paths.secrets).toBe(own);
-		expect(ready.places.secrets).toBe(own);
+		expect(placed(ready).secretsPlace).toBe(own);
 	});
 
 	it("a .cred the config doesn't use and that can't be looked at doesn't stop the run", async () => {
@@ -310,7 +299,7 @@ describe("what the checks hand on", () => {
 		symlinkSync(unused, unused);
 		const ready = await check(w, ["-y"]);
 		expect(ready.run.seen.creds).not.toContain("unused");
-		await storeStep(ready.run, effects(w, ready));
+		await storeStep(runOf(ready), effects(w, ready));
 		expect(readFileSync(join(w.creds, "acme-read.cred"), "utf8")).toBe("R");
 	});
 

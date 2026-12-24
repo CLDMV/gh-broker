@@ -46,7 +46,7 @@ export interface Mods {
 		| ((
 				paths: { config: string; secrets: string },
 				trustedUid?: number
-		  ) => { config: string; secrets: string | undefined; secretsFolderMissing?: Error; toBeMade?: string })
+		  ) => { config: string; secrets: string | undefined; secretsFolderMissing?: Error })
 		| undefined;
 	writeStateAtomic: (path: string, state: any, owner: { uid: number; gid: number }, io?: any) => void;
 	resolveWriteTarget: (path: string, trustedUid?: number) => string;
@@ -532,7 +532,7 @@ const EXTRA_ROWS: Row[] = [
 		}
 	},
 	{
-		id: "installPlaces: a folder that is simply missing is told, every other error throws",
+		id: "installPlaces: only a missing secrets folder is returned, every other error throws",
 		run: (m, d) => {
 			put(`${d}/cfg/config.json`, OLD);
 			writeFileSync(`${d}/file`, "x");
@@ -543,9 +543,7 @@ const EXTRA_ROWS: Row[] = [
 				return "a missing secrets folder isn't told";
 			return (
 				throwsWith(() => m.installPlaces!({ config, secrets: `${d}/file/s.json` }, ME), /ENOTDIR/) ??
-				(m.installPlaces({ config: `${d}/nope/config.json`, secrets: `${d}/cfg/s.json` }, ME).toBeMade === `${realpathSync(d)}/nope`
-					? null
-					: "a config folder that is simply missing isn't told")
+				throwsWith(() => m.installPlaces!({ config: `${d}/nope/config.json`, secrets: `${d}/cfg/s.json` }, ME), /doesn't exist/)
 			);
 		}
 	},
