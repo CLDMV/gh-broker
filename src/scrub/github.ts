@@ -41,7 +41,7 @@ import {
 } from "../core/verbs/scrub/rest.ts";
 import type { RepoIdentity } from "../core/verbs/scrub/repo-id.ts";
 import { repoIdentity, splitFullName } from "../core/verbs/scrub/repo-id.ts";
-import { readDestructionSet } from "../core/verbs/scrub/destruction.ts";
+import { readDestructionSet, type PackagesReader } from "../core/verbs/scrub/destruction.ts";
 import { readSnapshot, type SnapshotRead } from "../core/verbs/scrub/snapshot.ts";
 import { holdingIssueCount, readHoldingMarker, writeHoldingMarker, type HoldingMarker } from "../core/verbs/scrub/holding-lock.ts";
 import type { LockReason } from "../core/verbs/scrub/lock-reason.ts";
@@ -422,7 +422,11 @@ export interface ScrubGithub {
 /** The daemon's implementation: every call gets a fresh Octokit over the scrub credential,
  * bounded by `timeoutMs` (a hung request must not wedge the store mutex other sessions'
  * ops queue behind) — the same bound the id seam carries. */
-export function scrubGithub(octokit: () => Octokit, holdingRepo: string, opts: { timeoutMs?: number } = {}): ScrubGithub {
+export function scrubGithub(
+	octokit: () => Octokit,
+	holdingRepo: string,
+	opts: { timeoutMs?: number; packages?: PackagesReader } = {}
+): ScrubGithub {
 	const split = (fullName: string): { owner: string; repo: string } => {
 		const parsed = splitFullName(fullName);
 		if (!parsed) throw new Error(`"${fullName}" is not an owner/repo name`);
@@ -441,7 +445,7 @@ export function scrubGithub(octokit: () => Octokit, holdingRepo: string, opts: {
 		},
 		destructionSet: (fullName, repoId) => {
 			const { owner, repo } = split(fullName);
-			return readDestructionSet(octokit(), owner, repo, repoId, signal());
+			return readDestructionSet(octokit(), owner, repo, repoId, { ...signal(), ...(opts.packages ? { packages: opts.packages } : {}) });
 		},
 		readSnapshot: (fullName, repoId, opts) => {
 			const { owner, repo } = split(fullName);

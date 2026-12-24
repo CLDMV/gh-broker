@@ -536,6 +536,21 @@ const isCreateAttempts = (v: unknown): v is Array<{ at: string; nonce: string }>
 const isCount = (v: unknown): v is number => typeof v === "number" && Number.isSafeInteger(v) && v >= 0;
 const isObject = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null && !Array.isArray(v);
 
+/** The linked packages of a stored destruction set, or undefined when any part is wrong. */
+function parseLinked(v: unknown): DestructionSet["linked"] {
+	if (!isObject(v) || (v.owner !== "Organization" && v.owner !== "User") || !Array.isArray(v.packages)) return undefined;
+	if (!Array.isArray(v.unread) || !v.unread.every((t): t is string => typeof t === "string")) return undefined;
+	const packages: NonNullable<DestructionSet["linked"]>["packages"] = [];
+	for (const p of v.packages) {
+		if (!isObject(p) || !isCount(p.id) || !isCount(p.versions)) return undefined;
+		const { id, type, name, versions, visibility, url } = p;
+		if (typeof type !== "string" || typeof name !== "string" || typeof visibility !== "string") return undefined;
+		if (url !== undefined && typeof url !== "string") return undefined;
+		packages.push({ id, type, name, versions, visibility, ...(url !== undefined ? { url } : {}) });
+	}
+	return { owner: v.owner, packages, unread: [...v.unread] };
+}
+
 /** The destructive-set shape as the validator sees it: counts may be null (not read yet), flags may not. */
 function parseDestructionSet(v: unknown): DestructionSet | undefined {
 	if (!isObject(v)) return undefined;
@@ -599,6 +614,12 @@ function parseDestructionSet(v: unknown): DestructionSet | undefined {
 	}
 	// `hidden` is shown, never compared: kept when well-formed, dropped otherwise.
 	const hiddenForks = isObject(v.hidden) && isCount(v.hidden.forks) && v.hidden.forks > 0 ? v.hidden.forks : undefined;
+	// The linked packages: present but malformed, or not matching the count, rejects the file.
+	let linked: DestructionSet["linked"];
+	if (v.linked !== undefined) {
+		linked = parseLinked(v.linked);
+		if (!linked || linked.packages.length !== v.packages) return undefined;
+	}
 	return {
 		forks: v.forks,
 		pullRequests: v.pullRequests,
@@ -615,6 +636,7 @@ function parseDestructionSet(v: unknown): DestructionSet | undefined {
 		deployKeys: v.deployKeys,
 		stars: v.stars,
 		watchers: v.watchers,
+		...(linked !== undefined ? { linked } : {}),
 		...(identities !== undefined ? { identities } : {}),
 		...(hiddenForks !== undefined ? { hidden: { forks: hiddenForks } } : {})
 	};
