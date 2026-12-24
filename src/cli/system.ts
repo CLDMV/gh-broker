@@ -20,7 +20,6 @@ import {
 	chmodSync,
 	chownSync,
 	lstatSync,
-	writeFileSync,
 	cpSync,
 	rmSync,
 	renameSync,
@@ -30,11 +29,12 @@ import {
 	readSync,
 	closeSync,
 	fstatSync,
+	statSync,
 	constants
 } from "node:fs";
 import { join, dirname } from "node:path";
 import { NODE_PATH } from "./agents.ts";
-import { fsyncPath, writeFileFollowingLink, type FollowIo } from "../write-all.ts";
+import { fsyncPath, resolveWriteTarget, writeFileFollowingLink, type FollowIo } from "../write-all.ts";
 import { copyRuntimeDeps, runtimeDepDirs } from "./runtime-deps.ts";
 
 /** The directory the broker's node (NODE_PATH) lives in: root:root 0755, never service-user-owned. */
@@ -188,12 +188,20 @@ export function ensureCredsDir(configDir: string, svcGroup: string): void {
 	mkdirp(join(configDir, "creds"), 0o750, 0, requireGid(svcGroup));
 }
 
-/** Write a unit drop-in with LoadCredentialEncrypted lines for the given creds, and reload. */
+/**
+ * Write a unit drop-in with LoadCredentialEncrypted lines for the given creds, and reload. It is written
+ * as a whole (a temp file, then a rename), as the config is, so a failed write leaves the old drop-in.
+ */
 export function writeCredsDropin(names: string[], credsDir: string, unitName = "gh-broker.service"): void {
 	const dir = `/etc/systemd/system/${unitName}.d`;
 	mkdirp(dir, 0o755, 0, 0);
 	const lines = ["[Service]", ...names.map((n) => `LoadCredentialEncrypted=${n}:${join(credsDir, `${n}.cred`)}`), ""];
-	writeFileSync(join(dir, "creds.conf"), lines.join("\n"), { mode: 0o644 });
+	const file = join(dir, "creds.conf");
+	const place = resolveWriteTarget(file);
+	// A link to /dev/null masks a drop-in, and a rename would replace the device itself.
+	const there = statSync(place, { throwIfNoEntry: false });
+	if (there && !there.isFile()) throw new Error(`${file} means ${place}, which isn't a file; nothing was written there.`);
+	writeFileFollowingLink(file, lines.join("\n"), { mode: 0o644 }, { place });
 	run("systemctl", ["daemon-reload"]);
 }
 
