@@ -167,8 +167,10 @@ export function layerConfig(base: ConfigLayer, overlay: ConfigLayer): ConfigLaye
 	}
 	// scrub.packages is a block of its own: joined key by key, or a layer with one key would drop the rest.
 	const packages = overlay.scrub?.packages;
-	if (isObject(packages))
-		out.scrub = { ...out.scrub, packages: { ...base.scrub?.packages, ...structuredClone(packages) } as { credential: string } };
+	if (isObject(packages)) {
+		const below = isObject(base.scrub?.packages) ? base.scrub.packages : {};
+		out.scrub = { ...out.scrub, packages: { ...below, ...structuredClone(packages) } as { credential: string } };
+	}
 	if (overlay.owners !== undefined) {
 		const owners: Record<string, Partial<OwnerCreds>> = { ...(out.owners ?? {}) };
 		out.owners = owners;
