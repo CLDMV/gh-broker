@@ -64,6 +64,8 @@ describe("the service reads the table", () => {
 			for (const phase of LIVE) {
 				const fixture = chain({
 					phase,
+					// An open chain takes a snapshot only while it has none.
+					...(name === "settings_snapshot" && phase === "open" ? { snapshot: null } : {}),
 					...(call.fresh ? { delete: { attempted: null, confirmed: null }, create: { attempted: null, confirmed: null }, newId: null } : {})
 				});
 				const h = restoreHarness(scrubFixture([fixture]));
@@ -80,6 +82,15 @@ describe("the service reads the table", () => {
 			}
 		});
 	}
+
+	it("settings_snapshot: a chain in the open phase that already has a snapshot is refused", async () => {
+		const h = restoreHarness(
+			scrubFixture([
+				chain({ phase: "open", delete: { attempted: null, confirmed: null }, create: { attempted: null, confirmed: null }, newId: null })
+			])
+		);
+		await expect(h.call(actionArgs({ action: "settings_snapshot" }))).rejects.toThrow(WORDS.settings_snapshot!("open"));
+	});
 
 	it("dispatch: an entry runs only in the phase its config names", async () => {
 		const entries = [{ repo: "<session>", workflow: "sync.yml", phase: "walked", repoInput: null, inputs: {} }];
