@@ -250,7 +250,7 @@ describe("source", () => {
 	});
 
 	it("lists the .cred files with listIfThere, in the installer and for the otp commands", () => {
-		expect(read("cli/install.ts")).toContain("credNames = listIfThere(credsDir)");
+		expect(read("cli/preflight.ts")).toContain("credNames = listIfThere(credsDir)");
 		expect(read("cli/real-deps.ts")).toMatch(/listCreds: \(dir\) =>\s+listIfThere\(dir\)/);
 	});
 });

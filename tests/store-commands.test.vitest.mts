@@ -1,0 +1,191 @@
+/**
+ *
+ *	@Project: @cldmv/gh-broker
+ *	@Filename: tests/store-commands.test.vitest.mts
+ *	@Date: 2026-12-23T00:00:00-08:00 (1798012800)
+ *	@Author: Nate Corcoran <CLDMV>
+ *	@Email: <Shinrai@users.noreply.github.com>
+ *	-----
+ *	@Last modified by: Nate Corcoran <CLDMV> (Shinrai@users.noreply.github.com)
+ *	@Last modified time: 2026-12-23T00:00:00-08:00 (1798012800)
+ *	-----
+ *	@Copyright: Copyright (c) 2013-2026 Catalyzed Motivation Inc. All rights reserved.
+ *
+ */
+
+/**
+ * The writes of the `gh-broker` commands under the one lock (#453), and when `otp rotate` and
+ * `otp setup --scrub` leave the running service alone (#428).
+ */
+import { describe, it, expect, vi, afterAll, afterEach } from "vitest";
+import { existsSync, readFileSync, readlinkSync, writeFileSync, rmSync } from "node:fs";
+import { join } from "node:path";
+import type { ConfigLayer } from "../src/cli/config-merge.ts";
+
+const made = vi.hoisted(() => ({ dropins: [] as string[][] }));
+vi.mock("../src/cli/system.ts", async (importOriginal) => {
+	const real = await importOriginal<typeof import("../src/cli/system.ts")>();
+	const { writeFileSync: write } = await import("node:fs");
+	return {
+		...real,
+		requireGid: () => process.getgid?.() ?? 0,
+		systemdCredsEncrypt: (_name: string, value: string, file: string) => write(file, value),
+		writeCredsDropin: (names: string[]) => void made.dropins.push(names),
+		trySystemdCredDecrypt: (name: string) => (name === "acme-read" ? null : "x")
+	};
+});
+
+const { realDeps } = await import("../src/cli/real-deps.ts");
+const { otpCommand } = await import("../src/cli/otp-cli.ts");
+const { cantStartNames } = await import("../src/cli/store-step.ts");
+const { guardedConfig, checkedSeedIo } = await import("../src/cli/store-lock.ts");
+const { makeDeps, config } = await import("./helpers/cli-deps.mjs");
+const { world, drop, deploy, putCred } = await import("./helpers/install-world.mts");
+
+afterAll(() => drop("store-commands-tests"));
+afterEach(() => {
+	delete process.env.GH_BROKER_CONFIG;
+	made.dropins.length = 0;
+});
+const at = () => {
+	const w = world("store-commands-tests");
+	process.env.GH_BROKER_CONFIG = w.config;
+	deploy(w);
+	return w;
+};
+
+describe("guardedConfig", () => {
+	const guard = (path: string, seen: string[]) =>
+		guardedConfig({
+			path: () => path,
+			placeOf: (p) => p,
+			write: (p, text) => {
+				seen.push(readlinkSync(`${p}.lock`));
+				writeFileSync(p, text);
+			}
+		});
+
+	it("writes under the lock, twice in a row", () => {
+		const w = at();
+		const locks: string[] = [];
+		const g = guard(w.config, locks);
+		g.read();
+		g.write("one");
+		g.write("two");
+		expect(readFileSync(w.config, "utf8")).toBe("two");
+		expect(locks.every((l) => l.startsWith(`${process.pid}:`))).toBe(true);
+		expect(existsSync(`${w.config}.lock`)).toBe(false);
+	});
+
+	it("never writes over a config that changed since it was read", () => {
+		const w = at();
+		const g = guard(w.config, []);
+		g.read();
+		writeFileSync(w.config, "theirs");
+		expect(() => g.write("mine")).toThrow(`the config ${w.config} was changed meanwhile`);
+		expect(readFileSync(w.config, "utf8")).toBe("theirs");
+	});
+});
+
+describe("checkedSeedIo", () => {
+	it("checks before each writing effect", () => {
+		const events: string[] = [];
+		const note = (name: string) => () => void events.push(name);
+		const io = checkedSeedIo(
+			{
+				writeSecretsFile: note("file"),
+				readSecretsFile: () => ({}),
+				removeFile: note("remove"),
+				encrypt: note("encrypt"),
+				rename: note("rename"),
+				listCreds: () => [],
+				writeDropin: note("dropin")
+			},
+			note("check")
+		);
+		io.writeSecretsFile("p", {});
+		io.encrypt("n", "s", "f");
+		io.rename("a", "b");
+		io.writeDropin([], "d");
+		expect(events).toEqual(["check", "file", "check", "encrypt", "check", "rename", "check", "dropin"]);
+	});
+});
+
+describe("the real effects of the otp commands", () => {
+	it("a missing secrets file stops the store, and no file is made", () => {
+		const w = at();
+		const cfg = { ...config, secrets: { provider: "file" as const, path: w.secrets } };
+		expect(() => realDeps().storeSeed(cfg, "otp-seed", "S")).toThrow(`the secrets file ${w.secrets} is missing`);
+		expect(existsSync(w.secrets)).toBe(false);
+	});
+
+	it("the drop-in gets the stored names the config uses, and no unused one", () => {
+		const w = at();
+		for (const name of ["acme-read", "unused"]) putCred(w, name, "x");
+		realDeps().storeSeed({ owners: { acme: { read: "cred:acme-read" } }, otp: { seed: "cred:otp-seed" } } as ConfigLayer, "otp-seed", "S");
+		expect(made.dropins).toEqual([["acme-read", "otp-seed"]]);
+		expect(readFileSync(join(w.creds, "otp-seed.cred"), "utf8")).toBe("S");
+	});
+
+	it("stores nothing over a config that changed since the command read it", () => {
+		const w = at();
+		const d = realDeps();
+		const cfg = d.readConfig();
+		writeFileSync(w.config, "{}");
+		expect(() => d.storeSeed(cfg, "otp-seed", "S")).toThrow("was changed meanwhile");
+		expect(existsSync(join(w.creds, "otp-seed.cred"))).toBe(false);
+	});
+
+	it("names what can't be decrypted and what is required and missing", () => {
+		const w = at();
+		putCred(w, "acme-read", "x");
+		expect(realDeps().cantStart!({ owners: { acme: { read: "cred:acme-read", write: "cred:acme-write" } } })).toEqual([
+			"acme-read",
+			"acme-write"
+		]);
+		rmSync(w.creds, { recursive: true });
+	});
+});
+
+describe("cantStartNames", () => {
+	const names = (provider: "file" | "systemd-creds", stored: string[], bad: string[] = []) =>
+		cantStartNames({
+			provider,
+			needed: ["needed", "extra"],
+			optional: new Set(["extra"]),
+			stored,
+			decrypts: (n) => !bad.includes(n)
+		});
+
+	it("everything fine", () => {
+		expect(names("systemd-creds", ["needed", "extra"])).toEqual([]);
+		expect(names("file", ["needed"])).toEqual([]);
+	});
+
+	it("an optional one that is stored and can't be decrypted, and a required one that is missing", () => {
+		expect(names("systemd-creds", ["needed", "extra"], ["extra"])).toEqual(["extra"]);
+		expect(names("systemd-creds", [])).toEqual(["needed"]);
+		expect(names("file", ["extra"], ["extra"])).toEqual(["needed"]);
+	});
+});
+
+describe.each([
+	["rotate", [] as string[]],
+	["setup", ["--scrub"]]
+])("otp %s", (command, rest) => {
+	const cfg = { ...config, otp: { seed: "cred:otp-seed" }, scrub: { otpSeed: "cred:scrub-seed" } };
+
+	it("leaves the service running when it couldn't start again", async () => {
+		const { d, out, err } = makeDeps({ cantStart: () => ["owner-read", "owner-write"] });
+		expect(await otpCommand(command, rest, cfg, d)).toBe(1);
+		expect(d.restart).not.toHaveBeenCalled();
+		expect(d.storeSeed).toHaveBeenCalled();
+		expect([...out, ...err].join("\n")).toContain("stored, not restarted, because owner-read, owner-write can't be decrypted");
+	});
+
+	it("restarts when everything is there", async () => {
+		const { d } = makeDeps({ cantStart: () => [] });
+		expect(await otpCommand(command, rest, cfg, d)).toBe(0);
+		expect(d.restart).toHaveBeenCalled();
+	});
+});
