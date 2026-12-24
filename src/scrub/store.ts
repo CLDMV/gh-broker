@@ -181,6 +181,11 @@ export class ScrubStore {
 		this.sig = signature(path);
 	}
 
+	/** The state as last read or written, without looking at the file again; undefined when there is none. */
+	held(): ScrubState | undefined {
+		return this.cached?.ok ? this.cached.state : undefined;
+	}
+
 	/** The current state, re-read from disk only when the file changed. */
 	read(): StoreRead {
 		const sig = signature(this.path);

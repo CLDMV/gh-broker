@@ -70,7 +70,16 @@ import { MARKER_TICK_MS, MarkerKeeper, markerSignature } from "./marker.ts";
 import type { SnapshotRead } from "../core/verbs/scrub/snapshot.ts";
 import type { ScrubGithub } from "./github.ts";
 import { Pacer } from "./pacer.ts";
-import { ACTIONS, dispatchLater, dispatchRefusal, isOnboardingEntry, phaseRefusal, type ActionName } from "./phases.ts";
+import {
+	ACTIONS,
+	afterWaitRefusal,
+	dispatchLater,
+	dispatchRefusal,
+	isOnboardingEntry,
+	phaseRefusal,
+	type ActionName,
+	type AfterWaitName
+} from "./phases.ts";
 import {
 	closeOpenSessions,
 	liveShares,
@@ -310,6 +319,29 @@ function actionsSettled(chain: ChainRecord): boolean {
 	// A failed switch back off leaves Actions on: waiving the item does not settle it while that is recorded.
 	if ((chain.restoreFailures.actions ?? []).some((f) => f.item === "actions:off")) return false;
 	return (chain.waivedItems.actions ?? []).some((w) => w.item === "actions");
+}
+
+/** The chains {@link afterWait} passed, each with the stored chain it was passed against. */
+const CHECKED = new WeakMap<ChainRecord, string>();
+
+/**
+ * The second check of a chain save after a wait on GitHub or npm, on the chain read in the store section: the action's
+ * stage (`stage` when the action's stage is not the table's) and the delete rule. A refusal changes nothing. A save that
+ * records what GitHub or npm already did (`record`) is never refused, because refusing it would lose that record.
+ */
+export function afterWait(
+	name: AfterWaitName,
+	chain: ChainRecord,
+	after: ChainRecord,
+	how: { record?: boolean; context?: ScrubAudit; stage?: (chain: ChainRecord) => string | undefined } = {}
+): ChainRecord {
+	if (!how.record) {
+		const why = how.stage ? how.stage(chain) : afterWaitRefusal(name, chain);
+		const kept = name === "settings_snapshot" ? "the snapshot from before is kept" : "the chain is kept as it was";
+		if (why !== undefined) throw new ScrubRefusal(`${why} — nothing was changed, and ${kept}`, { scrub: how.context });
+	}
+	CHECKED.set(after, JSON.stringify(chain));
+	return after;
 }
 
 /**
@@ -665,7 +697,7 @@ export class ScrubService implements ScrubVerbs {
 			reservation: null,
 			cooldownUntilMs: Date.parse(reservation.expiresAt) + this.limits.cooldownSeconds * 1000
 		};
-		this.store.write(lapsed);
+		this.save(lapsed);
 		return lapsed;
 	}
 
@@ -1009,7 +1041,7 @@ export class ScrubService implements ScrubVerbs {
 				globalShare: share,
 				destructionSet: destruction
 			};
-			this.store.write({ ...state, reservation });
+			this.save({ ...state, reservation });
 			const audit: ScrubAudit = {
 				action: "reserve",
 				scrubId,
@@ -1174,7 +1206,8 @@ export class ScrubService implements ScrubVerbs {
 					const scrub2 = state.scrubs[scrub.scrubId];
 					if (!scrub2) return;
 					const chain2 = this.findUnfinishedChain(scrub2.chains, (c) => c.oldId === chainFound.oldId);
-					if (chain2 && chain2.ownerType === undefined) this.writeChain(state, scrub.scrubId, { ...chain2, ownerType: identity.ownerType });
+					if (chain2 && chain2.ownerType === undefined)
+						this.saveAfterWait("reserve", state, scrub.scrubId, chain2, { ...chain2, ownerType: identity.ownerType }, { record: true });
 				});
 			}
 		}
@@ -1220,11 +1253,18 @@ export class ScrubService implements ScrubVerbs {
 						});
 					const chain2 = this.findUnfinishedChain(scrub2.chains, (c) => c.oldId === chainByName.oldId);
 					if (!chain2 || chain2.delete.attempted === null || chain2.delete.confirmed !== null) return;
-					this.writeChain(state, scrub.scrubId, {
-						...chain2,
-						phase: "deleted",
-						delete: { attempted: chain2.delete.attempted, confirmed: iso(this.now()), retries: chain2.delete.retries }
-					});
+					this.saveAfterWait(
+						"repo_delete",
+						state,
+						scrub.scrubId,
+						chain2,
+						{
+							...chain2,
+							phase: "deleted",
+							delete: { attempted: chain2.delete.attempted, confirmed: iso(this.now()), retries: chain2.delete.retries }
+						},
+						{ record: true }
+					);
 				});
 				throw new ScrubRefusal(
 					"the delete landed while its record was still attempted — the crash recovery confirmed it (the old id is absent from the owner's complete repo list); before treating this as final, check the original wasn't transferred. The next step is repo_create. Nothing was reserved.",
@@ -1425,7 +1465,7 @@ export class ScrubService implements ScrubVerbs {
 			// not only at the snapshot, whose npmProvenance field is only set by this very reserve.
 			if (kind === "delete" && provenance)
 				this.manualLine(scrub.scrubId, fullName, "the repo has npm provenance — check the npm Trusted Publisher registration by hand");
-			this.store.write({
+			this.save({
 				...state,
 				reservation,
 				scrubs: {
@@ -1436,11 +1476,12 @@ export class ScrubService implements ScrubVerbs {
 						// sharing it (the retire-then-continue case) is history.
 						chains: scrub2.chains.map((c) =>
 							this.isLiveChain(c) && c.oldId === identity.id
-								? {
-										...c,
-										npmProvenance: kind === "delete" ? provenance : c.npmProvenance,
-										delete: chain2.delete
-									}
+								? afterWait(
+										"reserve",
+										c,
+										{ ...c, npmProvenance: kind === "delete" ? provenance : c.npmProvenance, delete: chain2.delete },
+										{ record: true }
+									)
 								: c
 						)
 					}
@@ -1829,9 +1870,9 @@ export class ScrubService implements ScrubVerbs {
 				const chains = scrub2.chains.map((c) => {
 					if (!this.isLiveChain(c)) return c;
 					const found = ownerTypes.find((o) => o.oldId === c.oldId);
-					return found && c.ownerType === undefined ? { ...c, ownerType: found.ownerType } : c;
+					return found && c.ownerType === undefined ? afterWait("reserve", c, { ...c, ownerType: found.ownerType }, { record: true }) : c;
 				});
-				this.store.write({ ...state, scrubs: { ...state.scrubs, [scrubId]: { ...scrub2, chains } } });
+				this.save({ ...state, scrubs: { ...state.scrubs, [scrubId]: { ...scrub2, chains } } });
 			});
 		}
 		const claimed = await this.store.run(() => {
@@ -1897,7 +1938,7 @@ export class ScrubService implements ScrubVerbs {
 				scrubId,
 				items: payloads
 			};
-			this.store.write({ ...state, reservation });
+			this.save({ ...state, reservation });
 			const audit: ScrubAudit = {
 				action: "reserve",
 				scrubId,
@@ -2123,7 +2164,7 @@ export class ScrubService implements ScrubVerbs {
 					items: r2.items.map((p) => ({ ...p, status: "ready" as const }))
 				};
 				try {
-					this.store.write({
+					this.save({
 						...state,
 						reservation: null,
 						cooldownUntilMs: now + this.limits.cooldownSeconds * 1000,
@@ -2175,7 +2216,7 @@ export class ScrubService implements ScrubVerbs {
 				items: g.items.map((i) => (i.status === "ready" ? { ...i, status: "dropped" as const, reason: "revoked" } : i))
 			};
 		});
-		if (revoked.length > 0) this.store.write({ ...fresh, grants });
+		if (revoked.length > 0) this.save({ ...fresh, grants });
 		return revoked;
 	}
 
@@ -2202,7 +2243,7 @@ export class ScrubService implements ScrubVerbs {
 					};
 				});
 				if (revoked.length > 0) {
-					this.store.write({ ...state, grants });
+					this.save({ ...state, grants });
 					console.error(`gh-broker: connection ${connectionId} closed — grants revoked: ${revoked.join(", ")}`);
 				}
 			});
@@ -2268,7 +2309,7 @@ export class ScrubService implements ScrubVerbs {
 			const grants = state.grants.map((g) =>
 				g.grantId === grantId ? { ...g, items, ...(anyReady ? {} : { revoked: "cancel" as const }) } : g
 			);
-			this.store.write({ ...state, grants });
+			this.save({ ...state, grants });
 			const dropped = items.filter((i) => i.status === "dropped" && i.reason === "cancelled").map((i) => i.name);
 			return {
 				result: { grantId, dropped, ...(anyReady ? {} : { revoked: true }), items: items.map((i) => ({ name: i.name, status: i.status })) },
@@ -2326,7 +2367,7 @@ export class ScrubService implements ScrubVerbs {
 			// Expired: mark it (visibility), refuse with no effect.
 			await this.store.run(() => {
 				const state = this.mustRead();
-				this.store.write({
+				this.save({
 					...state,
 					grants: state.grants.map((g) => (g.grantId === grantId ? { ...g, revoked: "expiry" as const } : g))
 				});
@@ -2338,7 +2379,7 @@ export class ScrubService implements ScrubVerbs {
 			// is halted, nothing is written upstream.
 			await this.store.run(() => {
 				const state = this.mustRead();
-				this.store.write({
+				this.save({
 					...state,
 					grants: state.grants.map((g) =>
 						g.grantId === grantId
@@ -2407,7 +2448,9 @@ export class ScrubService implements ScrubVerbs {
 							...scrubs,
 							[grant.scrubId]: {
 								...rec,
-								chains: rec.chains.map((c) => (this.isLiveChain(c) && c.oldId === chain.oldId ? this.applyHalt(c, halt) : c))
+								chains: rec.chains.map((c) =>
+									this.isLiveChain(c) && c.oldId === chain.oldId ? afterWait("batch_draw", c, this.applyHalt(c, halt), { record: true }) : c
+								)
 							}
 						};
 					grants = grants.map((g) => ({
@@ -2419,7 +2462,7 @@ export class ScrubService implements ScrubVerbs {
 						)
 					}));
 				}
-				this.store.write({ ...state, grants, scrubs });
+				this.save({ ...state, grants, scrubs });
 			});
 			throw new ScrubRefusal(`${why} The grant is revoked; nothing was written upstream.`, { scrub: context });
 		};
@@ -2459,7 +2502,9 @@ export class ScrubService implements ScrubVerbs {
 							...scrubs,
 							[grant.scrubId]: {
 								...rec,
-								chains: rec.chains.map((c) => (this.isLiveChain(c) && c.oldId === chain.oldId ? this.applyHalt(c, halt) : c))
+								chains: rec.chains.map((c) =>
+									this.isLiveChain(c) && c.oldId === chain.oldId ? afterWait("batch_draw", c, this.applyHalt(c, halt), { record: true }) : c
+								)
 							}
 						};
 				}
@@ -2474,7 +2519,7 @@ export class ScrubService implements ScrubVerbs {
 				// No cooldown write here (BR review item 2): a bucket-4 refusal is not a code
 				// spend — a cooldown an H2 void started seconds ago must keep running, and the
 				// spread below preserves it.
-				this.store.write({ ...state, grants, scrubs });
+				this.save({ ...state, grants, scrubs });
 			});
 			throw new ScrubRefusal(`${why} The item is dropped and its chain is halted batch-refused; the rest of the batch carries on.`, {
 				scrub: context
@@ -2625,7 +2670,7 @@ export class ScrubService implements ScrubVerbs {
 				);
 			if (grant.step === "delete" && (!chainNow || chainNow.phase !== "moved-out"))
 				throw new ScrubRefusal(`the chain at ${fullName} is not in moved-out — the item is not drawn`, { scrub: context });
-			this.store.write({
+			this.save({
 				...state,
 				grants: state.grants.map((g) =>
 					g.grantId === grantId
@@ -2656,7 +2701,7 @@ export class ScrubService implements ScrubVerbs {
 			await this.store
 				.run(() => {
 					const state = this.mustRead();
-					this.store.write({
+					this.save({
 						...state,
 						grants: state.grants.map((g) =>
 							g.grantId === grantId
@@ -2780,7 +2825,7 @@ export class ScrubService implements ScrubVerbs {
 			chain = { ...chain, sessions, maxNumber: Math.max(maxNumber, 0) };
 			record = { ...record, chains: [...record.chains, chain] };
 			scrubs = { ...scrubs, [grant.scrubId]: record };
-			this.store.write({ ...state, scrubs });
+			this.save({ ...state, scrubs });
 			return { record, chain, acquired, firstOpen: true };
 		});
 		if (section.acquired) await this.markers.sync({ wait: true });
@@ -2809,7 +2854,7 @@ export class ScrubService implements ScrubVerbs {
 			const recorded = take ? this.recordSnapshot(grant.scrubId, chain2, snapshot, now, SNAPSHOT_FORMAT) : undefined;
 			const phase = recorded ? "snapshotted" : chain2.phase;
 			resultPhase = phase;
-			this.store.write({
+			this.save({
 				...state,
 				scrubs: {
 					...state.scrubs,
@@ -2817,11 +2862,7 @@ export class ScrubService implements ScrubVerbs {
 						...scrub,
 						chains: scrub.chains.map((c) =>
 							this.isLiveChain(c) && c.oldId === item.id
-								? {
-										...c,
-										...(recorded ? { snapshot: recorded } : {}),
-										phase
-									}
+								? afterWait("batch_draw", c, { ...c, ...(recorded ? { snapshot: recorded } : {}), phase }, { record: true })
 								: c
 						)
 					}
@@ -2950,14 +2991,16 @@ export class ScrubService implements ScrubVerbs {
 			const attempted = iso(this.now());
 			const retries = a.saw !== null ? (chain2.delete.retries ?? 0) + 1 : chain2.delete.retries;
 			try {
-				this.store.write({
+				this.save({
 					...state,
 					scrubs: {
 						...state.scrubs,
 						[a.scrubId]: {
 							...scrub2,
 							chains: scrub2.chains.map((c) =>
-								this.isLiveChain(c) && c.oldId === a.repoId ? { ...c, delete: { attempted, confirmed: c.delete.confirmed, retries } } : c
+								this.isLiveChain(c) && c.oldId === a.repoId
+									? afterWait("repo_delete", c, { ...c, delete: { attempted, confirmed: c.delete.confirmed, retries } }, { context })
+									: c
 							)
 						}
 					}
@@ -3030,7 +3073,7 @@ export class ScrubService implements ScrubVerbs {
 			// The reservation clears only if it is this call's own.
 			const own = single && state.reservation?.id === a.reservationId;
 			try {
-				this.store.write({
+				this.save({
 					...state,
 					...(own ? { reservation: null, cooldownUntilMs: this.effectiveNow(state) + this.limits.cooldownSeconds * 1000 } : {}),
 					scrubs: {
@@ -3039,11 +3082,16 @@ export class ScrubService implements ScrubVerbs {
 							...scrub2,
 							chains: scrub2.chains.map((c) =>
 								this.isLiveChain(c) && c.oldId === a.repoId
-									? {
-											...c,
-											phase: "deleted",
-											delete: { attempted: c.delete.attempted, confirmed: iso(this.now()), retries: c.delete.retries }
-										}
+									? afterWait(
+											"repo_delete",
+											c,
+											{
+												...c,
+												phase: "deleted",
+												delete: { attempted: c.delete.attempted, confirmed: iso(this.now()), retries: c.delete.retries }
+											},
+											{ context }
+										)
 									: c
 							)
 						}
@@ -3121,7 +3169,7 @@ export class ScrubService implements ScrubVerbs {
 			if (this.isHalted(chain))
 				throw new ScrubRefusal(`the chain is halted: ${this.haltReason(chain)} — the ack write refuses`, { scrub: context });
 			if (ackCovers(chain.npmAck, provenance)) throw new ScrubRefusal("the npm ack is already recorded", { scrub: context });
-			this.store.write({
+			this.save({
 				...state,
 				scrubs: {
 					...state.scrubs,
@@ -3129,7 +3177,7 @@ export class ScrubService implements ScrubVerbs {
 						...scrub,
 						chains: scrub.chains.map((c) =>
 							this.isLiveChain(c) && c.oldId === item.id
-								? { ...c, npmAck: { acknowledgedAt: iso(this.now()), packages: item.packages ?? [] } }
+								? afterWait("npm_ack", c, { ...c, npmAck: { acknowledgedAt: iso(this.now()), packages: item.packages ?? [] } }, { context })
 								: c
 						)
 					}
@@ -3167,7 +3215,7 @@ export class ScrubService implements ScrubVerbs {
 			// The slot stays held until the reservation's original expiry (every reservation the
 			// user has seen holds the slot that long), then the cooldown runs (design #291 §3b, H1).
 			const cooldownUntil = Date.parse(r.expiresAt) + this.limits.cooldownSeconds * 1000;
-			this.store.write({ ...state, reservation: null, cooldownUntilMs: cooldownUntil });
+			this.save({ ...state, reservation: null, cooldownUntilMs: cooldownUntil });
 			// A running call that has used this approval learns it was withdrawn (an open then refuses).
 			const running = this.running.get(r.id);
 			if (running) running.cancelled = true;
@@ -3716,7 +3764,9 @@ export class ScrubService implements ScrubVerbs {
 			// consume and the session belong to section 2, AFTER the snapshot reads (a failed
 			// snapshot fails the open, and the code stays spent).
 			try {
-				this.store.write({ ...approved.state, scrubs: { ...approved.state.scrubs, [record.scrubId]: record } });
+				const found = approved.state.scrubs[record.scrubId]?.chains.find((c) => this.isLiveChain(c) && c.oldId === opening.oldId);
+				if (found) afterWait("open", found, opening, { record: true, context });
+				this.save({ ...approved.state, scrubs: { ...approved.state.scrubs, [record.scrubId]: record } });
 			} catch (err) {
 				throw new ScrubRefusal(
 					`the open's write failed (${errMessage(err)}) — the code's spend IS recorded, so this reservation can never be consumed; reserve again`,
@@ -3894,6 +3944,45 @@ export class ScrubService implements ScrubVerbs {
 		if (text !== undefined) throw new ScrubRefusal(`${text}${suffix}`, { scrub: context });
 	}
 
+	/** Save the chain after a wait through {@link afterWait}: run in the store section, on the chain read there. */
+	private saveAfterWait(
+		name: AfterWaitName,
+		state: ScrubState,
+		scrubId: string,
+		chain: ChainRecord,
+		after: ChainRecord,
+		how: Parameters<typeof afterWait>[3] = {}
+	): ChainRecord {
+		afterWait(name, chain, after, how);
+		this.writeChain(state, scrubId, after);
+		return after;
+	}
+
+	/**
+	 * The service's write of the state. A chain it holds may differ from the stored one only when {@link afterWait}
+	 * passed that change against the chain as stored; any other chain change is refused and nothing is written. The
+	 * comparison is with the state the store already holds: reading the file again here would hide a change root made
+	 * since the section read it, which the store's write then refuses.
+	 */
+	private save(state: ScrubState): void {
+		const stored = this.store.held();
+		if (!stored) throw new ScrubRefusal("the scrub state was not read before this save — refusing fail closed, nothing was changed");
+		for (const [scrubId, scrub] of Object.entries(stored.scrubs)) {
+			const next = state.scrubs[scrubId];
+			scrub.chains.forEach((chain, i) => {
+				const after = next?.chains[i];
+				if (after === chain) return;
+				const before = JSON.stringify(chain);
+				if (JSON.stringify(after) === before || (after && CHECKED.get(after) === before)) return;
+				throw new ScrubRefusal(
+					`the chain at ${chain.oldName} would be changed by a save that skipped its checks — refusing fail closed, nothing was changed`,
+					{ scrub: { action: "save", scrubId, chain: chain.oldName, target: chain.oldName } }
+				);
+			});
+		}
+		this.store.write(state);
+	}
+
 	/** The action's token check: the caller's scrub token must hash to the scrub's. */
 	private requireToken(scope: { scrub: ScrubRecord; chain: ChainRecord }, tokenHash: string, context: ScrubAudit): void {
 		if (scope.scrub.tokenHash !== tokenHash) throw new ScrubRefusal("the scrub token does not match this scrub", { scrub: context });
@@ -3986,7 +4075,13 @@ export class ScrubService implements ScrubVerbs {
 	}
 
 	/** Refund one op of `budget` (a short section): the response proved nothing was written. */
-	private async refundBudget(scrubId: string, chain: ChainRecord, session: SessionRecord, budget: string): Promise<void> {
+	private async refundBudget(
+		scrubId: string,
+		chain: ChainRecord,
+		session: SessionRecord,
+		budget: string,
+		name: AfterWaitName
+	): Promise<void> {
 		await this.store.run(() => {
 			const state = this.mustRead();
 			const scrub = state.scrubs[scrubId];
@@ -4002,7 +4097,7 @@ export class ScrubService implements ScrubVerbs {
 			const sessions = live.sessions.map((s) =>
 				s.openedAt === session.openedAt ? { ...s, remaining: { ...s.remaining, [budget]: (s.remaining[budget] ?? 0) + 1 } } : s
 			);
-			this.writeChain(state, scrubId, { ...live, sessions });
+			this.saveAfterWait(name, state, scrubId, live, { ...live, sessions }, { record: true });
 		});
 	}
 
@@ -4092,7 +4187,7 @@ export class ScrubService implements ScrubVerbs {
 				delete movedOut[a.from];
 				if (a.to) movedOut[a.to] = a.record;
 			}
-			this.writeChain(state, scope.scrub.scrubId, { ...chain2, movedOut });
+			this.saveAfterWait("issue_transfer_out", state, scope.scrub.scrubId, chain2, { ...chain2, movedOut }, { record: true });
 		});
 	}
 
@@ -4124,7 +4219,7 @@ export class ScrubService implements ScrubVerbs {
 			const sessions = live.sessions.map((s) =>
 				s.openedAt === session.openedAt ? { ...s, remaining: { ...s.remaining, [budget]: (s.remaining[budget] ?? 0) + 1 } } : s
 			);
-			this.writeChain(state, scrubId, { ...live, movedOut, sessions });
+			this.saveAfterWait("issue_transfer_out", state, scrubId, live, { ...live, movedOut, sessions }, { record: true });
 		});
 	}
 
@@ -4171,7 +4266,7 @@ export class ScrubService implements ScrubVerbs {
 		// Round-5 H1: the write replaces only the LIVE chain with this old id. A retired or
 		// finished chain sharing it (the retire-then-continue case) is history — overwriting
 		// it would lose the only record of its issues.
-		this.store.write({
+		this.save({
 			...state,
 			scrubs: {
 				...state.scrubs,
@@ -4339,8 +4434,6 @@ export class ScrubService implements ScrubVerbs {
 				...chain.sessions.map((s) => (sessionIsLive(chain, s, state, now) ? { ...s, closedAt: iso(now) } : s)),
 				buildSession(openR2, now)
 			];
-			// The snapshot names its custom roles in manual.md (their definitions are
-			// org-level and can change before the restore).
 			// The read ran outside the lock: the snapshot and the phase are taken only while the chain is still open
 			// without one, otherwise a settings_snapshot that ran meanwhile, and what followed it, stays.
 			const take = snapshot !== undefined && chain.phase === "open" && chain.snapshot === null;
@@ -4349,7 +4442,7 @@ export class ScrubService implements ScrubVerbs {
 			const opened = advance({ ...chain, sessions, ...(recorded ? { snapshot: recorded, phase: "snapshotted" as const } : {}) });
 			const phase = opened.phase;
 			try {
-				this.store.write({
+				this.save({
 					...state,
 					reservation: null,
 					// A reservation that isn't this call's own was cleared by a repeated call: the cooldown
@@ -4363,12 +4456,7 @@ export class ScrubService implements ScrubVerbs {
 							...scrub,
 							chains: scrub.chains.map((c) =>
 								this.isLiveChain(c) && c.oldId === section1.chain.oldId
-									? {
-											...c,
-											sessions,
-											...(recorded ? { snapshot: recorded } : {}),
-											phase
-										}
+									? afterWait("open", c, { ...c, sessions, ...(recorded ? { snapshot: recorded } : {}), phase }, { record: true })
 									: c
 							)
 						}
@@ -4466,7 +4554,7 @@ export class ScrubService implements ScrubVerbs {
 		// accepted can never be used a second time, whatever happens to the rest of the call.
 		const spent: ScrubReservation = { ...r2, spentAt: iso(now) };
 		try {
-			this.store.write({ ...state, reservation: spent });
+			this.save({ ...state, reservation: spent });
 		} catch (err) {
 			throw new ApprovalNotSaved(
 				`The approval could not be marked as used (${errMessage(err)}), so the code was not checked. Reserve again.`,
@@ -4482,7 +4570,7 @@ export class ScrubService implements ScrubVerbs {
 			// used mark is taken back for that (still inside the same section).
 			if (err instanceof OtpRefusal && err.busy) {
 				try {
-					this.store.write({ ...state, reservation: r2 });
+					this.save({ ...state, reservation: r2 });
 				} catch (writeErr) {
 					return refuse(
 						`The code was not checked because the OTP state was busy, and the used mark could not be taken back (${errMessage(writeErr)}), so this reservation can't be used again. Reserve again.`,
@@ -4597,7 +4685,7 @@ export class ScrubService implements ScrubVerbs {
 			const state = this.mustRead();
 			if (state.reservation?.id === reservationId) {
 				const now = this.effectiveNow(state);
-				this.store.write({ ...state, reservation: null, cooldownUntilMs: now + this.limits.cooldownSeconds * 1000 });
+				this.save({ ...state, reservation: null, cooldownUntilMs: now + this.limits.cooldownSeconds * 1000 });
 				voided = true;
 			}
 		});
@@ -4623,7 +4711,7 @@ export class ScrubService implements ScrubVerbs {
 	private voidHere(state: ScrubState, message: string, context: ScrubAudit, otpAudit?: OtpAudit): never {
 		const now = this.effectiveNow(state);
 		try {
-			this.store.write({
+			this.save({
 				...state,
 				reservation: null,
 				cooldownUntilMs: now + this.limits.cooldownSeconds * 1000
@@ -4672,111 +4760,133 @@ export class ScrubService implements ScrubVerbs {
 			// helper, so an exhausted budget refuses here instead of going negative.
 			const spentSession = this.spendBudget(scope2.session, "snapshot", sectionContext);
 			const sessions = scope2.chain.sessions.map((s) => (s === scope2.session ? spentSession : s));
-			this.writeChain(state, scope2.scrub.scrubId, { ...scope2.chain, sessions });
+			this.saveAfterWait(
+				"settings_snapshot",
+				state,
+				scope2.scrub.scrubId,
+				scope2.chain,
+				{ ...scope2.chain, sessions },
+				{ context: sectionContext }
+			);
 		});
 		let read: SnapshotRead;
 		try {
 			read = await this.gh.readSnapshot(scope.chain.oldName, scope.chain.oldId);
 		} catch (err) {
-			await this.refundBudget(scope.scrub.scrubId, scope.chain, scope.session, "snapshot");
+			await this.refundBudget(scope.scrub.scrubId, scope.chain, scope.session, "snapshot", "settings_snapshot");
 			throw new ScrubRefusal(`the snapshot read failed (${errMessage(err)}) — nothing was replaced, and the op is refunded`, {
 				scrub: context
 			});
 		}
 		let accessGranting: Record<string, number> | undefined;
-		await this.store.run(() => {
-			const state = this.mustRead();
-			const scope2 = this.resolveActionScope(state, caller, action);
-			const open = scope2.chain.snapshot;
-			// The retake writes kinds back per key; the record stays the snapshot's own type.
-			const kinds: Record<string, unknown> = { ...read.kinds };
-			if (open) {
-				// The access-granting kinds keep the intersection with the open-time snapshot —
-				// on the WHOLE record, not just the identity: a retake must not grant a
-				// permission raise, and a webhook that changed must not slip past its ack.
-				const before = isRecord(open.kinds) ? open.kinds : {};
-				// The permission ladder (https://docs.github.com/en/rest/collaborators/collaborators,
-				// https://docs.github.com/en/rest/teams/teams): the LOWER of the two snapshots'
-				// permissions is what the retake keeps. Collaborators carry `role_name`; the
-				// repo teams list carries `permission` — each is mapped onto the same ladder.
-				// An unreadable value keeps the open-time record — fail closed.
-				const rank = (value: unknown): number | undefined => {
-					const table: Record<string, number> = { admin: 5, maintain: 4, write: 3, push: 3, triage: 2, read: 1, pull: 1 };
-					return typeof value === "string" ? table[value.toLowerCase()] : undefined;
-				};
-				for (const [kind, key, permissionField] of [
-					["collaborators", "login", "role_name"],
-					["teams", "slug", "permission"]
-				] as const) {
-					const beforeItems = asRecords(before[kind]);
-					kinds[kind] = asRecords(read.kinds[kind]).flatMap((item) => {
+		try {
+			await this.store.run(() => {
+				const state = this.mustRead();
+				const scope2 = this.resolveActionScope(state, caller, action);
+				const open = scope2.chain.snapshot;
+				// The retake writes kinds back per key; the record stays the snapshot's own type.
+				const kinds: Record<string, unknown> = { ...read.kinds };
+				if (open) {
+					// The access-granting kinds keep the intersection with the open-time snapshot —
+					// on the WHOLE record, not just the identity: a retake must not grant a
+					// permission raise, and a webhook that changed must not slip past its ack.
+					const before = isRecord(open.kinds) ? open.kinds : {};
+					// The permission ladder (https://docs.github.com/en/rest/collaborators/collaborators,
+					// https://docs.github.com/en/rest/teams/teams): the LOWER of the two snapshots'
+					// permissions is what the retake keeps. Collaborators carry `role_name`; the
+					// repo teams list carries `permission` — each is mapped onto the same ladder.
+					// An unreadable value keeps the open-time record — fail closed.
+					const rank = (value: unknown): number | undefined => {
+						const table: Record<string, number> = { admin: 5, maintain: 4, write: 3, push: 3, triage: 2, read: 1, pull: 1 };
+						return typeof value === "string" ? table[value.toLowerCase()] : undefined;
+					};
+					for (const [kind, key, permissionField] of [
+						["collaborators", "login", "role_name"],
+						["teams", "slug", "permission"]
+					] as const) {
+						const beforeItems = asRecords(before[kind]);
+						kinds[kind] = asRecords(read.kinds[kind]).flatMap((item) => {
+							const r = item;
+							const id = String(r[key] ?? "").toLowerCase();
+							const old = beforeItems.find((b) => String(b[key] ?? "").toLowerCase() === id);
+							if (!old) return [];
+							const a = rank(r[permissionField]);
+							const b = rank(old[permissionField]);
+							if (a === undefined || b === undefined) return [{ ...old }];
+							return [a <= b ? r : { ...old }];
+						});
+					}
+					const beforeHooks = asRecords(before.webhooks);
+					// A webhook compares on the CONFIG fields only — events, config.url, the
+					// content type, insecure_ssl and active — never the whole JSON: the record
+					// carries last_response and updated_at, which differ on every delivery.
+					const hookKey = (h: Record<string, unknown>): string => {
+						const config = isRecord(h.config) ? h.config : {};
+						return JSON.stringify({
+							events: h.events ?? null,
+							url: config.url ?? null,
+							content_type: config.content_type ?? null,
+							insecure_ssl: config.insecure_ssl ?? null,
+							active: h.active ?? null
+						});
+					};
+					kinds.webhooks = asRecords(read.kinds.webhooks).flatMap((item) => {
 						const r = item;
-						const id = String(r[key] ?? "").toLowerCase();
-						const old = beforeItems.find((b) => String(b[key] ?? "").toLowerCase() === id);
+						const old = beforeHooks.find((b) => String(b.url ?? "").toLowerCase() === String(r.url ?? "").toLowerCase());
 						if (!old) return [];
-						const a = rank(r[permissionField]);
-						const b = rank(old[permissionField]);
-						if (a === undefined || b === undefined) return [{ ...old }];
-						return [a <= b ? r : { ...old }];
+						// Anything differing in the config fields keeps the open-time record.
+						return [hookKey(old) === hookKey(r) ? r : { ...old }];
 					});
-				}
-				const beforeHooks = asRecords(before.webhooks);
-				// A webhook compares on the CONFIG fields only — events, config.url, the
-				// content type, insecure_ssl and active — never the whole JSON: the record
-				// carries last_response and updated_at, which differ on every delivery.
-				const hookKey = (h: Record<string, unknown>): string => {
-					const config = isRecord(h.config) ? h.config : {};
-					return JSON.stringify({
-						events: h.events ?? null,
-						url: config.url ?? null,
-						content_type: config.content_type ?? null,
-						insecure_ssl: config.insecure_ssl ?? null,
-						active: h.active ?? null
-					});
-				};
-				kinds.webhooks = asRecords(read.kinds.webhooks).flatMap((item) => {
-					const r = item;
-					const old = beforeHooks.find((b) => String(b.url ?? "").toLowerCase() === String(r.url ?? "").toLowerCase());
-					if (!old) return [];
-					// Anything differing in the config fields keeps the open-time record.
-					return [hookKey(old) === hookKey(r) ? r : { ...old }];
-				});
-				if (open.orgSecretAccess) {
-					const inter = (a: string[], b: string[]) => b.filter((n) => a.includes(n));
-					read.orgSecretAccess = {
-						actions: inter(open.orgSecretAccess.actions, read.orgSecretAccess.actions),
-						dependabot: inter(open.orgSecretAccess.dependabot, read.orgSecretAccess.dependabot),
-						variables: inter(open.orgSecretAccess.variables, read.orgSecretAccess.variables)
+					if (open.orgSecretAccess) {
+						const inter = (a: string[], b: string[]) => b.filter((n) => a.includes(n));
+						read.orgSecretAccess = {
+							actions: inter(open.orgSecretAccess.actions, read.orgSecretAccess.actions),
+							dependabot: inter(open.orgSecretAccess.dependabot, read.orgSecretAccess.dependabot),
+							variables: inter(open.orgSecretAccess.variables, read.orgSecretAccess.variables)
+						};
+					}
+					accessGranting = {
+						collaborators: asRecords(kinds.collaborators).length,
+						teams: asRecords(kinds.teams).length,
+						webhooks: asRecords(kinds.webhooks).length
 					};
 				}
-				accessGranting = {
-					collaborators: asRecords(kinds.collaborators).length,
-					teams: asRecords(kinds.teams).length,
-					webhooks: asRecords(kinds.webhooks).length
-				};
-			}
-			// The retake's per-issue state covers only the issues it can still see (state=all
-			// minus what already transferred out): union the open-time entries for the numbers
-			// the retake no longer lists, so lock/pin state is never lost.
-			const issueState = { ...read.issueState };
-			if (open)
-				for (const [number, record] of Object.entries(open.issueState)) if (issueState[number] === undefined) issueState[number] = record;
-			// A retake keeps the open-time snapshot's format number: an old snapshot stays old. A snapshot taken
-			// for a chain that has none is a current one.
-			const snapshot = this.recordSnapshot(
-				scope2.scrub.scrubId,
-				scope2.chain,
-				{ kinds, issueState, orgSecretAccess: read.orgSecretAccess }, // the access-granting kinds are filtered in place above
-				this.now(),
-				open ? open.format : SNAPSHOT_FORMAT
-			);
-			// A chain that was opened without its snapshot is snapshotted once it has one.
-			this.writeChain(state, scope2.scrub.scrubId, {
-				...scope2.chain,
-				snapshot,
-				...(scope2.chain.phase === "open" ? { phase: "snapshotted" as const } : {})
+				// The retake's per-issue state covers only the issues it can still see (state=all
+				// minus what already transferred out): union the open-time entries for the numbers
+				// the retake no longer lists, so lock/pin state is never lost.
+				const issueState = { ...read.issueState };
+				if (open)
+					for (const [number, record] of Object.entries(open.issueState)) if (issueState[number] === undefined) issueState[number] = record;
+				// A retake keeps the open-time snapshot's format number: an old snapshot stays old. A snapshot taken
+				// for a chain that has none is a current one.
+				const snapshot = this.recordSnapshot(
+					scope2.scrub.scrubId,
+					scope2.chain,
+					{ kinds, issueState, orgSecretAccess: read.orgSecretAccess }, // the access-granting kinds are filtered in place above
+					this.now(),
+					open ? open.format : SNAPSHOT_FORMAT
+				);
+				// A chain that was opened without its snapshot is snapshotted once it has one.
+				this.saveAfterWait(
+					"settings_snapshot",
+					state,
+					scope2.scrub.scrubId,
+					scope2.chain,
+					{
+						...scope2.chain,
+						snapshot,
+						...(scope2.chain.phase === "open" ? { phase: "snapshotted" as const } : {})
+					},
+					{ context: { ...context, scrubId: scope2.scrub.scrubId } }
+				);
 			});
-		});
+		} catch (err) {
+			// Nothing was replaced, so the op is given back; a refund that fails leaves the first refusal to be reported.
+			await this.refundBudget(scope.scrub.scrubId, scope.chain, scope.session, "snapshot", "settings_snapshot").catch((refundErr) =>
+				console.error(`gh-broker: the snapshot op could not be refunded: ${errMessage(refundErr)}`)
+			);
+			throw err;
+		}
 		return {
 			result: { retaken: true, takenAt: iso(this.now()), kinds: Object.keys(read.kinds), ...(accessGranting ? { accessGranting } : {}) },
 			audit: context
@@ -4817,14 +4927,21 @@ export class ScrubService implements ScrubVerbs {
 			if (scope2.scrub.holdingLock === null) throw new ScrubRefusal("the holding lock is not held", { scrub: sectionContext });
 			const spentSession = this.spendBudget(scope2.session, "holdingMeta", sectionContext);
 			const sessions = scope2.chain.sessions.map((s) => (s === scope2.session ? spentSession : s));
-			this.writeChain(state, scope2.scrub.scrubId, { ...scope2.chain, sessions });
+			this.saveAfterWait(
+				"holding_labels",
+				state,
+				scope2.scrub.scrubId,
+				scope2.chain,
+				{ ...scope2.chain, sessions },
+				{ context: sectionContext }
+			);
 		});
 		const snapshot = scope.chain.snapshot;
 		let holding: { labels: unknown[]; milestones: unknown[] };
 		try {
 			holding = { labels: await this.gh.holdingLabels(), milestones: await this.gh.holdingMilestones() };
 		} catch (err) {
-			await this.refundBudget(scope.scrub.scrubId, scope.chain, scope.session, "holdingMeta");
+			await this.refundBudget(scope.scrub.scrubId, scope.chain, scope.session, "holdingMeta", "holding_labels");
 			throw new ScrubRefusal(`the holding labels could not be read (${errMessage(err)}) — nothing was created, and the op is refunded`, {
 				scrub: context
 			});
@@ -4840,7 +4957,7 @@ export class ScrubService implements ScrubVerbs {
 			} catch (err) {
 				if (this.isRefundable(err)) {
 					if (created === 0) {
-						await this.refundBudget(scope.scrub.scrubId, scope.chain, scope.session, "holdingMeta");
+						await this.refundBudget(scope.scrub.scrubId, scope.chain, scope.session, "holdingMeta", "holding_labels");
 						throw new ScrubRefusal(`${what} could not be created (${errMessage(err)}) — nothing was written, and the op is refunded`, {
 							scrub: context
 						});
@@ -4922,7 +5039,15 @@ export class ScrubService implements ScrubVerbs {
 				const scope2 = this.resolveActionScope(state, caller, action);
 				const sectionContext: ScrubAudit = { ...context, scrubId: scope2.scrub.scrubId };
 				this.requireToken(scope2, tokenHash, sectionContext);
-				if (scope2.chain.phase === "snapshotted") this.writeChain(state, scope2.scrub.scrubId, { ...scope2.chain, phase: "moved-out" });
+				if (scope2.chain.phase === "snapshotted")
+					this.saveAfterWait(
+						"issue_transfer_out",
+						state,
+						scope2.scrub.scrubId,
+						scope2.chain,
+						{ ...scope2.chain, phase: "moved-out" },
+						{ context: sectionContext }
+					);
 			});
 			return { result: { transferred: 0, phase: "moved-out" }, audit: context };
 		}
@@ -4966,7 +5091,14 @@ export class ScrubService implements ScrubVerbs {
 					createdAt: node.createdAt
 				}
 			};
-			this.writeChain(state, scope2.scrub.scrubId, { ...scope2.chain, sessions, movedOut });
+			this.saveAfterWait(
+				"issue_transfer_out",
+				state,
+				scope2.scrub.scrubId,
+				scope2.chain,
+				{ ...scope2.chain, sessions, movedOut },
+				{ context: sectionContext }
+			);
 		});
 		// The transfer — paced like every write. The node id is the one just checked, NOT a
 		// re-read by number (a re-read could pick up a different issue).
@@ -4999,11 +5131,18 @@ export class ScrubService implements ScrubVerbs {
 			};
 			delete movedOut[`pending:${node.nodeId}`];
 			movedOut[transferred.nodeId] = recorded;
-			this.writeChain(state, scope2.scrub.scrubId, {
-				...scope2.chain,
-				movedOut,
-				maxNumber: Math.max(scope2.chain.maxNumber, lowest)
-			});
+			this.saveAfterWait(
+				"issue_transfer_out",
+				state,
+				scope2.scrub.scrubId,
+				scope2.chain,
+				{
+					...scope2.chain,
+					movedOut,
+					maxNumber: Math.max(scope2.chain.maxNumber, lowest)
+				},
+				{ record: true }
+			);
 		});
 		let phaseChanged = false;
 		try {
@@ -5014,7 +5153,14 @@ export class ScrubService implements ScrubVerbs {
 					const scope2 = this.resolveActionScope(state, caller, action);
 					if (scope2.chain.phase === "snapshotted") {
 						phaseChanged = true;
-						this.writeChain(state, scope2.scrub.scrubId, { ...scope2.chain, phase: "moved-out" });
+						this.saveAfterWait(
+							"issue_transfer_out",
+							state,
+							scope2.scrub.scrubId,
+							scope2.chain,
+							{ ...scope2.chain, phase: "moved-out" },
+							{ context: { ...context, scrubId: scope2.scrub.scrubId } }
+						);
 					}
 				});
 			}
@@ -5121,11 +5267,18 @@ export class ScrubService implements ScrubVerbs {
 						throw new ScrubRefusal("the scrub's record vanished while the section ran — refusing fail closed", { scrub: context });
 					const chain2 = this.findUnfinishedChain(scrub2.chains, (c) => c.oldId === scope.chain.oldId);
 					if (!chain2 || chain2.delete.attempted === null || chain2.delete.confirmed !== null) return;
-					this.writeChain(state, scope.scrub.scrubId, {
-						...chain2,
-						phase: "deleted",
-						delete: { attempted: chain2.delete.attempted, confirmed: iso(this.now()), retries: chain2.delete.retries }
-					});
+					this.saveAfterWait(
+						"repo_delete",
+						state,
+						scope.scrub.scrubId,
+						chain2,
+						{
+							...chain2,
+							phase: "deleted",
+							delete: { attempted: chain2.delete.attempted, confirmed: iso(this.now()), retries: chain2.delete.retries }
+						},
+						{ record: true }
+					);
 				});
 				throw new ScrubRefusal(
 					"the delete landed while its record was still attempted — abort's check confirmed it (the old id is absent from the owner's complete repo list); before treating this as final, check the original wasn't transferred. repo_create continues",
@@ -5175,12 +5328,19 @@ export class ScrubService implements ScrubVerbs {
 				// they free their share of the cap (round-3 item 3).
 				aborted = true;
 				const at = iso(this.effectiveNow(state));
-				this.writeChain(state, scope2.scrub.scrubId, {
-					...scope2.chain,
-					sessions: closeOpenSessions(scope2.chain, at),
-					phase: "aborted",
-					abortedAt: at
-				});
+				this.saveAfterWait(
+					"abort",
+					state,
+					scope2.scrub.scrubId,
+					scope2.chain,
+					{
+						...scope2.chain,
+						sessions: closeOpenSessions(scope2.chain, at),
+						phase: "aborted",
+						abortedAt: at
+					},
+					{ record: true }
+				);
 				// Abort ends coverage (§3c): the chain's ready items drop from every grant
 				// (dropped: aborted), so a later chain on the same repo needs fresh approval.
 				// The write reads FRESH: the section's own state is stale after writeChain.
@@ -5193,7 +5353,7 @@ export class ScrubService implements ScrubVerbs {
 							: i
 					)
 				}));
-				this.store.write({ ...fresh, grants });
+				this.save({ ...fresh, grants });
 				return;
 			}
 			// The lowest original number first (the walk's order).
@@ -5204,13 +5364,20 @@ export class ScrubService implements ScrubVerbs {
 			transfer = { nodeId, originalNumber: record.originalNumber };
 			const spentSession = this.spendBudget(scope2.session, "abortTransfers", sectionContext);
 			const sessions = scope2.chain.sessions.map((s) => (s === scope2.session ? spentSession : s));
-			this.writeChain(state, scope2.scrub.scrubId, {
-				...scope2.chain,
-				sessions,
-				// Should-fix 7: the reset keeps the retry counter — the one-retry allowance is
-				// not re-armed by an abort.
-				delete: clearAttempted ? { attempted: null, confirmed: null, retries: scope2.chain.delete.retries } : scope2.chain.delete
-			});
+			this.saveAfterWait(
+				"abort",
+				state,
+				scope2.scrub.scrubId,
+				scope2.chain,
+				{
+					...scope2.chain,
+					sessions,
+					// Should-fix 7: the reset keeps the retry counter — the one-retry allowance is
+					// not re-armed by an abort.
+					delete: clearAttempted ? { attempted: null, confirmed: null, retries: scope2.chain.delete.retries } : scope2.chain.delete
+				},
+				{ record: true }
+			);
 		});
 		if (!transfer) {
 			return { result: { returned: 0, phase: aborted ? "aborted" : scope.chain.phase }, audit: context };
@@ -5229,7 +5396,7 @@ export class ScrubService implements ScrubVerbs {
 			returned = await this.gh.transferNode(transfer.nodeId, dest.fullName);
 		} catch (err) {
 			if (this.isRefundable(err)) {
-				await this.refundBudget(scope.scrub.scrubId, scope.chain, scope.session, "abortTransfers");
+				await this.refundBudget(scope.scrub.scrubId, scope.chain, scope.session, "abortTransfers", "abort");
 				throw new ScrubRefusal(
 					`the transfer back of #${transfer.originalNumber} failed (${errMessage(err)}) — nothing was written, and the op is refunded`,
 					{ scrub: context }
@@ -5255,13 +5422,20 @@ export class ScrubService implements ScrubVerbs {
 				scope.chain.oldName,
 				`issue #${used.originalNumber} returned as #${returned.number} (references to #${used.originalNumber} break)`
 			);
-			this.writeChain(state, scope2.scrub.scrubId, {
-				...scope2.chain,
-				sessions: phase === "aborted" ? closeOpenSessions(scope2.chain, at) : scope2.chain.sessions,
-				movedOut,
-				phase,
-				...(phase === "aborted" ? { abortedAt: at } : {})
-			});
+			this.saveAfterWait(
+				"abort",
+				state,
+				scope2.scrub.scrubId,
+				scope2.chain,
+				{
+					...scope2.chain,
+					sessions: phase === "aborted" ? closeOpenSessions(scope2.chain, at) : scope2.chain.sessions,
+					movedOut,
+					phase,
+					...(phase === "aborted" ? { abortedAt: at } : {})
+				},
+				{ record: true }
+			);
 		});
 		return {
 			result: {
@@ -5520,11 +5694,18 @@ export class ScrubService implements ScrubVerbs {
 						});
 					const chain2 = scrub2.chains.find((c) => this.isLiveChain(c) && c.oldId === r.repoId);
 					if (!chain2 || chain2.delete.attempted === null || chain2.delete.confirmed !== null) return;
-					this.writeChain(state, scrub.scrubId, {
-						...chain2,
-						phase: "deleted",
-						delete: { attempted: chain2.delete.attempted, confirmed: iso(this.now()), retries: chain2.delete.retries }
-					});
+					this.saveAfterWait(
+						"repo_delete",
+						state,
+						scrub.scrubId,
+						chain2,
+						{
+							...chain2,
+							phase: "deleted",
+							delete: { attempted: chain2.delete.attempted, confirmed: iso(this.now()), retries: chain2.delete.retries }
+						},
+						{ record: true }
+					);
 				});
 				await this.voidAndRefuse(
 					r.id,
@@ -5704,7 +5885,7 @@ export class ScrubService implements ScrubVerbs {
 						otp: approved.otpAudit
 					});
 				try {
-					this.store.write({
+					this.save({
 						...state,
 						reservation: null,
 						cooldownUntilMs: this.effectiveNow(state) + this.limits.cooldownSeconds * 1000,
@@ -5714,7 +5895,12 @@ export class ScrubService implements ScrubVerbs {
 								...scrub2,
 								chains: scrub2.chains.map((c) =>
 									this.isLiveChain(c) && c.oldId === r.repoId
-										? { ...c, npmAck: { acknowledgedAt: iso(this.now()), packages: [...ackReservation.packages] } }
+										? afterWait(
+												"npm_ack",
+												c,
+												{ ...c, npmAck: { acknowledgedAt: iso(this.now()), packages: [...ackReservation.packages] } },
+												{ context }
+											)
 										: c
 								)
 							}
@@ -5811,7 +5997,7 @@ export class ScrubService implements ScrubVerbs {
 					scrub: closeContext
 				});
 			const sessions = chain2.sessions.map((s) => (s.openedAt === scope.session.openedAt ? { ...s, closedAt: iso(this.now()) } : s));
-			this.writeChain(state, scope.scrub.scrubId, { ...chain2, sessions });
+			this.saveAfterWait("session_close", state, scope.scrub.scrubId, chain2, { ...chain2, sessions }, { record: true });
 		});
 		return { result: { closed: scope.chain.oldName, closedAt: iso(this.now()) }, audit: closeContext };
 	}
@@ -5923,15 +6109,22 @@ export class ScrubService implements ScrubVerbs {
 				);
 			const spentSession = this.spendBudget(scope2.session, "create", sectionContext);
 			const sessions = scope2.chain.sessions.map((s) => (s === scope2.session ? spentSession : s));
-			this.writeChain(state, scope2.scrub.scrubId, {
-				...scope2.chain,
-				sessions,
-				create: {
-					attempted: attemptedAt,
-					confirmed: null,
-					attempts: [...(scope2.chain.create.attempts ?? []), { at: attemptedAt, nonce }]
-				}
-			});
+			this.saveAfterWait(
+				"repo_create",
+				state,
+				scope2.scrub.scrubId,
+				scope2.chain,
+				{
+					...scope2.chain,
+					sessions,
+					create: {
+						attempted: attemptedAt,
+						confirmed: null,
+						attempts: [...(scope2.chain.create.attempts ?? []), { at: attemptedAt, nonce }]
+					}
+				},
+				{ context: sectionContext }
+			);
 		});
 		// The crash point: the attempt is on disk with its nonce, the POST has not run.
 		await crashPoint("create-attempted");
@@ -5947,7 +6140,7 @@ export class ScrubService implements ScrubVerbs {
 				// nothing, so its op refunds; the attempts stay recorded — a slow earlier
 				// attempt of this chain can be sitting at the name, and the adoption test
 				// decides between it and a squatter.
-				await this.refundBudget(scope.scrub.scrubId, scope.chain, scope.session, "create");
+				await this.refundBudget(scope.scrub.scrubId, scope.chain, scope.session, "create", "repo_create");
 				const there = await this.readForOpen(
 					"repo_create",
 					context,
@@ -5971,7 +6164,7 @@ export class ScrubService implements ScrubVerbs {
 			if (this.isRefundable(err)) {
 				// A provable no-write (a rate limit): the op refunds; the attempt stays
 				// recorded as history — its window expires and its nonce matches nothing.
-				await this.refundBudget(scope.scrub.scrubId, scope.chain, scope.session, "create");
+				await this.refundBudget(scope.scrub.scrubId, scope.chain, scope.session, "create", "repo_create");
 				throw new ScrubRefusal(`the create failed (${errMessage(err)}) — nothing was proven written, and the op is refunded`, {
 					scrub: context
 				});
@@ -6065,17 +6258,24 @@ export class ScrubService implements ScrubVerbs {
 			// two stage-one writes can share a millisecond, and the timestamp alone cannot
 			// tell them apart.
 			proofId = randomBytes(6).toString("hex");
-			this.writeChain(state, scope2.scrub.scrubId, {
-				...scope2.chain,
-				newId,
-				create: {
-					attempted: scope2.chain.create.attempted,
-					confirmed,
-					proofId,
-					attempts: scope2.chain.create.attempts
+			this.saveAfterWait(
+				"repo_create",
+				state,
+				scope2.scrub.scrubId,
+				scope2.chain,
+				{
+					...scope2.chain,
+					newId,
+					create: {
+						attempted: scope2.chain.create.attempted,
+						confirmed,
+						proofId,
+						attempts: scope2.chain.create.attempts
+					},
+					nextNumber: 1
 				},
-				nextNumber: 1
-			});
+				{ record: true }
+			);
 		});
 		// M3 (round 5): the budget is checked BEFORE any write — a retry whose session
 		// cannot cover the description restore refuses up front (nothing was written), and
@@ -6133,7 +6333,14 @@ export class ScrubService implements ScrubVerbs {
 			this.requireToken(scope2, tokenHash, sectionContext);
 			const spentSession = this.spendBudget(scope2.session, "create", sectionContext);
 			const sessions = scope2.chain.sessions.map((s) => (s === scope2.session ? spentSession : s));
-			this.writeChain(state, scope2.scrub.scrubId, { ...scope2.chain, sessions });
+			this.saveAfterWait(
+				"repo_create",
+				state,
+				scope2.scrub.scrubId,
+				scope2.chain,
+				{ ...scope2.chain, sessions },
+				{ context: sectionContext }
+			);
 		});
 		try {
 			await this.pacer.acquire();
@@ -6157,7 +6364,7 @@ export class ScrubService implements ScrubVerbs {
 			this.requireCreateSettled(scope2, sectionContextOf(context, scope2), { proofId, newId }, "stage four");
 			const created = advance({ ...scope2.chain, phase: "created" });
 			createdPhase = created.phase;
-			this.writeChain(state, scope2.scrub.scrubId, created);
+			this.saveAfterWait("repo_create", state, scope2.scrub.scrubId, scope2.chain, created, { context: sectionContextOf(context, scope2) });
 		});
 		return {
 			result: { created: chain.oldName, repoId: newId, phase: createdPhase, nextNumber: 1, ...(adopted ? { adopted: true } : {}) },
@@ -6302,10 +6509,13 @@ export class ScrubService implements ScrubVerbs {
 			else this.requireCreateSection(scope2, sectionContextOf(context, scope2), pre, "halt");
 			// M1: the halt lands through applyHalt — the primary slot first, later ones
 			// accumulated — never a direct write that clobbers haltMore.
-			this.writeChain(
+			this.saveAfterWait(
+				"repo_create",
 				state,
 				scope2.scrub.scrubId,
-				this.applyHalt(scope2.chain, { at: iso(this.now()), reason: `${why} (${label})`, kind: "squat", label })
+				scope2.chain,
+				this.applyHalt(scope2.chain, { at: iso(this.now()), reason: `${why} (${label})`, kind: "squat", label }),
+				{ record: true }
 			);
 			// A PC halt (design §4c, §3c): every live grant of this scrub is revoked at the
 			// moment the halt is recorded, not at the next draw.
@@ -6573,7 +6783,7 @@ export class ScrubService implements ScrubVerbs {
 				});
 			}
 			if (this.isRefundable(err)) {
-				await this.refundBudget(scope.scrub.scrubId, scope.chain, spentSession, "settings");
+				await this.refundBudget(scope.scrub.scrubId, scope.chain, spentSession, "settings", "settings_restore");
 				throw new ScrubRefusal(`the restore failed (${errMessage(err)}) — nothing past the failure was written, and the op is refunded`, {
 					scrub: context
 				});
@@ -6622,12 +6832,19 @@ export class ScrubService implements ScrubVerbs {
 			restoreFailures[kind] = known;
 		}
 		const phase = advance({ ...chain, restoreKinds, restoreFailures }).phase;
-		this.writeChain(state, scope2.scrub.scrubId, {
-			...chain,
-			restoreKinds,
-			restoreFailures,
-			...(phase !== chain.phase ? { phase } : {})
-		});
+		this.saveAfterWait(
+			"settings_restore",
+			state,
+			scope2.scrub.scrubId,
+			chain,
+			{
+				...chain,
+				restoreKinds,
+				restoreFailures,
+				...(phase !== chain.phase ? { phase } : {})
+			},
+			{ record: true }
+		);
 		return { phase };
 	}
 
@@ -7416,11 +7633,18 @@ export class ScrubService implements ScrubVerbs {
 			waivedItems[kind] = [...(waivedItems[kind] ?? []).filter((w) => w.item !== item), { item, reason, by: "agent" }];
 			resultPhase = advance({ ...chain, waivedItems }).phase;
 			this.manualLine(scope.scrub.scrubId, scope.chain.oldName, `the restore of ${kind} "${item}" was waived: ${reason}`);
-			this.writeChain(state, scope2.scrub.scrubId, {
-				...chain,
-				waivedItems,
-				...(resultPhase !== chain.phase ? { phase: resultPhase } : {})
-			});
+			this.saveAfterWait(
+				"restore_waive",
+				state,
+				scope2.scrub.scrubId,
+				chain,
+				{
+					...chain,
+					waivedItems,
+					...(resultPhase !== chain.phase ? { phase: resultPhase } : {})
+				},
+				{ record: true }
+			);
 		});
 		return {
 			result: { waived: { kind, item }, phase: resultPhase },
@@ -7491,14 +7715,21 @@ export class ScrubService implements ScrubVerbs {
 				await this.store.run(() => {
 					const state = this.mustRead();
 					const scope2 = this.resolveActionScope(state, caller, action);
-					this.writeChain(state, scope2.scrub.scrubId, {
-						...scope2.chain,
-						secretAccess: { at: iso(this.now()), done: [...(scope2.chain.secretAccess?.done ?? []), ...done] }
-					});
+					this.saveAfterWait(
+						"secret_access",
+						state,
+						scope2.scrub.scrubId,
+						scope2.chain,
+						{
+							...scope2.chain,
+							secretAccess: { at: iso(this.now()), done: [...(scope2.chain.secretAccess?.done ?? []), ...done] }
+						},
+						{ record: true }
+					);
 				});
 			}
 			if (this.isRefundable(err)) {
-				await this.refundBudget(scope.scrub.scrubId, scope.chain, spentSession, "secretAccess");
+				await this.refundBudget(scope.scrub.scrubId, scope.chain, spentSession, "secretAccess", "secret_access");
 				throw new ScrubRefusal(
 					`the secret access failed (${errMessage(err)}) — the re-grants so far are recorded, and the op is refunded`,
 					{
@@ -7511,10 +7742,17 @@ export class ScrubService implements ScrubVerbs {
 		await this.store.run(() => {
 			const state = this.mustRead();
 			const scope2 = this.resolveActionScope(state, caller, action);
-			this.writeChain(state, scope2.scrub.scrubId, {
-				...scope2.chain,
-				secretAccess: { at: iso(this.now()), done: [...(scope2.chain.secretAccess?.done ?? []), ...done] }
-			});
+			this.saveAfterWait(
+				"secret_access",
+				state,
+				scope2.scrub.scrubId,
+				scope2.chain,
+				{
+					...scope2.chain,
+					secretAccess: { at: iso(this.now()), done: [...(scope2.chain.secretAccess?.done ?? []), ...done] }
+				},
+				{ record: true }
+			);
 		});
 		return {
 			result: { granted: done.length, gone: done.filter((d) => d.gone).length },
@@ -7619,14 +7857,16 @@ export class ScrubService implements ScrubVerbs {
 		// The budget is spent BEFORE the dispatch, under the usual refund rules: a retry
 		// loop that never pays would hammer real org runs for free (each dispatch is a
 		// genuine workflow run on the org's repo).
-		const spentSession = await this.spendInAction(scope, caller, action, context, tokenHash, "dispatches");
+		const spentSession = await this.spendInAction(scope, caller, action, context, tokenHash, "dispatches", (chain) =>
+			dispatchRefusal(entry, chain.phase, onboarded)
+		);
 		await this.pacer.acquire();
 		let runId: number | null;
 		try {
 			({ runId } = await this.gh.dispatchWorkflow(owner, repo, entry.workflow, ref, sent));
 		} catch (err) {
 			if (this.isRefundable(err)) {
-				await this.refundBudget(scope.scrub.scrubId, scope.chain, spentSession, "dispatches");
+				await this.refundBudget(scope.scrub.scrubId, scope.chain, spentSession, "dispatches", "dispatch");
 				throw new ScrubRefusal(`the dispatch failed (${errMessage(err)}) — nothing was dispatched, and the op is refunded`, {
 					scrub: context
 				});
@@ -7653,7 +7893,14 @@ export class ScrubService implements ScrubVerbs {
 			let onboarding = chain.onboarding;
 			if (isOnboarding && explicitFalse)
 				onboarding = { workflow: entry.workflow, repo: targetRepo, runId, bound, dispatchedAt: iso(this.now()) };
-			this.writeChain(state, scope2.scrub.scrubId, { ...chain, dispatches, ...(onboarding !== chain.onboarding ? { onboarding } : {}) });
+			this.saveAfterWait(
+				"dispatch",
+				state,
+				scope2.scrub.scrubId,
+				chain,
+				{ ...chain, dispatches, ...(onboarding !== chain.onboarding ? { onboarding } : {}) },
+				{ record: true }
+			);
 		});
 		return {
 			result: { entry: entryName, repo: targetRepo, ref, runId, bound, ...(isOnboarding && explicitFalse ? { onboarding: true } : {}) },
@@ -7710,7 +7957,14 @@ export class ScrubService implements ScrubVerbs {
 			const state = this.mustRead();
 			const scope2 = this.resolveActionScope(state, caller, action);
 			for (const line of manual) this.manualLine(scope.scrub.scrubId, scope.chain.oldName, line);
-			this.writeChain(state, scope2.scrub.scrubId, { ...scope2.chain, settingsDiffAt: iso(this.now()) });
+			this.saveAfterWait(
+				"settings_diff",
+				state,
+				scope2.scrub.scrubId,
+				scope2.chain,
+				{ ...scope2.chain, settingsDiffAt: iso(this.now()) },
+				{ record: true }
+			);
 		});
 		return {
 			result: { diff, rulesets: rulesets.length, branchProtection: protection !== null && protection !== "unknown" },
@@ -7943,12 +8197,19 @@ export class ScrubService implements ScrubVerbs {
 				chain.oldName,
 				"the chain finished — verify passed, switching visibility back to public is a human step (manual)"
 			);
-			this.writeChain(state, scope2.scrub.scrubId, {
-				...scope2.chain,
-				sessions: closeOpenSessions(scope2.chain, at),
-				phase: "finished",
-				finishedAt: at
-			});
+			this.saveAfterWait(
+				"finish",
+				state,
+				scope2.scrub.scrubId,
+				scope2.chain,
+				{
+					...scope2.chain,
+					sessions: closeOpenSessions(scope2.chain, at),
+					phase: "finished",
+					finishedAt: at
+				},
+				{ context: { ...context, scrubId: scope2.scrub.scrubId } }
+			);
 		});
 		return { result: { finished: chain.oldName, phase: "finished" }, audit: { ...context, target: chain.oldName } };
 	}
@@ -8046,7 +8307,7 @@ export class ScrubService implements ScrubVerbs {
 	private async claimInAction(
 		scope: { scrub: ScrubRecord; chain: ChainRecord; session: SessionRecord },
 		caller: Caller,
-		action: string,
+		action: ActionName,
 		context: ScrubAudit,
 		tokenHash: string,
 		budget: string,
@@ -8075,22 +8336,29 @@ export class ScrubService implements ScrubVerbs {
 				});
 			const spentSession = this.spendBudget(scope2.session, budget, sectionContext);
 			const sessions = scope2.chain.sessions.map((s) => (s === scope2.session ? spentSession : s));
-			this.writeChain(state, scope2.scrub.scrubId, {
-				...scope2.chain,
-				sessions,
-				claim: { number: expectedNumber, intent, at: iso(this.now()) }
-			});
+			this.saveAfterWait(
+				action,
+				state,
+				scope2.scrub.scrubId,
+				scope2.chain,
+				{
+					...scope2.chain,
+					sessions,
+					claim: { number: expectedNumber, intent, at: iso(this.now()) }
+				},
+				{ context: sectionContext }
+			);
 			return spentSession;
 		});
 	}
 
 	/** Clear the claim (a short section): the number's outcome is recorded or refunded. */
-	private async releaseClaim(scope: { scrub: ScrubRecord; chain: ChainRecord }, caller: Caller, action: string): Promise<void> {
+	private async releaseClaim(scope: { scrub: ScrubRecord; chain: ChainRecord }, caller: Caller, action: ActionName): Promise<void> {
 		await this.store.run(() => {
 			const state = this.mustRead();
 			const scope2 = this.resolveActionScope(state, caller, action);
 			if (!scope2.chain.claim) return;
-			this.writeChain(state, scope2.scrub.scrubId, { ...scope2.chain, claim: null });
+			this.saveAfterWait(action, state, scope2.scrub.scrubId, scope2.chain, { ...scope2.chain, claim: null }, { record: true });
 		});
 	}
 
@@ -8099,10 +8367,11 @@ export class ScrubService implements ScrubVerbs {
 	private async spendInAction(
 		scope: { scrub: ScrubRecord; chain: ChainRecord; session: SessionRecord },
 		caller: Caller,
-		action: string,
+		action: ActionName,
 		context: ScrubAudit,
 		tokenHash: string,
-		budget: string
+		budget: string,
+		stage?: (chain: ChainRecord) => string | undefined
 	): Promise<SessionRecord> {
 		return this.store.run(() => {
 			const state = this.mustRead();
@@ -8111,7 +8380,14 @@ export class ScrubService implements ScrubVerbs {
 			this.requireToken(scope2, tokenHash, sectionContext);
 			const spentSession = this.spendBudget(scope2.session, budget, sectionContext);
 			const sessions = scope2.chain.sessions.map((s) => (s === scope2.session ? spentSession : s));
-			this.writeChain(state, scope2.scrub.scrubId, { ...scope2.chain, sessions });
+			this.saveAfterWait(
+				action,
+				state,
+				scope2.scrub.scrubId,
+				scope2.chain,
+				{ ...scope2.chain, sessions },
+				{ context: sectionContext, stage }
+			);
 			return spentSession;
 		});
 	}
@@ -8175,7 +8451,7 @@ export class ScrubService implements ScrubVerbs {
 	private async haltChain(
 		scope: { scrub: ScrubRecord; chain: ChainRecord },
 		caller: Caller,
-		action: string,
+		action: ActionName,
 		context: ScrubAudit,
 		tokenHash: string,
 		halt: HaltRecord,
@@ -8186,7 +8462,14 @@ export class ScrubService implements ScrubVerbs {
 			const scope2 = this.resolveActionScope(state, caller, action);
 			const sectionContext: ScrubAudit = { ...context, scrubId: scope2.scrub.scrubId };
 			this.requireToken(scope2, tokenHash, sectionContext);
-			this.writeChain(state, scope2.scrub.scrubId, { ...this.applyHalt(scope2.chain, halt), claim: null });
+			this.saveAfterWait(
+				action,
+				state,
+				scope2.scrub.scrubId,
+				scope2.chain,
+				{ ...this.applyHalt(scope2.chain, halt), claim: null },
+				{ record: true }
+			);
 			// A PC halt (design §4c, §3c): the create's provenance is in question — every
 			// live grant of this scrub is revoked at the moment the halt is recorded, not
 			// at the next draw.
@@ -8224,7 +8507,7 @@ export class ScrubService implements ScrubVerbs {
 	private async preCheckNumber(
 		scope: { scrub: ScrubRecord; chain: ChainRecord },
 		caller: Caller,
-		action: string,
+		action: ActionName,
 		context: ScrubAudit,
 		tokenHash: string,
 		intent: "transfer-back" | "rebuild" | "placeholder",
@@ -8367,7 +8650,14 @@ export class ScrubService implements ScrubVerbs {
 					scope.chain.oldName,
 					`issue #${original} landed as #${landed} (adopted from an earlier transfer)`
 				);
-				this.writeChain(state, scope2.scrub.scrubId, { ...scope2.chain, movedOut, nextNumber: landed + 1, phase, claim: null });
+				this.saveAfterWait(
+					"issue_transfer_back",
+					state,
+					scope2.scrub.scrubId,
+					scope2.chain,
+					{ ...scope2.chain, movedOut, nextNumber: landed + 1, phase, claim: null },
+					{ record: true }
+				);
 			});
 			return { result: { transferred: original, landed, adopted: true, phase }, audit: context };
 		}
@@ -8411,7 +8701,7 @@ export class ScrubService implements ScrubVerbs {
 		} catch (err) {
 			if (this.isRefundable(err)) {
 				await this.releaseClaim(scope, caller, action);
-				await this.refundBudget(scope.scrub.scrubId, scope.chain, spentSession, "transfersBack");
+				await this.refundBudget(scope.scrub.scrubId, scope.chain, spentSession, "transfersBack", "issue_transfer_back");
 				throw new ScrubRefusal(
 					`the transfer back of #${original} failed (${errMessage(err)}) — nothing was written, and the op is refunded`,
 					{
@@ -8460,7 +8750,14 @@ export class ScrubService implements ScrubVerbs {
 			const phase = advance({ ...scope2.chain, movedOut, nextNumber, claim: null }).phase;
 			writtenPhase = phase;
 			this.manualLine(scope.scrub.scrubId, scope.chain.oldName, `issue #${original} landed as #${landed}`);
-			this.writeChain(state, scope2.scrub.scrubId, { ...scope2.chain, movedOut, nextNumber, phase, claim: null });
+			this.saveAfterWait(
+				"issue_transfer_back",
+				state,
+				scope2.scrub.scrubId,
+				scope2.chain,
+				{ ...scope2.chain, movedOut, nextNumber, phase, claim: null },
+				{ record: true }
+			);
 		});
 		return { result: { transferred: original, landed, phase: writtenPhase }, audit: context };
 	}
@@ -8523,14 +8820,21 @@ export class ScrubService implements ScrubVerbs {
 					scope.chain.oldName,
 					`issue #${original} rebuilt as #${landed} (adopted from an earlier rebuild)`
 				);
-				this.writeChain(state, scope2.scrub.scrubId, {
-					...scope2.chain,
-					movedOut,
-					rebuilt: { ...scope2.chain.rebuilt, [String(original)]: nodeId },
-					nextNumber: landed + 1,
-					phase,
-					claim: null
-				});
+				this.saveAfterWait(
+					"issue_rebuild",
+					state,
+					scope2.scrub.scrubId,
+					scope2.chain,
+					{
+						...scope2.chain,
+						movedOut,
+						rebuilt: { ...scope2.chain.rebuilt, [String(original)]: nodeId },
+						nextNumber: landed + 1,
+						phase,
+						claim: null
+					},
+					{ record: true }
+				);
 			});
 			return { result: { rebuilt: original, landed, adopted: true, phase }, audit: context };
 		}
@@ -8545,7 +8849,7 @@ export class ScrubService implements ScrubVerbs {
 		} catch (err) {
 			if (this.isRefundable(err)) {
 				await this.releaseClaim(scope, caller, action);
-				await this.refundBudget(scope.scrub.scrubId, scope.chain, spentSession, "rebuilds");
+				await this.refundBudget(scope.scrub.scrubId, scope.chain, spentSession, "rebuilds", "issue_rebuild");
 				throw new ScrubRefusal(`the rebuild of #${original} failed (${errMessage(err)}) — nothing was written, and the op is refunded`, {
 					scrub: context
 				});
@@ -8589,14 +8893,21 @@ export class ScrubService implements ScrubVerbs {
 			const phase = advance({ ...scope2.chain, movedOut, nextNumber, claim: null }).phase;
 			writtenPhase = phase;
 			this.manualLine(scope.scrub.scrubId, scope.chain.oldName, `issue #${original} rebuilt as #${landed}`);
-			this.writeChain(state, scope2.scrub.scrubId, {
-				...scope2.chain,
-				movedOut,
-				rebuilt: { ...scope2.chain.rebuilt, [String(original)]: nodeId },
-				nextNumber,
-				phase,
-				claim: null
-			});
+			this.saveAfterWait(
+				"issue_rebuild",
+				state,
+				scope2.scrub.scrubId,
+				scope2.chain,
+				{
+					...scope2.chain,
+					movedOut,
+					rebuilt: { ...scope2.chain.rebuilt, [String(original)]: nodeId },
+					nextNumber,
+					phase,
+					claim: null
+				},
+				{ record: true }
+			);
 		});
 		return { result: { rebuilt: original, landed, phase: writtenPhase }, audit: context };
 	}
@@ -8675,7 +8986,7 @@ export class ScrubService implements ScrubVerbs {
 			return { result: { comment: original, sourceComment, commentId: posted.id, phase: scope.chain.phase }, audit: context };
 		} catch (err) {
 			if (this.isRefundable(err)) {
-				await this.refundBudget(scope.scrub.scrubId, scope.chain, spentSession, "rebuildComments");
+				await this.refundBudget(scope.scrub.scrubId, scope.chain, spentSession, "rebuildComments", "comment_rebuild");
 				throw new ScrubRefusal(`the comment rebuild failed (${errMessage(err)}) — nothing was written, and the op is refunded`, {
 					scrub: context
 				});
@@ -8738,7 +9049,14 @@ export class ScrubService implements ScrubVerbs {
 				const scope2 = this.resolveActionScope(state, caller, action);
 				const placeholders = [...scope2.chain.placeholders, nodeId];
 				phase = advance({ ...scope2.chain, placeholders, nextNumber: landed + 1, claim: null }).phase;
-				this.writeChain(state, scope2.scrub.scrubId, { ...scope2.chain, placeholders, nextNumber: landed + 1, phase, claim: null });
+				this.saveAfterWait(
+					"placeholder_create",
+					state,
+					scope2.scrub.scrubId,
+					scope2.chain,
+					{ ...scope2.chain, placeholders, nextNumber: landed + 1, phase, claim: null },
+					{ record: true }
+				);
 			});
 			return { result: { placeholder: original, landed, adopted: true, phase }, audit: context };
 		}
@@ -8766,7 +9084,7 @@ export class ScrubService implements ScrubVerbs {
 		} catch (err) {
 			if (this.isRefundable(err)) {
 				await this.releaseClaim(scope, caller, action);
-				await this.refundBudget(scope.scrub.scrubId, scope.chain, spentSession, "placeholders");
+				await this.refundBudget(scope.scrub.scrubId, scope.chain, spentSession, "placeholders", "placeholder_create");
 				throw new ScrubRefusal(
 					`the placeholder at #${original} failed (${errMessage(err)}) — nothing was written, and the op is refunded`,
 					{
@@ -8803,13 +9121,20 @@ export class ScrubService implements ScrubVerbs {
 			const nextNumber = landed + 1;
 			const phase = advance({ ...scope2.chain, placeholders: [...scope2.chain.placeholders, nodeId], nextNumber, claim: null }).phase;
 			writtenPhase = phase;
-			this.writeChain(state, scope2.scrub.scrubId, {
-				...scope2.chain,
-				placeholders: [...scope2.chain.placeholders, nodeId],
-				nextNumber,
-				phase,
-				claim: null
-			});
+			this.saveAfterWait(
+				"placeholder_create",
+				state,
+				scope2.scrub.scrubId,
+				scope2.chain,
+				{
+					...scope2.chain,
+					placeholders: [...scope2.chain.placeholders, nodeId],
+					nextNumber,
+					phase,
+					claim: null
+				},
+				{ record: true }
+			);
 		});
 		return { result: { placeholder: original, landed, phase: writtenPhase }, audit: context };
 	}
@@ -8855,7 +9180,14 @@ export class ScrubService implements ScrubVerbs {
 				const scope2 = this.resolveActionScope(state, caller, action);
 				const placeholders = scope2.chain.placeholders.filter((n) => n !== node);
 				phase = advance({ ...scope2.chain, placeholders }).phase;
-				this.writeChain(state, scope2.scrub.scrubId, { ...scope2.chain, placeholders, phase });
+				this.saveAfterWait(
+					"placeholder_delete",
+					state,
+					scope2.scrub.scrubId,
+					scope2.chain,
+					{ ...scope2.chain, placeholders, phase },
+					{ record: true }
+				);
 			});
 			return { result: { deleted: node, recovered: true, phase }, audit: context };
 		}
@@ -8884,7 +9216,7 @@ export class ScrubService implements ScrubVerbs {
 			await this.gh.deleteIssue(node);
 		} catch (err) {
 			if (this.isRefundable(err)) {
-				await this.refundBudget(scope.scrub.scrubId, scope.chain, spentSession, "placeholderDeletes");
+				await this.refundBudget(scope.scrub.scrubId, scope.chain, spentSession, "placeholderDeletes", "placeholder_delete");
 				throw new ScrubRefusal(`the placeholder delete failed (${errMessage(err)}) — nothing was written, and the op is refunded`, {
 					scrub: context
 				});
@@ -8898,7 +9230,14 @@ export class ScrubService implements ScrubVerbs {
 			const placeholders = scope2.chain.placeholders.filter((n) => n !== node);
 			const phase = advance({ ...scope2.chain, placeholders }).phase;
 			writtenPhase = phase;
-			this.writeChain(state, scope2.scrub.scrubId, { ...scope2.chain, placeholders, phase });
+			this.saveAfterWait(
+				"placeholder_delete",
+				state,
+				scope2.scrub.scrubId,
+				scope2.chain,
+				{ ...scope2.chain, placeholders, phase },
+				{ record: true }
+			);
 		});
 		return { result: { deleted: node, phase: writtenPhase }, audit: context };
 	}
@@ -8959,7 +9298,14 @@ export class ScrubService implements ScrubVerbs {
 					const scope2 = this.resolveActionScope(state, caller, action);
 					const movedOut = { ...scope2.chain.movedOut, [node]: { ...record, resolution: "rebuilt" as const } };
 					phase = advance({ ...scope2.chain, movedOut }).phase;
-					this.writeChain(state, scope2.scrub.scrubId, { ...scope2.chain, movedOut, phase });
+					this.saveAfterWait(
+						"holding_delete",
+						state,
+						scope2.scrub.scrubId,
+						scope2.chain,
+						{ ...scope2.chain, movedOut, phase },
+						{ record: true }
+					);
 				});
 				return { result: { deleted: node, recovered: true, phase }, audit: context };
 			}
@@ -8980,7 +9326,7 @@ export class ScrubService implements ScrubVerbs {
 		try {
 			original = await this.gh.issueArchive(holdingName, nodeRead.number);
 		} catch (err) {
-			await this.refundBudget(scope.scrub.scrubId, scope.chain, spentSession, "holdingDeletes");
+			await this.refundBudget(scope.scrub.scrubId, scope.chain, spentSession, "holdingDeletes", "holding_delete");
 			throw new ScrubRefusal(
 				`the original could not be read for the archive (${errMessage(err)}) — nothing was written, and the op is refunded`,
 				{
@@ -9015,7 +9361,7 @@ export class ScrubService implements ScrubVerbs {
 			await this.gh.deleteIssue(node);
 		} catch (err) {
 			if (this.isRefundable(err)) {
-				await this.refundBudget(scope.scrub.scrubId, scope.chain, spentSession, "holdingDeletes");
+				await this.refundBudget(scope.scrub.scrubId, scope.chain, spentSession, "holdingDeletes", "holding_delete");
 				throw new ScrubRefusal(`the holding delete failed (${errMessage(err)}) — the archive stands, and the op is refunded`, {
 					scrub: context
 				});
@@ -9033,7 +9379,7 @@ export class ScrubService implements ScrubVerbs {
 				rereadFailed = true;
 			}
 			if (still) {
-				await this.refundBudget(scope.scrub.scrubId, scope.chain, spentSession, "holdingDeletes");
+				await this.refundBudget(scope.scrub.scrubId, scope.chain, spentSession, "holdingDeletes", "holding_delete");
 				throw new ScrubRefusal(`the holding delete failed (${errMessage(err)}) and the original is still on holding — the op is refunded`, {
 					scrub: context
 				});
@@ -9050,7 +9396,14 @@ export class ScrubService implements ScrubVerbs {
 			const scope2 = this.resolveActionScope(state, caller, action);
 			const movedOut = { ...scope2.chain.movedOut, [node]: { ...record, resolution: "rebuilt" as const } };
 			phase = advance({ ...scope2.chain, movedOut }).phase;
-			this.writeChain(state, scope2.scrub.scrubId, { ...scope2.chain, movedOut, phase });
+			this.saveAfterWait(
+				"holding_delete",
+				state,
+				scope2.scrub.scrubId,
+				scope2.chain,
+				{ ...scope2.chain, movedOut, phase },
+				{ record: true }
+			);
 		});
 		return { result: { deleted: node, original: record.originalNumber, phase }, audit: context };
 	}
@@ -9209,7 +9562,7 @@ export class ScrubService implements ScrubVerbs {
 			await write();
 		} catch (err) {
 			if (this.isRefundable(err)) {
-				await this.refundBudget(scope.scrub.scrubId, scope.chain, spentSession, "relinks");
+				await this.refundBudget(scope.scrub.scrubId, scope.chain, spentSession, "relinks", "relink");
 				throw new ScrubRefusal(`the relink failed (${errMessage(err)}) — nothing was written, and the op is refunded`, {
 					scrub: context
 				});
@@ -9367,7 +9720,7 @@ export class ScrubService implements ScrubVerbs {
 			else await this.gh.setIssueBody(scope.chain.oldName, landed.landedNumber, body);
 		} catch (err) {
 			if (this.isRefundable(err)) {
-				await this.refundBudget(scope.scrub.scrubId, scope.chain, spentSession, "edits");
+				await this.refundBudget(scope.scrub.scrubId, scope.chain, spentSession, "edits", "issue_edit");
 				throw new ScrubRefusal(`the edit failed (${errMessage(err)}) — nothing was written, and the op is refunded`, {
 					scrub: context
 				});
@@ -9456,7 +9809,7 @@ export class ScrubService implements ScrubVerbs {
 					scrub: { action: "reserve" }
 				});
 			if (!scrub2 || scrub2.holdingLock === null) return;
-			this.store.write({ ...state, scrubs: { ...state.scrubs, [scrub.scrubId]: { ...scrub2, holdingLock: null } } });
+			this.save({ ...state, scrubs: { ...state.scrubs, [scrub.scrubId]: { ...scrub2, holdingLock: null } } });
 		});
 		// The marker follows the state: this run deletes it, or says why it is still there.
 		await this.markers.sync({ wait: true });

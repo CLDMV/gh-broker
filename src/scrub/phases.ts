@@ -126,7 +126,7 @@ export const ACTIONS: Readonly<Record<ActionName, ActionSpec>> = {
 		phases: ["deleted"],
 		budget: "create",
 		least: 2,
-		leadsTo: ["created"],
+		leadsTo: ["created", "walked"],
 		refusal: (p) => `repo_create runs in the deleted phase ${is(p)}`
 	},
 	issue_transfer_back: {
@@ -255,4 +255,23 @@ export function dispatchRefusal(entry: { workflow: string; phase: ChainPhase }, 
 		return onboarded ? `the "${entry.workflow}" run already concluded success, so it is not dispatched again ${is(phase)}` : undefined;
 	}
 	return `the "${entry.workflow}" dispatch runs in the ${entry.phase} phase ${is(phase)}`;
+}
+
+/** Every flow that saves a chain after a wait on GitHub or npm: the table's actions and the three flows outside it. */
+export type AfterWaitName = ActionName | "reserve" | "open" | "batch_draw";
+
+/**
+ * The second check of a save after a wait, on the chain read in its store section: the refusal when a delete was
+ * recorded meanwhile (where that refuses the action) or the chain's stage is no longer one the action runs in, or
+ * undefined when the save may go on.
+ */
+export function afterWaitRefusal(
+	name: AfterWaitName,
+	chain: { phase: ChainPhase; snapshot: unknown; delete: { attempted: string | null } }
+): string | undefined {
+	if ((name === "settings_snapshot" || name === "abort") && chain.delete.attempted !== null) return "a delete is already recorded";
+	if (!(name in ACTIONS)) return undefined;
+	const action = name as ActionName;
+	if (action === "settings_snapshot" && chain.phase === "open" && chain.snapshot !== null) return ACTIONS[action].refusal(chain.phase);
+	return phaseRefusal(action, chain.phase);
 }
