@@ -20,6 +20,7 @@
  */
 
 import { describe, it, expect, vi, beforeEach, afterEach, afterAll } from "vitest";
+import { answerWith, noAnswer, realError } from "./scrub-real-errors.mjs";
 import { existsSync, mkdirSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { lockClearCommand, scrubCommand, writeScrubFile, type ScrubDeps } from "../src/cli/scrub.ts";
@@ -541,17 +542,18 @@ describe("failures (#384)", () => {
 
 	it("11: Octokit's own network error or timeout (status 500, no response) is no answer from GitHub", async () => {
 		const gh = fakeMarker();
-		gh.plans.put.push({ error: failure(500) });
+		const silent = await noAnswer();
+		gh.plans.put.push({ error: silent });
 		const h = rig(one(), gh);
 		await sync(h);
 		const why = String(keeper(h.service).status()?.why);
 		expect(why).not.toMatch(/GitHub answered/);
-		expect(why).toMatch(/^HTTP 500; next try in 1 minute$/);
+		expect(why).toBe(`${silent.message}; next try in 1 minute`);
 	});
 
 	it("11: a real answer with status 500 is shown as GitHub's answer", async () => {
 		const gh = fakeMarker();
-		gh.plans.put.push({ error: Object.assign(failure(500), { response: { status: 500, headers: {}, url: "", data: {} } }) });
+		gh.plans.put.push({ error: await realError(answerWith(500)) });
 		const h = rig(one(), gh);
 		await sync(h);
 		expect(String(keeper(h.service).status()?.why)).toMatch(/^GitHub answered 500; next try in 1 minute$/);

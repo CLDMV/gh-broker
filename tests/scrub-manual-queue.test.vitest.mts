@@ -20,6 +20,7 @@
  */
 
 import { describe, it, expect, vi, beforeEach, afterEach, afterAll } from "vitest";
+import { answerWith, noAnswer, realError } from "./scrub-real-errors.mjs";
 import { appendFileSync, chmodSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { execFileSync, spawnSync } from "node:child_process";
 import { dirname, join } from "node:path";
@@ -613,21 +614,23 @@ describe("settings_restore failures reach manual.md (#384)", () => {
 	});
 
 	it('22b: an item without an HTTP status from GitHub (status 500 without a response) says so, not "failed with 500"', async () => {
+		const error = await noAnswer();
 		const silent = async () => {
-			throw Object.assign(new Error("failed"), { status: 500 });
+			throw error;
 		};
 		const h = restoreHarness(scrubFixture([onboarded(withLabel())]), { createLabel: vi.fn(silent) });
-		await expect(h.call(actionArgs({ action: "settings_restore", kinds: ["labels"] }))).rejects.toThrow(/failed/);
+		await expect(h.call(actionArgs({ action: "settings_restore", kinds: ["labels"] }))).rejects.toThrow();
 		expect(h.manual()).toMatch(/the restore of labels "bug" failed without an HTTP status from GitHub — retry settings_restore/);
 		expect(h.manual()).not.toMatch(/failed with 500/);
 	});
 
 	it('22c: an item with a real 500 answer keeps "failed with 500"', async () => {
+		const error = await realError(answerWith(500));
 		const real = async () => {
-			throw Object.assign(new Error("failed"), { status: 500, response: { status: 500, headers: {}, url: "", data: {} } });
+			throw error;
 		};
 		const h = restoreHarness(scrubFixture([onboarded(withLabel())]), { createLabel: vi.fn(real) });
-		await expect(h.call(actionArgs({ action: "settings_restore", kinds: ["labels"] }))).rejects.toThrow(/failed/);
+		await expect(h.call(actionArgs({ action: "settings_restore", kinds: ["labels"] }))).rejects.toThrow();
 		expect(h.manual()).toMatch(/the restore of labels "bug" failed with 500 — waivable with restore_waive/);
 	});
 
