@@ -20,6 +20,7 @@
  */
 
 import { afterAll, describe, expect, it, vi } from "vitest";
+import { createHmac } from "node:crypto";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { ScrubService } from "../src/scrub/service.ts";
@@ -197,6 +198,15 @@ const openReservation = (continuation: boolean) => ({
 	destructionSet: READ_SET()
 });
 
+const batchReservation = () => ({
+	...common,
+	id: "r-1",
+	kind: "batch",
+	scrubId: "scrub-1",
+	step: "delete",
+	items: [{ id: 11, name: REPO, destructionSet: READ_SET(), issueCount: 0, npmProvenance: false }]
+});
+
 const grant = (grantId: string, step: "open" | "delete") => ({
 	grantId,
 	step,
@@ -289,7 +299,11 @@ function harness(seed: ScrubState) {
 		grantOrgSecretRepo: vi.fn(async () => {}),
 		defaultBranch: vi.fn(async () => "main"),
 		dispatchWorkflow: vi.fn(async () => ({ runId: 9 })),
-		npmProvenance: vi.fn(async () => ({ provenance: false, packages: [] }))
+		npmProvenance: vi.fn(async () => ({ provenance: false, packages: [] })),
+		setLabels: vi.fn(async () => {}),
+		issueBody: vi.fn(async () => "b"),
+		listRulesets: vi.fn(async () => []),
+		branchProtection: vi.fn(async () => null)
 	};
 	const service = new ScrubService(
 		store,
@@ -342,7 +356,12 @@ function harness(seed: ScrubState) {
 		]);
 		return { running, release: gate.release, parkedWith };
 	};
-	return { call, held, githubCalls, chain, mocks, service, store, statePath, clock, write, readState, park, start };
+	const gate = (service as unknown as { gate: { authorizeOnce: ReturnType<typeof vi.fn> } }).gate;
+	const chainAt = (oldId: number): ChainRecord | undefined =>
+		Object.values(readState().scrubs)
+			.flatMap((sc) => sc.chains)
+			.find((c) => c.oldId === oldId);
+	return { call, held, githubCalls, chain, chainAt, gate, sleep, mocks, service, store, statePath, clock, write, readState, park, start };
 }
 
 interface Holder {
@@ -356,8 +375,8 @@ interface Row {
 	hold?: Holder;
 	/** The calls of this action tried against a holder. */
 	calls: Array<Record<string, unknown>>;
-	/** Free: never refused by the register (the way out, or nothing of a chain changes). */
-	free?: true;
+	/** Why the register never refuses this action. Only an action with a reason here is free. */
+	free?: string;
 }
 
 const on = (chain: ChainRecord, over: Partial<ScrubState> = {}): (() => ScrubState) => {
@@ -439,16 +458,26 @@ const TABLE: Record<string, Row> = {
 			{ kind: "batch", step: "delete", scrubId: "scrub-1", session: "sess-1", items: [{ owner: "example-org", repo: "repo" }] }
 		]
 	},
-	npm_ack: { calls: [{ reservationId: "r-1", session: "sess-1", otp: "123456" }] },
+	npm_ack: {
+		hold: {
+			state: on(chainOf(), { reservation: ackReservation() as never }),
+			at: "destructionSet",
+			args: { reservationId: "r-1", session: "sess-1", otp: "123456" }
+		},
+		calls: [{ reservationId: "r-1", session: "sess-1", otp: "123456" }]
+	},
 	restore_waive: { calls: [{ kind: "labels", item: "bug", reason: "r" }] },
-	help: { calls: [{}], free: true },
-	session_status: { calls: [{}], free: true },
-	pending: { calls: [{}], free: true },
-	cancel: { calls: [{ reservationId: "none" }], free: true },
-	batch_cancel: { calls: [{ grantId: "none" }], free: true },
-	batch_approve: { calls: [{ reservationId: "none", session: "sess-1", otp: "123456" }], free: true },
-	lock_release: { calls: [{}], free: true },
-	session_close: { calls: [{}], free: true }
+	help: { calls: [{}], free: "reads nothing of a chain" },
+	session_status: { calls: [{}], free: "reads only" },
+	pending: { calls: [{}], free: "reads only" },
+	cancel: { calls: [{ reservationId: "r-1" }], free: "the way out: it withdraws the reservation and changes no chain" },
+	batch_cancel: { calls: [{ grantId: "grant-2" }], free: "the way out: it drops grant items and changes no chain" },
+	batch_approve: {
+		calls: [{ reservationId: "r-1", session: "sess-1", otp: "123456" }],
+		free: "it makes a grant and changes no chain; each draw takes the entry"
+	},
+	lock_release: { calls: [{}], free: "it saves the lock alone, and looks for unfinished chains in its save" },
+	session_close: { calls: [{}], free: "the way out: it closes the session and writes nothing upstream" }
 };
 
 /** Actions that find their chain by the caller's live session. */
@@ -462,11 +491,14 @@ const prepare = (h: ReturnType<typeof harness>, action: string): void => {
 	const needs: Record<string, () => { kind: string }> = {
 		repo_delete: deleteReservation,
 		npm_ack: ackReservation,
-		session_open: () => openReservation(true)
+		session_open: () => openReservation(true),
+		cancel: deleteReservation,
+		batch_approve: batchReservation
 	};
 	const reservation = needs[action]?.();
 	if (reservation && state.reservation?.kind !== reservation.kind) h.write({ ...state, reservation: reservation as never });
-	if (action === "batch_draw") h.write({ ...state, grants: [...state.grants, grant("grant-2", "delete") as never] });
+	if (action === "batch_draw" || action === "batch_cancel")
+		h.write({ ...state, grants: [...state.grants, grant("grant-2", "delete") as never] });
 };
 
 const HOLDERS = Object.entries(TABLE).flatMap(([name, row]) => (row.hold ? [[name, row.hold] as const] : []));
@@ -494,6 +526,7 @@ describe("one action at a time per repo (#440)", () => {
 				);
 				if (row.free) {
 					expect(outcome, `${action} during ${name}`).not.toMatch(IN_FLIGHT);
+					if (action === "cancel" || action === "batch_cancel") expect(outcome, `${action} during ${name}`).toBe("ran");
 					continue;
 				}
 				const expected =
@@ -770,5 +803,630 @@ describe("a write already sent is recorded without a live session (#441)", () =>
 		write.release("error");
 		await expect(write.running).rejects.toThrow(/boom/);
 		expect(h.chain().secretAccess?.done).toHaveLength(1);
+	});
+});
+
+/** How an action's chain must come out when its session moves while one of its calls waits. */
+type Moved =
+	/** Its saves all want the session: refused from every wait, nothing more saved. */
+	| "never"
+	/** It saves nothing of the chain after its first section. */
+	| "keeps"
+	/** From this call on the write is under way: the chain ends as if nothing had moved. */
+	| { from: string }
+	/** Either as it was left or as if nothing had moved. */
+	| "either"
+	| "create";
+
+const MOVED: Record<string, Moved> = {
+	settings_snapshot: "never",
+	holding_labels: "keeps",
+	issue_transfer_out: { from: "transferIssueToHolding#1" },
+	abort: { from: "identity#1" },
+	repo_create: "create",
+	settings_restore: { from: "labels#1" },
+	issue_transfer_back: { from: "identity#2" },
+	issue_rebuild: { from: "createIssue#1" },
+	comment_rebuild: "keeps",
+	placeholder_create: { from: "createIssue#1" },
+	placeholder_delete: { from: "deleteIssue#1" },
+	holding_delete: { from: "deleteIssue#1" },
+	relink: "keeps",
+	issue_edit: "keeps",
+	settings_diff: "never",
+	secret_access: { from: "grantOrgSecretRepo#1" },
+	dispatch: { from: "dispatchWorkflow#1" },
+	finish: "never",
+	repo_delete: { from: "identity#1" },
+	npm_ack: { from: "destructionSet#1" },
+	session_open: { from: "identity#1" },
+	batch_draw: { from: "identity#2" },
+	reserve: "either"
+};
+
+type Harness = ReturnType<typeof harness>;
+type Method = keyof Harness["mocks"];
+
+const Y_REPO = "example-org/other";
+
+/** The holder's chain X, and a second chain Y of the same agent in the same state, its session closed. */
+const twoChains = (hold: Holder): ScrubState => {
+	const state = hold.state();
+	const scrub = state.scrubs["scrub-1"]!;
+	const x = scrub.chains.find((c) => c.oldId === 11) ?? recreated();
+	const y = {
+		...(JSON.parse(JSON.stringify(x)) as ChainRecord),
+		oldId: 12,
+		oldName: Y_REPO,
+		nonce: "nonce-y",
+		sessions: [{ ...session(), closedAt: iso(T0) }]
+	} as ChainRecord;
+	return { ...state, scrubs: { ...state.scrubs, "scrub-1": { ...scrub, chains: [...scrub.chains.filter((c) => c.oldId === 11), y] } } };
+};
+
+/** What one action's GitHub calls need for it to do its own work. */
+const prime = (h: Harness, action: string): void => {
+	const m = h.mocks;
+	if (action === "issue_transfer_out") {
+		let looks = 0;
+		m.allIssues.mockImplementation(async () => (looks++ === 0 ? { count: 1, lowest: 4 } : { count: 0, lowest: undefined }));
+	}
+	if (action === "settings_restore" || action === "holding_labels") {
+		const state = h.readState();
+		const scrub = state.scrubs["scrub-1"]!;
+		const chains = scrub.chains.map((c) =>
+			c.oldId === 11 ? { ...c, snapshot: snapshot({ kinds: { labels: [{ name: "bug", color: "ffffff" }] } }) as never } : c
+		);
+		h.write({ ...state, scrubs: { ...state.scrubs, "scrub-1": { ...scrub, chains } } });
+	}
+	if (action === "relink") m.labels.mockImplementation(async () => [{ name: "bug" }] as never);
+	if (action === "repo_create") {
+		let description = "";
+		let looks = 0;
+		m.identity.mockImplementation(async () =>
+			looks++ === 0 ? (undefined as never) : { id: 42, fullName: REPO, ownerType: "Organization" }
+		);
+		m.repoCreate.mockImplementation(async (...args: unknown[]) => {
+			description = (args[1] as { description: string }).description;
+			return { id: 42, fullName: REPO };
+		});
+		m.repoFacts.mockImplementation(async () => ({ id: 42, fullName: REPO, private: true, createdAt: iso(T0), description }));
+	}
+};
+
+/** The GitHub calls a run made, in order, as "method#n". */
+const callsOf = (h: Harness): string[] =>
+	Object.entries(h.mocks)
+		.flatMap(([method, mock]) => mock.mock.invocationCallOrder.map((order, i) => ({ order, call: `${method}#${i + 1}` })))
+		.sort((a, b) => a.order - b.order)
+		.map((c) => c.call);
+
+/** Park the named call ("method#n"); the release lets it answer as it would have. */
+const parkAt = (h: Harness, at: string) => {
+	const [method, nth] = at.split("#") as [Method, string];
+	const mock = h.mocks[method] as unknown as ReturnType<typeof vi.fn>;
+	const real = mock.getMockImplementation() as (...args: unknown[]) => unknown;
+	let count = 0;
+	let reached: () => void = () => {};
+	let release: () => void = () => {};
+	const entered = new Promise<void>((resolve) => {
+		reached = resolve;
+	});
+	mock.mockImplementation((...args: unknown[]) => {
+		if (++count !== Number(nth)) return real(...args);
+		return new Promise((resolve) => {
+			release = () => resolve(real(...args));
+			reached();
+		});
+	});
+	return { entered, release: () => release() };
+};
+
+/** A chain without what differs between two runs of the same call. */
+const comparable = (chain: ChainRecord | undefined): unknown => {
+	if (!chain) return chain;
+	const { sessions: _sessions, nonce: _nonce, stepsAccepted: _steps, ...rest } = chain as ChainRecord & { stepsAccepted?: unknown };
+	return rest;
+};
+
+/** A run of `name` parked at `at`, ready for the state to be changed under it. */
+const parked = async (name: string, hold: Holder, at: string) => {
+	const h = harness(twoChains(hold));
+	prime(h, name);
+	const gate = parkAt(h, at);
+	const running = h.call({ action: name, ...hold.args }).then(
+		() => "ran",
+		(e: unknown) => (e as Error).message
+	);
+	const first = await Promise.race([gate.entered.then(() => "parked"), running]);
+	expect(first, `${name} did not reach ${at}`).toBe("parked");
+	return { h, running, release: gate.release };
+};
+
+/** The calls of one undisturbed run, and the chain it leaves. */
+const undisturbed = async (name: string, hold: Holder) => {
+	const h = harness(twoChains(hold));
+	prime(h, name);
+	// Some holders end in a refusal of their own past the wait; what they saved is compared all the same.
+	await h.call({ action: name, ...hold.args }).catch(() => undefined);
+	return { calls: callsOf(h), x: h.chainAt(11) };
+};
+
+const setY = (h: Harness, live: boolean): void => {
+	const state = h.readState();
+	const scrub = state.scrubs["scrub-1"]!;
+	const chains = scrub.chains.map((c) => (c.oldId === 12 && live ? { ...c, sessions: [session()] as never } : c));
+	h.write({ ...state, scrubs: { ...state.scrubs, "scrub-1": { ...scrub, chains } } });
+};
+
+describe("an action's saves go to the chain it started on, never to another (#440)", () => {
+	it("every action with a hold has its expected outcome", () => {
+		expect(Object.keys(MOVED).sort()).toEqual(HOLDERS.map(([name]) => name).sort());
+		for (const row of Object.values(TABLE).filter((r) => r.free !== undefined)) expect(row.free).not.toBe("");
+	});
+
+	it.each(HOLDERS)("%s: X's session is closed and Y's made live at every wait", async (name, hold) => {
+		const clean = await undisturbed(name, hold);
+		expect(clean.calls.length).toBeGreaterThan(0);
+		const moved = MOVED[name]!;
+		for (const [index, at] of clean.calls.entries()) {
+			const { h, running, release } = await parked(name, hold, at);
+			const live = h.chainAt(11)?.sessions.at(-1);
+			if (live && live.closedAt === undefined) await h.call({ action: "session_close" });
+			setY(h, true);
+			const y = JSON.stringify(h.chainAt(12));
+			const left = comparable(h.chainAt(11));
+			release();
+			const outcome = await running;
+			const label = `${name} at ${at}: ${outcome}`;
+			expect(JSON.stringify(h.chainAt(12)), label).toBe(y);
+			for (const [method, mock] of Object.entries(h.mocks))
+				expect(JSON.stringify(mock.mock.calls), `${label} (${method})`).not.toContain(Y_REPO);
+			const x = comparable(h.chainAt(11));
+			if (moved === "keeps") expect(x, label).toEqual(left);
+			else if (moved === "never") {
+				expect(outcome, label).toMatch(/nothing was saved here/);
+				expect(x, label).toEqual(left);
+			} else if (moved === "either") expect([left, comparable(clean.x)], label).toContainEqual(x);
+			else if (moved === "create") {
+				const chain = h.chainAt(11)!;
+				if (at === "identity#1") expect(x, label).toEqual(left);
+				else {
+					expect(chain.newId, label).toBe(42);
+					expect(chain.phase, label).toBe(at === "setRepoMeta#1" ? "created" : "deleted");
+				}
+			} else if (index >= clean.calls.indexOf(moved.from)) expect(x, label).toEqual(comparable(clean.x));
+			else {
+				expect(outcome, label).toMatch(/nothing was saved/);
+				expect(x, label).toEqual(left);
+			}
+		}
+	});
+
+	const replace = (h: Harness, how: "replaced" | "moved to another scrub"): void => {
+		const state = h.readState();
+		const scrub = state.scrubs["scrub-1"]!;
+		const x = scrub.chains.find((c) => c.oldId === 11)!;
+		const rest = scrub.chains.filter((c) => c.oldId !== 11);
+		const scrubs =
+			how === "replaced"
+				? { ...state.scrubs, "scrub-1": { ...scrub, chains: [{ ...x, nonce: "nonce-new" }, ...rest] } }
+				: {
+						...state.scrubs,
+						"scrub-1": { ...scrub, chains: rest },
+						"scrub-2": { ...scrub, scrubId: "scrub-2", tokenHash: hashToken("tok-2"), holdingLock: null, chains: [x] }
+					};
+		h.write({ ...state, scrubs });
+	};
+
+	it.each(HOLDERS)("%s: X is replaced under its name, or gone to another scrub, at every wait", async (name, hold) => {
+		const clean = await undisturbed(name, hold);
+		for (const how of ["replaced", "moved to another scrub"] as const) {
+			for (const at of clean.calls) {
+				// A reserve takes its chain from the read after its first answer (M3).
+				if (name === "reserve" && at === "identity#1") continue;
+				const { h, running, release } = await parked(name, hold, at);
+				// A first open has no chain until its own save.
+				if (!h.chainAt(11)) {
+					release();
+					await running;
+					continue;
+				}
+				replace(h, how);
+				const x = JSON.stringify(h.chainAt(11));
+				const y = JSON.stringify(h.chainAt(12));
+				release();
+				const outcome = await running;
+				const label = `${name}, ${how} at ${at}: ${outcome}`;
+				expect(JSON.stringify(h.chainAt(11)), label).toBe(x);
+				expect(JSON.stringify(h.chainAt(12)), label).toBe(y);
+			}
+		}
+	});
+
+	it("a session on X other than the one the call started in is not used", async () => {
+		const { h, running, release } = await parked("settings_snapshot", TABLE.settings_snapshot!.hold!, "readSnapshot#1");
+		const state = h.readState();
+		const scrub = state.scrubs["scrub-1"]!;
+		const chains = scrub.chains.map((c) => (c.oldId === 11 ? { ...c, sessions: [{ ...session(), openedAt: iso(T0 + 1) }] as never } : c));
+		h.write({ ...state, scrubs: { ...state.scrubs, "scrub-1": { ...scrub, chains } } });
+		release();
+		expect(await running).toMatch(/no live session in the chain this call started on \(example-org\/repo\).*nothing was saved here/);
+	});
+
+	it("sequence 1: X's settings are never saved as Y's", async () => {
+		const { h, running, release } = await parked("settings_snapshot", TABLE.settings_snapshot!.hold!, "readSnapshot#1");
+		await h.call({ action: "session_close" });
+		setY(h, true);
+		const y = h.chainAt(12)!.snapshot;
+		release();
+		expect(await running).toMatch(/The snapshot was read; nothing was changed on GitHub/);
+		expect(h.chainAt(12)!.snapshot).toEqual(y);
+	});
+
+	it("sequence 2: X's issue gets no record in Y and is not transferred", async () => {
+		const { h, running, release } = await parked("issue_transfer_out", TABLE.issue_transfer_out!.hold!, "issueNode#1");
+		await h.call({ action: "session_close" });
+		setY(h, true);
+		const y = JSON.stringify(h.chainAt(12));
+		release();
+		expect(await running).toMatch(/Nothing was sent to GitHub by this call/);
+		expect(h.mocks.transferIssueToHolding).not.toHaveBeenCalled();
+		expect(JSON.stringify(h.chainAt(12))).toBe(y);
+	});
+
+	it("sequence 3: abort returns none of Y's issues into X", async () => {
+		const movedOut = { "pending:node-3": { originalNumber: 3, resolution: "in-holding", createdAt: iso(T0) } };
+		const hold: Holder = { state: on(chainOf({ movedOut })), at: "findTransferredIssue", args: {} };
+		const h = harness(twoChains(hold));
+		h.mocks.issueNodeById.mockImplementation(async () => undefined as never);
+		const gate = parkAt(h, "findTransferredIssue#1");
+		const running = h.call({ action: "abort" }).catch((e: unknown) => (e as Error).message);
+		await gate.entered;
+		await h.call({ action: "session_close" });
+		setY(h, true);
+		const y = JSON.stringify(h.chainAt(12));
+		gate.release();
+		expect(await running).toMatch(/nothing was saved here/);
+		expect(h.mocks.transferNode).not.toHaveBeenCalled();
+		expect(JSON.stringify(h.chainAt(12))).toBe(y);
+	});
+});
+
+describe("a draw, a session_open and a reserve that waited (M1, M2, M3)", () => {
+	const draw = { action: "batch_draw", ...drawArgs("grant-1") };
+	const drawing = (chain: ChainRecord) => harness(on(chain, { grants: [grant("grant-1", "delete")] as never })());
+	const item = (h: Harness) => h.readState().grants[0]!.items[0]!;
+	const patchX = (h: Harness, patch: Record<string, unknown>): void => {
+		const state = h.readState();
+		const scrub = state.scrubs["scrub-1"]!;
+		const chains = scrub.chains.map((c) => (c.oldId === 11 ? ({ ...c, ...patch } as ChainRecord) : c));
+		h.write({ ...state, scrubs: { ...state.scrubs, "scrub-1": { ...scrub, chains } } });
+	};
+
+	const cases: Array<[string, ChainRecord, Method, Record<string, unknown>, (h: Harness) => void]> = [
+		[
+			"a 404 after the chain moved on",
+			chainOf(),
+			"identity",
+			{ npmProvenance: true },
+			(h) => h.mocks.identity.mockImplementation(async () => undefined as never)
+		],
+		["a chain that was not ready and has moved on", chainOf({ phase: "snapshotted" }), "identity", { phase: "moved-out" }, () => {}],
+		["a chain changed during the last read", chainOf(), "destructionSet", { npmProvenance: true }, () => {}]
+	];
+
+	it.each(cases)("%s: nothing is drawn, halted or revoked", async (_name, chain, at, patch, then) => {
+		const h = drawing(chain);
+		then(h);
+		const gate = parkAt(h, `${at}#1`);
+		const running = h.call(draw).catch((e: unknown) => (e as Error).message);
+		await gate.entered;
+		patchX(h, patch);
+		gate.release();
+		expect(await running).toMatch(/changed while this call ran/);
+		expect(item(h).status).toBe("ready");
+		expect(h.readState().grants[0]!.revoked).toBeUndefined();
+		expect(h.chain().halt).toBeNull();
+	});
+
+	const looks: Array<[string, ChainRecord, Method, (h: Harness) => void]> = [
+		["before the grant's halt", chainOf(), "identity", (h) => h.mocks.identity.mockImplementation(async () => undefined as never)],
+		["before the item's halt", chainOf({ phase: "snapshotted" }), "identity", () => {}],
+		["before the item is marked", chainOf(), "destructionSet", () => {}]
+	];
+
+	it.each(looks)("an action that is running is seen %s", async (_name, chain, at, then) => {
+		const h = drawing(chain);
+		then(h);
+		const gate = parkAt(h, `${at}#1`);
+		const running = h.call(draw).catch((e: unknown) => (e as Error).message);
+		await gate.entered;
+		const other = await h.start({ action: "settings_snapshot" }, "readSnapshot");
+		gate.release();
+		expect(await running).toMatch(IN_FLIGHT);
+		expect(item(h).status).toBe("ready");
+		expect(h.chain().halt).toBeNull();
+		other.release("end");
+		await other.running;
+	});
+
+	it("an npm_ack draw holds the repo while the registry is read again", async () => {
+		const h = harness(on(chainOf(), { grants: [grant("grant-1", "npm_ack" as never)] as never })());
+		const gate = parkAt(h, "npmProvenance#2");
+		const running = h.call(draw);
+		await gate.entered;
+		await expect(h.call({ action: "abort" })).rejects.toThrow(IN_FLIGHT);
+		gate.release();
+		await running;
+		expect(h.held()).toBe(0);
+	});
+
+	it("an open draw holds the repo through its snapshot", async () => {
+		const h = harness(stateOf([], { grants: [grant("grant-1", "open")] as never }));
+		const held = await h.start(draw, "readSnapshot");
+		expect(h.held()).toBe(1);
+		held.release("end");
+		await held.running;
+		expect(h.held()).toBe(0);
+	});
+
+	const opening = { action: "session_open", reservationId: "r-1", session: "sess-1", otp: "123456" };
+
+	it("a session_open that waited sees an action started meanwhile, and keeps its code", async () => {
+		const h = harness(on(chainOf(), { reservation: openReservation(true) as never })());
+		const open = await h.start(opening, "destructionSet");
+		const other = await h.start({ action: "settings_snapshot" }, "readSnapshot");
+		open.release("end");
+		await expect(open.running).rejects.toThrow(IN_FLIGHT);
+		expect(h.gate.authorizeOnce).not.toHaveBeenCalled();
+		expect(h.readState().reservation?.id).toBe("r-1");
+		other.release("end");
+		await other.running;
+	});
+
+	it("a continuation whose chain was replaced during its reads opens nothing and keeps its code", async () => {
+		const h = harness(on(chainOf(), { reservation: openReservation(true) as never })());
+		const gate = parkAt(h, "identity#1");
+		const running = h.call(opening).catch((e: unknown) => (e as Error).message);
+		await gate.entered;
+		patchX(h, { nonce: "nonce-new" });
+		const x = JSON.stringify(h.chain());
+		gate.release();
+		expect(await running).toMatch(/was replaced while the repo was read/);
+		expect(JSON.stringify(h.chain())).toBe(x);
+		expect(h.gate.authorizeOnce).not.toHaveBeenCalled();
+	});
+
+	it("a session_open of another reservation is refused while one is running, with its code unused (M2)", async () => {
+		const h = harness(stateOf([], { reservation: openReservation(false) as never }));
+		const open = await h.start(opening, "readSnapshot");
+		const state = h.readState();
+		h.write({ ...state, reservation: { ...openReservation(true), id: "r-2" } as never });
+		await expect(h.call({ ...opening, reservationId: "r-2" })).rejects.toThrow(IN_FLIGHT);
+		expect(h.gate.authorizeOnce).toHaveBeenCalledTimes(1);
+		expect(h.readState().reservation?.id).toBe("r-2");
+		open.release("error");
+		await open.running.catch(() => undefined);
+	});
+
+	const reserving = (kind: "delete" | "npm_ack", repo: string) => ({
+		action: "reserve",
+		kind,
+		owner: "example-org",
+		repo,
+		session: "sess-1",
+		...(kind === "npm_ack" ? { packages: ["@example-org/pkg"] } : {})
+	});
+
+	it.each(["delete", "npm_ack"] as const)("a %s reserve under a new name holds the chain it finds by id", async (kind) => {
+		const h = harness(on(chainOf())());
+		h.mocks.identity.mockImplementation(async () => ({ id: 11, fullName: "example-org/renamed", ownerType: "Organization" }));
+		const held = await h.start(reserving(kind, "renamed"), "destructionSet");
+		await expect(h.call({ action: "abort" })).rejects.toThrow(IN_FLIGHT);
+		held.release("error");
+		await held.running.catch(() => undefined);
+		expect(h.held()).toBe(0);
+	});
+
+	it("a reserve takes the chain from the state after its first answer (M3)", async () => {
+		const h = harness(on(chainOf())());
+		const gate = parkAt(h, "identity#1");
+		const running = h.call(reserving("delete", "repo")).catch((e: unknown) => (e as Error).message);
+		await gate.entered;
+		patchX(h, { movedOut: { "pending:node-3": { originalNumber: 3, resolution: "in-holding", createdAt: iso(T0) } } });
+		gate.release();
+		expect(await running).toMatch(/transfer record\(s\) are still unresolved/);
+		expect(h.readState().reservation).toBeNull();
+	});
+});
+
+describe("the sections no holder above waits before (#440)", () => {
+	const landedIssue = (nodeId: string, kind?: "rebuild" | "placeholder") => ({
+		nodeId,
+		gone: false,
+		body: kind
+			? `<!-- repo-scrub ${kind} ${REPO} 1 ${createHmac("sha256", "nonce-1").update(`${kind}|${REPO}|1`).digest("hex").slice(0, 32)} -->`
+			: "",
+		createdAt: iso(T0 + 1000),
+		author: "repo-scrub"
+	});
+	const answers = (h: Harness, method: Method, value: unknown): void => {
+		(h.mocks[method] as unknown as ReturnType<typeof vi.fn>).mockImplementation(async () => value);
+	};
+	const paths: Array<[string, Holder, (h: Harness) => void]> = [
+		[
+			"no issue left to transfer",
+			{ state: on(chainOf({ phase: "snapshotted" })), at: "allIssues#1", args: { action: "issue_transfer_out" } },
+			() => {}
+		],
+		[
+			"a transfer back that had landed",
+			{ state: on(recreated({ movedOut: inHolding })), at: "issueAt#1", args: { action: "issue_transfer_back", originalNumber: 1 } },
+			(h) => answers(h, "issueAt", landedIssue("node-1"))
+		],
+		[
+			"a rebuild that had landed",
+			{
+				state: on(recreated({ movedOut: inHolding })),
+				at: "issueAt#2",
+				args: { action: "issue_rebuild", original_number: 1, title: "t", body: "b" }
+			},
+			(h) => answers(h, "issueAt", landedIssue("new-node", "rebuild"))
+		],
+		[
+			"a placeholder that had landed",
+			{ state: on(recreated()), at: "issueAt#2", args: { action: "placeholder_create" } },
+			(h) => answers(h, "issueAt", landedIssue("new-node", "placeholder"))
+		],
+		[
+			"a placeholder already gone",
+			{ state: on(recreated({ placeholders: ["ph-1"] })), at: "issueNodeById#1", args: { action: "placeholder_delete", node: "ph-1" } },
+			(h) => answers(h, "issueNodeById", undefined)
+		],
+		[
+			"an original already gone",
+			{
+				state: on(recreated({ movedOut: landed("rebuilt-pending") })),
+				at: "issueNodeById#1",
+				args: { action: "holding_delete", node: "node-1" }
+			},
+			(h) => {
+				answers(h, "issueNodeById", undefined);
+				h.store.appendArchive(
+					REPO,
+					{
+						originalNumber: 1,
+						nodeId: "node-1",
+						title: "t",
+						body: "b",
+						state: "open",
+						createdAt: iso(T0),
+						closedAt: null,
+						labels: [],
+						comments: [],
+						archivedAt: iso(T0)
+					},
+					{ scrubId: "scrub-1", oldId: 11 }
+				);
+			}
+		]
+	];
+
+	it.each(paths)("%s: nothing is saved in either chain once the session moved", async (_name, hold, setup) => {
+		const h = harness(twoChains(hold));
+		setup(h);
+		const gate = parkAt(h, hold.at);
+		const running = h.call(hold.args).catch((e: unknown) => (e as Error).message);
+		await gate.entered;
+		await h.call({ action: "session_close" });
+		setY(h, true);
+		const x = JSON.stringify(h.chainAt(11));
+		const y = JSON.stringify(h.chainAt(12));
+		gate.release();
+		expect(await running).toMatch(/nothing was saved here/);
+		expect(JSON.stringify(h.chainAt(12))).toBe(y);
+		expect(JSON.stringify(h.chainAt(11))).toBe(x);
+	});
+
+	const patch = (h: Harness, over: Record<string, unknown>): void => {
+		const state = h.readState();
+		const scrub = state.scrubs["scrub-1"]!;
+		const chains = scrub.chains.map((c) => (c.oldId === 11 ? ({ ...c, ...over } as ChainRecord) : c));
+		h.write({ ...state, scrubs: { ...state.scrubs, "scrub-1": { ...scrub, chains } } });
+	};
+
+	it("a chain halted during the call takes nothing more", async () => {
+		const h = harness(on(chainOf())());
+		const held = await h.start({ action: "settings_snapshot" }, "readSnapshot");
+		patch(h, { halt: { at: iso(T0), reason: "stopped by the test", kind: "squat" } });
+		const x = JSON.stringify(h.chain());
+		held.release("end");
+		await expect(held.running).rejects.toThrow(/the chain is halted: .*nothing was saved here/);
+		expect(JSON.stringify(h.chain())).toBe(x);
+	});
+
+	it("a refund never goes to a chain that replaced the one the call started on", async () => {
+		const h = harness(on(chainOf())());
+		const held = await h.start({ action: "settings_snapshot" }, "readSnapshot");
+		patch(h, { nonce: "nonce-new" });
+		const x = JSON.stringify(h.chain());
+		held.release("error");
+		await expect(held.running).rejects.toThrow(/the op is not refunded and nothing was saved/);
+		expect(JSON.stringify(h.chain())).toBe(x);
+	});
+
+	it("a reserve gives its chain back before it waits for the code's time step", async () => {
+		const h = harness(on(chainOf())());
+		const seen: number[] = [];
+		h.sleep.mockImplementation(async (ms: number) => {
+			seen.push(h.held());
+			h.clock.t += ms;
+		});
+		await h.call({ action: "reserve", kind: "delete", owner: "example-org", repo: "repo", session: "sess-1" });
+		expect(seen.at(-1)).toBe(0);
+	});
+});
+
+describe("a chain replaced while a lookup waits takes nothing (#440)", () => {
+	const attempted = () => chainOf({ delete: { attempted: iso(T0), confirmed: null } });
+	const gone = (h: Harness): void => {
+		h.mocks.identity.mockImplementation(async () => undefined as never);
+		h.mocks.ownerRepoList.mockImplementation(async () => []);
+	};
+	const pending = { "pending:node-3": { originalNumber: 3, resolution: "in-holding", createdAt: iso(T0) } };
+	const rows: Array<[string, ScrubState, string, Record<string, unknown>, (h: Harness) => void, RegExp]> = [
+		["abort's crash check", on(attempted())(), "ownerRepoList#1", { action: "abort" }, gone, /not recorded in it/],
+		[
+			"a reserve's crash check",
+			on(attempted())(),
+			"ownerRepoList#1",
+			{ action: "reserve", kind: "delete", owner: "example-org", repo: "repo", session: "sess-1" },
+			gone,
+			/vanished while the reserve ran/
+		],
+		[
+			"repo_delete's crash check",
+			on(attempted(), { reservation: deleteReservation() as never })(),
+			"ownerRepoList#1",
+			{ action: "repo_delete", reservationId: "r-1", session: "sess-1", otp: "123456" },
+			(h) => {
+				gone(h);
+				h.mocks.identity.mockImplementationOnce(async () => ({ id: 11, fullName: REPO, ownerType: "Organization" }));
+			},
+			/vanished while the delete was looked up/
+		],
+		[
+			"the adoption of a lost transfer",
+			on(chainOf({ movedOut: pending }))(),
+			"findTransferredIssue#1",
+			{ action: "abort" },
+			(h) => h.mocks.issueNodeById.mockImplementation(async () => undefined as never),
+			/not recorded in it/
+		],
+		[
+			"an open draw's snapshot",
+			stateOf([], { grants: [grant("grant-1", "open")] as never }),
+			"readSnapshot#1",
+			{ action: "batch_draw", ...drawArgs("grant-1") },
+			() => {},
+			/vanished while the snapshot ran/
+		]
+	];
+
+	it.each(rows)("%s", async (_name, seed, at, args, setup, refusal) => {
+		const h = harness(seed);
+		setup(h);
+		const gate = parkAt(h, at);
+		const running = h.call(args).catch((e: unknown) => (e as Error).message);
+		await gate.entered;
+		const state = h.readState();
+		const scrub = state.scrubs["scrub-1"]!;
+		const chains = scrub.chains.map((c) => (c.oldId === 11 ? ({ ...c, nonce: "nonce-new" } as ChainRecord) : c));
+		h.write({ ...state, scrubs: { ...state.scrubs, "scrub-1": { ...scrub, chains } } });
+		const x = JSON.stringify(h.chainAt(11));
+		gate.release();
+		expect(await running).toMatch(refusal);
+		expect(JSON.stringify(h.chainAt(11))).toBe(x);
 	});
 });
