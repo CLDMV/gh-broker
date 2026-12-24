@@ -193,6 +193,20 @@ The agent does the driving; three things stay with the user:
 2. **Give ONE code from the SCRUB authenticator entry**, only in reply to the call that asked for it, before the expiry the result shows. Each code is single-use and bound to that one reservation; a code from the main broker entry is refused. For a batch, read the whole numbered list first: one code approves the step for every repository on it, deletes included. If the numbers don't run from 1 to the count in the `END OF LIST` line, don't give a code.
 3. **Work the `manual.md` checklist** after the chain finishes (see below).
 
+### What happens to the code
+
+The call that uses a code does its checks first and checks the code last. Everything that can be read from the saved state is checked before the code: the reservation's expiry, its kind, the agent, the connection, the session name and the token, and the chain (its phase, halts and unresolved transfers). Then the reservation is saved as used, and only after that is the code checked. A refusal before the code costs nothing, and the reservation stays unless the refusal voids it. A refusal after the code says that the code was used, and its audit row carries the code's result.
+
+A reservation that has expired is refused before any read, and again inside the section that uses it. The text is `The reservation expired at <time>. The code was not checked. Reserve again.` The slot frees with the cooldown counted from the expiry. If the "used" mark can't be saved (a full disk, say), the code is not checked and the reservation is voided: `The approval could not be marked as used (<error>), so the code was not checked. Reserve again.`
+
+A call that has had its code accepted keeps its reservation until it ends, even when the reservation's expiry passes meanwhile. A repeated `session_open` is refused with "already spent" and clears the reservation, and the first call goes on and opens the chain if the slot is still empty and nobody ran `cancel`. If someone else has taken the slot, or the reservation was cancelled, the first call refuses.
+
+### How a delete is sent
+
+`repo_delete` and a batch draw of a delete send the DELETE the same way. The last reads come first: the repo's identity, the issue count, the highest issue number and the current name. If one of them fails or shows a change, nothing is recorded as sent, the one retry stays unused, and the refusal says so. Only then does one save check the chain again (its phase, halts and unresolved transfers, that `attempted` is what the call saw, the reservation or the grant) and write `attempted`. The DELETE goes out after that save. The retry is counted when a second DELETE is sent over an earlier attempt, not when it is reserved, so a reserve that is cancelled or refused leaves it alone.
+
+When the DELETE fails and the repo is still there, GitHub may still carry the request out. The refusal says so, names the time ten minutes after the attempt, and asks that the repo isn't deleted, renamed or transferred by hand before then. If GitHub clearly refused the request (404, 422, 429 or a rate-limit 403), the refusal says nothing is on its way. When the retry is used up, the way on is to delete the repo on GitHub and then reserve the delete, which confirms it. The confirming save clears the reservation only if it is still the call's own.
+
 The first lines of a `reserve` result are what survives a collapsed transcript: the kind, the repo, the reservation id, the session name (marked self-reported) and the expiry. Everything else — the full destruction set, the budgets, the phase — follows.
 
 A wiki or Pages site that exists is listed as `will be lost`.
