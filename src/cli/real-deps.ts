@@ -37,7 +37,7 @@ import { pinner, readOwnedFile, scanConfigFolders, sessionConfigFolders } from "
 import { tmuxPaneText, tmuxPanes, tmuxSend, tmuxSockets } from "./tmux.ts";
 import { WAIT_UNIT } from "./reconnect.ts";
 import { readSecretsFile, writeSecretsFile, dropSecretsEntry, referencedCredNames } from "./secret-store.ts";
-import { backendOf } from "../secrets.ts";
+import { backendOf, namedSecretsFile } from "../secrets.ts";
 import { resolveSecretsPath } from "../paths.ts";
 import { credFile, credNamesIn, credsDirOf } from "./cred-files.ts";
 import { guardedConfig, checkedSeedIo, configPlaceOf, withStoreLock } from "./store-lock.ts";
@@ -222,7 +222,7 @@ export function storeCredential(o: {
 	unchanged: () => void;
 }): "file" | "systemd-creds" {
 	const { config: cfg } = o;
-	const secrets = resolveSecretsPath(cfg.secrets?.path);
+	const secrets = resolveSecretsPath(namedSecretsFile(cfg)?.path);
 	const gid = requireGid(SVC);
 	// One place per run: read from it and write to it, and the write only compares before its rename.
 	const place = backendOf(cfg) === "file" ? resolveWriteTarget(secrets) : undefined;
@@ -377,7 +377,7 @@ export function realDeps(): CliDeps {
 		cantStart: (cfg) =>
 			cantStartFrom({
 				config: cfg,
-				paths: { secrets: resolveSecretsPath(cfg.secrets?.path), credsDir: credsDirOf(configPath()) },
+				paths: { secrets: resolveSecretsPath(namedSecretsFile(cfg)?.path), credsDir: credsDirOf(configPath()) },
 				decrypt: trySystemdCredDecrypt
 			}),
 		restart: restartService,

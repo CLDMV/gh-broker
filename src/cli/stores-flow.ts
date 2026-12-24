@@ -71,7 +71,7 @@ export interface SettleInput extends Pick<StatesInput, "deployed" | "earlier" | 
 	notText: (name: string) => string;
 }
 
-export interface Settled {
+interface Settled {
 	states: States;
 	seen: { secrets: string; creds: string };
 	/** What was carried out already. */
@@ -239,6 +239,7 @@ export async function settle(o: SettleInput): Promise<Settled> {
 		let encrypts = true;
 		let tested = false;
 		let askedForAll = false;
+		const block = o.config.secrets;
 		let why = "";
 		for (;;) {
 			const read = readStores({ paths: o.paths, used, decrypt: o.decrypt });
@@ -286,7 +287,7 @@ export async function settle(o: SettleInput): Promise<Settled> {
 				}
 				throw new Error(stopText(problemText(problem, st, o, why), problem.ways, st, o));
 			}
-			o.config.secrets = secretsBlock(st.store, o.config.secrets, o.deployed?.secrets?.path);
+			o.config.secrets = secretsBlock(st.store, block, o.deployed?.secrets);
 			// the last copy there is gone: the config doesn't keep the path any more
 			if (o.config.secrets.leftover && secretsAt(o.config.secrets.leftover) === "empty") delete o.config.secrets.leftover;
 			const appKey = st.credentials.find((e) => e.name === o.appKeyName && e.source === "to be typed");
@@ -449,8 +450,12 @@ export function dropEqualCopies(o: {
 		}
 		const old = config.secrets?.leftover;
 		if (old && secretsAt(old) === "empty") {
-			o.forget();
-			o.log(`  secrets.leftover is taken out of the config: nothing is left in ${old}.`);
+			try {
+				o.forget();
+				o.log(`  secrets.leftover is taken out of the config: nothing is left in ${old}.`);
+			} catch (err) {
+				o.log(`  note: secrets.leftover couldn't be taken out of the config (${(err as Error).message}). The next install does it.`);
+			}
 		}
 	} catch (err) {
 		o.log(`  note: not every equal copy was deleted (${(err as Error).message}). The next install does the rest.`);

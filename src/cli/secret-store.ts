@@ -37,6 +37,18 @@ export function writeSecretsFile(
 	writeFileFollowingLink(path, json, { mode, ...(gid !== undefined ? { uid, gid } : {}) }, io);
 }
 
+/** {@link writeSecretsFile}, giving back a folder sync that failed instead of printing it. */
+export function writeSecretsNoting(
+	path: string,
+	tokens: Record<string, string>,
+	owner: Parameters<typeof writeSecretsFile>[2],
+	io: FollowIo
+): string | undefined {
+	let failed: string | undefined;
+	writeSecretsFile(path, tokens, owner, { ...io, warn: (m) => void (failed = m) });
+	return failed;
+}
+
 /** What is at a secrets file's place. A file that can't be used counts as holding something. */
 export function secretsAt(path: string): "nothing" | "empty" | "something" {
 	try {

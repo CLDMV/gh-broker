@@ -42,6 +42,7 @@
  */
 import { readFileSync } from "node:fs";
 import { isThere } from "./exists.ts";
+import { namedSecretsFile } from "../secrets.ts";
 import type { AppConfig, MergeConfig, NpmConfig, OtpConfig, OwnerCreds, ScrubConfig, SecretsConfig, ToolRule } from "../types.ts";
 import type { GhcrConfig } from "../verbs/ghcr/config.ts";
 import type { InstallArgs } from "./install-args.ts";
@@ -344,23 +345,20 @@ export async function buildConfig({
 /**
  * The `secrets` block for the chosen provider. A `path` only belongs to the "file" provider, and
  * the loader refuses the combination, so refuse it here before any credential is written. The path the
- * deployed config already has (`deployedPath`) is kept as `leftover` with systemd-creds, and is the path
+ * deployed config has ({@link namedSecretsFile}) is kept as `leftover` with systemd-creds, and is the path
  * again with the file.
  */
 export function secretsBlock(
 	provider: "systemd-creds" | "file",
 	existing: SecretsConfig | undefined,
-	deployedPath?: string
+	deployed?: SecretsConfig
 ): SecretsConfig {
-	if (provider === "file") {
-		const path = existing?.path || existing?.leftover;
-		return { provider, ...(path ? { path } : {}) };
-	}
-	if (existing?.path && existing.path !== deployedPath) {
+	const path = existing?.path || namedSecretsFile({ secrets: deployed })?.path;
+	if (provider === "file") return { provider, ...(path ? { path } : {}) };
+	if (existing?.path && existing.path !== deployed?.path) {
 		throw new Error(`secrets.path (${existing.path}) is only used by the "file" provider — use --secrets-provider file, or drop the path`);
 	}
-	const leftover = existing?.path || existing?.leftover;
-	return { provider, ...(leftover ? { leftover } : {}) };
+	return { provider, ...(path ? { leftover: path } : {}) };
 }
 
 /** The decision the installer's npm step makes: the flags plus the saved config produce the

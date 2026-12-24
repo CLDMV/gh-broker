@@ -26,6 +26,19 @@ export function backendOf(config: { secrets?: Config["secrets"] | undefined } | 
 	return config?.secrets?.provider ?? "systemd-creds";
 }
 
+/**
+ * The secrets file a config itself names, and by which entry: `secrets.path`, else `secrets.leftover` while the
+ * config names systemd-creds. With the secrets file as the storage a leftover entry doesn't count.
+ */
+export function namedSecretsFile(
+	config: { secrets?: Config["secrets"] | undefined } | null | undefined
+): { key: "secrets.path" | "secrets.leftover"; path: string } | undefined {
+	const given = (path: unknown): path is string => typeof path === "string" && path !== "";
+	const { path, leftover } = config?.secrets ?? {};
+	if (given(path)) return { key: "secrets.path", path };
+	return backendOf(config) === "systemd-creds" && given(leftover) ? { key: "secrets.leftover", path: leftover } : undefined;
+}
+
 /** A stored value as it is used: one line end doesn't count, and what is empty then is no value. */
 export function tokenFrom(stored: string): string | undefined {
 	return stored.replace(/\r?\n$/, "") || undefined;

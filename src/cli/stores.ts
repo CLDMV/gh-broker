@@ -19,7 +19,7 @@
  * open; it reads nothing, asks nothing and prints nothing.
  */
 import { statSync } from "node:fs";
-import { backendOf, startCredNames, tokenFrom } from "../secrets.ts";
+import { backendOf, namedSecretsFile, startCredNames, tokenFrom } from "../secrets.ts";
 import type { Config } from "../types.ts";
 import type { ConfigLayer } from "./config-merge.ts";
 import { credFile, credNamesIn } from "./cred-files.ts";
@@ -140,7 +140,7 @@ export interface StatesInput {
 	encrypts: boolean;
 }
 
-export type Need = "required" | "key" | "optional" | "unused";
+type Need = "required" | "key" | "optional" | "unused";
 export type State = "C1" | "C1n" | "C2" | "C3" | "C4" | "C5" | "C6" | "C7" | "C8" | "C8m" | "C9" | "F1";
 export type Source = "given" | "answer" | "S" | "to be made" | "to be created" | "to be typed" | "none";
 
@@ -388,8 +388,8 @@ export function credentialStates(i: StatesInput): States {
 		problem("P4", store, elsewhere, true, entryName === undefined ? {} : { name: entryName });
 	const nothing = required.length > 0 && required.every((n) => !S.names.has(n) && i.given[n] === undefined);
 	// at a path the service doesn't read yet, nothing there is how it starts
-	// a secrets file the config only keeps as `leftover` isn't in use, and nothing there stops all the same
-	const fromLeftover = store === "file" && !i.moved && !!i.deployed?.secrets?.leftover;
+	// a secrets file the config only keeps as `leftover` isn't in use, and one that isn't there stops all the same
+	const fromLeftover = store === "file" && !i.moved && S.state === "gone" && namedSecretsFile(i.deployed)?.key === "secrets.leftover";
 	if (S.state === "damaged" || (nothing && (fromLeftover || (store === inUse && !(store === "file" && i.moved)))))
 		problem("P3", store, [...elsewhere, giving(store)]);
 	if (!i.encrypts && writes)

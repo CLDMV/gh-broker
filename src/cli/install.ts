@@ -69,7 +69,7 @@ import { readOperatorConfig, type ConfigLayer } from "./config-merge.ts";
 // Kept one name per line.
 // prettier-ignore
 import {
-	writeSecretsFile,
+	writeSecretsNoting,
 	readSecretsFile,
 } from "./secret-store.ts";
 import { parseArgs, type InstallArgs } from "./install-args.ts";
@@ -413,11 +413,6 @@ async function runInstall(argv: string[]): Promise<void> {
 	step("storing the credentials and the config");
 	const storeRun = { ...ready.run, configPlace };
 	let synced = false;
-	// after a move its values would replace what is stored, also a key made later
-	const again =
-		opts.secretsFile && ready.run.moving
-			? "From now on run the install without --secrets-file: its values would replace the stored ones."
-			: "";
 	try {
 		synced = await storeStep(storeRun, {
 			log,
@@ -449,21 +444,16 @@ async function runInstall(argv: string[]): Promise<void> {
 			writeDropin: (names) => writeCredsDropin(names, credsDir),
 			writeSecrets: (tokens) => {
 				const io: FollowIo = { place: secretsPlace! };
-				let failed: string | undefined;
-				io.warn = (m) => void (failed = m);
-				writeSecretsFile(paths.secrets, tokens, { gid: requireGid(SVC_GROUP) }, io);
-				return failed;
+				return writeSecretsNoting(paths.secrets, tokens, { gid: requireGid(SVC_GROUP) }, io);
 			},
 			readSecrets: () => readSecretsFile(paths.secrets),
 			removeDropin: () => removeCredsDropin(), // no systemd-creds delivery under the file provider
 			writeConfig: () => writeConfigFile(paths.config, merged, SVC_GROUP, { place: configPlace })
 		});
 	} catch (err) {
-		die(`${(err as Error).message}${ready.settledNote}${again && `\n${again}`}`);
+		die(`${(err as Error).message}${ready.settledNote}`);
 	}
-	if (again) log(`  ${again}`);
-
-	for (const note of ready.notes()) log(`  ${note}`);
+	if (ready.run.again) log(`  ${ready.run.again}`);
 
 	// --- validate with the real loader before deploying ---
 	step("validate config");
@@ -511,5 +501,5 @@ async function runInstall(argv: string[]): Promise<void> {
 		`\n✅ gh-broker installed. Manage agents with: sudo gh-broker agent add|remove|list|sync|reconnect, OTP with: sudo gh-broker otp status|unlock|rotate`
 	);
 	// Last, and only after a run that finished without an error: the old path, looked at once the new file is final.
-	for (const note of oldFileNotes()) log(`  ${note}`);
+	for (const note of [...ready.notes(), ...oldFileNotes()]) log(`  ${note}`);
 }

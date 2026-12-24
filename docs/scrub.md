@@ -155,7 +155,7 @@ Store it in the secrets backend under the name `scrub.credential` names. At a te
 
 ### The scrub OTP seed
 
-`sudo gh-broker otp setup --scrub` generates the second TOTP seed and stores it under the name `scrub.otpSeed` names. At a terminal the installer asks to make it when the config names it; for a script (`-y`), run this command before the install. It prints the entry once; the user adds it to their authenticator as a **SCRUB** entry, separate from the broker's main entry. Codes from the main entry are refused for every scrub action, and vice versa.
+`sudo gh-broker otp setup --scrub` generates the second TOTP seed and stores it under the name `scrub.otpSeed` names. A key that the deployed config already names and that is missing is asked about at a terminal, and for a script (`-y`) this command makes it before the install. A key that is new in a run is made by that run without a question. It prints the entry once; the user adds it to their authenticator as a **SCRUB** entry, separate from the broker's main entry. Codes from the main entry are refused for every scrub action, and vice versa.
 
 ---
 

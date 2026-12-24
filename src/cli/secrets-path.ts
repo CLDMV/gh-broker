@@ -22,6 +22,7 @@
  * it only says, at the very end of a successful install, what it sees there.
  */
 import { backendOf } from "../secrets.ts";
+import { namedSecretsFile } from "../secrets.ts";
 import type { SecretsConfig } from "../types.ts";
 import { readFileSync, statSync, type Stats } from "node:fs";
 import { dirname, isAbsolute, resolve } from "node:path";
@@ -165,8 +166,9 @@ export function checkServicePath(next: string, io: SecretsPathIo, policy: PathPo
 	}
 }
 
-function relativeStop(path: string, where: string): string {
-	return `secrets.path must be an absolute path, got "${path}". The service reads it as ${resolve("/", path)}. Write the full path in ${where}, then run this again.`;
+function relativeStop(path: string, where: string, key = "secrets.path"): string {
+	const read = key === "secrets.path" ? `The service reads it as ${resolve("/", path)}. ` : "";
+	return `${key} must be an absolute path, got "${path}". ${read}Write the full path in ${where}, then run this again.`;
 }
 
 function dotDotStop(path: string): string {
@@ -282,20 +284,16 @@ export function oldFileNote(old: string | undefined, next: string, io: SecretsPa
 }
 
 /**
- * The secrets path in force: the deployed config's own (`secrets.path`, else `secrets.leftover`), else the one
- * the daemon printed. The daemon prints the
+ * The secrets path in force: the deployed config's own ({@link namedSecretsFile}), else the one the daemon
+ * printed. The daemon prints the
  * default for a config its loader refuses, so the deployed config is asked first. A relative path in it stops the
  * run, whatever the run names: the service reads it from `/`, so nothing is looked at under the text as written.
  */
-export function secretsPathInForce(
-	current: { secrets?: { path?: string; leftover?: string } } | null,
-	printed: string,
-	configPath: string
-): string {
-	const own = current?.secrets?.path || current?.secrets?.leftover;
-	if (typeof own !== "string" || own === "") return printed;
-	if (!isAbsolute(own)) throw new Error(relativeStop(own, configPath));
-	return own;
+export function secretsPathInForce(current: Parameters<typeof namedSecretsFile>[0], printed: string, configPath: string): string {
+	const own = namedSecretsFile(current);
+	if (!own) return printed;
+	if (!isAbsolute(own.path)) throw new Error(relativeStop(own.path, configPath, own.key));
+	return own.path;
 }
 
 /**

@@ -21,6 +21,7 @@
  * `install.ts` and the tests call this same function.
  */
 import { realpathSync } from "node:fs";
+import { namedSecretsFile } from "../secrets.ts";
 import { installPlaces } from "./places.ts";
 import { namedSecretsPath, planInstallSecretsPath, secretsPathInForce } from "./secrets-path.ts";
 import { buildConfig, readDeployedConfig, planNpm, type ConfigLayer, type DeployConfig } from "./config-merge.ts";
@@ -166,7 +167,7 @@ async function checks(o: PreflightInput): Promise<Preflight> {
 	const inForce = paths.secrets;
 	const { next } = namedSecretsPath({ current, merged, printed: inForce, configPath: paths.config });
 	// the config still names that place and it holds something: another path would leave it unnamed
-	if (next !== inForce && current?.secrets?.leftover && secretsAt(inForce) === "something")
+	if (next !== inForce && namedSecretsFile(current)?.key === "secrets.leftover" && secretsAt(inForce) === "something")
 		throw new Error(
 			`secrets.leftover names ${inForce}, which holds something, and this run names ${next}. Leave out the new path (--secrets-path, or secrets.path in the --config file), or take secrets.leftover out of the config.`
 		);
@@ -229,6 +230,11 @@ async function checks(o: PreflightInput): Promise<Preflight> {
 	for (const e of states.credentials) if (e.source === "answer") values[e.name] = e.value!;
 	const inStorage = new Set(states.credentials.filter((e) => e.kept !== undefined || e.broken).map((e) => e.name));
 
+	const moving = states.inUse !== undefined && states.inUse !== provider ? states.inUse : undefined;
+	// after a move its values would replace what is stored, also a key made later
+	const again =
+		moving && opts.secretsFile ? "From now on run the install without --secrets-file: its values would replace the stored ones." : "";
+
 	return {
 		merged,
 		places: { current, inForce },
@@ -247,7 +253,8 @@ async function checks(o: PreflightInput): Promise<Preflight> {
 			paths: { config: paths.config, secrets: paths.secrets, credsDir },
 			seen: { config: seenConfig, ...seen },
 			used: needed,
-			moving: states.inUse !== undefined && states.inUse !== provider ? states.inUse : undefined,
+			moving,
+			...(again ? { again } : {}),
 			seedName: toMake(seedCredName(merged)),
 			scrubSeedName: toMake(scrubSeedCredName(merged)),
 			plan: {

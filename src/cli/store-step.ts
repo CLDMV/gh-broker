@@ -25,7 +25,7 @@ import { textIfThere } from "./exists.ts";
 import { credFile } from "./cred-files.ts";
 
 /** Where the config and the two storages are. */
-export interface StorePaths {
+interface StorePaths {
 	config: string;
 	secrets: string;
 	credsDir: string;
@@ -75,7 +75,7 @@ export function credsSignature(credsDir: string, names: string[]): string {
 }
 
 /** What changed since `before`, or undefined. */
-export function changedSince(before: Seen, paths: StorePaths, names: string[]): string | undefined {
+function changedSince(before: Seen, paths: StorePaths, names: string[]): string | undefined {
 	if (configChanged(paths.config, before.config, configText)) return `the config ${paths.config}`;
 	if (secretsSignature(paths.secrets) !== before.secrets) return `the secrets file ${paths.secrets}`;
 	if (credsSignature(paths.credsDir, names) !== before.creds) return `the credentials folder ${paths.credsDir}`;
@@ -102,6 +102,8 @@ export interface StoreRun {
 		"needed" | "optional" | "cliSecrets" | "imported" | "env" | "existingFile" | "mints" | "appKeyName" | "nonInteractive"
 	>;
 	/** Whether a `.cred` of this name is there. */
+	/** What a run that has written the config says about its own line, on success and after a later failure. */
+	again?: string;
 	credExists: (name: string) => boolean;
 }
 
@@ -216,7 +218,7 @@ export async function storeStep(run: StoreRun, io: StoreEffects): Promise<boolea
 		return synced;
 	} catch (err) {
 		const named = err instanceof Changed || err instanceof StoreBusy || err instanceof StoreLockLost;
-		if (!named && keys.length + written.length + minted.length === 0) throw err;
+		if (!named && !configured && keys.length + written.length + minted.length === 0) throw err;
 		const soFar = written.join(", ") || "nothing";
 		const text =
 			err instanceof StoreLockLost
@@ -232,6 +234,7 @@ export async function storeStep(run: StoreRun, io: StoreEffects): Promise<boolea
 			);
 		if (minted.some((name) => !written.includes(name)))
 			text.push("The npm token created in this run isn't stored; revoke it in your npm account's Access Tokens settings.");
+		if (configured && run.again) text.push(run.again);
 		throw new Error(text.join(" "), { cause: err });
 	}
 }
