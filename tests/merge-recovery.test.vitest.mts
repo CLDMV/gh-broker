@@ -23,6 +23,7 @@
  */
 
 import { describe, it, expect, vi, beforeEach } from "vitest";
+import { answerWith, noAnswer, realError } from "./scrub-real-errors.mjs";
 
 const { requestMock } = vi.hoisted(() => ({ requestMock: vi.fn() }));
 vi.mock("@octokit/core", () => ({
@@ -147,8 +148,9 @@ describe("merge_pull_request recovery", () => {
 
 	it("a check-suite read that got no answer (Octokit's own 500) never says HTTP 500", async () => {
 		const forward = vi.fn().mockResolvedValue(errorResult(TEXT_502));
+		const silent = await noAnswer();
 		pollMergesAt(() => {
-			throw Object.assign(new Error("fetch failed"), { status: 500 });
+			throw silent;
 		});
 		const out = await mergePullRequestWithRecovery(forward, newClient, ARGS, undefined, FAST);
 		const parsed = JSON.parse((out.content[0] as { text: string }).text);
@@ -159,8 +161,9 @@ describe("merge_pull_request recovery", () => {
 
 	it("a check-suite read answered with a real 500 says HTTP 500", async () => {
 		const forward = vi.fn().mockResolvedValue(errorResult(TEXT_502));
+		const answered = await realError(answerWith(500));
 		pollMergesAt(() => {
-			throw Object.assign(new Error("server error"), { status: 500, response: { status: 500, headers: {}, url: "", data: {} } });
+			throw answered;
 		});
 		const out = await mergePullRequestWithRecovery(forward, newClient, ARGS, undefined, FAST);
 		const parsed = JSON.parse((out.content[0] as { text: string }).text);
