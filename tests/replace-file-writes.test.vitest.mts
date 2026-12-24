@@ -87,8 +87,11 @@ afterAll(() => rmSync(ROOT, { recursive: true, force: true }));
 const ME = process.getuid?.() ?? 0;
 const MY_GROUP = execFileSync("id", ["-gn"], { encoding: "utf8" }).trim();
 const MY_GID = process.getgid?.() ?? 0;
-/** Only this process's own uid counts as root's here: the tests run as a normal user. */
-const own = { trustedUid: ME };
+/**
+ * The tests run as a normal user: this process's own uid counts as root's, and the change of owner
+ * (which needs root) is a stand-in, so a failure in a row is the one the row names and not an EPERM.
+ */
+const own = { trustedUid: ME, fchown: (): void => {} };
 
 let dir = "";
 beforeEach(() => {
@@ -104,18 +107,18 @@ const OLD = '{\n\t"old": "OLD-TOKEN-1"\n}\n';
 
 describe("a failed write leaves the old file and no temp file", () => {
 	it.each([
-		["a write that makes no progress", "zero"],
-		["a full disk", "enospc"],
-		["an fsync that fails", "fsync"],
-		["a rename that fails", "rename"]
-	] as const)("%s", (_name, kind) => {
+		["a write that makes no progress", "zero", /a write made no progress/],
+		["a full disk", "enospc", /ENOSPC/],
+		["an fsync that fails", "fsync", /EIO/],
+		["a rename that fails", "rename", /EXDEV/]
+	] as const)("%s", (_name, kind, reason) => {
 		const secrets = join(dir, "secrets.json");
 		const config = join(dir, "config.json");
 		writeFileSync(secrets, OLD);
 		writeFileSync(config, OLD);
 		mode.kind = kind;
-		expect(() => writeSecretsFile(secrets, { fresh: "NEW-TOKEN" }, { gid: MY_GID }, own)).toThrow();
-		expect(() => writeConfigFile(config, { fresh: 1 }, MY_GROUP, own)).toThrow();
+		expect(() => writeSecretsFile(secrets, { fresh: "NEW-TOKEN" }, { gid: MY_GID }, own)).toThrow(reason);
+		expect(() => writeConfigFile(config, { fresh: 1 }, MY_GROUP, own)).toThrow(reason);
 		expect(readFileSync(secrets, "utf8")).toBe(OLD);
 		expect(readFileSync(config, "utf8")).toBe(OLD);
 		expect(files()).toEqual(["config.json", "secrets.json"]);
