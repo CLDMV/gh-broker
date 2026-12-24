@@ -13,7 +13,7 @@
  *
  */
 
-/** A drawn delete or ack is not used up when its session runs out while the draw reads (#449). */
+/** A drawn delete or ack is not used up when its session runs out or is closed while the draw reads (#449). */
 
 import { afterAll, describe, expect, it, vi } from "vitest";
 import { READ_SET, T0, chainFixture, cleanHarnessDirs, grantFixture, harness } from "./scrub-batch-harness.mts";
@@ -41,16 +41,52 @@ const steps = [
 	}
 ] as const;
 
-describe("a draw whose session runs out during its reads", () => {
-	it.each(steps)("$step: refuses, and the item stays ready", async ({ grant, chain, read, answer }) => {
+const WAY_ON = /has no live session anymore — nothing was drawn and the item stays ready\. Open a continuation session first/;
+
+/** A continuation on the chain: its reserve, then its session_open. */
+const reopen = async (h: ReturnType<typeof harness>) => {
+	const reserved = (await h.call({
+		action: "reserve",
+		kind: "open",
+		owner: "example-org",
+		repo: "repo",
+		session: "sess-2",
+		scrubToken: "tok-1",
+		scrubId: "scrub-1",
+		budgets: { transfersOut: 5 },
+		continuation: true
+	})) as { detail: { reservation: { id: string } } };
+	await h.call({
+		action: "session_open",
+		reservationId: reserved.detail.reservation.id,
+		otp: "123456",
+		session: "sess-2",
+		scrubToken: "tok-1"
+	});
+};
+
+const ways = [
+	{ how: "runs out", end: async (h: ReturnType<typeof harness>) => void (h.clock.t = LATER) },
+	{ how: "is closed", end: async (h: ReturnType<typeof harness>) => void (await h.call({ action: "session_close", scrubToken: "tok-1" })) }
+];
+
+const cases = steps.flatMap((step) => ways.map((way) => ({ ...step, ...way })));
+
+describe("a draw whose session ends during its reads", () => {
+	it.each(cases)("$step, the session $how: refused, continuation, drawn", async ({ grant, chain, read, answer, end }) => {
 		const h = harness({ chains: [chain], grants: [grant] });
-		(h.github[read] as ReturnType<typeof vi.fn>).mockImplementation(async () => {
-			h.clock.t = LATER;
+		const mock = h.github[read] as ReturnType<typeof vi.fn>;
+		mock.mockImplementation(async () => answer);
+		mock.mockImplementationOnce(async () => {
+			await end(h);
 			return answer;
 		});
-		await expect(h.call(draw)).rejects.toThrow(/has no live session anymore — the item is not drawn/);
+		await expect(h.call(draw)).rejects.toThrow(WAY_ON);
 		expect(h.readState().grants![0]!.items[0]!.status).toBe("ready");
-		expect(h.readState().scrubs["scrub-1"]!.chains[0]!.npmAck).toEqual(chain["npmAck"]);
+		expect(h.readState().scrubs["scrub-1"]!.chains[0]!.halt).toBeNull();
 		expect(h.github.repoDelete).not.toHaveBeenCalled();
+		await reopen(h);
+		await expect(h.call(draw)).resolves.toBeTruthy();
+		expect(h.readState().grants![0]!.items[0]!.status).toBe("drawn");
 	});
 });
