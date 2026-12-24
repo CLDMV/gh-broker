@@ -134,7 +134,7 @@ describe("retire waits 10 minutes for a request that may still be on its way", (
 		const r = rig(chainFixture({ delete: { attempted: sent, confirmed: null }, deleteSent: [sent] }));
 		const before = r.bytes();
 		await expect(scrubCommand("retire", [REPO], r.config, r.deps)).rejects.toThrow(
-			`A delete of ${REPO} was sent at ${sent} and got no answer. Run this again after ${iso(T0 - MINUTE + 10 * MINUTE)}. Nothing was changed.`
+			`A delete of ${REPO} was sent at ${sent} and GitHub didn't confirm it. Run this again after ${iso(T0 - MINUTE + 10 * MINUTE)}. Nothing was changed.`
 		);
 		expect(r.bytes().equals(before)).toBe(true);
 	});
@@ -152,7 +152,7 @@ describe("retire waits 10 minutes for a request that may still be on its way", (
 	it("refuses while a transfer's entry is younger than 10 minutes", async () => {
 		const r = rig(chainFixture({ transfers: { "node-9": iso(T0 - MINUTE) } }));
 		await expect(scrubCommand("retire", [REPO], r.config, r.deps)).rejects.toThrow(
-			/A transfer was sent at .* and got no answer\. Run this again after /
+			/A transfer of .* was sent at .* and got no answer\. It can still arrive\. Run this again after /
 		);
 	});
 });
@@ -275,5 +275,49 @@ describe("40: retire at 9:59 and at 10:00", () => {
 		const r = rig(chainFixture(over(iso(T0 - 10 * MINUTE))));
 		expect(await scrubCommand("retire", [REPO], r.config, r.deps)).toBe(0);
 		expect(r.chainNow().phase).toBe("aborted");
+	});
+});
+
+describe("resolve <chain> delete on a chain that has only its snapshot", () => {
+	const sent = iso(T0 - 48 * HOUR);
+	const taken = () =>
+		chainFixture({ phase: "snapshotted", movedOut: {}, delete: { attempted: null, confirmed: null }, deleteSent: [sent] });
+
+	it("releases the entry it took over while the repo is there", async () => {
+		const r = rig(taken());
+		expect(await scrubCommand("resolve", [REPO, "delete"], r.config, r.deps)).toBe(0);
+		expect(r.chainNow().deleteCleared).toBeDefined();
+	});
+
+	it("with the repo gone, says an earlier scrub's delete finished and changes nothing", async () => {
+		const r = rig(taken(), null);
+		const before = r.bytes();
+		await expect(scrubCommand("resolve", [REPO, "delete"], r.config, r.deps)).rejects.toThrow(
+			/a delete that an earlier scrub of it sent at .* has finished\..* Nothing was changed\.$/
+		);
+		expect(r.bytes().equals(before)).toBe(true);
+	});
+});
+
+describe("reset says what it forgets", () => {
+	it("warns about an open DELETE and an open transfer", async () => {
+		const sent = iso(T0 - MINUTE);
+		const r = rig(chainFixture({ deleteSent: [sent], transfers: { "node-1": sent } }));
+		expect(await scrubCommand("reset", [], r.config, r.deps)).toBe(0);
+		const text = r.logs.join("\n");
+		expect(text).toContain(`Warning: a delete of ${REPO} was sent at ${sent} and GitHub didn't confirm it.`);
+		expect(text).toContain(`Warning: a transfer of an issue of ${REPO} was sent at ${sent} and got no answer.`);
+	});
+});
+
+describe("the audit log to look at after a delete taken over from an earlier scrub", () => {
+	it("doesn't ask for exactly one entry", async () => {
+		const sent = iso(T0 - 48 * HOUR);
+		const confirmed = iso(T0 - 24 * HOUR);
+		const r = rig(chainFixture({ phase: "deleted", delete: { attempted: confirmed, confirmed }, deleteSent: [sent] }), null);
+		expect(await scrubCommand("resolve", [REPO, "delete"], r.config, r.deps)).toBe(0);
+		const text = r.logs.join("\n");
+		expect(text).not.toContain("exactly once");
+		expect(text).toContain(`since ${sent}`);
 	});
 });

@@ -440,7 +440,7 @@ describe("settings_restore", () => {
 			]),
 			{
 				addTeam: vi.fn(async () => {
-					throw Object.assign(new Error("Not Found"), { status: 404 });
+					throw Object.assign(new Error("Not Found"), { status: 404, response: { status: 404 } });
 				})
 			}
 		);
@@ -788,13 +788,13 @@ describe("settings_restore", () => {
 			{
 				// The default_branch PATCH 422s, a label create fails, a collaborator 403s.
 				setDefaultBranch: vi.fn(async () => {
-					throw Object.assign(new Error("bad ref"), { status: 422 });
+					throw Object.assign(new Error("bad ref"), { status: 422, response: { status: 422 } });
 				}),
 				createLabel: vi.fn(async () => {
 					throw Object.assign(new Error("boom"), { status: 500 });
 				}),
 				addCollaborator: vi.fn(async () => {
-					throw Object.assign(new Error("forbidden"), { status: 403 });
+					throw Object.assign(new Error("forbidden"), { status: 403, response: { status: 403 } });
 				})
 			}
 		);
@@ -879,7 +879,7 @@ describe("settings_restore", () => {
 			]),
 			{
 				setSelectedActions: vi.fn(async () => {
-					throw Object.assign(new Error("bad patterns"), { status: 422 });
+					throw Object.assign(new Error("bad patterns"), { status: 422, response: { status: 422 } });
 				})
 			}
 		);
@@ -1037,7 +1037,7 @@ describe("settings_restore", () => {
 		});
 		const h = harness(scrubFixture([chain(mkChain())]), {
 			createLabel: vi.fn(async () => {
-				throw Object.assign(new Error("forbidden"), { status: 403 });
+				throw Object.assign(new Error("forbidden"), { status: 403, response: { status: 403 } });
 			})
 		});
 		await h.call(actionArgs({ action: "settings_restore", kinds: ["labels"] }));
@@ -1097,7 +1097,7 @@ describe("settings_restore", () => {
 			]),
 			{
 				createEnvironment: vi.fn(async () => {
-					throw Object.assign(new Error("bad body"), { status: 422 });
+					throw Object.assign(new Error("bad body"), { status: 422, response: { status: 422 } });
 				})
 			}
 		);
@@ -1242,7 +1242,7 @@ describe("settings_restore", () => {
 			]),
 			{
 				setActionsPermissions: vi.fn(async () => {
-					throw Object.assign(new Error("org policy"), { status: 403 });
+					throw Object.assign(new Error("org policy"), { status: 403, response: { status: 403 } });
 				})
 			}
 		);
@@ -1265,7 +1265,7 @@ describe("settings_restore", () => {
 			]),
 			{
 				setActionsPermissions: vi.fn(async () => {
-					throw Object.assign(new Error("not found"), { status: 404 });
+					throw Object.assign(new Error("not found"), { status: 404, response: { status: 404 } });
 				})
 			}
 		);
@@ -1281,7 +1281,7 @@ describe("secret_access", () => {
 	it("grants PER ITEM on the family's own route; a gone secret is done and manual", async () => {
 		const h = harness(scrubFixture([chain()]), {
 			grantOrgSecretRepo: vi.fn(async (_o: string, _kind: string, name: string) => {
-				if (name === "ORG_VAR") throw Object.assign(new Error("Not Found"), { status: 404 });
+				if (name === "ORG_VAR") throw Object.assign(new Error("Not Found"), { status: 404, response: { status: 404 } });
 			})
 		});
 		const out = (await h.call(actionArgs({ action: "secret_access" }))) as { granted: number; gone: number };
