@@ -126,6 +126,7 @@ async function main(): Promise<void> {
 	// it applies only when the harness arms GH_BROKER_SCRUB_TEST_HOOKS, which the
 	// installed service never sets; production keeps api.github.com whatever the
 	// environment carries.
+	// The bound on each of the scrub service's GitHub calls.
 	const scrubApiBaseUrl = testHooksEnabled() ? process.env.GH_BROKER_SCRUB_API_BASE_URL : undefined;
 	const scrubOctokit = (scrub: NonNullable<typeof config.scrub>): Octokit =>
 		new Octokit({ auth: secrets.resolve(scrub.credential), ...(scrubApiBaseUrl ? { baseUrl: scrubApiBaseUrl } : {}) });

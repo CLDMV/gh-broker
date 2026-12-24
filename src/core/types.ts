@@ -156,7 +156,7 @@ export interface ScrubConfig {
 	credential: string;
 	/** Credential reference (e.g. "cred:scrub-otp-seed") for the separate scrub TOTP seed. */
 	otpSeed: string;
-	/** A token of its own for reading packages (#390). Nothing reads it yet. */
+	/** A token of its own for reading packages (#390). */
 	packages?: { credential: string };
 	/** The holding repo (owner/name) the issues move through. Required. */
 	holdingRepo: string;
