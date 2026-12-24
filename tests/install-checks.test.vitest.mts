@@ -22,12 +22,14 @@ import { chmodSync, existsSync, mkdirSync, readFileSync, symlinkSync, writeFileS
 import { join } from "node:path";
 import { parseArgs } from "../src/cli/install-args.ts";
 import { commandWith, UNCHANGED } from "../src/cli/preflight.ts";
+import { storeStep } from "../src/cli/store-step.ts";
 import {
 	GID,
 	ME,
 	check,
 	deploy,
 	drop,
+	effects,
 	example,
 	putCred,
 	putSecrets,
@@ -254,7 +256,7 @@ describe("what the checks hand on", () => {
 		expect(ready.places.config).toBe(w.config);
 		expect(ready.places.secrets).toBe(w.secrets);
 		expect(ready.places.toBeMade).toBe(w.etc);
-		expect(ready.run.seen).toEqual({ config: undefined, secrets: "missing", creds: "" });
+		expect(ready.run.seen).toEqual({ config: undefined, secrets: "missing", creds: "acme-read=missing\nacme-write=missing" });
 	});
 
 	it("typed values are asked for here and handed on; keys are only named", async () => {
@@ -297,6 +299,19 @@ describe("what the checks hand on", () => {
 		const ready = await check(w, ["-y"]);
 		expect(ready.run.paths.secrets).toBe(own);
 		expect(ready.places.secrets).toBe(own);
+	});
+
+	it("a .cred the config doesn't use and that can't be looked at doesn't stop the run", async () => {
+		const w = at();
+		deploy(w, { secrets: { provider: "systemd-creds" } });
+		putCred(w, "acme-read", "R");
+		putCred(w, "acme-write", "W");
+		const unused = join(w.creds, "unused.cred");
+		symlinkSync(unused, unused);
+		const ready = await check(w, ["-y"]);
+		expect(ready.run.seen.creds).not.toContain("unused");
+		await storeStep(ready.run, effects(w, ready));
+		expect(readFileSync(join(w.creds, "acme-read.cred"), "utf8")).toBe("R");
 	});
 
 	it("the deployed config is kept as the text it was", async () => {
