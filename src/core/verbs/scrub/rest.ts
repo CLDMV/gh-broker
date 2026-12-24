@@ -99,6 +99,15 @@ export function errStatus(err: unknown): number | undefined {
 	return err.status;
 }
 
+/**
+ * The status of an answer GitHub really gave: only an error that carries `response` has one. Octokit gives its own
+ * network errors and timeouts status 500 without a `response`, and those are no answer.
+ */
+export function answerStatus(err: unknown): number | undefined {
+	if (!isRecord(err) || !isRecord(err.response) || typeof err.response.status !== "number") return undefined;
+	return err.response.status;
+}
+
 /** Checked reads over GraphQL data: every accessor validates at runtime and THROWS on a
  * missing or mistyped field. The single checked narrowing (typeof object → a string-key
  * map) sits right after its own check, in gqlObject — nothing else casts. */
