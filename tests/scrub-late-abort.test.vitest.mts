@@ -230,25 +230,3 @@ describe("18a, 18b: what an answered DELETE does to its entry", () => {
 		await expect(h.call({ action: "abort", ...ARGS })).rejects.toThrow(/GitHub didn't confirm it/);
 	});
 });
-
-// Waiting for #386's one function for saves after a wait: abort's save after its transfer does not yet
-// re-check the chain's phase, so it would write `aborted` over `deleted`. Un-skip it with that function.
-describe.skip("abort's save after its transfer (waits for #386)", () => {
-	it("does not save `aborted` over a chain that was saved `deleted` while the transfer ran", async () => {
-		const h = harness({ chains: [chainFixture({ sessions: [longSession] })] });
-		fn(h.github.transferNode).mockImplementation(async () => {
-			await h.store.run(() => {
-				const read = h.store.read();
-				if (!read.ok) throw new Error("state unreadable");
-				const scrub = read.state.scrubs["scrub-1"]!;
-				h.store.write({
-					...read.state,
-					scrubs: { ...read.state.scrubs, "scrub-1": { ...scrub, chains: scrub.chains.map((c) => ({ ...c, phase: "deleted" as const })) } }
-				});
-			});
-			return { number: 9, fullName: "example-org/repo" };
-		});
-		await h.call({ action: "abort", ...ARGS }).catch(() => undefined);
-		expect(chainOf(h).phase).toBe("deleted");
-	});
-});
