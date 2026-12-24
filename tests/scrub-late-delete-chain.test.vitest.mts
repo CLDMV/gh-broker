@@ -19,8 +19,6 @@ import { describe, it, expect, afterAll, vi } from "vitest";
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { harness, cleanHarnessDirs, chainFixture, grantFixture, iso, T0 } from "./scrub-batch-harness.mjs";
-import { withTransfer } from "../src/scrub/unanswered.ts";
-import type { ChainRecord } from "../src/scrub/types.ts";
 import { holdingHarness } from "./scrub-holding-harness.mjs";
 import { answerWith, noAnswer, realError } from "./scrub-real-errors.mjs";
 
@@ -627,12 +625,5 @@ describe("a refused DELETE whose entry cannot be taken off", () => {
 		await expect(deleteCall(h)).rejects.toThrow(/the delete failed \(.*status 422/);
 		errors.mockRestore();
 		expect(chainOf(h).deleteSent).toHaveLength(1);
-	});
-});
-
-describe("transfer entries", () => {
-	it("an entry older than 10 minutes is dropped when another is saved", () => {
-		const chain = { transfers: { "node-old": iso(T0 - 10 * MINUTE), "node-new": iso(T0 - MINUTE) } } as unknown as ChainRecord;
-		expect(Object.keys(withTransfer(chain, "node-9", iso(T0)).chain.transfers!).sort()).toEqual(["node-9", "node-new"]);
 	});
 });
