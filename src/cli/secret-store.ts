@@ -40,9 +40,13 @@ export function writeSecretsFile(
 /** One name out of the secrets file: read from and written to one place. The last one leaves `{}`. */
 export function dropSecretsEntry(path: string, name: string, { gid }: { gid: number }, io: FollowIo = {}): void {
 	const place = resolveWriteTarget(path, io.trustedUid);
-	const tokens = readSecretsFile(place);
-	delete tokens[name];
-	writeSecretsFile(path, tokens, { gid }, { ...io, place });
+	// every entry is read, so that none goes with the write
+	const entries = secretsEntries(place);
+	if (entries === undefined) return;
+	delete entries[name];
+	if (Object.values(entries).some((value) => typeof value !== "string"))
+		throw new Error(`an entry of ${path} isn't a text; the file is left as it is.`);
+	writeSecretsFile(path, entries as Record<string, string>, { gid }, { ...io, place });
 }
 
 /**

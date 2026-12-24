@@ -116,7 +116,8 @@ export interface StoreEffects {
 	syncCreds: () => string | undefined;
 	readCred: (name: string) => string | null | undefined;
 	writeDropin: (names: string[]) => void;
-	writeSecrets: (tokens: Record<string, string>) => void;
+	/** Returns what went wrong with the sync, to be told. */
+	writeSecrets: (tokens: Record<string, string>) => string | undefined | void;
 	readSecrets: () => Record<string, string>;
 	removeDropin: () => void;
 	writeConfig: () => void;
@@ -190,7 +191,9 @@ export async function storeStep(run: StoreRun, io: StoreEffects): Promise<boolea
 					io.writeDropin(stored);
 				} else {
 					check();
-					io.writeSecrets(tokens);
+					const failed = io.writeSecrets(tokens);
+					synced = !failed;
+					if (failed) io.log(`  ${failed}`);
 					written.push(...Object.keys(tokens));
 					const back = io.readSecrets();
 					for (const [name, value] of Object.entries(tokens))

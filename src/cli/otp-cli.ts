@@ -24,7 +24,7 @@ import type { Group } from "./agents.ts";
 import type { StateReading } from "./otp.ts";
 import { parseOtpOptions, stepOtp } from "@cldmv/lib-otp";
 import {
-	storedAnyway,
+	SeedStoredError,
 	DEFAULT_STATE_PATH,
 	DEFAULT_MAX_FAILURES,
 	DEFAULT_MAX_LOCKOUTS,
@@ -284,7 +284,7 @@ async function rotate(config: ConfigLayer, d: OtpDeps): Promise<number> {
 	try {
 		d.storeSeed(config, name, seed);
 	} catch (err) {
-		if (storedAnyway(err)) throw new Error(seedStored("seed", (err as Error).message, "rotate"), { cause: err });
+		if (err instanceof SeedStoredError) throw new Error(seedStored("seed", err.message, "rotate"), { cause: err });
 		throw new Error(
 			`storing the new seed failed (${(err as Error).message}); the key above is not in use and the old seed is still the stored one. Nothing was restarted; run "sudo gh-broker otp rotate" again`,
 			{ cause: err }
@@ -320,7 +320,7 @@ async function setup(config: ConfigLayer, rest: string[], d: OtpDeps): Promise<n
 	try {
 		d.storeSeed(config, name, seed);
 	} catch (err) {
-		if (storedAnyway(err)) throw new Error(seedStored("SCRUB seed", (err as Error).message, "setup --scrub"), { cause: err });
+		if (err instanceof SeedStoredError) throw new Error(seedStored("SCRUB seed", err.message, "setup --scrub"), { cause: err });
 		throw new Error(
 			`storing the new SCRUB seed failed (${(err as Error).message}); the key above is not in use and the old seed is still the stored one. Nothing was restarted; run "sudo gh-broker otp setup --scrub" again`,
 			{ cause: err }

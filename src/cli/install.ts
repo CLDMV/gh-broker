@@ -77,7 +77,7 @@ import { SCRUB_ENTRY, showSeed, writeFileAtomic } from "./otp.ts";
 import { isThere } from "./exists.ts";
 import { preflight, checkPlaces, UNCHANGED, type Backend, type Preflight } from "./preflight.ts";
 import { storeStep } from "./store-step.ts";
-import { removeLeftoverTemps, syncDirSync } from "../write-all.ts";
+import { removeLeftoverTemps, syncDirSync, type FollowIo } from "../write-all.ts";
 import { createNpmToken } from "./npm-setup.ts";
 import { hostname } from "node:os";
 import {
@@ -434,7 +434,13 @@ async function runInstall(argv: string[]): Promise<void> {
 			syncCreds: () => syncDirSync(credsDir),
 			readCred: (name) => trySystemdCredDecrypt(name, credFile(credsDir, name)),
 			writeDropin: (names) => writeCredsDropin(names, credsDir),
-			writeSecrets: (tokens) => writeSecretsFile(paths.secrets, tokens, { gid: requireGid(SVC_GROUP) }, { place: secretsPlace! }),
+			writeSecrets: (tokens) => {
+				const io: FollowIo = { place: secretsPlace! };
+				let failed: string | undefined;
+				io.warn = (m) => void (failed = m);
+				writeSecretsFile(paths.secrets, tokens, { gid: requireGid(SVC_GROUP) }, io);
+				return failed;
+			},
 			readSecrets: () => readSecretsFile(paths.secrets),
 			removeDropin: () => removeCredsDropin(), // no systemd-creds delivery under the file provider
 			writeConfig: () => writeConfigFile(paths.config, merged, SVC_GROUP, { place: configPlace })
@@ -475,12 +481,17 @@ async function runInstall(argv: string[]): Promise<void> {
 	for (const name of agents) if (!(await smokeAgent(name, merged, dep))) smokeFailed = true;
 	if (smokeFailed) die("smoke test failed (see above)");
 
-	// Only now, with the service seen to work, and only what is equal to what it uses.
-	if (synced) {
+	// Only now, with the service seen to work, and only what is equal to what it uses. With no agent
+	// there was no smoke test, so the service has to be running.
+	if (synced && (agents.length > 0 || serviceActive() === "active")) {
 		// A crashed write leaves temp files beside the secrets file; with systemd-creds as storage they go.
-		if (ready.run.provider === "systemd-creds" && secretsPlace !== undefined) removeLeftoverTemps(paths.secrets, 0, secretsPlace);
+		try {
+			if (ready.run.provider === "systemd-creds" && secretsPlace !== undefined) removeLeftoverTemps(paths.secrets, 0, secretsPlace);
+		} catch (err) {
+			log(`  note: temp files beside ${paths.secrets} couldn't be looked for (${(err as Error).message}).`);
+		}
 		ready.dropCopies();
-	}
+	} else if (synced) log("  note: the service isn't active, so no copy was deleted. Run the install again once it is.");
 
 	log(
 		`\n✅ gh-broker installed. Manage agents with: sudo gh-broker agent add|remove|list|sync|reconnect, OTP with: sudo gh-broker otp status|unlock|rotate`

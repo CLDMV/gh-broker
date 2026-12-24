@@ -358,7 +358,9 @@ export function credentialStates(i: StatesInput): States {
 			const [a, b] = [value(where, n), value(from, n)];
 			return a !== undefined && b !== undefined && !sameValue(a, b);
 		};
-		const otherFile = from === "file" && give.every(inOtherFile) && !(where === inUse && used.some(differs));
+		// the run stops at a used name in that file that isn't a text
+		const stopsThere = (n: string): boolean => i.stores[from].names.get(n)?.state === "not-text";
+		const otherFile = from === "file" && give.every(inOtherFile) && !used.some(stopsThere) && !(where === inUse && used.some(differs));
 		return { use: where, give, otherFile, menu: false, line: true };
 	};
 	const named = (use: Backend | undefined, menu: boolean, line: boolean): Way => ({ use, give: [], otherFile: false, menu, line });
@@ -366,7 +368,10 @@ export function credentialStates(i: StatesInput): States {
 	const unnamed =
 		i.named !== undefined && inUse !== undefined && inUse !== i.named && goes(inUse, undefined) ? [named(undefined, false, true)] : [];
 
-	const writes = store === "systemd-creds" && credentials.some((e) => e.has && e.source !== "S");
+	// a needed token or key that still waits for an answer will be written too
+	const writes =
+		store === "systemd-creds" &&
+		(credentials.some((e) => e.has && e.source !== "S") || credentials.some((e) => !e.has && (e.state === "C3" || e.state === "C5")));
 
 	const problems: Problem[] = [];
 	const problem = (id: Problem["id"], at: Backend, ways: Way[], stops = true, extra: { reason?: string; name?: string } = {}): void =>

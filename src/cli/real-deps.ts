@@ -264,6 +264,8 @@ export function dropCredential(o: {
 	secrets: string;
 	configPath: string;
 	unchanged: () => void;
+	/** The folder sync (tests). */
+	sync?: (dir: string) => string | undefined;
 }): void {
 	const gid = requireGid(SVC);
 	withStoreLock(configPlaceOf(o.configPath), (check) => {
@@ -272,8 +274,9 @@ export function dropCredential(o: {
 		if (o.from === "file") return dropSecretsEntry(o.secrets, o.name, { gid });
 		const credsDir = credsDirOf(o.configPath);
 		rmSync(credFile(credsDir, o.name), { force: true });
-		const failed = syncDirSync(credsDir);
-		if (failed) throw new Error(failed);
+		// The file is gone by now, so a failed sync is told and is no stop.
+		const failed = (o.sync ?? syncDirSync)(credsDir);
+		if (failed) console.error(failed);
 	});
 }
 

@@ -21,7 +21,7 @@ import { readDeployedConfig, secretsBlock, type ConfigLayer } from "./config-mer
 import type { SecretsConfig } from "../types.ts";
 import { askHidden, mintStop, missingStop, appKeyStop, skippedNote } from "./credentials.ts";
 import { credFile } from "./cred-files.ts";
-import { generateSeed, SeedStoredError, storedAnyway } from "./otp.ts";
+import { generateSeed, SeedStoredError } from "./otp.ts";
 import { configChanged } from "./store-lock.ts";
 import { backendName, Changed, configText, sameValue } from "./store-step.ts";
 import { scrubSeedCredName } from "./otp-cli.ts";
@@ -207,7 +207,7 @@ function question(e: Entry, st: States, o: SettleInput): string {
 		return `${head}\n  ${here}\n  ${there}`;
 	}
 	const first = e.broken ? `${RETRY} ` : "";
-	const copy = e.choices.includes("use") ? ` There is a copy in ${other}${changed(e.dates.o, st.other)}.` : " There is no copy.";
+	const copy = e.copy !== undefined ? ` There is a copy in ${other}${changed(e.dates.o, st.other)}.` : " There is no copy.";
 	return `${first}${e.name} is missing in ${at}.${copy}`;
 }
 
@@ -293,12 +293,12 @@ export async function settle(o: SettleInput): Promise<Settled> {
 				if (stopping.length) throw new Error(stopText(stopping.map((e) => entryText(e, st, o)).join("\n"), st.ways, st, o));
 				for (const e of st.credentials)
 					if (e.need === "optional" && !e.has) {
-						const why = e.broken
+						const reason = e.broken
 							? `what ${storageName(st.store, o.paths)} has can't be used`
 							: e.copy === undefined
 								? "not stored"
 								: `only in ${storageName(st.other, o.paths)} (--secrets-file takes it)`;
-						o.log(`  ${e.name}: ${why}; going on without it`);
+						o.log(`  ${e.name}: ${reason}; going on without it`);
 					}
 			}
 			if (o.terminal && open) {
@@ -335,7 +335,7 @@ export async function settle(o: SettleInput): Promise<Settled> {
 							throw new SeedStoredError(new Error(`${open.name} couldn't be read back after it was stored.`));
 					} catch (err) {
 						const { message } = err as Error;
-						if (storedAnyway(err)) {
+						if (err instanceof SeedStoredError) {
 							settled.push(open.name);
 							storedKey ||= made;
 							throw new Error(`${message} ${open.name} is stored all the same.`, { cause: err });
