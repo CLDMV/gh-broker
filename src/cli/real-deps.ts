@@ -30,6 +30,7 @@ import { nodeFloorMin, NODE_LINK_DIR, type NodeSourceDeps } from "./system.ts";
 import { distBinMember, distTarballName, expectedSha, latestLts, sha256Hex, verifyExtracted, verifyTarball } from "./node-dist.ts";
 import { SEMVER } from "./upgrade.ts";
 import { stateStore, writeFileAtomic, storeSeed } from "./otp.ts";
+import { fsyncPath, renameSynced, writeFileFollowingLink } from "../write-all.ts";
 import { ensureStoreDirs, readScrubFile } from "../scrub/store.ts";
 import { writeScrubFile } from "./scrub.ts";
 import { pinner, readOwnedFile, scanConfigFolders, sessionConfigFolders } from "./mcp-config.ts";
@@ -254,8 +255,9 @@ export function realDeps(): CliDeps {
 		host: () => hostname(),
 		readConfig: (): ConfigLayer => JSON.parse(readFileSync(configPath(), "utf8")),
 		// Atomic: agent commands now write the live config, and a torn file would stop the daemon.
+		// A link at the config path is followed when its folder is root's, as the installer does.
 		writeConfig: (cfg) =>
-			writeFileAtomic(configPath(), JSON.stringify(cfg, null, "\t") + "\n", { uid: 0, gid: requireGid(SVC), mode: 0o640 }),
+			writeFileFollowingLink(configPath(), JSON.stringify(cfg, null, "\t") + "\n", { uid: 0, gid: requireGid(SVC), mode: 0o640 }),
 		groups: () => parseGroups(readText("/etc/group") ?? ""),
 		userInfo: (user) => {
 			const r = run("getent", ["passwd", user], { allowFail: true });
@@ -308,8 +310,12 @@ export function realDeps(): CliDeps {
 					readSecretsFile,
 					writeSecretsFile: (p, v) => writeSecretsFile(p, v, { gid }),
 					removeFile: (f) => rmSync(f, { force: true }),
-					encrypt: systemdCredsEncrypt,
-					rename: renameSync,
+					// The new .cred is on disk before it replaces the old one, and the folder is synced after.
+					encrypt: (n, v, f) => {
+						systemdCredsEncrypt(n, v, f);
+						fsyncPath(f);
+					},
+					rename: (from, to) => renameSynced(from, to),
 					listCreds: (dir) =>
 						existsSync(dir)
 							? readdirSync(dir)

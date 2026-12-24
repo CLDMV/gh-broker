@@ -34,6 +34,7 @@ import {
 } from "node:fs";
 import { join, dirname } from "node:path";
 import { NODE_PATH } from "./agents.ts";
+import { fsyncPath, writeFileFollowingLink, type FollowIo } from "../write-all.ts";
 import { copyRuntimeDeps, runtimeDepDirs } from "./runtime-deps.ts";
 
 /** The directory the broker's node (NODE_PATH) lives in: root:root 0755, never service-user-owned. */
@@ -162,6 +163,24 @@ export function systemdCredsEncrypt(name: string, plaintext: string, credFile: s
 	run("systemd-creds", ["encrypt", `--name=${name}`, "-", credFile], { input: plaintext });
 	chmodSync(credFile, 0o400);
 	chownSync(credFile, 0, 0);
+}
+
+/**
+ * Encrypt a token into `<credFile>.new` and rename it over the `.cred`, so a failed encrypt
+ * leaves the old credential and the one in the drop-in whole. The folder is synced by the caller
+ * once all credentials are in place.
+ */
+export function systemdCredsReplace(name: string, plaintext: string, credFile: string): void {
+	const next = `${credFile}.new`;
+	rmSync(next, { force: true });
+	try {
+		systemdCredsEncrypt(name, plaintext, next);
+		fsyncPath(next); // on disk before it replaces the old one
+	} catch (err) {
+		rmSync(next, { force: true });
+		throw err;
+	}
+	renameSync(next, credFile);
 }
 
 /** Ensure the creds dir exists (0750 root:group) for the systemd-creds provider. */
@@ -529,10 +548,12 @@ export function deployDist(srcDir: string, destDir: string, svcUser: string, svc
 	run("chown", ["-R", `${uid}:${gid}`, destDir]);
 }
 
-/** Write the token-free config, 0640 root:group. */
-export function writeConfigFile(path: string, obj: unknown, svcGroup: string): void {
+/**
+ * Write the token-free config, 0640 root:group, as a whole: a temp file, then a rename, so a
+ * failed write leaves the old config. A symlink at `path` is followed when its folder is root's.
+ * `io` (the `fchown`, which needs root) is injectable for tests.
+ */
+export function writeConfigFile(path: string, obj: unknown, svcGroup: string, io: FollowIo = {}): void {
 	const gid = requireGid(svcGroup);
-	writeFileSync(path, JSON.stringify(obj, null, "\t") + "\n", { mode: 0o640 });
-	chmodSync(path, 0o640);
-	chownSync(path, 0, gid);
+	writeFileFollowingLink(path, JSON.stringify(obj, null, "\t") + "\n", { uid: 0, gid, mode: 0o640 }, io);
 }
