@@ -473,11 +473,10 @@ const TABLE: Record<string, Row> = {
 		calls: [{ reservationId: "r-1", session: "sess-1", otp: "123456" }]
 	},
 	restore_waive: { calls: [{ kind: "labels", item: "bug", reason: "r" }] },
-	help: { calls: [{}], free: "reads nothing of a chain" },
 	session_status: { calls: [{}], free: "reads only" },
 	pending: { calls: [{}], free: "reads only" },
 	cancel: { calls: [{ reservationId: "r-1" }], free: "the way out: it withdraws the reservation and changes no chain" },
-	batch_cancel: { calls: [{ grantId: "grant-2" }], free: "the way out: it drops grant items and changes no chain" },
+	batch_cancel: { calls: [{ grantId: "grant-2", session: "sess-1" }], free: "the way out: it drops grant items and changes no chain" },
 	batch_approve: {
 		calls: [{ reservationId: "r-1", session: "sess-1", otp: "123456" }],
 		free: "it makes a grant and changes no chain; each draw takes the entry"
@@ -568,7 +567,8 @@ describe("one action at a time per repo (#440)", () => {
 	it("a reserve of kind open goes through while an action runs", async () => {
 		const open = TABLE.reserve!.open!;
 		expect(open.free).not.toBe("");
-		const h = harness(on(chainOf())());
+		// Without the other repo's live session: its share is the whole hourly cap.
+		const h = harness(stateOf([chainOf()]));
 		const held = await h.start({ action: "settings_snapshot" }, "readSnapshot");
 		await h.call({ action: "reserve", ...open.args });
 		expect(h.readState().reservation?.kind).toBe("open");
@@ -820,7 +820,8 @@ describe("a write already sent is recorded without a live session (#441)", () =>
 		h.mocks.createLabel.mockResolvedValueOnce(undefined);
 		const write = await h.start({ action: "settings_restore", kinds: ["labels"] }, "createLabel");
 		await h.call({ action: "session_close" });
-		write.release("error");
+		// A rate limit ends the restore; any other failure of one item is recorded and the rest goes on.
+		write.release(Object.assign(new Error("boom"), { status: 429 }));
 		await expect(write.running).rejects.toThrow(/boom/);
 		expect(h.chain().restoreKinds.labels).toEqual(["bug"]);
 	});
@@ -869,7 +870,8 @@ const MOVED: Record<string, Moved> = {
 	settings_diff: "never",
 	secret_access: { from: "grantOrgSecretRepo#1" },
 	dispatch: { from: "dispatchWorkflow#1" },
-	finish: "never",
+	// The marker is written after the save.
+	finish: { from: "holdingMarker#1", refusal: /nothing was saved here/ },
 	repo_delete: { from: "repoDelete#1", refusal: /closed or ran out/ },
 	npm_ack: { never: /closed or ran out/ },
 	session_open: { from: "identity#1" },
@@ -1029,7 +1031,17 @@ describe("an action's saves go to the chain it started on, never to another (#44
 			const label = `${name} at ${at}: ${outcome}`;
 			expect(JSON.stringify(h.chainAt(12)), label).toBe(y);
 			for (const [method, mock] of Object.entries(h.mocks))
-				expect(JSON.stringify(mock.mock.calls), `${label} (${method})`).not.toContain(Y_REPO);
+				if (method !== "writeHoldingMarker") expect(JSON.stringify(mock.mock.calls), `${label} (${method})`).not.toContain(Y_REPO);
+			// The marker lists every chain of the scrub: Y's entry stays as Y is, and Y is named nowhere else in it.
+			const yEntry = { repo: Y_REPO, phase: h.chainAt(12)!.phase, id: 12 };
+			for (const [content, ...rest] of h.mocks.writeHoldingMarker.mock.calls as unknown as Array<[{ chains: Array<{ repo: string }> }]>) {
+				expect(
+					content.chains.filter((c) => c.repo === Y_REPO),
+					label
+				).toEqual([yEntry]);
+				const others = { ...content, chains: content.chains.filter((c) => c.repo !== Y_REPO) };
+				expect(JSON.stringify([others, ...rest]), label).not.toContain(Y_REPO);
+			}
 			const x = comparable(h.chainAt(11));
 			const spent = budgetsOf(h.chainAt(11));
 			if (moved === "keeps") {
@@ -1047,7 +1059,7 @@ describe("an action's saves go to the chain it started on, never to another (#44
 				if (at === "identity#1") expect(x, label).toEqual(left);
 				else {
 					expect(chain.newId, label).toBe(42);
-					expect(chain.phase, label).toBe(at === "setRepoMeta#1" ? "created" : "deleted");
+					expect(chain.phase, label).toBe(index >= clean.calls.indexOf("setRepoMeta#1") ? "created" : "deleted");
 				}
 			} else if ("never" in moved) {
 				expect(outcome, label).toMatch(moved.never);
