@@ -33,6 +33,7 @@
 
 import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
 import type { Octokit } from "@octokit/core";
+import { answerStatus } from "../../scrub/narrow.ts";
 
 /**
  * The recovery's intervals, windows and per-read time limit, all in milliseconds and all
@@ -351,6 +352,7 @@ async function pollCheckSuites(
 	const deadline = Date.now() + opts.check.window;
 	let sawSuccess = false;
 	let lastStatus: number | undefined;
+	let failedOnce = false;
 	for (;;) {
 		if (signal?.aborted)
 			return { event: "unknown", detail: ` Polling was aborted before a check suite was seen on ${sha}; push-event presence is unknown.` };
@@ -371,10 +373,11 @@ async function pollCheckSuites(
 			sawSuccess = true;
 			if ((suites.total_count ?? 0) > 0) return { event: "present", detail: ` A check suite is on ${sha}; base-branch CI should run.` };
 		} catch (err) {
-			const status = (err as { status?: number }).status;
+			const status = answerStatus(err);
 			if (status === 403 || status === 404)
 				return { event: "unknown", detail: ` The check-suite read returned HTTP ${status} for ${sha}, so push-event presence is unknown.` };
 			lastStatus = status;
+			failedOnce = true;
 		}
 		// Both a successful read with no suites and a retryable failed read fall through
 		// here; the deadline decides below.
@@ -384,7 +387,7 @@ async function pollCheckSuites(
 			if (!sawSuccess)
 				return {
 					event: "unknown",
-					detail: ` The check-suite read never succeeded for ${sha}${lastStatus === undefined ? "" : ` (last read returned HTTP ${lastStatus})`}, so push-event presence is unknown.`
+					detail: ` The check-suite read never succeeded for ${sha}${lastStatus !== undefined ? ` (last read returned HTTP ${lastStatus})` : failedOnce ? " (its last read got no answer from GitHub)" : ""}, so push-event presence is unknown.`
 				};
 			return {
 				event: "missing",
