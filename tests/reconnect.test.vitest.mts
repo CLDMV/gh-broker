@@ -546,7 +546,7 @@ describe("agent reconnect", () => {
 		const { d, out } = withPanes([pane("%1", IDLE, { configDir: "/tmp/evil\rdir" })]);
 		expect(reconnect(["repo"], config, d)).toBe(3);
 		expect(out).toContain(
-			`repo ${SOCK} %1 (main, /home/repo) - skipped (its CLAUDE_CONFIG_DIR /tmp/evil?dir is not a config folder the broker manages: sudo gh-broker agent sync repo --claude-config /tmp/evil?dir)`
+			`repo ${SOCK} %1 (main, /home/repo) - skipped (its CLAUDE_CONFIG_DIR is not a config folder the broker manages; the folder's name has unusual characters, so it isn't shown and no command is given)`
 		);
 		expect(out.join("\n")).not.toContain("\r");
 	});
@@ -565,7 +565,7 @@ describe("agent reconnect", () => {
 			tmuxSockets: vi.fn(() => ({ servers: [{ socket: "/tmp/tmux-1000/evil\rsock", binary: "tmux" }], skipped: [] }))
 		});
 		expect(reconnect(["repo"], config, d)).toBe(0);
-		expect(out).toContain("repo /tmp/tmux-1000/evil?sock %1 (main, /home/repo) github sent");
+		expect(out).toContain("repo (name not shown) %1 (main, /home/repo) github sent");
 		const badId = withPanes([pane("%1\r!x", IDLE)]);
 		expect(reconnect(["repo"], config, badId.d)).toBe(3);
 		expect(badId.out.join("\n")).toContain("skipped (unsafe pane id)");
@@ -688,7 +688,7 @@ describe("agent reconnect", () => {
 	it("prints the pane's tmux session and working directory, control characters cleaned out of both", () => {
 		const { d, out } = withPanes([pane("%1", IDLE, { session: "mai\x07n", cwd: "/tmp/\rx" })]);
 		expect(reconnect(["repo"], config, d)).toBe(0);
-		expect(out).toContain(`repo ${SOCK} %1 (mai?n, /tmp/?x) github sent`);
+		expect(out).toContain(`repo ${SOCK} %1 ((name not shown), (name not shown)) github sent`);
 		expect(out.join("\n")).not.toContain("\x07");
 		expect(out.join("\n")).not.toContain("\r");
 	});
@@ -830,7 +830,7 @@ describe("agent reconnect", () => {
 			expect(() => reconnect(["--wait", "1m", "--foreground", "--retry", `repo:%1@${SOCK}`, "--all"], config, d)).toThrow(
 				"--all is not for the background --wait run"
 			);
-			expect(() => reconnect(["repo", "--all=x"], config, d)).toThrow("unknown flag: --all=x");
+			expect(() => reconnect(["repo", "--all=x"], config, d)).toThrow("unknown flag: --all");
 		});
 	});
 

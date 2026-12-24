@@ -165,7 +165,7 @@ describe("upgradeCommand", () => {
 		// a near-miss of upgrade's own flags in --flag=value form is refused as well
 		const typoValue = makeDeps();
 		expect(() => upgradeCommand(["--no-reconect=1"], config, typoValue.d)).toThrow(
-			/unknown flag: --no-reconect=1 — did you mean --no-reconnect\?/
+			/unknown flag: --no-reconect — did you mean --no-reconnect\?/
 		);
 		expect(typoValue.d.npmInstall).not.toHaveBeenCalled();
 	});
