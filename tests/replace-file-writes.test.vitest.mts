@@ -78,7 +78,7 @@ const { writeSecretsFile, readSecretsFile } = await import("../src/cli/secret-st
 const { writeConfigFile } = await import("../src/cli/system.ts");
 const { storeSeed } = await import("../src/cli/otp.ts");
 const { readDeployedConfig } = await import("../src/cli/config-merge.ts");
-const { removeLeftoverTemps } = await import("../src/write-all.ts");
+const { removeLeftoverTemps, renameSynced } = await import("../src/write-all.ts");
 
 const ROOT = join(process.cwd(), "tmp", "replace-file-writes-tests");
 mkdirSync(ROOT, { recursive: true });
@@ -174,6 +174,26 @@ describe("a folder sync that fails", () => {
 		writeSecretsFile(p, { a: "b" }, {}, { ...own, warn });
 		expect(readFileSync(p, "utf8")).toContain('"a": "b"');
 		expect(warn).toHaveBeenCalledTimes(1);
+		expect(warn.mock.calls[0]![0]).toContain(`couldn't sync the folder ${dir} (EACCES)`);
+	});
+});
+
+describe("renameSynced (otp rotate's .cred.new)", () => {
+	it("renames, then syncs the folder", () => {
+		const warn = vi.fn();
+		writeFileSync(join(dir, "a.new"), "x");
+		renameSynced(join(dir, "a.new"), join(dir, "a"), warn);
+		expect(readFileSync(join(dir, "a"), "utf8")).toBe("x");
+		expect(synced.paths.at(-1)).toBe(dir);
+		expect(warn).not.toHaveBeenCalled();
+	});
+
+	it("reports a folder sync that fails, and the rename stands", () => {
+		const warn = vi.fn();
+		synced.failDir = dir;
+		writeFileSync(join(dir, "a.new"), "x");
+		renameSynced(join(dir, "a.new"), join(dir, "a"), warn);
+		expect(readFileSync(join(dir, "a"), "utf8")).toBe("x");
 		expect(warn.mock.calls[0]![0]).toContain(`couldn't sync the folder ${dir} (EACCES)`);
 	});
 });
