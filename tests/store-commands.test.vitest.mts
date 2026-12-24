@@ -36,10 +36,11 @@ vi.mock("../src/cli/system.ts", async (importOriginal) => {
 });
 
 const { realDeps, storeCredential, dropCredential } = await import("../src/cli/real-deps.ts");
+const { dropSecretsEntry } = await import("../src/cli/secret-store.ts");
 const { otpCommand } = await import("../src/cli/otp-cli.ts");
 const { guardedConfig, checkedSeedIo } = await import("../src/cli/store-lock.ts");
 const { makeDeps, config } = await import("./helpers/cli-deps.mjs");
-const { world, drop, deploy, putCred } = await import("./helpers/install-world.mts");
+const { world, drop, deploy, putCred, ME, GID } = await import("./helpers/install-world.mts");
 
 afterAll(() => drop("store-commands-tests"));
 afterEach(() => {
@@ -273,7 +274,17 @@ describe("the two writes of the installer's question round", () => {
 	it("the last copy in the secrets file leaves the empty file", () => {
 		const w = at();
 		writeFileSync(w.secrets, JSON.stringify({ "acme-read": "R" }));
-		dropCredential({ from: "file", name: "acme-read", secrets: w.secrets, configPath: w.config, unchanged: free });
+		dropSecretsEntry(w.secrets, "acme-read", { gid: GID }, { fchown: () => {}, trustedUid: ME });
 		expect(JSON.parse(readFileSync(w.secrets, "utf8"))).toEqual({});
+	});
+
+	it("an optional credential that can't be used stays out of the drop-in", () => {
+		const w = at();
+		putCred(w, "npm-token", "BAD");
+		const owners = { owner: { read: "cred:owner-read", write: "cred:owner-write" } };
+		const cfg = { owners, npm: { token: "cred:npm-token" } } as ConfigLayer;
+		storeCredential({ config: cfg, name: "owner-read", value: "R", configPath: w.config, leaveOut: ["npm-token"], unchanged: free });
+		expect(made.dropins.at(-1)).toContain("owner-read");
+		expect(made.dropins.at(-1)).not.toContain("npm-token");
 	});
 });

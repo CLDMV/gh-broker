@@ -219,7 +219,6 @@ describe("source", () => {
 	it("has no new existsSync: use isThere or listIfThere", () => {
 		// Plain imports are left out; an import under another name counts.
 		expect(count(/\bexistsSync\b/, /^existsSync,$|^import (?!.*existsSync as )/)).toEqual({
-			"cli/install.ts": 1,
 			"cli/real-deps.ts": 2,
 			"cli/secret-store.ts": 1,
 			"cli/system.ts": 5
@@ -240,6 +239,7 @@ describe("source", () => {
 			"cli/secret-store.ts": 2,
 			"cli/secrets-path.ts": 2,
 			"cli/smoke.ts": 1,
+			"cli/stores.ts": 1,
 			"cli/system.ts": 4,
 			"cli/tmux.ts": 11,
 			"index.ts": 1,

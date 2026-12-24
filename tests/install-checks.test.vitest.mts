@@ -216,7 +216,7 @@ describe("folders and links are looked at after the folders are set", () => {
 			mkdirSync(w.creds);
 			symlinkSync(join(w.creds, "acme-read.cred"), join(w.creds, "acme-read.cred"));
 		} else writeFileSync(w.creds, "");
-		// a folder that can't be listed stops a run that names no storage, so this one names it
+		// with the secrets file as storage the folder is only looked at for notes
 		const ready = await check(w, what === "ELOOP" ? ["-y"] : ["-y", "--secrets-provider", "file"]);
 		expect(ready.run.seen.creds).toContain(what === "ELOOP" ? "acme-read=ELOOP" : "acme-read=ENOTDIR");
 		await storeStep(runOf(ready), effects(w, ready));
@@ -253,9 +253,9 @@ describe("what the checks hand on", () => {
 
 	it("typed values are asked for here and handed on; keys are only named", async () => {
 		const w = at();
-		deploy(w, { otp });
 		const events: string[] = [];
-		const ready = await check(w, [], { events, typed: { "acme-read": "R", "acme-write": "W" } });
+		const typed = { "acme-read": "R", "acme-write": "W" };
+		const ready = await check(w, [], { events, typed, operatorFile: { otp }, confirm: async () => false });
 		expect(ready.run.plan.imported).toEqual({ "acme-read": "R", "acme-write": "W" });
 		expect(ready.run.seedName).toBe("otp-seed");
 		// no storage is named or found: that is asked first

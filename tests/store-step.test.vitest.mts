@@ -53,6 +53,8 @@ const hold = (w: World): void => {
 	rmSync(`${w.config}.lock`, { force: true });
 	symlinkSync("1:held", `${w.config}.lock`);
 };
+/** A run with a key to make that the deployed config doesn't name yet. */
+const WITH_KEY: Extra = { imported: both, operatorFile: { otp } };
 const MEANWHILE =
 	"was changed meanwhile; run the command again. No credential and no config was written. Users and folders may already have been set up.";
 
@@ -71,11 +73,11 @@ async function prepared(w: World, argv: string[] = ["-y"], extra: Extra = { impo
 const writes = (events: string[]): string[] => events.filter((e) => !e.startsWith("log "));
 
 describe("the order of the writes", () => {
-	it("systemd-creds: the key is shown, then the credentials, the drop-in, the old file and the config", async () => {
+	it("systemd-creds: the key is shown, then the credentials, the drop-in and the config", async () => {
 		const w = at();
 		deploy(w, { secrets: { provider: "file" } });
 		putSecrets(w, both);
-		const { events, run } = await prepared(w, ["-y", "--secrets-provider", "systemd-creds"], { imported: both, operatorFile: { otp } });
+		const { events, run } = await prepared(w, ["-y", "--secrets-provider", "systemd-creds"], WITH_KEY);
 		expect(await run()).toBe("");
 		expect(writes(events)).toEqual([
 			"show key",
@@ -84,7 +86,6 @@ describe("the order of the writes", () => {
 			"cred otp-seed",
 			"sync",
 			"dropin acme-read,acme-write,otp-seed",
-			"remove plaintext",
 			"write config"
 		]);
 		expect(readFileSync(join(w.creds, "acme-read.cred"), "utf8")).toBe("R");
@@ -153,8 +154,8 @@ describe("the lock", () => {
 
 	it("taken over between two writes: the next one isn't made, and what was stored is named", async () => {
 		const w = at();
-		deploy(w, { otp });
-		const { events, run } = await prepared(w);
+		deploy(w);
+		const { events, run } = await prepared(w, ["-y"], WITH_KEY);
 		const message = await run({
 			replaceCred: (name) => {
 				events.push(`cred ${name}`);
@@ -169,8 +170,8 @@ describe("the lock", () => {
 
 	it("taken over after the key was stored: the text says it is stored", async () => {
 		const w = at();
-		deploy(w, { otp });
-		const { run } = await prepared(w);
+		deploy(w);
+		const { run } = await prepared(w, ["-y"], WITH_KEY);
 		expect(await run({ writeDropin: () => hold(w) })).toContain("The key shown above (otp-seed) is stored.");
 	});
 });
@@ -178,8 +179,8 @@ describe("the lock", () => {
 describe("another error after a key was stored or shown", () => {
 	it("says what was stored and what became of the key", async () => {
 		const w = at();
-		deploy(w, { otp });
-		const { run } = await prepared(w);
+		deploy(w);
+		const { run } = await prepared(w, ["-y"], WITH_KEY);
 		const message = await run({
 			writeDropin: () => {
 				throw new Error("no room");
@@ -203,8 +204,7 @@ describe("another error after a key was stored or shown", () => {
 describe("the lock is checked directly before each write", () => {
 	it.each([
 		["systemd-creds", "the drop-in", "syncCreds", "dropin"],
-		["systemd-creds", "the removal of the old file", "writeDropin", "remove plaintext"],
-		["systemd-creds", "the config", "removePlaintext", "write config"],
+		["systemd-creds", "the config", "writeDropin", "write config"],
 		["file", "the drop-in's removal", "readSecrets", "remove dropin"],
 		["file", "the config", "removeDropin", "write config"]
 	] as const)("%s, taken over just before %s", async (provider, _what, before, write) => {
@@ -250,8 +250,8 @@ describe("changed since it was read: nothing is written", () => {
 	it.each(changes)("%s, before the lock", async (_what, change) => {
 		const w = at();
 		// with a key to make: it isn't shown once something has changed
-		deploy(w, { otp });
-		const { events, run } = await prepared(w);
+		deploy(w);
+		const { events, run } = await prepared(w, ["-y"], WITH_KEY);
 		const what = change(w);
 		const before = snapshot(w.dir);
 		expect(await run()).toBe(`${what} ${MEANWHILE}`);
@@ -261,8 +261,8 @@ describe("changed since it was read: nothing is written", () => {
 
 	it.each(changes)("%s, after the key was shown", async (_what, change) => {
 		const w = at();
-		deploy(w, { otp });
-		const { events, run } = await prepared(w);
+		deploy(w);
+		const { events, run } = await prepared(w, ["-y"], WITH_KEY);
 		let what = "";
 		const message = await run({ showKey: async () => void (what = change(w)) });
 		expect(message).toBe(`${what} ${MEANWHILE} The key shown above (otp-seed) is not in use.`);

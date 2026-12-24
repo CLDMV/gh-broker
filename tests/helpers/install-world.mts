@@ -164,10 +164,6 @@ export function effects(w: World, ready: Preflight, events: string[] = [], over:
 		syncCreds: () => (note("sync"), undefined),
 		readCred: (name) => decrypt(name, join(w.creds, `${name}.cred`)),
 		writeDropin: (names) => note(`dropin ${[...names].sort().join(",")}`),
-		removePlaintext: () => {
-			note("remove plaintext");
-			rmSync(secrets, { force: true });
-		},
 		writeSecrets: (tokens) => {
 			note("write secrets");
 			writeFileSync(secrets, JSON.stringify(tokens));

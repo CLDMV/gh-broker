@@ -56,6 +56,8 @@ const usual = {
 	broken: false,
 	badCopy: false,
 	deployedKey: false,
+	equal: false,
+	left: [],
 	dates: { s: undefined, o: undefined }
 };
 const way = (use: string | undefined, menu: boolean, line: boolean, give: string[] = [], otherFile = false) => ({
@@ -80,12 +82,17 @@ describe("each credential", () => {
 			"npm-token",
 			{ need: "optional", state: "C1n", source: "to be created", stops: true }
 		],
-		["C2: readable, no different copy", [store(tokens), store(tokens)], "acme-read", { state: "C2", source: "S", value: "R", kept: "R" }],
+		[
+			"C2: readable, no different copy",
+			[store(tokens), store(tokens)],
+			"acme-read",
+			{ state: "C2", source: "S", value: "R", kept: "R", copy: "R", equal: true }
+		],
 		[
 			"C3: missing, with a copy",
 			[store(), store(tokens)],
 			"acme-read",
-			{ state: "C3", source: "none", choices: ["use", "cancel"], stops: true, has: false, cantStart: true }
+			{ state: "C3", source: "none", copy: "R", choices: ["use", "cancel"], stops: true, has: false, cantStart: true }
 		],
 		["C4: missing everywhere", [store(), store()], "acme-read", { state: "C4", source: "to be typed", stops: true, cantStart: true }],
 		[
@@ -104,19 +111,19 @@ describe("each credential", () => {
 			"C7: an optional one, only as a copy",
 			[store(tokens), store({ "npm-token": "T" }), {}, withNpm],
 			"npm-token",
-			{ need: "optional", state: "C7", source: "none", choices: ["use", "delete", "leave"], stops: true, has: false }
+			{ need: "optional", state: "C7", source: "none", copy: "T", choices: ["use", "delete", "leave"], stops: true, has: false }
 		],
 		[
 			"C8: different, in the storage in use",
 			[store(tokens), store({ "acme-read": "X" })],
 			"acme-read",
-			{ state: "C8", source: "S", value: "R", kept: "R", choices: ["use", "delete", "leave"] }
+			{ state: "C8", source: "S", value: "R", kept: "R", copy: "X", choices: ["use", "delete", "leave"] }
 		],
 		[
 			"C8m: different, moving",
 			[store({ "acme-read": "X" }), store(tokens), { named: "file" }],
 			"acme-read",
-			{ state: "C8m", source: "S", value: "R", kept: "R", choices: ["use", "keep", "cancel"] }
+			{ state: "C8m", source: "S", value: "R", kept: "R", copy: "X", choices: ["use", "keep", "cancel"] }
 		],
 		[
 			"C9: a name the config doesn't use",
@@ -163,11 +170,15 @@ describe("each credential", () => {
 });
 
 describe("the storage as a whole", () => {
-	const both = [way("systemd-creds", true, true), way("file", true, true)];
-
 	it("P2: the config is gone", () => {
 		const states = run(store(), store(), { deployed: null });
-		expect(states.problems[0]).toEqual({ id: "P2", store: "systemd-creds", stops: true, ways: both });
+		expect(states.problems[0]).toEqual({
+			id: "P2",
+			store: "systemd-creds",
+			stops: true,
+			// neither storage has the tokens: neither line would go on
+			ways: [way("systemd-creds", true, false), way("file", true, false), way("systemd-creds", false, true, ["acme-read", "acme-write"])]
+		});
 		expect(states.inUse).toBeUndefined();
 	});
 
@@ -223,5 +234,40 @@ describe("the storage as a whole", () => {
 		expect(run(store(), store({}, "gone"), first).problems[0]).toMatchObject({ id: "F1", stops: false });
 		expect(run(store(), store(), first).problems[0]).toMatchObject({ id: "F1", stops: false });
 		expect(run(store(), store(tokens), first).problems[0]).toMatchObject({ id: "F1", stops: true });
+	});
+});
+
+describe("the ways out of the entries that stop", () => {
+	const npmAndOtp = { ...withNpm, otp: { seed: "cred:otp-seed" } } as ConfigLayer;
+
+	it("C1n: only the values in a file; naming a storage alone would stop again", () => {
+		const states = run(store(tokens), store(), { creates: "npm-token" }, withNpm);
+		expect(states.ways).toEqual([way("systemd-creds", false, true, ["npm-token"])]);
+	});
+
+	it("C5 for a key only the new config names: the key goes into the file, and what is left is known", () => {
+		const states = run(store({ ...tokens, "otp-seed": { state: "unusable" } }), store(), { deployed: plain }, withOtp);
+		expect(states.ways).toEqual([way("systemd-creds", false, true, ["otp-seed"])]);
+		expect(states.credentials.find((e) => e.name === "otp-seed")).toMatchObject({ state: "C5", left: ["systemd-creds"] });
+	});
+
+	it("C7 beside C4: neither storage alone goes on", () => {
+		const states = run(store({ "acme-write": "W" }), store({ "npm-token": "T" }), {}, withNpm);
+		expect(states.ways).toEqual([way("systemd-creds", false, true, ["acme-read", "npm-token"])]);
+	});
+
+	it("F1: an optional name is typed and can be skipped, a key is made", () => {
+		const first = { deployed: null, earlier: false, named: "systemd-creds" as const };
+		const states = run(store(), store(), first, npmAndOtp);
+		expect(states.credentials.slice(2).map((e) => [e.name, e.state, e.source, e.has, e.stops])).toEqual([
+			["npm-token", "F1", "to be typed", false, false],
+			["otp-seed", "F1", "to be made", true, false]
+		]);
+	});
+
+	it("an answer is carried out at once only in the storage the service reads", () => {
+		expect(run(store(tokens), store()).atOnce).toBe(true);
+		expect(run(store(), store(tokens), { named: "file" }).atOnce).toBe(false);
+		expect(run(store(), store(tokens), { moved: true }, { ...plain, secrets: { provider: "file" } }).atOnce).toBe(false);
 	});
 });
