@@ -35,7 +35,8 @@ vi.mock("node:fs", async (importOriginal) => {
 	return { ...real, ...hooked, default: { ...real, ...hooked } };
 });
 
-const { chmodSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } = await import("node:fs");
+const { chmodSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } =
+	await import("node:fs");
 const { runCli } = await import("../src/cli/cli.ts");
 const { realDeps } = await import("../src/cli/real-deps.ts");
 const { makeDeps, config, GROUPS } = await import("./helpers/cli-deps.mjs");
@@ -119,6 +120,15 @@ describe("a config path changed between the read and the write", () => {
 		expect(real.readConfig(place)).toEqual(JSON.parse(FIRST));
 		expect(() => real.writeConfig(config, place)).toThrow(MOVED);
 		unchanged();
+	});
+});
+
+describe("the place the config is read from", () => {
+	it.each(["add", "remove", "sync"])("agent %s reads the config from its place", async (command) => {
+		const readConfig = vi.fn(() => config);
+		const { d } = deps({ readConfig });
+		await runCli(["agent", command, "repo"], d);
+		expect(readConfig).toHaveBeenCalledWith(realpathSync.native(first));
 	});
 });
 
