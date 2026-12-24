@@ -165,6 +165,10 @@ export function layerConfig(base: ConfigLayer, overlay: ConfigLayer): ConfigLaye
 	for (const k of ["app", "secrets", "npm", "otp", "scrub", "merge"]) {
 		if (over[k] !== undefined) outKeyed[k] = { ...((outKeyed[k] as object | undefined) ?? {}), ...structuredClone(over[k] as object) };
 	}
+	// scrub.packages is a block of its own: joined key by key, or a layer with one key would drop the rest.
+	const packages = overlay.scrub?.packages;
+	if (isObject(packages))
+		out.scrub = { ...out.scrub, packages: { ...base.scrub?.packages, ...structuredClone(packages) } as { credential: string } };
 	if (overlay.owners !== undefined) {
 		const owners: Record<string, Partial<OwnerCreds>> = { ...(out.owners ?? {}) };
 		out.owners = owners;

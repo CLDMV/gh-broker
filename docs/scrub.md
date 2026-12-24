@@ -71,6 +71,9 @@ Add a `scrub` block to the broker's `config.json`. (`config.example.json` is pla
 	// REQUIRED. A SECOND TOTP seed, separate from the main one, for the scrub's
 	// single-use codes. Generate it with `sudo gh-broker otp setup --scrub`.
 	"otpSeed": "cred:example-org-scrub-otp-seed",
+	// Optional. A token of its own for reading packages; see "The packages token" below.
+	// Nothing reads it yet.
+	"packages": { "credential": "cred:example-org-scrub-packages" },
 	// The private repository issues are transferred into while the original is deleted.
 	"holdingRepo": "example-org/example-holding",
 	// Repositories the scrub refuses to touch (and the holding repo is always one).
@@ -146,6 +149,16 @@ Create the PAT as a fine-grained PAT with **All repositories** access, and give 
 - **Members**, read-only: restoring team access
 
 **Contents has to be read and write for issue transfers.** GitHub doesn't document this. With Contents read-only, a transfer fails with `Resource not accessible by personal access token`, even when Issues and Administration are both read and write.
+
+### The packages token
+
+`scrub.packages.credential` names a second token, only for reading packages. **Nothing reads it yet:** scrub still reads a repository's packages through GraphQL with the scrub PAT, as described above. The key is there so the token can be stored ahead of the change that uses it, and it can be left out.
+
+- It is a **classic** personal access token, because GitHub's packages REST API takes no other kind: "[you must authenticate using a personal access token (classic)](https://docs.github.com/en/rest/packages/packages)".
+- Give it **only `read:packages`**. It never needs `repo`.
+- The account that owns the organization, or an organization owner, creates it. Give it an expiry date, and authorize it for SSO where the organization uses that.
+- It can't be limited to one repository or one owner: it can read every package its account can, in every organization that account belongs to.
+- The name must not be used by any other `cred:` key in the config. `sudo gh-broker install` asks for it at a hidden prompt, and it can be skipped.
 
 ### Turn on issue deletion
 

@@ -242,6 +242,17 @@ export function parseScrubConfig(raw: unknown): ScrubConfig {
 	if (s.otpSeed === s.credential)
 		throw new Error("config.scrub.otpSeed: must be a separate credential from scrub.credential (the scrub seed is its own seed)");
 
+	let packages: ScrubConfig["packages"];
+	if (s.packages !== undefined) {
+		const p = s.packages;
+		if (typeof p !== "object" || p === null || Array.isArray(p) || Object.keys(p).some((key) => key !== "credential"))
+			throw new Error('config.scrub.packages: must be an object with "credential"');
+		const ref = (p as Record<string, unknown>).credential;
+		if (typeof ref !== "string" || !ref.startsWith("cred:"))
+			throw new Error('config.scrub.packages.credential: must be a "cred:<name>" ref');
+		packages = { credential: ref };
+	}
+
 	// Both are required: the holding repo is where the issues move through, and an
 	// unlisted-but-unprotected repo would fail open exactly where protection matters.
 	if (typeof s.holdingRepo !== "string" || !/^[^/\s]+\/[^/\s]+$/.test(s.holdingRepo)) {
@@ -311,6 +322,7 @@ export function parseScrubConfig(raw: unknown): ScrubConfig {
 		agents,
 		credential: s.credential,
 		otpSeed: s.otpSeed,
+		...(packages ? { packages } : {}),
 		holdingRepo: s.holdingRepo as string,
 		protectedRepos: s.protectedRepos as string[],
 		...numbers,
