@@ -86,6 +86,13 @@ describe("a transfer to holding that got no answer", () => {
 		expect(chainOf(h).transfers ?? {}).toEqual({});
 	});
 
+	it("an entry older than 10 minutes is dropped when another is saved", async () => {
+		const h = harness({ chains: [outChain({ transfers: { "node-old": iso(T0 - 10 * MINUTE) } })] });
+		transferHangs(h);
+		await expect(h.call({ action: "issue_transfer_out", ...ARGS })).rejects.toThrow();
+		expect(Object.keys(chainOf(h).transfers ?? {})).toEqual(["node-4"]);
+	});
+
 	it("21: the issue shows up in holding after 5 minutes: it is recorded and the entry goes", async () => {
 		const h = harness({ chains: [outChain()] });
 		transferHangs(h);
