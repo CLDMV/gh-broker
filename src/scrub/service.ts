@@ -2509,10 +2509,7 @@ export class ScrubService implements ScrubVerbs {
 		 * during the reads is refused with the way on, and the item stays ready. */
 		const requireSession = (state: ScrubState, now: ChainRecord | undefined): void => {
 			if (grant.step !== "open" && now && !this.startSessionLive(state, now, now.sessions.at(-1)))
-				throw new ScrubRefusal(
-					`the chain at ${fullName} has no live session anymore — nothing was drawn and nothing was saved; the item stays ready. Open a continuation session first, while the grant is still live, then draw it again under the session name the grant was approved for ("${grant.session}"): another name revokes the whole grant, and a draw without a live session drops the item and halts the chain`,
-					{ scrub: context }
-				);
+				throw new ScrubRefusal(this.drawSessionText(fullName, grant.session), { scrub: context });
 		};
 		/** The item still ready and its chain as the first read had it: the draw decided on that. An
 		 * action that started and ended during a read leaves no entry to see, only this. */
@@ -2843,7 +2840,10 @@ export class ScrubService implements ScrubVerbs {
 							g.grantId === grantId
 								? {
 										...g,
-										items: g.items.map((i) => (i.name.toLowerCase() === fullName.toLowerCase() ? { ...i, reason: `failed: ${reason}` } : i))
+										// An item put back to ready has no outcome to keep.
+										items: g.items.map((i) =>
+											i.name.toLowerCase() === fullName.toLowerCase() && i.status === "drawn" ? { ...i, reason: `failed: ${reason}` } : i
+										)
 									}
 								: g
 						)
@@ -3125,8 +3125,11 @@ export class ScrubService implements ScrubVerbs {
 				);
 			if (chain2.delete.attempted !== a.saw)
 				return refuseSave("the chain's delete is already attempted — the attempted write refuses a second record");
-			if (!this.startSessionLive(state, chain2, a.start.session))
+			if (!this.startSessionLive(state, chain2, a.start.session)) {
+				const back = single ? undefined : this.putBack(state, a.grantId, fullName);
+				if (back !== undefined) throw new ScrubRefusal(back, { scrub: context });
 				return refuseSave("the session this call started in was closed or ran out while the call ran — the attempted write refuses");
+			}
 			const attempted = iso(this.now());
 			const retries = a.saw !== null ? (chain2.delete.retries ?? 0) + 1 : chain2.delete.retries;
 			try {
@@ -3303,9 +3306,11 @@ export class ScrubService implements ScrubVerbs {
 				throw new ScrubRefusal(`the chain is halted: ${this.haltReason(chain)} — the ack write refuses`, { scrub: context });
 			if (ackCovers(chain.npmAck, provenance)) throw new ScrubRefusal("the npm ack is already recorded", { scrub: context });
 			if (!this.startSessionLive(state, chain, started.sessions.at(-1)))
-				throw new ScrubRefusal("the session this call started in was closed or ran out while the call ran — the ack write refuses", {
-					scrub: context
-				});
+				throw new ScrubRefusal(
+					this.putBack(state, grant.grantId, item.name) ??
+						"the session this call started in was closed or ran out while the call ran — the ack write refuses",
+					{ scrub: context }
+				);
 			this.store.write({
 				...state,
 				scrubs: {
@@ -5588,6 +5593,21 @@ export class ScrubService implements ScrubVerbs {
 			`the chain has no live session: the last one was closed. Open a continuation session first, then reserve again. ${then}`,
 			{ scrub: context }
 		);
+	}
+
+	/** A draw refused because its session is gone: nothing happened, and this is the way on. */
+	private drawSessionText(fullName: string, approved: string): string {
+		return `the chain at ${fullName} has no live session anymore — nothing was drawn and nothing was saved; the item stays ready. Open a continuation session first, while the grant is still live, then draw it again under the session name the grant was approved for ("${approved}"): another name revokes the whole grant, and a draw without a live session drops the item and halts the chain`;
+	}
+
+	/** A drawn item whose session ended before anything was sent or recorded goes back to ready, in the
+	 * caller's own section, and the refusal's text is returned. Under a grant that isn't live it stays used up. */
+	private putBack(state: ScrubState, grantId: string | undefined, fullName: string): string | undefined {
+		const grant = state.grants.find((g) => g.grantId === grantId);
+		if (!grant || !grantLive(grant, this.effectiveNow(state))) return undefined;
+		const items = grant.items.map((i) => (i.name.toLowerCase() === fullName.toLowerCase() ? { ...i, status: "ready" as const } : i));
+		this.store.write({ ...state, grants: state.grants.map((g) => (g === grant ? { ...g, items } : g)) });
+		return this.drawSessionText(fullName, grant.session);
 	}
 
 	private requireLiveSession(state: ScrubState, chain: ChainRecord, caller: Caller, context: ScrubAudit): SessionRecord {
