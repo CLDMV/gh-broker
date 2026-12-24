@@ -214,7 +214,8 @@ describe("folders and links are looked at after the folders are set", () => {
 			mkdirSync(w.creds);
 			symlinkSync(join(w.creds, "acme-read.cred"), join(w.creds, "acme-read.cred"));
 		} else writeFileSync(w.creds, "");
-		const ready = await check(w, ["-y"]);
+		// a folder that can't be listed stops a run that names no storage, so this one names it
+		const ready = await check(w, what === "ELOOP" ? ["-y"] : ["-y", "--secrets-provider", "file"]);
 		expect(ready.run.seen.creds).toContain(what === "ELOOP" ? "acme-read=ELOOP" : "acme-read=ENOTDIR");
 		await storeStep(runOf(ready), effects(w, ready));
 		expect(JSON.parse(readFileSync(w.secrets, "utf8"))).toEqual(both);
