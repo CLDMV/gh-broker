@@ -32,7 +32,7 @@ import { scrubSeedCredName } from "./otp-cli.ts";
 import { assertKnownSecrets, explicitValue } from "./credentials.ts";
 import { credsDirOf } from "./cred-files.ts";
 import { configText, type StoreRun } from "./store-step.ts";
-import { dropEqualCopies, settle, storeNotes, SettledStop, type SettleInput } from "./stores-flow.ts";
+import { dropEqualCopies, settle, storeNotes, keyNotes, SettledStop, type SettleInput } from "./stores-flow.ts";
 import type { Backend } from "./stores.ts";
 
 export const UNCHANGED = "Nothing was changed; the installed version keeps running.";
@@ -72,6 +72,8 @@ export interface Preflight {
 	places: { current: ConfigLayer | null; inForce: string };
 	/** The lines that follow a later stop, when the question round carried something out. */
 	settledNote: string;
+	/** The notes about keys, which a failed smoke test prints too. */
+	keyNotes: () => string[];
 	/** The lines about the storages once the install is done. */
 	notes: () => string[];
 	/** Deletes the equal copies, once the service has been seen to work. */
@@ -247,6 +249,7 @@ async function checks(o: PreflightInput): Promise<Preflight> {
 				forget: o.forget,
 				log
 			}),
+		keyNotes: () => keyNotes(states, { secrets: paths.secrets, credsDir }),
 		notes: () => storeNotes({ config: merged, paths: { secrets: paths.secrets, credsDir }, decrypt: o.decrypt, before: states }),
 		run: {
 			provider,

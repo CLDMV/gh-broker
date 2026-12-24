@@ -483,7 +483,10 @@ async function runInstall(argv: string[]): Promise<void> {
 	for (const name of agents) configureMcp(name, merged, dep, { noMcp: opts.noMcpConfig });
 	let smokeFailed = false;
 	for (const name of agents) if (!(await smokeAgent(name, merged, dep))) smokeFailed = true;
-	if (smokeFailed) die("smoke test failed (see above)");
+	if (smokeFailed) {
+		for (const note of ready.keyNotes()) log(`  ${note}`);
+		die("smoke test failed (see above)");
+	}
 
 	// Only now, with the service seen to work, and only what is equal to what it uses. With no agent
 	// there was no smoke test, so the service has to be running.
@@ -501,5 +504,6 @@ async function runInstall(argv: string[]): Promise<void> {
 		`\n✅ gh-broker installed. Manage agents with: sudo gh-broker agent add|remove|list|sync|reconnect, OTP with: sudo gh-broker otp status|unlock|rotate`
 	);
 	// Last, and only after a run that finished without an error: the old path, looked at once the new file is final.
-	for (const note of [...ready.notes(), ...oldFileNotes()]) log(`  ${note}`);
+	for (const note of ready.notes()) log(`  ${note}`);
+	for (const note of oldFileNotes()) log(`  ${note}`);
 }

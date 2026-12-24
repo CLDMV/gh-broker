@@ -21,8 +21,7 @@
  * where the service reads. The installer never moves a secrets file and never deletes an old path;
  * it only says, at the very end of a successful install, what it sees there.
  */
-import { backendOf } from "../secrets.ts";
-import { namedSecretsFile } from "../secrets.ts";
+import { backendOf, namedSecretsFile } from "../secrets.ts";
 import type { SecretsConfig } from "../types.ts";
 import { readFileSync, statSync, type Stats } from "node:fs";
 import { dirname, isAbsolute, resolve } from "node:path";

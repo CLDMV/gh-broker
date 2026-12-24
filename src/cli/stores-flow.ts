@@ -393,6 +393,19 @@ export async function settle(o: SettleInput): Promise<Settled> {
 }
 
 /**
+ * The keys whose codes now come from the other one. A failed smoke test prints these too: the next run can't
+ * tell, because the config names the new storage by then.
+ */
+export function keyNotes(before: States, paths: StorePlaces): string[] {
+	return before.credentials
+		.filter((e) => e.state === "C8m" && e.need === "key" && e.source === "S")
+		.map((e) => {
+			const older = e.dates.s && e.dates.o && e.dates.s < e.dates.o ? "older " : "";
+			return `${e.name}: the codes now come from the ${older}key, the one in ${storageName(before.store, paths)}${changed(e.dates.s, before.store)}.`;
+		});
+}
+
+/**
  * The lines after the install: what is left in the other storage, and keys that are older than before.
  * `before` is the answer the install worked with. A stop here is told as a note.
  */
@@ -412,13 +425,7 @@ export function storeNotes(o: { config: ConfigLayer; paths: StorePlaces; decrypt
 		}
 		const old = o.config.secrets?.leftover;
 		if (old && secretsAt(old) === "nothing") notes.push(`nothing is at ${old}, which secrets.leftover names. Is a disk not mounted?`);
-		for (const e of o.before.credentials)
-			if (e.state === "C8m" && e.need === "key" && e.source === "S") {
-				const older = e.dates.s && e.dates.o && e.dates.s < e.dates.o ? "older " : "";
-				notes.push(
-					`${e.name}: the codes now come from the ${older}key, the one in ${storageName(st.store, o.paths)}${changed(e.dates.s, st.store)}.`
-				);
-			}
+		notes.push(...keyNotes(o.before, o.paths));
 		return notes;
 	} catch (err) {
 		return [`the storages couldn't be looked at for notes (${(err as Error).message}).`];

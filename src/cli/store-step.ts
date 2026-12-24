@@ -101,9 +101,9 @@ export interface StoreRun {
 		CredentialPlanOptions,
 		"needed" | "optional" | "cliSecrets" | "imported" | "env" | "existingFile" | "mints" | "appKeyName" | "nonInteractive"
 	>;
-	/** Whether a `.cred` of this name is there. */
 	/** What a run that has written the config says about its own line, on success and after a later failure. */
 	again?: string;
+	/** Whether a `.cred` of this name is there. */
 	credExists: (name: string) => boolean;
 }
 
