@@ -18,7 +18,7 @@
  * `otp setup --scrub` leave the running service alone (#428).
  */
 import { describe, it, expect, vi, afterAll, afterEach } from "vitest";
-import { existsSync, readFileSync, readlinkSync, writeFileSync, rmSync } from "node:fs";
+import { existsSync, readFileSync, readlinkSync, symlinkSync, writeFileSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import type { ConfigLayer } from "../src/cli/config-merge.ts";
 
@@ -75,6 +75,23 @@ describe("guardedConfig", () => {
 		expect(readFileSync(w.config, "utf8")).toBe("two");
 		expect(locks.every((l) => l.startsWith(`${process.pid}:`))).toBe(true);
 		expect(existsSync(`${w.config}.lock`)).toBe(false);
+	});
+
+	it("locks a config reached through a linked folder where it really is", () => {
+		const w = at();
+		symlinkSync(w.etc, join(w.dir, "alias"));
+		let lock = "";
+		let real = "";
+		const g = guardedConfig({
+			path: () => join(w.dir, "alias", "config.json"),
+			write: (_path, _text, place) => {
+				real = place;
+				lock = readlinkSync(`${w.config}.lock`);
+			}
+		});
+		g.write("x");
+		expect(real).toBe(w.config);
+		expect(lock.startsWith(`${process.pid}:`)).toBe(true);
 	});
 
 	it("never writes over a config that changed since it was read", () => {
@@ -136,23 +153,73 @@ describe("the real effects of the otp commands", () => {
 		expect(existsSync(join(w.creds, "otp-seed.cred"))).toBe(false);
 	});
 
-	it("names what can't be decrypted and what is required and missing", () => {
+	it("names what can't be decrypted and what the service reads and isn't stored", () => {
 		const w = at();
 		putCred(w, "acme-read", "x");
 		expect(realDeps().cantStart!({ owners: { acme: { read: "cred:acme-read", write: "cred:acme-write" } } })).toEqual([
 			"acme-read",
 			"acme-write"
 		]);
-		rmSync(w.creds, { recursive: true });
 	});
+
+	it.each([
+		["otp-seed", [] as string[]],
+		["scrub-seed", ["--scrub"]]
+	])("%s stored and the other key never set up: the service is restarted", async (stored, rest) => {
+		const w = at();
+		for (const name of ["beta-read", "beta-write", stored]) putCred(w, name, "x");
+		const cfg = {
+			owners: { beta: { read: "cred:beta-read", write: "cred:beta-write" } },
+			otp: { seed: "cred:otp-seed" },
+			scrub: { credential: "cred:scrub-token", otpSeed: "cred:scrub-seed" }
+		} as ConfigLayer;
+		const real = realDeps();
+		const { d } = makeDeps({ cantStart: real.cantStart });
+		expect(await otpCommand(rest.length ? "setup" : "rotate", rest, cfg, d)).toBe(0);
+		expect(d.restart).toHaveBeenCalled();
+	});
+
+	it("an owner's token that isn't stored keeps the service from starting, with the file too", () => {
+		const w = at();
+		writeFileSync(w.secrets, JSON.stringify({ "beta-read": "x", "beta-write": "\n" }));
+		const cfg = {
+			owners: { beta: { read: "cred:beta-read", write: "cred:beta-write" } },
+			otp: { seed: "cred:otp-seed" },
+			secrets: { provider: "file", path: w.secrets }
+		} as ConfigLayer;
+		expect(realDeps().cantStart!(cfg)).toEqual(["beta-write"]);
+		rmSync(w.secrets);
+	});
+});
+
+describe("the real commands take the lock", () => {
+	const held = (w: { config: string }): void => symlinkSync("1:held", `${w.config}.lock`);
+	const BUSY = "another gh-broker command is writing (process 1)";
+
+	it("the config write of `agent add` and `agent sync`", () => {
+		const w = at();
+		const d = realDeps();
+		const cfg = d.readConfig();
+		held(w);
+		const before = readFileSync(w.config, "utf8");
+		expect(() => d.writeConfig(cfg)).toThrow(BUSY);
+		expect(readFileSync(w.config, "utf8")).toBe(before);
+	}, 20_000);
+
+	it("the store of a new key", () => {
+		const w = at();
+		held(w);
+		expect(() => realDeps().storeSeed({ ...config }, "otp-seed", "S")).toThrow(BUSY);
+		expect(existsSync(join(w.creds, "otp-seed.cred"))).toBe(false);
+	}, 20_000);
 });
 
 describe("cantStartNames", () => {
 	const names = (provider: "file" | "systemd-creds", stored: string[], bad: string[] = []) =>
 		cantStartNames({
 			provider,
-			needed: ["needed", "extra"],
-			optional: new Set(["extra"]),
+			used: ["needed", "extra"],
+			needed: ["needed"],
 			stored,
 			decrypts: (n) => !bad.includes(n)
 		});
@@ -162,7 +229,7 @@ describe("cantStartNames", () => {
 		expect(names("file", ["needed"])).toEqual([]);
 	});
 
-	it("an optional one that is stored and can't be decrypted, and a required one that is missing", () => {
+	it("an optional one that is stored and can't be decrypted, and a needed one that is missing", () => {
 		expect(names("systemd-creds", ["needed", "extra"], ["extra"])).toEqual(["extra"]);
 		expect(names("systemd-creds", [])).toEqual(["needed"]);
 		expect(names("file", ["extra"], ["extra"])).toEqual(["needed"]);
@@ -181,6 +248,16 @@ describe.each([
 		expect(d.restart).not.toHaveBeenCalled();
 		expect(d.storeSeed).toHaveBeenCalled();
 		expect([...out, ...err].join("\n")).toContain("stored, not restarted, because owner-read, owner-write can't be decrypted");
+	});
+
+	it("says so when what is stored can't be checked", async () => {
+		const cantStart = (): string[] => {
+			throw new Error("unreadable");
+		};
+		const { d, err } = makeDeps({ cantStart });
+		expect(await otpCommand(command, rest, cfg, d)).toBe(1);
+		expect(d.restart).not.toHaveBeenCalled();
+		expect(err.join("\n")).toContain("stored, not restarted, because what is stored couldn't be checked (unreadable)");
 	});
 
 	it("restarts when everything is there", async () => {

@@ -89,11 +89,6 @@ export function snapshot(dir: string, prefix = ""): Record<string, string> {
 	return out;
 }
 
-export interface Asked {
-	/** Every question and check, in order. */
-	events: string[];
-}
-
 export interface Extra extends Partial<PreflightInput> {
 	/** What is typed at a prompt, by credential name. */
 	typed?: Record<string, string>;

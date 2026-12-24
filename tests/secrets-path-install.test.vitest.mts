@@ -328,9 +328,7 @@ describe("a deployed config the loader refuses", () => {
 
 	it("is read for the path before the users and folders step", () => {
 		const read = (file: string): string => readFileSync(join(process.cwd(), "src", "cli", file), "utf8");
-		expect(read("preflight.ts")).toContain(
-			"paths.secrets = secretsPathInForce(readDeployedConfig(paths.config), paths.secrets, paths.config);"
-		);
+		expect(read("preflight.ts")).toContain("paths.secrets = secretsPathInForce(current, paths.secrets, paths.config);");
 		const src = read("install.ts");
 		expect(src.indexOf("await preflight(")).toBeGreaterThan(-1);
 		expect(src.indexOf("await preflight(")).toBeLessThan(src.indexOf("ensureServiceUser("));
@@ -374,7 +372,7 @@ describe("install.ts uses the result", () => {
 		expect(pre).toContain("const oldFileNotes = planned.after;");
 		expect(pre.indexOf("planInstallSecretsPath({")).toBeGreaterThan(pre.indexOf("await buildConfig("));
 		expect(pre.indexOf("planInstallSecretsPath({")).toBeLessThan(pre.indexOf("credentialPlan({"));
-		expect(src).toContain("paths.secrets = ready.secrets;");
+		expect(src).toContain("paths.secrets = ready.run.paths.secrets;");
 	});
 
 	it("prints the notes about the old file last, after the restart and the smoke tests, and never after a failed run", () => {

@@ -19,7 +19,7 @@
  */
 import { describe, it, expect, afterAll } from "vitest";
 import { existsSync, lstatSync, readFileSync, readlinkSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { storeStep, type StoreEffects } from "../src/cli/store-step.ts";
 import { guardedConfig, withStoreLock, StoreBusy } from "../src/cli/store-lock.ts";
 import type { ConfigLayer } from "../src/cli/config-merge.ts";
@@ -41,6 +41,12 @@ afterAll(() => drop("store-step-tests"));
 const at = (made = true): World => world("store-step-tests", made);
 const both = { "acme-read": "R", "acme-write": "W" };
 const otp = { seed: "cred:otp-seed" };
+/** The scratch install a config path belongs to. */
+const worldOf = (config: string): World => {
+	const etc = dirname(config);
+	const dir = dirname(etc);
+	return { root: dirname(dir), dir, etc, config, secrets: join(etc, "secrets.json"), creds: join(etc, "creds") };
+};
 /** A lock of another process that lives. */
 const hold = (w: World): void => {
 	rmSync(`${w.config}.lock`, { force: true });
@@ -102,7 +108,9 @@ describe("the order of the writes", () => {
 
 	it("a value that doesn't read back stops before the drop-in", async () => {
 		const { events, run } = await prepared(at());
-		expect(await run({ readCred: () => "other" })).toBe("acme-read couldn't be read back after it was stored.");
+		expect(await run({ readCred: () => "other" })).toBe(
+			"acme-read couldn't be read back after it was stored. Stored so far: acme-read, acme-write."
+		);
 		expect(events).not.toContain("write config");
 		expect(events.some((e) => e.startsWith("dropin"))).toBe(false);
 	});
@@ -162,6 +170,72 @@ describe("the lock", () => {
 		deploy(w, { otp });
 		const { run } = await prepared(w);
 		expect(await run({ writeDropin: () => hold(w) })).toContain("The key shown above (otp-seed) is stored.");
+	});
+});
+
+describe("another error after a key was stored or shown", () => {
+	it("says what was stored and what became of the key", async () => {
+		const w = at();
+		deploy(w, { otp });
+		const { run } = await prepared(w);
+		const message = await run({
+			writeDropin: () => {
+				throw new Error("no room");
+			}
+		});
+		expect(message).toBe("no room Stored so far: acme-read, acme-write, otp-seed. The key shown above (otp-seed) is stored.");
+	});
+
+	it("a sync warning is told even when a later write fails", async () => {
+		const { events, run } = await prepared(at());
+		await run({
+			syncCreds: () => "not synced",
+			writeConfig: () => {
+				throw new Error("no room");
+			}
+		});
+		expect(events).toContain("log not synced");
+	});
+});
+
+describe("the lock is checked directly before each write", () => {
+	it.each([
+		["systemd-creds", "the drop-in", "syncCreds", "dropin"],
+		["systemd-creds", "the removal of the old file", "writeDropin", "remove plaintext"],
+		["systemd-creds", "the config", "removePlaintext", "write config"],
+		["file", "the drop-in's removal", "readSecrets", "remove dropin"],
+		["file", "the config", "removeDropin", "write config"]
+	] as const)("%s, taken over just before %s", async (provider, _what, before, write) => {
+		const { ready, events, run } = await prepared(at(), ["-y", "--secrets-provider", provider]);
+		const w = worldOf(ready.run.paths.config);
+		const real = effects(w, ready, events);
+		const message = await run({
+			[before]: () => {
+				const value = (real[before] as () => unknown)();
+				hold(w);
+				return value;
+			}
+		});
+		expect(message).toContain("the lock was taken over while writing");
+		expect(events.some((e) => e.startsWith(write))).toBe(false);
+	});
+
+	it.each([
+		["systemd-creds", "cred "],
+		["file", "write secrets"]
+	])("%s, taken over before the first write", async (provider, write) => {
+		const w = at();
+		const { ready, events, run } = await prepared(w, ["-y", "--secrets-provider", provider]);
+		// the storages are looked at again under the lock: it is taken over right there
+		const creds = ready.run.seen.creds;
+		Object.defineProperty(ready.run.seen, "creds", {
+			get: () => {
+				if (lstatSync(`${w.config}.lock`, { throwIfNoEntry: false })) hold(w);
+				return creds;
+			}
+		});
+		expect(await run()).toContain("the lock was taken over while writing; stored so far: nothing.");
+		expect(events.some((e) => e.startsWith(write))).toBe(false);
 	});
 });
 

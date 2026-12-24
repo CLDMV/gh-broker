@@ -18,11 +18,23 @@
  * real files. Each stop leaves everything as it was, says so, and the command it prints goes through.
  */
 import { describe, it, expect, afterAll } from "vitest";
-import { existsSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { parseArgs } from "../src/cli/install-args.ts";
 import { commandWith, UNCHANGED } from "../src/cli/preflight.ts";
-import { check, deploy, drop, example, putCred, putSecrets, snapshot, world, type Extra, type World } from "./helpers/install-world.mts";
+import {
+	ME,
+	check,
+	deploy,
+	drop,
+	example,
+	putCred,
+	putSecrets,
+	snapshot,
+	world,
+	type Extra,
+	type World
+} from "./helpers/install-world.mts";
 
 afterAll(() => drop("install-checks-tests"));
 const at = (made = true): World => world("install-checks-tests", made);
@@ -129,6 +141,59 @@ describe("a stop before the first change", () => {
 	});
 });
 
+describe("the config folder, whose group and mode the install sets itself", () => {
+	// no service ids: the folders are entered by the others' bit
+	const run = (w: World, path: string, extra: Extra = {}) =>
+		check(w, ["-y", "--secrets-provider", "file", "--secrets-path", path], { imported: both, service: {}, ...extra });
+
+	it.each([0o700, 0o777])("there with mode %s: a new path in it goes through", async (mode) => {
+		const w = at();
+		chmodSync(w.dir, 0o755);
+		chmodSync(w.etc, mode);
+		const path = join(w.etc, "tokens.json");
+		expect((await run(w, path)).places.secrets).toBe(path);
+	});
+
+	it.each([
+		[0o700, "the service user can't enter"],
+		[0o777, "can be changed by other users"]
+	])("another folder with mode %s still stops the run", async (mode, text) => {
+		const w = at();
+		chmodSync(w.dir, 0o755);
+		const other = join(w.dir, "other");
+		mkdirSync(other);
+		chmodSync(other, mode);
+		const before = snapshot(w.dir);
+		await expect(run(w, join(other, "tokens.json"))).rejects.toThrow(text);
+		expect(snapshot(w.dir)).toEqual(before);
+	});
+
+	it("still has to be root's", async () => {
+		const w = at();
+		chmodSync(w.dir, 0o755);
+		await expect(run(w, join(w.etc, "tokens.json"), { trustedUid: ME + 1 })).rejects.toThrow("can be changed by other users");
+	});
+
+	it("missing: a new path in the folder to be made goes through, and nothing is made", async () => {
+		const w = at(false);
+		chmodSync(w.dir, 0o755);
+		const path = join(w.etc, "tokens.json");
+		const ready = await run(w, path);
+		expect(ready.places.secrets).toBe(path);
+		expect(existsSync(w.etc)).toBe(false);
+	});
+
+	it("open to others with a link in it: stops, and names the line that helps", async () => {
+		const w = at();
+		writeFileSync(join(w.dir, "real.json"), JSON.stringify(example));
+		symlinkSync(join(w.dir, "real.json"), w.config);
+		chmodSync(w.etc, 0o777);
+		const message = await stops(w, ["-y"], { imported: both });
+		expect(message).toContain("is a link in a folder that others can write to");
+		expect(message).toContain(`\`sudo chown root ${w.etc} && sudo chmod 0750 ${w.etc}\` puts the folder right.`);
+	});
+});
+
 describe("the command in a message", () => {
 	it("replaces the named storage, leaves --secret out and quotes what isn't plain", () => {
 		expect(
@@ -156,7 +221,8 @@ describe("what the checks hand on", () => {
 		const ready = await check(w, [], { events, typed: { "acme-read": "R", "acme-write": "W" } });
 		expect(ready.run.plan.imported).toEqual({ "acme-read": "R", "acme-write": "W" });
 		expect(ready.run.seedName).toBe("otp-seed");
-		expect(events).toEqual(["typed acme-read", "typed acme-write", "test-encrypt"]);
+		// no storage is named or found: that is asked first
+		expect(events).toEqual(["choose", "typed acme-read", "typed acme-write", "test-encrypt"]);
 	});
 
 	it("a value taken from the other storage isn't handed on as a given one", async () => {
@@ -176,6 +242,18 @@ describe("what the checks hand on", () => {
 		const events: string[] = [];
 		await check(w, ["-y"], { events });
 		expect(events).toEqual([]);
+	});
+
+	it("a config that names its own secrets path: that file and its place are the run's", async () => {
+		const w = at();
+		const own = join(w.dir, "own", "tokens.json");
+		mkdirSync(join(w.dir, "own"));
+		chmodSync(join(w.dir, "own"), 0o755);
+		deploy(w, { secrets: { provider: "file", path: own } });
+		writeFileSync(own, JSON.stringify(both));
+		const ready = await check(w, ["-y"]);
+		expect(ready.run.paths.secrets).toBe(own);
+		expect(ready.places.secrets).toBe(own);
 	});
 
 	it("the deployed config is kept as the text it was", async () => {
