@@ -257,11 +257,17 @@ export function realDeps(): CliDeps {
 		now: () => Date.now(),
 		isRoot,
 		host: () => hostname(),
-		readConfig: (): ConfigLayer => JSON.parse(readFileSync(configPath(), "utf8")),
+		configPlace: () => resolveWriteTarget(configPath()),
+		readConfig: (place): ConfigLayer => JSON.parse(readFileSync(place ?? configPath(), "utf8")),
 		// Atomic: agent commands now write the live config, and a torn file would stop the daemon.
 		// A link at the config path is followed when its folder is root's, as the installer does.
-		writeConfig: (cfg) =>
-			writeFileFollowingLink(configPath(), JSON.stringify(cfg, null, "\t") + "\n", { uid: 0, gid: requireGid(SVC), mode: 0o640 }),
+		writeConfig: (cfg, place) =>
+			writeFileFollowingLink(
+				configPath(),
+				JSON.stringify(cfg, null, "\t") + "\n",
+				{ uid: 0, gid: requireGid(SVC), mode: 0o640 },
+				place === undefined ? {} : { place }
+			),
 		groups: () => parseGroups(readText("/etc/group") ?? ""),
 		userInfo: (user) => {
 			const r = run("getent", ["passwd", user], { allowFail: true });

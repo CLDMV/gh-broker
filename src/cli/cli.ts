@@ -30,7 +30,11 @@ import type { ConfigLayer } from "./config-merge.ts";
 /** Every effect the `gh-broker` CLI uses: every command set's effects, plus the root check and the config read. */
 export interface CliDeps extends OtpDeps, AgentDeps, ScrubDeps, ReconnectDeps, UpgradeDeps {
 	isRoot: () => boolean;
-	readConfig: () => ConfigLayer;
+	/** The real place the config path means right now (see resolveWriteTarget). */
+	configPlace?: () => string;
+	/** `place` is what {@link CliDeps.configPlace} gave earlier in this run; without one the config path is used. */
+	readConfig: (place?: string) => ConfigLayer;
+	writeConfig: (config: ConfigLayer, place?: string) => void;
 	/** The `connect` bridge's own effects (see ConnectDeps): it runs as the agent user, before the root gate. */
 	connectDeps: ConnectDeps;
 }
@@ -125,9 +129,22 @@ export async function runCli(argv: string[], d: CliDeps): Promise<number> {
 		d.error(`gh-broker ${name}: must run as root: sudo gh-broker ${name}`);
 		return 1;
 	}
+	// A command that changes the config works out its real place once, before the read, and uses it for the read and
+	// the write, so a link changed in between can't put one file's content over another (#442). A place that can't
+	// be worked out only stops the write: the rest of the command (closing an agent's socket) still runs.
+	const changes = group === "agent" && ["add", "remove", "sync"].includes(command!);
+	let place: string | undefined;
+	let noPlace: Error | undefined;
+	if (changes) {
+		try {
+			place = d.configPlace?.();
+		} catch (err) {
+			noPlace = err as Error;
+		}
+	}
 	let config: ConfigLayer;
 	try {
-		config = d.readConfig();
+		config = d.readConfig(place);
 	} catch (err) {
 		d.error(`gh-broker ${name}: cannot read the broker config: ${(err as Error).message}`);
 		return 1;
@@ -142,7 +159,12 @@ export async function runCli(argv: string[], d: CliDeps): Promise<number> {
 			if (command === "waive") return await waive(rest, config, d);
 			return await scrubCommand(command!, rest, config, d);
 		}
-		return await (group === "otp" ? otpCommand : agentCommand)(command!, rest, config, d);
+		if (group === "otp") return await otpCommand(command!, rest, config, d);
+		const writeConfig = (next: ConfigLayer): void => {
+			if (noPlace) throw noPlace;
+			d.writeConfig(next, place);
+		};
+		return await agentCommand(command!, rest, config, changes ? { ...d, writeConfig } : d);
 	} catch (err) {
 		d.error(`gh-broker ${name}: ${(err as Error).message}`);
 		return 1;
