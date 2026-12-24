@@ -39,7 +39,7 @@ export interface Seen {
 }
 
 /** A look that failed. It is never taken for "not there". */
-export function lookFailed(path: string, err: unknown): Error {
+function lookFailed(path: string, err: unknown): Error {
 	return new Error(`couldn't look at ${path} (${(err as NodeJS.ErrnoException).code ?? "error"}).`, { cause: err });
 }
 
@@ -84,6 +84,10 @@ export interface StoreRun {
 	/** The real place of the config: the lock lies beside it. */
 	configPlace: string;
 	seen: Seen;
+	/** Every name the config uses: what `seen` covers. */
+	used: string[];
+	/** The storage the service uses now, when the run stores into the other one. */
+	moving?: string | undefined;
 	/** The names of the keys to make. */
 	seedName: string | undefined;
 	scrubSeedName: string | undefined;
@@ -126,7 +130,7 @@ export async function storeStep(run: StoreRun, io: StoreEffects): Promise<void> 
 	const minted: string[] = [];
 	const written: string[] = [];
 	const meanwhile = (): void => {
-		const what = changedSince(seen, paths, run.plan.needed);
+		const what = changedSince(seen, paths, run.used);
 		if (what) throw new Changed(what);
 	};
 	try {
@@ -211,32 +215,19 @@ export async function storeStep(run: StoreRun, io: StoreEffects): Promise<void> 
 					: [`${(err as Error).message} Stored so far: ${soFar}.`];
 		for (const name of keys)
 			text.push(written.includes(name) ? `The key shown above (${name}) is stored.` : `The key shown above (${name}) is not in use.`);
+		if (run.moving && keys.some((name) => written.includes(name)))
+			text.push(
+				`It is stored in ${provider}, but the service still uses ${run.moving}. Keep both entries, run the same command again and choose the one in ${provider}.`
+			);
 		if (minted.some((name) => !written.includes(name)))
 			text.push("The npm token created in this run isn't stored; revoke it in your npm account's Access Tokens settings.");
 		throw new Error(text.join(" "), { cause: err });
 	}
 }
 
-class Changed extends Error {
+export class Changed extends Error {
 	constructor(what: string) {
 		super(`${what} was changed meanwhile; run the command again.`);
 		this.name = "Changed";
 	}
-}
-
-/**
- * The names that keep the service from starting with what is stored: with systemd-creds every stored one
- * the config uses that can't be decrypted, and every one the service reads at its start that isn't stored.
- */
-export function cantStartNames(o: {
-	provider: "systemd-creds" | "file";
-	used: string[];
-	/** what the service reads when it starts (`startCredNames`) */
-	needed: string[];
-	stored: string[];
-	decrypts: (name: string) => boolean;
-}): string[] {
-	const stored = new Set(o.stored);
-	const needed = new Set(o.needed);
-	return o.used.filter((name) => (stored.has(name) ? o.provider === "systemd-creds" && !o.decrypts(name) : needed.has(name)));
 }

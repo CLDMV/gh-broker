@@ -64,20 +64,24 @@ export function explicitValue(
 	return undefined;
 }
 
-/** Where the plan took a value from. */
-export type CredentialSource = "given" | "minted" | "file" | "decrypted" | "typed";
+/** A `--secret` name the config doesn't use stops. */
+export function assertKnownSecrets(cliSecrets: Record<string, string>, needed: string[]): void {
+	const unknown = Object.keys(cliSecrets).filter((n) => !needed.includes(n));
+	if (unknown.length)
+		throw new Error(`--secret names no credential this config uses: ${unknown.join(", ")} (it uses: ${needed.join(", ")})`);
+}
+
+export const mintStop = (name: string): string =>
+	`creating the npm token needs a browser login and prompts — run interactively, or supply an existing token via --secret, --secrets-file or env ${envSecretKey(name)}`;
+export const missingStop = (name: string): string =>
+	`missing credential "${name}" — provide via --secret, --secrets-file or env ${envSecretKey(name)}`;
+export const appKeyStop = (name: string): string =>
+	`credential "${name}" is a GitHub App private key (multi-line PEM); the single-line prompt can't accept it — supply it via --secrets-file or env ${envSecretKey(name)}`;
 
 export function credentialPlan(o: CredentialPlanOptions) {
-	const unknown = Object.keys(o.cliSecrets).filter((n) => !o.needed.includes(n));
-	if (unknown.length)
-		throw new Error(`--secret names no credential this config uses: ${unknown.join(", ")} (it uses: ${o.needed.join(", ")})`);
+	assertKnownSecrets(o.cliSecrets, o.needed);
 
 	const explicit = (name: string): string | undefined => explicitValue(name, o);
-	const sources = new Map<string, CredentialSource>();
-	const from = <V extends string | Promise<string>>(name: string, source: CredentialSource, value: V): V => {
-		sources.set(name, source);
-		return value;
-	};
 	const minting = (name: string): boolean => o.mints(name) && explicit(name) === undefined;
 	/** A new value is supplied for this run, so a stored one is replaced. */
 	const replaces = (name: string): boolean => explicit(name) !== undefined || minting(name);
@@ -85,36 +89,30 @@ export function credentialPlan(o: CredentialPlanOptions) {
 	/** The value for `name`, or undefined for a skipped optional credential. */
 	const resolve = async (name: string): Promise<string | undefined> => {
 		const given = explicit(name);
-		if (given) return from(name, "given", given);
+		if (given) return given;
 		if (minting(name)) {
-			if (o.nonInteractive)
-				throw new Error(
-					`creating the npm token needs a browser login and prompts — run interactively, or supply an existing token via --secret, --secrets-file or env ${envSecretKey(name)}`
-				);
-			return from(name, "minted", o.mint(name));
+			if (o.nonInteractive) throw new Error(mintStop(name));
+			return o.mint(name);
 		}
 		const fromFile = o.existingFile[name];
-		if (typeof fromFile === "string" && fromFile) return from(name, "file", fromFile);
+		if (typeof fromFile === "string" && fromFile) return fromFile;
 		const dec = o.decrypt(name);
 		if (dec) {
 			o.log(`  ${name}: migrated from systemd-creds`);
-			return from(name, "decrypted", dec);
+			return dec;
 		}
 		if (o.optional.has(name)) {
 			if (o.nonInteractive) return undefined;
 			const answer = await o.promptHidden(`  ${name} (input hidden; Enter to skip — its tools stay hidden): `);
-			return answer ? from(name, "typed", answer) : undefined;
+			return answer || undefined;
 		}
-		if (o.nonInteractive)
-			throw new Error(`missing credential "${name}" — provide via --secret, --secrets-file or env ${envSecretKey(name)}`);
+		if (o.nonInteractive) throw new Error(missingStop(name));
 		if (name === o.appKeyName) {
-			throw new Error(
-				`credential "${name}" is a GitHub App private key (multi-line PEM); the single-line prompt can't accept it — supply it via --secrets-file or env ${envSecretKey(name)}`
-			);
+			throw new Error(appKeyStop(name));
 		}
 		const entered = await o.promptHidden(`  ${name} (input hidden): `);
 		if (!entered) throw new Error(`empty value for "${name}"`);
-		return from(name, "typed", entered);
+		return entered;
 	};
 
 	const skipped = (name: string): void =>
@@ -174,8 +172,5 @@ export function credentialPlan(o: CredentialPlanOptions) {
 		return tokens;
 	};
 
-	/** Where the value of `name` came from; undefined for one that was kept or has none. */
-	const source = (name: string): CredentialSource | undefined => sources.get(name);
-
-	return { explicit, replaces, resolve, source, storeSystemd, storeFile };
+	return { explicit, replaces, resolve, storeSystemd, storeFile };
 }

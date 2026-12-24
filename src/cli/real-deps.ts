@@ -30,22 +30,21 @@ import { nodeFloorMin, NODE_LINK_DIR, type NodeSourceDeps } from "./system.ts";
 import { distBinMember, distTarballName, expectedSha, latestLts, sha256Hex, verifyExtracted, verifyTarball } from "./node-dist.ts";
 import { SEMVER } from "./upgrade.ts";
 import { stateStore, writeFileAtomic, storeSeed } from "./otp.ts";
-import { fsyncPath, renameSynced, resolveWriteTarget, writeFileFollowingLink } from "../write-all.ts";
+import { fsyncPath, renameSynced, resolveWriteTarget, syncDirSync, writeFileFollowingLink } from "../write-all.ts";
 import { ensureStoreDirs, readScrubFile } from "../scrub/store.ts";
 import { writeScrubFile } from "./scrub.ts";
 import { pinner, readOwnedFile, scanConfigFolders, sessionConfigFolders } from "./mcp-config.ts";
 import { tmuxPaneText, tmuxPanes, tmuxSend, tmuxSockets } from "./tmux.ts";
 import { WAIT_UNIT } from "./reconnect.ts";
-import { readSecretsFile, writeSecretsFile, referencedCredNames } from "./secret-store.ts";
-import { backendOf, startCredNames, tokenFrom } from "../secrets.ts";
+import { readSecretsFile, writeSecretsFile, dropSecretsEntry, referencedCredNames } from "./secret-store.ts";
+import { backendOf } from "../secrets.ts";
 import { resolveSecretsPath } from "../paths.ts";
 import { credFile, credNamesIn, credsDirOf } from "./cred-files.ts";
-import type { Config } from "../types.ts";
 import { guardedConfig, checkedSeedIo, configPlaceOf, withStoreLock } from "./store-lock.ts";
-import { cantStartNames } from "./store-step.ts";
+import { cantStartFrom } from "./stores.ts";
+import type { ConfigLayer } from "./config-merge.ts";
 import { smokeTest } from "./smoke.ts";
 import type { CliDeps } from "./cli.ts";
-import type { ConfigLayer } from "./config-merge.ts";
 import type { FileOwner } from "./mcp-config.ts";
 import {
 	run,
@@ -211,6 +210,70 @@ export function nodeSourceDeps(log: (m: string) => void): NodeSourceDeps {
 	};
 }
 
+/** One value into the storage the config names, under the lock: `otp rotate`, `otp setup --scrub` and the installer. */
+export function storeCredential(o: {
+	config: ConfigLayer;
+	name: string;
+	value: string;
+	configPath: string;
+	/** Throws when what this write is based on has changed. */
+	unchanged: () => void;
+}): "file" | "systemd-creds" {
+	const { config: cfg } = o;
+	const secrets = resolveSecretsPath(cfg.secrets?.path);
+	const gid = requireGid(SVC);
+	// One place per run: read from it and write to it, and the write only compares before its rename.
+	const place = backendOf(cfg) === "file" ? resolveWriteTarget(secrets) : undefined;
+	return withStoreLock(configPlaceOf(o.configPath), (check) => {
+		o.unchanged();
+		// A missing secrets file is not an empty one: a write would leave only the new key in it.
+		if (place !== undefined && !isThere(place)) throw new Error(`the secrets file ${secrets} is missing`);
+		const used = new Set(referencedCredNames(cfg));
+		return storeSeed({
+			config: cfg,
+			name: o.name,
+			seed: o.value,
+			paths: { secrets, credsDir: credsDirOf(o.configPath) },
+			io: checkedSeedIo(
+				{
+					readSecretsFile: (p) => readSecretsFile(place ?? p),
+					writeSecretsFile: (p, v) => writeSecretsFile(p, v, { gid }, place === undefined ? {} : { place }),
+					removeFile: (f) => rmSync(f, { force: true }),
+					// The new .cred is on disk before it replaces the old one, and the folder is synced after.
+					encrypt: (n, v, f) => {
+						systemdCredsEncrypt(n, v, f);
+						fsyncPath(f);
+					},
+					rename: (from, to) => renameSynced(from, to),
+					listCreds: (dir) => credNamesIn(dir).filter((n) => used.has(n)),
+					writeDropin: writeCredsDropin
+				},
+				check
+			)
+		});
+	});
+}
+
+/** One name out of a storage the service doesn't use, under the same lock. */
+export function dropCredential(o: {
+	from: "file" | "systemd-creds";
+	name: string;
+	secrets: string;
+	configPath: string;
+	unchanged: () => void;
+}): void {
+	const gid = requireGid(SVC);
+	withStoreLock(configPlaceOf(o.configPath), (check) => {
+		o.unchanged();
+		check();
+		if (o.from === "file") return dropSecretsEntry(o.secrets, o.name, { gid });
+		const credsDir = credsDirOf(o.configPath);
+		rmSync(credFile(credsDir, o.name), { force: true });
+		const failed = syncDirSync(credsDir);
+		if (failed) throw new Error(failed);
+	});
+}
+
 /** The real effects for src/cli/cli.ts `runCli` (also used by the installer for the MCP config and smoke test). */
 export function realDeps(): CliDeps {
 	let store: ReturnType<typeof stateStore> | undefined;
@@ -303,52 +366,14 @@ export function realDeps(): CliDeps {
 		holdingMarkerRead: async () => (await scrubGithubForRoot()).holdingMarker(),
 		holdingMarkerDelete: async (sha) => (await scrubGithubForRoot()).deleteHoldingMarker(sha),
 		identity: async (fullName) => (await scrubGithubForRoot()).identity(fullName) ?? undefined,
-		storeSeed: (cfg, name, seed) => {
-			const secrets = resolveSecretsPath(cfg.secrets?.path);
-			const gid = requireGid(SVC);
-			// One place per run: read from it and write to it, and the write only compares before its rename.
-			const place = backendOf(cfg) === "file" ? resolveWriteTarget(secrets) : undefined;
-			return withStoreLock(configPlaceOf(configPath()), (check) => {
-				configFile.assertUnchanged();
-				// A missing secrets file is not an empty one: a write would leave only the new key in it.
-				if (place !== undefined && !isThere(place)) throw new Error(`the secrets file ${secrets} is missing`);
-				const used = new Set(referencedCredNames(cfg));
-				return storeSeed({
-					config: cfg,
-					name,
-					seed,
-					paths: { secrets, credsDir: credsDirOf(configPath()) },
-					io: checkedSeedIo(
-						{
-							readSecretsFile: (p) => readSecretsFile(place ?? p),
-							writeSecretsFile: (p, v) => writeSecretsFile(p, v, { gid }, place === undefined ? {} : { place }),
-							removeFile: (f) => rmSync(f, { force: true }),
-							// The new .cred is on disk before it replaces the old one, and the folder is synced after.
-							encrypt: (n, v, f) => {
-								systemdCredsEncrypt(n, v, f);
-								fsyncPath(f);
-							},
-							rename: (from, to) => renameSynced(from, to),
-							listCreds: (dir) => credNamesIn(dir).filter((n) => used.has(n)),
-							writeDropin: writeCredsDropin
-						},
-						check
-					)
-				});
-			});
-		},
-		cantStart: (cfg) => {
-			const provider = backendOf(cfg);
-			const credsDir = credsDirOf(configPath());
-			const nonEmpty = (tokens: Record<string, string>): string[] => Object.keys(tokens).filter((n) => tokenFrom(tokens[n]!) !== undefined);
-			return cantStartNames({
-				provider,
-				used: referencedCredNames(cfg),
-				needed: startCredNames({ owners: {}, ...cfg } as Config),
-				stored: provider === "file" ? nonEmpty(readSecretsFile(resolveSecretsPath(cfg.secrets?.path))) : credNamesIn(credsDir),
-				decrypts: (n) => Boolean(trySystemdCredDecrypt(n, credFile(credsDir, n)))
-			});
-		},
+		storeSeed: (cfg, name, seed) =>
+			storeCredential({ config: cfg, name, value: seed, configPath: configPath(), unchanged: configFile.assertUnchanged }),
+		cantStart: (cfg) =>
+			cantStartFrom({
+				config: cfg,
+				paths: { secrets: resolveSecretsPath(cfg.secrets?.path), credsDir: credsDirOf(configPath()) },
+				decrypt: trySystemdCredDecrypt
+			}),
 		restart: restartService,
 		// Every tmux command runs AS THE AGENT (uid/gid, its HOME, no $TMUX) — see src/cli/tmux.ts.
 		tmuxSockets: (info) => tmuxSockets(info),

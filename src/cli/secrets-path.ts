@@ -314,8 +314,8 @@ export function namedSecretsPath(o: {
 /**
  * What the installer does about the secrets file's path, in one function so a test can drive it:
  * the path in force (the deployed config's own, else the one the daemon printed), the path the new
- * config names, the stop or the plan, the real place of the path that will be written, and the file
- * read again from there so tokens already in it are kept. `after` is called once the file is written.
+ * config names, the stop or the plan, and the real place of the path that will be written. `after` is
+ * called once the file is written.
  */
 export function planInstallSecretsPath(
 	o: {
@@ -323,12 +323,11 @@ export function planInstallSecretsPath(
 		merged: { secrets?: { path?: string } };
 		printed: string;
 		configPath: string;
-		readExisting: (path: string) => Record<string, string>;
 		/** The real place of the path the run writes; a new path's own is worked out by {@link planSecretsPath}. */
 		placeOf: () => string | undefined;
 		io?: SecretsPathIo;
 	} & PathPolicy
-): { path: string; place: string | undefined; existingFile: Record<string, string>; after: () => string[] } {
+): { path: string; place: string | undefined; after: () => string[] } {
 	const { inForce, next } = namedSecretsPath(o);
 	const io = o.io ?? realSecretsPathIo;
 	const planned = planSecretsPath(
@@ -346,5 +345,5 @@ export function planInstallSecretsPath(
 	);
 	// Worked out once: here only for a path planSecretsPath didn't look up (the one already in force).
 	const place = planned.place ?? o.placeOf();
-	return { path: planned.path, place, existingFile: o.readExisting(planned.path), after: () => oldFileNote(planned.old, planned.path, io) };
+	return { path: planned.path, place, after: () => oldFileNote(planned.old, planned.path, io) };
 }

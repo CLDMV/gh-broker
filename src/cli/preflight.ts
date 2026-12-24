@@ -23,30 +23,20 @@
 import { realpathSync } from "node:fs";
 import { installPlaces } from "./places.ts";
 import { namedSecretsPath, planInstallSecretsPath, secretsPathInForce } from "./secrets-path.ts";
-import { buildConfig, readDeployedConfig, secretsBlock, planNpm, type ConfigLayer, type DeployConfig } from "./config-merge.ts";
-import {
-	readSecretsFile,
-	SecretsFileError,
-	secretsAdvice,
-	referencedCredNames,
-	optionalCredNames,
-	detectSecretsProvider
-} from "./secret-store.ts";
+import { buildConfig, readDeployedConfig, planNpm, type ConfigLayer, type DeployConfig } from "./config-merge.ts";
+import { referencedCredNames, optionalCredNames } from "./secret-store.ts";
 import { type InstallArgs } from "./install-args.ts";
-import { seedCredName, seedExists } from "./otp.ts";
+import { seedCredName } from "./otp.ts";
 import { scrubSeedCredName } from "./otp-cli.ts";
-import { credentialPlan, explicitValue } from "./credentials.ts";
-import { credFile, credNamesIn, credsDirOf } from "./cred-files.ts";
-import { backendOf } from "../secrets.ts";
-import { isThere } from "./exists.ts";
-import { configText, credsSignature, lookFailed, secretsSignature, type StoreRun } from "./store-step.ts";
+import { assertKnownSecrets, explicitValue } from "./credentials.ts";
+import { credsDirOf } from "./cred-files.ts";
+import { configText, type StoreRun } from "./store-step.ts";
+import { settle, storeNotes, SettledStop, type SettleInput } from "./stores-flow.ts";
+import type { Backend } from "./stores.ts";
 
 export const UNCHANGED = "Nothing was changed; the installed version keeps running.";
 
-/** Stands for a value that is made later (a new key, the npm token). */
-const LATER = "made-later";
-
-export type Backend = "systemd-creds" | "file";
+export type { Backend };
 
 export interface PreflightInput {
 	argv: string[];
@@ -70,6 +60,14 @@ export interface PreflightInput {
 	decrypt: (name: string, file: string) => string | null | undefined;
 	/** Encrypt a short text; throws when systemd-creds can't. */
 	testEncrypt: () => void;
+	/** Whether there is a terminal to answer on. */
+	tty?: boolean;
+	/** Parts of an earlier install are there. */
+	earlier?: boolean;
+	/** What the question round carries out at once. */
+	showKey: SettleInput["showKey"];
+	put: SettleInput["put"];
+	drop: SettleInput["drop"];
 }
 
 export interface Preflight {
@@ -78,21 +76,27 @@ export interface Preflight {
 	run: Omit<StoreRun, "configPlace">;
 	/** What {@link checkPlaces} needs. */
 	places: { current: ConfigLayer | null; inForce: string };
+	/** What the question round carried out already. */
+	settled: string[];
+	/** The lines about the storages once the install is done. */
+	notes: () => string[];
 }
 
 const PLAIN = /^[A-Za-z0-9_./:=@-]+$/;
 const quoted = (arg: string): string => (PLAIN.test(arg) ? arg : `'${arg.replaceAll("'", "'\\''")}'`);
 
 /** This run's own line with the storage named. `--secret` pairs are left out and their names listed. */
-export function commandWith(command: string[], argv: string[], provider: Backend): string {
+export function commandWith(command: string[], argv: string[], provider: Backend | undefined, secretsFile?: string): string {
 	const kept: string[] = [];
 	const left: string[] = [];
 	for (let i = 0; i < argv.length; i++) {
-		if (argv[i] === "--secrets-provider") i++;
+		if (argv[i] === "--secrets-provider" || (secretsFile !== undefined && argv[i] === "--secrets-file")) i++;
 		else if (argv[i] === "--secret") left.push(String(argv[++i]).split("=")[0]!);
 		else kept.push(argv[i]!);
 	}
-	const line = [...command, "install", ...kept, "--secrets-provider", provider].map(quoted).join(" ");
+	if (provider) kept.push("--secrets-provider", provider);
+	if (secretsFile !== undefined) kept.push("--secrets-file", secretsFile);
+	const line = [...command, "install", ...kept].map(quoted).join(" ");
 	return left.length ? `\`${line}\` (and give --secret again for: ${left.join(", ")})` : `\`${line}\``;
 }
 
@@ -128,46 +132,12 @@ function deployedConfig(path: string): ConfigLayer | null {
 	return current;
 }
 
-/** Whether a `.cred` of this name is there; a look that fails stops. */
-function credExistsIn(credsDir: string, name: string): boolean {
-	const file = credFile(credsDir, name);
-	try {
-		return isThere(file);
-	} catch (err) {
-		throw lookFailed(file, err);
-	}
-}
-
-/**
- * The plaintext secrets file ({} if none). One that is there but can't be used stops the install,
- * with advice that depends on the backend in the deployed config and on which needed credentials
- * already have a `.cred` file.
- */
-function readExistingSecrets(path: string, config: ConfigLayer, credsDir: string, current: ConfigLayer | null): Record<string, string> {
-	try {
-		return readSecretsFile(path);
-	} catch (err) {
-		if (!(err instanceof SecretsFileError)) throw err;
-		const optional = new Set(optionalCredNames(config));
-		const missing = referencedCredNames(config).filter((n) => !optional.has(n) && !credExistsIn(credsDir, n));
-		const advice = secretsAdvice({ backend: backendOf(current), reason: err.reason, missing });
-		throw new Error(`${err.base} ${advice}`, { cause: err });
-	}
-}
-
-/** With the file as storage, an entry that isn't a text would be lost by the next write. */
-function assertTexts(path: string): void {
-	const text = configText(path);
-	if (text === undefined) return;
-	for (const [name, value] of Object.entries(JSON.parse(text) as Record<string, unknown>))
-		if (typeof value !== "string") throw notText(name, path);
-}
-
 /** Every check and question of an install. Every stop throws and says that nothing was changed. */
 export async function preflight(o: PreflightInput): Promise<Preflight> {
 	try {
 		return await checks(o);
 	} catch (err) {
+		if (err instanceof SettledStop) throw err;
 		throw new Error(`${(err as Error).message}\n${UNCHANGED}`, { cause: err });
 	}
 }
@@ -186,8 +156,6 @@ async function checks(o: PreflightInput): Promise<Preflight> {
 
 	// --- config: merge(example, current) ---
 	o.step("config (example + deployed + --config + flags)");
-	let seenSecrets = secretsSignature(paths.secrets); // before reading, like every signature
-	let existingFile = readExistingSecrets(paths.secrets, current ?? o.example, credsDir, current);
 	const built = await buildConfig({
 		example: o.example,
 		current,
@@ -202,11 +170,7 @@ async function checks(o: PreflightInput): Promise<Preflight> {
 	// wrong with its place is said by checkPlaces.
 	const inForce = paths.secrets;
 	const { next } = namedSecretsPath({ current, merged, printed: inForce, configPath: paths.config });
-	if (next !== inForce) {
-		log(`  secrets: ${next}`);
-		seenSecrets = secretsSignature(next);
-		existingFile = readExistingSecrets(next, merged, credsDir, current);
-	}
+	if (next !== inForce) log(`  secrets: ${next}`);
 	paths.secrets = next;
 
 	// --- npm integration (npm_scaffold): opt-in ---
@@ -221,105 +185,82 @@ async function checks(o: PreflightInput): Promise<Preflight> {
 	const npmMint = npm.mint;
 	const npmTokenName = merged.npm?.token?.startsWith("cred:") ? merged.npm.token.slice("cred:".length) : undefined;
 
-	// --- secrets: operator chooses the backend ---
+	// --- secrets: where every credential lives, what is open, the questions ---
 	o.step("secrets");
 	const needed = referencedCredNames(merged);
-	const optional = new Set(optionalCredNames(merged));
 	for (const name of needed)
 		if (Object.hasOwn(o.imported, name) && typeof o.imported[name] !== "string") throw notText(name, opts.secretsFile!);
-	const seenCreds = credsSignature(credsDir, needed);
-	const priorProvider = backendOf(merged);
-	let provider: Backend | undefined = opts.provider;
-	if (!provider) {
-		// An existing install already has a backend — keep it rather than asking again. Only a
-		// first install (or an ambiguous one) falls through to the prompt.
-		let credNames: string[];
-		try {
-			// No creds folder yet means nothing is encrypted on disk.
-			credNames = credNamesIn(credsDir);
-		} catch (err) {
-			throw lookFailed(credsDir, err);
-		}
-		const detected = detectSecretsProvider({
-			configured: current?.secrets?.provider,
-			credNames,
-			fileTokenNames: Object.keys(existingFile)
-		});
-		if (detected) {
-			provider = detected;
-			log(`  keeping existing backend: ${provider} (change it with --secrets-provider)`);
-		}
+	assertKnownSecrets(opts.cliSecrets, needed);
+	const given: Record<string, string> = {};
+	for (const name of needed) {
+		const value = explicitValue(name, { cliSecrets: opts.cliSecrets, imported: o.imported, env: o.env });
+		if (value !== undefined) given[name] = value;
 	}
-	if (!provider) provider = opts.nonInteractive ? priorProvider : await o.choose(priorProvider);
-	log(`  backend: ${provider}`);
-	merged.secrets = secretsBlock(provider, merged.secrets);
-	if (provider === "file") assertTexts(paths.secrets);
-
+	const fromFile = o.operatorFile?.secrets?.provider as Backend | undefined;
 	// The App private key (if config.app is ever set) is a multi-line PEM the
 	// single-line prompt can't accept — it must be supplied out-of-band.
 	const appKeyName = merged.app?.privateKey?.startsWith("cred:") ? merged.app.privateKey.slice("cred:".length) : undefined;
-	const credExists = (name: string): boolean => credExistsIn(credsDir, name);
-	// OTP seed (#143) and scrub seed (design #291 §2): made on a first install and whenever none is stored,
-	// never over an existing one (that is `gh-broker otp rotate` / `otp setup --scrub`). An operator-supplied
-	// seed is used as is and not shown again.
-	const toMake = (name: string | undefined): string | undefined => {
-		if (name === undefined) return undefined;
-		const supplied = explicitValue(name, { cliSecrets: opts.cliSecrets, imported: o.imported, env: o.env });
-		return supplied || seedExists({ name, existingFile, credFileExists: credExists }) ? undefined : name;
-	};
-	const seedName = toMake(seedCredName(merged));
-	const scrubSeedName = toMake(scrubSeedCredName(merged));
-
-	// What is missing is worked out by the plan itself, with nothing written, and asked for now.
-	const decrypt = (name: string): string | null | undefined => o.decrypt(name, credFile(credsDir, name));
-	const mints = (name: string): boolean => name === npmTokenName && npmMint;
-	const later = Object.fromEntries([seedName, scrubSeedName].filter((n) => n !== undefined).map((n) => [n, LATER]));
-	const shared = {
-		needed,
-		optional,
-		cliSecrets: opts.cliSecrets,
-		env: o.env,
-		existingFile,
-		decrypt,
-		mints,
-		appKeyName,
-		nonInteractive: opts.nonInteractive
-	};
-	const dry = credentialPlan({
-		...shared,
-		imported: { ...o.imported, ...later },
-		mint: async () => LATER,
+	const { states, seen, values, settled } = await settle({
+		config: merged,
+		deployed: current,
+		earlier: o.earlier ?? false,
+		named: opts.provider ?? fromFile,
+		fromFile: opts.provider ? undefined : fromFile,
+		given,
+		creates: npmMint ? npmTokenName : undefined,
+		paths: { config: paths.config, secrets: paths.secrets, credsDir },
+		inForce,
+		terminal: !opts.nonInteractive && (o.tty ?? true),
+		decrypt: o.decrypt,
+		testEncrypt: o.testEncrypt,
+		choose: o.choose,
+		ask: o.ask,
 		promptHidden: o.promptHidden,
-		log: () => {}
+		log,
+		appKeyName,
+		line: (provider, file) => commandWith(o.command, o.argv, provider, file),
+		showKey: o.showKey,
+		put: o.put,
+		drop: o.drop,
+		seenConfig,
+		notText: (name) => notText(name, paths.secrets).message
 	});
-	const values = new Map<string, string>();
-	if (provider === "systemd-creds") await dry.storeSystemd({ exists: credExists, encrypt: (n, v) => void values.set(n, v) });
-	else for (const [n, v] of Object.entries(await dry.storeFile())) values.set(n, v);
-	const typed: Record<string, string> = {};
-	for (const [name, value] of values) if (dry.source(name) === "typed") typed[name] = value;
+	const provider = states.store;
+	log(`  backend: ${provider}`);
 
-	if (provider === "systemd-creds" && values.size > 0) {
-		try {
-			o.testEncrypt();
-		} catch (err) {
-			throw new Error(
-				`systemd-creds can't encrypt here (${(err as Error).message}). To keep the credentials in the secrets file instead: ${commandWith(o.command, o.argv, "file")}`,
-				{ cause: err }
-			);
-		}
-	}
+	// What the store step gets: only the names the storage has after the run.
+	const stays = states.credentials.filter((e) => e.has);
+	const toMake = (name: string | undefined): string | undefined => stays.find((e) => e.name === name && e.source === "to be made")?.name;
+	const existingFile: Record<string, string> = {};
+	if (provider === "file") for (const e of states.credentials) if (e.kept !== undefined) existingFile[e.name] = e.kept;
+	const inStorage = new Set(states.credentials.filter((e) => e.kept !== undefined || e.broken).map((e) => e.name));
 
 	return {
 		merged,
 		places: { current, inForce },
+		settled,
+		notes: () => storeNotes({ config: merged, paths: { secrets: paths.secrets, credsDir }, decrypt: o.decrypt, before: states }),
 		run: {
 			provider,
 			paths: { config: paths.config, secrets: paths.secrets, credsDir },
-			seen: { config: seenConfig, secrets: seenSecrets, creds: seenCreds },
-			seedName,
-			scrubSeedName,
-			plan: { ...shared, imported: { ...o.imported, ...typed } },
-			credExists
+			seen: { config: seenConfig, ...seen },
+			used: needed,
+			moving: states.inUse !== undefined && states.inUse !== provider ? states.inUse : undefined,
+			seedName: toMake(seedCredName(merged)),
+			scrubSeedName: toMake(scrubSeedCredName(merged)),
+			plan: {
+				needed: stays.map((e) => e.name),
+				optional: new Set(optionalCredNames(merged)),
+				cliSecrets: opts.cliSecrets,
+				imported: { ...o.imported, ...values },
+				env: o.env,
+				existingFile,
+				decrypt: () => null,
+				mints: (name) => name === npmTokenName && npmMint,
+				appKeyName,
+				nonInteractive: opts.nonInteractive
+			},
+			credExists: (name) => inStorage.has(name)
 		}
 	};
 }
@@ -341,7 +282,6 @@ export function checkPlaces(
 	const { current } = ready.places;
 	const { merged } = ready;
 	const { provider } = ready.run;
-	const { existingFile } = ready.run.plan;
 	const paths = { ...ready.run.paths, secrets: ready.places.inForce };
 	const { uid: svcUid, gid: svcGid } = o.service;
 	// Both files the install replaces are checked here, before a key is made, a token is created or anything
@@ -356,8 +296,6 @@ export function checkPlaces(
 		merged,
 		printed: paths.secrets,
 		configPath: paths.config,
-		// read already, before the first change
-		readExisting: () => existingFile,
 		// Only asked for a path that isn't new: the path in force, whose place was worked out above.
 		placeOf: () => secretsPlace,
 		service: { ...(svcUid !== undefined ? { uid: svcUid } : {}), ...(svcGid !== undefined ? { gid: svcGid } : {}) },

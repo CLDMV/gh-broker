@@ -150,19 +150,6 @@ export function seedCredName(config: { otp?: Partial<OtpConfig> } | undefined): 
 	return typeof ref === "string" && ref.startsWith("cred:") ? ref.slice("cred:".length) : undefined;
 }
 
-/** Whether a stored seed already exists in the active backend (an existing one is never overwritten on install). */
-export function seedExists({
-	name,
-	existingFile,
-	credFileExists
-}: {
-	name: string;
-	existingFile: Record<string, string>;
-	credFileExists: (name: string) => boolean;
-}): boolean {
-	return Boolean(existingFile[name]) || credFileExists(name);
-}
-
 /** Thrown by {@link storeSeed} when the new seed is already stored and a later step failed. */
 export class SeedStoredError extends Error {
 	constructor(cause: unknown) {

@@ -32,7 +32,7 @@
  * --non-interactive for a single unattended command. See --help and
  * docs/deploy-architecture.md.
  */
-import { credFile } from "./cred-files.ts";
+import { credFile, credsDirOf } from "./cred-files.ts";
 import { readFileSync, existsSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { dirname, join } from "node:path";
@@ -61,7 +61,8 @@ import {
 	ensureCredsDir,
 	writeCredsDropin,
 	removeCredsDropin,
-	ensureDropDir
+	ensureDropDir,
+	credsDropinPath
 } from "./system.ts";
 import { promptLine, promptHidden, confirm, choose } from "./prompt.ts";
 import { readOperatorConfig, type ConfigLayer } from "./config-merge.ts";
@@ -91,7 +92,9 @@ import {
 	LEGACY_CLIENTS_GROUP
 } from "./agents.ts";
 import { configureMcp, smokeAgent } from "./agent-cli.ts";
-import { realDeps, nodeSourceDeps } from "./real-deps.ts";
+import { realDeps, nodeSourceDeps, storeCredential, dropCredential } from "./real-deps.ts";
+import { backendOf } from "../secrets.ts";
+import { resolveSecretsPath } from "../paths.ts";
 
 // The package root: this module is src/cli/*.ts, built to dist/cli/*.mjs, two folders below it either way.
 const REPO = fileURLToPath(new URL("../..", import.meta.url));
@@ -323,7 +326,12 @@ async function runInstall(argv: string[]): Promise<void> {
 
 	const example = readJson(join(REPO, "config.example.json"));
 	if (!example) die(`config.example.json missing or invalid\n${UNCHANGED}`);
-	// Everything that only reads, with every check and question, is in preflight.ts.
+	const showKey = async (seed: string, scrub: boolean): Promise<void> => {
+		step(scrub ? "scrub OTP seed" : "OTP seed");
+		await showSeed({ seed, host: hostname(), log, ...(scrub ? { entry: SCRUB_ENTRY } : {}) });
+		log("  If this install fails and the next run shows a different key, use that one instead.");
+	};
+	// Every check and question is in preflight.ts.
 	let ready: Preflight;
 	try {
 		ready = await preflight({
@@ -350,7 +358,19 @@ async function runInstall(argv: string[]): Promise<void> {
 			log,
 			step,
 			decrypt: trySystemdCredDecrypt,
-			testEncrypt: () => void run("systemd-creds", ["encrypt", "--name=gh-broker-test", "-", "-"], { input: "test" })
+			testEncrypt: () => void run("systemd-creds", ["encrypt", "--name=gh-broker-test", "-", "-"], { input: "test" }),
+			tty: Boolean(process.stdin.isTTY),
+			earlier: isThere(join(APP_DIR, "version")) || isThere(credsDropinPath()),
+			showKey,
+			put: (deployed, name, value, unchanged) => {
+				storeCredential({ config: deployed, name, value, configPath: paths.config, unchanged });
+				const stored =
+					backendOf(deployed) === "file"
+						? readSecretsFile(resolveSecretsPath(deployed.secrets?.path))[name]
+						: trySystemdCredDecrypt(name, credFile(credsDirOf(paths.config), name));
+				if (stored?.trimEnd() !== value.trimEnd()) throw new Error(`${name} couldn't be read back after it was stored.`);
+			},
+			drop: (from, name, secrets, unchanged) => dropCredential({ from, name, secrets, configPath: paths.config, unchanged })
 		});
 	} catch (err) {
 		return die((err as Error).message);
@@ -382,7 +402,8 @@ async function runInstall(argv: string[]): Promise<void> {
 			service: { uid: uidOf(SVC_USER), gid: gidOf(SVC_GROUP) }
 		});
 	} catch (err) {
-		return die((err as Error).message);
+		const settled = ready.settled.length ? `\nSettled before this stop: ${ready.settled.join(", ")}.` : "";
+		return die(`${(err as Error).message}${settled}`);
 	}
 	const { configPlace, secretsPlace, oldFileNotes } = checked;
 	if (merged.ghcr?.dropDir) {
@@ -396,11 +417,7 @@ async function runInstall(argv: string[]): Promise<void> {
 	try {
 		await storeStep(storeRun, {
 			log,
-			showKey: async (seed, scrub) => {
-				step(scrub ? "scrub OTP seed" : "OTP seed");
-				await showSeed({ seed, host: hostname(), log, ...(scrub ? { entry: SCRUB_ENTRY } : {}) });
-				log("  If this install fails and the next run shows a different key, use that one instead.");
-			},
+			showKey,
 			mint: async (name) => {
 				try {
 					const out = await createNpmToken({
@@ -446,6 +463,8 @@ async function runInstall(argv: string[]): Promise<void> {
 	} catch (err) {
 		die((err as Error).message);
 	}
+
+	for (const note of ready.notes()) log(`  ${note}`);
 
 	// --- validate with the real loader before deploying ---
 	step("validate config");

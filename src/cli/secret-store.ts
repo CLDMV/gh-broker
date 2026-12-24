@@ -15,7 +15,7 @@
 
 import type { ConfigLayer } from "./config-merge.ts";
 import { readFileSync, existsSync, writeFileSync, statSync, rmSync } from "node:fs";
-import { removeLeftoverTemps, writeFileFollowingLink, type FollowIo } from "../write-all.ts";
+import { removeLeftoverTemps, resolveWriteTarget, writeFileFollowingLink, type FollowIo } from "../write-all.ts";
 
 /**
  * Write the secrets map ({ "<name>": "<token>" }) to `path` as JSON, mode 0640,
@@ -35,6 +35,14 @@ export function writeSecretsFile(
 	const json = JSON.stringify(secrets, null, "\t") + "\n";
 	removeLeftoverTemps(path, io.trustedUid, io.place);
 	writeFileFollowingLink(path, json, { mode, ...(gid !== undefined ? { uid, gid } : {}) }, io);
+}
+
+/** One name out of the secrets file: read from and written to one place. The last one leaves `{}`. */
+export function dropSecretsEntry(path: string, name: string, { gid }: { gid: number }): void {
+	const place = resolveWriteTarget(path);
+	const tokens = readSecretsFile(place);
+	delete tokens[name];
+	writeSecretsFile(path, tokens, { gid }, { place });
 }
 
 /**
@@ -60,39 +68,17 @@ export class SecretsFileError extends Error {
 export const DEFAULT_SECRETS_ADVICE = "Restore it from a copy, or run the installer, which says what is missing.";
 
 /**
- * What to do about a broken secrets file, by backend and by what the `.cred` files cover. The
- * installer always stops; this only says how to go on.
+ * Every entry of the secrets file as it is written; undefined only if there is no file. A file that is
+ * there but can't be read, or doesn't make sense, throws a {@link SecretsFileError}.
  */
-export function secretsAdvice({
-	backend,
-	reason,
-	missing
-}: {
-	backend: "systemd-creds" | "file";
-	reason: string;
-	/** needed credentials (not optional) without a `.cred` file */
-	missing: string[];
-}): string {
-	if (missing.length > 0) return `Restore it from a copy, or move it away and run the installer again with: ${missing.join(", ")}.`;
-	if (backend === "systemd-creds" || reason === "only zeros")
-		return "This install doesn't use the file. Move it away and run the installer again; the encrypted credentials are still there.";
-	return "Restore it from a copy. Without one, move it away and run the installer again: it takes the encrypted copies, which may be older than the file.";
-}
-
-/**
- * Read an existing secrets file so an upgrade preserves tokens the operator isn't
- * re-entering. Returns {} only if the file is absent. A file that is there but can't be read, or
- * doesn't make sense, throws a {@link SecretsFileError}: reading it as empty would let the next
- * write replace it with a file holding only the new token.
- */
-export function readSecretsFile(path: string, advice: string = DEFAULT_SECRETS_ADVICE): Record<string, string> {
+export function secretsEntries(path: string, advice: string = DEFAULT_SECRETS_ADVICE): Record<string, unknown> | undefined {
 	let text: string;
 	try {
 		text = String(readFileSync(path, "utf8"));
 	} catch (err) {
 		const code = (err as NodeJS.ErrnoException).code;
 		// Only "no such file" means absent. Any other error (a path through a file, EIO, EACCES) is not "not there".
-		if (code === "ENOENT") return {};
+		if (code === "ENOENT") return undefined;
 		throw new SecretsFileError(path, code ?? "unreadable", advice);
 	}
 	if (text.length > 0 && /^\0+$/.test(text)) throw new SecretsFileError(path, "only zeros", advice);
@@ -103,6 +89,18 @@ export function readSecretsFile(path: string, advice: string = DEFAULT_SECRETS_A
 		throw new SecretsFileError(path, "not valid JSON", advice);
 	}
 	if (!v || typeof v !== "object" || Array.isArray(v)) throw new SecretsFileError(path, "not an object of names and tokens", advice);
+	return v as Record<string, unknown>;
+}
+
+/**
+ * Read an existing secrets file so an upgrade preserves tokens the operator isn't
+ * re-entering. Returns {} only if the file is absent. A file that is there but can't be read, or
+ * doesn't make sense, throws a {@link SecretsFileError}: reading it as empty would let the next
+ * write replace it with a file holding only the new token.
+ */
+export function readSecretsFile(path: string, advice: string = DEFAULT_SECRETS_ADVICE): Record<string, string> {
+	const v = secretsEntries(path, advice);
+	if (v === undefined) return {};
 	// Keep only non-empty string values — a non-string (number/object) must never
 	// be treated as a token (it would crash encryption or be written back invalid).
 	const out: Record<string, string> = {};
@@ -181,26 +179,4 @@ export function optionalCredNames(config: ConfigLayer): string[] {
 	for (const owner of Object.values(config.ghcr?.owners ?? {})) add(owner.credential);
 	if (config.scrub) add(config.scrub.credential);
 	return names;
-}
-
-/**
- * Works out which secrets backend an EXISTING install already uses, so a re-run keeps it
- * instead of asking again. Precedence: the provider recorded in the deployed config, then
- * what is actually on disk (encrypted `.cred` files → systemd-creds; tokens in the secrets
- * file → file). Returns undefined when it is a first install, or when both backends have
- * credentials and nothing is recorded (ambiguous — the caller should ask).
- *
- * @param found what is already configured / on disk
- */
-export function detectSecretsProvider({
-	configured,
-	credNames = [],
-	fileTokenNames = []
-}: { configured?: unknown; credNames?: string[]; fileTokenNames?: string[] } = {}): "systemd-creds" | "file" | undefined {
-	if (configured === "systemd-creds" || configured === "file") return configured;
-	const hasCreds = credNames.length > 0;
-	const hasFile = fileTokenNames.length > 0;
-	if (hasCreds && !hasFile) return "systemd-creds";
-	if (hasFile && !hasCreds) return "file";
-	return undefined;
 }
