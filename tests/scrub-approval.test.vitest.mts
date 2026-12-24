@@ -1,7 +1,7 @@
 /**
  *
  *	@Project: @cldmv/gh-broker
- *	@Filename: tests/scrub-batch-approve-audit.test.vitest.mts
+ *	@Filename: tests/scrub-approval.test.vitest.mts
  *	@Date: 2026-12-22T00:00:00-08:00 (1797926400)
  *	@Author: Nate Corcoran <CLDMV>
  *	@Email: <Shinrai@users.noreply.github.com>
@@ -23,6 +23,7 @@
 import { describe, it, expect, afterAll, vi } from "vitest";
 import { harness, cleanHarnessDirs, chainFixture, iso, T0, READ_SET } from "./scrub-batch-harness.mjs";
 import { ScrubRefusal } from "../src/scrub/service.ts";
+import { hashToken } from "../src/scrub/reservations.ts";
 import { writeScrubFile } from "../src/cli/scrub.ts";
 import type { ScrubState } from "../src/scrub/types.ts";
 
@@ -170,6 +171,44 @@ describe("5: session_open refuses on the saved state without checking the code",
 		expect(h.gate.authorizeOnce).not.toHaveBeenCalled();
 	});
 
+	it("holding has an issue", async () => {
+		const { h, consume } = await setup("open");
+		fn(h.github.holdingIssues).mockResolvedValue(1);
+		await expect(consume()).rejects.toThrow();
+		expect(h.gate.authorizeOnce).not.toHaveBeenCalled();
+	});
+
+	it("another scrub's marker stands in holding", async () => {
+		const { h, consume } = await setup("open");
+		fn(h.github.holdingMarker).mockResolvedValue({ sha: "m9", content: { scrubId: "scrub-9", tokenHash: hashToken("tok-9") } });
+		await expect(consume()).rejects.toThrow();
+		expect(h.gate.authorizeOnce).not.toHaveBeenCalled();
+	});
+
+	it("another scrub holds the lock", async () => {
+		const { h, consume } = await setup("open");
+		const state = h.readState();
+		writeScrubFile(
+			h.statePath,
+			{
+				...state,
+				scrubs: {
+					...state.scrubs,
+					"scrub-2": {
+						scrubId: "scrub-2",
+						tokenHash: hashToken("tok-2"),
+						holdingLock: { scrubId: "scrub-2", acquiredAt: iso(T0) },
+						chains: []
+					}
+				}
+			} as ScrubState,
+			OWNER
+		);
+		h.store.read();
+		await expect(consume()).rejects.toThrow();
+		expect(h.gate.authorizeOnce).not.toHaveBeenCalled();
+	});
+
 	it("a wrong scrub token", async () => {
 		const { h, consume } = await setup("open");
 		await expect(consume({ scrubToken: "wrong" })).rejects.toThrow(/scrub token does not match/);
@@ -227,7 +266,7 @@ describe("7a: a refusal after the code carries the code's result", () => {
 		return err as ScrubRefusal;
 	};
 
-	it.each(["ack", "batch"] as const)("%s: the write after the code fails", async (kind) => {
+	it.each(["delete", "ack", "batch"] as const)("%s: the write after the code fails", async (kind) => {
 		const { h, consume } = await setup(kind);
 		const realWrite = h.store.write.bind(h.store);
 		let writes = 0;
@@ -305,10 +344,11 @@ describe("7b: a repeated session_open while the first one reads the snapshot", (
 });
 
 describe("7c: the reservation expires during the last reads of a delete", () => {
-	it("another call comes in and the delete goes on", async () => {
+	it("another call that lapses first comes in and the delete goes on", async () => {
 		const { h, consume, expiry } = await setup("delete");
 		let armed = false;
-		let other: unknown;
+		let reserved: unknown;
+		let cancelled: unknown;
 		fn(h.gate.authorizeOnce).mockImplementation(() => {
 			armed = true;
 			return { otp: "single-use" as const };
@@ -318,13 +358,99 @@ describe("7c: the reservation expires during the last reads of a delete", () => 
 			if (armed) {
 				armed = false;
 				h.clock.t = expiry + 1;
-				other = await h.call({ action: "reserve", kind: "delete", owner: "example-org", repo: "repo", ...ARGS }).catch((e: unknown) => e);
+				reserved = await h
+					.call({ action: "reserve", kind: "delete", owner: "example-org", repo: "repo", ...ARGS })
+					.catch((e: unknown) => e);
+				// cancel runs `lapse` first: a running reservation has to survive it
+				cancelled = await h.call({ action: "cancel", reservationId: "not-this-one", scrubToken: "tok-1" }).catch((e: unknown) => e);
 			}
 			return realIdentity(name);
 		});
-		await consume();
-		expect(other).toBeInstanceOf(Error);
+		const outcome = await consume().then(
+			() => "sent",
+			(e: unknown) => e
+		);
+		expect(reserved).toBeInstanceOf(Error);
+		expect(cancelled).toBeInstanceOf(Error);
+		expect(outcome).toBe("sent");
 		expect(h.github.repoDelete).toHaveBeenCalledTimes(1);
 		expect(h.readState().scrubs["scrub-1"]!.chains[0]!.phase).toBe("deleted");
+	});
+});
+
+describe("a change that lands while the code is checked is seen", () => {
+	it.each(["ack", "batch", "delete"] as const)("%s: a halt written during the check refuses, with the code's result", async (kind) => {
+		const { h, consume } = await setup(kind);
+		fn(h.gate.authorizeOnce).mockImplementation(() => {
+			const state = h.readState();
+			const scrub = state.scrubs["scrub-1"]!;
+			h.store.write({
+				...state,
+				scrubs: {
+					...state.scrubs,
+					"scrub-1": {
+						...scrub,
+						chains: scrub.chains.map((c) => ({ ...c, halt: { at: iso(T0), reason: "a halt during the check", kind: "foreign" as const } }))
+					}
+				}
+			});
+			return { otp: "single-use" as const };
+		});
+		const err = (await consume().then(
+			() => undefined,
+			(e: unknown) => e
+		)) as ScrubRefusal;
+		expect(err).toBeInstanceOf(ScrubRefusal);
+		expect(err.otp).toEqual({ otp: "single-use" });
+		expect(err.message).toMatch(/halted: a halt during the check/);
+		expect(err.message).not.toMatch(/nothing was spent|nothing is approved/i);
+		expect(h.github.repoDelete).not.toHaveBeenCalled();
+	});
+
+	it("open: another scrub taking the lock during the check is not overwritten", async () => {
+		const { h, consume } = await setup("open");
+		fn(h.gate.authorizeOnce).mockImplementation(() => {
+			const state = h.readState();
+			h.store.write({
+				...state,
+				scrubs: {
+					...state.scrubs,
+					"scrub-2": {
+						scrubId: "scrub-2",
+						tokenHash: hashToken("tok-2"),
+						holdingLock: { scrubId: "scrub-2", acquiredAt: iso(T0) },
+						chains: []
+					}
+				}
+			} as ScrubState);
+			return { otp: "single-use" as const };
+		});
+		await expect(consume()).rejects.toThrow();
+		expect(h.readState().scrubs["scrub-2"]!.holdingLock).not.toBeNull();
+		expect(h.readState().scrubs["scrub-1"]!.chains).toHaveLength(0);
+	});
+});
+
+describe("a running entry is not left behind", () => {
+	it.each(["open", "delete"] as const)("%s: after a refusal", async (kind) => {
+		const { h, consume } = await setup(kind);
+		await expect(consume({ scrubToken: "wrong" })).rejects.toThrow();
+		expect((h.service as unknown as { running: Map<string, unknown> }).running.size).toBe(0);
+	});
+});
+
+describe("the open's last save doesn't shorten a cooldown", () => {
+	it("a cooldown set meanwhile by someone else stays", async () => {
+		const { h, consume } = await setup("open");
+		const later = T0 + 50_000_000;
+		let second: unknown;
+		fn(h.github.readSnapshot).mockImplementationOnce(async () => {
+			second = await consume().catch((e: unknown) => e); // clears the reservation
+			h.store.write({ ...h.readState(), cooldownUntilMs: later } as ScrubState);
+			return { kinds: {}, issueState: {}, orgSecretAccess: { actions: [], dependabot: [], variables: [] } } as never;
+		});
+		await consume();
+		expect(second).toBeInstanceOf(Error);
+		expect(h.readState().cooldownUntilMs).toBe(later);
 	});
 });
