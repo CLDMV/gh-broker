@@ -117,7 +117,7 @@ describe("run / has / isRoot", () => {
 
 describe("user / group lookups", () => {
 	it("userExists / groupExists use the exit status", () => {
-		route({ id: ok(), getent: fail(2) });
+		route({ "getent passwd": ok(), "getent group": fail(2) });
 		expect(sys.userExists("u")).toBe(true);
 		expect(sys.groupExists("g")).toBe(false);
 	});
@@ -162,7 +162,7 @@ describe("account creation", () => {
 	});
 
 	it("ensureServiceUser creates a missing user", () => {
-		route({ getent: ok(), id: fail(1) });
+		route({ "getent group": ok(), "getent passwd": fail(2) });
 		sys.ensureServiceUser("svc", "svcg");
 		const useradd = calls().find((c) => c.startsWith("useradd"))!;
 		expect(useradd).toContain("--system --gid svcg --home-dir");
