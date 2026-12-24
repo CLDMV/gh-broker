@@ -599,7 +599,7 @@ describe("settings_restore failures reach manual.md (#384)", () => {
 		onboarding: { workflow: "org-onboarding.yml", repo: "org/tools", runId: 5, bound: true, dispatchedAt: iso(T0) }
 	});
 	const failing = (status: number) => async () => {
-		throw Object.assign(new Error("failed"), { status });
+		throw Object.assign(new Error("failed"), { status, response: { status } });
 	};
 
 	it("22: halfway through, an item that failed with a 422 is in manual.md before the 429 comes back", async () => {
@@ -612,10 +612,13 @@ describe("settings_restore failures reach manual.md (#384)", () => {
 		expect(h.readState().manual).toBeUndefined();
 	});
 
-	it('22b: an item that got no answer from GitHub (status 500 without a response) says so, not "failed with 500"', async () => {
-		const h = restoreHarness(scrubFixture([onboarded(withLabel())]), { createLabel: vi.fn(failing(500)) });
+	it('22b: an item without an HTTP status from GitHub (status 500 without a response) says so, not "failed with 500"', async () => {
+		const silent = async () => {
+			throw Object.assign(new Error("failed"), { status: 500 });
+		};
+		const h = restoreHarness(scrubFixture([onboarded(withLabel())]), { createLabel: vi.fn(silent) });
 		await expect(h.call(actionArgs({ action: "settings_restore", kinds: ["labels"] }))).rejects.toThrow(/failed/);
-		expect(h.manual()).toMatch(/the restore of labels "bug" got no answer from GitHub — retry settings_restore/);
+		expect(h.manual()).toMatch(/the restore of labels "bug" failed without an HTTP status from GitHub — retry settings_restore/);
 		expect(h.manual()).not.toMatch(/failed with 500/);
 	});
 
