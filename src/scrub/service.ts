@@ -2768,6 +2768,9 @@ export class ScrubService implements ScrubVerbs {
 				throw new ScrubRefusal(`the chain at ${fullName} is not in moved-out — the item is not drawn`, { scrub: context });
 			this.checkInFlight(heldId, context);
 			sameGround(state);
+			// A session can run out on the clock alone during the reads, which changes no record.
+			if (grant.step !== "open" && !(chainNow && this.startSessionLive(state, chainNow, chain?.sessions.at(-1))))
+				throw new ScrubRefusal(`the chain at ${fullName} has no live session anymore — the item is not drawn`, { scrub: context });
 			this.store.write({
 				...state,
 				grants: state.grants.map((g) =>
