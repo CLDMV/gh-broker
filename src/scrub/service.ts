@@ -1384,10 +1384,7 @@ export class ScrubService implements ScrubVerbs {
 								? {
 										...c,
 										npmProvenance: kind === "delete" ? provenance : c.npmProvenance,
-										delete:
-											kind === "delete" && chain.delete?.attempted !== null
-												? { ...chain2.delete, retries: (chain2.delete.retries ?? 0) + 1 }
-												: chain2.delete
+										delete: chain2.delete
 									}
 								: c
 						)
@@ -2534,6 +2531,8 @@ export class ScrubService implements ScrubVerbs {
 			const maxNumber = await drawRead("the repo's highest number", () => github.maxIssueNumber(item.name));
 			openReads = { issues, marker, maxNumber };
 		}
+		// The write slot is taken before the item is marked drawn, so the wait can't use the item up.
+		if (grant.step === "delete") await this.pacer.acquire();
 		// ---- The CAS: ready → drawn under the store mutex, durably before any upstream
 		// call. Two concurrent draws of one item run the step once.
 		await this.store.run(() => {
@@ -2589,7 +2588,10 @@ export class ScrubService implements ScrubVerbs {
 		// ---- The step runs (§3c): the per-step action's body, with no code.
 		try {
 			if (grant.step === "open" && openReads) return await this.drawOpenStep(grant, item, caller, context, identity, openReads);
-			if (grant.step === "delete") return await this.drawDeleteStep(grant, item, caller, context);
+			if (grant.step === "delete") {
+				if (!chain) throw new ScrubRefusal(`no chain of scrub ${grant.scrubId} at ${item.name} for the delete`, { scrub: context });
+				return await this.drawDeleteStep(grant, item, caller, context, chain);
+			}
 			return await this.drawNpmAckStep(grant, item, caller, context);
 		} catch (err) {
 			// The step failed after the CAS: the item stays drawn with the outcome recorded
@@ -2790,160 +2792,192 @@ export class ScrubService implements ScrubVerbs {
 		};
 	}
 
-	/** The delete draw's step (§3c): §5's steps 2 to 5 — the attempted record, the TOCTOU
-	 * re-check, the DELETE, the lag-aware confirmation. §5's step 1 (the code) is the one
-	 * thing skipped; the per-step rules govern the ground (the crash path, the one retry
-	 * through a fresh §3b reserve). No reservation is cleared and no cooldown runs. */
-	private async drawDeleteStep(
-		grant: BatchGrantRecord,
-		item: BatchGrantItem,
-		caller: Caller,
-		context: ScrubAudit
-	): Promise<ScrubCallOutcome> {
+	/**
+	 * Sends one delete: the single `repo_delete` (after its code) and the batch draw (after the item is
+	 * drawn) both end here. The last reads come first, in this order: the identity, the issue count in the
+	 * old repo, the highest number, the current name. Then ONE save checks again and writes `attempted`
+	 * (adding one to `retries` only if it replaces an earlier attempt), and only then does the DELETE go
+	 * out. A refusal before the save records nothing and leaves the retry unused (#365).
+	 */
+	private async sendDelete(a: {
+		mode: "single" | "draw";
+		fullName: string;
+		repoId: number;
+		owner: string;
+		scrubId: string;
+		/** The chain's recorded highest number. */
+		maxNumber: number;
+		/** What the call saw of `attempted` before it started; the save refuses any other value. */
+		saw: string | null;
+		context: ScrubAudit;
+		otpAudit?: OtpAudit;
+		/** A single delete: the reservation that has to still be its own. */
+		reservationId?: string;
+		/** A draw: the grant that has to be live. */
+		grantId?: string;
+		ownerType?: ChainRecord["ownerType"];
+	}): Promise<ScrubCallOutcome> {
 		const github = this.github;
-		if (!github) throw new ScrubRefusal("scrub's GitHub reads are not wired on this broker", { scrub: { action: "batch_draw" } });
-		const fullName = item.name;
-		// The attempted write (durable, before the call) — the same record the per-step
-		// delete keeps. The section re-checks the ground the CAS left behind (should-fix
-		// 2): the grant still live, the chain unhalted, outside the PC window, and the
-		// delete not already attempted — closing the window between the CAS and this write.
-		await this.store.run(() => {
-			const state = this.mustRead();
-			const scrub = state.scrubs[grant.scrubId];
-			if (!scrub) throw new ScrubRefusal("the scrub's record vanished while the draw ran", { scrub: context });
-			const grant2 = state.grants.find((g) => g.grantId === grant.grantId);
-			const now2 = this.effectiveNow(state);
-			if (!grant2 || !grantLive(grant2, now2))
-				throw new ScrubRefusal(
-					`the grant is no longer live (revoked${grant2?.revoked ? `: ${grant2.revoked}` : ""} or expired) — the attempted write refuses`,
-					{ scrub: context }
-				);
-			const chain = this.findUnfinishedChain(scrub.chains, (c) => c.oldId === item.id);
-			if (!chain || chain.phase !== "moved-out")
-				throw new ScrubRefusal("the chain is not in the moved-out phase anymore", { scrub: context });
-			if (this.isHalted(chain))
-				throw new ScrubRefusal(`the chain is halted: ${this.haltReason(chain)} — the attempted write refuses`, { scrub: context });
-			// The PC-window arm is unreachable while the phase gate above holds (the window
-			// requires the deleted phase) — kept fail-closed, like the settle validators.
-			if (this.createUnprovenWindow(chain))
-				throw new ScrubRefusal("the chain is in the PC window (create attempted, not proven) — the attempted write refuses", {
-					scrub: context
-				});
-			if (chain.delete.attempted !== null)
-				throw new ScrubRefusal("the chain's delete is already attempted — the attempted write refuses a second record", {
-					scrub: context
-				});
-			const chains = scrub.chains.map((c) =>
-				this.isLiveChain(c) && c.oldId === item.id
-					? { ...c, delete: { attempted: iso(this.now()), confirmed: c.delete.confirmed, retries: c.delete.retries } }
-					: c
-			);
-			this.store.write({
-				...state,
-				scrubs: { ...state.scrubs, [grant.scrubId]: { ...scrub, chains } }
-			});
-		});
-		await crashPoint("delete-attempted");
-		// The write slot before the TOCTOU re-check (the same shape as the per-step delete).
-		await this.pacer.acquire();
-		// A read that fails here settles nothing: the record is already attempted, so the refusal
-		// says plainly that nothing was deleted and how to go on.
-		// The way on depends on the chain's retry: a spent one is root's.
-		const retrySpent = (() => {
-			const now = this.store.read();
-			const rec = now.ok ? this.findUnfinishedChain(now.state.scrubs[grant.scrubId]?.chains ?? [], (c) => c.oldId === item.id) : undefined;
-			return (rec?.delete.retries ?? 0) >= 1;
-		})();
-		const tocTail = retrySpent
-			? `Nothing was deleted and the delete stays recorded as attempted. The one retry is already spent, so the way on is root's: check the repo at ${fullName}, then \`sudo gh-broker scrub retire ${item.name}\` if it can't go on.`
-			: "Nothing was deleted and the delete stays recorded as attempted. Reserve the delete again: the one retry covers it.";
-		const tocRead = <T>(what: string, read: () => Promise<T>): Promise<T> =>
-			this.readOrRefuse(what, { scrub: context }, read, "the TOCTOU re-check: ", tocTail);
-		const tocIdentity = await tocRead("the repo's identity", () => github.identity(fullName));
-		if (!tocIdentity || tocIdentity.id !== item.id)
-			throw new ScrubRefusal(`the live repo is not the recorded id ${item.id} anymore — the TOCTOU re-check refuses the delete`, {
-				scrub: context
-			});
-		const tocIssues = await tocRead("the repo's issues", () => github.allIssues(fullName));
-		if (tocIssues.count > 0)
-			throw new ScrubRefusal(`the repo gained issue(s) since the checks — the TOCTOU re-check refuses the delete`, { scrub: context });
-		const tocMax = await tocRead("the repo's highest number", () => github.maxIssueNumber(fullName));
-		const pre = this.store.read();
-		const recordedMax = pre.ok
-			? (this.findUnfinishedChain(pre.state.scrubs[grant.scrubId]?.chains ?? [], (c) => c.oldId === item.id)?.maxNumber ?? 0)
-			: 0;
-		if (tocMax > recordedMax)
-			throw new ScrubRefusal(`the repo's highest number grew to ${tocMax} since the reserve — the TOCTOU re-check refuses the delete`, {
-				scrub: context
-			});
-		const dest = await tocRead("the repo's identity before the delete", () => github.identity(fullName));
-		if (!dest || dest.id !== item.id)
-			throw new ScrubRefusal(
-				`the repo (id ${item.id}) is gone before the delete — the crash recovery confirms it; the next step is repo_create`,
-				{ scrub: context }
-			);
-		try {
-			await github.repoDelete(dest.fullName);
-		} catch (err) {
-			// A follow-up read that fails settles nothing: the record stays attempted, as the
-			// single delete's does.
-			let gone: Awaited<ReturnType<typeof github.identity>>;
+		if (!github) throw new ScrubRefusal("scrub's GitHub reads are not wired on this broker", { scrub: a.context });
+		const single = a.mode === "single";
+		const { fullName, context, otpAudit } = a;
+		const idWord = single ? "reserved" : "recorded";
+		const fail = (message: string): Promise<never> =>
+			single && a.reservationId !== undefined
+				? this.voidAndRefuse(a.reservationId, message, context, otpAudit)
+				: Promise.reject(new ScrubRefusal(message, { scrub: context }));
+		if (!single && !/^[^/]+\/[^/]+$/.test(fullName))
+			return fail(`the grant item's name is not owner/repo (${fullName}) — the confirmation's list read refuses. Nothing was deleted.`);
+		const lastRead = async <T>(what: string, read: () => Promise<T>): Promise<T> => {
 			try {
-				gone = await github.identity(fullName);
-			} catch (readErr) {
-				throw new ScrubRefusal(`the delete's follow-up read failed (${errMessage(readErr)}) — the record stays attempted`, {
-					scrub: context
-				});
-			}
-			if (!gone) {
-				// The name is gone: the goal state is reached, the record confirms below.
-			} else if (gone.id !== item.id) {
-				throw new ScrubRefusal(
-					`a different repo (id ${gone.id}) sits at ${fullName} — the delete's outcome is not settled; the record stays attempted. Remove the repo at the name, or retire the chain.`,
-					{ scrub: context }
+				return await read();
+			} catch (err) {
+				if (err instanceof ScrubRefusal) throw err;
+				return fail(
+					`the TOCTOU re-check: ${what} could not be read (${errMessage(err)}). Nothing was deleted and nothing is recorded as sent. ${
+						single ? "The code was used; reserve the delete again." : "The batch item is used up; reserve the delete on its own."
+					}`
 				);
-			} else {
-				throw new ScrubRefusal(`the delete failed (${errMessage(err)}) — the repo is still there, nothing was written`, { scrub: context });
 			}
-		}
-		await crashPoint("delete-confirmed");
-		await this.sleep(2_000); // the design's "short wait": a delete can lag the list a moment
-		// The grant item's name must be well-formed owner/repo (BR loop item 3): a
-		// malformed name whose first segment is a real owner would walk THAT owner's list,
-		// read absent, and confirm a delete against the wrong owner.
-		if (!/^[^/]+\/[^/]+$/.test(item.name))
-			throw new ScrubRefusal(
-				`the grant item's name is not owner/repo (${item.name}) — the confirmation's list read refuses. The record stays attempted.`,
-				{ scrub: context }
-			);
-		const followUp = await this.ownerListHas(
-			fullName.split("/")[0] ?? "",
-			item.id,
-			pre.ok ? this.findUnfinishedChain(pre.state.scrubs[grant.scrubId]?.chains ?? [], (c) => c.oldId === item.id)?.ownerType : undefined
-		);
-		if (!(followUp.complete && !followUp.present))
-			throw new ScrubRefusal(`the delete landed, but ${this.unconfirmedDeleteWhy(followUp.present, followUp.complete, followUp.capHit)}`, {
-				scrub: context
-			});
-		await this.store.run(() => {
+		};
+		const tocIdentity = await lastRead("the repo's identity", () => github.identity(fullName));
+		if (!tocIdentity || tocIdentity.id !== a.repoId)
+			return fail(`the live repo is not the ${idWord} id ${a.repoId} anymore — the TOCTOU re-check refuses the delete`);
+		const tocIssues = await lastRead("the repo's issues", () => github.allIssues(fullName));
+		if (tocIssues.count > 0) return fail("the repo gained issue(s) since the checks — the TOCTOU re-check refuses the delete");
+		const tocMax = await lastRead("the repo's highest number", () => github.maxIssueNumber(fullName));
+		if (tocMax > a.maxNumber)
+			return fail(`the repo's highest number grew to ${tocMax} since the reserve — the TOCTOU re-check refuses the delete`);
+		// The DELETE is addressed by the id-resolved CURRENT name: the id is the identity, and the name may
+		// have moved since the checks. If the id is already gone here, the repo was deleted out from under
+		// us — the crash recovery (the reserve) confirms it.
+		const dest = await lastRead("the repo's current name", () => github.identity(fullName));
+		if (!dest || dest.id !== a.repoId)
+			return fail(`the repo (id ${a.repoId}) is gone before the delete — the crash recovery confirms it; the next step is repo_create`);
+		// ---- The one save: it checks the ground again and writes `attempted`.
+		const sent = await this.store.run(() => {
 			const state = this.mustRead();
-			const scrub = state.scrubs[grant.scrubId];
-			if (!scrub) throw new ScrubRefusal("the scrub's record vanished while the delete ran", { scrub: context });
-			const chain = this.findUnfinishedChain(scrub.chains, (c) => c.oldId === item.id);
-			if (!chain) throw new ScrubRefusal("the chain vanished while the delete ran", { scrub: context });
-			if (chain.phase !== "moved-out")
-				throw new ScrubRefusal(
-					`the chain is not in the moved-out phase anymore (it is ${chain.phase}) — the delete's record does not confirm`,
-					{ scrub: context }
+			const refuseSave = (message: string): never => {
+				if (single)
+					this.voidHere(state, `${message}. The code was used; nothing was deleted and nothing is recorded as sent.`, context, otpAudit);
+				throw new ScrubRefusal(message, { scrub: context });
+			};
+			if (single) {
+				const r2 = state.reservation;
+				if (!r2 || r2.id !== a.reservationId)
+					throw new ScrubRefusal("the reservation cleared after its code was used; nothing was deleted and nothing is recorded as sent", {
+						scrub: context,
+						...(otpAudit ? { otp: otpAudit } : {})
+					});
+			} else {
+				const grant2 = state.grants.find((g) => g.grantId === a.grantId);
+				if (!grant2 || !grantLive(grant2, this.effectiveNow(state)))
+					refuseSave(
+						`the grant is no longer live (revoked${grant2?.revoked ? `: ${grant2.revoked}` : ""} or expired) — the attempted write refuses`
+					);
+			}
+			const scrub2 = state.scrubs[a.scrubId];
+			if (!scrub2)
+				throw new ScrubRefusal("the scrub's record vanished while the delete ran — refusing fail closed", {
+					scrub: context,
+					...(otpAudit ? { otp: otpAudit } : {})
+				});
+			const chain2 = this.findUnfinishedChain(scrub2.chains, (c) => c.oldId === a.repoId);
+			if (!chain2 || chain2.phase !== "moved-out") return refuseSave("the chain is not in the moved-out phase anymore");
+			if (this.isHalted(chain2)) return refuseSave(`the chain is halted: ${this.haltReason(chain2)} — the attempted write refuses`);
+			if (this.createUnprovenWindow(chain2))
+				return refuseSave("the chain is in the PC window (create attempted, not proven) — the attempted write refuses");
+			const unresolved = Object.keys(chain2.movedOut).filter((k) => k.startsWith("pending:"));
+			if (unresolved.length > 0)
+				return refuseSave(
+					`${unresolved.length} transfer record(s) are still unresolved — run issue_transfer_out (or abort) to adopt them before the delete`
 				);
+			if (chain2.delete.attempted !== a.saw)
+				return refuseSave("the chain's delete is already attempted — the attempted write refuses a second record");
+			const attempted = iso(this.now());
+			const retries = a.saw !== null ? (chain2.delete.retries ?? 0) + 1 : chain2.delete.retries;
 			this.store.write({
 				...state,
 				scrubs: {
 					...state.scrubs,
-					[grant.scrubId]: {
-						...scrub,
-						chains: scrub.chains.map((c) =>
-							this.isLiveChain(c) && c.oldId === item.id
+					[a.scrubId]: {
+						...scrub2,
+						chains: scrub2.chains.map((c) =>
+							this.isLiveChain(c) && c.oldId === a.repoId ? { ...c, delete: { attempted, confirmed: c.delete.confirmed, retries } } : c
+						)
+					}
+				}
+			});
+			return { attempted, retriesUsed: (retries ?? 0) >= 1, ownerType: chain2.ownerType ?? a.ownerType };
+		});
+		// The crash point: the delete is on disk as `attempted`, the call has not run.
+		await crashPoint("delete-attempted");
+		try {
+			await github.repoDelete(dest.fullName);
+		} catch (err) {
+			// A 404 on the DELETE is NOT confirmation on its own: the record confirms only when the repo
+			// with the old id is really gone. A follow-up read that fails settles nothing.
+			const gone = await (async () => {
+				try {
+					return await github.identity(fullName);
+				} catch (readErr) {
+					return fail(`the delete's follow-up read failed (${errMessage(readErr)}) — the record stays attempted`);
+				}
+			})();
+			// M-E (round 4): only a 404 confirms here — a different id at the name means the delete's
+			// outcome is not settled (the old repo may live renamed).
+			if (gone && gone.id !== a.repoId)
+				throw new ScrubRefusal(
+					`a different repo (id ${gone.id}) sits at ${fullName} — the delete's outcome is not settled; the record stays attempted. Remove the repo at the name, or retire the chain.`,
+					{ scrub: context, ...(otpAudit ? { otp: otpAudit } : {}) }
+				);
+			if (gone) {
+				// The repo is still there. If GitHub clearly refused, nothing is on its way; otherwise the
+				// request may still be carried out, so the repo is not touched by hand until it is settled.
+				const base = `the delete failed (${errMessage(err)}) — the repo is still there.`;
+				const way = sent.retriesUsed
+					? " The one retry is used: delete the repo on GitHub, then reserve the delete, which confirms it."
+					: this.isRefundable(err)
+						? " Reserve the delete again: the one retry covers it."
+						: ` Reserve the delete again after ${iso(Date.parse(sent.attempted) + ScrubService.CLAIM_STALE_MS)}: if the repo is gone by then, that confirms it.`;
+				return fail(
+					this.isRefundable(err)
+						? `${base} GitHub refused the delete, so nothing is on its way.${way}`
+						: `${base} GitHub may still finish it. Don't delete, rename or transfer the repo by hand now.${way}`
+				);
+			}
+			// The name is gone: the goal state is reached, the record confirms below.
+		}
+		// The crash point: GitHub answered the delete, the `confirmed` record has not run.
+		await crashPoint("delete-confirmed");
+		// Round-DC: the listing can lag just after a delete, so the record confirms only once the old id is
+		// absent from the owner's complete repo list, after a short wait. Until then it stays attempted.
+		await this.sleep(2_000); // the design's "short wait": a delete can lag the list a moment
+		const followUp = await this.ownerListHas(a.owner, a.repoId, sent.ownerType);
+		if (!(followUp.complete && !followUp.present))
+			return fail(`the delete landed, but ${this.unconfirmedDeleteWhy(followUp.present, followUp.complete, followUp.capHit)}`);
+		await this.store.run(() => {
+			const state = this.mustRead();
+			const fresh = (message: string): ScrubRefusal =>
+				new ScrubRefusal(message, { scrub: context, ...(otpAudit ? { otp: otpAudit } : {}) });
+			const scrub2 = state.scrubs[a.scrubId];
+			if (!scrub2) throw fresh("the scrub's record vanished while the delete ran — refusing fail closed");
+			const chain2 = this.findUnfinishedChain(scrub2.chains, (c) => c.oldId === a.repoId);
+			if (!chain2) throw fresh("the chain vanished while the delete ran");
+			// The final write re-checks the phase under the mutex: a delete confirms only on a moved-out chain.
+			if (chain2.phase !== "moved-out")
+				throw fresh(`the chain is not in the moved-out phase anymore (it is ${chain2.phase}) — the delete's record does not confirm`);
+			// The reservation clears only if it is this call's own.
+			const own = single && state.reservation?.id === a.reservationId;
+			this.store.write({
+				...state,
+				...(own ? { reservation: null, cooldownUntilMs: this.effectiveNow(state) + this.limits.cooldownSeconds * 1000 } : {}),
+				scrubs: {
+					...state.scrubs,
+					[a.scrubId]: {
+						...scrub2,
+						chains: scrub2.chains.map((c) =>
+							this.isLiveChain(c) && c.oldId === a.repoId
 								? {
 										...c,
 										phase: "deleted",
@@ -2956,9 +2990,38 @@ export class ScrubService implements ScrubVerbs {
 			});
 		});
 		return {
-			result: { deleted: fullName, repoId: item.id, phase: "deleted", grantId: grant.grantId },
-			audit: { ...context, chain: item.name, target: `${fullName} (id ${item.id})` }
+			result: single
+				? { deleted: fullName, repoId: a.repoId, phase: "deleted" }
+				: { deleted: fullName, repoId: a.repoId, phase: "deleted", grantId: a.grantId },
+			audit: { ...context, ...(single ? {} : { chain: fullName }), target: `${fullName} (id ${a.repoId})` },
+			...(single && otpAudit ? { otp: otpAudit } : {})
 		};
+	}
+
+	/** The delete draw's step (§3c): §5's steps 2 to 5 — the last reads, the attempted record, the
+	 * DELETE, the lag-aware confirmation, all in `sendDelete`. §5's step 1 (the code) is the one
+	 * thing skipped; the per-step rules govern the ground (the crash path, the one retry
+	 * through a fresh §3b reserve). No reservation is cleared and no cooldown runs. */
+	private async drawDeleteStep(
+		grant: BatchGrantRecord,
+		item: BatchGrantItem,
+		caller: Caller,
+		context: ScrubAudit,
+		chain: ChainRecord
+	): Promise<ScrubCallOutcome> {
+		void caller;
+		return this.sendDelete({
+			mode: "draw",
+			fullName: item.name,
+			repoId: item.id,
+			owner: item.name.split("/")[0] ?? "",
+			scrubId: grant.scrubId,
+			maxNumber: chain.maxNumber,
+			saw: chain.delete.attempted,
+			context,
+			grantId: grant.grantId,
+			ownerType: chain.ownerType
+		});
 	}
 
 	/** The npm_ack draw's step (§3c): the §6 registry check re-run against the item's
@@ -5257,7 +5320,6 @@ export class ScrubService implements ScrubVerbs {
 		}
 		// The crash path: a delete recorded as attempted whose GET now 404s was confirmed by
 		// the crash; a 200 allows this retry (the checks above ran on the fresh reservation).
-		let crashRetry = false;
 		if (chain.delete.attempted !== null) {
 			// The crash check: the repo is looked up by the recorded name and the id
 			// compared — a rename follows the old name's redirect with the same id. Gone
@@ -5294,7 +5356,6 @@ export class ScrubService implements ScrubVerbs {
 					chain
 				);
 				if (provWhy) return refuse(provWhy);
-				crashRetry = true; // the section's attempted check exempts the crash-path retry
 			}
 			if (!stillThere) {
 				// Round-DC: the name 404s, but the NAME is not proof — the confirm needs the
@@ -5339,9 +5400,10 @@ export class ScrubService implements ScrubVerbs {
 				);
 			}
 		}
+		// The write slot is taken before the approval is used, so a slow wait can't cost the code.
+		await this.pacer.acquire();
 		// Every check on the saved state, then the approval is used, then the code is checked (one
-		// section). `attempted` follows in a second one, then the TOCTOU re-check, the DELETE and
-		// `confirmed` (the consume rides on it).
+		// section). The last reads, `attempted`, the DELETE and `confirmed` follow in `sendDelete`.
 		const run = { cancelled: false };
 		const approved = await this.voidIfUnsaved(r.id, () =>
 			this.store.run(() =>
@@ -5366,216 +5428,29 @@ export class ScrubService implements ScrubVerbs {
 						if (!chain2 || chain2.phase !== "moved-out")
 							throw new ScrubRefusal("the chain is not in the moved-out phase anymore", { scrub: context });
 						// A halt landing during the reads, or an attempted record that is not the one
-						// this call saw, costs no code.
+						// this call saw (the crash-path retry sees its own), costs no code.
 						if (this.isHalted(chain2)) refuseHere(`the chain is halted: ${this.haltReason(chain2)} — nothing was spent`);
-						// The attempted check matches the draw path's second-record guard — EXCEPT the
-						// §3b crash-path retry, which legitimately re-records `attempted` for its own
-						// delete; the exemption covers exactly that retry (the same attempted value the
-						// pre-read chain carried into the crash path).
-						if (chain2.delete.attempted !== null && !(crashRetry && chain2.delete.attempted === chain.delete.attempted))
+						if (chain2.delete.attempted !== chain.delete.attempted)
 							refuseHere("the chain's delete is already attempted — the attempted write refuses a second record");
 					}
 				})
 			)
 		);
 		const otpAudit = approved.otpAudit;
-		// After the code was used every refusal carries its result.
-		const refuseUsed = (message: string): Promise<never> => this.voidAndRefuse(r.id, message, context, otpAudit);
 		try {
-			await this.store.run(() => {
-				const state = this.mustRead();
-				const r2 = state.reservation;
-				if (!r2 || r2.id !== r.id)
-					throw new ScrubRefusal("the reservation cleared after its code was used; nothing was deleted and nothing is recorded as sent", {
-						scrub: context,
-						otp: otpAudit
-					});
-				const scrub2 = state.scrubs[scrub.scrubId];
-				if (!scrub2)
-					throw new ScrubRefusal("the scrub's record vanished while the section ran — refusing fail closed", {
-						scrub: { action: "reserve" },
-						otp: otpAudit
-					});
-				const chain2 = this.findUnfinishedChain(scrub2.chains, (c) => c.oldId === r.repoId);
-				if (!chain2 || chain2.phase !== "moved-out")
-					throw new ScrubRefusal("the chain is not in the moved-out phase anymore", { scrub: context, otp: otpAudit });
-				// The code was used, so these refusals carry its result and don't say that nothing
-				// was spent. What the call saw of `attempted` was taken before the code was checked.
-				if (this.isHalted(chain2))
-					this.voidHere(
-						state,
-						`the chain is halted: ${this.haltReason(chain2)}. The code was used; nothing was deleted.`,
-						context,
-						otpAudit
-					);
-				if (chain2.delete.attempted !== null && !(crashRetry && chain2.delete.attempted === chain.delete.attempted))
-					this.voidHere(
-						state,
-						"the chain's delete is already attempted — the attempted write refuses a second record. The code was used; nothing was deleted.",
-						context,
-						otpAudit
-					);
-				this.store.write({
-					...state,
-					scrubs: {
-						...state.scrubs,
-						[scrub.scrubId]: {
-							...scrub2,
-							chains: scrub2.chains.map((c) =>
-								this.isLiveChain(c) && c.oldId === r.repoId
-									? { ...c, delete: { attempted: iso(this.now()), confirmed: c.delete.confirmed, retries: c.delete.retries } }
-									: c
-							)
-						}
-					}
-				});
+			return await this.sendDelete({
+				mode: "single",
+				fullName,
+				repoId: r.repoId,
+				owner: r.owner,
+				scrubId: scrub.scrubId,
+				maxNumber: chain.maxNumber,
+				saw: chain.delete.attempted,
+				context,
+				otpAudit,
+				reservationId: r.id,
+				ownerType: chain.ownerType
 			});
-			// The crash point: the delete is on disk as `attempted`, the call has not run.
-			await crashPoint("delete-attempted");
-			// The write slot is taken BEFORE the TOCTOU re-check: the re-check reads and the
-			// DELETE share one slot, so a slow read cannot give the slot away between them.
-			await this.pacer.acquire();
-			// The TOCTOU re-check: the id, the issue count and maxNumber, again (design #291 §5).
-			const tocIdentity = await this.readForOpen(
-				r.id,
-				context,
-				() => github.identity(fullName),
-				(err) => `the TOCTOU re-check failed (${err})`,
-				otpAudit
-			);
-			if (!tocIdentity || tocIdentity.id !== r.repoId)
-				return refuseUsed(`the live repo is not the reserved id ${r.repoId} anymore — the TOCTOU re-check refuses the delete`);
-			const tocIssues = await this.readForOpen(
-				r.id,
-				context,
-				() => github.allIssues(fullName),
-				(err) => `the TOCTOU issue count failed (${err})`,
-				otpAudit
-			);
-			if (tocIssues.count > 0) return refuseUsed(`the repo gained issue(s) since the checks — the TOCTOU re-check refuses the delete`);
-			const tocMax = await this.readForOpen(
-				r.id,
-				context,
-				() => github.maxIssueNumber(fullName),
-				(err) => `the TOCTOU maxNumber failed (${err})`,
-				otpAudit
-			);
-			if (tocMax > chain.maxNumber)
-				return refuseUsed(`the repo's highest number grew to ${tocMax} since the reserve — the TOCTOU re-check refuses the delete`);
-			// The DELETE is addressed by the id-resolved CURRENT name: the id is the identity,
-			// and the name may have moved since the checks. If the id is already gone here, the
-			// repo was deleted out from under us — the crash recovery (the reserve) confirms it.
-			const dest = await this.readForOpen(
-				r.id,
-				context,
-				() => github.identity(fullName),
-				(err) => `the repo's current name could not be resolved (${err})`,
-				otpAudit
-			);
-			if (!dest || dest.id !== r.repoId)
-				return refuseUsed(
-					`the repo (id ${r.repoId}) is gone before the delete — the crash recovery confirms it; the next step is repo_create`
-				);
-			try {
-				await github.repoDelete(dest.fullName);
-			} catch (err) {
-				// A 404 on the DELETE is NOT confirmation on its own: the record confirms only
-				// when the repo with the old id is really gone.
-				const gone = await this.readForOpen(
-					r.id,
-					context,
-					() => github.identity(fullName),
-					(err) => `the delete's follow-up read failed (${err})`,
-					otpAudit
-				);
-				// M-E (round 4): only a 404 confirms here — a different id at the name means the
-				// delete's outcome is not settled (the old repo may live renamed).
-				if (!gone) {
-					// The name is gone: the goal state is reached, the record confirms below.
-				} else if (gone.id !== r.repoId) {
-					throw new ScrubRefusal(
-						`a different repo (id ${gone.id}) sits at ${fullName} — the delete's outcome is not settled; the record stays attempted. Remove the repo at the name, or retire the chain.`,
-						{ scrub: context, otp: otpAudit }
-					);
-				} else {
-					// The repo is still there — that is itself the proof nothing was written,
-					// whatever the error looked like. The record stays attempted; the one retry
-					// (a fresh reserve) or the crash recovery settles it.
-					return refuseUsed(`the delete failed (${errMessage(err)}) — the repo is still there, nothing was written`);
-				}
-			}
-			// The crash point: GitHub answered the delete, the `confirmed` record has not run.
-			await crashPoint("delete-confirmed");
-			// Round-DC (step 5's follow-up): the listing can lag just after a delete, so the
-			// record confirms only once the old id is absent from the owner's complete repo
-			// list, after a short wait. Until then the record stays attempted.
-			await this.sleep(2_000); // the design's "short wait": a delete can lag the list a moment
-			const followUp = await this.ownerListHas(
-				r.owner,
-				r.repoId,
-				scrub.chains.find((c) => this.isLiveChain(c) && c.oldId === r.repoId)?.ownerType
-			);
-			if (!(followUp.complete && !followUp.present)) {
-				// The list still shows the old id (lag), or could not be shown complete: the
-				// record stays attempted, the reservation voids, and a fresh reserve's crash
-				// read re-checks.
-				await this.voidAndRefuse(
-					r.id,
-					// Round-14 item 2: the id hit here is the JUST-DELETED repo (the listing can
-					// lag), so the round-13 wording ("reserve again under <name> — the design's
-					// one retry") would be wrong: it is not a retry, and the original no longer
-					// exists. The current name is not passed, so the round-12 wording stands.
-					`the delete landed, but ${this.unconfirmedDeleteWhy(followUp.present, followUp.complete, followUp.capHit)}`,
-					context,
-					otpAudit
-				);
-			}
-			await this.store.run(() => {
-				const state = this.mustRead();
-				const scrub2 = state.scrubs[scrub.scrubId];
-				if (!scrub2)
-					throw new ScrubRefusal("the scrub's record vanished while the section ran — refusing fail closed", {
-						scrub: { action: "reserve" },
-						otp: otpAudit
-					});
-				const chain2 = this.findUnfinishedChain(scrub2.chains, (c) => c.oldId === r.repoId);
-				if (!chain2) throw new ScrubRefusal("the chain vanished while the delete ran", { scrub: context, otp: otpAudit });
-				// The final write re-checks the phase under the mutex: a delete confirms only on
-				// a moved-out chain (an abort that got past its own guards cannot have moved it).
-				if (chain2.phase !== "moved-out")
-					throw new ScrubRefusal(
-						`the chain is not in the moved-out phase anymore (it is ${chain2.phase}) — the delete's record does not confirm`,
-						{
-							scrub: context,
-							otp: otpAudit
-						}
-					);
-				this.store.write({
-					...state,
-					reservation: null,
-					cooldownUntilMs: this.effectiveNow(state) + this.limits.cooldownSeconds * 1000,
-					scrubs: {
-						...state.scrubs,
-						[scrub.scrubId]: {
-							...scrub2,
-							chains: scrub2.chains.map((c) =>
-								this.isLiveChain(c) && c.oldId === r.repoId
-									? {
-											...c,
-											phase: "deleted",
-											delete: { attempted: c.delete.attempted, confirmed: iso(this.now()), retries: c.delete.retries }
-										}
-									: c
-							)
-						}
-					}
-				});
-			});
-			return {
-				result: { deleted: fullName, repoId: r.repoId, phase: "deleted" },
-				audit: { ...context, target: `${fullName} (id ${r.repoId})` },
-				otp: otpAudit
-			};
 		} finally {
 			if (this.running.get(r.id) === run) this.running.delete(r.id);
 		}
