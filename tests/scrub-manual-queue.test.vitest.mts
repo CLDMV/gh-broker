@@ -581,12 +581,17 @@ describe("settings_restore failures reach manual.md (#384)", () => {
 		const c = restoreChain();
 		return { ...c, snapshot: c.snapshot && { ...c.snapshot, kinds: { ...c.snapshot.kinds, labels: [{ name: "bug" }] } } };
 	};
+	// Variables are an access-granting kind: the restore waits for a concluded onboarding run, which the harness's runState reports as success.
+	const onboarded = <T extends object>(c: T): T => ({
+		...c,
+		onboarding: { workflow: "org-onboarding.yml", repo: "org/tools", runId: 5, bound: true, dispatchedAt: iso(T0) }
+	});
 	const failing = (status: number) => async () => {
 		throw Object.assign(new Error("failed"), { status });
 	};
 
 	it("22: halfway through, an item that failed with a 422 is in manual.md before the 500 comes back", async () => {
-		const h = restoreHarness(scrubFixture([withLabel()]), {
+		const h = restoreHarness(scrubFixture([onboarded(withLabel())]), {
 			createLabel: vi.fn(failing(422)),
 			listVariables: vi.fn(failing(500))
 		});
