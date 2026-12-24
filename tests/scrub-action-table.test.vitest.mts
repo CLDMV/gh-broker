@@ -45,8 +45,11 @@ describe("the action table", () => {
 			for (const phase of PHASE_ORDER) {
 				const allowed = PHASES[name].includes(phase);
 				expect(phaseAllowed(name, phase), `${name} in ${phase}`).toBe(allowed);
-				const words = WORDS[name];
-				expect(phaseRefusal(name, phase), `${name} in ${phase}`).toBe(allowed || !words ? undefined : words(phase));
+				// A dispatch is refused with its config entry's words (dispatchRefusal), so the service has none
+				// of its own for it: the table's generic text stands here.
+				const words =
+					name === "dispatch" ? (p: ChainPhase) => `dispatch runs in the phase its config entry names (the chain is ${p})` : WORDS[name];
+				expect(phaseRefusal(name, phase), `${name} in ${phase}`).toBe(allowed ? undefined : words!(phase));
 			}
 		}
 	});
