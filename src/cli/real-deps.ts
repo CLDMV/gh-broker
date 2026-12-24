@@ -36,7 +36,9 @@ import { writeScrubFile } from "./scrub.ts";
 import { pinner, readOwnedFile, scanConfigFolders, sessionConfigFolders } from "./mcp-config.ts";
 import { tmuxPaneText, tmuxPanes, tmuxSend, tmuxSockets } from "./tmux.ts";
 import { WAIT_UNIT } from "./reconnect.ts";
-import { readSecretsFile, writeSecretsFile, referencedCredNames, optionalCredNames } from "./secret-store.ts";
+import { readSecretsFile, writeSecretsFile, referencedCredNames } from "./secret-store.ts";
+import { startCredNames } from "../secrets.ts";
+import type { Config } from "../types.ts";
 import { guardedConfig, checkedSeedIo, configPlaceOf, withStoreLock } from "./store-lock.ts";
 import { cantStartNames } from "./store-step.ts";
 import { smokeTest } from "./smoke.ts";
@@ -357,11 +359,13 @@ export function realDeps(): CliDeps {
 		cantStart: (cfg) => {
 			const provider = cfg.secrets?.provider === "file" ? "file" : "systemd-creds";
 			const credsDir = join(dirname(configPath()), "creds");
+			const nonEmpty = (tokens: Record<string, string>): string[] =>
+				Object.keys(tokens).filter((n) => tokens[n]!.replace(/\r?\n$/, "") !== "");
 			return cantStartNames({
 				provider,
-				needed: referencedCredNames(cfg),
-				optional: new Set(optionalCredNames(cfg)),
-				stored: provider === "file" ? Object.keys(readSecretsFile(secretsPathOf(cfg))) : credNames(credsDir),
+				used: referencedCredNames(cfg),
+				needed: startCredNames({ owners: {}, ...cfg } as Config),
+				stored: provider === "file" ? nonEmpty(readSecretsFile(secretsPathOf(cfg))) : credNames(credsDir),
 				decrypts: (n) => Boolean(trySystemdCredDecrypt(n, join(credsDir, `${n}.cred`)))
 			});
 		},

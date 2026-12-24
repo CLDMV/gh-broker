@@ -258,10 +258,18 @@ function seedStored(what: "seed" | "SCRUB seed", reason: string, command: string
 
 /** A restart would stop a running service that couldn't start again: it is left running, and told. */
 function leftRunning(config: ConfigLayer, d: OtpDeps): boolean {
-	const names = d.cantStart?.(config) ?? [];
+	const until =
+		"the running service keeps what it read at its last start until the next one, so keep any old authenticator entry until then";
+	let names: string[];
+	try {
+		names = d.cantStart?.(config) ?? [];
+	} catch (err) {
+		d.error(`stored, not restarted, because what is stored couldn't be checked (${(err as Error).message}); ${until}`);
+		return true;
+	}
 	if (names.length === 0) return false;
 	d.error(
-		`stored, not restarted, because ${names.join(", ")} can't be decrypted or ${names.length === 1 ? "is" : "are"} missing; the running service still takes codes from the old entry until its next start, so keep both entries until then`
+		`stored, not restarted, because ${names.join(", ")} can't be decrypted or ${names.length === 1 ? "is" : "are"} missing; ${until}`
 	);
 	return true;
 }

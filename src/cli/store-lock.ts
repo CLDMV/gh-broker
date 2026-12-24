@@ -27,11 +27,9 @@ import type { SeedIo } from "./otp.ts";
 const WAIT_MS = 5000;
 
 export class StoreBusy extends Error {
-	readonly holder: number | undefined;
 	constructor(holder: number | undefined) {
 		super(`another gh-broker command is writing${holder === undefined ? "" : ` (process ${holder})`}; run it again.`);
 		this.name = "StoreBusy";
-		this.holder = holder;
 	}
 }
 
@@ -45,7 +43,10 @@ export class StoreLockLost extends Error {
 /** The real place of the config, so a link and its target share one lock. */
 export const configPlaceOf = (path: string): string => resolveWriteTarget(path);
 
-/** Run synchronous work under the lock. `check` stands directly before each write. */
+/**
+ * Run synchronous work under the lock. `check` stands directly before each write. Never call this from
+ * inside such work: a second lock in the same process counts as left over and is taken over.
+ */
 export function withStoreLock<T>(configPlace: string, work: (check: () => void) => T, wait: number = WAIT_MS): T {
 	const r = withLock(configPlace, wait, (lock) => {
 		const value = work(() => {

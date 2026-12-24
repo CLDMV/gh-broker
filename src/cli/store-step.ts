@@ -65,19 +65,18 @@ export function configText(path: string): string | undefined {
 export const secretsSignature = (path: string): string => looked(path, () => fileSignature(path));
 
 /** The `.cred` files by name, each with its signature. */
-export function credsSignature(credsDir: string): { names: string[]; signature: string } {
+export function credsSignature(credsDir: string): string {
 	const names = looked(credsDir, () => listIfThere(credsDir))
 		.filter((f) => f.endsWith(".cred"))
 		.sort();
-	const signature = names.map((f) => `${f}=${looked(join(credsDir, f), () => fileSignature(join(credsDir, f)))}`).join("\n");
-	return { names: names.map((f) => f.slice(0, -".cred".length)), signature };
+	return names.map((f) => `${f}=${looked(join(credsDir, f), () => fileSignature(join(credsDir, f)))}`).join("\n");
 }
 
 /** What changed since `before`, or undefined. */
 export function changedSince(before: Seen, paths: StorePaths): string | undefined {
 	if (configText(paths.config) !== before.config) return `the config ${paths.config}`;
 	if (secretsSignature(paths.secrets) !== before.secrets) return `the secrets file ${paths.secrets}`;
-	if (credsSignature(paths.credsDir).signature !== before.creds) return `the credentials folder ${paths.credsDir}`;
+	if (credsSignature(paths.credsDir) !== before.creds) return `the credentials folder ${paths.credsDir}`;
 	return undefined;
 }
 
@@ -180,7 +179,7 @@ export async function storeStep(run: StoreRun, io: StoreEffects): Promise<void> 
 					}
 					// The renamed .cred files must survive a power cut before the plaintext file goes.
 					const failed = io.syncCreds();
-					if (failed) lines.push(`  ${failed}`);
+					if (failed) io.log(`  ${failed}`); // told at once: a later stop keeps the other lines back
 					for (const [name, value] of collected)
 						if (trimEnd(io.readCred(name) ?? "") !== trimEnd(value)) throw new Error(`${name} couldn't be read back after it was stored.`);
 					check();
@@ -204,11 +203,15 @@ export async function storeStep(run: StoreRun, io: StoreEffects): Promise<void> 
 		);
 		for (const line of lines) io.log(line);
 	} catch (err) {
-		if (!(err instanceof Changed || err instanceof StoreBusy || err instanceof StoreLockLost)) throw err;
+		const named = err instanceof Changed || err instanceof StoreBusy || err instanceof StoreLockLost;
+		if (!named && keys.length + written.length + minted.length === 0) throw err;
+		const soFar = written.join(", ") || "nothing";
 		const text =
 			err instanceof StoreLockLost
-				? [`the lock was taken over while writing; stored so far: ${written.join(", ") || "nothing"}. Run the command again.`]
-				: [`${err.message} No credential and no config was written. Users and folders may already have been set up.`];
+				? [`the lock was taken over while writing; stored so far: ${soFar}. Run the command again.`]
+				: named
+					? [`${err.message} No credential and no config was written. Users and folders may already have been set up.`]
+					: [`${(err as Error).message} Stored so far: ${soFar}.`];
 		for (const name of keys)
 			text.push(written.includes(name) ? `The key shown above (${name}) is stored.` : `The key shown above (${name}) is not in use.`);
 		if (minted.some((name) => !written.includes(name)))
@@ -226,16 +229,17 @@ class Changed extends Error {
 
 /**
  * The names that keep the service from starting with what is stored: with systemd-creds every stored one
- * the config uses that can't be decrypted and every required one that is missing, with the file every
- * required one that is missing.
+ * the config uses that can't be decrypted, and every one the service reads at its start that isn't stored.
  */
 export function cantStartNames(o: {
 	provider: "systemd-creds" | "file";
+	used: string[];
+	/** what the service reads when it starts (`startCredNames`) */
 	needed: string[];
-	optional: Set<string>;
 	stored: string[];
 	decrypts: (name: string) => boolean;
 }): string[] {
 	const stored = new Set(o.stored);
-	return o.needed.filter((name) => (stored.has(name) ? o.provider === "systemd-creds" && !o.decrypts(name) : !o.optional.has(name)));
+	const needed = new Set(o.needed);
+	return o.used.filter((name) => (stored.has(name) ? o.provider === "systemd-creds" && !o.decrypts(name) : needed.has(name)));
 }

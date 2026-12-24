@@ -123,6 +123,13 @@ function validateRefs(config: Config, read: (name: string) => string): void {
 	}
 }
 
+/** The names the service reads when it starts: without one of them it doesn't come up. */
+export function startCredNames(config: Config): string[] {
+	const names: string[] = [];
+	validateRefs(config, (name) => (names.push(name), ""));
+	return names;
+}
+
 /** systemd-creds provider: read decrypted creds from $CREDENTIALS_DIRECTORY. */
 function systemdCredsStore(config: Config): SecretStore {
 	const dir = process.env.CREDENTIALS_DIRECTORY;

@@ -113,6 +113,8 @@ export interface PathPolicy {
 	hidden?: string[];
 	/** The config folder, when it doesn't exist yet and this run will make it. */
 	toBeMade?: string | undefined;
+	/** The config folder: the run sets its group and mode itself, so they aren't judged as found. */
+	own?: string;
 }
 
 function copyText(inForce: string, next: string, configPath: string, newExists: boolean, deployed: boolean): string {
@@ -141,6 +143,7 @@ export function checkServicePath(next: string, io: SecretsPathIo, policy: PathPo
 			`${next} is under ${hidden}, which the service doesn't see (its unit has PrivateTmp and ProtectHome). Use another folder. No secrets file or config was written.`
 		);
 	const folder = dirname(next);
+	const isOwn = (dir: string): boolean => policy.own !== undefined && (dir === policy.own || io.sameFile(dir, policy.own) === "same");
 	const parts = folder.split("/").filter(Boolean);
 	for (let i = 1; i <= parts.length; i++) {
 		const dir = "/" + parts.slice(0, i).join("/");
@@ -151,7 +154,7 @@ export function checkServicePath(next: string, io: SecretsPathIo, policy: PathPo
 			(st.mode & 0o001) !== 0 ||
 			(gid !== undefined && st.gid === gid && (st.mode & 0o010) !== 0) ||
 			(uid !== undefined && st.uid === uid && (st.mode & 0o100) !== 0);
-		if (!searchable)
+		if (!searchable && !isOwn(dir))
 			throw new Error(`the service user can't enter ${dir}, so it couldn't read ${next}. No secrets file or config was written.`);
 	}
 	const st = io.statDir(folder);
@@ -159,7 +162,7 @@ export function checkServicePath(next: string, io: SecretsPathIo, policy: PathPo
 		const { uid, gid } = policy.service ?? {};
 		const ownerOk = st.uid === trusted || (uid !== undefined && st.uid === uid);
 		const groupWritableByOthers = (st.mode & 0o020) !== 0 && st.gid !== 0 && (gid === undefined || st.gid !== gid);
-		if (!ownerOk || (st.mode & 0o002) !== 0 || groupWritableByOthers)
+		if (!ownerOk || (!isOwn(folder) && ((st.mode & 0o002) !== 0 || groupWritableByOthers)))
 			throw new Error(
 				`${folder} can be changed by other users, who could replace the secrets file. No secrets file or config was written.`
 			);
@@ -230,8 +233,9 @@ export function planSecretsPath(
 			{ cause: err }
 		);
 	}
-	checkServicePath(o.next, io, o); // first
-	if (place !== o.next) checkServicePath(place, io, o);
+	const policy = { ...o, own: dirname(o.configPath) };
+	checkServicePath(o.next, io, policy); // first
+	if (place !== o.next) checkServicePath(place, io, policy);
 	// An error from the system is never "not there".
 	const oldLook = io.look(o.inForce);
 	const newLook = io.look(o.next);

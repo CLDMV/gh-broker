@@ -64,6 +64,7 @@ import {
 } from "./system.ts";
 import { promptLine, promptHidden, confirm, choose } from "./prompt.ts";
 import { readOperatorConfig, type ConfigLayer } from "./config-merge.ts";
+// Kept one name per line.
 // prettier-ignore
 import {
 	writeSecretsFile,
@@ -233,7 +234,7 @@ async function runInstall(argv: string[]): Promise<void> {
 		try {
 			operatorFile = readOperatorConfig(opts.configFile, (f) => readFileSync(f, "utf8"));
 		} catch (err) {
-			die((err as Error).message);
+			die(`${(err as Error).message}\n${UNCHANGED}`);
 		}
 	}
 
@@ -274,7 +275,7 @@ async function runInstall(argv: string[]): Promise<void> {
 		try {
 			assertAgentName(requested);
 		} catch (err) {
-			die((err as Error).message);
+			die(`${(err as Error).message}\n${UNCHANGED}`);
 		}
 		if (!userExists(requested)) {
 			const create =
@@ -311,7 +312,8 @@ async function runInstall(argv: string[]): Promise<void> {
 	// --- the built daemon ---
 	// The package ships dist/ prebuilt. A checkout builds it with the command itself
 	// (npm run build), or deploy/install.sh builds both as the checkout's owner.
-	if (!isThere(DIST_ENTRY)) die(`${DIST_ENTRY} is missing: run npm run build first, or use sudo ./deploy/install.sh from a checkout`);
+	if (!isThere(DIST_ENTRY))
+		die(`${DIST_ENTRY} is missing: run npm run build first, or use sudo ./deploy/install.sh from a checkout\n${UNCHANGED}`);
 
 	// --- resolve deployed paths from the daemon itself (one resolver, no drift) ---
 	const paths = JSON.parse(run(currentNodeBin(), [DIST_ENTRY, "--print-paths"]).stdout);
@@ -319,7 +321,7 @@ async function runInstall(argv: string[]): Promise<void> {
 	log(`  config:  ${paths.config}`);
 
 	const example = readJson(join(REPO, "config.example.json"));
-	if (!example) die("config.example.json missing or invalid");
+	if (!example) die(`config.example.json missing or invalid\n${UNCHANGED}`);
 	// Everything that only reads, with every check and question, is in preflight.ts.
 	const svcUid = uidOf(SVC_USER);
 	const svcGid = gidOf(SVC_GROUP);
@@ -358,7 +360,7 @@ async function runInstall(argv: string[]): Promise<void> {
 	const { merged, oldFileNotes } = ready;
 	const { config: configPlace, secrets: secretsPlace } = ready.places;
 	const { credsDir } = ready.run.paths;
-	paths.secrets = ready.secrets;
+	paths.secrets = ready.run.paths.secrets;
 
 	// --- users, groups, dirs, the broker's own node: the first changes ---
 	step("service user, groups, directories");

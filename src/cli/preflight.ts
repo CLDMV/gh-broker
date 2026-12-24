@@ -15,9 +15,11 @@
 
 /**
  * The read-only part of an install: the places of the two files, the config of this run, the secrets
- * path, which storage counts, every check and every question. Nothing on the system is changed here.
+ * path, which storage counts, every check and every question. Nothing on the system is changed here,
+ * except that the encryption test makes systemd's host key on a host that has none yet.
  * `install.ts` and the tests call this same function.
  */
+import { realpathSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { installPlaces, type InstallPlaces } from "./places.ts";
 import { planInstallSecretsPath, secretsPathInForce } from "./secrets-path.ts";
@@ -74,8 +76,6 @@ export interface PreflightInput {
 }
 
 export interface Preflight {
-	/** The path of the secrets file for this run. */
-	secrets: string;
 	places: InstallPlaces;
 	merged: DeployConfig;
 	/** What to say about an old secrets file, asked after the install. */
@@ -100,14 +100,23 @@ export function commandWith(command: string[], argv: string[], provider: Backend
 	return left.length ? `\`${line}\` (and give --secret again for: ${left.join(", ")})` : `\`${line}\``;
 }
 
+/** The place to name in a `sudoedit` line, which refuses a link. Only for a message. */
+function editable(path: string): string {
+	try {
+		return quoted(realpathSync(path));
+	} catch (_) {
+		return quoted(path); // not there, or out of reach: the name as given
+	}
+}
+
 function notText(name: string, file: string): Error {
-	return new Error(`"${name}" in ${file} isn't a text. Correct or remove it: \`sudoedit ${quoted(file)}\``);
+	return new Error(`"${name}" in ${file} isn't a text. Correct or remove it: \`sudoedit ${editable(file)}\``);
 }
 
 /** The deployed config, or a stop that says how to go on. */
 function deployedConfig(path: string): ConfigLayer | null {
 	const stop = (reason: string, cause?: unknown): Error =>
-		new Error(`the config ${path} can't be used (${reason}). Restore it, or correct it: \`sudoedit ${quoted(path)}\``, { cause });
+		new Error(`the config ${path} can't be used (${reason}). Restore it, or correct it: \`sudoedit ${editable(path)}\``, { cause });
 	let current: ConfigLayer | null;
 	try {
 		current = readDeployedConfig(path);
@@ -153,12 +162,29 @@ function assertTexts(path: string): void {
 		if (typeof value !== "string") throw notText(name, path);
 }
 
+/**
+ * A link in the config folder is refused while others can write to that folder. The install would set the
+ * folder's mode itself, but only after this stop, so the line that does it is printed.
+ */
+function ownFolderHint(message: string, configDir: string): string {
+	let real: string;
+	try {
+		real = realpathSync(configDir);
+	} catch (_) {
+		return ""; // no such folder, so the stop isn't about it
+	}
+	if (!message.includes(`is a link in a folder that others can write to (${real})`)) return "";
+	const folder = quoted(real);
+	return `\n\`sudo chown root ${folder} && sudo chmod 0750 ${folder}\` puts the folder right.`;
+}
+
 /** Every check and question of an install. Every stop throws and says that nothing was changed. */
 export async function preflight(o: PreflightInput): Promise<Preflight> {
 	try {
 		return await checks(o);
 	} catch (err) {
-		throw new Error(`${(err as Error).message}\n${UNCHANGED}`, { cause: err });
+		const hint = ownFolderHint((err as Error).message, dirname(o.paths.config));
+		throw new Error(`${(err as Error).message}${hint}\n${UNCHANGED}`, { cause: err });
 	}
 }
 
@@ -167,10 +193,12 @@ async function checks(o: PreflightInput): Promise<Preflight> {
 	const paths = { ...o.paths };
 	const configDir = dirname(paths.config);
 	const credsDir = join(configDir, "creds"); // systemd-creds location
-	deployedConfig(paths.config);
+	// The text is kept before it is parsed: a change in between stops the run later.
+	const seenConfig = configText(paths.config);
+	const current = deployedConfig(paths.config); // null on first install
 	// The path in force is the deployed config's own, read directly: --print-paths falls back to the
 	// default when the config doesn't pass the loader.
-	paths.secrets = secretsPathInForce(readDeployedConfig(paths.config), paths.secrets, paths.config);
+	paths.secrets = secretsPathInForce(current, paths.secrets, paths.config);
 	log(`  secrets: ${paths.secrets}`);
 
 	// --- config: merge(example, current) ---
@@ -182,9 +210,6 @@ async function checks(o: PreflightInput): Promise<Preflight> {
 	const places = installPlaces(paths, o.trustedUid);
 	const { config: configPlace } = places;
 	let { secrets: secretsPlace, secretsFolderMissing } = places;
-	// The text is kept before it is parsed: a change in between stops the run later.
-	const seenConfig = configText(paths.config);
-	const current = deployedConfig(paths.config); // null on first install
 	let seenSecrets = secretsSignature(paths.secrets); // before reading, like every signature
 	let existingFile = readExistingSecrets(paths.secrets, current ?? o.example, credsDir, current?.secrets?.provider);
 	const built = await buildConfig({
@@ -244,7 +269,7 @@ async function checks(o: PreflightInput): Promise<Preflight> {
 	const optional = new Set(optionalCredNames(merged));
 	for (const name of needed)
 		if (Object.hasOwn(o.imported, name) && typeof o.imported[name] !== "string") throw notText(name, opts.secretsFile!);
-	const creds = credsSignature(credsDir);
+	const seenCreds = credsSignature(credsDir);
 	const priorProvider = merged.secrets?.provider ?? "systemd-creds";
 	let provider: Backend | undefined = opts.provider;
 	if (!provider) {
@@ -344,7 +369,6 @@ async function checks(o: PreflightInput): Promise<Preflight> {
 	}
 
 	return {
-		secrets: paths.secrets,
 		places: { ...places, secrets: secretsPlace },
 		merged,
 		oldFileNotes,
@@ -352,7 +376,7 @@ async function checks(o: PreflightInput): Promise<Preflight> {
 			provider,
 			paths: { config: paths.config, secrets: paths.secrets, credsDir },
 			configPlace,
-			seen: { config: seenConfig, secrets: seenSecrets, creds: creds.signature },
+			seen: { config: seenConfig, secrets: seenSecrets, creds: seenCreds },
 			seedName,
 			scrubSeedName,
 			plan: { ...shared, imported: { ...o.imported, ...typed } },
