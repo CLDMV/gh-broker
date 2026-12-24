@@ -33,7 +33,7 @@
 
 import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
 import type { Octokit } from "@octokit/core";
-import { answerStatus } from "../../scrub/narrow.ts";
+import { answerStatus } from "./scrub/rest.ts";
 
 /**
  * The recovery's intervals, windows and per-read time limit, all in milliseconds and all

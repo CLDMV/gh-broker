@@ -23,7 +23,8 @@
 
 import type { HoldingMarker } from "../core/verbs/scrub/holding-lock.ts";
 import type { ScrubGithub } from "./github.ts";
-import { answerStatus, errMessage, errStatus } from "./narrow.ts";
+import { answerStatus } from "../core/verbs/scrub/rest.ts";
+import { errMessage, errStatus } from "./narrow.ts";
 import type { Pacer } from "./pacer.ts";
 import type { ScrubStore } from "./store.ts";
 import type { ScrubRecord, ScrubState } from "./types.ts";
