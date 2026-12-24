@@ -14,9 +14,8 @@
  */
 
 import type { Octokit } from "@octokit/core";
-import { NpmOtpRequired, type NpmRegistry } from "./npm-registry.ts";
+import { NpmOtpRequired, PACKAGE_NAME_MAX, type NpmRegistry } from "./npm-registry.ts";
 import { buildTarball, tarballDigests } from "./npm-tarball.ts";
-import { PACKAGE_NAME_MAX } from "../config.ts";
 
 /**
  * Custom verb: npm_scaffold — create a new npm package and register its GitHub Actions

@@ -23,7 +23,8 @@
 
 import { createHash } from "node:crypto";
 import { STEP_SECONDS } from "@cldmv/lib-otp";
-import { PACKAGE_NAME_MAX, SCRUB_DEFAULTS } from "../core/config.ts";
+import { SCRUB_DEFAULTS } from "../core/config.ts";
+import { PACKAGE_NAME_MAX } from "../core/verbs/npm-registry.ts";
 import type { ChainRecord, DestructionSet, ScrubState, ScrubReservation, SessionRecord } from "./types.ts";
 import { keysOf } from "./narrow.ts";
 

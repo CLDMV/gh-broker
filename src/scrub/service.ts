@@ -92,7 +92,7 @@ import {
 	type ScrubLimits,
 	walkComplete
 } from "./reservations.ts";
-import { PACKAGE_NAME_MAX } from "../core/config.ts";
+import { PACKAGE_NAME_MAX } from "../core/verbs/npm-registry.ts";
 import { answerStatus, errMessage, errStatus, isRecord, isRecordArray } from "./narrow.ts";
 
 /**

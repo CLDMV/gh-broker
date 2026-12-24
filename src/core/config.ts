@@ -19,11 +19,9 @@ import { OTP_STATUS } from "./otp-policy.ts";
 import { SCRUB_TOOL } from "./verbs/scrub/actions.ts";
 import { isAgentUser } from "./agents.ts";
 import { deniedReason } from "./denylist.ts";
+import { PACKAGE_NAME_MAX } from "./verbs/npm-registry.ts";
 
 const MODES: readonly Mode[] = ["read", "write"];
-
-/** npm's limit on a package name's length, scope included. */
-export const PACKAGE_NAME_MAX = 214;
 
 /** npm's lowercase unscoped package name rule, shared by config.npm.packages and the
  * installer's --npm-package; {@link PACKAGE_NAME_MAX} caps the length. The regex already

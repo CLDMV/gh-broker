@@ -22,6 +22,9 @@
 
 export const DEFAULT_REGISTRY = "https://registry.npmjs.org";
 
+/** npm's limit on a package name's length, scope included. */
+export const PACKAGE_NAME_MAX = 214;
+
 export type FetchLike = (
 	url: string,
 	init: { method: string; headers: Record<string, string>; body?: string; signal?: AbortSignal }
