@@ -173,7 +173,8 @@ describe("changed since it was read: nothing is written", () => {
 	];
 	it.each(changes)("%s, before the lock", async (_what, change) => {
 		const w = at();
-		deploy(w);
+		// with a key to make: it isn't shown once something has changed
+		deploy(w, { otp });
 		const { events, run } = await prepared(w);
 		const what = change(w);
 		const before = snapshot(w.dir);
