@@ -200,7 +200,16 @@ export function writeCredsDropin(names: string[], credsDir: string, unitName = "
 /** Remove the creds drop-in (used when switching to the file provider), and reload. */
 export function removeCredsDropin(unitName = "gh-broker.service"): void {
 	const f = `/etc/systemd/system/${unitName}.d/creds.conf`;
-	if (existsSync(f)) {
+	// existsSync says false for every error, so a "no" is checked: only a drop-in that doesn't exist is left.
+	let there: unknown = existsSync(f);
+	if (!there) {
+		try {
+			there = lstatSync(f);
+		} catch (err) {
+			if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
+		}
+	}
+	if (there) {
 		rmSync(f, { force: true });
 		run("systemctl", ["daemon-reload"]);
 	}

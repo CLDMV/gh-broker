@@ -31,7 +31,6 @@ import {
 	chmodSync,
 	chownSync,
 	closeSync,
-	existsSync,
 	fstatSync,
 	fsyncSync,
 	mkdirSync,
@@ -47,6 +46,7 @@ import { dirname, join } from "node:path";
 import { SCRUB_DEFAULTS } from "../core/config.ts";
 import { appendManualLine } from "../append-owned.ts";
 import { writeAllSync } from "../write-all.ts";
+import { isThere } from "../cli/exists.ts";
 import {
 	effectiveNow,
 	emptyScrubState,
@@ -136,7 +136,8 @@ function syncDir(dir: string): void {
  */
 export function ensureStoreDirs(path: string, owner?: { uid: number; gid: number }): void {
 	const dir = dirname(path);
-	const dedicated = !existsSync(dir);
+	// Only a folder that doesn't exist counts as this call's own: one that can't be looked at stops here, unchanged.
+	const dedicated = !isThere(dir);
 	mkdirSync(dir, { recursive: true });
 	if (dedicated) chmodSync(dir, 0o700);
 	mkdirSync(join(dir, ARCHIVE_DIR), { recursive: true });

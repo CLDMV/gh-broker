@@ -24,8 +24,9 @@
  * the package was installed and tested with, with no npm run and no network at deploy time.
  * Dev dependencies are never copied.
  */
-import { cpSync, existsSync, readFileSync } from "node:fs";
+import { cpSync, readFileSync } from "node:fs";
 import { basename, dirname, join, relative, sep } from "node:path";
+import { isThere } from "./exists.ts";
 
 interface Manifest {
 	dependencies?: Record<string, string>;
@@ -40,7 +41,7 @@ function locate(name: string, from: string, root: string): string | undefined {
 	for (let dir = from; ; dir = dirname(dir)) {
 		if (basename(dir) !== "node_modules") {
 			const candidate = join(dir, "node_modules", name);
-			if (existsSync(join(candidate, "package.json"))) return candidate;
+			if (isThere(join(candidate, "package.json"))) return candidate;
 		}
 		if (dir === root || !dir.startsWith(root + sep)) return undefined;
 	}

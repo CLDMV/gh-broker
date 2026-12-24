@@ -53,6 +53,7 @@ import {
 	ensureAgentGroup,
 	removeAgentGroup
 } from "./system.ts";
+import { listIfThere } from "./exists.ts";
 
 const SVC = "gh-broker";
 // The package root: this module is src/cli/*.ts, built to dist/cli/*.mjs, two folders below it either way.
@@ -322,11 +323,9 @@ export function realDeps(): CliDeps {
 					},
 					rename: (from, to) => renameSynced(from, to),
 					listCreds: (dir) =>
-						existsSync(dir)
-							? readdirSync(dir)
-									.filter((f) => f.endsWith(".cred"))
-									.map((f) => f.slice(0, -".cred".length))
-							: [],
+						listIfThere(dir)
+							.filter((f) => f.endsWith(".cred"))
+							.map((f) => f.slice(0, -".cred".length)),
 					writeDropin: writeCredsDropin
 				}
 			});

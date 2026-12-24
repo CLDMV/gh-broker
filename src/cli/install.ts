@@ -32,7 +32,7 @@
  * --non-interactive for a single unattended command. See --help and
  * docs/deploy-architecture.md.
  */
-import { readFileSync, readdirSync, existsSync } from "node:fs";
+import { readFileSync, existsSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { dirname, join } from "node:path";
 import {
@@ -84,7 +84,7 @@ import { parseArgs, envSecretKey, type InstallArgs } from "./install-args.ts";
 import { SCRUB_ENTRY, generateSeed, seedCredName, seedExists, showSeed, writeFileAtomic } from "./otp.ts";
 import { scrubSeedCredName } from "./otp-cli.ts";
 import { credentialPlan } from "./credentials.ts";
-import { isThere } from "./exists.ts";
+import { isThere, listIfThere } from "./exists.ts";
 import { installPlaces, type InstallPlaces } from "./places.ts";
 import { removeLeftoverTemps, syncDirSync } from "../write-all.ts";
 import { createNpmToken } from "./npm-setup.ts";
@@ -276,7 +276,7 @@ async function runInstall(argv: string[]): Promise<void> {
 	// The MCP entries run the global CLI; writing them without the binary would leave every agent
 	// a config that can't start its bridge. Refused here, before anything is created or deployed
 	// (--no-mcp-config writes no entries, so it needs neither).
-	if (!opts.noMcpConfig && !existsSync(CLI_PATH))
+	if (!opts.noMcpConfig && !isThere(CLI_PATH))
 		die(`the MCP entries would run ${CLI_PATH} connect, but it is not there. Get one with: ${NPM_INSTALL_COMMAND}`);
 
 	// --- agent users ---
@@ -286,7 +286,7 @@ async function runInstall(argv: string[]): Promise<void> {
 	// admin running sudo, and an agent must be a plain user without it.
 	step("agent users");
 	const groupFile = "/etc/group";
-	const groups = parseGroups(existsSync(groupFile) ? readFileSync(groupFile, "utf8") : "");
+	const groups = parseGroups(isThere(groupFile) ? readFileSync(groupFile, "utf8") : "");
 	const registered = registeredAgents(groups);
 	const migration = migrationPlan(groups, registered);
 	for (const name of migration.skipped) log(`  skipping ${LEGACY_CLIENTS_GROUP} member "${name}": not a valid agent user name`);
@@ -332,13 +332,13 @@ async function runInstall(argv: string[]): Promise<void> {
 			`  warning: this package is installed under an nvm Node version folder; that copy breaks when Node is upgraded. Reinstall it globally: ${NPM_INSTALL_COMMAND}`
 		);
 	// Only reachable with the MCP config skipped: otherwise the prerequisites step already died.
-	else if (where === "checkout" && opts.noMcpConfig && !existsSync(CLI_PATH))
+	else if (where === "checkout" && opts.noMcpConfig && !isThere(CLI_PATH))
 		log(`  note: no global gh-broker command found. Get one with: ${NPM_INSTALL_COMMAND}`);
 
 	// --- the built daemon ---
 	// The package ships dist/ prebuilt. A checkout builds it with the command itself
 	// (npm run build), or deploy/install.sh builds both as the checkout's owner.
-	if (!existsSync(DIST_ENTRY)) die(`${DIST_ENTRY} is missing: run npm run build first, or use sudo ./deploy/install.sh from a checkout`);
+	if (!isThere(DIST_ENTRY)) die(`${DIST_ENTRY} is missing: run npm run build first, or use sudo ./deploy/install.sh from a checkout`);
 
 	// --- resolve deployed paths from the daemon itself (one resolver, no drift) ---
 	const paths = JSON.parse(run(currentNodeBin(), [DIST_ENTRY, "--print-paths"]).stdout);
@@ -428,11 +428,12 @@ async function runInstall(argv: string[]): Promise<void> {
 		// first install (or an ambiguous one) falls through to the prompt.
 		let credNames: string[] = [];
 		try {
-			credNames = readdirSync(credsDir)
+			// No creds folder yet means nothing is encrypted on disk.
+			credNames = listIfThere(credsDir)
 				.filter((f) => f.endsWith(".cred"))
 				.map((f) => f.slice(0, -".cred".length));
-		} catch {
-			// no creds dir yet — nothing encrypted on disk
+		} catch (err) {
+			die((err as Error).message);
 		}
 		const detected = detectSecretsProvider({
 			configured: current?.secrets?.provider,
@@ -586,7 +587,11 @@ async function runInstall(argv: string[]): Promise<void> {
 	deployDist(DIST, APP_DIR, SVC_USER, SVC_GROUP);
 	// `gh-broker otp status` / `agent list` compare it with the package. /opt/gh-broker belongs to
 	// the service user, so root writes it without following anything planted there.
-	writeFileAtomic(join(APP_DIR, "version"), `${readJson(join(REPO, "package.json"))?.version ?? ""}\n`, { uid: 0, gid: 0, mode: 0o644 });
+	writeFileAtomic(
+		join(APP_DIR, "version"),
+		`${(JSON.parse(readFileSync(join(REPO, "package.json"), "utf8")) as { version?: string }).version ?? ""}\n`,
+		{ uid: 0, gid: 0, mode: 0o644 }
+	);
 	restartService();
 	log(`  service: ${serviceActive()}`);
 
