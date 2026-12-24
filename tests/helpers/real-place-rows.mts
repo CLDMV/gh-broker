@@ -589,7 +589,7 @@ const EXTRA_ROWS: Row[] = [
 		run: (m) => {
 			const src = readFileSync(`${m.srcDir}/cli/real-deps.ts`, "utf8");
 			const need = [
-				'const place = cfg.secrets?.provider === "file" ? resolveWriteTarget(secrets) : undefined;',
+				'const place = backendOf(cfg) === "file" ? resolveWriteTarget(secrets) : undefined;',
 				"readSecretsFile: (p) => readSecretsFile(place ?? p)",
 				"place === undefined ? {} : { place }"
 			];
