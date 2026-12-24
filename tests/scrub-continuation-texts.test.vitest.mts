@@ -91,14 +91,14 @@ describe("a batch reserve", () => {
 		);
 		await h.call({ action: "session_close", scrubToken: "tok-1" });
 		const out = await batch(h, step);
-		expect(out.detail.note).toMatch(NOTE);
+		expect(out.detail).toMatchObject({ note: expect.stringMatching(NOTE) });
 	});
 
 	it("names a chain whose session ran out", async () => {
 		const h = harness();
 		h.clock.t = T0 + 5_000_000;
 		const out = await batch(h, "delete");
-		expect(out.detail.note).toMatch(NOTE);
+		expect(out.detail).toMatchObject({ note: expect.stringMatching(NOTE) });
 	});
 
 	it("names every chain without a live session in a mixed list, and no other", async () => {
@@ -125,7 +125,9 @@ describe("a batch reserve", () => {
 			scrubToken: "tok-1",
 			items: repos.map((repo) => ({ owner: "example-org", repo }))
 		})) as { detail: { note?: string } };
-		expect(out.detail.note).toMatch(/^no live session at example-org\/repo, example-org\/clean\. After batch_approve/);
+		expect(out.detail).toMatchObject({
+			note: expect.stringMatching(/^no live session at example-org\/repo, example-org\/clean\. After batch_approve/)
+		});
 	});
 
 	it("says nothing while the session is live", async () => {
