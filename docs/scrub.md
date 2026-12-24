@@ -173,11 +173,13 @@ The reserve text states the grant's real length (for example `20 min` or `1 h 30
 
 **Run the repositories one after another.** Scrub's other actions work on whichever chain has a live session, and refuse if there are two. So approve the lists at the start, then draw one repository's `open`, work through that chain to `finish`, and only then draw the next. A `delete` list can be approved before any chain has started, because each repository's phase is checked when it's drawn.
 
-**One action at a time per repository.** While an action on a repository is running in the broker, another one on the same repository is refused with `<action> is already in flight for <repository> in this daemon`, and nothing is spent. `status`-type calls, `cancel`, `batch_cancel`, `batch_approve`, `lock_release` and `session_close` are never refused this way. Closing a session doesn't stop an action that is already running:
+**One action at a time per repository.** While an action on a repository is running in the broker, another one on the same repository is refused with `<action> is already in flight for <repository> in this daemon`, and nothing is spent. `status`-type calls, `cancel`, `batch_cancel`, `batch_approve`, `lock_release` and `session_close` are never refused this way. Neither is a `reserve` of kind `open`, which saves only the reservation: a `session_open` for it is refused while the action is still running, and leaves the reservation pending. Closing a session doesn't stop an action that is already running:
 
 - What the action has already sent to GitHub is still saved in the chain it was sent for, with or without a live session.
 - A loop of writes that has started (a restore, the secret re-grants, the holding labels, the writes that quiet a new repository) runs to its end.
-- Anything further is refused. An action stays with the chain and session it started on, so a session on another repository is never used in its place. The refusal says that nothing was saved and what had already happened on GitHub.
+- A write that was already counted against the session's budget still goes out, such as a transfer back after its claim or a write waiting for its turn.
+- A repository delete and an npm ack are the exceptions: both need the session the call started in to be live when they happen. A session that was closed or ran out before the delete is sent means no delete, and nothing is recorded as sent.
+- Anything else is refused. An action stays with the chain and session it started on, so a session on another repository is never used in its place. The refusal says what was not saved and what had already happened on GitHub.
 
 **What a grant can't do.** It covers one step only, so an approved `open` list never allows a delete. Nothing can be added to it and its time can't be extended. It works only on the connection and session that approved it, so a reconnect or a broker restart ends it, and the repositories left need a new approval.
 

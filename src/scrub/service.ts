@@ -602,16 +602,24 @@ export class ScrubService implements ScrubVerbs {
 		};
 	}
 
+	/** A refusal `guarded`'s look got. The action's own look repeats it, so it never runs without the entry. */
+	private refusedLook: { error: unknown } | undefined;
+
 	/** Run an action that works in the caller's live session, holding its chain's entry. */
 	private async guarded(action: string, caller: Caller, run: () => Promise<ScrubCallOutcome>): Promise<ScrubCallOutcome> {
 		let scope: { scrub: ScrubRecord; chain: ChainRecord } | undefined;
 		try {
 			scope = this.resolveActionScope(caller, action);
-		} catch {
-			// The action makes the same refusal itself, after its argument checks.
-			scope = undefined;
+		} catch (error) {
+			// The action makes this refusal itself, after its argument checks.
+			this.refusedLook = { error };
 		}
-		if (!scope) return run();
+		if (!scope) {
+			// The action looks before its first wait, so the refusal is dropped once it has started.
+			const running = run();
+			this.refusedLook = undefined;
+			return running;
+		}
 		const { oldId, oldName } = scope.chain;
 		const release = this.enterInFlight(oldId, action, oldName, {
 			action,
@@ -2967,8 +2975,9 @@ export class ScrubService implements ScrubVerbs {
 		fullName: string;
 		repoId: number;
 		owner: string;
-		/** The chain the call started on: both saves go to it and no other. */
-		start: StartScope;
+		/** The chain the call started on: both saves go to it and no other. The DELETE is sent only
+		 * while the session it started in is still live. */
+		start: StartScope & { session: SessionRecord | undefined };
 		/** The chain's recorded highest number. */
 		maxNumber: number;
 		/** What the call saw of `attempted` before it started; the save refuses any other value. */
@@ -3062,6 +3071,8 @@ export class ScrubService implements ScrubVerbs {
 				);
 			if (chain2.delete.attempted !== a.saw)
 				return refuseSave("the chain's delete is already attempted — the attempted write refuses a second record");
+			if (!this.startSessionLive(state, chain2, a.start.session))
+				return refuseSave("the session this call started in was closed or ran out while the call ran — the attempted write refuses");
 			const attempted = iso(this.now());
 			const retries = a.saw !== null ? (chain2.delete.retries ?? 0) + 1 : chain2.delete.retries;
 			try {
@@ -3072,7 +3083,9 @@ export class ScrubService implements ScrubVerbs {
 						[a.start.scrub.scrubId]: {
 							...scrub2,
 							chains: scrub2.chains.map((c) =>
-								this.isLiveChain(c) && c.oldId === a.repoId ? { ...c, delete: { attempted, confirmed: c.delete.confirmed, retries } } : c
+								this.isLiveChain(c) && c.oldId === chain2.oldId
+									? { ...c, delete: { attempted, confirmed: c.delete.confirmed, retries } }
+									: c
 							)
 						}
 					}
@@ -3154,7 +3167,7 @@ export class ScrubService implements ScrubVerbs {
 						[a.start.scrub.scrubId]: {
 							...scrub2,
 							chains: scrub2.chains.map((c) =>
-								this.isLiveChain(c) && c.oldId === a.repoId
+								this.isLiveChain(c) && c.oldId === chain2.oldId
 									? {
 											...c,
 											phase: "deleted",
@@ -3199,7 +3212,7 @@ export class ScrubService implements ScrubVerbs {
 			fullName: item.name,
 			repoId: item.id,
 			owner: item.name.split("/")[0] ?? "",
-			start: { scrub: { scrubId: grant.scrubId }, chain },
+			start: { scrub: { scrubId: grant.scrubId }, chain, session: chain.sessions.at(-1) },
 			maxNumber: chain.maxNumber,
 			saw: chain.delete.attempted,
 			context,
@@ -3238,6 +3251,10 @@ export class ScrubService implements ScrubVerbs {
 			if (this.isHalted(chain))
 				throw new ScrubRefusal(`the chain is halted: ${this.haltReason(chain)} — the ack write refuses`, { scrub: context });
 			if (chain.npmAck !== null) throw new ScrubRefusal("the npm ack is already recorded", { scrub: context });
+			if (!this.startSessionLive(state, chain, started.sessions.at(-1)))
+				throw new ScrubRefusal("the session this call started in was closed or ran out while the call ran — the ack write refuses", {
+					scrub: context
+				});
 			this.store.write({
 				...state,
 				scrubs: {
@@ -3245,7 +3262,7 @@ export class ScrubService implements ScrubVerbs {
 					[grant.scrubId]: {
 						...scrub,
 						chains: scrub.chains.map((c) =>
-							this.isLiveChain(c) && c.oldId === item.id
+							this.isLiveChain(c) && c.oldId === chain.oldId
 								? { ...c, npmAck: { acknowledgedAt: iso(this.now()), packages: item.packages ?? [] } }
 								: c
 						)
@@ -3541,10 +3558,14 @@ export class ScrubService implements ScrubVerbs {
 		this.refuseOtherThanOpen(r.repoId, r.id, context);
 		// The chain a continuation starts on: the section after the reads opens a session in it
 		// and no other.
-		const startNonce =
-			r.kind === "open" && r.continuation
-				? this.findUnfinishedChain(pre.state.scrubs[r.scrubId]?.chains ?? [], (c) => c.oldId === r.repoId)?.nonce
-				: undefined;
+		const started = openReservation.continuation
+			? this.findUnfinishedChain(pre.state.scrubs[openReservation.scrubId]?.chains ?? [], (c) => c.oldId === r.repoId)
+			: undefined;
+		if (openReservation.continuation && !started)
+			return refuse(
+				`no unfinished chain of scrub ${openReservation.scrubId} at ${r.owner}/${r.repo} — a continuation names an existing chain`
+			);
+		const startNonce = started?.nonce;
 		// The reads, outside the mutex (fix: up to five of them used to hold it).
 		//
 		// A CONTINUATION whose repo is GONE (the chain is past the delete — the design's
@@ -3903,6 +3924,7 @@ export class ScrubService implements ScrubVerbs {
 		caller: Caller,
 		action: string
 	): { scrub: ScrubRecord; chain: ChainRecord; session: SessionRecord; state: ScrubState } {
+		if (this.refusedLook) throw this.refusedLook.error;
 		const pre = this.store.read();
 		if (!pre.ok)
 			throw new ScrubRefusal('scrub\'s state file became unreadable: ask the user to run "sudo gh-broker scrub reset". Nothing was run.', {
@@ -5502,7 +5524,16 @@ export class ScrubService implements ScrubVerbs {
 
 	/** The live-session requirement (design #291 §4's shorthand): the chain needs a live
 	 * session owned by the caller — the pending keep-alive reservation extends it. */
-	private requireLiveSession(state: ScrubState, chain: ChainRecord, caller: Caller, context: ScrubAudit): void {
+	/** The rule for a DELETE and an npm ack: the session the call started in (same openedAt) is still
+	 * the chain's and still live, closed and run out alike. */
+	private startSessionLive(state: ScrubState, chain: ChainRecord, session: SessionRecord | undefined): boolean {
+		const current = chain.sessions.at(-1);
+		return (
+			current !== undefined && current.openedAt === session?.openedAt && sessionIsLive(chain, current, state, this.effectiveNow(state))
+		);
+	}
+
+	private requireLiveSession(state: ScrubState, chain: ChainRecord, caller: Caller, context: ScrubAudit): SessionRecord {
 		const now = this.effectiveNow(state);
 		const current = chain.sessions.at(-1);
 		if (!current || !sessionIsLive(chain, current, state, now))
@@ -5511,6 +5542,7 @@ export class ScrubService implements ScrubVerbs {
 				{ scrub: context }
 			);
 		if (chain.agent !== caller.user) throw new ScrubRefusal(`the chain belongs to agent ${chain.agent}`, { scrub: context });
+		return current;
 	}
 
 	/**
@@ -5605,7 +5637,7 @@ export class ScrubService implements ScrubVerbs {
 		if (!scrub) return refuse("no scrub with this scrub token — the reservation's scrub is gone");
 		const chain = this.findUnfinishedChain(scrub.chains, (c) => c.oldId === r.repoId || c.oldName.toLowerCase() === fullName.toLowerCase());
 		if (!chain) return refuse(`no chain of this scrub at ${fullName} for this delete`);
-		this.requireLiveSession(pre.state, chain, caller, context);
+		const session = this.requireLiveSession(pre.state, chain, caller, context);
 		if (chain.phase !== "moved-out") return refuse(`repo_delete runs in the moved-out phase (the chain is ${chain.phase})`);
 		if (chain.delete.confirmed !== null) return refuse("the delete is already confirmed");
 		if (chain.snapshot === null) return refuse("the chain has no snapshot — the delete refuses without it");
@@ -5771,6 +5803,8 @@ export class ScrubService implements ScrubVerbs {
 							if (this.isHalted(chain2)) refuseHere(`the chain is halted: ${this.haltReason(chain2)} — nothing was spent`);
 							if (chain2.delete.attempted !== chain.delete.attempted)
 								refuseHere("the chain's delete is already attempted — the attempted write refuses a second record");
+							if (!this.startSessionLive(state, chain2, session))
+								refuseHere("the session this call started in was closed or ran out while the call ran — nothing was spent");
 						}
 					})
 				)
@@ -5781,7 +5815,7 @@ export class ScrubService implements ScrubVerbs {
 				fullName,
 				repoId: r.repoId,
 				owner: r.owner,
-				start: { scrub, chain },
+				start: { scrub, chain, session },
 				maxNumber: chain.maxNumber,
 				saw: chain.delete.attempted,
 				context,
@@ -5850,7 +5884,7 @@ export class ScrubService implements ScrubVerbs {
 			(c) => c.oldId === r.repoId || c.oldName.toLowerCase() === `${r.owner}/${r.repo}`.toLowerCase()
 		);
 		if (!chain) return refuse(`no chain of this scrub at ${r.owner}/${r.repo} for this ack`);
-		this.requireLiveSession(pre.state, chain, caller, context);
+		const session = this.requireLiveSession(pre.state, chain, caller, context);
 		if (chain.phase !== "moved-out") return refuse(`npm_ack runs in the moved-out phase (the chain is ${chain.phase})`);
 		if (chain.npmAck !== null) return refuse("the npm ack is already recorded");
 		// The destruction set has not grown since the reserve (§3b: every consuming call).
@@ -5891,6 +5925,8 @@ export class ScrubService implements ScrubVerbs {
 							throw new ScrubRefusal("the chain is not in the moved-out phase anymore", { scrub: context });
 						if (this.isHalted(chain2)) refuseHere(`the chain is halted: ${this.haltReason(chain2)} — nothing was spent`);
 						if (chain2.npmAck !== null) refuseHere("the npm ack is already recorded");
+						if (!this.startSessionLive(state, chain2, session))
+							refuseHere("the session this call started in was closed or ran out while the call ran — nothing was spent");
 					}
 				});
 				const state = approved.state;
@@ -5910,7 +5946,7 @@ export class ScrubService implements ScrubVerbs {
 							[scrub.scrubId]: {
 								...scrub2,
 								chains: scrub2.chains.map((c) =>
-									this.isLiveChain(c) && c.oldId === r.repoId
+									this.isLiveChain(c) && c.oldId === chain.oldId
 										? { ...c, npmAck: { acknowledgedAt: iso(this.now()), packages: [...ackReservation.packages] } }
 										: c
 								)
