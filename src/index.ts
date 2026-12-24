@@ -27,6 +27,7 @@ import { resolveConfigPath } from "./paths.ts";
 import { Octokit } from "@octokit/core";
 import { authenticatedLogin, repoIdentity } from "./core/verbs/scrub/repo-id.ts";
 import { createScrub } from "./scrub/setup.ts";
+import { packagesReader } from "./scrub/packages.ts";
 import { testHooksEnabled } from "./scrub/crash.ts";
 import { scrubGithub, parseTimeout } from "./scrub/github.ts";
 import { DEFAULT_MERGE_PACING_MS, MergePacer } from "./merge-pacer.ts";
@@ -151,7 +152,17 @@ async function main(): Promise<void> {
 					// The service's GitHub reads are bounded like the id seam's: a hung request must
 					// not wedge the store mutex other sessions' ops queue behind.
 					github: scrubGithub(() => scrubOctokit(scrubBlock), scrubBlock.holdingRepo, {
-						timeoutMs: requestTimeout
+						timeoutMs: requestTimeout,
+						// Packages are read with a token of their own, when one is configured and stored.
+						packages: packagesReader({
+							token: () => {
+								const ref = scrubBlock.packages?.credential;
+								return ref && secrets.has(ref) ? secrets.resolve(ref) : undefined;
+							},
+							scrubOctokit: () => scrubOctokit(scrubBlock),
+							timeoutMs: requestTimeout,
+							...(scrubApiBaseUrl ? { baseUrl: scrubApiBaseUrl } : {})
+						})
 					}),
 					// The marker adoption needs the scrub credential's own login (design #291 §4c, B3):
 					// a pasted marker on a squatter's issue is refused by the author, not just the HMAC.

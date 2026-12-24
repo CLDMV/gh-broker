@@ -455,8 +455,7 @@ const DESTRUCTION_LABELS: Record<string, string> = {
  *
  * Stars and watchers are shown only: their growth never counts as grown (user ruling
  * 2026-12-04, BR review #7). "Grown" is also judged by identity (design §3c): for forks,
- * releases, deploy keys, repo-linked packages, security advisories and the secret
- * entries, an entry holding an identity the reserve didn't record is growth — deleting
+ * releases, deploy keys, security advisories and the secret entries, an entry holding an identity the reserve didn't record is growth — deleting
  * one fork and creating another still counts.
  */
 /** The fields the walk cap can leave unknown (should-fix 2): a null total means the
@@ -477,6 +476,18 @@ export function unknownDestructionText(set: DestructionSet): string | null {
 	return `${set.unread?.[key] ?? "hit the walk cap"} — ${key} is unknown`;
 }
 
+/** Whether the linked packages grew, by id: a new package (also under an old name) or more
+ * versions. A rename isn't growth. A type that is newly unread is, and so is a set saved
+ * without the list at all: nobody was told about it. A live read without the list has a
+ * null count, which the counts judge. */
+function linkedGrown(before: DestructionSet["linked"], after: DestructionSet["linked"]): boolean {
+	if (!after) return false;
+	if (!before) return true;
+	if (after.unread.some((type) => !before.unread.includes(type))) return true;
+	const versions = new Map(before.packages.map((p) => [p.id, p.versions]));
+	return after.packages.some((p) => p.versions > (versions.get(p.id) ?? -1));
+}
+
 export function destructionGrown(before: DestructionSet, after: DestructionSet): boolean {
 	for (const key of DESTRUCTION_COUNTS) {
 		// Shown only: growth in these two never fails a consume or a draw.
@@ -495,6 +506,7 @@ export function destructionGrown(before: DestructionSet, after: DestructionSet):
 			if (a !== b) return true;
 		} else if (b > a) return true;
 	}
+	if (linkedGrown(before.linked, after.linked)) return true;
 	// Environment secret identities are `<environment>/<name>`, and a secret name never
 	// holds a "/". A recorded entry without one is a bare name from state saved by an older
 	// version: it cannot be compared with the live entries, so it never passes as unchanged
@@ -510,7 +522,6 @@ export function destructionGrown(before: DestructionSet, after: DestructionSet):
 		if (check(beforeIds?.forks, live.forks)) return true;
 		if (check(beforeIds?.releases, live.releases)) return true;
 		if (check(beforeIds?.deployKeys, live.deployKeys)) return true;
-		if (check(beforeIds?.packages, live.packages)) return true;
 		if (check(beforeIds?.securityAdvisories, live.securityAdvisories)) return true;
 		for (const secretKey of ["repo", "environment", "dependabot", "codespaces"] as const)
 			if (check(beforeIds?.secrets?.[secretKey], live.secrets?.[secretKey])) return true;
