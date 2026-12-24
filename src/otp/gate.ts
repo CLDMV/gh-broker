@@ -169,6 +169,9 @@ function scrubRecord(person: MachinePerson): UserState {
 	return { failures: person.failures, lockedUntil: person.lockedUntil, lockouts: [...person.lockouts], hardLock: null };
 }
 
+/** Thrown by a decision that reached a write without the state lock, before it changed anything. */
+class NeedLock extends Error {}
+
 /** The daemon's concrete gate — the host implementation of the OtpGate seam (src/types.ts). */
 export class OtpGate implements OtpGateSeam {
 	private readonly config: Config;
@@ -288,6 +291,35 @@ export class OtpGate implements OtpGateSeam {
 	 * accept a code nor reuse a window mid-lockout.
 	 */
 	authorize(tool: string, code: unknown, user: string): OtpAudit {
+		return this.underLock("refused", (locked) => this.authorizeBody(tool, code, user, locked));
+	}
+
+	/**
+	 * Run a decision that may write the state. First without the lock: most calls (no code, a
+	 * window, a locked user) never write. At the first write the body throws {@link NeedLock}
+	 * before anything was changed, and the whole decision runs again under the lock, on the
+	 * state read under it, so an `otp unlock` can't be written over. A busy lock refuses the
+	 * call without looking at the code.
+	 */
+	private underLock<T>(otp: "refused" | "single-use", body: (locked: boolean) => T): T {
+		const state = this.state;
+		if (typeof state.exclusive !== "function") return body(true);
+		try {
+			return body(false);
+		} catch (err) {
+			if (!(err instanceof NeedLock)) throw err;
+		}
+		const r = state.exclusive(() => body(true));
+		if (!r.busy) return r.value;
+		const who = r.holder === undefined ? "another gh-broker process is" : `another gh-broker process (${r.holder}) is`;
+		throw new OtpRefusal(
+			`OTP could not be checked: ${who} writing the OTP state. The code was not used; send it again. Nothing was run.`,
+			{ otp },
+			{ busy: true }
+		);
+	}
+
+	private authorizeBody(tool: string, code: unknown, user: string, locked: boolean): OtpAudit {
 		const now = this.now();
 		const read = this.state.read();
 		// hardLockRefusal() ran first, so this is normally clear; re-check anyway (authorize is
@@ -296,14 +328,15 @@ export class OtpGate implements OtpGateSeam {
 		const state = read.state;
 		const person = this.personFor(state, user, now);
 
-		const locked = lockStatus(person, now);
-		if (locked !== "clear") throw this.lockRefusal(locked, person, user, now);
+		const lockState = lockStatus(person, now);
+		if (lockState !== "clear") throw this.lockRefusal(lockState, person, user, now);
 
 		const unsavedRefusal = (): OtpRefusal =>
 			new OtpRefusal(`OTP could not be checked: the broker could not save its OTP state. Nothing was run.`, { otp: "refused" });
 		// A bad code this user sent couldn't be saved (disk full, say): check nothing more for them
 		// until the counters are on disk, so a restart can't hand out a fresh guess budget.
 		if (this.unsaved.has(user)) {
+			if (!locked) throw new NeedLock();
 			try {
 				this.state.write(this.compact(state, now));
 				this.unsaved.delete(user);
@@ -356,6 +389,7 @@ export class OtpGate implements OtpGateSeam {
 		);
 		switch (outcome?.reason) {
 			case "opened": {
+				if (!locked) throw new NeedLock();
 				// Persist the step before anything runs: if it can't be saved, a restart could let
 				// this code open a second window, so refuse instead.
 				try {
@@ -382,6 +416,7 @@ export class OtpGate implements OtpGateSeam {
 			case "bad-code":
 			case "locked-out":
 			case "hard-locked-now": {
+				if (!locked) throw new NeedLock();
 				// The security row (when this code started a lockout or the hard lock) comes before
 				// the state write and the router's call row, as before.
 				const row = otpAuditRow(tool, user, outcome, { maxFailures: this.settings.maxFailures, unlockCommand: unlockCommand(user) });
@@ -428,6 +463,11 @@ export class OtpGate implements OtpGateSeam {
 	 */
 	authorizeOnce(tool: string, code: unknown, user: string, notBefore: number): OtpAudit {
 		if (!this.config.scrub) throw new Error("the scrub gate has no seed: config.scrub is missing");
+		return this.underLock("single-use", (locked) => this.authorizeOnceBody(tool, code, user, notBefore, locked));
+	}
+
+	private authorizeOnceBody(tool: string, code: unknown, user: string, notBefore: number, locked: boolean): OtpAudit {
+		if (!this.config.scrub) throw new Error("the scrub gate has no seed: config.scrub is missing");
 		const now = this.now();
 		const read = this.state.read();
 		// hardLockRefusal() ran first, so this is normally clear; re-check anyway (authorizeOnce is
@@ -436,8 +476,8 @@ export class OtpGate implements OtpGateSeam {
 		const state = read.state;
 		const person = this.personForScrub(state, user);
 
-		const locked = lockStatus(person, now);
-		if (locked !== "clear") throw this.lockRefusal(locked, person, user, now);
+		const lockState = lockStatus(person, now);
+		if (lockState !== "clear") throw this.lockRefusal(lockState, person, user, now);
 
 		const unsavedRefusal = (): OtpRefusal =>
 			new OtpRefusal(`OTP could not be checked: the broker could not save its OTP state. Nothing was run.`, { otp: "single-use" });
@@ -446,6 +486,7 @@ export class OtpGate implements OtpGateSeam {
 		// set is per user across both seeds — a failed scrub write also blocks the normal gate
 		// until the flush lands.
 		if (this.unsaved.has(user)) {
+			if (!locked) throw new NeedLock();
 			try {
 				this.state.write(this.compact(state, now));
 				this.unsaved.delete(user);
@@ -478,7 +519,7 @@ export class OtpGate implements OtpGateSeam {
 				case "bad-code":
 				case "locked-out":
 				case "hard-locked-now":
-					return this.scrubRefusal(tool, user, state, after, outcome, now);
+					return this.scrubRefusal(tool, user, state, after, outcome, now, locked);
 				default:
 					// Unreachable: the lock was checked above, so a counted bad code always
 					// produces one of the outcomes above. Fail closed rather than accept.
@@ -501,6 +542,7 @@ export class OtpGate implements OtpGateSeam {
 		const { state: after, outcome } = stepOtp(person, { kind: "code-ok", counter, windowId: "single-use", now }, this.scrubMachine);
 		switch (outcome?.reason) {
 			case "opened": {
+				if (!locked) throw new NeedLock();
 				// The success, handled explicitly (design #291 §2): the machine's reason is
 				// "opened" even with windows off, but outcome.window/expiresAt are null — no
 				// window id exists, none is mapped, none expires. The step is spent; persist it
@@ -526,7 +568,7 @@ export class OtpGate implements OtpGateSeam {
 			case "bad-code":
 			case "locked-out":
 			case "hard-locked-now":
-				return this.scrubRefusal(tool, user, state, after, outcome, now);
+				return this.scrubRefusal(tool, user, state, after, outcome, now, locked);
 			default:
 				// Unreachable: the lock was checked above, so the machine cannot return
 				// locked/hard-locked here, and every counted outcome is handled above. Fail closed.
@@ -547,8 +589,10 @@ export class OtpGate implements OtpGateSeam {
 		state: OtpState,
 		after: MachinePerson,
 		outcome: Extract<MachineOutcome, { reason: "bad-code" | "locked-out" | "hard-locked-now" }>,
-		now: number
+		now: number,
+		locked: boolean
 	): never {
+		if (!locked) throw new NeedLock();
 		const row = otpAuditRow(tool, user, outcome, { maxFailures: this.settings.maxFailures, unlockCommand: unlockCommand(user) });
 		if (row) audit(row);
 		// A hard lock the scrub seed triggered is shared: recorded on the normal record, so

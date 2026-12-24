@@ -276,6 +276,7 @@ export function realDeps(): CliDeps {
 		versions: () => ({ pkg: JSON.parse(readFileSync(join(PKG_ROOT, "package.json"), "utf8")).version, deployed: deployedVersion() }),
 		readState: (path) => states().read(path),
 		writeState: (path, state) => states().write(path, state),
+		exclusive: (path, work) => states().exclusive(path, work),
 		// The scrub store commands (src/cli/scrub.ts): the same service-user ownership the OTP
 		// state gets, with the atomic writer at 0600 — and the 0700 store + archive folders
 		// created AND CHOWNED to the service user first, so a first reset (run as root) can't

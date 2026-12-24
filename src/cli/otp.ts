@@ -28,6 +28,7 @@ import type { OtpConfig, SecretsConfig } from "../types.ts";
 import { emptyState, validState, type OtpState, type StateReading } from "../otp/state.ts";
 import { OTP_DEFAULTS } from "../otp/policy.ts";
 import { writeAllSync } from "../write-all.ts";
+import { withLock, type LockHandle } from "../lock.ts";
 import { base32Encode } from "../otp/totp.ts";
 import { newSeed, otpauthUri as libOtpauthUri } from "@cldmv/lib-otp";
 // The QR renderer is on its own subpath so the daemon, which imports the main entry, never
@@ -351,10 +352,25 @@ export function fileSignature(path: string, stat: (path: string) => Pick<Stats, 
 	}
 }
 
+/** A live process holds the state file's lock, and kept it for the whole wait. */
+export class StateBusy extends Error {
+	readonly path: string;
+	constructor(path: string) {
+		super(`the broker is writing ${path}; nothing was changed, run the command again`);
+		this.name = "StateBusy";
+		this.path = path;
+	}
+}
+
 /** The CLI's state-file reader and writer (see {@link stateStore}). */
 export interface StateStore {
 	read: (path: string) => StateReading;
 	write: (path: string, state: OtpState) => void;
+	/**
+	 * Run a read, a decision and a write with the state file's lock held, the one the daemon
+	 * takes around its own writes. Throws when a live holder keeps it for `wait` ms.
+	 */
+	exclusive: <T>(path: string, work: () => T) => T;
 }
 
 /**
@@ -368,14 +384,30 @@ export function stateStore(
 	{
 		read = readFileSync,
 		stat = statSync,
+		lockWait = 5000,
 		...io
 	}: {
 		read?: (path: string, encoding: "utf8") => string;
 		stat?: (path: string) => Pick<Stats, "ino" | "mtimeMs" | "size">;
+		/** How long a command waits for the daemon's lock, in ms. */
+		lockWait?: number;
 	} & AtomicWriteIo = {}
 ): StateStore {
 	const seen = new Map<string, string>();
+	let lock: LockHandle | undefined;
 	return {
+		exclusive<T>(path: string, work: () => T): T {
+			const r = withLock(path, lockWait, (held) => {
+				lock = held;
+				try {
+					return work();
+				} finally {
+					lock = undefined;
+				}
+			});
+			if (r.busy) throw new StateBusy(path);
+			return r.value;
+		},
 		read(path: string): StateReading {
 			seen.set(path, fileSignature(path, stat)); // before reading: a change in between fails the write, which is the safe side
 			return readState(path, read);
@@ -383,6 +415,8 @@ export function stateStore(
 		write(path: string, state: OtpState): void {
 			const expected = seen.get(path);
 			const beforeRename = (): void => {
+				// A command that slept past the lock's age and lost it must not write over the new holder.
+				if (lock?.held && !lock.still()) throw new Error(`the lock on ${path} was lost; nothing was changed, run the command again`);
 				if (fileSignature(path, stat) !== expected)
 					throw new Error(`${path} changed while this command ran (the broker wrote to it); nothing was changed, run the command again`);
 			};
