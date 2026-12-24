@@ -32,7 +32,8 @@ import { packageList } from "./reservations.ts";
 const PACKAGE_TYPES = ["container", "docker", "npm", "nuget", "rubygems"] as const;
 
 /** GitHub lists up to 10,000 packages. */
-const LIST = { id: (row: Record<string, unknown>) => row.id, pages: 100 };
+const LIMIT = 10_000;
+const LIST = { id: (row: Record<string, unknown>) => row.id, pages: LIMIT / 100 };
 
 export interface PackagesReaderDeps {
 	/** The packages token, or undefined when none is configured or stored. */
@@ -145,7 +146,12 @@ function entryOf(row: Record<string, unknown>, type: string): LinkedPackage | un
 export function packagesReader(deps: PackagesReaderDeps): PackagesReader {
 	return async ({ owner, ownerType, repoId }) => {
 		try {
-			const token = deps.token();
+			let token: string | undefined;
+			try {
+				token = deps.token();
+			} catch {
+				throw new Unknown("got no readable packages credential (scrub.packages.credential)");
+			}
 			if (!token) return { known: false, why: NO_PACKAGES_CREDENTIAL };
 			if (token.startsWith("github_pat_"))
 				throw new Unknown("found that the packages credential is a fine-grained token, which GitHub doesn't support for packages");
@@ -167,6 +173,9 @@ export function packagesReader(deps: PackagesReaderDeps): PackagesReader {
 					throw failed(err, what);
 				});
 				if (!list.known) throw new Unknown(`got a wrong list ${what}: it ${list.why}`);
+				// These lists carry no total, so one that fills GitHub's limit can't be shown complete.
+				if (list.total === null && list.items.length >= LIMIT)
+					throw new Unknown(`got a list ${what} that stops at GitHub's limit of ${LIMIT} items, so it can't be shown complete`);
 				for (const item of list.items) {
 					const row = isRecord(item) ? item : {};
 					const entry = entryOf(row, type);

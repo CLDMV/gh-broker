@@ -126,6 +126,8 @@ async function main(): Promise<void> {
 	// it applies only when the harness arms GH_BROKER_SCRUB_TEST_HOOKS, which the
 	// installed service never sets; production keeps api.github.com whatever the
 	// environment carries.
+	// The bound on each of the scrub service's GitHub calls.
+	const scrubTimeoutMs = Number(process.env.GH_BROKER_SCRUB_TIMEOUT_MS ?? 10_000);
 	const scrubApiBaseUrl = testHooksEnabled() ? process.env.GH_BROKER_SCRUB_API_BASE_URL : undefined;
 	const scrubOctokit = (scrub: NonNullable<typeof config.scrub>): Octokit =>
 		new Octokit({ auth: secrets.resolve(scrub.credential), ...(scrubApiBaseUrl ? { baseUrl: scrubApiBaseUrl } : {}) });
@@ -150,7 +152,7 @@ async function main(): Promise<void> {
 					// The service's GitHub reads are bounded like the id seam's: a hung request must
 					// not wedge the store mutex other sessions' ops queue behind.
 					github: scrubGithub(() => scrubOctokit(scrubBlock), scrubBlock.holdingRepo, {
-						timeoutMs: Number(process.env.GH_BROKER_SCRUB_TIMEOUT_MS ?? 10_000),
+						timeoutMs: scrubTimeoutMs,
 						// Packages are read with a token of their own, when one is configured and stored.
 						packages: packagesReader({
 							token: () => {
@@ -158,7 +160,7 @@ async function main(): Promise<void> {
 								return ref && secrets.has(ref) ? secrets.resolve(ref) : undefined;
 							},
 							scrubOctokit: () => scrubOctokit(scrubBlock),
-							timeoutMs: Number(process.env.GH_BROKER_SCRUB_TIMEOUT_MS ?? 10_000),
+							timeoutMs: scrubTimeoutMs,
 							...(scrubApiBaseUrl ? { baseUrl: scrubApiBaseUrl } : {})
 						})
 					}),
@@ -171,7 +173,7 @@ async function main(): Promise<void> {
 					},
 					// The create attempt's window (design #291 §4, PC) runs to the attempt's time
 					// plus THIS timeout — the same value the GitHub seam calls with.
-					timeoutMs: Number(process.env.GH_BROKER_SCRUB_TIMEOUT_MS ?? 10_000)
+					timeoutMs: scrubTimeoutMs
 				}
 			)
 		: await createScrub(config, secrets, async () => undefined);

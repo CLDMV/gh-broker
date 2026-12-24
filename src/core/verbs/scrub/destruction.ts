@@ -360,8 +360,12 @@ export async function readDestructionSet(
 	// Packages have their own reader, with its own token and its own time limits. Without
 	// one they are unknown: no path from here gives a count of 0 that wasn't read.
 	const ownerType = d.owner?.type;
+	// A moved repository is answered under its new owner: the old owner's lists would count 0.
+	const login = d.owner?.login;
 	if (opts.packages === undefined) unread.packages = NO_PACKAGES_CREDENTIAL;
 	else if (ownerType !== "Organization" && ownerType !== "User") unread.packages = "got no owner type from the repository";
+	else if (typeof login === "string" && login.toLowerCase() !== owner.toLowerCase())
+		unread.packages = `found that the repository now belongs to another owner than ${owner}`;
 	else {
 		const read = await opts.packages({ owner, ownerType, repoId });
 		if (read.known) {
