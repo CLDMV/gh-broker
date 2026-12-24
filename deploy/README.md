@@ -44,16 +44,19 @@ which runs, in order and stopping at the first failure (reported, with the comma
 `gh-broker install` takes the same flags either way. `agent-user` registers that user as an agent (see [Agents](#3-agents-one-socket-and-one-mcp-config-each)); on an upgrade with agents already registered it is optional and adds nobody. A first install with no agent asks for one (`--non-interactive` needs `--agent-user`); it never takes `$SUDO_USER`, the admin running sudo. The installer walks the whole thing and is idempotent:
 
 1. checks prerequisites,
-2. **registers the agents**: members of the old shared `gh-broker-clients` group become registered agents (the group itself is left alone), the user named on the command line is added (and created if missing), and each one gets its own group `gh-broker-agent-<user>`,
-3. creates the `gh-broker` service user and, when the config has a `ghcr` block, the GHCR drop directory (owned by the agent named on the command line, else the first registered one),
-4. installs a root-owned copy of a qualifying node at `/usr/local/lib/gh-broker/node` (a root:root 0755 directory, the copy replaced atomically; anything already under `/usr/local/bin` is left alone),
-5. checks the built daemon `dist/index.mjs` is there (the npm package ships it; from a checkout, `deploy/install.sh` builds it first via `sudo -u '#<uid>'` as whoever owns the checkout's `package.json`, not as root, removing any `dist/`, `bin/` or `node_modules/` a root-run build left behind, so nothing root-owned stays in your checkout),
-6. regenerates the config (replacing an old `unix:` `listen` with `agents:/run/gh-broker/agents`) by layering `config.example.json`, whatever is deployed, your `--config` file and your flags (your data is preserved; allowlist changes from the repo arrive; see [Configuring the install](#configuring-the-install)); a first install with no owner asks for one,
-7. sets up the optional **npm integration** when asked (offered on a first install, or `--npm`): an npm web login it waits on, then the token it creates for `npm_scaffold` (see [npm integration](#npm-integration-npm_scaffold)),
-8. **asks how to store the credentials** — `systemd-creds` (encrypted at rest, host-bound; recommended) or a plaintext `file` (`0640 root:gh-broker`; portable) — then stores the tokens in the chosen backend: it keeps existing creds, decrypts a legacy `systemd-creds` token when you switch to `file`, and **prompts only for what it can't find** (input hidden); when no OTP seed is stored it also generates one and shows it once (see [OTP gate](#otp-gate-gh-broker-otp)),
-9. validates the config with the real loader (`--check`),
-10. installs the unit, deploys `dist/`, `package.json` and the runtime dependencies (`node_modules/`, only the packages `dependencies` pulls in, copied from the install) to `/opt/gh-broker`, restarts, writes every agent's MCP config (`--no-mcp-config` prints the entry instead), and
-11. runs a **smoke test** over each agent's own socket (MCP handshake + a real read) → ✅/❌.
+2. **asks which user the agent runs as** when none is registered or named; nothing is created yet,
+3. checks the built daemon `dist/index.mjs` is there (the npm package ships it; from a checkout, `deploy/install.sh` builds it first via `sudo -u '#<uid>'` as whoever owns the checkout's `package.json`, not as root, removing any `dist/`, `bin/` or `node_modules/` a root-run build left behind, so nothing root-owned stays in your checkout),
+4. regenerates the config (replacing an old `unix:` `listen` with `agents:/run/gh-broker/agents`) by layering `config.example.json`, whatever is deployed, your `--config` file and your flags (your data is preserved; allowlist changes from the repo arrive; see [Configuring the install](#configuring-the-install)); a first install with no owner asks for one,
+5. **reads both credential stores and asks how to store the credentials** when nothing says which one — `systemd-creds` (encrypted at rest, host-bound; recommended) or a plaintext `file` (`0640 root:gh-broker`; portable). The store the deployed config names is the only one that counts, and the other one never supplies a value (see [Two credential stores](#two-credential-stores)),
+6. sets up the optional **npm integration** when asked (offered on a first install, or `--npm`): the token for `npm_scaffold` is created further down, by an npm web login (see [npm integration](#npm-integration-npm_scaffold)),
+7. **makes every check, and prompts for each token it can't find** (input hidden). Up to here nothing on the system has changed,
+8. **registers the agents**: members of the old shared `gh-broker-clients` group become registered agents (the group itself is left alone), the user named on the command line is added (and created if missing), and each one gets its own group `gh-broker-agent-<user>`,
+9. creates the `gh-broker` service user and, when the config has a `ghcr` block, the GHCR drop directory (owned by the agent named on the command line, else the first registered one),
+10. installs a root-owned copy of a qualifying node at `/usr/local/lib/gh-broker/node` (a root:root 0755 directory, the copy replaced atomically; anything already under `/usr/local/bin` is left alone),
+11. **stores the credentials** in the chosen backend and writes the config, after the npm web login when a new token is wanted; when no OTP seed is stored it also generates one and shows it once (see [OTP gate](#otp-gate-gh-broker-otp)),
+12. validates the config with the real loader (`--check`),
+13. installs the unit, deploys `dist/`, `package.json` and the runtime dependencies (`node_modules/`, only the packages `dependencies` pulls in, copied from the install) to `/opt/gh-broker`, restarts, writes every agent's MCP config (`--no-mcp-config` prints the entry instead), and
+14. runs a **smoke test** over each agent's own socket (MCP handshake + a real read) → ✅/❌.
 
 ### Unattended (single non-interactive command)
 
@@ -67,7 +70,13 @@ sudo GH_BROKER_SECRET_ACME_READ=… GH_BROKER_SECRET_ACME_WRITE=… \
 
 Re-running on an existing install needs no `--owner`: the deployed owners are kept. Migrating an existing `systemd-creds` install needs **no tokens** — `--secrets-provider systemd-creds --non-interactive` keeps the existing `.cred` files (nothing to prompt). `--help` lists every flag.
 
-**Upgrade** is just re-running it: config merged (edits kept), your previously-chosen storage backend pre-selected, existing tokens kept. You can **switch backends** on any run — pick `file` and it decrypts the existing `systemd-creds` tokens into the file (no re-entry); pick `systemd-creds` and it encrypts the tokens into `.cred` files. `launch.sh` is no longer used — remove it after a successful run: `sudo rm -f /opt/gh-broker/launch.sh` (and `sudo rm -rf /etc/gh-broker/creds` only if you've moved fully to the `file` backend).
+**Upgrade** is just re-running it: config merged (edits kept), your previously-chosen storage backend pre-selected, existing tokens kept. You can **switch backends** on any run — pick `file` and every credential is copied from the encrypted files into the file (no re-entry), read back and compared; pick `systemd-creds` and they are encrypted into `.cred` files. Once the config names the new backend, copies in the old one that hold the same values are deleted by the installer. `launch.sh` is no longer used — remove it after a successful run: `sudo rm -f /opt/gh-broker/launch.sh`.
+
+### Two credential stores
+
+The store named by the deployed config is the only one that counts, and the other one never supplies a value. A new value goes into the store in force first; a switch is a plain copy of it; a copy in the other store is deleted only if the store in force holds the same value. Every check, and every question about a value, comes before the installer changes anything, so such a refusal leaves the running service as it was. If a store can't be read again later in the run, the run stops before the drop-in and the config are written.
+
+Three flags settle what the installer finds: `--use-copy <name>` takes that credential's value from the other store and uses it, `--delete-copy <name>` deletes that copy, and `--replace-lost` gives up credentials that are lost in the store in force (a folder or file that is gone, or a `.cred` that can't be decrypted on this host): tokens are asked for and a new OTP key is made and shown. A message that names a copy also prints the exact command for each way out. `--replace-lost` is for a disk that is gone for good, not for routine updates. Where `systemd-creds` itself doesn't work on a host, `--secrets-provider file --replace-lost` moves to the plaintext file: the tokens are given again and new OTP keys are made.
 
 ## OTP gate (`gh-broker otp`)
 

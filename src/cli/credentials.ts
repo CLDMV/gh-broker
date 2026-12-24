@@ -24,6 +24,11 @@
  * value, or a newly created token, replaces a stored one (rotation); otherwise a stored value
  * is kept. Optional credentials (their tools are hidden without them) can be skipped and never
  * fail the install. Every problem throws; install.ts reports it and exits.
+ *
+ * The installer hands this only the store in force (see stores.ts): with systemd-creds no plaintext
+ * entries, with `file` nothing to decrypt. The branches that decrypt a `.cred` and that encrypt a
+ * plaintext entry are therefore not reached by the installer; they stay for the callers and tests
+ * that still pass such input.
  */
 
 import { envSecretKey } from "./install-args.ts";
