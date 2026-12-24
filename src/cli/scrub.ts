@@ -23,18 +23,21 @@
  */
 
 import type { ConfigLayer } from "./config-merge.ts";
+import { randomBytes } from "node:crypto";
 import { SCRUB_DEFAULTS } from "../core/config.ts";
-import { appendFileOwned, fileSignature, writeFileAtomic, type AtomicWriteIo } from "./otp.ts";
-import { lstatSync, readdirSync } from "node:fs";
+import { fileSignature, writeFileAtomic, type AtomicWriteIo } from "./otp.ts";
+import { appendManualLine } from "../append-owned.ts";
+import { readdirSync } from "node:fs";
 import { archiveFileName, type ScrubFileReading } from "../scrub/store.ts";
-import { errnoCode, isChainArchive } from "../scrub/narrow.ts";
+
+export { appendManualLine };
 import { scrubStatePath } from "../scrub/paths.ts";
 import { dirname, join } from "node:path";
 import { closeOpenSessions, walkComplete } from "../scrub/reservations.ts";
 import { asRecord, type ArchiveIdentity, type ChainPhase } from "../scrub/types.ts";
 import type { HoldingMarker } from "../core/verbs/scrub/holding-lock.ts";
-import { errMessage, errStatus } from "../scrub/narrow.ts";
-import { mergeMarkerContent, requireReadableKinds, restoreCompleteOf } from "../scrub/service.ts";
+import { errMessage, errnoCode, errStatus, isChainArchive } from "../scrub/narrow.ts";
+import { requireReadableKinds, restoreCompleteOf } from "../scrub/service.ts";
 import { emptyScrubState, type ChainRecord, type HaltRecord, type ScrubState } from "../scrub/types.ts";
 
 /** What each scrub command takes: how many words, which flags take a value, which are switches. */
@@ -203,12 +206,12 @@ async function resume(rest: string[], config: ConfigLayer, d: ScrubDeps): Promis
 		const remaining = all.filter((h) => !(h.kind === "batch-refused" || h.kind === "batch-identity"));
 		updated = { ...chain, halt: remaining[0] ?? null, haltMore: remaining.slice(1) };
 		const chains = scrub.chains.map((c) => (c === chain ? updated : c)); // by identity
-		d.writeStore(path, { ...reading.state, scrubs: { ...reading.state.scrubs, [scrub.scrubId]: { ...scrub, chains } } }, seen);
-		// The checklist line goes in only once the save went through: a refused save (the
-		// store changed under the command) must not leave a line for something that didn't happen.
-		manualLine(
+		saveWithLine(
 			d,
 			config,
+			path,
+			{ ...reading.state, scrubs: { ...reading.state.scrubs, [scrub.scrubId]: { ...scrub, chains } } },
+			seen,
 			`${chain.oldName}: the batch halt(s) lifted (${batchHalts.map((h) => h.kind).join(", ")}); ${remaining.length} halt(s) remain`
 		);
 		d.log(
@@ -308,8 +311,14 @@ async function resume(rest: string[], config: ConfigLayer, d: ScrubDeps): Promis
 				: `${chain.oldName}: number ${halt.expected} is ${halt.kind === "gone" ? "held by a deleted issue (410)" : `a foreign issue (node ${halt.nodeId})`} — accepted shift +1; offset ${offset}, nextNumber ${nextNumber}`;
 	}
 	const chains = scrub.chains.map((c) => (c === chain ? updated : c)); // by identity: a finished chain of the same name is left alone
-	d.writeStore(path, { ...reading.state, scrubs: { ...reading.state.scrubs, [scrub.scrubId]: { ...scrub, chains } } }, seen);
-	if (shiftLine !== undefined) manualLine(d, config, shiftLine); // after the save, like every other command's line
+	saveWithLine(
+		d,
+		config,
+		path,
+		{ ...reading.state, scrubs: { ...reading.state.scrubs, [scrub.scrubId]: { ...scrub, chains } } },
+		seen,
+		shiftLine
+	);
 	// The resume either clears the halt outright or promotes the next accumulated one
 	// (M2): the print names which, so the operator knows a halt is still standing.
 	const promoted = updated.halt !== null;
@@ -357,8 +366,14 @@ function resolve(rest: string[], config: ConfigLayer, d: ScrubDeps): number {
 		// number-consuming call re-runs the pre-check and re-claims.
 		if (!chain.claim) throw new Error(`no claim is held at ${chainName}`);
 		const chains = scrub.chains.map((c) => (c === chain ? { ...chain, claim: null } : c)); // by identity
-		d.writeStore(path, { ...reading.state, scrubs: { ...reading.state.scrubs, [scrub.scrubId]: { ...scrub, chains } } }, seen);
-		manualLine(d, config, `${chain.oldName}: the number claim on #${chain.claim.number} (${chain.claim.intent}) was cleared by root`);
+		saveWithLine(
+			d,
+			config,
+			path,
+			{ ...reading.state, scrubs: { ...reading.state.scrubs, [scrub.scrubId]: { ...scrub, chains } } },
+			seen,
+			`${chain.oldName}: the number claim on #${chain.claim.number} (${chain.claim.intent}) was cleared by root`
+		);
 		d.log(`cleared the claim on #${chain.claim.number} at ${chainName}.`);
 		return 0;
 	}
@@ -369,10 +384,12 @@ function resolve(rest: string[], config: ConfigLayer, d: ScrubDeps): number {
 	delete movedOut[key];
 	if (adopted) movedOut[adopted] = { originalNumber: pending.originalNumber, resolution: "in-holding", createdAt: pending.createdAt ?? "" };
 	const chains = scrub.chains.map((c) => (c === chain ? { ...chain, movedOut } : c)); // by identity
-	d.writeStore(path, { ...reading.state, scrubs: { ...reading.state.scrubs, [scrub.scrubId]: { ...scrub, chains } } }, seen);
-	manualLine(
+	saveWithLine(
 		d,
 		config,
+		path,
+		{ ...reading.state, scrubs: { ...reading.state.scrubs, [scrub.scrubId]: { ...scrub, chains } } },
+		seen,
 		`${chain.oldName}: transfer record for issue #${pending.originalNumber} resolved ${adopted ? `as adopted (node ${adopted})` : "as never transferred"}`
 	);
 	d.log(`resolved ${key} at ${chainName}${adopted ? ` as in-holding under ${adopted}` : " as never transferred"}.`);
@@ -457,21 +474,25 @@ function showSnapshot(rest: string[], config: ConfigLayer, d: ScrubDeps): number
 	return 0;
 }
 
-/** `sudo gh-broker scrub lock-clear <scrubId>`: the live holding count decides (the store's
- * in-holding records are a first gate). The command is async because the check is a live
- * GitHub read. */
+/**
+ * `sudo gh-broker scrub lock-clear <scrubId>`: clears the lock of a scrub and the
+ * SCRUB-LOCK.json marker that carries its id, once holding has no issue. The live count
+ * decides (the store's in-holding records are a first gate). The state is saved before the
+ * marker is deleted: a transfer records itself in the state before it moves anything, so
+ * one that starts after the count makes the save refuse and the marker stays. A missing
+ * state file is fine: the marker alone is cleared, and no state file is created.
+ */
 export async function lockClearCommand(rest: string[], config: ConfigLayer, d: ScrubDeps): Promise<number> {
 	const scrubId = parseArgs("lock-clear", rest).words[0];
 	if (!scrubId) throw new Error("name the scrub: sudo gh-broker scrub lock-clear <scrubId>");
 	const path = scrubStatePath(config);
+	const seen = fileSignature(path);
 	const reading = d.readStore(path);
-	if (reading.status !== "ok") throw new Error(`no readable scrub state at ${path}`);
-	const scrub = reading.state.scrubs[scrubId];
-	if (!scrub) throw new Error(`no scrub "${scrubId}" in the scrub store`);
-	if (!scrub.holdingLock) throw new Error(`scrub ${scrubId} holds no lock on holding`);
+	if (reading.status === "corrupt") throw new Error(`no readable scrub state at ${path}`);
+	const scrub = reading.status === "ok" ? reading.state.scrubs[scrubId] : undefined;
 	// A first, records-shaped gate: an in-holding record IS an issue sitting in holding
 	// (`returned` ones went back to the old repo — they are not here any more).
-	const holding = scrub.chains.flatMap((c) =>
+	const holding = (scrub?.chains ?? []).flatMap((c) =>
 		Object.entries(c.movedOut)
 			.filter(([, m]) => m.resolution === "in-holding")
 			.map(([nodeId, m]) => `${c.oldName} #${m.originalNumber} (${nodeId})`)
@@ -483,16 +504,64 @@ export async function lockClearCommand(rest: string[], config: ConfigLayer, d: S
 	// Then the live truth, exactly like lock_release's check.
 	const issues = await d.holdingIssueCount();
 	if (issues > 0) throw new Error(`the holding repo has at least ${issues} issue(s) — the lock clears only from a zero-issue holding`);
-	const seen = fileSignature(path);
-	const current = d.readStore(path);
-	if (current.status !== "ok") throw new Error(`no readable scrub state at ${path}`);
-	const live = current.state.scrubs[scrubId];
-	if (!live?.holdingLock) throw new Error(`scrub ${scrubId} holds no lock on holding`);
-	d.writeStore(path, { ...current.state, scrubs: { ...current.state.scrubs, [scrubId]: { ...live, holdingLock: null } } }, seen);
-	manualLine(d, config, `scrub ${scrubId}: the abandoned holding lock (acquired ${live.holdingLock.acquiredAt}) was cleared by root`);
-	d.log(
-		`cleared the holding lock of scrub ${scrubId}. The stale SCRUB-LOCK.json marker on holding needs a hand delete before the next scrub acquires.`
-	);
+	let marker: Awaited<ReturnType<ScrubDeps["holdingMarkerRead"]>>;
+	try {
+		marker = await d.holdingMarkerRead();
+	} catch (err) {
+		throw new Error(
+			`the SCRUB-LOCK.json marker on the holding repo could not be read (${errMessage(err)}) — nothing was changed. Fix or delete that file by hand, then run this again`,
+			{ cause: err }
+		);
+	}
+	const stateHolds = Boolean(scrub?.holdingLock);
+	const markerIs = marker?.content.scrubId === scrubId;
+	if (!stateHolds && !markerIs) {
+		const on = marker ? ` (the marker on holding is of scrub ${marker.content.scrubId})` : "";
+		throw new Error((scrub ? `scrub ${scrubId} holds no lock on holding` : `no scrub "${scrubId}" in the scrub store`) + on);
+	}
+	if (scrub?.holdingLock && reading.status === "ok") {
+		const lock = scrub.holdingLock;
+		saveWithLine(
+			d,
+			config,
+			path,
+			{ ...reading.state, scrubs: { ...reading.state.scrubs, [scrubId]: { ...scrub, holdingLock: null } } },
+			seen,
+			`scrub ${scrubId}: the abandoned holding lock (acquired ${lock.acquiredAt}) was cleared by root`
+		);
+		d.log(`cleared the holding lock of scrub ${scrubId} in the state.`);
+	}
+	if (!marker) return 0;
+	if (!markerIs) {
+		d.log(`The SCRUB-LOCK.json marker on holding is of scrub ${marker.content.scrubId}, not this one; it was left alone.`);
+		return 0;
+	}
+	if (stateHolds && scrub && marker.content.tokenHash !== scrub.tokenHash) {
+		d.log(
+			`The SCRUB-LOCK.json marker on holding carries another token than scrub ${scrubId} in the state, so it was left alone. Another broker may hold the lock; clear it there.`
+		);
+		return 0;
+	}
+	if (!stateHolds) {
+		const repos = (marker.content.chains ?? []).map((c) => `${c.repo} (${c.phase})`).join(", ") || "none";
+		d.log(
+			`The state does not hold this lock. The marker names user ${marker.content.user ?? "unknown"}, acquired ${marker.content.acquiredAt ?? "at an unknown time"}, repos: ${repos}. Deleting it is right only if no other broker runs this scrub; this command can't check that.`
+		);
+	}
+	try {
+		await d.holdingMarkerDelete(marker.sha);
+	} catch (err) {
+		// A 404: the broker deleted the marker itself between the save and this call.
+		if (errStatus(err) === 404) {
+			d.log(`the SCRUB-LOCK.json marker of scrub ${scrubId} on holding was already gone.`);
+			return 0;
+		}
+		d.error(
+			`${stateHolds ? "The lock is cleared in the state, but the" : "The"} SCRUB-LOCK.json marker on holding is still there (${errMessage(err)}). Run the same command again to delete it.`
+		);
+		return 1;
+	}
+	d.log(`deleted the SCRUB-LOCK.json marker of scrub ${scrubId} on holding.`);
 	return 0;
 }
 
@@ -525,8 +594,14 @@ function retire(rest: string[], config: ConfigLayer, d: ScrubDeps): number {
 				}
 			: c
 	); // by identity
-	d.writeStore(path, { ...reading.state, scrubs: { ...reading.state.scrubs, [scrub.scrubId]: { ...scrub, chains } } }, seen);
-	manualLine(d, config, `${chain.oldName}: the chain was retired by root — phase aborted, the holding issues stay for a later cycle`);
+	saveWithLine(
+		d,
+		config,
+		path,
+		{ ...reading.state, scrubs: { ...reading.state.scrubs, [scrub.scrubId]: { ...scrub, chains } } },
+		seen,
+		`${chain.oldName}: the chain was retired by root — phase aborted, the holding issues stay for a later cycle`
+	);
 	d.log(`retired ${chainName}: phase aborted. The holding issues stay; a later cycle starts with a fresh open.`);
 	return 0;
 }
@@ -580,10 +655,15 @@ export async function waive(rest: string[], config: ConfigLayer, d: ScrubDeps): 
 	// applied or waived, walked moves to restored.
 	const phase: ChainPhase = chain.phase === "walked" && restoreCompleteOf({ ...chain, waivedItems }) ? "restored" : chain.phase;
 	const chains = scrub.chains.map((c) => (c === chain ? { ...chain, waivedItems, phase } : c)); // by identity
-	d.writeStore(path, { ...reading.state, scrubs: { ...reading.state.scrubs, [scrub.scrubId]: { ...scrub, chains } } }, seen);
-	manualLine(d, config, `${chain.oldName}: the restore of ${kind} "${item}" was waived BY ROOT: ${reason}`);
-	// The audit row rides the same journal sink as the daemon's audit log — written BEFORE
-	// the marker step, so a marker failure can never lose it (round-3 item 2).
+	saveWithLine(
+		d,
+		config,
+		path,
+		{ ...reading.state, scrubs: { ...reading.state.scrubs, [scrub.scrubId]: { ...scrub, chains } } },
+		seen,
+		`${chain.oldName}: the restore of ${kind} "${item}" was waived BY ROOT: ${reason}`
+	);
+	// The audit row rides the same journal sink as the daemon's audit log.
 	d.audit({
 		ts: new Date(d.now()).toISOString(),
 		decision: "scrub-waive",
@@ -591,69 +671,6 @@ export async function waive(rest: string[], config: ConfigLayer, d: ScrubDeps): 
 		detail: `${chain.oldName}: ${kind} "${item}" — ${reason}`
 	});
 	d.log(`waived ${kind} "${item}" on ${chainName} (by root): ${reason}${phase !== chain.phase ? ` — the chain is ${phase}` : ""}`);
-	if (phase !== chain.phase) {
-		// The walked→restored transition updates the SCRUB-LOCK.json marker (design #291
-		// §4a): the marker's own phase entry moves with the store's, built from a FRESH
-		// store read — the daemon may have written the store since the command's first
-		// read, and the marker must never roll it back — merged with the branch marker's
-		// newer phases, exactly like the daemon's own marker writes. A 409 (a concurrent
-		// write landed between the sha read and the PUT) re-reads and rebuilds once. A
-		// marker that is absent (a hand delete after a failed write) is recreated; another
-		// scrub's marker is never replaced: the store is authoritative, and root's
-		// lock-clear owns that marker.
-		for (let attempt = 0; attempt < 2; attempt++) {
-			// The change is already saved and audited: a marker that can't be read (the file
-			// isn't a marker, or GitHub failed) must not turn that into a failed command.
-			const [reread, markerRead] = await Promise.all([
-				d.readStore(path),
-				d.holdingMarkerRead().then(
-					(found) => ({ found }),
-					(error: unknown) => ({ error })
-				)
-			]);
-			if ("error" in markerRead) {
-				const status = errStatus(markerRead.error);
-				d.error(
-					`warning: the waive is saved, but the SCRUB-LOCK.json marker could not be read (${status === undefined ? "" : `HTTP ${status}: `}${errMessage(markerRead.error)}) — the marker was not updated. Check it on the holding repo by hand.`
-				);
-				break;
-			}
-			const marker = markerRead.found;
-			if (reread.status !== "ok") throw new Error(`the scrub state at ${path} became unreadable (${reread.status})`);
-			const scrub2 = reread.state.scrubs[scrub.scrubId];
-			// Round-5 H1: the marker is built from the LIVE chain with this old id — a retired
-			// chain sharing it is history and its entry carries its own phase.
-			const chain2 = scrub2?.chains.find((c) => c.phase !== "finished" && c.phase !== "aborted" && c.oldId === chain.oldId);
-			if (!scrub2 || !chain2) throw new Error(`the chain at ${chain.oldName} vanished while its marker was written`);
-			const fresh: HoldingMarker = {
-				scrubId: scrub2.scrubId,
-				tokenHash: scrub2.tokenHash,
-				...(scrub2.holdingLock?.user !== undefined ? { user: scrub2.holdingLock.user } : {}),
-				...(scrub2.holdingLock ? { acquiredAt: scrub2.holdingLock.acquiredAt } : {}),
-				chains: scrub2.chains.map((c) => ({ repo: c.oldName, phase: c.phase, id: c.oldId }))
-			};
-			const ours = marker && marker.content.tokenHash === scrub2.tokenHash ? marker : undefined;
-			if (marker && !ours) {
-				// Another scrub's marker: the store is authoritative, and root's lock-clear owns
-				// that marker — root's waive leaves it alone.
-				d.log("the SCRUB-LOCK.json marker belongs to another scrub — left alone");
-				break;
-			}
-			const content = ours ? mergeMarkerContent(ours.content, fresh) : fresh;
-			try {
-				await d.holdingMarkerWrite(content, ours?.sha);
-				d.log(
-					ours
-						? `the SCRUB-LOCK.json marker's phase entry for ${chain.oldName} is now ${chain2.phase}`
-						: `the SCRUB-LOCK.json marker was absent — recreated with ${chain.oldName} at ${chain2.phase}`
-				);
-				break;
-			} catch (err) {
-				if (errStatus(err) === 409 && attempt === 0) continue;
-				throw err;
-			}
-		}
-	}
 	return 0;
 }
 
@@ -666,29 +683,50 @@ function archiveFilePath(config: ConfigLayer, chainName: string, identity?: Arch
 }
 
 /**
- * Append one line to the store's manual.md (the same file the service writes), created 0600
- * and owned like the state file, so the daemon's own appends work. The owner is read from
- * the state file with an lstat: every caller has just saved it through writeStore, which
- * leaves it owned by the service user. A state file that can't be lstat'd or isn't a regular
- * file is an error (manualLine turns it into the warning). `fchown` is injectable for tests.
+ * Saves the command's change with its manual.md line in the same state write, then appends
+ * the queued lines to manual.md. A refused save leaves neither the change nor the line.
  */
-export function appendManualLine(statePath: string, line: string, io: Pick<AtomicWriteIo, "fchown"> = {}): void {
-	const st = lstatSync(statePath);
-	if (!st.isFile()) throw new Error(`${statePath} is not a regular file, so manual.md has no owner to follow`);
-	appendFileOwned(join(dirname(statePath), "manual.md"), `- ${line}\n`, { uid: st.uid, gid: st.gid, mode: 0o600 }, io);
+function saveWithLine(d: ScrubDeps, config: ConfigLayer, path: string, state: ScrubState, seen: string, line: string | undefined): void {
+	const queued = line === undefined ? state : { ...state, manual: [...(state.manual ?? []), { id: randomBytes(8).toString("hex"), line }] };
+	d.writeStore(path, queued, seen);
+	if (line !== undefined) flushManual(d, path);
 }
 
-/** The line goes in after a save; when it can't be written the command still succeeds and says so. */
-function manualLine(d: ScrubDeps, config: ConfigLayer, line: string): void {
-	const statePath = scrubStatePath(config);
+/**
+ * Appends the state's queued lines to manual.md (0600, owned like the state file, so the
+ * daemon's own appends work), then removes them from the state. When that fails the change
+ * stays saved, the command still succeeds, the line is printed for adding by hand, and the
+ * broker writes it later from the queue.
+ */
+function flushManual(d: ScrubDeps, path: string): void {
+	const file = join(dirname(path), "manual.md");
+	// The signature first, so a broker write that lands during the appends is never replaced.
+	const seen = fileSignature(path);
+	const reading = d.readStore(path);
+	if (reading.status !== "ok") return;
+	const queued = reading.state.manual ?? [];
+	if (queued.length === 0) return;
 	try {
-		appendManualLine(statePath, line);
-	} catch (err) {
-		// The command's change is saved; only the checklist line is missing. Say so, with the
-		// line, so it can be added by hand.
-		d.error(
-			`warning: the change was saved but its line could not be added to ${join(dirname(statePath), "manual.md")} (${err instanceof Error ? err.message : String(err)}). Add it by hand:\n- ${line}`
+		appendManualLine(
+			path,
+			queued.map((e) => e.line)
 		);
+	} catch (err) {
+		d.error(
+			`warning: the change was saved but its line could not be added to ${file} (${err instanceof Error ? err.message : String(err)}). The broker adds it later, or add it by hand:\n${queued.map((e) => `- ${e.line}`).join("\n")}`
+		);
+		return;
+	}
+	const ids = new Set(queued.map((e) => e.id));
+	const rest = (reading.state.manual ?? []).filter((e) => !ids.has(e.id));
+	const next: ScrubState = { ...reading.state };
+	if (rest.length > 0) next.manual = rest;
+	else delete next.manual;
+	try {
+		d.writeStore(path, next, seen);
+	} catch {
+		// Refused because the broker wrote meanwhile: the lines are in the file, and the broker removes them from the queue
+		// later (it can't tell they were appended, so a line may appear twice).
 	}
 }
 
@@ -716,10 +754,10 @@ export interface ScrubDeps {
 	 * "holding has zero issues" rule is checked against the repo, not the records. */
 	holdingIssueCount: () => Promise<number>;
 	/** The SCRUB-LOCK.json marker on holding (design #291 §4a): its sha and content, or
-	 * undefined when there is none. The walked→restored transition reads it. */
+	 * undefined when there is none. lock-clear reads it. */
 	holdingMarkerRead: () => Promise<{ sha: string; content: HoldingMarker } | undefined>;
-	/** Writes the marker (design #291 §4a), replacing the given sha when present. */
-	holdingMarkerWrite: (content: HoldingMarker, sha: string | undefined) => Promise<void>;
+	/** Deletes the marker by its sha (lock-clear). */
+	holdingMarkerDelete: (sha: string) => Promise<void>;
 	/** The journal audit (the same systemd-cat sink the daemon's audit log uses). The
 	 * shape matches OtpDeps.audit's so CliDeps carries one implementation for both. */
 	audit: (entry: { ts: string; decision: string; by?: string; user?: string; detail?: string }) => void;
@@ -791,7 +829,19 @@ function reset(config: ConfigLayer, d: ScrubDeps): number {
 	// The fresh floor never goes back: the highest wall time the old readable store carried
 	// survives a reset, so a clock that jumped back before it can't un-expire what it saw.
 	const floor = Math.max(reading.status === "ok" ? reading.state.clockFloorMs : 0, now);
-	d.writeStore(path, { ...emptyScrubState(now), clockFloorMs: floor, cooldownUntilMs: cooldownMs(config, now) }, expected, aside);
+	// The lines still queued for manual.md are not lost with the rest of the old state.
+	const queued = reading.status === "ok" ? (reading.state.manual ?? []) : [];
+	d.writeStore(
+		path,
+		{
+			...emptyScrubState(now),
+			clockFloorMs: floor,
+			cooldownUntilMs: cooldownMs(config, now),
+			...(queued.length > 0 ? { manual: queued } : {})
+		},
+		expected,
+		aside
+	);
 	d.log(`scrub state reset at ${path}; a fresh cooldown is running. Every scrub reservation, chain and budget from before is gone.`);
 	return 0;
 }
@@ -838,10 +888,17 @@ function importStore(config: ConfigLayer, rest: string[], d: ScrubDeps): number 
 	const importedGrants = reading.state.grants.map((g) =>
 		g.revoked === undefined && Date.parse(g.expiresAt) > now ? { ...g, revoked: "import" as const } : g
 	);
+	// The lines queued for manual.md in either file are kept, each once.
+	const queued = [...(current.status === "ok" ? (current.state.manual ?? []) : []), ...(reading.state.manual ?? [])].filter(
+		(e, i, all) => all.findIndex((o) => o.id === e.id) === i
+	);
+	const imported: ScrubState = { ...reading.state };
+	delete imported.manual;
 	d.writeStore(
 		path,
 		{
-			...reading.state,
+			...imported,
+			...(queued.length > 0 ? { manual: queued } : {}),
 			grants: importedGrants,
 			clockFloorMs: Math.max(current.status === "ok" ? current.state.clockFloorMs : 0, reading.state.clockFloorMs, now),
 			cooldownUntilMs: cooldownMs(config, now)
@@ -852,6 +909,10 @@ function importStore(config: ConfigLayer, rest: string[], d: ScrubDeps): number 
 	d.log(
 		`imported ${from} into ${path}${aside ? ` (the previous state moved to ${aside})` : ""}; a fresh cooldown is running, so no new reservation can start until it ends.`
 	);
+	if (Object.values(reading.state.scrubs).some((s) => s.holdingLock !== null))
+		d.log(
+			"This copy holds the holding lock, so SCRUB-LOCK.json in the holding repo will now follow it. Repos added since the copy was made disappear from it. Its earlier content is in the file's history there."
+		);
 	return 0;
 }
 

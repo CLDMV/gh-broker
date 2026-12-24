@@ -219,7 +219,10 @@ export function realDeps(): CliDeps {
 	const states = (): ReturnType<typeof stateStore> => (store ??= stateStore({ uid: requireUid(SVC), gid: requireGid(SVC) }));
 	/** The scrub GitHub client root's commands use (lock-clear's live count and the
 	 * marker read/write), built lazily from the config's scrub credential. */
-	async function scrubGithubForRoot(): Promise<import("../scrub/github.ts").ScrubGithub> {
+	let rootGithub: Promise<import("../scrub/github.ts").ScrubGithub> | undefined;
+	/** One client per command, so the credential is decrypted once. */
+	const scrubGithubForRoot = (): Promise<import("../scrub/github.ts").ScrubGithub> => (rootGithub ??= buildScrubGithubForRoot());
+	async function buildScrubGithubForRoot(): Promise<import("../scrub/github.ts").ScrubGithub> {
 		const { loadSecretStore, credName } = await import("../secrets.ts");
 		const { Octokit } = await import("@octokit/core");
 		const { scrubGithub } = await import("../scrub/github.ts");
@@ -296,7 +299,7 @@ export function realDeps(): CliDeps {
 		// over the scrub credential, through the same seam the daemon uses.
 		holdingIssueCount: async () => (await scrubGithubForRoot()).holdingIssues(),
 		holdingMarkerRead: async () => (await scrubGithubForRoot()).holdingMarker(),
-		holdingMarkerWrite: async (content, sha) => (await scrubGithubForRoot()).writeHoldingMarker(content, sha),
+		holdingMarkerDelete: async (sha) => (await scrubGithubForRoot()).deleteHoldingMarker(sha),
 		identity: async (fullName) => (await scrubGithubForRoot()).identity(fullName) ?? undefined,
 		storeSeed: (cfg, name, seed) => {
 			const secrets = cfg.secrets?.path || process.env.GH_BROKER_SECRETS || join(configDir(), "secrets.json");

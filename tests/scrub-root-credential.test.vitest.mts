@@ -15,7 +15,7 @@
 
 /**
  * The root scrub commands that read GitHub (lock-clear, resume --after-squat and
- * --after-batch, waive) get the scrub PAT with both secret backends (#351). They run
+ * --after-batch) get the scrub PAT with both secret backends (#351). They run
  * through runCli with the real GitHub-facing deps (realDeps), under `sudo`, where systemd
  * has not set $CREDENTIALS_DIRECTORY. Only the Octokit client and the systemd-creds
  * decrypt are faked, so the credential-reading path is the real one.
@@ -218,7 +218,7 @@ describe.each<Backend>(["systemd-creds", "file"])("root scrub commands read the 
 		expect(fake.auths).toEqual([TOKEN]);
 	});
 
-	it("waive that completes the restore saves its change AND updates the marker", async () => {
+	it("waive that completes the restore saves its change and needs no credential", async () => {
 		const snapshot = { takenAt: iso(T0), kinds: {}, issueState: {} };
 		const failed = { restoreFailures: { variables: [{ item: "TOKEN_A", status: 403 }] } };
 		const h = harness(backend, stateOf([chain({ phase: "walked", snapshot, ...failed })]));
@@ -226,8 +226,8 @@ describe.each<Backend>(["systemd-creds", "file"])("root scrub commands read the 
 		expect(h.err).toEqual([]);
 		const saved = h.read().scrubs["scrub-1"]!.chains[0]!;
 		expect(saved.phase).toBe("restored");
-		expect(fake.writeMarker).toHaveBeenCalledTimes(1);
-		expect(fake.auths).toContain(TOKEN);
+		expect(fake.writeMarker).not.toHaveBeenCalled();
+		expect(fake.auths).toEqual([]);
 		expect(h.text()).not.toContain(TOKEN);
 	});
 });
