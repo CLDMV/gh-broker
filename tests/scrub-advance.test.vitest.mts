@@ -217,3 +217,23 @@ describe("waiving Actions moves a restored chain on", () => {
 		expect(h.readState().scrubs!["scrub-1"]!.chains[0]!.phase).toBe("actions-on");
 	});
 });
+
+describe("settings_snapshot in the open phase", () => {
+	it("takes the snapshot of a chain that has none and moves it to snapshotted (C13)", async () => {
+		const h = harness(
+			scrubFixture([
+				chainFixture({
+					phase: "open",
+					snapshot: null,
+					newId: null,
+					delete: { attempted: null, confirmed: null },
+					create: { attempted: null, confirmed: null }
+				})
+			])
+		);
+		await h.call(actionArgs({ action: "settings_snapshot" }));
+		const stored = h.readState().scrubs!["scrub-1"]!.chains[0]!;
+		expect(stored.snapshot).not.toBeNull();
+		expect(stored.phase).toBe("snapshotted");
+	});
+});
