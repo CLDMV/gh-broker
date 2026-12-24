@@ -238,6 +238,7 @@ describe("source", () => {
 			"cli/reconnect.ts": 1,
 			"cli/scrub.ts": 1,
 			"cli/secret-store.ts": 2,
+			"cli/secrets-path.ts": 2,
 			"cli/smoke.ts": 1,
 			"cli/system.ts": 4,
 			"cli/tmux.ts": 11,
