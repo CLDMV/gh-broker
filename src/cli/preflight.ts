@@ -21,7 +21,7 @@
  */
 import { realpathSync } from "node:fs";
 import { dirname, join } from "node:path";
-import { installPlaces, type InstallPlaces } from "./places.ts";
+import { installedFolders, installPlaces, type InstallPlaces } from "./places.ts";
 import { planInstallSecretsPath, secretsPathInForce } from "./secrets-path.ts";
 import { buildConfig, readDeployedConfig, secretsBlock, planNpm, type ConfigLayer, type DeployConfig } from "./config-merge.ts";
 import {
@@ -57,6 +57,9 @@ export interface PreflightInput {
 	operatorFile: ConfigLayer | undefined;
 	/** The paths the daemon printed. */
 	paths: { config: string; secrets: string };
+	/** The app folder and the folder of the broker's node, which the install sets. */
+	appDir: string;
+	nodeDir: string;
 	/** The service user's ids, when it exists already. */
 	service: { uid?: number; gid?: number };
 	/** How this run is started again, up to `install`. */
@@ -104,7 +107,7 @@ export function commandWith(command: string[], argv: string[], provider: Backend
 function editable(path: string): string {
 	try {
 		return quoted(realpathSync(path));
-	} catch (_) {
+	} catch {
 		return quoted(path); // not there, or out of reach: the name as given
 	}
 }
@@ -162,29 +165,12 @@ function assertTexts(path: string): void {
 		if (typeof value !== "string") throw notText(name, path);
 }
 
-/**
- * A link in the config folder is refused while others can write to that folder. The install would set the
- * folder's mode itself, but only after this stop, so the line that does it is printed.
- */
-function ownFolderHint(message: string, configDir: string): string {
-	let real: string;
-	try {
-		real = realpathSync(configDir);
-	} catch (_) {
-		return ""; // no such folder, so the stop isn't about it
-	}
-	if (!message.includes(`is a link in a folder that others can write to (${real})`)) return "";
-	const folder = quoted(real);
-	return `\n\`sudo chown root ${folder} && sudo chmod 0750 ${folder}\` puts the folder right.`;
-}
-
 /** Every check and question of an install. Every stop throws and says that nothing was changed. */
 export async function preflight(o: PreflightInput): Promise<Preflight> {
 	try {
 		return await checks(o);
 	} catch (err) {
-		const hint = ownFolderHint((err as Error).message, dirname(o.paths.config));
-		throw new Error(`${(err as Error).message}${hint}\n${UNCHANGED}`, { cause: err });
+		throw new Error(`${(err as Error).message}\n${UNCHANGED}`, { cause: err });
 	}
 }
 
@@ -207,7 +193,9 @@ async function checks(o: PreflightInput): Promise<Preflight> {
 	// a link that points nowhere, or sits in a folder others can write to, and a file that can't be used.
 	// The places are worked out here, once. Every later write, and the look for leftover temp files, uses them; the reads open the
 	// configured path, and the write compares that with its place before it renames.
-	const places = installPlaces(paths, o.trustedUid);
+	// The folders the install sets are judged as it leaves them; it sets them after these checks.
+	const folders = installedFolders({ config: configDir, app: o.appDir, node: o.nodeDir, root: o.trustedUid ?? 0, service: o.service });
+	const places = installPlaces(paths, o.trustedUid, folders);
 	const { config: configPlace } = places;
 	let { secrets: secretsPlace, secretsFolderMissing } = places;
 	let seenSecrets = secretsSignature(paths.secrets); // before reading, like every signature
@@ -237,7 +225,7 @@ async function checks(o: PreflightInput): Promise<Preflight> {
 		},
 		// Only asked for a path that isn't new: the path in force, whose place was worked out above.
 		placeOf: () => secretsPlace,
-		toBeMade: places.toBeMade,
+		folders,
 		service: { ...(svcUid !== undefined ? { uid: svcUid } : {}), ...(svcGid !== undefined ? { gid: svcGid } : {}) },
 		...(o.trustedUid !== undefined ? { trustedUid: o.trustedUid } : {}),
 		...(o.hidden ? { hidden: o.hidden } : {})

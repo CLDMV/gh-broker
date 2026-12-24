@@ -13,9 +13,61 @@
  *
  */
 
-import { realpathSync } from "node:fs";
+import { realpathSync, statSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
 import { MissingFolderError, resolveWriteTarget } from "../write-all.ts";
+
+/** A folder the install makes or sets itself, with what it has once that is done. */
+export interface InstalledFolder {
+	path: string;
+	uid: number;
+	gid: number;
+	mode: number;
+}
+
+/** Stands for the service's user and group while they aren't made yet. No folder has it. */
+export const ID_TO_BE = -1;
+
+/**
+ * The folders the install sets, in one place: the config folder, the app folder and the folder of the broker's
+ * own node. `ensureDirs` makes the first two from this, and every check made before that judges them by it,
+ * not as they are found. The write itself looks at the real folder.
+ */
+export function installedFolders(o: {
+	config: string;
+	app: string;
+	node: string;
+	/** Root's user id. */
+	root: number;
+	/** The service's ids, when the user and group exist already. */
+	service: { uid?: number; gid?: number };
+}): [InstalledFolder, InstalledFolder, InstalledFolder] {
+	const uid = o.service.uid ?? ID_TO_BE;
+	const gid = o.service.gid ?? ID_TO_BE;
+	return [
+		{ path: o.config, uid: o.root, gid, mode: 0o750 },
+		{ path: o.app, uid, gid, mode: 0o755 },
+		{ path: o.node, uid: o.root, gid: 0, mode: 0o755 }
+	];
+}
+
+/** The entry for a folder, also when it is reached under another name. */
+export function installedAs(folder: string, folders: InstalledFolder[] = []): InstalledFolder | undefined {
+	return folders.find((f) => {
+		if (f.path === folder) return true;
+		const a = statSync(f.path, { throwIfNoEntry: false });
+		const b = statSync(folder, { throwIfNoEntry: false });
+		return a !== undefined && b !== undefined && a.dev === b.dev && a.ino === b.ino;
+	});
+}
+
+/** Whether a folder that is missing is one the install makes. */
+export function willBeMade(folder: string, folders: InstalledFolder[] = []): boolean {
+	return folders.some((f) => {
+		const inside = placeToBe(join(f.path, "file"));
+		return inside !== undefined && dirname(inside) === folder;
+	});
+}
 
 /** Where the installer's two files really are, worked out once per run (#438). */
 export interface InstallPlaces {
@@ -51,14 +103,19 @@ export function placeToBe(path: string): string | undefined {
 
 /**
  * The real places of the config and the secrets file. Anything that can't be looked at throws. A config
- * folder that is simply missing is made by this run. A secrets folder that doesn't exist and isn't that
- * one is returned for the caller to decide.
+ * folder that is simply missing is made by this run. A secrets folder that doesn't exist and isn't one the
+ * install makes is returned for the caller to decide. `folders` are judged as the install leaves them.
  */
-export function installPlaces(paths: { config: string; secrets: string }, trustedUid?: number): InstallPlaces {
+export function installPlaces(
+	paths: { config: string; secrets: string },
+	trustedUid?: number,
+	folders: InstalledFolder[] = []
+): InstallPlaces {
+	const folderAs = (folder: string): InstalledFolder | undefined => installedAs(folder, folders);
 	let config: string;
 	let toBeMade: string | undefined;
 	try {
-		config = resolveWriteTarget(paths.config, trustedUid);
+		config = resolveWriteTarget(paths.config, trustedUid, folderAs);
 	} catch (err) {
 		const planned = err instanceof MissingFolderError ? placeToBe(paths.config) : undefined;
 		if (planned === undefined) throw err;
@@ -67,11 +124,11 @@ export function installPlaces(paths: { config: string; secrets: string }, truste
 	}
 	const found = { config, toBeMade, secretsFolderMissing: undefined };
 	try {
-		return { ...found, secrets: resolveWriteTarget(paths.secrets, trustedUid) };
+		return { ...found, secrets: resolveWriteTarget(paths.secrets, trustedUid, folderAs) };
 	} catch (err) {
 		if (!(err instanceof MissingFolderError)) throw err;
-		const planned = toBeMade === undefined ? undefined : placeToBe(paths.secrets);
-		if (planned !== undefined && dirname(planned) === toBeMade) return { ...found, secrets: planned };
+		const planned = placeToBe(paths.secrets);
+		if (planned !== undefined && willBeMade(dirname(planned), folders)) return { ...found, secrets: planned };
 		return { ...found, secrets: undefined, secretsFolderMissing: err };
 	}
 }

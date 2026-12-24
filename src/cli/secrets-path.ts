@@ -24,7 +24,7 @@
 import { readFileSync, statSync, type Stats } from "node:fs";
 import { dirname, isAbsolute, resolve } from "node:path";
 import { MissingFolderError, PlaceRuleError, resolveWriteTarget } from "../write-all.ts";
-import { placeToBe } from "./places.ts";
+import { ID_TO_BE, installedAs, placeToBe, willBeMade, type InstalledFolder } from "./places.ts";
 
 export interface DirStat {
 	mode: number;
@@ -40,7 +40,7 @@ export interface SecretsPathIo {
 	/** Device, file number and times. Only ENOENT and ENOTDIR are "missing"; any other error is "error". */
 	look(path: string): Look;
 	/** The real place the system means by a path, with no link or `..` left in it. Throws when it can't be worked out. */
-	place(path: string, trustedUid?: number): string;
+	place(path: string, trustedUid?: number, folders?: InstalledFolder[]): string;
 	isDir(path: string): boolean;
 	/** What a secrets file holds. A file that can't be read, or isn't a list of entries, is "unreadable". */
 	entries(path: string): "entries" | "empty" | "unreadable";
@@ -71,7 +71,7 @@ export const realSecretsPathIo: SecretsPathIo = {
 			return code === "ENOENT" || code === "ENOTDIR" ? { kind: "missing" } : { kind: "error" };
 		}
 	},
-	place: (p, trustedUid) => resolveWriteTarget(p, trustedUid),
+	place: (p, trustedUid, folders) => resolveWriteTarget(p, trustedUid, (folder) => installedAs(folder, folders)),
 	isDir: (p) => statIfThere(p)?.isDirectory() ?? false,
 	entries(p) {
 		try {
@@ -111,10 +111,8 @@ export interface PathPolicy {
 	trustedUid?: number;
 	/** The places the service doesn't see. Tests that work in a checkout under /home pass their own list. */
 	hidden?: string[];
-	/** The config folder, when it doesn't exist yet and this run will make it. */
-	toBeMade?: string | undefined;
-	/** The config folder: the run sets its group and mode itself, so they aren't judged as found. */
-	own?: string;
+	/** The folders the run makes or sets itself, judged as it leaves them. */
+	folders?: InstalledFolder[];
 }
 
 function copyText(inForce: string, next: string, configPath: string, newExists: boolean, deployed: boolean): string {
@@ -143,41 +141,39 @@ export function checkServicePath(next: string, io: SecretsPathIo, policy: PathPo
 			`${next} is under ${hidden}, which the service doesn't see (its unit has PrivateTmp and ProtectHome). Use another folder. No secrets file or config was written.`
 		);
 	const folder = dirname(next);
-	const isOwn = (dir: string): boolean => policy.own !== undefined && (dir === policy.own || io.sameFile(dir, policy.own) === "same");
+	const statDir = (dir: string): { mode: number; uid: number; gid: number } | undefined =>
+		installedAs(dir, policy.folders) ?? io.statDir(dir);
+	const uid = policy.service?.uid ?? ID_TO_BE;
+	const gid = policy.service?.gid ?? ID_TO_BE;
 	const parts = folder.split("/").filter(Boolean);
 	for (let i = 1; i <= parts.length; i++) {
 		const dir = "/" + parts.slice(0, i).join("/");
-		const st = io.statDir(dir);
+		const st = statDir(dir);
 		if (!st) break; // a missing folder is its own stop
-		const { uid, gid } = policy.service ?? {};
 		const searchable =
-			(st.mode & 0o001) !== 0 ||
-			(gid !== undefined && st.gid === gid && (st.mode & 0o010) !== 0) ||
-			(uid !== undefined && st.uid === uid && (st.mode & 0o100) !== 0);
-		if (!searchable && !isOwn(dir))
+			(st.mode & 0o001) !== 0 || (st.gid === gid && (st.mode & 0o010) !== 0) || (st.uid === uid && (st.mode & 0o100) !== 0);
+		if (!searchable)
 			throw new Error(`the service user can't enter ${dir}, so it couldn't read ${next}. No secrets file or config was written.`);
 	}
-	const st = io.statDir(folder);
+	const st = statDir(folder);
 	if (st) {
-		const { uid, gid } = policy.service ?? {};
-		const ownerOk = st.uid === trusted || (uid !== undefined && st.uid === uid);
-		const groupWritableByOthers = (st.mode & 0o020) !== 0 && st.gid !== 0 && (gid === undefined || st.gid !== gid);
-		if (!ownerOk || (!isOwn(folder) && ((st.mode & 0o002) !== 0 || groupWritableByOthers)))
+		const ownerOk = st.uid === trusted || st.uid === uid;
+		const groupWritableByOthers = (st.mode & 0o020) !== 0 && st.gid !== 0 && st.gid !== gid;
+		if (!ownerOk || (st.mode & 0o002) !== 0 || groupWritableByOthers)
 			throw new Error(
 				`${folder} can be changed by other users, who could replace the secrets file. No secrets file or config was written.`
 			);
 	}
 }
 
-/** The place of a new path that lies in the folder this run will make, else undefined. */
+/** The place of a new path that lies in a folder this run will make, else undefined. */
 function inTheNewFolder(o: { next: string } & PathPolicy, io: SecretsPathIo): string | undefined {
-	if (o.toBeMade === undefined) return undefined;
 	try {
-		io.place(o.next, o.trustedUid);
+		io.place(o.next, o.trustedUid, o.folders);
 	} catch (err) {
 		if (!(err instanceof MissingFolderError)) return undefined;
 		const planned = placeToBe(o.next);
-		if (planned !== undefined && dirname(planned) === o.toBeMade) return planned;
+		if (planned !== undefined && willBeMade(dirname(planned), o.folders)) return planned;
 	}
 	return undefined;
 }
@@ -225,7 +221,7 @@ export function planSecretsPath(
 	// opens the text as it stands, so the place is checked as the text and as the real place both.
 	let place: string;
 	try {
-		place = made ?? io.place(o.next, o.trustedUid);
+		place = made ?? io.place(o.next, o.trustedUid, o.folders);
 	} catch (err) {
 		if (err instanceof PlaceRuleError) throw err;
 		throw new Error(
@@ -233,9 +229,8 @@ export function planSecretsPath(
 			{ cause: err }
 		);
 	}
-	const policy = { ...o, own: dirname(o.configPath) };
-	checkServicePath(o.next, io, policy); // first
-	if (place !== o.next) checkServicePath(place, io, policy);
+	checkServicePath(o.next, io, o); // first
+	if (place !== o.next) checkServicePath(place, io, o);
 	// An error from the system is never "not there".
 	const oldLook = io.look(o.inForce);
 	const newLook = io.look(o.next);
@@ -323,8 +318,6 @@ export function planInstallSecretsPath(
 		printed: string;
 		configPath: string;
 		readExisting: (path: string) => Record<string, string>;
-		/** The config folder, when this run will make it. */
-		toBeMade?: string | undefined;
 		/** The real place of the path the run writes; a new path's own is worked out by {@link planSecretsPath}. */
 		placeOf: () => string | undefined;
 		io?: SecretsPathIo;
@@ -345,7 +338,7 @@ export function planInstallSecretsPath(
 			...(o.service ? { service: o.service } : {}),
 			...(o.trustedUid !== undefined ? { trustedUid: o.trustedUid } : {}),
 			...(o.hidden ? { hidden: o.hidden } : {}),
-			toBeMade: o.toBeMade
+			...(o.folders ? { folders: o.folders } : {})
 		},
 		io
 	);

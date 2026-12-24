@@ -207,7 +207,12 @@ function throughLink(folder: string): boolean {
  * for the last part (a folder that can't be looked at, say) is thrown as it is, and never taken for "not
  * there". Nothing is written.
  */
-export function resolveWriteTarget(path: string, trustedUid = 0): string {
+export function resolveWriteTarget(
+	path: string,
+	trustedUid = 0,
+	/** Only for checks made before an install sets a folder: what that folder will have. */
+	folderAs?: (folder: string) => { uid: number; mode: number } | undefined
+): string {
 	let current = path;
 	let followed = false;
 	for (let hops = 0; hops <= MAX_LINKS; hops++) {
@@ -243,7 +248,7 @@ export function resolveWriteTarget(path: string, trustedUid = 0): string {
 			});
 		}
 		if (!st.isSymbolicLink()) return place;
-		const fst = statSync(folder);
+		const fst = folderAs?.(folder) ?? statSync(folder);
 		if (fst.uid !== trustedUid || (fst.mode & 0o022) !== 0) {
 			throw new PlaceRuleError(
 				`${place} is a link in a folder that others can write to (${folder}); nothing was changed. Put the file itself there, or set secrets.path to the real place.`

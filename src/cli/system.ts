@@ -34,6 +34,7 @@ import {
 } from "node:fs";
 import { join, dirname } from "node:path";
 import { NODE_PATH } from "./agents.ts";
+import { installedFolders } from "./places.ts";
 import { fsyncPath, writeFileFollowingLink, type FollowIo } from "../write-all.ts";
 import { copyRuntimeDeps, runtimeDepDirs } from "./runtime-deps.ts";
 
@@ -508,8 +509,9 @@ export function ensureDropDir(path: string, agentUser: string, svcGroup: string)
 export function ensureDirs(configDir: string, appDir: string, svcUser: string, svcGroup: string): void {
 	const gid = requireGid(svcGroup);
 	const uid = requireUid(svcUser);
-	mkdirp(configDir, 0o750, 0, gid);
-	mkdirp(appDir, 0o755, uid, gid);
+	const [config, app] = installedFolders({ config: configDir, app: appDir, node: NODE_LINK_DIR, root: 0, service: { uid, gid } });
+	mkdirp(config.path, config.mode, config.uid, config.gid);
+	mkdirp(app.path, app.mode, app.uid, app.gid);
 }
 
 /** Install the systemd unit and reload. */
