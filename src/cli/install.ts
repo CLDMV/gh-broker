@@ -54,6 +54,8 @@ import {
 	writeConfigFile,
 	ensureAgentGroup,
 	trySystemdCredDecrypt,
+	uidOf,
+	gidOf,
 	systemdCredsReplace,
 	ensureCredsDir,
 	writeCredsDropin,
@@ -86,6 +88,7 @@ import { scrubSeedCredName } from "./otp-cli.ts";
 import { credentialPlan } from "./credentials.ts";
 import { isThere, listIfThere } from "./exists.ts";
 import { installPlaces, type InstallPlaces } from "./places.ts";
+import { planInstallSecretsPath, secretsPathInForce } from "./secrets-path.ts";
 import { removeLeftoverTemps, syncDirSync } from "../write-all.ts";
 import { createNpmToken } from "./npm-setup.ts";
 import { hostname } from "node:os";
@@ -344,6 +347,13 @@ async function runInstall(argv: string[]): Promise<void> {
 	const paths = JSON.parse(run(currentNodeBin(), [DIST_ENTRY, "--print-paths"]).stdout);
 	const configDir = dirname(paths.config);
 	log(`  config:  ${paths.config}`);
+	// The path in force is the deployed config's own, read directly: --print-paths falls back to the
+	// default when the config doesn't pass the loader.
+	try {
+		paths.secrets = secretsPathInForce(readDeployedConfig(paths.config), paths.secrets, paths.config);
+	} catch (err) {
+		die((err as Error).message);
+	}
 	log(`  secrets: ${paths.secrets}`);
 
 	// --- users, groups, dirs, the broker's own node ---
@@ -372,7 +382,8 @@ async function runInstall(argv: string[]): Promise<void> {
 	} catch (err) {
 		return die((err as Error).message);
 	}
-	const { config: configPlace, secrets: secretsPlace, secretsFolderMissing } = places;
+	const { config: configPlace } = places;
+	let { secrets: secretsPlace, secretsFolderMissing } = places;
 	let current: ConfigLayer | null;
 	try {
 		current = readDeployedConfig(paths.config); // null on first install
@@ -380,12 +391,39 @@ async function runInstall(argv: string[]): Promise<void> {
 		die((err as Error).message);
 	}
 	const credsDir = join(configDir, "creds"); // systemd-creds location
-	const existingFile = readExistingSecrets(paths.secrets, current ?? example, credsDir, current?.secrets?.provider);
+	let existingFile = readExistingSecrets(paths.secrets, current ?? example, credsDir, current?.secrets?.provider);
 	let merged: DeployConfig;
 	try {
 		const built = await buildConfig({ example, current, file: operatorFile, opts, nonInteractive: opts.nonInteractive, ask: promptLine });
 		merged = built.config;
 		for (const n of built.notes) log(`  ${n}`);
+	} catch (err) {
+		die((err as Error).message);
+	}
+	// --secrets-path (or secrets.path in a --config file): the file is written where the new config
+	// says, whole, and a file already there is read first.
+	const svcUid = uidOf(SVC_USER);
+	const svcGid = gidOf(SVC_GROUP);
+	let oldFileNotes: () => string[] = () => [];
+	try {
+		const planned = planInstallSecretsPath({
+			current,
+			merged,
+			printed: paths.secrets,
+			configPath: paths.config,
+			readExisting: (file) => readExistingSecrets(file, merged, credsDir, current?.secrets?.provider),
+			// Only asked for a path that isn't new: the path in force, whose place was worked out above.
+			placeOf: () => secretsPlace,
+			service: { ...(svcUid !== undefined ? { uid: svcUid } : {}), ...(svcGid !== undefined ? { gid: svcGid } : {}) }
+		});
+		oldFileNotes = planned.after;
+		if (planned.path !== paths.secrets) {
+			log(`  secrets: ${planned.path}`);
+			secretsFolderMissing = undefined; // it was about the old path; the new one's folder is checked above
+		}
+		paths.secrets = planned.path;
+		secretsPlace = planned.place;
+		existingFile = planned.existingFile;
 	} catch (err) {
 		die((err as Error).message);
 	}
@@ -606,4 +644,6 @@ async function runInstall(argv: string[]): Promise<void> {
 	log(
 		`\n✅ gh-broker installed. Manage agents with: sudo gh-broker agent add|remove|list|sync|reconnect, OTP with: sudo gh-broker otp status|unlock|rotate`
 	);
+	// Last, and only after a run that finished without an error: the old path, looked at once the new file is final.
+	for (const note of oldFileNotes()) log(`  ${note}`);
 }
