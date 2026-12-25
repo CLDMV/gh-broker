@@ -19,14 +19,16 @@ import { OTP_STATUS } from "./otp-policy.ts";
 import { SCRUB_TOOL } from "./verbs/scrub/actions.ts";
 import { isAgentUser } from "./agents.ts";
 import { deniedReason } from "./denylist.ts";
+import { PACKAGE_NAME_MAX } from "./verbs/npm-registry.ts";
 
 const MODES: readonly Mode[] = ["read", "write"];
 
 /** npm's lowercase unscoped package name rule, shared by config.npm.packages and the
- * installer's --npm-package; npm caps names at 214 characters. The regex already
+ * installer's --npm-package; {@link PACKAGE_NAME_MAX} caps the length. The regex already
  * excludes "@" and "/". */
 export const NPM_PACKAGE = /^[a-z0-9][a-z0-9._~-]*$/;
-export const isNpmPackageName = (name: unknown): name is string => typeof name === "string" && name.length <= 214 && NPM_PACKAGE.test(name);
+export const isNpmPackageName = (name: unknown): name is string =>
+	typeof name === "string" && name.length <= PACKAGE_NAME_MAX && NPM_PACKAGE.test(name);
 
 /**
  * config.scrub's numeric defaults (design #291 §7): the reservation is held 15 minutes, a

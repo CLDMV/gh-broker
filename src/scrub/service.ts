@@ -83,7 +83,8 @@ import {
 	remainingReservations,
 	reserveResult,
 	SESSION_RE,
-	PACKAGE_NAME_RE,
+	isPackageName,
+	packageList,
 	sessionIsLive,
 	sessionLengthSeconds,
 	sessionLiveUntil,
@@ -91,6 +92,7 @@ import {
 	type ScrubLimits,
 	walkComplete
 } from "./reservations.ts";
+import { PACKAGE_NAME_MAX } from "../core/verbs/npm-registry.ts";
 import { answerStatus, errMessage, errStatus, isRecord, isRecordArray } from "./narrow.ts";
 
 /**
@@ -1390,11 +1392,14 @@ export class ScrubService implements ScrubVerbs {
 				});
 			packages = raw.filter((p): p is string => typeof p === "string"); // validated above
 			// The same package-name grammar the batch path enforces (BR review item 12).
-			const bad = packages.filter((p) => !PACKAGE_NAME_RE.test(p));
+			const bad = packages.filter((p) => !isPackageName(p));
 			if (bad.length > 0)
-				throw new ScrubRefusal(`the package names must match npm's package-name grammar (bad: ${bad.join(", ")})`, {
-					scrub: { action: "reserve", target: fullName }
-				});
+				throw new ScrubRefusal(
+					`the package names must match npm's package-name grammar and be at most ${PACKAGE_NAME_MAX} characters (bad: ${packageList(bad)})`,
+					{
+						scrub: { action: "reserve", target: fullName }
+					}
+				);
 			const provenance = await this.readOrRefuse("the npm provenance", { scrub: { action: "reserve", target: fullName } }, () =>
 				github.npmProvenance(fullName)
 			);
@@ -1603,11 +1608,14 @@ export class ScrubService implements ScrubVerbs {
 					throw new ScrubRefusal(`items[${i}] needs "packages": the non-empty package names the ack covers`, {
 						scrub: { action: "reserve" }
 					});
-				const bad = rawPackages.filter((x) => !PACKAGE_NAME_RE.test(String(x)));
+				const bad = rawPackages.filter((x) => !isPackageName(String(x)));
 				if (bad.length > 0)
-					throw new ScrubRefusal(`items[${i}]'s package names must match npm's package-name grammar (bad: ${bad.join(", ")})`, {
-						scrub: { action: "reserve" }
-					});
+					throw new ScrubRefusal(
+						`items[${i}]'s package names must match npm's package-name grammar and be at most ${PACKAGE_NAME_MAX} characters (bad: ${packageList(bad.map(String))})`,
+						{
+							scrub: { action: "reserve" }
+						}
+					);
 				entry.packages = rawPackages.filter((x): x is string => typeof x === "string");
 			}
 			parsed.push(entry);
