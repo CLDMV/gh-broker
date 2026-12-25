@@ -25,12 +25,16 @@ import { join } from "node:path";
 import { actionArgs, chain, cleanRestoreDirs, iso, restoreHarness, scrubFixture, T0 } from "./helpers/scrub-restore-harness.mts";
 import { makeDeps } from "./helpers/cli-deps.mjs";
 import * as texts from "../src/escape-text.ts";
+import { cleanHarnessDirs, grantFixture, harness } from "./scrub-batch-harness.mjs";
 import { runCli } from "../src/cli/cli.ts";
 import { writeScrubFile } from "../src/cli/scrub.ts";
 import { readScrubFile } from "../src/scrub/store.ts";
 import type { ScrubState } from "../src/scrub/types.ts";
 
-afterAll(cleanRestoreDirs);
+afterAll(() => {
+	cleanRestoreDirs();
+	cleanHarnessDirs();
+});
 
 const OWNER = { uid: process.getuid?.() ?? 0, gid: process.getgid?.() ?? 0 };
 const REPO = "example-org/repo";
@@ -74,6 +78,28 @@ describe("cleanHaltText", () => {
 		["npm", "y".repeat(36)]
 	])("masks a %s token", (prefix, body) => {
 		expect(clean(`a ${prefix}_${body} b`)).toBe("a [masked] b");
+	});
+
+	it.each([
+		["an escape", "\u202e", /\\u202e/g, "", ""],
+		["an escape", "\u202e", /\\u202e/g, "abc", "x"],
+		["an emoji", "😀", /😀/gu, "", ""],
+		["an emoji", "😀", /😀/gu, "ab", "x"]
+	])("cuts between whole characters: %s after %j and before %j", (_what, unit, whole, before, after) => {
+		const once = clean(before + unit.repeat(1500) + after);
+		expect(once.length).toBeLessThanOrEqual(2000);
+		expect(once.replace(whole, "")).toBe(`${before} [cut] ${after}`);
+	});
+
+	it.each([
+		["in the first half", `${"a".repeat(975)} `, ` ${"b ".repeat(1500)}`],
+		["in the second half", `${"b ".repeat(1500)}`, ` ${"b ".repeat(480)}`]
+	])("never cuts inside a command: %s", (_where, before, after) => {
+		const command = `sudo gh-broker scrub resume ${REPO} --after-squat`;
+		const once = clean(before + command + after);
+		expect(once).toContain("[cut]");
+		// Whole, or not there at all: neither its start nor its end stands alone.
+		expect(once.includes(command) || (!once.includes("sudo") && !once.includes("--after-squat"))).toBe(true);
 	});
 
 	it("drops an HTML page, also one that was cut off", () => {
@@ -129,7 +155,12 @@ describe("a halt is cleaned as a whole where it is recorded", () => {
 				}))
 			}
 		);
-		await h.call(actionArgs({ action: "repo_create" })).catch(() => undefined);
+		const refusal = await h.call(actionArgs({ action: "repo_create" })).then(
+			() => "",
+			(err: Error) => err.message
+		);
+		expect(refusal).toContain("it was created at bad\\u000a[masked], outside the attempt's window");
+		expect(refusal).not.toContain(TOKEN);
 		expect(storedReason(h)).toBe(
 			`the repo at ${REPO} (id 99) cannot be adopted: it was created at bad\\u000a[masked], outside the attempt's window (create-unproven)`
 		);
@@ -180,5 +211,75 @@ describe("a halt saved before is cleaned where it is shown", () => {
 
 	it.each(["src/scrub/service.ts", "src/cli/scrub.ts"])("%s puts no halt's reason into a text as it is", (file) => {
 		expect(readFileSync(join(process.cwd(), file), "utf8")).not.toMatch(/\$\{[^}]*[Hh]alt!?\??\.reason\}/);
+	});
+});
+
+describe("what a batch call refuses with is cleaned", () => {
+	const draw = { action: "batch_draw", grantId: "grant-1", owner: "example-org", repo: "repo", session: "sess-1", scrubToken: "tok-1" };
+	const refusalOf = (call: Promise<unknown>): Promise<string> =>
+		call.then(
+			() => "",
+			(err: Error) => err.message
+		);
+
+	it("a repo that moved: the grant is revoked", async () => {
+		const h = harness({ grants: [grantFixture()] });
+		(h.github.identity as ReturnType<typeof vi.fn>).mockResolvedValue({ id: 11, fullName: `example-org/moved\n${TOKEN}` });
+		const refusal = await refusalOf(h.call(draw));
+		expect(refusal).toContain("redirects to example-org/moved\\u000a[masked]");
+		expect(refusal).not.toContain(TOKEN);
+	});
+
+	it("another scrub's marker: the item is dropped", async () => {
+		const h = harness({ chains: [], grants: [grantFixture({ step: "open" })] });
+		const state = h.readState();
+		state.scrubs["scrub-1"]!.holdingLock = null;
+		writeScrubFile(h.statePath, state, OWNER);
+		h.store.read();
+		(h.github.holdingMarker as ReturnType<typeof vi.fn>).mockResolvedValue({
+			sha: "m1",
+			content: { scrubId: "scrub-7\nforged", tokenHash: "another" }
+		});
+		const refusal = await refusalOf(h.call(draw));
+		expect(refusal).toContain("lock-clear scrub-7\\u000aforged The item is dropped");
+		expect(refusal).not.toContain("\n");
+	});
+});
+
+describe("a failed batch item's reason is cleaned like a halt's", () => {
+	const items = async (h: ReturnType<typeof harness>, action: string): Promise<string> => {
+		const out = (await h.call({ action })) as { grants: Array<{ items: Array<{ reason: string }> }> };
+		return out.grants[0]!.items[0]!.reason;
+	};
+
+	it("when it is saved", async () => {
+		const h = harness({ grants: [grantFixture()] });
+		(h.github.repoDelete as ReturnType<typeof vi.fn>).mockRejectedValue(new Error(UPSTREAM));
+		await h
+			.call({ action: "batch_draw", grantId: "grant-1", owner: "example-org", repo: "repo", session: "sess-1", scrubToken: "tok-1" })
+			.catch(() => undefined);
+		const reason = h.readState().grants![0]!.items[0]!.reason ?? "";
+		expect(reason).toContain("failed: the delete failed (bad [masked]\\u000a");
+		expect(reason).not.toContain(TOKEN);
+		expect(reason).not.toContain("\n");
+		expect(reason.length).toBeLessThanOrEqual("failed: ".length + 200);
+	});
+
+	const saved = (): ReturnType<typeof harness> => {
+		const [item] = grantFixture().items as Array<Record<string, unknown>>;
+		return harness({ grants: [grantFixture({ items: [{ ...item, status: "drawn", reason: `failed: bad ${TOKEN}\n\u202e` }] })] });
+	};
+
+	it.each(["session_status", "pending"])("in %s, and the file keeps it", async (action) => {
+		const h = saved();
+		expect(await items(h, action)).toBe("failed: bad [masked]\\u000a\\u202e");
+		expect(h.readState().grants![0]!.items[0]!.reason).toContain(TOKEN);
+	});
+
+	it("in the refusal of a second draw", async () => {
+		const h = saved();
+		await expect(
+			h.call({ action: "batch_draw", grantId: "grant-1", owner: "example-org", repo: "repo", session: "sess-1", scrubToken: "tok-1" })
+		).rejects.toThrow("is drawn (failed: bad [masked]\\u000a\\u202e)");
 	});
 });
