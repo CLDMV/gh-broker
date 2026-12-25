@@ -23,6 +23,9 @@ export function escapeText(text: string): string {
 	return text.replace(UNSAFE_CHARS, (c) => `\\u${c.charCodeAt(0).toString(16).padStart(4, "0")}`);
 }
 
+/** A scrub command to copy, a `\\uXXXX`, or one character: the pieces a text is cut between. */
+const UNITS = /sudo gh-broker scrub [a-z-]+(?: [\w./<>-]{1,140}){0,4}|\\u[0-9a-f]{4}|[\s\S]/gu;
+
 /** The longest halt reason shown, and the longest upstream error kept inside one. */
 const REASON_LIMIT = 2000;
 export const UPSTREAM_LIMIT = 300;
@@ -32,7 +35,8 @@ const TOKEN_SHAPES = /\b(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20
 const HTML_PAGE = /<(?:!doctype html|html)\b[\s\S]*<\/html\s*>|<(?:!doctype html|html)\b[\s\S]*$/gi;
 
 /**
- * A halt's reason, or the upstream error that goes into one, as it is kept and shown: an HTML
+ * A halt's reason, the upstream error that goes into one, or a failed batch item's reason, as
+ * it is kept and shown: an HTML
  * page dropped, token-like text masked, characters escaped, and the middle cut out above
  * `limit`, so that the way out at the end stays. Applying it twice changes nothing more.
  */
@@ -40,6 +44,11 @@ export function cleanHaltText(text: string, limit = REASON_LIMIT): string {
 	const clean = escapeText(text.replace(HTML_PAGE, "[HTML page]").replace(TOKEN_SHAPES, "[masked]"));
 	if (clean.length <= limit) return clean;
 	const mark = " [cut] ";
-	const head = Math.ceil((limit - mark.length) / 2);
-	return clean.slice(0, head) + mark + clean.slice(clean.length - (limit - mark.length - head));
+	const room = limit - mark.length;
+	const units = clean.match(UNITS)!;
+	let head = "";
+	for (let i = 0; head.length + units[i]!.length <= Math.ceil(room / 2); i++) head += units[i];
+	let tail = "";
+	for (let i = units.length - 1; tail.length + units[i]!.length <= room - head.length; i--) tail = units[i] + tail;
+	return head + mark + tail;
 }
