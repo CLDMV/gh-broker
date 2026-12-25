@@ -27,7 +27,7 @@ import type { Stats } from "node:fs";
 import type { OtpConfig, SecretsConfig } from "../types.ts";
 import { emptyState, validState, type OtpState, type StateReading } from "../otp/state.ts";
 import { OTP_DEFAULTS } from "../otp/policy.ts";
-import { writeFileAtomic, type AtomicWriteIo } from "../write-all.ts";
+import { statSignature, writeFileAtomic, type AtomicWriteIo } from "../write-all.ts";
 import { withLock, type LockHandle } from "../lock.ts";
 
 export { writeFileAtomic, type AtomicWriteIo };
@@ -264,7 +264,7 @@ export function writeStateAtomic(path: string, state: OtpState, owner: { uid: nu
 export function fileSignature(path: string, stat: (path: string) => Pick<Stats, "ino" | "mtimeMs" | "size"> = statSync): string {
 	try {
 		const st = stat(path);
-		return `${st.ino}:${st.mtimeMs}:${st.size}`;
+		return statSignature(st);
 	} catch (err) {
 		if ((err as NodeJS.ErrnoException).code === "ENOENT") return "missing";
 		throw err;

@@ -27,25 +27,13 @@
  * tampering can't unlock anything and a broken file survives until the operator acts.
  */
 
-import {
-	chmodSync,
-	chownSync,
-	closeSync,
-	fstatSync,
-	fsyncSync,
-	mkdirSync,
-	openSync,
-	readFileSync,
-	renameSync,
-	statSync,
-	unlinkSync
-} from "node:fs";
+import { chmodSync, chownSync, mkdirSync, readFileSync, statSync, unlinkSync } from "node:fs";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { createHash, randomBytes } from "node:crypto";
 import { basename, dirname, join } from "node:path";
 import { SCRUB_DEFAULTS } from "../core/config.ts";
 import { appendManualLine } from "../append-owned.ts";
-import { writeAllSync } from "../write-all.ts";
+import { FolderSyncError, fsyncPath, statSignature, writeFileAtomic } from "../write-all.ts";
 import { isThere, listIfThere } from "../cli/exists.ts";
 import {
 	effectiveNow,
@@ -153,25 +141,11 @@ export function readScrubFile(path: string, read: (path: string, encoding: "utf8
 function signature(path: string): string {
 	try {
 		const st = statSync(path);
-		return `${st.ino}:${st.mtimeMs}:${st.size}`;
+		return statSignature(st);
 	} catch (err) {
 		const code = errnoCode(err);
 		if (code === "ENOENT") return "missing";
 		return `error:${code ?? "unknown"}`;
-	}
-}
-
-/** fsync the directory so the rename itself is durable. */
-function syncDir(dir: string): void {
-	try {
-		const fd = openSync(dir, "r");
-		try {
-			fsyncSync(fd);
-		} finally {
-			closeSync(fd);
-		}
-	} catch {
-		/* best-effort: the file itself is already synced and renamed into place */
 	}
 }
 
@@ -230,6 +204,8 @@ export class ScrubStore {
 	private retryAt = 0;
 	/** Whether the log already says that the state file can't be read. */
 	private toldBusy = false;
+	/** Whether the log already says that the state folder can't be synced. */
+	private toldUnsynced = false;
 
 	constructor(path: string, now: () => number = Date.now, cooldownSeconds: number = SCRUB_DEFAULTS.cooldownSeconds) {
 		this.path = path;
@@ -347,7 +323,8 @@ export class ScrubStore {
 			this.writeState(state, mine);
 		} catch (err) {
 			// The section's own lines go with a refused write; their text is logged. Lines handed in are the caller's to keep.
-			if (own) this.logLines("dropped with the write that was refused", mine);
+			// After a failed folder sync the lines are in the state file.
+			if (own && !(err instanceof FolderSyncError)) this.logLines("dropped with the write that was refused", mine);
 			throw err;
 		}
 	}
@@ -374,34 +351,43 @@ export class ScrubStore {
 		if (manual.length > 0) stamped.manual = manual;
 		else delete stamped.manual;
 		this.cached = { ok: true, state: stamped };
-		const tmp = `${this.path}.tmp-${process.pid}-${randomBytes(6).toString("hex")}`;
+		const text = `${JSON.stringify(stamped, null, "\t")}\n`;
 		let written: string;
+		let unsynced: FolderSyncError | undefined;
 		try {
-			const fd = openSync(tmp, "wx", 0o600);
-			try {
-				writeAllSync(fd, `${JSON.stringify(stamped, null, "\t")}\n`);
-				fsyncSync(fd);
-				// The signature of this file, taken now: the rename keeps its inode and mtime.
-				const st = fstatSync(fd);
-				written = `${st.ino}:${st.mtimeMs}:${st.size}`;
-			} finally {
-				closeSync(fd);
-			}
-			renameSync(tmp, this.path);
+			written = writeFileAtomic(this.path, text, {}, { folder: "must" });
 		} catch (err) {
-			try {
-				unlinkSync(tmp);
-			} catch {
-				/* the temp file was never created */
+			if (!(err instanceof FolderSyncError)) {
+				// The old signature stays: a file that landed during the write is read again, never written over.
+				this.cached = previous;
+				throw new Error(`scrub state could not be saved to ${this.path}: ${errMessage(err)}`, { cause: err });
 			}
-			this.cached = previous; // nothing unsaved is visible: the pre-write state is what read() serves
-			this.sig = signature(this.path); // the file is unchanged, so this stays the CAS baseline
-			throw new Error(`scrub state could not be saved to ${this.path}: ${errMessage(err)}`, { cause: err });
+			// The new state is in place, and stays the current one.
+			written = err.signature;
+			if (!this.readBack(err, text)) unsynced = err;
 		}
 		this.sig = written;
 		this.entries = manual;
 		this.appended.clear(); // the ones in manual.md are out of the state now
-		syncDir(dirname(this.path));
+		if (unsynced) throw unsynced;
+	}
+
+	/** A folder that may be written but not read can't be synced: the file is then read back under its name and synced again. */
+	private readBack(failed: FolderSyncError, text: string): boolean {
+		if (failed.code !== "EACCES" && failed.code !== "EPERM") return false;
+		try {
+			if (readFileSync(this.path, "utf8") !== text) return false;
+			fsyncPath(this.path);
+		} catch (err) {
+			console.error(`gh-broker: ${this.path} could not be read back (${errMessage(err)})`);
+			return false;
+		}
+		if (!this.toldUnsynced)
+			console.error(
+				`gh-broker: the state folder ${dirname(this.path)} can't be synced (${failed.code}); give the service user read permission on it`
+			);
+		this.toldUnsynced = true;
+		return true;
 	}
 
 	/**
@@ -430,6 +416,7 @@ export class ScrubStore {
 			if (!read.ok) throw new Error("the state file is unreadable");
 			this.write(read.state, all);
 		} catch (err) {
+			if (err instanceof FolderSyncError) return console.error(`gh-broker: ${err.message}`);
 			this.logLines(`not saved (${errMessage(err)}); kept for the next flush`, lines);
 			if (lines.length === 0)
 				console.error(`gh-broker: the manual queue could not be saved (${errMessage(err)}); tried again at the next flush`);
@@ -506,31 +493,15 @@ export class ScrubStore {
 		// A scrub's archive keys its entries by the original's node id.
 		archive.issues = [...archive.issues.filter((i) => i.nodeId !== issue.nodeId), issue];
 		const text = `${JSON.stringify(archive, null, "\t")}\n`;
-		const tmp = `${path}.tmp-${process.pid}-${randomBytes(6).toString("hex")}`;
 		try {
-			const fd = openSync(tmp, "wx", 0o600);
-			try {
-				writeAllSync(fd, text);
-				fsyncSync(fd);
-			} finally {
-				closeSync(fd);
-			}
-			// Read the temp file back before it replaces the good archive: it must be exactly the
-			// text just written (older entries may be the only copy), or the good file stays and the
-			// delete never runs.
-			this.verifyArchive(tmp, text);
-			renameSync(tmp, path);
+			// The temp file is read back before it replaces the good archive: it must be exactly the text just
+			// written (older entries may be the only copy), or the good file stays and the delete never runs.
+			writeFileAtomic(path, text, {}, { folder: "must", beforeRename: (tmp) => this.verifyArchive(tmp, text) });
 			// And once more from its final place, since the delete of the original follows.
 			this.verifyArchive(path, text);
 		} catch (err) {
-			try {
-				unlinkSync(tmp);
-			} catch {
-				/* the temp file was never created */
-			}
 			throw new Error(`the chain's archive could not be saved to ${path}: ${errMessage(err)}`, { cause: err });
 		}
-		syncDir(this.archiveDir);
 	}
 
 	/** Read an archive file back from disk and require it to be exactly the text just written. */

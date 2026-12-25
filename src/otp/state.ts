@@ -31,13 +31,11 @@
  * contract has exactly one implementation (the CLI re-exports them at its old path).
  */
 
-import { closeSync, fstatSync, fsyncSync, openSync, readFileSync, renameSync, statSync, unlinkSync } from "node:fs";
-import { randomBytes } from "node:crypto";
-import { dirname } from "node:path";
+import { readFileSync, statSync } from "node:fs";
 import { DEFAULTS, describeUser as libDescribeUser, formatStatus as libFormatStatus, spendThrough } from "@cldmv/lib-otp";
 import { isAgentUser } from "../agents.ts";
 import { STEP_SECONDS } from "./totp.ts";
-import { writeAllSync } from "../write-all.ts";
+import { statSignature, writeFileAtomic } from "../write-all.ts";
 import { withLock, type LockHandle, type LockResult } from "../lock.ts";
 
 export interface HardLock {
@@ -460,7 +458,7 @@ export function formatStatus(
 function signature(path: string): string {
 	try {
 		const st = statSync(path);
-		return `${st.ino}:${st.mtimeMs}:${st.size}`;
+		return statSignature(st);
 	} catch (err) {
 		if ((err as NodeJS.ErrnoException).code === "ENOENT") return "missing";
 		return `error:${(err as NodeJS.ErrnoException).code}`;
@@ -531,48 +529,25 @@ export class OtpStateFile implements LockStateStore {
 		this.cached = { ok: true, state };
 		// Without an earlier read there is no signature yet: take the file as it stands now.
 		this.sig ??= signature(this.path);
-		const tmp = `${this.path}.tmp-${process.pid}-${randomBytes(6).toString("hex")}`;
 		let written: string;
 		try {
-			const fd = openSync(tmp, "wx", 0o600);
-			try {
-				writeAllSync(fd, `${JSON.stringify(state, null, "\t")}\n`);
-				fsyncSync(fd);
-				// The signature of this file, taken now: the rename keeps its inode and mtime. Taking it
-				// after the rename could pick up a CLI write that landed in between and treat it as ours.
-				const st = fstatSync(fd);
-				written = `${st.ino}:${st.mtimeMs}:${st.size}`;
-			} finally {
-				closeSync(fd);
-			}
-			// A process that slept past the lock's age and lost it must not write over the new holder.
-			if (this.lock?.held && !this.lock.still()) throw new Error("the lock on the state file was lost");
-			renameSync(tmp, this.path);
+			written = writeFileAtomic(
+				this.path,
+				`${JSON.stringify(state, null, "\t")}\n`,
+				{},
+				{
+					folder: "try",
+					// A process that slept past the lock's age and lost it must not write over the new holder.
+					beforeRename: () => {
+						if (this.lock?.held && !this.lock.still()) throw new Error("the lock on the state file was lost");
+					}
+				}
+			);
 		} catch (err) {
-			try {
-				unlinkSync(tmp);
-			} catch {
-				/* the temp file was never created */
-			}
 			// this.sig stays the signature of the last read: while the file is unchanged the attempted state is
 			// served, and a file that landed meanwhile (an unlock, or the one that holds the lock now) is read again.
 			throw new Error(`OTP state could not be saved to ${this.path}: ${(err as Error).message}`, { cause: err });
 		}
 		this.sig = written;
-		syncDir(dirname(this.path));
-	}
-}
-
-/** fsync the directory so the rename itself is durable. */
-function syncDir(dir: string): void {
-	try {
-		const fd = openSync(dir, "r");
-		try {
-			fsyncSync(fd);
-		} finally {
-			closeSync(fd);
-		}
-	} catch {
-		/* best-effort: the file itself is already synced and renamed into place */
 	}
 }
