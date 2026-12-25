@@ -89,11 +89,11 @@ export function readScrubFile(path: string, read: (path: string, encoding: "utf8
 	} catch (err) {
 		const code = errnoCode(err);
 		if (code === "ENOENT") return { status: "missing", state: emptyScrubState() };
-		if (code === "EACCES" || code === "EPERM") return { status: "corrupt", state: emptyScrubState(), why: errMessage(err) };
+		if (code === "EACCES" || code === "EPERM") return { status: "corrupt", state: emptyScrubState(), why: `not readable (${code})` };
 		throw err;
 	}
 	const place: Place = {};
-	let why = "unexpected shape";
+	let why = "not a state object";
 	try {
 		const state = parseScrubState(JSON.parse(text), place);
 		if (state) return { status: "ok", state };
@@ -176,6 +176,8 @@ export class ScrubStore {
 	/** The wait after a failed append, doubled each time up to an hour, and when the next try is due. */
 	private appendWait = 0;
 	private retryAt = 0;
+	/** Whether the log already says that the state file can't be read. */
+	private toldBusy = false;
 
 	constructor(path: string, now: () => number = Date.now, cooldownSeconds: number = SCRUB_DEFAULTS.cooldownSeconds) {
 		this.path = path;
@@ -199,6 +201,14 @@ export class ScrubStore {
 		return read;
 	}
 
+	/** A read that failed this time. The log says it once, until a read works again. */
+	private busy(code: string): StoreRead {
+		if (!this.toldBusy)
+			console.error(`gh-broker: scrub state file ${this.path} could not be read (${code}); scrub calls are refused while it can't be`);
+		this.toldBusy = true;
+		return { ok: false, since: new Date(this.now()).toISOString(), busy: code };
+	}
+
 	private load(sig: string): StoreRead {
 		if (sig === "missing") {
 			// A fresh store starts its cooldown at creation (design #291 §3b): it is recorded
@@ -210,10 +220,11 @@ export class ScrubStore {
 		try {
 			reading = readScrubFile(this.path);
 		} catch (err) {
-			return { ok: false, since: new Date(this.now()).toISOString(), busy: errnoCode(err) ?? errMessage(err) };
+			return this.busy(errnoCode(err) ?? errMessage(err));
 		}
 		// Gone since the look above: moved aside just now. The next read sees what is there then.
-		if (reading.status === "missing") return { ok: false, since: new Date(this.now()).toISOString(), busy: "ENOENT" };
+		if (reading.status === "missing") return this.busy("ENOENT");
+		this.toldBusy = false;
 		const { state, why } = reading;
 		if (reading.status === "ok") {
 			this.highWater = Math.max(this.highWater, state.clockFloorMs);
