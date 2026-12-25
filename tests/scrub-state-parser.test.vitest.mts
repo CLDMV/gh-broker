@@ -325,4 +325,43 @@ describe("a read that fails", () => {
 			"scrub: its state file could not be read just now (EIO). This call's result was not saved. If it had already sent something to GitHub, that stands; look at session_status before trying again."
 		);
 	});
+
+	it("is logged again after the file was moved away", () => {
+		const path = saved(file());
+		const store = new ScrubStore(path);
+		fault.read = path;
+		store.read();
+		rmSync(path);
+		expect(store.read().ok).toBe(true);
+		writeFileSync(path, JSON.stringify(file()));
+		fault.read = path;
+		store.read();
+		expect(lines()).toHaveLength(2);
+	});
+
+	it("refuses a guarded write without advising a reset, and lets the next one pass", async () => {
+		const path = saved(file());
+		const service = new ScrubService(new ScrubStore(path));
+		const write = (): Promise<string | null> => service.guardWrite("create_repository", { name: "unrelated" });
+		fault.read = path;
+		expect(await write()).toBe("scrub guard: its state file could not be read just now (EIO). Nothing was run; try again.");
+		expect(await write()).toBeNull();
+	});
+
+	it("says for a file that is malformed after GitHub did the work that the result was not saved", async () => {
+		const h = harness({ chains: [chainFixture()] });
+		let looks = 0;
+		h.github.allIssues = vi.fn(async () => (looks++ === 0 ? { count: 1, lowest: 4 } : { count: 0, lowest: undefined }));
+		h.github.transferIssueToHolding = vi.fn(async () => {
+			writeFileSync(h.statePath, "{");
+			return { nodeId: "n", number: 4 };
+		});
+		const message = await h.call({ action: "issue_transfer_out", scrubToken: "tok-1" }).then(
+			() => "ran",
+			(err: Error) => err.message
+		);
+		expect(message).toContain("This call's result was not saved. If it had already sent something to GitHub, that stands.");
+		expect(message).toContain("sudo gh-broker scrub reset");
+		expect(message).not.toContain("Nothing was run");
+	});
 });
