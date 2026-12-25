@@ -211,6 +211,7 @@ export class ScrubStore {
 
 	private load(sig: string): StoreRead {
 		if (sig === "missing") {
+			this.toldBusy = false;
 			// A fresh store starts its cooldown at creation (design #291 §3b): it is recorded
 			// here and persisted by the first write, so no reservation can start inside it.
 			const now = this.now();
