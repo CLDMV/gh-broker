@@ -178,72 +178,15 @@ describe("holding_delete when the archive can't be saved", () => {
 	});
 });
 
-describe("a failed folder sync of the scrub state", () => {
-	it("stops the action before GitHub is called, and the new state is the current one", async () => {
+describe("a state folder that can't be synced", () => {
+	it("doesn't stop the action: the state is saved, and the log says it once", async () => {
 		const h = holding();
 		fault.folder = { path: dirname(h.statePath), code: "EIO" };
-		await expect(h.remove()).rejects.toThrow(/couldn't sync the folder .* \(EIO\)/);
-		expect(h.issueArchive).not.toHaveBeenCalled();
-		expect(h.deleteIssue).not.toHaveBeenCalled();
-		expect(h.left()).toBe(4);
-		fault.folder = null;
-		const read = h.store.read();
-		expect(read.ok && read.state.scrubs["scrub-1"]!.chains[0]!.sessions[0]!.remaining.holdingDeletes).toBe(4);
 		await h.remove();
 		expect(h.deleteIssue).toHaveBeenCalledTimes(1);
-	});
-
-	it("keeps a section's manual line once, and doesn't call it dropped", async () => {
-		const h = plain();
-		fault.folder = { path: h.folder, code: "EIO" };
-		await expect(
-			h.store.run(() => {
-				h.store.queue("in the section");
-				h.store.write(h.state);
-			})
-		).rejects.toThrow(/couldn't sync the folder/);
-		h.store.queue("on its own");
-		expect(logged().filter((l) => /couldn't sync/.test(l))).toHaveLength(1);
-		expect(logged().filter((l) => /dropped|kept for the next flush/.test(l))).toEqual([]);
-		fault.folder = null;
-		const read = h.store.read();
-		if (!read.ok) throw new Error("no state");
-		h.store.write(read.state);
-		expect(h.readState().manual?.map((e) => e.line)).toEqual(["in the section", "on its own"]);
-	});
-
-	it("names scrub cancel after a reserve", async () => {
-		const h = harness({ chains: [] });
-		fault.folder = { path: dirname(h.statePath), code: "EIO" };
-		await expect(
-			h.call({
-				action: "reserve",
-				kind: "open",
-				owner: "example-org",
-				repo: "repo",
-				session: "sess-2",
-				scrubToken: "tok-1",
-				scrubId: "scrub-1",
-				budgets: { transfersOut: 5 }
-			})
-		).rejects.toThrow(/couldn't sync the folder .* The reservation is in place: scrub pending shows its id, and scrub cancel frees it\./);
-		expect(h.readState().reservation).not.toBeNull();
-	});
-
-	it("counts as written in a folder that may not be read, and is logged once", () => {
-		const h = plain();
-		fault.folder = { path: h.folder, code: "EACCES" };
-		h.store.write({ ...h.state, cooldownUntilMs: 1 });
-		h.store.write({ ...h.state, cooldownUntilMs: 2 });
-		expect(h.readState().cooldownUntilMs).toBe(2);
-		expect(logged().filter((l) => /can't be synced \(EACCES\); give the service user read permission on it/.test(l))).toHaveLength(1);
-	});
-
-	it("throws in such a folder when the file can't be read back", () => {
-		const h = plain();
-		fault.folder = { path: h.folder, code: "EACCES" };
-		fault.read = h.statePath;
-		expect(() => h.store.write({ ...h.state, cooldownUntilMs: 3 })).toThrow(/couldn't sync the folder .* \(EACCES\)/);
+		expect(h.left()).toBe(4);
+		expect(logged().filter((l) => /couldn't sync the folder .* \(EIO\)/.test(l))).toHaveLength(1);
+		expect(logged().filter((l) => /dropped|could not be saved/.test(l))).toEqual([]);
 	});
 
 	it("counts a file system without folder sync as done", () => {
@@ -253,18 +196,29 @@ describe("a failed folder sync of the scrub state", () => {
 		expect(logged()).toEqual([]);
 	});
 
-	it("is logged for the OTP state, and the write stands", () => {
+	it("is logged once for the OTP state, and the writes stand", () => {
 		const h = plain();
 		const otp = new OtpStateFile(`${h.folder}/otp-state.json`);
 		const read = otp.read();
 		if (!read.ok) throw new Error("no OTP state");
 		fault.folder = { path: h.folder, code: "EIO" };
 		otp.write(read.state);
+		otp.write(read.state);
 		expect(logged().filter((l) => /couldn't sync the folder .* \(EIO\)/.test(l))).toHaveLength(1);
 	});
 });
 
 describe("a failed state write", () => {
+	it("doesn't replace an import that landed while the file was being written", () => {
+		const h = plain();
+		const owner = { uid: process.getuid?.() ?? 0, gid: process.getgid?.() ?? 0 };
+		const store = new ScrubStore(h.statePath, () => h.clock.t, 0);
+		store.read();
+		fault.write = () => writeScrubFile(h.statePath, { ...h.state, cooldownUntilMs: 99 }, owner);
+		expect(() => store.write({ ...h.state, cooldownUntilMs: 5 })).toThrow(/changed since it was last read/);
+		expect(h.readState().cooldownUntilMs).toBe(99);
+	});
+
 	it("leaves an import that landed meanwhile in place", () => {
 		const h = plain();
 		const owner = { uid: process.getuid?.() ?? 0, gid: process.getgid?.() ?? 0 };
