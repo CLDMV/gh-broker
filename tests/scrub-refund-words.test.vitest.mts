@@ -16,7 +16,7 @@
 /** Every action that refunds says so after GitHub's error, and says it when the refund can't be saved (issue #401). */
 
 import { afterAll, describe, expect, it, vi } from "vitest";
-import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { ScrubService } from "../src/scrub/service.ts";
 import { ScrubStore, readScrubFile } from "../src/scrub/store.ts";
@@ -235,6 +235,7 @@ function harness(seed: ScrubState) {
 		dispatchWorkflow: vi.fn(async () => ({ runId: 9 })),
 		npmProvenance: vi.fn(async () => ({ provenance: false, packages: [] })),
 		setLabels: vi.fn(async () => {}),
+		setIssueBody: vi.fn(async () => {}),
 		issueBody: vi.fn(async () => "b"),
 		listRulesets: vi.fn(async () => []),
 		branchProtection: vi.fn(async () => null)
@@ -377,7 +378,9 @@ const rows: Array<[string, () => ChainRecord, Record<string, unknown>, string]> 
 	["holding_delete", () => recreated({ movedOut: landed("rebuilt-pending") }), { node: "node-1" }, "issueArchive"],
 	["relink", () => recreated({ movedOut: landed("transferred-back") }), { original: 1, field: "labels", value: "bug" }, "setLabels"],
 	["secret_access", () => recreated({ phase: "walked", snapshot: withSecrets(["S"]) }), {}, "grantOrgSecretRepo"],
-	["dispatch", () => recreated({ phase: "walked" }), { entry: "build.yml" }, "dispatchWorkflow"]
+	["dispatch", () => recreated({ phase: "walked" }), { entry: "build.yml" }, "dispatchWorkflow"],
+	["issue_edit", () => recreated({ phase: "walked", movedOut: landed("transferred-back") }), { issue: 1, body: "b" }, "setIssueBody"],
+	["repo_create", () => recreated({ phase: "deleted", newId: null, create: { attempted: null, confirmed: null } }), {}, "repoCreate"]
 ];
 
 const start = (action: string, chain: () => ChainRecord): Harness => {
@@ -402,11 +405,11 @@ describe("a refund after GitHub refused", () => {
 	});
 
 	it.each(rows.filter(([a]) => ["issue_transfer_back", "issue_rebuild", "placeholder_create"].includes(a)))(
-		"%s says that the claim is still held",
+		"%s says that the claim was not released",
 		async (action, chain, args, method) => {
 			const h = start(action, chain);
 			refuse(h, method, true);
-			expect(await run(h, action, args)).toMatch(/the chain's claim could not be released and stays held \(ENOSPC: full\)/);
+			expect(await run(h, action, args)).toMatch(/the chain's claim was not released \(ENOSPC: full\)/);
 			expect(h.chain().claim).not.toBeNull();
 		}
 	);
@@ -438,7 +441,9 @@ describe("a refund after GitHub refused", () => {
 			fillDisk(h);
 			throw Object.assign(new Error("name taken"), { status: 422 });
 		});
-		expect(await run(h, "repo_create", {})).toMatch(/retry repo_create; the refund could not be saved \(ENOSPC: full\)/);
+		expect(await run(h, "repo_create", {})).toMatch(
+			/retry repo_create; the create was refused \(the name exists\), and the refund could not be saved \(ENOSPC: full\)/
+		);
 	});
 
 	it("nothing is called refunded when the session is no longer in the chain", async () => {
@@ -449,8 +454,47 @@ describe("a refund after GitHub refused", () => {
 			h.write({ ...state, scrubs: { "scrub-1": { ...scrub, chains: scrub.chains.map((c) => ({ ...c, sessions: [] })) } } });
 			throw limited();
 		});
-		expect(await run(h, "settings_snapshot", {})).toMatch(
-			/the op is not refunded and nothing was saved: its session is no longer in the chain$/
+		expect(await run(h, "settings_snapshot", {})).toMatch(/the op is not refunded: its session is no longer in the chain$/);
+	});
+
+	/** GitHub refuses `method` from the `after`th call on, once `first` has changed something under the call. */
+	const refuseAfter = (h: Harness, method: string, after: number, first: () => void): void => {
+		refuse(h, method, false, after);
+		const mock = (h.mocks as unknown as Record<string, ReturnType<typeof vi.fn>>)[method]!;
+		const refusing = mock.getMockImplementation() as (...args: unknown[]) => unknown;
+		let calls = 0;
+		mock.mockImplementation(async (...args: unknown[]) => {
+			if (calls++ >= after) first();
+			return refusing(...args);
+		});
+	};
+
+	it("keeps GitHub's error for a claim when the state file can't be read", async () => {
+		const h = harness(stateOf([recreated({ movedOut: inHolding })]));
+		refuseAfter(h, "transferNode", 0, () => writeFileSync(h.statePath, "{"));
+		expect(await run(h, "issue_transfer_back", { originalNumber: 1 })).toMatch(
+			/rate limit.*the refund could not be saved \(the state file is unreadable\).*the chain's claim was not released \(the state file is unreadable\)/
 		);
+	});
+
+	it("keeps GitHub's error for a partial save when the state file can't be read", async () => {
+		const h = harness(stateOf([recreated({ phase: "walked", snapshot: withSecrets(["S", "T"]) })]));
+		refuseAfter(h, "grantOrgSecretRepo", 1, () => writeFileSync(h.statePath, "{"));
+		expect(await run(h, "secret_access", {})).toMatch(
+			/rate limit.*the refund could not be saved \(the state file is unreadable\).*the re-grants so far could not be recorded \(the state file is unreadable\)/
+		);
+	});
+
+	it("doesn't call a partial save unsaved when the session is gone", async () => {
+		const h = harness(stateOf([recreated({ phase: "walked", snapshot: withSecrets(["S", "T"]) })]));
+		refuseAfter(h, "grantOrgSecretRepo", 1, () => {
+			const state = h.readState();
+			const scrub = state.scrubs["scrub-1"]!;
+			h.write({ ...state, scrubs: { "scrub-1": { ...scrub, chains: scrub.chains.map((c) => ({ ...c, sessions: [] })) } } });
+		});
+		expect(await run(h, "secret_access", {})).toMatch(
+			/the re-grants so far are recorded, and the op is not refunded: its session is no longer in the chain$/
+		);
+		expect(h.chain().secretAccess?.done).toHaveLength(1);
 	});
 });
