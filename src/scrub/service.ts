@@ -41,7 +41,7 @@ import { OtpRefusal, type Caller, type OtpAudit } from "../types.ts";
 import type { ScrubAudit, ScrubCallOutcome, ScrubVerbs } from "../router-core.ts";
 import type { ScrubDispatchEntry } from "../core/types.ts";
 import { SCRUB_ACTIONS, SCRUB_ACTION_ARG, SCRUB_ACTION_NAMES, SCRUB_BUDGETS, SCRUB_TOOL } from "../core/verbs/scrub/actions.ts";
-import type { ScrubStore } from "./store.ts";
+import { busyReading, type ScrubStore } from "./store.ts";
 import type { ScrubRepoIds } from "./setup.ts";
 import {
 	effectiveNow,
@@ -194,6 +194,12 @@ function recordItemFailure(
 ): void {
 	const status = errStatus(err);
 	failed.push({ item, status: typeof status === "number" ? status : 0 });
+}
+
+/** The refusal for a state that stopped being readable during a call: a read that failed once never advises a reset. */
+function becameUnreadable(read: { busy?: string }, done: "run" | "drawn"): string {
+	if (read.busy !== undefined) return `scrub: ${busyReading(read.busy)}. Nothing was ${done}; try again.`;
+	return `scrub's state file became unreadable: ask the user to run "sudo gh-broker scrub reset". Nothing was ${done}.`;
 }
 
 /** A mapping failure (a snapshot field that cannot be read or mapped onto the API's
@@ -520,6 +526,7 @@ export class ScrubService implements ScrubVerbs {
 		// actions refuse while it is unusable (design #291 §3a: fails closed for scrub only).
 		const read = this.store.read();
 		if (!read.ok) {
+			if (read.busy !== undefined) throw new Error(`scrub is unavailable: ${busyReading(read.busy)}. Nothing was run; try again.`);
 			throw new Error(
 				`scrub is unavailable: its state file (${this.store.path}) is unreadable or corrupt. Ask the user to run "sudo gh-broker scrub reset" on the host, or "sudo gh-broker scrub import <file>" to restore the old state. Nothing was run.`
 			);
@@ -722,8 +729,7 @@ export class ScrubService implements ScrubVerbs {
 	/** A usable state, re-read inside the section; the dispatcher checked it, so this fails closed only on a race. */
 	private mustRead(): ScrubState {
 		const read = this.store.read();
-		if (!read.ok)
-			throw new ScrubRefusal(`scrub's state file became unreadable: ask the user to run "sudo gh-broker scrub reset". Nothing was run.`);
+		if (!read.ok) throw new ScrubRefusal(becameUnreadable(read, "run"));
 		return read.state;
 	}
 
@@ -2119,7 +2125,7 @@ export class ScrubService implements ScrubVerbs {
 		const tokenHash = hashToken(token);
 		const pre = this.store.read();
 		if (!pre.ok)
-			throw new ScrubRefusal('scrub\'s state file became unreadable: ask the user to run "sudo gh-broker scrub reset". Nothing was run.', {
+			throw new ScrubRefusal(becameUnreadable(pre, "run"), {
 				scrub: { action }
 			});
 		const r = pre.state.reservation;
@@ -2485,12 +2491,9 @@ export class ScrubService implements ScrubVerbs {
 		const fullName = `${owner}/${repo}`;
 		const pre = this.store.read();
 		if (!pre.ok)
-			throw new ScrubRefusal(
-				'scrub\'s state file became unreadable: ask the user to run "sudo gh-broker scrub reset". Nothing was drawn.',
-				{
-					scrub: { action }
-				}
-			);
+			throw new ScrubRefusal(becameUnreadable(pre, "drawn"), {
+				scrub: { action }
+			});
 		const preNow = this.effectiveNow(pre.state);
 		const grant = pre.state.grants.find((g) => g.grantId === grantId);
 		const context: ScrubAudit = grant ? { action, scrubId: grant.scrubId, session: grant.session, target: `grant ${grantId}` } : { action };
@@ -3628,7 +3631,7 @@ export class ScrubService implements ScrubVerbs {
 		// identified the pending reservation, so it cannot be a legitimate retry either.
 		const pre = this.store.read();
 		if (!pre.ok)
-			throw new ScrubRefusal('scrub\'s state file became unreadable: ask the user to run "sudo gh-broker scrub reset". Nothing was run.', {
+			throw new ScrubRefusal(becameUnreadable(pre, "run"), {
 				scrub: { action: "session_open" }
 			});
 		const r = pre.state.reservation;
@@ -4045,7 +4048,7 @@ export class ScrubService implements ScrubVerbs {
 		if (this.refusedLook) throw this.refusedLook.error;
 		const pre = this.store.read();
 		if (!pre.ok)
-			throw new ScrubRefusal('scrub\'s state file became unreadable: ask the user to run "sudo gh-broker scrub reset". Nothing was run.', {
+			throw new ScrubRefusal(becameUnreadable(pre, "run"), {
 				scrub: { action }
 			});
 		const state = pre.state;
@@ -5725,7 +5728,7 @@ export class ScrubService implements ScrubVerbs {
 		const tokenHash = hashToken(token);
 		const pre = this.store.read();
 		if (!pre.ok)
-			throw new ScrubRefusal('scrub\'s state file became unreadable: ask the user to run "sudo gh-broker scrub reset". Nothing was run.', {
+			throw new ScrubRefusal(becameUnreadable(pre, "run"), {
 				scrub: { action }
 			});
 		const r = pre.state.reservation;
@@ -5993,7 +5996,7 @@ export class ScrubService implements ScrubVerbs {
 		const tokenHash = hashToken(token);
 		const pre = this.store.read();
 		if (!pre.ok)
-			throw new ScrubRefusal('scrub\'s state file became unreadable: ask the user to run "sudo gh-broker scrub reset". Nothing was run.', {
+			throw new ScrubRefusal(becameUnreadable(pre, "run"), {
 				scrub: { action }
 			});
 		const r = pre.state.reservation;
@@ -6141,7 +6144,7 @@ export class ScrubService implements ScrubVerbs {
 		const tokenHash = hashToken(token);
 		const pre = this.store.read();
 		if (!pre.ok)
-			throw new ScrubRefusal('scrub\'s state file became unreadable: ask the user to run "sudo gh-broker scrub reset". Nothing was run.', {
+			throw new ScrubRefusal(becameUnreadable(pre, "run"), {
 				scrub: { action }
 			});
 		const now = this.effectiveNow(pre.state);
@@ -9767,7 +9770,7 @@ export class ScrubService implements ScrubVerbs {
 		const tokenHash = hashToken(token);
 		const pre = this.store.read();
 		if (!pre.ok)
-			throw new ScrubRefusal('scrub\'s state file became unreadable: ask the user to run "sudo gh-broker scrub reset". Nothing was run.', {
+			throw new ScrubRefusal(becameUnreadable(pre, "run"), {
 				scrub: { action }
 			});
 		const scrub = Object.values(pre.state.scrubs).find((s) => s.tokenHash === tokenHash);

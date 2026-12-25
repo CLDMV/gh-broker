@@ -896,7 +896,7 @@ function importStore(config: ConfigLayer, rest: string[], d: ScrubDeps): number 
 	const reading = d.readStore(from);
 	if (reading.status === "missing") throw new Error(`${from} does not exist`);
 	if (reading.status === "corrupt")
-		throw new Error(`${from} is not a valid scrub state file; import refuses it (reset starts fresh instead)`);
+		throw new Error(`${from} is not a valid scrub state file; import refuses it (reset starts fresh instead). It is ${reading.why}.`);
 	const { aside, expected } = replaceStore(d, path, seen, now);
 	// The imported grants were bound to connections that no longer exist (design #291
 	// §3c): every live grant is revoked on import, the same way a restart ends them.

@@ -51,6 +51,7 @@ import {
 	effectiveNow,
 	emptyScrubState,
 	parseScrubState,
+	type Place,
 	type ArchiveIdentity,
 	type ArchivedIssue,
 	type ChainArchive,
@@ -67,10 +68,13 @@ export const ARCHIVE_DIR = "archive";
 export const SCRUB_RETENTION_MS = 30 * 24 * 60 * 60 * 1000;
 
 /** What a read returns: the state, or a marker that the file is unusable. */
-export type StoreRead = { ok: true; state: ScrubState } | { ok: false; since: string };
+export type StoreRead = { ok: true; state: ScrubState } | { ok: false; since: string; busy?: string };
+
+/** The words for a file that couldn't be read this time, which says nothing about what is in it. */
+export const busyReading = (code: string): string => `its state file could not be read just now (${code})`;
 
 /** How a store file stands for the CLI: ok (parses), missing, or corrupt (refused). */
-export type ScrubFileReading = { status: "ok" | "missing" | "corrupt"; state: ScrubState };
+export type ScrubFileReading = { status: "ok" | "missing" | "corrupt"; state: ScrubState; why?: string };
 
 /**
  * Read a store file. A missing file is the empty state; an unparseable one is "corrupt" —
@@ -85,17 +89,18 @@ export function readScrubFile(path: string, read: (path: string, encoding: "utf8
 	} catch (err) {
 		const code = errnoCode(err);
 		if (code === "ENOENT") return { status: "missing", state: emptyScrubState() };
-		if (code === "EACCES" || code === "EPERM") return { status: "corrupt", state: emptyScrubState() };
+		if (code === "EACCES" || code === "EPERM") return { status: "corrupt", state: emptyScrubState(), why: errMessage(err) };
 		throw err;
 	}
+	const place: Place = {};
+	let why = "unexpected shape";
 	try {
-		const parsed = JSON.parse(text);
-		const state = parseScrubState(parsed);
+		const state = parseScrubState(JSON.parse(text), place);
 		if (state) return { status: "ok", state };
 	} catch {
-		// falls through to corrupt
+		why = "not JSON"; // the parser's own message quotes the file
 	}
-	return { status: "corrupt", state: emptyScrubState() };
+	return { status: "corrupt", state: emptyScrubState(), why: place.at ? `malformed at ${place.at}` : why };
 }
 
 /** Identity of one version of the file on disk; any change means re-read. */
@@ -187,8 +192,11 @@ export class ScrubStore {
 		const sig = signature(this.path);
 		if (this.cached && sig === this.sig) return this.cached;
 		this.sig = sig;
-		this.cached = this.load(sig);
-		return this.cached;
+		const read = this.load(sig);
+		this.cached = read;
+		// Not remembered: the next call reads again, and nothing is written over a file that wasn't read.
+		if (!read.ok && read.busy !== undefined) this.cached = this.sig = undefined;
+		return read;
 	}
 
 	private load(sig: string): StoreRead {
@@ -198,14 +206,16 @@ export class ScrubStore {
 			const now = this.now();
 			return { ok: true, state: { ...emptyScrubState(now), cooldownUntilMs: now + this.cooldownSeconds * 1000 } };
 		}
-		let state: ScrubState | undefined;
-		let why = "unexpected shape";
+		let reading: ScrubFileReading;
 		try {
-			state = parseScrubState(JSON.parse(readFileSync(this.path, "utf8")));
+			reading = readScrubFile(this.path);
 		} catch (err) {
-			why = errMessage(err);
+			return { ok: false, since: new Date(this.now()).toISOString(), busy: errnoCode(err) ?? errMessage(err) };
 		}
-		if (state) {
+		// Gone since the look above: moved aside just now. The next read sees what is there then.
+		if (reading.status === "missing") return { ok: false, since: new Date(this.now()).toISOString(), busy: "ENOENT" };
+		const { state, why } = reading;
+		if (reading.status === "ok") {
 			this.highWater = Math.max(this.highWater, state.clockFloorMs);
 			this.entries = state.manual ?? [];
 			return { ok: true, state };
