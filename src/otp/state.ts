@@ -35,7 +35,7 @@ import { readFileSync, statSync } from "node:fs";
 import { DEFAULTS, describeUser as libDescribeUser, formatStatus as libFormatStatus, spendThrough } from "@cldmv/lib-otp";
 import { isAgentUser } from "../agents.ts";
 import { STEP_SECONDS } from "./totp.ts";
-import { statSignature, writeFileAtomic } from "../write-all.ts";
+import { statSignature, warnOnce, writeFileAtomic } from "../write-all.ts";
 import { withLock, type LockHandle, type LockResult } from "../lock.ts";
 
 export interface HardLock {
@@ -537,6 +537,7 @@ export class OtpStateFile implements LockStateStore {
 				{},
 				{
 					folder: "try",
+					warn: warnOnce,
 					// A process that slept past the lock's age and lost it must not write over the new holder.
 					beforeRename: () => {
 						if (this.lock?.held && !this.lock.still()) throw new Error("the lock on the state file was lost");

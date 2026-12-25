@@ -33,7 +33,7 @@ import { createHash, randomBytes } from "node:crypto";
 import { basename, dirname, join } from "node:path";
 import { SCRUB_DEFAULTS } from "../core/config.ts";
 import { appendManualLine } from "../append-owned.ts";
-import { FolderSyncError, fsyncPath, statSignature, writeFileAtomic } from "../write-all.ts";
+import { statSignature, warnOnce, writeFileAtomic } from "../write-all.ts";
 import { isThere, listIfThere } from "../cli/exists.ts";
 import {
 	effectiveNow,
@@ -204,8 +204,6 @@ export class ScrubStore {
 	private retryAt = 0;
 	/** Whether the log already says that the state file can't be read. */
 	private toldBusy = false;
-	/** Whether the log already says that the state folder can't be synced. */
-	private toldUnsynced = false;
 
 	constructor(path: string, now: () => number = Date.now, cooldownSeconds: number = SCRUB_DEFAULTS.cooldownSeconds) {
 		this.path = path;
@@ -323,19 +321,13 @@ export class ScrubStore {
 			this.writeState(state, mine);
 		} catch (err) {
 			// The section's own lines go with a refused write; their text is logged. Lines handed in are the caller's to keep.
-			// After a failed folder sync the lines are in the state file.
-			if (own && !(err instanceof FolderSyncError)) this.logLines("dropped with the write that was refused", mine);
+			if (own) this.logLines("dropped with the write that was refused", mine);
 			throw err;
 		}
 	}
 
 	private writeState(state: ScrubState, lines: ManualEntry[]): void {
-		if (signature(this.path) !== this.sig) {
-			this.cached = undefined;
-			throw new Error(
-				`scrub state at ${this.path} changed since it was last read (a reset or import landed); nothing was written, re-read and retry`
-			);
-		}
+		this.requireUnchanged();
 		// The state as it stood before this write: a failed write restores it, so no unsaved
 		// state is ever visible through read() (the file is unchanged — the rename either
 		// landed, or nothing else moved).
@@ -353,41 +345,25 @@ export class ScrubStore {
 		this.cached = { ok: true, state: stamped };
 		const text = `${JSON.stringify(stamped, null, "\t")}\n`;
 		let written: string;
-		let unsynced: FolderSyncError | undefined;
 		try {
-			written = writeFileAtomic(this.path, text, {}, { folder: "must" });
+			written = writeFileAtomic(this.path, text, {}, { folder: "try", warn: warnOnce, beforeRename: () => this.requireUnchanged() });
 		} catch (err) {
-			if (!(err instanceof FolderSyncError)) {
-				// The old signature stays: a file that landed during the write is read again, never written over.
-				this.cached = previous;
-				throw new Error(`scrub state could not be saved to ${this.path}: ${errMessage(err)}`, { cause: err });
-			}
-			// The new state is in place, and stays the current one.
-			written = err.signature;
-			if (!this.readBack(err, text)) unsynced = err;
+			// The old signature stays: a file that landed during the write is read again, never written over.
+			this.cached = previous;
+			throw new Error(`scrub state could not be saved to ${this.path}: ${errMessage(err)}`, { cause: err });
 		}
 		this.sig = written;
 		this.entries = manual;
 		this.appended.clear(); // the ones in manual.md are out of the state now
-		if (unsynced) throw unsynced;
 	}
 
-	/** A folder that may be written but not read can't be synced: the file is then read back under its name and synced again. */
-	private readBack(failed: FolderSyncError, text: string): boolean {
-		if (failed.code !== "EACCES" && failed.code !== "EPERM") return false;
-		try {
-			if (readFileSync(this.path, "utf8") !== text) return false;
-			fsyncPath(this.path);
-		} catch (err) {
-			console.error(`gh-broker: ${this.path} could not be read back (${errMessage(err)})`);
-			return false;
-		}
-		if (!this.toldUnsynced)
-			console.error(
-				`gh-broker: the state folder ${dirname(this.path)} can't be synced (${failed.code}); give the service user read permission on it`
-			);
-		this.toldUnsynced = true;
-		return true;
+	/** A reset or import that landed since the last read is never written over. */
+	private requireUnchanged(): void {
+		if (signature(this.path) === this.sig) return;
+		this.cached = undefined;
+		throw new Error(
+			`scrub state at ${this.path} changed since it was last read (a reset or import landed); nothing was written, re-read and retry`
+		);
 	}
 
 	/**
@@ -416,7 +392,6 @@ export class ScrubStore {
 			if (!read.ok) throw new Error("the state file is unreadable");
 			this.write(read.state, all);
 		} catch (err) {
-			if (err instanceof FolderSyncError) return console.error(`gh-broker: ${err.message}`);
 			this.logLines(`not saved (${errMessage(err)}); kept for the next flush`, lines);
 			if (lines.length === 0)
 				console.error(`gh-broker: the manual queue could not be saved (${errMessage(err)}); tried again at the next flush`);
