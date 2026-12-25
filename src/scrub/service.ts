@@ -378,11 +378,14 @@ const CANCEL_MIDWAY = "cancel came while it was being drawn";
 /** The way on after an ended session, for a call that works by a reservation. */
 const REOPEN = "a continuation session first, then reserve again";
 
-/** The way on when the registry shows a package the ack, or the list to be acked, doesn't name. */
-const ACK_AGAIN = "Reserve a new npm_ack naming every package with provenance";
-
-/** A failed batch draw halts the chain, so root's resume comes before anything else there. */
-const haltFirst = (fullName: string): string => `Root clears that halt first: sudo gh-broker scrub resume ${fullName} --after-batch`;
+/** The way on when the registry shows a package the ack, or the list to be acked, doesn't name. `haltedAt` is the
+ * repo whose chain a failed batch draw halts: root's resume comes before the reservation there. */
+const ackWayOn = (which: "an" | "a new", haltedAt?: string): string => {
+	const what = `${which} npm_ack naming every package with provenance`;
+	return haltedAt === undefined
+		? `Reserve ${what}`
+		: `Its chain is halted now: root first runs sudo gh-broker scrub resume ${haltedAt} --after-batch, then reserve ${what}`;
+};
 
 /** What the open draw reads before its compare-and-set. */
 interface OpenReads {
@@ -2721,8 +2724,13 @@ export class ScrubService implements ScrubVerbs {
 			if (unresolved.length > 0) return await bucket4(`${unresolved.length} transfer record(s) are still unresolved at ${item.name}`);
 			const issues = await drawRead("the repo's issues", () => github.allIssues(item.name));
 			if (issues.count > 0) return await bucket4(`${item.name} still has at least ${issues.count} issue(s)`);
-			const provWhy = this.provenanceRefusal(await drawRead("the npm provenance", () => github.npmProvenance(item.name)), item.name, chain);
-			if (provWhy) return await bucket4(`${provWhy}. ${haltFirst(item.name)}.`);
+			const provWhy = this.provenanceRefusal(
+				await drawRead("the npm provenance", () => github.npmProvenance(item.name)),
+				item.name,
+				chain,
+				item.name
+			);
+			if (provWhy) return await bucket4(`${provWhy}.`);
 			// M5: the coverage proof again, before the CAS writes attempted — the same list
 			// that will later read "absent" must show the repo now.
 			if (!/^[^/]+\/[^/]+$/.test(item.name)) return await bucket4(`the grant item's name is not owner/repo (${item.name})`);
@@ -2745,7 +2753,7 @@ export class ScrubService implements ScrubVerbs {
 				return await bucket4(`the chain at ${item.name} has no live session — the ack draws only into one`);
 			const provenance = await drawRead("the npm provenance", () => github.npmProvenance(item.name));
 			const leftOut = packagesLeftOut(item.packages ?? [], provenance);
-			if (leftOut.length > 0) return await bucket4(`${this.ackShortText(item.name, leftOut)} ${haltFirst(item.name)}.`);
+			if (leftOut.length > 0) return await bucket4(this.ackShortText(item.name, leftOut, item.name));
 			// Checked before the CAS: an ack that covers what the registry shows now acks nothing more.
 			if (ackCovers(chain.npmAck, provenance)) return await bucket4(`the npm ack at ${item.name} is already recorded — nothing to ack`);
 		}
@@ -4153,19 +4161,24 @@ export class ScrubService implements ScrubVerbs {
 	}
 
 	/** The refusal for an approved ack list that no longer names every package with provenance. */
-	private ackShortText(fullName: string, leftOut: string[]): string {
-		return `${fullName}'s ack list leaves out ${leftOut.join(", ")} — provenance appeared where the reserve rendered none. ${ACK_AGAIN}.`;
+	private ackShortText(fullName: string, leftOut: string[], haltedAt?: string): string {
+		return `${fullName}'s ack list leaves out ${leftOut.join(", ")} — provenance appeared where the reserve rendered none. ${ackWayOn("a new", haltedAt)}.`;
 	}
 
 	/** M3: the §5 check 5, live: re-read npm provenance at the name; a provenance-attested
 	 * repo deletes only with a recorded ack whose packages cover every live one. Returns
 	 * the refusal reason, or null to allow. */
-	private provenanceRefusal(live: { provenance: boolean; packages: string[] }, fullName: string, chain: ChainRecord): string | null {
+	private provenanceRefusal(
+		live: { provenance: boolean; packages: string[] },
+		fullName: string,
+		chain: ChainRecord,
+		haltedAt?: string
+	): string | null {
 		if (!live.provenance) return null;
 		const ack = chain.npmAck;
 		if (ackCovers(ack, live)) return null;
-		if (ack === null) return `${fullName} has npm provenance and no recorded npm_ack — ack it before the delete. ${ACK_AGAIN}`;
-		return `${fullName}'s npm ack does not cover ${packagesLeftOut(ack.packages, live).join(", ")} — packages attested after the ack need a new one. ${ACK_AGAIN}`;
+		if (ack === null) return `${fullName} has npm provenance and no recorded npm_ack. ${ackWayOn("an", haltedAt)}`;
+		return `${fullName}'s npm ack does not cover ${packagesLeftOut(ack.packages, live).join(", ")} — packages attested after the ack need a new one. ${ackWayOn("a new", haltedAt)}`;
 	}
 
 	/** M1: the ONE halt gate — the primary halt or any accumulated one halts the chain.
