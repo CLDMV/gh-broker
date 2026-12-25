@@ -120,6 +120,7 @@ function validateRefs(config: Config, read: (name: string) => string): void {
 	if (config.scrub) {
 		credName(config.scrub.credential);
 		credName(config.scrub.otpSeed);
+		if (config.scrub.packages) credName(config.scrub.packages.credential);
 	}
 }
 

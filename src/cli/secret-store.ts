@@ -161,6 +161,7 @@ export function referencedCredNames(config: ConfigLayer): string[] {
 	if (config.scrub) {
 		add(config.scrub.credential);
 		add(config.scrub.otpSeed);
+		add(config.scrub.packages?.credential);
 	}
 	for (const owner of Object.values(config.ghcr?.owners ?? {})) add(owner.credential);
 	return [...names];
@@ -169,7 +170,7 @@ export function referencedCredNames(config: ConfigLayer): string[] {
 /**
  * The referenced cred names that are OPTIONAL: the broker hides the tools that need them
  * when they aren't stored (src/availability.ts) instead of refusing to start, so the
- * installer may skip them: the npm token, the GHCR credentials and the scrub PAT. The
+ * installer may skip them: the npm token, the GHCR credentials, the scrub PAT and the packages token. The
  * owners' PATs and the App key stay required.
  */
 export function optionalCredNames(config: ConfigLayer): string[] {
@@ -179,7 +180,10 @@ export function optionalCredNames(config: ConfigLayer): string[] {
 	};
 	add(config.npm?.token);
 	for (const owner of Object.values(config.ghcr?.owners ?? {})) add(owner.credential);
-	if (config.scrub) add(config.scrub.credential);
+	if (config.scrub) {
+		add(config.scrub.credential);
+		add(config.scrub.packages?.credential);
+	}
 	return names;
 }
 
