@@ -21,6 +21,7 @@
 import { openSync, fsyncSync, closeSync, fchmodSync, fchownSync, fstatSync, lstatSync, readSync, constants } from "node:fs";
 import { dirname, join } from "node:path";
 import { writeAllSync } from "./write-all.ts";
+import { escapeText } from "./escape-text.ts";
 
 /** What the append touches on the descriptor; `fchown` is injectable for tests. */
 export interface AppendIo {
@@ -77,6 +78,11 @@ export function appendFileOwned(
 	}
 }
 
+/** One entry of manual.md: the line, escaped so that it stays one line. */
+export function manualEntry(line: string): string {
+	return `- ${escapeText(line)}\n`;
+}
+
 /**
  * Append lines to the store's manual.md (the same file the daemon writes), created 0600 and
  * owned like the state file. The owner is read from the state file with an lstat: a state file
@@ -87,10 +93,5 @@ export function appendManualLine(statePath: string, lines: string | string[], io
 	if (!st.isFile()) throw new Error(`${statePath} is not a regular file, so manual.md has no owner to follow`);
 	const list = Array.isArray(lines) ? lines : [lines];
 	if (list.length === 0) return;
-	appendFileOwned(
-		join(dirname(statePath), "manual.md"),
-		list.map((l) => `- ${l}\n`).join(""),
-		{ uid: st.uid, gid: st.gid, mode: 0o600 },
-		io
-	);
+	appendFileOwned(join(dirname(statePath), "manual.md"), list.map(manualEntry).join(""), { uid: st.uid, gid: st.gid, mode: 0o600 }, io);
 }

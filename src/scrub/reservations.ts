@@ -27,6 +27,7 @@ import { SCRUB_DEFAULTS } from "../core/config.ts";
 import { PACKAGE_NAME_MAX } from "../core/verbs/npm-registry.ts";
 import type { ChainRecord, DestructionSet, ScrubState, ScrubReservation, SessionRecord } from "./types.ts";
 import { keysOf } from "./narrow.ts";
+import { escapeText } from "../escape-text.ts";
 
 /** One step, in ms. */
 export const STEP_MS = STEP_SECONDS * 1000;
@@ -447,13 +448,9 @@ export function destructionSummary(set: DestructionSet): string {
 	return `Lost if the repo is deleted: ${read}; ${flags}.${marked}`;
 }
 
-/** Characters that can end a line, reorder text or hide it: C1 controls, line and paragraph
- * separators, zero-width and bidirectional marks and isolates. */
-const UNSAFE_CHARS = /[\u007f-\u009f\u061c\u200b-\u200f\u2028-\u202e\u2060-\u2069\ufeff]/g;
-
 /** A name in quotes, with every control, line-separator and bidirectional character written as \uXXXX. */
 function quoteName(name: string): string {
-	return JSON.stringify(name).replace(UNSAFE_CHARS, (c) => `\\u${c.charCodeAt(0).toString(16).padStart(4, "0")}`);
+	return escapeText(JSON.stringify(name));
 }
 
 /**
