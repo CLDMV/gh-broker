@@ -27,7 +27,7 @@ import { randomBytes } from "node:crypto";
 import { SCRUB_DEFAULTS } from "../core/config.ts";
 import { fileSignature, writeFileAtomic, type AtomicWriteIo } from "./otp.ts";
 import { appendManualLine, manualEntry } from "../append-owned.ts";
-import { escapeText } from "../escape-text.ts";
+import { cleanHaltText, escapeText } from "../escape-text.ts";
 import { readdirSync } from "node:fs";
 import { archiveFileName, type ScrubFileReading } from "../scrub/store.ts";
 
@@ -325,7 +325,7 @@ async function resume(rest: string[], config: ConfigLayer, d: ScrubDeps): Promis
 	const promoted = updated.halt !== null;
 	d.log(
 		promoted
-			? `resumed ${chainName}: the halt is cleared, but ${updated.halt!.reason} is still standing (the next accumulated halt is now primary)${acceptShift ? `, offset ${updated.offset}, nextNumber ${updated.nextNumber}` : ""}.`
+			? `resumed ${chainName}: the halt is cleared, but ${cleanHaltText(updated.halt!.reason)} is still standing (the next accumulated halt is now primary)${acceptShift ? `, offset ${updated.offset}, nextNumber ${updated.nextNumber}` : ""}.`
 			: `resumed ${chainName}: the halt is cleared${acceptShift ? `, offset ${updated.offset}, nextNumber ${updated.nextNumber}` : ""}.`
 	);
 	return 0;
