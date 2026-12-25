@@ -2510,6 +2510,15 @@ export class ScrubService implements ScrubVerbs {
 		// before either halt below is saved, and again in the compare-and-set.
 		const heldId = chain?.oldId ?? item.id;
 		this.checkInFlight(heldId, context);
+		/** A draw without a live session drops the item and halts the chain, so a session that went
+		 * during the reads is refused with the way on, and the item stays ready. */
+		const requireSession = (state: ScrubState, now: ChainRecord | undefined): void => {
+			if (grant.step !== "open" && now && !this.startSessionLive(state, now, now.sessions.at(-1)))
+				throw new ScrubRefusal(
+					`the chain at ${fullName} has no live session anymore — nothing was drawn and nothing was saved; the item stays ready. Open a continuation session first, while the grant is still live, then draw it again under the session name the grant was approved for ("${grant.session}"): another name revokes the whole grant, and a draw without a live session drops the item and halts the chain`,
+					{ scrub: context }
+				);
+		};
 		/** The item still ready and its chain as the first read had it: the draw decided on that. An
 		 * action that started and ended during a read leaves no entry to see, only this. */
 		const sameGround = (state: ScrubState): void => {
@@ -2518,11 +2527,13 @@ export class ScrubService implements ScrubVerbs {
 				state.scrubs[grant.scrubId]?.chains ?? [],
 				(c) => c.oldId === item.id || c.oldName.toLowerCase() === item.name.toLowerCase()
 			);
-			if (status !== "ready" || JSON.stringify(now) !== JSON.stringify(chain))
+			if (status !== "ready" || JSON.stringify(now) !== JSON.stringify(chain)) {
+				if (status === "ready") requireSession(state, now);
 				throw new ScrubRefusal(
 					`the item ${fullName} or its chain changed while this call ran — nothing was drawn and nothing was saved; draw it again if the item is still ready`,
 					{ scrub: context }
 				);
+			}
 		};
 		const identity = await github.identity(item.name);
 		const bucket3 = async (why: string, haltKind: "batch-identity" | undefined): Promise<never> => {
@@ -2776,6 +2787,8 @@ export class ScrubService implements ScrubVerbs {
 				throw new ScrubRefusal(`the chain at ${fullName} is not in moved-out — the item is not drawn`, { scrub: context });
 			this.checkInFlight(heldId, context);
 			sameGround(state);
+			// A session can run out on the clock alone during the reads, which changes no record.
+			requireSession(state, chainNow);
 			this.store.write({
 				...state,
 				grants: state.grants.map((g) =>
