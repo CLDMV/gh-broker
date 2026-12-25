@@ -101,7 +101,8 @@ export async function holdingIssueCount(
 		throw new Error(`the first ${walk.rows.length} entries of ${route} are all pull requests, so the issues cannot be counted`);
 	if (count === 0)
 		await expectNoIssues(octokit, owner, repo, { signal: opts.signal }).catch((err: Error) => {
-			throw new Error(`holding repo ${owner}/${repo}: ${err.message}`, { cause: err });
+			err.message = `holding repo ${owner}/${repo}: ${err.message}`;
+			throw err; // the same error: its status decides how long the marker clean-up waits
 		});
 	return count;
 }
