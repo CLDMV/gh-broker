@@ -27,6 +27,7 @@ import { NPM_INSTALL_COMMAND } from "./agents.ts";
 import { parseArgs } from "./install-args.ts";
 import { parseWait, type ReconnectDeps } from "./reconnect.ts";
 import type { ConfigLayer } from "./config-merge.ts";
+import { shellQuote } from "../escape-text.ts";
 
 /** The effects `gh-broker upgrade` uses (the reconnect effects for its last step, plus its own). */
 export interface UpgradeDeps extends ReconnectDeps {
@@ -145,9 +146,6 @@ export interface UpgradeStep {
 	command: string;
 }
 
-/** Quote one argument for a shell command line (bare when it needs no quoting). */
-export const shellQuote = (arg: string): string => (/^[A-Za-z0-9_@%+=:,./-]+$/.test(arg) ? arg : `'${arg.replace(/'/g, `'\\''`)}'`);
-
 /**
  * The steps `upgrade` runs, in order: npm install, the new binary's install, reconnect (unless
  * `reconnect` is false). The commands are also what the failure report tells the operator to run.
@@ -262,3 +260,5 @@ export function upgradeCommand(rest: string[], config: ConfigLayer, d: UpgradeDe
 	);
 	return 0;
 }
+
+export { shellQuote };

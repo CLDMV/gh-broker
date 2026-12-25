@@ -51,6 +51,7 @@ import {
 	type BatchRevocation,
 	type ChainPhase,
 	type ChainRecord,
+	type RestoreFailure,
 	type ChainSnapshot,
 	type DestructionSet,
 	type ScrubRecord,
@@ -97,6 +98,7 @@ import {
 } from "./reservations.ts";
 import { PACKAGE_NAME_MAX } from "../core/verbs/npm-registry.ts";
 import { answerStatus, errMessage, errStatus, isRecord, isRecordArray } from "./narrow.ts";
+import { shellQuote } from "../escape-text.ts";
 
 /**
  * A refusal the scrub dispatcher produced. `scrub` carries the audit context (design #291
@@ -186,18 +188,14 @@ const NODE_ID_TOOLS = new Set(["minimize_comment", "resolve_review_thread", "rep
 
 /** Record one restore item's failure (finding: deadlocks): any failed item is recorded
  * with its status, so it can be retried — or waived when it is a 404 or 422. */
-function recordItemFailure(
-	failed: Array<{ item: string; status: number; kind?: "mapping" | "protected-env" }>,
-	item: string,
-	err: unknown
-): void {
+function recordItemFailure(failed: RestoreFailure[], item: string, err: unknown): void {
 	const status = errStatus(err);
 	failed.push({ item, status: typeof status === "number" ? status : 0 });
 }
 
 /** A mapping failure (a snapshot field that cannot be read or mapped onto the API's
  * shape): ROOT-waivable, never the agent's — the agent must not waive away access. */
-function recordMappingFailure(failed: Array<{ item: string; status: number; kind?: "mapping" | "protected-env" }>, item: string): void {
+function recordMappingFailure(failed: RestoreFailure[], item: string): void {
 	failed.push({ item, status: 0, kind: "mapping" });
 }
 
@@ -308,7 +306,91 @@ function actionsSettled(chain: ChainRecord): boolean {
 	if ((chain.restoreKinds.actions ?? []).includes("actions")) return true;
 	// A failed switch back off leaves Actions on: waiving the item does not settle it while that is recorded.
 	if ((chain.restoreFailures.actions ?? []).some((f) => f.item === "actions:off")) return false;
+	return actionsWaived(chain);
+}
+
+function actionsWaived(chain: ChainRecord): boolean {
 	return (chain.waivedItems.actions ?? []).some((w) => w.item === "actions");
+}
+
+/** The kinds that give someone or something access to the repo. */
+const ACCESS_KINDS = ["meta", "features", "merge", "custom_properties", "variables", "environments", "webhooks", "collaborators", "teams"];
+
+/** The snapshot environments that have protection rules: access control, which only root may leave unapplied. */
+function protectedEnvironments(chain: ChainRecord): string[] {
+	return snapshotRows("environments", chain.snapshot?.kinds.environments)
+		.filter((e) => Array.isArray(asRecord(e.detail)?.protection_rules) && (asRecord(e.detail)?.protection_rules as unknown[]).length > 0)
+		.map((e) => String(e.name ?? ""));
+}
+
+const actionsSettings = (fullName: string): string => `https://github.com/${fullName}/settings/actions`;
+
+/** The org secrets and variables `secret_access` has nothing left to do for: granted, gone or waived. */
+function settledSecrets(chain: ChainRecord): Set<string> {
+	const done = (chain.secretAccess?.done ?? []).map((d) => `${d.kind}:${d.name}`);
+	return new Set([...done, ...(chain.waivedItems.secret_access ?? []).map((w) => w.item)]);
+}
+
+/** Who may waive what, for restore_waive and for root's waive: why this caller may not waive the item, or undefined. */
+export function waiveRefusal(chain: ChainRecord, kind: string, item: string, by: "agent" | "root"): string | undefined {
+	const what = `"${item}" under ${kind}`;
+	const words = ["sudo", "gh-broker", "scrub", "waive", chain.oldName, kind, item].map(shellQuote).join(" ");
+	const run = `"${words} --reason <text>"`;
+	if (item === "actions:off") return `${what} can't be waived: it records that Actions could not be switched back off`;
+	if (by === "agent" && kind === "environments" && protectedEnvironments(chain).includes(item))
+		return `"${item}" is a protected environment (the snapshot's protection rules are access control) — waiving it needs ROOT: ${run}`;
+	const seen = (chain.restoreFailures[kind] ?? []).find((f) => f.item === item);
+	if (!seen)
+		return by === "root"
+			? `${what} is not root-waivable: the broker has recorded no failure for it`
+			: `${what} has no recorded 404/422 restore failure of this broker's — only what the broker saw fail can be waived`;
+	if (by === "root") return undefined;
+	if (kind === "actions" && (chain.restoreFailures.actions ?? []).some((f) => f.item === "actions:off"))
+		return `${what} needs ROOT to waive: switching Actions back off failed. Switch it off at ${actionsSettings(chain.oldName)}, then ${run}`;
+	if (kind !== "secret_access" && seen.kind === undefined && (seen.status === 404 || seen.status === 422)) return undefined;
+	const why = seen.kind === "read" ? "its list could not be read" : seen.kind === "mapping" ? "a mapping failure" : "recorded failure";
+	return `${what} needs ROOT to waive (${why}: status ${seen.status}) — ${run}`;
+}
+
+/** Why `actions` may not be waived now, or undefined. Both waives ask GitHub first: a call that timed out may have
+ * switched Actions on. */
+export async function actionsOnRefusal(fullName: string, enabled: () => Promise<boolean>): Promise<string | undefined> {
+	const link = actionsSettings(fullName);
+	try {
+		if (!(await enabled())) return undefined;
+	} catch (err) {
+		return `the Actions setting of ${fullName} could not be read (${errMessage(err)}), so Actions may be on. Check it: ${link}`;
+	}
+	return `Actions is still on in ${fullName}. Switch it off first: ${link}`;
+}
+
+/** The chain with one waive recorded and its phase moved: both waives write this. */
+export function waived(chain: ChainRecord, kind: string, item: string, reason: string, by: "agent" | "root"): ChainRecord {
+	const items = [...(chain.waivedItems[kind] ?? []).filter((w) => w.item !== item), { item, reason, by }];
+	// A waive of `actions` has just read Actions as off, so a recorded failure to switch it off is over.
+	const restoreFailures =
+		kind === "actions"
+			? { ...chain.restoreFailures, actions: (chain.restoreFailures.actions ?? []).filter((f) => f.item !== "actions:off") }
+			: chain.restoreFailures;
+	return advance({ ...chain, waivedItems: { ...chain.waivedItems, [kind]: items }, restoreFailures });
+}
+
+const UNDONE: Record<string, string> = {
+	collaborators: "The collaborator has no access until someone adds them.",
+	teams: "The team has no access until someone adds it.",
+	environments: "It stays unprotected or missing until someone sets it up.",
+	webhooks: "Nothing is sent to the hook until someone creates it.",
+	variables: "Workflows don't have the variable until someone sets it.",
+	actions: "Actions stays off until someone switches it on.",
+	secret_access: "The repo can't use it until someone adds the repo to it."
+};
+
+/** What root's waive of an access item or `actions` leaves undone, or undefined for any other kind. */
+export function staysUndone(chain: ChainRecord, kind: string, item: string): string | undefined {
+	if (!ACCESS_KINDS.includes(kind) && kind !== "actions" && kind !== "secret_access") return undefined;
+	const last = (chain.restoreFailures[kind] ?? []).filter((f) => f.item === item).at(-1);
+	const left = UNDONE[kind] ?? "It stays unset until someone sets it.";
+	return `waived ${kind} "${item}" on ${chain.oldName} (last failure: ${last?.status}). ${left}`;
 }
 
 /**
@@ -4494,6 +4576,26 @@ export class ScrubService implements ScrubVerbs {
 	 * errors with EVERY error RATE_LIMITED, NOT_FOUND or UNPROCESSABLE and no data (the
 	 * helper throws GraphqlNoDataError only when the data is unusable). 5xx, timeouts,
 	 * dropped connections and GraphQL partial successes are never refunded. */
+	private isRateLimit(err: unknown): boolean {
+		const status = errStatus(err);
+		return (status === 429 || status === 403) && this.isRefundable(err);
+	}
+
+	/** One list read of a restore kind. When it fails, every item of the kind not yet applied is recorded as a read
+	 * failure and the caller leaves the kind; a rate limit stops the call. */
+	private async listRead<T>(chain: ChainRecord, kind: string, failed: RestoreFailure[], read: () => Promise<T>): Promise<T | undefined> {
+		try {
+			return await read();
+		} catch (err) {
+			if (this.isRateLimit(err)) throw err;
+			const status = errStatus(err) ?? 0;
+			const applied = new Set(chain.restoreKinds[kind] ?? []);
+			for (const item of restoreItemsOf(kind, (chain.snapshot?.kinds as Record<string, unknown> | undefined)?.[kind]))
+				if (!applied.has(item)) failed.push({ item, status, kind: "read" });
+			return undefined;
+		}
+	}
+
 	private isRefundable(err: unknown): boolean {
 		const status = errStatus(err);
 		if (status === 429 || status === 404 || status === 422) return true;
@@ -6855,16 +6957,11 @@ export class ScrubService implements ScrubVerbs {
 			// back on only when every snapshot environment WITH protection rules is applied
 			// or root-waived (design §4c — the agent's waive cannot reach a protected env).
 			if (kinds.includes("actions")) {
-				const envRows = isRecord(scope.chain.snapshot?.kinds) ? scope.chain.snapshot.kinds.environments : undefined;
-				const envs = snapshotRows("environments", envRows).filter((e) => {
-					const detail = isRecord(e.detail) ? e.detail : {};
-					return Array.isArray(detail.protection_rules) && detail.protection_rules.length > 0;
-				});
 				const appliedEnvs = new Set(scope.chain.restoreKinds.environments ?? []);
 				// Only a ROOT waive satisfies the gate for a protected environment: the
 				// agent's waive cannot waive access control away (round-5 item 1).
 				const waivedEnvs = new Set((scope.chain.waivedItems.environments ?? []).filter((w) => w.by === "root").map((w) => w.item));
-				const blocked = envs.map((e) => String(e.name ?? "")).filter((n) => n && !appliedEnvs.has(n) && !waivedEnvs.has(n));
+				const blocked = protectedEnvironments(scope.chain).filter((n) => n && !appliedEnvs.has(n) && !waivedEnvs.has(n));
 				if (blocked.length > 0)
 					throw new ScrubRefusal(
 						`settings_restore actions is refused while snapshot environment(s) with protection rules are neither applied nor root-waived: ${blocked.join(", ")} — have root waive with "sudo gh-broker scrub waive <chain> environments <name> --reason <text>"`,
@@ -6874,18 +6971,15 @@ export class ScrubService implements ScrubVerbs {
 		} else {
 			this.requirePhase("settings_restore", scope.chain, context);
 		}
-		const accessKinds = [
-			"meta",
-			"features",
-			"merge",
-			"custom_properties",
-			"variables",
-			"environments",
-			"webhooks",
-			"collaborators",
-			"teams"
-		];
-		if (phase !== "created" && later.some((k) => accessKinds.includes(k)) && !(await this.onboardingOk(scope.chain)))
+		const requireNotWaived = (chain: ChainRecord, at: ScrubAudit): void => {
+			if (kinds.includes("actions") && actionsWaived(chain))
+				throw new ScrubRefusal(
+					`actions was waived, so the broker doesn't switch Actions on. Leave it out, or switch it on by hand: ${actionsSettings(chain.oldName)}`,
+					{ scrub: at }
+				);
+		};
+		requireNotWaived(scope.chain, context);
+		if (phase !== "created" && later.some((k) => ACCESS_KINDS.includes(k)) && !(await this.onboardingOk(scope.chain)))
 			throw new ScrubRefusal(
 				"the access-granting kinds restore only once the onboarding run concluded success — dispatch org-onboarding.yml first (a dry run never counts)",
 				{ scrub: context }
@@ -6901,9 +6995,12 @@ export class ScrubService implements ScrubVerbs {
 			throw new ScrubRefusal(`the repo at ${scope.chain.oldName} is not the chain's recorded new id ${scope.chain.newId}`, {
 				scrub: context
 			});
-		const spentSession = await this.spendInAction(scope, caller, action, context, tokenHash, "settings");
+		const spentSession = await this.spendInAction(scope, caller, action, context, tokenHash, "settings", (chain, at, suffix) => {
+			this.requirePhase(action, chain, at, suffix);
+			requireNotWaived(chain, at);
+		});
 		const applied: Record<string, string[]> = {};
-		const failed: Record<string, Array<{ item: string; status: number; kind?: "mapping" | "protected-env" }>> = {};
+		const failed: Record<string, RestoreFailure[]> = {};
 		try {
 			for (const kind of kinds) {
 				applied[kind] = [];
@@ -6923,13 +7020,7 @@ export class ScrubService implements ScrubVerbs {
 			const appliedSoFar: Record<string, string[]> = {};
 			for (const kind of kinds) if (applied[kind]?.length) appliedSoFar[kind] = applied[kind];
 			if (Object.keys(appliedSoFar).length > 0 || Object.values(failed).some((f) => f.length > 0)) {
-				await this.store.run(() => {
-					const state = this.mustRead();
-					const scope2 = this.resolveSentScope(state, action, scope);
-					this.recordRestoreResult(state, scope2, appliedSoFar, failed, (line) =>
-						this.manualLine(scope.scrub.scrubId, scope.chain.oldName, line)
-					);
-				});
+				await this.saveRestore(scope, appliedSoFar, failed);
 			}
 			if (this.isRefundable(err)) {
 				await this.refundBudget(scope, spentSession, "settings");
@@ -6939,19 +7030,34 @@ export class ScrubService implements ScrubVerbs {
 			}
 			throw err;
 		}
-		let nextPhase: ChainPhase = phase;
-		await this.store.run(() => {
-			const state = this.mustRead();
-			const scope2 = this.resolveSentScope(state, action, scope);
-			const result = this.recordRestoreResult(state, scope2, applied, failed, (line) =>
-				this.manualLine(scope.scrub.scrubId, scope.chain.oldName, line)
-			);
-			nextPhase = result.phase;
-		});
+		const nextPhase = await this.saveRestore(scope, applied, failed);
 		return {
 			result: { restored: applied, failed, phase: nextPhase },
 			audit: { ...context, target: `${scope.chain.oldName} (id ${scope.chain.newId})` }
 		};
+	}
+
+	/** Saves what a restore call applied and saw fail. When `actions` was waived while the call was switching Actions
+	 * on, Actions is switched off again first. */
+	private async saveRestore(
+		scope: { scrub: ScrubRecord; chain: ChainRecord; session: SessionRecord },
+		applied: Record<string, string[]>,
+		failed: Record<string, RestoreFailure[]>
+	): Promise<ChainPhase> {
+		const save = () =>
+			this.store.run((): ChainPhase | undefined => {
+				const state = this.mustRead();
+				const scope2 = this.resolveSentScope(state, "settings_restore", scope);
+				if (applied.actions?.length && actionsWaived(scope2.chain)) return undefined;
+				return this.recordRestoreResult(state, scope2, applied, failed, (line) =>
+					this.manualLine(scope.scrub.scrubId, scope.chain.oldName, line)
+				).phase;
+			});
+		const phase = await save();
+		if (phase !== undefined) return phase;
+		await this.switchActionsOff(scope.chain, (failed.actions ??= []));
+		applied.actions = [];
+		return (await save())!;
 	}
 
 	/** Record one restore call's applied items and broker-seen failures, and settle the
@@ -6962,31 +7068,49 @@ export class ScrubService implements ScrubVerbs {
 		state: ScrubState,
 		scope2: { scrub: ScrubRecord; chain: ChainRecord },
 		applied: Record<string, string[]>,
-		failed: Record<string, Array<{ item: string; status: number; kind?: "mapping" | "protected-env" }>>,
-		emit: (line: string) => void
+		failed: Record<string, RestoreFailure[]>,
+		emit: (line: string) => void,
+		more: Partial<ChainRecord> = {}
 	): { phase: ChainPhase } {
 		const chain = scope2.chain;
 		const restoreKinds = { ...chain.restoreKinds };
-		for (const [kind, items] of Object.entries(applied))
-			if (items.length) restoreKinds[kind] = [...new Set([...(restoreKinds[kind] ?? []), ...items])];
 		const restoreFailures = { ...chain.restoreFailures };
+		for (const [kind, items] of Object.entries(applied)) {
+			if (!items.length) continue;
+			// `secret_access` keeps its own record of what it granted.
+			if (kind !== "secret_access") restoreKinds[kind] = [...new Set([...(restoreKinds[kind] ?? []), ...items])];
+			if (restoreFailures[kind]) restoreFailures[kind] = restoreFailures[kind].filter((f) => !items.includes(f.item));
+		}
 		for (const [kind, items] of Object.entries(failed)) {
 			if (!items.length) continue;
-			const known = [...(restoreFailures[kind] ?? [])];
+			let known = [...(restoreFailures[kind] ?? [])];
 			for (const f of items) {
-				if (known.some((k) => k.item === f.item && k.status === f.status)) continue;
+				// A real try replaces a read failure; a read failure never replaces a real one.
+				if (f.kind === "read" && known.some((k) => k.item === f.item && k.kind !== "read")) continue;
+				if (known.some((k) => k.item === f.item && k.status === f.status && k.kind === f.kind)) continue;
+				known = known.filter((k) => k.item !== f.item || k.kind !== "read");
 				known.push(f);
-				emit(`the restore of ${kind} "${f.item}" failed with ${f.status} — waivable with restore_waive`);
+				const seen = { ...chain, restoreFailures: { ...restoreFailures, [kind]: known } };
+				const next =
+					f.item === "actions:off"
+						? "switch Actions off by hand"
+						: waiveRefusal(seen, kind, f.item, "agent") === undefined
+							? "waivable with restore_waive"
+							: f.kind === "read"
+								? "its list could not be read, run settings_restore again"
+								: "only root can waive it";
+				emit(`the restore of ${kind} "${f.item}" failed with ${f.status} — ${next}`);
 			}
 			restoreFailures[kind] = known;
 		}
-		const phase = advance({ ...chain, restoreKinds, restoreFailures }).phase;
-		this.writeChain(state, scope2.scrub.scrubId, {
-			...chain,
-			restoreKinds,
-			restoreFailures,
-			...(phase !== chain.phase ? { phase } : {})
-		});
+		// A switch back off that failed leaves Actions on, so a waive of `actions` no longer holds.
+		const waivedItems =
+			actionsWaived(chain) && failed.actions?.some((f) => f.item === "actions:off")
+				? { ...chain.waivedItems, actions: [] }
+				: chain.waivedItems;
+		const next = { ...chain, ...more, restoreKinds, restoreFailures, waivedItems };
+		const phase = advance(next).phase;
+		this.writeChain(state, scope2.scrub.scrubId, { ...next, ...(phase !== chain.phase ? { phase } : {}) });
 		return { phase };
 	}
 
@@ -7030,7 +7154,7 @@ export class ScrubService implements ScrubVerbs {
 		chain: ChainRecord,
 		kind: string,
 		applied: string[],
-		failed: Array<{ item: string; status: number; kind?: "mapping" | "protected-env" }>,
+		failed: RestoreFailure[],
 		context: ScrubAudit
 	): Promise<void> {
 		const kinds = chain.snapshot?.kinds ?? {};
@@ -7042,8 +7166,7 @@ export class ScrubService implements ScrubVerbs {
 			// Only a RATE-LIMIT transport failure aborts the kind (the caller's catch refunds
 			// it); a 404 or 422 is recorded (waivable, per the finding), and a 5xx or a
 			// plain 403 is recorded (retriable) — no item failure wedges the restore.
-			const status = errStatus(err);
-			if ((status === 429 || status === 403) && this.isRefundable(err)) throw err;
+			if (this.isRateLimit(err)) throw err;
 			recordItemFailure(failed, item, err);
 		};
 		// The webhook item's host only — a full URL never leaves this function.
@@ -7166,7 +7289,9 @@ export class ScrubService implements ScrubVerbs {
 		if (kind === "variables") {
 			// The SNAPSHOT's value wins (design §4c, Order step 10): a variable that exists
 			// with the same value is satisfied; one that differs is UPDATED, never skipped.
-			const live = new Map((await this.gh.listVariables(chain.oldName)).map((v) => [v.name, v.value]));
+			const listed = await this.listRead(chain, kind, failed, () => this.gh.listVariables(chain.oldName));
+			if (!listed) return;
+			const live = new Map(listed.map((v) => [v.name, v.value]));
 			const variablesOuter = snapshotBlock("variables", kinds.variables);
 			const variableRows = snapshotRows("variables", variablesOuter.variables);
 			for (const v of variableRows) {
@@ -7303,7 +7428,8 @@ export class ScrubService implements ScrubVerbs {
 			// full URL is a secret-carrier at worst and noise at best, so it never reaches a
 			// response, an audit target or manual.md. The hook's content_type and
 			// insecure_ssl live UNDER config (the docs' GET shape).
-			const live = await this.gh.listWebhooks(chain.oldName);
+			const live = await this.listRead(chain, kind, failed, () => this.gh.listWebhooks(chain.oldName));
+			if (!live) return;
 			for (const hook of snapshotRows("webhooks", kinds.webhooks)) {
 				const id = String(hook.id ?? "");
 				const hookConfig = isRecord(hook.config) ? hook.config : {};
@@ -7443,10 +7569,7 @@ export class ScrubService implements ScrubVerbs {
 	 * failure the quieted OFF state is restored, the failure is recorded (waivable like
 	 * any 404/422/403), and manual.md says what Actions ACTUALLY ended up as. The org's
 	 * allowed_actions is deliberately NOT read here. */
-	private async restoreActions(
-		chain: ChainRecord,
-		failed: Array<{ item: string; status: number; kind?: "mapping" | "protected-env" }>
-	): Promise<boolean> {
+	private async restoreActions(chain: ChainRecord, failed: RestoreFailure[]): Promise<boolean> {
 		const actions = isRecord(chain.snapshot?.kinds.actions) ? chain.snapshot.kinds.actions : {};
 		const permissions = isRecord(actions.permissions) ? actions.permissions : {};
 		const enabled = permissions.enabled === true;
@@ -7483,15 +7606,7 @@ export class ScrubService implements ScrubVerbs {
 			// The permissions PUT SUCCEEDED — Actions may now be ON with an incomplete
 			// selection. Put Actions back OFF (the true, never-widening state) BEFORE
 			// writing manual.md, so the manual line says what Actions actually ended up as.
-			let undid = false;
-			try {
-				await this.pacer.acquire();
-				await this.gh.setActionsPermissions(chain.oldName, { enabled: false, ...(shaPinning ? { sha_pinning_required: true } : {}) });
-				undid = true;
-			} catch (undoErr) {
-				const undoStatus = errStatus(undoErr);
-				failed.push({ item: "actions:off", status: undoStatus ?? 0 });
-			}
+			const undid = await this.switchActionsOff(chain, failed);
 			const status = errStatus(err);
 			failed.push({ item: "actions", status: typeof status === "number" ? status : 0 });
 			this.manualLine(
@@ -7499,6 +7614,20 @@ export class ScrubService implements ScrubVerbs {
 				chain.oldName,
 				`the snapshot's selected actions could not be applied (${errMessage(err)}) — ${undid ? "Actions was put back OFF" : "putting Actions back OFF FAILED; set them off by hand"}; retry settings_restore actions or waive it`
 			);
+			return false;
+		}
+	}
+
+	/** Switches Actions off again; a failure to is recorded as `actions:off`. */
+	private async switchActionsOff(chain: ChainRecord, failed: RestoreFailure[]): Promise<boolean> {
+		const permissions = asRecord(asRecord(chain.snapshot?.kinds.actions)?.permissions);
+		const pinned = permissions?.sha_pinning_required === true;
+		try {
+			await this.pacer.acquire();
+			await this.gh.setActionsPermissions(chain.oldName, { enabled: false, ...(pinned ? { sha_pinning_required: true } : {}) });
+			return true;
+		} catch (err) {
+			failed.push({ item: "actions:off", status: errStatus(err) ?? 0 });
 			return false;
 		}
 	}
@@ -7727,54 +7856,20 @@ export class ScrubService implements ScrubVerbs {
 		this.requireToken(scope, tokenHash, context);
 		this.requirePhase("restore_waive", scope.chain, context);
 		this.requireReadableSnapshot(scope.chain, context);
-		// The actions kind is waivable too: a snapshot setting the org policy refuses is
-		// recorded and waivable like any other item (never widened past it).
-		// B2: the waive is authorized ONLY by a failure this broker recorded.
-		const seen = (scope.chain.restoreFailures[kind] ?? []).find((f) => f.item === item);
-		// The agent's waive covers ONLY a broker-recorded 404/422 (the wrong-state
-		// answers). A non-rate-limit 403, a mapping failure, or a protected environment
-		// needs ROOT ("sudo gh-broker scrub waive ...") — a misconfigured PAT must not let
-		// the agent waive away access. A transport failure (status 0) is retryable, never
-		// waivable by anyone — the broker saw no answer at all.
-		const waivable = seen !== undefined && (seen.status === 404 || seen.status === 422);
-		// A protected environment is NEVER the agent's to waive — even with a recorded
-		// 404/422: the snapshot's protection rules are access control, and only root
-		// (whose PAT is not the agent's) may decide to leave them unapplied.
-		const envRows = isRecord(scope.chain.snapshot?.kinds) ? scope.chain.snapshot.kinds.environments : undefined;
-		const protectedEnv =
-			kind === "environments" &&
-			snapshotRows("environments", envRows).some((e) => {
-				const detail = asRecord(e.detail);
-				return String(e.name ?? "") === item && Array.isArray(detail?.protection_rules) && detail.protection_rules.length > 0;
-			});
-		if (protectedEnv)
-			throw new ScrubRefusal(
-				`"${item}" is a protected environment (the snapshot's protection rules are access control) — waiving it needs ROOT: "sudo gh-broker scrub waive <chain> ${kind} ${item} --reason <text>"`,
-				{ scrub: context }
-			);
-		if (!waivable) {
-			const rootOnly = seen !== undefined && (seen.status === 403 || seen.kind === "mapping");
-			throw new ScrubRefusal(
-				rootOnly
-					? `"${item}" under ${kind} needs ROOT to waive (a recorded 403 or a mapping failure) — "sudo gh-broker scrub waive <chain> ${kind} ${item} --reason <text>"`
-					: `"${item}" under ${kind} has no recorded 404/422 restore failure of this broker's — only what the broker saw fail can be waived (a transport failure, status 0, is retryable and never waivable)`,
-				{ scrub: context }
-			);
-		}
+		const refuse = (why: string | undefined): void => {
+			if (why !== undefined) throw new ScrubRefusal(why, { scrub: context });
+		};
+		refuse(waiveRefusal(scope.chain, kind, item, "agent"));
+		if (kind === "actions") refuse(await actionsOnRefusal(scope.chain.oldName, () => this.gh.actionsEnabled(scope.chain.oldName)));
 		let resultPhase: ChainPhase = scope.chain.phase;
 		await this.store.run(() => {
 			const state = this.mustRead();
 			const scope2 = this.resolveStartedScope(state, caller, action, scope, "Nothing was changed on GitHub by this call.");
-			const chain = scope2.chain;
-			const waivedItems = { ...chain.waivedItems };
-			waivedItems[kind] = [...(waivedItems[kind] ?? []).filter((w) => w.item !== item), { item, reason, by: "agent" }];
-			resultPhase = advance({ ...chain, waivedItems }).phase;
+			refuse(waiveRefusal(scope2.chain, kind, item, "agent"));
+			const next = waived(scope2.chain, kind, item, reason, "agent");
+			resultPhase = next.phase;
 			this.manualLine(scope.scrub.scrubId, scope.chain.oldName, `the restore of ${kind} "${item}" was waived: ${reason}`);
-			this.writeChain(state, scope2.scrub.scrubId, {
-				...chain,
-				waivedItems,
-				...(resultPhase !== chain.phase ? { phase: resultPhase } : {})
-			});
+			this.writeChain(state, scope2.scrub.scrubId, next);
 		});
 		return {
 			result: { waived: { kind, item }, phase: resultPhase },
@@ -7804,6 +7899,17 @@ export class ScrubService implements ScrubVerbs {
 			throw new ScrubRefusal("the chain's new id is not known — the grants need the recreated repo's id", { scrub: context });
 		const newId: number = scope.chain.newId;
 		const done: Array<{ kind: string; name: string; gone: boolean }> = [];
+		const failed: RestoreFailure[] = [];
+		const settled = settledSecrets(scope.chain);
+		const save = () =>
+			this.store.run(() => {
+				const state = this.mustRead();
+				const scope2 = this.resolveSentScope(state, action, scope);
+				const granted = done.map((d) => `${d.kind}:${d.name}`);
+				const secretAccess = { at: iso(this.now()), done: [...(scope2.chain.secretAccess?.done ?? []), ...done] };
+				const emit = (line: string): void => this.manualLine(scope.scrub.scrubId, scope.chain.oldName, line);
+				this.recordRestoreResult(state, scope2, { secret_access: granted }, { secret_access: failed }, emit, { secretAccess });
+			});
 		const spentSession = await this.spendInAction(scope, caller, action, context, tokenHash, "secretAccess");
 		try {
 			const families: Array<{ list: string; kind: "actions-secret" | "dependabot-secret" | "org-variable"; names: string[] }> = [
@@ -7813,6 +7919,8 @@ export class ScrubService implements ScrubVerbs {
 			];
 			for (const family of families) {
 				for (const name of family.names) {
+					const item = `${family.kind}:${name}`;
+					if (settled.has(item)) continue;
 					await this.pacer.acquire();
 					try {
 						// The snapshot is the authority: the broker grants PER ITEM, on the
@@ -7830,22 +7938,19 @@ export class ScrubService implements ScrubVerbs {
 							);
 							continue;
 						}
+						if (!this.isRateLimit(err)) {
+							const status = errStatus(err) ?? 0;
+							failed.push({ item, status });
+							// A refusal of this one grant leaves the rest to be tried; anything else stops the call.
+							if (status >= 400 && status < 500) continue;
+						}
 						throw err;
 					}
 				}
 			}
 		} catch (err) {
 			// Partial progress is recorded: the re-grants that landed stand.
-			if (done.length > 0) {
-				await this.store.run(() => {
-					const state = this.mustRead();
-					const scope2 = this.resolveSentScope(state, action, scope);
-					this.writeChain(state, scope2.scrub.scrubId, {
-						...scope2.chain,
-						secretAccess: { at: iso(this.now()), done: [...(scope2.chain.secretAccess?.done ?? []), ...done] }
-					});
-				});
-			}
+			if (done.length > 0 || failed.length > 0) await save();
 			if (this.isRefundable(err)) {
 				await this.refundBudget(scope, spentSession, "secretAccess");
 				throw new ScrubRefusal(
@@ -7857,16 +7962,9 @@ export class ScrubService implements ScrubVerbs {
 			}
 			throw err;
 		}
-		await this.store.run(() => {
-			const state = this.mustRead();
-			const scope2 = this.resolveSentScope(state, action, scope);
-			this.writeChain(state, scope2.scrub.scrubId, {
-				...scope2.chain,
-				secretAccess: { at: iso(this.now()), done: [...(scope2.chain.secretAccess?.done ?? []), ...done] }
-			});
-		});
+		await save();
 		return {
-			result: { granted: done.length, gone: done.filter((d) => d.gone).length },
+			result: { granted: done.length, gone: done.filter((d) => d.gone).length, ...(failed.length ? { failed } : {}) },
 			audit: { ...context, target: `${scope.chain.oldName} (id ${scope.chain.newId})` }
 		};
 	}
@@ -8253,7 +8351,7 @@ export class ScrubService implements ScrubVerbs {
 		// org secret/variable the snapshot held must appear in the record.
 		const access = chain.snapshot?.orgSecretAccess;
 		if (access) {
-			const doneNames = new Set(chain.secretAccess.done.map((d) => `${d.kind}:${d.name}`));
+			const doneNames = settledSecrets(chain);
 			const missing: string[] = [];
 			for (const name of access.actions) if (!doneNames.has(`actions-secret:${name}`)) missing.push(`org Actions secret ${name}`);
 			for (const name of access.dependabot) if (!doneNames.has(`dependabot-secret:${name}`)) missing.push(`org Dependabot secret ${name}`);
@@ -8294,13 +8392,11 @@ export class ScrubService implements ScrubVerbs {
 	/** The snapshot's labels that the recreated repo lacks, created one paced call at a time. */
 	// The created names accumulate into `applied` as they land, so a failure mid-walk
 	// records what was created before it (the caller's catch reads the same array).
-	private async restoreLabels(
-		chain: ChainRecord,
-		applied: string[],
-		failed: Array<{ item: string; status: number; kind?: "mapping" | "protected-env" }>
-	): Promise<void> {
+	private async restoreLabels(chain: ChainRecord, applied: string[], failed: RestoreFailure[]): Promise<void> {
 		const snapshotLabels = snapshotRows("labels", chain.snapshot?.kinds.labels);
-		const have = new Set((await this.gh.labels(chain.oldName)).map((l) => l.name.toLowerCase()));
+		const listed = await this.listRead(chain, "labels", failed, () => this.gh.labels(chain.oldName));
+		if (!listed) return;
+		const have = new Set(listed.map((l) => l.name.toLowerCase()));
 		for (const label of snapshotLabels) {
 			const name = typeof label.name === "string" ? label.name : "";
 			if (have.has(name.toLowerCase())) {
@@ -8320,21 +8416,18 @@ export class ScrubService implements ScrubVerbs {
 			} catch (err) {
 				// A create error is a RECORDED failure (finding: deadlocks), never a wedge —
 				// but a rate-limit transport failure still aborts for the caller's refund.
-				const status = errStatus(err);
-				if ((status === 429 || status === 403) && this.isRefundable(err)) throw err;
+				if (this.isRateLimit(err)) throw err;
 				recordItemFailure(failed, name, err);
 			}
 		}
 	}
 
 	/** The snapshot's milestones that the recreated repo lacks, by title. */
-	private async restoreMilestones(
-		chain: ChainRecord,
-		applied: string[],
-		failed: Array<{ item: string; status: number; kind?: "mapping" | "protected-env" }>
-	): Promise<void> {
+	private async restoreMilestones(chain: ChainRecord, applied: string[], failed: RestoreFailure[]): Promise<void> {
 		const snapshotMilestones = snapshotRows("milestones", chain.snapshot?.kinds.milestones);
-		const have = new Set((await this.gh.milestones(chain.oldName)).map((m) => m.title));
+		const listed = await this.listRead(chain, "milestones", failed, () => this.gh.milestones(chain.oldName));
+		if (!listed) return;
+		const have = new Set(listed.map((m) => m.title));
 		for (const milestone of snapshotMilestones) {
 			const title = typeof milestone.title === "string" ? milestone.title : "";
 			if (have.has(title)) {
@@ -8352,8 +8445,7 @@ export class ScrubService implements ScrubVerbs {
 				});
 				applied.push(title);
 			} catch (err) {
-				const status = errStatus(err);
-				if ((status === 429 || status === 403) && this.isRefundable(err)) throw err;
+				if (this.isRateLimit(err)) throw err;
 				recordItemFailure(failed, title, err);
 			}
 		}

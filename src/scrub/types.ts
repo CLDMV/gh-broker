@@ -183,6 +183,10 @@ export interface ArchiveIdentity {
 	oldId: number;
 }
 
+/** One restore item's recorded failure. No `kind`: the item was tried. `mapping`: the snapshot could not be mapped onto
+ * the API. `read`: the kind's list could not be read, so the item was not tried. */
+export type RestoreFailure = { item: string; status: number; kind?: "mapping" | "protected-env" | "read" };
+
 /** One chain: the source repo's identity, its sessions, its walk state (design #291 §3a). */
 export interface ChainRecord {
 	oldId: number;
@@ -257,7 +261,7 @@ export interface ChainRecord {
 	waivedItems: Record<string, Array<{ item: string; reason: string; by?: "root" | "agent" }>>;
 	/** The restore failures the broker itself recorded, per kind (design §4c, B2): the
 	 * only thing that authorizes a waive. */
-	restoreFailures: Record<string, Array<{ item: string; status: number; kind?: "mapping" | "protected-env" }>>;
+	restoreFailures: Record<string, RestoreFailure[]>;
 	/** The org secret-access re-grant (design §4c, secret_access): when it ran and what
 	 * was done (a gone secret or variable is recorded done and listed in manual.md). */
 	secretAccess: { at: string; done: Array<{ kind: string; name: string; gone: boolean }> } | null;
@@ -820,14 +824,14 @@ function parseRestoreFailures(v: unknown): ChainRecord["restoreFailures"] | unde
 	const out: ChainRecord["restoreFailures"] = {};
 	for (const [kind, items] of Object.entries(v)) {
 		if (!Array.isArray(items)) return undefined;
-		const parsed: Array<{ item: string; status: number; kind?: "mapping" | "protected-env" }> = [];
+		const parsed: RestoreFailure[] = [];
 		for (const item of items) {
 			if (!isObject(item) || typeof item.item !== "string" || typeof item.status !== "number") return undefined;
 			const failureKind = item.kind;
 			parsed.push({
 				item: item.item,
 				status: item.status,
-				...(failureKind === "mapping" || failureKind === "protected-env" ? { kind: failureKind } : {})
+				...(failureKind === "mapping" || failureKind === "protected-env" || failureKind === "read" ? { kind: failureKind } : {})
 			});
 		}
 		out[kind] = parsed;
