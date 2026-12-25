@@ -357,6 +357,13 @@ const LADDER: ReadonlyMap<string, string> = new Map(
 
 const str = (v: unknown): string | undefined => (typeof v === "string" && v.length > 0 ? v : undefined);
 const iso = (ms: number): string => new Date(ms).toISOString();
+/** A grant's item as `pending` and `session_status` show it. */
+const itemView = (i: BatchGrantItem) => ({
+	name: i.name,
+	id: i.id,
+	status: i.status,
+	reason: i.reason === undefined ? null : cleanHaltText(i.reason)
+});
 
 /**
  * The daemon's concrete scrub service — the host implementation of the {@link ScrubVerbs}
@@ -2530,7 +2537,7 @@ export class ScrubService implements ScrubVerbs {
 		if (!item) throw new ScrubRefusal(`${fullName} is not listed in grant ${grantId} — nothing was drawn`, { scrub: context });
 		if (item.status !== "ready")
 			throw new ScrubRefusal(
-				`the item ${fullName} is ${item.status}${item.reason ? ` (${item.reason})` : ""} — a drawn or dropped item is refused with no effect`,
+				`the item ${fullName} is ${item.status}${item.reason ? ` (${cleanHaltText(item.reason)})` : ""} — a drawn or dropped item is refused with no effect`,
 				{ scrub: context }
 			);
 		// ---- Bucket 3: the identity and PC. The ground moving under the approval revokes
@@ -2617,7 +2624,7 @@ export class ScrubService implements ScrubVerbs {
 				}
 				this.store.write({ ...state, grants, scrubs });
 			});
-			throw new ScrubRefusal(`${why} The grant is revoked; nothing was written upstream.`, { scrub: context });
+			throw new ScrubRefusal(`${cleanHaltText(why, Infinity)} The grant is revoked; nothing was written upstream.`, { scrub: context });
 		};
 		if (!identity) return await bucket3(`the repo at ${item.name} is gone (404) — the ground moved under the approval`, "batch-identity");
 		if (identity.id !== item.id)
@@ -2674,9 +2681,12 @@ export class ScrubService implements ScrubVerbs {
 				// spread below preserves it.
 				this.store.write({ ...state, grants, scrubs });
 			});
-			throw new ScrubRefusal(`${why} The item is dropped and its chain is halted batch-refused; the rest of the batch carries on.`, {
-				scrub: context
-			});
+			throw new ScrubRefusal(
+				`${cleanHaltText(why, Infinity)} The item is dropped and its chain is halted batch-refused; the rest of the batch carries on.`,
+				{
+					scrub: context
+				}
+			);
 		};
 		if (chain && this.isHalted(chain)) return await bucket4(`the chain at ${item.name} is halted: ${this.haltReason(chain)}`);
 		// A read that fails before the CAS leaves the item ready: the refusal says so.
@@ -2879,7 +2889,7 @@ export class ScrubService implements ScrubVerbs {
 		} catch (err) {
 			// The step failed after the CAS: a drawn item stays drawn with the outcome recorded
 			// (never dropped), and the per-step action's own rules govern the ground.
-			const reason = errMessage(err).slice(0, 200);
+			const reason = cleanHaltText(errMessage(err), 200);
 			await this.store
 				.run(() => {
 					const state = this.mustRead();
@@ -3442,7 +3452,7 @@ export class ScrubService implements ScrubVerbs {
 				session: g.session,
 				expiresAt: g.expiresAt,
 				revoked: g.revoked ?? null,
-				items: g.items.map((i) => ({ name: i.name, id: i.id, status: i.status, reason: i.reason ?? null }))
+				items: g.items.map(itemView)
 			}));
 		if (!r) return { result: { reservation: null, grants }, audit: { action: "pending" } };
 		const now = this.effectiveNow(state);
@@ -3526,7 +3536,7 @@ export class ScrubService implements ScrubVerbs {
 				session: g.session,
 				expiresAt: g.expiresAt,
 				revoked: g.revoked ?? null,
-				items: g.items.map((i) => ({ name: i.name, id: i.id, status: i.status, reason: i.reason ?? null }))
+				items: g.items.map(itemView)
 			}));
 		const marker = this.markers.status();
 		return { chains, grants, ...(marker ? { marker } : {}) };
@@ -6680,7 +6690,7 @@ export class ScrubService implements ScrubVerbs {
 			label === "create-quieting"
 				? `the repo at ${scope.chain.oldName} is the broker's own proven repo — nothing to delete; the recovery is root's "sudo gh-broker scrub resume ${scope.chain.oldName} --after-squat" (it clears the halt; the next repo_create re-runs the quieting)`
 				: `the chain is halted; once a human has removed the repo at the name, the recovery is root's "sudo gh-broker scrub resume ${scope.chain.oldName} --after-squat"`;
-		return new ScrubRefusal(`${why} (${label}). ${recovery}`, { scrub: context });
+		return new ScrubRefusal(`${cleanHaltText(why, Infinity)} (${label}). ${recovery}`, { scrub: context });
 	}
 
 	/**
