@@ -28,7 +28,7 @@ import { Octokit } from "@octokit/core";
 import { authenticatedLogin, repoIdentity } from "./core/verbs/scrub/repo-id.ts";
 import { createScrub } from "./scrub/setup.ts";
 import { testHooksEnabled } from "./scrub/crash.ts";
-import { scrubGithub, parseScrubTimeout } from "./scrub/github.ts";
+import { scrubGithub, parseTimeout } from "./scrub/github.ts";
 import { DEFAULT_MERGE_PACING_MS, MergePacer } from "./merge-pacer.ts";
 
 function argConfig(): string {
@@ -130,7 +130,9 @@ async function main(): Promise<void> {
 		new Octokit({ auth: secrets.resolve(scrub.credential), ...(scrubApiBaseUrl ? { baseUrl: scrubApiBaseUrl } : {}) });
 	// No scrub block (issue #421): nothing is wired, and the GitHub seams below are never built.
 	const scrubBlock = config.scrub;
-	const requestTimeout = parseScrubTimeout(scrubBlock ? process.env.GH_BROKER_SCRUB_TIMEOUT_MS : undefined);
+	const timeoutSetting = (name: string): number => parseTimeout(name, scrubBlock ? process.env[name] : undefined);
+	const requestTimeout = timeoutSetting("GH_BROKER_SCRUB_TIMEOUT_MS");
+	const idTimeoutMs = timeoutSetting("GH_BROKER_SCRUB_ID_TIMEOUT_MS");
 	const scrubWiring = scrubBlock
 		? await createScrub(
 				config,
@@ -139,7 +141,6 @@ async function main(): Promise<void> {
 					// The id seam's daemon implementation: a GET through the scrub credential (the only
 					// credential kind the scrub calls use).
 					const octokit = scrubOctokit(scrubBlock);
-					const idTimeoutMs = Number(process.env.GH_BROKER_SCRUB_ID_TIMEOUT_MS ?? 10_000);
 					return (await repoIdentity(octokit, fullName, { signal: AbortSignal.timeout(idTimeoutMs) }))?.id;
 				},
 				{
@@ -156,7 +157,6 @@ async function main(): Promise<void> {
 					// a pasted marker on a squatter's issue is refused by the author, not just the HMAC.
 					resolveLogin: async () => {
 						const octokit = scrubOctokit(scrubBlock);
-						const idTimeoutMs = Number(process.env.GH_BROKER_SCRUB_ID_TIMEOUT_MS ?? 10_000);
 						return await authenticatedLogin(octokit, { signal: AbortSignal.timeout(idTimeoutMs) });
 					},
 					// The create attempt's window (design #291 §4, PC) runs to the attempt's time

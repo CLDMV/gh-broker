@@ -1,0 +1,80 @@
+/**
+ *
+ *	@Project: @cldmv/gh-broker
+ *	@Filename: src/scrub/request-limit.ts
+ *	@Date: 2026-12-25T15:32:41-08:00 (1798241561)
+ *	@Author: Nate Corcoran <CLDMV>
+ *	@Email: <Shinrai@users.noreply.github.com>
+ *	-----
+ *	@Last modified by: Nate Corcoran <CLDMV> (Shinrai@users.noreply.github.com)
+ *	@Last modified time: 2026-12-25T15:32:41-08:00 (1798241561)
+ *	-----
+ *	@Copyright: Copyright (c) 2013-2026 Catalyzed Motivation Inc. All rights reserved.
+ *
+ */
+
+/** The time limit of the scrub's GitHub and npm requests, one rule for every client that sends them. */
+
+import type { Octokit } from "@octokit/core";
+import { isRecord } from "./narrow.ts";
+
+/** The most one operation's requests take together: the every-issue walks have no page limit. */
+export const OPERATION_LIMIT_MS = 3_600_000;
+
+/** The least a repository delete gets: GitHub ends a request itself after 10 seconds, and a delete with no
+ * answer costs the user a new code. */
+const DELETE_LIMIT_MS = 60_000;
+
+/** A timeout setting from the environment. A value that is no limit is refused. */
+export function parseTimeout(name: string, value: string | undefined, fallback = 10_000): number {
+	if (value === undefined) return fallback;
+	const ms = Number(value);
+	if (!/^\d+$/.test(value) || ms < 1 || ms > 2_147_483_647)
+		throw new Error(`${name} is "${value}": it must be whole milliseconds from 1 to 2147483647 (unset: ${fallback})`);
+	return ms;
+}
+
+/** The one place a request gets its limit: `send` runs under its own timer and the operation's signal,
+ * and a cut-off names the request. A write with no answer may have landed; a short read body fails. */
+export async function limited<T>(
+	{ name, write, ms, outer }: { name: string; write: boolean; ms: number; outer: AbortSignal | undefined },
+	send: (signal: AbortSignal) => Promise<T>
+): Promise<T> {
+	const own = new AbortController();
+	const timer = setTimeout(() => own.abort(new DOMException("the request timed out", "TimeoutError")), ms);
+	const signal = outer ? AbortSignal.any([own.signal, outer]) : own.signal;
+	const next = write ? "it may still have taken effect, so look before repeating it" : "try again";
+	const why = (): string =>
+		outer?.aborted
+			? `${name} was cut off after 60 minutes of this operation — ${next}`
+			: `${name} got no answer within ${ms} ms — ${next}; root sets GH_BROKER_SCRUB_TIMEOUT_MS`;
+	try {
+		const answer = await send(signal);
+		if (!write && signal.aborted) throw new Error(why());
+		return answer;
+	} catch (err) {
+		// An error that carries GitHub's answer keeps its text.
+		if (signal.aborted && isRecord(err) && err.response === undefined) Object.defineProperty(err, "message", { value: why() });
+		throw err;
+	} finally {
+		clearTimeout(timer);
+	}
+}
+
+/** `source`, with every request its clients send under {@link limited}. */
+export function limitedClient(source: () => Octokit, ms: number): () => Octokit {
+	return () => {
+		const send = source().request as unknown as (route: string, params: Record<string, unknown>) => Promise<unknown>;
+		const request = (route: string, params: Record<string, unknown> = {}): Promise<unknown> => {
+			const options = isRecord(params.request) ? params.request : {};
+			const graphql = route === "POST /graphql";
+			const write = graphql ? String(params.query).trimStart().startsWith("mutation") : !route.startsWith("GET ");
+			const path = route.replace(/\{(\w+)\}/g, (slot, key: string) => String(params[key] ?? slot));
+			const name = graphql ? `the GraphQL ${write ? "mutation" : "query"}` : path;
+			const own = route === "DELETE /repos/{owner}/{repo}" ? Math.max(ms, DELETE_LIMIT_MS) : ms;
+			const outer = options.signal instanceof AbortSignal ? options.signal : undefined;
+			return limited({ name, write, ms: own, outer }, (signal) => send(route, { ...params, request: { ...options, signal } }));
+		};
+		return { request } as unknown as Octokit;
+	};
+}

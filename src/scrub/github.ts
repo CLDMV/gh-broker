@@ -50,6 +50,9 @@ import { maxIssueNumber } from "../core/verbs/scrub/max-number.ts";
 import { npmRegistryPath } from "../core/verbs/scrub/npm-path.ts";
 import type { DestructionSet } from "./types.ts";
 import { errMessage, errStatus, isRecord, isRecordArray } from "./narrow.ts";
+import { limited, limitedClient, OPERATION_LIMIT_MS } from "./request-limit.ts";
+
+export { parseTimeout } from "./request-limit.ts";
 
 /**
  * The error a GraphQL helper throws when the mutation/query has no usable data: the parsed
@@ -418,60 +421,6 @@ export interface ScrubGithub {
 		fullName: string,
 		branch: string
 	): Promise<Endpoints["GET /repos/{owner}/{repo}/branches/{branch}/protection"]["response"]["data"] | null | "unknown">;
-}
-
-/** The most one operation's requests take together: the every-issue walks have no page limit. */
-const OPERATION_LIMIT_MS = 3_600_000;
-
-/** `GH_BROKER_SCRUB_TIMEOUT_MS`, the limit for one request. A value that is no limit is refused. */
-export function parseScrubTimeout(value: string | undefined): number {
-	if (value === undefined) return 10_000;
-	const ms = Number(value);
-	if (!/^\d+$/.test(value) || ms < 1 || ms > 2_147_483_647)
-		throw new Error(`GH_BROKER_SCRUB_TIMEOUT_MS is "${value}": it must be whole milliseconds from 1 to 2147483647 (unset: 10000)`);
-	return ms;
-}
-
-/** The one place a request gets its limit: `send` runs under its own timer and the operation's signal,
- * and a cut-off names the request. A write with no answer may have landed; a short read body fails. */
-async function limited<T>(
-	{ name, write, ms, outer }: { name: string; write: boolean; ms: number; outer: AbortSignal | undefined },
-	send: (signal: AbortSignal) => Promise<T>
-): Promise<T> {
-	const own = new AbortController();
-	const timer = setTimeout(() => own.abort(new DOMException("the request timed out", "TimeoutError")), ms);
-	const signal = outer ? AbortSignal.any([own.signal, outer]) : own.signal;
-	const next = write ? "it may still have taken effect, so look before repeating it" : "try again";
-	const why = (): string =>
-		`${name} ${outer?.aborted ? "was cut off after 60 minutes of this operation" : `got no answer within ${ms} ms`} — ${next}; root sets GH_BROKER_SCRUB_TIMEOUT_MS`;
-	try {
-		const answer = await send(signal);
-		if (!write && signal.aborted) throw new Error(why());
-		return answer;
-	} catch (err) {
-		if (signal.aborted && isRecord(err)) Object.defineProperty(err, "message", { value: why() });
-		throw err;
-	} finally {
-		clearTimeout(timer);
-	}
-}
-
-/** `source`, with every request its clients send under {@link limited}. */
-function limitedClient(source: () => Octokit, ms: number): () => Octokit {
-	return () => {
-		const send = source().request as unknown as (route: string, params: Record<string, unknown>) => Promise<unknown>;
-		const request = (route: string, params: Record<string, unknown> = {}): Promise<unknown> => {
-			const options = isRecord(params.request) ? params.request : {};
-			const graphql = route === "POST /graphql";
-			const write = graphql ? String(params.query).trimStart().startsWith("mutation") : !route.startsWith("GET ");
-			const path = route.replace(/\{(\w+)\}/g, (slot, key: string) => String(params[key] ?? slot));
-			const outer = options.signal instanceof AbortSignal ? options.signal : undefined;
-			return limited({ name: graphql ? `the GraphQL ${write ? "mutation" : "query"}` : path, write, ms, outer }, (signal) =>
-				send(route, { ...params, request: { ...options, signal } })
-			);
-		};
-		return { request } as unknown as Octokit;
-	};
 }
 
 /** The daemon's implementation: every call gets a fresh Octokit over the scrub credential,
