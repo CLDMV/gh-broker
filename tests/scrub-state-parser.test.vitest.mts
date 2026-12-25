@@ -16,18 +16,18 @@
 /** The scrub state parser refuses a malformed part and says where it is, and a read that fails once isn't remembered (issue #396). */
 
 import { describe, it, expect, vi, beforeEach, afterEach, afterAll } from "vitest";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 
 /** The file whose next read fails. */
-const fault = vi.hoisted(() => ({ read: null as string | null }));
+const fault = vi.hoisted(() => ({ read: null as string | null, code: "EIO" }));
 
 vi.mock("node:fs", async (importOriginal) => {
 	const real = await importOriginal<typeof import("node:fs")>();
 	const readFileSync = ((path: any, ...rest: any[]): any => {
 		if (fault.read !== null && String(path) === fault.read) {
 			fault.read = null;
-			throw Object.assign(new Error("EIO: i/o error"), { code: "EIO" });
+			throw Object.assign(new Error(`${fault.code}: failed`), { code: fault.code });
 		}
 		return (real.readFileSync as any)(path, ...rest);
 	}) as typeof real.readFileSync;
@@ -38,6 +38,7 @@ const { ScrubStore, readScrubFile } = await import("../src/scrub/store.ts");
 const { ScrubService } = await import("../src/scrub/service.ts");
 const { createScrub } = await import("../src/scrub/setup.ts");
 const { scrubCommand } = await import("../src/cli/scrub.ts");
+const { harness, chainFixture, cleanHarnessDirs } = await import("./scrub-batch-harness.mts");
 
 const ROOT = join(process.cwd(), "tmp", "scrub-state-parser-tests");
 mkdirSync(ROOT, { recursive: true });
@@ -46,6 +47,7 @@ const casePath = (): string => join(mkdtempSync(join(ROOT, `case-${n++}-`)), "sc
 
 beforeEach(() => {
 	fault.read = null;
+	fault.code = "EIO";
 	vi.spyOn(console, "log").mockImplementation(() => {});
 	vi.spyOn(console, "error").mockImplementation(() => {});
 });
@@ -53,6 +55,7 @@ afterEach(() => {
 	vi.restoreAllMocks();
 });
 afterAll(() => rmSync(ROOT, { recursive: true, force: true }));
+afterAll(cleanHarnessDirs);
 
 const AT = "2026-12-01T12:00:00.000Z";
 const HIDE = "value-that-stays-hidden";
@@ -243,5 +246,83 @@ describe("a state file that can't be read right now", () => {
 		});
 		expect(wiring.service).toBeUndefined();
 		expect(wiring.problem()).toContain("could not be read just now (EIO)");
+	});
+});
+
+describe("a place and a reason for every refusal", () => {
+	it.each([
+		["version", 2],
+		["clockFloorMs", HIDE],
+		["cooldownUntilMs", -1],
+		["scrubs", []],
+		["grants", {}],
+		["manual", {}]
+	] as Array<[string, unknown]>)("names %s at the top level", (name, value) => {
+		expect(readScrubFile(saved({ ...file(), [name]: value })).why).toBe(`malformed at ${name}`);
+	});
+
+	it("tells two scrubs with long ids apart by their position", () => {
+		const content = file();
+		const long = HIDE.repeat(3);
+		content.scrubs = { ...content.scrubs, [long]: { scrubId: long } };
+		expect(readScrubFile(saved(content)).why).toBe("malformed at scrubs[1]");
+	});
+
+	it("says that a file without permission is not readable", () => {
+		const path = saved(file());
+		fault.read = path;
+		fault.code = "EACCES";
+		expect(readScrubFile(path).why).toBe("not readable (EACCES)");
+	});
+});
+
+describe("a read that fails", () => {
+	const lines = (): string[] =>
+		vi
+			.mocked(console.error)
+			.mock.calls.map((c) => String(c[0]))
+			.filter((l) => /could not be read \(EIO\)/.test(l));
+
+	it("is logged once, and again after a read that worked", () => {
+		const path = saved(file());
+		const store = new ScrubStore(path);
+		for (let i = 0; i < 2; i++) {
+			fault.read = path;
+			store.read();
+		}
+		expect(lines()).toHaveLength(1);
+		expect(lines()[0]).toContain(path);
+		expect(store.read().ok).toBe(true);
+		writeFileSync(path, `${JSON.stringify(file())}\n`);
+		fault.read = path;
+		store.read();
+		expect(lines()).toHaveLength(2);
+	});
+
+	it("is not taken for an empty state when the file was moved away between the look and the read", () => {
+		const path = saved(file());
+		const store = new ScrubStore(path);
+		fault.read = path;
+		fault.code = "ENOENT";
+		expect(store.read()).toMatchObject({ ok: false, busy: "ENOENT" });
+		expect(store.read().ok).toBe(true);
+	});
+
+	it("after GitHub did the work says that the result was not saved", async () => {
+		const h = harness({ chains: [chainFixture()] });
+		let looks = 0;
+		h.github.allIssues = vi.fn(async () => (looks++ === 0 ? { count: 1, lowest: 4 } : { count: 0, lowest: undefined }));
+		h.github.transferIssueToHolding = vi.fn(async () => {
+			writeFileSync(h.statePath, `${readFileSync(h.statePath, "utf8")}\n`);
+			fault.read = h.statePath;
+			return { nodeId: "n", number: 4 };
+		});
+		const message = await h.call({ action: "issue_transfer_out", scrubToken: "tok-1" }).then(
+			() => "ran",
+			(err: Error) => err.message
+		);
+		expect(message).toBe(
+			"scrub: its state file could not be read just now (EIO). This call's result was not saved. If it had already sent something to GitHub, that stands; look at session_status before trying again."
+		);
 	});
 });
