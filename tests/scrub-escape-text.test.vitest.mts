@@ -27,7 +27,7 @@ import * as owned from "../src/append-owned.ts";
 import { runCli } from "../src/cli/cli.ts";
 import { writeScrubFile } from "../src/cli/scrub.ts";
 import { readScrubFile } from "../src/scrub/store.ts";
-import type { ChainRecord, ScrubState } from "../src/scrub/types.ts";
+import type { ArchivedIssue, ChainRecord, ScrubState } from "../src/scrub/types.ts";
 
 afterAll(cleanRestoreDirs);
 
@@ -112,8 +112,11 @@ describe("a manual.md entry is one line", () => {
 			}
 		);
 		await h.call(actionArgs({ action: "settings_restore", kinds: ["actions"] }));
-		expect(h.manual()).toContain(`(${ESCAPED})`);
-		expect(h.manual().split("\n")).toHaveLength(2);
+		// The refused list gets its entry, and the restore records the failure in a second one.
+		expect(h.manual()).toBe(
+			`-  ${REPO}: the snapshot's selected actions could not be applied (${ESCAPED}) — Actions was put back OFF; retry settings_restore actions or waive it\n` +
+				`- scrub-1 ${REPO}: the restore of actions "actions" failed with 422 — waivable with restore_waive\n`
+		);
 	});
 
 	it("14: the same through root's waive", async () => {
@@ -156,16 +159,17 @@ describe("a manual.md entry is one line", () => {
 describe("what root's scrub commands print is escaped", () => {
 	it("16: show-archive keeps the layout and the content", async () => {
 		const h = withChain();
-		const issue = {
+		const issue: ArchivedIssue = {
 			nodeId: "n",
-			number: 1,
+			originalNumber: 1,
 			title: "t\u007f",
 			body: "a\u009bb\u202ec",
 			state: "open" as const,
 			createdAt: null,
 			closedAt: null,
 			labels: [],
-			comments: []
+			comments: [],
+			archivedAt: iso(T0)
 		};
 		h.store.appendArchive(REPO, issue, { scrubId: "scrub-1", oldId: 11 });
 		const dir = join(h.dir, "archive");
