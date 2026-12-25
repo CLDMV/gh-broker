@@ -1240,6 +1240,7 @@ export class FakeGitHub {
 					body: {
 						data: {
 							repository: {
+								hasIssuesEnabled: repo.has_issues,
 								issues: {
 									totalCount: issues.filter((i) => i.pull_request === undefined).length,
 									pageInfo: { hasNextPage: after + 100 < issues.length, endCursor: page.at(-1)?.node_id ?? null },

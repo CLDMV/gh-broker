@@ -46,7 +46,7 @@ const octokit = (routes: Record<string, unknown>): any => ({
 const ISSUES = "GET /repos/{owner}/{repo}/issues";
 const allIssues = (routes: Record<string, unknown>) =>
 	scrubGithub(() => octokit(routes), "example-org/holding").allIssues("example-org/repo");
-const counts = (totalCount: unknown) => ({ data: { repository: { issues: { totalCount } } } });
+const counts = (totalCount: unknown) => ({ data: { repository: { hasIssuesEnabled: true, issues: { totalCount } } } });
 
 describe("the zero-issue gate reads twice (16)", () => {
 	it("a body that is not a list throws", async () => {
