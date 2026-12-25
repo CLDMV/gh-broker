@@ -21,7 +21,7 @@
  */
 import { otpCommand, type OtpDeps } from "./otp-cli.ts";
 import { agentCommand, type AgentDeps } from "./agent-cli.ts";
-import { lockClearCommand, scrubCommand, scrubHelp, waive, type ScrubDeps } from "./scrub.ts";
+import { escapedOutput, lockClearCommand, scrubCommand, scrubHelp, waive, type ScrubDeps } from "./scrub.ts";
 import { RECONNECT_HELP, reconnect, type ReconnectDeps } from "./reconnect.ts";
 import { UPGRADE_HELP, upgradeCommand, type UpgradeDeps } from "./upgrade.ts";
 import { CONNECT_HELP, runBridge, type ConnectDeps } from "./connect.ts";
@@ -138,9 +138,11 @@ export async function runCli(argv: string[], d: CliDeps): Promise<number> {
 		if (group === "scrub") {
 			// lock-clear checks the LIVE holding count and waive's walked→restored updates
 			// the SCRUB-LOCK.json marker (a GitHub read/write), so both run async.
-			if (command === "lock-clear") return await lockClearCommand(rest, config, d);
-			if (command === "waive") return await waive(rest, config, d);
-			return await scrubCommand(command!, rest, config, d);
+			return await escapedOutput(d, async (safe) => {
+				if (command === "lock-clear") return await lockClearCommand(rest, config, safe);
+				if (command === "waive") return await waive(rest, config, safe);
+				return await scrubCommand(command!, rest, config, safe);
+			});
 		}
 		return await (group === "otp" ? otpCommand : agentCommand)(command!, rest, config, d);
 	} catch (err) {

@@ -26,7 +26,8 @@ import type { ConfigLayer } from "./config-merge.ts";
 import { randomBytes } from "node:crypto";
 import { SCRUB_DEFAULTS } from "../core/config.ts";
 import { fileSignature, writeFileAtomic, type AtomicWriteIo } from "./otp.ts";
-import { appendManualLine } from "../append-owned.ts";
+import { appendManualLine, manualEntry } from "../append-owned.ts";
+import { escapeText } from "../escape-text.ts";
 import { readdirSync } from "node:fs";
 import { archiveFileName, type ScrubFileReading } from "../scrub/store.ts";
 
@@ -436,7 +437,7 @@ function showArchive(rest: string[], config: ConfigLayer, d: ScrubDeps): number 
 	}
 	for (const f of found) {
 		d.log(`# ${f.label}`);
-		d.log(f.text);
+		for (const line of f.text.split("\n")) d.log(line);
 	}
 	for (const p of problems) d.error(p);
 	if (found.length === 0 && problems.length === 0) throw missing;
@@ -459,18 +460,17 @@ function showSnapshot(rest: string[], config: ConfigLayer, d: ScrubDeps): number
 	if (live.length > 1) throw new Error(`${live.length} unfinished chains at ${chainName} — name them apart or retire one first`);
 	const chain = live[0]!;
 	if (!chain.snapshot) throw new Error(`the chain at ${chainName} has no snapshot yet — settings_snapshot runs first`);
-	d.log(
-		JSON.stringify(
-			{
-				takenAt: chain.snapshot.takenAt,
-				kinds: chain.snapshot.kinds,
-				issueState: chain.snapshot.issueState,
-				orgSecretAccess: chain.snapshot.orgSecretAccess
-			},
-			null,
-			2
-		)
+	const text = JSON.stringify(
+		{
+			takenAt: chain.snapshot.takenAt,
+			kinds: chain.snapshot.kinds,
+			issueState: chain.snapshot.issueState,
+			orgSecretAccess: chain.snapshot.orgSecretAccess
+		},
+		null,
+		2
 	);
+	for (const line of text.split("\n")) d.log(line);
 	return 0;
 }
 
@@ -713,8 +713,9 @@ function flushManual(d: ScrubDeps, path: string): void {
 		);
 	} catch (err) {
 		d.error(
-			`warning: the change was saved but its line could not be added to ${file} (${err instanceof Error ? err.message : String(err)}). The broker adds it later, or add it by hand:\n${queued.map((e) => `- ${e.line}`).join("\n")}`
+			`warning: the change was saved but its line could not be added to ${file} (${err instanceof Error ? err.message : String(err)}). The broker adds it later, or add it by hand:`
 		);
+		for (const e of queued) d.error(manualEntry(e.line).trimEnd());
 		return;
 	}
 	const ids = new Set(queued.map((e) => e.id));
@@ -764,6 +765,20 @@ export interface ScrubDeps {
 	/** The repo at a full name, or undefined when there is none (404) — resume
 	 * --after-squat's check that a human really removed the squatter (design #291 §4, PC). */
 	identity: (fullName: string) => Promise<{ id: number; fullName: string } | undefined>;
+}
+
+/**
+ * Runs one root `scrub` command with its output escaped: names, reasons and GitHub's texts are
+ * in it. One `log` or `error` call is one line, so everything but a tab is escaped; a command
+ * with several lines of its own makes a call for each. A thrown message is escaped whole.
+ */
+export async function escapedOutput<D extends ScrubDeps>(d: D, run: (safe: D) => Promise<number>): Promise<number> {
+	const line = (text: string): string => text.split("\t").map(escapeText).join("\t");
+	try {
+		return await run({ ...d, log: (text: string) => d.log(line(text)), error: (text: string) => d.error(line(text)) });
+	} catch (err) {
+		throw new Error(escapeText(errMessage(err)), { cause: err });
+	}
 }
 
 /** Run one `scrub` subcommand. Returns the exit code; throws on a failure the dispatcher reports. */
