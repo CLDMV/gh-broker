@@ -1413,6 +1413,7 @@ export class ScrubService implements ScrubVerbs {
 			throw new ScrubRefusal(`a ${kind} reserve runs in the moved-out phase (the chain is ${chain.phase}). Nothing was reserved.`, {
 				scrub: context
 			});
+		this.refuseClosedSession(chain, context, "Nothing was reserved.");
 		if (kind === "delete") {
 			// An unresolved transfer record means an issue may be in holding with no recorded
 			// node id — the delete would strand it. The adoption settles it first.
@@ -1516,6 +1517,8 @@ export class ScrubService implements ScrubVerbs {
 				throw new ScrubRefusal(`the chain at ${fullName} vanished while the reserve ran. Nothing was reserved.`, { scrub: context });
 			if (chain2.phase !== "moved-out")
 				throw new ScrubRefusal(`the chain at ${fullName} is not in the moved-out phase anymore. Nothing was reserved.`, { scrub: context });
+			// session_close takes no entry, so it can land while the reserve reads.
+			this.refuseClosedSession(chain2, context, "Nothing was reserved.");
 			if (kind === "npm_ack" && ackLive !== undefined && ackCovers(chain2.npmAck, ackLive))
 				throw new ScrubRefusal(`the npm ack at ${fullName} is already recorded. Nothing was reserved.`, { scrub: context });
 			const createdAt = nextStepBoundary(now);
@@ -5586,9 +5589,19 @@ export class ScrubService implements ScrubVerbs {
 		);
 	}
 
+	/** A closed session is never live again, so no delete or ack reservation brings it back. */
+	private refuseClosedSession(chain: ChainRecord, context: ScrubAudit, then: string): void {
+		if (chain.sessions.at(-1)?.closedAt === undefined) return;
+		throw new ScrubRefusal(
+			`the chain has no live session: the last one was closed. Open a continuation session first, then reserve again. ${then}`,
+			{ scrub: context }
+		);
+	}
+
 	private requireLiveSession(state: ScrubState, chain: ChainRecord, caller: Caller, context: ScrubAudit): SessionRecord {
 		const now = this.effectiveNow(state);
 		const current = chain.sessions.at(-1);
+		this.refuseClosedSession(chain, context, "Cancel this reservation before that: it holds the one slot.");
 		if (!current || !sessionIsLive(chain, current, state, now))
 			throw new ScrubRefusal(
 				"the chain has no live session — a delete or ack consumes against one; the pending reservation keeps it alive",
