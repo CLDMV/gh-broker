@@ -79,7 +79,8 @@ const storeWith = (given: Record<string, unknown>) => {
 		writeStore: (path: string, s: ScrubState, expected: string) => writeScrubFile(path, s, OWNER, { expected }),
 		rename: (from: string, to: string) => renameSync(from, to),
 		readArchive: () => "",
-		identity: async (name: string) => (name === REPO ? { id: 42, fullName: REPO } : undefined)
+		identity: async (name: string) => (name === REPO ? { id: 42, fullName: REPO } : undefined),
+		actionsEnabled: async () => false
 	});
 	return { d, statePath };
 };
