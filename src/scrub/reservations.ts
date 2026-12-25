@@ -127,9 +127,10 @@ export function packagesLeftOut(list: readonly string[], live: { provenance: boo
 }
 
 /** Whether a recorded npm ack covers what the registry shows now: an ack exists and names every package with
- * provenance. An ack that leaves one out, or no ack, covers nothing, and a new one may be given. */
-export function ackCovers(ack: ChainRecord["npmAck"], live: { provenance: boolean; packages: string[] }): boolean {
-	return ack !== null && packagesLeftOut(ack.packages, live).length === 0;
+ * provenance. An ack that leaves one out, or no ack, covers nothing, and a new one may be given. Nothing counts as
+ * covered when the registry read failed (`null`). */
+export function ackCovers(ack: ChainRecord["npmAck"], live: { provenance: boolean; packages: string[] } | null): boolean {
+	return ack !== null && live !== null && packagesLeftOut(ack.packages, live).length === 0;
 }
 
 /**
@@ -137,13 +138,14 @@ export function ackCovers(ack: ChainRecord["npmAck"], live: { provenance: boolea
  * its delete until one is confirmed, its npm ack until one is recorded — a first open has
  * no chain yet and counts both. A finished or aborted chain needs no more reservations.
  */
-export function remainingReservations(chain: ChainRecord | undefined, live?: { provenance: boolean; packages: string[] }): number {
+export function remainingReservations(chain: ChainRecord | undefined, live?: { provenance: boolean; packages: string[] } | null): number {
 	if (!chain) return 2;
 	if (chain.phase === "finished" || chain.phase === "aborted") return 0;
 	let n = 0;
 	if (chain.delete.confirmed === null) n++;
-	// An ack that leaves out a package the registry shows now is renewed, so it still needs its reservation.
-	if (!ackCovers(chain.npmAck, live ?? { provenance: false, packages: [] })) n++;
+	// An ack that leaves out a package the registry shows now is renewed, so it still needs its reservation. With no
+	// read made (`undefined`), the ack counts as it is recorded.
+	if (!ackCovers(chain.npmAck, live === undefined ? { provenance: false, packages: [] } : live)) n++;
 	return n;
 }
 
