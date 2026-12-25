@@ -57,6 +57,19 @@ describe("an empty holding repo", () => {
 		await expect(read(second(true), [PULL])).resolves.toBe(0);
 	});
 
+	it("keeps GitHub's status on a second count that fails", async () => {
+		const ok = octokit(undefined);
+		const refused = Object.assign(new Error("Forbidden"), { status: 403 });
+		ok.request = vi.fn(async (route: string) => {
+			if (route === "POST /graphql") throw refused;
+			return { data: [], status: 200, headers: {}, url: "" };
+		});
+		await expect(holdingIssueCount(ok, "example-org", "holding")).rejects.toMatchObject({
+			message: `holding repo ${HOLDING}: Forbidden`,
+			status: 403
+		});
+	});
+
 	it("is zero while Issues is on", async () => {
 		await expect(read(second(true))).resolves.toBe(0);
 	});
