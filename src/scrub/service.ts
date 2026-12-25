@@ -374,6 +374,9 @@ function sectionContextOf(context: ScrubAudit, scope2: { scrub: ScrubRecord }): 
 /** What a call started on, named so that no later look-up can end on another chain. */
 type StartScope = { scrub: Pick<ScrubRecord, "scrubId">; chain: Pick<ChainRecord, "oldId" | "nonce" | "oldName"> };
 
+/** The reason on a drawn item that a cancel named while it was being drawn: it is never put back to ready. */
+const CANCEL_MIDWAY = "cancel came while it was being drawn";
+
 /** What the open draw reads before its compare-and-set. */
 interface OpenReads {
 	issues: number | undefined;
@@ -607,7 +610,10 @@ export class ScrubService implements ScrubVerbs {
 	 * cancel, batch_cancel, batch_approve and a closed connection never take it: they are
 	 * the way out.
 	 */
-	private readonly createInFlight = new Map<number, { action: string; repo: string; since: string; reservationId?: string }>();
+	private readonly createInFlight = new Map<
+		number,
+		{ action: string; repo: string; since: string; reservationId?: string; grantId?: string }
+	>();
 
 	/** Refuse while an action holds the chain's entry. */
 	private checkInFlight(oldId: number, context: ScrubAudit): void {
@@ -626,9 +632,16 @@ export class ScrubService implements ScrubVerbs {
 	}
 
 	/** Take the chain's entry. The returned function gives back this entry and no other. */
-	private enterInFlight(oldId: number, action: string, repo: string, context: ScrubAudit, reservationId?: string): () => void {
+	private enterInFlight(
+		oldId: number,
+		action: string,
+		repo: string,
+		context: ScrubAudit,
+		reservationId?: string,
+		grantId?: string
+	): () => void {
 		this.checkInFlight(oldId, context);
-		const entry = { action, repo, since: iso(this.now()), ...(reservationId !== undefined ? { reservationId } : {}) };
+		const entry = { action, repo, since: iso(this.now()), ...(reservationId !== undefined ? { reservationId } : {}), grantId };
 		this.createInFlight.set(oldId, entry);
 		return () => {
 			if (this.createInFlight.get(oldId) === entry) this.createInFlight.delete(oldId);
@@ -2391,9 +2404,15 @@ export class ScrubService implements ScrubVerbs {
 			// Drop the wanted items (all of them when none were named), and revoke the
 			// grant when nothing is left ready.
 			const names = wanted ? new Set(wanted.map((n) => n.toLowerCase())) : undefined;
+			// A drawn item can go back to ready while its step runs: the cancel is kept on it, so it doesn't.
+			const running: string[] = [];
 			const items = grant.items.map((item) => {
-				if (item.status !== "ready") return item;
 				if (names && !names.has(item.name.toLowerCase())) return item;
+				if (item.status === "drawn" && [...this.createInFlight.values()].some((r) => r.grantId === grantId && r.repo === item.name)) {
+					running.push(item.name);
+					return { ...item, reason: CANCEL_MIDWAY };
+				}
+				if (item.status !== "ready") return item;
 				return { ...item, status: "dropped" as const, reason: "cancelled" };
 			});
 			const anyReady = items.some((i) => i.status === "ready");
@@ -2402,8 +2421,10 @@ export class ScrubService implements ScrubVerbs {
 			);
 			this.store.write({ ...state, grants });
 			const dropped = items.filter((i) => i.status === "dropped" && i.reason === "cancelled").map((i) => i.name);
+			const note = `already being drawn: ${running.join(", ")}. That step may still finish; the item is not put back to ready`;
+			const extra = { ...(anyReady ? {} : { revoked: true }), ...(running.length > 0 ? { note } : {}) };
 			return {
-				result: { grantId, dropped, ...(anyReady ? {} : { revoked: true }), items: items.map((i) => ({ name: i.name, status: i.status })) },
+				result: { grantId, dropped, ...extra, items: items.map((i) => ({ name: i.name, status: i.status })) },
 				audit: { ...context, target: `grant ${grantId} — dropped ${dropped.length} item(s)` }
 			};
 		});
@@ -2415,7 +2436,8 @@ export class ScrubService implements ScrubVerbs {
 	 * `ready → drawn` is a compare-and-set under the store mutex, written durably before
 	 * any upstream call, so two concurrent draws of one item run the step once. A step
 	 * that fails after that follows the per-step action's own rules; the item stays
-	 * `drawn` with the outcome recorded, never `dropped`.
+	 * `drawn` with the outcome recorded, never `dropped`. The exception is `putBack`: a session
+	 * that ended before anything was sent or recorded leaves the item `ready`.
 	 */
 	private async batchDraw(rawArgs: Record<string, unknown>, caller: Caller): Promise<ScrubCallOutcome> {
 		const action = "batch_draw";
@@ -2517,10 +2539,7 @@ export class ScrubService implements ScrubVerbs {
 		 * during the reads is refused with the way on, and the item stays ready. */
 		const requireSession = (state: ScrubState, now: ChainRecord | undefined): void => {
 			if (grant.step !== "open" && now && !this.startSessionLive(state, now, now.sessions.at(-1)))
-				throw new ScrubRefusal(
-					`the chain at ${fullName} has no live session anymore — nothing was drawn and nothing was saved; the item stays ready. Open a continuation session first, while the grant is still live, then draw it again under the session name the grant was approved for ("${grant.session}"): another name revokes the whole grant, and a draw without a live session drops the item and halts the chain`,
-					{ scrub: context }
-				);
+				throw new ScrubRefusal(this.drawSessionText(fullName, grant.session), { scrub: context });
 		};
 		/** The item still ready and its chain as the first read had it: the draw decided on that. An
 		 * action that started and ended during a read leaves no entry to see, only this. */
@@ -2806,7 +2825,7 @@ export class ScrubService implements ScrubVerbs {
 				)
 			});
 			// Taken after the write, so a failed write holds nothing.
-			release = this.enterInFlight(heldId, "batch_draw", item.name, context);
+			release = this.enterInFlight(heldId, "batch_draw", item.name, context, undefined, grant.grantId);
 		});
 		try {
 			return await this.drawStep(grant, item, caller, context, chain, identity, openReads);
@@ -2839,7 +2858,7 @@ export class ScrubService implements ScrubVerbs {
 			if (!chain) throw new ScrubRefusal(`no chain of scrub ${grant.scrubId} at ${item.name} for the ack`, { scrub: context });
 			return await this.drawNpmAckStep(grant, item, caller, context, chain);
 		} catch (err) {
-			// The step failed after the CAS: the item stays drawn with the outcome recorded
+			// The step failed after the CAS: a drawn item stays drawn with the outcome recorded
 			// (never dropped), and the per-step action's own rules govern the ground.
 			const reason = errMessage(err).slice(0, 200);
 			await this.store
@@ -2851,7 +2870,10 @@ export class ScrubService implements ScrubVerbs {
 							g.grantId === grantId
 								? {
 										...g,
-										items: g.items.map((i) => (i.name.toLowerCase() === fullName.toLowerCase() ? { ...i, reason: `failed: ${reason}` } : i))
+										// An item put back to ready has no outcome to keep.
+										items: g.items.map((i) =>
+											i.name.toLowerCase() === fullName.toLowerCase() && i.status === "drawn" ? { ...i, reason: `failed: ${reason}` } : i
+										)
 									}
 								: g
 						)
@@ -3133,8 +3155,11 @@ export class ScrubService implements ScrubVerbs {
 				);
 			if (chain2.delete.attempted !== a.saw)
 				return refuseSave("the chain's delete is already attempted — the attempted write refuses a second record");
-			if (!this.startSessionLive(state, chain2, a.start.session))
+			if (!this.startSessionLive(state, chain2, a.start.session)) {
+				const back = single ? undefined : this.putBack(state, a.grantId, fullName);
+				if (back !== undefined) throw new ScrubRefusal(back, { scrub: context });
 				return refuseSave("the session this call started in was closed or ran out while the call ran — the attempted write refuses");
+			}
 			const attempted = iso(this.now());
 			const retries = a.saw !== null ? (chain2.delete.retries ?? 0) + 1 : chain2.delete.retries;
 			try {
@@ -3311,9 +3336,11 @@ export class ScrubService implements ScrubVerbs {
 				throw new ScrubRefusal(`the chain is halted: ${this.haltReason(chain)} — the ack write refuses`, { scrub: context });
 			if (ackCovers(chain.npmAck, provenance)) throw new ScrubRefusal("the npm ack is already recorded", { scrub: context });
 			if (!this.startSessionLive(state, chain, started.sessions.at(-1)))
-				throw new ScrubRefusal("the session this call started in was closed or ran out while the call ran — the ack write refuses", {
-					scrub: context
-				});
+				throw new ScrubRefusal(
+					this.putBack(state, grant.grantId, item.name) ??
+						"the session this call started in was closed or ran out while the call ran — the ack write refuses",
+					{ scrub: context }
+				);
 			this.store.write({
 				...state,
 				scrubs: {
@@ -5596,6 +5623,23 @@ export class ScrubService implements ScrubVerbs {
 			`the chain has no live session: the last one was closed. Open a continuation session first, then reserve again. ${then}`,
 			{ scrub: context }
 		);
+	}
+
+	/** A draw refused because its session is gone: nothing happened, and this is the way on. */
+	private drawSessionText(fullName: string, approved: string): string {
+		return `the chain at ${fullName} has no live session anymore — nothing was drawn and nothing was saved; the item stays ready. Open a continuation session first, while the grant is still live, then draw it again under the session name the grant was approved for ("${approved}"): another name revokes the whole grant, and a draw without a live session drops the item and halts the chain`;
+	}
+
+	/** A drawn item whose session ended before anything was sent or recorded goes back to ready, in the
+	 * caller's own section, and the refusal's text is returned. A canceled item, or one under a grant that isn't
+	 * live, stays used up. */
+	private putBack(state: ScrubState, grantId: string | undefined, fullName: string): string | undefined {
+		const grant = state.grants.find((g) => g.grantId === grantId);
+		if (!grant || !grantLive(grant, this.effectiveNow(state))) return undefined;
+		if (grant.items.some((i) => i.name.toLowerCase() === fullName.toLowerCase() && i.reason === CANCEL_MIDWAY)) return undefined;
+		const items = grant.items.map((i) => (i.name.toLowerCase() === fullName.toLowerCase() ? { ...i, status: "ready" as const } : i));
+		this.store.write({ ...state, grants: state.grants.map((g) => (g === grant ? { ...g, items } : g)) });
+		return this.drawSessionText(fullName, grant.session);
 	}
 
 	private requireLiveSession(state: ScrubState, chain: ChainRecord, caller: Caller, context: ScrubAudit): SessionRecord {

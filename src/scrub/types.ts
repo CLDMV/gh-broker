@@ -312,7 +312,8 @@ export type BatchStep = ReservationKind;
  * minus the grant status. Shared by the reservation and the grant. */
 export type BatchItemPayload = Omit<BatchGrantItem, "status" | "reason">;
 
-/** One batch grant item's status (§3c): ready → drawn or dropped; drawn never moves back. */
+/** One batch grant item's status (§3c): ready → drawn or dropped. A drawn item moves back to ready only when
+ * its session ended before anything was sent or recorded. */
 export type BatchItemStatus = "ready" | "drawn" | "dropped";
 
 /** One recorded item of a batch grant (§3c): the repo id and canonical name the broker
@@ -322,7 +323,8 @@ export interface BatchGrantItem {
 	name: string;
 	status: BatchItemStatus;
 	/** Why it dropped (§3c): the bucket-4 reason, `aborted`, `halted`, `revoked`, or
-	 * the agent's own cancel. A drawn item keeps its step outcome here. */
+	 * the agent's own cancel. A drawn item keeps its step outcome here, or that
+	 * a cancel came while it was being drawn. */
 	reason?: string;
 	/** The destruction set the broker read at reserve, re-read at every later check. */
 	destructionSet: DestructionSet;

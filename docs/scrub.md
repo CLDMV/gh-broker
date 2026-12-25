@@ -202,7 +202,7 @@ The reserve text states the grant's real length (for example `20 min` or `1 h 30
 - **It isn't the repository that was approved** (it's gone, renamed, or has a different id): the whole grant ends, and that repository's chain is halted.
 - **The call comes from another connection or session name:** the whole grant ends. No chain is halted.
 - **Another scrub owns the chain, or its recreate isn't confirmed yet:** the whole grant ends, with no new halt.
-- **It was already drawn or dropped:** the call is refused and nothing changes. A step that fails after its draw stays drawn, so retrying it needs a per-repository reservation.
+- **It was already drawn or dropped:** the call is refused and nothing changes. A step that fails after its draw stays drawn, so retrying it needs a per-repository reservation. The exception: when the session ran out or was closed before anything was sent or recorded, the repository goes back to ready and can be drawn again once a continuation session is open, unless the grant is over or `batch_cancel` named it in the meantime.
 
 ---
 
