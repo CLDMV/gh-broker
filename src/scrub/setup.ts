@@ -33,7 +33,7 @@ import type { Config, SecretStore } from "../types.ts";
 import { base32Decode } from "../otp/totp.ts";
 import { SCRUB_DEFAULTS } from "../core/config.ts";
 import { ScrubService, type ScrubServiceOptions } from "./service.ts";
-import { ScrubStore } from "./store.ts";
+import { ScrubStore, busyReading } from "./store.ts";
 import { scrubStatePath } from "./paths.ts";
 import type { ScrubGithub } from "./github.ts";
 import { grantLive, scrubLimits } from "./reservations.ts";
@@ -183,6 +183,8 @@ export async function createScrub(
 	try {
 		await store.run(() => {
 			const read = store.read();
+			// A file that couldn't be read now is read again later, so its grants must not be left live.
+			if (!read.ok && read.busy !== undefined) throw new Error(busyReading(read.busy));
 			if (!read.ok) return;
 			const now = effectiveNow(read.state, Date.now());
 			const grants = read.state.grants.map((g) => (grantLive(g, now) ? { ...g, revoked: "connection" as const } : g));
