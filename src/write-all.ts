@@ -155,6 +155,8 @@ export interface FollowIo extends AtomicWriteIo {
 	 * does not work the place out again; it only compares, just before the rename, and stops if it changed.
 	 */
 	place?: string;
+	/** The setting {@link resolveWriteTarget} names when it refuses a link. */
+	setting?: string;
 }
 
 const MAX_LINKS = 40;
@@ -205,9 +207,12 @@ function throughLink(folder: string): boolean {
  * file on the system. A linked folder on the way is followed by the system without that check. A link that
  * points nowhere is refused, and so is a missing folder behind a link. An error from the system other than "no such file"
  * for the last part (a folder that can't be looked at, say) is thrown as it is, and never taken for "not
- * there". Nothing is written.
+ * there". A place that exists and isn't a regular file (a device, a folder, a fifo, a socket) is refused:
+ * a rename would replace it. Nothing is written.
+ *
+ * `setting` is what a refused link says to set instead: the one that names this file, or "" if none does.
  */
-export function resolveWriteTarget(path: string, trustedUid = 0): string {
+export function resolveWriteTarget(path: string, trustedUid = 0, setting = "secrets.path"): string {
 	let current = path;
 	let followed = false;
 	for (let hops = 0; hops <= MAX_LINKS; hops++) {
@@ -242,11 +247,16 @@ export function resolveWriteTarget(path: string, trustedUid = 0): string {
 				cause: err
 			});
 		}
-		if (!st.isSymbolicLink()) return place;
+		if (!st.isSymbolicLink()) {
+			if (st.isFile()) return place;
+			const what = place === path ? `${path} isn't a file` : `${path} means ${place}, which isn't a file`;
+			throw new PlaceRuleError(`${what}; nothing was written there.`);
+		}
 		const fst = statSync(folder);
 		if (fst.uid !== trustedUid || (fst.mode & 0o022) !== 0) {
+			const other = setting && `, or set ${setting} to the real place`;
 			throw new PlaceRuleError(
-				`${place} is a link in a folder that others can write to (${folder}); nothing was changed. Put the file itself there, or set secrets.path to the real place.`
+				`${place} is a link in a folder that others can write to (${folder}); nothing was changed. Put the file itself there${other}.`
 			);
 		}
 		const target = readlinkSync(place);
@@ -265,9 +275,9 @@ export function writeFileFollowingLink(
 	path: string,
 	text: string,
 	owner: { uid?: number; gid?: number; mode?: number },
-	{ trustedUid, place, ...io }: FollowIo = {}
+	{ trustedUid, place, setting, ...io }: FollowIo = {}
 ): void {
-	const target = place ?? resolveWriteTarget(path, trustedUid);
+	const target = place ?? resolveWriteTarget(path, trustedUid, setting);
 	const before = io.beforeRename;
 	io = {
 		syncDir: true, // the rename itself must survive a power cut
@@ -278,7 +288,7 @@ export function writeFileFollowingLink(
 		// can't be told from here.
 		beforeRename: () => {
 			before?.();
-			if (resolveWriteTarget(path, trustedUid) !== target)
+			if (resolveWriteTarget(path, trustedUid, setting) !== target)
 				throw new PlaceRuleError(
 					`${path} now means another file than when this ${place === undefined ? "write" : "run"} began; this file was not changed.`
 				);

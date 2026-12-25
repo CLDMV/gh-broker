@@ -33,7 +33,7 @@ import {
 } from "node:fs";
 import { join, dirname } from "node:path";
 import { NODE_PATH } from "./agents.ts";
-import { fsyncPath, resolveWriteTarget, writeFileFollowingLink, type FollowIo } from "../write-all.ts";
+import { fsyncPath, writeFileFollowingLink, type FollowIo } from "../write-all.ts";
 import { copyRuntimeDeps, runtimeDepDirs } from "./runtime-deps.ts";
 
 /** The directory the broker's node (NODE_PATH) lives in: root:root 0755, never service-user-owned. */
@@ -207,11 +207,7 @@ export function writeCredsDropin(names: string[], credsDir: string, unitName = "
 	mkdirp(dir, 0o755, 0, 0);
 	const lines = ["[Service]", ...names.map((n) => `LoadCredentialEncrypted=${n}:${join(credsDir, `${n}.cred`)}`), ""];
 	const file = join(dir, "creds.conf");
-	const place = resolveWriteTarget(file);
-	// A link to /dev/null masks a drop-in, and a rename would replace the device itself.
-	const there = lstatSync(place, { throwIfNoEntry: false });
-	if (there && !there.isFile()) throw new Error(`${file} means ${place}, which isn't a file; nothing was written there.`);
-	writeFileFollowingLink(file, lines.join("\n"), { mode: 0o644 }, { place });
+	writeFileFollowingLink(file, lines.join("\n"), { mode: 0o644 }, { setting: "" });
 	run("systemctl", ["daemon-reload"]);
 }
 
@@ -582,5 +578,10 @@ export function deployDist(srcDir: string, destDir: string, svcUser: string, svc
  */
 export function writeConfigFile(path: string, obj: unknown, svcGroup: string, io: FollowIo = {}): void {
 	const gid = requireGid(svcGroup);
-	writeFileFollowingLink(path, JSON.stringify(obj, null, "\t") + "\n", { uid: 0, gid, mode: 0o640 }, io);
+	writeFileFollowingLink(
+		path,
+		JSON.stringify(obj, null, "\t") + "\n",
+		{ uid: 0, gid, mode: 0o640 },
+		{ setting: "GH_BROKER_CONFIG", ...io }
+	);
 }
