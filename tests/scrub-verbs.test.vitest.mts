@@ -241,6 +241,7 @@ describe("the daemon implementation bounds its reads", () => {
 		request: vi.fn(async (route: string, params: Record<string, unknown>) => {
 			capture.push({ route, ...params });
 			if (route.includes("repos/{owner}/{repo}/issues")) return { data: [] };
+			if (route === "POST /graphql") return { data: { data: { repository: { hasIssuesEnabled: true, issues: { totalCount: 0 } } } } };
 			if (route === "GET /repos/{owner}/{repo}") return { data: { id: 1, full_name: "example-org/holding" } };
 			return { data: [] };
 		})

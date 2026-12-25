@@ -22,7 +22,7 @@
  */
 
 import type { Octokit } from "@octokit/core";
-import { errStatus, isRecord, req, walkList, withSignal } from "./rest.ts";
+import { errStatus, expectNoIssues, isRecord, req, walkList, withSignal } from "./rest.ts";
 
 /** The marker file's path on the holding repo's default branch. */
 export const HOLDING_MARKER = "SCRUB-LOCK.json";
@@ -99,6 +99,10 @@ export async function holdingIssueCount(
 	// A list capped while every row seen was a PR can't show whether an issue follows.
 	if (walk.capped && count === 0)
 		throw new Error(`the first ${walk.rows.length} entries of ${route} are all pull requests, so the issues cannot be counted`);
+	if (count === 0)
+		await expectNoIssues(octokit, owner, repo, { signal: opts.signal }).catch((err: Error) => {
+			throw new Error(`holding repo ${owner}/${repo}: ${err.message}`, { cause: err });
+		});
 	return count;
 }
 

@@ -25,6 +25,7 @@ import type { Octokit } from "@octokit/core";
 import {
 	collectList,
 	fullList,
+	expectNoIssues,
 	gql,
 	gqlArray,
 	gqlNumber,
@@ -1131,37 +1132,6 @@ async function allIssuesOf(
 	const numbers = walk.rows.filter((item) => !isRecordRest(item.pull_request)).map((item) => Number(item.number));
 	if (numbers.length === 0) await expectNoIssues(octokit, owner, repo, signal);
 	return { count: numbers.length, lowest: numbers.length === 0 ? undefined : numbers.reduce((a, b) => (b < a ? b : a)) };
-}
-
-/** Whether an empty issue list means a repo without issues: GitHub's own `issues.totalCount`
- * must be zero and Issues must be on, since with Issues off old issues don't show. */
-async function expectNoIssues(octokit: Octokit, owner: string, repo: string, signal: { signal: AbortSignal } | undefined): Promise<void> {
-	const envelope = await gql(
-		octokit,
-		`query($owner:String!$repo:String!){repository(owner:$owner name:$repo){hasIssuesEnabled issues(first:100){totalCount}}}`,
-		{ owner, repo },
-		signal
-	);
-	const errors = envelope?.errors;
-	if (envelope === undefined || errors !== undefined)
-		throw new Error(`the issue list is empty but GitHub's second count could not be read (${JSON.stringify(errors ?? "no data")})`);
-	let total: number;
-	let issuesOn: unknown;
-	try {
-		const repository = gqlObject(gqlOptional(envelope.data, "repository"), "repository");
-		issuesOn = repository.hasIssuesEnabled;
-		const issues = gqlObject(gqlOptional(repository, "issues"), "repository.issues");
-		total = gqlNumber(issues, "totalCount", "repository.issues");
-	} catch (err) {
-		if (err instanceof GraphqlReadError)
-			throw new Error(`the issue list is empty but GitHub's second count is unreadable (${err.message})`, { cause: err });
-		throw err;
-	}
-	if (!Number.isInteger(total) || total < 0) throw new Error("the issue list is empty but GitHub's second count is not a whole number");
-	if (total > 0) throw new Error(`the issue list is empty but GitHub counts ${total} issue${total === 1 ? "" : "s"}`);
-	if (issuesOn === false)
-		throw new Error("the issue list is empty, but Issues is turned off, so old issues may exist. Turn Issues on and try again");
-	if (issuesOn !== true) throw new Error("the issue list is empty, but GitHub didn't say whether Issues is on. Try again");
 }
 
 /** Whether the repo has ANY pull request (open or closed — PC's adoption needs zero PRs
