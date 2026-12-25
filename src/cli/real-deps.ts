@@ -51,7 +51,8 @@ import {
 	writeCredsDropin,
 	restartService,
 	ensureAgentGroup,
-	removeAgentGroup
+	removeAgentGroup,
+	passwdEntry
 } from "./system.ts";
 import { listIfThere } from "./exists.ts";
 
@@ -264,8 +265,8 @@ export function realDeps(): CliDeps {
 			writeFileFollowingLink(configPath(), JSON.stringify(cfg, null, "\t") + "\n", { uid: 0, gid: requireGid(SVC), mode: 0o640 }),
 		groups: () => parseGroups(readText("/etc/group") ?? ""),
 		userInfo: (user) => {
-			const r = run("getent", ["passwd", user], { allowFail: true });
-			return r.status === 0 ? parsePasswd(r.stdout) : undefined;
+			const entry = passwdEntry(user);
+			return entry === undefined ? undefined : parsePasswd(entry);
 		},
 		ensureGroup: (user) => ensureAgentGroup(user, SVC),
 		removeGroup: removeAgentGroup,

@@ -60,8 +60,19 @@ export function isRoot(): boolean {
 	return typeof process.getuid === "function" && process.getuid() === 0;
 }
 
+/**
+ * The user's `getent passwd` line, where only exit code 2 (not found) means there is no such user. Any other
+ * failure is thrown: a user that can't be looked up may well exist.
+ */
+export function passwdEntry(name: string): string | undefined {
+	const r = run("getent", ["passwd", name], { allowFail: true });
+	if (r.status === 0) return r.stdout;
+	if (r.status === 2) return undefined;
+	const how = r.status === null ? `was stopped by ${r.signal}` : `exited ${r.status}`;
+	throw new Error(`could not look up the user "${name}" (getent passwd ${how})`);
+}
 export function userExists(name: string): boolean {
-	return run("id", [name], { allowFail: true, stdio: "ignore" }).status === 0;
+	return passwdEntry(name) !== undefined;
 }
 export function groupExists(name: string): boolean {
 	return run("getent", ["group", name], { allowFail: true }).status === 0;

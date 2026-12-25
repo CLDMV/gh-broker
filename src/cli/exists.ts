@@ -33,11 +33,13 @@ export function isThere(path: string): boolean {
 
 /**
  * The names in a folder, where only a folder that doesn't exist (ENOENT) has none. Any other error is
- * thrown: a folder that can't be listed is not an empty one.
+ * thrown: a folder that can't be listed is not an empty one. `read` lists it (names by default).
  */
-export function listIfThere(dir: string): string[] {
+export function listIfThere(dir: string): string[];
+export function listIfThere<T>(dir: string, read: (dir: string) => T[]): T[];
+export function listIfThere(dir: string, read: (dir: string) => unknown[] = (d) => readdirSync(d)): unknown[] {
 	try {
-		return readdirSync(dir);
+		return read(dir);
 	} catch (err) {
 		if ((err as NodeJS.ErrnoException).code === "ENOENT") return [];
 		throw err;
