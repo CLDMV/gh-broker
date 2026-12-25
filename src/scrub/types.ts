@@ -1216,23 +1216,27 @@ function parseBatchGrant(v: unknown): BatchGrantRecord | undefined {
  * fails closed for scrub only (src/scrub/store.ts). Unknown extra keys are ignored.
  */
 export function parseScrubState(raw: unknown, place: Place = {}): ScrubState | undefined {
-	if (!isObject(raw) || raw.version !== 1 || !isCount(raw.clockFloorMs) || !isCount(raw.cooldownUntilMs)) return undefined;
+	if (!isObject(raw)) return undefined;
+	if (raw.version !== 1) return refuse(place, "version");
+	if (!isCount(raw.clockFloorMs)) return refuse(place, "clockFloorMs");
+	if (!isCount(raw.cooldownUntilMs)) return refuse(place, "cooldownUntilMs");
 	const reservation = parseReservation(raw.reservation);
 	if (reservation === undefined) return refuse(place, "reservation");
-	if (!isObject(raw.scrubs)) return undefined;
+	if (!isObject(raw.scrubs)) return refuse(place, "scrubs");
 	const scrubs: Record<string, ScrubRecord> = {};
-	for (const [id, record] of Object.entries(raw.scrubs)) {
+	for (const [i, [id, record]] of Object.entries(raw.scrubs).entries()) {
 		const inner: Place = {};
 		const s = parseScrub(record, inner);
 		// The key must agree with the record's id: a renamed key would orphan the scrub.
-		if (!s || s.scrubId !== id) return refuse(place, `scrubs."${keyName(id)}"${inner.at ?? ""}`);
+		// An id that isn't shown is told apart by its position.
+		if (!s || s.scrubId !== id) return refuse(place, `${keyName(id) === "?" ? `scrubs[${i}]` : `scrubs."${id}"`}${inner.at ?? ""}`);
 		scrubs[id] = s;
 	}
 	// The batch grants (§3c): a store written before BR has no field — it parses as empty
 	// (a pre-BR file cannot name a grant). A malformed entry rejects the file (fail closed).
 	const grants: BatchGrantRecord[] = [];
 	if (raw.grants !== undefined) {
-		if (!Array.isArray(raw.grants)) return undefined;
+		if (!Array.isArray(raw.grants)) return refuse(place, "grants");
 		for (const [i, g] of raw.grants.entries()) {
 			const parsed = parseBatchGrant(g);
 			if (!parsed) return refuse(place, `grants[${i}]`);
@@ -1242,7 +1246,7 @@ export function parseScrubState(raw: unknown, place: Place = {}): ScrubState | u
 	// The manual.md queue: absent means empty, a malformed one rejects the file (as grants do).
 	const manual: ManualEntry[] = [];
 	if (raw.manual !== undefined) {
-		if (!Array.isArray(raw.manual)) return undefined;
+		if (!Array.isArray(raw.manual)) return refuse(place, "manual");
 		for (const [i, entry] of raw.manual.entries()) {
 			if (!isObject(entry) || typeof entry.id !== "string" || entry.id === "" || typeof entry.line !== "string")
 				return refuse(place, `manual[${i}]`);

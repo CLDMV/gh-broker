@@ -196,10 +196,17 @@ function recordItemFailure(
 	failed.push({ item, status: typeof status === "number" ? status : 0 });
 }
 
-/** The refusal for a state that stopped being readable during a call: a read that failed once never advises a reset. */
-function becameUnreadable(read: { busy?: string }, done: "run" | "drawn"): string {
-	if (read.busy !== undefined) return `scrub: ${busyReading(read.busy)}. Nothing was ${done}; try again.`;
-	return `scrub's state file became unreadable: ask the user to run "sudo gh-broker scrub reset". Nothing was ${done}.`;
+/**
+ * The refusal for a state that stopped being readable during a call. After a read that failed once, what it says
+ * depends on whether the call had started something: "started" may be a save of what GitHub already did.
+ */
+function becameUnreadable(read: { busy?: string }, call: "run" | "drawn" | "started"): string {
+	if (read.busy !== undefined) {
+		const why = `scrub: ${busyReading(read.busy)}.`;
+		if (call !== "started") return `${why} Nothing was ${call}; try again.`;
+		return `${why} This call's result was not saved. If it had already sent something to GitHub, that stands; look at session_status before trying again.`;
+	}
+	return `scrub's state file became unreadable: ask the user to run "sudo gh-broker scrub reset". Nothing was ${call === "drawn" ? "drawn" : "run"}.`;
 }
 
 /** A mapping failure (a snapshot field that cannot be read or mapped onto the API's
@@ -729,7 +736,7 @@ export class ScrubService implements ScrubVerbs {
 	/** A usable state, re-read inside the section; the dispatcher checked it, so this fails closed only on a race. */
 	private mustRead(): ScrubState {
 		const read = this.store.read();
-		if (!read.ok) throw new ScrubRefusal(becameUnreadable(read, "run"));
+		if (!read.ok) throw new ScrubRefusal(becameUnreadable(read, "started"));
 		return read.state;
 	}
 
