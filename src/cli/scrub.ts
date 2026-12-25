@@ -33,11 +33,11 @@ import { archiveFileName, type ScrubFileReading } from "../scrub/store.ts";
 export { appendManualLine };
 import { scrubStatePath } from "../scrub/paths.ts";
 import { dirname, join } from "node:path";
-import { closeOpenSessions, walkComplete } from "../scrub/reservations.ts";
+import { closeOpenSessions } from "../scrub/reservations.ts";
 import { asRecord, type ArchiveIdentity, type ChainPhase } from "../scrub/types.ts";
 import type { HoldingMarker } from "../core/verbs/scrub/holding-lock.ts";
 import { errMessage, errnoCode, errStatus, isChainArchive } from "../scrub/narrow.ts";
-import { requireReadableKinds, restoreCompleteOf } from "../scrub/service.ts";
+import { advance, requireReadableKinds } from "../scrub/service.ts";
 import { emptyScrubState, type ChainRecord, type HaltRecord, type ScrubState } from "../scrub/types.ts";
 
 /** What each scrub command takes: how many words, which flags take a value, which are switches. */
@@ -303,7 +303,7 @@ async function resume(rest: string[], config: ConfigLayer, d: ScrubDeps): Promis
 			rebuilt,
 			foreign,
 			placeholders,
-			phase: walkComplete({ ...chain, offset, nextNumber, movedOut, rebuilt, foreign, placeholders }) ? "walked" : chain.phase
+			phase: advance({ ...chain, offset, nextNumber, movedOut, rebuilt, foreign, placeholders }).phase
 		};
 		shiftLine =
 			halt.kind === "shift"
@@ -651,9 +651,9 @@ export async function waive(rest: string[], config: ConfigLayer, d: ScrubDeps): 
 		);
 	const waivedItems = { ...chain.waivedItems };
 	waivedItems[kind] = [...(waivedItems[kind] ?? []).filter((w) => w.item !== item), { item, reason, by: "root" as const }];
-	// Completeness, exactly like the service's waive: once every snapshot kind's items are
-	// applied or waived, walked moves to restored.
-	const phase: ChainPhase = chain.phase === "walked" && restoreCompleteOf({ ...chain, waivedItems }) ? "restored" : chain.phase;
+	// The phase moves the way the service's waive moves it: walked to restored once every item is applied or
+	// waived, restored to actions-on once actions is.
+	const phase: ChainPhase = advance({ ...chain, waivedItems }).phase;
 	const chains = scrub.chains.map((c) => (c === chain ? { ...chain, waivedItems, phase } : c)); // by identity
 	saveWithLine(
 		d,

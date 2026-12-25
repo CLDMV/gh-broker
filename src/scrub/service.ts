@@ -70,6 +70,7 @@ import { MARKER_TICK_MS, MarkerKeeper, markerSignature } from "./marker.ts";
 import type { SnapshotRead } from "../core/verbs/scrub/snapshot.ts";
 import type { ScrubGithub } from "./github.ts";
 import { Pacer } from "./pacer.ts";
+import { ACTIONS, dispatchLater, dispatchRefusal, isOnboardingEntry, phaseRefusal, type ActionName } from "./phases.ts";
 import {
 	closeOpenSessions,
 	liveShares,
@@ -90,7 +91,9 @@ import {
 	sessionLiveUntil,
 	scrubLimits,
 	type ScrubLimits,
-	walkComplete
+	walkComplete,
+	ackCovers,
+	packagesLeftOut
 } from "./reservations.ts";
 import { PACKAGE_NAME_MAX } from "../core/verbs/npm-registry.ts";
 import { answerStatus, errMessage, errStatus, isRecord, isRecordArray } from "./narrow.ts";
@@ -298,6 +301,34 @@ export function restoreCompleteOf(chain: ChainRecord): boolean {
 		for (const item of restoreItemsOf(kind, value)) if (!applied.has(item) && !waived.has(item)) return false;
 	}
 	return true;
+}
+
+/** Whether `actions` is applied or waived: the last item that moves a restored chain on. */
+function actionsSettled(chain: ChainRecord): boolean {
+	if ((chain.restoreKinds.actions ?? []).includes("actions")) return true;
+	// A failed switch back off leaves Actions on: waiving the item does not settle it while that is recorded.
+	if ((chain.restoreFailures.actions ?? []).some((f) => f.item === "actions:off")) return false;
+	return (chain.waivedItems.actions ?? []).some((w) => w.item === "actions");
+}
+
+/**
+ * The one place a chain's phase moves forward after the repo is recreated, one step per call: `created` to
+ * `walked` when the walk is complete (a repo with nothing to walk is complete at once), `walked` to `restored`
+ * when every restore item is applied or waived, and `restored` to `actions-on` when `actions` is applied or
+ * waived. Every action that changes the records those rules read, and the open of a further session, writes
+ * the phase this returns. A snapshot kind that cannot be read leaves `walked` where it is.
+ */
+export function advance(chain: ChainRecord): ChainRecord {
+	let phase = chain.phase;
+	if (chain.phase === "created" && walkComplete(chain)) phase = "walked";
+	else if (chain.phase === "walked") {
+		try {
+			if (restoreCompleteOf(chain)) phase = "restored";
+		} catch {
+			// An unreadable kind is refused where the restore reads it; the phase stays.
+		}
+	} else if (chain.phase === "restored" && actionsSettled(chain)) phase = "actions-on";
+	return phase === chain.phase ? chain : { ...chain, phase };
 }
 
 /** The permission ladder GitHub's collaborator and team-repo endpoints accept
@@ -889,6 +920,19 @@ export class ScrubService implements ScrubVerbs {
 				`scrub reserve: ${fullName} (id ${identity.id}) is the holding repo or a protected repo — it is never scrubbed. Nothing was reserved.`,
 				{ scrub: { action: "reserve", target: `${fullName} (id ${identity.id})` } }
 			);
+		// The session's length counts the reservations the chain still needs: an ack the registry has outgrown needs a
+		// new one. The read only sizes the session, so a failed read counts the ack as it stands.
+		let sizingLive: { provenance: boolean; packages: string[] } | undefined;
+		if (continuation && identity) {
+			const known = this.findChains(this.mustRead(), fullName, identity.id).find((f) => f.scrubId === scrubId)?.chain;
+			if (known && known.npmAck !== null && known.delete.confirmed === null) {
+				try {
+					sizingLive = await github.npmProvenance(fullName);
+				} catch {
+					// A failed read leaves the ack as recorded; the session is sized by it.
+				}
+			}
+		}
 		let destruction: DestructionSet;
 		if (!identity) {
 			// A continuation after the delete: the repo is gone, there is nothing left to
@@ -1019,7 +1063,7 @@ export class ScrubService implements ScrubVerbs {
 			// fits no share at all.
 			const budgetSum = Object.values(budgets).reduce((a, b) => a + b, 0);
 			const fixedWaits =
-				remainingReservations(chain) * (this.limits.cooldownSeconds + this.limits.reservationSeconds + 30) +
+				remainingReservations(chain, sizingLive) * (this.limits.cooldownSeconds + this.limits.reservationSeconds + 30) +
 				this.limits.onboardingAllowanceSeconds;
 			const budgetSeconds = this.limits.maxSeconds / (1 + this.limits.marginPercent / 100) - fixedWaits;
 			const minShare =
@@ -1036,7 +1080,7 @@ export class ScrubService implements ScrubVerbs {
 						: "the chain's remaining reservations and the margin already exceed maxSeconds — no share can fit; finish or retire a chain, or have root raise maxSeconds",
 					{ scrub: { action: "reserve" } }
 				);
-			const length = sessionLengthSeconds(budgets, remainingReservations(chain), share, this.limits);
+			const length = sessionLengthSeconds(budgets, remainingReservations(chain, sizingLive), share, this.limits);
 			const createdAt = nextStepBoundary(now);
 			const connection = caller.connection;
 			if (!connection)
@@ -1380,10 +1424,9 @@ export class ScrubService implements ScrubVerbs {
 				);
 			if (this.oldSnapshot(chain)) throw new ScrubRefusal(this.oldSnapshotText(fullName), { scrub: context });
 		}
-		if (kind === "npm_ack" && chain.npmAck !== null)
-			throw new ScrubRefusal(`the npm ack at ${fullName} is already recorded — nothing to ack. Nothing was reserved.`, { scrub: context });
 		// npm_ack: the packages argument and the registry check (design #291 §6).
 		let packages: string[] = [];
+		let ackLive: { provenance: boolean; packages: string[] } | undefined;
 		if (kind === "npm_ack") {
 			const raw = rawArgs.packages;
 			if (!Array.isArray(raw) || raw.length === 0 || !raw.every((p) => typeof p === "string" && p.length > 0))
@@ -1403,9 +1446,17 @@ export class ScrubService implements ScrubVerbs {
 			const provenance = await this.readOrRefuse("the npm provenance", { scrub: { action: "reserve", target: fullName } }, () =>
 				github.npmProvenance(fullName)
 			);
-			if (provenance.provenance && provenance.packages.some((p) => !packages.includes(p)))
+			ackLive = provenance;
+			// An ack that already names every package with provenance needs no new one; one that leaves a package
+			// out is replaced by the new ack once its code is accepted.
+			if (ackCovers(chain.npmAck, provenance))
+				throw new ScrubRefusal(`the npm ack at ${fullName} is already recorded — nothing to ack. Nothing was reserved.`, {
+					scrub: context
+				});
+			const leftOut = packagesLeftOut(packages, provenance);
+			if (leftOut.length > 0)
 				throw new ScrubRefusal(
-					`the ack list leaves out ${provenance.packages.filter((p) => !packages.includes(p)).join(", ")}, which ${provenance.packages.length > 1 ? "have" : "has"} a provenance-attested version on the registry — ack every package with provenance. Nothing was reserved.`,
+					`the ack list leaves out ${leftOut.join(", ")}, which ${provenance.packages.length > 1 ? "have" : "has"} a provenance-attested version on the registry — ack every package with provenance. Nothing was reserved.`,
 					{ scrub: { action: "reserve", target: fullName } }
 				);
 		}
@@ -1465,7 +1516,7 @@ export class ScrubService implements ScrubVerbs {
 				throw new ScrubRefusal(`the chain at ${fullName} vanished while the reserve ran. Nothing was reserved.`, { scrub: context });
 			if (chain2.phase !== "moved-out")
 				throw new ScrubRefusal(`the chain at ${fullName} is not in the moved-out phase anymore. Nothing was reserved.`, { scrub: context });
-			if (kind === "npm_ack" && chain2.npmAck !== null)
+			if (kind === "npm_ack" && ackLive !== undefined && ackCovers(chain2.npmAck, ackLive))
 				throw new ScrubRefusal(`the npm ack at ${fullName} is already recorded. Nothing was reserved.`, { scrub: context });
 			const createdAt = nextStepBoundary(now);
 			const connection = caller.connection;
@@ -1678,6 +1729,8 @@ export class ScrubService implements ScrubVerbs {
 		const ownerTypes: Array<{ oldId: number; nonce: string; ownerType: "User" | "Organization" }> = [];
 		for (const [i, entry] of parsed.entries()) {
 			const fullName = `${entry.owner}/${entry.repo}`;
+			// The chain's recorded npm ack, judged against the registry once that is read below.
+			let recordedAck: ChainRecord["npmAck"] = null;
 			// Should-fix 9: the owner/repo grammar is refused at the reserve too — the item
 			// never reaches a grant with a name whose confirmation walk would misfire.
 			if (!/^[^/]+\/[^/]+$/.test(fullName))
@@ -1784,13 +1837,7 @@ export class ScrubService implements ScrubVerbs {
 						);
 					// Nit: an already-acked chain acks nothing — the reserve refuses before the
 					// item can land in a grant and fail after the CAS.
-					if (step === "npm_ack" && chain.npmAck !== null)
-						throw new ScrubRefusal(
-							`item ${i + 1}: the npm ack at ${fullName} is already recorded — nothing to ack. Nothing was reserved.`,
-							{
-								scrub: { action: "reserve", scrubId, chain: chain.oldName }
-							}
-						);
+					if (step === "npm_ack") recordedAck = chain.npmAck;
 				}
 				// The DC coverage proof, per delete item (M5: whether or not a chain exists): a
 				// delete reserve requires the id to appear in a complete owner list — this
@@ -1847,9 +1894,15 @@ export class ScrubService implements ScrubVerbs {
 			}
 			if (step === "npm_ack" && entry.packages) {
 				const provenance = await this.readOrRefuse("the npm provenance", itemContext, () => github.npmProvenance(fullName), itemPrefix);
-				if (provenance.provenance && provenance.packages.some((p) => !(entry.packages ?? []).includes(p)))
+				// An ack that names every package with provenance acks nothing more; one that leaves a package out is renewed.
+				if (ackCovers(recordedAck, provenance))
+					throw new ScrubRefusal(`item ${i + 1}: the npm ack at ${fullName} is already recorded — nothing to ack. Nothing was reserved.`, {
+						scrub: { action: "reserve", scrubId }
+					});
+				const leftOut = packagesLeftOut(entry.packages ?? [], provenance);
+				if (leftOut.length > 0)
 					throw new ScrubRefusal(
-						`item ${i + 1}: the ack list leaves out ${provenance.packages.filter((p) => !(entry.packages ?? []).includes(p)).join(", ")}, which have a provenance-attested version on the registry — ack every package with provenance. Nothing was reserved.`,
+						`item ${i + 1}: the ack list leaves out ${leftOut.join(", ")}, which have a provenance-attested version on the registry — ack every package with provenance. Nothing was reserved.`,
 						{ scrub: { action: "reserve" } }
 					);
 			}
@@ -2652,13 +2705,10 @@ export class ScrubService implements ScrubVerbs {
 			if (!liveSession || !sessionIsLive(chain, liveSession, pre.state, preNow))
 				return await bucket4(`the chain at ${item.name} has no live session — the ack draws only into one`);
 			const provenance = await drawRead("the npm provenance", () => github.npmProvenance(item.name));
-			if (provenance.provenance && provenance.packages.some((p) => !(item.packages ?? []).includes(p)))
-				return await bucket4(
-					`${item.name}'s ack list leaves out ${provenance.packages.filter((p) => !(item.packages ?? []).includes(p)).join(", ")} — provenance appeared where the reserve rendered none`
-				);
-			// The already-acked check is unconditional and runs BEFORE the CAS (nit): an
-			// acked repo acks nothing, whatever the live provenance says.
-			if (chain.npmAck !== null) return await bucket4(`the npm ack at ${item.name} is already recorded — nothing to ack`);
+			const leftOut = packagesLeftOut(item.packages ?? [], provenance);
+			if (leftOut.length > 0) return await bucket4(this.ackShortText(item.name, leftOut));
+			// Checked before the CAS: an ack that covers what the registry shows now acks nothing more.
+			if (ackCovers(chain.npmAck, provenance)) return await bucket4(`the npm ack at ${item.name} is already recorded — nothing to ack`);
 		}
 		if (grant.step === "open" || grant.step === "delete") {
 			// The destruction set has not grown since the reserve (identities included),
@@ -2913,7 +2963,10 @@ export class ScrubService implements ScrubVerbs {
 		try {
 			snapshot = await github.readSnapshot(fullName, item.id);
 		} catch (err) {
-			throw new ScrubRefusal(`the snapshot read failed (${errMessage(err)}) — the open failed; the item stays drawn`, { scrub: context });
+			throw new ScrubRefusal(
+				`the snapshot read failed (${errMessage(err)}) — the open failed; the item stays drawn. The session is live: run settings_snapshot to take the snapshot, or reserve a further session`,
+				{ scrub: context }
+			);
 		}
 		await this.store.run(() => {
 			const state = this.mustRead();
@@ -2922,13 +2975,8 @@ export class ScrubService implements ScrubVerbs {
 			if (!scrub) throw new ScrubRefusal("the scrub's record vanished while the snapshot ran", { scrub: context });
 			const chain2 = this.startedChain(state, { scrub: { scrubId: grant.scrubId }, chain: section.chain })?.chain;
 			if (!chain2) throw new ScrubRefusal("the chain vanished while the snapshot ran", { scrub: context });
+			const recorded = snapshot ? this.recordSnapshot(grant.scrubId, chain2, snapshot, now, SNAPSHOT_FORMAT) : undefined;
 			const phase = snapshot ? "snapshotted" : chain2.phase;
-			// The single open writes the snapshot's manual lines; the draw writes the one that
-			// names a webhook the restore cannot recreate.
-			const urlless = snapshot
-				? this.urllessWebhooksLine({ takenAt: iso(this.now()), kinds: snapshot.kinds, issueState: snapshot.issueState })
-				: undefined;
-			if (urlless) this.manualLine(grant.scrubId, fullName, urlless);
 			this.store.write({
 				...state,
 				scrubs: {
@@ -2939,17 +2987,7 @@ export class ScrubService implements ScrubVerbs {
 							this.isLiveChain(c) && c.oldId === item.id
 								? {
 										...c,
-										...(snapshot
-											? {
-													snapshot: {
-														takenAt: iso(now),
-														format: SNAPSHOT_FORMAT,
-														kinds: snapshot.kinds,
-														issueState: snapshot.issueState,
-														orgSecretAccess: snapshot.orgSecretAccess
-													}
-												}
-											: {}),
+										...(recorded ? { snapshot: recorded } : {}),
 										phase
 									}
 								: c
@@ -3241,11 +3279,8 @@ export class ScrubService implements ScrubVerbs {
 		const github = this.github;
 		if (!github) throw new ScrubRefusal("scrub's GitHub reads are not wired on this broker", { scrub: { action: "batch_draw" } });
 		const provenance = await github.npmProvenance(item.name);
-		if (provenance.provenance && provenance.packages.some((p) => !(item.packages ?? []).includes(p)))
-			throw new ScrubRefusal(
-				`${item.name}'s ack list leaves out ${provenance.packages.filter((p) => !(item.packages ?? []).includes(p)).join(", ")} — provenance appeared where the reserve rendered none`,
-				{ scrub: context }
-			);
+		const leftOut = packagesLeftOut(item.packages ?? [], provenance);
+		if (leftOut.length > 0) throw new ScrubRefusal(this.ackShortText(item.name, leftOut), { scrub: context });
 		await this.store.run(() => {
 			const state = this.mustRead();
 			const scrub = state.scrubs[grant.scrubId];
@@ -3258,7 +3293,7 @@ export class ScrubService implements ScrubVerbs {
 			// step sections do the same).
 			if (this.isHalted(chain))
 				throw new ScrubRefusal(`the chain is halted: ${this.haltReason(chain)} — the ack write refuses`, { scrub: context });
-			if (chain.npmAck !== null) throw new ScrubRefusal("the npm ack is already recorded", { scrub: context });
+			if (ackCovers(chain.npmAck, provenance)) throw new ScrubRefusal("the npm ack is already recorded", { scrub: context });
 			if (!this.startSessionLive(state, chain, started.sessions.at(-1)))
 				throw new ScrubRefusal("the session this call started in was closed or ran out while the call ran — the ack write refuses", {
 					scrub: context
@@ -3911,7 +3946,7 @@ export class ScrubService implements ScrubVerbs {
 				release: this.enterInFlight(opening.oldId, "session_open", opening.oldName, context, r.id),
 				record,
 				chain: opening,
-				firstOpen: opening.sessions.length === 0,
+				firstOpen: opening.phase === "open" && opening.snapshot === null,
 				acquired,
 				otpAudit: approved.otpAudit,
 				context: { ...context, chain: opening.oldName, target: `${fullName} (id ${opening.oldId})` }
@@ -4070,6 +4105,11 @@ export class ScrubService implements ScrubVerbs {
 		return chains.find((c) => this.isLiveChain(c) && match(c));
 	}
 
+	/** The refusal for an approved ack list that no longer names every package with provenance. */
+	private ackShortText(fullName: string, leftOut: string[]): string {
+		return `${fullName}'s ack list leaves out ${leftOut.join(", ")} — provenance appeared where the reserve rendered none`;
+	}
+
 	/** M3: the §5 check 5, live: re-read npm provenance at the name; a provenance-attested
 	 * repo deletes only with a recorded ack whose packages cover every live one. Returns
 	 * the refusal reason, or null to allow. */
@@ -4077,7 +4117,7 @@ export class ScrubService implements ScrubVerbs {
 		if (!live.provenance) return null;
 		const ack = chain.npmAck;
 		if (ack === null) return `${fullName} has npm provenance and no recorded npm_ack — ack it before the delete`;
-		const missing = live.packages.filter((pkg) => !ack.packages.includes(pkg));
+		const missing = packagesLeftOut(ack.packages, live);
 		if (missing.length > 0)
 			return `${fullName}'s npm ack does not cover ${missing.join(", ")} — packages attested after the ack need a new one`;
 		return null;
@@ -4150,6 +4190,14 @@ export class ScrubService implements ScrubVerbs {
 					{ scrub: { ...context, scrubId: grant.scrubId } }
 				);
 		}
+	}
+
+	/** The action's phase check: refuses with the action's own wording when the chain is in a phase the action table doesn't list. */
+	private requirePhase(action: ActionName, chain: ChainRecord, context: ScrubAudit, suffix = ""): void {
+		// A chain in the open phase takes its snapshot only while it has none.
+		const hasSnapshot = action === "settings_snapshot" && chain.phase === "open" && chain.snapshot !== null;
+		const text = hasSnapshot ? ACTIONS[action].refusal(chain.phase) : phaseRefusal(action, chain.phase);
+		if (text !== undefined) throw new ScrubRefusal(`${text}${suffix}`, { scrub: context });
 	}
 
 	/** The action's token check: the caller's scrub token must hash to the scrub's. */
@@ -4430,11 +4478,30 @@ export class ScrubService implements ScrubVerbs {
 	/** The abort mapping and the like go to manual.md beside the store — never into a repo,
 	 * never into the audit. A failed write is logged and does not block the action. */
 	/**
-	 * The custom roles in a snapshot: collaborators' `role_name` and teams' `permission`
-	 * values that are not on the standard ladder. A custom role's definition is org-level
-	 * and can change between the snapshot and the restore, so the snapshot names them in
-	 * manual.md instead of trusting the mapping.
+	 * The chain's snapshot record for a read, and the manual.md lines that go with it: the custom roles and the
+	 * checklist of what the restore never does. The single open, the batch draw and `settings_snapshot` all build
+	 * theirs here, so every way of taking a snapshot leaves the same checklist.
 	 */
+	private recordSnapshot(
+		scrubId: string,
+		chain: ChainRecord,
+		read: Pick<ChainSnapshot, "kinds" | "issueState" | "orgSecretAccess">,
+		takenAt: number,
+		format: number | undefined
+	): ChainSnapshot {
+		const snapshot: ChainSnapshot = {
+			takenAt: iso(takenAt),
+			...(format !== undefined ? { format } : {}),
+			kinds: read.kinds,
+			issueState: read.issueState,
+			orgSecretAccess: read.orgSecretAccess
+		};
+		const customRoles = this.customRolesLine(snapshot);
+		if (customRoles) this.manualLine(scrubId, chain.oldName, customRoles);
+		for (const line of this.manualItemsLines(snapshot, chain.npmProvenance === true)) this.manualLine(scrubId, chain.oldName, line);
+		return snapshot;
+	}
+
 	/** The manual.md items the restore never performs (design §4c, Manual): written when
 	 * the snapshot is taken, so the human checklist exists from the start. */
 	private manualItemsLines(snapshot: ChainSnapshot, npmProvenance: boolean): string[] {
@@ -4481,6 +4548,12 @@ export class ScrubService implements ScrubVerbs {
 		return `webhook(s) ${ids.join(", ")} have no URL in the snapshot and are not recreated — check them by hand`;
 	}
 
+	/**
+	 * The custom roles in a snapshot: collaborators' `role_name` and teams' `permission`
+	 * values that are not on the standard ladder. A custom role's definition is org-level
+	 * and can change between the snapshot and the restore, so the snapshot names them in
+	 * manual.md instead of trusting the mapping.
+	 */
 	private customRolesLine(snapshot: ChainSnapshot): string | undefined {
 		const ladder = new Set(["admin", "maintain", "write", "push", "triage", "read", "pull"]);
 		const roles = new Set<string>();
@@ -4561,23 +4634,10 @@ export class ScrubService implements ScrubVerbs {
 				...chain.sessions.map((s) => (sessionIsLive(chain, s, state, now) ? { ...s, closedAt: iso(now) } : s)),
 				buildSession(openR2, now)
 			];
-			const phase = snapshot ? "snapshotted" : chain.phase;
-			// The snapshot names its custom roles in manual.md (their definitions are
-			// org-level and can change before the restore).
-			if (snapshot) {
-				const customRoles = this.customRolesLine({
-					takenAt: iso(now),
-					kinds: snapshot.kinds,
-					issueState: snapshot.issueState,
-					orgSecretAccess: snapshot.orgSecretAccess
-				});
-				if (customRoles) this.manualLine(section1.record.scrubId, chain.oldName, customRoles);
-				for (const line of this.manualItemsLines(
-					{ takenAt: iso(now), kinds: snapshot.kinds, issueState: snapshot.issueState, orgSecretAccess: snapshot.orgSecretAccess },
-					chain.npmProvenance === true
-				))
-					this.manualLine(section1.record.scrubId, chain.oldName, line);
-			}
+			const recorded = snapshot ? this.recordSnapshot(section1.record.scrubId, chain, snapshot, now, SNAPSHOT_FORMAT) : undefined;
+			// A chain this further session finds stuck (an empty walk, an Actions waiver) moves on here.
+			const opened = advance({ ...chain, sessions, ...(recorded ? { snapshot: recorded, phase: "snapshotted" as const } : {}) });
+			const phase = opened.phase;
 			try {
 				this.store.write({
 					...state,
@@ -4596,17 +4656,7 @@ export class ScrubService implements ScrubVerbs {
 									? {
 											...c,
 											sessions,
-											...(snapshot
-												? {
-														snapshot: {
-															takenAt: iso(now),
-															format: SNAPSHOT_FORMAT,
-															kinds: snapshot.kinds,
-															issueState: snapshot.issueState,
-															orgSecretAccess: snapshot.orgSecretAccess
-														}
-													}
-												: {}),
+											...(recorded ? { snapshot: recorded } : {}),
 											phase
 										}
 									: c
@@ -4894,10 +4944,7 @@ export class ScrubService implements ScrubVerbs {
 		this.requireToken(scope, tokenHash, context);
 		if (scope.chain.delete.attempted !== null)
 			throw new ScrubRefusal("a delete is already recorded — the snapshot cannot be retaken after it", { scrub: context });
-		if (scope.chain.phase !== "snapshotted" && scope.chain.phase !== "moved-out")
-			throw new ScrubRefusal(`the snapshot can be retaken in the snapshotted or moved-out phase (the chain is ${scope.chain.phase})`, {
-				scrub: context
-			});
+		this.requirePhase("settings_snapshot", scope.chain, context);
 		await this.store.run(() => {
 			const state = this.mustRead();
 			const scope2 = this.resolveStartedScope(state, caller, action, scope, "Nothing was sent to GitHub by this call.");
@@ -4905,10 +4952,7 @@ export class ScrubService implements ScrubVerbs {
 			this.requireToken(scope2, tokenHash, sectionContext);
 			if (scope2.chain.delete.attempted !== null)
 				throw new ScrubRefusal("a delete is already recorded — the snapshot cannot be retaken after it", { scrub: sectionContext });
-			if (scope2.chain.phase !== "snapshotted" && scope2.chain.phase !== "moved-out")
-				throw new ScrubRefusal(`the snapshot can be retaken in the snapshotted or moved-out phase (the chain is ${scope2.chain.phase})`, {
-					scrub: sectionContext
-				});
+			this.requirePhase("settings_snapshot", scope2.chain, sectionContext);
 			// Fresh copies; the decrement rides on the section's write — through the budget
 			// helper, so an exhausted budget refuses here instead of going negative.
 			const spentSession = this.spendBudget(scope2.session, "snapshot", sectionContext);
@@ -5002,21 +5046,21 @@ export class ScrubService implements ScrubVerbs {
 			const issueState = { ...read.issueState };
 			if (open)
 				for (const [number, record] of Object.entries(open.issueState)) if (issueState[number] === undefined) issueState[number] = record;
-			const snapshot: ChainSnapshot = {
-				takenAt: iso(this.now()),
-				// A retake keeps the open-time snapshot's format number: an old snapshot stays old.
-				...(open?.format !== undefined ? { format: open.format } : {}),
-				kinds, // the access-granting kinds filtered in place above
-				issueState,
-				orgSecretAccess: read.orgSecretAccess
-			};
-			// The snapshot names its custom roles in manual.md (their definitions are
-			// org-level and can change before the restore).
-			const customRoles = this.customRolesLine(snapshot);
-			if (customRoles) this.manualLine(scope2.scrub.scrubId, scope2.chain.oldName, customRoles);
-			for (const line of this.manualItemsLines(snapshot, scope2.chain.npmProvenance === true))
-				this.manualLine(scope2.scrub.scrubId, scope2.chain.oldName, line);
-			this.writeChain(state, scope2.scrub.scrubId, { ...scope2.chain, snapshot });
+			// A retake keeps the open-time snapshot's format number: an old snapshot stays old. A snapshot taken
+			// for a chain that has none is a current one.
+			const snapshot = this.recordSnapshot(
+				scope2.scrub.scrubId,
+				scope2.chain,
+				{ kinds, issueState, orgSecretAccess: read.orgSecretAccess }, // the access-granting kinds are filtered in place above
+				this.now(),
+				open ? open.format : SNAPSHOT_FORMAT
+			);
+			// A chain that was opened without its snapshot is snapshotted once it has one.
+			this.writeChain(state, scope2.scrub.scrubId, {
+				...scope2.chain,
+				snapshot,
+				...(scope2.chain.phase === "open" ? { phase: "snapshotted" as const } : {})
+			});
 		});
 		return {
 			result: { retaken: true, takenAt: iso(this.now()), kinds: Object.keys(read.kinds), ...(accessGranting ? { accessGranting } : {}) },
@@ -5038,8 +5082,7 @@ export class ScrubService implements ScrubVerbs {
 		const scope = this.resolveActionScope(caller, action);
 		const context: ScrubAudit = { action, scrubId: scope.scrub.scrubId, chain: scope.chain.oldName, target: "holding" };
 		this.requireToken(scope, tokenHash, context);
-		if (scope.chain.phase !== "snapshotted")
-			throw new ScrubRefusal(`holding_labels runs in the snapshotted phase (the chain is ${scope.chain.phase})`, { scrub: context });
+		this.requirePhase("holding_labels", scope.chain, context);
 		if (scope.scrub.holdingLock === null)
 			throw new ScrubRefusal("the holding lock is not held — the first open of the scrub acquires it", { scrub: context });
 		if (scope.chain.snapshot === null) throw new ScrubRefusal("the chain has no snapshot — the first open takes it", { scrub: context });
@@ -5050,10 +5093,7 @@ export class ScrubService implements ScrubVerbs {
 			const scope2 = this.resolveStartedScope(state, caller, action, scope, "Nothing was sent to GitHub by this call.");
 			const sectionContext: ScrubAudit = { ...context, scrubId: scope2.scrub.scrubId };
 			this.requireToken(scope2, tokenHash, sectionContext);
-			if (scope2.chain.phase !== "snapshotted")
-				throw new ScrubRefusal(`holding_labels runs in the snapshotted phase (the chain is ${scope2.chain.phase})`, {
-					scrub: sectionContext
-				});
+			this.requirePhase("holding_labels", scope2.chain, sectionContext);
 			if (scope2.scrub.holdingLock === null) throw new ScrubRefusal("the holding lock is not held", { scrub: sectionContext });
 			const spentSession = this.spendBudget(scope2.session, "holdingMeta", sectionContext);
 			const sessions = scope2.chain.sessions.map((s) => (s === scope2.session ? spentSession : s));
@@ -5141,10 +5181,7 @@ export class ScrubService implements ScrubVerbs {
 		const scope = this.resolveActionScope(caller, action);
 		const context: ScrubAudit = { action, scrubId: scope.scrub.scrubId, chain: scope.chain.oldName, target: scope.chain.oldName };
 		this.requireToken(scope, tokenHash, context);
-		if (scope.chain.phase !== "snapshotted" && scope.chain.phase !== "moved-out")
-			throw new ScrubRefusal(`issues transfer out in the snapshotted or moved-out phase (the chain is ${scope.chain.phase})`, {
-				scrub: context
-			});
+		this.requirePhase("issue_transfer_out", scope.chain, context);
 		if (scope.scrub.holdingLock === null)
 			throw new ScrubRefusal("the holding lock is not held — the first open of the scrub acquires it", { scrub: context });
 		// First, settle any `pending:` record a lost transfer-out left: the holding issue the
@@ -5187,10 +5224,7 @@ export class ScrubService implements ScrubVerbs {
 			const scope2 = this.resolveStartedScope(state, caller, action, scope, "Nothing was sent to GitHub by this call.");
 			const sectionContext: ScrubAudit = { ...context, scrubId: scope2.scrub.scrubId };
 			this.requireToken(scope2, tokenHash, sectionContext);
-			if (scope2.chain.phase !== "snapshotted" && scope2.chain.phase !== "moved-out")
-				throw new ScrubRefusal(`issues transfer out in the snapshotted or moved-out phase (the chain is ${scope2.chain.phase})`, {
-					scrub: sectionContext
-				});
+			this.requirePhase("issue_transfer_out", scope2.chain, sectionContext);
 			if (scope2.scrub.holdingLock === null) throw new ScrubRefusal("the holding lock is not held", { scrub: sectionContext });
 			const spentSession = this.spendBudget(scope2.session, "transfersOut", sectionContext);
 			const sessions = scope2.chain.sessions.map((s) => (s === scope2.session ? spentSession : s));
@@ -5294,8 +5328,7 @@ export class ScrubService implements ScrubVerbs {
 		this.requireToken(scope, tokenHash, context);
 		if (scope.chain.delete.confirmed !== null)
 			throw new ScrubRefusal("the delete is confirmed — abort is not available", { scrub: context });
-		if (scope.chain.phase !== "snapshotted" && scope.chain.phase !== "moved-out")
-			throw new ScrubRefusal(`abort runs before any delete is attempted (the chain is ${scope.chain.phase})`, { scrub: context });
+		this.requirePhase("abort", scope.chain, context);
 		// An in-flight delete blocks abort: a code spent and not yet settled means the DELETE
 		// may fire while this transfer is running — the returned issue could be destroyed.
 		// The block lifts when the delete settles (its record confirmed, or its reservation
@@ -5388,8 +5421,7 @@ export class ScrubService implements ScrubVerbs {
 			const scope2 = this.resolveStartedScope(state, caller, action, scope, "Nothing was sent to GitHub by this call.");
 			const sectionContext: ScrubAudit = { ...context, scrubId: scope2.scrub.scrubId };
 			this.requireToken(scope2, tokenHash, sectionContext);
-			if (scope2.chain.phase !== "snapshotted" && scope2.chain.phase !== "moved-out")
-				throw new ScrubRefusal(`abort runs before any delete is attempted (the chain is ${scope2.chain.phase})`, { scrub: sectionContext });
+			this.requirePhase("abort", scope2.chain, sectionContext);
 			// The in-flight delete check repeats under the mutex: a delete that spent its
 			// code after abort's first read blocks the transfer here (nothing is transferred).
 			this.refuseDeleteInFlight(state, scope2.chain, sectionContext);
@@ -5646,7 +5678,8 @@ export class ScrubService implements ScrubVerbs {
 		const chain = this.findUnfinishedChain(scrub.chains, (c) => c.oldId === r.repoId || c.oldName.toLowerCase() === fullName.toLowerCase());
 		if (!chain) return refuse(`no chain of this scrub at ${fullName} for this delete`);
 		const session = this.requireLiveSession(pre.state, chain, caller, context);
-		if (chain.phase !== "moved-out") return refuse(`repo_delete runs in the moved-out phase (the chain is ${chain.phase})`);
+		const deletePhase = phaseRefusal("repo_delete", chain.phase);
+		if (deletePhase !== undefined) return refuse(deletePhase);
 		if (chain.delete.confirmed !== null) return refuse("the delete is already confirmed");
 		if (chain.snapshot === null) return refuse("the chain has no snapshot — the delete refuses without it");
 		// An unresolved transfer record means an issue may be sitting in holding with no
@@ -5893,8 +5926,19 @@ export class ScrubService implements ScrubVerbs {
 		);
 		if (!chain) return refuse(`no chain of this scrub at ${r.owner}/${r.repo} for this ack`);
 		const session = this.requireLiveSession(pre.state, chain, caller, context);
-		if (chain.phase !== "moved-out") return refuse(`npm_ack runs in the moved-out phase (the chain is ${chain.phase})`);
-		if (chain.npmAck !== null) return refuse("the npm ack is already recorded");
+		const ackPhase = phaseRefusal("npm_ack", chain.phase);
+		if (ackPhase !== undefined) return refuse(ackPhase);
+		// The registry is read first: an ack that leaves a package out no longer covers it, and a new one may be given.
+		const live = await this.readForOpen(
+			r.id,
+			context,
+			() => this.gh.npmProvenance(`${r.owner}/${r.repo}`),
+			(err) => `the npm provenance could not be read (${err})`
+		);
+		if (ackCovers(chain.npmAck, live)) return refuse("the npm ack is already recorded");
+		// A package attested since the reserve would make the ack short: refused before the code is used.
+		const leftOut = packagesLeftOut(r.packages ?? [], live);
+		if (leftOut.length > 0) return refuse(this.ackShortText(`${r.owner}/${r.repo}`, leftOut));
 		// The destruction set has not grown since the reserve (§3b: every consuming call).
 		const destruction = await this.readForOpen(
 			r.id,
@@ -5932,7 +5976,7 @@ export class ScrubService implements ScrubVerbs {
 						if (!chain2 || chain2.phase !== "moved-out")
 							throw new ScrubRefusal("the chain is not in the moved-out phase anymore", { scrub: context });
 						if (this.isHalted(chain2)) refuseHere(`the chain is halted: ${this.haltReason(chain2)} — nothing was spent`);
-						if (chain2.npmAck !== null) refuseHere("the npm ack is already recorded");
+						if (ackCovers(chain2.npmAck, live)) refuseHere("the npm ack is already recorded");
 						if (!this.startSessionLive(state, chain2, session))
 							refuseHere("the session this call started in was closed or ran out while the call ran — nothing was spent");
 					}
@@ -6095,10 +6139,7 @@ export class ScrubService implements ScrubVerbs {
 		// restored/actions-on the chain's repo already exists and is recorded — a create
 		// here would reset the proven record, re-run the quieting on the live repo and
 		// rewind nextNumber, with no budget spent.
-		if (scope.chain.phase !== "deleted")
-			throw new ScrubRefusal(`repo_create runs in the deleted phase (the chain is ${scope.chain.phase}) — nothing was run`, {
-				scrub: context
-			});
+		this.requirePhase("repo_create", scope.chain, context, " — nothing was run");
 		const identity = await this.readForOpen(
 			"repo_create",
 			context,
@@ -6128,8 +6169,7 @@ export class ScrubService implements ScrubVerbs {
 			// a concurrent repo_create that finished between this call's pre-mutex read and
 			// this section must never be undone (its proven record reset to null, the phase
 			// back to deleted).
-			if (scope2.chain.phase !== "deleted")
-				throw new ScrubRefusal(`repo_create runs in the deleted phase (the chain is ${scope2.chain.phase})`, { scrub: sectionContext });
+			this.requirePhase("repo_create", scope2.chain, sectionContext);
 			if (scope2.chain.create.confirmed !== null)
 				throw new ScrubRefusal("the create is already recorded — repo_create runs once", { scrub: sectionContext });
 			// M1 (round 6): the budget must cover the WHOLE call before the POST — the create
@@ -6378,6 +6418,7 @@ export class ScrubService implements ScrubVerbs {
 				{ scrub: context }
 			);
 		}
+		let createdPhase: ChainPhase = "created";
 		await this.store.run(() => {
 			const state = this.mustRead();
 			const scope2 = this.resolveSentScope(state, action, scope);
@@ -6385,10 +6426,12 @@ export class ScrubService implements ScrubVerbs {
 			// call's stage one wrote — the chain that reaches `created` here is the one
 			// this call proved, never one a concurrent call re-proved in between.
 			this.requireCreateSettled(scope2, sectionContextOf(context, scope2), { proofId, newId }, "stage four");
-			this.writeChain(state, scope2.scrub.scrubId, { ...scope2.chain, phase: "created" });
+			const created = advance({ ...scope2.chain, phase: "created" });
+			createdPhase = created.phase;
+			this.writeChain(state, scope2.scrub.scrubId, created);
 		});
 		return {
-			result: { created: chain.oldName, repoId: newId, phase: "created", nextNumber: 1, ...(adopted ? { adopted: true } : {}) },
+			result: { created: chain.oldName, repoId: newId, phase: createdPhase, nextNumber: 1, ...(adopted ? { adopted: true } : {}) },
 			audit: { ...context, target: `${chain.oldName} (id ${newId})` }
 		};
 	}
@@ -6736,9 +6779,7 @@ export class ScrubService implements ScrubVerbs {
 					);
 			}
 		} else {
-			throw new ScrubRefusal(`settings_restore runs in the created, walked, restored or actions-on phase (the chain is ${phase})`, {
-				scrub: context
-			});
+			this.requirePhase("settings_restore", scope.chain, context);
 		}
 		const accessKinds = [
 			"meta",
@@ -6846,9 +6887,7 @@ export class ScrubService implements ScrubVerbs {
 			}
 			restoreFailures[kind] = known;
 		}
-		let phase = chain.phase;
-		if (chain.phase === "walked" && this.restoreComplete({ ...chain, restoreKinds, restoreFailures })) phase = "restored";
-		if (chain.phase === "restored" && applied.actions?.length) phase = "actions-on";
+		const phase = advance({ ...chain, restoreKinds, restoreFailures }).phase;
 		this.writeChain(state, scope2.scrub.scrubId, {
 			...chain,
 			restoreKinds,
@@ -7593,8 +7632,7 @@ export class ScrubService implements ScrubVerbs {
 		const scope = this.resolveActionScope(caller, action);
 		const context: ScrubAudit = { action, scrubId: scope.scrub.scrubId, chain: scope.chain.oldName, target: scope.chain.oldName };
 		this.requireToken(scope, tokenHash, context);
-		if (scope.chain.phase !== "walked" && scope.chain.phase !== "restored" && scope.chain.phase !== "actions-on")
-			throw new ScrubRefusal(`restore_waive runs from the walked phase on (the chain is ${scope.chain.phase})`, { scrub: context });
+		this.requirePhase("restore_waive", scope.chain, context);
 		this.requireReadableSnapshot(scope.chain, context);
 		// The actions kind is waivable too: a snapshot setting the org policy refuses is
 		// recorded and waivable like any other item (never widened past it).
@@ -7637,8 +7675,7 @@ export class ScrubService implements ScrubVerbs {
 			const chain = scope2.chain;
 			const waivedItems = { ...chain.waivedItems };
 			waivedItems[kind] = [...(waivedItems[kind] ?? []).filter((w) => w.item !== item), { item, reason, by: "agent" }];
-			const complete = this.restoreComplete({ ...chain, waivedItems });
-			resultPhase = complete && chain.phase === "walked" ? "restored" : chain.phase;
+			resultPhase = advance({ ...chain, waivedItems }).phase;
 			this.manualLine(scope.scrub.scrubId, scope.chain.oldName, `the restore of ${kind} "${item}" was waived: ${reason}`);
 			this.writeChain(state, scope2.scrub.scrubId, {
 				...chain,
@@ -7664,8 +7701,7 @@ export class ScrubService implements ScrubVerbs {
 		const scope = this.resolveActionScope(caller, action);
 		const context: ScrubAudit = { action, scrubId: scope.scrub.scrubId, chain: scope.chain.oldName, target: scope.chain.oldName };
 		this.requireToken(scope, tokenHash, context);
-		if (scope.chain.phase !== "walked" && scope.chain.phase !== "restored" && scope.chain.phase !== "actions-on")
-			throw new ScrubRefusal(`secret_access runs from the walked phase on (the chain is ${scope.chain.phase})`, { scrub: context });
+		this.requirePhase("secret_access", scope.chain, context);
 		if (scope.chain.newId === null) throw new ScrubRefusal("the chain has no new id — repo_create runs first", { scrub: context });
 		const access = scope.chain.snapshot?.orgSecretAccess;
 		if (!access) throw new ScrubRefusal("the snapshot has no org secret-access lists — nothing to re-grant", { scrub: context });
@@ -7767,10 +7803,17 @@ export class ScrubService implements ScrubVerbs {
 				`dispatch entry "${entryName}" is not one of config.scrub.dispatch's workflows — only configured entries can be dispatched`,
 				{ scrub: context }
 			);
-		if (scope.chain.phase !== entry.phase)
-			throw new ScrubRefusal(`the "${entryName}" dispatch runs in the ${entry.phase} phase (the chain is ${scope.chain.phase})`, {
-				scrub: context
-			});
+		// Past its own phase the onboarding entry runs again only while no run of it has succeeded.
+		const onboarded = dispatchLater(entry, scope.chain.phase)
+			? await this.readForOpen(
+					action,
+					context,
+					() => this.onboardingOk(scope.chain),
+					(err) => `the onboarding run could not be read (${err})`
+				)
+			: false;
+		const dispatchPhase = dispatchRefusal(entry, scope.chain.phase, onboarded);
+		if (dispatchPhase !== undefined) throw new ScrubRefusal(dispatchPhase, { scrub: context });
 		this.requireCreateDone(scope, context);
 		// The target repo: a "<session>" entry dispatches the session repo itself; a fixed
 		// entry dispatches the org repo the config names.
@@ -7846,7 +7889,7 @@ export class ScrubService implements ScrubVerbs {
 		const bound = runId !== null;
 		// The onboarding run: the org-onboarding dispatch with dry_run=false. A dry run
 		// never counts (M5) — it is recorded in dispatches only.
-		const isOnboarding = entry.workflow.endsWith("org-onboarding.yml");
+		const isOnboarding = isOnboardingEntry(entry);
 		// The onboarding run counts ONLY when dry_run was sent as an explicit "false" (M5):
 		// a dry run never counts, and neither does an omitted input.
 		const explicitFalse = sent.dry_run === "false";
@@ -7881,8 +7924,7 @@ export class ScrubService implements ScrubVerbs {
 		const scope = this.resolveActionScope(caller, action);
 		const context: ScrubAudit = { action, scrubId: scope.scrub.scrubId, chain: scope.chain.oldName, target: scope.chain.oldName };
 		this.requireToken(scope, tokenHash, context);
-		if (scope.chain.phase !== "restored" && scope.chain.phase !== "actions-on" && scope.chain.phase !== "finished")
-			throw new ScrubRefusal(`settings_diff runs from the restored phase on (the chain is ${scope.chain.phase})`, { scrub: context });
+		this.requirePhase("settings_diff", scope.chain, context);
 		if (!scope.chain.snapshot) throw new ScrubRefusal("the chain has no snapshot to diff against", { scrub: context });
 		// The snapshot read throws on a failed request — a live read that cannot be made
 		// refuses the diff rather than reporting false matches. The LIGHT read: no issue walk
@@ -8095,8 +8137,7 @@ export class ScrubService implements ScrubVerbs {
 		const context: ScrubAudit = { action, scrubId: scope.scrub.scrubId, chain: scope.chain.oldName, target: scope.chain.oldName };
 		this.requireToken(scope, tokenHash, context);
 		const chain = scope.chain;
-		if (chain.phase !== "actions-on")
-			throw new ScrubRefusal(`finish runs in the actions-on phase (the chain is ${chain.phase})`, { scrub: context });
+		this.requirePhase("finish", chain, context);
 		const unresolved = Object.values(chain.movedOut).filter((m) => m.resolution !== "transferred-back" && m.resolution !== "rebuilt");
 		if (unresolved.length > 0)
 			throw new ScrubRefusal(
@@ -8258,8 +8299,11 @@ export class ScrubService implements ScrubVerbs {
 			const scope2 = this.resolveStartedScope(state, caller, action, scope, "Nothing was sent to GitHub by this call.");
 			const sectionContext: ScrubAudit = { ...context, scrubId: scope2.scrub.scrubId };
 			this.requireToken(scope2, tokenHash, sectionContext);
-			if (scope2.chain.phase !== "created")
-				throw new ScrubRefusal(`the walk runs in the created phase (the chain is ${scope2.chain.phase})`, { scrub: sectionContext });
+			this.requirePhase(
+				intent === "rebuild" ? "issue_rebuild" : intent === "placeholder" ? "placeholder_create" : "issue_transfer_back",
+				scope2.chain,
+				sectionContext
+			);
 			const held = scope2.chain.claim;
 			if (held && !(this.claimStale(held) && held.number === expectedNumber))
 				throw new ScrubRefusal(
@@ -8529,8 +8573,7 @@ export class ScrubService implements ScrubVerbs {
 		const scope = this.resolveActionScope(caller, action);
 		const context: ScrubAudit = { action, scrubId: scope.scrub.scrubId, chain: scope.chain.oldName, target: scope.chain.oldName };
 		this.requireToken(scope, tokenHash, context);
-		if (scope.chain.phase !== "created")
-			throw new ScrubRefusal(`the walk runs in the created phase (the chain is ${scope.chain.phase})`, { scrub: context });
+		this.requirePhase("issue_transfer_back", scope.chain, context);
 		this.requireCreateDone(scope, context);
 		// Only an IN-HOLDING entry qualifies (N1: a number is transferred back or rebuilt,
 		// never both — a rebuilt-pending node is holding_delete's, not a transfer's).
@@ -8560,7 +8603,7 @@ export class ScrubService implements ScrubVerbs {
 				);
 				const movedOut = { ...scope2.chain.movedOut };
 				movedOut[sourceNodeId] = { ...entry[1], resolution: "transferred-back", landedNumber: landed };
-				phase = walkComplete({ ...scope2.chain, movedOut, nextNumber: landed + 1, claim: null }) ? "walked" : scope2.chain.phase;
+				phase = advance({ ...scope2.chain, movedOut, nextNumber: landed + 1, claim: null }).phase;
 				this.manualLine(
 					scope.scrub.scrubId,
 					scope.chain.oldName,
@@ -8643,6 +8686,7 @@ export class ScrubService implements ScrubVerbs {
 				`issue #${original} landed on #${landed}, not the expected #${scope.chain.nextNumber}`
 			);
 		}
+		let writtenPhase: ChainPhase = scope.chain.phase;
 		await this.store.run(() => {
 			const state = this.mustRead();
 			const scope2 = this.resolveSentScope(state, action, scope);
@@ -8655,11 +8699,12 @@ export class ScrubService implements ScrubVerbs {
 				landedNumber: landed
 			};
 			const nextNumber = landed + 1;
-			const phase = walkComplete({ ...scope2.chain, movedOut, nextNumber, claim: null }) ? "walked" : scope2.chain.phase;
+			const phase = advance({ ...scope2.chain, movedOut, nextNumber, claim: null }).phase;
+			writtenPhase = phase;
 			this.manualLine(scope.scrub.scrubId, scope.chain.oldName, `issue #${original} landed as #${landed}`);
 			this.writeChain(state, scope2.scrub.scrubId, { ...scope2.chain, movedOut, nextNumber, phase, claim: null });
 		});
-		return { result: { transferred: original, landed, phase: walkComplete(scope.chain) ? "walked" : "created" }, audit: context };
+		return { result: { transferred: original, landed, phase: writtenPhase }, audit: context };
 	}
 
 	/**
@@ -8683,8 +8728,7 @@ export class ScrubService implements ScrubVerbs {
 		const scope = this.resolveActionScope(caller, action);
 		const context: ScrubAudit = { action, scrubId: scope.scrub.scrubId, chain: scope.chain.oldName, target: scope.chain.oldName };
 		this.requireToken(scope, tokenHash, context);
-		if (scope.chain.phase !== "created")
-			throw new ScrubRefusal(`the walk runs in the created phase (the chain is ${scope.chain.phase})`, { scrub: context });
+		this.requirePhase("issue_rebuild", scope.chain, context);
 		this.requireCreateDone(scope, context);
 		const entry = Object.entries(scope.chain.movedOut).find(([, m]) => m.originalNumber === original && m.resolution === "in-holding");
 		if (!entry) throw new ScrubRefusal(`no in-holding issue of this chain has original number ${original}`, { scrub: context });
@@ -8716,7 +8760,7 @@ export class ScrubService implements ScrubVerbs {
 					...scope2.chain.movedOut,
 					[entry[0]]: { ...entry[1], resolution: "rebuilt-pending" as const, landedNumber: landed }
 				};
-				phase = walkComplete({ ...scope2.chain, movedOut, nextNumber: landed + 1, claim: null }) ? "walked" : scope2.chain.phase;
+				phase = advance({ ...scope2.chain, movedOut, nextNumber: landed + 1, claim: null }).phase;
 				this.manualLine(
 					scope.scrub.scrubId,
 					scope.chain.oldName,
@@ -8774,6 +8818,7 @@ export class ScrubService implements ScrubVerbs {
 				`the rebuild of #${original} landed on #${landed}, not the expected #${scope.chain.nextNumber}`
 			);
 		}
+		let writtenPhase: ChainPhase = scope.chain.phase;
 		await this.store.run(() => {
 			const state = this.mustRead();
 			const scope2 = this.resolveSentScope(state, action, scope);
@@ -8784,7 +8829,8 @@ export class ScrubService implements ScrubVerbs {
 				...scope2.chain.movedOut,
 				[entry[0]]: { ...entry[1], resolution: "rebuilt-pending" as const, landedNumber: landed }
 			};
-			const phase = walkComplete({ ...scope2.chain, movedOut, nextNumber, claim: null }) ? "walked" : scope2.chain.phase;
+			const phase = advance({ ...scope2.chain, movedOut, nextNumber, claim: null }).phase;
+			writtenPhase = phase;
 			this.manualLine(scope.scrub.scrubId, scope.chain.oldName, `issue #${original} rebuilt as #${landed}`);
 			this.writeChain(state, scope2.scrub.scrubId, {
 				...scope2.chain,
@@ -8795,7 +8841,7 @@ export class ScrubService implements ScrubVerbs {
 				claim: null
 			});
 		});
-		return { result: { rebuilt: original, landed, phase: walkComplete(scope.chain) ? "walked" : "created" }, audit: context };
+		return { result: { rebuilt: original, landed, phase: writtenPhase }, audit: context };
 	}
 
 	/**
@@ -8829,8 +8875,7 @@ export class ScrubService implements ScrubVerbs {
 		const scope = this.resolveActionScope(caller, action);
 		const context: ScrubAudit = { action, scrubId: scope.scrub.scrubId, chain: scope.chain.oldName, target: scope.chain.oldName };
 		this.requireToken(scope, tokenHash, context);
-		if (scope.chain.phase !== "created" && scope.chain.phase !== "walked")
-			throw new ScrubRefusal(`comment_rebuild runs in the created or walked phase (the chain is ${scope.chain.phase})`, { scrub: context });
+		this.requirePhase("comment_rebuild", scope.chain, context);
 		this.requireCreateDone(scope, context);
 		// Only an issue this chain REBUILT carries comments to rebuild: the mapping is the
 		// rebuilt map (original number → the rebuilt node id), shifted numbers included.
@@ -8893,8 +8938,7 @@ export class ScrubService implements ScrubVerbs {
 		const scope = this.resolveActionScope(caller, action);
 		const context: ScrubAudit = { action, scrubId: scope.scrub.scrubId, chain: scope.chain.oldName, target: scope.chain.oldName };
 		this.requireToken(scope, tokenHash, context);
-		if (scope.chain.phase !== "created")
-			throw new ScrubRefusal(`the walk runs in the created phase (the chain is ${scope.chain.phase})`, { scrub: context });
+		this.requirePhase("placeholder_create", scope.chain, context);
 		this.requireCreateDone(scope, context);
 		const original = scope.chain.nextNumber - scope.chain.offset;
 		const claimed = Object.values(scope.chain.movedOut).some((m) => m.originalNumber === original);
@@ -8932,7 +8976,7 @@ export class ScrubService implements ScrubVerbs {
 					"The placeholder had already landed on GitHub; a later call adopts it."
 				);
 				const placeholders = [...scope2.chain.placeholders, nodeId];
-				phase = walkComplete({ ...scope2.chain, placeholders, nextNumber: landed + 1, claim: null }) ? "walked" : scope2.chain.phase;
+				phase = advance({ ...scope2.chain, placeholders, nextNumber: landed + 1, claim: null }).phase;
 				this.writeChain(state, scope2.scrub.scrubId, { ...scope2.chain, placeholders, nextNumber: landed + 1, phase, claim: null });
 			});
 			return { result: { placeholder: original, landed, adopted: true, phase }, audit: context };
@@ -8991,13 +9035,13 @@ export class ScrubService implements ScrubVerbs {
 				`the placeholder landed on #${landed}, not the expected #${scope.chain.nextNumber}`
 			);
 		}
+		let writtenPhase: ChainPhase = scope.chain.phase;
 		await this.store.run(() => {
 			const state = this.mustRead();
 			const scope2 = this.resolveSentScope(state, action, scope);
 			const nextNumber = landed + 1;
-			const phase = walkComplete({ ...scope2.chain, placeholders: [...scope2.chain.placeholders, nodeId], nextNumber, claim: null })
-				? "walked"
-				: scope2.chain.phase;
+			const phase = advance({ ...scope2.chain, placeholders: [...scope2.chain.placeholders, nodeId], nextNumber, claim: null }).phase;
+			writtenPhase = phase;
 			this.writeChain(state, scope2.scrub.scrubId, {
 				...scope2.chain,
 				placeholders: [...scope2.chain.placeholders, nodeId],
@@ -9006,7 +9050,7 @@ export class ScrubService implements ScrubVerbs {
 				claim: null
 			});
 		});
-		return { result: { placeholder: original, landed, phase: walkComplete(scope.chain) ? "walked" : "created" }, audit: context };
+		return { result: { placeholder: original, landed, phase: writtenPhase }, audit: context };
 	}
 
 	/**
@@ -9024,8 +9068,7 @@ export class ScrubService implements ScrubVerbs {
 		const scope = this.resolveActionScope(caller, action);
 		const context: ScrubAudit = { action, scrubId: scope.scrub.scrubId, chain: scope.chain.oldName, target: scope.chain.oldName };
 		this.requireToken(scope, tokenHash, context);
-		if (scope.chain.phase !== "created")
-			throw new ScrubRefusal(`placeholder_delete runs in the created phase (the chain is ${scope.chain.phase})`, { scrub: context });
+		this.requirePhase("placeholder_delete", scope.chain, context);
 		this.requireCreateDone(scope, context);
 		if (!scope.chain.placeholders.includes(node))
 			throw new ScrubRefusal(`node ${node} is not a placeholder this chain created`, { scrub: context });
@@ -9051,7 +9094,7 @@ export class ScrubService implements ScrubVerbs {
 					"The placeholder was already gone from GitHub; a later call records it."
 				);
 				const placeholders = scope2.chain.placeholders.filter((n) => n !== node);
-				phase = walkComplete({ ...scope2.chain, placeholders }) ? "walked" : scope2.chain.phase;
+				phase = advance({ ...scope2.chain, placeholders }).phase;
 				this.writeChain(state, scope2.scrub.scrubId, { ...scope2.chain, placeholders, phase });
 			});
 			return { result: { deleted: node, recovered: true, phase }, audit: context };
@@ -9088,14 +9131,16 @@ export class ScrubService implements ScrubVerbs {
 			}
 			throw err; // the delete MAY have landed: the node read refuses the retry's stale placeholder
 		}
+		let writtenPhase: ChainPhase = scope.chain.phase;
 		await this.store.run(() => {
 			const state = this.mustRead();
 			const scope2 = this.resolveSentScope(state, action, scope);
 			const placeholders = scope2.chain.placeholders.filter((n) => n !== node);
-			const phase = walkComplete({ ...scope2.chain, placeholders }) ? "walked" : scope2.chain.phase;
+			const phase = advance({ ...scope2.chain, placeholders }).phase;
+			writtenPhase = phase;
 			this.writeChain(state, scope2.scrub.scrubId, { ...scope2.chain, placeholders, phase });
 		});
-		return { result: { deleted: node, phase: walkComplete(scope.chain) ? "walked" : "created" }, audit: context };
+		return { result: { deleted: node, phase: writtenPhase }, audit: context };
 	}
 
 	/**
@@ -9114,8 +9159,7 @@ export class ScrubService implements ScrubVerbs {
 		const scope = this.resolveActionScope(caller, action);
 		const context: ScrubAudit = { action, scrubId: scope.scrub.scrubId, chain: scope.chain.oldName, target: scope.chain.oldName };
 		this.requireToken(scope, tokenHash, context);
-		if (scope.chain.phase !== "created" && scope.chain.phase !== "walked")
-			throw new ScrubRefusal(`holding_delete runs in the created or walked phase (the chain is ${scope.chain.phase})`, { scrub: context });
+		this.requirePhase("holding_delete", scope.chain, context);
 		const record = scope.chain.movedOut[node];
 		if (!record || record.resolution !== "rebuilt-pending")
 			throw new ScrubRefusal(
@@ -9155,7 +9199,7 @@ export class ScrubService implements ScrubVerbs {
 						"The original was already gone from holding; a later call records it."
 					);
 					const movedOut = { ...scope2.chain.movedOut, [node]: { ...record, resolution: "rebuilt" as const } };
-					phase = walkComplete({ ...scope2.chain, movedOut }) ? "walked" : scope2.chain.phase;
+					phase = advance({ ...scope2.chain, movedOut }).phase;
 					this.writeChain(state, scope2.scrub.scrubId, { ...scope2.chain, movedOut, phase });
 				});
 				return { result: { deleted: node, recovered: true, phase }, audit: context };
@@ -9247,7 +9291,7 @@ export class ScrubService implements ScrubVerbs {
 			const state = this.mustRead();
 			const scope2 = this.resolveSentScope(state, action, scope);
 			const movedOut = { ...scope2.chain.movedOut, [node]: { ...record, resolution: "rebuilt" as const } };
-			phase = walkComplete({ ...scope2.chain, movedOut }) ? "walked" : scope2.chain.phase;
+			phase = advance({ ...scope2.chain, movedOut }).phase;
 			this.writeChain(state, scope2.scrub.scrubId, { ...scope2.chain, movedOut, phase });
 		});
 		return { result: { deleted: node, original: record.originalNumber, phase }, audit: context };
@@ -9294,8 +9338,7 @@ export class ScrubService implements ScrubVerbs {
 		const scope = this.resolveActionScope(caller, action);
 		const context: ScrubAudit = { action, scrubId: scope.scrub.scrubId, chain: scope.chain.oldName, target: scope.chain.oldName };
 		this.requireToken(scope, tokenHash, context);
-		if (scope.chain.phase !== "created" && scope.chain.phase !== "walked")
-			throw new ScrubRefusal(`relink runs in the created or walked phase (the chain is ${scope.chain.phase})`, { scrub: context });
+		this.requirePhase("relink", scope.chain, context);
 		this.requireCreateDone(scope, context);
 		const landed = this.landedFor(scope.chain, original);
 		if (!landed) throw new ScrubRefusal(`issue #${original}'s landing is not recorded — the walk has not reached it`, { scrub: context });
@@ -9466,8 +9509,7 @@ export class ScrubService implements ScrubVerbs {
 		const scope = this.resolveActionScope(caller, action);
 		const context: ScrubAudit = { action, scrubId: scope.scrub.scrubId, chain: scope.chain.oldName, target: scope.chain.oldName };
 		this.requireToken(scope, tokenHash, context);
-		if (scope.chain.phase !== "walked")
-			throw new ScrubRefusal(`issue_edit runs once the walk is done (the chain is ${scope.chain.phase})`, { scrub: context });
+		this.requirePhase("issue_edit", scope.chain, context);
 		this.requireCreateDone(scope, context);
 		const record = Object.entries(scope.chain.movedOut).find(([, m]) => m.originalNumber === original);
 		if (!record || record[1].resolution !== "transferred-back")
