@@ -380,6 +380,15 @@ const CANCEL_MIDWAY = "cancel came while it was being drawn";
 /** The way on after an ended session, for a call that works by a reservation. */
 const REOPEN = "a continuation session first, then reserve again";
 
+/** The way on when the registry shows a package the ack, or the list to be acked, doesn't name. `haltedAt` is the
+ * repo whose chain a failed batch draw halts: root's resume comes before the reservation there. */
+const ackWayOn = (which: "an" | "a new", haltedAt?: string): string => {
+	const what = `${which} npm_ack naming every package with provenance`;
+	return haltedAt === undefined
+		? `Reserve ${what}`
+		: `Its chain is halted now: root first runs sudo gh-broker scrub resume ${haltedAt} --after-batch, then reserve ${what}`;
+};
+
 /** What the open draw reads before its compare-and-set. */
 interface OpenReads {
 	issues: number | undefined;
@@ -937,15 +946,15 @@ export class ScrubService implements ScrubVerbs {
 				{ scrub: { action: "reserve", target: `${fullName} (id ${identity.id})` } }
 			);
 		// The session's length counts the reservations the chain still needs: an ack the registry has outgrown needs a
-		// new one. The read only sizes the session, so a failed read counts the ack as it stands.
-		let sizingLive: { provenance: boolean; packages: string[] } | undefined;
+		// new one. The read only sizes the session, so a failed read refuses nothing: the ack then counts as not covering.
+		let sizingLive: { provenance: boolean; packages: string[] } | null | undefined;
 		if (continuation && identity) {
 			const known = this.findChains(this.mustRead(), fullName, identity.id).find((f) => f.scrubId === scrubId)?.chain;
 			if (known && known.npmAck !== null && known.delete.confirmed === null) {
 				try {
 					sizingLive = await github.npmProvenance(fullName);
 				} catch {
-					// A failed read leaves the ack as recorded; the session is sized by it.
+					sizingLive = null;
 				}
 			}
 		}
@@ -2723,8 +2732,13 @@ export class ScrubService implements ScrubVerbs {
 			if (unresolved.length > 0) return await bucket4(`${unresolved.length} transfer record(s) are still unresolved at ${item.name}`);
 			const issues = await drawRead("the repo's issues", () => github.allIssues(item.name));
 			if (issues.count > 0) return await bucket4(`${item.name} still has at least ${issues.count} issue(s)`);
-			const provWhy = this.provenanceRefusal(await drawRead("the npm provenance", () => github.npmProvenance(item.name)), item.name, chain);
-			if (provWhy) return await bucket4(provWhy);
+			const provWhy = this.provenanceRefusal(
+				await drawRead("the npm provenance", () => github.npmProvenance(item.name)),
+				item.name,
+				chain,
+				item.name
+			);
+			if (provWhy) return await bucket4(`${provWhy}.`);
 			// M5: the coverage proof again, before the CAS writes attempted — the same list
 			// that will later read "absent" must show the repo now.
 			if (!/^[^/]+\/[^/]+$/.test(item.name)) return await bucket4(`the grant item's name is not owner/repo (${item.name})`);
@@ -2747,7 +2761,7 @@ export class ScrubService implements ScrubVerbs {
 				return await bucket4(`the chain at ${item.name} has no live session — the ack draws only into one`);
 			const provenance = await drawRead("the npm provenance", () => github.npmProvenance(item.name));
 			const leftOut = packagesLeftOut(item.packages ?? [], provenance);
-			if (leftOut.length > 0) return await bucket4(this.ackShortText(item.name, leftOut));
+			if (leftOut.length > 0) return await bucket4(this.ackShortText(item.name, leftOut, item.name));
 			// Checked before the CAS: an ack that covers what the registry shows now acks nothing more.
 			if (ackCovers(chain.npmAck, provenance)) return await bucket4(`the npm ack at ${item.name} is already recorded — nothing to ack`);
 		}
@@ -4155,21 +4169,24 @@ export class ScrubService implements ScrubVerbs {
 	}
 
 	/** The refusal for an approved ack list that no longer names every package with provenance. */
-	private ackShortText(fullName: string, leftOut: string[]): string {
-		return `${fullName}'s ack list leaves out ${leftOut.join(", ")} — provenance appeared where the reserve rendered none`;
+	private ackShortText(fullName: string, leftOut: string[], haltedAt?: string): string {
+		return `${fullName}'s ack list leaves out ${leftOut.join(", ")} — provenance appeared where the reserve rendered none. ${ackWayOn("a new", haltedAt)}.`;
 	}
 
 	/** M3: the §5 check 5, live: re-read npm provenance at the name; a provenance-attested
 	 * repo deletes only with a recorded ack whose packages cover every live one. Returns
 	 * the refusal reason, or null to allow. */
-	private provenanceRefusal(live: { provenance: boolean; packages: string[] }, fullName: string, chain: ChainRecord): string | null {
+	private provenanceRefusal(
+		live: { provenance: boolean; packages: string[] },
+		fullName: string,
+		chain: ChainRecord,
+		haltedAt?: string
+	): string | null {
 		if (!live.provenance) return null;
 		const ack = chain.npmAck;
-		if (ack === null) return `${fullName} has npm provenance and no recorded npm_ack — ack it before the delete`;
-		const missing = packagesLeftOut(ack.packages, live);
-		if (missing.length > 0)
-			return `${fullName}'s npm ack does not cover ${missing.join(", ")} — packages attested after the ack need a new one`;
-		return null;
+		if (ackCovers(ack, live)) return null;
+		if (ack === null) return `${fullName} has npm provenance and no recorded npm_ack. ${ackWayOn("an", haltedAt)}`;
+		return `${fullName}'s npm ack does not cover ${packagesLeftOut(ack.packages, live).join(", ")} — packages attested after the ack need a new one. ${ackWayOn("a new", haltedAt)}`;
 	}
 
 	/** M1: the ONE halt gate — the primary halt or any accumulated one halts the chain.
@@ -5804,7 +5821,7 @@ export class ScrubService implements ScrubVerbs {
 				fullName,
 				chain
 			);
-			if (provWhy) return refuse(provWhy);
+			if (provWhy) return refuse(`${provWhy}.`);
 		}
 		// The crash path: a delete recorded as attempted whose GET now 404s was confirmed by
 		// the crash; a 200 allows this retry (the checks above ran on the fresh reservation).
@@ -5843,7 +5860,7 @@ export class ScrubService implements ScrubVerbs {
 					fullName,
 					chain
 				);
-				if (provWhy) return refuse(provWhy);
+				if (provWhy) return refuse(`${provWhy}.`);
 			}
 			if (!stillThere) {
 				// Round-DC: the name 404s, but the NAME is not proof — the confirm needs the
