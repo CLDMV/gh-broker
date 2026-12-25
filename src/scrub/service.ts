@@ -377,6 +377,9 @@ type StartScope = { scrub: Pick<ScrubRecord, "scrubId">; chain: Pick<ChainRecord
 /** The reason on a drawn item that a cancel named while it was being drawn: it is never put back to ready. */
 const CANCEL_MIDWAY = "cancel came while it was being drawn";
 
+/** The way on after an ended session, for a call that works by a reservation. */
+const REOPEN = "a continuation session first, then reserve again";
+
 /** What the open draw reads before its compare-and-set. */
 interface OpenReads {
 	issues: number | undefined;
@@ -2049,18 +2052,23 @@ export class ScrubService implements ScrubVerbs {
 				session,
 				target: `batch ${step}, ${payloads.length} repos`
 			};
-			return { reservation, createdAt, audit };
+			// The draw's own test: without a live session it drops the item.
+			const idle = payloads.filter((p) => {
+				const chain = this.findChains(state, p.name, p.id).find((f) => f.scrubId === scrubId)?.chain;
+				return chain !== undefined && !this.startSessionLive(state, chain, chain.sessions.at(-1));
+			});
+			return { reservation, createdAt, audit, idle: idle.map((p) => p.name) };
 		});
 		// The mutex is released: the wait runs outside it (§3b).
 		await this.sleep(Math.max(0, claimed.createdAt - this.now()));
-		return {
-			result: reserveResult({
-				reservation: claimed.reservation,
-				identity: { id: claimed.reservation.repoId, fullName: claimed.reservation.owner + "/" + claimed.reservation.repo },
-				grantSeconds: this.limits.batchGrantSeconds
-			}),
-			audit: claimed.audit
-		};
+		const result = reserveResult({
+			reservation: claimed.reservation,
+			identity: { id: claimed.reservation.repoId, fullName: claimed.reservation.owner + "/" + claimed.reservation.repo },
+			grantSeconds: this.limits.batchGrantSeconds
+		});
+		if (claimed.idle.length > 0)
+			result.detail.note = `no live session at ${claimed.idle.join(", ")}. After batch_approve, open a continuation session there before the draw: a draw without a live session drops the item and halts the chain`;
+		return { result, audit: claimed.audit };
 	}
 
 	/**
@@ -3158,7 +3166,7 @@ export class ScrubService implements ScrubVerbs {
 			if (!this.startSessionLive(state, chain2, a.start.session)) {
 				const back = single ? undefined : this.putBack(state, a.grantId, fullName);
 				if (back !== undefined) throw new ScrubRefusal(back, { scrub: context });
-				return refuseSave("the session this call started in was closed or ran out while the call ran — the attempted write refuses");
+				return refuseSave(this.sessionEndedText("the attempted write refuses"));
 			}
 			const attempted = iso(this.now());
 			const retries = a.saw !== null ? (chain2.delete.retries ?? 0) + 1 : chain2.delete.retries;
@@ -3336,11 +3344,9 @@ export class ScrubService implements ScrubVerbs {
 				throw new ScrubRefusal(`the chain is halted: ${this.haltReason(chain)} — the ack write refuses`, { scrub: context });
 			if (ackCovers(chain.npmAck, provenance)) throw new ScrubRefusal("the npm ack is already recorded", { scrub: context });
 			if (!this.startSessionLive(state, chain, started.sessions.at(-1)))
-				throw new ScrubRefusal(
-					this.putBack(state, grant.grantId, item.name) ??
-						"the session this call started in was closed or ran out while the call ran — the ack write refuses",
-					{ scrub: context }
-				);
+				throw new ScrubRefusal(this.putBack(state, grant.grantId, item.name) ?? this.sessionEndedText("the ack write refuses"), {
+					scrub: context
+				});
 			this.store.write({
 				...state,
 				scrubs: {
@@ -5616,13 +5622,15 @@ export class ScrubService implements ScrubVerbs {
 		);
 	}
 
+	/** The refusal of a single call whose session ended while it ran. */
+	private sessionEndedText(done: string): string {
+		return `the session this call started in was closed or ran out while the call ran — ${done}; open ${REOPEN}`;
+	}
+
 	/** A closed session is never live again, so no delete or ack reservation brings it back. */
 	private refuseClosedSession(chain: ChainRecord, context: ScrubAudit, then: string): void {
 		if (chain.sessions.at(-1)?.closedAt === undefined) return;
-		throw new ScrubRefusal(
-			`the chain has no live session: the last one was closed. Open a continuation session first, then reserve again. ${then}`,
-			{ scrub: context }
-		);
+		throw new ScrubRefusal(`the chain has no live session: the last one was closed. Open ${REOPEN}. ${then}`, { scrub: context });
 	}
 
 	/** A draw refused because its session is gone: nothing happened, and this is the way on. */
@@ -5914,8 +5922,7 @@ export class ScrubService implements ScrubVerbs {
 							if (this.isHalted(chain2)) refuseHere(`the chain is halted: ${this.haltReason(chain2)} — nothing was spent`);
 							if (chain2.delete.attempted !== chain.delete.attempted)
 								refuseHere("the chain's delete is already attempted — the attempted write refuses a second record");
-							if (!this.startSessionLive(state, chain2, session))
-								refuseHere("the session this call started in was closed or ran out while the call ran — nothing was spent");
+							if (!this.startSessionLive(state, chain2, session)) refuseHere(`${this.sessionEndedText("nothing was spent")}.`);
 						}
 					})
 				)
@@ -6047,8 +6054,7 @@ export class ScrubService implements ScrubVerbs {
 							throw new ScrubRefusal("the chain is not in the moved-out phase anymore", { scrub: context });
 						if (this.isHalted(chain2)) refuseHere(`the chain is halted: ${this.haltReason(chain2)} — nothing was spent`);
 						if (ackCovers(chain2.npmAck, live)) refuseHere("the npm ack is already recorded");
-						if (!this.startSessionLive(state, chain2, session))
-							refuseHere("the session this call started in was closed or ran out while the call ran — nothing was spent");
+						if (!this.startSessionLive(state, chain2, session)) refuseHere(`${this.sessionEndedText("nothing was spent")}.`);
 					}
 				});
 				const state = approved.state;
@@ -7883,9 +7889,9 @@ export class ScrubService implements ScrubVerbs {
 				)
 			: false;
 		// Asked here and again before the dispatch is spent, as the phase can move while the reads run.
-		const requireEntryPhase = (chain: ChainRecord, at: ScrubAudit): void => {
+		const requireEntryPhase = (chain: ChainRecord, at: ScrubAudit, suffix = ""): void => {
 			const why = dispatchRefusal(entry, chain.phase, onboarded);
-			if (why !== undefined) throw new ScrubRefusal(why, { scrub: at });
+			if (why !== undefined) throw new ScrubRefusal(`${why}${suffix}`, { scrub: at });
 		};
 		requireEntryPhase(scope.chain, context);
 		this.requireCreateDone(scope, context);
@@ -8419,15 +8425,14 @@ export class ScrubService implements ScrubVerbs {
 		tokenHash: string,
 		budget: string,
 		// root's waive can move the phase while the call reads. dispatch brings its own check: its phase is its config entry's.
-		phaseCheck = (chain: ChainRecord, at: ScrubAudit): void =>
-			this.requirePhase(action, chain, at, ". Nothing was sent to GitHub by this call.")
+		phaseCheck = (chain: ChainRecord, at: ScrubAudit, suffix: string): void => this.requirePhase(action, chain, at, suffix)
 	): Promise<SessionRecord> {
 		return this.store.run(() => {
 			const state = this.mustRead();
 			const scope2 = this.resolveStartedScope(state, caller, action, scope, "Nothing was sent to GitHub by this call.");
 			const sectionContext: ScrubAudit = { ...context, scrubId: scope2.scrub.scrubId };
 			this.requireToken(scope2, tokenHash, sectionContext);
-			phaseCheck(scope2.chain, sectionContext);
+			phaseCheck(scope2.chain, sectionContext, ". Nothing was sent to GitHub by this call.");
 			const spentSession = this.spendBudget(scope2.session, budget, sectionContext);
 			const sessions = scope2.chain.sessions.map((s) => (s === scope2.session ? spentSession : s));
 			this.writeChain(state, scope2.scrub.scrubId, { ...scope2.chain, sessions });
