@@ -29,7 +29,8 @@ const ARGS = { session: "sess-1", scrubToken: "tok-1" };
 const AT = { owner: "example-org", repo: "repo", ...ARGS };
 const OLD = { acknowledgedAt: iso(T0 - 3_600_000), packages: ["pkg-a"] };
 const AGAIN = /Reserve a new npm_ack naming every package with provenance/;
-const RESUME = /sudo gh-broker scrub resume example-org\/repo --after-batch/;
+const HALTED =
+	/chain is halted now: root first runs sudo gh-broker scrub resume example-org\/repo --after-batch, then reserve a new npm_ack/;
 
 const live = (h: Harness, ...packages: string[]) =>
 	(h.github.npmProvenance as ReturnType<typeof vi.fn>).mockResolvedValue({ provenance: packages.length > 0, packages });
@@ -55,11 +56,11 @@ const outgrown = async (npmAck: typeof OLD | null) => {
 
 describe("a delete refused over packages the ack doesn't name", () => {
 	it.each([
-		["an ack that leaves one out", OLD],
-		["no ack at all", null]
-	])("%s: says to reserve a new npm_ack", async (_name, npmAck) => {
+		["an ack that leaves one out", OLD, AGAIN],
+		["no ack at all", null, /no recorded npm_ack\. Reserve an npm_ack naming every package with provenance/]
+	])("%s: says to reserve an npm_ack", async (_name, npmAck, way) => {
 		const { h, id } = await outgrown(npmAck);
-		await expect(consume(h, "repo_delete", id)).rejects.toThrow(AGAIN);
+		await expect(consume(h, "repo_delete", id)).rejects.toThrow(way);
 		expect(h.github.repoDelete).not.toHaveBeenCalled();
 	});
 
@@ -79,7 +80,7 @@ describe("a delete refused over packages the ack doesn't name", () => {
 		const h = harness({ chains: [chainFixture({ npmAck: OLD })], grants: [grantFixture()] });
 		live(h, "pkg-a", "pkg-b");
 		const draw = h.call({ action: "batch_draw", grantId: "grant-1", ...AT });
-		await expect(draw).rejects.toThrow(RESUME);
+		await expect(draw).rejects.toThrow(HALTED);
 		expect(h.github.repoDelete).not.toHaveBeenCalled();
 	});
 });
@@ -98,7 +99,19 @@ describe("an npm_ack list that leaves a package out", () => {
 		const h = harness({ chains: [chainFixture()], grants: [grantFixture({ step: "npm_ack", items: [item] })] });
 		live(h, "pkg-a", "pkg-b");
 		const draw = h.call({ action: "batch_draw", grantId: "grant-1", ...AT });
-		await expect(draw).rejects.toThrow(RESUME);
+		await expect(draw).rejects.toThrow(HALTED);
+	});
+});
+
+describe("a package published after the batch draw marked the item", () => {
+	it("says to reserve a new npm_ack, on a chain that isn't halted", async () => {
+		const item = { id: 11, name: "example-org/repo", status: "ready", destructionSet: READ_SET(), packages: ["pkg-a"] };
+		const h = harness({ chains: [chainFixture()], grants: [grantFixture({ step: "npm_ack", items: [item] })] });
+		live(h, "pkg-a", "pkg-b");
+		(h.github.npmProvenance as ReturnType<typeof vi.fn>).mockResolvedValueOnce({ provenance: true, packages: ["pkg-a"] });
+		await expect(h.call({ action: "batch_draw", grantId: "grant-1", ...AT })).rejects.toThrow(AGAIN);
+		expect(h.readState().scrubs["scrub-1"]!.chains[0]!.halt).toBeNull();
+		expect(ackedPackages(h)).toBeUndefined();
 	});
 });
 
