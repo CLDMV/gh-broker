@@ -420,17 +420,72 @@ export interface ScrubGithub {
 	): Promise<Endpoints["GET /repos/{owner}/{repo}/branches/{branch}/protection"]["response"]["data"] | null | "unknown">;
 }
 
+/** The most one operation's requests take together: the every-issue walks have no page limit. */
+const OPERATION_LIMIT_MS = 3_600_000;
+
+/** `GH_BROKER_SCRUB_TIMEOUT_MS`, the limit for one request. A value that is no limit is refused. */
+export function parseScrubTimeout(value: string | undefined): number {
+	if (value === undefined) return 10_000;
+	const ms = Number(value);
+	if (!/^\d+$/.test(value) || ms < 1 || ms > 2_147_483_647)
+		throw new Error(`GH_BROKER_SCRUB_TIMEOUT_MS is "${value}": it must be whole milliseconds from 1 to 2147483647 (unset: 10000)`);
+	return ms;
+}
+
+/** The one place a request gets its limit: `send` runs under its own timer and the operation's signal,
+ * and a cut-off names the request. A write with no answer may have landed; a short read body fails. */
+async function limited<T>(
+	{ name, write, ms, outer }: { name: string; write: boolean; ms: number; outer: AbortSignal | undefined },
+	send: (signal: AbortSignal) => Promise<T>
+): Promise<T> {
+	const own = new AbortController();
+	const timer = setTimeout(() => own.abort(new DOMException("the request timed out", "TimeoutError")), ms);
+	const signal = outer ? AbortSignal.any([own.signal, outer]) : own.signal;
+	const next = write ? "it may still have taken effect, so look before repeating it" : "try again";
+	const why = (): string =>
+		`${name} ${outer?.aborted ? "was cut off after 60 minutes of this operation" : `got no answer within ${ms} ms`} — ${next}; root sets GH_BROKER_SCRUB_TIMEOUT_MS`;
+	try {
+		const answer = await send(signal);
+		if (!write && signal.aborted) throw new Error(why());
+		return answer;
+	} catch (err) {
+		if (signal.aborted && isRecord(err)) Object.defineProperty(err, "message", { value: why() });
+		throw err;
+	} finally {
+		clearTimeout(timer);
+	}
+}
+
+/** `source`, with every request its clients send under {@link limited}. */
+function limitedClient(source: () => Octokit, ms: number): () => Octokit {
+	return () => {
+		const send = source().request as unknown as (route: string, params: Record<string, unknown>) => Promise<unknown>;
+		const request = (route: string, params: Record<string, unknown> = {}): Promise<unknown> => {
+			const options = isRecord(params.request) ? params.request : {};
+			const graphql = route === "POST /graphql";
+			const write = graphql ? String(params.query).trimStart().startsWith("mutation") : !route.startsWith("GET ");
+			const path = route.replace(/\{(\w+)\}/g, (slot, key: string) => String(params[key] ?? slot));
+			const outer = options.signal instanceof AbortSignal ? options.signal : undefined;
+			return limited({ name: graphql ? `the GraphQL ${write ? "mutation" : "query"}` : path, write, ms, outer }, (signal) =>
+				send(route, { ...params, request: { ...options, signal } })
+			);
+		};
+		return { request } as unknown as Octokit;
+	};
+}
+
 /** The daemon's implementation: every call gets a fresh Octokit over the scrub credential,
- * bounded by `timeoutMs` (a hung request must not wedge the store mutex other sessions'
- * ops queue behind) — the same bound the id seam carries. */
-export function scrubGithub(octokit: () => Octokit, holdingRepo: string, opts: { timeoutMs?: number } = {}): ScrubGithub {
+ * each request bounded by `timeoutMs` and each operation by {@link OPERATION_LIMIT_MS}. */
+export function scrubGithub(source: () => Octokit, holdingRepo: string, opts: { timeoutMs?: number } = {}): ScrubGithub {
 	const split = (fullName: string): { owner: string; repo: string } => {
 		const parsed = splitFullName(fullName);
 		if (!parsed) throw new Error(`"${fullName}" is not an owner/repo name`);
 		return parsed;
 	};
 	const holding = split(holdingRepo);
-	const signal = (): { signal: AbortSignal } | undefined => (opts.timeoutMs ? { signal: AbortSignal.timeout(opts.timeoutMs) } : undefined);
+	const octokit = opts.timeoutMs ? limitedClient(source, opts.timeoutMs) : source;
+	const signal = (): { signal: AbortSignal } | undefined =>
+		opts.timeoutMs ? { signal: AbortSignal.timeout(OPERATION_LIMIT_MS) } : undefined;
 	return {
 		identity: (fullName) => {
 			const parsed = split(fullName);
@@ -446,7 +501,7 @@ export function scrubGithub(octokit: () => Octokit, holdingRepo: string, opts: {
 		},
 		readSnapshot: (fullName, repoId, opts) => {
 			const { owner, repo } = split(fullName);
-			return readSnapshot(octokit(), owner, repo, repoId, { ...withSignal(signal()), ...(opts ?? {}) });
+			return readSnapshot(octokit(), owner, repo, repoId, { ...signal(), ...(opts ?? {}) });
 		},
 		allIssues: (fullName) => {
 			const { owner, repo } = split(fullName);
@@ -486,9 +541,12 @@ export function scrubGithub(octokit: () => Octokit, holdingRepo: string, opts: {
 				signal()
 			),
 		createHoldingLabel: (label) =>
-			req(octokit(), "POST /repos/{owner}/{repo}/labels", { owner: holding.owner, repo: holding.repo, ...label, ...signal() }).then(
-				() => undefined
-			),
+			req(octokit(), "POST /repos/{owner}/{repo}/labels", {
+				owner: holding.owner,
+				repo: holding.repo,
+				...label,
+				...withSignal(signal())
+			}).then(() => undefined),
 		createHoldingMilestone: (milestone) =>
 			req(octokit(), "POST /repos/{owner}/{repo}/milestones", {
 				owner: holding.owner,
@@ -497,7 +555,7 @@ export function scrubGithub(octokit: () => Octokit, holdingRepo: string, opts: {
 				...(milestone.state ? { state: milestone.state } : {}),
 				...(milestone.due_on ? { due_on: milestone.due_on } : {}),
 				...(milestone.description ? { description: milestone.description } : {}),
-				...signal()
+				...withSignal(signal())
 			}).then(() => undefined),
 		holdingIssues: () => holdingIssueCount(octokit(), holding.owner, holding.repo, signal()),
 		holdingMarker: () => readHoldingMarker(octokit(), holding.owner, holding.repo, signal()),
@@ -505,17 +563,17 @@ export function scrubGithub(octokit: () => Octokit, holdingRepo: string, opts: {
 		deleteHoldingMarker: (sha) => deleteHoldingMarkerOf(octokit(), holding.owner, holding.repo, sha, signal()),
 		repoDelete: (fullName) => {
 			const { owner, repo } = split(fullName);
-			return req(octokit(), "DELETE /repos/{owner}/{repo}", { owner, repo, ...signal() }).then(() => undefined);
+			return req(octokit(), "DELETE /repos/{owner}/{repo}", { owner, repo, ...withSignal(signal()) }).then(() => undefined);
 		},
 		authenticatedLogin: async () => {
-			const res = await req(octokit(), "GET /user", { ...signal() });
+			const res = await req(octokit(), "GET /user", { ...withSignal(signal()) });
 			return typeof res.data.login === "string" ? res.data.login : "";
 		},
 		ownerRepoList: (owner, isOrg) =>
 			isOrg
 				? collectList(octokit(), "GET /orgs/{org}/repos", { org: owner, type: "all" }, signal()).then((rows) => rows.map(rowWithId))
 				: collectList(octokit(), "GET /user/repos", { affiliation: "owner" }, signal()).then((rows) => rows.map(rowWithId)),
-		npmProvenance: (fullName) => npmProvenanceOf(octokit(), fullName, signal()),
+		npmProvenance: (fullName) => npmProvenanceOf(octokit(), fullName, signal(), opts.timeoutMs),
 		repoFacts: (fullName) => repoFactsOf(octokit(), fullName, signal()),
 		setSecurityUpdates: (fullName, enabled) => setSecurityUpdatesOf(octokit(), fullName, enabled, signal()),
 		setVulnerabilityAlerts: (fullName, enabled) => setVulnerabilityAlertsOf(octokit(), fullName, enabled, signal()),
@@ -537,7 +595,7 @@ export function scrubGithub(octokit: () => Octokit, holdingRepo: string, opts: {
 		},
 		createLabel: (fullName, label) => {
 			const { owner, repo } = split(fullName);
-			return req(octokit(), "POST /repos/{owner}/{repo}/labels", { owner, repo, ...label, ...signal() }).then(() => undefined);
+			return req(octokit(), "POST /repos/{owner}/{repo}/labels", { owner, repo, ...label, ...withSignal(signal()) }).then(() => undefined);
 		},
 		issueAt: (fullName, number) => {
 			const { owner, repo } = split(fullName);
@@ -792,7 +850,7 @@ export function scrubGithub(octokit: () => Octokit, holdingRepo: string, opts: {
 				...(milestone.state ? { state: milestone.state } : {}),
 				...(milestone.due_on ? { due_on: milestone.due_on } : {}),
 				...(milestone.description ? { description: milestone.description } : {}),
-				...signal()
+				...withSignal(signal())
 			}).then(() => undefined);
 		},
 
@@ -1720,7 +1778,8 @@ async function repoCreateOf(
 async function npmProvenanceOf(
 	octokit: Octokit,
 	fullName: string,
-	signal: { signal: AbortSignal } | undefined
+	signal: { signal: AbortSignal } | undefined,
+	ms: number | undefined
 ): Promise<{ provenance: boolean; packages: string[]; note?: string }> {
 	const parsed = splitFullName(fullName);
 	if (!parsed) throw new Error(`"${fullName}" is not an owner/repo name`);
@@ -1763,16 +1822,19 @@ async function npmProvenanceOf(
 	// `@scope%2fname` — the @ stays literal and the / is percent-encoded
 	// (https://docs.npmjs.com/registry-package-format; encodeURIComponent would also
 	// encode the @, which the registry answers 404).
-	const packumentRes = await fetch(`https://registry.npmjs.org/${npmRegistryPath(name)}`, { signal: signal?.signal });
+	const url = `https://registry.npmjs.org/${npmRegistryPath(name)}`;
+	const get = async (cut: AbortSignal | undefined) => {
+		const res = await fetch(url, { signal: cut });
+		return { res, body: res.ok ? await (async () => ({ value: (await res.json()) as unknown }))().catch(() => undefined) : undefined };
+	};
+	const { res: packumentRes, body } = await (ms
+		? limited({ name: `GET ${url}`, write: false, ms, outer: signal?.signal }, get)
+		: get(signal?.signal));
 	if (packumentRes.status === 404) return { ...none, note: `${name} is not on the public registry; a private package answers the same` };
 	if (!packumentRes.ok)
 		throw new Error(`the npm registry returned ${packumentRes.status} for ${name} — the provenance gate cannot read it`);
-	let packument: unknown;
-	try {
-		packument = await packumentRes.json();
-	} catch {
-		throw new Error(`the npm registry's answer for ${name} is not JSON — the provenance gate cannot read it`);
-	}
+	if (!body) throw new Error(`the npm registry's answer for ${name} is not JSON — the provenance gate cannot read it`);
+	const packument = body.value;
 	if (!isRecordRest(packument) || packument.name !== name)
 		throw new Error(`the npm registry's answer for ${name} is not that package's record — the provenance gate cannot read it`);
 	if (!isRecordRest(packument.versions)) {

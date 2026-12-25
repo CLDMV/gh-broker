@@ -227,7 +227,7 @@ export function realDeps(): CliDeps {
 	async function buildScrubGithubForRoot(): Promise<import("../scrub/github.ts").ScrubGithub> {
 		const { loadSecretStore, credName } = await import("../secrets.ts");
 		const { Octokit } = await import("@octokit/core");
-		const { scrubGithub } = await import("../scrub/github.ts");
+		const { scrubGithub, parseScrubTimeout } = await import("../scrub/github.ts");
 		const cfg: ConfigLayer = JSON.parse(readFileSync(configPath(), "utf8"));
 		if (!cfg.scrub?.credential || !cfg.scrub?.holdingRepo)
 			throw new Error("config.scrub needs its credential and holdingRepo — the scrub credential is required");
@@ -247,7 +247,7 @@ export function realDeps(): CliDeps {
 			token = loadSecretStore(cfg as never).resolve(scrub.credential);
 		}
 		return scrubGithub(() => new Octokit({ auth: token }), scrub.holdingRepo, {
-			timeoutMs: Number(process.env.GH_BROKER_SCRUB_TIMEOUT_MS ?? 10_000)
+			timeoutMs: parseScrubTimeout(process.env.GH_BROKER_SCRUB_TIMEOUT_MS)
 		});
 	}
 
