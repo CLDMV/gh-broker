@@ -463,6 +463,6 @@ describe("abort while a delete keeps its reservation past the expiry", () => {
 			return real();
 		});
 		await send(id);
-		expect((aborted as Error).message).toMatch(/a delete is in flight/);
+		expect((aborted as Error).message).toMatch(/a repo_delete is already in flight/);
 	});
 });

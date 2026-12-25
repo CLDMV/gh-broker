@@ -1639,7 +1639,7 @@ describe("the walk's claims and recovery", () => {
 		expect(spent).toHaveLength(1); // exactly one consumed the number
 		expect(refused).toHaveLength(1);
 		expect((refused[0] as PromiseRejectedResult).reason).toMatchObject({
-			message: expect.stringMatching(/already claimed by a/)
+			message: expect.stringMatching(/a issue_transfer_back is already in flight/)
 		});
 	});
 

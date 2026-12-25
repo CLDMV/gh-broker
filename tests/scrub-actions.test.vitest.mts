@@ -3165,7 +3165,7 @@ describe("session_close", () => {
 		const pb = h.call(actionArgs({ action: "session_close" }));
 		for (let i = 0; i < 8; i++) h.call(actionArgs({ action: "session_status" })); // eight no-op sections queued
 		releaseIdentity(); // the consume finishes; the sections and the closes interleave
-		await expect(consume).resolves.toBeTruthy();
+		await expect(consume).rejects.toThrow(/closed or ran out while the call ran — nothing was spent/);
 		await expect(pa).resolves.toBeTruthy();
 		// Close A's stamp, captured before B's refused close (round-9 X16): the value is
 		// exactly the clock's at the close, proving it was written fresh (round-10 item 7).
