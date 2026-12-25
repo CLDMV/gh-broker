@@ -235,7 +235,6 @@ describe("what root's scrub commands print is escaped", () => {
 
 	it("a line break in an archive's parse error gives no line of its own", async () => {
 		const h = withChain();
-		mkdirSync(join(h.dir, "archive"));
 		writeFileSync(join(h.dir, "archive", `scrub-${"0".repeat(32)}-11.json`), FORGED);
 		const root = cli(h);
 		expect(await root.run("show-archive", REPO)).toBe(1);
