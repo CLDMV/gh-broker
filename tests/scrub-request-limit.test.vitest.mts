@@ -1,6 +1,19 @@
 /**
- * Every request of the scrub's GitHub seam has its own limit (issue #395).
+ *
+ *	@Project: @cldmv/gh-broker
+ *	@Filename: tests/scrub-request-limit.test.vitest.mts
+ *	@Date: 2026-12-25T15:32:41-08:00 (1798241561)
+ *	@Author: Nate Corcoran <CLDMV>
+ *	@Email: <Shinrai@users.noreply.github.com>
+ *	-----
+ *	@Last modified by: Nate Corcoran <CLDMV> (Shinrai@users.noreply.github.com)
+ *	@Last modified time: 2026-12-25T15:32:41-08:00 (1798241561)
+ *	-----
+ *	@Copyright: Copyright (c) 2013-2026 Catalyzed Motivation Inc. All rights reserved.
+ *
  */
+
+/** Every request of the scrub's GitHub seam has its own limit (issue #395). */
 
 import { afterEach, describe, expect, it, vi } from "vitest";
 import * as seam from "../src/scrub/github.ts";
@@ -27,6 +40,7 @@ const recording = (sent: Params[]): Handler => {
 };
 
 afterEach(() => {
+	vi.useRealTimers();
 	vi.restoreAllMocks();
 	vi.unstubAllGlobals();
 });
@@ -39,10 +53,43 @@ describe("a request that gets no answer", () => {
 	});
 
 	it("says a write may have taken effect, and stays an error without an answer", async () => {
-		await expect(gh(unanswered).repoDelete("example-org/repo")).rejects.toMatchObject({
+		await expect(gh(unanswered).setIssueState("example-org/repo", 1, "closed")).rejects.toMatchObject({
 			status: 500,
-			message: expect.stringMatching(/DELETE \/repos\/example-org\/repo got no answer within 20 ms — it may still have taken effect/)
+			message: expect.stringMatching(
+				/PATCH \/repos\/example-org\/repo\/issues\/1 got no answer within 20 ms — it may still have taken effect/
+			)
 		});
+	});
+
+	it.each([
+		[20, 60_000],
+		[90_000, 90_000]
+	])("with %i ms set, gives a repository delete %i ms", async (setting, limit) => {
+		vi.useFakeTimers();
+		let ended: string | undefined;
+		const call = gh(unanswered, setting)
+			.repoDelete("example-org/repo")
+			.catch((err: Error) => (ended = err.message));
+		await vi.advanceTimersByTimeAsync(limit - 1);
+		expect(ended).toBeUndefined();
+		await vi.advanceTimersByTimeAsync(1);
+		await call;
+		expect(ended).toContain(`DELETE /repos/example-org/repo got no answer within ${limit} ms`);
+	});
+
+	it("refuses a read whose body was cut off", async () => {
+		const empty: Handler = (_route, params) =>
+			new Promise((resolve) => params.request?.signal?.addEventListener("abort", () => resolve({ data: "", headers: {} })));
+		await expect(gh(empty).issueBody("example-org/repo", 7)).rejects.toThrow(/issues\/7 got no answer within 20 ms/);
+	});
+
+	it("keeps the text of an error that carries GitHub's answer", async () => {
+		const answered: Handler = (_route, params) =>
+			new Promise((_resolve, reject) => {
+				const err = Object.assign(new Error("forbidden"), { status: 403, response: { status: 403 } });
+				params.request?.signal?.addEventListener("abort", () => reject(err));
+			});
+		await expect(gh(answered).identity("example-org/repo")).rejects.toMatchObject({ message: "forbidden" });
 	});
 
 	it("names a GraphQL mutation", async () => {
@@ -102,23 +149,24 @@ describe("an operation as a whole", () => {
 		vi.spyOn(AbortSignal, "timeout").mockReturnValue(whole.signal);
 		const read = gh(unanswered, 60_000).identity("example-org/repo");
 		whole.abort();
-		await expect(read).rejects.toThrow(/was cut off after 60 minutes of this operation — try again/);
+		await expect(read).rejects.toThrow(/was cut off after 60 minutes of this operation — try again$/);
 	});
 });
 
-describe("GH_BROKER_SCRUB_TIMEOUT_MS", () => {
-	const parse = (value: string | undefined): unknown => {
-		const read = (seam as Record<string, unknown>).parseScrubTimeout;
+describe("a timeout setting", () => {
+	const parse = (value: string | undefined, fallback?: number): unknown => {
+		const read = (seam as Record<string, unknown>).parseTimeout;
 		expect(read).toBeTypeOf("function");
-		return (read as (v: string | undefined) => number)(value);
+		return (read as (name: string, v: string | undefined, f?: number) => number)("SOME_TIMEOUT_MS", value, fallback);
 	};
 
-	it("is 10000 when unset and takes the largest timer", () => {
+	it("is its default when unset and takes the largest timer", () => {
 		expect(parse(undefined)).toBe(10_000);
+		expect(parse(undefined, 500)).toBe(500);
 		expect(parse("2147483647")).toBe(2_147_483_647);
 	});
 
 	it.each(["0", "-1", "", "ten", "1.5", "2147483648"])("refuses %j", (value) => {
-		expect(() => parse(value)).toThrow(/GH_BROKER_SCRUB_TIMEOUT_MS is .* from 1 to 2147483647/);
+		expect(() => parse(value)).toThrow(/SOME_TIMEOUT_MS is .* from 1 to 2147483647/);
 	});
 });
