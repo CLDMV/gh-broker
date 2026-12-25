@@ -36,10 +36,10 @@ export { appendManualLine };
 import { scrubStatePath } from "../scrub/paths.ts";
 import { dirname, join } from "node:path";
 import { chainOver, closeOpenSessions, endGrants } from "../scrub/reservations.ts";
-import { asRecord, type ArchiveIdentity, type ChainPhase } from "../scrub/types.ts";
+import { type ArchiveIdentity } from "../scrub/types.ts";
 import type { HoldingMarker } from "../core/verbs/scrub/holding-lock.ts";
 import { errMessage, errnoCode, errStatus, isChainArchive } from "../scrub/narrow.ts";
-import { advance, requireReadableKinds } from "../scrub/service.ts";
+import { actionsOnRefusal, advance, requireReadableKinds, staysUndone, waived, waiveRefusal } from "../scrub/service.ts";
 import { emptyScrubState, type ChainRecord, type HaltRecord, type ScrubState } from "../scrub/types.ts";
 
 /** What each scrub command takes: how many words, which flags take a value, which are switches. */
@@ -78,7 +78,7 @@ const COMMAND_FORMS: Record<string, { words: number; values: string[]; switches:
 		values: ["--reason"],
 		switches: [],
 		usage: "waive <chain> <kind> <item> --reason <text>",
-		summary: "Waive a restore item that failed with a 403, a mapping failure or a protected environment (quote the reason)."
+		summary: "Waive a restore item or an org secret grant the broker recorded as failed (quote the reason)."
 	},
 	"lock-clear": {
 		words: 1,
@@ -608,12 +608,9 @@ function retire(rest: string[], config: ConfigLayer, d: ScrubDeps): number {
 	return 0;
 }
 
-/** `sudo gh-broker scrub waive <chain> <kind> <item> --reason <text>`: ROOT waives a
- * restore item the agent is not allowed to waive — a recorded non-rate-limit 403, a
- * mapping failure, or a snapshot environment with protection rules that is neither
- * applied nor waived (the agent's waive covers only a broker-recorded 404/422, so a
- * misconfigured PAT cannot waive away access). The waive is recorded on the chain,
- * listed in manual.md, and `finish` treats it like any other waived item. */
+/** `sudo gh-broker scrub waive <chain> <kind> <item> --reason <text>`: ROOT waives a restore item or an org secret
+ * grant (`waiveRefusal` says which). The waive is recorded on the chain and listed in manual.md, with what stays
+ * undone for an access item. */
 export async function waive(rest: string[], config: ConfigLayer, d: ScrubDeps): Promise<number> {
 	const args = parseArgs("waive", rest);
 	const reason = args.values["--reason"];
@@ -632,39 +629,18 @@ export async function waive(rest: string[], config: ConfigLayer, d: ScrubDeps): 
 	const { scrub, chain } = live[0]!;
 	// A snapshot kind that cannot be read stops the waive before anything is saved, as the agent's calls do.
 	requireReadableKinds(chain);
-	// What root may waive: a recorded non-rate-limit 403, a mapping failure, or a
-	// snapshot environment with protection rules that is neither applied nor waived.
-	const recorded = (chain.restoreFailures[kind] ?? []).find((f) => f.item === item);
-	// What root may waive: a recorded non-rate-limit 403, a mapping failure, or a
-	// protected environment — and the environment branch applies ONLY when the item has a
-	// recorded failure (a 404/422 on the env PUT), so root's waive tracks what the broker
-	// actually saw fail (round-5 item 4).
-	const protectedEnvWithFailure =
-		recorded !== undefined &&
-		kind === "environments" &&
-		((chain.snapshot?.kinds.environments ?? []) as Array<Record<string, unknown>>).some((e) => {
-			const detail = asRecord(e.detail);
-			return String(e.name ?? "") === item && Array.isArray(detail?.protection_rules) && detail.protection_rules.length > 0;
-		});
-	const rootWaivable = (recorded !== undefined && (recorded.status === 403 || recorded.kind === "mapping")) || protectedEnvWithFailure;
-	if (!rootWaivable)
-		throw new Error(
-			`"${item}" under ${kind} is not root-waivable (root waives a recorded 403, a mapping failure, or a protected environment with a recorded failure; the agent's waive covers a recorded 404/422)`
-		);
-	const waivedItems = { ...chain.waivedItems };
-	waivedItems[kind] = [...(waivedItems[kind] ?? []).filter((w) => w.item !== item), { item, reason, by: "root" as const }];
-	// The phase moves the way the service's waive moves it: walked to restored once every item is applied or
-	// waived, restored to actions-on once actions is.
-	const phase: ChainPhase = advance({ ...chain, waivedItems }).phase;
-	const chains = scrub.chains.map((c) => (c === chain ? { ...chain, waivedItems, phase } : c)); // by identity
-	saveWithLine(
-		d,
-		config,
-		path,
-		{ ...reading.state, scrubs: { ...reading.state.scrubs, [scrub.scrubId]: { ...scrub, chains } } },
-		seen,
-		`${chain.oldName}: the restore of ${kind} "${item}" was waived BY ROOT: ${reason}`
-	);
+	const why = waiveRefusal(chain, kind, item, "root");
+	if (why !== undefined) throw new Error(why);
+	const on = kind === "actions" ? await actionsOnRefusal(chain.oldName, () => d.actionsEnabled(chain.oldName)) : undefined;
+	if (on !== undefined) throw new Error(on);
+	const next = waived(chain, kind, item, reason, "root");
+	const phase = next.phase;
+	const undone = staysUndone(chain, kind, item);
+	const chains = scrub.chains.map((c) => (c === chain ? next : c)); // by identity
+	saveWithLine(d, config, path, { ...reading.state, scrubs: { ...reading.state.scrubs, [scrub.scrubId]: { ...scrub, chains } } }, seen, [
+		`${chain.oldName}: the restore of ${kind} "${item}" was waived BY ROOT: ${reason}`,
+		...(undone === undefined ? [] : [undone])
+	]);
 	// The audit row rides the same journal sink as the daemon's audit log.
 	d.audit({
 		ts: new Date(d.now()).toISOString(),
@@ -673,6 +649,7 @@ export async function waive(rest: string[], config: ConfigLayer, d: ScrubDeps): 
 		detail: `${chain.oldName}: ${kind} "${item}" — ${reason}`
 	});
 	d.log(`waived ${kind} "${item}" on ${chainName} (by root): ${reason}${phase !== chain.phase ? ` — the chain is ${phase}` : ""}`);
+	if (undone !== undefined) d.log(undone);
 	return 0;
 }
 
@@ -688,8 +665,16 @@ function archiveFilePath(config: ConfigLayer, chainName: string, identity?: Arch
  * Saves the command's change with its manual.md line in the same state write, then appends
  * the queued lines to manual.md. A refused save leaves neither the change nor the line.
  */
-function saveWithLine(d: ScrubDeps, config: ConfigLayer, path: string, state: ScrubState, seen: string, line: string | undefined): void {
-	const queued = line === undefined ? state : { ...state, manual: [...(state.manual ?? []), { id: randomBytes(8).toString("hex"), line }] };
+function saveWithLine(
+	d: ScrubDeps,
+	config: ConfigLayer,
+	path: string,
+	state: ScrubState,
+	seen: string,
+	line: string | string[] | undefined
+): void {
+	const added = [line ?? []].flat().map((text) => ({ id: randomBytes(8).toString("hex"), line: text }));
+	const queued = added.length === 0 ? state : { ...state, manual: [...(state.manual ?? []), ...added] };
 	d.writeStore(path, queued, seen);
 	if (line !== undefined) flushManual(d, path);
 }
@@ -773,6 +758,8 @@ export interface ScrubDeps {
 	/** The repo at a full name, or undefined when there is none (404) — resume
 	 * --after-squat's check that a human really removed the squatter (design #291 §4, PC). */
 	identity: (fullName: string) => Promise<{ id: number; fullName: string } | undefined>;
+	/** Whether Actions is on for the repo — waive asks before it waives `actions`. */
+	actionsEnabled: (fullName: string) => Promise<boolean>;
 }
 
 /**
