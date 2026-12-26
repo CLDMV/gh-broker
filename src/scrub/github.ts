@@ -83,6 +83,19 @@ export interface EnvironmentConfig {
 	deployment_branch_policy?: { protected_branches: boolean; custom_branch_policies: boolean };
 }
 
+/** An issue of the exact listing: `from` holds the source repo id of each of its transfers, null where hidden. */
+export interface ListedIssue {
+	nodeId: string;
+	number: number;
+	from: Array<number | null>;
+}
+
+/** An issue with its place, its creation time and where its transfers came from. */
+export interface IssueOrigin extends ListedIssue {
+	repoDatabaseId: number;
+	createdAt: string;
+}
+
 export interface ScrubGithub {
 	/** The repo's identity, or undefined when there is no such repo (404). Throws on any other failure. */
 	identity(fullName: string): Promise<RepoIdentity | undefined>;
@@ -117,6 +130,12 @@ export interface ScrubGithub {
 	 * repository's numeric database id. Undefined when the node does not resolve (GraphQL
 	 * errors or no data — the fallback search decides then). Network failures throw. */
 	issueNodeById(nodeId: string): Promise<{ nodeId: string; number: number; repoDatabaseId: number } | undefined>;
+	/** An issue node with its place, its creation time and the source repository id of each transfer on its timeline
+	 * (null where GitHub hides it). Undefined as for `issueNodeById`; anything unsettled throws. */
+	issueOrigin(nodeId: string): Promise<IssueOrigin | undefined>;
+	/** Every issue of `fullName` created in the second of `createdAt`, each with its transfers' source repo ids. Read
+	 * newest first to the first older issue. Anything short of the whole answer throws. */
+	issuesAt(fullName: string, createdAt: string): Promise<ListedIssue[]>;
 	/** The transfer back lands on the DESTINATION NAME the caller resolved (the live
 	 * repo at the chain's name, its id already compared): the destination's node id is
 	 * resolved from the name and the mutation names it. Throws on a failed request. */
@@ -128,8 +147,8 @@ export interface ScrubGithub {
 	 * and whose createdAt is the transferred issue's original creation time. The docs are
 	 * silent on whether a transfer preserves created_at
 	 * (https://docs.github.com/en/issues/tracking-your-work-with-issues/administering-issues/transferring-an-issue-to-another-repository),
-	 * so a no-match result is a halt-with-reason upstream, never a silent drop. Walks
-	 * holding's issues to the END of the list; throws on ambiguity or at the page cap. */
+	 * so a no-match result is a halt-with-reason upstream, never a silent drop. Reads
+	 * holding through `issuesAt`; throws on ambiguity and whatever that throws. */
 	findTransferredIssue(repoId: number, createdAt: string): Promise<{ nodeId: string; number: number } | undefined>;
 	/** A repo's node id (abort needs the holding repo's). */
 	repoNodeId(fullName: string): Promise<string>;
@@ -468,6 +487,11 @@ export function scrubGithub(source: () => Octokit, holdingRepo: string, opts: { 
 		},
 		transferIssueToHolding: (issueNodeId) => transferIssueOf(octokit(), issueNodeId, holding.owner, holding.repo, signal()),
 		issueNodeById: (nodeId) => issueNodeByIdOf(octokit(), nodeId, signal()),
+		issueOrigin: (nodeId) => issueOriginOf(octokit(), nodeId, signal()),
+		issuesAt: (fullName, createdAt) => {
+			const { owner, repo } = split(fullName);
+			return issuesAtOf(octokit(), owner, repo, createdAt, signal());
+		},
 		transferNode: (nodeId, oldRepoId) => transferNodeBack(octokit(), nodeId, oldRepoId, signal()),
 		findTransferredIssue: (repoId, createdAt) =>
 			findTransferredIssueOf(octokit(), holding.owner, holding.repo, repoId, createdAt, signal()),
@@ -1244,21 +1268,16 @@ async function transferNodeBack(
 	return { number, fullName: destFullName };
 }
 
-/** Where an issue node lives now: node(id) resolved
- * (https://docs.github.com/en/graphql/reference/objects#node), with the issue's number
- * and its repository's numeric database id. GraphQL errors or no data return undefined
- * (the caller falls back to the event search); a network failure throws. */
-async function issueNodeByIdOf(
+/** One issue by node id (https://docs.github.com/en/graphql/reference/objects#node): `query` reads it, `parse` picks what
+ * the caller needs. Undefined only when the id is proven not to exist; anything else throws as an unknown outcome. */
+async function readIssueNode<T>(
 	octokit: Octokit,
+	query: string,
 	nodeId: string,
+	parse: (node: Record<string, unknown>) => T,
 	signal: { signal: AbortSignal } | undefined
-): Promise<{ nodeId: string; number: number; repoDatabaseId: number } | undefined> {
-	const envelope = await gql(
-		octokit,
-		`query($id:ID!){node(id:$id){... on Issue{id number repository{databaseId}}}}`,
-		{ id: nodeId },
-		signal
-	);
+): Promise<T | undefined> {
+	const envelope = await gql(octokit, query, { id: nodeId }, signal);
 	// Only a PROVEN absence counts as gone (design §4c): a GraphQL `NOT_FOUND` error type,
 	// or a node-less response with no errors (the docs' node lookup returns data.node =
 	// null for an id that does not exist). Anything else — a server error, a rate limit,
@@ -1285,13 +1304,7 @@ async function issueNodeByIdOf(
 	// outcome-unknown refusal — the write that produced this node may have landed, so the
 	// caller must treat it as uncertain, never as gone.
 	try {
-		const node = gqlObject(nodeRaw, "node");
-		const repository = gqlObject(gqlOptional(node, "repository"), "node.repository");
-		return {
-			nodeId: gqlString(node, "id", "node"),
-			number: gqlNumber(node, "number", "node"),
-			repoDatabaseId: gqlNumber(repository, "databaseId", "node.repository")
-		};
+		return parse(gqlObject(nodeRaw, "node"));
 	} catch (err) {
 		if (err instanceof GraphqlReadError)
 			throw Object.assign(new Error(`the node read gave a shape this broker does not recognise (outcome unknown: ${errMessage(err)})`), {
@@ -1301,17 +1314,99 @@ async function issueNodeByIdOf(
 	}
 }
 
+/** Where an issue node is now. */
+const placeOf = (node: Record<string, unknown>) => ({
+	nodeId: gqlString(node, "id", "node"),
+	number: gqlNumber(node, "number", "node"),
+	repoDatabaseId: gqlNumber(gqlObject(gqlOptional(node, "repository"), "node.repository"), "databaseId", "node.repository")
+});
+
+/** The source repo id of each transfer on an issue's timeline, null where GitHub hides it. A full list throws. */
+function originsOf(node: Record<string, unknown>): Array<number | null> {
+	const timeline = gqlObject(gqlOptional(node, "timelineItems"), "node.timelineItems");
+	const events = gqlArray(timeline, "nodes", "node.timelineItems");
+	if (events.length >= 100) throw new GraphqlReadError("an issue's list of transfers is full, so there may be more");
+	return events.map((event) => {
+		const id = recordOf(recordOf(event)?.fromRepository)?.databaseId;
+		return typeof id === "number" ? id : null;
+	});
+}
+
+const issueNodeByIdOf = (octokit: Octokit, nodeId: string, signal: { signal: AbortSignal } | undefined) =>
+	readIssueNode(octokit, `query($id:ID!){node(id:$id){... on Issue{id number repository{databaseId}}}}`, nodeId, placeOf, signal);
+
+const issueOriginOf = (octokit: Octokit, nodeId: string, signal: { signal: AbortSignal } | undefined) =>
+	readIssueNode(
+		octokit,
+		`query($id:ID!){node(id:$id){... on Issue{id number createdAt repository{databaseId} timelineItems(first:100 itemTypes:[TRANSFERRED_EVENT]){nodes{... on TransferredEvent{fromRepository{databaseId}}}}}}}`,
+		nodeId,
+		(node): IssueOrigin => ({ ...placeOf(node), createdAt: gqlString(node, "createdAt", "node"), from: originsOf(node) }),
+		signal
+	);
+
+/** A time as its whole second; one that can't be read throws. */
+function secondOf(time: string, what: string): number {
+	const ms = Date.parse(time);
+	if (Number.isNaN(ms)) throw new Error(`${what} (${JSON.stringify(time)}) is not a time`);
+	return Math.floor(ms / 1000);
+}
+
+/** `issuesAt`: the one listing behind every search for a transferred issue. Newest first, so it can stop at the first
+ * older issue; at most `ADOPTION_PAGES` pages, and hitting that throws. */
+const ADOPTION_PAGES = 20;
+async function issuesAtOf(
+	octokit: Octokit,
+	owner: string,
+	repo: string,
+	createdAt: string,
+	signal: { signal: AbortSignal } | undefined
+): Promise<ListedIssue[]> {
+	const second = secondOf(createdAt, "the recorded creation time");
+	const query = `query($owner:String!$repo:String!$cursor:String){repository(owner:$owner name:$repo){issues(first:100 after:$cursor orderBy:{field:CREATED_AT direction:DESC}){pageInfo{hasNextPage endCursor} nodes{id number createdAt timelineItems(first:100 itemTypes:[TRANSFERRED_EVENT]){nodes{... on TransferredEvent{fromRepository{databaseId}}}}}}}}`;
+	// By node id: an issue created while the pages are read pushes one onto the next page again.
+	const found = new Map<string, ListedIssue>();
+	let cursor: string | undefined;
+	for (let page = 0; page < ADOPTION_PAGES; page++) {
+		const envelope = await gql(octokit, query, { owner, repo, cursor }, signal);
+		const walkErrors = envelope?.errors;
+		if (envelope === undefined || walkErrors !== undefined)
+			throw new GraphqlNoDataError(
+				`the issues of ${owner}/${repo} could not be read (${JSON.stringify(walkErrors ?? "no data")})`,
+				walkErrors ?? []
+			);
+		// Checked reads: a mistyped field throws (fail closed).
+		const repository = gqlObject(gqlOptional(envelope.data, "repository"), "repository");
+		const conn = gqlObject(gqlOptional(repository, "issues"), "repository.issues");
+		const pageInfo = gqlObject(gqlOptional(conn, "pageInfo"), "repository.issues.pageInfo");
+		for (const raw of gqlArray(conn, "nodes", "repository.issues")) {
+			const node = gqlObject(raw, "repository.issues.nodes[]");
+			// A node without an id or number can't be told from the one being looked for: the read throws.
+			const nodeId = gqlString(node, "id", "node");
+			const number = gqlNumber(node, "number", "node");
+			const at = secondOf(gqlString(node, "createdAt", "node"), "an issue's creation time");
+			if (at < second) return [...found.values()];
+			if (at === second) found.set(nodeId, { nodeId, number, from: originsOf(node) });
+		}
+		const hasNext = gqlOptional(pageInfo, "hasNextPage");
+		if (typeof hasNext !== "boolean")
+			throw new GraphqlReadError("the GraphQL read's repository.issues.pageInfo.hasNextPage is missing or mistyped");
+		if (!hasNext) return [...found.values()];
+		const endCursor = gqlOptional(pageInfo, "endCursor");
+		if (typeof endCursor !== "string")
+			throw new Error(`the issue list of ${owner}/${repo} could not be followed (no end cursor), so the search is incomplete`);
+		cursor = endCursor;
+	}
+	throw new Error(`${owner}/${repo} has more than ${ADOPTION_PAGES * 100} issues as new as that second: the search hit its page cap`);
+}
+
 /**
  * The holding issue a transfer-out left behind (the adoption's fallback search). The
  * GraphQL TransferredEvent names the source as `fromRepository` (nullable; the docs'
  * TransferredEvent object — https://docs.github.com/en/graphql/reference/issues#transferredevent),
  * and the docs are silent on whether created_at survives the transfer
  * (https://docs.github.com/en/issues/tracking-your-work-with-issues/administering-issues/transferring-an-issue-to-another-repository),
- * so a no-match is a halt upstream, never a silent drop. Walks holding's issues to the
- * END of the list, capped at ADOTION_PAGES full pages — hitting the cap throws (never a
- * "no match" while a page remains).
+ * so a no-match is a halt upstream, never a silent drop.
  */
-const ADOPTION_PAGES = 20;
 async function findTransferredIssueOf(
 	octokit: Octokit,
 	owner: string,
@@ -1320,50 +1415,9 @@ async function findTransferredIssueOf(
 	createdAt: string,
 	signal: { signal: AbortSignal } | undefined
 ): Promise<{ nodeId: string; number: number } | undefined> {
-	const query = `query($owner:String!$repo:String!$cursor:String){repository(owner:$owner name:$repo){issues(first:100 after:$cursor){pageInfo{hasNextPage endCursor} nodes{id number createdAt timelineItems(first:10 itemTypes:[TRANSFERRED_EVENT]){nodes{... on TransferredEvent{fromRepository{databaseId}}}}}}}}`;
-	const matches: Array<{ nodeId: string; number: number }> = [];
-	let cursor: string | undefined;
-	for (let page = 0; page < ADOPTION_PAGES; page++) {
-		const envelope = await gql(octokit, query, { owner, repo, cursor }, signal);
-		const walkErrors = envelope?.errors;
-		if (envelope === undefined || walkErrors !== undefined)
-			throw new GraphqlNoDataError(`holding's issues could not be read (${JSON.stringify(walkErrors ?? "no data")})`, walkErrors ?? []);
-		// Checked reads: a mistyped field throws (fail closed).
-		const repository = gqlObject(gqlOptional(envelope.data, "repository"), "repository");
-		const conn = gqlObject(gqlOptional(repository, "issues"), "repository.issues");
-		const pageInfo = gqlObject(gqlOptional(conn, "pageInfo"), "repository.issues.pageInfo");
-		for (const raw of gqlArray(conn, "nodes", "repository.issues")) {
-			const node = gqlObject(raw, "repository.issues.nodes[]");
-			// A node without an id or number can't be told from the one being looked for: the read throws.
-			const id = gqlString(node, "id", "node");
-			const number = gqlNumber(node, "number", "node");
-			if (node.createdAt !== createdAt) continue;
-			const timeline = gqlObject(gqlOptional(node, "timelineItems"), "node.timelineItems");
-			const events = gqlArray(timeline, "nodes", "node.timelineItems.nodes");
-			const fromRepo = events.some((e) => {
-				const event = recordOf(e);
-				if (!event) return false;
-				const from = gqlOptional(event, "fromRepository");
-				return typeof from === "object" && from !== null && "databaseId" in from && from.databaseId === repoId;
-			});
-			if (fromRepo) matches.push({ nodeId: id, number });
-		}
-		const hasNext = gqlOptional(pageInfo, "hasNextPage");
-		if (typeof hasNext !== "boolean")
-			throw new GraphqlReadError("the GraphQL read's repository.issues.pageInfo.hasNextPage is missing or mistyped");
-		if (!hasNext) {
-			const firstMatch = matches[0];
-			if (matches.length === 1 && firstMatch) return firstMatch;
-			if (matches.length > 1)
-				throw new Error(`more than one holding issue came from repo id ${repoId} at ${createdAt} — the adoption is ambiguous`);
-			return undefined;
-		}
-		const endCursor = gqlOptional(pageInfo, "endCursor");
-		if (typeof endCursor !== "string")
-			throw new Error(`holding's issue list is longer than the walk could follow (no end cursor) — the adoption is incomplete`);
-		cursor = endCursor;
-	}
-	throw new Error(`holding has more than ${ADOPTION_PAGES * 100} issues — the adoption search hit its page cap`);
+	const [first, second] = (await issuesAtOf(octokit, owner, repo, createdAt, signal)).filter((issue) => issue.from.includes(repoId));
+	if (second) throw new Error(`more than one holding issue came from repo id ${repoId} at ${createdAt} — the adoption is ambiguous`);
+	return first && { nodeId: first.nodeId, number: first.number };
 }
 
 async function repoNodeIdOf(octokit: Octokit, owner: string, repo: string, signal: { signal: AbortSignal } | undefined): Promise<string> {
