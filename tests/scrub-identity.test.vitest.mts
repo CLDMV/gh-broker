@@ -167,7 +167,7 @@ describe("a new snapshot names what it leaves out", () => {
 		const lines = manual.split("\n").filter((line) => line.includes("leaves out"));
 		expect(lines).toHaveLength(1);
 		expect(lines[0]).toContain(
-			"the new snapshot leaves out what the approval at the open didn't show: collaborators alice (raised), carol (changed), mallory (new); teams new\\u000ateam (new); webhooks 12 (changed), 13 (new); org secrets ADDED (new, actions), BOT (new, dependabot); org variables REGION (new). Add them by hand after the restore."
+			"the new snapshot leaves out access that the snapshot before it didn't have: collaborators alice (raised), carol (changed), mallory (new); teams new\\u000ateam (new); webhooks 12 (changed), 13 (new); org secrets ADDED (new, actions), BOT (new, dependabot); org variables REGION (new). Set it by hand after the restore."
 		);
 		expect(lines[0]).not.toContain("://");
 	});

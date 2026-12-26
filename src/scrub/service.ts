@@ -5147,7 +5147,7 @@ export class ScrubService implements ScrubVerbs {
 					this.manualLine(
 						scope2.scrub.scrubId,
 						scope2.chain.oldName,
-						`the new snapshot leaves out what the approval at the open didn't show: ${named.join("; ")}. Add them by hand after the restore.`
+						`the new snapshot leaves out access that the snapshot before it didn't have: ${named.join("; ")}. Set it by hand after the restore.`
 					);
 			}
 			// The retake's per-issue state covers only the issues it can still see (state=all
