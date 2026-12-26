@@ -4768,6 +4768,11 @@ export class ScrubService implements ScrubVerbs {
 				throw new ScrubRefusal(`node ${lost.to} was recorded while it was being looked for, so nothing was saved — run the action again`, {
 					scrub: context
 				});
+			// Root's `resolve` can settle a record while the search runs.
+			if (settled.some((a) => chain2.movedOut[a.from] === undefined))
+				throw new ScrubRefusal("a transfer record was settled while the adoption ran, so nothing was saved — run the action again", {
+					scrub: context
+				});
 			const movedOut = { ...chain2.movedOut };
 			for (const a of settled) {
 				delete movedOut[a.from];
