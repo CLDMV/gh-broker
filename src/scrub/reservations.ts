@@ -164,6 +164,43 @@ export function retireWay(chain: ChainRecord): string {
 	return `. To go on, retire the chain: sudo gh-broker scrub retire ${shellQuote(chain.oldName)} (it lists what stays behind, gives the --strand number and prints the steps by hand)`;
 }
 
+/** What root recorded about the chain's issues, one line each, with when. */
+export function rootRecords({ confirmed }: Pick<ChainRecord, "confirmed">): Array<{ at: string; line: string }> {
+	return (confirmed ?? []).map((r) => ({
+		at: r.at,
+		line: `#${r.number} matched by hand to holding issue #${r.holding}: ${quoteName(r.reason)}`
+	}));
+}
+
+/** The state after a root record on `chain`: no batch item left ready to delete its repo, and no delete reservation
+ * that waits for its code. Refused while such a code is being used. */
+export function withoutDeleteApprovals(state: ScrubState, chain: ChainRecord, now: number, cooldownUntilMs: number): ScrubState {
+	const grants = state.grants.map((g) =>
+		g.step !== "delete"
+			? g
+			: {
+					...g,
+					items: g.items.map((i) =>
+						i.status === "ready" && i.id === chain.oldId
+							? { ...i, status: "dropped" as const, reason: "an issue record was changed by root" }
+							: i
+					)
+				}
+	);
+	const r = state.reservation;
+	const covers =
+		r !== null &&
+		(r.kind === "delete"
+			? r.repoId === chain.oldId
+			: r.kind === "batch" && r.step === "delete" && r.items.some((i) => i.id === chain.oldId));
+	if (!covers) return { ...state, grants };
+	if (r.spentAt !== undefined && Date.parse(r.expiresAt) > now)
+		throw new Error(
+			`a delete of ${chain.oldName} is in flight (its code was used) — nothing was changed; run this again after ${r.expiresAt}`
+		);
+	return { ...state, grants, reservation: null, cooldownUntilMs };
+}
+
 /** Every node any chain has on record. None of them can be what another pending record turned into. */
 export function recordedNodes(state: ScrubState): Set<string> {
 	const records = Object.values(state.scrubs).flatMap((s) => s.chains.flatMap((c) => Object.entries(c.movedOut)));
@@ -650,6 +687,8 @@ export function reserveResult(input: {
 	grantSeconds?: number;
 	/** The environments of one repo, by its id, that will wait for the new repo to be public. */
 	waits?: (repoId: number) => string[];
+	/** A single delete's {@link rootRecords} lines. */
+	recorded?: string[] | undefined;
 }): { summary: string[]; detail: Record<string, unknown> } {
 	const { reservation, identity } = input;
 	const detail: Record<string, unknown> = {
@@ -676,7 +715,7 @@ export function reserveResult(input: {
 					? ` — ${rootProvenance(item.npmProvenance, item.npm?.note)}${off ? ` — Discussions ${discussionsState(off)}` : ""}`
 					: "";
 			const waiting = reservation.step === "delete" ? waitingSentence(input.waits?.(item.id) ?? []) : "";
-			return ` — ${counts}${provenance}${waiting}`;
+			return ` — ${counts}${provenance}${waiting}${input.notes?.[i] ?? ""}`;
 		};
 		// One sentence for the whole list: the surer word only when every marked repo's flag said off.
 		const marked = items.flatMap((i) => i.destructionSet?.hidden?.discussions ?? []);
@@ -744,5 +783,7 @@ export function reserveResult(input: {
 	const summary = further
 		? [line1, further.matter, `${line3.slice(0, -1)}, and only after reading the lines below.`, ...further.rest]
 		: [line1, line2, line3];
-	return { summary: [...summary, ...deletion], detail };
+	// What root recorded comes last.
+	const recorded = input.recorded?.length ? [`Recorded by root in ${identity.fullName}:`, ...input.recorded] : [];
+	return { summary: [...summary, ...deletion, ...recorded], detail };
 }
