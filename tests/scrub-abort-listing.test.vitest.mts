@@ -107,7 +107,11 @@ describe("a record that may be of a second", () => {
 				}
 			})
 		]);
-		expect(pendingAt(state, AT, [])).toEqual(["pending:a", "pending:b", "pending:c"]);
+		expect(pendingAt(state, { scrub: { scrubId: "scrub-1" }, chain: { phase: "moved-out" } }, AT, [])).toEqual([
+			"pending:a",
+			"pending:b",
+			"pending:c"
+		]);
 	});
 });
 
