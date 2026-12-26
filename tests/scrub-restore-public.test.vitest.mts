@@ -67,7 +67,7 @@ const OTHERS: Record<string, string[]> = {
 
 /** A live repo whose visibility the test can change. */
 const built = (over: Partial<ChainRecord> = {}, gh: Record<string, unknown> = {}) => {
-	const live = { private: true };
+	const live: { private?: boolean } = { private: true };
 	const onboarding = { workflow: "org-onboarding.yml", repo: "org/tools", runId: 5, bound: true, dispatchedAt: iso(T0) };
 	const h = restoreHarness(scrubFixture([chain({ snapshot: snapshot(), onboarding, ...over })]), {
 		identity: vi.fn(async () => ({ id: 42, fullName: REPO, private: live.private })),
@@ -111,10 +111,56 @@ describe("a protected environment of a repo that was public", () => {
 		await expect(waive(h, "prod/var/REGION")).rejects.toThrow(/needs ROOT to waive/);
 	});
 
-	it("keeps Actions off, and says to make the repo public", async () => {
-		const h = built({ phase: "restored" });
-		await expect(restore(h, "actions")).rejects.toThrow(/Make the repo public and restore environments again/);
+	it("keeps Actions off while they wait, and names both ways out", async () => {
+		const h = built();
+		await restore(h, "environments");
+		await expect(restore(h, "actions")).rejects.toThrow(
+			/runs once the chain is restored.*environment\(s\) prod on .* wait until the repo is public.*restore for environments again.*remove these environments from the workflows.*waive example-org\/repo environments prod/
+		);
 		expect(h.github.setActionsPermissions).not.toHaveBeenCalled();
+	});
+
+	it("names them also before they were tried", async () => {
+		await expect(restore(built(), "actions")).rejects.toThrow(/wait until the repo is public/);
+	});
+
+	it("says in manual.md and in the answer what to do if the repo stays private", async () => {
+		const h = built();
+		const out = await restore(h, "environments");
+		for (const text of [String(out.notes), h.manual()]) {
+			expect(text).toContain("first remove these environments from the workflows");
+			expect(text).toContain("A workflow that names a missing environment creates it without protection.");
+		}
+	});
+
+	it("names none that is restored or that root waived", async () => {
+		const restored = built({ restoreKinds: { environments: PARTS } });
+		await expect(restore(restored, "actions")).rejects.toThrow(/every other kind first$/);
+		const waived = built({ waivedItems: { environments: PARTS.map((item) => ({ item, reason: "kept private", by: "root" })) } });
+		await expect(restore(waived, "actions")).rejects.toThrow(/every other kind first$/);
+	});
+
+	it("still names a restored one that has a part waiting", async () => {
+		const h = built({
+			restoreKinds: { environments: ["prod"] },
+			restoreFailures: { environments: [{ item: "prod/var/REGION", status: 0, kind: "protected-env" }] }
+		});
+		await expect(restore(h, "actions")).rejects.toThrow(/wait until the repo is public/);
+	});
+
+	it("lets Actions on once root has waived them all", async () => {
+		const waivedItems = { environments: PARTS.map((item) => ({ item, reason: "kept private", by: "root" as const })) };
+		const h = built({ phase: "restored", restoreKinds: OTHERS, waivedItems });
+		await restore(h, "actions");
+		expect(h.github.setActionsPermissions).toHaveBeenCalled();
+	});
+
+	it("waits also when GitHub does not say whether the repo is private", async () => {
+		const h = built();
+		h.live.private = undefined;
+		await restore(h, "environments");
+		expect(h.github.createEnvironment).not.toHaveBeenCalled();
+		await expect(restore(h, "actions")).rejects.toThrow(/wait until the repo is public/);
 	});
 
 	it("is restored once the repo is public, and Actions follow", async () => {
@@ -207,6 +253,9 @@ const reserved = async (args: Record<string, unknown>, snap = snapshot()) => {
 		{
 			identity: vi.fn(async () => ({ id: 11, fullName: REPO, private: false })),
 			destructionSet: vi.fn(async () => READ_SET),
+			// A delete's reserve first finds the repo in its owner's list.
+			authenticatedLogin: vi.fn(async () => "scrub-bot"),
+			ownerRepoList: vi.fn(async () => [{ id: 11, fullName: REPO }]),
 			npmProvenance: vi.fn(async () => ({ provenance: false, packages: [] }))
 		}
 	);
