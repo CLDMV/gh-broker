@@ -104,6 +104,15 @@ function seedsAhead(config: ConfigLayer, state: OtpState, now: number) {
 const aheadLine = ({ key, until }: ReturnType<typeof seedsAhead>[number]): string =>
 	`Codes of the ${key} key are marked as spent until ${until}. If the clock is right now, make a new key: ${NEW_KEY[key]}.`;
 
+/** The lines for every key marked as spent far ahead of the clock, for a command outside `otp`. */
+export function aheadLines(config: ConfigLayer, d: Pick<OtpDeps, "readState" | "now">): string[] {
+	if (!config.otp) return [];
+	const read = d.readState(statePathOf(config));
+	if (read.status === "ok") return seedsAhead(config, read.state, d.now()).map(aheadLine);
+	if (read.status === "missing") return [];
+	return [`Marks ahead of the clock weren't checked: the OTP state file can't be read. See "sudo gh-broker otp status".`];
+}
+
 /** Run one `otp` subcommand. Returns the exit code; throws on a failure the dispatcher reports. */
 export async function otpCommand(command: string, rest: string[], config: ConfigLayer, d: OtpDeps): Promise<number> {
 	if (command === "status") return status(config, rest, d);

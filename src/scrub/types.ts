@@ -450,6 +450,8 @@ export interface ScrubState {
 	 * anything. Bumped on every write.
 	 */
 	clockFloorMs: number;
+	/** When root last repaired the recorded time (`--clock`): a daemon that reads a new one takes over the file's time. */
+	clockSet?: number;
 	/**
 	 * When the current cooldown ends (design #291 §3b), as ms since the epoch; 0 when none
 	 * runs. Started on every lapse, void, consume and cancel — and on create, reset and
@@ -1220,6 +1222,7 @@ export function parseScrubState(raw: unknown, place: Place = {}): ScrubState | u
 	if (raw.version !== 1) return refuse(place, "version");
 	if (!isCount(raw.clockFloorMs)) return refuse(place, "clockFloorMs");
 	if (!isCount(raw.cooldownUntilMs)) return refuse(place, "cooldownUntilMs");
+	if (raw.clockSet !== undefined && !isCount(raw.clockSet)) return refuse(place, "clockSet");
 	const reservation = parseReservation(raw.reservation);
 	if (reservation === undefined) return refuse(place, "reservation");
 	if (!isObject(raw.scrubs)) return refuse(place, "scrubs");
@@ -1256,6 +1259,7 @@ export function parseScrubState(raw: unknown, place: Place = {}): ScrubState | u
 	return {
 		version: 1,
 		clockFloorMs: raw.clockFloorMs,
+		...(raw.clockSet !== undefined ? { clockSet: raw.clockSet } : {}),
 		cooldownUntilMs: raw.cooldownUntilMs,
 		reservation,
 		scrubs,
