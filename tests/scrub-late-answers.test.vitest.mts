@@ -156,35 +156,47 @@ describe("abort and repo_create wait for an open DELETE", () => {
 	});
 });
 
-describe("a transfer without an answer holds the delete for 10 minutes", () => {
+describe("a move without an answer holds the delete until it is confirmed", () => {
 	const sentAt = iso(T0 - MINUTE);
+	const moving = () => {
+		const h = harness({
+			chains: [
+				chainFixture({
+					movedOut: { "node-9": { originalNumber: 4, resolution: "in-holding", createdAt: iso(T0) } },
+					transfers: { "node-9": sentAt }
+				})
+			],
+			grants: [grantFixture()]
+		});
+		fn(h.github.issueNodeById).mockResolvedValue({ nodeId: "node-9", number: 1, repoDatabaseId: 2 });
+		return h;
+	};
+	const reserve = (h: Harness) => h.call({ action: "reserve", kind: "delete", owner: "example-org", repo: "repo", ...ARGS });
+	const waits = /^Issue #4 is being moved and GitHub hasn't confirmed it\. Run issue_transfer_out first, then reserve again\./;
 
-	it("the delete reserve refuses, naming the time it waits until", async () => {
-		const h = harness({ chains: [chainFixture({ transfers: { "node-9": sentAt } })] });
-		await expect(h.call({ action: "reserve", kind: "delete", owner: "example-org", repo: "repo", ...ARGS })).rejects.toThrow(
-			`A transfer of an issue of example-org/repo was sent at ${sentAt} and got no answer. It can still arrive. Run this again after ${iso(T0 - MINUTE + 10 * MINUTE)}. Nothing was reserved.`
-		);
+	it.each([
+		["a minute after it was sent", 0],
+		["20 minutes later", 20 * MINUTE]
+	])("the delete reserve refuses %s, naming the action that settles the move", async (_name, later) => {
+		const h = moving();
+		h.clock.t += later;
+		await expect(reserve(h)).rejects.toThrow(waits);
 		expect(h.readState().reservation).toBeNull();
+		expect(fn(h.github.transferNode)).not.toHaveBeenCalled();
 	});
 
-	it("after 10 minutes the reserve goes through", async () => {
-		const h = harness({ chains: [chainFixture({ transfers: { "node-9": sentAt } })] });
-		h.clock.t += 10 * MINUTE;
-		await h.call({ action: "reserve", kind: "delete", owner: "example-org", repo: "repo", ...ARGS });
+	it("the reserve goes through once a look finds that the move arrived", async () => {
+		const h = moving();
+		fn(h.github.issueNodeById).mockResolvedValue({ nodeId: "node-9", number: 9, repoDatabaseId: 11 });
+		await reserve(h);
 		expect(h.readState().reservation).not.toBeNull();
-	});
-
-	it("a time in the future counts as open", async () => {
-		const h = harness({ chains: [chainFixture({ transfers: { "node-9": iso(T0 + 30 * MINUTE) } })] });
-		await expect(h.call({ action: "reserve", kind: "delete", owner: "example-org", repo: "repo", ...ARGS })).rejects.toThrow(
-			/got no answer\. It can still arrive\. Run this again after/
-		);
+		expect(chainOf(h).transfers).toBeUndefined();
 	});
 
 	it("a batch draw refuses the same way and the item stays ready", async () => {
-		const h = harness({ chains: [chainFixture({ transfers: { "node-9": sentAt } })], grants: [grantFixture()] });
+		const h = moving();
 		await expect(h.call({ action: "batch_draw", grantId: "grant-1", owner: "example-org", repo: "repo", ...ARGS })).rejects.toThrow(
-			/got no answer\. It can still arrive\. Run this again after/
+			/being moved.*The item stays ready\.$/
 		);
 		expect(h.readState().grants[0]!.items[0]!.status).toBe("ready");
 		expect(fn(h.github.repoDelete)).not.toHaveBeenCalled();
