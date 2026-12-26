@@ -85,7 +85,7 @@ describe("retire is refused until it names the number of issues left behind", ()
 		await expect(r.retire()).resolves.toBe(1);
 		expect(r.err).toEqual([
 			`The original of ${REPO} is deleted. Retiring now leaves this undone:`,
-			"- In the holding repo, and nothing will move them back (2): #3 #4",
+			"- Recorded as in the holding repo, and nothing will move them back (2): #3 #4",
 			"- Settings not restored or waived: 3.",
 			"No other scrub can start until the holding repo is empty.",
 			`To retire anyway: ${RETIRE} --strand 2`
@@ -122,7 +122,7 @@ describe("retire is refused until it names the number of issues left behind", ()
 		await expect(r.retire()).resolves.toBe(1);
 		expect(r.err).toEqual([
 			`Retiring ${REPO} now leaves this undone:`,
-			"- In the holding repo, and nothing will move them back (1): #5",
+			"- Recorded as in the holding repo, and nothing will move them back (1): #5",
 			`- Sent to the holding repo with no recorded outcome, so there or still in ${REPO} (1): #9`,
 			`- Rebuilt in ${REPO}, with the original still in the holding repo (1): #2`,
 			"No other scrub can start until the holding repo is empty.",
@@ -144,7 +144,7 @@ describe("retire is refused until it names the number of issues left behind", ()
 		const rebuild = root({ ...deletedWithTwo, offset: 1, claim: { number: 5, at: AT, intent: "rebuild" } });
 		await expect(rebuild.retire()).resolves.toBe(1);
 		expect(rebuild.err.slice(1, 3)).toEqual([
-			"- In the holding repo, and nothing will move them back (1): #3",
+			"- Recorded as in the holding repo, and nothing will move them back (1): #3",
 			"- In the holding repo, and a rebuilt copy may exist, as a rebuild got no answer (1): #4"
 		]);
 	});
@@ -180,9 +180,9 @@ describe("retire with the right number", () => {
 		expect(r.stored()).toMatchObject({ phase: "aborted", abortedAt: AT, stranded: { at: AT, count: 2 } });
 		expect(Object.keys(r.stored().movedOut)).toEqual(["node-4", "node-3", "node-1"]);
 		expect(r.h.manual()).toContain(`${REPO}: the chain was retired by root — phase aborted, left behind for good:`);
-		expect(r.h.manual()).toContain(`${REPO}: In the holding repo, and nothing will move them back (2): #3 #4`);
+		expect(r.h.manual()).toContain(`${REPO}: Recorded as in the holding repo, and nothing will move them back (2): #3 #4`);
 		expect(r.h.manual()).toContain(`${REPO}: Settings not restored or waived: 3.`);
-		expect(r.out).toContain("- In the holding repo, and nothing will move them back (2): #3 #4");
+		expect(r.out).toContain("- Recorded as in the holding repo, and nothing will move them back (2): #3 #4");
 	});
 
 	it("with nothing left behind: no number is needed, 0 is taken, another is refused", async () => {
