@@ -51,6 +51,7 @@ import {
 import { issuesInHolding, strandedChain } from "./reservations.ts";
 import { errnoCode, errMessage, isChainArchive } from "./narrow.ts";
 import { heldText, requireLock, withLock, type LockHandle, type LockResult } from "../lock.ts";
+import { deleteWentUnanswered } from "./unanswered.ts";
 
 /** The archive folder's name, inside the store's directory (design #291 §3a). */
 export const ARCHIVE_DIR = "archive";
@@ -69,7 +70,7 @@ function keptUntil(c: ChainRecord): number {
 	// Kept for good: issues still in holding are on record nowhere else, and a stranded chain's snapshot is the only copy of the settings.
 	const kept = (c.phase === "aborted" && issuesInHolding(c).length > 0) || strandedChain(c);
 	const at = stamp === null || kept ? NaN : Date.parse(stamp);
-	const window = (c.deleteSent ?? []).length > 0 ? SCRUB_LATE_DELETE_RETENTION_MS : SCRUB_RETENTION_MS;
+	const window = deleteWentUnanswered(c) ? SCRUB_LATE_DELETE_RETENTION_MS : SCRUB_RETENTION_MS;
 	return Number.isFinite(at) ? at + window : Infinity;
 }
 
