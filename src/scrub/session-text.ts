@@ -35,6 +35,10 @@ export interface FurtherSession {
 	/** When the live batch approval of each step that covers this repo ends. */
 	covered: { delete?: string | undefined; npmAck?: string | undefined };
 	dispatch: readonly ScrubDispatchEntry[];
+	/** A recorded restore failure that restore_waive would take from the agent now. */
+	skippable: boolean;
+	/** The `actions` item is waived. */
+	waived: boolean;
 }
 
 /** How many workflows a line names before it counts the rest. */
@@ -43,29 +47,38 @@ const WORKFLOWS_NAMED = 3;
 const times = (n: number): string => `${n} time${n === 1 ? "" : "s"}`;
 const calls = (n: number): string => `(up to ${n} call${n === 1 ? "" : "s"})`;
 
-export function furtherSessionText(s: FurtherSession): { matter: string; rest: string[] } {
-	const { chain, budgets, covered } = s;
+export function furtherSessionText(s: FurtherSession): { matter: string; rest: string[]; workflows: string[] } {
+	const { budgets, skippable, waived } = s;
+	// The open takes a missing snapshot itself, or fails: no budget is asked for it.
+	const chain: ChainRecord = s.chain.phase === "open" && s.chain.snapshot === null ? { ...s.chain, phase: "snapshotted" } : s.chain;
 	const name = chain.oldName;
 	const sent = chain.delete.attempted !== null;
 	const gone = chain.delete.confirmed !== null;
+	/** The delete was sent and got no answer: abort, or reserving it again, confirms a landed one without a code. */
+	const pending = sent && !gone;
+	const covered = sent ? { npmAck: s.covered.npmAck } : s.covered;
 	const budget = (action: ActionName): number => budgets[ACTIONS[action].budget ?? ""] ?? 0;
-	const failed = Object.entries(chain.restoreFailures).some(([kind, list]) =>
-		list.some((f) => (f.status === 404 || f.status === 422) && !(chain.waivedItems[kind] ?? []).some((w) => w.item === f.item))
-	);
-	/** Whether the session's budgets, and what was sent, let it call the action at all. */
+	/** Whether the session's budgets, and what was sent, let it call the action with something to do. */
 	const has = (action: ActionName): boolean => {
 		const spec = ACTIONS[action];
-		if (spec.budget !== null && budget(action) < (spec.least ?? 1)) return false;
+		// A recreate that was sent already may only need finishing, which spends one.
+		const least = action === "repo_create" && chain.create.attempted !== null ? 1 : (spec.least ?? 1);
+		if (action === "restore_waive") return skippable || budget("settings_restore") > 0;
+		if (spec.budget !== null && budget(action) < least) return false;
 		if (action === "repo_delete") return !gone;
-		if (action === "restore_waive") return failed;
-		return !(sent && (action === "abort" || action === "issue_transfer_out" || action === "settings_snapshot"));
+		return !(sent && action === "settings_snapshot");
 	};
+	/** Whether a call moves the chain on with no budget left, by recording what is there already. */
+	const free = (action: ActionName): boolean =>
+		action === "issue_transfer_out" ||
+		(action === "placeholder_delete" && chain.placeholders.length > 0) ||
+		(chain.claim !== null && (action === "issue_transfer_back" || action === "issue_rebuild"));
 
 	const reach = new Set<ChainPhase>([chain.phase]);
 	for (const from of PHASE_ORDER)
 		if (reach.has(from))
 			for (const action of keysOf(ACTIONS)) {
-				if (action === "abort" || !phaseAllowed(action, from) || !has(action)) continue;
+				if (action === "abort" || !phaseAllowed(action, from) || !(has(action) || free(action))) continue;
 				// Deleting an original or a placeholder completes no walk, unless there is a placeholder to delete.
 				if (action === "holding_delete") continue;
 				if (action === "placeholder_delete" && chain.placeholders.length === 0 && !has("placeholder_create")) continue;
@@ -79,18 +92,24 @@ export function furtherSessionText(s: FurtherSession): { matter: string; rest: s
 
 	const inHolding = issuesInHolding(chain);
 	const rebuilt = inHolding.filter(([, m]) => m.resolution === "rebuilt-pending").length;
-	const waived = (chain.waivedItems.actions ?? []).some((w) => w.item === "actions");
+	const returned = Object.values(chain.movedOut).filter((m) => m.resolution === "returned").length;
 	const actions = isRecord(chain.snapshot?.kinds.actions) ? chain.snapshot.kinds.actions.permissions : undefined;
-	/** Whether Actions was on at the snapshot, or undefined when no snapshot says. */
-	const wasOn = isRecord(actions) && typeof actions.enabled === "boolean" ? actions.enabled : undefined;
+	const recorded = isRecord(actions) && typeof actions.enabled === "boolean" ? actions.enabled : undefined;
+	const retake = can("settings_snapshot");
+	/** Whether Actions was on at the snapshot, or undefined when none says, or this session can replace one that says no. */
+	const wasOn = recorded === false && retake ? undefined : recorded;
 	const switches = can("settings_restore") && !waived && wasOn !== false;
 	const restored = chain.phase === "restored" || chain.phase === "actions-on";
-	const starting = `switch Actions on${wasOn === undefined ? " if it was on (the snapshot doesn't say)" : ""}, which can start workflows`;
+	const unknown =
+		retake && recorded === false ? " if a new reading of the settings finds it on" : " if it was on (the snapshot doesn't say)";
+	const starting = `switch Actions on${wasOn === undefined ? unknown : ""}, which can start workflows`;
 
 	const restore = (now: boolean): string => {
 		if (now && chain.phase === "created") return "restore labels and milestones";
-		if (now && restored)
-			return `restore settings${chain.phase === "actions-on" ? " again" : ""}, ${waived ? "without Actions" : "Actions included"} ${calls(budget("settings_restore"))}`;
+		if (now && restored) {
+			const which = waived ? ", without Actions" : wasOn === false ? "" : ", Actions included";
+			return `restore settings${chain.phase === "actions-on" ? " again" : ""}${which} ${calls(budget("settings_restore"))}`;
+		}
 		if (now) return `restore settings ${calls(budget("settings_restore"))}`;
 		if (chain.phase === "walked") return starting;
 		return switches ? `restore settings and ${starting}` : "restore settings";
@@ -104,10 +123,7 @@ export function furtherSessionText(s: FurtherSession): { matter: string; rest: s
 			() => `move up to ${budget("issue_transfer_out")}${inHolding.length > 0 ? " more issues out" : " issues to the holding repo"}`
 		],
 		["holding_labels", () => `copy labels there (${times(budget("holding_labels"))})`],
-		[
-			"settings_snapshot",
-			() => (chain.snapshot === null ? "read the repo's settings again" : `read the settings again (${times(budget("settings_snapshot"))})`)
-		],
+		["settings_snapshot", () => `read the settings again (${times(budget("settings_snapshot"))})`],
 		["issue_transfer_back", () => `move up to ${budget("issue_transfer_back")} issues back`],
 		[
 			"issue_rebuild",
@@ -120,14 +136,24 @@ export function furtherSessionText(s: FurtherSession): { matter: string; rest: s
 		["settings_restore", restore],
 		["secret_access", () => "give the repo its org secrets back"],
 		["issue_edit", () => `edit up to ${budget("issue_edit")} issues`],
-		["restore_waive", () => (failed ? "skip a setting that failed with 404 or 422" : undefined)],
-		["abort", () => `bring up to ${budget("abort")}${chain.phase === "moved-out" ? " issues" : ""} back with abort`]
+		["restore_waive", () => `skip a setting that ${skippable ? "failed" : "fails"} with 404 or 422`],
+		["abort", () => abortWords()]
 	];
+	const abortWords = (): string | undefined => {
+		const bring = `bring up to ${budget("abort")}${chain.phase === "moved-out" ? " issues" : ""} back with abort`;
+		if (pending) {
+			const still = budget("abort") > 0 ? `; if the original is still there, ${bring}` : "";
+			return `find out with abort, without a code, whether the delete went through${still}`;
+		}
+		if (budget("abort") > 0) return bring;
+		return inHolding.length === 0 ? "end this scrub with abort" : undefined;
+	};
 	const now: string[] = [];
 	const later: string[] = [];
 	const afterDelete: string[] = [];
 	for (const [action, word] of words) {
-		if (!has(action)) continue;
+		// abort goes through with no budget when it only confirms a delete, or has nothing to bring back.
+		if (!has(action) && !(action === "abort" && (pending || inHolding.length === 0))) continue;
 		const here = phaseAllowed(action, chain.phase) && (!s.unproven || action === "repo_create");
 		const text = here ? word(true, false) : undefined;
 		if (text !== undefined) now.push(text);
@@ -153,7 +179,9 @@ export function furtherSessionText(s: FurtherSession): { matter: string; rest: s
 	else if (!s.unproven) {
 		const parts = [
 			...(later.length > 0 ? [`Later: ${later.join("; ")}.`] : []),
-			...(afterDelete.length > 0 ? [`Later, after a separate code deletes the repo: ${afterDelete.join("; ")}.`] : [])
+			...(afterDelete.length > 0
+				? [`Later, ${pending ? "if the delete went through" : "after a separate code deletes the repo"}: ${afterDelete.join("; ")}.`]
+				: [])
 		];
 		if (parts.length > 0) rest.push(parts.join(" "));
 	}
@@ -165,26 +193,37 @@ export function furtherSessionText(s: FurtherSession): { matter: string; rest: s
 	const deletes = [holding, placeholders].filter((d) => d !== "").join("; ");
 	if (!gone && covered.delete !== undefined && can("repo_delete"))
 		rest.push(`Deletes: the original repo (id ${chain.oldId}), with no further code${deletes ? `; then ${deletes}` : ""}.`);
+	else if (pending)
+		rest.push(
+			`Deletes: the original repo needs a new code, if it is still there.${deletes ? ` With no further code, if the delete went through: ${deletes}.` : ""}`
+		);
 	else if (!gone)
 		rest.push(`Deletes: nothing without a separate code.${deletes ? ` After it: ${deletes}.` : " Deleting the repo needs its own."}`);
 	else rest.push(`Deletes: ${deletes || "nothing"}.`);
 
 	const runs = budgets[ACTIONS.dispatch.budget ?? ""] ?? 0;
 	const entries = s.dispatch.filter((e) => runs > 0 && [...reach].some((p) => p === e.phase || dispatchLater(e, p)));
-	const named = entries.slice(0, WORKFLOWS_NAMED).map((e) => `${e.workflow} in ${e.repo === "<session>" ? name : e.repo}`);
+	// Only a workflow in this repo waits for its Actions.
+	const off = (e: ScrubDispatchEntry): boolean => e.repo === "<session>" && waived;
+	const first = (e: ScrubDispatchEntry): boolean => e.repo === "<session>" && chain.phase === "restored" && switches;
+	const where = (e: ScrubDispatchEntry): string => `${e.workflow} in ${e.repo === "<session>" ? name : e.repo}`;
+	const workflows = entries.map((e) => {
+		if (off(e)) return `${where(e)} (needs Actions on, which the broker doesn't switch on)`;
+		return first(e) ? `${where(e)} (once Actions is on)` : where(e);
+	});
+	const named = workflows.slice(0, WORKFLOWS_NAMED);
 	const flows = [...named, ...(entries.length > named.length ? [`and ${entries.length - named.length} more`] : [])].join("; ");
 	const limit = `up to ${runs} run${runs === 1 ? "" : "s"}`;
-	const off = waived ? " It needs Actions on, and the broker doesn't switch it on." : "";
-	const first = chain.phase === "restored" && switches ? ", once Actions is on" : "";
-	rest.push(
-		entries.length === 0
-			? "Workflows: none."
-			: entries.length === 1
-				? `Workflows: ${flows}, ${limit}${first}.${off}`
-				: `Workflows: ${flows}. Up to ${runs} run${runs === 1 ? "" : "s"} in all.${off}`
-	);
+	const [only] = entries;
+	if (only === undefined) rest.push("Workflows: none.");
+	else if (entries.length > 1) rest.push(`Workflows: ${flows}. Up to ${runs} run${runs === 1 ? "" : "s"} in all.`);
+	else {
+		const needs = off(only) ? " It needs Actions on, and the broker doesn't switch it on." : "";
+		rest.push(`Workflows: ${where(only)}, ${limit}${first(only) ? ", once Actions is on" : ""}.${needs}`);
+	}
 
-	const unsettled = inHolding.filter(([k]) => k.startsWith("pending:")).length;
+	// An abort that got no answer leaves its issue in either repo.
+	const unsettled = inHolding.filter(([k]) => k.startsWith("pending:") || (chain.retry ?? []).includes(k)).length;
 	const unsure = unsettled === 0 ? "" : `, ${unsettled} of them not confirmed`;
 	const held = inHolding.length === 0 && gone ? "none of its issues" : `${inHolding.length} of its issues`;
 	const already = rebuilt === 0 ? "" : rebuilt === inHolding.length ? ", all already rebuilt" : `, ${rebuilt} of them already rebuilt`;
@@ -194,20 +233,27 @@ export function furtherSessionText(s: FurtherSession): { matter: string; rest: s
 				? "none is at the name yet."
 				: "none was found at the name. It is gone, or the scrub credential can't see it."
 			: !gone
-				? `the original (id ${s.liveId}) was found.`
+				? s.liveId === chain.oldId
+					? `the original (id ${s.liveId}) was found.`
+					: `a different repo (id ${s.liveId}) is at the name, not the original (id ${chain.oldId}). The code would be refused.`
 				: s.unproven
 					? `a repo (id ${s.liveId}) is at the name; whether it is the recreated one is not proven.`
 					: s.liveId === chain.newId
 						? `the recreated repo (id ${s.liveId}) was found.`
-						: `a different repo (id ${s.liveId}) is at the name, not the recreated one (id ${chain.newId}). The code would be refused.`;
+						: chain.newId === null
+							? `a repo (id ${s.liveId}) is at the name; no recreated repo is recorded.`
+							: `a different repo (id ${s.liveId}) is at the name, not the recreated one (id ${chain.newId}). The code would be refused.`;
 	rest.push(`Repo: ${found} Holding: ${held}${already}${unsure}.`);
 
-	return { matter: matter(s, { can, inHolding: inHolding.length, switches }, waived), rest };
+	const facts = { can, inHolding: inHolding.length, returned, switches };
+	return { matter: matter({ ...s, chain, covered }, facts), rest, workflows };
 }
 
 interface Standing {
 	can: (action: ActionName) => boolean;
 	inHolding: number;
+	/** The issues an abort brought back to the original. */
+	returned: number;
 	switches: boolean;
 	/** " (2 skipped, numbers shifted by 1)", or nothing. */
 	noted: string;
@@ -215,10 +261,17 @@ interface Standing {
 
 /** Before the delete: where the issues are, and what a batch approval covers. */
 function original({ chain, covered }: FurtherSession, at: Standing): string {
-	if (chain.delete.attempted !== null) return "The original's delete was sent and is not confirmed.";
+	if (chain.delete.attempted !== null) {
+		const deletes = at.can("holding_delete") || at.can("placeholder_delete") ? ", deletes included" : "";
+		return `The original's delete was sent and is not confirmed: it may already have gone through. This session can find that out without a code and, if it has, go on to what comes after it${deletes}.`;
+	}
 	if (covered.delete !== undefined && at.can("repo_delete")) {
 		const once = chain.phase === "moved-out" ? "" : " once its issues are moved out";
 		return `This session can delete ${chain.oldName} with no further code${once}: a batch approval given earlier covers it until ${pacificStamp(covered.delete)}.`;
+	}
+	if (chain.phase === "moved-out" && at.returned > 0) {
+		const rest = at.inHolding > 0 ? " Abort would bring the rest back under new numbers." : "";
+		return `${at.inHolding} of the original's issues are in the holding repo${at.noted}, ${at.returned} went back to it, and the original still exists.${rest}`;
 	}
 	if (chain.phase === "moved-out")
 		return `The original's issues are in the holding repo${at.noted} and the original still exists. Abort would bring them back under new numbers.`;
@@ -248,7 +301,7 @@ const MATTER: Readonly<Record<ChainPhase, (s: FurtherSession, at: Standing) => s
 	created: (_s, at) => {
 		const originals = at.can("holding_delete") ? " and can delete rebuilt originals from the holding repo" : "";
 		const moves = at.can("issue_transfer_back") || at.can("issue_rebuild") ? " moves its issues back" : " doesn't move issues back";
-		return `The original repo is deleted. This session${moves}${originals}.`;
+		return `The original repo is deleted${at.noted}. This session${moves}${originals}.`;
 	},
 	walked: ({ chain }, at) => {
 		const back = Object.keys(chain.movedOut).length === 0 ? "There were no issues to move back" : "Issues are back";
@@ -263,8 +316,8 @@ const MATTER: Readonly<Record<ChainPhase, (s: FurtherSession, at: Standing) => s
 	aborted: () => "This scrub was ended."
 };
 
-function matter(s: FurtherSession, facts: Omit<Standing, "noted">, waived: boolean): string {
-	const { chain } = s;
+function matter(s: FurtherSession, facts: Omit<Standing, "noted">): string {
+	const { chain, waived } = s;
 	const skipped = Object.entries(chain.waivedItems).reduce((n, [kind, list]) => (kind === "actions" ? n : n + list.length), 0);
 	const notes = [
 		...(skipped > 0 ? [`${skipped} skipped`] : []),

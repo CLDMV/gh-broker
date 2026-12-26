@@ -637,6 +637,15 @@ export function waiveRefusal(
 	return `${what} needs ROOT to waive (${why}: status ${seen.status}) — ${run}`;
 }
 
+/** Whether some recorded failure is one restore_waive would take from the agent, and isn't waived yet. */
+function skippable(chain: ChainRecord): boolean {
+	return Object.entries(chain.restoreFailures).some(([kind, list]) =>
+		list.some(
+			(f) => !(chain.waivedItems[kind] ?? []).some((w) => w.item === f.item) && waiveRefusal(chain, kind, f.item, "agent") === undefined
+		)
+	);
+}
+
 /** Why `actions` may not be waived now, or undefined. Both waives ask GitHub first: a call that timed out may have
  * switched Actions on. */
 export async function actionsOnRefusal(fullName: string, enabled: () => Promise<boolean>): Promise<string | undefined> {
@@ -1807,7 +1816,9 @@ export class ScrubService implements ScrubVerbs {
 							liveId: identity?.id,
 							unproven: this.createUnprovenWindow(chain),
 							covered: { delete: covering("delete"), npmAck: covering("npm_ack") },
-							dispatch: this.dispatchEntries
+							dispatch: this.dispatchEntries,
+							skippable: skippable(advance(chain)),
+							waived: actionsWaived(chain)
 						})
 					: undefined;
 			return { reservation, createdAt, identity, chain, audit, further };
