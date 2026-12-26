@@ -581,7 +581,7 @@ export function reserveResult(input: {
 	budgets?: Record<string, number>;
 	chainPhase?: string;
 	/** A further session's own text, with the chain's original repo id. */
-	further?: { oldId: number; phase: string; matter: string; rest: string[] } | undefined;
+	further?: { oldId: number; phase: string; matter: string; rest: string[]; workflows?: string[] } | undefined;
 	/** scrub.batchGrantSeconds, for the batch grant window's honest rendering. */
 	grantSeconds?: number;
 }): { summary: string[]; detail: Record<string, unknown> } {
@@ -658,6 +658,8 @@ export function reserveResult(input: {
 	if (reservation.kind === "npm_ack") {
 		detail.packages = [...reservation.packages];
 	}
+	// The text names three workflows at most; all of them are here.
+	if (further?.workflows?.length) detail.workflows = further.workflows;
 	// A further session's text says where the scrub stands instead of what deleting the repo loses.
 	const summary = further
 		? [line1, further.matter, `${line3.slice(0, -1)}, and only after reading the lines below.`, ...further.rest]
