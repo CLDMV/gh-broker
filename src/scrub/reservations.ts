@@ -501,9 +501,10 @@ export function destructionGrown(before: DestructionSet, after: DestructionSet):
 	// version: it cannot be compared with the live entries, so it never passes as unchanged
 	// and the reservation must be made again.
 	if (before.identities?.secrets?.environment?.some((id) => !id.includes("/"))) return true;
-	// A release can turn immutable under the same id. Stops that can't be read now count as grown.
+	// A release can turn immutable under the same id. Unreadable stops are a failed read, not growth. A set
+	// saved without stops is compared without them: an update restarts the broker, which ends its codes.
 	const approved = before.stops?.immutable;
-	if (approved && !after.stops?.immutable.every((tag) => approved.includes(tag))) return true;
+	if (approved && after.stops?.immutable.some((tag) => !approved.includes(tag))) return true;
 	// The identity check (§3c): an entry holding an identity that wasn't recorded is
 	// growth, even at the same count. Stars and watchers have no identity list at all.
 	if (after.identities) {
