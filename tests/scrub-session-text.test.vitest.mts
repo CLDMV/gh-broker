@@ -16,6 +16,7 @@
 /** The approval text for a further session says where the scrub stands and what the session can do (#405). */
 
 import { describe, it, expect, vi, afterAll } from "vitest";
+import { createHmac } from "node:crypto";
 import { ACTIONS, PHASE_ORDER, phaseAllowed, type ActionName } from "../src/scrub/phases.ts";
 import type { ChainPhase, ChainRecord } from "../src/scrub/types.ts";
 import { T0, chain, cleanRestoreDirs, iso, restoreHarness, scrubFixture } from "./helpers/scrub-restore-harness.mts";
@@ -102,7 +103,7 @@ async function reserved(of: Partial<ChainRecord>, budgets: Record<string, number
 		session: "sess-1",
 		budgets,
 		continuation: true
-	})) as { summary: string[]; detail: { workflows?: string[] } };
+	})) as { summary: string[]; detail: { workflows?: string[]; reservation: { id: string } } };
 	/** Calls an action on the chain's running session, as the agent would. */
 	const call = (action: string, args: Record<string, unknown> = {}) => h.call({ action, ...args });
 	const stored = () => h.readState().scrubs["scrub-1"]!.chains[0]!;
@@ -430,9 +431,14 @@ describe("a further session's lines against the action table", () => {
 		]);
 	});
 
-	it("names no settings past the walk when nothing in the session can finish it", async () => {
+	it("names what follows the walk with no walk budget, since a write that landed is adopted", async () => {
 		const summary = await reserve({ phase: "created", nextNumber: 1, movedOut: moved(2) }, { settings: 1 }, { live: 42 });
-		expect(under(summary).slice(0, -1)).toEqual(["Now: restore labels and milestones.", "Deletes: nothing.", "Workflows: none."]);
+		expect(under(summary).slice(0, -1)).toEqual([
+			"Now: restore labels and milestones.",
+			"Later: restore settings and switch Actions on, which can start workflows; skip a setting that fails with 404 or 422.",
+			"Deletes: nothing.",
+			"Workflows: none."
+		]);
 	});
 
 	it("reads the phase the open leaves the chain in", async () => {
@@ -583,8 +589,19 @@ describe("what a session can do with less budget than a step usually takes", () 
 	});
 
 	it("takes the missing snapshot at the open itself", async () => {
-		const summary = await reserve({ ...before, phase: "open", snapshot: null }, { transfersOut: 40, abortTransfers: 40 });
-		expect(under(summary)[0]).toBe("Now: move up to 40 issues to the holding repo; bring up to 40 back with abort.");
+		const t = await reserved({ ...before, phase: "open", snapshot: null }, { transfersOut: 40, abortTransfers: 40 });
+		expect(under(t.out.summary)[0]).toBe("Now: move up to 40 issues to the holding repo; bring up to 40 back with abort.");
+		Object.assign(t.h.service, { gate: { authorizeOnce: () => ({ otp: "single-use" }), lastScrubStep: () => 0 } });
+		await t.call("session_open", { reservationId: t.out.detail.reservation.id, session: "sess-1", otp: "123456" });
+		expect(t.stored().phase).toBe("snapshotted");
+	});
+
+	it("says a sent delete isn't confirmed when the repo is gone, as this reserve confirms nothing", async () => {
+		const of = { ...before, phase: "moved-out" as const, movedOut: moved(2), delete: sentDelete };
+		const t = await reserved(of, {}, { live: null });
+		expect(t.out.summary[1]).toMatch(/^The original's delete was sent and is not confirmed/);
+		expect(t.out.summary.at(-1)).toContain("none was found at the name.");
+		expect(t.stored().delete.confirmed).toBeNull();
 	});
 });
 
@@ -658,5 +675,59 @@ describe("what a further session's text says about the original and the holding 
 	it("says an issue abort sent without an answer is not confirmed", async () => {
 		const summary = await reserve({ ...before, phase: "moved-out", movedOut: moved(2), retry: ["node-1"] }, {});
 		expect(summary.at(-1)).toContain("Holding: 2 of its issues, 1 of them not confirmed.");
+	});
+});
+
+/** The mark the service writes into an issue of the walk, from the chain fixture's nonce. */
+const marker = (kind: "rebuild" | "placeholder"): string => {
+	const auth = createHmac("sha256", "nonce-1").update(`${kind}|${REPO}|1`).digest("hex").slice(0, 32);
+	return `<!-- repo-scrub ${kind} ${REPO} 1 ${auth} -->`;
+};
+
+describe("a write of the walk that got no answer is adopted without budget", () => {
+	const held: Moved = { "node-1": { originalNumber: 1, resolution: "in-holding" } };
+
+	/** A chain at its last number, where `node` with `body` already stands, and a further session with these budgets. */
+	async function landed(of: Partial<ChainRecord>, budgets: Record<string, number>, node: string, body: string) {
+		const issue = { gone: false, nodeId: node, body, createdAt: iso(T0), author: "repo-scrub" };
+		const t = await reserved({ phase: "created", nextNumber: 1, maxNumber: 1, sessions: running(budgets), ...of }, budgets, {
+			live: 42,
+			dispatch: [ONBOARD],
+			gh: { issueAt: vi.fn(async () => issue) }
+		});
+		t.identity.mockResolvedValue({ id: 42, fullName: REPO, private: true } as never);
+		Object.assign(t.h.service, { repoIds: () => ({ holdingId: 22, protectedIds: new Set<number>(), scrubLogin: "repo-scrub" }) });
+		return t;
+	}
+
+	const FOLLOWS = [
+		"Later: restore settings and switch Actions on, which can start workflows; skip a setting that fails with 404 or 422.",
+		"Workflows: org-onboarding.yml in example-org/tools, up to 1 run."
+	];
+	type Call = [string, "placeholder" | "rebuild" | "transfer-back", Moved, string, string, Record<string, unknown>];
+	const CALLS: Call[] = [
+		["placeholder_create", "placeholder", {}, "ph-new", marker("placeholder"), {}],
+		["issue_rebuild", "rebuild", held, "rebuilt-1", marker("rebuild"), { original_number: 1, title: "t", body: "b" }],
+		["issue_transfer_back", "transfer-back", held, "node-1", "", { originalNumber: 1 }]
+	];
+
+	it.each(CALLS.flatMap((call) => [false, true].map((cleared) => [...call, cleared] as const)))(
+		"%s is adopted (%s, row %#)",
+		async (action, intent, movedOut, node, body, args, cleared) => {
+			const claim = cleared ? null : { number: 1, intent, at: iso(T0 - 3_600_000) };
+			const t = await landed({ movedOut, claim }, { settings: 1, dispatches: 1 }, node, body);
+			for (const line of FOLLOWS) expect(under(t.out.summary)).toContain(line);
+			await expect(t.call(action, args)).resolves.toMatchObject({ adopted: true, phase: intent === "placeholder" ? "created" : "walked" });
+		}
+	);
+
+	it("adopts an unanswered placeholder, whose deleting completes the walk", async () => {
+		const claim = { number: 1, intent: "placeholder" as const, at: iso(T0 - 3_600_000) };
+		const budgets = { placeholderDeletes: 1, settings: 1, dispatches: 1 };
+		const t = await landed({ movedOut: {}, claim, nextNumber: 1, maxNumber: 1 }, budgets, "ph-new", marker("placeholder"));
+		for (const line of FOLLOWS) expect(under(t.out.summary)).toContain(line);
+		await expect(t.call("placeholder_create")).resolves.toMatchObject({ adopted: true });
+		await t.call("placeholder_delete", { node: "ph-new" });
+		expect(t.stored().phase).toBe("walked");
 	});
 });
