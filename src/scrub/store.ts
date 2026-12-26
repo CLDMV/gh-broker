@@ -93,7 +93,9 @@ export function asideFiles(path: string): string[] {
  * How a store file stands: ok (parses), missing, corrupt (refused), or gone: there is no file, but it isn't a first
  * start either, and `why` says which.
  */
-export type ScrubFileReading = { status: "ok" | "missing" | "corrupt" | "gone"; state: ScrubState; why?: string };
+export type ScrubFileReading = { state: ScrubState } & (
+	{ status: "ok" | "missing"; why?: undefined } | { status: "corrupt" | "gone"; why: string }
+);
 
 /** What a missing state file means. Only nothing beside it, or no folder yet, is a first start. */
 function missingReading(path: string): ScrubFileReading {
@@ -275,7 +277,7 @@ export class ScrubStore {
 		if (reading.status === "gone") {
 			if (this.toldGone !== reading.why) console.error(`gh-broker: scrub calls are refused: ${reading.why}`);
 			this.toldGone = reading.why;
-			return { ok: false, since: new Date(this.now()).toISOString(), gone: reading.why! };
+			return { ok: false, since: new Date(this.now()).toISOString(), gone: reading.why };
 		}
 		this.toldGone = undefined;
 		const { state, why } = reading;
