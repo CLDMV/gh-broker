@@ -92,11 +92,13 @@ function setup(over: Over = {}) {
 	const config = { otp: { statePath: join(h.dir, "otp.json") } } as never;
 	const run = (...argv: string[]) => scrubCommand("resolve", [REPO, "node-9", ...argv], config, deps as never);
 	const stored = () => h.readState().scrubs["scrub-1"]!.chains.find((c) => c.phase === "moved-out")!;
+	const retire = async (count: string) => scrubCommand("retire", [REPO, "--strand", count], config, deps as never);
+	const phases = () => h.readState().scrubs["scrub-1"]!.chains.map((c) => c.phase);
 	const unchanged = () => {
 		expect(writeStore).not.toHaveBeenCalled();
 		expect(JSON.stringify(h.readState())).toBe(before);
 	};
-	return { run, stored, unchanged };
+	return { run, stored, unchanged, retire, phases };
 }
 
 const boom = (message: string) => async (): Promise<never> => {
@@ -213,5 +215,46 @@ describe("two repos with an unanswered transfer from the same second", () => {
 		expect(origin).toHaveBeenCalledTimes(2);
 		const records = h.readState().scrubs["scrub-1"]!.chains.map((c) => Object.keys(c.movedOut));
 		expect(records).toEqual([["node-88"], ["node-77"]]);
+	});
+});
+
+describe("a record GitHub can't settle", () => {
+	const retire = /nothing was changed\. To go on, retire the chain: sudo gh-broker scrub retire example-org\/repo \(it lists/;
+	const renumbered = async (id: string) => ({ nodeId: id, number: 7, repoDatabaseId: OLD_ID });
+	const two = async () => [listed("node-77"), listed("node-88")];
+
+	it.each<[string, Over, string[]]>([
+		["a record with no creation time", { record: { originalNumber: 4, resolution: "in-holding" } }, ["--adopted", "node-77"]],
+		["another record of that second", { retired: { "pending:node-5": pending(2) } }, ["--adopted", "node-77"]],
+		["a second issue of that second", { at: two }, ["--adopted", "node-77"]],
+		["a named node whose source is hidden", { origin: changed({ from: [null] }) }, ["--adopted", "node-77"]],
+		["a source issue renumbered, adopted", { node: renumbered }, ["--adopted", "node-77"]],
+		["a source issue renumbered, not transferred", { node: renumbered }, ["--not-transferred"]]
+	])("names the retire command for %s", async (_name, over, argv) => {
+		const t = setup(over);
+		await expect(t.run(...argv)).rejects.toThrow(retire);
+		t.unchanged();
+	});
+
+	it.each([["--adopted", "node-77"], ["--not-transferred"]])(
+		"names the move by hand as well for a renumbered issue (%s)",
+		async (...argv) => {
+			const t = setup({ node: renumbered });
+			await expect(t.run(...argv)).rejects.toThrow(/move the issue into the holding repo by hand and run the action again/);
+		}
+	);
+
+	it("gives a command that retires the chain with its issues in holding", async () => {
+		const t = setup({ live: { "node-88": recorded(2) }, at: two, record: { originalNumber: 4, resolution: "in-holding" } });
+		await expect(t.run("--adopted", "node-77")).rejects.toThrow(retire);
+		await expect(t.retire("2")).resolves.toBe(0);
+		expect(t.phases()).toEqual(["aborted"]);
+	});
+
+	it("names no retire command for a read that failed", async () => {
+		const t = setup({ at: boom("page cap") });
+		const failed = await t.run("--adopted", "node-77").catch((err: Error) => err.message);
+		expect(failed).toMatch(/could not list the holding issues/);
+		expect(failed).not.toMatch(/retire/);
 	});
 });
