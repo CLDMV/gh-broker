@@ -340,6 +340,9 @@ function lastFailure(chain: ChainRecord, kind: string, item: string): RestoreFai
 	return all.filter((f) => f.kind !== "read").at(-1) ?? all.at(-1);
 }
 
+/** What a restore kind's failed read says. */
+const unreadWhy = (kind: string): string => `its ${kind === "default_branch" ? "branch" : "list"} could not be read`;
+
 /** Who may waive what, for restore_waive and for root's waive: why this caller may not waive the item, or undefined. */
 export function waiveRefusal(chain: ChainRecord, kind: string, item: string, by: "agent" | "root"): string | undefined {
 	const what = `"${item}" under ${kind}`;
@@ -357,7 +360,7 @@ export function waiveRefusal(chain: ChainRecord, kind: string, item: string, by:
 	if (kind === "actions" && (chain.restoreFailures.actions ?? []).some((f) => f.item === "actions:off"))
 		return `${what} needs ROOT to waive: switching Actions back off failed. Switch it off at ${actionsSettings(chain.oldName)}, then ${run}`;
 	if (kind !== "secret_access" && seen.kind === undefined && (seen.status === 404 || seen.status === 422)) return undefined;
-	const why = seen.kind === "read" ? "its list could not be read" : seen.kind === "mapping" ? "a mapping failure" : "recorded failure";
+	const why = seen.kind === "read" ? unreadWhy(kind) : seen.kind === "mapping" ? "a mapping failure" : "recorded failure";
 	return `${what} needs ROOT to waive (${why}: status ${seen.status}) — ${run}`;
 }
 
@@ -4592,7 +4595,7 @@ export class ScrubService implements ScrubVerbs {
 		return (status === 429 || status === 403) && this.isRefundable(err);
 	}
 
-	/** One list read of a restore kind. When it fails, every item of the kind not yet applied is recorded as a read
+	/** One read a restore kind needs before it writes. When it fails, every item of the kind not yet applied is recorded as a read
 	 * failure and the caller leaves the kind; a rate limit stops the call. */
 	private async listRead<T>(chain: ChainRecord, kind: string, failed: RestoreFailure[], read: () => Promise<T>): Promise<T | undefined> {
 		try {
@@ -7121,7 +7124,7 @@ export class ScrubService implements ScrubVerbs {
 						: waiveRefusal(seen, kind, f.item, "agent") === undefined
 							? "waivable with restore_waive"
 							: f.kind === "read"
-								? "its list could not be read, run settings_restore again"
+								? `${unreadWhy(kind)}, run settings_restore again`
 								: "only root can waive it";
 				emit(`the restore of ${kind} "${f.item}" failed with ${f.status} — ${next}`);
 			}
@@ -7205,8 +7208,9 @@ export class ScrubService implements ScrubVerbs {
 		if (kind === "default_branch") {
 			const branch = kinds.default_branch;
 			if (typeof branch !== "string" || !branch) return;
-			// "walked, once the branch exists": the push has happened.
-			const exists = await this.gh.defaultBranch(chain.oldName);
+			// "walked, once the branch exists": the push has happened. A failed read is recorded, as a list's is.
+			const exists = await this.listRead(chain, kind, failed, () => this.gh.defaultBranch(chain.oldName));
+			if (exists === undefined) return;
 			if (!exists)
 				throw new ScrubRefusal("the recreated repo has no default branch yet — push the rewritten refs first", { scrub: context });
 			await this.pacer.acquire();
