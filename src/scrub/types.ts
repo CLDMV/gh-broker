@@ -62,7 +62,7 @@ export interface HaltRecord {
 	/** The item that failed, as the reserve rendered it. */
 	item?: string;
 	/** The action that was pending when the halt fired (a shift records its landing). */
-	intent?: "transfer-back" | "rebuild" | "placeholder";
+	intent?: "transfer-back" | "rebuild" | "placeholder" | "pull";
 	/** The number the walk expected (foreign/gone) or the original number (shift). */
 	expected?: number;
 	/** The number the issue landed on, when known (a shift). */
@@ -137,6 +137,15 @@ export type SnapshotKind =
 export const SNAPSHOT_FORMAT = 1;
 
 /** A chain's snapshot as the store holds it (design #291 §3a/§4): values stay opaque here. */
+/** A pull request as the list of them holds it: its number's state, nothing of its text. */
+export type PullState = "open" | "closed" | "merged";
+
+/** The delete's word about the pull requests: how many the agent says it saved, and which were still open. */
+export interface PullsWord {
+	saved: number;
+	open: number[];
+}
+
 export interface ChainSnapshot {
 	takenAt: string;
 	/** The format number the open stamped; absent on a snapshot an older version took. */
@@ -144,6 +153,8 @@ export interface ChainSnapshot {
 	kinds: Partial<Record<SnapshotKind, unknown>>;
 	/** Per-issue lock and pin state, by original number. */
 	issueState: Record<string, { locked: boolean; pinned: boolean; activeLockReason: LockReason | null }>;
+	/** Every pull request by number. Absent on a snapshot an older version took. */
+	pulls?: Record<string, PullState>;
 	/** The org secrets and variables whose selected-repos list held the repo (what
 	 * `secret_access` re-grants) — an access-granting list, intersected on a retake. */
 	orgSecretAccess?: { actions: string[]; dependabot: string[]; variables: string[] };
@@ -288,11 +299,13 @@ export interface ChainRecord {
 	 * `at` is when the claim was taken: a claim whose holder died (a crash, a non-refundable
 	 * error) would wedge the walk for good, so a retry may take over a STALE claim on the
 	 * same number once the pre-check proves nothing landed there. */
-	claim: { number: number; intent: "transfer-back" | "rebuild" | "placeholder"; at: string } | null;
+	claim: { number: number; intent: "transfer-back" | "rebuild" | "placeholder" | "pull"; at: string } | null;
 	/** original number → the rebuilt issue's node id. */
 	rebuilt: Record<string, string>;
 	/** Placeholder node ids this chain created. */
 	placeholders: string[];
+	/** The notices on pull requests' numbers, by original number. They stay, unlike the placeholders. */
+	pulls?: Record<string, { nodeId: string; closed: boolean }>;
 	/** The restore kinds applied, with the items applied under each. */
 	restoreKinds: Record<string, string[]>;
 	/** Restore items the caller waived, per kind (design §4c, restore_waive): only for an
@@ -389,6 +402,8 @@ export interface BatchGrantItem {
 	npmProvenance?: boolean;
 	/** `delete`: why the provenance answer is `none` when the registry doesn't know the package. */
 	npm?: { note: string };
+	/** `delete`: set when the repo has pull requests. */
+	pulls?: PullsWord;
 	/** `npm_ack`: the package list checked at reserve (§6). */
 	packages?: string[];
 }
@@ -473,7 +488,14 @@ export type ScrubReservation = ReservationCommon &
 				globalShare: number;
 				destructionSet: DestructionSet;
 		  }
-		| { kind: "delete"; issueCount: number; npmProvenance: boolean; npm?: { note: string }; destructionSet: DestructionSet }
+		| {
+				kind: "delete";
+				issueCount: number;
+				npmProvenance: boolean;
+				npm?: { note: string };
+				pulls?: PullsWord;
+				destructionSet: DestructionSet;
+		  }
 		| { kind: "npm_ack"; packages: string[]; destructionSet: DestructionSet }
 		| {
 				kind: "batch";
@@ -548,8 +570,16 @@ function normalizeIssueState(v: ChainSnapshot["issueState"]): ChainSnapshot["iss
 	for (const [number, entry] of Object.entries(v)) out[number] = { ...entry, activeLockReason: entry.activeLockReason ?? null };
 	return out;
 }
+const isPullStates = (v: unknown): v is Record<string, PullState> =>
+	isObject(v) && Object.values(v).every((state) => state === "open" || state === "closed" || state === "merged");
+const isNotices = (v: unknown): v is NonNullable<ChainRecord["pulls"]> =>
+	isObject(v) && Object.values(v).every((n) => isObject(n) && typeof n.nodeId === "string" && typeof n.closed === "boolean");
+function isPullsWord(v: unknown): v is PullsWord {
+	return isObject(v) && isCount(v.saved) && Array.isArray(v.open) && v.open.every((n) => isCount(n));
+}
 const isChainSnapshot = (v: unknown): v is ChainSnapshot =>
 	isObject(v) &&
+	(v.pulls === undefined || isPullStates(v.pulls)) &&
 	isIso(v.takenAt) &&
 	(v.format === undefined || (typeof v.format === "number" && Number.isInteger(v.format))) &&
 	isObject(v.kinds) &&
@@ -764,6 +794,7 @@ function parseChain(v: unknown, place: Place): ChainRecord | undefined {
 	if (v.ownerType !== undefined && v.ownerType !== "User" && v.ownerType !== "Organization") return undefined;
 	if (!Array.isArray(v.sessions) || !v.sessions.every((s) => parseSession(s) !== undefined)) return undefined;
 	if (v.snapshot !== null && !isChainSnapshot(v.snapshot)) return undefined;
+	if (v.pulls !== undefined && !isNotices(v.pulls)) return undefined;
 	if (v.destructionSet !== null && parseDestructionSet(v.destructionSet) === undefined) return undefined;
 	// The note of a switch on (#482): anything but its shape rejects the file.
 	const switching = v.switching ?? null;
@@ -907,6 +938,7 @@ function parseChain(v: unknown, place: Place): ChainRecord | undefined {
 		nonce: v.nonce,
 		rebuilt: v.rebuilt,
 		placeholders,
+		...(v.pulls !== undefined ? { pulls: v.pulls } : {}),
 		foreign,
 		restoreKinds: v.restoreKinds,
 		waivedItems,
@@ -1043,7 +1075,7 @@ function parseClaim(v: unknown): ChainRecord["claim"] | undefined {
 	if (v === null || v === undefined) return null;
 	if (!isObject(v)) return undefined;
 	if (!isCount(v.number)) return undefined;
-	if (v.intent !== "transfer-back" && v.intent !== "rebuild" && v.intent !== "placeholder") return undefined;
+	if (v.intent !== "transfer-back" && v.intent !== "rebuild" && v.intent !== "placeholder" && v.intent !== "pull") return undefined;
 	if (typeof v.at !== "string" || v.at === "") return null;
 	return { number: v.number, intent: v.intent, at: v.at };
 }
@@ -1081,7 +1113,8 @@ function parseHalt(v: unknown): ChainRecord["halt"] | undefined {
 		return undefined;
 	if (v.grantId !== undefined && typeof v.grantId !== "string") return undefined;
 	if (v.item !== undefined && typeof v.item !== "string") return undefined;
-	if (v.intent !== undefined && v.intent !== "transfer-back" && v.intent !== "rebuild" && v.intent !== "placeholder") return undefined;
+	if (v.intent !== undefined && v.intent !== "transfer-back" && v.intent !== "rebuild" && v.intent !== "placeholder" && v.intent !== "pull")
+		return undefined;
 	if (v.expected !== undefined && (typeof v.expected !== "number" || !Number.isInteger(v.expected))) return undefined;
 	if (v.landed !== undefined && (typeof v.landed !== "number" || !Number.isInteger(v.landed))) return undefined;
 	if (v.nodeId !== undefined && typeof v.nodeId !== "string") return undefined;
@@ -1192,9 +1225,11 @@ function parseReservation(v: unknown): ScrubReservation | null | undefined {
 		if (!isCount(v.issueCount) || typeof v.npmProvenance !== "boolean" || !set) return undefined;
 		const npm = v.npm === undefined ? undefined : parseNpmNote(v.npm);
 		if (v.npm !== undefined && !npm) return undefined;
+		if (v.pulls !== undefined && !isPullsWord(v.pulls)) return undefined;
 		return {
 			...common,
 			kind: "delete",
+			...(v.pulls !== undefined ? { pulls: v.pulls } : {}),
 			issueCount: v.issueCount,
 			npmProvenance: v.npmProvenance,
 			...(npm ? { npm } : {}),
@@ -1227,6 +1262,7 @@ function parseBatchItemPayload(v: unknown): BatchItemPayload | undefined {
 	if (v.npmProvenance !== undefined && typeof v.npmProvenance !== "boolean") return undefined;
 	const npm = v.npm === undefined ? undefined : parseNpmNote(v.npm);
 	if (v.npm !== undefined && !npm) return undefined;
+	if (v.pulls !== undefined && !isPullsWord(v.pulls)) return undefined;
 	if (v.packages !== undefined && (!Array.isArray(v.packages) || !v.packages.every((x) => typeof x === "string"))) return undefined;
 	return {
 		id: v.id,
@@ -1238,6 +1274,7 @@ function parseBatchItemPayload(v: unknown): BatchItemPayload | undefined {
 		...(v.issueCount !== undefined ? { issueCount: v.issueCount } : {}),
 		...(v.npmProvenance !== undefined ? { npmProvenance: v.npmProvenance } : {}),
 		...(npm ? { npm } : {}),
+		...(v.pulls !== undefined ? { pulls: v.pulls } : {}),
 		...(v.packages !== undefined ? { packages: v.packages } : {})
 	};
 }
@@ -1282,6 +1319,7 @@ function parseBatchItem(v: unknown): BatchGrantItem | undefined {
 	if (v.npmProvenance !== undefined && typeof v.npmProvenance !== "boolean") return undefined;
 	const npm = v.npm === undefined ? undefined : parseNpmNote(v.npm);
 	if (v.npm !== undefined && !npm) return undefined;
+	if (v.pulls !== undefined && !isPullsWord(v.pulls)) return undefined;
 	if (v.packages !== undefined && (!Array.isArray(v.packages) || !v.packages.every((x) => typeof x === "string"))) return undefined;
 	return {
 		id: v.id,
@@ -1295,6 +1333,7 @@ function parseBatchItem(v: unknown): BatchGrantItem | undefined {
 		...(v.issueCount !== undefined ? { issueCount: v.issueCount } : {}),
 		...(v.npmProvenance !== undefined ? { npmProvenance: v.npmProvenance } : {}),
 		...(npm ? { npm } : {}),
+		...(v.pulls !== undefined ? { pulls: v.pulls } : {}),
 		...(v.packages !== undefined ? { packages: v.packages } : {})
 	};
 }
