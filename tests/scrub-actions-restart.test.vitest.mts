@@ -19,13 +19,24 @@
  */
 
 import { describe, it, expect, vi, beforeEach, afterEach, afterAll } from "vitest";
-import { renameSync } from "node:fs";
+import { mkdtempSync, renameSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { scrubCommand, waive, writeScrubFile } from "../src/cli/scrub.ts";
 import { readScrubFile } from "../src/scrub/store.ts";
-import type { ScrubGithub } from "../src/scrub/github.ts";
+import { createScrub } from "../src/scrub/setup.ts";
+import { givenUp, scrubGithub, type ScrubGithub } from "../src/scrub/github.ts";
 import type { ChainRecord, ScrubState } from "../src/scrub/types.ts";
-import { T0, actionArgs, chain, cleanRestoreDirs, iso, restoreHarness, scrubFixture } from "./helpers/scrub-restore-harness.mts";
+import {
+	T0,
+	actionArgs,
+	chain,
+	cleanRestoreDirs,
+	githubMock,
+	iso,
+	restoreHarness,
+	scrubFixture
+} from "./helpers/scrub-restore-harness.mts";
 
 beforeEach(() => {
 	vi.spyOn(console, "log").mockImplementation(() => {});
@@ -129,6 +140,8 @@ describe("the note of a switch on", () => {
 		await h.service.settleSwitches();
 		await status(h);
 		expect(h.puts()).toEqual([[REPO, true]]);
+		// The settling steps aside, rather than being turned away by the running call.
+		expect(console.error).not.toHaveBeenCalledWith(expect.stringContaining("settling a switch of Actions failed"));
 		done();
 		await running;
 	});
@@ -143,6 +156,62 @@ describe("the note of a switch on", () => {
 		const h = built({ switching: { actions: 5 } as never });
 		expect(readScrubFile(join(h.dir, "scrub-state.json")).status).toBe("corrupt");
 		expect(stored(built({ switching: NOTE })).switching).toEqual(NOTE);
+	});
+});
+
+describe("the client under a signal", () => {
+	it("gives each request a signal that the caller's abort reaches", async () => {
+		let sent: AbortSignal | undefined;
+		const request = vi.fn(async (_route: string, params: { request?: { signal?: AbortSignal } }) => {
+			sent = params.request?.signal;
+			return { data: {}, status: 204, headers: {}, url: "" };
+		});
+		const client = scrubGithub((() => ({ request })) as never, "example-org/holding", { timeoutMs: 60_000 });
+		expect(givenUp).toBeDefined();
+		const gaveUp = new AbortController();
+		await givenUp.run(gaveUp.signal, () => client.setActionsPermissions(REPO, { enabled: false }));
+		expect(sent?.aborted).toBe(false);
+		gaveUp.abort();
+		expect(sent?.aborted).toBe(true);
+	});
+});
+
+describe("the daemon's start", () => {
+	it("settles a note that the last run left", async () => {
+		const folder = mkdtempSync(join(tmpdir(), "gh-broker-switch-start-"));
+		const config = {
+			scrub: {
+				credential: "cred:scrub-pat",
+				otpSeed: "cred:scrub-seed",
+				holdingRepo: "example-org/holding",
+				protectedRepos: ["example-org/infra"]
+			},
+			otp: { seed: "cred:otp-seed", statePath: join(folder, "otp-state.json") }
+		} as never;
+		const secrets = {
+			has: () => true,
+			resolve: (ref: string) => (ref === "cred:scrub-seed" ? "A".repeat(44) : "")
+		} as never;
+		const statePath = join(folder, "scrub-state.json");
+		writeScrubFile(statePath, scrubFixture([chain({ ...ready, switching: NOTE })]), OWNER);
+		const github = githubMock({ setActionsPermissions: vi.fn(async () => {}) });
+		const wiring = await createScrub(config, secrets, async (name) => (name.endsWith("holding") ? 2 : 1), {
+			github,
+			resolveLogin: async () => "scrub-login"
+		});
+		await wiring.settleIds();
+		expect(vi.mocked(github.setActionsPermissions).mock.calls.map((c) => [c[0], c[1].enabled])).toEqual([[REPO, false]]);
+		expect(readScrubFile(statePath).state.scrubs["scrub-1"]!.chains[0]!.switching ?? null).toBeNull();
+		rmSync(folder, { recursive: true, force: true });
+	});
+});
+
+describe("a call with nothing to settle", () => {
+	it("doesn't wait on the settling, so calls side by side keep their order", async () => {
+		const h = built();
+		const settle = vi.spyOn(h.service, "settleSwitches");
+		await status(h);
+		expect(settle).not.toHaveBeenCalled();
 	});
 });
 
@@ -179,6 +248,11 @@ describe("a note no call holds", () => {
 		await status(h);
 		expect(h.puts()).toEqual([]);
 		expect(stored(h).switching ?? null).toBeNull();
+		const said = String(h.manual());
+		expect(said.includes("Actions could not be switched off")).toBe(true);
+		expect(said.includes("was not found")).toBe(true);
+		expect(said.includes("Actions was switched off")).toBe(false);
+		expect(said.includes(SETTINGS)).toBe(true);
 	});
 
 	it("stays when the repo can't be found for sure", async () => {
@@ -194,6 +268,75 @@ describe("a note no call holds", () => {
 		Object.assign(h.service, { createTimeoutMs: 5 });
 		await status(h);
 		expect(stored(h).switching).toEqual(NOTE);
+	});
+
+	it("sends nothing once the time limit has passed, though nothing else ran since", async () => {
+		let answer: (rows: Array<{ id: number; fullName: string }>) => void = () => {};
+		const list = vi.fn(async () => [{ id: 42, fullName: REPO }]);
+		list.mockImplementationOnce(
+			() =>
+				new Promise((resolve) => {
+					answer = resolve;
+				})
+		);
+		const h = built({ switching: NOTE }, { identity: vi.fn(async () => undefined), ownerRepoList: list });
+		Object.assign(h.service, { createTimeoutMs: 5 });
+		await status(h);
+		answer([{ id: 42, fullName: REPO }]);
+		await new Promise((resolve) => setImmediate(resolve));
+		await new Promise((resolve) => setImmediate(resolve));
+		expect(h.puts()).toEqual([]);
+		expect(stored(h).switching).toEqual(NOTE);
+	});
+
+	it("sends nothing late after a later settling switched off", async () => {
+		let answer: (rows: Array<{ id: number; fullName: string }>) => void = () => {};
+		const list = vi.fn(async () => [{ id: 42, fullName: REPO }]);
+		list.mockImplementationOnce(
+			() =>
+				new Promise((resolve) => {
+					answer = resolve;
+				})
+		);
+		const h = built({ switching: NOTE }, { identity: vi.fn(async () => undefined), ownerRepoList: list });
+		Object.assign(h.service, { createTimeoutMs: 5 });
+		await status(h);
+		Object.assign(h.service, { createTimeoutMs: 10_000 });
+		await status(h);
+		expect(h.puts()).toEqual([[REPO, false]]);
+		answer([{ id: 42, fullName: REPO }]);
+		await new Promise((resolve) => setImmediate(resolve));
+		await new Promise((resolve) => setImmediate(resolve));
+		expect(h.puts()).toEqual([[REPO, false]]);
+	});
+
+	it("aborts the requests it stopped waiting for", async () => {
+		let under: AbortSignal | undefined;
+		const identity = vi.fn(() => {
+			under = givenUp.getStore();
+			return new Promise<never>(() => {});
+		});
+		const h = built({ switching: NOTE }, { identity });
+		Object.assign(h.service, { createTimeoutMs: 5 });
+		await status(h);
+		expect(under?.aborted).toBe(true);
+	});
+
+	it("is not switched off once the note it read is no longer there", async () => {
+		const h: Harness = built(
+			{ switching: NOTE },
+			{
+				identity: vi.fn(async () => {
+					const state = h.readState();
+					state.scrubs["scrub-1"]!.chains[0]!.switching = { actions: iso(T0 + 1000) };
+					h.store.write(state);
+					return { id: 42, fullName: REPO };
+				})
+			}
+		);
+		await status(h);
+		expect(h.puts()).toEqual([]);
+		expect(stored(h).switching).toEqual({ actions: iso(T0 + 1000) });
 	});
 
 	it("that can't be settled refuses the chain's actions, not status or closing the session", async () => {
