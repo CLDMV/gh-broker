@@ -225,7 +225,7 @@ async function resume(rest: string[], config: ConfigLayer, d: ScrubDeps): Promis
 	// Read only where the answer decides something: a squatter halt, or a recreated repo that may be gone.
 	let there = afterSquat && (mine.length > 0 || chain.newId !== null) ? await d.identity(chain.oldName) : undefined;
 	// Why a recreated repo that is gone isn't started over; a squatter halt is still cleared then.
-	const why = afterSquat ? restartRefusal(chain) : undefined;
+	let why = afterSquat ? restartRefusal(chain) : undefined;
 	let startOver = false;
 	if (afterSquat && chain.newId !== null && !there && why === undefined) {
 		// GitHub answers 404 for a repo the token can't see too: the owner's list has to lack it as well.
@@ -234,8 +234,9 @@ async function resume(rest: string[], config: ConfigLayer, d: ScrubDeps): Promis
 			throw new Error(
 				`${chain.oldName} answers 404, but the recreated repo (id ${chain.newId}) ${listed.present ? "is still in the owner's repo list" : "could not be shown gone: the owner's repo list changed between two reads"} — nothing is started over`
 			);
+		why = await heldRefusal(d, chain);
 		there = await d.identity(chain.oldName); // last before the save: the name is still free
-		startOver = !there;
+		startOver = !there && why === undefined;
 	}
 	const stays = afterSquat && chain.newId !== null && !there ? why : undefined;
 	if (mine.length === 0 && !startOver) {
@@ -513,6 +514,22 @@ async function proveNotTransferred(d: ScrubDeps, chain: ChainRecord, record: str
 		refuse(
 			`node ${record} is an issue in repo id ${place.node.repoDatabaseId}${place.at === "holding" ? " (the holding repo): it did move; resolve it with --adopted" : `, neither ${chain.oldName} (repo id ${chain.oldId}) nor holding`}`
 		);
+}
+
+/** Why a recreated repo that is gone isn't started over although nothing is recorded as moved back: an issue recorded
+ * in holding isn't shown to be there. A move back that got no answer may have taken it, and a halt or `resolve claim`
+ * drops the only note of that. */
+async function heldRefusal(d: ScrubDeps, chain: ChainRecord): Promise<string | undefined> {
+	const holding = () => readFor("read the holding repo", () => d.holdingRepoId());
+	const missing: number[] = [];
+	for (const [nodeId, m] of issuesInHolding(chain).filter(([key]) => !key.startsWith("pending:"))) {
+		const node = await readFor(`read node ${nodeId}`, () => d.issueNodeById(nodeId));
+		const place = await sourcePlace(node, { oldId: chain.oldId, number: m.originalNumber }, holding);
+		if (place.at !== "holding") missing.push(m.originalNumber);
+	}
+	if (missing.length === 0) return undefined;
+	const issues = missing.map((n) => `#${n}`).join(" ");
+	return `${issues} is recorded in the holding repo and is not shown to be there, so it may have gone with the recreated repo, and nothing is started over${retireWay(chain)}`;
 }
 
 /** `sudo gh-broker scrub show-archive <chain>`: print the chain's issue archives (root reads them). */
