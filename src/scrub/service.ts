@@ -1095,6 +1095,9 @@ export class ScrubService implements ScrubVerbs {
 	private readonly now: () => number;
 	private readonly sleep: (ms: number) => Promise<void>;
 	/** Last reserve-refusal audit per connection, for the one-row-per-minute coalescing (§3b). */
+	/** Per chain nonce, the issues `abort` went past when it last stopped at its limit, to be looked at after the others.
+	 * Only an order, so it isn't stored: after a restart the next call starts at the top again. */
+	private readonly abortSkipped = new Map<string, string[]>();
 	private readonly refusalAudits = new Map<string, number>();
 	/** The broker-wide write pacer (design #291 §3): every scrub GitHub write takes a slot
 	 * here after its durable write and before the call, so parallel chains stay inside
@@ -5724,6 +5727,8 @@ export class ScrubService implements ScrubVerbs {
 	}
 
 	private isRateLimit(err: unknown): boolean {
+		// A node read that hit the GraphQL limit says so itself: it stays an unknown outcome for a refund.
+		if (isRecord(err) && err.rateLimited === true) return true;
 		const status = errStatus(err);
 		if (isRecord(err) && isRecordArray(err.graphqlErrors) && err.graphqlErrors.some((e) => e.type === "RATE_LIMITED"))
 			return this.isRefundable(err);
@@ -5809,8 +5814,8 @@ export class ScrubService implements ScrubVerbs {
 		open?: boolean;
 		back?: { keys: string[]; nodes: Array<{ number: number; nodeId?: string }> };
 		skipped: string[];
-		/** Set when the call stopped at its limit of skipped issues: their ids, to be looked at after the others. */
-		later?: string[];
+		/** Set when the call stopped at its limit of skipped issues. */
+		more?: boolean;
 		/** Set when a skipped issue is one that running `abort` again alone won't return. */
 		retire?: boolean;
 	}> {
@@ -5824,6 +5829,8 @@ export class ScrubService implements ScrubVerbs {
 		const skipped: string[] = [];
 		const passed: string[] = [];
 		let stopped: ScrubRefusal | undefined;
+		// Set when an issue's place or marks weren't looked at: the lost ones can't be counted then.
+		let unread = false;
 		const halt = (what: string, err: unknown): never => {
 			stopped = new ScrubRefusal(
 				`abort stopped and sent nothing: ${what} could not be read (${escapeText(errMessage(err))}). Run abort again later.`,
@@ -5834,7 +5841,11 @@ export class ScrubService implements ScrubVerbs {
 		// What every issue is compared with is read once a call, and a failure of it ends the call.
 		const once = <T>(what: string, read: () => Promise<T>): (() => Promise<T>) => {
 			let answer: Promise<T> | undefined;
-			return () => (answer ??= read().catch((err: unknown) => halt(what, err)));
+			return () =>
+				(answer ??= read().catch((err: unknown) => {
+					if (err === stopped) throw err;
+					return halt(what, err);
+				}));
 		};
 		const identity = once(chain.oldName, () => this.gh.identity(chain.oldName));
 		// With the old repo gone there is nothing to lack a mark: the transfer refuses and names the way out.
@@ -5847,6 +5858,7 @@ export class ScrubService implements ScrubVerbs {
 			stop: (err: unknown, what: string): void => {
 				if (err === stopped) throw err;
 				if (this.isRateLimit(err)) halt(what, err);
+				unread = true;
 			}
 		};
 		// An issue that would lose a label or its milestone, or whose marks can't be read, is skipped like any other.
@@ -5871,43 +5883,83 @@ export class ScrubService implements ScrubVerbs {
 			passed.push(nodeId);
 			return false;
 		};
-		const fresh = out.filter(([k]) => !queued.includes(k)).sort((a, b) => a[1].originalNumber - b[1].originalNumber);
-		for (const [nodeId, record] of fresh) {
-			if (skipped.length >= ABORT_SKIPS) break;
-			if (await movable(nodeId, record.originalNumber)) return { pick: nodeId, skipped };
-		}
-		const moves = queued.flatMap((nodeId): Array<Omit<OpenMove, "at">> => {
-			const record = out.find(([k]) => k === nodeId)?.[1];
-			return record ? [{ key: nodeId, nodeId, record, to: "back" }] : [];
-		});
 		let retire = false;
-		for await (const looked of lookEach(ctx, skipped.length < ABORT_SKIPS ? moves : [])) {
-			const { seen } = looked;
-			const [move] = looked.moves;
-			if (!move) continue;
-			if (looked.lost) retire = true;
-			if (seen.is === "there") {
-				// A request that is out was checked when it was sent.
-				const sent = open.includes(move.key);
-				if (sent || (await movable(move.key, move.record.originalNumber)))
-					return { pick: move.key, holding: seen.number, open: sent, skipped };
-				continue;
+		let more = false;
+		// Asked before another issue is looked at.
+		const full = (): boolean => {
+			if (skipped.length < ABORT_SKIPS) return false;
+			more = true;
+			return true;
+		};
+		const seen = this.abortSkipped.get(chain.nonce) ?? [];
+		// What an earlier call went past comes after the rest, the longest ago first.
+		const turn = (key: string): number => seen.indexOf(key);
+		const fresh = out
+			.filter(([k]) => !queued.includes(k))
+			.sort((a, b) => turn(a[0]) - turn(b[0]) || a[1].originalNumber - b[1].originalNumber);
+		const moves = [...queued]
+			.sort((a, b) => turn(a) - turn(b))
+			.flatMap((nodeId): Array<Omit<OpenMove, "at">> => {
+				const record = out.find(([k]) => k === nodeId)?.[1];
+				return record ? [{ key: nodeId, nodeId, record, to: "back" }] : [];
+			});
+		const passedBefore = fresh.filter(([k]) => turn(k) >= 0);
+		// Those to send again are looked up together, so they come before or after the passed fresh ones as one.
+		const beforeMoves = moves.every((m) => turn(m.key) > Math.min(...passedBefore.map(([k]) => turn(k))));
+		type Pick = { pick?: string; holding?: number; open?: boolean; back?: Extract<Seen, { is: "arrived" }>; skipped: string[] };
+		const fromFresh = async (records: typeof fresh): Promise<Pick | undefined> => {
+			for (const [nodeId, record] of records) {
+				if (full()) break;
+				if (await movable(nodeId, record.originalNumber)) return { pick: nodeId, skipped };
 			}
-			if (seen.is === "arrived") return { pick: seen.keys[0], back: seen, skipped };
-			if (seen.is === "unreachable") lists.stop(seen.error, `issue #${move.record.originalNumber}`);
-			// One that was read and is passed goes to the end of the queue. One GitHub doesn't find stays.
-			if (!looked.lost) passed.push(move.key);
-			if (seen.is === "unknown") {
-				skipped.push(seen.why);
-				if (seen.apart) retire = true;
-			} else if (looked.lost) {
-				const group = looked.moves.map((m): [string, ChainRecord["movedOut"][string]] => [m.key, m.record]);
-				const why = looked.unasked ? "" : `, and could not be looked up (${escapeText(errMessage(seen.error))})`;
-				skipped.push(`${notFound(group)}${why}`);
-			} else skipped.push(`#${move.record.originalNumber} could not be read (${escapeText(errMessage(seen.error))}): run abort again`);
-			if (skipped.length >= ABORT_SKIPS) break;
+			return undefined;
+		};
+		const fromMoves = async (): Promise<Pick | undefined> => {
+			const limit = {
+				full,
+				// Lost issues aren't matched by number unless every issue was looked at.
+				unlooked: (): string | undefined =>
+					more ? ": looked up in the old repo once ten or fewer others are left to skip" : unread ? "" : undefined
+			};
+			for await (const looked of lookEach(ctx, moves, [], limit)) {
+				const { seen: found } = looked;
+				const [move] = looked.moves;
+				if (!move) continue;
+				if (looked.lost) retire = true;
+				if (found.is === "there") {
+					// A request that is out was checked when it was sent.
+					const sent = open.includes(move.key);
+					if (sent || (await movable(move.key, move.record.originalNumber)))
+						return { pick: move.key, holding: found.number, open: sent, skipped };
+					continue;
+				}
+				if (found.is === "arrived") return { pick: found.keys[0], back: found, skipped };
+				if (found.is === "unreachable") lists.stop(found.error, `issue #${move.record.originalNumber}`);
+				// One that was read and is passed goes to the end of the queue. One GitHub doesn't find stays.
+				if (!looked.lost) passed.push(move.key);
+				if (found.is === "unknown") {
+					skipped.push(found.why);
+					if (found.apart) retire = true;
+				} else if (looked.lost) {
+					const group = looked.moves.map((m): [string, ChainRecord["movedOut"][string]] => [m.key, m.record]);
+					const why = looked.unasked ? "" : `, and could not be looked up (${escapeText(errMessage(found.error))})`;
+					skipped.push(`${notFound(group)}${why}`);
+				} else skipped.push(`#${move.record.originalNumber} could not be read (${escapeText(errMessage(found.error))}): run abort again`);
+			}
+			return undefined;
+		};
+		const steps = [
+			() => fromFresh(fresh.filter(([k]) => turn(k) < 0)),
+			() => fromFresh(beforeMoves ? passedBefore : []),
+			fromMoves,
+			() => fromFresh(beforeMoves ? [] : passedBefore)
+		];
+		for (const step of steps) {
+			const picked = await step();
+			if (picked) return picked;
 		}
-		return { skipped, retire, later: skipped.length >= ABORT_SKIPS ? passed : undefined };
+		if (more) this.abortSkipped.set(chain.nonce, [...seen.filter((n) => !passed.includes(n)), ...passed]);
+		return { skipped, retire, more };
 	}
 
 	/** What one arrival makes of the chain: the record, the halt it may bring, the phase and the line for `manual.md`. */
@@ -7276,17 +7328,9 @@ export class ScrubService implements ScrubVerbs {
 		const current = this.resolveSentScope(this.mustRead(), action, scope);
 		const { chain } = current;
 		const next = await this.nextToReturn(current, action, { ...context, scrubId: scope.scrub.scrubId });
-		const { later } = next;
-		if (later)
-			await this.store.run(() => {
-				const state = this.mustRead();
-				const live = this.resolveSentScope(state, action, scope);
-				const retry = [...(live.chain.retry ?? []).filter((n) => !later.includes(n)), ...later];
-				this.writeChain(state, live.scrub.scrubId, { ...live.chain, retry });
-			});
 		if (next.pick === undefined && next.skipped.length > 0)
 			throw new ScrubRefusal(
-				`abort can't return what is left on ${chain.oldName}, and sent nothing: ${next.skipped.join("; ")}${later ? `. It stopped after ${ABORT_SKIPS} issues: run abort again for the next ones` : ""}${next.retire ? retireIfItStays(chain, action) : ""}`,
+				`abort can't return what is left on ${chain.oldName}, and sent nothing: ${next.skipped.join("; ")}${next.more ? `. It stopped after ${ABORT_SKIPS} issues: run abort again for the next ones` : ""}${next.retire ? retireIfItStays(chain, action) : ""}`,
 				{ scrub: context }
 			);
 		// Before anything is spent; an issue that is back already needs no transfer.
@@ -7410,7 +7454,11 @@ export class ScrubService implements ScrubVerbs {
 				...issues,
 				phase: phaseChanged ? "aborted" : scope.chain.phase,
 				...kept(),
-				...(next.skipped.length > 0 ? { skipped: { count: next.skipped.length, first: next.skipped.slice(0, 3) } } : {})
+				...(next.skipped.length > 0
+					? {
+							skipped: { count: next.skipped.length, first: next.skipped.slice(0, 3), note: "skipped in this call" }
+						}
+					: {})
 			},
 			audit: context
 		});
