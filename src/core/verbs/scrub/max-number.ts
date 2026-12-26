@@ -20,7 +20,7 @@
  */
 
 import type { Octokit } from "@octokit/core";
-import { gql, req, withSignal } from "./rest.ts";
+import { gql, recordOf, req, withSignal } from "./rest.ts";
 
 /** The highest issue/PR number in `owner/repo` (0 when it has none). Throws on a failed request. */
 export async function maxIssueNumber(octokit: Octokit, owner: string, repo: string, opts: { signal?: AbortSignal } = {}): Promise<number> {
@@ -50,11 +50,10 @@ export async function maxDiscussionNumber(
 ): Promise<number> {
 	const query = `query($owner:String!,$repo:String!){repository(owner:$owner,name:$repo){discussions(first:1 orderBy:{field:CREATED_AT direction:DESC}){nodes{number}}}}`;
 	const envelope = await gql(octokit, query, { owner, repo }, { signal: opts.signal });
-	const answer = envelope?.data as { repository?: { discussions?: { nodes?: Array<{ number?: unknown }> } | null } | null } | undefined;
-	const nodes = answer?.repository?.discussions?.nodes;
+	const nodes = recordOf(recordOf(recordOf(envelope?.data)?.repository)?.discussions)?.nodes;
 	if (envelope?.errors || !Array.isArray(nodes)) throw new Error("the newest discussion could not be read");
 	if (nodes.length === 0) return 0;
-	const number = nodes[0]?.number;
-	if (!Number.isInteger(number) || (number as number) < 1) throw new Error("the newest discussion has no valid number");
-	return number as number;
+	const number = recordOf(nodes[0])?.number;
+	if (typeof number !== "number" || !Number.isInteger(number) || number < 1) throw new Error("the newest discussion has no valid number");
+	return number;
 }
