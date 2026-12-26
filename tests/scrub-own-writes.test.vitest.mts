@@ -145,4 +145,21 @@ describe("a write scrub makes on its own", () => {
 		);
 		expect(rows()).toEqual([row("actions_off", REPO, "switch Actions off: GitHub answered 403", false)]);
 	});
+
+	it("says in the row that GitHub did not answer", async () => {
+		await settled(
+			vi.fn(async () => {
+				throw new Error("timeout");
+			})
+		);
+		expect(rows()).toEqual([row("actions_off", REPO, "switch Actions off: no answer from GitHub", false)]);
+	});
+
+	it("names a deleted marker's chains from the state, not from the file", async () => {
+		await looked(
+			{ ...marker("finished"), chains: [{ repo: "Example-Org/Repo", phase: "open", id: 11 }] },
+			{ phase: "finished", held: false }
+		);
+		expect(rows()).toEqual([row("marker_delete", HOLDING, `delete SCRUB-LOCK.json (${REPO}#11:finished): done`)]);
+	});
 });
