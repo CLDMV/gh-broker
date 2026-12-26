@@ -24,6 +24,9 @@ import { emptyState, emptyUser, personOf, secondsUntilFreshCode, spendRecentCode
 import * as cliOtp from "../src/cli/otp.ts";
 import { otpCommand } from "../src/cli/otp-cli.ts";
 import { NOW, config, makeDeps } from "./helpers/cli-deps.mts";
+import { fullDiskAt } from "./helpers/full-disk.mts";
+
+vi.mock("node:fs", async (original) => (await import("./helpers/full-disk.mts")).fullDisk(await original()));
 
 // Pins for the lib-otp adoption (design #175 slice 2): the gate is host code over the
 // package's machine, and these pin the host-side contract that the machine tests can't —
@@ -215,7 +218,7 @@ describe("windows never reach disk", () => {
 
 describe("the monotonic global-step threading", () => {
 	it("a failed accept write still advances the global, so another user's code at that step is spent", () => {
-		const h = harness({ statePath: join(ROOT, `threading-${n++}`, "state.json") });
+		const h = harness({ statePath: fullDiskAt(join(ROOT, `threading-${n++}`, "state.json")) });
 		const c = h.code();
 		// repo's accept can't be saved: refused, and no window is opened.
 		expect(refusal(() => h.auth(c)).message).toBe(UNSAVED);
