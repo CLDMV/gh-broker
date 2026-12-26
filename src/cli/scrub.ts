@@ -654,7 +654,7 @@ function handSteps(chain: ChainRecord, scrubId: string, holding: string | undefi
 		steps.push([
 			`${sure ? "Create" : `${missing}, create`} https://github.com/${name} again, as a PRIVATE repo. GitHub doesn't transfer issues from a private repo to a public one.`
 		]);
-	} else if (numbers.length + unsure.length > 0)
+	} else if (numbers.length + copied.length + unsure.length > 0)
 		steps.push([
 			`GitHub doesn't transfer issues from a private repo to a public one, so https://github.com/${name} must be private while you move them.${deleted ? ` ${missing}, create it again.` : ""}`
 		]);
@@ -669,11 +669,11 @@ function handSteps(chain: ChainRecord, scrubId: string, holding: string | undefi
 	}
 	if (copied.length > 0)
 		steps.push([
-			`Already rebuilt: ${copied.join(", ")}. Never move these originals: compare each with its copy, then delete it in the holding repo by hand.`
+			`Already rebuilt: ${copied.join(", ")}. While the copy exists, don't move these originals: compare each with its copy, then delete it in the holding repo by hand. If the copy is gone, move the original instead.`
 		]);
 	if (unsure.length > 0)
 		steps.push([
-			`A rebuild got no answer for ${unsure.join(", ")}. Look for its copy in https://github.com/${name} first: if there is one, delete the original in the holding repo by hand; if there is none, move the original with "Transfer issue".`
+			`A rebuild got no answer for ${unsure.join(", ")}. Look for its copy in https://github.com/${name} first: if there is one, compare the two, then delete the original in the holding repo by hand; if there is none, move the original with "Transfer issue".`
 		]);
 	if (deleted) steps.push([`Restore the settings by hand. This lists them: sudo gh-broker scrub show-snapshot ${shellQuote(name)}`]);
 	steps.push([
