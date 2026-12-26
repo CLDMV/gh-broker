@@ -50,6 +50,9 @@ import { maxIssueNumber } from "../core/verbs/scrub/max-number.ts";
 import { npmRegistryPath } from "../core/verbs/scrub/npm-path.ts";
 import type { DestructionSet } from "./types.ts";
 import { errMessage, errStatus, isRecord, isRecordArray } from "./narrow.ts";
+import { limited, limitedClient, OPERATION_LIMIT_MS } from "./request-limit.ts";
+
+export { parseTimeout } from "./request-limit.ts";
 
 /**
  * The error a GraphQL helper throws when the mutation/query has no usable data: the parsed
@@ -421,16 +424,17 @@ export interface ScrubGithub {
 }
 
 /** The daemon's implementation: every call gets a fresh Octokit over the scrub credential,
- * bounded by `timeoutMs` (a hung request must not wedge the store mutex other sessions'
- * ops queue behind) — the same bound the id seam carries. */
-export function scrubGithub(octokit: () => Octokit, holdingRepo: string, opts: { timeoutMs?: number } = {}): ScrubGithub {
+ * each request bounded by `timeoutMs` and each operation by {@link OPERATION_LIMIT_MS}. */
+export function scrubGithub(source: () => Octokit, holdingRepo: string, opts: { timeoutMs?: number } = {}): ScrubGithub {
 	const split = (fullName: string): { owner: string; repo: string } => {
 		const parsed = splitFullName(fullName);
 		if (!parsed) throw new Error(`"${fullName}" is not an owner/repo name`);
 		return parsed;
 	};
 	const holding = split(holdingRepo);
-	const signal = (): { signal: AbortSignal } | undefined => (opts.timeoutMs ? { signal: AbortSignal.timeout(opts.timeoutMs) } : undefined);
+	const octokit = opts.timeoutMs ? limitedClient(source, opts.timeoutMs) : source;
+	const signal = (): { signal: AbortSignal } | undefined =>
+		opts.timeoutMs ? { signal: AbortSignal.timeout(OPERATION_LIMIT_MS) } : undefined;
 	return {
 		identity: (fullName) => {
 			const parsed = split(fullName);
@@ -446,7 +450,7 @@ export function scrubGithub(octokit: () => Octokit, holdingRepo: string, opts: {
 		},
 		readSnapshot: (fullName, repoId, opts) => {
 			const { owner, repo } = split(fullName);
-			return readSnapshot(octokit(), owner, repo, repoId, { ...withSignal(signal()), ...(opts ?? {}) });
+			return readSnapshot(octokit(), owner, repo, repoId, { ...signal(), ...(opts ?? {}) });
 		},
 		allIssues: (fullName) => {
 			const { owner, repo } = split(fullName);
@@ -486,9 +490,12 @@ export function scrubGithub(octokit: () => Octokit, holdingRepo: string, opts: {
 				signal()
 			),
 		createHoldingLabel: (label) =>
-			req(octokit(), "POST /repos/{owner}/{repo}/labels", { owner: holding.owner, repo: holding.repo, ...label, ...signal() }).then(
-				() => undefined
-			),
+			req(octokit(), "POST /repos/{owner}/{repo}/labels", {
+				owner: holding.owner,
+				repo: holding.repo,
+				...label,
+				...withSignal(signal())
+			}).then(() => undefined),
 		createHoldingMilestone: (milestone) =>
 			req(octokit(), "POST /repos/{owner}/{repo}/milestones", {
 				owner: holding.owner,
@@ -497,7 +504,7 @@ export function scrubGithub(octokit: () => Octokit, holdingRepo: string, opts: {
 				...(milestone.state ? { state: milestone.state } : {}),
 				...(milestone.due_on ? { due_on: milestone.due_on } : {}),
 				...(milestone.description ? { description: milestone.description } : {}),
-				...signal()
+				...withSignal(signal())
 			}).then(() => undefined),
 		holdingIssues: () => holdingIssueCount(octokit(), holding.owner, holding.repo, signal()),
 		holdingMarker: () => readHoldingMarker(octokit(), holding.owner, holding.repo, signal()),
@@ -505,17 +512,17 @@ export function scrubGithub(octokit: () => Octokit, holdingRepo: string, opts: {
 		deleteHoldingMarker: (sha) => deleteHoldingMarkerOf(octokit(), holding.owner, holding.repo, sha, signal()),
 		repoDelete: (fullName) => {
 			const { owner, repo } = split(fullName);
-			return req(octokit(), "DELETE /repos/{owner}/{repo}", { owner, repo, ...signal() }).then(() => undefined);
+			return req(octokit(), "DELETE /repos/{owner}/{repo}", { owner, repo, ...withSignal(signal()) }).then(() => undefined);
 		},
 		authenticatedLogin: async () => {
-			const res = await req(octokit(), "GET /user", { ...signal() });
+			const res = await req(octokit(), "GET /user", { ...withSignal(signal()) });
 			return typeof res.data.login === "string" ? res.data.login : "";
 		},
 		ownerRepoList: (owner, isOrg) =>
 			isOrg
 				? collectList(octokit(), "GET /orgs/{org}/repos", { org: owner, type: "all" }, signal()).then((rows) => rows.map(rowWithId))
 				: collectList(octokit(), "GET /user/repos", { affiliation: "owner" }, signal()).then((rows) => rows.map(rowWithId)),
-		npmProvenance: (fullName) => npmProvenanceOf(octokit(), fullName, signal()),
+		npmProvenance: (fullName) => npmProvenanceOf(octokit(), fullName, signal(), opts.timeoutMs),
 		repoFacts: (fullName) => repoFactsOf(octokit(), fullName, signal()),
 		setSecurityUpdates: (fullName, enabled) => setSecurityUpdatesOf(octokit(), fullName, enabled, signal()),
 		setVulnerabilityAlerts: (fullName, enabled) => setVulnerabilityAlertsOf(octokit(), fullName, enabled, signal()),
@@ -537,7 +544,7 @@ export function scrubGithub(octokit: () => Octokit, holdingRepo: string, opts: {
 		},
 		createLabel: (fullName, label) => {
 			const { owner, repo } = split(fullName);
-			return req(octokit(), "POST /repos/{owner}/{repo}/labels", { owner, repo, ...label, ...signal() }).then(() => undefined);
+			return req(octokit(), "POST /repos/{owner}/{repo}/labels", { owner, repo, ...label, ...withSignal(signal()) }).then(() => undefined);
 		},
 		issueAt: (fullName, number) => {
 			const { owner, repo } = split(fullName);
@@ -792,7 +799,7 @@ export function scrubGithub(octokit: () => Octokit, holdingRepo: string, opts: {
 				...(milestone.state ? { state: milestone.state } : {}),
 				...(milestone.due_on ? { due_on: milestone.due_on } : {}),
 				...(milestone.description ? { description: milestone.description } : {}),
-				...signal()
+				...withSignal(signal())
 			}).then(() => undefined);
 		},
 
@@ -1720,7 +1727,8 @@ async function repoCreateOf(
 async function npmProvenanceOf(
 	octokit: Octokit,
 	fullName: string,
-	signal: { signal: AbortSignal } | undefined
+	signal: { signal: AbortSignal } | undefined,
+	ms: number | undefined
 ): Promise<{ provenance: boolean; packages: string[]; note?: string }> {
 	const parsed = splitFullName(fullName);
 	if (!parsed) throw new Error(`"${fullName}" is not an owner/repo name`);
@@ -1763,16 +1771,20 @@ async function npmProvenanceOf(
 	// `@scope%2fname` — the @ stays literal and the / is percent-encoded
 	// (https://docs.npmjs.com/registry-package-format; encodeURIComponent would also
 	// encode the @, which the registry answers 404).
-	const packumentRes = await fetch(`https://registry.npmjs.org/${npmRegistryPath(name)}`, { signal: signal?.signal });
+	const url = `https://registry.npmjs.org/${npmRegistryPath(name)}`;
+	const get = async (cut: AbortSignal | undefined) => {
+		const res = await fetch(url, { signal: cut });
+		const read = async (): Promise<{ value: unknown }> => ({ value: await res.json() });
+		return { res, body: res.ok ? await read().catch(() => undefined) : undefined };
+	};
+	const { res: packumentRes, body } = await (ms
+		? limited({ name: `GET ${url}`, write: false, ms, outer: signal?.signal }, get)
+		: get(signal?.signal));
 	if (packumentRes.status === 404) return { ...none, note: `${name} is not on the public registry; a private package answers the same` };
 	if (!packumentRes.ok)
 		throw new Error(`the npm registry returned ${packumentRes.status} for ${name} — the provenance gate cannot read it`);
-	let packument: unknown;
-	try {
-		packument = await packumentRes.json();
-	} catch {
-		throw new Error(`the npm registry's answer for ${name} is not JSON — the provenance gate cannot read it`);
-	}
+	if (!body) throw new Error(`the npm registry's answer for ${name} is not JSON — the provenance gate cannot read it`);
+	const packument = body.value;
 	if (!isRecordRest(packument) || packument.name !== name)
 		throw new Error(`the npm registry's answer for ${name} is not that package's record — the provenance gate cannot read it`);
 	if (!isRecordRest(packument.versions)) {

@@ -559,7 +559,7 @@ it("a write call is bounded by the configured timeout (the abort signal rides on
 	let seen: unknown;
 	const fake = (): any => ({
 		request: vi.fn(async (route: string, params: Record<string, unknown>) => {
-			seen = params.signal;
+			seen = (params.request as { signal?: unknown } | undefined)?.signal;
 			throw Object.assign(new Error("timed out"), { status: 500 });
 		})
 	});
