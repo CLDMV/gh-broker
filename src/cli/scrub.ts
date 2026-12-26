@@ -863,7 +863,8 @@ function reset(config: ConfigLayer, d: ScrubDeps): number {
 }
 
 /** Said after the state file is replaced: the daemon reads it again when it changes. */
-const PICKED_UP = "The running broker picks this up on the next call; no restart is needed.";
+const PICKED_UP =
+	"The running broker picks this up on the next call. If scrub was switched off when the broker started, restart it: sudo systemctl restart gh-broker.";
 
 /** `sudo gh-broker scrub batch-revoke <grantId>` (design #291 §3c): end one batch grant. */
 function batchRevoke(rest: string[], config: ConfigLayer, d: ScrubDeps): number {
