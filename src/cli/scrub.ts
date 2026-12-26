@@ -953,15 +953,17 @@ const marksFor = (config: ConfigLayer, d: ScrubDeps, repair: boolean): string[] 
 	return d.readState ? aheadLines(config, { readState: d.readState, now: d.now }) : [];
 };
 
-/** A chain's record as the file holds it, sessions apart. */
-const saved = (chain: ChainRecord): unknown => JSON.parse(JSON.stringify({ ...chain, sessions: [] }));
+/** A chain's record as the file holds it. Sessions and the claim apart: a claim lives for one call only. */
+const saved = (chain: ChainRecord): unknown => JSON.parse(JSON.stringify({ ...chain, sessions: [], claim: null }));
 
-/** How the new state's record of a chain differs from the one before, sessions apart, in the report's words. */
+/** How the new state's record of a chain differs from the one before, in the report's words. */
 function chainChange(was: ChainRecord, now: ChainRecord | undefined): string | undefined {
 	if (!now) return chainOver(was) ? undefined : "not in the new state";
 	if (chainOver(now) || isDeepStrictEqual(saved(was), saved(now))) return undefined;
 	if (phaseStep(now.phase) < phaseStep(was.phase)) return "set back";
-	const gone = Object.keys(was.movedOut).some((key) => !Object.hasOwn(now.movedOut, key));
+	// By number: an issue's record is under `pending:<id>` while its transfer runs, and under its id after.
+	const kept = new Set(Object.values(now.movedOut).map((issue) => issue.originalNumber));
+	const gone = Object.values(was.movedOut).some((issue) => !kept.has(issue.originalNumber));
 	return gone ? "records of moved issues missing" : "differs";
 }
 
@@ -969,7 +971,9 @@ function chainChange(was: ChainRecord, now: ChainRecord | undefined): string | u
 function reportLost(d: ScrubDeps, before: Before, next: ScrubState, aside: string | undefined, repair: boolean): void {
 	const moved = aside ?? before.bak;
 	if (before.unreadable) {
-		d.log(`what the new state leaves out can't be listed, no earlier file can be read.${moved ? ` The earlier file is at ${moved}.` : ""}`);
+		d.log(
+			`the state from before can't be read, so it can't be said which unfinished scrubs are gone.${moved ? ` It is at ${moved}.` : ""}`
+		);
 		return;
 	}
 	const lost: string[] = [];
