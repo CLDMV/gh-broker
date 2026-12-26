@@ -445,21 +445,23 @@ async function resolveDelete(
 	if (!deletes) throw new Error(`No delete of ${chain.oldName} without an answer is open. Nothing was changed.`);
 	const { first, last, release: ready } = deletes;
 	const pages = releasePages(chain, first).join(" ");
-	if (d.now() < ready)
-		throw new Error(
-			`The last delete without an answer was sent at ${last}. Run this again after ${new Date(ready).toISOString()}. Nothing was changed. Until then, look on GitHub: ${pages}`
-		);
 	let live: { id: number; fullName: string } | undefined;
 	try {
 		live = await d.identity(chain.oldName);
 	} catch (err) {
 		throw new Error(`The repo at ${chain.oldName} could not be read (${errMessage(err)}). Nothing was changed.`, { cause: err });
 	}
+	// Before the day check: a repo that an earlier scrub's DELETE took has no day to wait for.
+	if (!live && chain.delete.confirmed === null) {
+		const earlier = goneByEarlierDelete(chain, d.now());
+		if (earlier) throw new Error(`${earlier} Nothing was changed.`);
+	}
+	if (d.now() < ready)
+		throw new Error(
+			`The last delete without an answer was sent at ${last}. Run this again after ${new Date(ready).toISOString()}. Nothing was changed. Until then, look on GitHub: ${pages}`
+		);
 	if (chain.delete.confirmed === null) {
-		if (!live)
-			throw new Error(
-				`${goneByEarlierDelete(chain, d.now()) ?? "The repo is gone, so the delete did finish. Reserve the delete, which confirms it."} Nothing was changed.`
-			);
+		if (!live) throw new Error("The repo is gone, so the delete did finish. Reserve the delete, which confirms it. Nothing was changed.");
 		if (live.id !== chain.oldId)
 			throw new Error(
 				`There is a repo at ${chain.oldName} (id ${live.id}), but the old repo has id ${chain.oldId}. Find out who made it and remove or rename it, then run this again. Nothing was changed.`
