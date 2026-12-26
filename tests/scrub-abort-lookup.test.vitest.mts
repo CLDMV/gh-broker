@@ -45,7 +45,11 @@ function setup(numbers: number[], over: Partial<ChainRecord> = {}, node: (id: st
 		number: 9,
 		fullName
 	}));
-	const identity = vi.fn(async (): Promise<{ id: number; fullName: string } | undefined> => ({ id: OLD_ID, fullName: REPO }));
+	const identity = vi.fn(async (): Promise<{ id: number; fullName: string; private?: boolean } | undefined> => ({
+		id: OLD_ID,
+		fullName: REPO,
+		private: true
+	}));
 	const h = restoreHarness(
 		scrubFixture([
 			chain({
