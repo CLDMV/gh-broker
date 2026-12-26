@@ -131,7 +131,6 @@ export type SnapshotKind =
  * refuses it, and the way out is abort and a new open. */
 export const SNAPSHOT_FORMAT = 1;
 
-/** A chain's snapshot as the store holds it (design #291 §3a/§4): values stay opaque here. */
 /** A pull request as the list of them holds it: its number's state, nothing of its text. */
 export type PullState = "open" | "closed" | "merged";
 
@@ -141,6 +140,7 @@ export interface PullsWord {
 	open: number[];
 }
 
+/** A chain's snapshot as the store holds it (design #291 §3a/§4): values stay opaque here. */
 export interface ChainSnapshot {
 	takenAt: string;
 	/** The format number the open stamped; absent on a snapshot an older version took. */
@@ -271,8 +271,9 @@ export interface ChainRecord {
 	rebuilt: Record<string, string>;
 	/** Placeholder node ids this chain created. */
 	placeholders: string[];
-	/** The notices on pull requests' numbers, by original number. They stay, unlike the placeholders. */
-	pulls?: Record<string, { nodeId: string; closed: boolean }>;
+	/** The notices on pull requests' numbers, by original number. They stay, unlike the placeholders. `number` is
+	 * where the notice landed; `gone` is one GitHub has proven is no longer in the repo. */
+	pulls?: Record<string, { nodeId: string; number: number; closed: boolean; gone?: true }>;
 	/** The restore kinds applied, with the items applied under each. */
 	restoreKinds: Record<string, string[]>;
 	/** Restore items the caller waived, per kind (design §4c, restore_waive): only for an
@@ -533,7 +534,15 @@ function normalizeIssueState(v: ChainSnapshot["issueState"]): ChainSnapshot["iss
 const isPullStates = (v: unknown): v is Record<string, PullState> =>
 	isObject(v) && Object.values(v).every((state) => state === "open" || state === "closed" || state === "merged");
 const isNotices = (v: unknown): v is NonNullable<ChainRecord["pulls"]> =>
-	isObject(v) && Object.values(v).every((n) => isObject(n) && typeof n.nodeId === "string" && typeof n.closed === "boolean");
+	isObject(v) &&
+	Object.values(v).every(
+		(n) =>
+			isObject(n) &&
+			typeof n.nodeId === "string" &&
+			isCount(n.number) &&
+			typeof n.closed === "boolean" &&
+			(n.gone === undefined || n.gone === true)
+	);
 function isPullsWord(v: unknown): v is PullsWord {
 	return isObject(v) && isCount(v.saved) && Array.isArray(v.open) && v.open.every((n) => isCount(n));
 }
