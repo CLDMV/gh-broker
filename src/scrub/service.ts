@@ -111,6 +111,8 @@ import {
 	rivalChains,
 	rootRecords,
 	recordedForDelete,
+	claimStale,
+	CLAIM_STALE_MS,
 	recordedNodes,
 	retireWay,
 	mayBeOf,
@@ -118,6 +120,7 @@ import {
 	publicNote,
 	issuesInHolding
 } from "./reservations.ts";
+import { archiveHolds } from "./store.ts";
 import { furtherSessionText } from "./session-text.ts";
 import { PACKAGE_NAME_MAX } from "../core/verbs/npm-registry.ts";
 import { answerStatus, errMessage, errStatus, isRecord, isRecordArray } from "./narrow.ts";
@@ -621,8 +624,8 @@ export function restartRefusal(chain: ChainRecord): string | undefined {
 		const lost =
 			node === undefined
 				? ""
-				: ` If it isn't there: if it was deleted, run "sudo gh-broker scrub resolve ${shellQuote(chain.oldName)} ${shellQuote(node)} --gone --reason <text>" and then this again; if it is in another repo, move it into the holding repo on GitHub and then do the same as for one that is there.`;
-		return `an issue_transfer_back for #${chain.claim.number} got no answer, so that issue may have gone into the repo that is gone. If it is still in the holding repo, run "sudo gh-broker scrub resolve ${chain.oldName} claim" and then this again; if not, retire the chain: sudo gh-broker scrub retire ${chain.oldName}.${lost}`;
+				: ` if it was deleted, run "sudo gh-broker scrub resolve ${shellQuote(chain.oldName)} ${shellQuote(node)} --gone --reason <text>" and then this again; if it is in another repo, move it into the holding repo on GitHub and then do the same as for one that is there;`;
+		return `an issue_transfer_back for #${chain.claim.number} got no answer, so that issue may have gone into the repo that is gone. If it is still in the holding repo, run "sudo gh-broker scrub resolve ${shellQuote(chain.oldName)} claim" and then this again;${lost} ${node === undefined ? "if not" : "otherwise"}, retire the chain: sudo gh-broker scrub retire ${shellQuote(chain.oldName)}`;
 	}
 	if (back)
 		return `the recreated repo at ${chain.oldName} had issues moved back or rebuilt in it, and they went with it — restore the repo on GitHub, or retire the chain: sudo gh-broker scrub retire ${chain.oldName}`;
@@ -3605,7 +3608,7 @@ export class ScrubService implements ScrubVerbs {
 		});
 		// The one message for a DELETE that did not clearly succeed. Facts only: GitHub's answer as it came,
 		// what the read after it saw, and always the same step (wait, then reserve the delete).
-		const time = iso(Date.parse(sent.attempted) + ScrubService.CLAIM_STALE_MS);
+		const time = iso(Date.parse(sent.attempted) + CLAIM_STALE_MS);
 		const notDone = (deleteErr: unknown, readErr?: { err: unknown }): string => {
 			const status = answerStatus(deleteErr);
 			const seen = readErr
@@ -9136,18 +9139,6 @@ export class ScrubService implements ScrubVerbs {
 	}
 
 	/**
-	 * A claim older than this is stale: its holder is dead. An in-flight call is bounded by
-	 * the seam's request timeouts (default 10s per request) plus the pacer's spacing, so
-	 * ten minutes is far beyond anything alive; a crash or a non-refundable error leaves
-	 * the claim behind, and without a takeover the walk would refuse for good.
-	 */
-	private static readonly CLAIM_STALE_MS = 10 * 60_000;
-
-	private claimStale(claim: NonNullable<ChainRecord["claim"]>): boolean {
-		return Date.parse(claim.at) <= this.now() - ScrubService.CLAIM_STALE_MS;
-	}
-
-	/**
 	 * The number-consuming actions' spend (design #291 §4c, B3): under the mutex, re-check
 	 * the phase, the entry and `nextNumber`, spend the budget, and CLAIM the expected
 	 * number — an in-flight marker on the chain. The claim is cleared on the record or the
@@ -9178,7 +9169,7 @@ export class ScrubService implements ScrubVerbs {
 				sectionContext
 			);
 			const held = scope2.chain.claim;
-			if (held && !(this.claimStale(held) && held.number === expectedNumber))
+			if (held && !(claimStale(held, this.now()) && held.number === expectedNumber))
 				throw new ScrubRefusal(
 					`number ${held.number} is already claimed by a ${held.intent} call that is still running — one number-consuming call at a time; if the holder is gone for good, root clears it with "sudo gh-broker scrub resolve ${scope2.chain.oldName} claim"`,
 					{ scrub: sectionContext }
@@ -9351,7 +9342,7 @@ export class ScrubService implements ScrubVerbs {
 		// whatever they prove (nothing landed → the claim is taken over; something landed →
 		// adopt or halt as usual) settles the number honestly.
 		const held = chain.claim;
-		if (held && held.number === expectedNumber && !this.claimStale(held))
+		if (held && held.number === expectedNumber && !claimStale(held, this.now()))
 			throw new ScrubRefusal(
 				`number ${expectedNumber} is claimed by an in-flight ${held.intent} call — its outcome is not settled yet; retry once it finishes, or root clears it with "sudo gh-broker scrub resolve ${chain.oldName} claim"`,
 				{ scrub: context }
@@ -10062,9 +10053,10 @@ export class ScrubService implements ScrubVerbs {
 		if (!nodeRead) {
 			// The proof is this scrub's own archive for this old repo id, and this original's node:
 			// an older name-keyed archive, or another scrub's, never counts.
-			const archived = this.store
-				.readArchive(scope.chain.oldName, { scrubId: scope.scrub.scrubId, oldId: scope.chain.oldId })
-				?.issues.some((i) => i.nodeId === node);
+			const archived = archiveHolds(
+				this.store.readArchive(scope.chain.oldName, { scrubId: scope.scrub.scrubId, oldId: scope.chain.oldId }),
+				node
+			);
 			if (archived) {
 				let phase: ChainPhase = scope.chain.phase;
 				await this.store.run(() => {
