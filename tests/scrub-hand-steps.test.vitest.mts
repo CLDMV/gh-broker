@@ -32,6 +32,7 @@ const REPO = "example-org/repo";
 const OWNER = { uid: process.getuid?.() ?? 0, gid: process.getgid?.() ?? 0 };
 const AT = iso(T0);
 const PRIVACY = "GitHub doesn't transfer issues from a private repo to a public one";
+const NEW_REPO = "If it's a fork, which can't be made private, move them into a new private repo instead.";
 const SHOW = `Restore the settings by hand. This lists them: sudo gh-broker scrub show-snapshot ${REPO}`;
 const CLEAR =
 	"When the holding repo is empty and no other repo of this scrub is unfinished, clear the lock if it is still held: sudo gh-broker scrub lock-clear scrub-1";
@@ -112,7 +113,7 @@ describe("the steps after a stranding", () => {
 	])("asks for a private repo, not a new one, when %s", async (_name, over) => {
 		const printed = await steps(over, 2);
 		const gone = over.newId === 42 ? ` ${NOT_FOUND}, create it again.` : "";
-		expect(printed[0]).toBe(`1. ${PRIVACY}, so https://github.com/${REPO} must be private while you move them.${gone}`);
+		expect(printed[0]).toBe(`1. ${PRIVACY}, so https://github.com/${REPO} must be private while you move them. ${NEW_REPO}${gone}`);
 		expect(printed.some((line) => line.includes(SHOW))).toBe(over.newId === 42);
 	});
 
@@ -149,7 +150,7 @@ describe("the steps after a stranding", () => {
 	it("asks for the private repo and says what to do without the copy when only a rebuilt issue is left", async () => {
 		const printed = await steps({ ...deleted, newId: 42, movedOut: { "node-2": record(2, "rebuilt-pending", 2) } }, 1);
 		expect(printed.slice(0, 2)).toEqual([
-			`1. ${PRIVACY}, so https://github.com/${REPO} must be private while you move them. ${NOT_FOUND}, create it again.`,
+			`1. ${PRIVACY}, so https://github.com/${REPO} must be private while you move them. ${NEW_REPO} ${NOT_FOUND}, create it again.`,
 			"2. Already rebuilt: #2 (as #2). While the copy exists, don't move these originals: compare each with its copy, then delete it in the holding repo by hand. If the copy is gone, move the original instead."
 		]);
 	});

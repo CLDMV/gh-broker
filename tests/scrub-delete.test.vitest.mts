@@ -698,7 +698,7 @@ describe("the consuming reserves", () => {
 		// The repo is STILL THERE with zero issues: the abort's crash path puts the record
 		// back to moved-out and clears the attempted record (round-3 item 4) — with the
 		// counter carried (SF7).
-		(h.github.identity as ReturnType<typeof vi.fn>).mockResolvedValue({ id: 11, fullName: "example-org/repo" });
+		(h.github.identity as ReturnType<typeof vi.fn>).mockResolvedValue({ id: 11, fullName: "example-org/repo", private: true });
 		(h.github.ownerRepoList as ReturnType<typeof vi.fn>).mockResolvedValue([{ id: 11, fullName: "example-org/repo" }]);
 		await h.call({ action: "abort", scrubToken: "tok-1" });
 		const chain = h.readState().scrubs!["scrub-1"]!.chains[0]!;

@@ -238,7 +238,7 @@ function harness(seed: ScrubState) {
 	let deleted = false;
 	const repoIdentity = async (name: string) => {
 		const chain = readState().scrubs["scrub-1"]?.chains.find((c) => c.oldName === name);
-		return { id: chain?.newId ?? (name === REPO ? 11 : 12), fullName: name, ownerType: "Organization" };
+		return { id: chain?.newId ?? (name === REPO ? 11 : 12), fullName: name, ownerType: "Organization", private: true };
 	};
 	const mocks = {
 		identity: vi.fn(repoIdentity),
