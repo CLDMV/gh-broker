@@ -135,15 +135,14 @@ export function recordedNodes(state: ScrubState): Set<string> {
 	return new Set(keys.filter((k) => !k.startsWith("pending:")));
 }
 
-/** The `pending:` records, on any chain, of an issue from repo `oldId` created in that second: one transferred issue
- * would fit each of them. */
-export function pendingAt(state: ScrubState, oldId: number, createdAt: string): string[] {
+/** The `pending:` records other than `own`, on any chain, of an issue created in that second: one transferred issue
+ * could be any of theirs as well. Whatever repo their chain names, as an issue can carry more than one transfer. */
+export function pendingAt(state: ScrubState, createdAt: string, own: readonly string[]): string[] {
 	const second = secondOf(createdAt, "the recorded creation time");
-	const records = Object.values(state.scrubs).flatMap((s) =>
-		s.chains.filter((c) => c.oldId === oldId).flatMap((c) => Object.entries(c.movedOut))
-	);
+	const records = Object.values(state.scrubs).flatMap((s) => s.chains.flatMap((c) => Object.entries(c.movedOut)));
 	return records
-		.filter(([k, m]) => k.startsWith("pending:") && m.createdAt && secondOf(m.createdAt, "a record's creation time") === second)
+		.filter(([k]) => k.startsWith("pending:") && !own.includes(k))
+		.filter(([, m]) => m.createdAt && secondOf(m.createdAt, "a record's creation time") === second)
 		.map(([k]) => k);
 }
 
