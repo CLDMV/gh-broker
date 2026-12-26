@@ -33,7 +33,7 @@ import type { Config, SecretStore } from "../types.ts";
 import { base32Decode } from "../otp/totp.ts";
 import { SCRUB_DEFAULTS } from "../core/config.ts";
 import { ScrubService, type ScrubServiceOptions } from "./service.ts";
-import { ScrubStore, busyReading } from "./store.ts";
+import { ScrubStore } from "./store.ts";
 import { scrubStatePath } from "./paths.ts";
 import type { ScrubGithub } from "./github.ts";
 import { grantLive, scrubLimits } from "./reservations.ts";
@@ -82,7 +82,15 @@ export interface ScrubWiring {
 	 * state. Never throws; the daemon fires it once the sockets are up.
 	 */
 	settleIds: () => Promise<void>;
+	/** The daemon's call once the sockets are up: the id check, tried again while it fails, then the service's start. */
+	start: () => void;
 }
+
+/** The first and the longest wait between id checks: 1, 2, 4 … 60 minutes. */
+const ID_RETRY_MS = 60_000;
+const ID_RETRY_MAX_MS = 60 * ID_RETRY_MS;
+/** How a failed id check ends its reason. */
+const TRIED_AGAIN = "it is tried again by itself, so call again in a minute. A changed config or credential needs a restart.";
 
 /** The scrub credential that isn't stored, with the command that stores it. */
 function missingCredential(ref: string): string {
@@ -147,54 +155,91 @@ export async function createScrub(
 		timeoutMs?: number;
 	} = {}
 ): Promise<ScrubWiring> {
-	const idle = { service: undefined, problem: () => undefined, listingProblem: () => undefined, settleIds: async () => {} };
+	const idle = {
+		service: undefined,
+		problem: () => undefined,
+		listingProblem: () => undefined,
+		settleIds: async () => {},
+		start: () => {}
+	};
 	const cheap = cheapScrubProblem(config, secrets);
 	if (!config.scrub) return idle;
-	if (cheap) return { service: undefined, problem: () => cheap, listingProblem: () => cheap, settleIds: async () => {} };
+	const off = (why: string): ScrubWiring => ({ ...idle, problem: () => why, listingProblem: () => why });
+	if (cheap) return off(cheap);
 	let store: ScrubStore;
 	try {
 		store = new ScrubStore(scrubStatePath(config), Date.now, config.scrub.cooldownSeconds ?? SCRUB_DEFAULTS.cooldownSeconds);
 	} catch (err) {
-		const problem = `its state folder could not be created (${errMessage(err)})`;
-		return { service: undefined, problem: () => problem, listingProblem: () => problem, settleIds: async () => {} };
+		return off(`its state folder could not be created (${errMessage(err)})`);
 	}
 	let repoIds: ScrubRepoIds | undefined;
 	let state: string | undefined = "resolving repo ids";
+	// A restart ends every grant (design #291 §3c): the connections they were bound to are gone.
+	let oldGrants = true;
+	/**
+	 * The one place that decides whether that is done, at start and before each call until it is. Returns a read that
+	 * couldn't be used; throws when the end couldn't be saved. A reservation is left: it still needs a code.
+	 */
+	const settleStart = async () => {
+		if (!oldGrants) return undefined;
+		return store.run(() => {
+			const read = store.read();
+			if (!read.ok) return read;
+			if (oldGrants) {
+				const now = effectiveNow(read.state, Date.now());
+				const grants = read.state.grants.map((g) => (grantLive(g, now) ? { ...g, revoked: "connection" as const } : g));
+				if (grants.some((g, i) => g !== read.state.grants[i])) store.write({ ...read.state, grants });
+				oldGrants = false;
+			}
+			return undefined;
+		});
+	};
+	/** The running id check, when the last one ended, and the timer for the next. */
+	let checking: Promise<void> | undefined;
+	let checkedAt = Infinity;
+	let timer: NodeJS.Timeout | undefined;
+	let wait = ID_RETRY_MS;
+	const check = (): Promise<void> =>
+		(checking ??= wiring.settleIds().then(() => {
+			checking = undefined;
+			checkedAt = Date.now();
+			if (!state) {
+				clearTimeout(timer);
+				service.start();
+			} else if (!timer) {
+				timer = setTimeout(() => {
+					timer = undefined;
+					void check();
+				}, wait);
+				timer.unref();
+				wait = Math.min(wait * 2, ID_RETRY_MAX_MS);
+			}
+		}));
 	const service = new ScrubService(
 		store,
 		() => repoIds,
-		() => state,
+		() => {
+			if (state && Date.now() - checkedAt >= ID_RETRY_MS) void check();
+			return state;
+		},
 		{
 			gate: deps.gate,
 			github: deps.github,
 			limits: scrubLimits(config.scrub),
 			holdingRepo: config.scrub.holdingRepo,
 			dispatch: config.scrub.dispatch,
-			createTimeoutMs: deps.timeoutMs
+			createTimeoutMs: deps.timeoutMs,
+			settleStart
 		}
 	);
-	// A restart ends every grant (design #291 §3c): the connections they were bound to
-	// are gone, so the grants are revoked at startup, before anything reads them — the
-	// design's value is `connection`, the same reason a socket close uses (should-fix 8).
-	// The write is one section, AWAITED so the revocation really runs before anything
-	// reads; a failure leaves scrub UNAVAILABLE with the reason (fail closed for scrub
-	// only) — the rest of the broker starts, and the grants stay live on disk for root's
-	// import to restore, but scrub refuses every action until the store is fixed.
+	// Tried now, before anything reads. A file that can't be read is left to the first call that can; a write that
+	// fails leaves scrub UNAVAILABLE (fail closed for scrub only), and the rest of the broker starts.
 	try {
-		await store.run(() => {
-			const read = store.read();
-			// A file that couldn't be read now is read again later, so its grants must not be left live.
-			if (!read.ok && read.busy !== undefined) throw new Error(busyReading(read.busy));
-			if (!read.ok) return;
-			const now = effectiveNow(read.state, Date.now());
-			const grants = read.state.grants.map((g) => (grantLive(g, now) ? { ...g, revoked: "connection" as const } : g));
-			if (grants.some((g, i) => g !== read.state.grants[i])) store.write({ ...read.state, grants });
-		});
+		await settleStart();
 	} catch (err) {
-		const problem = `its state store refused the startup grant revocation (${errMessage(err)}) — fix the store, then restart`;
-		return { service: undefined, problem: () => problem, listingProblem: () => problem, settleIds: async () => {} };
+		return off(`its state store refused the startup grant revocation (${errMessage(err)}) — fix the store, then restart`);
 	}
-	return {
+	const wiring: ScrubWiring = {
 		service,
 		problem: () => state,
 		listingProblem: () => undefined,
@@ -224,10 +269,9 @@ export async function createScrub(
 			]);
 			const unresolved = repos.filter((r) => r.id === undefined).map((r) => r.name);
 			if (unresolved.length > 0) {
-				state = `these protected/holding repos could not be resolved to repo ids: ${unresolved.join(", ")} — check the names and the scrub credential's access, then restart the broker`;
+				state = `these protected/holding repos could not be resolved to repo ids: ${unresolved.join(", ")} — check the names and the scrub credential's access; ${TRIED_AGAIN}`;
 			} else if (typeof login !== "string" || !login) {
-				state =
-					"the scrub credential's GitHub login could not be resolved — the marker adoption needs it; check the credential's access, then restart the broker";
+				state = `the scrub credential's GitHub login could not be resolved — the marker adoption needs it; check the credential's access; ${TRIED_AGAIN}`;
 			} else {
 				// The protected set is the config's own list, by id — the holding repo is often in
 				// it too (it is protected like any other repo), and both sets carry it. The ids
@@ -256,6 +300,8 @@ export async function createScrub(
 				}
 			}
 			if (state) console.error(`gh-broker: scrub is not exposed: ${state}`);
-		}
+		},
+		start: () => void check()
 	};
+	return wiring;
 }

@@ -123,6 +123,8 @@ class ApprovalNotSaved extends ScrubRefusal {}
 
 /** What a host injects: the gate and GitHub reads are the daemon's; clock and sleep are the tests'. */
 export interface ScrubServiceOptions {
+	/** Ends what the start must end (setup.ts); resolves to the read it couldn't use. */
+	settleStart?: () => Promise<{ busy?: string } | undefined>;
 	/** The single-use gate (design #291 §2). Absent: the consuming actions refuse fail closed. */
 	gate?: { authorizeOnce?(tool: string, code: unknown, user: string, notBefore: number): OtpAudit; lastScrubStep?(): number | undefined };
 	/** The GitHub reads (design #291 §3b: the broker reads the destruction set itself). Absent: reserve and open refuse fail closed. */
@@ -428,6 +430,7 @@ export class ScrubService implements ScrubVerbs {
 	readonly idProblem: () => string | undefined;
 	private readonly gate?: ScrubServiceOptions["gate"];
 	private readonly github?: ScrubGithub;
+	private readonly settleStart?: ScrubServiceOptions["settleStart"];
 
 	/** The owner half of a chain's "owner/repo" name, or a refusal — the split is
 	 * always two halves by construction (the reserve validates the name), and the
@@ -489,6 +492,7 @@ export class ScrubService implements ScrubVerbs {
 		this.repoIds = repoIds;
 		this.idProblem = idProblem;
 		this.gate = options.gate;
+		this.settleStart = options.settleStart;
 		this.github = options.github;
 		this.limits = options.limits ?? scrubLimits();
 		this.now = options.now ?? Date.now;
@@ -540,6 +544,7 @@ export class ScrubService implements ScrubVerbs {
 		// actions refuse while it is unusable (design #291 §3a: fails closed for scrub only).
 		const read = this.store.read();
 		if (!read.ok) throw new Error(unusableState(read, "call", this.store.path));
+		if (action !== "help") await this.endOldGrants();
 		// Retention (design #291 §3a): finished/aborted chains past their 30 days go, with
 		// their archives. The sweep rides every call but help — the daemon is the store's
 		// only writer, so this is the cadence the design's single-store model gives — and is
@@ -554,6 +559,19 @@ export class ScrubService implements ScrubVerbs {
 			const after = this.store.read();
 			if (after.ok && markerSignature(after.state) !== before && !this.markers.confirms(after.state)) await this.markers.sync();
 		}
+	}
+
+	/** No action runs while a grant from before the start may still be live. */
+	private async endOldGrants(): Promise<void> {
+		let unread: { busy?: string } | undefined;
+		try {
+			unread = await this.settleStart?.();
+		} catch (err) {
+			throw new Error(`scrub: the grants from before the restart could not be ended (${errMessage(err)}). Nothing was run; try again.`, {
+				cause: err
+			});
+		}
+		if (unread) throw new Error(unusableState(unread, "call", this.store.path));
 	}
 
 	/** The action's own body. */
