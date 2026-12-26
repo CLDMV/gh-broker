@@ -54,7 +54,7 @@ export function furtherSessionText(s: FurtherSession): { matter: string; rest: s
 	const name = chain.oldName;
 	const sent = chain.delete.attempted !== null;
 	const gone = chain.delete.confirmed !== null;
-	/** The delete was sent and got no answer: abort, or reserving it again, confirms a landed one without a code. */
+	/** The delete was sent and got no answer: abort, or reserving the delete or the npm_ack again, confirms a landed one. */
 	const pending = sent && !gone;
 	const covered = sent ? { npmAck: s.covered.npmAck } : s.covered;
 	const budget = (action: ActionName): number => budgets[ACTIONS[action].budget ?? ""] ?? 0;
@@ -68,17 +68,14 @@ export function furtherSessionText(s: FurtherSession): { matter: string; rest: s
 		if (action === "repo_delete") return !gone;
 		return !(sent && action === "settings_snapshot");
 	};
-	/** Whether a call moves the chain on with no budget left, by recording what is there already. */
-	const free = (action: ActionName): boolean =>
-		action === "issue_transfer_out" ||
-		(action === "placeholder_delete" && chain.placeholders.length > 0) ||
-		(chain.claim !== null && (action === "issue_transfer_back" || action === "issue_rebuild"));
-
 	const reach = new Set<ChainPhase>([chain.phase]);
+	// A write of the walk that already landed is adopted without budget, claim or not: from `created` it can finish.
+	if (chain.phase === "created") reach.add("walked");
 	for (const from of PHASE_ORDER)
 		if (reach.has(from))
 			for (const action of keysOf(ACTIONS)) {
-				if (action === "abort" || !phaseAllowed(action, from) || !(has(action) || free(action))) continue;
+				// An empty repo moves on at issue_transfer_out without budget.
+				if (action === "abort" || !phaseAllowed(action, from) || !(has(action) || action === "issue_transfer_out")) continue;
 				// Deleting an original or a placeholder completes no walk, unless there is a placeholder to delete.
 				if (action === "holding_delete") continue;
 				if (action === "placeholder_delete" && chain.placeholders.length === 0 && !has("placeholder_create")) continue;
@@ -161,10 +158,7 @@ export function furtherSessionText(s: FurtherSession): { matter: string; rest: s
 		const past = !gone && !ACTIONS[action].phases.some((p) => p === "snapshotted" || p === "moved-out" || p === "open");
 		// What the action does beyond this phase: from `created` the other settings wait for the walk, from `walked` the
 		// switching on of Actions waits for them.
-		const more =
-			action === "settings_restore" &&
-			here &&
-			((chain.phase === "created" && reach.has("walked")) || (chain.phase === "walked" && switches));
+		const more = action === "settings_restore" && here && (chain.phase === "created" || (chain.phase === "walked" && switches));
 		if ((here && !more) || !can(action)) continue;
 		const then = word(false, past && covered.delete === undefined);
 		if (then !== undefined) (past && covered.delete === undefined ? afterDelete : later).push(then);
