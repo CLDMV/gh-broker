@@ -477,6 +477,16 @@ describe("a refund after GitHub refused", () => {
 		);
 	});
 
+	it("names the code of a read that failed just now, after GitHub's error", async () => {
+		const h = harness(stateOf([recreated({ movedOut: inHolding })]));
+		const busy = { ok: false as const, since: iso(T0), busy: "EIO" };
+		refuseAfter(h, "transferNode", 0, () => void vi.spyOn(h.store, "read").mockReturnValue(busy));
+		const why = "\\(its state file could not be read just now \\(EIO\\)\\)";
+		expect(await run(h, "issue_transfer_back", { originalNumber: 1 })).toMatch(
+			new RegExp(`rate limit.*the refund could not be saved ${why}.*the chain's claim was not released ${why}`)
+		);
+	});
+
 	it("keeps GitHub's error for a partial save when the state file can't be read", async () => {
 		const h = harness(stateOf([recreated({ phase: "walked", snapshot: withSecrets(["S", "T"]) })]));
 		refuseAfter(h, "grantOrgSecretRepo", 1, () => writeFileSync(h.statePath, "{"));
