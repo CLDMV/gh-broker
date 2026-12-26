@@ -50,7 +50,7 @@ import {
 	waived,
 	waiveRefusal,
 	waiveNeedsPrivacy,
-	type RepoPrivacy
+	repoPrivacy
 } from "../scrub/service.ts";
 import { emptyScrubState, type ChainRecord, type HaltRecord, type ScrubState } from "../scrub/types.ts";
 
@@ -622,13 +622,6 @@ function retire(rest: string[], config: ConfigLayer, d: ScrubDeps): number {
 /** `sudo gh-broker scrub waive <chain> <kind> <item> --reason <text>`: ROOT waives a restore item or an org secret
  * grant (`waiveRefusal` says which). The waive is recorded on the chain and listed in manual.md, with what stays
  * undone for an access item. */
-/** What GitHub says of the repo now; a read that fails or names no privacy is unknown. */
-async function repoPrivacy(fullName: string, d: ScrubDeps): Promise<RepoPrivacy> {
-	const live = await d.identity(fullName).catch(() => undefined);
-	if (live?.private === undefined) return "unknown";
-	return live.private ? "private" : "public";
-}
-
 export async function waive(rest: string[], config: ConfigLayer, d: ScrubDeps): Promise<number> {
 	const args = parseArgs("waive", rest);
 	const reason = args.values["--reason"];
@@ -647,7 +640,7 @@ export async function waive(rest: string[], config: ConfigLayer, d: ScrubDeps): 
 	const { scrub, chain } = live[0]!;
 	// A snapshot kind that cannot be read stops the waive before anything is saved, as the agent's calls do.
 	requireReadableKinds(chain);
-	const repo = waiveNeedsPrivacy(chain, kind, item) ? await repoPrivacy(chain.oldName, d) : undefined;
+	const repo = waiveNeedsPrivacy(chain, kind, item) ? await repoPrivacy(chain, () => d.identity(chain.oldName)) : undefined;
 	const why = waiveRefusal(chain, kind, item, "root", repo);
 	if (why !== undefined) throw new Error(why);
 	const on = kind === "actions" ? await actionsOnRefusal(chain.oldName, () => d.actionsEnabled(chain.oldName)) : undefined;
