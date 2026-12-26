@@ -25,7 +25,7 @@ import { scrubCommand, writeScrubFile } from "../src/cli/scrub.ts";
 import { readScrubFile } from "../src/scrub/store.ts";
 import type { ChainRecord, ScrubState } from "../src/scrub/types.ts";
 import { T0, chain, cleanRestoreDirs, iso, restoreHarness, scrubFixture } from "./helpers/scrub-restore-harness.mts";
-import { chainFixture, cleanHarnessDirs, grantFixture, harness, T0 as BATCH_T0 } from "./scrub-batch-harness.mts";
+import { READ_SET, chainFixture, cleanHarnessDirs, grantFixture, harness, T0 as BATCH_T0 } from "./scrub-batch-harness.mts";
 
 afterAll(() => {
 	cleanRestoreDirs();
@@ -252,7 +252,7 @@ describe("the delete after a root record", () => {
 		const result = (await h.call({ action: "reserve", kind: "delete", owner: "example-org", repo: "repo", ...ARGS })) as {
 			summary: string[];
 		};
-		expect(result.summary.slice(-3)).toEqual([`Recorded by root in ${REPO}:`, ...LINES]);
+		expect(result.summary.slice(-2)).toEqual([`Recorded by root in ${REPO}:`, ...LINES]);
 	});
 
 	it("lists them in a batch delete reserve", async () => {
@@ -309,7 +309,8 @@ describe("what else shows a root record", () => {
 
 	it("counts them in a further session's approval text", async () => {
 		const h = restoreHarness(scrubFixture([chain({ ...(records as Partial<ChainRecord>), phase: "walked", sessions: [] })]), {
-			identity: async () => ({ id: NEW_ID, fullName: REPO })
+			identity: async () => ({ id: NEW_ID, fullName: REPO }),
+			destructionSet: async () => READ_SET()
 		});
 		Object.assign(h.service, { repoIds: () => ({ holdingId: HOLDING_ID, protectedIds: new Set<number>() }) });
 		const out = (await h.call({
