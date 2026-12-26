@@ -41,7 +41,7 @@ import { OtpRefusal, type Caller, type OtpAudit } from "../types.ts";
 import type { ScrubAudit, ScrubCallOutcome, ScrubVerbs } from "../router-core.ts";
 import type { ScrubDispatchEntry } from "../core/types.ts";
 import { SCRUB_ACTIONS, SCRUB_ACTION_ARG, SCRUB_ACTION_NAMES, SCRUB_BUDGETS, SCRUB_TOOL } from "../core/verbs/scrub/actions.ts";
-import { busyReading, clockHint, type ScrubStore, saveRefused } from "./store.ts";
+import { busyReading, clockHint, type ScrubStore, saveRefused, unreadRefusal, lockedState } from "./store.ts";
 import type { ScrubRepoIds } from "./setup.ts";
 import {
 	effectiveNow,
@@ -220,6 +220,13 @@ function unusableState(read: { busy?: string; gone?: string }, at: "call" | "gua
 		return `scrub is unavailable: its state file (${path}) is unreadable or corrupt. Ask the user to run "sudo gh-broker scrub reset" on the host, or "sudo gh-broker scrub import <file>" to restore the old state. Nothing was run.`;
 	const advice = `scrub's state file became unreadable: ask the user to run "sudo gh-broker scrub reset".`;
 	return at === "started" ? `${advice} ${sent}.` : `${advice} Nothing was ${at}.`;
+}
+
+/** The words of a save that failed after GitHub did `did`. A message that says itself the result wasn't saved stays. */
+function unsavedWords(message: string, did: string, warn: string): string {
+	const said = !did || message.includes("result was not saved");
+	const words = said ? message : `${did}${message.includes("is not recorded") ? "" : " — this is not recorded"}: ${message}`;
+	return warn ? `${words.replace(/\.$/, "")}. ${warn}` : words;
 }
 
 const refundUnsaved = (why: string): string => `the refund could not be saved (${why}), so the op stays counted`;
@@ -777,7 +784,7 @@ export class ScrubService implements ScrubVerbs {
 	/** A usable state, re-read inside the section; the dispatcher checked it, so this fails closed only on a race. */
 	private mustRead(): ScrubState {
 		const read = this.store.read();
-		if (!read.ok) throw new ScrubRefusal(unusableState(read, "started"));
+		if (!read.ok) throw unreadRefusal(read, new ScrubRefusal(unusableState(read, "started")));
 		return read.state;
 	}
 
@@ -1404,8 +1411,7 @@ export class ScrubService implements ScrubVerbs {
 						)} — before treating a delete confirmed after a crash as final, check the original wasn't transferred. Nothing was reserved.`,
 						{ scrub: { action: "reserve", scrubId: scrub.scrubId, chain: chainByName.oldName, target: fullName } }
 					);
-				await this.store.run(() => {
-					const state = this.mustRead();
+				await this.savingAnswer("", (state) => {
 					const scrub2 = state.scrubs[scrub.scrubId];
 					if (!scrub2)
 						throw new ScrubRefusal("the scrub's record vanished while the section ran — refusing fail closed", {
@@ -2370,9 +2376,16 @@ export class ScrubService implements ScrubVerbs {
 		// The caller's state is stale after its own writeChain (the halt): read fresh, so
 		// the revocation's write cannot overwrite the halt with the pre-halt chains.
 		const fresh = this.mustRead();
-		const now = this.effectiveNow(fresh);
+		const { grants, revoked } = this.endedGrants(fresh, scrubId, reason);
+		if (revoked.length > 0) this.store.write({ ...fresh, grants });
+		return revoked;
+	}
+
+	/** The state's grants with the scrub's live ones revoked, for a write that carries them. */
+	private endedGrants(state: ScrubState, scrubId: string, reason: BatchRevocation) {
+		const now = this.effectiveNow(state);
 		const revoked: BatchGrantRecord[] = [];
-		const grants = fresh.grants.map((g) => {
+		const grants = state.grants.map((g) => {
 			if (g.scrubId !== scrubId || !grantLive(g, now)) return g;
 			revoked.push(g);
 			// M6: a revocation drops the grant's ready items, like the binding-mismatch
@@ -2383,8 +2396,7 @@ export class ScrubService implements ScrubVerbs {
 				items: g.items.map((i) => (i.status === "ready" ? { ...i, status: "dropped" as const, reason: "revoked" } : i))
 			};
 		});
-		if (revoked.length > 0) this.store.write({ ...fresh, grants });
-		return revoked;
+		return { grants, revoked };
 	}
 
 	/**
@@ -4401,20 +4413,25 @@ export class ScrubService implements ScrubVerbs {
 	}
 
 	/**
-	 * The save of what GitHub answered: the section gets a fresh read. A save refused because the file changed or the
-	 * lock was busy runs the section once more, with all its checks. `did` says what GitHub did, if it did something.
+	 * The save of what GitHub answered: the section gets a fresh read. A save refused because of another writer runs
+	 * the section once more, with all its checks, under the lock, so it waits for that writer. `did` says what GitHub
+	 * did, if it did something; `warn` what must not be done for the record's sake.
 	 */
-	private savingAnswer<T>(did: string, section: (state: ScrubState) => T, read = (): ScrubState => this.mustRead()): Promise<T> {
+	private savingAnswer<T>(
+		did: string,
+		section: (state: ScrubState) => T,
+		{ read = (): ScrubState => this.mustRead(), warn = "" } = {}
+	): Promise<T> {
 		return this.store.run(() => {
 			try {
 				try {
 					return section(read());
 				} catch (err) {
 					if (!saveRefused(err)) throw err;
-					return section(read());
+					return lockedState(this.store.path, 500, () => section(read()));
 				}
 			} catch (err) {
-				if (did && err instanceof Error) err.message = `${did} — this is not recorded: ${err.message}`;
+				if (err instanceof Error) err.message = unsavedWords(err.message, did, warn);
 				throw err;
 			}
 		});
@@ -4426,10 +4443,13 @@ export class ScrubService implements ScrubVerbs {
 	 */
 	private async savingAfter(section: (state: ScrubState) => string, unsaved: (why: string) => string): Promise<string> {
 		try {
-			return await this.savingAnswer("", section, () => {
-				const read = this.store.read();
-				if (!read.ok) throw new Error(read.busy !== undefined ? busyReading(read.busy) : (read.gone ?? "the state file is unreadable"));
-				return read.state;
+			return await this.savingAnswer("", section, {
+				read: () => {
+					const read = this.store.read();
+					if (read.ok) return read.state;
+					const why = read.busy !== undefined ? busyReading(read.busy) : (read.gone ?? "the state file is unreadable");
+					throw unreadRefusal(read, new Error(why));
+				}
 			});
 		} catch (err) {
 			return unsaved(errMessage(err));
@@ -5951,8 +5971,7 @@ export class ScrubService implements ScrubVerbs {
 						context
 					);
 				// 404 and absent: the delete landed — record confirmed (and the phase) without deleting again.
-				await this.store.run(() => {
-					const state = this.mustRead();
+				await this.savingAnswer("", (state) => {
 					const scrub2 = state.scrubs[scrub.scrubId];
 					if (!scrub2)
 						throw new ScrubRefusal("the scrub's record vanished while the section ran — refusing fail closed", {
@@ -6736,14 +6755,14 @@ export class ScrubService implements ScrubVerbs {
 			else this.requireCreateSection(scope2, sectionContextOf(context, scope2), pre, "halt");
 			// M1: the halt lands through applyHalt — the primary slot first, later ones
 			// accumulated — never a direct write that clobbers haltMore.
+			// A PC halt (design §4c, §3c): every live grant of this scrub is revoked at the
+			// moment the halt is recorded, in the same write.
+			const { grants } = this.endedGrants(state, scope2.scrub.scrubId, "halt");
 			this.writeChain(
-				state,
+				{ ...state, grants },
 				scope2.scrub.scrubId,
 				this.applyHalt(scope2.chain, { at: iso(this.now()), reason: `${why} (${label})`, kind: "squat", label })
 			);
-			// A PC halt (design §4c, §3c): every live grant of this scrub is revoked at the
-			// moment the halt is recorded, not at the next draw.
-			this.revokeScrubGrants(scope2.scrub.scrubId, "halt");
 		});
 		// The recovery differs by label (round-5 M1): a squatter halt needs a human to
 		// remove the repo at the name; a quieting halt's repo IS the broker's own proven
@@ -7015,7 +7034,7 @@ export class ScrubService implements ScrubVerbs {
 			throw err;
 		}
 		let nextPhase: ChainPhase = phase;
-		await this.savingAnswer(`the restore wrote its settings to ${scope.chain.oldName}`, (state) => {
+		await this.savingAnswer(`the restore ran on ${scope.chain.oldName}`, (state) => {
 			const scope2 = this.resolveSentScope(state, action, scope);
 			const result = this.recordRestoreResult(state, scope2, applied, failed, (line) =>
 				this.manualLine(scope.scrub.scrubId, scope.chain.oldName, line)
@@ -8079,7 +8098,8 @@ export class ScrubService implements ScrubVerbs {
 				if (isOnboarding && explicitFalse)
 					onboarding = { workflow: entry.workflow, repo: targetRepo, runId, bound, dispatchedAt: iso(this.now()) };
 				this.writeChain(state, scope2.scrub.scrubId, { ...chain, dispatches, ...(onboarding !== chain.onboarding ? { onboarding } : {}) });
-			}
+			},
+			{ warn: "The workflow was started: don't send it again just for the record." }
 		);
 		return {
 			result: { entry: entryName, repo: targetRepo, ref, runId, bound, ...(isOnboarding && explicitFalse ? { onboarding: true } : {}) },
@@ -8604,12 +8624,12 @@ export class ScrubService implements ScrubVerbs {
 			const scope2 = this.resolveSentScope(state, action, scope);
 			const sectionContext: ScrubAudit = { ...context, scrubId: scope2.scrub.scrubId };
 			this.requireToken(scope2, tokenHash, sectionContext);
-			this.writeChain(state, scope2.scrub.scrubId, { ...this.applyHalt(scope2.chain, halt), claim: null });
 			// A PC halt (design §4c, §3c): the create's provenance is in question — every
-			// live grant of this scrub is revoked at the moment the halt is recorded, not
-			// at the next draw.
-			if (halt.label === "create-unproven" || halt.label === "create-squatted" || halt.label === "create-quieting")
-				this.revokeScrubGrants(scope2.scrub.scrubId, "halt");
+			// live grant of this scrub is revoked at the moment the halt is recorded, in the
+			// same write.
+			const pc = halt.label === "create-unproven" || halt.label === "create-squatted" || halt.label === "create-quieting";
+			const grants = pc ? this.endedGrants(state, scope2.scrub.scrubId, "halt").grants : state.grants;
+			this.writeChain({ ...state, grants }, scope2.scrub.scrubId, { ...this.applyHalt(scope2.chain, halt), claim: null });
 		});
 		throw new ScrubRefusal(
 			`${why} The chain is halted; the recovery is root's "sudo gh-broker scrub resume ${scope.chain.oldName} --accept-shift"`,
