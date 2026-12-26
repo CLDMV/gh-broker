@@ -129,6 +129,10 @@ function harness(state: ScrubState, over: Record<string, unknown> = {}) {
 		holdingMarkerWrite: async () => {},
 		audit: vi.fn(),
 		identity,
+		holdingRepoId: async () => 22,
+		issueNodeById: async (id: string) => ({ nodeId: id, number: 4, repoDatabaseId: 11 }),
+		issueOrigin: async (id: string) => ({ nodeId: id, number: 1, repoDatabaseId: 22, createdAt: iso(T0), from: [11] }),
+		holdingIssuesAt: async () => [{ nodeId: "node-77", number: 4, from: [11] }],
 		...over
 	});
 	const bytes = (): string => readFileSync(statePath, "utf8");
@@ -247,7 +251,7 @@ describe("the documented forms still run", () => {
 	});
 
 	it("resolve <chain> <record> --adopted <node id>", async () => {
-		const h = harness(full());
+		const h = harness(full(), { issueNodeById: async () => undefined });
 		expect(await runCli(["scrub", "resolve", REPO, "node-9", "--adopted", "node-77"], h.d)).toBe(0);
 		expect(Object.keys(read(h).scrubs["scrub-1"]!.chains[0]!.movedOut)).toEqual(["node-77"]);
 	});
@@ -281,7 +285,7 @@ describe("the documented forms still run", () => {
 			{ item: "TOKEN_A", reason: "owner confirmed", by: "root" }
 		]);
 
-		const a = harness(full());
+		const a = harness(full(), { issueNodeById: async () => undefined });
 		expect(await runCli(["scrub", "resolve", "--adopted", "node-77", REPO, "node-9"], a.d)).toBe(0);
 		expect(Object.keys(read(a).scrubs["scrub-1"]!.chains[0]!.movedOut)).toEqual(["node-77"]);
 
