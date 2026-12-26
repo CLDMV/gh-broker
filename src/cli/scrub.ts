@@ -34,8 +34,16 @@ import { archiveFileName, type ScrubFileReading } from "../scrub/store.ts";
 export { appendManualLine };
 import { scrubStatePath } from "../scrub/paths.ts";
 import { dirname, join } from "node:path";
-import { closeOpenSessions, issuesInHolding, pendingAt, retireWay, recordedNodes, strandedChain } from "../scrub/reservations.ts";
-import { sourcePlace, theTransferred, type ListedIssue, type ScrubGithub } from "../scrub/github.ts";
+import {
+	closeOpenSessions,
+	issuesInHolding,
+	pendingAt,
+	retireWay,
+	recordedNodes,
+	strandedChain,
+	withoutDeleteApprovals
+} from "../scrub/reservations.ts";
+import { couldBeFrom, sourcePlace, theTransferred, type ListedIssue, type ScrubGithub } from "../scrub/github.ts";
 import { secondOf } from "../scrub/narrow.ts";
 import { type ArchiveIdentity } from "../scrub/types.ts";
 import type { HoldingMarker } from "../core/verbs/scrub/holding-lock.ts";
@@ -80,9 +88,9 @@ const COMMAND_FORMS: Record<string, { words: number; values: string[]; switches:
 	},
 	resolve: {
 		words: 2,
-		values: ["--adopted"],
+		values: ["--adopted", "--reason"],
 		switches: ["--not-transferred"],
-		usage: "resolve <chain> <record> --adopted <node id> | --not-transferred   (or: resolve <chain> claim)",
+		usage: "resolve <chain> <record> --adopted <node id> [--reason <text>] | --not-transferred   (or: resolve <chain> claim)",
 		summary: "Settle a pending transfer record; `resolve <chain> claim` clears a wedging claim."
 	},
 	waive: {
@@ -376,8 +384,12 @@ async function resolve(rest: string[], config: ConfigLayer, d: ScrubDeps): Promi
 			"name the chain and the record, and one outcome: sudo gh-broker scrub resolve <chain> <record> --adopted <node id> | --not-transferred (or `resolve <chain> claim` to clear a wedging claim)"
 		);
 	if (adopted && notTransferred) throw new Error("give one outcome: --adopted <node id> or --not-transferred");
-	if (record === "claim" && (adopted || notTransferred))
+	const reason = args.values["--reason"];
+	if (record === "claim" && (adopted || notTransferred || reason !== undefined))
 		throw new Error("`resolve <chain> claim` clears a claim and takes no outcome flag: drop --adopted / --not-transferred");
+	if (notTransferred && reason !== undefined) throw new Error("--not-transferred takes no --reason: GitHub has to show it");
+	if (reason !== undefined && reason.length > ROOT_REASON_MAX)
+		throw new Error(`a reason is at most ${ROOT_REASON_MAX} characters (this one has ${reason.length})`);
 	const read = unfinishedChain(config, d, chainName);
 	const { scrub, chain } = read;
 	if (record === "claim") {
@@ -400,20 +412,65 @@ async function resolve(rest: string[], config: ConfigLayer, d: ScrubDeps): Promi
 	if (!pending) throw new Error(`no pending transfer record "pending:${record}" at ${chainName}`);
 	// Root's word isn't enough: GitHub is asked first, and a read that fails or settles nothing refuses with the store
 	// untouched. `seen` was taken before the reads, so a change meanwhile stops the save.
-	if (adopted) await proveAdopted(d, read.state, { scrub, chain }, record, adopted, pending);
-	else await proveNotTransferred(d, chain, record, pending);
 	const movedOut = { ...chain.movedOut };
 	delete movedOut[key];
-	if (adopted) movedOut[adopted] = { originalNumber: pending.originalNumber, resolution: "in-holding", createdAt: pending.createdAt ?? "" };
-	saveChain(
+	if (adopted === undefined) {
+		await proveNotTransferred(d, chain, record, pending);
+		saveChain(
+			config,
+			d,
+			read,
+			{ ...chain, movedOut },
+			`${chain.oldName}: transfer record for issue #${pending.originalNumber} resolved as never transferred`
+		);
+		d.log(`resolved ${key} at ${chainName} as never transferred.`);
+		return 0;
+	}
+	const found = await proveAdopted(d, config, read.state, { scrub, chain }, record, adopted, pending, reason !== undefined);
+	movedOut[adopted] = {
+		originalNumber: pending.originalNumber,
+		resolution: "in-holding",
+		createdAt: reason === undefined ? (pending.createdAt ?? "") : found.createdAt
+	};
+	if (reason === undefined) {
+		saveChain(
+			config,
+			d,
+			read,
+			{ ...chain, movedOut },
+			`${chain.oldName}: transfer record for issue #${pending.originalNumber} resolved as adopted (node ${adopted})`
+		);
+		d.log(`resolved ${key} at ${chainName} as in-holding under ${adopted}.`);
+		return 0;
+	}
+	const { number: holding, unchecked } = found;
+	const word = { number: pending.originalNumber, node: record, adopted, holding, at: new Date(d.now()).toISOString(), reason, unchecked };
+	saveRootRecord(
 		config,
 		d,
 		read,
-		{ ...chain, movedOut },
-		`${chain.oldName}: transfer record for issue #${pending.originalNumber} resolved ${adopted ? `as adopted (node ${adopted})` : "as never transferred"}`
+		{ ...chain, movedOut, confirmed: [...(chain.confirmed ?? []), word] },
+		`${chain.oldName}: issue #${pending.originalNumber} is recorded as matched by hand to holding issue #${holding} by root: ${reason}`
 	);
-	d.log(`resolved ${key} at ${chainName}${adopted ? ` as in-holding under ${adopted}` : " as never transferred"}.`);
+	d.log(`resolved ${key} at ${chainName} as in-holding under ${adopted}, on your word.`);
 	return 0;
+}
+
+/** The longest reason root may record: it is shown whole in a delete's approval. */
+const ROOT_REASON_MAX = 300;
+
+/** {@link saveChain} for a record root makes on its own word, which also ends the delete approvals of the repo. */
+function saveRootRecord(config: ConfigLayer, d: ScrubDeps, read: ChainRead, after: ChainRecord, line: string): void {
+	const now = d.now();
+	const next = withoutDeleteApprovals(withChain(read, after), read.chain, now, cooldownMs(config, now));
+	saveWithLine(d, config, read.path, next, read.seen, line);
+}
+
+/** An issue of a listing, as a link with what is known about where it came from. */
+function candidate(repo: string | undefined, issue: ListedIssue): string {
+	const link = repo ? `https://github.com/${repo}/issues/${issue.number}` : `#${issue.number} in the holding repo`;
+	const source = issue.from.includes(null) ? "a source GitHub hides" : "moved from the other repo";
+	return `#${issue.number} ${link} (node ${issue.nodeId}, ${source})`;
 }
 
 type PendingRecord = ChainRecord["movedOut"][string];
@@ -441,22 +498,31 @@ function renumbered(chain: ChainRecord, record: string, found: number, recorded:
 }
 
 /** `resolve --adopted <node id>`: the named issue must be in the holding repo, carry the record's creation time and a
- * transfer from the chain's old repo, be on no chain's record, and be the only one that could be it. */
+ * transfer from the chain's old repo, be on no chain's record, and be the only one that could be it. With root's reason,
+ * what GitHub can't answer (a missing or other creation time, a rival, a hidden source, the listing's page cap) is
+ * reported as unchecked in place of a refusal. */
 async function proveAdopted(
 	d: ScrubDeps,
+	config: ConfigLayer,
 	state: ScrubState,
 	scope: { scrub: { scrubId: string }; chain: ChainRecord },
 	record: string,
 	adopted: string,
-	pending: PendingRecord
-): Promise<void> {
+	pending: PendingRecord,
+	reasoned: boolean
+): Promise<{ number: number; createdAt: string; unchecked: string[] }> {
 	const { chain } = scope;
-	const createdAt =
-		pending.createdAt ||
-		refuse(
-			`the pending record for node ${record} holds no creation time, so nothing can prove where ${adopted} came from`,
-			retireWay(chain)
-		);
+	const unchecked: string[] = [];
+	const unsure = (why: string, after = retireWay(chain)): void => {
+		if (reasoned) unchecked.push(why);
+		else
+			refuse(
+				why,
+				`${after}. If you know it is this issue: sudo gh-broker scrub resolve ${shellQuote(chain.oldName)} ${shellQuote(record)} --adopted ${shellQuote(adopted)} --reason <text>`
+			);
+	};
+	const { createdAt } = pending;
+	if (!createdAt) unsure(`the pending record for node ${record} holds no creation time, so nothing can prove where ${adopted} came from`);
 	const recorded = recordedNodes(state);
 	if (recorded.has(adopted)) refuse(`node ${adopted} is already recorded in the scrub store`);
 	const holdingId = (await readFor("read the holding repo", () => d.holdingRepoId())) ?? refuse("the holding repo does not resolve");
@@ -471,26 +537,37 @@ async function proveAdopted(
 	const node =
 		(await readFor(`read node ${adopted}`, () => d.issueOrigin(adopted))) ?? refuse(`node ${adopted} is not an issue GitHub can find`);
 	if (node.repoDatabaseId !== holdingId) refuse(`node ${adopted} is in repo id ${node.repoDatabaseId}, not in the holding repo`);
-	if (secondOf(node.createdAt, "its creation time") !== secondOf(createdAt, "the recorded creation time"))
-		refuse(`node ${adopted} was created at ${node.createdAt}, not at the recorded ${createdAt}`);
+	if (createdAt && secondOf(node.createdAt, "its creation time") !== secondOf(createdAt, "the recorded creation time"))
+		unsure(`node ${adopted} was created at ${node.createdAt}, not at the recorded ${createdAt}`, "");
 	if (!node.from.includes(chain.oldId)) {
-		const hidden = node.from.includes(null);
-		refuse(
-			`node ${adopted} has no transfer from ${chain.oldName} (repo id ${chain.oldId})${hidden ? " (GitHub hides the source of one of its transfers)" : ""}`,
-			hidden ? retireWay(chain) : ""
-		);
+		const why = `node ${adopted} has no transfer from ${chain.oldName} (repo id ${chain.oldId})`;
+		if (!node.from.includes(null)) refuse(why);
+		unsure(`${why} (GitHub hides the source of one of its transfers)`);
 	}
+	const found = { number: node.number, createdAt: node.createdAt, unchecked };
+	if (!createdAt) return found;
 	// The history names the old repo here; a record of any other repo it names could be this issue's as well.
 	const rivals = pendingAt(state, scope, createdAt, [`pending:${record}`], node.from);
-	if (rivals.length > 0) refuse(`another pending record (${rivals.join(", ")}) of that second fits ${adopted} as well`, retireWay(chain));
-	const listed = await readFor("list the holding issues of that second", () => d.holdingIssuesAt(holdingId, createdAt));
-	let found: ListedIssue | undefined;
+	if (rivals.length > 0) unsure(`another pending record (${rivals.join(", ")}) of that second fits ${adopted} as well`);
+	let listed: ListedIssue[];
 	try {
-		found = theTransferred(listed, chain.oldId, recorded);
+		listed = await d.holdingIssuesAt(holdingId, createdAt);
 	} catch (err) {
-		refuse(errMessage(err), retireWay(chain));
+		const why = `could not list the holding issues of that second (${errMessage(err)})`;
+		if (!(err instanceof Error && "pageCap" in err)) refuse(why);
+		unsure(why);
+		return found;
 	}
-	if (found?.nodeId !== adopted) refuse(`node ${adopted} is not among the holding repo's issues of that second`);
+	let fit: ListedIssue | undefined;
+	try {
+		fit = theTransferred(listed, chain.oldId, recorded);
+	} catch (err) {
+		const links = couldBeFrom(listed, chain.oldId, recorded).map((i) => candidate(config.scrub?.holdingRepo, i));
+		unsure(`${errMessage(err)}: ${links.join("; ")}`);
+		return found;
+	}
+	if (fit?.nodeId !== adopted) unsure(`node ${adopted} is not among the holding repo's issues of that second`, "");
+	return found;
 }
 
 /** `resolve --not-transferred`: the source node (the record's key) must still be the recorded issue of the old repo. */

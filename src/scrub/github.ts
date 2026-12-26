@@ -1422,7 +1422,10 @@ async function issuesAtOf(
 			throw new Error(`the issue list of ${owner}/${repo} could not be followed (no end cursor), so the search is incomplete`);
 		cursor = endCursor;
 	}
-	throw new Error(`${owner}/${repo} has more than ${ADOPTION_PAGES * 100} issues as new as that second: the search hit its page cap`);
+	throw Object.assign(
+		new Error(`${owner}/${repo} has more than ${ADOPTION_PAGES * 100} issues as new as that second: the search hit its page cap`),
+		{ pageCap: true }
+	);
 }
 
 type SourceNode = NonNullable<Awaited<ReturnType<ScrubGithub["issueNodeById"]>>>;
