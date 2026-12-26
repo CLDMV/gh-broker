@@ -19,12 +19,12 @@
  */
 
 import { describe, it, expect, vi, beforeEach, afterEach, afterAll } from "vitest";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { createScrub } from "../src/scrub/setup.ts";
 import { ScrubService } from "../src/scrub/service.ts";
 import { ScrubStore, readScrubFile } from "../src/scrub/store.ts";
-import { writeScrubFile } from "../src/cli/scrub.ts";
+import { scrubCommand, writeScrubFile } from "../src/cli/scrub.ts";
 import { hashToken } from "../src/scrub/reservations.ts";
 import { emptyScrubState, type ScrubState } from "../src/scrub/types.ts";
 import type { ScrubGithub } from "../src/scrub/github.ts";
@@ -199,6 +199,9 @@ describe("an id check that failed at start", () => {
 		expect(w.checks()).toBe(before + 1);
 		expect(w.started).toHaveBeenCalledTimes(1);
 		await expect(call(w.wiring)).resolves.toMatchObject({ chains: [] });
+		await vi.advanceTimersByTimeAsync(120 * MIN);
+		expect(w.checks()).toBe(before + 1);
+		expect(w.started).toHaveBeenCalledTimes(1);
 	});
 
 	it("says that a changed config or credential still needs a restart", async () => {
@@ -277,6 +280,31 @@ describe("a state file that couldn't be used at start", () => {
 		expect(w.revoked()).toBeUndefined();
 		await call(wiring);
 		expect(w.revoked()).toBe("connection");
+	});
+});
+
+describe("root's reset and import", () => {
+	it("say that the running broker picks the file up", async () => {
+		const w = world();
+		const from = join(mkdtempSync(join(ROOT, "from-")), "scrub-state.json");
+		writeScrubFile(from, emptyScrubState(Date.now()), OWNER);
+		const logs: string[] = [];
+		const deps = {
+			log: (line: string) => logs.push(line),
+			error: () => {},
+			now: () => Date.now(),
+			rename: renameSync,
+			readStore: (p: string) => readScrubFile(p),
+			writeStore: (p: string, state: ScrubState) => writeScrubFile(p, state, OWNER)
+		};
+		for (const [command, rest] of [
+			["import", [from]],
+			["reset", []]
+		] as Array<[string, string[]]>) {
+			logs.length = 0;
+			await scrubCommand(command, rest, w.config, deps as never);
+			expect(logs.join("\n")).toContain("The running broker picks this up on the next call; no restart is needed.");
+		}
 	});
 });
 
