@@ -9445,11 +9445,18 @@ export class ScrubService implements ScrubVerbs {
 		}
 		// The archive write runs under the store mutex, so two holding_deletes of one chain
 		// cannot interleave their file writes.
+		let busy = false;
 		const saving = this.store.run(() => {
 			// Not `mustRead`: its refusal would keep the op counted, and nothing has been deleted yet.
 			const read = this.store.read();
-			if (!read.ok) throw new Error(unusableState(read, "unsent"));
-			this.resolveStartedScope(read.state, caller, action, scope, "The original was read; nothing was deleted.");
+			if (!read.ok) {
+				busy = read.busy !== undefined;
+				throw new Error(unusableState(read, "unsent"));
+			}
+			// A halted chain gets nothing back until root settles it.
+			const live = this.startedChain(read.state, scope)?.chain;
+			const kept = live && this.isHalted(live) ? " The op stays counted." : "";
+			this.resolveStartedScope(read.state, caller, action, scope, `The original was read; nothing was deleted.${kept}`);
 			this.store.appendArchive(
 				scope.chain.oldName,
 				{
@@ -9470,7 +9477,8 @@ export class ScrubService implements ScrubVerbs {
 		await saving.catch(async (err) => {
 			if (err instanceof ScrubRefusal) throw err;
 			const refund = await this.refundBudget(scope, spentSession, "holdingDeletes");
-			throw new ScrubRefusal(`${errMessage(err)} — the original issue was not touched, and ${refund}`, { scrub: context });
+			const again = busy && refund === "the op is refunded" ? "; try again" : "";
+			throw new ScrubRefusal(`${errMessage(err)} — the original issue was not touched, and ${refund}${again}`, { scrub: context });
 		});
 		// The crash point: the archive is written, the delete has not run.
 		await crashPoint("holding-archived");

@@ -17,6 +17,7 @@
 
 import { afterAll, describe, expect, it, vi } from "vitest";
 import { writeFileSync } from "node:fs";
+import { writeScrubFile } from "../src/cli/scrub.ts";
 import { ScrubService } from "../src/scrub/service.ts";
 import { harness, chainFixture, cleanHarnessDirs, T0, iso, READ_SET } from "./scrub-batch-harness.mts";
 
@@ -93,7 +94,7 @@ describe("holding_delete when the state can't be read before the archive is save
 	it("gives the op back after a read that failed once", async () => {
 		const h = holding((at) => void vi.spyOn(at.store, "read").mockReturnValueOnce(BUSY));
 		const save = vi.spyOn(h.store, "appendArchive");
-		await expect(h.remove()).rejects.toThrow(new RegExp(`^${UNREAD} — ${KEPT}the op is refunded$`));
+		await expect(h.remove()).rejects.toThrow(new RegExp(`^${UNREAD} — ${KEPT}the op is refunded; try again$`));
 		expect(h.left()).toBe(5);
 		expect(save).not.toHaveBeenCalled();
 		expect(h.deleteIssue).not.toHaveBeenCalled();
@@ -104,6 +105,22 @@ describe("holding_delete when the state can't be read before the archive is save
 		const why = "\\(its state file could not be read just now \\(EIO\\)\\)";
 		await expect(h.remove()).rejects.toThrow(
 			new RegExp(`^${UNREAD} — ${KEPT}the refund could not be saved ${why}, so the op stays counted$`)
+		);
+		expect(h.left()).toBe(4);
+		expect(h.deleteIssue).not.toHaveBeenCalled();
+	});
+
+	it("says the op stays counted when the chain was halted meanwhile", async () => {
+		const h = holding((at) => {
+			const state = at.readState();
+			const scrub = state.scrubs["scrub-1"]!;
+			const halt = { at: iso(T0), reason: "a foreign issue", kind: "foreign" as const };
+			const chains = scrub.chains.map((c) => ({ ...c, halt }));
+			const owner = { uid: process.getuid?.() ?? 0, gid: process.getgid?.() ?? 0 };
+			writeScrubFile(at.statePath, { ...state, scrubs: { "scrub-1": { ...scrub, chains } } }, owner);
+		});
+		await expect(h.remove()).rejects.toThrow(
+			/^the chain is halted: a foreign issue — nothing was saved here\. The original was read; nothing was deleted\. The op stays counted\.$/
 		);
 		expect(h.left()).toBe(4);
 		expect(h.deleteIssue).not.toHaveBeenCalled();
