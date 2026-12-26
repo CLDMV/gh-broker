@@ -25,7 +25,15 @@ import { createHash } from "node:crypto";
 import { STEP_SECONDS } from "@cldmv/lib-otp";
 import { SCRUB_DEFAULTS } from "../core/config.ts";
 import { PACKAGE_NAME_MAX } from "../core/verbs/npm-registry.ts";
-import type { ChainRecord, DestructionSet, ScrubState, ScrubReservation, SessionRecord } from "./types.ts";
+import type {
+	BatchGrantRecord,
+	BatchRevocation,
+	ChainRecord,
+	DestructionSet,
+	ScrubState,
+	ScrubReservation,
+	SessionRecord
+} from "./types.ts";
 import { keysOf } from "./narrow.ts";
 import { escapeText } from "../escape-text.ts";
 
@@ -116,6 +124,16 @@ export function liveShares(state: ScrubState, now: number, cap: number, exclude?
 	return shares;
 }
 
+/** A finished or aborted chain: nothing more happens on it. */
+export function chainOver(chain: ChainRecord): boolean {
+	return chain.phase === "finished" || chain.phase === "aborted";
+}
+
+/** End every grant that isn't revoked yet. Expired ones too: with the clock ahead a live one looks expired. */
+export function endGrants(grants: BatchGrantRecord[], revoked: BatchRevocation): BatchGrantRecord[] {
+	return grants.map((g) => (g.revoked === undefined ? { ...g, revoked } : g));
+}
+
 /** Close a chain's open sessions (design #291 §3): an aborted or finished chain's
  * sessions stop being live, freeing their share of the cap for the next chain. The
  * caller stamps them with the moment the chain reached its terminal state. */
@@ -142,7 +160,7 @@ export function ackCovers(ack: ChainRecord["npmAck"], live: { provenance: boolea
  */
 export function remainingReservations(chain: ChainRecord | undefined, live?: { provenance: boolean; packages: string[] } | null): number {
 	if (!chain) return 2;
-	if (chain.phase === "finished" || chain.phase === "aborted") return 0;
+	if (chainOver(chain)) return 0;
 	let n = 0;
 	if (chain.delete.confirmed === null) n++;
 	// An ack that leaves out a package the registry shows now is renewed, so it still needs its reservation. With no
@@ -203,7 +221,7 @@ export function sessionIsLive(chain: ChainRecord, session: SessionRecord, state:
 	// A session on a terminal chain is history (round-5 H1): a retired or finished chain's
 	// sessions hold no share, block no action, and never make a second cycle's chain the
 	// second live one.
-	if (chain.phase === "finished" || chain.phase === "aborted") return false;
+	if (chainOver(chain)) return false;
 	return sessionLiveUntil(chain, session, state) > now;
 }
 

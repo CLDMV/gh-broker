@@ -36,8 +36,7 @@ import { ScrubService, type ScrubServiceOptions } from "./service.ts";
 import { ScrubStore } from "./store.ts";
 import { scrubStatePath } from "./paths.ts";
 import type { ScrubGithub } from "./github.ts";
-import { grantLive, scrubLimits } from "./reservations.ts";
-import { effectiveNow } from "./types.ts";
+import { endGrants, scrubLimits } from "./reservations.ts";
 import { errMessage } from "./narrow.ts";
 
 /**
@@ -186,8 +185,7 @@ export async function createScrub(
 			const read = store.read();
 			if (!read.ok) return read;
 			if (oldGrants) {
-				const now = effectiveNow(read.state, Date.now());
-				const grants = read.state.grants.map((g) => (grantLive(g, now) ? { ...g, revoked: "connection" as const } : g));
+				const grants = endGrants(read.state.grants, "connection");
 				if (grants.some((g, i) => g !== read.state.grants[i])) store.write({ ...read.state, grants });
 				oldGrants = false;
 			}
@@ -205,6 +203,7 @@ export async function createScrub(
 			checkedAt = Date.now();
 			if (!state) {
 				clearTimeout(timer);
+				if (wait > ID_RETRY_MS) console.error("gh-broker: scrub: the repo ids and the login resolved on a new try; scrub is available");
 				service.start();
 			} else if (!timer) {
 				timer = setTimeout(() => {

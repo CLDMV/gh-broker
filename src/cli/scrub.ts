@@ -29,12 +29,12 @@ import { fileSignature, writeFileAtomic, type AtomicWriteIo } from "./otp.ts";
 import { appendManualLine, manualEntry } from "../append-owned.ts";
 import { cleanHaltText, escapeText } from "../escape-text.ts";
 import { readdirSync } from "node:fs";
-import { archiveFileName, type ScrubFileReading } from "../scrub/store.ts";
+import { archiveFileName, asideFiles, asidePath, type ScrubFileReading } from "../scrub/store.ts";
 
 export { appendManualLine };
 import { scrubStatePath } from "../scrub/paths.ts";
 import { dirname, join } from "node:path";
-import { closeOpenSessions } from "../scrub/reservations.ts";
+import { chainOver, closeOpenSessions, endGrants } from "../scrub/reservations.ts";
 import { asRecord, type ArchiveIdentity, type ChainPhase } from "../scrub/types.ts";
 import type { HoldingMarker } from "../core/verbs/scrub/holding-lock.ts";
 import { errMessage, errnoCode, errStatus, isChainArchive } from "../scrub/narrow.ts";
@@ -488,7 +488,8 @@ export async function lockClearCommand(rest: string[], config: ConfigLayer, d: S
 	const path = scrubStatePath(config);
 	const seen = fileSignature(path);
 	const reading = d.readStore(path);
-	if (reading.status === "corrupt") throw new Error(`no readable scrub state at ${path}`);
+	if (reading.status === "corrupt" || reading.status === "gone")
+		throw new Error(`no readable scrub state at ${path}${reading.status === "gone" ? `: ${reading.why}` : ""}`);
 	const scrub = reading.status === "ok" ? reading.state.scrubs[scrubId] : undefined;
 	// A first, records-shaped gate: an in-holding record IS an issue sitting in holding
 	// (`returned` ones went back to the old repo — they are not here any more).
@@ -806,11 +807,6 @@ function cooldownMs(config: ConfigLayer, now: number): number {
 	return now + seconds * 1000;
 }
 
-/** A filesystem-safe name for the moved-aside store. */
-function asidePath(path: string, now: number): string {
-	return `${path}.${new Date(now).toISOString().replace(/[:.]/g, "-")}.bak`;
-}
-
 /** The move-aside result: the path the old store took, and the signature the write may replace. */
 interface Replaced {
 	aside?: string;
@@ -832,33 +828,83 @@ function replaceStore(d: ScrubDeps, path: string, seen: string, now: number): Re
 	return { aside, expected: "missing" };
 }
 
+/** Write the new state. When that fails and there is no state file, the old one is moved back. */
+function writeReplaced(d: ScrubDeps, path: string, state: ScrubState, { aside, expected }: Replaced): void {
+	try {
+		d.writeStore(path, state, expected, aside);
+	} catch (err) {
+		if (!aside || fileSignature(path) !== "missing") throw err;
+		try {
+			d.rename(aside, path);
+		} catch (back) {
+			throw new Error(
+				`${errMessage(err)}. The previous state is at ${aside}: sudo gh-broker scrub import ${aside} (moving it back failed: ${errMessage(back)})`,
+				{ cause: back }
+			);
+		}
+		throw new Error(`${errMessage(err)}. The previous state file is back in place.`, { cause: err });
+	}
+}
+
+/** The state a reset or import replaces: the file or, when that is gone, the newest readable earlier one (`bak`). */
+interface Before {
+	state?: ScrubState;
+	bak?: string;
+	unreadable: boolean;
+}
+
+function stateBefore(d: ScrubDeps, path: string): Before {
+	const current = d.readStore(path);
+	if (current.status === "ok") return { state: current.state, unreadable: false };
+	if (current.status === "corrupt") return { unreadable: true };
+	const asides = current.status === "gone" ? asideFiles(path).reverse() : [];
+	for (const bak of asides) {
+		const reading = d.readStore(bak);
+		if (reading.status === "ok") return { state: reading.state, bak, unreadable: false };
+	}
+	return { unreadable: asides.length > 0 };
+}
+
+/** The unfinished chains the new state doesn't have, and how to get them back. */
+function reportLost(d: ScrubDeps, before: Before, next: ScrubState, aside: string | undefined): void {
+	const moved = aside ?? before.bak;
+	if (before.unreadable) {
+		d.log(
+			`the state from before can't be read, so it can't be said which unfinished scrubs are gone.${moved ? ` It is at ${moved}.` : ""}`
+		);
+		return;
+	}
+	const lost = Object.values(before.state?.scrubs ?? {}).flatMap((s) =>
+		s.chains
+			.filter((c) => !chainOver(c) && !next.scrubs[s.scrubId]?.chains.some((n) => n.oldId === c.oldId && n.nonce === c.nonce))
+			.map((c) => `not in the new state: ${c.oldName}, scrub ${s.scrubId}, phase ${c.phase}`)
+	);
+	for (const line of lost) d.log(line);
+	if (lost.length > 0) d.log(`To undo: sudo gh-broker scrub import ${moved}`);
+}
+
 /** `sudo gh-broker scrub reset`: move the current store aside, start fresh, start a cooldown. */
 function reset(config: ConfigLayer, d: ScrubDeps): number {
 	const path = scrubStatePath(config);
 	const now = d.now();
 	const seen = fileSignature(path);
-	const reading = d.readStore(path);
-	const { aside, expected } = replaceStore(d, path, seen, now);
-	if (aside) d.log(`moved the previous scrub state to ${aside}${reading.status === "corrupt" ? " (it was corrupt)" : ""}`);
-	else if (reading.status === "missing") d.log(`no scrub state file at ${path}; starting fresh`);
-	// The fresh floor never goes back: the highest wall time the old readable store carried
-	// survives a reset, so a clock that jumped back before it can't un-expire what it saw.
-	const floor = Math.max(reading.status === "ok" ? reading.state.clockFloorMs : 0, now);
+	const before = stateBefore(d, path);
+	const replaced = replaceStore(d, path, seen, now);
+	const { aside } = replaced;
+	if (aside) d.log(`moved the previous scrub state to ${aside}${before.unreadable ? " (it was corrupt)" : ""}`);
+	else d.log(`no scrub state file at ${path}; starting fresh`);
 	// The lines still queued for manual.md are not lost with the rest of the old state.
-	const queued = reading.status === "ok" ? (reading.state.manual ?? []) : [];
-	d.writeStore(
-		path,
-		{
-			...emptyScrubState(now),
-			clockFloorMs: floor,
-			cooldownUntilMs: cooldownMs(config, now),
-			...(queued.length > 0 ? { manual: queued } : {})
-		},
-		expected,
-		aside
-	);
+	const queued = before.state?.manual ?? [];
+	const next: ScrubState = {
+		...emptyScrubState(now),
+		clockFloorMs: Math.max(before.state?.clockFloorMs ?? 0, now),
+		cooldownUntilMs: cooldownMs(config, now),
+		...(queued.length > 0 ? { manual: queued } : {})
+	};
+	writeReplaced(d, path, next, replaced);
 	d.log(`scrub state reset at ${path}; a fresh cooldown is running. Every scrub reservation, chain and budget from before is gone.`);
 	d.log(PICKED_UP);
+	reportLost(d, before, next, aside);
 	return 0;
 }
 
@@ -896,40 +942,35 @@ function importStore(config: ConfigLayer, rest: string[], d: ScrubDeps): number 
 	const path = scrubStatePath(config);
 	// The store as it stood when the command started is the only thing it may replace.
 	const seen = fileSignature(path);
-	// The old readable store's floor survives the import too: neither command may lower it.
-	const current = d.readStore(path);
+	const before = stateBefore(d, path);
 	const reading = d.readStore(from);
-	if (reading.status === "missing") throw new Error(`${from} does not exist`);
+	if (reading.status === "missing" || reading.status === "gone") throw new Error(`${from} does not exist`);
 	if (reading.status === "corrupt")
 		throw new Error(`${from} is not a valid scrub state file; import refuses it (reset starts fresh instead). It is ${reading.why}.`);
-	const { aside, expected } = replaceStore(d, path, seen, now);
-	// The imported grants were bound to connections that no longer exist (design #291
-	// §3c): every live grant is revoked on import, the same way a restart ends them.
-	const importedGrants = reading.state.grants.map((g) =>
-		g.revoked === undefined && Date.parse(g.expiresAt) > now ? { ...g, revoked: "import" as const } : g
-	);
+	const replaced = replaceStore(d, path, seen, now);
+	const { aside } = replaced;
 	// The lines queued for manual.md in either file are kept, each once.
-	const queued = [...(current.status === "ok" ? (current.state.manual ?? []) : []), ...(reading.state.manual ?? [])].filter(
+	const queued = [...(before.state?.manual ?? []), ...(reading.state.manual ?? [])].filter(
 		(e, i, all) => all.findIndex((o) => o.id === e.id) === i
 	);
 	const imported: ScrubState = { ...reading.state };
 	delete imported.manual;
-	d.writeStore(
-		path,
-		{
-			...imported,
-			...(queued.length > 0 ? { manual: queued } : {}),
-			grants: importedGrants,
-			clockFloorMs: Math.max(current.status === "ok" ? current.state.clockFloorMs : 0, reading.state.clockFloorMs, now),
-			cooldownUntilMs: cooldownMs(config, now)
-		},
-		expected,
-		aside
-	);
+	// Grants were bound to connections that are gone, and the reservation's code to the moment the file was saved.
+	const next: ScrubState = {
+		...imported,
+		...(queued.length > 0 ? { manual: queued } : {}),
+		clockFloorMs: Math.max(before.state?.clockFloorMs ?? 0, reading.state.clockFloorMs, now),
+		reservation: null,
+		grants: endGrants(imported.grants, "import"),
+		cooldownUntilMs: cooldownMs(config, now)
+	};
+	writeReplaced(d, path, next, replaced);
 	d.log(
 		`imported ${from} into ${path}${aside ? ` (the previous state moved to ${aside})` : ""}; a fresh cooldown is running, so no new reservation can start until it ends.`
 	);
+	if (reading.state.reservation) d.log("the reservation in that file was dropped.");
 	d.log(PICKED_UP);
+	reportLost(d, before, next, aside);
 	if (Object.values(reading.state.scrubs).some((s) => s.holdingLock !== null))
 		d.log(
 			"This copy holds the holding lock, so SCRUB-LOCK.json in the holding repo will now follow it. Repos added since the copy was made disappear from it. Its earlier content is in the file's history there."

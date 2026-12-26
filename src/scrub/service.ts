@@ -93,7 +93,8 @@ import {
 	type ScrubLimits,
 	walkComplete,
 	ackCovers,
-	packagesLeftOut
+	packagesLeftOut,
+	chainOver
 } from "./reservations.ts";
 import { PACKAGE_NAME_MAX } from "../core/verbs/npm-registry.ts";
 import { answerStatus, errMessage, errStatus, isRecord, isRecordArray } from "./narrow.ts";
@@ -202,8 +203,12 @@ function recordItemFailure(
  * Every refusal for a state that can't be used, the guard's included. A read that failed once never advises a reset.
  * "call" is an action before anything, "run" and "drawn" a first read, "started" a call that may have done something.
  */
-function unusableState(read: { busy?: string }, at: "call" | "guard" | "run" | "drawn" | "started", path = ""): string {
+function unusableState(read: { busy?: string; gone?: string }, at: "call" | "guard" | "run" | "drawn" | "started", path = ""): string {
 	const sent = "This call's result was not saved. If it had already sent something to GitHub, that stands";
+	if (read.gone !== undefined) {
+		const why = `${at === "guard" ? "scrub guard" : "scrub is unavailable"}: ${read.gone}.`;
+		return at === "started" ? `${why} ${sent}.` : `${why} Nothing was ${at === "drawn" ? "drawn" : "run"}.`;
+	}
 	if (read.busy !== undefined) {
 		const who = at === "guard" ? "scrub guard" : at === "call" ? "scrub is unavailable" : "scrub";
 		const why = `${who}: ${busyReading(read.busy)}.`;
@@ -868,7 +873,7 @@ export class ScrubService implements ScrubVerbs {
 		const out: Array<{ scrubId: string; chain: ChainRecord }> = [];
 		for (const scrub of Object.values(state.scrubs))
 			for (const chain of scrub.chains) {
-				if (chain.phase === "finished" || chain.phase === "aborted") continue;
+				if (chainOver(chain)) continue;
 				if (chain.oldName.toLowerCase() === name || chain.oldId === repoId || (chain.newId !== null && chain.newId === repoId))
 					out.push({ scrubId: scrub.scrubId, chain });
 			}
