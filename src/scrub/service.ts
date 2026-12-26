@@ -475,14 +475,25 @@ export async function repoPrivacy(
 	}
 }
 
+/** The way on from a repo that doesn't read as private; `ways` is what to do about a public one. */
+function wayOn(privacy: Exclude<RepoPrivacy, "private">, action: string, ways: string): string {
+	return privacy === "public" ? ways : ` Read it again: run ${action} again.`;
+}
+
+/** The way on for a repo that has to be made private again before the same call. */
+function privateAgain(name: string, action: string): string {
+	return ` Make the repo private again, at the bottom of https://github.com/${name}/settings, then run ${action} again. You can make it public once every issue is back.`;
+}
+
 /** GitHub transfers no issue from a private repo to a public one. Refuses a transfer back unless the repo reads as
  * private; `ways` says what to do about a public one. */
 function refuseUnlessPrivate(privacy: RepoPrivacy, name: string, action: string, ways: string, context: ScrubAudit): void {
 	if (privacy === "private") return;
-	const why =
+	const found =
 		privacy === "public"
-			? `${name} is public, and GitHub doesn't transfer issues from a private repo to a public one. Nothing was moved back and nothing was spent.${ways}`
-			: `Can't tell whether ${name} is private (${escapeText(privacy.unread)}). Nothing was moved back and nothing was spent. Read it again: run ${action} again.`;
+			? `${name} is public, and GitHub doesn't transfer issues from a private repo to a public one`
+			: `Can't tell whether ${name} is private (${escapeText(privacy.unread)})`;
+	const why = `${found}. Nothing was moved back and nothing was spent.${wayOn(privacy, action, ways)}`;
 	throw new ScrubRefusal(why, { scrub: context });
 }
 
@@ -490,11 +501,14 @@ function refuseUnlessPrivate(privacy: RepoPrivacy, name: string, action: string,
 async function madePublic(
 	chain: Pick<ChainRecord, "oldName" | "oldId" | "newId">,
 	dest: RepoIdentity,
-	which: "recreated" | "original"
-): Promise<Error | undefined> {
-	if ((await repoPrivacy(chain, async () => dest, which)) === "private") return undefined;
+	which: "recreated" | "original",
+	action: string
+): Promise<{ error: Error; way: string } | undefined> {
+	const privacy = await repoPrivacy(chain, async () => dest, which);
+	if (privacy === "private") return undefined;
 	const why = `${dest.fullName} doesn't read as private, and GitHub doesn't transfer issues from a private repo to a public one`;
-	return Object.assign(new Error(why), { status: 422 }); // nothing was sent, so the budget goes back
+	const error = Object.assign(new Error(why), { status: 422 }); // nothing was sent, so the budget goes back
+	return { error, way: wayOn(privacy, action, privateAgain(chain.oldName, action)) };
 }
 
 /** A switch back off that failed leaves Actions on, so a waive of `actions` no longer holds, an earlier applied
@@ -6053,6 +6067,8 @@ export class ScrubService implements ScrubVerbs {
 		let gone = false;
 		/** The last read stopped it: nothing was asked of GitHub. */
 		let held = false;
+		/** What to do about it, after the refusal. */
+		let way = "";
 		try {
 			// The destination is the live repo at the chain's recorded name, its id compared
 			// (a squatter at the name has a different id; a rename follows the redirect with
@@ -6064,10 +6080,11 @@ export class ScrubService implements ScrubVerbs {
 					status: 404
 				});
 			}
-			const stop = await madePublic(scope.chain, dest, "original");
+			const stop = await madePublic(scope.chain, dest, "original", action);
 			if (stop) {
 				held = true;
-				throw stop;
+				way = `.${stop.way}`;
+				throw stop.error;
 			}
 			returned = await this.gh.transferNode(transfer.nodeId, dest.fullName);
 		} catch (err) {
@@ -6088,7 +6105,7 @@ export class ScrubService implements ScrubVerbs {
 				const unmarked = gone || held || this.isRateLimit(err) ? { retry: retryBefore } : undefined;
 				await this.refundBudget(scope, scope.session, "abortTransfers", unmarked);
 				const failure = `the transfer back of #${transfer.originalNumber} failed (${errMessage(err)}) — nothing was written, and the op is refunded`;
-				throw new ScrubRefusal(byHand ?? `${failure}${gone ? retireWay(scope.chain) : ""}`, { scrub: context });
+				throw new ScrubRefusal(byHand ?? `${failure}${gone ? retireWay(scope.chain) : ""}${way}`, { scrub: context });
 			}
 			if (byHand) throw new ScrubRefusal(byHand, { scrub: context });
 			throw err;
@@ -9229,13 +9246,7 @@ export class ScrubService implements ScrubVerbs {
 			return { result: { transferred: original, landed, adopted: true, phase }, audit: context };
 		}
 		const name = scope.chain.oldName;
-		refuseUnlessPrivate(
-			await repoPrivacy(scope.chain, async () => repo),
-			name,
-			action,
-			` Make the repo private again, at the bottom of https://github.com/${name}/settings, then run ${action} again. You can make it public once every issue is back.`,
-			context
-		);
+		refuseUnlessPrivate(await repoPrivacy(scope.chain, async () => repo), name, action, privateAgain(name, action), context);
 		// The node must live on holding (N1) — a node that moved elsewhere is refused.
 		const node = await this.readForOpen(
 			action,
@@ -9262,6 +9273,8 @@ export class ScrubService implements ScrubVerbs {
 		);
 		await this.pacer.acquire();
 		let landed: number;
+		/** What to do when the last read stopped it, after the refusal. */
+		let way = "";
 		try {
 			// The destination is the live repo at the chain's recorded name, its id compared
 			// against the proven new id (round-3 item 4).
@@ -9271,8 +9284,11 @@ export class ScrubService implements ScrubVerbs {
 				throw Object.assign(new Error(`the recreated repo (id ${newId}) is gone — the transfer back has nowhere to land`), {
 					status: 404
 				});
-			const stop = await madePublic(scope.chain, dest, "recreated");
-			if (stop) throw stop;
+			const stop = await madePublic(scope.chain, dest, "recreated", action);
+			if (stop) {
+				way = `.${stop.way}`;
+				throw stop.error;
+			}
 			const transferred = await this.gh.transferNode(sourceNodeId, dest.fullName);
 			landed = transferred.number;
 		} catch (err) {
@@ -9280,7 +9296,7 @@ export class ScrubService implements ScrubVerbs {
 				await this.releaseClaim(scope, caller, action);
 				await this.refundBudget(scope, spentSession, "transfersBack");
 				throw new ScrubRefusal(
-					`the transfer back of #${original} failed (${errMessage(err)}) — nothing was written, and the op is refunded`,
+					`the transfer back of #${original} failed (${errMessage(err)}) — nothing was written, and the op is refunded${way}`,
 					{
 						scrub: context
 					}
