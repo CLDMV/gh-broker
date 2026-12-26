@@ -208,7 +208,7 @@ describe("a protected environment of a repo that was public", () => {
 		await expect(h.call(actionArgs({ action: "finish" }))).resolves.toMatchObject({ phase: "finished" });
 		expect(h.manual()).toContain('waived environments "prod" on example-org/repo: given up because the repo stays private.');
 		const status = JSON.stringify(await h.call(actionArgs({ action: "session_status" })));
-		expect(status).toContain('"givenUpAsRepoStaysPrivate":["prod","prod/var/REGION"]');
+		expect(status).toContain('"waived":{"private":["prod","prod/var/REGION"]}');
 	});
 
 	it("names the waive of a restored environment when the repo is private again", async () => {
