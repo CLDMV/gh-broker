@@ -633,7 +633,7 @@ export function reserveResult(input: {
 	budgets?: Record<string, number>;
 	chainPhase?: string;
 	/** A further session's own text, with the chain's original repo id. */
-	further?: { oldId: number; phase: string; matter: string; rest: string[] } | undefined;
+	further?: { oldId: number; phase: string; matter: string; rest: string[]; workflows?: string[] } | undefined;
 	/** scrub.batchGrantSeconds, for the batch grant window's honest rendering. */
 	grantSeconds?: number;
 	/** The environments of one repo, by its id, that will wait for the new repo to be public. */
@@ -718,6 +718,8 @@ export function reserveResult(input: {
 	if (reservation.kind === "npm_ack") {
 		detail.packages = [...reservation.packages];
 	}
+	// The text names three workflows at most; all of them are here.
+	if (further?.workflows?.length) detail.workflows = further.workflows;
 	const off = reservation.kind === "delete" ? reservation.destructionSet.hidden?.discussions : undefined;
 	const deletion =
 		reservation.kind === "delete"
