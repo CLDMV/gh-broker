@@ -291,7 +291,7 @@ A chain can hold several halts. Each `resume` flag takes only halts of its own k
 `retire` prints the steps that apply to the chain. After the original's delete they are:
 
 1. Create the repo again under its old name, as a private repo, unless it was already recreated. GitHub doesn't transfer issues from a private repo to a public one. If the delete wasn't confirmed, or a create got no answer, do this only when the repo's page shows "not found".
-2. Open the holding repo's issues, oldest first, and take only those whose timeline says they were transferred from this repo. Move each with "Transfer issue". An issue gets the next free number, so numbers only match where nothing is missing before them. Never move an original that was already rebuilt: compare it with its copy, then delete it in the holding repo by hand. After a rebuild with no answer, look for the copy first.
+2. Open the holding repo's issues, oldest first, and take only those whose timeline says they were transferred from this repo. Move each with "Transfer issue". An issue gets the next free number, so numbers only match where nothing is missing before them. While its copy exists, don't move an original that was already rebuilt: compare the two, then delete the original in the holding repo by hand. If the copy is gone, move the original instead. After a rebuild with no answer, look for the copy first.
 3. Restore the settings by hand, from `sudo gh-broker scrub show-snapshot <chain>`.
 4. When the holding repo is empty and no other repo of this scrub is unfinished: `sudo gh-broker scrub lock-clear <scrubId>`, if the lock is still held. A new scrub can open after that.
 
