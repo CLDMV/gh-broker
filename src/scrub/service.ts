@@ -3515,7 +3515,7 @@ export class ScrubService implements ScrubVerbs {
 			if (this.isHalted(chain2)) return refuseSave(`the chain is halted: ${this.haltReason(chain2)} — the attempted write refuses`);
 			if (this.createUnprovenWindow(chain2))
 				return refuseSave("the chain is in the PC window (create attempted, not proven) — the attempted write refuses");
-			const waiting = moveWaits(chain2, "repo", this.now(), "Nothing was deleted.");
+			const waiting = moveWaits(chain2, "repo", this.now(), single ? "Reserve the delete again then" : "Nothing was deleted.");
 			if (waiting) return refuseSave(waiting);
 			const unresolved = Object.keys(chain2.movedOut).filter((k) => k.startsWith("pending:"));
 			if (unresolved.length > 0)
@@ -6716,7 +6716,7 @@ export class ScrubService implements ScrubVerbs {
 		if (deletePhase !== undefined) return refuse(deletePhase);
 		if (chain.delete.confirmed !== null) return refuse("the delete is already confirmed");
 		if (chain.snapshot === null) return refuse("the chain has no snapshot — the delete refuses without it");
-		const waiting = moveWaits(chain, "repo", this.now(), "Nothing was deleted.");
+		const waiting = moveWaits(chain, "repo", this.now(), "Nothing was deleted. Reserve the delete again then.");
 		if (waiting) return refuse(waiting);
 		// An unresolved transfer record means an issue may be sitting in holding with no
 		// recorded node id — the delete would strand it there. The adoption (any
