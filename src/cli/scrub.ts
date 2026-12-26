@@ -468,8 +468,6 @@ async function proveAdopted(
 		);
 	const recorded = recordedNodes(state);
 	if (recorded.has(adopted)) refuse(`node ${adopted} is already recorded in the scrub store`);
-	const rivals = pendingAt(state, createdAt, [`pending:${record}`], chain.oldId);
-	if (rivals.length > 0) refuse(`another pending record (${rivals.join(", ")}) of that second fits ${adopted} as well`, retireWay(chain));
 	const holdingId = (await readFor("read the holding repo", () => d.holdingRepoId())) ?? refuse("the holding repo does not resolve");
 	const source = await readFor(`read node ${record}`, () => d.issueNodeById(record));
 	const place = await sourcePlace(source, { oldId: chain.oldId, number: pending.originalNumber }, async () => holdingId);
@@ -491,6 +489,9 @@ async function proveAdopted(
 			hidden ? retireWay(chain) : ""
 		);
 	}
+	// The history names the old repo here; a record of any other repo it names could be this issue's as well.
+	const rivals = pendingAt(state, createdAt, [`pending:${record}`], node.from);
+	if (rivals.length > 0) refuse(`another pending record (${rivals.join(", ")}) of that second fits ${adopted} as well`, retireWay(chain));
 	const listed = await readFor("list the holding issues of that second", () => d.holdingIssuesAt(holdingId, createdAt));
 	let found: ListedIssue | undefined;
 	try {
