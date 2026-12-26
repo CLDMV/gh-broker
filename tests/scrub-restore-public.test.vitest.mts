@@ -21,6 +21,7 @@
 import { describe, it, expect, vi, beforeEach, afterEach, afterAll } from "vitest";
 import { ScrubService } from "../src/scrub/service.ts";
 import type { ScrubGithub } from "../src/scrub/github.ts";
+import { repoIdentity } from "../src/core/verbs/scrub/repo-id.ts";
 import { SNAPSHOT_FORMAT, type ChainRecord, type ChainSnapshot } from "../src/scrub/types.ts";
 import { actionArgs, chain, cleanRestoreDirs, iso, T0, restoreHarness, scrubFixture } from "./helpers/scrub-restore-harness.mts";
 
@@ -232,5 +233,12 @@ describe("the delete's approval", () => {
 	it("says nothing of it when none will", async () => {
 		expect(await reserved(SINGLE, snapshot(true))).not.toContain("starts private");
 		expect(await reserved(BATCH, snapshot(false, []))).not.toContain("starts private");
+	});
+});
+
+describe("the repo identity read", () => {
+	it("says whether the repo is private", async () => {
+		const octokit = { request: async () => ({ data: { id: 42, full_name: REPO, private: false } }) };
+		await expect(repoIdentity(octokit as never, REPO)).resolves.toEqual({ id: 42, fullName: REPO, private: false });
 	});
 });
