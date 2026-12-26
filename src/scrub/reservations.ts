@@ -174,6 +174,15 @@ export function recordedForDelete(step: string, chain: ChainRecord | undefined):
 	return step === "delete" && chain ? rootRecords(chain).map((r) => r.line) : [];
 }
 
+/** A claim older than this is stale: its holder is dead. An in-flight call is bounded by the seam's request timeouts
+ * (default 10s per request) plus the pacer's spacing, so ten minutes is far beyond anything alive; a crash or a
+ * non-refundable error leaves the claim behind, and without a takeover the walk would refuse for good. */
+export const CLAIM_STALE_MS = 10 * 60_000;
+
+export function claimStale(claim: NonNullable<ChainRecord["claim"]>, now: number): boolean {
+	return Date.parse(claim.at) <= now - CLAIM_STALE_MS;
+}
+
 /** The state after a root record on `chain`: no batch item left ready to delete its repo, and no delete reservation
  * that waits for its code. Refused while such a code is being used. */
 export function withoutDeleteApprovals(state: ScrubState, chain: ChainRecord, now: number, cooldownUntilMs: number): ScrubState {

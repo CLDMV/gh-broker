@@ -550,9 +550,7 @@ export class ScrubStore {
 	 */
 	readArchive(chainName: string, identity: ArchiveIdentity): ChainArchive | undefined {
 		try {
-			const parsed: unknown = JSON.parse(readFileSync(this.archivePath(chainName, identity), "utf8"));
-			if (!isChainArchive(parsed) || !archiveMatches(parsed, identity)) throw new Error("not this scrub's archive file");
-			return parsed;
+			return parseArchive(readFileSync(this.archivePath(chainName, identity), "utf8"), identity);
 		} catch (err) {
 			if (errnoCode(err) === "ENOENT") return undefined;
 			throw new Error(`the chain's archive at ${this.archivePath(chainName, identity)} is unreadable: ${errMessage(err)}`, { cause: err });
@@ -647,6 +645,18 @@ export function archiveFileName(chainName: string, identity?: ArchiveIdentity): 
 	if (identity === undefined) return `${encodeURIComponent(chainName)}.json`;
 	const key = createHash("sha256").update(identity.scrubId).digest("hex").slice(0, 32);
 	return `scrub-${key}-${identity.oldId}.json`;
+}
+
+/** A scrub's archive from its file's text; anything else in the file is an error. */
+export function parseArchive(text: string, identity: ArchiveIdentity): ChainArchive {
+	const parsed: unknown = JSON.parse(text);
+	if (!isChainArchive(parsed) || !archiveMatches(parsed, identity)) throw new Error("not this scrub's archive file");
+	return parsed;
+}
+
+/** Whether an archive holds the original with this node id. */
+export function archiveHolds(archive: ChainArchive | undefined, node: string): boolean {
+	return archive?.issues.some((i) => i.nodeId === node) ?? false;
 }
 
 /** Whether an archive file is the scrub's own: version 2, same scrub id and old repo id. */
