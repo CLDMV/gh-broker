@@ -21,6 +21,7 @@
  * client made per call from the scrub credential, every request bounded by the timeout.
  */
 
+import { AsyncLocalStorage } from "node:async_hooks";
 import type { Octokit } from "@octokit/core";
 import {
 	collectList,
@@ -421,6 +422,9 @@ export interface ScrubGithub {
 	): Promise<Endpoints["GET /repos/{owner}/{repo}/branches/{branch}/protection"]["response"]["data"] | null | "unknown">;
 }
 
+/** A caller that stops waiting aborts the requests made under its signal (#482). */
+export const givenUp = new AsyncLocalStorage<AbortSignal>();
+
 /** The daemon's implementation: every call gets a fresh Octokit over the scrub credential,
  * bounded by `timeoutMs` (a hung request must not wedge the store mutex other sessions'
  * ops queue behind) — the same bound the id seam carries. */
@@ -431,7 +435,12 @@ export function scrubGithub(octokit: () => Octokit, holdingRepo: string, opts: {
 		return parsed;
 	};
 	const holding = split(holdingRepo);
-	const signal = (): { signal: AbortSignal } | undefined => (opts.timeoutMs ? { signal: AbortSignal.timeout(opts.timeoutMs) } : undefined);
+	const signal = (): { signal: AbortSignal } | undefined => {
+		const given = givenUp.getStore();
+		const limit = opts.timeoutMs ? AbortSignal.timeout(opts.timeoutMs) : undefined;
+		if (!given) return limit && { signal: limit };
+		return { signal: limit ? AbortSignal.any([given, limit]) : given };
+	};
 	return {
 		identity: (fullName) => {
 			const parsed = split(fullName);

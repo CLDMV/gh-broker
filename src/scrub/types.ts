@@ -683,7 +683,7 @@ function parseChain(v: unknown): ChainRecord | undefined {
 	if (v.destructionSet !== null && parseDestructionSet(v.destructionSet) === undefined) return undefined;
 	// The note of a switch on (#482): anything but its shape rejects the file.
 	const switching = v.switching ?? null;
-	if (switching !== null && !(isObject(switching) && typeof switching.actions === "string")) return undefined;
+	if (switching !== null && !(isObject(switching) && isIso(switching.actions))) return undefined;
 	let npmAck: NpmAckRecord | null = null;
 	if (v.npmAck !== null) {
 		if (!isObject(v.npmAck)) return undefined;
