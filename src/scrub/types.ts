@@ -187,7 +187,7 @@ export interface ArchiveIdentity {
  * the API. `read`: the kind's list could not be read, so the item was not tried. */
 export type RestoreFailure = { item: string; status: number; kind?: "mapping" | "protected-env" | "read" };
 
-/** One chain: the source repo's identity, its sessions, its walk state (design #291 §3a). */
+/** An issue transfer root settled on its own word. */
 export interface ConfirmedIssue {
 	number: number;
 	node: string;
@@ -200,6 +200,7 @@ export interface ConfirmedIssue {
 	unchecked: string[];
 }
 
+/** One chain: the source repo's identity, its sessions, its walk state (design #291 §3a). */
 export interface ChainRecord {
 	oldId: number;
 	oldName: string;

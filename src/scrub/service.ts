@@ -110,6 +110,7 @@ import {
 	pendingAt,
 	rivalChains,
 	rootRecords,
+	recordedForDelete,
 	recordedNodes,
 	retireWay,
 	mayBeOf,
@@ -1980,7 +1981,7 @@ export class ScrubService implements ScrubVerbs {
 				}
 			});
 			const audit: ScrubAudit = { ...context, session, target: `${fullName} (id ${identity.id})` };
-			const recorded = kind === "delete" ? rootRecords(chain2).map((r) => r.line) : [];
+			const recorded = [recordedForDelete(kind, chain2)];
 			return { reservation, createdAt, identity, audit, provenance, kind, chainName: fullName, recorded };
 		});
 		// Nothing more is saved, so the chain's entry is not kept for the wait.
@@ -2154,7 +2155,7 @@ export class ScrubService implements ScrubVerbs {
 					scrub: { action: "reserve" }
 				});
 			const identity = await github.identity(fullName);
-			notes[i] = step === "open" ? publicNote(identity, identity?.id) : "";
+			notes[i] = publicNote(identity, identity?.id);
 			if (!identity)
 				throw new ScrubRefusal(
 					`item ${i + 1}: no repo at ${fullName} (or the scrub credential cannot see it). The whole batch is refused — the code covers the list the user read. Nothing was reserved.`,
@@ -2219,8 +2220,6 @@ export class ScrubService implements ScrubVerbs {
 					);
 				const chain = found.find((f) => f.scrubId === scrubId)?.chain;
 				if (chain) {
-					const recorded = step === "delete" ? rootRecords(chain).map((r) => r.line) : [];
-					if (recorded.length > 0) notes[i] = ` — recorded by root: ${recorded.join("; ")}`;
 					if (this.isHalted(chain))
 						throw new ScrubRefusal(`item ${i + 1}: the chain at ${fullName} is halted: ${this.haltReason(chain)} — nothing was reserved.`, {
 							scrub: { action: "reserve", scrubId, chain: chain.oldName }
@@ -2450,12 +2449,15 @@ export class ScrubService implements ScrubVerbs {
 				session,
 				target: `batch ${step}, ${payloads.length} repos`
 			};
+			const chainOf = (p: BatchItemPayload) => this.findChains(state, p.name, p.id).find((f) => f.scrubId === scrubId)?.chain;
+			// From the state the reservation is saved against: a record written while the batch read is shown.
+			const recorded = payloads.map((p) => recordedForDelete(step, chainOf(p)));
 			// The draw's own test: without a live session it drops the item.
 			const idle = payloads.filter((p) => {
-				const chain = this.findChains(state, p.name, p.id).find((f) => f.scrubId === scrubId)?.chain;
+				const chain = chainOf(p);
 				return chain !== undefined && !this.startSessionLive(state, chain, chain.sessions.at(-1));
 			});
-			return { reservation, createdAt, audit, idle: idle.map((p) => p.name) };
+			return { reservation, createdAt, audit, recorded, idle: idle.map((p) => p.name) };
 		});
 		// The mutex is released: the wait runs outside it (§3b).
 		await this.sleep(Math.max(0, claimed.createdAt - this.now()));
@@ -2463,7 +2465,8 @@ export class ScrubService implements ScrubVerbs {
 			reservation: claimed.reservation,
 			identity: { id: claimed.reservation.repoId, fullName: claimed.reservation.owner + "/" + claimed.reservation.repo },
 			grantSeconds: this.limits.batchGrantSeconds,
-			notes
+			notes,
+			recorded: claimed.recorded
 		});
 		if (claimed.idle.length > 0)
 			result.detail.note = `no live session at ${claimed.idle.join(", ")}. After batch_approve, open a continuation session there before the draw: a draw without a live session drops the item and halts the chain`;
@@ -3938,7 +3941,7 @@ export class ScrubService implements ScrubVerbs {
 		npm: { recorded: boolean; packages: string[] };
 		recreated: { id: number } | null;
 		unresolved: { count: number; items: Array<{ issue: number; node: string }> };
-		recordedByRoot?: string[];
+		root?: { records: string[] };
 	} {
 		const halts = haltsOf(chain).map((h) => ({ kind: h.kind, reason: cleanHaltText(h.reason) }));
 		// A `pending:` record is normal during a transfer and is settled by the next
@@ -3951,13 +3954,14 @@ export class ScrubService implements ScrubVerbs {
 			npm: { recorded: chain.npmAck !== null, packages: chain.npmAck ? [...chain.npmAck.packages] : [] },
 			recreated: chain.newId !== null && chain.create.confirmed !== null ? { id: chain.newId } : null,
 			unresolved: { count: pending.length, items: pending },
-			...this.recordedByRoot(chain)
+			...this.rootShown(chain)
 		};
 	}
 
-	private recordedByRoot(chain: ChainRecord): { recordedByRoot?: string[] } {
-		const lines = rootRecords(chain).map((r) => r.line);
-		return lines.length > 0 ? { recordedByRoot: lines } : {};
+	/** The chain's root records as a result carries them; absent where there are none. */
+	private rootShown(chain: ChainRecord): { root?: { records: string[] } } {
+		const records = rootRecords(chain).map((r) => r.line);
+		return records.length > 0 ? { root: { records } } : {};
 	}
 
 	/** The pending reservation's user-facing part for one chain, or null. Never the connection id. */
@@ -9057,7 +9061,7 @@ export class ScrubService implements ScrubVerbs {
 			});
 		});
 		return {
-			result: { finished: chain.oldName, phase: "finished", ...this.recordedByRoot(chain) },
+			result: { finished: chain.oldName, phase: "finished", ...this.rootShown(chain) },
 			audit: { ...context, target: chain.oldName }
 		};
 	}
