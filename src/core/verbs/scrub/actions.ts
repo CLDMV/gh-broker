@@ -100,7 +100,7 @@ export const SCRUB_ACTIONS: readonly ScrubActionDecl[] = [
 					type: "array",
 					items: { type: "string", enum: ["release.tags"] },
 					description:
-						'kinds "open" and "delete": losses the call takes on, shown in the approval. "release.tags": the tags of immutable releases can never be used again under the repo name. A batch names it per item.'
+						'kinds "open" (not a continuation, which needs none) and "delete": losses the call takes on, shown in the approval. "release.tags": the tags of immutable releases can never be used again under the repo name. A batch names it per item.'
 				},
 				packages: {
 					type: "array",
