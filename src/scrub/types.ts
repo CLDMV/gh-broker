@@ -68,6 +68,8 @@ export interface HaltRecord {
 	nodeId?: string;
 	/** The original number of our own issue that landed on another number (a shift). */
 	originalNumber?: number;
+	/** The id a transfer back's answer gave our issue, when it landed on another number. */
+	landedNode?: string;
 	/** The create halt's own label (round-5 M1): the create halts carry which recovery
 	 * applies — a squatter halt needs the repo at the name gone, a quieting halt recovers
 	 * with the broker's own proven repo still there. */
@@ -991,6 +993,7 @@ function parseHalt(v: unknown): ChainRecord["halt"] | undefined {
 	if (v.landed !== undefined && (typeof v.landed !== "number" || !Number.isInteger(v.landed))) return undefined;
 	if (v.nodeId !== undefined && typeof v.nodeId !== "string") return undefined;
 	if (v.originalNumber !== undefined && (typeof v.originalNumber !== "number" || !Number.isInteger(v.originalNumber))) return undefined;
+	if (v.landedNode !== undefined && typeof v.landedNode !== "string") return undefined;
 	if (v.label !== undefined && v.label !== "create-squatted" && v.label !== "create-unproven" && v.label !== "create-quieting")
 		return undefined;
 	return {
@@ -1004,6 +1007,7 @@ function parseHalt(v: unknown): ChainRecord["halt"] | undefined {
 		...(v.landed !== undefined ? { landed: v.landed } : {}),
 		...(v.nodeId !== undefined ? { nodeId: v.nodeId } : {}),
 		...(v.originalNumber !== undefined ? { originalNumber: v.originalNumber } : {}),
+		...(v.landedNode !== undefined ? { landedNode: v.landedNode } : {}),
 		...(v.label !== undefined ? { label: v.label } : {})
 	};
 }
