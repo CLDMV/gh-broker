@@ -19,7 +19,7 @@
  */
 import { describe, it, expect, vi, afterAll } from "vitest";
 import { readDestructionSet } from "../src/core/verbs/scrub/destruction.ts";
-import { chainFixture, cleanHarnessDirs, harness, READ_SET } from "./scrub-batch-harness.mjs";
+import { chainFixture, cleanHarnessDirs, grantFixture, harness, READ_SET } from "./scrub-batch-harness.mjs";
 
 afterAll(() => cleanHarnessDirs());
 
@@ -43,6 +43,14 @@ const batch = (step: "open" | "delete", item: Record<string, unknown> = {}): Rec
 	...ARGS
 });
 const ACCEPT = { accept: ["release.tags"] };
+const DRAW = { action: "batch_draw", grantId: "grant-1", ...REPO, ...ARGS };
+/** A set whose stops are missing, with what the read says was wrong. */
+const unread = () => READ_SET({ stops: undefined, gap: "THE-GAP" });
+/** A set as a version that didn't look at the stops saved it. */
+const oldSet = (): Record<string, unknown> => {
+	const { stops: _none, ...old } = READ_SET() as Record<string, unknown>;
+	return old;
+};
 
 const stops = (over: Record<string, unknown> = {}) => ({ archived: false, format: "sha1", immutable: [] as string[], ...over });
 const tagged = (...immutable: string[]) => READ_SET({ stops: stops({ immutable }) });
@@ -93,6 +101,22 @@ describe("a first open refuses a repo it can't bring back", () => {
 		expect(h.readState().scrubs["scrub-1"]!.chains[0]!.destructionSet).toMatchObject({ stops: stops({ immutable: ["v1.0.0"] }) });
 	});
 
+	it("the refusal names 20 tags and the count, the approval all of them", async () => {
+		const tags = Array.from({ length: 25 }, (_, i) => `v${i + 1}.0.0`);
+		const h = harness({ chains: [] });
+		reads(h, tagged(...tags));
+		await refused(h, OPEN, lost(`${tags.slice(0, 20).join(", ")} and 5 more (25 in all)`));
+		expect(await text(h, { ...OPEN, ...ACCEPT })).toContain(lost(tags.join(", ")));
+	});
+
+	it('a batch refuses "accept" outside its items', async () => {
+		await refused(
+			harness({ chains: [] }),
+			{ ...batch("open"), ...ACCEPT },
+			'"accept" belongs on each item in "items". Nothing was reserved.'
+		);
+	});
+
 	it("an accept name nobody knows is refused, in a batch with the item", async () => {
 		const unknown = '"accept" is a list of names, and the only one is "release.tags". Nothing was reserved.';
 		await refused(harness({ chains: [] }), { ...OPEN, accept: ["release.tag"] }, unknown);
@@ -100,11 +124,10 @@ describe("a first open refuses a repo it can't bring back", () => {
 	});
 });
 
-describe("a chain under way stops only for tags its open didn't have", () => {
-	const opened = (...tags: string[]): Harness => harness({ chains: [chainFixture({ destructionSet: tagged(...tags) })] });
+const opened = (...tags: string[]): Harness => harness({ chains: [chainFixture({ destructionSet: tagged(...tags) })] });
 
+describe("a delete stops only for tags the chain's open didn't have", () => {
 	it.each([
-		["a further session", FURTHER, { ...FURTHER, ...ACCEPT }],
 		["a delete", DELETE, { ...DELETE, ...ACCEPT }],
 		["a batch delete", batch("delete"), batch("delete", ACCEPT)]
 	])("%s: a new tag needs its own accept, and the approval lists every tag", async (_what, without, with_) => {
@@ -115,7 +138,6 @@ describe("a chain under way stops only for tags its open didn't have", () => {
 	});
 
 	it.each([
-		["a further session", FURTHER],
 		["a delete", DELETE],
 		["a batch delete", batch("delete")]
 	])("%s needs no accept for the open's tags, whatever else the repo is now", async (_what, args) => {
@@ -125,23 +147,100 @@ describe("a chain under way stops only for tags its open didn't have", () => {
 	});
 
 	it("a chain opened by an older version has approved no tag", async () => {
-		const { stops: _none, ...old } = READ_SET() as Record<string, unknown>;
-		const h = harness({ chains: [chainFixture({ destructionSet: old })] });
+		const h = harness({ chains: [chainFixture({ destructionSet: oldSet() })] });
 		reads(h, tagged("v1.0.0"));
 		await refused(h, DELETE, lost("v1.0.0"));
 	});
 
-	it.each([
-		["a release turns immutable", tagged("v1.0.0", "v1.1.0")],
-		["the stops can't be read", READ_SET({ stops: undefined })]
-	])("repo_delete is refused when %s after the reserve", async (_what, later) => {
+	it("repo_delete is refused when a release turns immutable after the reserve", async () => {
 		const h = opened("v1.0.0");
 		reads(h, tagged("v1.0.0"));
 		await h.call(DELETE);
 		const reservationId = h.readState().reservation!.id;
-		reads(h, later);
+		reads(h, tagged("v1.0.0", "v1.1.0"));
 		await expect(h.call({ action: "repo_delete", reservationId, ...CONSUME })).rejects.toThrow("destruction set grew since the reserve");
 		expect(h.github.repoDelete).not.toHaveBeenCalled();
+	});
+});
+
+describe("a further session is never refused for stops", () => {
+	it.each([
+		["a new tag, archived and SHA-256", READ_SET({ stops: stops({ archived: true, format: "sha256", immutable: ["v1.1.0"] }) })],
+		["stops that can't be read", unread()]
+	])("%s", async (_what, now) => {
+		const h = opened();
+		reads(h, now);
+		await h.call(FURTHER);
+		await h.call({ action: "session_open", reservationId: h.readState().reservation!.id, ...CONSUME });
+		expect(h.readState().scrubs["scrub-1"]!.chains[0]!.sessions).toHaveLength(2);
+	});
+
+	it("its text lists the tags, and the delete still wants them accepted", async () => {
+		const h = opened();
+		reads(h, tagged("v1.1.0"));
+		expect(await text(h, FURTHER)).toContain(lost("v1.1.0"));
+		await h.call({ action: "session_open", reservationId: h.readState().reservation!.id, ...CONSUME });
+		await refused(h, DELETE, lost("v1.1.0"));
+	});
+
+	it("a release that turns immutable after its reserve doesn't end it", async () => {
+		const h = opened();
+		await h.call(FURTHER);
+		reads(h, tagged("v1.1.0"));
+		await h.call({ action: "session_open", reservationId: h.readState().reservation!.id, ...CONSUME });
+		expect(h.readState().scrubs["scrub-1"]!.chains[0]!.sessions).toHaveLength(2);
+	});
+});
+
+describe("a SHA-256 chain opened by an older version", () => {
+	const old = (): Harness => harness({ chains: [chainFixture({ destructionSet: oldSet() })] });
+	const sha256 = READ_SET({ stops: stops({ format: "sha256" }) });
+
+	it.each([
+		["alone", DELETE],
+		["in a batch", batch("delete")]
+	])("is not deleted, %s", async (_what, args) => {
+		const h = old();
+		reads(h, sha256);
+		await refused(
+			h,
+			args,
+			"example-org/repo uses SHA-256. Scrub can only recreate a SHA-1 repo, so its code could not be pushed back. Abort this chain."
+		);
+	});
+
+	it("still gets the further session its abort needs", async () => {
+		const h = old();
+		reads(h, sha256);
+		await h.call(FURTHER);
+		expect(h.readState().reservation).not.toBeNull();
+	});
+});
+
+describe("a use of a code with unreadable stops is a failed read, not growth", () => {
+	it("repo_delete keeps the reservation", async () => {
+		const h = opened();
+		await h.call(DELETE);
+		const reservationId = h.readState().reservation!.id;
+		reads(h, unread());
+		await expect(h.call({ action: "repo_delete", reservationId, ...CONSUME })).rejects.toThrow(
+			"the destruction set could not be read (THE-GAP). The reservation is still pending"
+		);
+		expect(h.readState().reservation).toMatchObject({ id: reservationId });
+		expect(h.github.repoDelete).not.toHaveBeenCalled();
+	});
+
+	const item = { id: 11, name: "example-org/repo", status: "ready", destructionSet: READ_SET(), budgets: BUDGETS };
+
+	it.each([
+		["a delete draw", () => harness({ chains: [chainFixture()], grants: [grantFixture()] })],
+		["an open draw", () => harness({ chains: [], grants: [grantFixture({ step: "open", items: [item] })] })]
+	])("%s leaves the item ready and halts no chain", async (_what, make) => {
+		const h = make();
+		reads(h, unread());
+		await expect(h.call(DRAW)).rejects.toThrow("the destruction set could not be read (THE-GAP). Nothing was drawn; the item stays ready");
+		expect(h.readState().grants![0]!.items[0]!.status).toBe("ready");
+		expect(h.readState().scrubs["scrub-1"]?.chains[0]?.halt ?? null).toBeNull();
 	});
 });
 
@@ -191,21 +290,34 @@ describe("what the destruction read says about the stops", () => {
 	});
 
 	it.each([
-		["no archived mark", { repo: { archived: undefined } }],
-		["a release without the immutable mark", { release: { immutable: undefined } }],
-		["an immutable release without a tag", { release: { immutable: true, tag_name: null } }],
-		["an unknown object format", { hash: () => ({ hash_algorithm: "sha3" }) }],
+		["no archived mark", { repo: { archived: undefined } }, "example-org/repo has no archived mark."],
+		[
+			"a release without the immutable mark",
+			{ release: { immutable: undefined } },
+			"Release v1.0.0 of example-org/repo has no immutable mark."
+		],
+		[
+			"an immutable release without a tag",
+			{ release: { immutable: true, tag_name: null } },
+			"An immutable release of example-org/repo has no tag."
+		],
+		[
+			"an unknown object format",
+			{ hash: () => ({ hash_algorithm: "sha3" }) },
+			"The object format of example-org/repo is not one scrub knows."
+		],
 		[
 			"a failed format read",
 			{
 				hash: () => {
 					throw Object.assign(new Error("bad gateway"), { status: 502 });
 				}
-			}
+			},
+			"The object format of example-org/repo could not be read (502)."
 		]
-	])("%s refuses", async (_what, over) => {
+	])("%s refuses and says so", async (_what, over, said) => {
 		const h = harness({ chains: [] });
 		realRead(h, over);
-		await refused(h, OPEN, "could not all be read. Reserve again. Nothing was reserved.");
+		await refused(h, OPEN, `${said} Nothing was reserved.`);
 	});
 });
