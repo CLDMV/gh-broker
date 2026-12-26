@@ -136,8 +136,10 @@ export function retireWay(chain: ChainRecord): string {
 
 /** Every node any chain has on record. None of them can be what another pending record turned into. */
 export function recordedNodes(state: ScrubState): Set<string> {
-	const keys = Object.values(state.scrubs).flatMap((s) => s.chains.flatMap((c) => Object.keys(c.movedOut)));
-	return new Set(keys.filter((k) => !k.startsWith("pending:")));
+	const records = Object.values(state.scrubs).flatMap((s) => s.chains.flatMap((c) => Object.entries(c.movedOut)));
+	return new Set(
+		records.flatMap(([k, m]) => [k, ...(m.landedNode === undefined ? [] : [m.landedNode])]).filter((k) => !k.startsWith("pending:"))
+	);
 }
 
 /** The `pending:` records other than `own` of an issue created in that second: one transferred issue could be any of
