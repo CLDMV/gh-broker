@@ -141,6 +141,17 @@ export function closeOpenSessions(chain: ChainRecord, closedAt: string): Session
 	return chain.sessions.map((s) => (s.closedAt === undefined ? { ...s, closedAt } : s));
 }
 
+/** The moved-out records of issues that are or may be in holding: moved out, a transfer with no recorded outcome
+ * (`pending:`), or rebuilt while the original is still there. */
+export function issuesInHolding(chain: ChainRecord): Array<[string, ChainRecord["movedOut"][string]]> {
+	return Object.entries(chain.movedOut).filter(([, m]) => m.resolution === "in-holding" || m.resolution === "rebuilt-pending");
+}
+
+/** A retired chain that left something behind: issues, or the settings of a repo whose delete was sent. */
+export function strandedChain(chain: ChainRecord): boolean {
+	return chain.phase === "aborted" && chain.stranded !== undefined;
+}
+
 /** The packages with a provenance-attested version on the registry that `list` doesn't name. */
 export function packagesLeftOut(list: readonly string[], live: { provenance: boolean; packages: string[] }): string[] {
 	return live.provenance ? live.packages.filter((pkg) => !list.includes(pkg)) : [];

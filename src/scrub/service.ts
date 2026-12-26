@@ -356,18 +356,25 @@ export function requireReadableKinds(chain: ChainRecord): void {
 	}
 }
 
+/** The snapshot items neither applied nor waived, actions aside. Throws at a kind that can't be read. */
+function* unrestoredItems(chain: ChainRecord): Generator<string> {
+	for (const [kind, value] of Object.entries(chain.snapshot?.kinds ?? {})) {
+		if (kind === "actions") continue;
+		const settled = new Set([...(chain.restoreKinds[kind] ?? []), ...(chain.waivedItems[kind] ?? []).map((w) => w.item)]);
+		for (const item of restoreItemsOf(kind, value)) if (!settled.has(item)) yield item;
+	}
+}
+
 /** Whether every snapshot kind's items (except actions) are applied or waived — the
  * completeness rule the restore's phase ladder and `finish` both count on. */
 export function restoreCompleteOf(chain: ChainRecord): boolean {
-	if (!chain.snapshot) return false;
-	const kinds = chain.snapshot.kinds;
-	for (const [kind, value] of Object.entries(kinds)) {
-		if (kind === "actions") continue;
-		const applied = new Set(chain.restoreKinds[kind] ?? []);
-		const waived = new Set((chain.waivedItems[kind] ?? []).map((w) => w.item));
-		for (const item of restoreItemsOf(kind, value)) if (!applied.has(item) && !waived.has(item)) return false;
-	}
-	return true;
+	return chain.snapshot !== null && unrestoredItems(chain).next().done === true;
+}
+
+/** How many settings are not restored, actions included. Throws like the restore does. */
+export function settingsLeft(chain: ChainRecord): number {
+	const actions = chain.snapshot?.kinds.actions !== undefined && !actionsSettled(chain) ? 1 : 0;
+	return [...unrestoredItems(chain)].length + actions;
 }
 
 /** Whether `actions` is applied or waived: the last item that moves a restored chain on. */
@@ -401,6 +408,20 @@ const actionsSettings = (fullName: string): string => `https://github.com/${full
 function settledSecrets(chain: ChainRecord): Set<string> {
 	const done = (chain.secretAccess?.done ?? []).map((d) => `${d.kind}:${d.name}`);
 	return new Set([...done, ...(chain.waivedItems.secret_access ?? []).map((w) => w.item)]);
+}
+
+/** The org secrets and variables of the snapshot's repo access that are neither granted again, gone nor waived, by name. */
+export function unsettledAccess(chain: ChainRecord): string[] {
+	const access = chain.snapshot?.orgSecretAccess;
+	if (!access) return [];
+	const done = settledSecrets(chain);
+	const open = (kind: string, names: string[], label: string): string[] =>
+		names.filter((name) => !done.has(`${kind}:${name}`)).map((name) => `${label} ${name}`);
+	return [
+		...open("actions-secret", access.actions, "org Actions secret"),
+		...open("dependabot-secret", access.dependabot, "org Dependabot secret"),
+		...open("org-variable", access.variables, "org variable")
+	];
 }
 
 /** The one failure of an item that counts: the last from trying it, else its read failure. */
@@ -8645,18 +8666,11 @@ export class ScrubService implements ScrubVerbs {
 		if (!chain.secretAccess) throw new ScrubRefusal("secret_access has not run", { scrub: context });
 		// A PARTIAL run (a mid-loop failure recorded some re-grants) is not done: every
 		// org secret/variable the snapshot held must appear in the record.
-		const access = chain.snapshot?.orgSecretAccess;
-		if (access) {
-			const doneNames = settledSecrets(chain);
-			const missing: string[] = [];
-			for (const name of access.actions) if (!doneNames.has(`actions-secret:${name}`)) missing.push(`org Actions secret ${name}`);
-			for (const name of access.dependabot) if (!doneNames.has(`dependabot-secret:${name}`)) missing.push(`org Dependabot secret ${name}`);
-			for (const name of access.variables) if (!doneNames.has(`org-variable:${name}`)) missing.push(`org variable ${name}`);
-			if (missing.length > 0)
-				throw new ScrubRefusal(`secret_access has not re-granted ${missing.length} item(s) (${missing.join(", ")}) — run it again`, {
-					scrub: context
-				});
-		}
+		const missing = unsettledAccess(chain);
+		if (missing.length > 0)
+			throw new ScrubRefusal(`secret_access has not re-granted ${missing.length} item(s) (${missing.join(", ")}) — run it again`, {
+				scrub: context
+			});
 		if (!(await this.onboardingOk(chain)))
 			throw new ScrubRefusal(
 				chain.onboarding?.bound
