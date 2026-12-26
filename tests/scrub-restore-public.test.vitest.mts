@@ -114,6 +114,7 @@ const rootWaive = (h: Harness, words: string[]) =>
 			readStore: (path: string) => readScrubFile(path),
 			writeStore: (path: string, state: ScrubState, expected: string) => writeScrubFile(path, state, OWNER, { expected }),
 			rename: (from: string, to: string) => renameSync(from, to),
+			identity: async () => ({ id: 42, fullName: REPO, private: h.live.private }),
 			actionsEnabled: async () => false,
 			audit: () => {}
 		} as never
@@ -206,9 +207,33 @@ describe("a protected environment of a repo that was public", () => {
 		expect(stored(h).phase).toBe("restored");
 		await restore(h, "actions");
 		await expect(h.call(actionArgs({ action: "finish" }))).resolves.toMatchObject({ phase: "finished" });
-		expect(h.manual()).toContain('waived environments "prod" on example-org/repo: given up because the repo stays private.');
+		expect(h.manual()).toContain(
+			'waived environments "prod" on example-org/repo: given up because the repo stays private. GitHub ignores its protection there; if the repo becomes public later, its protection counts again.'
+		);
+		expect(h.manual()).toContain(
+			'waived environments "prod/var/REGION" on example-org/repo: given up because the repo stays private. If the repo becomes public later, set it up by hand: https://github.com/example-org/repo/settings/environments.'
+		);
 		const status = JSON.stringify(await h.call(actionArgs({ action: "session_status" })));
 		expect(status).toContain('"waived":{"private":["prod","prod/var/REGION"]}');
+	});
+
+	it("says to set up by hand what was never created and is given up", async () => {
+		const h = built({ restoreKinds: OTHERS });
+		await runPrinted(h, String((await restore(h, "environments")).notes), PARTS);
+		expect(h.manual()).toContain(
+			'waived environments "prod" on example-org/repo: given up because the repo stays private. GitHub ignores or refuses the protection there, and a workflow that names a missing environment creates it without protection. If the repo becomes public later, set it up by hand: https://github.com/example-org/repo/settings/environments. settings_restore leaves it alone.'
+		);
+	});
+
+	it.each([
+		["public again", false, /example-org\/repo is public again, so it can be restored/],
+		["not known to be private", undefined, /could not be read\. Read again/]
+	])("refuses to give one up while the repo is %s", async (_what, now, why) => {
+		const h = built({ restoreKinds: OTHERS });
+		await restore(h, "environments");
+		h.live.private = now;
+		await expect(rootWaive(h, [REPO, "environments", "prod", "--reason", "kept private"])).rejects.toThrow(why);
+		expect(stored(h).waivedItems.environments ?? []).toEqual([]);
 	});
 
 	it("names the waive of a restored environment when the repo is private again", async () => {
