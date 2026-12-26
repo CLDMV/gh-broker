@@ -321,7 +321,7 @@ describe("the walk on a pull request's number", () => {
 		}
 	});
 
-	it("settles a proven gone notice as gone, never as closed, and leaves it out of manual.md's count", async () => {
+	it("settles a proven gone notice as gone, never as closed", async () => {
 		const proofs: Array<[unknown, unknown]> = [
 			[{ nodeId: "notice-2", number: 9, repoDatabaseId: 7 }, undefined],
 			[undefined, { gone: true }],
