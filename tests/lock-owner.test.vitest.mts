@@ -31,8 +31,9 @@ import { config, makeDeps } from "./helpers/cli-deps.mjs";
 const faults = vi.hoisted(() => ({
 	stat: undefined as ((pid: number) => string | undefined) | undefined,
 	link: false,
-	/** Renames that will fail. */
+	/** Renames and lock creations that will fail. */
 	rename: 0,
+	symlink: 0,
 	/** A moved lock that can't be looked at, or whose link can't be read. */
 	movedLook: false,
 	movedLink: false as boolean | "first",
@@ -66,6 +67,13 @@ vi.mock("node:fs", async (original) => {
 		rmSync: (...args: Parameters<typeof fs.rmSync>) => {
 			if (faults.remove && String(args[0]).includes(".stale-") && fs.readlinkSync(args[0]) === faults.remove) throw failed("EPERM");
 			fs.rmSync(...args);
+		},
+		symlinkSync: (...args: Parameters<typeof fs.symlinkSync>) => {
+			if (faults.symlink > 0) {
+				faults.symlink--;
+				throw failed("EIO");
+			}
+			fs.symlinkSync(...args);
 		},
 		renameSync: (from: string, to: string) => {
 			if (faults.rename > 0) {
@@ -106,6 +114,7 @@ afterEach(() => {
 	faults.stat = undefined;
 	faults.link = false;
 	faults.rename = 0;
+	faults.symlink = 0;
 	faults.movedLook = false;
 	faults.movedLink = false;
 	faults.first = "";
@@ -289,6 +298,45 @@ describe("letting go and looking when a file call fails", () => {
 	});
 });
 
+describe("no lock, no work", () => {
+	/** One call that can have no lock: it says why, and the work doesn't run. */
+	const expectNone = (): void => {
+		const work = vi.fn();
+		expect(locks.withLock(path, 0, work)).toEqual({ busy: true, holder: undefined, lockFile: lock, error: "EIO" });
+		expect(work).not.toHaveBeenCalled();
+	};
+
+	it("when the lock can't be created while a running holder's lock stands moved aside", () => {
+		symlinkSync(`${OTHER}:x`, `${lock}.stale-one`);
+		faults.symlink = 1;
+		expectNone();
+		expect(readdirSync(dir)).toEqual(["state.json.lock.stale-one"]);
+	});
+
+	it("for the caller whose create fails; the next one gets the lock", () => {
+		faults.symlink = 1;
+		expectNone();
+		expectTaken();
+	});
+
+	it("when a stale lock can't be moved, for as long as that lasts", () => {
+		plant(`${OTHER}:1:x`);
+		faults.rename = Number.POSITIVE_INFINITY;
+		expectNone();
+		expectNone();
+		expect(readlinkSync(lock)).toBe(`${OTHER}:1:x`);
+		faults.rename = 0;
+		expectTaken();
+	});
+
+	it("when a stale lock can't be moved once; the next try takes it", () => {
+		plant(`${OTHER}:1:x`);
+		faults.rename = 1;
+		expectNone();
+		expectTaken();
+	});
+});
+
 describe("what is said when the lock is held", () => {
 	const what = "the OTP state";
 	const file = "/x/state.json.lock";
@@ -299,6 +347,12 @@ describe("what is said when the lock is held", () => {
 
 	it("has the holder looked at before its lock file is removed", () => {
 		expect(locks.heldText(what, 4242, file)).toBe(named);
+	});
+
+	it("says why no lock can be made", () => {
+		expect(locks.heldText(what, undefined, file, "EROFS: read-only file system")).toBe(
+			`the lock ${file} can't be made (EROFS: read-only file system).`
+		);
 	});
 
 	it("names the lock file when nobody can be named", () => {

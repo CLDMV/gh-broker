@@ -109,7 +109,7 @@ export interface LockStateStore {
 	write(state: OtpState): void;
 	/**
 	 * Run `work` (a read, a decision and a write) under the lock the root commands take too, so
-	 * neither side writes over the other. Optional: a store without it works as it always did.
+	 * neither side writes over the other. Optional only for stores in tests: the daemon's has it.
 	 */
 	exclusive?<T>(work: () => T, wait?: number): LockResult<T>;
 }
@@ -506,8 +506,8 @@ export class OtpStateFile implements LockStateStore {
 
 	/**
 	 * Run `work` with the state file's lock held. The daemon waits half a second at most for
-	 * another holder, then reports it busy. Without a lock file (disk full, no permission) the
-	 * work runs as it always did.
+	 * another holder, then reports it busy. When no lock can be made (disk full, no permission) the
+	 * work doesn't run, and the result says why.
 	 */
 	exclusive<T>(work: () => T, wait = 500): LockResult<T> {
 		return withLock(this.path, wait, (lock) => {
@@ -540,7 +540,7 @@ export class OtpStateFile implements LockStateStore {
 					warn: warnOnce,
 					// A process whose lock was removed must not write over the next holder.
 					beforeRename: () => {
-						if (this.lock?.held && !this.lock.still()) throw new Error("the lock on the state file was lost");
+						if (this.lock && !this.lock.still()) throw new Error("the lock on the state file was lost");
 					}
 				}
 			);

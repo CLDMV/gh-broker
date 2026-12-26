@@ -67,7 +67,7 @@ export interface OtpDeps {
 	groups: () => Group[];
 	readState: (path: string) => StateReading;
 	writeState: (path: string, state: OtpState) => void;
-	/** Runs a read, a decision and a write with the state file's lock held; throws if the broker holds it. Without it the command runs unlocked. */
+	/** Runs a read, a decision and a write with the state file's lock held; throws when it can't have it. Only stores in tests leave it out. */
 	exclusive?: <T>(path: string, work: () => T) => T;
 	versions: () => { pkg: string | undefined; deployed: string | undefined };
 	/** Journal entry for an unlock (never fatal when it fails). */

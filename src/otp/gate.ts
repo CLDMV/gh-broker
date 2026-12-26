@@ -300,8 +300,8 @@ export class OtpGate implements OtpGateSeam {
 	 * Run a decision that may write the state. First without the lock: most calls (no code, a
 	 * window, a locked user) never write. At the first write the body throws {@link NeedLock}
 	 * before anything was changed, and the whole decision runs again under the lock, on the
-	 * state read under it, so an `otp unlock` can't be written over. A busy lock refuses the
-	 * call without looking at the code.
+	 * state read under it, so an `otp unlock` can't be written over. A lock that is held, or
+	 * can't be made, refuses the call: nothing is used up or counted.
 	 */
 	private underLock<T>(otp: "refused" | "single-use", body: (locked: boolean) => T): T {
 		const state = this.state;
@@ -314,7 +314,7 @@ export class OtpGate implements OtpGateSeam {
 		const r = state.exclusive(() => body(true));
 		if (!r.busy) return r.value;
 		throw new OtpRefusal(
-			`OTP could not be checked: ${heldText("the OTP state", r.holder, r.lockFile)} The code was not used; send it again. Nothing was run.`,
+			`OTP could not be checked: ${heldText("the OTP state", r.holder, r.lockFile, r.error)} The code was not used; send it again. Nothing was run.`,
 			{ otp },
 			{ busy: true }
 		);

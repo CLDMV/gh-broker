@@ -271,14 +271,14 @@ export function fileSignature(path: string, stat: (path: string) => Pick<Stats, 
 	}
 }
 
-/** A running process holds the state file's lock, and kept it for the whole wait. */
+/** The command didn't get the state file's lock: somebody kept it for the whole wait, or none can be made. */
 export class StateBusy extends Error {
 	readonly path: string;
 	/** Who holds the lock and what ends it, for a caller that says what comes next itself. */
 	readonly held: string;
-	constructor(path: string, holder: number | undefined, lockFile: string) {
-		const held = heldText(path, holder, lockFile);
-		super(`${held} Nothing was changed, run the command again.`);
+	constructor(path: string, holder: number | undefined, lockFile: string, error?: string) {
+		const held = heldText(path, holder, lockFile, error);
+		super(`${held} Nothing was changed, run the command again${error === undefined ? "" : " once that is fixed"}.`);
 		this.name = "StateBusy";
 		this.path = path;
 		this.held = held;
@@ -291,7 +291,7 @@ export interface StateStore {
 	write: (path: string, state: OtpState) => void;
 	/**
 	 * Run a read, a decision and a write with the state file's lock held, the one the daemon
-	 * takes around its own writes. Throws when a live holder keeps it for `wait` ms.
+	 * takes around its own writes. Throws, without running the work, when a live holder keeps it for `wait` ms or no lock can be made.
 	 */
 	exclusive: <T>(path: string, work: () => T) => T;
 }
@@ -328,7 +328,7 @@ export function stateStore(
 					lock = undefined;
 				}
 			});
-			if (r.busy) throw new StateBusy(path, r.holder, r.lockFile);
+			if (r.busy) throw new StateBusy(path, r.holder, r.lockFile, r.error);
 			return r.value;
 		},
 		read(path: string): StateReading {
@@ -339,7 +339,7 @@ export function stateStore(
 			const expected = seen.get(path);
 			const beforeRename = (): void => {
 				// A command whose lock was removed must not write over the next holder.
-				if (lock?.held && !lock.still()) throw new Error(`the lock on ${path} was lost; nothing was changed, run the command again`);
+				if (lock && !lock.still()) throw new Error(`the lock on ${path} was lost; nothing was changed, run the command again`);
 				if (fileSignature(path, stat) !== expected)
 					throw new Error(`${path} changed while this command ran (the broker wrote to it); nothing was changed, run the command again`);
 			};

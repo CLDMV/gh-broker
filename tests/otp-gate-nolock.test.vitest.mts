@@ -14,12 +14,12 @@
  */
 
 /**
- * The OTP gate when the lock file can't be created (disk full, no permission): it works as it
- * did before the lock, so a lock is never a new reason for the broker to refuse. The lock
- * file's creation is made to fail here; the state file itself is written normally.
+ * The OTP gate when the lock file can't be created (disk full, no permission): a call that would
+ * change the OTP state is refused, and its code is neither used nor counted. The lock file's
+ * creation is made to fail here; the state file itself could be written normally.
  */
 import { describe, it, expect, vi, afterAll } from "vitest";
-import { mkdirSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, rmSync } from "node:fs";
 import { join } from "node:path";
 
 const fsState = vi.hoisted(() => ({ failLock: false }));
@@ -45,7 +45,7 @@ mkdirSync(ROOT, { recursive: true });
 afterAll(() => rmSync(ROOT, { recursive: true, force: true }));
 
 describe("without a lock file", () => {
-	it("a right code opens a window and a wrong one is counted", () => {
+	it("a right and a wrong code are refused alike, neither is used or counted, and the right one works once a lock can be made", () => {
 		fsState.failLock = true;
 		vi.spyOn(console, "error").mockImplementation(() => {});
 		const statePath = join(ROOT, "state.json");
@@ -58,15 +58,18 @@ describe("without a lock file", () => {
 		};
 		const secrets = { has: () => true, resolve: () => base32Encode(KEY) };
 		const gate = new OtpGate(config, secrets as any, { now: () => T0, host: "box" });
+		const said = [totpAt(KEY, T0), "000000"].map((code) => {
+			try {
+				gate.authorize(TOOL, code, "repo");
+			} catch (err) {
+				expect(err).toBeInstanceOf(OtpRefusal);
+				return (err as Error).message;
+			}
+		});
+		expect(said[0]).toContain(`${statePath}.lock can't be made (EACCES`);
+		expect(said[1]).toBe(said[0]);
+		expect(existsSync(statePath)).toBe(false);
+		fsState.failLock = false;
 		expect(gate.authorize(TOOL, totpAt(KEY, T0), "repo")).toMatchObject({ otp: "opened" });
-		let thrown: unknown;
-		try {
-			gate.authorize(TOOL, "000000", "bob");
-		} catch (err) {
-			thrown = err;
-		}
-		expect(thrown).toBeInstanceOf(OtpRefusal);
-		expect((thrown as Error).message).toContain("(1 of 5 bad codes");
-		expect(JSON.parse(readFileSync(statePath, "utf8")).users.bob.failures).toBe(1);
 	});
 });
