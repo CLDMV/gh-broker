@@ -245,7 +245,10 @@ export function withLock<T>(path: string, wait: number, work: (lock: LockHandle)
 		const other = movedAside(file, mine);
 		if (made && other === undefined) {
 			// Looked at after the search: a holder letting go can remove the lock that took its place.
-			if (!holds(file, mine)) continue;
+			if (!holds(file, mine)) {
+				release(file, mine); // it can still be there, moved aside, when the folder couldn't be listed
+				continue;
+			}
 			gaveUp.delete(file);
 			handle = { held: true, still: () => holds(file, mine) };
 			break;
