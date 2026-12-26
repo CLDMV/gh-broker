@@ -1063,7 +1063,7 @@ export function writeScrubFile(
 		{
 			...io,
 			syncDir: true,
-			beforeRename: () => {
+			beforeRename: (tmp) => {
 				if (expected !== undefined && fileSignature(path) !== expected) {
 					// The old store was already moved aside and the broker has since written its
 					// own file: the command did not clobber it, and the moved-aside copy is the
@@ -1075,7 +1075,7 @@ export function writeScrubFile(
 						`${path} changed while this command ran (the broker wrote to it); nothing was changed, run the command again.${restore}`
 					);
 				}
-				io.beforeRename?.();
+				io.beforeRename?.(tmp);
 			}
 		}
 	);

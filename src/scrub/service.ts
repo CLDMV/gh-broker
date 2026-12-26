@@ -41,7 +41,7 @@ import { OtpRefusal, type Caller, type OtpAudit } from "../types.ts";
 import type { ScrubAudit, ScrubCallOutcome, ScrubVerbs } from "../router-core.ts";
 import type { ScrubDispatchEntry } from "../core/types.ts";
 import { SCRUB_ACTIONS, SCRUB_ACTION_ARG, SCRUB_ACTION_NAMES, SCRUB_BUDGETS, SCRUB_TOOL } from "../core/verbs/scrub/actions.ts";
-import { busyReading, clockHint, type ScrubStore } from "./store.ts";
+import { busyReading, clockHint, unreadReason, type ScrubStore } from "./store.ts";
 import type { ScrubRepoIds } from "./setup.ts";
 import {
 	effectiveNow,
@@ -221,6 +221,16 @@ function unusableState(read: { busy?: string; gone?: string }, at: "call" | "gua
 		return `scrub is unavailable: its state file (${path}) is unreadable or corrupt. Ask the user to run "sudo gh-broker scrub reset" on the host, or "sudo gh-broker scrub import <file>" to restore the old state. Nothing was run.`;
 	const advice = `scrub's state file became unreadable: ask the user to run "sudo gh-broker scrub reset".`;
 	return at === "started" ? `${advice} ${sent}.` : `${advice} Nothing was ${at}.`;
+}
+
+const refundUnsaved = (why: string): string => `the refund could not be saved (${why}), so the op stays counted`;
+
+/** Why a refund has nowhere to go, or nothing to say when it has. */
+function notRefunded(start: StartScope, live: ChainRecord | undefined, session: SessionRecord): string | undefined {
+	if (!live)
+		return `the op is not refunded and nothing was saved: the chain this call started on at ${start.chain.oldName} is no longer open`;
+	if (live.sessions.some((s) => s.openedAt === session.openedAt)) return undefined;
+	return "the op is not refunded: its session is no longer in the chain";
 }
 
 /** A mapping failure (a snapshot field that cannot be read or mapped onto the API's
@@ -4406,25 +4416,37 @@ export class ScrubService implements ScrubVerbs {
 		return `the delete's outcome is not settled: the owner's repo list ${list} — the record stays attempted, unconfirmed; ${how}`;
 	}
 
+	/**
+	 * A save made after GitHub refused: a claim release, a partial record or a refund. It reads the state itself,
+	 * never throws, and returns the words for the end of the message, so it never takes the place of GitHub's error.
+	 */
+	private async savingAfter(section: (state: ScrubState) => string, unsaved: (why: string) => string): Promise<string> {
+		try {
+			return await this.store.run(() => {
+				const read = this.store.read();
+				if (!read.ok) throw new Error(unreadReason(read));
+				return section(read.state);
+			});
+		} catch (err) {
+			return unsaved(errMessage(err));
+		}
+	}
+
 	/** Refund one op of `budget` (a short section): the response proved nothing was written. */
-	private async refundBudget(start: StartScope, session: SessionRecord, budget: string): Promise<void> {
-		await this.store.run(() => {
-			const state = this.mustRead();
+	private refundBudget(start: StartScope, session: SessionRecord, budget: string): Promise<string> {
+		return this.savingAfter((state) => {
 			const scrubId = start.scrub.scrubId;
 			// Round-6 H2: only the unfinished chain the action started on — a retired chain
 			// sharing its old id must never receive the refund.
 			const live = this.startedChain(state, start)?.chain;
-			if (!live)
-				throw new ScrubRefusal(
-					`the chain this call started on at ${start.chain.oldName} is no longer open — the op is not refunded and nothing was saved. Nothing was written on GitHub.`,
-					{ scrub: { action: "session_ack", scrubId } }
-				);
-			if (!live.sessions.some((s) => s.openedAt === session.openedAt)) return;
+			const kept = notRefunded(start, live, session);
+			if (kept !== undefined || !live) return kept ?? "";
 			const sessions = live.sessions.map((s) =>
 				s.openedAt === session.openedAt ? { ...s, remaining: { ...s.remaining, [budget]: (s.remaining[budget] ?? 0) + 1 } } : s
 			);
 			this.writeChain(state, scrubId, { ...live, sessions });
-		});
+			return "the op is refunded";
+		}, refundUnsaved);
 	}
 
 	/**
@@ -4515,27 +4537,23 @@ export class ScrubService implements ScrubVerbs {
 	 * Undo a transfer-out's pre-record and refund the op (a short section): the pre-record
 	 * exists only while the transfer is in flight, so the undo removes exactly that entry.
 	 */
-	private async undoTransferRecord(start: StartScope, key: string, session: SessionRecord, budget: string): Promise<void> {
-		await this.store.run(() => {
-			const state = this.mustRead();
+	private undoTransferRecord(start: StartScope, key: string, session: SessionRecord, budget: string): Promise<string> {
+		return this.savingAfter((state) => {
 			const scrubId = start.scrub.scrubId;
 			// Round-6 H2: only the unfinished chain the action started on — a retired chain
 			// sharing its old id must never have its records undone (they are the only memory
 			// of its issues).
 			const live = this.startedChain(state, start)?.chain;
-			if (!live)
-				throw new ScrubRefusal(
-					`the chain this call started on at ${start.chain.oldName} is no longer open — the op is not refunded and nothing was saved. Nothing was written on GitHub.`,
-					{ scrub: { action: "issue_transfer_out", scrubId } }
-				);
-			if (!live.sessions.some((s) => s.openedAt === session.openedAt)) return;
+			const kept = notRefunded(start, live, session);
+			if (kept !== undefined || !live) return kept ?? "";
 			const movedOut = { ...live.movedOut };
 			delete movedOut[key];
 			const sessions = live.sessions.map((s) =>
 				s.openedAt === session.openedAt ? { ...s, remaining: { ...s.remaining, [budget]: (s.remaining[budget] ?? 0) + 1 } } : s
 			);
 			this.writeChain(state, scrubId, { ...live, movedOut, sessions });
-		});
+			return "the op is refunded";
+		}, refundUnsaved);
 	}
 
 	/** Whether the upstream response proves nothing was written (design #291 §3, Q6): the
@@ -5078,8 +5096,8 @@ export class ScrubService implements ScrubVerbs {
 		try {
 			read = await this.gh.readSnapshot(scope.chain.oldName, scope.chain.oldId);
 		} catch (err) {
-			await this.refundBudget(scope, scope.session, "snapshot");
-			throw new ScrubRefusal(`the snapshot read failed (${errMessage(err)}) — nothing was replaced, and the op is refunded`, {
+			const refund = await this.refundBudget(scope, scope.session, "snapshot");
+			throw new ScrubRefusal(`the snapshot read failed (${errMessage(err)}) — nothing was replaced, and ${refund}`, {
 				scrub: context
 			});
 		}
@@ -5254,8 +5272,8 @@ export class ScrubService implements ScrubVerbs {
 		try {
 			holding = { labels: await this.gh.holdingLabels(), milestones: await this.gh.holdingMilestones() };
 		} catch (err) {
-			await this.refundBudget(scope, scope.session, "holdingMeta");
-			throw new ScrubRefusal(`the holding labels could not be read (${errMessage(err)}) — nothing was created, and the op is refunded`, {
+			const refund = await this.refundBudget(scope, scope.session, "holdingMeta");
+			throw new ScrubRefusal(`the holding labels could not be read (${errMessage(err)}) — nothing was created, and ${refund}`, {
 				scrub: context
 			});
 		}
@@ -5270,8 +5288,8 @@ export class ScrubService implements ScrubVerbs {
 			} catch (err) {
 				if (this.isRefundable(err)) {
 					if (created === 0) {
-						await this.refundBudget(scope, scope.session, "holdingMeta");
-						throw new ScrubRefusal(`${what} could not be created (${errMessage(err)}) — nothing was written, and the op is refunded`, {
+						const refund = await this.refundBudget(scope, scope.session, "holdingMeta");
+						throw new ScrubRefusal(`${what} could not be created (${errMessage(err)}) — nothing was written, and ${refund}`, {
 							scrub: context
 						});
 					}
@@ -5401,11 +5419,10 @@ export class ScrubService implements ScrubVerbs {
 			transferred = await this.gh.transferIssueToHolding(node.nodeId);
 		} catch (err) {
 			if (this.isRefundable(err)) {
-				await this.undoTransferRecord(scope, `pending:${node.nodeId}`, scope.session, "transfersOut");
-				throw new ScrubRefusal(
-					`the transfer of #${before.lowest} failed (${errMessage(err)}) — nothing was written, and the op is refunded`,
-					{ scrub: context }
-				);
+				const refund = await this.undoTransferRecord(scope, `pending:${node.nodeId}`, scope.session, "transfersOut");
+				throw new ScrubRefusal(`the transfer of #${before.lowest} failed (${errMessage(err)}) — nothing was written, and ${refund}`, {
+					scrub: context
+				});
 			}
 			// Not refundable (a 5xx, a timeout): the transfer MAY have landed — the pre-record
 			// stands, so the issue is never orphaned; the error propagates.
@@ -5646,9 +5663,9 @@ export class ScrubService implements ScrubVerbs {
 			returned = await this.gh.transferNode(transfer.nodeId, dest.fullName);
 		} catch (err) {
 			if (this.isRefundable(err)) {
-				await this.refundBudget(scope, scope.session, "abortTransfers");
+				const refund = await this.refundBudget(scope, scope.session, "abortTransfers");
 				throw new ScrubRefusal(
-					`the transfer back of #${transfer.originalNumber} failed (${errMessage(err)}) — nothing was written, and the op is refunded`,
+					`the transfer back of #${transfer.originalNumber} failed (${errMessage(err)}) — nothing was written, and ${refund}`,
 					{ scrub: context }
 				);
 			}
@@ -6383,16 +6400,18 @@ export class ScrubService implements ScrubVerbs {
 				// nothing, so its op refunds; the attempts stay recorded — a slow earlier
 				// attempt of this chain can be sitting at the name, and the adoption test
 				// decides between it and a squatter.
-				await this.refundBudget(scope, scope.session, "create");
+				const refund = await this.refundBudget(scope, scope.session, "create");
+				const note = refund === "the op is refunded" ? "" : `; the create was refused (the name exists), and ${refund}`;
+				if (note) console.error(`gh-broker: repo_create${note}`);
 				const there = await this.readForOpen(
 					"repo_create",
 					context,
 					() => this.gh.identity(scope.chain.oldName),
-					(e) => `the repo could not be read (${e})`
+					(e) => `the repo could not be read (${e})${note}`
 				);
 				if (!there)
 					throw new ScrubRefusal(
-						`the create was refused (the name exists) but no repo is at ${scope.chain.oldName} now — retry repo_create`,
+						`the create was refused (the name exists) but no repo is at ${scope.chain.oldName} now — retry repo_create${note}`,
 						{
 							scrub: context
 						}
@@ -6402,13 +6421,16 @@ export class ScrubService implements ScrubVerbs {
 				return this.adoptOrCreate(there, scope, caller, action, context, tokenHash, "create-squatted", {
 					confirmed: scope.chain.create.confirmed,
 					attempts: (scope.chain.create.attempts ?? []).length + 1
+				}).catch((refused: Error) => {
+					refused.message += note;
+					throw refused;
 				});
 			}
 			if (this.isRefundable(err)) {
 				// A provable no-write (a rate limit): the op refunds; the attempt stays
 				// recorded as history — its window expires and its nonce matches nothing.
-				await this.refundBudget(scope, scope.session, "create");
-				throw new ScrubRefusal(`the create failed (${errMessage(err)}) — nothing was proven written, and the op is refunded`, {
+				const refund = await this.refundBudget(scope, scope.session, "create");
+				throw new ScrubRefusal(`the create failed (${errMessage(err)}) — nothing was proven written, and ${refund}`, {
 					scrub: context
 				});
 			}
@@ -7006,21 +7028,26 @@ export class ScrubService implements ScrubVerbs {
 			// durably — a resume re-applies the rest idempotently.
 			const appliedSoFar: Record<string, string[]> = {};
 			for (const kind of kinds) if (applied[kind]?.length) appliedSoFar[kind] = applied[kind];
+			let unsaved = "";
 			if (Object.keys(appliedSoFar).length > 0 || Object.values(failed).some((f) => f.length > 0)) {
-				await this.store.run(() => {
-					const state = this.mustRead();
-					const scope2 = this.resolveSentScope(state, action, scope);
-					this.recordRestoreResult(state, scope2, appliedSoFar, failed, (line) =>
-						this.manualLine(scope.scrub.scrubId, scope.chain.oldName, line)
-					);
-				});
+				unsaved = await this.savingAfter(
+					(state) => {
+						const scope2 = this.resolveSentScope(state, action, scope);
+						this.recordRestoreResult(state, scope2, appliedSoFar, failed, (line) =>
+							this.manualLine(scope.scrub.scrubId, scope.chain.oldName, line)
+						);
+						return "";
+					},
+					(why) => `; what this call restored could not be recorded (${why})`
+				);
 			}
 			if (this.isRefundable(err)) {
-				await this.refundBudget(scope, spentSession, "settings");
-				throw new ScrubRefusal(`the restore failed (${errMessage(err)}) — nothing past the failure was written, and the op is refunded`, {
+				const refund = await this.refundBudget(scope, spentSession, "settings");
+				throw new ScrubRefusal(`the restore failed (${errMessage(err)}) — nothing past the failure was written, and ${refund}${unsaved}`, {
 					scrub: context
 				});
 			}
+			if (unsaved) throw new ScrubRefusal(`the restore failed (${errMessage(err)})${unsaved}`, { scrub: context });
 			throw err;
 		}
 		let nextPhase: ChainPhase = phase;
@@ -7920,25 +7947,28 @@ export class ScrubService implements ScrubVerbs {
 			}
 		} catch (err) {
 			// Partial progress is recorded: the re-grants that landed stand.
+			let unsaved = "";
 			if (done.length > 0) {
-				await this.store.run(() => {
-					const state = this.mustRead();
-					const scope2 = this.resolveSentScope(state, action, scope);
-					this.writeChain(state, scope2.scrub.scrubId, {
-						...scope2.chain,
-						secretAccess: { at: iso(this.now()), done: [...(scope2.chain.secretAccess?.done ?? []), ...done] }
-					});
-				});
-			}
-			if (this.isRefundable(err)) {
-				await this.refundBudget(scope, spentSession, "secretAccess");
-				throw new ScrubRefusal(
-					`the secret access failed (${errMessage(err)}) — the re-grants so far are recorded, and the op is refunded`,
-					{
-						scrub: context
-					}
+				unsaved = await this.savingAfter(
+					(state) => {
+						const scope2 = this.resolveSentScope(state, action, scope);
+						this.writeChain(state, scope2.scrub.scrubId, {
+							...scope2.chain,
+							secretAccess: { at: iso(this.now()), done: [...(scope2.chain.secretAccess?.done ?? []), ...done] }
+						});
+						return "";
+					},
+					(why) => `; the re-grants so far could not be recorded (${why})`
 				);
 			}
+			if (this.isRefundable(err)) {
+				const refund = await this.refundBudget(scope, spentSession, "secretAccess");
+				const kept = unsaved ? "" : "the re-grants so far are recorded, and ";
+				throw new ScrubRefusal(`the secret access failed (${errMessage(err)}) — ${kept}${refund}${unsaved}`, {
+					scrub: context
+				});
+			}
+			if (unsaved) throw new ScrubRefusal(`the secret access failed (${errMessage(err)})${unsaved}`, { scrub: context });
 			throw err;
 		}
 		await this.store.run(() => {
@@ -8058,8 +8088,8 @@ export class ScrubService implements ScrubVerbs {
 			({ runId } = await this.gh.dispatchWorkflow(owner, repo, entry.workflow, ref, sent));
 		} catch (err) {
 			if (this.isRefundable(err)) {
-				await this.refundBudget(scope, spentSession, "dispatches");
-				throw new ScrubRefusal(`the dispatch failed (${errMessage(err)}) — nothing was dispatched, and the op is refunded`, {
+				const refund = await this.refundBudget(scope, spentSession, "dispatches");
+				throw new ScrubRefusal(`the dispatch failed (${errMessage(err)}) — nothing was dispatched, and ${refund}`, {
 					scrub: context
 				});
 			}
@@ -8507,13 +8537,15 @@ export class ScrubService implements ScrubVerbs {
 	}
 
 	/** Clear the claim (a short section): the number's outcome is recorded or refunded. */
-	private async releaseClaim(scope: { scrub: ScrubRecord; chain: ChainRecord }, caller: Caller, action: string): Promise<void> {
-		await this.store.run(() => {
-			const state = this.mustRead();
-			const scope2 = this.resolveSentScope(state, action, scope);
-			if (!scope2.chain.claim) return;
-			this.writeChain(state, scope2.scrub.scrubId, { ...scope2.chain, claim: null });
-		});
+	private releaseClaim(scope: { scrub: ScrubRecord; chain: ChainRecord }, caller: Caller, action: string): Promise<string> {
+		return this.savingAfter(
+			(state) => {
+				const scope2 = this.resolveSentScope(state, action, scope);
+				if (scope2.chain.claim) this.writeChain(state, scope2.scrub.scrubId, { ...scope2.chain, claim: null });
+				return "";
+			},
+			(why) => `; the chain's claim was not released (${why})`
+		);
 	}
 
 	/** Spend one op of a session's budget for an action, returning the spent session
@@ -8836,10 +8868,10 @@ export class ScrubService implements ScrubVerbs {
 			landed = transferred.number;
 		} catch (err) {
 			if (this.isRefundable(err)) {
-				await this.releaseClaim(scope, caller, action);
-				await this.refundBudget(scope, spentSession, "transfersBack");
+				const claim = await this.releaseClaim(scope, caller, action);
+				const refund = await this.refundBudget(scope, spentSession, "transfersBack");
 				throw new ScrubRefusal(
-					`the transfer back of #${original} failed (${errMessage(err)}) — nothing was written, and the op is refunded`,
+					`the transfer back of #${original} failed (${errMessage(err)}) — nothing was written, and ${refund}${claim}`,
 					{
 						scrub: context
 					}
@@ -8971,9 +9003,9 @@ export class ScrubService implements ScrubVerbs {
 			nodeId = created.nodeId;
 		} catch (err) {
 			if (this.isRefundable(err)) {
-				await this.releaseClaim(scope, caller, action);
-				await this.refundBudget(scope, spentSession, "rebuilds");
-				throw new ScrubRefusal(`the rebuild of #${original} failed (${errMessage(err)}) — nothing was written, and the op is refunded`, {
+				const claim = await this.releaseClaim(scope, caller, action);
+				const refund = await this.refundBudget(scope, spentSession, "rebuilds");
+				throw new ScrubRefusal(`the rebuild of #${original} failed (${errMessage(err)}) — nothing was written, and ${refund}${claim}`, {
 					scrub: context
 				});
 			}
@@ -9097,8 +9129,8 @@ export class ScrubService implements ScrubVerbs {
 			return { result: { comment: original, sourceComment, commentId: posted.id, phase: scope.chain.phase }, audit: context };
 		} catch (err) {
 			if (this.isRefundable(err)) {
-				await this.refundBudget(scope, spentSession, "rebuildComments");
-				throw new ScrubRefusal(`the comment rebuild failed (${errMessage(err)}) — nothing was written, and the op is refunded`, {
+				const refund = await this.refundBudget(scope, spentSession, "rebuildComments");
+				throw new ScrubRefusal(`the comment rebuild failed (${errMessage(err)}) — nothing was written, and ${refund}`, {
 					scrub: context
 				});
 			}
@@ -9188,14 +9220,11 @@ export class ScrubService implements ScrubVerbs {
 			nodeId = created.nodeId;
 		} catch (err) {
 			if (this.isRefundable(err)) {
-				await this.releaseClaim(scope, caller, action);
-				await this.refundBudget(scope, spentSession, "placeholders");
-				throw new ScrubRefusal(
-					`the placeholder at #${original} failed (${errMessage(err)}) — nothing was written, and the op is refunded`,
-					{
-						scrub: context
-					}
-				);
+				const claim = await this.releaseClaim(scope, caller, action);
+				const refund = await this.refundBudget(scope, spentSession, "placeholders");
+				throw new ScrubRefusal(`the placeholder at #${original} failed (${errMessage(err)}) — nothing was written, and ${refund}${claim}`, {
+					scrub: context
+				});
 			}
 			throw err; // the placeholder MAY have landed: the pre-check adopts it next call
 		}
@@ -9308,8 +9337,8 @@ export class ScrubService implements ScrubVerbs {
 			await this.gh.deleteIssue(node);
 		} catch (err) {
 			if (this.isRefundable(err)) {
-				await this.refundBudget(scope, spentSession, "placeholderDeletes");
-				throw new ScrubRefusal(`the placeholder delete failed (${errMessage(err)}) — nothing was written, and the op is refunded`, {
+				const refund = await this.refundBudget(scope, spentSession, "placeholderDeletes");
+				throw new ScrubRefusal(`the placeholder delete failed (${errMessage(err)}) — nothing was written, and ${refund}`, {
 					scrub: context
 				});
 			}
@@ -9405,17 +9434,14 @@ export class ScrubService implements ScrubVerbs {
 		try {
 			original = await this.gh.issueArchive(holdingName, nodeRead.number);
 		} catch (err) {
-			await this.refundBudget(scope, spentSession, "holdingDeletes");
-			throw new ScrubRefusal(
-				`the original could not be read for the archive (${errMessage(err)}) — nothing was written, and the op is refunded`,
-				{
-					scrub: context
-				}
-			);
+			const refund = await this.refundBudget(scope, spentSession, "holdingDeletes");
+			throw new ScrubRefusal(`the original could not be read for the archive (${errMessage(err)}) — nothing was written, and ${refund}`, {
+				scrub: context
+			});
 		}
 		// The archive write runs under the store mutex, so two holding_deletes of one chain
 		// cannot interleave their file writes.
-		await this.store.run(() => {
+		const saving = this.store.run(() => {
 			this.resolveStartedScope(this.mustRead(), caller, action, scope, "The original was read; nothing was deleted.");
 			this.store.appendArchive(
 				scope.chain.oldName,
@@ -9434,6 +9460,11 @@ export class ScrubService implements ScrubVerbs {
 				{ scrubId: scope.scrub.scrubId, oldId: scope.chain.oldId }
 			);
 		});
+		await saving.catch(async (err) => {
+			if (err instanceof ScrubRefusal) throw err;
+			const refund = await this.refundBudget(scope, spentSession, "holdingDeletes");
+			throw new ScrubRefusal(`${errMessage(err)} — the original issue was not touched, and ${refund}`, { scrub: context });
+		});
 		// The crash point: the archive is written, the delete has not run.
 		await crashPoint("holding-archived");
 		await this.pacer.acquire();
@@ -9441,8 +9472,8 @@ export class ScrubService implements ScrubVerbs {
 			await this.gh.deleteIssue(node);
 		} catch (err) {
 			if (this.isRefundable(err)) {
-				await this.refundBudget(scope, spentSession, "holdingDeletes");
-				throw new ScrubRefusal(`the holding delete failed (${errMessage(err)}) — the archive stands, and the op is refunded`, {
+				const refund = await this.refundBudget(scope, spentSession, "holdingDeletes");
+				throw new ScrubRefusal(`the holding delete failed (${errMessage(err)}) — the archive stands, and ${refund}`, {
 					scrub: context
 				});
 			}
@@ -9459,8 +9490,8 @@ export class ScrubService implements ScrubVerbs {
 				rereadFailed = true;
 			}
 			if (still) {
-				await this.refundBudget(scope, spentSession, "holdingDeletes");
-				throw new ScrubRefusal(`the holding delete failed (${errMessage(err)}) and the original is still on holding — the op is refunded`, {
+				const refund = await this.refundBudget(scope, spentSession, "holdingDeletes");
+				throw new ScrubRefusal(`the holding delete failed (${errMessage(err)}) and the original is still on holding — ${refund}`, {
 					scrub: context
 				});
 			}
@@ -9630,8 +9661,8 @@ export class ScrubService implements ScrubVerbs {
 			await write();
 		} catch (err) {
 			if (this.isRefundable(err)) {
-				await this.refundBudget(scope, spentSession, "relinks");
-				throw new ScrubRefusal(`the relink failed (${errMessage(err)}) — nothing was written, and the op is refunded`, {
+				const refund = await this.refundBudget(scope, spentSession, "relinks");
+				throw new ScrubRefusal(`the relink failed (${errMessage(err)}) — nothing was written, and ${refund}`, {
 					scrub: context
 				});
 			}
@@ -9783,8 +9814,8 @@ export class ScrubService implements ScrubVerbs {
 			else await this.gh.setIssueBody(scope.chain.oldName, landed.landedNumber, body);
 		} catch (err) {
 			if (this.isRefundable(err)) {
-				await this.refundBudget(scope, spentSession, "edits");
-				throw new ScrubRefusal(`the edit failed (${errMessage(err)}) — nothing was written, and the op is refunded`, {
+				const refund = await this.refundBudget(scope, spentSession, "edits");
+				throw new ScrubRefusal(`the edit failed (${errMessage(err)}) — nothing was written, and ${refund}`, {
 					scrub: context
 				});
 			}
