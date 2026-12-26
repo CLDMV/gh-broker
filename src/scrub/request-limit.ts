@@ -61,20 +61,25 @@ export async function limited<T>(
 	}
 }
 
-/** `source`, with every request its clients send under {@link limited}. */
+/** `source`, with every request its clients send under {@link limited}. Proxies keep Octokit's own types: only the
+ * call of `request` changes. */
 export function limitedClient(source: () => Octokit, ms: number): () => Octokit {
 	return () => {
-		const send = source().request as unknown as (route: string, params: Record<string, unknown>) => Promise<unknown>;
-		const request = (route: string, params: Record<string, unknown> = {}): Promise<unknown> => {
-			const options = isRecord(params.request) ? params.request : {};
-			const graphql = route === "POST /graphql";
-			const write = graphql ? String(params.query).trimStart().startsWith("mutation") : !route.startsWith("GET ");
-			const path = route.replace(/\{(\w+)\}/g, (slot, key: string) => String(params[key] ?? slot));
-			const name = graphql ? `the GraphQL ${write ? "mutation" : "query"}` : path;
-			const own = route === "DELETE /repos/{owner}/{repo}" ? Math.max(ms, DELETE_LIMIT_MS) : ms;
-			const outer = options.signal instanceof AbortSignal ? options.signal : undefined;
-			return limited({ name, write, ms: own, outer }, (signal) => send(route, { ...params, request: { ...options, signal } }));
-		};
-		return { request } as unknown as Octokit;
+		const client = source();
+		const request = new Proxy(client.request, {
+			apply(send, _self, [route, params = {}]: [string, Record<string, unknown>?]) {
+				const options = isRecord(params.request) ? params.request : {};
+				const graphql = route === "POST /graphql";
+				const write = graphql ? String(params.query).trimStart().startsWith("mutation") : !route.startsWith("GET ");
+				const path = route.replace(/\{(\w+)\}/g, (slot, key: string) => String(params[key] ?? slot));
+				const name = graphql ? `the GraphQL ${write ? "mutation" : "query"}` : path;
+				const own = route === "DELETE /repos/{owner}/{repo}" ? Math.max(ms, DELETE_LIMIT_MS) : ms;
+				const outer = options.signal instanceof AbortSignal ? options.signal : undefined;
+				return limited({ name, write, ms: own, outer }, (signal) =>
+					Reflect.apply(send, undefined, [route, { ...params, request: { ...options, signal } }])
+				);
+			}
+		});
+		return new Proxy(client, { get: (target, key) => (key === "request" ? request : Reflect.get(target, key)) });
 	};
 }

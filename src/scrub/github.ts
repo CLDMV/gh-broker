@@ -1774,7 +1774,8 @@ async function npmProvenanceOf(
 	const url = `https://registry.npmjs.org/${npmRegistryPath(name)}`;
 	const get = async (cut: AbortSignal | undefined) => {
 		const res = await fetch(url, { signal: cut });
-		return { res, body: res.ok ? await (async () => ({ value: (await res.json()) as unknown }))().catch(() => undefined) : undefined };
+		const read = async (): Promise<{ value: unknown }> => ({ value: await res.json() });
+		return { res, body: res.ok ? await read().catch(() => undefined) : undefined };
 	};
 	const { res: packumentRes, body } = await (ms
 		? limited({ name: `GET ${url}`, write: false, ms, outer: signal?.signal }, get)
