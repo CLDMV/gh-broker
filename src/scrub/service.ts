@@ -41,7 +41,7 @@ import { OtpRefusal, type Caller, type OtpAudit } from "../types.ts";
 import type { ScrubAudit, ScrubCallOutcome, ScrubVerbs } from "../router-core.ts";
 import type { ScrubDispatchEntry } from "../core/types.ts";
 import { SCRUB_ACTIONS, SCRUB_ACTION_ARG, SCRUB_ACTION_NAMES, SCRUB_BUDGETS, SCRUB_TOOL } from "../core/verbs/scrub/actions.ts";
-import type { ScrubStore } from "./store.ts";
+import { busyReading, type ScrubStore } from "./store.ts";
 import type { ScrubRepoIds } from "./setup.ts";
 import {
 	effectiveNow,
@@ -94,7 +94,8 @@ import {
 	type ScrubLimits,
 	walkComplete,
 	ackCovers,
-	packagesLeftOut
+	packagesLeftOut,
+	chainOver
 } from "./reservations.ts";
 import { PACKAGE_NAME_MAX } from "../core/verbs/npm-registry.ts";
 import { answerStatus, errMessage, errStatus, isRecord, isRecordArray } from "./narrow.ts";
@@ -124,6 +125,8 @@ class ApprovalNotSaved extends ScrubRefusal {}
 
 /** What a host injects: the gate and GitHub reads are the daemon's; clock and sleep are the tests'. */
 export interface ScrubServiceOptions {
+	/** Ends what the start must end (setup.ts); resolves to the read it couldn't use. */
+	settleStart?: () => Promise<{ busy?: string } | undefined>;
 	/** The single-use gate (design #291 §2). Absent: the consuming actions refuse fail closed. */
 	gate?: { authorizeOnce?(tool: string, code: unknown, user: string, notBefore: number): OtpAudit; lastScrubStep?(): number | undefined };
 	/** The GitHub reads (design #291 §3b: the broker reads the destruction set itself). Absent: reserve and open refuse fail closed. */
@@ -191,6 +194,30 @@ const NODE_ID_TOOLS = new Set(["minimize_comment", "resolve_review_thread", "rep
 function recordItemFailure(failed: RestoreFailure[], item: string, err: unknown): void {
 	const status = errStatus(err);
 	failed.push({ item, status: typeof status === "number" ? status : 0 });
+}
+
+/**
+ * Every refusal for a state that can't be used, the guard's included. A read that failed once never advises a reset.
+ * "call" is an action before anything, "run" and "drawn" a first read, "started" a call that may have done something.
+ */
+function unusableState(read: { busy?: string; gone?: string }, at: "call" | "guard" | "run" | "drawn" | "started", path = ""): string {
+	const sent = "This call's result was not saved. If it had already sent something to GitHub, that stands";
+	if (read.gone !== undefined) {
+		const why = `${at === "guard" ? "scrub guard" : "scrub is unavailable"}: ${read.gone}.`;
+		return at === "started" ? `${why} ${sent}.` : `${why} Nothing was ${at === "drawn" ? "drawn" : "run"}.`;
+	}
+	if (read.busy !== undefined) {
+		const who = at === "guard" ? "scrub guard" : at === "call" ? "scrub is unavailable" : "scrub";
+		const why = `${who}: ${busyReading(read.busy)}.`;
+		if (at === "started") return `${why} ${sent}; look at session_status before trying again.`;
+		return `${why} Nothing was ${at === "drawn" ? "drawn" : "run"}; try again.`;
+	}
+	if (at === "guard")
+		return 'scrub guard: the scrub\'s state file is unreadable — writes are refused until root runs "sudo gh-broker scrub reset"';
+	if (at === "call")
+		return `scrub is unavailable: its state file (${path}) is unreadable or corrupt. Ask the user to run "sudo gh-broker scrub reset" on the host, or "sudo gh-broker scrub import <file>" to restore the old state. Nothing was run.`;
+	const advice = `scrub's state file became unreadable: ask the user to run "sudo gh-broker scrub reset".`;
+	return at === "started" ? `${advice} ${sent}.` : `${advice} Nothing was ${at}.`;
 }
 
 /** A mapping failure (a snapshot field that cannot be read or mapped onto the API's
@@ -516,6 +543,7 @@ export class ScrubService implements ScrubVerbs {
 	readonly idProblem: () => string | undefined;
 	private readonly gate?: ScrubServiceOptions["gate"];
 	private readonly github?: ScrubGithub;
+	private readonly settleStart?: ScrubServiceOptions["settleStart"];
 
 	/** The owner half of a chain's "owner/repo" name, or a refusal — the split is
 	 * always two halves by construction (the reserve validates the name), and the
@@ -577,6 +605,7 @@ export class ScrubService implements ScrubVerbs {
 		this.repoIds = repoIds;
 		this.idProblem = idProblem;
 		this.gate = options.gate;
+		this.settleStart = options.settleStart;
 		this.github = options.github;
 		this.limits = options.limits ?? scrubLimits();
 		this.now = options.now ?? Date.now;
@@ -627,11 +656,9 @@ export class ScrubService implements ScrubVerbs {
 		// The store is the source of truth for everything scrub does, so even the state-free
 		// actions refuse while it is unusable (design #291 §3a: fails closed for scrub only).
 		const read = this.store.read();
-		if (!read.ok) {
-			throw new Error(
-				`scrub is unavailable: its state file (${this.store.path}) is unreadable or corrupt. Ask the user to run "sudo gh-broker scrub reset" on the host, or "sudo gh-broker scrub import <file>" to restore the old state. Nothing was run.`
-			);
-		}
+		if (!read.ok) throw new Error(unusableState(read, "call", this.store.path));
+		// No await where nothing is wired to settle: it would only reorder calls that run side by side.
+		if (action !== "help" && this.settleStart) await this.endOldGrants();
 		// Retention (design #291 §3a): finished/aborted chains past their 30 days go, with
 		// their archives. The sweep rides every call but help — the daemon is the store's
 		// only writer, so this is the cadence the design's single-store model gives — and is
@@ -649,6 +676,19 @@ export class ScrubService implements ScrubVerbs {
 			const after = this.store.read();
 			if (after.ok && markerSignature(after.state) !== before && !this.markers.confirms(after.state)) await this.markers.sync();
 		}
+	}
+
+	/** No action runs while a grant from before the start may still be live. */
+	private async endOldGrants(): Promise<void> {
+		let unread: { busy?: string } | undefined;
+		try {
+			unread = await this.settleStart?.();
+		} catch (err) {
+			throw new Error(`scrub: the grants from before the restart could not be ended (${errMessage(err)}). Nothing was run; try again.`, {
+				cause: err
+			});
+		}
+		if (unread) throw new Error(unusableState(unread, "call", this.store.path));
 	}
 
 	/** The action's own body. */
@@ -836,8 +876,7 @@ export class ScrubService implements ScrubVerbs {
 	/** A usable state, re-read inside the section; the dispatcher checked it, so this fails closed only on a race. */
 	private mustRead(): ScrubState {
 		const read = this.store.read();
-		if (!read.ok)
-			throw new ScrubRefusal(`scrub's state file became unreadable: ask the user to run "sudo gh-broker scrub reset". Nothing was run.`);
+		if (!read.ok) throw new ScrubRefusal(unusableState(read, "started"));
 		return read.state;
 	}
 
@@ -1034,7 +1073,7 @@ export class ScrubService implements ScrubVerbs {
 		const out: Array<{ scrubId: string; chain: ChainRecord }> = [];
 		for (const scrub of Object.values(state.scrubs))
 			for (const chain of scrub.chains) {
-				if (chain.phase === "finished" || chain.phase === "aborted") continue;
+				if (chainOver(chain)) continue;
 				if (chain.oldName.toLowerCase() === name || chain.oldId === repoId || (chain.newId !== null && chain.newId === repoId))
 					out.push({ scrubId: scrub.scrubId, chain });
 			}
@@ -2314,7 +2353,7 @@ export class ScrubService implements ScrubVerbs {
 		const tokenHash = hashToken(token);
 		const pre = this.store.read();
 		if (!pre.ok)
-			throw new ScrubRefusal('scrub\'s state file became unreadable: ask the user to run "sudo gh-broker scrub reset". Nothing was run.', {
+			throw new ScrubRefusal(unusableState(pre, "run"), {
 				scrub: { action }
 			});
 		const r = pre.state.reservation;
@@ -2680,12 +2719,9 @@ export class ScrubService implements ScrubVerbs {
 		const fullName = `${owner}/${repo}`;
 		const pre = this.store.read();
 		if (!pre.ok)
-			throw new ScrubRefusal(
-				'scrub\'s state file became unreadable: ask the user to run "sudo gh-broker scrub reset". Nothing was drawn.',
-				{
-					scrub: { action }
-				}
-			);
+			throw new ScrubRefusal(unusableState(pre, "drawn"), {
+				scrub: { action }
+			});
 		const preNow = this.effectiveNow(pre.state);
 		const grant = pre.state.grants.find((g) => g.grantId === grantId);
 		const context: ScrubAudit = grant ? { action, scrubId: grant.scrubId, session: grant.session, target: `grant ${grantId}` } : { action };
@@ -3127,7 +3163,7 @@ export class ScrubService implements ScrubVerbs {
 		// The reads were taken before the CAS (the holding reads only when the lock was not
 		// held, and the chain's maxNumber), so a failed read could not use the item up.
 		const pre = this.store.read();
-		if (!pre.ok) throw new ScrubRefusal("the store became unreadable while the draw ran", { scrub: context });
+		if (!pre.ok) throw new ScrubRefusal(unusableState(pre, "started"), { scrub: context });
 		const { issues, marker, maxNumber } = reads;
 		// The session length: recomputed at the draw from the live share (§3c), the reserve
 		// showed it as an estimate.
@@ -3820,7 +3856,7 @@ export class ScrubService implements ScrubVerbs {
 		// identified the pending reservation, so it cannot be a legitimate retry either.
 		const pre = this.store.read();
 		if (!pre.ok)
-			throw new ScrubRefusal('scrub\'s state file became unreadable: ask the user to run "sudo gh-broker scrub reset". Nothing was run.', {
+			throw new ScrubRefusal(unusableState(pre, "run"), {
 				scrub: { action: "session_open" }
 			});
 		const r = pre.state.reservation;
@@ -4237,7 +4273,7 @@ export class ScrubService implements ScrubVerbs {
 		if (this.refusedLook) throw this.refusedLook.error;
 		const pre = this.store.read();
 		if (!pre.ok)
-			throw new ScrubRefusal('scrub\'s state file became unreadable: ask the user to run "sudo gh-broker scrub reset". Nothing was run.', {
+			throw new ScrubRefusal(unusableState(pre, "run"), {
 				scrub: { action }
 			});
 		const state = pre.state;
@@ -5936,7 +5972,7 @@ export class ScrubService implements ScrubVerbs {
 		const tokenHash = hashToken(token);
 		const pre = this.store.read();
 		if (!pre.ok)
-			throw new ScrubRefusal('scrub\'s state file became unreadable: ask the user to run "sudo gh-broker scrub reset". Nothing was run.', {
+			throw new ScrubRefusal(unusableState(pre, "run"), {
 				scrub: { action }
 			});
 		const r = pre.state.reservation;
@@ -6204,7 +6240,7 @@ export class ScrubService implements ScrubVerbs {
 		const tokenHash = hashToken(token);
 		const pre = this.store.read();
 		if (!pre.ok)
-			throw new ScrubRefusal('scrub\'s state file became unreadable: ask the user to run "sudo gh-broker scrub reset". Nothing was run.', {
+			throw new ScrubRefusal(unusableState(pre, "run"), {
 				scrub: { action }
 			});
 		const r = pre.state.reservation;
@@ -6352,7 +6388,7 @@ export class ScrubService implements ScrubVerbs {
 		const tokenHash = hashToken(token);
 		const pre = this.store.read();
 		if (!pre.ok)
-			throw new ScrubRefusal('scrub\'s state file became unreadable: ask the user to run "sudo gh-broker scrub reset". Nothing was run.', {
+			throw new ScrubRefusal(unusableState(pre, "run"), {
 				scrub: { action }
 			});
 		const now = this.effectiveNow(pre.state);
@@ -7819,7 +7855,7 @@ export class ScrubService implements ScrubVerbs {
 		if (!state.ok)
 			// Fail closed: an unreadable store may be hiding an unfinished chain — the guard
 			// refuses writes rather than silently lifting.
-			return 'scrub guard: the scrub\'s state file is unreadable — writes are refused until root runs "sudo gh-broker scrub reset"';
+			return unusableState(state, "guard");
 		const chains = Object.values(state.state.scrubs)
 			.flatMap((s) => s.chains)
 			.filter((c) => c.phase !== "finished" && c.phase !== "aborted");
@@ -9995,7 +10031,7 @@ export class ScrubService implements ScrubVerbs {
 		const tokenHash = hashToken(token);
 		const pre = this.store.read();
 		if (!pre.ok)
-			throw new ScrubRefusal('scrub\'s state file became unreadable: ask the user to run "sudo gh-broker scrub reset". Nothing was run.', {
+			throw new ScrubRefusal(unusableState(pre, "run"), {
 				scrub: { action }
 			});
 		const scrub = Object.values(pre.state.scrubs).find((s) => s.tokenHash === tokenHash);
