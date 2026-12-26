@@ -35,8 +35,8 @@ afterAll(() => rmSync(ROOT, { recursive: true, force: true }));
 
 const CHILD = join(process.cwd(), "tests", "helpers", "otp-gate-child.mts");
 const OWNER = { uid: process.getuid?.() ?? 0, gid: process.getgid?.() ?? 0 };
-/** An exact step boundary a little in the past, so the clock the daemon runs on is plausible. */
-const T = Math.floor((Date.now() - 600_000) / 30_000) * 30_000;
+/** An exact step boundary, fixed: with the clock's own time, two codes within one open window can be the same by chance. */
+const T = Date.parse("2026-12-01T12:00:00Z");
 const hardLocked = {
 	...emptyUser(),
 	failures: 2,

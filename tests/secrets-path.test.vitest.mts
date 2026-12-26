@@ -246,7 +246,6 @@ describe("planSecretsPath", () => {
 			expect(msg).toBe(
 				`Couldn't check ${oldPath} against ${newPath}: it may be the same file under another name. Look at ${oldPath}, then run this again. No secrets file or config was written.`
 			);
-			expect(msg).not.toContain("mv");
 		});
 		it("no config, the old file can't be read: it stops, also when the named file holds tokens, and says which file", () => {
 			writeFileSync(oldPath, "not json SECRET-TEXT");
