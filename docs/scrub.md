@@ -16,7 +16,7 @@ A first open is also refused for an archived repository, whose issues can't be m
 
 GitHub also retires a tag when only its immutable release was deleted. Scrub can't see that: the release is no longer in the list. If such a tag is still in the repository, it can't be pushed after the recreate.
 
-A continuation is not refused for any of this, because it deletes nothing; its text lists the tags. The delete's `reserve` reads the releases again and stops for tags the chain's open didn't have, which need `accept` in that call. It also refuses a SHA-256 repository whose chain was opened by a version that didn't look at the format: abort that chain.
+A continuation is not refused for any of this, because it deletes nothing; its text lists the tags, or says that they couldn't be read. The delete's `reserve` reads the releases again and stops for tags the chain's open didn't have, which need `accept` in that call. It also refuses a SHA-256 repository whose chain was opened by a version that didn't look at the format: abort that chain.
 
 If whether the repository is archived, its object format or a release's immutable mark can't be read, a first open and a delete reserve nothing, and the refusal says what was missing. When that happens at the use of a code, the call fails like any other failed read: `repo_delete` leaves the reservation pending and a draw leaves the item ready, while `session_open` and `batch_approve` void the reservation.
 
