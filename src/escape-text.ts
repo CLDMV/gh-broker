@@ -55,5 +55,5 @@ export function cleanHaltText(text: string, limit = REASON_LIMIT): string {
 
 /** `text` as a sentence, so that one that follows doesn't run into it: with a full stop unless it ends like one. */
 export function sentence(text: string): string {
-	return /[.!?]$|\.[)\]]$/.test(text) ? text : `${text}.`;
+	return /[.!?…]$|\.[)\]]$/.test(text) ? text : `${text}.`;
 }
