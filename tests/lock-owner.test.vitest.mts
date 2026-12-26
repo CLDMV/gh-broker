@@ -31,6 +31,8 @@ import { config, makeDeps } from "./helpers/cli-deps.mjs";
 const faults = vi.hoisted(() => ({
 	stat: undefined as ((pid: number) => string | undefined) | undefined,
 	link: false,
+	/** A path whose link can't be read the next time it is asked for. */
+	once: "",
 	/** Renames and lock creations that will fail. */
 	rename: 0,
 	symlink: 0,
@@ -56,6 +58,10 @@ vi.mock("node:fs", async (original) => {
 		},
 		readlinkSync: (file: string) => {
 			if (faults.movedLink === "first" && file.includes(".stale-")) faults.first ||= file;
+			if (file === faults.once) {
+				faults.once = "";
+				throw failed("EIO");
+			}
 			const moved = faults.movedLink === "first" ? file === faults.first : faults.movedLink && file.includes(".stale-");
 			if (faults.link || moved) throw failed("EIO");
 			return fs.readlinkSync(file);
@@ -113,6 +119,7 @@ beforeEach(() => {
 afterEach(() => {
 	faults.stat = undefined;
 	faults.link = false;
+	faults.once = "";
 	faults.rename = 0;
 	faults.symlink = 0;
 	faults.movedLook = false;
@@ -267,6 +274,15 @@ describe("letting go and looking when a file call fails", () => {
 		expect(readdirSync(dir)).toEqual([]);
 	});
 
+	it("looks again when its own lock can't be read once, so the lock is gone", () => {
+		const r = locks.withLock(path, 0, () => {
+			faults.once = lock;
+			return 7;
+		});
+		expect(r).toEqual({ busy: false, value: 7 });
+		expect(readdirSync(dir)).toEqual([]);
+	});
+
 	it("leaves a lock it can't move, and returns what the work returned", () => {
 		const r = locks.withLock(path, 0, () => {
 			faults.rename = Number.POSITIVE_INFINITY;
@@ -341,9 +357,14 @@ describe("what is said when the lock is held", () => {
 	const what = "the OTP state";
 	const file = "/x/state.json.lock";
 	const named =
-		'another gh-broker process (4242) holds the lock on the OTP state. If this goes on: see what runs under that number ("ps -p 4242 -o args="), and if it isn\'t gh-broker (the broker or one of its commands), remove /x/state.json.lock while it still names 4242. If it is the broker, restart its service ("sudo systemctl restart gh-broker"); if it is a command, let it finish, continue it if it was suspended, or end it.';
+		'another gh-broker process (4242) holds the lock on the OTP state. If this goes on, root checks "ps -p 4242 -o args=": a gh-broker process is continued if suspended, then let finish or ended (the broker: "sudo systemctl restart gh-broker"); for anything else root removes the lock, right after "readlink /x/state.json.lock" still starts with 4242.';
 	const unnamed =
-		"another gh-broker process may hold the lock on the OTP state, but /x/state.json.lock can't be judged just now. If this goes on: remove it, and any \"*.lock.stale-*\" beside it, only once the broker's service is stopped and no gh-broker command is still running or suspended.";
+		'another gh-broker process may hold the lock on the OTP state, but /x/state.json.lock can\'t be judged just now. If this goes on, root stops the broker and every gh-broker command (suspended ones too), then removes it and any "*.lock.stale-*" beside it.';
+
+	it("quotes a lock file whose path a shell would split", () => {
+		expect(locks.heldText(what, 4242, "/x y/state.json.lock")).toContain(`"readlink '/x y/state.json.lock'"`);
+		expect(locks.heldText(what, undefined, "/x y/state.json.lock")).toContain("but '/x y/state.json.lock' can't be judged");
+	});
 
 	it("has the holder looked at before its lock file is removed", () => {
 		expect(locks.heldText(what, 4242, file)).toBe(named);

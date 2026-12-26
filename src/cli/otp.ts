@@ -276,12 +276,34 @@ export class StateBusy extends Error {
 	readonly path: string;
 	/** Who holds the lock and what ends it, for a caller that says what comes next itself. */
 	readonly held: string;
+	/** No lock can be made, which is not the same as somebody holding it. */
+	readonly unmakeable: boolean;
 	constructor(path: string, holder: number | undefined, lockFile: string, error?: string) {
 		const held = heldText(path, holder, lockFile, error);
 		super(`${held} Nothing was changed, run the command again${error === undefined ? "" : " once that is fixed"}.`);
 		this.name = "StateBusy";
 		this.path = path;
 		this.held = held;
+		this.unmakeable = error !== undefined;
+	}
+}
+
+/**
+ * Run a command's decision on the state under its lock, and the save it asks for. When no lock can be made, the
+ * same decision is looked at without one: with nothing to save the command goes on, with something to save it is
+ * refused. A lock somebody holds is always refused, the holder may be writing that very entry.
+ *
+ * @param exclusive The store's locking; absent in a store that has none.
+ * @param path The state file.
+ * @param decide Reads the state, and returns the save or nothing.
+ */
+export function saveLocked(exclusive: StateStore["exclusive"] | undefined, path: string, decide: () => (() => void) | undefined): void {
+	const run = (): void => decide()?.();
+	if (!exclusive) return run();
+	try {
+		exclusive(path, run);
+	} catch (err) {
+		if (!(err instanceof StateBusy && err.unmakeable) || decide()) throw err;
 	}
 }
 

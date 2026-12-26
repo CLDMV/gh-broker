@@ -23,10 +23,13 @@
  * must be a real semver, and "already installed" is judged against the DEPLOYED service (a run
  * where npm succeeded but install never did must still install). Every effect is injected.
  */
+import { shellQuote } from "../shell-quote.ts";
 import { NPM_INSTALL_COMMAND } from "./agents.ts";
 import { parseArgs } from "./install-args.ts";
 import { parseWait, type ReconnectDeps } from "./reconnect.ts";
 import type { ConfigLayer } from "./config-merge.ts";
+
+export { shellQuote };
 
 /** The effects `gh-broker upgrade` uses (the reconnect effects for its last step, plus its own). */
 export interface UpgradeDeps extends ReconnectDeps {
@@ -144,9 +147,6 @@ export interface UpgradeStep {
 	name: string;
 	command: string;
 }
-
-/** Quote one argument for a shell command line (bare when it needs no quoting). */
-export const shellQuote = (arg: string): string => (/^[A-Za-z0-9_@%+=:,./-]+$/.test(arg) ? arg : `'${arg.replace(/'/g, `'\\''`)}'`);
 
 /**
  * The steps `upgrade` runs, in order: npm install, the new binary's install, reconnect (unless

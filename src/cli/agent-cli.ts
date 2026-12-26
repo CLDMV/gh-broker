@@ -49,7 +49,7 @@ import {
 } from "./mcp-config.ts";
 import { statePathOf, type OtpDeps } from "./otp-cli.ts";
 import { addClaudeConfigDirs, type ConfigLayer } from "./config-merge.ts";
-import { spendRecentCodes, StateBusy, withoutUser } from "./otp.ts";
+import { saveLocked, spendRecentCodes, StateBusy, withoutUser } from "./otp.ts";
 import type { SmokeResult } from "./smoke.ts";
 
 /** The effects the `agent` commands (and the installer's agent step) use. */
@@ -316,17 +316,17 @@ function remove(config: ConfigLayer, user: string, d: AgentDeps): number {
 		const statePath = statePathOf(config);
 		// What it prints comes after the lock is released.
 		const say: Array<() => void> = [];
-		const clear = (): void => {
+		saveLocked(d.exclusive, statePath, () => {
 			const read = d.readState(statePath);
-			if (read.status === "ok" && Object.hasOwn(read.state.users, user)) {
-				d.writeState(statePath, spendRecentCodes(withoutUser(read.state, user), d.now()));
-				say.push(() => d.log(`${user}: cleared from ${statePath}`));
-			} else if (read.status === "corrupt") {
+			if (read.status === "corrupt") {
 				say.push(() => d.error(`${statePath} is corrupt, so ${user}'s entry was not cleared; run "sudo gh-broker otp unlock --all"`));
 			}
-		};
-		if (d.exclusive) d.exclusive(statePath, clear);
-		else clear();
+			if (read.status !== "ok" || !Object.hasOwn(read.state.users, user)) return;
+			return () => {
+				d.writeState(statePath, spendRecentCodes(withoutUser(read.state, user), d.now()));
+				say.push(() => d.log(`${user}: cleared from ${statePath}`));
+			};
+		});
 		for (const f of say) f();
 	} catch (err) {
 		// The agent is already unregistered and its socket closed; a leftover entry is harmless.

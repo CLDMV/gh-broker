@@ -18,7 +18,7 @@
  * a call that writes nothing goes on as before, and the root commands say why and change nothing.
  */
 import { describe, it, expect, afterAll, afterEach, beforeEach, vi } from "vitest";
-import { existsSync, mkdirSync, mkdtempSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 
 const faults = vi.hoisted(() => ({ lock: false }));
@@ -36,7 +36,8 @@ vi.mock("node:fs", async (original) => {
 
 const { OtpGate } = await import("../src/otp/gate.ts");
 const { base32Encode, totpAt } = await import("../src/otp/totp.ts");
-const { stateStore } = await import("../src/cli/otp.ts");
+const { stateStore, StateBusy } = await import("../src/cli/otp.ts");
+const { emptyState, emptyUser } = await import("../src/otp/state.ts");
 const { otpCommand } = await import("../src/cli/otp-cli.ts");
 const { agentCommand } = await import("../src/cli/agent-cli.ts");
 const { config: cliConfig, makeDeps } = await import("./helpers/cli-deps.mjs");
@@ -61,7 +62,7 @@ afterEach(() => {
 
 const NO_SPACE = "ENOSPC: no space left on device";
 const refused = (statePath: string, why: string): string =>
-	`OTP could not be checked: the lock ${statePath}.lock can't be made (${why}). The code was not used; send it again. Nothing was run.`;
+	`OTP could not be checked: the lock ${statePath}.lock can't be made (${why}). The code was not used; send it again once that is fixed. Nothing was run.`;
 
 function harness(statePath = join(dir, "state.json")) {
 	const config: any = {
@@ -126,29 +127,84 @@ describe("a gated call when no lock can be made", () => {
 });
 
 describe("a root command when no lock can be made", () => {
-	const missing = () => join(dir, "later", "state.json");
-	const deps = () => {
-		const store = stateStore({ uid: process.getuid?.() ?? 0, gid: process.getgid?.() ?? 0 });
+	const statePath = () => join(dir, "state.json");
+	const cfg = () => ({ ...cliConfig, otp: { seed: "cred:otp-seed", statePath: statePath() } });
+	const why = () => `the lock ${statePath()}.lock can't be made (${NO_SPACE}).`;
+	const deps = (over: Record<string, unknown> = {}) => {
+		const store = stateStore({ uid: process.getuid?.() ?? 0, gid: process.getgid?.() ?? 0 }, { lockWait: 50 } as any);
 		return makeDeps({
 			readState: (p: string) => store.read(p),
 			writeState: (p: string, s: any) => store.write(p, s),
-			exclusive: store.exclusive
+			exclusive: store.exclusive,
+			...over
 		});
 	};
-	const why = () => `the lock ${missing()}.lock can't be made (ENOENT: no such file or directory).`;
+	const saved = (users: string[]): string => {
+		const entry = { ...emptyUser(), failures: 1 };
+		const text = JSON.stringify({ ...emptyState(), users: Object.fromEntries(users.map((user) => [user, entry])) });
+		writeFileSync(statePath(), text);
+		return text;
+	};
 
-	it("otp unlock says why and changes nothing", async () => {
-		const { d } = deps();
-		const cfg = { ...cliConfig, otp: { seed: "cred:otp-seed", statePath: missing() } };
-		await expect(otpCommand("unlock", ["repo"], cfg as any, d)).rejects.toThrow(
-			`${why()} Nothing was changed, run the command again once that is fixed.`
-		);
+	it("otp unlock with no state file says so, as before", async () => {
+		faults.lock = true;
+		const { d, out } = deps();
+		expect(await otpCommand("unlock", ["repo"], cfg() as any, d)).toBe(0);
+		expect(out).toEqual([`nothing to unlock: no state file at ${statePath()}`]);
+		expect(existsSync(statePath())).toBe(false);
 	});
 
-	it("agent remove finishes, and says why the entry wasn't cleared", async () => {
+	it("otp unlock of a user with no entry says so, as before", async () => {
+		const before = saved(["other"]);
+		faults.lock = true;
+		const { d, out } = deps();
+		expect(await otpCommand("unlock", ["repo"], cfg() as any, d)).toBe(0);
+		expect(out.join("\n")).toContain("repo has no lock state; nothing to clear");
+		expect(readFileSync(statePath(), "utf8")).toBe(before);
+	});
+
+	it.each([["repo"], ["--all"]])("otp unlock %s with something to save is refused and changes nothing", async (which) => {
+		const before = saved(["repo"]);
+		faults.lock = true;
+		const { d, out } = deps();
+		await expect(otpCommand("unlock", [which], cfg() as any, d)).rejects.toThrow(
+			`${why()} Nothing was changed, run the command again once that is fixed.`
+		);
+		expect(out).toEqual([]);
+		expect(readFileSync(statePath(), "utf8")).toBe(before);
+	});
+
+	it("otp unlock is refused when the entry appears after the lock couldn't be made", async () => {
+		const { d } = deps({
+			exclusive: () => {
+				saved(["repo"]);
+				throw new StateBusy(statePath(), undefined, `${statePath()}.lock`, NO_SPACE);
+			}
+		});
+		await expect(otpCommand("unlock", ["repo"], cfg() as any, d)).rejects.toThrow(why());
+	});
+
+	it("agent remove with nothing to clear is quiet about the lock state, as before", async () => {
+		faults.lock = true;
 		const { d, err } = deps();
-		const cfg = { ...cliConfig, otp: { seed: "cred:otp-seed", statePath: missing() } };
-		expect(await agentCommand("remove", ["repo"], cfg as any, d)).toBe(0);
+		expect(await agentCommand("remove", ["repo"], cfg() as any, d)).toBe(0);
+		expect(err.join("\n")).not.toContain("lock state");
+	});
+
+	it("agent remove with an entry finishes, and says why it wasn't cleared", async () => {
+		const before = saved(["repo"]);
+		faults.lock = true;
+		const { d, err } = deps();
+		expect(await agentCommand("remove", ["repo"], cfg() as any, d)).toBe(0);
 		expect(err).toContain(`repo: lock state not cleared: ${why()} "sudo gh-broker otp unlock repo" clears it later.`);
+		expect(readFileSync(statePath(), "utf8")).toBe(before);
+	});
+
+	it("a lock somebody holds is reported with nothing to clear too, since its holder may be writing the entry", async () => {
+		symlinkSync("1:held", `${statePath()}.lock`);
+		await expect(otpCommand("unlock", ["repo"], cfg() as any, deps().d)).rejects.toThrow(`holds the lock on ${statePath()}`);
+		const { d, err } = deps();
+		expect(await agentCommand("remove", ["repo"], cfg() as any, d)).toBe(0);
+		expect(err.join("\n")).toContain(`holds the lock on ${statePath()}`);
 	});
 });

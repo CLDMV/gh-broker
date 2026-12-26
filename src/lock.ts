@@ -59,6 +59,7 @@
 import { randomBytes } from "node:crypto";
 import { lstatSync, readFileSync, readdirSync, readlinkSync, renameSync, rmSync, symlinkSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
+import { shellQuote } from "./shell-quote.ts";
 import { printWarning } from "./warn.ts";
 
 /** How long an entry that names no process may stand before it counts as stale. */
@@ -215,16 +216,31 @@ function movedAside(file: string, mine: string): (Seen & { at: string }) | { unl
 	return oldest;
 }
 
+/** Whether the link at `at` is `mine`; undefined when it can't be looked at just now. */
+function isMine(at: string, mine: string): boolean | undefined {
+	try {
+		return readlinkSync(at) === mine;
+	} catch (err) {
+		// Gone, or no link at all: not ours. Anything else can pass.
+		return ["ENOENT", "ENOTDIR", "EINVAL"].includes((err as NodeJS.ErrnoException).code ?? "") ? false : undefined;
+	}
+}
+
 /**
- * Where `mine` is now. The place is read first: a lock only ever moves from there to an aside one. `listed` is false
+ * Where `mine` is now. The place is read first: a lock only ever moves from there to an aside one. `sure` is false
  * when the aside ones couldn't be looked for.
  */
-function placesOf(file: string, mine: string): { found: string[]; listed: boolean } {
-	const here = readlinkOrUndefined(file) === mine ? [file] : [];
+function placesOf(file: string, mine: string): { found: string[]; sure: boolean } {
+	let sure = true;
+	const mineAt = (at: string): boolean => {
+		const is = isMine(at, mine);
+		if (is === undefined) sure = false;
+		return is === true;
+	};
+	const here = mineAt(file) ? [file] : [];
 	const aside = asideOf(file);
-	const listed = Array.isArray(aside);
-	const found = [...here, ...(listed ? aside.filter((at) => readlinkOrUndefined(at) === mine) : [])];
-	return { found, listed };
+	if (!Array.isArray(aside)) return { found: here, sure: false };
+	return { found: [...here, ...aside.filter(mineAt)], sure };
 }
 
 /** Whether `mine` still holds the lock: in its place, or moved aside. */
@@ -257,10 +273,10 @@ function sleep(ms: number): void {
 function release(file: string, mine: string): void {
 	// Again after each removal, until a pass finds nothing: the lock may be moved aside meanwhile.
 	for (let tries = 0; tries < RELEASE_TRIES; tries++) {
-		const { found, listed } = placesOf(file, mine);
+		const { found, sure } = placesOf(file, mine);
 		const [at] = found;
 		if (at === undefined) {
-			if (listed) return;
+			if (sure) return;
 			sleep(POLL_MS);
 			continue;
 		}
@@ -281,10 +297,11 @@ function release(file: string, mine: string): void {
  */
 export function heldText(what: string, holder: number | undefined, lockFile: string, error?: string): string {
 	if (error !== undefined) return `the lock ${lockFile} can't be made (${error}).`;
+	const file = shellQuote(lockFile);
 	if (holder === undefined) {
-		return `another gh-broker process may hold the lock on ${what}, but ${lockFile} can't be judged just now. If this goes on: remove it, and any "*.lock.stale-*" beside it, only once the broker's service is stopped and no gh-broker command is still running or suspended.`;
+		return `another gh-broker process may hold the lock on ${what}, but ${file} can't be judged just now. If this goes on, root stops the broker and every gh-broker command (suspended ones too), then removes it and any "*.lock.stale-*" beside it.`;
 	}
-	return `another gh-broker process (${holder}) holds the lock on ${what}. If this goes on: see what runs under that number ("ps -p ${holder} -o args="), and if it isn't gh-broker (the broker or one of its commands), remove ${lockFile} while it still names ${holder}. If it is the broker, restart its service ("sudo systemctl restart gh-broker"); if it is a command, let it finish, continue it if it was suspended, or end it.`;
+	return `another gh-broker process (${holder}) holds the lock on ${what}. If this goes on, root checks "ps -p ${holder} -o args=": a gh-broker one is ended (the broker: "sudo systemctl restart gh-broker") or let finish; for anything else root removes the lock, right after "readlink ${file}" still starts with ${holder}.`;
 }
 
 /** A failed file call's code and text, without the call and the two paths Node appends. */
@@ -368,13 +385,5 @@ export function withLock<T>(path: string, wait: number, work: (lock: LockHandle)
 		return { busy: false, value: work({ held: true, still: () => holds(file, mine) }) };
 	} finally {
 		release(file, mine);
-	}
-}
-
-function readlinkOrUndefined(file: string): string | undefined {
-	try {
-		return readlinkSync(file);
-	} catch {
-		return undefined;
 	}
 }
