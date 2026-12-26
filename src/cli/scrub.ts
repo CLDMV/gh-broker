@@ -791,7 +791,7 @@ function leftBehind(chain: ChainRecord): string[] {
 		"maybe-back": "In the holding repo or already in the recreated repo, as a transfer back got no answer",
 		copied: `In the holding repo, with a rebuilt copy in ${name} on another number`,
 		"maybe-copied": "In the holding repo, and a rebuilt copy may exist, as a rebuild got no answer",
-		held: "In the holding repo, and nothing will move them back"
+		held: "Recorded as in the holding repo, and nothing will move them back"
 	};
 	const places = new Map<string, string[]>();
 	for (const [key, m] of issuesInHolding(chain).sort(([, x], [, y]) => x.originalNumber - y.originalNumber)) {
