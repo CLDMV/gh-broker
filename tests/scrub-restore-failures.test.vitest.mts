@@ -134,6 +134,22 @@ describe("who may waive what", () => {
 	});
 });
 
+describe("the failure that counts", () => {
+	it.each([
+		["404 then 403", [404, 403], false],
+		["403 then 404", [403, 404], true],
+		["404, 403, then 404 again", [404, 403, 404], true]
+	])("is the last try: after %s, whether the agent may waive", async (_name, statuses, may) => {
+		const createLabel = vi.fn();
+		for (const status of statuses) createLabel.mockRejectedValueOnce(failWith(status));
+		const h = built({ snapshot: withKinds({ labels: [{ name: "bug" }] }) }, { createLabel });
+		for (let i = 0; i < statuses.length; i++) await restore(h, "labels");
+		const waive = agentWaive(h, "labels", "bug");
+		if (may) await expect(waive).resolves.toBeTruthy();
+		else await expect(waive).rejects.toThrow(/needs ROOT to waive/);
+	});
+});
+
 describe("a failed list read", () => {
 	const hooks = [9, 10].map((id) => ({ id, config: { url: "https://hooks.example.com/x" }, events: ["push"], active: false }));
 	const items = ["9@hooks.example.com", "10@hooks.example.com"];
@@ -188,6 +204,7 @@ describe("a failed list read", () => {
 		await expect(restore(h, "labels")).resolves.toBeTruthy();
 		await restore(h, "labels");
 		expect(stored(h).restoreFailures.labels).toEqual([{ item: "bug", status: 404 }]);
+		expect(h.manual()).toContain(`labels "bug" failed with 404 — waivable with restore_waive`);
 		await expect(agentWaive(h, "labels", "bug")).resolves.toBeTruthy();
 	});
 });
@@ -263,12 +280,18 @@ describe("waiving actions", () => {
 	});
 
 	/** A harness whose first switch of Actions on has root's waive land under it; `off` answers the switch off. */
-	const racing = (off: () => Promise<void>, gh: Record<string, unknown> = {}) => {
+	const racing = (
+		off: () => Promise<void>,
+		gh: Record<string, unknown> = {},
+		on: () => Promise<void> = async () => {},
+		over: Partial<ChainRecord> = {}
+	) => {
 		const setActionsPermissions = vi.fn(async (_name: string, patch: { enabled: boolean }) => {
-			if (patch.enabled) await rootWaive(h, "actions", "actions");
-			else await off();
+			if (!patch.enabled) return off();
+			await rootWaive(h, "actions", "actions");
+			await on();
 		});
-		const h: Harness = built(failed(403), { setActionsPermissions, ...gh });
+		const h: Harness = built({ ...failed(403), ...over }, { setActionsPermissions, ...gh });
 		return { h, setActionsPermissions };
 	};
 
@@ -287,6 +310,30 @@ describe("waiving actions", () => {
 		await restore(h, "actions");
 		expect(stored(h).restoreFailures.actions).toContainEqual({ item: "actions:off", status: 500 });
 		expect(stored(h).waivedItems.actions).toEqual([]);
+		expect(stored(h).phase).toBe("restored");
+		await expect(h.call(actionArgs({ action: "finish" }))).rejects.toThrow(/runs in the actions-on phase/);
+	});
+
+	it("by root during a call whose switch on fails: Actions is switched off again", async () => {
+		const lost = async () => {
+			throw failWith(500);
+		};
+		const { h, setActionsPermissions } = racing(async () => {}, {}, lost);
+		await expect(restore(h, "actions")).resolves.toMatchObject({ phase: "actions-on" });
+		expect(setActionsPermissions.mock.calls.map((c) => c[1].enabled)).toEqual([true, false]);
+		expect(stored(h).waivedItems.actions).toHaveLength(1);
+	});
+
+	it("by root during a call whose own switch off failed: a second one that works keeps the waiver", async () => {
+		const off = vi.fn().mockRejectedValueOnce(failWith(500)).mockResolvedValue(undefined);
+		const snapshot = withKinds({
+			actions: { permissions: { enabled: true, allowed_actions: "selected" }, selected_actions: { patterns_allowed: [] } }
+		});
+		const { h } = racing(off, { setSelectedActions: failing(422) }, undefined, { snapshot });
+		await restore(h, "actions");
+		expect(off).toHaveBeenCalledTimes(2);
+		expect(stored(h).waivedItems.actions).toHaveLength(1);
+		expect(stored(h).phase).toBe("actions-on");
 	});
 
 	it("by root during a call that then fails: Actions is switched off again", async () => {
