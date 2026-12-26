@@ -4785,10 +4785,8 @@ export class ScrubService implements ScrubVerbs {
 			try {
 				const leftOut = new Set([...recordedNodes(this.mustRead()), ...settled.flatMap((s) => s.to ?? [])]);
 				found = await this.gh.findTransferredIssue(scope.chain.oldId, record.createdAt ?? "", leftOut);
-				const rivals =
-					found && record.createdAt
-						? pendingAt(this.mustRead(), scope.chain.oldId, record.createdAt).filter((k) => k !== key && !settled.some((s) => s.from === k))
-						: [];
+				const own = [key, ...settled.map((s) => s.from)];
+				const rivals = found && record.createdAt ? pendingAt(this.mustRead(), record.createdAt, own) : [];
 				if (rivals.length > 0) throw new Error(`the issue found would fit ${rivals.join(", ")} as well`);
 			} catch (err) {
 				throw new ScrubRefusal(
