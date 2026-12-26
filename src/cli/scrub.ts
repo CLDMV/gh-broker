@@ -313,7 +313,8 @@ async function resume(rest: string[], config: ConfigLayer, d: ScrubDeps): Promis
 					...(existing?.[1] ?? {}),
 					originalNumber: halt.originalNumber!,
 					resolution: "transferred-back",
-					landedNumber: halt.landed
+					landedNumber: halt.landed,
+					...(halt.landedNode === undefined ? {} : { landedNode: halt.landedNode })
 				};
 			}
 		} else {
