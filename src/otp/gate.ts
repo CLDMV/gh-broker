@@ -52,6 +52,7 @@ import {
 	emptyUser,
 	personOf,
 	scrubHalf,
+	spentAhead,
 	userState,
 	type HardLock,
 	type MachinePerson,
@@ -319,6 +320,16 @@ export class OtpGate implements OtpGateSeam {
 		);
 	}
 
+	/** Refuses a right code when the spent mark is far ahead of the clock. No guess is counted. */
+	private refuseAhead(tool: string, step: number, now: number, otp: "refused" | "single-use"): void {
+		const until = spentAhead(step, now);
+		if (!until) return;
+		throw new OtpRefusal(
+			`OTP codes for ${tool} are refused: codes are marked as spent until ${until}, which is ahead of the clock. Another code won't help. Ask the user to run "sudo gh-broker otp status" on ${this.host}. Nothing was run.`,
+			{ otp }
+		);
+	}
+
 	private authorizeBody(tool: string, code: unknown, user: string, locked: boolean): OtpAudit {
 		const now = this.now();
 		const read = this.state.read();
@@ -381,6 +392,7 @@ export class OtpGate implements OtpGateSeam {
 		// an invalid seed escaped as a raw TypeError (design #175 §5.13). Availability's
 		// otpSetupProblem/readSeed still gate the router path; this is the gate's own read.
 		const counter = verifyCode(this.secrets.resolve(this.config.otp!.seed).trim(), code, now, this.machine);
+		if (counter !== undefined) this.refuseAhead(tool, state.lastAcceptedStep, now, "refused");
 		const id = createHmac("sha256", this.idKey).update(`${user}\0${code}`).digest("hex").slice(0, 16);
 		const { state: after, outcome } = stepOtp(
 			person,
@@ -526,6 +538,8 @@ export class OtpGate implements OtpGateSeam {
 					throw new OtpRefusal("OTP could not be checked. Nothing was run.", { otp: "single-use" });
 			}
 		}
+
+		this.refuseAhead(tool, scrubHalf(state).lastAcceptedStep, now, "single-use");
 
 		// The matched step must have started at or after the reservation: step N begins at
 		// N × 30 s. A code generated before the reservation (e.g. for an earlier one) is refused
