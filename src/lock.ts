@@ -25,7 +25,8 @@
  * gone is taken over at once; one whose process lives is taken over after a minute.
  *
  * A live lock that was moved aside (`<path>.lock.stale-*`) still counts as held. Finding one needs a folder that can
- * be listed: in one that can't, none is seen, and callers taking over a stale lock at once can both get in.
+ * be listed: in one that may not be read, none is seen, and callers taking over a stale lock at once can both get in.
+ * A listing that fails for another reason is tried again, within the same wait.
  */
 import { randomBytes } from "node:crypto";
 import { lstatSync, readdirSync, readlinkSync, renameSync, rmSync, symlinkSync, unlinkSync } from "node:fs";
@@ -37,6 +38,10 @@ const STALE_MS = 60_000;
 const POLL_MS = 5;
 /** A guard against a path that keeps vanishing between the failed create and the look. */
 const MAX_TRIES = 1000;
+/** The passes letting go takes before it leaves what it couldn't find to age out. */
+const RELEASE_TRIES = 10;
+/** A listing that fails with one of these finds nothing moved aside, however often it is tried. */
+const NO_LISTING = new Set(["EACCES", "EPERM", "ENOENT", "ENOTDIR"]);
 
 /** What the work is told about its lock. */
 export interface LockHandle {
@@ -108,26 +113,34 @@ function same(a: Seen | undefined, b: Seen): boolean {
 	return a.link ? a.target === b.target : a.mtime === b.mtime;
 }
 
-/** Every place a lock of `file` was moved aside to. A folder that can't be read shows none. */
-function asideOf(file: string): string[] {
+/**
+ * Every place a lock of `file` was moved aside to. A folder that is missing or may not be read shows none; undefined
+ * when it can't be listed just now (too many open files, say), so the caller tries again.
+ */
+function asideOf(file: string): string[] | undefined {
 	const prefix = `${basename(file)}.stale-`;
 	try {
 		return readdirSync(dirname(file))
 			.filter((name) => name.startsWith(prefix))
 			.map((name) => join(dirname(file), name));
-	} catch {
-		return [];
+	} catch (err) {
+		return NO_LISTING.has((err as NodeJS.ErrnoException).code ?? "") ? [] : undefined;
 	}
 }
 
-/** The oldest live lock that was moved aside and isn't `mine`: it still counts as held. Stale ones are removed. */
-function movedAside(file: string, mine: string): Seen | undefined {
-	let oldest: Seen | undefined;
-	for (const at of asideOf(file)) {
+/**
+ * The oldest live lock that was moved aside and isn't `mine`: it still counts as held. Stale ones are removed.
+ * `unlisted` when the folder can't be listed just now, so there may be one.
+ */
+function movedAside(file: string, mine: string): (Seen & { at: string }) | "unlisted" | undefined {
+	const aside = asideOf(file);
+	if (aside === undefined) return "unlisted";
+	let oldest: (Seen & { at: string }) | undefined;
+	for (const at of aside) {
 		const seen = look(at);
 		if (seen === undefined || seen.target === mine) continue;
 		if (!stale(seen, mine)) {
-			if (oldest === undefined || seen.mtime < oldest.mtime) oldest = seen;
+			if (oldest === undefined || seen.mtime < oldest.mtime) oldest = { ...seen, at };
 			continue;
 		}
 		try {
@@ -139,15 +152,20 @@ function movedAside(file: string, mine: string): Seen | undefined {
 	return oldest;
 }
 
-/** Where `mine` is now. The place is read first: a lock only ever moves from there to an aside one. */
-function placesOf(file: string, mine: string): string[] {
+/**
+ * Where `mine` is now. The place is read first: a lock only ever moves from there to an aside one. `listed` is false
+ * when the aside ones couldn't be looked for.
+ */
+function placesOf(file: string, mine: string): { found: string[]; listed: boolean } {
 	const here = readlinkOrUndefined(file) === mine ? [file] : [];
-	return [...here, ...asideOf(file).filter((at) => readlinkOrUndefined(at) === mine)];
+	const aside = asideOf(file);
+	const found = [...here, ...(aside ?? []).filter((at) => readlinkOrUndefined(at) === mine)];
+	return { found, listed: aside !== undefined };
 }
 
 /** Whether `mine` still holds the lock: in its place, or moved aside and not stale. */
 function holds(file: string, mine: string): boolean {
-	return placesOf(file, mine).some((at) => {
+	return placesOf(file, mine).found.some((at) => {
 		if (at === file) return true;
 		const seen = look(at);
 		return seen !== undefined && !stale(seen, mine);
@@ -182,9 +200,16 @@ function sleep(ms: number): void {
 
 function release(file: string, mine: string): void {
 	// Again after each removal, until a pass finds nothing: the lock may be moved aside meanwhile.
-	for (let found = placesOf(file, mine); found.length > 0; found = placesOf(file, mine)) {
+	for (let tries = 0; tries < RELEASE_TRIES; tries++) {
+		const { found, listed } = placesOf(file, mine);
+		const [at] = found;
+		if (at === undefined) {
+			if (listed) return;
+			sleep(POLL_MS);
+			continue;
+		}
 		try {
-			unlinkSync(found[0]!);
+			unlinkSync(at);
 		} catch (err) {
 			if ((err as NodeJS.ErrnoException).code !== "ENOENT") return; // taken over once it counts as stale
 		}
@@ -205,9 +230,11 @@ export function withLock<T>(path: string, wait: number, work: (lock: LockHandle)
 	// The wait runs on the monotonic clock; only a lock file's age is wall-clock time.
 	const deadline = performance.now() + wait;
 	let handle: LockHandle = NONE;
+	/** Where the holder seen last has its lock. */
+	let named = file;
 	for (let tries = 0; ; tries++) {
 		// Never go on without the lock beside a holder that was seen: refuse after the last try.
-		if (tries > MAX_TRIES) return { busy: true, holder: undefined, lockFile: file };
+		if (tries > MAX_TRIES) return { busy: true, holder: undefined, lockFile: named };
 		let made = true;
 		try {
 			symlinkSync(mine, file);
@@ -224,6 +251,13 @@ export function withLock<T>(path: string, wait: number, work: (lock: LockHandle)
 			break;
 		}
 		if (made) release(file, mine);
+		if (other === "unlisted") {
+			// Nobody can be named: there may be a holder, or none.
+			if (performance.now() >= deadline) return { busy: true, holder: undefined, lockFile: file };
+			sleep(POLL_MS);
+			continue;
+		}
+		named = other?.at ?? file;
 		const seen = other ?? look(file);
 		if (!seen) continue;
 		if (stale(seen, mine)) {
@@ -239,7 +273,7 @@ export function withLock<T>(path: string, wait: number, work: (lock: LockHandle)
 		const id = seen.target ?? `${seen.link}:${seen.mtime}`;
 		if (gaveUp.get(file) === id || performance.now() >= deadline) {
 			gaveUp.set(file, id);
-			return { busy: true, holder: holderOf(seen.target), lockFile: file };
+			return { busy: true, holder: holderOf(seen.target), lockFile: named };
 		}
 		sleep(POLL_MS);
 	}
