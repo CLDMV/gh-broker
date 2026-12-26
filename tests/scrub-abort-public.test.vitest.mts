@@ -220,3 +220,38 @@ describe("the approval of an open", () => {
 		expect(out.summary[1]).toContain(`${after}${PUBLIC}`);
 	});
 });
+
+describe("a repo made public after the check, at the last read before the transfer", () => {
+	const LAST = `doesn't read as private, and GitHub doesn't transfer issues from a private repo to a public one) — nothing was written`;
+
+	it.each<[string, Partial<Live>]>([
+		["public", { private: false }],
+		["not said to be either", {}]
+	])("abort refuses before the request and gives the budget back when it is %s", async (_name, then) => {
+		const t = setup({ movedOut: movedOut(1), retry: ["node-1"] } as Partial<ChainRecord>);
+		t.h.github.issueNodeById = vi.fn(async (nodeId: string) => ({ nodeId, number: 31, repoDatabaseId: 22 }));
+		t.identity.mockResolvedValueOnce({ id: 11, fullName: REPO, private: true }).mockResolvedValueOnce({ id: 11, fullName: REPO, ...then });
+		const before = t.stored();
+		const text = await refusal(t.abort());
+		expect(text).toContain(`the transfer back of #1 failed (${REPO} ${LAST}`);
+		expect(t.transferNode).not.toHaveBeenCalled();
+		expect(t.stored()).toEqual(before);
+	});
+
+	it.each<[string, Partial<Live>]>([
+		["public", { private: false }],
+		["not said to be either", {}]
+	])("issue_transfer_back does the same when it is %s", async (_name, then) => {
+		const h = walk.harness(
+			walk.scrubFixture([walk.chainFixture({ movedOut: { "node-1": { originalNumber: 1, resolution: "in-holding" as const } } })])
+		);
+		(h.github.identity as ReturnType<typeof vi.fn>)
+			.mockResolvedValueOnce({ id: 42, fullName: REPO, private: true })
+			.mockResolvedValueOnce({ id: 42, fullName: REPO, ...then });
+		const before = h.readState().scrubs["scrub-1"]!.chains[0]!;
+		const text = await refusal(h.call(actionArgs({ action: "issue_transfer_back", originalNumber: 1 })));
+		expect(text).toContain(`the transfer back of #1 failed (${REPO} ${LAST}`);
+		expect(h.github.transferNode).not.toHaveBeenCalled();
+		expect(h.readState().scrubs["scrub-1"]!.chains[0]).toEqual(before);
+	});
+});
