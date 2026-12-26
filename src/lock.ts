@@ -23,9 +23,13 @@
  * The lock is never a new reason for the broker to refuse. If it can't be created or removed
  * (disk full, no permission, no folder), the work runs without it. A lock whose process is
  * gone is taken over at once; one whose process lives is taken over after a minute.
+ *
+ * A live lock that was moved aside (`<path>.lock.stale-*`) still counts as held. Finding one needs a folder that can
+ * be listed: in one that can't, none is seen, and callers taking over a stale lock at once can both get in.
  */
 import { randomBytes } from "node:crypto";
-import { lstatSync, readlinkSync, renameSync, rmSync, symlinkSync, unlinkSync } from "node:fs";
+import { lstatSync, readdirSync, readlinkSync, renameSync, rmSync, symlinkSync, unlinkSync } from "node:fs";
+import { basename, dirname, join } from "node:path";
 
 /** How long a lock may stand before it counts as stale, even if its process lives. */
 const STALE_MS = 60_000;
@@ -104,41 +108,72 @@ function same(a: Seen | undefined, b: Seen): boolean {
 	return a.link ? a.target === b.target : a.mtime === b.mtime;
 }
 
+/** Every place a lock of `file` was moved aside to. A folder that can't be read shows none. */
+function asideOf(file: string): string[] {
+	const prefix = `${basename(file)}.stale-`;
+	try {
+		return readdirSync(dirname(file))
+			.filter((name) => name.startsWith(prefix))
+			.map((name) => join(dirname(file), name));
+	} catch {
+		return [];
+	}
+}
+
+/** The oldest live lock that was moved aside and isn't `mine`: it still counts as held. Stale ones are removed. */
+function movedAside(file: string, mine: string): Seen | undefined {
+	let oldest: Seen | undefined;
+	for (const at of asideOf(file)) {
+		const seen = look(at);
+		if (seen === undefined || seen.target === mine) continue;
+		if (!stale(seen, mine)) {
+			if (oldest === undefined || seen.mtime < oldest.mtime) oldest = seen;
+			continue;
+		}
+		try {
+			rmSync(at, { recursive: true, force: true });
+		} catch {
+			// It blocks nobody.
+		}
+	}
+	return oldest;
+}
+
+/** Where `mine` is now. The place is read first: a lock only ever moves from there to an aside one. */
+function placesOf(file: string, mine: string): string[] {
+	const here = readlinkOrUndefined(file) === mine ? [file] : [];
+	return [...here, ...asideOf(file).filter((at) => readlinkOrUndefined(at) === mine)];
+}
+
+/** Whether `mine` still holds the lock: in its place, or moved aside and not stale. */
+function holds(file: string, mine: string): boolean {
+	return placesOf(file, mine).some((at) => {
+		if (at === file) return true;
+		const seen = look(at);
+		return seen !== undefined && !stale(seen, mine);
+	});
+}
+
 /**
- * Take a stale lock over: rename it to a random name and look at what was moved. If it is the
- * one judged stale, delete it. If another process was faster and it is a new lock, put it back.
- * Putting back creates the link again, which fails if there is a lock already; a rename would
- * replace that one.
+ * Move a stale lock aside, then delete it only if it is still the one that was judged stale: two callers that judge
+ * the same lock stale can't both remove it, so neither deletes the one the other has just made. A lock that changed
+ * meanwhile stays where it was moved to, which counts as held. False when it can't be moved or deleted.
  */
-function takeOver(file: string, judged: Seen): "gone" | "again" | "stuck" {
+function takeOver(file: string, judged: Seen): boolean {
 	const away = `${file}.stale-${randomBytes(6).toString("hex")}`;
 	try {
 		renameSync(file, away);
 	} catch (err) {
-		return (err as NodeJS.ErrnoException).code === "ENOENT" ? "gone" : "stuck";
+		return (err as NodeJS.ErrnoException).code === "ENOENT";
 	}
 	const moved = look(away);
-	if (!moved || same(moved, judged)) {
-		try {
-			rmSync(away, { recursive: true, force: true });
-		} catch {
-			return "stuck";
-		}
-		return "gone";
-	}
-	if (moved.link && moved.target !== undefined) {
-		try {
-			symlinkSync(moved.target, file);
-		} catch {
-			/* there is a lock again already: the moved one is dropped */
-		}
-	}
+	if (moved !== undefined && !same(moved, judged)) return true;
 	try {
 		rmSync(away, { recursive: true, force: true });
+		return true;
 	} catch {
-		/* a leftover with a random name: harmless */
+		return false;
 	}
-	return "again";
 }
 
 function sleep(ms: number): void {
@@ -146,10 +181,13 @@ function sleep(ms: number): void {
 }
 
 function release(file: string, mine: string): void {
-	try {
-		if (readlinkSync(file) === mine) unlinkSync(file);
-	} catch {
-		/* not ours any more, or gone */
+	// Again after each removal, until a pass finds nothing: the lock may be moved aside meanwhile.
+	for (let found = placesOf(file, mine); found.length > 0; found = placesOf(file, mine)) {
+		try {
+			unlinkSync(found[0]!);
+		} catch (err) {
+			if ((err as NodeJS.ErrnoException).code !== "ENOENT") return; // taken over once it counts as stale
+		}
 	}
 }
 
@@ -170,19 +208,26 @@ export function withLock<T>(path: string, wait: number, work: (lock: LockHandle)
 	for (let tries = 0; ; tries++) {
 		// Never go on without the lock beside a holder that was seen: refuse after the last try.
 		if (tries > MAX_TRIES) return { busy: true, holder: undefined, lockFile: file };
+		let made = true;
 		try {
 			symlinkSync(mine, file);
-			gaveUp.delete(file);
-			handle = { held: true, still: () => readlinkOrUndefined(file) === mine };
-			break;
 		} catch (err) {
 			if ((err as NodeJS.ErrnoException).code !== "EEXIST") break; // can't be created: no lock
+			made = false;
 		}
-		const seen = look(file);
+		const other = movedAside(file, mine);
+		if (made && other === undefined) {
+			// Looked at after the search: a holder letting go can remove the lock that took its place.
+			if (!holds(file, mine)) continue;
+			gaveUp.delete(file);
+			handle = { held: true, still: () => holds(file, mine) };
+			break;
+		}
+		if (made) release(file, mine);
+		const seen = other ?? look(file);
 		if (!seen) continue;
 		if (stale(seen, mine)) {
-			const r = takeOver(file, seen);
-			if (r === "stuck") {
+			if (!takeOver(file, seen)) {
 				if (!logged.has(file)) {
 					logged.add(file);
 					console.error(`gh-broker: the stale lock ${file} can't be removed; going on without a lock`);
