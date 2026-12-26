@@ -107,10 +107,12 @@ import {
 	packagesLeftOut,
 	pendingAt,
 	recordedNodes,
-	retireWay
+	retireWay,
+	mayBeOf,
+	recordSecond
 } from "./reservations.ts";
 import { PACKAGE_NAME_MAX } from "../core/verbs/npm-registry.ts";
-import { answerStatus, errMessage, errStatus, isRecord, isRecordArray, secondOf } from "./narrow.ts";
+import { answerStatus, errMessage, errStatus, isRecord, isRecordArray } from "./narrow.ts";
 import { escapeText, shellQuote } from "../escape-text.ts";
 
 /**
@@ -4805,48 +4807,47 @@ export class ScrubService implements ScrubVerbs {
 				skipped.push(`${issue} could not be read (${escapeText(errMessage(err))}): run abort again`);
 			}
 		}
-		while (lost[0]) {
-			const [first] = lost;
-			const createdAt = first[1].createdAt;
-			const second = createdAt === undefined ? undefined : secondOf(createdAt, "a record's creation time");
-			const same = (m: { createdAt?: string }): boolean =>
-				second !== undefined && m.createdAt !== undefined && secondOf(m.createdAt, "a record's creation time") === second;
-			const group = [first, ...lost.slice(1).filter(([, m]) => same(m))];
-			lost.splice(0, lost.length, ...lost.filter((entry) => !group.includes(entry)));
-			const keys = group.map(([k]) => k);
-			const issues = group.map(([, m]) => `#${m.originalNumber}`).join(", ");
-			const gone = `${issues} ${group.length === 1 ? "is" : "are"} not found by GitHub (deleted, moved, or hidden from the token)`;
-			if (createdAt === undefined || unread) {
-				skipped.push(gone);
+		const gone = (group: typeof lost): string =>
+			`${group.map(([, m]) => `#${m.originalNumber}`).join(", ")} ${group.length === 1 ? "is" : "are"} not found by GitHub (deleted, moved, or hidden from the token)`;
+		const looked = new Set<number>();
+		for (const [, { createdAt }] of lost) {
+			const second = recordSecond({ createdAt });
+			if (createdAt === undefined || second === undefined || looked.has(second)) continue;
+			looked.add(second);
+			const group = lost.filter(([, m]) => mayBeOf(m, second));
+			if (unread) {
+				skipped.push(gone(group));
 				continue;
 			}
 			try {
-				const found = await this.inOldRepo(chain, createdAt, keys.length, same);
-				if (typeof found !== "string") return { pick: first[0], back: { keys, nodes: found }, skipped };
-				skipped.push(`${gone}, and ${found}`);
+				const found = await this.inOldRepo(chain, createdAt, second, new Set(lost.map(([k]) => k)));
+				const keys = group.map(([k]) => k);
+				if (typeof found !== "string") return { pick: keys[0], back: { keys, nodes: found }, skipped };
+				skipped.push(`${gone(group)}, and ${found}`);
 			} catch (err) {
-				skipped.push(`${gone}, and could not be looked up (${escapeText(errMessage(err))})`);
+				skipped.push(`${gone(group)}, and could not be looked up (${escapeText(errMessage(err))})`);
 			}
 		}
+		if (lost.length > 0 && looked.size === 0) skipped.push(`${gone(lost)}, with no creation time recorded to look up by`);
 		return { skipped, retire };
 	}
 
-	/** The issues of the old repo that are the lost records of one second, or why that can't be told. Which is which can't
+	/** The issues of the old repo that are the lost records that may be of one second, or why that can't be told. Which is which can't
 	 * be told either, so they fit only when there are as many as there are records whose place isn't known. */
 	private async inOldRepo(
 		chain: ChainRecord,
 		createdAt: string,
-		lost: number,
-		same: (m: { createdAt?: string }) => boolean
+		second: number,
+		lost: ReadonlySet<string>
 	): Promise<Array<{ number: number; nodeId: string }> | string> {
 		const state = this.mustRead();
 		const unplaced = (m: ChainRecord["movedOut"][string]): boolean =>
 			m.resolution === "returned" ? m.landedNode === undefined : m.resolution === "in-holding" || m.resolution === "rebuilt-pending";
 		const ended = Object.values(state.scrubs)
 			.flatMap((s) => s.chains)
-			.filter((c) => c.nonce !== chain.nonce && (c.phase === "aborted" || c.phase === "finished"));
-		if (ended.some((c) => Object.values(c.movedOut).some((m) => same(m) && unplaced(m))))
-			return "a chain that ended has a record of that second whose place isn't known either";
+			.filter((c) => c.oldId === chain.oldId && c.nonce !== chain.nonce && (c.phase === "aborted" || c.phase === "finished"));
+		if (ended.some((c) => Object.values(c.movedOut).some((m) => mayBeOf(m, second) && unplaced(m))))
+			return "a chain that ended has a record that may be of that second and whose place isn't known either";
 		const holdingId = this.holdingIdFor("abort's read");
 		const listed = await this.gh.issuesAt(chain.oldName, chain.oldId, createdAt);
 		// One whose history shows a third repo is another scrub's or a person's, whatever second it has.
@@ -4854,13 +4855,12 @@ export class ScrubService implements ScrubVerbs {
 		const fit = couldBeFrom(listed, holdingId, recordedNodes(state)).filter((i) => i.from.every(ours));
 		if (fit.some((i) => i.from.includes(null))) return `${chain.oldName} has an issue of that second whose source GitHub hides`;
 		// One returned with no node kept is among them too.
-		// One recorded with no time may be of any second.
-		const may = (m: ChainRecord["movedOut"][string]): boolean =>
-			m.resolution === "returned" && !m.landedNode && (m.createdAt === undefined || same(m));
-		const records = lost + Object.values(chain.movedOut).filter(may).length;
+		const records = Object.entries(chain.movedOut).filter(
+			([k, m]) => mayBeOf(m, second) && (lost.has(k) || (m.resolution === "returned" && !m.landedNode))
+		).length;
 		if (fit.length === records) return fit;
-		const missing = records > fit.length ? `, so ${records - fit.length} is missing` : "";
-		return `${chain.oldName} has ${fit.length} issue(s) from holding for ${records} record(s) of that second${missing}`;
+		const missing = records > fit.length ? `, so ${records - fit.length} may be missing` : "";
+		return `${chain.oldName} has ${fit.length} issue(s) from holding for ${records} record(s) that may be of that second${missing}`;
 	}
 
 	/** Record issues as back in the old repo; true when that ends the chain. `nodes` are what they are there: more than

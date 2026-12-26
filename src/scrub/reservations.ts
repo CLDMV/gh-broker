@@ -142,7 +142,18 @@ export function recordedNodes(state: ScrubState): Set<string> {
 	);
 }
 
-/** The `pending:` records other than `own` of an issue created in that second: one transferred issue could be any of
+/** The second a record's issue was created in, or undefined when it holds no time that can be read. */
+export function recordSecond({ createdAt }: { createdAt?: string }): number | undefined {
+	return createdAt === undefined || Number.isNaN(Date.parse(createdAt)) ? undefined : secondOf(createdAt, "a record's creation time");
+}
+
+/** Whether a record's issue may be of that second: one with no time to read may be of any. Every count by second asks. */
+export function mayBeOf(record: { createdAt?: string }, second: number): boolean {
+	const at = recordSecond(record);
+	return at === undefined || at === second;
+}
+
+/** The `pending:` records other than `own` of an issue that may be of that second: one transferred issue could be any of
  * theirs as well. Every chain's count, as an issue can carry more than one transfer, unless `repoIds` keeps it to the
  * chains of those repos: `resolve` passes the ones the named issue's history shows. */
 export function pendingAt(state: ScrubState, createdAt: string, own: readonly string[], repoIds?: ReadonlyArray<number | null>): string[] {
@@ -151,7 +162,7 @@ export function pendingAt(state: ScrubState, createdAt: string, own: readonly st
 	const records = chains.filter((c) => repoIds === undefined || repoIds.includes(c.oldId)).flatMap((c) => Object.entries(c.movedOut));
 	return records
 		.filter(([k]) => k.startsWith("pending:") && !own.includes(k))
-		.filter(([, m]) => m.createdAt && secondOf(m.createdAt, "a record's creation time") === second)
+		.filter(([, m]) => mayBeOf(m, second))
 		.map(([k]) => k);
 }
 
