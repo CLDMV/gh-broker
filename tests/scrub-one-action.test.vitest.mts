@@ -1716,8 +1716,9 @@ describe("each save after a wait asks for the chain it started on (#440)", () =>
 
 /**
  * #383, the owner's rule: while a move or a delete has no answer from GitHub, nothing that depends on it runs,
- * and the text names the way out. Every action and root's commands, against every kind of open request. A call
- * that is not listed as refused must end exactly as it does on the same chain without the open request.
+ * and the text names the way out. Every action, and six of root's commands (the two ways to resolve a record,
+ * resolve delete, retire, waive and resume), against every kind of open request. A call that is not listed as
+ * refused must end as CONTROL says it does without the open request, and the same way with it.
  */
 type Open = "move out" | "move back" | "own delete" | "taken-over delete, repo there" | "taken-over delete, repo gone";
 const OPEN: Open[] = ["move out", "move back", "own delete", "taken-over delete, repo there", "taken-over delete, repo gone"];
@@ -1768,7 +1769,11 @@ const CALLERS: Caller383[] = [
 				state: on(chainOf()),
 				args: { action, ...args }
 			}));
-		const state = row.hold?.state ?? on(action === "restore_waive" ? recreated() : chainOf());
+		const own: Record<string, () => ScrubState> = {
+			session_open: on(chainOf(), { reservation: openReservation(true) as never }),
+			restore_waive: on(recreated({ restoreFailures: { labels: [{ item: "bug", status: 404 }] } }))
+		};
+		const state = own[action] ?? row.hold?.state ?? on(chainOf());
 		return [{ name: action, action, state, args: { action, ...(row.hold?.args ?? row.calls[0]) } }];
 	}),
 	{
@@ -1832,6 +1837,24 @@ function rigged(caller: Caller383, open: Open, unanswered: boolean): ReturnType<
 		h.mocks.ownerRepoList.mockImplementation(async () => []);
 	}
 	if (!caller.root && caller.action !== "reserve") prepare(h, caller.action);
+	// What the call needs of GitHub to run to its end.
+	const extra = h.mocks as unknown as Record<string, unknown>;
+	if (caller.action === "relink") h.mocks.labels.mockImplementation((async () => [{ name: "bug" }]) as never);
+	if (caller.action === "issue_edit") extra.setIssueBody = vi.fn(async () => {});
+	if (caller.action === "repo_create") {
+		let marker = "";
+		h.mocks.repoCreate.mockImplementation(async (...args: unknown[]) => {
+			marker = (args[1] as { description: string }).description;
+			return { id: 42, fullName: REPO };
+		});
+		h.mocks.repoFacts.mockImplementation(async () => ({
+			id: 42,
+			fullName: REPO,
+			private: true,
+			createdAt: iso(T0),
+			description: marker
+		}));
+	}
 	return h;
 }
 
@@ -1898,11 +1921,46 @@ async function wayOut(h: ReturnType<typeof harness>, caller: Caller383, open: Op
 	}
 }
 
+/** How an allowed call ends without the open request, where that is not "ok". */
+const NEW_REPO_GONE = /the repo at example-org\/repo is not the chain's recorded new id 42/;
+const NOTHING_TO_RELEASE = /No delete of example-org\/repo without an answer is open/;
+const UNSETTLED = /moved-out node\(s\) are not settled/;
+const NEW_REPO_ACTIONS = [
+	"settings_restore",
+	"issue_transfer_back",
+	"issue_rebuild",
+	"comment_rebuild",
+	"placeholder_create",
+	"placeholder_delete",
+	"holding_delete",
+	"relink",
+	"issue_edit"
+];
+const CONTROL: Record<string, Partial<Record<Open, RegExp>>> = {
+	...Object.fromEntries(NEW_REPO_ACTIONS.map((name) => [name, { "taken-over delete, repo gone": NEW_REPO_GONE }])),
+	placeholder_create: {
+		"move back": /number 1 already has a moved-out node/,
+		"taken-over delete, repo gone": NEW_REPO_GONE
+	},
+	settings_snapshot: { "own delete": /a delete is already recorded/ },
+	finish: { "move out": UNSETTLED, "move back": UNSETTLED },
+	repo_delete: { "taken-over delete, repo gone": /the repo could not be read as example-org\/repo for the delete/ },
+	batch_draw: {
+		"own delete": /has an attempted delete/,
+		"taken-over delete, repo gone": /The grant is revoked; nothing was written upstream/
+	},
+	batch_approve: { "taken-over delete, repo gone": /no repo at that name for the batch approve/ },
+	"reserve batch": { "own delete": /has an attempted delete/, "taken-over delete, repo gone": /no repo at example-org\/repo/ },
+	lock_release: Object.fromEntries(OPEN.map((open) => [open, /the scrub still has unfinished chains/])),
+	"resolve delete": { "move out": NOTHING_TO_RELEASE, "move back": NOTHING_TO_RELEASE }
+};
+
 describe("nothing that depends on an unanswered move or delete runs (#383)", () => {
-	it("the table covers every action in the code's list, and root's commands", () => {
+	it("the table covers every action in the code's list", () => {
 		const actions = CALLERS.filter((c) => !c.root).map((c) => c.action);
 		expect([...new Set(actions)].sort()).toEqual([...SCRUB_ACTIONS].sort());
-		expect(Object.keys(REFUSED).filter((name) => !CALLERS.some((c) => c.name === name))).toEqual([]);
+		for (const names of [Object.keys(REFUSED), Object.keys(CONTROL)])
+			expect(names.filter((name) => !CALLERS.some((c) => c.name === name))).toEqual([]);
 	});
 
 	it.each(CALLERS.flatMap((caller) => OPEN.map((open) => [caller.name, open, caller] as const)))(
@@ -1913,10 +1971,12 @@ describe("nothing that depends on an unanswered move or delete runs (#383)", () 
 			const got = await ending(h, caller);
 			const control = await ending(rigged(caller, open, false), caller);
 			if (!why) {
+				expect(control).toMatch(CONTROL[name]?.[open] ?? /^ok$/);
 				expect(got).toBe(control);
 				return;
 			}
 			expect(got).toMatch(WHY[why]);
+			if (name === "repo_delete") expect(got).toMatch(/Reserve the delete again then\. The reservation is voided\.$/);
 			expect(control).not.toMatch(WHY[why]);
 			await wayOut(h, caller, open, why);
 		}
