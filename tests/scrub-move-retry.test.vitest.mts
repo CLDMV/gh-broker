@@ -20,10 +20,12 @@
 import { describe, it, expect, vi, afterAll } from "vitest";
 import { confirmMove, lookAt, openMoves, recordArrival, type LookContext, type OpenMove, type Seen } from "../src/scrub/moves.ts";
 import type { ChainRecord } from "../src/scrub/types.ts";
-import { T0, chain, cleanRestoreDirs, iso, scrubFixture } from "./helpers/scrub-restore-harness.mts";
+import { T0, actionArgs, chain, cleanRestoreDirs, iso, restoreHarness, scrubFixture } from "./helpers/scrub-restore-harness.mts";
+import type { ScrubGithub } from "../src/scrub/github.ts";
 
 afterAll(() => cleanRestoreDirs());
 
+const REPO = "example-org/repo";
 const OLD_ID = 11;
 const NEW_ID = 42;
 const HOLDING_ID = 22;
@@ -280,5 +282,155 @@ describe("what an arrival writes", () => {
 		expect(fits.chain.movedOut.n4).toMatchObject({ resolution: "transferred-back", landedNumber: 4 });
 		expect(fits.chain.nextNumber).toBe(5);
 		expect(fits.line).toBe("issue #4 landed as #4");
+	});
+});
+
+/** The broker over one chain, with what GitHub says about each issue. */
+function broker(record: ChainRecord, gh: Partial<ScrubGithub> = {}, repo = OLD_ID) {
+	const h = restoreHarness(scrubFixture([record]), {
+		identity: vi.fn(async () => ({ id: repo, fullName: REPO })),
+		...gh
+	});
+	Object.assign(h.service, { repoIds: () => ({ holdingId: HOLDING_ID, scrubLogin: "repo-scrub", protectedIds: new Set() }) });
+	const stored = () => h.readState().scrubs["scrub-1"]!.chains[0]!;
+	const run = (action: string, args: Record<string, unknown> = {}) => h.call(actionArgs({ action, ...args }));
+	return { h, run, stored };
+}
+
+const at = (nodeId: string, number: number, repoDatabaseId: number) => ({ nodeId, number, repoDatabaseId });
+const noAnswer = () => new Error("no answer");
+const created = (over: Partial<ChainRecord> = {}) => after({ movedOut: { n4: held(4) }, ...over });
+
+describe("the actions over an open move", () => {
+	it("1: out, no answer, arrived: recorded after one request", async () => {
+		const transferIssueToHolding = vi.fn().mockRejectedValue(noAnswer());
+		const { run, stored } = broker(before({ movedOut: { "pending:n4": held(4) } }), {
+			issueNodeById: vi.fn(async () => at("n4", 1, HOLDING_ID)),
+			allIssues: vi.fn(async () => ({ count: 0, lowest: undefined })),
+			transferIssueToHolding
+		});
+		await run("issue_transfer_out");
+		expect(stored().movedOut).toEqual({ n4: held(4) });
+		expect(stored().phase).toBe("moved-out");
+		expect(transferIssueToHolding).not.toHaveBeenCalled();
+	});
+
+	it("2: out, still there: sent again on one operation, and the call ends with it", async () => {
+		let where = at("n4", 4, OLD_ID);
+		const transferIssueToHolding = vi.fn(async () => {
+			where = at("n4", 1, HOLDING_ID);
+			return { nodeId: "n4", number: 1 };
+		});
+		const { run, stored } = broker(before({ movedOut: { "pending:n4": held(4) } }), {
+			issueNodeById: vi.fn(async () => where),
+			allIssues: vi.fn(async () => ({ count: 2, lowest: 5 })),
+			transferIssueToHolding
+		});
+		const budget = stored().sessions[0]!.remaining.transfersOut;
+		expect(await run("issue_transfer_out")).toMatchObject({ transferred: 4 });
+		expect(transferIssueToHolding).toHaveBeenCalledTimes(1);
+		expect(stored().sessions[0]!.remaining.transfersOut).toBe(budget);
+		expect(stored().movedOut).toEqual({ n4: held(4) });
+		expect(stored().transfers).toBeUndefined();
+	});
+
+	it("2: back to the old repo, no answer, still in holding: sent a second time", async () => {
+		const transferNode = vi.fn().mockRejectedValueOnce(noAnswer()).mockResolvedValue({ number: 9, fullName: REPO });
+		const { run, stored } = broker(before({ movedOut: { n4: held(4) } }), {
+			issueNodeById: vi.fn(async () => at("n4", 1, HOLDING_ID)),
+			transferNode
+		});
+		expect(await run("abort")).toMatchObject({ returned: 4, numberAfterReturn: 9, phase: "aborted" });
+		expect(transferNode).toHaveBeenCalledTimes(2);
+		expect(stored().sessions[0]!.remaining.abortTransfers).toBe(4);
+		expect(stored().transfers).toBeUndefined();
+	});
+
+	it("1: back to the new repo, no answer, arrived: recorded after one request", async () => {
+		const transferNode = vi.fn().mockRejectedValue(noAnswer());
+		const issueNodeById = vi
+			.fn()
+			.mockResolvedValueOnce(at("n4", 1, HOLDING_ID))
+			.mockResolvedValue(at("n4", 4, NEW_ID));
+		const { run, stored } = broker(created(), { issueNodeById, transferNode }, NEW_ID);
+		expect(await run("issue_transfer_back", { originalNumber: 4 })).toMatchObject({ transferred: 4, landed: 4 });
+		expect(transferNode).toHaveBeenCalledTimes(1);
+		expect(stored().movedOut.n4).toMatchObject({ resolution: "transferred-back", landedNumber: 4 });
+		expect(stored().claim).toBeNull();
+		expect(stored().transfers).toBeUndefined();
+	});
+
+	it("8: after a restart the next call looks first", async () => {
+		const calls: string[] = [];
+		const { run } = broker(
+			created({ transfers: { n4: iso(T0) }, claim: { number: 4, intent: "transfer-back", at: iso(T0) } }),
+			{
+				issueNodeById: vi.fn(async () => {
+					calls.push("look");
+					return at("n4", 1, HOLDING_ID);
+				}),
+				transferNode: vi.fn(async () => {
+					calls.push("send");
+					return { number: 4, fullName: REPO };
+				})
+			},
+			NEW_ID
+		);
+		await run("issue_transfer_back", { originalNumber: 4 });
+		expect(calls).toEqual(["look", "send"]);
+	});
+
+	it("9: an issue that may be one the chain has in holding is not moved out again", async () => {
+		const record = before({ movedOut: { "old-4": held(4) } });
+		const gh = (read: number) => ({
+			allIssues: vi.fn(async () => ({ count: 1, lowest: 9 })),
+			issueNode: vi.fn(async () => ({ nodeId: "n9", repoId: OLD_ID, createdAt: iso(T0) })),
+			issueOrigin: vi.fn(async () => ({ ...at("n9", 9, OLD_ID), createdAt: iso(T0), from: [HOLDING_ID] })),
+			issueNodeById: vi.fn(async () => at("old-4", 1, read)),
+			transferIssueToHolding: vi.fn(async () => ({ nodeId: "n9", number: 2 }))
+		});
+		const gone = gh(OLD_ID);
+		const refused = broker(record, gone);
+		await expect(refused.run("issue_transfer_out")).rejects.toThrow(/recorded twice.*Run abort/);
+		expect(gone.transferIssueToHolding).not.toHaveBeenCalled();
+		const there = gh(HOLDING_ID);
+		await broker(record, there).run("issue_transfer_out");
+		expect(there.transferIssueToHolding).toHaveBeenCalledTimes(1);
+	});
+
+	it.each([
+		["arrived", HOLDING_ID, 0],
+		["not arrived", OLD_ID, 1]
+	])("10: abort with an open move out, %s, ends with every issue back", async (_name, place, sends) => {
+		let where = at("n4", place === OLD_ID ? 4 : 1, place);
+		const transferIssueToHolding = vi.fn(async () => {
+			where = at("n4", 1, HOLDING_ID);
+			return { nodeId: "n4", number: 1 };
+		});
+		const { run, stored } = broker(before({ movedOut: { "pending:n4": held(4) } }), {
+			issueNodeById: vi.fn(async () => where),
+			transferIssueToHolding,
+			transferNode: vi.fn(async () => ({ number: 9, fullName: REPO }))
+		});
+		for (let call = 0; call < 3 && stored().phase !== "aborted"; call++) await run("abort");
+		expect(transferIssueToHolding).toHaveBeenCalledTimes(sends);
+		expect(stored()).toMatchObject({ phase: "aborted", movedOut: { n4: { resolution: "returned" } } });
+	});
+
+	it.each(["issue_rebuild", "placeholder_create"])("11: %s over an open move back creates nothing", async (action) => {
+		const record = created({
+			transfers: { n4: iso(T0) },
+			movedOut: action === "issue_rebuild" ? { n4: held(4) } : { n4: held(4), n5: held(5) }
+		});
+		const createIssue = vi.fn();
+		const still = broker(record, { issueNodeById: vi.fn(async () => at("n4", 1, HOLDING_ID)), createIssue }, NEW_ID);
+		const args = action === "issue_rebuild" ? { original_number: 4, title: "t", body: "b" } : {};
+		if (action === "issue_rebuild") {
+			await expect(still.run(action, args)).rejects.toThrow(/Run issue_transfer_back.*Nothing was created/);
+			const arrived = broker(record, { issueNodeById: vi.fn(async () => at("n4", 4, NEW_ID)), createIssue }, NEW_ID);
+			await expect(arrived.run(action, args)).rejects.toThrow(/had already arrived.*Nothing was created/);
+			expect(arrived.stored().movedOut.n4).toMatchObject({ resolution: "transferred-back" });
+		}
+		expect(createIssue).not.toHaveBeenCalled();
 	});
 });
