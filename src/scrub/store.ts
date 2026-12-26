@@ -59,6 +59,7 @@ import {
 	type ScrubState
 } from "./types.ts";
 import { errnoCode, errMessage, isChainArchive } from "./narrow.ts";
+import { deleteWentUnanswered } from "./unanswered.ts";
 
 /** The archive folder's name, inside the store's directory (design #291 §3a). */
 export const ARCHIVE_DIR = "archive";
@@ -500,7 +501,7 @@ export class ScrubStore {
 					// chain's issues are all restored or rebuilt; its record goes at 30 days.
 					const holdsIssues = c.phase === "aborted" && Object.values(c.movedOut).some((m) => m.resolution === "in-holding");
 					if (holdsIssues) return true;
-					if (!Number.isFinite(at) || now - at <= ((c.deleteSent ?? []).length > 0 ? SCRUB_LATE_DELETE_RETENTION_MS : SCRUB_RETENTION_MS))
+					if (!Number.isFinite(at) || now - at <= (deleteWentUnanswered(c) ? SCRUB_LATE_DELETE_RETENTION_MS : SCRUB_RETENTION_MS))
 						return true;
 					pruned.push({ scrubId: id, chain: c.oldName });
 					archives.push({ name: c.oldName, identity: { scrubId: id, oldId: c.oldId } });

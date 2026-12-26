@@ -39,7 +39,7 @@ import type { HoldingMarker } from "../core/verbs/scrub/holding-lock.ts";
 import { errMessage, errnoCode, errStatus, isChainArchive } from "../scrub/narrow.ts";
 import { advance, requireReadableKinds } from "../scrub/service.ts";
 import { emptyScrubState, type ChainRecord, type HaltRecord, type ScrubRecord, type ScrubState } from "../scrub/types.ts";
-import { goneByEarlierDelete, lateDeleteLine, moveWaits, unanswered, withoutTransfer } from "../scrub/unanswered.ts";
+import { deleteWentUnanswered, goneByEarlierDelete, lateDeleteLine, moveWaits, unanswered, withoutTransfer } from "../scrub/unanswered.ts";
 
 /** What each scrub command takes: how many words, which flags take a value, which are switches. */
 const COMMAND_FORMS: Record<string, { words: number; values: string[]; switches: string[]; usage: string; summary: string }> = {
@@ -686,10 +686,9 @@ function retire(rest: string[], config: ConfigLayer, d: ScrubDeps): number {
 		);
 	const waits = moveWaits(chain, "repo", d.now(), "Nothing was changed.");
 	if (waits) throw new Error(waits);
-	const lateLine =
-		(chain.deleteSent ?? []).length > 0
-			? ` ${lateDeleteLine(chain, false)}${open.deletes ? ` Don't put issues into a repo of that name before ${new Date(open.deletes.release).toISOString()}.` : ""}`
-			: "";
+	const lateLine = deleteWentUnanswered(chain)
+		? ` ${lateDeleteLine(chain, false)}${open.deletes ? ` Don't put issues into a repo of that name before ${new Date(open.deletes.release).toISOString()}.` : ""}`
+		: "";
 	const chains = scrub.chains.map((c) =>
 		c === chain
 			? {
