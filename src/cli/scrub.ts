@@ -51,6 +51,7 @@ import { dirname, join } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import {
 	chainOver,
+	standIn,
 	closeOpenSessions,
 	endChain,
 	endGrants,
@@ -400,7 +401,7 @@ async function resume(rest: string[], config: ConfigLayer, d: ScrubDeps): Promis
 				rebuilt[String(halt.originalNumber)] = halt.nodeId!;
 				const originalEntry = Object.entries(movedOut).find(([, m]) => m.originalNumber === halt.originalNumber);
 				if (originalEntry) movedOut[originalEntry[0]] = { ...originalEntry[1], resolution: "rebuilt-pending", landedNumber: halt.landed };
-			} else if (halt.intent === "placeholder" || halt.intent === "pull") {
+			} else if (standIn(halt.intent)) {
 				// The placeholder's or notice's node goes into the chain's record (below).
 			} else {
 				const existing = Object.entries(movedOut).find(([, m]) => m.originalNumber === halt.originalNumber);
@@ -425,7 +426,7 @@ async function resume(rest: string[], config: ConfigLayer, d: ScrubDeps): Promis
 			];
 		}
 		const moved = { ...unhalted, offset, nextNumber, movedOut, rebuilt, foreign };
-		const stood = halt.kind === "shift" && (halt.intent === "placeholder" || halt.intent === "pull") ? halt.intent : undefined;
+		const stood = halt.kind === "shift" ? standIn(halt.intent) : undefined;
 		updated = advance(stood ? recordStandIn(moved, stood, halt.originalNumber!, halt.nodeId!, halt.landed!) : moved);
 		// An issue that landed on another number is recorded now, so no move of it is open.
 		if (halt.kind === "shift" && halt.intent === "transfer-back") updated = withoutTransfer(updated, halt.nodeId!);
