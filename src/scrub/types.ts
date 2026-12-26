@@ -275,6 +275,8 @@ export interface ChainRecord {
 	dispatches: Array<{ entry: string; workflow: string; repo: string; ref: string; runId: number | null; bound: boolean; at: string }>;
 	/** When settings_diff ran (design §4c: restored onward). */
 	settingsDiffAt: string | null;
+	/** What the last settings_diff found different; null once a restore has written since. */
+	settingsDiff?: { at: string; differs: string[] } | null;
 	/** When the chain finished (design §4c, finish). */
 	finishedAt: string | null;
 	/** When the chain aborted (design §4b, abort): the retention clock for an aborted chain
@@ -697,6 +699,12 @@ function parseChain(v: unknown, place: Place): ChainRecord | undefined {
 	// The note of a switch on (#482): anything but its shape rejects the file.
 	const switching = v.switching ?? null;
 	if (switching !== null && !(isObject(switching) && isIso(switching.actions))) return refuse(place, "switching");
+	const compared = v.settingsDiff ?? null;
+	if (
+		compared !== null &&
+		!(isObject(compared) && isIso(compared.at) && Array.isArray(compared.differs) && compared.differs.every((d) => typeof d === "string"))
+	)
+		return refuse(place, "settingsDiff");
 	let npmAck: NpmAckRecord | null = null;
 	if (v.npmAck !== null) {
 		if (!isObject(v.npmAck)) return undefined;
@@ -820,6 +828,9 @@ function parseChain(v: unknown, place: Place): ChainRecord | undefined {
 		onboarding,
 		dispatches,
 		settingsDiffAt: typeof times.settingsDiffAt === "string" ? times.settingsDiffAt : null,
+		...(compared !== null && Array.isArray(compared.differs)
+			? { settingsDiff: { at: String(compared.at), differs: compared.differs.map(String) } }
+			: {}),
 		finishedAt: typeof times.finishedAt === "string" ? times.finishedAt : null,
 		abortedAt: typeof times.abortedAt === "string" ? times.abortedAt : null,
 		stepsAccepted: [...v.stepsAccepted]

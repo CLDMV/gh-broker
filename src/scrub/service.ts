@@ -453,6 +453,23 @@ function environmentsRefusal(chain: ChainRecord, hidden: boolean): string | unde
 	return `settings_restore actions is refused while snapshot environment(s) with protection rules are neither applied nor root-waived: ${blocked.join(", ")} — have root waive with "sudo gh-broker scrub waive <chain> environments <name> --reason <text>"`;
 }
 
+/** What `finish` says about the settings: what was compared, and for a repo that was public what to do. */
+function finishedLine(chain: ChainRecord): string {
+	const compared = chain.settingsDiff;
+	const when = compared ? `${compared.at.slice(11, 16)} UTC on ${compared.at.slice(0, 10)}` : "";
+	const said = !compared
+		? "Settings were not compared with the snapshot since the last restore."
+		: compared.differs.length === 0
+			? `Settings compared at ${when}: all equal.`
+			: `Settings compared at ${when}: ${compared.differs.join(", ")} differ from the snapshot. Check them by hand.`;
+	// Where root gave environments up, the repo stays private: nobody is told to make it public.
+	const wasPublic = asRecord(chain.snapshot?.kinds.meta)?.private === false && givenUpItems(chain).length === 0;
+	return `finished. ${said}${wasPublic ? ` The repo was public. If it is still private, make it public by hand: https://github.com/${chain.oldName}/settings` : ""}`;
+}
+
+/** The reads a restore compares with. */
+type RestoreReads = Pick<ScrubGithub, "labels" | "milestones" | "defaultBranch" | "listVariables" | "listWebhooks">;
+
 const actionsSettings = (fullName: string): string => `https://github.com/${fullName}/settings/actions`;
 
 /** The org secrets and variables `secret_access` has nothing left to do for: granted, gone or waived. */
@@ -7488,10 +7505,15 @@ export class ScrubService implements ScrubVerbs {
 		// A repo whose privacy GitHub doesn't state is taken for private.
 		const waiting = live.private !== false ? waitingEnvironments(scope.chain) : [];
 		if (kinds.includes("actions") && waitingEnvironments(scope.chain).length > 0) requireEnvironments(waiting.length > 0);
-		const spentSession = await this.spendInAction(scope, caller, action, context, tokenHash, "settings", (chain, at, suffix) => {
-			this.requirePhase(action, chain, at, suffix);
-			requireNotWaived(chain, at);
-		});
+		const { reads, unread } = await this.readFirst(scope.chain, kinds, context);
+		// Nothing is spent when there is nothing to write for any kind: each one's read failed.
+		const spentSession =
+			unread === kinds.length
+				? undefined
+				: await this.spendInAction(scope, caller, action, context, tokenHash, "settings", (chain, at, suffix) => {
+						this.requirePhase(action, chain, at, suffix);
+						requireNotWaived(chain, at);
+					});
 		const applied: Record<string, string[]> = {};
 		const failed: Record<string, RestoreFailure[]> = {};
 		// What a person still has to do, for the answer as well as manual.md.
@@ -7505,10 +7527,10 @@ export class ScrubService implements ScrubVerbs {
 					if (asRecord(asRecord(scope.chain.snapshot?.kinds.actions)?.permissions)?.enabled === true) await this.noteActionsSwitch(scope);
 					// "actions" is applied ONLY when the whole kind landed — a failed restore
 					// is a recorded failure (waivable), never an applied item.
-					if (await this.restoreActions(scope.chain, failed[kind])) applied[kind].push("actions");
+					if (await this.restoreActions(scope.chain, failed[kind], scope.scrub.scrubId)) applied[kind].push("actions");
 					continue;
 				}
-				await this.restoreKind(scope.chain, kind, applied[kind], failed[kind], context, notes, waiting);
+				await this.restoreKind(scope.chain, kind, applied[kind], failed[kind], context, notes, waiting, reads);
 			}
 		} catch (err) {
 			// The refund is only for a proven no-write (design §3, Q6); a 5xx or a timeout
@@ -7523,7 +7545,7 @@ export class ScrubService implements ScrubVerbs {
 					(why: unknown) => `; what this call restored could not be recorded (${errMessage(why)})`
 				);
 			}
-			if (this.isRefundable(err)) {
+			if (spentSession !== undefined && this.isRefundable(err)) {
 				const refund = await this.refundBudget(scope, spentSession, "settings");
 				throw new ScrubRefusal(`the restore failed (${errMessage(err)}) — nothing past the failure was written, and ${refund}${unsaved}`, {
 					scrub: context
@@ -7537,6 +7559,44 @@ export class ScrubService implements ScrubVerbs {
 			result: { restored: applied, failed, phase: nextPhase, ...(notes.length > 0 ? { notes } : {}) },
 			audit: { ...context, target: `${scope.chain.oldName} (id ${scope.chain.newId})` }
 		};
+	}
+
+	/** The reads a restore compares with, made before anything is spent (#397); each then answers again what it
+	 * answered here. `unread` counts the kinds whose read failed for good. A rate limit ends the reading. */
+	private async readFirst(chain: ChainRecord, kinds: string[], context: ScrubAudit): Promise<{ reads: RestoreReads; unread: number }> {
+		const reads: RestoreReads = {
+			labels: (name) => this.gh.labels(name),
+			milestones: (name) => this.gh.milestones(name),
+			defaultBranch: (name) => this.gh.defaultBranch(name),
+			listVariables: (name) => this.gh.listVariables(name),
+			listWebhooks: (name) => this.gh.listWebhooks(name)
+		};
+		let unread = 0;
+		let limited = false;
+		const once = async <T>(read: (name: string) => Promise<T>): Promise<() => Promise<T>> => {
+			const answer = read(chain.oldName);
+			try {
+				await answer;
+			} catch (err) {
+				if (this.isRateLimit(err)) limited = true;
+				else unread++;
+			}
+			return () => answer;
+		};
+		const branch = chain.snapshot?.kinds.default_branch;
+		for (const kind of kinds) {
+			if (limited) break;
+			if (kind === "labels") reads.labels = await once((name) => this.gh.labels(name));
+			else if (kind === "milestones") reads.milestones = await once((name) => this.gh.milestones(name));
+			else if (kind === "variables") reads.listVariables = await once((name) => this.gh.listVariables(name));
+			else if (kind === "webhooks") reads.listWebhooks = await once((name) => this.gh.listWebhooks(name));
+			else if (kind === "default_branch" && typeof branch === "string" && branch) {
+				reads.defaultBranch = await once((name) => this.gh.defaultBranch(name));
+				if ((await reads.defaultBranch(chain.oldName).catch(() => undefined)) === null)
+					throw new ScrubRefusal("the recreated repo has no default branch yet — push the rewritten refs first", { scrub: context });
+			}
+		}
+		return { reads, unread };
 	}
 
 	private async noteActionsSwitch(scope: { scrub: ScrubRecord; chain: ChainRecord; session: SessionRecord }): Promise<void> {
@@ -7629,7 +7689,13 @@ export class ScrubService implements ScrubVerbs {
 			}
 			restoreFailures[kind] = known;
 		}
-		const saved = { ...chain, ...more, restoreKinds, restoreFailures };
+		// A comparison from before a write no longer says how the repo is.
+		const wrote = Object.keys({ ...applied, ...failed }).some(
+			(k) =>
+				k !== "secret_access" &&
+				((applied[k]?.length ?? 0) > 0 || (failed[k] ?? []).some((f) => f.kind !== "read" && f.kind !== "protected-env"))
+		);
+		const saved = { ...chain, ...more, restoreKinds, restoreFailures, ...(wrote && chain.settingsDiff ? { settingsDiff: null } : {}) };
 		const off = failed.actions?.some((f) => f.item === "actions:off") === true;
 		const next = off && actionsWaived(chain) ? dropActionsWaiver(saved) : saved;
 		const phase = advance(next).phase;
@@ -7680,7 +7746,8 @@ export class ScrubService implements ScrubVerbs {
 		failed: RestoreFailure[],
 		context: ScrubAudit,
 		notes: string[],
-		waiting: string[]
+		waiting: string[],
+		reads: RestoreReads
 	): Promise<void> {
 		const kinds = chain.snapshot?.kinds ?? {};
 		// Every failed item is RECORDED (finding: a default_branch 422, a label/milestone
@@ -7704,16 +7771,14 @@ export class ScrubService implements ScrubVerbs {
 		};
 		// Every item's write is paced (design #291 §3): the restore is a burst of writes
 		// against the org, one op at a time.
-		if (kind === "labels") return this.restoreLabels(chain, applied, failed, context);
-		if (kind === "milestones") return this.restoreMilestones(chain, applied, failed);
+		if (kind === "labels") return this.restoreLabels(chain, applied, failed, context, reads);
+		if (kind === "milestones") return this.restoreMilestones(chain, applied, failed, reads);
 		if (kind === "default_branch") {
 			const branch = kinds.default_branch;
 			if (typeof branch !== "string" || !branch) return;
 			// "walked, once the branch exists": the push has happened. A failed read is recorded, as a list's is.
-			const exists = await this.listRead(chain, kind, failed, () => this.gh.defaultBranch(chain.oldName));
-			if (exists === undefined) return;
-			if (!exists)
-				throw new ScrubRefusal("the recreated repo has no default branch yet — push the rewritten refs first", { scrub: context });
+			const exists = await this.listRead(chain, kind, failed, () => reads.defaultBranch(chain.oldName));
+			if (!exists) return;
 			await this.pacer.acquire();
 			try {
 				await this.gh.setDefaultBranch(chain.oldName, branch);
@@ -7815,7 +7880,7 @@ export class ScrubService implements ScrubVerbs {
 		if (kind === "variables") {
 			// The SNAPSHOT's value wins (design §4c, Order step 10): a variable that exists
 			// with the same value is satisfied; one that differs is UPDATED, never skipped.
-			const listed = await this.listRead(chain, kind, failed, () => this.gh.listVariables(chain.oldName));
+			const listed = await this.listRead(chain, kind, failed, () => reads.listVariables(chain.oldName));
 			if (!listed) return;
 			const live = new Map(listed.map((v) => [v.name, v.value]));
 			const variablesOuter = snapshotBlock("variables", kinds.variables);
@@ -7960,7 +8025,7 @@ export class ScrubService implements ScrubVerbs {
 			// full URL is a secret-carrier at worst and noise at best, so it never reaches a
 			// response, an audit target or manual.md. The hook's content_type and
 			// insecure_ssl live UNDER config (the docs' GET shape).
-			const live = await this.listRead(chain, kind, failed, () => this.gh.listWebhooks(chain.oldName));
+			const live = await this.listRead(chain, kind, failed, () => reads.listWebhooks(chain.oldName));
 			if (!live) return;
 			for (const hook of snapshotRows("webhooks", kinds.webhooks)) {
 				const id = String(hook.id ?? "");
@@ -8100,7 +8165,7 @@ export class ScrubService implements ScrubVerbs {
 	 * failure the quieted OFF state is restored, the failure is recorded (waivable like
 	 * any 404/422/403), and manual.md says what Actions ACTUALLY ended up as. The org's
 	 * allowed_actions is deliberately NOT read here. */
-	private async restoreActions(chain: ChainRecord, failed: RestoreFailure[]): Promise<boolean> {
+	private async restoreActions(chain: ChainRecord, failed: RestoreFailure[], scrubId: string): Promise<boolean> {
 		const actions = isRecord(chain.snapshot?.kinds.actions) ? chain.snapshot.kinds.actions : {};
 		const permissions = isRecord(actions.permissions) ? actions.permissions : {};
 		const enabled = permissions.enabled === true;
@@ -8132,7 +8197,7 @@ export class ScrubService implements ScrubVerbs {
 			const status = errStatus(err);
 			failed.push({ item: "actions", status: typeof status === "number" ? status : 0 });
 			this.manualLine(
-				"",
+				scrubId,
 				chain.oldName,
 				`the Actions permissions the snapshot held (${describe()}) could not be applied (${errMessage(err)}) — Actions stays OFF; ${retry()}`
 			);
@@ -8149,7 +8214,7 @@ export class ScrubService implements ScrubVerbs {
 			const status = errStatus(err);
 			failed.push({ item: "actions", status: typeof status === "number" ? status : 0 });
 			this.manualLine(
-				"",
+				scrubId,
 				chain.oldName,
 				`the snapshot's selected actions could not be applied (${errMessage(err)}) — ${undid ? "Actions was put back OFF" : "putting Actions back OFF FAILED; set them off by hand"}; ${retry()}`
 			);
@@ -8679,8 +8744,13 @@ export class ScrubService implements ScrubVerbs {
 		// to the deleted old id — unreadable there, and not part of the compare).
 		const liveRead = await this.gh.readSnapshot(scope.chain.oldName, scope.chain.oldId, { light: true });
 		const snapshotKinds = scope.chain.snapshot.kinds;
-		const liveKinds: Record<string, unknown> = liveRead.kinds;
+		const liveKinds: Record<string, unknown> = { ...liveRead.kinds };
 		const diff: Record<string, "match" | "mismatch"> = {};
+		// A new repo gets GitHub's default labels, also those the old one had removed: named, not a difference.
+		const wanted = new Set(asRecords(snapshotKinds.labels).map((l) => String(l.name).toLowerCase()));
+		const added = asRecords(liveKinds.labels).filter((l) => l.default === true && !wanted.has(String(l.name).toLowerCase()));
+		if (added.length > 0) liveKinds.labels = asRecords(liveKinds.labels).filter((l) => !added.includes(l));
+		const extra = added.map((l) => String(l.name));
 		for (const [kind, value] of Object.entries(snapshotKinds)) {
 			// actions is compared too: the restore applied the snapshot's permissions.
 			diff[kind] = this.sameKind(value, liveKinds[kind]) ? "match" : "mismatch";
@@ -8693,6 +8763,8 @@ export class ScrubService implements ScrubVerbs {
 		const branch = await this.gh.defaultBranch(scope.chain.oldName);
 		const protection = branch ? await this.gh.branchProtection(scope.chain.oldName, branch) : null;
 		const manual: string[] = [];
+		if (extra.length > 0)
+			manual.push(`GitHub added labels the old repo didn't have: ${extra.join(", ")}. Delete them if you don't want them.`);
 		if (rulesets.length > 0)
 			manual.push(
 				`${rulesets.length} ruleset(s) exist on the recreated repo (${rulesets.map((r) => String(fieldOf(r, "name") ?? "?")).join(", ")}) — compare with the org's standard`
@@ -8702,10 +8774,17 @@ export class ScrubService implements ScrubVerbs {
 		await this.savingAnswer("", (state) => {
 			const scope2 = this.resolveStartedScope(state, caller, action, scope, "The settings were read; nothing was changed on GitHub.");
 			for (const line of manual) this.manualLine(scope.scrub.scrubId, scope.chain.oldName, line);
-			this.writeChain(state, scope2.scrub.scrubId, { ...scope2.chain, settingsDiffAt: iso(this.now()) });
+			const at = iso(this.now());
+			const differs = Object.keys(diff).filter((kind) => diff[kind] === "mismatch");
+			this.writeChain(state, scope2.scrub.scrubId, { ...scope2.chain, settingsDiffAt: at, settingsDiff: { at, differs } });
 		});
 		return {
-			result: { diff, rulesets: rulesets.length, branchProtection: protection !== null && protection !== "unknown" },
+			result: {
+				diff,
+				rulesets: rulesets.length,
+				branchProtection: protection !== null && protection !== "unknown",
+				...(extra.length > 0 ? { extra: { labels: extra } } : {})
+			},
 			audit: { ...context, target: scope.chain.oldName }
 		};
 	}
@@ -8752,9 +8831,7 @@ export class ScrubService implements ScrubVerbs {
 						url: at(h.config, "url") ?? null,
 						content_type: at(h.config, "content_type") ?? null,
 						insecure_ssl: at(h.config, "insecure_ssl") ?? null,
-						events: asRecords(h.events)
-							.map((e) => String(e))
-							.sort(),
+						events: Array.isArray(h.events) ? h.events.map(String).sort() : [],
 						active: h.active
 					})),
 					"url"
@@ -8766,7 +8843,8 @@ export class ScrubService implements ScrubVerbs {
 				);
 			if (items.length > 0 && items.every((i) => typeof i.name === "string" && i.color !== undefined))
 				return sorted(
-					items.map((l) => ({ name: l.name, color: l.color ?? null, default: l.default ?? null, description: l.description ?? null })),
+					// GitHub's own `default` mark can't be set, so it isn't compared.
+					items.map((l) => ({ name: l.name, color: String(l.color ?? "").toLowerCase(), description: l.description ?? "" })),
 					"name"
 				);
 			if (items.length > 0 && items.every((i) => typeof i.name === "string" && (i.detail !== undefined || i.variables !== undefined)))
@@ -8835,24 +8913,24 @@ export class ScrubService implements ScrubVerbs {
 				const out: Record<string, unknown> = {
 					permissions: {
 						enabled: permissions.enabled ?? null,
-						allowed_actions: permissions.allowed_actions ?? null
+						allowed_actions: permissions.allowed_actions ?? null,
+						sha_pinning_required: permissions.sha_pinning_required === true
 					}
 				};
 				if (v.selected_actions !== undefined) {
 					const selected = isRecord(v.selected_actions) ? v.selected_actions : {};
 					out.selected_actions = {
-						patterns_allowed: selected.patterns_allowed ?? null,
-						public_allowed: selected.public_allowed ?? null
+						github_owned_allowed: selected.github_owned_allowed === true,
+						verified_allowed: selected.verified_allowed === true,
+						patterns_allowed: Array.isArray(selected.patterns_allowed) ? selected.patterns_allowed.map(String).sort() : []
 					};
 				}
 				return out;
 			}
-			// meta / features: their known keys, in a fixed shape.
+			// meta / features: their known keys, in a fixed shape. `private` and `visibility` are never restored.
 			const keys = [
 				"description",
 				"homepage",
-				"private",
-				"visibility",
 				"has_issues",
 				"is_template",
 				"web_commit_signoff_required",
@@ -8919,16 +8997,14 @@ export class ScrubService implements ScrubVerbs {
 					: "the onboarding dispatch is unbound (no run id returned) — dispatch it again",
 				{ scrub: context }
 			);
+		let line = "";
 		await this.savingAnswer("", (state) => {
 			const scope2 = this.resolveStartedScope(state, caller, action, scope, "Nothing was changed on GitHub by this call.");
 			// The sessions close with the chain (round-3 item 3): a finished chain frees its
 			// share of the cap.
 			const at = iso(this.effectiveNow(state));
-			this.manualLine(
-				scope.scrub.scrubId,
-				chain.oldName,
-				"the chain finished — verify passed, switching visibility back to public is a human step (manual)"
-			);
+			line = finishedLine(scope2.chain);
+			this.manualLine(scope.scrub.scrubId, chain.oldName, line);
 			this.writeChain(state, scope2.scrub.scrubId, {
 				...scope2.chain,
 				sessions: closeOpenSessions(scope2.chain, at),
@@ -8936,15 +9012,21 @@ export class ScrubService implements ScrubVerbs {
 				finishedAt: at
 			});
 		});
-		return { result: { finished: chain.oldName, phase: "finished" }, audit: { ...context, target: chain.oldName } };
+		return { result: { finished: chain.oldName, phase: "finished", settings: line }, audit: { ...context, target: chain.oldName } };
 	}
 
 	/** The snapshot's labels that the recreated repo lacks, created one paced call at a time. */
 	// The created names accumulate into `applied` as they land, so a failure mid-walk
 	// records what was created before it (the caller's catch reads the same array).
-	private async restoreLabels(chain: ChainRecord, applied: string[], failed: RestoreFailure[], context: ScrubAudit): Promise<void> {
+	private async restoreLabels(
+		chain: ChainRecord,
+		applied: string[],
+		failed: RestoreFailure[],
+		context: ScrubAudit,
+		reads: RestoreReads
+	): Promise<void> {
 		const snapshotLabels = snapshotRows("labels", chain.snapshot?.kinds.labels);
-		const listed = await this.listRead(chain, "labels", failed, () => this.gh.labels(chain.oldName));
+		const listed = await this.listRead(chain, "labels", failed, () => reads.labels(chain.oldName));
 		if (!listed) return;
 		const have = new Map(listed.map((l) => [l.name.toLowerCase(), l]));
 		for (const label of snapshotLabels) {
@@ -8977,9 +9059,9 @@ export class ScrubService implements ScrubVerbs {
 	}
 
 	/** The snapshot's milestones that the recreated repo lacks, by title. */
-	private async restoreMilestones(chain: ChainRecord, applied: string[], failed: RestoreFailure[]): Promise<void> {
+	private async restoreMilestones(chain: ChainRecord, applied: string[], failed: RestoreFailure[], reads: RestoreReads): Promise<void> {
 		const snapshotMilestones = snapshotRows("milestones", chain.snapshot?.kinds.milestones);
-		const listed = await this.listRead(chain, "milestones", failed, () => this.gh.milestones(chain.oldName));
+		const listed = await this.listRead(chain, "milestones", failed, () => reads.milestones(chain.oldName));
 		if (!listed) return;
 		const have = new Set(listed.map((m) => m.title));
 		for (const milestone of snapshotMilestones) {
