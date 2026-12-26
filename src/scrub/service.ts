@@ -60,6 +60,8 @@ import {
 	type ScrubState,
 	type SessionRecord,
 	type HaltRecord,
+	type PullState,
+	type PullsWord,
 	SNAPSHOT_FORMAT,
 	asRecord,
 	asRecords
@@ -105,6 +107,13 @@ import {
 	scrubLimits,
 	type ScrubLimits,
 	walkComplete,
+	noticeText,
+	numberKind,
+	openNotices,
+	pullListRefusal,
+	pullsWord,
+	recordStandIn,
+	walkBound,
 	ackCovers,
 	packagesLeftOut,
 	chainOver,
@@ -547,7 +556,7 @@ export function restartRefusal(chain: ChainRecord): string | undefined {
 	const back =
 		Object.values(chain.movedOut).some((m) => ["transferred-back", "rebuilt-pending", "rebuilt"].includes(m.resolution)) ||
 		Object.keys(chain.rebuilt).length > 0 ||
-		halts.some((h) => h.kind === "shift" && h.intent !== "placeholder");
+		halts.some((h) => h.kind === "shift" && h.intent !== "placeholder" && h.intent !== "pull");
 	if (!back && chain.claim?.intent === "transfer-back")
 		return `an issue_transfer_back for #${chain.claim.number} got no answer, so that issue may have gone into the repo that is gone. If it is still in the holding repo, run "sudo gh-broker scrub resolve ${chain.oldName} claim" and then this again; if not, retire the chain: sudo gh-broker scrub retire ${chain.oldName}`;
 	if (back)
@@ -561,8 +570,10 @@ export function restartRefusal(chain: ChainRecord): string | undefined {
 /** The chain back in `deleted` for another `repo_create`: everything recorded about the recreated repo is dropped. The
  * create attempts stay. */
 export function restartedRecreate(chain: ChainRecord): ChainRecord {
+	// The notices went with the repo that is gone.
+	const { pulls: ___notices, ...kept } = chain;
 	return {
-		...chain,
+		...kept,
 		phase: "deleted",
 		newId: null,
 		create: { attempted: null, confirmed: null, attempts: chain.create.attempts },
@@ -1521,6 +1532,7 @@ export class ScrubService implements ScrubVerbs {
 		caller: Caller,
 		held: Array<() => void>
 	): Promise<ScrubCallOutcome> {
+		const word = rawArgs.pulls;
 		const owner = str(rawArgs.owner);
 		const repo = str(rawArgs.repo);
 		const session = str(rawArgs.session);
@@ -1827,6 +1839,7 @@ export class ScrubService implements ScrubVerbs {
 				);
 		}
 		// The destruction set, read by the broker.
+		let pulls: PullsWord | undefined;
 		let destruction: DestructionSet;
 		try {
 			destruction = await github.destructionSet(fullName, identity.id);
@@ -1839,6 +1852,7 @@ export class ScrubService implements ScrubVerbs {
 		this.refuseUnknownDestruction(destruction, "scrub reserve: ", { scrub: { action: "reserve", target: fullName } });
 		const stopped = kind === "delete" && refuseRepoKind(identity, { set: destruction, step: "delete", chain, accepted });
 		if (stopped) throw new ScrubRefusal(`${stopped} Nothing was reserved.`, { scrub: context });
+		if (kind === "delete") pulls = await this.pullsForReserve(github, chain, fullName, destruction, word, "", context);
 		const tokenHash = hashToken(token);
 		const claimed = await this.store.run(() => {
 			let state = this.mustRead();
@@ -1885,7 +1899,14 @@ export class ScrubService implements ScrubVerbs {
 			};
 			const reservation: ScrubReservation =
 				kind === "delete"
-					? { ...base, kind: "delete", issueCount, npmProvenance: provenance, ...(npmNote !== undefined ? { npm: { note: npmNote } } : {}) }
+					? {
+							...base,
+							kind: "delete",
+							issueCount,
+							npmProvenance: provenance,
+							...(npmNote !== undefined ? { npm: { note: npmNote } } : {}),
+							...(pulls ? { pulls } : {})
+						}
 					: { ...base, kind: "npm_ack", packages };
 			// The Trusted Publisher check is human work (design §4c, Manual): the delete reserve is
 			// where provenance is first known, so the manual line is saved with the reservation —
@@ -1985,14 +2006,21 @@ export class ScrubService implements ScrubVerbs {
 			);
 		// The items: {owner, repo}, plus the step's own argument (budgets for open,
 		// packages for npm_ack), validated per item.
-		const parsed: Array<{ owner: string; repo: string; accepted: boolean; budgets?: Record<string, number>; packages?: string[] }> = [];
+		const parsed: Array<{
+			owner: string;
+			repo: string;
+			accepted: boolean;
+			budgets?: Record<string, number>;
+			packages?: string[];
+			pulls?: unknown;
+		}> = [];
 		for (const [i, raw] of rawItems.entries()) {
 			const item = asRecord(raw);
 			if (!item) throw new ScrubRefusal(`items[${i}] is not an object`, { scrub: { action: "reserve" } });
 			const owner = str(item.owner);
 			const repo = str(item.repo);
 			if (!owner || !repo) throw new ScrubRefusal(`items[${i}] needs non-empty "owner" and "repo"`, { scrub: { action: "reserve" } });
-			const entry: (typeof parsed)[number] = { owner, repo, accepted: acceptsTags(item.accept, `items[${i}]: `) };
+			const entry: (typeof parsed)[number] = { owner, repo, accepted: acceptsTags(item.accept, `items[${i}]: `), pulls: item.pulls };
 			if (step === "open") {
 				const budgets = this.parseBudgets(item.budgets ?? {});
 				const sum = Object.values(budgets).reduce((a, b) => a + b, 0);
@@ -2249,6 +2277,11 @@ export class ScrubService implements ScrubVerbs {
 				npmProvenance = npmRead.provenance;
 				npmNote = npmRead.note;
 			}
+			let pulls: PullsWord | undefined;
+			if (step === "delete" && destruction) {
+				const chain = found.find((f) => f.scrubId === scrubId)?.chain;
+				pulls = await this.pullsForReserve(github, chain, fullName, destruction, entry.pulls, itemPrefix, itemContext.scrub);
+			}
 			if (step === "npm_ack" && entry.packages) {
 				const provenance = await this.readOrRefuse("the npm provenance", itemContext, () => github.npmProvenance(fullName), itemPrefix);
 				// An ack that names every package with provenance acks nothing more; one that leaves a package out is renewed.
@@ -2302,6 +2335,7 @@ export class ScrubService implements ScrubVerbs {
 				...(lengthEstimate !== undefined ? { sessionLengthSeconds: lengthEstimate, globalShare: shareEstimate } : {}),
 				...(npmProvenance !== undefined ? { npmProvenance } : {}),
 				...(npmNote !== undefined ? { npm: { note: npmNote } } : {}),
+				...(pulls ? { pulls } : {}),
 				...(entry.packages !== undefined ? { packages: entry.packages } : {})
 			});
 		}
@@ -3086,6 +3120,12 @@ export class ScrubService implements ScrubVerbs {
 			const unknownText = unknownDestructionText(after);
 			if (unknownText) return await bucket4(`${item.name}'s destruction read ${unknownText}, so the set cannot be compared`);
 			if (destructionGrown(item.destructionSet, after)) return await bucket4(`${item.name}'s destruction set has grown since the reserve`);
+			if (grant.step === "delete") {
+				const count = after.pullRequests ?? 0;
+				const live = await drawRead("the list of pull requests", () => this.readPulls(github, item.name, count));
+				const pullsWhy = pullListRefusal(chain, count, live);
+				if (pullsWhy) return await bucket4(`${item.name}: ${pullsWhy}`);
+			}
 		}
 		if (grant.step === "open") {
 			// The open step's reads come last, right before the CAS (session_open's order): an issue put
@@ -5216,7 +5256,7 @@ export class ScrubService implements ScrubVerbs {
 	private recordSnapshot(
 		scrubId: string,
 		chain: ChainRecord,
-		read: Pick<ChainSnapshot, "kinds" | "issueState" | "orgSecretAccess">,
+		read: Pick<ChainSnapshot, "kinds" | "issueState" | "orgSecretAccess" | "pulls">,
 		takenAt: number,
 		format: number | undefined
 	): ChainSnapshot {
@@ -5225,6 +5265,7 @@ export class ScrubService implements ScrubVerbs {
 			...(format !== undefined ? { format } : {}),
 			kinds: read.kinds,
 			issueState: read.issueState,
+			...(read.pulls ? { pulls: read.pulls } : {}),
 			orgSecretAccess: read.orgSecretAccess
 		};
 		const customRoles = this.customRolesLine(snapshot);
@@ -5258,6 +5299,35 @@ export class ScrubService implements ScrubVerbs {
 	/** Whether the chain holds a snapshot an older version took (no format number, or a lower
 	 * one): its lists can be short with nothing to show it. A chain with no snapshot at all is
 	 * refused where it is today, at the consume and the draw. */
+	/** The pull requests read now; an empty list without a read when GitHub counts none. */
+	private async readPulls(github: ScrubGithub, fullName: string, count: number): Promise<Record<string, PullState>> {
+		return count === 0 ? {} : await github.pullStates(fullName);
+	}
+
+	/** The delete reserve's checks on the pull requests, single and batch: the snapshot lists them all, and the word matches. */
+	private async pullsForReserve(
+		github: ScrubGithub,
+		chain: ChainRecord | undefined,
+		fullName: string,
+		destruction: DestructionSet,
+		word: unknown,
+		prefix: string,
+		context: ScrubAudit
+	): Promise<PullsWord | undefined> {
+		const count = destruction.pullRequests ?? 0;
+		const live = await this.readOrRefuse(
+			"the list of pull requests",
+			{ scrub: context },
+			() => this.readPulls(github, fullName, count),
+			prefix
+		);
+		const listed = pullListRefusal(chain, count, live);
+		const said = pullsWord(word, count, live);
+		const refusal = listed ?? ("refusal" in said ? said.refusal : undefined);
+		if (refusal) throw new ScrubRefusal(`${prefix}${refusal}. Nothing was reserved.`, { scrub: context });
+		return "refusal" in said ? undefined : said.pulls;
+	}
+
 	private oldSnapshot(chain: ChainRecord): boolean {
 		return chain.snapshot !== null && (chain.snapshot.format ?? 0) < SNAPSHOT_FORMAT;
 	}
@@ -5819,7 +5889,7 @@ export class ScrubService implements ScrubVerbs {
 			const snapshot = this.recordSnapshot(
 				scope2.scrub.scrubId,
 				scope2.chain,
-				{ kinds, issueState, orgSecretAccess }, // the access-granting kinds are filtered in place above
+				{ kinds, issueState, pulls: read.pulls, orgSecretAccess }, // the access-granting kinds are filtered in place above
 				this.now(),
 				open ? open.format : SNAPSHOT_FORMAT
 			);
@@ -6606,6 +6676,16 @@ export class ScrubService implements ScrubVerbs {
 		if (unknownText) return refuse(`the destruction read ${unknownText}, so the set cannot be compared`);
 		if (destructionGrown(r.destructionSet, destruction))
 			return refuse("the destruction set grew since the reserve — reserve again so the user sees the new set");
+		const pullCount = destruction.pullRequests ?? 0;
+		const livePulls = await this.readOrRefuse(
+			"the list of pull requests",
+			{ scrub: context },
+			() => this.readPulls(github, fullName, pullCount),
+			"repo_delete: ",
+			"The reservation is still pending and nothing was spent; give the code again."
+		);
+		const pullsWhy = pullListRefusal(chain, pullCount, livePulls);
+		if (pullsWhy) return refuse(pullsWhy);
 		// (5) npm: a provenance repo needs its ack recorded first — re-read live (M3).
 		if (chain.delete.attempted === null) {
 			const provWhy = this.provenanceRefusal(
@@ -9063,6 +9143,12 @@ export class ScrubService implements ScrubVerbs {
 		const context: ScrubAudit = { action, scrubId: scope.scrub.scrubId, chain: scope.chain.oldName, target: scope.chain.oldName };
 		this.requireToken(scope, tokenHash, context);
 		const chain = scope.chain;
+		const openOnes = openNotices(chain);
+		if (openOnes.length > 0)
+			throw new ScrubRefusal(
+				`the notice(s) for pull request(s) ${openOnes.join(", ")} are still open — call placeholder_create with kind "pull" to close them`,
+				{ scrub: context }
+			);
 		this.requirePhase("finish", chain, context);
 		const unresolved = Object.values(chain.movedOut).filter((m) => m.resolution !== "transferred-back" && m.resolution !== "rebuilt");
 		if (unresolved.length > 0)
@@ -9102,6 +9188,13 @@ export class ScrubService implements ScrubVerbs {
 				chain.oldName,
 				"the chain finished — verify passed, switching visibility back to public is a human step (manual)"
 			);
+			const notices = Object.keys(chain.pulls ?? {}).length;
+			if (notices > 0)
+				this.manualLine(
+					scope.scrub.scrubId,
+					chain.oldName,
+					`${notices} pull request number(s) hold a notice issue: the texts were not brought back, and the broker keeps no copy of them`
+				);
 			this.writeChain(state, scope2.scrub.scrubId, {
 				...scope2.chain,
 				sessions: closeOpenSessions(scope2.chain, at),
@@ -9203,7 +9296,7 @@ export class ScrubService implements ScrubVerbs {
 		tokenHash: string,
 		budget: string,
 		expectedNumber: number,
-		intent: "transfer-back" | "rebuild" | "placeholder"
+		intent: "transfer-back" | "rebuild" | "placeholder" | "pull"
 	): Promise<SessionRecord> {
 		return this.store.run(() => {
 			const state = this.mustRead();
@@ -9211,7 +9304,7 @@ export class ScrubService implements ScrubVerbs {
 			const sectionContext: ScrubAudit = { ...context, scrubId: scope2.scrub.scrubId };
 			this.requireToken(scope2, tokenHash, sectionContext);
 			this.requirePhase(
-				intent === "rebuild" ? "issue_rebuild" : intent === "placeholder" ? "placeholder_create" : "issue_transfer_back",
+				intent === "rebuild" ? "issue_rebuild" : intent === "transfer-back" ? "issue_transfer_back" : "placeholder_create",
 				scope2.chain,
 				sectionContext
 			);
@@ -9286,7 +9379,7 @@ export class ScrubService implements ScrubVerbs {
 
 	/** The walk's marker format (design #291 §4c, Number-consuming actions):
 	 * `<!-- repo-scrub <kind> <chain> <original number> <authenticator> -->`. */
-	private marker(kind: "rebuild" | "placeholder", chain: ChainRecord, originalNumber: number): string {
+	private marker(kind: "rebuild" | "placeholder" | "pull", chain: ChainRecord, originalNumber: number): string {
 		return `<!-- repo-scrub ${kind} ${chain.oldName} ${originalNumber} ${this.markerAuth(kind, chain, originalNumber)} -->`;
 	}
 
@@ -9302,7 +9395,7 @@ export class ScrubService implements ScrubVerbs {
 	 * that merely contains a similar marker (another number, kind or comment) fails. */
 	private hasMarker(
 		body: string | null,
-		kind: "rebuild" | "placeholder" | "comment",
+		kind: "rebuild" | "placeholder" | "pull" | "comment",
 		chain: ChainRecord,
 		originalNumber: number,
 		seq?: number
@@ -9377,7 +9470,7 @@ export class ScrubService implements ScrubVerbs {
 		action: string,
 		context: ScrubAudit,
 		tokenHash: string,
-		intent: "transfer-back" | "rebuild" | "placeholder",
+		intent: "transfer-back" | "rebuild" | "placeholder" | "pull",
 		expectedNumber: number,
 		expectedNode: string | undefined
 	): Promise<boolean> {
@@ -9416,7 +9509,7 @@ export class ScrubService implements ScrubVerbs {
 		}
 		const original = expectedNumber - chain.offset;
 		if (intent === "transfer-back" && expectedNode !== undefined && at.nodeId === expectedNode) return true; // the transfer landed: adopt
-		if (intent === "rebuild" || intent === "placeholder") {
+		if (intent !== "transfer-back") {
 			// The adoption (design §4c, B3): the marker authenticates the content, never the
 			// issuer — a repo-writer squatter can paste a copied marker into their own issue
 			// at the number. So the issue must carry this chain's marker AND be CREATED BY
@@ -9850,17 +9943,24 @@ export class ScrubService implements ScrubVerbs {
 		this.requireToken(scope, tokenHash, context);
 		this.requirePhase("placeholder_create", scope.chain, context);
 		this.requireCreateDone(scope, context);
+		const wanted = rawArgs.kind;
+		if (wanted !== undefined && wanted !== "pull")
+			throw new ScrubRefusal(`scrub ${action}: "kind" is "pull" or left out`, { scrub: context });
+		const intent = wanted === "pull" ? "pull" : "placeholder";
+		// An open notice is closed before anything else is made: one upstream write per call.
+		const open = openNotices(scope.chain)[0];
+		if (intent === "pull" && open !== undefined) return this.noticeClose(scope, caller, context, tokenHash, Number(open));
+		const what = intent === "pull" ? "notice" : "placeholder";
 		const original = scope.chain.nextNumber - scope.chain.offset;
-		const claimed = Object.values(scope.chain.movedOut).some((m) => m.originalNumber === original);
-		if (claimed)
+		const stood = numberKind(scope.chain, original);
+		if (stood === "issue")
 			throw new ScrubRefusal(
 				`number ${original} already has a moved-out node — issue_transfer_back or issue_rebuild claims it, not a placeholder`,
 				{
 					scrub: context
 				}
 			);
-		const highestMovedOut = Math.max(0, ...Object.values(scope.chain.movedOut).map((m) => m.originalNumber));
-		const bound = Math.max(scope.chain.maxNumber, highestMovedOut) + scope.chain.offset;
+		const bound = walkBound(scope.chain);
 		if (scope.chain.nextNumber > bound)
 			throw new ScrubRefusal(
 				`number ${original} is past the highest number the chain must preserve (${bound}) — no placeholder goes there`,
@@ -9868,10 +9968,17 @@ export class ScrubService implements ScrubVerbs {
 					scrub: context
 				}
 			);
+		if (stood === "pull" && intent !== "pull")
+			throw new ScrubRefusal(
+				`number ${original} was a pull request's — call placeholder_create with kind "pull". A plain placeholder is deleted later, and the number would be lost`,
+				{ scrub: context }
+			);
+		if (stood !== "pull" && intent === "pull")
+			throw new ScrubRefusal(`number ${original} is not on the snapshot's list of pull requests — leave "kind" out`, { scrub: context });
 		await this.requireNewIdentity(scope, action, context);
 		// B3 first: the pre-check reads, adopts or halts — an adoption charges nothing and
 		// a halt spends nothing.
-		if (await this.preCheckNumber(scope, caller, action, context, tokenHash, "placeholder", scope.chain.nextNumber, undefined)) {
+		if (await this.preCheckNumber(scope, caller, action, context, tokenHash, intent, scope.chain.nextNumber, undefined)) {
 			const landed = scope.chain.nextNumber;
 			const at = await this.gh.issueAt(scope.chain.oldName, landed);
 			const nodeId = at && !at.gone ? at.nodeId : "";
@@ -9885,10 +9992,11 @@ export class ScrubService implements ScrubVerbs {
 					scope,
 					"The placeholder had already landed on GitHub; a later call adopts it."
 				);
-				const placeholders = [...scope2.chain.placeholders, nodeId];
-				phase = advance({ ...scope2.chain, placeholders, nextNumber: landed + 1, claim: null }).phase;
-				this.writeChain(state, scope2.scrub.scrubId, { ...scope2.chain, placeholders, nextNumber: landed + 1, phase, claim: null });
+				const next = { ...recordStandIn(scope2.chain, intent, original, nodeId), nextNumber: landed + 1, claim: null };
+				phase = advance(next).phase;
+				this.writeChain(state, scope2.scrub.scrubId, { ...next, phase });
 			});
+			if (intent === "pull") return this.noticeClose(scope, caller, context, tokenHash, original, "paid");
 			return { result: { placeholder: original, landed, adopted: true, phase }, audit: context };
 		}
 		const spentSession = await this.claimInAction(
@@ -9899,16 +10007,18 @@ export class ScrubService implements ScrubVerbs {
 			tokenHash,
 			"placeholders",
 			scope.chain.nextNumber,
-			"placeholder"
+			intent
 		);
 		await this.pacer.acquire();
 		let landed: number;
 		let nodeId: string;
 		try {
+			const notice = intent === "pull" ? noticeText(original, scope.chain.snapshot?.pulls?.[String(original)]) : undefined;
+			const marker = this.marker(intent, scope.chain, original);
 			const created = await this.gh.createIssue(
 				scope.chain.oldName,
-				`placeholder for #${original} (repo-scrub)`,
-				this.marker("placeholder", scope.chain, original)
+				notice?.title ?? `placeholder for #${original} (repo-scrub)`,
+				notice ? `${notice.body}\n\n${marker}` : marker
 			);
 			landed = created.number;
 			nodeId = created.nodeId;
@@ -9916,7 +10026,7 @@ export class ScrubService implements ScrubVerbs {
 			if (this.isRefundable(err)) {
 				const claim = await this.releaseClaim(scope, caller, action);
 				const refund = await this.refundBudget(scope, spentSession, "placeholders");
-				throw new ScrubRefusal(`the placeholder at #${original} failed (${errMessage(err)}) — nothing was written, and ${refund}${claim}`, {
+				throw new ScrubRefusal(`the ${what} at #${original} failed (${errMessage(err)}) — nothing was written, and ${refund}${claim}`, {
 					scrub: context
 				});
 			}
@@ -9931,32 +10041,75 @@ export class ScrubService implements ScrubVerbs {
 				tokenHash,
 				{
 					at: iso(this.now()),
-					reason: `the placeholder for #${original} landed on #${landed}, not #${scope.chain.nextNumber}`,
+					reason: `the ${what} for #${original} landed on #${landed}, not #${scope.chain.nextNumber}`,
 					kind: "shift",
-					intent: "placeholder",
+					intent,
 					expected: scope.chain.nextNumber,
 					landed,
 					nodeId,
 					originalNumber: original
 				},
-				`the placeholder landed on #${landed}, not the expected #${scope.chain.nextNumber}`
+				`the ${what} landed on #${landed}, not the expected #${scope.chain.nextNumber}`
 			);
 		}
 		let writtenPhase: ChainPhase = scope.chain.phase;
 		await this.savingAnswer(`the placeholder was created as #${landed}`, (state) => {
 			const scope2 = this.resolveSentScope(state, action, scope);
-			const nextNumber = landed + 1;
-			const phase = advance({ ...scope2.chain, placeholders: [...scope2.chain.placeholders, nodeId], nextNumber, claim: null }).phase;
-			writtenPhase = phase;
-			this.writeChain(state, scope2.scrub.scrubId, {
-				...scope2.chain,
-				placeholders: [...scope2.chain.placeholders, nodeId],
-				nextNumber,
-				phase,
-				claim: null
-			});
+			const next = { ...recordStandIn(scope2.chain, intent, original, nodeId), nextNumber: landed + 1, claim: null };
+			writtenPhase = advance(next).phase;
+			this.writeChain(state, scope2.scrub.scrubId, { ...next, phase: writtenPhase });
 		});
+		if (intent === "pull") return this.noticeClose(scope, caller, context, tokenHash, original, "paid");
 		return { result: { placeholder: original, landed, phase: writtenPhase }, audit: context };
+	}
+
+	/** Close the notice on `original`'s number. The call that made it has paid for it; a later call pays one op. */
+	private async noticeClose(
+		scope: { scrub: ScrubRecord; chain: ChainRecord; session: SessionRecord },
+		caller: Caller,
+		context: ScrubAudit,
+		tokenHash: string,
+		original: number,
+		paid?: "paid"
+	): Promise<ScrubCallOutcome> {
+		const action = "placeholder_create";
+		const notice = this.resolveActionScope(caller, action).chain.pulls?.[String(original)];
+		if (!notice) throw new ScrubRefusal(`number ${original} holds no notice of this chain`, { scrub: context });
+		const newId = this.requireCreateDone(scope, context);
+		await this.requireNewIdentity(scope, action, context);
+		const node = await this.readForOpen(
+			action,
+			context,
+			() => this.gh.issueNodeById(notice.nodeId),
+			(err) => `the notice could not be read (${err})`
+		);
+		if (!paid) await this.spendInAction(scope, caller, action, context, tokenHash, "placeholders");
+		// A notice that is gone from the repo can't be closed: its number is spent, and root is told.
+		const there = node !== undefined && node.repoDatabaseId === newId;
+		if (there) {
+			await this.pacer.acquire();
+			try {
+				await this.gh.setIssueState(scope.chain.oldName, node.number, "closed");
+			} catch (err) {
+				const next = `the notice for pull request ${original} is made but still open (${errMessage(err)}) — call placeholder_create with kind "pull" again`;
+				return { result: { notice: original, closed: false, next }, audit: context };
+			}
+		}
+		let phase: ChainPhase = scope.chain.phase;
+		await this.store.run(() => {
+			const state = this.mustRead();
+			const scope2 = this.resolveSentScope(state, action, scope);
+			if (!there)
+				this.manualLine(
+					scope2.scrub.scrubId,
+					scope2.chain.oldName,
+					`the notice on pull request ${original}'s number is gone from the repo`
+				);
+			const pulls = { ...scope2.chain.pulls, [String(original)]: { ...notice, closed: true } };
+			phase = advance({ ...scope2.chain, pulls }).phase;
+			this.writeChain(state, scope2.scrub.scrubId, { ...scope2.chain, pulls, phase });
+		});
+		return { result: { notice: original, closed: there, gone: !there, phase }, audit: context };
 	}
 
 	/**
@@ -9976,6 +10129,8 @@ export class ScrubService implements ScrubVerbs {
 		this.requireToken(scope, tokenHash, context);
 		this.requirePhase("placeholder_delete", scope.chain, context);
 		this.requireCreateDone(scope, context);
+		const kept = Object.entries(scope.chain.pulls ?? {}).find(([, notice]) => notice.nodeId === node);
+		if (kept) throw new ScrubRefusal(`node ${node} is the notice on pull request ${kept[0]}'s number — it stays`, { scrub: context });
 		if (!scope.chain.placeholders.includes(node))
 			throw new ScrubRefusal(`node ${node} is not a placeholder this chain created`, { scrub: context });
 		await this.requireNewIdentity(scope, action, context);
