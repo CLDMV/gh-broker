@@ -1,0 +1,305 @@
+/**
+ *
+ *	@Project: @cldmv/gh-broker
+ *	@Filename: tests/scrub-pull-numbers.test.vitest.mts
+ *	@Date: 2026-12-25T00:00:00-08:00 (1798185600)
+ *	@Author: Nate Corcoran <CLDMV>
+ *	@Email: <Shinrai@users.noreply.github.com>
+ *	-----
+ *	@Last modified by: Nate Corcoran <CLDMV> (Shinrai@users.noreply.github.com)
+ *	@Last modified time: 2026-12-25T00:00:00-08:00 (1798185600)
+ *	-----
+ *	@Copyright: Copyright (c) 2013-2026 Catalyzed Motivation Inc. All rights reserved.
+ *
+ */
+
+/**
+ * The numbers of pull requests: the snapshot lists them, the delete wants the list complete and the agent's word on the
+ * count, and the walk puts a closed notice on each number. A notice holds nothing of the pull request and is never
+ * deleted.
+ */
+
+import { describe, it, expect, vi, beforeEach, afterEach, afterAll } from "vitest";
+import { readFileSync, renameSync } from "node:fs";
+import { join } from "node:path";
+import { harness, chainFixture, grantFixture, cleanHarnessDirs, READ_SET, T0, iso } from "./scrub-batch-harness.mts";
+import { scrubCommand, writeScrubFile } from "../src/cli/scrub.ts";
+import { readScrubFile } from "../src/scrub/store.ts";
+import { numberKind, noticeText, walkBound } from "../src/scrub/reservations.ts";
+import { pullState } from "../src/core/verbs/scrub/snapshot.ts";
+import type { ChainRecord, PullState } from "../src/scrub/types.ts";
+
+type Harness = ReturnType<typeof harness>;
+type Mock = ReturnType<typeof vi.fn>;
+
+const snapshot = (pulls?: Record<string, PullState>) => ({
+	takenAt: iso(T0),
+	format: 1,
+	kinds: { labels: [] },
+	issueState: {},
+	orgSecretAccess: { actions: [], dependabot: [], variables: [] },
+	...(pulls ? { pulls } : {})
+});
+
+const chainOf = (h: Harness): ChainRecord => h.readState().scrubs!["scrub-1"]!.chains[0]!;
+
+/** The delete side: a moved-out chain, GitHub counting the pull requests `live` lists. */
+function deleting(live: Record<string, PullState>, listed: Record<string, PullState> | undefined, over: Record<string, unknown> = {}) {
+	const h = harness({ chains: [chainFixture({ snapshot: snapshot(listed), movedOut: {}, ...over })] });
+	(h.github.destructionSet as Mock).mockResolvedValue(READ_SET({ pullRequests: Object.keys(live).length }));
+	const pullStates = vi.fn(async () => live);
+	h.github.pullStates = pullStates;
+	const reserve = (more: Record<string, unknown> = {}) =>
+		h.call({
+			action: "reserve",
+			kind: "delete",
+			owner: "example-org",
+			repo: "repo",
+			session: "sess-1",
+			scrubToken: "tok-1",
+			...more
+		}) as Promise<{ summary: string[] }>;
+	return { ...h, reserve, pullStates };
+}
+
+/** The walk side: a recreated repo, numbers 1 to 3, where 2 was a pull request. */
+function walking(over: Record<string, unknown> = {}) {
+	const budgets = { placeholders: 6, placeholderDeletes: 3 };
+	const h = harness({
+		chains: [
+			chainFixture({
+				phase: "created",
+				newId: 42,
+				maxNumber: 3,
+				nextNumber: 2,
+				movedOut: {},
+				snapshot: snapshot({ "2": "merged" }),
+				delete: { attempted: iso(T0), confirmed: iso(T0) },
+				create: { attempted: iso(T0), confirmed: iso(T0) },
+				sessions: [{ openedAt: iso(T0), expiresAt: iso(T0 + 4_965_000), declared: budgets, remaining: budgets, globalShare: 500 }],
+				...over
+			})
+		]
+	});
+	(h.github.identity as Mock).mockResolvedValue({ id: 42, fullName: "example-org/repo" });
+	const issueAt = vi.fn(async (): Promise<unknown> => undefined);
+	const createIssue = vi.fn(async () => ({ nodeId: "notice-2", number: 2 }));
+	const setIssueState = vi.fn(async () => {});
+	const issueNodeById = vi.fn(async (): Promise<unknown> => ({ nodeId: "notice-2", number: 2, repoDatabaseId: 42 }));
+	const deleteIssue = vi.fn(async () => {});
+	Object.assign(h.github, { issueAt, createIssue, setIssueState, issueNodeById, deleteIssue });
+	const create = (more: Record<string, unknown> = {}) => h.call({ action: "placeholder_create", scrubToken: "tok-1", ...more });
+	const left = () => chainOf(h).sessions[0]!.remaining.placeholders;
+	return { ...h, issueAt, createIssue, setIssueState, issueNodeById, deleteIssue, create, left };
+}
+
+beforeEach(() => {
+	vi.spyOn(console, "log").mockImplementation(() => {});
+	vi.spyOn(console, "error").mockImplementation(() => {});
+});
+afterEach(() => {
+	vi.restoreAllMocks();
+});
+afterAll(() => {
+	cleanHarnessDirs();
+});
+
+describe("what a number was", () => {
+	const chain = {
+		maxNumber: 3,
+		offset: 1,
+		movedOut: { a: { originalNumber: 5, resolution: "in-holding" } },
+		snapshot: snapshot({ "2": "open" })
+	} as unknown as ChainRecord;
+
+	it("is an issue, a pull request or a gap, and every number is a gap without a list", () => {
+		expect([5, 2, 1].map((n) => numberKind(chain, n))).toEqual(["issue", "pull", "gap"]);
+		expect(numberKind({ ...chain, snapshot: snapshot() } as ChainRecord, 2)).toBe("gap");
+		expect(walkBound(chain)).toBe(6);
+	});
+
+	it("reads a pull request's state from GitHub's fields, and only a merged one is called that", () => {
+		expect([pullState("open", null), pullState("closed", null), pullState("closed", iso(T0))]).toEqual(["open", "closed", "merged"]);
+		expect(noticeText(12, "merged")).toEqual({
+			title: "Pull request 12 (text not brought back)",
+			body: "This number belonged to a pull request, merged. Its text was not brought back after a history cleanup."
+		});
+		for (const state of ["open", "closed", undefined] as const)
+			expect(noticeText(12, state).body).toBe(
+				"This number belonged to a pull request. Its text was not brought back after a history cleanup."
+			);
+	});
+});
+
+describe("the delete reserve", () => {
+	const both: Record<string, PullState> = { "2": "merged", "7": "open" };
+
+	it("wants the agent's word, equal to GitHub's count", async () => {
+		const h = deleting(both, both);
+		for (const word of [undefined, { saved: 1 }, { saved: "2" }, 2])
+			await expect(h.reserve(word === undefined ? {} : { pulls: word })).rejects.toThrow(/"pulls" must be \{ saved: 2 \}/);
+		expect(h.readState().reservation).toBeNull();
+	});
+
+	it("says how many notices will be made, which are still open and whose word the count is", async () => {
+		const h = deleting(both, both);
+		const out = await h.reserve({ pulls: { saved: 2 } });
+		expect(out.summary[1]).toContain("2 closed notice issue(s) will take their numbers, and their texts are not brought back.");
+		expect(out.summary[1]).toContain("The agent says it saved all 2; the broker can't check that.");
+		expect(out.summary[1]).toContain("Do first: pull request(s) 7 still open");
+		expect(h.readState().reservation).toMatchObject({ pulls: { saved: 2, open: [7] } });
+	});
+
+	it("refuses a number the snapshot doesn't list, and a snapshot with no list at all", async () => {
+		await expect(deleting(both, { "2": "merged" }).reserve({ pulls: { saved: 2 } })).rejects.toThrow(
+			/doesn't list pull request\(s\) 7 — take settings_snapshot again/
+		);
+		await expect(deleting(both, undefined).reserve({ pulls: { saved: 2 } })).rejects.toThrow(/has no list of the pull requests/);
+	});
+
+	it("refuses a list that failed or is shorter than GitHub's count", async () => {
+		const short = deleting(both, both);
+		short.pullStates.mockResolvedValue({ "2": "merged" });
+		await expect(short.reserve({ pulls: { saved: 2 } })).rejects.toThrow(/gave 1 of the 2 GitHub counts/);
+		const failed = deleting(both, both);
+		failed.pullStates.mockRejectedValue(new Error("boom"));
+		await expect(failed.reserve({ pulls: { saved: 2 } })).rejects.toThrow(/the list of pull requests/);
+		expect(failed.readState().reservation).toBeNull();
+	});
+
+	it("asks nothing and reads no list when the repo has no pull requests", async () => {
+		const h = deleting({}, undefined);
+		const out = await h.reserve();
+		expect(out.summary[1]).not.toContain("Pull requests:");
+		expect(h.pullStates).not.toHaveBeenCalled();
+	});
+
+	it("is checked again before the delete code is spent", async () => {
+		const h = deleting(both, both);
+		await h.reserve({ pulls: { saved: 2 } });
+		h.pullStates.mockResolvedValue({ "2": "merged", "9": "open" });
+		const { id } = h.readState().reservation!;
+		await expect(
+			h.call({ action: "repo_delete", reservationId: id, otp: "123456", session: "sess-1", scrubToken: "tok-1" })
+		).rejects.toThrow(/doesn't list pull request\(s\) 9/);
+		expect(h.gate.authorizeOnce).not.toHaveBeenCalled();
+		expect(h.github.repoDelete).not.toHaveBeenCalled();
+	});
+
+	it("is checked again at a batch draw", async () => {
+		const h = harness({
+			chains: [chainFixture({ snapshot: snapshot({ "2": "merged" }), movedOut: {} })],
+			grants: [
+				grantFixture({
+					items: [{ id: 11, name: "example-org/repo", status: "ready", destructionSet: READ_SET({ pullRequests: 1 }), issueCount: 0 }]
+				})
+			]
+		});
+		(h.github.destructionSet as Mock).mockResolvedValue(READ_SET({ pullRequests: 1 }));
+		h.github.pullStates = vi.fn(async () => ({ "4": "open" as const }));
+		await expect(
+			h.call({ action: "batch_draw", grantId: "grant-1", owner: "example-org", repo: "repo", session: "sess-1", scrubToken: "tok-1" })
+		).rejects.toThrow(/doesn't list pull request\(s\) 4/);
+		expect(h.github.repoDelete).not.toHaveBeenCalled();
+	});
+});
+
+describe("the walk on a pull request's number", () => {
+	it("refuses a plain placeholder there, and kind pull anywhere else", async () => {
+		const h = walking();
+		await expect(h.create()).rejects.toThrow(/number 2 was a pull request's/);
+		await expect(walking({ nextNumber: 1 }).create({ kind: "pull" })).rejects.toThrow(/not on the snapshot's list of pull requests/);
+		await expect(h.create({ kind: "issue" })).rejects.toThrow(/"kind" is "pull" or left out/);
+		expect(h.createIssue).not.toHaveBeenCalled();
+	});
+
+	it("makes the notice with the fixed text and its own marker, closes it, and keeps it apart from the placeholders", async () => {
+		const h = walking();
+		expect(await h.create({ kind: "pull" })).toMatchObject({ notice: 2, closed: true });
+		const [, title, body] = h.createIssue.mock.calls[0] as unknown as [string, string, string];
+		expect(title).toBe("Pull request 2 (text not brought back)");
+		expect(body).toMatch(
+			/^This number belonged to a pull request, merged\..*\n\n<!-- repo-scrub pull example-org\/repo 2 [0-9a-f]{32} -->$/s
+		);
+		expect(h.setIssueState).toHaveBeenCalledWith("example-org/repo", 2, "closed");
+		expect(chainOf(h)).toMatchObject({ pulls: { "2": { nodeId: "notice-2", closed: true } }, placeholders: [], nextNumber: 3 });
+		expect(h.left()).toBe(5);
+		await expect(h.call({ action: "placeholder_delete", node: "notice-2", scrubToken: "tok-1" })).rejects.toThrow(
+			/is the notice on pull request 2's number — it stays/
+		);
+		expect(h.deleteIssue).not.toHaveBeenCalled();
+	});
+
+	it("keeps a notice whose close failed, holds the walk and finish for it, and closes it on the next call", async () => {
+		const h = walking({ maxNumber: 2 });
+		h.setIssueState.mockRejectedValueOnce(new Error("boom"));
+		expect(await h.create({ kind: "pull" })).toMatchObject({ notice: 2, closed: false });
+		expect(chainOf(h)).toMatchObject({ phase: "created", pulls: { "2": { closed: false } } });
+		await expect(h.call({ action: "finish", scrubToken: "tok-1" })).rejects.toThrow(
+			/notice\(s\) for pull request\(s\) 2 are still open — call placeholder_create with kind "pull"/
+		);
+		expect(await h.create({ kind: "pull" })).toMatchObject({ notice: 2, closed: true, phase: "walked" });
+		expect(h.createIssue).toHaveBeenCalledTimes(1);
+		expect(h.left()).toBe(4);
+	});
+
+	it("settles a notice that is gone from the repo instead of closing another issue", async () => {
+		const h = walking({ maxNumber: 2, nextNumber: 3, pulls: { "2": { nodeId: "notice-2", closed: false } } });
+		h.issueNodeById.mockResolvedValue({ nodeId: "notice-2", number: 9, repoDatabaseId: 7 });
+		expect(await h.create({ kind: "pull" })).toMatchObject({ notice: 2, closed: false, gone: true });
+		expect(h.setIssueState).not.toHaveBeenCalled();
+		expect(chainOf(h).pulls!["2"]!.closed).toBe(true);
+	});
+
+	it("after a lost answer, a call without kind is refused and one with it takes the issue over", async () => {
+		const h = walking();
+		h.createIssue.mockRejectedValueOnce(new Error("socket hang up"));
+		await expect(h.create({ kind: "pull" })).rejects.toThrow(/socket hang up/);
+		const marker = (h.createIssue.mock.calls[0] as unknown as string[])[2]!;
+		h.clock.t += 3_600_000 / 2;
+		h.issueAt.mockResolvedValue({ nodeId: "notice-2", number: 2, body: marker, author: "repo-scrub", createdAt: iso(T0), gone: false });
+		await expect(h.create()).rejects.toThrow(/number 2 was a pull request's/);
+		expect(await h.create({ kind: "pull" })).toMatchObject({ notice: 2, closed: true });
+		expect(h.createIssue).toHaveBeenCalledTimes(1);
+		expect(chainOf(h)).toMatchObject({ placeholders: [], halt: null });
+	});
+
+	it("never takes a foreign issue for a notice", async () => {
+		const h = walking();
+		h.issueAt.mockResolvedValue({ nodeId: "other", number: 2, body: "hello", author: "someone", createdAt: iso(T0), gone: false });
+		await expect(h.create({ kind: "pull" })).rejects.toThrow(/a foreign issue took the number/);
+		expect(chainOf(h).pulls).toBeUndefined();
+	});
+
+	it("puts a notice that landed on another number among the notices when root accepts the shift", async () => {
+		const h = walking();
+		h.createIssue.mockResolvedValue({ nodeId: "notice-3", number: 3 });
+		await expect(h.create({ kind: "pull" })).rejects.toThrow(/the notice landed on #3, not the expected #2/);
+		const owner = { uid: process.getuid?.() ?? 0, gid: process.getgid?.() ?? 0 };
+		const code = await scrubCommand(
+			"resume",
+			["example-org/repo", "--accept-shift"],
+			{ otp: { statePath: join(h.statePath, "..", "otp.json") } } as never,
+			{
+				log: () => {},
+				error: (line: string) => {
+					throw new Error(line);
+				},
+				now: () => h.clock.t,
+				readStore: (path: string) => readScrubFile(path),
+				writeStore: (path: string, state, expected: string) => writeScrubFile(path, state, owner, { expected }),
+				rename: (from: string, to: string) => renameSync(from, to),
+				readArchive: (path: string) => readFileSync(path, "utf8")
+			}
+		);
+		expect(code).toBe(0);
+		expect(chainOf(h)).toMatchObject({ pulls: { "2": { nodeId: "notice-3", closed: false } }, placeholders: [], nextNumber: 4 });
+	});
+
+	it("goes on with plain placeholders on a chain whose snapshot has no list", async () => {
+		const h = walking({ snapshot: snapshot() });
+		await expect(h.create({ kind: "pull" })).rejects.toThrow(/not on the snapshot's list/);
+		expect(await h.create()).toMatchObject({ placeholder: 2, landed: 2 });
+		expect(chainOf(h).placeholders).toEqual(["notice-2"]);
+	});
+});
