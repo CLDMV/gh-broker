@@ -64,12 +64,14 @@ interface Over {
 	live?: number | null;
 	dispatch?: unknown[];
 	grant?: { step: "delete" | "npm_ack"; status?: string; id?: number; revoked?: string; expiresAt?: string };
+	/** What the row's own call of an action reads and writes. */
+	gh?: Record<string, unknown>;
 }
 
 const UNTIL = "2026-12-24T02:00:00.000Z";
 
 /** The summary of a further session's reserve for a chain like `of`. */
-async function reserve(of: Partial<ChainRecord>, budgets: Record<string, number>, over: Over = {}): Promise<string[]> {
+async function reserved(of: Partial<ChainRecord>, budgets: Record<string, number>, over: Over = {}) {
 	const state = scrubFixture([chain(of)]);
 	if (over.grant)
 		state.grants = [
@@ -89,7 +91,7 @@ async function reserve(of: Partial<ChainRecord>, budgets: Record<string, number>
 		];
 	const live = over.live === undefined ? 11 : over.live;
 	const identity = vi.fn(async () => (live === null ? undefined : { id: live, fullName: REPO }));
-	const h = restoreHarness(state, { identity, destructionSet: vi.fn(async () => NOTHING) } as never, over.dispatch ?? []);
+	const h = restoreHarness(state, { identity, destructionSet: vi.fn(async () => NOTHING), ...over.gh } as never, over.dispatch ?? []);
 	Object.assign(h.service, { repoIds: () => ({ holdingId: 22, protectedIds: new Set<number>() }) });
 	const out = (await h.call({
 		action: "reserve",
@@ -100,9 +102,20 @@ async function reserve(of: Partial<ChainRecord>, budgets: Record<string, number>
 		session: "sess-1",
 		budgets,
 		continuation: true
-	})) as { summary: string[] };
-	return out.summary;
+	})) as { summary: string[]; detail: { workflows?: string[] } };
+	/** Calls an action on the chain's running session, as the agent would. */
+	const call = (action: string, args: Record<string, unknown> = {}) => h.call({ action, ...args });
+	const stored = () => h.readState().scrubs["scrub-1"]!.chains[0]!;
+	return { h, out, call, stored, identity };
 }
+
+const reserve = async (of: Partial<ChainRecord>, budgets: Record<string, number>, over: Over = {}): Promise<string[]> =>
+	(await reserved(of, budgets, over)).out.summary;
+
+/** A running session with just these budgets. */
+const running = (budgets: Record<string, number>): ChainRecord["sessions"] => [
+	{ openedAt: iso(T0), expiresAt: iso(T0 + 4_965_000), declared: budgets, remaining: budgets, globalShare: 500 }
+];
 
 /** The lines under the first three, which name the call, say what matters and ask for the code. */
 const under = (summary: string[]): string[] => summary.slice(3);
@@ -115,16 +128,16 @@ const ORIGINALS = "rebuilt originals in the holding repo, each archived first";
 type Example = [string, Partial<ChainRecord>, Record<string, number>, Over, string, string, string[]];
 
 const EXAMPLES: Example[] = [
+	// The old design text had the open leave the snapshot to the session: the open takes it itself.
 	[
-		"open, the snapshot missing",
+		"open, the snapshot missing (the open takes it, unlike the old design text)",
 		{ ...before, phase: "open", snapshot: null },
 		{ snapshot: 1, transfersOut: 40, abortTransfers: 40 },
 		{},
 		"open",
 		`Nothing has been moved or deleted. ${POINT}`,
 		[
-			"Now: read the repo's settings again.",
-			"Later: move up to 40 issues to the holding repo; bring up to 40 back with abort.",
+			"Now: move up to 40 issues to the holding repo; read the settings again (1 time); bring up to 40 back with abort.",
 			NEEDS_CODE,
 			"Workflows: none.",
 			"Repo: the original (id 11) was found. Holding: 0 of its issues."
@@ -208,7 +221,7 @@ const EXAMPLES: Example[] = [
 		"The original repo is deleted. This session recreates it and can go on to delete issues in the holding repo.",
 		[
 			`Now: recreate ${REPO}.`,
-			"Later: move up to 40 issues back; rebuild up to 10; create up to 5 placeholders; restore settings and switch Actions on, which can start workflows.",
+			"Later: move up to 40 issues back; rebuild up to 10; create up to 5 placeholders; restore settings and switch Actions on, which can start workflows; skip a setting that fails with 404 or 422.",
 			`Deletes: up to 10 ${ORIGINALS}; up to 5 placeholders in the new repo.`,
 			"Workflows: org-onboarding.yml in example-org/tools, up to 2 runs.",
 			"Repo: none is at the name yet. Holding: 38 of its issues."
@@ -248,7 +261,7 @@ const EXAMPLES: Example[] = [
 		"The original repo is deleted. This session moves its issues back and can delete rebuilt originals from the holding repo.",
 		[
 			"Now: move up to 30 issues back; rebuild up to 10 with up to 60 comments; create up to 5 placeholders; restore labels and milestones.",
-			"Later: restore settings and switch Actions on, which can start workflows; give the repo its org secrets back.",
+			"Later: restore settings and switch Actions on, which can start workflows; give the repo its org secrets back; skip a setting that fails with 404 or 422.",
 			`Deletes: up to 10 ${ORIGINALS}; up to 5 placeholders in the new repo.`,
 			`Workflows: org-onboarding.yml in example-org/tools; sync-release-notes.yml in ${REPO}. Up to 2 runs in all.`,
 			"Repo: the recreated repo (id 42) was found. Holding: 21 of its issues, 3 of them already rebuilt."
@@ -285,7 +298,7 @@ const EXAMPLES: Example[] = [
 		"restored",
 		"Settings are applied or skipped (2 skipped). This session can switch Actions on, which can start workflows.",
 		[
-			"Now: restore settings, Actions included (up to 2 calls); give the repo its org secrets back.",
+			"Now: restore settings, Actions included (up to 2 calls); give the repo its org secrets back; skip a setting that fails with 404 or 422.",
 			"Deletes: nothing.",
 			`Workflows: sync-release-notes.yml in ${REPO}, up to 1 run, once Actions is on.`,
 			`Repo: the recreated repo (id 42) was found. ${HELD_NONE}`
@@ -308,7 +321,7 @@ const EXAMPLES: Example[] = [
 		"actions-on",
 		"Settings are done (2 skipped). This session can switch Actions on again, which can start workflows.",
 		[
-			"Now: restore settings again, Actions included (up to 1 call).",
+			"Now: restore settings again, Actions included (up to 1 call); skip a setting that fails with 404 or 422.",
 			"Deletes: nothing.",
 			`Workflows: sync-release-notes.yml in ${REPO}, up to 1 run.`,
 			`Repo: the recreated repo (id 42) was found. ${HELD_NONE}`
@@ -331,7 +344,7 @@ const EXAMPLES: Example[] = [
 		"actions-on",
 		"Settings are done (2 skipped, Actions left off by the broker). This session is for the last steps.",
 		[
-			"Now: restore settings again, without Actions (up to 1 call).",
+			"Now: restore settings again, without Actions (up to 1 call); skip a setting that fails with 404 or 422.",
 			"Deletes: nothing.",
 			`Workflows: sync-release-notes.yml in ${REPO}, up to 1 run. It needs Actions on, and the broker doesn't switch it on.`,
 			`Repo: the recreated repo (id 42) was found. ${HELD_NONE}`
@@ -394,14 +407,15 @@ describe("a further session's lines against the action table", () => {
 		const text = under(await reserve({ ...of, ...failed, phase }, ALL, { live, dispatch: BOTH }))
 			.slice(0, -1)
 			.join("\n");
-		const ahead = PHASE_ORDER.slice(PHASE_ORDER.indexOf(phase));
+		const runs = phase === "open" ? "snapshotted" : phase;
+		const ahead = PHASE_ORDER.slice(PHASE_ORDER.indexOf(runs));
 		for (const [action, said] of Object.entries(SAID) as Array<[ActionName, RegExp]>)
 			expect([action, said.test(text)]).toEqual([action, ahead.some((p) => phaseAllowed(action, p))]);
 		expect(text).not.toMatch(/finish|compar|acknowledg/);
 		const now = text.split("\n").find((l) => l.startsWith("Now: ")) ?? "";
 		for (const [action, said] of Object.entries(SAID) as Array<[ActionName, RegExp]>)
 			if (!["holding_delete", "placeholder_delete", "dispatch", "comment_rebuild"].includes(action))
-				expect([action, said.test(now)]).toEqual([action, phaseAllowed(action, phase)]);
+				expect([action, said.test(now)]).toEqual([action, phaseAllowed(action, runs)]);
 	});
 
 	it.each<[string, Record<string, number>]>([
@@ -427,15 +441,21 @@ describe("a further session's lines against the action table", () => {
 		expect(summary[1]).toMatch(/^Settings are applied or skipped/);
 	});
 
-	it("says a delete that was sent is not confirmed, and offers no abort", async () => {
+	it("says a delete that was sent may have gone through, and that abort finds out without a code", async () => {
 		const summary = await reserve(
 			{ ...before, phase: "moved-out", movedOut: moved(2), delete: { attempted: iso(T0), confirmed: null } },
-			{ abortTransfers: 9 },
-			{ live: null }
+			{ snapshot: 1, abortTransfers: 9 },
+			{ grant: { step: "delete" } }
 		);
-		expect(summary[1]).toBe("The original's delete was sent and is not confirmed.");
-		expect(under(summary).join(" ")).not.toContain("abort");
-		expect(summary.at(-1)).toContain("none was found at the name. It is gone, or the scrub credential can't see it.");
+		expect(summary[1]).toBe(
+			"The original's delete was sent and is not confirmed: it may already have gone through. This session can find that out without a code and, if it has, go on to what comes after it."
+		);
+		expect(under(summary).slice(0, 2)).toEqual([
+			"Now: find out with abort, without a code, whether the delete went through; if the original is still there, bring up to 9 issues back with abort.",
+			"Deletes: the original repo needs a new code, if it is still there."
+		]);
+		expect(summary.join(" ")).not.toContain("with no further code");
+		expect(summary.at(-1)).toContain("the original (id 11) was found.");
 	});
 
 	it("says another repo at the name would be refused", async () => {
@@ -464,7 +484,7 @@ describe("what a further session's text can't know", () => {
 	it("offers no switching on of Actions that were off", async () => {
 		const snapshot = { ...chain().snapshot!, kinds: { ...chain().snapshot!.kinds, actions: { permissions: { enabled: false } } } };
 		const summary = await reserve({ snapshot }, { settings: 1 }, { live: 42 });
-		expect(under(summary)[0]).toBe("Now: restore settings (up to 1 call).");
+		expect(under(summary)[0]).toBe("Now: restore settings (up to 1 call); skip a setting that fails with 404 or 422.");
 		expect(summary.join(" ")).not.toContain("switch Actions on");
 	});
 });
@@ -499,5 +519,144 @@ describe("a further session's text stays short", () => {
 		);
 		expect(summary.length).toBeLessThanOrEqual(8);
 		for (const line of summary) expect(line.length).toBeLessThanOrEqual(500);
+	});
+});
+
+describe("what a session can do with less budget than a step usually takes", () => {
+	const sentDelete = { attempted: iso(T0), confirmed: null };
+
+	it("confirms a delete that got no answer, and names what follows", async () => {
+		const budgets = { create: 2, rebuilds: 10, holdingDeletes: 10 };
+		const t = await reserved(
+			{ ...before, phase: "moved-out", movedOut: moved(2), delete: sentDelete, sessions: running(budgets) },
+			budgets,
+			{ gh: { authenticatedLogin: vi.fn(async () => "scrub-bot"), ownerRepoList: vi.fn(async () => []) } }
+		);
+		expect(under(t.out.summary)).toEqual([
+			"Now: find out with abort, without a code, whether the delete went through.",
+			"Later, if the delete went through: recreate it; rebuild up to 10.",
+			`Deletes: the original repo needs a new code, if it is still there. With no further code, if the delete went through: up to 10 ${ORIGINALS}.`,
+			"Workflows: none.",
+			expect.stringContaining("the original (id 11) was found.")
+		]);
+		// The DELETE lands after the reserve's read.
+		t.identity.mockResolvedValue(undefined);
+		await expect(t.call("abort")).rejects.toThrow("abort's check confirmed it");
+		expect(t.stored().phase).toBe("deleted");
+	});
+
+	it("moves a chain with no issues left on, so a covered delete is named", async () => {
+		const budgets = { abortTransfers: 9 };
+		const t = await reserved({ ...before, phase: "snapshotted", sessions: running(budgets) }, budgets, { grant: { step: "delete" } });
+		expect(t.out.summary[1]).toMatch(/^This session can delete example-org\/repo with no further code/);
+		expect(under(t.out.summary)).toContain(`Deletes: the original repo (id 11), with no further code.`);
+		await expect(t.call("issue_transfer_out")).resolves.toMatchObject({ phase: "moved-out" });
+	});
+
+	it("finishes a recreate that was sent already with one", async () => {
+		const budgets = { create: 1, holdingDeletes: 10 };
+		const create = { attempted: iso(T0), confirmed: iso(T0), attempts: [{ at: iso(T0), nonce: "n1" }] };
+		const t = await reserved({ ...deletedState, newId: 42, create, sessions: running(budgets) }, budgets, {
+			live: 42,
+			gh: { commitCount: vi.fn(async () => 0) }
+		});
+		expect(under(t.out.summary)[0]).toBe("Now: recreate example-org/repo.");
+		expect(under(t.out.summary)).toContain(`Deletes: up to 10 ${ORIGINALS}.`);
+		await expect(t.call("repo_create")).resolves.toBeTruthy();
+		expect(t.stored().phase).not.toBe("deleted");
+	});
+
+	it("records a placeholder that is gone, so what follows the walk is named", async () => {
+		const budgets = { settings: 1 };
+		const t = await reserved(
+			{ phase: "created", nextNumber: 2, maxNumber: 1, movedOut: {}, placeholders: ["ph-1"], sessions: running(budgets) },
+			budgets,
+			{ live: 42, gh: { issueNodeById: vi.fn(async () => undefined) } }
+		);
+		expect(under(t.out.summary).join(" ")).toContain("switch Actions on");
+		await expect(t.call("placeholder_delete", { node: "ph-1" })).resolves.toMatchObject({ recovered: true, phase: "walked" });
+	});
+
+	it("ends a scrub with nothing to bring back", async () => {
+		const summary = await reserve({ ...before, phase: "snapshotted" }, {});
+		expect(under(summary)[0]).toBe("Now: end this scrub with abort.");
+	});
+
+	it("takes the missing snapshot at the open itself", async () => {
+		const summary = await reserve({ ...before, phase: "open", snapshot: null }, { transfersOut: 40, abortTransfers: 40 });
+		expect(under(summary)[0]).toBe("Now: move up to 40 issues to the holding repo; bring up to 40 back with abort.");
+	});
+});
+
+describe("what a further session's text says about workflows and settings", () => {
+	it("puts the Actions condition on the workflow in this repo only", async () => {
+		const waivedItems = { actions: [{ item: "actions", reason: "r", by: "agent" as const }] };
+		const budgets = { dispatches: 2 };
+		const t = await reserved({ waivedItems, sessions: running(budgets) }, budgets, {
+			live: 42,
+			dispatch: [ONBOARD, { ...NOTES, phase: "walked" }],
+			gh: { defaultBranch: vi.fn(async () => "main") }
+		});
+		const flows = [
+			"org-onboarding.yml in example-org/tools",
+			`sync-release-notes.yml in ${REPO} (needs Actions on, which the broker doesn't switch on)`
+		];
+		expect(under(t.out.summary)).toContain(`Workflows: ${flows.join("; ")}. Up to 2 runs in all.`);
+		expect(t.out.detail.workflows).toEqual(flows);
+		await expect(t.call("dispatch", { entry: "org-onboarding.yml" })).resolves.toBeTruthy();
+	});
+
+	it("says a workflow in another repo can run at once", async () => {
+		const summary = await reserve({ phase: "restored" }, { settings: 1, dispatches: 2 }, { live: 42, dispatch: [ONBOARD] });
+		expect(under(summary)).toContain("Workflows: org-onboarding.yml in example-org/tools, up to 2 runs.");
+	});
+
+	it("offers no skip for a failure restore_waive would not take", async () => {
+		const restoreFailures = { teams: [{ item: "infra", status: 404, kind: "read" as const }] };
+		const summary = await reserve({ restoreFailures }, { secretAccess: 1 }, { live: 42 });
+		expect(summary.join(" ")).not.toContain("skip a setting");
+	});
+
+	it("leaves Actions out of the settings when they were off", async () => {
+		const snapshot = { ...chain().snapshot!, kinds: { ...chain().snapshot!.kinds, actions: { permissions: { enabled: false } } } };
+		const summary = await reserve({ phase: "restored", snapshot }, { settings: 1 }, { live: 42 });
+		expect(under(summary)[0]).toBe("Now: restore settings (up to 1 call); skip a setting that fails with 404 or 422.");
+	});
+
+	it("doesn't trust an old reading that Actions was off when the session can take a new one", async () => {
+		const snapshot = { ...chain().snapshot!, kinds: { actions: { permissions: { enabled: false } } } };
+		const budgets = { snapshot: 1, transfersOut: 9, create: 2, transfersBack: 9, settings: 1 };
+		const summary = await reserve({ ...before, phase: "moved-out", movedOut: moved(2), snapshot }, budgets);
+		expect(under(summary).join(" ")).toContain("switch Actions on if a new reading of the settings finds it on");
+	});
+
+	it("says the shift in the numbers while the walk runs", async () => {
+		const summary = await reserve({ phase: "created", nextNumber: 2, offset: 1, movedOut: moved(2) }, { transfersBack: 9 }, { live: 42 });
+		expect(summary[1]).toBe("The original repo is deleted (numbers shifted by 1). This session moves its issues back.");
+	});
+});
+
+describe("what a further session's text says about the original and the holding repo", () => {
+	it("doesn't call another repo at the name the original", async () => {
+		const summary = await reserve({ ...before, phase: "snapshotted" }, {}, { live: 99 });
+		expect(summary.at(-1)).toContain("a different repo (id 99) is at the name, not the original (id 11). The code would be refused.");
+	});
+
+	it("says no recreated repo is recorded", async () => {
+		const summary = await reserve({ ...deletedState }, {}, { live: 99 });
+		expect(summary.at(-1)).toContain("a repo (id 99) is at the name; no recreated repo is recorded.");
+	});
+
+	it("says how many issues are in holding and how many went back", async () => {
+		const movedOut = { ...moved(2), "node-9": { originalNumber: 9, resolution: "returned" as const } };
+		const summary = await reserve({ ...before, phase: "moved-out", movedOut }, {});
+		expect(summary[1]).toBe(
+			"2 of the original's issues are in the holding repo, 1 went back to it, and the original still exists. Abort would bring the rest back under new numbers."
+		);
+	});
+
+	it("says an issue abort sent without an answer is not confirmed", async () => {
+		const summary = await reserve({ ...before, phase: "moved-out", movedOut: moved(2), retry: ["node-1"] }, {});
+		expect(summary.at(-1)).toContain("Holding: 2 of its issues, 1 of them not confirmed.");
 	});
 });
