@@ -856,7 +856,7 @@ const MOVED: Record<string, Moved> = {
 	settings_snapshot: "never",
 	holding_labels: "keeps",
 	issue_transfer_out: { from: "transferIssueToHolding#1" },
-	abort: { from: "identity#1" },
+	abort: { from: "identity#2" },
 	repo_create: "create",
 	settings_restore: { from: "labels#1" },
 	issue_transfer_back: { from: "identity#2" },
