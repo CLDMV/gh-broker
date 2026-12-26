@@ -251,7 +251,7 @@ describe("forks the credential cannot see (14)", () => {
 	it("shows both numbers when GitHub counts more than the list", async () => {
 		const set = await forks(5, 3);
 		expect(set.forks).toBe(3);
-		expect(set.hidden).toEqual({ forks: 2 });
+		expect(set.hidden).toEqual({ forks: 2, discussions: "unknown" });
 		expect(destructionSummary(set)).toContain("3 forks (GitHub counts 5; 2 are not visible to the scrub credential)");
 	});
 
