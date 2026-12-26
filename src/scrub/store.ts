@@ -182,7 +182,7 @@ export function ensureStoreDirs(path: string, owner?: { uid: number; gid: number
 const held = new Map<string, LockHandle>();
 
 /** Runs `work` with the state file's lock held: no other writer gets between its look at the file and its rename (#396). */
-export function lockedState<T>(path: string, wait: number, work: (lock: LockHandle) => T): T {
+export function lockedState<T>(path: string, wait: number, work: (lock: LockHandle) => T, note = ""): T {
 	const mine = held.get(path);
 	if (mine) return work(mine);
 	const r = withLock(path, wait, (lock) => {
@@ -194,13 +194,15 @@ export function lockedState<T>(path: string, wait: number, work: (lock: LockHand
 		}
 	});
 	if (r.busy)
-		throw new Error(`another gh-broker process (${r.holder ?? "unknown"}) is writing the state (${r.lockFile}); nothing was changed`);
+		throw new Error(
+			`the scrub state could not be saved: another gh-broker process (${r.holder ?? "unknown"}) is writing it (${r.lockFile})${note}`
+		);
 	return r.value;
 }
 
 /** Before a rename: a writer that slept until its lock was taken over must not write. */
-export function requireLock(lock: LockHandle, path: string): void {
-	if (!lock.still()) throw new Error(`the lock on ${path} was lost; nothing was changed`);
+export function requireLock(lock: LockHandle, path: string, note = ""): void {
+	if (!lock.still()) throw new Error(`the lock on ${path} was lost${note}`);
 }
 
 export class ScrubStore {
