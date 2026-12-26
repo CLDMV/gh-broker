@@ -105,7 +105,7 @@ function world() {
 			credential: "cred:scrub-pat",
 			otpSeed: "cred:scrub-seed",
 			holdingRepo: "example-org/holding",
-			protectedRepos: ["example-org/infra"]
+			protectedRepos: ["example-org/infra", "example-org/holding"]
 		}
 	};
 	const resolveId = vi.fn(async (name: string): Promise<number | undefined> => IDS[name]);
@@ -155,8 +155,8 @@ describe("an id check that failed at start", () => {
 		w.resolveId.mockImplementation(async (name) => (ids.up ? IDS[name] : undefined));
 		const wiring = await w.wire();
 		const started = vi.spyOn(wiring.service!, "start").mockImplementation(() => {});
-		/** Id checks so far: each one looks up two names. */
-		const checks = () => w.resolveId.mock.calls.length / 2;
+		/** Id checks so far: each one looks up `infra` once. */
+		const checks = () => w.resolveId.mock.calls.filter(([name]) => name === "example-org/infra").length;
 		expect(wiring.start).toBeTypeOf("function");
 		wiring.start();
 		await vi.advanceTimersByTimeAsync(0);
@@ -337,9 +337,11 @@ describe("a pending reservation across a restart", () => {
 			.then((o) => o.result)) as { detail: { reservation: { id: string } } };
 		const wiring = await w.wire();
 		await wiring.settleIds();
+		await call(wiring);
+		expect(readScrubFile(w.statePath).state.reservation?.id).toBe(made.detail.reservation.id);
 		await expect(
 			call(wiring, { action: "session_open", reservationId: made.detail.reservation.id, session: "sess-1", scrubToken: "tok-1" })
 		).rejects.toThrow(/one-time code/);
-		expect(readScrubFile(w.statePath).state.reservation?.id).toBe(made.detail.reservation.id);
+		expect(Object.values(readScrubFile(w.statePath).state.scrubs).flatMap((s) => s.chains)).toEqual([]);
 	});
 });
