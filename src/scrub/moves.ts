@@ -108,6 +108,8 @@ export interface Arrival {
 	to: "holding" | "back";
 	keys: string[];
 	nodes: MovedNode[];
+	/** Found by the search of the holding repo rather than by the record's own id. */
+	searched?: boolean;
 }
 
 export type Seen =
@@ -206,7 +208,8 @@ export async function lookById(ctx: LookContext, move: Omit<OpenMove, "at">, ope
 	}
 }
 
-const notFound = (group: ReadonlyArray<[string, MovedRecord]>): string =>
+/** How the lost issues of one second are named. */
+export const notFound = (group: ReadonlyArray<[string, MovedRecord]>): string =>
 	`${group.map(([, m]) => `#${m.originalNumber}`).join(", ")} ${group.length === 1 ? "is" : "are"} not found by GitHub (deleted, moved, or hidden from the token)`;
 
 /**
@@ -280,7 +283,7 @@ async function searchHolding(ctx: LookContext, move: OpenMove, also: readonly Op
 				apart: true,
 				why: `${which}: the node lookup found nothing and no holding issue matches its creation time — the transfer's outcome is unknown. ${recovery}`
 			};
-		return { is: "arrived", to: "holding", keys: [key], nodes: [{ nodeId: hit.nodeId, number: hit.number }] };
+		return { is: "arrived", to: "holding", keys: [key], nodes: [{ nodeId: hit.nodeId, number: hit.number }], searched: true };
 	} catch (err) {
 		return { is: "unknown", apart: true, why: `${which}: ${errMessage(err)}. ${recovery}` };
 	}
@@ -391,8 +394,6 @@ export interface MoveHost {
 	sleep: (ms: number) => Promise<void>;
 	refused: (err: unknown) => boolean;
 	stops: (err: unknown) => boolean;
-	/** A first request that was refused leaves no entry: take it, and a `pending:` record, out. */
-	forget: (move: OpenMove) => Promise<void>;
 }
 
 export type Settled =
@@ -426,6 +427,8 @@ export async function settleMoves(host: MoveHost, about: (move: OpenMove) => boo
 		const seen = move.to === "holding" ? await searchHolding(ctx, move, [], arrivals) : await lookAt(ctx, move, open);
 		if (seen.is === "arrived") arrivals.push(seen);
 		else left.push({ move, seen });
+		// A search that can't tell stops here.
+		if (move.to === "holding" && seen.is === "unknown") break;
 	}
 	const unsettled = left.filter(({ move }) => !done(move.key));
 	const next = unsettled.find(({ seen }) => seen.is === "there") ?? unsettled[0];
@@ -478,6 +481,17 @@ export function moveText(chain: ChainRecord, move: Pick<OpenMove, "to" | "record
 	if (outcome.is === "unknown") return `${outcome.why}${move.to === "back" && outcome.apart ? retireWay(chain) : "."}${said}`;
 	const error = "error" in outcome && outcome.error !== undefined ? ` (${answerOf(outcome.error)})` : "";
 	return `GitHub hasn't confirmed the move of ${issue} ${way}${error}. It was still ${from} when last read. Run ${action} again: it looks first and only then repeats the move.`;
+}
+
+/** The text where a rebuild or placeholder waits on a move back that only `issue_transfer_back` may finish. */
+export function moveBeforeCreate(chain: ChainRecord, move: Pick<OpenMove, "record">): string {
+	const n = move.record.originalNumber;
+	return `Issue #${n} is being moved back to ${chain.oldName} and GitHub hasn't confirmed it. Run issue_transfer_back for it. If that can't finish, only root can end the scrub: sudo gh-broker scrub retire ${shellQuote(chain.oldName)} --strand ${issuesInHolding(chain).length}. Nothing was created.`;
+}
+
+/** The text where `repo_create` finds an open move, which only an older or imported state has: the new repo waits. */
+export function moveBeforeRepo(chain: ChainRecord, move: Pick<OpenMove, "record">): string {
+	return `Issue #${move.record.originalNumber} of ${chain.oldName} is being moved and GitHub hasn't confirmed it, so no repo was created. Only root can end the scrub: sudo gh-broker scrub retire ${shellQuote(chain.oldName)} --strand ${issuesInHolding(chain).length}.`;
 }
 
 /** The text where an action that doesn't move issues waits on an open move. `tail` says what did not happen. */
