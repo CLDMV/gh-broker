@@ -133,7 +133,7 @@ describe("a move is refused while the other repo lacks a label or the milestone"
 		const h = make({ labels: ["Bug"], milestone: V1.milestone });
 		h.github[labels] = vi.fn(async () => [{ name: "bug" }] as never);
 		h.github[milestones] = vi.fn(async () => [{ number: 3, title: "V1", due_on: DAY }] as never);
-		await expect(h.call(args)).rejects.toThrow('label "Bug" (there as "bug": rename it to "Bug")');
+		await expect(h.call(args)).rejects.toThrow(/label "Bug" \(there as "bug": rename it by hand in [^ ]+ to "Bug"/);
 		await expect(h.call(args)).rejects.toThrow('(there is "V1" (2026-01-01): give it this name and date)');
 		expect(sent(h)).toBe(0);
 	});
@@ -180,6 +180,63 @@ describe("a move is refused while the other repo lacks a label or the milestone"
 	])("abort returns the next issue when the first one %s", async (_why, first) => {
 		const h = twoHeld(async (nodeId) => (nodeId === "node-1" ? first() : { labels: [], milestone: null }));
 		await expect(h.call(ABORT)).resolves.toMatchObject({ returned: 2 });
+	});
+
+	it("a label that differs only in case is renamed by hand, and holding_labels isn't named", async () => {
+		const h = out({ labels: ["Bug"], milestone: null });
+		h.github.holdingLabels = vi.fn(async () => [{ name: "bug" }] as never);
+		const text = await h.call(OUT).then(String, (err: Error) => err.message);
+		expect(text).toContain("rename it by hand in ");
+		expect(text).not.toContain("holding_labels");
+	});
+
+	/** `count` issues in holding, the first `lacking` of them with a label the old repo lacks. */
+	const held = (count: number, lacking: number): Harness => {
+		const h = abort(null);
+		const state = h.readState();
+		const movedOut = Object.fromEntries(
+			Array.from({ length: count }, (_, i) => [`node-${i + 1}`, { originalNumber: i + 1, resolution: "in-holding" }])
+		);
+		state.scrubs["scrub-1"]!.chains = [chain({ movedOut }) as never];
+		h.store.write(state);
+		h.github.issueMarks = vi.fn(async (nodeId: string) => (Number(nodeId.slice(5)) <= lacking ? BUG : { labels: [], milestone: null }));
+		(h.github.transferNode as Mock).mockResolvedValue({ number: 30, fullName: "example-org/repo" });
+		return h;
+	};
+	const lines = (h: Harness): number =>
+		manual(h)
+			.split("\n")
+			.filter((line) => line.includes("abort: issue #")).length;
+
+	it("abort reads the old repo's lists once a call, and writes each line once", async () => {
+		const h = held(3, 3);
+		await expect(h.call(ABORT)).rejects.toThrow("sent nothing");
+		await expect(h.call(ABORT)).rejects.toThrow("sent nothing");
+		expect(h.github.labels).toHaveBeenCalledTimes(2);
+		expect(h.github.identity).toHaveBeenCalledTimes(2);
+		expect(lines(h)).toBe(3);
+	});
+
+	it("abort looks at ten issues a call, and the next call goes on after them", async () => {
+		const h = held(13, 12);
+		await expect(h.call(ABORT)).rejects.toThrow("run abort again for the next ones");
+		expect(h.github.issueMarks).toHaveBeenCalledTimes(10);
+		await expect(h.call(ABORT)).resolves.toMatchObject({ returned: 13, skipped: { count: 2 } });
+		expect(h.github.issueMarks).toHaveBeenCalledTimes(13);
+		expect(lines(h)).toBe(12);
+	});
+
+	it.each<[string, "issueMarks" | "labels" | "identity", number]>([
+		["a rate limit on an issue", "issueMarks", 429],
+		["a failed read of the labels", "labels", 502],
+		["a failed read of the old repo", "identity", 502]
+	])("abort stops at %s", async (_why, read, status) => {
+		const h = held(3, 3);
+		h.github[read] = vi.fn(async () => {
+			throw Object.assign(new Error("slow down"), { status });
+		});
+		await expect(h.call(ABORT)).rejects.toThrow("abort stopped and sent nothing");
+		expect(h.github.issueMarks).toHaveBeenCalledTimes(1);
 	});
 
 	it("abort writes down what a person is told to take off", async () => {
