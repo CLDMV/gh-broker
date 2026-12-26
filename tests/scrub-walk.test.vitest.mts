@@ -1514,25 +1514,16 @@ describe("the walked transition", () => {
 });
 
 describe("the walk's claims and recovery", () => {
-	it("a non-refundable failure leaves the claim held; a stale-claim retry takes over and succeeds", async () => {
+	it("a transfer back without an answer is looked up and sent again in the same call", async () => {
 		const h = harness(
 			scrubFixture([chainFixture({ movedOut: { "node-1": { originalNumber: 1, resolution: "in-holding", createdAt: iso(T0) } } })])
 		);
 		(h.github.issueNodeById as ReturnType<typeof vi.fn>).mockResolvedValue({ nodeId: "node-1", number: 1, repoDatabaseId: 2 });
-		// The transfer lands nothing (a 5xx): the claim stays held (a non-refundable error
-		// does not refund, so the catch does not release the claim).
+		// The first send lands nothing (a 5xx). The look finds the issue on holding, so it is sent again.
 		(h.github.transferNode as ReturnType<typeof vi.fn>).mockRejectedValueOnce(Object.assign(new Error("boom"), { status: 502 }));
-		await expect(h.call(actionArgs({ action: "issue_transfer_back", originalNumber: 1 }))).rejects.toThrow(/boom/);
-		expect(h.readState().scrubs!["scrub-1"]!.chains[0]!.claim).toMatchObject({ number: 1, intent: "transfer-back" });
-		// A retry while the claim is FRESH refuses.
-		// The refusal comes from the pre-check's claim guard now.
-		await expect(h.call(actionArgs({ action: "issue_transfer_back", originalNumber: 1 }))).rejects.toThrow(/claimed by an in-flight/);
-		// Once the claim is STALE (its holder is dead) and the pre-check proves nothing
-		// landed on #1 (the number is free), the retry takes over and succeeds.
-		(h.github.issueAt as ReturnType<typeof vi.fn>).mockResolvedValue(undefined);
-		h.clock.t += 11 * 60_000; // past the ten-minute staleness
 		const retry = (await h.call(actionArgs({ action: "issue_transfer_back", originalNumber: 1 }))) as { transferred: number };
 		expect(retry).toMatchObject({ transferred: 1 });
+		expect(h.github.transferNode).toHaveBeenCalledTimes(2);
 		expect(h.readState().scrubs!["scrub-1"]!.chains[0]!.claim).toBeNull();
 	});
 

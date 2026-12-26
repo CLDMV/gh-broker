@@ -148,7 +148,11 @@ export function closeOpenSessions(chain: ChainRecord, closedAt: string): Session
  * sweep measures with ({@link effectiveNow}), so what it leaves behind is kept the full retention time.
  */
 export function endChain(chain: ChainRecord, phase: "finished" | "aborted", state: ScrubState, now: number): ChainRecord {
-	const at = new Date(effectiveNow(state, now)).toISOString();
+	return endChainAt(chain, phase, new Date(effectiveNow(state, now)).toISOString());
+}
+
+/** {@link endChain} where the time of the end is already worked out. */
+export function endChainAt(chain: ChainRecord, phase: "finished" | "aborted", at: string): ChainRecord {
 	const stamp = phase === "finished" ? { finishedAt: at } : { abortedAt: at };
 	return { ...chain, sessions: closeOpenSessions(chain, at), phase, ...stamp };
 }
