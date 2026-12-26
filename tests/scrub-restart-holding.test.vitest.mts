@@ -42,8 +42,10 @@ const inHolding = async (nodeId: string): Promise<Node> => ({ nodeId, number: 1,
 /** Root's side: the name is free and the owner's list lacks the recreated repo. */
 function root(h: Harness, node: (id: string) => Promise<Node> = inHolding) {
 	const issueNodeById = vi.fn(node);
+	const holdingRepoId = vi.fn(async () => 22);
+	const out: string[] = [];
 	const deps = {
-		log: () => {},
+		log: (line: string) => void out.push(line),
 		error: () => {},
 		now: () => T0,
 		readStore: (path: string) => readScrubFile(path),
@@ -51,13 +53,13 @@ function root(h: Harness, node: (id: string) => Promise<Node> = inHolding) {
 		rename: (from: string, to: string) => renameSync(from, to),
 		identity: async () => undefined,
 		ownerListHas: async () => ({ present: false, complete: true }),
-		holdingRepoId: async () => 22,
+		holdingRepoId,
 		issueNodeById,
 		audit: () => {}
 	};
 	const run = (command: string, ...args: string[]) =>
 		scrubCommand(command, [REPO, ...args], { otp: { statePath: join(h.dir, "otp.json") } } as never, deps as never);
-	return { issueNodeById, run, resume: () => run("resume", "--after-squat") };
+	return { issueNodeById, holdingRepoId, run, resume: () => run("resume", "--after-squat"), text: () => out.join("\n") };
 }
 
 describe("resume --after-squat with issues recorded in holding", () => {
@@ -79,8 +81,9 @@ describe("resume --after-squat with issues recorded in holding", () => {
 	it("clears a squatter halt and still doesn't start over", async () => {
 		const h = built({ movedOut, halt: squat });
 		const r = root(h, async () => undefined);
-		await expect(r.resume()).rejects.toThrow(missing);
-		expect(stored(h)).toMatchObject({ newId: 42, movedOut });
+		await expect(r.resume()).resolves.toBe(0);
+		expect(stored(h)).toMatchObject({ halt: null, newId: 42, movedOut });
+		expect(r.text()).toMatch(missing);
 	});
 
 	it("starts nothing over when an issue can't be read", async () => {
@@ -98,5 +101,13 @@ describe("resume --after-squat with issues recorded in holding", () => {
 		await expect(r.resume()).resolves.toBe(0);
 		expect(r.issueNodeById).toHaveBeenCalledWith("node-1");
 		expect(stored(h).newId).toBeNull();
+	});
+
+	it("reads the holding repo's id once for all of them", async () => {
+		const h = built({ movedOut: { ...movedOut, "node-2": { originalNumber: 9, resolution: "in-holding" } } });
+		const r = root(h);
+		await expect(r.resume()).resolves.toBe(0);
+		expect(r.issueNodeById).toHaveBeenCalledTimes(2);
+		expect(r.holdingRepoId).toHaveBeenCalledTimes(1);
 	});
 });
