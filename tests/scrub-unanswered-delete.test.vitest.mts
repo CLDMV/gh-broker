@@ -13,7 +13,7 @@
  *
  */
 
-/** Root's side of an unanswered DELETE (#383): `resolve <chain> delete`, `retire`, and a transfer's wait before `--not-transferred`. */
+/** Root's side of an unanswered DELETE (#383): `resolve <chain> delete`, `retire`, and a move with no answer. */
 
 import { describe, it, expect, vi, afterAll } from "vitest";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
@@ -61,6 +61,9 @@ function rig(chain: Record<string, unknown>, repo: { id: number } | null = { id:
 	const chainNow = () => readScrubFile(statePath).state.scrubs["scrub-1"]!.chains[0]!;
 	return { dir, statePath, deps, config, logs, chainNow, bytes: () => readFileSync(statePath) };
 }
+
+const movedPending = { "pending:node-9": { originalNumber: 4, resolution: "in-holding", createdAt: iso(T0) } };
+const LINE = `Issue #4 of ${REPO} was being moved to the holding repo and GitHub never confirmed it. It is in one of these two repos. Look in both before you delete either.`;
 
 describe("resolve <chain> delete", () => {
 	it("refuses before a day has passed since the last open entry, changes nothing and lists the pages to look at", async () => {
@@ -128,7 +131,7 @@ describe("resolve <chain> delete", () => {
 	});
 });
 
-describe("retire waits 10 minutes for a request that may still be on its way", () => {
+describe("retire waits 10 minutes for a DELETE that may still be on its way", () => {
 	it("refuses one minute after a DELETE without an answer, even for a chain with nothing else wrong", async () => {
 		const sent = iso(T0 - MINUTE);
 		const r = rig(chainFixture({ delete: { attempted: sent, confirmed: null }, deleteSent: [sent] }));
@@ -149,29 +152,26 @@ describe("retire waits 10 minutes for a request that may still be on its way", (
 		expect(manual).toContain("Restore it within 90 days under the organization's Settings, Deleted repositories.");
 	});
 
-	it("refuses while a transfer's entry is younger than 10 minutes", async () => {
-		const r = rig(chainFixture({ transfers: { "node-9": iso(T0 - MINUTE) } }));
-		await expect(scrubCommand("retire", [REPO], r.config, r.deps)).rejects.toThrow(
-			/A transfer of .* was sent at .* and got no answer\. It can still arrive\. Run this again after /
-		);
+	it("an open move needs --strand, with GitHub unreachable, and is written to manual.md", async () => {
+		const r = rig(chainFixture({ movedOut: movedPending, transfers: { "node-9": iso(T0 - MINUTE) } }));
+		const before = r.bytes();
+		expect(await scrubCommand("retire", [REPO], r.config, r.deps)).toBe(1);
+		expect(r.bytes().equals(before)).toBe(true);
+		expect(await scrubCommand("retire", [REPO, "--strand", "1"], r.config, r.deps)).toBe(0);
+		expect(r.chainNow().phase).toBe("aborted");
+		expect(r.logs).toContain(LINE);
+		expect(readFileSync(join(r.dir, "manual.md"), "utf8")).toContain(LINE);
 	});
 });
 
-describe("resolve --not-transferred waits for the transfer's 10 minutes", () => {
-	const pending = { "pending:node-9": { originalNumber: 4, resolution: "in-holding", createdAt: iso(T0) } };
-
-	it("refuses after 1 minute and leaves the file byte-identical", async () => {
-		const r = rig(chainFixture({ movedOut: pending, transfers: { "node-9": iso(T0 - MINUTE) } }));
-		const before = r.bytes();
-		await expect(scrubCommand("resolve", [REPO, "node-9", "--not-transferred"], r.config, r.deps)).rejects.toThrow(/Run this again after /);
-		expect(r.bytes().equals(before)).toBe(true);
-	});
-
-	it("works after 10 minutes and takes the entry out", async () => {
-		const r = rig(chainFixture({ movedOut: pending, transfers: { "node-9": iso(T0 - 10 * MINUTE) } }));
+describe("resolve --not-transferred of a move with no answer", () => {
+	it("takes root's word at once, takes the entry out and says the move could still arrive", async () => {
+		const r = rig(chainFixture({ movedOut: movedPending, transfers: { "node-9": iso(T0 - MINUTE) } }));
+		r.deps.issueNodeById = vi.fn(async () => ({ nodeId: "node-9", number: 4, repoDatabaseId: 11 })) as never;
 		expect(await scrubCommand("resolve", [REPO, "node-9", "--not-transferred"], r.config, r.deps)).toBe(0);
 		expect(r.chainNow().movedOut["pending:node-9"]).toBeUndefined();
 		expect(r.chainNow().transfers).toBeUndefined();
+		expect(r.logs.join("\n")).toContain("The move could still arrive in the holding repo.");
 	});
 });
 
@@ -260,8 +260,7 @@ describe("33b, 33c, 33g: the edges of the release", () => {
 
 describe("40: retire at 9:59 and at 10:00", () => {
 	const entries: Array<[string, (sent: string) => Record<string, unknown>]> = [
-		["a delete", (sent) => ({ delete: { attempted: sent, confirmed: null }, deleteSent: [sent] })],
-		["a transfer", (sent) => ({ transfers: { "node-9": sent } })]
+		["a delete", (sent) => ({ delete: { attempted: sent, confirmed: null }, deleteSent: [sent] })]
 	];
 
 	it.each(entries)("%s: refused at 9:59, the file byte-identical", async (_name, over) => {
@@ -302,11 +301,11 @@ describe("resolve <chain> delete on a chain that has only its snapshot", () => {
 describe("reset says what it forgets", () => {
 	it("warns about an open DELETE and an open transfer", async () => {
 		const sent = iso(T0 - MINUTE);
-		const r = rig(chainFixture({ deleteSent: [sent], transfers: { "node-1": sent } }));
+		const r = rig(chainFixture({ deleteSent: [sent], movedOut: movedPending, transfers: { "node-9": sent } }));
 		expect(await scrubCommand("reset", [], r.config, r.deps)).toBe(0);
 		const text = r.logs.join("\n");
 		expect(text).toContain(`Warning: a delete of ${REPO} was sent at ${sent} and GitHub didn't confirm it.`);
-		expect(text).toContain(`Warning: a transfer of an issue of ${REPO} was sent at ${sent} and got no answer.`);
+		expect(text).toContain(`Warning: ${LINE} The broker no longer knows of it.`);
 	});
 });
 
