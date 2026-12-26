@@ -301,7 +301,7 @@ export function heldText(what: string, holder: number | undefined, lockFile: str
 	if (holder === undefined) {
 		return `another gh-broker process may hold the lock on ${what}, but ${file} can't be judged just now. If this goes on, root stops the broker and every gh-broker command (suspended ones too), then removes it and any "*.lock.stale-*" beside it.`;
 	}
-	return `another gh-broker process (${holder}) holds the lock on ${what}. If this goes on, root checks "ps -p ${holder} -o args=": a gh-broker process is continued if suspended, then let finish or ended (the broker: "sudo systemctl restart gh-broker"); for anything else root removes the lock, right after "readlink ${file}" still starts with ${holder}.`;
+	return `another gh-broker process (${holder}) holds the lock on ${what}. If this goes on, root checks "ps -p ${holder} -o args=": a gh-broker process is continued if suspended, then let finish or ended (the broker: "sudo systemctl restart gh-broker"); for anything else root removes the lock, right after "readlink ${file}" still starts with "${holder}:".`;
 }
 
 /** A failed file call's code and text, without the call and the two paths Node appends. */

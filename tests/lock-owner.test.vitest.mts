@@ -357,9 +357,16 @@ describe("what is said when the lock is held", () => {
 	const what = "the OTP state";
 	const file = "/x/state.json.lock";
 	const named =
-		'another gh-broker process (4242) holds the lock on the OTP state. If this goes on, root checks "ps -p 4242 -o args=": a gh-broker process is continued if suspended, then let finish or ended (the broker: "sudo systemctl restart gh-broker"); for anything else root removes the lock, right after "readlink /x/state.json.lock" still starts with 4242.';
+		'another gh-broker process (4242) holds the lock on the OTP state. If this goes on, root checks "ps -p 4242 -o args=": a gh-broker process is continued if suspended, then let finish or ended (the broker: "sudo systemctl restart gh-broker"); for anything else root removes the lock, right after "readlink /x/state.json.lock" still starts with "4242:".';
 	const unnamed =
 		'another gh-broker process may hold the lock on the OTP state, but /x/state.json.lock can\'t be judged just now. If this goes on, root stops the broker and every gh-broker command (suspended ones too), then removes it and any "*.lock.stale-*" beside it.';
+
+	it("tells a holder from one with a longer number that begins the same", () => {
+		const prefix = /still starts with "([^"]*)"/.exec(locks.heldText(what, 4242, file))?.[1];
+		expect(prefix).toBe("4242:");
+		expect("4242:1:x".startsWith(prefix!)).toBe(true);
+		expect("42421:1:x".startsWith(prefix!)).toBe(false);
+	});
 
 	it("quotes a lock file whose path a shell would split", () => {
 		expect(locks.heldText(what, 4242, "/x y/state.json.lock")).toContain(`"readlink '/x y/state.json.lock'"`);
