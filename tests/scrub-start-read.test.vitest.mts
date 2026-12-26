@@ -303,7 +303,9 @@ describe("root's reset and import", () => {
 		] as Array<[string, string[]]>) {
 			logs.length = 0;
 			await scrubCommand(command, rest, w.config, deps as never);
-			expect(logs.join("\n")).toContain("The running broker picks this up on the next call; no restart is needed.");
+			expect(logs.join("\n")).toContain(
+				"The running broker picks this up on the next call. If scrub was switched off when the broker started, restart it: sudo systemctl restart gh-broker."
+			);
 		}
 	});
 });
