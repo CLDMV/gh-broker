@@ -89,6 +89,10 @@ export function asideFiles(path: string): string[] {
 	return (dated.length > 0 ? dated : names).sort().map((n) => join(dirname(path), n));
 }
 
+/** How root repairs a recorded time that is wrong. */
+export const clockHint = (path: string): string =>
+	`If the clock is right and the recorded time is wrong, root repairs it with "sudo gh-broker scrub import ${path} --clock".`;
+
 /**
  * How a store file stands: ok (parses), missing, corrupt (refused), or gone: there is no file, but it isn't a first
  * start either, and `why` says which.
@@ -205,6 +209,8 @@ export class ScrubStore {
 	private cached: StoreRead | undefined;
 	/** The highest wall time this process has seen, from its own writes and every file it read. */
 	private highWater = 0;
+	/** The last repair of the recorded time this process has read. */
+	private clockSet: number | undefined;
 	/** When this process first found no state file: the fresh state's cooldown starts then. */
 	private born: number | undefined;
 	/** The reason the log last gave for a gone file, so it says it once. */
@@ -282,7 +288,10 @@ export class ScrubStore {
 		this.toldGone = undefined;
 		const { state, why } = reading;
 		if (reading.status === "ok") {
-			this.highWater = Math.max(this.highWater, state.clockFloorMs);
+			// A repair is taken over even when it is earlier than what this process has seen.
+			const repaired = state.clockSet !== undefined && state.clockSet !== this.clockSet;
+			this.highWater = repaired ? state.clockFloorMs : Math.max(this.highWater, state.clockFloorMs);
+			this.clockSet = state.clockSet ?? this.clockSet;
 			this.entries = state.manual ?? [];
 			return { ok: true, state };
 		}

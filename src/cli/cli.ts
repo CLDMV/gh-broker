@@ -29,6 +29,8 @@ import type { ConfigLayer } from "./config-merge.ts";
 
 /** Every effect the `gh-broker` CLI uses: every command set's effects, plus the root check and the config read. */
 export interface CliDeps extends OtpDeps, AgentDeps, ScrubDeps, ReconnectDeps, UpgradeDeps {
+	/** Both sides declare it; the OTP commands need it. */
+	readState: OtpDeps["readState"];
 	isRoot: () => boolean;
 	readConfig: () => ConfigLayer;
 	/** The `connect` bridge's own effects (see ConnectDeps): it runs as the agent user, before the root gate. */
@@ -54,8 +56,8 @@ Commands:
   otp rotate                 make a new OTP seed, store it, show it once, restart the service
   otp setup --scrub          make the scrub seed (its own "gh-broker SCRUB" authenticator
                              entry), store it, show it once, restart the service
-  scrub reset                move the scrub state aside and start fresh (a fresh cooldown runs)
-  scrub import <file>        restore a moved-aside scrub state file (a fresh cooldown runs)
+  scrub reset [--clock]      move the scrub state aside and start fresh (a fresh cooldown runs)
+  scrub import <file>        restore a moved-aside scrub state file (a fresh cooldown runs; [--clock] repairs the recorded time)
   scrub resume <chain> --accept-shift | --after-squat | --after-batch
                              clear a halted chain's halt (--after-batch lifts only the batch halts)
   scrub resolve <chain> <record> --adopted <node id> | --not-transferred

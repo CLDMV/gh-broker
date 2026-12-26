@@ -29,7 +29,8 @@ import { fileSignature, writeFileAtomic, type AtomicWriteIo } from "./otp.ts";
 import { appendManualLine, manualEntry } from "../append-owned.ts";
 import { cleanHaltText, escapeText } from "../escape-text.ts";
 import { readdirSync } from "node:fs";
-import { archiveFileName, asideFiles, asidePath, type ScrubFileReading } from "../scrub/store.ts";
+import { archiveFileName, asideFiles, asidePath, clockHint, type ScrubFileReading } from "../scrub/store.ts";
+import { aheadLines, type OtpDeps } from "./otp-cli.ts";
 
 export { appendManualLine };
 import { scrubStatePath } from "../scrub/paths.ts";
@@ -46,15 +47,15 @@ const COMMAND_FORMS: Record<string, { words: number; values: string[]; switches:
 	reset: {
 		words: 0,
 		values: [],
-		switches: [],
-		usage: "reset",
+		switches: ["--clock"],
+		usage: "reset [--clock]",
 		summary: "Move the scrub state aside and start fresh (a fresh cooldown runs)."
 	},
 	import: {
 		words: 1,
 		values: [],
-		switches: [],
-		usage: "import <file>",
+		switches: ["--clock"],
+		usage: "import <file> [--clock]",
 		summary: "Restore a moved-aside scrub state file (a fresh cooldown runs)."
 	},
 	resume: {
@@ -742,6 +743,8 @@ export interface ScrubDeps {
 	now: () => number;
 	/** Reads a store file: ok/missing/corrupt, with the same acceptance as the daemon. */
 	readStore: (path: string) => ScrubFileReading;
+	/** The OTP state, for `--clock`'s lines about codes marked as spent. */
+	readState?: OtpDeps["readState"];
 	/**
 	 * Writes a store file atomically as 0600, chowned to the service user: temp → fsync →
 	 * rename → fsync the folder, with the compare-and-swap immediately before the rename —
@@ -787,10 +790,7 @@ export async function escapedOutput<D extends ScrubDeps>(d: D, run: (safe: D) =>
 
 /** Run one `scrub` subcommand. Returns the exit code; throws on a failure the dispatcher reports. */
 export async function scrubCommand(command: string, rest: string[], config: ConfigLayer, d: ScrubDeps): Promise<number> {
-	if (command === "reset") {
-		parseArgs("reset", rest);
-		return reset(config, d);
-	}
+	if (command === "reset") return reset(config, parseArgs("reset", rest).switches.has("--clock"), d);
 	if (command === "import") return importStore(config, rest, d);
 	if (command === "resume") return resume(rest, config, d);
 	if (command === "batch-revoke") return batchRevoke(rest, config, d);
@@ -874,6 +874,49 @@ function stateBefore(d: ScrubDeps, path: string): Before {
 	return { unreadable: asides.length > 0 };
 }
 
+/** The recorded time of the new state. Without `--clock` it never goes back. */
+function recordedTime(before: Before, from: ScrubState | undefined, now: number, repair: boolean) {
+	if (repair) return { clockFloorMs: now, clockSet: now };
+	// An earlier file's repair isn't carried: the daemon would take it for a new one.
+	const clockSet = before.bak === undefined ? before.state?.clockSet : undefined;
+	return {
+		clockFloorMs: Math.max(before.state?.clockFloorMs ?? 0, from?.clockFloorMs ?? 0, now),
+		...(clockSet !== undefined ? { clockSet } : {})
+	};
+}
+
+/** The imported records after a repair: what they date later than the clock is closed, or set to its time. */
+function atTheClock(scrubs: ScrubState["scrubs"], now: number): ScrubState["scrubs"] {
+	const stamp = new Date(now).toISOString();
+	const late = (at: string | null): boolean => at !== null && Date.parse(at) > now;
+	const repaired = (chain: ChainRecord): ChainRecord => {
+		const closed = closeOpenSessions(chain, stamp);
+		return {
+			...chain,
+			sessions: chain.sessions.map((s, i) => (late(s.openedAt) ? closed[i]! : s)),
+			claim: chain.claim && late(chain.claim.at) ? { ...chain.claim, at: stamp } : chain.claim,
+			finishedAt: late(chain.finishedAt) ? stamp : chain.finishedAt,
+			abortedAt: late(chain.abortedAt) ? stamp : chain.abortedAt
+		};
+	};
+	return Object.fromEntries(Object.entries(scrubs).map(([id, s]) => [id, { ...s, chains: s.chains.map(repaired) }]));
+}
+
+/** Said after the write: what became of the recorded time. `floor` is the new state's. */
+function reportTime(
+	config: ConfigLayer,
+	d: ScrubDeps,
+	{ path, now, before, floor, repair }: { path: string; now: number; before: Before; floor: number; repair: boolean }
+): void {
+	if (!repair) {
+		if (floor > now) d.log(clockHint(path));
+		return;
+	}
+	const was = before.state ? new Date(before.state.clockFloorMs).toISOString() : "unknown";
+	d.log(`the recorded time was ${was}; it is now the clock's, ${new Date(now).toISOString()}.`);
+	if (d.readState) for (const line of aheadLines(config, { readState: d.readState, now: d.now })) d.log(line);
+}
+
 /** The unfinished chains the new state doesn't have, and how to get them back. */
 function reportLost(d: ScrubDeps, before: Before, next: ScrubState, aside: string | undefined): void {
 	const moved = aside ?? before.bak;
@@ -893,7 +936,7 @@ function reportLost(d: ScrubDeps, before: Before, next: ScrubState, aside: strin
 }
 
 /** `sudo gh-broker scrub reset`: move the current store aside, start fresh, start a cooldown. */
-function reset(config: ConfigLayer, d: ScrubDeps): number {
+function reset(config: ConfigLayer, repair: boolean, d: ScrubDeps): number {
 	const path = scrubStatePath(config);
 	const now = d.now();
 	const seen = fileSignature(path);
@@ -906,13 +949,14 @@ function reset(config: ConfigLayer, d: ScrubDeps): number {
 	const queued = before.state?.manual ?? [];
 	const next: ScrubState = {
 		...emptyScrubState(now),
-		clockFloorMs: Math.max(before.state?.clockFloorMs ?? 0, now),
+		...recordedTime(before, undefined, now, repair),
 		cooldownUntilMs: cooldownMs(config, now),
 		...(queued.length > 0 ? { manual: queued } : {})
 	};
 	writeReplaced(d, path, next, replaced);
 	d.log(`scrub state reset at ${path}; a fresh cooldown is running. Every scrub reservation, chain and budget from before is gone.`);
 	d.log(PICKED_UP);
+	reportTime(config, d, { path, now, before, floor: next.clockFloorMs, repair });
 	reportLost(d, before, next, aside);
 	return 0;
 }
@@ -945,7 +989,9 @@ function batchRevoke(rest: string[], config: ConfigLayer, d: ScrubDeps): number 
 
 /** `sudo gh-broker scrub import <file>`: restore a store file, start a cooldown. */
 function importStore(config: ConfigLayer, rest: string[], d: ScrubDeps): number {
-	const from = parseArgs("import", rest).words[0];
+	const args = parseArgs("import", rest);
+	const from = args.words[0];
+	const repair = args.switches.has("--clock");
 	if (!from) throw new Error("name the store file to import: sudo gh-broker scrub import <file>");
 	const now = d.now();
 	const path = scrubStatePath(config);
@@ -964,11 +1010,13 @@ function importStore(config: ConfigLayer, rest: string[], d: ScrubDeps): number 
 	);
 	const imported: ScrubState = { ...reading.state };
 	delete imported.manual;
+	delete imported.clockSet;
 	// Grants were bound to connections that are gone, and the reservation's code to the moment the file was saved.
 	const next: ScrubState = {
 		...imported,
 		...(queued.length > 0 ? { manual: queued } : {}),
-		clockFloorMs: Math.max(before.state?.clockFloorMs ?? 0, reading.state.clockFloorMs, now),
+		...recordedTime(before, reading.state, now, repair),
+		scrubs: repair ? atTheClock(imported.scrubs, now) : imported.scrubs,
 		reservation: null,
 		grants: endGrants(imported.grants, "import"),
 		cooldownUntilMs: cooldownMs(config, now)
@@ -979,6 +1027,7 @@ function importStore(config: ConfigLayer, rest: string[], d: ScrubDeps): number 
 	);
 	if (reading.state.reservation) d.log("the reservation in that file was dropped.");
 	d.log(PICKED_UP);
+	reportTime(config, d, { path, now, before, floor: next.clockFloorMs, repair });
 	reportLost(d, before, next, aside);
 	if (Object.values(reading.state.scrubs).some((s) => s.holdingLock !== null))
 		d.log(
