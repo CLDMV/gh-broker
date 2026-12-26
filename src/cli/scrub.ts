@@ -858,8 +858,12 @@ function reset(config: ConfigLayer, d: ScrubDeps): number {
 		aside
 	);
 	d.log(`scrub state reset at ${path}; a fresh cooldown is running. Every scrub reservation, chain and budget from before is gone.`);
+	d.log(PICKED_UP);
 	return 0;
 }
+
+/** Said after the state file is replaced: the daemon reads it again when it changes. */
+const PICKED_UP = "The running broker picks this up on the next call; no restart is needed.";
 
 /** `sudo gh-broker scrub batch-revoke <grantId>` (design #291 §3c): end one batch grant. */
 function batchRevoke(rest: string[], config: ConfigLayer, d: ScrubDeps): number {
@@ -924,6 +928,7 @@ function importStore(config: ConfigLayer, rest: string[], d: ScrubDeps): number 
 	d.log(
 		`imported ${from} into ${path}${aside ? ` (the previous state moved to ${aside})` : ""}; a fresh cooldown is running, so no new reservation can start until it ends.`
 	);
+	d.log(PICKED_UP);
 	if (Object.values(reading.state.scrubs).some((s) => s.holdingLock !== null))
 		d.log(
 			"This copy holds the holding lock, so SCRUB-LOCK.json in the holding repo will now follow it. Repos added since the copy was made disappear from it. Its earlier content is in the file's history there."
