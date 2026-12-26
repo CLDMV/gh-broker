@@ -106,9 +106,9 @@ describe("withLock", () => {
 	it("tries a lock it already waited for in vain only once, so a queue of calls doesn't wait again", () => {
 		plant(`${LIVE}:stuck`);
 		expect(withLock(path, 300, () => 0).busy).toBe(true);
-		const started = Date.now();
+		const waits = vi.spyOn(Atomics, "wait");
 		for (let i = 0; i < 10; i++) expect(withLock(path, 300, () => 0).busy).toBe(true);
-		expect(Date.now() - started).toBeLessThan(250);
+		expect(waits).not.toHaveBeenCalled();
 	});
 
 	it.each([

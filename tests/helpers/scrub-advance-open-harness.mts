@@ -28,7 +28,7 @@ import { type ScrubState } from "../../src/scrub/types.ts";
 import { writeScrubFile } from "../../src/cli/scrub.ts";
 import type { ScrubGithub } from "../../src/scrub/github.ts";
 
-export const ROOT = join(process.cwd(), "tmp", "scrub-advance-open-tests");
+export const ROOT = join(process.cwd(), "tmp", `scrub-advance-open-tests-${process.pid}`);
 mkdirSync(ROOT, { recursive: true });
 let n = 0;
 
