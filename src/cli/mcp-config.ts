@@ -36,6 +36,7 @@ import {
 	type Dirent
 } from "node:fs";
 import { basename } from "node:path";
+import { printWarning } from "../warn.ts";
 import { absoluteFolders } from "./config-merge.ts";
 import { listIfThere } from "./exists.ts";
 import { agentGroup, CLI_PATH, NODE_PATH, socketPath, type UserInfo } from "./agents.ts";
@@ -342,7 +343,7 @@ export function scanConfigFolders(
 	home: string,
 	{
 		readdir = readdirSync,
-		warn = (m) => console.error(m)
+		warn = printWarning
 	}: { readdir?: (path: string, options: { withFileTypes: true }) => Dirent[]; warn?: (message: string) => void } = {}
 ): string[] {
 	let entries: Dirent[];
@@ -371,7 +372,7 @@ export function sessionConfigFolders(
 	{
 		proc = "/proc",
 		fs = { readdirSync, statSync, readHead },
-		warn = (m) => console.error(m)
+		warn = printWarning
 	}: {
 		proc?: string;
 		warn?: (message: string) => void;

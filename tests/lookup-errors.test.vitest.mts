@@ -162,7 +162,7 @@ describe("a home folder that can't be listed", () => {
 	});
 
 	it("goes to stderr by default", () => {
-		const error = vi.spyOn(console, "error").mockImplementation(() => {});
+		const error = vi.spyOn(console, "warn").mockImplementation(() => {});
 		const file = join(dir(), "home");
 		writeFileSync(file, "x");
 		scanConfigFolders(file);
