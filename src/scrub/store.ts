@@ -43,6 +43,7 @@ import {
 	type ArchiveIdentity,
 	type ArchivedIssue,
 	type ChainArchive,
+	type ChainRecord,
 	type ManualEntry,
 	type ScrubRecord,
 	type ScrubState
@@ -55,6 +56,28 @@ export const ARCHIVE_DIR = "archive";
 
 /** The retention window for finished and aborted chains (design #291 §3a Retention: "Finished chains and their archives are kept 30 days"). */
 export const SCRUB_RETENTION_MS = 30 * 24 * 60 * 60 * 1000;
+
+/**
+ * The last moment a chain's record and archive are kept. Infinity for a chain that isn't over, and for an aborted one
+ * whose issues are still in holding: it is the only record of them (design #291 §4b: retire keeps them for a later cycle).
+ */
+function keptUntil(c: ChainRecord): number {
+	const stamp = c.phase === "finished" ? c.finishedAt : c.phase === "aborted" ? c.abortedAt : null;
+	const holdsIssues = c.phase === "aborted" && Object.values(c.movedOut).some((m) => m.resolution === "in-holding");
+	const at = stamp === null || holdsIssues ? NaN : Date.parse(stamp);
+	return Number.isFinite(at) ? at + SCRUB_RETENTION_MS : Infinity;
+}
+
+/** The day the sweep deletes a chain's archive and what to say about it. Undefined for a chain that is kept. */
+export function archiveNotice(c: ChainRecord): { until: string; text: string } | undefined {
+	const last = keptUntil(c);
+	if (last === Infinity) return undefined;
+	const until = new Date(last).toISOString().slice(0, 10);
+	return {
+		until,
+		text: `The archive is deleted on ${until}. Copy it first if you need it: sudo gh-broker scrub show-archive ${c.oldName}.`
+	};
+}
 
 /** What a read returns: the state, or a marker that the file is unusable. */
 export type StoreRead = { ok: true; state: ScrubState } | { ok: false; since: string; busy?: string; gone?: string };
@@ -580,15 +603,7 @@ export class ScrubStore {
 			let changed = false;
 			for (const [id, scrub] of Object.entries(read.state.scrubs)) {
 				const kept = scrub.chains.filter((c) => {
-					const stamp = c.phase === "finished" ? c.finishedAt : c.phase === "aborted" ? c.abortedAt : null;
-					const at = stamp === null ? NaN : Date.parse(stamp);
-					// An aborted chain whose issues are still IN HOLDING is the only record of
-					// them (design #291 §4b: retire keeps the holding issues for a later
-					// cycle) — it never prunes, however old it is (round-3 item 1). A finished
-					// chain's issues are all restored or rebuilt; its record goes at 30 days.
-					const holdsIssues = c.phase === "aborted" && Object.values(c.movedOut).some((m) => m.resolution === "in-holding");
-					if (holdsIssues) return true;
-					if (!Number.isFinite(at) || now - at <= SCRUB_RETENTION_MS) return true;
+					if (now <= keptUntil(c)) return true;
 					pruned.push({ scrubId: id, chain: c.oldName });
 					archives.push({ name: c.oldName, identity: { scrubId: id, oldId: c.oldId } });
 					return false;

@@ -14,16 +14,13 @@
  */
 
 /**
- * The chain's `maxNumber` read (design #291 §3): the highest issue, PR or discussion
- * number — issues and PRs share the sequence, and REST's issue list carries both, so the
- * newest-created item's number is the highest. Discussions share the sequence too but are
- * GraphQL-only; they are not counted here yet (a chain whose max comes from a discussion
- * undercounts until the snapshot slice reads them — noted in the slice's report). Pure:
- * the Octokit client is injected.
+ * The chain's `maxNumber` reads (design #291 §3). Issues, PRs and discussions share one row of
+ * numbers, so the highest is the newest of them. REST's issue list carries issues and PRs;
+ * discussions are GraphQL only and are read on their own. Pure: the Octokit client is injected.
  */
 
 import type { Octokit } from "@octokit/core";
-import { req, withSignal } from "./rest.ts";
+import { gql, req, withSignal } from "./rest.ts";
 
 /** The highest issue/PR number in `owner/repo` (0 when it has none). Throws on a failed request. */
 export async function maxIssueNumber(octokit: Octokit, owner: string, repo: string, opts: { signal?: AbortSignal } = {}): Promise<number> {
@@ -42,4 +39,22 @@ export async function maxIssueNumber(octokit: Octokit, owner: string, repo: stri
 	if (first === undefined) return 0;
 	if (!Number.isInteger(first.number) || first.number < 0) throw new Error("the newest issue has no valid number");
 	return first.number;
+}
+
+/** The newest discussion's number in `owner/repo` (0 when the list is empty). Anything but a list is an error, never none. */
+export async function maxDiscussionNumber(
+	octokit: Octokit,
+	owner: string,
+	repo: string,
+	opts: { signal?: AbortSignal } = {}
+): Promise<number> {
+	const query = `query($owner:String!,$repo:String!){repository(owner:$owner,name:$repo){discussions(first:1 orderBy:{field:CREATED_AT direction:DESC}){nodes{number}}}}`;
+	const envelope = await gql(octokit, query, { owner, repo }, { signal: opts.signal });
+	const answer = envelope?.data as { repository?: { discussions?: { nodes?: Array<{ number?: unknown }> } | null } | null } | undefined;
+	const nodes = answer?.repository?.discussions?.nodes;
+	if (envelope?.errors || !Array.isArray(nodes)) throw new Error("the newest discussion could not be read");
+	if (nodes.length === 0) return 0;
+	const number = nodes[0]?.number;
+	if (!Number.isInteger(number) || (number as number) < 1) throw new Error("the newest discussion has no valid number");
+	return number as number;
 }
