@@ -52,3 +52,6 @@ export function cleanHaltText(text: string, limit = REASON_LIMIT): string {
 	for (let i = units.length - 1; tail.length + units[i]!.length <= room - head.length; i--) tail = units[i] + tail;
 	return head + mark + tail;
 }
+
+/** A scrub command's words as printed for root: after `--`, which ends the flags, when one of them starts with a dash. */
+export const scrubWords = (words: string[]): string[] => (words.some((w) => w.startsWith("-")) ? ["--", ...words] : words);

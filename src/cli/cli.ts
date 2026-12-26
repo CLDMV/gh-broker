@@ -114,7 +114,7 @@ export async function runCli(argv: string[], d: CliDeps): Promise<number> {
 	}
 	// A scrub command's help is printed before anything runs: scrub commands act on the live
 	// store, so a `--help` must never reach one.
-	if (group === "scrub" && rest.some((a) => a === "-h" || a === "--help")) {
+	if (group === "scrub" && rest.slice(0, [...rest, "--"].indexOf("--")).some((a) => a === "-h" || a === "--help")) {
 		d.log(scrubHelp(command!));
 		return 0;
 	}
