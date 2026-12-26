@@ -103,6 +103,7 @@ export interface SessionRecord {
 export type { DestructionSet, DestructionIdentities } from "../core/verbs/scrub/destruction.ts";
 import type { DestructionSet, DestructionIdentities } from "../core/verbs/scrub/destruction.ts";
 import { isLockReason, type LockReason } from "../core/verbs/scrub/lock-reason.ts";
+import type { PullState } from "../core/verbs/scrub/snapshot.ts";
 
 /** The npm ack recorded on a chain (design #291 §6). */
 export interface NpmAckRecord {
@@ -132,7 +133,6 @@ export type SnapshotKind =
 export const SNAPSHOT_FORMAT = 1;
 
 /** A pull request as the list of them holds it: its number's state, nothing of its text. */
-export type PullState = "open" | "closed" | "merged";
 
 /** The delete's word about the pull requests: how many the agent says it saved, and which were still open. */
 export interface PullsWord {

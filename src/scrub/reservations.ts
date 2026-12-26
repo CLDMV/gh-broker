@@ -32,12 +32,12 @@ import type {
 	ChainRecord,
 	ChainSnapshot,
 	DestructionSet,
-	PullState,
 	PullsWord,
 	ScrubState,
 	ScrubReservation,
 	SessionRecord
 } from "./types.ts";
+import type { PullState } from "../core/verbs/scrub/snapshot.ts";
 import { keysOf, secondOf } from "./narrow.ts";
 import { escapeText } from "../escape-text.ts";
 import { shellQuote } from "../shell-quote.ts";
@@ -242,6 +242,18 @@ export function remainingReservations(chain: ChainRecord | undefined, live?: { p
 	return n;
 }
 
+/** The notices a session may still have to make: the snapshot's pull requests without one, and GitHub's count while
+ * there is no snapshot. */
+export function noticesToMake(chain: ChainRecord | undefined, pullRequests: number | null | undefined): number {
+	if (!chain?.snapshot) return pullRequests ?? 0;
+	return Object.keys(chain.snapshot.pulls ?? {}).filter((number) => !chain.pulls?.[number]).length;
+}
+
+/** The writes a session plans: one for each operation, and one more for each notice, which is created and then closed. */
+export function plannedWrites(budgets: Record<string, number>, notices: number): number {
+	return Object.values(budgets).reduce((a, b) => a + b, 0) + Math.min(notices, budgets.placeholders ?? 0);
+}
+
 /**
  * The session length the budgets buy (design #291 §3, review 4):
  * `ceil((max(sum × pacingSeconds, sum ÷ share × 3600) + fixedWaits) × (1 + margin/100))`,
@@ -253,9 +265,10 @@ export function sessionLengthSeconds(
 	budgets: Record<string, number>,
 	remainingReservations: number,
 	share: number,
-	limits: ScrubLimits
+	limits: ScrubLimits,
+	notices = 0
 ): number {
-	const sum = Object.values(budgets).reduce((a, b) => a + b, 0);
+	const sum = plannedWrites(budgets, notices);
 	const pacingSeconds = sum * limits.pacingSeconds;
 	// A share of zero cannot happen (the cap and the live count are positive), but divide
 	// defensively: no cap constraint at all.
@@ -454,6 +467,11 @@ export function openNotices(chain: ChainRecord): string[] {
 		.map(([number]) => number);
 }
 
+/** The intent, when it is one that leaves an issue standing in for a number: a placeholder or a notice. */
+export function standIn(intent: string | undefined): "placeholder" | "pull" | undefined {
+	return intent === "placeholder" || intent === "pull" ? intent : undefined;
+}
+
 /** The chain with the issue that now holds `original`'s number: a notice is kept, a placeholder is deleted later. */
 export function recordStandIn(
 	chain: ChainRecord,
@@ -520,7 +538,8 @@ export function noticeText(original: number, state: PullState | undefined): { ti
 /**
  * Whether the walk is done (design #291 §4c, the walked definition): every number up to
  * the highest the chain must preserve is consumed, every moved-out node is transferred
- * back or rebuilt (pending or done), and no placeholder remains. Shared by the service's
+ * back or rebuilt (pending or done), no placeholder remains, and every notice is closed
+ * or gone. Shared by the service's
  * walk writes and the CLI's resume, which must reach walked the same way.
  */
 export function walkComplete(chain: ChainRecord): boolean {
