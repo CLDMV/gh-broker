@@ -167,9 +167,31 @@ export function rivalChains(
 		.flatMap((s) => s.chains);
 }
 
-/** The `pending:` records other than `own` of an issue that may be of that second: one transferred issue could be any of
- * theirs as well. Every one of the {@link rivalChains}' counts, as an issue can carry more than one transfer, unless
- * `repoIds` keeps it to the chains of those repos: `resolve` passes the ones the named issue's history shows. */
+/** The records other than `own` of an issue that may be of that second, of those `which` takes, by their node ids
+ * (`pending:` in front while a transfer is in flight): one transferred issue could be any of theirs as well. Every one of
+ * the {@link rivalChains}' counts, as an issue can carry more than one transfer, unless `repoIds` keeps it to the chains
+ * of those repos. */
+function recordsAt(
+	state: ScrubState,
+	scope: Parameters<typeof rivalChains>[1],
+	createdAt: string,
+	own: readonly string[],
+	which: (key: string, record: ChainRecord["movedOut"][string]) => boolean,
+	repoIds?: ReadonlyArray<number | null>
+): string[] {
+	const second = secondOf(createdAt, "the recorded creation time");
+	const chains = rivalChains(state, scope, "holding");
+	return chains
+		.filter((c) => repoIds === undefined || repoIds.includes(c.oldId))
+		.flatMap((c) => Object.entries(c.movedOut))
+		.filter(([k, m]) => !own.includes(k) && which(k, m))
+		.filter(([, m]) => mayBeOf(m, second))
+		.map(([k]) => k);
+}
+
+const inFlight = (key: string): boolean => key.startsWith("pending:");
+
+/** The unsettled records among {@link recordsAt}: `resolve` passes the repos the named issue's history shows. */
 export function pendingAt(
 	state: ScrubState,
 	scope: Parameters<typeof rivalChains>[1],
@@ -177,13 +199,12 @@ export function pendingAt(
 	own: readonly string[],
 	repoIds?: ReadonlyArray<number | null>
 ): string[] {
-	const second = secondOf(createdAt, "the recorded creation time");
-	const chains = rivalChains(state, scope, "holding");
-	const records = chains.filter((c) => repoIds === undefined || repoIds.includes(c.oldId)).flatMap((c) => Object.entries(c.movedOut));
-	return records
-		.filter(([k]) => k.startsWith("pending:") && !own.includes(k))
-		.filter(([, m]) => mayBeOf(m, second))
-		.map(([k]) => k);
+	return recordsAt(state, scope, createdAt, own, inFlight, repoIds);
+}
+
+/** The issues of that second the records have in the holding repo, other than `own`. */
+export function heldAt(state: ScrubState, scope: Parameters<typeof rivalChains>[1], createdAt: string, own: readonly string[]): string[] {
+	return recordsAt(state, scope, createdAt, own, (key, m) => !inFlight(key) && m.resolution === "in-holding");
 }
 
 /** A retired chain that left something behind: issues, or the settings of a repo whose delete was sent. */
