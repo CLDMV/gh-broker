@@ -36,6 +36,7 @@ import type {
 } from "./types.ts";
 import { keysOf, secondOf } from "./narrow.ts";
 import { escapeText } from "../escape-text.ts";
+import { shellQuote } from "../shell-quote.ts";
 
 /** One step, in ms. */
 export const STEP_MS = STEP_SECONDS * 1000;
@@ -145,6 +146,11 @@ export function closeOpenSessions(chain: ChainRecord, closedAt: string): Session
  * (`pending:`), or rebuilt while the original is still there. */
 export function issuesInHolding(chain: ChainRecord): Array<[string, ChainRecord["movedOut"][string]]> {
 	return Object.entries(chain.movedOut).filter(([, m]) => m.resolution === "in-holding" || m.resolution === "rebuilt-pending");
+}
+
+/** What a refusal ends with where only root can end the chain. */
+export function retireWay(chain: ChainRecord): string {
+	return `. To go on, retire the chain: sudo gh-broker scrub retire ${shellQuote(chain.oldName)} (it lists what stays behind, gives the --strand number and prints the steps by hand)`;
 }
 
 /** Every node any chain has on record. None of them can be what another pending record turned into. */
