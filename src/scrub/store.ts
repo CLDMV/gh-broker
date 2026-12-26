@@ -42,11 +42,11 @@ import {
 } from "node:fs";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { createHash, randomBytes } from "node:crypto";
-import { dirname, join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import { SCRUB_DEFAULTS } from "../core/config.ts";
 import { appendManualLine } from "../append-owned.ts";
 import { writeAllSync } from "../write-all.ts";
-import { isThere } from "../cli/exists.ts";
+import { isThere, listIfThere } from "../cli/exists.ts";
 import {
 	effectiveNow,
 	emptyScrubState,
@@ -68,13 +68,42 @@ export const ARCHIVE_DIR = "archive";
 export const SCRUB_RETENTION_MS = 30 * 24 * 60 * 60 * 1000;
 
 /** What a read returns: the state, or a marker that the file is unusable. */
-export type StoreRead = { ok: true; state: ScrubState } | { ok: false; since: string; busy?: string };
+export type StoreRead = { ok: true; state: ScrubState } | { ok: false; since: string; busy?: string; gone?: string };
 
 /** The words for a file that couldn't be read this time, which says nothing about what is in it. */
 export const busyReading = (code: string): string => `its state file could not be read just now (${code})`;
 
-/** How a store file stands for the CLI: ok (parses), missing, or corrupt (refused). */
-export type ScrubFileReading = { status: "ok" | "missing" | "corrupt"; state: ScrubState; why?: string };
+/** The name a store file gets when it is moved aside. */
+export const asidePath = (path: string, now: number): string => `${path}.${new Date(now).toISOString().replace(/[:.]/g, "-")}.bak`;
+
+/** The moved-aside files beside a store, newest last. Throws when the folder can't be listed. */
+export function asideFiles(path: string): string[] {
+	const names = listIfThere(dirname(path)).filter((n) => n.startsWith(`${basename(path)}.`) && n.endsWith(".bak"));
+	return names.sort().map((n) => join(dirname(path), n));
+}
+
+/**
+ * How a store file stands: ok (parses), missing, corrupt (refused), or gone: there is no file, but it isn't a first
+ * start either, and `why` says which.
+ */
+export type ScrubFileReading = { status: "ok" | "missing" | "corrupt" | "gone"; state: ScrubState; why?: string };
+
+/** What a missing state file means. Only nothing beside it, or no folder yet, is a first start. */
+function missingReading(path: string): ScrubFileReading {
+	const state = emptyScrubState();
+	let bak: string | undefined;
+	try {
+		bak = asideFiles(path).at(-1);
+	} catch (err) {
+		const code = errnoCode(err);
+		if (code !== "EACCES" && code !== "EPERM") throw err;
+		const why = `its state file is missing and the folder ${dirname(path)} can't be listed (${code}), so an earlier one can't be ruled out. The service user needs read and search permission on that folder`;
+		return { status: "gone", state, why };
+	}
+	if (bak === undefined) return { status: "missing", state };
+	const why = `its state file is gone, but an earlier one is here: ${bak}. Ask the user to run "sudo gh-broker scrub import ${bak}" or "sudo gh-broker scrub reset" on the host`;
+	return { status: "gone", state, why };
+}
 
 /**
  * Read a store file. A missing file is the empty state; an unparseable one is "corrupt" —
@@ -88,7 +117,7 @@ export function readScrubFile(path: string, read: (path: string, encoding: "utf8
 		text = read(path, "utf8");
 	} catch (err) {
 		const code = errnoCode(err);
-		if (code === "ENOENT") return { status: "missing", state: emptyScrubState() };
+		if (code === "ENOENT") return missingReading(path);
 		if (code === "EACCES" || code === "EPERM") return { status: "corrupt", state: emptyScrubState(), why: `not readable (${code})` };
 		throw err;
 	}
@@ -163,6 +192,8 @@ export class ScrubStore {
 	private cached: StoreRead | undefined;
 	/** The highest wall time this process has seen, from its own writes and every file it read. */
 	private highWater = 0;
+	/** When this process first found no state file: the fresh state's cooldown starts then. */
+	private born: number | undefined;
 	/** The one store mutex: sections run strictly in order, and a section's write is synchronous. */
 	private chain: Promise<unknown> = Promise.resolve();
 	/** The manual.md lines that are in the state file and not yet removed from it. */
@@ -192,12 +223,13 @@ export class ScrubStore {
 	/** The current state, re-read from disk only when the file changed. */
 	read(): StoreRead {
 		const sig = signature(this.path);
-		if (this.cached && sig === this.sig) return this.cached;
+		// A missing file is looked at every time: an earlier one may have turned up beside it.
+		if (this.cached && sig === this.sig && sig !== "missing") return this.cached;
 		this.sig = sig;
 		const read = this.load(sig);
 		this.cached = read;
 		// Not remembered: the next call reads again, and nothing is written over a file that wasn't read.
-		if (!read.ok && read.busy !== undefined) this.cached = this.sig = undefined;
+		if (!read.ok && (read.busy !== undefined || read.gone !== undefined)) this.cached = this.sig = undefined;
 		return read;
 	}
 
@@ -210,22 +242,24 @@ export class ScrubStore {
 	}
 
 	private load(sig: string): StoreRead {
-		if (sig === "missing") {
-			this.toldBusy = false;
-			// A fresh store starts its cooldown at creation (design #291 §3b): it is recorded
-			// here and persisted by the first write, so no reservation can start inside it.
-			const now = this.now();
-			return { ok: true, state: { ...emptyScrubState(now), cooldownUntilMs: now + this.cooldownSeconds * 1000 } };
-		}
 		let reading: ScrubFileReading;
 		try {
 			reading = readScrubFile(this.path);
 		} catch (err) {
 			return this.busy(errnoCode(err) ?? errMessage(err));
 		}
-		// Gone since the look above: moved aside just now. The next read sees what is there then.
-		if (reading.status === "missing") return this.busy("ENOENT");
+		if (reading.status === "missing") {
+			// Gone since the look above: moved aside just now. The next read sees what is there then.
+			if (sig !== "missing") return this.busy("ENOENT");
+			this.toldBusy = false;
+			// A fresh store starts its cooldown at creation (design #291 §3b): it is recorded
+			// here and persisted by the first write, so no reservation can start inside it.
+			const now = (this.born ??= this.now());
+			return { ok: true, state: { ...emptyScrubState(now), cooldownUntilMs: now + this.cooldownSeconds * 1000 } };
+		}
+		this.born = undefined;
 		this.toldBusy = false;
+		if (reading.status === "gone") return { ok: false, since: new Date(this.now()).toISOString(), gone: reading.why! };
 		const { state, why } = reading;
 		if (reading.status === "ok") {
 			this.highWater = Math.max(this.highWater, state.clockFloorMs);
