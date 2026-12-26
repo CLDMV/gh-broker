@@ -19,10 +19,14 @@
  */
 
 import { describe, it, expect, vi, beforeEach, afterEach, afterAll } from "vitest";
+import { renameSync } from "node:fs";
+import { join } from "node:path";
+import { waive, writeScrubFile } from "../src/cli/scrub.ts";
+import { readScrubFile } from "../src/scrub/store.ts";
 import { ScrubService } from "../src/scrub/service.ts";
 import type { ScrubGithub } from "../src/scrub/github.ts";
 import { repoIdentity } from "../src/core/verbs/scrub/repo-id.ts";
-import { SNAPSHOT_FORMAT, type ChainRecord, type ChainSnapshot } from "../src/scrub/types.ts";
+import { SNAPSHOT_FORMAT, type ChainRecord, type ChainSnapshot, type ScrubState } from "../src/scrub/types.ts";
 import { actionArgs, chain, cleanRestoreDirs, iso, T0, restoreHarness, scrubFixture } from "./helpers/scrub-restore-harness.mts";
 
 beforeEach(() => {
@@ -35,6 +39,7 @@ afterEach(() => {
 afterAll(() => cleanRestoreDirs());
 
 const REPO = "example-org/repo";
+const OWNER = { uid: process.getuid?.() ?? 0, gid: process.getgid?.() ?? 0 };
 const PARTS = ["prod", "prod/var/REGION", "prod/policy/main"];
 const WAITS = `environment(s) prod on ${REPO} wait until the repo is public`;
 
@@ -76,10 +81,26 @@ const built = (over: Partial<ChainRecord> = {}, gh: Record<string, unknown> = {}
 	return Object.assign(h, { live });
 };
 type Harness = ReturnType<typeof built>;
+/** Root's waive with the words of a printed command after `waive`, the reason filled in. */
+const rootWaive = (h: Harness, words: string[]) =>
+	waive(
+		words.map((w) => (w === "<text>" ? "kept private" : w)),
+		{ otp: { statePath: join(h.dir, "otp.json") } } as never,
+		{
+			log: () => {},
+			error: () => {},
+			now: () => h.clock.t,
+			readStore: (path: string) => readScrubFile(path),
+			writeStore: (path: string, state: ScrubState, expected: string) => writeScrubFile(path, state, OWNER, { expected }),
+			rename: (from: string, to: string) => renameSync(from, to),
+			actionsEnabled: async () => false,
+			audit: () => {}
+		} as never
+	);
 const stored = (h: Harness): ChainRecord => h.readState().scrubs["scrub-1"]!.chains[0]!;
 type Restored = { restored: Record<string, string[]>; failed: Record<string, Array<Record<string, unknown>>>; notes?: string[] };
 const restore = async (h: Harness, kind: string) => (await h.call(actionArgs({ action: "settings_restore", kinds: [kind] }))) as Restored;
-const waive = (h: Harness, item: string) =>
+const agentWaive = (h: Harness, item: string) =>
 	h.call(actionArgs({ action: "restore_waive", kind: "environments", item, reason: "not wanted" }));
 
 describe("a protected environment of a repo that was public", () => {
@@ -102,20 +123,20 @@ describe("a protected environment of a repo that was public", () => {
 	it("can't have a part waived by the agent", async () => {
 		const h = built();
 		await restore(h, "environments");
-		await expect(waive(h, "prod/var/REGION")).rejects.toThrow(/needs ROOT to waive/);
+		await expect(agentWaive(h, "prod/var/REGION")).rejects.toThrow(/needs ROOT to waive/);
 	});
 
 	it("can't have a part waived by the agent after an earlier try failed on it", async () => {
 		const h = built({ restoreFailures: { environments: [{ item: "prod/var/REGION", status: 422 }] } });
 		await restore(h, "environments");
-		await expect(waive(h, "prod/var/REGION")).rejects.toThrow(/needs ROOT to waive/);
+		await expect(agentWaive(h, "prod/var/REGION")).rejects.toThrow(/needs ROOT to waive/);
 	});
 
 	it("keeps Actions off while they wait, and names both ways out", async () => {
 		const h = built();
 		await restore(h, "environments");
 		await expect(restore(h, "actions")).rejects.toThrow(
-			/runs once the chain is restored.*environment\(s\) prod on .* wait until the repo is public.*restore for environments again.*remove these environments from the workflows.*waive example-org\/repo environments prod/
+			/runs once the chain is restored.*environment\(s\) prod on .* wait until the repo is public.*restore for environments again.*first remove prod from the workflows.*waive example-org\/repo environments prod/
 		);
 		expect(h.github.setActionsPermissions).not.toHaveBeenCalled();
 	});
@@ -128,9 +149,38 @@ describe("a protected environment of a repo that was public", () => {
 		const h = built();
 		const out = await restore(h, "environments");
 		for (const text of [String(out.notes), h.manual()]) {
-			expect(text).toContain("first remove these environments from the workflows");
+			expect(text).toContain("first remove prod from the workflows");
 			expect(text).toContain("A workflow that names a missing environment creates it without protection.");
 		}
+	});
+
+	it("names no command before they were tried, and says what has to run first", async () => {
+		const refused = await restore(built(), "actions").catch((e: Error) => e.message);
+		expect(refused).not.toContain("sudo gh-broker");
+		expect(refused).toContain(
+			"Root can't waive these yet: environment prod, variable REGION of prod, branch policy main of prod. Have the agent run settings_restore for environments once"
+		);
+	});
+
+	it("prints commands that root's waive takes as they are, up to a restored chain with Actions on", async () => {
+		const h = built({ restoreKinds: OTHERS });
+		const out = await restore(h, "environments");
+		const commands = [...String(out.notes).matchAll(/"sudo gh-broker scrub waive ([^"]+)"/g)].map((m) => m[1]!.split(" "));
+		expect(commands.map((words) => words[2])).toEqual(PARTS);
+		for (const words of commands) await rootWaive(h, words);
+		expect(stored(h).phase).toBe("restored");
+		await restore(h, "actions");
+		expect(h.github.setActionsPermissions).toHaveBeenCalled();
+	});
+
+	it("offers no waive for a restored one with a part waiting", async () => {
+		const h = built({
+			restoreKinds: { environments: ["prod"] },
+			restoreFailures: { environments: [{ item: "prod/var/REGION", status: 0, kind: "protected-env" }] }
+		});
+		const refused = await restore(h, "actions").catch((e: Error) => e.message);
+		expect(refused).toContain("The protection of prod was already restored, so Actions stays off while the repo is private.");
+		expect(refused).not.toContain("sudo gh-broker");
 	});
 
 	it("names none that is restored or that root waived", async () => {
@@ -138,14 +188,6 @@ describe("a protected environment of a repo that was public", () => {
 		await expect(restore(restored, "actions")).rejects.toThrow(/every other kind first$/);
 		const waived = built({ waivedItems: { environments: PARTS.map((item) => ({ item, reason: "kept private", by: "root" })) } });
 		await expect(restore(waived, "actions")).rejects.toThrow(/every other kind first$/);
-	});
-
-	it("still names a restored one that has a part waiting", async () => {
-		const h = built({
-			restoreKinds: { environments: ["prod"] },
-			restoreFailures: { environments: [{ item: "prod/var/REGION", status: 0, kind: "protected-env" }] }
-		});
-		await expect(restore(h, "actions")).rejects.toThrow(/wait until the repo is public/);
 	});
 
 	it("lets Actions on once root has waived them all", async () => {
@@ -208,8 +250,8 @@ describe("an environment with nothing to wait for", () => {
 
 describe("the list of things to do by hand", () => {
 	const lines = (snap: ChainSnapshot) =>
-		(built().service as unknown as { manualItemsLines(s: ChainSnapshot, npm: boolean, name: string): string[] })
-			.manualItemsLines(snap, false, REPO)
+		(built().service as unknown as { manualItemsLines(s: ChainSnapshot, npm: boolean, c: ChainRecord): string[] })
+			.manualItemsLines(snap, false, chain({ snapshot: null }))
 			.join("\n");
 
 	it("names the environments that will wait", () => {
