@@ -253,8 +253,7 @@ describe("a record GitHub can't settle", () => {
 
 	it("names no retire command for a read that failed", async () => {
 		const t = setup({ at: boom("page cap") });
-		const failed = await t.run("--adopted", "node-77").catch((err: Error) => err.message);
-		expect(failed).toMatch(/could not list the holding issues/);
-		expect(failed).not.toMatch(/retire/);
+		await expect(t.run("--adopted", "node-77")).rejects.toThrow(/could not list the holding issues/);
+		await expect(t.run("--adopted", "node-77")).rejects.not.toThrow(/retire/);
 	});
 });
