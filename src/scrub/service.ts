@@ -124,7 +124,7 @@ import {
 	goneByEarlierDelete,
 	lateDeleteLine,
 	openUntil,
-	unanswered,
+	openDeletes,
 	withoutOwnDelete
 } from "./unanswered.ts";
 import {
@@ -563,8 +563,6 @@ export function restartRefusal(chain: ChainRecord): string | undefined {
 		Object.values(chain.movedOut).some((m) => ["transferred-back", "rebuilt-pending", "rebuilt"].includes(m.resolution)) ||
 		Object.keys(chain.rebuilt).length > 0 ||
 		halts.some((h) => h.kind === "shift" && h.intent !== "placeholder");
-	if (!back && chain.claim?.intent === "transfer-back")
-		return `an issue_transfer_back for #${chain.claim.number} got no answer, so that issue may have gone into the repo that is gone. If it is still in the holding repo, run "sudo gh-broker scrub resolve ${chain.oldName} claim" and then this again; if not, retire the chain: sudo gh-broker scrub retire ${chain.oldName}`;
 	if (back)
 		return `the recreated repo at ${chain.oldName} had issues moved back or rebuilt in it, and they went with it — restore the repo on GitHub, or retire the chain: sudo gh-broker scrub retire ${chain.oldName}`;
 	const numbers = halts.find((h) => HALT_WAYS[h.kind] === "--accept-shift");
@@ -5322,7 +5320,7 @@ export class ScrubService implements ScrubVerbs {
 			.filter((c) => !this.isLiveChain(c) && (c.oldId === oldId || c.oldName.toLowerCase() === oldName.toLowerCase()))
 			.filter((c) => deleteWentUnanswered(c));
 		if (ended.length === 0) return {};
-		const open = ended.flatMap((c) => unanswered(c, "repo", this.now()).deletes?.sent ?? []).sort();
+		const open = ended.flatMap((c) => openDeletes(c, this.now())?.sent ?? []).sort();
 		if (open.length > 0) return { deleteSent: open };
 		const cleared = ended
 			.map((c) => c.deleteCleared)
@@ -5346,7 +5344,7 @@ export class ScrubService implements ScrubVerbs {
 		// An open DELETE of any chain of the scrub: moving an issue back by hand could put it into a repo about to go.
 		const open = (scrub?.chains ?? [])
 			.flatMap((c) => {
-				const deletes = unanswered(c, "repo", this.now()).deletes;
+				const deletes = openDeletes(c, this.now());
 				return deletes ? [{ name: c.oldName, deletes }] : [];
 			})
 			.map(
@@ -6417,7 +6415,7 @@ export class ScrubService implements ScrubVerbs {
 			clearAttempted = true;
 		}
 		// A DELETE nobody has settled can still finish: moving an issue back now could lose it with the repo.
-		const deletes = unanswered(scope.chain, "repo", this.now()).deletes;
+		const deletes = openDeletes(scope.chain, this.now());
 		if (deletes) {
 			const earlier = goneByEarlierDelete(scope.chain, this.now());
 			if (earlier && !(await this.gh.identity(scope.chain.oldName)))
@@ -7237,7 +7235,7 @@ export class ScrubService implements ScrubVerbs {
 		// rewind nextNumber, with no budget spent.
 		this.requirePhase("repo_create", scope.chain, context, " — nothing was run");
 		// A DELETE that was sent and never settled goes by name: a repo created now is the one it would hit.
-		const deletes = unanswered(scope.chain, "repo", this.now()).deletes;
+		const deletes = openDeletes(scope.chain, this.now());
 		if (deletes) {
 			const one = deletes.sent.length === 1;
 			throw new ScrubRefusal(
