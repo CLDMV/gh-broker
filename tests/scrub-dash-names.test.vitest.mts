@@ -14,8 +14,8 @@
  */
 
 /**
- * A name that starts with a dash (#483): `--` ends a scrub command's flags, and a command the broker
- * prints has it when a word needs it.
+ * A name that starts with a dash (#483): `--` ends a scrub command's flags, and the printed waive
+ * has it when a word needs it.
  */
 
 import { describe, it, expect, vi, beforeEach, afterEach, afterAll } from "vitest";
@@ -84,7 +84,7 @@ describe("`--` ends a scrub command's flags", () => {
 	});
 });
 
-describe("a printed command has `--` when a word starts with a dash", () => {
+describe("the printed waive has `--` when a word starts with a dash", () => {
 	it("root's waive, as the agent is told it", async () => {
 		const h = built();
 		const refused = h.call(actionArgs({ action: "restore_waive", kind: "labels", item: "-old", reason: "checked" }));
