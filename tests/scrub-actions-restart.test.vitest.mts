@@ -66,7 +66,8 @@ const ready: Partial<ChainRecord> = {
 };
 
 const built = (over: Partial<ChainRecord> = {}, gh: Record<string, unknown> = {}) => {
-	const h = restoreHarness(scrubFixture([chain({ ...ready, ...over })]), {
+	// With the empty grant list a state read from disk has: the store serves what it was last given.
+	const h = restoreHarness({ ...scrubFixture([chain({ ...ready, ...over })]), grants: [] }, {
 		setActionsPermissions: vi.fn(async () => {}),
 		actionsEnabled: vi.fn(async () => true),
 		ownerRepoList: vi.fn(async () => []),
@@ -184,7 +185,7 @@ describe("the daemon's start", () => {
 				credential: "cred:scrub-pat",
 				otpSeed: "cred:scrub-seed",
 				holdingRepo: "example-org/holding",
-				protectedRepos: ["example-org/infra"]
+				protectedRepos: ["example-org/infra", "example-org/holding"]
 			},
 			otp: { seed: "cred:otp-seed", statePath: join(folder, "otp-state.json") }
 		} as never;
