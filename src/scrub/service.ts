@@ -121,7 +121,6 @@ import {
 	deleteWentUnanswered,
 	goneByEarlierDelete,
 	lateDeleteLine,
-	moveWaits,
 	openUntil,
 	unanswered,
 	withoutOwnDelete
@@ -130,6 +129,7 @@ import {
 	backRepoId,
 	claimStale,
 	confirmMove,
+	deleteWaits,
 	lookAt,
 	lookById,
 	lookListed,
@@ -144,6 +144,7 @@ import {
 	withTransfer,
 	type Arrival,
 	type LookContext,
+	type MoveHost,
 	type OpenMove,
 	type Outcome,
 	type Request,
@@ -1658,7 +1659,7 @@ export class ScrubService implements ScrubVerbs {
 					scrub: { action: "reserve", target: `${fullName} (id ${identity.id})` }
 				}
 			);
-		const chain = this.findUnfinishedChain(fresh, (c) => c.oldId === identity.id || c.oldName.toLowerCase() === fullName.toLowerCase());
+		let chain = this.findUnfinishedChain(fresh, (c) => c.oldId === identity.id || c.oldName.toLowerCase() === fullName.toLowerCase());
 		if (!chain)
 			throw new ScrubRefusal(
 				`no chain of this scrub at ${fullName} — the chain must exist and be in the moved-out phase. Nothing was reserved.`,
@@ -1692,16 +1693,11 @@ export class ScrubService implements ScrubVerbs {
 			});
 		this.refuseClosedSession(chain, context, "Nothing was reserved.");
 		if (kind === "delete") {
-			const waiting = moveWaits(chain, "repo", this.now(), "Nothing was reserved.");
-			if (waiting) throw new ScrubRefusal(waiting, { scrub: context });
-			// An unresolved transfer record means an issue may be in holding with no recorded
-			// node id — the delete would strand it. The adoption settles it first.
-			const unresolvedTransfers = Object.keys(chain.movedOut).filter((k) => k.startsWith("pending:"));
-			if (unresolvedTransfers.length > 0)
-				throw new ScrubRefusal(
-					`${unresolvedTransfers.length} transfer record(s) are still unresolved — run issue_transfer_out (or abort) to adopt them before the delete. Nothing was reserved.`,
-					{ scrub: context }
-				);
+			// An open move means an issue may be in holding with no record of it, or on its way back: a delete would
+			// strand it, or take it with the repo.
+			const looked = await this.lookBeforeDelete("reserve", { scrub, chain }, context, "Nothing was reserved.");
+			if (looked.waits !== undefined) throw new ScrubRefusal(looked.waits, { scrub: context });
+			chain = looked.chain;
 			if (this.oldSnapshot(chain)) throw new ScrubRefusal(this.oldSnapshotText(fullName), { scrub: context });
 		}
 		// npm_ack: the packages argument and the registry check (design #291 §6).
@@ -2799,10 +2795,7 @@ export class ScrubService implements ScrubVerbs {
 		// the grant and halts the item's chain (only when the chain belongs to the grant's
 		// scrub — a chain of another scrub is never touched). Nothing is written upstream.
 		const preStateChains = pre.state.scrubs[grant.scrubId]?.chains ?? [];
-		const chain = this.findUnfinishedChain(
-			preStateChains,
-			(c) => c.oldId === item.id || c.oldName.toLowerCase() === item.name.toLowerCase()
-		);
+		let chain = this.findUnfinishedChain(preStateChains, (c) => c.oldId === item.id || c.oldName.toLowerCase() === item.name.toLowerCase());
 		const foreignChain = Object.values(pre.state.scrubs)
 			.filter((s) => s.scrubId !== grant.scrubId)
 			.flatMap((s) => s.chains)
@@ -2865,7 +2858,7 @@ export class ScrubService implements ScrubVerbs {
 							...scrubs,
 							[grant.scrubId]: {
 								...rec,
-								chains: rec.chains.map((c) => (this.isLiveChain(c) && c.oldId === chain.oldId ? this.applyHalt(c, halt) : c))
+								chains: rec.chains.map((c) => (this.isLiveChain(c) && c.oldId === heldId ? this.applyHalt(c, halt) : c))
 							}
 						};
 					grants = grants.map((g) => ({
@@ -2919,7 +2912,7 @@ export class ScrubService implements ScrubVerbs {
 							...scrubs,
 							[grant.scrubId]: {
 								...rec,
-								chains: rec.chains.map((c) => (this.isLiveChain(c) && c.oldId === chain.oldId ? this.applyHalt(c, halt) : c))
+								chains: rec.chains.map((c) => (this.isLiveChain(c) && c.oldId === heldId ? this.applyHalt(c, halt) : c))
 							}
 						};
 				}
@@ -2987,10 +2980,12 @@ export class ScrubService implements ScrubVerbs {
 			if (!liveSession || !sessionIsLive(chain, liveSession, pre.state, preNow))
 				return await bucket4(`the chain at ${item.name} has no live session — the delete draws only into one`);
 			if (chain.snapshot === null) return await bucket4(`the chain at ${item.name} has no snapshot`);
-			const moveOpen = moveWaits(chain, "repo", preNow, "The item stays ready.");
-			if (moveOpen) throw new ScrubRefusal(moveOpen, { scrub: context });
-			const unresolved = Object.keys(chain.movedOut).filter((k) => k.startsWith("pending:"));
-			if (unresolved.length > 0) return await bucket4(`${unresolved.length} transfer record(s) are still unresolved at ${item.name}`);
+			// An open move leaves the item ready: nothing is halted, and it is drawn again once the move is confirmed.
+			const scrubRecord = pre.state.scrubs[grant.scrubId];
+			if (!scrubRecord) return await bucket4(`no chain of scrub ${grant.scrubId} at ${item.name} for the delete`);
+			const looked = await this.lookBeforeDelete(action, { scrub: scrubRecord, chain }, context, "The item stays ready.");
+			if (looked.waits !== undefined) throw new ScrubRefusal(looked.waits, { scrub: context });
+			chain = looked.chain;
 			const issues = await drawRead("the repo's issues", () => github.allIssues(item.name));
 			if (issues.count > 0) return await bucket4(`${item.name} still has at least ${issues.count} issue(s)`);
 			// Holding must not hold more than the scrub recorded (#408): the item stays ready, nothing is halted.
@@ -3105,7 +3100,7 @@ export class ScrubService implements ScrubVerbs {
 			// A session can run out on the clock alone during the reads, which changes no record.
 			requireSession(state, chainNow);
 			if (grant.step === "delete" && chainNow) {
-				const waiting = moveWaits(chainNow, "repo", this.now(), "The item stays ready.");
+				const waiting = deleteWaits(chainNow, this.now(), "The item stays ready.");
 				if (waiting) throw new ScrubRefusal(waiting, { scrub: context });
 			}
 			this.store.write({
@@ -3451,13 +3446,9 @@ export class ScrubService implements ScrubVerbs {
 			if (this.isHalted(chain2)) return refuseSave(`the chain is halted: ${this.haltReason(chain2)} — the attempted write refuses`);
 			if (this.createUnprovenWindow(chain2))
 				return refuseSave("the chain is in the PC window (create attempted, not proven) — the attempted write refuses");
-			const waiting = moveWaits(chain2, "repo", this.now(), single ? "Reserve the delete again then" : "Nothing was deleted.");
+			// Under the store's lock nothing is read: an open move only refuses.
+			const waiting = deleteWaits(chain2, this.now(), "Nothing was deleted");
 			if (waiting) return refuseSave(waiting);
-			const unresolved = Object.keys(chain2.movedOut).filter((k) => k.startsWith("pending:"));
-			if (unresolved.length > 0)
-				return refuseSave(
-					`${unresolved.length} transfer record(s) are still unresolved — run issue_transfer_out (or abort) to adopt them before the delete`
-				);
 			const recordedSave = Math.max(recordedBefore, this.recordedInHolding(scrub2));
 			if (holdingNow > recordedSave) return refuseSave(this.holdingExtraText(holdingNow, recordedSave, scrub2));
 			if (chain2.delete.attempted !== a.saw)
@@ -4689,7 +4680,7 @@ export class ScrubService implements ScrubVerbs {
 	}
 
 	/** What a look at the moves of the chain a call started on reads. */
-	private lookContext(scope: { scrub: ScrubRecord; chain: ChainRecord }, action: string): LookContext {
+	private lookContext(scope: StartScope, action: string): LookContext {
 		return {
 			reads: {
 				issueNodeById: (id) => this.gh.issueNodeById(id),
@@ -4706,7 +4697,7 @@ export class ScrubService implements ScrubVerbs {
 
 	/** One request of a move. Its time is saved before it goes out: without an answer the next call looks first. */
 	private moveRequest(
-		scope: { scrub: ScrubRecord; chain: ChainRecord },
+		scope: StartScope,
 		action: string,
 		context: ScrubAudit,
 		move: Pick<OpenMove, "nodeId" | "record" | "to">,
@@ -4770,7 +4761,7 @@ export class ScrubService implements ScrubVerbs {
 
 	/** Write what looks and answers have found, in one section. `end` lets a last issue back end the chain (abort). */
 	private async saveArrivals(
-		scope: { scrub: ScrubRecord; chain: ChainRecord },
+		scope: StartScope,
 		action: string,
 		context: ScrubAudit,
 		arrivals: readonly Arrival[],
@@ -4818,21 +4809,35 @@ export class ScrubService implements ScrubVerbs {
 		return phase;
 	}
 
-	/** Ask `settleMoves` for this call. With `send` it moves at most one issue on; without, it only looks. */
+	/** What `settleMoves` reads and writes for a call. */
+	private moveHost(scope: StartScope, action: string, context: ScrubAudit): MoveHost {
+		return {
+			context: () => this.lookContext(scope, action),
+			save: async (arrivals) => {
+				await this.saveArrivals(scope, action, context, arrivals);
+			}
+		};
+	}
+
+	/** Look up the open moves of `about` and record what has arrived, without sending anything. */
+	private look(action: string, scope: StartScope, context: ScrubAudit, about: (move: OpenMove) => boolean = () => true): Promise<Settled> {
+		return settleMoves(this.moveHost(scope, action, context), about, undefined, this.now());
+	}
+
+	/** The same, and at most one issue that is still where it was is moved on. */
 	private settle(
 		caller: Caller,
 		action: string,
-		scope: { scrub: ScrubRecord; chain: ChainRecord; session: SessionRecord },
+		scope: StartScope & { session: SessionRecord },
 		context: ScrubAudit,
-		about: (move: OpenMove) => boolean,
-		send: boolean
+		about: (move: OpenMove) => boolean = () => true
 	): Promise<Settled> {
+		const rules = this.moveRules(caller, action, scope);
 		return settleMoves(
+			this.moveHost(scope, action, context),
+			about,
 			{
-				context: () => this.lookContext(scope, action),
-				save: async (arrivals) => {
-					await this.saveArrivals(scope, action, context, arrivals);
-				},
+				...rules,
 				request: (move) => {
 					const request = this.moveRequest(scope, action, context, move);
 					if (move.to === "holding") return request;
@@ -4844,13 +4849,23 @@ export class ScrubService implements ScrubVerbs {
 						},
 						send: request.send
 					};
-				},
-				...this.moveRules(caller, action, scope)
+				}
 			},
-			about,
-			send,
 			this.now()
 		);
+	}
+
+	/** Before a delete: open moves are looked up, and the chain as it is then says whether one is still open. */
+	private async lookBeforeDelete(
+		action: string,
+		scope: { scrub: ScrubRecord; chain: ChainRecord },
+		context: ScrubAudit,
+		tail: string
+	): Promise<{ chain: ChainRecord; waits: string | undefined }> {
+		const settled = await this.look(action, scope, context);
+		if (settled.is === "none") return { chain: scope.chain, waits: deleteWaits(scope.chain, this.now(), tail) };
+		const { chain } = this.resolveSentScope(this.mustRead(), action, scope);
+		return { chain, waits: deleteWaits(chain, this.now(), tail) };
 	}
 
 	/** The refusal for a move this call could not confirm. */
@@ -5116,7 +5131,7 @@ export class ScrubService implements ScrubVerbs {
 	 * Only a chain that has a \`deleteSent\` needs it. Nothing is sent or spent when it fails.
 	 */
 	private async archiveBeforeMoveBack(
-		scope: { scrub: ScrubRecord; chain: ChainRecord },
+		scope: { scrub: Pick<ScrubRecord, "scrubId">; chain: ChainRecord },
 		nodeId: string,
 		original: number,
 		context: ScrubAudit
@@ -6000,7 +6015,7 @@ export class ScrubService implements ScrubVerbs {
 		if (scope.scrub.holdingLock === null)
 			throw new ScrubRefusal("the holding lock is not held — the first open of the scrub acquires it", { scrub: context });
 		// First, an open move: nothing that depends on it runs before it is confirmed. One sent by this call ends the call.
-		const settled = await this.settle(caller, action, scope, context, () => true, true);
+		const settled = await this.settle(caller, action, scope, context);
 		if (settled.is === "open") throw this.openRefusal(scope, action, context, settled.move, settled.outcome);
 		if (settled.is === "settled" && settled.sent) {
 			const { move, arrival } = settled.sent;
@@ -6257,7 +6272,7 @@ export class ScrubService implements ScrubVerbs {
 		}
 		// An open move out first: abort never transfers back by a `pending:` key. One sent by this call ends it. Abort's
 		// own open moves back come last, in `nextToReturn`.
-		const settled = await this.settle(caller, action, scope, context, (move) => move.to === "holding", true);
+		const settled = await this.settle(caller, action, scope, context, (move) => move.to === "holding");
 		if (settled.is === "open") throw this.openRefusal(scope, action, context, settled.move, settled.outcome);
 		if (settled.is === "settled" && settled.sent) {
 			const original = settled.sent.move.record.originalNumber;
@@ -6610,16 +6625,10 @@ export class ScrubService implements ScrubVerbs {
 		if (deletePhase !== undefined) return refuse(deletePhase);
 		if (chain.delete.confirmed !== null) return refuse("the delete is already confirmed");
 		if (chain.snapshot === null) return refuse("the chain has no snapshot — the delete refuses without it");
-		const waiting = moveWaits(chain, "repo", this.now(), "Nothing was deleted. Reserve the delete again then.");
-		if (waiting) return refuse(waiting);
-		// An unresolved transfer record means an issue may be sitting in holding with no
-		// recorded node id — the delete would strand it there. The adoption (any
-		// issue_transfer_out or abort call) settles it first.
-		const unresolvedTransfers = Object.keys(chain.movedOut).filter((k) => k.startsWith("pending:"));
-		if (unresolvedTransfers.length > 0)
-			return refuse(
-				`${unresolvedTransfers.length} transfer record(s) are still unresolved — run issue_transfer_out (or abort) to adopt them before the delete`
-			);
+		// An open move means an issue may be in holding with no record of it, or on its way back: looked up before the
+		// code is used.
+		const looked = await this.lookBeforeDelete(action, { scrub, chain }, context, "Nothing was deleted.");
+		if (looked.waits !== undefined) return refuse(looked.waits);
 		// (3) The live issue count: zero, PRs excluded.
 		const issues = await this.readOrRefuse(
 			"the issue count",
@@ -7074,7 +7083,7 @@ export class ScrubService implements ScrubVerbs {
 				{ scrub: context }
 			);
 		}
-		const settled = await this.settle(caller, action, scope, context, () => true, false);
+		const settled = await this.look(action, scope, context);
 		if (settled.is === "open")
 			throw new ScrubRefusal(moveBeforeRepo(this.resolveSentScope(this.mustRead(), action, scope).chain, settled.move), {
 				scrub: context
@@ -9094,7 +9103,7 @@ export class ScrubService implements ScrubVerbs {
 		this.requireToken(scope, tokenHash, context);
 		this.requirePhase("finish", scope.chain, context);
 		// A look only: what has arrived is recorded, and what hasn't stays unsettled below.
-		await this.settle(caller, action, scope, context, () => true, false);
+		await this.look(action, scope, context);
 		const { chain } = this.resolveSentScope(this.mustRead(), action, scope);
 		const unresolved = Object.values(chain.movedOut).filter((m) => m.resolution !== "transferred-back" && m.resolution !== "rebuilt");
 		if (unresolved.length > 0)
@@ -9377,13 +9386,8 @@ export class ScrubService implements ScrubVerbs {
 
 	/** Before a cleaned copy or a placeholder takes a number: a move back that is open is only looked up. The open move
 	 * takes the original to that very number, so finishing it here would do what the rebuild is meant to avoid. */
-	private async lookBeforeCreate(
-		caller: Caller,
-		action: string,
-		scope: { scrub: ScrubRecord; chain: ChainRecord; session: SessionRecord },
-		context: ScrubAudit
-	): Promise<void> {
-		const settled = await this.settle(caller, action, scope, context, (move) => move.to === "back", false);
+	private async lookBeforeCreate(action: string, scope: { scrub: ScrubRecord; chain: ChainRecord }, context: ScrubAudit): Promise<void> {
+		const settled = await this.look(action, scope, context, (move) => move.to === "back");
 		if (settled.is === "none") return;
 		const { chain } = this.resolveSentScope(this.mustRead(), action, scope);
 		if (settled.is === "open") {
@@ -9724,7 +9728,7 @@ export class ScrubService implements ScrubVerbs {
 		await this.requireNewIdentity(scope, action, context);
 		// B3 first: the pre-check reads, adopts or halts — an adoption charges nothing (the
 		// uncertain attempt that landed it already paid) and a halt spends nothing.
-		await this.lookBeforeCreate(caller, action, scope, context);
+		await this.lookBeforeCreate(action, scope, context);
 		if (await this.preCheckNumber(scope, caller, action, context, tokenHash, "rebuild", scope.chain.nextNumber, undefined)) {
 			const landed = scope.chain.nextNumber;
 			const at = await this.gh.issueAt(scope.chain.oldName, landed);
@@ -9946,7 +9950,7 @@ export class ScrubService implements ScrubVerbs {
 		await this.requireNewIdentity(scope, action, context);
 		// B3 first: the pre-check reads, adopts or halts — an adoption charges nothing and
 		// a halt spends nothing.
-		await this.lookBeforeCreate(caller, action, scope, context);
+		await this.lookBeforeCreate(action, scope, context);
 		if (await this.preCheckNumber(scope, caller, action, context, tokenHash, "placeholder", scope.chain.nextNumber, undefined)) {
 			const landed = scope.chain.nextNumber;
 			const at = await this.gh.issueAt(scope.chain.oldName, landed);
