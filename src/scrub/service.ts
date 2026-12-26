@@ -201,16 +201,19 @@ function recordItemFailure(
 
 /**
  * Every refusal for a state that can't be used, the guard's included. A read that failed once never advises a reset.
- * "call" is an action before anything, "run" and "drawn" a first read, "started" a call that may have done something.
+ * "call" is an action before anything, "run" and "drawn" a first read, "started" a call that may have done something,
+ * "unsent" a call that counted its op and has written nothing; its text takes the caller's ending.
  */
-function unusableState(read: { busy?: string; gone?: string }, at: "call" | "guard" | "run" | "drawn" | "started", path = ""): string {
+function unusableState(read: { busy?: string; gone?: string }, at: "call" | "guard" | "run" | "drawn" | "started" | "unsent", path = ""): string {
 	const sent = "This call's result was not saved. If it had already sent something to GitHub, that stands";
 	if (read.gone !== undefined) {
 		const why = `${at === "guard" ? "scrub guard" : "scrub is unavailable"}: ${read.gone}.`;
+		if (at === "unsent") return `${why} Nothing was sent to GitHub`;
 		return at === "started" ? `${why} ${sent}.` : `${why} Nothing was ${at === "drawn" ? "drawn" : "run"}.`;
 	}
 	if (read.busy !== undefined) {
 		const who = at === "guard" ? "scrub guard" : at === "call" ? "scrub is unavailable" : "scrub";
+		if (at === "unsent") return `${who}: ${busyReading(read.busy)}, so nothing was sent to GitHub`;
 		const why = `${who}: ${busyReading(read.busy)}.`;
 		if (at === "started") return `${why} ${sent}; look at session_status before trying again.`;
 		return `${why} Nothing was ${at === "drawn" ? "drawn" : "run"}; try again.`;
@@ -220,6 +223,7 @@ function unusableState(read: { busy?: string; gone?: string }, at: "call" | "gua
 	if (at === "call")
 		return `scrub is unavailable: its state file (${path}) is unreadable or corrupt. Ask the user to run "sudo gh-broker scrub reset" on the host, or "sudo gh-broker scrub import <file>" to restore the old state. Nothing was run.`;
 	const advice = `scrub's state file became unreadable: ask the user to run "sudo gh-broker scrub reset".`;
+	if (at === "unsent") return `${advice} Nothing was sent to GitHub`;
 	return at === "started" ? `${advice} ${sent}.` : `${advice} Nothing was ${at}.`;
 }
 
@@ -9442,7 +9446,10 @@ export class ScrubService implements ScrubVerbs {
 		// The archive write runs under the store mutex, so two holding_deletes of one chain
 		// cannot interleave their file writes.
 		const saving = this.store.run(() => {
-			this.resolveStartedScope(this.mustRead(), caller, action, scope, "The original was read; nothing was deleted.");
+			// Not `mustRead`: its refusal would keep the op counted, and nothing has been deleted yet.
+			const read = this.store.read();
+			if (!read.ok) throw new Error(unusableState(read, "unsent"));
+			this.resolveStartedScope(read.state, caller, action, scope, "The original was read; nothing was deleted.");
 			this.store.appendArchive(
 				scope.chain.oldName,
 				{
