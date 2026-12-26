@@ -25,7 +25,7 @@ import { waive, writeScrubFile } from "../src/cli/scrub.ts";
 import { readScrubFile } from "../src/scrub/store.ts";
 import type { ScrubGithub } from "../src/scrub/github.ts";
 import type { ChainRecord, ScrubState } from "../src/scrub/types.ts";
-import { actionArgs, chain, cleanRestoreDirs, restoreHarness, scrubFixture } from "./helpers/scrub-restore-harness.mts";
+import { T0, actionArgs, chain, cleanRestoreDirs, iso, restoreHarness, scrubFixture } from "./helpers/scrub-restore-harness.mts";
 
 beforeEach(() => {
 	vi.spyOn(console, "log").mockImplementation(() => {});
@@ -37,6 +37,8 @@ afterEach(() => {
 afterAll(() => cleanRestoreDirs());
 
 const REPO = "example-org/repo";
+/** An onboarding run that succeeded: the access-granting kinds, `merge` among them, restore only after one. */
+const ONBOARDED = { workflow: "org-onboarding.yml", repo: "org/tools", runId: 5, bound: true, dispatchedAt: iso(T0) };
 const OWNER = { uid: process.getuid?.() ?? 0, gid: process.getgid?.() ?? 0 };
 
 const failWith = (status: number) => Object.assign(new Error("failed"), { status });
@@ -69,7 +71,7 @@ const rootWaive = (h: Harness) =>
 
 describe("a default branch that can't be read", () => {
 	it("is recorded as a read failure, and the other kinds go on", async () => {
-		const h = built({ defaultBranch: failing(500) });
+		const h = built({ defaultBranch: failing(500) }, { onboarding: ONBOARDED });
 		await restore(h, "default_branch", "merge");
 		expect(stored(h).restoreFailures.default_branch).toEqual([{ item: "main", status: 500, kind: "read" }]);
 		expect(stored(h).restoreKinds.merge).toEqual(["allow_squash_merge"]);
