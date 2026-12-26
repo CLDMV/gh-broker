@@ -268,3 +268,32 @@ describe("a transfer that kept the issue's id", () => {
 		expect(Object.keys(t.stored().movedOut)).toEqual(["node-9"]);
 	});
 });
+
+describe("an issue whose history names a second repo with an unanswered record", () => {
+	it("can't be told apart, and names the retire command", async () => {
+		const h = restoreHarness(
+			scrubFixture([
+				moving({ "pending:node-5": pending(2) }, { oldId: OTHER_ID, oldName: "example-org/second" }),
+				moving({ "pending:node-9": pending(4) })
+			])
+		);
+		const before = JSON.stringify(h.readState());
+		const deps = {
+			log: () => {},
+			error: () => {},
+			now: () => T0,
+			readStore: (path: string) => readScrubFile(path),
+			writeStore: (path: string, next: ScrubState, expected: string) => writeScrubFile(path, next, OWNER, { expected }),
+			rename: (a: string, b: string) => renameSync(a, b),
+			holdingRepoId: async () => HOLDING_ID,
+			issueNodeById: async () => undefined,
+			issueOrigin: async (id: string) => ({ ...listed(id, OLD_ID, OTHER_ID), repoDatabaseId: HOLDING_ID, createdAt: AT }),
+			holdingIssuesAt: async () => [listed("node-77", OLD_ID, OTHER_ID)]
+		};
+		const config = { otp: { statePath: join(h.dir, "otp.json") } } as never;
+		await expect(scrubCommand("resolve", [REPO, "node-9", "--adopted", "node-77"], config, deps as never)).rejects.toThrow(
+			/pending:node-5.*scrub retire example-org\/repo/
+		);
+		expect(JSON.stringify(h.readState())).toBe(before);
+	});
+});
