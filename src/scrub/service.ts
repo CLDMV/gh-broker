@@ -97,6 +97,7 @@ import {
 } from "./reservations.ts";
 import { PACKAGE_NAME_MAX } from "../core/verbs/npm-registry.ts";
 import { answerStatus, errMessage, errStatus, isRecord, isRecordArray } from "./narrow.ts";
+import { cleanHaltText, UPSTREAM_LIMIT } from "../escape-text.ts";
 
 /**
  * A refusal the scrub dispatcher produced. `scrub` carries the audit context (design #291
@@ -356,10 +357,13 @@ const LADDER: ReadonlyMap<string, string> = new Map(
 
 const str = (v: unknown): string | undefined => (typeof v === "string" && v.length > 0 ? v : undefined);
 const iso = (ms: number): string => new Date(ms).toISOString();
-/** Mask GitHub and npm token shapes in text that is shown to an agent (a defence for halt
- * reasons, which can carry an upstream error message). */
-const maskTokens = (text: string): string =>
-	text.replace(/\b(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|npm_[A-Za-z0-9]{20,})\b/g, "[masked]");
+/** A grant's item as `pending` and `session_status` show it. */
+const itemView = (i: BatchGrantItem) => ({
+	name: i.name,
+	id: i.id,
+	status: i.status,
+	reason: i.reason === undefined ? null : cleanHaltText(i.reason)
+});
 
 /**
  * The daemon's concrete scrub service — the host implementation of the {@link ScrubVerbs}
@@ -2533,7 +2537,7 @@ export class ScrubService implements ScrubVerbs {
 		if (!item) throw new ScrubRefusal(`${fullName} is not listed in grant ${grantId} — nothing was drawn`, { scrub: context });
 		if (item.status !== "ready")
 			throw new ScrubRefusal(
-				`the item ${fullName} is ${item.status}${item.reason ? ` (${item.reason})` : ""} — a drawn or dropped item is refused with no effect`,
+				`the item ${fullName} is ${item.status}${item.reason ? ` (${cleanHaltText(item.reason)})` : ""} — a drawn or dropped item is refused with no effect`,
 				{ scrub: context }
 			);
 		// ---- Bucket 3: the identity and PC. The ground moving under the approval revokes
@@ -2620,7 +2624,7 @@ export class ScrubService implements ScrubVerbs {
 				}
 				this.store.write({ ...state, grants, scrubs });
 			});
-			throw new ScrubRefusal(`${why} The grant is revoked; nothing was written upstream.`, { scrub: context });
+			throw new ScrubRefusal(`${cleanHaltText(why, Infinity)} The grant is revoked; nothing was written upstream.`, { scrub: context });
 		};
 		if (!identity) return await bucket3(`the repo at ${item.name} is gone (404) — the ground moved under the approval`, "batch-identity");
 		if (identity.id !== item.id)
@@ -2641,7 +2645,7 @@ export class ScrubService implements ScrubVerbs {
 		if (chain && chain.create.attempted !== null && chain.create.confirmed === null)
 			return await bucket3(`the chain at ${item.name} has an attempted create that is not proven yet (PC)`, undefined);
 		const pcHalt = chain ? this.pcHaltOf(chain) : undefined;
-		if (pcHalt) return await bucket3(`the chain at ${item.name} carries a PC halt: ${pcHalt.reason}`, undefined);
+		if (pcHalt) return await bucket3(`the chain at ${item.name} carries a PC halt: ${cleanHaltText(pcHalt.reason)}`, undefined);
 		// ---- Bucket 4: the per-repo readiness, every per-repo check of the per-step action,
 		// in its own order. Failure: the item drops with the reason, the repo's chain (of
 		// this scrub) halts batch-refused with its ready items dropped everywhere, and
@@ -2677,9 +2681,12 @@ export class ScrubService implements ScrubVerbs {
 				// spread below preserves it.
 				this.store.write({ ...state, grants, scrubs });
 			});
-			throw new ScrubRefusal(`${why} The item is dropped and its chain is halted batch-refused; the rest of the batch carries on.`, {
-				scrub: context
-			});
+			throw new ScrubRefusal(
+				`${cleanHaltText(why, Infinity)} The item is dropped and its chain is halted batch-refused; the rest of the batch carries on.`,
+				{
+					scrub: context
+				}
+			);
 		};
 		if (chain && this.isHalted(chain)) return await bucket4(`the chain at ${item.name} is halted: ${this.haltReason(chain)}`);
 		// A read that fails before the CAS leaves the item ready: the refusal says so.
@@ -2882,7 +2889,7 @@ export class ScrubService implements ScrubVerbs {
 		} catch (err) {
 			// The step failed after the CAS: a drawn item stays drawn with the outcome recorded
 			// (never dropped), and the per-step action's own rules govern the ground.
-			const reason = errMessage(err).slice(0, 200);
+			const reason = cleanHaltText(errMessage(err), 200);
 			await this.store
 				.run(() => {
 					const state = this.mustRead();
@@ -3445,7 +3452,7 @@ export class ScrubService implements ScrubVerbs {
 				session: g.session,
 				expiresAt: g.expiresAt,
 				revoked: g.revoked ?? null,
-				items: g.items.map((i) => ({ name: i.name, id: i.id, status: i.status, reason: i.reason ?? null }))
+				items: g.items.map(itemView)
 			}));
 		if (!r) return { result: { reservation: null, grants }, audit: { action: "pending" } };
 		const now = this.effectiveNow(state);
@@ -3529,7 +3536,7 @@ export class ScrubService implements ScrubVerbs {
 				session: g.session,
 				expiresAt: g.expiresAt,
 				revoked: g.revoked ?? null,
-				items: g.items.map((i) => ({ name: i.name, id: i.id, status: i.status, reason: i.reason ?? null }))
+				items: g.items.map(itemView)
 			}));
 		const marker = this.markers.status();
 		return { chains, grants, ...(marker ? { marker } : {}) };
@@ -3555,7 +3562,7 @@ export class ScrubService implements ScrubVerbs {
 	} {
 		const halts = [chain.halt, ...(chain.haltMore ?? [])]
 			.filter((h): h is HaltRecord => h !== null && h !== undefined)
-			.map((h) => ({ kind: h.kind, reason: maskTokens(h.reason) }));
+			.map((h) => ({ kind: h.kind, reason: cleanHaltText(h.reason) }));
 		// A `pending:` record is normal during a transfer and is settled by the next
 		// issue_transfer_out or abort; it is not a halt, so it is reported apart from `halts`.
 		const pending = Object.entries(chain.movedOut)
@@ -4199,11 +4206,12 @@ export class ScrubService implements ScrubVerbs {
 	 * Every caller checks isHalted first, so one of the two is present; the fallback text
 	 * only covers a race between the check and this read. */
 	private haltReason(chain: ChainRecord): string {
-		return chain.halt?.reason ?? chain.haltMore?.[0]?.reason ?? "the chain is halted (no reason recorded)";
+		return cleanHaltText(chain.halt?.reason ?? chain.haltMore?.[0]?.reason ?? "the chain is halted (no reason recorded)");
 	}
 
 	/** M1: a halt lands on the primary slot first; later ones accumulate in haltMore. */
-	private applyHalt(c: ChainRecord, halt: HaltRecord): ChainRecord {
+	private applyHalt(c: ChainRecord, raw: HaltRecord): ChainRecord {
+		const halt = { ...raw, reason: cleanHaltText(raw.reason) };
 		return c.halt === null ? { ...c, halt } : { ...c, haltMore: [...(c.haltMore ?? []), halt] };
 	}
 
@@ -6473,7 +6481,7 @@ export class ScrubService implements ScrubVerbs {
 				caller,
 				action,
 				context,
-				`the repo at ${chain.oldName} (id ${newId}) is created and proven, but its quieting failed (${errMessage(err)})`,
+				`the repo at ${chain.oldName} (id ${newId}) is created and proven, but its quieting failed (${cleanHaltText(errMessage(err), UPSTREAM_LIMIT)})`,
 				"create-quieting",
 				cas, // the call's own expectation, in either form (round-8 X12: nothing dead)
 				{ proofId, newId }
@@ -6682,7 +6690,7 @@ export class ScrubService implements ScrubVerbs {
 			label === "create-quieting"
 				? `the repo at ${scope.chain.oldName} is the broker's own proven repo — nothing to delete; the recovery is root's "sudo gh-broker scrub resume ${scope.chain.oldName} --after-squat" (it clears the halt; the next repo_create re-runs the quieting)`
 				: `the chain is halted; once a human has removed the repo at the name, the recovery is root's "sudo gh-broker scrub resume ${scope.chain.oldName} --after-squat"`;
-		return new ScrubRefusal(`${why} (${label}). ${recovery}`, { scrub: context });
+		return new ScrubRefusal(`${cleanHaltText(why, Infinity)} (${label}). ${recovery}`, { scrub: context });
 	}
 
 	/**
