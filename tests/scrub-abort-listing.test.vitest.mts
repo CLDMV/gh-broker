@@ -18,6 +18,7 @@
  */
 
 import { describe, it, expect, vi, afterAll } from "vitest";
+import { pendingAt } from "../src/scrub/reservations.ts";
 import type { ChainRecord } from "../src/scrub/types.ts";
 import { T0, actionArgs, chain, cleanRestoreDirs, iso, restoreHarness, scrubFixture } from "./helpers/scrub-restore-harness.mts";
 
@@ -36,6 +37,8 @@ type Listed = { nodeId: string; number: number; from: Array<number | null> };
 const out = (originalNumber: number) => ({ originalNumber, resolution: "in-holding" as const, createdAt: AT });
 const back = (originalNumber: number, landedNode?: string) =>
 	({ originalNumber, resolution: "returned" as const, createdAt: AT, ...(landedNode ? { landedNode } : {}) }) as Moved[string];
+const noTime = (originalNumber: number, resolution: "in-holding" | "returned" = "in-holding", createdAt?: string) =>
+	({ originalNumber, resolution, ...(createdAt === undefined ? {} : { createdAt }) }) as Moved[string];
 const listed = (nodeId: string, number: number, ...from: Array<number | null>): Listed => ({
 	nodeId,
 	number,
@@ -48,7 +51,8 @@ interface Over {
 	found?: Listed[];
 	node?: (id: string) => Promise<Node>;
 	ended?: Moved;
-	/** Records of an ended chain that only fill the list of recorded nodes: another time, so no rule of this second. */
+	/** The old repo's id on the ended chain; this chain's when not given. */
+	endedOldId?: number;
 	listing?: (createdAt: string) => Listed[];
 }
 
@@ -64,7 +68,15 @@ function setup(over: Over = {}) {
 	});
 	const chains = [moving];
 	if (over.ended)
-		chains.unshift({ ...moving, phase: "aborted", abortedAt: AT, nonce: "nonce-2", oldName: "example-org/other", movedOut: over.ended });
+		chains.unshift({
+			...moving,
+			phase: "aborted",
+			abortedAt: AT,
+			nonce: "nonce-2",
+			oldName: "example-org/other",
+			oldId: over.endedOldId ?? OLD_ID,
+			movedOut: over.ended
+		});
 	const issueNodeById = vi.fn(over.node ?? (async (): Promise<Node> => undefined));
 	const issuesAt = vi.fn(
 		async (_name: string, _id: number, createdAt: string) => over.listing?.(createdAt) ?? over.found ?? [listed("node-new", 31)]
@@ -83,7 +95,37 @@ function setup(over: Over = {}) {
 const two = { "node-1": out(1), "node-2": out(2) };
 const both = ["node-1", "node-2"];
 
+describe("a record that may be of a second", () => {
+	it("counts when it has no time that can be read", () => {
+		const state = scrubFixture([
+			chain({
+				movedOut: {
+					"pending:a": noTime(1),
+					"pending:b": noTime(2, "in-holding", ""),
+					"pending:c": out(3),
+					"pending:d": noTime(4, "in-holding", "2001-01-01T00:00:00Z")
+				}
+			})
+		]);
+		expect(pendingAt(state, AT, [])).toEqual(["pending:a", "pending:b", "pending:c"]);
+	});
+});
+
 describe("an issue GitHub no longer finds, in the old repo's listing", () => {
+	it("is recorded with another of no recorded time when both fit", async () => {
+		const t = setup({
+			movedOut: { "node-1": out(1), "node-2": noTime(2) },
+			retry: both,
+			found: [listed("node-a", 31), listed("node-b", 32)]
+		});
+		await expect(t.abort()).resolves.toMatchObject({ returned: [1, 2], numberAfterReturn: [31, 32], phase: "aborted" });
+	});
+
+	it("isn't held up by a record with no time of another repo's ended chain", async () => {
+		const t = setup({ ended: { "node-9": noTime(9, "returned") }, endedOldId: 99 });
+		await expect(t.abort()).resolves.toMatchObject({ returned: 1, phase: "aborted" });
+	});
+
 	it("is recorded as returned when one issue fits its second", async () => {
 		const t = setup();
 		await expect(t.abort()).resolves.toMatchObject({ returned: 1, numberAfterReturn: 31, phase: "aborted" });
@@ -151,7 +193,7 @@ describe("an issue GitHub no longer finds, in the old repo's listing", () => {
 	});
 
 	it.each<[string, Over, RegExp]>([
-		["one fits for two", { movedOut: two, retry: both }, /#1, #2 .*1 issue.* for 2 record.*1 is missing/],
+		["one fits for two", { movedOut: two, retry: both }, /#1, #2 .*1 issue.* for 2 record.*1 may be missing/],
 		["the only one is another record's", { movedOut: { "node-1": out(1), "node-2": back(2, "node-new") } }, /0 issue.* for 1 record/],
 		["one returned before with no node takes it", { movedOut: { "node-1": out(1), "node-2": back(2) } }, /1 issue.* for 2 record/],
 		["two fit for one", { found: [listed("node-a", 31), listed("node-b", 32)] }, /2 issue.* for 1 record/],
@@ -166,7 +208,16 @@ describe("an issue GitHub no longer finds, in the old repo's listing", () => {
 			/1 issue.* for 2 record/
 		],
 		["its source is hidden", { found: [listed("node-new", 31, null)] }, /source GitHub hides/],
-		["an ended chain has such a record too", { ended: { "node-9": out(9) } }, /a chain that ended/]
+		["an ended chain has such a record too", { ended: { "node-9": out(9) } }, /a chain that ended/],
+		["an ended chain has one returned with no time or node", { ended: { "node-9": noTime(9, "returned") } }, /a chain that ended/],
+		["an ended chain has one with an empty time", { ended: { "node-9": noTime(9, "returned", "") } }, /a chain that ended/],
+		[
+			"one of two lost has no time",
+			{ movedOut: { "node-1": out(1), "node-2": noTime(2) }, retry: both },
+			/#1, #2 .*1 issue.* for 2 record/
+		],
+		["its time is empty", { movedOut: { "node-1": noTime(1, "in-holding", "") } }, /#1 is not found.*no creation time/],
+		["its time can't be read", { movedOut: { "node-1": noTime(1, "in-holding", "soon") } }, /#1 is not found.*no creation time/]
 	])("records nothing when %s", async (_name, over, why) => {
 		const t = setup(over);
 		const before = JSON.stringify(t.stored().movedOut);
