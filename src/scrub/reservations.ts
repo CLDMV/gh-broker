@@ -632,6 +632,8 @@ export function reserveResult(input: {
 	identity: { id: number; fullName: string };
 	budgets?: Record<string, number>;
 	chainPhase?: string;
+	/** A further session's own text, with the chain's original repo id. */
+	further?: { oldId: number; phase: string; matter: string; rest: string[] } | undefined;
 	/** scrub.batchGrantSeconds, for the batch grant window's honest rendering. */
 	grantSeconds?: number;
 	/** The environments of one repo, by its id, that will wait for the new repo to be public. */
@@ -684,7 +686,11 @@ export function reserveResult(input: {
 		return { summary, detail };
 	}
 	const kind = reservation.kind.toUpperCase();
-	const line1 = `SCRUB ${kind} ${identity.fullName} (id ${identity.id}) — reservation ${reservation.id} — session ${reservation.session} (self-reported), connection ${shortConnection(reservation.connectionId)}`;
+	const who = `reservation ${reservation.id} — session ${reservation.session} (self-reported), connection ${shortConnection(reservation.connectionId)}`;
+	const further = input.further;
+	const line1 = further
+		? `SCRUB OPEN, further session: ${identity.fullName} (original id ${further.oldId}), now at "${further.phase}" — ${who}`
+		: `SCRUB ${kind} ${identity.fullName} (id ${identity.id}) — ${who}`;
 	const openLine = reservation.kind === "open" ? " point of no return: the first issue transfer out. Abort renumbers returned issues." : "";
 	const acked =
 		reservation.kind === "npm_ack"
@@ -717,5 +723,9 @@ export function reserveResult(input: {
 		reservation.kind === "delete"
 			? [rootProvenance(reservation.npmProvenance, reservation.npm?.note), ROOT_ONLY, ...(off ? [discussionsLine(off)] : [])]
 			: [];
-	return { summary: [line1, line2, line3, ...deletion], detail };
+	// A further session's text says where the scrub stands instead of what deleting the repo loses.
+	const summary = further
+		? [line1, further.matter, `${line3.slice(0, -1)}, and only after reading the lines below.`, ...further.rest]
+		: [line1, line2, line3];
+	return { summary: [...summary, ...deletion], detail };
 }

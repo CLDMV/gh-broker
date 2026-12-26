@@ -232,6 +232,8 @@ The agent does the driving; three things stay with the user:
 2. **Give ONE code from the SCRUB authenticator entry**, only in reply to the call that asked for it, before the expiry the result shows. Each code is single-use and bound to that one reservation; a code from the main broker entry is refused. For a batch, read the whole numbered list first: one code approves the step for every repository on it, deletes included. If the numbers don't run from 1 to the count in the `END OF LIST` line, don't give a code.
 3. **Work the `manual.md` checklist** after the chain finishes (see below).
 
+The `reserve` result for a further session of a scrub under way says where the scrub stands, then what this session can do now and later with the budgets asked for, what it can delete, which workflows it can start, and what is at the repo's name. It can name a step that won't happen, never leave out one that can.
+
 ### What happens to the code
 
 The call that uses a code does its checks first and checks the code last. Everything that can be read from the saved state is checked before the code: the reservation's expiry, its kind, the agent, the connection, the session name and the token, and the chain (its phase, halts and unresolved transfers). Then the reservation is saved as used, and only after that is the code checked. The state is then read again and the action's own checks run once more, so a halt or a change by root that landed while the code was checked is seen instead of being written over. A refusal before the code costs nothing, and the reservation stays unless the refusal voids it. A refusal after the code says that the code was used, and its audit row carries the code's result.
