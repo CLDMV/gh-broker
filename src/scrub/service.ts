@@ -422,14 +422,28 @@ function hasSecret(hook: Record<string, unknown>): boolean {
 }
 
 /** Who may waive what, for restore_waive and for root's waive: why this caller may not waive the item, or undefined. */
-export function waiveRefusal(chain: ChainRecord, kind: string, item: string, by: "agent" | "root"): string | undefined {
+export function waiveRefusal(
+	chain: ChainRecord,
+	kind: string,
+	item: string,
+	by: "agent" | "root",
+	/** What GitHub says of the repo now. A caller that words the way for a repo that stays private leaves it out. */
+	repo: RepoPrivacy = "private"
+): string | undefined {
 	const what = `"${item}" under ${kind}`;
 	const run = `"${waiveWords(chain, kind, item)} --reason <text>"`;
 	if (item === "actions:off") return `${what} can't be waived: it records that Actions could not be switched back off`;
 	if (by === "agent" && kind === "environments" && protectedEnvironments(chain).includes(item))
 		return `"${item}" is a protected environment (the snapshot's protection rules are access control) — waiving it needs ROOT: ${run}`;
 	// A restored environment of a repo that was public has no protection while the repo is private: root may give it up.
-	if (by === "root" && kind === "environments" && restoredAndWaiting(chain, item)) return undefined;
+	if (by === "root" && waiveNeedsPrivacy(chain, kind, item)) {
+		// Giving up is for a repo that stays private: a public one can simply have it restored.
+		if (repo === "public")
+			return `${what} is not root-waivable: ${chain.oldName} is public again, so it can be restored: have the agent run settings_restore for environments`;
+		if (repo === "unknown")
+			return `${what} is not root-waivable yet: whether ${chain.oldName} is private could not be read. Read again: run the command once more`;
+		if (restoredAndWaiting(chain, item)) return undefined;
+	}
 	const seen = lastFailure(chain, kind, item);
 	if (!seen)
 		return by === "root"
@@ -476,6 +490,23 @@ const UNDONE: Record<string, string> = {
 	secret_access: "The repo can't use it until someone adds the repo to it."
 };
 
+export type RepoPrivacy = "private" | "public" | "unknown";
+
+/** Whether {@link waiveRefusal} has to be told what the repo is now. */
+export function waiveNeedsPrivacy(chain: ChainRecord, kind: string, item: string): boolean {
+	return kind === "environments" && givenUpForPrivate(chain, item);
+}
+
+/** What happens to a given up item if the repo becomes public after all. */
+function ifPublicLater(chain: ChainRecord, item: string): string {
+	if (restoredAndWaiting(chain, item))
+		return "GitHub ignores its protection there; if the repo becomes public later, its protection counts again.";
+	const byHand = `If the repo becomes public later, set it up by hand: https://github.com/${chain.oldName}/settings/environments.`;
+	// A part's name has a "/" behind the environment's; the restore still sends those.
+	if (!waitingEnvironments(chain).includes(item)) return byHand;
+	return `GitHub ignores or refuses the protection there, and a workflow that names a missing environment creates it without protection. ${byHand} settings_restore leaves it alone.`;
+}
+
 /** Whether `item` is a restored environment whose protection waits for the repo to be public. */
 function restoredAndWaiting(chain: ChainRecord, item: string): boolean {
 	return (chain.restoreKinds.environments ?? []).includes(item) && waitingEnvironments(chain).includes(item);
@@ -503,7 +534,7 @@ function givenUpItems(chain: ChainRecord): string[] {
 export function staysUndone(chain: ChainRecord, kind: string, item: string): string | undefined {
 	if (!ACCESS_KINDS.includes(kind) && kind !== "actions" && kind !== "secret_access") return undefined;
 	if (kind === "environments" && givenUpForPrivate(chain, item))
-		return `waived ${kind} "${item}" on ${chain.oldName}: given up because the repo stays private. GitHub ignores or refuses the protection there, and a workflow that names a missing environment creates it without protection.`;
+		return `waived ${kind} "${item}" on ${chain.oldName}: given up because the repo stays private. ${ifPublicLater(chain, item)}`;
 	const left = UNDONE[kind] ?? "It stays unset until someone sets it.";
 	return `waived ${kind} "${item}" on ${chain.oldName} (last failure: ${lastFailure(chain, kind, item)?.status}). ${left}`;
 }
