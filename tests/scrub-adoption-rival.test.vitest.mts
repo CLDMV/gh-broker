@@ -168,4 +168,17 @@ describe("the broker's own adoption", () => {
 		await expect(a.run()).rejects.toThrow(/node-77 was recorded/);
 		expect(a.stored()["pending:node-1"]).toBeDefined();
 	});
+
+	it("saves nothing when the record was settled while its issue was looked for", async () => {
+		const a = adopting({ "pending:node-1": pending(1) }, [listed("node-77")]);
+		const search = a.h.github.findTransferredIssue;
+		a.h.github.findTransferredIssue = async (...args) => {
+			const state = a.h.readState();
+			delete state.scrubs["scrub-1"]!.chains[0]!.movedOut["pending:node-1"];
+			a.h.store.write(state);
+			return search(...args);
+		};
+		await expect(a.run()).rejects.toThrow(/settled while the adoption ran/);
+		expect(a.stored()).toEqual({});
+	});
 });
