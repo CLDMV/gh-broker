@@ -796,8 +796,13 @@ export function reserveResult(input: {
 		reservation.kind === "npm_ack"
 			? `npm packages acknowledged (${reservation.packages.length}): ${packageList(reservation.packages)}. `
 			: "";
+	// A further session of a repo still to be deleted isn't refused for stops it couldn't read.
+	const unchecked =
+		reservation.kind === "open" && reservation.continuation && reservation.destructionSet.gap && identity.id === reservation.repoId
+			? " Whether it is archived, its object format and its immutable releases couldn't be read now; the delete checks again."
+			: "";
 	const waiting = reservation.kind === "delete" ? waitingSentence(input.waits?.(identity.id) ?? []) : "";
-	const line2 = `${acked}${destructionSummary(reservation.destructionSet)}${openLine}${waiting}`;
+	const line2 = `${acked}${destructionSummary(reservation.destructionSet)}${unchecked}${openLine}${waiting}`;
 	const line3 = `Give ONE code from the gh-broker SCRUB authenticator entry, only in reply to this call, before ${pacificStamp(reservation.expiresAt)}.`;
 	detail.repo = identity.fullName;
 	detail.repoId = identity.id;
