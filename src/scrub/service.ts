@@ -595,8 +595,15 @@ export function restartRefusal(chain: ChainRecord): string | undefined {
 		Object.values(chain.movedOut).some((m) => ["transferred-back", "rebuilt-pending", "rebuilt"].includes(m.resolution)) ||
 		Object.keys(chain.rebuilt).length > 0 ||
 		halts.some((h) => h.kind === "shift" && h.intent !== "placeholder");
-	if (!back && chain.claim?.intent === "transfer-back")
-		return `an issue_transfer_back for #${chain.claim.number} got no answer, so that issue may have gone into the repo that is gone. If it is still in the holding repo, run "sudo gh-broker scrub resolve ${chain.oldName} claim" and then this again; if not, retire the chain: sudo gh-broker scrub retire ${chain.oldName}`;
+	if (!back && chain.claim?.intent === "transfer-back") {
+		const number = chain.claim.number - chain.offset;
+		const node = issuesInHolding(chain).find(([key, m]) => m.originalNumber === number && !key.startsWith("pending:"))?.[0];
+		const lost =
+			node === undefined
+				? ""
+				: ` If it isn't there: if it was deleted, run "sudo gh-broker scrub resolve ${shellQuote(chain.oldName)} ${shellQuote(node)} --gone --reason <text>" and then this again; if it is in another repo, move it into the holding repo on GitHub and then do the same as for one that is there.`;
+		return `an issue_transfer_back for #${chain.claim.number} got no answer, so that issue may have gone into the repo that is gone. If it is still in the holding repo, run "sudo gh-broker scrub resolve ${chain.oldName} claim" and then this again; if not, retire the chain: sudo gh-broker scrub retire ${chain.oldName}.${lost}`;
+	}
 	if (back)
 		return `the recreated repo at ${chain.oldName} had issues moved back or rebuilt in it, and they went with it — restore the repo on GitHub, or retire the chain: sudo gh-broker scrub retire ${chain.oldName}`;
 	const numbers = halts.find((h) => HALT_WAYS[h.kind] === "--accept-shift");
@@ -10041,7 +10048,7 @@ export class ScrubService implements ScrubVerbs {
 				return { result: { deleted: node, recovered: true, phase }, audit: context };
 			}
 			throw new ScrubRefusal(
-				`the original (node ${node}) is gone from holding and not archived — nothing to delete. An archive an older version wrote does not count as proof (show-archive prints it): a scrub that was mid-walk during an upgrade has to be retired`,
+				`the original (node ${node}) is gone from holding and not archived — nothing to delete. An archive an older version wrote does not count as proof (show-archive prints it): a scrub that was mid-walk during an upgrade has to be retired, or, if the issue is lost, have root record that: sudo gh-broker scrub resolve ${shellQuote(scope.chain.oldName)} ${shellQuote(node)} --gone --reason <text>`,
 				{ scrub: context }
 			);
 		}
