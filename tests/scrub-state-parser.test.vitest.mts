@@ -227,8 +227,20 @@ describe("a state file that can't be read right now", () => {
 		expect(readScrubFile(path).state.cooldownUntilMs).toBe(99);
 	});
 
-	it("leaves scrub unavailable at start, so no grant from before is used", async () => {
-		const path = saved(file());
+	it("leaves scrub up at start, and the first call that reads ends the grants from before", async () => {
+		const grant = {
+			grantId: "grant-1",
+			step: "delete",
+			scrubId: "scrub-1",
+			session: "sess-1",
+			connectionId: "c1a2b3c4d5e6f7a8",
+			tokenHash: "hash",
+			createdAt: AT,
+			expiresAt: "2030-01-01T00:00:00.000Z",
+			agent: "repo",
+			items: []
+		};
+		const path = saved({ ...file(), grants: [grant] });
 		fault.read = path;
 		const config = {
 			scrub: {
@@ -244,8 +256,9 @@ describe("a state file that can't be read right now", () => {
 		const wiring = await createScrub(config as never, secrets as never, (async () => 1) as never, {
 			resolveLogin: async () => "repo-scrub"
 		});
-		expect(wiring.service).toBeUndefined();
-		expect(wiring.problem()).toContain("could not be read just now (EIO)");
+		await wiring.settleIds();
+		await wiring.service!.handle({ action: "session_status" }, { user: "repo" });
+		expect(readScrubFile(path).state.grants[0]!.revoked).toBe("connection");
 	});
 });
 
