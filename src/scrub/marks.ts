@@ -37,13 +37,21 @@ export const sameMilestone = (milestone: { title: string; due_on?: unknown }, ro
 
 const dated = (due: unknown): string => day(due) ?? "no due date";
 
-/** What of an issue's marks the other repository lacks, in words, naming one that is there under another spelling or date. */
-export function lackedMarks(marks: IssueMarks, labels: readonly unknown[], milestones: readonly unknown[]): string[] {
+/** What of an issue's marks the other repository `where` lacks, in words, naming one that is there under another spelling or
+ * date. `byHand` is set when all of it is labels in another case, which only a rename there gets past. */
+export function lackedMarks(
+	marks: IssueMarks,
+	labels: readonly unknown[],
+	milestones: readonly unknown[],
+	where: string
+): { lacked: string[]; byHand: boolean } {
+	let renames = 0;
 	const lacked = marks.labels
 		.filter((name) => !labels.some((row) => isRecord(row) && row.name === name))
 		.map((name) => {
 			const near = labels.filter(isRecord).find((row) => sameName(name, row.name));
-			const there = near ? ` (there as "${escapeText(String(near.name))}": rename it to "${escapeText(name)}")` : "";
+			if (near) renames++;
+			const there = near ? ` (there as "${escapeText(String(near.name))}": rename it by hand in ${where} to "${escapeText(name)}")` : "";
 			return `label "${escapeText(name)}"${there}`;
 		});
 	const { milestone } = marks;
@@ -52,7 +60,7 @@ export function lackedMarks(marks: IssueMarks, labels: readonly unknown[], miles
 		const there = near ? ` (there is "${escapeText(String(near.title))}" (${dated(near.due_on)}): give it this name and date)` : "";
 		lacked.push(`milestone "${escapeText(milestone.title)}" (${dated(milestone.due_on)})${there}`);
 	}
-	return lacked;
+	return { lacked, byHand: renames > 0 && renames === lacked.length };
 }
 
 /** The number of a holding milestone that may be given another date: no issue uses it, open or closed, and no chain
