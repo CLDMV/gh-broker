@@ -19,12 +19,39 @@
  */
 
 import { describe, it, expect, afterAll, vi } from "vitest";
-import { renameSync, symlinkSync, unlinkSync } from "node:fs";
-import { harness, cleanHarnessDirs, chainFixture, iso, T0 } from "./scrub-batch-harness.mjs";
-import { ScrubService } from "../src/scrub/service.ts";
-import { writeScrubFile } from "../src/cli/scrub.ts";
-import { hashToken } from "../src/scrub/reservations.ts";
+import { readFileSync, renameSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import type { ScrubState } from "../src/scrub/types.ts";
+
+/** One failed read of `read`, and what runs just before the next lock is asked for. */
+const fault = vi.hoisted(() => ({ read: null as string | null, code: "EIO", lock: undefined as (() => void) | undefined }));
+
+vi.mock("node:fs", async (importOriginal) => {
+	const real = await importOriginal<typeof import("node:fs")>();
+	const readFileSync = ((path: any, ...rest: any[]): any => {
+		if (fault.read !== null && String(path) === fault.read) {
+			fault.read = null;
+			throw Object.assign(new Error(`${fault.code}: failed`), { code: fault.code });
+		}
+		return (real.readFileSync as any)(path, ...rest);
+	}) as typeof real.readFileSync;
+	return { ...real, readFileSync, default: { ...real, readFileSync } };
+});
+
+vi.mock("../src/lock.ts", async (importOriginal) => {
+	const real = await importOriginal<typeof import("../src/lock.ts")>();
+	const withLock: typeof real.withLock = (path, wait, work) => {
+		const first = fault.lock;
+		fault.lock = undefined;
+		first?.();
+		return real.withLock(path, wait, work);
+	};
+	return { ...real, withLock };
+});
+
+const { harness, cleanHarnessDirs, chainFixture, iso, T0 } = await import("./scrub-batch-harness.mjs");
+const { ScrubService } = await import("../src/scrub/service.ts");
+const { writeScrubFile } = await import("../src/cli/scrub.ts");
+const { hashToken } = await import("../src/scrub/reservations.ts");
 
 afterAll(() => cleanHarnessDirs());
 
@@ -354,5 +381,49 @@ describe("a state file root wrote between GitHub's answer and the save", () => {
 		expect(said).not.toContain("not recorded");
 		expect(h.readState().scrubs["scrub-1"]!.chains[0]!.halt).toBeTruthy();
 		expect(h.readState().grants[0]!.revoked).toBe("halt");
+	});
+
+	/** A dispatch whose answer is followed by `then`, before the daemon saves it. */
+	const dispatched = (then: (h: Harness) => void) => {
+		const set = dispatch.begin();
+		fn((set.h.github as unknown as Record<string, unknown>).dispatchWorkflow).mockImplementation(async () => {
+			then(set.h);
+			return { runId: 9 };
+		});
+		return set;
+	};
+	/** The file changes, so it is read again, and that read fails once. */
+	const readFails = (code: string) => (h: Harness) => {
+		writeFileSync(h.statePath, `${readFileSync(h.statePath, "utf8")}\n`);
+		Object.assign(fault, { read: h.statePath, code });
+	};
+
+	it("names the run of a dispatch that a disk error left unrecorded, and tries once only", async () => {
+		const { h, run } = dispatched(readFails("EIO"));
+		const said = await run().then(
+			() => "ran",
+			(err: Error) => err.message
+		);
+		expect(said).toContain("This call's result was not saved.");
+		expect(said).not.toContain("is not recorded");
+		expect(said).toMatch(/The workflow was started \(run 9\): don't send it again just for the record\.$/);
+		expect(h.readState().scrubs["scrub-1"]!.chains[0]!.dispatches ?? []).toEqual([]);
+	});
+
+	it("reads again when the file was gone between the look and the read", async () => {
+		const { h, run } = dispatched(readFails("ENOENT"));
+		await expect(run()).resolves.toBeDefined();
+		dispatch.saved(h.readState().scrubs["scrub-1"]!.chains[0]!);
+	});
+
+	it("reads the second time under the lock, after the writer that has it", async () => {
+		const away = (path: string): string => `${path}.moved.bak`;
+		const { h, run } = dispatched((h) => {
+			renameSync(h.statePath, away(h.statePath));
+			// The other writer holds the lock until it is done: the file is back when the lock is asked for.
+			fault.lock = () => renameSync(away(h.statePath), h.statePath);
+		});
+		await expect(run()).resolves.toBeDefined();
+		dispatch.saved(h.readState().scrubs["scrub-1"]!.chains[0]!);
 	});
 });
