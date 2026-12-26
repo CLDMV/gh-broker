@@ -181,6 +181,10 @@ export function ensureStoreDirs(path: string, owner?: { uid: number; gid: number
 /** The locks this process holds, so a step taken under one doesn't wait for its own. */
 const held = new Map<string, LockHandle>();
 
+/** A save refused with nothing written, because the file changed or the lock was busy: worth one more try. */
+class SaveRefused extends Error {}
+export const saveRefused = (err: unknown): boolean => err instanceof SaveRefused || (err instanceof Error && saveRefused(err.cause));
+
 /** A lock the work didn't get: somebody may hold it, or none can be made. */
 export type LockRefusal = Extract<LockResult<never>, { busy: true }>;
 
@@ -193,7 +197,11 @@ export function lockedState<T>(
 	path: string,
 	wait: number,
 	work: (lock: LockHandle) => T,
-	refused = (r: LockRefusal): Error => new Error(`the scrub state could not be saved: ${heldText(path, r.holder, r.lockFile, r.error)}`)
+	refused = (r: LockRefusal): Error => {
+		const why = `the scrub state could not be saved: ${heldText(path, r.holder, r.lockFile, r.error)}`;
+		// Only a held lock is another writer's doing; one that can't be made is not.
+		return r.error === undefined ? new SaveRefused(why) : new Error(why);
+	}
 ): T {
 	const mine = held.get(path);
 	if (mine) return work(mine);
@@ -410,7 +418,7 @@ export class ScrubStore {
 	private requireUnchanged(): void {
 		if (signature(this.path) === this.sig) return;
 		this.cached = undefined;
-		throw new Error(
+		throw new SaveRefused(
 			`scrub state at ${this.path} changed since it was last read (a reset or import landed); nothing was written, re-read and retry`
 		);
 	}
