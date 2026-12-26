@@ -20,7 +20,7 @@
 
 import { describe, it, expect, vi, afterAll } from "vitest";
 import type { ChainRecord } from "../src/scrub/types.ts";
-import { actionArgs, chain, cleanRestoreDirs, restoreHarness, scrubFixture } from "./helpers/scrub-restore-harness.mts";
+import { T0, actionArgs, chain, cleanRestoreDirs, iso, restoreHarness, scrubFixture } from "./helpers/scrub-restore-harness.mts";
 import * as walk from "./helpers/scrub-advance-harness.mts";
 import { harness as batchHarness, cleanHarnessDirs } from "./scrub-batch-harness.mts";
 
@@ -218,6 +218,57 @@ describe("the approval of an open", () => {
 			continuation: true
 		})) as { summary: string[] };
 		expect(out.summary[1]).toContain(`${after}${PUBLIC}`);
+	});
+});
+
+describe("when a further session's text says the repo is public", () => {
+	const summary = async (t: ReturnType<typeof setup>): Promise<string[]> =>
+		(
+			(await t.h.call({
+				action: "reserve",
+				kind: "open",
+				owner: "example-org",
+				repo: "repo",
+				scrubId: "scrub-1",
+				session: "sess-1",
+				budgets: { abortTransfers: 10 },
+				continuation: true
+			})) as { summary: string[] }
+		).summary;
+
+	it("says nothing about another repo at the name", async () => {
+		const t = setup({ movedOut: movedOut(2) }, { id: 99, private: false });
+		expect((await summary(t)).join(" ")).not.toContain("This repo is public");
+	});
+
+	it("says it beside a batch approval that covers the delete", async () => {
+		const t = setup({ movedOut: movedOut(2) });
+		const state = t.h.readState();
+		state.grants = [
+			{
+				grantId: "g1",
+				step: "delete",
+				scrubId: "scrub-1",
+				session: "sess-1",
+				connectionId: "c9",
+				tokenHash: state.scrubs["scrub-1"]!.tokenHash,
+				createdAt: iso(T0),
+				expiresAt: iso(T0 + 3_600_000),
+				agent: "repo",
+				items: [{ id: 11, name: REPO, status: "ready", destructionSet: NOTHING }]
+			} as never
+		];
+		t.h.store.write(state);
+		const line = (await summary(t))[1]!;
+		expect(line).toContain("with no further code");
+		expect(line.endsWith(PUBLIC)).toBe(true);
+	});
+
+	it("says it after a delete that got no answer", async () => {
+		const t = setup({ movedOut: movedOut(2), delete: { attempted: iso(T0), confirmed: null } });
+		const line = (await summary(t))[1]!;
+		expect(line).toContain("delete was sent and is not confirmed");
+		expect(line.endsWith(PUBLIC)).toBe(true);
 	});
 });
 
