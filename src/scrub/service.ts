@@ -59,12 +59,12 @@ import {
 	type ScrubState,
 	type SessionRecord,
 	type HaltRecord,
-	type PullState,
 	type PullsWord,
 	SNAPSHOT_FORMAT,
 	asRecord,
 	asRecords
 } from "./types.ts";
+import type { PullState } from "../core/verbs/scrub/snapshot.ts";
 import { crashPoint } from "./crash.ts";
 import type { RepoIdentity } from "../core/verbs/scrub/repo-id.ts";
 import type { HoldingMarker } from "../core/verbs/scrub/holding-lock.ts";
@@ -106,6 +106,9 @@ import {
 	type ScrubLimits,
 	walkComplete,
 	noticeText,
+	noticesToMake,
+	plannedWrites,
+	standIn,
 	numberKind,
 	openNotices,
 	pullListRefusal,
@@ -486,7 +489,7 @@ export function restartRefusal(chain: ChainRecord): string | undefined {
 	const back =
 		Object.values(chain.movedOut).some((m) => ["transferred-back", "rebuilt-pending", "rebuilt"].includes(m.resolution)) ||
 		Object.keys(chain.rebuilt).length > 0 ||
-		halts.some((h) => h.kind === "shift" && h.intent !== "placeholder" && h.intent !== "pull");
+		halts.some((h) => h.kind === "shift" && !standIn(h.intent));
 	if (!back && chain.claim?.intent === "transfer-back")
 		return `an issue_transfer_back for #${chain.claim.number} got no answer, so that issue may have gone into the repo that is gone. If it is still in the holding repo, run "sudo gh-broker scrub resolve ${chain.oldName} claim" and then this again; if not, retire the chain: sudo gh-broker scrub retire ${chain.oldName}`;
 	if (back)
@@ -1297,7 +1300,8 @@ export class ScrubService implements ScrubVerbs {
 			// the FIXED waits and the MARGIN included. A session with no declared writes
 			// needs no share; a plan whose pacing or fixed waits alone exceed the budget
 			// fits no share at all.
-			const budgetSum = Object.values(budgets).reduce((a, b) => a + b, 0);
+			const notices = noticesToMake(chain, destruction?.pullRequests);
+			const budgetSum = plannedWrites(budgets, notices);
 			const fixedWaits =
 				remainingReservations(chain, sizingLive) * (this.limits.cooldownSeconds + this.limits.reservationSeconds + 30) +
 				this.limits.onboardingAllowanceSeconds;
@@ -1316,7 +1320,7 @@ export class ScrubService implements ScrubVerbs {
 						: "the chain's remaining reservations and the margin already exceed maxSeconds — no share can fit; finish or retire a chain, or have root raise maxSeconds",
 					{ scrub: { action: "reserve" } }
 				);
-			const length = sessionLengthSeconds(budgets, remainingReservations(chain, sizingLive), share, this.limits);
+			const length = sessionLengthSeconds(budgets, remainingReservations(chain, sizingLive), share, this.limits, notices);
 			const createdAt = nextStepBoundary(now);
 			const connection = caller.connection;
 			if (!connection)
@@ -2177,7 +2181,8 @@ export class ScrubService implements ScrubVerbs {
 						{ scrub: { action: "reserve" } }
 					);
 				shareEstimate = share;
-				lengthEstimate = sessionLengthSeconds(entry.budgets, remainingReservations(undefined), share, this.limits);
+				const notices = noticesToMake(undefined, destruction?.pullRequests);
+				lengthEstimate = sessionLengthSeconds(entry.budgets, remainingReservations(undefined), share, this.limits, notices);
 			}
 			payloads.push({
 				id: identity.id,
@@ -3171,7 +3176,8 @@ export class ScrubService implements ScrubVerbs {
 		const share = globalShare(this.limits.hourlyWriteCap, live, 0);
 		if (share === undefined)
 			throw new ScrubRefusal("the broker's hourly write cap cannot give the draw's session a floor", { scrub: context });
-		const length = sessionLengthSeconds(item.budgets ?? {}, 0, share, this.limits);
+		const notices = noticesToMake(undefined, item.destructionSet.pullRequests);
+		const length = sessionLengthSeconds(item.budgets ?? {}, 0, share, this.limits, notices);
 		// The section: the chain creation, the lock acquire, the session record.
 		const section = await this.store.run(() => {
 			const state = this.mustRead();
@@ -9678,6 +9684,8 @@ export class ScrubService implements ScrubVerbs {
 		if (!notice) throw new ScrubRefusal(`number ${original} holds no notice of this chain`, { scrub: context });
 		let number = notice.number;
 		let gone = false;
+		// What this call itself spent. The notice it just made spent its one op on the create, which happened.
+		let spent: SessionRecord | undefined;
 		if (!made) {
 			const newId = this.requireCreateDone(scope, context);
 			await this.requireNewIdentity(scope, action, context);
@@ -9696,13 +9704,14 @@ export class ScrubService implements ScrubVerbs {
 					);
 				gone = true;
 			}
-			await this.spendInAction(scope, caller, action, context, tokenHash, "placeholders");
+			spent = await this.spendInAction(scope, caller, action, context, tokenHash, "placeholders");
 		}
 		if (!gone) {
 			await this.pacer.acquire();
 			try {
 				await this.gh.setIssueState(scope.chain.oldName, number, "closed");
 			} catch (err) {
+				if (spent && this.isRefundable(err)) await this.refundBudget(scope, spent, "placeholders");
 				const next = `the notice for pull request ${original} is made but still open (${errMessage(err)}) — call placeholder_create with kind "pull" again`;
 				return { result: { notice: original, closed: false, next }, audit: context };
 			}

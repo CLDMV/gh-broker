@@ -26,10 +26,10 @@ import { harness, chainFixture, grantFixture, cleanHarnessDirs, READ_SET, T0, is
 import { scrubCommand, writeScrubFile } from "../src/cli/scrub.ts";
 import { readScrubFile } from "../src/scrub/store.ts";
 import { numberKind, noticeText, walkBound } from "../src/scrub/reservations.ts";
-import { pullState } from "../src/core/verbs/scrub/snapshot.ts";
+import { pullState, type PullState } from "../src/core/verbs/scrub/snapshot.ts";
 import { scrubGithub } from "../src/scrub/github.ts";
 import { ACTIONS } from "../src/scrub/phases.ts";
-import type { ChainRecord, PullState } from "../src/scrub/types.ts";
+import type { ChainRecord } from "../src/scrub/types.ts";
 
 type Harness = ReturnType<typeof harness>;
 type Mock = ReturnType<typeof vi.fn>;
