@@ -31,6 +31,13 @@ export function isRecordArray(value: unknown): value is Array<Record<string, unk
 	return Array.isArray(value) && value.every((item) => isRecord(item));
 }
 
+/** A time as its whole second; one that can't be read throws. */
+export function secondOf(time: string, what: string): number {
+	const ms = Date.parse(time);
+	if (Number.isNaN(ms)) throw new Error(`${what} (${JSON.stringify(time)}) is not a time`);
+	return Math.floor(ms / 1000);
+}
+
 /** An unknown throw value's message, without ever casting it. */
 export function errMessage(err: unknown): string {
 	if (err instanceof Error) return err.message;

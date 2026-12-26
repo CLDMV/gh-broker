@@ -105,7 +105,9 @@ import {
 	walkComplete,
 	ackCovers,
 	packagesLeftOut,
-	chainOver
+	chainOver,
+	pendingAt,
+	recordedNodes
 } from "./reservations.ts";
 import { PACKAGE_NAME_MAX } from "../core/verbs/npm-registry.ts";
 import { answerStatus, errMessage, errStatus, isRecord, isRecordArray } from "./narrow.ts";
@@ -4737,7 +4739,9 @@ export class ScrubService implements ScrubVerbs {
 		if (pendingKeys.length === 0) return;
 		const holdingDatabaseId = this.repoIds()?.holdingId;
 		if (holdingDatabaseId === undefined) throw new Error("the holding repo's id is not resolved — the adoption cannot run");
-		const settled: Array<{ from: string; to?: string; drop?: boolean; record: ChainRecord["movedOut"][string] }> = [];
+		const settled: Array<{ from: string; to?: string; searched?: boolean; record: ChainRecord["movedOut"][string] }> = [];
+		const unfound: Array<[string, ChainRecord["movedOut"][string]]> = [];
+		const context = { action, scrubId: scope.scrub.scrubId, chain: scope.chain.oldName, target: scope.chain.oldName };
 		for (const key of pendingKeys) {
 			const record = scope.chain.movedOut[key];
 			if (!record)
@@ -4761,36 +4765,52 @@ export class ScrubService implements ScrubVerbs {
 					);
 				// A match: the transfer never landed, and the next transfer-out will find
 				// the issue again. Dropping is provably safe here.
-				settled.push({ from: key, drop: true, record });
+				settled.push({ from: key, record });
 				continue;
 			}
 			if (node)
 				throw new ScrubRefusal(
-					`the transfer record for issue #${record.originalNumber} (node ${sourceNodeId}) now lives in repo id ${node.repoDatabaseId} — not the chain's old repo and not holding. The chain is halted until the record resolves; the recovery is root's "sudo gh-broker scrub resolve ${scope.chain.oldName} ${sourceNodeId}"`,
+					`the transfer record for issue #${record.originalNumber} (node ${sourceNodeId}) now lives in repo id ${node.repoDatabaseId} — not the chain's old repo and not holding. The chain is halted until the record resolves: transfer that issue into the holding repo, then run the action again`,
 					{ scrub: { action, scrubId: scope.scrub.scrubId, chain: scope.chain.oldName, target: scope.chain.oldName } }
 				);
-			// The node lookup failed: the fallback event search. Its failures (an ambiguous
-			// match, the page cap, an unreadable holding) halt the chain with the reason.
+			unfound.push([key, record]);
+		}
+		// Only now: a record the lookups settled is no longer a rival for what the search finds.
+		for (const [key, record] of unfound) {
+			const sourceNodeId = key.slice("pending:".length);
+			const recovery = `The chain is halted until the record resolves; the recovery is root's "sudo gh-broker scrub resolve ${scope.chain.oldName} ${sourceNodeId}"`;
+			// The fallback event search. Its failures (an ambiguous match, the page cap, an unreadable holding) halt the
+			// chain with the reason, and so does a match that another unsettled record would fit as well.
 			let found: { nodeId: string; number: number } | undefined;
 			try {
-				found = await this.gh.findTransferredIssue(scope.chain.oldId, record.createdAt ?? "");
+				const leftOut = new Set([...recordedNodes(this.mustRead()), ...settled.flatMap((s) => s.to ?? [])]);
+				found = await this.gh.findTransferredIssue(scope.chain.oldId, record.createdAt ?? "", leftOut);
+				const rivals =
+					found && record.createdAt
+						? pendingAt(this.mustRead(), scope.chain.oldId, record.createdAt).filter((k) => k !== key && !settled.some((s) => s.from === k))
+						: [];
+				if (rivals.length > 0) throw new Error(`the issue found would fit ${rivals.join(", ")} as well`);
 			} catch (err) {
 				throw new ScrubRefusal(
-					`the transfer record for issue #${record.originalNumber} (node ${sourceNodeId}) could not be adopted: ${sentence(errMessage(err))} The chain is halted until the record resolves; the recovery is root's "sudo gh-broker scrub resolve ${scope.chain.oldName} ${sourceNodeId}"`,
-					{ scrub: { action, scrubId: scope.scrub.scrubId, chain: scope.chain.oldName, target: scope.chain.oldName } }
+					`the transfer record for issue #${record.originalNumber} (node ${sourceNodeId}) could not be adopted: ${sentence(errMessage(err))} ${recovery}`,
+					{ scrub: context }
 				);
 			}
-			if (found) {
-				settled.push({ from: key, to: found.nodeId, record: { ...record, resolution: "in-holding" as const } });
-				continue;
-			}
-			throw new ScrubRefusal(
-				`the transfer record for issue #${record.originalNumber} (node ${sourceNodeId}) could not be adopted: the node lookup found nothing and no holding issue matches its creation time — the transfer's outcome is unknown. The chain is halted until the record resolves; the recovery is root's "sudo gh-broker scrub resolve ${scope.chain.oldName} ${sourceNodeId}"`,
-				{ scrub: { action, scrubId: scope.scrub.scrubId, chain: scope.chain.oldName, target: scope.chain.oldName } }
-			);
+			if (!found)
+				throw new ScrubRefusal(
+					`the transfer record for issue #${record.originalNumber} (node ${sourceNodeId}) could not be adopted: the node lookup found nothing and no holding issue matches its creation time — the transfer's outcome is unknown. ${recovery}`,
+					{ scrub: context }
+				);
+			settled.push({ from: key, to: found.nodeId, searched: true, record: { ...record, resolution: "in-holding" as const } });
 		}
 		await this.savingAnswer("", (state) => {
 			const chain2 = this.resolveSentScope(state, action, scope).chain;
+			const taken = recordedNodes(state);
+			const lost = settled.find((a) => a.searched && a.to !== undefined && taken.has(a.to));
+			if (lost)
+				throw new ScrubRefusal(`node ${lost.to} was recorded while it was being looked for, so nothing was saved — run the action again`, {
+					scrub: context
+				});
 			const movedOut = { ...chain2.movedOut };
 			for (const a of settled) {
 				delete movedOut[a.from];
