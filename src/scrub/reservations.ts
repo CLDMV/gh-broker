@@ -167,7 +167,10 @@ export function retireWay(chain: ChainRecord): string {
 /** What root recorded about the chain's issues, one line each, with when. */
 export function rootRecords({ lost, confirmed }: Pick<ChainRecord, "lost" | "confirmed">): Array<{ at: string; line: string }> {
 	return [
-		...(lost ?? []).map((r) => ({ at: r.at, line: `#${r.number} written off as lost: ${quoteName(r.reason)}` })),
+		...(lost ?? []).map((r) => ({
+			at: r.at,
+			line: `#${r.number} written off as lost: ${quoteName(r.reason)}${uncheckedNote(r.unchecked)}`
+		})),
 		...(confirmed ?? []).map((r) => ({
 			at: r.at,
 			line: `#${r.number} matched by hand to holding issue #${r.holding}: ${quoteName(r.reason)}${uncheckedNote(r.unchecked)}`

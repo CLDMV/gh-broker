@@ -532,7 +532,9 @@ async function resolveGone(config: ConfigLayer, d: ScrubDeps, read: ChainRead, r
 	const others = await proveGone(d, config, state, read, record, entry);
 	const movedOut = { ...chain.movedOut };
 	const at = new Date(effectiveNow(read.state, d.now())).toISOString();
-	const lost = [...(chain.lost ?? []), { number, node: record, at, reason }];
+	// Fewer were found than are missing: these are there, and GitHub can't say which record each belongs to.
+	const unchecked = others.length > 0 ? [`of that second, and it may be another record's issue: ${others.join("; ")}`] : [];
+	const lost = [...(chain.lost ?? []), { number, node: record, at, reason, unchecked }];
 	let after: ChainRecord = { ...chain, movedOut, lost };
 	if (entry.resolution === "rebuilt-pending") movedOut[record] = { ...entry, resolution: "rebuilt" };
 	else {
@@ -542,9 +544,7 @@ async function resolveGone(config: ConfigLayer, d: ScrubDeps, read: ChainRead, r
 		after = { ...after, maxNumber: Math.max(chain.maxNumber, number), claim: claimed ? null : claim };
 	}
 	saveRootRecord(config, d, read, advance(after), `${chain.oldName}: issue #${number} is recorded as lost by root: ${reason}`);
-	d.log(`recorded issue #${number} at ${chain.oldName} as lost.`);
-	// Fewer were found than are missing: these are there, and GitHub can't say which record each belongs to.
-	if (others.length > 0) d.log(`of that second, and it may be another record's issue: ${others.join("; ")}`);
+	d.log(`recorded issue #${number} at ${chain.oldName} as lost.${uncheckedNote(unchecked)}`);
 	return 0;
 }
 
