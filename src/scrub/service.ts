@@ -457,8 +457,8 @@ export function staysUndone(chain: ChainRecord, kind: string, item: string): str
 	return `waived ${kind} "${item}" on ${chain.oldName} (last failure: ${lastFailure(chain, kind, item)?.status}). ${left}`;
 }
 
-/** A phase goes back here and in `restartedRecreate`, nowhere else. A switch back off that failed leaves Actions on, so a waive of `actions` no
- * longer holds, an earlier applied `actions` doesn't either, and a chain at `actions-on` is `restored` again. */
+/** A switch back off that failed leaves Actions on, so a waive of `actions` no longer holds, an earlier applied
+ * `actions` doesn't either, and a chain at `actions-on` is `restored` again. */
 function dropActionsWaiver(chain: ChainRecord): ChainRecord {
 	const phase = chain.phase === "actions-on" ? "restored" : chain.phase;
 	const restoreKinds = { ...chain.restoreKinds, actions: [] };
@@ -504,7 +504,7 @@ export function restartRefusal(chain: ChainRecord): string | undefined {
 }
 
 /** The chain back in `deleted` for another `repo_create`: everything recorded about the recreated repo is dropped. The
- * create attempts stay. A phase goes back here and in `dropActionsWaiver`, nowhere else. */
+ * create attempts stay. */
 export function restartedRecreate(chain: ChainRecord): ChainRecord {
 	return {
 		...chain,
