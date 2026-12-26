@@ -27,25 +27,13 @@
  * tampering can't unlock anything and a broken file survives until the operator acts.
  */
 
-import {
-	chmodSync,
-	chownSync,
-	closeSync,
-	fstatSync,
-	fsyncSync,
-	mkdirSync,
-	openSync,
-	readFileSync,
-	renameSync,
-	statSync,
-	unlinkSync
-} from "node:fs";
+import { chmodSync, chownSync, mkdirSync, readFileSync, statSync, unlinkSync } from "node:fs";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { createHash, randomBytes } from "node:crypto";
 import { basename, dirname, join } from "node:path";
 import { SCRUB_DEFAULTS } from "../core/config.ts";
 import { appendManualLine } from "../append-owned.ts";
-import { writeAllSync } from "../write-all.ts";
+import { statSignature, warnOnce, writeFileAtomic } from "../write-all.ts";
 import { isThere, listIfThere } from "../cli/exists.ts";
 import {
 	effectiveNow,
@@ -151,25 +139,11 @@ export function readScrubFile(path: string, read: (path: string, encoding: "utf8
 function signature(path: string): string {
 	try {
 		const st = statSync(path);
-		return `${st.ino}:${st.mtimeMs}:${st.size}`;
+		return statSignature(st);
 	} catch (err) {
 		const code = errnoCode(err);
 		if (code === "ENOENT") return "missing";
 		return `error:${code ?? "unknown"}`;
-	}
-}
-
-/** fsync the directory so the rename itself is durable. */
-function syncDir(dir: string): void {
-	try {
-		const fd = openSync(dir, "r");
-		try {
-			fsyncSync(fd);
-		} finally {
-			closeSync(fd);
-		}
-	} catch {
-		/* best-effort: the file itself is already synced and renamed into place */
 	}
 }
 
@@ -351,12 +325,7 @@ export class ScrubStore {
 	}
 
 	private writeState(state: ScrubState, lines: ManualEntry[]): void {
-		if (signature(this.path) !== this.sig) {
-			this.cached = undefined;
-			throw new Error(
-				`scrub state at ${this.path} changed since it was last read (a reset or import landed); nothing was written, re-read and retry`
-			);
-		}
+		this.requireUnchanged();
 		// The state as it stood before this write: a failed write restores it, so no unsaved
 		// state is ever visible through read() (the file is unchanged — the rename either
 		// landed, or nothing else moved).
@@ -372,34 +341,27 @@ export class ScrubStore {
 		if (manual.length > 0) stamped.manual = manual;
 		else delete stamped.manual;
 		this.cached = { ok: true, state: stamped };
-		const tmp = `${this.path}.tmp-${process.pid}-${randomBytes(6).toString("hex")}`;
+		const text = `${JSON.stringify(stamped, null, "\t")}\n`;
 		let written: string;
 		try {
-			const fd = openSync(tmp, "wx", 0o600);
-			try {
-				writeAllSync(fd, `${JSON.stringify(stamped, null, "\t")}\n`);
-				fsyncSync(fd);
-				// The signature of this file, taken now: the rename keeps its inode and mtime.
-				const st = fstatSync(fd);
-				written = `${st.ino}:${st.mtimeMs}:${st.size}`;
-			} finally {
-				closeSync(fd);
-			}
-			renameSync(tmp, this.path);
+			written = writeFileAtomic(this.path, text, {}, { folder: "try", warn: warnOnce, beforeRename: () => this.requireUnchanged() });
 		} catch (err) {
-			try {
-				unlinkSync(tmp);
-			} catch {
-				/* the temp file was never created */
-			}
-			this.cached = previous; // nothing unsaved is visible: the pre-write state is what read() serves
-			this.sig = signature(this.path); // the file is unchanged, so this stays the CAS baseline
+			// The old signature stays: a file that landed during the write is read again, never written over.
+			this.cached = previous;
 			throw new Error(`scrub state could not be saved to ${this.path}: ${errMessage(err)}`, { cause: err });
 		}
 		this.sig = written;
 		this.entries = manual;
 		this.appended.clear(); // the ones in manual.md are out of the state now
-		syncDir(dirname(this.path));
+	}
+
+	/** A reset or import that landed since the last read is never written over. */
+	private requireUnchanged(): void {
+		if (signature(this.path) === this.sig) return;
+		this.cached = undefined;
+		throw new Error(
+			`scrub state at ${this.path} changed since it was last read (a reset or import landed); nothing was written, re-read and retry`
+		);
 	}
 
 	/**
@@ -504,31 +466,15 @@ export class ScrubStore {
 		// A scrub's archive keys its entries by the original's node id.
 		archive.issues = [...archive.issues.filter((i) => i.nodeId !== issue.nodeId), issue];
 		const text = `${JSON.stringify(archive, null, "\t")}\n`;
-		const tmp = `${path}.tmp-${process.pid}-${randomBytes(6).toString("hex")}`;
 		try {
-			const fd = openSync(tmp, "wx", 0o600);
-			try {
-				writeAllSync(fd, text);
-				fsyncSync(fd);
-			} finally {
-				closeSync(fd);
-			}
-			// Read the temp file back before it replaces the good archive: it must be exactly the
-			// text just written (older entries may be the only copy), or the good file stays and the
-			// delete never runs.
-			this.verifyArchive(tmp, text);
-			renameSync(tmp, path);
+			// The temp file is read back before it replaces the good archive: it must be exactly the text just
+			// written (older entries may be the only copy), or the good file stays and the delete never runs.
+			writeFileAtomic(path, text, {}, { folder: "must", beforeRename: (tmp) => this.verifyArchive(tmp, text) });
 			// And once more from its final place, since the delete of the original follows.
 			this.verifyArchive(path, text);
 		} catch (err) {
-			try {
-				unlinkSync(tmp);
-			} catch {
-				/* the temp file was never created */
-			}
 			throw new Error(`the chain's archive could not be saved to ${path}: ${errMessage(err)}`, { cause: err });
 		}
-		syncDir(this.archiveDir);
 	}
 
 	/** Read an archive file back from disk and require it to be exactly the text just written. */

@@ -27,6 +27,7 @@ import {
 	constants,
 	fchmodSync,
 	fchownSync,
+	fstatSync,
 	fsyncSync,
 	lstatSync,
 	openSync,
@@ -61,16 +62,15 @@ export function writeAllSync(fd: number, data: string | Uint8Array, write: Write
 export interface AtomicWriteIo {
 	fchown?: (fd: number, uid: number, gid: number) => void;
 	random?: (size: number) => Buffer;
-	beforeRename?: () => void;
-	/**
-	 * fsync the containing folder after the rename, so the rename itself is durable —
-	 * temp → fsync → rename → fsync the folder, the same discipline the stores use.
-	 * Default false (the OTP state file's writer keeps today's shape).
-	 */
-	syncDir?: boolean;
+	beforeRename?: (tmp: string) => void;
+	/** fsync the folder after the rename. "must" throws when that fails, "try" reports it. Default: no sync. */
+	folder?: "must" | "try";
 	/** Where a failed folder sync is reported (default: stderr). The file is written either way. */
 	warn?: (message: string) => void;
 }
+
+/** Identity of one version of a file on disk. */
+export const statSignature = (st: { ino: number; mtimeMs: number; size: number }): string => `${st.ino}:${st.mtimeMs}:${st.size}`;
 
 /**
  * Write a file atomically: a temp file in the same directory, fsync, rename; the given mode,
@@ -86,25 +86,30 @@ export function writeFileAtomic(
 	path: string,
 	text: string,
 	{ uid, gid, mode = 0o600 }: { uid?: number; gid?: number; mode?: number },
-	{ fchown = fchownSync, random = randomBytes, beforeRename, syncDir = false, warn = (m) => console.error(m) }: AtomicWriteIo = {}
-): void {
+	{ fchown = fchownSync, random = randomBytes, beforeRename, folder, warn = (m) => console.error(m) }: AtomicWriteIo = {}
+): string {
 	const tmp = join(dirname(path), `.${basename(path)}.${random(8).toString("hex")}.tmp`);
 	const fd = openSync(tmp, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW, 0o600);
+	let signature: string;
 	try {
 		try {
 			fchmodSync(fd, mode);
 			if (uid !== undefined && gid !== undefined) fchown(fd, uid, gid);
 			writeAllSync(fd, text);
 			fsyncSync(fd);
+			// Taken from the open file: the rename keeps its inode and mtime.
+			signature = statSignature(fstatSync(fd));
 		} finally {
 			closeSync(fd);
 		}
-		beforeRename?.();
+		beforeRename?.(tmp);
 		renameSync(tmp, path);
-		if (syncDir) {
-			const failed = syncDirSync(dirname(path));
-			if (failed) warn(failed);
+		const failed = folder && syncDirSync(dirname(path));
+		if (failed) {
+			if (folder === "must") throw new Error(failed);
+			warn(failed);
 		}
+		return signature;
 	} catch (err) {
 		rmSync(tmp, { force: true });
 		throw err;
@@ -127,16 +132,23 @@ export function fsyncPath(path: string): void {
  */
 export function syncDirSync(dir: string): string | undefined {
 	try {
-		const fd = openSync(dir, "r");
-		try {
-			fsyncSync(fd);
-		} finally {
-			closeSync(fd);
-		}
+		fsyncPath(dir);
 		return undefined;
 	} catch (err) {
-		return `couldn't sync the folder ${dir} (${(err as NodeJS.ErrnoException).code ?? "error"}); the file is written but may not survive a power cut`;
+		const code = (err as NodeJS.ErrnoException).code ?? "error";
+		// The file system has no folder sync to fail. Treating that as a failure would refuse every archive,
+		// and holding_delete for good.
+		if (code === "EINVAL" || code === "ENOTSUP") return undefined;
+		return `couldn't sync the folder ${dir} (${code}); the file is written but may not survive a power cut`;
 	}
+}
+
+const reported = new Set<string>();
+
+/** Report a failed folder sync once per process: the stores write often, and it is the same news each time. */
+export function warnOnce(message: string): void {
+	if (!reported.has(message)) console.error(`gh-broker: ${message}`);
+	reported.add(message);
 }
 
 /** Rename, then sync the folder; a failed folder sync is reported (default: stderr) and the rename stands. */
@@ -280,14 +292,14 @@ export function writeFileFollowingLink(
 	const target = place ?? resolveWriteTarget(path, trustedUid, setting);
 	const before = io.beforeRename;
 	io = {
-		syncDir: true, // the rename itself must survive a power cut
+		folder: "try", // the rename itself must survive a power cut
 		...io,
 		// The place is worked out again just before the rename. If it moved (a link was changed meanwhile), nothing is
 		// written. What is left is the time between this check and the rename itself: the temp file lies in the real
 		// folder of the place, so the rename can only replace a file in that folder, but a folder swapped in that gap
 		// can't be told from here.
-		beforeRename: () => {
-			before?.();
+		beforeRename: (tmp) => {
+			before?.(tmp);
 			if (resolveWriteTarget(path, trustedUid, setting) !== target)
 				throw new PlaceRuleError(
 					`${path} now means another file than when this ${place === undefined ? "write" : "run"} began; this file was not changed.`
