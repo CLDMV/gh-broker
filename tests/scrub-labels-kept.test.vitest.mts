@@ -39,7 +39,7 @@ const LATER = "2026-02-01T08:00:00Z";
 const BUG = { labels: ["bug"], milestone: null };
 const V1 = { labels: [], milestone: { title: "v1", due_on: DAY } };
 
-const BUDGETS = { transfersOut: 2, transfersBack: 2, abortTransfers: 2, holdingMeta: 2 };
+const BUDGETS = { transfersOut: 2, transfersBack: 2, abortTransfers: 2, holdingMeta: 2, settings: 2 };
 const session = { openedAt: iso(T0), expiresAt: iso(T0 + 4_965_000), declared: BUDGETS, remaining: BUDGETS, globalShare: 500 };
 const snapshot = (milestones: unknown[] = [], labels: unknown[] = []): Record<string, unknown> => ({
 	takenAt: iso(T0),
@@ -117,12 +117,25 @@ describe("a move is refused while the other repo lacks a label or the milestone"
 		["out", out, OUT, "holdingLabels" as const, "holdingMilestones" as const],
 		["back", back, BACK, "labels" as const, "milestones" as const],
 		["abort", abort, ABORT, "labels" as const, "milestones" as const]
-	])("%s: both there, whatever the case of the names, so it moves", async (_way, make, args, labels, milestones) => {
+	])("%s: both there, spelled the same, so it moves", async (_way, make, args, labels, milestones) => {
 		const h = make({ labels: ["bug"], milestone: V1.milestone });
-		h.github[labels] = vi.fn(async () => [{ name: "Bug" }] as never);
-		h.github[milestones] = vi.fn(async () => [{ number: 3, title: "V1", due_on: DAY }] as never);
+		h.github[labels] = vi.fn(async () => [{ name: "bug" }] as never);
+		h.github[milestones] = vi.fn(async () => [{ number: 3, title: "v1", due_on: DAY }] as never);
 		await h.call(args);
 		expect(sent(h)).toBe(1);
+	});
+
+	it.each([
+		["out", out, OUT, "holdingLabels" as const, "holdingMilestones" as const],
+		["back", back, BACK, "labels" as const, "milestones" as const],
+		["abort", abort, ABORT, "labels" as const, "milestones" as const]
+	])("%s: names that differ only in case are not equal, and are named", async (_way, make, args, labels, milestones) => {
+		const h = make({ labels: ["Bug"], milestone: V1.milestone });
+		h.github[labels] = vi.fn(async () => [{ name: "bug" }] as never);
+		h.github[milestones] = vi.fn(async () => [{ number: 3, title: "V1", due_on: DAY }] as never);
+		await expect(h.call(args)).rejects.toThrow('label "Bug" (there as "bug": rename it to "Bug")');
+		await expect(h.call(args)).rejects.toThrow('(there is "V1" (2026-01-01): give it this name and date)');
+		expect(sent(h)).toBe(0);
 	});
 
 	it.each([
@@ -134,8 +147,39 @@ describe("a move is refused while the other repo lacks a label or the milestone"
 		h.github.issueMarks = vi.fn(async () => {
 			throw new Error("bad gateway");
 		});
-		await expect(h.call(args)).rejects.toThrow("the labels and milestone of the move could not be read (bad gateway)");
+		await expect(h.call(args)).rejects.toThrow("the labels and milestone of issue #");
 		expect(sent(h)).toBe(0);
+	});
+
+	const two = {
+		"node-1": { originalNumber: 1, resolution: "in-holding" },
+		"node-2": { originalNumber: 2, resolution: "in-holding" }
+	};
+	const twoHeld = (marks: (nodeId: string) => Promise<unknown>): Harness => {
+		const h = abort(null);
+		const state = h.readState();
+		state.scrubs["scrub-1"]!.chains = [chain({ movedOut: two }) as never];
+		h.store.write(state);
+		h.github.issueMarks = vi.fn(marks as never);
+		return h;
+	};
+
+	it("abort goes on past an issue that is gone from holding", async () => {
+		const h = twoHeld(async (nodeId) => (nodeId === "node-1" ? undefined : { labels: [], milestone: null }));
+		(h.github.transferNode as Mock).mockImplementation(async (nodeId: string) => {
+			if (nodeId === "node-1") throw Object.assign(new Error("Could not resolve to a node"), { status: 404 });
+			return { number: 9, fullName: "example-org/repo" };
+		});
+		await expect(h.call(ABORT)).rejects.toThrow("the transfer back of #1 failed");
+		await expect(h.call(ABORT)).resolves.toMatchObject({ returned: 2 });
+	});
+
+	it.each([
+		["can't be read", async (): Promise<unknown> => Promise.reject(new Error("bad gateway"))],
+		["has a label the old repo lacks", async (): Promise<unknown> => BUG]
+	])("abort returns the next issue when the first one %s", async (_why, first) => {
+		const h = twoHeld(async (nodeId) => (nodeId === "node-1" ? first() : { labels: [], milestone: null }));
+		await expect(h.call(ABORT)).resolves.toMatchObject({ returned: 2 });
 	});
 
 	it("abort writes down what a person is told to take off", async () => {
@@ -192,10 +236,16 @@ describe("holding_labels and a milestone of the name with another day", () => {
 		expect(h.github.createHoldingMilestone).toHaveBeenCalledWith({ change: 3, title: "v1", due_on: DAY });
 	});
 
-	it("leaves one of the same day, whatever the case of its title", async () => {
-		const h = wanting([row({ title: "V1", due_on: DAY })]);
+	it("leaves one that is the same", async () => {
+		const h = wanting([row({ due_on: DAY })]);
 		await h.call(HOLDING_LABELS);
 		expect(h.github.createHoldingMilestone).not.toHaveBeenCalled();
+	});
+
+	it("gives one that differs only in case the exact title", async () => {
+		const h = wanting([row({ title: "V1", due_on: DAY })]);
+		await h.call(HOLDING_LABELS);
+		expect(h.github.createHoldingMilestone).toHaveBeenCalledWith({ change: 3, title: "v1", due_on: DAY });
 	});
 
 	it.each([
@@ -218,8 +268,37 @@ describe("holding_labels and a milestone of the name with another day", () => {
 		await refused(wanting([row()], [other(LATER)]));
 	});
 
+	it("names both dates and the way that keeps the milestone first", async () => {
+		const h = wanting([row({ open_issues: 1 })]);
+		await expect(h.call(HOLDING_LABELS)).rejects.toThrow('"v1" (here 2026-01-01, in the holding repo 2026-02-01)');
+		await expect(h.call(HOLDING_LABELS)).rejects.toThrow(/Finish the other repo first.*take it off/);
+	});
+
+	it.each([
+		["a chain past the walk out whose issues are in holding", "created", { "node-9": { originalNumber: 9, resolution: "in-holding" } }],
+		["a moved-out chain, which may still move a late issue", "moved-out", {}]
+	])("leaves the date of %s", async (_what, phase, movedOut) => {
+		await refused(wanting([row()], [{ ...other(LATER), phase, movedOut }]));
+	});
+
 	it("can't take a date off, so it refuses", async () => {
 		await refused(wanting([row()], [], {}));
+	});
+});
+
+describe("the restore's milestones", () => {
+	it("counts one of the title with another day as missing", async () => {
+		const done = { attempted: iso(T0), confirmed: iso(T0) };
+		const made = chain({ phase: "created", newId: 42, delete: done, create: done, snapshot: snapshot([{ title: "v1", due_on: DAY }]) });
+		const h = harness({ chains: [made] });
+		h.github.milestones = vi.fn(async () => [{ title: "v1", due_on: LATER }] as never);
+		(h.github.identity as Mock).mockResolvedValue({ id: 42, fullName: "example-org/repo" });
+		h.github.createMilestone = vi.fn(async () => {
+			throw Object.assign(new Error("already_exists"), { status: 422 });
+		});
+		await h.call(act("settings_restore", { kinds: ["milestones"] })).catch(() => undefined);
+		expect(h.github.createMilestone).toHaveBeenCalled();
+		expect(stored(h).restoreKinds.milestones ?? []).not.toContain("v1");
 	});
 });
 
@@ -240,9 +319,13 @@ describe("the reads and writes on GitHub", () => {
 	it.each([
 		["more labels than were read", issue({ labels: { totalCount: 2, nodes: [{ name: "bug" }] } })],
 		["no milestone field", issue({ milestone: undefined })],
-		["no such issue", { data: { node: null } }]
+		["a missing label list", issue({ labels: undefined })]
 	])("refuses %s", async (_what, answer) => {
 		await expect(seam(answering(answer)).issueMarks("I_1")).rejects.toThrow();
+	});
+
+	it("says nothing of an issue that is not there", async () => {
+		await expect(seam(answering({ data: { node: null } })).issueMarks("I_1")).resolves.toBeUndefined();
 	});
 
 	it("changes a milestone in place", async () => {
