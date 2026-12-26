@@ -39,7 +39,10 @@ import {
 	secondsUntilFreshCode,
 	seedCredName,
 	showSeed,
+	loweredStep,
+	scrubHalf,
 	spendRecentCodes,
+	spentAhead,
 	userOf,
 	withoutUser,
 	withoutUsers
@@ -83,6 +86,24 @@ export const limitsOf = (config: ConfigLayer): { maxFailures: number; maxLockout
 	maxLockouts: config.otp?.maxLockouts ?? DEFAULT_MAX_LOCKOUTS
 });
 
+/** The command that makes a new key of each seed. */
+const NEW_KEY = { normal: "sudo gh-broker otp rotate", scrub: "sudo gh-broker otp setup --scrub" } as const;
+
+/** Each configured seed whose codes are marked as spent far ahead of the clock. */
+function seedsAhead(config: ConfigLayer, state: OtpState, now: number) {
+	const seeds = [
+		{ key: "normal", name: seedCredName(config), step: state.lastAcceptedStep },
+		{ key: "scrub", name: scrubSeedCredName(config), step: scrubHalf(state).lastAcceptedStep }
+	] as const;
+	return seeds.flatMap(({ key, name, step }) => {
+		const until = name === undefined ? undefined : spentAhead(step, now);
+		return until ? [{ key, until }] : [];
+	});
+}
+
+const aheadLine = ({ key, until }: ReturnType<typeof seedsAhead>[number]): string =>
+	`Codes of the ${key} key are marked as spent until ${until}. If the clock is right now, make a new key: ${NEW_KEY[key]}.`;
+
 /** Run one `otp` subcommand. Returns the exit code; throws on a failure the dispatcher reports. */
 export async function otpCommand(command: string, rest: string[], config: ConfigLayer, d: OtpDeps): Promise<number> {
 	if (command === "status") return status(config, rest, d);
@@ -104,6 +125,7 @@ function status(config: ConfigLayer, rest: string[], d: OtpDeps): number {
 	const scrub = describeScrubUsers(read, only ? [only] : known, limitsOf(config), d.now()).filter((u) => !only || u.user === only);
 	const configured = seedCredName(config) !== undefined;
 	const warn = versionWarning(d.versions().pkg, d.versions().deployed);
+	const ahead = seedsAhead(config, read.state, d.now());
 	if (rest.includes("--json")) {
 		d.log(
 			JSON.stringify(
@@ -119,6 +141,7 @@ function status(config: ConfigLayer, rest: string[], d: OtpDeps): number {
 				`  scrub (separate seed): bad codes so far: ${u.failures} of ${u.maxFailures}, short lockouts in the last 24 h: ${u.lockoutsLast24h} of ${u.maxLockouts}${u.lockedUntil ? `, short lockout until ${u.lockedUntil}` : ""}`
 			);
 		}
+		for (const seed of ahead) d.log(aheadLine(seed));
 	}
 	if (warn) d.error(warn);
 	return 0;
@@ -180,8 +203,13 @@ function auditUnlock(d: OtpDeps, user: string, detail?: string): void {
 }
 
 /** What to tell the operator after a write that spent the recent codes (a code that is refused counts as a bad one). */
-const afterUnlock = (now: number): string =>
-	`The code the authenticator shows now won't work, nor the one after it: wait ${secondsUntilFreshCode(now)} s for a fresh code.`;
+const afterUnlock = (now: number, ahead: ReturnType<typeof seedsAhead> = []): string =>
+	[
+		...(ahead.some((seed) => seed.key === "normal")
+			? []
+			: [`The code the authenticator shows now won't work, nor the one after it: wait ${secondsUntilFreshCode(now)} s for a fresh code.`]),
+		...ahead.map(aheadLine)
+	].join("\n");
 
 function unlock(config: ConfigLayer, rest: string[], d: OtpDeps): number {
 	const all = rest.includes("--all");
@@ -192,13 +220,14 @@ function unlock(config: ConfigLayer, rest: string[], d: OtpDeps): number {
 	// The journal entry and the output come after the lock is released: they can be slow.
 	const after: Array<() => void> = [];
 	const code = d.exclusive
-		? d.exclusive(statePath, () => unlockLocked(statePath, user, all, d, after))
-		: unlockLocked(statePath, user, all, d, after);
+		? d.exclusive(statePath, () => unlockLocked(config, user, all, d, after))
+		: unlockLocked(config, user, all, d, after);
 	for (const f of after) f();
 	return code;
 }
 
-function unlockLocked(statePath: string, user: string | undefined, all: boolean, d: OtpDeps, after: Array<() => void>): number {
+function unlockLocked(config: ConfigLayer, user: string | undefined, all: boolean, d: OtpDeps, after: Array<() => void>): number {
+	const statePath = statePathOf(config);
 	const read = d.readState(statePath);
 	if (read.status === "missing") {
 		after.push(() => d.log(`nothing to unlock: no state file at ${statePath}`));
@@ -214,14 +243,16 @@ function unlockLocked(statePath: string, user: string | undefined, all: boolean,
 		after.push(() => d.log(`rewrote the corrupt state file at ${statePath}; everyone is unlocked. ${afterUnlock(now)}`));
 		return 0;
 	}
+	// An unlock never lowers a mark, so one that is ahead stays and is named.
+	const ahead = seedsAhead(config, read.state, now);
 	if (all) {
 		d.writeState(statePath, spendRecentCodes(withoutUsers(read.state), now));
 		after.push(() => auditUnlock(d, "*"));
-		after.push(() => d.log(`cleared the lock state of every user in ${statePath}. ${afterUnlock(now)}`));
+		after.push(() => d.log(`cleared the lock state of every user in ${statePath}. ${afterUnlock(now, ahead)}`));
 		return 0;
 	}
 	if (!Object.hasOwn(read.state.users, user!)) {
-		after.push(() => d.log(`${user} has no lock state; nothing to clear`));
+		after.push(() => d.log([`${user} has no lock state; nothing to clear`, ...ahead.map(aheadLine)].join("\n")));
 		return 0;
 	}
 	// The unlock runs through the machine's admin-unlock event (its spend lands on the record's
@@ -237,7 +268,7 @@ function unlockLocked(statePath: string, user: string | undefined, all: boolean,
 	const result = outcome?.reason === "unlocked" ? `unlocked ${user}` : `cleared ${user}'s counters (not hard-locked)`;
 	d.writeState(statePath, spendRecentCodes(withoutUser(read.state, user!), now));
 	after.push(() => auditUnlock(d, user!));
-	after.push(() => d.log(`${result}. ${afterUnlock(now)}`));
+	after.push(() => d.log(`${result}. ${afterUnlock(now, ahead)}`));
 	return 0;
 }
 
@@ -252,6 +283,33 @@ function seedStored(what: "seed" | "SCRUB seed", reason: string, command: string
 			? `keep the key above, it is the one in use from the next start of the service. The service wasn't restarted; ${again}`
 			: `keep the key above. The service wasn't restarted and may not get the new seed yet; ${again}`;
 	return `the new ${what} is stored, but a later step failed (${reason}); ${next}`;
+}
+
+/**
+ * After the restart the broker holds only the new seed, none of whose codes was used, so a mark far ahead from the
+ * old one can go. Never before the restart, and never the other seed's mark.
+ */
+function lowerMark(config: ConfigLayer, seed: "normal" | "scrub", d: OtpDeps): void {
+	const statePath = statePathOf(config);
+	const lower = (): OtpState | undefined => {
+		const read = d.readState(statePath);
+		return read.status === "ok" ? loweredStep(read.state, seed, d.now()) : undefined;
+	};
+	const write = (): boolean => {
+		const state = lower();
+		if (state) d.writeState(statePath, state);
+		return state !== undefined;
+	};
+	try {
+		// Looked at without the lock first: with no mark ahead there is nothing to wait for.
+		if (!lower() || !(d.exclusive ? d.exclusive(statePath, write) : write())) return;
+	} catch (err) {
+		throw new Error(
+			`the new key is in use, but the OTP state could not be brought up to date (${(err as Error).message}), so its codes may still be refused as spent. Run "${NEW_KEY[seed]}" again; that makes another new key.`,
+			{ cause: err }
+		);
+	}
+	d.log(`Codes were marked as spent ahead of the clock; that mark is set back. Wait ${secondsUntilFreshCode(d.now())} s for a fresh code.`);
 }
 
 async function rotate(config: ConfigLayer, d: OtpDeps): Promise<number> {
@@ -272,6 +330,7 @@ async function rotate(config: ConfigLayer, d: OtpDeps): Promise<number> {
 	}
 	d.restart();
 	d.log("service restarted. The old authenticator entry no longer works; remove it from your app.");
+	lowerMark(config, "normal", d);
 	return 0;
 }
 
@@ -307,5 +366,6 @@ async function setup(config: ConfigLayer, rest: string[], d: OtpDeps): Promise<n
 	}
 	d.restart();
 	d.log("service restarted. The old SCRUB authenticator entry no longer works; remove it from your app.");
+	lowerMark(config, "scrub", d);
 	return 0;
 }

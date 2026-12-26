@@ -260,6 +260,27 @@ export function spendRecentCodes(state: OtpState, now: number): OtpState {
 	};
 }
 
+/**
+ * Until when codes count as spent, when that is more than five minutes ahead of `now` (a key used or unlocked
+ * while the clock was ahead): another code won't help then. Undefined otherwise.
+ */
+export function spentAhead(step: number, now: number): string | undefined {
+	const until = step * STEP_SECONDS * 1000;
+	// The cap is the last moment a Date holds.
+	return until - now > 5 * 60_000 ? new Date(Math.min(until, 8.64e15)).toISOString() : undefined;
+}
+
+/**
+ * The state with one seed's last spent step brought back to the mark an unlock sets at `now`, or undefined when
+ * it is no further than that. Only for a seed none of whose codes was used: one just stored and loaded.
+ */
+export function loweredStep(state: OtpState, seed: "normal" | "scrub", now: number): OtpState | undefined {
+	const spent = spendThrough(now, DEFAULTS);
+	const half = scrubHalf(state);
+	if ((seed === "normal" ? state.lastAcceptedStep : half.lastAcceptedStep) <= spent) return undefined;
+	return seed === "normal" ? { ...state, lastAcceptedStep: spent } : { ...state, scrub: { ...half, lastAcceptedStep: spent } };
+}
+
 /** Seconds from `now` until an authenticator shows a code spendRecentCodes(…, now) didn't spend (31 to 60). */
 export function secondsUntilFreshCode(now: number): number {
 	return Math.ceil(((spendThrough(now, DEFAULTS) + 1) * STEP_SECONDS * 1000 - now) / 1000);
