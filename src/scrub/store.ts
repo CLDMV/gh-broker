@@ -47,6 +47,7 @@ import {
 	type ScrubRecord,
 	type ScrubState
 } from "./types.ts";
+import { issuesInHolding, strandedChain } from "./reservations.ts";
 import { errnoCode, errMessage, isChainArchive } from "./narrow.ts";
 
 /** The archive folder's name, inside the store's directory (design #291 §3a). */
@@ -532,8 +533,9 @@ export class ScrubStore {
 					// them (design #291 §4b: retire keeps the holding issues for a later
 					// cycle) — it never prunes, however old it is (round-3 item 1). A finished
 					// chain's issues are all restored or rebuilt; its record goes at 30 days.
-					const holdsIssues = c.phase === "aborted" && Object.values(c.movedOut).some((m) => m.resolution === "in-holding");
-					if (holdsIssues) return true;
+					const holdsIssues = c.phase === "aborted" && issuesInHolding(c).length > 0;
+					// A stranded chain's snapshot is the only copy of the settings.
+					if (holdsIssues || strandedChain(c)) return true;
 					if (!Number.isFinite(at) || now - at <= SCRUB_RETENTION_MS) return true;
 					pruned.push({ scrubId: id, chain: c.oldName });
 					archives.push({ name: c.oldName, identity: { scrubId: id, oldId: c.oldId } });
