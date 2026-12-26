@@ -1326,7 +1326,9 @@ async function readIssueNode<T>(
 					`the node read gave an unsettled outcome (outcome unknown: ${nodeErrors.map((e) => String(e.message ?? e.type)).join("; ")})`
 				),
 				{
-					outcomeUnknown: true
+					outcomeUnknown: true,
+					// GraphQL answers a used-up limit with status 200; `abort` stops on it.
+					rateLimited: nodeErrors.some((e) => e.type === "RATE_LIMITED")
 				}
 			);
 		return undefined; // there is no such node
