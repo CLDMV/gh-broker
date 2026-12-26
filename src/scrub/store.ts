@@ -177,6 +177,10 @@ export function ensureStoreDirs(path: string, owner?: { uid: number; gid: number
 /** The locks this process holds, so a step taken under one doesn't wait for its own. */
 const held = new Map<string, LockHandle>();
 
+/** A save refused with nothing written, because the file changed or the lock was busy: worth one more try. */
+class SaveRefused extends Error {}
+export const saveRefused = (err: unknown): boolean => err instanceof SaveRefused || (err instanceof Error && saveRefused(err.cause));
+
 /** Runs `work` with the state file's lock held: no other writer gets between its look at the file and its rename (#396). */
 export function lockedState<T>(path: string, wait: number, work: (lock: LockHandle) => T, note = ""): T {
 	const mine = held.get(path);
@@ -190,7 +194,7 @@ export function lockedState<T>(path: string, wait: number, work: (lock: LockHand
 		}
 	});
 	if (r.busy)
-		throw new Error(
+		throw new SaveRefused(
 			`the scrub state could not be saved: another gh-broker process (${r.holder ?? "unknown"}) is writing it (${r.lockFile})${note}`
 		);
 	return r.value;
@@ -402,7 +406,7 @@ export class ScrubStore {
 	private requireUnchanged(): void {
 		if (signature(this.path) === this.sig) return;
 		this.cached = undefined;
-		throw new Error(
+		throw new SaveRefused(
 			`scrub state at ${this.path} changed since it was last read (a reset or import landed); nothing was written, re-read and retry`
 		);
 	}
