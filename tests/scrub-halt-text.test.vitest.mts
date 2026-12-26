@@ -57,7 +57,10 @@ function expectClean(text: string): void {
 	expect(text).toContain("[cut]");
 }
 
-const halted = (): Harness => restoreHarness(scrubFixture([chain({ halt: { at: iso(T0), reason: OLD, kind: "foreign" } })]));
+/** The harness's state, with the empty grant list a real state file has. */
+const fixture = (chains: Parameters<typeof scrubFixture>[0]) => ({ ...scrubFixture(chains), grants: [] });
+
+const halted = (): Harness => restoreHarness(fixture([chain({ halt: { at: iso(T0), reason: OLD, kind: "foreign" } })]));
 const storedReason = (h: Harness): string => h.readState().scrubs["scrub-1"]!.chains[0]!.halt?.reason ?? "";
 
 describe("cleanHaltText", () => {
@@ -119,7 +122,7 @@ describe("cleanHaltText", () => {
 
 describe("a halt is cleaned where it is recorded", () => {
 	it("an upstream error in the reason and in the refusal", async () => {
-		const h = restoreHarness(scrubFixture([chain({ phase: "deleted" })]), {
+		const h = restoreHarness(fixture([chain({ phase: "deleted" })]), {
 			setActionsPermissions: vi.fn(async () => {
 				throw new Error(UPSTREAM);
 			})
@@ -142,7 +145,7 @@ describe("a halt is cleaned as a whole where it is recorded", () => {
 	it("a value from outside in the broker's own sentence", async () => {
 		const attempts = [{ at: iso(T0), nonce: "nonce-2" }];
 		const h = restoreHarness(
-			scrubFixture([chain({ phase: "deleted", newId: null, create: { attempted: iso(T0), confirmed: null, attempts } })]),
+			fixture([chain({ phase: "deleted", newId: null, create: { attempted: iso(T0), confirmed: null, attempts } })]),
 			{
 				identity: vi.fn(async () => ({ id: 99, fullName: REPO })),
 				repoFacts: vi.fn(async () => ({
@@ -191,7 +194,7 @@ describe("a halt saved before is cleaned where it is shown", () => {
 	it("in root's resume", async () => {
 		const at = iso(T0);
 		const h = restoreHarness(
-			scrubFixture([chain({ halt: { at, reason: "a squat", kind: "squat" }, haltMore: [{ at, reason: OLD, kind: "foreign" }] })])
+			fixture([chain({ halt: { at, reason: "a squat", kind: "squat" }, haltMore: [{ at, reason: OLD, kind: "foreign" }] })])
 		);
 		const { d, out } = makeDeps({
 			readConfig: () => ({ otp: { statePath: join(h.dir, "otp-state.json") } }),
