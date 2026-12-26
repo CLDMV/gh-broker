@@ -103,7 +103,7 @@ const runPrinted = async (h: Harness, text: string, items: string[]) => {
 };
 
 /** Root's waive with the words of a printed command after `waive`, the reason filled in. */
-const rootWaive = (h: Harness, words: string[]) =>
+const rootWaive = (h: Harness, words: string[], identity?: () => Promise<unknown>) =>
 	waive(
 		words.map((w) => (w === "<text>" ? "kept private" : w)),
 		{ otp: { statePath: join(h.dir, "otp.json") } } as never,
@@ -114,7 +114,7 @@ const rootWaive = (h: Harness, words: string[]) =>
 			readStore: (path: string) => readScrubFile(path),
 			writeStore: (path: string, state: ScrubState, expected: string) => writeScrubFile(path, state, OWNER, { expected }),
 			rename: (from: string, to: string) => renameSync(from, to),
-			identity: async () => ({ id: 42, fullName: REPO, private: h.live.private }),
+			identity: identity ?? (async () => ({ id: 42, fullName: REPO, private: h.live.private })),
 			actionsEnabled: async () => false,
 			audit: () => {}
 		} as never
@@ -211,7 +211,7 @@ describe("a protected environment of a repo that was public", () => {
 			'waived environments "prod" on example-org/repo: given up because the repo stays private. GitHub ignores its protection there; if the repo becomes public later, its protection counts again.'
 		);
 		expect(h.manual()).toContain(
-			'waived environments "prod/var/REGION" on example-org/repo: given up because the repo stays private. If the repo becomes public later, set it up by hand: https://github.com/example-org/repo/settings/environments.'
+			'waived environments "prod/var/REGION" on example-org/repo: given up because the repo stays private. If the repo becomes public later, set it up by hand once the scrub is finished: https://github.com/example-org/repo/settings/environments.'
 		);
 		const status = JSON.stringify(await h.call(actionArgs({ action: "session_status" })));
 		expect(status).toContain('"waived":{"private":["prod","prod/var/REGION"]}');
@@ -227,13 +227,33 @@ describe("a protected environment of a repo that was public", () => {
 
 	it.each([
 		["public again", false, /example-org\/repo is public again, so it can be restored/],
-		["not known to be private", undefined, /could not be read\. Read again/]
+		["not known to be private", undefined, /could not be read \(GitHub's answer doesn't say\)\. Read again/]
 	])("refuses to give one up while the repo is %s", async (_what, now, why) => {
 		const h = built({ restoreKinds: OTHERS });
 		await restore(h, "environments");
 		h.live.private = now;
 		await expect(rootWaive(h, [REPO, "environments", "prod", "--reason", "kept private"])).rejects.toThrow(why);
 		expect(stored(h).waivedItems.environments ?? []).toEqual([]);
+	});
+
+	it.each([
+		["the read throws", async () => Promise.reject(new Error("Bad credentials")), /could not be read \(Bad credentials\)\. Read again/],
+		["another repo is at the name", async () => ({ id: 43, fullName: REPO, private: true }), /not the chain's recorded new id 42/],
+		["no repo is at the name", async () => undefined, /there is no repo at example-org\/repo/]
+	])("refuses to give one up when %s", async (_what, identity, why) => {
+		const h = built({ restoreKinds: OTHERS });
+		await restore(h, "environments");
+		await expect(rootWaive(h, [REPO, "environments", "prod", "--reason", "kept private"], identity)).rejects.toThrow(why);
+		expect(stored(h).waivedItems.environments ?? []).toEqual([]);
+	});
+
+	it("says nothing is left to do for a restored one of a repo that is public", async () => {
+		const h = built({ restoreKinds: OTHERS });
+		h.live.private = false;
+		await restore(h, "environments");
+		await expect(rootWaive(h, [REPO, "environments", "prod", "--reason", "kept private"])).rejects.toThrow(
+			/public again, and it is already restored, so nothing is left to do/
+		);
 	});
 
 	it("names the waive of a restored environment when the repo is private again", async () => {
