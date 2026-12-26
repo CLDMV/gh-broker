@@ -234,7 +234,7 @@ export interface ChainRecord {
 		{ originalNumber: number; resolution: MovedOutResolution; createdAt?: string; landedNumber?: number; landedNode?: string }
 	>;
 	/** The holding nodes whose transfer back got no success, oldest failure first: `abort` reads where each one is before
-	 * it sends it again. Those an abort went past before it stopped are moved to the end too, so the next one starts after them. */
+	 * it sends it again. */
 	retry?: string[];
 	/** The chain's halt, if any (design #291 §4c): every action but session_status is
 	 * refused until root resumes with --accept-shift or --after-squat (the live session

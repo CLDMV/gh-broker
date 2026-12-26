@@ -690,6 +690,9 @@ export class ScrubService implements ScrubVerbs {
 	private readonly now: () => number;
 	private readonly sleep: (ms: number) => Promise<void>;
 	/** Last reserve-refusal audit per connection, for the one-row-per-minute coalescing (§3b). */
+	/** Per chain nonce, the issues `abort` went past when it last stopped at its limit, to be looked at after the others.
+	 * Only an order, so it isn't stored: after a restart the next call starts at the top again. */
+	private readonly abortSkipped = new Map<string, string[]>();
 	private readonly refusalAudits = new Map<string, number>();
 	/** The broker-wide write pacer (design #291 §3): every scrub GitHub write takes a slot
 	 * here after its durable write and before the call, so parallel chains stay inside
@@ -4817,6 +4820,8 @@ export class ScrubService implements ScrubVerbs {
 	}
 
 	private isRateLimit(err: unknown): boolean {
+		// A node read that hit the GraphQL limit says so itself: it stays an unknown outcome for a refund.
+		if (isRecord(err) && err.rateLimited === true) return true;
 		const status = errStatus(err);
 		if (isRecord(err) && isRecordArray(err.graphqlErrors) && err.graphqlErrors.some((e) => e.type === "RATE_LIMITED"))
 			return this.isRefundable(err);
@@ -4897,8 +4902,8 @@ export class ScrubService implements ScrubVerbs {
 		holding?: number;
 		back?: { keys: string[]; nodes: Array<{ number: number; nodeId: string }> };
 		skipped: string[];
-		/** Set when the call stopped at its limit of skipped issues: their ids, to be looked at after the others. */
-		later?: string[];
+		/** Set when the call stopped at its limit of skipped issues. */
+		more?: boolean;
 		/** Set when a skipped issue is one that running `abort` again alone won't return. */
 		retire?: boolean;
 	}> {
@@ -4908,6 +4913,8 @@ export class ScrubService implements ScrubVerbs {
 		const skipped: string[] = [];
 		const passed: string[] = [];
 		let stopped: ScrubRefusal | undefined;
+		// Set when an issue's place or marks weren't looked at: the lost ones can't be counted then.
+		let unread = false;
 		const halt = (what: string, err: unknown): never => {
 			stopped = new ScrubRefusal(
 				`abort stopped and sent nothing: ${what} could not be read (${escapeText(errMessage(err))}). Run abort again later.`,
@@ -4918,7 +4925,11 @@ export class ScrubService implements ScrubVerbs {
 		// What every issue is compared with is read once a call, and a failure of it ends the call.
 		const once = <T>(what: string, read: () => Promise<T>): (() => Promise<T>) => {
 			let answer: Promise<T> | undefined;
-			return () => (answer ??= read().catch((err: unknown) => halt(what, err)));
+			return () =>
+				(answer ??= read().catch((err: unknown) => {
+					if (err === stopped) throw err;
+					return halt(what, err);
+				}));
 		};
 		const identity = once(chain.oldName, () => this.gh.identity(chain.oldName));
 		// With the old repo gone there is nothing to lack a mark: the transfer refuses and names the way out.
@@ -4931,6 +4942,7 @@ export class ScrubService implements ScrubVerbs {
 			stop: (err: unknown, what: string): void => {
 				if (err === stopped) throw err;
 				if (this.isRateLimit(err)) halt(what, err);
+				unread = true;
 			}
 		};
 		// An issue that would lose a label or its milestone, or whose marks can't be read, is skipped like any other.
@@ -4956,17 +4968,23 @@ export class ScrubService implements ScrubVerbs {
 			return false;
 		};
 		const fresh = out.filter(([k]) => !retry.includes(k)).sort((a, b) => a[1].originalNumber - b[1].originalNumber);
-		for (const [nodeId, record] of fresh) {
-			if (skipped.length >= ABORT_SKIPS) break;
-			if (await movable(nodeId, record.originalNumber)) return { pick: nodeId, skipped };
-		}
+		const seen = this.abortSkipped.get(chain.nonce) ?? [];
+		// Fresh ones, then those to send again; what an earlier call went past comes after both.
+		const queue = [...fresh.map(([k]) => k), ...retry].sort((a, b) => seen.indexOf(a) - seen.indexOf(b));
 		const lost: Array<[string, ChainRecord["movedOut"][string]]> = [];
-		let unread = false;
 		let retire = false;
-		for (const nodeId of retry) {
-			if (skipped.length >= ABORT_SKIPS) break;
+		let more = false;
+		for (const nodeId of queue) {
 			const record = out.find(([k]) => k === nodeId)?.[1];
 			if (!record) continue;
+			if (skipped.length >= ABORT_SKIPS) {
+				more = unread = true;
+				break;
+			}
+			if (!retry.includes(nodeId)) {
+				if (await movable(nodeId, record.originalNumber)) return { pick: nodeId, skipped };
+				continue;
+			}
 			const issue = `#${record.originalNumber}`;
 			try {
 				const node = await this.gh.issueNodeById(nodeId);
@@ -4989,11 +5007,10 @@ export class ScrubService implements ScrubVerbs {
 			} catch (err) {
 				lists.stop(err, `issue ${issue}`);
 				passed.push(nodeId);
-				unread = true;
 				skipped.push(`${issue} could not be read (${escapeText(errMessage(err))}): run abort again`);
 			}
 		}
-		const later = skipped.length >= ABORT_SKIPS ? passed : undefined;
+		if (more) this.abortSkipped.set(chain.nonce, [...seen.filter((n) => !passed.includes(n)), ...passed]);
 		const gone = (group: typeof lost): string =>
 			`${group.map(([, m]) => `#${m.originalNumber}`).join(", ")} ${group.length === 1 ? "is" : "are"} not found by GitHub (deleted, moved, or hidden from the token)`;
 		const looked = new Set<number>();
@@ -5003,20 +5020,20 @@ export class ScrubService implements ScrubVerbs {
 			looked.add(second);
 			const group = lost.filter(([, m]) => mayBeOf(m, second));
 			if (unread) {
-				skipped.push(gone(group));
+				skipped.push(more ? `${gone(group)}: looked up in the old repo once ten or fewer others are left to skip` : gone(group));
 				continue;
 			}
 			try {
 				const found = await this.inOldRepo(scope, createdAt, second, new Set(lost.map(([k]) => k)));
 				const keys = group.map(([k]) => k);
-				if (typeof found !== "string") return { pick: keys[0], back: { keys, nodes: found }, skipped, later };
+				if (typeof found !== "string") return { pick: keys[0], back: { keys, nodes: found }, skipped };
 				skipped.push(`${gone(group)}, and ${found}`);
 			} catch (err) {
 				skipped.push(`${gone(group)}, and could not be looked up (${escapeText(errMessage(err))})`);
 			}
 		}
 		if (lost.length > 0 && looked.size === 0) skipped.push(`${gone(lost)}, with no creation time recorded to look up by`);
-		return { skipped, retire, later };
+		return { skipped, retire, more };
 	}
 
 	/** The issues of the old repo that are the lost records that may be of one second, or why that can't be told. Which is which can't
@@ -6159,17 +6176,9 @@ export class ScrubService implements ScrubVerbs {
 		const current = this.resolveSentScope(this.mustRead(), action, scope);
 		const { chain } = current;
 		const next = await this.nextToReturn(current, { ...context, scrubId: scope.scrub.scrubId });
-		const { later } = next;
-		if (later)
-			await this.store.run(() => {
-				const state = this.mustRead();
-				const live = this.resolveSentScope(state, action, scope);
-				const retry = [...(live.chain.retry ?? []).filter((n) => !later.includes(n)), ...later];
-				this.writeChain(state, live.scrub.scrubId, { ...live.chain, retry });
-			});
 		if (next.pick === undefined && next.skipped.length > 0)
 			throw new ScrubRefusal(
-				`abort can't return what is left on ${chain.oldName}, and sent nothing: ${next.skipped.join("; ")}${later ? `. It stopped after ${ABORT_SKIPS} issues: run abort again for the next ones` : ""}${next.retire ? retireWay(chain) : ""}`,
+				`abort can't return what is left on ${chain.oldName}, and sent nothing: ${next.skipped.join("; ")}${next.more ? `. It stopped after ${ABORT_SKIPS} issues: run abort again for the next ones` : ""}${next.retire ? retireWay(chain) : ""}`,
 				{ scrub: context }
 			);
 		let aborted = false;
@@ -6261,7 +6270,11 @@ export class ScrubService implements ScrubVerbs {
 			result: {
 				...issues,
 				phase: phaseChanged ? "aborted" : scope.chain.phase,
-				...(next.skipped.length > 0 ? { skipped: { count: next.skipped.length, first: next.skipped.slice(0, 3) } } : {})
+				...(next.skipped.length > 0
+					? {
+							skipped: { count: next.skipped.length, first: next.skipped.slice(0, 3), note: "skipped in this call" }
+						}
+					: {})
 			},
 			audit: context
 		});
