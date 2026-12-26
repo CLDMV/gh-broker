@@ -220,7 +220,8 @@ export interface ChainRecord {
 	deleteSent?: string[];
 	/** Set by root's `resolve <chain> delete`, or by the save that confirms a lone unanswered DELETE: every entry up to this time is settled. An entry is open when it is later than this. */
 	deleteCleared?: string;
-	/** Transfers sent and not yet recorded, by the issue's node id: the time the request was sent. Each is open for 10 minutes. */
+	/** Moves sent and not yet confirmed, by the issue's node id: the time of the last request. Saved before it is sent; only shown
+	 * and used for order. No time closes one. */
 	transfers?: Record<string, string>;
 	create: {
 		attempted: string | null;
