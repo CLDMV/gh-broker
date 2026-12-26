@@ -314,6 +314,17 @@ describe("waiving actions", () => {
 		await expect(h.call(actionArgs({ action: "finish" }))).rejects.toThrow(/runs in the actions-on phase/);
 	});
 
+	it("by root during a rerun, when the switch off fails: an earlier applied actions no longer counts", async () => {
+		const off = async () => {
+			throw failWith(500);
+		};
+		const restoreKinds = { ...restorable.restoreKinds, actions: ["actions"] };
+		const { h } = racing(off, {}, undefined, { phase: "actions-on", restoreKinds });
+		await restore(h, "actions");
+		expect(stored(h).phase).toBe("restored");
+		await expect(h.call(actionArgs({ action: "finish" }))).rejects.toThrow(/runs in the actions-on phase/);
+	});
+
 	it("by root during a call whose switch on fails: Actions is switched off again", async () => {
 		const lost = async () => {
 			throw failWith(500);
