@@ -1406,6 +1406,21 @@ async function issuesAtOf(
 	throw new Error(`${owner}/${repo} has more than ${ADOPTION_PAGES * 100} issues as new as that second: the search hit its page cap`);
 }
 
+type SourceNode = NonNullable<Awaited<ReturnType<ScrubGithub["issueNodeById"]>>>;
+
+/** Where the source issue of a transfer record is: still in the old repo under the recorded number or another one, in
+ * the holding repo, in a third repo, or not to be found. The holding repo's id is asked for only when the issue has left
+ * the old repo. The one rule behind the adoption and `scrub resolve`. */
+export async function sourcePlace(
+	node: SourceNode | undefined,
+	old: { oldId: number; number: number },
+	holdingId: () => Promise<number | undefined>
+): Promise<{ at: "unfound" } | { at: "old" | "renumbered" | "holding" | "elsewhere"; node: SourceNode }> {
+	if (!node) return { at: "unfound" };
+	if (node.repoDatabaseId === old.oldId) return { at: node.number === old.number ? "old" : "renumbered", node };
+	return { at: node.repoDatabaseId === (await holdingId()) ? "holding" : "elsewhere", node };
+}
+
 /**
  * The holding issue a transfer from `repoId` made, among those of one second and not in `leftOut`; undefined when none
  * fits. Two that fit, or one whose source GitHub hides, can't be told apart and throw. The one rule behind the
