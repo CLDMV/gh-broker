@@ -332,23 +332,21 @@ function waitingEnvironments(chain: Pick<ChainRecord, "snapshot">): string[] {
 	return asRecord(chain.snapshot?.kinds.meta)?.private === false ? protectedEnvironments(chain) : [];
 }
 
-/** What a person can do about environments that wait, in the state `chain` is in: make the repo public, or keep it
- * private and have root waive each open item. A command is named only where root's waive takes it now. */
-function waitingLine(chain: ChainRecord, names: string[]): string {
+/** How the repo can stay private with these environments, in the state `chain` is in: what to do with the workflows,
+ * and root's waive for each open item. A command is named only where root's waive takes it now. */
+function privateWay(chain: ChainRecord, names: string[]): string {
 	const applied = new Set(chain.restoreKinds.environments ?? []);
 	const rootWaived = new Set((chain.waivedItems.environments ?? []).filter((w) => w.by === "root").map((w) => w.item));
 	const rows = snapshotRows("environments", chain.snapshot?.kinds.environments);
 	const commands: string[] = [];
 	const later: string[] = [];
-	// A restored environment can't be waived, so only the way through a public repo is left for it.
-	const restored = names.filter((n) => applied.has(n));
-	const open = names.filter((n) => !applied.has(n));
-	for (const name of open)
+	for (const name of names)
 		for (const item of restoreItemsOf(
 			"environments",
 			rows.filter((r) => r.name === name)
 		)) {
-			if (applied.has(item) || rootWaived.has(item)) continue;
+			// A restored part is done; a restored environment still counts, its protection is ignored.
+			if (rootWaived.has(item) || (item !== name && applied.has(item))) continue;
 			const [, part, ...rest] = item === name ? [] : ["", ...item.slice(name.length + 1).split("/")];
 			const what =
 				part === undefined ? `environment ${name}` : `${part === "var" ? "variable" : "branch policy"} ${rest.join("/")} of ${name}`;
@@ -356,16 +354,22 @@ function waitingLine(chain: ChainRecord, names: string[]): string {
 				commands.push(`${what}: "${waiveWords(chain, "environments", item)} --reason <text>"`);
 			else later.push(what);
 		}
-	let line = `environment(s) ${names.join(", ")} on ${chain.oldName} wait until the repo is public: GitHub ignores or refuses their protection in a private repo on most plans. Once the cleaned code is pushed and the other settings are back, make the repo public: https://github.com/${chain.oldName}/settings. Then have the agent run settings_restore for environments again.`;
+	const restored = names.filter((n) => applied.has(n) && !rootWaived.has(n));
+	const open = names.filter((n) => !applied.has(n));
+	let line = "";
 	if (restored.length > 0)
-		line += ` The protection of ${restored.join(", ")} was already restored, so Actions stays off while the repo is private.`;
-	if (open.length === 0) return line;
-	line += ` If the repo is to stay private, first remove ${open.join(", ")} from the workflows. A workflow that names a missing environment creates it without protection.`;
+		line += ` If the repo is to stay private, GitHub ignores the protection of ${restored.join(", ")}, which was already restored: remove it from the workflows, or accept that they run without it.`;
+	if (open.length > 0)
+		line += ` If the repo is to stay private, first remove ${open.join(", ")} from the workflows. A workflow that names a missing environment creates it without protection.`;
 	if (commands.length > 0) line += ` Then have root waive each: ${commands.join("; ")}.`;
 	if (later.length > 0)
 		line += ` Root can't waive these yet: ${later.join(", ")}. Have the agent run settings_restore for environments once; its answer then names the commands.`;
 	return line;
 }
+
+/** What a person can do about environments that wait: make the repo public, or {@link privateWay}. */
+const waitingLine = (chain: ChainRecord, names: string[]): string =>
+	`environment(s) ${names.join(", ")} on ${chain.oldName} wait until the repo is public: GitHub ignores or refuses their protection in a private repo on most plans. Once the cleaned code is pushed and the other settings are back, make the repo public: https://github.com/${chain.oldName}/settings. Then have the agent run settings_restore for environments again.${privateWay(chain, names)}`;
 
 /** The waiting environments that are not done: the environment or a part recorded as waiting is neither restored nor
  * waived by root. */
@@ -386,7 +390,7 @@ function environmentsRefusal(chain: ChainRecord, hidden: boolean): string | unde
 	const blocked = protectedEnvironments(chain).filter((n) => n && !waivedByRoot.has(n) && (hidden || !applied.has(n)));
 	if (blocked.length === 0) return undefined;
 	if (blocked.every((n) => applied.has(n)))
-		return `settings_restore actions is refused while the repo is private: GitHub ignores the protection of ${blocked.join(", ")}. Make the repo public again.`;
+		return `settings_restore actions is refused while the repo is private: GitHub ignores the protection of ${blocked.join(", ")}. Make the repo public again.${privateWay(chain, blocked)}`;
 	return `settings_restore actions is refused while snapshot environment(s) with protection rules are neither applied nor root-waived: ${blocked.join(", ")} — have root waive with "sudo gh-broker scrub waive <chain> environments <name> --reason <text>"`;
 }
 
@@ -424,6 +428,8 @@ export function waiveRefusal(chain: ChainRecord, kind: string, item: string, by:
 	if (item === "actions:off") return `${what} can't be waived: it records that Actions could not be switched back off`;
 	if (by === "agent" && kind === "environments" && protectedEnvironments(chain).includes(item))
 		return `"${item}" is a protected environment (the snapshot's protection rules are access control) — waiving it needs ROOT: ${run}`;
+	// A restored environment of a repo that was public has no protection while the repo is private: root may give it up.
+	if (by === "root" && kind === "environments" && restoredAndWaiting(chain, item)) return undefined;
 	const seen = lastFailure(chain, kind, item);
 	if (!seen)
 		return by === "root"
@@ -470,9 +476,34 @@ const UNDONE: Record<string, string> = {
 	secret_access: "The repo can't use it until someone adds the repo to it."
 };
 
+/** Whether `item` is a restored environment whose protection waits for the repo to be public. */
+function restoredAndWaiting(chain: ChainRecord, item: string): boolean {
+	return (chain.restoreKinds.environments ?? []).includes(item) && waitingEnvironments(chain).includes(item);
+}
+
+/** Whether a waive of this environment item gives it up because the repo stays private: it was waiting, or it is a
+ * restored environment whose protection GitHub ignores there. */
+function givenUpForPrivate(chain: ChainRecord, item: string): boolean {
+	if (!waitingEnvironments(chain).some((n) => item === n || item.startsWith(`${n}/`))) return false;
+	return restoredAndWaiting(chain, item) || lastFailure(chain, "environments", item)?.kind === "protected-env";
+}
+
+/** The environment items root gave up because the repo stays private, for `session_status`. */
+function givenUpItems(chain: ChainRecord): string[] {
+	const waived = (chain.waivedItems.environments ?? []).filter((w) => w.by === "root").map((w) => w.item);
+	try {
+		return waived.filter((item) => givenUpForPrivate(chain, item));
+	} catch {
+		// A snapshot that can't be read is shown by restoreComplete.
+		return [];
+	}
+}
+
 /** What root's waive of an access item or `actions` leaves undone, or undefined for any other kind. */
 export function staysUndone(chain: ChainRecord, kind: string, item: string): string | undefined {
 	if (!ACCESS_KINDS.includes(kind) && kind !== "actions" && kind !== "secret_access") return undefined;
+	if (kind === "environments" && givenUpForPrivate(chain, item))
+		return `waived ${kind} "${item}" on ${chain.oldName}: given up because the repo stays private. GitHub ignores or refuses the protection there, and a workflow that names a missing environment creates it without protection.`;
 	const left = UNDONE[kind] ?? "It stays unset until someone sets it.";
 	return `waived ${kind} "${item}" on ${chain.oldName} (last failure: ${lastFailure(chain, kind, item)?.status}). ${left}`;
 }
@@ -3786,6 +3817,7 @@ export class ScrubService implements ScrubVerbs {
 						: [],
 					snapshotKinds: chain.snapshot ? Object.keys(chain.snapshot.kinds) : [],
 					restoreComplete: this.restoreCompleteShown(chain),
+					...(givenUpItems(chain).length > 0 ? { givenUpAsRepoStaysPrivate: givenUpItems(chain) } : {}),
 					secretAccessRun: chain.secretAccess !== null,
 					onboarding: chain.onboarding
 						? { workflow: chain.onboarding.workflow, runId: chain.onboarding.runId, bound: chain.onboarding.bound }
