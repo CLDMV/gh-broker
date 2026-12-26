@@ -14,8 +14,6 @@
  */
 
 /**
-
-/**
  * A state file that is gone while an earlier one lies beside it (#396) isn't a first start. And what `reset` and
  * `import` leave behind: the old file when the write fails, the unfinished chains they drop, no live grant and no
  * reservation.
@@ -206,6 +204,66 @@ describe("a state file that is gone while an earlier one is there", () => {
 		expect(store.read().ok).toBe(true);
 		w.bak(state());
 		expect(store.read().ok).toBe(false);
+	});
+
+	it("names the newest dated file, not a copy made by hand", async () => {
+		const w = world();
+		const dated = w.bak(state({ clockFloorMs: T0 + 5_000_000 }));
+		w.save(state(), `${w.statePath}.old.bak`);
+		expect((new ScrubStore(w.statePath).read() as { gone?: string }).gone).toContain(`an earlier one is here: ${dated}.`);
+		await w.run("reset");
+		expect(w.saved().clockFloorMs).toBe(T0 + 5_000_000);
+	});
+
+	it("names a copy made by hand when there is no dated file", () => {
+		const w = world();
+		const copy = w.save(state(), `${w.statePath}.bak`);
+		expect((new ScrubStore(w.statePath).read() as { gone?: string }).gone).toContain(`an earlier one is here: ${copy}.`);
+	});
+
+	it("says that the newest name is ahead of the clock, and names the one before it", () => {
+		const w = world();
+		const older = w.bak(state());
+		const later = w.save(state(), `${w.statePath}.2126-01-01T00-00-00-000Z.bak`);
+		expect((new ScrubStore(w.statePath).read() as { gone?: string }).gone).toContain(
+			`${later} (its name is ahead of the clock; the one before it is ${older})`
+		);
+	});
+
+	it("refuses a write after an empty state was remembered, and makes no file", () => {
+		const w = world();
+		const store = new ScrubStore(w.statePath);
+		const empty = store.read();
+		if (!empty.ok) throw new Error("unreadable");
+		w.bak(state());
+		expect(store.read().ok).toBe(false);
+		expect(() => store.write(empty.state)).toThrow();
+		expect(existsSync(w.statePath)).toBe(false);
+	});
+
+	it("is logged once", () => {
+		const w = world();
+		w.bak(state());
+		const store = new ScrubStore(w.statePath);
+		store.read();
+		store.read();
+		expect(vi.mocked(console.error).mock.calls.filter(([line]) => String(line).includes("state file is gone"))).toHaveLength(1);
+	});
+
+	it("is reset although an earlier file can't be read, which is named", async () => {
+		const w = world();
+		w.bak(state({ clockFloorMs: T0 + 5_000_000 }), 1);
+		const folder = `${w.statePath}.2026-12-02T00-00-00-000Z.bak`;
+		mkdirSync(folder);
+		await w.run("reset");
+		expect(w.saved().clockFloorMs).toBe(T0 + 5_000_000);
+		expect(w.said()).toContain(`skipped ${folder}, which can't be read (EISDIR).`);
+	});
+
+	it("is the reason another root command gives", async () => {
+		const w = world();
+		w.bak(state());
+		await expect(w.run("batch-revoke", "grant-1")).rejects.toThrow(/no readable scrub state at .*: its state file is gone/);
 	});
 
 	it("refuses calls with what root has to run", async () => {
