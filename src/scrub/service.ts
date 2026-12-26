@@ -378,7 +378,10 @@ const ACCESS_KINDS = ["meta", "features", "merge", "custom_properties", "variabl
 /** The snapshot environments that have protection rules: access control, which only root may leave unapplied. */
 function protectedEnvironments(chain: ChainRecord): string[] {
 	return snapshotRows("environments", chain.snapshot?.kinds.environments)
-		.filter((e) => Array.isArray(asRecord(e.detail)?.protection_rules) && (asRecord(e.detail)?.protection_rules as unknown[]).length > 0)
+		.filter((e) => {
+			const rules = asRecord(e.detail)?.protection_rules;
+			return Array.isArray(rules) && rules.length > 0;
+		})
 		.map((e) => String(e.name ?? ""));
 }
 
@@ -4750,7 +4753,7 @@ export class ScrubService implements ScrubVerbs {
 			if (this.isRateLimit(err)) throw err;
 			const status = errStatus(err) ?? 0;
 			const applied = new Set(chain.restoreKinds[kind] ?? []);
-			for (const item of restoreItemsOf(kind, (chain.snapshot?.kinds as Record<string, unknown> | undefined)?.[kind]))
+			for (const item of restoreItemsOf(kind, asRecord(chain.snapshot?.kinds)?.[kind]))
 				if (!applied.has(item)) failed.push({ item, status, kind: "read" });
 			return undefined;
 		}
@@ -7274,7 +7277,9 @@ export class ScrubService implements ScrubVerbs {
 		applied.actions = [];
 		tried = false;
 		const off = switched ? "Actions was switched off again" : "switching Actions off again failed";
-		return (await save(did && `${did}, and ${off}`))!;
+		const saved = await save(did && `${did}, and ${off}`);
+		if (saved === undefined) throw new Error("the restore result was not saved — run settings_restore again");
+		return saved;
 	}
 
 	/** Record one restore call's applied items and broker-seen failures, and settle the
