@@ -4020,7 +4020,7 @@ export class ScrubService implements ScrubVerbs {
 						: [],
 					snapshotKinds: chain.snapshot ? Object.keys(chain.snapshot.kinds) : [],
 					restoreComplete: this.restoreCompleteShown(chain),
-					...(givenUpItems(chain).length > 0 ? { givenUpAsRepoStaysPrivate: givenUpItems(chain) } : {}),
+					...(givenUpItems(chain).length > 0 ? { waived: { private: givenUpItems(chain) } } : {}),
 					secretAccessRun: chain.secretAccess !== null,
 					onboarding: chain.onboarding
 						? { workflow: chain.onboarding.workflow, runId: chain.onboarding.runId, bound: chain.onboarding.bound }
