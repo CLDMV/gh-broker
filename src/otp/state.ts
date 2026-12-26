@@ -536,7 +536,7 @@ export class OtpStateFile implements LockStateStore {
 				`${JSON.stringify(state, null, "\t")}\n`,
 				{},
 				{
-					folder: "try",
+					syncDir: true,
 					warn: warnOnce,
 					// A process that slept past the lock's age and lost it must not write over the new holder.
 					beforeRename: () => {

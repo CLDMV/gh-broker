@@ -350,7 +350,7 @@ export class ScrubStore {
 		const text = `${JSON.stringify(stamped, null, "\t")}\n`;
 		let written: string;
 		try {
-			written = writeFileAtomic(this.path, text, {}, { folder: "try", warn: warnOnce, beforeRename: () => this.requireUnchanged() });
+			written = writeFileAtomic(this.path, text, {}, { syncDir: true, warn: warnOnce, beforeRename: () => this.requireUnchanged() });
 		} catch (err) {
 			// The old signature stays: a file that landed during the write is read again, never written over.
 			this.cached = previous;
@@ -475,7 +475,7 @@ export class ScrubStore {
 		try {
 			// The temp file is read back before it replaces the good archive: it must be exactly the text just
 			// written (older entries may be the only copy), or the good file stays and the delete never runs.
-			writeFileAtomic(path, text, {}, { folder: "must", beforeRename: (tmp) => this.verifyArchive(tmp, text) });
+			writeFileAtomic(path, text, {}, { syncDir: "must", beforeRename: (tmp) => this.verifyArchive(tmp, text) });
 			// And once more from its final place, since the delete of the original follows.
 			this.verifyArchive(path, text);
 		} catch (err) {

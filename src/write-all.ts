@@ -64,8 +64,11 @@ export interface AtomicWriteIo {
 	fchown?: (fd: number, uid: number, gid: number) => void;
 	random?: (size: number) => Buffer;
 	beforeRename?: (tmp: string) => void;
-	/** fsync the folder after the rename. "must" throws when that fails, "try" reports it. Default: no sync. */
-	folder?: "must" | "try";
+	/**
+	 * fsync the containing folder after the rename, so the rename itself is durable. When that fails, `true` reports
+	 * it and "must" throws. Default false.
+	 */
+	syncDir?: boolean | "must";
 	/** Where a failed folder sync is reported (default: stderr). The file is written either way. */
 	warn?: (message: string) => void;
 }
@@ -87,7 +90,7 @@ export function writeFileAtomic(
 	path: string,
 	text: string,
 	{ uid, gid, mode = 0o600 }: { uid?: number; gid?: number; mode?: number },
-	{ fchown = fchownSync, random = randomBytes, beforeRename, folder, warn = printWarning }: AtomicWriteIo = {}
+	{ fchown = fchownSync, random = randomBytes, beforeRename, syncDir = false, warn = printWarning }: AtomicWriteIo = {}
 ): string {
 	const tmp = join(dirname(path), `.${basename(path)}.${random(8).toString("hex")}.tmp`);
 	const fd = openSync(tmp, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW, 0o600);
@@ -105,9 +108,9 @@ export function writeFileAtomic(
 		}
 		beforeRename?.(tmp);
 		renameSync(tmp, path);
-		const failed = folder && syncDirSync(dirname(path));
+		const failed = syncDir ? syncDirSync(dirname(path)) : undefined;
 		if (failed) {
-			if (folder === "must") throw new Error(failed);
+			if (syncDir === "must") throw new Error(failed);
 			warn(failed);
 		}
 		return signature;
@@ -293,7 +296,7 @@ export function writeFileFollowingLink(
 	const target = place ?? resolveWriteTarget(path, trustedUid, setting);
 	const before = io.beforeRename;
 	io = {
-		folder: "try", // the rename itself must survive a power cut
+		syncDir: true, // the rename itself must survive a power cut
 		...io,
 		// The place is worked out again just before the rename. If it moved (a link was changed meanwhile), nothing is
 		// written. What is left is the time between this check and the rename itself: the temp file lies in the real

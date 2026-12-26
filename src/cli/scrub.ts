@@ -1062,7 +1062,7 @@ export function writeScrubFile(
 		{ ...owner, mode: 0o600 },
 		{
 			...io,
-			folder: "try",
+			syncDir: true,
 			beforeRename: (tmp) => {
 				if (expected !== undefined && fileSignature(path) !== expected) {
 					// The old store was already moved aside and the broker has since written its
