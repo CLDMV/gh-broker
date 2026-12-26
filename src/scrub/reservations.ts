@@ -172,12 +172,32 @@ export function mayBeOf(record: { createdAt?: string }, second: number): boolean
 	return at === undefined || at === second;
 }
 
+/** The chains whose records may be of an issue that a chain's search can find. A scrub takes the lock only while the
+ * holding repo has no issue, so only its own chains, ended ones too, can have put one there or taken one from there. The
+ * old repo also still has what an earlier scrub put back, until every issue has left it (`snapshotted`). */
+export function rivalChains(
+	state: ScrubState,
+	{ scrub, chain }: { scrub: { scrubId: string }; chain: { phase: ChainRecord["phase"] } },
+	searched: "holding" | "old"
+): ChainRecord[] {
+	const earlierToo = searched === "old" && chain.phase === "snapshotted";
+	return Object.values(state.scrubs)
+		.filter((s) => earlierToo || s.scrubId === scrub.scrubId)
+		.flatMap((s) => s.chains);
+}
+
 /** The `pending:` records other than `own` of an issue that may be of that second: one transferred issue could be any of
- * theirs as well. Every chain's count, as an issue can carry more than one transfer, unless `repoIds` keeps it to the
- * chains of those repos: `resolve` passes the ones the named issue's history shows. */
-export function pendingAt(state: ScrubState, createdAt: string, own: readonly string[], repoIds?: ReadonlyArray<number | null>): string[] {
+ * theirs as well. Every one of the {@link rivalChains}' counts, as an issue can carry more than one transfer, unless
+ * `repoIds` keeps it to the chains of those repos: `resolve` passes the ones the named issue's history shows. */
+export function pendingAt(
+	state: ScrubState,
+	scope: Parameters<typeof rivalChains>[1],
+	createdAt: string,
+	own: readonly string[],
+	repoIds?: ReadonlyArray<number | null>
+): string[] {
 	const second = secondOf(createdAt, "the recorded creation time");
-	const chains = Object.values(state.scrubs).flatMap((s) => s.chains);
+	const chains = rivalChains(state, scope, "holding");
 	const records = chains.filter((c) => repoIds === undefined || repoIds.includes(c.oldId)).flatMap((c) => Object.entries(c.movedOut));
 	return records
 		.filter(([k]) => k.startsWith("pending:") && !own.includes(k))
