@@ -547,6 +547,7 @@ const isStampable = (
 const isCreateAttempts = (v: unknown): v is Array<{ at: string; nonce: string }> =>
 	Array.isArray(v) && v.every((a) => isObject(a) && isIso(a.at) && typeof a.nonce === "string" && a.nonce !== "");
 const isCount = (v: unknown): v is number => typeof v === "number" && Number.isSafeInteger(v) && v >= 0;
+const isStranded = (v: unknown): v is NonNullable<ChainRecord["stranded"]> => isObject(v) && isIso(v.at) && isCount(v.count);
 const isObject = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null && !Array.isArray(v);
 
 /** The destructive-set shape as the validator sees it: counts may be null (not read yet), flags may not. */
@@ -728,8 +729,7 @@ function parseChain(v: unknown, place: Place): ChainRecord | undefined {
 	if (!isObject(v.delete) || !isObject(v.create) || !isStampable(v.delete) || !isStampable(v.create)) return undefined;
 	// The create attempts (design #291 §4, PC): a malformed list rejects the file (fail closed).
 	if (v.create.attempts !== undefined && !isCreateAttempts(v.create.attempts)) return undefined;
-	if (v.stranded !== undefined && !(isObject(v.stranded) && isIso(v.stranded.at) && isCount(v.stranded.count)))
-		return refuse(place, "stranded");
+	if (v.stranded !== undefined && !isStranded(v.stranded)) return refuse(place, "stranded");
 	// The foreign records: one per number a foreign issue or a 410 holds, the node id
 	// optional (a 410 has none). Malformed entries reject the file (fail closed).
 	const foreign: ChainRecord["foreign"] = [];
@@ -828,7 +828,7 @@ function parseChain(v: unknown, place: Place): ChainRecord | undefined {
 		finishedAt: typeof times.finishedAt === "string" ? times.finishedAt : null,
 		abortedAt: typeof times.abortedAt === "string" ? times.abortedAt : null,
 		stepsAccepted: [...v.stepsAccepted],
-		...(isObject(v.stranded) ? { stranded: { at: v.stranded.at as string, count: v.stranded.count as number } } : {})
+		...(isStranded(v.stranded) ? { stranded: { at: v.stranded.at, count: v.stranded.count } } : {})
 	};
 }
 
