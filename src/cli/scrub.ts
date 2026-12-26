@@ -36,6 +36,7 @@ import { aheadLines, type OtpDeps } from "./otp-cli.ts";
 export { appendManualLine };
 import { scrubStatePath } from "../scrub/paths.ts";
 import { dirname, join } from "node:path";
+import { isDeepStrictEqual } from "node:util";
 import { chainOver, closeOpenSessions, endGrants } from "../scrub/reservations.ts";
 import { phaseStep, type ArchiveIdentity } from "../scrub/types.ts";
 import type { HoldingMarker } from "../core/verbs/scrub/holding-lock.ts";
@@ -939,32 +940,40 @@ const marksFor = (config: ConfigLayer, d: ScrubDeps, repair: boolean): string[] 
 	return d.readState ? aheadLines(config, { readState: d.readState, now: d.now }) : [];
 };
 
-/** The unfinished chains the new state doesn't have or has at an earlier step, and how to get them back. */
+/** A chain's record as the file holds it, sessions apart. */
+const saved = (chain: ChainRecord): unknown => JSON.parse(JSON.stringify({ ...chain, sessions: [] }));
+
+/** How the new state's record of a chain differs from the one before, sessions apart, in the report's words. */
+function chainChange(was: ChainRecord, now: ChainRecord | undefined): string | undefined {
+	if (!now) return chainOver(was) ? undefined : "not in the new state";
+	if (chainOver(now) || isDeepStrictEqual(saved(was), saved(now))) return undefined;
+	if (phaseStep(now.phase) < phaseStep(was.phase)) return "set back";
+	const gone = Object.keys(was.movedOut).some((key) => !Object.hasOwn(now.movedOut, key));
+	return gone ? "records of moved issues missing" : "differs";
+}
+
+/** The chains the new state doesn't have or records differently, and how to get the earlier records back. */
 function reportLost(d: ScrubDeps, before: Before, next: ScrubState, aside: string | undefined, repair: boolean): void {
 	const moved = aside ?? before.bak;
 	if (before.unreadable) {
-		d.log(
-			`the state from before can't be read, so it can't be said which unfinished scrubs are gone.${moved ? ` It is at ${moved}.` : ""}`
-		);
+		d.log(`what the new state leaves out can't be listed, no earlier file can be read.${moved ? ` The earlier file is at ${moved}.` : ""}`);
 		return;
 	}
-	const chains = Object.values(before.state?.scrubs ?? {}).flatMap((s) =>
-		s.chains.map((c) => ({
-			c,
-			now: next.scrubs[s.scrubId]?.chains.find((n) => n.oldId === c.oldId && n.nonce === c.nonce),
-			name: `${c.oldName}, scrub ${s.scrubId}`
-		}))
-	);
-	const lost = chains.filter(({ c, now }) => !now && !chainOver(c)).map(({ c, name }) => `not in the new state: ${name}, phase ${c.phase}`);
-	const back = chains.flatMap(({ c, now, name }) =>
-		now && !chainOver(now) && phaseStep(now.phase) < phaseStep(c.phase)
-			? [`set back: ${name}, was at phase ${c.phase}, now at phase ${now.phase}`]
-			: []
-	);
-	if (back.length > 0) back.push("What was done since then is no longer recorded: compare with GitHub before going on.");
-	for (const line of [...lost, ...back]) d.log(line);
+	const lost: string[] = [];
+	const changed: string[] = [];
+	for (const s of Object.values(before.state?.scrubs ?? {}))
+		for (const c of s.chains) {
+			const now = next.scrubs[s.scrubId]?.chains.find((n) => n.oldId === c.oldId && n.nonce === c.nonce);
+			const how = chainChange(c, now);
+			if (how === undefined) continue;
+			const name = `${how}: ${c.oldName}, scrub ${s.scrubId}`;
+			if (now) changed.push(`${name}, was at phase ${c.phase}, now at phase ${now.phase}`);
+			else lost.push(`${name}, phase ${c.phase}`);
+		}
+	if (changed.length > 0) changed.push("The records differ from the ones before: compare with GitHub before going on.");
+	for (const line of [...lost, ...changed]) d.log(line);
 	// After a repair the moved file still holds the wrong time.
-	if (lost.length + back.length > 0) d.log(`To undo: sudo gh-broker scrub import ${moved}${repair ? " --clock" : ""}`);
+	if (lost.length + changed.length > 0) d.log(`To undo: sudo gh-broker scrub import ${moved}${repair ? " --clock" : ""}`);
 }
 
 /** `sudo gh-broker scrub reset`: move the current store aside, start fresh, start a cooldown. */
