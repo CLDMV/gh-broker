@@ -292,6 +292,8 @@ export async function createScrub(
 				}
 			}
 			if (state) console.error(`gh-broker: scrub is not exposed: ${state}`);
+			// A switch on of Actions that a stop cut off is settled now, not only at the next call (#482).
+			else await service.settleSwitches();
 		},
 		start: () => void check()
 	};
