@@ -445,10 +445,11 @@ export function staysUndone(chain: ChainRecord, kind: string, item: string): str
 }
 
 /** The one way a phase goes back: a switch back off that failed leaves Actions on, so a waive of `actions` no
- * longer holds and a chain it moved to `actions-on` is `restored` again. */
+ * longer holds, an earlier applied `actions` doesn't either, and a chain at `actions-on` is `restored` again. */
 function dropActionsWaiver(chain: ChainRecord): ChainRecord {
 	const phase = chain.phase === "actions-on" ? "restored" : chain.phase;
-	return { ...chain, phase, waivedItems: { ...chain.waivedItems, actions: [] } };
+	const restoreKinds = { ...chain.restoreKinds, actions: [] };
+	return { ...chain, phase, restoreKinds, waivedItems: { ...chain.waivedItems, actions: [] } };
 }
 
 /**
