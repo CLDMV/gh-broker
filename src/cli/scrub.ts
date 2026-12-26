@@ -599,7 +599,7 @@ function leftBehind(chain: ChainRecord): string[] {
 						? "In the holding repo or already in the recreated repo, as a transfer back got no answer"
 						: claimed("rebuild", m.originalNumber)
 							? "In the holding repo, and a rebuilt copy may exist, as a rebuild got no answer"
-							: "In the holding repo, and nothing will move them back";
+							: "Recorded as in the holding repo, and nothing will move them back";
 		const issue = `#${m.originalNumber}${landed === undefined ? "" : ` (landed on #${landed})`}`;
 		places.set(where, [...(places.get(where) ?? []), issue]);
 	}
