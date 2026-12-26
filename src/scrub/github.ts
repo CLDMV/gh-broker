@@ -46,7 +46,7 @@ import { readDestructionSet } from "../core/verbs/scrub/destruction.ts";
 import { readSnapshot, type SnapshotRead } from "../core/verbs/scrub/snapshot.ts";
 import { holdingIssueCount, readHoldingMarker, writeHoldingMarker, type HoldingMarker } from "../core/verbs/scrub/holding-lock.ts";
 import type { LockReason } from "../core/verbs/scrub/lock-reason.ts";
-import { maxIssueNumber } from "../core/verbs/scrub/max-number.ts";
+import { maxDiscussionNumber, maxIssueNumber } from "../core/verbs/scrub/max-number.ts";
 import { npmRegistryPath } from "../core/verbs/scrub/npm-path.ts";
 import type { DestructionSet } from "./types.ts";
 import { errMessage, errStatus, isRecord, isRecordArray } from "./narrow.ts";
@@ -440,9 +440,10 @@ export function scrubGithub(source: () => Octokit, holdingRepo: string, opts: { 
 			const parsed = split(fullName);
 			return repoIdentity(octokit(), `${parsed.owner}/${parsed.repo}`, signal());
 		},
-		maxIssueNumber: (fullName) => {
+		// The highest number taken in the repo, a discussion's included.
+		maxIssueNumber: async (fullName) => {
 			const { owner, repo } = split(fullName);
-			return maxIssueNumber(octokit(), owner, repo, signal());
+			return Math.max(await maxIssueNumber(octokit(), owner, repo, signal()), await maxDiscussionNumber(octokit(), owner, repo, signal()));
 		},
 		destructionSet: (fullName, repoId) => {
 			const { owner, repo } = split(fullName);
