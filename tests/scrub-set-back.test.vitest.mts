@@ -14,8 +14,8 @@
  */
 
 /**
- * `import` names a scrub it sets back to an earlier step (#487): its name, the step before, the step now, and that what
- * was done since is to be compared with GitHub.
+ * `import` names a scrub it records differently (#487): what differs, the phase before, the phase now, and that it is to
+ * be compared with GitHub.
  */
 
 import { describe, it, expect, afterAll } from "vitest";
@@ -99,7 +99,10 @@ async function imported(before: ScrubState, from: ScrubState): Promise<string> {
 		readStore: (p: string) => readScrubFile(p),
 		writeStore: (p: string, next: ScrubState, expected: string) => writeScrubFile(p, next, OWNER, { expected })
 	};
-	const config: any = { scrub: { holdingRepo: "example-org/holding", protectedRepos: [] } };
+	const config: any = {
+		otp: { statePath: join(dir, "otp-state.json") },
+		scrub: { holdingRepo: "example-org/holding", protectedRepos: [] }
+	};
 	await scrubCommand("import", [source], config, deps);
 	return logs.join("\n");
 }
@@ -125,14 +128,29 @@ describe("an import that sets a scrub back", () => {
 		expect(said.match(/To undo:/g)).toHaveLength(1);
 	});
 
+	const moved = { "node-3": { originalNumber: 3, resolution: "in-holding", createdAt: "2026-01-01T00:00:00Z" } };
+
 	it.each([
-		["at the same step", "deleted", "deleted"],
-		["further on", "moved-out", "deleted"],
-		["aborted now", "deleted", "aborted"],
-		["finished now", "aborted", "finished"]
+		["moved issues it no longer records", "records of moved issues missing", { movedOut: moved }, {}, "snapshotted"],
+		["a lower next number", "differs", { nextNumber: 5 }, { nextNumber: 2 }, "created"],
+		["more recorded than before", "differs", {}, { movedOut: moved }, "snapshotted"]
+	])("names %s", async (_name, how, was, now, phase) => {
+		const said = await imported(state(chain(phase, was)), state(chain(phase, now)));
+		expect(said).toContain(`${how}: example-org/repo, scrub scrub-1, was at phase ${phase}, now at phase ${phase}`);
+		expect(said).toContain(ADVICE);
+		expect(said).toMatch(/To undo: sudo gh-broker scrub import \S+\.bak/);
+	});
+
+	const session = { name: "s", openedAt: "2026-12-01T00:00:00.000Z", expiresAt: "2026-12-01T01:00:00.000Z", declared: {}, remaining: {} };
+
+	it.each([
+		["that has the same record", chain("deleted"), chain("deleted")],
+		["whose sessions alone differ", chain("deleted", { sessions: [session] }), chain("deleted")],
+		["that is aborted now", chain("deleted"), chain("aborted")],
+		["that is finished now", chain("aborted"), chain("finished")]
 	])("says nothing about one %s", async (_name, was, now) => {
-		const said = await imported(state(chain(was)), state(chain(now)));
-		expect(said).not.toContain("set back:");
+		const said = await imported(state(was), state(now));
+		expect(said).not.toContain("scrub-1");
 		expect(said).not.toContain(ADVICE);
 		expect(said).not.toContain("To undo:");
 	});
