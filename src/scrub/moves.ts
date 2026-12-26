@@ -25,26 +25,22 @@
 import { couldBeFrom, sourcePlace, type ScrubGithub } from "./github.ts";
 import { errMessage } from "./narrow.ts";
 import {
-	closeOpenSessions,
 	issuesInHolding,
 	mayBeOf,
 	pendingAt,
 	recordedNodes,
 	recordSecond,
 	retireWay,
-	rivalChains
+	rivalChains,
+	claimStale,
+	chainOver,
+	endChainAt
 } from "./reservations.ts";
-import { escapeText } from "../escape-text.ts";
+import { escapeText, sentence } from "../escape-text.ts";
 import { shellQuote } from "../shell-quote.ts";
 import type { ChainRecord, HaltRecord, ScrubState } from "./types.ts";
 
 export type MovedRecord = ChainRecord["movedOut"][string];
-
-/** A number claim older than this has no running holder. */
-export const CLAIM_STALE_MS = 10 * 60_000;
-
-/** Whether the call that claimed a number can still be running. */
-export const claimStale = (claim: NonNullable<ChainRecord["claim"]>, now: number): boolean => Date.parse(claim.at) <= now - CLAIM_STALE_MS;
 
 /** The pauses before the looks after the first and the second request of a call. */
 export const LOOK_AFTER_MS = [5_000, 15_000] as const;
@@ -99,6 +95,9 @@ export function withTransfer(chain: ChainRecord, nodeId: string, at: string): { 
 	return { chain: { ...chain, transfers: { ...chain.transfers, [nodeId]: at } }, previous: chain.transfers?.[nodeId] };
 }
 
+/** The `landedNode` of a record or a halt, where the issue's new id is known. */
+export const landedAs = (node: string | undefined): { landedNode?: string } => (node === undefined ? {} : { landedNode: node });
+
 export interface MovedNode {
 	nodeId?: string;
 	number: number;
@@ -109,6 +108,8 @@ export interface Arrival {
 	to: "holding" | "back";
 	keys: string[];
 	nodes: MovedNode[];
+	/** Found by the search of the holding repo rather than by the record's own id. */
+	searched?: boolean;
 }
 
 export type Seen =
@@ -207,7 +208,8 @@ export async function lookById(ctx: LookContext, move: Omit<OpenMove, "at">, ope
 	}
 }
 
-const notFound = (group: ReadonlyArray<[string, MovedRecord]>): string =>
+/** How the lost issues of one second are named. */
+export const notFound = (group: ReadonlyArray<[string, MovedRecord]>): string =>
 	`${group.map(([, m]) => `#${m.originalNumber}`).join(", ")} ${group.length === 1 ? "is" : "are"} not found by GitHub (deleted, moved, or hidden from the token)`;
 
 /**
@@ -228,7 +230,7 @@ export async function lookListed(ctx: LookContext, createdAt: string, lost: Read
 			const unplaced = (m: MovedRecord): boolean =>
 				m.resolution === "returned" ? m.landedNode === undefined : m.resolution === "in-holding" || m.resolution === "rebuilt-pending";
 			const ended = rivalChains(state, { scrub: { scrubId: ctx.scrubId }, chain }, "old").filter(
-				(c) => c.oldId === chain.oldId && c.nonce !== chain.nonce && (c.phase === "aborted" || c.phase === "finished")
+				(c) => c.oldId === chain.oldId && c.nonce !== chain.nonce && chainOver(c)
 			);
 			if (ended.some((c) => Object.values(c.movedOut).some((m) => mayBeOf(m, second) && unplaced(m))))
 				return unknown("and a chain that ended has a record that may be of that second and whose place isn't known either");
@@ -281,9 +283,9 @@ async function searchHolding(ctx: LookContext, move: OpenMove, also: readonly Op
 				apart: true,
 				why: `${which}: the node lookup found nothing and no holding issue matches its creation time — the transfer's outcome is unknown. ${recovery}`
 			};
-		return { is: "arrived", to: "holding", keys: [key], nodes: [{ nodeId: hit.nodeId, number: hit.number }] };
+		return { is: "arrived", to: "holding", keys: [key], nodes: [{ nodeId: hit.nodeId, number: hit.number }], searched: true };
 	} catch (err) {
-		return { is: "unknown", apart: true, why: `${which}: ${errMessage(err)}. ${recovery}` };
+		return { is: "unknown", apart: true, why: `${which}: ${sentence(errMessage(err))} ${recovery}` };
 	}
 }
 
@@ -392,8 +394,6 @@ export interface MoveHost {
 	sleep: (ms: number) => Promise<void>;
 	refused: (err: unknown) => boolean;
 	stops: (err: unknown) => boolean;
-	/** A first request that was refused leaves no entry: take it, and a `pending:` record, out. */
-	forget: (move: OpenMove) => Promise<void>;
 }
 
 export type Settled =
@@ -427,6 +427,8 @@ export async function settleMoves(host: MoveHost, about: (move: OpenMove) => boo
 		const seen = move.to === "holding" ? await searchHolding(ctx, move, [], arrivals) : await lookAt(ctx, move, open);
 		if (seen.is === "arrived") arrivals.push(seen);
 		else left.push({ move, seen });
+		// A search that can't tell stops here.
+		if (move.to === "holding" && seen.is === "unknown") break;
 	}
 	const unsettled = left.filter(({ move }) => !done(move.key));
 	const next = unsettled.find(({ seen }) => seen.is === "there") ?? unsettled[0];
@@ -479,6 +481,17 @@ export function moveText(chain: ChainRecord, move: Pick<OpenMove, "to" | "record
 	if (outcome.is === "unknown") return `${outcome.why}${move.to === "back" && outcome.apart ? retireWay(chain) : "."}${said}`;
 	const error = "error" in outcome && outcome.error !== undefined ? ` (${answerOf(outcome.error)})` : "";
 	return `GitHub hasn't confirmed the move of ${issue} ${way}${error}. It was still ${from} when last read. Run ${action} again: it looks first and only then repeats the move.`;
+}
+
+/** The text where a rebuild or placeholder waits on a move back that only `issue_transfer_back` may finish. */
+export function moveBeforeCreate(chain: ChainRecord, move: Pick<OpenMove, "record">): string {
+	const n = move.record.originalNumber;
+	return `Issue #${n} is being moved back to ${chain.oldName} and GitHub hasn't confirmed it. Run issue_transfer_back for it. If that can't finish, only root can end the scrub: sudo gh-broker scrub retire ${shellQuote(chain.oldName)} --strand ${issuesInHolding(chain).length}. Nothing was created.`;
+}
+
+/** The text where `repo_create` finds an open move, which only an older or imported state has: the new repo waits. */
+export function moveBeforeRepo(chain: ChainRecord, move: Pick<OpenMove, "record">): string {
+	return `Issue #${move.record.originalNumber} of ${chain.oldName} is being moved and GitHub hasn't confirmed it, so no repo was created. Only root can end the scrub: sudo gh-broker scrub retire ${shellQuote(chain.oldName)} --strand ${issuesInHolding(chain).length}.`;
 }
 
 /** The text where an action that doesn't move issues waits on an open move. `tail` says what did not happen. */
@@ -534,6 +547,7 @@ export function recordArrival(chain: ChainRecord, arrival: Arrival, { at, end = 
 					expected: chain.nextNumber,
 					landed: node.number,
 					nodeId: key,
+					...landedAs(node.nodeId),
 					originalNumber: record.originalNumber
 				}
 			};
@@ -541,7 +555,8 @@ export function recordArrival(chain: ChainRecord, arrival: Arrival, { at, end = 
 			originalNumber: record.originalNumber,
 			resolution: "transferred-back",
 			createdAt: record.createdAt,
-			landedNumber: node.number
+			landedNumber: node.number,
+			...landedAs(node.nodeId)
 		};
 		return {
 			chain: { ...without, movedOut, nextNumber: node.number + 1, claim, retry },
@@ -555,17 +570,12 @@ export function recordArrival(chain: ChainRecord, arrival: Arrival, { at, end = 
 			resolution: "returned",
 			// The listing of its second counts it while no node is kept.
 			...(record.createdAt === undefined ? {} : { createdAt: record.createdAt }),
-			...(only === undefined ? {} : { landedNode: only })
+			...landedAs(only)
 		};
 	const ends = end && !Object.values(movedOut).some((m) => m.resolution === "in-holding");
+	const back = { ...without, movedOut, claim, retry };
 	return {
-		chain: {
-			...without,
-			movedOut,
-			claim,
-			retry,
-			...(ends ? { phase: "aborted", abortedAt: at, sessions: closeOpenSessions(chain, at) } : {})
-		},
+		chain: ends ? endChainAt(back, "aborted", at) : back,
 		line:
 			arrival.nodes.length === 1
 				? `issue ${was} returned as ${now} (references to ${was} break)`
