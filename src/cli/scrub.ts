@@ -426,7 +426,7 @@ async function resume(rest: string[], config: ConfigLayer, d: ScrubDeps): Promis
 		}
 		const moved = { ...unhalted, offset, nextNumber, movedOut, rebuilt, foreign };
 		const stood = halt.kind === "shift" && (halt.intent === "placeholder" || halt.intent === "pull") ? halt.intent : undefined;
-		updated = advance(stood ? recordStandIn(moved, stood, halt.originalNumber!, halt.nodeId!) : moved);
+		updated = advance(stood ? recordStandIn(moved, stood, halt.originalNumber!, halt.nodeId!, halt.landed!) : moved);
 		// An issue that landed on another number is recorded now, so no move of it is open.
 		if (halt.kind === "shift" && halt.intent === "transfer-back") updated = withoutTransfer(updated, halt.nodeId!);
 		line =
