@@ -22,7 +22,7 @@
 import type { Octokit } from "@octokit/core";
 import { req, withSignal } from "./rest.ts";
 import { errStatus } from "./rest.ts";
-import type { RepoStops } from "./destruction.ts";
+import type { DestructionSet } from "./destruction.ts";
 import { escapeText } from "../../../escape-text.ts";
 
 /** Split "owner/name" (or return undefined when the shape is wrong). */
@@ -45,28 +45,34 @@ export interface RepoIdentity {
 
 /** What a reserve read beyond the identity, and what the call and the chain's open already cover. */
 export interface StopsRead {
-	stops: RepoStops | undefined;
-	/** A first open: being archived and the object format stop only there. */
-	first: boolean;
-	/** The immutable tags the chain's open approved. */
-	approved: readonly string[];
+	/** The destruction read just made. */
+	set: DestructionSet;
+	/** A first open or a delete. A further session deletes nothing and isn't judged. */
+	step: "open" | "delete";
+	/** The chain under way, with what its open recorded. */
+	chain?: { destructionSet: DestructionSet | null } | undefined;
 	/** The call named `release.tags` in `accept`. */
 	accepted: boolean;
 }
 
-/** The one sentence about immutable tags, for the refusal and the approval texts. */
-export const immutableTagsText = (tags: readonly string[]): string =>
-	`Tags ${tags.map(escapeText).join(", ")} can never be used again under this repo name. Whoever installs one of them can't any more.`;
+/** The one sentence about immutable tags, for the refusal (which names `most` of them) and the approval texts (all). */
+export const immutableTagsText = (tags: readonly string[], most = tags.length): string => {
+	const named = tags.slice(0, most).map(escapeText).join(", ");
+	const rest = tags.length > most ? ` and ${tags.length - most} more (${tags.length} in all)` : "";
+	return `Tags ${named}${rest} can never be used again under this repo name. Whoever installs one of them can't any more.`;
+};
 
-function refuseStops(fullName: string, { stops, first, approved, accepted }: StopsRead): string | undefined {
-	if (!stops)
-		return `Whether ${fullName} is archived, which object format it has and which releases are immutable could not all be read. Reserve again.`;
-	if (first && stops.archived) return `${fullName} is archived, so its issues can't be moved. Unarchive it first.`;
-	if (first && stops.format === "sha256")
-		return `${fullName} uses SHA-256. Scrub can only recreate a SHA-1 repo, so its code could not be pushed back.`;
+function refuseStops(fullName: string, { set, step, chain, accepted }: StopsRead): string | undefined {
+	const { stops } = set;
+	if (!stops) return `${set.gap ?? `The stops of ${fullName} could not be read`}.`;
+	if (step === "open" && stops.archived) return `${fullName} is archived, so its issues can't be moved. Unarchive it first.`;
+	// A delete judges the format only for a chain whose open didn't look at it: a format never changes.
+	if (stops.format === "sha256" && (step === "open" || (chain && !chain.destructionSet?.stops)))
+		return `${fullName} uses SHA-256. Scrub can only recreate a SHA-1 repo, so its code could not be pushed back.${step === "delete" ? " Abort this chain." : ""}`;
+	const approved = chain?.destructionSet?.stops?.immutable ?? [];
 	const fresh = stops.immutable.filter((tag) => !approved.includes(tag));
 	if (fresh.length > 0 && !accepted)
-		return `${fullName} has immutable releases. ${immutableTagsText(fresh)} To go on, reserve with accept: ["release.tags"] (in a batch, on this repo's item).`;
+		return `${fullName} has immutable releases. ${immutableTagsText(fresh, 20)} To go on, reserve with accept: ["release.tags"] (in a batch, on this repo's item).`;
 	return undefined;
 }
 
