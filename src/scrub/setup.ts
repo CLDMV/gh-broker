@@ -273,8 +273,7 @@ export async function createScrub(
 			} else if (typeof login !== "string" || !login) {
 				state = `the scrub credential's GitHub login could not be resolved — the marker adoption needs it; check the credential's access; ${TRIED_AGAIN}`;
 			} else {
-				// The protected set is the config's own list, by id — the holding repo is often in
-				// it too (it is protected like any other repo), and both sets carry it. The ids
+				// The protected set is every repo of scrubRepoNames, by id: the config's list and the holding repo. The ids
 				// resolved above, so the guards here cannot trip (fail closed if they do).
 				const scrub = config.scrub;
 				if (!scrub) {
@@ -284,18 +283,12 @@ export async function createScrub(
 					if (!holding || holding.id === undefined) {
 						state = "the holding repo's id is missing from the settled list — refusing fail closed";
 					} else {
-						const protectedNames = new Set(scrub.protectedRepos ?? []);
-						const ids = repos.map((r) => (protectedNames.has(r.name) ? r.id : undefined));
-						if (ids.some((id) => id === undefined)) {
-							state = "a protected repo's id is missing from the settled list — refusing fail closed";
-						} else {
-							repoIds = {
-								holdingId: holding.id,
-								protectedIds: new Set(ids.filter((id): id is number => id !== undefined)),
-								scrubLogin: login
-							};
-							state = undefined;
-						}
+						repoIds = {
+							holdingId: holding.id,
+							protectedIds: new Set(repos.flatMap((r) => (r.id === undefined ? [] : [r.id]))),
+							scrubLogin: login
+						};
+						state = undefined;
 					}
 				}
 			}
