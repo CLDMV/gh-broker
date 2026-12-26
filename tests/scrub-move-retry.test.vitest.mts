@@ -17,9 +17,12 @@
  * A move that got no answer: look, then ask again (#383).
  */
 
+import { join } from "node:path";
 import { describe, it, expect, vi, afterAll } from "vitest";
 import { confirmMove, lookAt, openMoves, recordArrival, type LookContext, type OpenMove, type Seen } from "../src/scrub/moves.ts";
 import type { ChainRecord } from "../src/scrub/types.ts";
+import { scrubCommand } from "../src/cli/scrub.ts";
+import { readScrubFile, writeScrubFile } from "../src/scrub/store.ts";
 import { T0, actionArgs, chain, cleanRestoreDirs, iso, restoreHarness, scrubFixture } from "./helpers/scrub-restore-harness.mts";
 import type { ScrubGithub } from "../src/scrub/github.ts";
 
@@ -468,5 +471,65 @@ describe("the actions over an open move", () => {
 			/GitHub refuses to move issue #4.*sudo gh-broker scrub retire example-org\/repo --strand 1/
 		);
 		expect(transferNode).toHaveBeenCalledTimes(2);
+	});
+});
+
+/** Root's commands over the same store. */
+function root(h: ReturnType<typeof broker>["h"], over: Record<string, unknown> = {}) {
+	const out: string[] = [];
+	const owner = { uid: process.getuid?.() ?? 0, gid: process.getgid?.() ?? 0 };
+	const deps = {
+		log: (line: string) => void out.push(line),
+		error: (line: string) => void out.push(line),
+		now: () => T0 + 60 * 60_000,
+		readStore: (path: string) => readScrubFile(path),
+		writeStore: (path: string, state: never, expected: string) => writeScrubFile(path, state, owner, { expected }),
+		holdingRepoId: async () => HOLDING_ID,
+		audit: () => {},
+		...over
+	};
+	const run = (command: string, ...args: string[]) =>
+		scrubCommand(command, [REPO, ...args], { otp: { statePath: join(h.dir, "otp.json") } } as never, deps as never);
+	return { out, run };
+}
+
+describe("root's commands over an open move", () => {
+	it("15: clearing an old claim leaves the move it stood for open", async () => {
+		const record = created({ claim: { number: 4, intent: "transfer-back", at: iso(T0) } });
+		const { h, stored } = broker(record, {}, NEW_ID);
+		const r = root(h, { issueNodeById: async () => at("n4", 1, HOLDING_ID), issueAt: async () => undefined });
+		expect(await r.run("resolve", "claim")).toBe(0);
+		expect(stored().claim).toBeNull();
+		expect(stored().transfers).toEqual({ n4: iso(T0) });
+	});
+
+	it("clearing a claim records a move that has arrived", async () => {
+		const record = created({ claim: { number: 4, intent: "transfer-back", at: iso(T0) }, transfers: { n4: iso(T0) } });
+		const { h, stored } = broker(record, {}, NEW_ID);
+		const r = root(h, { issueNodeById: async () => at("n4", 4, NEW_ID) });
+		expect(await r.run("resolve", "claim")).toBe(0);
+		expect(stored().movedOut.n4).toMatchObject({ resolution: "transferred-back" });
+		expect(stored().transfers).toBeUndefined();
+	});
+
+	it("14: retire records a move that has arrived instead of naming it", async () => {
+		const record = created({ transfers: { n4: iso(T0) } });
+		const { h, stored } = broker(record, {}, NEW_ID);
+		const r = root(h, { issueNodeById: async () => at("n4", 4, NEW_ID) });
+		await r.run("retire", "--strand", "0");
+		expect(stored().movedOut.n4).toMatchObject({ resolution: "transferred-back" });
+		expect(r.out.join("\n")).not.toContain("never confirmed it");
+	});
+
+	it("18: after a returned issue on the wrong number is accepted, it is recorded once and nothing is open", async () => {
+		const record = created({
+			transfers: { n4: iso(T0) },
+			halt: { at: iso(T0), kind: "shift", reason: "landed elsewhere", intent: "transfer-back", originalNumber: 4, landed: 5, nodeId: "n4" }
+		} as Partial<ChainRecord>);
+		const { h, stored } = broker(record, {}, NEW_ID);
+		expect(await root(h).run("resume", "--accept-shift")).toBe(0);
+		expect(stored().movedOut.n4).toMatchObject({ resolution: "transferred-back" });
+		expect(Object.keys(stored().movedOut)).toEqual(["n4"]);
+		expect(stored().transfers).toBeUndefined();
 	});
 });
