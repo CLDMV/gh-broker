@@ -14,8 +14,6 @@
  */
 
 /**
-
-/**
  * A recorded time that is ahead of the clock (#396): root repairs it with `reset --clock` or `import --clock`, a running
  * daemon takes the repair over, and without `--clock` the time never goes back.
  */
@@ -23,7 +21,7 @@
 import { describe, it, expect, vi, beforeEach, afterEach, afterAll } from "vitest";
 import { mkdirSync, mkdtempSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { ScrubStore, readScrubFile } from "../src/scrub/store.ts";
+import { ScrubStore, clockHint, readScrubFile } from "../src/scrub/store.ts";
 import { ScrubService } from "../src/scrub/service.ts";
 import { scrubCommand, writeScrubFile } from "../src/cli/scrub.ts";
 import { hashToken } from "../src/scrub/reservations.ts";
@@ -223,17 +221,19 @@ describe("a recorded time ahead of the clock", () => {
 				scrubs: withChains(
 					chain({ sessions: [session(NOW - 1000), session(NOW + YEAR)], claim }),
 					chain({ oldId: 12, nonce: "n-2", phase: "finished", finishedAt: iso(NOW + YEAR) }),
-					chain({ oldId: 13, nonce: "n-3", phase: "aborted", abortedAt: iso(NOW - 1000) })
+					chain({ oldId: 13, nonce: "n-3", phase: "aborted", abortedAt: iso(NOW - 1000) }),
+					chain({ oldId: 14, nonce: "n-4", phase: "aborted", abortedAt: iso(NOW + YEAR) })
 				)
 			})
 		);
 		await w.run("import", w.statePath, "--clock");
-		const [open, finished, aborted] = w.saved().scrubs["scrub-1"]!.chains;
+		const [open, finished, aborted, later] = w.saved().scrubs["scrub-1"]!.chains;
 		expect(open!.sessions[0]!.closedAt).toBeUndefined();
 		expect(open!.sessions[1]!.closedAt).toBe(iso(NOW));
 		expect(open!.claim!.at).toBe(iso(NOW));
 		expect(finished!.finishedAt).toBe(iso(NOW));
 		expect(aborted!.abortedAt).toBe(iso(NOW - 1000));
+		expect(later!.abortedAt).toBe(iso(NOW));
 	});
 
 	it("is taken from the clock by reset --clock", async () => {
@@ -264,6 +264,9 @@ describe("a recorded time ahead of the clock", () => {
 		writeScrubFile(from, state({ clockSet: 4 }), OWNER);
 		await w.run("import", from);
 		expect(w.saved().clockSet).toBe(5);
+		w.save(state());
+		await w.run("import", from);
+		expect(w.saved().clockSet).toBeUndefined();
 	});
 
 	it("is refused as a file when the mark of a repair is no time", () => {
@@ -290,6 +293,18 @@ describe("a running daemon", () => {
 		expect(floorAfterWrite(w, store)).toBe(NOW);
 	});
 
+	it("takes one repair over once: the same file's mark doesn't lower the time again", async () => {
+		const w = world();
+		w.save(state({ clockSet: 7 }));
+		const store = new ScrubStore(w.statePath);
+		store.read();
+		vi.setSystemTime(NOW + 10_000);
+		expect(floorAfterWrite(w, store)).toBe(NOW + 10_000);
+		vi.setSystemTime(NOW);
+		w.save(state({ clockSet: 7 }));
+		expect(floorAfterWrite(w, store)).toBe(NOW + 10_000);
+	});
+
 	it("keeps its time after a plain reset over a corrupt file", async () => {
 		const w = world();
 		w.save(ahead());
@@ -301,7 +316,39 @@ describe("a running daemon", () => {
 	});
 });
 
+describe("an undo and a missing file", () => {
+	it("says --clock on the undo line after a repair, and not otherwise", async () => {
+		const w = world();
+		w.save(ahead({ scrubs: withChains(chain()) }));
+		await w.run("reset", "--clock");
+		expect(w.said()).toMatch(/To undo: sudo gh-broker scrub import \S+\.bak --clock/);
+		const plain = world();
+		plain.save(state({ scrubs: withChains(chain()) }));
+		await plain.run("reset");
+		expect(plain.said()).toMatch(/To undo: sudo gh-broker scrub import \S+\.bak$/m);
+	});
+
+	it("names reset --clock when there is no state file to import", () => {
+		const w = world();
+		expect(clockHint(w.statePath)).toContain('"sudo gh-broker scrub reset --clock"');
+		w.save(state());
+		expect(clockHint(w.statePath)).toContain(`"sudo gh-broker scrub import ${w.statePath} --clock"`);
+	});
+});
+
 describe("codes marked as spent ahead of the clock", () => {
+	it("don't stop the repair when the OTP state can't be read at all", async () => {
+		const w = world();
+		w.deps.readState = () => {
+			throw new Error("EIO: failed");
+		};
+		w.save(ahead({ scrubs: withChains(chain()) }));
+		await w.run("reset", "--clock");
+		expect(w.saved().clockFloorMs).toBe(NOW);
+		expect(w.said()).toContain(`${w.config.otp.statePath} can't be read (EIO: failed)`);
+		expect(w.said()).toContain("To undo");
+	});
+
 	it("are named by --clock, and only by it", async () => {
 		const w = world();
 		w.otp.state.lastAcceptedStep = Math.floor((NOW + 3_600_000) / 30_000);

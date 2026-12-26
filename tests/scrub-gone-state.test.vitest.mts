@@ -160,7 +160,7 @@ function world() {
 			credential: "cred:scrub-pat",
 			otpSeed: "cred:scrub-seed",
 			holdingRepo: "example-org/holding",
-			protectedRepos: ["example-org/infra"]
+			protectedRepos: ["example-org/infra", "example-org/holding"]
 		}
 	};
 	const logs: string[] = [];
