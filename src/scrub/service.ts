@@ -69,7 +69,7 @@ import type { HoldingMarker } from "../core/verbs/scrub/holding-lock.ts";
 import { acquiredAtOf, markerRefusal, stateLockRefusal } from "./lock-check.ts";
 import { MARKER_TICK_MS, MarkerKeeper, markerSignature } from "./marker.ts";
 import type { SnapshotRead } from "../core/verbs/scrub/snapshot.ts";
-import type { ScrubGithub } from "./github.ts";
+import { sourcePlace, type ScrubGithub } from "./github.ts";
 import { Pacer } from "./pacer.ts";
 import {
 	ACTIONS,
@@ -4750,27 +4750,27 @@ export class ScrubService implements ScrubVerbs {
 				});
 			const sourceNodeId = key.slice("pending:".length);
 			const node = await this.gh.issueNodeById(sourceNodeId);
-			if (node && node.repoDatabaseId === holdingDatabaseId) {
+			const place = await sourcePlace(node, { oldId: scope.chain.oldId, number: record.originalNumber }, async () => holdingDatabaseId);
+			if (place.at === "holding") {
 				// The transfer kept the node id: the issue is in holding under the same id.
-				settled.push({ from: key, to: node.nodeId, record: { ...record, resolution: "in-holding" as const } });
+				settled.push({ from: key, to: place.node.nodeId, record: { ...record, resolution: "in-holding" as const } });
 				continue;
 			}
-			if (node && node.repoDatabaseId === scope.chain.oldId) {
-				// The issue is still in the old repo — but only a match on the ORIGINAL
-				// NUMBER rules out stale GraphQL data. Anything else halts.
-				if (node.number !== record.originalNumber)
-					throw new ScrubRefusal(
-						`the transfer record for issue #${record.originalNumber} (node ${sourceNodeId}) points at a repo-${scope.chain.oldId} issue numbered ${node.number}, not the recorded original — the data is stale. The recovery is root's "sudo gh-broker scrub resolve ${scope.chain.oldName} ${sourceNodeId}"`,
-						{ scrub: { action, scrubId: scope.scrub.scrubId, chain: scope.chain.oldName, target: scope.chain.oldName } }
-					);
+			// Only a match on the ORIGINAL NUMBER rules out stale GraphQL data. Anything else halts.
+			if (place.at === "renumbered")
+				throw new ScrubRefusal(
+					`the transfer record for issue #${record.originalNumber} (node ${sourceNodeId}) points at a repo-${scope.chain.oldId} issue numbered ${place.node.number}, not the recorded original — the data is stale. The recovery is root's "sudo gh-broker scrub resolve ${scope.chain.oldName} ${sourceNodeId}"`,
+					{ scrub: { action, scrubId: scope.scrub.scrubId, chain: scope.chain.oldName, target: scope.chain.oldName } }
+				);
+			if (place.at === "old") {
 				// A match: the transfer never landed, and the next transfer-out will find
 				// the issue again. Dropping is provably safe here.
 				settled.push({ from: key, record });
 				continue;
 			}
-			if (node)
+			if (place.at === "elsewhere")
 				throw new ScrubRefusal(
-					`the transfer record for issue #${record.originalNumber} (node ${sourceNodeId}) now lives in repo id ${node.repoDatabaseId} — not the chain's old repo and not holding. The chain is halted until the record resolves: transfer that issue into the holding repo, then run the action again`,
+					`the transfer record for issue #${record.originalNumber} (node ${sourceNodeId}) now lives in repo id ${place.node.repoDatabaseId} — not the chain's old repo and not holding. The chain is halted until the record resolves: transfer that issue into the holding repo, then run the action again`,
 					{ scrub: { action, scrubId: scope.scrub.scrubId, chain: scope.chain.oldName, target: scope.chain.oldName } }
 				);
 			unfound.push([key, record]);
