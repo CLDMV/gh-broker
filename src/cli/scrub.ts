@@ -37,7 +37,7 @@ export { appendManualLine };
 import { scrubStatePath } from "../scrub/paths.ts";
 import { dirname, join } from "node:path";
 import { chainOver, closeOpenSessions, endGrants } from "../scrub/reservations.ts";
-import { asRecord, type ArchiveIdentity, type ChainPhase } from "../scrub/types.ts";
+import { asRecord, phaseStep, type ArchiveIdentity, type ChainPhase } from "../scrub/types.ts";
 import type { HoldingMarker } from "../core/verbs/scrub/holding-lock.ts";
 import { errMessage, errnoCode, errStatus, isChainArchive } from "../scrub/narrow.ts";
 import { advance, requireReadableKinds } from "../scrub/service.ts";
@@ -944,7 +944,7 @@ const marksFor = (config: ConfigLayer, d: ScrubDeps, repair: boolean): string[] 
 	return d.readState ? aheadLines(config, { readState: d.readState, now: d.now }) : [];
 };
 
-/** The unfinished chains the new state doesn't have, and how to get them back. */
+/** The unfinished chains the new state doesn't have or has at an earlier step, and how to get them back. */
 function reportLost(d: ScrubDeps, before: Before, next: ScrubState, aside: string | undefined, repair: boolean): void {
 	const moved = aside ?? before.bak;
 	if (before.unreadable) {
@@ -953,14 +953,23 @@ function reportLost(d: ScrubDeps, before: Before, next: ScrubState, aside: strin
 		);
 		return;
 	}
-	const lost = Object.values(before.state?.scrubs ?? {}).flatMap((s) =>
-		s.chains
-			.filter((c) => !chainOver(c) && !next.scrubs[s.scrubId]?.chains.some((n) => n.oldId === c.oldId && n.nonce === c.nonce))
-			.map((c) => `not in the new state: ${c.oldName}, scrub ${s.scrubId}, phase ${c.phase}`)
+	const chains = Object.values(before.state?.scrubs ?? {}).flatMap((s) =>
+		s.chains.map((c) => ({
+			c,
+			now: next.scrubs[s.scrubId]?.chains.find((n) => n.oldId === c.oldId && n.nonce === c.nonce),
+			name: `${c.oldName}, scrub ${s.scrubId}`
+		}))
 	);
-	for (const line of lost) d.log(line);
+	const lost = chains.filter(({ c, now }) => !now && !chainOver(c)).map(({ c, name }) => `not in the new state: ${name}, phase ${c.phase}`);
+	const back = chains.flatMap(({ c, now, name }) =>
+		now && !chainOver(now) && phaseStep(now.phase) < phaseStep(c.phase)
+			? [`set back: ${name}, was at phase ${c.phase}, now at phase ${now.phase}`]
+			: []
+	);
+	if (back.length > 0) back.push("What was done since then is no longer recorded: compare with GitHub before going on.");
+	for (const line of [...lost, ...back]) d.log(line);
 	// After a repair the moved file still holds the wrong time.
-	if (lost.length > 0) d.log(`To undo: sudo gh-broker scrub import ${moved}${repair ? " --clock" : ""}`);
+	if (lost.length + back.length > 0) d.log(`To undo: sudo gh-broker scrub import ${moved}${repair ? " --clock" : ""}`);
 }
 
 /** `sudo gh-broker scrub reset`: move the current store aside, start fresh, start a cooldown. */
