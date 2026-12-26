@@ -27,6 +27,7 @@ afterAll(() => cleanRestoreDirs());
 
 const AT = iso(T0);
 const OLD_ID = 11;
+const OTHER_ID = 33;
 
 type Moved = ChainRecord["movedOut"];
 type Listed = { nodeId: string; number: number; from: Array<number | null> };
@@ -82,14 +83,18 @@ describe("the adoption search", () => {
 });
 
 /** A transfer-out on a chain with pending records, over the real search. */
-function adopting(movedOut: Moved, issues: Listed[], over: { retired?: Moved; node?: (id: string) => Promise<Node> } = {}) {
+function adopting(
+	movedOut: Moved,
+	issues: Listed[],
+	over: { retired?: Moved; oldId?: number; node?: (id: string) => Promise<Node>; action?: string } = {}
+) {
 	const chains = [moving(movedOut)];
-	if (over.retired) chains.unshift(ended(over.retired));
+	if (over.retired) chains.unshift({ ...ended(over.retired), ...(over.oldId === undefined ? {} : { oldId: over.oldId }) });
 	const h = restoreHarness(scrubFixture(chains), {
 		issueNodeById: over.node ?? (async () => undefined),
 		findTransferredIssue: holds(...issues)
 	});
-	const run = () => h.call(actionArgs({ action: "issue_transfer_out" }));
+	const run = () => h.call(actionArgs({ action: over.action ?? "issue_transfer_out" }));
 	const stored = () => h.readState().scrubs["scrub-1"]!.chains.find((c) => c.phase !== "aborted")!.movedOut;
 	return { h, run, stored };
 }
@@ -116,6 +121,28 @@ describe("the broker's own adoption", () => {
 		const a = adopting({ "pending:node-1": pending(1), "pending:node-2": pending(2) }, [listed("node-77")]);
 		await expect(a.run()).rejects.toThrow(/could not be adopted.*pending:node-2/);
 		expect(Object.keys(a.stored())).toEqual(["pending:node-1", "pending:node-2"]);
+	});
+
+	it("halts `abort` too, and leaves the recorded issue's record as it was", async () => {
+		const a = adopting({ "node-88": recorded(2), "pending:node-1": pending(1) }, [listed("node-88")], { action: "abort" });
+		await expect(a.run()).rejects.toThrow(/could not be adopted.*outcome is unknown/);
+		expect(a.stored()["node-88"]).toEqual(recorded(2));
+		expect(a.stored()["pending:node-1"]).toEqual(pending(1));
+	});
+
+	it("counts a record of another repo's chain that the same issue would fit", async () => {
+		const a = adopting({ "pending:node-1": pending(1) }, [listed("node-77")], {
+			retired: { "pending:node-5": pending(2) },
+			oldId: 99
+		});
+		await expect(a.run()).rejects.toThrow(/could not be adopted.*pending:node-5/);
+	});
+
+	it("says to transfer an issue that is in a third repo into the holding repo", async () => {
+		const a = adopting({ "pending:node-1": pending(1) }, [], {
+			node: async (id) => ({ nodeId: id, number: 1, repoDatabaseId: OTHER_ID })
+		});
+		await expect(a.run()).rejects.toThrow(/transfer that issue into the holding repo, then run the action again/);
 	});
 
 	it("takes it when the other record's issue never left the old repo", async () => {
