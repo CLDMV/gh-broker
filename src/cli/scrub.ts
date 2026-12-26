@@ -189,6 +189,43 @@ function noHaltFor(way: ResumeWay, chainName: string, halts: readonly HaltRecord
 	return `the halt at ${chainName} is not a squatter halt (${first.kind}); --accept-shift is the recovery`;
 }
 
+/** A scrub store as one command read it, with the one unfinished chain it names. */
+interface ChainRead {
+	path: string;
+	seen: string;
+	state: ScrubState;
+	scrub: ScrubState["scrubs"][string];
+	chain: ChainRecord;
+}
+
+/** Reads the store and finds the one unfinished chain at `chainName`; `apart` ends the refusal of two. */
+function unfinishedChain(config: ConfigLayer, d: ScrubDeps, chainName: string, apart = "name them apart or retire one first"): ChainRead {
+	const path = scrubStatePath(config);
+	const seen = fileSignature(path);
+	const reading = d.readStore(path);
+	if (reading.status !== "ok") throw unreadable(path, reading);
+	const live = Object.values(reading.state.scrubs)
+		.flatMap((scrub) => scrub.chains.map((chain) => ({ scrub, chain })))
+		.filter(
+			({ chain }) => chain.oldName.toLowerCase() === chainName.toLowerCase() && chain.phase !== "finished" && chain.phase !== "aborted"
+		);
+	const [found, another] = live;
+	if (!found) throw new Error(`no unfinished chain at ${chainName} in the scrub store (a finished or aborted chain is history)`);
+	if (another) throw new Error(`${live.length} unfinished chains at ${chainName} — ${apart}`);
+	return { path, seen, state: reading.state, ...found };
+}
+
+/** The read's state with its chain replaced by `after`, by identity: a finished chain of the same name is left alone. */
+function withChain({ state, scrub, chain }: ChainRead, after: ChainRecord): ScrubState {
+	const chains = scrub.chains.map((c) => (c === chain ? after : c));
+	return { ...state, scrubs: { ...state.scrubs, [scrub.scrubId]: { ...scrub, chains } } };
+}
+
+/** Saves the chain a command changed, with its manual.md line. */
+function saveChain(config: ConfigLayer, d: ScrubDeps, read: ChainRead, after: ChainRecord, line: string | string[] | undefined): void {
+	saveWithLine(d, config, read.path, withChain(read, after), read.seen, line);
+}
+
 /**
  * `sudo gh-broker scrub resume <chain> --accept-shift | --after-squat` (design #291 §4c,
  * Halt and resume): the only recovery after the delete. --accept-shift applies the halt's
@@ -208,17 +245,8 @@ async function resume(rest: string[], config: ConfigLayer, d: ScrubDeps): Promis
 	const modes = [acceptShift, afterSquat, afterBatch].filter(Boolean).length;
 	if (!chainName || modes !== 1)
 		throw new Error("name the chain and one mode: sudo gh-broker scrub resume <chain> --accept-shift | --after-squat | --after-batch");
-	const path = scrubStatePath(config);
-	const seen = fileSignature(path);
-	const reading = d.readStore(path);
-	if (reading.status !== "ok") throw unreadable(path, reading);
-	const matches = Object.values(reading.state.scrubs).flatMap((s) =>
-		s.chains.filter((c) => c.oldName.toLowerCase() === chainName.toLowerCase()).map((c) => ({ scrub: s, chain: c }))
-	);
-	const live = matches.filter((m) => m.chain.phase !== "finished" && m.chain.phase !== "aborted");
-	if (live.length === 0) throw new Error(`no unfinished chain at ${chainName} in the scrub store (a finished or aborted chain is history)`);
-	if (live.length > 1) throw new Error(`${live.length} unfinished chains at ${chainName} — name them apart or retire one first`);
-	const { scrub, chain } = live[0]!;
+	const read = unfinishedChain(config, d, chainName);
+	const { chain } = read;
 	const halts = haltsOf(chain);
 	const way: ResumeWay = acceptShift ? "--accept-shift" : afterSquat ? "--after-squat" : "--after-batch";
 	const mine = halts.filter((h) => HALT_WAYS[h.kind] === way);
@@ -335,15 +363,7 @@ async function resume(rest: string[], config: ConfigLayer, d: ScrubDeps): Promis
 				: `${chain.oldName}: number ${halt.expected} is ${halt.kind === "gone" ? "held by a deleted issue (410)" : `a foreign issue (node ${halt.nodeId})`} — accepted shift +1; offset ${offset}, nextNumber ${nextNumber}`;
 		said = `resumed ${chainName}: the ${halt.kind} halt is cleared, offset ${offset}, nextNumber ${nextNumber}.`;
 	}
-	const chains = scrub.chains.map((c) => (c === chain ? updated : c)); // by identity: a finished chain of the same name is left alone
-	saveWithLine(
-		d,
-		config,
-		path,
-		{ ...reading.state, scrubs: { ...reading.state.scrubs, [scrub.scrubId]: { ...scrub, chains } } },
-		seen,
-		line
-	);
+	saveChain(config, d, read, updated, line);
 	d.log(said);
 	// Every reason that goes is printed. A batch refusal's cause is not checked again here.
 	for (const h of lifted) d.log(`lifted ${h.kind}${h.kind === "batch-refused" ? " (not checked again)" : ""}: ${cleanHaltText(h.reason)}`);
@@ -370,29 +390,18 @@ async function resolve(rest: string[], config: ConfigLayer, d: ScrubDeps): Promi
 	if (adopted && notTransferred) throw new Error("give one outcome: --adopted <node id> or --not-transferred");
 	if (record === "claim" && (adopted || notTransferred))
 		throw new Error("`resolve <chain> claim` clears a claim and takes no outcome flag: drop --adopted / --not-transferred");
-	const path = scrubStatePath(config);
-	const seen = fileSignature(path);
-	const reading = d.readStore(path);
-	if (reading.status !== "ok") throw unreadable(path, reading);
-	const matches = Object.values(reading.state.scrubs).flatMap((s) =>
-		s.chains.filter((c) => c.oldName.toLowerCase() === chainName.toLowerCase()).map((c) => ({ scrub: s, chain: c }))
-	);
-	const live = matches.filter((m) => m.chain.phase !== "finished" && m.chain.phase !== "aborted");
-	if (live.length === 0) throw new Error(`no unfinished chain at ${chainName} in the scrub store (a finished or aborted chain is history)`);
-	if (live.length > 1) throw new Error(`${live.length} unfinished chains at ${chainName} — name them apart or retire one first`);
-	const { scrub, chain } = live[0]!;
+	const read = unfinishedChain(config, d, chainName);
+	const { scrub, chain } = read;
 	if (record === "claim") {
 		// Root's claim clear (design §4c): a claim whose holder died for good (a crash, a
 		// non-refundable error with no takeover) wedges the walk; this drops it. The next
 		// number-consuming call re-runs the pre-check and re-claims.
 		if (!chain.claim) throw new Error(`no claim is held at ${chainName}`);
-		const chains = scrub.chains.map((c) => (c === chain ? { ...chain, claim: null } : c)); // by identity
-		saveWithLine(
-			d,
+		saveChain(
 			config,
-			path,
-			{ ...reading.state, scrubs: { ...reading.state.scrubs, [scrub.scrubId]: { ...scrub, chains } } },
-			seen,
+			d,
+			read,
+			{ ...chain, claim: null },
 			`${chain.oldName}: the number claim on #${chain.claim.number} (${chain.claim.intent}) was cleared by root`
 		);
 		d.log(`cleared the claim on #${chain.claim.number} at ${chainName}.`);
@@ -403,18 +412,16 @@ async function resolve(rest: string[], config: ConfigLayer, d: ScrubDeps): Promi
 	if (!pending) throw new Error(`no pending transfer record "pending:${record}" at ${chainName}`);
 	// Root's word isn't enough: GitHub is asked first, and a read that fails or settles nothing refuses with the store
 	// untouched. `seen` was taken before the reads, so a change meanwhile stops the save.
-	if (adopted) await proveAdopted(d, reading.state, { scrub, chain }, record, adopted, pending);
+	if (adopted) await proveAdopted(d, read.state, { scrub, chain }, record, adopted, pending);
 	else await proveNotTransferred(d, chain, record, pending);
 	const movedOut = { ...chain.movedOut };
 	delete movedOut[key];
 	if (adopted) movedOut[adopted] = { originalNumber: pending.originalNumber, resolution: "in-holding", createdAt: pending.createdAt ?? "" };
-	const chains = scrub.chains.map((c) => (c === chain ? { ...chain, movedOut } : c)); // by identity
-	saveWithLine(
-		d,
+	saveChain(
 		config,
-		path,
-		{ ...reading.state, scrubs: { ...reading.state.scrubs, [scrub.scrubId]: { ...scrub, chains } } },
-		seen,
+		d,
+		read,
+		{ ...chain, movedOut },
 		`${chain.oldName}: transfer record for issue #${pending.originalNumber} resolved ${adopted ? `as adopted (node ${adopted})` : "as never transferred"}`
 	);
 	d.log(`resolved ${key} at ${chainName}${adopted ? ` as in-holding under ${adopted}` : " as never transferred"}.`);
@@ -797,17 +804,8 @@ function retire(rest: string[], config: ConfigLayer, d: ScrubDeps): number {
 	const chainName = args.words[0];
 	const given = args.values["--strand"];
 	if (!chainName) throw new Error("name the chain: sudo gh-broker scrub retire <chain>");
-	const path = scrubStatePath(config);
-	const seen = fileSignature(path);
-	const reading = d.readStore(path);
-	if (reading.status !== "ok") throw unreadable(path, reading);
-	const matches = Object.values(reading.state.scrubs).flatMap((s) =>
-		s.chains.filter((c) => c.oldName.toLowerCase() === chainName.toLowerCase()).map((c) => ({ scrub: s, chain: c }))
-	);
-	const live = matches.filter((m) => m.chain.phase !== "finished" && m.chain.phase !== "aborted");
-	if (live.length === 0) throw new Error(`no unfinished chain at ${chainName} in the scrub store (a finished or aborted chain is history)`);
-	if (live.length > 1) throw new Error(`${live.length} unfinished chains at ${chainName} — name them apart or retire one first`);
-	const { scrub, chain } = live[0]!;
+	const read = unfinishedChain(config, d, chainName);
+	const { scrub, chain } = read;
 	const count = issuesInHolding(chain).length;
 	const strands = count > 0 || chain.delete.attempted !== null;
 	const left = strands ? leftBehind(chain) : [];
@@ -829,27 +827,22 @@ function retire(rest: string[], config: ConfigLayer, d: ScrubDeps): number {
 		return 1;
 	}
 	const at = new Date(d.now()).toISOString();
-	const chains = scrub.chains.map((c) =>
-		c === chain
-			? {
-					...chain,
-					// The chain's open sessions close with it (round-3 item 3): a retired chain
-					// frees its share of the cap, like abort and finish do.
-					sessions: closeOpenSessions(chain, at),
-					phase: "aborted" as const,
-					abortedAt: at,
-					claim: null,
-					...(strands ? { stranded: { at, count } } : {})
-				}
-			: c
-	); // by identity
+	const retiredChain: ChainRecord = {
+		...chain,
+		// The chain's open sessions close with it (round-3 item 3): a retired chain
+		// frees its share of the cap, like abort and finish do.
+		sessions: closeOpenSessions(chain, at),
+		phase: "aborted",
+		abortedAt: at,
+		claim: null,
+		...(strands ? { stranded: { at, count } } : {})
+	};
 	const retired = `${chain.oldName}: the chain was retired by root — phase aborted`;
-	saveWithLine(
-		d,
+	saveChain(
 		config,
-		path,
-		{ ...reading.state, scrubs: { ...reading.state.scrubs, [scrub.scrubId]: { ...scrub, chains } } },
-		seen,
+		d,
+		read,
+		retiredChain,
 		strands ? [`${retired}, left behind for good:`, ...left.map((line) => `${chain.oldName}: ${line}`)] : retired
 	);
 	if (!strands) {
@@ -870,17 +863,8 @@ export async function waive(rest: string[], config: ConfigLayer, d: ScrubDeps): 
 	const reason = args.values["--reason"];
 	if (args.words.length < 3 || !reason) throw new Error("usage: sudo gh-broker scrub waive <chain> <kind> <item> --reason <text>");
 	const [chainName, kind, item] = args.words as [string, string, string];
-	const path = scrubStatePath(config);
-	const seen = fileSignature(path);
-	const reading = d.readStore(path);
-	if (reading.status !== "ok") throw unreadable(path, reading);
-	const matches = Object.values(reading.state.scrubs).flatMap((s) =>
-		s.chains.filter((c) => c.oldName.toLowerCase() === chainName.toLowerCase()).map((c) => ({ scrub: s, chain: c }))
-	);
-	const live = matches.filter((m) => m.chain.phase !== "finished" && m.chain.phase !== "aborted");
-	if (live.length === 0) throw new Error(`no unfinished chain at ${chainName} in the scrub store (a finished or aborted chain is history)`);
-	if (live.length > 1) throw new Error(`${live.length} unfinished chains at ${chainName} — name them apart or waive per scrub`);
-	const { scrub, chain } = live[0]!;
+	const read = unfinishedChain(config, d, chainName, "name them apart or waive per scrub");
+	const { chain } = read;
 	// A snapshot kind that cannot be read stops the waive before anything is saved, as the agent's calls do.
 	requireReadableKinds(chain);
 	const why = waiveRefusal(chain, kind, item, "root");
@@ -890,8 +874,7 @@ export async function waive(rest: string[], config: ConfigLayer, d: ScrubDeps): 
 	const next = waived(chain, kind, item, reason, "root");
 	const phase = next.phase;
 	const undone = staysUndone(chain, kind, item);
-	const chains = scrub.chains.map((c) => (c === chain ? next : c)); // by identity
-	saveWithLine(d, config, path, { ...reading.state, scrubs: { ...reading.state.scrubs, [scrub.scrubId]: { ...scrub, chains } } }, seen, [
+	saveChain(config, d, read, next, [
 		`${chain.oldName}: the restore of ${kind} "${item}" was waived BY ROOT: ${reason}`,
 		...(undone === undefined ? [] : [undone])
 	]);
