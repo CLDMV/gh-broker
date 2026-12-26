@@ -224,6 +224,8 @@ export function realDeps(): CliDeps {
 	let rootGithub: Promise<import("../scrub/github.ts").ScrubGithub> | undefined;
 	/** One client per command, so the credential is decrypted once. */
 	const scrubGithubForRoot = (): Promise<import("../scrub/github.ts").ScrubGithub> => (rootGithub ??= buildScrubGithubForRoot());
+	/** The configured holding repo, once `scrubGithubForRoot` has checked it is there. */
+	const holdingRepo = (): string => (JSON.parse(readFileSync(configPath(), "utf8")) as ConfigLayer).scrub!.holdingRepo!;
 	async function buildScrubGithubForRoot(): Promise<import("../scrub/github.ts").ScrubGithub> {
 		const { loadSecretStore, credName } = await import("../secrets.ts");
 		const { Octokit } = await import("@octokit/core");
@@ -303,6 +305,10 @@ export function realDeps(): CliDeps {
 		holdingMarkerRead: async () => (await scrubGithubForRoot()).holdingMarker(),
 		holdingMarkerDelete: async (sha) => (await scrubGithubForRoot()).deleteHoldingMarker(sha),
 		identity: async (fullName) => (await scrubGithubForRoot()).identity(fullName) ?? undefined,
+		holdingRepoId: async () => (await (await scrubGithubForRoot()).identity(holdingRepo()))?.id,
+		issueNodeById: async (nodeId) => (await scrubGithubForRoot()).issueNodeById(nodeId),
+		issueOrigin: async (nodeId) => (await scrubGithubForRoot()).issueOrigin(nodeId),
+		holdingIssuesAt: async (repoId, createdAt) => (await scrubGithubForRoot()).issuesAt(holdingRepo(), repoId, createdAt),
 		ownerListHas: async (fullName, id, ownerType) =>
 			(await import("../scrub/service.ts")).walkTwice(await scrubGithubForRoot(), fullName.split("/")[0]!, id, ownerType),
 		actionsEnabled: async (fullName) => (await scrubGithubForRoot()).actionsEnabled(fullName),
