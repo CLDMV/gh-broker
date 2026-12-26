@@ -71,7 +71,17 @@ import { MARKER_TICK_MS, MarkerKeeper, markerSignature } from "./marker.ts";
 import type { SnapshotRead } from "../core/verbs/scrub/snapshot.ts";
 import type { ScrubGithub } from "./github.ts";
 import { Pacer } from "./pacer.ts";
-import { ACTIONS, dispatchLater, dispatchRefusal, isOnboardingEntry, phaseRefusal, type ActionName } from "./phases.ts";
+import {
+	ACTIONS,
+	HALT_WAYS,
+	dispatchLater,
+	dispatchRefusal,
+	haltsOf,
+	isOnboardingEntry,
+	phaseRefusal,
+	resumeCommand,
+	type ActionName
+} from "./phases.ts";
 import {
 	closeOpenSessions,
 	liveShares,
@@ -401,7 +411,7 @@ export function staysUndone(chain: ChainRecord, kind: string, item: string): str
 	return `waived ${kind} "${item}" on ${chain.oldName} (last failure: ${lastFailure(chain, kind, item)?.status}). ${left}`;
 }
 
-/** The one way a phase goes back: a switch back off that failed leaves Actions on, so a waive of `actions` no
+/** A phase goes back here and in `restartedRecreate`, nowhere else. A switch back off that failed leaves Actions on, so a waive of `actions` no
  * longer holds, an earlier applied `actions` doesn't either, and a chain at `actions-on` is `restored` again. */
 function dropActionsWaiver(chain: ChainRecord): ChainRecord {
 	const phase = chain.phase === "actions-on" ? "restored" : chain.phase;
@@ -409,8 +419,69 @@ function dropActionsWaiver(chain: ChainRecord): ChainRecord {
 	return { ...chain, phase, restoreKinds, waivedItems: { ...chain.waivedItems, actions: [] } };
 }
 
+/** The owner's complete repo list, walked twice: whether `id` is in it, and whether the two walks agree. */
+export async function walkTwice(
+	gh: Pick<ScrubGithub, "ownerRepoList" | "authenticatedLogin">,
+	owner: string,
+	id: number,
+	ownerType: ChainRecord["ownerType"]
+): Promise<{ present: boolean; complete: boolean; currentFullName?: string }> {
+	const isOrg = ownerType ? ownerType === "Organization" : (await gh.authenticatedLogin()).toLowerCase() !== owner.toLowerCase();
+	// BOTH walks always run (round-15 item 1): the confirm needs the old id absent
+	// from a complete list that is also STABLE — a target in either walk, or walks
+	// that disagree while their lengths agree, is not that. The presence verdict is
+	// either walk's hit; the completeness verdict is the two walks' agreement.
+	const first = await gh.ownerRepoList(owner, isOrg);
+	const second = await gh.ownerRepoList(owner, isOrg);
+	const same = first.length === second.length && first.every((r, i) => r.id === second[i]?.id);
+	const hit = first.find((r) => r.id === id) ?? second.find((r) => r.id === id);
+	if (hit) return { present: true, complete: same, currentFullName: hit.fullName };
+	return { present: false, complete: same };
+}
+
+/** Why a recreated repo that is gone can't be started over, or undefined. An issue moved back or rebuilt in it went
+ * with it, and a halt about its numbers is cleared first. */
+export function restartRefusal(chain: ChainRecord): string | undefined {
+	const halts = haltsOf(chain);
+	const back =
+		Object.values(chain.movedOut).some((m) => ["transferred-back", "rebuilt-pending", "rebuilt"].includes(m.resolution)) ||
+		Object.keys(chain.rebuilt).length > 0 ||
+		halts.some((h) => h.kind === "shift" && h.intent !== "placeholder");
+	if (!back && chain.claim?.intent === "transfer-back")
+		return `an issue_transfer_back for #${chain.claim.number} got no answer, so that issue may have gone into the repo that is gone. If it is still in the holding repo, run "sudo gh-broker scrub resolve ${chain.oldName} claim" and then this again; if not, retire the chain: sudo gh-broker scrub retire ${chain.oldName}`;
+	if (back)
+		return `the recreated repo at ${chain.oldName} had issues moved back or rebuilt in it, and they went with it — restore the repo on GitHub, or retire the chain: sudo gh-broker scrub retire ${chain.oldName}`;
+	const numbers = halts.find((h) => HALT_WAYS[h.kind] === "--accept-shift");
+	if (numbers)
+		return `the chain at ${chain.oldName} still holds a ${numbers.kind} halt — clear it first: ${resumeCommand(chain.oldName, numbers.kind)}`;
+	return undefined;
+}
+
+/** The chain back in `deleted` for another `repo_create`: everything recorded about the recreated repo is dropped. The
+ * create attempts stay. A phase goes back here and in `dropActionsWaiver`, nowhere else. */
+export function restartedRecreate(chain: ChainRecord): ChainRecord {
+	return {
+		...chain,
+		phase: "deleted",
+		newId: null,
+		create: { attempted: null, confirmed: null, attempts: chain.create.attempts },
+		claim: null,
+		nextNumber: 1,
+		offset: 0,
+		foreign: [],
+		placeholders: [],
+		restoreKinds: {},
+		waivedItems: {},
+		restoreFailures: {},
+		secretAccess: null,
+		onboarding: null,
+		settingsDiffAt: null
+	};
+}
+
 /**
- * The one place a chain's phase moves forward after the repo is recreated, one step per call: `created` to
+ * The one place a chain's phase moves forward after the repo is recreated (it goes back only in `dropActionsWaiver`
+ * and `restartedRecreate`), one step per call: `created` to
  * `walked` when the walk is complete (a repo with nothing to walk is complete at once), `walked` to `restored`
  * when every restore item is applied or waived, and `restored` to `actions-on` when `actions` is applied or
  * waived. Every action that changes the records those rules read, and the open of a further session, writes
@@ -470,7 +541,7 @@ function sectionContextOf(context: ScrubAudit, scope2: { scrub: ScrubRecord }): 
 }
 
 /** What a call started on, named so that no later look-up can end on another chain. */
-type StartScope = { scrub: Pick<ScrubRecord, "scrubId">; chain: Pick<ChainRecord, "oldId" | "nonce" | "oldName"> };
+type StartScope = { scrub: Pick<ScrubRecord, "scrubId">; chain: Pick<ChainRecord, "oldId" | "nonce" | "oldName" | "newId"> };
 
 /** The reason on a drawn item that a cancel named while it was being drawn: it is never put back to ready. */
 const CANCEL_MIDWAY = "cancel came while it was being drawn";
@@ -484,7 +555,7 @@ const ackWayOn = (which: "an" | "a new", haltedAt?: string): string => {
 	const what = `${which} npm_ack naming every package with provenance`;
 	return haltedAt === undefined
 		? `Reserve ${what}`
-		: `Its chain is halted now: root first runs sudo gh-broker scrub resume ${haltedAt} --after-batch, then reserve ${what}`;
+		: `Its chain is halted now: root first runs ${resumeCommand(haltedAt, "batch-refused")}, then reserve ${what}`;
 };
 
 /** What the open draw reads before its compare-and-set. */
@@ -3651,9 +3722,7 @@ export class ScrubService implements ScrubVerbs {
 		recreated: { id: number } | null;
 		unresolved: { count: number; items: Array<{ issue: number; node: string }> };
 	} {
-		const halts = [chain.halt, ...(chain.haltMore ?? [])]
-			.filter((h): h is HaltRecord => h !== null && h !== undefined)
-			.map((h) => ({ kind: h.kind, reason: maskTokens(h.reason) }));
+		const halts = haltsOf(chain).map((h) => ({ kind: h.kind, reason: maskTokens(h.reason) }));
 		// A `pending:` record is normal during a transfer and is settled by the next
 		// issue_transfer_out or abort; it is not a halt, so it is reported apart from `halts`.
 		const pending = Object.entries(chain.movedOut)
@@ -4168,11 +4237,12 @@ export class ScrubService implements ScrubVerbs {
 
 	/** The chain an action started on, as `state` has it now: the same scrub, the same old id and
 	 * the same nonce, still unfinished. A chain that was reset or replaced under the same name is
-	 * another chain. */
+	 * another chain, and so is one whose recreated repo root started over while the call ran. */
 	private startedChain(state: ScrubState, start: StartScope): { scrub: ScrubRecord; chain: ChainRecord } | undefined {
 		const scrub = state.scrubs[start.scrub.scrubId];
 		const chain = scrub && this.findUnfinishedChain(scrub.chains, (c) => c.oldId === start.chain.oldId && c.nonce === start.chain.nonce);
-		return scrub && chain ? { scrub, chain } : undefined;
+		const dropped = start.chain.newId !== null && chain?.newId !== start.chain.newId;
+		return scrub && chain && !dropped ? { scrub, chain } : undefined;
 	}
 
 	/**
@@ -4309,7 +4379,7 @@ export class ScrubService implements ScrubVerbs {
 	 * The primary-only reads missed a PC halt buried in haltMore; this is the one PC
 	 * question, asked the same way everywhere (and the label the messages name). */
 	private pcHaltOf(c: ChainRecord): HaltRecord | undefined {
-		return [c.halt, ...(c.haltMore ?? [])].find((h): h is HaltRecord => h !== null && h !== undefined && h.label !== undefined);
+		return haltsOf(c).find((h) => h.label !== undefined);
 	}
 
 	private hasPcHalt(c: ChainRecord): boolean {
@@ -4398,17 +4468,7 @@ export class ScrubService implements ScrubVerbs {
 		ownerType?: ChainRecord["ownerType"]
 	): Promise<{ present: boolean; complete: boolean; capHit?: boolean; currentFullName?: string }> {
 		try {
-			const isOrg = ownerType ? ownerType === "Organization" : (await this.gh.authenticatedLogin()).toLowerCase() !== owner.toLowerCase();
-			// BOTH walks always run (round-15 item 1): the confirm needs the old id absent
-			// from a complete list that is also STABLE — a target in either walk, or walks
-			// that disagree while their lengths agree, is not that. The presence verdict is
-			// either walk's hit; the completeness verdict is the two walks' agreement.
-			const first = await this.gh.ownerRepoList(owner, isOrg);
-			const second = await this.gh.ownerRepoList(owner, isOrg);
-			const same = first.length === second.length && first.every((r, i) => r.id === second[i]?.id);
-			const hit = first.find((r) => r.id === id) ?? second.find((r) => r.id === id);
-			if (hit) return { present: true, complete: same, currentFullName: hit.fullName };
-			return { present: false, complete: same };
+			return await walkTwice(this.gh, owner, id, ownerType);
 		} catch (err) {
 			if (err instanceof Error && /more than 1000/.test(err.message)) return { present: false, complete: false, capHit: true };
 			return { present: false, complete: false };
@@ -6798,8 +6858,8 @@ export class ScrubService implements ScrubVerbs {
 		// repo — deleting it would turn a recoverable chain into retire-only.
 		const recovery =
 			label === "create-quieting"
-				? `the repo at ${scope.chain.oldName} is the broker's own proven repo — nothing to delete; the recovery is root's "sudo gh-broker scrub resume ${scope.chain.oldName} --after-squat" (it clears the halt; the next repo_create re-runs the quieting)`
-				: `the chain is halted; once a human has removed the repo at the name, the recovery is root's "sudo gh-broker scrub resume ${scope.chain.oldName} --after-squat"`;
+				? `the repo at ${scope.chain.oldName} is the broker's own proven repo — nothing to delete; the recovery is root's "${resumeCommand(scope.chain.oldName, "squat")}" (it clears the halt; the next repo_create re-runs the quieting)`
+				: `the chain is halted; once a human has removed the repo at the name, the recovery is root's "${resumeCommand(scope.chain.oldName, "squat")}"`;
 		return new ScrubRefusal(`${why} (${label}). ${recovery}`, { scrub: context });
 	}
 
@@ -8655,10 +8715,9 @@ export class ScrubService implements ScrubVerbs {
 			if (halt.label === "create-unproven" || halt.label === "create-squatted" || halt.label === "create-quieting")
 				this.revokeScrubGrants(scope2.scrub.scrubId, "halt");
 		});
-		throw new ScrubRefusal(
-			`${why} The chain is halted; the recovery is root's "sudo gh-broker scrub resume ${scope.chain.oldName} --accept-shift"`,
-			{ scrub: context }
-		);
+		throw new ScrubRefusal(`${why} The chain is halted; the recovery is root's "${resumeCommand(scope.chain.oldName, halt.kind)}"`, {
+			scrub: context
+		});
 	}
 
 	/**
