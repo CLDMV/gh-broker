@@ -660,7 +660,7 @@ describe("issue_transfer_out", () => {
 		expect(chain.movedOut["pending:node-4"]).toBeUndefined();
 	});
 
-	it("a pending record whose node still lives in the OLD repo was a transfer that never landed — dropped", async () => {
+	it("a pending record whose node still lives in the OLD repo was a transfer that never landed — sent again", async () => {
 		const h = harness();
 		(h.github.allIssues as ReturnType<typeof vi.fn>).mockResolvedValue({ count: 2, lowest: 4 });
 		h.seed(
@@ -669,7 +669,7 @@ describe("issue_transfer_out", () => {
 			])
 		);
 		// node(id) resolves to the issue still in the chain's old repo (id 11): provably no
-		// transfer landed — the record is dropped and the transfer proceeds normally.
+		// transfer landed — the same transfer is sent again.
 		(h.github.issueNodeById as ReturnType<typeof vi.fn>).mockResolvedValueOnce({ nodeId: "node-4", number: 4, repoDatabaseId: 11 });
 		await h.call(actionArgs({ action: "issue_transfer_out" }));
 		const chain = h.readState().scrubs!["scrub-1"]!.chains[0]!;
