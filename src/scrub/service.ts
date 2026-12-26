@@ -42,7 +42,17 @@ import { OtpRefusal, type Caller, type OtpAudit } from "../types.ts";
 import type { ScrubAudit, ScrubCallOutcome, ScrubVerbs } from "../router-core.ts";
 import type { ScrubDispatchEntry } from "../core/types.ts";
 import { SCRUB_ACTIONS, SCRUB_ACTION_ARG, SCRUB_ACTION_NAMES, SCRUB_BUDGETS, SCRUB_TOOL } from "../core/verbs/scrub/actions.ts";
-import { archiveNotice, busyReading, clockHint, lockedState, saveRefused, unreadReason, unreadRefusal, type ScrubStore } from "./store.ts";
+import {
+	archiveNotice,
+	busyReading,
+	clockHint,
+	lockedState,
+	saveRefused,
+	SCRUB_RETENTION_MS,
+	unreadReason,
+	unreadRefusal,
+	type ScrubStore
+} from "./store.ts";
 import type { ScrubRepoIds } from "./setup.ts";
 import {
 	effectiveNow,
@@ -132,6 +142,7 @@ import { shellQuote } from "../shell-quote.ts";
 import {
 	afterConfirm,
 	askRootForDelete,
+	DAY_MS,
 	deleteWentUnanswered,
 	goneByEarlierDelete,
 	lateDeleteLine,
@@ -1365,13 +1376,7 @@ export class ScrubService implements ScrubVerbs {
 	 * action that triggered it. Each pruned chain gets its own audit row.
 	 */
 	private async pruneRetention(): Promise<void> {
-		let pruned: Array<{ scrubId: string; chain: string }>;
-		// The chains that sent a DELETE nobody settled are kept 90 days, not 30: the audit line says which.
-		const before = this.store.read();
-		const lateDelete = new Set<string>();
-		if (before.ok)
-			for (const [id, scrub] of Object.entries(before.state.scrubs))
-				for (const c of scrub.chains) if (deleteWentUnanswered(c)) lateDelete.add(`${id}:${c.oldName}`);
+		let pruned: Awaited<ReturnType<ScrubStore["prune"]>>;
 		try {
 			pruned = await this.store.prune();
 		} catch (err) {
@@ -1383,7 +1388,7 @@ export class ScrubService implements ScrubVerbs {
 				tool: SCRUB_TOOL,
 				decision: "custom",
 				ok: true,
-				detail: `scrub chain ${p.chain} passed its ${lateDelete.has(`${p.scrubId}:${p.chain}`) ? "90" : "30"}-day retention — pruned with its archive`,
+				detail: `scrub chain ${p.chain} passed its ${p.days ?? SCRUB_RETENTION_MS / DAY_MS}-day retention — pruned with its archive`,
 				scrub: { action: "prune", scrubId: p.scrubId, chain: p.chain }
 			});
 	}

@@ -51,7 +51,7 @@ import {
 import { issuesInHolding, strandedChain } from "./reservations.ts";
 import { errnoCode, errMessage, isChainArchive } from "./narrow.ts";
 import { heldText, requireLock, withLock, type LockHandle, type LockResult } from "../lock.ts";
-import { deleteWentUnanswered } from "./unanswered.ts";
+import { DAY_MS, deleteWentUnanswered } from "./unanswered.ts";
 
 /** The archive folder's name, inside the store's directory (design #291 §3a). */
 export const ARCHIVE_DIR = "archive";
@@ -594,21 +594,25 @@ export class ScrubStore {
 	 * unparseable (a hand-edited store), are kept — nothing is pruned on a guess. Runs
 	 * under the store mutex and writes only when something was pruned; the archives are
 	 * unlinked only after that write landed, so a failed write never orphans a kept
-	 * chain's archive. Returns what went, for the audit.
+	 * chain's archive. Returns what went, for the audit; `days` is set for a chain that was kept longer than usual.
 	 */
-	async prune(): Promise<Array<{ scrubId: string; chain: string }>> {
+	async prune(): Promise<Array<{ scrubId: string; chain: string; days?: number }>> {
 		return this.run(() => {
 			const read = this.read();
 			if (!read.ok) return [];
 			const now = effectiveNow(read.state, this.now());
-			const pruned: Array<{ scrubId: string; chain: string }> = [];
+			const pruned: Array<{ scrubId: string; chain: string; days?: number }> = [];
 			const archives: Array<{ name: string; identity: ArchiveIdentity }> = [];
 			const scrubs: Record<string, ScrubRecord> = {};
 			let changed = false;
 			for (const [id, scrub] of Object.entries(read.state.scrubs)) {
 				const kept = scrub.chains.filter((c) => {
 					if (now <= keptUntil(c)) return true;
-					pruned.push({ scrubId: id, chain: c.oldName });
+					pruned.push({
+						scrubId: id,
+						chain: c.oldName,
+						...(deleteWentUnanswered(c) ? { days: SCRUB_LATE_DELETE_RETENTION_MS / DAY_MS } : {})
+					});
 					archives.push({ name: c.oldName, identity: { scrubId: id, oldId: c.oldId } });
 					return false;
 				});
