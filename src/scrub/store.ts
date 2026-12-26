@@ -76,10 +76,17 @@ export const busyReading = (code: string): string => `its state file could not b
 /** The name a store file gets when it is moved aside. */
 export const asidePath = (path: string, now: number): string => `${path}.${new Date(now).toISOString().replace(/[:.]/g, "-")}.bak`;
 
-/** The moved-aside files beside a store, newest last. Throws when the folder can't be listed. */
+/** A name {@link asidePath} makes, by its end. */
+const DATED = /\.\d{4}-\d\d-\d\dT\d\d-\d\d-\d\d-\d{3}Z\.bak$/;
+
+/**
+ * The moved-aside files beside a store, newest last. Only the names {@link asidePath} makes say which is newest, so any
+ * other `.bak` (a copy made by hand) is listed only when there is no such name. Throws when the folder can't be listed.
+ */
 export function asideFiles(path: string): string[] {
 	const names = listIfThere(dirname(path)).filter((n) => n.startsWith(`${basename(path)}.`) && n.endsWith(".bak"));
-	return names.sort().map((n) => join(dirname(path), n));
+	const dated = names.filter((n) => DATED.test(n));
+	return (dated.length > 0 ? dated : names).sort().map((n) => join(dirname(path), n));
 }
 
 /**
@@ -92,8 +99,9 @@ export type ScrubFileReading = { status: "ok" | "missing" | "corrupt" | "gone"; 
 function missingReading(path: string): ScrubFileReading {
 	const state = emptyScrubState();
 	let bak: string | undefined;
+	let older: string | undefined;
 	try {
-		bak = asideFiles(path).at(-1);
+		[bak, older] = asideFiles(path).reverse();
 	} catch (err) {
 		const code = errnoCode(err);
 		if (code !== "EACCES" && code !== "EPERM") throw err;
@@ -101,7 +109,10 @@ function missingReading(path: string): ScrubFileReading {
 		return { status: "gone", state, why };
 	}
 	if (bak === undefined) return { status: "missing", state };
-	const why = `its state file is gone, but an earlier one is here: ${bak}. Ask the user to run "sudo gh-broker scrub import ${bak}" or "sudo gh-broker scrub reset" on the host`;
+	// Made while the clock was ahead, a name stays the newest until that date; nothing shows the true order.
+	const ahead = DATED.test(bak) && bak > asidePath(path, Date.now());
+	const doubt = ahead ? ` (its name is ahead of the clock${older ? `; the one before it is ${older}` : ""})` : "";
+	const why = `its state file is gone, but an earlier one is here: ${bak}${doubt}. Root runs "sudo gh-broker scrub import ${bak}" or "sudo gh-broker scrub reset" on the host`;
 	return { status: "gone", state, why };
 }
 
@@ -194,6 +205,8 @@ export class ScrubStore {
 	private highWater = 0;
 	/** When this process first found no state file: the fresh state's cooldown starts then. */
 	private born: number | undefined;
+	/** The reason the log last gave for a gone file, so it says it once. */
+	private toldGone: string | undefined;
 	/** The one store mutex: sections run strictly in order, and a section's write is synchronous. */
 	private chain: Promise<unknown> = Promise.resolve();
 	/** The manual.md lines that are in the state file and not yet removed from it. */
@@ -259,7 +272,12 @@ export class ScrubStore {
 		}
 		this.born = undefined;
 		this.toldBusy = false;
-		if (reading.status === "gone") return { ok: false, since: new Date(this.now()).toISOString(), gone: reading.why! };
+		if (reading.status === "gone") {
+			if (this.toldGone !== reading.why) console.error(`gh-broker: scrub calls are refused: ${reading.why}`);
+			this.toldGone = reading.why;
+			return { ok: false, since: new Date(this.now()).toISOString(), gone: reading.why! };
+		}
+		this.toldGone = undefined;
 		const { state, why } = reading;
 		if (reading.status === "ok") {
 			this.highWater = Math.max(this.highWater, state.clockFloorMs);
