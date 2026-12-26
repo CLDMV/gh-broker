@@ -909,6 +909,9 @@ function reset(config: ConfigLayer, d: ScrubDeps): number {
 	d.log(`scrub state reset at ${path}; a fresh cooldown is running. Every scrub reservation, chain and budget from before is gone.`);
 	d.log(PICKED_UP);
 	reportLost(d, before, next, aside);
+	// The notes of switches on go with the old state, and root's command can't switch Actions off.
+	const chains = Object.values(before.state?.scrubs ?? {}).flatMap((s) => s.chains);
+	for (const chain of chains.filter((c) => actionsSwitch(c))) d.log(switchLeft(chain));
 	return 0;
 }
 
