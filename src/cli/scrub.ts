@@ -35,7 +35,7 @@ export { appendManualLine };
 import { scrubStatePath } from "../scrub/paths.ts";
 import { dirname, join } from "node:path";
 import { closeOpenSessions, issuesInHolding, pendingAt, recordedNodes, strandedChain } from "../scrub/reservations.ts";
-import { theTransferred, type ListedIssue, type ScrubGithub } from "../scrub/github.ts";
+import { sourcePlace, theTransferred, type ListedIssue, type ScrubGithub } from "../scrub/github.ts";
 import { secondOf } from "../scrub/narrow.ts";
 import { type ArchiveIdentity } from "../scrub/types.ts";
 import type { HoldingMarker } from "../core/verbs/scrub/holding-lock.ts";
@@ -460,13 +460,12 @@ async function proveAdopted(
 	if (rivals.length > 0) refuse(`another pending record (${rivals.join(", ")}) of that second fits ${adopted} as well`, retireWay(chain));
 	const holdingId = (await readFor("read the holding repo", () => d.holdingRepoId())) ?? refuse("the holding repo does not resolve");
 	const source = await readFor(`read node ${record}`, () => d.issueNodeById(record));
-	if (source?.repoDatabaseId === chain.oldId && source.number !== pending.originalNumber)
-		renumbered(chain, record, source.number, pending.originalNumber);
-	if (source?.repoDatabaseId === chain.oldId)
-		refuse(`node ${record} is still issue #${source.number} in ${chain.oldName}: it did not transfer; use --not-transferred`);
-	if (source && source.repoDatabaseId !== holdingId)
-		refuse(`node ${record} is in repo id ${source.repoDatabaseId}, neither ${chain.oldName} nor holding`);
-	if (source && source.nodeId !== adopted)
+	const place = await sourcePlace(source, { oldId: chain.oldId, number: pending.originalNumber }, async () => holdingId);
+	if (place.at === "renumbered") renumbered(chain, record, place.node.number, pending.originalNumber);
+	if (place.at === "old")
+		refuse(`node ${record} is still issue #${place.node.number} in ${chain.oldName}: it did not transfer; use --not-transferred`);
+	if (place.at === "elsewhere") refuse(`node ${record} is in repo id ${place.node.repoDatabaseId}, neither ${chain.oldName} nor holding`);
+	if (place.at === "holding" && place.node.nodeId !== adopted)
 		refuse(`node ${record} itself sits in holding (the transfer kept its id), so ${adopted} is not its issue`);
 	const node =
 		(await readFor(`read node ${adopted}`, () => d.issueOrigin(adopted))) ?? refuse(`node ${adopted} is not an issue GitHub can find`);
@@ -492,16 +491,15 @@ async function proveAdopted(
 
 /** `resolve --not-transferred`: the source node (the record's key) must still be the recorded issue of the old repo. */
 async function proveNotTransferred(d: ScrubDeps, chain: ChainRecord, record: string, pending: PendingRecord): Promise<void> {
-	const node =
-		(await readFor(`read node ${record}`, () => d.issueNodeById(record))) ??
-		refuse(`node ${record} is not an issue GitHub can find, so it is not shown to still be in ${chain.oldName}`);
-	if (node.repoDatabaseId !== chain.oldId) {
-		const holdingId = await readFor("read the holding repo", () => d.holdingRepoId());
+	const node = await readFor(`read node ${record}`, () => d.issueNodeById(record));
+	const holding = () => readFor("read the holding repo", () => d.holdingRepoId());
+	const place = await sourcePlace(node, { oldId: chain.oldId, number: pending.originalNumber }, holding);
+	if (place.at === "unfound") refuse(`node ${record} is not an issue GitHub can find, so it is not shown to still be in ${chain.oldName}`);
+	if (place.at === "renumbered") renumbered(chain, record, place.node.number, pending.originalNumber);
+	if (place.at === "holding" || place.at === "elsewhere")
 		refuse(
-			`node ${record} is an issue in repo id ${node.repoDatabaseId}${node.repoDatabaseId === holdingId ? " (the holding repo): it did move; resolve it with --adopted" : `, neither ${chain.oldName} (repo id ${chain.oldId}) nor holding`}`
+			`node ${record} is an issue in repo id ${place.node.repoDatabaseId}${place.at === "holding" ? " (the holding repo): it did move; resolve it with --adopted" : `, neither ${chain.oldName} (repo id ${chain.oldId}) nor holding`}`
 		);
-	}
-	if (node.number !== pending.originalNumber) renumbered(chain, record, node.number, pending.originalNumber);
 }
 
 /** `sudo gh-broker scrub show-archive <chain>`: print the chain's issue archives (root reads them). */
