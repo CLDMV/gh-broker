@@ -10,6 +10,12 @@ This page is the operator's and the user's guide. It covers what scrub does, how
 
 A first open is refused for a repository under a personal account and for one with Issues turned off. An empty issue list counts only while Issues is on: with Issues turned off later, turn it on again and repeat the step.
 
+A first open is also refused for an archived repository, whose issues can't be moved, and for a SHA-256 repository, because scrub can only create a SHA-1 one.
+
+**Immutable releases.** GitHub never lets the tag of an immutable release be used again under the same repository name, so after the delete and recreate that tag can't be pushed, and whoever installs it by tag can't any more. A `reserve` for a first open refuses such a repository and lists the tags, unless the call names `accept: ["release.tags"]`. In a batch, each item carries its own `accept`. The approval text then lists the tags. A continuation and the delete read the releases again and stop only for tags the chain's open didn't have; those need `accept` in that call. `release.tags` is the only name there is: another one is refused, and naming it for a repository without immutable releases changes nothing. A release that turns immutable between a reservation and its use counts as the destruction set having grown.
+
+If whether the repository is archived, its object format or its releases can't be read, nothing is reserved; reserve again.
+
 A scrub chain runs through fixed phases:
 
 1. **open → snapshotted** — the agent calls `reserve`, the user gives one code, and the broker reads and records everything it is about to destroy (the _destruction set_: forks, PRs, discussions, wiki, projects, releases and their assets, packages, Pages, Actions artifacts, security advisories, and the counts of repo/environment/Dependabot/Codespaces secrets whose values are lost for good, deploy keys, stars, watchers). The session opens with that acknowledgement on record. The scrub's first `session_open` also takes the **holding lock**, so no other scrub can use the holding repo. The scrub keeps it until the holding repo is empty and every one of its chains has ended.

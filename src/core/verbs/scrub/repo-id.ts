@@ -22,6 +22,8 @@
 import type { Octokit } from "@octokit/core";
 import { req, withSignal } from "./rest.ts";
 import { errStatus } from "./rest.ts";
+import type { RepoStops } from "./destruction.ts";
+import { escapeText } from "../../../escape-text.ts";
 
 /** Split "owner/name" (or return undefined when the shape is wrong). */
 export function splitFullName(fullName: string): { owner: string; repo: string } | undefined {
@@ -45,12 +47,41 @@ export interface RepoIdentity {
 	fork?: boolean;
 }
 
+/** What a reserve read beyond the identity, and what the call and the chain's open already cover. */
+export interface StopsRead {
+	stops: RepoStops | undefined;
+	/** A first open: being archived and the object format stop only there. */
+	first: boolean;
+	/** The immutable tags the chain's open approved. */
+	approved: readonly string[];
+	/** The call named `release.tags` in `accept`. */
+	accepted: boolean;
+}
+
+/** The one sentence about immutable tags, for the refusal and the approval texts. */
+export const immutableTagsText = (tags: readonly string[]): string =>
+	`Tags ${tags.map(escapeText).join(", ")} can never be used again under this repo name. Whoever installs one of them can't any more.`;
+
+function refuseStops(fullName: string, { stops, first, approved, accepted }: StopsRead): string | undefined {
+	if (!stops)
+		return `Whether ${fullName} is archived, which object format it has and which releases are immutable could not all be read. Reserve again.`;
+	if (first && stops.archived) return `${fullName} is archived, so its issues can't be moved. Unarchive it first.`;
+	if (first && stops.format === "sha256")
+		return `${fullName} uses SHA-256. Scrub can only recreate a SHA-1 repo, so its code could not be pushed back.`;
+	const fresh = stops.immutable.filter((tag) => !approved.includes(tag));
+	if (fresh.length > 0 && !accepted)
+		return `${fullName} has immutable releases. ${immutableTagsText(fresh)} To go on, reserve with accept: ["release.tags"] (in a batch, on this repo's item).`;
+	return undefined;
+}
+
 /**
- * Why a first open refuses this repo, or undefined when it may go on: `repo_create` can only
- * recreate a repo in an organization, and with Issues off the issue list says nothing.
+ * Why a reserve refuses this repo, or undefined when it may go on. Without `read` it judges the
+ * identity alone, for a first open: `repo_create` can only recreate a repo in an organization, and
+ * with Issues off the issue list says nothing. With `read` it judges what the destruction read found.
  */
-export function refuseRepoKind(identity: RepoIdentity): string | undefined {
+export function refuseRepoKind(identity: RepoIdentity, read?: StopsRead): string | undefined {
 	const { fullName, ownerType, hasIssues } = identity;
+	if (read) return refuseStops(fullName, read);
 	if (ownerType === "User") return `${fullName} belongs to a personal account. Scrub can only recreate a repo in an organization.`;
 	if (hasIssues === false)
 		return `Issues is turned off in ${fullName}. Old issues may still exist, and the delete would destroy them unseen. Turn Issues on, look at what shows up, and reserve again: https://github.com/${fullName}/settings.`;
