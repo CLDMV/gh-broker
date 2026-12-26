@@ -388,6 +388,11 @@ export function grantLive(grant: { revoked?: string; expiresAt: string }, nowMs:
 
 /** The batch reserve result's first lines (design §3c, the user's view): the step, the
  * count and the instruction first, then every repo line, then the end marker. */
+/** What a delete's approval says about npm provenance (#378): only the root package is looked up. */
+const rootProvenance = (attested: boolean | undefined, note: string | undefined): string =>
+	`root package's npm provenance: ${attested ? "attested" : "none"}${note ? ` [${note}]` : ""}`;
+const ROOT_ONLY = "Only the package in the root package.json was checked. Every other package this repo publishes has to be in npm_ack.";
+
 export function batchResultLines(args: {
 	step: string;
 	items: Array<{ name: string; id: number }>;
@@ -417,6 +422,7 @@ export function batchResultLines(args: {
 	if (args.step === "open") lines.push("point of no return: the first issue transfer out. Abort renumbers returned issues.");
 	if (args.step === "delete") lines.push("Each delete still runs only once that repo's scrub has reached moved-out with zero issues.");
 	args.items.forEach((item, i) => lines.push(`${i + 1}. ${item.name} (id ${item.id})${args.perItem(i)}`));
+	if (args.step === "delete") lines.push(ROOT_ONLY);
 	lines.push(`END OF LIST (${n} repos)`);
 	return lines;
 }
@@ -533,10 +539,7 @@ export function reserveResult(input: {
 			// shows what the ack covers instead: the packages, or plainly that there are none.
 			if (reservation.step === "npm_ack") return ` — packages: ${packageList(item.packages)}`;
 			const counts = destructionSummary(item.destructionSet);
-			const provenance =
-				reservation.step === "delete"
-					? ` — npm provenance: ${item.npmProvenance ? "attested" : "none"}${item.npm ? ` [${item.npm.note}]` : ""}`
-					: "";
+			const provenance = reservation.step === "delete" ? ` — ${rootProvenance(item.npmProvenance, item.npm?.note)}` : "";
 			return ` — ${counts}${provenance}`;
 		};
 		const summary = batchResultLines({
@@ -583,5 +586,6 @@ export function reserveResult(input: {
 	if (reservation.kind === "npm_ack") {
 		detail.packages = [...reservation.packages];
 	}
-	return { summary: [line1, line2, line3], detail };
+	const provenance = reservation.kind === "delete" ? [rootProvenance(reservation.npmProvenance, reservation.npm?.note), ROOT_ONLY] : [];
+	return { summary: [line1, line2, line3, ...provenance], detail };
 }
