@@ -65,23 +65,18 @@ export function furtherSessionText(s: FurtherSession): { matter: string; rest: s
 		const least = action === "repo_create" && chain.create.attempted !== null ? 1 : (spec.least ?? 1);
 		if (action === "restore_waive") return skippable || budget("settings_restore") > 0;
 		if (spec.budget !== null && budget(action) < least) return false;
-		if (action === "repo_delete") return !gone;
-		return !(sent && action === "settings_snapshot");
+		return action !== "repo_delete" || !gone;
 	};
 	const reach = new Set<ChainPhase>([chain.phase]);
-	// A write of the walk that already landed is adopted without budget, claim or not: from `created` it can finish.
+	// A write of the walk that already landed is adopted without budget, claim or not, so from `created` the walk may
+	// finish: what follows is named, also where it won't.
 	if (chain.phase === "created") reach.add("walked");
 	for (const from of PHASE_ORDER)
 		if (reach.has(from))
 			for (const action of keysOf(ACTIONS)) {
 				// An empty repo moves on at issue_transfer_out without budget.
 				if (action === "abort" || !phaseAllowed(action, from) || !(has(action) || action === "issue_transfer_out")) continue;
-				// Deleting an original or a placeholder completes no walk, unless there is a placeholder to delete.
-				if (action === "holding_delete") continue;
-				if (action === "placeholder_delete" && chain.placeholders.length === 0 && !has("placeholder_create")) continue;
 				for (const to of ACTIONS[action].leadsTo) {
-					// A phase moves on one step at a time; only an empty walk is jumped over, by the create.
-					if (from === "created" && to !== "walked") continue;
 					if (PHASE_ORDER.indexOf(to) > PHASE_ORDER.indexOf(from)) reach.add(to);
 				}
 			}
@@ -120,7 +115,11 @@ export function furtherSessionText(s: FurtherSession): { matter: string; rest: s
 			() => `move up to ${budget("issue_transfer_out")}${inHolding.length > 0 ? " more issues out" : " issues to the holding repo"}`
 		],
 		["holding_labels", () => `copy labels there (${times(budget("holding_labels"))})`],
-		["settings_snapshot", () => `read the settings again (${times(budget("settings_snapshot"))})`],
+		// After a delete that got no answer, only an original that is still there is read.
+		[
+			"settings_snapshot",
+			() => `read the settings again${pending ? " if the original is still there" : ""} (${times(budget("settings_snapshot"))})`
+		],
 		["issue_transfer_back", () => `move up to ${budget("issue_transfer_back")} issues back`],
 		[
 			"issue_rebuild",
@@ -139,7 +138,8 @@ export function furtherSessionText(s: FurtherSession): { matter: string; rest: s
 	const abortWords = (): string | undefined => {
 		const bring = `bring up to ${budget("abort")}${chain.phase === "moved-out" ? " issues" : ""} back with abort`;
 		if (pending) {
-			const still = budget("abort") > 0 ? `; if the original is still there, ${bring}` : "";
+			const then = inHolding.length === 0 ? "that ends this scrub" : budget("abort") > 0 ? bring : undefined;
+			const still = then === undefined ? "" : `; if the original is still there, ${then}`;
 			return `find out with abort, without a code, whether the delete went through${still}`;
 		}
 		if (budget("abort") > 0) return bring;
