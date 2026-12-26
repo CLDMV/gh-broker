@@ -96,6 +96,12 @@ export const SCRUB_ACTIONS: readonly ScrubActionDecl[] = [
 					type: "boolean",
 					description: 'kind "open": true when this opens a continuation session of an existing chain; a batch refuses it'
 				},
+				accept: {
+					type: "array",
+					items: { type: "string", enum: ["release.tags"] },
+					description:
+						'kinds "open" and "delete": losses the call takes on, shown in the approval. "release.tags": the tags of immutable releases can never be used again under the repo name. A batch names it per item.'
+				},
 				packages: {
 					type: "array",
 					items: { type: "string" },
@@ -118,6 +124,7 @@ export const SCRUB_ACTIONS: readonly ScrubActionDecl[] = [
 						properties: {
 							owner: { type: "string", description: "the repo owner" },
 							repo: { type: "string", description: "the repo name" },
+							accept: { type: "array", items: { type: "string", enum: ["release.tags"] }, description: 'as "accept" above' },
 							budgets: { type: "object", description: 'step "open": one non-negative integer per budget name, their sum ≤ maxOps' },
 							packages: {
 								type: "array",

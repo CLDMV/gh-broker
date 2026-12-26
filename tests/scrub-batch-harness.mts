@@ -59,6 +59,7 @@ export const READ_SET = (over: Record<string, unknown> = {}) => ({
 	secrets: { repo: 0, environment: 0, dependabot: 0, codespaces: 0 },
 	deployKeys: 0,
 	stars: 2,
+	stops: { archived: false, format: "sha1", immutable: [] },
 	watchers: 2,
 	...over
 });

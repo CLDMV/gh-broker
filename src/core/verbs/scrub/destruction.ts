@@ -44,6 +44,14 @@ export interface DestructionIdentities {
 	secrets?: { repo?: string[]; environment?: string[]; dependabot?: string[]; codespaces?: string[] };
 }
 
+/** What can stop a scrub, read whole or not at all. */
+export interface RepoStops {
+	archived: boolean;
+	format: "sha1" | "sha256";
+	/** The tags of the releases marked immutable: GitHub never lets one be used again under the repo's name. */
+	immutable: string[];
+}
+
 export interface DestructionSet {
 	forks: number | null;
 	pullRequests: number | null;
@@ -67,6 +75,8 @@ export interface DestructionSet {
 	/** What the credential cannot see: `forks` is how many more forks GitHub counts than the list shows; `discussions`, that the
 	 * count can't vouch for old ones (`"off"` when the flag said so, `"unknown"` when it wasn't answered). Shown, never compared. */
 	hidden?: { forks?: number; discussions?: "off" | "unknown" };
+	/** Absent means not known, which refuses a reserve: it never stands for "nothing stops". */
+	stops?: RepoStops;
 	/** Why a field is unknown, keyed like `unknownDestructionKey` (`releases`, `secrets.repo`). Never stored: a set with a reason is never reserved. */
 	unread?: Record<string, string>;
 }
@@ -85,6 +95,31 @@ const LISTS = {
 	releases: { id: (row: Record<string, unknown>) => row.id, pages: 50 },
 	advisories: { id: (row: Record<string, unknown>) => row.ghsa_id, pages: 1 }
 } satisfies Record<string, ListSpec>;
+
+/** The stops from the repository, its release list and its object format; undefined when any of them can't be read. */
+async function readStops(
+	octokit: Octokit,
+	base: { owner: string; repo: string },
+	archived: unknown,
+	releases: ReadonlyArray<{ immutable?: unknown; tag_name?: unknown }> | null,
+	opts: { signal?: AbortSignal }
+): Promise<RepoStops | undefined> {
+	if (typeof archived !== "boolean" || releases === null) return undefined;
+	const immutable: string[] = [];
+	for (const release of releases) {
+		if (typeof release.immutable !== "boolean") return undefined;
+		if (!release.immutable) continue;
+		if (typeof release.tag_name !== "string" || !release.tag_name) return undefined;
+		immutable.push(release.tag_name);
+	}
+	try {
+		const res = await req(octokit, "GET /repos/{owner}/{repo}/hash-algorithm", { ...base, ...withSignal(opts) });
+		const format: unknown = res.data.hash_algorithm;
+		return format === "sha1" || format === "sha256" ? { archived, format, immutable } : undefined;
+	} catch {
+		return undefined;
+	}
+}
 
 /** One list through the reader. A list the reader cannot vouch for is `null`, with its reason in `unread[key]`. */
 async function walk<R extends keyof Endpoints>(
@@ -309,6 +344,8 @@ export async function readDestructionSet(
 		}
 		if (unread.releaseAssets === undefined) set.releaseAssets = assets;
 	} else unread.releaseAssets = String(unread.releases); // the walk above recorded why
+	const stops = await readStops(octokit, base, d.archived, releaseItems, opts);
+	if (stops) set.stops = stops;
 
 	// Projects (only when they are on; off means zero). The classic projects API is
 	// RETIRED upstream (the route is gone from @octokit/openapi): GitHub answers 410 Gone
