@@ -6537,12 +6537,9 @@ export class ScrubService implements ScrubVerbs {
 			}
 			const spentSession = this.spendBudget(scope2.session, "abortTransfers", sectionContext);
 			// The first issue back: the line that says what to do if the repo disappears later. After the budget
-			// check, and once: a move already sent for this issue has written it.
-			if (
-				deleteWentUnanswered(scope2.chain) &&
-				scope2.chain.transfers?.[nodeId] === undefined &&
-				!Object.values(scope2.chain.movedOut).some((v) => v.resolution === "returned")
-			)
+			// check, and once per chain: `retry` is saved before a request, so one sent for any issue has written it.
+			const sentBefore = (retryBefore ?? []).length > 0 || Object.values(scope2.chain.movedOut).some((v) => v.resolution === "returned");
+			if (deleteWentUnanswered(scope2.chain) && !sentBefore)
 				this.manualLine(scope2.scrub.scrubId, scope2.chain.oldName, lateDeleteLine(scope2.chain, false));
 			const sessions = scope2.chain.sessions.map((s) => (s === scope2.session ? spentSession : s));
 			this.writeChain(state, scope2.scrub.scrubId, {
