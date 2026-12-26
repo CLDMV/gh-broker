@@ -69,7 +69,7 @@ import type { HoldingMarker } from "../core/verbs/scrub/holding-lock.ts";
 import { acquiredAtOf, markerRefusal, stateLockRefusal } from "./lock-check.ts";
 import { MARKER_TICK_MS, MarkerKeeper, markerSignature } from "./marker.ts";
 import type { SnapshotRead } from "../core/verbs/scrub/snapshot.ts";
-import { sourcePlace, type ScrubGithub } from "./github.ts";
+import { couldBeFrom, sourcePlace, type ScrubGithub } from "./github.ts";
 import { Pacer } from "./pacer.ts";
 import {
 	ACTIONS,
@@ -111,7 +111,7 @@ import {
 	retireWay
 } from "./reservations.ts";
 import { PACKAGE_NAME_MAX } from "../core/verbs/npm-registry.ts";
-import { answerStatus, errMessage, errStatus, isRecord, isRecordArray } from "./narrow.ts";
+import { answerStatus, errMessage, errStatus, isRecord, isRecordArray, secondOf } from "./narrow.ts";
 import { cleanHaltText, escapeText, UPSTREAM_LIMIT } from "../escape-text.ts";
 import { shellQuote } from "../shell-quote.ts";
 
@@ -133,6 +133,9 @@ export class ScrubRefusal extends Error {
 		this.otp = opts.otp;
 	}
 }
+
+/** A list of one as its entry. */
+const oneOf = (list: number[]): number | number[] => (list.length === 1 && list[0] !== undefined ? list[0] : list);
 
 /** An approval whose "used" mark could not be saved: no code was checked, and the caller voids the reservation from outside the section. */
 class ApprovalNotSaved extends ScrubRefusal {}
@@ -4876,11 +4879,12 @@ export class ScrubService implements ScrubVerbs {
 
 	/** The issue `abort` returns next. Ones not in `retry` go first, lowest number first, with no read. Then those in it,
 	 * oldest failure first, each read: one in holding is sent again (`holding` is its number there), one in the old repo
-	 * is back already (`landed`), and every other answer skips it with the reason. */
+	 * is back already (`back`), and every other answer skips it with the reason; ones GitHub doesn't find are then looked for
+	 * in the old repo. */
 	private async nextToReturn(chain: ChainRecord): Promise<{
 		pick?: string;
 		holding?: number;
-		landed?: { number: number; nodeId: string };
+		back?: { keys: string[]; nodes: Array<{ number: number; nodeId: string }> };
 		skipped: string[];
 		/** Set when a skipped issue is one that running `abort` again alone won't return. */
 		retire?: boolean;
@@ -4890,6 +4894,8 @@ export class ScrubService implements ScrubVerbs {
 		const [fresh] = out.filter(([k]) => !retry.includes(k)).sort((a, b) => a[1].originalNumber - b[1].originalNumber);
 		const skipped: string[] = [];
 		if (fresh) return { pick: fresh[0], skipped };
+		const lost: Array<[string, ChainRecord["movedOut"][string]]> = [];
+		let unread = false;
 		let retire = false;
 		for (const nodeId of retry) {
 			const record = out.find(([k]) => k === nodeId)?.[1];
@@ -4900,49 +4906,114 @@ export class ScrubService implements ScrubVerbs {
 				const old = { oldId: chain.oldId, number: record.originalNumber };
 				const place = await sourcePlace(node, old, async () => this.holdingIdFor("abort's read"));
 				if (place.at === "holding") return { pick: nodeId, holding: place.node.number, skipped };
-				if (place.at === "old" || place.at === "renumbered") return { pick: nodeId, landed: place.node, skipped };
+				if (place.at === "old" || place.at === "renumbered")
+					return { pick: nodeId, back: { keys: [nodeId], nodes: [place.node] }, skipped };
 				retire = true;
-				skipped.push(
-					place.at === "unfound"
-						? `${issue} is not found by GitHub (deleted, moved, or hidden from the token)`
-						: `${issue} is in another repo (id ${place.node.repoDatabaseId}): transfer it into the holding repo, then run abort again`
-				);
+				if (place.at === "unfound") lost.push([nodeId, record]);
+				else
+					skipped.push(
+						`${issue} is in another repo (id ${place.node.repoDatabaseId}): transfer it into the holding repo, then run abort again`
+					);
 			} catch (err) {
+				unread = true;
 				skipped.push(`${issue} could not be read (${escapeText(errMessage(err))}): run abort again`);
+			}
+		}
+		while (lost[0]) {
+			const [first] = lost;
+			const createdAt = first[1].createdAt;
+			const second = createdAt === undefined ? undefined : secondOf(createdAt, "a record's creation time");
+			const same = (m: { createdAt?: string }): boolean =>
+				second !== undefined && m.createdAt !== undefined && secondOf(m.createdAt, "a record's creation time") === second;
+			const group = [first, ...lost.slice(1).filter(([, m]) => same(m))];
+			lost.splice(0, lost.length, ...lost.filter((entry) => !group.includes(entry)));
+			const keys = group.map(([k]) => k);
+			const issues = group.map(([, m]) => `#${m.originalNumber}`).join(", ");
+			const gone = `${issues} ${group.length === 1 ? "is" : "are"} not found by GitHub (deleted, moved, or hidden from the token)`;
+			if (createdAt === undefined || unread) {
+				skipped.push(gone);
+				continue;
+			}
+			try {
+				const found = await this.inOldRepo(chain, createdAt, keys.length, same);
+				if (typeof found !== "string") return { pick: first[0], back: { keys, nodes: found }, skipped };
+				skipped.push(`${gone}, and ${found}`);
+			} catch (err) {
+				skipped.push(`${gone}, and could not be looked up (${escapeText(errMessage(err))})`);
 			}
 		}
 		return { skipped, retire };
 	}
 
-	/** Record one issue as back in the old repo; true when that ends the chain. */
+	/** The issues of the old repo that are the lost records of one second, or why that can't be told. Which is which can't
+	 * be told either, so they fit only when there are as many as there are records whose place isn't known. */
+	private async inOldRepo(
+		chain: ChainRecord,
+		createdAt: string,
+		lost: number,
+		same: (m: { createdAt?: string }) => boolean
+	): Promise<Array<{ number: number; nodeId: string }> | string> {
+		const state = this.mustRead();
+		const unplaced = (m: ChainRecord["movedOut"][string]): boolean =>
+			m.resolution === "returned" ? m.landedNode === undefined : m.resolution === "in-holding" || m.resolution === "rebuilt-pending";
+		const ended = Object.values(state.scrubs)
+			.flatMap((s) => s.chains)
+			.filter((c) => c.nonce !== chain.nonce && (c.phase === "aborted" || c.phase === "finished"));
+		if (ended.some((c) => Object.values(c.movedOut).some((m) => same(m) && unplaced(m))))
+			return "a chain that ended has a record of that second whose place isn't known either";
+		const holdingId = this.holdingIdFor("abort's read");
+		const listed = await this.gh.issuesAt(chain.oldName, chain.oldId, createdAt);
+		// One whose history shows a third repo is another scrub's or a person's, whatever second it has.
+		const ours = (id: number | null): boolean => id === null || id === holdingId || id === chain.oldId;
+		const fit = couldBeFrom(listed, holdingId, recordedNodes(state)).filter((i) => i.from.every(ours));
+		if (fit.some((i) => i.from.includes(null))) return `${chain.oldName} has an issue of that second whose source GitHub hides`;
+		// One returned with no node kept is among them too.
+		// One recorded with no time may be of any second.
+		const may = (m: ChainRecord["movedOut"][string]): boolean =>
+			m.resolution === "returned" && !m.landedNode && (m.createdAt === undefined || same(m));
+		const records = lost + Object.values(chain.movedOut).filter(may).length;
+		if (fit.length === records) return fit;
+		const missing = records > fit.length ? `, so ${records - fit.length} is missing` : "";
+		return `${chain.oldName} has ${fit.length} issue(s) from holding for ${records} record(s) of that second${missing}`;
+	}
+
+	/** Record issues as back in the old repo; true when that ends the chain. `nodes` are what they are there: more than
+	 * one can't be matched to the records one by one. */
 	private writeReturned(
 		state: ScrubState,
 		scope: { scrub: ScrubRecord; chain: ChainRecord },
-		used: { nodeId: string; originalNumber: number },
-		landed: { number: number; nodeId?: string },
+		keys: string[],
+		nodes: Array<{ number: number; nodeId?: string }>,
 		deleted: ChainRecord["delete"]
 	): boolean {
 		const { chain } = scope;
-		const movedOut = {
-			...chain.movedOut,
-			[used.nodeId]: {
-				originalNumber: used.originalNumber,
+		const records = Object.entries(chain.movedOut).filter(([k]) => keys.includes(k));
+		const only = records.length === 1 && nodes.length === 1 ? nodes[0]?.nodeId : undefined;
+		const movedOut = { ...chain.movedOut };
+		for (const [key, record] of records)
+			movedOut[key] = {
+				originalNumber: record.originalNumber,
 				resolution: "returned" as const,
-				...(landed.nodeId === undefined ? {} : { landedNode: landed.nodeId })
-			}
-		};
+				// The listing of its second counts it while no node is kept.
+				...(record.createdAt === undefined ? {} : { createdAt: record.createdAt }),
+				...(only === undefined ? {} : { landedNode: only })
+			};
 		const phase = Object.values(movedOut).some((v) => v.resolution === "in-holding") ? chain.phase : "aborted";
 		const at = iso(this.effectiveNow(state));
+		const was = records.map(([, r]) => `#${r.originalNumber}`).join(", ");
+		const now = nodes.map((n) => `#${n.number}`).join(", ");
 		this.manualLine(
 			scope.scrub.scrubId,
 			chain.oldName,
-			`issue #${used.originalNumber} returned as #${landed.number} (references to #${used.originalNumber} break)`
+			nodes.length === 1
+				? `issue ${was} returned as ${now} (references to ${was} break)`
+				: `issues back: ${was}, now among ${now}; which is which can't be told (references to ${was} break)`
 		);
 		this.writeChain(state, scope.scrub.scrubId, {
 			...chain,
 			sessions: phase === "aborted" ? closeOpenSessions(chain, at) : chain.sessions,
 			movedOut,
-			retry: chain.retry?.filter((n) => n !== used.nodeId),
+			retry: chain.retry?.filter((n) => !keys.includes(n)),
 			delete: deleted,
 			phase,
 			...(phase === "aborted" ? { abortedAt: at } : {})
@@ -5947,7 +6018,7 @@ export class ScrubService implements ScrubVerbs {
 		let transfer: { nodeId: string; originalNumber: number } | undefined;
 		// The retry list as it was before this call, and whether GitHub already showed the issue back.
 		let retryBefore: string[] | undefined;
-		let landed: { number: number; nodeId?: string } | undefined;
+		let landed: { returned: number | number[]; numberAfterReturn: number | number[] } | undefined;
 		let phaseChanged = false;
 		const transferUsed = (): { nodeId: string; originalNumber: number } => {
 			if (!transfer)
@@ -6005,9 +6076,11 @@ export class ScrubService implements ScrubVerbs {
 			const [nodeId, record] = first;
 			transfer = { nodeId, originalNumber: record.originalNumber };
 			const reset = clearAttempted ? { attempted: null, confirmed: null, retries: scope2.chain.delete.retries } : scope2.chain.delete;
-			if (next.landed) {
-				landed = next.landed;
-				phaseChanged = this.writeReturned(state, scope2, transfer, landed, reset);
+			if (next.back) {
+				const { keys, nodes } = next.back;
+				const originals = pending.filter(([k]) => keys.includes(k)).map(([, m]) => m.originalNumber);
+				landed = { returned: oneOf(originals), numberAfterReturn: oneOf(nodes.map((n) => n.number)) };
+				phaseChanged = this.writeReturned(state, scope2, keys, nodes, reset);
 				return;
 			}
 			retryBefore = scope2.chain.retry;
@@ -6026,11 +6099,11 @@ export class ScrubService implements ScrubVerbs {
 		if (!transfer) {
 			return { result: { returned: 0, phase: aborted ? "aborted" : scope.chain.phase }, audit: context };
 		}
-		const done = (returned: { number: number }, used: number) => ({
-			result: { returned: used, numberAfterReturn: returned.number, phase: phaseChanged ? "aborted" : scope.chain.phase },
+		const done = (issues: NonNullable<typeof landed>) => ({
+			result: { ...issues, phase: phaseChanged ? "aborted" : scope.chain.phase },
 			audit: context
 		});
-		if (landed) return done(landed, transfer.originalNumber);
+		if (landed) return done(landed);
 		await this.pacer.acquire();
 		let returned: { number: number; nodeId?: string };
 		let gone = false;
@@ -6071,9 +6144,9 @@ export class ScrubService implements ScrubVerbs {
 		await this.store.run(() => {
 			const state = this.mustRead();
 			const scope2 = this.resolveSentScope(state, action, scope);
-			phaseChanged = this.writeReturned(state, scope2, transferUsed(), returned, scope2.chain.delete);
+			phaseChanged = this.writeReturned(state, scope2, [transferUsed().nodeId], [returned], scope2.chain.delete);
 		});
-		return done(returned, transfer.originalNumber);
+		return done({ returned: transfer.originalNumber, numberAfterReturn: returned.number });
 	}
 
 	/**
