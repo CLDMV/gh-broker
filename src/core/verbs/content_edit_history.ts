@@ -305,11 +305,10 @@ interface RunState {
 
 /** A per-item failure after some revisions were already read; carries what was read so a batch can keep it. */
 class ItemFailure extends Error {
-	constructor(
-		message: string,
-		readonly partial: { nodeId?: string; url?: string; edits: ContentEdit[] }
-	) {
+	readonly partial: { nodeId?: string; url?: string; edits: ContentEdit[] };
+	constructor(message: string, partial: { nodeId?: string; url?: string; edits: ContentEdit[] }) {
 		super(message);
+		this.partial = partial;
 	}
 }
 
