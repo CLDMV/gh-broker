@@ -190,6 +190,34 @@ describe("resolve --adopted --reason", () => {
 		t.unchanged();
 	});
 
+	it.each<[string, Over, RegExp]>([
+		["the listing's one fit is another issue", { holdingAt: async () => [listed("node-99")] }, /node-99/],
+		[
+			"a record without a creation time has a rival",
+			{ chain: moving({ "pending:node-9": { originalNumber: 4, resolution: "in-holding" }, "pending:node-5": inHolding(5) }) },
+			/node-5/
+		]
+	])("keeps and prints what speaks against it when %s", async (_name, over, what) => {
+		const t = setup({ chain: moving(pending(4)), holdingAt: async () => [listed("node-77")], ...over });
+		await expect(t.adopted(...reason)).resolves.toBe(0);
+		expect((t.stored().confirmed![0]!.unchecked as string[]).join("; ")).toMatch(what);
+		expect(t.out.join("\n")).toMatch(new RegExp(`not checked.*${what.source}`, "s"));
+	});
+
+	it("names the one issue that does fit when the named one doesn't", async () => {
+		const t = setup({ chain: moving(pending(4)), holdingAt: async () => [listed("node-99")] });
+		await expect(t.adopted()).rejects.toThrow(
+			/the one that fits is #12 https:\/\/github\.com\/example-org\/holding\/issues\/12 \(node node-99/
+		);
+		t.unchanged();
+	});
+
+	it("dates the record by the store's clock", async () => {
+		const t = setup({ chain: moving(pending(4)), holdingAt: async () => [listed("node-77")], state: { clockFloorMs: T0 + 3_600_000 } });
+		await expect(t.adopted(...reason)).resolves.toBe(0);
+		expect(t.stored().confirmed![0]!.at).toBe(iso(T0 + 3_600_000));
+	});
+
 	it("names the --reason command when two issues can't be told apart, with their links", async () => {
 		const t = setup({ chain: moving(pending(4)), holdingAt: async () => [listed("node-77"), listed("node-88")] });
 		await expect(t.adopted()).rejects.toThrow(
@@ -242,7 +270,7 @@ const MATCHED = {
 	reason: 'same "title"\nand text',
 	unchecked: ["its creation time differs"]
 };
-const LINES = ['#7 matched by hand to holding issue #12: "same \\"title\\"\\nand text"'];
+const LINES = ['#7 matched by hand to holding issue #12: "same \\"title\\"\\nand text" (not checked: its creation time differs)'];
 const ARGS = { session: "sess-1", scrubToken: "tok-1" };
 const recordedChain = () => chainFixture({ movedOut: {}, confirmed: [MATCHED] });
 
@@ -257,6 +285,26 @@ describe("the delete after a root record", () => {
 
 	it("lists them in a batch delete reserve", async () => {
 		const h = harness({ chains: [recordedChain()] });
+		const result = (await h.call({
+			action: "reserve",
+			kind: "batch",
+			step: "delete",
+			scrubId: "scrub-1",
+			...ARGS,
+			items: [{ owner: "example-org", repo: "repo" }]
+		})) as { summary: string[] };
+		expect(result.summary.join("\n")).toContain(`recorded by root: ${LINES.join("; ")}`);
+	});
+
+	it("lists a record saved while the batch delete reserve was reading", async () => {
+		const h = harness({ chains: [chainFixture({ movedOut: {} })] });
+		vi.mocked(h.github.destructionSet).mockImplementationOnce(async () => {
+			const state = h.readState();
+			const scrub = state.scrubs["scrub-1"]!;
+			const chains = scrub.chains.map((c) => ({ ...c, confirmed: [MATCHED] }));
+			h.store.write({ ...state, scrubs: { ...state.scrubs, "scrub-1": { ...scrub, chains } } } as ScrubState);
+			return READ_SET();
+		});
 		const result = (await h.call({
 			action: "reserve",
 			kind: "batch",
@@ -341,6 +389,6 @@ describe("what else shows a root record", () => {
 			onboarding: { workflow: "org-onboarding.yml", repo: "example-org/tools", runId: 5, bound: true, dispatchedAt: AT }
 		});
 		const h = restoreHarness(scrubFixture([done]));
-		await expect(h.call({ action: "finish" })).resolves.toMatchObject({ phase: "finished", recordedByRoot: LINES });
+		await expect(h.call({ action: "finish" })).resolves.toMatchObject({ phase: "finished", root: { records: LINES } });
 	});
 });
