@@ -20,7 +20,28 @@
  * config entry.
  */
 
-import type { ChainPhase } from "./types.ts";
+import type { ChainPhase, ChainRecord, HaltRecord } from "./types.ts";
+
+/** The flags of root's `scrub resume`. */
+export type ResumeWay = "--accept-shift" | "--after-squat" | "--after-batch";
+
+/** Which `resume` flag clears a halt of each kind. */
+export const HALT_WAYS: Readonly<Record<HaltRecord["kind"], ResumeWay>> = {
+	foreign: "--accept-shift",
+	gone: "--accept-shift",
+	shift: "--accept-shift",
+	squat: "--after-squat",
+	"batch-refused": "--after-batch",
+	"batch-identity": "--after-batch"
+};
+
+/** Root's command for a halt of `kind` on the chain at `name`. */
+export const resumeCommand = (name: string, kind: HaltRecord["kind"]): string => `sudo gh-broker scrub resume ${name} ${HALT_WAYS[kind]}`;
+
+/** Every halt a chain holds: the primary, then the accumulated ones. */
+export function haltsOf(chain: Pick<ChainRecord, "halt" | "haltMore">): HaltRecord[] {
+	return [chain.halt, ...(chain.haltMore ?? [])].filter((h): h is HaltRecord => h !== null && h !== undefined);
+}
 
 /** Every action that works on a chain. */
 export type ActionName =
