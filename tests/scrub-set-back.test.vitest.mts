@@ -133,7 +133,14 @@ describe("an import that sets a scrub back", () => {
 	it.each([
 		["moved issues it no longer records", "records of moved issues missing", { movedOut: moved }, {}, "snapshotted"],
 		["a lower next number", "differs", { nextNumber: 5 }, { nextNumber: 2 }, "created"],
-		["more recorded than before", "differs", {}, { movedOut: moved }, "snapshotted"]
+		["more recorded than before", "differs", {}, { movedOut: moved }, "snapshotted"],
+		[
+			"an issue whose transfer was still running",
+			"differs",
+			{ movedOut: { "pending:node-3": moved["node-3"] } },
+			{ movedOut: moved },
+			"snapshotted"
+		]
 	])("names %s", async (_name, how, was, now, phase) => {
 		const said = await imported(state(chain(phase, was)), state(chain(phase, now)));
 		expect(said).toContain(`${how}: example-org/repo, scrub scrub-1, was at phase ${phase}, now at phase ${phase}`);
@@ -143,9 +150,12 @@ describe("an import that sets a scrub back", () => {
 
 	const session = { name: "s", openedAt: "2026-12-01T00:00:00.000Z", expiresAt: "2026-12-01T01:00:00.000Z", declared: {}, remaining: {} };
 
+	const claim = { number: 1, intent: "placeholder", at: "2026-12-01T00:00:00.000Z" };
+
 	it.each([
 		["that has the same record", chain("deleted"), chain("deleted")],
 		["whose sessions alone differ", chain("deleted", { sessions: [session] }), chain("deleted")],
+		["whose claim alone differs", chain("created", { claim }), chain("created")],
 		["that is aborted now", chain("deleted"), chain("aborted")],
 		["that is finished now", chain("aborted"), chain("finished")]
 	])("says nothing about one %s", async (_name, was, now) => {
