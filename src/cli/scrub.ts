@@ -852,14 +852,18 @@ function writeReplaced(d: ScrubDeps, path: string, state: ScrubState, { aside, e
 
 /** How long a root command waits for the state file's lock, in ms. */
 const ROOT_WAIT = 5000;
+/** What a root command can add to a refusal of the lock: it has written nothing yet, or has moved the old file back. */
+const UNCHANGED = "; nothing was changed";
 
 /** Moves the old file aside and writes the new state under one lock. Returns where the old one went. */
-const swapState = (d: ScrubDeps, path: string, state: ScrubState, seen: string, now: number): string | undefined =>
-	lockedState(path, ROOT_WAIT, () => {
+const swapState = (d: ScrubDeps, path: string, state: ScrubState, seen: string, now: number): string | undefined => {
+	const swap = (): string | undefined => {
 		const replaced = replaceStore(d, path, seen, now);
 		writeReplaced(d, path, state, replaced);
 		return replaced.aside;
-	});
+	};
+	return lockedState(path, ROOT_WAIT, swap, UNCHANGED);
+};
 
 /** The state a reset or import replaces: the file or, when that is gone, the newest readable earlier one (`bak`). */
 interface Before {
@@ -1063,13 +1067,18 @@ function importStore(config: ConfigLayer, rest: string[], d: ScrubDeps): number 
 
 /** The one writer of a store file for root's commands: under the state file's lock (#396). */
 export function writeScrubFile(...[path, state, owner, options = {}]: Parameters<typeof replaceScrubFile>): void {
-	lockedState(path, ROOT_WAIT, (lock) => {
-		const beforeRename = (tmp: string): void => {
-			options.beforeRename?.(tmp);
-			requireLock(lock, path);
-		};
-		replaceScrubFile(path, state, owner, { ...options, beforeRename });
-	});
+	lockedState(
+		path,
+		ROOT_WAIT,
+		(lock) => {
+			const beforeRename = (tmp: string): void => {
+				options.beforeRename?.(tmp);
+				requireLock(lock, path, UNCHANGED);
+			};
+			replaceScrubFile(path, state, owner, { ...options, beforeRename });
+		},
+		UNCHANGED
+	);
 }
 
 /**
