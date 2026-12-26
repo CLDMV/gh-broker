@@ -384,16 +384,17 @@ export async function confirmMove(o: Sending): Promise<Outcome> {
 	}
 }
 
-/** What the host of a settle does: the daemon sends, a root command only looks. */
+/** What a settle reads and writes. A root command and a look-only action need nothing else. */
 export interface MoveHost {
 	context: () => LookContext;
 	/** Write what has arrived, in one section. */
 	save: (arrivals: Arrival[]) => Promise<void>;
+}
+
+/** What it takes to send a move on. */
+export interface MoveSender extends Pick<Sending, "sleep" | "refused" | "stops"> {
 	request: (move: OpenMove) => Request;
 	again: (move: OpenMove) => Promise<boolean>;
-	sleep: (ms: number) => Promise<void>;
-	refused: (err: unknown) => boolean;
-	stops: (err: unknown) => boolean;
 }
 
 export type Settled =
@@ -403,10 +404,15 @@ export type Settled =
 	| { is: "open"; move: OpenMove; outcome: Outcome; arrivals: Arrival[] };
 
 /**
- * The one decision about open moves. It looks at every one of `about`, records what has arrived, and with
- * `send` sends at most one that is still where it was. Without `send` it only looks.
+ * The one decision about open moves. It looks at every one of `about`, records what has arrived, and with a
+ * `sender` sends at most one that is still where it was. Without one it only looks.
  */
-export async function settleMoves(host: MoveHost, about: (move: OpenMove) => boolean, send: boolean, now: number): Promise<Settled> {
+export async function settleMoves(
+	host: MoveHost,
+	about: (move: OpenMove) => boolean,
+	sender: MoveSender | undefined,
+	now: number
+): Promise<Settled> {
 	const ctx = host.context();
 	const open = openMoves(ctx.chain, now);
 	const moves = open.filter(about);
@@ -438,16 +444,16 @@ export async function settleMoves(host: MoveHost, about: (move: OpenMove) => boo
 	if (arrivals.length > 0) await host.save(arrivals);
 	if (!next) return { is: "settled", arrivals };
 	const { move, seen } = next;
-	if (!send) return { is: "open", move, outcome: unconfirmed(seen), arrivals };
+	if (!sender) return { is: "open", move, outcome: unconfirmed(seen), arrivals };
 	const outcome = await confirmMove({
 		open: true,
 		seen,
-		request: host.request(move),
+		request: sender.request(move),
 		look: () => lookAt(host.context(), move, openMoves(host.context().chain, now)),
-		again: () => host.again(move),
-		sleep: host.sleep,
-		refused: host.refused,
-		stops: host.stops
+		again: () => sender.again(move),
+		sleep: sender.sleep,
+		refused: sender.refused,
+		stops: sender.stops
 	});
 	if (outcome.is !== "answered" && outcome.is !== "seen") return { is: "open", move, outcome, arrivals };
 	const arrival: Arrival = outcome.is === "seen" ? outcome.arrival : { to: move.to, keys: [move.key], nodes: [outcome.answer] };
@@ -492,6 +498,15 @@ export function moveBeforeCreate(chain: ChainRecord, move: Pick<OpenMove, "recor
 /** The text where `repo_create` finds an open move, which only an older or imported state has: the new repo waits. */
 export function moveBeforeRepo(chain: ChainRecord, move: Pick<OpenMove, "record">): string {
 	return `Issue #${move.record.originalNumber} of ${chain.oldName} is being moved and GitHub hasn't confirmed it, so no repo was created. Only root can end the scrub: sudo gh-broker scrub retire ${shellQuote(chain.oldName)} --strand ${issuesInHolding(chain).length}.`;
+}
+
+/** What a delete waits on, or undefined: a move that is not confirmed. `tail` says what did not happen. */
+export function deleteWaits(chain: ChainRecord, now: number, tail: string): string | undefined {
+	const pending = Object.keys(chain.movedOut).filter((k) => k.startsWith("pending:")).length;
+	if (pending > 0)
+		return `${pending} transfer record(s) are still unresolved — run issue_transfer_out (or abort) to adopt them before the delete. ${tail}`;
+	const [open] = openMoves(chain, now);
+	return open && waitsOnMove(open, tail);
 }
 
 /** The text where an action that doesn't move issues waits on an open move. `tail` says what did not happen. */
