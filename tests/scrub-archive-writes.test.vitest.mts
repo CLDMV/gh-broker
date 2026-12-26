@@ -58,6 +58,7 @@ beforeEach(() => {
 	fault.write = null;
 	vi.spyOn(console, "log").mockImplementation(() => {});
 	vi.spyOn(console, "error").mockImplementation(() => {});
+	vi.spyOn(console, "warn").mockImplementation(() => {});
 });
 afterEach(() => {
 	vi.restoreAllMocks();
@@ -66,6 +67,7 @@ afterAll(cleanHarnessDirs);
 
 const ID = { scrubId: "scrub-1", oldId: 11 };
 const logged = (): string[] => vi.mocked(console.error).mock.calls.map((c) => String(c[0]));
+const warned = (): string[] => vi.mocked(console.warn).mock.calls.map((c) => String(c[0]));
 const rateLimit = (): Error => Object.assign(new Error("rate limit"), { status: 429 });
 
 /** A created repo with one rebuilt original waiting on holding. */
@@ -185,7 +187,7 @@ describe("a state folder that can't be synced", () => {
 		await h.remove();
 		expect(h.deleteIssue).toHaveBeenCalledTimes(1);
 		expect(h.left()).toBe(4);
-		expect(logged().filter((l) => /couldn't sync the folder .* \(EIO\)/.test(l))).toHaveLength(1);
+		expect(warned().filter((l) => /couldn't sync the folder .* \(EIO\)/.test(l))).toHaveLength(1);
 		expect(logged().filter((l) => /dropped|could not be saved/.test(l))).toEqual([]);
 	});
 
@@ -194,6 +196,7 @@ describe("a state folder that can't be synced", () => {
 		fault.folder = { path: h.folder, code: "EINVAL" };
 		h.store.write({ ...h.state, cooldownUntilMs: 4 });
 		expect(logged()).toEqual([]);
+		expect(warned()).toEqual([]);
 	});
 
 	it("is logged once for the OTP state, and the writes stand", () => {
@@ -204,7 +207,7 @@ describe("a state folder that can't be synced", () => {
 		fault.folder = { path: h.folder, code: "EIO" };
 		otp.write(read.state);
 		otp.write(read.state);
-		expect(logged().filter((l) => /couldn't sync the folder .* \(EIO\)/.test(l))).toHaveLength(1);
+		expect(warned().filter((l) => /couldn't sync the folder .* \(EIO\)/.test(l))).toHaveLength(1);
 	});
 });
 

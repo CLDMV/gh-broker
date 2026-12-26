@@ -487,6 +487,16 @@ describe("a refund after GitHub refused", () => {
 		);
 	});
 
+	it("gives a gone state file's own words, after GitHub's error", async () => {
+		const h = harness(stateOf([recreated({ movedOut: inHolding })]));
+		const gone = { ok: false as const, since: iso(T0), gone: "there is no state file, but an earlier one is there" };
+		refuseAfter(h, "transferNode", 0, () => void vi.spyOn(h.store, "read").mockReturnValue(gone));
+		const why = "\\(there is no state file, but an earlier one is there\\)";
+		expect(await run(h, "issue_transfer_back", { originalNumber: 1 })).toMatch(
+			new RegExp(`rate limit.*the refund could not be saved ${why}.*the chain's claim was not released ${why}`)
+		);
+	});
+
 	it("keeps GitHub's error for a partial save when the state file can't be read", async () => {
 		const h = harness(stateOf([recreated({ phase: "walked", snapshot: withSecrets(["S", "T"]) })]));
 		refuseAfter(h, "grantOrgSecretRepo", 1, () => writeFileSync(h.statePath, "{"));
