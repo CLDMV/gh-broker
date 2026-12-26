@@ -48,6 +48,7 @@ import {
 	type ScrubState
 } from "./types.ts";
 import { errnoCode, errMessage, isChainArchive } from "./narrow.ts";
+import { withLock, type LockHandle } from "../lock.ts";
 
 /** The archive folder's name, inside the store's directory (design #291 §3a). */
 export const ARCHIVE_DIR = "archive";
@@ -169,6 +170,31 @@ export function ensureStoreDirs(path: string, owner?: { uid: number; gid: number
 		if (dedicated) chownSync(dir, owner.uid, owner.gid);
 		chownSync(join(dir, ARCHIVE_DIR), owner.uid, owner.gid);
 	}
+}
+
+/** The locks this process holds, so a step taken under one doesn't wait for its own. */
+const held = new Map<string, LockHandle>();
+
+/** Runs `work` with the state file's lock held: no other writer gets between its look at the file and its rename (#396). */
+export function lockedState<T>(path: string, wait: number, work: (lock: LockHandle) => T): T {
+	const mine = held.get(path);
+	if (mine) return work(mine);
+	const r = withLock(path, wait, (lock) => {
+		held.set(path, lock);
+		try {
+			return work(lock);
+		} finally {
+			held.delete(path);
+		}
+	});
+	if (r.busy)
+		throw new Error(`another gh-broker process (${r.holder ?? "unknown"}) is writing the state (${r.lockFile}); nothing was changed`);
+	return r.value;
+}
+
+/** Before a rename: a writer that slept until its lock was taken over must not write. */
+export function requireLock(lock: LockHandle, path: string): void {
+	if (!lock.still()) throw new Error(`the lock on ${path} was lost; nothing was changed`);
 }
 
 export class ScrubStore {
@@ -316,7 +342,8 @@ export class ScrubStore {
 		const own = lines === undefined;
 		const mine = lines ?? this.section.getStore()?.lines.splice(0) ?? [];
 		try {
-			this.writeState(state, mine);
+			// Half a second at most: longer would hold up the daemon's other calls.
+			lockedState(this.path, 500, (lock) => this.writeState(state, mine, lock));
 		} catch (err) {
 			// The section's own lines go with a refused write; their text is logged. Lines handed in are the caller's to keep.
 			if (own) this.logLines("dropped with the write that was refused", mine);
@@ -324,7 +351,7 @@ export class ScrubStore {
 		}
 	}
 
-	private writeState(state: ScrubState, lines: ManualEntry[]): void {
+	private writeState(state: ScrubState, lines: ManualEntry[], lock: LockHandle): void {
 		this.requireUnchanged();
 		// The state as it stood before this write: a failed write restores it, so no unsaved
 		// state is ever visible through read() (the file is unchanged — the rename either
@@ -344,7 +371,19 @@ export class ScrubStore {
 		const text = `${JSON.stringify(stamped, null, "\t")}\n`;
 		let written: string;
 		try {
-			written = writeFileAtomic(this.path, text, {}, { folder: "try", warn: warnOnce, beforeRename: () => this.requireUnchanged() });
+			written = writeFileAtomic(
+				this.path,
+				text,
+				{},
+				{
+					folder: "try",
+					warn: warnOnce,
+					beforeRename: () => {
+						requireLock(lock, this.path);
+						this.requireUnchanged();
+					}
+				}
+			);
 		} catch (err) {
 			// The old signature stays: a file that landed during the write is read again, never written over.
 			this.cached = previous;
