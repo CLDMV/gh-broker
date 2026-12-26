@@ -40,6 +40,7 @@ import {
 	writeSync
 } from "node:fs";
 import { basename, dirname, join } from "node:path";
+import { printWarning } from "./warn.ts";
 
 /** The shape of `fs.writeSync` this helper uses: the descriptor, the buffer, offset and length. */
 export type WriteFn = (fd: number, buffer: Uint8Array, offset: number, length: number) => number;
@@ -86,7 +87,7 @@ export function writeFileAtomic(
 	path: string,
 	text: string,
 	{ uid, gid, mode = 0o600 }: { uid?: number; gid?: number; mode?: number },
-	{ fchown = fchownSync, random = randomBytes, beforeRename, syncDir = false, warn = (m) => console.error(m) }: AtomicWriteIo = {}
+	{ fchown = fchownSync, random = randomBytes, beforeRename, syncDir = false, warn = printWarning }: AtomicWriteIo = {}
 ): void {
 	const tmp = join(dirname(path), `.${basename(path)}.${random(8).toString("hex")}.tmp`);
 	const fd = openSync(tmp, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW, 0o600);
@@ -140,7 +141,7 @@ export function syncDirSync(dir: string): string | undefined {
 }
 
 /** Rename, then sync the folder; a failed folder sync is reported (default: stderr) and the rename stands. */
-export function renameSynced(from: string, to: string, warn: (message: string) => void = (m) => console.error(m)): void {
+export function renameSynced(from: string, to: string, warn: (message: string) => void = printWarning): void {
 	renameSync(from, to);
 	const failed = syncDirSync(dirname(to));
 	if (failed) warn(failed);
