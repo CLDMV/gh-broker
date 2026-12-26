@@ -14,8 +14,8 @@
  */
 
 /**
- * A live lock that another caller moved aside while taking over a stale one still counts as held (#504). The other
- * callers' steps run inside the replaced file calls, so every order here is fixed.
+ * A lock that another caller moved aside while taking over a stale one still counts as held (#504). The other callers'
+ * steps run inside the replaced file calls, so every order here is fixed.
  */
 
 import { describe, it, expect, afterAll, beforeEach, vi } from "vitest";
@@ -139,14 +139,15 @@ describe("a live lock moved aside", () => {
 		expect(targets()).toEqual([]);
 	});
 
-	it("is no longer the holder's once it is a minute old", () => {
+	it("is still the holder's however old it is", () => {
 		const r = withLock(path, 0, (l) => {
 			renameSync(lock, `${lock}.stale-one`);
 			const old = (Date.now() - 3_600_000) / 1000;
 			lutimesSync(`${lock}.stale-one`, old, old);
 			return l.still();
 		});
-		expect(r).toEqual({ busy: false, value: false });
+		expect(r).toEqual({ busy: false, value: true });
+		expect(targets()).toEqual([]);
 	});
 
 	it("is made again when a holder letting go removes a newcomer's lock in its place", () => {
@@ -157,7 +158,7 @@ describe("a live lock moved aside", () => {
 
 	it.each([
 		["a process that is gone", dead, 0],
-		["a minute-old holder", () => `${LIVE}:old`, 3_600_000],
+		["a holder whose number is in use again", () => `${OTHER}:1:old`, 0],
 		["this process under another lock", () => `${process.pid}:left-behind`, 0]
 	])("left by %s blocks nobody and is removed", (_what, target, age) => {
 		plant(target(), `${lock}.stale-left`, age);
@@ -221,8 +222,18 @@ describe("a listing of the folder", () => {
 	});
 });
 
-/** A model of the rules, one file call a step: could two of `count` callers be inside at once in this random order? */
-function model(seed: number, count: number, rules: { look: boolean; check: boolean }): boolean {
+interface Rules {
+	/** A caller looks for moved locks before it goes in. */
+	look: boolean;
+	/** Letting go moves the lock out of its place and then looks at what it moved; false removes it by name. */
+	move: boolean;
+}
+
+/**
+ * A model of the rules, one file call a step: could two of `count` callers be inside at once in this random order? Every
+ * caller runs, so only the lock at the start is stale, and no lock is ever taken for its age.
+ */
+function model(seed: number, count: number, rules: Rules): boolean {
 	let place: string | null = "stale";
 	const aside = new Set<string>();
 	let inside = 0;
@@ -243,15 +254,21 @@ function model(seed: number, count: number, rules: { look: boolean; check: boole
 			const others = rules.look && [...aside].some((o) => o !== me);
 			if (!others) {
 				yield;
-				if (rules.check && place !== me && !aside.has(me)) continue;
+				if (place !== me && !aside.has(me)) continue;
 				two ||= ++inside > 1;
 				yield;
 				inside--;
 			}
-			// Letting go: the place is read, then removed, then the entry.
+			// Letting go: the place is read, then moved or removed, then the entry.
 			const there = place === me;
 			yield;
-			if (there) place = null;
+			if (there && rules.move) {
+				const moved: string | null = place;
+				place = null;
+				if (moved !== null) aside.add(moved);
+				yield;
+				if (moved === me) aside.delete(me);
+			} else if (there) place = null;
 			yield;
 			aside.delete(me);
 			if (!others) return;
@@ -268,16 +285,15 @@ function model(seed: number, count: number, rules: { look: boolean; check: boole
 }
 
 describe("the rules in any order of steps", () => {
-	const some = (rules: { look: boolean; check: boolean }): boolean =>
-		Array.from({ length: 20_000 }, (_, i) => model(i * 7919 + 1, 3 + (i % 2), rules)).some(Boolean);
+	const some = (rules: Rules): boolean => Array.from({ length: 30_000 }, (_, i) => model(i * 7919 + 1, 3 + (i % 3), rules)).some(Boolean);
 
-	it("never let two of three or four callers in", () => {
-		expect(some({ look: true, check: true })).toBe(false);
+	it("never let two of three, four or five callers in", () => {
+		expect(some({ look: true, move: true })).toBe(false);
 	});
 
 	it.each([
-		["the look for moved locks", { look: false, check: true }],
-		["the check of the own lock", { look: true, check: false }]
+		["the look for moved locks", { look: false, move: true }],
+		["letting go by moving the lock", { look: true, move: false }]
 	])("need %s", (_what, rules) => {
 		expect(some(rules)).toBe(true);
 	});

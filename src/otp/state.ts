@@ -538,7 +538,7 @@ export class OtpStateFile implements LockStateStore {
 				{
 					syncDir: true,
 					warn: warnOnce,
-					// A process that slept past the lock's age and lost it must not write over the new holder.
+					// A process whose lock was removed must not write over the next holder.
 					beforeRename: () => {
 						if (this.lock?.held && !this.lock.still()) throw new Error("the lock on the state file was lost");
 					}

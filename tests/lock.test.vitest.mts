@@ -70,7 +70,7 @@ describe("withLock", () => {
 			return 7;
 		});
 		expect(r).toEqual({ busy: false, value: 7 });
-		expect(during).toMatch(new RegExp(`^${process.pid}:[0-9a-f]+$`));
+		expect(during).toMatch(new RegExp(`^${process.pid}:\\d*:[0-9a-f]+$`));
 		expect(existsSync(lock)).toBe(false);
 		expect(() =>
 			withLock(path, 0, () => {
@@ -113,8 +113,6 @@ describe("withLock", () => {
 
 	it.each([
 		["a process that is gone", () => `${deadPid()}:x`, 0],
-		["a lock an hour old", () => `${LIVE}:x`, -HOUR],
-		["a lock dated an hour ahead", () => `${LIVE}:x`, HOUR],
 		["our own process id, but not our lock", () => `${process.pid}:left-behind`, 0]
 	])("takes over the lock of %s at once", (_name, target, skew) => {
 		plant(target(), Date.now() + skew);

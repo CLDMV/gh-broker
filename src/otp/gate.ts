@@ -59,6 +59,7 @@ import {
 	type OtpState,
 	type UserState
 } from "./state.ts";
+import { heldText } from "../lock.ts";
 import { lockStatus, parseOtpOptions, safeEqual, stepOtp, verifyCode, STEP_SECONDS } from "@cldmv/lib-otp";
 
 // The machine's vocabulary, derived from the package's function types (its index doesn't
@@ -312,9 +313,8 @@ export class OtpGate implements OtpGateSeam {
 		}
 		const r = state.exclusive(() => body(true));
 		if (!r.busy) return r.value;
-		const who = r.holder === undefined ? "another gh-broker process is" : `another gh-broker process (${r.holder}) is`;
 		throw new OtpRefusal(
-			`OTP could not be checked: ${who} writing the OTP state. The code was not used; send it again. Nothing was run.`,
+			`OTP could not be checked: ${heldText("the OTP state", r.holder)} The code was not used; send it again. Nothing was run.`,
 			{ otp },
 			{ busy: true }
 		);

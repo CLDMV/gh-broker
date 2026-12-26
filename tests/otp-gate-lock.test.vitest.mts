@@ -33,7 +33,7 @@ const T0 = Date.parse("2026-11-01T12:00:00.000Z");
 const TOOL = "merge_pull_request";
 const LIVE = 1; // a process that is alive and isn't this one
 const BUSY =
-	/^OTP could not be checked: another gh-broker process \(1\) is writing the OTP state\. The code was not used; send it again\. Nothing was run\.$/;
+	/^OTP could not be checked: another gh-broker process \(1\) holds the lock on the OTP state\. If this goes on: .+ or end it\. The code was not used; send it again\. Nothing was run\.$/;
 
 const ROOT = join(process.cwd(), "tmp", "otp-gate-lock-tests");
 let n = 0;
