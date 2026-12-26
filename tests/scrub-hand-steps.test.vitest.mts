@@ -33,11 +33,14 @@ const OWNER = { uid: process.getuid?.() ?? 0, gid: process.getgid?.() ?? 0 };
 const AT = iso(T0);
 const PRIVACY = "GitHub doesn't transfer issues from a private repo to a public one";
 const SHOW = `Restore the settings by hand. This lists them: sudo gh-broker scrub show-snapshot ${REPO}`;
-const CLEAR = "When the holding repo is empty: sudo gh-broker scrub lock-clear scrub-1";
+const CLEAR =
+	"When the holding repo is empty and no other repo of this scrub is unfinished, clear the lock if it is still held: sudo gh-broker scrub lock-clear scrub-1";
+const NOT_FOUND = `If https://github.com/${REPO} shows "not found"`;
 
-const record = (originalNumber: number, resolution: "in-holding" | "rebuilt-pending" = "in-holding") => ({
+const record = (originalNumber: number, resolution: "in-holding" | "rebuilt-pending" = "in-holding", landedNumber?: number) => ({
 	originalNumber,
 	resolution,
+	...(landedNumber === undefined ? {} : { landedNumber }),
 	createdAt: AT
 });
 const two = { "node-4": record(4), "node-3": record(3) };
@@ -73,10 +76,10 @@ function root(chains: ChainRecord[], opts: { issues?: number; holds?: boolean; m
 	return { h, out, deps, config, run, lockClear, stored };
 }
 
-/** What `retire` prints after the list of what is left behind. */
-const steps = async (over: Partial<ChainRecord>, count: number, holding: string | undefined = "example-org/holding") => {
+/** What `retire` prints after the list of what is left behind. `null`: the config names no holding repo. */
+const steps = async (over: Partial<ChainRecord>, count: number, holding: string | null = "example-org/holding") => {
 	const r = root([chain(over)]);
-	await scrubCommand("retire", [REPO, "--strand", String(count)], r.config(holding), r.deps as never);
+	await scrubCommand("retire", [REPO, "--strand", String(count)], r.config(holding ?? undefined), r.deps as never);
 	return r.out.slice(r.out.findIndex((line) => line.startsWith("1. ")));
 };
 
@@ -108,7 +111,8 @@ describe("the steps after a stranding", () => {
 		["the repo was already recreated", { ...deleted, newId: 42 }]
 	])("asks for a private repo, not a new one, when %s", async (_name, over) => {
 		const printed = await steps(over, 2);
-		expect(printed[0]).toBe(`1. ${PRIVACY}, so https://github.com/${REPO} must be private while you move them.`);
+		const gone = over.newId === 42 ? ` ${NOT_FOUND}, create it again.` : "";
+		expect(printed[0]).toBe(`1. ${PRIVACY}, so https://github.com/${REPO} must be private while you move them.${gone}`);
 		expect(printed.some((line) => line.includes(SHOW))).toBe(over.newId === 42);
 	});
 
@@ -127,8 +131,33 @@ describe("the steps after a stranding", () => {
 		expect(printed).toContain("   The original numbers, in that order: #4");
 	});
 
+	it("creates it only if it shows not found after a create that got no answer", async () => {
+		const printed = await steps({ ...deleted, create: { attempted: AT, confirmed: null } }, 2);
+		expect(printed[0]).toBe(`1. ${NOT_FOUND}, create https://github.com/${REPO} again, as a PRIVATE repo. ${PRIVACY}.`);
+	});
+
+	it("never has a rebuilt issue's original moved, and names it apart", async () => {
+		const halt = { at: AT, reason: "why", kind: "shift", intent: "rebuild", expected: 5, landed: 9, originalNumber: 5, nodeId: "node-90" };
+		const movedOut = { "node-2": record(2, "rebuilt-pending", 2), "node-4": record(4), "node-5": record(5) };
+		const printed = await steps({ ...deleted, newId: 42, movedOut, halt: halt as ChainRecord["halt"] }, 3);
+		expect(printed).toContain("   The original numbers, in that order: #4");
+		expect(printed).toContain(
+			"3. Already rebuilt: #2 (as #2), #5 (as #9). Never move these originals: compare each with its copy, then delete it in the holding repo by hand."
+		);
+	});
+
+	it("has the new repo checked for a copy before an original with an unanswered rebuild is moved", async () => {
+		const claim = { number: 3, intent: "rebuild" as const, at: AT };
+		const printed = await steps({ ...deleted, newId: 42, movedOut: { "node-3": record(3) }, claim }, 1);
+		expect(printed[0]).toContain("must be private");
+		expect(printed).toContain(
+			`2. A rebuild got no answer for #3. Look for its copy in https://github.com/${REPO} first: if there is one, delete the original in the holding repo by hand; if there is none, move the original with "Transfer issue".`
+		);
+		expect(printed.some((line) => line.includes("The original numbers"))).toBe(false);
+	});
+
 	it("names the config key when the holding repo isn't known", async () => {
-		const printed = await steps(notDeleted, 2, undefined);
+		const printed = await steps(notDeleted, 2, null);
 		expect(printed[1]).toBe("2. Open the holding repo's issues, oldest first: (scrub.holdingRepo in the config)");
 	});
 });
