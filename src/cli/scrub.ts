@@ -49,14 +49,15 @@ const COMMAND_FORMS: Record<string, { words: number; values: string[]; switches:
 		values: [],
 		switches: ["--clock"],
 		usage: "reset [--clock]",
-		summary: "Move the scrub state aside and start fresh (a fresh cooldown runs)."
+		summary:
+			"Move the scrub state aside and start fresh (a fresh cooldown runs). --clock takes the clock's time: put the clock right first."
 	},
 	import: {
 		words: 1,
 		values: [],
 		switches: ["--clock"],
 		usage: "import <file> [--clock]",
-		summary: "Restore a moved-aside scrub state file (a fresh cooldown runs)."
+		summary: "Restore a moved-aside scrub state file (a fresh cooldown runs). --clock takes the clock's time: put the clock right first."
 	},
 	resume: {
 		words: 1,
@@ -904,21 +905,26 @@ function atTheClock(scrubs: ScrubState["scrubs"], now: number): ScrubState["scru
 
 /** Said after the write: what became of the recorded time. `floor` is the new state's. */
 function reportTime(
-	config: ConfigLayer,
 	d: ScrubDeps,
-	{ path, now, before, floor, repair }: { path: string; now: number; before: Before; floor: number; repair: boolean }
+	{ path, now, before, next, ahead }: { path: string; now: number; before: Before; next: ScrubState; ahead: string[] | undefined }
 ): void {
-	if (!repair) {
-		if (floor > now) d.log(clockHint(path));
+	if (!ahead) {
+		if (next.clockFloorMs > now) d.log(clockHint(path));
 		return;
 	}
 	const was = before.state ? new Date(before.state.clockFloorMs).toISOString() : "unknown";
 	d.log(`the recorded time was ${was}; it is now the clock's, ${new Date(now).toISOString()}.`);
-	if (d.readState) for (const line of aheadLines(config, { readState: d.readState, now: d.now })) d.log(line);
+	for (const line of ahead) d.log(line);
 }
 
+/** For `--clock`: the OTP marks to name, read before anything is written. Without the flag there are none to say. */
+const marksFor = (config: ConfigLayer, d: ScrubDeps, repair: boolean): string[] | undefined => {
+	if (!repair) return undefined;
+	return d.readState ? aheadLines(config, { readState: d.readState, now: d.now }) : [];
+};
+
 /** The unfinished chains the new state doesn't have, and how to get them back. */
-function reportLost(d: ScrubDeps, before: Before, next: ScrubState, aside: string | undefined): void {
+function reportLost(d: ScrubDeps, before: Before, next: ScrubState, aside: string | undefined, repair: boolean): void {
 	const moved = aside ?? before.bak;
 	if (before.unreadable) {
 		d.log(
@@ -932,7 +938,8 @@ function reportLost(d: ScrubDeps, before: Before, next: ScrubState, aside: strin
 			.map((c) => `not in the new state: ${c.oldName}, scrub ${s.scrubId}, phase ${c.phase}`)
 	);
 	for (const line of lost) d.log(line);
-	if (lost.length > 0) d.log(`To undo: sudo gh-broker scrub import ${moved}`);
+	// After a repair the moved file still holds the wrong time.
+	if (lost.length > 0) d.log(`To undo: sudo gh-broker scrub import ${moved}${repair ? " --clock" : ""}`);
 }
 
 /** `sudo gh-broker scrub reset`: move the current store aside, start fresh, start a cooldown. */
@@ -940,6 +947,7 @@ function reset(config: ConfigLayer, repair: boolean, d: ScrubDeps): number {
 	const path = scrubStatePath(config);
 	const now = d.now();
 	const seen = fileSignature(path);
+	const ahead = marksFor(config, d, repair);
 	const before = stateBefore(d, path);
 	const replaced = replaceStore(d, path, seen, now);
 	const { aside } = replaced;
@@ -956,8 +964,8 @@ function reset(config: ConfigLayer, repair: boolean, d: ScrubDeps): number {
 	writeReplaced(d, path, next, replaced);
 	d.log(`scrub state reset at ${path}; a fresh cooldown is running. Every scrub reservation, chain and budget from before is gone.`);
 	d.log(PICKED_UP);
-	reportTime(config, d, { path, now, before, floor: next.clockFloorMs, repair });
-	reportLost(d, before, next, aside);
+	reportTime(d, { path, now, before, next, ahead });
+	reportLost(d, before, next, aside, repair);
 	return 0;
 }
 
@@ -997,6 +1005,7 @@ function importStore(config: ConfigLayer, rest: string[], d: ScrubDeps): number 
 	const path = scrubStatePath(config);
 	// The store as it stood when the command started is the only thing it may replace.
 	const seen = fileSignature(path);
+	const ahead = marksFor(config, d, repair);
 	const before = stateBefore(d, path);
 	const reading = d.readStore(from);
 	if (reading.status === "missing" || reading.status === "gone") throw new Error(`${from} does not exist`);
@@ -1027,8 +1036,8 @@ function importStore(config: ConfigLayer, rest: string[], d: ScrubDeps): number 
 	);
 	if (reading.state.reservation) d.log("the reservation in that file was dropped.");
 	d.log(PICKED_UP);
-	reportTime(config, d, { path, now, before, floor: next.clockFloorMs, repair });
-	reportLost(d, before, next, aside);
+	reportTime(d, { path, now, before, next, ahead });
+	reportLost(d, before, next, aside, repair);
 	if (Object.values(reading.state.scrubs).some((s) => s.holdingLock !== null))
 		d.log(
 			"This copy holds the holding lock, so SCRUB-LOCK.json in the holding repo will now follow it. Repos added since the copy was made disappear from it. Its earlier content is in the file's history there."

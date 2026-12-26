@@ -57,7 +57,7 @@ Commands:
   otp setup --scrub          make the scrub seed (its own "gh-broker SCRUB" authenticator
                              entry), store it, show it once, restart the service
   scrub reset [--clock]      move the scrub state aside and start fresh (a fresh cooldown runs)
-  scrub import <file>        restore a moved-aside scrub state file (a fresh cooldown runs; [--clock] repairs the recorded time)
+  scrub import <file>        restore a moved-aside scrub state file (a fresh cooldown runs; [--clock] repairs the recorded time; put the clock right first)
   scrub resume <chain> --accept-shift | --after-squat | --after-batch
                              clear a halted chain's halt (--after-batch lifts only the batch halts)
   scrub resolve <chain> <record> --adopted <node id> | --not-transferred

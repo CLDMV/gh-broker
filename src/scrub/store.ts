@@ -91,7 +91,7 @@ export function asideFiles(path: string): string[] {
 
 /** How root repairs a recorded time that is wrong. */
 export const clockHint = (path: string): string =>
-	`If the clock is right and the recorded time is wrong, root repairs it with "sudo gh-broker scrub import ${path} --clock".`;
+	`If the clock is right and the recorded time is wrong, root repairs it with "sudo gh-broker scrub ${isThere(path) ? `import ${path}` : "reset"} --clock".`;
 
 /**
  * How a store file stands: ok (parses), missing, corrupt (refused), or gone: there is no file, but it isn't a first
