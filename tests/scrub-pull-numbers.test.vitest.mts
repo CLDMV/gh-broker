@@ -204,6 +204,51 @@ describe("the delete reserve", () => {
 	});
 });
 
+describe("which list counts", () => {
+	const state = (h: Harness) => (chainOf(h).snapshot as { pulls?: Record<string, PullState> }).pulls;
+
+	it("saves the list read before the delete code over the snapshot's, so a merge since then is said", async () => {
+		const h = deleting({ "7": "merged" }, { "3": "closed", "7": "open" });
+		(h.github.destructionSet as Mock).mockResolvedValue(READ_SET({ pullRequests: 1 }));
+		await h.reserve({ pulls: { saved: 1 } });
+		const { id } = h.readState().reservation!;
+		await h.call({ action: "repo_delete", reservationId: id, otp: "123456", session: "sess-1", scrubToken: "tok-1" });
+		expect(state(h)).toEqual({ "3": "closed", "7": "merged" });
+	});
+
+	it("does the same at a batch draw", async () => {
+		const item = { id: 11, name: "example-org/repo", status: "ready", destructionSet: READ_SET({ pullRequests: 1 }), issueCount: 0 };
+		const h = harness({
+			chains: [chainFixture({ snapshot: snapshot({ "7": "open" }), movedOut: {} })],
+			grants: [grantFixture({ items: [item] })]
+		});
+		(h.github.destructionSet as Mock).mockResolvedValue(READ_SET({ pullRequests: 1 }));
+		h.github.pullStates = vi.fn(async () => ({ "7": "merged" as const }));
+		await h.call({ action: "batch_draw", grantId: "grant-1", owner: "example-org", repo: "repo", session: "sess-1", scrubToken: "tok-1" });
+		expect(state(h)).toEqual({ "7": "merged" });
+	});
+
+	it("raises the highest number at a retake, so a pull request opened since the open doesn't stop the delete", async () => {
+		const budgets = { transfersOut: 5, snapshot: 2 };
+		const h = deleting(
+			{ "41": "open" },
+			{},
+			{
+				sessions: [{ openedAt: iso(T0), expiresAt: iso(T0 + 4_965_000), declared: budgets, remaining: budgets, globalShare: 500 }]
+			}
+		);
+		(h.github.maxIssueNumber as Mock).mockResolvedValue(41);
+		(h.github.readSnapshot as Mock).mockResolvedValue({ ...snapshot({ "41": "open" }) });
+		await h.call({ action: "settings_snapshot", scrubToken: "tok-1" });
+		expect(chainOf(h).maxNumber).toBe(41);
+		await h.reserve({ pulls: { saved: 1 } });
+		const { id } = h.readState().reservation!;
+		await h.call({ action: "repo_delete", reservationId: id, otp: "123456", session: "sess-1", scrubToken: "tok-1" });
+		expect(h.github.repoDelete).toHaveBeenCalled();
+		expect(numberKind(chainOf(h), 41)).toBe("pull");
+	});
+});
+
 describe("the walk on a pull request's number", () => {
 	it("refuses a plain placeholder there, and kind pull anywhere else", async () => {
 		const h = walking();
@@ -243,12 +288,53 @@ describe("the walk on a pull request's number", () => {
 		expect(h.left()).toBe(4);
 	});
 
-	it("settles a notice that is gone from the repo instead of closing another issue", async () => {
-		const h = walking({ maxNumber: 2, nextNumber: 3, pulls: { "2": { nodeId: "notice-2", closed: false } } });
-		h.issueNodeById.mockResolvedValue({ nodeId: "notice-2", number: 9, repoDatabaseId: 7 });
-		expect(await h.create({ kind: "pull" })).toMatchObject({ notice: 2, closed: false, gone: true });
-		expect(h.setIssueState).not.toHaveBeenCalled();
-		expect(chainOf(h).pulls!["2"]!.closed).toBe(true);
+	const open = { "2": { nodeId: "notice-2", number: 2, closed: false } };
+
+	it("closes the notice it just made by the number GitHub answered, without reading the node", async () => {
+		const h = walking({ maxNumber: 2 });
+		h.issueNodeById.mockResolvedValue(undefined);
+		expect(await h.create({ kind: "pull" })).toMatchObject({ notice: 2, closed: true });
+		expect(h.setIssueState).toHaveBeenCalledWith("example-org/repo", 2, "closed");
+		expect(chainOf(h).pulls!["2"]).toEqual({ nodeId: "notice-2", number: 2, closed: true });
+	});
+
+	it("takes over a lost notice with the node id of the check's own read", async () => {
+		const h = walking({ maxNumber: 2 });
+		h.createIssue.mockRejectedValueOnce(new Error("socket hang up"));
+		await expect(h.create({ kind: "pull" })).rejects.toThrow(/socket hang up/);
+		const marker = (h.createIssue.mock.calls[0] as unknown as string[])[2]!;
+		h.clock.t += 1_800_000;
+		h.issueAt.mockResolvedValueOnce({ nodeId: "notice-2", number: 2, body: marker, author: "repo-scrub", createdAt: iso(T0), gone: false });
+		h.issueNodeById.mockResolvedValue(undefined);
+		expect(await h.create({ kind: "pull" })).toMatchObject({ notice: 2, closed: true });
+		expect(chainOf(h).pulls!["2"]!.nodeId).toBe("notice-2");
+	});
+
+	it("refuses, spending nothing, while the number doesn't prove a notice gone", async () => {
+		for (const at of [undefined, { gone: false, nodeId: "notice-2" }]) {
+			const h = walking({ maxNumber: 2, nextNumber: 3, pulls: open });
+			h.issueNodeById.mockResolvedValue(undefined);
+			h.issueAt.mockResolvedValue(at);
+			await expect(h.create({ kind: "pull" })).rejects.toThrow(/can't be read.*read again/);
+			expect(h.left()).toBe(6);
+			expect(chainOf(h).pulls).toEqual(open);
+		}
+	});
+
+	it("settles a proven gone notice as gone, never as closed, and leaves it out of manual.md's count", async () => {
+		const proofs: Array<[unknown, unknown]> = [
+			[{ nodeId: "notice-2", number: 9, repoDatabaseId: 7 }, undefined],
+			[undefined, { gone: true }],
+			[undefined, { gone: false, nodeId: "another" }]
+		];
+		for (const [node, at] of proofs) {
+			const h = walking({ maxNumber: 2, nextNumber: 3, pulls: open });
+			h.issueNodeById.mockResolvedValue(node);
+			h.issueAt.mockResolvedValue(at);
+			expect(await h.create({ kind: "pull" })).toMatchObject({ notice: 2, closed: false, gone: true, phase: "walked" });
+			expect(h.setIssueState).not.toHaveBeenCalled();
+			expect(chainOf(h).pulls!["2"]).toEqual({ ...open["2"], gone: true });
+		}
 	});
 
 	it("after a lost answer, a call without kind is refused and one with it takes the issue over", async () => {
@@ -293,7 +379,7 @@ describe("the walk on a pull request's number", () => {
 			}
 		);
 		expect(code).toBe(0);
-		expect(chainOf(h)).toMatchObject({ pulls: { "2": { nodeId: "notice-3", closed: false } }, placeholders: [], nextNumber: 4 });
+		expect(chainOf(h)).toMatchObject({ pulls: { "2": { nodeId: "notice-3", number: 3, closed: false } }, placeholders: [], nextNumber: 4 });
 	});
 
 	it("goes on with plain placeholders on a chain whose snapshot has no list", async () => {
