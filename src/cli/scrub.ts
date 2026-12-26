@@ -324,7 +324,7 @@ async function resume(rest: string[], config: ConfigLayer, d: ScrubDeps): Promis
 		}
 		const moved = { ...unhalted, offset, nextNumber, movedOut, rebuilt, foreign };
 		const stood = halt.kind === "shift" && (halt.intent === "placeholder" || halt.intent === "pull") ? halt.intent : undefined;
-		updated = advance(stood ? recordStandIn(moved, stood, halt.originalNumber!, halt.nodeId!) : moved);
+		updated = advance(stood ? recordStandIn(moved, stood, halt.originalNumber!, halt.nodeId!, halt.landed!) : moved);
 		line =
 			halt.kind === "shift"
 				? `${chain.oldName}: issue #${halt.originalNumber} landed as #${halt.landed} (a shift, the ${halt.intent ?? "action"}'s landing); offset ${offset}, nextNumber ${nextNumber}`

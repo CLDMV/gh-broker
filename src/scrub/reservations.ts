@@ -25,7 +25,16 @@ import { createHash } from "node:crypto";
 import { STEP_SECONDS } from "@cldmv/lib-otp";
 import { SCRUB_DEFAULTS } from "../core/config.ts";
 import { PACKAGE_NAME_MAX } from "../core/verbs/npm-registry.ts";
-import type { ChainRecord, DestructionSet, PullState, PullsWord, ScrubState, ScrubReservation, SessionRecord } from "./types.ts";
+import type {
+	ChainRecord,
+	ChainSnapshot,
+	DestructionSet,
+	PullState,
+	PullsWord,
+	ScrubState,
+	ScrubReservation,
+	SessionRecord
+} from "./types.ts";
 import { keysOf, secondOf } from "./narrow.ts";
 import { escapeText, shellQuote } from "../escape-text.ts";
 
@@ -423,14 +432,27 @@ export function walkBound(chain: ChainRecord): number {
 /** The pull requests whose notice is not closed yet, by original number. */
 export function openNotices(chain: ChainRecord): string[] {
 	return Object.entries(chain.pulls ?? {})
-		.filter(([, notice]) => !notice.closed)
+		.filter(([, notice]) => !notice.closed && !notice.gone)
 		.map(([number]) => number);
 }
 
 /** The chain with the issue that now holds `original`'s number: a notice is kept, a placeholder is deleted later. */
-export function recordStandIn(chain: ChainRecord, intent: "placeholder" | "pull", original: number, nodeId: string): ChainRecord {
+export function recordStandIn(
+	chain: ChainRecord,
+	intent: "placeholder" | "pull",
+	original: number,
+	nodeId: string,
+	landed: number
+): ChainRecord {
 	if (intent === "placeholder") return { ...chain, placeholders: [...chain.placeholders, nodeId] };
-	return { ...chain, pulls: { ...chain.pulls, [String(original)]: { nodeId, closed: false } } };
+	return { ...chain, pulls: { ...chain.pulls, [String(original)]: { nodeId, number: landed, closed: false } } };
+}
+
+/** The chain with a newly taken snapshot. A pull request or issue opened since the open raises the highest number the
+ * walk has to fill, which is never lowered. */
+export function withSnapshot(chain: ChainRecord, snapshot: ChainSnapshot): ChainRecord {
+	const listed = [...Object.keys(snapshot.pulls ?? {}), ...Object.keys(snapshot.issueState)].map(Number);
+	return { ...chain, snapshot, maxNumber: listed.reduce((a, b) => (b > a ? b : a), chain.maxNumber) };
 }
 
 /** Why the delete can't go on with these pull requests: `count` is GitHub's, `live` the list read now. */
