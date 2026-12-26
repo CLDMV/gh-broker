@@ -47,7 +47,7 @@ import { holdingIssueCount, readHoldingMarker, writeHoldingMarker, type HoldingM
 import type { LockReason } from "../core/verbs/scrub/lock-reason.ts";
 import { maxIssueNumber } from "../core/verbs/scrub/max-number.ts";
 import { npmRegistryPath } from "../core/verbs/scrub/npm-path.ts";
-import type { IssueMarks } from "../core/verbs/scrub/marks.ts";
+import type { IssueMarks } from "./marks.ts";
 import type { DestructionSet } from "./types.ts";
 import { errMessage, errStatus, isRecord, isRecordArray, secondOf } from "./narrow.ts";
 
@@ -127,8 +127,8 @@ export interface ScrubGithub {
 	 * repository's numeric database id. Undefined when the node does not resolve (GraphQL
 	 * errors or no data — the fallback search decides then). Network failures throw. */
 	issueNodeById(nodeId: string): Promise<{ nodeId: string; number: number; repoDatabaseId: number } | undefined>;
-	/** The labels and milestone an issue carries. Throws when they can't all be read. */
-	issueMarks(nodeId: string): Promise<IssueMarks>;
+	/** The labels and milestone an issue carries, undefined when there is no such issue. Throws when they can't all be read. */
+	issueMarks(nodeId: string): Promise<IssueMarks | undefined>;
 	/** An issue node with its place, its creation time and the source repository id of each transfer on its timeline
 	 * (null where GitHub hides it). Undefined as for `issueNodeById`; anything unsettled throws. */
 	issueOrigin(nodeId: string): Promise<IssueOrigin | undefined>;
@@ -1386,8 +1386,8 @@ function originsOf(node: Record<string, unknown>): Array<number | null> {
 const issueNodeByIdOf = (octokit: Octokit, nodeId: string, signal: { signal: AbortSignal } | undefined) =>
 	readIssueNode(octokit, `query($id:ID!){node(id:$id){... on Issue{id number repository{databaseId}}}}`, nodeId, placeOf, signal);
 
-async function issueMarksOf(octokit: Octokit, nodeId: string, signal: { signal: AbortSignal } | undefined): Promise<IssueMarks> {
-	const marks = await readIssueNode(
+function issueMarksOf(octokit: Octokit, nodeId: string, signal: { signal: AbortSignal } | undefined): Promise<IssueMarks | undefined> {
+	return readIssueNode(
 		octokit,
 		`query($id:ID!){node(id:$id){... on Issue{labels(first:100){totalCount nodes{name}} milestone{title dueOn}}}}`,
 		nodeId,
@@ -1409,8 +1409,6 @@ async function issueMarksOf(octokit: Octokit, nodeId: string, signal: { signal: 
 		},
 		signal
 	);
-	if (!marks) throw new Error("the issue is not there to read");
-	return marks;
 }
 
 const issueOriginOf = (octokit: Octokit, nodeId: string, signal: { signal: AbortSignal } | undefined) =>
