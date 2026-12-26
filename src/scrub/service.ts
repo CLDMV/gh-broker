@@ -2389,27 +2389,10 @@ export class ScrubService implements ScrubVerbs {
 		};
 	}
 
-	/**
-	 * Revoke every LIVE grant of one scrub (§3c), from inside a store section: a PC halt
-	 * on any chain of the scrub revokes them at the moment it's recorded. Returns the
-	 * grants it revoked (the caller audits).
-	 */
-	private revokeScrubGrants(scrubId: string, reason: BatchRevocation): BatchGrantRecord[] {
-		// The caller's state is stale after its own writeChain (the halt): read fresh, so
-		// the revocation's write cannot overwrite the halt with the pre-halt chains.
-		const fresh = this.mustRead();
-		const { grants, revoked } = this.endedGrants(fresh, scrubId, reason);
-		if (revoked.length > 0) this.store.write({ ...fresh, grants });
-		return revoked;
-	}
-
-	/** The state's grants with the scrub's live ones revoked, for a write that carries them. */
 	private endedGrants(state: ScrubState, scrubId: string, reason: BatchRevocation) {
 		const now = this.effectiveNow(state);
-		const revoked: BatchGrantRecord[] = [];
-		const grants = state.grants.map((g) => {
+		return state.grants.map((g) => {
 			if (g.scrubId !== scrubId || !grantLive(g, now)) return g;
-			revoked.push(g);
 			// M6: a revocation drops the grant's ready items, like the binding-mismatch
 			// path does — a revoked grant draws nothing.
 			return {
@@ -2418,7 +2401,6 @@ export class ScrubService implements ScrubVerbs {
 				items: g.items.map((i) => (i.status === "ready" ? { ...i, status: "dropped" as const, reason: "revoked" } : i))
 			};
 		});
-		return { grants, revoked };
 	}
 
 	/**
@@ -6864,7 +6846,7 @@ export class ScrubService implements ScrubVerbs {
 			// accumulated — never a direct write that clobbers haltMore.
 			// A PC halt (design §4c, §3c): every live grant of this scrub is revoked at the
 			// moment the halt is recorded, in the same write.
-			const { grants } = this.endedGrants(state, scope2.scrub.scrubId, "halt");
+			const grants = this.endedGrants(state, scope2.scrub.scrubId, "halt");
 			this.writeChain(
 				{ ...state, grants },
 				scope2.scrub.scrubId,
@@ -8206,7 +8188,7 @@ export class ScrubService implements ScrubVerbs {
 					onboarding = { workflow: entry.workflow, repo: targetRepo, runId, bound, dispatchedAt: iso(this.now()) };
 				this.writeChain(state, scope2.scrub.scrubId, { ...chain, dispatches, ...(onboarding !== chain.onboarding ? { onboarding } : {}) });
 			},
-			{ warn: "The workflow was started: don't send it again just for the record." }
+			{ warn: `The workflow was started (run ${runId ?? "id not returned"}): don't send it again just for the record.` }
 		);
 		return {
 			result: { entry: entryName, repo: targetRepo, ref, runId, bound, ...(isOnboarding && explicitFalse ? { onboarding: true } : {}) },
@@ -8735,7 +8717,7 @@ export class ScrubService implements ScrubVerbs {
 			// live grant of this scrub is revoked at the moment the halt is recorded, in the
 			// same write.
 			const pc = halt.label === "create-unproven" || halt.label === "create-squatted" || halt.label === "create-quieting";
-			const grants = pc ? this.endedGrants(state, scope2.scrub.scrubId, "halt").grants : state.grants;
+			const grants = pc ? this.endedGrants(state, scope2.scrub.scrubId, "halt") : state.grants;
 			this.writeChain({ ...state, grants }, scope2.scrub.scrubId, { ...this.applyHalt(scope2.chain, halt), claim: null });
 		});
 		throw new ScrubRefusal(
