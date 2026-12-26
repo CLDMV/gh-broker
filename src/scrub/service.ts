@@ -439,9 +439,13 @@ export function waiveRefusal(
 	if (by === "root" && waiveNeedsPrivacy(chain, kind, item)) {
 		// Giving up is for a repo that stays private: a public one can simply have it restored.
 		if (repo === "public")
-			return `${what} is not root-waivable: ${chain.oldName} is public again, so it can be restored: have the agent run settings_restore for environments`;
-		if (repo === "unknown")
-			return `${what} is not root-waivable yet: whether ${chain.oldName} is private could not be read. Read again: run the command once more`;
+			return `${what} is not root-waivable: ${chain.oldName} is public again, ${
+				restoredAndWaiting(chain, item)
+					? "and it is already restored, so nothing is left to do"
+					: "so it can be restored: have the agent run settings_restore for environments"
+			}`;
+		if (repo !== "private")
+			return `${what} is not root-waivable yet: whether ${chain.oldName} is private could not be read (${repo.unread}). Read again: once that is put right, run the command once more`;
 		if (restoredAndWaiting(chain, item)) return undefined;
 	}
 	const seen = lastFailure(chain, kind, item);
@@ -490,7 +494,29 @@ const UNDONE: Record<string, string> = {
 	secret_access: "The repo can't use it until someone adds the repo to it."
 };
 
-export type RepoPrivacy = "private" | "public" | "unknown";
+/** What a repo is now; `unread` says why that isn't known. */
+export type RepoPrivacy = "private" | "public" | { unread: string };
+
+/** Whether the live repo at the chain's name is the one the chain recreated. */
+const isRecreated = (chain: Pick<ChainRecord, "newId">, live: { id: number }): boolean => live.id === chain.newId;
+const notRecreated = (chain: Pick<ChainRecord, "oldName" | "newId">): string =>
+	`the repo at ${chain.oldName} is not the chain's recorded new id ${chain.newId}`;
+
+/** What GitHub says the recreated repo is now. */
+export async function repoPrivacy(
+	chain: Pick<ChainRecord, "oldName" | "newId">,
+	read: () => Promise<{ id: number; private?: boolean } | undefined>
+): Promise<RepoPrivacy> {
+	try {
+		const live = await read();
+		if (!live) return { unread: `there is no repo at ${chain.oldName}` };
+		if (!isRecreated(chain, live)) return { unread: notRecreated(chain) };
+		if (live.private === undefined) return { unread: "GitHub's answer doesn't say" };
+		return live.private ? "private" : "public";
+	} catch (err) {
+		return { unread: errMessage(err) };
+	}
+}
 
 /** Whether {@link waiveRefusal} has to be told what the repo is now. */
 export function waiveNeedsPrivacy(chain: ChainRecord, kind: string, item: string): boolean {
@@ -502,8 +528,9 @@ function ifPublicLater(chain: ChainRecord, item: string): string {
 	if (restoredAndWaiting(chain, item))
 		return "GitHub ignores its protection there; if the repo becomes public later, its protection counts again.";
 	const byHand = `If the repo becomes public later, set it up by hand: https://github.com/${chain.oldName}/settings/environments.`;
-	// A part's name has a "/" behind the environment's; the restore still sends those.
-	if (!waitingEnvironments(chain).includes(item)) return byHand;
+	// A part's name has a "/" behind the environment's; until `finish` the restore still sends those.
+	if (!waitingEnvironments(chain).includes(item))
+		return `If the repo becomes public later, set it up by hand once the scrub is finished: https://github.com/${chain.oldName}/settings/environments.`;
 	return `GitHub ignores or refuses the protection there, and a workflow that names a missing environment creates it without protection. ${byHand} settings_restore leaves it alone.`;
 }
 
@@ -7268,8 +7295,8 @@ export class ScrubService implements ScrubVerbs {
 			() => this.gh.identity(scope.chain.oldName),
 			(err) => `the repo could not be read (${err})`
 		);
-		if (!live || live.id !== scope.chain.newId)
-			throw new ScrubRefusal(`the repo at ${scope.chain.oldName} is not the chain's recorded new id ${scope.chain.newId}`, {
+		if (!live || !isRecreated(scope.chain, live))
+			throw new ScrubRefusal(notRecreated(scope.chain), {
 				scrub: context
 			});
 		// A repo whose privacy GitHub doesn't state is taken for private.
@@ -9062,8 +9089,8 @@ export class ScrubService implements ScrubVerbs {
 			() => this.gh.identity(scope.chain.oldName),
 			(err) => `the repo could not be read (${err})`
 		);
-		if (!live || live.id !== scope.chain.newId)
-			throw new ScrubRefusal(`the repo at ${scope.chain.oldName} is not the chain's recorded new id ${scope.chain.newId}`, {
+		if (!live || !isRecreated(scope.chain, live))
+			throw new ScrubRefusal(notRecreated(scope.chain), {
 				scrub: context
 			});
 	}
