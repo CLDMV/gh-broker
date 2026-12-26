@@ -193,6 +193,8 @@ export interface LostIssue {
 	node: string;
 	at: string;
 	reason: string;
+	/** What GitHub couldn't answer. */
+	unchecked: string[];
 }
 
 /** An issue transfer root settled on its own word. */
@@ -200,8 +202,6 @@ export interface ConfirmedIssue extends LostIssue {
 	adopted: string;
 	/** Its number in the holding repo. */
 	holding: number;
-	/** The checks GitHub couldn't answer. */
-	unchecked: string[];
 }
 
 /** One chain: the source repo's identity, its sessions, its walk state (design #291 §3a). */
@@ -569,9 +569,13 @@ const isCreateAttempts = (v: unknown): v is Array<{ at: string; nonce: string }>
 	Array.isArray(v) && v.every((a) => isObject(a) && isIso(a.at) && typeof a.nonce === "string" && a.nonce !== "");
 const isCount = (v: unknown): v is number => typeof v === "number" && Number.isSafeInteger(v) && v >= 0;
 const isLost = (v: unknown): v is LostIssue =>
-	isObject(v) && isCount(v.number) && typeof v.node === "string" && isIso(v.at) && typeof v.reason === "string";
-const isConfirmed = (v: unknown): v is ConfirmedIssue =>
-	isObject(v) && isLost(v) && typeof v.adopted === "string" && isCount(v.holding) && isStringList(v.unchecked);
+	isObject(v) &&
+	isCount(v.number) &&
+	typeof v.node === "string" &&
+	isIso(v.at) &&
+	typeof v.reason === "string" &&
+	isStringList(v.unchecked);
+const isConfirmed = (v: unknown): v is ConfirmedIssue => isObject(v) && isLost(v) && typeof v.adopted === "string" && isCount(v.holding);
 const isStringList = (v: unknown): v is string[] => Array.isArray(v) && v.every((s) => typeof s === "string");
 
 const isStranded = (v: unknown): v is NonNullable<ChainRecord["stranded"]> => isObject(v) && isIso(v.at) && isCount(v.count);
