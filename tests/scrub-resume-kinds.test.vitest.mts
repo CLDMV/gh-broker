@@ -79,7 +79,11 @@ const kinds = (h: Harness): string[] => {
 /** Root's side of the harness: what GitHub says about the name and about the owner's repo list. */
 function root(
 	h: Harness,
-	opts: { identity?: () => Promise<{ id: number; fullName: string } | undefined>; listed?: () => Promise<unknown> } = {}
+	opts: {
+		identity?: () => Promise<{ id: number; fullName: string } | undefined>;
+		listed?: () => Promise<unknown>;
+		node?: { nodeId: string; number: number; repoDatabaseId: number };
+	} = {}
 ) {
 	const out: string[] = [];
 	const identity = vi.fn(opts.identity ?? (async () => undefined));
@@ -93,6 +97,9 @@ function root(
 		rename: (from: string, to: string) => renameSync(from, to),
 		identity,
 		ownerListHas,
+		holdingRepoId: async () => 22,
+		issueNodeById: async () => opts.node,
+		issueAt: async () => undefined,
 		audit: () => {}
 	};
 	const run = (command: string, ...args: string[]) =>
@@ -332,14 +339,23 @@ describe("the recreated repo is gone", () => {
 		expect(stored(h)).toMatchObject({ newId: null, offset: 0, nextNumber: 1, foreign: [], placeholders: [] });
 	});
 
-	it("is refused while a transfer back got no answer, until root clears the claim", async () => {
-		const movedOut: ChainRecord["movedOut"] = { "node-1": { originalNumber: 8, resolution: "in-holding" } };
-		const h = built({ movedOut, claim: { number: 8, intent: "transfer-back", at: AT } });
-		const r = root(h);
-		await refused(h, r, /got no answer.*scrub resolve example-org\/repo claim.*scrub retire example-org\/repo/);
-		await expect(r.run("resolve", "claim")).resolves.toBe(0);
+	const sentBack = () =>
+		built({
+			movedOut: { "node-1": { originalNumber: 8, resolution: "in-holding" } },
+			transfers: { "node-1": AT },
+			claim: { number: 8, intent: "transfer-back", at: AT }
+		});
+
+	it.each<[string, number, RegExp | undefined]>([
+		["is still in holding: its entry and the claim go", 22, undefined],
+		["is not found in holding: refused, naming retire", 42, /not found in the holding repo.*scrub retire example-org\/repo/]
+	])("an issue that was being moved into the gone repo %s", async (_name, repoDatabaseId, refusal) => {
+		const h = sentBack();
+		const r = root(h, { node: { nodeId: "node-1", number: 3, repoDatabaseId } });
+		if (refusal) return await refused(h, r, refusal);
 		await expect(r.resume("--after-squat")).resolves.toBe(0);
-		expect(stored(h).newId).toBeNull();
+		expect(stored(h)).toMatchObject({ newId: null, claim: null });
+		expect(stored(h).transfers).toBeUndefined();
 	});
 
 	it("is not held up by a rebuild that got no answer: the original is still in holding", async () => {
