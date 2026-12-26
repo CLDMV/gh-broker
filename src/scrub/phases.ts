@@ -166,7 +166,7 @@ export const ACTIONS: Readonly<Record<ActionName, ActionSpec>> = {
 	placeholder_create: {
 		phases: ["created"],
 		budget: "placeholders",
-		leadsTo: [],
+		leadsTo: ["walked"],
 		refusal: (p) => `the walk runs in the created phase ${is(p)}`
 	},
 	placeholder_delete: {
