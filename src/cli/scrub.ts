@@ -171,7 +171,7 @@ async function resume(rest: string[], config: ConfigLayer, d: ScrubDeps): Promis
 	const path = scrubStatePath(config);
 	const seen = fileSignature(path);
 	const reading = d.readStore(path);
-	if (reading.status !== "ok") throw new Error(`no readable scrub state at ${path}`);
+	if (reading.status !== "ok") throw unreadable(path, reading);
 	const matches = Object.values(reading.state.scrubs).flatMap((s) =>
 		s.chains.filter((c) => c.oldName.toLowerCase() === chainName.toLowerCase()).map((c) => ({ scrub: s, chain: c }))
 	);
@@ -353,7 +353,7 @@ function resolve(rest: string[], config: ConfigLayer, d: ScrubDeps): number {
 	const path = scrubStatePath(config);
 	const seen = fileSignature(path);
 	const reading = d.readStore(path);
-	if (reading.status !== "ok") throw new Error(`no readable scrub state at ${path}`);
+	if (reading.status !== "ok") throw unreadable(path, reading);
 	const matches = Object.values(reading.state.scrubs).flatMap((s) =>
 		s.chains.filter((c) => c.oldName.toLowerCase() === chainName.toLowerCase()).map((c) => ({ scrub: s, chain: c }))
 	);
@@ -451,7 +451,7 @@ function showSnapshot(rest: string[], config: ConfigLayer, d: ScrubDeps): number
 	if (!chainName) throw new Error("name the chain: sudo gh-broker scrub show-snapshot <chain>");
 	const path = scrubStatePath(config);
 	const reading = d.readStore(path);
-	if (reading.status !== "ok") throw new Error(`no readable scrub state at ${path}`);
+	if (reading.status !== "ok") throw unreadable(path, reading);
 	const matches = Object.values(reading.state.scrubs)
 		.flatMap((s) => s.chains)
 		.filter((c) => c.oldName.toLowerCase() === chainName.toLowerCase());
@@ -488,8 +488,7 @@ export async function lockClearCommand(rest: string[], config: ConfigLayer, d: S
 	const path = scrubStatePath(config);
 	const seen = fileSignature(path);
 	const reading = d.readStore(path);
-	if (reading.status === "corrupt" || reading.status === "gone")
-		throw new Error(`no readable scrub state at ${path}${reading.status === "gone" ? `: ${reading.why}` : ""}`);
+	if (reading.status === "corrupt" || reading.status === "gone") throw unreadable(path, reading);
 	const scrub = reading.status === "ok" ? reading.state.scrubs[scrubId] : undefined;
 	// A first, records-shaped gate: an in-holding record IS an issue sitting in holding
 	// (`returned` ones went back to the old repo — they are not here any more).
@@ -574,7 +573,7 @@ function retire(rest: string[], config: ConfigLayer, d: ScrubDeps): number {
 	const path = scrubStatePath(config);
 	const seen = fileSignature(path);
 	const reading = d.readStore(path);
-	if (reading.status !== "ok") throw new Error(`no readable scrub state at ${path}`);
+	if (reading.status !== "ok") throw unreadable(path, reading);
 	const matches = Object.values(reading.state.scrubs).flatMap((s) =>
 		s.chains.filter((c) => c.oldName.toLowerCase() === chainName.toLowerCase()).map((c) => ({ scrub: s, chain: c }))
 	);
@@ -621,7 +620,7 @@ export async function waive(rest: string[], config: ConfigLayer, d: ScrubDeps): 
 	const path = scrubStatePath(config);
 	const seen = fileSignature(path);
 	const reading = d.readStore(path);
-	if (reading.status !== "ok") throw new Error(`no readable scrub state at ${path}`);
+	if (reading.status !== "ok") throw unreadable(path, reading);
 	const matches = Object.values(reading.state.scrubs).flatMap((s) =>
 		s.chains.filter((c) => c.oldName.toLowerCase() === chainName.toLowerCase()).map((c) => ({ scrub: s, chain: c }))
 	);
@@ -731,6 +730,10 @@ function flushManual(d: ScrubDeps, path: string): void {
 		// later (it can't tell they were appended, so a line may appear twice).
 	}
 }
+
+/** The refusal of a command that needs the state, with the reason. */
+const unreadable = (path: string, reading: ScrubFileReading): Error =>
+	new Error(`no readable scrub state at ${path}${reading.why ? `: ${reading.why}` : ""}`);
 
 /** The effects the `scrub` commands use. */
 export interface ScrubDeps {
@@ -859,8 +862,14 @@ function stateBefore(d: ScrubDeps, path: string): Before {
 	if (current.status === "corrupt") return { unreadable: true };
 	const asides = current.status === "gone" ? asideFiles(path).reverse() : [];
 	for (const bak of asides) {
-		const reading = d.readStore(bak);
-		if (reading.status === "ok") return { state: reading.state, bak, unreadable: false };
+		// One that can't be read is skipped, so reset stays the way out.
+		try {
+			const reading = d.readStore(bak);
+			if (reading.status === "ok") return { state: reading.state, bak, unreadable: false };
+			d.log(`skipped ${bak}, which can't be read.`);
+		} catch (err) {
+			d.log(`skipped ${bak}, which can't be read (${errnoCode(err) ?? errMessage(err)}).`);
+		}
 	}
 	return { unreadable: asides.length > 0 };
 }
@@ -919,7 +928,7 @@ function batchRevoke(rest: string[], config: ConfigLayer, d: ScrubDeps): number 
 	const path = scrubStatePath(config);
 	const seen = fileSignature(path);
 	const reading = d.readStore(path);
-	if (reading.status !== "ok") throw new Error(`no readable scrub state at ${path}`);
+	if (reading.status !== "ok") throw unreadable(path, reading);
 	const grant = reading.state.grants.find((g) => g.grantId === grantId);
 	if (!grant) throw new Error(`no batch grant with id ${grantId} in the scrub store`);
 	if (grant.revoked !== undefined) {
