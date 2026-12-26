@@ -223,6 +223,8 @@ describe("a move is refused while the other repo lacks a label or the milestone"
 		expect(h.github.issueMarks).toHaveBeenCalledTimes(10);
 		await expect(h.call(ABORT)).resolves.toMatchObject({ returned: 13, skipped: { count: 2 } });
 		expect(h.github.issueMarks).toHaveBeenCalledTimes(13);
+		// The order is kept in memory only: `retry` is for transfers without an answer.
+		expect(stored(h).retry).toBeUndefined();
 		expect(lines(h)).toBe(12);
 	});
 
@@ -237,6 +239,69 @@ describe("a move is refused while the other repo lacks a label or the milestone"
 		});
 		await expect(h.call(ABORT)).rejects.toThrow("abort stopped and sent nothing");
 		expect(h.github.issueMarks).toHaveBeenCalledTimes(1);
+	});
+
+	/** #1 is gone from holding, and `others` were made in its second or later. The old repo has one issue of that second. */
+	const oneLost = (others: Record<string, string>, retry: string[]): Harness => {
+		const h = abort(null);
+		const record = (originalNumber: number, createdAt: string) => ({ originalNumber, resolution: "in-holding", createdAt });
+		const movedOut = Object.fromEntries(
+			[["node-1", DAY], ...Object.entries(others)].map(([node, at]) => [node, record(Number(node!.slice(5)), at!)])
+		);
+		const state = h.readState();
+		state.scrubs["scrub-1"]!.chains = [chain({ movedOut, retry }) as never];
+		h.store.write(state);
+		Object.assign(h.service, { repoIds: () => ({ holdingId: 22 }) });
+		(h.github.issueNodeById as Mock).mockImplementation(async (nodeId: string) =>
+			nodeId === "node-1" || nodeId === "node-2" ? undefined : { nodeId, number: 5, repoDatabaseId: 22 }
+		);
+		h.github.issuesAt = vi.fn(async () => [{ nodeId: "node-new", number: 31, from: [11, 22] }] as never);
+		return h;
+	};
+	const stillOut = (h: Harness): void =>
+		expect(stored(h).movedOut["node-1"]).toMatchObject({ originalNumber: 1, resolution: "in-holding" });
+
+	it("a lost issue isn't matched while the call stopped before looking at them all", async () => {
+		const lacking = Array.from({ length: 10 }, (_, i) => `node-${i + 3}`);
+		const h = oneLost(Object.fromEntries([...lacking, "node-2"].map((n) => [n, n === "node-2" ? DAY : LATER])), [
+			"node-1",
+			...lacking,
+			"node-2"
+		]);
+		h.github.issueMarks = vi.fn(async () => BUG);
+		await expect(h.call(ABORT)).rejects.toThrow("looked up in the old repo once ten or fewer others are left to skip");
+		expect(h.github.issuesAt).not.toHaveBeenCalled();
+		stillOut(h);
+	});
+
+	it("a lost issue isn't matched after another one's marks couldn't be read", async () => {
+		const h = oneLost({ "node-2": DAY }, ["node-1"]);
+		h.github.issueMarks = vi.fn(async () => {
+			throw new Error("bad gateway");
+		});
+		await expect(h.call(ABORT)).rejects.toThrow("sent nothing");
+		expect(h.github.issuesAt).not.toHaveBeenCalled();
+		stillOut(h);
+	});
+
+	/** What the real read throws when GitHub answers that the GraphQL limit is used up. */
+	const limited = scrubGithub(
+		() => ({ request: async () => ({ data: { errors: [{ type: "RATE_LIMITED", message: "API rate limit exceeded" }] } }) }) as never,
+		"example-org/holding"
+	);
+
+	it.each<[string, "issueMarks" | "issueNodeById", Partial<Record<string, unknown>>]>([
+		["labels", "issueMarks", {}],
+		["place", "issueNodeById", { retry: ["node-1", "node-2", "node-3"] }]
+	])("abort stops at a GraphQL rate limit on the read of an issue's %s", async (_what, read, over) => {
+		const h = held(3, 3);
+		const state = h.readState();
+		Object.assign(state.scrubs["scrub-1"]!.chains[0]!, over);
+		h.store.write(state);
+		Object.assign(h.service, { repoIds: () => ({ holdingId: 22 }) });
+		h.github[read] = vi.fn(limited[read]) as never;
+		await expect(h.call(ABORT)).rejects.toThrow("abort stopped and sent nothing");
+		expect(h.github[read]).toHaveBeenCalledTimes(1);
 	});
 
 	it("abort writes down what a person is told to take off", async () => {
