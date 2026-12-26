@@ -30,6 +30,7 @@ import {
 	readFileSync,
 	rmSync,
 	symlinkSync,
+	utimesSync,
 	writeFileSync
 } from "node:fs";
 import { join } from "node:path";
@@ -141,6 +142,7 @@ describe("what the service reads at the config's path is what this run stored", 
 
 	it("a switch from systemd-creds: the leftover at the old path is unchanged and named", async () => {
 		writeFileSync(oldPath, '{"acme-read": "LEFT"}');
+		utimesSync(oldPath, new Date(2020, 0, 1), new Date(2020, 0, 1)); // two files written in one clock tick look like one file
 		const deployed: ConfigLayer = { ...example, secrets: { provider: "systemd-creds" } };
 		const { merged, planned } = await install({ argv: ["--secrets-provider", "file", "--secrets-path", newPath, ...given], deployed });
 		expect(readFileSync(oldPath, "utf8")).toBe('{"acme-read": "LEFT"}');
