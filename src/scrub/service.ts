@@ -4891,10 +4891,9 @@ export class ScrubService implements ScrubVerbs {
 		try {
 			this.store.write({ ...state, reservation: spent });
 		} catch (err) {
-			throw new ApprovalNotSaved(
-				`The approval could not be marked as used (${errMessage(err)}), so the code was not checked. Reserve again.`,
-				{ scrub: a.context }
-			);
+			throw new ApprovalNotSaved(`The approval could not be marked as used (${errMessage(err)}), so the code was not checked.`, {
+				scrub: a.context
+			});
 		}
 		state = this.mustRead();
 		let otpAudit: OtpAudit;
@@ -4967,9 +4966,14 @@ export class ScrubService implements ScrubVerbs {
 			return await run();
 		} catch (err) {
 			if (err instanceof ApprovalNotSaved) {
-				const voided = await this.voidReservation(reservationId).catch(() => false);
-				if (!voided)
+				// A void that can't be saved leaves the reservation, unused: the code can be sent again.
+				const stays = await this.voidReservation(reservationId).then(
+					() => false,
+					() => true
+				);
+				if (stays)
 					console.error(`gh-broker: the reservation ${reservationId} could not be voided after its approval could not be marked as used`);
+				err.message += stays ? " The reservation stays: send the code again." : " Reserve again.";
 			}
 			throw err;
 		}
