@@ -173,3 +173,45 @@ describe("resolve --not-transferred", () => {
 		t.unchanged();
 	});
 });
+
+describe("two repos with an unanswered transfer from the same second", () => {
+	const SECOND = "example-org/second";
+	const asks = [
+		[REPO, "node-9", "node-77"],
+		[SECOND, "node-5", "node-88"]
+	] as const;
+
+	it.each([
+		["the first, then the second", [0, 1]],
+		["the second, then the first", [1, 0]]
+	])("root settles %s", async (_name, order) => {
+		const h = restoreHarness(
+			scrubFixture([
+				moving({ "pending:node-5": pending(2) }, { oldId: OTHER_ID, oldName: SECOND }),
+				moving({ "pending:node-9": pending(4) })
+			])
+		);
+		const from = (nodeId: string): number => (nodeId === "node-77" ? OLD_ID : OTHER_ID);
+		const origin = vi.fn(async (nodeId: string) => ({ ...listed(nodeId, from(nodeId)), repoDatabaseId: HOLDING_ID, createdAt: AT }));
+		const deps = {
+			log: () => {},
+			error: () => {},
+			now: () => T0,
+			readStore: (path: string) => readScrubFile(path),
+			writeStore: (path: string, next: ScrubState, expected: string) => writeScrubFile(path, next, OWNER, { expected }),
+			rename: (a: string, b: string) => renameSync(a, b),
+			holdingRepoId: async () => HOLDING_ID,
+			issueNodeById: async () => undefined,
+			issueOrigin: origin,
+			holdingIssuesAt: async () => [listed("node-77"), listed("node-88", OTHER_ID)]
+		};
+		const config = { otp: { statePath: join(h.dir, "otp.json") } } as never;
+		for (const i of order) {
+			const [repo, record, adopted] = asks[i]!;
+			await expect(scrubCommand("resolve", [repo, record, "--adopted", adopted], config, deps as never)).resolves.toBe(0);
+		}
+		expect(origin).toHaveBeenCalledTimes(2);
+		const records = h.readState().scrubs["scrub-1"]!.chains.map((c) => Object.keys(c.movedOut));
+		expect(records).toEqual([["node-88"], ["node-77"]]);
+	});
+});
