@@ -200,6 +200,22 @@ async function ran(row: Row, root: Root, times = 1, skip = 0) {
 	return { said, h, chain: () => h.readState().scrubs["scrub-1"]!.chains[0]! };
 }
 
+/** A batch grant of the scrub that is still live. */
+function liveGrant(): Record<string, unknown> {
+	return {
+		grantId: "grant-1",
+		step: "delete",
+		scrubId: "scrub-1",
+		session: "sess-1",
+		connectionId: "c1a2b3c4d5e6f7a8",
+		tokenHash: hashToken("tok-1"),
+		createdAt: iso(T0),
+		expiresAt: iso(T0 + 86_400_000),
+		agent: "repo",
+		items: []
+	};
+}
+
 describe("a state file root wrote between GitHub's answer and the save", () => {
 	it.each(rows)("%s is recorded all the same", async (_name, row) => {
 		const { said, chain } = await ran(row, rewrite());
@@ -245,18 +261,7 @@ describe("a state file root wrote between GitHub's answer and the save", () => {
 	});
 
 	it("ends the grants in the write that records a halt", async () => {
-		const grant = {
-			grantId: "grant-1",
-			step: "delete",
-			scrubId: "scrub-1",
-			session: "sess-1",
-			connectionId: "c1a2b3c4d5e6f7a8",
-			tokenHash: hashToken("tok-1"),
-			createdAt: iso(T0),
-			expiresAt: iso(T0 + 86_400_000),
-			agent: "repo",
-			items: []
-		};
+		const grant = liveGrant();
 		const halted: Row = {
 			...create,
 			method: "commitCount",
@@ -312,5 +317,42 @@ describe("a state file root wrote between GitHub's answer and the save", () => {
 		const { said } = await ran(dispatch, root, times);
 		expect(said).toMatch(/The workflow was started: don't send it again just for the record\.$/);
 		expect(said).not.toContain("retry");
+	});
+
+	// No caller hands this halt a create label today, so the walk's halt is called as it stands.
+	it.each([
+		["the halt's save", 0],
+		["a save after it", 1]
+	])("keeps a walk halt and the ended grants together when %s is refused", async (_name, skip) => {
+		const { h } = world(chainWith({}), {}, [liveGrant()]);
+		const service = new ScrubService(
+			h.store,
+			() => undefined,
+			() => undefined,
+			{ gate: h.gate, github: h.github, now: () => h.clock.t, sleep: async () => {} }
+		);
+		const write = h.store.write.bind(h.store);
+		let writes = 0;
+		vi.spyOn(h.store, "write").mockImplementation((state, lines) => {
+			if (writes++ === skip) rewrite()(h, () => write(state, lines));
+			else write(state, lines);
+		});
+		const scrub = h.readState().scrubs["scrub-1"]!;
+		const context = { action: "issue_rebuild", scrubId: "scrub-1", chain: REPO, target: REPO };
+		const said = await (service as unknown as { haltChain: (...args: unknown[]) => Promise<never> })
+			.haltChain(
+				{ scrub, chain: scrub.chains[0] },
+				{ user: "repo", connection: "c1a2b3c4d5e6f7a8" },
+				"issue_rebuild",
+				context,
+				hashToken("tok-1"),
+				{ at: iso(T0), reason: "held", kind: "squat", label: "create-squatted" },
+				"held."
+			)
+			.catch((err: Error) => err.message);
+		expect(said).toContain("--accept-shift");
+		expect(said).not.toContain("not recorded");
+		expect(h.readState().scrubs["scrub-1"]!.chains[0]!.halt).toBeTruthy();
+		expect(h.readState().grants[0]!.revoked).toBe("halt");
 	});
 });
