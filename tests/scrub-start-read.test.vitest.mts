@@ -19,7 +19,7 @@
  */
 
 import { describe, it, expect, vi, beforeEach, afterEach, afterAll } from "vitest";
-import { mkdirSync, mkdtempSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { createScrub } from "../src/scrub/setup.ts";
 import { ScrubService } from "../src/scrub/service.ts";
@@ -310,38 +310,56 @@ describe("root's reset and import", () => {
 	});
 });
 
+/** A reservation made by the broker of before, ready for a session_open. */
+async function reserved(w: ReturnType<typeof world>) {
+	const store = new ScrubStore(w.statePath, Date.now, 0);
+	const before = new ScrubService(
+		store,
+		() => ({ holdingId: 2, protectedIds: new Set([1, 2]), scrubLogin: "repo-scrub" }),
+		() => undefined,
+		{ github: github(), sleep: async () => {} }
+	);
+	const made = (await before
+		.handle(
+			{
+				action: "reserve",
+				kind: "open",
+				owner: "example-org",
+				repo: "repo",
+				session: "sess-1",
+				scrubToken: "tok-1",
+				scrubId: "scrub-1",
+				budgets: { transfersOut: 10 }
+			},
+			{ user: "repo", connection: "c1a2b3c4d5e6f7a8" }
+		)
+		.then((o) => o.result)) as { detail: { reservation: { id: string } } };
+	return { action: "session_open", reservationId: made.detail.reservation.id, session: "sess-1", scrubToken: "tok-1" };
+}
+
 describe("a pending reservation across a restart", () => {
 	it("survives, and doesn't run without a code", async () => {
 		const w = world();
-		const store = new ScrubStore(w.statePath, Date.now, 0);
-		const before = new ScrubService(
-			store,
-			() => ({ holdingId: 2, protectedIds: new Set([1, 2]), scrubLogin: "repo-scrub" }),
-			() => undefined,
-			{ github: github(), sleep: async () => {} }
-		);
-		const made = (await before
-			.handle(
-				{
-					action: "reserve",
-					kind: "open",
-					owner: "example-org",
-					repo: "repo",
-					session: "sess-1",
-					scrubToken: "tok-1",
-					scrubId: "scrub-1",
-					budgets: { transfersOut: 10 }
-				},
-				{ user: "repo", connection: "c1a2b3c4d5e6f7a8" }
-			)
-			.then((o) => o.result)) as { detail: { reservation: { id: string } } };
+		const open = await reserved(w);
 		const wiring = await w.wire();
 		await wiring.settleIds();
 		await call(wiring);
-		expect(readScrubFile(w.statePath).state.reservation?.id).toBe(made.detail.reservation.id);
-		await expect(
-			call(wiring, { action: "session_open", reservationId: made.detail.reservation.id, session: "sess-1", scrubToken: "tok-1" })
-		).rejects.toThrow(/one-time code/);
+		expect(readScrubFile(w.statePath).state.reservation?.id).toBe(open.reservationId);
+		await expect(call(wiring, open)).rejects.toThrow(/one-time code/);
 		expect(Object.values(readScrubFile(w.statePath).state.scrubs).flatMap((s) => s.chains)).toEqual([]);
+	});
+
+	it("stays, and says to send the code again, while another process holds the state's lock", async () => {
+		const w = world();
+		const open = await reserved(w);
+		const wiring = await w.wire();
+		await wiring.settleIds();
+		symlinkSync(`${process.ppid}:other`, `${w.statePath}.lock`);
+		await expect(call(wiring, open)).rejects.toThrow(
+			/could not be marked as used \(the scrub state could not be saved: another gh-broker process .*\), so the code was not checked\. The reservation stays: send the code again\./
+		);
+		expect(readScrubFile(w.statePath).state.reservation?.id).toBe(open.reservationId);
+		rmSync(`${w.statePath}.lock`);
+		await expect(call(wiring, open)).rejects.toThrow(/one-time code/);
 	});
 });
