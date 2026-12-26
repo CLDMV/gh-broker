@@ -278,6 +278,8 @@ export interface ChainRecord {
 	/** When the chain aborted (design §4b, abort): the retention clock for an aborted chain
 	 * (§3a Retention — a finished chain ages from finishedAt, an aborted one from here). */
 	abortedAt: string | null;
+	/** Set by root's `retire` when it left something behind for good: when, and how many issues are or may be in holding. */
+	stranded?: { at: string; count: number };
 	/** The single-use steps accepted for this chain. */
 	stepsAccepted: number[];
 	/** The foreign issues the walk found at numbers it expected to fill, recorded by
@@ -692,6 +694,7 @@ function parseChain(v: unknown): ChainRecord | undefined {
 	if (!isObject(v.delete) || !isObject(v.create) || !isStampable(v.delete) || !isStampable(v.create)) return undefined;
 	// The create attempts (design #291 §4, PC): a malformed list rejects the file (fail closed).
 	if (v.create.attempts !== undefined && !isCreateAttempts(v.create.attempts)) return undefined;
+	if (v.stranded !== undefined && !(isObject(v.stranded) && isIso(v.stranded.at) && isCount(v.stranded.count))) return undefined;
 	// The foreign records: one per number a foreign issue or a 410 holds, the node id
 	// optional (a 410 has none). Malformed entries reject the file (fail closed).
 	const foreign: ChainRecord["foreign"] = [];
@@ -791,7 +794,8 @@ function parseChain(v: unknown): ChainRecord | undefined {
 		settingsDiffAt: typeof v.settingsDiffAt === "string" ? v.settingsDiffAt : null,
 		finishedAt: typeof v.finishedAt === "string" ? v.finishedAt : null,
 		abortedAt: typeof v.abortedAt === "string" ? v.abortedAt : null,
-		stepsAccepted: [...v.stepsAccepted]
+		stepsAccepted: [...v.stepsAccepted],
+		...(isObject(v.stranded) ? { stranded: { at: v.stranded.at as string, count: v.stranded.count as number } } : {})
 	};
 }
 
