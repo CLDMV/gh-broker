@@ -119,10 +119,11 @@ import { escapeText, shellQuote } from "../escape-text.ts";
 import {
 	afterConfirm,
 	askRootForDelete,
+	deleteWentUnanswered,
 	goneByEarlierDelete,
 	lateDeleteLine,
 	moveWaits,
-	TEN_MINUTES_MS,
+	openUntil,
 	unanswered,
 	withoutOwnDelete,
 	withoutTransfer,
@@ -1498,11 +1499,13 @@ export class ScrubService implements ScrubVerbs {
 			throw new ScrubRefusal(`the chain is halted: ${this.haltReason(chainByName)} — nothing was reserved.`, {
 				scrub: { action: "reserve", scrubId: scrub.scrubId, chain: chainByName.oldName, target: fullName }
 			});
-		const earlier = chainByName && !identity ? goneByEarlierDelete(chainByName, this.now()) : undefined;
-		if (earlier)
-			throw new ScrubRefusal(`${earlier} Nothing was reserved.`, {
-				scrub: { action: "reserve", scrubId: scrub.scrubId, chain: chainByName!.oldName, target: fullName }
-			});
+		if (chainByName && !identity) {
+			const earlier = goneByEarlierDelete(chainByName, this.now());
+			if (earlier)
+				throw new ScrubRefusal(`${earlier} Nothing was reserved.`, {
+					scrub: { action: "reserve", scrubId: scrub.scrubId, chain: chainByName.oldName, target: fullName }
+				});
+		}
 		// Round-DC (the coverage proof): the delete reserve requires the old id to appear
 		// in a complete owner list — this proves the token and this list path see this
 		// exact repo, so a later "absent" from the same list means something. It applies
@@ -3480,7 +3483,7 @@ export class ScrubService implements ScrubVerbs {
 		});
 		// The one message for a DELETE that did not clearly succeed. Facts only: GitHub's answer as it came,
 		// what the read after it saw, and always the same step (wait, then reserve the delete).
-		const time = iso(Date.parse(sent.attempted) + TEN_MINUTES_MS);
+		const time = iso(openUntil(sent.attempted));
 		const answerText = (deleteErr: unknown): string => {
 			const status = answerStatus(deleteErr);
 			return status !== undefined ? `GitHub answered ${status}.` : "No answer came from GitHub.";
@@ -5055,7 +5058,7 @@ export class ScrubService implements ScrubVerbs {
 		original: number,
 		context: ScrubAudit
 	): Promise<void> {
-		if ((scope.chain.deleteSent ?? []).length === 0) return;
+		if (!deleteWentUnanswered(scope.chain)) return;
 		const identity = { scrubId: scope.scrub.scrubId, oldId: scope.chain.oldId };
 		const archiveFile = this.store.archivePath(scope.chain.oldName, identity);
 		try {
@@ -5123,7 +5126,7 @@ export class ScrubService implements ScrubVerbs {
 		const ended = Object.values(state.scrubs)
 			.flatMap((sc) => sc.chains)
 			.filter((c) => !this.isLiveChain(c) && (c.oldId === oldId || c.oldName.toLowerCase() === oldName.toLowerCase()))
-			.filter((c) => (c.deleteSent ?? []).length > 0);
+			.filter((c) => deleteWentUnanswered(c));
 		if (ended.length === 0) return {};
 		const open = ended.flatMap((c) => unanswered(c, "repo", this.now()).deletes?.sent ?? []).sort();
 		if (open.length > 0) return { deleteSent: open };
@@ -6171,7 +6174,7 @@ export class ScrubService implements ScrubVerbs {
 		// With a DELETE that was never settled, an issue still in holding is archived before it goes back. The section
 		// below checks that it is still the one to send.
 		let archivedNode: string | undefined;
-		if ((scope.chain.deleteSent ?? []).length > 0 && next.pick !== undefined && !next.back) {
+		if (deleteWentUnanswered(scope.chain) && next.pick !== undefined && !next.back) {
 			const live = this.resolveActionScope(caller, action);
 			const record = live.chain.movedOut[next.pick];
 			if (record) {
@@ -6239,7 +6242,7 @@ export class ScrubService implements ScrubVerbs {
 			if (!first)
 				throw new ScrubRefusal("the pending transfers vanished while the section ran — refusing fail closed", { scrub: sectionContext });
 			const [nodeId, record] = first;
-			if ((scope2.chain.deleteSent ?? []).length > 0) {
+			if (deleteWentUnanswered(scope2.chain)) {
 				if (!next.back && archivedNode !== nodeId)
 					throw new ScrubRefusal(
 						`the issue to move back changed while #${record.originalNumber} was being archived. Nothing was moved. Run this again.`,
@@ -6260,7 +6263,7 @@ export class ScrubService implements ScrubVerbs {
 			// The first issue back: the line that says what to do if the repo disappears later. After the budget
 			// check, and once: a move already sent for this issue has written it.
 			if (
-				(scope2.chain.deleteSent ?? []).length > 0 &&
+				deleteWentUnanswered(scope2.chain) &&
 				scope2.chain.transfers?.[nodeId] === undefined &&
 				!Object.values(scope2.chain.movedOut).some((v) => v.resolution === "returned")
 			)
@@ -7009,7 +7012,7 @@ export class ScrubService implements ScrubVerbs {
 					{ scrub: sectionContext }
 				);
 			const spentSession = this.spendBudget(scope2.session, "create", sectionContext);
-			if ((scope2.chain.deleteSent ?? []).length > 0)
+			if (deleteWentUnanswered(scope2.chain))
 				this.manualLine(scope2.scrub.scrubId, scope2.chain.oldName, lateDeleteLine(scope2.chain, true));
 			const sessions = scope2.chain.sessions.map((s) => (s === scope2.session ? spentSession : s));
 			this.writeChain(state, scope2.scrub.scrubId, {
