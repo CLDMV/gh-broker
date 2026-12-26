@@ -5123,15 +5123,16 @@ export class ScrubService implements ScrubVerbs {
 					skip("webhooks", r.id, "changed");
 					return [{ ...old }];
 				});
-				if (open.orgSecretAccess) {
+				const orgBefore = open.orgSecretAccess;
+				if (orgBefore) {
 					const inter = (a: string[], b: string[]) => b.filter((n) => a.includes(n));
 					for (const scope of ["actions", "dependabot", "variables"] as const)
-						for (const name of read.orgSecretAccess[scope].filter((n) => !open.orgSecretAccess![scope].includes(n)))
+						for (const name of read.orgSecretAccess[scope].filter((n) => !orgBefore[scope].includes(n)))
 							skip(scope === "variables" ? "variables" : "secrets", name, scope === "variables" ? "new" : `new, ${scope}`);
 					read.orgSecretAccess = {
-						actions: inter(open.orgSecretAccess.actions, read.orgSecretAccess.actions),
-						dependabot: inter(open.orgSecretAccess.dependabot, read.orgSecretAccess.dependabot),
-						variables: inter(open.orgSecretAccess.variables, read.orgSecretAccess.variables)
+						actions: inter(orgBefore.actions, read.orgSecretAccess.actions),
+						dependabot: inter(orgBefore.dependabot, read.orgSecretAccess.dependabot),
+						variables: inter(orgBefore.variables, read.orgSecretAccess.variables)
 					};
 				}
 				accessGranting = {
