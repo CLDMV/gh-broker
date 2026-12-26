@@ -25,7 +25,7 @@ import { createHash } from "node:crypto";
 import { STEP_SECONDS } from "@cldmv/lib-otp";
 import { SCRUB_DEFAULTS } from "../core/config.ts";
 import { PACKAGE_NAME_MAX } from "../core/verbs/npm-registry.ts";
-import type { ChainRecord, DestructionSet, ScrubState, ScrubReservation, SessionRecord } from "./types.ts";
+import type { ChainRecord, DestructionSet, PullState, PullsWord, ScrubState, ScrubReservation, SessionRecord } from "./types.ts";
 import { keysOf, secondOf } from "./narrow.ts";
 import { escapeText, shellQuote } from "../escape-text.ts";
 
@@ -408,6 +408,75 @@ export const PACKAGE_NAME_RE = /^(@[a-z0-9-~][a-z0-9-._~]*\/)?[a-z0-9-~][a-z0-9-
 /** Whether `name` is a package name reserve accepts: npm's grammar and length limit. */
 export const isPackageName = (name: string): boolean => name.length <= PACKAGE_NAME_MAX && PACKAGE_NAME_RE.test(name);
 
+/** What stood on an original number: an issue of this chain, a pull request of the snapshot's list, or neither (a
+ * deleted issue's number, and every other number when the snapshot has no list). */
+export function numberKind(chain: ChainRecord, original: number): "issue" | "pull" | "gap" {
+	if (Object.values(chain.movedOut).some((m) => m.originalNumber === original)) return "issue";
+	return chain.snapshot?.pulls?.[String(original)] !== undefined ? "pull" : "gap";
+}
+
+/** The highest number the walk has to fill. */
+export function walkBound(chain: ChainRecord): number {
+	return Math.max(chain.maxNumber, 0, ...Object.values(chain.movedOut).map((m) => m.originalNumber)) + chain.offset;
+}
+
+/** The pull requests whose notice is not closed yet, by original number. */
+export function openNotices(chain: ChainRecord): string[] {
+	return Object.entries(chain.pulls ?? {})
+		.filter(([, notice]) => !notice.closed)
+		.map(([number]) => number);
+}
+
+/** The chain with the issue that now holds `original`'s number: a notice is kept, a placeholder is deleted later. */
+export function recordStandIn(chain: ChainRecord, intent: "placeholder" | "pull", original: number, nodeId: string): ChainRecord {
+	if (intent === "placeholder") return { ...chain, placeholders: [...chain.placeholders, nodeId] };
+	return { ...chain, pulls: { ...chain.pulls, [String(original)]: { nodeId, closed: false } } };
+}
+
+/** Why the delete can't go on with these pull requests: `count` is GitHub's, `live` the list read now. */
+export function pullListRefusal(chain: ChainRecord | undefined, count: number, live: Record<string, PullState>): string | undefined {
+	const numbers = Object.keys(live);
+	if (numbers.length < count)
+		return `the list of pull requests gave ${numbers.length} of the ${count} GitHub counts, so it can't be relied on`;
+	if (numbers.length === 0) return undefined;
+	const listed = chain?.snapshot?.pulls;
+	if (!listed) return "the snapshot has no list of the pull requests — take settings_snapshot again, then reserve again";
+	const unlisted = numbers.filter((n) => listed[n] === undefined);
+	if (unlisted.length === 0) return undefined;
+	return `the snapshot doesn't list pull request(s) ${unlisted.join(", ")} — take settings_snapshot again, then reserve again`;
+}
+
+/** The delete's word about the pull requests, checked against GitHub's count. The file behind it can't be checked. */
+export function pullsWord(word: unknown, count: number, live: Record<string, PullState>): { refusal: string } | { pulls?: PullsWord } {
+	const saved = typeof word === "object" && word !== null && "saved" in word ? word.saved : undefined;
+	if (count === 0 && word === undefined) return {};
+	if (saved !== count)
+		return {
+			refusal: `"pulls" must be { saved: ${count} }: the repo has ${count} pull request(s) and their texts go with it. Save them first, then say how many`
+		};
+	const open = Object.keys(live)
+		.filter((n) => live[n] === "open")
+		.map(Number)
+		.sort((a, b) => a - b);
+	return count === 0 ? {} : { pulls: { saved: count, open } };
+}
+
+/** What the approval says about the pull requests, for a single delete and a batch item alike. */
+export function pullsLine(pulls: PullsWord | undefined): string {
+	if (!pulls) return "";
+	const line = ` Pull requests: ${pulls.saved} closed notice issue(s) will take their numbers, and their texts are not brought back. The agent says it saved all ${pulls.saved}; the broker can't check that.`;
+	if (pulls.open.length === 0) return line;
+	return `${line} Do first: pull request(s) ${pulls.open.join(", ")} still open — none can be merged after the delete, and an author would have to open a new one. Merge or close them first.`;
+}
+
+/** The notice's fixed title and text. Nothing of the pull request goes into it but its number and whether it was merged. */
+export function noticeText(original: number, state: PullState | undefined): { title: string; body: string } {
+	return {
+		title: `Pull request ${original} (text not brought back)`,
+		body: `This number belonged to a pull request${state === "merged" ? ", merged" : ""}. Its text was not brought back after a history cleanup.`
+	};
+}
+
 /**
  * Whether the walk is done (design #291 §4c, the walked definition): every number up to
  * the highest the chain must preserve is consumed, every moved-out node is transferred
@@ -415,10 +484,8 @@ export const isPackageName = (name: string): boolean => name.length <= PACKAGE_N
  * walk writes and the CLI's resume, which must reach walked the same way.
  */
 export function walkComplete(chain: ChainRecord): boolean {
-	const highestMovedOut = Math.max(0, ...Object.values(chain.movedOut).map((m) => m.originalNumber));
-	const bound = Math.max(chain.maxNumber, highestMovedOut) + chain.offset;
-	if (chain.nextNumber <= bound) return false;
-	if (chain.placeholders.length > 0) return false;
+	if (chain.nextNumber <= walkBound(chain)) return false;
+	if (chain.placeholders.length > 0 || openNotices(chain).length > 0) return false;
 	return Object.values(chain.movedOut).every((m) => m.resolution !== "in-holding");
 }
 
@@ -587,7 +654,7 @@ export function reserveResult(input: {
 				reservation.step === "delete"
 					? ` — npm provenance: ${item.npmProvenance ? "attested" : "none"}${item.npm ? ` [${item.npm.note}]` : ""}`
 					: "";
-			return ` — ${counts}${provenance}`;
+			return ` — ${counts}${provenance}${pullsLine(item.pulls)}`;
 		};
 		const summary = batchResultLines({
 			step: reservation.step,
@@ -612,7 +679,8 @@ export function reserveResult(input: {
 		reservation.kind === "npm_ack"
 			? `npm packages acknowledged (${reservation.packages.length}): ${packageList(reservation.packages)}. `
 			: "";
-	const line2 = `${acked}${destructionSummary(reservation.destructionSet)}${openLine}`;
+	const pulls = reservation.kind === "delete" ? pullsLine(reservation.pulls) : "";
+	const line2 = `${acked}${destructionSummary(reservation.destructionSet)}${openLine}${pulls}`;
 	const line3 = `Give ONE code from the gh-broker SCRUB authenticator entry, only in reply to this call, before ${pacificStamp(reservation.expiresAt)}.`;
 	detail.repo = identity.fullName;
 	detail.repoId = identity.id;

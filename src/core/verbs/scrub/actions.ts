@@ -96,6 +96,11 @@ export const SCRUB_ACTIONS: readonly ScrubActionDecl[] = [
 					type: "boolean",
 					description: 'kind "open": true when this opens a continuation session of an existing chain; a batch refuses it'
 				},
+				pulls: {
+					type: "object",
+					description:
+						'kind "delete": needed when the repo has pull requests; { saved: how many you saved }, equal to GitHub\'s count (a batch lists it per item instead)'
+				},
 				packages: {
 					type: "array",
 					items: { type: "string" },
@@ -119,6 +124,7 @@ export const SCRUB_ACTIONS: readonly ScrubActionDecl[] = [
 							owner: { type: "string", description: "the repo owner" },
 							repo: { type: "string", description: "the repo name" },
 							budgets: { type: "object", description: 'step "open": one non-negative integer per budget name, their sum ≤ maxOps' },
+							pulls: { type: "object", description: 'step "delete": { saved: n } when the repo has pull requests' },
 							packages: {
 								type: "array",
 								items: { type: "string" },
@@ -436,8 +442,13 @@ export const SCRUB_ACTIONS: readonly ScrubActionDecl[] = [
 		action: "placeholder_create",
 		budget: "placeholders",
 		description:
-			"Create a placeholder issue so a PR's number isn't reused: only when nextNumber has no moved-out node, and never past the highest number the chain must preserve. Takes no title: the broker writes it.",
-		schema: { type: "object", additionalProperties: false, properties: { ...token }, required: ["scrubToken"] }
+			"Create a placeholder issue so a PR's number isn't reused: only when nextNumber has no moved-out node, and never past the highest number the chain must preserve. Takes no title: the broker writes it. On a pull request's number send kind \"pull\": it makes a closed notice issue that stays, or closes one that is still open.",
+		schema: {
+			type: "object",
+			additionalProperties: false,
+			properties: { kind: { type: "string", enum: ["pull"], description: "for a number that was a pull request's" }, ...token },
+			required: ["scrubToken"]
+		}
 	},
 	{
 		action: "placeholder_delete",
