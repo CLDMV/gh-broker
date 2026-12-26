@@ -348,7 +348,7 @@ describe("waiving actions", () => {
 	});
 
 	it("by root during a call that then fails: Actions is switched off again", async () => {
-		const { h, setActionsPermissions } = racing(async () => {}, { defaultBranch: failing(500) });
+		const { h, setActionsPermissions } = racing(async () => {}, { defaultBranch: failing(429) });
 		await expect(restore(h, "actions", "default_branch")).rejects.toThrow(/failed/);
 		expect(setActionsPermissions.mock.calls.map((c) => c[1].enabled)).toEqual([true, false]);
 	});
