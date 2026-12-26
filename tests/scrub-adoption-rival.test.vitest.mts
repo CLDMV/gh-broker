@@ -94,6 +94,8 @@ function adopting(
 		issueNodeById: over.node ?? (async () => undefined),
 		findTransferredIssue: holds(...issues)
 	});
+	// The harness names no repo ids, and the adoption needs the holding repo's.
+	Object.assign(h.service, { repoIds: () => ({ holdingId: 22 }) });
 	const run = () => h.call(actionArgs({ action: over.action ?? "issue_transfer_out" }));
 	const stored = () => h.readState().scrubs["scrub-1"]!.chains.find((c) => c.phase !== "aborted")!.movedOut;
 	return { h, run, stored };
