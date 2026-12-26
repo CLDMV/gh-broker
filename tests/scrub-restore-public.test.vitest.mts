@@ -81,6 +81,27 @@ const built = (over: Partial<ChainRecord> = {}, gh: Record<string, unknown> = {}
 	return Object.assign(h, { live });
 };
 type Harness = ReturnType<typeof built>;
+/** The fixture's org secrets, re-granted. */
+const SECRETS = {
+	at: "2026-12-01T10:00:00.000Z",
+	done: [
+		{ kind: "actions-secret", name: "DEPLOY_TOKEN", gone: false },
+		{ kind: "org-variable", name: "ORG_VAR", gone: false }
+	]
+};
+/** What the refusal of `actions` says. */
+const refusal = (h: Harness): Promise<string> =>
+	restore(h, "actions").then(
+		() => "",
+		(e: Error) => e.message
+	);
+/** Runs every waive command `text` prints, as printed, and checks which items they name. */
+const runPrinted = async (h: Harness, text: string, items: string[]) => {
+	const commands = [...text.matchAll(/"sudo gh-broker scrub waive ([^"]+)"/g)].map((m) => m[1]!.split(" "));
+	expect(commands.map((words) => words[2])).toEqual(items);
+	for (const words of commands) await rootWaive(h, words);
+};
+
 /** Root's waive with the words of a printed command after `waive`, the reason filled in. */
 const rootWaive = (h: Harness, words: string[]) =>
 	waive(
@@ -165,22 +186,39 @@ describe("a protected environment of a repo that was public", () => {
 	it("prints commands that root's waive takes as they are, up to a restored chain with Actions on", async () => {
 		const h = built({ restoreKinds: OTHERS });
 		const out = await restore(h, "environments");
-		const commands = [...String(out.notes).matchAll(/"sudo gh-broker scrub waive ([^"]+)"/g)].map((m) => m[1]!.split(" "));
-		expect(commands.map((words) => words[2])).toEqual(PARTS);
-		for (const words of commands) await rootWaive(h, words);
+		await runPrinted(h, String(out.notes), PARTS);
 		expect(stored(h).phase).toBe("restored");
 		await restore(h, "actions");
 		expect(h.github.setActionsPermissions).toHaveBeenCalled();
 	});
 
-	it("offers no waive for a restored one with a part waiting", async () => {
-		const h = built({
-			restoreKinds: { environments: ["prod"] },
-			restoreFailures: { environments: [{ item: "prod/var/REGION", status: 0, kind: "protected-env" }] }
-		});
-		const refused = await restore(h, "actions").catch((e: Error) => e.message);
-		expect(refused).toContain("The protection of prod was already restored, so Actions stays off while the repo is private.");
-		expect(refused).not.toContain("sudo gh-broker");
+	it("takes a repo that stays private to finish when something waits under a restored environment", async () => {
+		const failVariable = vi
+			.fn()
+			.mockRejectedValueOnce(Object.assign(new Error("failed"), { status: 422 }))
+			.mockResolvedValue(undefined);
+		const h = built({ restoreKinds: OTHERS, secretAccess: SECRETS }, { createEnvironmentVariable: failVariable });
+		h.live.private = false;
+		await restore(h, "environments");
+		h.live.private = true;
+		await restore(h, "environments");
+		await runPrinted(h, await refusal(h), ["prod", "prod/var/REGION"]);
+		expect(stored(h).phase).toBe("restored");
+		await restore(h, "actions");
+		await expect(h.call(actionArgs({ action: "finish" }))).resolves.toMatchObject({ phase: "finished" });
+		expect(h.manual()).toContain('waived environments "prod" on example-org/repo: given up because the repo stays private.');
+		const status = JSON.stringify(await h.call(actionArgs({ action: "session_status" })));
+		expect(status).toContain('"givenUpAsRepoStaysPrivate":["prod","prod/var/REGION"]');
+	});
+
+	it("names the waive of a restored environment when the repo is private again", async () => {
+		const h = built({ restoreKinds: OTHERS });
+		h.live.private = false;
+		await restore(h, "environments");
+		h.live.private = true;
+		await runPrinted(h, await refusal(h), ["prod"]);
+		await restore(h, "actions");
+		expect(h.github.setActionsPermissions).toHaveBeenCalled();
 	});
 
 	it("names none that is restored or that root waived", async () => {
