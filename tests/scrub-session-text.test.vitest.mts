@@ -431,7 +431,8 @@ describe("a further session's lines against the action table", () => {
 		]);
 	});
 
-	it("names what follows the walk with no walk budget, since a write that landed is adopted", async () => {
+	// No write is left to adopt here, so this session can't finish the walk; the text can't tell, and names what follows.
+	it("names what follows the walk with no walk budget", async () => {
 		const summary = await reserve({ phase: "created", nextNumber: 1, movedOut: moved(2) }, { settings: 1 }, { live: 42 });
 		expect(under(summary).slice(0, -1)).toEqual([
 			"Now: restore labels and milestones.",
@@ -457,11 +458,28 @@ describe("a further session's lines against the action table", () => {
 			"The original's delete was sent and is not confirmed: it may already have gone through. This session can find that out without a code and, if it has, go on to what comes after it."
 		);
 		expect(under(summary).slice(0, 2)).toEqual([
-			"Now: find out with abort, without a code, whether the delete went through; if the original is still there, bring up to 9 issues back with abort.",
+			"Now: read the settings again if the original is still there (1 time); find out with abort, without a code, whether the delete went through; if the original is still there, bring up to 9 issues back with abort.",
 			"Deletes: the original repo needs a new code, if it is still there."
 		]);
 		expect(summary.join(" ")).not.toContain("with no further code");
 		expect(summary.at(-1)).toContain("the original (id 11) was found.");
+	});
+
+	it("says Actions may have been switched on since, when a sent delete may not have gone through", async () => {
+		const snapshot = { ...chain().snapshot!, kinds: { actions: { permissions: { enabled: false } } } };
+		const unanswered = { attempted: iso(T0), confirmed: null };
+		const budgets = { abortTransfers: 9, snapshot: 1, transfersOut: 9, create: 2, transfersBack: 9, settings: 1 };
+		const summary = await reserve({ ...before, phase: "moved-out", movedOut: moved(2), delete: unanswered, snapshot }, budgets);
+		expect(under(summary)[0]).toContain("read the settings again if the original is still there (1 time);");
+		expect(under(summary).join(" ")).toContain("switch Actions on if a new reading of the settings finds it on");
+	});
+
+	it("says abort ends the scrub when a sent delete left nothing in holding and the original is still there", async () => {
+		const unanswered = { attempted: iso(T0), confirmed: null };
+		const summary = await reserve({ ...before, phase: "moved-out", movedOut: {}, delete: unanswered }, { abortTransfers: 9 });
+		expect(under(summary)[0]).toBe(
+			"Now: find out with abort, without a code, whether the delete went through; if the original is still there, that ends this scrub."
+		);
 	});
 
 	it("says another repo at the name would be refused", async () => {
