@@ -63,7 +63,7 @@ import {
 	asRecords
 } from "./types.ts";
 import { crashPoint } from "./crash.ts";
-import type { RepoIdentity } from "../core/verbs/scrub/repo-id.ts";
+import { refuseRepoKind, type RepoIdentity } from "../core/verbs/scrub/repo-id.ts";
 import type { HoldingMarker } from "../core/verbs/scrub/holding-lock.ts";
 import { acquiredAtOf, markerRefusal, stateLockRefusal } from "./lock-check.ts";
 import { MARKER_TICK_MS, MarkerKeeper, markerSignature } from "./marker.ts";
@@ -949,6 +949,9 @@ export class ScrubService implements ScrubVerbs {
 				`scrub reserve: ${fullName} (id ${identity.id}) is the holding repo or a protected repo — it is never scrubbed. Nothing was reserved.`,
 				{ scrub: { action: "reserve", target: `${fullName} (id ${identity.id})` } }
 			);
+		// Only a first open: a chain under way needs its further sessions whatever the repo is now.
+		const wrongKind = identity && !continuation && refuseRepoKind(identity);
+		if (wrongKind) throw new ScrubRefusal(`${wrongKind} Nothing was reserved.`, { scrub: { action: "reserve", target: fullName } });
 		// The session's length counts the reservations the chain still needs: an ack the registry has outgrown needs a
 		// new one. The read only sizes the session, so a failed read refuses nothing: the ack then counts as not covering.
 		let sizingLive: { provenance: boolean; packages: string[] } | null | undefined;
@@ -1785,6 +1788,8 @@ export class ScrubService implements ScrubVerbs {
 					`item ${i + 1}: ${fullName} (id ${identity.id}) is the holding repo or a protected repo — it is never scrubbed. Nothing was reserved.`,
 					{ scrub: { action: "reserve" } }
 				);
+			const wrongKind = step === "open" && refuseRepoKind(identity);
+			if (wrongKind) throw new ScrubRefusal(`item ${i + 1}: ${wrongKind} Nothing was reserved.`, { scrub: { action: "reserve" } });
 			if (seenIds.has(identity.id))
 				throw new ScrubRefusal(
 					`item ${i + 1}: ${fullName} (id ${identity.id}) is already listed in this batch — duplicates are refused. Nothing was reserved.`,
