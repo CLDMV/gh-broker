@@ -59,6 +59,7 @@
 import { randomBytes } from "node:crypto";
 import { lstatSync, readFileSync, readdirSync, readlinkSync, renameSync, rmSync, symlinkSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
+import { printWarning } from "./warn.ts";
 
 /** How long an entry that names no process may stand before it counts as stale. */
 const STALE_MS = 60_000;
@@ -171,7 +172,7 @@ function discard(at: string): boolean {
 	} catch (err) {
 		if (!dead.has(at)) {
 			dead.add(at);
-			console.error(`gh-broker: ${at} holds no lock but can't be removed (${(err as NodeJS.ErrnoException).code}); it is tried again`);
+			printWarning(`gh-broker: ${at} holds no lock but can't be removed (${(err as NodeJS.ErrnoException).code}); it is tried again`);
 		}
 		return false;
 	}

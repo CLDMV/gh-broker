@@ -400,7 +400,7 @@ describe("a number no process can have", () => {
 describe("a taken lock that can't be deleted", () => {
 	it("holds nobody up, is said once, is tried again, and never counts again", () => {
 		const gone = Number(spawnSync(process.execPath, ["-e", "process.stdout.write(String(process.pid))"], { encoding: "utf8" }).stdout);
-		const said = vi.spyOn(console, "error").mockImplementation(() => {});
+		const said = vi.spyOn(console, "warn").mockImplementation(() => {});
 		plant(`${gone}:x`);
 		faults.remove = `${gone}:x`;
 		expectTaken();
