@@ -168,8 +168,18 @@ export function retireWay(chain: ChainRecord): string {
 export function rootRecords({ confirmed }: Pick<ChainRecord, "confirmed">): Array<{ at: string; line: string }> {
 	return (confirmed ?? []).map((r) => ({
 		at: r.at,
-		line: `#${r.number} matched by hand to holding issue #${r.holding}: ${quoteName(r.reason)}`
+		line: `#${r.number} matched by hand to holding issue #${r.holding}: ${quoteName(r.reason)}${uncheckedNote(r.unchecked)}`
 	}));
+}
+
+/** What GitHub couldn't answer for a record, or nothing. */
+export function uncheckedNote(unchecked: readonly string[]): string {
+	return unchecked.length === 0 ? "" : ` (not checked: ${escapeText(unchecked.join("; "))})`;
+}
+
+/** The records a delete of the chain's repo is shown with; no other step shows them. */
+export function recordedForDelete(step: string, chain: ChainRecord | undefined): string[] {
+	return step === "delete" && chain ? rootRecords(chain).map((r) => r.line) : [];
 }
 
 /** The state after a root record on `chain`: no batch item left ready to delete its repo, and no delete reservation
@@ -687,8 +697,8 @@ export function reserveResult(input: {
 	grantSeconds?: number;
 	/** The environments of one repo, by its id, that will wait for the new repo to be public. */
 	waits?: (repoId: number) => string[];
-	/** A single delete's {@link rootRecords} lines. */
-	recorded?: string[] | undefined;
+	/** Each item's {@link recordedForDelete}, by index; a single delete's is the first. */
+	recorded?: string[][] | undefined;
 }): { summary: string[]; detail: Record<string, unknown> } {
 	const { reservation, identity } = input;
 	const detail: Record<string, unknown> = {
@@ -714,8 +724,9 @@ export function reserveResult(input: {
 				reservation.step === "delete"
 					? ` — ${rootProvenance(item.npmProvenance, item.npm?.note)}${off ? ` — Discussions ${discussionsState(off)}` : ""}`
 					: "";
+			const lines = input.recorded?.[i] ?? [];
 			const waiting = reservation.step === "delete" ? waitingSentence(input.waits?.(item.id) ?? []) : "";
-			return ` — ${counts}${provenance}${waiting}${input.notes?.[i] ?? ""}`;
+			return ` — ${counts}${provenance}${waiting}${lines.length > 0 ? ` — recorded by root: ${lines.join("; ")}` : ""}`;
 		};
 		// One sentence for the whole list: the surer word only when every marked repo's flag said off.
 		const marked = items.flatMap((i) => i.destructionSet?.hidden?.discussions ?? []);
@@ -784,6 +795,7 @@ export function reserveResult(input: {
 		? [line1, further.matter, `${line3.slice(0, -1)}, and only after reading the lines below.`, ...further.rest]
 		: [line1, line2, line3];
 	// What root recorded comes last.
-	const recorded = input.recorded?.length ? [`Recorded by root in ${identity.fullName}:`, ...input.recorded] : [];
+	const first = input.recorded?.[0] ?? [];
+	const recorded = first.length > 0 ? [`Recorded by root in ${identity.fullName}:`, ...first] : [];
 	return { summary: [...summary, ...deletion, ...recorded], detail };
 }
