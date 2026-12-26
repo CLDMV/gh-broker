@@ -24,7 +24,7 @@ import { harness, chainFixture, cleanHarnessDirs, T0, iso, READ_SET } from "./sc
 afterAll(cleanHarnessDirs);
 
 const BUSY = { ok: false as const, since: iso(T0), busy: "EIO" };
-const UNREAD = "scrub: its state file could not be read just now \\(EIO\\), so nothing was sent to GitHub";
+const UNREAD = "scrub: its state file could not be read just now \\(EIO\\), so nothing was changed on GitHub";
 const KEPT = "the original issue was not touched, and ";
 
 /** A created repo with one rebuilt original waiting on holding. `once` runs after the original is read. */
@@ -129,7 +129,7 @@ describe("holding_delete when the state can't be read before the archive is save
 	it("keeps the reset advice for a file that is unreadable", async () => {
 		const h = holding((at) => writeFileSync(at.statePath, "{"));
 		await expect(h.remove()).rejects.toThrow(
-			`scrub's state file became unreadable: ask the user to run "sudo gh-broker scrub reset". Nothing was sent to GitHub — ${KEPT}the refund could not be saved (the state file is unreadable), so the op stays counted`
+			`scrub's state file became unreadable: ask the user to run "sudo gh-broker scrub reset". Nothing was changed on GitHub — ${KEPT}the refund could not be saved (the state file is unreadable), so the op stays counted`
 		);
 		expect(h.deleteIssue).not.toHaveBeenCalled();
 	});
