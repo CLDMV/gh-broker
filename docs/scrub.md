@@ -37,10 +37,11 @@ A scrub chain runs through fixed phases:
 
 Issues and pull requests share one sequence, and pull requests don't come back. Their numbers are kept with a notice, so an old `#12` still leads somewhere.
 
-- The snapshot lists every pull request by number, and whether it was merged.
+- The snapshot lists every pull request by number, and whether it was merged. The list the delete code is checked against replaces those states when the delete is sent, so a pull request merged just before is named as merged. A retake also raises the highest number to fill, for a pull request opened since the session opened.
 - The delete reserve reads the list again. It refuses a list that failed or is shorter than GitHub's count, a number the snapshot doesn't have (take `settings_snapshot` again), and a snapshot with no list at all. The same list check runs again before the delete is sent.
 - When there are pull requests, the delete reserve also needs `pulls: { saved: 14 }`, in a batch on each item: how many the agent says it saved, equal to GitHub's count. The broker can't check that the files exist or are complete, and keeps no copy of its own. The approval shows the number of notices, and names the pull requests still open so that they can be merged or closed first.
 - On such a number `placeholder_create` takes `kind: "pull"`; a plain placeholder is refused there, because it would be deleted and the number lost. The notice is titled `Pull request 12 (text not brought back)` and says only that the number belonged to a pull request, and whether it was merged. No title, name, branch or text of the pull request goes into it. It is then closed, and it stays: `placeholder_delete` refuses it.
+- A notice is taken as gone from the repository only when GitHub shows it: it is in another repository, or its number answers 410 or holds another issue. It then gets a `manual.md` line. When the notice just can't be read, the call is refused and spends nothing.
 - If the close fails, the walk doesn't complete and `finish` refuses until a further `placeholder_create` with `kind: "pull"` has closed it. That call does only that.
 - The call that makes and closes a notice spends one `placeholders` operation, and a later call that only closes it spends one more.
 - A chain whose repository was deleted before the broker listed pull requests goes on with plain placeholders.
