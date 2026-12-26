@@ -38,7 +38,16 @@ import { closeOpenSessions } from "../scrub/reservations.ts";
 import { type ArchiveIdentity } from "../scrub/types.ts";
 import type { HoldingMarker } from "../core/verbs/scrub/holding-lock.ts";
 import { errMessage, errnoCode, errStatus, isChainArchive } from "../scrub/narrow.ts";
-import { actionsOnRefusal, advance, requireReadableKinds, staysUndone, waived, waiveRefusal } from "../scrub/service.ts";
+import {
+	actionsOnRefusal,
+	actionsSwitch,
+	advance,
+	requireReadableKinds,
+	staysUndone,
+	switchLeft,
+	waived,
+	waiveRefusal
+} from "../scrub/service.ts";
 import { emptyScrubState, type ChainRecord, type HaltRecord, type ScrubState } from "../scrub/types.ts";
 
 /** What each scrub command takes: how many words, which flags take a value, which are switches. */
@@ -594,14 +603,13 @@ function retire(rest: string[], config: ConfigLayer, d: ScrubDeps): number {
 				}
 			: c
 	); // by identity
-	saveWithLine(
-		d,
-		config,
-		path,
-		{ ...reading.state, scrubs: { ...reading.state.scrubs, [scrub.scrubId]: { ...scrub, chains } } },
-		seen,
-		`${chain.oldName}: the chain was retired by root — phase aborted, the holding issues stay for a later cycle`
-	);
+	// Root's command can't switch Actions off: a switch on that was never settled is named.
+	const left = actionsSwitch(chain) ? switchLeft(chain) : undefined;
+	saveWithLine(d, config, path, { ...reading.state, scrubs: { ...reading.state.scrubs, [scrub.scrubId]: { ...scrub, chains } } }, seen, [
+		`${chain.oldName}: the chain was retired by root — phase aborted, the holding issues stay for a later cycle`,
+		...(left === undefined ? [] : [left])
+	]);
+	if (left !== undefined) d.log(left);
 	d.log(`retired ${chainName}: phase aborted. The holding issues stay; a later cycle starts with a fresh open.`);
 	return 0;
 }
