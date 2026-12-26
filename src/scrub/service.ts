@@ -112,7 +112,9 @@ import {
 	recordedNodes,
 	retireWay,
 	mayBeOf,
-	recordSecond
+	recordSecond,
+	publicNote,
+	issuesInHolding
 } from "./reservations.ts";
 import { furtherSessionText } from "./session-text.ts";
 import { PACKAGE_NAME_MAX } from "../core/verbs/npm-registry.ts";
@@ -496,6 +498,38 @@ export function staysUndone(chain: ChainRecord, kind: string, item: string): str
 	if (!ACCESS_KINDS.includes(kind) && kind !== "actions" && kind !== "secret_access") return undefined;
 	const left = UNDONE[kind] ?? "It stays unset until someone sets it.";
 	return `waived ${kind} "${item}" on ${chain.oldName} (last failure: ${lastFailure(chain, kind, item)?.status}). ${left}`;
+}
+
+/** What a repo is now; `unread` says why that isn't known. */
+export type RepoPrivacy = "private" | "public" | { unread: string };
+
+/** What GitHub says the chain's repo at its name is now: the recreated one, or the original before its delete. */
+export async function repoPrivacy(
+	chain: Pick<ChainRecord, "oldName" | "oldId" | "newId">,
+	read: () => Promise<{ id: number; private?: boolean } | undefined>,
+	which: "recreated" | "original" = "recreated"
+): Promise<RepoPrivacy> {
+	try {
+		const live = await read();
+		if (!live) return { unread: `there is no repo at ${chain.oldName}` };
+		const [id, named] = which === "original" ? [chain.oldId, "original id"] : [chain.newId, "recorded new id"];
+		if (live.id !== id) return { unread: `the repo at ${chain.oldName} is not the chain's ${named} ${id}` };
+		if (live.private === undefined) return { unread: "GitHub's answer doesn't say" };
+		return live.private ? "private" : "public";
+	} catch (err) {
+		return { unread: errMessage(err) };
+	}
+}
+
+/** GitHub transfers no issue from a private repo to a public one. Refuses a transfer back unless the repo reads as
+ * private; `ways` says what to do about a public one. */
+function refuseUnlessPrivate(privacy: RepoPrivacy, name: string, action: string, ways: string, context: ScrubAudit): void {
+	if (privacy === "private") return;
+	const why =
+		privacy === "public"
+			? `${name} is public, and GitHub doesn't transfer issues from a private repo to a public one. Nothing was moved back and nothing was spent.${ways}`
+			: `Can't tell whether ${name} is private (${escapeText(privacy.unread)}). Nothing was moved back and nothing was spent. Read it again: run ${action} again.`;
+	throw new ScrubRefusal(why, { scrub: context });
 }
 
 /** A switch back off that failed leaves Actions on, so a waive of `actions` no longer holds, an earlier applied
@@ -1441,7 +1475,8 @@ export class ScrubService implements ScrubVerbs {
 							covered: { delete: covering("delete"), npmAck: covering("npm_ack") },
 							dispatch: this.dispatchEntries,
 							skippable: skippable(advance(chain)),
-							waived: actionsWaived(chain)
+							waived: actionsWaived(chain),
+							note: publicNote(identity)
 						})
 					: undefined;
 			return { reservation, createdAt, identity, chain, audit, further };
@@ -2056,6 +2091,7 @@ export class ScrubService implements ScrubVerbs {
 				(pending.kind === "batch" && pending.step === step && pending.items.some((it) => it.id === repoId)));
 		// The per-item checks and reads. Any failure refuses the WHOLE batch.
 		const payloads: BatchItemPayload[] = [];
+		const notes: string[] = [];
 		const seenIds = new Set<number>();
 		// The owner-type recordings (M5), collected during the loop and written after it:
 		// a later item's refusal must not leave an owner type behind on an otherwise
@@ -2072,6 +2108,7 @@ export class ScrubService implements ScrubVerbs {
 					scrub: { action: "reserve" }
 				});
 			const identity = await github.identity(fullName);
+			notes[i] = publicNote(identity);
 			if (!identity)
 				throw new ScrubRefusal(
 					`item ${i + 1}: no repo at ${fullName} (or the scrub credential cannot see it). The whole batch is refused — the code covers the list the user read. Nothing was reserved.`,
@@ -2377,7 +2414,8 @@ export class ScrubService implements ScrubVerbs {
 		const result = reserveResult({
 			reservation: claimed.reservation,
 			identity: { id: claimed.reservation.repoId, fullName: claimed.reservation.owner + "/" + claimed.reservation.repo },
-			grantSeconds: this.limits.batchGrantSeconds
+			grantSeconds: this.limits.batchGrantSeconds,
+			notes
 		});
 		if (claimed.idle.length > 0)
 			result.detail.note = `no live session at ${claimed.idle.join(", ")}. After batch_approve, open a continuation session there before the draw: a draw without a live session drops the item and halts the chain`;
@@ -6055,6 +6093,8 @@ export class ScrubService implements ScrubVerbs {
 				`abort can't return what is left on ${chain.oldName}, and sent nothing: ${next.skipped.join("; ")}${next.retire ? retireWay(chain) : ""}`,
 				{ scrub: context }
 			);
+		// Before anything is spent; an issue that is back already needs no transfer.
+		if (next.pick !== undefined && !next.back) await this.requireReturnable(chain, context);
 		let aborted = false;
 		let transfer: { nodeId: string; originalNumber: number } | undefined;
 		// The retry list as it was before this call, and whether GitHub already showed the issue back.
@@ -6188,6 +6228,26 @@ export class ScrubService implements ScrubVerbs {
 			phaseChanged = this.writeReturned(state, scope2, [transferUsed().nodeId], [returned], scope2.chain.delete);
 		});
 		return done({ returned: transfer.originalNumber, numberAfterReturn: returned.number });
+	}
+
+	/** `abort` sends issues into the original, which has to be private for that. Another repo, or none, at the name is
+	 * left to the transfer itself, which names the way to end the chain. */
+	private async requireReturnable(chain: ChainRecord, context: ScrubAudit): Promise<void> {
+		const seen: { answered?: boolean; live?: RepoIdentity | undefined } = {};
+		const read = async () => {
+			seen.live = await this.gh.identity(chain.oldName);
+			seen.answered = true;
+			return seen.live;
+		};
+		const privacy = await repoPrivacy(chain, read, "original");
+		if (seen.answered && seen.live?.id !== chain.oldId) return;
+		const name = chain.oldName;
+		const count = issuesInHolding(chain).length;
+		const safe = count === 1 ? "The issue is" : `The ${count} issues are`;
+		const ways = seen.live?.fork
+			? `\nIt is a fork, and GitHub doesn't let a fork be made private. Go on with the scrub, or have root end it: sudo gh-broker scrub retire ${shellQuote(name)} --strand ${count}. The issues can then be moved by hand into another private repo.`
+			: `\nTo bring them back:\n1. Make the repo private, at the bottom of https://github.com/${name}/settings. This erases its stars and watchers, detaches its public forks and unpublishes its Pages site.\n2. Run abort again until no issue is left.\n3. You can then make it public again. Stars and watchers don't come back.\nOr go on with the scrub. Deleting the repo loses the stars and watchers too.`;
+		refuseUnlessPrivate(privacy, name, "abort", ` ${safe} safe in the holding repo.${ways}`, context);
 	}
 
 	/**
@@ -9239,8 +9299,12 @@ export class ScrubService implements ScrubVerbs {
 		);
 	}
 
-	/** B1 after the create: the live repo must be the chain's recorded new id. */
-	private async requireNewIdentity(scope: { scrub: ScrubRecord; chain: ChainRecord }, action: string, context: ScrubAudit): Promise<void> {
+	/** B1 after the create: the live repo must be the chain's recorded new id. Returns what was read. */
+	private async requireNewIdentity(
+		scope: { scrub: ScrubRecord; chain: ChainRecord },
+		action: string,
+		context: ScrubAudit
+	): Promise<RepoIdentity> {
 		this.requireCreateDone(scope, context);
 		const live = await this.readForOpen(
 			action,
@@ -9252,6 +9316,7 @@ export class ScrubService implements ScrubVerbs {
 			throw new ScrubRefusal(`the repo at ${scope.chain.oldName} is not the chain's recorded new id ${scope.chain.newId}`, {
 				scrub: context
 			});
+		return live;
 	}
 
 	/**
@@ -9284,7 +9349,7 @@ export class ScrubService implements ScrubVerbs {
 				`issue #${original} is not next in the walk: nextNumber is ${scope.chain.nextNumber} (offset ${scope.chain.offset}) — the walk goes in number order`,
 				{ scrub: context }
 			);
-		await this.requireNewIdentity(scope, action, context);
+		const repo = await this.requireNewIdentity(scope, action, context);
 		// B3 first: the pre-check reads, adopts or halts. An adoption charges nothing (the
 		// uncertain attempt that landed it already paid) and a halt spends nothing (it
 		// provably wrote nothing).
@@ -9312,6 +9377,14 @@ export class ScrubService implements ScrubVerbs {
 			});
 			return { result: { transferred: original, landed, adopted: true, phase }, audit: context };
 		}
+		const name = scope.chain.oldName;
+		refuseUnlessPrivate(
+			await repoPrivacy(scope.chain, async () => repo),
+			name,
+			action,
+			` Make the repo private again, at the bottom of https://github.com/${name}/settings, then run ${action} again. You can make it public once every issue is back.`,
+			context
+		);
 		// The node must live on holding (N1) — a node that moved elsewhere is refused.
 		const node = await this.readForOpen(
 			action,

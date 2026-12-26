@@ -39,6 +39,8 @@ export interface FurtherSession {
 	skippable: boolean;
 	/** The `actions` item is waived. */
 	waived: boolean;
+	/** What a public original means for `abort`, or nothing. */
+	note: string;
 }
 
 /** How many workflows a line names before it counts the rest. */
@@ -257,7 +259,7 @@ interface Standing {
 }
 
 /** Before the delete: where the issues are, and what a batch approval covers. */
-function original({ chain, covered }: FurtherSession, at: Standing): string {
+function original({ chain, covered, note }: FurtherSession, at: Standing): string {
 	if (chain.delete.attempted !== null) {
 		const deletes = at.can("holding_delete") || at.can("placeholder_delete") ? ", deletes included" : "";
 		return `The original's delete was sent and is not confirmed: it may already have gone through. This session can find that out without a code and, if it has, go on to what comes after it${deletes}.`;
@@ -267,15 +269,15 @@ function original({ chain, covered }: FurtherSession, at: Standing): string {
 		return `This session can delete ${chain.oldName} with no further code${once}: a batch approval given earlier covers it until ${pacificStamp(covered.delete)}.`;
 	}
 	if (chain.phase === "moved-out" && at.returned > 0) {
-		const rest = at.inHolding > 0 ? " Abort would bring the rest back under new numbers." : "";
+		const rest = at.inHolding > 0 ? ` Abort would bring the rest back under new numbers.${note}` : "";
 		return `${at.inHolding} of the original's issues are in the holding repo${at.noted}, ${at.returned} went back to it, and the original still exists.${rest}`;
 	}
 	if (chain.phase === "moved-out")
-		return `The original's issues are in the holding repo${at.noted} and the original still exists. Abort would bring them back under new numbers.`;
+		return `The original's issues are in the holding repo${at.noted} and the original still exists. Abort would bring them back under new numbers.${note}`;
 	if (at.inHolding > 0)
-		return `${at.inHolding} ${at.inHolding === 1 ? "issue is" : "issues are"} in the holding repo, and more may still be in the original. Nothing has been deleted. Abort would bring them back under new numbers.`;
+		return `${at.inHolding} ${at.inHolding === 1 ? "issue is" : "issues are"} in the holding repo, and more may still be in the original. Nothing has been deleted. Abort would bring them back under new numbers.${note}`;
 	const first = at.can("issue_transfer_out")
-		? " The first issue this session moves out is the point of no return: abort brings issues back under new numbers."
+		? ` The first issue this session moves out is the point of no return: abort brings issues back under new numbers.${note}`
 		: "";
 	return `${Object.keys(chain.movedOut).length === 0 ? "Nothing has been moved or deleted." : "Nothing has been deleted."}${first}`;
 }

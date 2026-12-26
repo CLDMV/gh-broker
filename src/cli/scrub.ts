@@ -760,7 +760,7 @@ function handSteps(chain: ChainRecord, scrubId: string, holding: string | undefi
 		]);
 	} else if (numbers.length + copied.length + unsure.length > 0)
 		steps.push([
-			`GitHub doesn't transfer issues from a private repo to a public one, so https://github.com/${name} must be private while you move them.${deleted ? ` ${missing}, create it again.` : ""}`
+			`GitHub doesn't transfer issues from a private repo to a public one, so https://github.com/${name} must be private while you move them. If it's a fork, which can't be made private, move them into a new private repo instead.${deleted ? ` ${missing}, create it again.` : ""}`
 		]);
 	if (numbers.length > 0) {
 		const link = holding ? `https://github.com/${holding}/issues?q=is:issue+sort:created-asc` : "(scrub.holdingRepo in the config)";
