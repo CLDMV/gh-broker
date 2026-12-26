@@ -32,7 +32,7 @@ import { AsyncLocalStorage } from "node:async_hooks";
 import { createHash, randomBytes } from "node:crypto";
 import { basename, dirname, join } from "node:path";
 import { SCRUB_DEFAULTS } from "../core/config.ts";
-import { appendManualLine } from "../append-owned.ts";
+import { appendManualLine, manualEntry } from "../append-owned.ts";
 import { statSignature, warnOnce, writeFileAtomic } from "../write-all.ts";
 import { isThere, listIfThere } from "../cli/exists.ts";
 import {
@@ -436,6 +436,18 @@ export class ScrubStore {
 		const section = this.section.getStore();
 		if (section) section.lines.push(entry);
 		else this.save([entry]);
+	}
+
+	/** {@link queue}, unless the line is already waiting or in manual.md: for a line a repeated call would write again. */
+	queueOnce(line: string): void {
+		const queued = [...this.entries, ...this.waiting, ...(this.section.getStore()?.lines ?? [])];
+		if (queued.some((e) => e.line === line)) return;
+		try {
+			if (readFileSync(join(dirname(this.path), "manual.md"), "utf8").includes(manualEntry(line))) return;
+		} catch {
+			/* no manual.md yet, or one that can't be read: the line is queued */
+		}
+		this.queue(line);
 	}
 
 	/**
