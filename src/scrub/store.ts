@@ -27,30 +27,23 @@
  * tampering can't unlock anything and a broken file survives until the operator acts.
  */
 
-import {
-	chmodSync,
-	chownSync,
-	closeSync,
-	existsSync,
-	fstatSync,
-	fsyncSync,
-	mkdirSync,
-	openSync,
-	readFileSync,
-	renameSync,
-	statSync,
-	unlinkSync,
-	writeSync
-} from "node:fs";
-import { randomBytes } from "node:crypto";
-import { dirname, join } from "node:path";
+import { chmodSync, chownSync, mkdirSync, readFileSync, statSync, unlinkSync } from "node:fs";
+import { AsyncLocalStorage } from "node:async_hooks";
+import { createHash, randomBytes } from "node:crypto";
+import { basename, dirname, join } from "node:path";
 import { SCRUB_DEFAULTS } from "../core/config.ts";
+import { appendManualLine } from "../append-owned.ts";
+import { statSignature, warnOnce, writeFileAtomic } from "../write-all.ts";
+import { isThere, listIfThere } from "../cli/exists.ts";
 import {
 	effectiveNow,
 	emptyScrubState,
 	parseScrubState,
+	type Place,
+	type ArchiveIdentity,
 	type ArchivedIssue,
 	type ChainArchive,
+	type ManualEntry,
 	type ScrubRecord,
 	type ScrubState
 } from "./types.ts";
@@ -63,10 +56,63 @@ export const ARCHIVE_DIR = "archive";
 export const SCRUB_RETENTION_MS = 30 * 24 * 60 * 60 * 1000;
 
 /** What a read returns: the state, or a marker that the file is unusable. */
-export type StoreRead = { ok: true; state: ScrubState } | { ok: false; since: string };
+export type StoreRead = { ok: true; state: ScrubState } | { ok: false; since: string; busy?: string; gone?: string };
 
-/** How a store file stands for the CLI: ok (parses), missing, or corrupt (refused). */
-export type ScrubFileReading = { status: "ok" | "missing" | "corrupt"; state: ScrubState };
+/** The words for a file that couldn't be read this time, which says nothing about what is in it. */
+export const busyReading = (code: string): string => `its state file could not be read just now (${code})`;
+
+/** Why a state that can't be used can't be: for the brackets of a message about a save that wasn't made. */
+export const unreadReason = (read: { busy?: string; gone?: string }): string =>
+	read.gone ?? (read.busy !== undefined ? busyReading(read.busy) : "the state file is unreadable");
+
+/** The name a store file gets when it is moved aside. */
+export const asidePath = (path: string, now: number): string => `${path}.${new Date(now).toISOString().replace(/[:.]/g, "-")}.bak`;
+
+/** A name {@link asidePath} makes, by its end. */
+const DATED = /\.\d{4}-\d\d-\d\dT\d\d-\d\d-\d\d-\d{3}Z\.bak$/;
+
+/**
+ * The moved-aside files beside a store, newest last. Only the names {@link asidePath} makes say which is newest, so any
+ * other `.bak` (a copy made by hand) is listed only when there is no such name. Throws when the folder can't be listed.
+ */
+export function asideFiles(path: string): string[] {
+	const names = listIfThere(dirname(path)).filter((n) => n.startsWith(`${basename(path)}.`) && n.endsWith(".bak"));
+	const dated = names.filter((n) => DATED.test(n));
+	return (dated.length > 0 ? dated : names).sort().map((n) => join(dirname(path), n));
+}
+
+/** How root repairs a recorded time that is wrong. */
+export const clockHint = (path: string): string =>
+	`If the clock is right and the recorded time is wrong, root repairs it with "sudo gh-broker scrub ${isThere(path) ? `import ${path}` : "reset"} --clock".`;
+
+/**
+ * How a store file stands: ok (parses), missing, corrupt (refused), or gone: there is no file, but it isn't a first
+ * start either, and `why` says which.
+ */
+export type ScrubFileReading = { state: ScrubState } & (
+	{ status: "ok" | "missing"; why?: undefined } | { status: "corrupt" | "gone"; why: string }
+);
+
+/** What a missing state file means. Only nothing beside it, or no folder yet, is a first start. */
+function missingReading(path: string): ScrubFileReading {
+	const state = emptyScrubState();
+	let bak: string | undefined;
+	let older: string | undefined;
+	try {
+		[bak, older] = asideFiles(path).reverse();
+	} catch (err) {
+		const code = errnoCode(err);
+		if (code !== "EACCES" && code !== "EPERM") throw err;
+		const why = `its state file is missing and the folder ${dirname(path)} can't be listed (${code}), so an earlier one can't be ruled out. The service user needs read and search permission on that folder`;
+		return { status: "gone", state, why };
+	}
+	if (bak === undefined) return { status: "missing", state };
+	// Made while the clock was ahead, a name stays the newest until that date; nothing shows the true order.
+	const ahead = DATED.test(bak) && bak > asidePath(path, Date.now());
+	const doubt = ahead ? ` (its name is ahead of the clock${older ? `; the one before it is ${older}` : ""})` : "";
+	const why = `its state file is gone, but an earlier one is here: ${bak}${doubt}. Root runs "sudo gh-broker scrub import ${bak}" or "sudo gh-broker scrub reset" on the host`;
+	return { status: "gone", state, why };
+}
 
 /**
  * Read a store file. A missing file is the empty state; an unparseable one is "corrupt" —
@@ -80,43 +126,30 @@ export function readScrubFile(path: string, read: (path: string, encoding: "utf8
 		text = read(path, "utf8");
 	} catch (err) {
 		const code = errnoCode(err);
-		if (code === "ENOENT") return { status: "missing", state: emptyScrubState() };
-		if (code === "EACCES" || code === "EPERM") return { status: "corrupt", state: emptyScrubState() };
+		if (code === "ENOENT") return missingReading(path);
+		if (code === "EACCES" || code === "EPERM") return { status: "corrupt", state: emptyScrubState(), why: `not readable (${code})` };
 		throw err;
 	}
+	const place: Place = {};
+	let why = "not a state object";
 	try {
-		const parsed = JSON.parse(text);
-		const state = parseScrubState(parsed);
+		const state = parseScrubState(JSON.parse(text), place);
 		if (state) return { status: "ok", state };
 	} catch {
-		// falls through to corrupt
+		why = "not JSON"; // the parser's own message quotes the file
 	}
-	return { status: "corrupt", state: emptyScrubState() };
+	return { status: "corrupt", state: emptyScrubState(), why: place.at ? `malformed at ${place.at}` : why };
 }
 
 /** Identity of one version of the file on disk; any change means re-read. */
 function signature(path: string): string {
 	try {
 		const st = statSync(path);
-		return `${st.ino}:${st.mtimeMs}:${st.size}`;
+		return statSignature(st);
 	} catch (err) {
 		const code = errnoCode(err);
 		if (code === "ENOENT") return "missing";
 		return `error:${code ?? "unknown"}`;
-	}
-}
-
-/** fsync the directory so the rename itself is durable. */
-function syncDir(dir: string): void {
-	try {
-		const fd = openSync(dir, "r");
-		try {
-			fsyncSync(fd);
-		} finally {
-			closeSync(fd);
-		}
-	} catch {
-		/* best-effort: the file itself is already synced and renamed into place */
 	}
 }
 
@@ -132,7 +165,8 @@ function syncDir(dir: string): void {
  */
 export function ensureStoreDirs(path: string, owner?: { uid: number; gid: number }): void {
 	const dir = dirname(path);
-	const dedicated = !existsSync(dir);
+	// Only a folder that doesn't exist counts as this call's own: one that can't be looked at stops here, unchanged.
+	const dedicated = !isThere(dir);
 	mkdirSync(dir, { recursive: true });
 	if (dedicated) chmodSync(dir, 0o700);
 	mkdirSync(join(dir, ARCHIVE_DIR), { recursive: true });
@@ -153,8 +187,27 @@ export class ScrubStore {
 	private cached: StoreRead | undefined;
 	/** The highest wall time this process has seen, from its own writes and every file it read. */
 	private highWater = 0;
+	/** The last repair of the recorded time this process has read. */
+	private clockSet: number | undefined;
+	/** When this process first found no state file: the fresh state's cooldown starts then. */
+	private born: number | undefined;
+	/** The reason the log last gave for a gone file, so it says it once. */
+	private toldGone: string | undefined;
 	/** The one store mutex: sections run strictly in order, and a section's write is synchronous. */
 	private chain: Promise<unknown> = Promise.resolve();
+	/** The manual.md lines that are in the state file and not yet removed from it. */
+	private entries: ManualEntry[] = [];
+	/** The section running now: the lines queued inside it go out with its next state write. */
+	private readonly section = new AsyncLocalStorage<{ lines: ManualEntry[] }>();
+	/** Lines whose own save was refused: kept in memory, saved by the next flush. */
+	private waiting: ManualEntry[] = [];
+	/** Ids that are in manual.md and not yet out of the state; the next state write removes them. */
+	private readonly appended = new Set<string>();
+	/** The wait after a failed append, doubled each time up to an hour, and when the next try is due. */
+	private appendWait = 0;
+	private retryAt = 0;
+	/** Whether the log already says that the state file can't be read. */
+	private toldBusy = false;
 
 	constructor(path: string, now: () => number = Date.now, cooldownSeconds: number = SCRUB_DEFAULTS.cooldownSeconds) {
 		this.path = path;
@@ -169,28 +222,55 @@ export class ScrubStore {
 	/** The current state, re-read from disk only when the file changed. */
 	read(): StoreRead {
 		const sig = signature(this.path);
-		if (this.cached && sig === this.sig) return this.cached;
+		// A missing file is looked at every time: an earlier one may have turned up beside it.
+		if (this.cached && sig === this.sig && sig !== "missing") return this.cached;
 		this.sig = sig;
-		this.cached = this.load(sig);
-		return this.cached;
+		const read = this.load(sig);
+		this.cached = read;
+		// Not remembered: the next call reads again, and nothing is written over a file that wasn't read.
+		if (!read.ok && (read.busy !== undefined || read.gone !== undefined)) this.cached = this.sig = undefined;
+		return read;
+	}
+
+	/** A read that failed this time. The log says it once, until a read works again. */
+	private busy(code: string): StoreRead {
+		if (!this.toldBusy)
+			console.error(`gh-broker: scrub state file ${this.path} could not be read (${code}); scrub calls are refused while it can't be`);
+		this.toldBusy = true;
+		return { ok: false, since: new Date(this.now()).toISOString(), busy: code };
 	}
 
 	private load(sig: string): StoreRead {
-		if (sig === "missing") {
+		let reading: ScrubFileReading;
+		try {
+			reading = readScrubFile(this.path);
+		} catch (err) {
+			return this.busy(errnoCode(err) ?? errMessage(err));
+		}
+		if (reading.status === "missing") {
+			// Gone since the look above: moved aside just now. The next read sees what is there then.
+			if (sig !== "missing") return this.busy("ENOENT");
+			this.toldBusy = false;
 			// A fresh store starts its cooldown at creation (design #291 §3b): it is recorded
 			// here and persisted by the first write, so no reservation can start inside it.
-			const now = this.now();
+			const now = (this.born ??= this.now());
 			return { ok: true, state: { ...emptyScrubState(now), cooldownUntilMs: now + this.cooldownSeconds * 1000 } };
 		}
-		let state: ScrubState | undefined;
-		let why = "unexpected shape";
-		try {
-			state = parseScrubState(JSON.parse(readFileSync(this.path, "utf8")));
-		} catch (err) {
-			why = errMessage(err);
+		this.born = undefined;
+		this.toldBusy = false;
+		if (reading.status === "gone") {
+			if (this.toldGone !== reading.why) console.error(`gh-broker: scrub calls are refused: ${reading.why}`);
+			this.toldGone = reading.why;
+			return { ok: false, since: new Date(this.now()).toISOString(), gone: reading.why };
 		}
-		if (state) {
-			this.highWater = Math.max(this.highWater, state.clockFloorMs);
+		this.toldGone = undefined;
+		const { state, why } = reading;
+		if (reading.status === "ok") {
+			// A repair is taken over even when it is earlier than what this process has seen.
+			const repaired = state.clockSet !== undefined && state.clockSet !== this.clockSet;
+			this.highWater = repaired ? state.clockFloorMs : Math.max(this.highWater, state.clockFloorMs);
+			this.clockSet = state.clockSet ?? this.clockSet;
+			this.entries = state.manual ?? [];
 			return { ok: true, state };
 		}
 		const since = new Date(this.now()).toISOString();
@@ -208,7 +288,22 @@ export class ScrubStore {
 	 * across awaits; a section that throws doesn't wedge the mutex.
 	 */
 	run<T>(fn: () => T | Promise<T>): Promise<T> {
-		const next = this.chain.then(fn, fn);
+		const body = (): Promise<T> =>
+			this.section.run({ lines: [] }, async () => {
+				const mine = this.section.getStore()?.lines ?? [];
+				let result: T;
+				try {
+					result = await fn();
+				} catch (err) {
+					// The lines belong to a change that wasn't saved: they are dropped, and their text is logged.
+					if (mine.length > 0) this.logLines("dropped with the change that was not saved", mine.splice(0));
+					throw err;
+				}
+				// A section that queued lines and never wrote: they are saved on their own.
+				if (mine.length > 0) this.save(mine.splice(0));
+				return result;
+			});
+		const next = this.chain.then(body, body);
 		this.chain = next.catch(() => {});
 		return next;
 	}
@@ -223,13 +318,20 @@ export class ScrubStore {
 	 * clobbered — the write refuses, and the cache is dropped, so the next read serves the
 	 * file that is actually there (the service re-reads at the start of every section).
 	 */
-	write(state: ScrubState): void {
-		if (signature(this.path) !== this.sig) {
-			this.cached = undefined;
-			throw new Error(
-				`scrub state at ${this.path} changed since it was last read (a reset or import landed); nothing was written, re-read and retry`
-			);
+	write(state: ScrubState, lines?: ManualEntry[]): void {
+		const own = lines === undefined;
+		const mine = lines ?? this.section.getStore()?.lines.splice(0) ?? [];
+		try {
+			this.writeState(state, mine);
+		} catch (err) {
+			// The section's own lines go with a refused write; their text is logged. Lines handed in are the caller's to keep.
+			if (own) this.logLines("dropped with the write that was refused", mine);
+			throw err;
 		}
+	}
+
+	private writeState(state: ScrubState, lines: ManualEntry[]): void {
+		this.requireUnchanged();
 		// The state as it stood before this write: a failed write restores it, so no unsaved
 		// state is ever visible through read() (the file is unchanged — the rename either
 		// landed, or nothing else moved).
@@ -238,34 +340,100 @@ export class ScrubStore {
 		// writes and every file it read) is what the file carries forward (design #291 §3a).
 		const floor = Math.max(state.clockFloorMs, this.highWater, this.now());
 		this.highWater = floor;
-		const stamped = { ...state, clockFloorMs: floor };
+		// The queue is the store's own: a section that read the state before a line was queued
+		// would otherwise write it away.
+		const manual = [...this.entries.filter((e) => !this.appended.has(e.id)), ...lines];
+		const stamped: ScrubState = { ...state, clockFloorMs: floor };
+		if (manual.length > 0) stamped.manual = manual;
+		else delete stamped.manual;
 		this.cached = { ok: true, state: stamped };
-		const tmp = `${this.path}.tmp-${process.pid}-${randomBytes(6).toString("hex")}`;
+		const text = `${JSON.stringify(stamped, null, "\t")}\n`;
 		let written: string;
 		try {
-			const fd = openSync(tmp, "wx", 0o600);
-			try {
-				writeSync(fd, `${JSON.stringify(stamped, null, "\t")}\n`);
-				fsyncSync(fd);
-				// The signature of this file, taken now: the rename keeps its inode and mtime.
-				const st = fstatSync(fd);
-				written = `${st.ino}:${st.mtimeMs}:${st.size}`;
-			} finally {
-				closeSync(fd);
-			}
-			renameSync(tmp, this.path);
+			written = writeFileAtomic(this.path, text, {}, { syncDir: true, warn: warnOnce, beforeRename: () => this.requireUnchanged() });
 		} catch (err) {
-			try {
-				unlinkSync(tmp);
-			} catch {
-				/* the temp file was never created */
-			}
-			this.cached = previous; // nothing unsaved is visible: the pre-write state is what read() serves
-			this.sig = signature(this.path); // the file is unchanged, so this stays the CAS baseline
+			// The old signature stays: a file that landed during the write is read again, never written over.
+			this.cached = previous;
 			throw new Error(`scrub state could not be saved to ${this.path}: ${errMessage(err)}`, { cause: err });
 		}
 		this.sig = written;
-		syncDir(dirname(this.path));
+		this.entries = manual;
+		this.appended.clear(); // the ones in manual.md are out of the state now
+	}
+
+	/** A reset or import that landed since the last read is never written over. */
+	private requireUnchanged(): void {
+		if (signature(this.path) === this.sig) return;
+		this.cached = undefined;
+		throw new Error(
+			`scrub state at ${this.path} changed since it was last read (a reset or import landed); nothing was written, re-read and retry`
+		);
+	}
+
+	/**
+	 * Queues a line for manual.md. Inside a section it goes out with that section's next state
+	 * write, so a refused write takes only its own lines with it; a section that ends without a
+	 * write saves them on its own, and one that throws drops them. Outside a section it is saved
+	 * at once. Never throws.
+	 */
+	queue(line: string): void {
+		const entry = { id: randomBytes(8).toString("hex"), line };
+		const section = this.section.getStore();
+		if (section) section.lines.push(entry);
+		else this.save([entry]);
+	}
+
+	/**
+	 * Saves lines, and the lines still waiting, in a state write made right after a fresh read,
+	 * so nothing another writer saved is replaced by an older copy. When the save is refused the
+	 * lines are logged and kept for the next flush. Never throws.
+	 */
+	private save(lines: ManualEntry[]): void {
+		const all = [...this.waiting, ...lines];
+		this.waiting = [];
+		try {
+			const read = this.read();
+			if (!read.ok) throw new Error(unreadReason(read));
+			this.write(read.state, all);
+		} catch (err) {
+			this.logLines(`not saved (${errMessage(err)}); kept for the next flush`, lines);
+			if (lines.length === 0)
+				console.error(`gh-broker: the manual queue could not be saved (${errMessage(err)}); tried again at the next flush`);
+			this.waiting = all;
+		}
+	}
+
+	private logLines(why: string, lines: ManualEntry[]): void {
+		for (const e of lines) console.error(`gh-broker: the manual entry could not be written, ${why}: ${e.line}`);
+	}
+
+	/**
+	 * Appends the queued lines to manual.md, syncs the file, and takes them out of the state.
+	 * Runs under the store's lock. The file is only ever appended to, so a line is in it at least
+	 * once; a failure repeats after a growing wait (a minute up to an hour). A line already
+	 * appended whose removal failed is only removed again by a later write. Never throws.
+	 */
+	flush(): Promise<void> {
+		return this.run(() => {
+			const read = this.read();
+			const todo = [...this.entries, ...this.waiting].filter((e) => !this.appended.has(e.id));
+			if (todo.length > 0 && this.now() >= this.retryAt) {
+				try {
+					appendManualLine(
+						this.path,
+						todo.map((e) => e.line)
+					);
+					for (const e of this.entries) if (todo.includes(e)) this.appended.add(e.id);
+					this.waiting = this.waiting.filter((e) => !todo.includes(e));
+					this.appendWait = 0;
+				} catch (err) {
+					console.error(`gh-broker: the manual entry could not be written (${errMessage(err)})`);
+					this.appendWait = Math.min(Math.max(this.appendWait * 2, 60_000), 3_600_000);
+					this.retryAt = this.now() + this.appendWait;
+				}
+			}
+			if (read.ok && (this.appended.size > 0 || this.waiting.length > 0)) this.save([]);
+		});
 	}
 
 	/** The effective now for expiry and cooldown checks: the larger of the floor and now. */
@@ -273,11 +441,12 @@ export class ScrubStore {
 		return effectiveNow(state, this.now());
 	}
 
-	/** The per-chain issue archive's path (design #291 §3a): archive/<encoded chain>.json
-	 * beside the store. The chain name is percent-encoded so "a-b/c" and "a/b-c" cannot
-	 * collide and no slash reaches the filesystem. */
-	archivePath(chainName: string): string {
-		return join(this.archiveDir, `${encodeURIComponent(chainName)}.json`);
+	/** An archive's path beside the store. With an identity it is the scrub's own file
+	 * (scrub-<hash of the scrub id>-<old repo id>.json). Without one it is the old name-keyed
+	 * file (<encoded chain>.json), which exists only for listing and pruning files an older
+	 * version wrote: nothing writes it any more and nothing counts it as proof. */
+	archivePath(chainName: string, identity?: ArchiveIdentity): string {
+		return join(this.archiveDir, archiveFileName(chainName, identity));
 	}
 
 	/**
@@ -286,51 +455,52 @@ export class ScrubStore {
 	 * Runs under the store mutex (the caller's section), so two holding_deletes of one
 	 * chain cannot interleave.
 	 */
-	appendArchive(chainName: string, issue: ArchivedIssue): void {
-		const path = this.archivePath(chainName);
+	appendArchive(chainName: string, issue: ArchivedIssue, identity: ArchiveIdentity): void {
+		const path = this.archivePath(chainName, identity);
 		// The archive is the only copy of deleted issues: a file that exists but cannot be
 		// read is a failure (like readArchive), never silently replaced. Only a missing
 		// file starts a fresh archive.
-		let archive: ChainArchive = { version: 1, chain: chainName, issues: [] };
+		let archive: ChainArchive = { version: 2, chain: chainName, scrubId: identity.scrubId, oldId: identity.oldId, issues: [] };
 		try {
 			const raw = readFileSync(path, "utf8");
 			const parsed: unknown = JSON.parse(raw);
-			if (!isChainArchive(parsed)) throw new Error("not an archive file");
+			if (!isChainArchive(parsed) || !archiveMatches(parsed, identity)) throw new Error("not this scrub's archive file");
 			archive = parsed;
 		} catch (err) {
 			if (errnoCode(err) !== "ENOENT") throw new Error(`the chain's archive at ${path} is unreadable: ${errMessage(err)}`, { cause: err });
 		}
-		archive.issues = [...archive.issues.filter((i) => i.originalNumber !== issue.originalNumber), issue];
-		const tmp = `${path}.tmp-${process.pid}-${randomBytes(6).toString("hex")}`;
+		// A scrub's archive keys its entries by the original's node id.
+		archive.issues = [...archive.issues.filter((i) => i.nodeId !== issue.nodeId), issue];
+		const text = `${JSON.stringify(archive, null, "\t")}\n`;
 		try {
-			const fd = openSync(tmp, "wx", 0o600);
-			try {
-				writeSync(fd, `${JSON.stringify(archive, null, "\t")}\n`);
-				fsyncSync(fd);
-			} finally {
-				closeSync(fd);
-			}
-			renameSync(tmp, path);
+			// The temp file is read back before it replaces the good archive: it must be exactly the text just
+			// written (older entries may be the only copy), or the good file stays and the delete never runs.
+			writeFileAtomic(path, text, {}, { syncDir: "must", beforeRename: (tmp) => this.verifyArchive(tmp, text) });
+			// And once more from its final place, since the delete of the original follows.
+			this.verifyArchive(path, text);
 		} catch (err) {
-			try {
-				unlinkSync(tmp);
-			} catch {
-				/* the temp file was never created */
-			}
 			throw new Error(`the chain's archive could not be saved to ${path}: ${errMessage(err)}`, { cause: err });
 		}
-		syncDir(this.archiveDir);
 	}
 
-	/** The chain's archive, or undefined when there is none. A corrupt archive is an error. */
-	readArchive(chainName: string): ChainArchive | undefined {
+	/** Read an archive file back from disk and require it to be exactly the text just written. */
+	private verifyArchive(path: string, text: string): void {
+		if (readFileSync(path, "utf8") !== text) throw new Error("the archive read back from disk is not what was written");
+	}
+
+	/**
+	 * The scrub's archive for this chain, or undefined when there is none. A corrupt archive is
+	 * an error, and so is a file naming another scrub or old repo id. The old name-keyed file is
+	 * never read here: it is not proof for any scrub.
+	 */
+	readArchive(chainName: string, identity: ArchiveIdentity): ChainArchive | undefined {
 		try {
-			const parsed: unknown = JSON.parse(readFileSync(this.archivePath(chainName), "utf8"));
-			if (!isChainArchive(parsed)) throw new Error("not an archive file");
+			const parsed: unknown = JSON.parse(readFileSync(this.archivePath(chainName, identity), "utf8"));
+			if (!isChainArchive(parsed) || !archiveMatches(parsed, identity)) throw new Error("not this scrub's archive file");
 			return parsed;
 		} catch (err) {
 			if (errnoCode(err) === "ENOENT") return undefined;
-			throw new Error(`the chain's archive at ${this.archivePath(chainName)} is unreadable: ${errMessage(err)}`, { cause: err });
+			throw new Error(`the chain's archive at ${this.archivePath(chainName, identity)} is unreadable: ${errMessage(err)}`, { cause: err });
 		}
 	}
 
@@ -351,7 +521,7 @@ export class ScrubStore {
 			if (!read.ok) return [];
 			const now = effectiveNow(read.state, this.now());
 			const pruned: Array<{ scrubId: string; chain: string }> = [];
-			const archives: string[] = [];
+			const archives: Array<{ name: string; identity: ArchiveIdentity }> = [];
 			const scrubs: Record<string, ScrubRecord> = {};
 			let changed = false;
 			for (const [id, scrub] of Object.entries(read.state.scrubs)) {
@@ -366,7 +536,7 @@ export class ScrubStore {
 					if (holdsIssues) return true;
 					if (!Number.isFinite(at) || now - at <= SCRUB_RETENTION_MS) return true;
 					pruned.push({ scrubId: id, chain: c.oldName });
-					archives.push(c.oldName);
+					archives.push({ name: c.oldName, identity: { scrubId: id, oldId: c.oldId } });
 					return false;
 				});
 				if (kept.length !== scrub.chains.length) {
@@ -377,10 +547,18 @@ export class ScrubStore {
 				}
 			}
 			if (changed) this.write({ ...read.state, scrubs });
-			// An archive is unlinked only when no chain left in the state references its
-			// chain's name (round-3 item 6): a second cycle's live chain at the same repo
-			// name appends to the same file, and the pruned cycle's sweep must not take it.
-			for (const name of archives) {
+			// A scrub's archive is unlinked only when no chain left in the state has its scrub id
+			// and old repo id (see below). An old name-keyed file, which several scrubs of one repo
+			// name may have shared, is unlinked only when no chain left in the state carries the name
+			// (round-3 item 6): a later cycle's live chain must not lose it to the pruned cycle's sweep.
+			for (const { name, identity } of archives) {
+				// The pruned chain's own archive goes, unless a chain still in the state has the same
+				// scrub id and old repo id (a chain retired before its delete, then opened again under
+				// the same scrub): that chain writes to the same file.
+				const shared = (scrubs[identity.scrubId]?.chains ?? []).some((c) => c.oldId === identity.oldId);
+				if (!shared) this.removeArchive(name, identity);
+				// The old name-keyed file may be shared with a later cycle's live chain: it goes only
+				// when no chain left in the state carries the name.
 				const taken = Object.values(scrubs).some((s) => s.chains.some((c) => c.oldName.toLowerCase() === name.toLowerCase()));
 				if (taken) continue;
 				this.removeArchive(name);
@@ -391,12 +569,31 @@ export class ScrubStore {
 
 	/** Remove a pruned chain's archive file. Best-effort: a missing file is fine; anything
 	 * else is logged — the archive's loss is bounded by the retention window either way. */
-	private removeArchive(chainName: string): void {
+	private removeArchive(chainName: string, identity?: ArchiveIdentity): void {
 		try {
-			unlinkSync(this.archivePath(chainName));
+			unlinkSync(this.archivePath(chainName, identity));
 		} catch (err) {
 			if (errnoCode(err) !== "ENOENT")
-				console.error(`gh-broker: the pruned chain's archive at ${this.archivePath(chainName)} could not be removed (${errMessage(err)})`);
+				console.error(
+					`gh-broker: the pruned chain's archive at ${this.archivePath(chainName, identity)} could not be removed (${errMessage(err)})`
+				);
 		}
 	}
+}
+
+/**
+ * An archive file's name. A scrub's archive (given an identity) is named by the scrub id
+ * (hashed, so no id can reach the filesystem or look like a repo name's encoded file) and the
+ * old repo id. The old name-keyed file is the encoded repo name; a repo name always encodes to
+ * a name with "%2F", which a scrub's file never has, so the two never share a file.
+ */
+export function archiveFileName(chainName: string, identity?: ArchiveIdentity): string {
+	if (identity === undefined) return `${encodeURIComponent(chainName)}.json`;
+	const key = createHash("sha256").update(identity.scrubId).digest("hex").slice(0, 32);
+	return `scrub-${key}-${identity.oldId}.json`;
+}
+
+/** Whether an archive file is the scrub's own: version 2, same scrub id and old repo id. */
+function archiveMatches(archive: ChainArchive, identity: ArchiveIdentity): boolean {
+	return archive.version === 2 && archive.scrubId === identity.scrubId && archive.oldId === identity.oldId;
 }

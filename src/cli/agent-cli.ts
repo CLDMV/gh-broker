@@ -49,11 +49,14 @@ import {
 } from "./mcp-config.ts";
 import { statePathOf, type OtpDeps } from "./otp-cli.ts";
 import { addClaudeConfigDirs, type ConfigLayer } from "./config-merge.ts";
-import { spendRecentCodes, withoutUser } from "./otp.ts";
+import { spendRecentCodes, StateBusy, withoutUser } from "./otp.ts";
 import type { SmokeResult } from "./smoke.ts";
 
 /** The effects the `agent` commands (and the installer's agent step) use. */
-export interface AgentDeps extends Pick<OtpDeps, "log" | "error" | "now" | "readState" | "writeState" | "versions" | "restart"> {
+export interface AgentDeps extends Pick<
+	OtpDeps,
+	"log" | "error" | "now" | "readState" | "writeState" | "exclusive" | "versions" | "restart"
+> {
 	groups: () => Group[];
 	userInfo: (user: string) => UserInfo | undefined;
 	ensureGroup: (user: string) => void;
@@ -149,11 +152,24 @@ const BAD = ["failed", "unsafe", "unreadable"];
 export function configureMcp(user: string, config: ConfigLayer, d: AgentDeps, { noMcp = false }: { noMcp?: boolean } = {}): FolderResult {
 	const dir = agentsDir(config.listen);
 	const entry = mcpEntry(user, dir);
-	const info = d.userInfo(user);
+	let info: UserInfo | undefined;
+	let why = " (no such user)";
+	try {
+		info = d.userInfo(user);
+		if (info) why = " (--no-mcp-config)";
+	} catch (err) {
+		// The lookup is only needed for the MCP entry, so the caller goes on (add still restarts, sync does the rest).
+		if (!noMcp) {
+			d.error(
+				`${user}: ${(err as Error).message}, so the MCP config was not written; run "sudo gh-broker agent sync ${user}" once the lookup works.`
+			);
+			return "failed";
+		}
+		d.error(`${user}: ${(err as Error).message}`);
+		why = " (--no-mcp-config)";
+	}
 	if (noMcp || !info) {
-		d.log(
-			`${user}: not writing the MCP config${info ? " (--no-mcp-config)" : " (no such user)"}. Add this under "mcpServers" in the user's ~/.claude.json:`
-		);
+		d.log(`${user}: not writing the MCP config${why}. Add this under "mcpServers" in the user's ~/.claude.json:`);
 		d.log(JSON.stringify({ github: entry }, null, "\t"));
 		return "skipped";
 	}
@@ -251,7 +267,15 @@ function remove(config: ConfigLayer, user: string, d: AgentDeps): number {
 	d.log(`${user}: unregistered (group ${agentGroup(user)} emptied; it is kept so its id is never given to another agent)`);
 	d.restart();
 	d.log("service restarted");
-	const info = d.userInfo(user);
+	let info: UserInfo | undefined;
+	try {
+		info = d.userInfo(user);
+	} catch (err) {
+		// Only the MCP entries need it; the rest of the removal goes on.
+		d.error(
+			`${user}: ${(err as Error).message}, so the MCP entries were not removed. The agent is unregistered anyway; remove them by hand.`
+		);
+	}
 	if (info) {
 		const dir = agentsDir(config.listen);
 		for (const place of [{ folder: info.home, saved: false }, ...extraFolders(info, d, config, user)]) {
@@ -290,15 +314,26 @@ function remove(config: ConfigLayer, user: string, d: AgentDeps): number {
 	}
 	try {
 		const statePath = statePathOf(config);
-		const read = d.readState(statePath);
-		if (read.status === "ok" && Object.hasOwn(read.state.users, user)) {
-			d.writeState(statePath, spendRecentCodes(withoutUser(read.state, user), d.now()));
-			d.log(`${user}: cleared from ${statePath}`);
-		} else if (read.status === "corrupt") {
-			d.error(`${statePath} is corrupt, so ${user}'s entry was not cleared; run "sudo gh-broker otp unlock --all"`);
-		}
+		// What it prints comes after the lock is released.
+		const say: Array<() => void> = [];
+		const clear = (): void => {
+			const read = d.readState(statePath);
+			if (read.status === "ok" && Object.hasOwn(read.state.users, user)) {
+				d.writeState(statePath, spendRecentCodes(withoutUser(read.state, user), d.now()));
+				say.push(() => d.log(`${user}: cleared from ${statePath}`));
+			} else if (read.status === "corrupt") {
+				say.push(() => d.error(`${statePath} is corrupt, so ${user}'s entry was not cleared; run "sudo gh-broker otp unlock --all"`));
+			}
+		};
+		if (d.exclusive) d.exclusive(statePath, clear);
+		else clear();
+		for (const f of say) f();
 	} catch (err) {
 		// The agent is already unregistered and its socket closed; a leftover entry is harmless.
+		if (err instanceof StateBusy) {
+			d.error(`${user}: lock state not cleared: the broker is writing ${err.path}. "sudo gh-broker otp unlock ${user}" clears it later.`);
+			return 0;
+		}
 		d.error(`${user}: lock state not cleared: ${(err as Error).message}. "sudo gh-broker otp unlock ${user}" clears it later.`);
 	}
 	return 0;
@@ -310,8 +345,13 @@ function list(config: ConfigLayer, d: AgentDeps): number {
 	if (agents.length === 0) d.log("no agents registered (add one with: sudo gh-broker agent add <user>)");
 	for (const a of agents) {
 		const sock = socketPath(dir, a.user);
-		const info = d.userInfo(a.user);
+		let info: UserInfo | undefined;
 		let mcp = "no such user";
+		try {
+			info = d.userInfo(a.user);
+		} catch (err) {
+			mcp = `can't read (${(err as Error).message})`; // one agent's lookup must not hide the others
+		}
 		if (info) {
 			try {
 				mcp = mcpFileStatus({ folder: info.home, user: a.user, dir, uid: info.uid }, d.mcpIO);

@@ -31,12 +31,12 @@
  * contract has exactly one implementation (the CLI re-exports them at its old path).
  */
 
-import { closeSync, fstatSync, fsyncSync, openSync, readFileSync, renameSync, statSync, unlinkSync, writeSync } from "node:fs";
-import { randomBytes } from "node:crypto";
-import { dirname } from "node:path";
+import { readFileSync, statSync } from "node:fs";
 import { DEFAULTS, describeUser as libDescribeUser, formatStatus as libFormatStatus, spendThrough } from "@cldmv/lib-otp";
 import { isAgentUser } from "../agents.ts";
 import { STEP_SECONDS } from "./totp.ts";
+import { statSignature, warnOnce, writeFileAtomic } from "../write-all.ts";
+import { withLock, type LockHandle, type LockResult } from "../lock.ts";
 
 export interface HardLock {
 	since: string;
@@ -107,6 +107,11 @@ export type StateRead = { ok: true; state: OtpState } | { ok: false; since: stri
 export interface LockStateStore {
 	read(): StateRead;
 	write(state: OtpState): void;
+	/**
+	 * Run `work` (a read, a decision and a write) under the lock the root commands take too, so
+	 * neither side writes over the other. Optional: a store without it works as it always did.
+	 */
+	exclusive?<T>(work: () => T, wait?: number): LockResult<T>;
 }
 
 /** What the CLI's {@link readState} (src/cli/otp.ts) returns: how the file stood, and the state to use. */
@@ -251,6 +256,27 @@ export function spendRecentCodes(state: OtpState, now: number): OtpState {
 		lastAcceptedStep: Math.max(state.lastAcceptedStep, spent),
 		scrub: { lastAcceptedStep: Math.max(scrub.lastAcceptedStep, spent), users: scrub.users }
 	};
+}
+
+/**
+ * Until when codes count as spent, when that is more than five minutes ahead of `now` (a key used or unlocked
+ * while the clock was ahead): another code won't help then. Undefined otherwise.
+ */
+export function spentAhead(step: number, now: number): string | undefined {
+	const until = step * STEP_SECONDS * 1000;
+	// The cap is the last moment a Date holds.
+	return until - now > 5 * 60_000 ? new Date(Math.min(until, 8.64e15)).toISOString() : undefined;
+}
+
+/**
+ * The state with one seed's last spent step brought back to the mark an unlock sets at `now`, or undefined when
+ * it is no further than that. Only for a seed none of whose codes was used: one just stored and loaded.
+ */
+export function loweredStep(state: OtpState, seed: "normal" | "scrub", now: number): OtpState | undefined {
+	const spent = spendThrough(now, DEFAULTS);
+	const half = scrubHalf(state);
+	if ((seed === "normal" ? state.lastAcceptedStep : half.lastAcceptedStep) <= spent) return undefined;
+	return seed === "normal" ? { ...state, lastAcceptedStep: spent } : { ...state, scrub: { ...half, lastAcceptedStep: spent } };
 }
 
 /** Seconds from `now` until an authenticator shows a code spendRecentCodes(…, now) didn't spend (31 to 60). */
@@ -432,7 +458,7 @@ export function formatStatus(
 function signature(path: string): string {
 	try {
 		const st = statSync(path);
-		return `${st.ino}:${st.mtimeMs}:${st.size}`;
+		return statSignature(st);
 	} catch (err) {
 		if ((err as NodeJS.ErrnoException).code === "ENOENT") return "missing";
 		return `error:${(err as NodeJS.ErrnoException).code}`;
@@ -444,6 +470,8 @@ export class OtpStateFile implements LockStateStore {
 	private readonly now: () => number;
 	private sig: string | undefined;
 	private cached: StateRead | undefined;
+	/** The lock the running `exclusive` work holds, so `write` can check it is still its own. */
+	private lock: LockHandle | undefined;
 
 	constructor(path: string, now: () => number = Date.now) {
 		this.path = path;
@@ -477,51 +505,50 @@ export class OtpStateFile implements LockStateStore {
 	}
 
 	/**
+	 * Run `work` with the state file's lock held. The daemon waits half a second at most for
+	 * another holder, then reports it busy. Without a lock file (disk full, no permission) the
+	 * work runs as it always did.
+	 */
+	exclusive<T>(work: () => T, wait = 500): LockResult<T> {
+		return withLock(this.path, wait, (lock) => {
+			this.lock = lock;
+			try {
+				return work();
+			} finally {
+				this.lock = undefined;
+			}
+		});
+	}
+
+	/**
 	 * Persist `state` atomically. On success the cache holds the new state; on failure the
 	 * cache still holds it (so in-process counters keep counting) and the error is thrown,
 	 * so the caller can refuse anything that depends on the write having landed.
 	 */
 	write(state: OtpState): void {
 		this.cached = { ok: true, state };
-		const tmp = `${this.path}.tmp-${process.pid}-${randomBytes(6).toString("hex")}`;
+		// Without an earlier read there is no signature yet: take the file as it stands now.
+		this.sig ??= signature(this.path);
 		let written: string;
 		try {
-			const fd = openSync(tmp, "wx", 0o600);
-			try {
-				writeSync(fd, `${JSON.stringify(state, null, "\t")}\n`);
-				fsyncSync(fd);
-				// The signature of this file, taken now: the rename keeps its inode and mtime. Taking it
-				// after the rename could pick up a CLI write that landed in between and treat it as ours.
-				const st = fstatSync(fd);
-				written = `${st.ino}:${st.mtimeMs}:${st.size}`;
-			} finally {
-				closeSync(fd);
-			}
-			renameSync(tmp, this.path);
+			written = writeFileAtomic(
+				this.path,
+				`${JSON.stringify(state, null, "\t")}\n`,
+				{},
+				{
+					syncDir: true,
+					warn: warnOnce,
+					// A process that slept past the lock's age and lost it must not write over the new holder.
+					beforeRename: () => {
+						if (this.lock?.held && !this.lock.still()) throw new Error("the lock on the state file was lost");
+					}
+				}
+			);
 		} catch (err) {
-			try {
-				unlinkSync(tmp);
-			} catch {
-				/* the temp file was never created */
-			}
-			this.sig = signature(this.path); // keep serving the in-memory state while the file is unchanged
+			// this.sig stays the signature of the last read: while the file is unchanged the attempted state is
+			// served, and a file that landed meanwhile (an unlock, or the one that holds the lock now) is read again.
 			throw new Error(`OTP state could not be saved to ${this.path}: ${(err as Error).message}`, { cause: err });
 		}
 		this.sig = written;
-		syncDir(dirname(this.path));
-	}
-}
-
-/** fsync the directory so the rename itself is durable. */
-function syncDir(dir: string): void {
-	try {
-		const fd = openSync(dir, "r");
-		try {
-			fsyncSync(fd);
-		} finally {
-			closeSync(fd);
-		}
-	} catch {
-		/* best-effort: the file itself is already synced and renamed into place */
 	}
 }

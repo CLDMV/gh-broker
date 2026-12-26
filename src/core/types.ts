@@ -156,6 +156,8 @@ export interface ScrubConfig {
 	credential: string;
 	/** Credential reference (e.g. "cred:scrub-otp-seed") for the separate scrub TOTP seed. */
 	otpSeed: string;
+	/** A token of its own for reading packages (#390). Nothing reads it yet. */
+	packages?: { credential: string };
 	/** The holding repo (owner/name) the issues move through. Required. */
 	holdingRepo: string;
 	/** Repos the scrub may never touch (owner/name), resolved to ids at startup. Required. */
@@ -350,10 +352,13 @@ export interface OtpAudit {
 /** A call the gate refused. Its message is safe to return to the agent. */
 export class OtpRefusal extends Error {
 	readonly audit: OtpAudit;
-	constructor(message: string, audit: OtpAudit) {
+	/** True when the code was not looked at because another process held the state lock: the code is unused and may be sent again. */
+	readonly busy: boolean;
+	constructor(message: string, audit: OtpAudit, opts: { busy?: boolean } = {}) {
 		super(message);
 		this.name = "OtpRefusal";
 		this.audit = audit;
+		this.busy = opts.busy ?? false;
 	}
 }
 

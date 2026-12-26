@@ -78,7 +78,7 @@ function assertSafeName(name: string): string {
 	return name;
 }
 
-function credName(ref: string): string {
+export function credName(ref: string): string {
 	if (!ref.startsWith(CRED_PREFIX)) throw new Error(`secrets: bad credential ref "${ref}"`);
 	return assertSafeName(ref.slice(CRED_PREFIX.length));
 }
@@ -120,6 +120,7 @@ function validateRefs(config: Config, read: (name: string) => string): void {
 	if (config.scrub) {
 		credName(config.scrub.credential);
 		credName(config.scrub.otpSeed);
+		if (config.scrub.packages) credName(config.scrub.packages.credential);
 	}
 }
 

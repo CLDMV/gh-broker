@@ -40,6 +40,8 @@
  * The result is validated by the real loader (`--check`) before anything is deployed, and a
  * --config file may hold only `cred:` references, never token values.
  */
+import { readFileSync } from "node:fs";
+import { isThere } from "./exists.ts";
 import type { AppConfig, MergeConfig, NpmConfig, OtpConfig, OwnerCreds, ScrubConfig, SecretsConfig, ToolRule } from "../types.ts";
 import type { GhcrConfig } from "../verbs/ghcr/config.ts";
 import type { InstallArgs } from "./install-args.ts";
@@ -162,6 +164,12 @@ export function layerConfig(base: ConfigLayer, overlay: ConfigLayer): ConfigLaye
 	}
 	for (const k of ["app", "secrets", "npm", "otp", "scrub", "merge"]) {
 		if (over[k] !== undefined) outKeyed[k] = { ...((outKeyed[k] as object | undefined) ?? {}), ...structuredClone(over[k] as object) };
+	}
+	// scrub.packages is a block of its own: joined key by key, or a layer with one key would drop the rest.
+	const packages = overlay.scrub?.packages;
+	if (isObject(packages)) {
+		const below = isObject(base.scrub?.packages) ? base.scrub.packages : {};
+		out.scrub = { ...out.scrub, packages: { ...below, ...structuredClone(packages) } as { credential: string } };
 	}
 	if (overlay.owners !== undefined) {
 		const owners: Record<string, Partial<OwnerCreds>> = { ...(out.owners ?? {}) };
@@ -445,4 +453,24 @@ export async function planNpm({
 		`  ${saved ? "rotating the npm token" : "enabling"} for ${allowed}${packagesAll ? " (all packages)" : ""}${tokenOrgs.length ? ` (plus org read-write on ${tokenOrgs.join(", ")})` : ""}`
 	];
 	return { npm, mint: true, logs };
+}
+
+/**
+ * The deployed config. Absent is a first install (null); one that is there but can't be read, or
+ * isn't a JSON object, throws: taking it for a first install would replace the owners and tools in
+ * it by the example's. The error never repeats the file's content.
+ */
+export function readDeployedConfig(path: string): ConfigLayer | null {
+	if (!isThere(path)) return null;
+	let reason: string;
+	try {
+		const v = JSON.parse(readFileSync(path, "utf8"));
+		if (v && typeof v === "object" && !Array.isArray(v)) return v as ConfigLayer;
+		reason = "not a JSON object";
+	} catch (err) {
+		reason = err instanceof SyntaxError ? "not valid JSON" : ((err as NodeJS.ErrnoException).code ?? "unreadable");
+	}
+	throw new Error(
+		`the config file ${path} exists but can't be used (${reason}). Nothing was changed. Restore it from a copy, or move it away to start a first install.`
+	);
 }

@@ -77,6 +77,7 @@ const READ_SET = (over: Record<string, unknown> = {}) => ({
 
 const SNAPSHOT = {
 	takenAt: iso(T0),
+	format: 1,
 	kinds: { labels: [] },
 	issueState: {},
 	orgSecretAccess: { actions: [], dependabot: [], variables: [] }
@@ -1764,7 +1765,7 @@ describe("the batched reservations (design #291 §3c)", () => {
 			items: [{ owner: "example-org", repo: "repo" }]
 		});
 		// The approve's destruction-set read writes a PC-labelled halt on an UNRELATED
-		// chain: the section's scrub-wide PC check voids (the code was already spent).
+		// chain: the section's scrub-wide PC check voids (before the code is checked).
 		(h.github.destructionSet as ReturnType<typeof vi.fn>).mockImplementation(async () => {
 			const state = h.readState();
 			h.store.write({
@@ -1981,9 +1982,8 @@ describe("the batched reservations (design #291 §3c)", () => {
 			h2.call({ action: "batch_approve", reservationId: reservationId2, otp: "123456", session: "sess-1", scrubToken: "tok-1" })
 		).rejects.toThrow(/the chain at example-org\/repo is halted: a mid-approve halt — nothing is approved/);
 		expect(h2.readState().reservation).toBeNull(); // voided by the section's re-check
-		// The code was spent before the section ran (the spend precedes the section), and
-		// the void does not refund it — the design's spend-then-void semantics.
-		expect((h2.gate.authorizeOnce as ReturnType<typeof vi.fn>).mock.calls.length).toBe(gateCalls2 + 1);
+		// The section checks the halt before the code, so no code is used.
+		expect((h2.gate.authorizeOnce as ReturnType<typeof vi.fn>).mock.calls.length).toBe(gateCalls2);
 	});
 
 	it("a batch reserve against a chain past moved-out refuses; open and snapshotted may batch (SF3)", async () => {

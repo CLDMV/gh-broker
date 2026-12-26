@@ -27,25 +27,19 @@ import type { Stats } from "node:fs";
 import type { OtpConfig, SecretsConfig } from "../types.ts";
 import { emptyState, validState, type OtpState, type StateReading } from "../otp/state.ts";
 import { OTP_DEFAULTS } from "../otp/policy.ts";
+import { statSignature, writeFileAtomic, type AtomicWriteIo } from "../write-all.ts";
+import { withLock, type LockHandle } from "../lock.ts";
+
+export { writeFileAtomic, type AtomicWriteIo };
 import { base32Encode } from "../otp/totp.ts";
 import { newSeed, otpauthUri as libOtpauthUri } from "@cldmv/lib-otp";
 // The QR renderer is on its own subpath so the daemon, which imports the main entry, never
 // loads qrcode (CommonJS) — see #208. Only this CLI imports it.
 import { renderQr as libRenderQr, type RenderQrOpts } from "@cldmv/lib-otp/qr";
-import {
-	readFileSync,
-	openSync,
-	writeSync,
-	fsyncSync,
-	closeSync,
-	renameSync,
-	rmSync,
-	fchmodSync,
-	fchownSync,
-	statSync,
-	constants
-} from "node:fs";
-import { dirname, join, basename } from "node:path";
+import { readFileSync, realpathSync, statSync } from "node:fs";
+import { basename, dirname, join } from "node:path";
+
+export { appendFileOwned } from "../append-owned.ts";
 
 export {
 	DEFAULT_MAX_FAILURES,
@@ -59,7 +53,10 @@ export {
 	formatStatus,
 	personOf,
 	secondsUntilFreshCode,
+	loweredStep,
+	scrubHalf,
 	spendRecentCodes,
+	spentAhead,
 	userOf,
 	validState,
 	validUser,
@@ -167,6 +164,14 @@ export function seedExists({
 	return Boolean(existingFile[name]) || credFileExists(name);
 }
 
+/** Thrown by {@link storeSeed} when the new seed is already stored and a later step failed. */
+export class SeedStoredError extends Error {
+	constructor(cause: unknown) {
+		super((cause as Error).message, { cause });
+		this.name = "SeedStoredError";
+	}
+}
+
 /** The effects {@link storeSeed} needs. */
 export interface SeedIo {
 	writeSecretsFile: (path: string, secrets: Record<string, string>) => void;
@@ -207,12 +212,18 @@ export function storeSeed({
 	// so a leftover side file from an earlier failure is removed first.
 	const credFile = join(paths.credsDir, `${name}.cred`);
 	const next = `${credFile}.new`;
+	// Listed before anything changes: a folder that can't be listed stops here, with the old seed still in place.
+	const names = new Set(io.listCreds(paths.credsDir));
+	names.add(name);
 	io.removeFile(next);
 	io.encrypt(name, seed, next);
 	io.rename(next, credFile);
-	const names = new Set(io.listCreds(paths.credsDir));
-	names.add(name);
-	io.writeDropin([...names].sort(), paths.credsDir);
+	// From here on the new seed is the stored one, so a failure is told as that.
+	try {
+		io.writeDropin([...names].sort(), paths.credsDir);
+	} catch (err) {
+		throw new SeedStoredError(err);
+	}
 	return "systemd-creds";
 }
 
@@ -238,81 +249,35 @@ export function readState(path: string, read: (path: string, encoding: "utf8") =
 	return { status: "corrupt", state: emptyState() };
 }
 
-/** Injectable effects of {@link writeFileAtomic}. */
-export interface AtomicWriteIo {
-	fchown?: (fd: number, uid: number, gid: number) => void;
-	random?: (size: number) => Buffer;
-	beforeRename?: () => void;
-	/**
-	 * fsync the containing folder after the rename, so the rename itself is durable —
-	 * temp → fsync → rename → fsync the folder, the same discipline the stores use.
-	 * Default false (the OTP state file's writer keeps today's shape).
-	 */
-	syncDir?: boolean;
-}
-
-/**
- * Write a file atomically: a temp file in the same directory, fsync, rename; the given mode,
- * chowned to uid:gid. The directory can belong to someone else (an agent user's home), so the
- * temp file has a random name and is opened with O_EXCL|O_NOFOLLOW (never an existing file or a
- * planted symlink), and the mode and owner are set on the open descriptor, not the path. The
- * rename replaces a symlink at `path` rather than following it. `beforeRename`, when given, runs
- * just before the rename and can throw to abandon the write. `fchown` (it needs root) and
- * `random` are injectable for tests.
- */
-export function writeFileAtomic(
-	path: string,
-	text: string,
-	{ uid, gid, mode = 0o600 }: { uid: number; gid: number; mode?: number },
-	{ fchown = fchownSync, random = randomBytes, beforeRename, syncDir = false }: AtomicWriteIo = {}
-): void {
-	const tmp = join(dirname(path), `.${basename(path)}.${random(8).toString("hex")}.tmp`);
-	const fd = openSync(tmp, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW, 0o600);
-	try {
-		try {
-			fchmodSync(fd, mode);
-			fchown(fd, uid, gid);
-			writeSync(fd, text);
-			fsyncSync(fd);
-		} finally {
-			closeSync(fd);
-		}
-		beforeRename?.();
-		renameSync(tmp, path);
-		if (syncDir) syncDirSync(dirname(path));
-	} catch (err) {
-		rmSync(tmp, { force: true });
-		throw err;
-	}
-}
-
-/** fsync the directory so the rename itself is durable. Best-effort, like the stores'. */
-function syncDirSync(dir: string): void {
-	try {
-		const fd = openSync(dir, "r");
-		try {
-			fsyncSync(fd);
-		} finally {
-			closeSync(fd);
-		}
-	} catch {
-		/* the file itself is already synced and renamed into place */
-	}
-}
-
 /** Write the state file atomically as 0600, chowned to the service user. */
 export function writeStateAtomic(path: string, state: OtpState, owner: { uid: number; gid: number }, io?: AtomicWriteIo): void {
-	writeFileAtomic(path, JSON.stringify(state, null, "\t") + "\n", { ...owner, mode: 0o600 }, io);
+	// The temp file lies in the real folder of the state file, so `..` behind a linked folder can't put it in
+	// another one. A link as the last part is not followed: the state folder belongs to the service user.
+	// A folder that can't be worked out stops the write; the text is never used instead.
+	// basename drops a trailing slash, which would write a file the path doesn't name.
+	if (path.endsWith("/")) throw new Error(`${path} doesn't name a file; it was not written.`);
+	const place = join(realpathSync.native(dirname(path)), basename(path));
+	writeFileAtomic(place, JSON.stringify(state, null, "\t") + "\n", { ...owner, mode: 0o600 }, io);
 }
 
 /** Identity of one version of a file on disk ("missing" when there is none); the daemon uses the same test. */
 export function fileSignature(path: string, stat: (path: string) => Pick<Stats, "ino" | "mtimeMs" | "size"> = statSync): string {
 	try {
 		const st = stat(path);
-		return `${st.ino}:${st.mtimeMs}:${st.size}`;
+		return statSignature(st);
 	} catch (err) {
 		if ((err as NodeJS.ErrnoException).code === "ENOENT") return "missing";
 		throw err;
+	}
+}
+
+/** A live process holds the state file's lock, and kept it for the whole wait. */
+export class StateBusy extends Error {
+	readonly path: string;
+	constructor(path: string) {
+		super(`the broker is writing ${path}; nothing was changed, run the command again`);
+		this.name = "StateBusy";
+		this.path = path;
 	}
 }
 
@@ -320,6 +285,11 @@ export function fileSignature(path: string, stat: (path: string) => Pick<Stats, 
 export interface StateStore {
 	read: (path: string) => StateReading;
 	write: (path: string, state: OtpState) => void;
+	/**
+	 * Run a read, a decision and a write with the state file's lock held, the one the daemon
+	 * takes around its own writes. Throws when a live holder keeps it for `wait` ms.
+	 */
+	exclusive: <T>(path: string, work: () => T) => T;
 }
 
 /**
@@ -333,14 +303,30 @@ export function stateStore(
 	{
 		read = readFileSync,
 		stat = statSync,
+		lockWait = 5000,
 		...io
 	}: {
 		read?: (path: string, encoding: "utf8") => string;
 		stat?: (path: string) => Pick<Stats, "ino" | "mtimeMs" | "size">;
+		/** How long a command waits for the daemon's lock, in ms. */
+		lockWait?: number;
 	} & AtomicWriteIo = {}
 ): StateStore {
 	const seen = new Map<string, string>();
+	let lock: LockHandle | undefined;
 	return {
+		exclusive<T>(path: string, work: () => T): T {
+			const r = withLock(path, lockWait, (held) => {
+				lock = held;
+				try {
+					return work();
+				} finally {
+					lock = undefined;
+				}
+			});
+			if (r.busy) throw new StateBusy(path);
+			return r.value;
+		},
 		read(path: string): StateReading {
 			seen.set(path, fileSignature(path, stat)); // before reading: a change in between fails the write, which is the safe side
 			return readState(path, read);
@@ -348,6 +334,8 @@ export function stateStore(
 		write(path: string, state: OtpState): void {
 			const expected = seen.get(path);
 			const beforeRename = (): void => {
+				// A command that slept past the lock's age and lost it must not write over the new holder.
+				if (lock?.held && !lock.still()) throw new Error(`the lock on ${path} was lost; nothing was changed, run the command again`);
 				if (fileSignature(path, stat) !== expected)
 					throw new Error(`${path} changed while this command ran (the broker wrote to it); nothing was changed, run the command again`);
 			};

@@ -32,7 +32,7 @@
  * --non-interactive for a single unattended command. See --help and
  * docs/deploy-architecture.md.
  */
-import { readFileSync, readdirSync, existsSync } from "node:fs";
+import { readFileSync, existsSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { dirname, join } from "node:path";
 import {
@@ -54,18 +54,30 @@ import {
 	writeConfigFile,
 	ensureAgentGroup,
 	trySystemdCredDecrypt,
-	systemdCredsEncrypt,
+	uidOf,
+	gidOf,
+	systemdCredsReplace,
 	ensureCredsDir,
 	writeCredsDropin,
 	removeCredsDropin,
 	ensureDropDir
 } from "./system.ts";
 import { promptLine, promptHidden, confirm, choose } from "./prompt.ts";
-import { buildConfig, readOperatorConfig, secretsBlock, planNpm, type ConfigLayer, type DeployConfig } from "./config-merge.ts";
+import {
+	buildConfig,
+	readDeployedConfig,
+	readOperatorConfig,
+	secretsBlock,
+	planNpm,
+	type ConfigLayer,
+	type DeployConfig
+} from "./config-merge.ts";
 import {
 	writeSecretsFile,
 	readSecretsFile,
 	removeSecretsFile,
+	SecretsFileError,
+	secretsAdvice,
 	referencedCredNames,
 	optionalCredNames,
 	detectSecretsProvider
@@ -74,6 +86,10 @@ import { parseArgs, envSecretKey, type InstallArgs } from "./install-args.ts";
 import { SCRUB_ENTRY, generateSeed, seedCredName, seedExists, showSeed, writeFileAtomic } from "./otp.ts";
 import { scrubSeedCredName } from "./otp-cli.ts";
 import { credentialPlan } from "./credentials.ts";
+import { isThere, listIfThere } from "./exists.ts";
+import { installPlaces, type InstallPlaces } from "./places.ts";
+import { planInstallSecretsPath, secretsPathInForce } from "./secrets-path.ts";
+import { removeLeftoverTemps, syncDirSync } from "../write-all.ts";
 import { createNpmToken } from "./npm-setup.ts";
 import { hostname } from "node:os";
 import {
@@ -110,6 +126,23 @@ function readJson(path: string): any {
 		return JSON.parse(readFileSync(path, "utf8"));
 	} catch {
 		return null;
+	}
+}
+
+/**
+ * The plaintext secrets file ({} if none). One that is there but can't be used stops the install,
+ * with advice that depends on the backend in the deployed config and on which needed credentials
+ * already have a `.cred` file.
+ */
+function readExistingSecrets(path: string, config: ConfigLayer, credsDir: string, backend: string | undefined): Record<string, string> {
+	try {
+		return readSecretsFile(path);
+	} catch (err) {
+		if (!(err instanceof SecretsFileError)) throw err;
+		const optional = new Set(optionalCredNames(config));
+		const missing = referencedCredNames(config).filter((n) => !optional.has(n) && !isThere(join(credsDir, `${n}.cred`)));
+		const advice = secretsAdvice({ backend: backend === "file" ? "file" : "systemd-creds", reason: err.reason, missing });
+		return die(`${err.base} ${advice}`);
 	}
 }
 
@@ -246,7 +279,7 @@ async function runInstall(argv: string[]): Promise<void> {
 	// The MCP entries run the global CLI; writing them without the binary would leave every agent
 	// a config that can't start its bridge. Refused here, before anything is created or deployed
 	// (--no-mcp-config writes no entries, so it needs neither).
-	if (!opts.noMcpConfig && !existsSync(CLI_PATH))
+	if (!opts.noMcpConfig && !isThere(CLI_PATH))
 		die(`the MCP entries would run ${CLI_PATH} connect, but it is not there. Get one with: ${NPM_INSTALL_COMMAND}`);
 
 	// --- agent users ---
@@ -256,7 +289,7 @@ async function runInstall(argv: string[]): Promise<void> {
 	// admin running sudo, and an agent must be a plain user without it.
 	step("agent users");
 	const groupFile = "/etc/group";
-	const groups = parseGroups(existsSync(groupFile) ? readFileSync(groupFile, "utf8") : "");
+	const groups = parseGroups(isThere(groupFile) ? readFileSync(groupFile, "utf8") : "");
 	const registered = registeredAgents(groups);
 	const migration = migrationPlan(groups, registered);
 	for (const name of migration.skipped) log(`  skipping ${LEGACY_CLIENTS_GROUP} member "${name}": not a valid agent user name`);
@@ -302,18 +335,25 @@ async function runInstall(argv: string[]): Promise<void> {
 			`  warning: this package is installed under an nvm Node version folder; that copy breaks when Node is upgraded. Reinstall it globally: ${NPM_INSTALL_COMMAND}`
 		);
 	// Only reachable with the MCP config skipped: otherwise the prerequisites step already died.
-	else if (where === "checkout" && opts.noMcpConfig && !existsSync(CLI_PATH))
+	else if (where === "checkout" && opts.noMcpConfig && !isThere(CLI_PATH))
 		log(`  note: no global gh-broker command found. Get one with: ${NPM_INSTALL_COMMAND}`);
 
 	// --- the built daemon ---
 	// The package ships dist/ prebuilt. A checkout builds it with the command itself
 	// (npm run build), or deploy/install.sh builds both as the checkout's owner.
-	if (!existsSync(DIST_ENTRY)) die(`${DIST_ENTRY} is missing: run npm run build first, or use sudo ./deploy/install.sh from a checkout`);
+	if (!isThere(DIST_ENTRY)) die(`${DIST_ENTRY} is missing: run npm run build first, or use sudo ./deploy/install.sh from a checkout`);
 
 	// --- resolve deployed paths from the daemon itself (one resolver, no drift) ---
 	const paths = JSON.parse(run(currentNodeBin(), [DIST_ENTRY, "--print-paths"]).stdout);
 	const configDir = dirname(paths.config);
 	log(`  config:  ${paths.config}`);
+	// The path in force is the deployed config's own, read directly: --print-paths falls back to the
+	// default when the config doesn't pass the loader.
+	try {
+		paths.secrets = secretsPathInForce(readDeployedConfig(paths.config), paths.secrets, paths.config);
+	} catch (err) {
+		die((err as Error).message);
+	}
 	log(`  secrets: ${paths.secrets}`);
 
 	// --- users, groups, dirs, the broker's own node ---
@@ -332,12 +372,58 @@ async function runInstall(argv: string[]): Promise<void> {
 	step("config (example + deployed + --config + flags)");
 	const example = readJson(join(REPO, "config.example.json"));
 	if (!example) die("config.example.json missing or invalid");
-	const current = readJson(paths.config); // null on first install
+	// Both files the install replaces are checked first, before a seed is made or a token is asked for:
+	// a link that points nowhere, or sits in a folder others can write to, and a file that can't be used.
+	// The places are worked out here, once. Every later write, and the look for leftover temp files, uses them; the reads open the
+	// configured path, and the write compares that with its place before it renames.
+	let places: InstallPlaces;
+	try {
+		places = installPlaces(paths);
+	} catch (err) {
+		return die((err as Error).message);
+	}
+	const { config: configPlace } = places;
+	let { secrets: secretsPlace, secretsFolderMissing } = places;
+	let current: ConfigLayer | null;
+	try {
+		current = readDeployedConfig(paths.config); // null on first install
+	} catch (err) {
+		die((err as Error).message);
+	}
+	const credsDir = join(configDir, "creds"); // systemd-creds location
+	let existingFile = readExistingSecrets(paths.secrets, current ?? example, credsDir, current?.secrets?.provider);
 	let merged: DeployConfig;
 	try {
 		const built = await buildConfig({ example, current, file: operatorFile, opts, nonInteractive: opts.nonInteractive, ask: promptLine });
 		merged = built.config;
 		for (const n of built.notes) log(`  ${n}`);
+	} catch (err) {
+		die((err as Error).message);
+	}
+	// --secrets-path (or secrets.path in a --config file): the file is written where the new config
+	// says, whole, and a file already there is read first.
+	const svcUid = uidOf(SVC_USER);
+	const svcGid = gidOf(SVC_GROUP);
+	let oldFileNotes: () => string[] = () => [];
+	try {
+		const planned = planInstallSecretsPath({
+			current,
+			merged,
+			printed: paths.secrets,
+			configPath: paths.config,
+			readExisting: (file) => readExistingSecrets(file, merged, credsDir, current?.secrets?.provider),
+			// Only asked for a path that isn't new: the path in force, whose place was worked out above.
+			placeOf: () => secretsPlace,
+			service: { ...(svcUid !== undefined ? { uid: svcUid } : {}), ...(svcGid !== undefined ? { gid: svcGid } : {}) }
+		});
+		oldFileNotes = planned.after;
+		if (planned.path !== paths.secrets) {
+			log(`  secrets: ${planned.path}`);
+			secretsFolderMissing = undefined; // it was about the old path; the new one's folder is checked above
+		}
+		paths.secrets = planned.path;
+		secretsPlace = planned.place;
+		existingFile = planned.existingFile;
 	} catch (err) {
 		die((err as Error).message);
 	}
@@ -373,8 +459,6 @@ async function runInstall(argv: string[]): Promise<void> {
 	step("secrets");
 	const needed = referencedCredNames(merged);
 	const optional = new Set(optionalCredNames(merged));
-	const existingFile = readSecretsFile(paths.secrets); // {} if none
-	const credsDir = join(configDir, "creds"); // systemd-creds location
 	const priorProvider = merged.secrets?.provider ?? "systemd-creds";
 	let provider = opts.provider;
 	if (!provider) {
@@ -382,11 +466,12 @@ async function runInstall(argv: string[]): Promise<void> {
 		// first install (or an ambiguous one) falls through to the prompt.
 		let credNames: string[] = [];
 		try {
-			credNames = readdirSync(credsDir)
+			// No creds folder yet means nothing is encrypted on disk.
+			credNames = listIfThere(credsDir)
 				.filter((f) => f.endsWith(".cred"))
 				.map((f) => f.slice(0, -".cred".length));
-		} catch {
-			// no creds dir yet — nothing encrypted on disk
+		} catch (err) {
+			die((err as Error).message);
 		}
 		const detected = detectSecretsProvider({
 			configured: current?.secrets?.provider,
@@ -411,6 +496,7 @@ async function runInstall(argv: string[]): Promise<void> {
 				);
 	}
 	log(`  backend: ${provider}`);
+	if (provider === "file" && secretsFolderMissing) die(secretsFolderMissing.message);
 	try {
 		merged.secrets = secretsBlock(provider, merged.secrets);
 	} catch (err) {
@@ -431,7 +517,7 @@ async function runInstall(argv: string[]): Promise<void> {
 	let generatedSeed: string | undefined;
 	if (seedName) {
 		const supplied = opts.cliSecrets[seedName] || importTokens?.[seedName] || process.env[envSecretKey(seedName)];
-		const stored = seedExists({ name: seedName, existingFile, credFileExists: (n) => existsSync(join(credsDir, `${n}.cred`)) });
+		const stored = seedExists({ name: seedName, existingFile, credFileExists: (n) => isThere(join(credsDir, `${n}.cred`)) });
 		if (!supplied && !stored) generatedSeed = generateSeed();
 	}
 	if (generatedSeed) {
@@ -448,7 +534,7 @@ async function runInstall(argv: string[]): Promise<void> {
 	let generatedScrubSeed: string | undefined;
 	if (scrubSeedName) {
 		const supplied = opts.cliSecrets[scrubSeedName] || importTokens?.[scrubSeedName] || process.env[envSecretKey(scrubSeedName)];
-		const stored = seedExists({ name: scrubSeedName, existingFile, credFileExists: (n) => existsSync(join(credsDir, `${n}.cred`)) });
+		const stored = seedExists({ name: scrubSeedName, existingFile, credFileExists: (n) => isThere(join(credsDir, `${n}.cred`)) });
 		if (!supplied && !stored) generatedScrubSeed = generateSeed();
 	}
 	if (generatedScrubSeed) {
@@ -501,24 +587,29 @@ async function runInstall(argv: string[]): Promise<void> {
 		if (provider === "systemd-creds") {
 			ensureCredsDir(configDir, SVC_GROUP);
 			const stored = await plan.storeSystemd({
-				exists: (name) => existsSync(join(credsDir, `${name}.cred`)),
-				encrypt: (name, value) => systemdCredsEncrypt(name, value, join(credsDir, `${name}.cred`))
+				exists: (name) => isThere(join(credsDir, `${name}.cred`)),
+				encrypt: (name, value) => systemdCredsReplace(name, value, join(credsDir, `${name}.cred`))
 			});
+			// The renamed .cred files must survive a power cut before the plaintext file goes.
+			const failed = syncDirSync(credsDir);
+			if (failed) log(`  ${failed}`);
 			writeCredsDropin(stored, credsDir);
 			// Now that creds are encrypted, a plaintext secrets file from a previous
 			// `file` install must not linger — it would defeat "encrypted at rest".
+			// A crashed write leaves temp files with tokens beside the file; they go even when it isn't there.
+			if (secretsPlace !== undefined) removeLeftoverTemps(paths.secrets, 0, secretsPlace); // a folder that is gone has none
 			if (existsSync(paths.secrets)) {
 				removeSecretsFile(paths.secrets);
 				log(`  removed plaintext secrets file (now using systemd-creds)`);
 			}
 		} else {
-			writeSecretsFile(paths.secrets, await plan.storeFile(), { gid: requireGid(SVC_GROUP) });
+			writeSecretsFile(paths.secrets, await plan.storeFile(), { gid: requireGid(SVC_GROUP) }, { place: secretsPlace! });
 			removeCredsDropin(); // no systemd-creds delivery under the file provider
 		}
 	} catch (err) {
 		die((err as Error).message);
 	}
-	writeConfigFile(paths.config, merged, SVC_GROUP);
+	writeConfigFile(paths.config, merged, SVC_GROUP, { place: configPlace });
 
 	// --- validate with the real loader before deploying ---
 	step("validate config");
@@ -534,7 +625,11 @@ async function runInstall(argv: string[]): Promise<void> {
 	deployDist(DIST, APP_DIR, SVC_USER, SVC_GROUP);
 	// `gh-broker otp status` / `agent list` compare it with the package. /opt/gh-broker belongs to
 	// the service user, so root writes it without following anything planted there.
-	writeFileAtomic(join(APP_DIR, "version"), `${readJson(join(REPO, "package.json"))?.version ?? ""}\n`, { uid: 0, gid: 0, mode: 0o644 });
+	writeFileAtomic(
+		join(APP_DIR, "version"),
+		`${(JSON.parse(readFileSync(join(REPO, "package.json"), "utf8")) as { version?: string }).version ?? ""}\n`,
+		{ uid: 0, gid: 0, mode: 0o644 }
+	);
 	restartService();
 	log(`  service: ${serviceActive()}`);
 
@@ -549,4 +644,6 @@ async function runInstall(argv: string[]): Promise<void> {
 	log(
 		`\n✅ gh-broker installed. Manage agents with: sudo gh-broker agent add|remove|list|sync|reconnect, OTP with: sudo gh-broker otp status|unlock|rotate`
 	);
+	// Last, and only after a run that finished without an error: the old path, looked at once the new file is final.
+	for (const note of oldFileNotes()) log(`  ${note}`);
 }

@@ -20,7 +20,6 @@ import {
 	chmodSync,
 	chownSync,
 	lstatSync,
-	writeFileSync,
 	cpSync,
 	rmSync,
 	renameSync,
@@ -34,6 +33,7 @@ import {
 } from "node:fs";
 import { join, dirname } from "node:path";
 import { NODE_PATH } from "./agents.ts";
+import { fsyncPath, writeFileFollowingLink, type FollowIo } from "../write-all.ts";
 import { copyRuntimeDeps, runtimeDepDirs } from "./runtime-deps.ts";
 
 /** The directory the broker's node (NODE_PATH) lives in: root:root 0755, never service-user-owned. */
@@ -59,8 +59,19 @@ export function isRoot(): boolean {
 	return typeof process.getuid === "function" && process.getuid() === 0;
 }
 
+/**
+ * The user's `getent passwd` line, where only exit code 2 (not found) means there is no such user. Any other
+ * failure is thrown: a user that can't be looked up may well exist.
+ */
+export function passwdEntry(name: string): string | undefined {
+	const r = run("getent", ["passwd", name], { allowFail: true });
+	if (r.status === 0) return r.stdout;
+	if (r.status === 2) return undefined;
+	const how = r.status === null ? `was stopped by ${r.signal}` : `exited ${r.status}`;
+	throw new Error(`could not look up the user "${name}" (getent passwd ${how})`);
+}
 export function userExists(name: string): boolean {
-	return run("id", [name], { allowFail: true, stdio: "ignore" }).status === 0;
+	return passwdEntry(name) !== undefined;
 }
 export function groupExists(name: string): boolean {
 	return run("getent", ["group", name], { allowFail: true }).status === 0;
@@ -164,24 +175,55 @@ export function systemdCredsEncrypt(name: string, plaintext: string, credFile: s
 	chownSync(credFile, 0, 0);
 }
 
+/**
+ * Encrypt a token into `<credFile>.new` and rename it over the `.cred`, so a failed encrypt
+ * leaves the old credential and the one in the drop-in whole. The folder is synced by the caller
+ * once all credentials are in place.
+ */
+export function systemdCredsReplace(name: string, plaintext: string, credFile: string): void {
+	const next = `${credFile}.new`;
+	rmSync(next, { force: true });
+	try {
+		systemdCredsEncrypt(name, plaintext, next);
+		fsyncPath(next); // on disk before it replaces the old one
+	} catch (err) {
+		rmSync(next, { force: true });
+		throw err;
+	}
+	renameSync(next, credFile);
+}
+
 /** Ensure the creds dir exists (0750 root:group) for the systemd-creds provider. */
 export function ensureCredsDir(configDir: string, svcGroup: string): void {
 	mkdirp(join(configDir, "creds"), 0o750, 0, requireGid(svcGroup));
 }
 
-/** Write a unit drop-in with LoadCredentialEncrypted lines for the given creds, and reload. */
+/**
+ * Write a unit drop-in with LoadCredentialEncrypted lines for the given creds, and reload. It is written
+ * as a whole (a temp file, then a rename), as the config is, so a failed write leaves the old drop-in.
+ */
 export function writeCredsDropin(names: string[], credsDir: string, unitName = "gh-broker.service"): void {
 	const dir = `/etc/systemd/system/${unitName}.d`;
 	mkdirp(dir, 0o755, 0, 0);
 	const lines = ["[Service]", ...names.map((n) => `LoadCredentialEncrypted=${n}:${join(credsDir, `${n}.cred`)}`), ""];
-	writeFileSync(join(dir, "creds.conf"), lines.join("\n"), { mode: 0o644 });
+	const file = join(dir, "creds.conf");
+	writeFileFollowingLink(file, lines.join("\n"), { mode: 0o644 }, { setting: "" });
 	run("systemctl", ["daemon-reload"]);
 }
 
 /** Remove the creds drop-in (used when switching to the file provider), and reload. */
 export function removeCredsDropin(unitName = "gh-broker.service"): void {
 	const f = `/etc/systemd/system/${unitName}.d/creds.conf`;
-	if (existsSync(f)) {
+	// existsSync says false for every error, so a "no" is checked: only a drop-in that doesn't exist is left.
+	let there: unknown = existsSync(f);
+	if (!there) {
+		try {
+			there = lstatSync(f);
+		} catch (err) {
+			if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
+		}
+	}
+	if (there) {
 		rmSync(f, { force: true });
 		run("systemctl", ["daemon-reload"]);
 	}
@@ -529,10 +571,17 @@ export function deployDist(srcDir: string, destDir: string, svcUser: string, svc
 	run("chown", ["-R", `${uid}:${gid}`, destDir]);
 }
 
-/** Write the token-free config, 0640 root:group. */
-export function writeConfigFile(path: string, obj: unknown, svcGroup: string): void {
+/**
+ * Write the token-free config, 0640 root:group, as a whole: a temp file, then a rename, so a
+ * failed write leaves the old config. A symlink at `path` is followed when its folder is root's.
+ * `io` (the `fchown`, which needs root) is injectable for tests.
+ */
+export function writeConfigFile(path: string, obj: unknown, svcGroup: string, io: FollowIo = {}): void {
 	const gid = requireGid(svcGroup);
-	writeFileSync(path, JSON.stringify(obj, null, "\t") + "\n", { mode: 0o640 });
-	chmodSync(path, 0o640);
-	chownSync(path, 0, gid);
+	writeFileFollowingLink(
+		path,
+		JSON.stringify(obj, null, "\t") + "\n",
+		{ uid: 0, gid, mode: 0o640 },
+		{ setting: "GH_BROKER_CONFIG", ...io }
+	);
 }

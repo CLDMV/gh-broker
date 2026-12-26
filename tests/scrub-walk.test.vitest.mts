@@ -769,7 +769,7 @@ describe("holding_delete", () => {
 		expect(order).toEqual(["archive", "delete"]); // the archive is written first (N4)
 		const chain = h.readState().scrubs!["scrub-1"]!.chains[0]!;
 		expect(chain.movedOut["node-3"]).toMatchObject({ resolution: "rebuilt" });
-		const archive = h.store.readArchive("example-org/repo")!;
+		const archive = h.store.readArchive("example-org/repo", { scrubId: "scrub-1", oldId: 11 })!;
 		if (!archive.issues[0]!.comments[0]) throw new Error(`PROBE: ${JSON.stringify(archive.issues[0])}`);
 		expect(archive.issues[0]).toMatchObject({ originalNumber: 3, title: "t", nodeId: "node-3" });
 		expect(archive.issues[0]!.comments[0]!.body).toBe("a comment");
@@ -779,18 +779,22 @@ describe("holding_delete", () => {
 		const h = harness(scrubFixture([chainFixture({ movedOut: { "node-3": { originalNumber: 3, resolution: "rebuilt-pending" } } })]));
 		// The node is gone from holding, but the archive already carries the original.
 		(h.github.issueNodeById as ReturnType<typeof vi.fn>).mockResolvedValue(undefined);
-		h.store.appendArchive("example-org/repo", {
-			originalNumber: 3,
-			nodeId: "node-3",
-			title: "t",
-			body: "b",
-			state: "open",
-			createdAt: null,
-			closedAt: null,
-			labels: [],
-			comments: [],
-			archivedAt: iso(T0)
-		});
+		h.store.appendArchive(
+			"example-org/repo",
+			{
+				originalNumber: 3,
+				nodeId: "node-3",
+				title: "t",
+				body: "b",
+				state: "open",
+				createdAt: null,
+				closedAt: null,
+				labels: [],
+				comments: [],
+				archivedAt: iso(T0)
+			},
+			{ scrubId: "scrub-1", oldId: 11 }
+		);
 		const out = (await h.call(actionArgs({ action: "holding_delete", node: "node-3" }))) as { recovered: boolean };
 		expect(out.recovered).toBe(true);
 		expect(h.readState().scrubs!["scrub-1"]!.chains[0]!.movedOut["node-3"]).toMatchObject({ resolution: "rebuilt" });
@@ -870,18 +874,22 @@ describe("relink", () => {
 
 	it("maps original numbers through the accepted offset", async () => {
 		const h = harness(shifted());
-		h.store.appendArchive("example-org/repo", {
-			originalNumber: 2,
-			nodeId: "node-2",
-			title: "t",
-			body: "b",
-			state: "closed",
-			createdAt: null,
-			closedAt: null,
-			labels: [],
-			comments: [],
-			archivedAt: iso(T0)
-		});
+		h.store.appendArchive(
+			"example-org/repo",
+			{
+				originalNumber: 2,
+				nodeId: "node-2",
+				title: "t",
+				body: "b",
+				state: "closed",
+				createdAt: null,
+				closedAt: null,
+				labels: [],
+				comments: [],
+				archivedAt: iso(T0)
+			},
+			{ scrubId: "scrub-1", oldId: 11 }
+		);
 		const out = (await h.call(actionArgs({ action: "relink", original: 2, field: "state" }))) as { landed: number };
 		expect(out.landed).toBe(3); // original 2 + offset 1
 		expect(h.github.setIssueState).toHaveBeenCalledWith("example-org/repo", 3, "closed"); // the archive's state
@@ -1631,7 +1639,7 @@ describe("the walk's claims and recovery", () => {
 		expect(spent).toHaveLength(1); // exactly one consumed the number
 		expect(refused).toHaveLength(1);
 		expect((refused[0] as PromiseRejectedResult).reason).toMatchObject({
-			message: expect.stringMatching(/already claimed by a/)
+			message: expect.stringMatching(/a issue_transfer_back is already in flight/)
 		});
 	});
 
@@ -1655,18 +1663,22 @@ describe("the walk's claims and recovery", () => {
 			chainFixture({ holding: ["node-1"], movedOut: { "node-1": { originalNumber: 1, resolution: "rebuilt-pending" } } })
 		]);
 		const h = harness(state);
-		h.store.appendArchive("example-org/repo", {
-			originalNumber: 1,
-			nodeId: "node-1",
-			title: "t",
-			body: "b",
-			state: "open",
-			createdAt: null,
-			closedAt: null,
-			labels: [],
-			comments: [],
-			archivedAt: iso(T0)
-		});
+		h.store.appendArchive(
+			"example-org/repo",
+			{
+				originalNumber: 1,
+				nodeId: "node-1",
+				title: "t",
+				body: "b",
+				state: "open",
+				createdAt: null,
+				closedAt: null,
+				labels: [],
+				comments: [],
+				archivedAt: iso(T0)
+			},
+			{ scrubId: "scrub-1", oldId: 11 }
+		);
 		(h.github.deleteIssue as ReturnType<typeof vi.fn>).mockRejectedValue(Object.assign(new Error("boom"), { status: 502 }));
 		// The pre-delete read succeeds; the re-read after the failed delete does not.
 		const nodeReads: Array<unknown> = [

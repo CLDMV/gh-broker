@@ -26,13 +26,12 @@
 import { describe, it, expect, vi, beforeEach, afterEach, afterAll } from "vitest";
 import { mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync } from "node:fs";
 import { join } from "node:path";
-import { mergeMarkerContent, ScrubService } from "../src/scrub/service.ts";
+import { ScrubService } from "../src/scrub/service.ts";
 import { ScrubStore, readScrubFile } from "../src/scrub/store.ts";
 import { hashToken } from "../src/scrub/reservations.ts";
 import { type ChainRecord, type ScrubState } from "../src/scrub/types.ts";
 import { scrubCommand, writeScrubFile, type ScrubDeps } from "../src/cli/scrub.ts";
 import { GraphqlNoDataError, type ScrubGithub } from "../src/scrub/github.ts";
-import type { HoldingMarker } from "../src/core/verbs/scrub/holding-lock.ts";
 
 const ROOT = join(process.cwd(), "tmp", "scrub-actions-tests");
 mkdirSync(ROOT, { recursive: true });
@@ -66,6 +65,7 @@ const READ_SET = (over: Record<string, unknown> = {}) => ({
 
 const SNAPSHOT = {
 	takenAt: iso(T0),
+	format: 1,
 	kinds: {
 		meta: {},
 		features: {},
@@ -2922,87 +2922,6 @@ it("the adoption halts when the live id is not the recorded new id", async () =>
 	expect(chain.newId).toBe(42); // the recorded id stands, never adopted over
 });
 
-describe("mergeMarkerContent (round-3 item 7)", () => {
-	it("keys chains by their id: a second cycle at the same name never inherits the old chain's terminal phase", () => {
-		const existing: HoldingMarker = {
-			scrubId: "scrub-1",
-			chains: [
-				{ repo: "example-org/repo", phase: "finished", id: 11 }, // the first cycle's chain
-				{ repo: "example-org/repo", phase: "open", id: 12 } // the second cycle's chain
-			]
-		};
-		const next: HoldingMarker = {
-			scrubId: "scrub-1",
-			chains: [
-				{ repo: "example-org/repo", phase: "open", id: 11 },
-				{ repo: "example-org/repo", phase: "moved-out", id: 12 }
-			]
-		};
-		const merged = mergeMarkerContent(existing, next);
-		// Chain 12's move to moved-out survives; chain 11 stays at its terminal finished —
-		// a name-keyed merge would have crossed the two entries.
-		expect(merged.chains).toEqual([
-			{ repo: "example-org/repo", phase: "finished", id: 11 },
-			{ repo: "example-org/repo", phase: "moved-out", id: 12 }
-		]);
-	});
-
-	it("an id shared by two chains (retire-then-continue) never lets the terminal phase bleed (round-4 R2)", () => {
-		// The retired chain is pre-delete: the lock stays held and the next cycle appends a
-		// chain with the SAME old id and name. The marker's #11 entry carries the retired
-		// chain's terminal aborted phase; the live chain's fresh entry is at a lower phase.
-		const existing: HoldingMarker = {
-			scrubId: "scrub-1",
-			chains: [{ repo: "example-org/repo", phase: "aborted", id: 11 }]
-		};
-		const next: HoldingMarker = {
-			scrubId: "scrub-1",
-			chains: [
-				{ repo: "example-org/repo", phase: "open", id: 11 }, // the live second cycle
-				{ repo: "example-org/repo", phase: "aborted", id: 11 } // the retired first cycle
-			]
-		};
-		// The id is ambiguous on both sides: no phase comes from the marker — the fresh
-		// store state stands for both entries.
-		expect(mergeMarkerContent(existing, next).chains).toEqual([
-			{ repo: "example-org/repo", phase: "open", id: 11 },
-			{ repo: "example-org/repo", phase: "aborted", id: 11 }
-		]);
-	});
-
-	it("duplicate legacy entries with the same name never match by name (round-4 R2)", () => {
-		// A pre-id marker carrying two same-named entries (a pruned chain's terminal phase
-		// beside a live one): the name is ambiguous on the marker side — no fallback match,
-		// the fresh phase stands.
-		const existing: HoldingMarker = {
-			scrubId: "scrub-1",
-			chains: [
-				{ repo: "example-org/repo", phase: "finished" }, // a pruned chain's terminal entry
-				{ repo: "example-org/repo", phase: "moved-out" } // the live chain's own entry
-			]
-		};
-		const next: HoldingMarker = {
-			scrubId: "scrub-1",
-			chains: [{ repo: "example-org/repo", phase: "created", id: 11 }]
-		};
-		expect(mergeMarkerContent(existing, next).chains).toEqual([{ repo: "example-org/repo", phase: "created", id: 11 }]);
-	});
-
-	it("a marker written before the ids existed merges by name when the name is unique", () => {
-		const existing: HoldingMarker = {
-			scrubId: "scrub-1",
-			chains: [{ repo: "example-org/repo", phase: "deleted" }] // a legacy entry, no id
-		};
-		const next: HoldingMarker = {
-			scrubId: "scrub-1",
-			chains: [{ repo: "example-org/repo", phase: "created", id: 11 }]
-		};
-		// The legacy entry is the only match for the one written chain; created ranks above
-		// deleted, so the newer phase stands.
-		expect(mergeMarkerContent(existing, next).chains).toEqual([{ repo: "example-org/repo", phase: "created", id: 11 }]);
-	});
-});
-
 describe("while a chain is halted (PC)", () => {
 	const haltedChain = (): ChainRecord =>
 		deletedChain({
@@ -3246,7 +3165,7 @@ describe("session_close", () => {
 		const pb = h.call(actionArgs({ action: "session_close" }));
 		for (let i = 0; i < 8; i++) h.call(actionArgs({ action: "session_status" })); // eight no-op sections queued
 		releaseIdentity(); // the consume finishes; the sections and the closes interleave
-		await expect(consume).resolves.toBeTruthy();
+		await expect(consume).rejects.toThrow(/closed or ran out while the call ran — nothing was spent/);
 		await expect(pa).resolves.toBeTruthy();
 		// Close A's stamp, captured before B's refused close (round-9 X16): the value is
 		// exactly the clock's at the close, proving it was written fresh (round-10 item 7).
@@ -3370,7 +3289,7 @@ describe("the marker writes under the store mutex (review item 7)", () => {
 		for (const put of puts) expect(put.content.chains).toEqual(marker.content.chains);
 	});
 
-	it("a 409 re-reads the sha and rebuilds from the store's current state", async () => {
+	it("a change that lands during a marker write is written next, with the current sha", async () => {
 		const h = harness(twoChains());
 		const initial = {
 			scrubId: "scrub-1",
@@ -3384,8 +3303,8 @@ describe("the marker writes under the store mutex (review item 7)", () => {
 		let seq = 1;
 		const puts: Array<{ content: typeof initial; sha: string | undefined }> = [];
 		(h.github.holdingMarker as ReturnType<typeof vi.fn>).mockImplementation(async () => ({ sha: marker.sha, content: marker.content }));
-		// A's PUT parks BEFORE the sha check, so the check sees the marker as B left it: the
-		// write conflicts, and the rebuild that follows must land the current state.
+		// A's PUT parks; B's phase change lands in the store meanwhile. B doesn't write past A:
+		// the run in progress picks B's change up.
 		let releaseAPut!: () => void;
 		const aPutParked = new Promise<void>((resolve) => {
 			releaseAPut = resolve;
@@ -3415,14 +3334,10 @@ describe("the marker writes under the store mutex (review item 7)", () => {
 		});
 		await releaseB({ count: 0 });
 		await pb;
-		expect(marker.content.chains).toEqual([
-			{ repo: "example-org/repo", phase: "moved-out", id: 11 },
-			{ repo: "example-org/other", phase: "moved-out", id: 12 }
-		]);
 		releaseAPut();
 		await pa;
-		// The rebuilt write landed with the CURRENT sha (the fresh one, not the stale m0 the
-		// first attempt carried) and both moves — the stale content never overwrote B's phase.
+		// The second write carries the CURRENT sha (the one A's write left, not the stale m0)
+		// and both moves.
 		const last = puts.at(-1)!;
 		expect(last.sha).toBe("m1");
 		expect(last.content.chains).toEqual([

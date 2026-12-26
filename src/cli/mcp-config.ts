@@ -36,7 +36,9 @@ import {
 	type Dirent
 } from "node:fs";
 import { basename } from "node:path";
+import { printWarning } from "../warn.ts";
 import { absoluteFolders } from "./config-merge.ts";
+import { listIfThere } from "./exists.ts";
 import { agentGroup, CLI_PATH, NODE_PATH, socketPath, type UserInfo } from "./agents.ts";
 import type { ConfigLayer } from "./config-merge.ts";
 
@@ -334,17 +336,24 @@ export function mcpFileStatus(
 /**
  * The folders in `home` that may be Claude config folders: `.claude*` entries that are real
  * directories (a symlink is skipped; readdir's entry types don't follow it). Whether one holds a
- * `.claude.json` is decided when it's opened, through pinFolder.
+ * `.claude.json` is decided when it's opened, through pinFolder. A home that doesn't exist has
+ * none; one that can't be listed is reported through `warn` (default: stderr).
  */
 export function scanConfigFolders(
 	home: string,
-	{ readdir = readdirSync }: { readdir?: (path: string, options: { withFileTypes: true }) => Dirent[] } = {}
+	{
+		readdir = readdirSync,
+		warn = printWarning
+	}: { readdir?: (path: string, options: { withFileTypes: true }) => Dirent[]; warn?: (message: string) => void } = {}
 ): string[] {
 	let entries: Dirent[];
 	try {
-		entries = readdir(home, { withFileTypes: true });
-	} catch {
-		return []; // no home directory, or root can't list it: only ~/.claude.json is tried
+		entries = listIfThere(home, (dir) => readdir(dir, { withFileTypes: true }));
+	} catch (err) {
+		// Only ~/.claude.json is tried then.
+		const code = (err as NodeJS.ErrnoException).code;
+		warn(`could not list ${home} (${code ?? "error"}), so any other Claude config folders in it are left out`);
+		return [];
 	}
 	return entries
 		.filter((e) => e.isDirectory() && e.name.startsWith(".claude"))
@@ -355,15 +364,18 @@ export function scanConfigFolders(
 /**
  * The absolute `CLAUDE_CONFIG_DIR` of every `claude` process `uid` is running, read from `proc`.
  * Only root can read another user's environ, which is the case here. The values come from the
- * agent, so pinFolder checks each one before anything is read there.
+ * agent, so pinFolder checks each one before anything is read there. A `proc` or process that is
+ * gone is passed over; any other failed look is reported once through `warn` (default: stderr).
  */
 export function sessionConfigFolders(
 	uid: number,
 	{
 		proc = "/proc",
-		fs = { readdirSync, statSync, readHead }
+		fs = { readdirSync, statSync, readHead },
+		warn = printWarning
 	}: {
 		proc?: string;
+		warn?: (message: string) => void;
 		fs?: {
 			readdirSync: (path: string) => string[];
 			statSync: (path: string) => { uid: number };
@@ -372,10 +384,21 @@ export function sessionConfigFolders(
 	} = {}
 ): string[] {
 	const found = new Set<string>();
+	// The first failure that isn't "gone", as "<path> (<code>)".
+	let failed: string | undefined;
+	const note = (path: string, err: unknown): void => {
+		const code = (err as NodeJS.ErrnoException).code;
+		if (code !== "ENOENT" && code !== "ESRCH") failed ??= `${path} (${code ?? "error"})`;
+	};
+	const report = (): void => {
+		if (failed) warn(`could not look at ${failed}, so Claude config folders of running sessions of uid ${uid} may be left out`);
+	};
 	let pids: string[];
 	try {
-		pids = fs.readdirSync(proc).filter((n) => /^\d+$/.test(n));
-	} catch {
+		pids = listIfThere(proc, fs.readdirSync).filter((n) => /^\d+$/.test(n));
+	} catch (err) {
+		note(proc, err);
+		report();
 		return [];
 	}
 	for (const pid of pids) {
@@ -389,10 +412,11 @@ export function sessionConfigFolders(
 				?.slice("CLAUDE_CONFIG_DIR=".length)
 				.replace(/\/+$/, "");
 			if (value?.startsWith("/")) found.add(value);
-		} catch {
-			// the process exited while being read
+		} catch (err) {
+			note(`${proc}/${pid}`, err); // silent when the process exited while being read
 		}
 	}
+	report();
 	return [...found].sort();
 }
 

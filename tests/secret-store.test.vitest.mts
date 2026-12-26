@@ -25,9 +25,8 @@ vi.mock("node:fs", () => ({
 	chownSync: vi.fn()
 }));
 
-import { readFileSync, existsSync, writeFileSync, rmSync, chmodSync, chownSync } from "node:fs";
+import { readFileSync, existsSync, writeFileSync, rmSync } from "node:fs";
 import {
-	writeSecretsFile,
 	readSecretsFile,
 	removeSecretsFile,
 	referencedCredNames,
@@ -40,30 +39,6 @@ const mockExists = vi.mocked(existsSync);
 const mockWrite = vi.mocked(writeFileSync);
 const mockRm = vi.mocked(rmSync);
 
-describe("writeSecretsFile", () => {
-	beforeEach(() => {
-		vi.mocked(writeFileSync).mockReset();
-		vi.mocked(chmodSync).mockReset();
-		vi.mocked(chownSync).mockReset();
-	});
-
-	it("writes tab-indented JSON at 0640 and chowns to root:<gid> when a gid is given", () => {
-		writeSecretsFile("/etc/s.json", { a: "tok" }, { gid: 42 });
-		expect(writeFileSync).toHaveBeenCalledWith("/etc/s.json", '{\n\t"a": "tok"\n}\n', { mode: 0o640 });
-		expect(chmodSync).toHaveBeenCalledWith("/etc/s.json", 0o640);
-		expect(chownSync).toHaveBeenCalledWith("/etc/s.json", 0, 42);
-	});
-
-	it("honours a custom uid/mode, and skips chown without a gid (including no options at all)", () => {
-		writeSecretsFile("/etc/s.json", {}, { uid: 7, gid: 9, mode: 0o600 });
-		expect(chmodSync).toHaveBeenCalledWith("/etc/s.json", 0o600);
-		expect(chownSync).toHaveBeenCalledWith("/etc/s.json", 7, 9);
-		vi.mocked(chownSync).mockClear();
-		writeSecretsFile("/etc/s.json", {});
-		expect(chownSync).not.toHaveBeenCalled();
-	});
-});
-
 describe("readSecretsFile", () => {
 	beforeEach(() => mockRead.mockReset());
 
@@ -73,16 +48,17 @@ describe("readSecretsFile", () => {
 	});
 
 	it("returns {} when the file is absent", () => {
-		mockExists.mockReturnValueOnce(false);
+		mockRead.mockImplementationOnce(() => {
+			throw Object.assign(new Error("ENOENT"), { code: "ENOENT" });
+		});
 		expect(readSecretsFile("/x")).toEqual({});
-		expect(mockRead).not.toHaveBeenCalled();
 	});
 
-	it("returns {} for a non-object or unparseable file", () => {
+	it("throws for a non-object or unparseable file", () => {
 		mockRead.mockReturnValue("[1,2,3]" as any);
-		expect(readSecretsFile("/x")).toEqual({});
+		expect(() => readSecretsFile("/x")).toThrow(/\/x exists but can't be used/);
 		mockRead.mockReturnValue("not json" as any);
-		expect(readSecretsFile("/x")).toEqual({});
+		expect(() => readSecretsFile("/x")).toThrow(/\/x exists but can't be used/);
 	});
 });
 

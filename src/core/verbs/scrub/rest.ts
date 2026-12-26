@@ -164,31 +164,208 @@ export async function gql(
 	return res.data;
 }
 
-/** The paginated walk over a list endpoint, fully typed against the route: every page is
- * `req`'d, the walk ends on a short page, and the cap throws (an over-cap list is a
- * refused read, never a silently partial one). */
+/** Whether an empty issue list means a repo without issues: GitHub's own `issues.totalCount`
+ * must be zero and Issues must be on, since with Issues off old issues don't show. */
+export async function expectNoIssues(
+	octokit: Octokit,
+	owner: string,
+	repo: string,
+	signal: { signal?: AbortSignal } | undefined
+): Promise<void> {
+	const envelope = await gql(
+		octokit,
+		`query($owner:String!$repo:String!){repository(owner:$owner name:$repo){hasIssuesEnabled issues(first:100){totalCount}}}`,
+		{ owner, repo },
+		signal
+	);
+	const errors = envelope?.errors;
+	if (envelope === undefined || errors !== undefined)
+		throw new Error(`the issue list is empty but GitHub's second count could not be read (${JSON.stringify(errors ?? "no data")})`);
+	let total: number;
+	let issuesOn: unknown;
+	try {
+		const repository = gqlObject(gqlOptional(envelope.data, "repository"), "repository");
+		issuesOn = repository.hasIssuesEnabled;
+		const issues = gqlObject(gqlOptional(repository, "issues"), "repository.issues");
+		total = gqlNumber(issues, "totalCount", "repository.issues");
+	} catch (err) {
+		if (err instanceof GraphqlReadError)
+			throw new Error(`the issue list is empty but GitHub's second count is unreadable (${err.message})`, { cause: err });
+		throw err;
+	}
+	if (!Number.isInteger(total) || total < 0) throw new Error("the issue list is empty but GitHub's second count is not a whole number");
+	if (total > 0) throw new Error(`the issue list is empty but GitHub counts ${total} issue${total === 1 ? "" : "s"}`);
+	if (issuesOn === false)
+		throw new Error("the issue list is empty, but Issues is turned off, so old issues may exist. Turn Issues on and try again");
+	if (issuesOn !== true) throw new Error("the issue list is empty, but GitHub didn't say whether Issues is on. Try again");
+}
+
+/** What one list row's identity must be: a non-empty string or an integer. */
+const validId = (id: unknown): boolean => (typeof id === "string" && id !== "") || (typeof id === "number" && Number.isInteger(id));
+
+/** How a list is read: where the rows are, what names a row, and how many pages before the read gives up. */
+export interface ListSpec {
+	/** The key that holds the list. Absent: the body itself is the array. */
+	key?: string;
+	/** A row's identity: a non-empty string or an integer. Anything else makes the list unknown. */
+	id: (row: Record<string, unknown>) => unknown;
+	/** Pages before the read gives up. Default 10; the variables lists use 34. */
+	pages?: number;
+}
+
+/** A row of the route's list: the element of an unkeyed list, a plain record for a keyed one. */
+export type RowOf<R extends keyof Endpoints> = Endpoints[R]["response"]["data"] extends readonly (infer I)[] ? I : Record<string, unknown>;
+
+export type ListRead<Item> = { known: true; items: Item[]; ids: string[]; total: number | null } | { known: false; why: string };
+
+/** One pass over a list: every page read once. `why` is a verb phrase; `mismatch` marks the
+ * answers a concurrent change can cause (a total that moved), as opposed to a malformed body. */
+export type ListWalk<Item> =
+	{ rows: Item[]; ids: string[]; total: number | null; capped: boolean; pages: number } | { why: string; mismatch: boolean };
+
+/** A walk judged: clean, or the reason it isn't (`mismatch`: a concurrent change can cause it). */
+type Judged<Item> =
+	| { clean: true; rows: Item[]; ids: string[]; total: number | null; pages: number }
+	| { clean: false; why: string; mismatch: boolean; capped: boolean };
+
+/** One pass over a list endpoint, typed against the route. Checks, per page: the list is
+ * exactly at `key` (or is the body), `total_count` is a whole number or absent and the same
+ * on every page, and every row is an object with a valid id. Whether a page was the last
+ * comes from the `Link` header's `rel="next"`; without the header, a full page of 100 or a
+ * known total not yet reached means more. At `pages` with more to come the walk is `capped`. */
+export async function walkList<R extends keyof Endpoints>(
+	octokit: Octokit,
+	route: R,
+	params: Endpoints[R]["parameters"],
+	list: ListSpec,
+	signal?: { signal?: AbortSignal }
+): Promise<ListWalk<RowOf<R>>> {
+	const pages = list.pages ?? 10;
+	const isRow = (value: unknown): value is RowOf<R> & Record<string, unknown> => isRecord(value);
+	const rows: RowOf<R>[] = [];
+	const ids: string[] = [];
+	let total: number | null = null;
+	for (let page = 1; page <= pages; page++) {
+		// The pagination literals (`per_page`/`page`) are part of every list route's own
+		// params; the spread keeps the route's shape, so the call stays fully typed. The
+		// single narrowing here exists because TS cannot prove that a spread of the generic
+		// `Endpoints[R]["parameters"]` still satisfies that same generic type.
+		const pageParams = { ...params, per_page: 100 as const, page, ...withSignal(signal) } as Endpoints[R]["parameters"] & SignalOption;
+		const res = await req(octokit, route, pageParams);
+		const body: unknown = res.data;
+		// A 200 whose body is not the list is NOT an empty last page: the list cannot be
+		// shown complete, so the read is wrong, not short.
+		const listed: unknown = list.key === undefined ? body : isRecord(body) ? body[list.key] : undefined;
+		if (!Array.isArray(listed)) return { why: `page ${page} did not return an array`, mismatch: false };
+		let pageTotal: number | null = null;
+		if (list.key !== undefined && isRecord(body) && body.total_count !== undefined) {
+			const count = body.total_count;
+			if (typeof count !== "number" || !Number.isInteger(count) || count < 0)
+				return { why: `page ${page} gave a total that is not a number`, mismatch: false };
+			pageTotal = count;
+		}
+		if (page > 1 && pageTotal !== total) return { why: "gave different totals on different pages", mismatch: true };
+		total = pageTotal;
+		for (const row of listed) {
+			if (!isRow(row) || !validId(list.id(row))) return { why: `page ${page} has an entry without its name, id or value`, mismatch: false };
+			rows.push(row);
+			ids.push(String(list.id(row)));
+		}
+		const link = isRecord(res.headers) ? res.headers.link : undefined;
+		const more =
+			typeof link === "string"
+				? /<[^>]*>\s*;\s*rel="next"/.test(link)
+				: listed.length >= 100 || (total !== null && rows.length < total && listed.length > 0);
+		if (!more) return { rows, ids, total, capped: false, pages: page };
+	}
+	return { rows, ids, total, capped: true, pages };
+}
+
+/** What a finished walk must satisfy to count as clean: not capped, ids distinct, a known
+ * total equal to the number of ids. The cap is reported before a repeated id. */
+function judge<Item>(walk: ListWalk<Item>, pages: number): Judged<Item> {
+	if ("why" in walk) return { clean: false, why: walk.why, mismatch: walk.mismatch, capped: false };
+	if (walk.capped)
+		return {
+			clean: false,
+			why: `hit the walk cap: it has more than ${pages * 100} items (${walk.rows.length} read)`,
+			mismatch: false,
+			capped: true
+		};
+	if (new Set(walk.ids).size !== walk.ids.length) return { clean: false, why: "gave the same entry twice", mismatch: true, capped: false };
+	if (walk.total !== null && walk.total !== walk.ids.length)
+		return { clean: false, why: `gave a total of ${walk.total} and ${walk.ids.length} entries`, mismatch: true, capped: false };
+	return { clean: true, rows: walk.rows, ids: walk.ids, total: walk.total, pages: walk.pages };
+}
+
+/** Read a whole list, or say it is unknown. Only a wrong answer is unknown; a failed request
+ * still throws with its status. One clean read decides when the list has a total or fits one
+ * page; a list of several pages without a total needs two clean reads with the same ids. After
+ * any mismatch nothing read so far counts: a fresh pair of clean, equal reads decides, up to 3
+ * tries in all (so never more than 6 reads). A malformed body, total or row, and the cap, are
+ * unknown at once. */
+export async function readList<R extends keyof Endpoints>(
+	octokit: Octokit,
+	route: R,
+	params: Endpoints[R]["parameters"],
+	list: ListSpec,
+	signal?: { signal?: AbortSignal }
+): Promise<ListRead<RowOf<R>>> {
+	const pages = list.pages ?? 10;
+	let why = "";
+	let mismatched = false;
+	for (let attempt = 1; attempt <= 3; attempt++) {
+		const first = judge(await walkList(octokit, route, params, list, signal), pages);
+		if (!first.clean) {
+			if (!first.mismatch) return { known: false, why: first.why };
+			why = first.why;
+			mismatched = true;
+			continue;
+		}
+		// One clean read decides only before any mismatch, and only for a list with a total
+		// or one that fit on one page.
+		if (!mismatched && (first.total !== null || first.pages === 1))
+			return { known: true, items: first.rows, ids: first.ids, total: first.total };
+		const second = judge(await walkList(octokit, route, params, list, signal), pages);
+		if (!second.clean) {
+			if (!second.mismatch) return { known: false, why: second.why };
+			why = second.why;
+			mismatched = true;
+			continue;
+		}
+		if (first.ids.length === second.ids.length && first.ids.every((id, i) => id === second.ids[i]))
+			return { known: true, items: second.rows, ids: second.ids, total: second.total };
+		why = "gave different entries on two reads";
+		mismatched = true;
+	}
+	return { known: false, why };
+}
+
+/** {@link readList} for the callers that want a throw: `<route> <why>` when the list is unknown. */
+export async function fullList<R extends keyof Endpoints>(
+	octokit: Octokit,
+	route: R,
+	params: Endpoints[R]["parameters"],
+	list: ListSpec,
+	signal?: { signal?: AbortSignal }
+): Promise<RowOf<R>[]> {
+	const read = await readList(octokit, route, params, list, signal);
+	if (!read.known) throw new Error(`${String(route)} ${read.why}`);
+	return read.items;
+}
+
+/** The single-pass walk for the callers that read twice themselves (`ownerListHas`): the same
+ * checks as {@link readList}, no second read, and a throw. The cap keeps its own wording
+ * (`has more than N items`), which callers match. */
 export async function collectList<R extends keyof Endpoints>(
 	octokit: Octokit,
 	route: R,
 	params: Endpoints[R]["parameters"],
 	signal: { signal?: AbortSignal } | undefined,
+	id: (row: Record<string, unknown>) => unknown = (row) => row.id,
 	pages = 10
-): Promise<Array<Endpoints[R]["response"]["data"] extends readonly (infer I)[] ? I : never>> {
-	type Item = Endpoints[R]["response"]["data"] extends readonly (infer I)[] ? I : never;
-	const items: Item[] = [];
-	for (let page = 1; page <= pages; page++) {
-		// The pagination literals (`per_page`/`page`) are part of every list route's own
-		// params; the spread keeps the route's shape, so the call stays fully typed. The
-		// single narrowing here exists because TS cannot prove that a spread of a generic
-		// `Endpoints[R]["parameters"]` still satisfies that same generic type.
-		const pageParams = { ...params, per_page: 100 as const, page, ...withSignal(signal) } as Endpoints[R]["parameters"] & SignalOption;
-		const res = await req(octokit, route, pageParams);
-		// A 200 whose body is not an array is NOT an empty last page (round-12 item 5):
-		// the list cannot be shown complete — throw, so the caller reads "incomplete".
-		if (!Array.isArray(res.data)) throw new Error(`${String(route)} page ${page} did not return an array`);
-		const pageItems = res.data as Item[];
-		items.push(...pageItems);
-		if (pageItems.length < 100) return items;
-	}
-	throw new Error(`${String(route)} has more than ${pages * 100} items`);
+): Promise<RowOf<R>[]> {
+	const read = judge(await walkList(octokit, route, params, { id, pages }, signal), pages);
+	if (!read.clean) throw new Error(`${String(route)} ${read.capped ? `has more than ${pages * 100} items` : read.why}`);
+	return read.rows;
 }

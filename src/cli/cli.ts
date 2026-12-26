@@ -21,7 +21,7 @@
  */
 import { otpCommand, type OtpDeps } from "./otp-cli.ts";
 import { agentCommand, type AgentDeps } from "./agent-cli.ts";
-import { lockClearCommand, scrubCommand, waive, type ScrubDeps } from "./scrub.ts";
+import { escapedOutput, lockClearCommand, scrubCommand, scrubHelp, waive, type ScrubDeps } from "./scrub.ts";
 import { RECONNECT_HELP, reconnect, type ReconnectDeps } from "./reconnect.ts";
 import { UPGRADE_HELP, upgradeCommand, type UpgradeDeps } from "./upgrade.ts";
 import { CONNECT_HELP, runBridge, type ConnectDeps } from "./connect.ts";
@@ -29,6 +29,8 @@ import type { ConfigLayer } from "./config-merge.ts";
 
 /** Every effect the `gh-broker` CLI uses: every command set's effects, plus the root check and the config read. */
 export interface CliDeps extends OtpDeps, AgentDeps, ScrubDeps, ReconnectDeps, UpgradeDeps {
+	/** Both sides declare it; the OTP commands need it. */
+	readState: OtpDeps["readState"];
 	isRoot: () => boolean;
 	readConfig: () => ConfigLayer;
 	/** The `connect` bridge's own effects (see ConnectDeps): it runs as the agent user, before the root gate. */
@@ -54,14 +56,27 @@ Commands:
   otp rotate                 make a new OTP seed, store it, show it once, restart the service
   otp setup --scrub          make the scrub seed (its own "gh-broker SCRUB" authenticator
                              entry), store it, show it once, restart the service
-  scrub reset                move the scrub state aside and start fresh (a fresh cooldown runs)
-  scrub import <file>        restore a moved-aside scrub state file (a fresh cooldown runs)
+  scrub reset [--clock]      move the scrub state aside and start fresh (a fresh cooldown runs)
+  scrub import <file>        restore a moved-aside scrub state file (a fresh cooldown runs; [--clock] repairs the recorded time; put the clock right first)
+  scrub resume <chain> --accept-shift | --after-squat | --after-batch
+                             clear a halted chain's halt (--after-batch lifts only the batch halts)
+  scrub resolve <chain> <record> --adopted <node id> | --not-transferred
+                             settle a pending transfer record (\`resolve <chain> claim\` clears a wedging claim)
+  scrub waive <chain> <kind> <item> --reason <text>
+                             waive a restore item that failed with a 403, a mapping failure or a protected environment
+  scrub lock-clear <scrubId> clear a holding lock a dead scrub left behind (refused while holding has issues)
+  scrub retire <chain>       abandon a scrub cycle: the chain goes to aborted, the guard lifts
+  scrub show-archive <chain> print the chain's issue archive
+  scrub show-snapshot <chain>
+                             print the chain's settings snapshot (kinds only, no values)
+  scrub batch-revoke <grantId>
+                             end one batch grant
   connect <socket>           stdio bridge to an agent socket (runs as the agent user; the MCP entry uses it)`;
 
 const COMMANDS: Record<string, string[]> = {
 	otp: ["unlock", "status", "list", "rotate", "setup"],
 	agent: ["add", "remove", "list", "sync", "reconnect"],
-	scrub: ["reset", "import"],
+	scrub: ["reset", "import", "resume", "resolve", "waive", "lock-clear", "retire", "show-archive", "show-snapshot", "batch-revoke"],
 	upgrade: [],
 	connect: []
 };
@@ -97,6 +112,12 @@ export async function runCli(argv: string[], d: CliDeps): Promise<number> {
 		d.log(UPGRADE_HELP);
 		return 0;
 	}
+	// A scrub command's help is printed before anything runs: scrub commands act on the live
+	// store, so a `--help` must never reach one.
+	if (group === "scrub" && rest.some((a) => a === "-h" || a === "--help")) {
+		d.log(scrubHelp(command!));
+		return 0;
+	}
 	if (group === "agent" && command === "reconnect" && rest.some((a) => a === "-h" || a === "--help")) {
 		d.log(RECONNECT_HELP);
 		return 0;
@@ -119,9 +140,11 @@ export async function runCli(argv: string[], d: CliDeps): Promise<number> {
 		if (group === "scrub") {
 			// lock-clear checks the LIVE holding count and waive's walked→restored updates
 			// the SCRUB-LOCK.json marker (a GitHub read/write), so both run async.
-			if (command === "lock-clear") return await lockClearCommand(rest, config, d);
-			if (command === "waive") return await waive(rest, config, d);
-			return scrubCommand(command!, rest, config, d);
+			return await escapedOutput(d, async (safe) => {
+				if (command === "lock-clear") return await lockClearCommand(rest, config, safe);
+				if (command === "waive") return await waive(rest, config, safe);
+				return await scrubCommand(command!, rest, config, safe);
+			});
 		}
 		return await (group === "otp" ? otpCommand : agentCommand)(command!, rest, config, d);
 	} catch (err) {

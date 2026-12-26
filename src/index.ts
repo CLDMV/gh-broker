@@ -28,7 +28,7 @@ import { Octokit } from "@octokit/core";
 import { authenticatedLogin, repoIdentity } from "./core/verbs/scrub/repo-id.ts";
 import { createScrub } from "./scrub/setup.ts";
 import { testHooksEnabled } from "./scrub/crash.ts";
-import { scrubGithub } from "./scrub/github.ts";
+import { scrubGithub, parseTimeout } from "./scrub/github.ts";
 import { DEFAULT_MERGE_PACING_MS, MergePacer } from "./merge-pacer.ts";
 
 function argConfig(): string {
@@ -126,40 +126,45 @@ async function main(): Promise<void> {
 	// installed service never sets; production keeps api.github.com whatever the
 	// environment carries.
 	const scrubApiBaseUrl = testHooksEnabled() ? process.env.GH_BROKER_SCRUB_API_BASE_URL : undefined;
-	const scrubOctokit = (): Octokit =>
-		new Octokit({ auth: secrets.resolve(config.scrub!.credential), ...(scrubApiBaseUrl ? { baseUrl: scrubApiBaseUrl } : {}) });
-	const scrubWiring = await createScrub(
-		config,
-		secrets,
-		async (fullName) => {
-			// The id seam's daemon implementation: a GET through the scrub credential (the only
-			// credential kind the scrub calls use).
-			const octokit = scrubOctokit();
-			const idTimeoutMs = Number(process.env.GH_BROKER_SCRUB_ID_TIMEOUT_MS ?? 10_000);
-			return (await repoIdentity(octokit, fullName, { signal: AbortSignal.timeout(idTimeoutMs) }))?.id;
-		},
-		{
-			// The single-use gate (design #291 §2) and the GitHub reads (design #291 §3b/§4a):
-			// the consuming actions spend a code through the gate, and reserve/open read the
-			// destruction set, the chain identity and the holding lock through the scrub PAT.
-			gate,
-			// The service's GitHub reads are bounded like the id seam's: a hung request must
-			// not wedge the store mutex other sessions' ops queue behind.
-			github: scrubGithub(scrubOctokit, config.scrub!.holdingRepo, {
-				timeoutMs: Number(process.env.GH_BROKER_SCRUB_TIMEOUT_MS ?? 10_000)
-			}),
-			// The marker adoption needs the scrub credential's own login (design #291 §4c, B3):
-			// a pasted marker on a squatter's issue is refused by the author, not just the HMAC.
-			resolveLogin: async () => {
-				const octokit = scrubOctokit();
-				const idTimeoutMs = Number(process.env.GH_BROKER_SCRUB_ID_TIMEOUT_MS ?? 10_000);
-				return await authenticatedLogin(octokit, { signal: AbortSignal.timeout(idTimeoutMs) });
-			},
-			// The create attempt's window (design #291 §4, PC) runs to the attempt's time
-			// plus THIS timeout — the same value the GitHub seam calls with.
-			timeoutMs: Number(process.env.GH_BROKER_SCRUB_TIMEOUT_MS ?? 10_000)
-		}
-	);
+	const scrubOctokit = (scrub: NonNullable<typeof config.scrub>): Octokit =>
+		new Octokit({ auth: secrets.resolve(scrub.credential), ...(scrubApiBaseUrl ? { baseUrl: scrubApiBaseUrl } : {}) });
+	// No scrub block (issue #421): nothing is wired, and the GitHub seams below are never built.
+	const scrubBlock = config.scrub;
+	const timeoutSetting = (name: string): number => parseTimeout(name, scrubBlock ? process.env[name] : undefined);
+	const requestTimeout = timeoutSetting("GH_BROKER_SCRUB_TIMEOUT_MS");
+	const idTimeoutMs = timeoutSetting("GH_BROKER_SCRUB_ID_TIMEOUT_MS");
+	const scrubWiring = scrubBlock
+		? await createScrub(
+				config,
+				secrets,
+				async (fullName) => {
+					// The id seam's daemon implementation: a GET through the scrub credential (the only
+					// credential kind the scrub calls use).
+					const octokit = scrubOctokit(scrubBlock);
+					return (await repoIdentity(octokit, fullName, { signal: AbortSignal.timeout(idTimeoutMs) }))?.id;
+				},
+				{
+					// The single-use gate (design #291 §2) and the GitHub reads (design #291 §3b/§4a):
+					// the consuming actions spend a code through the gate, and reserve/open read the
+					// destruction set, the chain identity and the holding lock through the scrub PAT.
+					gate,
+					// The service's GitHub reads are bounded like the id seam's: a hung request must
+					// not wedge the store mutex other sessions' ops queue behind.
+					github: scrubGithub(() => scrubOctokit(scrubBlock), scrubBlock.holdingRepo, {
+						timeoutMs: requestTimeout
+					}),
+					// The marker adoption needs the scrub credential's own login (design #291 §4c, B3):
+					// a pasted marker on a squatter's issue is refused by the author, not just the HMAC.
+					resolveLogin: async () => {
+						const octokit = scrubOctokit(scrubBlock);
+						return await authenticatedLogin(octokit, { signal: AbortSignal.timeout(idTimeoutMs) });
+					},
+					// The create attempt's window (design #291 §4, PC) runs to the attempt's time
+					// plus THIS timeout — the same value the GitHub seam calls with.
+					timeoutMs: requestTimeout
+				}
+			)
+		: await createScrub(config, secrets, async () => undefined);
 	// The merge pacer (issue #322): one per process, from config.merge.pacing — the
 	// minimum gap in milliseconds between one merge_pull_request finishing and the next
 	// starting for the same owner (default 8000; 0 turns pacing off). The daemon passes
@@ -203,7 +208,7 @@ async function main(): Promise<void> {
 	});
 	// The sockets are up: the id check settles in the background, so it can never block
 	// another tool's first call. It never throws.
-	void scrubWiring.settleIds();
+	scrubWiring.start();
 	console.log(
 		JSON.stringify({
 			ts: new Date().toISOString(),

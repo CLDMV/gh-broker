@@ -266,7 +266,7 @@ describe("session_open consumes a code and opens the chain", () => {
 		expect(state.cooldownUntilMs).toBe(T0 + 30_000 + 120_000);
 		const scrub = state.scrubs!["scrub-1"]!;
 		expect(scrub.tokenHash).toBe(hashToken("tok-1"));
-		expect(scrub.holdingLock).toEqual({ scrubId: "scrub-1", acquiredAt: iso(T0 + 30_000) });
+		expect(scrub.holdingLock).toEqual({ scrubId: "scrub-1", acquiredAt: iso(T0 + 30_000), user: "repo" });
 		const chain = scrub.chains[0]!;
 		expect(chain.phase).toBe("snapshotted");
 		expect(chain.snapshot).not.toBeNull(); // the first open's snapshot
@@ -401,12 +401,12 @@ describe("session_open consumes a code and opens the chain", () => {
 		expect(h.readState().reservation).toBeNull(); // voided: the right token was presented
 	});
 
-	it("an expired reservation has already lapsed; the open refuses on the empty slot", async () => {
+	it("an expired reservation lapses; the open says when it expired and checks no code", async () => {
 		const h = harness();
 		const args = await h.reserveThenOpen();
 		const expiry = Date.parse(h.readState().reservation!.expiresAt);
 		h.clock.t = expiry + 1;
-		await expect(h.call(args, h.caller)).rejects.toThrow(/no reservation is pending/);
+		await expect(h.call(args, h.caller)).rejects.toThrow(/The reservation expired at .+\. The code was not checked\. Reserve again\./);
 		expect(h.readState().reservation).toBeNull();
 		expect(h.readState().cooldownUntilMs).toBe(expiry + 120_000);
 	});
@@ -537,7 +537,7 @@ describe("session_open consumes a code and opens the chain", () => {
 		expect(h.readState().cooldownUntilMs).toBeGreaterThan(T0);
 	});
 
-	it("a spend that cannot even be recorded burns the reservation in-process", async () => {
+	it("an approval that cannot be marked as used voids the reservation and checks no code", async () => {
 		const h = harness();
 		const args = await h.reserveThenOpen();
 		const realWrite = h.store.write.bind(h.store);
@@ -546,7 +546,9 @@ describe("session_open consumes a code and opens the chain", () => {
 			if (++calls === 1) throw new Error("disk full");
 			realWrite(state);
 		}) as typeof h.store.write;
-		await expect(h.call(args, h.caller)).rejects.toThrow(/the code was spent, but the spend could not be recorded/);
+		await expect(h.call(args, h.caller)).rejects.toThrow(
+			/The approval could not be marked as used \(disk full\), so the code was not checked/
+		);
 		h.store.write = realWrite;
 		// The retry is refused (the void landed in the section's catch), and nothing opened.
 		await expect(h.call({ ...args, otp: "654321" }, h.caller)).rejects.toThrow(/no reservation is pending/);

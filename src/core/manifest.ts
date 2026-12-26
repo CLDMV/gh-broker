@@ -140,6 +140,8 @@ export interface ForwardedDecl extends DeclBase {
 	 * The broker layers its own extension params (ciVerbosity/logLines[/maxDetail]) onto
 	 * the forwarded call when the config entry says `augment` — the only forwarded tools
 	 * it knows how to post-process (src/catalog.ts, src/router.ts's dispatchAugmented).
+	 * `issue_read`'s `exact` is the one augmentation that is config-only: the tool has no
+	 * manifest entry, so a strict host (where the manifest is the universe) doesn't serve it.
 	 */
 	augment?: true;
 }

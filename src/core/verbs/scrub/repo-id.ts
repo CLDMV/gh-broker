@@ -38,6 +38,19 @@ export interface RepoIdentity {
 	id: number;
 	fullName: string;
 	ownerType?: "User" | "Organization";
+	hasIssues?: boolean;
+}
+
+/**
+ * Why a first open refuses this repo, or undefined when it may go on: `repo_create` can only
+ * recreate a repo in an organization, and with Issues off the issue list says nothing.
+ */
+export function refuseRepoKind(identity: RepoIdentity): string | undefined {
+	const { fullName, ownerType, hasIssues } = identity;
+	if (ownerType === "User") return `${fullName} belongs to a personal account. Scrub can only recreate a repo in an organization.`;
+	if (hasIssues === false)
+		return `Issues is turned off in ${fullName}. Old issues may still exist, and the delete would destroy them unseen. Turn Issues on, look at what shows up, and reserve again: https://github.com/${fullName}/settings.`;
+	return undefined;
 }
 
 /**
@@ -60,12 +73,15 @@ export async function repoIdentity(
 			repo: parsed.repo,
 			...withSignal({ signal: opts.signal })
 		});
-		if (typeof res.data.id !== "number") return undefined;
+		// Only a 404 means "no such repo": a 200 without a numeric id is a wrong read.
+		if (typeof res.data.id !== "number") throw new Error(`GET /repos/${parsed.owner}/${parsed.repo} answered without a numeric id`);
 		const ownerType = res.data.owner?.type;
+		const hasIssues = res.data.has_issues;
 		return {
 			id: res.data.id,
 			fullName: typeof res.data.full_name === "string" ? res.data.full_name : fullName,
-			...(ownerType === "User" || ownerType === "Organization" ? { ownerType } : {})
+			...(ownerType === "User" || ownerType === "Organization" ? { ownerType } : {}),
+			...(typeof hasIssues === "boolean" ? { hasIssues } : {})
 		};
 	} catch (err) {
 		if (errStatus(err) === 404) return undefined;

@@ -30,6 +30,7 @@ import { nodeFloorMin, NODE_LINK_DIR, type NodeSourceDeps } from "./system.ts";
 import { distBinMember, distTarballName, expectedSha, latestLts, sha256Hex, verifyExtracted, verifyTarball } from "./node-dist.ts";
 import { SEMVER } from "./upgrade.ts";
 import { stateStore, writeFileAtomic, storeSeed } from "./otp.ts";
+import { fsyncPath, renameSynced, resolveWriteTarget, writeFileFollowingLink } from "../write-all.ts";
 import { ensureStoreDirs, readScrubFile } from "../scrub/store.ts";
 import { writeScrubFile } from "./scrub.ts";
 import { pinner, readOwnedFile, scanConfigFolders, sessionConfigFolders } from "./mcp-config.ts";
@@ -46,11 +47,14 @@ import {
 	requireUid,
 	requireGid,
 	systemdCredsEncrypt,
+	trySystemdCredDecrypt,
 	writeCredsDropin,
 	restartService,
 	ensureAgentGroup,
-	removeAgentGroup
+	removeAgentGroup,
+	passwdEntry
 } from "./system.ts";
+import { listIfThere } from "./exists.ts";
 
 const SVC = "gh-broker";
 // The package root: this module is src/cli/*.ts, built to dist/cli/*.mjs, two folders below it either way.
@@ -217,17 +221,33 @@ export function realDeps(): CliDeps {
 	const states = (): ReturnType<typeof stateStore> => (store ??= stateStore({ uid: requireUid(SVC), gid: requireGid(SVC) }));
 	/** The scrub GitHub client root's commands use (lock-clear's live count and the
 	 * marker read/write), built lazily from the config's scrub credential. */
-	async function scrubGithubForRoot(): Promise<import("../scrub/github.ts").ScrubGithub> {
-		const { loadSecretStore } = await import("../secrets.ts");
+	let rootGithub: Promise<import("../scrub/github.ts").ScrubGithub> | undefined;
+	/** One client per command, so the credential is decrypted once. */
+	const scrubGithubForRoot = (): Promise<import("../scrub/github.ts").ScrubGithub> => (rootGithub ??= buildScrubGithubForRoot());
+	async function buildScrubGithubForRoot(): Promise<import("../scrub/github.ts").ScrubGithub> {
+		const { loadSecretStore, credName } = await import("../secrets.ts");
 		const { Octokit } = await import("@octokit/core");
-		const { scrubGithub } = await import("../scrub/github.ts");
+		const { scrubGithub, parseTimeout } = await import("../scrub/github.ts");
 		const cfg: ConfigLayer = JSON.parse(readFileSync(configPath(), "utf8"));
 		if (!cfg.scrub?.credential || !cfg.scrub?.holdingRepo)
 			throw new Error("config.scrub needs its credential and holdingRepo — the scrub credential is required");
 		const scrub = cfg.scrub as { credential: string; holdingRepo: string };
-		const secrets = loadSecretStore(cfg as never);
-		return scrubGithub(() => new Octokit({ auth: secrets.resolve(scrub.credential) }), scrub.holdingRepo, {
-			timeoutMs: Number(process.env.GH_BROKER_SCRUB_TIMEOUT_MS ?? 10_000)
+		// systemd only sets $CREDENTIALS_DIRECTORY for the service, never for a sudo shell, so
+		// the systemd-creds store can't be loaded here. As root, decrypt the one credential
+		// straight from its .cred file, the way the installer does; the file store reads its
+		// secrets file as usual. The token only ever goes to the Octokit client.
+		let token: string;
+		if ((cfg.secrets?.provider ?? "systemd-creds") === "systemd-creds") {
+			const name = credName(scrub.credential);
+			const credFile = join(dirname(configPath()), "creds", `${name}.cred`);
+			const decrypted = trySystemdCredDecrypt(name, credFile);
+			if (!decrypted) throw new Error(`secrets: the scrub credential "${name}" could not be decrypted from ${credFile}`);
+			token = decrypted;
+		} else {
+			token = loadSecretStore(cfg as never).resolve(scrub.credential);
+		}
+		return scrubGithub(() => new Octokit({ auth: token }), scrub.holdingRepo, {
+			timeoutMs: parseTimeout("GH_BROKER_SCRUB_TIMEOUT_MS", process.env.GH_BROKER_SCRUB_TIMEOUT_MS)
 		});
 	}
 
@@ -240,12 +260,13 @@ export function realDeps(): CliDeps {
 		host: () => hostname(),
 		readConfig: (): ConfigLayer => JSON.parse(readFileSync(configPath(), "utf8")),
 		// Atomic: agent commands now write the live config, and a torn file would stop the daemon.
+		// A link at the config path is followed when its folder is root's, as the installer does.
 		writeConfig: (cfg) =>
-			writeFileAtomic(configPath(), JSON.stringify(cfg, null, "\t") + "\n", { uid: 0, gid: requireGid(SVC), mode: 0o640 }),
+			writeFileFollowingLink(configPath(), JSON.stringify(cfg, null, "\t") + "\n", { uid: 0, gid: requireGid(SVC), mode: 0o640 }),
 		groups: () => parseGroups(readText("/etc/group") ?? ""),
 		userInfo: (user) => {
-			const r = run("getent", ["passwd", user], { allowFail: true });
-			return r.status === 0 ? parsePasswd(r.stdout) : undefined;
+			const entry = passwdEntry(user);
+			return entry === undefined ? undefined : parsePasswd(entry);
 		},
 		ensureGroup: (user) => ensureAgentGroup(user, SVC),
 		removeGroup: removeAgentGroup,
@@ -262,6 +283,7 @@ export function realDeps(): CliDeps {
 		versions: () => ({ pkg: JSON.parse(readFileSync(join(PKG_ROOT, "package.json"), "utf8")).version, deployed: deployedVersion() }),
 		readState: (path) => states().read(path),
 		writeState: (path, state) => states().write(path, state),
+		exclusive: (path, work) => states().exclusive(path, work),
 		// The scrub store commands (src/cli/scrub.ts): the same service-user ownership the OTP
 		// state gets, with the atomic writer at 0600 — and the 0700 store + archive folders
 		// created AND CHOWNED to the service user first, so a first reset (run as root) can't
@@ -279,28 +301,32 @@ export function realDeps(): CliDeps {
 		// over the scrub credential, through the same seam the daemon uses.
 		holdingIssueCount: async () => (await scrubGithubForRoot()).holdingIssues(),
 		holdingMarkerRead: async () => (await scrubGithubForRoot()).holdingMarker(),
-		holdingMarkerWrite: async (content, sha) => (await scrubGithubForRoot()).writeHoldingMarker(content, sha),
+		holdingMarkerDelete: async (sha) => (await scrubGithubForRoot()).deleteHoldingMarker(sha),
 		identity: async (fullName) => (await scrubGithubForRoot()).identity(fullName) ?? undefined,
 		storeSeed: (cfg, name, seed) => {
 			const secrets = cfg.secrets?.path || process.env.GH_BROKER_SECRETS || join(configDir(), "secrets.json");
 			const gid = requireGid(SVC);
+			// One place per run: read from it and write to it, and the write only compares before its rename.
+			const place = cfg.secrets?.provider === "file" ? resolveWriteTarget(secrets) : undefined;
 			return storeSeed({
 				config: cfg,
 				name,
 				seed,
 				paths: { secrets, credsDir: join(dirname(configPath()), "creds") },
 				io: {
-					readSecretsFile,
-					writeSecretsFile: (p, v) => writeSecretsFile(p, v, { gid }),
+					readSecretsFile: (p) => readSecretsFile(place ?? p),
+					writeSecretsFile: (p, v) => writeSecretsFile(p, v, { gid }, place === undefined ? {} : { place }),
 					removeFile: (f) => rmSync(f, { force: true }),
-					encrypt: systemdCredsEncrypt,
-					rename: renameSync,
+					// The new .cred is on disk before it replaces the old one, and the folder is synced after.
+					encrypt: (n, v, f) => {
+						systemdCredsEncrypt(n, v, f);
+						fsyncPath(f);
+					},
+					rename: (from, to) => renameSynced(from, to),
 					listCreds: (dir) =>
-						existsSync(dir)
-							? readdirSync(dir)
-									.filter((f) => f.endsWith(".cred"))
-									.map((f) => f.slice(0, -".cred".length))
-							: [],
+						listIfThere(dir)
+							.filter((f) => f.endsWith(".cred"))
+							.map((f) => f.slice(0, -".cred".length)),
 					writeDropin: writeCredsDropin
 				}
 			});
