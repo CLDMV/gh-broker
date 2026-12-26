@@ -27,6 +27,8 @@ import { scrubCommand, writeScrubFile } from "../src/cli/scrub.ts";
 import { readScrubFile } from "../src/scrub/store.ts";
 import { numberKind, noticeText, walkBound } from "../src/scrub/reservations.ts";
 import { pullState } from "../src/core/verbs/scrub/snapshot.ts";
+import { scrubGithub } from "../src/scrub/github.ts";
+import { ACTIONS } from "../src/scrub/phases.ts";
 import type { ChainRecord, PullState } from "../src/scrub/types.ts";
 
 type Harness = ReturnType<typeof harness>;
@@ -387,5 +389,100 @@ describe("the walk on a pull request's number", () => {
 		await expect(h.create({ kind: "pull" })).rejects.toThrow(/not on the snapshot's list/);
 		expect(await h.create()).toMatchObject({ placeholder: 2, landed: 2 });
 		expect(chainOf(h).placeholders).toEqual(["notice-2"]);
+	});
+});
+
+describe("reading the pull requests", () => {
+	it("gives each page its own time limit", async () => {
+		const row = (number: number) => ({ number, state: "closed", pull_request: { merged_at: null } });
+		const signals: unknown[] = [];
+		const request = vi.fn(async (_route: string, params: { page: number; request?: { signal?: AbortSignal } }) => {
+			signals.push(params.request?.signal);
+			const data = params.page === 1 ? Array.from({ length: 100 }, (___, i) => row(i + 1)) : [row(101)];
+			return { data, headers: {} };
+		});
+		const github = scrubGithub(() => ({ request }) as never, "example-org/holding", { timeoutMs: 10_000 });
+		expect(Object.keys(await github.pullStates("example-org/repo"))).toHaveLength(101);
+		expect(signals.every((signal) => signal instanceof AbortSignal)).toBe(true);
+		expect(new Set(signals).size).toBe(signals.length);
+	});
+});
+
+describe("the session's length", () => {
+	const listed = (count: number): Record<string, PullState> =>
+		Object.fromEntries(Array.from({ length: count }, (___, i) => [String(i + 1), "closed" as const]));
+
+	/** The length a further session with `placeholders` operations is given. */
+	async function length(placeholders: number, over: Record<string, unknown>, pullRequests = 0): Promise<number> {
+		const h = harness({ chains: [chainFixture(over)] });
+		(h.github.destructionSet as Mock).mockResolvedValue(READ_SET({ pullRequests }));
+		await h.call({
+			action: "reserve",
+			kind: "open",
+			owner: "example-org",
+			repo: "repo",
+			session: "sess-1",
+			scrubToken: "tok-1",
+			continuation: true,
+			budgets: { placeholders }
+		});
+		return (h.readState().reservation as unknown as { sessionLengthSeconds: number }).sessionLengthSeconds;
+	}
+
+	const none = { snapshot: snapshot() };
+
+	it("counts two writes for each notice still to make, within the placeholders budget", async () => {
+		expect(await length(100, { snapshot: snapshot(listed(100)) })).toBe(await length(200, none));
+		expect(await length(100, { snapshot: snapshot(listed(300)) })).toBe(await length(200, none));
+		const made = Object.fromEntries(Object.keys(listed(100)).map((n) => [n, { nodeId: `notice-${n}`, number: Number(n), closed: true }]));
+		expect(await length(100, { snapshot: snapshot(listed(100)), pulls: made })).toBe(await length(100, none));
+	});
+
+	it("goes by GitHub's count while the chain has no snapshot", async () => {
+		const open = { snapshot: null, phase: "open", movedOut: {} };
+		expect(await length(100, open, 100)).toBe(await length(200, open));
+	});
+});
+
+describe("the walk's table and records", () => {
+	it("names walked as a phase placeholder_create leads to", () => {
+		expect(ACTIONS.placeholder_create.leadsTo).toEqual(["walked"]);
+	});
+
+	it("leaves a notice that is gone out of the count in manual.md", async () => {
+		const h = harness({
+			chains: [
+				chainFixture({
+					phase: "actions-on",
+					movedOut: {},
+					secretAccess: { at: iso(T0), done: [] },
+					onboarding: { workflow: "org-onboarding.yml", repo: "example-org/tools", runId: 5, bound: true, dispatchedAt: iso(T0) },
+					pulls: {
+						"2": { nodeId: "notice-2", number: 2, closed: false, gone: true },
+						"3": { nodeId: "notice-3", number: 3, closed: true }
+					}
+				})
+			]
+		});
+		h.github.runState = vi.fn(async () => ({ status: "completed", conclusion: "success" }));
+		await h.call({ action: "finish", scrubToken: "tok-1" });
+		expect(readFileSync(join(h.statePath, "..", "manual.md"), "utf8")).toContain("1 pull request number(s) hold a notice issue");
+	});
+
+	it("refunds a close GitHub plainly refused, and not one that got no answer", async () => {
+		const open = { "2": { nodeId: "notice-2", number: 2, closed: false } };
+		for (const [err, left] of [
+			[Object.assign(new Error("no"), { status: 422 }), 6],
+			[new Error("socket hang up"), 5]
+		] as const) {
+			const h = walking({ maxNumber: 2, nextNumber: 3, pulls: open });
+			h.setIssueState.mockRejectedValue(err);
+			expect(await h.create({ kind: "pull" })).toMatchObject({ notice: 2, closed: false });
+			expect(h.left()).toBe(left);
+		}
+		const made = walking();
+		made.setIssueState.mockRejectedValue(Object.assign(new Error("no"), { status: 422 }));
+		expect(await made.create({ kind: "pull" })).toMatchObject({ notice: 2, closed: false });
+		expect(made.left()).toBe(5);
 	});
 });
