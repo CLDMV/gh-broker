@@ -26,7 +26,9 @@ for (let i = 0; i < iterations; i++) {
 		if (!read.ok) throw new Error("unreadable");
 		store.write({ ...read.state, cooldownUntilMs: read.state.cooldownUntilMs + 1 });
 		landed++;
-	} catch {
+	} catch (err) {
+		// Only the two refusals of a concurrent write count: anything else fails the process.
+		if (!/another gh-broker process|changed since it was last read/.test((err as Error).message)) throw err;
 		refused++;
 	}
 }

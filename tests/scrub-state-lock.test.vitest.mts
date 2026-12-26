@@ -31,7 +31,10 @@ mkdirSync(ROOT, { recursive: true });
 const OWNER = { uid: process.getuid!(), gid: process.getgid!() };
 /** A live process that isn't this one. */
 const HOLDER = `${process.ppid}:other`;
-const BUSY = new RegExp(`another gh-broker process \\(${process.ppid}\\) is writing the state \\(\\S+\\.lock\\); nothing was changed`);
+const BUSY = `the scrub state could not be saved: another gh-broker process \\(${process.ppid}\\) is writing it \\(\\S+\\.lock\\)`;
+/** The daemon says only that: GitHub may already have done the work. */
+const DAEMON_BUSY = new RegExp(`${BUSY}$`);
+const ROOT_BUSY = new RegExp(`${BUSY}; nothing was changed$`);
 
 beforeEach(() => {
 	vi.spyOn(console, "log").mockImplementation(() => {});
@@ -71,7 +74,7 @@ describe("the daemon's write", () => {
 		if (!read.ok) throw new Error("unreadable");
 		const before = w.text();
 		symlinkSync(HOLDER, w.lock);
-		expect(() => store.write({ ...read.state, cooldownUntilMs: 5 })).toThrow(BUSY);
+		expect(() => store.write({ ...read.state, cooldownUntilMs: 5 })).toThrow(DAEMON_BUSY);
 		expect(w.text()).toBe(before);
 		expect(readlinkSync(w.lock)).toBe(HOLDER);
 	});
@@ -88,12 +91,31 @@ describe("the daemon's write", () => {
 	});
 });
 
+describe("the daemon's lost lock", () => {
+	it("stops the write: the lock was taken over while the file was being written", () => {
+		const w = world();
+		const store = new ScrubStore(w.statePath);
+		const read = store.read();
+		if (!read.ok) throw new Error("unreadable");
+		const before = w.text();
+		// Runs while the state is turned into text, which is after the lock was taken.
+		const takenOver = (): [] => {
+			rmSync(w.lock);
+			symlinkSync(HOLDER, w.lock);
+			return [];
+		};
+		const grants = Object.assign([], { toJSON: takenOver });
+		expect(() => store.write({ ...read.state, grants })).toThrow(/the lock on \S+ was lost$/);
+		expect(w.text()).toBe(before);
+	});
+});
+
 describe("a root command's write", () => {
 	it("is refused while another process holds the lock: nothing is moved aside", async () => {
 		const w = world();
 		const before = w.text();
 		symlinkSync(HOLDER, w.lock);
-		await expect(scrubCommand("reset", [], w.config, w.deps)).rejects.toThrow(BUSY);
+		await expect(scrubCommand("reset", [], w.config, w.deps)).rejects.toThrow(ROOT_BUSY);
 		expect(w.text()).toBe(before);
 		expect(readdirSync(w.dir).filter((n) => n.endsWith(".bak"))).toEqual([]);
 	}, 30_000);
@@ -120,7 +142,9 @@ describe("a root command's write", () => {
 			rmSync(w.lock);
 			symlinkSync(HOLDER, w.lock);
 		};
-		expect(() => writeScrubFile(w.statePath, emptyScrubState(5), OWNER, { beforeRename: takenOver })).toThrow(/lock on \S+ was lost/);
+		expect(() => writeScrubFile(w.statePath, emptyScrubState(5), OWNER, { beforeRename: takenOver })).toThrow(
+			/the lock on \S+ was lost; nothing was changed$/
+		);
 		expect(w.text()).toBe(before);
 	});
 });
@@ -131,7 +155,7 @@ describe("two processes writing at once", () => {
 		const start = w.state().cooldownUntilMs;
 		const writer = () =>
 			new Promise<{ landed: number; refused: number }>((resolve, reject) => {
-				const args = ["--experimental-transform-types", "--no-warnings", join(process.cwd(), "tests", "helpers", "scrub-writer.mts")];
+				const args = ["--experimental-strip-types", "--no-warnings", join(process.cwd(), "tests", "helpers", "scrub-writer.mts")];
 				const child = spawn(process.execPath, [...args, JSON.stringify({ path: w.statePath, iterations: 200 })], {
 					stdio: ["ignore", "pipe", "pipe"]
 				});
@@ -144,6 +168,8 @@ describe("two processes writing at once", () => {
 		const [a, b] = await Promise.all([writer(), writer()]);
 		expect(a!.landed + a!.refused).toBe(200);
 		expect(b!.landed + b!.refused).toBe(200);
+		expect(a!.landed).toBeGreaterThan(0);
+		expect(b!.landed).toBeGreaterThan(0);
 		expect(w.state().cooldownUntilMs - start).toBe(a!.landed + b!.landed);
 	}, 120_000);
 });
