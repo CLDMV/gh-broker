@@ -61,6 +61,13 @@ export async function limited<T>(
 	}
 }
 
+/** The limited client hands out nothing that could send without a limit. A symbol or `then` is asked for by the
+ * runtime itself, and there is none. */
+function refuse(owner: string, key: PropertyKey): undefined {
+	if (typeof key === "symbol" || key === "then") return undefined;
+	throw new Error(`the scrub's GitHub client sends only through request(route, params): ${owner}.${key} has no time limit`);
+}
+
 /** `source`, with every request its clients send under {@link limited}. Proxies keep Octokit's own types: only the
  * call of `request` changes. */
 export function limitedClient(source: () => Octokit, ms: number): () => Octokit {
@@ -78,8 +85,9 @@ export function limitedClient(source: () => Octokit, ms: number): () => Octokit 
 				return limited({ name, write, ms: own, outer }, (signal) =>
 					Reflect.apply(send, undefined, [route, { ...params, request: { ...options, signal } }])
 				);
-			}
+			},
+			get: (_target, key) => refuse("request", key)
 		});
-		return new Proxy(client, { get: (target, key) => (key === "request" ? request : Reflect.get(target, key)) });
+		return new Proxy(client, { get: (_target, key) => (key === "request" ? request : refuse("client", key)) });
 	};
 }
