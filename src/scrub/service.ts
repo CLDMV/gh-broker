@@ -377,6 +377,12 @@ function settledSecrets(chain: ChainRecord): Set<string> {
 	return new Set([...done, ...(chain.waivedItems.secret_access ?? []).map((w) => w.item)]);
 }
 
+/** The one failure of an item that counts: the last from trying it, else its read failure. */
+function lastFailure(chain: ChainRecord, kind: string, item: string): RestoreFailure | undefined {
+	const all = (chain.restoreFailures[kind] ?? []).filter((f) => f.item === item);
+	return all.filter((f) => f.kind !== "read").at(-1) ?? all.at(-1);
+}
+
 /** Who may waive what, for restore_waive and for root's waive: why this caller may not waive the item, or undefined. */
 export function waiveRefusal(chain: ChainRecord, kind: string, item: string, by: "agent" | "root"): string | undefined {
 	const what = `"${item}" under ${kind}`;
@@ -385,7 +391,7 @@ export function waiveRefusal(chain: ChainRecord, kind: string, item: string, by:
 	if (item === "actions:off") return `${what} can't be waived: it records that Actions could not be switched back off`;
 	if (by === "agent" && kind === "environments" && protectedEnvironments(chain).includes(item))
 		return `"${item}" is a protected environment (the snapshot's protection rules are access control) — waiving it needs ROOT: ${run}`;
-	const seen = (chain.restoreFailures[kind] ?? []).find((f) => f.item === item);
+	const seen = lastFailure(chain, kind, item);
 	if (!seen)
 		return by === "root"
 			? `${what} is not root-waivable: the broker has recorded no failure for it`
@@ -434,9 +440,15 @@ const UNDONE: Record<string, string> = {
 /** What root's waive of an access item or `actions` leaves undone, or undefined for any other kind. */
 export function staysUndone(chain: ChainRecord, kind: string, item: string): string | undefined {
 	if (!ACCESS_KINDS.includes(kind) && kind !== "actions" && kind !== "secret_access") return undefined;
-	const last = (chain.restoreFailures[kind] ?? []).filter((f) => f.item === item).at(-1);
 	const left = UNDONE[kind] ?? "It stays unset until someone sets it.";
-	return `waived ${kind} "${item}" on ${chain.oldName} (last failure: ${last?.status}). ${left}`;
+	return `waived ${kind} "${item}" on ${chain.oldName} (last failure: ${lastFailure(chain, kind, item)?.status}). ${left}`;
+}
+
+/** The one way a phase goes back: a switch back off that failed leaves Actions on, so a waive of `actions` no
+ * longer holds and a chain it moved to `actions-on` is `restored` again. */
+function dropActionsWaiver(chain: ChainRecord): ChainRecord {
+	const phase = chain.phase === "actions-on" ? "restored" : chain.phase;
+	return { ...chain, phase, waivedItems: { ...chain.waivedItems, actions: [] } };
 }
 
 /**
@@ -4685,11 +4697,6 @@ export class ScrubService implements ScrubVerbs {
 		}, refundUnsaved);
 	}
 
-	/** Whether the upstream response proves nothing was written (design #291 §3, Q6): the
-	 * REST 403/429 rate-limit and 404/422 refusals, or a GraphQL failure carrying its parsed
-	 * errors with EVERY error RATE_LIMITED, NOT_FOUND or UNPROCESSABLE and no data (the
-	 * helper throws GraphqlNoDataError only when the data is unusable). 5xx, timeouts,
-	 * dropped connections and GraphQL partial successes are never refunded. */
 	private isRateLimit(err: unknown): boolean {
 		const status = errStatus(err);
 		return (status === 429 || status === 403) && this.isRefundable(err);
@@ -4710,6 +4717,11 @@ export class ScrubService implements ScrubVerbs {
 		}
 	}
 
+	/** Whether the upstream response proves nothing was written (design #291 §3, Q6): the
+	 * REST 403/429 rate-limit and 404/422 refusals, or a GraphQL failure carrying its parsed
+	 * errors with EVERY error RATE_LIMITED, NOT_FOUND or UNPROCESSABLE and no data (the
+	 * helper throws GraphqlNoDataError only when the data is unusable). 5xx, timeouts,
+	 * dropped connections and GraphQL partial successes are never refunded. */
 	private isRefundable(err: unknown): boolean {
 		const status = errStatus(err);
 		if (status === 429 || status === 404 || status === 422) return true;
@@ -7203,19 +7215,23 @@ export class ScrubService implements ScrubVerbs {
 		failed: Record<string, RestoreFailure[]>,
 		readState: () => ScrubState = () => this.mustRead()
 	): Promise<ChainPhase> {
+		// A switch on that failed may still have landed, so a try counts, whatever it answered.
+		let tried = Boolean(applied.actions?.length || failed.actions?.length);
 		const save = () =>
 			this.store.run((): ChainPhase | undefined => {
 				const state = readState();
 				const scope2 = this.resolveSentScope(state, "settings_restore", scope);
-				if (applied.actions?.length && actionsWaived(scope2.chain)) return undefined;
+				if (tried && actionsWaived(scope2.chain)) return undefined;
 				return this.recordRestoreResult(state, scope2, applied, failed, (line) =>
 					this.manualLine(scope.scrub.scrubId, scope.chain.oldName, line)
 				).phase;
 			});
 		const phase = await save();
 		if (phase !== undefined) return phase;
-		await this.switchActionsOff(scope.chain, (failed.actions ??= []));
+		if (await this.switchActionsOff(scope.chain, (failed.actions ??= [])))
+			failed.actions = failed.actions.filter((f) => f.item !== "actions:off");
 		applied.actions = [];
+		tried = false;
 		return (await save())!;
 	}
 
@@ -7246,9 +7262,11 @@ export class ScrubService implements ScrubVerbs {
 			for (const f of items) {
 				// A real try replaces a read failure; a read failure never replaces a real one.
 				if (f.kind === "read" && known.some((k) => k.item === f.item && k.kind !== "read")) continue;
-				if (known.some((k) => k.item === f.item && k.status === f.status && k.kind === f.kind)) continue;
-				known = known.filter((k) => k.item !== f.item || k.kind !== "read");
-				known.push(f);
+				const same = (k: RestoreFailure): boolean => k.item === f.item && k.status === f.status && k.kind === f.kind;
+				const again = known.some(same);
+				// The newest try goes last, also when it failed as an earlier one did.
+				known = [...known.filter((k) => !same(k) && (k.item !== f.item || k.kind !== "read")), f];
+				if (again) continue;
 				const seen = { ...chain, restoreFailures: { ...restoreFailures, [kind]: known } };
 				const next =
 					f.item === "actions:off"
@@ -7262,14 +7280,11 @@ export class ScrubService implements ScrubVerbs {
 			}
 			restoreFailures[kind] = known;
 		}
-		// A switch back off that failed leaves Actions on, so a waive of `actions` no longer holds.
-		const waivedItems =
-			actionsWaived(chain) && failed.actions?.some((f) => f.item === "actions:off")
-				? { ...chain.waivedItems, actions: [] }
-				: chain.waivedItems;
-		const next = { ...chain, ...more, restoreKinds, restoreFailures, waivedItems };
+		const saved = { ...chain, ...more, restoreKinds, restoreFailures };
+		const off = failed.actions?.some((f) => f.item === "actions:off") === true;
+		const next = off && actionsWaived(chain) ? dropActionsWaiver(saved) : saved;
 		const phase = advance(next).phase;
-		this.writeChain(state, scope2.scrub.scrubId, { ...next, ...(phase !== chain.phase ? { phase } : {}) });
+		this.writeChain(state, scope2.scrub.scrubId, { ...next, phase });
 		return { phase };
 	}
 
@@ -7742,6 +7757,14 @@ export class ScrubService implements ScrubVerbs {
 			...(allowed !== undefined ? { allowed_actions: allowed } : {}),
 			...(shaPinning ? { sha_pinning_required: true } : {})
 		};
+		const retry = (): string => {
+			const seen = {
+				...chain,
+				restoreFailures: { ...chain.restoreFailures, actions: [...(chain.restoreFailures.actions ?? []), ...failed] }
+			};
+			const agent = waiveRefusal(seen, "actions", "actions", "agent") === undefined;
+			return `retry settings_restore actions or ${agent ? "waive it" : "have root waive it"}`;
+		};
 		const describe = () => `enabled ${enabled}${allowed ? `, ${allowed}` : ""}${shaPinning ? ", sha_pinning_required" : ""}`;
 		try {
 			await this.pacer.acquire();
@@ -7754,7 +7777,7 @@ export class ScrubService implements ScrubVerbs {
 			this.manualLine(
 				"",
 				chain.oldName,
-				`the Actions permissions the snapshot held (${describe()}) could not be applied (${errMessage(err)}) — Actions stays OFF; retry settings_restore actions or waive it`
+				`the Actions permissions the snapshot held (${describe()}) could not be applied (${errMessage(err)}) — Actions stays OFF; ${retry()}`
 			);
 			return false;
 		}
@@ -7771,7 +7794,7 @@ export class ScrubService implements ScrubVerbs {
 			this.manualLine(
 				"",
 				chain.oldName,
-				`the snapshot's selected actions could not be applied (${errMessage(err)}) — ${undid ? "Actions was put back OFF" : "putting Actions back OFF FAILED; set them off by hand"}; retry settings_restore actions or waive it`
+				`the snapshot's selected actions could not be applied (${errMessage(err)}) — ${undid ? "Actions was put back OFF" : "putting Actions back OFF FAILED; set them off by hand"}; ${retry()}`
 			);
 			return false;
 		}

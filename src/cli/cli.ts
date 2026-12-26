@@ -63,7 +63,7 @@ Commands:
   scrub resolve <chain> <record> --adopted <node id> | --not-transferred
                              settle a pending transfer record (\`resolve <chain> claim\` clears a wedging claim)
   scrub waive <chain> <kind> <item> --reason <text>
-                             waive a restore item that failed with a 403, a mapping failure or a protected environment
+                             waive a restore item or an org secret grant the broker recorded as failed
   scrub lock-clear <scrubId> clear a holding lock a dead scrub left behind (refused while holding has issues)
   scrub retire <chain>       abandon a scrub cycle: the chain goes to aborted, the guard lifts
   scrub show-archive <chain> print the chain's issue archive
