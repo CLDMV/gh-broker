@@ -46,11 +46,12 @@ import {
 	retireWay,
 	recordedNodes,
 	strandedChain,
-	withoutDeleteApprovals
+	withoutDeleteApprovals,
+	uncheckedNote
 } from "../scrub/reservations.ts";
 import { couldBeFrom, sourcePlace, theTransferred, type ListedIssue, type ScrubGithub } from "../scrub/github.ts";
 import { secondOf } from "../scrub/narrow.ts";
-import { type ArchiveIdentity } from "../scrub/types.ts";
+import { type ArchiveIdentity, effectiveNow } from "../scrub/types.ts";
 import type { HoldingMarker } from "../core/verbs/scrub/holding-lock.ts";
 import { errMessage, errnoCode, errStatus, isChainArchive } from "../scrub/narrow.ts";
 import {
@@ -450,7 +451,8 @@ async function resolve(rest: string[], config: ConfigLayer, d: ScrubDeps): Promi
 		return 0;
 	}
 	const { number: holding, unchecked } = found;
-	const word = { number: pending.originalNumber, node: record, adopted, holding, at: new Date(d.now()).toISOString(), reason, unchecked };
+	const at = new Date(effectiveNow(read.state, d.now())).toISOString();
+	const word = { number: pending.originalNumber, node: record, adopted, holding, at, reason, unchecked };
 	saveRootRecord(
 		config,
 		d,
@@ -458,7 +460,7 @@ async function resolve(rest: string[], config: ConfigLayer, d: ScrubDeps): Promi
 		{ ...chain, movedOut, confirmed: [...(chain.confirmed ?? []), word] },
 		`${chain.oldName}: issue #${pending.originalNumber} is recorded as matched by hand to holding issue #${holding} by root: ${reason}`
 	);
-	d.log(`resolved ${key} at ${chainName} as in-holding under ${adopted}, on your word.`);
+	d.log(`resolved ${key} at ${chainName} as in-holding under ${adopted}, on your word.${uncheckedNote(unchecked)}`);
 	return 0;
 }
 
@@ -467,7 +469,7 @@ const ROOT_REASON_MAX = 300;
 
 /** {@link saveChain} for a record root makes on its own word, which also ends the delete approvals of the repo. */
 function saveRootRecord(config: ConfigLayer, d: ScrubDeps, read: ChainRead, after: ChainRecord, line: string): void {
-	const now = d.now();
+	const now = effectiveNow(read.state, d.now());
 	const next = withoutDeleteApprovals(withChain(read, after), read.chain, now, cooldownMs(config, now));
 	saveWithLine(d, config, read.path, next, read.seen, line);
 }
@@ -543,6 +545,8 @@ async function proveAdopted(
 	const node =
 		(await readFor(`read node ${adopted}`, () => d.issueOrigin(adopted))) ?? refuse(`node ${adopted} is not an issue GitHub can find`);
 	if (node.repoDatabaseId !== holdingId) refuse(`node ${adopted} is in repo id ${node.repoDatabaseId}, not in the holding repo`);
+	// A record without a time is judged by the named issue's, so its rivals are still looked for.
+	const at = createdAt || node.createdAt;
 	if (createdAt && secondOf(node.createdAt, "its creation time") !== secondOf(createdAt, "the recorded creation time"))
 		unsure(`node ${adopted} was created at ${node.createdAt}, not at the recorded ${createdAt}`, "");
 	if (!node.from.includes(chain.oldId)) {
@@ -551,13 +555,12 @@ async function proveAdopted(
 		unsure(`${why} (GitHub hides the source of one of its transfers)`);
 	}
 	const found = { number: node.number, createdAt: node.createdAt, unchecked };
-	if (!createdAt) return found;
 	// The history names the old repo here; a record of any other repo it names could be this issue's as well.
-	const rivals = pendingAt(state, scope, createdAt, [`pending:${record}`], node.from);
+	const rivals = pendingAt(state, scope, at, [`pending:${record}`], node.from);
 	if (rivals.length > 0) unsure(`another pending record (${rivals.join(", ")}) of that second fits ${adopted} as well`);
 	let listed: ListedIssue[];
 	try {
-		listed = await d.holdingIssuesAt(holdingId, createdAt);
+		listed = await d.holdingIssuesAt(holdingId, at);
 	} catch (err) {
 		const why = `could not list the holding issues of that second (${errMessage(err)})`;
 		if (!(err instanceof Error && "pageCap" in err)) refuse(why);
@@ -572,7 +575,10 @@ async function proveAdopted(
 		unsure(`${errMessage(err)}: ${links.join("; ")}`);
 		return found;
 	}
-	if (fit?.nodeId !== adopted) unsure(`node ${adopted} is not among the holding repo's issues of that second`, "");
+	if (fit?.nodeId !== adopted) {
+		const other = fit ? `; the one that fits is ${candidate(config.scrub?.holdingRepo, fit)}` : "";
+		unsure(`node ${adopted} is not among the holding repo's issues of that second${other}`, "");
+	}
 	return found;
 }
 

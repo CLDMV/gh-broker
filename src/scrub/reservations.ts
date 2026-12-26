@@ -157,8 +157,18 @@ export function retireWay(chain: ChainRecord): string {
 export function rootRecords({ confirmed }: Pick<ChainRecord, "confirmed">): Array<{ at: string; line: string }> {
 	return (confirmed ?? []).map((r) => ({
 		at: r.at,
-		line: `#${r.number} matched by hand to holding issue #${r.holding}: ${quoteName(r.reason)}`
+		line: `#${r.number} matched by hand to holding issue #${r.holding}: ${quoteName(r.reason)}${uncheckedNote(r.unchecked)}`
 	}));
+}
+
+/** What GitHub couldn't answer for a record, or nothing. */
+export function uncheckedNote(unchecked: readonly string[]): string {
+	return unchecked.length === 0 ? "" : ` (not checked: ${escapeText(unchecked.join("; "))})`;
+}
+
+/** The records a delete of the chain's repo is shown with; no other step shows them. */
+export function recordedForDelete(step: string, chain: ChainRecord | undefined): string[] {
+	return step === "delete" && chain ? rootRecords(chain).map((r) => r.line) : [];
 }
 
 /** The state after a root record on `chain`: no batch item left ready to delete its repo, and no delete reservation
@@ -634,8 +644,8 @@ export function reserveResult(input: {
 	further?: { oldId: number; phase: string; matter: string; rest: string[]; workflows?: string[] } | undefined;
 	/** scrub.batchGrantSeconds, for the batch grant window's honest rendering. */
 	grantSeconds?: number;
-	/** A single delete's {@link rootRecords} lines. */
-	recorded?: string[] | undefined;
+	/** Each item's {@link recordedForDelete}, by index; a single delete's is the first. */
+	recorded?: string[][] | undefined;
 }): { summary: string[]; detail: Record<string, unknown> } {
 	const { reservation, identity } = input;
 	const detail: Record<string, unknown> = {
@@ -660,7 +670,8 @@ export function reserveResult(input: {
 				reservation.step === "delete"
 					? ` — npm provenance: ${item.npmProvenance ? "attested" : "none"}${item.npm ? ` [${item.npm.note}]` : ""}`
 					: "";
-			return ` — ${counts}${provenance}${input.notes?.[i] ?? ""}`;
+			const lines = input.recorded?.[i] ?? [];
+			return ` — ${counts}${provenance}${lines.length > 0 ? ` — recorded by root: ${lines.join("; ")}` : ""}`;
 		};
 		const summary = batchResultLines({
 			step: reservation.step,
@@ -719,6 +730,7 @@ export function reserveResult(input: {
 	const summary = further
 		? [line1, further.matter, `${line3.slice(0, -1)}, and only after reading the lines below.`, ...further.rest]
 		: [line1, line2, line3];
-	if (input.recorded?.length) summary.push(`Recorded by root in ${identity.fullName}:`, ...input.recorded);
+	const recorded = input.recorded?.[0] ?? [];
+	if (recorded.length > 0) summary.push(`Recorded by root in ${identity.fullName}:`, ...recorded);
 	return { summary, detail };
 }
