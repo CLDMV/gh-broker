@@ -486,6 +486,17 @@ function refuseUnlessPrivate(privacy: RepoPrivacy, name: string, action: string,
 	throw new ScrubRefusal(why, { scrub: context });
 }
 
+/** Why the last read before a transfer back stops it, or undefined: the repo may have been made public meanwhile. */
+async function madePublic(
+	chain: Pick<ChainRecord, "oldName" | "oldId" | "newId">,
+	dest: RepoIdentity,
+	which: "recreated" | "original"
+): Promise<Error | undefined> {
+	if ((await repoPrivacy(chain, async () => dest, which)) === "private") return undefined;
+	const why = `${dest.fullName} doesn't read as private, and GitHub doesn't transfer issues from a private repo to a public one`;
+	return Object.assign(new Error(why), { status: 422 }); // nothing was sent, so the budget goes back
+}
+
 /** A switch back off that failed leaves Actions on, so a waive of `actions` no longer holds, an earlier applied
  * `actions` doesn't either, and a chain at `actions-on` is `restored` again. */
 function dropActionsWaiver(chain: ChainRecord): ChainRecord {
@@ -6040,6 +6051,8 @@ export class ScrubService implements ScrubVerbs {
 		await this.pacer.acquire();
 		let returned: { number: number; nodeId?: string };
 		let gone = false;
+		/** The last read stopped it: nothing was asked of GitHub. */
+		let held = false;
 		try {
 			// The destination is the live repo at the chain's recorded name, its id compared
 			// (a squatter at the name has a different id; a rename follows the redirect with
@@ -6051,18 +6064,28 @@ export class ScrubService implements ScrubVerbs {
 					status: 404
 				});
 			}
+			const stop = await madePublic(scope.chain, dest, "original");
+			if (stop) {
+				held = true;
+				throw stop;
+			}
 			returned = await this.gh.transferNode(transfer.nodeId, dest.fullName);
 		} catch (err) {
 			const refundable = this.isRefundable(err);
 			const why = escapeText(errMessage(err));
 			// After a read put it in holding, a refusal of the transfer itself is one a person can get past.
 			const byHand =
-				next.holding !== undefined && this.holdingRepoName && !gone && !this.isRateLimit(err) && (refundable || this.isForbidden(err))
+				next.holding !== undefined &&
+				this.holdingRepoName &&
+				!gone &&
+				!held &&
+				!this.isRateLimit(err) &&
+				(refundable || this.isForbidden(err))
 					? `GitHub refused to transfer issue #${transfer.originalNumber} back to ${scope.chain.oldName} (${why}). It was in the holding repo when this call read it. Do it by hand:\n1. Open https://github.com/${this.holdingRepoName}/issues/${next.holding}\n2. Choose "Transfer issue" in the right-hand column, then ${scope.chain.oldName}.\n3. Run abort again. It finds the issue there and goes on.`
 					: undefined;
 			if (refundable) {
 				// A rate limit or a missing old repo says nothing about the issue, so it isn't one to read first.
-				const unmarked = gone || this.isRateLimit(err) ? { retry: retryBefore } : undefined;
+				const unmarked = gone || held || this.isRateLimit(err) ? { retry: retryBefore } : undefined;
 				await this.refundBudget(scope, scope.session, "abortTransfers", unmarked);
 				const failure = `the transfer back of #${transfer.originalNumber} failed (${errMessage(err)}) — nothing was written, and the op is refunded`;
 				throw new ScrubRefusal(byHand ?? `${failure}${gone ? retireWay(scope.chain) : ""}`, { scrub: context });
@@ -9248,6 +9271,8 @@ export class ScrubService implements ScrubVerbs {
 				throw Object.assign(new Error(`the recreated repo (id ${newId}) is gone — the transfer back has nowhere to land`), {
 					status: 404
 				});
+			const stop = await madePublic(scope.chain, dest, "recreated");
+			if (stop) throw stop;
 			const transferred = await this.gh.transferNode(sourceNodeId, dest.fullName);
 			landed = transferred.number;
 		} catch (err) {
