@@ -324,7 +324,7 @@ describe("the root-side scrub CLI (design #291 §3c/§4c)", () => {
 		expect(chain.haltMore ?? []).toHaveLength(0); // the batch reason is gone
 	});
 
-	it("resume --accept-shift refuses a batch-kind primary, then --after-batch promotes the shift (M2)", async () => {
+	it("resume --accept-shift lifts the shift behind a batch halt, then --after-batch lifts the rest (M2)", async () => {
 		// The batch halt is the primary and a shift halt sits in haltMore.
 		const mk = (halt: Record<string, unknown>, haltMore: Array<Record<string, unknown>>) =>
 			harness({
@@ -351,23 +351,18 @@ describe("the root-side scrub CLI (design #291 §3c/§4c)", () => {
 		const h = mk({ at: iso(T0), reason: "the repo still has issues (batch-refused)", kind: "batch-refused", grantId: "grant-1" }, [
 			shiftHalt
 		]);
-		// --accept-shift on a batch-kind primary is refused: --after-batch is the recovery.
-		await expect(scrubCommand("resume", ["example-org/repo", "--accept-shift"], h.config, h.deps)).rejects.toThrow(
-			/is a batch halt \(batch-refused\); resume --after-batch is its recovery/
-		);
-		// --after-batch promotes the shift halt to the primary.
-		const code = await scrubCommand("resume", ["example-org/repo", "--after-batch"], h.config, h.deps);
+		// --accept-shift lifts the shift, though the batch halt is the primary.
+		const code = await scrubCommand("resume", ["example-org/repo", "--accept-shift"], h.config, h.deps);
 		expect(code).toBe(0);
 		const chain = readScrubFile(h.statePath).state.scrubs!["scrub-1"]!.chains[0]!;
-		expect(chain.halt?.kind).toBe("shift");
+		expect(chain.halt?.kind).toBe("batch-refused");
 		expect(chain.haltMore ?? []).toHaveLength(0);
-		// The promoted shift halt's recovery then runs.
-		const h2 = mk(chain.halt as unknown as Record<string, unknown>, []);
-		(h2.deps.identity as ReturnType<typeof vi.fn>).mockResolvedValue(undefined);
-		const code2 = await scrubCommand("resume", ["example-org/repo", "--accept-shift"], h2.config, h2.deps);
+		expect(chain.offset).toBe(1); // landed 9, original 8
+		// The batch halt still needs its own flag.
+		const code2 = await scrubCommand("resume", ["example-org/repo", "--after-batch"], h.config, h.deps);
 		expect(code2).toBe(0);
-		const chain2 = readScrubFile(h2.statePath).state.scrubs!["scrub-1"]!.chains[0]!;
-		expect(chain2.halt).toBeNull(); // the shift recovery unhalted the chain
+		const chain2 = readScrubFile(h.statePath).state.scrubs!["scrub-1"]!.chains[0]!;
+		expect(chain2.halt).toBeNull();
 	});
 
 	it("resume --after-batch promotes an accumulated create-unproven halt (M2, second order)", async () => {
