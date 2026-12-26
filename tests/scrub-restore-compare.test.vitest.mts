@@ -14,7 +14,7 @@
  */
 
 /**
- * The restore says what is true (#397, #399): the lists are read before anything is spent, `settings_diff` sees
+ * The restore says what is true (#397, #399): the lists are read before anything is written, `settings_diff` sees
  * every setting it names, and `finish` says what was compared.
  */
 
