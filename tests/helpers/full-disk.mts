@@ -17,7 +17,7 @@
  * A full disk as the state file's writer meets it: the lock can still be made (a short link needs no room), the temp
  * file can't. A test file mocks node:fs with {@link fullDisk} and then names the state files that find no room.
  */
-import { dirname } from "node:path";
+import { basename, dirname, join } from "node:path";
 
 type Fs = typeof import("node:fs");
 
@@ -31,7 +31,7 @@ export function fullDisk(fs: Fs): Fs {
 		...fs,
 		openSync: (...args: Parameters<Fs["openSync"]>) => {
 			const path = String(args[0]);
-			if ([...full].some((state) => path.startsWith(`${state}.tmp-`)))
+			if ([...full].some((state) => path.startsWith(join(dirname(state), `.${basename(state)}.`)) && path.endsWith(".tmp")))
 				throw Object.assign(new Error(`ENOSPC: no space left on device, open '${path}'`), { code: "ENOSPC" });
 			return fs.openSync(...args);
 		}
