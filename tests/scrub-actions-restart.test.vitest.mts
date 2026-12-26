@@ -141,7 +141,7 @@ describe("the note of a switch on", () => {
 
 	it("anything but the note's shape refuses the file", () => {
 		const h = built({ switching: { actions: 5 } as never });
-		expect(() => readScrubFile(join(h.dir, "scrub-state.json"))).toThrow();
+		expect(readScrubFile(join(h.dir, "scrub-state.json")).status).toBe("corrupt");
 		expect(stored(built({ switching: NOTE })).switching).toEqual(NOTE);
 	});
 });
