@@ -90,8 +90,18 @@ import {
 } from "../scrub/service.ts";
 import { HALT_WAYS, haltsOf, resumeCommand, type ResumeWay } from "../scrub/phases.ts";
 import { emptyScrubState, type ChainRecord, type HaltRecord, type ScrubRecord, type ScrubState } from "../scrub/types.ts";
-import { deleteWentUnanswered, goneByEarlierDelete, lateDeleteLine, moveWaits, unanswered } from "../scrub/unanswered.ts";
-import { withoutTransfer } from "../scrub/moves.ts";
+import { deleteWentUnanswered, goneByEarlierDelete, lateDeleteLine, openDeletes } from "../scrub/unanswered.ts";
+import {
+	lookById,
+	openMoves,
+	recordArrival,
+	settleMoves,
+	unconfirmedLine,
+	withTransfer,
+	withoutTransfer,
+	type LookContext,
+	type OpenMove
+} from "../scrub/moves.ts";
 
 /** What each scrub command takes: how many words, which flags take a value, which are switches. */
 const COMMAND_FORMS: Record<string, { words: number; values: string[]; switches: string[]; usage: string; summary: string }> = {
@@ -289,10 +299,29 @@ async function resume(rest: string[], config: ConfigLayer, d: ScrubDeps): Promis
 	let there = afterSquat && (mine.length > 0 || chain.newId !== null) ? await d.identity(chain.oldName) : undefined;
 	// Why a recreated repo that is gone isn't started over; a squatter halt is still cleared then.
 	let why = afterSquat ? restartRefusal(chain) : undefined;
+	// Moves into a recreated repo that is gone can't arrive any more.
+	let gone: OpenMove[] = [];
 	let startOver = false;
 	if (afterSquat && chain.newId !== null && !there && why === undefined) {
 		await requireOffOwnerList(d, chain, chain.newId, "nothing is started over");
 		why = await heldRefusal(d, chain);
+		// An issue on its way into it has to be in the holding repo still.
+		gone = openMoves(chain, Number.POSITIVE_INFINITY).filter((m) => m.to === "back");
+		if (gone.length > 0) {
+			const holdingId = await holdingForLook(d);
+			const context = lookContext(
+				d,
+				() => read.state,
+				read.scrub.scrubId,
+				() => chain,
+				holdingId
+			);
+			for (const move of gone) {
+				const seen = await lookById(context, move);
+				if (seen.is !== "there")
+					why = `issue #${move.record.originalNumber} was being moved into the recreated repo, which is gone, and it is not found in the holding repo${retireWay(chain)}`;
+			}
+		}
 		there = await d.identity(chain.oldName); // last before the save: the name is still free
 		startOver = !there && why === undefined;
 	}
@@ -326,7 +355,7 @@ async function resume(rest: string[], config: ConfigLayer, d: ScrubDeps): Promis
 		line = `${chain.oldName}: the batch halt(s) lifted (${kinds}); ${remaining.length} halt(s) remain`;
 		said = `resumed ${chainName}: removed ${kinds}${remaining.length > 0 ? `; ${remaining.length} halt(s) remain (the chain stays halted)` : "; the chain is unhalted"}.`;
 	} else if (startOver) {
-		updated = restartedRecreate(unhalted);
+		updated = gone.reduce((c, move) => withoutTransfer(c, move.nodeId), restartedRecreate(unhalted));
 		line = `${chain.oldName}: the recreated repo (id ${chain.newId}) is gone; the chain is back in deleted, with what was recorded about restoring it, its secrets and its onboarding dropped`;
 		said = `resumed ${chainName}: the recreated repo (id ${chain.newId}) is gone, so the chain is back in deleted and repo_create starts a new one.`;
 	} else if (afterSquat) {
@@ -389,6 +418,8 @@ async function resume(rest: string[], config: ConfigLayer, d: ScrubDeps): Promis
 		const placeholders =
 			halt.intent === "placeholder" && halt.kind === "shift" ? [...chain.placeholders, halt.nodeId!] : chain.placeholders;
 		updated = advance({ ...unhalted, offset, nextNumber, movedOut, rebuilt, foreign, placeholders });
+		// An issue that landed on another number is recorded now, so no move of it is open.
+		if (halt.kind === "shift" && halt.intent === "transfer-back") updated = withoutTransfer(updated, halt.nodeId!);
 		line =
 			halt.kind === "shift"
 				? `${chain.oldName}: issue #${halt.originalNumber} landed as #${halt.landed} (a shift, the ${halt.intent ?? "action"}'s landing); offset ${offset}, nextNumber ${nextNumber}`
@@ -401,6 +432,71 @@ async function resume(rest: string[], config: ConfigLayer, d: ScrubDeps): Promis
 	for (const h of lifted) d.log(`lifted ${h.kind}${h.kind === "batch-refused" ? " (not checked again)" : ""}: ${cleanHaltText(h.reason)}`);
 	for (const h of remaining) d.log(`still halted: ${cleanHaltText(h.reason)} — ${resumeCommand(chain.oldName, h.kind)}`);
 	return 0;
+}
+
+type Scoped = { scrub: ScrubRecord; chain: ChainRecord };
+
+/** What a look at a chain's open moves reads, for a root command. */
+function lookContext(d: ScrubDeps, state: () => ScrubState, scrubId: string, chain: () => ChainRecord, holdingId?: number): LookContext {
+	return {
+		reads: {
+			issueNodeById: (id) => d.issueNodeById(id),
+			findTransferredIssue: async (repoId, createdAt, leftOut = new Set()) => {
+				const found = theTransferred(await d.holdingIssuesAt(holding(), createdAt), repoId, leftOut);
+				return found && { nodeId: found.nodeId, number: found.number };
+			},
+			issuesAt: (fullName, repoId, createdAt) => d.issuesAt(fullName, repoId, createdAt),
+			issueAt: (fullName, number) => d.issueAt(fullName, number)
+		},
+		scrubId,
+		chain: chain(),
+		state,
+		holdingId: () => holding()
+	};
+	function holding(): number {
+		if (holdingId === undefined) throw new Error("the holding repo does not resolve");
+		return holdingId;
+	}
+}
+
+/** The holding repo's id for a look; a failed read leaves the look unable to tell. */
+const holdingForLook = (d: ScrubDeps): Promise<number | undefined> => d.holdingRepoId().catch(() => undefined);
+
+/**
+ * A root command's look at the open moves: what has arrived is recorded in the chain, with its `manual.md`
+ * lines. Nothing is sent and nothing is saved here. An arrival on a wrong number is left for the agent's call,
+ * which halts the chain.
+ */
+async function lookMoves(d: ScrubDeps, state: ScrubState, { scrub, chain }: Scoped): Promise<{ chain: ChainRecord; lines: string[] }> {
+	let current = chain;
+	const lines: string[] = [];
+	if (openMoves(current, d.now()).length === 0) return { chain, lines };
+	const holdingId = await holdingForLook(d);
+	const at = new Date(d.now()).toISOString();
+	await settleMoves(
+		{
+			context: () =>
+				lookContext(
+					d,
+					() => state,
+					scrub.scrubId,
+					() => current,
+					holdingId
+				),
+			save: async (arrivals) => {
+				for (const arrival of arrivals) {
+					const recorded = recordArrival(current, arrival, { at });
+					if (recorded.halt) continue;
+					current = advance(recorded.chain);
+					if (recorded.line) lines.push(`${current.oldName}: ${recorded.line}`);
+				}
+			}
+		},
+		() => true,
+		undefined,
+		d.now()
+	);
+	return { chain: current, lines };
 }
 
 /**
@@ -437,16 +533,18 @@ async function resolve(rest: string[], config: ConfigLayer, d: ScrubDeps): Promi
 		// non-refundable error with no takeover) wedges the walk; this drops it. The next
 		// number-consuming call re-runs the pre-check and re-claims.
 		if (!chain.claim) throw new Error(`no claim is held at ${chainName}`);
-		// A move of the claimed number with no answer keeps the number held: clearing it would let another call take it.
-		const waits = moveWaits(chain, chain.claim.number - chain.offset, d.now(), "Nothing was changed.");
-		if (waits) throw new Error(waits);
-		saveChain(
-			config,
-			d,
-			read,
-			{ ...chain, claim: null },
-			`${chain.oldName}: the number claim on #${chain.claim.number} (${chain.claim.intent}) was cleared by root`
+		// The claim goes; a move of that number that is open stays open by itself. What has arrived is recorded first.
+		const { claim } = chain;
+		const looked = await lookMoves(d, read.state, { scrub, chain });
+		const claimed = openMoves(looked.chain, Number.POSITIVE_INFINITY).find(
+			(m) => m.to === "back" && m.record.originalNumber + looked.chain.offset === claim.number
 		);
+		const kept =
+			claimed && !looked.chain.transfers?.[claimed.nodeId] ? withTransfer(looked.chain, claimed.nodeId, claim.at).chain : looked.chain;
+		saveChain(config, d, read, { ...kept, claim: null }, [
+			...looked.lines,
+			`${chain.oldName}: the number claim on #${claim.number} (${claim.intent}) was cleared by root`
+		]);
 		d.log(`cleared the claim on #${chain.claim.number} at ${chainName}.`);
 		return 0;
 	}
@@ -454,9 +552,6 @@ async function resolve(rest: string[], config: ConfigLayer, d: ScrubDeps): Promi
 	const key = `pending:${record}`;
 	const pending = chain.movedOut[key];
 	if (!pending) throw new Error(`no pending transfer record "pending:${record}" at ${chainName}`);
-	// "Not transferred" waits while the transfer can still arrive.
-	const waits = notTransferred ? moveWaits(chain, pending.originalNumber, d.now(), "Nothing was changed.") : undefined;
-	if (waits) throw new Error(waits);
 	// Root's word isn't enough: GitHub is asked first, and a read that fails or settles nothing refuses with the store
 	// untouched. `seen` was taken before the reads, so a change meanwhile stops the save.
 	const movedOut = { ...chain.movedOut };
@@ -472,6 +567,8 @@ async function resolve(rest: string[], config: ConfigLayer, d: ScrubDeps): Promi
 			`${chain.oldName}: transfer record for issue #${pending.originalNumber} resolved as never transferred`
 		);
 		d.log(`resolved ${key} at ${chainName} as never transferred.`);
+		// Root's word ends the move at once, but the request may still be on its way.
+		d.log(`The move could still arrive in the holding repo. If it does, the count before a delete finds one issue more than recorded.`);
 		return 0;
 	}
 	const found = await proveAdopted(d, config, read.state, { scrub, chain }, record, adopted, pending, reason !== undefined);
@@ -832,7 +929,7 @@ function releasePages(chain: ChainRecord, first: string): string[] {
 async function resolveDelete(read: ChainRead, config: ConfigLayer, d: ScrubDeps): Promise<number> {
 	const { chain } = read;
 	// Any phase: a delete taken over from an earlier scrub is open before this chain has deleted anything.
-	const deletes = unanswered(chain, "repo", d.now()).deletes;
+	const deletes = openDeletes(chain, d.now());
 	if (!deletes) throw new Error(`No delete of ${chain.oldName} without an answer is open. Nothing was changed.`);
 	const { first, last, release: ready } = deletes;
 	const pages = releasePages(chain, first).join(" ");
@@ -1167,23 +1264,25 @@ function handSteps(chain: ChainRecord, scrubId: string, holding: string | undefi
 /** `sudo gh-broker scrub retire <chain> [--strand <n>]`: abandon a scrub cycle — the chain goes to aborted and the guard
  * lifts. With issues in holding, or after a delete was sent, it takes `--strand` with the number of issues left behind:
  * nothing is deleted, but nothing moves them back either. */
-function retire(rest: string[], config: ConfigLayer, d: ScrubDeps): number {
+async function retire(rest: string[], config: ConfigLayer, d: ScrubDeps): Promise<number> {
 	const args = parseArgs("retire", rest);
 	const chainName = args.words[0];
 	const given = args.values["--strand"];
 	if (!chainName) throw new Error("name the chain: sudo gh-broker scrub retire <chain>");
 	const read = unfinishedChain(config, d, chainName);
-	const { scrub, chain } = read;
-	// A request that can still be on its way: wait for it (retire moves nothing, so no day is needed).
-	const open = unanswered(chain, "repo", d.now());
-	if (open.deletes?.recent !== undefined)
+	const { scrub, chain: stored } = read;
+	// A DELETE that can still be on its way: wait for it (retire moves nothing, so no day is needed).
+	const deletes = openDeletes(stored, d.now());
+	if (deletes?.recent !== undefined)
 		throw new Error(
-			`A delete of ${chain.oldName} was sent at ${open.deletes.last} and GitHub didn't confirm it. Run this again after ${new Date(open.deletes.recent).toISOString()}. Nothing was changed.`
+			`A delete of ${stored.oldName} was sent at ${deletes.last} and GitHub didn't confirm it. Run this again after ${new Date(deletes.recent).toISOString()}. Nothing was changed.`
 		);
-	const waits = moveWaits(chain, "repo", d.now(), "Nothing was changed.");
-	if (waits) throw new Error(waits);
+	// One look at the open moves. One that stays unconfirmed counts among the issues left behind.
+	const looked = await lookMoves(d, read.state, { scrub, chain: stored });
+	const { chain } = looked;
+	const unconfirmed = openMoves(chain, d.now()).map((move) => unconfirmedLine(chain, move));
 	const lateLine = deleteWentUnanswered(chain)
-		? ` ${lateDeleteLine(chain, false)}${open.deletes ? ` Don't put issues into a repo of that name before ${new Date(open.deletes.release).toISOString()}.` : ""}`
+		? ` ${lateDeleteLine(chain, false)}${deletes ? ` Don't put issues into a repo of that name before ${new Date(deletes.release).toISOString()}.` : ""}`
 		: "";
 	const count = issuesInHolding(chain).length;
 	const strands = count > 0 || chain.delete.attempted !== null;
@@ -1215,11 +1314,13 @@ function retire(rest: string[], config: ConfigLayer, d: ScrubDeps): number {
 		next,
 		strands
 			? [
+					...looked.lines,
 					`${retired}, left behind for good:`,
 					...left.map((line) => `${chain.oldName}: ${line}`),
+					...unconfirmed,
 					...(lateLine ? [`${chain.oldName}:${lateLine}`] : [])
 				]
-			: `${retired}${lateLine ? `.${lateLine}` : ""}`
+			: [...looked.lines, `${retired}${lateLine ? `.${lateLine}` : ""}`]
 	);
 	if (!strands) {
 		d.log(`retired ${chainName}: phase aborted. A later cycle starts with a fresh open.`);
@@ -1229,6 +1330,7 @@ function retire(rest: string[], config: ConfigLayer, d: ScrubDeps): number {
 	}
 	d.log(`retired ${chainName}: phase aborted. Left behind for good:`);
 	for (const line of left) d.log(`- ${line}`);
+	for (const line of unconfirmed) d.log(line);
 	for (const line of handSteps(chain, scrub.scrubId, config.scrub?.holdingRepo)) d.log(line);
 	return 0;
 }
@@ -1380,6 +1482,8 @@ export interface ScrubDeps {
 	holdingRepoId: () => Promise<number | undefined>;
 	issueNodeById: ScrubGithub["issueNodeById"];
 	issueOrigin: ScrubGithub["issueOrigin"];
+	issuesAt: ScrubGithub["issuesAt"];
+	issueAt: ScrubGithub["issueAt"];
 	holdingIssuesAt: (holdingId: number, createdAt: string) => Promise<ListedIssue[]>;
 	/** The issues of `fullName`, repo id `repoId`, created in that second. */
 	repoIssuesAt: (fullName: string, repoId: number, createdAt: string) => Promise<ListedIssue[]>;
@@ -1646,15 +1750,12 @@ function reset(config: ConfigLayer, repair: boolean, d: ScrubDeps): number {
 	// What can still arrive is forgotten with the chains: say so.
 	const forgotten = Object.values(before.state?.scrubs ?? {}).flatMap((s) => s.chains);
 	for (const chain of forgotten) {
-		const open = unanswered(chain, "repo", now);
-		if (open.deletes)
+		const deletes = openDeletes(chain, now);
+		if (deletes)
 			d.log(
-				`Warning: a delete of ${chain.oldName} was sent at ${open.deletes.last} and GitHub didn't confirm it. It can still finish, and the broker no longer knows of it: don't create a repo of that name or move issues into it before ${new Date(open.deletes.release).toISOString()}. ${lateDeleteLine(chain, false)}`
+				`Warning: a delete of ${chain.oldName} was sent at ${deletes.last} and GitHub didn't confirm it. It can still finish, and the broker no longer knows of it: don't create a repo of that name or move issues into it before ${new Date(deletes.release).toISOString()}. ${lateDeleteLine(chain, false)}`
 			);
-		if (open.move)
-			d.log(
-				`Warning: a transfer of an issue of ${chain.oldName} was sent at ${open.move.at} and got no answer. It can still arrive, and the broker no longer knows of it. Look where the issue is after ${new Date(open.move.until).toISOString()}.`
-			);
+		for (const move of openMoves(chain, now)) d.log(`Warning: ${unconfirmedLine(chain, move)} The broker no longer knows of it.`);
 	}
 	return 0;
 }

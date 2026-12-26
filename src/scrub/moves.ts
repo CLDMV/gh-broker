@@ -495,6 +495,12 @@ export function moveBeforeCreate(chain: ChainRecord, move: Pick<OpenMove, "recor
 	return `Issue #${n} is being moved back to ${chain.oldName} and GitHub hasn't confirmed it. Run issue_transfer_back for it. If that can't finish, only root can end the scrub: sudo gh-broker scrub retire ${shellQuote(chain.oldName)} --strand ${issuesInHolding(chain).length}. Nothing was created.`;
 }
 
+/** What root's commands print and write for a move that stays unconfirmed when the chain is ended or forgotten. */
+export function unconfirmedLine(chain: ChainRecord, move: Pick<OpenMove, "to" | "record">): string {
+	const way = move.to === "holding" ? "to the holding repo" : `back to ${chain.oldName}`;
+	return `Issue #${move.record.originalNumber} of ${chain.oldName} was being moved ${way} and GitHub never confirmed it. It is in one of these two repos. Look in both before you delete either.`;
+}
+
 /** The text where `repo_create` finds an open move, which only an older or imported state has: the new repo waits. */
 export function moveBeforeRepo(chain: ChainRecord, move: Pick<OpenMove, "record">): string {
 	return `Issue #${move.record.originalNumber} of ${chain.oldName} is being moved and GitHub hasn't confirmed it, so no repo was created. Only root can end the scrub: sudo gh-broker scrub retire ${shellQuote(chain.oldName)} --strand ${issuesInHolding(chain).length}.`;
