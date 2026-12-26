@@ -26,6 +26,9 @@ import { join } from "node:path";
 import { OtpGate, OtpRefusal } from "../src/otp/gate.ts";
 import { base32Encode, stepAt, totpAt } from "../src/otp/totp.ts";
 import { emptyState, emptyUser, spendRecentCodes, withoutUser, type OtpState } from "../src/otp/state.ts";
+import { freeDisk, fullDiskAt } from "./helpers/full-disk.mts";
+
+vi.mock("node:fs", async (original) => (await import("./helpers/full-disk.mts")).fullDisk(await original()));
 
 const KEY = Buffer.from("12345678901234567890", "ascii"); // the normal seed
 const KEY2 = Buffer.from("abcdefghijklmnopqrst", "ascii"); // the scrub seed
@@ -238,15 +241,15 @@ describe("separate counters, shared hard lock", () => {
 
 describe("persistence", () => {
 	it("refuses the call when the step cannot be persisted, and the code is then spent", () => {
-		// A state file in a directory that doesn't exist: the write fails the way a full disk does.
-		const h = harness({ statePath: join(ROOT, "no-such-scrub-dir", "state.json") });
+		// A full disk: the lock can be made, the temp file can't.
+		const h = harness({ statePath: fullDiskAt(join(ROOT, "no-such-scrub-dir", "state.json")) });
 		const code = h.scrubCode();
 		const err = refusal(() => h.once(code));
 		expect(err.message).toBe("OTP could not be checked: the broker could not save its OTP state. Nothing was run.");
 		expect(err.audit.otp).toBe("single-use");
 		// The step counts as spent in memory even though the write failed (the same contract
 		// as the normal gate), so a retry after the disk recovers cannot replay the code.
-		mkdirSync(join(ROOT, "no-such-scrub-dir"), { recursive: true });
+		freeDisk(join(ROOT, "no-such-scrub-dir", "state.json"));
 		expect(refusal(() => h.once(code)).message).toMatch(/is spent/);
 	});
 
@@ -283,19 +286,18 @@ describe("the scrub gate without config.scrub", () => {
 
 describe("the shared unsaved marker", () => {
 	it("a scrub counter that cannot be saved blocks the normal gate too, until the flush lands", () => {
-		// A bad scrub code cannot be counted: the state file sits in a directory that doesn't
-		// exist, so the counter lives in memory only and the user is marked unsaved.
-		const h = harness({ statePath: join(ROOT, "no-such-shared-dir", "state.json") });
+		// A bad scrub code cannot be counted: there is no room to save the state file, so the counter lives in memory only and the user is marked unsaved.
+		const h = harness({ statePath: fullDiskAt(join(ROOT, "no-such-shared-dir", "state.json")) });
 		const err = refusal(() => h.once("000000"));
 		expect(err.audit.otp).toBe("single-use");
 		expect(err.message).toMatch(/1 of 5 bad codes/);
 		// The user is now unsaved, so the NORMAL gate refuses too — its flush attempt fails
-		// the same way while the directory is still missing.
+		// the same way while the disk is still full.
 		const normal = refusal(() => h.auth(h.normalCode()));
 		expect(normal.audit.otp).toBe("refused");
-		// Once the directory exists, the flush lands on the next attempt (the scrub counter
+		// Once there is room, the flush lands on the next attempt (the scrub counter
 		// with it) and the normal gate runs again.
-		mkdirSync(join(ROOT, "no-such-shared-dir"), { recursive: true });
+		freeDisk(join(ROOT, "no-such-shared-dir", "state.json"));
 		expect(h.auth(h.normalCode())).toMatchObject({ otp: "opened" });
 		expect(h.readState().scrub?.users.repo?.failures).toBe(1); // the scrub counter landed with the flush
 	});
