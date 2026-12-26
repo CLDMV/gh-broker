@@ -383,6 +383,33 @@ describe("the actions over an open move", () => {
 		expect(calls).toEqual(["look", "send"]);
 	});
 
+	it("a move back that arrives under a new id is found by the next call, not taken for a foreign issue", async () => {
+		let sent = false;
+		let listed = false;
+		const transferNode = vi.fn(async () => {
+			sent = true;
+			throw noAnswer();
+		});
+		const { run, stored } = broker(
+			created(),
+			{
+				issueNodeById: vi.fn(async () => (sent ? undefined : at("n4", 1, HOLDING_ID))),
+				issuesAt: vi.fn(async () => (listed ? [{ nodeId: "n4-new", number: 4, from: [HOLDING_ID] }] : [])),
+				issueAt: vi.fn(async () =>
+					listed ? { gone: false, nodeId: "n4-new", id: 900, number: 4, body: "", createdAt: iso(T0), author: "repo-scrub" } : undefined
+				),
+				transferNode
+			},
+			NEW_ID
+		);
+		await expect(run("issue_transfer_back", { originalNumber: 4 })).rejects.toThrow();
+		listed = true;
+		expect(await run("issue_transfer_back", { originalNumber: 4 })).toMatchObject({ adopted: true, landed: 4 });
+		expect(stored().halt).toBeUndefined();
+		expect(stored().movedOut.n4).toMatchObject({ resolution: "transferred-back", landedNumber: 4 });
+		expect(transferNode).toHaveBeenCalledTimes(1);
+	});
+
 	it("9: an issue that may be one the chain has in holding is not moved out again", async () => {
 		const record = before({ movedOut: { "old-4": held(4) } });
 		const gh = (read: number) => ({
