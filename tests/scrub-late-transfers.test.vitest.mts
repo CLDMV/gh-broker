@@ -13,7 +13,7 @@
  *
  */
 
-/** Transfers that got no answer (#383): the entry in `transfers`, the 10 minutes, and what waits for them. */
+/** Transfers that got no answer (#383): the entry in `transfers`, the look and the second request, and what waits for them. */
 
 import { describe, it, expect, afterAll, vi } from "vitest";
 import { readFileSync, writeFileSync } from "node:fs";
@@ -54,53 +54,46 @@ const inHolding = (h: Harness): void =>
 	void fn(h.github.issueNodeById).mockResolvedValue({ nodeId: "node-4", number: 1, repoDatabaseId: 2 });
 
 describe("a transfer to holding that got no answer", () => {
-	it("20: keeps its record and its entry, and a second call waits while the issue is still in the old repo", async () => {
+	it("20: still in the old repo: sent a second time, and the record and the entry stay", async () => {
 		const h = harness({ chains: [outChain()] });
 		transferHangs(h);
-		const sentAt = iso(h.clock.t);
+		stillInOldRepo(h);
 		await expect(h.call({ action: "issue_transfer_out", ...ARGS })).rejects.toThrow();
+		expect(fn(h.github.transferIssueToHolding)).toHaveBeenCalledTimes(2);
 		expect(chainOf(h).movedOut["pending:node-4"]).toBeDefined();
 		expect(Object.keys(chainOf(h).transfers ?? {})).toEqual(["node-4"]);
-		stillInOldRepo(h);
-		h.clock.t += MINUTE;
-		const before = chainOf(h);
-		await expect(h.call({ action: "issue_transfer_out", ...ARGS })).rejects.toThrow(
-			new RegExp(
-				`^A transfer of issue #4 of example-org/repo was sent at ${before.transfers!["node-4"]} and got no answer\\. It can still arrive\\. Run this again after `
-			)
-		);
-		expect(chainOf(h).movedOut["pending:node-4"]).toBeDefined();
-		expect(sentAt <= before.transfers!["node-4"]!).toBe(true);
 	});
 
-	it("20: after 10 minutes the record is dropped and the issue is found again", async () => {
+	it("20: a later call looks first and sends it again, however much later", async () => {
 		const h = harness({ chains: [outChain()] });
 		transferHangs(h);
-		await expect(h.call({ action: "issue_transfer_out", ...ARGS })).rejects.toThrow();
 		stillInOldRepo(h);
+		await expect(h.call({ action: "issue_transfer_out", ...ARGS })).rejects.toThrow();
 		fn(h.github.transferIssueToHolding).mockResolvedValue({ nodeId: "node-4-holding", number: 1 });
-		h.clock.t += 10 * MINUTE;
+		h.clock.t += 20 * MINUTE;
 		await h.call({ action: "issue_transfer_out", ...ARGS });
 		expect(chainOf(h).movedOut["pending:node-4"]).toBeUndefined();
 		expect(chainOf(h).movedOut["node-4-holding"]).toMatchObject({ originalNumber: 4, resolution: "in-holding" });
 		expect(chainOf(h).transfers ?? {}).toEqual({});
 	});
 
-	it("an entry older than 10 minutes is dropped when another is saved", async () => {
+	it("an entry stays when another is saved, however old it is", async () => {
 		const h = harness({ chains: [outChain({ transfers: { "node-old": iso(T0 - 10 * MINUTE) } })] });
 		transferHangs(h);
+		stillInOldRepo(h);
 		await expect(h.call({ action: "issue_transfer_out", ...ARGS })).rejects.toThrow();
-		expect(Object.keys(chainOf(h).transfers ?? {})).toEqual(["node-4"]);
+		expect(Object.keys(chainOf(h).transfers ?? {}).sort()).toEqual(["node-4", "node-old"]);
 	});
 
 	it("21: the issue shows up in holding after 5 minutes: it is recorded and the entry goes", async () => {
 		const h = harness({ chains: [outChain()] });
 		transferHangs(h);
+		stillInOldRepo(h);
 		await expect(h.call({ action: "issue_transfer_out", ...ARGS })).rejects.toThrow();
 		inHolding(h);
 		fn(h.github.allIssues).mockResolvedValue({ count: 0, lowest: undefined });
 		h.clock.t += 5 * MINUTE;
-		await expect(h.call({ action: "issue_transfer_out", ...ARGS })).rejects.toThrow();
+		await h.call({ action: "issue_transfer_out", ...ARGS });
 		expect(chainOf(h).movedOut["node-4"]).toMatchObject({ originalNumber: 4, resolution: "in-holding" });
 		expect(chainOf(h).movedOut["pending:node-4"]).toBeUndefined();
 		expect(chainOf(h).transfers ?? {}).toEqual({});
@@ -131,17 +124,16 @@ describe("a transfer to holding that got no answer", () => {
 		expect(seen).toBeGreaterThan(T0); // the pacer's wait did move the clock
 	});
 
-	it("24d: the wait is counted on the system clock, also when the store's floor is ahead of it", async () => {
+	it("24d: the saved time is the system clock's, also when the store's floor is ahead of it", async () => {
 		const h = harness({ chains: [outChain()] });
 		const file = readScrubFile(h.statePath);
 		if (file.status !== "ok") throw new Error("state unreadable");
 		writeFileSync(h.statePath, JSON.stringify({ ...file.state, clockFloorMs: T0 + 30 * MINUTE }));
 		h.store.read();
 		transferHangs(h);
-		await expect(h.call({ action: "issue_transfer_out", ...ARGS })).rejects.toThrow();
 		stillInOldRepo(h);
-		h.clock.t += 5 * MINUTE;
-		await expect(h.call({ action: "issue_transfer_out", ...ARGS })).rejects.toThrow(/Run this again after /);
+		await expect(h.call({ action: "issue_transfer_out", ...ARGS })).rejects.toThrow();
+		expect(Date.parse(chainOf(h).transfers!["node-4"]!)).toBeLessThan(T0 + 30 * MINUTE);
 	});
 });
 
@@ -150,30 +142,28 @@ describe("abort's transfer back that got no answer", () => {
 	const backChain = (over: Record<string, unknown> = {}) => chainFixture({ sessions: [outSession], movedOut: two, ...over });
 	const reserve = (h: Harness) => h.call({ action: "reserve", kind: "delete", owner: "example-org", repo: "repo", ...ARGS });
 
-	it("22: a delete is refused for 10 minutes: at the reserve, in the call and in a draw", async () => {
+	const stillInHolding = (h: Harness): void =>
+		void fn(h.github.issueNodeById).mockResolvedValue({ nodeId: "node-1", number: 3, repoDatabaseId: 2 });
+
+	it("22: a delete is refused while the move is open, and goes on once it is seen to have arrived", async () => {
 		const h = harness({ chains: [backChain()], grants: [] });
+		stillInHolding(h);
 		fn(h.github.transferNode).mockImplementation(async () => {
 			throw await noAnswer();
 		});
 		await expect(h.call({ action: "abort", ...ARGS })).rejects.toThrow();
 		expect(Object.keys(chainOf(h).transfers ?? {})).toEqual(["node-1"]);
-		const sentAt = chainOf(h).transfers!["node-1"]!;
-		// The entry holds the delete even once the records are settled: put the issues back as returned.
-		const state = JSON.parse(readFileSync(h.statePath, "utf8"));
-		state.scrubs["scrub-1"].chains[0].movedOut = {};
-		writeFileSync(h.statePath, JSON.stringify(state));
-		h.store.read();
-		await expect(reserve(h)).rejects.toThrow(
-			`A transfer of an issue of example-org/repo was sent at ${sentAt} and got no answer. It can still arrive. Run this again after ${iso(Date.parse(sentAt) + 10 * MINUTE)}. Nothing was reserved.`
-		);
-		h.clock.t += 10 * MINUTE;
+		h.clock.t += 20 * MINUTE;
+		await expect(reserve(h)).rejects.toThrow(/Issue #1 is being moved.*Nothing was reserved\./);
+		fn(h.github.issueNodeById).mockResolvedValue({ nodeId: "node-1", number: 9, repoDatabaseId: 11 });
 		await reserve(h);
 		expect(h.readState().reservation).not.toBeNull();
+		expect(chainOf(h).movedOut["node-1"]).toMatchObject({ resolution: "returned" });
 	});
 
 	const addTransfer = (h: Harness, at: string): void => {
 		const state = JSON.parse(readFileSync(h.statePath, "utf8"));
-		state.scrubs["scrub-1"].chains[0].transfers = { "node-9": at };
+		state.scrubs["scrub-1"].chains[0].transfers = { "node-1": at };
 		writeFileSync(h.statePath, JSON.stringify(state));
 		h.store.read();
 	};
@@ -184,7 +174,8 @@ describe("abort's transfer back that got no answer", () => {
 		const h = harness({ chains: [backChain()] });
 		await reserve(h);
 		addTransfer(h, iso(T0));
-		await expect(repoDelete(h)).rejects.toThrow(/got no answer\. It can still arrive\. Run this again after/);
+		stillInHolding(h);
+		await expect(repoDelete(h)).rejects.toThrow(/Issue #1 is being moved/);
 		expect(h.gate.authorizeOnce).not.toHaveBeenCalled();
 		expect(fn(h.github.repoDelete)).not.toHaveBeenCalled();
 	});
@@ -196,23 +187,23 @@ describe("abort's transfer back that got no answer", () => {
 			if (fn(h.gate.authorizeOnce).mock.calls.length > 0) addTransfer(h, iso(T0));
 			return 0;
 		});
-		await expect(repoDelete(h)).rejects.toThrow(/got no answer\. It can still arrive\. Run this again after/);
+		await expect(repoDelete(h)).rejects.toThrow(/Issue #1 is being moved/);
 		expect(h.gate.authorizeOnce).toHaveBeenCalled();
 		expect(fn(h.github.repoDelete)).not.toHaveBeenCalled();
 		expect(chainOf(h).delete.attempted).toBeNull();
 	});
 
-	it("24a: a second abort that is refused and refunded puts the first entry back with its time", async () => {
+	it("24a: a refusal of a move that is sent again keeps its entry", async () => {
 		const h = harness({ chains: [backChain()] });
-		fn(h.github.transferNode).mockImplementationOnce(async () => {
+		stillInHolding(h);
+		fn(h.github.transferNode).mockImplementation(async () => {
 			throw await noAnswer();
 		});
 		await expect(h.call({ action: "abort", ...ARGS })).rejects.toThrow();
-		const first = chainOf(h).transfers!["node-1"]!;
 		h.clock.t += MINUTE;
-		fn(h.github.transferNode).mockRejectedValueOnce(await realError(answerWith(404)));
-		await expect(h.call({ action: "abort", ...ARGS })).rejects.toThrow(/nothing was written, and the op is refunded/);
-		expect(chainOf(h).transfers!["node-1"]).toBe(first);
+		fn(h.github.transferNode).mockRejectedValue(await realError(answerWith(404)));
+		await expect(h.call({ action: "abort", ...ARGS })).rejects.toThrow();
+		expect(Object.keys(chainOf(h).transfers ?? {})).toEqual(["node-1"]);
 	});
 
 	it("24b: two issues with an open transfer back: one is recorded, the other still holds the delete", async () => {
@@ -237,7 +228,16 @@ describe("abort's transfer back that got no answer", () => {
 
 describe("24e: a draw while a transfer is open", () => {
 	it("is refused with no halt, and the item stays ready", async () => {
-		const h = harness({ chains: [chainFixture({ transfers: { "node-9": iso(T0 - MINUTE) } })], grants: [grantFixture()] });
+		const h = harness({
+			chains: [
+				chainFixture({
+					movedOut: { "node-9": { originalNumber: 4, resolution: "in-holding", createdAt: iso(T0) } },
+					transfers: { "node-9": iso(T0 - MINUTE) }
+				})
+			],
+			grants: [grantFixture()]
+		});
+		fn(h.github.issueNodeById).mockResolvedValue({ nodeId: "node-9", number: 1, repoDatabaseId: 2 });
 		await expect(h.call({ action: "batch_draw", grantId: "grant-1", owner: "example-org", repo: "repo", ...ARGS })).rejects.toThrow(
 			/The item stays ready\.$/
 		);
