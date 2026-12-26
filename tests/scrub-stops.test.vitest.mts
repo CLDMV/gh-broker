@@ -183,6 +183,12 @@ describe("a further session is never refused for stops", () => {
 		await refused(h, DELETE, lost("v1.1.0"));
 	});
 
+	it("its text says when the stops couldn't be read", async () => {
+		const h = opened();
+		reads(h, unread());
+		expect(await text(h, FURTHER)).toContain("couldn't be read now; the delete checks again");
+	});
+
 	it("a release that turns immutable after its reserve doesn't end it", async () => {
 		const h = opened();
 		await h.call(FURTHER);
