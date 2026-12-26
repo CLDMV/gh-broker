@@ -25,9 +25,12 @@ import { scrubCommand, writeScrubFile } from "../src/cli/scrub.ts";
 import { readScrubFile } from "../src/scrub/store.ts";
 import type { ChainRecord, ScrubState } from "../src/scrub/types.ts";
 import { T0, chain, cleanRestoreDirs, iso, restoreHarness, scrubFixture } from "./helpers/scrub-restore-harness.mts";
-import { READ_SET } from "./scrub-batch-harness.mts";
+import { READ_SET, chainFixture, cleanHarnessDirs, harness } from "./scrub-batch-harness.mts";
 
-afterAll(() => cleanRestoreDirs());
+afterAll(() => {
+	cleanRestoreDirs();
+	cleanHarnessDirs();
+});
 
 const REPO = "example-org/repo";
 const HOLDING = "example-org/holding";
@@ -127,7 +130,7 @@ describe("resolve --gone", () => {
 		expect(repoAt).toHaveBeenCalledWith(REPO, OLD_ID, AT);
 		expect(t.stored().movedOut).toEqual({});
 		expect(t.stored().maxNumber).toBe(4);
-		expect(t.stored().lost).toEqual([{ number: 4, node: "node-1", at: iso(T0 + 1_000), reason: "not found" }]);
+		expect(t.stored().lost).toEqual([{ number: 4, node: "node-1", at: iso(T0 + 1_000), reason: "not found", unchecked: [] }]);
 		expect(t.h.manual()).toContain(`${REPO}: issue #4 is recorded as lost by root: not found`);
 	});
 
@@ -171,6 +174,25 @@ describe("resolve --gone", () => {
 		});
 		await expect(t.gone()).resolves.toBe(0);
 		expect(t.out.join("\n")).toMatch(/may be another record.s issue.*node node-99/s);
+	});
+
+	it("keeps what turned up with the record, for the command's output and the delete's approval", async () => {
+		const t = setup({
+			chain: moving({ "node-1": inHolding(4), "node-2": inHolding(5) }),
+			holdingAt: async () => [listed("node-99")]
+		});
+		await expect(t.gone()).resolves.toBe(0);
+		expect(t.out.join("\n")).toMatch(/not checked.*may be another record.s issue.*node node-99/s);
+		const h = harness({ chains: [chainFixture({ movedOut: {}, lost: t.stored().lost })] });
+		const result = (await h.call({
+			action: "reserve",
+			kind: "delete",
+			owner: "example-org",
+			repo: "repo",
+			session: "sess-1",
+			scrubToken: "tok-1"
+		})) as { summary: string[] };
+		expect(result.summary.join("\n")).toMatch(/#4 written off as lost: "not found" \(not checked: .*node node-99/s);
 	});
 
 	it.each<[string, "transfer-back" | "rebuild", ChainRecord["movedOut"][string]]>([
@@ -353,7 +375,7 @@ describe("retire and resume after a root record", () => {
 	});
 });
 
-const LOST = { number: 4, node: "node-4", at: AT, reason: "not found" };
+const LOST = { number: 4, node: "node-4", at: AT, reason: "not found", unchecked: [] };
 const LINE = '#4 written off as lost: "not found"';
 
 describe("what else shows a root record", () => {
