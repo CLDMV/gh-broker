@@ -125,22 +125,28 @@ interface ParsedArgs {
  * argument, an empty one, or one that is another flag; `--adopted` takes a node id, which
  * never starts with `-`), and words beyond the command's own. The result is the only thing
  * a command reads its arguments from: a flag's value is never one of its words, and the
- * flags may come before or after them. A command's missing words keep their own messages.
+ * flags may come before or after them. `--` ends the flags: everything after it is a word. A command's missing words keep their own messages.
  */
 function parseArgs(command: string, rest: string[]): ParsedArgs {
 	const form = COMMAND_FORMS[command];
 	const parsed: ParsedArgs = { words: [], values: {}, switches: new Set() };
 	if (!form) return parsed;
 	const usage = `usage: sudo gh-broker scrub ${form.usage}`;
+	let flags = true;
 	for (let i = 0; i < rest.length; i++) {
 		const arg = rest[i]!;
-		if (!arg.startsWith("-")) {
+		if (flags && arg === "--") {
+			flags = false;
+			continue;
+		}
+		if (!flags || !arg.startsWith("-")) {
 			if (parsed.words.length >= form.words) throw new Error(`unexpected extra argument "${arg}" — ${usage}`);
 			parsed.words.push(arg);
 			continue;
 		}
 		const takesValue = form.values.includes(arg);
-		if (!takesValue && !form.switches.includes(arg)) throw new Error(`unknown flag "${arg}" — ${usage}`);
+		if (!takesValue && !form.switches.includes(arg))
+			throw new Error(`unknown flag "${arg}" (put -- before a name that starts with a dash) — ${usage}`);
 		if (arg in parsed.values || parsed.switches.has(arg)) throw new Error(`${arg} was given twice — ${usage}`);
 		if (!takesValue) {
 			parsed.switches.add(arg);
