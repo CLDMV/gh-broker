@@ -24,6 +24,7 @@
 import type { HoldingMarker } from "../core/verbs/scrub/holding-lock.ts";
 import type { ScrubGithub } from "./github.ts";
 import { errMessage, errStatus } from "./narrow.ts";
+import { ownWrite, type OwnWrite } from "./own-write.ts";
 import type { Pacer } from "./pacer.ts";
 import type { ScrubStore } from "./store.ts";
 import type { ScrubRecord, ScrubState } from "./types.ts";
@@ -112,6 +113,8 @@ export interface MarkerKeeperDeps {
 	github: () => ScrubGithub | undefined;
 	pacer: Pick<Pacer, "acquire">;
 	now: () => number;
+	/** The holding repo's name, for the audit rows. */
+	holding: () => string | undefined;
 }
 
 export class MarkerKeeper {
@@ -303,7 +306,7 @@ export class MarkerKeeper {
 				}
 			};
 		await this.deps.pacer.acquire();
-		await gh.deleteHoldingMarker(found.sha);
+		await ownWrite(this.row("marker_delete", "delete", found.content), () => gh.deleteHoldingMarker(found.sha));
 		this.known = undefined;
 		console.error(
 			`gh-broker: deleted the SCRUB-LOCK.json marker of scrub ${found.content.scrubId} (its scrub is over and holding is empty)`
@@ -326,9 +329,22 @@ export class MarkerKeeper {
 		return undefined;
 	}
 
+	/** What the audit row of a marker write says: the chains are the ones the marker names. */
+	private row(action: string, verb: string, marker: HoldingMarker): OwnWrite {
+		const chains = marker.chains ?? [];
+		return {
+			action,
+			what: `${verb} SCRUB-LOCK.json (${chains.map(chainText).join(", ") || "no chains"})`,
+			repo: this.deps.holding(),
+			scrubId: marker.scrubId,
+			chain: chains.map((c) => c.repo).join(", ")
+		};
+	}
+
 	private async put(gh: ScrubGithub, content: HoldingMarker, sha: string | undefined): Promise<void> {
 		await this.deps.pacer.acquire();
-		await gh.writeHoldingMarker(content, sha);
+		const row = this.row("marker_write", sha === undefined ? "create" : "update", content);
+		await ownWrite(row, () => gh.writeHoldingMarker(content, sha));
 		this.known = JSON.stringify(content);
 	}
 
