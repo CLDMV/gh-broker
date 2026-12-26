@@ -45,6 +45,13 @@ import {
 	type ListSpec
 } from "./rest.ts";
 import { isLockReason, type LockReason } from "./lock-reason.ts";
+import type { PullState } from "../../../scrub/types.ts";
+
+/** A pull request's state from GitHub's `state` and `merged_at`. */
+export function pullState(state: unknown, mergedAt: unknown): PullState {
+	if (typeof mergedAt === "string") return "merged";
+	return state === "open" ? "open" : "closed";
+}
 
 export interface SnapshotRead {
 	kinds: {
@@ -64,6 +71,8 @@ export interface SnapshotRead {
 	};
 	/** Per-issue lock and pin state, by number. */
 	issueState: Record<string, { locked: boolean; pinned: boolean; activeLockReason: LockReason | null }>;
+	/** Every pull request by number. */
+	pulls?: Record<string, PullState>;
 	/** The org secrets and variables whose selected-repos list held the repo. */
 	orgSecretAccess: { actions: string[]; dependabot: string[]; variables: string[] };
 }
@@ -363,10 +372,14 @@ export async function readSnapshot(
 		pinned.add(number);
 	}
 	const issueState: Record<string, { locked: boolean; pinned: boolean; activeLockReason: LockReason | null }> = {};
+	const pulls: Record<string, PullState> = {};
 	for (const [at, issue] of issueList.rows.entries()) {
-		// A row is a pull request only when `pull_request` is an object.
-		if (isRecord(issue.pull_request)) continue;
 		const number = Number(issueList.ids[at]);
+		// A row is a pull request only when `pull_request` is an object.
+		if (isRecord(issue.pull_request)) {
+			pulls[String(number)] = pullState(issue.state, issue.pull_request.merged_at);
+			continue;
+		}
 		// There is no GET for an issue's lock: the issue objects the list just returned
 		// carry `locked` (and active_lock_reason) directly
 		// (https://docs.github.com/en/rest/issues/issues#list-repository-issues).
@@ -495,6 +508,7 @@ export async function readSnapshot(
 			actions
 		},
 		issueState,
+		...(opts.light ? {} : { pulls }),
 		orgSecretAccess
 	};
 }
