@@ -142,8 +142,11 @@ export function furtherSessionText(s: FurtherSession): { matter: string; rest: s
 			const still = then === undefined ? "" : `; if the original is still there, ${then}`;
 			return `find out with abort, without a code, whether the delete went through${still}`;
 		}
-		if (budget("abort") > 0) return bring;
-		return inHolding.length === 0 ? "end this scrub with abort" : undefined;
+		if (inHolding.length > 0) return budget("abort") > 0 ? bring : undefined;
+		const end = "end this scrub with abort";
+		// With nothing in holding `abort` ends the scrub, and has something to bring back only after a move out.
+		if (!can("issue_transfer_out") || budget("abort") === 0) return end;
+		return `${end}, or once issues are out, bring up to ${budget("abort")} back with it`;
 	};
 	const now: string[] = [];
 	const later: string[] = [];

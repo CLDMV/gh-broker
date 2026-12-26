@@ -138,7 +138,7 @@ const EXAMPLES: Example[] = [
 		"open",
 		`Nothing has been moved or deleted. ${POINT}`,
 		[
-			"Now: move up to 40 issues to the holding repo; read the settings again (1 time); bring up to 40 back with abort.",
+			"Now: move up to 40 issues to the holding repo; read the settings again (1 time); end this scrub with abort, or once issues are out, bring up to 40 back with it.",
 			NEEDS_CODE,
 			"Workflows: none.",
 			"Repo: the original (id 11) was found. Holding: 0 of its issues."
@@ -152,7 +152,7 @@ const EXAMPLES: Example[] = [
 		"snapshotted",
 		`Nothing has been moved or deleted. ${POINT}`,
 		[
-			"Now: move up to 40 issues to the holding repo; copy labels there (1 time); read the settings again (1 time); bring up to 40 back with abort.",
+			"Now: move up to 40 issues to the holding repo; copy labels there (1 time); read the settings again (1 time); end this scrub with abort, or once issues are out, bring up to 40 back with it.",
 			"Later, after a separate code deletes the repo: recreate it; move up to 40 issues back; rebuild up to 10.",
 			`Deletes: nothing without a separate code. After it: up to 10 ${ORIGINALS}.`,
 			"Workflows: none.",
@@ -606,9 +606,16 @@ describe("what a session can do with less budget than a step usually takes", () 
 		expect(under(summary)[0]).toBe("Now: end this scrub with abort.");
 	});
 
+	it("says abort ends the scrub with nothing in holding, however much it may bring back", async () => {
+		const summary = await reserve({ ...before, phase: "snapshotted" }, { abortTransfers: 9 });
+		expect(under(summary)[0]).toBe("Now: end this scrub with abort.");
+	});
+
 	it("takes the missing snapshot at the open itself", async () => {
 		const t = await reserved({ ...before, phase: "open", snapshot: null }, { transfersOut: 40, abortTransfers: 40 });
-		expect(under(t.out.summary)[0]).toBe("Now: move up to 40 issues to the holding repo; bring up to 40 back with abort.");
+		expect(under(t.out.summary)[0]).toBe(
+			"Now: move up to 40 issues to the holding repo; end this scrub with abort, or once issues are out, bring up to 40 back with it."
+		);
 		Object.assign(t.h.service, { gate: { authorizeOnce: () => ({ otp: "single-use" }), lastScrubStep: () => 0 } });
 		await t.call("session_open", { reservationId: t.out.detail.reservation.id, session: "sess-1", otp: "123456" });
 		expect(t.stored().phase).toBe("snapshotted");
