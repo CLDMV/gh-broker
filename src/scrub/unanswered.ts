@@ -24,12 +24,20 @@
 import type { ChainRecord } from "./types.ts";
 
 /** How long a transfer, or a DELETE that is being retried, may still be on its way. */
-export const TEN_MINUTES_MS = 10 * 60_000;
+const TEN_MINUTES_MS = 10 * 60_000;
 /** How long after the last unanswered DELETE root waits before releasing it. */
 export const DAY_MS = 24 * 3_600_000;
 
 const time = (stamp: string): number => Date.parse(stamp);
 const isoOf = (ms: number): string => new Date(ms).toISOString();
+
+/** Until when a request sent at `sentAt` may still be on its way. The one place that decides how long that is. */
+export const openUntil = (sentAt: string): number => time(sentAt) + TEN_MINUTES_MS;
+
+/** Whether a DELETE of the repo's name once got no answer, released or not: such a one can still take the repo late. */
+export function deleteWentUnanswered(chain: Pick<ChainRecord, "deleteSent">): boolean {
+	return (chain.deleteSent ?? []).length > 0;
+}
 
 /** The part of a chain record that says what is still on its way. */
 type Requests = Pick<ChainRecord, "movedOut" | "transfers" | "deleteSent" | "deleteCleared">;
@@ -71,7 +79,7 @@ export function unanswered(chain: Requests, about: number | "repo", now: number)
 	const moves = Object.entries(chain.transfers ?? {})
 		.map(([nodeId, at]) => {
 			const record = chain.movedOut[`pending:${nodeId}`] ?? chain.movedOut[nodeId];
-			return { nodeId, at, number: record?.originalNumber, resolution: record?.resolution, until: time(at) + TEN_MINUTES_MS };
+			return { nodeId, at, number: record?.originalNumber, resolution: record?.resolution, until: openUntil(at) };
 		})
 		// Seeing the new state settles a move at once: an issue recorded as back has arrived.
 		.filter((m) => now < m.until && m.resolution !== "transferred-back" && m.resolution !== "returned")
@@ -83,14 +91,15 @@ export function unanswered(chain: Requests, about: number | "repo", now: number)
 	if (about !== "repo") return found;
 	const cleared = chain.deleteCleared === undefined ? Number.NEGATIVE_INFINITY : time(chain.deleteCleared);
 	const sent = (chain.deleteSent ?? []).filter((at) => time(at) > cleared).sort((a, b) => time(a) - time(b));
+	const [first] = sent;
 	const latest = sent.at(-1);
-	if (latest !== undefined)
+	if (first !== undefined && latest !== undefined)
 		found.deletes = {
 			sent,
-			first: sent[0]!,
+			first,
 			last: latest,
 			release: time(latest) + DAY_MS,
-			recent: now < time(latest) + TEN_MINUTES_MS ? time(latest) + TEN_MINUTES_MS : undefined
+			recent: now < openUntil(latest) ? openUntil(latest) : undefined
 		};
 	return found;
 }
@@ -134,7 +143,7 @@ export function goneByEarlierDelete(
 
 /** The chain with `transfers[nodeId]` set to `at` and entries that are no longer open dropped, and the entry it replaced. */
 export function withTransfer(chain: ChainRecord, nodeId: string, at: string): { chain: ChainRecord; previous: string | undefined } {
-	const rest = Object.fromEntries(Object.entries(chain.transfers ?? {}).filter(([, sent]) => time(at) < time(sent) + TEN_MINUTES_MS));
+	const rest = Object.fromEntries(Object.entries(chain.transfers ?? {}).filter(([, sent]) => time(at) < openUntil(sent)));
 	return { chain: { ...chain, transfers: { ...rest, [nodeId]: at } }, previous: chain.transfers?.[nodeId] };
 }
 

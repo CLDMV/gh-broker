@@ -50,6 +50,7 @@ import {
 import { issuesInHolding, strandedChain } from "./reservations.ts";
 import { errnoCode, errMessage, isChainArchive } from "./narrow.ts";
 import { heldText, requireLock, withLock, type LockHandle, type LockResult } from "../lock.ts";
+import { deleteWentUnanswered } from "./unanswered.ts";
 
 /** The archive folder's name, inside the store's directory (design #291 §3a). */
 export const ARCHIVE_DIR = "archive";
@@ -592,7 +593,7 @@ export class ScrubStore {
 					const holdsIssues = c.phase === "aborted" && issuesInHolding(c).length > 0;
 					// A stranded chain's snapshot is the only copy of the settings.
 					if (holdsIssues || strandedChain(c)) return true;
-					if (!Number.isFinite(at) || now - at <= ((c.deleteSent ?? []).length > 0 ? SCRUB_LATE_DELETE_RETENTION_MS : SCRUB_RETENTION_MS))
+					if (!Number.isFinite(at) || now - at <= (deleteWentUnanswered(c) ? SCRUB_LATE_DELETE_RETENTION_MS : SCRUB_RETENTION_MS))
 						return true;
 					pruned.push({ scrubId: id, chain: c.oldName });
 					archives.push({ name: c.oldName, identity: { scrubId: id, oldId: c.oldId } });
