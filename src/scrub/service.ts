@@ -1129,15 +1129,19 @@ export class ScrubService implements ScrubVerbs {
 		const at = await this.gh.identity(chain.oldName);
 		let name = at?.id === chain.newId ? at.fullName : undefined;
 		if (name === undefined) {
-			const listed = await this.ownerListHas(chain.oldName.split("/")[0]!, chain.newId, chain.ownerType);
+			const [owner = ""] = chain.oldName.split("/");
+			const listed = await this.ownerListHas(owner, chain.newId, chain.ownerType);
 			if (!listed.present) return listed.complete ? "gone" : 0;
-			name = listed.currentFullName!;
+			name = listed.currentFullName;
+			// A repo the list shows without a name can't be written to: the note stays.
+			if (name === undefined) return 0;
 		}
 		const failed: RestoreFailure[] = [];
 		if (await this.switchActionsOff(chain, failed, name, still)) return "off";
-		if (failed.length === 0) return "stale";
+		const [refused] = failed;
+		if (refused === undefined) return "stale";
 		// Refused, but someone may have switched it off by hand.
-		return (await this.gh.actionsEnabled(name)) ? failed[0]!.status : "off";
+		return (await this.gh.actionsEnabled(name)) ? refused.status : "off";
 	}
 
 	/**
