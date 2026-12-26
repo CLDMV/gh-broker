@@ -1722,9 +1722,12 @@ describe("each save after a wait asks for the chain it started on (#440)", () =>
  */
 type Open = "move out" | "move back" | "own delete" | "taken-over delete, repo there" | "taken-over delete, repo gone";
 const OPEN: Open[] = ["move out", "move back", "own delete", "taken-over delete, repo there", "taken-over delete, repo gone"];
-type Why = "move" | "delete" | "earlier" | "day" | "recent";
+type Why = "move" | "create" | "repo" | "strand" | "delete" | "earlier" | "day" | "recent";
 const WHY: Record<Why, RegExp> = {
-	move: /got no answer\. It can still arrive\. Run this again after /,
+	move: /being moved and GitHub hasn't confirmed it\. Run issue_transfer_out first|transfer record\(s\) are still unresolved/,
+	create: /being moved back to .* and GitHub hasn't confirmed it\. Run issue_transfer_back for it\./,
+	repo: /is being moved and GitHub hasn't confirmed it, so no repo was created\. Only root can end the scrub/,
+	strand: /To retire anyway: sudo gh-broker scrub retire .* --strand \d/,
 	delete: /GitHub didn't confirm it|without GitHub confirming/,
 	earlier: /a delete that an earlier scrub of it sent at .* has finished/,
 	day: /^The last delete without an answer was sent at .*Run this again after /,
@@ -1732,9 +1735,7 @@ const WHY: Record<Why, RegExp> = {
 };
 const BOTH_MOVES = { "move out": "move", "move back": "move" } as const;
 const REFUSED: Record<string, Partial<Record<Open, Why>>> = {
-	issue_transfer_out: { "move out": "move" },
 	abort: {
-		"move out": "move",
 		"own delete": "delete",
 		"taken-over delete, repo there": "delete",
 		"taken-over delete, repo gone": "earlier"
@@ -1743,13 +1744,22 @@ const REFUSED: Record<string, Partial<Record<Open, Why>>> = {
 	"reserve npm_ack": { "taken-over delete, repo gone": "earlier" },
 	repo_delete: BOTH_MOVES,
 	batch_draw: BOTH_MOVES,
-	issue_transfer_back: { "move back": "move" },
-	issue_rebuild: { "move back": "move" },
-	repo_create: { "own delete": "delete", "taken-over delete, repo there": "delete", "taken-over delete, repo gone": "delete" },
-	"resolve claim": { "move back": "move" },
-	"resolve not-transferred": { "move out": "move" },
+	issue_rebuild: { "move back": "create" },
+	placeholder_create: { "move back": "create" },
+	repo_create: {
+		"move out": "repo",
+		"move back": "repo",
+		"own delete": "delete",
+		"taken-over delete, repo there": "delete",
+		"taken-over delete, repo gone": "delete"
+	},
 	"resolve delete": { "own delete": "day", "taken-over delete, repo there": "day", "taken-over delete, repo gone": "earlier" },
-	retire: { ...BOTH_MOVES, "own delete": "recent", "taken-over delete, repo there": "recent", "taken-over delete, repo gone": "recent" }
+	retire: {
+		"move out": "strand",
+		"own delete": "recent",
+		"taken-over delete, repo there": "recent",
+		"taken-over delete, repo gone": "recent"
+	}
 };
 
 interface Caller383 {
@@ -1808,13 +1818,14 @@ const SENT = iso(T0 - 60_000);
 const DAY = 86_400_000;
 const TEN_MINUTES = 600_000;
 
-/** The caller's chain with the open request, or with everything but the entry that makes it open. */
-function rigged(caller: Caller383, open: Open, unanswered: boolean): ReturnType<typeof harness> {
+/** The caller's chain with the open request, or with everything but what makes it open: the entry of a move back
+ * or of a DELETE, and with `noRecord` the record of a move out, which is open with or without an entry. */
+function rigged(caller: Caller383, open: Open, unanswered: boolean, noRecord = false): ReturnType<typeof harness> {
 	const state = caller.state();
 	const chain = state.scrubs["scrub-1"]!.chains.find((c) => c.oldName === REPO) as ChainRecord | undefined;
 	if (chain) {
 		if (open === "move out") {
-			chain.movedOut["pending:node-4"] = { originalNumber: 4, resolution: "in-holding", createdAt: iso(T0) };
+			if (unanswered || !noRecord) chain.movedOut["pending:node-4"] = { originalNumber: 4, resolution: "in-holding", createdAt: iso(T0) };
 			if (unanswered) chain.transfers = { "node-4": SENT };
 		} else if (open === "move back") {
 			chain.movedOut["node-1"] ??= { originalNumber: 1, resolution: "in-holding", createdAt: iso(T0) };
@@ -1874,9 +1885,36 @@ async function root(h: ReturnType<typeof harness>, command: string, words: strin
 		holdingMarkerRead: async () => undefined,
 		holdingMarkerWrite: async () => {},
 		audit: () => {},
-		identity: h.mocks.identity as unknown as ScrubDeps["identity"]
-	};
-	expect(await scrubCommand(command, words, { otp: { statePath: join(dirname(h.statePath), "otp-state.json") } }, deps)).toBe(0);
+		identity: h.mocks.identity as unknown as ScrubDeps["identity"],
+		holdingRepoId: async () => 2,
+		issueNodeById: h.mocks.issueNodeById as unknown as ScrubDeps["issueNodeById"],
+		issueAt: h.mocks.issueAt as unknown as ScrubDeps["issueAt"],
+		issuesAt: async () => [],
+		holdingIssuesAt: async () => []
+	} as ScrubDeps;
+	const code = await scrubCommand(command, words, { otp: { statePath: join(dirname(h.statePath), "otp-state.json") } }, deps);
+	if (code !== 0) throw new Error(logs.join("\n"));
+}
+
+/** Root ends the chain, naming the number of issues it leaves behind where it has to. */
+async function retireAll(h: ReturnType<typeof harness>): Promise<void> {
+	const chain = h.chain();
+	const left = Object.values(chain.movedOut).filter((m) => m.resolution === "in-holding" || m.resolution === "rebuilt-pending").length;
+	await root(h, "retire", [REPO, ...(left > 0 || chain.delete.attempted !== null ? ["--strand", String(left)] : [])]);
+	expect(h.chain().phase).toBe("aborted");
+}
+
+/** From now on GitHub shows the moved issue where it was sent. */
+function arrive(h: ReturnType<typeof harness>): void {
+	const chain = h.chain();
+	const real = h.mocks.issueNodeById.getMockImplementation()!;
+	h.mocks.issueNodeById.mockImplementation(async (node: string) => {
+		if (node === "node-4") return { nodeId: node, number: 1, repoDatabaseId: 2 };
+		if (node !== "node-1") return real(node);
+		return chain.delete.confirmed === null
+			? { nodeId: node, number: 9, repoDatabaseId: chain.oldId }
+			: { nodeId: node, number: 1, repoDatabaseId: chain.newId! };
+	});
 }
 
 /** How the call ends: "ok", or its refusal with the ids taken out. */
@@ -1894,23 +1932,24 @@ async function openAgain(h: ReturnType<typeof harness>): Promise<void> {
 
 /** Do what the refusal says, and see that the call then runs. */
 async function wayOut(h: ReturnType<typeof harness>, caller: Caller383, open: Open, why: Why): Promise<void> {
-	if (why === "move") {
-		const control = rigged(caller, open, false);
-		h.clock.t += TEN_MINUTES;
-		control.clock.t += TEN_MINUTES;
+	if (why === "repo" || why === "strand") {
+		await retireAll(h);
+	} else if (why === "move" || why === "create") {
+		arrive(h);
 		// A refused consuming call voided its reservation: it is reserved again, as the agent would.
 		if (!caller.root && caller.action !== "reserve") prepare(h, caller.action);
-		expect(await ending(h, caller)).toBe(await ending(control, caller));
+		expect(await ending(h, caller)).not.toMatch(WHY[why]);
+		expect(h.chain().transfers).toBeUndefined();
 	} else if (why === "recent") {
 		h.clock.t += TEN_MINUTES;
-		expect(await ending(h, caller)).toBe("ok");
+		if (caller.name === "retire") await retireAll(h);
+		else expect(await ending(h, caller)).toBe("ok");
 	} else if (why === "day") {
 		h.clock.t += DAY;
 		expect(await ending(h, caller)).toBe("ok");
 	} else if (why === "earlier") {
 		h.clock.t += TEN_MINUTES;
-		await root(h, "retire", [REPO]);
-		expect(h.chain().phase).toBe("aborted");
+		await retireAll(h);
 	} else {
 		h.clock.t += DAY;
 		await root(h, "resolve", [REPO, "delete"]);
@@ -1938,12 +1977,9 @@ const NEW_REPO_ACTIONS = [
 ];
 const CONTROL: Record<string, Partial<Record<Open, RegExp>>> = {
 	...Object.fromEntries(NEW_REPO_ACTIONS.map((name) => [name, { "taken-over delete, repo gone": NEW_REPO_GONE }])),
-	placeholder_create: {
-		"move back": /number 1 already has a moved-out node/,
-		"taken-over delete, repo gone": NEW_REPO_GONE
-	},
 	settings_snapshot: { "own delete": /a delete is already recorded/ },
 	finish: { "move out": UNSETTLED, "move back": UNSETTLED },
+	retire: { "move back": /To retire anyway/ },
 	repo_delete: { "taken-over delete, repo gone": /the repo could not be read as example-org\/repo for the delete/ },
 	batch_draw: {
 		"own delete": /has an attempted delete/,
@@ -1969,14 +2005,14 @@ describe("nothing that depends on an unanswered move or delete runs (#383)", () 
 			const why = REFUSED[name]?.[open];
 			const h = rigged(caller, open, true);
 			const got = await ending(h, caller);
-			const control = await ending(rigged(caller, open, false), caller);
+			const control = await ending(rigged(caller, open, false, why !== undefined), caller);
 			if (!why) {
 				expect(control).toMatch(CONTROL[name]?.[open] ?? /^ok$/);
 				expect(got).toBe(control);
 				return;
 			}
 			expect(got).toMatch(WHY[why]);
-			if (name === "repo_delete") expect(got).toMatch(/Reserve the delete again then\. The reservation is voided\.$/);
+			if (name === "repo_delete") expect(got).toMatch(/Nothing was deleted\. The reservation is voided\.$/);
 			expect(control).not.toMatch(WHY[why]);
 			await wayOut(h, caller, open, why);
 		}
