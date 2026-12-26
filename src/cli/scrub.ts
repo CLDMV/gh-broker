@@ -30,7 +30,7 @@ import { appendManualLine, manualEntry } from "../append-owned.ts";
 import { cleanHaltText, escapeText } from "../escape-text.ts";
 import { shellQuote } from "../shell-quote.ts";
 import { readdirSync } from "node:fs";
-import { archiveFileName, asideFiles, asidePath, clockHint, type ScrubFileReading } from "../scrub/store.ts";
+import { archiveFileName, asideFiles, asidePath, clockHint, type ScrubFileReading, archiveHolds, parseArchive } from "../scrub/store.ts";
 import { aheadLines, type OtpDeps } from "./otp-cli.ts";
 
 export { appendManualLine };
@@ -41,7 +41,9 @@ import {
 	closeOpenSessions,
 	endGrants,
 	issuesInHolding,
-	mayBeOf,
+	recordSecond,
+	claimStale,
+	CLAIM_STALE_MS,
 	nodesOf,
 	pendingAt,
 	rivalChains,
@@ -490,21 +492,33 @@ async function resolveGone(config: ConfigLayer, d: ScrubDeps, read: ChainRead, r
 	if (!entry || (entry.resolution !== "in-holding" && entry.resolution !== "rebuilt-pending"))
 		return refuse(`there is no record of issue node ${record} in the holding repo at ${chain.oldName}`);
 	const number = entry.originalNumber;
+	// abort only runs while the original is not deleted.
 	if (chain.retry?.includes(record))
-		refuse(`issue #${number} was sent back by abort and got no answer, so it can still arrive; run abort again`, retireWay(chain));
-	await proveGone(d, config, state, read, record, entry);
+		refuse(
+			`issue #${number} was sent back by abort and got no answer, so it can still arrive${chain.delete.confirmed === null ? "; run abort again" : ""}`,
+			retireWay(chain)
+		);
+	const { claim } = chain;
+	if (claim && claim.number - chain.offset === number && !claimStale(claim, d.now()))
+		refuse(
+			`a ${claim.intent} claimed number ${claim.number} at ${claim.at} and has no answer, so issue #${number} can still arrive; run this again after ${new Date(Date.parse(claim.at) + CLAIM_STALE_MS).toISOString()}`
+		);
+	const others = await proveGone(d, config, state, read, record, entry);
 	const movedOut = { ...chain.movedOut };
-	const lost = [...(chain.lost ?? []), { number, node: record, at: new Date(d.now()).toISOString(), reason }];
+	const at = new Date(effectiveNow(read.state, d.now())).toISOString();
+	const lost = [...(chain.lost ?? []), { number, node: record, at, reason }];
 	let after: ChainRecord = { ...chain, movedOut, lost };
 	if (entry.resolution === "rebuilt-pending") movedOut[record] = { ...entry, resolution: "rebuilt" };
 	else {
 		// The number is free: the walk gives it a placeholder.
 		delete movedOut[record];
-		const claimed = chain.claim?.intent === "transfer-back" && chain.claim.number - chain.offset === number;
-		after = { ...after, maxNumber: Math.max(chain.maxNumber, number), claim: claimed ? null : chain.claim };
+		const claimed = claim?.intent === "transfer-back" && claim.number - chain.offset === number;
+		after = { ...after, maxNumber: Math.max(chain.maxNumber, number), claim: claimed ? null : claim };
 	}
 	saveRootRecord(config, d, read, advance(after), `${chain.oldName}: issue #${number} is recorded as lost by root: ${reason}`);
 	d.log(`recorded issue #${number} at ${chain.oldName} as lost.`);
+	// Fewer were found than are missing: these are there, and GitHub can't say which record each belongs to.
+	if (others.length > 0) d.log(`of that second, and it may be another record's issue: ${others.join("; ")}`);
 	return 0;
 }
 
@@ -628,7 +642,7 @@ async function proveGone(
 	read: ChainRead,
 	record: string,
 	entry: PendingRecord
-): Promise<void> {
+): Promise<string[]> {
 	const { chain, scrub } = read;
 	const holdingId = (await readFor("read the holding repo", () => d.holdingRepoId())) ?? refuse("the holding repo does not resolve");
 	const node = await readFor(`read node ${record}`, () => d.issueNodeById(record));
@@ -640,25 +654,43 @@ async function proveGone(
 		if (node.repoDatabaseId === chain.newId)
 			refuse(`${issue} issue #${node.number} in the recreated repo, so it is not gone`, retireWay(chain));
 		refuse(
-			`${issue} issue #${node.number} in another repo (id ${node.repoDatabaseId}), so it is not gone: transfer it into the holding repo on GitHub, then go on`
+			`${issue} issue #${node.number} in another repo (id ${node.repoDatabaseId}), so it is not gone: transfer it into the holding repo on GitHub, then go on. Should it get a new id there, this record points to nothing and only retire is left`,
+			retireWay(chain)
 		);
 	}
+	if (entry.resolution === "rebuilt-pending" && archivedHere(d, config, read, record))
+		refuse(`this scrub's archive holds node ${record}, so its text isn't lost: issue holding_delete for it, which records that it is gone`);
 	const createdAt =
 		entry.createdAt || refuse(`the record holds no creation time, so the issue can't be looked for under another id`, retireWay(chain));
 	const second = secondOf(createdAt, "the recorded creation time");
 	// Issues this scrub has on record are accounted for. An ended scrub's record can't explain one that is here.
 	const known = nodesOf(rivalChains(state, { scrub, chain }, "holding"));
 	const found = await couldBeElsewhere(d, config, chain, { holdingId, createdAt, known });
-	// The records of that second whose place isn't known, this one included.
+	// The records known to be of that second whose issue is missing, this one included. Counting more lets more
+	// through, so a record without a time, or whose node is found, doesn't count.
 	let unplaced = 1;
 	for (const [key, other] of Object.entries(chain.movedOut)) {
-		if (key === record || !mayBeOf(other, second)) continue;
-		if (key.startsWith("pending:")) unplaced++;
-		else if (other.resolution === "in-holding" || other.resolution === "rebuilt-pending")
-			if (!(await readFor(`read node ${key}`, () => d.issueNodeById(key)))) unplaced++;
+		if (key === record || recordSecond(other) !== second) continue;
+		const pending = key.startsWith("pending:");
+		if (!pending && other.resolution !== "in-holding" && other.resolution !== "rebuilt-pending") continue;
+		const source = pending ? key.slice("pending:".length) : key;
+		if (!(await readFor(`read node ${source}`, () => d.issueNodeById(source)))) unplaced++;
 	}
 	if (found.length >= unplaced)
 		refuse(`issue #${entry.originalNumber} may not be gone: of its second, ${found.join("; ")}`, retireWay(chain));
+	return found;
+}
+
+/** Whether this scrub's own archive for the chain holds the original with this node id. */
+function archivedHere(d: ScrubDeps, config: ConfigLayer, { scrub, chain }: ChainRead, node: string): boolean {
+	const identity = { scrubId: scrub.scrubId, oldId: chain.oldId };
+	const path = archiveFilePath(config, chain.oldName, identity);
+	try {
+		return archiveHolds(parseArchive(d.readArchive(path), identity), node);
+	} catch (err) {
+		if (errnoCode(err) === "ENOENT") return false;
+		return refuse(`the chain's archive at ${path} is unreadable: ${errMessage(err)}`);
+	}
 }
 
 /** The issues of that second in the holding repo and in the chain's repo that no record accounts for and that the
