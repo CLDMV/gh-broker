@@ -49,7 +49,7 @@ import type { LockReason } from "../core/verbs/scrub/lock-reason.ts";
 import { maxIssueNumber } from "../core/verbs/scrub/max-number.ts";
 import { npmRegistryPath } from "../core/verbs/scrub/npm-path.ts";
 import type { DestructionSet } from "./types.ts";
-import { errMessage, errStatus, isRecord, isRecordArray } from "./narrow.ts";
+import { errMessage, errStatus, isRecord, isRecordArray, secondOf } from "./narrow.ts";
 import { limited, limitedClient, OPERATION_LIMIT_MS } from "./request-limit.ts";
 
 export { parseTimeout } from "./request-limit.ts";
@@ -150,7 +150,11 @@ export interface ScrubGithub {
 	 * (https://docs.github.com/en/issues/tracking-your-work-with-issues/administering-issues/transferring-an-issue-to-another-repository),
 	 * so a no-match result is a halt-with-reason upstream, never a silent drop. Reads
 	 * holding through `issuesAt`; throws on ambiguity and whatever that throws. */
-	findTransferredIssue(repoId: number, createdAt: string): Promise<{ nodeId: string; number: number } | undefined>;
+	findTransferredIssue(
+		repoId: number,
+		createdAt: string,
+		leftOut?: ReadonlySet<string>
+	): Promise<{ nodeId: string; number: number } | undefined>;
 	/** A repo's node id (abort needs the holding repo's). */
 	repoNodeId(fullName: string): Promise<string>;
 	/** The holding repo's labels and milestones, and create-if-absent for the snapshot's. */
@@ -494,8 +498,11 @@ export function scrubGithub(source: () => Octokit, holdingRepo: string, opts: { 
 			return issuesAtOf(octokit(), owner, repo, repoId, createdAt, signal());
 		},
 		transferNode: (nodeId, oldRepoId) => transferNodeBack(octokit(), nodeId, oldRepoId, signal()),
-		findTransferredIssue: (repoId, createdAt) =>
-			findTransferredIssueOf(octokit(), holding.owner, holding.repo, repoId, createdAt, signal()),
+		findTransferredIssue: async (repoId, createdAt, leftOut = new Set()) => {
+			const listed = await issuesAtOf(octokit(), holding.owner, holding.repo, undefined, createdAt, signal());
+			const found = theTransferred(listed, repoId, leftOut);
+			return found && { nodeId: found.nodeId, number: found.number };
+		},
 		repoNodeId: (fullName) => {
 			const { owner, repo } = split(fullName);
 			return repoNodeIdOf(octokit(), owner, repo, signal());
@@ -1346,13 +1353,6 @@ const issueOriginOf = (octokit: Octokit, nodeId: string, signal: { signal: Abort
 		signal
 	);
 
-/** A time as its whole second; one that can't be read throws. */
-function secondOf(time: string, what: string): number {
-	const ms = Date.parse(time);
-	if (Number.isNaN(ms)) throw new Error(`${what} (${JSON.stringify(time)}) is not a time`);
-	return Math.floor(ms / 1000);
-}
-
 /** `issuesAt`: the one listing behind every search for a transferred issue. Newest first, so it can stop at the first
  * older issue; at most `ADOPTION_PAGES` pages, and hitting that throws. */
 const ADOPTION_PAGES = 20;
@@ -1407,26 +1407,18 @@ async function issuesAtOf(
 }
 
 /**
- * The holding issue a transfer-out left behind (the adoption's fallback search). The
- * GraphQL TransferredEvent names the source as `fromRepository` (nullable; the docs'
- * TransferredEvent object — https://docs.github.com/en/graphql/reference/issues#transferredevent),
- * and the docs are silent on whether created_at survives the transfer
- * (https://docs.github.com/en/issues/tracking-your-work-with-issues/administering-issues/transferring-an-issue-to-another-repository),
- * so a no-match is a halt upstream, never a silent drop.
+ * The holding issue a transfer from `repoId` made, among those of one second and not in `leftOut`; undefined when none
+ * fits. Two that fit, or one whose source GitHub hides, can't be told apart and throw. The one rule behind the
+ * adoption and `scrub resolve`. The GraphQL TransferredEvent names only the source REPOSITORY
+ * (https://docs.github.com/en/graphql/reference/issues#transferredevent), and the docs are silent on whether
+ * created_at survives a transfer, so a no-match is a halt upstream, never a silent drop.
  */
-async function findTransferredIssueOf(
-	octokit: Octokit,
-	owner: string,
-	repo: string,
-	repoId: number,
-	createdAt: string,
-	signal: { signal: AbortSignal } | undefined
-): Promise<{ nodeId: string; number: number } | undefined> {
-	const [first, second] = (await issuesAtOf(octokit, owner, repo, undefined, createdAt, signal)).filter((issue) =>
-		issue.from.includes(repoId)
-	);
-	if (second) throw new Error(`more than one holding issue came from repo id ${repoId} at ${createdAt} — the adoption is ambiguous`);
-	return first && { nodeId: first.nodeId, number: first.number };
+export function theTransferred(listed: ListedIssue[], repoId: number, leftOut: ReadonlySet<string>): ListedIssue | undefined {
+	const fit = listed.filter((i) => !leftOut.has(i.nodeId) && (i.from.includes(repoId) || i.from.includes(null)));
+	const [first] = fit;
+	if (first && (fit.length > 1 || !first.from.includes(repoId)))
+		throw new Error(`which issue came from repo id ${repoId} is ambiguous: ${fit.map((i) => i.nodeId).join(", ")}`);
+	return first;
 }
 
 async function repoNodeIdOf(octokit: Octokit, owner: string, repo: string, signal: { signal: AbortSignal } | undefined): Promise<string> {
