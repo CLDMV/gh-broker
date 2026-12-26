@@ -651,7 +651,18 @@ function parseSession(v: unknown): SessionRecord | undefined {
 	};
 }
 
-function parseChain(v: unknown): ChainRecord | undefined {
+/** Where the part that rejected a file sits, when the parse can say. A place never holds a value from the file. */
+export interface Place {
+	at?: string;
+}
+
+/** Note the place and reject. */
+const refuse = (place: Place, at: string): undefined => void (place.at = at);
+
+/** A key of the file as a place shows it: a short plain name, or "?" (anything longer could be a token). */
+const keyName = (key: string): string => (/^[A-Za-z0-9_.-]{1,36}$/.test(key) ? key : "?");
+
+function parseChain(v: unknown, place: Place): ChainRecord | undefined {
 	if (!isObject(v)) return undefined;
 	if (!isCount(v.oldId) || typeof v.oldName !== "string") return undefined;
 	if (v.newId !== null && !isCount(v.newId)) return undefined;
@@ -684,6 +695,20 @@ function parseChain(v: unknown): ChainRecord | undefined {
 		npmAck = { acknowledgedAt, packages: v.npmAck.packages.filter((p): p is string => typeof p === "string") };
 	}
 	if (!isStringMap(v.rebuilt) || !Array.isArray(v.placeholders) || !isStringArrayList(v.restoreKinds)) return undefined;
+	const placeholders: string[] = [];
+	for (const [i, p] of v.placeholders.entries()) {
+		if (typeof p !== "string") return refuse(place, `placeholders[${i}]`);
+		placeholders.push(p);
+	}
+	const waivedItems = parseWaivedItems(v.waivedItems, place);
+	const restoreFailures = parseRestoreFailures(v.restoreFailures, place);
+	const secretAccess = parseSecretAccess(v.secretAccess, place);
+	const onboarding = parseOnboarding(v.onboarding);
+	if (onboarding === undefined) return refuse(place, "onboarding");
+	if (!waivedItems || !restoreFailures || secretAccess === undefined) return undefined;
+	// A missing time means none; anything else must be text or null.
+	const times = { settingsDiffAt: v.settingsDiffAt ?? null, finishedAt: v.finishedAt ?? null, abortedAt: v.abortedAt ?? null };
+	for (const [name, at] of Object.entries(times)) if (at !== null && typeof at !== "string") return refuse(place, name);
 	if (!Array.isArray(v.stepsAccepted) || !v.stepsAccepted.every(isCount)) return undefined;
 	if (!isObject(v.delete) || !isObject(v.create) || !isStampable(v.delete) || !isStampable(v.create)) return undefined;
 	// The create attempts (design #291 §4, PC): a malformed list rejects the file (fail closed).
@@ -774,38 +799,38 @@ function parseChain(v: unknown): ChainRecord | undefined {
 		claim,
 		nonce: v.nonce,
 		rebuilt: v.rebuilt,
-		placeholders: [...v.placeholders],
+		placeholders,
 		foreign,
 		restoreKinds: v.restoreKinds,
-		// The parsers return undefined on a malformed entry, and the caller rejects the
-		// whole file (fail closed) before this object is ever built.
-		waivedItems: parseWaivedItems(v.waivedItems) ?? {}, // the guard above rejected undefined already
-		restoreFailures: parseRestoreFailures(v.restoreFailures) ?? {},
-		secretAccess: parseSecretAccess(v.secretAccess) ?? null,
-		onboarding: parseOnboarding(v.onboarding) ?? null,
+		waivedItems,
+		restoreFailures,
+		secretAccess,
+		onboarding,
 		dispatches,
-		settingsDiffAt: typeof v.settingsDiffAt === "string" ? v.settingsDiffAt : null,
-		finishedAt: typeof v.finishedAt === "string" ? v.finishedAt : null,
-		abortedAt: typeof v.abortedAt === "string" ? v.abortedAt : null,
+		settingsDiffAt: typeof times.settingsDiffAt === "string" ? times.settingsDiffAt : null,
+		finishedAt: typeof times.finishedAt === "string" ? times.finishedAt : null,
+		abortedAt: typeof times.abortedAt === "string" ? times.abortedAt : null,
 		stepsAccepted: [...v.stepsAccepted]
 	};
 }
 
 /** The waived restore items, per kind. A malformed entry rejects the file (fail closed). */
-function parseWaivedItems(v: unknown): ChainRecord["waivedItems"] | undefined {
+function parseWaivedItems(v: unknown, place: Place): ChainRecord["waivedItems"] | undefined {
 	if (v === undefined) return {};
-	if (!isObject(v)) return undefined;
+	if (!isObject(v)) return refuse(place, "waivedItems");
 	const out: ChainRecord["waivedItems"] = {};
 	for (const [kind, items] of Object.entries(v)) {
-		if (!Array.isArray(items)) return undefined;
+		const at = `waivedItems.${keyName(kind)}`;
+		if (!Array.isArray(items)) return refuse(place, at);
 		const parsed: Array<{ item: string; reason: string }> = [];
-		for (const item of items) {
-			if (!isObject(item) || typeof item.item !== "string" || typeof item.reason !== "string") return undefined;
+		for (const [i, item] of items.entries()) {
+			if (!isObject(item) || typeof item.item !== "string" || typeof item.reason !== "string") return refuse(place, `${at}[${i}]`);
 			const by = item.by;
+			if (by !== undefined && by !== "root" && by !== "agent") return refuse(place, `${at}[${i}].by`);
 			parsed.push({
 				item: item.item,
 				reason: item.reason,
-				...(by === "root" || by === "agent" ? { by } : {})
+				...(by !== undefined ? { by } : {})
 			});
 		}
 		out[kind] = parsed;
@@ -814,20 +839,23 @@ function parseWaivedItems(v: unknown): ChainRecord["waivedItems"] | undefined {
 }
 
 /** The broker-recorded restore failures, per kind. A malformed entry rejects the file. */
-function parseRestoreFailures(v: unknown): ChainRecord["restoreFailures"] | undefined {
+function parseRestoreFailures(v: unknown, place: Place): ChainRecord["restoreFailures"] | undefined {
 	if (v === undefined) return {};
-	if (!isObject(v)) return undefined;
+	if (!isObject(v)) return refuse(place, "restoreFailures");
 	const out: ChainRecord["restoreFailures"] = {};
 	for (const [kind, items] of Object.entries(v)) {
-		if (!Array.isArray(items)) return undefined;
+		const at = `restoreFailures.${keyName(kind)}`;
+		if (!Array.isArray(items)) return refuse(place, at);
 		const parsed: Array<{ item: string; status: number; kind?: "mapping" | "protected-env" }> = [];
-		for (const item of items) {
-			if (!isObject(item) || typeof item.item !== "string" || typeof item.status !== "number") return undefined;
+		for (const [i, item] of items.entries()) {
+			if (!isObject(item) || typeof item.item !== "string" || typeof item.status !== "number") return refuse(place, `${at}[${i}]`);
 			const failureKind = item.kind;
+			if (failureKind !== undefined && failureKind !== "mapping" && failureKind !== "protected-env")
+				return refuse(place, `${at}[${i}].kind`);
 			parsed.push({
 				item: item.item,
 				status: item.status,
-				...(failureKind === "mapping" || failureKind === "protected-env" ? { kind: failureKind } : {})
+				...(failureKind !== undefined ? { kind: failureKind } : {})
 			});
 		}
 		out[kind] = parsed;
@@ -836,13 +864,13 @@ function parseRestoreFailures(v: unknown): ChainRecord["restoreFailures"] | unde
 }
 
 /** The org secret-access record. A malformed entry rejects the file. */
-function parseSecretAccess(v: unknown): ChainRecord["secretAccess"] | undefined {
+function parseSecretAccess(v: unknown, place: Place): ChainRecord["secretAccess"] | undefined {
 	if (v === undefined || v === null) return null;
-	if (!isObject(v) || typeof v.at !== "string") return undefined;
-	if (!Array.isArray(v.done)) return undefined;
+	if (!isObject(v) || typeof v.at !== "string" || !Array.isArray(v.done)) return refuse(place, "secretAccess");
 	const done: Array<{ kind: string; name: string; gone: boolean }> = [];
-	for (const d of v.done) {
-		if (!isObject(d) || typeof d.kind !== "string" || typeof d.name !== "string") return undefined;
+	for (const [i, d] of v.done.entries()) {
+		if (!isObject(d) || typeof d.kind !== "string" || typeof d.name !== "string" || (d.gone !== undefined && typeof d.gone !== "boolean"))
+			return refuse(place, `secretAccess.done[${i}]`);
 		done.push({ kind: d.kind, name: d.name, gone: d.gone === true });
 	}
 	return { at: v.at, done };
@@ -948,6 +976,8 @@ function parseHalt(v: unknown): ChainRecord["halt"] | undefined {
 		at: v.at,
 		reason: v.reason,
 		kind: v.kind,
+		...(v.grantId !== undefined ? { grantId: v.grantId } : {}),
+		...(v.item !== undefined ? { item: v.item } : {}),
 		...(v.intent !== undefined ? { intent: v.intent } : {}),
 		...(v.expected !== undefined ? { expected: v.expected } : {}),
 		...(v.landed !== undefined ? { landed: v.landed } : {}),
@@ -957,21 +987,23 @@ function parseHalt(v: unknown): ChainRecord["halt"] | undefined {
 	};
 }
 
-function parseScrub(v: unknown): ScrubRecord | undefined {
+function parseScrub(v: unknown, place: Place): ScrubRecord | undefined {
 	if (!isObject(v) || typeof v.scrubId !== "string" || !v.scrubId || typeof v.tokenHash !== "string") return undefined;
 	let holdingLock: ScrubRecord["holdingLock"] = null;
 	if (v.holdingLock !== null) {
 		if (!isObject(v.holdingLock) || typeof v.holdingLock.scrubId !== "string" || !isIso(v.holdingLock.acquiredAt)) return undefined;
 		if (v.holdingLock.user !== undefined && typeof v.holdingLock.user !== "string") return undefined;
-		holdingLock = { scrubId: v.holdingLock.scrubId, acquiredAt: v.holdingLock.acquiredAt };
+		const { scrubId, acquiredAt, user } = v.holdingLock;
+		holdingLock = { scrubId, acquiredAt, ...(user !== undefined ? { user } : {}) };
 	}
 	if (!Array.isArray(v.chains)) return undefined;
 	const chains: ChainRecord[] = [];
-	for (const c of v.chains) {
-		const parsed = parseChain(c);
+	for (const [i, c] of v.chains.entries()) {
+		const inner: Place = {};
+		const parsed = parseChain(c, inner);
 		// A malformed chain rejects the whole file (fail closed, design §3a) — never a
 		// silent drop.
-		if (!parsed) return undefined;
+		if (!parsed) return refuse(place, `.chains[${i}]${inner.at ? `.${inner.at}` : ""}`);
 		chains.push(parsed);
 	}
 	return { scrubId: v.scrubId, tokenHash: v.tokenHash, holdingLock, chains };
@@ -1183,35 +1215,41 @@ function parseBatchGrant(v: unknown): BatchGrantRecord | undefined {
  * scrub, chain, session, destruction set or reservation rejects the file, and the daemon
  * fails closed for scrub only (src/scrub/store.ts). Unknown extra keys are ignored.
  */
-export function parseScrubState(raw: unknown): ScrubState | undefined {
-	if (!isObject(raw) || raw.version !== 1 || !isCount(raw.clockFloorMs) || !isCount(raw.cooldownUntilMs)) return undefined;
+export function parseScrubState(raw: unknown, place: Place = {}): ScrubState | undefined {
+	if (!isObject(raw)) return undefined;
+	if (raw.version !== 1) return refuse(place, "version");
+	if (!isCount(raw.clockFloorMs)) return refuse(place, "clockFloorMs");
+	if (!isCount(raw.cooldownUntilMs)) return refuse(place, "cooldownUntilMs");
 	const reservation = parseReservation(raw.reservation);
-	if (reservation === undefined) return undefined;
-	if (!isObject(raw.scrubs)) return undefined;
+	if (reservation === undefined) return refuse(place, "reservation");
+	if (!isObject(raw.scrubs)) return refuse(place, "scrubs");
 	const scrubs: Record<string, ScrubRecord> = {};
-	for (const [id, record] of Object.entries(raw.scrubs)) {
-		const s = parseScrub(record);
+	for (const [i, [id, record]] of Object.entries(raw.scrubs).entries()) {
+		const inner: Place = {};
+		const s = parseScrub(record, inner);
 		// The key must agree with the record's id: a renamed key would orphan the scrub.
-		if (!s || s.scrubId !== id) return undefined;
+		// An id that isn't shown is told apart by its position.
+		if (!s || s.scrubId !== id) return refuse(place, `${keyName(id) === "?" ? `scrubs[${i}]` : `scrubs."${id}"`}${inner.at ?? ""}`);
 		scrubs[id] = s;
 	}
 	// The batch grants (§3c): a store written before BR has no field — it parses as empty
 	// (a pre-BR file cannot name a grant). A malformed entry rejects the file (fail closed).
 	const grants: BatchGrantRecord[] = [];
 	if (raw.grants !== undefined) {
-		if (!Array.isArray(raw.grants)) return undefined;
-		for (const g of raw.grants) {
+		if (!Array.isArray(raw.grants)) return refuse(place, "grants");
+		for (const [i, g] of raw.grants.entries()) {
 			const parsed = parseBatchGrant(g);
-			if (!parsed) return undefined;
+			if (!parsed) return refuse(place, `grants[${i}]`);
 			grants.push(parsed);
 		}
 	}
 	// The manual.md queue: absent means empty, a malformed one rejects the file (as grants do).
 	const manual: ManualEntry[] = [];
 	if (raw.manual !== undefined) {
-		if (!Array.isArray(raw.manual)) return undefined;
-		for (const entry of raw.manual) {
-			if (!isObject(entry) || typeof entry.id !== "string" || entry.id === "" || typeof entry.line !== "string") return undefined;
+		if (!Array.isArray(raw.manual)) return refuse(place, "manual");
+		for (const [i, entry] of raw.manual.entries()) {
+			if (!isObject(entry) || typeof entry.id !== "string" || entry.id === "" || typeof entry.line !== "string")
+				return refuse(place, `manual[${i}]`);
 			manual.push({ id: entry.id, line: entry.line });
 		}
 	}

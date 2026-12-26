@@ -207,7 +207,7 @@ async function main(): Promise<void> {
 	});
 	// The sockets are up: the id check settles in the background, so it can never block
 	// another tool's first call. It never throws.
-	void scrubWiring.settleIds().then(() => scrubWiring.service?.start());
+	scrubWiring.start();
 	console.log(
 		JSON.stringify({
 			ts: new Date().toISOString(),
