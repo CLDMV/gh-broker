@@ -519,7 +519,8 @@ async function proveNotTransferred(d: ScrubDeps, chain: ChainRecord, record: str
  * in holding isn't shown to be there. A move back that got no answer may have taken it, and a halt or `resolve claim`
  * drops the only note of that. */
 async function heldRefusal(d: ScrubDeps, chain: ChainRecord): Promise<string | undefined> {
-	const holding = () => readFor("read the holding repo", () => d.holdingRepoId());
+	let holdingId: Promise<number | undefined> | undefined;
+	const holding = () => (holdingId ??= readFor("read the holding repo", () => d.holdingRepoId()));
 	const missing: number[] = [];
 	for (const [nodeId, m] of issuesInHolding(chain).filter(([key]) => !key.startsWith("pending:"))) {
 		const node = await readFor(`read node ${nodeId}`, () => d.issueNodeById(nodeId));
