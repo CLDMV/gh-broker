@@ -391,9 +391,40 @@ function waitingEnvironments(chain: Pick<ChainRecord, "snapshot">): string[] {
 	return asRecord(chain.snapshot?.kinds.meta)?.private === false ? protectedEnvironments(chain) : [];
 }
 
-/** What a person can do about environments that wait: make the repo public, or keep it private and have them waived. */
-const waitingLine = (chain: Pick<ChainRecord, "oldName">, names: string[]): string =>
-	`environment(s) ${names.join(", ")} on ${chain.oldName} wait until the repo is public: GitHub ignores or refuses their protection in a private repo on most plans. Once the cleaned code is pushed and the other settings are back, make the repo public: https://github.com/${chain.oldName}/settings. Then have the agent run settings_restore for environments again. If the repo is to stay private, first remove these environments from the workflows, then have root waive them, and each of their variables and branch policies: ${names.map((n) => `"${waiveWords(chain, "environments", n)} --reason <text>"`).join(", ")}. A workflow that names a missing environment creates it without protection.`;
+/** What a person can do about environments that wait, in the state `chain` is in: make the repo public, or keep it
+ * private and have root waive each open item. A command is named only where root's waive takes it now. */
+function waitingLine(chain: ChainRecord, names: string[]): string {
+	const applied = new Set(chain.restoreKinds.environments ?? []);
+	const rootWaived = new Set((chain.waivedItems.environments ?? []).filter((w) => w.by === "root").map((w) => w.item));
+	const rows = snapshotRows("environments", chain.snapshot?.kinds.environments);
+	const commands: string[] = [];
+	const later: string[] = [];
+	// A restored environment can't be waived, so only the way through a public repo is left for it.
+	const restored = names.filter((n) => applied.has(n));
+	const open = names.filter((n) => !applied.has(n));
+	for (const name of open)
+		for (const item of restoreItemsOf(
+			"environments",
+			rows.filter((r) => r.name === name)
+		)) {
+			if (applied.has(item) || rootWaived.has(item)) continue;
+			const [, part, ...rest] = item === name ? [] : ["", ...item.slice(name.length + 1).split("/")];
+			const what =
+				part === undefined ? `environment ${name}` : `${part === "var" ? "variable" : "branch policy"} ${rest.join("/")} of ${name}`;
+			if (waiveRefusal(chain, "environments", item, "root") === undefined)
+				commands.push(`${what}: "${waiveWords(chain, "environments", item)} --reason <text>"`);
+			else later.push(what);
+		}
+	let line = `environment(s) ${names.join(", ")} on ${chain.oldName} wait until the repo is public: GitHub ignores or refuses their protection in a private repo on most plans. Once the cleaned code is pushed and the other settings are back, make the repo public: https://github.com/${chain.oldName}/settings. Then have the agent run settings_restore for environments again.`;
+	if (restored.length > 0)
+		line += ` The protection of ${restored.join(", ")} was already restored, so Actions stays off while the repo is private.`;
+	if (open.length === 0) return line;
+	line += ` If the repo is to stay private, first remove ${open.join(", ")} from the workflows. A workflow that names a missing environment creates it without protection.`;
+	if (commands.length > 0) line += ` Then have root waive each: ${commands.join("; ")}.`;
+	if (later.length > 0)
+		line += ` Root can't waive these yet: ${later.join(", ")}. Have the agent run settings_restore for environments once; its answer then names the commands.`;
+	return line;
+}
 
 /** The waiting environments that are not done: the environment or a part recorded as waiting is neither restored nor
  * waived by root. */
@@ -436,7 +467,7 @@ function lastFailure(chain: ChainRecord, kind: string, item: string): RestoreFai
 const unreadWhy = (kind: string): string => `its ${kind === "default_branch" ? "branch" : "list"} could not be read`;
 
 /** Root's waive of one item as it is typed, up to the reason. */
-const waiveWords = (chain: Pick<ChainRecord, "oldName">, kind: string, item: string): string =>
+const waiveWords = (chain: ChainRecord, kind: string, item: string): string =>
 	["sudo", "gh-broker", "scrub", "waive", chain.oldName, kind, item].map(shellQuote).join(" ");
 
 /** Whether a snapshot webhook had a secret: only such a hook leaves anything to do by hand. */
@@ -4995,14 +5026,13 @@ export class ScrubService implements ScrubVerbs {
 		};
 		const customRoles = this.customRolesLine(snapshot);
 		if (customRoles) this.manualLine(scrubId, chain.oldName, customRoles);
-		for (const line of this.manualItemsLines(snapshot, chain.npmProvenance === true, chain.oldName))
-			this.manualLine(scrubId, chain.oldName, line);
+		for (const line of this.manualItemsLines(snapshot, chain.npmProvenance === true, chain)) this.manualLine(scrubId, chain.oldName, line);
 		return snapshot;
 	}
 
 	/** The manual.md items the restore never performs (design §4c, Manual): written when
 	 * the snapshot is taken, so the human checklist exists from the start. */
-	private manualItemsLines(snapshot: ChainSnapshot, npmProvenance: boolean, fullName: string): string[] {
+	private manualItemsLines(snapshot: ChainSnapshot, npmProvenance: boolean, chain: ChainRecord): string[] {
 		const hooks = isRecordArray(snapshot.kinds.webhooks) ? snapshot.kinds.webhooks.filter(hasSecret).length : 0;
 		const lines = [
 			"repo, environment and Dependabot secret VALUES are never restored — re-enter them by hand",
@@ -5020,7 +5050,7 @@ export class ScrubService implements ScrubVerbs {
 		const urlless = this.urllessWebhooksLine(snapshot);
 		if (urlless) lines.push(urlless);
 		const waiting = waitingEnvironments({ snapshot });
-		if (waiting.length > 0) lines.push(waitingLine({ oldName: fullName }, waiting));
+		if (waiting.length > 0) lines.push(waitingLine({ ...chain, snapshot }, waiting));
 		return lines;
 	}
 
@@ -7827,7 +7857,9 @@ export class ScrubService implements ScrubVerbs {
 			}
 			const held = waiting.filter((n) => failed.some((f) => f.item === n || f.item.startsWith(`${n}/`)));
 			if (held.length > 0) {
-				const line = waitingLine(chain, held);
+				// The line goes by what this call recorded, which is saved with it.
+				const known = [...(chain.restoreFailures.environments ?? []), ...failed];
+				const line = waitingLine({ ...chain, restoreFailures: { ...chain.restoreFailures, environments: known } }, held);
 				this.manualLine(context.scrubId ?? "", chain.oldName, line);
 				notes.push(line);
 			}
