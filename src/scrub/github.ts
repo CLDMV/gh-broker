@@ -201,6 +201,8 @@ export interface ScrubGithub {
 	/** The repo's milestone rows (the docs' GET shape). */
 	milestones(fullName: string): Promise<Array<Endpoints["GET /repos/{owner}/{repo}/milestones"]["response"]["data"][number]>>;
 	createLabel(fullName: string, label: { name: string; color?: string; description?: string }): Promise<void>;
+	/** Changes the label called `name` to the given name, colour and description. */
+	updateLabel(fullName: string, name: string, label: { new_name: string; color?: string; description?: string }): Promise<void>;
 	createMilestone(
 		fullName: string,
 		milestone: { title: string; state?: "open" | "closed"; due_on?: string; description?: string }
@@ -556,6 +558,11 @@ export function scrubGithub(source: () => Octokit, holdingRepo: string, opts: { 
 			const { owner, repo } = split(fullName);
 			return req(octokit(), "POST /repos/{owner}/{repo}/labels", { owner, repo, ...label, ...withSignal(signal()) }).then(() => undefined);
 		},
+		updateLabel: (fullName, name, label) => {
+			const { owner, repo } = split(fullName);
+			const params = { owner, repo, name, ...label, ...withSignal(signal()) };
+			return req(octokit(), "PATCH /repos/{owner}/{repo}/labels/{name}", params).then(() => undefined);
+		},
 		issueAt: (fullName, number) => {
 			const { owner, repo } = split(fullName);
 			return issueAtOf(octokit(), owner, repo, number, signal());
@@ -823,7 +830,8 @@ export function scrubGithub(source: () => Octokit, holdingRepo: string, opts: { 
 		},
 		setRepoMeta: (fullName, patch) => {
 			const { owner, repo } = split(fullName);
-			const body = Object.fromEntries(Object.entries(patch).filter(([, v]) => v !== null));
+			// An empty description or homepage is sent as "": left out, the new repo's own text would stay.
+			const body = Object.fromEntries(Object.entries(patch).map(([k, v]) => [k, v === null ? "" : v]));
 			return req(octokit(), "PATCH /repos/{owner}/{repo}", { owner, repo, ...body, ...withSignal(signal()) }).then(() => undefined);
 		},
 		setRepoFeatures: (fullName, patch) => {
