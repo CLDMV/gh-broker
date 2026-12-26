@@ -166,14 +166,20 @@ describe("a live lock moved aside", () => {
 		expect(targets()).toEqual([]);
 	});
 
-	it.skipIf(process.getuid?.() === 0)("isn't seen in a folder that can't be read, and the lock works without that", () => {
+	it.skipIf(process.getuid?.() === 0)("can't be seen in a folder that may not be listed, so nobody gets the lock", () => {
 		plant(`${LIVE}:a`, `${lock}.stale-one`);
 		chmodSync(dir, 0o300);
+		const work = vi.fn();
+		let r;
 		try {
-			expect(withLock(path, 0, (l) => l.held && l.still())).toEqual({ busy: false, value: true });
+			// At once: waiting doesn't change what may be read.
+			r = withLock(path, 60_000, work);
 		} finally {
 			chmodSync(dir, 0o700);
 		}
+		expect(r).toEqual({ busy: true, holder: undefined, lockFile: lock, error: `EACCES: permission denied, listing ${dir}` });
+		expect(work).not.toHaveBeenCalled();
+		expect(targets()).toEqual([`${LIVE}:a`]);
 	});
 });
 
@@ -201,7 +207,7 @@ describe("a listing of the folder", () => {
 		const work = vi.fn();
 		const r = withLock(path, 40, work);
 		faults.list = 0;
-		expect(r).toEqual({ busy: true, holder: undefined, lockFile: lock });
+		expect(r).toEqual({ busy: true, holder: undefined, lockFile: lock, error: `too many open files, listing ${dir}` });
 		expect(work).not.toHaveBeenCalled();
 		expect(targets()).toEqual([]);
 	});

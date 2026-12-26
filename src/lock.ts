@@ -37,13 +37,11 @@
  * it counts as running, until root removes it (heldText says how). An earlier version itself takes a lock over after
  * a minute, lets go by name and doesn't look for moved locks, so it gets no protection from this one.
  *
- * A lock that was moved aside (`<path>.lock.stale-*`) still counts as held. A listing, or a look at a lock, that
- * fails is tried again, within the same wait.
+ * A lock that was moved aside (`<path>.lock.stale-*`) still counts as held. Finding one needs a folder that can be
+ * listed: in one that may not be read, nobody gets the lock. A listing, or a look at a lock, that fails for another
+ * reason is tried again, within the same wait.
  *
- * The one exception to all of this: finding a moved lock needs a folder that can be listed. In one that may be written
- * but not read, none is seen, and callers taking over a stale lock at once can both get in.
- *
- * Why no order of steps gives two holders, in a folder that can be listed:
+ * Why no order of steps gives two holders:
  * - Taking a stale lock over and letting go both move a lock out of its place with one rename, to a new random name.
  *   So it is at every moment either in its place or under that name.
  * - The place only becomes free by such a rename. So whoever makes a new lock lists the folder after the moved one is
@@ -72,8 +70,8 @@ const MAX_TRIES = 1000;
 const RELEASE_TRIES = 10;
 /** No process can have a larger number, and signal 0 doesn't answer for one with "no such process". */
 const MAX_PID = 0x7fffffff;
-/** A listing that fails with one of these finds nothing moved aside, however often it is tried. */
-const NO_LISTING = new Set(["EACCES", "EPERM", "ENOENT", "ENOTDIR"]);
+/** A listing that fails with one of these won't pass by waiting: the folder may not be read. */
+const UNLISTABLE = new Set(["EACCES", "EPERM"]);
 
 /** What the work is told about its lock. */
 export interface LockHandle {
@@ -180,27 +178,28 @@ function discard(at: string): boolean {
 }
 
 /**
- * Every place a lock of `file` was moved aside to. A folder that is missing or may not be read shows none; undefined
- * when it can't be listed just now (too many open files, say), so the caller tries again.
+ * Every place a lock of `file` was moved aside to, or the error when the folder can't be listed. A folder that isn't
+ * there holds none.
  */
-function asideOf(file: string): string[] | undefined {
+function asideOf(file: string): string[] | NodeJS.ErrnoException {
 	const prefix = `${basename(file)}.stale-`;
 	try {
 		return readdirSync(dirname(file))
 			.filter((name) => name.startsWith(prefix))
 			.map((name) => join(dirname(file), name));
 	} catch (err) {
-		return NO_LISTING.has((err as NodeJS.ErrnoException).code ?? "") ? [] : undefined;
+		const { code } = err as NodeJS.ErrnoException;
+		return code === "ENOENT" || code === "ENOTDIR" ? [] : (err as NodeJS.ErrnoException);
 	}
 }
 
 /**
  * The oldest lock that was moved aside and isn't `mine`: it still counts as held. Stale ones are removed.
- * "unread" when the folder can't be listed, or one can't be looked at, just now: there may be one.
+ * "unread" when one can't be looked at just now: there may be one. The error when the folder can't be listed.
  */
-function movedAside(file: string, mine: string): (Seen & { at: string }) | "unread" | undefined {
+function movedAside(file: string, mine: string): (Seen & { at: string }) | { unlisted: NodeJS.ErrnoException } | "unread" | undefined {
 	const aside = asideOf(file);
-	if (aside === undefined) return "unread";
+	if (!Array.isArray(aside)) return { unlisted: aside };
 	let oldest: (Seen & { at: string }) | undefined;
 	for (const at of aside) {
 		const seen = look(at);
@@ -222,8 +221,9 @@ function movedAside(file: string, mine: string): (Seen & { at: string }) | "unre
 function placesOf(file: string, mine: string): { found: string[]; listed: boolean } {
 	const here = readlinkOrUndefined(file) === mine ? [file] : [];
 	const aside = asideOf(file);
-	const found = [...here, ...(aside ?? []).filter((at) => readlinkOrUndefined(at) === mine)];
-	return { found, listed: aside !== undefined };
+	const listed = Array.isArray(aside);
+	const found = [...here, ...(listed ? aside.filter((at) => readlinkOrUndefined(at) === mine) : [])];
+	return { found, listed };
 }
 
 /** Whether `mine` still holds the lock: in its place, or moved aside. */
@@ -321,7 +321,10 @@ export function withLock<T>(path: string, wait: number, work: (lock: LockHandle)
 			}
 			made = false;
 		}
-		const other = movedAside(file, mine);
+		const searched = movedAside(file, mine);
+		/** Why the folder couldn't be listed: whether somebody holds a moved lock isn't known. */
+		const unlisted = typeof searched === "object" && "unlisted" in searched ? searched.unlisted : undefined;
+		const other = typeof searched === "object" && "unlisted" in searched ? "unread" : searched;
 		if (made && other === undefined) {
 			// Looked at after the search: an earlier version can still remove this lock (see the header).
 			if (!holds(file, mine)) {
@@ -335,7 +338,12 @@ export function withLock<T>(path: string, wait: number, work: (lock: LockHandle)
 		const seen = other ?? look(file);
 		if (seen === "unread") {
 			// Nobody can be named: there may be a holder, or none.
-			if (performance.now() >= deadline) return { busy: true, holder: undefined, lockFile: file };
+			const late = performance.now() >= deadline;
+			if (unlisted && (late || UNLISTABLE.has(unlisted.code ?? ""))) {
+				const error = `${reason(unlisted)}, listing ${dirname(file)}`;
+				return { busy: true, holder: undefined, lockFile: file, error };
+			}
+			if (late) return { busy: true, holder: undefined, lockFile: file };
 			sleep(POLL_MS);
 			continue;
 		}
