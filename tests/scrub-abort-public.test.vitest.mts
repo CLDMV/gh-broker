@@ -224,11 +224,12 @@ describe("the approval of an open", () => {
 describe("a repo made public after the check, at the last read before the transfer", () => {
 	const LAST = `doesn't read as private, and GitHub doesn't transfer issues from a private repo to a public one) — nothing was written`;
 
-	it.each<[string, Partial<Live>]>([
-		["public", { private: false }],
-		["not said to be either", {}]
-	])("abort refuses before the request and gives the budget back when it is %s", async (_name, then) => {
-		const t = setup({ movedOut: movedOut(1), retry: ["node-1"] } as Partial<ChainRecord>);
+	it.each<[string, Partial<Live>, Partial<ChainRecord>]>([
+		["public, the issue read in holding", { private: false }, { retry: ["node-1"] }],
+		["public, on a first try", { private: false }, {}],
+		["not said to be either", {}, {}]
+	])("abort refuses before the request and gives the budget back when it is %s", async (_name, then, over) => {
+		const t = setup({ movedOut: movedOut(1), ...over });
 		t.h.github.issueNodeById = vi.fn(async (nodeId: string) => ({ nodeId, number: 31, repoDatabaseId: 22 }));
 		t.identity.mockResolvedValueOnce({ id: 11, fullName: REPO, private: true }).mockResolvedValueOnce({ id: 11, fullName: REPO, ...then });
 		const before = t.stored();
