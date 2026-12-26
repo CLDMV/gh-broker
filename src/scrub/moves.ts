@@ -401,6 +401,14 @@ export interface Looked<M> {
 	unasked?: boolean;
 }
 
+/** A caller's bounds on a look at many moves. */
+export interface LookLimit {
+	/** Asked before each move is read; no more are read once it says yes. */
+	full: () => boolean;
+	/** Why a lost group isn't looked up, said after its name; undefined when it is. */
+	unlooked: () => string | undefined;
+}
+
 /**
  * The one loop over several moves: each by its id first, in the order given, then those no read found, a move
  * back with the others of its second. It reads no further than the caller takes from it. `others` are moves
@@ -409,7 +417,8 @@ export interface Looked<M> {
 export async function* lookEach<M extends Omit<OpenMove, "at">>(
 	ctx: LookContext,
 	moves: readonly M[],
-	others: readonly M[] = []
+	others: readonly M[] = [],
+	limit?: LookLimit
 ): AsyncGenerator<Looked<M>> {
 	const found: Arrival[] = [];
 	const lost: M[] = [];
@@ -430,6 +439,7 @@ export async function* lookEach<M extends Omit<OpenMove, "at">>(
 		return seen;
 	};
 	for (const move of moves) {
+		if (limit?.full()) break;
 		const seen = await read(move);
 		if (seen) yield { moves: [move], seen };
 	}
@@ -459,7 +469,14 @@ export async function* lookEach<M extends Omit<OpenMove, "at">>(
 				lost: true
 			};
 		else if (unread !== undefined) yield { moves: group, seen: { is: "unreachable", error: unread }, lost: true, unasked: true };
-		else yield { moves: group, seen: await lookListed(ctx, createdAt, lostBack), lost: true };
+		else {
+			const unlooked = limit?.unlooked();
+			const seen: Seen =
+				unlooked === undefined
+					? await lookListed(ctx, createdAt, lostBack)
+					: { is: "unknown", apart: true, why: `${notFound(named)}${unlooked}` };
+			yield { moves: group, seen, lost: true };
+		}
 	}
 }
 
