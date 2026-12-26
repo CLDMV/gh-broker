@@ -583,37 +583,45 @@ export async function lockClearCommand(rest: string[], config: ConfigLayer, d: S
 	return 0;
 }
 
+type Standing = "unsettled" | "rebuilt" | "back" | "maybe-back" | "copied" | "maybe-copied" | "held";
+
 /** Where a transfer back or a rebuild of `original` that landed elsewhere put it: its standing `shift` halt says. */
 function landedOn(chain: ChainRecord, intent: "transfer-back" | "rebuild", original: number): number | undefined {
 	return haltsOf(chain).find((h) => h.kind === "shift" && h.intent === intent && h.originalNumber === original)?.landed;
+}
+
+/** Where one of `issuesInHolding`'s issues stands, by its record, the standing `shift` halts and the claim, and the
+ * number it landed on or was rebuilt as, where known. */
+function standing(chain: ChainRecord, key: string, m: ChainRecord["movedOut"][string]): { as: Standing; number?: number } {
+	const claimed = (intent: string): boolean => chain.claim?.intent === intent && chain.claim.number - chain.offset === m.originalNumber;
+	const landed = landedOn(chain, "transfer-back", m.originalNumber);
+	const copy = landedOn(chain, "rebuild", m.originalNumber);
+	if (key.startsWith("pending:")) return { as: "unsettled" };
+	if (m.resolution === "rebuilt-pending") return { as: "rebuilt", number: copy ?? m.landedNumber };
+	if (landed !== undefined) return { as: "back", number: landed };
+	if (claimed("transfer-back")) return { as: "maybe-back" };
+	if (copy !== undefined) return { as: "copied", number: copy };
+	return { as: claimed("rebuild") ? "maybe-copied" : "held" };
 }
 
 /** What retiring `chain` leaves undone, one line each: the issues by where they are, then the settings and the access to
  * organization secrets and variables. */
 function leftBehind(chain: ChainRecord): string[] {
 	const name = chain.oldName;
-	const claimed = (intent: string, original: number): boolean =>
-		chain.claim?.intent === intent && chain.claim.number - chain.offset === original;
+	const where: Record<Standing, string> = {
+		unsettled: `Sent to the holding repo with no recorded outcome, so there or still in ${name}`,
+		rebuilt: `Rebuilt in ${name}, with the original still in the holding repo`,
+		back: `Already back in ${name}, on another number`,
+		"maybe-back": "In the holding repo or already in the recreated repo, as a transfer back got no answer",
+		copied: `In the holding repo, with a rebuilt copy in ${name} on another number`,
+		"maybe-copied": "In the holding repo, and a rebuilt copy may exist, as a rebuild got no answer",
+		held: "Recorded as in the holding repo, and nothing will move them back"
+	};
 	const places = new Map<string, string[]>();
 	for (const [key, m] of issuesInHolding(chain).sort(([, x], [, y]) => x.originalNumber - y.originalNumber)) {
-		const landed = landedOn(chain, "transfer-back", m.originalNumber);
-		const copy = landedOn(chain, "rebuild", m.originalNumber);
-		const where = key.startsWith("pending:")
-			? `Sent to the holding repo with no recorded outcome, so there or still in ${name}`
-			: m.resolution === "rebuilt-pending"
-				? `Rebuilt in ${name}, with the original still in the holding repo`
-				: landed !== undefined
-					? `Already back in ${name}, on another number`
-					: claimed("transfer-back", m.originalNumber)
-						? "In the holding repo or already in the recreated repo, as a transfer back got no answer"
-						: copy !== undefined
-							? `In the holding repo, with a rebuilt copy in ${name} on another number`
-							: claimed("rebuild", m.originalNumber)
-								? "In the holding repo, and a rebuilt copy may exist, as a rebuild got no answer"
-								: "Recorded as in the holding repo, and nothing will move them back";
-		const more = landed !== undefined ? ` (landed on #${landed})` : copy !== undefined ? ` (rebuilt as #${copy})` : "";
-		const issue = `#${m.originalNumber}${more}`;
-		places.set(where, [...(places.get(where) ?? []), issue]);
+		const { as, number } = standing(chain, key, m);
+		const more = number === undefined ? "" : as === "back" ? ` (landed on #${number})` : ` (rebuilt as #${number})`;
+		places.set(where[as], [...(places.get(where[as]) ?? []), `#${m.originalNumber}${more}`]);
 	}
 	const lines = [...places].map(([where, issues]) => `${where} (${issues.length}): ${issues.join(" ")}`);
 	if (chain.delete.attempted === null) return lines;
@@ -630,21 +638,25 @@ function leftBehind(chain: ChainRecord): string[] {
 /** The steps root does by hand after a stranding. */
 function handSteps(chain: ChainRecord, scrubId: string, holding: string | undefined): string[] {
 	const name = chain.oldName;
-	// An issue a transfer back already brought back is not among those to move.
-	const numbers = issuesInHolding(chain)
-		.map(([, m]) => m.originalNumber)
-		.filter((n) => landedOn(chain, "transfer-back", n) === undefined)
-		.sort((x, y) => x - y);
+	const left = issuesInHolding(chain)
+		.sort(([, x], [, y]) => x.originalNumber - y.originalNumber)
+		.map(([key, m]) => ({ original: m.originalNumber, ...standing(chain, key, m) }));
+	const of = (...states: Standing[]) => left.filter((i) => states.includes(i.as));
+	// To move: not one that is back already, and never an original that has a copy, or may have one.
+	const numbers = of("unsettled", "maybe-back", "held").map((i) => i.original);
+	const copied = of("rebuilt", "copied").map((i) => `#${i.original}${i.number === undefined ? "" : ` (as #${i.number})`}`);
+	const unsure = of("maybe-copied").map((i) => `#${i.original}`);
 	const steps: Array<[string, ...string[]]> = [];
 	const deleted = chain.delete.attempted !== null;
+	const missing = `If https://github.com/${name} shows "not found"`;
 	if (deleted && chain.newId === null) {
-		const create = chain.delete.confirmed === null ? `If https://github.com/${name} shows "not found", create` : "Create";
+		const sure = chain.delete.confirmed !== null && chain.create.attempted === null;
 		steps.push([
-			`${create} https://github.com/${name} again, as a PRIVATE repo. GitHub doesn't transfer issues from a private repo to a public one.`
+			`${sure ? "Create" : `${missing}, create`} https://github.com/${name} again, as a PRIVATE repo. GitHub doesn't transfer issues from a private repo to a public one.`
 		]);
-	} else if (numbers.length > 0)
+	} else if (numbers.length + unsure.length > 0)
 		steps.push([
-			`GitHub doesn't transfer issues from a private repo to a public one, so https://github.com/${name} must be private while you move them.`
+			`GitHub doesn't transfer issues from a private repo to a public one, so https://github.com/${name} must be private while you move them.${deleted ? ` ${missing}, create it again.` : ""}`
 		]);
 	if (numbers.length > 0) {
 		const link = holding ? `https://github.com/${holding}/issues?q=is:issue+sort:created-asc` : "(scrub.holdingRepo in the config)";
@@ -655,8 +667,18 @@ function handSteps(chain: ChainRecord, scrubId: string, holding: string | undefi
 			"Issues get the next free number, so numbers only match where nothing is missing before them."
 		]);
 	}
+	if (copied.length > 0)
+		steps.push([
+			`Already rebuilt: ${copied.join(", ")}. Never move these originals: compare each with its copy, then delete it in the holding repo by hand.`
+		]);
+	if (unsure.length > 0)
+		steps.push([
+			`A rebuild got no answer for ${unsure.join(", ")}. Look for its copy in https://github.com/${name} first: if there is one, delete the original in the holding repo by hand; if there is none, move the original with "Transfer issue".`
+		]);
 	if (deleted) steps.push([`Restore the settings by hand. This lists them: sudo gh-broker scrub show-snapshot ${shellQuote(name)}`]);
-	steps.push([`When the holding repo is empty: sudo gh-broker scrub lock-clear ${shellQuote(scrubId)}`]);
+	steps.push([
+		`When the holding repo is empty and no other repo of this scrub is unfinished, clear the lock if it is still held: sudo gh-broker scrub lock-clear ${shellQuote(scrubId)}`
+	]);
 	return [
 		...steps.flatMap(([first, ...more], i) => [`${i + 1}. ${first}`, ...more.map((m) => `   ${m}`)]),
 		"A new scrub can open after that."
