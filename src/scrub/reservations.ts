@@ -165,11 +165,14 @@ export function retireWay(chain: ChainRecord): string {
 }
 
 /** What root recorded about the chain's issues, one line each, with when. */
-export function rootRecords({ confirmed }: Pick<ChainRecord, "confirmed">): Array<{ at: string; line: string }> {
-	return (confirmed ?? []).map((r) => ({
-		at: r.at,
-		line: `#${r.number} matched by hand to holding issue #${r.holding}: ${quoteName(r.reason)}${uncheckedNote(r.unchecked)}`
-	}));
+export function rootRecords({ lost, confirmed }: Pick<ChainRecord, "lost" | "confirmed">): Array<{ at: string; line: string }> {
+	return [
+		...(lost ?? []).map((r) => ({ at: r.at, line: `#${r.number} written off as lost: ${quoteName(r.reason)}` })),
+		...(confirmed ?? []).map((r) => ({
+			at: r.at,
+			line: `#${r.number} matched by hand to holding issue #${r.holding}: ${quoteName(r.reason)}${uncheckedNote(r.unchecked)}`
+		}))
+	];
 }
 
 /** What GitHub couldn't answer for a record, or nothing. */
@@ -211,12 +214,17 @@ export function withoutDeleteApprovals(state: ScrubState, chain: ChainRecord, no
 	return { ...state, grants, reservation: null, cooldownUntilMs };
 }
 
-/** Every node any chain has on record. None of them can be what another pending record turned into. */
-export function recordedNodes(state: ScrubState): Set<string> {
-	const records = Object.values(state.scrubs).flatMap((s) => s.chains.flatMap((c) => Object.entries(c.movedOut)));
+/** The nodes these chains have on record. */
+export function nodesOf(chains: readonly ChainRecord[]): Set<string> {
+	const records = chains.flatMap((c) => Object.entries(c.movedOut));
 	return new Set(
 		records.flatMap(([k, m]) => [k, ...(m.landedNode === undefined ? [] : [m.landedNode])]).filter((k) => !k.startsWith("pending:"))
 	);
+}
+
+/** Every node any chain has on record. None of them can be what another pending record turned into. */
+export function recordedNodes(state: ScrubState): Set<string> {
+	return nodesOf(Object.values(state.scrubs).flatMap((s) => s.chains));
 }
 
 /** The second a record's issue was created in, or undefined when it holds no time that can be read. */
