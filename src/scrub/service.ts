@@ -98,7 +98,7 @@ import {
 } from "./reservations.ts";
 import { PACKAGE_NAME_MAX } from "../core/verbs/npm-registry.ts";
 import { answerStatus, errMessage, errStatus, isRecord, isRecordArray } from "./narrow.ts";
-import { shellQuote } from "../escape-text.ts";
+import { scrubWords, shellQuote } from "../escape-text.ts";
 
 /**
  * A refusal the scrub dispatcher produced. `scrub` carries the audit context (design #291
@@ -343,8 +343,10 @@ function lastFailure(chain: ChainRecord, kind: string, item: string): RestoreFai
 /** Who may waive what, for restore_waive and for root's waive: why this caller may not waive the item, or undefined. */
 export function waiveRefusal(chain: ChainRecord, kind: string, item: string, by: "agent" | "root"): string | undefined {
 	const what = `"${item}" under ${kind}`;
-	const words = ["sudo", "gh-broker", "scrub", "waive", chain.oldName, kind, item].map(shellQuote).join(" ");
-	const run = `"${words} --reason <text>"`;
+	// The dash is looked for before the quoting; the reason's flag goes before a `--`.
+	const words = scrubWords([chain.oldName, kind, item]).map(shellQuote);
+	const args = words[0] === "--" ? ["--reason <text>", ...words] : [...words, "--reason <text>"];
+	const run = `"sudo gh-broker scrub waive ${args.join(" ")}"`;
 	if (item === "actions:off") return `${what} can't be waived: it records that Actions could not be switched back off`;
 	if (by === "agent" && kind === "environments" && protectedEnvironments(chain).includes(item))
 		return `"${item}" is a protected environment (the snapshot's protection rules are access control) — waiving it needs ROOT: ${run}`;
@@ -6980,7 +6982,7 @@ export class ScrubService implements ScrubVerbs {
 				const blocked = protectedEnvironments(scope.chain).filter((n) => n && !appliedEnvs.has(n) && !waivedEnvs.has(n));
 				if (blocked.length > 0)
 					throw new ScrubRefusal(
-						`settings_restore actions is refused while snapshot environment(s) with protection rules are neither applied nor root-waived: ${blocked.join(", ")} — have root waive with "sudo gh-broker scrub waive <chain> environments <name> --reason <text>"`,
+						`settings_restore actions is refused while snapshot environment(s) with protection rules are neither applied nor root-waived: ${blocked.join(", ")} — have root waive with "sudo gh-broker scrub waive <chain> environments <name> --reason <text>". For a name that starts with a dash, use --reason <text> -- <chain> environments <name>.`,
 						{ scrub: context }
 					);
 			}

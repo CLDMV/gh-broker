@@ -25,3 +25,6 @@ export function escapeText(text: string): string {
 
 /** Quote one argument for a shell command line (bare when it needs no quoting). */
 export const shellQuote = (arg: string): string => (/^[A-Za-z0-9_@%+=:,./-]+$/.test(arg) ? arg : `'${arg.replace(/'/g, `'\\''`)}'`);
+
+/** A scrub command's words as printed for root: after `--`, which ends the flags, when one of them starts with a dash. */
+export const scrubWords = (words: string[]): string[] => (words.some((w) => w.startsWith("-")) ? ["--", ...words] : words);
