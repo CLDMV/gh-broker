@@ -41,7 +41,7 @@ import { OtpRefusal, type Caller, type OtpAudit } from "../types.ts";
 import type { ScrubAudit, ScrubCallOutcome, ScrubVerbs } from "../router-core.ts";
 import type { ScrubDispatchEntry } from "../core/types.ts";
 import { SCRUB_ACTIONS, SCRUB_ACTION_ARG, SCRUB_ACTION_NAMES, SCRUB_BUDGETS, SCRUB_TOOL } from "../core/verbs/scrub/actions.ts";
-import { busyReading, type ScrubStore } from "./store.ts";
+import { busyReading, clockHint, type ScrubStore } from "./store.ts";
 import type { ScrubRepoIds } from "./setup.ts";
 import {
 	effectiveNow,
@@ -754,6 +754,15 @@ export class ScrubService implements ScrubVerbs {
 		}
 	}
 
+	/** With the clock behind the recorded time, no code generated now could pass a reservation's notBefore. */
+	private checkClock(state: ScrubState): void {
+		if (this.now() >= state.clockFloorMs) return;
+		throw new ScrubRefusal(
+			`the broker's clock (${iso(this.now())}) is behind the store's clock floor (${iso(state.clockFloorMs)}) — a code generated now could never pass the reservation's notBefore; fix the clock. Nothing was reserved. ${clockHint(this.store.path)}`,
+			{ scrub: { action: "reserve" } }
+		);
+	}
+
 	/** The effective now for expiry and cooldown checks: the larger of the store's floor and this clock. */
 	private effectiveNow(state: ScrubState): number {
 		return effectiveNow(state, this.now());
@@ -1046,11 +1055,7 @@ export class ScrubService implements ScrubVerbs {
 			// notBefore compares a code's step against the FLOOR-derived createdAt; when the
 			// real clock is behind the floor, every code generated now could never pass, so
 			// refuse instead of selling a reservation whose codes can't work (design #291 review).
-			if (this.now() < state.clockFloorMs)
-				throw new ScrubRefusal(
-					`the broker's clock (${iso(this.now())}) is behind the store's clock floor (${iso(state.clockFloorMs)}) — a code generated now could never pass the reservation's notBefore; fix the clock. Nothing was reserved.`,
-					{ scrub: { action: "reserve" } }
-				);
+			this.checkClock(state);
 			this.checkSlotFree(state, caller);
 			// The live-grant hold, against the section's own state.
 			if (!continuation && identity) this.checkGrantHolds(state, "open", identity.id, scrubId, { action: "reserve" });
@@ -1572,11 +1577,7 @@ export class ScrubService implements ScrubVerbs {
 			state = this.lapse(state);
 			const now = this.effectiveNow(state);
 			// The real clock behind the floor: no code could ever pass notBefore.
-			if (this.now() < state.clockFloorMs)
-				throw new ScrubRefusal(
-					`the broker's clock (${iso(this.now())}) is behind the store's clock floor (${iso(state.clockFloorMs)}) — a code generated now could never pass the reservation's notBefore; fix the clock. Nothing was reserved.`,
-					{ scrub: { action: "reserve" } }
-				);
+			this.checkClock(state);
 			this.checkSlotFree(state, caller);
 			// The live-grant hold, against the section's own state.
 			this.checkGrantHolds(state, kind, identity.id, scrub.scrubId, { action: "reserve" });
@@ -2049,11 +2050,7 @@ export class ScrubService implements ScrubVerbs {
 			state = this.lapse(state);
 			const now = this.effectiveNow(state);
 			// notBefore compares a code's step against the FLOOR-derived createdAt (§3b).
-			if (this.now() < state.clockFloorMs)
-				throw new ScrubRefusal(
-					`the broker's clock (${iso(this.now())}) is behind the store's clock floor (${iso(state.clockFloorMs)}) — a code generated now could never pass the reservation's notBefore; fix the clock. Nothing was reserved.`,
-					{ scrub: { action: "reserve" } }
-				);
+			this.checkClock(state);
 			this.checkSlotFree(state, caller);
 			const scrub2 = state.scrubs[scrubId];
 			if (scrub2 && scrub2.tokenHash !== tokenHash)
