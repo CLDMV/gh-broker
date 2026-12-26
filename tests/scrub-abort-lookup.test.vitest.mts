@@ -79,13 +79,12 @@ const refusal = (call: Promise<unknown>): Promise<string> =>
 	);
 
 describe("a transfer back that failed", () => {
-	it("comes after the other issues, and is found in the old repo without a transfer", async () => {
+	it("without an answer is looked up in the same call, and found in the old repo without a transfer", async () => {
 		const t = setup([1, 2, 3, 4, 5], {}, async (nodeId) => ({ nodeId, number: 31, repoDatabaseId: OLD_ID }));
 		t.transferNode.mockRejectedValueOnce(new Error("no answer"));
-		await expect(t.abort()).rejects.toThrow("no answer");
-		for (const n of [2, 3, 4, 5]) await expect(t.abort()).resolves.toMatchObject({ returned: n });
-		expect(t.issueNodeById).not.toHaveBeenCalled();
-		await expect(t.abort()).resolves.toMatchObject({ returned: 1, numberAfterReturn: 31, phase: "aborted" });
+		await expect(t.abort()).resolves.toMatchObject({ returned: 1, numberAfterReturn: 31 });
+		for (const n of [2, 3, 4]) await expect(t.abort()).resolves.toMatchObject({ returned: n });
+		await expect(t.abort()).resolves.toMatchObject({ returned: 5, phase: "aborted" });
 		expect(t.transferNode).toHaveBeenCalledTimes(5);
 		expect(t.budget()).toBe(0);
 		expect(t.stored().movedOut["node-1"]).toEqual({ originalNumber: 1, resolution: "returned", landedNode: "node-1" });
@@ -99,9 +98,9 @@ describe("a transfer back that failed", () => {
 			during = (t.stored() as { retry?: string[] }).retry;
 			throw new Error("no answer");
 		});
-		await expect(t.abort()).rejects.toThrow("no answer");
+		await expect(t.abort()).resolves.toMatchObject({ returned: 1, phase: "aborted" });
 		expect(during).toEqual(["node-1"]);
-		expect(t.stored()).toMatchObject({ retry: ["node-1"] });
+		expect((t.stored() as { retry?: string[] }).retry ?? []).toEqual([]);
 	});
 
 	it.each<[string, Error]>([
@@ -139,10 +138,10 @@ describe("a transfer back that failed", () => {
 	it("is sent again only after GitHub says the issue is in holding", async () => {
 		const t = setup([1]);
 		t.transferNode.mockRejectedValueOnce(new Error("no answer"));
-		await expect(t.abort()).rejects.toThrow("no answer");
 		await expect(t.abort()).resolves.toMatchObject({ returned: 1, phase: "aborted" });
 		expect(t.issueNodeById).toHaveBeenCalledWith("node-1");
 		expect(t.issueNodeById.mock.invocationCallOrder[0]!).toBeLessThan(t.transferNode.mock.invocationCallOrder[1]!);
+		expect(t.transferNode).toHaveBeenCalledTimes(2);
 		expect(t.stored()).toMatchObject({ movedOut: { "node-1": { resolution: "returned" } } });
 		expect((t.stored() as { retry?: string[] }).retry ?? []).toEqual([]);
 	});
@@ -173,15 +172,13 @@ describe("a transfer back that failed", () => {
 		expect(t.budget()).toBe(3);
 	});
 
-	it("may arrive after a read showed the issue in holding: the second send is refused and the next call records it", async () => {
+	it("may arrive after a read showed the issue in holding: the second send is refused and the same call records it", async () => {
 		let arrived = false;
 		const t = setup([1], {}, async (nodeId) => (arrived ? { nodeId, number: 31, repoDatabaseId: OLD_ID } : inHolding(nodeId)));
 		t.transferNode.mockRejectedValueOnce(new Error("no answer")).mockImplementationOnce(async () => {
 			arrived = true;
 			throw failed(422);
 		});
-		await expect(t.abort()).rejects.toThrow("no answer");
-		expect(await refusal(t.abort())).toContain("when this call read it");
 		await expect(t.abort()).resolves.toMatchObject({ returned: 1, numberAfterReturn: 31, phase: "aborted" });
 		expect(t.transferNode).toHaveBeenCalledTimes(2);
 		expect(t.budget()).toBe(4);
