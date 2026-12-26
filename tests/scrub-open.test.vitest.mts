@@ -266,7 +266,7 @@ describe("session_open consumes a code and opens the chain", () => {
 		expect(state.cooldownUntilMs).toBe(T0 + 30_000 + 120_000);
 		const scrub = state.scrubs!["scrub-1"]!;
 		expect(scrub.tokenHash).toBe(hashToken("tok-1"));
-		expect(scrub.holdingLock).toEqual({ scrubId: "scrub-1", acquiredAt: iso(T0 + 30_000) });
+		expect(scrub.holdingLock).toEqual({ scrubId: "scrub-1", acquiredAt: iso(T0 + 30_000), user: "repo" });
 		const chain = scrub.chains[0]!;
 		expect(chain.phase).toBe("snapshotted");
 		expect(chain.snapshot).not.toBeNull(); // the first open's snapshot
