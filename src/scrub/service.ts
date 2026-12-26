@@ -109,6 +109,7 @@ import {
 	chainOver,
 	pendingAt,
 	rivalChains,
+	rootRecords,
 	recordedNodes,
 	retireWay,
 	mayBeOf,
@@ -1979,13 +1980,14 @@ export class ScrubService implements ScrubVerbs {
 				}
 			});
 			const audit: ScrubAudit = { ...context, session, target: `${fullName} (id ${identity.id})` };
-			return { reservation, createdAt, identity, audit, provenance, kind, chainName: fullName };
+			const recorded = kind === "delete" ? rootRecords(chain2).map((r) => r.line) : [];
+			return { reservation, createdAt, identity, audit, provenance, kind, chainName: fullName, recorded };
 		});
 		// Nothing more is saved, so the chain's entry is not kept for the wait.
 		for (const release of held.splice(0)) release();
 		await this.sleep(Math.max(0, claimed.createdAt - this.now()));
 		return {
-			result: reserveResult({ reservation: claimed.reservation, identity: claimed.identity }),
+			result: reserveResult({ reservation: claimed.reservation, identity: claimed.identity, recorded: claimed.recorded }),
 			audit: claimed.audit
 		};
 	}
@@ -2152,7 +2154,7 @@ export class ScrubService implements ScrubVerbs {
 					scrub: { action: "reserve" }
 				});
 			const identity = await github.identity(fullName);
-			notes[i] = publicNote(identity);
+			notes[i] = step === "open" ? publicNote(identity) : "";
 			if (!identity)
 				throw new ScrubRefusal(
 					`item ${i + 1}: no repo at ${fullName} (or the scrub credential cannot see it). The whole batch is refused — the code covers the list the user read. Nothing was reserved.`,
@@ -2217,6 +2219,8 @@ export class ScrubService implements ScrubVerbs {
 					);
 				const chain = found.find((f) => f.scrubId === scrubId)?.chain;
 				if (chain) {
+					const recorded = step === "delete" ? rootRecords(chain).map((r) => r.line) : [];
+					if (recorded.length > 0) notes[i] = ` — recorded by root: ${recorded.join("; ")}`;
 					if (this.isHalted(chain))
 						throw new ScrubRefusal(`item ${i + 1}: the chain at ${fullName} is halted: ${this.haltReason(chain)} — nothing was reserved.`, {
 							scrub: { action: "reserve", scrubId, chain: chain.oldName }
@@ -3519,6 +3523,8 @@ export class ScrubService implements ScrubVerbs {
 					this.voidHere(state, `${message}. The code was used; nothing was deleted and nothing is recorded as sent.`, context, otpAudit);
 				throw new ScrubRefusal(message, { scrub: context });
 			};
+			// When this delete's approval was asked for: a root record since then was never shown with it.
+			let asked = "";
 			if (single) {
 				const r2 = state.reservation;
 				if (!r2 || r2.id !== a.reservationId)
@@ -3526,8 +3532,10 @@ export class ScrubService implements ScrubVerbs {
 						scrub: context,
 						...(otpAudit ? { otp: otpAudit } : {})
 					});
+				asked = r2.createdAt;
 			} else {
 				const grant2 = state.grants.find((g) => g.grantId === a.grantId);
+				asked = grant2?.createdAt ?? "";
 				if (!grant2 || !grantLive(grant2, this.effectiveNow(state)))
 					refuseSave(
 						`the grant is no longer live (revoked${grant2?.revoked ? `: ${grant2.revoked}` : ""} or expired) — the attempted write refuses`
@@ -3556,6 +3564,10 @@ export class ScrubService implements ScrubVerbs {
 				if (back !== undefined) throw new ScrubRefusal(back, { scrub: context });
 				return refuseSave(this.sessionEndedText("the attempted write refuses"));
 			}
+			if (rootRecords(chain2).some((r) => !(Date.parse(r.at) < Date.parse(asked))))
+				return refuseSave(
+					"root recorded an issue of this repo after this delete was approved — reserve the delete again, which shows the record"
+				);
 			const attempted = iso(this.now());
 			const retries = a.saw !== null ? (chain2.delete.retries ?? 0) + 1 : chain2.delete.retries;
 			try {
@@ -3926,6 +3938,7 @@ export class ScrubService implements ScrubVerbs {
 		npm: { recorded: boolean; packages: string[] };
 		recreated: { id: number } | null;
 		unresolved: { count: number; items: Array<{ issue: number; node: string }> };
+		recordedByRoot?: string[];
 	} {
 		const halts = haltsOf(chain).map((h) => ({ kind: h.kind, reason: cleanHaltText(h.reason) }));
 		// A `pending:` record is normal during a transfer and is settled by the next
@@ -3937,8 +3950,14 @@ export class ScrubService implements ScrubVerbs {
 			halts,
 			npm: { recorded: chain.npmAck !== null, packages: chain.npmAck ? [...chain.npmAck.packages] : [] },
 			recreated: chain.newId !== null && chain.create.confirmed !== null ? { id: chain.newId } : null,
-			unresolved: { count: pending.length, items: pending }
+			unresolved: { count: pending.length, items: pending },
+			...this.recordedByRoot(chain)
 		};
+	}
+
+	private recordedByRoot(chain: ChainRecord): { recordedByRoot?: string[] } {
+		const lines = rootRecords(chain).map((r) => r.line);
+		return lines.length > 0 ? { recordedByRoot: lines } : {};
 	}
 
 	/** The pending reservation's user-facing part for one chain, or null. Never the connection id. */
@@ -9037,7 +9056,10 @@ export class ScrubService implements ScrubVerbs {
 				finishedAt: at
 			});
 		});
-		return { result: { finished: chain.oldName, phase: "finished" }, audit: { ...context, target: chain.oldName } };
+		return {
+			result: { finished: chain.oldName, phase: "finished", ...this.recordedByRoot(chain) },
+			audit: { ...context, target: chain.oldName }
+		};
 	}
 
 	/** The snapshot's labels that the recreated repo lacks, created one paced call at a time. */
