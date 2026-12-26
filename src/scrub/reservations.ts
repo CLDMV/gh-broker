@@ -626,10 +626,20 @@ function waitingSentence(names: string[]): string {
 		: ` The new repo starts private. Environment(s) ${names.map(escapeText).join(", ")} get their protection back only once you make it public, and Actions stay off until then.`;
 }
 
+/** What a public original means for `abort`; said only when GitHub says the repo is public. */
+export function publicNote(identity: { private?: boolean; fork?: boolean } | undefined): string {
+	if (identity?.private !== false) return "";
+	return identity.fork
+		? " This repo is a public fork, which can't be made private: once an issue is moved out, abort can't bring it back."
+		: " This repo is public: abort can bring issues back only after you make it private, which erases its stars and watchers and detaches its public forks.";
+}
+
 /** The reserve result (design #291 §3b, R1): the three first lines, then the detail. */
 export function reserveResult(input: {
 	reservation: ScrubReservation;
-	identity: { id: number; fullName: string };
+	identity: { id: number; fullName: string; private?: boolean; fork?: boolean };
+	/** A batch open's {@link publicNote} per item, by index. */
+	notes?: string[] | undefined;
 	budgets?: Record<string, number>;
 	chainPhase?: string;
 	/** A further session's own text, with the chain's original repo id. */
@@ -653,7 +663,7 @@ export function reserveResult(input: {
 			const item = items[i];
 			if (!item) return " — (item missing)"; // unreachable: batchResultLines numbers 1..items.length
 			if (reservation.step === "open")
-				return ` — ${item.budgets ? `${Object.values(item.budgets).reduce((a, b) => a + b, 0)} ops, ~${item.sessionLengthSeconds ?? 0}s — ` : ""}${destructionSummary(item.destructionSet)}`;
+				return ` — ${item.budgets ? `${Object.values(item.budgets).reduce((a, b) => a + b, 0)} ops, ~${item.sessionLengthSeconds ?? 0}s — ` : ""}${destructionSummary(item.destructionSet)}${input.notes?.[i] ?? ""}`;
 			// npm_ack reads no destruction set (the item carries an empty placeholder), so it
 			// shows what the ack covers instead: the packages, or plainly that there are none.
 			if (reservation.step === "npm_ack") return ` — packages: ${packageList(item.packages)}`;
@@ -691,7 +701,10 @@ export function reserveResult(input: {
 	const line1 = further
 		? `SCRUB OPEN, further session: ${identity.fullName} (original id ${further.oldId}), now at "${further.phase}" — ${who}`
 		: `SCRUB ${kind} ${identity.fullName} (id ${identity.id}) — ${who}`;
-	const openLine = reservation.kind === "open" ? " point of no return: the first issue transfer out. Abort renumbers returned issues." : "";
+	const openLine =
+		reservation.kind === "open"
+			? " point of no return: the first issue transfer out. Abort renumbers returned issues." + publicNote(identity)
+			: "";
 	const acked =
 		reservation.kind === "npm_ack"
 			? `npm packages acknowledged (${reservation.packages.length}): ${packageList(reservation.packages)}. `
