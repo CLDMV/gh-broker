@@ -274,6 +274,10 @@ describe("when a further session's text says the repo is public", () => {
 
 describe("a repo made public after the check, at the last read before the transfer", () => {
 	const LAST = `doesn't read as private, and GitHub doesn't transfer issues from a private repo to a public one) — nothing was written`;
+	const wayOut = (action: string, then: Partial<Live>): string =>
+		then.private === false
+			? `and the op is refunded. Make the repo private again, at the bottom of https://github.com/${REPO}/settings, then run ${action} again. You can make it public once every issue is back.`
+			: `and the op is refunded. Read it again: run ${action} again.`;
 
 	it.each<[string, Partial<Live>, Partial<ChainRecord>]>([
 		["public, the issue read in holding", { private: false }, { retry: ["node-1"] }],
@@ -286,6 +290,7 @@ describe("a repo made public after the check, at the last read before the transf
 		const before = t.stored();
 		const text = await refusal(t.abort());
 		expect(text).toContain(`the transfer back of #1 failed (${REPO} ${LAST}`);
+		expect(text).toContain(wayOut("abort", then));
 		expect(t.transferNode).not.toHaveBeenCalled();
 		expect(t.stored()).toEqual(before);
 	});
@@ -303,6 +308,7 @@ describe("a repo made public after the check, at the last read before the transf
 		const before = h.readState().scrubs["scrub-1"]!.chains[0]!;
 		const text = await refusal(h.call(actionArgs({ action: "issue_transfer_back", originalNumber: 1 })));
 		expect(text).toContain(`the transfer back of #1 failed (${REPO} ${LAST}`);
+		expect(text).toContain(wayOut("issue_transfer_back", then));
 		expect(h.github.transferNode).not.toHaveBeenCalled();
 		expect(h.readState().scrubs["scrub-1"]!.chains[0]).toEqual(before);
 	});
