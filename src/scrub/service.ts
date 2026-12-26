@@ -144,6 +144,7 @@ import {
 	withTransfer,
 	type Arrival,
 	type LookContext,
+	type Seen,
 	type MoveHost,
 	type OpenMove,
 	type Outcome,
@@ -9547,12 +9548,12 @@ export class ScrubService implements ScrubVerbs {
 				{ scrub: context }
 			);
 		await this.requireNewIdentity(scope, action, context);
-		// B3 first: the pre-check reads, adopts or halts. An adoption charges nothing (the
-		// uncertain attempt that landed it already paid) and a halt spends nothing (it
-		// provably wrote nothing).
 		const open = openMoves(scope.chain, this.now()).find((m) => m.key === sourceNodeId);
-		if (
-			await this.preCheckNumber(
+		const move: OpenMove = open ?? { key: sourceNodeId, nodeId: sourceNodeId, record: entry[1], to: "back", at: undefined };
+		const look = (): Promise<Seen> => lookAt(this.lookContext(scope, action), move);
+		// The pre-check of the number. It reads, adopts or halts: an adoption charges nothing and a halt spends nothing.
+		const taken = (): Promise<boolean> =>
+			this.preCheckNumber(
 				scope,
 				caller,
 				action,
@@ -9562,8 +9563,12 @@ export class ScrubService implements ScrubVerbs {
 				scope.chain.nextNumber,
 				sourceNodeId,
 				open !== undefined
-			)
-		) {
+			);
+		// An open move is looked up first, by every means a look has: the issue can have a new id by now. Its number
+		// is read only while the look still finds it in holding, and if it holds this issue after all, the look is retaken.
+		let seen = open && (await look());
+		if (seen && seen.is === "there" && (await taken())) seen = await look();
+		if (!open && (await taken())) {
 			const landed = scope.chain.nextNumber;
 			let phase: ChainPhase = "created";
 			await this.store.run(() => {
@@ -9593,7 +9598,6 @@ export class ScrubService implements ScrubVerbs {
 			});
 			return { result: { transferred: original, landed, adopted: true, phase }, audit: context };
 		}
-		const move: OpenMove = open ?? { key: sourceNodeId, nodeId: sourceNodeId, record: entry[1], to: "back", at: undefined };
 		// A move that is out has passed these checks and had its op spent; the look says where the issue is now.
 		let spentSession = scope.session;
 		if (!open) {
@@ -9626,8 +9630,9 @@ export class ScrubService implements ScrubVerbs {
 		const request = this.moveRequest(scope, action, context, move);
 		const outcome = await confirmMove({
 			open: open !== undefined,
+			seen,
 			request,
-			look: () => lookAt(this.lookContext(scope, action), move),
+			look,
 			...this.moveRules(caller, action, scope)
 		});
 		if (outcome.is === "refused") {
@@ -9690,7 +9695,9 @@ export class ScrubService implements ScrubVerbs {
 				claim: null
 			});
 		});
-		return { result: { transferred: original, landed, phase: writtenPhase }, audit: context };
+		// Found by this call's first look: an earlier request landed it.
+		const adopted = seen?.is === "arrived" ? { adopted: true } : {};
+		return { result: { transferred: original, landed, ...adopted, phase: writtenPhase }, audit: context };
 	}
 
 	/**
