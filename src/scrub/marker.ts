@@ -49,6 +49,9 @@ function holderOf(state: ScrubState): ScrubRecord | undefined {
 	return Object.values(state.scrubs).find((s) => s.holdingLock !== null);
 }
 
+/** A scrub's chains as the marker names them. */
+const markerChains = (scrub: ScrubRecord) => scrub.chains.map((c) => ({ repo: c.oldName, phase: c.phase, id: c.oldId }));
+
 /** The marker the state calls for, or undefined when no scrub holds the lock. `chains` is the state's, in its order. */
 export function wantedMarker(state: ScrubState): HoldingMarker | undefined {
 	const holder = holderOf(state);
@@ -59,7 +62,7 @@ export function wantedMarker(state: ScrubState): HoldingMarker | undefined {
 		tokenHash: holder.tokenHash,
 		...(lock.user !== undefined ? { user: lock.user } : {}),
 		acquiredAt: lock.acquiredAt,
-		chains: holder.chains.map((c) => ({ repo: c.oldName, phase: c.phase, id: c.oldId }))
+		chains: markerChains(holder)
 	};
 }
 
@@ -306,7 +309,9 @@ export class MarkerKeeper {
 				}
 			};
 		await this.deps.pacer.acquire();
-		await ownWrite(this.row("marker_delete", "delete", found.content), () => gh.deleteHoldingMarker(found.sha));
+		// Named from the state: what the marker file says can be anyone's text.
+		const gone = { scrubId: owner.scrubId, chains: markerChains(owner) };
+		await ownWrite(this.row("marker_delete", "delete", gone), () => gh.deleteHoldingMarker(found.sha));
 		this.known = undefined;
 		console.error(
 			`gh-broker: deleted the SCRUB-LOCK.json marker of scrub ${found.content.scrubId} (its scrub is over and holding is empty)`
