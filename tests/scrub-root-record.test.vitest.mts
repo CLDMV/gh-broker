@@ -202,7 +202,7 @@ describe("resolve --adopted --reason", () => {
 describe("a root record and the delete's approvals", () => {
 	it("drops the repo's ready delete item and leaves the other repo's", async () => {
 		const t = setup({ state: { grants: [grant()] } });
-		await t.settle();
+		await expect(t.settle()).resolves.toBe(0);
 		expect(t.state().grants![0]!.items.map((i) => [i.name, i.status])).toEqual([
 			[REPO, "dropped"],
 			["example-org/other", "ready"]
@@ -215,14 +215,14 @@ describe("a root record and the delete's approvals", () => {
 		["a batch delete reservation", { ...reservation(), kind: "batch", step: "delete", scrubId: "scrub-1", items: [delItem(OLD_ID, REPO)] }]
 	])("voids %s that waits for its code", async (_name, waiting) => {
 		const t = setup({ state: { reservation: waiting } });
-		await t.settle();
+		await expect(t.settle()).resolves.toBe(0);
 		expect(t.state().reservation).toBeNull();
 		expect(t.state().cooldownUntilMs).toBeGreaterThan(T0);
 	});
 
 	it("leaves another repo's reservation", async () => {
 		const t = setup({ state: { reservation: reservation({ repo: "other", repoId: 77 }) } });
-		await t.settle();
+		await expect(t.settle()).resolves.toBe(0);
 		expect(t.state().reservation).not.toBeNull();
 	});
 
@@ -336,7 +336,8 @@ describe("what else shows a root record", () => {
 			...(records as Partial<ChainRecord>),
 			phase: "actions-on",
 			snapshot: { ...chain().snapshot!, kinds: {}, orgSecretAccess: [] },
-			secretAccess: { at: AT, done: [] }
+			secretAccess: { at: AT, done: [] },
+			onboarding: { workflow: "org-onboarding.yml", repo: "example-org/tools", runId: 5, bound: true, dispatchedAt: AT }
 		});
 		const h = restoreHarness(scrubFixture([done]));
 		await expect(h.call({ action: "finish" })).resolves.toMatchObject({ phase: "finished", recordedByRoot: LINES });
