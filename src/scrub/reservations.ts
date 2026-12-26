@@ -391,6 +391,11 @@ const rootProvenance = (attested: boolean | undefined, note: string | undefined)
 	`root package's npm provenance: ${attested ? "attested" : "none"}${note ? ` [${note}]` : ""}`;
 const ROOT_ONLY = "Only the package in the root package.json was checked. Every other package this repo publishes has to be in npm_ack.";
 
+/** A delete's words where old discussions may not show (#484). */
+const discussionsState = (hidden: "off" | "unknown"): string => (hidden === "off" ? "off" : "off or unknown");
+const discussionsLine = (hidden: "off" | "unknown"): string =>
+	`Discussions is ${discussionsState(hidden)}, so old discussions may not show here and would be lost. Turn it on to check.`;
+
 /** The batch reserve result's first lines (design §3c, the user's view): the step, the
  * count and the instruction first, then every repo line, then the end marker. */
 export function batchResultLines(args: {
@@ -403,6 +408,8 @@ export function batchResultLines(args: {
 	/** scrub.batchGrantSeconds: the grant window the approved code buys. */
 	grantSeconds: number;
 	perItem: (index: number) => string;
+	/** Said once, after the repo lines of a delete. */
+	notes?: string[];
 }): string[] {
 	const n = args.items.length;
 	const verb =
@@ -422,7 +429,7 @@ export function batchResultLines(args: {
 	if (args.step === "open") lines.push("point of no return: the first issue transfer out. Abort renumbers returned issues.");
 	if (args.step === "delete") lines.push("Each delete still runs only once that repo's scrub has reached moved-out with zero issues.");
 	args.items.forEach((item, i) => lines.push(`${i + 1}. ${item.name} (id ${item.id})${args.perItem(i)}`));
-	if (args.step === "delete") lines.push(ROOT_ONLY);
+	if (args.step === "delete") lines.push(ROOT_ONLY, ...(args.notes ?? []));
 	lines.push(`END OF LIST (${n} repos)`);
 	return lines;
 }
@@ -539,9 +546,15 @@ export function reserveResult(input: {
 			// shows what the ack covers instead: the packages, or plainly that there are none.
 			if (reservation.step === "npm_ack") return ` — packages: ${packageList(item.packages)}`;
 			const counts = destructionSummary(item.destructionSet);
-			const provenance = reservation.step === "delete" ? ` — ${rootProvenance(item.npmProvenance, item.npm?.note)}` : "";
+			const off = item.destructionSet.hidden?.discussions;
+			const provenance =
+				reservation.step === "delete"
+					? ` — ${rootProvenance(item.npmProvenance, item.npm?.note)}${off ? ` — Discussions ${discussionsState(off)}` : ""}`
+					: "";
 			return ` — ${counts}${provenance}`;
 		};
+		// One sentence for the whole list: the surer word only when every marked repo's flag said off.
+		const marked = items.flatMap((i) => i.destructionSet?.hidden?.discussions ?? []);
 		const summary = batchResultLines({
 			step: reservation.step,
 			items: items.map((i) => ({ name: i.name, id: i.id })),
@@ -550,7 +563,8 @@ export function reserveResult(input: {
 			reservationId: reservation.id,
 			expiresAt: reservation.expiresAt,
 			grantSeconds: input.grantSeconds ?? 0,
-			perItem
+			perItem,
+			notes: marked.length > 0 ? [discussionsLine(marked.every((m) => m === "off") ? "off" : "unknown")] : []
 		});
 		detail.step = reservation.step;
 		detail.scrubId = reservation.scrubId;
@@ -586,6 +600,10 @@ export function reserveResult(input: {
 	if (reservation.kind === "npm_ack") {
 		detail.packages = [...reservation.packages];
 	}
-	const provenance = reservation.kind === "delete" ? [rootProvenance(reservation.npmProvenance, reservation.npm?.note), ROOT_ONLY] : [];
-	return { summary: [line1, line2, line3, ...provenance], detail };
+	const off = reservation.kind === "delete" ? reservation.destructionSet.hidden?.discussions : undefined;
+	const deletion =
+		reservation.kind === "delete"
+			? [rootProvenance(reservation.npmProvenance, reservation.npm?.note), ROOT_ONLY, ...(off ? [discussionsLine(off)] : [])]
+			: [];
+	return { summary: [line1, line2, line3, ...deletion], detail };
 }
