@@ -124,7 +124,7 @@ describe("sentences don't run together (#399)", () => {
 
 	it("a dropped batch item", async () => {
 		const h = harness({
-			chains: [chainFixture({ phase: "moved-out", snapshot: SNAPSHOT })],
+			chains: [chainFixture()],
 			grants: [
 				grantFixture({
 					items: [{ id: 11, name: REPO, status: "ready", destructionSet: READ_SET(), issueCount: 0, npmProvenance: false }]
