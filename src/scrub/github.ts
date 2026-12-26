@@ -134,8 +134,9 @@ export interface ScrubGithub {
 	 * (null where GitHub hides it). Undefined as for `issueNodeById`; anything unsettled throws. */
 	issueOrigin(nodeId: string): Promise<IssueOrigin | undefined>;
 	/** Every issue of `fullName` created in the second of `createdAt`, each with its transfers' source repo ids. Read
-	 * newest first to the first older issue. Anything short of the whole answer throws. */
-	issuesAt(fullName: string, createdAt: string): Promise<ListedIssue[]>;
+	 * newest first to the first older issue. Anything short of the whole answer throws, and so does another repo than
+	 * `repoId` answering under that name. */
+	issuesAt(fullName: string, repoId: number, createdAt: string): Promise<ListedIssue[]>;
 	/** The transfer back lands on the DESTINATION NAME the caller resolved (the live
 	 * repo at the chain's name, its id already compared): the destination's node id is
 	 * resolved from the name and the mutation names it. Throws on a failed request. */
@@ -489,9 +490,9 @@ export function scrubGithub(source: () => Octokit, holdingRepo: string, opts: { 
 		transferIssueToHolding: (issueNodeId) => transferIssueOf(octokit(), issueNodeId, holding.owner, holding.repo, signal()),
 		issueNodeById: (nodeId) => issueNodeByIdOf(octokit(), nodeId, signal()),
 		issueOrigin: (nodeId) => issueOriginOf(octokit(), nodeId, signal()),
-		issuesAt: (fullName, createdAt) => {
+		issuesAt: (fullName, repoId, createdAt) => {
 			const { owner, repo } = split(fullName);
-			return issuesAtOf(octokit(), owner, repo, createdAt, signal());
+			return issuesAtOf(octokit(), owner, repo, repoId, createdAt, signal());
 		},
 		transferNode: (nodeId, oldRepoId) => transferNodeBack(octokit(), nodeId, oldRepoId, signal()),
 		findTransferredIssue: (repoId, createdAt) =>
@@ -1270,7 +1271,8 @@ async function transferNodeBack(
 }
 
 /** One issue by node id (https://docs.github.com/en/graphql/reference/objects#node): `query` reads it, `parse` picks what
- * the caller needs. Undefined only when the id is proven not to exist; anything else throws as an unknown outcome. */
+ * the caller needs. Undefined only when GitHub says there is no such node (it doesn't exist, or the token can't see it);
+ * anything else throws as an unknown outcome. */
 async function readIssueNode<T>(
 	octokit: Octokit,
 	query: string,
@@ -1279,15 +1281,15 @@ async function readIssueNode<T>(
 	signal: { signal: AbortSignal } | undefined
 ): Promise<T | undefined> {
 	const envelope = await gql(octokit, query, { id: nodeId }, signal);
-	// Only a PROVEN absence counts as gone (design §4c): a GraphQL `NOT_FOUND` error type,
-	// or a node-less response with no errors (the docs' node lookup returns data.node =
-	// null for an id that does not exist). Anything else — a server error, a rate limit,
-	// a shape the code does not recognise — must refuse with "outcome unknown", never
-	// masquerade as gone: the callers treat gone as "the earlier write landed".
+	// Only a PROVEN absence counts as gone (design §4c): a node-less response with no errors (the docs' node lookup
+	// returns data.node = null for an id that does not exist), or only `NOT_FOUND` errors about the node itself. An
+	// error further down, such as a hidden source repo beside an issue that is there, or anything else (a server
+	// error, a rate limit) must refuse with "outcome unknown": the callers treat gone as "the earlier write landed".
 	const nodeErrors = envelope?.errors;
 	if (nodeErrors !== undefined) {
-		const notFound = nodeErrors.some((e) => e.type === "NOT_FOUND");
-		if (!notFound)
+		const aboutTheNode = (e: Record<string, unknown>): boolean =>
+			e.type === "NOT_FOUND" && (e.path === undefined || (Array.isArray(e.path) && e.path.length === 1 && e.path[0] === "node"));
+		if (!nodeErrors.every(aboutTheNode) || (envelope?.data?.node ?? null) !== null)
 			throw Object.assign(
 				new Error(
 					`the node read gave an unsettled outcome (outcome unknown: ${nodeErrors.map((e) => String(e.message ?? e.type)).join("; ")})`
@@ -1296,7 +1298,7 @@ async function readIssueNode<T>(
 					outcomeUnknown: true
 				}
 			);
-		return undefined; // NOT_FOUND: the node id does not exist
+		return undefined; // there is no such node
 	}
 	if (envelope === undefined) throw new Error("the node read gave no envelope (outcome unknown)");
 	const nodeRaw = gqlOptional(envelope.data, "node");
@@ -1359,11 +1361,12 @@ async function issuesAtOf(
 	octokit: Octokit,
 	owner: string,
 	repo: string,
+	repoId: number | undefined,
 	createdAt: string,
 	signal: { signal: AbortSignal } | undefined
 ): Promise<ListedIssue[]> {
 	const second = secondOf(createdAt, "the recorded creation time");
-	const query = `query($owner:String!$repo:String!$cursor:String){repository(owner:$owner name:$repo){issues(first:100 after:$cursor orderBy:{field:CREATED_AT direction:DESC}){pageInfo{hasNextPage endCursor} nodes{id number createdAt timelineItems(first:100 itemTypes:[TRANSFERRED_EVENT]){nodes{... on TransferredEvent{fromRepository{databaseId}}}}}}}}`;
+	const query = `query($owner:String!$repo:String!$cursor:String){repository(owner:$owner name:$repo){databaseId issues(first:100 after:$cursor orderBy:{field:CREATED_AT direction:DESC}){pageInfo{hasNextPage endCursor} nodes{id number createdAt timelineItems(first:100 itemTypes:[TRANSFERRED_EVENT]){nodes{... on TransferredEvent{fromRepository{databaseId}}}}}}}}`;
 	// By node id: an issue created while the pages are read pushes one onto the next page again.
 	const found = new Map<string, ListedIssue>();
 	let cursor: string | undefined;
@@ -1377,6 +1380,10 @@ async function issuesAtOf(
 			);
 		// Checked reads: a mistyped field throws (fail closed).
 		const repository = gqlObject(gqlOptional(envelope.data, "repository"), "repository");
+		// GitHub follows a renamed repo's old name, and another repo can take the name later.
+		const answering = repoId === undefined ? undefined : gqlNumber(repository, "databaseId", "repository");
+		if (answering !== repoId)
+			throw new Error(`${owner}/${repo} is not repo id ${repoId} (it is ${answering}), so its issues say nothing about that repo`);
 		const conn = gqlObject(gqlOptional(repository, "issues"), "repository.issues");
 		const pageInfo = gqlObject(gqlOptional(conn, "pageInfo"), "repository.issues.pageInfo");
 		for (const raw of gqlArray(conn, "nodes", "repository.issues")) {
@@ -1416,7 +1423,9 @@ async function findTransferredIssueOf(
 	createdAt: string,
 	signal: { signal: AbortSignal } | undefined
 ): Promise<{ nodeId: string; number: number } | undefined> {
-	const [first, second] = (await issuesAtOf(octokit, owner, repo, createdAt, signal)).filter((issue) => issue.from.includes(repoId));
+	const [first, second] = (await issuesAtOf(octokit, owner, repo, undefined, createdAt, signal)).filter((issue) =>
+		issue.from.includes(repoId)
+	);
 	if (second) throw new Error(`more than one holding issue came from repo id ${repoId} at ${createdAt} — the adoption is ambiguous`);
 	return first && { nodeId: first.nodeId, number: first.number };
 }
