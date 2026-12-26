@@ -49,7 +49,7 @@ import {
 } from "./types.ts";
 import { issuesInHolding, strandedChain } from "./reservations.ts";
 import { errnoCode, errMessage, isChainArchive } from "./narrow.ts";
-import { deleteWentUnanswered } from "./unanswered.ts";
+import { DAY_MS, deleteWentUnanswered } from "./unanswered.ts";
 
 /** The archive folder's name, inside the store's directory (design #291 §3a). */
 export const ARCHIVE_DIR = "archive";
@@ -517,14 +517,14 @@ export class ScrubStore {
 	 * unparseable (a hand-edited store), are kept — nothing is pruned on a guess. Runs
 	 * under the store mutex and writes only when something was pruned; the archives are
 	 * unlinked only after that write landed, so a failed write never orphans a kept
-	 * chain's archive. Returns what went, for the audit.
+	 * chain's archive. Returns what went, for the audit; `days` is set for a chain that was kept longer than usual.
 	 */
-	async prune(): Promise<Array<{ scrubId: string; chain: string }>> {
+	async prune(): Promise<Array<{ scrubId: string; chain: string; days?: number }>> {
 		return this.run(() => {
 			const read = this.read();
 			if (!read.ok) return [];
 			const now = effectiveNow(read.state, this.now());
-			const pruned: Array<{ scrubId: string; chain: string }> = [];
+			const pruned: Array<{ scrubId: string; chain: string; days?: number }> = [];
 			const archives: Array<{ name: string; identity: ArchiveIdentity }> = [];
 			const scrubs: Record<string, ScrubRecord> = {};
 			let changed = false;
@@ -539,9 +539,9 @@ export class ScrubStore {
 					const holdsIssues = c.phase === "aborted" && issuesInHolding(c).length > 0;
 					// A stranded chain's snapshot is the only copy of the settings.
 					if (holdsIssues || strandedChain(c)) return true;
-					if (!Number.isFinite(at) || now - at <= (deleteWentUnanswered(c) ? SCRUB_LATE_DELETE_RETENTION_MS : SCRUB_RETENTION_MS))
-						return true;
-					pruned.push({ scrubId: id, chain: c.oldName });
+					const late = deleteWentUnanswered(c);
+					if (!Number.isFinite(at) || now - at <= (late ? SCRUB_LATE_DELETE_RETENTION_MS : SCRUB_RETENTION_MS)) return true;
+					pruned.push({ scrubId: id, chain: c.oldName, ...(late ? { days: SCRUB_LATE_DELETE_RETENTION_MS / DAY_MS } : {}) });
 					archives.push({ name: c.oldName, identity: { scrubId: id, oldId: c.oldId } });
 					return false;
 				});
