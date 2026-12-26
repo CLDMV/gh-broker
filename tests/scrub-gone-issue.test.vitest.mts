@@ -19,7 +19,7 @@
  */
 
 import { describe, it, expect, vi, afterAll } from "vitest";
-import { renameSync } from "node:fs";
+import { readFileSync, renameSync } from "node:fs";
 import { join } from "node:path";
 import { scrubCommand, writeScrubFile } from "../src/cli/scrub.ts";
 import { readScrubFile } from "../src/scrub/store.ts";
@@ -90,6 +90,7 @@ function setup(over: Over = {}) {
 		now: () => T0 + 1_000,
 		readStore: (path: string) => readScrubFile(path),
 		writeStore,
+		readArchive: (path: string) => readFileSync(path, "utf8"),
 		rename: (from: string, to: string) => renameSync(from, to),
 		holdingRepoId: async () => HOLDING_ID,
 		issueNodeById: over.node ?? (async () => undefined),
@@ -146,7 +147,7 @@ describe("resolve --gone", () => {
 
 	it("searches only the holding repo once the recreated repo is shown gone, and drops the unanswered claim", async () => {
 		const repoAt = vi.fn(async () => []);
-		const claim = { number: 4, intent: "transfer-back" as const, at: AT };
+		const claim = { number: 4, intent: "transfer-back" as const, at: iso(T0 - 11 * 60_000) };
 		const t = setup({ chain: created({ "node-1": inHolding(4) }, { claim, nextNumber: 4 }), repoAt, identity: async () => undefined });
 		await expect(t.gone()).resolves.toBe(0);
 		expect(repoAt).not.toHaveBeenCalled();
@@ -169,6 +170,59 @@ describe("resolve --gone", () => {
 			holdingAt: async () => [listed("node-99")]
 		});
 		await expect(t.gone()).resolves.toBe(0);
+		expect(t.out.join("\n")).toMatch(/may be another record.s issue.*node node-99/s);
+	});
+
+	it.each<[string, "transfer-back" | "rebuild", ChainRecord["movedOut"][string]]>([
+		["a transfer back", "transfer-back", inHolding(4)],
+		["a rebuild", "rebuild", { ...inHolding(4), resolution: "rebuilt-pending" }]
+	])("is refused while %s holds a claim on the number without an answer", async (_name, intent, record) => {
+		const t = setup({ chain: created({ "node-1": record }, { claim: { number: 4, intent, at: AT }, nextNumber: 4 }) });
+		await expect(t.gone()).rejects.toThrow(/claimed.*no answer.*run this again after 2026-\S+/);
+		t.unchanged();
+	});
+
+	it.each<[string, Over]>([
+		[
+			"a pending record whose issue never left",
+			{
+				chain: moving({ "node-1": inHolding(4), "pending:node-2": inHolding(5) }),
+				node: async (id) => (id === "node-2" ? { nodeId: id, number: 5, repoDatabaseId: OLD_ID } : undefined)
+			}
+		],
+		[
+			"a record without a creation time",
+			{ chain: moving({ "node-1": inHolding(4), "node-2": { originalNumber: 5, resolution: "in-holding" } }) }
+		]
+	])("doesn't count %s as missing", async (_name, over) => {
+		const t = setup({ ...over, holdingAt: async () => [listed("node-99")] });
+		await expect(t.gone()).rejects.toThrow(/may not be gone.*node-99/);
+		t.unchanged();
+	});
+
+	it("names only retire for an abort without an answer once the delete is confirmed", async () => {
+		const t = setup({ chain: created({ "node-1": inHolding(4) }, { retry: ["node-1"] }) });
+		await expect(t.gone()).rejects.toThrow(/can still arrive\. To go on, retire the chain/);
+		t.unchanged();
+	});
+
+	it("points to holding_delete for a rebuilt issue whose original this scrub archived", async () => {
+		const t = setup({ chain: created({ "node-1": { ...inHolding(4), resolution: "rebuilt-pending" } }) });
+		const archived = {
+			originalNumber: 4,
+			nodeId: "node-1",
+			title: "t",
+			body: "b",
+			state: "open",
+			createdAt: AT,
+			closedAt: null,
+			labels: [],
+			comments: [],
+			archivedAt: AT
+		};
+		t.h.store.appendArchive(REPO, archived, { scrubId: "scrub-1", oldId: OLD_ID });
+		await expect(t.gone()).rejects.toThrow(/archive holds.*holding_delete/);
+		t.unchanged();
 	});
 
 	it.each<[string, Over, string, RegExp]>([
@@ -180,7 +234,12 @@ describe("resolve --gone", () => {
 			"node-1",
 			/in the recreated repo, so it is not gone/
 		],
-		["the issue is in a third repo", { node: where(OTHER_ID) }, "node-1", /another repo \(id 33\), so it is not gone.*holding/],
+		[
+			"the issue is in a third repo",
+			{ node: where(OTHER_ID) },
+			"node-1",
+			/another repo \(id 33\), so it is not gone.*holding.*new id.*retire/
+		],
 		["the node read fails", { node: boom("read down") }, "node-1", /could not read node node-1 \(read down\)/],
 		[
 			"the holding repo holds an issue that could be it",
@@ -288,7 +347,7 @@ describe("retire and resume after a root record", () => {
 		const claim = { number: 4, intent: "transfer-back" as const, at: AT };
 		const t = setup({ chain: created({ "node-1": inHolding(4) }, { claim, nextNumber: 4 }), identity: async () => undefined });
 		await expect(t.command("resume", REPO, "--after-squat")).rejects.toThrow(
-			/if it was deleted, run "sudo gh-broker scrub resolve example-org\/repo node-1 --gone --reason <text>" and then this again.*another repo.*into the holding repo/
+			/if it was deleted, run "sudo gh-broker scrub resolve example-org\/repo node-1 --gone --reason <text>" and then this again.*another repo.*into the holding repo.*retire the chain: sudo gh-broker scrub retire example-org\/repo$/
 		);
 		t.unchanged();
 	});
@@ -334,7 +393,7 @@ describe("what else shows a root record", () => {
 			onboarding: { workflow: "org-onboarding.yml", repo: "example-org/tools", runId: 5, bound: true, dispatchedAt: AT }
 		});
 		const h = restoreHarness(scrubFixture([done]));
-		await expect(h.call({ action: "finish" })).resolves.toMatchObject({ phase: "finished", recordedByRoot: [LINE] });
+		await expect(h.call({ action: "finish" })).resolves.toMatchObject({ phase: "finished", root: { records: [LINE] } });
 	});
 
 	it("names --gone beside retire when a rebuilt issue's original is gone and was never archived", async () => {
