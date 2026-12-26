@@ -463,13 +463,24 @@ export function staysUndone(chain: ChainRecord, kind: string, item: string): str
 	return `waived ${kind} "${item}" on ${chain.oldName} (last failure: ${lastFailure(chain, kind, item)?.status}). ${left}`;
 }
 
-/** The one way a phase goes back: a switch back off that failed leaves Actions on, so a waive of `actions` no
- * longer holds, an earlier applied `actions` doesn't either, and a chain at `actions-on` is `restored` again. */
-function dropActionsWaiver(chain: ChainRecord): ChainRecord {
+/** The one way a phase goes back: an earlier applied `actions` no longer holds, so a chain at `actions-on` is
+ * `restored` again. */
+function dropActionsApplied(chain: ChainRecord): ChainRecord {
 	const phase = chain.phase === "actions-on" ? "restored" : chain.phase;
-	const restoreKinds = { ...chain.restoreKinds, actions: [] };
-	return { ...chain, phase, restoreKinds, waivedItems: { ...chain.waivedItems, actions: [] } };
+	return { ...chain, phase, restoreKinds: { ...chain.restoreKinds, actions: [] } };
 }
+
+/** A switch back off that failed leaves Actions on: a waive of `actions` no longer holds either. */
+function dropActionsWaiver(chain: ChainRecord): ChainRecord {
+	return { ...dropActionsApplied(chain), waivedItems: { ...chain.waivedItems, actions: [] } };
+}
+
+/** When a switch on whose result isn't saved began, or undefined: every reader of the note asks here (#482). */
+export const actionsSwitch = (chain: ChainRecord): string | undefined => chain.switching?.actions;
+
+/** Where root or the user switches Actions off by hand, for a chain with such a note. */
+export const switchLeft = (chain: ChainRecord): string =>
+	`Actions may still be on in ${chain.oldName} (a switch on's result was never saved): switch it off by hand at ${actionsSettings(chain.oldName)}`;
 
 /**
  * The one place a chain's phase moves forward after the repo is recreated, one step per call: `created` to
@@ -688,6 +699,7 @@ export class ScrubService implements ScrubVerbs {
 		// only writer, so this is the cadence the design's single-store model gives — and is
 		// best-effort: a failure is logged and never blocks the action.
 		if (action !== "help") await this.pruneRetention();
+		if (action !== "help") await this.settleSwitches();
 		const before = markerSignature(read.state);
 		try {
 			return await this.dispatch(action, rawArgs, caller);
@@ -855,6 +867,9 @@ export class ScrubService implements ScrubVerbs {
 			return running;
 		}
 		const { oldId, oldName } = scope.chain;
+		// A note that is still there after the call's settling, with no call holding the chain.
+		if (actionsSwitch(scope.chain) && !this.createInFlight.has(oldId))
+			throw new ScrubRefusal(`${switchLeft(scope.chain)}, then call again.`, { scrub: { action, chain: oldName } });
 		const release = this.enterInFlight(oldId, action, oldName, {
 			action,
 			scrubId: scope.scrub.scrubId,
@@ -929,6 +944,63 @@ export class ScrubService implements ScrubVerbs {
 				detail: `scrub chain ${p.chain} passed its 30-day retention — pruned with its archive`,
 				scrub: { action: "prune", scrubId: p.scrubId, chain: p.chain }
 			});
+	}
+
+	/** Settles every note of a switch on that no running call holds: the broker stopped before it saved the result, so
+	 * Actions is switched off again. Tried once; a failure keeps the note. Also run when the daemon starts. */
+	async settleSwitches(): Promise<void> {
+		const read = this.store.read();
+		if (!read.ok) return;
+		const scrubs = Object.values(read.state.scrubs);
+		const settle = (scrub: ScrubRecord, chain: ChainRecord): Promise<void> =>
+			this.settleSwitch(scrub, chain).catch((err) => console.error(`gh-broker: settling a switch of Actions failed (${errMessage(err)})`));
+		await Promise.all(scrubs.flatMap((scrub) => scrub.chains.map((chain) => settle(scrub, chain))));
+	}
+
+	private async settleSwitch(scrub: ScrubRecord, chain: ChainRecord): Promise<void> {
+		const ended = chain.phase === "finished" || chain.phase === "aborted";
+		if (!actionsSwitch(chain) || ended || this.createInFlight.has(chain.oldId)) return;
+		const context: ScrubAudit = { action: "actions_off", scrubId: scrub.scrubId, chain: chain.oldName, target: chain.oldName };
+		const release = this.enterInFlight(chain.oldId, "switch of Actions back off", chain.oldName, context);
+		let timer: ReturnType<typeof setTimeout> | undefined;
+		try {
+			const limit = new Promise<number>((resolve) => (timer = setTimeout(resolve, this.createTimeoutMs, 0)));
+			const failed = await Promise.race([this.actionsOffById(chain).catch((err) => errStatus(err) ?? 0), limit.then((status) => status)]);
+			await this.store.run(() => {
+				const state = this.mustRead();
+				const scope = this.startedChain(state, { scrub, chain });
+				if (!scope) return;
+				const emit = (line: string): void => this.manualLine(scrub.scrubId, chain.oldName, line);
+				if (failed !== undefined) {
+					this.recordRestoreResult(state, scope, {}, { actions: [{ item: "actions:off", status: failed }] }, emit);
+					return;
+				}
+				const failures = (scope.chain.restoreFailures.actions ?? []).filter((f) => f.item !== "actions:off");
+				const restoreFailures = { ...scope.chain.restoreFailures, actions: failures };
+				emit("Actions was switched off: a switch on's result was never saved. Run settings_restore actions again.");
+				this.writeChain(state, scrub.scrubId, advance(dropActionsApplied({ ...scope.chain, switching: null, restoreFailures })));
+			});
+		} finally {
+			clearTimeout(timer);
+			release();
+		}
+	}
+
+	/** Switches Actions off on the chain's own new repo, found by its id. Returns undefined when it is off or the repo
+	 * is gone, else the failing status; a name that leads to another id is never written to. */
+	private async actionsOffById(chain: ChainRecord): Promise<number | undefined> {
+		if (chain.newId === null) return undefined;
+		const at = await this.gh.identity(chain.oldName);
+		let name = at?.id === chain.newId ? at.fullName : undefined;
+		if (name === undefined) {
+			const listed = await this.ownerListHas(chain.oldName.split("/")[0]!, chain.newId, chain.ownerType);
+			if (!listed.present) return listed.complete ? undefined : 0;
+			name = listed.currentFullName!;
+		}
+		const failed: RestoreFailure[] = [];
+		if (await this.switchActionsOff(chain, failed, name)) return undefined;
+		// Refused, but someone may have switched it off by hand.
+		return (await this.gh.actionsEnabled(name)) ? failed[0]!.status : undefined;
 	}
 
 	/**
@@ -7211,6 +7283,8 @@ export class ScrubService implements ScrubVerbs {
 				applied[kind] = [];
 				failed[kind] = [];
 				if (kind === "actions") {
+					// Saved first: a switch on with no saved note could be left on by a stop (#482).
+					if (asRecord(asRecord(scope.chain.snapshot?.kinds.actions)?.permissions)?.enabled === true) await this.noteActionsSwitch(scope);
 					// "actions" is applied ONLY when the whole kind landed — a failed restore
 					// is a recorded failure (waivable), never an applied item.
 					if (await this.restoreActions(scope.chain, failed[kind])) applied[kind].push("actions");
@@ -7247,6 +7321,14 @@ export class ScrubService implements ScrubVerbs {
 		};
 	}
 
+	private async noteActionsSwitch(scope: { scrub: ScrubRecord; chain: ChainRecord; session: SessionRecord }): Promise<void> {
+		await this.store.run(() => {
+			const state = this.mustRead();
+			const scope2 = this.resolveSentScope(state, "settings_restore", scope);
+			this.writeChain(state, scope2.scrub.scrubId, { ...scope2.chain, switching: { actions: iso(this.now()) } });
+		});
+	}
+
 	/** Saves what a restore call applied and saw fail. When `actions` was waived while the call was switching Actions
 	 * on, Actions is switched off again first. */
 	private async saveRestore(
@@ -7257,15 +7339,16 @@ export class ScrubService implements ScrubVerbs {
 	): Promise<ChainPhase> {
 		// A switch on that failed may still have landed, so a try counts, whatever it answered.
 		let tried = Boolean(applied.actions?.length || failed.actions?.length);
+		// The saved result settles the switch on's note.
+		const settled: Partial<ChainRecord> = tried ? { switching: null } : {};
 		const save = (warn = "") =>
 			this.savingAnswer(
 				did,
 				(state): ChainPhase | undefined => {
 					const scope2 = this.resolveSentScope(state, "settings_restore", scope);
 					if (tried && actionsWaived(scope2.chain)) return undefined;
-					return this.recordRestoreResult(state, scope2, applied, failed, (line) =>
-						this.manualLine(scope.scrub.scrubId, scope.chain.oldName, line)
-					).phase;
+					const emit = (line: string): void => this.manualLine(scope.scrub.scrubId, scope.chain.oldName, line);
+					return this.recordRestoreResult(state, scope2, applied, failed, emit, settled).phase;
 				},
 				{ read, warn }
 			);
@@ -7849,12 +7932,12 @@ export class ScrubService implements ScrubVerbs {
 	}
 
 	/** Switches Actions off again; a failure to is recorded as `actions:off`. */
-	private async switchActionsOff(chain: ChainRecord, failed: RestoreFailure[]): Promise<boolean> {
+	private async switchActionsOff(chain: ChainRecord, failed: RestoreFailure[], at = chain.oldName): Promise<boolean> {
 		const permissions = asRecord(asRecord(chain.snapshot?.kinds.actions)?.permissions);
 		const pinned = permissions?.sha_pinning_required === true;
 		try {
 			await this.pacer.acquire();
-			await this.gh.setActionsPermissions(chain.oldName, { enabled: false, ...(pinned ? { sha_pinning_required: true } : {}) });
+			await this.gh.setActionsPermissions(at, { enabled: false, ...(pinned ? { sha_pinning_required: true } : {}) });
 			return true;
 		} catch (err) {
 			failed.push({ item: "actions:off", status: errStatus(err) ?? 0 });

@@ -262,6 +262,8 @@ export interface ChainRecord {
 	/** The restore failures the broker itself recorded, per kind (design §4c, B2): the
 	 * only thing that authorizes a waive. */
 	restoreFailures: Record<string, RestoreFailure[]>;
+	/** When a restore began to switch Actions on, until its result is saved (#482). */
+	switching?: { actions: string } | null;
 	/** The org secret-access re-grant (design §4c, secret_access): when it ran and what
 	 * was done (a gone secret or variable is recorded done and listed in manual.md). */
 	secretAccess: { at: string; done: Array<{ kind: string; name: string; gone: boolean }> } | null;
@@ -692,6 +694,9 @@ function parseChain(v: unknown, place: Place): ChainRecord | undefined {
 	if (!Array.isArray(v.sessions) || !v.sessions.every((s) => parseSession(s) !== undefined)) return undefined;
 	if (v.snapshot !== null && !isChainSnapshot(v.snapshot)) return undefined;
 	if (v.destructionSet !== null && parseDestructionSet(v.destructionSet) === undefined) return undefined;
+	// The note of a switch on (#482): anything but its shape rejects the file.
+	const switching = v.switching ?? null;
+	if (switching !== null && !(isObject(switching) && typeof switching.actions === "string")) return refuse(place, "switching");
 	let npmAck: NpmAckRecord | null = null;
 	if (v.npmAck !== null) {
 		if (!isObject(v.npmAck)) return undefined;
@@ -810,6 +815,7 @@ function parseChain(v: unknown, place: Place): ChainRecord | undefined {
 		restoreKinds: v.restoreKinds,
 		waivedItems,
 		restoreFailures,
+		...(switching !== null ? { switching: { actions: String(switching.actions) } } : {}),
 		secretAccess,
 		onboarding,
 		dispatches,
