@@ -1754,7 +1754,11 @@ describe("the walk's claims and recovery", () => {
 				readStore: (path: string) => readScrubFile(path),
 				writeStore: (path: string, state: ScrubState, expected: string) => writeScrubFile(path, state, OWNER, { expected }),
 				rename: (from: string, to: string) => renameSync(from, to),
-				readArchive: (path: string) => readFileSync(path, "utf8")
+				readArchive: (path: string) => readFileSync(path, "utf8"),
+				holdingRepoId: async () => 2,
+				issueNodeById: async () => undefined,
+				issueOrigin: async (id: string) => ({ nodeId: id, number: 1, repoDatabaseId: 2, createdAt: iso(T0), from: [11] }),
+				holdingIssuesAt: async () => [{ nodeId: "node-9b", number: 9, from: [11] }]
 			}
 		);
 		expect(code).toBe(0);

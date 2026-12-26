@@ -477,7 +477,11 @@ function cliDeps(dir: string, now: number, hooks: { rename?: (from: string, to: 
 			holdingMarkerWrite: async (content, sha) => {
 				markerWrites.push([content, sha]);
 			},
-			identity: async () => undefined
+			identity: async () => undefined,
+			holdingRepoId: async () => 2,
+			issueNodeById: async (id: string) => (id === "node-5" ? { nodeId: id, number: 5, repoDatabaseId: 11 } : undefined),
+			issueOrigin: async (id: string) => ({ nodeId: id, number: 1, repoDatabaseId: 2, createdAt: new Date(now).toISOString(), from: [11] }),
+			holdingIssuesAt: async () => [{ nodeId: "node-4-adopted", number: 4, from: [11] }]
 		}
 	};
 }
