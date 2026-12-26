@@ -41,6 +41,8 @@ export interface RepoIdentity {
 	hasIssues?: boolean;
 	/** Only when GitHub says so. */
 	private?: boolean;
+	/** Only when GitHub says so. */
+	fork?: boolean;
 }
 
 /**
@@ -84,7 +86,8 @@ export async function repoIdentity(
 			fullName: typeof res.data.full_name === "string" ? res.data.full_name : fullName,
 			...(ownerType === "User" || ownerType === "Organization" ? { ownerType } : {}),
 			...(typeof hasIssues === "boolean" ? { hasIssues } : {}),
-			...(typeof res.data.private === "boolean" ? { private: res.data.private } : {})
+			...(typeof res.data.private === "boolean" ? { private: res.data.private } : {}),
+			...(typeof res.data.fork === "boolean" ? { fork: res.data.fork } : {})
 		};
 	} catch (err) {
 		if (errStatus(err) === 404) return undefined;
