@@ -22,7 +22,7 @@ import { readFileSync, writeFileSync } from "node:fs";
 import { GraphqlNoDataError, scrubGithub } from "../src/scrub/github.ts";
 import { readScrubFile } from "../src/scrub/store.ts";
 import type { ChainRecord } from "../src/scrub/types.ts";
-import { actionArgs, chain, cleanRestoreDirs, restoreHarness, scrubFixture } from "./helpers/scrub-restore-harness.mts";
+import { T0, actionArgs, chain, cleanRestoreDirs, iso, restoreHarness, scrubFixture } from "./helpers/scrub-restore-harness.mts";
 
 afterAll(() => cleanRestoreDirs());
 
@@ -110,6 +110,19 @@ describe("a transfer back that failed", () => {
 		expect((t.stored() as { retry?: string[] }).retry ?? []).toEqual([]);
 	});
 
+	it("on a chain halted meanwhile still gives the op back and says why it failed", async () => {
+		const t = setup([1]);
+		t.transferNode.mockImplementationOnce(async () => {
+			const state = t.h.readState();
+			state.scrubs["scrub-1"]!.chains[0]!.halt = { at: iso(T0), reason: "halted meanwhile", kind: "squat" };
+			t.h.store.write(state);
+			throw failed(429, "slow down");
+		});
+		await expect(t.abort()).rejects.toThrow(/slow down.*refunded/);
+		expect(t.budget()).toBe(5);
+		expect((t.stored() as { retry?: string[] }).retry ?? []).toEqual([]);
+	});
+
 	it("because the old repo is gone leaves nothing to read, and names the way to end the chain", async () => {
 		const t = setup([1]);
 		t.identity.mockResolvedValue(undefined);
@@ -139,6 +152,21 @@ describe("a transfer back that failed", () => {
 		expect(text).toContain("https://github.com/example-org/holding/issues/12");
 		expect(text).toContain("Run abort again");
 		expect(t.budget()).toBe(5);
+	});
+
+	it.each<[string, Error]>([
+		["a 403", failed(403, "forbidden\nhere")],
+		["a forbidden answer", new GraphqlNoDataError("forbidden\nhere", [{ type: "FORBIDDEN" }])]
+	])("that GitHub refuses with %s is handed to a person too, with the op spent", async (_name, err) => {
+		const t = setup([1]);
+		t.transferNode.mockRejectedValue(err);
+		await expect(t.abort()).rejects.toThrow("forbidden");
+		const text = await refusal(t.abort());
+		expect(text).toContain("refused to transfer issue #1 back to example-org/repo (forbidden");
+		expect(text).toContain("https://github.com/example-org/holding/issues/12");
+		expect(text).not.toContain("forbidden\nhere");
+		expect(text).not.toContain("refunded");
+		expect(t.budget()).toBe(3);
 	});
 
 	it("may arrive after a read showed the issue in holding: the second send is refused and the next call records it", async () => {
@@ -172,14 +200,7 @@ describe("what a read says about an issue to send again", () => {
 			async (nodeId) => ({ nodeId, number: 4, repoDatabaseId: 33 }),
 			/#1 is in another repo \(id 33\).*into the holding repo/
 		],
-		["nothing", async () => undefined, /#1 is not found by GitHub/],
-		[
-			"a failure",
-			async () => {
-				throw new Error("boom");
-			},
-			/#1 could not be read \(boom\).*run abort again/
-		]
+		["nothing", async () => undefined, /#1 is not found by GitHub/]
 	])("%s: nothing is sent or recorded, and the refusal names the way on", async (_name, node, why) => {
 		const t = setup([1], retry, node);
 		const text = await refusal(t.abort());
@@ -188,6 +209,27 @@ describe("what a read says about an issue to send again", () => {
 		expect(t.transferNode).not.toHaveBeenCalled();
 		expect(t.budget()).toBe(5);
 		expect(t.stored().movedOut["node-1"]).toEqual(out(1));
+	});
+
+	it("a failure: the refusal says to run abort again, on one line, and names no retire command", async () => {
+		const t = setup([1], retry, async () => {
+			throw new Error("bad\ngateway");
+		});
+		const text = await refusal(t.abort());
+		expect(text).toMatch(/#1 could not be read \(bad.*gateway\): run abort again/);
+		expect(text).not.toContain("\n");
+		expect(text).not.toContain(RETIRE);
+		expect(t.transferNode).not.toHaveBeenCalled();
+		expect(t.stored().movedOut["node-1"]).toEqual(out(1));
+	});
+
+	it("names every issue it skips", async () => {
+		const t = setup([1, 2], { retry: ["node-1", "node-2"] } as Partial<ChainRecord>, async (nodeId) =>
+			nodeId === "node-1" ? { nodeId, number: 4, repoDatabaseId: 33 } : undefined
+		);
+		const text = await refusal(t.abort());
+		expect(text).toMatch(/#1 is in another repo.*#2 is not found by GitHub/);
+		expect(text).toContain(RETIRE);
 	});
 
 	it("leaves the others to be returned", async () => {
@@ -230,6 +272,14 @@ describe("the list of issues to read", () => {
 		const t = setup([1]);
 		const file = JSON.parse(readFileSync(t.h.statePath, "utf8")) as { scrubs: Record<string, { chains: Array<Record<string, unknown>> }> };
 		file.scrubs["scrub-1"]!.chains[0]!.retry = [1];
+		writeFileSync(t.h.statePath, JSON.stringify(file));
+		expect(readScrubFile(t.h.statePath).status).toBe("corrupt");
+	});
+
+	it("rejects the state file when a returned issue's node isn't a string", () => {
+		const t = setup([1]);
+		const file = JSON.parse(readFileSync(t.h.statePath, "utf8")) as { scrubs: Record<string, { chains: Array<Record<string, unknown>> }> };
+		file.scrubs["scrub-1"]!.chains[0]!.movedOut = { "node-1": { originalNumber: 1, resolution: "returned", landedNode: 7 } };
 		writeFileSync(t.h.statePath, JSON.stringify(file));
 		expect(readScrubFile(t.h.statePath).status).toBe("corrupt");
 	});
