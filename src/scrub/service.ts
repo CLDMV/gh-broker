@@ -8606,12 +8606,7 @@ export class ScrubService implements ScrubVerbs {
 			const scope2 = this.resolveSentScope(state, action, scope);
 			const sectionContext: ScrubAudit = { ...context, scrubId: scope2.scrub.scrubId };
 			this.requireToken(scope2, tokenHash, sectionContext);
-			// A PC halt (design §4c, §3c): the create's provenance is in question — every
-			// live grant of this scrub is revoked at the moment the halt is recorded, in the
-			// same write.
-			const pc = halt.label === "create-unproven" || halt.label === "create-squatted" || halt.label === "create-quieting";
-			const grants = pc ? this.endedGrants(state, scope2.scrub.scrubId, "halt") : state.grants;
-			this.writeChain({ ...state, grants }, scope2.scrub.scrubId, { ...this.applyHalt(scope2.chain, halt), claim: null });
+			this.writeChain(state, scope2.scrub.scrubId, { ...this.applyHalt(scope2.chain, halt), claim: null });
 		});
 		throw new ScrubRefusal(
 			`${why} The chain is halted; the recovery is root's "sudo gh-broker scrub resume ${scope.chain.oldName} --accept-shift"`,
