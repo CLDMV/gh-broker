@@ -276,7 +276,7 @@ Status reporting lives in the agent's own `session_status` and `pending` actions
 
 ## Upgrading while a scrub is running
 
-A downgrade while a scrub is running isn't supported: an older version doesn't know a restore failure recorded because its list or the default branch could not be read.
+A downgrade while a scrub is running isn't supported: an older version doesn't know a restore failure recorded because its list or the default branch could not be read, and it drops the note of a switch on of Actions.
 
 Finish or retire every running scrub before upgrading. A scrub that was mid-walk when the broker was upgraded has its earlier archives in the old name-keyed file, and those do not count: `holding_delete` refuses to recover an original that is already gone from holding, and `relink state` refuses an original that was archived by the older version. `show-archive` still prints those files.
 
