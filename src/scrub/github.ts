@@ -43,13 +43,13 @@ import {
 import type { RepoIdentity } from "../core/verbs/scrub/repo-id.ts";
 import { repoIdentity, splitFullName } from "../core/verbs/scrub/repo-id.ts";
 import { readDestructionSet } from "../core/verbs/scrub/destruction.ts";
-import { readSnapshot, type SnapshotRead } from "../core/verbs/scrub/snapshot.ts";
+import { readSnapshot, pullState, type SnapshotRead } from "../core/verbs/scrub/snapshot.ts";
 import { holdingIssueCount, readHoldingMarker, writeHoldingMarker, type HoldingMarker } from "../core/verbs/scrub/holding-lock.ts";
 import type { LockReason } from "../core/verbs/scrub/lock-reason.ts";
 import { maxIssueNumber } from "../core/verbs/scrub/max-number.ts";
 import { npmRegistryPath } from "../core/verbs/scrub/npm-path.ts";
 import type { IssueMarks } from "./marks.ts";
-import type { DestructionSet } from "./types.ts";
+import type { DestructionSet, PullState } from "./types.ts";
 import { errMessage, errStatus, isRecord, isRecordArray, secondOf } from "./narrow.ts";
 import { limited, limitedClient, OPERATION_LIMIT_MS } from "./request-limit.ts";
 
@@ -112,6 +112,8 @@ export interface ScrubGithub {
 	 * issues behind would destroy them), PRs excluded, and the lowest issue's number (a
 	 * transfer-out picks it). Throws on a failed or over-cap read. */
 	allIssues(fullName: string): Promise<{ count: number; lowest: number | undefined }>;
+	/** Every pull request's number and state. Throws rather than answer with part of the list. */
+	pullStates(fullName: string): Promise<Record<string, PullState>>;
 	/** Whether the repo has any PR, open or closed — 1 when it does, 0 when it does not
 	 * (the read stops at the first PR; design #291 §4c, PC's adoption: the emptiness is
 	 * zero issues AND PRs — the issues read deliberately skips PRs, which §5's zero-issue
@@ -491,6 +493,13 @@ export function scrubGithub(source: () => Octokit, holdingRepo: string, opts: { 
 		allIssues: (fullName) => {
 			const { owner, repo } = split(fullName);
 			return allIssuesOf(octokit(), owner, repo, signal());
+		},
+		pullStates: async (fullName) => {
+			const { owner, repo } = split(fullName);
+			const route = "GET /repos/{owner}/{repo}/pulls";
+			const list = { id: (row: { number?: unknown }) => (typeof row.number === "number" ? row.number : undefined) };
+			const rows = await fullList(octokit(), route, { owner, repo, state: "all" }, { ...list, pages: Number.POSITIVE_INFINITY }, signal());
+			return Object.fromEntries(rows.map((row) => [String(row.number), pullState(row.state, row.merged_at)]));
 		},
 		pullCount: (fullName) => {
 			const { owner, repo } = split(fullName);

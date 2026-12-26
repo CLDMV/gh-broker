@@ -42,6 +42,7 @@ import {
 	closeOpenSessions,
 	endGrants,
 	issuesInHolding,
+	recordStandIn,
 	pendingAt,
 	retireWay,
 	recordedNodes,
@@ -304,8 +305,8 @@ async function resume(rest: string[], config: ConfigLayer, d: ScrubDeps): Promis
 				rebuilt[String(halt.originalNumber)] = halt.nodeId!;
 				const originalEntry = Object.entries(movedOut).find(([, m]) => m.originalNumber === halt.originalNumber);
 				if (originalEntry) movedOut[originalEntry[0]] = { ...originalEntry[1], resolution: "rebuilt-pending", landedNumber: halt.landed };
-			} else if (halt.intent === "placeholder") {
-				// The placeholder's node goes to the chain's placeholders (below).
+			} else if (halt.intent === "placeholder" || halt.intent === "pull") {
+				// The placeholder's or notice's node goes into the chain's record (below).
 			} else {
 				const existing = Object.entries(movedOut).find(([, m]) => m.originalNumber === halt.originalNumber);
 				delete movedOut[`pending:${halt.nodeId}`];
@@ -327,9 +328,9 @@ async function resume(rest: string[], config: ConfigLayer, d: ScrubDeps): Promis
 					: [{ number: halt.expected!, at: halt.at }])
 			];
 		}
-		const placeholders =
-			halt.intent === "placeholder" && halt.kind === "shift" ? [...chain.placeholders, halt.nodeId!] : chain.placeholders;
-		updated = advance({ ...unhalted, offset, nextNumber, movedOut, rebuilt, foreign, placeholders });
+		const moved = { ...unhalted, offset, nextNumber, movedOut, rebuilt, foreign };
+		const stood = halt.kind === "shift" && (halt.intent === "placeholder" || halt.intent === "pull") ? halt.intent : undefined;
+		updated = advance(stood ? recordStandIn(moved, stood, halt.originalNumber!, halt.nodeId!) : moved);
 		line =
 			halt.kind === "shift"
 				? `${chain.oldName}: issue #${halt.originalNumber} landed as #${halt.landed} (a shift, the ${halt.intent ?? "action"}'s landing); offset ${offset}, nextNumber ${nextNumber}`
