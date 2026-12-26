@@ -19,10 +19,11 @@
  */
 
 import { describe, it, expect, afterAll, vi } from "vitest";
-import { symlinkSync, unlinkSync } from "node:fs";
+import { renameSync, symlinkSync, unlinkSync } from "node:fs";
 import { harness, cleanHarnessDirs, chainFixture, iso, T0 } from "./scrub-batch-harness.mjs";
 import { ScrubService } from "../src/scrub/service.ts";
 import { writeScrubFile } from "../src/cli/scrub.ts";
+import { hashToken } from "../src/scrub/reservations.ts";
 import type { ScrubState } from "../src/scrub/types.ts";
 
 afterAll(() => cleanHarnessDirs());
@@ -48,8 +49,8 @@ interface Row {
 	did: string;
 }
 
-const world = (chain: Record<string, unknown>, github: Record<string, unknown> = {}) => {
-	const h = harness({ chains: [chain] });
+const world = (chain: Record<string, unknown>, github: Record<string, unknown> = {}, grants: Array<Record<string, unknown>> = []) => {
+	const h = harness({ chains: [chain], grants });
 	Object.assign(h.github, github);
 	const service = new ScrubService(
 		h.store,
@@ -168,8 +169,8 @@ const retire = rewrite((state) => {
 	return { ...state, scrubs: { "scrub-1": { ...scrub, chains } } };
 });
 
-/** Runs the row's call; `root` gets in the way of the first `times` writes after GitHub's answer or refusal. */
-async function ran(row: Row, root: Root, times = 1) {
+/** Runs the row's call; `root` gets in the way of `times` writes after GitHub's answer or refusal, after the first `skip`. */
+async function ran(row: Row, root: Root, times = 1, skip = 0) {
 	const { h, run } = row.begin();
 	const mock = fn((h.github as unknown as Record<string, unknown>)[row.method]);
 	const real = mock.getMockImplementation() as (...args: unknown[]) => unknown;
@@ -184,7 +185,10 @@ async function ran(row: Row, root: Root, times = 1) {
 		}
 	});
 	vi.spyOn(h.store, "write").mockImplementation((state, lines) => {
-		if (answered && left > 0) {
+		if (answered && skip > 0) {
+			skip--;
+			write(state, lines);
+		} else if (answered && left > 0) {
 			left--;
 			root(h, () => write(state, lines));
 		} else write(state, lines);
@@ -193,7 +197,7 @@ async function ran(row: Row, root: Root, times = 1) {
 		() => "ran",
 		(err: Error) => err.message
 	);
-	return { said, chain: () => h.readState().scrubs["scrub-1"]!.chains[0]! };
+	return { said, h, chain: () => h.readState().scrubs["scrub-1"]!.chains[0]! };
 }
 
 describe("a state file root wrote between GitHub's answer and the save", () => {
@@ -238,5 +242,75 @@ describe("a state file root wrote between GitHub's answer and the save", () => {
 		const { said, chain } = await ran(refused, rewrite());
 		expect(said).toMatch(/rate limit.*the op is refunded$/);
 		expect(chain().sessions[0]!.remaining).toEqual(BUDGETS);
+	});
+
+	it("ends the grants in the write that records a halt", async () => {
+		const grant = {
+			grantId: "grant-1",
+			step: "delete",
+			scrubId: "scrub-1",
+			session: "sess-1",
+			connectionId: "c1a2b3c4d5e6f7a8",
+			tokenHash: hashToken("tok-1"),
+			createdAt: iso(T0),
+			expiresAt: iso(T0 + 86_400_000),
+			agent: "repo",
+			items: []
+		};
+		const halted: Row = {
+			...create,
+			method: "commitCount",
+			begin: () => {
+				const chain = chainWith({
+					phase: "deleted",
+					newId: 42,
+					delete: { attempted: iso(T0), confirmed: iso(T0) },
+					create: { attempted: iso(T0), confirmed: iso(T0), proofId: "p1", attempts: [{ at: iso(T0), nonce: "n1" }] }
+				});
+				const github = {
+					identity: vi.fn(async () => ({ id: 42, fullName: REPO, ownerType: "Organization" })),
+					commitCount: vi.fn(async () => 1)
+				};
+				const { h, call } = world(chain, github, [grant]);
+				return { h, run: () => call({ action: "repo_create" }) };
+			}
+		};
+		const { said, h, chain } = await ran(halted, rewrite(), 1, 1);
+		expect(said).toContain("--after-squat");
+		expect(said).not.toContain("not recorded");
+		expect(chain().halt).toBeTruthy();
+		expect(h.readState().grants[0]!.revoked).toBe("halt");
+	});
+
+	it("waits out a state file that reset or import has moved away for a moment", async () => {
+		const set = dispatch.begin();
+		const read = set.h.store.read.bind(set.h.store);
+		const mock = fn((set.h.github as unknown as Record<string, unknown>).dispatchWorkflow);
+		let away = false;
+		mock.mockImplementation(async () => {
+			away = true;
+			return { runId: 9 };
+		});
+		vi.spyOn(set.h.store, "read").mockImplementation(() => {
+			if (!away) return read();
+			away = false;
+			renameSync(set.h.statePath, `${set.h.statePath}.moved.bak`);
+			try {
+				return read();
+			} finally {
+				renameSync(`${set.h.statePath}.moved.bak`, set.h.statePath);
+			}
+		});
+		await expect(set.run()).resolves.toBeDefined();
+		dispatch.saved(set.h.readState().scrubs["scrub-1"]!.chains[0]!);
+	});
+
+	it.each<[string, Root, number]>([
+		["root wrote twice", rewrite(), 2],
+		["the chain was retired", retire, 1]
+	])("after a dispatch says not to send it again when %s", async (_name, root, times) => {
+		const { said } = await ran(dispatch, root, times);
+		expect(said).toMatch(/The workflow was started: don't send it again just for the record\.$/);
+		expect(said).not.toContain("retry");
 	});
 });
