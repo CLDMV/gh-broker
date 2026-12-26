@@ -997,6 +997,14 @@ const itemView = (i: BatchGrantItem) => ({
 	status: i.status,
 	reason: i.reason === undefined ? null : cleanHaltText(i.reason)
 });
+/** The destruction read for a use of a code. Stops that can't be read fail it like any failed read, so
+ * nothing is voided or halted for them; a set with another unknown field goes on, for the caller to name it. */
+async function readForUse(github: ScrubGithub, fullName: string, repoId: number): Promise<DestructionSet> {
+	const set = await github.destructionSet(fullName, repoId);
+	if (!set.stops && unknownDestructionText(set) === null) throw new Error(set.gap ?? `the stops of ${fullName} could not be read`);
+	return set;
+}
+
 /** Whether a reserve names `release.tags` in `accept`, the only name there is; `where` names a batch item. */
 function acceptsTags(raw: unknown, where = ""): boolean {
 	if (raw === undefined) return false;
@@ -1832,16 +1840,8 @@ export class ScrubService implements ScrubVerbs {
 					{ scrub: { action: "reserve", target: fullName } }
 				);
 			}
-			// A first open, or a continuation while the old repo is still the one at the name.
-			const stopped =
-				identity &&
-				(!chain || chain.oldId === identity.id) &&
-				refuseRepoKind(identity, {
-					stops: destruction.stops,
-					first: !continuation,
-					approved: chain?.destructionSet?.stops?.immutable ?? [],
-					accepted
-				});
+			// Only a first open: a further session deletes nothing, and the delete's reserve judges the stops.
+			const stopped = identity && !continuation && refuseRepoKind(identity, { set: destruction, step: "open", accepted });
 			if (stopped) throw new ScrubRefusal(`${stopped} Nothing was reserved.`, { scrub: { action: "reserve", target: fullName } });
 			const existing = state.scrubs[scrubId];
 			if (existing && existing.tokenHash !== tokenHash)
@@ -2345,14 +2345,7 @@ export class ScrubService implements ScrubVerbs {
 			);
 		}
 		this.refuseUnknownDestruction(destruction, "scrub reserve: ", { scrub: { action: "reserve", target: fullName } });
-		const stopped =
-			kind === "delete" &&
-			refuseRepoKind(identity, {
-				stops: destruction.stops,
-				first: false,
-				approved: chain.destructionSet?.stops?.immutable ?? [],
-				accepted
-			});
+		const stopped = kind === "delete" && refuseRepoKind(identity, { set: destruction, step: "delete", chain, accepted });
 		if (stopped) throw new ScrubRefusal(`${stopped} Nothing was reserved.`, { scrub: context });
 		const tokenHash = hashToken(token);
 		const claimed = await this.store.run(() => {
@@ -2492,6 +2485,8 @@ export class ScrubService implements ScrubVerbs {
 				scrub: { action: "reserve" }
 			});
 		const github = this.github;
+		if (rawArgs.accept !== undefined)
+			throw new ScrubRefusal('"accept" belongs on each item in "items". Nothing was reserved.', { scrub: { action: "reserve" } });
 		const rawItems = rawArgs.items;
 		if (!Array.isArray(rawItems) || rawItems.length === 0)
 			throw new ScrubRefusal('scrub reserve kind "batch" needs "items": a non-empty array of {owner, repo}', {
@@ -2601,8 +2596,8 @@ export class ScrubService implements ScrubVerbs {
 			const fullName = `${entry.owner}/${entry.repo}`;
 			// The chain's recorded npm ack, judged against the registry once that is read below.
 			let recordedAck: ChainRecord["npmAck"] = null;
-			// The immutable tags the chain's open approved.
-			let approved: readonly string[] = [];
+			// The delete item's chain, for what its open recorded.
+			let under: ChainRecord | undefined;
 			// Should-fix 9: the owner/repo grammar is refused at the reserve too — the item
 			// never reaches a grant with a name whose confirmation walk would misfire.
 			if (!/^[^/]+\/[^/]+$/.test(fullName))
@@ -2713,7 +2708,7 @@ export class ScrubService implements ScrubVerbs {
 					// Nit: an already-acked chain acks nothing — the reserve refuses before the
 					// item can land in a grant and fail after the CAS.
 					if (step === "npm_ack") recordedAck = chain.npmAck;
-					approved = chain.destructionSet?.stops?.immutable ?? [];
+					under = chain;
 				}
 				// The DC coverage proof, per delete item (M5: whether or not a chain exists): a
 				// delete reserve requires the id to appear in a complete owner list — this
@@ -2758,12 +2753,7 @@ export class ScrubService implements ScrubVerbs {
 					);
 				}
 				this.refuseUnknownDestruction(destruction, `item ${i + 1}: `, { scrub: { action: "reserve" } });
-				const stopped = refuseRepoKind(identity, {
-					stops: destruction.stops,
-					first: step === "open",
-					approved,
-					accepted: entry.accepted
-				});
+				const stopped = refuseRepoKind(identity, { set: destruction, step, chain: under, accepted: entry.accepted });
 				if (stopped) throw new ScrubRefusal(`item ${i + 1}: ${stopped} Nothing was reserved.`, { scrub: { action: "reserve" } });
 			}
 			let npmProvenance: boolean | undefined;
@@ -3026,7 +3016,8 @@ export class ScrubService implements ScrubVerbs {
 				return refuse(`item ${i + 1} (${item.name}, id ${identity.id}) is the holding repo or a protected repo — it is never scrubbed`);
 			let after: DestructionSet;
 			try {
-				after = await github.destructionSet(item.name, item.id);
+				// An ack deletes nothing, so it needs no stops.
+				after = await (r.step === "npm_ack" ? github.destructionSet(item.name, item.id) : readForUse(github, item.name, item.id));
 			} catch (err) {
 				return refuse(
 					`item ${i + 1} (${item.name}): the destruction set could not be read (${errMessage(err)}) — the broker must read it to approve`
@@ -3624,7 +3615,7 @@ export class ScrubService implements ScrubVerbs {
 		if (grant.step === "open" || grant.step === "delete") {
 			// The destruction set has not grown since the reserve (identities included),
 			// and no total is unknown (should-fix 2): a capped read cannot prove "not grown".
-			const after = await drawRead("the destruction set", () => github.destructionSet(item.name, item.id));
+			const after = await drawRead("the destruction set", () => readForUse(github, item.name, item.id));
 			const unknownText = unknownDestructionText(after);
 			if (unknownText) return await bucket4(`${item.name}'s destruction read ${unknownText}, so the set cannot be compared`);
 			if (destructionGrown(item.destructionSet, after)) return await bucket4(`${item.name}'s destruction set has grown since the reserve`);
@@ -4627,7 +4618,8 @@ export class ScrubService implements ScrubVerbs {
 			? await this.readForOpen(
 					r.id,
 					context,
-					() => github.destructionSet(fullName, r.repoId),
+					// A further session is never refused for stops.
+					() => (openReservation.continuation ? github.destructionSet(fullName, r.repoId) : readForUse(github, fullName, r.repoId)),
 					(err) => `the destruction set could not be re-read (${err})`
 				)
 			: // Nothing live to grow: the reservation's own set stands.
@@ -4794,7 +4786,9 @@ export class ScrubService implements ScrubVerbs {
 					if (identity) {
 						const unknownText = unknownDestructionText(destruction);
 						if (unknownText) refuseHere(`the destruction read ${unknownText}, so the set cannot be compared`);
-						if (destructionGrown(r2.destructionSet, destruction))
+						// A further session's tags aren't compared: the delete's reserve judges them.
+						const { stops: ___stops, ...further } = r2.destructionSet;
+						if (destructionGrown(r2.continuation ? further : r2.destructionSet, destruction))
 							refuseHere("the destruction set grew since the reserve — reserve again so the user sees the new set");
 					}
 
@@ -7534,7 +7528,7 @@ export class ScrubService implements ScrubVerbs {
 		const destruction = await this.readOrRefuse(
 			"the destruction set",
 			{ scrub: context },
-			() => github.destructionSet(fullName, r.repoId),
+			() => readForUse(github, fullName, r.repoId),
 			"repo_delete: ",
 			"The reservation is still pending and nothing was spent; give the code again."
 		);
