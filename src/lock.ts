@@ -51,9 +51,9 @@
  * A move that fails while letting go is tried again. A lock that still can't be moved stays until its process takes
  * the lock again, or is no longer running.
  *
- * A moved lock that holds nothing and can't be deleted is logged once, and every later caller tries again. The process
- * that found it so never counts it again; another process judges it anew, and one with no start time counts there
- * while its number is in use.
+ * A moved lock that holds nothing and can't be deleted is logged once, and every later caller that finds it so tries
+ * again. The process that found it so never counts it again; another process judges it anew, and one with no start time
+ * counts there while its number is in use.
  */
 import { randomBytes } from "node:crypto";
 import { lstatSync, readFileSync, readdirSync, readlinkSync, renameSync, rmSync, symlinkSync } from "node:fs";
