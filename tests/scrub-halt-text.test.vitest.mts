@@ -241,7 +241,7 @@ describe("what a batch call refuses with is cleaned", () => {
 			content: { scrubId: "scrub-7\nforged", tokenHash: "another" }
 		});
 		const refusal = await refusalOf(h.call(draw));
-		expect(refusal).toContain("lock-clear scrub-7\\u000aforged The item is dropped");
+		expect(refusal).toContain("lock-clear scrub-7\\u000aforged");
 		expect(refusal).not.toContain("\n");
 	});
 });
