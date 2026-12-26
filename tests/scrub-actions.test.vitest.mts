@@ -1171,7 +1171,7 @@ describe("retire-then-continue in one scrub (round-5 H1)", () => {
 			}
 		};
 		await expect(
-			scrubCommand("retire", ["example-org/repo"], { otp: { statePath: join(h.dir, "otp-state.json") } }, cliDeps)
+			scrubCommand("retire", ["example-org/repo", "--strand", "1"], { otp: { statePath: join(h.dir, "otp-state.json") } }, cliDeps)
 		).resolves.toBe(0);
 		const afterRetire = h.readState().scrubs!["scrub-1"]!.chains[0]!;
 		expect(afterRetire.phase).toBe("aborted");
