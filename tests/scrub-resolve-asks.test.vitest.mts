@@ -257,3 +257,14 @@ describe("a record GitHub can't settle", () => {
 		await expect(t.run("--adopted", "node-77")).rejects.not.toThrow(/retire/);
 	});
 });
+
+describe("a transfer that kept the issue's id", () => {
+	it("is adopted under the record's own node", async () => {
+		const t = setup({
+			node: async (id) => ({ nodeId: id, number: 1, repoDatabaseId: HOLDING_ID }),
+			at: async () => [listed("node-9")]
+		});
+		await expect(t.run("--adopted", "node-9")).resolves.toBe(0);
+		expect(Object.keys(t.stored().movedOut)).toEqual(["node-9"]);
+	});
+});
