@@ -111,7 +111,7 @@ describe("sentences don't run together (#399)", () => {
 		const sentence = (escapeTexts as unknown as { sentence?: (text: string) => string }).sentence ?? ((text: string) => text);
 		expect(sentence("it failed")).toBe("it failed.");
 		expect(sentence("held by a deleted issue (410)")).toBe("held by a deleted issue (410).");
-		for (const done of ["it failed.", "it failed!", "failed?", "it failed (read down.)"]) expect(sentence(done)).toBe(done);
+		for (const done of ["it failed.", "it failed!", "failed?", "it failed (read down.)", "cut short…"]) expect(sentence(done)).toBe(done);
 	});
 
 	it("a halt", async () => {
@@ -200,9 +200,30 @@ describe("an adopted placeholder keeps its id (#399)", () => {
 	});
 });
 
+describe("an adopted rebuild keeps its id (#399)", () => {
+	it("is recorded from the issue the check read, though a second read would find nothing", async () => {
+		const auth = createHmac("sha256", "nonce-1").update(`rebuild|${REPO}|1`).digest("hex").slice(0, 32);
+		const issueAt = vi
+			.fn()
+			.mockResolvedValue(undefined)
+			.mockResolvedValueOnce({
+				gone: false,
+				nodeId: "rb-1",
+				body: `the text\n\n<!-- repo-scrub rebuild ${REPO} 1 ${auth} -->`,
+				createdAt: iso(Date.parse("2026-12-01T10:00:00Z")),
+				author: "repo-scrub"
+			});
+		const movedOut = { "node-1": { originalNumber: 1, resolution: "in-holding" as const } };
+		const h = restoreHarness(scrubFixture([chain({ phase: "created", movedOut, nextNumber: 1 })]), { issueAt });
+		Object.assign(h.service, { repoIds: () => ({ holdingId: 2, protectedIds: new Set([1, 2]), scrubLogin: "repo-scrub" }) });
+		await h.call(actionArgs({ action: "issue_rebuild", original_number: 1, title: "a title", body: "the text" }));
+		expect(h.readState().scrubs["scrub-1"]!.chains[0]!.rebuilt).toEqual({ "1": "rb-1" });
+	});
+});
+
 describe("the day the archive is deleted is named (#399)", () => {
 	const NOTICE = (day: string) =>
-		`The archive is deleted on ${day}. Copy it first if you need it: sudo gh-broker scrub show-archive ${REPO}.`;
+		`The archive, if there is one, is deleted on ${day} (UTC). Copy it first if you need it: sudo gh-broker scrub show-archive ${REPO}.`;
 	const finishing = () =>
 		chain({
 			phase: "actions-on",
@@ -264,7 +285,7 @@ describe("the day the archive is deleted is named (#399)", () => {
 	it("retire names none for a chain that is kept, its issues still in holding", async () => {
 		const text = await retire({ movedOut: { "node-1": { originalNumber: 1, resolution: "in-holding" } } });
 		expect(text).toContain("retired");
-		expect(text).not.toContain("The archive is deleted");
+		expect(text).not.toContain("is deleted on");
 	});
 
 	it("show-snapshot's help says that values are printed", async () => {
