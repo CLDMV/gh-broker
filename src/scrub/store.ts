@@ -85,7 +85,7 @@ export function archiveNotice(c: ChainRecord): { until: string; text: string } |
 	const until = new Date(last).toISOString().slice(0, 10);
 	return {
 		until,
-		text: `The archive is deleted on ${until}. Copy it first if you need it: sudo gh-broker scrub show-archive ${c.oldName}.`
+		text: `The archive, if there is one, is deleted on ${until} (UTC). Copy it first if you need it: sudo gh-broker scrub show-archive ${c.oldName}.`
 	};
 }
 

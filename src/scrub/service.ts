@@ -8848,10 +8848,10 @@ export class ScrubService implements ScrubVerbs {
 		await this.requireNewIdentity(scope, action, context);
 		// B3 first: the pre-check reads, adopts or halts — an adoption charges nothing (the
 		// uncertain attempt that landed it already paid) and a halt spends nothing.
-		if (await this.preCheckNumber(scope, caller, action, context, tokenHash, "rebuild", scope.chain.nextNumber, undefined)) {
+		const there = await this.preCheckNumber(scope, caller, action, context, tokenHash, "rebuild", scope.chain.nextNumber, undefined);
+		if (there) {
 			const landed = scope.chain.nextNumber;
-			const at = await this.gh.issueAt(scope.chain.oldName, landed);
-			const nodeId = at && !at.gone ? at.nodeId : "";
+			const { nodeId } = there;
 			let phase: ChainPhase = "created";
 			await this.store.run(() => {
 				const state = this.mustRead();
