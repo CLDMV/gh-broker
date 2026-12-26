@@ -146,10 +146,9 @@ import {
 	moveWaits,
 	openUntil,
 	unanswered,
-	withoutOwnDelete,
-	withoutTransfer,
-	withTransfer
+	withoutOwnDelete
 } from "./unanswered.ts";
+import { claimStale, withoutTransfer, withTransfer } from "./moves.ts";
 
 /**
  * A refusal the scrub dispatcher produced. `scrub` carries the audit context (design #291

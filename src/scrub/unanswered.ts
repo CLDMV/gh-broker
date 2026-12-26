@@ -141,21 +141,6 @@ export function goneByEarlierDelete(
 	return `${chain.oldName} is gone: a delete that an earlier scrub of it sent at ${deletes.first} has finished. This chain cannot confirm it, and no issue can be moved back. The issues already in the holding repo stay there. Restore the repo within 90 days ${restorePlace(chain)} and run this again, or ask root to end this chain: sudo gh-broker scrub retire ${chain.oldName}.`;
 }
 
-/** The chain with `transfers[nodeId]` set to `at` and entries that are no longer open dropped, and the entry it replaced. */
-export function withTransfer(chain: ChainRecord, nodeId: string, at: string): { chain: ChainRecord; previous: string | undefined } {
-	const rest = Object.fromEntries(Object.entries(chain.transfers ?? {}).filter(([, sent]) => time(at) < openUntil(sent)));
-	return { chain: { ...chain, transfers: { ...rest, [nodeId]: at } }, previous: chain.transfers?.[nodeId] };
-}
-
-/** The chain with `transfers[nodeId]` put back to `previous`, or taken out when there was none. */
-export function withoutTransfer(chain: ChainRecord, nodeId: string, previous?: string): ChainRecord {
-	const rest = { ...chain.transfers };
-	if (previous === undefined) delete rest[nodeId];
-	else rest[nodeId] = previous;
-	const { transfers: _old, ...base } = chain;
-	return Object.keys(rest).length > 0 ? { ...base, transfers: rest } : base;
-}
-
 /** The chain without its own DELETE entry (the entry with the time `delete.attempted` had when it was sent). */
 export function withoutOwnDelete(chain: ChainRecord, own: string | null): ChainRecord {
 	if (own === null || !chain.deleteSent?.includes(own)) return chain;
