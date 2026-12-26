@@ -247,7 +247,7 @@ describe("recovery: the marker says the same as the state, phase by phase (#384)
 		const afterWaive = h.readState().scrubs["scrub-1"]!.chains.map((c) => c.phase);
 		expect(gh.content?.chains!.map((c) => c.phase)).toEqual(afterWaive);
 		expect(afterWaive).toEqual(["restored", "restored", "moved-out"]);
-		await expect(r.run("retire", ["example-org/y"])).resolves.toBe(0);
+		await expect(r.run("retire", ["example-org/y", "--strand", "1"])).resolves.toBe(0);
 		await sync(h);
 		expect(gh.content?.chains!.map((c) => c.phase)).toEqual(["restored", "restored", "aborted"]);
 	});
@@ -838,7 +838,7 @@ describe("root saves against a changed file (#384)", () => {
 	it("18: waive and retire are refused when the broker wrote between their read and their save, and the broker's write stands", async () => {
 		for (const [command, args] of [
 			["waive", ["example-org/w", "labels", "bug", "--reason", "a permission wall"]],
-			["retire", ["example-org/w"]]
+			["retire", ["example-org/w", "--strand", "1"]]
 		] as const) {
 			const gh = fakeMarker();
 			const h = rig([walkedChain()], gh);
