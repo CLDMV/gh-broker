@@ -136,7 +136,7 @@ export interface ScrubGithub {
 	/** The transfer back lands on the DESTINATION NAME the caller resolved (the live
 	 * repo at the chain's name, its id already compared): the destination's node id is
 	 * resolved from the name and the mutation names it. Throws on a failed request. */
-	transferNode(nodeId: string, destFullName: string): Promise<{ number: number; fullName: string }>;
+	transferNode(nodeId: string, destFullName: string): Promise<{ number: number; fullName: string; nodeId?: string }>;
 	/** The holding issue a transfer-out left behind, found by the fallback search: the
 	 * issue on the holding repo whose timeline carries a TransferredEvent whose
 	 * `fromRepository.databaseId` is `repoId` (the docs' TransferredEvent names only the
@@ -1274,13 +1274,13 @@ async function transferNodeBack(
 	nodeId: string,
 	destFullName: string,
 	signal: { signal: AbortSignal } | undefined
-): Promise<{ number: number; fullName: string }> {
+): Promise<{ number: number; fullName: string; nodeId?: string }> {
 	const destParts = splitFullName(destFullName);
 	if (!destParts) throw new Error(`"${destFullName}" is not an owner/repo name`);
 	const targetRepoNodeId = await repoNodeIdOf(octokit, destParts.owner, destParts.repo, signal);
 	const envelope = await gql(
 		octokit,
-		`mutation($issueId:ID!$repositoryId:ID!){transferIssue(input:{issueId:$issueId repositoryId:$repositoryId}){issue{number}}}`,
+		`mutation($issueId:ID!$repositoryId:ID!){transferIssue(input:{issueId:$issueId repositoryId:$repositoryId}){issue{id number}}}`,
 		{ issueId: nodeId, repositoryId: targetRepoNodeId },
 		signal
 	);
@@ -1290,7 +1290,9 @@ async function transferNodeBack(
 	const transfer = gqlObject(gqlOptional(envelope.data, "transferIssue"), "transferIssue");
 	const issue = gqlObject(gqlOptional(transfer, "issue"), "transferIssue.issue");
 	const number = gqlNumber(issue, "number", "transferIssue.issue");
-	return { number, fullName: destFullName };
+	// An answer without the new issue's id still moved it.
+	const id = gqlOptional(issue, "id");
+	return { number, fullName: destFullName, ...(typeof id === "string" ? { nodeId: id } : {}) };
 }
 
 /** One issue by node id (https://docs.github.com/en/graphql/reference/objects#node): `query` reads it, `parse` picks what

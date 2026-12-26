@@ -229,7 +229,13 @@ export interface ChainRecord {
 	/** Keyed by node id; `pending:<source node id>` while a transfer is in flight (the
 	 * adoption resolves it), carrying the original issue's creation time as the adoption
 	 * key and, once it lands back, the number it landed on. */
-	movedOut: Record<string, { originalNumber: number; resolution: MovedOutResolution; createdAt?: string; landedNumber?: number }>;
+	movedOut: Record<
+		string,
+		{ originalNumber: number; resolution: MovedOutResolution; createdAt?: string; landedNumber?: number; landedNode?: string }
+	>;
+	/** The holding nodes whose transfer back got no success, oldest failure first: `abort` reads where each one is before
+	 * it sends it again. */
+	retry?: string[];
 	/** The chain's halt, if any (design #291 §4c): every action but session_status is
 	 * refused until root resumes with --accept-shift or --after-squat (the live session
 	 * can still be closed — it writes nothing upstream, round-4 M-C). */
@@ -676,6 +682,7 @@ function parseChain(v: unknown): ChainRecord | undefined {
 	if (halt === undefined) return undefined;
 	const claim = parseClaim(v.claim);
 	if (claim === undefined) return undefined;
+	if (v.retry !== undefined && !(Array.isArray(v.retry) && v.retry.every((n) => typeof n === "string"))) return undefined;
 	if (v.npmProvenance !== undefined && typeof v.npmProvenance !== "boolean") return undefined;
 	// The owner type (round-12 item 7): optional, and one of the two GitHub values.
 	if (v.ownerType !== undefined && v.ownerType !== "User" && v.ownerType !== "Organization") return undefined;
@@ -778,6 +785,7 @@ function parseChain(v: unknown): ChainRecord | undefined {
 			...(v.create.attempts !== undefined ? { attempts: v.create.attempts } : {})
 		},
 		movedOut,
+		...(v.retry !== undefined ? { retry: v.retry.filter((n): n is string => typeof n === "string") } : {}),
 		halt: halt ?? null,
 		claim,
 		nonce: v.nonce,
@@ -891,11 +899,13 @@ function parseMovedOut(v: unknown): ChainRecord["movedOut"] | undefined {
 			return undefined;
 		if (m.createdAt !== undefined && typeof m.createdAt !== "string") return undefined;
 		if (m.landedNumber !== undefined && (typeof m.landedNumber !== "number" || !Number.isInteger(m.landedNumber))) return undefined;
+		if (m.landedNode !== undefined && typeof m.landedNode !== "string") return undefined;
 		out[key] = {
 			originalNumber: m.originalNumber,
 			resolution: m.resolution,
 			...(m.createdAt !== undefined ? { createdAt: m.createdAt } : {}),
-			...(m.landedNumber !== undefined ? { landedNumber: m.landedNumber } : {})
+			...(m.landedNumber !== undefined ? { landedNumber: m.landedNumber } : {}),
+			...(m.landedNode !== undefined ? { landedNode: m.landedNode } : {})
 		};
 	}
 	return out;

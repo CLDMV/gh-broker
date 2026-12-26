@@ -34,7 +34,7 @@ import { archiveFileName, type ScrubFileReading } from "../scrub/store.ts";
 export { appendManualLine };
 import { scrubStatePath } from "../scrub/paths.ts";
 import { dirname, join } from "node:path";
-import { closeOpenSessions, issuesInHolding, pendingAt, recordedNodes, strandedChain } from "../scrub/reservations.ts";
+import { closeOpenSessions, issuesInHolding, pendingAt, retireWay, recordedNodes, strandedChain } from "../scrub/reservations.ts";
 import { sourcePlace, theTransferred, type ListedIssue, type ScrubGithub } from "../scrub/github.ts";
 import { secondOf } from "../scrub/narrow.ts";
 import { type ArchiveIdentity } from "../scrub/types.ts";
@@ -423,11 +423,6 @@ async function readFor<T>(what: string, read: () => Promise<T>): Promise<T> {
 /** A refusal of `resolve` that names what else is left to do. */
 function refuse(why: string, after = ""): never {
 	throw new Error(`${why} — nothing was changed${after}`);
-}
-
-/** What a refusal ends with where GitHub's answers can't settle a record. */
-function retireWay(chain: ChainRecord): string {
-	return `. To go on, retire the chain: sudo gh-broker scrub retire ${shellQuote(chain.oldName)} (it lists what stays behind, gives the --strand number and prints the steps by hand)`;
 }
 
 /** The source issue of a record still in the old repo, under another number than the recorded one. */
