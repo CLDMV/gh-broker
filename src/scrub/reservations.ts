@@ -25,6 +25,7 @@ import { createHash } from "node:crypto";
 import { STEP_SECONDS } from "@cldmv/lib-otp";
 import { SCRUB_DEFAULTS } from "../core/config.ts";
 import { PACKAGE_NAME_MAX } from "../core/verbs/npm-registry.ts";
+import { immutableTagsText } from "../core/verbs/scrub/repo-id.ts";
 import type {
 	BatchGrantRecord,
 	BatchRevocation,
@@ -500,6 +501,9 @@ export function destructionGrown(before: DestructionSet, after: DestructionSet):
 	// version: it cannot be compared with the live entries, so it never passes as unchanged
 	// and the reservation must be made again.
 	if (before.identities?.secrets?.environment?.some((id) => !id.includes("/"))) return true;
+	// A release can turn immutable under the same id. Stops that can't be read now count as grown.
+	const approved = before.stops?.immutable;
+	if (approved && !after.stops?.immutable.every((tag) => approved.includes(tag))) return true;
 	// The identity check (§3c): an entry holding an identity that wasn't recorded is
 	// growth, even at the same count. Stars and watchers have no identity list at all.
 	if (after.identities) {
@@ -653,7 +657,8 @@ export function destructionSummary(set: DestructionSet): string {
 	for (const key of keysOf(set.secrets)) if (set.secrets[key] === null) unread.push(label(`secrets.${key}`));
 	const read = parts.length > 0 ? parts.join(", ") : "nothing counted";
 	const marked = unread.length > 0 ? ` Not yet read: ${unread.join(", ")}.` : "";
-	return `Lost if the repo is deleted: ${read}; ${flags}.${marked}`;
+	const tags = set.stops?.immutable ?? [];
+	return `Lost if the repo is deleted: ${read}; ${flags}.${marked}${tags.length > 0 ? ` ${immutableTagsText(tags)}` : ""}`;
 }
 
 /** A name in quotes, with every control, line-separator and bidirectional character written as \uXXXX. */

@@ -808,6 +808,7 @@ export class FakeGitHub {
 				return {
 					body: Array.from({ length: repo.releases }, (_, i) => ({
 						id: i + 1,
+						immutable: false,
 						assets: Array.from({ length: repo.releaseAssets }, (_, j) => ({ id: j + 1 }))
 					}))
 				};
@@ -936,6 +937,7 @@ export class FakeGitHub {
 			if (head === "commits" && method === "GET") return { body: { sha: "a".repeat(40) } };
 			if (head === "branches" && rest[2] === "protection") return { status: 403, body: { message: "Must have admin rights" } };
 			if (head === "git" && rest[1] === "ref") return { status: 404, body: { message: "No such ref" } };
+			if (head === "hash-algorithm" && method === "GET") return { body: { hash_algorithm: "sha1" } };
 			return notFound;
 		}
 
@@ -1105,6 +1107,7 @@ export class FakeGitHub {
 			default_branch: repo.default_branch,
 			created_at: repo.created_at,
 			has_issues: repo.has_issues,
+			archived: false,
 			has_wiki: repo.has_wiki,
 			has_projects: repo.has_projects,
 			has_discussions: repo.has_discussions,
