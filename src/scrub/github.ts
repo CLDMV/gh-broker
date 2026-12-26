@@ -1424,6 +1424,11 @@ export async function sourcePlace(
 	return { at: node.repoDatabaseId === (await holdingId()) ? "holding" : "elsewhere", node };
 }
 
+/** Those not in `leftOut` that a transfer from `repoId` could have made: their history names it, or hides a source. */
+export function couldBeFrom(listed: ListedIssue[], repoId: number, leftOut: ReadonlySet<string>): ListedIssue[] {
+	return listed.filter((i) => !leftOut.has(i.nodeId) && (i.from.includes(repoId) || i.from.includes(null)));
+}
+
 /**
  * The holding issue a transfer from `repoId` made, among those of one second and not in `leftOut`; undefined when none
  * fits. Two that fit, or one whose source GitHub hides, can't be told apart and throw. The one rule behind the
@@ -1432,7 +1437,7 @@ export async function sourcePlace(
  * created_at survives a transfer, so a no-match is a halt upstream, never a silent drop.
  */
 export function theTransferred(listed: ListedIssue[], repoId: number, leftOut: ReadonlySet<string>): ListedIssue | undefined {
-	const fit = listed.filter((i) => !leftOut.has(i.nodeId) && (i.from.includes(repoId) || i.from.includes(null)));
+	const fit = couldBeFrom(listed, repoId, leftOut);
 	const [first] = fit;
 	if (first && (fit.length > 1 || !first.from.includes(repoId)))
 		throw new Error(`which issue came from repo id ${repoId} is ambiguous: ${fit.map((i) => i.nodeId).join(", ")}`);
