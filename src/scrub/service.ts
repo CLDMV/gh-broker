@@ -1049,6 +1049,11 @@ export class ScrubService implements ScrubVerbs {
 					throw new ScrubRefusal(`the chain is halted: ${this.haltReason(chain)} — nothing was reserved.`, {
 						scrub: { action: "reserve", scrubId, chain: chain.oldName, target: fullName }
 					});
+				if (!this.liveIsChains(chain, identity))
+					throw new ScrubRefusal(
+						`the repo at ${fullName} (id ${identity?.id}) is neither the chain's old id (${chain.oldId}) nor its new id. Nothing was reserved.`,
+						{ scrub: { action: "reserve", scrubId, chain: chain.oldName, target: fullName } }
+					);
 			} else if (found.length > 0) {
 				const clash = found[0];
 				// PC (design #291 §4c): the refusal names a halt when there is one.
@@ -3908,18 +3913,7 @@ export class ScrubService implements ScrubVerbs {
 						if (startNonce !== undefined && foundChain.nonce !== startNonce)
 							refuseHere(`the chain this call started on at ${fullName} was replaced while the repo was read — nothing was opened`);
 						if (foundChain.agent !== caller.user) refuseHere(`the chain belongs to agent ${foundChain.agent}`);
-						// The unproven-create window (round-4 M-D's one predicate) is the one case
-						// where the live id may be neither the old nor the recorded new one: the
-						// broker's own POST landed but died before the record. repo_create's adoption
-						// verifies the live repo by its create marker — refusing the session here
-						// would make that recovery unreachable (design §4c, PC's uncertain outcome).
-						const createUncertain = this.createUnprovenWindow(foundChain);
-						if (
-							identity &&
-							identity.id !== foundChain.oldId &&
-							!(foundChain.newId !== null && identity.id === foundChain.newId) &&
-							!createUncertain
-						)
+						if (identity && !this.liveIsChains(foundChain, identity))
 							refuseHere(`the live repo (id ${identity.id}) is neither the chain's old id (${foundChain.oldId}) nor its new id`);
 						const scrubRecord = state.scrubs[r2.scrubId];
 						if (!scrubRecord) refuseHere("the scrub's record vanished while the checks ran — refusing fail closed");
@@ -4157,6 +4151,15 @@ export class ScrubService implements ScrubVerbs {
 	 * and pcGate all read this; nothing else treats an unproven create as recoverable. */
 	private createUnprovenWindow(chain: ChainRecord): boolean {
 		return chain.phase === "deleted" && chain.create.attempted !== null && chain.create.confirmed === null && !this.isHalted(chain);
+	}
+
+	/**
+	 * Whether a further session may work on the repo at the chain's name: the chain's old id or
+	 * its new one, or nothing at the name. While the create isn't proven any repo may be there:
+	 * the broker's own POST may have landed unrecorded, and repo_create's adoption checks it.
+	 */
+	private liveIsChains(chain: ChainRecord, identity: { id: number } | undefined): boolean {
+		return !identity || identity.id === chain.oldId || identity.id === chain.newId || this.createUnprovenWindow(chain);
 	}
 
 	/** PC (design §4c, the continuation exception): while the chain is in `deleted` with
@@ -5048,6 +5051,9 @@ export class ScrubService implements ScrubVerbs {
 			});
 		}
 		let accessGranting: Record<string, number> | undefined;
+		// What the new snapshot holds and doesn't take over, by name or id, never by URL.
+		const skipped: Record<string, string[]> = {};
+		const skip = (what: string, name: unknown, how: string): void => void (skipped[what] ??= []).push(`${String(name)} (${how})`);
 		await this.store.run(() => {
 			const state = this.mustRead();
 			const scope2 = this.resolveStartedScope(state, caller, action, scope, "The snapshot was read; nothing was changed on GitHub.");
@@ -5077,10 +5083,17 @@ export class ScrubService implements ScrubVerbs {
 						const r = item;
 						const id = String(r[key] ?? "").toLowerCase();
 						const old = beforeItems.find((b) => String(b[key] ?? "").toLowerCase() === id);
-						if (!old) return [];
+						if (!old) {
+							skip(kind, r[key], "new");
+							return [];
+						}
 						const a = rank(r[permissionField]);
 						const b = rank(old[permissionField]);
-						if (a === undefined || b === undefined) return [{ ...old }];
+						if (a === undefined || b === undefined) {
+							if (r[permissionField] !== old[permissionField]) skip(kind, r[key], "changed");
+							return [{ ...old }];
+						}
+						if (a > b) skip(kind, r[key], "raised");
 						return [a <= b ? r : { ...old }];
 					});
 				}
@@ -5101,12 +5114,20 @@ export class ScrubService implements ScrubVerbs {
 				kinds.webhooks = asRecords(read.kinds.webhooks).flatMap((item) => {
 					const r = item;
 					const old = beforeHooks.find((b) => String(b.url ?? "").toLowerCase() === String(r.url ?? "").toLowerCase());
-					if (!old) return [];
+					if (!old) {
+						skip("webhooks", r.id, "new");
+						return [];
+					}
 					// Anything differing in the config fields keeps the open-time record.
-					return [hookKey(old) === hookKey(r) ? r : { ...old }];
+					if (hookKey(old) === hookKey(r)) return [r];
+					skip("webhooks", r.id, "changed");
+					return [{ ...old }];
 				});
 				if (open.orgSecretAccess) {
 					const inter = (a: string[], b: string[]) => b.filter((n) => a.includes(n));
+					for (const scope of ["actions", "dependabot", "variables"] as const)
+						for (const name of read.orgSecretAccess[scope].filter((n) => !open.orgSecretAccess![scope].includes(n)))
+							skip(scope === "variables" ? "variables" : "secrets", name, scope === "variables" ? "new" : `new, ${scope}`);
 					read.orgSecretAccess = {
 						actions: inter(open.orgSecretAccess.actions, read.orgSecretAccess.actions),
 						dependabot: inter(open.orgSecretAccess.dependabot, read.orgSecretAccess.dependabot),
@@ -5118,6 +5139,16 @@ export class ScrubService implements ScrubVerbs {
 					teams: asRecords(kinds.teams).length,
 					webhooks: asRecords(kinds.webhooks).length
 				};
+				const named = Object.entries(skipped).map(([what, names]) => {
+					const label = what === "secrets" || what === "variables" ? `org ${what}` : what;
+					return `${label} ${names.join(", ")}`;
+				});
+				if (named.length > 0)
+					this.manualLine(
+						scope2.scrub.scrubId,
+						scope2.chain.oldName,
+						`the new snapshot leaves out what the approval at the open didn't show: ${named.join("; ")}. Add them by hand after the restore.`
+					);
 			}
 			// The retake's per-issue state covers only the issues it can still see (state=all
 			// minus what already transferred out): union the open-time entries for the numbers
@@ -5142,7 +5173,13 @@ export class ScrubService implements ScrubVerbs {
 			});
 		});
 		return {
-			result: { retaken: true, takenAt: iso(this.now()), kinds: Object.keys(read.kinds), ...(accessGranting ? { accessGranting } : {}) },
+			result: {
+				retaken: true,
+				takenAt: iso(this.now()),
+				kinds: Object.keys(read.kinds),
+				...(accessGranting ? { accessGranting } : {}),
+				...(Object.keys(skipped).length > 0 ? { skipped } : {})
+			},
 			audit: context
 		};
 	}
