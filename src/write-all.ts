@@ -148,7 +148,7 @@ const reported = new Set<string>();
 
 /** Report a failed folder sync once per process: the stores write often, and it is the same news each time. */
 export function warnOnce(message: string): void {
-	if (!reported.has(message)) console.error(`gh-broker: ${message}`);
+	if (!reported.has(message)) printWarning(`gh-broker: ${message}`);
 	reported.add(message);
 }
 

@@ -61,6 +61,10 @@ export type StoreRead = { ok: true; state: ScrubState } | { ok: false; since: st
 /** The words for a file that couldn't be read this time, which says nothing about what is in it. */
 export const busyReading = (code: string): string => `its state file could not be read just now (${code})`;
 
+/** Why a state that can't be used can't be: for the brackets of a message about a save that wasn't made. */
+export const unreadReason = (read: { busy?: string; gone?: string }): string =>
+	read.gone ?? (read.busy !== undefined ? busyReading(read.busy) : "the state file is unreadable");
+
 /** The name a store file gets when it is moved aside. */
 export const asidePath = (path: string, now: number): string => `${path}.${new Date(now).toISOString().replace(/[:.]/g, "-")}.bak`;
 
@@ -389,7 +393,7 @@ export class ScrubStore {
 		this.waiting = [];
 		try {
 			const read = this.read();
-			if (!read.ok) throw new Error("the state file is unreadable");
+			if (!read.ok) throw new Error(unreadReason(read));
 			this.write(read.state, all);
 		} catch (err) {
 			this.logLines(`not saved (${errMessage(err)}); kept for the next flush`, lines);

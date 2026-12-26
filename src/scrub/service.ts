@@ -41,7 +41,7 @@ import { OtpRefusal, type Caller, type OtpAudit } from "../types.ts";
 import type { ScrubAudit, ScrubCallOutcome, ScrubVerbs } from "../router-core.ts";
 import type { ScrubDispatchEntry } from "../core/types.ts";
 import { SCRUB_ACTIONS, SCRUB_ACTION_ARG, SCRUB_ACTION_NAMES, SCRUB_BUDGETS, SCRUB_TOOL } from "../core/verbs/scrub/actions.ts";
-import { busyReading, clockHint, type ScrubStore } from "./store.ts";
+import { busyReading, clockHint, unreadReason, type ScrubStore } from "./store.ts";
 import type { ScrubRepoIds } from "./setup.ts";
 import {
 	effectiveNow,
@@ -4424,7 +4424,7 @@ export class ScrubService implements ScrubVerbs {
 		try {
 			return await this.store.run(() => {
 				const read = this.store.read();
-				if (!read.ok) throw new Error(read.busy === undefined ? "the state file is unreadable" : busyReading(read.busy));
+				if (!read.ok) throw new Error(unreadReason(read));
 				return section(read.state);
 			});
 		} catch (err) {
