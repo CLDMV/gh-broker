@@ -95,7 +95,9 @@ async function looked(found: HoldingMarker | undefined, over: { phase?: string; 
 
 /** A restore harness with a switch on's note that no call holds; the next call settles it. */
 async function settled(setActionsPermissions: ScrubGithub["setActionsPermissions"]) {
-	const h = restoreHarness(scrubFixture([chain({ phase: "restored", switching: { actions: iso(T0) } })]), {
+	// With the empty grant list a state read from disk has: the store serves what it was last given.
+	const state = { ...scrubFixture([chain({ phase: "restored", switching: { actions: iso(T0) } })]), grants: [] };
+	const h = restoreHarness(state, {
 		setActionsPermissions,
 		actionsEnabled: vi.fn(async () => true),
 		ownerRepoList: vi.fn(async () => []),
