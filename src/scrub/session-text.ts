@@ -326,6 +326,7 @@ function matter(s: FurtherSession, facts: Omit<Standing, "noted">): string {
 	const skipped = Object.entries(chain.waivedItems).reduce((n, [kind, list]) => (kind === "actions" ? n : n + list.length), 0);
 	const notes = [
 		...(skipped > 0 ? [`${skipped} skipped`] : []),
+		...(chain.lost?.length ? [`${chain.lost.length} written off`] : []),
 		...(chain.confirmed?.length ? [`${chain.confirmed.length} matched by hand`] : []),
 		...(chain.offset > 0 ? [`numbers shifted by ${chain.offset}`] : []),
 		...(waived ? ["Actions left off by the broker"] : [])
