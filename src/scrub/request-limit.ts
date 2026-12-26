@@ -79,7 +79,7 @@ export function limitedClient(source: () => Octokit, ms: number): () => Octokit 
 				const graphql = route === "POST /graphql";
 				const write = graphql ? String(params.query).trimStart().startsWith("mutation") : !route.startsWith("GET ");
 				const path = route.replace(/\{(\w+)\}/g, (slot, key: string) => String(params[key] ?? slot));
-				const name = graphql ? `the GraphQL ${write ? "mutation" : "query"}` : path;
+				const name = graphql ? (write ? "the GraphQL mutation" : "the GraphQL query") : path;
 				const own = route === "DELETE /repos/{owner}/{repo}" ? Math.max(ms, DELETE_LIMIT_MS) : ms;
 				const outer = options.signal instanceof AbortSignal ? options.signal : undefined;
 				return limited({ name, write, ms: own, outer }, (signal) =>
