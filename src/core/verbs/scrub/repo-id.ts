@@ -38,6 +38,8 @@ export interface RepoIdentity {
 	id: number;
 	fullName: string;
 	ownerType?: "User" | "Organization";
+	/** Only when GitHub says so. */
+	private?: boolean;
 }
 
 /**
@@ -66,7 +68,8 @@ export async function repoIdentity(
 		return {
 			id: res.data.id,
 			fullName: typeof res.data.full_name === "string" ? res.data.full_name : fullName,
-			...(ownerType === "User" || ownerType === "Organization" ? { ownerType } : {})
+			...(ownerType === "User" || ownerType === "Organization" ? { ownerType } : {}),
+			...(typeof res.data.private === "boolean" ? { private: res.data.private } : {})
 		};
 	} catch (err) {
 		if (errStatus(err) === 404) return undefined;
