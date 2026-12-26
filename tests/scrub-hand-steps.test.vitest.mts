@@ -142,8 +142,16 @@ describe("the steps after a stranding", () => {
 		const printed = await steps({ ...deleted, newId: 42, movedOut, halt: halt as ChainRecord["halt"] }, 3);
 		expect(printed).toContain("   The original numbers, in that order: #4");
 		expect(printed).toContain(
-			"3. Already rebuilt: #2 (as #2), #5 (as #9). Never move these originals: compare each with its copy, then delete it in the holding repo by hand."
+			"3. Already rebuilt: #2 (as #2), #5 (as #9). While the copy exists, don't move these originals: compare each with its copy, then delete it in the holding repo by hand. If the copy is gone, move the original instead."
 		);
+	});
+
+	it("asks for the private repo and says what to do without the copy when only a rebuilt issue is left", async () => {
+		const printed = await steps({ ...deleted, newId: 42, movedOut: { "node-2": record(2, "rebuilt-pending", 2) } }, 1);
+		expect(printed.slice(0, 2)).toEqual([
+			`1. ${PRIVACY}, so https://github.com/${REPO} must be private while you move them. ${NOT_FOUND}, create it again.`,
+			"2. Already rebuilt: #2 (as #2). While the copy exists, don't move these originals: compare each with its copy, then delete it in the holding repo by hand. If the copy is gone, move the original instead."
+		]);
 	});
 
 	it("has the new repo checked for a copy before an original with an unanswered rebuild is moved", async () => {
@@ -151,7 +159,7 @@ describe("the steps after a stranding", () => {
 		const printed = await steps({ ...deleted, newId: 42, movedOut: { "node-3": record(3) }, claim }, 1);
 		expect(printed[0]).toContain("must be private");
 		expect(printed).toContain(
-			`2. A rebuild got no answer for #3. Look for its copy in https://github.com/${REPO} first: if there is one, delete the original in the holding repo by hand; if there is none, move the original with "Transfer issue".`
+			`2. A rebuild got no answer for #3. Look for its copy in https://github.com/${REPO} first: if there is one, compare the two, then delete the original in the holding repo by hand; if there is none, move the original with "Transfer issue".`
 		);
 		expect(printed.some((line) => line.includes("The original numbers"))).toBe(false);
 	});
