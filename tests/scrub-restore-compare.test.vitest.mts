@@ -139,6 +139,60 @@ describe("what settings_diff compares", () => {
 	});
 });
 
+/** One environment `prod` with this protection. */
+const env = (detail: Record<string, unknown> = {}) => [
+	{
+		name: "prod",
+		detail: { protection_rules: [], deployment_branch_policy: null, ...detail },
+		variables: { total_count: 0, variables: [] },
+		secretCount: 0
+	}
+];
+const reviewers = (...rows: Array<Record<string, unknown>>) => ({ protection_rules: [{ type: "required_reviewers", reviewers: rows }] });
+
+describe("what an environment's comparison takes in", () => {
+	const known = { type: "User", reviewer: { id: 7 } };
+
+	it.each<[string, Record<string, unknown>, Record<string, unknown>, string]>([
+		["that admins can't bypass it", { can_admins_bypass: false }, { can_admins_bypass: true }, "that admins can't bypass it"],
+		["a rule of another kind", { protection_rules: [{ id: 1, type: "custom_gate" }] }, {}, 'a protection rule {"type":"custom_gate"}'],
+		[
+			"a reviewer without an id",
+			reviewers(known, { type: "User", reviewer: {} }),
+			reviewers(known),
+			"a required reviewer the snapshot has no id for"
+		]
+	])("shows %s as a difference and names it", async (_what, taken, live, said) => {
+		const h = built(
+			{ phase: "restored", snapshot: snapshotWith({ environments: env(taken) }) },
+			{ readSnapshot: vi.fn(async () => snapshotWith({ environments: env(live) })) }
+		);
+		const out = (await h.call(actionArgs({ action: "settings_diff" }))) as Diff;
+		expect(out.diff.environments).toBe("mismatch");
+		expect(h.manual()).toContain(`environment prod: check and set by hand ${said}`);
+	});
+
+	it("takes an empty text and a missing one as the same", async () => {
+		const meta = TAKEN.kinds.meta as Record<string, unknown>;
+		const h = built(
+			{ phase: "restored", snapshot: snapshotWith({ meta: { ...meta, description: null, homepage: null } }) },
+			{ readSnapshot: vi.fn(async () => snapshotWith({ meta: { ...meta, description: "", homepage: "" } })) }
+		);
+		const out = (await h.call(actionArgs({ action: "settings_diff" }))) as Diff;
+		expect(out.diff.meta).toBe("match");
+	});
+
+	it("takes a webhook's SSL flag as a number or a text", async () => {
+		const flag = (insecure_ssl: number | string) => ({ ...hook(["push"]), config: { url: "https://hooks.example.com/x", insecure_ssl } });
+		const h = built(
+			{ phase: "restored", snapshot: snapshotWith({ webhooks: [flag(0)] }) },
+			{ readSnapshot: vi.fn(async () => snapshotWith({ webhooks: [flag("0")] })) }
+		);
+		const out = (await h.call(actionArgs({ action: "settings_diff" }))) as Diff;
+		expect(out.diff.webhooks).toBe("match");
+	});
+});
+
 /** A chain that `finish` takes. */
 const DONE: Partial<ChainRecord> = {
 	phase: "actions-on",
@@ -179,6 +233,16 @@ describe("what finish says", () => {
 		const h = built({ ...DONE, settingsDiff });
 		await expect(finish(h)).resolves.toBe(line);
 		expect(h.manual()).toContain(line);
+	});
+
+	it("has dropped the old comparison before a restore writes", async () => {
+		let during: unknown = "not reached";
+		const h: Harness = built(
+			{ ...DONE, settingsDiff: { at: AT, differs: [] } },
+			{ createVariable: vi.fn(async () => void (during = stored(h).settingsDiff ?? null)) }
+		);
+		await restore(h, "variables");
+		expect(during).toBeNull();
 	});
 
 	it("that nothing was compared after a restore that wrote since", async () => {
