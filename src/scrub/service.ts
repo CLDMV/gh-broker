@@ -128,10 +128,9 @@ import {
 	moveWaits,
 	openUntil,
 	unanswered,
-	withoutOwnDelete,
-	withoutTransfer,
-	withTransfer
+	withoutOwnDelete
 } from "./unanswered.ts";
+import { claimStale, withoutTransfer, withTransfer } from "./moves.ts";
 
 /**
  * A refusal the scrub dispatcher produced. `scrub` carries the audit context (design #291
@@ -9274,18 +9273,6 @@ export class ScrubService implements ScrubVerbs {
 	}
 
 	/**
-	 * A claim older than this is stale: its holder is dead. An in-flight call is bounded by
-	 * the seam's request timeouts (default 10s per request) plus the pacer's spacing, so
-	 * ten minutes is far beyond anything alive; a crash or a non-refundable error leaves
-	 * the claim behind, and without a takeover the walk would refuse for good.
-	 */
-	private static readonly CLAIM_STALE_MS = 10 * 60_000;
-
-	private claimStale(claim: NonNullable<ChainRecord["claim"]>): boolean {
-		return Date.parse(claim.at) <= this.now() - ScrubService.CLAIM_STALE_MS;
-	}
-
-	/**
 	 * The number-consuming actions' spend (design #291 §4c, B3): under the mutex, re-check
 	 * the phase, the entry and `nextNumber`, spend the budget, and CLAIM the expected
 	 * number — an in-flight marker on the chain. The claim is cleared on the record or the
@@ -9316,7 +9303,7 @@ export class ScrubService implements ScrubVerbs {
 				sectionContext
 			);
 			const held = scope2.chain.claim;
-			if (held && !(this.claimStale(held) && held.number === expectedNumber))
+			if (held && !(claimStale(held, this.now()) && held.number === expectedNumber))
 				throw new ScrubRefusal(
 					`number ${held.number} is already claimed by a ${held.intent} call that is still running — one number-consuming call at a time; if the holder is gone for good, root clears it with "sudo gh-broker scrub resolve ${scope2.chain.oldName} claim"`,
 					{ scrub: sectionContext }
@@ -9497,7 +9484,7 @@ export class ScrubService implements ScrubVerbs {
 		// A move of this number with no answer holds the number: the issue can still arrive and take it.
 		const waits = moveWaits(chain, expectedNumber - chain.offset, this.now(), "Nothing was spent.");
 		const held = chain.claim;
-		if (held && held.number === expectedNumber && !this.claimStale(held))
+		if (held && held.number === expectedNumber && !claimStale(held, this.now()))
 			throw new ScrubRefusal(
 				waits ??
 					`number ${expectedNumber} is claimed by an in-flight ${held.intent} call — its outcome is not settled yet; retry once it finishes, or root clears it with "sudo gh-broker scrub resolve ${chain.oldName} claim"`,
