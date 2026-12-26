@@ -25,7 +25,9 @@ import { join } from "node:path";
 import { withLock } from "../src/lock.ts";
 
 /** Each runs once, at the next such call. */
-const on = vi.hoisted(() => ({}) as Partial<Record<"beforeRename" | "afterRename" | "afterSymlink", () => void>>);
+const on = vi.hoisted(() => ({}) as Partial<Record<"beforeRename" | "afterRename" | "afterSymlink" | "beforeList", () => void>>);
+/** How many of the next folder listings fail, as with too many open files. */
+const faults = vi.hoisted(() => ({ list: 0 }));
 vi.mock("node:fs", async (original) => {
 	const fs = await original<typeof import("node:fs")>();
 	const run = (step: keyof typeof on): void => {
@@ -39,6 +41,14 @@ vi.mock("node:fs", async (original) => {
 			run("beforeRename");
 			fs.renameSync(from, to);
 			run("afterRename");
+		},
+		readdirSync: (folder: string) => {
+			run("beforeList");
+			if (faults.list > 0) {
+				faults.list--;
+				throw Object.assign(new Error("too many open files"), { code: "EMFILE" });
+			}
+			return fs.readdirSync(folder);
 		},
 		symlinkSync: (target: string, file: string) => {
 			fs.symlinkSync(target, file);
@@ -65,6 +75,8 @@ beforeEach(() => {
 	delete on.beforeRename;
 	delete on.afterRename;
 	delete on.afterSymlink;
+	delete on.beforeList;
+	faults.list = 0;
 });
 
 const dead = (): string =>
@@ -161,6 +173,51 @@ describe("a live lock moved aside", () => {
 		} finally {
 			chmodSync(dir, 0o700);
 		}
+	});
+});
+
+describe("a listing of the folder", () => {
+	it("comes before the check of the own lock, so one taken away meanwhile is noticed", () => {
+		on.beforeList = () => rmSync(lock);
+		expect(withLock(path, 0, () => targets().length)).toEqual({ busy: false, value: 1 });
+	});
+
+	it("names the moved-aside lock as the lock file when that is the holder's", () => {
+		plant(`${LIVE}:a`, `${lock}.stale-one`);
+		expect(withLock(path, 0, () => 1)).toEqual({ busy: true, holder: LIVE, lockFile: `${lock}.stale-one` });
+	});
+
+	it("that fails is tried again, and then finds the holder", () => {
+		plant(`${LIVE}:a`, `${lock}.stale-one`);
+		faults.list = 1;
+		const work = vi.fn();
+		expect(withLock(path, 40, work)).toMatchObject({ busy: true, holder: LIVE });
+		expect(work).not.toHaveBeenCalled();
+	});
+
+	it("that keeps failing answers busy, and leaves no lock behind", () => {
+		faults.list = 1_000_000;
+		const work = vi.fn();
+		const r = withLock(path, 40, work);
+		faults.list = 0;
+		expect(r).toEqual({ busy: true, holder: undefined, lockFile: lock });
+		expect(work).not.toHaveBeenCalled();
+		expect(targets()).toEqual([]);
+	});
+
+	it("that fails once doesn't stop a free lock", () => {
+		faults.list = 1;
+		expect(withLock(path, 40, (l) => l.held)).toEqual({ busy: false, value: true });
+		expect(targets()).toEqual([]);
+	});
+
+	it("that fails while letting go is tried again, so the moved lock is removed", () => {
+		withLock(path, 0, () => {
+			renameSync(lock, `${lock}.stale-one`);
+			faults.list = 1;
+		});
+		faults.list = 0;
+		expect(targets()).toEqual([]);
 	});
 });
 
