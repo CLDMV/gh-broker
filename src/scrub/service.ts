@@ -4430,6 +4430,40 @@ export class ScrubService implements ScrubVerbs {
 		}
 	}
 
+	/**
+	 * Save what a counted call read from GitHub, while it has changed nothing there, or give its op back. `section` writes
+	 * last, so when it throws nothing of it is saved. `done` ends a refusal of the scope, `untouched` says what stays.
+	 */
+	private async saveOrRefund(
+		start: StartScope & { session: SessionRecord },
+		caller: Caller,
+		context: ScrubAudit,
+		spent: SessionRecord,
+		budget: string,
+		texts: { done: string; untouched: string },
+		section: (state: ScrubState, found: { scrub: ScrubRecord; chain: ChainRecord }) => void
+	): Promise<void> {
+		let busy = false;
+		const saving = this.store.run(() => {
+			// Not `mustRead`: its refusal would keep the op counted.
+			const read = this.store.read();
+			if (!read.ok) {
+				busy = read.busy !== undefined;
+				throw new Error(unusableState(read, "unsent"));
+			}
+			// A halted chain gets nothing back until root settles it.
+			const live = this.startedChain(read.state, start)?.chain;
+			const kept = live && this.isHalted(live) ? " The op stays counted." : "";
+			section(read.state, this.resolveStartedScope(read.state, caller, context.action, start, `${texts.done}${kept}`));
+		});
+		await saving.catch(async (err) => {
+			if (err instanceof ScrubRefusal) throw err;
+			const refund = await this.refundBudget(start, spent, budget);
+			const again = busy && refund === "the op is refunded" ? "; try again" : "";
+			throw new ScrubRefusal(`${errMessage(err)} — ${texts.untouched}, and ${refund}${again}`, { scrub: context });
+		});
+	}
+
 	/** Refund one op of `budget` (a short section): the response proved nothing was written. */
 	private refundBudget(start: StartScope, session: SessionRecord, budget: string): Promise<string> {
 		return this.savingAfter((state) => {
@@ -5100,9 +5134,9 @@ export class ScrubService implements ScrubVerbs {
 			});
 		}
 		let accessGranting: Record<string, number> | undefined;
-		await this.store.run(() => {
-			const state = this.mustRead();
-			const scope2 = this.resolveStartedScope(state, caller, action, scope, "The snapshot was read; nothing was changed on GitHub.");
+		const stays = scope.chain.snapshot === null ? "the chain still has no snapshot" : "the earlier snapshot still counts";
+		const texts = { done: "The snapshot was read; nothing was changed on GitHub.", untouched: `GitHub was only read and ${stays}` };
+		await this.saveOrRefund(scope, caller, context, scope.session, "snapshot", texts, (state, scope2) => {
 			const open = scope2.chain.snapshot;
 			// The retake writes kinds back per key; the record stays the snapshot's own type.
 			const kinds: Record<string, unknown> = { ...read.kinds };
@@ -9404,41 +9438,32 @@ export class ScrubService implements ScrubVerbs {
 		}
 		// The archive write runs under the store mutex, so two holding_deletes of one chain
 		// cannot interleave their file writes.
-		let busy = false;
-		const saving = this.store.run(() => {
-			// Not `mustRead`: its refusal would keep the op counted, and nothing has been deleted yet.
-			const read = this.store.read();
-			if (!read.ok) {
-				busy = read.busy !== undefined;
-				throw new Error(unusableState(read, "unsent"));
+		await this.saveOrRefund(
+			scope,
+			caller,
+			context,
+			spentSession,
+			"holdingDeletes",
+			{ done: "The original was read; nothing was deleted.", untouched: "the original issue was not touched" },
+			() => {
+				this.store.appendArchive(
+					scope.chain.oldName,
+					{
+						originalNumber: record.originalNumber,
+						nodeId: node,
+						title: original.title,
+						body: original.body,
+						state: original.state,
+						createdAt: original.createdAt,
+						closedAt: original.closedAt,
+						labels: original.labels,
+						comments: original.comments,
+						archivedAt: iso(this.now())
+					},
+					{ scrubId: scope.scrub.scrubId, oldId: scope.chain.oldId }
+				);
 			}
-			// A halted chain gets nothing back until root settles it.
-			const live = this.startedChain(read.state, scope)?.chain;
-			const kept = live && this.isHalted(live) ? " The op stays counted." : "";
-			this.resolveStartedScope(read.state, caller, action, scope, `The original was read; nothing was deleted.${kept}`);
-			this.store.appendArchive(
-				scope.chain.oldName,
-				{
-					originalNumber: record.originalNumber,
-					nodeId: node,
-					title: original.title,
-					body: original.body,
-					state: original.state,
-					createdAt: original.createdAt,
-					closedAt: original.closedAt,
-					labels: original.labels,
-					comments: original.comments,
-					archivedAt: iso(this.now())
-				},
-				{ scrubId: scope.scrub.scrubId, oldId: scope.chain.oldId }
-			);
-		});
-		await saving.catch(async (err) => {
-			if (err instanceof ScrubRefusal) throw err;
-			const refund = await this.refundBudget(scope, spentSession, "holdingDeletes");
-			const again = busy && refund === "the op is refunded" ? "; try again" : "";
-			throw new ScrubRefusal(`${errMessage(err)} — the original issue was not touched, and ${refund}${again}`, { scrub: context });
-		});
+		);
 		// The crash point: the archive is written, the delete has not run.
 		await crashPoint("holding-archived");
 		await this.pacer.acquire();
