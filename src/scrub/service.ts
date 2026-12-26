@@ -376,13 +376,40 @@ function actionsWaived(chain: ChainRecord): boolean {
 const ACCESS_KINDS = ["meta", "features", "merge", "custom_properties", "variables", "environments", "webhooks", "collaborators", "teams"];
 
 /** The snapshot environments that have protection rules: access control, which only root may leave unapplied. */
-function protectedEnvironments(chain: ChainRecord): string[] {
+function protectedEnvironments(chain: Pick<ChainRecord, "snapshot">): string[] {
 	return snapshotRows("environments", chain.snapshot?.kinds.environments)
 		.filter((e) => {
 			const rules = asRecord(e.detail)?.protection_rules;
 			return Array.isArray(rules) && rules.length > 0;
 		})
 		.map((e) => String(e.name ?? ""));
+}
+
+/** The protected environments of a repo that was public: GitHub ignores or refuses their protection in a private
+ * repo on most plans, so they wait until the recreated repo is public (#397). */
+function waitingEnvironments(chain: Pick<ChainRecord, "snapshot">): string[] {
+	return asRecord(chain.snapshot?.kinds.meta)?.private === false ? protectedEnvironments(chain) : [];
+}
+
+/** What a person has to do for environments that wait. */
+const waitingLine = (fullName: string, names: string[]): string =>
+	`environment(s) ${names.join(", ")} on ${fullName} wait until the repo is public: GitHub ignores or refuses their protection in a private repo on most plans. Once the cleaned code is pushed and the other settings are back, make the repo public: https://github.com/${fullName}/settings. Then have the agent run settings_restore for environments again.`;
+
+/** Why `actions` stays off over the snapshot's protected environments, or undefined. `hidden`: the repo was public and
+ * is private now, so GitHub ignores the protection also where it was restored. */
+function environmentsRefusal(chain: ChainRecord, hidden: boolean): string | undefined {
+	const applied = new Set(chain.restoreKinds.environments ?? []);
+	// Only a ROOT waive satisfies the gate for a protected environment: the agent's waive cannot waive access
+	// control away (round-5 item 1).
+	const waivedByRoot = new Set((chain.waivedItems.environments ?? []).filter((w) => w.by === "root").map((w) => w.item));
+	const blocked = protectedEnvironments(chain).filter((n) => n && !waivedByRoot.has(n) && (hidden || !applied.has(n)));
+	if (blocked.length === 0) return undefined;
+	if (blocked.every((n) => applied.has(n)))
+		return `settings_restore actions is refused while the repo is private: GitHub ignores the protection of ${blocked.join(", ")}. Make the repo public again.`;
+	const refusal = `settings_restore actions is refused while snapshot environment(s) with protection rules are neither applied nor root-waived: ${blocked.join(", ")} — have root waive with "sudo gh-broker scrub waive <chain> environments <name> --reason <text>"`;
+	return hidden
+		? `${refusal}. Make the repo public and restore environments again. If it is to stay private, first remove these environments from the workflows, then have root waive them: a workflow that names a missing environment creates it without protection.`
+		: refusal;
 }
 
 const actionsSettings = (fullName: string): string => `https://github.com/${fullName}/settings/actions`;
@@ -1895,7 +1922,7 @@ export class ScrubService implements ScrubVerbs {
 		for (const release of held.splice(0)) release();
 		await this.sleep(Math.max(0, claimed.createdAt - this.now()));
 		return {
-			result: reserveResult({ reservation: claimed.reservation, identity: claimed.identity }),
+			result: reserveResult({ reservation: claimed.reservation, identity: claimed.identity, waits: (id) => this.waitsFor(id) }),
 			audit: claimed.audit
 		};
 	}
@@ -2366,7 +2393,8 @@ export class ScrubService implements ScrubVerbs {
 		const result = reserveResult({
 			reservation: claimed.reservation,
 			identity: { id: claimed.reservation.repoId, fullName: claimed.reservation.owner + "/" + claimed.reservation.repo },
-			grantSeconds: this.limits.batchGrantSeconds
+			grantSeconds: this.limits.batchGrantSeconds,
+			waits: (id) => this.waitsFor(id)
 		});
 		if (claimed.idle.length > 0)
 			result.detail.note = `no live session at ${claimed.idle.join(", ")}. After batch_approve, open a continuation session there before the draw: a draw without a live session drops the item and halts the chain`;
@@ -4447,6 +4475,23 @@ export class ScrubService implements ScrubVerbs {
 		return chains.find((c) => this.isLiveChain(c) && match(c));
 	}
 
+	/** The environments of the repo's live chain that will wait for the recreated repo to be public, for the delete's
+	 * reserve. A snapshot that can't be read names none: the restore refuses it. */
+	private waitsFor(repoId: number): string[] {
+		const read = this.store.read();
+		if (!read.ok) return [];
+		for (const scrub of Object.values(read.state.scrubs)) {
+			const chain = this.findUnfinishedChain(scrub.chains, (c) => c.oldId === repoId);
+			if (!chain) continue;
+			try {
+				return waitingEnvironments(chain);
+			} catch {
+				return [];
+			}
+		}
+		return [];
+	}
+
 	/** The refusal for an approved ack list that no longer names every package with provenance. */
 	private ackShortText(fullName: string, leftOut: string[], haltedAt?: string): string {
 		return `${fullName}'s ack list leaves out ${leftOut.join(", ")} — provenance appeared where the reserve rendered none. ${ackWayOn("a new", haltedAt)}.`;
@@ -4944,13 +4989,14 @@ export class ScrubService implements ScrubVerbs {
 		};
 		const customRoles = this.customRolesLine(snapshot);
 		if (customRoles) this.manualLine(scrubId, chain.oldName, customRoles);
-		for (const line of this.manualItemsLines(snapshot, chain.npmProvenance === true)) this.manualLine(scrubId, chain.oldName, line);
+		for (const line of this.manualItemsLines(snapshot, chain.npmProvenance === true, chain.oldName))
+			this.manualLine(scrubId, chain.oldName, line);
 		return snapshot;
 	}
 
 	/** The manual.md items the restore never performs (design §4c, Manual): written when
 	 * the snapshot is taken, so the human checklist exists from the start. */
-	private manualItemsLines(snapshot: ChainSnapshot, npmProvenance: boolean): string[] {
+	private manualItemsLines(snapshot: ChainSnapshot, npmProvenance: boolean, fullName: string): string[] {
 		const hooks = isRecordArray(snapshot.kinds.webhooks) ? snapshot.kinds.webhooks.filter(hasSecret).length : 0;
 		const lines = [
 			"repo, environment and Dependabot secret VALUES are never restored — re-enter them by hand",
@@ -4967,6 +5013,8 @@ export class ScrubService implements ScrubVerbs {
 		if (npmProvenance) lines.push("the repo has npm provenance — check the npm Trusted Publisher registration by hand");
 		const urlless = this.urllessWebhooksLine(snapshot);
 		if (urlless) lines.push(urlless);
+		const waiting = waitingEnvironments({ snapshot });
+		if (waiting.length > 0) lines.push(waitingLine(fullName, waiting));
 		return lines;
 	}
 
@@ -7258,6 +7306,10 @@ export class ScrubService implements ScrubVerbs {
 		this.requireToken(scope, tokenHash, context);
 		this.requireCreateDone(scope, context);
 		this.requireReadableSnapshot(scope.chain, context);
+		const requireEnvironments = (hidden: boolean): void => {
+			const why = environmentsRefusal(scope.chain, hidden);
+			if (why !== undefined) throw new ScrubRefusal(why, { scrub: context });
+		};
 		const phase = scope.chain.phase;
 		const later = kinds.filter((k) => k !== "labels" && k !== "milestones" && k !== "actions");
 		if (phase === "created") {
@@ -7273,18 +7325,8 @@ export class ScrubService implements ScrubVerbs {
 			// Environments must never end up less protected than the snapshot: Actions goes
 			// back on only when every snapshot environment WITH protection rules is applied
 			// or root-waived (design §4c — the agent's waive cannot reach a protected env).
-			if (kinds.includes("actions")) {
-				const appliedEnvs = new Set(scope.chain.restoreKinds.environments ?? []);
-				// Only a ROOT waive satisfies the gate for a protected environment: the
-				// agent's waive cannot waive access control away (round-5 item 1).
-				const waivedEnvs = new Set((scope.chain.waivedItems.environments ?? []).filter((w) => w.by === "root").map((w) => w.item));
-				const blocked = protectedEnvironments(scope.chain).filter((n) => n && !appliedEnvs.has(n) && !waivedEnvs.has(n));
-				if (blocked.length > 0)
-					throw new ScrubRefusal(
-						`settings_restore actions is refused while snapshot environment(s) with protection rules are neither applied nor root-waived: ${blocked.join(", ")} — have root waive with "sudo gh-broker scrub waive <chain> environments <name> --reason <text>"`,
-						{ scrub: context }
-					);
-			}
+			// For a repo that was public this waits for the read of the live repo below.
+			if (kinds.includes("actions") && waitingEnvironments(scope.chain).length === 0) requireEnvironments(false);
 		} else {
 			this.requirePhase("settings_restore", scope.chain, context);
 		}
@@ -7312,6 +7354,8 @@ export class ScrubService implements ScrubVerbs {
 			throw new ScrubRefusal(`the repo at ${scope.chain.oldName} is not the chain's recorded new id ${scope.chain.newId}`, {
 				scrub: context
 			});
+		const waiting = live.private === true ? waitingEnvironments(scope.chain) : [];
+		if (kinds.includes("actions") && waitingEnvironments(scope.chain).length > 0) requireEnvironments(waiting.length > 0);
 		const spentSession = await this.spendInAction(scope, caller, action, context, tokenHash, "settings", (chain, at, suffix) => {
 			this.requirePhase(action, chain, at, suffix);
 			requireNotWaived(chain, at);
@@ -7332,7 +7376,7 @@ export class ScrubService implements ScrubVerbs {
 					if (await this.restoreActions(scope.chain, failed[kind])) applied[kind].push("actions");
 					continue;
 				}
-				await this.restoreKind(scope.chain, kind, applied[kind], failed[kind], context, notes);
+				await this.restoreKind(scope.chain, kind, applied[kind], failed[kind], context, notes, waiting);
 			}
 		} catch (err) {
 			// The refund is only for a proven no-write (design §3, Q6); a 5xx or a timeout
@@ -7438,7 +7482,8 @@ export class ScrubService implements ScrubVerbs {
 				const again = known.some(same);
 				// The newest try goes last, also when it failed as an earlier one did.
 				known = [...known.filter((k) => !same(k) && (k.item !== f.item || k.kind !== "read")), f];
-				if (again) continue;
+				// A waiting environment has its own line, written by the restore.
+				if (again || f.kind === "protected-env") continue;
 				const seen = { ...chain, restoreFailures: { ...restoreFailures, [kind]: known } };
 				const next =
 					f.item === "actions:off"
@@ -7502,7 +7547,8 @@ export class ScrubService implements ScrubVerbs {
 		applied: string[],
 		failed: RestoreFailure[],
 		context: ScrubAudit,
-		notes: string[]
+		notes: string[],
+		waiting: string[]
 	): Promise<void> {
 		const kinds = chain.snapshot?.kinds ?? {};
 		// Every failed item is RECORDED (finding: a default_branch 422, a label/milestone
@@ -7727,6 +7773,13 @@ export class ScrubService implements ScrubVerbs {
 						parts.push({ item: `${name}/policy/${pattern}`, send: () => this.gh.createDeploymentBranchPolicy(chain.oldName, name, body) });
 				}
 				const left = parts.filter((p) => !done.has(p.item));
+				if (waiting.includes(name)) {
+					// Nothing is sent: an accepted request would prove nothing while the repo is private.
+					const waived = new Set((chain.waivedItems.environments ?? []).map((w) => w.item));
+					for (const item of [name, ...left.map((p) => p.item)])
+						if (!done.has(item) && !waived.has(item)) failed.push({ item, status: 0, kind: "protected-env" });
+					continue;
+				}
 				// A waived environment is left alone: sending it again could undo what was added by hand.
 				if (!(chain.waivedItems.environments ?? []).some((w) => w.item === name)) {
 					await this.pacer.acquire();
@@ -7759,6 +7812,12 @@ export class ScrubService implements ScrubVerbs {
 						recordFailure(item, err);
 					}
 				}
+			}
+			const held = waiting.filter((n) => failed.some((f) => f.item === n || f.item.startsWith(`${n}/`)));
+			if (held.length > 0) {
+				const line = waitingLine(chain.oldName, held);
+				this.manualLine(context.scrubId ?? "", chain.oldName, line);
+				notes.push(line);
 			}
 			return;
 		}
