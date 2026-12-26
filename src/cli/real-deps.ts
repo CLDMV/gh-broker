@@ -309,6 +309,7 @@ export function realDeps(): CliDeps {
 		issueNodeById: async (nodeId) => (await scrubGithubForRoot()).issueNodeById(nodeId),
 		issueOrigin: async (nodeId) => (await scrubGithubForRoot()).issueOrigin(nodeId),
 		holdingIssuesAt: async (repoId, createdAt) => (await scrubGithubForRoot()).issuesAt(holdingRepo(), repoId, createdAt),
+		repoIssuesAt: async (fullName, repoId, createdAt) => (await scrubGithubForRoot()).issuesAt(fullName, repoId, createdAt),
 		ownerListHas: async (fullName, id, ownerType) =>
 			(await import("../scrub/service.ts")).walkTwice(await scrubGithubForRoot(), fullName.split("/")[0]!, id, ownerType),
 		actionsEnabled: async (fullName) => (await scrubGithubForRoot()).actionsEnabled(fullName),

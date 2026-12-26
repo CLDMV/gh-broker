@@ -37,7 +37,10 @@ import { dirname, join } from "node:path";
 import {
 	closeOpenSessions,
 	issuesInHolding,
+	mayBeOf,
+	nodesOf,
 	pendingAt,
+	rivalChains,
 	retireWay,
 	recordedNodes,
 	strandedChain,
@@ -90,8 +93,9 @@ const COMMAND_FORMS: Record<string, { words: number; values: string[]; switches:
 	resolve: {
 		words: 2,
 		values: ["--adopted", "--reason"],
-		switches: ["--not-transferred"],
-		usage: "resolve <chain> <record> --adopted <node id> [--reason <text>] | --not-transferred   (or: resolve <chain> claim)",
+		switches: ["--not-transferred", "--gone"],
+		usage:
+			"resolve <chain> <record> --adopted <node id> [--reason <text>] | --gone --reason <text> | --not-transferred   (or: resolve <chain> claim)",
 		summary: "Settle a pending transfer record; `resolve <chain> claim` clears a wedging claim."
 	},
 	waive: {
@@ -253,12 +257,7 @@ async function resume(rest: string[], config: ConfigLayer, d: ScrubDeps): Promis
 	const why = afterSquat ? restartRefusal(chain) : undefined;
 	let startOver = false;
 	if (afterSquat && chain.newId !== null && !there && why === undefined) {
-		// GitHub answers 404 for a repo the token can't see too: the owner's list has to lack it as well.
-		const listed = await d.ownerListHas(chain.oldName, chain.newId, chain.ownerType);
-		if (listed.present || !listed.complete)
-			throw new Error(
-				`${chain.oldName} answers 404, but the recreated repo (id ${chain.newId}) ${listed.present ? "is still in the owner's repo list" : "could not be shown gone: the owner's repo list changed between two reads"} — nothing is started over`
-			);
+		await requireOffOwnerList(d, chain, chain.newId, "nothing is started over");
 		there = await d.identity(chain.oldName); // last before the save: the name is still free
 		startOver = !there;
 	}
@@ -380,15 +379,18 @@ async function resolve(rest: string[], config: ConfigLayer, d: ScrubDeps): Promi
 	const [chainName, record] = args.words;
 	const adopted = args.values["--adopted"];
 	const notTransferred = args.switches.has("--not-transferred");
-	if (!chainName || !record || (record !== "claim" && !adopted && !notTransferred))
+	const gone = args.switches.has("--gone");
+	const outcomes = [adopted !== undefined, notTransferred, gone].filter(Boolean).length;
+	if (!chainName || !record || (record !== "claim" && outcomes === 0))
 		throw new Error(
-			"name the chain and the record, and one outcome: sudo gh-broker scrub resolve <chain> <record> --adopted <node id> | --not-transferred (or `resolve <chain> claim` to clear a wedging claim)"
+			"name the chain and the record, and one outcome: sudo gh-broker scrub resolve <chain> <record> --adopted <node id> [--reason <text>] | --gone --reason <text> | --not-transferred (or `resolve <chain> claim` to clear a wedging claim)"
 		);
-	if (adopted && notTransferred) throw new Error("give one outcome: --adopted <node id> or --not-transferred");
+	if (outcomes > 1) throw new Error("give one outcome: --adopted <node id>, --gone or --not-transferred");
 	const reason = args.values["--reason"];
-	if (record === "claim" && (adopted || notTransferred || reason !== undefined))
-		throw new Error("`resolve <chain> claim` clears a claim and takes no outcome flag: drop --adopted / --not-transferred");
+	if (record === "claim" && (outcomes > 0 || reason !== undefined))
+		throw new Error("`resolve <chain> claim` clears a claim and takes no outcome flag: drop --adopted / --gone / --not-transferred");
 	if (notTransferred && reason !== undefined) throw new Error("--not-transferred takes no --reason: GitHub has to show it");
+	if (gone && reason === undefined) throw new Error('--gone needs --reason "<why it is lost>"');
 	if (reason !== undefined && reason.length > ROOT_REASON_MAX)
 		throw new Error(`a reason is at most ${ROOT_REASON_MAX} characters (this one has ${reason.length})`);
 	const read = unfinishedChain(config, d, chainName);
@@ -408,6 +410,7 @@ async function resolve(rest: string[], config: ConfigLayer, d: ScrubDeps): Promi
 		d.log(`cleared the claim on #${chain.claim.number} at ${chainName}.`);
 		return 0;
 	}
+	if (gone && reason !== undefined) return resolveGone(config, d, read, record, reason);
 	const key = `pending:${record}`;
 	const pending = chain.movedOut[key];
 	if (!pending) throw new Error(`no pending transfer record "pending:${record}" at ${chainName}`);
@@ -466,6 +469,38 @@ function saveRootRecord(config: ConfigLayer, d: ScrubDeps, read: ChainRead, afte
 	const now = effectiveNow(read.state, d.now());
 	const next = withoutDeleteApprovals(withChain(read, after), read.chain, now, cooldownMs(config, now));
 	saveWithLine(d, config, read.path, next, read.seen, line);
+}
+
+/** `resolve --gone --reason`: the issue is found nowhere GitHub can show it, and root says it is lost. */
+async function resolveGone(config: ConfigLayer, d: ScrubDeps, read: ChainRead, record: string, reason: string): Promise<number> {
+	const { chain, state } = read;
+	const entry = chain.movedOut[record];
+	const unsettled = chain.movedOut[`pending:${record}`];
+	// A move that got no answer may still arrive, so "not found" proves nothing about it.
+	if (unsettled)
+		refuse(
+			`the transfer of issue #${unsettled.originalNumber} was sent and got no answer, so it can still arrive; settle it with --adopted <node id> or --not-transferred`,
+			retireWay(chain)
+		);
+	if (!entry || (entry.resolution !== "in-holding" && entry.resolution !== "rebuilt-pending"))
+		return refuse(`there is no record of issue node ${record} in the holding repo at ${chain.oldName}`);
+	const number = entry.originalNumber;
+	if (chain.retry?.includes(record))
+		refuse(`issue #${number} was sent back by abort and got no answer, so it can still arrive; run abort again`, retireWay(chain));
+	await proveGone(d, config, state, read, record, entry);
+	const movedOut = { ...chain.movedOut };
+	const lost = [...(chain.lost ?? []), { number, node: record, at: new Date(d.now()).toISOString(), reason }];
+	let after: ChainRecord = { ...chain, movedOut, lost };
+	if (entry.resolution === "rebuilt-pending") movedOut[record] = { ...entry, resolution: "rebuilt" };
+	else {
+		// The number is free: the walk gives it a placeholder.
+		delete movedOut[record];
+		const claimed = chain.claim?.intent === "transfer-back" && chain.claim.number - chain.offset === number;
+		after = { ...after, maxNumber: Math.max(chain.maxNumber, number), claim: claimed ? null : chain.claim };
+	}
+	saveRootRecord(config, d, read, advance(after), `${chain.oldName}: issue #${number} is recorded as lost by root: ${reason}`);
+	d.log(`recorded issue #${number} at ${chain.oldName} as lost.`);
+	return 0;
 }
 
 /** An issue of a listing, as a link with what is known about where it came from. */
@@ -574,6 +609,95 @@ async function proveAdopted(
 		unsure(`node ${adopted} is not among the holding repo's issues of that second${other}`, "");
 	}
 	return found;
+}
+
+/**
+ * Refuses `--gone` unless both places the issue can be are read now and show that it is missing: its node, then the
+ * holding repo and the chain's repo for the issues of its second. A hidden source, or an issue somewhere else, is not
+ * gone.
+ */
+async function proveGone(
+	d: ScrubDeps,
+	config: ConfigLayer,
+	state: ScrubState,
+	read: ChainRead,
+	record: string,
+	entry: PendingRecord
+): Promise<void> {
+	const { chain, scrub } = read;
+	const holdingId = (await readFor("read the holding repo", () => d.holdingRepoId())) ?? refuse("the holding repo does not resolve");
+	const node = await readFor(`read node ${record}`, () => d.issueNodeById(record));
+	if (node) {
+		const issue = `node ${record} is`;
+		if (node.repoDatabaseId === holdingId) refuse(`${issue} still issue #${node.number} in the holding repo, so it is not gone`);
+		if (node.repoDatabaseId === chain.oldId)
+			refuse(`${issue} issue #${node.number} in ${chain.oldName}: it is back, not gone. abort finds it there and records it`);
+		if (node.repoDatabaseId === chain.newId)
+			refuse(`${issue} issue #${node.number} in the recreated repo, so it is not gone`, retireWay(chain));
+		refuse(
+			`${issue} issue #${node.number} in another repo (id ${node.repoDatabaseId}), so it is not gone: transfer it into the holding repo on GitHub, then go on`
+		);
+	}
+	const createdAt =
+		entry.createdAt || refuse(`the record holds no creation time, so the issue can't be looked for under another id`, retireWay(chain));
+	const second = secondOf(createdAt, "the recorded creation time");
+	// Issues this scrub has on record are accounted for. An ended scrub's record can't explain one that is here.
+	const known = nodesOf(rivalChains(state, { scrub, chain }, "holding"));
+	const found = await couldBeElsewhere(d, config, chain, { holdingId, createdAt, known });
+	// The records of that second whose place isn't known, this one included.
+	let unplaced = 1;
+	for (const [key, other] of Object.entries(chain.movedOut)) {
+		if (key === record || !mayBeOf(other, second)) continue;
+		if (key.startsWith("pending:")) unplaced++;
+		else if (other.resolution === "in-holding" || other.resolution === "rebuilt-pending")
+			if (!(await readFor(`read node ${key}`, () => d.issueNodeById(key)))) unplaced++;
+	}
+	if (found.length >= unplaced)
+		refuse(`issue #${entry.originalNumber} may not be gone: of its second, ${found.join("; ")}`, retireWay(chain));
+}
+
+/** The issues of that second in the holding repo and in the chain's repo that no record accounts for and that the
+ * recorded issue could have become, each as a link. A repo that can't be read in full refuses. */
+async function couldBeElsewhere(
+	d: ScrubDeps,
+	config: ConfigLayer,
+	chain: ChainRecord,
+	{ holdingId, createdAt, known }: { holdingId: number; createdAt: string; known: ReadonlySet<string> }
+): Promise<string[]> {
+	const listed = await readFor("list the holding issues of that second", () => d.holdingIssuesAt(holdingId, createdAt));
+	const found = couldBeFrom(listed, chain.oldId, known).map((i) => candidate(config.scrub?.holdingRepo, i));
+	const repoId = await repoToSearch(d, chain);
+	if (repoId === undefined) return found;
+	let there: ListedIssue[] = [];
+	try {
+		there = await d.repoIssuesAt(chain.oldName, repoId, createdAt);
+	} catch (err) {
+		const unconfirmed = chain.delete.attempted !== null && chain.delete.confirmed === null;
+		refuse(
+			`could not list the issues of ${chain.oldName} (${errMessage(err)})`,
+			unconfirmed ? `. The original's delete isn't confirmed. Reserve the delete first, which confirms it` : ""
+		);
+	}
+	return [...found, ...couldBeFrom(there, holdingId, known).map((i) => candidate(chain.oldName, i))];
+}
+
+/** The id of the chain's repo to search, the original or the recreated one, or undefined where neither exists. */
+async function repoToSearch(d: ScrubDeps, chain: ChainRecord): Promise<number | undefined> {
+	if (chain.delete.confirmed === null) return chain.oldId;
+	if (chain.newId === null) return undefined;
+	const there = await readFor(`read ${chain.oldName}`, () => d.identity(chain.oldName));
+	if (there?.id === chain.newId) return chain.newId;
+	await requireOffOwnerList(d, chain, chain.newId, "nothing was changed");
+	return undefined;
+}
+
+/** GitHub answers 404 for a repo the token can't see too: the owner's list has to lack it as well. */
+async function requireOffOwnerList(d: ScrubDeps, chain: ChainRecord, id: number, consequence: string): Promise<void> {
+	const listed = await d.ownerListHas(chain.oldName, id, chain.ownerType);
+	if (listed.present || !listed.complete)
+		throw new Error(
+			`${chain.oldName} answers 404, but the recreated repo (id ${id}) ${listed.present ? "is still in the owner's repo list" : "could not be shown gone: the owner's repo list changed between two reads"} — ${consequence}`
+		);
 }
 
 /** `resolve --not-transferred`: the source node (the record's key) must still be the recorded issue of the old repo. */
@@ -1067,6 +1191,8 @@ export interface ScrubDeps {
 	issueNodeById: ScrubGithub["issueNodeById"];
 	issueOrigin: ScrubGithub["issueOrigin"];
 	holdingIssuesAt: (holdingId: number, createdAt: string) => Promise<ListedIssue[]>;
+	/** The issues of `fullName`, repo id `repoId`, created in that second. */
+	repoIssuesAt: (fullName: string, repoId: number, createdAt: string) => Promise<ListedIssue[]>;
 	/** Whether Actions is on for the repo — waive asks before it waives `actions`. */
 	actionsEnabled: (fullName: string) => Promise<boolean>;
 }
