@@ -386,13 +386,13 @@ export function grantLive(grant: { revoked?: string; expiresAt: string }, nowMs:
 	return Date.parse(grant.expiresAt) > nowMs;
 }
 
-/** The batch reserve result's first lines (design §3c, the user's view): the step, the
- * count and the instruction first, then every repo line, then the end marker. */
 /** What a delete's approval says about npm provenance (#378): only the root package is looked up. */
 const rootProvenance = (attested: boolean | undefined, note: string | undefined): string =>
 	`root package's npm provenance: ${attested ? "attested" : "none"}${note ? ` [${note}]` : ""}`;
 const ROOT_ONLY = "Only the package in the root package.json was checked. Every other package this repo publishes has to be in npm_ack.";
 
+/** The batch reserve result's first lines (design §3c, the user's view): the step, the
+ * count and the instruction first, then every repo line, then the end marker. */
 export function batchResultLines(args: {
 	step: string;
 	items: Array<{ name: string; id: number }>;
