@@ -41,7 +41,7 @@ import { OtpRefusal, type Caller, type OtpAudit } from "../types.ts";
 import type { ScrubAudit, ScrubCallOutcome, ScrubVerbs } from "../router-core.ts";
 import type { ScrubDispatchEntry } from "../core/types.ts";
 import { SCRUB_ACTIONS, SCRUB_ACTION_ARG, SCRUB_ACTION_NAMES, SCRUB_BUDGETS, SCRUB_TOOL } from "../core/verbs/scrub/actions.ts";
-import type { ScrubStore } from "./store.ts";
+import { archiveNotice, type ScrubStore } from "./store.ts";
 import type { ScrubRepoIds } from "./setup.ts";
 import {
 	effectiveNow,
@@ -97,7 +97,7 @@ import {
 } from "./reservations.ts";
 import { PACKAGE_NAME_MAX } from "../core/verbs/npm-registry.ts";
 import { answerStatus, errMessage, errStatus, isRecord, isRecordArray } from "./narrow.ts";
-import { cleanHaltText, UPSTREAM_LIMIT } from "../escape-text.ts";
+import { cleanHaltText, sentence, UPSTREAM_LIMIT } from "../escape-text.ts";
 
 /**
  * A refusal the scrub dispatcher produced. `scrub` carries the audit context (design #291
@@ -2624,7 +2624,9 @@ export class ScrubService implements ScrubVerbs {
 				}
 				this.store.write({ ...state, grants, scrubs });
 			});
-			throw new ScrubRefusal(`${cleanHaltText(why, Infinity)} The grant is revoked; nothing was written upstream.`, { scrub: context });
+			throw new ScrubRefusal(`${sentence(cleanHaltText(why, Infinity))} The grant is revoked; nothing was written upstream.`, {
+				scrub: context
+			});
 		};
 		if (!identity) return await bucket3(`the repo at ${item.name} is gone (404) — the ground moved under the approval`, "batch-identity");
 		if (identity.id !== item.id)
@@ -2682,7 +2684,7 @@ export class ScrubService implements ScrubVerbs {
 				this.store.write({ ...state, grants, scrubs });
 			});
 			throw new ScrubRefusal(
-				`${cleanHaltText(why, Infinity)} The item is dropped and its chain is halted batch-refused; the rest of the batch carries on.`,
+				`${sentence(cleanHaltText(why, Infinity))} The item is dropped and its chain is halted batch-refused; the rest of the batch carries on.`,
 				{
 					scrub: context
 				}
@@ -3931,9 +3933,7 @@ export class ScrubService implements ScrubVerbs {
 							);
 						if (existing && existing.tokenHash !== r2.tokenHash)
 							refuseHere(`scrub ${r2.scrubId} already exists with a different scrub token`);
-						// maxNumber was read outside the mutex (phase A). NOTE: that read counts issues
-						// and PRs but not discussions (GraphQL-only) — the snapshot slice re-derives
-						// maxNumber at its first use and must not trust this stored value.
+						// maxNumber was read outside the mutex (phase A).
 						const openIdentity = identity;
 						if (!openIdentity) refuseHere("the repo could not be re-read at open");
 						if (maxNumber === undefined) refuseHere("the repo's highest issue number could not be read at open");
@@ -4974,7 +4974,7 @@ export class ScrubService implements ScrubVerbs {
 			console.error(`gh-broker: the reservation ${reservationId} could not be voided: ${errMessage(err)}`);
 			return false;
 		});
-		throw new ScrubRefusal(`${message}${voided ? " The reservation is voided." : ""}`, {
+		throw new ScrubRefusal(voided ? `${sentence(message)} The reservation is voided.` : message, {
 			scrub: context,
 			...(otpAudit ? { otp: otpAudit } : {})
 		});
@@ -4993,12 +4993,12 @@ export class ScrubService implements ScrubVerbs {
 				cooldownUntilMs: now + this.limits.cooldownSeconds * 1000
 			});
 		} catch (err) {
-			throw new ScrubRefusal(`${message} The reservation could not be voided (${errMessage(err)}).`, {
+			throw new ScrubRefusal(`${sentence(message)} The reservation could not be voided (${errMessage(err)}).`, {
 				scrub: context,
 				...(otpAudit ? { otp: otpAudit } : {})
 			});
 		}
-		throw new ScrubRefusal(`${message} The reservation is voided.`, { scrub: context, ...(otpAudit ? { otp: otpAudit } : {}) });
+		throw new ScrubRefusal(`${sentence(message)} The reservation is voided.`, { scrub: context, ...(otpAudit ? { otp: otpAudit } : {}) });
 	}
 
 	/**
@@ -7557,8 +7557,7 @@ export class ScrubService implements ScrubVerbs {
 		const reserved = new Set(chains.map((c) => c.oldName.toLowerCase()));
 		if (this.holdingRepoName) reserved.add(this.holdingRepoName.toLowerCase());
 		const chainFor = (name: string): string | undefined => chains.find((c) => c.oldName.toLowerCase() === name)?.oldName;
-		const refuse = (why: string): string =>
-			`scrub guard: ${why} (the scrub's unfinished chain(s): ${chains.map((c) => c.oldName).join(", ")})`;
+		const refuse = (why: string): string => `scrub guard: ${why} (a scrub is running on this broker)`;
 		const lower = (v: unknown): string | undefined => (typeof v === "string" && v.includes("/") ? v.toLowerCase() : undefined);
 		// create_repository: the target name is reserved for the whole cycle. Without an
 		// organization the repo lands in the CALLER's namespace (unresolvable from the args),
@@ -7617,7 +7616,7 @@ export class ScrubService implements ScrubVerbs {
 						// nothing else (a whole-org refusal would block unrelated writes).
 						continue;
 					}
-					return refuse(`the sub-issue id lookup failed against ${repo} — the write is refused (design #291 §4c)`);
+					return refuse(`the sub-issue id lookup failed — the write is refused (design #291 §4c)`);
 				}
 			}
 			return null;
@@ -8278,25 +8277,26 @@ export class ScrubService implements ScrubVerbs {
 					: "the onboarding dispatch is unbound (no run id returned) — dispatch it again",
 				{ scrub: context }
 			);
+		let archive: ReturnType<typeof archiveNotice>;
 		await this.store.run(() => {
 			const state = this.mustRead();
 			const scope2 = this.resolveStartedScope(state, caller, action, scope, "Nothing was changed on GitHub by this call.");
 			// The sessions close with the chain (round-3 item 3): a finished chain frees its
 			// share of the cap.
 			const at = iso(this.effectiveNow(state));
+			const done: ChainRecord = { ...scope2.chain, sessions: closeOpenSessions(scope2.chain, at), phase: "finished", finishedAt: at };
+			archive = archiveNotice(done);
 			this.manualLine(
 				scope.scrub.scrubId,
 				chain.oldName,
-				"the chain finished — verify passed, switching visibility back to public is a human step (manual)"
+				`the chain finished — verify passed, switching visibility back to public is a human step (manual). ${archive?.text ?? ""}`
 			);
-			this.writeChain(state, scope2.scrub.scrubId, {
-				...scope2.chain,
-				sessions: closeOpenSessions(scope2.chain, at),
-				phase: "finished",
-				finishedAt: at
-			});
+			this.writeChain(state, scope2.scrub.scrubId, done);
 		});
-		return { result: { finished: chain.oldName, phase: "finished" }, audit: { ...context, target: chain.oldName } };
+		return {
+			result: { finished: chain.oldName, phase: "finished", ...(archive ? { archive: { until: archive.until } } : {}) },
+			audit: { ...context, target: chain.oldName }
+		};
 	}
 
 	/** The snapshot's labels that the recreated repo lacks, created one paced call at a time. */
@@ -8543,7 +8543,7 @@ export class ScrubService implements ScrubVerbs {
 				this.revokeScrubGrants(scope2.scrub.scrubId, "halt");
 		});
 		throw new ScrubRefusal(
-			`${why} The chain is halted; the recovery is root's "sudo gh-broker scrub resume ${scope.chain.oldName} --accept-shift"`,
+			`${sentence(why)} The chain is halted; the recovery is root's "sudo gh-broker scrub resume ${scope.chain.oldName} --accept-shift"`,
 			{ scrub: context }
 		);
 	}
@@ -8579,7 +8579,7 @@ export class ScrubService implements ScrubVerbs {
 		intent: "transfer-back" | "rebuild" | "placeholder",
 		expectedNumber: number,
 		expectedNode: string | undefined
-	): Promise<boolean> {
+	): Promise<false | { nodeId: string }> {
 		const chain = scope.chain;
 		// The claim guard (design §4c, B3): while a FRESH claim holds this number, another
 		// in-flight call owns its outcome — this pre-check must not adopt it (the holder's
@@ -8614,7 +8614,7 @@ export class ScrubService implements ScrubVerbs {
 			);
 		}
 		const original = expectedNumber - chain.offset;
-		if (intent === "transfer-back" && expectedNode !== undefined && at.nodeId === expectedNode) return true; // the transfer landed: adopt
+		if (intent === "transfer-back" && expectedNode !== undefined && at.nodeId === expectedNode) return at; // the transfer landed: adopt
 		if (intent === "rebuild" || intent === "placeholder") {
 			// The adoption (design §4c, B3): the marker authenticates the content, never the
 			// issuer — a repo-writer squatter can paste a copied marker into their own issue
@@ -8628,7 +8628,7 @@ export class ScrubService implements ScrubVerbs {
 				ids !== undefined &&
 				at.author === ids.scrubLogin
 			)
-				return true; // our issue is already there: adopt
+				return at; // our issue is already there: adopt
 		}
 		return this.haltChain(
 			scope,
@@ -9069,10 +9069,10 @@ export class ScrubService implements ScrubVerbs {
 		await this.requireNewIdentity(scope, action, context);
 		// B3 first: the pre-check reads, adopts or halts — an adoption charges nothing and
 		// a halt spends nothing.
-		if (await this.preCheckNumber(scope, caller, action, context, tokenHash, "placeholder", scope.chain.nextNumber, undefined)) {
+		const there = await this.preCheckNumber(scope, caller, action, context, tokenHash, "placeholder", scope.chain.nextNumber, undefined);
+		if (there) {
 			const landed = scope.chain.nextNumber;
-			const at = await this.gh.issueAt(scope.chain.oldName, landed);
-			const nodeId = at && !at.gone ? at.nodeId : "";
+			const { nodeId } = there;
 			let phase: ChainPhase = "created";
 			await this.store.run(() => {
 				const state = this.mustRead();

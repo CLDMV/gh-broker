@@ -66,7 +66,7 @@ Commands:
   scrub retire <chain>       abandon a scrub cycle: the chain goes to aborted, the guard lifts
   scrub show-archive <chain> print the chain's issue archive
   scrub show-snapshot <chain>
-                             print the chain's settings snapshot (kinds only, no values)
+                             print the chain's settings snapshot, variable values and webhook URLs included
   scrub batch-revoke <grantId>
                              end one batch grant
   connect <socket>           stdio bridge to an agent socket (runs as the agent user; the MCP entry uses it)`;
