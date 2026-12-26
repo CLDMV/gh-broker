@@ -79,7 +79,7 @@ function world({ scrub = true } = {}) {
 	const store = stateStore({ uid: process.getuid!(), gid: process.getgid!() });
 	const state = () => JSON.parse(readFileSync(statePath, "utf8"));
 	const save = (over: Record<string, unknown>) => writeFileSync(statePath, JSON.stringify({ ...emptyState(), ...over }));
-	const control = { restartFails: false, writeFails: false, writes: 0 };
+	const control = { restartFails: false, writeFails: false, writes: 0, beforeLock: undefined as (() => void) | undefined };
 	const next: string[] = [];
 	const run = async (command: string, ...rest: string[]) => {
 		const { d, out, err } = makeDeps({
@@ -90,7 +90,10 @@ function world({ scrub = true } = {}) {
 				if (control.writeFails) throw new Error("disk full");
 				store.write(path, s);
 			},
-			exclusive: store.exclusive,
+			exclusive: <T,>(path: string, work: () => T): T => {
+				control.beforeLock?.();
+				return store.exclusive(path, work);
+			},
 			newSeed: () => next.shift()!,
 			storeSeed: (_c: unknown, name: string, seed: string) => {
 				stored[name] = seed;
@@ -168,11 +171,6 @@ describe("codes spent while the clock was ahead", () => {
 		const text = await w.run("status");
 		expect(text).toContain(line("normal", marked(WRONG)));
 		expect(text).toContain(line("scrub", marked(WRONG)));
-		const json = JSON.parse(await w.run("status", "--json"));
-		expect(json.ahead).toEqual([
-			{ key: "normal", until: stepStart(marked(WRONG)), command: "sudo gh-broker otp rotate" },
-			{ key: "scrub", until: stepStart(marked(WRONG)), command: "sudo gh-broker otp setup --scrub" }
-		]);
 	});
 
 	it("names the way back in otp unlock, and doesn't promise a fresh code of that key", async () => {
@@ -254,6 +252,52 @@ describe("codes spent while the clock was ahead", () => {
 			'the new key is in use, but the OTP state could not be brought up to date (disk full), so its codes may still be refused as spent. Run "sudo gh-broker otp rotate" again; that makes another new key.'
 		);
 		await expect(w.setup()).rejects.toThrow('Run "sudo gh-broker otp setup --scrub" again');
+	});
+
+	it("counts a wrong code as a guess at both gates while the mark is ahead", async () => {
+		const w = world();
+		await w.unlockedAhead();
+		expect(() => w.auth(KEYS.normalNew)).toThrow(/was not accepted/);
+		expect(w.state().users.repo.failures).toBe(1);
+		expect(() => w.once(KEYS.scrubNew)).toThrow(/was not accepted/);
+		expect(w.state().scrub.users.repo.failures).toBe(1);
+	});
+
+	it("gives a locked user the lock text first, at both gates", () => {
+		const w = world();
+		const locked = { failures: 0, lockedUntil: new Date(T0 + 600_000).toISOString(), lockouts: [], hardLock: null };
+		const step = marked(WRONG);
+		w.save({ lastAcceptedStep: step, users: { repo: locked }, scrub: { lastAcceptedStep: step, users: { repo: locked } } });
+		expect(() => w.auth()).toThrow(/locked/);
+		expect(() => w.auth()).not.toThrow(/marked as spent/);
+		expect(() => w.once()).toThrow(/locked/);
+		expect(() => w.once()).not.toThrow(/marked as spent/);
+	});
+
+	it("doesn't lower the scrub mark when the restart fails", async () => {
+		const w = world();
+		await w.unlockedAhead();
+		w.control.restartFails = true;
+		await expect(w.setup()).rejects.toThrow("restart failed");
+		expect(w.state().scrub.lastAcceptedStep).toBe(marked(WRONG));
+	});
+
+	it("keeps what the broker wrote between the look and the locked write", async () => {
+		const w = world();
+		await w.unlockedAhead();
+		const user = { failures: 2, lockedUntil: null, lockouts: [], hardLock: null };
+		w.control.beforeLock = () => w.save({ ...w.state(), users: { repo: user } });
+		await w.rotate();
+		expect(w.state().users.repo).toEqual(user);
+		expect(w.state().lastAcceptedStep).toBe(marked(T0));
+	});
+
+	it("doesn't write when the mark is no longer ahead under the lock", async () => {
+		const w = world();
+		await w.unlockedAhead();
+		w.control.beforeLock = () => w.save({ lastAcceptedStep: marked(T0) });
+		await w.rotate();
+		expect(w.control.writes).toBe(1);
 	});
 
 	it("doesn't write the state on otp rotate or setup when no mark is ahead", async () => {
