@@ -54,7 +54,8 @@ import {
 } from "../scrub/service.ts";
 import { HALT_WAYS, haltsOf, resumeCommand, type ResumeWay } from "../scrub/phases.ts";
 import { emptyScrubState, type ChainRecord, type HaltRecord, type ScrubRecord, type ScrubState } from "../scrub/types.ts";
-import { deleteWentUnanswered, goneByEarlierDelete, lateDeleteLine, moveWaits, unanswered, withoutTransfer } from "../scrub/unanswered.ts";
+import { deleteWentUnanswered, goneByEarlierDelete, lateDeleteLine, moveWaits, unanswered } from "../scrub/unanswered.ts";
+import { withoutTransfer } from "../scrub/moves.ts";
 
 /** What each scrub command takes: how many words, which flags take a value, which are switches. */
 const COMMAND_FORMS: Record<string, { words: number; values: string[]; switches: string[]; usage: string; summary: string }> = {
