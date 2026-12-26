@@ -113,7 +113,7 @@ describe("a gated call when no lock can be made", () => {
 		faults.lock = true;
 		expect(h.gate.authorize(TOOL, code, "repo")).toMatchObject({ otp: "window" });
 		const none = h.said(() => h.gate.authorize(TOOL, undefined, "repo"));
-		expect(none).toContain("one-time code");
+		expect(none).toContain("OTP required");
 		expect(none).not.toContain("can't be made");
 	});
 
