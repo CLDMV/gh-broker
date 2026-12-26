@@ -43,7 +43,9 @@ const node = (id: string, number: number, createdAt: string = AT, from: Array<nu
 	timelineItems: transfers(...from)
 });
 const page = (nodes: unknown[], endCursor?: string) => ({
-	data: { repository: { issues: { pageInfo: { hasNextPage: endCursor !== undefined, endCursor: endCursor ?? null }, nodes } } }
+	data: {
+		repository: { databaseId: 22, issues: { pageInfo: { hasNextPage: endCursor !== undefined, endCursor: endCursor ?? null }, nodes } }
+	}
 });
 
 /** The listing on a fake client; asserts it is there before calling it. */
@@ -51,8 +53,8 @@ async function listing(answer: unknown, createdAt: string = AT) {
 	const client = octokit(answer);
 	const gh = scrubGithub(() => client, REPO) as unknown as Record<string, unknown>;
 	expect(gh.issuesAt).toBeTypeOf("function");
-	const issuesAt = gh.issuesAt as (fullName: string, createdAt: string) => Promise<unknown[]>;
-	return { client, found: issuesAt(REPO, createdAt) };
+	const issuesAt = gh.issuesAt as (fullName: string, repoId: number, createdAt: string) => Promise<unknown[]>;
+	return { client, found: issuesAt(REPO, 22, createdAt) };
 }
 
 /** Pages served in order, the last one again after that. */
@@ -97,8 +99,13 @@ describe("the exact listing", () => {
 	});
 
 	it.each<[string, unknown, RegExp]>([
+		["another repo under that name", { data: { repository: { ...page([]).data.repository, databaseId: 99 } } }, /is not repo id 22/],
 		["the page cap", page([node("I_a", 1, AFTER)], "c"), /page cap/],
-		["a missing cursor", { data: { repository: { issues: { pageInfo: { hasNextPage: true }, nodes: [] } } } }, /no end cursor/],
+		[
+			"a missing cursor",
+			{ data: { repository: { databaseId: 22, issues: { pageInfo: { hasNextPage: true }, nodes: [] } } } },
+			/no end cursor/
+		],
 		["a GraphQL error beside data", { ...page([]), errors: [{ type: "INTERNAL", message: "boom" }] }, /could not be read/],
 		["a null issue", page([null]), /missing or mistyped/],
 		["an issue without a creation time", page([{ id: "I_a", number: 1 }]), /createdAt is missing or mistyped/],
@@ -161,7 +168,8 @@ describe("the read of one issue's transfer history", () => {
 
 	it.each<[string, unknown]>([
 		["a NOT_FOUND error", { errors: [{ type: "NOT_FOUND", message: "Could not resolve to a node" }] }],
-		["a null node", { data: { node: null } }]
+		["a null node", { data: { node: null } }],
+		["a NOT_FOUND error naming the null node", { data: { node: null }, errors: [{ type: "NOT_FOUND", path: ["node"] }] }]
 	])("answers undefined on %s", async (_name, answer) => {
 		await expect(origin(answer)).resolves.toBeUndefined();
 	});
@@ -169,6 +177,10 @@ describe("the read of one issue's transfer history", () => {
 	it.each<[string, unknown]>([
 		["another error", { errors: [{ type: "INTERNAL_SERVER_ERROR", message: "boom" }] }],
 		["a node that isn't an issue", { data: { node: {} } }],
+		["NOT_FOUND below an issue that is there", { ...issue([11]), errors: [{ type: "NOT_FOUND", path: ["node", "timelineItems"] }] }],
+		["NOT_FOUND beside a full node", { ...issue([11]), errors: [{ type: "NOT_FOUND" }] }],
+		["NOT_FOUND for something under a null node", { data: { node: null }, errors: [{ type: "NOT_FOUND", path: ["node", "repository"] }] }],
+		["NOT_FOUND beside another error", { errors: [{ type: "NOT_FOUND", path: ["node"] }, { type: "INTERNAL_SERVER_ERROR" }] }],
 		["a full list of transfers", issue(Array<number>(100).fill(11))]
 	])("throws an unknown outcome on %s", async (_name, answer) => {
 		await expect(origin(answer)).rejects.toThrow(/outcome unknown/);
