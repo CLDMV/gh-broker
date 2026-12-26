@@ -266,6 +266,51 @@ export function restoreItemsOf(kind: string, value: unknown): string[] {
 	return [];
 }
 
+/** A text GitHub may give as missing, null or "": all the same setting. */
+const textOf = (v: unknown): string => String(v ?? "");
+
+/** A label's settings, as the restore and the comparison read them. GitHub's own `default` mark can't be set. */
+const labelForm = (l: Record<string, unknown>) => ({
+	name: l.name,
+	color: typeof l.color === "string" ? l.color.toLowerCase() : null,
+	description: textOf(l.description)
+});
+
+/** A webhook's settings, as the restore and the comparison read them; `active` is only compared. */
+const hookForm = (h: Record<string, unknown>) => {
+	const config = isRecord(h.config) ? h.config : {};
+	return {
+		url: textOf(config.url),
+		content_type: textOf(config.content_type),
+		insecure_ssl: textOf(config.insecure_ssl),
+		events: Array.isArray(h.events) ? h.events.map(String).sort() : []
+	};
+};
+
+/** What an environment's protection holds that the restore can't set back, in words. */
+function notSetBack(environments: unknown): string[] {
+	return asRecords(environments).flatMap((e) => {
+		const detail = isRecord(e.detail) ? e.detail : {};
+		const rules = asRecords(detail.protection_rules);
+		const lost = [
+			...(detail.can_admins_bypass === false ? ["that admins can't bypass it"] : []),
+			...otherRules(rules).map((r) => `a protection rule ${r}`),
+			...rules
+				.flatMap((r) => asRecords(r.reviewers))
+				.filter((r) => typeof asRecord(r.reviewer)?.id !== "number")
+				.map(() => "a required reviewer the snapshot has no id for")
+		];
+		return lost.length > 0 ? [`environment ${String(e.name)}: check and set by hand ${lost.join(", ")}`] : [];
+	});
+}
+
+/** The protection rules the restore has no setting for, without their ids. */
+const otherRules = (rules: Array<Record<string, unknown>>): string[] =>
+	rules
+		.filter((r) => !["wait_timer", "required_reviewers", "branch_policy"].includes(String(r.type)))
+		.map((r) => JSON.stringify({ ...r, id: undefined, node_id: undefined }))
+		.sort();
+
 /** Throws unless every snapshot kind (actions aside) can be read: it goes through every kind's
  * items without stopping at the first one not yet restored, so a malformed kind behind an
  * unrestored one is found at the first call. An environment's protection is read the way the
@@ -7319,15 +7364,16 @@ export class ScrubService implements ScrubVerbs {
 		// A repo whose privacy GitHub doesn't state is taken for private.
 		const waiting = live.private !== false ? waitingEnvironments(scope.chain) : [];
 		if (kinds.includes("actions") && waitingEnvironments(scope.chain).length > 0) requireEnvironments(waiting.length > 0);
-		const { reads, unread } = await this.readFirst(scope.chain, kinds, context);
-		// Nothing is spent when there is nothing to write for any kind: each one's read failed.
-		const spentSession =
-			unread === kinds.length
-				? undefined
-				: await this.spendInAction(scope, caller, action, context, tokenHash, "settings", (chain, at, suffix) => {
-						this.requirePhase(action, chain, at, suffix);
-						requireNotWaived(chain, at);
-					});
+		const spentSession = await this.spendInAction(scope, caller, action, context, tokenHash, "settings", (chain, at, suffix) => {
+			this.requirePhase(action, chain, at, suffix);
+			requireNotWaived(chain, at);
+		});
+		// Read before anything is written. An operation with nothing to write is given back (#397).
+		const giveBack = (): Promise<void> => this.refundBudget(scope, spentSession, "settings");
+		const { reads, unread } = await this.readFirst(scope.chain, kinds, context).catch(async (err: unknown) => {
+			await giveBack();
+			throw err;
+		});
 		const applied: Record<string, string[]> = {};
 		const failed: Record<string, RestoreFailure[]> = {};
 		// What a person still has to do, for the answer as well as manual.md.
@@ -7355,7 +7401,7 @@ export class ScrubService implements ScrubVerbs {
 			if (Object.keys(appliedSoFar).length > 0 || Object.values(failed).some((f) => f.length > 0)) {
 				await this.saveRestore(scope, appliedSoFar, failed);
 			}
-			if (spentSession !== undefined && this.isRefundable(err)) {
+			if (this.isRefundable(err)) {
 				await this.refundBudget(scope, spentSession, "settings");
 				throw new ScrubRefusal(`the restore failed (${errMessage(err)}) — nothing past the failure was written, and the op is refunded`, {
 					scrub: context
@@ -7364,13 +7410,14 @@ export class ScrubService implements ScrubVerbs {
 			throw err;
 		}
 		const nextPhase = await this.saveRestore(scope, applied, failed);
+		if (unread === kinds.length) await giveBack();
 		return {
 			result: { restored: applied, failed, phase: nextPhase, ...(notes.length > 0 ? { notes } : {}) },
 			audit: { ...context, target: `${scope.chain.oldName} (id ${scope.chain.newId})` }
 		};
 	}
 
-	/** The reads a restore compares with, made before anything is spent (#397); each then answers again what it
+	/** The reads a restore compares with, made before anything is written (#397); each then answers again what it
 	 * answered here. `unread` counts the kinds whose read failed for good. A rate limit ends the reading. */
 	private async readFirst(chain: ChainRecord, kinds: string[], context: ScrubAudit): Promise<{ reads: RestoreReads; unread: number }> {
 		const reads: RestoreReads = {
@@ -7492,13 +7539,7 @@ export class ScrubService implements ScrubVerbs {
 			}
 			restoreFailures[kind] = known;
 		}
-		// A comparison from before a write no longer says how the repo is.
-		const wrote = Object.keys({ ...applied, ...failed }).some(
-			(k) =>
-				k !== "secret_access" &&
-				((applied[k]?.length ?? 0) > 0 || (failed[k] ?? []).some((f) => f.kind !== "read" && f.kind !== "protected-env"))
-		);
-		const saved = { ...chain, ...more, restoreKinds, restoreFailures, ...(wrote && chain.settingsDiff ? { settingsDiff: null } : {}) };
+		const saved = { ...chain, ...more, restoreKinds, restoreFailures };
 		const off = failed.actions?.some((f) => f.item === "actions:off") === true;
 		const next = off && actionsWaived(chain) ? dropActionsWaiver(saved) : saved;
 		const phase = advance(next).phase;
@@ -7841,16 +7882,8 @@ export class ScrubService implements ScrubVerbs {
 				// matches (url, content_type, insecure_ssl, events) — NOT `active`: our
 				// recreated hook is inactive until the snapshot's active is set, so a
 				// config-matching hook is UPDATED to the snapshot's active, never re-created.
-				const same = live.find(
-					(h) =>
-						// The seam's hook rows are the map's typed shape (url, content_type,
-						// insecure_ssl under config; events as an array).
-						String(h.config.url ?? "") === url &&
-						(String(h.config.content_type ?? "") || null) === (String(hookConfig.content_type ?? "") || null) &&
-						(String(h.config.insecure_ssl ?? "") || null) === (String(hookConfig.insecure_ssl ?? "") || null) &&
-						[...(h.events ?? [])].map(String).sort().join(",") ===
-							(Array.isArray(hook.events) ? hook.events.map(String).sort().join(",") : "")
-				);
+				const want = JSON.stringify(hookForm(hook));
+				const same = live.find((h) => JSON.stringify(hookForm({ ...h })) === want);
 				if (same) {
 					// A hook we did NOT create is left exactly as it is — its active is the
 					// operator's, never ours to flip (round-5 item 2). Recorded in manual.md.
@@ -8557,6 +8590,7 @@ export class ScrubService implements ScrubVerbs {
 		const manual: string[] = [];
 		if (extra.length > 0)
 			manual.push(`GitHub added labels the old repo didn't have: ${extra.join(", ")}. Delete them if you don't want them.`);
+		if (diff.environments === "mismatch") manual.push(...notSetBack(snapshotKinds.environments));
 		if (rulesets.length > 0)
 			manual.push(
 				`${rulesets.length} ruleset(s) exist on the recreated repo (${rulesets.map((r) => String(fieldOf(r, "name") ?? "?")).join(", ")}) — compare with the org's standard`
@@ -8620,26 +8654,16 @@ export class ScrubService implements ScrubVerbs {
 				);
 			if (items.length > 0 && items.every((i) => typeof i.config === "object"))
 				return sorted(
-					items.map((h) => ({
-						url: at(h.config, "url") ?? null,
-						content_type: at(h.config, "content_type") ?? null,
-						insecure_ssl: at(h.config, "insecure_ssl") ?? null,
-						events: Array.isArray(h.events) ? h.events.map(String).sort() : [],
-						active: h.active
-					})),
+					items.map((h) => ({ ...hookForm(h), active: h.active })),
 					"url"
 				);
 			if (items.length > 0 && items.every((i) => typeof i.title === "string"))
 				return sorted(
-					items.map((m) => ({ title: m.title, state: m.state ?? null, due_on: m.due_on ?? null, description: m.description ?? null })),
+					items.map((m) => ({ title: m.title, state: m.state ?? null, due_on: m.due_on ?? null, description: textOf(m.description) })),
 					"title"
 				);
 			if (items.length > 0 && items.every((i) => typeof i.name === "string" && i.color !== undefined))
-				return sorted(
-					// GitHub's own `default` mark can't be set, so it isn't compared.
-					items.map((l) => ({ name: l.name, color: String(l.color ?? "").toLowerCase(), description: l.description ?? "" })),
-					"name"
-				);
+				return sorted(items.map(labelForm), "name");
 			if (items.length > 0 && items.every((i) => typeof i.name === "string" && (i.detail !== undefined || i.variables !== undefined)))
 				return sorted(
 					items.map((e) => {
@@ -8667,8 +8691,9 @@ export class ScrubService implements ScrubVerbs {
 								if (Array.isArray(rule.reviewers))
 									reviewers = rule.reviewers.flatMap((r) => {
 										const reviewer = isRecord(r) && isRecord(r.reviewer) ? r.reviewer : undefined;
-										if (!reviewer || typeof reviewer.id !== "number") return [];
-										return [{ type: isRecord(r) && r.type === "Team" ? "Team" : "User", id: reviewer.id }];
+										// One without an id can't be mapped: it stays in, so it shows as a difference.
+										const id = typeof reviewer?.id === "number" ? reviewer.id : null;
+										return [{ type: isRecord(r) && r.type === "Team" ? "Team" : "User", id }];
 									});
 							}
 						}
@@ -8684,6 +8709,8 @@ export class ScrubService implements ScrubVerbs {
 							prevent_self_review: preventSelfReview,
 							reviewers,
 							deployment_branch_policy: detail.deployment_branch_policy ?? null,
+							can_admins_bypass: detail.can_admins_bypass !== false,
+							other_rules: otherRules(rules),
 							variables: vars.sort((a, b) => String(a.name).localeCompare(String(b.name))),
 							secretCount: e.secretCount ?? null,
 							branchPolicies: policies
@@ -8733,7 +8760,7 @@ export class ScrubService implements ScrubVerbs {
 			];
 			if (keys.some((k) => k in v)) {
 				const out: Record<string, unknown> = {};
-				for (const k of keys) if (k in v) out[k] = v[k] ?? null;
+				for (const k of keys) if (k in v) out[k] = k === "description" || k === "homepage" ? textOf(v[k]) : (v[k] ?? null);
 				return out;
 			}
 			return v;
@@ -8829,10 +8856,12 @@ export class ScrubService implements ScrubVerbs {
 			const description = typeof label.description === "string" ? label.description : undefined;
 			// A new repo carries GitHub's default labels: one with the snapshot's name can still differ.
 			const live = have.get(name.toLowerCase());
-			const liveColor = typeof live?.color === "string" ? live.color : undefined;
-			const colorDiffers = color !== undefined && liveColor !== undefined && color.toLowerCase() !== liveColor.toLowerCase();
-			if (live && live.name === name && !colorDiffers && (live.description ?? "") === (description ?? "")) {
-				if ((color === undefined) !== (liveColor === undefined))
+			const want = labelForm(label);
+			const got = live && labelForm({ ...live });
+			// A colour only one side gives isn't compared, and that is said.
+			const oneColour = (want.color === null) !== (got?.color === null);
+			if (got && got.name === name && got.description === want.description && (oneColour || got.color === want.color)) {
+				if (oneColour)
 					this.manualLine(context.scrubId ?? "", chain.oldName, `label ${name}: its colour was not compared, check it by hand`);
 				applied.push(name);
 				continue;
@@ -8974,7 +9003,9 @@ export class ScrubService implements ScrubVerbs {
 			phaseCheck(scope2.chain, sectionContext, ". Nothing was sent to GitHub by this call.");
 			const spentSession = this.spendBudget(scope2.session, budget, sectionContext);
 			const sessions = scope2.chain.sessions.map((s) => (s === scope2.session ? spentSession : s));
-			this.writeChain(state, scope2.scrub.scrubId, { ...scope2.chain, sessions });
+			// A comparison from before a restore says nothing once one begins, also if the broker stops in it.
+			const stale = action === "settings_restore" && scope2.chain.settingsDiff ? { settingsDiff: null } : {};
+			this.writeChain(state, scope2.scrub.scrubId, { ...scope2.chain, ...stale, sessions });
 			return spentSession;
 		});
 	}
