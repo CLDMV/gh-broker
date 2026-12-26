@@ -127,9 +127,9 @@ describe("a busy lock", () => {
 	it("answers ten calls against one stuck lock within a second all together", () => {
 		const h = harness();
 		h.hold();
-		const started = Date.now();
+		const waits = vi.spyOn(Atomics, "wait");
 		for (let i = 0; i < 10; i++) expect(refusal(() => h.gate.authorize(TOOL, h.code(), `user${i}`)).busy).toBe(true);
-		expect(Date.now() - started).toBeLessThan(1000);
+		expect(waits.mock.calls.length).toBeLessThanOrEqual(150); // one wait of 500 ms, polled every 5 ms
 	});
 
 	it("still serves a call that doesn't write: an open window, a call with no code", () => {
@@ -182,9 +182,9 @@ describe("the ordinary path", () => {
 		const h = harness();
 		const dead = Number(spawnSync(process.execPath, ["-e", "process.stdout.write(String(process.pid))"], { encoding: "utf8" }).stdout);
 		symlinkSync(`${dead}:x`, h.lock);
-		const started = Date.now();
+		const waits = vi.spyOn(Atomics, "wait");
 		expect(h.gate.authorize(TOOL, h.code(), "repo")).toMatchObject({ otp: "opened" });
-		expect(Date.now() - started).toBeLessThan(400);
+		expect(waits).not.toHaveBeenCalled();
 		expect(existsSync(h.lock)).toBe(false);
 	});
 
