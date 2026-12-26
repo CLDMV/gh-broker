@@ -30,6 +30,7 @@
  */
 
 import type { Octokit } from "@octokit/core";
+import { escapeText } from "../../../escape-text.ts";
 import { errStatus, gql, gqlOptional, readList, recordOf, req, withSignal, type Endpoints, type ListSpec, type RowOf } from "./rest.ts";
 
 /** Each entry's identity for the entries whose growth is judged by identity as well as
@@ -76,6 +77,8 @@ export interface DestructionSet {
 	hidden?: { forks: number };
 	/** Absent means not known, which refuses a reserve: it never stands for "nothing stops". */
 	stops?: RepoStops;
+	/** Why `stops` is missing. Never read back from the store. */
+	gap?: string;
 	/** Why a field is unknown, keyed like `unknownDestructionKey` (`releases`, `secrets.repo`). Never stored: a set with a reason is never reserved. */
 	unread?: Record<string, string>;
 }
@@ -95,28 +98,32 @@ const LISTS = {
 	advisories: { id: (row: Record<string, unknown>) => row.ghsa_id, pages: 1 }
 } satisfies Record<string, ListSpec>;
 
-/** The stops from the repository, its release list and its object format; undefined when any of them can't be read. */
+/** The stops from the repository, its release list and its object format, or why one of them is missing. */
 async function readStops(
 	octokit: Octokit,
 	base: { owner: string; repo: string },
 	archived: unknown,
 	releases: ReadonlyArray<{ immutable?: unknown; tag_name?: unknown }> | null,
 	opts: { signal?: AbortSignal }
-): Promise<RepoStops | undefined> {
-	if (typeof archived !== "boolean" || releases === null) return undefined;
+): Promise<{ stops: RepoStops } | { gap: string }> {
+	const name = `${base.owner}/${base.repo}`;
+	if (typeof archived !== "boolean") return { gap: `${name} has no archived mark` };
+	if (releases === null) return { gap: `The release list of ${name} could not be read` };
 	const immutable: string[] = [];
 	for (const release of releases) {
-		if (typeof release.immutable !== "boolean") return undefined;
+		const tag = typeof release.tag_name === "string" ? release.tag_name : "";
+		if (typeof release.immutable !== "boolean") return { gap: `Release ${escapeText(tag)} of ${name} has no immutable mark` };
 		if (!release.immutable) continue;
-		if (typeof release.tag_name !== "string" || !release.tag_name) return undefined;
-		immutable.push(release.tag_name);
+		if (!tag) return { gap: `An immutable release of ${name} has no tag` };
+		immutable.push(tag);
 	}
 	try {
 		const res = await req(octokit, "GET /repos/{owner}/{repo}/hash-algorithm", { ...base, ...withSignal(opts) });
 		const format: unknown = res.data.hash_algorithm;
-		return format === "sha1" || format === "sha256" ? { archived, format, immutable } : undefined;
-	} catch {
-		return undefined;
+		if (format === "sha1" || format === "sha256") return { stops: { archived, format, immutable } };
+		return { gap: `The object format of ${name} is not one scrub knows` };
+	} catch (err) {
+		return { gap: `The object format of ${name} could not be read (${errStatus(err) ?? "no answer"})` };
 	}
 }
 
@@ -341,8 +348,7 @@ export async function readDestructionSet(
 		}
 		if (unread.releaseAssets === undefined) set.releaseAssets = assets;
 	} else unread.releaseAssets = String(unread.releases); // the walk above recorded why
-	const stops = await readStops(octokit, base, d.archived, releaseItems, opts);
-	if (stops) set.stops = stops;
+	Object.assign(set, await readStops(octokit, base, d.archived, releaseItems, opts));
 
 	// Projects (only when they are on; off means zero). The classic projects API is
 	// RETIRED upstream (the route is gone from @octokit/openapi): GitHub answers 410 Gone
