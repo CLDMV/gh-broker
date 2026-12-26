@@ -274,12 +274,14 @@ export function fileSignature(path: string, stat: (path: string) => Pick<Stats, 
 /** A running process holds the state file's lock, and kept it for the whole wait. */
 export class StateBusy extends Error {
 	readonly path: string;
-	readonly holder: number | undefined;
-	constructor(path: string, holder?: number) {
-		super(`${heldText(path, holder)} Nothing was changed, run the command again.`);
+	/** Who holds the lock and what ends it, for a caller that says what comes next itself. */
+	readonly held: string;
+	constructor(path: string, holder: number | undefined, lockFile: string) {
+		const held = heldText(path, holder, lockFile);
+		super(`${held} Nothing was changed, run the command again.`);
 		this.name = "StateBusy";
 		this.path = path;
-		this.holder = holder;
+		this.held = held;
 	}
 }
 
@@ -326,7 +328,7 @@ export function stateStore(
 					lock = undefined;
 				}
 			});
-			if (r.busy) throw new StateBusy(path, r.holder);
+			if (r.busy) throw new StateBusy(path, r.holder, r.lockFile);
 			return r.value;
 		},
 		read(path: string): StateReading {

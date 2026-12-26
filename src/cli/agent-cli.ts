@@ -50,7 +50,6 @@ import {
 import { statePathOf, type OtpDeps } from "./otp-cli.ts";
 import { addClaudeConfigDirs, type ConfigLayer } from "./config-merge.ts";
 import { spendRecentCodes, StateBusy, withoutUser } from "./otp.ts";
-import { heldText } from "../lock.ts";
 import type { SmokeResult } from "./smoke.ts";
 
 /** The effects the `agent` commands (and the installer's agent step) use. */
@@ -332,7 +331,7 @@ function remove(config: ConfigLayer, user: string, d: AgentDeps): number {
 	} catch (err) {
 		// The agent is already unregistered and its socket closed; a leftover entry is harmless.
 		if (err instanceof StateBusy) {
-			d.error(`${user}: lock state not cleared: ${heldText(err.path, err.holder)} "sudo gh-broker otp unlock ${user}" clears it later.`);
+			d.error(`${user}: lock state not cleared: ${err.held} "sudo gh-broker otp unlock ${user}" clears it later.`);
 			return 0;
 		}
 		d.error(`${user}: lock state not cleared: ${(err as Error).message}. "sudo gh-broker otp unlock ${user}" clears it later.`);

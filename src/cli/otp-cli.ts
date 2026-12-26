@@ -45,7 +45,8 @@ import {
 	spentAhead,
 	userOf,
 	withoutUser,
-	withoutUsers
+	withoutUsers,
+	StateBusy
 } from "./otp.ts";
 import { assertAgentName, registeredAgents, versionWarning } from "./agents.ts";
 
@@ -321,7 +322,7 @@ function lowerMark(config: ConfigLayer, seed: "normal" | "scrub", d: OtpDeps): v
 		if (!lower() || !(d.exclusive ? d.exclusive(statePath, write) : write())) return;
 	} catch (err) {
 		throw new Error(
-			`the new key is in use, but the OTP state could not be brought up to date (${(err as Error).message}), so its codes may still be refused as spent. Run "${NEW_KEY[seed]}" again; that makes another new key.`,
+			`the new key is in use, but the OTP state could not be brought up to date (${err instanceof StateBusy ? err.held : (err as Error).message}), so its codes may still be refused as spent. Run "${NEW_KEY[seed]}" again; that makes another new key.`,
 			{ cause: err }
 		);
 	}

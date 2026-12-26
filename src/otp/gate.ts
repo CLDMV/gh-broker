@@ -314,7 +314,7 @@ export class OtpGate implements OtpGateSeam {
 		const r = state.exclusive(() => body(true));
 		if (!r.busy) return r.value;
 		throw new OtpRefusal(
-			`OTP could not be checked: ${heldText("the OTP state", r.holder)} The code was not used; send it again. Nothing was run.`,
+			`OTP could not be checked: ${heldText("the OTP state", r.holder, r.lockFile)} The code was not used; send it again. Nothing was run.`,
 			{ otp },
 			{ busy: true }
 		);

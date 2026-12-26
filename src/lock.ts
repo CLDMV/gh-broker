@@ -26,10 +26,15 @@
  * start times in the lock and in /proc can both be read and differ (the number is in use again).
  * Everything else counts as running, a stopped or a finished but not yet collected process too.
  * All who use a lock must see each other's process ids: one process id namespace. An entry that
- * names no process (a plain file, a folder, a link no version wrote) is taken over after a minute.
+ * names no process (a plain file, a folder, a link no version wrote, a number no process can have) is taken over
+ * after a minute. All who use a lock must also read a /proc that matches those process ids.
  *
- * The lock is never a new reason for the broker to refuse. If it can't be created or removed
- * (disk full, no permission, no folder), the work runs without it.
+ * A lock that can't be created, or a stale one that can't be moved (disk full, no permission, no folder), doesn't
+ * stop the work: it runs without the lock. A lock somebody holds refuses it, however long that lasts.
+ *
+ * Beside an earlier version: its lock has no start time, so once its process is gone and the number is in use again
+ * it counts as running, until root removes it (heldText says how). An earlier version itself takes a lock over after
+ * a minute, lets go by name and doesn't look for moved locks, so it gets no protection from this one.
  *
  * A lock that was moved aside (`<path>.lock.stale-*`) still counts as held. Finding one needs a folder that can be
  * listed: in one that may not be read, none is seen, and callers taking over a stale lock at once can both get in.
@@ -45,9 +50,13 @@
  *
  * A move that fails while letting go is tried again. A lock that still can't be moved stays until its process takes
  * the lock again, or is no longer running.
+ *
+ * A moved lock that holds nothing and can't be deleted is logged once, and every later caller tries again. The process
+ * that found it so never counts it again; another process judges it anew, and one with no start time counts there
+ * while its number is in use.
  */
 import { randomBytes } from "node:crypto";
-import { lstatSync, readFileSync, readdirSync, readlinkSync, renameSync, rmSync, symlinkSync, unlinkSync } from "node:fs";
+import { lstatSync, readFileSync, readdirSync, readlinkSync, renameSync, rmSync, symlinkSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
 
 /** How long an entry that names no process may stand before it counts as stale. */
@@ -58,6 +67,8 @@ const POLL_MS = 5;
 const MAX_TRIES = 1000;
 /** The passes letting go takes before it leaves what it couldn't find or move. */
 const RELEASE_TRIES = 10;
+/** No process can have a larger number, and signal 0 doesn't answer for one with "no such process". */
+const MAX_PID = 0x7fffffff;
 /** A listing that fails with one of these finds nothing moved aside, however often it is tried. */
 const NO_LISTING = new Set(["EACCES", "EPERM", "ENOENT", "ENOTDIR"]);
 
@@ -75,6 +86,8 @@ export type LockResult<T> = { busy: false; value: T } | { busy: true; holder: nu
 const gaveUp = new Map<string, string>();
 /** The lock files already logged as not removable. */
 const logged = new Set<string>();
+/** The moved locks this process found to hold nothing and couldn't delete. */
+const dead = new Set<string>();
 
 interface Seen {
 	link: boolean;
@@ -104,7 +117,7 @@ function holderOf(target: string | undefined): number | undefined {
 	const m = /^(\d+):/.exec(target ?? "");
 	if (!m) return undefined;
 	const pid = Number(m[1]);
-	return Number.isSafeInteger(pid) && pid > 0 ? pid : undefined;
+	return pid > 0 && pid <= MAX_PID ? pid : undefined;
 }
 
 /** The holder's start time in a lock target, when the lock has one. */
@@ -150,6 +163,20 @@ function same(a: Seen | undefined, b: Seen): boolean {
 	return a.link ? a.target === b.target : a.mtime === b.mtime;
 }
 
+/** Delete a moved lock that holds nothing. A failure is said once, and every later caller tries again. */
+function discard(at: string): boolean {
+	try {
+		rmSync(at, { recursive: true, force: true });
+		return true;
+	} catch (err) {
+		if (!dead.has(at)) {
+			dead.add(at);
+			console.error(`gh-broker: ${at} holds no lock but can't be removed (${(err as NodeJS.ErrnoException).code}); it is tried again`);
+		}
+		return false;
+	}
+}
+
 /**
  * Every place a lock of `file` was moved aside to. A folder that is missing or may not be read shows none; undefined
  * when it can't be listed just now (too many open files, say), so the caller tries again.
@@ -177,15 +204,11 @@ function movedAside(file: string, mine: string): (Seen & { at: string }) | "unre
 		const seen = look(at);
 		if (seen === "unread") return seen;
 		if (seen === undefined || seen.target === mine) continue;
-		if (!stale(seen, mine)) {
+		if (!dead.has(at) && !stale(seen, mine)) {
 			if (oldest === undefined || seen.mtime < oldest.mtime) oldest = { ...seen, at };
 			continue;
 		}
-		try {
-			rmSync(at, { recursive: true, force: true });
-		} catch {
-			// It blocks nobody.
-		}
+		discard(at);
 	}
 	return oldest;
 }
@@ -210,7 +233,7 @@ function holds(file: string, mine: string): boolean {
  * Move the lock out of its place, then delete it only if it is still the one that was meant: a stale one being taken
  * over, or the caller's own being let go. No lock is removed from its place by name, since it can change between the
  * look and the removal. One that changed meanwhile, or can't be read, stays where it was moved to, which counts as
- * held. False when it can't be moved or deleted.
+ * held. False when it can't be moved: once it is out of its place, a failed delete holds nobody up.
  */
 function takeOver(file: string, meant: Seen): boolean {
 	const away = `${file}.stale-${randomBytes(6).toString("hex")}`;
@@ -222,12 +245,8 @@ function takeOver(file: string, meant: Seen): boolean {
 	const moved = look(away);
 	if (moved === undefined) return true;
 	if (moved === "unread" || !same(moved, meant)) return true;
-	try {
-		rmSync(away, { recursive: true, force: true });
-		return true;
-	} catch {
-		return false;
-	}
+	discard(away);
+	return true;
 }
 
 function sleep(ms: number): void {
@@ -251,18 +270,19 @@ function release(file: string, mine: string): void {
 			continue;
 		}
 		// Under a random name nothing else ever comes to stand, so what was read there is what is removed.
-		try {
-			unlinkSync(at);
-		} catch (err) {
-			if ((err as NodeJS.ErrnoException).code !== "ENOENT") return; // taken over once this process is gone
-		}
+		if (!discard(at)) return; // taken over once this process is gone
 	}
 }
 
-/** What every caller says when another process holds the lock on `what`: who it is, and what ends it. */
-export function heldText(what: string, holder: number | undefined): string {
-	const who = holder === undefined ? "another gh-broker process" : `another gh-broker process (${holder})`;
-	return `${who} holds the lock on ${what}. If this goes on: if it is the broker, restart its service ("sudo systemctl restart gh-broker"); if it is a command, let it finish, continue it if it was suspended, or end it.`;
+/**
+ * What every caller says when the lock on `what` is held: who holds it, and what root can do. Following it never
+ * removes the lock of a gh-broker process that is still there.
+ */
+export function heldText(what: string, holder: number | undefined, lockFile: string): string {
+	if (holder === undefined) {
+		return `another gh-broker process may hold the lock on ${what}, but ${lockFile} can't be judged just now. If this goes on: remove it, and any "*.lock.stale-*" beside it, only once the broker's service is stopped and no gh-broker command is still running or suspended.`;
+	}
+	return `another gh-broker process (${holder}) holds the lock on ${what}. If this goes on: see what runs under that number ("ps -p ${holder} -o args="), and if it isn't gh-broker (the broker or one of its commands), remove ${lockFile} while it still names ${holder}. If it is the broker, restart its service ("sudo systemctl restart gh-broker"); if it is a command, let it finish, continue it if it was suspended, or end it.`;
 }
 
 const NONE: LockHandle = { held: false, still: () => true };
@@ -293,8 +313,7 @@ export function withLock<T>(path: string, wait: number, work: (lock: LockHandle)
 		}
 		const other = movedAside(file, mine);
 		if (made && other === undefined) {
-			// Looked at after the search. A broker of an earlier version can still remove this lock: it takes a lock over
-			// after a minute, and puts one it moved by mistake back only if the place is free.
+			// Looked at after the search: an earlier version can still remove this lock (see the header).
 			if (!holds(file, mine)) {
 				release(file, mine); // it can still be there, moved aside, when the folder couldn't be listed
 				continue;

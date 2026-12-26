@@ -23,7 +23,9 @@ import { spawn, spawnSync } from "node:child_process";
 import { lutimesSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, renameSync, rmSync, symlinkSync } from "node:fs";
 import { join } from "node:path";
 import * as locks from "../src/lock.ts";
-import { StateBusy } from "../src/cli/otp.ts";
+import { emptyState, StateBusy } from "../src/cli/otp.ts";
+import { otpCommand } from "../src/cli/otp-cli.ts";
+import { config, makeDeps } from "./helpers/cli-deps.mjs";
 
 /** What /proc and the link say instead of the truth, while set. */
 const faults = vi.hoisted(() => ({
@@ -33,7 +35,11 @@ const faults = vi.hoisted(() => ({
 	rename: 0,
 	/** A moved lock that can't be looked at, or whose link can't be read. */
 	movedLook: false,
-	movedLink: false
+	movedLink: false as boolean | "first",
+	/** The first name a "first" fault hit. */
+	first: "",
+	/** The target of a moved lock that can't be deleted. */
+	remove: ""
 }));
 vi.mock("node:fs", async (original) => {
 	const fs = await original<typeof import("node:fs")>();
@@ -48,12 +54,18 @@ vi.mock("node:fs", async (original) => {
 			return text;
 		},
 		readlinkSync: (file: string) => {
-			if (faults.link || (faults.movedLink && file.includes(".stale-"))) throw failed("EIO");
+			if (faults.movedLink === "first" && file.includes(".stale-")) faults.first ||= file;
+			const moved = faults.movedLink === "first" ? file === faults.first : faults.movedLink && file.includes(".stale-");
+			if (faults.link || moved) throw failed("EIO");
 			return fs.readlinkSync(file);
 		},
 		lstatSync: (file: string) => {
 			if (faults.movedLook && file.includes(".stale-")) throw failed("EIO");
 			return fs.lstatSync(file);
+		},
+		rmSync: (...args: Parameters<typeof fs.rmSync>) => {
+			if (faults.remove && String(args[0]).includes(".stale-") && fs.readlinkSync(args[0]) === faults.remove) throw failed("EPERM");
+			fs.rmSync(...args);
 		},
 		renameSync: (from: string, to: string) => {
 			if (faults.rename > 0) {
@@ -96,6 +108,8 @@ afterEach(() => {
 	faults.rename = 0;
 	faults.movedLook = false;
 	faults.movedLink = false;
+	faults.first = "";
+	faults.remove = "";
 	vi.restoreAllMocks();
 });
 
@@ -106,7 +120,10 @@ function plant(target: string, age = 0): void {
 }
 
 /** The lock stays with its holder, and the work doesn't run. */
-function expectHeld(target: string, holder: number | undefined = OTHER): void {
+function expectHeld(target: string, holder = OTHER): void {
+	expectRefused(target, holder);
+}
+function expectRefused(target: string, holder: number | undefined): void {
 	const work = vi.fn();
 	expect(locks.withLock(path, 0, work)).toMatchObject({ busy: true, holder });
 	expect(work).not.toHaveBeenCalled();
@@ -165,7 +182,7 @@ describe("a running process's lock", () => {
 	it("is not judged by its age while its link can't be read", () => {
 		plant(`${OTHER}:x`, HOUR);
 		faults.link = true;
-		expectHeld(`${OTHER}:x`, undefined);
+		expectRefused(`${OTHER}:x`, undefined);
 	});
 
 	it("stays its holder's after an hour, also when it was moved aside", () => {
@@ -252,11 +269,15 @@ describe("letting go and looking when a file call fails", () => {
 
 	it("leaves a moved lock it can't read where it is, and waits", () => {
 		plant(`${OTHER}:1:x`);
-		faults.movedLink = true;
+		// Only the first lock moved aside can't be read: the one being taken over, not the one the caller then makes.
+		faults.movedLink = "first";
 		const work = vi.fn();
 		expect(locks.withLock(path, 0, work)).toMatchObject({ busy: true, holder: undefined });
 		expect(work).not.toHaveBeenCalled();
-		expect(readdirSync(dir).filter((name) => name.startsWith("state.json.lock.stale-"))).toHaveLength(1);
+		const left = readdirSync(dir);
+		faults.movedLink = false;
+		expect(left).toHaveLength(1);
+		expect(readlinkSync(join(dir, left[0]!))).toBe(`${OTHER}:1:x`);
 	});
 
 	it("doesn't take a moved lock it can't look at for no lock", () => {
@@ -270,19 +291,73 @@ describe("letting go and looking when a file call fails", () => {
 
 describe("what is said when the lock is held", () => {
 	const what = "the OTP state";
-	const rest =
-		' If this goes on: if it is the broker, restart its service ("sudo systemctl restart gh-broker"); if it is a command, let it finish, continue it if it was suspended, or end it.';
+	const file = "/x/state.json.lock";
+	const named =
+		'another gh-broker process (4242) holds the lock on the OTP state. If this goes on: see what runs under that number ("ps -p 4242 -o args="), and if it isn\'t gh-broker (the broker or one of its commands), remove /x/state.json.lock while it still names 4242. If it is the broker, restart its service ("sudo systemctl restart gh-broker"); if it is a command, let it finish, continue it if it was suspended, or end it.';
+	const unnamed =
+		"another gh-broker process may hold the lock on the OTP state, but /x/state.json.lock can't be judged just now. If this goes on: remove it, and any \"*.lock.stale-*\" beside it, only once the broker's service is stopped and no gh-broker command is still running or suspended.";
 
-	it("names the process and what ends it", () => {
-		expect(typeof locks.heldText).toBe("function");
-		expect(locks.heldText(what, 4242)).toBe(`another gh-broker process (4242) holds the lock on ${what}.${rest}`);
-		expect(locks.heldText(what, undefined)).toBe(`another gh-broker process holds the lock on ${what}.${rest}`);
+	it("has the holder looked at before its lock file is removed", () => {
+		expect(locks.heldText(what, 4242, file)).toBe(named);
 	});
 
-	it("is what a command says too", () => {
-		expect(new StateBusy("/x/state.json", 4242).message).toBe(
-			`another gh-broker process (4242) holds the lock on /x/state.json.${rest} Nothing was changed, run the command again.`
+	it("names the lock file when nobody can be named", () => {
+		expect(locks.heldText(what, undefined, file)).toBe(unnamed);
+	});
+
+	it("is what a command says too, naming the lock that was found", () => {
+		const moved = `${lock}.stale-one`;
+		symlinkSync(`${OTHER}:x`, moved);
+		const r = locks.withLock(path, 0, () => 1);
+		expect(r).toEqual({ busy: true, holder: OTHER, lockFile: moved });
+		const busy = new StateBusy("/x/state.json", 4242, file);
+		expect(busy.held).toBe(named.replace("the OTP state", "/x/state.json"));
+		expect(busy.message).toBe(`${busy.held} Nothing was changed, run the command again.`);
+	});
+});
+
+describe("a lock that is held while a new key's codes are set back", () => {
+	it("says who holds it, not that nothing was changed", async () => {
+		const { d } = makeDeps({
+			readState: () => ({ status: "ok", state: { ...emptyState(), lastAcceptedStep: 1e12 } }),
+			exclusive: (statePath: string) => {
+				throw new StateBusy(statePath, 4242, `${statePath}.lock`);
+			}
+		});
+		const said = await otpCommand("rotate", [], config, d).then(
+			() => "",
+			(err: Error) => err.message
 		);
+		expect(said).toContain("another gh-broker process (4242) holds the lock on ");
+		expect(said).not.toContain("Nothing was changed");
+	});
+});
+
+describe("a number no process can have", () => {
+	it("names no process: the lock is taken after a minute, not before", () => {
+		plant("99999999999999:x");
+		expectRefused("99999999999999:x", undefined);
+		rmSync(lock);
+		plant("99999999999999:x", 2 * 60_000);
+		expectTaken();
+	});
+});
+
+describe("a taken lock that can't be deleted", () => {
+	it("holds nobody up, is said once, is tried again, and never counts again", () => {
+		const gone = Number(spawnSync(process.execPath, ["-e", "process.stdout.write(String(process.pid))"], { encoding: "utf8" }).stdout);
+		const said = vi.spyOn(console, "error").mockImplementation(() => {});
+		plant(`${gone}:x`);
+		faults.remove = `${gone}:x`;
+		expectTaken();
+		// The number is in use again.
+		vi.spyOn(process, "kill").mockReturnValue(true);
+		expectTaken();
+		expect(said.mock.calls).toHaveLength(1);
+		expect(readdirSync(dir)).toHaveLength(1);
+		faults.remove = "";
+		expectTaken();
+		expect(readdirSync(dir)).toEqual([]);
 	});
 });
 
