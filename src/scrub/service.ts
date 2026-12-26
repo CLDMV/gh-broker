@@ -106,6 +106,7 @@ import {
 	ackCovers,
 	packagesLeftOut,
 	pendingAt,
+	rivalChains,
 	recordedNodes,
 	retireWay,
 	mayBeOf,
@@ -4631,7 +4632,7 @@ export class ScrubService implements ScrubVerbs {
 				const leftOut = new Set([...recordedNodes(this.mustRead()), ...settled.flatMap((s) => s.to ?? [])]);
 				found = await this.gh.findTransferredIssue(scope.chain.oldId, record.createdAt ?? "", leftOut);
 				const own = [key, ...settled.map((s) => s.from)];
-				const rivals = found && record.createdAt ? pendingAt(this.mustRead(), record.createdAt, own) : [];
+				const rivals = found && record.createdAt ? pendingAt(this.mustRead(), scope, record.createdAt, own) : [];
 				if (rivals.length > 0) throw new Error(`the issue found would fit ${rivals.join(", ")} as well`);
 			} catch (err) {
 				throw new ScrubRefusal(
@@ -4769,7 +4770,7 @@ export class ScrubService implements ScrubVerbs {
 	 * oldest failure first, each read: one in holding is sent again (`holding` is its number there), one in the old repo
 	 * is back already (`back`), and every other answer skips it with the reason; ones GitHub doesn't find are then looked for
 	 * in the old repo. */
-	private async nextToReturn(chain: ChainRecord): Promise<{
+	private async nextToReturn(scope: { scrub: ScrubRecord; chain: ChainRecord }): Promise<{
 		pick?: string;
 		holding?: number;
 		back?: { keys: string[]; nodes: Array<{ number: number; nodeId: string }> };
@@ -4777,6 +4778,7 @@ export class ScrubService implements ScrubVerbs {
 		/** Set when a skipped issue is one that running `abort` again alone won't return. */
 		retire?: boolean;
 	}> {
+		const { chain } = scope;
 		const out = Object.entries(chain.movedOut).filter(([k, v]) => v.resolution === "in-holding" && !k.startsWith("pending:"));
 		const retry = chain.retry ?? [];
 		const [fresh] = out.filter(([k]) => !retry.includes(k)).sort((a, b) => a[1].originalNumber - b[1].originalNumber);
@@ -4820,7 +4822,7 @@ export class ScrubService implements ScrubVerbs {
 				continue;
 			}
 			try {
-				const found = await this.inOldRepo(chain, createdAt, second, new Set(lost.map(([k]) => k)));
+				const found = await this.inOldRepo(scope, createdAt, second, new Set(lost.map(([k]) => k)));
 				const keys = group.map(([k]) => k);
 				if (typeof found !== "string") return { pick: keys[0], back: { keys, nodes: found }, skipped };
 				skipped.push(`${gone(group)}, and ${found}`);
@@ -4835,17 +4837,18 @@ export class ScrubService implements ScrubVerbs {
 	/** The issues of the old repo that are the lost records that may be of one second, or why that can't be told. Which is which can't
 	 * be told either, so they fit only when there are as many as there are records whose place isn't known. */
 	private async inOldRepo(
-		chain: ChainRecord,
+		scope: { scrub: ScrubRecord; chain: ChainRecord },
 		createdAt: string,
 		second: number,
 		lost: ReadonlySet<string>
 	): Promise<Array<{ number: number; nodeId: string }> | string> {
+		const { chain } = scope;
 		const state = this.mustRead();
 		const unplaced = (m: ChainRecord["movedOut"][string]): boolean =>
 			m.resolution === "returned" ? m.landedNode === undefined : m.resolution === "in-holding" || m.resolution === "rebuilt-pending";
-		const ended = Object.values(state.scrubs)
-			.flatMap((s) => s.chains)
-			.filter((c) => c.oldId === chain.oldId && c.nonce !== chain.nonce && (c.phase === "aborted" || c.phase === "finished"));
+		const ended = rivalChains(state, scope, "old").filter(
+			(c) => c.oldId === chain.oldId && c.nonce !== chain.nonce && (c.phase === "aborted" || c.phase === "finished")
+		);
 		if (ended.some((c) => Object.values(c.movedOut).some((m) => mayBeOf(m, second) && unplaced(m))))
 			return "a chain that ended has a record that may be of that second and whose place isn't known either";
 		const holdingId = this.holdingIdFor("abort's read");
@@ -5859,8 +5862,9 @@ export class ScrubService implements ScrubVerbs {
 		// Settle any `pending:` transfer record first: abort must never transfer by a
 		// `pending:` key, and nothing downstream may see one.
 		await this.adoptPendingRecords(scope, action);
-		const chain = this.resolveSentScope(this.mustRead(), action, scope).chain;
-		const next = await this.nextToReturn(chain);
+		const current = this.resolveSentScope(this.mustRead(), action, scope);
+		const { chain } = current;
+		const next = await this.nextToReturn(current);
 		if (next.pick === undefined && next.skipped.length > 0)
 			throw new ScrubRefusal(
 				`abort can't return what is left on ${chain.oldName}, and sent nothing: ${next.skipped.join("; ")}${next.retire ? retireWay(chain) : ""}`,

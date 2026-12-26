@@ -391,7 +391,7 @@ async function resolve(rest: string[], config: ConfigLayer, d: ScrubDeps): Promi
 	if (!pending) throw new Error(`no pending transfer record "pending:${record}" at ${chainName}`);
 	// Root's word isn't enough: GitHub is asked first, and a read that fails or settles nothing refuses with the store
 	// untouched. `seen` was taken before the reads, so a change meanwhile stops the save.
-	if (adopted) await proveAdopted(d, reading.state, chain, record, adopted, pending);
+	if (adopted) await proveAdopted(d, reading.state, { scrub, chain }, record, adopted, pending);
 	else await proveNotTransferred(d, chain, record, pending);
 	const movedOut = { ...chain.movedOut };
 	delete movedOut[key];
@@ -438,11 +438,12 @@ function renumbered(chain: ChainRecord, record: string, found: number, recorded:
 async function proveAdopted(
 	d: ScrubDeps,
 	state: ScrubState,
-	chain: ChainRecord,
+	scope: { scrub: { scrubId: string }; chain: ChainRecord },
 	record: string,
 	adopted: string,
 	pending: PendingRecord
 ): Promise<void> {
+	const { chain } = scope;
 	const createdAt =
 		pending.createdAt ||
 		refuse(
@@ -473,7 +474,7 @@ async function proveAdopted(
 		);
 	}
 	// The history names the old repo here; a record of any other repo it names could be this issue's as well.
-	const rivals = pendingAt(state, createdAt, [`pending:${record}`], node.from);
+	const rivals = pendingAt(state, scope, createdAt, [`pending:${record}`], node.from);
 	if (rivals.length > 0) refuse(`another pending record (${rivals.join(", ")}) of that second fits ${adopted} as well`, retireWay(chain));
 	const listed = await readFor("list the holding issues of that second", () => d.holdingIssuesAt(holdingId, createdAt));
 	let found: ListedIssue | undefined;
