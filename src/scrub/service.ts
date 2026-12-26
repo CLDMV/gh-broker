@@ -544,7 +544,8 @@ export class ScrubService implements ScrubVerbs {
 		// actions refuse while it is unusable (design #291 §3a: fails closed for scrub only).
 		const read = this.store.read();
 		if (!read.ok) throw new Error(unusableState(read, "call", this.store.path));
-		if (action !== "help") await this.endOldGrants();
+		// No await where nothing is wired to settle: it would only reorder calls that run side by side.
+		if (action !== "help" && this.settleStart) await this.endOldGrants();
 		// Retention (design #291 §3a): finished/aborted chains past their 30 days go, with
 		// their archives. The sweep rides every call but help — the daemon is the store's
 		// only writer, so this is the cadence the design's single-store model gives — and is
