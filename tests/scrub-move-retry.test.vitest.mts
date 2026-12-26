@@ -433,4 +433,40 @@ describe("the actions over an open move", () => {
 		}
 		expect(createIssue).not.toHaveBeenCalled();
 	});
+
+	it("12: a delete reserve looks first, and waits for a move that is not confirmed", async () => {
+		const transferNode = vi.fn();
+		const reserve = { kind: "delete", owner: "example-org", repo: "repo", session: "sess-1" };
+		const record = before({ movedOut: { n4: held(4) }, transfers: { n4: iso(T0) } });
+		const still = broker(record, { issueNodeById: vi.fn(async () => at("n4", 1, HOLDING_ID)), transferNode });
+		await expect(still.run("reserve", reserve)).rejects.toThrow(
+			/Issue #4 is being moved.*Run issue_transfer_out first, then reserve again.*Nothing was reserved/
+		);
+		expect(still.h.readState().reservation).toBeNull();
+		expect(transferNode).not.toHaveBeenCalled();
+		const arrived = broker(record, { issueNodeById: vi.fn(async () => at("n4", 9, OLD_ID)), transferNode });
+		await arrived.run("reserve", reserve).catch(() => undefined);
+		expect(arrived.stored().movedOut.n4).toMatchObject({ resolution: "returned" });
+		expect(arrived.stored().transfers).toBeUndefined();
+	});
+
+	it.each([404, 422, 403, 429])("16: a first move out refused with %i leaves nothing open", async (status) => {
+		const { run, stored } = broker(before(), {
+			allIssues: vi.fn(async () => ({ count: 1, lowest: 4 })),
+			issueNode: vi.fn(async () => ({ nodeId: "n4", repoId: OLD_ID, createdAt: iso(T0) })),
+			transferIssueToHolding: vi.fn().mockRejectedValue(failed(status))
+		});
+		await expect(run("issue_transfer_out")).rejects.toThrow();
+		expect(stored().movedOut).toEqual({});
+		expect(stored().transfers).toBeUndefined();
+	});
+
+	it("16: no answer first, then refused for good: the call names retire", async () => {
+		const transferNode = vi.fn().mockRejectedValueOnce(noAnswer()).mockRejectedValue(failed(422));
+		const { run } = broker(created(), { issueNodeById: vi.fn(async () => at("n4", 1, HOLDING_ID)), transferNode }, NEW_ID);
+		await expect(run("issue_transfer_back", { originalNumber: 4 })).rejects.toThrow(
+			/GitHub refuses to move issue #4.*sudo gh-broker scrub retire example-org\/repo --strand 1/
+		);
+		expect(transferNode).toHaveBeenCalledTimes(2);
+	});
 });
