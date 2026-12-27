@@ -1782,6 +1782,8 @@ const CALLERS: Caller383[] = [
 			}));
 		const own: Record<string, () => ScrubState> = {
 			session_open: on(chainOf(), { reservation: openReservation(true) as never }),
+			// A moved-out issue whose number is not the next one: over its own number nothing is looked up.
+			placeholder_create: on(recreated({ movedOut: { "node-1": { originalNumber: 5, resolution: "in-holding", createdAt: iso(T0) } } })),
 			restore_waive: on(recreated({ phase: "walked", restoreFailures: { labels: [{ item: "bug", status: 404 }] } }))
 		};
 		const state = own[action] ?? row.hold?.state ?? on(chainOf());
