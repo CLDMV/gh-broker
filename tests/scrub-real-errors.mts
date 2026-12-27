@@ -15,10 +15,12 @@
 
 /** Errors as a real Octokit client builds them: its `fetch` rejects, times out, aborts or answers with a status. */
 
-import { Octokit } from "@octokit/core";
+import { vi } from "vitest";
 
 /** The error a real Octokit client throws when its `fetch` rejects, or answers with `status`. */
 export async function realError(doFetch: () => Promise<Response>): Promise<Error> {
+	// The real client, also where the calling file mocks the module.
+	const { Octokit } = await vi.importActual<typeof import("@octokit/core")>("@octokit/core");
 	const octokit = new Octokit({ request: { fetch: doFetch } });
 	try {
 		await octokit.request("DELETE /repos/{owner}/{repo}", { owner: "example-org", repo: "repo" });
