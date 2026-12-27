@@ -879,8 +879,8 @@ function landedOn(chain: ChainRecord, intent: "transfer-back" | "rebuild", origi
 	return haltsOf(chain).find((h) => h.kind === "shift" && h.intent === intent && h.originalNumber === original)?.landed;
 }
 
-/** Where one of `issuesInHolding`'s issues stands, by its record, the standing `shift` halts and the claim, and the
- * number it landed on or was rebuilt as, where known. */
+/** Where one of `issuesInHolding`'s issues stands, by its record, the standing `shift` halts, the open moves and the
+ * claim, and the number it landed on or was rebuilt as, where known. */
 function standing(chain: ChainRecord, key: string, m: ChainRecord["movedOut"][string]): { as: Standing; number?: number } {
 	const claimed = (intent: string): boolean => chain.claim?.intent === intent && chain.claim.number - chain.offset === m.originalNumber;
 	const landed = landedOn(chain, "transfer-back", m.originalNumber);
@@ -888,7 +888,8 @@ function standing(chain: ChainRecord, key: string, m: ChainRecord["movedOut"][st
 	if (key.startsWith("pending:")) return { as: "unsettled" };
 	if (m.resolution === "rebuilt-pending") return { as: "rebuilt", number: copy ?? m.landedNumber };
 	if (landed !== undefined) return { as: "back", number: landed };
-	if (claimed("transfer-back")) return { as: "maybe-back" };
+	// The call of a claim is not waited for here, so every claim counts as one whose call is gone.
+	if (openMoves(chain, Number.POSITIVE_INFINITY).some((move) => move.key === key)) return { as: "maybe-back" };
 	if (copy !== undefined) return { as: "copied", number: copy };
 	return { as: claimed("rebuild") ? "maybe-copied" : "held" };
 }
@@ -901,7 +902,7 @@ function leftBehind(chain: ChainRecord): string[] {
 		unsettled: `Sent to the holding repo with no recorded outcome, so there or still in ${name}`,
 		rebuilt: `Rebuilt in ${name}, with the original still in the holding repo`,
 		back: `Already back in ${name}, on another number`,
-		"maybe-back": "In the holding repo or already in the recreated repo, as a transfer back got no answer",
+		"maybe-back": `In the holding repo or already in ${chain.delete.confirmed === null ? name : "the recreated repo"}, as a transfer back got no answer`,
 		copied: `In the holding repo, with a rebuilt copy in ${name} on another number`,
 		"maybe-copied": "In the holding repo, and a rebuilt copy may exist, as a rebuild got no answer",
 		held: "In the holding repo, and nothing will move them back"
