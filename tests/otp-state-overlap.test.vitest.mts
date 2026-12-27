@@ -142,7 +142,7 @@ describe("a root command and the daemon writing the OTP state at the same moment
 			exclusive: (store as any).exclusive
 		});
 		await expect(otpCommand("unlock", ["alice"], s.config, d)).rejects.toThrow(
-			/the broker is writing .*nothing was changed, run the command again/
+			/holds the lock on .*Nothing was changed, run the command again/
 		);
 		expect(s.read().users.alice).toBeDefined(); // nothing was changed
 		expect(out.join("\n")).not.toMatch(/unlocked/);
@@ -182,7 +182,9 @@ describe("a root command and the daemon writing the OTP state at the same moment
 		const state = s.read();
 		expect(state.users.alice).toBeUndefined(); // the unlock is in the file
 		expect(result.ok).toBe(false);
-		expect(result.message).toMatch(/another gh-broker process .* is writing the OTP state\. The code was not used; send it again\./);
+		expect(result.message).toMatch(
+			/another gh-broker process .* holds the lock on the OTP state\..* The code was not used; send it again\./
+		);
 		expect(state.users.bob).toBeUndefined(); // busy is not a bad code
 		expect(result.took).toBeLessThan(10_000);
 	}, 60_000);

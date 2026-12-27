@@ -70,7 +70,7 @@ describe("withLock", () => {
 			return 7;
 		});
 		expect(r).toEqual({ busy: false, value: 7 });
-		expect(during).toMatch(new RegExp(`^${process.pid}:[0-9a-f]+$`));
+		expect(during).toMatch(new RegExp(`^${process.pid}:\\d*:[0-9a-f]+$`));
 		expect(existsSync(lock)).toBe(false);
 		expect(() =>
 			withLock(path, 0, () => {
@@ -113,8 +113,6 @@ describe("withLock", () => {
 
 	it.each([
 		["a process that is gone", () => `${deadPid()}:x`, 0],
-		["a lock an hour old", () => `${LIVE}:x`, -HOUR],
-		["a lock dated an hour ahead", () => `${LIVE}:x`, HOUR],
 		["our own process id, but not our lock", () => `${process.pid}:left-behind`, 0]
 	])("takes over the lock of %s at once", (_name, target, skew) => {
 		plant(target(), Date.now() + skew);
@@ -143,23 +141,23 @@ describe("withLock", () => {
 		expect(lstatSyncOrNull(lock)).toBeNull();
 	});
 
-	it("runs the work without a lock when none can be made, and says it isn't held", () => {
-		const r = withLock(join(dir, "no-such-folder", "state.json"), 0, (l) => ({ held: l.held, still: l.still() }));
-		expect(r).toEqual({ busy: false, value: { held: false, still: true } });
+	it("doesn't run the work when no lock can be made, and says why", () => {
+		const work = vi.fn();
+		const r = withLock(join(dir, "no-such-folder", "state.json"), 0, work);
+		expect(r).toMatchObject({ busy: true, error: expect.stringContaining("ENOENT") });
+		expect(work).not.toHaveBeenCalled();
 	});
 
-	it.skipIf(process.getuid?.() === 0)("runs the work without a lock when a stale one can't be removed, and says so once", () => {
+	it.skipIf(process.getuid?.() === 0)("doesn't run the work when a stale lock can't be moved, and says why", () => {
 		const sub = join(dir, "locked-folder");
 		mkdirSync(sub);
 		const p = join(sub, "state.json");
 		symlinkSync(`${deadPid()}:x`, `${p}.lock`);
 		chmodSync(sub, 0o500);
 		try {
-			expect(withLock(p, 0, (l) => l.held)).toEqual({ busy: false, value: false });
-			expect(withLock(p, 0, (l) => l.held)).toEqual({ busy: false, value: false });
-			const said = vi.mocked(console.error).mock.calls.filter(([m]) => String(m).includes("can't be removed"));
-			expect(said).toHaveLength(1);
-			expect(String(said[0]![0])).toContain(`${p}.lock`);
+			const work = vi.fn();
+			expect(withLock(p, 0, work)).toMatchObject({ busy: true, lockFile: `${p}.lock`, error: expect.stringContaining("EACCES") });
+			expect(work).not.toHaveBeenCalled();
 		} finally {
 			chmodSync(sub, 0o700);
 		}

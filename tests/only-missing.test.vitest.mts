@@ -243,7 +243,7 @@ describe("source", () => {
 			"cli/system.ts": 4,
 			"cli/tmux.ts": 11,
 			"index.ts": 1,
-			"lock.ts": 7,
+			"lock.ts": 1,
 			"scrub/store.ts": 2
 		});
 	});

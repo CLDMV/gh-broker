@@ -45,7 +45,9 @@ import {
 	spentAhead,
 	userOf,
 	withoutUser,
-	withoutUsers
+	withoutUsers,
+	StateBusy,
+	saveLocked
 } from "./otp.ts";
 import { assertAgentName, registeredAgents, versionWarning } from "./agents.ts";
 
@@ -66,7 +68,7 @@ export interface OtpDeps {
 	groups: () => Group[];
 	readState: (path: string) => StateReading;
 	writeState: (path: string, state: OtpState) => void;
-	/** Runs a read, a decision and a write with the state file's lock held; throws if the broker holds it. Without it the command runs unlocked. */
+	/** Runs a read, a decision and a write with the state file's lock held; throws when it can't have it. Only stores in tests leave it out. */
 	exclusive?: <T>(path: string, work: () => T) => T;
 	versions: () => { pkg: string | undefined; deployed: string | undefined };
 	/** Journal entry for an unlock (never fatal when it fails). */
@@ -235,57 +237,65 @@ function unlock(config: ConfigLayer, rest: string[], d: OtpDeps): number {
 	const statePath = statePathOf(config);
 	// The journal entry and the output come after the lock is released: they can be slow.
 	const after: Array<() => void> = [];
-	const code = d.exclusive
-		? d.exclusive(statePath, () => unlockLocked(config, user, all, d, after))
-		: unlockLocked(config, user, all, d, after);
+	saveLocked(d.exclusive, statePath, () => unlockDecision(config, user, all, d, after));
 	for (const f of after) f();
-	return code;
+	return 0;
 }
 
-function unlockLocked(config: ConfigLayer, user: string | undefined, all: boolean, d: OtpDeps, after: Array<() => void>): number {
+/** What `otp unlock` saves for the state as it reads: the write, or nothing. What it says goes to `after`. */
+function unlockDecision(
+	config: ConfigLayer,
+	user: string | undefined,
+	all: boolean,
+	d: OtpDeps,
+	after: Array<() => void>
+): (() => void) | undefined {
 	const statePath = statePathOf(config);
 	const read = d.readState(statePath);
 	if (read.status === "missing") {
 		after.push(() => d.log(`nothing to unlock: no state file at ${statePath}`));
-		return 0;
+		return;
 	}
 	const now = d.now();
 	if (read.status === "corrupt") {
 		if (!all)
 			throw new Error(`${statePath} is corrupt, so every user is locked; run "sudo gh-broker otp unlock --all" to rewrite it clean`);
-		// The old lastAcceptedStep can't be read back, so spend everything up to now instead.
-		d.writeState(statePath, spendRecentCodes(emptyState(), now));
-		after.push(() => auditUnlock(d, "*", "rewrote a corrupt state file"));
-		after.push(() => d.log(`rewrote the corrupt state file at ${statePath}; everyone is unlocked. ${afterUnlock(now)}`));
-		return 0;
+		return () => {
+			// The old lastAcceptedStep can't be read back, so spend everything up to now instead.
+			d.writeState(statePath, spendRecentCodes(emptyState(), now));
+			after.push(() => auditUnlock(d, "*", "rewrote a corrupt state file"));
+			after.push(() => d.log(`rewrote the corrupt state file at ${statePath}; everyone is unlocked. ${afterUnlock(now)}`));
+		};
 	}
 	// An unlock never lowers a mark, so one that is ahead stays and is named.
 	const ahead = seedsAhead(config, read.state, now);
 	if (all) {
-		d.writeState(statePath, spendRecentCodes(withoutUsers(read.state), now));
-		after.push(() => auditUnlock(d, "*"));
-		after.push(() => d.log(`cleared the lock state of every user in ${statePath}. ${afterUnlock(now, ahead)}`));
-		return 0;
+		return () => {
+			d.writeState(statePath, spendRecentCodes(withoutUsers(read.state), now));
+			after.push(() => auditUnlock(d, "*"));
+			after.push(() => d.log(`cleared the lock state of every user in ${statePath}. ${afterUnlock(now, ahead)}`));
+		};
 	}
 	if (!Object.hasOwn(read.state.users, user!)) {
 		after.push(() => d.log([`${user} has no lock state; nothing to clear`, ...ahead.map(aheadLine)].join("\n")));
-		return 0;
+		return;
 	}
-	// The unlock runs through the machine's admin-unlock event (its spend lands on the record's
-	// own counter, which is discarded here — the entry is deleted outright — and the global step
-	// is spent below, which is the spend that matters across users). Today's outcome keys off the
-	// entry's existence rather than the record's emptiness, so a machine "no-entry" for an
-	// all-zero entry still clears it.
-	const { outcome } = stepOtp(
-		personOf(userOf(read.state, user!)),
-		{ kind: "admin-unlock", by: d.sudoUser() || "root", now },
-		UNLOCK_MACHINE
-	);
-	const result = outcome?.reason === "unlocked" ? `unlocked ${user}` : `cleared ${user}'s counters (not hard-locked)`;
-	d.writeState(statePath, spendRecentCodes(withoutUser(read.state, user!), now));
-	after.push(() => auditUnlock(d, user!));
-	after.push(() => d.log(`${result}. ${afterUnlock(now, ahead)}`));
-	return 0;
+	return () => {
+		// The unlock runs through the machine's admin-unlock event (its spend lands on the record's
+		// own counter, which is discarded here — the entry is deleted outright — and the global step
+		// is spent below, which is the spend that matters across users). Today's outcome keys off the
+		// entry's existence rather than the record's emptiness, so a machine "no-entry" for an
+		// all-zero entry still clears it.
+		const { outcome } = stepOtp(
+			personOf(userOf(read.state, user!)),
+			{ kind: "admin-unlock", by: d.sudoUser() || "root", now },
+			UNLOCK_MACHINE
+		);
+		const result = outcome?.reason === "unlocked" ? `unlocked ${user}` : `cleared ${user}'s counters (not hard-locked)`;
+		d.writeState(statePath, spendRecentCodes(withoutUser(read.state, user!), now));
+		after.push(() => auditUnlock(d, user!));
+		after.push(() => d.log(`${result}. ${afterUnlock(now, ahead)}`));
+	};
 }
 
 /**
@@ -321,7 +331,7 @@ function lowerMark(config: ConfigLayer, seed: "normal" | "scrub", d: OtpDeps): v
 		if (!lower() || !(d.exclusive ? d.exclusive(statePath, write) : write())) return;
 	} catch (err) {
 		throw new Error(
-			`the new key is in use, but the OTP state could not be brought up to date (${(err as Error).message}), so its codes may still be refused as spent. Run "${NEW_KEY[seed]}" again; that makes another new key.`,
+			`the new key is in use, but the OTP state could not be brought up to date (${err instanceof StateBusy ? err.held : (err as Error).message}), so its codes may still be refused as spent. Run "${NEW_KEY[seed]}" again; that makes another new key.`,
 			{ cause: err }
 		);
 	}

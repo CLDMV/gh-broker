@@ -96,7 +96,7 @@ describe("root commands under the OTP state lock", () => {
 		const cfg = { ...config, otp: { seed: "cred:otp-seed", statePath } };
 		expect(await agentCommand("remove", ["repo"], cfg as any, d)).toBe(0);
 		const said = err.join("\n");
-		expect(said).toContain(`the broker is writing ${statePath}`);
+		expect(said).toContain(`holds the lock on ${statePath}`);
 		expect(said).toContain('"sudo gh-broker otp unlock repo" clears it later');
 		expect(said).not.toContain("nothing was changed");
 	});
