@@ -110,6 +110,18 @@ describe("holding_delete when the state can't be read before the archive is save
 		expect(h.deleteIssue).not.toHaveBeenCalled();
 	});
 
+	it("says nothing was changed when the state file is gone", async () => {
+		const gone = { ok: false as const, since: iso(T0), gone: "its state file is gone" };
+		const h = holding((at) => void vi.spyOn(at.store, "read").mockReturnValue(gone));
+		await expect(h.remove()).rejects.toThrow(
+			new RegExp(
+				`^scrub is unavailable: its state file is gone\\. Nothing was changed on GitHub — ${KEPT}the refund could not be saved \\(its state file is gone\\), so the op stays counted$`
+			)
+		);
+		expect(h.left()).toBe(4);
+		expect(h.deleteIssue).not.toHaveBeenCalled();
+	});
+
 	it("says the op stays counted when the chain was halted meanwhile", async () => {
 		const h = holding((at) => {
 			const state = at.readState();
