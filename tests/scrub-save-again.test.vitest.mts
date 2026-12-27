@@ -52,6 +52,7 @@ const { harness, cleanHarnessDirs, chainFixture, iso, T0 } = await import("./scr
 const { ScrubService } = await import("../src/scrub/service.ts");
 const { writeScrubFile } = await import("../src/cli/scrub.ts");
 const { hashToken } = await import("../src/scrub/reservations.ts");
+const { lockedState, saveRefused } = await import("../src/scrub/store.ts");
 
 afterAll(() => cleanHarnessDirs());
 
@@ -388,5 +389,25 @@ describe("a state file root wrote between GitHub's answer and the save", () => {
 		});
 		await expect(run()).resolves.toBeDefined();
 		dispatch.saved(h.readState().scrubs["scrub-1"]!.chains[0]!);
+	});
+});
+
+describe("a refusal of the state lock", () => {
+	const refusal = (path: string): unknown => {
+		try {
+			return lockedState(path, 0, () => "ran");
+		} catch (err) {
+			return err;
+		}
+	};
+
+	it("is worth another try when the lock is held, not when none can be made", () => {
+		const { statePath } = harness({ chains: [] });
+		symlinkSync(HOLDER, `${statePath}.lock`);
+		expect(saveRefused(refusal(statePath))).toBe(true);
+		unlinkSync(`${statePath}.lock`);
+		const unmade = refusal(`${statePath}.none/state.json`);
+		expect((unmade as Error).message).toContain("can't be made");
+		expect(saveRefused(unmade)).toBe(false);
 	});
 });
