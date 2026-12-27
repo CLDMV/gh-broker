@@ -48,7 +48,7 @@ import {
 	type ScrubState
 } from "./types.ts";
 import { errnoCode, errMessage, isChainArchive } from "./narrow.ts";
-import { withLock, type LockHandle } from "../lock.ts";
+import { heldText, requireLock, withLock, type LockHandle, type LockResult } from "../lock.ts";
 
 /** The archive folder's name, inside the store's directory (design #291 §3a). */
 export const ARCHIVE_DIR = "archive";
@@ -181,8 +181,20 @@ export function ensureStoreDirs(path: string, owner?: { uid: number; gid: number
 /** The locks this process holds, so a step taken under one doesn't wait for its own. */
 const held = new Map<string, LockHandle>();
 
-/** Runs `work` with the state file's lock held: no other writer gets between its look at the file and its rename (#396). */
-export function lockedState<T>(path: string, wait: number, work: (lock: LockHandle) => T, note = ""): T {
+/** A lock the work didn't get: somebody may hold it, or none can be made. */
+export type LockRefusal = Extract<LockResult<never>, { busy: true }>;
+
+/**
+ * Runs `work` with the state file's lock held: no other writer gets between its look at the file and its rename (#396).
+ * Without the lock `work` doesn't run. `refused` words that for the caller; the default says only that nothing was
+ * saved, since the broker may already have done the work on GitHub.
+ */
+export function lockedState<T>(
+	path: string,
+	wait: number,
+	work: (lock: LockHandle) => T,
+	refused = (r: LockRefusal): Error => new Error(`the scrub state could not be saved: ${heldText(path, r.holder, r.lockFile, r.error)}`)
+): T {
 	const mine = held.get(path);
 	if (mine) return work(mine);
 	const r = withLock(path, wait, (lock) => {
@@ -193,16 +205,8 @@ export function lockedState<T>(path: string, wait: number, work: (lock: LockHand
 			held.delete(path);
 		}
 	});
-	if (r.busy)
-		throw new Error(
-			`the scrub state could not be saved: another gh-broker process (${r.holder ?? "unknown"}) is writing it (${r.lockFile})${note}`
-		);
+	if (r.busy) throw refused(r);
 	return r.value;
-}
-
-/** Before a rename: a writer that slept until its lock was taken over must not write. */
-export function requireLock(lock: LockHandle, path: string, note = ""): void {
-	if (!lock.still()) throw new Error(`the lock on ${path} was lost${note}`);
 }
 
 export class ScrubStore {

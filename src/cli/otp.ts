@@ -28,7 +28,7 @@ import type { OtpConfig, SecretsConfig } from "../types.ts";
 import { emptyState, validState, type OtpState, type StateReading } from "../otp/state.ts";
 import { OTP_DEFAULTS } from "../otp/policy.ts";
 import { statSignature, writeFileAtomic, type AtomicWriteIo } from "../write-all.ts";
-import { heldText, withLock, type LockHandle } from "../lock.ts";
+import { heldText, requireLock, withLock, type LockHandle } from "../lock.ts";
 
 export { writeFileAtomic, type AtomicWriteIo };
 import { base32Encode } from "../otp/totp.ts";
@@ -361,7 +361,7 @@ export function stateStore(
 			const expected = seen.get(path);
 			const beforeRename = (): void => {
 				// A command whose lock was removed must not write over the next holder.
-				if (lock && !lock.still()) throw new Error(`the lock on ${path} was lost; nothing was changed, run the command again`);
+				requireLock(lock, path, "; nothing was changed, run the command again");
 				if (fileSignature(path, stat) !== expected)
 					throw new Error(`${path} changed while this command ran (the broker wrote to it); nothing was changed, run the command again`);
 			};
