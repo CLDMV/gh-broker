@@ -58,9 +58,15 @@ describe("deleteSent: one entry per DELETE that is not settled", () => {
 	it("a DELETE GitHub clearly refused (422) takes its own entry out again and keeps `attempted`", async () => {
 		const h = harness({ chains: [chainFixture()] });
 		repoStays(h);
-		fn(h.github.repoDelete).mockRejectedValue(await realError(answerWith(422)));
+		const refusal = await realError(answerWith(422));
+		let sending: string[] = [];
+		fn(h.github.repoDelete).mockImplementation(async () => {
+			sending = chainOf(h).deleteSent ?? [];
+			throw refusal;
+		});
 		await expect(reserveAndDelete(h)).rejects.toThrow(/the delete failed/);
 		const chain = chainOf(h);
+		expect(sending).toHaveLength(1);
 		expect(chain.delete.attempted).not.toBeNull();
 		expect(chain.deleteSent ?? []).toEqual([]);
 	});
