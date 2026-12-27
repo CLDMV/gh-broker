@@ -635,7 +635,7 @@ describe("settings_restore failures reach manual.md (#384)", () => {
 		await expect(h.call(actionArgs({ action: "settings_restore", kinds: ["labels"] }))).resolves.toMatchObject({
 			failed: { labels: [{ item: "bug", status: 500 }] }
 		});
-		expect(h.manual()).toMatch(/the restore of labels "bug" failed with 500 — waivable with restore_waive/);
+		expect(h.manual()).toMatch(/the restore of labels "bug" failed with 500 — only root can waive it/);
 	});
 
 	it("36: a refused save of the failure, then the retry: the line is in manual.md", async () => {
