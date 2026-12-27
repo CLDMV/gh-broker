@@ -1776,7 +1776,8 @@ const CALLERS: Caller383[] = [
 			return [...row.calls, row.open!.args].map((args) => ({
 				name: `reserve ${String(args.kind)}`,
 				action,
-				state: on(chainOf()),
+				// The other chain's session holds the whole write share, which refuses a reserve of kind open.
+				state: args.kind === "open" ? () => stateOf([chainOf()]) : on(chainOf()),
 				args: { action, ...args }
 			}));
 		const own: Record<string, () => ScrubState> = {
