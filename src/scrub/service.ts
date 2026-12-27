@@ -5730,7 +5730,7 @@ export class ScrubService implements ScrubVerbs {
 			const record = out.find(([k]) => k === nodeId)?.[1];
 			if (!record) continue;
 			const sent = open.includes(nodeId);
-			const seen = await lookById(ctx, { key: nodeId, nodeId, record, to: "back" }, sent);
+			const seen = await lookById(ctx, { key: nodeId, nodeId, record, to: "back" });
 			if (seen.is === "there") return { pick: nodeId, holding: seen.number, open: sent, skipped };
 			if (seen.is === "arrived") return { pick: nodeId, back: seen, skipped };
 			if (seen.is === "lost") {
