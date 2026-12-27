@@ -16,7 +16,7 @@
 /** Root's side of an unanswered DELETE (#383): `resolve <chain> delete`, `retire`, and a move with no answer. */
 
 import { describe, it, expect, vi, afterAll } from "vitest";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, renameSync } from "node:fs";
 import { join } from "node:path";
 import { scrubCommand, writeScrubFile, type ScrubDeps } from "../src/cli/scrub.ts";
 import { readScrubFile } from "../src/scrub/store.ts";
@@ -144,8 +144,9 @@ describe("retire waits 10 minutes for a DELETE that may still be on its way", ()
 
 	it("an hour later it retires and writes the line about a late delete to manual.md", async () => {
 		const sent = iso(T0 - HOUR);
-		const r = rig(chainFixture({ delete: { attempted: sent, confirmed: null }, deleteSent: [sent] }));
-		expect(await scrubCommand("retire", [REPO], r.config, r.deps)).toBe(0);
+		const r = rig(chainFixture({ movedOut: {}, delete: { attempted: sent, confirmed: null }, deleteSent: [sent] }));
+		// A delete was sent, so retire takes the number of issues left behind.
+		expect(await scrubCommand("retire", [REPO, "--strand", "0"], r.config, r.deps)).toBe(0);
 		expect(r.chainNow().phase).toBe("aborted");
 		const manual = readFileSync(join(r.dir, "manual.md"), "utf8");
 		expect(manual).toContain(`A delete of ${REPO} was sent at ${sent} and was never confirmed by its answer.`);
@@ -154,6 +155,11 @@ describe("retire waits 10 minutes for a DELETE that may still be on its way", ()
 
 	it("an open move needs --strand, with GitHub unreachable, and is written to manual.md", async () => {
 		const r = rig(chainFixture({ movedOut: movedPending, transfers: { "node-9": iso(T0 - MINUTE) } }));
+		const unreachable = async (): Promise<never> => {
+			throw new Error("GitHub is unreachable");
+		};
+		r.deps.holdingRepoId = unreachable;
+		r.deps.issueNodeById = unreachable;
 		const before = r.bytes();
 		expect(await scrubCommand("retire", [REPO], r.config, r.deps)).toBe(1);
 		expect(r.bytes().equals(before)).toBe(true);
@@ -260,7 +266,7 @@ describe("33b, 33c, 33g: the edges of the release", () => {
 
 describe("40: retire at 9:59 and at 10:00", () => {
 	const entries: Array<[string, (sent: string) => Record<string, unknown>]> = [
-		["a delete", (sent) => ({ delete: { attempted: sent, confirmed: null }, deleteSent: [sent] })]
+		["a delete", (sent) => ({ movedOut: {}, delete: { attempted: sent, confirmed: null }, deleteSent: [sent] })]
 	];
 
 	it.each(entries)("%s: refused at 9:59, the file byte-identical", async (_name, over) => {
@@ -272,7 +278,7 @@ describe("40: retire at 9:59 and at 10:00", () => {
 
 	it.each(entries)("%s: works at 10:00", async (_name, over) => {
 		const r = rig(chainFixture(over(iso(T0 - 10 * MINUTE))));
-		expect(await scrubCommand("retire", [REPO], r.config, r.deps)).toBe(0);
+		expect(await scrubCommand("retire", [REPO, "--strand", "0"], r.config, r.deps)).toBe(0);
 		expect(r.chainNow().phase).toBe("aborted");
 	});
 });
@@ -302,6 +308,7 @@ describe("reset says what it forgets", () => {
 	it("warns about an open DELETE and an open transfer", async () => {
 		const sent = iso(T0 - MINUTE);
 		const r = rig(chainFixture({ deleteSent: [sent], movedOut: movedPending, transfers: { "node-9": sent } }));
+		r.deps.rename = (from, to) => renameSync(from, to);
 		expect(await scrubCommand("reset", [], r.config, r.deps)).toBe(0);
 		const text = r.logs.join("\n");
 		expect(text).toContain(`Warning: a delete of ${REPO} was sent at ${sent} and GitHub didn't confirm it.`);
