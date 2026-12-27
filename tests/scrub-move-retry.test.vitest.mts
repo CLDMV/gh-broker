@@ -559,6 +559,16 @@ describe("root's commands over an open move", () => {
 		expect(r.out.join("\n")).not.toContain("never confirmed it");
 	});
 
+	it("14: retire never says both that nothing will move an issue and that a move of it is open", async () => {
+		const record = before({ movedOut: { n4: held(4) }, transfers: { n4: iso(T0) } });
+		const { h } = broker(record);
+		const r = root(h, { issueNodeById: async () => at("n4", 1, HOLDING_ID) });
+		await r.run("retire");
+		const text = r.out.join("\n");
+		expect(text).toContain(`In the holding repo or already in ${REPO}, as a transfer back got no answer (1): #4`);
+		expect(text).not.toContain("nothing will move them back");
+	});
+
 	it("18: after a returned issue on the wrong number is accepted, it is recorded once and nothing is open", async () => {
 		const record = created({
 			transfers: { n4: iso(T0) },
