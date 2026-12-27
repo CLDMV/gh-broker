@@ -69,6 +69,7 @@ describe("a transfer to holding that got no answer", () => {
 		transferHangs(h);
 		stillInOldRepo(h);
 		await expect(h.call({ action: "issue_transfer_out", ...ARGS })).rejects.toThrow();
+		expect(Object.keys(chainOf(h).transfers ?? {})).toEqual(["node-4"]);
 		fn(h.github.transferIssueToHolding).mockResolvedValue({ nodeId: "node-4-holding", number: 1 });
 		h.clock.t += 20 * MINUTE;
 		await h.call({ action: "issue_transfer_out", ...ARGS });
@@ -90,6 +91,7 @@ describe("a transfer to holding that got no answer", () => {
 		transferHangs(h);
 		stillInOldRepo(h);
 		await expect(h.call({ action: "issue_transfer_out", ...ARGS })).rejects.toThrow();
+		expect(Object.keys(chainOf(h).transfers ?? {})).toEqual(["node-4"]);
 		inHolding(h);
 		fn(h.github.allIssues).mockResolvedValue({ count: 0, lowest: undefined });
 		h.clock.t += 5 * MINUTE;
@@ -102,8 +104,14 @@ describe("a transfer to holding that got no answer", () => {
 	it("24: a transfer GitHub refused (404) takes its entry and its record back and refunds the budget", async () => {
 		const h = harness({ chains: [outChain()] });
 		fn(h.github.allIssues).mockResolvedValue({ count: 1, lowest: 4 });
-		fn(h.github.transferIssueToHolding).mockRejectedValue(await realError(answerWith(404)));
+		const refusal = await realError(answerWith(404));
+		let sending: string[] = [];
+		fn(h.github.transferIssueToHolding).mockImplementation(async () => {
+			sending = Object.keys(chainOf(h).transfers ?? {});
+			throw refusal;
+		});
 		await expect(h.call({ action: "issue_transfer_out", ...ARGS })).rejects.toThrow(/nothing was written, and the op is refunded/);
+		expect(sending).toEqual(["node-4"]);
 		expect(chainOf(h).transfers ?? {}).toEqual({});
 		expect(chainOf(h).movedOut["pending:node-4"]).toBeUndefined();
 		expect(chainOf(h).sessions[0]!.remaining.transfersOut).toBe(3);
