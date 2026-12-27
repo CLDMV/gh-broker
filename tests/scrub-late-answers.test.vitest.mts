@@ -206,9 +206,13 @@ describe("a move without an answer holds the delete until it is confirmed", () =
 describe("one running action per repo", () => {
 	it.each(["issue_transfer_out", "abort"])("%s is refused while another action runs for the repo id", async (action) => {
 		const h = harness({ chains: [chainFixture()] });
-		(h.service as unknown as { createInFlight: Map<number, string> }).createInFlight.set(11, "repo_delete");
+		(h.service as unknown as { createInFlight: Map<number, unknown> }).createInFlight.set(11, {
+			action: "repo_delete",
+			repo: "example-org/repo",
+			since: iso(T0)
+		});
 		await expect(h.call({ action, ...ARGS })).rejects.toThrow(
-			`a repo_delete is already in flight for example-org/repo in this daemon — its earlier call is still running; retry when it finishes. Nothing was run.`
+			`a repo_delete is already in flight for example-org/repo in this daemon — its earlier call is still running; retry when it finishes. Nothing was run. It has been running since ${iso(T0)}.`
 		);
 	});
 });
