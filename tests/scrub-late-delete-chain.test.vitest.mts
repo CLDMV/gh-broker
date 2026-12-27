@@ -503,6 +503,7 @@ describe("the holding repo's count before the DELETE", () => {
 		await reserve(h);
 		await deleteCall(h);
 		const last = (mock: unknown): number => fn(mock).mock.invocationCallOrder.at(-1)!;
+		expect(fn(h.github.holdingIssues)).toHaveBeenCalled();
 		expect(last(h.github.allIssues)).toBeLessThan(last(h.github.holdingIssues));
 		expect(last(h.github.holdingIssues)).toBeLessThan(last(h.github.maxIssueNumber));
 	});
