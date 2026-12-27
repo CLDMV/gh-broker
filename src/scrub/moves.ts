@@ -140,10 +140,10 @@ const rootResolve = (chain: ChainRecord, nodeId: string): string =>
 	`sudo gh-broker scrub resolve ${shellQuote(chain.oldName)} ${shellQuote(nodeId)}`;
 
 /**
- * What a read by the issue's id says. `open` is set for a move whose request got no answer: there the old repo
- * under the recorded number is the state from before the issue was moved out, so it can be an old read.
+ * What a read by the issue's id says. The old repo under the recorded number is also the state from before the
+ * issue was moved out, so it never shows a move back that has arrived: it can be an old read.
  */
-export async function lookById(ctx: LookContext, move: Omit<OpenMove, "at">, open = true): Promise<ById> {
+export async function lookById(ctx: LookContext, move: Omit<OpenMove, "at">): Promise<ById> {
 	const { chain } = ctx;
 	const { record, nodeId, key } = move;
 	const n = record.originalNumber;
@@ -184,7 +184,7 @@ export async function lookById(ctx: LookContext, move: Omit<OpenMove, "at">, ope
 		}
 		const destination = backRepoId(chain);
 		if (place.node.repoDatabaseId === destination) {
-			if (open && destination === chain.oldId && place.at === "old")
+			if (destination === chain.oldId && place.at === "old")
 				return {
 					is: "unknown",
 					why: `GitHub still shows issue #${n} in ${chain.oldName} under its number from before it was moved out, which can be an old read`
