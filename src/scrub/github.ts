@@ -63,13 +63,13 @@ export { parseTimeout } from "./request-limit.ts";
  */
 export class GraphqlNoDataError extends Error {
 	readonly graphqlErrors: Array<Record<string, unknown>>;
-	/** What came with the errors, where the caller kept it. */
-	readonly data: unknown;
-	constructor(message: string, graphqlErrors: Array<Record<string, unknown>>, data?: unknown) {
+	/** Set for a mutation: its field, and what came beside the errors. */
+	readonly answer: { mutation: string; data: unknown } | undefined;
+	constructor(message: string, graphqlErrors: Array<Record<string, unknown>>, answer?: { mutation: string; data: unknown }) {
 		super(message);
 		this.name = "GraphqlNoDataError";
 		this.graphqlErrors = graphqlErrors;
-		this.data = data;
+		this.answer = answer;
 	}
 }
 
@@ -618,7 +618,8 @@ export function scrubGithub(source: () => Octokit, holdingRepo: string, opts: { 
 					if (envelope?.errors !== undefined)
 						throw new GraphqlNoDataError(
 							`the issue could not be deleted (${JSON.stringify(envelope.errors)})`,
-							isRecordArray(envelope.errors) ? envelope.errors : []
+							isRecordArray(envelope.errors) ? envelope.errors : [],
+							{ mutation: "deleteIssue", data: envelope.data }
 						);
 				}
 			),
@@ -782,14 +783,20 @@ export function scrubGithub(source: () => Octokit, holdingRepo: string, opts: { 
 			gql(octokit(), `mutation($issueId:ID!){pinIssue(input:{issueId:$issueId}){issue{id}}}`, { issueId: nodeId }, signal()).then(
 				(envelope) => {
 					if (envelope?.errors !== undefined)
-						throw new GraphqlNoDataError(`pin issue ${nodeId}`, isRecordArray(envelope.errors) ? envelope.errors : []);
+						throw new GraphqlNoDataError(`pin issue ${nodeId}`, isRecordArray(envelope.errors) ? envelope.errors : [], {
+							mutation: "pinIssue",
+							data: envelope.data
+						});
 				}
 			),
 		unpinIssue: (nodeId) =>
 			gql(octokit(), `mutation($issueId:ID!){unpinIssue(input:{issueId:$issueId}){issue{id}}}`, { issueId: nodeId }, signal()).then(
 				(envelope) => {
 					if (envelope?.errors !== undefined)
-						throw new GraphqlNoDataError(`unpin issue ${nodeId}`, isRecordArray(envelope.errors) ? envelope.errors : []);
+						throw new GraphqlNoDataError(`unpin issue ${nodeId}`, isRecordArray(envelope.errors) ? envelope.errors : [], {
+							mutation: "unpinIssue",
+							data: envelope.data
+						});
 				}
 			),
 		setLabels: (fullName, number, labels) => {
@@ -1262,7 +1269,10 @@ async function transferIssueOf(
 	);
 	const errors = envelope?.errors;
 	if (envelope === undefined || errors !== undefined)
-		throw new GraphqlNoDataError(`the transfer could not be read (${JSON.stringify(errors ?? "no data")})`, errors ?? [], envelope?.data);
+		throw new GraphqlNoDataError(`the transfer could not be read (${JSON.stringify(errors ?? "no data")})`, errors ?? [], {
+			mutation: "transferIssue",
+			data: envelope?.data
+		});
 	const transfer = gqlObject(gqlOptional(envelope.data, "transferIssue"), "transferIssue");
 	const issue = gqlObject(gqlOptional(transfer, "issue"), "transferIssue.issue");
 	const nodeId = gqlString(issue, "id", "transferIssue.issue");
@@ -1290,11 +1300,10 @@ async function transferNodeBack(
 	);
 	const errors = envelope?.errors;
 	if (envelope === undefined || errors !== undefined)
-		throw new GraphqlNoDataError(
-			`the transfer back could not be read (${JSON.stringify(errors ?? "no data")})`,
-			errors ?? [],
-			envelope?.data
-		);
+		throw new GraphqlNoDataError(`the transfer back could not be read (${JSON.stringify(errors ?? "no data")})`, errors ?? [], {
+			mutation: "transferIssue",
+			data: envelope?.data
+		});
 	const transfer = gqlObject(gqlOptional(envelope.data, "transferIssue"), "transferIssue");
 	const issue = gqlObject(gqlOptional(transfer, "issue"), "transferIssue.issue");
 	const number = gqlNumber(issue, "number", "transferIssue.issue");
