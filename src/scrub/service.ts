@@ -4871,7 +4871,7 @@ export class ScrubService implements ScrubVerbs {
 				}
 			},
 			sleep: (ms) => this.sleep(ms),
-			refused: (err) => this.isRefundable(err) || this.isForbidden(err),
+			refused: (err) => this.moveRefused(err),
 			stops: (err) => this.isRateLimit(err) || this.isForbidden(err)
 		};
 	}
@@ -5067,6 +5067,26 @@ export class ScrubService implements ScrubVerbs {
 			this.writeChain(state, scrubId, { ...undone, movedOut, sessions });
 			return "the op is refunded";
 		}, refundUnsaved);
+	}
+
+	/**
+	 * Whether GitHub clearly refused a move, so that nothing was moved: the one decision that lets a request end a
+	 * move's entry. A GraphQL answer refuses only when `transferIssue` has no data, every error is about the
+	 * mutation itself and every error is of a refusing kind. Anything else is no answer, and the issue is looked up.
+	 */
+	private moveRefused(err: unknown): boolean {
+		const errors = isRecord(err) && isRecordArray(err.graphqlErrors) ? err.graphqlErrors : undefined;
+		if (errors === undefined) return this.isRefundable(err) || this.isForbidden(err);
+		const data = isRecord(err) && isRecord(err.data) ? err.data.transferIssue : undefined;
+		const aboutIt = ({ path }: Record<string, unknown>): boolean =>
+			path === undefined || (Array.isArray(path) && path.length === 1 && path[0] === "transferIssue");
+		const refusing = new Set<unknown>(["RATE_LIMITED", "NOT_FOUND", "UNPROCESSABLE", "FORBIDDEN"]);
+		return (
+			(data === undefined || data === null) &&
+			errors.length > 0 &&
+			errors.every((e) => aboutIt(e)) &&
+			errors.every((e) => refusing.has(e.type ?? (isRecord(e.extensions) ? e.extensions.code : undefined)))
+		);
 	}
 
 	private isRateLimit(err: unknown): boolean {
