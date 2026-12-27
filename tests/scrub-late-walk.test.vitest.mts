@@ -54,7 +54,9 @@ const walkChain = (over: Record<string, unknown> = {}) =>
 
 /** The harness with the reads the walk and the archive make, answered. */
 function rig(chain: Record<string, unknown>, author?: string): Harness {
-	const h = harness({ chains: [chain], holdingRepo: "example-org/holding" });
+	const h = harness({ chains: [chain] });
+	// The broker takes this name from its config, which requires it; the batch harness builds its service without one.
+	Object.assign(h.service, { holdingRepoName: "example-org/holding" });
 	fn(h.github.identity).mockResolvedValue({ id: 42, fullName: NAME });
 	fn(h.github.issueNodeById).mockImplementation(async (nodeId: string) => ({ nodeId, number: 101, repoDatabaseId: 2 }));
 	fn(h.github.transferNode).mockResolvedValue({ number: 1, fullName: NAME });

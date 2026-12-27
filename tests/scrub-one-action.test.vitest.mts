@@ -1671,6 +1671,16 @@ describe("each save after a wait asks for the chain it started on (#440)", () =>
 		expect(JSON.stringify(h.chain())).toBe(x);
 	});
 
+	it("the entry of a refused delete", async () => {
+		const hold = TABLE.repo_delete!.hold!;
+		const h = harness(hold.state());
+		const held = await h.start({ action: "repo_delete", ...hold.args }, "repoDelete");
+		const x = replaceX(h);
+		held.release(refundable(404));
+		await held.running.catch(() => undefined);
+		expect(JSON.stringify(h.chain())).toBe(x);
+	});
+
 	it("the halt of a chain", async () => {
 		const h = harness(on(recreated({ movedOut: inHolding }))());
 		h.mocks.transferNode.mockImplementation(async () => ({ number: 9, fullName: REPO }));
