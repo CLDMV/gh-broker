@@ -117,7 +117,6 @@ import {
 	chainOver,
 	recordedNodes,
 	retireWay,
-	mayBeOf,
 	recordSecond
 } from "./reservations.ts";
 import { PACKAGE_NAME_MAX } from "../core/verbs/npm-registry.ts";
@@ -142,8 +141,7 @@ import {
 	confirmMove,
 	deleteWaits,
 	lookAt,
-	lookById,
-	lookListed,
+	lookEach,
 	moveBeforeCreate,
 	moveBeforeRepo,
 	moveText,
@@ -155,6 +153,7 @@ import {
 	withTransfer,
 	type Arrival,
 	type LookContext,
+	type MovedRecord,
 	type Seen,
 	type MoveHost,
 	type OpenMove,
@@ -4953,14 +4952,9 @@ export class ScrubService implements ScrubVerbs {
 			let chain = scope2.chain;
 			let shifted: HaltRecord | undefined;
 			for (const arrival of arrivals) {
-				const recorded = recordArrival(chain, arrival, { at: iso(this.effectiveNow(state)), end });
-				if (recorded.halt) {
-					shifted = recorded.halt;
-					chain = { ...this.applyHalt(chain, recorded.halt), claim: null };
-					continue;
-				}
-				chain = advance(recorded.chain);
-				if (recorded.line) this.manualLine(scope.scrub.scrubId, chain.oldName, recorded.line);
+				const applied = this.applyArrival(scope.scrub.scrubId, chain, arrival, { at: iso(this.effectiveNow(state)), end });
+				shifted = applied.halt ?? shifted;
+				chain = applied.chain;
 			}
 			this.writeChain(state, scope.scrub.scrubId, chain);
 			return { phase: chain.phase, halt: shifted };
@@ -5218,61 +5212,65 @@ export class ScrubService implements ScrubVerbs {
 		const [fresh] = out.filter(([k]) => !later.includes(k)).sort((a, b) => a[1].originalNumber - b[1].originalNumber);
 		const skipped: string[] = [];
 		if (fresh) return { pick: fresh[0], skipped };
-		const lost = new Map<string, ChainRecord["movedOut"][string]>();
-		let unread = false;
-		let retire = false;
-		for (const nodeId of later) {
+		const moves = later.flatMap((nodeId): Array<Omit<OpenMove, "at">> => {
 			const record = out.find(([k]) => k === nodeId)?.[1];
-			if (!record) continue;
-			const sent = open.includes(nodeId);
-			const seen = await lookById(ctx, { key: nodeId, nodeId, record, to: "back" });
-			if (seen.is === "there") return { pick: nodeId, holding: seen.number, open: sent, skipped };
-			if (seen.is === "arrived") return { pick: nodeId, back: seen, skipped };
-			if (seen.is === "lost") {
-				lost.set(nodeId, record);
-				retire = true;
-			} else if (seen.is === "unknown") {
+			return record ? [{ key: nodeId, nodeId, record, to: "back" }] : [];
+		});
+		let retire = false;
+		for await (const looked of lookEach(ctx, moves)) {
+			const { seen } = looked;
+			const [move] = looked.moves;
+			if (!move) continue;
+			if (looked.lost) retire = true;
+			if (seen.is === "there") return { pick: move.key, holding: seen.number, open: open.includes(move.key), skipped };
+			if (seen.is === "arrived") return { pick: seen.keys[0], back: seen, skipped };
+			if (seen.is === "unknown") {
 				skipped.push(seen.why);
 				if (seen.apart) retire = true;
-			} else {
-				unread = true;
-				skipped.push(`#${record.originalNumber} could not be read (${escapeText(errMessage(seen.error))}): run abort again`);
-			}
+			} else if (looked.lost) {
+				const group = looked.moves.map((m): [string, ChainRecord["movedOut"][string]] => [m.key, m.record]);
+				const why = looked.unasked ? "" : `, and could not be looked up (${escapeText(errMessage(seen.error))})`;
+				skipped.push(`${notFound(group)}${why}`);
+			} else skipped.push(`#${move.record.originalNumber} could not be read (${escapeText(errMessage(seen.error))}): run abort again`);
 		}
-		const looked = new Set<number>();
-		for (const { createdAt } of lost.values()) {
-			const second = recordSecond({ createdAt });
-			if (createdAt === undefined || second === undefined || looked.has(second)) continue;
-			looked.add(second);
-			const group = [...lost].filter(([, m]) => mayBeOf(m, second));
-			if (unread) {
-				skipped.push(notFound(group));
-				continue;
-			}
-			const found = await lookListed(ctx, createdAt, lost);
-			if (found.is === "arrived") return { pick: found.keys[0], back: found, skipped };
-			if (found.is === "unknown") skipped.push(found.why);
-			else if (found.is === "unreachable")
-				skipped.push(`${notFound(group)}, and could not be looked up (${escapeText(errMessage(found.error))})`);
-		}
-		if (lost.size > 0 && looked.size === 0) skipped.push(`${notFound([...lost])}, with no creation time recorded to look up by`);
 		return { skipped, retire };
 	}
 
-	/** Record issues as back in the old repo; true when that ends the chain. `nodes` are what they are there. */
-	private writeReturned(
+	/** What one arrival makes of the chain: the record, the halt it may bring, the phase and the line for `manual.md`. */
+	private applyArrival(
+		scrubId: string,
+		chain: ChainRecord,
+		arrival: Arrival,
+		{ at, end = false, note = "" }: { at: string; end?: boolean; note?: string }
+	): { chain: ChainRecord; halt?: HaltRecord } {
+		const recorded = recordArrival(chain, arrival, { at, end });
+		if (recorded.halt) return { chain: { ...this.applyHalt(chain, recorded.halt), claim: null }, halt: recorded.halt };
+		const written = advance(recorded.chain);
+		if (recorded.line) this.manualLine(scrubId, written.oldName, `${recorded.line}${note}`);
+		return { chain: written };
+	}
+
+	/**
+	 * Write one arrival, in the caller's section. `record` stands in for a record that is no longer there, and
+	 * `end` lets a last issue back end the chain.
+	 */
+	private writeArrival(
 		state: ScrubState,
 		scope: { scrub: ScrubRecord; chain: ChainRecord },
-		keys: string[],
-		nodes: Array<{ number: number; nodeId?: string }>,
-		deleted: ChainRecord["delete"]
-	): boolean {
-		const { chain } = scope;
-		const at = iso(this.effectiveNow(state));
-		const recorded = recordArrival({ ...chain, delete: deleted }, { to: "back", keys, nodes }, { at, end: true });
-		if (recorded.line) this.manualLine(scope.scrub.scrubId, chain.oldName, recorded.line);
-		this.writeChain(state, scope.scrub.scrubId, recorded.chain);
-		return recorded.chain.phase !== chain.phase;
+		arrival: Arrival,
+		{ record, deleted, end, note }: { record?: MovedRecord; deleted?: ChainRecord["delete"]; end?: boolean; note?: string }
+	): ChainRecord {
+		const [key] = arrival.keys;
+		const movedOut = { ...scope.chain.movedOut };
+		if (record && key !== undefined) movedOut[key] ??= record;
+		const chain = { ...scope.chain, movedOut, ...(deleted ? { delete: deleted } : {}) };
+		const applied = this.applyArrival(scope.scrub.scrubId, chain, arrival, {
+			at: iso(this.effectiveNow(state)),
+			...(end ? { end } : {}),
+			...(note ? { note } : {})
+		});
+		this.writeChain(state, scope.scrub.scrubId, applied.chain);
+		return applied.chain;
 	}
 
 	/** Change the live chain with this old id in a short section of its own. Returns false when there is none. */
@@ -6339,19 +6337,7 @@ export class ScrubService implements ScrubVerbs {
 		// node id) — re-key the pre-record when they differ.
 		await this.savingAnswer(`issue #${lowest} was transferred to holding`, (state) => {
 			const scope2 = this.resolveSentScope(state, action, scope);
-			const movedOut = { ...scope2.chain.movedOut };
-			const recorded = movedOut[`pending:${node.nodeId}`] ?? {
-				originalNumber: lowest,
-				resolution: "in-holding" as const,
-				createdAt: node.createdAt
-			};
-			delete movedOut[`pending:${node.nodeId}`];
-			movedOut[transferred.nodeId] = recorded;
-			this.writeChain(state, scope2.scrub.scrubId, {
-				...withoutTransfer(scope2.chain, node.nodeId),
-				movedOut,
-				maxNumber: Math.max(scope2.chain.maxNumber, lowest)
-			});
+			this.writeArrival(state, scope2, { to: "holding", keys: [move.key], nodes: [transferred] }, { record: move.record });
 		});
 		const phase = await this.movedOutWhenEmpty(action, scope);
 		return {
@@ -6580,7 +6566,8 @@ export class ScrubService implements ScrubVerbs {
 				const { keys, nodes } = next.back;
 				const originals = pending.filter(([k]) => keys.includes(k)).map(([, m]) => m.originalNumber);
 				landed = { returned: oneOf(originals), numberAfterReturn: oneOf(nodes.map((n) => n.number)) };
-				phaseChanged = this.writeReturned(state, scope2, keys, nodes, reset);
+				const back = this.writeArrival(state, scope2, { to: "back", keys, nodes }, { deleted: reset, end: true });
+				phaseChanged = back.phase !== scope2.chain.phase;
 				return;
 			}
 			retryBefore = scope2.chain.retry;
@@ -6660,7 +6647,8 @@ export class ScrubService implements ScrubVerbs {
 		const keys = outcome.is === "answered" ? [transferUsed().nodeId] : outcome.arrival.keys;
 		await this.savingAnswer(`the issue was transferred back as #${returned.map((n) => n.number).join(", #")}`, (state) => {
 			const scope2 = this.resolveSentScope(state, action, scope);
-			phaseChanged = this.writeReturned(state, scope2, keys, returned, scope2.chain.delete);
+			const back = this.writeArrival(state, scope2, { to: "back", keys, nodes: returned }, { end: true });
+			phaseChanged = back.phase !== scope2.chain.phase;
 		});
 		return done({ returned: transfer.originalNumber, numberAfterReturn: oneOf(returned.map((n) => n.number)) });
 	}
@@ -9809,21 +9797,8 @@ export class ScrubService implements ScrubVerbs {
 					scope,
 					"The issue had already landed on GitHub; a later call adopts it."
 				);
-				const movedOut = { ...scope2.chain.movedOut };
-				movedOut[sourceNodeId] = { ...entry[1], resolution: "transferred-back", landedNumber: landed };
-				phase = advance({ ...scope2.chain, movedOut, nextNumber: landed + 1, claim: null }).phase;
-				this.manualLine(
-					scope.scrub.scrubId,
-					scope.chain.oldName,
-					`issue #${original} landed as #${landed} (adopted from an earlier transfer)`
-				);
-				this.writeChain(state, scope2.scrub.scrubId, {
-					...withoutTransfer(scope2.chain, sourceNodeId),
-					movedOut,
-					nextNumber: landed + 1,
-					phase,
-					claim: null
-				});
+				const arrival: Arrival = { to: "back", keys: [sourceNodeId], nodes: [{ nodeId: sourceNodeId, number: landed }] };
+				phase = this.writeArrival(state, scope2, arrival, { record: entry[1], note: " (adopted from an earlier transfer)" }).phase;
 			});
 			return { result: { transferred: original, landed, adopted: true, phase }, audit: context };
 		}
@@ -9903,25 +9878,8 @@ export class ScrubService implements ScrubVerbs {
 		let writtenPhase: ChainPhase = scope.chain.phase;
 		await this.savingAnswer(`issue #${original} was transferred back as #${landed}`, (state) => {
 			const scope2 = this.resolveSentScope(state, action, scope);
-			const movedOut = { ...scope2.chain.movedOut };
-			delete movedOut[`pending:${sourceNodeId}`];
-			movedOut[sourceNodeId] = {
-				originalNumber: original,
-				resolution: "transferred-back",
-				createdAt: entry?.[1].createdAt,
-				landedNumber: landed
-			};
-			const nextNumber = landed + 1;
-			const phase = advance({ ...scope2.chain, movedOut, nextNumber, claim: null }).phase;
-			writtenPhase = phase;
-			this.manualLine(scope.scrub.scrubId, scope.chain.oldName, `issue #${original} landed as #${landed}`);
-			this.writeChain(state, scope2.scrub.scrubId, {
-				...withoutTransfer(scope2.chain, sourceNodeId),
-				movedOut,
-				nextNumber,
-				phase,
-				claim: null
-			});
+			const arrival: Arrival = { to: "back", keys: [sourceNodeId], nodes: [{ nodeId: sourceNodeId, number: landed }] };
+			writtenPhase = this.writeArrival(state, scope2, arrival, { record: entry[1] }).phase;
 		});
 		// Found by this call's first look: an earlier request landed it.
 		const adopted = seen?.is === "arrived" ? { adopted: true } : {};

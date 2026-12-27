@@ -265,7 +265,12 @@ export async function lookListed(ctx: LookContext, createdAt: string, lost: Read
 }
 
 /** A move out that no read by id finds: the holding issue the request made, when exactly one fits. */
-async function searchHolding(ctx: LookContext, move: OpenMove, also: readonly OpenMove[], found: readonly Arrival[]): Promise<Seen> {
+async function searchHolding(
+	ctx: LookContext,
+	move: Omit<OpenMove, "at">,
+	also: readonly OpenMove[],
+	found: readonly Arrival[]
+): Promise<Seen> {
 	const { chain } = ctx;
 	const { record, nodeId, key } = move;
 	const which = `the transfer record for issue #${record.originalNumber} (node ${nodeId}) could not be adopted`;
@@ -303,6 +308,75 @@ export async function lookAt(ctx: LookContext, move: OpenMove, others: readonly 
 		if (seen.is === "lost") lost.set(other.key, other.record);
 	}
 	return lookListed(ctx, move.record.createdAt ?? "", lost);
+}
+
+/** One move, or the moves of one second, and where a look found them. */
+export interface Looked<M> {
+	moves: M[];
+	seen: Seen;
+	/** Set when no read by id found them. */
+	lost?: boolean;
+	/** Set on lost moves that weren't looked up, as a read of another move failed. */
+	unasked?: boolean;
+}
+
+/**
+ * The one loop over several moves: each by its id first, in the order given, then those no read found, a move
+ * back with the others of its second. It reads no further than the caller takes from it. `others` are moves
+ * back that aren't looked at here, of which those of a lost one's second still count with it.
+ */
+export async function* lookEach<M extends Omit<OpenMove, "at">>(
+	ctx: LookContext,
+	moves: readonly M[],
+	others: readonly M[] = []
+): AsyncGenerator<Looked<M>> {
+	const found: Arrival[] = [];
+	const lost: M[] = [];
+	const lostBack = new Map<string, MovedRecord>();
+	let unread: unknown;
+	const read = async (move: M): Promise<Seen | undefined> => {
+		const seen = await lookById(ctx, move);
+		if (seen.is === "lost") {
+			lost.push(move);
+			if (move.to === "back") lostBack.set(move.key, move.record);
+			return undefined;
+		}
+		if (seen.is === "unreachable" && move.to === "back") unread ??= seen.error;
+		if (seen.is === "arrived") found.push(seen);
+		return seen;
+	};
+	for (const move of moves) {
+		const seen = await read(move);
+		if (seen) yield { moves: [move], seen };
+	}
+	if (lostBack.size > 0)
+		for (const other of others) if (other.to === "back" && !moves.some((move) => move.key === other.key)) await read(other);
+	const done = new Set<string>();
+	for (const move of lost) {
+		if (done.has(move.key) || !moves.includes(move)) continue;
+		if (move.to === "holding") {
+			const seen = await searchHolding(ctx, move, [], found);
+			if (seen.is === "arrived") found.push(seen);
+			yield { moves: [move], seen, lost: true };
+			continue;
+		}
+		const second = recordSecond(move.record);
+		const together = lost.filter(
+			(m) => m.to === "back" && (second === undefined ? recordSecond(m.record) === undefined : mayBeOf(m.record, second))
+		);
+		for (const each of together) done.add(each.key);
+		const group = moves.filter((m) => together.includes(m));
+		const named = together.map((m): [string, MovedRecord] => [m.key, m.record]);
+		const createdAt = move.record.createdAt;
+		if (createdAt === undefined || second === undefined)
+			yield {
+				moves: group,
+				seen: { is: "unknown", apart: true, why: `${notFound(named)}, with no creation time recorded to look up by` },
+				lost: true
+			};
+		else if (unread !== undefined) yield { moves: group, seen: { is: "unreachable", error: unread }, lost: true, unasked: true };
+		else yield { moves: group, seen: await lookListed(ctx, createdAt, lostBack), lost: true };
+	}
 }
 
 export interface Answer {
@@ -420,22 +494,16 @@ export async function settleMoves(
 	if (moves.length === 0) return { is: "none" };
 	const arrivals: Arrival[] = [];
 	const left: Array<{ move: OpenMove; seen: Seen }> = [];
-	const lost: OpenMove[] = [];
 	const done = (key: string): boolean => arrivals.some((a) => a.keys.includes(key));
-	for (const move of moves) {
-		const seen = await lookById(ctx, move);
-		if (seen.is === "lost") lost.push(move);
-		else if (seen.is === "arrived") arrivals.push(seen);
-		else left.push({ move, seen });
-	}
-	// Only now: a move the reads by id settled is no longer a rival for what a search finds.
-	for (const move of lost) {
-		if (done(move.key)) continue;
-		const seen = move.to === "holding" ? await searchHolding(ctx, move, [], arrivals) : await lookAt(ctx, move, open);
-		if (seen.is === "arrived") arrivals.push(seen);
-		else left.push({ move, seen });
+	for await (const looked of lookEach(ctx, moves, open)) {
+		const { seen } = looked;
+		if (seen.is === "arrived") {
+			arrivals.push(seen);
+			continue;
+		}
+		for (const move of looked.moves) left.push({ move, seen });
 		// A search that can't tell stops here.
-		if (move.to === "holding" && seen.is === "unknown") break;
+		if (looked.lost && seen.is === "unknown" && looked.moves.some((move) => move.to === "holding")) break;
 	}
 	const unsettled = left.filter(({ move }) => !done(move.key));
 	const next = unsettled.find(({ seen }) => seen.is === "there") ?? unsettled[0];
@@ -509,10 +577,11 @@ export function moveBeforeRepo(chain: ChainRecord, move: Pick<OpenMove, "record"
 
 /** What a delete waits on, or undefined: a move that is not confirmed. `tail` says what did not happen. */
 export function deleteWaits(chain: ChainRecord, now: number, tail: string): string | undefined {
-	const pending = Object.keys(chain.movedOut).filter((k) => k.startsWith("pending:")).length;
+	const moves = openMoves(chain, now);
+	const pending = moves.filter((move) => move.to === "holding").length;
 	if (pending > 0)
 		return `${pending} transfer record(s) are still unresolved — run issue_transfer_out (or abort) to adopt them before the delete. ${tail}`;
-	const [open] = openMoves(chain, now);
+	const [open] = moves;
 	return open && waitsOnMove(open, tail);
 }
 
