@@ -263,7 +263,7 @@ export async function lookListed(ctx: LookContext, createdAt: string, lost: Read
 async function searchHolding(
 	ctx: LookContext,
 	move: Omit<OpenMove, "at">,
-	also: readonly OpenMove[],
+	also: ReadonlyArray<Omit<OpenMove, "at">>,
 	found: readonly Arrival[]
 ): Promise<Seen> {
 	const { chain } = ctx;
@@ -327,6 +327,8 @@ export async function* lookEach<M extends Omit<OpenMove, "at">>(
 ): AsyncGenerator<Looked<M>> {
 	const found: Arrival[] = [];
 	const lost: M[] = [];
+	// Moves out that a read found still in the old repo: the holding issue a search finds is none of theirs.
+	const stayed: M[] = [];
 	const lostBack = new Map<string, MovedRecord>();
 	let unread: unknown;
 	const read = async (move: M): Promise<Seen | undefined> => {
@@ -338,6 +340,7 @@ export async function* lookEach<M extends Omit<OpenMove, "at">>(
 		}
 		if (seen.is === "unreachable" && move.to === "back") unread ??= seen.error;
 		if (seen.is === "arrived") found.push(seen);
+		if (seen.is === "there" && move.to === "holding") stayed.push(move);
 		return seen;
 	};
 	for (const move of moves) {
@@ -350,7 +353,7 @@ export async function* lookEach<M extends Omit<OpenMove, "at">>(
 	for (const move of lost) {
 		if (done.has(move.key) || !moves.includes(move)) continue;
 		if (move.to === "holding") {
-			const seen = await searchHolding(ctx, move, [], found);
+			const seen = await searchHolding(ctx, move, stayed, found);
 			if (seen.is === "arrived") found.push(seen);
 			yield { moves: [move], seen, lost: true };
 			continue;
