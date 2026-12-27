@@ -164,8 +164,8 @@ export function issuesInHolding(chain: ChainRecord): Array<[string, ChainRecord[
 }
 
 /** What a refusal ends with where only root can end the chain. */
-export function retireWay(chain: ChainRecord): string {
-	return `. To go on, retire the chain: sudo gh-broker scrub retire ${shellQuote(chain.oldName)} (it lists what stays behind, gives the --strand number and prints the steps by hand)`;
+export function retireWay(chain: ChainRecord, lead = "To go on"): string {
+	return `. ${lead}, retire the chain: sudo gh-broker scrub retire ${shellQuote(chain.oldName)} (it lists what stays behind, gives the --strand number and prints the steps by hand)`;
 }
 
 /** What root recorded about the chain's issues, one line each, with when. */
