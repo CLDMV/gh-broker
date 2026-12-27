@@ -632,6 +632,24 @@ describe("what counts as a refused move", () => {
 	});
 });
 
+describe("what counts as a refunded delete or pin", () => {
+	const not = [about("NOT_FOUND", "deleteIssue")];
+
+	it.each<[string, "deleteIssue" | "pinIssue" | "unpinIssue", unknown, unknown[], boolean]>([
+		["a delete refused outright", "deleteIssue", null, not, true],
+		["a delete with data beside the error", "deleteIssue", { clientMutationId: null }, not, false],
+		["a delete with an error below it", "deleteIssue", null, [about("NOT_FOUND", "deleteIssue", "issue")], false],
+		["a pin with data beside the error", "pinIssue", { issue: null }, [about("NOT_FOUND", "pinIssue")], false],
+		["an unpin with data beside the error", "unpinIssue", { issue: null }, [about("NOT_FOUND", "unpinIssue")], false]
+	])("%s", async (_what, call, data, errors, refunded) => {
+		const request = vi.fn(async () => ({ data: { data: { [call]: data }, errors } }));
+		const real = scrubGithub(() => ({ request }) as never, "example-org/holding");
+		const error: unknown = await real[call]("n4").catch((err: unknown) => err);
+		const { h } = broker(before());
+		expect(Reflect.get(h.service, "isRefundable").call(h.service, error)).toBe(refunded);
+	});
+});
+
 /** Root's commands over the same store. */
 function root(h: ReturnType<typeof broker>["h"], over: Record<string, unknown> = {}) {
 	const out: string[] = [];
