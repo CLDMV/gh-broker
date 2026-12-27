@@ -1787,7 +1787,9 @@ const CALLERS: Caller383[] = [
 			restore_waive: on(recreated({ phase: "walked", restoreFailures: { labels: [{ item: "bug", status: 404 }] } }))
 		};
 		const state = own[action] ?? row.hold?.state ?? on(chainOf());
-		return [{ name: action, action, state, args: { action, ...(row.hold?.args ?? row.calls[0]) } }];
+		// relink takes the label names as a list; the rows of the table above only ever reach the in-flight refusal.
+		const names = action === "relink" ? { value: ["bug"] } : {};
+		return [{ name: action, action, state, args: { action, ...(row.hold?.args ?? row.calls[0]), ...names } }];
 	}),
 	{
 		name: "resolve claim",
@@ -1997,7 +1999,7 @@ const CONTROL: Record<string, Partial<Record<Open, RegExp>>> = {
 describe("nothing that depends on an unanswered move or delete runs (#383)", () => {
 	it("the table covers every action in the code's list", () => {
 		const actions = CALLERS.filter((c) => !c.root).map((c) => c.action);
-		expect([...new Set(actions)].sort()).toEqual([...SCRUB_ACTIONS].sort());
+		expect([...new Set(actions)].sort()).toEqual(SCRUB_ACTIONS.map((a) => a.action).sort());
 		for (const names of [Object.keys(REFUSED), Object.keys(CONTROL)])
 			expect(names.filter((name) => !CALLERS.some((c) => c.name === name))).toEqual([]);
 	});
