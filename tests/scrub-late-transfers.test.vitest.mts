@@ -120,7 +120,7 @@ describe("a transfer to holding that got no answer", () => {
 			throw await noAnswer();
 		});
 		await expect(h.call({ action: "issue_transfer_out", ...ARGS })).rejects.toThrow();
-		expect(chainOf(h).transfers!["node-4"]).toBe(iso(seen));
+		expect(chainOf(h).transfers?.["node-4"]).toBe(iso(seen));
 		expect(seen).toBeGreaterThan(T0); // the pacer's wait did move the clock
 	});
 
@@ -133,7 +133,7 @@ describe("a transfer to holding that got no answer", () => {
 		transferHangs(h);
 		stillInOldRepo(h);
 		await expect(h.call({ action: "issue_transfer_out", ...ARGS })).rejects.toThrow();
-		expect(Date.parse(chainOf(h).transfers!["node-4"]!)).toBeLessThan(T0 + 30 * MINUTE);
+		expect(Date.parse(chainOf(h).transfers?.["node-4"] ?? "")).toBeLessThan(T0 + 30 * MINUTE);
 	});
 });
 
@@ -222,7 +222,7 @@ describe("abort's transfer back that got no answer", () => {
 			throw await noAnswer();
 		});
 		await expect(h.call({ action: "abort", ...ARGS })).rejects.toThrow();
-		expect(chainOf(h).transfers!["node-2"]).toBe(iso(seen));
+		expect(chainOf(h).transfers?.["node-2"]).toBe(iso(seen));
 	});
 });
 
