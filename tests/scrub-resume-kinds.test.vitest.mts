@@ -419,7 +419,7 @@ describe("root's read of the owner's repo list", () => {
 		writeFileSync(
 			process.env.GH_BROKER_CONFIG,
 			JSON.stringify({
-				scrub: { credential: "cred:scrub-pat", holdingRepo: "example-org/holding" },
+				scrub: { credential: "cred:scrub-pat", otpSeed: "cred:scrub-otp", holdingRepo: "example-org/holding" },
 				secrets: { provider: "file", path: secretsPath },
 				owners: {}
 			})
