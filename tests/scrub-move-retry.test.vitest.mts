@@ -410,6 +410,17 @@ describe("the actions over an open move", () => {
 		expect(transferNode).toHaveBeenCalledTimes(1);
 	});
 
+	it("13: an issue that failed before and reads in the old repo under its recorded number is not counted as back", async () => {
+		const transferNode = vi.fn();
+		const { run, stored } = broker(before({ movedOut: { n4: held(4) }, retry: ["n4"] }), {
+			issueNodeById: vi.fn(async () => at("n4", 4, OLD_ID)),
+			transferNode
+		});
+		await expect(run("abort")).rejects.toThrow(/can be an old read/);
+		expect(stored().movedOut.n4).toEqual(held(4));
+		expect(transferNode).not.toHaveBeenCalled();
+	});
+
 	it("9: an issue that may be one the chain has in holding is not moved out again", async () => {
 		const record = before({ movedOut: { "old-4": held(4) } });
 		const gh = (read: number) => ({
