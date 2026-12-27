@@ -456,7 +456,10 @@ export async function confirmMove(o: Sending): Promise<Outcome> {
 
 /** What a settle reads and writes. A root command and a look-only action need nothing else. */
 export interface MoveHost {
-	context: () => LookContext;
+	/** The chain as recorded now, or undefined when it is gone. */
+	recorded: () => ChainRecord | undefined;
+	/** What the looks read. `unsent` is set for the first, before anything of the call went out: a refusal says so. */
+	context: (unsent?: boolean) => LookContext;
 	/** Write what has arrived, in one section. */
 	save: (arrivals: Arrival[]) => Promise<void>;
 }
@@ -483,10 +486,12 @@ export async function settleMoves(
 	sender: MoveSender | undefined,
 	now: number
 ): Promise<Settled> {
-	const ctx = host.context();
+	// With no open move nothing is read and nothing is refused here: the caller's own section says what it refuses.
+	const recorded = host.recorded();
+	if (recorded && openMoves(recorded, now).filter(about).length === 0) return { is: "none" };
+	const ctx = host.context(true);
 	const open = openMoves(ctx.chain, now);
 	const moves = open.filter(about);
-	if (moves.length === 0) return { is: "none" };
 	const arrivals: Arrival[] = [];
 	const left: Array<{ move: OpenMove; seen: Seen }> = [];
 	const done = (key: string): boolean => arrivals.some((a) => a.keys.includes(key));
