@@ -220,9 +220,15 @@ describe("18a, 18b: what an answered DELETE does to its entry", () => {
 
 	it("18b: success but the repo is still in the owner's list: the entry stays and abort is refused at once", async () => {
 		const h = harness({ chains: [chainFixture({ sessions: [longSession] })] });
-		fn(h.github.identity).mockImplementation(async (fullName: string) => (fullName === "example-org/repo" ? undefined : undefined));
+		// The repo stops resolving by name once the DELETE is answered; the owner's list still shows it.
+		let deleted = false;
+		fn(h.github.identity).mockImplementation(async (fullName: string) =>
+			fullName === "example-org/repo" && !deleted ? { id: 11, fullName } : undefined
+		);
 		fn(h.github.ownerRepoList).mockImplementation(async () => [{ id: 11, fullName: "example-org/repo" }]);
-		fn(h.github.repoDelete).mockResolvedValue(undefined);
+		fn(h.github.repoDelete).mockImplementation(async () => {
+			deleted = true;
+		});
 		await reserve(h);
 		await expect(deleteCall(h)).rejects.toThrow(/the delete landed, but/);
 		expect(chainOf(h).deleteSent).toHaveLength(1);
