@@ -24,7 +24,7 @@ import type { ChainRecord } from "../src/scrub/types.ts";
 import { scrubCommand } from "../src/cli/scrub.ts";
 import { readScrubFile, writeScrubFile } from "../src/scrub/store.ts";
 import { T0, actionArgs, chain, cleanRestoreDirs, iso, restoreHarness, scrubFixture } from "./helpers/scrub-restore-harness.mts";
-import { GraphqlNoDataError, type ScrubGithub } from "../src/scrub/github.ts";
+import { GraphqlNoDataError, scrubGithub, type ScrubGithub } from "../src/scrub/github.ts";
 
 afterAll(() => cleanRestoreDirs());
 
@@ -583,6 +583,52 @@ describe("the actions over an open move", () => {
 			/GitHub refuses to move issue #4.*sudo gh-broker scrub retire example-org\/repo --strand 1/
 		);
 		expect(transferNode).toHaveBeenCalledTimes(2);
+	});
+});
+
+/** The library's own transfer to holding, over a GitHub that answers the mutation with `answer`. */
+function answering(answer: Record<string, unknown>) {
+	const request = vi.fn(async (_route: string, params: Record<string, unknown>) => ({
+		data: String(params.query).includes("transferIssue") ? answer : { data: { repository: { id: "R_holding" } } }
+	}));
+	const real = scrubGithub(() => ({ request }) as never, "example-org/holding");
+	const { run, stored } = broker(before(), {
+		allIssues: vi.fn(async () => ({ count: 1, lowest: 4 })),
+		issueNode: vi.fn(async () => ({ nodeId: "n4", repoId: OLD_ID, createdAt: iso(T0) })),
+		issueNodeById: vi.fn(async () => at("n4", 4, OLD_ID)),
+		transferIssueToHolding: (nodeId: string) => real.transferIssueToHolding(nodeId)
+	});
+	return { run: () => run("issue_transfer_out"), stored };
+}
+
+const about = (type: string, ...path: string[]) => ({ type, message: type, ...(path.length > 0 ? { path } : {}) });
+
+describe("what counts as a refused move", () => {
+	it.each([
+		["an error below the mutation", { issue: null }, [about("NOT_FOUND", "transferIssue", "issue")]],
+		["an error on a field under the mutation", null, [about("NOT_FOUND", "transferIssue", "issue")]],
+		["data beside an error", { issue: null }, [about("NOT_FOUND", "transferIssue")]],
+		["FORBIDDEN beside another error", null, [about("FORBIDDEN", "transferIssue"), about("INTERNAL", "transferIssue")]]
+	])("%s is no answer: the entry stays", async (_what, transferIssue, errors) => {
+		const t = answering({ data: { transferIssue }, errors });
+		await expect(t.run()).rejects.toThrow();
+		expect(t.stored().movedOut).toHaveProperty("pending:n4");
+		expect(t.stored().transfers).toHaveProperty("n4");
+	});
+
+	it.each([
+		["NOT_FOUND", about("NOT_FOUND", "transferIssue"), 0],
+		["UNPROCESSABLE", about("UNPROCESSABLE", "transferIssue"), 0],
+		["RATE_LIMITED with no path", about("RATE_LIMITED"), 0],
+		// A missing right keeps the operation spent.
+		["FORBIDDEN", about("FORBIDDEN", "transferIssue"), 1]
+	])("%s alone ends the entry", async (_what, error, spent) => {
+		const t = answering({ data: { transferIssue: null }, errors: [error] });
+		const budget = t.stored().sessions[0]!.remaining.transfersOut!;
+		await expect(t.run()).rejects.toThrow();
+		expect(t.stored().movedOut).toEqual({});
+		expect(t.stored().transfers).toBeUndefined();
+		expect(t.stored().sessions[0]!.remaining.transfersOut).toBe(budget - spent);
 	});
 });
 
