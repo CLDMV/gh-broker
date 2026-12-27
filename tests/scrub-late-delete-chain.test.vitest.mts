@@ -571,7 +571,7 @@ describe("abort after an earlier transfer back arrived", () => {
 		repoStays(h);
 		fn(h.github.issueNodeById).mockImplementation(async (nodeId: string) => ({ nodeId, number: 1, repoDatabaseId: 11 }));
 		await expect(h.call({ action: "abort", ...ARGS })).rejects.toThrow(
-			/^Issue #1 is not in the holding repo: it is already back in example-org\/repo \(an earlier transfer arrived\)\. Nothing was moved\. .*sudo gh-broker scrub retire example-org\/repo\.$/
+			/^Issue #1 is not in the holding repo: it is back in example-org\/repo \(an earlier transfer arrived\)\. Nothing was moved\. .*sudo gh-broker scrub retire example-org\/repo\.$/
 		);
 		expect(fn(h.github.transferNode)).not.toHaveBeenCalled();
 	});
