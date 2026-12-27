@@ -148,6 +148,7 @@ import {
 	notFound,
 	openMoves,
 	recordArrival,
+	retireIfItStays,
 	settleMoves,
 	withoutTransfer,
 	withTransfer,
@@ -593,7 +594,7 @@ export function restartRefusal(chain: ChainRecord): string | undefined {
 		Object.keys(chain.rebuilt).length > 0 ||
 		halts.some((h) => h.kind === "shift" && h.intent !== "placeholder");
 	if (back)
-		return `the recreated repo at ${chain.oldName} had issues moved back or rebuilt in it, and they went with it — restore the repo on GitHub, or retire the chain: sudo gh-broker scrub retire ${chain.oldName}`;
+		return `the recreated repo at ${chain.oldName} had issues moved back or rebuilt in it, and they went with it — restore the repo on GitHub, or retire the chain: sudo gh-broker scrub retire ${shellQuote(chain.oldName)}`;
 	const numbers = halts.find((h) => HALT_WAYS[h.kind] === "--accept-shift");
 	if (numbers)
 		return `the chain at ${chain.oldName} still holds a ${numbers.kind} halt — clear it first: ${resumeCommand(chain.oldName, numbers.kind)}`;
@@ -5057,7 +5058,7 @@ export class ScrubService implements ScrubVerbs {
 	): Promise<void> {
 		const refuse = (which: number, why: string): never => {
 			throw new ScrubRefusal(
-				`issue #${number} of ${chain.oldName} ${why} issue #${which}, which the chain has as in the holding repo. It was not moved, so that it isn't recorded twice. Run abort, which puts the recorded issues back.`,
+				`issue #${number} of ${chain.oldName} ${why} issue #${which}, which the chain has as in the holding repo. It was not moved, so that it isn't recorded twice. Run issue_transfer_out again in a few minutes, as this can be an old read. If it stays, run abort, which puts the recorded issues back.`,
 				{ scrub: context }
 			);
 		};
@@ -5322,7 +5323,7 @@ export class ScrubService implements ScrubVerbs {
 			// Not in holding any more: say where it is, instead of calling it safe there.
 			if (node.repoDatabaseId !== this.repoIds()?.holdingId)
 				throw new ScrubRefusal(
-					`Issue #${original} is not in the holding repo: it is ${node.repoDatabaseId === scope.chain.oldId ? `back in ${scope.chain.oldName} (an earlier transfer arrived)` : `in the repo with id ${node.repoDatabaseId}`}. Nothing was moved. Ask root to end this chain: sudo gh-broker scrub retire ${scope.chain.oldName}.`,
+					`Issue #${original} is not in the holding repo: it is ${node.repoDatabaseId === scope.chain.oldId ? `back in ${scope.chain.oldName} (an earlier transfer arrived)` : `in the repo with id ${node.repoDatabaseId}`}. Nothing was moved. Ask root to end this chain: sudo gh-broker scrub retire ${shellQuote(scope.chain.oldName)}.`,
 					{ scrub: context }
 				);
 			read = await this.gh.issueArchive(this.holdingName(), node.number);
@@ -6479,7 +6480,7 @@ export class ScrubService implements ScrubVerbs {
 		const next = await this.nextToReturn(current, action);
 		if (next.pick === undefined && next.skipped.length > 0)
 			throw new ScrubRefusal(
-				`abort can't return what is left on ${chain.oldName}, and sent nothing: ${next.skipped.join("; ")}${next.retire ? retireWay(chain) : ""}`,
+				`abort can't return what is left on ${chain.oldName}, and sent nothing: ${next.skipped.join("; ")}${next.retire ? retireIfItStays(chain, action) : ""}`,
 				{ scrub: context }
 			);
 		// With a DELETE that was never settled, an issue still in holding is archived before it goes back. The section
@@ -6517,7 +6518,7 @@ export class ScrubService implements ScrubVerbs {
 			if (unresolved.length > 0) {
 				const firstUnresolved = unresolved[0];
 				throw new ScrubRefusal(
-					`${unresolved.length} pending transfer record(s) are still unresolved — the adoption failed; nothing is returned. The recovery is root's "sudo gh-broker scrub resolve ${scope2.chain.oldName} ${firstUnresolved?.slice("pending:".length)}"`,
+					`${unresolved.length} pending transfer record(s) are still unresolved — the adoption failed; nothing is returned. The recovery is root's "sudo gh-broker scrub resolve ${shellQuote(scope2.chain.oldName)} ${shellQuote(firstUnresolved?.slice("pending:".length) ?? "")}"`,
 					{ scrub: sectionContext }
 				);
 			}
@@ -9329,7 +9330,7 @@ export class ScrubService implements ScrubVerbs {
 		const unresolved = Object.values(chain.movedOut).filter((m) => m.resolution !== "transferred-back" && m.resolution !== "rebuilt");
 		if (unresolved.length > 0)
 			throw new ScrubRefusal(
-				`${unresolved.length} moved-out node(s) are not settled (${unresolved.map((m) => `#${m.originalNumber}:${m.resolution}`).join(", ")}) — finish needs every node transferred back or rebuilt`,
+				`${unresolved.length} moved-out node(s) are not settled (${unresolved.map((m) => `#${m.originalNumber}:${m.resolution}`).join(", ")}) — finish needs every node transferred back or rebuilt: run issue_transfer_back (or issue_rebuild) for each`,
 				{
 					scrub: context
 				}
@@ -9469,7 +9470,7 @@ export class ScrubService implements ScrubVerbs {
 			const held = scope2.chain.claim;
 			if (held && !(claimStale(held, this.now()) && held.number === expectedNumber))
 				throw new ScrubRefusal(
-					`number ${held.number} is already claimed by a ${held.intent} call that is still running — one number-consuming call at a time; if the holder is gone for good, root clears it with "sudo gh-broker scrub resolve ${scope2.chain.oldName} claim"`,
+					`number ${held.number} is already claimed by a ${held.intent} call that is still running — one number-consuming call at a time; if the holder is gone for good, root clears it with "sudo gh-broker scrub resolve ${shellQuote(scope2.chain.oldName)} claim"`,
 					{ scrub: sectionContext }
 				);
 			if (scope2.chain.nextNumber !== expectedNumber)
@@ -9661,7 +9662,7 @@ export class ScrubService implements ScrubVerbs {
 		const held = chain.claim;
 		if (!open && held && held.number === expectedNumber && !claimStale(held, this.now()))
 			throw new ScrubRefusal(
-				`number ${expectedNumber} is claimed by an in-flight ${held.intent} call — its outcome is not settled yet; retry once it finishes, or root clears it with "sudo gh-broker scrub resolve ${chain.oldName} claim"`,
+				`number ${expectedNumber} is claimed by an in-flight ${held.intent} call — its outcome is not settled yet; retry once it finishes, or root clears it with "sudo gh-broker scrub resolve ${shellQuote(chain.oldName)} claim"`,
 				{ scrub: context }
 			);
 		const at = await this.gh.issueAt(chain.oldName, expectedNumber);
