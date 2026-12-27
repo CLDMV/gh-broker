@@ -4506,16 +4506,18 @@ export class ScrubService implements ScrubVerbs {
 	 * the secret grants, the holding labels, the quieting) run to their end. A halted chain
 	 * refuses here as it does there.
 	 */
-	private resolveSentScope(state: ScrubState, action: string, sent: StartScope): { scrub: ScrubRecord; chain: ChainRecord } {
+	private resolveSentScope(
+		state: ScrubState,
+		action: string,
+		sent: StartScope,
+		done = "what this call did on GitHub is not recorded in it"
+	): { scrub: ScrubRecord; chain: ChainRecord } {
 		const context: ScrubAudit = { action, scrubId: sent.scrub.scrubId, chain: sent.chain.oldName, target: sent.chain.oldName };
 		const found = this.startedChain(state, sent);
 		if (!found)
-			throw new ScrubRefusal(
-				`the chain this call started on at ${sent.chain.oldName} is no longer open — what this call did on GitHub is not recorded in it`,
-				{ scrub: context }
-			);
+			throw new ScrubRefusal(`the chain this call started on at ${sent.chain.oldName} is no longer open — ${done}`, { scrub: context });
 		if (this.isHalted(found.chain))
-			throw new ScrubRefusal(`the chain is halted: ${this.haltReason(found.chain)} — what this call did on GitHub is not recorded in it`, {
+			throw new ScrubRefusal(`the chain is halted: ${this.haltReason(found.chain)} — ${done}`, {
 				scrub: context
 			});
 		this.pcGate(found, action);
@@ -4847,7 +4849,7 @@ export class ScrubService implements ScrubVerbs {
 	}
 
 	/** What a look at the moves of the chain a call started on reads. */
-	private lookContext(scope: StartScope, action: string): LookContext {
+	private lookContext(scope: StartScope, action: string, done?: string): LookContext {
 		return {
 			reads: {
 				issueNodeById: (id) => this.gh.issueNodeById(id),
@@ -4856,7 +4858,7 @@ export class ScrubService implements ScrubVerbs {
 				issueAt: (fullName, number) => this.gh.issueAt(fullName, number)
 			},
 			scrubId: scope.scrub.scrubId,
-			chain: this.resolveSentScope(this.mustRead(), action, scope).chain,
+			chain: this.resolveSentScope(this.mustRead(), action, scope, done).chain,
 			state: () => this.mustRead(),
 			holdingId: () => this.holdingIdFor(`${action}'s look`)
 		};
@@ -4973,7 +4975,8 @@ export class ScrubService implements ScrubVerbs {
 	/** What `settleMoves` reads and writes for a call. */
 	private moveHost(scope: StartScope, action: string, context: ScrubAudit): MoveHost {
 		return {
-			context: () => this.lookContext(scope, action),
+			recorded: () => this.startedChain(this.mustRead(), scope)?.chain,
+			context: (unsent) => this.lookContext(scope, action, unsent ? "nothing was spent or sent" : undefined),
 			save: async (arrivals) => {
 				await this.saveArrivals(scope, action, context, arrivals);
 			}

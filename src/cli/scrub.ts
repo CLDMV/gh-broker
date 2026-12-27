@@ -427,6 +427,7 @@ async function lookMoves(d: ScrubDeps, state: ScrubState, { scrub, chain }: Scop
 	const at = new Date(d.now()).toISOString();
 	await settleMoves(
 		{
+			recorded: () => current,
 			context: () =>
 				lookContext(
 					d,
