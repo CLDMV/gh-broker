@@ -5120,15 +5120,21 @@ export class ScrubService implements ScrubVerbs {
 
 	/**
 	 * Whether GitHub clearly refused a move, so that nothing was moved: the one decision that lets a request end a
-	 * move's entry. A GraphQL answer refuses only when `transferIssue` has no data, every error is about the
-	 * mutation itself and every error is of a refusing kind. Anything else is no answer, and the issue is looked up.
+	 * move's entry. Anything else is no answer, and the issue is looked up.
 	 */
 	private moveRefused(err: unknown): boolean {
-		const errors = isRecord(err) && isRecordArray(err.graphqlErrors) ? err.graphqlErrors : undefined;
-		if (errors === undefined) return this.isRefundable(err) || this.isForbidden(err);
-		const data = isRecord(err) && isRecord(err.data) ? err.data.transferIssue : undefined;
+		if (isRecord(err) && isRecordArray(err.graphqlErrors)) return this.refusedWhole(err, "transferIssue", err.graphqlErrors);
+		return this.isRefundable(err) || this.isForbidden(err);
+	}
+
+	/**
+	 * Whether a GraphQL answer refuses the whole of `mutation`: its field has no data, every error is about the
+	 * mutation itself and every error is of a refusing kind. A missing right refuses too, though it isn't refunded.
+	 */
+	private refusedWhole(err: Record<string, unknown>, mutation: string, errors: Array<Record<string, unknown>>): boolean {
+		const data = isRecord(err.answer) && isRecord(err.answer.data) ? err.answer.data[mutation] : undefined;
 		const aboutIt = ({ path }: Record<string, unknown>): boolean =>
-			path === undefined || (Array.isArray(path) && path.length === 1 && path[0] === "transferIssue");
+			path === undefined || (Array.isArray(path) && path.length === 1 && path[0] === mutation);
 		const refusing = new Set<unknown>(["RATE_LIMITED", "NOT_FOUND", "UNPROCESSABLE", "FORBIDDEN"]);
 		return (
 			(data === undefined || data === null) &&
@@ -5191,6 +5197,9 @@ export class ScrubService implements ScrubVerbs {
 		}
 		const graphqlErrors = isRecord(err) && isRecordArray(err.graphqlErrors) ? err.graphqlErrors : undefined;
 		if (graphqlErrors === undefined) return false;
+		// An answer to a mutation also has to refuse the whole of it.
+		const mutation = isRecord(err) && isRecord(err.answer) ? err.answer.mutation : undefined;
+		if (isRecord(err) && typeof mutation === "string" && !this.refusedWhole(err, mutation, graphqlErrors)) return false;
 		return (
 			graphqlErrors.length > 0 &&
 			graphqlErrors.every((e) => {
