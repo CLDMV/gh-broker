@@ -244,12 +244,19 @@ describe("the recreated repo is gone", () => {
 	});
 
 	it("then takes repo_create again", async () => {
+		// The repo that was just created, as GitHub shows it: the description is the one the create sent.
+		let description: string | null = null;
+		const repoFacts = vi.fn(async () => ({ id: 43, fullName: REPO, private: true, createdAt: AT, hasDiscussions: false, description }));
+		const repoCreate = vi.fn(async (_name: string, meta: { description?: string | null }) => {
+			description = meta.description ?? null;
+			return { id: 43, fullName: REPO };
+		});
 		const sessions = chain().sessions.map((s) => ({
 			...s,
 			declared: { ...s.declared, create: 2 },
 			remaining: { ...s.remaining, create: 2 }
 		}));
-		const h = built({ sessions }, { identity: vi.fn(async () => undefined), repoCreate: vi.fn(async () => ({ id: 43, fullName: REPO })) });
+		const h = built({ sessions }, { identity: vi.fn(async () => undefined), repoCreate, repoFacts });
 		await expect(root(h).resume("--after-squat")).resolves.toBe(0);
 		await expect(h.call(actionArgs({ action: "repo_create" }))).resolves.toMatchObject({ repoId: 43, phase: "created" });
 		expect(stored(h).newId).toBe(43);
@@ -413,7 +420,8 @@ describe("root's read of the owner's repo list", () => {
 			process.env.GH_BROKER_CONFIG,
 			JSON.stringify({
 				scrub: { credential: "cred:scrub-pat", holdingRepo: "example-org/holding" },
-				secrets: { provider: "file", path: secretsPath }
+				secrets: { provider: "file", path: secretsPath },
+				owners: {}
 			})
 		);
 		owners.login = login;
