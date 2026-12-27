@@ -24,7 +24,7 @@ import type { ChainRecord } from "../src/scrub/types.ts";
 import { scrubCommand } from "../src/cli/scrub.ts";
 import { readScrubFile, writeScrubFile } from "../src/scrub/store.ts";
 import { T0, actionArgs, chain, cleanRestoreDirs, iso, restoreHarness, scrubFixture } from "./helpers/scrub-restore-harness.mts";
-import type { ScrubGithub } from "../src/scrub/github.ts";
+import { GraphqlNoDataError, type ScrubGithub } from "../src/scrub/github.ts";
 
 afterAll(() => cleanRestoreDirs());
 
@@ -468,21 +468,74 @@ describe("the actions over an open move", () => {
 		expect(stored()).toMatchObject({ phase: "aborted", movedOut: { n4: { resolution: "returned" } } });
 	});
 
-	it.each(["issue_rebuild", "placeholder_create"])("11: %s over an open move back creates nothing", async (action) => {
-		const record = created({
-			transfers: { n4: iso(T0) },
-			movedOut: action === "issue_rebuild" ? { n4: held(4) } : { n4: held(4), n5: held(5) }
-		});
+	it.each([
+		["issue_rebuild", 4, { original_number: 4, title: "t", body: "b" }],
+		["placeholder_create", 5, {}]
+	])("11: %s over an open move back creates nothing", async (action, moving, args) => {
+		const id = `n${moving}`;
+		const record = created({ transfers: { [id]: iso(T0) }, movedOut: { [id]: held(moving) } });
 		const createIssue = vi.fn();
-		const still = broker(record, { issueNodeById: vi.fn(async () => at("n4", 1, HOLDING_ID)), createIssue }, NEW_ID);
-		const args = action === "issue_rebuild" ? { original_number: 4, title: "t", body: "b" } : {};
-		if (action === "issue_rebuild") {
-			await expect(still.run(action, args)).rejects.toThrow(/Run issue_transfer_back.*Nothing was created/);
-			const arrived = broker(record, { issueNodeById: vi.fn(async () => at("n4", 4, NEW_ID)), createIssue }, NEW_ID);
-			await expect(arrived.run(action, args)).rejects.toThrow(/had already arrived.*Nothing was created/);
-			expect(arrived.stored().movedOut.n4).toMatchObject({ resolution: "transferred-back" });
-		}
+		const still = broker(record, { issueNodeById: vi.fn(async () => at(id, 1, HOLDING_ID)), createIssue }, NEW_ID);
+		await expect(still.run(action, args)).rejects.toThrow(/Run issue_transfer_back.*Nothing was created/);
+		const arrived = broker(record, { issueNodeById: vi.fn(async () => at(id, 4, NEW_ID)), createIssue }, NEW_ID);
+		await expect(arrived.run(action, args)).rejects.toThrow(/had already arrived.*Nothing was created/);
+		expect(arrived.stored().movedOut[id]).toMatchObject({ resolution: "transferred-back" });
 		expect(createIssue).not.toHaveBeenCalled();
+	});
+
+	const origin = () => ({
+		allIssues: vi.fn(async () => ({ count: 1, lowest: 9 })),
+		issueNode: vi.fn(async () => ({ nodeId: "n9", repoId: OLD_ID, createdAt: iso(T0) })),
+		issueOrigin: vi.fn(async () => ({ ...at("n9", 9, OLD_ID), createdAt: iso(T0), from: [HOLDING_ID] })),
+		transferIssueToHolding: vi.fn(async () => ({ nodeId: "n9", number: 2 }))
+	});
+
+	it("9: an issue the chain has in holding under the same id is not moved out again", async () => {
+		const gh = origin();
+		const { run } = broker(before({ movedOut: { n9: held(9) } }), gh);
+		await expect(run("issue_transfer_out")).rejects.toThrow(/issue #9 of .* is issue #9.*recorded twice/);
+		expect(gh.transferIssueToHolding).not.toHaveBeenCalled();
+	});
+
+	it.each([
+		["with the node kept", { landedNode: "n9" }],
+		["with no node kept", {}]
+	])("9: another issue of the same second is moved out beside a returned one %s", async (_what, kept) => {
+		const gh = origin();
+		const record = before({ movedOut: { "old-4": { originalNumber: 4, resolution: "returned", createdAt: iso(T0), ...kept } } });
+		await broker(record, gh).run("issue_transfer_out");
+		expect(gh.transferIssueToHolding).toHaveBeenCalledTimes(1);
+	});
+
+	it("9: nothing is moved when the record of that second can't be read", async () => {
+		const gh = origin();
+		const { run } = broker(before({ movedOut: { "old-4": held(4) } }), {
+			...gh,
+			issueNodeById: vi.fn(async () => {
+				throw new Error("bad gateway");
+			})
+		});
+		await expect(run("issue_transfer_out")).rejects.toThrow(/could not be told apart \(bad gateway\)/);
+		expect(gh.transferIssueToHolding).not.toHaveBeenCalled();
+	});
+
+	it.each([
+		["the session ends", (h: ReturnType<typeof broker>["h"]) => void (h.clock.t += 24 * 3_600_000)],
+		[
+			"the chain halts",
+			(h: ReturnType<typeof broker>["h"]) => {
+				const state = h.readState();
+				state.scrubs["scrub-1"]!.chains[0]!.halt = { at: iso(T0), reason: "halted", kind: "squat" };
+				h.store.write(state);
+			}
+		]
+	])("8: no second request when %s during the pause", async (_what, happens) => {
+		const transferNode = vi.fn().mockRejectedValue(noAnswer());
+		const { h, run, stored } = broker(created(), { issueNodeById: vi.fn(async () => at("n4", 1, HOLDING_ID)), transferNode }, NEW_ID);
+		Object.assign(h.service, { sleep: async () => happens(h) });
+		await expect(run("issue_transfer_back", { originalNumber: 4 })).rejects.toThrow(/hasn't confirmed/);
+		expect(transferNode).toHaveBeenCalledTimes(1);
+		expect(stored().transfers).toHaveProperty("n4");
 	});
 
 	it("12: a delete reserve looks first, and waits for a move that is not confirmed", async () => {
@@ -506,6 +559,17 @@ describe("the actions over an open move", () => {
 			allIssues: vi.fn(async () => ({ count: 1, lowest: 4 })),
 			issueNode: vi.fn(async () => ({ nodeId: "n4", repoId: OLD_ID, createdAt: iso(T0) })),
 			transferIssueToHolding: vi.fn().mockRejectedValue(failed(status))
+		});
+		await expect(run("issue_transfer_out")).rejects.toThrow();
+		expect(stored().movedOut).toEqual({});
+		expect(stored().transfers).toBeUndefined();
+	});
+
+	it("16: a first move out refused as forbidden in the answer leaves nothing open", async () => {
+		const { run, stored } = broker(before(), {
+			allIssues: vi.fn(async () => ({ count: 1, lowest: 4 })),
+			issueNode: vi.fn(async () => ({ nodeId: "n4", repoId: OLD_ID, createdAt: iso(T0) })),
+			transferIssueToHolding: vi.fn().mockRejectedValue(new GraphqlNoDataError("no", [{ type: "FORBIDDEN" }]))
 		});
 		await expect(run("issue_transfer_out")).rejects.toThrow();
 		expect(stored().movedOut).toEqual({});
