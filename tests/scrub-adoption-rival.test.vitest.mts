@@ -156,6 +156,16 @@ describe("the broker's own adoption", () => {
 		expect(a.stored()["pending:node-2"]).toBeUndefined();
 	});
 
+	it("takes nothing when the other record's issue leaves the old repo during the search", async () => {
+		let reads = 0;
+		const a = adopting({ "pending:node-1": pending(1), "pending:node-2": pending(2) }, [listed("node-77")], {
+			// The first read finds it in the old repo; by the next one it is gone from under that id.
+			node: async (id) => (id === "node-2" && reads++ === 0 ? { nodeId: id, number: 2, repoDatabaseId: OLD_ID } : undefined)
+		});
+		await expect(a.run()).rejects.toThrow(/could not be adopted.*would fit pending:node-2 as well/);
+		expect(Object.keys(a.stored())).toEqual(["pending:node-1", "pending:node-2"]);
+	});
+
 	it("saves nothing when the issue was recorded while it was being looked for", async () => {
 		const a = adopting({ "pending:node-1": pending(1) }, [listed("node-77")]);
 		const search = a.h.github.findTransferredIssue;
