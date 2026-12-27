@@ -201,6 +201,7 @@ function harness(seedState: ScrubState | undefined = scrubFixture([chainFixture(
 	const github: ScrubGithub = {
 		identity: vi.fn(async (fullName: string) => (fullName === "example-org/repo" ? { id: 11, fullName: "example-org/repo" } : undefined)),
 		issueNodeById: vi.fn(async () => undefined),
+		issueOrigin: vi.fn(async (nodeId: string) => ({ nodeId, number: 4, repoDatabaseId: 11, createdAt: "2026-11-01T10:00:00Z", from: [] })),
 		findTransferredIssue: vi.fn(async () => undefined),
 		maxIssueNumber: vi.fn(async () => 7),
 		destructionSet: vi.fn(async () => READ_SET()),
