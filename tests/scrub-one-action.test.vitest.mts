@@ -1836,7 +1836,7 @@ function rigged(caller: Caller383, open: Open, unanswered: boolean, noRecord = f
 		}
 	}
 	const h = harness(state);
-	if (open === "move out") {
+	if (open === "move out" || caller.name === "resolve not-transferred") {
 		const real = h.mocks.issueNodeById.getMockImplementation()!;
 		h.mocks.issueNodeById.mockImplementation(async (node: string) =>
 			node === "node-4" ? { nodeId: node, number: 4, repoDatabaseId: 11 } : real(node)
