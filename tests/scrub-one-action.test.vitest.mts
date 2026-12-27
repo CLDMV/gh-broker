@@ -1310,6 +1310,7 @@ describe("a draw, a session_open and a reserve that waited (M1, M2, M3)", () => 
 		const running = h.call(reserving("delete", "repo")).catch((e: unknown) => (e as Error).message);
 		await gate.entered;
 		patchX(h, { movedOut: { "pending:node-3": { originalNumber: 3, resolution: "in-holding", createdAt: iso(T0) } } });
+		h.mocks.issueNodeById.mockResolvedValue({ nodeId: "node-3", number: 3, repoDatabaseId: 99 } as never);
 		gate.release();
 		expect(await running).toMatch(/transfer record\(s\) are still unresolved/);
 		expect(h.readState().reservation).toBeNull();
