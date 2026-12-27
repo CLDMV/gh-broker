@@ -158,7 +158,7 @@ describe("abort and repo_create wait for an open DELETE", () => {
 
 describe("a move without an answer holds the delete until it is confirmed", () => {
 	const sentAt = iso(T0 - MINUTE);
-	const moving = () => {
+	const moving = (grants: Array<Record<string, unknown>> = []) => {
 		const h = harness({
 			chains: [
 				chainFixture({
@@ -166,7 +166,7 @@ describe("a move without an answer holds the delete until it is confirmed", () =
 					transfers: { "node-9": sentAt }
 				})
 			],
-			grants: [grantFixture()]
+			grants
 		});
 		fn(h.github.issueNodeById).mockResolvedValue({ nodeId: "node-9", number: 1, repoDatabaseId: 2 });
 		return h;
@@ -191,10 +191,11 @@ describe("a move without an answer holds the delete until it is confirmed", () =
 		await reserve(h);
 		expect(h.readState().reservation).not.toBeNull();
 		expect(chainOf(h).transfers).toBeUndefined();
+		expect(chainOf(h).movedOut["node-9"]).toMatchObject({ resolution: "returned" });
 	});
 
 	it("a batch draw refuses the same way and the item stays ready", async () => {
-		const h = moving();
+		const h = moving([grantFixture()]);
 		await expect(h.call({ action: "batch_draw", grantId: "grant-1", owner: "example-org", repo: "repo", ...ARGS })).rejects.toThrow(
 			/being moved.*The item stays ready\.$/
 		);
