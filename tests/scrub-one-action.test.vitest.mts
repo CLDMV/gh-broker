@@ -2008,7 +2008,15 @@ describe("nothing that depends on an unanswered move or delete runs (#383)", () 
 			const control = await ending(rigged(caller, open, false, why !== undefined), caller);
 			if (!why) {
 				expect(control).toMatch(CONTROL[name]?.[open] ?? /^ok$/);
-				expect(got).toBe(control);
+				// retire words its list by what is open, so only that line differs.
+				expect(got).toBe(
+					name === "retire" && open === "move back"
+						? control.replace(
+								"In the holding repo, and nothing will move them back",
+								"In the holding repo or already in example-org/repo, as a transfer back got no answer"
+							)
+						: control
+				);
 				return;
 			}
 			expect(got).toMatch(WHY[why]);
