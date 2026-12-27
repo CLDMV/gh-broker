@@ -20,6 +20,7 @@
  * the same thing. Moves of issues have no time limit: see `moves.ts`.
  */
 
+import { shellQuote } from "../escape-text.ts";
 import type { ChainRecord } from "./types.ts";
 
 /** How long a DELETE that is being retried may still be on its way. */
@@ -71,7 +72,7 @@ export function openDeletes(chain: Requests, now: number): OpenDeletes | undefin
 
 /** The step only root can take for DELETEs that are not settled. */
 export function askRootForDelete(chain: Pick<ChainRecord, "oldName">, deletes: OpenDeletes): string {
-	return `Ask root to check it after ${isoOf(deletes.release)}: sudo gh-broker scrub resolve ${chain.oldName} delete.`;
+	return `Ask root to check it after ${isoOf(deletes.release)}: sudo gh-broker scrub resolve ${shellQuote(chain.oldName)} delete.`;
 }
 
 const restorePlace = (chain: Pick<ChainRecord, "ownerType">): string =>
@@ -90,7 +91,7 @@ export function goneByEarlierDelete(
 ): string | undefined {
 	const deletes = openDeletes(chain, now);
 	if (!deletes || chain.delete.attempted !== null) return undefined;
-	return `${chain.oldName} is gone: a delete that an earlier scrub of it sent at ${deletes.first} has finished. This chain cannot confirm it, and no issue can be moved back. The issues already in the holding repo stay there. Restore the repo within 90 days ${restorePlace(chain)} and run this again, or ask root to end this chain: sudo gh-broker scrub retire ${chain.oldName}.`;
+	return `${chain.oldName} is gone: a delete that an earlier scrub of it sent at ${deletes.first} has finished. This chain cannot confirm it, and no issue can be moved back. The issues already in the holding repo stay there. Restore the repo within 90 days ${restorePlace(chain)} and run this again, or ask root to end this chain: sudo gh-broker scrub retire ${shellQuote(chain.oldName)}.`;
 }
 
 /** The chain without its own DELETE entry (the entry with the time `delete.attempted` had when it was sent). */
@@ -119,5 +120,5 @@ export function afterConfirm(chain: ChainRecord, answered: boolean): ChainRecord
 /** The `manual.md` line for a repo that may still be deleted late: what happened, and where to restore it (GitHub keeps it 90 days). */
 export function lateDeleteLine(chain: ChainRecord, afterCreate: boolean): string {
 	const first = openDeletes(chain, 0)?.first ?? chain.deleteSent?.[0] ?? "?";
-	return `A delete of ${chain.oldName} was sent at ${first} and was never confirmed by its answer. If the repo disappears without anyone deleting it, that request finished late. Restore it within 90 days ${restorePlace(chain)}. The issues' texts: sudo gh-broker scrub show-archive ${chain.oldName}. They are deleted 90 days after the scrub ends.${afterCreate ? " Restore the one that was deleted last. The other one of that name is the repo that was scrubbed." : ""}`;
+	return `A delete of ${chain.oldName} was sent at ${first} and was never confirmed by its answer. If the repo disappears without anyone deleting it, that request finished late. Restore it within 90 days ${restorePlace(chain)}. The issues' texts: sudo gh-broker scrub show-archive ${shellQuote(chain.oldName)}. They are deleted 90 days after the scrub ends.${afterCreate ? " Restore the one that was deleted last. The other one of that name is the repo that was scrubbed." : ""}`;
 }
