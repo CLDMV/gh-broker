@@ -58,10 +58,13 @@ import { errMessage, errStatus, isRecord, isRecordArray, secondOf } from "./narr
  */
 export class GraphqlNoDataError extends Error {
 	readonly graphqlErrors: Array<Record<string, unknown>>;
-	constructor(message: string, graphqlErrors: Array<Record<string, unknown>>) {
+	/** What came with the errors, where the caller kept it. */
+	readonly data: unknown;
+	constructor(message: string, graphqlErrors: Array<Record<string, unknown>>, data?: unknown) {
 		super(message);
 		this.name = "GraphqlNoDataError";
 		this.graphqlErrors = graphqlErrors;
+		this.data = data;
 	}
 }
 
@@ -1259,7 +1262,7 @@ async function transferIssueOf(
 	);
 	const errors = envelope?.errors;
 	if (envelope === undefined || errors !== undefined)
-		throw new GraphqlNoDataError(`the transfer could not be read (${JSON.stringify(errors ?? "no data")})`, errors ?? []);
+		throw new GraphqlNoDataError(`the transfer could not be read (${JSON.stringify(errors ?? "no data")})`, errors ?? [], envelope?.data);
 	const transfer = gqlObject(gqlOptional(envelope.data, "transferIssue"), "transferIssue");
 	const issue = gqlObject(gqlOptional(transfer, "issue"), "transferIssue.issue");
 	const nodeId = gqlString(issue, "id", "transferIssue.issue");
@@ -1287,7 +1290,11 @@ async function transferNodeBack(
 	);
 	const errors = envelope?.errors;
 	if (envelope === undefined || errors !== undefined)
-		throw new GraphqlNoDataError(`the transfer back could not be read (${JSON.stringify(errors ?? "no data")})`, errors ?? []);
+		throw new GraphqlNoDataError(
+			`the transfer back could not be read (${JSON.stringify(errors ?? "no data")})`,
+			errors ?? [],
+			envelope?.data
+		);
 	const transfer = gqlObject(gqlOptional(envelope.data, "transferIssue"), "transferIssue");
 	const issue = gqlObject(gqlOptional(transfer, "issue"), "transferIssue.issue");
 	const number = gqlNumber(issue, "number", "transferIssue.issue");
