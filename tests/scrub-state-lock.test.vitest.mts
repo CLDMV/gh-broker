@@ -20,21 +20,23 @@
 
 import { describe, it, expect, vi, beforeEach, afterEach, afterAll } from "vitest";
 import { spawn } from "node:child_process";
-import { mkdirSync, mkdtempSync, readFileSync, readdirSync, readlinkSync, renameSync, rmSync, symlinkSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, readlinkSync, renameSync, rmSync, symlinkSync } from "node:fs";
 import { join } from "node:path";
 import { scrubCommand, writeScrubFile } from "../src/cli/scrub.ts";
 import { ScrubStore, readScrubFile } from "../src/scrub/store.ts";
 import { emptyScrubState, type ScrubState } from "../src/scrub/types.ts";
+import { heldText } from "../src/lock.ts";
 
 const ROOT = join(process.cwd(), "tmp", "scrub-state-lock-tests");
 mkdirSync(ROOT, { recursive: true });
 const OWNER = { uid: process.getuid!(), gid: process.getgid!() };
 /** A live process that isn't this one. */
 const HOLDER = `${process.ppid}:other`;
-const BUSY = `the scrub state could not be saved: another gh-broker process \\(${process.ppid}\\) is writing it \\(\\S+\\.lock\\)`;
-/** The daemon says only that: GitHub may already have done the work. */
-const DAEMON_BUSY = new RegExp(`${BUSY}$`);
-const ROOT_BUSY = new RegExp(`${BUSY}; nothing was changed$`);
+/** The daemon says only what wasn't saved: GitHub may already have done the work. */
+const daemonBusy = (w: { statePath: string; lock: string }) =>
+	`the scrub state could not be saved: ${heldText(w.statePath, process.ppid, w.lock)}`;
+const rootBusy = (w: { statePath: string; lock: string }) =>
+	`${heldText(w.statePath, process.ppid, w.lock)} Nothing was changed, run the command again.`;
 
 beforeEach(() => {
 	vi.spyOn(console, "log").mockImplementation(() => {});
@@ -74,9 +76,26 @@ describe("the daemon's write", () => {
 		if (!read.ok) throw new Error("unreadable");
 		const before = w.text();
 		symlinkSync(HOLDER, w.lock);
-		expect(() => store.write({ ...read.state, cooldownUntilMs: 5 })).toThrow(DAEMON_BUSY);
+		expect(() => store.write({ ...read.state, cooldownUntilMs: 5 })).toThrow(new Error(daemonBusy(w)));
 		expect(w.text()).toBe(before);
 		expect(readlinkSync(w.lock)).toBe(HOLDER);
+	});
+
+	it("is refused when no lock can be made, and changes nothing", () => {
+		const w = world();
+		const store = new ScrubStore(w.statePath);
+		const read = store.read();
+		if (!read.ok) throw new Error("unreadable");
+		const before = w.text();
+		chmodSync(w.dir, 0o500);
+		try {
+			expect(() => store.write({ ...read.state, cooldownUntilMs: 5 })).toThrow(
+				/^the scrub state could not be saved: the lock \S+\.lock can't be made \(EACCES.*\)\.$/
+			);
+		} finally {
+			chmodSync(w.dir, 0o700);
+		}
+		expect(w.text()).toBe(before);
 	});
 
 	it("takes over the lock a killed process left", () => {
@@ -115,10 +134,25 @@ describe("a root command's write", () => {
 		const w = world();
 		const before = w.text();
 		symlinkSync(HOLDER, w.lock);
-		await expect(scrubCommand("reset", [], w.config, w.deps)).rejects.toThrow(ROOT_BUSY);
+		await expect(scrubCommand("reset", [], w.config, w.deps)).rejects.toThrow(new Error(rootBusy(w)));
 		expect(w.text()).toBe(before);
 		expect(readdirSync(w.dir).filter((n) => n.endsWith(".bak"))).toEqual([]);
 	}, 30_000);
+
+	it("is refused when no lock can be made: nothing is moved aside", async () => {
+		const w = world();
+		const before = w.text();
+		chmodSync(w.dir, 0o500);
+		try {
+			await expect(scrubCommand("reset", [], w.config, w.deps)).rejects.toThrow(
+				/^the lock \S+\.lock can't be made \(EACCES.*\)\. Nothing was changed, run the command again once that is fixed\.$/
+			);
+		} finally {
+			chmodSync(w.dir, 0o700);
+		}
+		expect(w.text()).toBe(before);
+		expect(readdirSync(w.dir).filter((n) => n.endsWith(".bak"))).toEqual([]);
+	});
 
 	it("holds the lock while the old file is moved aside and while it is moved back", async () => {
 		const w = world();
