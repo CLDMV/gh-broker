@@ -4068,7 +4068,7 @@ export class ScrubService implements ScrubVerbs {
 			// `attempted` stays for the retry.
 			// A save that fails leaves the entry, which only makes later steps wait; GitHub's answer is still what is reported.
 			if (this.isRefundable(err))
-				await this.patchChain(a.start.scrub.scrubId, a.repoId, (c) => withoutOwnDelete(c, sent.attempted)).catch((saveError: unknown) =>
+				await this.patchStartedChain(a.start, (c) => withoutOwnDelete(c, sent.attempted)).catch((saveError: unknown) =>
 					console.error(`gh-broker: the refused delete's entry could not be taken off the chain (${errMessage(saveError)})`)
 				);
 			// A 404 on the DELETE is NOT confirmation on its own: the record confirms only when the repo
@@ -5401,7 +5401,7 @@ export class ScrubService implements ScrubVerbs {
 					}
 					destination = dest.fullName;
 				}
-				const mark = await this.markTransfer(scope.scrub.scrubId, scope.chain.oldId, move.nodeId, iso(this.now()));
+				const mark = await this.markTransfer(scope, action, move.nodeId, iso(this.now()));
 				if (first) previous = mark.previous;
 				first = false;
 			},
@@ -5813,16 +5813,19 @@ export class ScrubService implements ScrubVerbs {
 		return { chain: applied.chain, archive };
 	}
 
-	/** Change the live chain with this old id in a short section of its own. Returns false when there is none. */
-	private async patchChain(scrubId: string, oldId: number, change: (chain: ChainRecord) => ChainRecord): Promise<boolean> {
-		return this.store.run(() => this.changeChain(this.mustRead(), scrubId, oldId, change));
+	/**
+	 * Change the chain a call started on in a short section of its own, and no other chain. Returns false when it is
+	 * no longer open.
+	 */
+	private async patchStartedChain(start: StartScope, change: (chain: ChainRecord) => ChainRecord): Promise<boolean> {
+		return this.store.run(() => this.changeStartedChain(this.mustRead(), start, change));
 	}
 
-	/** Change the live chain with this old id in the state given. False when there is none. */
-	private changeChain(state: ScrubState, scrubId: string, oldId: number, change: (chain: ChainRecord) => ChainRecord): boolean {
-		const chain = state.scrubs[scrubId]?.chains.find((c) => this.isLiveChain(c) && c.oldId === oldId);
-		if (!chain) return false;
-		this.writeChain(state, scrubId, change(chain));
+	/** Change the chain a call started on in the state given. False when it is no longer open. */
+	private changeStartedChain(state: ScrubState, start: StartScope, change: (chain: ChainRecord) => ChainRecord): boolean {
+		const found = this.startedChain(state, start);
+		if (!found) return false;
+		this.writeChain(state, found.scrub.scrubId, change(found.chain));
 		return true;
 	}
 
@@ -5951,22 +5954,25 @@ export class ScrubService implements ScrubVerbs {
 	}
 
 	/** Save a transfer's entry (the time it is sent) in a short section of its own, directly before the request. Returns the entry it replaced. */
-	private async markTransfer(scrubId: string, oldId: number, nodeId: string, at: string): Promise<{ previous: string | undefined }> {
+	private async markTransfer(start: StartScope, action: string, nodeId: string, at: string): Promise<{ previous: string | undefined }> {
 		let previous: string | undefined;
-		const done = await this.patchChain(scrubId, oldId, (c) => {
+		const done = await this.patchStartedChain(start, (c) => {
 			const marked = withTransfer(c, nodeId, at);
 			previous = marked.previous;
 			return marked.chain;
 		});
-		if (!done) throw new Error("the chain vanished before the transfer's entry was saved");
+		if (!done)
+			throw new ScrubRefusal(`the chain this call started on at ${start.chain.oldName} is no longer open — the transfer was not sent`, {
+				scrub: { action, scrubId: start.scrub.scrubId, chain: start.chain.oldName, target: start.chain.oldName }
+			});
 		return { previous };
 	}
 
 	/** Put a transfer's entry back to what it was, after a refusal that proves nothing was written. */
-	private unmarkTransfer(scrubId: string, oldId: number, nodeId: string, previous: string | undefined): Promise<string> {
+	private unmarkTransfer(start: StartScope, nodeId: string, previous: string | undefined): Promise<string> {
 		return this.savingAfter(
 			(state) => {
-				this.changeChain(state, scrubId, oldId, (c) => withoutTransfer(c, nodeId, previous));
+				this.changeStartedChain(state, start, (c) => withoutTransfer(c, nodeId, previous));
 				return "";
 			},
 			(why) => `; the transfer's entry could not be taken back (${why})`
@@ -7179,7 +7185,7 @@ export class ScrubService implements ScrubVerbs {
 					: undefined;
 			if (!refused) throw this.openRefusal(scope, action, context, move, outcome);
 			// Nothing is out: the entry goes.
-			const marked = await this.unmarkTransfer(scope.scrub.scrubId, scope.chain.oldId, transfer.nodeId, request.previous());
+			const marked = await this.unmarkTransfer(scope, transfer.nodeId, request.previous());
 			if (this.isRefundable(err)) {
 				// A rate limit or a missing old repo says nothing about the issue, so it isn't one to read first.
 				const unmarked = gone || way !== "" || this.isRateLimit(err) ? { retry: retryBefore } : undefined;
@@ -10592,7 +10598,7 @@ export class ScrubService implements ScrubVerbs {
 		});
 		if (outcome.is === "refused") {
 			// Nothing is out: the entry and the claim go.
-			const unmarked = await this.unmarkTransfer(scope.scrub.scrubId, scope.chain.oldId, sourceNodeId, request.previous());
+			const unmarked = await this.unmarkTransfer(scope, sourceNodeId, request.previous());
 			const claim = await this.releaseClaim(scope, caller, action);
 			if (!this.isRefundable(outcome.error)) throw outcome.error;
 			const refund = await this.refundBudget(scope, spentSession, "transfersBack");
