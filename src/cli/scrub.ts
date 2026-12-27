@@ -25,11 +25,12 @@
 import type { ConfigLayer } from "./config-merge.ts";
 import { randomBytes } from "node:crypto";
 import { SCRUB_DEFAULTS } from "../core/config.ts";
-import { fileSignature, writeFileAtomic, type AtomicWriteIo } from "./otp.ts";
+import { fileSignature, StateBusy, writeFileAtomic, type AtomicWriteIo } from "./otp.ts";
 import { appendManualLine, manualEntry } from "../append-owned.ts";
 import { cleanHaltText, escapeText } from "../escape-text.ts";
 import { readdirSync } from "node:fs";
-import { archiveFileName, asideFiles, asidePath, clockHint, lockedState, requireLock, type ScrubFileReading } from "../scrub/store.ts";
+import { archiveFileName, asideFiles, asidePath, clockHint, lockedState, type LockRefusal, type ScrubFileReading } from "../scrub/store.ts";
+import { requireLock } from "../lock.ts";
 import { aheadLines, type OtpDeps } from "./otp-cli.ts";
 
 export { appendManualLine };
@@ -852,8 +853,13 @@ function writeReplaced(d: ScrubDeps, path: string, state: ScrubState, { aside, e
 
 /** How long a root command waits for the state file's lock, in ms. */
 const ROOT_WAIT = 5000;
-/** What a root command can add to a refusal of the lock: it has written nothing yet, or has moved the old file back. */
+/** What a root command adds to a lost lock: it has written nothing yet, or has moved the old file back. */
 const UNCHANGED = "; nothing was changed";
+/** A root command without the lock has changed nothing, and says so the way the OTP commands do. */
+const rootRefused =
+	(path: string) =>
+	({ holder, lockFile, error }: LockRefusal): Error =>
+		new StateBusy(path, holder, lockFile, error);
 
 /** Moves the old file aside and writes the new state under one lock. Returns where the old one went. */
 const swapState = (d: ScrubDeps, path: string, state: ScrubState, seen: string, now: number): string | undefined => {
@@ -862,7 +868,7 @@ const swapState = (d: ScrubDeps, path: string, state: ScrubState, seen: string, 
 		writeReplaced(d, path, state, replaced);
 		return replaced.aside;
 	};
-	return lockedState(path, ROOT_WAIT, swap, UNCHANGED);
+	return lockedState(path, ROOT_WAIT, swap, rootRefused(path));
 };
 
 /** The state a reset or import replaces: the file or, when that is gone, the newest readable earlier one (`bak`). */
@@ -1068,7 +1074,7 @@ export function writeScrubFile(...[path, state, owner, options = {}]: Parameters
 			};
 			replaceScrubFile(path, state, owner, { ...options, beforeRename });
 		},
-		UNCHANGED
+		rootRefused(path)
 	);
 }
 
