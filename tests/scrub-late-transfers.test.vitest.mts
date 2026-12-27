@@ -122,13 +122,16 @@ describe("a transfer to holding that got no answer", () => {
 		fn(h.github.allIssues).mockResolvedValue({ count: 5, lowest: 4 });
 		fn(h.github.transferIssueToHolding).mockResolvedValueOnce({ nodeId: "n1", number: 1 });
 		await h.call({ action: "issue_transfer_out", ...ARGS });
+		// The next issue of the repo: the one already moved is refused as recorded before anything is sent.
+		fn(h.github.allIssues).mockResolvedValue({ count: 4, lowest: 5 });
+		fn(h.github.issueNode).mockResolvedValue({ nodeId: "node-5", repoId: 11, createdAt: "2026-11-02T10:00:00Z" });
 		let seen = 0;
 		fn(h.github.transferIssueToHolding).mockImplementation(async () => {
 			seen = h.clock.t;
 			throw await noAnswer();
 		});
 		await expect(h.call({ action: "issue_transfer_out", ...ARGS })).rejects.toThrow();
-		expect(chainOf(h).transfers?.["node-4"]).toBe(iso(seen));
+		expect(chainOf(h).transfers?.["node-5"]).toBe(iso(seen));
 		expect(seen).toBeGreaterThan(T0); // the pacer's wait did move the clock
 	});
 
