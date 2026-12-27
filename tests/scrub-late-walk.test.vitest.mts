@@ -118,7 +118,8 @@ describe("37: issue_transfer_back after a released delete", () => {
 
 	it("39: the repo gone after the archive: refused and refunded, and the text names the late delete", async () => {
 		const h = rig(walkChain());
-		fn(h.github.identity).mockResolvedValue(undefined);
+		// The repo is there when the call checks it first, and gone when the transfer is prepared.
+		fn(h.github.identity).mockResolvedValue(undefined).mockResolvedValueOnce({ id: 42, fullName: NAME });
 		await expect(back(h)).rejects.toThrow(
 			`the recreated repo (id 42) is gone — the transfer back has nowhere to land. A delete of ${NAME} was sent at ${AT} and GitHub didn't confirm it. It may have finished late. manual.md says how to restore the repo) — nothing was written, and the op is refunded`
 		);
