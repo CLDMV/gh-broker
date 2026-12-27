@@ -1782,7 +1782,7 @@ const CALLERS: Caller383[] = [
 			}));
 		const own: Record<string, () => ScrubState> = {
 			session_open: on(chainOf(), { reservation: openReservation(true) as never }),
-			restore_waive: on(recreated({ restoreFailures: { labels: [{ item: "bug", status: 404 }] } }))
+			restore_waive: on(recreated({ phase: "walked", restoreFailures: { labels: [{ item: "bug", status: 404 }] } }))
 		};
 		const state = own[action] ?? row.hold?.state ?? on(chainOf());
 		return [{ name: action, action, state, args: { action, ...(row.hold?.args ?? row.calls[0]) } }];
