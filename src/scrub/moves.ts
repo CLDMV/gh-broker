@@ -277,6 +277,8 @@ async function searchHolding(
 		// A move that a look has already settled is no longer a rival for what the search finds.
 		const own = [key, ...found.flatMap((a) => a.keys), ...also.map((m) => m.key)];
 		const rivals = hit && record.createdAt ? pendingAt(state, { scrub: { scrubId: ctx.scrubId }, chain }, record.createdAt, own) : [];
+		// One of `also` may have arrived while the search ran, so each is read again. A read that is stale both times is not covered.
+		if (hit) for (const other of also) if ((await lookById(ctx, other)).is !== "there") rivals.push(other.key);
 		if (rivals.length > 0) throw new Error(`the issue found would fit ${rivals.join(", ")} as well`);
 		if (!hit)
 			return {
