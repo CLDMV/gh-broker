@@ -543,7 +543,7 @@ describe("failures (#384)", () => {
 	it("11: Octokit's own network error or timeout (status 500, no response) is no answer from GitHub", async () => {
 		const gh = fakeMarker();
 		const silent = await noAnswer();
-		gh.plans.put.push({ error: silent });
+		gh.plans.put.push({ error: silent }, { error: silent }); // the write and its one more try
 		const h = rig(one(), gh);
 		await sync(h);
 		const why = String(keeper(h.service).status()?.why);
@@ -553,7 +553,8 @@ describe("failures (#384)", () => {
 
 	it("11: a real answer with status 500 is shown as GitHub's answer", async () => {
 		const gh = fakeMarker();
-		gh.plans.put.push({ error: await realError(answerWith(500)) });
+		const answered = await realError(answerWith(500));
+		gh.plans.put.push({ error: answered }, { error: answered });
 		const h = rig(one(), gh);
 		await sync(h);
 		expect(String(keeper(h.service).status()?.why)).toMatch(/^GitHub answered 500; next try in 1 minute$/);
