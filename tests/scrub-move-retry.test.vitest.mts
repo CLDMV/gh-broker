@@ -416,9 +416,17 @@ describe("the actions over an open move", () => {
 			issueNodeById: vi.fn(async () => at("n4", 4, OLD_ID)),
 			transferNode
 		});
-		await expect(run("abort")).rejects.toThrow(/can be an old read/);
+		await expect(run("abort")).rejects.toThrow(/can be an old read: run it again in a few minutes/);
 		expect(stored().movedOut.n4).toEqual(held(4));
 		expect(transferNode).not.toHaveBeenCalled();
+	});
+
+	it("a move back that GitHub doesn't find is asked for again later before retire is named", async () => {
+		const { run } = broker(before({ movedOut: { n4: held(4) }, retry: ["n4"] }), {
+			issueNodeById: vi.fn(async () => undefined),
+			issuesAt: vi.fn(async () => [])
+		});
+		await expect(run("abort")).rejects.toThrow(/Run abort again later.*If this stays, retire the chain: sudo gh-broker scrub retire/);
 	});
 
 	it("9: an issue that may be one the chain has in holding is not moved out again", async () => {
@@ -432,7 +440,9 @@ describe("the actions over an open move", () => {
 		});
 		const gone = gh(OLD_ID);
 		const refused = broker(record, gone);
-		await expect(refused.run("issue_transfer_out")).rejects.toThrow(/recorded twice.*Run abort/);
+		await expect(refused.run("issue_transfer_out")).rejects.toThrow(
+			/recorded twice.*Run issue_transfer_out again in a few minutes.*If it stays, run abort/
+		);
 		expect(gone.transferIssueToHolding).not.toHaveBeenCalled();
 		const there = gh(HOLDING_ID);
 		await broker(record, there).run("issue_transfer_out");

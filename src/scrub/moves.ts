@@ -187,7 +187,7 @@ export async function lookById(ctx: LookContext, move: Omit<OpenMove, "at">): Pr
 			if (destination === chain.oldId && place.at === "old")
 				return {
 					is: "unknown",
-					why: `GitHub still shows issue #${n} in ${chain.oldName} under its number from before it was moved out, which can be an old read`
+					why: `GitHub still shows issue #${n} in ${chain.oldName} under its number from before it was moved out, which can be an old read: run it again in a few minutes`
 				};
 			return arrived();
 		}
@@ -537,6 +537,10 @@ export function unconfirmed(seen: Seen): Outcome {
 
 const answerOf = (error: unknown): string => escapeText(errMessage(error));
 
+/** What a refusal ends with where a move back can't be found: a read can lag behind, so `retire` comes second. */
+export const retireIfItStays = (chain: ChainRecord, action: string): string =>
+	`. Run ${action} again later: a read can lag behind${retireWay(chain, "If this stays")}`;
+
 /** The text of a move that `action` could not confirm. */
 export function moveText(chain: ChainRecord, move: Pick<OpenMove, "to" | "record">, outcome: Outcome, action: string): string {
 	const issue = `issue #${move.record.originalNumber}`;
@@ -548,7 +552,7 @@ export function moveText(chain: ChainRecord, move: Pick<OpenMove, "to" | "record
 		return `GitHub can't be reached (${answerOf(outcome.error)}), so it isn't known whether ${issue} was moved. ${outcome.sent ? "It was not sent again" : "Nothing was sent"}. Run ${action} again later.`;
 	if (outcome.is === "refused-again")
 		return `GitHub refuses to move ${issue} (${answerOf(outcome.error)}), and an earlier request got no answer. If this stays, only root can end the scrub: ${retire}.`;
-	if (outcome.is === "unknown") return `${outcome.why}${move.to === "back" && outcome.apart ? retireWay(chain) : "."}${said}`;
+	if (outcome.is === "unknown") return `${outcome.why}${move.to === "back" && outcome.apart ? retireIfItStays(chain, action) : "."}${said}`;
 	const error = "error" in outcome && outcome.error !== undefined ? ` (${answerOf(outcome.error)})` : "";
 	return `GitHub hasn't confirmed the move of ${issue} ${way}${error}. It was still ${from} when last read. Run ${action} again: it looks first and only then repeats the move.`;
 }
