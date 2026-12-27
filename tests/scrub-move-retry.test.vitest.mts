@@ -21,8 +21,8 @@ import { join } from "node:path";
 import { describe, it, expect, vi, afterAll } from "vitest";
 import { confirmMove, lookAt, openMoves, recordArrival, type LookContext, type OpenMove, type Seen } from "../src/scrub/moves.ts";
 import type { ChainRecord } from "../src/scrub/types.ts";
-import { scrubCommand } from "../src/cli/scrub.ts";
-import { readScrubFile, writeScrubFile } from "../src/scrub/store.ts";
+import { scrubCommand, writeScrubFile } from "../src/cli/scrub.ts";
+import { readScrubFile } from "../src/scrub/store.ts";
 import { T0, actionArgs, chain, cleanRestoreDirs, iso, restoreHarness, scrubFixture } from "./helpers/scrub-restore-harness.mts";
 import { GraphqlNoDataError, scrubGithub, type ScrubGithub } from "../src/scrub/github.ts";
 
@@ -405,7 +405,7 @@ describe("the actions over an open move", () => {
 		await expect(run("issue_transfer_back", { originalNumber: 4 })).rejects.toThrow();
 		listed = true;
 		expect(await run("issue_transfer_back", { originalNumber: 4 })).toMatchObject({ adopted: true, landed: 4 });
-		expect(stored().halt).toBeUndefined();
+		expect(stored().halt).toBeNull();
 		expect(stored().movedOut.n4).toMatchObject({ resolution: "transferred-back", landedNumber: 4 });
 		expect(transferNode).toHaveBeenCalledTimes(1);
 	});
@@ -520,20 +520,21 @@ describe("the actions over an open move", () => {
 	});
 
 	it.each([
-		["the session ends", (h: ReturnType<typeof broker>["h"]) => void (h.clock.t += 24 * 3_600_000)],
+		["the session ends", (h: ReturnType<typeof broker>["h"]) => void (h.clock.t += 24 * 3_600_000), /hasn't confirmed/],
 		[
 			"the chain halts",
 			(h: ReturnType<typeof broker>["h"]) => {
 				const state = h.readState();
 				state.scrubs["scrub-1"]!.chains[0]!.halt = { at: iso(T0), reason: "halted", kind: "squat" };
 				h.store.write(state);
-			}
+			},
+			/the chain is halted: halted — what this call did on GitHub is not recorded in it/
 		]
-	])("8: no second request when %s during the pause", async (_what, happens) => {
+	])("8: no second request when %s during the pause", async (_what, happens, says) => {
 		const transferNode = vi.fn().mockRejectedValue(noAnswer());
 		const { h, run, stored } = broker(created(), { issueNodeById: vi.fn(async () => at("n4", 1, HOLDING_ID)), transferNode }, NEW_ID);
 		Object.assign(h.service, { sleep: async () => happens(h) });
-		await expect(run("issue_transfer_back", { originalNumber: 4 })).rejects.toThrow(/hasn't confirmed/);
+		await expect(run("issue_transfer_back", { originalNumber: 4 })).rejects.toThrow(says);
 		expect(transferNode).toHaveBeenCalledTimes(1);
 		expect(stored().transfers).toHaveProperty("n4");
 	});
@@ -542,13 +543,18 @@ describe("the actions over an open move", () => {
 		const transferNode = vi.fn();
 		const reserve = { kind: "delete", owner: "example-org", repo: "repo", session: "sess-1" };
 		const record = before({ movedOut: { n4: held(4) }, transfers: { n4: iso(T0) } });
-		const still = broker(record, { issueNodeById: vi.fn(async () => at("n4", 1, HOLDING_ID)), transferNode });
+		// The delete reserve first proves that the owner's list shows the repo.
+		const owners = {
+			authenticatedLogin: vi.fn(async () => "repo-scrub"),
+			ownerRepoList: vi.fn(async () => [{ id: OLD_ID, fullName: REPO }])
+		};
+		const still = broker(record, { ...owners, issueNodeById: vi.fn(async () => at("n4", 1, HOLDING_ID)), transferNode });
 		await expect(still.run("reserve", reserve)).rejects.toThrow(
 			/Issue #4 is being moved.*Run issue_transfer_out first, then reserve again.*Nothing was reserved/
 		);
 		expect(still.h.readState().reservation).toBeNull();
 		expect(transferNode).not.toHaveBeenCalled();
-		const arrived = broker(record, { issueNodeById: vi.fn(async () => at("n4", 9, OLD_ID)), transferNode });
+		const arrived = broker(record, { ...owners, issueNodeById: vi.fn(async () => at("n4", 9, OLD_ID)), transferNode });
 		await arrived.run("reserve", reserve).catch(() => undefined);
 		expect(arrived.stored().movedOut.n4).toMatchObject({ resolution: "returned" });
 		expect(arrived.stored().transfers).toBeUndefined();
