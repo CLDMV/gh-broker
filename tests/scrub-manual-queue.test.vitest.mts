@@ -619,7 +619,9 @@ describe("settings_restore failures reach manual.md (#384)", () => {
 			throw error;
 		};
 		const h = restoreHarness(scrubFixture([onboarded(withLabel())]), { createLabel: vi.fn(silent) });
-		await expect(h.call(actionArgs({ action: "settings_restore", kinds: ["labels"] }))).rejects.toThrow();
+		await expect(h.call(actionArgs({ action: "settings_restore", kinds: ["labels"] }))).resolves.toMatchObject({
+			failed: { labels: [{ item: "bug", status: 0 }] }
+		});
 		expect(h.manual()).toMatch(/the restore of labels "bug" failed without an HTTP status from GitHub — retry settings_restore/);
 		expect(h.manual()).not.toMatch(/failed with 500/);
 	});
@@ -630,7 +632,9 @@ describe("settings_restore failures reach manual.md (#384)", () => {
 			throw error;
 		};
 		const h = restoreHarness(scrubFixture([onboarded(withLabel())]), { createLabel: vi.fn(real) });
-		await expect(h.call(actionArgs({ action: "settings_restore", kinds: ["labels"] }))).rejects.toThrow();
+		await expect(h.call(actionArgs({ action: "settings_restore", kinds: ["labels"] }))).resolves.toMatchObject({
+			failed: { labels: [{ item: "bug", status: 500 }] }
+		});
 		expect(h.manual()).toMatch(/the restore of labels "bug" failed with 500 — waivable with restore_waive/);
 	});
 
