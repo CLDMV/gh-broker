@@ -510,7 +510,7 @@ describe("the holding repo's count before the DELETE", () => {
 
 describe("the retention audit line", () => {
 	it("says 90 days for a chain with an unanswered DELETE and 30 for one without", async () => {
-		const ended = (days: number) => ({ phase: "aborted", abortedAt: iso(T0 - days * DAY), sessions: [] });
+		const ended = (days: number) => ({ phase: "aborted", abortedAt: iso(T0 - days * DAY), sessions: [], movedOut: {} });
 		const h = rig([
 			chainFixture({ ...ended(91), deleteSent: [iso(T0 - 92 * DAY)] }),
 			chainFixture({ ...ended(31), oldId: 12, oldName: "example-org/other", nonce: "nonce-2" })
