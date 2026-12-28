@@ -50,7 +50,17 @@ import { chainOver, closeOpenSessions, endChain, endGrants } from "../scrub/rese
 import { phaseStep, type ArchiveIdentity } from "../scrub/types.ts";
 import type { HoldingMarker } from "../core/verbs/scrub/holding-lock.ts";
 import { errMessage, errnoCode, errStatus, isChainArchive } from "../scrub/narrow.ts";
-import { actionsOnRefusal, advance, requireReadableKinds, staysUndone, waived, waiveRefusal } from "../scrub/service.ts";
+import {
+	actionsOnRefusal,
+	advance,
+	requireReadableKinds,
+	restartRefusal,
+	restartedRecreate,
+	staysUndone,
+	waived,
+	waiveRefusal
+} from "../scrub/service.ts";
+import { HALT_WAYS, haltsOf, resumeCommand, type ResumeWay } from "../scrub/phases.ts";
 import { emptyScrubState, type ChainRecord, type HaltRecord, type ScrubState } from "../scrub/types.ts";
 
 /** What each scrub command takes: how many words, which flags take a value, which are switches. */
@@ -75,7 +85,7 @@ const COMMAND_FORMS: Record<string, { words: number; values: string[]; switches:
 		values: [],
 		switches: ["--accept-shift", "--after-squat", "--after-batch"],
 		usage: "resume <chain> --accept-shift | --after-squat | --after-batch",
-		summary: "Clear a halted chain's halt (--after-batch lifts only the batch halts)."
+		summary: "Clear a chain's halt; --after-squat also starts over a recreated repo that is gone."
 	},
 	resolve: {
 		words: 2,
@@ -164,13 +174,27 @@ function parseArgs(command: string, rest: string[]): ParsedArgs {
 	return parsed;
 }
 
+/** Why the chain has no halt `way` can take. */
+function noHaltFor(way: ResumeWay, chainName: string, halts: readonly HaltRecord[]): string {
+	const [first] = halts;
+	if (!first) return `the chain at ${chainName} is not halted`;
+	if (way === "--after-batch")
+		return `the chain at ${chainName} carries no batch halt (${first.kind}${halts.length > 1 ? ` + ${halts.length - 1} more` : ""}); --after-batch is not its recovery`;
+	if (HALT_WAYS[first.kind] === "--after-batch")
+		return `the halt at ${chainName} is a batch halt (${first.kind}); resume --after-batch is its recovery`;
+	if (way === "--accept-shift") return `the halt at ${chainName} is a squatter halt; remove the squatter, then resume --after-squat`;
+	return `the halt at ${chainName} is not a squatter halt (${first.kind}); --accept-shift is the recovery`;
+}
+
 /**
  * `sudo gh-broker scrub resume <chain> --accept-shift | --after-squat` (design #291 §4c,
  * Halt and resume): the only recovery after the delete. --accept-shift applies the halt's
  * shift — a foreign issue or a 410 moves nextNumber past it and raises offset by one; our
  * own issue that landed on another number is recorded as the pending action intended, with
  * offset = landed − original and nextNumber = landed + 1. --after-squat clears a squatter
- * halt once a human has removed the squatter. Either way the mapping goes to manual.md.
+ * halt once a human has removed the squatter, and starts over a recreated repo that is gone
+ * (halted or not). --after-batch lifts the batch halts. Each flag takes only halts of its own
+ * kind, wherever they are in the chain's list; the ones left are printed with their commands.
  */
 async function resume(rest: string[], config: ConfigLayer, d: ScrubDeps): Promise<number> {
 	const args = parseArgs("resume", rest);
@@ -192,76 +216,72 @@ async function resume(rest: string[], config: ConfigLayer, d: ScrubDeps): Promis
 	if (live.length === 0) throw new Error(`no unfinished chain at ${chainName} in the scrub store (a finished or aborted chain is history)`);
 	if (live.length > 1) throw new Error(`${live.length} unfinished chains at ${chainName} — name them apart or retire one first`);
 	const { scrub, chain } = live[0]!;
-	if (!chain.halt) throw new Error(`the chain at ${chainName} is not halted`);
-	const halt = chain.halt;
-	let updated: typeof chain;
-	let shiftLine: string | undefined;
-	if (afterBatch) {
-		// --after-batch (design #291 §3c): removes the chain's `batch-refused` and
-		// `batch-identity` halt reasons only — halts accumulate, so any other reason keeps
-		// the chain halted. For `batch-identity` it first re-reads the repo at the chain's
-		// recorded name and refuses unless the id and canonical name match the chain's
-		// record (the old id before the delete, the proven new id after it). It lists
-		// every reason it removes.
-		const all = [chain.halt, ...(chain.haltMore ?? [])].filter((h): h is HaltRecord => h !== null && h !== undefined);
-		const batchHalts = all.filter((h) => h.kind === "batch-refused" || h.kind === "batch-identity");
-		if (batchHalts.length === 0)
+	const halts = haltsOf(chain);
+	const way: ResumeWay = acceptShift ? "--accept-shift" : afterSquat ? "--after-squat" : "--after-batch";
+	const mine = halts.filter((h) => HALT_WAYS[h.kind] === way);
+	// Read only where the answer decides something: a squatter halt, or a recreated repo that may be gone.
+	let there = afterSquat && (mine.length > 0 || chain.newId !== null) ? await d.identity(chain.oldName) : undefined;
+	// Why a recreated repo that is gone isn't started over; a squatter halt is still cleared then.
+	const why = afterSquat ? restartRefusal(chain) : undefined;
+	let startOver = false;
+	if (afterSquat && chain.newId !== null && !there && why === undefined) {
+		// GitHub answers 404 for a repo the token can't see too: the owner's list has to lack it as well.
+		const listed = await d.ownerListHas(chain.oldName, chain.newId, chain.ownerType);
+		if (listed.present || !listed.complete)
 			throw new Error(
-				`the chain at ${chainName} carries no batch halt (${chain.halt?.kind ?? "none"}${(chain.haltMore ?? []).length > 0 ? ` + ${(chain.haltMore ?? []).length} more` : ""}); --after-batch is not its recovery`
+				`${chain.oldName} answers 404, but the recreated repo (id ${chain.newId}) ${listed.present ? "is still in the owner's repo list" : "could not be shown gone: the owner's repo list changed between two reads"} — nothing is started over`
 			);
-		if (batchHalts.some((h) => h.kind === "batch-identity")) {
+		there = await d.identity(chain.oldName); // last before the save: the name is still free
+		startOver = !there;
+	}
+	const stays = afterSquat && chain.newId !== null && !there ? why : undefined;
+	if (mine.length === 0 && !startOver) {
+		const other =
+			halts.length === 0 && there ? ` — ${there.fullName} (id ${there.id}) answers at the name, so nothing is started over` : "";
+		throw new Error(stays ?? noHaltFor(way, chainName, halts) + other);
+	}
+	const lifted = acceptShift ? mine.slice(0, 1) : mine;
+	const remaining = halts.filter((h) => !lifted.includes(h));
+	const unhalted = { ...chain, halt: remaining[0] ?? null, haltMore: remaining.slice(1) };
+	let updated: typeof chain;
+	let line: string | undefined;
+	let said: string;
+	if (afterBatch) {
+		// For `batch-identity` the repo is read again first: the original before the delete,
+		// nothing at the name between the delete and the recreate, the new repo after it.
+		if (mine.some((h) => h.kind === "batch-identity")) {
 			const expectedId = chain.delete.confirmed !== null ? chain.newId : chain.oldId;
 			const still = await d.identity(chain.oldName);
-			if (!still || still.id !== expectedId || still.fullName.toLowerCase() !== chain.oldName.toLowerCase())
+			const matches =
+				expectedId === null ? !still : still?.id === expectedId && still.fullName.toLowerCase() === chain.oldName.toLowerCase();
+			if (!matches)
 				throw new Error(
-					`the repo at ${chain.oldName} does not match the chain's record (expected id ${expectedId}${still ? `, got id ${still.id} at ${still.fullName}` : ", none there"}) — the ground has not moved back; --after-batch refuses`
+					`the repo at ${chain.oldName} does not match the chain's record (expected ${expectedId === null ? "no repo there" : `id ${expectedId}`}, ${still ? `got id ${still.id} at ${still.fullName}` : "none there"}) — the ground has not moved back; --after-batch refuses`
 				);
 		}
-		const remaining = all.filter((h) => !(h.kind === "batch-refused" || h.kind === "batch-identity"));
-		updated = { ...chain, halt: remaining[0] ?? null, haltMore: remaining.slice(1) };
-		const chains = scrub.chains.map((c) => (c === chain ? updated : c)); // by identity
-		saveWithLine(
-			d,
-			config,
-			path,
-			{ ...reading.state, scrubs: { ...reading.state.scrubs, [scrub.scrubId]: { ...scrub, chains } } },
-			seen,
-			`${chain.oldName}: the batch halt(s) lifted (${batchHalts.map((h) => h.kind).join(", ")}); ${remaining.length} halt(s) remain`
-		);
-		d.log(
-			`resumed ${chainName}: removed ${batchHalts.map((h) => h.kind).join(", ")}${remaining.length > 0 ? `; ${remaining.length} halt(s) remain (the chain stays halted)` : "; the chain is unhalted"}.`
-		);
-		return 0;
-	}
-	if (afterSquat) {
-		// M2: a batch-kind primary is --after-batch's recovery, never this one.
-		if (halt.kind === "batch-refused" || halt.kind === "batch-identity")
-			throw new Error(`the halt at ${chainName} is a batch halt (${halt.kind}); resume --after-batch is its recovery`);
-		if (halt.kind !== "squat")
-			throw new Error(`the halt at ${chainName} is not a squatter halt (${halt.kind}); --accept-shift is the recovery`);
-		// PC (design #291 §4c): the recovery checks the name is actually free — a human
-		// deleted the repo at the name. While it still resolves there is nothing to resume
-		// past, and the next attempt would halt again. A create-quieting halt is the
-		// exception (round-5 M1, carried as the halt's own label): the repo at the name IS
-		// the broker's own proven repo — the resume checks it is still the recorded new id,
-		// clears the halt, and the next repo_create adopts it and re-runs the quieting.
-		const quieting = halt.label === "create-quieting";
-		const still = await d.identity(chain.oldName);
-		if (quieting && (!still || still.id !== chain.newId))
+		updated = unhalted;
+		const kinds = mine.map((h) => h.kind).join(", ");
+		line = `${chain.oldName}: the batch halt(s) lifted (${kinds}); ${remaining.length} halt(s) remain`;
+		said = `resumed ${chainName}: removed ${kinds}${remaining.length > 0 ? `; ${remaining.length} halt(s) remain (the chain stays halted)` : "; the chain is unhalted"}.`;
+	} else if (startOver) {
+		updated = restartedRecreate(unhalted);
+		line = `${chain.oldName}: the recreated repo (id ${chain.newId}) is gone; the chain is back in deleted, with what was recorded about restoring it, its secrets and its onboarding dropped`;
+		said = `resumed ${chainName}: the recreated repo (id ${chain.newId}) is gone, so the chain is back in deleted and repo_create starts a new one.`;
+	} else if (afterSquat) {
+		// A create-quieting halt's repo is the broker's own proven one and must still be there.
+		// Any other squatter halt needs the name free.
+		const quieting = mine.some((h) => h.label === "create-quieting");
+		if (quieting && there?.id !== chain.newId)
 			throw new Error(
-				`the repo at ${chain.oldName} is not the chain's proven repo (id ${chain.newId}) — the quieting halt's recovery no longer applies; retire the chain and scrub again`
+				stays ??
+					`the repo at ${chain.oldName} is not the chain's proven repo (id ${chain.newId}) — the quieting halt's recovery no longer applies; retire the chain and scrub again`
 			);
-		if (!quieting && still)
-			throw new Error(`the repo at ${chain.oldName} (id ${still.id}) is still there — delete it first, then resume --after-squat`);
-		// M2: halts accumulate — the next remaining halt becomes the primary, like
-		// --after-batch promotes its remainder.
-		const remaining = chain.haltMore ?? [];
-		updated = { ...chain, halt: remaining[0] ?? null, haltMore: remaining.slice(1) };
+		if (!quieting && there)
+			throw new Error(`the repo at ${chain.oldName} (id ${there.id}) is still there — delete it first, then resume --after-squat`);
+		updated = unhalted;
+		said = `resumed ${chainName}: the squatter halt is cleared.${stays === undefined ? "" : ` The recreated repo is gone and is not started over: ${stays}`}`;
 	} else {
-		if (halt.kind === "batch-refused" || halt.kind === "batch-identity")
-			throw new Error(`the halt at ${chainName} is a batch halt (${halt.kind}); resume --after-batch is its recovery`);
-		if (halt.kind === "squat")
-			throw new Error(`the halt at ${chainName} is a squatter halt; remove the squatter, then resume --after-squat`);
+		const halt = lifted[0]!;
 		// The shift accumulates (design #291 §4c, Halt and resume): a foreign issue or a
 		// 410 adds one to the chain's offset; our own issue landing elsewhere sets it to
 		// landed − original, which is the accumulated total after a clean sequence.
@@ -305,24 +325,12 @@ async function resume(rest: string[], config: ConfigLayer, d: ScrubDeps): Promis
 		}
 		const placeholders =
 			halt.intent === "placeholder" && halt.kind === "shift" ? [...chain.placeholders, halt.nodeId!] : chain.placeholders;
-		// M2: the next remaining halt becomes the primary, like --after-batch.
-		const remaining = chain.haltMore ?? [];
-		updated = {
-			...chain,
-			halt: remaining[0] ?? null,
-			haltMore: remaining.slice(1),
-			offset,
-			nextNumber,
-			movedOut,
-			rebuilt,
-			foreign,
-			placeholders,
-			phase: advance({ ...chain, offset, nextNumber, movedOut, rebuilt, foreign, placeholders }).phase
-		};
-		shiftLine =
+		updated = advance({ ...unhalted, offset, nextNumber, movedOut, rebuilt, foreign, placeholders });
+		line =
 			halt.kind === "shift"
 				? `${chain.oldName}: issue #${halt.originalNumber} landed as #${halt.landed} (a shift, the ${halt.intent ?? "action"}'s landing); offset ${offset}, nextNumber ${nextNumber}`
 				: `${chain.oldName}: number ${halt.expected} is ${halt.kind === "gone" ? "held by a deleted issue (410)" : `a foreign issue (node ${halt.nodeId})`} — accepted shift +1; offset ${offset}, nextNumber ${nextNumber}`;
+		said = `resumed ${chainName}: the ${halt.kind} halt is cleared, offset ${offset}, nextNumber ${nextNumber}.`;
 	}
 	const chains = scrub.chains.map((c) => (c === chain ? updated : c)); // by identity: a finished chain of the same name is left alone
 	saveWithLine(
@@ -331,16 +339,12 @@ async function resume(rest: string[], config: ConfigLayer, d: ScrubDeps): Promis
 		path,
 		{ ...reading.state, scrubs: { ...reading.state.scrubs, [scrub.scrubId]: { ...scrub, chains } } },
 		seen,
-		shiftLine
+		line
 	);
-	// The resume either clears the halt outright or promotes the next accumulated one
-	// (M2): the print names which, so the operator knows a halt is still standing.
-	const promoted = updated.halt !== null;
-	d.log(
-		promoted
-			? `resumed ${chainName}: the halt is cleared, but ${cleanHaltText(updated.halt!.reason)} is still standing (the next accumulated halt is now primary)${acceptShift ? `, offset ${updated.offset}, nextNumber ${updated.nextNumber}` : ""}.`
-			: `resumed ${chainName}: the halt is cleared${acceptShift ? `, offset ${updated.offset}, nextNumber ${updated.nextNumber}` : ""}.`
-	);
+	d.log(said);
+	// Every reason that goes is printed. A batch refusal's cause is not checked again here.
+	for (const h of lifted) d.log(`lifted ${h.kind}${h.kind === "batch-refused" ? " (not checked again)" : ""}: ${cleanHaltText(h.reason)}`);
+	for (const h of remaining) d.log(`still halted: ${cleanHaltText(h.reason)} — ${resumeCommand(chain.oldName, h.kind)}`);
 	return 0;
 }
 
@@ -752,6 +756,8 @@ export interface ScrubDeps {
 	/** The LIVE issue count on holding (open and closed, PRs excluded) — lock-clear's
 	 * "holding has zero issues" rule is checked against the repo, not the records. */
 	holdingIssueCount: () => Promise<number>;
+	/** Whether a repo id is in its owner's complete repo list, read twice. Throws on a failed read. */
+	ownerListHas: (fullName: string, id: number, ownerType: ChainRecord["ownerType"]) => Promise<{ present: boolean; complete: boolean }>;
 	/** The SCRUB-LOCK.json marker on holding (design #291 §4a): its sha and content, or
 	 * undefined when there is none. lock-clear reads it. */
 	holdingMarkerRead: () => Promise<{ sha: string; content: HoldingMarker } | undefined>;

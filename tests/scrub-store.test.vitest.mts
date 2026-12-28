@@ -845,7 +845,10 @@ describe("root resume, resolve and show-archive", () => {
 
 	it("resume --after-squat clears only a squatter halt; the wrong mode is refused", async () => {
 		const { statePath, config } = caseDir();
-		write(statePath, stateWith({ halt: { at: iso(T0), reason: "the chain's name is held by a squatter (id 99)", kind: "squat" } }));
+		write(
+			statePath,
+			stateWith({ newId: null, halt: { at: iso(T0), reason: "the chain's name is held by a squatter (id 99)", kind: "squat" } })
+		);
 		const { d } = cliDeps(statePath, T0);
 		await expect(scrubCommand("resume", ["example-org/repo", "--accept-shift"], config, d)).rejects.toThrow(/squatter halt.*--after-squat/);
 		await expect(scrubCommand("resume", ["example-org/repo", "--after-squat"], config, d)).resolves.toBe(0);
@@ -854,7 +857,10 @@ describe("root resume, resolve and show-archive", () => {
 
 	it("resume --after-squat is refused while the name still resolves (round-3 PC)", async () => {
 		const { statePath, config } = caseDir();
-		write(statePath, stateWith({ halt: { at: iso(T0), reason: "the chain's name is held by a squatter (id 99)", kind: "squat" } }));
+		write(
+			statePath,
+			stateWith({ newId: null, halt: { at: iso(T0), reason: "the chain's name is held by a squatter (id 99)", kind: "squat" } })
+		);
 		const d = { ...cliDeps(statePath, T0).d, identity: async () => ({ id: 99, fullName: "example-org/repo" }) };
 		await expect(scrubCommand("resume", ["example-org/repo", "--after-squat"], config, d)).rejects.toThrow(
 			/the repo at example-org\/repo \(id 99\) is still there — delete it first/

@@ -59,7 +59,7 @@ Commands:
   scrub reset [--clock]      move the scrub state aside and start fresh (a fresh cooldown runs)
   scrub import <file>        restore a moved-aside scrub state file (a fresh cooldown runs; [--clock] repairs the recorded time; put the clock right first)
   scrub resume <chain> --accept-shift | --after-squat | --after-batch
-                             clear a halted chain's halt (--after-batch lifts only the batch halts)
+                             clear a chain's halt; --after-squat also starts over a recreated repo that is gone
   scrub resolve <chain> <record> --adopted <node id> | --not-transferred
                              settle a pending transfer record (\`resolve <chain> claim\` clears a wedging claim)
   scrub waive <chain> <kind> <item> --reason <text>
