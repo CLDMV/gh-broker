@@ -19,12 +19,12 @@
  */
 
 import { describe, it, expect, vi, afterAll } from "vitest";
-import { repoPrivacy } from "../src/scrub/service.ts";
-import { pacificStamp } from "../src/scrub/reservations.ts";
+import { advance, repoPrivacy } from "../src/scrub/service.ts";
+import { hashToken, pacificStamp } from "../src/scrub/reservations.ts";
 import { shellQuote } from "../src/shell-quote.ts";
 import type { ScrubGithub } from "../src/scrub/github.ts";
 import type { ChainRecord } from "../src/scrub/types.ts";
-import { chain, cleanRestoreDirs, restoreHarness, scrubFixture } from "./helpers/scrub-restore-harness.mts";
+import { T0, caller, chain, cleanRestoreDirs, iso, restoreHarness, scrubFixture } from "./helpers/scrub-restore-harness.mts";
 import { AT, REPO, cleanSettleDirs, foreign, halt, halted, settling } from "./helpers/scrub-settle-harness.mts";
 
 vi.mock("@octokit/core", () => ({ Octokit: class {} }));
@@ -63,9 +63,9 @@ const KINDS: Kind[] = [
 		{ halts: ["foreign"] },
 		"--accept-shift",
 		[
-			" - Number 8 is taken by an issue that isn't part of this scrub. The walk goes on after it: issue #8 comes back as #9.",
+			" - Number 8 is taken by an issue that isn't part of this scrub.",
 			`    The broker saw: issue #8 in ${REPO}, opened ${pacificStamp(AT)}. Links to the old numbers will point to the wrong issue.`,
-			" - In all, later issues come back 1 higher than before."
+			" - In all, later issues come back 1 higher than their old numbers."
 		]
 	],
 	[
@@ -74,7 +74,7 @@ const KINDS: Kind[] = [
 		{},
 		{ halts: ["gone"] },
 		"--accept-shift",
-		[" - Number 8 was used and its issue is deleted. The walk goes on after it: issue #8 comes back as #9."]
+		[" - Number 8 was used and its issue is deleted.", " - In all, later issues come back 1 higher than their old numbers."]
 	],
 	["a shift", shifted, {}, { halts: ["shift"] }, "--accept-shift", [" - Issue #8 came back as #9. It stays there."]],
 	[
@@ -122,12 +122,13 @@ const KINDS: Kind[] = [
 	]
 ];
 
-const lifted = (c: ChainRecord) => ({ ...c, sessions: undefined });
+// The code's call adds the session and the step the gate accepted for it (`stepsAccepted`); root's command has neither.
+const lifted = (c: ChainRecord) => ({ ...c, sessions: undefined, stepsAccepted: undefined });
 
 describe("each kind of halt under the owner's code", () => {
 	it.each(KINDS)(
 		"%s: the approval says it, and the code leaves what root's command leaves",
-		async (_name, over, gh, settle, flag, lines) => {
+		async (name, over, gh, settle, flag, lines) => {
 			const byCode = settling(over, gh);
 			const text = await byCode.approval(settle);
 			expect(text).toContain("YOU APPROVE, before the session starts:");
@@ -138,7 +139,9 @@ describe("each kind of halt under the owner's code", () => {
 
 			const byRoot = settling(over, gh);
 			await expect(byRoot.root(flag, gh.identity ? await gh.identity(REPO) : { id: 42, fullName: REPO })).resolves.toBe(0);
-			expect(lifted(byCode.stored())).toEqual(lifted(byRoot.stored()));
+			// The code's call also advances the phase, which root's command leaves to the next action.
+			const rooted = name === "a create that wasn't quieted" ? advance(byRoot.stored()) : byRoot.stored();
+			expect(lifted(byCode.stored())).toEqual(lifted(rooted));
 			expect(byCode.stored().sessions).toHaveLength(2);
 		}
 	);
@@ -147,15 +150,47 @@ describe("each kind of halt under the owner's code", () => {
 		const h = settling(halted(foreign(8), halt("gone", { expected: 9 })));
 		const text = await h.approval({ halts: ["foreign", "gone"] });
 		expect(text).toContain("First it settles 2 things, listed below. ");
-		expect(text).toContain("issue #8 comes back as #9.");
-		expect(text).toContain("Number 9 was used and its issue is deleted. The walk goes on after it: issue #8 comes back as #10.");
-		expect(text).toContain(" - In all, later issues come back 2 higher than before.");
-		expect(text.match(/In all, later issues/g)).toHaveLength(1);
+		expect(text).toContain(
+			[
+				"YOU APPROVE, before the session starts:",
+				" - Number 8 is taken by an issue that isn't part of this scrub.",
+				`    The broker saw: issue #8 in ${REPO}, opened ${pacificStamp(AT)}. Links to the old numbers will point to the wrong issue.`,
+				" - Number 9 was used and its issue is deleted.",
+				" - In all, later issues come back 2 higher than their old numbers."
+			].join("\n")
+		);
+		expect(text).not.toContain("The walk goes on");
+	});
+
+	it("a start over beside a number halt gives no total", async () => {
+		const h = settling(halted(foreign()), { identity: gone });
+		const text = await h.approval({ halts: ["foreign"], lost: true });
+		expect(text).toContain("First it settles 2 things, listed below. ");
+		expect(text).toContain(
+			[
+				"YOU APPROVE, before the session starts:",
+				" - Number 8 is taken by an issue that isn't part of this scrub.",
+				`    The broker saw: issue #8 in ${REPO}, opened ${pacificStamp(AT)}. Links to the old numbers will point to the wrong issue.`,
+				" - The recreated repo (id 42) is gone. The scrub starts over with a new one. No issue had been moved into it.",
+				'    The broker saw: the name answers "not found"; at '
+			].join("\n")
+		);
+		expect(text).not.toContain("In all, later issues");
 	});
 
 	it("a delete recorded as done on a look alone is flagged", async () => {
-		const h = settling({ ...halted(foreign()), delete: { attempted: AT, confirmed: AT }, deleteCleared: AT });
-		expect(await h.approval({ halts: ["foreign"] })).toContain(
+		const h = settling(
+			{
+				...halted(halt("batch-refused")),
+				phase: "deleted",
+				newId: null,
+				delete: { attempted: AT, confirmed: AT },
+				deleteCleared: AT,
+				create: { attempted: null, confirmed: null }
+			},
+			{ identity: gone }
+		);
+		expect(await h.approval({ halts: ["batch-refused"] })).toContain(
 			` - The delete of ${REPO} got no answer. The broker saw the old repo gone and recorded it as done; before treating this as final, check the original wasn't transferred.`
 		);
 	});
@@ -210,7 +245,7 @@ describe("what keeps the halt", () => {
 	it("a read that fails at the reserve, and nothing is reserved", async () => {
 		const h = settling(halted(foreign()));
 		vi.mocked(h.github.issueAt).mockRejectedValueOnce(new Error("boom"));
-		await expect(h.reserve({ halts: ["foreign"] })).rejects.toThrow(/scrub reserve: what the halts stand on could not be read \(boom\)/);
+		await expect(h.reserve({ halts: ["foreign"] })).rejects.toThrow(/scrub reserve: what is to be settled could not be read \(boom\)/);
 		expect(h.state().reservation).toBeNull();
 		await kept(h);
 	});
@@ -219,7 +254,7 @@ describe("what keeps the halt", () => {
 		const h = settling(halted(foreign()));
 		await h.approval({ halts: ["foreign"] });
 		vi.mocked(h.github.issueAt).mockRejectedValueOnce(new Error("boom"));
-		await expect(h.open()).rejects.toThrow(/what the halts stand on could not be read \(boom\)/);
+		await expect(h.open()).rejects.toThrow(/what is to be settled could not be read \(boom\)/);
 		expect(h.gate.authorizeOnce).not.toHaveBeenCalled();
 		await expect(h.open()).resolves.toBeDefined();
 		expect(h.stored().halt).toBeNull();
@@ -320,6 +355,25 @@ describe("what refuses a settling", () => {
 		expect(h.state().reservation).toBeNull();
 	});
 
+	it("a start over with another repo at the name", () =>
+		refused(
+			{ movedOut: {} },
+			{ lost: true },
+			`${REPO} is taken by a repo that isn't this scrub's (id 99). Someone has to remove or rename it. Nothing was reserved.`,
+			{ identity: there(99) }
+		));
+
+	it("a repo the owner's list still shows is there, not unread", async () => {
+		const h = settling({ movedOut: {} }, { identity: gone, ownerRepoList: vi.fn(async () => [{ id: 42, fullName: REPO }]) });
+		const text = await h.reserve({ lost: true }).then(
+			() => "",
+			(err: unknown) => String(err)
+		);
+		expect(text).toMatch(/the recreated repo \(id 42\) is still in the owner's repo list[\s\S]*Nothing was reserved\./);
+		expect(text).not.toContain("could not be read");
+		expect(h.state().reservation).toBeNull();
+	});
+
 	it("another call while one is still reading", async () => {
 		const h = settling(halted(foreign()));
 		let answer: (v: undefined) => void = () => {};
@@ -342,7 +396,7 @@ describe("what refuses a settling", () => {
 	});
 
 	it.each([
-		["a first open", { halts: ["foreign"] }, { continuation: false, scrubId: undefined }, "comes only with a continuation"],
+		["a first open", { halts: ["foreign"] }, { continuation: false }, "comes only with a continuation"],
 		["nothing named", { halts: [] }, {}, 'is empty: name the halts, or give "lost"'],
 		["a halt named twice", { halts: ["foreign", "foreign"] }, {}, "names a halt twice"],
 		["lost with a squat halt", { halts: ["squat"], lost: true }, {}, 'takes no "lost" with a squat halt, which starts over by itself']
@@ -371,9 +425,79 @@ describe("what a halted chain's refusals name", () => {
 		);
 	});
 
+	it("a repo_create that halts names root's command and the settling", async () => {
+		const h = restoreHarness(
+			scrubFixture([
+				chain({
+					phase: "deleted",
+					newId: null,
+					movedOut: {},
+					delete: { attempted: AT, confirmed: AT },
+					create: { attempted: null, confirmed: null }
+				})
+			]),
+			{
+				identity: gone,
+				repoCreate: vi.fn(async () => ({ id: 42, fullName: REPO })),
+				repoFacts: vi.fn(async () => ({
+					id: 42,
+					fullName: REPO,
+					private: true,
+					createdAt: AT,
+					hasDiscussions: false,
+					description: null
+				}))
+			}
+		);
+		const text = await h.call({ action: "repo_create" }).then(
+			() => "",
+			(err: unknown) => String(err)
+		);
+		expect(text).toContain("(create-unproven). Remove or rename the repo at the name first.");
+		expect(text).toContain(`Or reserve a further session with settle: { halts: ["squat"] }. ${WAY}`);
+	});
+
+	it("a draw that halts a chain names the settling", async () => {
+		const h = settling(
+			{ phase: "moved-out", newId: null, delete: { attempted: null, confirmed: null }, create: { attempted: null, confirmed: null } },
+			{ identity: there(11), allIssues: vi.fn(async () => ({ count: 3, lowest: undefined })) }
+		);
+		h.store.write({
+			...h.state(),
+			grants: [
+				{
+					grantId: "grant-1",
+					step: "delete",
+					scrubId: "scrub-1",
+					session: "sess-1",
+					connectionId: caller.connection ?? "",
+					tokenHash: hashToken("tok-1"),
+					createdAt: AT,
+					expiresAt: iso(T0 + 86_400_000),
+					agent: caller.user,
+					items: [
+						{
+							id: 11,
+							name: REPO,
+							status: "ready",
+							destructionSet: await h.github.destructionSet(REPO, 11),
+							issueCount: 0,
+							npmProvenance: false
+						}
+					]
+				}
+			]
+		});
+		await expect(
+			h.call({ action: "batch_draw", grantId: "grant-1", owner: "example-org", repo: "repo", session: "sess-1" })
+		).rejects.toThrow(
+			`halted batch-refused; the rest of the batch carries on. Or reserve a further session with settle: { halts: ["batch-refused"] }. ${WAY}`
+		);
+	});
+
 	it("a privacy read that finds no recreated repo names the way on, and one for the original doesn't", async () => {
 		const read = async () => undefined;
-		await expect(repoPrivacy(chain(), read)).resolves.toEqual({ unread: `there is no repo at ${REPO}. ${LOST}` });
+		await expect(repoPrivacy(chain(), read)).resolves.toEqual({ unread: `there is no repo at ${REPO}`, way: LOST });
 		await expect(repoPrivacy(chain(), read, "original")).resolves.toEqual({ unread: `there is no repo at ${REPO}` });
 	});
 });

@@ -69,7 +69,7 @@ export function settling(over: Partial<ChainRecord> = {}, gh: Partial<ScrubGithu
 	const statePath = join(dir, "scrub-state.json");
 	const clock = { t: T0 };
 	const store = new ScrubStore(statePath, () => clock.t, 0);
-	const seed: ScrubState = scrubFixture([chain({ movedOut: {}, ...over })]);
+	const seed: ScrubState = { ...scrubFixture([chain({ movedOut: {}, ...over })]), grants: [] };
 	store.write(seed);
 	const gate = { authorizeOnce: vi.fn(() => ({ otp: "single-use" as const })), lastScrubStep: vi.fn(() => 4242) };
 	const github = githubMock({

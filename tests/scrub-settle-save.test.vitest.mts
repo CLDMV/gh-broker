@@ -70,19 +70,31 @@ describe("the chain changes between the reads of session_open and its save", () 
 		expect(h.stored().sessions).toHaveLength(1);
 	});
 
-	it("root settles one halt after the code and before the save: the save writes nothing of the older state", async () => {
+	/** session_open with `meanwhile` queued to run between the section that checks the code and the one that saves. */
+	const between = async (meanwhile: (h: ReturnType<typeof settling>) => unknown) => {
 		const h = settling(two);
 		await expect(h.reserve(both)).resolves.toBeDefined();
-		let queued: Promise<unknown> | undefined;
+		const queued: Array<Promise<unknown>> = [];
 		h.gate.authorizeOnce.mockImplementationOnce(() => {
-			// Runs when the section that checks the code is over, before the section that saves the session.
-			queued = h.store.run(() => h.root("--accept-shift"));
+			const run = h.store.run(async () => await meanwhile(h));
+			run.catch(() => {});
+			queued.push(run);
 			return { otp: "single-use" as const };
 		});
-		const refused = h.open();
-		await expect(refused).rejects.toThrow(/What was approved has changed:[\s\S]*Nothing was settled\. Reserve again\. The code was used\./);
-		await expect(queued).resolves.toBe(0);
-		expect(h.stored()).toMatchObject(rootsWork);
+		return { h, queued, opened: h.open() };
+	};
+
+	it("root's command is refused while the open is under way, and the open settles", async () => {
+		const { h, queued, opened } = await between((h) => h.root("--accept-shift"));
+		await expect(opened).resolves.toBeDefined();
+		await expect(queued[0]).rejects.toThrow(/a call of the broker is running/);
+		expect(h.stored()).toMatchObject({ offset: 2, halt: null });
+	});
+
+	it("the chain changes after the code and before the save: the save writes nothing of the older state", async () => {
+		const { h, opened } = await between((h) => h.change(() => ({ offset: 3 })));
+		await expect(opened).rejects.toThrow(/What was approved has changed:[\s\S]*Nothing was settled\. Reserve again\. The code was used\./);
+		expect(h.stored()).toMatchObject({ offset: 3, halt: { kind: "foreign" } });
 		expect(h.stored().sessions).toHaveLength(1);
 		expect(h.state().reservation).toBeNull();
 	});
@@ -104,17 +116,34 @@ describe("a halt is never settled that no approval named", () => {
 	it("a chain that becomes the caller's between the look and the section reserves nothing", async () => {
 		const h = settling({ ...halted(foreign()), agent: "someone-else" });
 		const run = h.store.run.bind(h.store);
-		vi.spyOn(h.store, "run").mockImplementationOnce((fn) =>
+		let done = false;
+		vi.spyOn(h.store, "run").mockImplementation((fn) =>
 			run(() => {
-				h.change(() => ({ agent: "repo" }));
+				// The first section after the reserve's own reads: the look is skipped for another agent's chain.
+				if (!done && vi.mocked(h.github.destructionSet).mock.calls.length > 0) {
+					done = true;
+					h.change(() => ({ agent: "repo" }));
+				}
 				return fn();
 			})
 		);
 		await expect(h.reserve({ halts: ["foreign"] })).rejects.toThrow(
-			"What the halts stand on was not read: the chain wasn't this caller's when it was looked at. Nothing was reserved. Repeat the call."
+			"What is to be settled was not read: the chain wasn't this caller's when it was looked at. Nothing was reserved. Repeat the call."
 		);
 		expect(h.state().reservation).toBeNull();
 		expect(h.stored().halt).toMatchObject({ kind: "foreign" });
+	});
+
+	it("root lifts the squatter halt before the code: the approval still opens", async () => {
+		const h = settling(
+			{ ...halted(halt("squat", { label: "create-unproven" })), phase: "deleted", newId: null, create: { attempted: AT, confirmed: null } },
+			{ identity: vi.fn(async () => undefined) }
+		);
+		await expect(h.reserve({ halts: ["squat"] })).resolves.toBeDefined();
+		await expect(h.root("--after-squat")).resolves.toBe(0);
+		await expect(h.open()).resolves.toBeDefined();
+		expect(h.stored().halt).toBeNull();
+		expect(h.stored().sessions).toHaveLength(2);
 	});
 
 	it("root lifts the batch halt before the code: the start over that was approved still happens", async () => {
