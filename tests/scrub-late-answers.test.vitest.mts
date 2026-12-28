@@ -26,6 +26,7 @@ afterAll(() => cleanHarnessDirs());
 
 const fn = (x: unknown): ReturnType<typeof vi.fn> => x as ReturnType<typeof vi.fn>;
 const ARGS = { session: "sess-1", scrubToken: "tok-1" };
+const TOKEN = { scrubToken: "tok-1" };
 const MINUTE = 60_000;
 
 type Harness = ReturnType<typeof harness>;
@@ -131,7 +132,7 @@ describe("abort and repo_create wait for an open DELETE", () => {
 			chains: [chainFixture({ sessions: [abortSession], delete: { attempted: sentAt, confirmed: null }, deleteSent: [sentAt] })]
 		});
 		repoStays(h);
-		await expect(h.call({ action: "abort", ...ARGS })).rejects.toThrow(
+		await expect(h.call({ action: "abort", ...TOKEN })).rejects.toThrow(
 			`A delete of example-org/repo was sent at ${sentAt} and GitHub didn't confirm it. It can still finish, so no issue was moved back. They are safe in the holding repo. Ask root to check it after ${iso(T0 - MINUTE + 86_400_000)}: sudo gh-broker scrub resolve example-org/repo delete. Then open a session again and run abort.`
 		);
 		expect(fn(h.github.transferNode)).not.toHaveBeenCalled();
@@ -144,7 +145,7 @@ describe("abort and repo_create wait for an open DELETE", () => {
 		const h = harness({
 			chains: [chainFixture({ phase: "deleted", delete: { attempted: first, confirmed: second }, deleteSent: [first, second] })]
 		});
-		await expect(h.call({ action: "repo_create", ...ARGS })).rejects.toThrow(
+		await expect(h.call({ action: "repo_create", ...TOKEN })).rejects.toThrow(
 			/^2 deletes of example-org\/repo were sent without GitHub confirming them \(last at .*\)\. The repo is gone, but one of them can still arrive, and it goes by name\. Nothing was created\./
 		);
 		expect(fn(h.github.repoCreate)).not.toHaveBeenCalled();
@@ -158,7 +159,7 @@ describe("abort and repo_create wait for an open DELETE", () => {
 			]
 		});
 		// The refusal for an open DELETE must not be the answer; whatever comes next is another check's.
-		await h.call({ action: "repo_create", ...ARGS }).catch((err: Error) => expect(err.message).not.toMatch(/can still arrive/));
+		await h.call({ action: "repo_create", ...TOKEN }).catch((err: Error) => expect(err.message).not.toMatch(/can still arrive/));
 	});
 });
 
@@ -216,7 +217,7 @@ describe("cancel after the code was used", () => {
 		await h.call({ action: "reserve", kind: "delete", owner: "example-org", repo: "repo", ...ARGS });
 		const reservation = h.readState().reservation!;
 		expect(reservation.spentAt).toBeUndefined();
-		const plain = (await h.call({ action: "cancel", reservationId: reservation.id, ...ARGS })) as { note?: string };
+		const plain = (await h.call({ action: "cancel", reservationId: reservation.id, ...TOKEN })) as { note?: string };
 		expect(plain.note).toBeUndefined();
 	});
 
@@ -236,7 +237,7 @@ describe("cancel after the code was used", () => {
 		const id = h.readState().reservation!.id;
 		const running = h.call({ action: "repo_delete", reservationId: id, otp: "123456", ...ARGS }).catch((err: unknown) => err);
 		await entered;
-		const cancelled = (await h.call({ action: "cancel", reservationId: id, ...ARGS })) as { note?: string };
+		const cancelled = (await h.call({ action: "cancel", reservationId: id, ...TOKEN })) as { note?: string };
 		expect(cancelled.note).toBe("Its code was already used. A delete that was already sent isn't stopped by this.");
 		finish();
 		await running;

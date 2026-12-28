@@ -134,7 +134,7 @@ export function harness() {
 	const reserveThenOpen = async (over: Record<string, unknown> = {}) => {
 		await service.handle(reserveArgs(over), caller);
 		const { id } = readScrubFile(statePath).state.reservation!;
-		return openArgs({ reservationId: id, ...over });
+		return openArgs({ reservationId: id });
 	};
 	/** Seed the store file directly (as the CLI would write it), then make the store re-read it. */
 	const seed = (state: ScrubState): void => {

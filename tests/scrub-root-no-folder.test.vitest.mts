@@ -123,6 +123,14 @@ describe("no state folder", () => {
 		expect(existsSync(join(w.top, "elsewhere"))).toBe(false);
 	});
 
+	it.each(COMMANDS)("%s makes nothing in a folder that is there, and gives nothing away", async (command, args) => {
+		const w = world();
+		mkdirSync(w.dir);
+		await expect(w.root(command, ...args(w.copy))).resolves.toBe(0);
+		expect(existsSync(join(w.dir, "archive"))).toBe(false);
+		expect(vi.mocked(chownSync).mock.calls.filter(([, uid]) => uid === 4001)).toEqual([]);
+	});
+
 	it.each(COMMANDS)("%s follows a link to a folder as before", async (command, args) => {
 		const w = world();
 		const target = join(w.top, "elsewhere");

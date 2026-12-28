@@ -128,7 +128,7 @@ const OTHER = chainFixture({
 
 describe("hand-over", () => {
 	it("gives every chain, the key and the lock to the new user in one save, and ends sessions and approvals", async () => {
-		const halt = { kind: "quieting", reason: "stopped", at: iso(T0) };
+		const halt = { kind: "squat", label: "create-quieting", reason: "stopped", at: iso(T0) };
 		const h = harness({ chains: [chainFixture({ halt }), OTHER], grants: [grantFixture()] });
 		write(h, (s) => ({
 			...s,
@@ -218,8 +218,8 @@ describe("hand-over", () => {
 	});
 
 	it("says afterwards which halts the new agent will meet, and which switches are still open", async () => {
-		const halt = { kind: "quieting", reason: "stopped here", at: iso(T0) };
-		const h = harness({ chains: [chainFixture({ halt, switching: { actions: "true" } })] });
+		const halt = { kind: "squat", label: "create-quieting", reason: "stopped here", at: iso(T0) };
+		const h = harness({ chains: [chainFixture({ halt, switching: { actions: iso(T0) } })] });
 		const r = root(h);
 		await r.over();
 		const after = r.lines.slice(r.lines.findIndex((l) => l.startsWith("Handed over")));
@@ -414,6 +414,8 @@ describe("hand-over", () => {
 		)) as { detail: { reservation: { id: string } } };
 		const reservationId = made.detail.reservation.id;
 		await h.call({ action: "session_open", reservationId, otp: "123456", session: "sess-2", scrubToken: "tok-new" }, B);
+		fn(h.github.allIssues).mockResolvedValueOnce({ count: 1, lowest: 4 });
+		fn(h.github.transferIssueToHolding).mockResolvedValue({ nodeId: "node-4", number: 1 });
 		await h.call({ action: "issue_transfer_out", scrubToken: "tok-new" }, B);
 		expect(fn(h.github.transferIssueToHolding)).toHaveBeenCalledTimes(1);
 		// The broker goes on writing the marker as its own, with the first key's hash.
@@ -444,7 +446,8 @@ describe("hand-over", () => {
 	it("makes a key by the agent's recipe that is refused where its hash belongs, and whose hash goes through", async () => {
 		const { SCRUB_ACTIONS } = await import("../src/core/verbs/scrub/actions.ts");
 		const status = SCRUB_ACTIONS.find((a) => a.action === "session_status")!;
-		const recipe = /\(umask 077; .*?~\/\.scrub-key\)/.exec(status.description)![0];
+		const recipe = /\(umask 077; .*?~\/\.scrub-key\)/.exec(status.description)?.[0] ?? "";
+		expect(recipe, "the help holds no recipe").not.toBe("");
 		const h = harness({ chains: [chainFixture({ phase: "open", snapshot: null })] });
 		const home = dirname(h.statePath);
 		execFileSync("bash", ["-c", recipe], { env: { ...process.env, HOME: home } });
@@ -507,10 +510,10 @@ describe("hand-over", () => {
 
 describe("the old key", () => {
 	const belonged = "This key belonged to scrub scrub-1 before it was handed over. Make a new one.";
-	const base = { action: "reserve", ...REPO, session: "sess-9", scrubId: "scrub-9", scrubToken: "tok-1" };
+	const base = { action: "reserve", session: "sess-9", scrubId: "scrub-9", scrubToken: "tok-1" };
 
 	it.each([
-		["a single open", { ...base, kind: "open", budgets: { transfersOut: 1 } }],
+		["a single open", { ...base, ...REPO, kind: "open", budgets: { transfersOut: 1 } }],
 		["a batch open", { ...base, kind: "batch", step: "open", items: [{ ...REPO, budgets: { transfersOut: 1 } }] }]
 	])("opens nothing under a new scrub id: %s", async (_what, args) => {
 		const h = harness({ chains: [] });
@@ -531,7 +534,7 @@ describe("the old key", () => {
 
 	it("is refused at session_open when the key was handed to a scrub while the reservation waited", async () => {
 		const h = harness({ chains: [] });
-		await h.call({ ...base, kind: "open", scrubToken: "tok-new", budgets: { transfersOut: 1 } });
+		await h.call({ ...base, ...REPO, kind: "open", scrubToken: "tok-new", budgets: { transfersOut: 1 } });
 		await root(h).over("scrub-1");
 		const reservationId = h.readState().reservation!.id;
 		await expect(

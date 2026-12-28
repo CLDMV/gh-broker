@@ -165,11 +165,12 @@ export async function createScrub(
 	if (!config.scrub) return idle;
 	const off = (why: string): ScrubWiring => ({ ...idle, problem: () => why, listingProblem: () => why });
 	if (cheap) return off(cheap);
+	const noFolder = (why: string): ScrubWiring => off(`its state folder could not be created (${why})`);
 	let store: ScrubStore;
 	try {
 		store = new ScrubStore(scrubStatePath(config), Date.now, config.scrub.cooldownSeconds ?? SCRUB_DEFAULTS.cooldownSeconds);
 	} catch (err) {
-		return off(`its state folder could not be created (${errMessage(err)})`);
+		return noFolder(errMessage(err));
 	}
 	store.dropUnusedWords();
 	let repoIds: ScrubRepoIds | undefined;
@@ -239,6 +240,8 @@ export async function createScrub(
 	} catch (err) {
 		return off(`its state store refused the startup grant revocation (${errMessage(err)}) — fix the store, then restart`);
 	}
+	// After the start's write, so that a state folder that can't be written is said by that first.
+	if (store.runningProblem !== undefined) return noFolder(store.runningProblem);
 	const wiring: ScrubWiring = {
 		service,
 		problem: () => state,
