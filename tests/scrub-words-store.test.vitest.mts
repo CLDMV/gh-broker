@@ -18,7 +18,10 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, 
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { OtpGate } from "../src/otp/gate.ts";
+import { base32Encode } from "../src/otp/totp.ts";
 import { writeScrubFile } from "../src/cli/scrub.ts";
+import { createScrub } from "../src/scrub/setup.ts";
 import { withLock } from "../src/lock.ts";
 import { hashToken } from "../src/scrub/reservations.ts";
 import { ScrubStore } from "../src/scrub/store.ts";
@@ -449,5 +452,34 @@ describe("the clean-up of lists (#536)", () => {
 		vi.spyOn(console, "error").mockImplementation(() => {});
 		t.store.dropUnusedWords?.();
 		expect(t.files()).toHaveLength(words ? 1 : 0);
+	});
+});
+
+describe("the clean-up at the daemon's start (#536)", () => {
+	it("removes a list no chain names, and keeps the named one", async () => {
+		vi.spyOn(console, "log").mockImplementation(() => {});
+		vi.spyOn(console, "error").mockImplementation(() => {});
+		const t = setup();
+		t.send(LIST);
+		const named = t.files();
+		// Left by a save that never reached the state, with no save after it.
+		writeFileSync(join(t.folder, UNNAMED), "x");
+		const config: any = {
+			otp: { seed: "cred:otp-seed", statePath: join(t.dir, "otp-state.json") },
+			scrub: {
+				agents: ["repo"],
+				credential: "cred:scrub-pat",
+				otpSeed: "cred:scrub-seed",
+				holdingRepo: "example-org/holding",
+				protectedRepos: ["example-org/holding"]
+			}
+		};
+		const seed = base32Encode(Buffer.from("12345678901234567890", "ascii"));
+		const other = base32Encode(Buffer.from("abcdefghijklmnopqrst", "ascii"));
+		const secrets: any = { has: () => true, resolve: (ref: string) => (ref === "cred:scrub-seed" ? other : seed) };
+		const wiring = await createScrub(config, secrets, async () => 1, { gate: new OtpGate(config, secrets) });
+		expect(wiring.problem()).not.toMatch(/seed|OTP|folder/);
+		expect(t.files()).toEqual(named);
+		expect(words ? t.files() : []).toHaveLength(1);
 	});
 });
