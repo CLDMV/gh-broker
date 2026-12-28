@@ -18,6 +18,7 @@
  */
 
 import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { execFileSync } from "node:child_process";
 import { readFileSync, readdirSync, rmSync, symlinkSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
 import { lockClearCommand, scrubCommand, scrubHelp, writeScrubFile, type ScrubDeps } from "../src/cli/scrub.ts";
@@ -435,6 +436,50 @@ describe("hand-over", () => {
 		expect(r.deps.holdingMarkerDelete).toHaveBeenCalledWith("m1");
 	});
 
+	it("makes a key by the agent's recipe that is refused where its hash belongs, and whose hash goes through", async () => {
+		const { SCRUB_ACTIONS } = await import("../src/core/verbs/scrub/actions.ts");
+		const status = SCRUB_ACTIONS.find((a) => a.action === "session_status")!;
+		const recipe = /\(umask 077; .*?~\/\.scrub-key\)/.exec(status.description)![0];
+		const h = harness({ chains: [chainFixture({ phase: "open", snapshot: null })] });
+		const home = dirname(h.statePath);
+		execFileSync("bash", ["-c", recipe], { env: { ...process.env, HOME: home } });
+		const key = readFileSync(join(home, ".scrub-key"), "utf8");
+		const before = bytes(h);
+		const r = root(h);
+		const err: Error = await r.over("scrub-1", "agent-b", key).then(
+			() => new Error("went through"),
+			(e: Error) => e
+		);
+		expect(err.message).toMatch(/64 lowercase hex.*make a new one/s);
+		expect(err.message + r.lines.join("\n")).not.toContain(key);
+		expect(bytes(h)).toBe(before);
+		expect(await r.over("scrub-1", "agent-b", hashToken(key))).toBe(0);
+		const open = { kind: "open", scrubId: "scrub-1", continuation: true, budgets: { transfersOut: 5 } };
+		await h.call({ action: "reserve", ...REPO, session: "sess-2", scrubToken: key, ...open }, B);
+		expect(h.readState().reservation?.tokenHash).toBe(hashToken(key));
+	});
+
+	it("keeps who had a chain first when it is handed to the same user again", async () => {
+		const h = harness({ chains: [chainFixture(), OTHER] });
+		const r = root(h);
+		await r.over("scrub-1", "agent-b", hashToken("tok-mistyped"));
+		h.clock.t += 60_000;
+		await r.over();
+		expect(scrubOf(h).chains.map((c) => c.handedOver)).toEqual([
+			{ at: iso(T0 + 60_000), from: "repo", to: "agent-b" },
+			{ at: iso(T0 + 60_000), from: "agent-c", to: "agent-b" }
+		]);
+	});
+
+	it("is refused when the version of the running broker can't be read", async () => {
+		const h = harness();
+		const before = bytes(h);
+		const r = root(h);
+		r.deps.versions = () => ({ pkg: "1.0.0", deployed: undefined as unknown as string });
+		await expect(r.over()).rejects.toThrow(/version of the running broker can't be read/);
+		expect(bytes(h)).toBe(before);
+	});
+
 	it("has a help text, and the agent is told how to ask for it", async () => {
 		expect(scrubHelp("hand-over")).toContain("hand-over <scrub id or repo> --agent <user> --key <sha256>");
 		const { SCRUB_ACTIONS } = await import("../src/core/verbs/scrub/actions.ts");
@@ -465,6 +510,35 @@ describe("the old key", () => {
 		await expect(
 			h.call({ action: "batch_approve", reservationId, otp: "123456", session: "sess-9", scrubToken: "tok-new" })
 		).rejects.toThrow(/one scrub per token/);
+	});
+
+	it("is refused at session_open when the key was handed to a scrub while the reservation waited", async () => {
+		const h = harness({ chains: [] });
+		await h.call({ ...base, kind: "open", scrubToken: "tok-new", budgets: { transfersOut: 1 } });
+		await root(h).over("scrub-1");
+		const reservationId = h.readState().reservation!.id;
+		await expect(
+			h.call({ action: "session_open", reservationId, otp: "123456", session: "sess-9", scrubToken: "tok-new" })
+		).rejects.toThrow(/one scrub per token/);
+		expect(Object.keys(h.readState().scrubs)).toEqual(["scrub-1"]);
+		expect(h.gate.authorizeOnce).not.toHaveBeenCalled();
+	});
+
+	it.each([
+		["another repo under the name", (h: Harness) => fn(h.github.identity), { id: 99, fullName: "example-org/repo" }],
+		["issues still in the repo", (h: Harness) => fn(h.github.allIssues), { count: 3, lowest: undefined }]
+	])("draws nothing and halts nothing from a draw still reading: %s", async (_what, read, answer) => {
+		const h = harness({ grants: [grantFixture()] });
+		read(h).mockImplementationOnce(async () => {
+			await root(h).over("scrub-1");
+			return answer;
+		});
+		await expect(h.call({ action: "batch_draw", grantId: "grant-1", ...REPO, session: "sess-1", scrubToken: "tok-1" })).rejects.toThrow(
+			/changed while this call ran/
+		);
+		expect(h.readState().grants[0]!.items[0]!.status).toBe("dropped");
+		expect(scrubOf(h).chains[0]!.halt).toBeNull();
+		expect(scrubOf(h).tokenHash).toBe(KEY);
 	});
 
 	const handOver = (h: Harness): void => write(h, (s) => ({ ...s, scrubs: { "scrub-1": { ...s.scrubs["scrub-1"]!, tokenHash: KEY } } }));
@@ -528,6 +602,13 @@ describe("the approval's line", () => {
 		fn(h.github.npmProvenance).mockResolvedValue({ provenance, packages: provenance ? ["pkg-a"] : [] });
 		const result = (await h.call(args)) as { summary: string[] };
 		expect(result.summary.join("\n")).toContain(line);
+	});
+
+	it("says a new key where the user stayed the same", async () => {
+		const h = harness({ chains: [chainFixture({ handedOver: { at, from: "repo", to: "repo" } })] });
+		const result = (await h.call({ ...single, kind: "delete" })) as { summary: string[] };
+		expect(result.summary.join("\n")).toContain(`Given a new key by root on ${pacificStamp(at)}.`);
+		expect(result.summary.join("\n")).not.toContain("Handed over");
 	});
 
 	it("is not in a batch open's text: its items have no chain yet", async () => {
