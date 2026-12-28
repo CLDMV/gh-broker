@@ -37,68 +37,35 @@ export interface Place {
 export type Surface = keyof Place;
 
 /** By the id of the inventory entry. */
+// One line an entry, which prettier would break into several.
+// prettier-ignore
 export const KEPT: Record<string, Place> = {
 	"repo.name": { repository: "name nameWithOwner owner", patch: "name", keys: "name full_name owner organization" },
-	"repo.settings": {
-		repository: "description descriptionHTML shortDescriptionHTML homepageUrl isTemplate webCommitSignoffRequired",
-		patch: "description homepage is_template web_commit_signoff_required",
-		keys: "description homepage is_template web_commit_signoff_required"
-	},
+	"repo.settings": { repository: "description descriptionHTML shortDescriptionHTML homepageUrl isTemplate webCommitSignoffRequired", patch: "description homepage is_template web_commit_signoff_required", keys: "description homepage is_template web_commit_signoff_required" },
 	"repo.visibility": { repository: "visibility isPrivate", patch: "private visibility", keys: "private visibility" },
 	"repo.topics": { routes: "/topics", repository: "repositoryTopics", keys: "topics" },
-	"repo.features": {
-		repository: "hasIssuesEnabled hasWikiEnabled hasProjectsEnabled hasDiscussionsEnabled",
-		patch: "has_issues has_wiki has_projects",
-		keys: "has_issues has_wiki has_projects has_discussions has_downloads"
-	},
-	"repo.pulls-policy": {
-		repository: "pullRequestCreationPolicy issueCreationPolicy isBlankIssuesEnabled",
-		patch: "pull_request_creation_policy",
-		keys: "pull_request_creation_policy"
-	},
+	"repo.features": { repository: "hasIssuesEnabled hasWikiEnabled hasProjectsEnabled hasDiscussionsEnabled", patch: "has_issues has_wiki has_projects", keys: "has_issues has_wiki has_projects has_discussions has_downloads" },
+	"repo.pulls-policy": { repository: "pullRequestCreationPolicy issueCreationPolicy isBlankIssuesEnabled", patch: "pull_request_creation_policy", keys: "pull_request_creation_policy" },
 	"repo.pulls-switch": { repository: "hasPullRequestsEnabled", patch: "has_pull_requests", keys: "has_pull_requests" },
 	"repo.forking": { repository: "forkingAllowed", patch: "allow_forking", keys: "allow_forking" },
 	"repo.sponsor": { repository: "hasSponsorshipsEnabled fundingLinks" },
-	"repo.merge": {
-		repository:
-			"allowUpdateBranch autoMergeAllowed deleteBranchOnMerge mergeCommitAllowed mergeCommitMessage mergeCommitTitle rebaseMergeAllowed squashMergeAllowed squashMergeCommitMessage squashMergeCommitTitle squashPrTitleUsedAsDefault mergeQueue",
-		patch:
-			"allow_squash_merge allow_merge_commit allow_rebase_merge allow_auto_merge delete_branch_on_merge allow_update_branch use_squash_pr_title_as_default squash_merge_commit_title squash_merge_commit_message merge_commit_title merge_commit_message",
-		keys: "allow_rebase_merge allow_squash_merge allow_auto_merge delete_branch_on_merge allow_merge_commit allow_update_branch use_squash_pr_title_as_default squash_merge_commit_title squash_merge_commit_message merge_commit_title merge_commit_message"
-	},
+	"repo.merge": { repository: "allowUpdateBranch autoMergeAllowed deleteBranchOnMerge mergeCommitAllowed mergeCommitMessage mergeCommitTitle rebaseMergeAllowed squashMergeAllowed squashMergeCommitMessage squashMergeCommitTitle squashPrTitleUsedAsDefault mergeQueue", patch: "allow_squash_merge allow_merge_commit allow_rebase_merge allow_auto_merge delete_branch_on_merge allow_update_branch use_squash_pr_title_as_default squash_merge_commit_title squash_merge_commit_message merge_commit_title merge_commit_message", keys: "allow_rebase_merge allow_squash_merge allow_auto_merge delete_branch_on_merge allow_merge_commit allow_update_branch use_squash_pr_title_as_default squash_merge_commit_title squash_merge_commit_message merge_commit_title merge_commit_message" },
 	"repo.default-branch": { repository: "defaultBranchRef", patch: "default_branch", keys: "default_branch master_branch" },
-	"repo.custom-properties": {
-		routes: "/properties",
-		repository: "repositoryCustomPropertyValue repositoryCustomPropertyValues",
-		keys: "custom_properties"
-	},
+	"repo.custom-properties": { routes: "/properties", repository: "repositoryCustomPropertyValue repositoryCustomPropertyValues", keys: "custom_properties" },
 	"repo.autolinks": { routes: "/autolinks" },
 	"repo.interactions": { routes: "/interaction-limits", repository: "interactionAbility" },
-	"repo.pull-cap": {
-		routes: "/interaction-limits/pulls/creation-cap /interaction-limits/pulls/bypass-list",
-		repository: "pullRequestCreationCapConfig"
-	},
+	"repo.pull-cap": { routes: "/interaction-limits/pulls/creation-cap /interaction-limits/pulls/bypass-list", repository: "pullRequestCreationCapConfig" },
 	"repo.social-preview": { repository: "openGraphImageUrl usesCustomOpenGraphImage" },
 	"repo.created": { repository: "createdAt", keys: "created_at" },
 	"repo.internal-id": { repository: "id databaseId fullDatabaseId", keys: "id node_id" },
 	"repo.origin": { repository: "isFork parent templateRepository", keys: "fork parent source template_repository" },
 	"repo.stars": { routes: "/stargazers", repository: "stargazerCount stargazers", keys: "stargazers_count watchers watchers_count" },
 	"repo.watchers": { routes: "/subscribers", repository: "watchers", keys: "subscribers_count" },
-	"repo.public-forks": {
-		routes: "/forks",
-		repository: "forkCount forks",
-		keys: "forks forks_count network_count"
-	},
+	"repo.public-forks": { routes: "/forks", repository: "forkCount forks", keys: "forks forks_count network_count" },
 	"repo.traffic": { routes: "/traffic /stats" },
 	"repo.archived": { repository: "isArchived archivedAt", patch: "archived", keys: "archived" },
 
-	"code.refs": {
-		routes:
-			"/branches /commits /compare /contents /git /tags /readme /license /tarball /zipball /languages /contributors /codeowners /community /dependency-graph /compare/{base}...{head}",
-		repository:
-			"ref refs object submodules isEmpty diskUsage languages primaryLanguage licenseInfo codeowners codeOfConduct contributingGuidelines issueTemplates pullRequestTemplates contactLinks securityPolicyUrl isSecurityPolicyEnabled pushedAt updatedAt dependencyGraphManifests",
-		keys: "size language license code_of_conduct pushed_at updated_at"
-	},
+	"code.refs": { routes: "/branches /commits /compare /contents /git /tags /readme /license /tarball /zipball /languages /contributors /codeowners /community /dependency-graph /compare/{base}...{head}", repository: "ref refs object submodules isEmpty diskUsage languages primaryLanguage licenseInfo codeowners codeOfConduct contributingGuidelines issueTemplates pullRequestTemplates contactLinks securityPolicyUrl isSecurityPolicyEnabled pushedAt updatedAt dependencyGraphManifests", keys: "size language license code_of_conduct pushed_at updated_at" },
 	"code.commit-comments": { routes: "/comments /commits/{commit_sha}/comments", repository: "commitComments" },
 	"code.checks": { routes: "/check-runs /check-suites /commits/{ref}/check-runs /commits/{ref}/check-suites" },
 	"code.statuses": { routes: "/commits/{ref}/status /commits/{ref}/statuses" },
@@ -106,57 +73,32 @@ export const KEPT: Record<string, Place> = {
 	"code.attestations": { routes: "/attestations", org: "/attestations/repositories" },
 	"code.sha256": { routes: "/hash-algorithm" },
 
-	"issues.all": {
-		routes: "/issues",
-		repository: "issue issues issueOrPullRequest",
-		issue:
-			"title titleHTML body bodyHTML bodyText bodyResourcePath bodyUrl author authorAssociation createdAt createdViaEmail updatedAt publishedAt editor lastEditedAt comments participants state closed closedAt includesCreatedEdit",
-		keys: "open_issues open_issues_count"
-	},
+	"issues.all": { routes: "/issues", repository: "issue issues issueOrPullRequest", issue: "title titleHTML body bodyHTML bodyText bodyResourcePath bodyUrl author authorAssociation createdAt createdViaEmail updatedAt publishedAt editor lastEditedAt comments participants state closed closedAt includesCreatedEdit", keys: "open_issues open_issues_count" },
 	"issues.numbers": { issue: "number url resourcePath" },
 	"issues.labels": { routes: "/labels", repository: "label labels" },
 	"issues.milestones": { routes: "/milestones", repository: "milestone milestones" },
 	"issues.marks": { routes: "/issues/{issue_number}/labels", issue: "labels milestone" },
-	"issues.assignees": {
-		routes: "/assignees /issues/{issue_number}/assignees",
-		repository: "assignableUsers suggestedActors",
-		issue: "assignees assignedActors"
-	},
+	"issues.assignees": { routes: "/assignees /issues/{issue_number}/assignees", repository: "assignableUsers suggestedActors", issue: "assignees assignedActors" },
 	"issues.type": { routes: "/issue-types", repository: "issueType issueTypes", issue: "issueType" },
 	"issues.parent": { routes: "/issues/{issue_number}/parent", issue: "parent" },
 	"issues.sub-order": { routes: "/issues/{issue_number}/sub_issues", issue: "subIssues subIssuesSummary" },
-	"issues.blocked-by": {
-		routes: "/issues/{issue_number}/dependencies",
-		issue: "blockedBy blocking issueDependenciesSummary trackedInIssues trackedIssues trackedIssuesCount"
-	},
+	"issues.blocked-by": { routes: "/issues/{issue_number}/dependencies", issue: "blockedBy blocking issueDependenciesSummary trackedInIssues trackedIssues trackedIssuesCount" },
 	"issues.relates-to": { routes: "/issues/{issue_number}/relates_to", issue: "relatesTo" },
-	"issues.fields": {
-		routes: "/issues/{issue_number}/issue-field-values",
-		repository: "issueFields",
-		issue: "issueFieldValues"
-	},
+	"issues.fields": { routes: "/issues/{issue_number}/issue-field-values", repository: "issueFields", issue: "issueFieldValues" },
 	"issues.locks": { repository: "lockReason", issue: "locked activeLockReason" },
 	"issues.pins": { repository: "pinnedIssues pinnedIssueFields", issue: "isPinned" },
 	"issues.pinned-comment": { issue: "pinnedIssueComment" },
 	"issues.board-place": { issue: "projectItems projectCards projectV2 projectsV2" },
-	"issues.board-link": {
-		repository: "project projects projectV2 projectsV2 projectsResourcePath projectsUrl recentProjects planningStatuses"
-	},
+	"issues.board-link": { repository: "project projects projectV2 projectsV2 projectsResourcePath projectsUrl recentProjects planningStatuses" },
 	"issues.reactions": { issue: "reactions reactionGroups" },
 	"issues.history": { issue: "userContentEdits" },
-	"issues.timeline": {
-		routes: "/issues/events /issues/{issue_number}/events /issues/{issue_number}/timeline",
-		issue: "timeline timelineItems"
-	},
+	"issues.timeline": { routes: "/issues/events /issues/{issue_number}/events /issues/{issue_number}/timeline", issue: "timeline timelineItems" },
 	"issues.close-reason": { issue: "stateReason duplicateOf" },
 	"issues.status": { issue: "status" },
 	"issues.linked-branch": { issue: "linkedBranches" },
 	"issues.linked-pull": { issue: "closedByPullRequestsReferences" },
 
-	"pulls.numbers": {
-		routes: "/pulls /stacks /commits/{commit_sha}/pulls /commits/{commit_sha}/branches-where-head",
-		repository: "pullRequest pullRequests"
-	},
+	"pulls.numbers": { routes: "/pulls /stacks /commits/{commit_sha}/pulls /commits/{commit_sha}/branches-where-head", repository: "pullRequest pullRequests" },
 	"discussions.all": { repository: "discussion discussions" },
 	"discussions.categories": { repository: "discussionCategory discussionCategories" },
 	"discussions.pins": { repository: "pinnedDiscussions" },
@@ -165,11 +107,7 @@ export const KEPT: Record<string, Place> = {
 	"releases.reactions": { routes: "/releases/{release_id}/reactions" },
 	"packages.linked": { repository: "packages" },
 
-	"people.collaborators": {
-		routes: "/collaborators",
-		repository: "collaborators mentionableUsers",
-		keys: "permissions"
-	},
+	"people.collaborators": { routes: "/collaborators", repository: "collaborators mentionableUsers", keys: "permissions" },
 	"people.teams": { routes: "/teams" },
 	"people.invitations": { routes: "/invitations" },
 	"people.deploy-keys": { routes: "/keys", repository: "deployKeys" },
@@ -177,9 +115,7 @@ export const KEPT: Record<string, Place> = {
 	"people.deliveries": { routes: "/hooks/{hook_id}/deliveries" },
 	"people.apps": { routes: "/installation" },
 	"people.tokens": { org: "/personal-access-tokens /personal-access-token-requests" },
-	"people.codespaces": {
-		routes: "/codespaces /codespaces/devcontainers /codespaces/machines /codespaces/new /codespaces/permissions_check"
-	},
+	"people.codespaces": { routes: "/codespaces /codespaces/devcontainers /codespaces/machines /codespaces/new /codespaces/permissions_check" },
 
 	"secrets.actions": { routes: "/actions/secrets" },
 	"secrets.environment": { routes: "/environments/{environment_name}/secrets" },
@@ -189,17 +125,11 @@ export const KEPT: Record<string, Place> = {
 	"secrets.variables": { routes: "/actions/variables" },
 	"secrets.environment-variables": { routes: "/environments/{environment_name}/variables" },
 	"secrets.agent-variables": { routes: "/agents/variables" },
-	"secrets.org": {
-		routes: "/actions/organization-secrets /actions/organization-variables",
-		org: "/actions/secrets /actions/variables /dependabot/secrets"
-	},
+	"secrets.org": { routes: "/actions/organization-secrets /actions/organization-variables", org: "/actions/secrets /actions/variables /dependabot/secrets" },
 	"secrets.org-codespaces": { org: "/codespaces/secrets" },
 	"secrets.org-agents": { routes: "/agents/organization-secrets /agents/organization-variables", org: "/agents" },
 
-	"rules.environments": {
-		routes: "/environments",
-		repository: "environment environments"
-	},
+	"rules.environments": { routes: "/environments", repository: "environment environments" },
 	"rules.environment-apps": { routes: "/environments/{environment_name}/deployment_protection_rules" },
 	"rules.environment-pins": { repository: "pinnedEnvironments" },
 	"rules.rulesets": { routes: "/rulesets /rules", repository: "ruleset rulesets" },
@@ -237,10 +167,7 @@ export const KEPT: Record<string, Place> = {
 	"security.copilot-review": { repository: "repositoryCopilotCodeReviewSettings" },
 	"security.copilot-agent": { routes: "/copilot" },
 	"security.org-configuration": { routes: "/code-security-configuration", org: "/code-security" },
-	"security.alerts": {
-		routes: "/code-scanning /secret-scanning /dependabot/alerts",
-		repository: "vulnerabilityAlert vulnerabilityAlerts"
-	},
+	"security.alerts": { routes: "/code-scanning /secret-scanning /dependabot/alerts", repository: "vulnerabilityAlert vulnerabilityAlerts" },
 	"security.advisories": { routes: "/security-advisories" },
 	"pages.site": { routes: "/pages", keys: "has_pages" }
 };
