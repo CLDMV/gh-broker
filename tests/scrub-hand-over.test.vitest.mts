@@ -441,7 +441,8 @@ describe("hand-over", () => {
 	it("makes a key by the agent's recipe that is refused where its hash belongs, and whose hash goes through", async () => {
 		const { SCRUB_ACTIONS } = await import("../src/core/verbs/scrub/actions.ts");
 		const status = SCRUB_ACTIONS.find((a) => a.action === "session_status")!;
-		const recipe = /\(umask 077; .*?~\/\.scrub-key\)/.exec(status.description)![0];
+		const recipe = /\(umask 077; .*?~\/\.scrub-key\)/.exec(status.description)?.[0] ?? "";
+		expect(recipe, "the help holds no recipe").not.toBe("");
 		const h = harness({ chains: [chainFixture({ phase: "open", snapshot: null })] });
 		const home = dirname(h.statePath);
 		execFileSync("bash", ["-c", recipe], { env: { ...process.env, HOME: home } });
