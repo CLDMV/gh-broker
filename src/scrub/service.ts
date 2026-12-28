@@ -457,14 +457,7 @@ export function restoreItemsOf(kind: string, value: unknown): string[] {
 		return snapshotRows(kind, value)
 			.map((h) => {
 				const id = String(h.id ?? "");
-				const url = String((isRecord(h.config) ? h.config : {}).url ?? "");
-				const host = (() => {
-					try {
-						return new URL(url).host;
-					} catch {
-						return ""; // an unparsable URL drops the item below
-					}
-				})();
+				const host = webhookHost(h);
 				return id && host ? `${id}@${host}` : "";
 			})
 			.filter(Boolean);
@@ -476,40 +469,57 @@ export function restoreItemsOf(kind: string, value: unknown): string[] {
 	return [];
 }
 
-const ADMINS_BYPASS = "admins can't bypass it";
+interface Unset {
+	key: "environments.bypass" | "environments.apps" | "environments.unset";
+	/** As the sentence says it. */
+	said: string;
+	/** As `savedNames` names it. */
+	name: string;
+}
 
 /** What an environment's protection holds that the restore can't set back, environment by environment and part by
  * part. */
-function notSetBack(environments: unknown): Array<{ environment: string; parts: string[] }> {
+function notSetBack(environments: unknown): Array<{ environment: string; parts: Unset[] }> {
 	return asRecords(environments).flatMap((e) => {
+		const environment = String(e.name);
 		const detail = isRecord(e.detail) ? e.detail : {};
 		const rules = asRecords(detail.protection_rules);
-		const parts = [
-			...(detail.can_admins_bypass === false ? [ADMINS_BYPASS] : []),
-			...otherRules(rules).map((r) => `a protection rule ${r}`),
-			...rules
-				.flatMap((r) => asRecords(r.reviewers))
-				.filter((r) => typeof asRecord(r.reviewer)?.id !== "number")
-				.map(() => "a required reviewer the snapshot has no id for")
-		];
-		return parts.length > 0 ? [{ environment: String(e.name), parts }] : [];
+		const parts: Unset[] = [];
+		if (detail.can_admins_bypass === false)
+			parts.push({ key: "environments.bypass", said: "that admins can't bypass it", name: environment });
+		for (const said of otherRules(rules)) {
+			const rule = asRecord(JSON.parse(said));
+			const kind = String(asRecord(rule?.app)?.slug ?? rule?.type);
+			parts.push({ key: "environments.apps", said: `a protection rule ${said}`, name: `${environment} (${kind})` });
+		}
+		const noId = "a required reviewer the snapshot has no id for";
+		for (const r of rules.flatMap((rule) => asRecords(rule.reviewers)))
+			if (typeof asRecord(r.reviewer)?.id !== "number")
+				parts.push({ key: "environments.unset", said: noId, name: `${environment} (${noId})` });
+		return parts.length > 0 ? [{ environment, parts }] : [];
 	});
 }
 
 /** {@link notSetBack} as a sentence for each environment. */
 const notSetBackLines = (environments: unknown): string[] =>
 	notSetBack(environments).map(
-		({ environment, parts }) =>
-			`environment ${environment}: check and set by hand ${parts.map((part) => (part === ADMINS_BYPASS ? `that ${part}` : part)).join(", ")}`
+		({ environment, parts }) => `environment ${environment}: check and set by hand ${parts.map((part) => part.said).join(", ")}`
 	);
 
-/** The ids of the webhooks a snapshot holds without a URL. */
+/** The host a webhook sends to, empty without an address. The restore creates only a hook that has one; a full URL
+ * never leaves this function. */
+function webhookHost(hook: Record<string, unknown>): string {
+	try {
+		return new URL(String((isRecord(hook.config) ? hook.config : {}).url ?? "")).host;
+	} catch {
+		return "";
+	}
+}
+
+/** The ids of the webhooks a snapshot holds without an address. */
 function unaddressedHooks(snapshot: ChainSnapshot): string[] {
 	return snapshotRows("webhooks", snapshot.kinds.webhooks)
-		.filter((hook) => {
-			const url = (isRecord(hook.config) ? hook.config : {}).url;
-			return typeof url !== "string" || url === "";
-		})
+		.filter((hook) => webhookHost(hook) === "")
 		.map((hook) => String(hook.id));
 }
 
@@ -526,8 +536,9 @@ export function savedNames(snapshot: ChainSnapshot | null): Record<string, strin
 		saved["webhooks.unaddressed"] = unaddressedHooks(snapshot);
 	}
 	if (environments !== undefined) {
-		const named = notSetBack(environments).flatMap(({ environment, parts }) => parts.map((part) => `${environment} (${part})`));
-		saved["environments.unset"] = [...new Set(named)];
+		const parts = notSetBack(environments).flatMap((e) => e.parts);
+		for (const key of ["environments.bypass", "environments.apps", "environments.unset"] as const)
+			saved[key] = [...new Set(parts.filter((part) => part.key === key).map((part) => part.name))];
 	}
 	return saved;
 }
@@ -6564,17 +6575,17 @@ export class ScrubService implements ScrubVerbs {
 		const customRoles = this.customRolesLine(snapshot);
 		if (customRoles) this.manualLine(scrubId, chain.oldName, customRoles);
 		// A later snapshot would write the table's lines again.
-		const table = new Set(tableLines(snapshot));
-		for (const line of this.manualItemsLines(snapshot, chain.npmProvenance === true, chain))
-			this.manualLine(scrubId, chain.oldName, line, table.has(line));
+		const table = tableLines(snapshot);
+		for (const line of this.manualItemsLines(snapshot, chain.npmProvenance === true, chain, table))
+			this.manualLine(scrubId, chain.oldName, line, table.includes(line));
 		return snapshot;
 	}
 
 	/** The manual.md items the restore never performs (design §4c, Manual): written when
 	 * the snapshot is taken, so the human checklist exists from the start. */
-	private manualItemsLines(snapshot: ChainSnapshot, npmProvenance: boolean, chain: ChainRecord): string[] {
+	private manualItemsLines(snapshot: ChainSnapshot, npmProvenance: boolean, chain: ChainRecord, table = tableLines(snapshot)): string[] {
 		const hooks = isRecordArray(snapshot.kinds.webhooks) ? snapshot.kinds.webhooks.filter(hasSecret).length : 0;
-		const lines = tableLines(snapshot);
+		const lines = [...table];
 		if (hooks > 0)
 			lines.push(`the snapshot holds ${hooks} webhook(s) — they are recreated inactive; turn each on by hand when its secret is back`);
 		if (npmProvenance) lines.push("the repo has npm provenance — check the npm Trusted Publisher registration by hand");
@@ -9501,14 +9512,6 @@ export class ScrubService implements ScrubVerbs {
 			if (this.isRateLimit(err)) throw err;
 			recordItemFailure(failed, item, err);
 		};
-		// The webhook item's host only — a full URL never leaves this function.
-		const webhookHost = (url: string): string => {
-			try {
-				return new URL(url).host;
-			} catch {
-				return "";
-			}
-		};
 		// Every item's write is paced (design #291 §3): the restore is a burst of writes
 		// against the org, one op at a time.
 		if (kind === "labels") return this.restoreLabels(chain, applied, failed, context, reads);
@@ -9771,7 +9774,7 @@ export class ScrubService implements ScrubVerbs {
 				const id = String(hook.id ?? "");
 				const hookConfig = isRecord(hook.config) ? hook.config : {};
 				const url = String(hookConfig.url ?? "");
-				const host = webhookHost(url);
+				const host = webhookHost(hook);
 				const item = `${id}@${host}`;
 				if (!id || !host) continue;
 				// An existing hook counts as already applied ONLY when its whole CONFIG
