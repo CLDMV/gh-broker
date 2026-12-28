@@ -26,6 +26,7 @@ import { requireReadableKinds, restoreCompleteOf, restoreItemsOf } from "../src/
 import { waive, writeScrubFile } from "../src/cli/scrub.ts";
 import { readScrubFile } from "../src/scrub/store.ts";
 import { chainFixture, cleanHarnessDirs, grantFixture, harness, iso, READ_SET, T0 } from "./scrub-batch-harness.mjs";
+import { NO_SETTINGS } from "./helpers/scrub-saved-settings.mts";
 
 afterAll(() => cleanHarnessDirs());
 
@@ -38,6 +39,7 @@ const snapshotWith = (over: Record<string, unknown> = {}): Record<string, unknow
 	takenAt: iso(T0),
 	kinds: { labels: [] },
 	issueState: {},
+	settings: NO_SETTINGS,
 	orgSecretAccess: { actions: [], dependabot: [], variables: [] },
 	...over
 });

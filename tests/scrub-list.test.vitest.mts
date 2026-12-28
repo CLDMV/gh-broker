@@ -24,6 +24,7 @@ import { writeScrubFile } from "../src/cli/scrub.ts";
 import { readDestructionSet, REPO_FIELDS } from "../src/core/verbs/scrub/destruction.ts";
 import { INVENTORY, lineText } from "../src/scrub/inventory.ts";
 import { readScrubFile } from "../src/scrub/store.ts";
+import { NO_SETTINGS } from "./helpers/scrub-saved-settings.mts";
 
 afterAll(() => cleanHarnessDirs());
 
@@ -69,6 +70,7 @@ const snapshot = (kinds: Record<string, unknown> = {}) => ({
 	format: 1,
 	kinds: { ...KINDS, ...kinds },
 	issueState: {},
+	settings: NO_SETTINGS,
 	orgSecretAccess: { actions: [], dependabot: [], variables: [] }
 });
 

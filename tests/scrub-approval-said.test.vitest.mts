@@ -23,6 +23,7 @@ import { unsaid } from "../src/scrub/approval.ts";
 import { covers } from "../src/scrub/compare.ts";
 import { furtherSessionText } from "../src/scrub/session-text.ts";
 import type { ChainRecord, Said } from "../src/scrub/types.ts";
+import { NO_SETTINGS } from "./helpers/scrub-saved-settings.mts";
 
 afterAll(() => cleanHarnessDirs());
 
@@ -66,6 +67,7 @@ const snapshotWith = (environments: string[]) => ({
 		environments: environments.map((name) => ({ name, detail: { protection_rules: [{ type: "wait_timer", wait_timer: 5 }] } }))
 	},
 	issueState: {},
+	settings: NO_SETTINGS,
 	orgSecretAccess: { actions: [], dependabot: [], variables: [] }
 });
 
@@ -111,7 +113,7 @@ describe("what a reserve saves", () => {
 	it.each<[Kind, string[]]>([
 		["open", ["abort"]],
 		["further", ["abort", "stands"]],
-		["delete", ["list", "locks", "npm", "pulls", "waits"]]
+		["delete", ["list", "locks", "npm", "pulls", "settings", "waits"]]
 	])("%s: every fact of its kind, empty ones too", async (kind, facts) => {
 		const { said } = await single(kind);
 		expect(Object.keys(said()!).sort()).toEqual(facts);
@@ -119,7 +121,7 @@ describe("what a reserve saves", () => {
 
 	it.each<[string, string[]]>([
 		["open", ["abort"]],
-		["delete", ["list", "locks", "npm", "pulls", "waits"]]
+		["delete", ["list", "locks", "npm", "pulls", "settings", "waits"]]
 	])("batch %s: on each item, and not in the result", async (step, facts) => {
 		const h = harness({ chains: step === "open" ? [] : [chainFixture()] });
 		identities(h);

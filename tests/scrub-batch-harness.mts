@@ -28,6 +28,7 @@ import { hashToken } from "../src/scrub/reservations.ts";
 import { type ScrubState } from "../src/scrub/types.ts";
 import { writeScrubFile } from "../src/cli/scrub.ts";
 import type { ScrubGithub } from "../src/scrub/github.ts";
+import { NO_SETTINGS } from "./helpers/scrub-saved-settings.mts";
 
 // One folder per test process: the runner starts each test file in its own process, and a file's cleanup must not remove another file's cases.
 const ROOT = join(process.cwd(), "tmp", `scrub-batch-harness-tests-${process.pid}`);
@@ -69,6 +70,7 @@ const SNAPSHOT = {
 	format: 1,
 	kinds: { labels: [] },
 	issueState: {},
+	settings: NO_SETTINGS,
 	orgSecretAccess: { actions: [], dependabot: [], variables: [] }
 };
 
@@ -157,6 +159,7 @@ export function harness(
 			issueState: {},
 			orgSecretAccess: { actions: [], dependabot: [], variables: [] }
 		})),
+		readSettings: vi.fn(async () => NO_SETTINGS),
 		allIssues: vi.fn(async () => ({ count: 0, lowest: undefined })),
 		pullCount: vi.fn(async () => 0),
 		issueNode: vi.fn(async () => ({ nodeId: "node-4", repoId: 11, createdAt: "2026-11-01T10:00:00Z" })),

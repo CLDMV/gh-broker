@@ -32,6 +32,7 @@ import { hashToken } from "../src/scrub/reservations.ts";
 import { type ChainRecord, type ScrubState } from "../src/scrub/types.ts";
 import { scrubCommand, writeScrubFile, type ScrubDeps } from "../src/cli/scrub.ts";
 import { GraphqlNoDataError, type ScrubGithub } from "../src/scrub/github.ts";
+import { NO_SETTINGS } from "./helpers/scrub-saved-settings.mts";
 
 const ROOT = join(process.cwd(), "tmp", "scrub-actions-tests");
 mkdirSync(ROOT, { recursive: true });
@@ -83,6 +84,7 @@ const SNAPSHOT = {
 		actions: {}
 	},
 	issueState: {},
+	settings: NO_SETTINGS,
 	orgSecretAccess: { actions: ["ORG_SECRET"], dependabot: [], variables: [] }
 };
 
@@ -210,6 +212,7 @@ function harness(seedState: ScrubState | undefined = scrubFixture([chainFixture(
 		maxIssueNumber: vi.fn(async () => 7),
 		destructionSet: vi.fn(async () => READ_SET()),
 		readSnapshot: vi.fn(async () => ({ ...SNAPSHOT, kinds: { ...SNAPSHOT.kinds, labels: [{ name: "retake", color: "00ff00" }] } })),
+		readSettings: vi.fn(async () => NO_SETTINGS),
 		allIssues: vi.fn(async () => ({ count: 2, lowest: 4 })),
 		pullCount: vi.fn(async () => 0),
 		issueNode: vi.fn(async () => ({ nodeId: "node-4", repoId: 11, createdAt: "2026-11-01T10:00:00Z" })),

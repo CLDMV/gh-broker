@@ -22,6 +22,7 @@
 import { afterAll, afterEach, describe, expect, it, vi } from "vitest";
 import { scrubGithub } from "../src/scrub/github.ts";
 import { chainFixture, cleanHarnessDirs, harness, iso, T0 } from "./scrub-batch-harness.mjs";
+import { NO_SETTINGS } from "./helpers/scrub-saved-settings.mts";
 
 afterAll(() => cleanHarnessDirs());
 afterEach(() => {
@@ -131,6 +132,7 @@ describe("the note is shown next to the none", () => {
 		format: 1,
 		kinds: { labels: [] },
 		issueState: {},
+		settings: NO_SETTINGS,
 		orgSecretAccess: { actions: [], dependabot: [], variables: [] }
 	};
 

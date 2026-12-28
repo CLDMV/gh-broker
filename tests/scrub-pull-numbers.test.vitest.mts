@@ -29,6 +29,7 @@ import { numberKind, noticeText, walkBound } from "../src/scrub/reservations.ts"
 import { pullState, type PullState } from "../src/core/verbs/scrub/snapshot.ts";
 import { ACTIONS } from "../src/scrub/phases.ts";
 import type { ChainRecord, ScrubState } from "../src/scrub/types.ts";
+import { NO_SETTINGS } from "./helpers/scrub-saved-settings.mts";
 
 type Harness = ReturnType<typeof harness>;
 type Mock = ReturnType<typeof vi.fn>;
@@ -38,6 +39,7 @@ const snapshot = (pulls?: Record<string, PullState>) => ({
 	format: 1,
 	kinds: { labels: [] },
 	issueState: {},
+	settings: NO_SETTINGS,
 	orgSecretAccess: { actions: [], dependabot: [], variables: [] },
 	...(pulls ? { pulls } : {})
 });

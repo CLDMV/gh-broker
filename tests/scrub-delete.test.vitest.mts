@@ -32,6 +32,7 @@ import { type ScrubState } from "../src/scrub/types.ts";
 import { writeScrubFile } from "../src/cli/scrub.ts";
 import { collectList } from "../src/core/verbs/scrub/rest.ts";
 import type { ScrubGithub } from "../src/scrub/github.ts";
+import { NO_SETTINGS } from "./helpers/scrub-saved-settings.mts";
 
 const ROOT = join(process.cwd(), "tmp", "scrub-delete-tests");
 mkdirSync(ROOT, { recursive: true });
@@ -68,6 +69,7 @@ const SNAPSHOT = {
 	format: 1,
 	kinds: { labels: [] },
 	issueState: {},
+	settings: NO_SETTINGS,
 	orgSecretAccess: { actions: [], dependabot: [], variables: [] }
 };
 
@@ -128,6 +130,7 @@ function harness(seedChain: Record<string, unknown> | Array<Record<string, unkno
 			issueState: {},
 			orgSecretAccess: { actions: [], dependabot: [], variables: [] }
 		})),
+		readSettings: vi.fn(async () => NO_SETTINGS),
 		allIssues: vi.fn(async () => ({ count: 0, lowest: undefined })),
 		pullCount: vi.fn(async () => 0),
 		issueNode: vi.fn(async () => ({ nodeId: "node-4", repoId: 11, createdAt: "2026-11-01T10:00:00Z" })),

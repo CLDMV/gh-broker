@@ -32,6 +32,7 @@ import { dirname } from "node:path";
 import { SCRUB_ACTIONS } from "../src/core/verbs/scrub/actions.ts";
 import { type ChainRecord, type ScrubState } from "../src/scrub/types.ts";
 import type { ScrubGithub } from "../src/scrub/github.ts";
+import { NO_SETTINGS } from "./helpers/scrub-saved-settings.mts";
 
 const ROOT = join(process.cwd(), "tmp", `scrub-one-action-tests-${process.pid}`);
 let n = 0;
@@ -88,6 +89,7 @@ const snapshot = (over: Record<string, unknown> = {}) => ({
 	format: 1,
 	kinds: { labels: [] },
 	issueState: {},
+	settings: NO_SETTINGS,
 	orgSecretAccess: { actions: [], dependabot: [], variables: [] },
 	...over
 });
@@ -249,6 +251,7 @@ function harness(seed: ScrubState) {
 		maxIssueNumber: vi.fn(async () => 7),
 		destructionSet: vi.fn(async () => READ_SET()),
 		readSnapshot: vi.fn(async () => snapshot()),
+		readSettings: vi.fn(async () => NO_SETTINGS),
 		allIssues: vi.fn(async () => ({ count: 0, lowest: undefined as number | undefined })),
 		pullCount: vi.fn(async () => 0),
 		issueNode: vi.fn(async () => ({ nodeId: "node-4", repoId: 11, createdAt: iso(T0) })),
