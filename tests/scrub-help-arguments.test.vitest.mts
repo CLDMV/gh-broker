@@ -78,7 +78,7 @@ const CASES: Record<string, Variant[]> = {
 			name: 'kind "open"',
 			chain: "none",
 			args: { kind: "open", owner: "example-org", repo: "repo", session: "sess-1", scrubToken: TOKEN, scrubId: "scrub-9", budgets: {} },
-			optional: { continuation: false }
+			optional: { continuation: false, settle: { lost: true } }
 		},
 		{
 			name: 'kind "delete"',
