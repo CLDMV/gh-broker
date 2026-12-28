@@ -5005,9 +5005,7 @@ export class ScrubService implements ScrubVerbs {
 		const state = this.mustRead();
 		const unplaced = (m: ChainRecord["movedOut"][string]): boolean =>
 			m.resolution === "returned" ? m.landedNode === undefined : m.resolution === "in-holding" || m.resolution === "rebuilt-pending";
-		const ended = rivalChains(state, scope, "old").filter(
-			(c) => c.oldId === chain.oldId && c.nonce !== chain.nonce && (c.phase === "aborted" || c.phase === "finished")
-		);
+		const ended = rivalChains(state, scope, "old").filter((c) => c.oldId === chain.oldId && c.nonce !== chain.nonce && chainOver(c));
 		if (ended.some((c) => Object.values(c.movedOut).some((m) => mayBeOf(m, second) && unplaced(m))))
 			return "a chain that ended has a record that may be of that second and whose place isn't known either";
 		const holdingId = this.holdingIdFor("abort's read");
