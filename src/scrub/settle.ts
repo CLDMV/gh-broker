@@ -227,15 +227,15 @@ export type ShiftDetails =
 	| { is: "incomplete"; missing: HaltDetail[] };
 
 export function shiftDetails({ kind, expected, originalNumber, landed, nodeId }: HaltRecord): ShiftDetails {
+	const lacking = (...details: Array<[HaltDetail, unknown]>): ShiftDetails => ({
+		is: "incomplete",
+		missing: details.filter(([, value]) => value === undefined).map(([detail]) => detail)
+	});
 	// A `gone` or `foreign` number is taken; only a `shift` is an issue of ours that landed on another one.
-	if (kind !== "shift") return expected === undefined ? { is: "incomplete", missing: ["expected"] } : { is: "taken", expected };
+	if (kind === "foreign" && nodeId === undefined) return lacking(["expected", expected], ["nodeId", nodeId]);
+	if (kind !== "shift") return expected === undefined ? lacking(["expected", expected]) : { is: "taken", expected };
 	if (originalNumber !== undefined && landed !== undefined && nodeId !== undefined) return { is: "landed", originalNumber, landed, nodeId };
-	const lacks: Array<[HaltDetail, unknown]> = [
-		["originalNumber", originalNumber],
-		["landed", landed],
-		["nodeId", nodeId]
-	];
-	return { is: "incomplete", missing: lacks.filter(([, value]) => value === undefined).map(([detail]) => detail) };
+	return lacking(["originalNumber", originalNumber], ["landed", landed], ["nodeId", nodeId]);
 }
 
 /** The halts of a chain that `way` takes. */

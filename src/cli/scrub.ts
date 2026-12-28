@@ -399,11 +399,6 @@ async function resume(rest: string[], config: ConfigLayer, d: ScrubDeps): Promis
 		startOver = !there && why === undefined;
 	}
 	const stays = afterSquat && chain.newId !== null && !there ? why : undefined;
-	if (mine.length === 0 && !startOver) {
-		const other =
-			halts.length === 0 && there ? ` — ${there.fullName} (id ${there.id}) answers at the name, so nothing is started over` : "";
-		throw new Error(stays ?? noHaltFor(way, chainName, halts) + other);
-	}
 	// For `batch-identity` the repo is read again, and only then.
 	const still = mine.some((h) => h.kind === "batch-identity") && afterBatch ? await d.identity(chain.oldName) : undefined;
 	const lift = liftHalts(chain, way, { there, startOver, gone, still });
