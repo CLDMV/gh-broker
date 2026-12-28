@@ -67,6 +67,7 @@ const VALID: Array<Record<string, unknown>> = [
 	{ action: "issue_edit", issue: 1, comment: 2, body: "b", ...T },
 	{ action: "dispatch", entry: "org-onboarding.yml", inputs: { dry_run: "false" }, ...T },
 	{ action: "restore_waive", kind: "secret_access", item: "i", reason: "r", ...T },
+	{ action: "issue_search", words: ["made-up-word"], reason: "r", ...T },
 	...[
 		"repo_create",
 		"settings_snapshot",

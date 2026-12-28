@@ -477,6 +477,7 @@ const TABLE: Record<string, Row> = {
 		calls: [{ reservationId: "r-1", session: "sess-1", otp: "123456" }]
 	},
 	restore_waive: { calls: [{ kind: "labels", item: "bug", reason: "r" }] },
+	issue_search: { calls: [{}] },
 	session_status: { calls: [{}], free: "reads only" },
 	pending: { calls: [{}], free: "reads only" },
 	cancel: { calls: [{ reservationId: "r-1" }], free: "the way out: it withdraws the reservation and changes no chain" },
