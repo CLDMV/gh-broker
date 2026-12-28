@@ -31,6 +31,13 @@ const UNKNOWN_MAVEN = "the Maven name couldn't be worked out";
 const UNKNOWN_NUGET = "the NuGet name couldn't be worked out";
 const UNKNOWN_GEM = "the gem name couldn't be worked out";
 const BAD_NAME = "names a package that can't be looked up";
+const TOO_LONG = "a line is too long to be read";
+
+/** The longest line of a file that is read by line. It bounds what any pattern can do on one. The text is foreign and is
+ * read without a pause, so every pattern here also has to take time in line with its text. */
+const LONGEST_LINE = 10_000;
+/** A plain word. */
+const WORD = "[A-Za-z0-9_][A-Za-z0-9_.-]*";
 
 /** Which kind of file a path is, or undefined for one that isn't read. */
 export function kindOf(path: string): FileKind | undefined {
@@ -73,18 +80,32 @@ class Finds {
 		return this.names.size === 0 && this.gaps.size === 0;
 	}
 
-	get named(): boolean {
-		return this.names.size > 0;
-	}
-
 	result(): FileNames {
 		return { names: [...this.names.values()], gaps: [...this.gaps.values()] };
 	}
 }
 
 const linesOf = (text: string): string[] => text.split(/\r?\n/);
-/** The line a position of a text is on, counted from 1. */
-const lineAt = (text: string, index: number): number => text.slice(0, index).split("\n").length;
+
+/** The gap of the first line that is too long, or undefined. A file with one isn't read at all: what such a line sets
+ * could change what the others mean. */
+function tooLong(path: string, lines: readonly string[]): FileGap | undefined {
+	const at = lines.findIndex((line) => line.length > LONGEST_LINE);
+	return at < 0 ? undefined : { file: path, line: at + 1, why: TOO_LONG };
+}
+
+/** The line a position of a text is on, counted from 1, for positions asked in rising order. */
+function lineCounter(text: string): (index: number) => number {
+	let line = 1;
+	let next = text.indexOf("\n");
+	return (index) => {
+		while (next >= 0 && next < index) {
+			line++;
+			next = text.indexOf("\n", next + 1);
+		}
+		return line;
+	};
+}
 
 // Images.
 
@@ -93,10 +114,17 @@ const HOSTS = "(?:ghcr\\.io|docker\\.pkg\\.github\\.com)";
 const NAMED_HOST = new RegExp(`${HOSTS}/`, "gi");
 /** A host that stands without a slash. */
 const BARE_HOST = new RegExp(`${HOSTS}(?![/A-Za-z0-9-])`, "gi");
-/** What may follow an image's name. */
+/** What may follow an image's name. A name is 255 characters at most, so no more are looked at. */
 const NAME_END = "(?=$|[ \\t\"',;:@)\\]}`])";
-const IMAGE_NAME = new RegExp(`^([A-Za-z0-9._/-]+)${NAME_END}`);
-const OLD_IMAGE_NAME = new RegExp(`^([A-Za-z0-9._-]+)/([A-Za-z0-9._/-]+)${NAME_END}`);
+const IMAGE_TEXT = new RegExp(`^([A-Za-z0-9._/-]{1,256})${NAME_END}`);
+const OLD_IMAGE_TEXT = new RegExp(`^([A-Za-z0-9._-]{1,256})/([A-Za-z0-9._/-]{1,256})${NAME_END}`);
+/** What stands right before a position, looked at from there backwards. */
+const DEFAULT_BEFORE = /(?<=\$\{[A-Za-z_][A-Za-z0-9_]*:?=)/y;
+const SET_BEFORE = /(?<=(?:=|:-)[ \t]*["']?)/y;
+const before = (pattern: RegExp, line: string, at: number): boolean => {
+	pattern.lastIndex = at;
+	return pattern.test(line);
+};
 
 const isComment = (line: string): boolean => line.trimStart().startsWith("#");
 const indentOf = (line: string): number => line.length - line.trimStart().length;
@@ -123,7 +151,7 @@ function envValues(lines: readonly string[], repo: { owner: string; name: string
 			depth ??= indentOf(line);
 			if (indentOf(line) !== depth) continue;
 			// Spaces inside `${{ … }}` don't make a value one with spaces.
-			const plain = line.trim().replace(/\$\{\{\s*([^{}]*?)\s*\}\}/g, "${{$1}}");
+			const plain = line.trim().replace(/\$\{\{([^{}]*)\}\}/g, (_use, inner: string) => `\${{${inner.trim()}}}`);
 			const read = /^([A-Za-z_][A-Za-z0-9_]*):[ \t]+(?:"([^"\\]*)"|'([^']*)'|([^ \t|>&*!{["'][^ \t]*))(?:[ \t]+#.*)?$/.exec(plain);
 			if (!read) continue;
 			const [, name = "", double, single, bare] = read;
@@ -133,26 +161,30 @@ function envValues(lines: readonly string[], repo: { owner: string; name: string
 	return values;
 }
 
-/** Whether a line sets a variable of this name, in any way. */
-const setsLine = (name: string): RegExp => new RegExp(`(?<![A-Za-z0-9_])${name}["']?[ \\t]*(?::|\\+?=|<<)`);
+/** The variables a line sets, in any way: the name, maybe a quote, spaces, then `:`, `=`, `+=` or `<<`. */
+const SETS = /(?<![A-Za-z0-9_])([A-Za-z0-9_]+)["']?[ \t]*(?::|\+?=|<<)/g;
+const setNames = (line: string): string[] => [...line.matchAll(SETS)].map((match) => match[1] ?? "");
 
-/** The value of `X` when every line that sets it is a written-out value of an `env:` block, and all are equal. */
-function envValue(
-	name: string,
+/** What every variable of the file is set to; undefined for a line that sets it in another way. */
+function settings(
 	lines: readonly string[],
 	values: ReadonlyMap<number, { name: string; value: string }>
-): string | undefined {
-	const sets = setsLine(name);
-	const found = new Set<string | undefined>();
+): Map<string, Set<string | undefined>> {
+	const set = new Map<string, Set<string | undefined>>();
 	lines.forEach((line, at) => {
-		if (isComment(line) || !sets.test(line)) return;
-		const value = values.get(at);
-		found.add(value?.name === name ? value.value : undefined);
+		if (isComment(line)) return;
+		for (const name of setNames(line)) {
+			const value = values.get(at);
+			const found = set.get(name) ?? new Set<string | undefined>();
+			set.set(name, found.add(value?.name === name ? value.value : undefined));
+		}
 	});
-	return found.size === 1 ? [...found][0] : undefined;
+	return set;
 }
 
 const ENV_USE = /\$\{\{\s*env\.([A-Za-z_][A-Za-z0-9_]*)\s*\}\}/g;
+/** A variable a script reads: `$X` or `${X…}`. */
+const SHELL_USE = /\$\{?([A-Za-z_][A-Za-z0-9_]*)/g;
 
 /** One image named after a host and its slash. Another owner's is neither a name nor a gap. */
 function imageAt(finds: Finds, host: string, rest: string, owner: string, file: string, line: number): void {
@@ -161,12 +193,12 @@ function imageAt(finds: Finds, host: string, rest: string, owner: string, file: 
 	if ((first[1] ?? "").toLowerCase() !== owner.toLowerCase()) return;
 	const after = rest.slice(first[0].length);
 	if (host.toLowerCase().startsWith("ghcr")) {
-		const image = IMAGE_NAME.exec(after);
+		const image = IMAGE_TEXT.exec(after);
 		if (!image) return finds.gap(file, line, UNKNOWN_IMAGE);
 		return finds.name("container", sentName("container", image[1] ?? ""), file, line);
 	}
 	// The old registry: its images were moved to ghcr.io under the repo's name.
-	const old = OLD_IMAGE_NAME.exec(after);
+	const old = OLD_IMAGE_TEXT.exec(after);
 	if (!old) return finds.gap(file, line, UNKNOWN_IMAGE);
 	const [, repo = "", name = ""] = old;
 	finds.name("docker", sentName("docker", name), file, line);
@@ -176,12 +208,15 @@ function imageAt(finds: Finds, host: string, rest: string, owner: string, file: 
 function imageNames(path: string, text: string, repo: { owner: string; name: string }, kind: FileKind): FileNames {
 	const finds = new Finds();
 	const written = linesOf(text);
+	const long = tooLong(path, written);
+	if (long) return { names: [], gaps: [long] };
 	const fills = kind === "workflow" || kind === "action";
 	const values = fills ? envValues(written, repo) : new Map<number, { name: string; value: string }>();
-	const known = new Map<string, string | undefined>();
+	const set = settings(written, values);
+	// The value of `X` when every line that sets it is a written-out value of an `env:` block, and all are equal.
 	const valueOf = (name: string): string | undefined => {
-		if (!known.has(name)) known.set(name, envValue(name, written, values));
-		return known.get(name);
+		const found = set.get(name);
+		return found?.size === 1 ? [...found][0] : undefined;
 	};
 	const lines = written.map((line) => {
 		if (isComment(line)) return "";
@@ -191,25 +226,27 @@ function imageNames(path: string, text: string, repo: { owner: string; name: str
 
 	lines.forEach((line, at) => {
 		for (const match of line.matchAll(NAMED_HOST)) {
-			const before = line.slice(0, match.index);
-			if (/[A-Za-z0-9.-]$/.test(before) || /\$\{[A-Za-z_][A-Za-z0-9_]*:?=$/.test(before)) finds.gap(path, at + 1, UNKNOWN_IMAGE);
+			if (/[A-Za-z0-9.-]/.test(line.charAt(match.index - 1)) || before(DEFAULT_BEFORE, line, match.index))
+				finds.gap(path, at + 1, UNKNOWN_IMAGE);
 			else imageAt(finds, match[0], line.slice(match.index + match[0].length), repo.owner, path, at + 1);
 		}
 	});
 
 	// A host without a slash. Some are a gap whatever else the file names; the others only when it names nothing.
-	const used = [...new Set([...text.matchAll(ENV_USE)].map((m) => m[1] ?? ""))];
+	const used = new Set([...text.matchAll(ENV_USE)].map((m) => m[1] ?? ""));
+	const read = new Set(lines.flatMap((line) => [...line.matchAll(SHELL_USE)].map((m) => m[1] ?? "")));
 	const quiet = finds.empty;
 	let first: { line: number; host: string } | undefined;
 	lines.forEach((line, at) => {
-		for (const match of line.matchAll(BARE_HOST)) {
-			const before = line.slice(0, match.index);
-			if (/[A-Za-z0-9.]$/.test(before) || (before.endsWith("-") && !before.endsWith(":-"))) continue;
-			const always =
-				/(?:=|:-)[ \t]*["']?$/.test(before) ||
-				line.trim() === match[0] ||
-				used.some((name) => valueOf(name) === undefined && setsLine(name).test(line));
-			if (always) finds.gap(path, at + 1, UNKNOWN_IMAGE);
+		const hosts = [...line.matchAll(BARE_HOST)];
+		if (hosts.length === 0) return;
+		const alone = line.trim();
+		// A variable set on this line that the file then fills from somewhere the broker doesn't follow.
+		const passedOn = setNames(line).some((name) => read.has(name) || (used.has(name) && valueOf(name) === undefined));
+		for (const match of hosts) {
+			const last = line.charAt(match.index - 1);
+			if (/[A-Za-z0-9.]/.test(last) || (last === "-" && line.charAt(match.index - 2) !== ":")) continue;
+			if (passedOn || alone === match[0] || before(SET_BEFORE, line, match.index)) finds.gap(path, at + 1, UNKNOWN_IMAGE);
 			else first ??= { line: at + 1, host: match[0].toLowerCase() };
 		}
 	});
@@ -250,9 +287,22 @@ function npmNames(path: string, text: string): FileNames {
 	return finds.result();
 }
 
-const PLAIN_WORD = /^[A-Za-z0-9_][A-Za-z0-9_.-]*$/;
+const PLAIN_WORD = new RegExp(`^${WORD}$`);
 
 type Element = { value: string; line: number };
+
+/** The text with each comment replaced by its line breaks. An open one stays. */
+function withoutComments(source: string): string {
+	let text = "";
+	let from = 0;
+	for (let at = source.indexOf("<!--"); at >= 0; at = source.indexOf("<!--", from)) {
+		const end = source.indexOf("-->", at + 4);
+		if (end < 0) break;
+		text += source.slice(from, at) + source.slice(at, end).replace(/[^\n]/g, "");
+		from = end + 3;
+	}
+	return text + source.slice(from);
+}
 
 function mavenNames(path: string, source: string): FileNames {
 	const finds = new Finds();
@@ -260,23 +310,25 @@ function mavenNames(path: string, source: string): FileNames {
 		finds.gap(path, line, UNKNOWN_MAVEN);
 		return finds.result();
 	};
-	const text = source.replace(/<!--[\s\S]*?-->/g, (comment) => comment.replace(/[^\n]/g, ""));
+	const text = withoutComments(source);
+	const lineAt = lineCounter(text);
 	const unread = /<!DOCTYPE|<!ENTITY|<!\[CDATA\[|<!--/.exec(text);
-	if (unread) return gap(lineAt(text, unread.index));
+	if (unread) return gap(lineAt(unread.index));
 
 	const open: string[] = [];
 	const found: Record<"groupId" | "artifactId", Element[]> = { groupId: [], artifactId: [] };
 	let project = 1;
 	let from = 0;
-	for (const tag of text.matchAll(/<(\/?)([A-Za-z_][A-Za-z0-9_.:-]*)([^<>]*)>/g)) {
+	// After a tag's name only a space, "/" or ">" can follow.
+	for (const tag of text.matchAll(/<(\/?)([A-Za-z_][A-Za-z0-9_.:-]*)((?:[\s/][^<>]*)?)>/g)) {
 		const [whole, closing, name = "", rest = ""] = tag;
 		if (closing) {
-			if (open.at(-1) !== name) return gap(lineAt(text, tag.index));
+			if (open.at(-1) !== name) return gap(lineAt(tag.index));
 			if (open.length === 2 && open[0] === "project" && (name === "groupId" || name === "artifactId"))
-				found[name].push({ value: text.slice(from, tag.index).trim(), line: lineAt(text, from) });
+				found[name].push({ value: text.slice(from, tag.index).trim(), line: lineAt(from) });
 			open.pop();
 		} else if (!rest.endsWith("/")) {
-			if (open.length === 0 && name === "project") project = lineAt(text, tag.index);
+			if (open.length === 0 && name === "project") project = lineAt(tag.index);
 			open.push(name);
 			from = tag.index + whole.length;
 		}
@@ -296,9 +348,11 @@ function mavenNames(path: string, source: string): FileNames {
 	return finds.result();
 }
 
-const QUOTED = `(?:"([A-Za-z0-9_][A-Za-z0-9_.-]*)"|'([A-Za-z0-9_][A-Za-z0-9_.-]*)')`;
+const QUOTED = `(?:"(${WORD})"|'(${WORD})')`;
 const GROUP = new RegExp(`^group(?:[ \\t]*=[ \\t]*|[ \\t]+)${QUOTED}[ \\t]*$`);
-const GROUP_PROPERTY = /^group[ \t]*=[ \t]*([A-Za-z0-9_][A-Za-z0-9_.-]*)[ \t]*$/;
+const GROUP_PROPERTY = new RegExp(`^group[ \\t]*=[ \\t]*(${WORD})[ \\t]*$`);
+/** A line that sets the project's group, in whatever form. */
+const SETS_GROUP = /^group[ \t="']/;
 const PUBLICATION = new RegExp(`^[ \\t]*(groupId|artifactId)(?:[ \\t]*=[ \\t]*|[ \\t]+)${QUOTED}[ \\t]*$`);
 const PROJECT = new RegExp(`^rootProject\\.name[ \\t]*=[ \\t]*${QUOTED}[ \\t]*$`);
 
@@ -313,6 +367,9 @@ export function gradleNames(files: ReadonlyArray<{ path: string; text: string }>
 	const projects: Written[] = [];
 	const other: Array<{ word: "groupId" | "artifactId"; file: string; line: number }> = [];
 	let publishes: { file: string; line: number } | undefined;
+	let unreadGroup: { file: string; line: number } | undefined;
+	const long = files.flatMap(({ path, text }) => tooLong(path, linesOf(text)) ?? []);
+	if (long.length > 0) return { names: [], gaps: long };
 	for (const { path, text } of files) {
 		const name = (path.split("/").pop() ?? "").toLowerCase();
 		const build = name.startsWith("build.");
@@ -330,19 +387,24 @@ export function gradleNames(files: ReadonlyArray<{ path: string; text: string }>
 			if (group) put(groups, group[1] ?? group[2] ?? "");
 			const property = name === "gradle.properties" ? GROUP_PROPERTY.exec(row) : null;
 			if (property) put(groups, property[1] ?? "");
+			if ((build || name === "gradle.properties") && SETS_GROUP.test(row) && !group && !property) unreadGroup ??= { file: path, line };
 			const project = name.startsWith("settings.") ? PROJECT.exec(row) : null;
 			if (project) put(projects, project[1] ?? project[2] ?? "");
 		});
 	}
 	if (!publishes) return finds.result();
 	for (const { file, line } of other) finds.gap(file, line, UNKNOWN_MAVEN);
-	if (other.some((o) => o.word === "groupId")) return finds.result();
+	if (unreadGroup) finds.gap(unreadGroup.file, unreadGroup.line, UNKNOWN_MAVEN);
+	// Without a publication's own group, the one that couldn't be read may be the folder's: no other is taken instead.
+	if (other.some((o) => o.word === "groupId") || (unreadGroup && groupIds.length === 0)) return finds.result();
 
 	const from = groupIds.length > 0 ? groupIds : groups;
 	const [group] = from;
-	const second = from.find((g) => g.value !== group?.value);
 	const guessed = other.some((o) => o.word === "artifactId");
-	const names = artifacts.length > 0 || guessed ? artifacts : projects.slice(0, 1);
+	const own = artifacts.length > 0 || guessed;
+	const names = own ? artifacts : projects.slice(0, 1);
+	const differs = (list: Written[]): Written | undefined => list.find((w) => w.value !== list[0]?.value);
+	const second = differs(from) ?? (own ? undefined : differs(projects));
 	if (second) finds.gap(second.file, second.line, UNKNOWN_MAVEN);
 	else if (!group) finds.gap(publishes.file, publishes.line, UNKNOWN_MAVEN);
 	else if (names.length === 0) {
@@ -355,12 +417,13 @@ export function gradleNames(files: ReadonlyArray<{ path: string; text: string }>
 function writtenOnce(path: string, text: string, started: RegExp, whole: RegExp, type: PackageType, why: string): FileNames {
 	const finds = new Finds();
 	const starts: Array<{ line: number; name: string | undefined }> = [];
-	linesOf(text).forEach((row, at) => {
+	const lines = linesOf(text);
+	const long = tooLong(path, lines);
+	if (long) return { names: [], gaps: [long] };
+	lines.forEach((row, at) => {
 		if (isComment(row)) return;
-		for (const _ of row.matchAll(started)) {
-			const match = whole.exec(row);
-			starts.push({ line: at + 1, name: match?.[1] ?? match?.[2] });
-		}
+		const match = whole.exec(row);
+		for (const _ of row.matchAll(started)) starts.push({ line: at + 1, name: match?.[1] ?? match?.[2] });
 	});
 	const [only, second] = starts;
 	if (only?.name !== undefined && !second) finds.name(type, only.name, path, only.line);
@@ -369,13 +432,13 @@ function writtenOnce(path: string, text: string, started: RegExp, whole: RegExp,
 }
 
 function nugetNames(path: string, text: string): FileNames {
-	const element = (tag: string): RegExp => new RegExp(`^[ \\t]*<${tag}>([A-Za-z0-9_][A-Za-z0-9_.-]*)</${tag}>[ \\t]*$`);
+	const element = (tag: string): RegExp => new RegExp(`^[ \\t]*<${tag}>(${WORD})</${tag}>[ \\t]*$`);
 	if (path.toLowerCase().endsWith(".nuspec")) return writtenOnce(path, text, /<id>/g, element("id"), "nuget", UNKNOWN_NUGET);
 	if (text.includes("<PackageId")) return writtenOnce(path, text, /<PackageId/g, element("PackageId"), "nuget", UNKNOWN_NUGET);
 	const finds = new Finds();
 	const assembly = text.indexOf("<AssemblyName");
 	// Without either, NuGet names the package after the project's file.
-	if (assembly >= 0) finds.gap(path, lineAt(text, assembly), UNKNOWN_NUGET);
+	if (assembly >= 0) finds.gap(path, lineCounter(text)(assembly), UNKNOWN_NUGET);
 	else finds.name("nuget", (path.split("/").pop() ?? "").replace(/\.[^.]*$/, ""), path, 1);
 	return finds.result();
 }
