@@ -74,7 +74,7 @@ describe("which files are read", () => {
 		["Dockerfile", undefined],
 		["README.md", undefined]
 	])("%s", (path, kind) => {
-		expect(reader?.kindOf(path) ?? "none").toBe(kind ?? "none");
+		expect(reader ? (reader.kindOf(path) ?? "none") : "no module").toBe(kind ?? "none");
 	});
 });
 
