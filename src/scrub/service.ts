@@ -512,8 +512,7 @@ export function staysUndone(chain: ChainRecord, kind: string, item: string): str
 	return `waived ${kind} "${item}" on ${chain.oldName} (last failure: ${lastFailure(chain, kind, item)?.status}). ${left}`;
 }
 
-/** The one way a phase goes back: an earlier applied `actions` no longer holds, so a chain at `actions-on` is
- * `restored` again. */
+/** An earlier applied `actions` no longer holds, so a chain at `actions-on` is `restored` again. */
 function dropActionsApplied(chain: ChainRecord): ChainRecord {
 	const phase = chain.phase === "actions-on" ? "restored" : chain.phase;
 	return { ...chain, phase, restoreKinds: { ...chain.restoreKinds, actions: [] } };
@@ -594,7 +593,7 @@ export const switchLeft = (chain: ChainRecord): string =>
 	`Actions may still be on in ${chain.oldName} (a switch on's result was never saved): switch it off by hand at ${actionsSettings(chain.oldName)}`;
 
 /**
- * The one place a chain's phase moves forward after the repo is recreated (it goes back only in `dropActionsWaiver`
+ * The one place a chain's phase moves forward after the repo is recreated (it goes back only in `dropActionsApplied`
  * and `restartedRecreate`), one step per call: `created` to
  * `walked` when the walk is complete (a repo with nothing to walk is complete at once), `walked` to `restored`
  * when every restore item is applied or waived, and `restored` to `actions-on` when `actions` is applied or
@@ -1073,8 +1072,7 @@ export class ScrubService implements ScrubVerbs {
 
 	/** A note of a switch on that no running call holds, on a chain that has not ended. */
 	private unsettled(chain: ChainRecord): boolean {
-		const ended = chain.phase === "finished" || chain.phase === "aborted";
-		return actionsSwitch(chain) !== undefined && !ended && !this.createInFlight.has(chain.oldId);
+		return actionsSwitch(chain) !== undefined && !chainOver(chain) && !this.createInFlight.has(chain.oldId);
 	}
 
 	private async settleSwitch(scrub: ScrubRecord, chain: ChainRecord): Promise<void> {
