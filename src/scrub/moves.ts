@@ -22,7 +22,7 @@
  * writes.
  */
 
-import { couldBeFrom, sourcePlace, theTransferred, type ListedIssue, type ScrubGithub } from "./github.ts";
+import { couldBeFrom, SearchCantTell, sourcePlace, theTransferred, type ListedIssue, type ScrubGithub } from "./github.ts";
 import { errMessage } from "./narrow.ts";
 import {
 	issuesInHolding,
@@ -377,7 +377,8 @@ async function searchHolding(
 		return { is: "arrived", to: "holding", keys: [key], nodes: [{ nodeId: hit.nodeId, number: hit.number }], searched: true };
 	} catch (err) {
 		const why = `${which}: ${sentence(errMessage(err))} ${recovery}`;
-		return { is: "unknown", apart: true, why, ...(answered ? {} : { unread: errMessage(err) }) };
+		const asked = answered || err instanceof SearchCantTell;
+		return { is: "unknown", apart: true, why, ...(asked ? {} : { unread: errMessage(err) }) };
 	}
 }
 

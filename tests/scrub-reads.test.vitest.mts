@@ -17,7 +17,7 @@
 
 import { describe, expect, it, vi } from "vitest";
 import { whyUnread } from "../src/core/verbs/scrub/rest.ts";
-import { ownerList, readNow, whenUnread, whereIs, type Named } from "../src/scrub/reads.ts";
+import { ownerList, readNow, whereIs, type Named } from "../src/scrub/reads.ts";
 import { ScrubService } from "../src/scrub/service.ts";
 
 const http = (status: number, headers: Record<string, string> = {}, message = "no") =>
@@ -79,16 +79,6 @@ describe("readNow", () => {
 		expect(signal?.aborted).toBe(true);
 		fail?.(new Error("late"));
 		await new Promise((resolve) => setImmediate(resolve));
-	});
-
-	it("says what stays after each stage", () => {
-		expect((["reserve", "code", "draw", "sent", "drawn"] as const).map((s) => whenUnread(s).stays)).toEqual([
-			false,
-			true,
-			true,
-			false,
-			false
-		]);
 	});
 });
 

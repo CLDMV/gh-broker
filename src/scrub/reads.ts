@@ -32,22 +32,20 @@ export async function readNow<T>(read: (signal: AbortSignal) => Promise<T>, limi
 
 export type Stage = "reserve" | "code" | "draw" | "sent" | "drawn";
 
-const STAGES: Readonly<Record<Stage, { stays: boolean; tail: string }>> = {
-	reserve: { stays: false, tail: "Nothing was reserved." },
-	code: { stays: true, tail: "The reservation is still pending and nothing was spent; give the code again." },
-	draw: { stays: true, tail: "Nothing was drawn; the item stays ready, so draw it again." },
+const STAGES: Readonly<Record<Stage, { tail: string }>> = {
+	reserve: { tail: "Nothing was reserved." },
+	code: { tail: "The reservation is still pending and nothing was spent; give the code again." },
+	draw: { tail: "Nothing was drawn; the item stays ready, so draw it again." },
 	sent: {
-		stays: false,
 		tail: "Nothing was deleted and nothing is recorded as sent. The code was used; reserve the delete again."
 	},
 	drawn: {
-		stays: false,
 		tail: "Nothing was deleted and nothing is recorded as sent. The batch item is used up; reserve the delete on its own."
 	}
 };
 
-/** What a read that failed at this stage leaves standing, and how the refusal ends. */
-export const whenUnread = (stage: Stage): { stays: boolean; tail: string } => STAGES[stage];
+/** How the refusal for a read that failed at this stage ends. */
+export const whenUnread = (stage: Stage): { tail: string } => STAGES[stage];
 
 type OwnerReads = Pick<ScrubGithub, "ownerRepoList" | "authenticatedLogin">;
 

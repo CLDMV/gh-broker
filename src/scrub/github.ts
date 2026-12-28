@@ -64,6 +64,9 @@ export { parseTimeout } from "./request-limit.ts";
  * Q6 — a refund only when every error is RATE_LIMITED, NOT_FOUND or UNPROCESSABLE and the
  * mutation has no data).
  */
+/** The search for a transferred issue can't name one, and asking again won't change that. */
+export class SearchCantTell extends Error {}
+
 export class GraphqlNoDataError extends Error {
 	readonly graphqlErrors: Array<Record<string, unknown>>;
 	/** Set for a mutation: its field, and what came beside the errors. */
@@ -536,6 +539,11 @@ export function scrubGithub(source: () => Octokit, holdingRepo: string, opts: { 
 		},
 		transferNode: (nodeId, oldRepoId) => transferNodeBack(octokit(), nodeId, oldRepoId, signal()),
 		findTransferredIssue: async (repoId, createdAt, leftOut = new Set()) => {
+			try {
+				secondOf(createdAt, "the recorded creation time");
+			} catch (err) {
+				throw new SearchCantTell(errMessage(err));
+			}
 			const listed = await issuesAtOf(octokit(), holding.owner, holding.repo, undefined, createdAt, signal());
 			const found = theTransferred(listed, repoId, leftOut);
 			return found && { nodeId: found.nodeId, number: found.number };
@@ -1543,7 +1551,7 @@ export function theTransferred(listed: ListedIssue[], repoId: number, leftOut: R
 	const fit = couldBeFrom(listed, repoId, leftOut);
 	const [first] = fit;
 	if (first && (fit.length > 1 || !first.from.includes(repoId)))
-		throw new Error(`which issue came from repo id ${repoId} is ambiguous: ${fit.map((i) => i.nodeId).join(", ")}`);
+		throw new SearchCantTell(`which issue came from repo id ${repoId} is ambiguous: ${fit.map((i) => i.nodeId).join(", ")}`);
 	return first;
 }
 

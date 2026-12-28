@@ -19,6 +19,7 @@
  */
 
 import { afterAll, describe, expect, it, vi } from "vitest";
+import { SearchCantTell } from "../src/scrub/github.ts";
 import { chainFixture, cleanHarnessDirs, harness, iso, READ_SET, T0 } from "./scrub-batch-harness.mjs";
 
 afterAll(() => cleanHarnessDirs());
@@ -33,9 +34,10 @@ const down = () => Object.assign(new Error("boom"), { status: 502 });
 const UNKNOWN_FIELD = READ_SET({ forks: null, unread: { forks: "hit the walk cap" } });
 const GROWN = READ_SET({ releases: 3 });
 
-async function reserved(call: Call, chain: Record<string, unknown> = {}) {
+async function reserved(call: Call, chain: Record<string, unknown> = {}, before?: (h: H) => void) {
 	const open = call === "session_open";
 	const h = harness({ chains: open ? [] : [chainFixture(chain)] });
+	before?.(h);
 	if (call === "npm_ack") vi.mocked(h.github.npmProvenance).mockResolvedValue({ provenance: true, packages: ["@example/pkg"] });
 	const args: Record<string, unknown> =
 		call === "batch_approve"
@@ -50,6 +52,35 @@ async function reserved(call: Call, chain: Record<string, unknown> = {}) {
 	await h.call({ action: "reserve", ...args, ...ARGS });
 	const id = h.readState().reservation!.id;
 	const consume = () => h.call({ action: call, reservationId: id, otp: "123456", ...ARGS });
+	return { h, id, consume };
+}
+
+/** A second repo, `clean`, beside the harness's own. */
+const both = (h: H) => {
+	const ids: Record<string, number> = { "example-org/repo": 11, "example-org/clean": 12 };
+	vi.mocked(h.github.identity).mockImplementation(async (name: string) =>
+		ids[name] === undefined ? (undefined as never) : ({ id: ids[name], fullName: name } as never)
+	);
+};
+const CLEAN = { oldId: 12, oldName: "example-org/clean", nonce: "nonce-2" };
+const ITEMS = [
+	{ owner: "example-org", repo: "repo" },
+	{ owner: "example-org", repo: "clean" }
+];
+
+/** A reserved delete batch whose second item has one open pull request, listed in its snapshot. */
+async function twoItems() {
+	const snapshot = { ...(chainFixture().snapshot as object), pulls: { "9": "open" } };
+	const h = harness({ chains: [chainFixture(), chainFixture({ ...CLEAN, snapshot, movedOut: {} })] });
+	both(h);
+	vi.mocked(h.github.destructionSet).mockImplementation(
+		async (name: string) => READ_SET({ pullRequests: name === "example-org/clean" ? 1 : 0 }) as never
+	);
+	Object.assign(h.github, { pullStates: vi.fn(async () => ({ "9": "open" })) });
+	const items = [ITEMS[0], { ...ITEMS[1], pulls: { saved: 1 } }];
+	await h.call({ action: "reserve", kind: "batch", step: "delete", scrubId: "scrub-1", items, ...ARGS });
+	const id = h.readState().reservation!.id;
+	const consume = () => h.call({ action: "batch_approve", reservationId: id, otp: "123456", ...ARGS });
 	return { h, id, consume };
 }
 
@@ -99,10 +130,79 @@ describe("a failed read before the code", () => {
 		async (call) => {
 			const { h, consume } = await reserved(call);
 			vi.mocked(h.github.destructionSet).mockResolvedValue({ ...UNKNOWN_FIELD, releases: 3 } as never);
-			await expect(consume()).rejects.toThrow();
+			await expect(consume()).rejects.toThrow(/destruction set (grew|has grown)/);
 			expect(h.readState().reservation).toBeNull();
 		}
 	);
+
+	it.each<Call>(["session_open", "repo_delete", "batch_approve"])("%s voids when something grew beside unreadable stops", async (call) => {
+		const { h, consume } = await reserved(call);
+		vi.mocked(h.github.destructionSet).mockResolvedValue(READ_SET({ releases: 3, stops: undefined, gap: "THE-GAP" }) as never);
+		await expect(consume()).rejects.toThrow(/destruction set (grew|has grown)/);
+		expect(h.readState().reservation).toBeNull();
+	});
+
+	it.each<"holdingIssues" | "holdingMarker">(["holdingIssues", "holdingMarker"])(
+		"session_open without the holding lock keeps the reservation over a failed %s read",
+		async (read) => {
+			const { h, id, consume } = await reserved("session_open", {}, (made) => {
+				const state = made.readState();
+				state.scrubs["scrub-1"]!.holdingLock = null;
+				made.store.write(state);
+			});
+			vi.mocked(h.github[read]).mockRejectedValueOnce(down());
+			await kept(h, id, consume, STILL_PENDING);
+			await consume();
+			expect(h.gate.authorizeOnce).toHaveBeenCalledTimes(1);
+		}
+	);
+
+	it.each(["npm provenance", "list of pull requests"])("batch_approve keeps it when the second item's %s can't be read", async (what) => {
+		const { h, id, consume } = await twoItems();
+		if (what === "npm provenance")
+			vi.mocked(h.github.npmProvenance).mockResolvedValueOnce({ provenance: false, packages: [] }).mockRejectedValueOnce(down());
+		else Object.assign(h.github, { pullStates: vi.fn().mockRejectedValueOnce(down()).mockResolvedValue({ "9": "open" }) });
+		await kept(h, id, consume, `item 2 (example-org/clean): the ${what} could not be read`);
+		await consume();
+		expect(h.gate.authorizeOnce).toHaveBeenCalledTimes(1);
+	});
+
+	// The check runs again after the code, where "nothing was spent" would be untrue.
+	it("voids over a field that turns unknown once the code is used", async () => {
+		const { h, consume } = await reserved("session_open");
+		const set = READ_SET();
+		vi.mocked(h.github.destructionSet).mockResolvedValue(set as never);
+		h.gate.authorizeOnce.mockImplementation(() => {
+			Object.assign(set, UNKNOWN_FIELD);
+			return { otp: "single-use" as const };
+		});
+		const said = await consume().then(
+			() => "",
+			(err: Error) => err.message
+		);
+		expect(said).toContain("forks is unknown");
+		expect(said).not.toContain("nothing was spent");
+		expect(h.readState().reservation).toBeNull();
+	});
+
+	it("voids when the crash check can't read the owner's list, and a new reserve confirms the delete", async () => {
+		const { h, consume } = await reserved("repo_delete");
+		const state = h.readState();
+		state.scrubs["scrub-1"]!.chains[0]!.delete.attempted = iso(T0);
+		h.store.write(state);
+		vi.mocked(h.github.identity).mockResolvedValue(undefined);
+		listFails(h);
+		await expect(consume()).rejects.toThrow("check the original wasn't transferred");
+		expect(h.readState().reservation).toBeNull();
+		expect(h.readState().scrubs["scrub-1"]!.chains[0]!.delete.confirmed).toBeNull();
+		vi.mocked(h.github.ownerRepoList).mockResolvedValue([]);
+		h.clock.t += 600_000;
+		await expect(h.call({ action: "reserve", kind: "delete", owner: "example-org", repo: "repo", ...ARGS })).rejects.toThrow(
+			"the crash recovery confirmed it"
+		);
+		expect(h.readState().scrubs["scrub-1"]!.chains[0]!.delete.confirmed).not.toBeNull();
+		expect(h.github.repoDelete).not.toHaveBeenCalled();
+	});
 
 	it.each<Call>(["session_open", "npm_ack", "batch_approve"])("%s finds a change behind a failed read on the next try", async (call) => {
 		const { h, id, consume } = await reserved(call);
@@ -116,11 +216,11 @@ describe("a failed read before the code", () => {
 });
 
 describe("a move GitHub can't be asked about", () => {
-	const moving = async () => {
+	const moving = async (createdAt?: string) => {
 		const made = await reserved("repo_delete");
 		const state = made.h.readState();
 		const chain = state.scrubs["scrub-1"]!.chains[0]!;
-		chain.movedOut["pending:node-9"] = { originalNumber: 9, resolution: "in-holding" };
+		chain.movedOut["pending:node-9"] = { originalNumber: 9, resolution: "in-holding", ...(createdAt ? { createdAt } : {}) };
 		chain.transfers = { "node-9": "2026-11-01T10:00:00.000Z" };
 		made.h.store.write(state);
 		return made;
@@ -129,13 +229,26 @@ describe("a move GitHub can't be asked about", () => {
 	it("keeps the reservation", async () => {
 		const { h, id, consume } = await moving();
 		vi.mocked(h.github.issueNodeById).mockRejectedValue(down());
-		await kept(h, id, consume, "GitHub couldn't be asked where it is");
+		await kept(h, id, consume, "Issue #9 is being moved and GitHub couldn't be asked where it is");
+	});
+
+	it("keeps the reservation when the search for it fails", async () => {
+		const { h, id, consume } = await moving("2026-11-01T10:00:00Z");
+		vi.mocked(h.github.findTransferredIssue).mockRejectedValue(down());
+		await kept(h, id, consume, "GitHub couldn't be asked where it is (boom)");
+	});
+
+	it("voids when the search answers and can't tell", async () => {
+		const { h, consume } = await moving("2026-11-01T10:00:00Z");
+		vi.mocked(h.github.findTransferredIssue).mockRejectedValue(new SearchCantTell("which issue came from repo id 11 is ambiguous"));
+		await expect(consume()).rejects.toThrow("transfer record(s) are still unresolved");
+		expect(h.readState().reservation).toBeNull();
 	});
 
 	it("voids when the move is found still open", async () => {
 		const { h, consume } = await moving();
 		vi.mocked(h.github.issueNodeById).mockResolvedValue({ nodeId: "node-9", repoId: 11, number: 9 } as never);
-		await expect(consume()).rejects.toThrow();
+		await expect(consume()).rejects.toThrow("transfer record(s) are still unresolved");
 		expect(h.readState().reservation).toBeNull();
 	});
 });
@@ -178,6 +291,29 @@ describe("a draw", () => {
 		listFails(h);
 		await expect(draw()).rejects.toThrow("the owner's repo list could not be read");
 		expect(left()).toEqual({ status: "ready", halt: null });
+	});
+
+	it("of a delete leaves both items drawable when the two repo lists differ", async () => {
+		const h = harness({ chains: [chainFixture(), chainFixture({ ...CLEAN, movedOut: {} })] });
+		both(h);
+		await h.call({ action: "reserve", kind: "batch", step: "delete", scrubId: "scrub-1", items: ITEMS, ...ARGS });
+		await h.call({ action: "batch_approve", reservationId: h.readState().reservation!.id, otp: "123456", ...ARGS });
+		const grantId = h.readState().grants[0]!.grantId;
+		const draw = (repo: string) => h.call({ action: "batch_draw", grantId, owner: "example-org", repo, ...ARGS });
+		vi.mocked(h.github.ownerRepoList)
+			.mockResolvedValueOnce([{ id: 11, fullName: "example-org/repo" }] as never)
+			.mockResolvedValueOnce([] as never);
+		await expect(draw("repo")).rejects.toThrow("changed between two reads");
+		expect(h.readState().grants[0]!.items.map((item) => item.status)).toEqual(["ready", "ready"]);
+		await draw("clean");
+		expect(h.readState().grants[0]!.items[1]!.status).toBe("drawn");
+	});
+
+	it("of a delete drops the item when something grew beside unreadable stops", async () => {
+		const { h, draw, left } = await drawing("delete");
+		vi.mocked(h.github.destructionSet).mockResolvedValue(READ_SET({ releases: 3, stops: undefined, gap: "THE-GAP" }) as never);
+		await expect(draw()).rejects.toThrow("has grown since the reserve");
+		expect(left().status).toBe("dropped");
 	});
 
 	it("of a delete drops the item and halts when something grew", async () => {

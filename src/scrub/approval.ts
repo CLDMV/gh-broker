@@ -69,9 +69,12 @@ function hiddenSince(approved: DestructionSet, live: DestructionSet): { grew: st
 	return { grew, unknown };
 }
 
-/** Why the approval's sentences don't cover what holds now. `keeps`: nothing was seen to have changed, only not
- * everything could be worked out, and `text` then ends without a way on: each use of a code has its own. */
-export type Unsaid = { text: string; keeps: boolean };
+/** Why a use of a code doesn't go on. `keeps`: nothing was seen to have changed, only not everything could be read or
+ * worked out, and `text` then ends without a way on: each use of a code has its own. */
+export type Refusal = { text: string; keeps: boolean };
+
+/** The one place that says which comparisons keep an approval: those that saw no change. */
+const refusal = (still: Still, text: string): Refusal => ({ text, keeps: still.is !== "changed" });
 
 const READ_AGAIN = "Reserve again and read the new text.";
 
@@ -96,7 +99,7 @@ const UNREAD: Partial<Record<keyof Said, string>> = {
 };
 
 /** What holds now that the approval's sentences didn't say, `undefined` when they still cover it. */
-export function unsaid(approved: Approved, now: Partial<Said>): Unsaid | undefined {
+export function unsaid(approved: Approved, now: Partial<Said>): Refusal | undefined {
 	const { said } = approved.facts;
 	if (!said) return undefined;
 	const still = stillApproved(approved, { said: now });
@@ -106,34 +109,35 @@ export function unsaid(approved: Approved, now: Partial<Said>): Unsaid | undefin
 		const unread = still.unread.flatMap((u) => u.names);
 		const [, why = "Part of what the approval said can't be worked out now"] =
 			Object.entries(UNREAD).find(([line]) => unread.includes(line)) ?? [];
-		return { text: `${why}, so the approval can't be compared.`, keeps: true };
+		return refusal(still, `${why}, so the approval can't be compared.`);
 	}
 	if (changed === "stands") {
 		const more = added(said.stands?.holding, now.stands?.holding).length;
 		const count = more === 0 ? "" : `, with more issues in the holding repo: ${more}`;
 		const text = `The scrub has moved on since the approval was asked for${count}. If a session is running, let it stop first, then reserve again.`;
-		return { text, keeps: false };
+		return refusal(still, text);
 	}
 	const [, what] = Object.entries(UNSAID).find(([line]) => line === changed) ?? [];
 	const text = `The approval didn't say ${what ? what(said, now) : `what holds now for "${changed}"`}. ${READ_AGAIN}`;
-	return { text, keeps: false };
+	return refusal(still, text);
 }
 
-/** Why a destruction set isn't the approved one, `undefined` when it is. `keeps`: nothing was seen to have changed,
- * only not everything could be read. */
+/** Why a destruction set isn't the approved one, `undefined` when it is. A growth that was seen is said first. */
 export function setRefusal(
 	approved: Approved,
 	set: DestructionSet,
-	words: { read: string; grew: string }
-): { message: string; keeps: boolean } | undefined {
+	words: { repo: string; read: string; grew: string; failed: (gap: string) => string }
+): Refusal | undefined {
 	const still = stillApproved(approved, { set });
+	if (still.is === "changed") return refusal(still, words.grew);
 	const unknown = unknownDestructionText(set);
-	if (still.is === "same" && !unknown) return undefined;
-	const keeps = still.is !== "changed";
-	if (unknown) return { message: `${words.read} ${unknown}, so the set cannot be compared`, keeps };
-	if (still.is === "changed") return { message: words.grew, keeps };
-	const names = still.is === "unread" ? still.unread.flatMap((u) => u.names).join(", ") : "";
-	return { message: `${words.read} couldn't tell about ${names}, so the set cannot be compared`, keeps };
+	if (unknown) return refusal(still, `${words.read} ${unknown}, so the set cannot be compared`);
+	// Stops that couldn't be read are a failed read, for an open and a delete: an ack is recorded without them.
+	if (!set.stops && (approved.kind === "open" || approved.kind === "delete"))
+		return { text: words.failed(set.gap ?? `the stops of ${words.repo} could not be read`), keeps: true };
+	if (still.is === "same") return undefined;
+	const names = still.unread.flatMap((u) => u.names).join(", ");
+	return refusal(still, `${words.read} couldn't tell about ${names}, so the set cannot be compared`);
 }
 
 /** The names of what changed, empty when nothing was seen to. */
