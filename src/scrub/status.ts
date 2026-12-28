@@ -21,7 +21,8 @@ import { haltsOf } from "./phases.ts";
 import { rootRecords, sessionIsLive, sessionLiveUntil } from "./reservations.ts";
 import { standing } from "./search.ts";
 // The service imports this file too: every one of these is a function, used only when called.
-import { givenUpForPrivate, requireReadableKinds, restoreCompleteOf } from "./service.ts";
+import { requireReadableKinds, restoreCompleteOf } from "./service.ts";
+import { givenUpForPrivate } from "./settle.ts";
 import type { BatchGrantItem, ChainRecord, HaltRecord, ScrubState } from "./types.ts";
 
 /** A chain's report of what its search says, where it has a list. */

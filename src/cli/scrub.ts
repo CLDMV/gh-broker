@@ -90,23 +90,17 @@ import { sessionView } from "../scrub/status.ts";
 import { registeredAgents, versionWarning, type Group } from "./agents.ts";
 import type { HoldingMarker } from "../core/verbs/scrub/holding-lock.ts";
 import { errMessage, errnoCode, errStatus, isChainArchive } from "../scrub/narrow.ts";
+import { actionsSwitch, advance, requireReadableKinds, settingsLeft, switchLeft, unsettledAccess, repoPrivacy } from "../scrub/service.ts";
 import {
 	actionsOnRefusal,
-	actionsSwitch,
-	advance,
-	requireReadableKinds,
 	restartRefusal,
 	restartedRecreate,
-	settingsLeft,
 	staysUndone,
-	switchLeft,
-	unsettledAccess,
 	waived,
 	waiveRefusal,
 	waiveWords,
-	waiveNeedsPrivacy,
-	repoPrivacy
-} from "../scrub/service.ts";
+	waiveNeedsPrivacy
+} from "../scrub/settle.ts";
 import { HALT_WAYS, haltsOf, resumeCommand, type ResumeWay } from "../scrub/phases.ts";
 import { emptyScrubState, type ChainRecord, type HaltRecord, type ScrubRecord, type ScrubState } from "../scrub/types.ts";
 import { deleteWentUnanswered, goneByEarlierDelete, lateDeleteLine, openDeletes } from "../scrub/unanswered.ts";
