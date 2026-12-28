@@ -5507,9 +5507,10 @@ export class ScrubService implements ScrubVerbs {
 			recorded: () => this.startedChain(this.mustRead(), scope)?.chain,
 			context: (unsent) => this.lookContext(scope, action, unsent ? "nothing was spent or sent" : undefined),
 			save: async (arrivals, sent) => {
-				const landed = arrivals.flatMap((a) => a.nodes.map((n) => `#${n.number}`)).join(", ");
-				const where = sent?.to === "holding" ? "to holding" : `back as ${landed}`;
-				const did = sent ? `issue #${sent.record.originalNumber} was transferred ${where}` : "";
+				const landed = arrivals.flatMap((a) => a.nodes.map((n) => n.number)).join(", #");
+				const said = (original: number, to: OpenMove["to"]): string =>
+					to === "holding" ? `issue #${original} was transferred to holding` : transferredBack(original, landed);
+				const did = sent ? said(sent.record.originalNumber, sent.to) : "";
 				await this.saveArrivals(scope, action, context, arrivals, { did });
 			}
 		};

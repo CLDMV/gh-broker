@@ -857,4 +857,14 @@ describe("a move sent again that worked, when it can't be recorded", () => {
 		unsavable(h, () => transferNode.mock.calls.length > 0);
 		await expect(run("abort")).rejects.toThrow("issue #4 was transferred back as #9 — this is not recorded: ");
 	});
+
+	it("says it too where moving issues out first sends an open move back again", async () => {
+		const transferNode = vi.fn(async () => ({ number: 9, fullName: REPO }));
+		const { h, run } = broker(before({ movedOut: { n4: held(4) }, transfers: { n4: iso(T0) } }), {
+			issueNodeById: vi.fn(async () => at("n4", 1, HOLDING_ID)),
+			transferNode
+		});
+		unsavable(h, () => transferNode.mock.calls.length > 0);
+		await expect(run("issue_transfer_out")).rejects.toThrow("issue #4 was transferred back as #9 — this is not recorded: ");
+	});
 });
