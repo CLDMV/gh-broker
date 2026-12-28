@@ -27,8 +27,13 @@ import { FakeGitHub } from "./helpers/fake-github.mts";
 /**
  * A client of its own thread: one request, then it is held, running nothing, until this thread
  * lets it go, and sends a second one. It answers "ok", or why the second request failed.
+ *
+ * It is held inside an I/O callback and sends from there, as a daemon does that is busy while it
+ * handles a call. The end of the connection is then not read before the request is written, also
+ * by a client that lets the event loop read once more before it reuses a connection.
  */
 const CLIENT = `
+const { stat } = require("node:fs");
 const { parentPort, workerData } = require("node:worker_threads");
 const held = new Int32Array(workerData.shared);
 const post = async () => {
@@ -38,14 +43,16 @@ const post = async () => {
 (async () => {
 	await post();
 	await new Promise(setImmediate);
-	parentPort.postMessage("idle");
-	Atomics.wait(held, 0, 0);
-	try {
-		await post();
-		parentPort.postMessage("ok");
-	} catch (err) {
-		parentPort.postMessage(String(err.cause?.message ?? err.message));
-	}
+	stat(process.execPath, async () => {
+		parentPort.postMessage("idle");
+		Atomics.wait(held, 0, 0);
+		try {
+			await post();
+			parentPort.postMessage("ok");
+		} catch (err) {
+			parentPort.postMessage(String(err.cause?.message ?? err.message));
+		}
+	});
 })();
 `;
 
