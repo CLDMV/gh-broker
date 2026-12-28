@@ -13,15 +13,9 @@
  *
  */
 
-/** Characters that can end a line, reorder text or hide it: C0 and C1 controls, line and
- * paragraph separators, zero-width and bidirectional marks and isolates. */
-// eslint-disable-next-line no-control-regex -- escaping control characters is the point
-const UNSAFE_CHARS = /[\u0000-\u001f\u007f-\u009f\u061c\u200b-\u200f\u2028-\u202e\u2060-\u2069\ufeff]/g;
+import { escapeText } from "./core/escape-text.ts";
 
-/** `text` with each of those characters written as \uXXXX; escaping twice changes nothing more. */
-export function escapeText(text: string): string {
-	return text.replace(UNSAFE_CHARS, (c) => `\\u${c.charCodeAt(0).toString(16).padStart(4, "0")}`);
-}
+export { escapeText };
 
 /** A scrub command to copy, a `\\uXXXX`, or one character: the pieces a text is cut between. */
 const UNITS = /sudo gh-broker scrub [a-z-]+(?: [\w./<>-]{1,140}){0,4}|\\u[0-9a-f]{4}|[\s\S]/gu;

@@ -30,7 +30,7 @@
  */
 
 import type { Octokit } from "@octokit/core";
-import { escapeText } from "../../../escape-text.ts";
+import { escapeText } from "../../escape-text.ts";
 import {
 	answerStatus,
 	errMessage,
