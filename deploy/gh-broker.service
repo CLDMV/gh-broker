@@ -57,6 +57,8 @@ ReadWritePaths=/run/gh-broker
 StateDirectory=gh-broker
 StateDirectoryMode=0700
 UMask=0077
+# No core file: scrub holds a list of the values it removes in memory (#536).
+LimitCORE=0
 # Optional egress lockdown once GitHub ranges are pinned:
 # IPAddressDeny=any
 # IPAddressAllow=<github api ranges>

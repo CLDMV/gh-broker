@@ -343,19 +343,21 @@ export function claimStale(claim: NonNullable<ChainRecord["claim"]>, now: number
 	return Date.parse(claim.at) <= now - CLAIM_STALE_MS;
 }
 
-/** The state after a root record on `chain`: no batch item left ready to delete its repo, and no delete reservation
- * that waits for its code. Refused while such a code is being used. */
-export function withoutDeleteApprovals(state: ScrubState, chain: ChainRecord, now: number, cooldownUntilMs: number): ScrubState {
+/** The state after a change to `chain` that a delete's approval doesn't cover, `why` (a root record, another word list): no batch item left ready to
+ * delete its repo, and no delete reservation that waits for its code. Refused while such a code is being used. */
+export function withoutDeleteApprovals(
+	state: ScrubState,
+	chain: ChainRecord,
+	now: number,
+	cooldownUntilMs: number,
+	why = "an issue record was changed by root"
+): ScrubState {
 	const grants = state.grants.map((g) =>
 		g.step !== "delete"
 			? g
 			: {
 					...g,
-					items: g.items.map((i) =>
-						i.status === "ready" && i.id === chain.oldId
-							? { ...i, status: "dropped" as const, reason: "an issue record was changed by root" }
-							: i
-					)
+					items: g.items.map((i) => (i.status === "ready" && i.id === chain.oldId ? { ...i, status: "dropped" as const, reason: why } : i))
 				}
 	);
 	const r = state.reservation;

@@ -29,7 +29,7 @@
 
 import { chmodSync, chownSync, mkdirSync, readFileSync, statSync, unlinkSync } from "node:fs";
 import { AsyncLocalStorage } from "node:async_hooks";
-import { createHash, randomBytes } from "node:crypto";
+import { randomBytes } from "node:crypto";
 import { basename, dirname, join } from "node:path";
 import { SCRUB_DEFAULTS } from "../core/config.ts";
 import { appendManualLine, manualEntry } from "../append-owned.ts";
@@ -50,6 +50,7 @@ import {
 } from "./types.ts";
 import { issuesInHolding, strandedChain } from "./reservations.ts";
 import { errnoCode, errMessage, isChainArchive } from "./narrow.ts";
+import { dropUnusedWords, scrubKey } from "./words-store.ts";
 import { heldText, requireLock, withLock, type LockHandle, type LockResult } from "../lock.ts";
 import { DAY_MS, deleteWentUnanswered } from "./unanswered.ts";
 
@@ -390,12 +391,16 @@ export class ScrubStore {
 	 * clobbered — the write refuses, and the cache is dropped, so the next read serves the
 	 * file that is actually there (the service re-reads at the start of every section).
 	 */
-	write(state: ScrubState, lines?: ManualEntry[]): void {
+	write(state: ScrubState, lines?: ManualEntry[], before?: () => void): void {
 		const own = lines === undefined;
 		const mine = lines ?? this.section.getStore()?.lines.splice(0) ?? [];
 		try {
 			// Half a second at most: longer would hold up the daemon's other calls.
-			lockedState(this.path, 500, (lock) => this.writeState(state, mine, lock));
+			lockedState(this.path, 500, (lock) => {
+				// A file the new state names is written under the same lock, so no clean-up comes between the two.
+				before?.();
+				this.writeState(state, mine, lock);
+			});
 		} catch (err) {
 			// The section's own lines go with a refused write; their text is logged. Lines handed in are the caller's to keep.
 			if (own) this.logLines("dropped with the write that was refused", mine);
@@ -444,6 +449,19 @@ export class ScrubStore {
 		this.sig = written;
 		this.entries = manual;
 		this.appended.clear(); // the ones in manual.md are out of the state now
+		dropUnusedWords(this.path, stamped);
+	}
+
+	/** Removes word lists nothing names any more: at the start, for what a crash left. */
+	dropUnusedWords(): void {
+		try {
+			lockedState(this.path, 500, () => {
+				const read = this.read();
+				if (read.ok) dropUnusedWords(this.path, read.state);
+			});
+		} catch (err) {
+			console.error(`gh-broker: old word lists were not removed (${errnoCode(err) ?? "the state file is busy"})`);
+		}
 	}
 
 	/** A reset or import that landed since the last read is never written over. */
@@ -679,8 +697,7 @@ export class ScrubStore {
  */
 export function archiveFileName(chainName: string, identity?: ArchiveIdentity): string {
 	if (identity === undefined) return `${encodeURIComponent(chainName)}.json`;
-	const key = createHash("sha256").update(identity.scrubId).digest("hex").slice(0, 32);
-	return `scrub-${key}-${identity.oldId}.json`;
+	return `scrub-${scrubKey(identity.scrubId)}-${identity.oldId}.json`;
 }
 
 /** A scrub's archive from its file's text; anything else in the file is an error. */
