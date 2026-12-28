@@ -138,7 +138,7 @@ export function liveShares(state: ScrubState, now: number, cap: number, exclude?
 }
 
 /** A finished or aborted chain: nothing more happens on it. */
-export function chainOver(chain: ChainRecord): boolean {
+export function chainOver(chain: Pick<ChainRecord, "phase">): boolean {
 	return chain.phase === "finished" || chain.phase === "aborted";
 }
 

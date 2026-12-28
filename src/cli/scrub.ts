@@ -84,6 +84,7 @@ import { secondOf } from "../scrub/narrow.ts";
 import { effectiveNow, markerHashOf, phaseStep, type ArchiveIdentity } from "../scrub/types.ts";
 import { heldBy } from "../scrub/lock-check.ts";
 import { handOver, lastTime } from "../scrub/hand-over.ts";
+import { sessionView } from "../scrub/status.ts";
 import { registeredAgents, versionWarning, type Group } from "./agents.ts";
 import type { HoldingMarker } from "../core/verbs/scrub/holding-lock.ts";
 import { errMessage, errnoCode, errStatus, isChainArchive } from "../scrub/narrow.ts";
@@ -184,6 +185,13 @@ const COMMAND_FORMS: Record<
 		summary: "Print the chain's settings snapshot, variable values and webhook URLs included."
 	},
 	"batch-revoke": { words: 1, values: [], switches: [], usage: "batch-revoke <grantId>", summary: "End one batch grant." },
+	status: {
+		words: 1,
+		values: [],
+		switches: [],
+		usage: "status [<chain>]",
+		summary: "Show where every agent's scrubs stand, as session_status shows them, and the next command of what is stuck. It only reads."
+	},
 	"hand-over": {
 		words: 1,
 		values: ["--agent", "--key"],
@@ -1609,8 +1617,9 @@ export async function scrubCommand(command: string, rest: string[], config: Conf
 	if (command === "retire") return retire(rest, config, d);
 	if (command === "waive") return await waive(rest, config, d);
 	if (command === "hand-over") return await handOverCommand(rest, config, d);
+	if (command === "status") return status(rest, config, d);
 	throw new Error(
-		`unknown scrub command "${command}" (expected "reset", "import", "resume", "resolve", "show-archive", "show-snapshot", "lock-clear", "retire", "waive", "batch-revoke" or "hand-over")`
+		`unknown scrub command "${command}" (expected "reset", "import", "resume", "resolve", "show-archive", "show-snapshot", "lock-clear", "retire", "waive", "batch-revoke", "hand-over" or "status")`
 	);
 }
 
@@ -1867,6 +1876,9 @@ function scrubAt(state: ScrubState, target: string): ScrubState["scrubs"][string
 	return found;
 }
 
+const runningText = (running: ReturnType<typeof runningCalls>): string =>
+	`a call of the broker is running (${running.map((m) => `${shellQuote(m.file)}, process ${m.holder ?? "unknown"}`).join("; ")})`;
+
 /** A call the broker is running would go on with the old key, so there must be none, and that must be known. */
 function requireNoRunningCall(path: string): void {
 	let running: ReturnType<typeof runningCalls>;
@@ -1879,9 +1891,7 @@ function requireNoRunningCall(path: string): void {
 		);
 	}
 	if (running.length > 0)
-		throw new Error(
-			`a call of the broker is running (${running.map((m) => `${shellQuote(m.file)}, process ${m.holder ?? "unknown"}`).join("; ")}). Run this again when it is done; if it hangs, restart the broker. Nothing was changed.`
-		);
+		throw new Error(`${runningText(running)}. Run this again when it is done; if it hangs, restart the broker. Nothing was changed.`);
 }
 
 function chainQuestion(state: ScrubState, chain: ChainRecord, now: number): string {
@@ -1993,6 +2003,68 @@ async function handOverCommand(rest: string[], config: ConfigLayer, d: ScrubDeps
 		for (const chain of chains) if (actionsSwitch(chain)) d.log(switchLeft(chain));
 		return 0;
 	}
+}
+
+/** The next command of each thing that is stuck on a chain. */
+function nextCommands(view: ReturnType<typeof sessionView>["chains"][number]): string[] {
+	const name = shellQuote(view.repo);
+	const commands = [
+		...view.halts.map((halt) => resumeCommand(name, halt.kind)),
+		...view.unresolved.items.map(
+			(item) => `sudo gh-broker scrub resolve ${name} ${shellQuote(item.node)} --not-transferred   (or --adopted <node id>)`
+		),
+		...(view.restoreComplete === "unreadable" ? [`sudo gh-broker scrub retire ${name}`] : [])
+	];
+	return [...new Set(commands)].map((command) => `Next for ${view.repo}: ${command}`);
+}
+
+/** `sudo gh-broker scrub status [<chain>]` (#555). It takes no lock and writes nothing, so it works beside a running
+ * broker and without one. */
+function status(rest: string[], config: ConfigLayer, d: ScrubDeps): number {
+	const [named] = parseArgs("status", rest).words;
+	const wanted = (name: string): boolean => !named || name.toLowerCase() === named.toLowerCase();
+	const path = scrubStatePath(config);
+	const reading = d.readStore(path);
+	if (reading.status === "corrupt" || reading.status === "gone") {
+		d.log(unreadable(path, reading).message);
+		if (reading.status === "corrupt")
+			d.log('Restore an earlier state with "sudo gh-broker scrub import <file>", or start empty with "sudo gh-broker scrub reset".');
+		return 1;
+	}
+	try {
+		const running = runningCalls(path);
+		if (running.length > 0) d.log(`Note: ${runningText(running)}. What follows may change.`);
+	} catch (err) {
+		// A folder that was never made has no marks either: only a state with something in it needs them.
+		if (reading.status === "ok")
+			d.log(`Whether a call is running can't be told (${errMessage(err)}). Restart the broker to have it marked.`);
+	}
+	const { state } = reading;
+	const now = effectiveNow(state, d.now());
+	const chains = Object.values(state.scrubs).flatMap((scrub) => scrub.chains);
+	const agents = [...new Set([...chains.map((c) => c.agent), ...state.grants.map((g) => g.agent)])];
+	let shown = 0;
+	let unfinished = false;
+	for (const agent of agents) {
+		const view = sessionView(state, agent, now);
+		const own = view.chains.filter((c) => wanted(c.repo));
+		const grants = view.grants.filter((g) => !named || g.items.some((i) => wanted(i.name)));
+		if (own.length === 0 && grants.length === 0) continue;
+		shown++;
+		d.log(`Agent ${agent}:`);
+		for (const line of JSON.stringify({ chains: own, grants }, null, 2).split("\n")) d.log(line);
+		for (const entry of own) {
+			if (chainOver(entry)) continue;
+			unfinished = true;
+			for (const line of nextCommands(entry)) d.log(line);
+		}
+	}
+	if (shown === 0) {
+		if (named) throw new Error(`no chain and no batch item at ${named} in the scrub store`);
+		d.log("No scrub chains and no batch approvals.");
+	}
+	if (unfinished) d.log("If an agent or its key is gone: sudo gh-broker scrub hand-over <scrub id or repo> --agent <user> --key <sha256>");
+	return 0;
 }
 
 /** `sudo gh-broker scrub batch-revoke <grantId>` (design #291 §3c): end one batch grant. */
