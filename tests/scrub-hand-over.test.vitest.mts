@@ -249,6 +249,19 @@ describe("hand-over", () => {
 		expect(bytes(h)).toBe(before);
 	});
 
+	it("takes a repo's name for the scrub with an unfinished chain, and asks for the id when two have one", async () => {
+		const h = harness({ secondScrub: true });
+		const r = root(h);
+		await expect(r.over("EXAMPLE-ORG/Repo")).rejects.toThrow(/more than one scrub: name the scrub id/);
+		write(h, (s) => {
+			const scrub = s.scrubs["scrub-2"]!;
+			const chains = [{ ...scrub.chains[0]!, phase: "finished" as const, sessions: [], movedOut: {}, finishedAt: iso(T0 - 1000) }];
+			return { ...s, scrubs: { ...s.scrubs, "scrub-2": { ...scrub, chains } } };
+		});
+		expect(await r.over("EXAMPLE-ORG/Repo")).toBe(0);
+		expect(scrubOf(h).tokenHash).toBe(KEY);
+	});
+
 	it.each([
 		[
 			"a used approval that hasn't expired",
