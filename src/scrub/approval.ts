@@ -89,6 +89,12 @@ const UNSAID: Partial<Record<keyof Said, (approved: Partial<Said>, now: Partial<
 	locks: (approved, now) => `that these issues are locked again: ${issueList(added(approved.locks, now.locks))}`
 };
 
+/** What can't be worked out any more, said for the lines that can be unread. */
+const UNREAD: Partial<Record<keyof Said, string>> = {
+	abort: "GitHub doesn't say now whether the repo is public",
+	waits: "The snapshot's environments can't be read"
+};
+
 /** What holds now that the approval's sentences didn't say, `undefined` when they still cover it. */
 export function unsaid(approved: Approved, now: Partial<Said>): Unsaid | undefined {
 	const { said } = approved.facts;
@@ -97,13 +103,15 @@ export function unsaid(approved: Approved, now: Partial<Said>): Unsaid | undefin
 	if (still.is === "same") return undefined;
 	const [changed] = changedNames(still);
 	if (changed === undefined) {
-		const [unread] = still.unread.flatMap((u) => u.names);
-		return { text: `What the approval said about "${unread}" can't be read now, so it can't be compared.`, keeps: true };
+		const unread = still.unread.flatMap((u) => u.names);
+		const [, why = "Part of what the approval said can't be worked out now"] =
+			Object.entries(UNREAD).find(([line]) => unread.includes(line)) ?? [];
+		return { text: `${why}, so the approval can't be compared.`, keeps: true };
 	}
 	if (changed === "stands") {
 		const more = added(said.stands?.holding, now.stands?.holding).length;
 		const count = more === 0 ? "" : `, with more issues in the holding repo: ${more}`;
-		const text = `The scrub has moved on since the approval was asked for${count}. Let the running session stop first, then reserve again.`;
+		const text = `The scrub has moved on since the approval was asked for${count}. If a session is running, let it stop first, then reserve again.`;
 		return { text, keeps: false };
 	}
 	const [, what] = Object.entries(UNSAID).find(([line]) => line === changed) ?? [];

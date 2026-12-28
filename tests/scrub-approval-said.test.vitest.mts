@@ -62,7 +62,7 @@ const snapshotWith = (environments: string[]) => ({
 	kinds: {
 		labels: [],
 		meta: { private: false },
-		environments: environments.map((name) => ({ name, detail: { protection_rules: [{ type: "required_reviewers" }] } }))
+		environments: environments.map((name) => ({ name, detail: { protection_rules: [{ type: "wait_timer", wait_timer: 5 }] } }))
 	},
 	issueState: {},
 	orgSecretAccess: { actions: [], dependabot: [], variables: [] }
@@ -159,7 +159,10 @@ describe("covered or not", () => {
 	it("compares the facts that were saved, and says which one can't be worked out", () => {
 		const approved = { kind: "delete" as const, facts: { said: { waits: [] } } };
 		expect(unsaid(approved, { waits: [], locks: [4] })).toBeUndefined();
-		expect(unsaid(approved, {})).toMatchObject({ keeps: true, text: expect.stringContaining("can't be read now") });
+		expect(unsaid(approved, {})).toMatchObject({
+			keeps: true,
+			text: expect.stringContaining("The snapshot's environments can't be read, so the approval can't be compared.")
+		});
 	});
 });
 
@@ -203,7 +206,7 @@ describe("a further session", () => {
 		edit(h, (s) => {
 			for (const n of [2, 3, 4]) chainOf(s).movedOut[`node-${n}`] = { originalNumber: n, resolution: "in-holding" };
 		});
-		await voids(h, consume, "with more issues in the holding repo: 3. Let the running session stop first, then reserve again.");
+		await voids(h, consume, "with more issues in the holding repo: 3. If a session is running, let it stop first, then reserve again.");
 	});
 
 	it("goes through when the batch approval that covered the delete has ended", async () => {
@@ -254,11 +257,11 @@ describe("a further session", () => {
 		for (const a of made) for (const b of made) if (a.text !== b.text) expect(a.stands, a.text + b.text).not.toBe(b.stands);
 	});
 
-	// The same within each later phase. Named exception: after `restored`, "again" is said of a step the facts don't tell apart.
+	// The same within each later phase. Named exception: a setting that failed is skipped in "failed" words, else in "fails" words.
 	it.each(["created", "walked", "restored", "actions-on"])("has other facts wherever its text differs, in %s", (phase) => {
 		const deleted = { delete: { attempted: iso(T0), confirmed: iso(T0) }, create: { attempted: iso(T0), confirmed: iso(T0) }, newId: 42 };
 		const chain = (over: Record<string, unknown>) => chainFixture({ phase, ...deleted, ...over }) as unknown as ChainRecord;
-		const budgets = { transfersBack: 9, settingsRestores: 9, holdingDeletes: 9, placeholderDeletes: 9 };
+		const budgets = { transfersBack: 9, settings: 9, holdingDeletes: 9, placeholderDeletes: 9, dispatches: 9 };
 		const variants: Array<[Record<string, unknown>, Record<string, unknown>]> = [
 			[{}, {}],
 			[{ movedOut: {} }, {}],
@@ -268,7 +271,8 @@ describe("a further session", () => {
 			[{}, { unproven: true }],
 			[{}, { liveId: 77 }],
 			[{}, { budgets: { transfersBack: 9 } }],
-			[{}, { dispatch: [{ repo: "<session>", workflow: "ci.yml", phase }] }]
+			[{}, { dispatch: [{ repo: "<session>", workflow: "ci.yml", phase }] }],
+			[{}, { skippable: true }]
 		];
 		const made = variants.map(([over, input]) => {
 			const out = furtherSessionText({
@@ -283,7 +287,8 @@ describe("a further session", () => {
 				note: "",
 				...input
 			} as never);
-			return { text: JSON.stringify([out.matter, out.rest, out.workflows]), stands: JSON.stringify(out.stands) };
+			const text = JSON.stringify([out.matter, out.rest, out.workflows]).replaceAll("that failed with", "that fails with");
+			return { text, stands: JSON.stringify(out.stands) };
 		});
 		for (const a of made) for (const b of made) if (a.text !== b.text) expect(a.stands, a.text + b.text).not.toBe(b.stands);
 	});
@@ -296,18 +301,37 @@ describe("a further session", () => {
 	};
 
 	it("goes through when only the snapshot was taken since", async () => {
-		await moveOn({ phase: "open", movedOut: {} }, { phase: "snapshotted" });
+		await moveOn({ phase: "open", snapshot: null, movedOut: {} }, { phase: "snapshotted", snapshot: snapshotWith([]) });
 	});
 
 	it("goes through when what was said to run later runs now", async () => {
 		await moveOn({ phase: "snapshotted", movedOut: {} }, { phase: "moved-out" }, [grantFixture()]);
 	});
 
-	it("is void when a repo appeared at the name", async () => {
-		const gone = { phase: "deleted", delete: { attempted: iso(T0), confirmed: iso(T0) } };
-		const { h, consume } = await single("further", (h) => identities(h, { [REPO]: undefined }), gone);
-		identities(h, { [REPO]: { id: 77, fullName: REPO, private: true } });
-		await voids(h, consume, "The scrub has moved on since the approval was asked for");
+	it("goes through when the walk ended and the comments were named with the issues", async () => {
+		const past = {
+			phase: "created",
+			newId: 42,
+			delete: { attempted: iso(T0), confirmed: iso(T0) },
+			create: { attempted: iso(T0), confirmed: iso(T0) }
+		};
+		const at = (h: H) => identities(h, { [REPO]: { id: 42, fullName: REPO, private: true } });
+		const { h, consume } = await single("further", at, past, [], { budgets: { rebuilds: 3, rebuildComments: 5 } });
+		edit(h, (s) => (chainOf(s).phase = "walked"));
+		await consume();
+		expect(chainOf(h.readState()).sessions).toHaveLength(2);
+	});
+
+	it("is void when another repo is at the name, while a recreate isn't proven", async () => {
+		const unproven = {
+			phase: "deleted",
+			delete: { attempted: iso(T0), confirmed: iso(T0) },
+			create: { attempted: iso(T0), confirmed: null }
+		};
+		const at = (id: number) => ({ [REPO]: { id, fullName: REPO, private: true } });
+		const { h, consume } = await single("further", (h) => identities(h, at(77)), unproven);
+		identities(h, at(99));
+		await voids(h, consume, "The scrub has moved on since the approval was asked for. If a session is running, let it stop first");
 	});
 
 	it("past the delete says nothing about a public repo, so one made public since goes through", async () => {
@@ -373,22 +397,38 @@ describe("a delete", () => {
 	it("is kept when the environments could be read at the reserve and can't be now", async () => {
 		const { h, consume } = await single("delete", () => {}, { snapshot: snapshotWith([]) });
 		edit(h, (s) => (chainOf(s).snapshot.kinds.environments = { unreadable: true }));
-		await keeps(h, consume, 'What the approval said about "waits" can\'t be read now');
+		await keeps(h, consume, "The snapshot's environments can't be read, so the approval can't be compared.");
 	});
 
-	it("isn't reserved while the snapshot's environments can't be read", async () => {
+	const withEnvironments = (environments: unknown) => {
 		const snapshot = snapshotWith([]);
-		const broken = { ...snapshot, kinds: { ...snapshot.kinds, environments: { unreadable: true } } };
-		await expect(single("delete", () => {}, { snapshot: broken })).rejects.toThrow(
-			"the snapshot's environments can't be read. Take settings_snapshot again, then reserve again. Nothing was reserved."
+		return { ...snapshot, kinds: { ...snapshot.kinds, environments } };
+	};
+
+	it.each<[string, unknown, string]>([
+		["the list", { unreadable: true }, "the snapshot's environments can't be read."],
+		[
+			"one environment's rules",
+			[{ name: "production", detail: { protection_rules: {} } }],
+			"the snapshot's environment \"production\" protection can't be read."
+		]
+	])("isn't reserved while %s can't be read", async (_what, environments, why) => {
+		const snapshot = withEnvironments(environments);
+		await expect(single("delete", () => {}, { snapshot })).rejects.toThrow(
+			`${why} Take settings_snapshot again, then reserve again. Nothing was reserved.`
 		);
-		const h = harness({ chains: [chainFixture({ snapshot: broken })] });
+		const h = harness({ chains: [chainFixture({ snapshot })] });
 		identities(h);
 		const items = [{ owner: "example-org", repo: "repo" }];
 		await expect(h.call({ action: "reserve", kind: "batch", step: "delete", scrubId: "scrub-1", items, ...ARGS })).rejects.toThrow(
-			"item 1: example-org/repo: the snapshot's environments can't be read."
+			`item 1: example-org/repo: ${why}`
 		);
 		expect(h.readState().reservation).toBeNull();
+	});
+
+	it("names the way out instead of a new snapshot once a delete was sent", async () => {
+		const chain = { snapshot: withEnvironments({ unreadable: true }), delete: { attempted: iso(T0), confirmed: null } };
+		await expect(single("delete", () => {}, chain)).rejects.toThrow("To go on, retire the chain: sudo gh-broker scrub retire ");
 	});
 
 	it("is void when an issue to be locked again turns up while the reads run", async () => {
@@ -570,7 +610,7 @@ describe("a batch approve", () => {
 
 describe("a repo GitHub doesn't call public or private", () => {
 	const silent = { [REPO]: { id: 11, fullName: REPO } };
-	const words = 'What the approval said about "abort" can\'t be read now';
+	const words = "GitHub doesn't say now whether the repo is public, so the approval can't be compared.";
 
 	it("keeps an open whose approval said which it is", async () => {
 		const { h, consume } = await single("open");

@@ -19,7 +19,7 @@
  */
 
 import { afterAll, describe, expect, it, vi } from "vitest";
-import { chainFixture, cleanHarnessDirs, harness, READ_SET } from "./scrub-batch-harness.mjs";
+import { chainFixture, cleanHarnessDirs, harness, iso, READ_SET, T0 } from "./scrub-batch-harness.mjs";
 
 afterAll(() => cleanHarnessDirs());
 
@@ -33,9 +33,9 @@ const down = () => Object.assign(new Error("boom"), { status: 502 });
 const UNKNOWN_FIELD = READ_SET({ forks: null, unread: { forks: "hit the walk cap" } });
 const GROWN = READ_SET({ releases: 3 });
 
-async function reserved(call: Call) {
+async function reserved(call: Call, chain: Record<string, unknown> = {}) {
 	const open = call === "session_open";
-	const h = harness({ chains: open ? [] : [chainFixture()] });
+	const h = harness({ chains: open ? [] : [chainFixture(chain)] });
 	if (call === "npm_ack") vi.mocked(h.github.npmProvenance).mockResolvedValue({ provenance: true, packages: ["@example/pkg"] });
 	const args: Record<string, unknown> =
 		call === "batch_approve"
@@ -194,5 +194,31 @@ describe("a draw", () => {
 		vi.mocked(h.github.destructionSet).mockResolvedValue(READ_SET({ hidden: { discussions: "unknown" } }) as never);
 		await expect(draw()).rejects.toThrow("couldn't tell about discussions");
 		expect(left()).toEqual({ status: "ready", halt: null });
+	});
+});
+
+describe("what a kept approval doesn't outlive", () => {
+	it("ends at its time while a read keeps failing, frees the slot, and the session it kept alive ends with it", async () => {
+		const session = { openedAt: iso(T0), expiresAt: iso(T0 + 60_000), declared: {}, remaining: {}, globalShare: 500 };
+		const { h, id, consume } = await reserved("repo_delete", { sessions: [session] });
+		vi.mocked(h.github.identity).mockRejectedValue(down());
+		await kept(h, id, consume, STILL_PENDING);
+		h.clock.t = Date.parse(h.readState().reservation!.expiresAt) + 1;
+		await expect(consume()).rejects.toThrow("expired");
+		expect(h.gate.authorizeOnce).not.toHaveBeenCalled();
+		expect(h.readState().reservation).toBeNull();
+		vi.mocked(h.github.identity).mockResolvedValue({ id: 11, fullName: "example-org/repo" } as never);
+		await expect(h.call({ action: "reserve", kind: "delete", owner: "example-org", repo: "repo", ...ARGS })).rejects.toThrow(/session/);
+	});
+
+	it("is voided by a failed read after the code, which says the code was used", async () => {
+		const { h, consume } = await reserved("repo_delete");
+		h.gate.authorizeOnce.mockImplementation(() => {
+			vi.mocked(h.github.identity).mockRejectedValue(down());
+			return { otp: "single-use" as const };
+		});
+		await expect(consume()).rejects.toThrow("The code was used");
+		expect(h.readState().reservation).toBeNull();
+		expect(h.github.repoDelete).not.toHaveBeenCalled();
 	});
 });

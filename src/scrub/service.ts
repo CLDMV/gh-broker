@@ -499,12 +499,27 @@ export function requireReadableKinds(chain: ChainRecord): void {
 		if (kind === "actions") continue;
 		restoreItemsOf(kind, value);
 		if (kind !== "environments") continue;
-		for (const env of snapshotRows(kind, value, "name")) {
-			const detail = env.detail;
-			if (detail === undefined) continue;
-			if (environmentProblem(detail, { reviewers: false }) !== undefined)
-				throw new Error(`the snapshot's environment "${String(env.name)}" protection cannot be read — nothing is counted as restored`);
-		}
+		const name = unreadableEnvironment(value);
+		if (name !== undefined)
+			throw new Error(`the snapshot's environment "${name}" protection cannot be read — nothing is counted as restored`);
+	}
+}
+
+/** The first environment of a snapshot whose protection can't be read, by name. Throws when the list itself can't be. */
+function unreadableEnvironment(value: unknown): string | undefined {
+	const env = snapshotRows("environments", value, "name").find(
+		({ detail }) => detail !== undefined && environmentProblem(detail, { reviewers: false }) !== undefined
+	);
+	return env && String(env.name);
+}
+
+/** What keeps a snapshot's environments from being read, `undefined` when all of them can be. */
+function environmentsUnread(chain: Pick<ChainRecord, "snapshot">): string | undefined {
+	try {
+		const name = unreadableEnvironment(chain.snapshot?.kinds.environments);
+		return name === undefined ? undefined : `the snapshot's environment "${escapeText(name)}" protection can't be read`;
+	} catch {
+		return "the snapshot's environments can't be read";
 	}
 }
 
@@ -5218,11 +5233,7 @@ export class ScrubService implements ScrubVerbs {
 	 * reserve. `undefined` for a snapshot that can't be read. */
 	private waitsFor(chain: ChainRecord | undefined): string[] | undefined {
 		if (!chain) return [];
-		try {
-			return waitingEnvironments(chain);
-		} catch {
-			return undefined;
-		}
+		return environmentsUnread(chain) === undefined ? waitingEnvironments(chain) : undefined;
 	}
 
 	/** The facts behind a delete approval's sentences, for its reserve and for the call that uses it. */
@@ -5238,13 +5249,13 @@ export class ScrubService implements ScrubVerbs {
 		item: string,
 		context: ScrubAudit
 	): Partial<Said> {
-		const said = this.deleteSaid(npm, pulls, chain);
-		if (said.waits === undefined)
-			throw new ScrubRefusal(
-				`${item}the snapshot's environments can't be read. Take settings_snapshot again, then reserve again. Nothing was reserved.`,
-				{ scrub: context }
-			);
-		return said;
+		const why = chain && environmentsUnread(chain);
+		if (chain && why !== undefined) {
+			// A retake is refused once a delete was sent.
+			const way = chain.delete.attempted === null ? ". Take settings_snapshot again, then reserve again" : retireWay(chain);
+			throw new ScrubRefusal(`${item}${why}${way}. Nothing was reserved.`, { scrub: context });
+		}
+		return this.deleteSaid(npm, pulls, chain);
 	}
 
 	/** A further session's text and facts, for its reserve and for the open that uses it. */
