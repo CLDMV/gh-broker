@@ -72,6 +72,7 @@ import {
 	strandedChain,
 	withoutDeleteApprovals,
 	grantLive,
+	hashToken,
 	sessionIsLive,
 	sessionLiveUntil,
 	uncheckedNote,
@@ -1956,6 +1957,8 @@ async function handOverCommand(rest: string[], config: ConfigLayer, d: ScrubDeps
 		throw new Error(
 			"--key takes the SHA-256 of the new key, 64 lowercase hex digits, never the key. Nothing was changed. If it was the key, it is now in the shell's history and sudo's log: make a new one."
 		);
+	if (hash === hashToken(""))
+		throw new Error("This is the hash of an empty key: the file is empty. Make the key again. Nothing was changed.");
 	if (!d.interactive()) throw new Error("hand-over asks before it saves, so it needs a terminal. Nothing was changed.");
 	const look = () => lookAtHandOver(config, d, target, agent, hash);
 	for (;;) {

@@ -444,6 +444,9 @@ describe("hand-over", () => {
 		const home = dirname(h.statePath);
 		execFileSync("bash", ["-c", recipe], { env: { ...process.env, HOME: home } });
 		const key = readFileSync(join(home, ".scrub-key"), "utf8");
+		// A second run fails and leaves the key there is.
+		expect(() => execFileSync("bash", ["-c", recipe], { env: { ...process.env, HOME: home }, stdio: "pipe" })).toThrow();
+		expect(readFileSync(join(home, ".scrub-key"), "utf8")).toBe(key);
 		const before = bytes(h);
 		const r = root(h);
 		const err: Error = await r.over("scrub-1", "agent-b", key).then(
@@ -469,6 +472,15 @@ describe("hand-over", () => {
 			{ at: iso(T0 + 60_000), from: "repo", to: "agent-b" },
 			{ at: iso(T0 + 60_000), from: "agent-c", to: "agent-b" }
 		]);
+	});
+
+	it("is refused for the hash of an empty key", async () => {
+		const h = harness();
+		const before = bytes(h);
+		await expect(root(h).over("scrub-1", "agent-b", hashToken(""))).rejects.toThrow(
+			"This is the hash of an empty key: the file is empty. Make the key again. Nothing was changed."
+		);
+		expect(bytes(h)).toBe(before);
 	});
 
 	it("is refused when the version of the running broker can't be read", async () => {
