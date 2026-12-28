@@ -23,6 +23,7 @@ import * as reservations from "../src/scrub/reservations.ts";
 import { parseScrubConfig } from "../src/core/config.ts";
 import { parseGhcrConfig } from "../src/core/verbs/ghcr/config.ts";
 import { scrubGithub } from "../src/scrub/github.ts";
+import * as destruction from "../src/core/verbs/scrub/destruction.ts";
 import { chainFixture, cleanHarnessDirs, harness, iso, READ_SET, T0 } from "./scrub-batch-harness.mjs";
 
 afterAll(() => cleanHarnessDirs());
@@ -80,6 +81,41 @@ describe("what a reserve asks the packages reader for (#390)", () => {
 		expect(second.lists).toBeInstanceOf(Map);
 		expect(second.lists).toBe(first.lists);
 		expect(second).not.toBe(first);
+	});
+
+	it("an approve reads each owner's lists once for all its repos, and no file", async () => {
+		const h = harness({ chains: [] });
+		(h.github.identity as Mock).mockImplementation(async (fullName: string) => ({
+			id: fullName === "example-org/repo" ? 11 : 12,
+			fullName
+		}));
+		const budgets = { "issue.write": 1 };
+		const reserved = (await h.call({
+			...RESERVE,
+			kind: "batch",
+			step: "open",
+			items: [
+				{ owner: "example-org", repo: "repo", budgets },
+				{ owner: "example-org", repo: "clean", budgets }
+			]
+		})) as { reservationId: string };
+		const mock = h.github.destructionSet as Mock;
+		const before = mock.mock.calls.length;
+		await h.call({
+			action: "batch_approve",
+			reservationId: reserved.reservationId,
+			otp: "123456",
+			session: "sess-1",
+			scrubToken: "tok-1"
+		});
+		const [first, second] = mock.mock.calls.slice(before).map((call) => call[2] as { lists: unknown });
+		expect(first).toMatchObject({ repos: 2, files: false, names: [] });
+		expect(second?.lists).toBe(first?.lists);
+	});
+
+	it("an agent's name found at the open stays the agent's", () => {
+		const found = linked([pkg(1, { type: "maven", name: "com.example.lib" })], [agents]);
+		expect((destruction as any).recordedNames?.(found)).toEqual([agents]);
 	});
 });
 

@@ -392,15 +392,32 @@ describe("a look by name", () => {
 	});
 
 	const WRONG = ["..", ".", "a/../b", "a//b", "%2e%2e", "a\nb", "a".repeat(256)];
-	it.each(TYPES)("sends no wrong %s name, and says that there was one", async (type) => {
+	it.each(TYPES)("sends no wrong %s name, and shows each one recorded at the open", async (type) => {
 		const l = look(
-			WRONG.map((name) => own(type, name)),
+			WRONG.map((name) => ({ type, name, from: { by: "broker", source: "open" } })),
 			{}
 		);
 		const got = await l.read();
 		expect(l.asked()).toEqual([]);
 		expect(got.looked).toEqual([]);
-		expect(got.gaps).toEqual([`a name of the broker's own that can't be looked up (${type})`]);
+		expect(got.gaps).toHaveLength(WRONG.length);
+		expect(got.gaps[0]).toBe(`a name of the broker's own that can't be looked up (${type} "..")`);
+	});
+
+	it("says nothing about a repo's own name that no image can have", async () => {
+		const l = look([own("container", ".github")], {});
+		expect(await l.read()).toEqual({ known: true, items: [], looked: [] });
+		expect(l.asked()).toEqual([]);
+	});
+
+	it("finds a listed package whose name couldn't be sent, without a gap", async () => {
+		const l = look([{ type: "npm", name: "Old.Name ", from: { by: "broker", source: "open" } }], {
+			rows: { npm: [row(1, "npm", { name: "Old.Name " })] }
+		});
+		const got = await l.read();
+		expect(got.gaps).toBeUndefined();
+		expect(got.items).toHaveLength(1);
+		expect(l.asked()).toEqual([]);
 	});
 
 	it("reads each list once for several repos of one owner", async () => {
