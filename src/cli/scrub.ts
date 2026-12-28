@@ -1175,7 +1175,9 @@ export async function lockClearCommand(rest: string[], config: ConfigLayer, d: S
 		throw new Error((scrub ? `scrub ${scrubId} holds no lock on holding` : `no scrub "${scrubId}" in the scrub store`) + on);
 	}
 	const passed = records(true).map((r) => `passed over the record of an ended chain, as holding has no issue: ${r}`);
+	let saved = false;
 	if (scrub && reading.status === "ok" && (scrub.holdingLock || passed.length > 0)) {
+		saved = true;
 		const lock = scrub.holdingLock;
 		const cleared = lock ? [`scrub ${scrubId}: the abandoned holding lock (acquired ${lock.acquiredAt}) was cleared by root`] : [];
 		saveWithLine(
@@ -1206,6 +1208,8 @@ export async function lockClearCommand(rest: string[], config: ConfigLayer, d: S
 			`The state does not hold this lock. The marker names user ${marker.content.user ?? "unknown"}, acquired ${marker.content.acquiredAt ?? "at an unknown time"}, repos: ${repos}. Deleting it is right only if no other broker runs this scrub; this command can't check that.`
 		);
 	}
+	// With nothing to save, no save has looked for a call.
+	if (!saved) lockedState(path, ROOT_WAIT, () => requireNoRunningCall(path), rootRefused(path));
 	try {
 		await d.holdingMarkerDelete(marker.sha);
 	} catch (err) {
@@ -1494,7 +1498,7 @@ function saveWithLine(
 	const queued = added.length === 0 ? state : { ...state, manual: [...(state.manual ?? []), ...added] };
 	// The look and the save are under one hold of the lock: a call makes its mark under it, so none begins between them.
 	const save = (): void => {
-		requireNoRunningCall(path, { absentPasses: true });
+		requireNoRunningCall(path);
 		d.writeStore(path, queued, seen);
 	};
 	lockedState(path, ROOT_WAIT, save, rootRefused(path));
@@ -1688,7 +1692,7 @@ const rootRefused =
 /** Moves the old file aside and writes the new state under one lock. Returns where the old one went. */
 const swapState = (d: ScrubDeps, path: string, state: ScrubState, seen: string, now: number): string | undefined => {
 	const swap = (): string | undefined => {
-		requireNoRunningCall(path, { absentPasses: true });
+		requireNoRunningCall(path);
 		const replaced = replaceStore(d, path, seen, now);
 		writeReplaced(d, path, state, replaced);
 		return replaced.aside;
@@ -1884,23 +1888,24 @@ function scrubAt(state: ScrubState, target: string): ScrubState["scrubs"][string
 	return found;
 }
 
-/** Whether a call of the broker is running: what runs, or why that can't be told. `absent` says the folder of marks was
- * never made: a current broker runs no call then, as it refuses one whose mark it can't make. */
-function callRunning(path: string): { running: string } | { unread: unknown; absent: boolean } | undefined {
+/** Whether a call of the broker is running: what runs, or why that can't be told. */
+function callRunning(path: string): { running: string } | { unread: unknown } | undefined {
 	try {
 		const marks = runningCalls(path);
 		if (marks.length === 0) return undefined;
 		return { running: marks.map((m) => `${shellQuote(m.file)}, process ${m.holder ?? "unknown"}`).join("; ") };
 	} catch (err) {
-		return { unread: err, absent: errnoCode(err) === "ENOENT" };
+		// No folder, no call: a current broker makes it at start, and refuses a call whose mark fails. An older broker makes
+		// none: hand-over refuses that one by its version, and the other commands don't see its calls, as before the marks.
+		return errnoCode(err) === "ENOENT" ? undefined : { unread: err };
 	}
 }
 
 /** A running call's answer would find another state than the one it started on, so there must be none, and that must
- * be known. `absentPasses` takes a folder of marks that was never made for none. */
-function requireNoRunningCall(path: string, { absentPasses = false } = {}): void {
+ * be known. */
+function requireNoRunningCall(path: string): void {
 	const call = callRunning(path);
-	if (!call || (absentPasses && "absent" in call && call.absent)) return;
+	if (!call) return;
 	if ("unread" in call)
 		throw new Error(
 			`the marks of running calls can't be read (${errMessage(call.unread)}). Restart the broker, then run this again. Nothing was changed.`,
@@ -2087,9 +2092,7 @@ function status(rest: string[], config: ConfigLayer, d: ScrubDeps): number {
 	const again = "Look again when it is done; if it hangs, restart the broker.";
 	const call = callRunning(path);
 	if (call && "running" in call) wait = `A call is running. ${again}`;
-	// A folder that was never made has no marks either: only a state with something in it needs them.
-	else if (call && reading.status === "ok")
-		wait = `A call may be running. ${again} Whether one is can't be told (${errMessage(call.unread)}).`;
+	else if (call) wait = `A call may be running. ${again} Whether one is can't be told (${errMessage(call.unread)}).`;
 	const { state } = reading;
 	const now = effectiveNow(state, d.now());
 	const chains = Object.values(state.scrubs).flatMap((scrub) => scrub.chains);

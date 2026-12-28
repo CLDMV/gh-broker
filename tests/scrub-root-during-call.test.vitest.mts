@@ -14,8 +14,9 @@
  */
 
 /**
- * Root's commands that save the scrub's state, and lock-clear before it deletes the marker, refuse while a call of the broker runs (#558): the call's answer would
- * have nowhere to go, or land in a state without its record. The rows make the folder of marks themselves.
+ * Root's commands that save the scrub's state, and lock-clear before it deletes the marker, refuse while a call of the
+ * broker runs (#558): the call's answer would have nowhere to go, or land in a state without its record. The rows make
+ * the folder of marks themselves.
  */
 
 import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from "vitest";
