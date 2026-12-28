@@ -26,6 +26,8 @@ import { couldBeFrom, sourcePlace, theTransferred, type ListedIssue, type ScrubG
 import { errMessage } from "./narrow.ts";
 import {
 	issuesInHolding,
+	issueList,
+	landedDebts,
 	mayBeOf,
 	heldAt,
 	pendingAt,
@@ -778,12 +780,21 @@ export function recordArrival(chain: ChainRecord, arrival: Arrival, { at, end = 
 			...landedAs(only)
 		};
 	const ends = end && !Object.values(movedOut).some((m) => m.resolution === "in-holding");
-	const back = { ...without, movedOut, claim, retry };
+	const debts = landedDebts(
+		without,
+		entries.map(([, r]) => r.originalNumber),
+		arrival.nodes.map((n) => n.number)
+	);
+	const untold =
+		debts.untold.length === 0
+			? ""
+			: `. The broker had unlocked ${issueList(debts.untold)} and can't tell which number that is now: lock by hand`;
+	const back = { ...debts.chain, movedOut, claim, retry };
 	return {
 		chain: ends ? endChainAt(back, "aborted", at) : back,
 		line:
-			arrival.nodes.length === 1
+			(arrival.nodes.length === 1
 				? `issue ${was} returned as ${now} (references to ${was} break)`
-				: `issues back: ${was}, now among ${now}; which is which can't be told (references to ${was} break)`
+				: `issues back: ${was}, now among ${now}; which is which can't be told (references to ${was} break)`) + untold
 	};
 }

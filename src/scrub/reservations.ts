@@ -27,6 +27,7 @@ import { SCRUB_DEFAULTS } from "../core/config.ts";
 import { PACKAGE_NAME_MAX } from "../core/verbs/npm-registry.ts";
 import { immutableTagsText } from "../core/verbs/scrub/repo-id.ts";
 import type {
+	IssueLock,
 	BatchGrantRecord,
 	BatchRevocation,
 	ChainRecord,
@@ -177,6 +178,108 @@ export function retireWay(chain: ChainRecord, lead = "To go on"): string {
 	return `. ${lead}, retire the chain: sudo gh-broker scrub retire ${shellQuote(chain.oldName)} (it lists what stays behind, gives the --strand number and prints the steps by hand)`;
 }
 
+/** The lock an issue is to carry: the one the broker took off, or else the one the snapshot saw. */
+export function lockOf(chain: ChainRecord, number: number): IssueLock | undefined {
+	const owed = chain.unlocked?.[String(number)];
+	if (owed) return { reason: owed.reason };
+	const seen = chain.snapshot?.issueState[String(number)];
+	return seen?.locked ? { reason: seen.activeLockReason } : undefined;
+}
+
+/**
+ * The chain before issue `number` is moved: `seen` is the lock read on it just now, which is the newest word. An
+ * issue with none that the broker already owes one keeps it, also under the new number of one that came back.
+ */
+export function owing(chain: ChainRecord, number: number, seen: IssueLock | undefined): ChainRecord {
+	const debts = { ...chain.unlocked };
+	const earlier = Object.keys(debts).find((key) => debts[key]?.number === number);
+	const owed = seen ?? debts[String(number)] ?? (earlier === undefined ? undefined : debts[earlier]);
+	if (!owed) return chain;
+	if (earlier !== undefined) delete debts[earlier];
+	debts[String(number)] = { reason: owed.reason };
+	return { ...chain, unlocked: debts };
+}
+
+/** The chain with nothing owed for issue `number`. */
+export function paid(chain: ChainRecord, number: number): ChainRecord {
+	const { unlocked, ...rest } = chain;
+	const debts = { ...unlocked };
+	delete debts[String(number)];
+	return Object.keys(debts).length > 0 ? { ...rest, unlocked: debts } : rest;
+}
+
+/**
+ * Where the lock the broker took off issue `number` is to be put back now, or undefined: nothing is owed, the issue
+ * is in holding or being moved, or it can't be told where it is. A rebuilt copy is due only with `rebuilt`: it is
+ * still to be written to.
+ */
+export function lockDue(
+	chain: ChainRecord,
+	number: number,
+	{ rebuilt = false } = {}
+): ({ repo: string; number: number } & IssueLock) | undefined {
+	const owed = chain.unlocked?.[String(number)];
+	if (!owed) return undefined;
+	const records = Object.values(chain.movedOut).filter((m) => m.originalNumber === number);
+	if (records.some((m) => m.resolution === "in-holding")) return undefined;
+	const [record] = records;
+	const due = (at: number | undefined) => (at === undefined ? undefined : { repo: chain.oldName, number: at, reason: owed.reason });
+	// With no record it never left, and with `returned` it is back: both in the original, which a delete ends.
+	if (!record || record.resolution === "returned") return chain.delete.confirmed === null ? due(record ? owed.number : number) : undefined;
+	if (record.resolution === "transferred-back") return due(record.landedNumber);
+	return rebuilt ? due(record.landedNumber) : undefined;
+}
+
+/**
+ * The chain's debts with the numbers that returned issues landed on. Which of several is which can't be told, so
+ * they get numbers only when all are owed the same lock; `untold` names those that get none.
+ */
+export function landedDebts(
+	chain: ChainRecord,
+	originals: readonly number[],
+	numbers: readonly number[]
+): { chain: ChainRecord; untold: number[] } {
+	const owed = originals.filter((n) => chain.unlocked?.[String(n)] !== undefined);
+	if (owed.length === 0) return { chain, untold: [] };
+	const reasons = new Set(originals.map((n) => chain.unlocked?.[String(n)]?.reason));
+	if (originals.length !== numbers.length || reasons.size !== 1) return { chain, untold: owed };
+	const debts = { ...chain.unlocked };
+	const landed = [...numbers].sort((a, b) => a - b);
+	for (const [i, n] of [...originals].sort((a, b) => a - b).entries()) {
+		const debt = debts[String(n)];
+		const at = landed[i];
+		if (debt && at !== undefined) debts[String(n)] = { reason: debt.reason, number: at };
+	}
+	return { chain: { ...chain, unlocked: debts }, untold: [] };
+}
+
+/** The writes a session needs to unlock and lock again the issues the snapshot saw locked. */
+export function lockWrites(chain: ChainRecord | undefined): number {
+	return 2 * snapshotLocked(chain).length;
+}
+
+/** The numbers of the issues the snapshot saw locked. */
+function snapshotLocked(chain: ChainRecord | undefined): number[] {
+	return Object.entries(chain?.snapshot?.issueState ?? {}).flatMap(([number, seen]) => (seen.locked ? [Number(number)] : []));
+}
+
+/** Issue numbers as a list, in order. */
+export const issueList = (numbers: readonly number[]): string =>
+	[...numbers]
+		.sort((a, b) => a - b)
+		.map((n) => `#${n}`)
+		.join(", ");
+
+/** What a delete's approval says about locked issues. */
+function lockNotice(chain: ChainRecord): string[] {
+	const numbers = [...new Set([...snapshotLocked(chain), ...Object.keys(chain.unlocked ?? {}).map(Number)])];
+	if (numbers.length === 0) return [];
+	const one = numbers.length === 1;
+	return [
+		`Locked issue${one ? "" : "s"} ${issueList(numbers)} ${one ? "is unlocked for its move" : "are unlocked for their moves"} and locked again. The lock then shows the broker as its author and the new time.`
+	];
+}
+
 /** What root recorded about the chain's issues, one line each, with when. */
 export function rootRecords({ lost, confirmed }: Pick<ChainRecord, "lost" | "confirmed">): Array<{ at: string; line: string }> {
 	return [
@@ -198,7 +301,7 @@ export function uncheckedNote(unchecked: readonly string[]): string {
 
 /** The records a delete of the chain's repo is shown with; no other step shows them. */
 export function recordedForDelete(step: string, chain: ChainRecord | undefined): string[] {
-	return step === "delete" && chain ? rootRecords(chain).map((r) => r.line) : [];
+	return step === "delete" && chain ? [...rootRecords(chain).map((r) => r.line), ...lockNotice(chain)] : [];
 }
 
 /** A claim older than this is stale: its holder is dead. An in-flight call is bounded by the seam's request timeouts
@@ -374,9 +477,11 @@ export function sessionLengthSeconds(
 	remainingReservations: number,
 	share: number,
 	limits: ScrubLimits,
-	notices = 0
+	notices = 0,
+	// Writes no budget counts.
+	unbudgeted = 0
 ): number {
-	const sum = plannedWrites(budgets, notices);
+	const sum = plannedWrites(budgets, notices) + unbudgeted;
 	const pacingSeconds = sum * limits.pacingSeconds;
 	// A share of zero cannot happen (the cap and the live count are positive), but divide
 	// defensively: no cap constraint at all.
