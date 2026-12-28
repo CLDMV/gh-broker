@@ -898,6 +898,8 @@ export function batchResultLines(args: {
 	/** scrub.batchGrantSeconds: the grant window the approved code buys. */
 	grantSeconds: number;
 	perItem: (index: number) => string;
+	/** Said before the repo lines. */
+	before?: string[];
 	/** Lines under a repo's own line. */
 	under?: (index: number) => string[];
 	/** Said once, after the repo lines. */
@@ -922,6 +924,7 @@ export function batchResultLines(args: {
 	];
 	if (args.step === "open") lines.push("point of no return: the first issue transfer out. Abort renumbers returned issues.");
 	if (args.step === "delete") lines.push("Each delete still runs only once that repo's scrub has reached moved-out with zero issues.");
+	lines.push(...(args.before ?? []));
 	args.items.forEach((item, i) => lines.push(`${i + 1}. ${item.name} (id ${item.id})${args.perItem(i)}`, ...(args.under?.(i) ?? [])));
 	lines.push(...(args.common ?? []).map(escapeText));
 	if (args.step === "delete") lines.push(ROOT_ONLY);
@@ -1194,6 +1197,10 @@ export function reserveResult(input: {
 	blocks?: Blocks[] | undefined;
 	/** A batch's lines for all its repos. */
 	common?: string[] | undefined;
+	/** A batch's lines before its repos. */
+	before?: string[] | undefined;
+	/** For the agent: the question about what nobody asked the owner. */
+	ask?: string | undefined;
 	/** The names the text only counts, for the detail. */
 	comesBack?: unknown;
 }): { summary: string[]; detail: Record<string, unknown> } {
@@ -1203,7 +1210,8 @@ export function reserveResult(input: {
 		kind: reservation.kind,
 		reservation: { id: reservation.id, createdAt: reservation.createdAt, expiresAt: reservation.expiresAt },
 		session: reservation.session,
-		...(input.comesBack ? { comesBack: input.comesBack } : {})
+		...(input.comesBack ? { comesBack: input.comesBack } : {}),
+		...(input.ask ? { ask: input.ask } : {})
 	};
 	if (reservation.kind === "batch") {
 		// The batch reserve result (§3c): the step, the count and the instruction first,
@@ -1241,6 +1249,7 @@ export function reserveResult(input: {
 			perItem,
 			under: (i) => blocks[i] ?? [],
 			...(input.common ? { common: input.common } : {}),
+			...(input.before ? { before: input.before } : {}),
 			notes: [
 				...(reservation.step === "delete" && marked.length > 0
 					? [discussionsLine(marked.every((m) => m === "off") ? "off" : "unknown")]
@@ -1251,7 +1260,7 @@ export function reserveResult(input: {
 		detail.step = reservation.step;
 		detail.scrubId = reservation.scrubId;
 		// An npm_ack item's destruction set is an unread placeholder: it is not returned.
-		const shown = items.map(({ said: ___said, ...rest }) => rest);
+		const shown = items.map(({ said: ___said, switches: ___switches, ...rest }) => rest);
 		detail.items = reservation.step === "npm_ack" ? shown.map(({ destructionSet: ___unread, ...rest }) => rest) : shown;
 		return { summary, detail };
 	}

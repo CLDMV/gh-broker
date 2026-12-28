@@ -13,158 +13,170 @@
  *
  */
 
-/** What is kept of the owner's answers about the settings GitHub shows nobody, and how an approval says it. */
+/** What is kept of the owner's answers about the settings GitHub shows to no program, and how an approval says it. */
 
-import { askText, switchPlace, switchesFor, SWITCHES, type Answers, type Switch } from "../core/verbs/scrub/switches.ts";
-import { escapeText } from "../core/escape-text.ts";
+import { askText, switchPlace, switchesFor, SWITCHES, type Answers, type AskedRepo, type Switch } from "../core/verbs/scrub/switches.ts";
 import { INVENTORY } from "./inventory.ts";
 import { pacificDay } from "./reservations.ts";
 
-/** One repo's answers as a reservation and a grant item carry them. */
-export interface SwitchAnswers extends Required<Answers> {
-	/** The names this repo is asked about. */
-	ask: string[];
+/** One repo's answers, resolved at its reserve, as the chain keeps them. A name in none of them was never asked. */
+export interface ChainSwitches {
+	used: Record<string, { value: string }>;
+	here: string[];
+	unsure: string[];
+	/** When the owner said "in no repo of mine". */
+	unused: Record<string, string>;
+}
+/** As a reservation and a grant item carry them, with what saving the owner's memory needs. */
+export interface SwitchAnswers extends ChainSwitches {
+	/** The names this call said "unused" of. */
+	said: string[];
 	/** GitHub's id of the owner, when it gave one. */
 	owner?: number;
 }
-/** What a chain keeps of them. */
-export interface ChainSwitches {
-	used: Record<string, string>;
-	unsure: string[];
-	unasked: string[];
-}
 /** Per owner id, the switches the owner said aren't in use: when, and to which version of the question. */
 export type OwnerSwitches = Record<string, Record<string, { at: string; version: number }>>;
-
-export function switchAnswers(given: Answers, repo: { private?: boolean; ownerId?: number }): SwitchAnswers {
-	return {
-		used: { ...given.used },
-		unused: [...(given.unused ?? [])],
-		unsure: [...(given.unsure ?? [])],
-		ask: switchesFor(repo.private).map((s) => s.name),
-		...(repo.ownerId === undefined ? {} : { owner: repo.ownerId })
-	};
+/** One repo as an approval speaks of it. */
+export interface About {
+	repo: string;
+	ask: Switch[];
+	answers: SwitchAnswers;
 }
 
-export type Spoken = { is: "used"; value: string } | { is: "unused"; at: string } | { is: "unsure" } | { is: "unasked" };
-
-/** What stands for one switch of one repo: its own answer first, then what the owner said before. Any doubt is
- * `unasked`. */
-export function spokenFor(s: Switch, owners: OwnerSwitches, answers: SwitchAnswers, now: string): Spoken {
-	const value = answers.used[s.name];
-	if (value !== undefined) return { is: "used", value };
-	if (answers.unsure.includes(s.name)) return { is: "unsure" };
-	if (answers.unused.includes(s.name)) return { is: "unused", at: now };
-	const said = owners[String(answers.owner)]?.[s.name];
-	return said && said.version === s.version ? { is: "unused", at: said.at } : { is: "unasked" };
-}
-
-/** The owners' answers after these repos': "not in use" is kept, and "in use" ends it. */
-export function keptOwners(owners: OwnerSwitches, repos: readonly SwitchAnswers[], at: string): OwnerSwitches {
+/** The owners' memory after these repos: "unused" is kept, and "in use" and "not sure" end it. */
+export function keptOwners(
+	owners: OwnerSwitches,
+	repos: ReadonlyArray<Pick<SwitchAnswers, "owner" | "said" | "used" | "unsure">>,
+	at: string
+): OwnerSwitches {
 	const out: OwnerSwitches = { ...owners };
-	for (const { owner, unused } of repos) {
+	for (const { owner, said } of repos) {
 		if (owner === undefined) continue;
-		const said = Object.fromEntries(SWITCHES.filter((s) => unused.includes(s.name)).map((s) => [s.name, { at, version: s.version }]));
-		out[String(owner)] = { ...out[String(owner)], ...said };
+		const kept = SWITCHES.filter((s) => said.includes(s.name)).map((s) => [s.name, { at, version: s.version }]);
+		out[String(owner)] = { ...out[String(owner)], ...Object.fromEntries(kept) };
 	}
-	for (const { owner, used } of repos) {
+	for (const { owner, used, unsure } of repos) {
 		if (owner === undefined) continue;
-		out[String(owner)] = Object.fromEntries(Object.entries(out[String(owner)] ?? {}).filter(([name]) => !Object.hasOwn(used, name)));
+		const left = Object.entries(out[String(owner)] ?? {}).filter(([name]) => !Object.hasOwn(used, name) && !unsure.includes(name));
+		out[String(owner)] = Object.fromEntries(left);
 	}
 	return out;
 }
 
-/** The switches of a repo that nobody answered. */
-export const unaskedOf = (owners: OwnerSwitches, answers: SwitchAnswers, now: string): Switch[] =>
-	SWITCHES.filter((s) => answers.ask.includes(s.name) && spokenFor(s, owners, answers, now).is === "unasked");
+/** What stands for each repo of one reserve: its own answers, and what the owner said before or says for another of
+ * them. Worked out here once; any doubt leaves a switch out, as never asked. */
+export function resolveSwitches(
+	owners: OwnerSwitches,
+	repos: ReadonlyArray<{ repo: string; given: Answers; identity: AskedRepo & { ownerId?: number } }>,
+	now: number
+): About[] {
+	const at = new Date(now).toISOString();
+	const own = repos.map(({ repo, given, identity }) => ({
+		repo,
+		ask: switchesFor(identity),
+		answers: {
+			used: Object.fromEntries(Object.entries(given.used ?? {}).map(([name, value]) => [name, { value }])),
+			here: [...(given.here ?? [])],
+			unsure: [...(given.unsure ?? [])],
+			said: [...(given.unused ?? [])],
+			...(identity.ownerId === undefined ? {} : { owner: identity.ownerId })
+		}
+	}));
+	const mine = own.map((r) => r.answers);
+	const after = keptOwners(owners, mine, at);
+	return own.map(({ repo, ask, answers }) => {
+		const unused: Record<string, string> = {};
+		for (const s of SWITCHES) {
+			if (Object.hasOwn(answers.used, s.name) || answers.here.includes(s.name) || answers.unsure.includes(s.name)) continue;
+			const before = after[String(answers.owner)]?.[s.name];
+			if (answers.said.includes(s.name)) unused[s.name] = at;
+			else if (ask.includes(s) && before?.version === s.version) unused[s.name] = before.at;
+		}
+		return { repo, ask, answers: { ...answers, unused } };
+	});
+}
 
-export const chainSwitches = (owners: OwnerSwitches, answers: SwitchAnswers, now: string): ChainSwitches => ({
-	used: { ...answers.used },
-	unsure: [...answers.unsure],
-	unasked: unaskedOf(owners, answers, now).map((s) => s.name)
+export const keptChain = (answers: SwitchAnswers | undefined): ChainSwitches => ({
+	used: { ...answers?.used },
+	here: [...(answers?.here ?? [])],
+	unsure: [...(answers?.unsure ?? [])],
+	unused: { ...answers?.unused }
 });
 
-/** A batch's answers can't say "in use" for one repo and "not in use" for the whole owner. */
-export function switchClash(repos: ReadonlyArray<{ repo: string; answers: SwitchAnswers }>): string | undefined {
+const answered = ({ used, here, unsure, unused }: ChainSwitches): string[] => [...Object.keys({ ...used, ...unused }), ...here, ...unsure];
+const unasked = ({ ask, answers }: About): Switch[] => ask.filter((s) => !answered(answers).includes(s.name));
+/** The names an approval's block speaks of, which its list so leaves out. */
+export const toldNames = ({ ask, answers }: About): string[] => [...ask.map((s) => s.name), ...answered(answers)];
+const ownerOf = (repo: string): string => repo.split("/")[0] ?? "";
+
+/** A batch's answers can't say "in use" or "not sure" for one repo and "no" for the whole owner. */
+export function switchClash(repos: readonly About[]): string | undefined {
 	for (const a of repos)
 		for (const b of repos) {
-			const [owner = ""] = a.repo.split("/");
-			const same = owner.toLowerCase() === (b.repo.split("/")[0] ?? "").toLowerCase();
-			const name = same && a.answers.unused.find((n) => Object.hasOwn(b.answers.used, n));
-			if (name) return `"switches" says ${name} is in use in ${b.repo}, and "unused" at ${a.repo} says no repo of ${owner} uses it.`;
+			if (ownerOf(a.repo).toLowerCase() !== ownerOf(b.repo).toLowerCase()) continue;
+			const name = a.answers.said.find((n) => Object.hasOwn(b.answers.used, n) || b.answers.unsure.includes(n));
+			if (name)
+				return `"switches" says ${name} is ${Object.hasOwn(b.answers.used, name) ? "in use" : "not sure"} in ${b.repo}, and "unused" at ${a.repo} says no repo of ${ownerOf(a.repo)} uses it.`;
 		}
 	return undefined;
 }
 
-const HEADING = "SETTINGS GITHUB SHOWS NOBODY. What you said; the broker can't check it.";
+export const SWITCH_TITLE = "SETTINGS GITHUB SHOWS TO NO PROGRAM. What you said; the broker can't check it.";
 const CLOSING = "If something here is wrong, don't give the code. Tell the agent.";
 const label = (s: Switch): string => INVENTORY.find((entry) => entry.id === s.entry)?.label ?? s.name;
+const labels = (switches: readonly Switch[]): string => switches.map(label).join(", ");
 
-/** The approval's lines about the switches: per repo what is its own, and once for them all the rest. */
-export function switchLines(
-	owners: OwnerSwitches,
-	repos: ReadonlyArray<{ repo: string; answers: SwitchAnswers }>,
-	now: number
-): { under: string[][]; unused: string[] } {
-	const at = new Date(now).toISOString();
-	const after = keptOwners(
-		owners,
-		repos.map((r) => r.answers),
-		at
-	);
-	const unused = new Map<string, Set<string>>();
-	const under = repos.map(({ repo, answers }) => {
-		const [owner = ""] = repo.split("/");
+/** The approval's lines about the switches: per repo what is its own, and once for them all what holds for an owner. */
+export function switchLines(repos: readonly About[]): { under: string[][]; every: string[] } {
+	const every = new Map<string, Set<Switch>>();
+	const under = repos.map((about) => {
+		const { repo, answers } = about;
 		const used: string[] = [];
 		const unsure: string[] = [];
-		const unasked: string[] = [];
 		for (const s of SWITCHES) {
-			const said = spokenFor(s, after, answers, at);
-			if (said.is === "used") used.push(`  ${label(s)}: "${escapeText(said.value)}"`, `  ${switchPlace(s, repo)}`);
-			else if (!answers.ask.includes(s.name)) continue;
-			else if (said.is === "unused") {
-				const head = `Not in use in any repo of ${owner}, as you said on ${pacificDay(Date.parse(said.at))}`;
-				unused.set(head, (unused.get(head) ?? new Set()).add(label(s)));
-			} else (said.is === "unsure" ? unsure : unasked).push(`  ${label(s)}: ${switchPlace(s, repo)}`);
+			const value = answers.used[s.name]?.value;
+			const since = answers.unused[s.name];
+			if (value !== undefined) used.push(`  ${label(s)}: "${value}"`, `  ${switchPlace(s, repo)}`);
+			else if (answers.unsure.includes(s.name)) unsure.push(`  ${label(s)}: ${switchPlace(s, repo)}`);
+			else if (since !== undefined) {
+				const head = `As in a new repo, in every repo of ${ownerOf(repo)}, as you said on ${pacificDay(Date.parse(since))}`;
+				every.set(head, (every.get(head) ?? new Set()).add(s));
+			}
 		}
+		const here = SWITCHES.filter((s) => answers.here.includes(s.name));
+		const open = unasked(about);
+		const links = [...new Set(open.map((s) => `https://github.com/${repo}/${s.page}`))];
 		return [
-			...(used.length > 0 ? ["In use here, to be put back by hand at the end:", ...used] : []),
+			...(used.length > 0 ? ["Different from a new repo here, to be put back by hand at the end:", ...used] : []),
 			...(unsure.length > 0 ? ["Not sure. Look now, or this may be lost:", ...unsure] : []),
-			...(unasked.length > 0 ? ["You weren't asked about these. If one is in use, it is lost:", ...unasked] : [])
+			...(here.length > 0 ? [`As in a new repo, here: ${labels(here)}`] : []),
+			...(open.length > 0
+				? [`You weren't asked about these. If one was changed, the change is lost: ${labels(open)} — ${links.join(" ")}`]
+				: [])
 		];
 	});
-	return { under, unused: [...unused].map(([head, labels]) => `${head}: ${[...labels].join(", ")}`) };
+	return { under, every: [...every].map(([head, switches]) => `${head}: ${labels([...switches])}`) };
 }
 
-/** One repo's block, and a batch's: the heading and the closing line stand once. */
-export const switchBlock = (lines: ReturnType<typeof switchLines>): string[] => [
-	HEADING,
-	...lines.unused,
-	...(lines.under[0] ?? []),
-	CLOSING
-];
-export const switchCommon = (lines: ReturnType<typeof switchLines>): string[] => [HEADING, ...lines.unused, CLOSING];
+export const switchBlock = (every: readonly string[], own: readonly string[] = []): string[] => [SWITCH_TITLE, ...every, ...own, CLOSING];
 
 /** What the reserve's answer tells the agent where a switch was never asked about, or undefined. */
-export function switchNote(
-	owners: OwnerSwitches,
-	repos: ReadonlyArray<{ repo: string; answers: SwitchAnswers }>,
-	now: number
-): string | undefined {
-	const at = new Date(now).toISOString();
-	const after = keptOwners(
-		owners,
-		repos.map((r) => r.answers),
-		at
-	);
-	const open = repos.flatMap(({ repo, answers }) => {
-		const switches = unaskedOf(after, answers, at);
-		return switches.length > 0 ? [{ repo, switches }] : [];
+export function switchNote(repos: readonly About[]): string | undefined {
+	const owners = new Map<string, { repos: string[]; open: Set<Switch> }>();
+	for (const about of repos) {
+		const open = unasked(about);
+		if (open.length === 0) continue;
+		const owner = owners.get(ownerOf(about.repo)) ?? { repos: [], open: new Set<Switch>() };
+		owners.set(ownerOf(about.repo), { repos: [...owner.repos, about.repo], open: new Set([...owner.open, ...open]) });
+	}
+	if (owners.size === 0) return undefined;
+	const count = new Set([...owners.values()].flatMap((o) => [...o.open])).size;
+	const questions = [...owners.values()].map(({ repos: named, open }) => {
+		const theirs = SWITCHES.filter((s) => open.has(s));
+		return askText(named, theirs);
 	});
-	if (open.length === 0) return undefined;
-	const count = new Set(open.flatMap((o) => o.switches)).size;
 	return [
 		`The owner wasn't asked about ${count} setting${count === 1 ? "" : "s"}. The reservation stands. To add the answers, cancel it, ask, and reserve again; the slot is free when this reservation would have expired, and a short wait after that.`,
-		...open.map((o) => askText(o.repo, o.switches))
+		...questions
 	].join("\n\n");
 }

@@ -388,6 +388,7 @@ export function sorted(sources: Sources): Record<Section, Line[]> {
 		onlyPrivate: []
 	};
 	for (const entry of INVENTORY) {
+		if (sources.asked?.includes(entry.id)) continue;
 		const only = entry.repo === "plan" ? undefined : entry.repo;
 		if (only && sources.private === (only === "public")) {
 			sections[only === "public" ? "onlyPublic" : "onlyPrivate"].push({ entry, found: undefined });
@@ -439,15 +440,14 @@ export interface How {
  * done or noted down before the code, or isn't read, stands first. */
 function shown(sources: Sources): Shown {
 	const s = sorted(sources);
-	const unasked = (lines: Line[]): Line[] => lines.filter(({ entry }) => !sources.asked?.includes(entry.id));
 	const hand = [...s.byHand, ...s.later];
 	return {
 		first: [...s.first.filter((line) => !isLook(line)), ...hand.filter(({ entry }) => entry.before), ...s.first.filter(isLook)],
 		lost: s.lost,
-		byHand: unasked(hand.filter(({ entry }) => !entry.before)),
-		unknown: unasked(s.unknown.filter(told)),
+		byHand: hand.filter(({ entry }) => !entry.before),
+		unknown: s.unknown.filter(told),
 		back: s.back,
-		none: unasked(s.none),
+		none: s.none,
 		onlyPublic: s.onlyPublic,
 		onlyPrivate: s.onlyPrivate
 	};

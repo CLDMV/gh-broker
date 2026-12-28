@@ -1036,14 +1036,11 @@ function readFields<T>(value: Record<string, unknown>, fields: Fields<T>, names?
 	return { read };
 }
 
-const isChainSwitches = (v: unknown): v is ChainSwitches => isObject(v) && isStringMap(v.used) && isTexts(v.unsure) && isTexts(v.unasked);
+const isUsed = (v: unknown): boolean => isObject(v) && Object.values(v).every((used) => isObject(used) && typeof used.value === "string");
+const isChainSwitches = (v: unknown): v is ChainSwitches =>
+	isObject(v) && isUsed(v.used) && isTexts(v.here) && isTexts(v.unsure) && isStringMap(v.unused);
 const isSwitchAnswers = (v: unknown): v is SwitchAnswers =>
-	isObject(v) &&
-	isStringMap(v.used) &&
-	isTexts(v.unused) &&
-	isTexts(v.unsure) &&
-	isTexts(v.ask) &&
-	(v.owner === undefined || isCount(v.owner));
+	isObject(v) && isChainSwitches(v) && isTexts(v.said) && (v.owner === undefined || isCount(v.owner));
 const isOwnerSwitches = (v: unknown): v is OwnerSwitches =>
 	isObject(v) &&
 	Object.values(v).every(
