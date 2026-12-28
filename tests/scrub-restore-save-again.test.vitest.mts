@@ -213,3 +213,27 @@ describe("Actions switched off again, or not, before the save", () => {
 		else if (save === "is refused twice") expect(said).toContain(`the restore ran on ${REPO} — this is not recorded: `);
 	});
 });
+
+describe("a grant whose secret is gone, when the result can't be recorded", () => {
+	it("says some were granted and others are gone", async () => {
+		let answered = false;
+		let left = 2;
+		const grantOrgSecretRepo = vi.fn(async (_org: string, _kind: string, name: string) => {
+			answered = true;
+			if (name === "ORG_VAR") throw Object.assign(new Error("Not Found"), { status: 404 });
+		});
+		const h = restoreHarness(scrubFixture([chain({ onboarding })]), { grantOrgSecretRepo });
+		const write = h.store.write.bind(h.store);
+		vi.spyOn(h.store, "write").mockImplementation((state, lines) => {
+			// The 404's line for manual.md is written with its own lines; only the record's saves are refused.
+			if (answered && lines === undefined && left > 0) {
+				left--;
+				writeScrubFile(h.statePath, h.readState(), OWNER);
+			}
+			write(state, lines);
+		});
+		await expect(h.call(actionArgs({ action: "secret_access" }))).rejects.toThrow(
+			`some org secrets and variables were granted to ${REPO}, others are gone — this is not recorded: `
+		);
+	});
+});
