@@ -24,11 +24,20 @@ const source = (file: string): string => readFileSync(join(process.cwd(), file),
 
 const LISTED = Object.entries(STOPS).flatMap(([fact, { entries }]) => entries.map((entry): [string, string] => [fact, entry]));
 
+/** The places that ask a fact twice (before and after a read, or on two paths); every other one asks it once. */
+const TWICE = [
+	...["gone at reserve", "gone at send", "changed at batch approve", "changed at send", "noChain at reserve", "phase at reserve"],
+	...["halted at reserve", "halted at batch approve", "halted at open reserve", "pcHalt at batch approve", "window at batch approve"],
+	...["repoKind at batch reserve", "repoKind at open reserve", "unsaid at batch approve", "unsaid at draw"]
+];
+
 describe("every listed stop is asked", () => {
 	const service = source("src/scrub/service.ts");
 
+	// Counted, so that taking out one of two calls is seen too.
 	it.each(LISTED)("%s at %s", (fact, entry) => {
-		expect(service).toMatch(new RegExp(`stopOf\\(\\s*"${fact}",\\s*"${entry}"\\s*\\)`));
+		const calls = service.match(new RegExp(`stopOf\\(\\s*"${fact}",\\s*"${entry}"\\s*\\)`, "g")) ?? [];
+		expect(calls).toHaveLength(TWICE.includes(`${fact} at ${entry}`) ? 2 : 1);
 	});
 
 	it("has a place for each fact", () => {
