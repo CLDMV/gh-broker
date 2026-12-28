@@ -469,16 +469,19 @@ describe("what a halted chain's refusals name", () => {
 		// The create and its description restore take two of the budget.
 		const two = chain().sessions.map((s) => ({ ...s, declared: { ...s.declared, create: 2 }, remaining: { ...s.remaining, create: 2 } }));
 		const h = restoreHarness(
-			scrubFixture([
-				chain({
-					sessions: two,
-					phase: "deleted",
-					newId: null,
-					movedOut: {},
-					delete: { attempted: AT, confirmed: AT },
-					create: { attempted: null, confirmed: null }
-				})
-			]),
+			{
+				...scrubFixture([
+					chain({
+						sessions: two,
+						phase: "deleted",
+						newId: null,
+						movedOut: {},
+						delete: { attempted: AT, confirmed: AT },
+						create: { attempted: null, confirmed: null }
+					})
+				]),
+				grants: []
+			},
 			{
 				identity: gone,
 				repoCreate: vi.fn(async () => ({ id: 42, fullName: REPO })),
