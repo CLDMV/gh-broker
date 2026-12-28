@@ -129,6 +129,18 @@ describe("the settings are saved with the snapshot", () => {
 });
 
 describe("the delete's reserve", () => {
+	it.each([
+		["no chain", []],
+		["a chain opened without its snapshot", [chainFixture({ phase: "open", snapshot: null, movedOut: {} })]]
+	])("of a batch refuses a repo that hasn't been read, with %s", async (_what, chains) => {
+		const h = harness({ chains });
+		const items = [{ owner: "example-org", repo: "repo" }];
+		await expect(h.call({ action: "reserve", kind: "batch", step: "delete", scrubId: "scrub-1", items, ...who })).rejects.toThrow(
+			"item 1: example-org/repo hasn't been read yet, so there is no list to approve. Open it and take settings_snapshot, then reserve its delete. Nothing was reserved."
+		);
+		expect(h.readState().reservation).toBeNull();
+	});
+
 	it("refuses a snapshot without saved settings and asks for a new one", async () => {
 		const h = setup();
 		forget(h);
