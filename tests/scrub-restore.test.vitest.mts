@@ -264,6 +264,7 @@ function githubMock(over: Partial<ScrubGithub> = {}): ScrubGithub {
 		createDeploymentBranchPolicy: vi.fn(async () => undefined),
 		setSelectedActions: vi.fn(async () => undefined),
 		setActionsPermissions: vi.fn(async () => undefined),
+		actionsEnabled: vi.fn(async () => false),
 		orgActionsPermissions: vi.fn(async () => ({ enabled: true, allowed_actions: "selected" })),
 		orgSecretRepoIds: vi.fn(async () => [11]),
 		setOrgSecretRepoIds: vi.fn(async () => undefined),

@@ -358,6 +358,8 @@ export interface ScrubGithub {
 	 * (PUT /orgs/{org}/teams/{team_slug}/repos/{owner}/{repo} — the permission comes from
 	 * the snapshot's ladder: pull/triage/push/maintain/admin). */
 	addTeam(org: string, slug: string, owner: string, repo: string, permission: string): Promise<void>;
+	/** Whether Actions is on for the repo (the route the snapshot reads); throws when the answer doesn't say. */
+	actionsEnabled(fullName: string): Promise<boolean>;
 	/** PATCH the repo's Actions permissions (settings_restore actions). */
 	/** PUT the repo's Actions permissions — the endpoint's body fields only:
 	 * https://docs.github.com/en/rest/actions/permissions#set-github-actions-permissions-for-a-repository */
@@ -986,6 +988,12 @@ export function scrubGithub(source: () => Octokit, holdingRepo: string, opts: { 
 				permission,
 				...withSignal(signal())
 			}).then(() => undefined);
+		},
+		actionsEnabled: async (fullName) => {
+			const { owner, repo } = split(fullName);
+			const res = await req(octokit(), "GET /repos/{owner}/{repo}/actions/permissions", { owner, repo, ...withSignal(signal()) });
+			if (typeof res.data.enabled !== "boolean") throw new Error(`the Actions setting of ${fullName} did not say whether it is on`);
+			return res.data.enabled;
 		},
 		setActionsPermissions: (fullName, patch) => {
 			const { owner, repo } = split(fullName);
