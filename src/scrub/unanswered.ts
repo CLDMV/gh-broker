@@ -22,6 +22,7 @@
 
 import { shellQuote } from "../shell-quote.ts";
 import type { ChainRecord } from "./types.ts";
+import { iso } from "./narrow.ts";
 
 /** How long a DELETE that is being retried may still be on its way. */
 const TEN_MINUTES_MS = 10 * 60_000;
@@ -121,6 +122,14 @@ export function afterConfirm(chain: ChainRecord, answered: boolean): ChainRecord
 	if (answered) return withoutOwnDelete(chain, chain.delete.attempted);
 	if (loneDelete(chain)) return { ...chain, deleteCleared: chain.delete.attempted ?? undefined };
 	return chain;
+}
+
+/** Whether a delete was sent for the chain and isn't recorded as confirmed. */
+export const awaitsConfirm = (chain: ChainRecord): boolean => chain.delete.attempted !== null && chain.delete.confirmed === null;
+
+/** The chain as saved when its delete is confirmed, at `now`. `answered` as for `afterConfirm`. */
+export function confirmDelete(chain: ChainRecord, now: number, answered: boolean): ChainRecord {
+	return afterConfirm({ ...chain, phase: "deleted", delete: { ...chain.delete, confirmed: iso(now) } }, answered);
 }
 
 /** The `manual.md` line for a repo that may still be deleted late: what happened, and where to restore it (GitHub keeps it 90 days). */

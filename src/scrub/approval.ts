@@ -160,6 +160,9 @@ export const changedNames = (still: Still): string[] => (still.is === "changed" 
 
 type Now<K extends keyof Facts> = { [P in K]: Facts[P] | { unread: Unread } };
 
+/** Whether two repo names differ; GitHub doesn't tell them apart by case. */
+export const otherName = (name: string, other: string): boolean => name.toLowerCase() !== other.toLowerCase();
+
 /** Compares the facts the caller has read with the approved ones. A change that was seen wins over an unknown field. */
 export function stillApproved<K extends keyof Facts>(approved: Approved, now: Now<K>): Still {
 	const changes: Change[] = [];
@@ -175,7 +178,7 @@ export function stillApproved<K extends keyof Facts>(approved: Approved, now: No
 		if (isUnread(live)) add("repo", [], ["repo"], live.unread);
 		else if (!live) add("repo", ["gone"]);
 		else {
-			const renamed = live.name !== undefined && repo.name !== undefined && live.name.toLowerCase() !== repo.name.toLowerCase();
+			const renamed = live.name !== undefined && repo.name !== undefined && otherName(live.name, repo.name);
 			// After a create the chain's new id is the live one, so a further session's caller judges the id.
 			add("repo", [...(renamed ? ["name"] : []), ...(approved.kind !== "further" && live.id !== repo.id ? ["id"] : [])]);
 		}
