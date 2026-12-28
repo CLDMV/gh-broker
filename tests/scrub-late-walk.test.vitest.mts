@@ -118,6 +118,34 @@ describe("37: issue_transfer_back after a released delete", () => {
 		expect(chainOf(h).claim ?? null).toBeNull();
 	});
 
+	it("39b: the recreated repo started over after the op was spent: the op is refunded, and nothing is sent", async () => {
+		const h = rig(walkChain());
+		const service = h.service as unknown as { claimInAction: (...args: unknown[]) => Promise<unknown> };
+		const claimInAction = service.claimInAction.bind(h.service);
+		vi.spyOn(service, "claimInAction").mockImplementation(async (...args: unknown[]) => {
+			const spent = await claimInAction(...args);
+			await h.store.run(() => {
+				const read = h.store.read();
+				if (!read.ok) throw new Error("state unreadable");
+				const scrub = read.state.scrubs["scrub-1"]!;
+				const chains = scrub.chains.map((c) => ({
+					...c,
+					phase: "deleted" as const,
+					newId: null,
+					claim: null,
+					create: { attempted: null, confirmed: null }
+				}));
+				h.store.write({ ...read.state, scrubs: { ...read.state.scrubs, "scrub-1": { ...scrub, chains } } });
+			});
+			return spent;
+		});
+		await expect(back(h)).rejects.toThrow(
+			"the transfer back of #1 was not sent: the chain this call started on was replaced while it ran — the op is refunded"
+		);
+		expect(fn(h.github.transferNode)).not.toHaveBeenCalled();
+		expect(chainOf(h).sessions[0]!.remaining.transfersBack).toBe(5);
+	});
+
 	it("39: the repo gone after the archive: refused and refunded, and the text names the late delete", async () => {
 		const h = rig(walkChain());
 		// The repo is there when the call checks it first, and gone when the transfer is prepared.
