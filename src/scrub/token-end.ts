@@ -21,6 +21,7 @@
 import type { Octokit } from "@octokit/core";
 import { headerOf, headersOf } from "../core/verbs/scrub/rest.ts";
 import { renewCommand, tokenRefused, type ScrubToken } from "../core/verbs/scrub/token-refused.ts";
+import { pacificStamp } from "./reservations.ts";
 
 export { renewCommand, type ScrubToken };
 
@@ -37,9 +38,6 @@ export function tokenEnd(headers: unknown): number | undefined {
 	const at = Date.parse(`${date}T${time}${zone === "UTC" ? "Z" : `${zone.slice(0, 3)}:${zone.slice(3)}`}`);
 	return Number.isNaN(at) ? undefined : at;
 }
-
-/** A moment as the person reads it, to the minute. */
-export const endStamp = (at: number): string => `${new Date(at).toISOString().slice(0, 16).replace("T", " ")} UTC`;
 
 /** What the answers so far have said. Kept in memory: the broker's first reads after a start say it again. */
 export class TokenEnds {
@@ -68,8 +66,9 @@ export class TokenEnds {
 	lines(now: number, seconds: number, batch = false): string[] {
 		return this.soon(now).map(([token, end]) => {
 			const renew = `"${renewCommand(token)}"`;
-			if (end <= now) return `The ${token} token ended ${endStamp(end)}. Renew it with: ${renew}`;
-			const ends = `The ${token} token ends ${endStamp(end)}`;
+			const stamp = pacificStamp(new Date(end).toISOString());
+			if (end <= now) return `The ${token} token ended ${stamp}. Renew it with: ${renew}`;
+			const ends = `The ${token} token ends ${stamp}`;
 			if (end >= now + seconds * 1000) return `${ends}. Renew it with: ${renew}`;
 			return `${ends}, before ${batch ? "these sessions do" : "this session does"}. Renew it first: ${renew}`;
 		});

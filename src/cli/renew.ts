@@ -27,7 +27,8 @@ import { authenticatedLogin, repoIdentity } from "../core/verbs/scrub/repo-id.ts
 import { scrubStatePath } from "../scrub/paths.ts";
 import { packagesClient, packagesCredential, readMembership, refuseFineGrained, requireOwnership, Unknown } from "../scrub/packages.ts";
 import { limitedClient, parseTimeout } from "../scrub/request-limit.ts";
-import { endStamp, renewCommand, TokenEnds, watchScrubClient, type ScrubToken } from "../scrub/token-end.ts";
+import { pacificStamp } from "../scrub/reservations.ts";
+import { renewCommand, TokenEnds, watchScrubClient, type ScrubToken } from "../scrub/token-end.ts";
 import { tokenRefused } from "../core/verbs/scrub/token-refused.ts";
 import { answerStatus } from "../core/verbs/scrub/rest.ts";
 import { credName } from "../secrets.ts";
@@ -223,7 +224,7 @@ export async function renew(rest: string[], config: ConfigLayer, d: RenewDeps): 
 	d.log(`It belongs to ${accepted.login}.`);
 	d.log(accepted.seen);
 	const end = accepted.ends.report(Number.MAX_SAFE_INTEGER)[0];
-	d.log(end ? `It ends ${endStamp(Date.parse(end.ends))}.` : "GitHub gave no end date the broker can read.");
+	d.log(end ? `It ends ${pacificStamp(end.ends)}.` : "GitHub gave no end date the broker can read.");
 	d.log("Write permissions weren't tested.");
 	// A word, not Enter: a newline left over from the paste must not answer before this was read.
 	let answer = "";
