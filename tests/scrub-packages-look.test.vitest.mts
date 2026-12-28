@@ -90,7 +90,7 @@ describe("what a reserve asks the packages reader for (#390)", () => {
 			fullName
 		}));
 		const budgets = { transfersOut: 10 };
-		const reserved = (await h.call({
+		await h.call({
 			...RESERVE,
 			kind: "batch",
 			step: "open",
@@ -98,12 +98,12 @@ describe("what a reserve asks the packages reader for (#390)", () => {
 				{ owner: "example-org", repo: "repo", budgets },
 				{ owner: "example-org", repo: "clean", budgets }
 			]
-		})) as { reservationId: string };
+		});
 		const mock = h.github.destructionSet as Mock;
 		const before = mock.mock.calls.length;
 		await h.call({
 			action: "batch_approve",
-			reservationId: reserved.reservationId,
+			reservationId: h.readState().reservation!.id,
 			otp: "123456",
 			session: "sess-1",
 			scrubToken: "tok-1"
