@@ -206,8 +206,9 @@ describe("a halt saved before is cleaned where it is shown", () => {
 			audit: vi.fn()
 		});
 		expect(await runCli(["scrub", "resume", REPO, "--after-squat"], d)).toBe(0);
-		const printed = out.join("\n");
-		expect(printed).toContain("is still standing");
+		const still = out.filter((line) => line.startsWith("still halted: "));
+		expect(still).toHaveLength(1);
+		const printed = still.join("\n");
 		expectClean(printed);
 		expect(printed).toContain(WAY_OUT);
 	});
