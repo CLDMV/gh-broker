@@ -60,7 +60,7 @@ export const SCRUB_RETENTION_MS = 30 * 24 * 60 * 60 * 1000;
 
 /**
  * The last moment a chain's record and archive are kept. Infinity for a chain that isn't over, and for an aborted one
- * whose issues are still in holding: it is the only record of them (design #291 §4b: retire keeps them for a later cycle).
+ * whose issues are still in holding (it is the only record of them, design #291 §4b) or that a retire stranded.
  */
 function keptUntil(c: ChainRecord): number {
 	const stamp = c.phase === "finished" ? c.finishedAt : c.phase === "aborted" ? c.abortedAt : null;
