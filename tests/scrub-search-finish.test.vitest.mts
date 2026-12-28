@@ -130,7 +130,11 @@ describe("a landed issue whose node isn't on record", () => {
 
 	it.each([
 		["moved back", { movedOut: { n1: moved }, rebuilt: {} }, 42],
-		["rebuilt, stored empty", { movedOut: { n1: { ...moved, resolution: "rebuilt" as const } }, rebuilt: { "1": "" } }, 42],
+		[
+			"rebuilt, stored empty",
+			{ movedOut: { n1: { ...moved, resolution: "rebuilt" as const, createdAt: iso(T0 - MINUTE) } }, rebuilt: { "1": "" } },
+			42
+		],
 		["returned to the old repo", { movedOut: { n1: { ...moved, resolution: "returned" as const } }, rebuilt: {} }, 11],
 		["without a creation time", { movedOut: { n1: { ...moved, createdAt: undefined } }, rebuilt: {} }, 42]
 	])("is looked up by its number and saved: %s", async (_name, over, repo) => {
