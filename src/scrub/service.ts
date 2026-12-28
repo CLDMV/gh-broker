@@ -5350,7 +5350,8 @@ export class ScrubService implements ScrubVerbs {
 	 * Save what a counted call read from GitHub, while it has changed nothing there; when `section` throws, give its op back.
 	 * A state write that throws leaves the state file as it was. An archive write can throw with the new archive already in
 	 * place (its folder can't be synced), and the op is given back all the same.
-	 * `done` ends a refusal of the scope, `untouched` says what stays.
+	 * `done` ends a refusal of the scope, `untouched` says what stays. With `written`, what the call had already changed
+	 * on GitHub, nothing is given back.
 	 */
 	private async saveOrRefund(
 		start: StartScope & { session: SessionRecord },
@@ -5358,7 +5359,7 @@ export class ScrubService implements ScrubVerbs {
 		context: ScrubAudit,
 		spent: SessionRecord,
 		budget: string,
-		texts: { done: string; untouched: string },
+		texts: { done: string; untouched: string; written?: string },
 		section: (state: ScrubState, found: { scrub: ScrubRecord; chain: ChainRecord }) => void
 	): Promise<void> {
 		let busy = false;
@@ -5368,7 +5369,7 @@ export class ScrubService implements ScrubVerbs {
 			const read = this.store.read();
 			if (!read.ok) {
 				busy = read.busy !== undefined;
-				throw unreadRefusal(read, new Error(unusableState(read, "unsent")));
+				throw unreadRefusal(read, new Error(unusableState(read, texts.written === undefined ? "unsent" : "started")));
 			}
 			return read.state;
 		};
@@ -5384,6 +5385,8 @@ export class ScrubService implements ScrubVerbs {
 		);
 		await saving.catch(async (err) => {
 			if (err instanceof ScrubRefusal) throw err;
+			if (texts.written !== undefined)
+				throw new ScrubRefusal(`${errMessage(err)} — ${texts.written}, so the op stays spent`, { scrub: context });
 			const refund = await this.refundBudget(start, spent, budget);
 			const again = busy && wasRefunded(refund) ? "; try again" : "";
 			throw new ScrubRefusal(`${errMessage(err)} — ${texts.untouched}, and ${refund}${again}`, { scrub: context });
@@ -6893,6 +6896,9 @@ export class ScrubService implements ScrubVerbs {
 			});
 		}
 		let created = 0;
+		/** What becomes of the counted op when the call ends early: given back only while nothing was created. */
+		const counted = async (): Promise<string> =>
+			created === 0 ? `and ${await this.refundBudget(scope, scope.session, "holdingMeta")}` : "so the op stays spent";
 		const create = async (what: string, call: () => Promise<void>): Promise<void> => {
 			await this.pacer.acquire();
 			try {
@@ -6900,20 +6906,10 @@ export class ScrubService implements ScrubVerbs {
 				created++;
 			} catch (err) {
 				if (this.isRefundable(err)) {
-					if (created === 0) {
-						const refund = await this.refundBudget(scope, scope.session, "holdingMeta");
-						throw new ScrubRefusal(`${what} could not be created (${errMessage(err)}) — nothing was written, and ${refund}`, {
-							scrub: context
-						});
-					}
-					// Items were created before the failure: the op stays spent (the refund is
-					// only for a call that proved nothing was written).
-					throw new ScrubRefusal(
-						`${what} could not be created (${errMessage(err)}) — ${created} item(s) were created first, so the op stays spent`,
-						{
-							scrub: context
-						}
-					);
+					const wrote = created === 0 ? "nothing was written" : `${created} item(s) were created first`;
+					throw new ScrubRefusal(`${what} could not be created (${errMessage(err)}) — ${wrote}, ${await counted()}`, {
+						scrub: context
+					});
 				}
 				throw err;
 			}
@@ -6940,14 +6936,22 @@ export class ScrubService implements ScrubVerbs {
 			if (holding.milestones.some((m) => isRecord(m) && sameName(title, m.title))) {
 				// Read again right before the change: issues may have arrived since. A date can't be taken off.
 				const now = await this.gh.holdingMilestones().catch(async (err: unknown) => {
-					if (created === 0) await this.refundBudget(scope, scope.session, "holdingMeta");
-					const why = `the holding milestones could not be read (${errMessage(err)}) — ${created} item(s) were created`;
+					const why = `the holding milestones could not be read (${errMessage(err)}) — ${created} item(s) were created, ${await counted()}`;
 					throw new ScrubRefusal(why, { scrub: context });
 				});
-				const relied = (this.mustRead().scrubs[scope.scrub.scrubId]?.chains ?? [])
-					// The chains with issues still to move: those that can transfer out, and those with issues in holding.
-					.filter((c) => phaseRefusal("issue_transfer_out", c.phase) === undefined || issuesInHolding(c).length > 0)
-					.flatMap((c) => snapshotRows("milestones", c.snapshot?.kinds.milestones));
+				let relied: Array<Record<string, unknown>> = [];
+				const sofar = `${created} item(s) were created`;
+				const texts = {
+					done: `${sofar}.`,
+					untouched: "nothing was created",
+					...(created === 0 ? {} : { written: sofar })
+				};
+				await this.saveOrRefund(scope, caller, context, scope.session, "holdingMeta", texts, (state) => {
+					relied = (state.scrubs[scope.scrub.scrubId]?.chains ?? [])
+						// The chains with issues still to move: those that can transfer out, and those with issues in holding.
+						.filter((c) => phaseRefusal("issue_transfer_out", c.phase) === undefined || issuesInHolding(c).length > 0)
+						.flatMap((c) => snapshotRows("milestones", c.snapshot?.kinds.milestones));
+				});
 				const row = now.find((m) => isRecord(m) && sameName(title, m.title));
 				const held = isRecord(row) ? day(row.due_on) : null;
 				change = held !== null && typeof due_on !== "string" ? undefined : changeable(row, relied);
@@ -6967,9 +6971,8 @@ export class ScrubService implements ScrubVerbs {
 			);
 		}
 		if (used.length > 0) {
-			if (created === 0) await this.refundBudget(scope, scope.session, "holdingMeta");
 			throw new ScrubRefusal(
-				`the holding repo has the milestone ${used.join(", ")} and can't change it now: issues there use it, a repo of this scrub still has issues to move with it, or its date would have to be taken off (do that by hand). Finish the other repo first: once its issues are back, holding_labels changes it and nothing is lost. If nothing will free it, note it down, take it off the issues of ${scope.chain.oldName} and move them without it. ${created} item(s) were created or changed.`,
+				`the holding repo has the milestone ${used.join(", ")} and can't change it now: issues there use it, a repo of this scrub still has issues to move with it, or its date would have to be taken off (do that by hand). Finish the other repo first: once its issues are back, holding_labels changes it and nothing is lost. If nothing will free it, note it down, take it off the issues of ${scope.chain.oldName} and move them without it. ${created} item(s) were created or changed, ${await counted()}.`,
 				{ scrub: context }
 			);
 		}
