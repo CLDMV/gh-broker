@@ -19,8 +19,9 @@
  */
 
 import { describe, it, expect, afterAll } from "vitest";
-import { renameSync } from "node:fs";
+import { existsSync, readFileSync, renameSync } from "node:fs";
 import { join } from "node:path";
+import { manualEntry } from "../src/append-owned.ts";
 import { scrubCommand, writeScrubFile } from "../src/cli/scrub.ts";
 import { readScrubFile } from "../src/scrub/store.ts";
 import { SNAPSHOT_FORMAT } from "../src/scrub/types.ts";
@@ -57,7 +58,12 @@ function built(over: Partial<ChainRecord>, opts: { live?: () => Promise<unknown>
 		await scrubCommand("status", [], { otp: { statePath: join(h.dir, "otp.json") } } as never, deps as never);
 		return lines;
 	};
-	return { run, saved, status };
+	/** manual.md as it stands, undefined where none was written. */
+	const manual = (): string | undefined => {
+		const path = join(h.dir, "manual.md");
+		return existsSync(path) ? readFileSync(path, "utf8") : undefined;
+	};
+	return { run, saved, status, lines, manual };
 }
 
 const halt = (kind: HaltRecord["kind"], more: Partial<HaltRecord> = {}): HaltRecord => ({ at: AT, reason: `why ${kind}`, kind, ...more });
@@ -205,6 +211,66 @@ describe("status names root's waive", () => {
 		expect((await c.status()).filter((line) => line.includes("scrub waive"))).toEqual([
 			`${next}${waive} variables ENV --reason <text>`,
 			`${next}only if the repo is to stay private: ${waive} environments prod --reason <text>`
+		]);
+	});
+});
+
+describe("resume's lines, printed and in manual.md", () => {
+	const unproven: Partial<ChainRecord> = { phase: "deleted", newId: null, create: { attempted: AT, confirmed: null } };
+	const landed = (what: string): string => `issue #8 landed as #9 (a shift, the ${what}'s landing); offset 1, nextNumber 10`;
+	const cleared = (kind: string, offset: number, next: number): string =>
+		`resumed ${REPO}: the ${kind} halt is cleared, offset ${offset}, nextNumber ${next}.`;
+
+	it.each([
+		["a shift of a transfer back", shift("transfer-back"), landed("transfer-back"), cleared("shift", 1, 10)],
+		["a shift with no intent", shift(undefined), landed("action"), cleared("shift", 1, 10)],
+		[
+			"a deleted issue's number",
+			halt("gone", { expected: 8 }),
+			"number 8 is held by a deleted issue (410) — accepted shift +1; offset 1, nextNumber 9",
+			cleared("gone", 1, 9)
+		],
+		[
+			"a foreign issue",
+			halt("foreign", { expected: 8, nodeId: "node-7" }),
+			"number 8 is a foreign issue (node node-7) — accepted shift +1; offset 1, nextNumber 9",
+			cleared("foreign", 1, 9)
+		]
+	])("of %s", async (_what, stop, line, said) => {
+		const c = built({ halt: stop });
+		await expect(c.run("resume", "--accept-shift")).resolves.toBe(0);
+		expect(c.manual()).toBe(manualEntry(`${REPO}: ${line}`));
+		expect(c.lines).toEqual([said, `lifted ${stop.kind}: why ${stop.kind}`]);
+	});
+
+	it("of a squatter halt, which gets no line in manual.md", async () => {
+		const c = built({ ...unproven, halt: halt("squat") });
+		await expect(c.run("resume", "--after-squat")).resolves.toBe(0);
+		expect(c.manual()).toBeUndefined();
+		expect(c.lines).toEqual([`resumed ${REPO}: the squatter halt is cleared.`, "lifted squat: why squat"]);
+	});
+
+	it("of a batch halt, with one halt left", async () => {
+		const c = built({ ...unproven, halt: halt("batch-refused"), haltMore: [halt("squat")] });
+		await expect(c.run("resume", "--after-batch")).resolves.toBe(0);
+		expect(c.manual()).toBe(manualEntry(`${REPO}: the batch halt(s) lifted (batch-refused); 1 halt(s) remain`));
+		expect(c.lines).toEqual([
+			`resumed ${REPO}: removed batch-refused; 1 halt(s) remain (the chain stays halted).`,
+			"lifted batch-refused (not checked again): why batch-refused",
+			`still halted: why squat — sudo gh-broker scrub resume ${REPO} --after-squat`
+		]);
+	});
+
+	it("of a start over", async () => {
+		const c = built({});
+		await expect(c.run("resume", "--after-squat")).resolves.toBe(0);
+		expect(c.manual()).toBe(
+			manualEntry(
+				`${REPO}: the recreated repo (id 42) is gone; the chain is back in deleted, with what was recorded about restoring it, its secrets and its onboarding dropped`
+			)
+		);
+		expect(c.lines).toEqual([
+			`resumed ${REPO}: the recreated repo (id 42) is gone, so the chain is back in deleted and repo_create starts a new one.`
 		]);
 	});
 });
