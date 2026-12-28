@@ -17,7 +17,7 @@
  * doesn't match one of them exactly is a gap with its file and line, never a guess.
  */
 
-import type { PackageType } from "../core/verbs/scrub/destruction.ts";
+import { sentName, type PackageType } from "../core/verbs/scrub/destruction.ts";
 import { validPackageName } from "./packages.ts";
 
 export type FileKind = "workflow" | "action" | "images" | "npm" | "maven" | "gradle" | "nuget" | "rubygems";
@@ -163,14 +163,14 @@ function imageAt(finds: Finds, host: string, rest: string, owner: string, file: 
 	if (host.toLowerCase().startsWith("ghcr")) {
 		const image = IMAGE_NAME.exec(after);
 		if (!image) return finds.gap(file, line, UNKNOWN_IMAGE);
-		return finds.name("container", (image[1] ?? "").toLowerCase(), file, line);
+		return finds.name("container", sentName("container", image[1] ?? ""), file, line);
 	}
 	// The old registry: its images were moved to ghcr.io under the repo's name.
 	const old = OLD_IMAGE_NAME.exec(after);
 	if (!old) return finds.gap(file, line, UNKNOWN_IMAGE);
 	const [, repo = "", name = ""] = old;
-	finds.name("docker", name.toLowerCase(), file, line);
-	finds.name("container", `${repo}/${name}`.toLowerCase(), file, line);
+	finds.name("docker", sentName("docker", name), file, line);
+	finds.name("container", sentName("container", `${repo}/${name}`), file, line);
 }
 
 function imageNames(path: string, text: string, repo: { owner: string; name: string }, kind: FileKind): FileNames {
