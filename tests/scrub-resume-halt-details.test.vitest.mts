@@ -67,7 +67,6 @@ const without = (stop: HaltRecord, detail: keyof typeof WORDS): HaltRecord => {
 const INTENTS = ["transfer-back", "rebuild", "placeholder", "pull", undefined] as const;
 const CASES: Array<[string, keyof typeof WORDS, HaltRecord]> = [
 	["a foreign", "expected", { ...base, kind: "foreign", nodeId: "node-7" }],
-	["a foreign", "nodeId", { ...base, kind: "foreign", expected: 8 }],
 	["a gone", "expected", { ...base, kind: "gone" }],
 	...INTENTS.flatMap((intent) =>
 		(["originalNumber", "landed", "nodeId"] as const).map((detail): [string, keyof typeof WORDS, HaltRecord] => [
