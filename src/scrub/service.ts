@@ -10674,7 +10674,7 @@ export class ScrubService implements ScrubVerbs {
 			const stopped = [...issues.values()].find((read) => read.is === "try again" && !read.smallest);
 			if (stopped?.is === "try again") paused = { why: `The read stopped: ${stopped.why}.` };
 			else if (rate && rate.remaining < rate.limit / 10)
-				paused = { why: `GitHub's query points are nearly used up; they are back at ${rate.resetAt ?? "the next hour"}.`, later: true };
+				paused = { why: `GitHub's GraphQL points are nearly used up; they are back at ${rate.resetAt ?? "the next hour"}.`, later: true };
 		}
 		// What was read is saved, so a session that ran out meanwhile doesn't lose the answer.
 		const last = this.startedChain(this.mustRead(), scope)?.chain;

@@ -41,10 +41,15 @@ function setup(over: Record<string, unknown> = {}) {
 			const issues = new Map(ids.map((id) => [id, seen.get(id)?.is ?? history(id, seen.get(id) ?? {})] as const));
 			return { issues, rate: { ...rate } };
 		}),
-		issueNodes: vi.fn(async () => [...listed])
+		issueNodes: vi.fn(async () => [...listed]),
+		// The lookup of a landed issue by its number has rows of its own (scrub-search-finish): here it fails.
+		issueNode: vi.fn(async () => {
+			throw new Error("no answer");
+		})
 	};
 	const movedOut = { n1: { originalNumber: 1, resolution: "transferred-back" as const, landedNumber: 1, landedNode: "new-1" } };
-	const h = restoreHarness(scrubFixture([chain({ phase: "created", movedOut, ...over })]), gh);
+	// With the `grants` list a parsed state always has: a send before the delete reads it.
+	const h = restoreHarness({ ...scrubFixture([chain({ phase: "created", movedOut, ...over })]), grants: [] }, gh);
 	// The harness resolves no repo ids.
 	Object.assign(h.service, { repoIds: () => ({ holdingId: 2 }) });
 	const search = async (args: Record<string, unknown> = {}): Promise<any> => h.call({ action: "issue_search", ...args });
@@ -277,7 +282,7 @@ describe("over several calls", () => {
 		[
 			"the points are nearly used up",
 			{ remaining: 499 },
-			/^searched 10 of 25: .* GitHub's query points are nearly used up; they are back at 2026-12-01T10:30:00.000Z\. Call it again after that\.$/
+			/^searched 10 of 25: .* GitHub's GraphQL points are nearly used up; they are back at 2026-12-01T10:30:00.000Z\. Call it again after that\.$/
 		],
 		["GitHub stopped answering", { is: { is: "try again", why: "GitHub answered 403", smallest: false } }, /GitHub answered 403/]
 	])("stops when %s", async (_name, given, text) => {

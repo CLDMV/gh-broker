@@ -23,6 +23,7 @@ afterAll(() => cleanHarnessDirs());
 
 const fn = (x: unknown): ReturnType<typeof vi.fn> => x as ReturnType<typeof vi.fn>;
 const ARGS = { session: "sess-1", scrubToken: "tok-1" };
+const TOKEN = { scrubToken: "tok-1" };
 const NAME = "example-org/repo";
 const DAY = 86_400_000;
 const IDENTITY = { scrubId: "scrub-1", oldId: 11 };
@@ -80,7 +81,7 @@ function rig(chain: Record<string, unknown>, author?: string): Harness {
 	return h;
 }
 const archive = (h: Harness) => h.store.readArchive(NAME, IDENTITY)?.issues ?? [];
-const back = (h: Harness) => h.call({ action: "issue_transfer_back", originalNumber: 1, ...ARGS });
+const back = (h: Harness) => h.call({ action: "issue_transfer_back", originalNumber: 1, ...TOKEN });
 
 describe("37: issue_transfer_back after a released delete", () => {
 	it("37b: the issue is in the archive, with its author, when the transfer is sent", async () => {
@@ -179,7 +180,7 @@ describe("37a: an archive entry made for a move back is not proof of a delete", 
 		const h = rig(walkChain({ movedOut: { "node-2": { originalNumber: 2, resolution: "rebuilt-pending" } } }));
 		h.store.appendArchive(NAME, entry, IDENTITY);
 		fn(h.github.issueNodeById).mockResolvedValue(undefined);
-		await expect(h.call({ action: "holding_delete", node: "node-2", ...ARGS })).rejects.toThrow(/gone from holding and not archived/);
+		await expect(h.call({ action: "holding_delete", node: "node-2", ...TOKEN })).rejects.toThrow(/gone from holding and not archived/);
 		expect(chainOf(h).movedOut["node-2"]!.resolution).toBe("rebuilt-pending");
 	});
 
@@ -194,7 +195,7 @@ describe("37a: an archive entry made for a move back is not proof of a delete", 
 			})
 		);
 		h.store.appendArchive(NAME, entry, IDENTITY);
-		await expect(h.call({ action: "relink", original: 2, field: "state", ...ARGS })).rejects.toThrow(/is not in the archive/);
+		await expect(h.call({ action: "relink", original: 2, field: "state", ...TOKEN })).rejects.toThrow(/is not in the archive/);
 		expect(fn((h.github as unknown as { setIssueState: unknown }).setIssueState)).not.toHaveBeenCalled();
 	});
 });
@@ -219,7 +220,7 @@ describe("33d: a DELETE sent after the release is open again", () => {
 			/the delete failed/
 		);
 		expect(chainOf(h).deleteSent).toHaveLength(2);
-		await expect(h.call({ action: "abort", ...ARGS })).rejects.toThrow(/GitHub didn't confirm it/);
+		await expect(h.call({ action: "abort", ...TOKEN })).rejects.toThrow(/GitHub didn't confirm it/);
 		expect(fn(h.github.transferNode)).not.toHaveBeenCalled();
 	});
 });
