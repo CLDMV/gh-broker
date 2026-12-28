@@ -258,6 +258,14 @@ function saveChain(config: ConfigLayer, d: ScrubDeps, read: ChainRead, after: Ch
 	saveWithLine(d, config, read.path, withChain(read, after), read.seen, line);
 }
 
+/** Why the repo isn't started over when an issue on its way into it is not found, and the ways to go on. */
+function lostMoveWays(chain: ChainRecord, { nodeId, record }: OpenMove): string {
+	const name = shellQuote(chain.oldName);
+	const lost = `if it was deleted, run "sudo gh-broker scrub resolve ${name} ${shellQuote(nodeId)} --gone --reason <text>" and then this again`;
+	const elsewhere = "if it is in another repo, move it into the holding repo on GitHub and then run this again";
+	return `issue #${record.originalNumber} was being moved into the recreated repo, which is gone, and it is not found in the holding repo: ${lost}; ${elsewhere}; otherwise, retire the chain: sudo gh-broker scrub retire ${name}`;
+}
+
 /**
  * `sudo gh-broker scrub resume <chain> --accept-shift | --after-squat` (design #291 §4c,
  * Halt and resume): the only recovery after the delete. --accept-shift applies the halt's
@@ -304,8 +312,7 @@ async function resume(rest: string[], config: ConfigLayer, d: ScrubDeps): Promis
 			);
 			for (const move of gone) {
 				const seen = await lookById(context, move);
-				if (seen.is !== "there")
-					why = `issue #${move.record.originalNumber} was being moved into the recreated repo, which is gone, and it is not found in the holding repo${retireWay(chain)}`;
+				if (seen.is !== "there") why = lostMoveWays(chain, move);
 			}
 		}
 		there = await d.identity(chain.oldName); // last before the save: the name is still free
