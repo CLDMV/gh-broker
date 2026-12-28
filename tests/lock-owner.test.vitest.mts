@@ -22,6 +22,7 @@ import { describe, it, expect, afterAll, afterEach, beforeEach, vi } from "vites
 import { spawn, spawnSync } from "node:child_process";
 import { lutimesSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, renameSync, rmSync, symlinkSync } from "node:fs";
 import { join } from "node:path";
+import type { Writable } from "node:stream";
 import * as locks from "../src/lock.ts";
 import { emptyState, StateBusy } from "../src/cli/otp.ts";
 import { otpCommand } from "../src/cli/otp-cli.ts";
@@ -183,9 +184,12 @@ describe("a running process's lock", () => {
 	});
 
 	it("is kept when the process has finished and isn't collected yet", async () => {
-		const parent = spawn("sh", ["-c", "true & echo $!; exec sleep 30"], { stdio: ["ignore", "pipe", "ignore"] });
+		// The child ends only once its parent is `sleep`, which never collects it; a shell might.
+		const parent = spawn("sh", ["-c", "cat <&3 & echo $!; exec sleep 30"], { stdio: ["ignore", "pipe", "ignore", "pipe"] });
 		try {
-			const pid = Number(await new Promise<string>((done) => parent.stdout.once("data", (b) => done(String(b).trim()))));
+			const pid = Number(await new Promise<string>((done) => parent.stdout!.once("data", (b) => done(String(b).trim()))));
+			await vi.waitFor(() => expect(readFileSync(`/proc/${parent.pid}/comm`, "utf8")).toBe("sleep\n"));
+			(parent.stdio[3] as Writable).end();
 			await vi.waitFor(() => expect(readFileSync(`/proc/${pid}/stat`, "utf8")).toContain(") Z "));
 			const target = `${pid}:${startOf(pid)}:x`;
 			plant(target, HOUR);
