@@ -24,6 +24,16 @@ import { PACKAGE_NAME_MAX } from "../npm-registry.ts";
  */
 export const SESSION_RE = /^[A-Za-z0-9._-]{1,64}$/;
 
+/** A repo's owner, and its name without the owner. */
+export const REPO_OWNER_RE = /^[A-Za-z0-9_-]+$/;
+export const REPO_NAME_RE = /^(?!\.\.?$)[A-Za-z0-9._-]+$/;
+
+/** Whether `full` is a repo as owner/name, each part by its own form. */
+export const isRepoFullName = (full: string): boolean => {
+	const [owner = "", name = "", ...more] = full.split("/");
+	return more.length === 0 && REPO_OWNER_RE.test(owner) && REPO_NAME_RE.test(name);
+};
+
 /**
  * npm's package-name grammar (design §3c): what the registry accepts — lowercase,
  * URL-safe, no leading dot or underscore, an optional `@scope/` prefix. The reserve's

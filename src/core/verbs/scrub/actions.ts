@@ -23,7 +23,9 @@
 
 import type { ToolInputSchema } from "../../manifest.ts";
 import {
+	advertisedProperties,
 	anyValue,
+	budgetsOf,
 	code,
 	flag,
 	helpSchema,
@@ -32,10 +34,18 @@ import {
 	objectOf,
 	oneOf,
 	optional,
+	packageNames,
+	quoted,
+	repoFullName,
+	repoName,
+	repoOwner,
+	sessionName,
 	text,
 	wholeNumber,
+	type Arg,
 	type ScrubEntry
 } from "./arguments.ts";
+import { isRecord } from "./rest.ts";
 
 /** The scrub tool's single entry in tools/list. */
 export const SCRUB_TOOL = "scrub";
@@ -62,8 +72,48 @@ export interface ScrubActionDecl {
 /** The token argument every action but help/session_status/pending must present. */
 const scrubToken = text("the scrub token the CLI keeps in <state>/<scrub-id>/lock.json");
 
+/** The session a consuming call names. */
+const reservedSession = sessionName("the exact session name the reserve was made with (the binding is connection + session + token)", {
+	hint: "the exact session name the reserve was made with"
+});
+
 /** The losses a call can take on. */
 const LOSSES = ["release.tags"] as const;
+
+const ONLY_LOSS = `is a list of names, and the only one is ${quoted(LOSSES)}`;
+
+/** The losses a call takes on; a batch names them per item. */
+const losses = (description: string): Arg<string[]> => ({
+	...listOf(oneOf(LOSSES), description),
+	fault: (_value, name, item) => `${item === undefined ? "" : `items[${item}]: `}"${name}" ${ONLY_LOSS}`
+});
+
+/** A dispatch's inputs. Their names are the caller's, so a refusal gives none but the broker's own `dry_run`. */
+const inputTexts = (description: string): Arg<Record<string, string>> => ({
+	...mapOf(text(undefined, { empty: true }), description),
+	fault: (value, name) => {
+		if (!isRecord(value)) return `"${name}" must be an object, each value a text`;
+		const own = Object.hasOwn(value, "dry_run") && typeof value.dry_run !== "string";
+		return `"${name}": ${own ? '"dry_run"' : "each value"} must be a text, for example "false"`;
+	}
+});
+
+/** The snapshot's kinds. */
+const RESTORE_KINDS = [
+	"labels",
+	"milestones",
+	"default_branch",
+	"meta",
+	"features",
+	"merge",
+	"custom_properties",
+	"variables",
+	"environments",
+	"webhooks",
+	"collaborators",
+	"teams",
+	"actions"
+] as const;
 
 /**
  * The action list: one entry per action, in the order the design's action tables list them. The help is made from it.
@@ -73,16 +123,16 @@ export const SCRUB_LIST: readonly ScrubEntry[] = [
 		action: "reserve",
 		budget: null,
 		description:
-			'Open the single reservation slot for one consuming call: kind "open" (session_open), "delete" (repo_delete) or "npm_ack" (npm_ack), or kind "batch" for one step over a list of repos (batch_approve). No OTP. The arguments are the user\'s view — the broker reads the destruction set itself, and the result tells the user to give ONE code from the gh-broker SCRUB authenticator entry for this call. Kinds "open", "delete" and "npm_ack" name their one repo in owner and repo; kind "batch" names its repos in items and ignores owner and repo. Beyond kind, session and scrubToken: kind "open" also needs scrubId and budgets; kind "npm_ack" also needs packages; kind "delete" needs nothing more; kind "batch" needs step, scrubId and items. The session name matches [A-Za-z0-9._-]{1,64}.',
+			'Open the single reservation slot for one consuming call: kind "open" (session_open), "delete" (repo_delete) or "npm_ack" (npm_ack), or kind "batch" for one step over a list of repos (batch_approve). No OTP. The arguments are the user\'s view — the broker reads the destruction set itself, and the result tells the user to give ONE code from the gh-broker SCRUB authenticator entry for this call. Kinds "open", "delete" and "npm_ack" name their one repo in owner and repo; kind "batch" names its repos in items and doesn\'t take owner and repo. Beyond kind, session and scrubToken: kind "open" also needs scrubId and budgets; kind "npm_ack" also needs packages; kind "delete" needs nothing more; kind "batch" needs step, scrubId and items. The session name matches [A-Za-z0-9._-]{1,64}.',
 		args: {
 			kind: oneOf(["open", "delete", "npm_ack", "batch"], "which consuming call this reservation backs"),
 			owner: optional(
-				text('the repo owner as the reservation should show it; required for kinds "open", "delete" and "npm_ack", unused for "batch"')
+				repoOwner('the repo owner as the reservation should show it; required for kinds "open", "delete" and "npm_ack", unused for "batch"')
 			),
 			repo: optional(
-				text('the repo name as the reservation should show it; required for kinds "open", "delete" and "npm_ack", unused for "batch"')
+				repoName('the repo name as the reservation should show it; required for kinds "open", "delete" and "npm_ack", unused for "batch"')
 			),
-			session: text(
+			session: sessionName(
 				"this Claude Code session's name, shown to the user as self-reported; letters, digits, dot, underscore and hyphen, 1 to 64 characters"
 			),
 			scrubToken,
@@ -92,15 +142,14 @@ export const SCRUB_LIST: readonly ScrubEntry[] = [
 				)
 			),
 			budgets: optional(
-				mapOf(
-					wholeNumber(undefined, { min: 0 }),
-					'kind "open": required; one non-negative integer per budget name, their sum ≤ maxOps (an empty object asks for none); unused for the other kinds'
+				budgetsOf(
+					'kind "open": required; one non-negative integer per budget name, their sum ≤ maxOps (an empty object asks for none); unused for the other kinds',
+					() => SCRUB_BUDGETS
 				)
 			),
 			continuation: optional(flag('kind "open": true when this opens a continuation session of an existing chain; a batch refuses it')),
 			accept: optional(
-				listOf(
-					oneOf(LOSSES),
+				losses(
 					'kinds "open" (not a continuation, which needs none) and "delete": losses the call takes on, shown in the approval. "release.tags": the tags of immutable releases can never be used again under the repo name. A batch names it per item.'
 				)
 			),
@@ -112,8 +161,7 @@ export const SCRUB_LIST: readonly ScrubEntry[] = [
 				)
 			),
 			packages: optional(
-				listOf(
-					text(),
+				packageNames(
 					'kind "npm_ack": required, non-empty; the npm package names the ack covers, and the list must include every package with a provenance-attested version on the registry (a batch lists them per item instead)'
 				)
 			),
@@ -121,18 +169,15 @@ export const SCRUB_LIST: readonly ScrubEntry[] = [
 			items: optional(
 				listOf(
 					objectOf({
-						owner: text("the repo owner"),
-						repo: text("the repo name"),
-						accept: optional(listOf(oneOf(LOSSES), 'as "accept" above')),
-						budgets: optional(
-							mapOf(wholeNumber(undefined, { min: 0 }), 'step "open": one non-negative integer per budget name, their sum ≤ maxOps')
-						),
+						owner: repoOwner("the repo owner"),
+						repo: repoName("the repo name"),
+						accept: optional(losses('as "accept" above')),
+						budgets: optional(budgetsOf('step "open": one non-negative integer per budget name, their sum ≤ maxOps', () => SCRUB_BUDGETS)),
 						pulls: optional(
 							mapOf(wholeNumber(undefined, { min: 0 }), 'step "delete": { saved: n } when the repo has pull requests', { keys: ["saved"] })
 						),
 						packages: optional(
-							listOf(
-								text(),
+							packageNames(
 								'step "npm_ack": the packages the ack covers, non-empty, including every package with a provenance-attested version on the registry'
 							)
 						)
@@ -151,6 +196,10 @@ export const SCRUB_LIST: readonly ScrubEntry[] = [
 				npm_ack: { takes: ["owner", "repo", "packages"] },
 				batch: {
 					takes: ["scrubId", "step", "items"],
+					refuses: {
+						continuation: "reserve: a continuation open is a §3b reservation, not a batch — reserve it without the batch kind",
+						accept: 'reserve: "accept" belongs on each item in "items"'
+					},
 					// What an item of the step takes, beyond its owner and repo.
 					choose: {
 						by: "step",
@@ -178,9 +227,9 @@ export const SCRUB_LIST: readonly ScrubEntry[] = [
 			"Consume a batch reservation and approve its step for every listed repo at once, with a single-use code from the gh-broker SCRUB entry. The broker re-checks every repo first; the result carries the grantId that batch_draw and batch_cancel take.",
 		args: {
 			reservationId: text("the id the batch reserve result showed"),
-			otp: code("one code from the gh-broker SCRUB entry, only for this call"),
-			session: text("the exact session name the reserve was made with (the binding is connection + session + token)"),
-			scrubToken
+			session: reservedSession,
+			scrubToken,
+			otp: code("one code from the gh-broker SCRUB entry, only for this call")
 		}
 	},
 	{
@@ -190,9 +239,9 @@ export const SCRUB_LIST: readonly ScrubEntry[] = [
 			"Run an approved batch's step for one repo, with no code. One call per repo; a repo already drawn is not run again. Needs the approving connection, the grant's own session name and the scrub token: a draw from another connection or under another session name ends the whole grant (every repo not yet drawn is dropped, no chain is halted).",
 		args: {
 			grantId: text("the grant batch_approve returned"),
-			owner: text("the owner of the repo to draw, as listed in the batch"),
-			repo: text("the name of the repo to draw, as listed in the batch"),
-			session: text("the session name the batch was approved for"),
+			owner: repoOwner("the owner of the repo to draw, as listed in the batch"),
+			repo: repoName("the name of the repo to draw, as listed in the batch"),
+			session: sessionName("the session name the batch was approved for"),
 			scrubToken
 		}
 	},
@@ -203,8 +252,8 @@ export const SCRUB_LIST: readonly ScrubEntry[] = [
 			"Drop the repos of an approved batch that have not been drawn yet: the named ones, or all of them when items is left out. The grant ends once nothing in it is left to draw. Must come from the approving connection under the approving session name; from another it is refused and the grant stays as it was.",
 		args: {
 			grantId: text("the grant batch_approve returned"),
-			session: text("the session name the batch was approved for"),
-			items: optional(listOf(text(), "the repos to drop, as owner/repo names; leave out to drop every repo not yet drawn")),
+			session: sessionName("the session name the batch was approved for"),
+			items: optional(listOf(repoFullName(), "the repos to drop, as owner/repo names; leave out to drop every repo not yet drawn")),
 			scrubToken
 		}
 	},
@@ -215,9 +264,9 @@ export const SCRUB_LIST: readonly ScrubEntry[] = [
 			"Consume an open reservation and open the chain's next session, with a single-use code from the gh-broker SCRUB authenticator entry. The first session of a chain also takes the snapshot.",
 		args: {
 			reservationId: text(),
-			otp: code("one code from the gh-broker SCRUB entry, only for this call"),
-			session: text("the exact session name the reserve was made with (the binding is connection + session + token)"),
-			scrubToken
+			session: reservedSession,
+			scrubToken,
+			otp: code("one code from the gh-broker SCRUB entry, only for this call")
 		}
 	},
 	{
@@ -227,9 +276,9 @@ export const SCRUB_LIST: readonly ScrubEntry[] = [
 			"Consume a delete reservation and delete the chain's source repo, with a single-use code from the gh-broker SCRUB entry. Runs only in the moved-out phase with zero issues.",
 		args: {
 			reservationId: text(),
-			otp: code("one code from the gh-broker SCRUB entry, only for this call"),
-			session: text("the exact session name the reserve was made with (the binding is connection + session + token)"),
-			scrubToken
+			session: reservedSession,
+			scrubToken,
+			otp: code("one code from the gh-broker SCRUB entry, only for this call")
 		}
 	},
 	{
@@ -239,9 +288,9 @@ export const SCRUB_LIST: readonly ScrubEntry[] = [
 			"Consume an npm_ack reservation and record that the repo's npm provenance is acknowledged, with a single-use code from the gh-broker SCRUB entry. Runs only in the moved-out phase.",
 		args: {
 			reservationId: text(),
-			otp: code("one code from the gh-broker SCRUB entry, only for this call"),
-			session: text("the exact session name the reserve was made with (the binding is connection + session + token)"),
-			scrubToken
+			session: reservedSession,
+			scrubToken,
+			otp: code("one code from the gh-broker SCRUB entry, only for this call")
 		}
 	},
 	{
@@ -285,25 +334,10 @@ export const SCRUB_LIST: readonly ScrubEntry[] = [
 		description:
 			"Apply snapshot kinds, with no values: labels and milestones after the create, default_branch after the push, the access-granting kinds only after the onboarding run concluded success, and actions last.",
 		args: {
-			kinds: listOf(
-				oneOf([
-					"labels",
-					"milestones",
-					"default_branch",
-					"meta",
-					"features",
-					"merge",
-					"custom_properties",
-					"variables",
-					"environments",
-					"webhooks",
-					"collaborators",
-					"teams",
-					"actions"
-				]),
-				"the snapshot kinds to apply, required and non-empty; any other name is refused",
-				{ minItems: 1, unique: true }
-			),
+			kinds: listOf(oneOf(RESTORE_KINDS), "the snapshot kinds to apply, required and non-empty; any other name is refused", {
+				minItems: 1,
+				unique: true
+			}),
 			scrubToken
 		}
 	},
@@ -354,7 +388,8 @@ export const SCRUB_LIST: readonly ScrubEntry[] = [
 		args: {
 			issue_number: wholeNumber("the original number of the rebuilt issue, a positive integer"),
 			comment: wholeNumber(
-				"the original comment's id, a positive integer; the hidden marker keys on it, so a retry finds the comment it already posted"
+				"the original comment's id, a positive integer; the hidden marker keys on it, so a retry finds the comment it already posted",
+				{ what: 'the original "comment" id' }
 			),
 			body: text("the comment's text"),
 			scrubToken
@@ -404,9 +439,9 @@ export const SCRUB_LIST: readonly ScrubEntry[] = [
 				issue_type: { takes: ["value"], forms: { value: text() } },
 				labels: { takes: ["value"], forms: { value: listOf(text()) } },
 				milestone: { takes: ["value"], forms: { value: text() } },
-				state: { takes: [] },
-				lock: { takes: [] },
-				pin: { takes: [] }
+				state: { takes: [], refuses: { value: "relink state takes no value — the state comes from the archive" } },
+				lock: { takes: [], refuses: { value: "relink lock takes no value — the snapshot's per-issue state is the only source" } },
+				pin: { takes: [], refuses: { value: "relink pin takes no value — the snapshot's per-issue state is the only source" } }
 			}
 		}
 	},
@@ -419,7 +454,8 @@ export const SCRUB_LIST: readonly ScrubEntry[] = [
 			issue: wholeNumber("the original number of the transferred-back issue"),
 			comment: optional(
 				wholeNumber(
-					"the comment's id in the recreated repo, for a comment edit; it must be a number, and with none the issue's own text is edited"
+					"the comment's id in the recreated repo, for a comment edit; it must be a number, and with none the issue's own text is edited",
+					{ what: "the comment's id" }
 				)
 			),
 			body: text("the new text, the old one with same-length hex tokens swapped"),
@@ -441,8 +477,7 @@ export const SCRUB_LIST: readonly ScrubEntry[] = [
 		args: {
 			entry: text("the config.scrub.dispatch entry's workflow"),
 			inputs: optional(
-				mapOf(
-					text(),
+				inputTexts(
 					'optional workflow inputs by name, e.g. { "dry_run": "false" }; each name and value must be in the entry\'s allowlist, values are sent as strings, and the input naming the session repo must equal it exactly when sent; left out, the broker fills it in with the session repo'
 				)
 			),
@@ -455,7 +490,7 @@ export const SCRUB_LIST: readonly ScrubEntry[] = [
 		description:
 			"Waive one snapshot item's restore, per item, and only when the broker itself saw that restore fail with a recorded 404 or 422. Listed in manual.md.",
 		args: {
-			kind: text("the snapshot kind the item belongs to, e.g. labels or environments"),
+			kind: oneOf([...RESTORE_KINDS, "secret_access"], "the snapshot kind the item belongs to, e.g. labels or environments"),
 			item: text("the item's name as the restore recorded its failure"),
 			reason: text("why the restore is waived; it is written into manual.md"),
 			scrubToken
@@ -503,15 +538,17 @@ export const SCRUB_BUDGETS: ReadonlySet<string> = new Set(
 	SCRUB_ACTIONS.map((a) => a.budget).filter((b): b is string => b !== null && b !== "reservation")
 );
 
-/** The scrub tool's own schema: every action names itself in `action`. */
+/** The scrub tool's own schema: one flat object with every argument of the list, only `action` required. */
 export const SCRUB_SCHEMA: ToolInputSchema = {
 	type: "object",
 	additionalProperties: false,
 	properties: {
 		[SCRUB_ACTION_ARG]: {
 			type: "string",
+			enum: [...SCRUB_LIST.map((entry) => entry.action), "help"],
 			description: 'the scrub action to run; scrub({ action: "help" }) lists every action with its schema and budget'
-		}
+		},
+		...advertisedProperties(SCRUB_LIST)
 	},
 	required: [SCRUB_ACTION_ARG]
 };

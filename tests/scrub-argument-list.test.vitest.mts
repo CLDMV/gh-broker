@@ -42,7 +42,7 @@ const table: Array<[string, Arg, unknown[], unknown[]]> = [
 	["whole number", wholeNumber(), [1, Number.MAX_SAFE_INTEGER], [...WRONG, 0, -1, 1.5, "5", true, [5], 2 ** 53]],
 	["whole number from 0", wholeNumber(undefined, { min: 0 }), [0, 1], [-1, "0", null]],
 	["flag", flag(), [true, false], [...WRONG, "true", 0, 1]],
-	["code", code(), ["123456", "012 345", 12345, 0], [...WRONG, -1, 1_000_000, 1.5, true, ["123456"]]],
+	["code", code(), ["123456", 12345, 0], [...WRONG, "012 345", -1, 1_000_000, 1.5, true, ["123456"]]],
 	["one of", oneOf(["a", "b"]), ["a", "b"], [...WRONG, "c", "A", ["a"]]],
 	["list", listOf(text()), [["a"], ["a", "a"]], [...WRONG, "a", ["a", 7], [""]]],
 	["list, each once", listOf(text(), undefined, { unique: true }), [["a", "b"]], [["a", "a"]]],
