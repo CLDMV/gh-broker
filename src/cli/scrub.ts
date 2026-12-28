@@ -76,7 +76,8 @@ import {
 	sessionIsLive,
 	sessionLiveUntil,
 	uncheckedNote,
-	sameChain
+	sameChain,
+	inHolding
 } from "../scrub/reservations.ts";
 import { goneFromList } from "../scrub/reads.ts";
 import { couldBeFrom, sourcePlace, theTransferred, type ListedIssue, type ScrubGithub } from "../scrub/github.ts";
@@ -1877,9 +1878,6 @@ function scrubAt(state: ScrubState, target: string): ScrubState["scrubs"][string
 	return found;
 }
 
-const runningText = (running: ReturnType<typeof runningCalls>): string =>
-	`a call of the broker is running (${running.map((m) => `${shellQuote(m.file)}, process ${m.holder ?? "unknown"}`).join("; ")})`;
-
 /** A call the broker is running would go on with the old key, so there must be none, and that must be known. */
 function requireNoRunningCall(path: string): void {
 	let running: ReturnType<typeof runningCalls>;
@@ -1892,7 +1890,9 @@ function requireNoRunningCall(path: string): void {
 		);
 	}
 	if (running.length > 0)
-		throw new Error(`${runningText(running)}. Run this again when it is done; if it hangs, restart the broker. Nothing was changed.`);
+		throw new Error(
+			`a call of the broker is running (${running.map((m) => `${shellQuote(m.file)}, process ${m.holder ?? "unknown"}`).join("; ")}). Run this again when it is done; if it hangs, restart the broker. Nothing was changed.`
+		);
 }
 
 function chainQuestion(state: ScrubState, chain: ChainRecord, now: number): string {
@@ -2015,12 +2015,15 @@ function waivableNow(chain: ChainRecord): string[] {
 	return tried
 		.filter(({ kind, item }) => !(chain.waivedItems[kind] ?? []).some((w) => w.item === item))
 		.filter(({ kind, item }) => waiveRefusal(chain, kind, item, "root") === undefined)
-		.map(({ kind, item }) => waiveWords(chain, kind, item, "--reason <text>"));
+		.map(({ kind, item }) => {
+			// Until the repo is public such an item is only waiting: giving it up is for a repo that stays private.
+			const when = waiveNeedsPrivacy(chain, kind, item) ? "only if the repo is to stay private: " : "";
+			return `${when}${waiveWords(chain, kind, item, "--reason <text>")}`;
+		});
 }
 
-/** The way on for each thing that is stuck on an unfinished chain, a command a line. With a call running (`busy`) a
- * record or a claim may be that call's own: none is settled under it. */
-function nextCommands(chain: ChainRecord, view: ReturnType<typeof sessionView>["chains"][number], now: number, busy: boolean): string[] {
+/** The way on for each thing that is stuck on an unfinished chain, a command a line. */
+function nextCommands(chain: ChainRecord, view: ReturnType<typeof sessionView>["chains"][number], now: number): string[] {
 	const name = shellQuote(chain.oldName);
 	const resolve = `sudo gh-broker scrub resolve ${name}`;
 	const records = [
@@ -2033,17 +2036,17 @@ function nextCommands(chain: ChainRecord, view: ReturnType<typeof sessionView>["
 	const deletes = openDeletes(chain, now);
 	const commands = [
 		...view.halts.map((halt) => resumeCommand(name, halt.kind)),
-		...(busy ? [] : records),
+		...records,
 		...(deletes ? [`after ${new Date(deletes.release).toISOString()}: ${resolve} delete`] : []),
 		// A snapshot that can't be read stops every waive.
 		...(view.restoreComplete === "unreadable" ? [`sudo gh-broker scrub retire ${name}`] : waivableNow(chain)),
-		...Object.keys(chain.unlocked ?? {}).map((number) => waiveWords(chain, "lock", number, "--reason <text>"))
+		// Waiving a lock that is owed while its issue is away would make the broker forget it.
+		...Object.keys(chain.unlocked ?? {})
+			.filter((number) => !inHolding(chain, Number(number)))
+			.map((number) => waiveWords(chain, "lock", number, "--reason <text>"))
 	];
 	const lines = [...new Set(commands)].map((command) => `Next for ${chain.oldName}: ${command}`);
-	return [
-		...(lines.length > 0 ? ["If the agent can't go on by itself:", ...lines] : []),
-		...(busy && records.length > 0 ? ["A call is running. Look again when it is done; if it hangs, restart the broker."] : [])
-	];
+	return lines.length > 0 ? ["If the agent can't go on by itself:", ...lines] : [];
 }
 
 /** `sudo gh-broker scrub status [<chain>]` (#555). It takes no lock and writes nothing, so it works beside a running
@@ -2063,15 +2066,14 @@ function status(rest: string[], config: ConfigLayer, d: ScrubDeps): number {
 			d.log('Restore an earlier state with "sudo gh-broker scrub import <file>", or start empty with "sudo gh-broker scrub reset".');
 		return 1;
 	}
-	let busy: boolean;
+	// A running call writes what every command acts on: with one, this line is all root is told to do.
+	let wait: string | undefined;
+	const again = "Look again when it is done; if it hangs, restart the broker.";
 	try {
-		const running = runningCalls(path);
-		busy = running.length > 0;
-		if (busy) d.log(`Note: ${runningText(running)}. What follows may change.`);
+		if (runningCalls(path).length > 0) wait = `A call is running. ${again}`;
 	} catch (err) {
 		// A folder that was never made has no marks either: only a state with something in it needs them.
-		busy = reading.status === "ok";
-		if (busy) d.log(`Whether a call is running can't be told (${errMessage(err)}). Restart the broker to have it marked.`);
+		if (reading.status === "ok") wait = `A call may be running. ${again} Whether one is can't be told (${errMessage(err)}).`;
 	}
 	const { state } = reading;
 	const now = effectiveNow(state, d.now());
@@ -2088,9 +2090,9 @@ function status(rest: string[], config: ConfigLayer, d: ScrubDeps): number {
 		shown++;
 		d.log(`Agent ${agent}:`);
 		for (const line of JSON.stringify({ chains: own.map((o) => o.entry), grants }, null, 2).split("\n")) d.log(line);
-		for (const { entry, chain } of own) {
+		for (const { entry, chain } of wait ? [] : own) {
 			if (!chain) continue;
-			if (!chainOver(chain)) for (const line of nextCommands(chain, entry, now, busy)) d.log(line);
+			if (!chainOver(chain)) for (const line of nextCommands(chain, entry, now)) d.log(line);
 			if (actionsSwitch(chain)) d.log(switchLeft(chain));
 		}
 	}
@@ -2100,6 +2102,7 @@ function status(rest: string[], config: ConfigLayer, d: ScrubDeps): number {
 		if (!scrub.holdingLock || !scrub.chains.every(chainOver)) continue;
 		if (named && !scrub.chains.some((c) => wanted(c.oldName))) continue;
 		shown++;
+		if (wait) continue;
 		const words = scrubWords([scrub.scrubId]).map(shellQuote).join(" ");
 		d.log(`Scrub ${scrub.scrubId} holds the lock on the holding repo with no unfinished chain: sudo gh-broker scrub lock-clear ${words}`);
 	}
@@ -2107,7 +2110,8 @@ function status(rest: string[], config: ConfigLayer, d: ScrubDeps): number {
 		if (named) throw new Error(`no chain and no batch item at ${named} in the scrub store`);
 		d.log("No scrub chains and no batch approvals.");
 	}
-	if (handOverLine)
+	if (wait) d.log(wait);
+	else if (handOverLine)
 		d.log("If an agent or its key is gone: sudo gh-broker scrub hand-over <scrub id or repo> --agent <user> --key <sha256>");
 	return 0;
 }
