@@ -100,8 +100,12 @@ describe("a locked issue on its way out", () => {
 				seen.push(c.unlocked, c.transfers && Object.keys(c.transfers), Object.keys(c.movedOut));
 			})
 		});
+		const writes = vi.spyOn(t.h.store, "write");
 		await t.act("issue_transfer_out");
 		expect(seen).toEqual([{ "1": RESOLVED }, ["node-1"], ["pending:node-1"]]);
+		// The first save that records the move already holds it.
+		const recorded = writes.mock.calls.map(([state]) => state.scrubs["scrub-1"]!.chains[0]!).find((c) => c.movedOut["pending:node-1"]);
+		expect(recorded?.unlocked).toEqual({ "1": RESOLVED });
 	});
 
 	it("takes its two write slots before the record is saved, and none after it", async () => {
@@ -435,9 +439,9 @@ describe("root's commands", () => {
 	});
 
 	it("resolve --gone drops what the lost issue was owed", async () => {
-		const t = root(before("moved-out", { "node-1": inHolding(1) }, { unlocked: { "1": RESOLVED } }));
+		const t = root(before("moved-out", { "node-1": inHolding(1) }, { unlocked: { "1": RESOLVED, "2": RESOLVED } }));
 		await t.command("resolve", REPO, "node-1", "--gone", "--reason", "not found");
-		expect(t.stored().unlocked).toBeUndefined();
+		expect(t.stored().unlocked).toEqual({ "2": RESOLVED });
 	});
 
 	it("retire lists what is still unlocked", async () => {
