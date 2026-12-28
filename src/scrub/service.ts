@@ -87,7 +87,7 @@ import type { HoldingMarker } from "../core/verbs/scrub/holding-lock.ts";
 import { acquiredAtOf, markerRefusal, stateLockRefusal } from "./lock-check.ts";
 import { MARKER_TICK_MS, MarkerKeeper, markerSignature } from "./marker.ts";
 import type { SnapshotRead } from "../core/verbs/scrub/snapshot.ts";
-import { givenUp, type ScrubGithub } from "./github.ts";
+import { givenUp, SearchCantTell, type ScrubGithub } from "./github.ts";
 import { Pacer } from "./pacer.ts";
 import {
 	ACTIONS,
@@ -5852,10 +5852,15 @@ export class ScrubService implements ScrubVerbs {
 		const { chain } = this.resolveSentScope(this.mustRead(), action, scope);
 		const waits = deleteWaits(chain, this.now(), tail);
 		const outcome = settled.is === "open" ? settled.outcome : undefined;
-		const failed = outcome?.is === "unreachable" ? errMessage(outcome.error) : outcome?.is === "unknown" ? outcome.unread : undefined;
-		if (waits === undefined || settled.is !== "open" || failed === undefined) return { chain, waits };
+		const failed = outcome?.is === "unreachable" ? outcome.error : outcome?.is === "unknown" ? outcome.unread : undefined;
+		// The one place that says whether GitHub couldn't be asked, for a move out and a move back.
+		if (waits === undefined || settled.is !== "open" || failed === undefined || failed instanceof SearchCantTell) return { chain, waits };
 		const number = settled.move.record.originalNumber;
-		return { chain, waits, unread: `Issue #${number} is being moved and GitHub couldn't be asked where it is (${escapeText(failed)}).` };
+		return {
+			chain,
+			waits,
+			unread: `Issue #${number} is being moved and GitHub couldn't be asked where it is (${escapeText(errMessage(failed))}).`
+		};
 	}
 
 	/** The refusal for a move this call could not confirm. */

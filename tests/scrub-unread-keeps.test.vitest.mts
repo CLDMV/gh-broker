@@ -92,6 +92,19 @@ async function kept(h: H, id: string, consume: () => Promise<unknown>, words: st
 	expect(h.readState().reservation!.spentAt).toBeUndefined();
 }
 
+const AT = "2026-11-01T10:00:00Z";
+const issue = (id: string, from: number[]) => ({
+	id,
+	number: 1,
+	createdAt: AT,
+	timelineItems: { nodes: from.map((databaseId) => ({ fromRepository: { databaseId } })) }
+});
+/** A client that answers the issue listing of the repo `databaseId`; with `hasNextPage` it never ends. */
+const listing = (databaseId: number, nodes: unknown[], hasNextPage: boolean) => {
+	const data = { data: { repository: { databaseId, issues: { pageInfo: { hasNextPage, endCursor: hasNextPage ? "c" : null }, nodes } } } };
+	return { request: vi.fn(async () => ({ data })) } as never;
+};
+
 const identityFails = (h: H) => vi.mocked(h.github.identity).mockRejectedValueOnce(down());
 const setFails = (h: H) => vi.mocked(h.github.destructionSet).mockRejectedValueOnce(down());
 const npmFails = (h: H) => vi.mocked(h.github.npmProvenance).mockRejectedValueOnce(down());
@@ -248,6 +261,23 @@ describe("a move GitHub can't be asked about", () => {
 		expect(h.readState().reservation).toBeNull();
 	});
 
+	it.each<[string, unknown[], boolean]>([
+		["stops at its page cap", [issue("I_a", [2])], true],
+		["finds a list of transfers full", [issue("I_a", Array<number>(100).fill(2))], false]
+	])("of a move back voids when the search %s", async (_name, nodes, hasNextPage) => {
+		const { h, consume } = await reserved("repo_delete");
+		const state = h.readState();
+		const chain = state.scrubs["scrub-1"]!.chains[0]!;
+		chain.movedOut["node-9"] = { originalNumber: 9, resolution: "in-holding", createdAt: AT };
+		chain.transfers = { "node-9": AT };
+		h.store.write(state);
+		const real = scrubGithub(() => listing(11, nodes, hasNextPage), "example-org/holding");
+		Object.assign(h.github, { issuesAt: vi.fn(real.issuesAt) });
+		await expect(consume()).rejects.toThrow("Issue #9 is being moved and GitHub hasn't confirmed it");
+		expect(h.github.issuesAt).toHaveBeenCalled();
+		expect(h.readState().reservation).toBeNull();
+	});
+
 	it("voids when the move is found still open", async () => {
 		const { h, consume } = await moving();
 		vi.mocked(h.github.issueNodeById).mockResolvedValue({ nodeId: "node-9", repoId: 11, number: 9 } as never);
@@ -363,17 +393,8 @@ describe("what a kept approval doesn't outlive", () => {
 });
 
 describe("the search in holding", () => {
-	const issue = (id: string, from: number[]) => ({
-		id,
-		number: 1,
-		createdAt: "2026-11-01T10:00:00Z",
-		timelineItems: { nodes: from.map((databaseId) => ({ fromRepository: { databaseId } })) }
-	});
-	const search = (nodes: unknown[], createdAt = "2026-11-01T10:00:00Z", hasNextPage = false) => {
-		const data = { data: { repository: { issues: { pageInfo: { hasNextPage, endCursor: hasNextPage ? "c" : null }, nodes } } } };
-		const client = { request: vi.fn(async () => ({ data })) };
-		return scrubGithub(() => client as never, "example-org/holding").findTransferredIssue(11, createdAt);
-	};
+	const search = (nodes: unknown[], createdAt = AT, hasNextPage = false) =>
+		scrubGithub(() => listing(22, nodes, hasNextPage), "example-org/holding").findTransferredIssue(11, createdAt);
 
 	it.each<[string, () => Promise<unknown>, string]>([
 		["stops at its page cap", () => search([issue("I_a", [99])], undefined, true), "page cap"],

@@ -22,7 +22,7 @@
  * writes.
  */
 
-import { couldBeFrom, SearchCantTell, sourcePlace, theTransferred, type ListedIssue, type ScrubGithub } from "./github.ts";
+import { couldBeFrom, sourcePlace, theTransferred, type ListedIssue, type ScrubGithub } from "./github.ts";
 import { errMessage } from "./narrow.ts";
 import {
 	issuesInHolding,
@@ -119,8 +119,8 @@ export type Seen =
 	| ({ is: "arrived" } & Arrival)
 	/** Still where the request would take it from. */
 	| { is: "there"; number: number }
-	/** Can't tell. `apart` is set where only a person or root can get on; `unread` where GitHub didn't answer the search. */
-	| { is: "unknown"; why: string; apart?: boolean; unread?: string }
+	/** Can't tell. `apart` is set where only a person or root can get on; `unread` is what the search failed with. */
+	| { is: "unknown"; why: string; apart?: boolean; unread?: unknown }
 	| { is: "unreachable"; error: unknown };
 
 export type MoveReads = Pick<ScrubGithub, "issueNodeById" | "findTransferredIssue" | "issuesAt" | "issueAt">;
@@ -377,8 +377,7 @@ async function searchHolding(
 		return { is: "arrived", to: "holding", keys: [key], nodes: [{ nodeId: hit.nodeId, number: hit.number }], searched: true };
 	} catch (err) {
 		const why = `${which}: ${sentence(errMessage(err))} ${recovery}`;
-		const asked = answered || err instanceof SearchCantTell;
-		return { is: "unknown", apart: true, why, ...(asked ? {} : { unread: errMessage(err) }) };
+		return { is: "unknown", apart: true, why, ...(answered ? {} : { unread: err }) };
 	}
 }
 
@@ -528,7 +527,7 @@ export type Outcome =
 	| { is: "waiting"; number?: number; error?: unknown; held?: string }
 	/** A repeat was refused, which says nothing about the request before it. */
 	| { is: "refused-again"; error: unknown }
-	| { is: "unknown"; why: string; apart?: boolean; unread?: string; error?: unknown }
+	| { is: "unknown"; why: string; apart?: boolean; unread?: unknown; error?: unknown }
 	/** A look failed. `sent` says whether this call sent anything. */
 	| { is: "unreachable"; sent: boolean; error: unknown };
 
