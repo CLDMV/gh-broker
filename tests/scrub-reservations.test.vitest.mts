@@ -897,7 +897,7 @@ describe("reserve", () => {
 			}
 		);
 		await expect(service2.handle(h2.reserveArgs(), h2.caller)).rejects.toThrow(
-			/scrub reserve: no repo at example-org\/repo \(or the scrub credential cannot see it\)/
+			/scrub reserve: no repo at the "owner" and "repo" given \(or the scrub credential cannot see it\)/
 		);
 		expect(h2.readState().reservation).toBeNull(); // nothing was reserved
 	});

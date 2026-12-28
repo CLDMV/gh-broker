@@ -4,7 +4,7 @@ import { afterAll, describe, expect, it, vi } from "vitest";
 import type { IssueHistory } from "../src/scrub/history.ts";
 import type { ChainRecord } from "../src/scrub/types.ts";
 import { listPrint, readList } from "../src/scrub/words-store.ts";
-import { chain, cleanRestoreDirs, iso, restoreHarness, scrubFixture, T0 } from "./helpers/scrub-restore-harness.mts";
+import { caller, chain, cleanRestoreDirs, iso, restoreHarness, scrubFixture, T0 } from "./helpers/scrub-restore-harness.mts";
 
 afterAll(cleanRestoreDirs);
 
@@ -56,7 +56,8 @@ function setup(over: Partial<ChainRecord> = {}) {
 		onboarding: { workflow: "org-onboarding.yml", repo: "example-org/tools", runId: 5, bound: true, dispatchedAt: iso(T0) },
 		...over
 	});
-	const h = restoreHarness(scrubFixture([done]), gh);
+	// With the `grants` list a parsed state always has: `session_status` reads it.
+	const h = restoreHarness({ ...scrubFixture([done]), grants: [] }, gh);
 	Object.assign(h.service, { repoIds: () => ({ holdingId: 2 }) });
 	const act = async (action: string, args: Record<string, unknown> = {}): Promise<any> => h.call({ action, ...args });
 	const record = (): any => h.readState().scrubs["scrub-1"]!.chains[0];
@@ -72,7 +73,8 @@ function setup(over: Partial<ChainRecord> = {}) {
 		const file = readList(h.statePath, "scrub-1", 11, held.id)!;
 		change({ words: { ...held, approved: iso(T0), print: listPrint("nonce-1", file) } });
 	};
-	const status = async (): Promise<any> => (await act("session_status")).chains[0];
+	// `session_status` takes no token, which `act` sends.
+	const status = async (): Promise<any> => ((await h.service.handle({ action: "session_status" }, caller)).result as any).chains[0];
 	return { ...h, gh, seen, act, record, change, list, status };
 }
 
