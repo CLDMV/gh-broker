@@ -251,6 +251,26 @@ describe("which list counts", () => {
 	});
 });
 
+describe("a further session that takes the snapshot the first open couldn't", () => {
+	it("raises the highest number to the list's, so the delete goes through", async () => {
+		const h = harness({ chains: [chainFixture({ phase: "open", snapshot: null, movedOut: {}, sessions: [], maxNumber: 40 })] });
+		(h.github.destructionSet as Mock).mockResolvedValue(READ_SET({ pullRequests: 1 }));
+		(h.github.maxIssueNumber as Mock).mockResolvedValue(41);
+		(h.github.readSnapshot as Mock).mockResolvedValue(snapshot({ "41": "open" }));
+		h.github.pullStates = vi.fn(async () => ({ "41": "open" as const }));
+		const args = { session: "sess-1", scrubToken: "tok-1" };
+		const repo = { owner: "example-org", repo: "repo" };
+		await h.call({ action: "reserve", kind: "open", ...repo, ...args, continuation: true, budgets: { transfersOut: 5 } });
+		await h.call({ action: "session_open", reservationId: h.readState().reservation!.id, otp: "123456", ...args });
+		expect(chainOf(h).maxNumber).toBe(41);
+		await h.call({ action: "issue_transfer_out", ...args });
+		h.clock.t += 121_000;
+		await h.call({ action: "reserve", kind: "delete", ...repo, ...args, pulls: { saved: 1 } });
+		await h.call({ action: "repo_delete", reservationId: h.readState().reservation!.id, otp: "123456", ...args });
+		expect(h.github.repoDelete).toHaveBeenCalled();
+	});
+});
+
 describe("the walk on a pull request's number", () => {
 	it("refuses a plain placeholder there, and kind pull anywhere else", async () => {
 		const h = walking();
@@ -497,6 +517,24 @@ describe("the walk's table and records", () => {
 		expect(await made.create({ kind: "pull" })).toMatchObject({
 			next: 'the notice for pull request 2 is made but still open (no) — call placeholder_create with kind "pull" again'
 		});
+	});
+
+	it("says the op stays spent when a later close gets no answer", async () => {
+		const h = walking({ maxNumber: 2, nextNumber: 3, pulls: { "2": { nodeId: "notice-2", number: 2, closed: false } } });
+		h.setIssueState.mockRejectedValue(new Error("socket hang up"));
+		expect(await h.create({ kind: "pull" })).toMatchObject({
+			next: 'the notice for pull request 2 is made but still open (socket hang up), so the op stays spent — call placeholder_create with kind "pull" again'
+		});
+	});
+
+	it("names a notice, not a placeholder, where the notice it made can't be saved", async () => {
+		const h = walking();
+		const write = h.store.write.bind(h.store);
+		vi.spyOn(h.store, "write").mockImplementation((...args: Parameters<typeof write>) => {
+			if (h.createIssue.mock.calls.length > 0) throw new Error("disk full");
+			return write(...args);
+		});
+		await expect(h.create({ kind: "pull" })).rejects.toThrow(/the notice was created as #2/);
 	});
 
 	it("records a close on the second try when another writer saved in between", async () => {
