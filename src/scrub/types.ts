@@ -614,6 +614,14 @@ function parseDestructionSet(v: unknown): DestructionSet | undefined {
 			...(secrets !== undefined ? { secrets } : {})
 		};
 	}
+	let stops: DestructionSet["stops"];
+	if (v.stops !== undefined) {
+		if (!isObject(v.stops)) return undefined;
+		const { archived, format, immutable } = v.stops;
+		if (typeof archived !== "boolean" || (format !== "sha1" && format !== "sha256")) return undefined;
+		if (!Array.isArray(immutable) || !immutable.every((t): t is string => typeof t === "string")) return undefined;
+		stops = { archived, format, immutable };
+	}
 	// `hidden` is shown, never compared: kept when well-formed, dropped otherwise.
 	const hiddenForks = isObject(v.hidden) && isCount(v.hidden.forks) && v.hidden.forks > 0 ? v.hidden.forks : undefined;
 	return {
@@ -633,6 +641,7 @@ function parseDestructionSet(v: unknown): DestructionSet | undefined {
 		stars: v.stars,
 		watchers: v.watchers,
 		...(identities !== undefined ? { identities } : {}),
+		...(stops !== undefined ? { stops } : {}),
 		...(hiddenForks !== undefined ? { hidden: { forks: hiddenForks } } : {})
 	};
 }

@@ -69,6 +69,7 @@ const READ_SET = (over: Record<string, unknown> = {}) => ({
 	deployKeys: 0,
 	stars: 2,
 	watchers: 2,
+	stops: { archived: false, format: "sha1", immutable: [] },
 	...over
 });
 

@@ -30,7 +30,21 @@
  */
 
 import type { Octokit } from "@octokit/core";
-import { errStatus, gql, gqlOptional, readList, recordOf, req, withSignal, type Endpoints, type ListSpec, type RowOf } from "./rest.ts";
+import { escapeText } from "../../../escape-text.ts";
+import {
+	answerStatus,
+	errMessage,
+	errStatus,
+	gql,
+	gqlOptional,
+	readList,
+	recordOf,
+	req,
+	withSignal,
+	type Endpoints,
+	type ListSpec,
+	type RowOf
+} from "./rest.ts";
 
 /** Each entry's identity for the entries whose growth is judged by identity as well as
  * count (design §3c, "How grown is judged"): the id or name, never a value. A field the
@@ -42,6 +56,14 @@ export interface DestructionIdentities {
 	packages?: string[];
 	securityAdvisories?: string[];
 	secrets?: { repo?: string[]; environment?: string[]; dependabot?: string[]; codespaces?: string[] };
+}
+
+/** What can stop a scrub, read whole or not at all. */
+export interface RepoStops {
+	archived: boolean;
+	format: "sha1" | "sha256";
+	/** The tags of the releases marked immutable: GitHub never lets one be used again under the repo's name. */
+	immutable: string[];
 }
 
 export interface DestructionSet {
@@ -66,6 +88,10 @@ export interface DestructionSet {
 	identities?: DestructionIdentities;
 	/** What the credential cannot see: `forks` is how many more forks GitHub counts than the list shows. Shown, never compared. */
 	hidden?: { forks: number };
+	/** Absent means not known, which refuses a reserve: it never stands for "nothing stops". */
+	stops?: RepoStops;
+	/** Why `stops` is missing. Never read back from the store. */
+	gap?: string;
 	/** Why a field is unknown, keyed like `unknownDestructionKey` (`releases`, `secrets.repo`). Never stored: a set with a reason is never reserved. */
 	unread?: Record<string, string>;
 }
@@ -84,6 +110,35 @@ const LISTS = {
 	releases: { id: (row: Record<string, unknown>) => row.id, pages: 50 },
 	advisories: { id: (row: Record<string, unknown>) => row.ghsa_id, pages: 1 }
 } satisfies Record<string, ListSpec>;
+
+/** The stops from the repository, its release list and its object format, or why one of them is missing. */
+async function readStops(
+	octokit: Octokit,
+	base: { owner: string; repo: string },
+	archived: unknown,
+	releases: ReadonlyArray<{ immutable?: unknown; tag_name?: unknown }> | null,
+	opts: { signal?: AbortSignal }
+): Promise<{ stops: RepoStops } | { gap: string }> {
+	const name = `${base.owner}/${base.repo}`;
+	if (typeof archived !== "boolean") return { gap: `${name} has no archived mark` };
+	if (releases === null) return { gap: `The release list of ${name} could not be read` };
+	const immutable: string[] = [];
+	for (const release of releases) {
+		const tag = typeof release.tag_name === "string" ? release.tag_name : "";
+		if (typeof release.immutable !== "boolean") return { gap: `Release ${escapeText(tag)} of ${name} has no immutable mark` };
+		if (!release.immutable) continue;
+		if (!tag) return { gap: `An immutable release of ${name} has no tag` };
+		immutable.push(tag);
+	}
+	try {
+		const res = await req(octokit, "GET /repos/{owner}/{repo}/hash-algorithm", { ...base, ...withSignal(opts) });
+		const format: unknown = res.data.hash_algorithm;
+		if (format === "sha1" || format === "sha256") return { stops: { archived, format, immutable } };
+		return { gap: `The object format of ${name} is not one scrub knows` };
+	} catch (err) {
+		return { gap: `The object format of ${name} could not be read (${answerStatus(err) ?? escapeText(errMessage(err))})` };
+	}
+}
 
 /** One list through the reader. A list the reader cannot vouch for is `null`, with its reason in `unread[key]`. */
 async function walk<R extends keyof Endpoints>(
@@ -306,6 +361,7 @@ export async function readDestructionSet(
 		}
 		if (unread.releaseAssets === undefined) set.releaseAssets = assets;
 	} else unread.releaseAssets = String(unread.releases); // the walk above recorded why
+	Object.assign(set, await readStops(octokit, base, d.archived, releaseItems, opts));
 
 	// Projects (only when they are on; off means zero). The classic projects API is
 	// RETIRED upstream (the route is gone from @octokit/openapi): GitHub answers 410 Gone
