@@ -9750,7 +9750,7 @@ export class ScrubService implements ScrubVerbs {
 			const pending = pendingAt(state, scope, createdAt, []);
 			if (pending.length > 0) {
 				// `resolve` settles only a record of a chain that hasn't ended.
-				for (const other of chains.filter((c) => c.phase !== "finished" && c.phase !== "aborted")) {
+				for (const other of chains.filter((c) => !chainOver(c))) {
 					const key = pending.find((k) => k in other.movedOut)?.slice("pending:".length);
 					if (key)
 						throw refuse(
