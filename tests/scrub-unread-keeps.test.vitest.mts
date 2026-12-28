@@ -20,6 +20,7 @@
 
 import { afterAll, describe, expect, it, vi } from "vitest";
 import { scrubGithub, SearchCantTell } from "../src/scrub/github.ts";
+import { countLiveSessions } from "../src/scrub/reservations.ts";
 import { chainFixture, cleanHarnessDirs, harness, iso, READ_SET, T0 } from "./scrub-batch-harness.mjs";
 
 afterAll(() => cleanHarnessDirs());
@@ -382,13 +383,17 @@ describe("what a kept approval doesn't outlive", () => {
 		const { h, id, consume } = await reserved("repo_delete", { sessions: [session] });
 		vi.mocked(h.github.identity).mockRejectedValue(down());
 		await kept(h, id, consume, STILL_PENDING);
-		h.clock.t = Date.parse(h.readState().reservation!.expiresAt) + 1;
+		const ends = Date.parse(h.readState().reservation!.expiresAt);
+		expect(countLiveSessions(h.readState(), ends - 1)).toBe(1);
+		h.clock.t = ends + 1;
 		await expect(consume()).rejects.toThrow("expired");
 		expect(h.gate.authorizeOnce).not.toHaveBeenCalled();
 		expect(h.readState().reservation).toBeNull();
+		expect(countLiveSessions(h.readState(), ends)).toBe(0);
 		h.clock.t += 600_000; // past the pause after an approval
 		vi.mocked(h.github.identity).mockResolvedValue({ id: 11, fullName: "example-org/repo" } as never);
-		await expect(h.call({ action: "reserve", kind: "delete", owner: "example-org", repo: "repo", ...ARGS })).rejects.toThrow(/session/);
+		await h.call({ action: "reserve", kind: "delete", owner: "example-org", repo: "repo", ...ARGS });
+		expect(h.readState().reservation).toMatchObject({ kind: "delete" });
 	});
 
 	it("is voided by a failed read after the code, which says the code was used", async () => {
