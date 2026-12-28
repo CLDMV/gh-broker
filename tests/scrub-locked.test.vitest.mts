@@ -6,7 +6,17 @@ import { readFileSync, renameSync } from "node:fs";
 import { join } from "node:path";
 import { scrubCommand, writeScrubFile } from "../src/cli/scrub.ts";
 import { scrubGithub, type ScrubGithub } from "../src/scrub/github.ts";
-import { hashToken, landedDebts, lockDue, lockOf, lockWrites, owing, paid, recordedForDelete } from "../src/scrub/reservations.ts";
+import {
+	hashToken,
+	landedDebts,
+	lockDue,
+	lockOf,
+	lockWrites,
+	owedLock,
+	owing,
+	paid,
+	recordedForDelete
+} from "../src/scrub/reservations.ts";
 import { readScrubFile } from "../src/scrub/store.ts";
 import type { ChainRecord, ScrubState } from "../src/scrub/types.ts";
 import { T0, actionArgs, chain, cleanRestoreDirs, iso, restoreHarness, scrubFixture } from "./helpers/scrub-restore-harness.mts";
@@ -164,6 +174,21 @@ describe("a locked issue on its way out", () => {
 		expect(t.stored().unlocked).toEqual({ "1": RESOLVED });
 	});
 
+	it.each(["issue_transfer_out", "abort"])(
+		"isn't unlocked or sent by %s where the reason is one the broker doesn't know",
+		async (action) => {
+			const lock = { reason: null, unknown: true as const };
+			const t =
+				action === "abort"
+					? movingBack("abort", { issueNodeById: vi.fn(async () => ({ nodeId: "node-1", number: 12, repoDatabaseId: HOLDING_ID, lock })) })
+					: movingOut({ issueNode: vi.fn(async () => ({ ...lockedNode, lock })) });
+			await expect(t.act(action)).rejects.toThrow(/reason this broker doesn't know.*by hand/);
+			expect(t.unlock).not.toHaveBeenCalled();
+			expect(t.h.github.transferNode).not.toHaveBeenCalled();
+			expect(t.h.github.transferIssueToHolding).not.toHaveBeenCalled();
+		}
+	);
+
 	it("isn't unlocked where GitHub shows it in another repo", async () => {
 		const t = movingBack("abort", {
 			issueNodeById: vi.fn(async (): Promise<Node> => ({ nodeId: "node-1", number: 5, repoDatabaseId: 33, lock: RESOLVED }))
@@ -286,8 +311,69 @@ describe("a chain that abort ends", () => {
 			})
 		});
 		await expect(t.act("abort")).resolves.toMatchObject({ phase: "aborted" });
-		expect(t.h.manual()).toContain(`issue #31 of ${REPO} (originally #1) was unlocked by the broker`);
-		expect(t.h.manual()).toContain("reason resolved");
+		expect(t.h.manual()).toContain(`issue #31 of ${REPO} (originally #1), reason resolved: unlocked by the broker`);
+	});
+
+	// #1 and #2 came back in earlier calls, where their locks failed; this call brings back #3 and ends the chain.
+	const threeOwed = (gh: Partial<ScrubGithub>) =>
+		setup(
+			before(
+				"moved-out",
+				{
+					"node-1": { originalNumber: 1, resolution: "returned" },
+					"node-2": { originalNumber: 2, resolution: "returned" },
+					"node-3": inHolding(3)
+				},
+				{ unlocked: { "1": { ...RESOLVED, number: 31 }, "2": { ...RESOLVED, number: 32 }, "3": RESOLVED } }
+			),
+			{
+				issueNodeById: vi.fn(async (): Promise<Node> => ({ nodeId: "node-3", number: 12, repoDatabaseId: HOLDING_ID, lock: RESOLVED })),
+				transferNode: vi.fn(async () => ({ number: 33, fullName: REPO, nodeId: "node-back" })),
+				...gh
+			}
+		);
+
+	it.each([429, 403])("names every issue still to be locked where the first lock answers %i", async (status) => {
+		const t = threeOwed({
+			lockIssue: vi.fn(async () => {
+				throw Object.assign(new Error("not now"), { status, response: { status, headers: {} } });
+			})
+		});
+		await expect(t.act("abort")).resolves.toMatchObject({ phase: "aborted", unlocked: [1, 2, 3] });
+		expect(t.lock).toHaveBeenCalledTimes(1);
+		for (const [now, was] of [
+			[31, 1],
+			[32, 2],
+			[33, 3]
+		])
+			expect(t.h.manual()).toContain(`issue #${now} of ${REPO} (originally #${was}), reason resolved: unlocked by the broker`);
+	});
+
+	// A process that dies in the lock request leaves what was saved before it.
+	it("has every such issue named before the first lock is asked for", async () => {
+		const saved: string[] = [];
+		const t = threeOwed({
+			lockIssue: vi.fn(async () => {
+				saved.push(`${t.h.manual()}${JSON.stringify(t.h.readState().manual ?? [])}`);
+			})
+		});
+		await t.act("abort");
+		for (const was of [1, 2, 3]) expect(saved[0]).toContain(`(originally #${was}), reason resolved: unlocked by the broker`);
+		expect(t.h.manual()).toContain(`issue #33 of ${REPO} (originally #3), reason resolved: the broker has locked it again`);
+	});
+
+	it("locks nothing on a chain halted while the transfer ran", async () => {
+		const t = movingBack("abort", {
+			transferNode: vi.fn(async () => {
+				const state = t.h.readState();
+				state.scrubs["scrub-1"]!.chains[0]!.halt = { at: AT, reason: "halted meanwhile", kind: "foreign" };
+				t.h.store.write(state);
+				return { number: 31, fullName: REPO, nodeId: "node-back" };
+			})
+		});
+		await t.act("abort").catch(() => undefined);
+		expect(t.h.github.transferNode).toHaveBeenCalled();
+		expect(t.lock).not.toHaveBeenCalled();
 	});
 
 	it("locks nothing in another repo at the name", async () => {
@@ -312,6 +398,15 @@ describe("relink lock and finish", () => {
 		await expect(t.act("relink", { original: 1, field: "lock" })).resolves.toMatchObject({ applied: true });
 		expect(t.lock).toHaveBeenCalledWith(REPO, 1, "spam");
 		expect(t.stored().unlocked).toBeUndefined();
+	});
+
+	it("relink uses the reason the broker last put back, not the snapshot's", async () => {
+		const snapshot = { ...chain().snapshot!, issueState: { "1": { locked: true, pinned: false, activeLockReason: "resolved" as const } } };
+		const t = setup(
+			chain({ phase: "created", snapshot, movedOut: { "node-1": landed(1, "rebuilt-pending") }, locks: { "1": { reason: "spam" } } })
+		);
+		await t.act("relink", { original: 1, field: "lock" });
+		expect(t.lock).toHaveBeenCalledWith(REPO, 1, "spam");
 	});
 
 	const done = (over: Partial<ChainRecord>): ChainRecord =>
@@ -387,8 +482,19 @@ describe("what is owed", () => {
 		expect(lockOf(chain({ snapshot, unlocked: { "1": RESOLVED } }), 1)).toEqual(RESOLVED);
 		expect(lockOf(chain(), 1)).toBeUndefined();
 		expect(paid(chain({ unlocked: { "1": RESOLVED } }), 1).unlocked).toBeUndefined();
+		expect(lockOf(paid(chain({ snapshot, unlocked: { "1": RESOLVED } }), 1), 1)).toEqual(RESOLVED);
 		expect(lockWrites(chain({ snapshot }))).toBe(2);
 		expect(recordedForDelete("delete", chain({ snapshot }))).toEqual([expect.stringContaining("Locked issue #1 is unlocked for its move")]);
+	});
+
+	it("is named by where the issue is now, or by its original number where that can't be told", () => {
+		const moved = chain({ movedOut: { "node-1": { ...landed(1), landedNumber: 7 } }, unlocked: { "1": RESOLVED } });
+		expect(owedLock(moved, 1)).toBe(`issue #7 of ${REPO} (originally #1), reason resolved`);
+		expect(owedLock(owed({ "node-1": inHolding(1) }), 1)).toBe(`the issue that was #1 of ${REPO}, reason resolved`);
+	});
+
+	it("keeps the reason put back through the state file", () => {
+		expect(setup(chain({ locks: { "1": { reason: "spam" } } })).stored().locks).toEqual({ "1": { reason: "spam" } });
 	});
 
 	it("is read back from the state file, and a bad entry refuses the file", () => {
@@ -431,10 +537,10 @@ describe("root's commands", () => {
 	}
 
 	it("waive lock stops the broker owing it, and says to lock it by hand", async () => {
-		const t = root(chain({ unlocked: { "1": RESOLVED } }));
+		const t = root(chain({ movedOut: { "node-1": { ...landed(1), landedNumber: 7 } }, unlocked: { "1": RESOLVED } }));
 		await t.command("waive", REPO, "lock", "1", "--reason", "leave it");
 		expect(t.stored().unlocked).toBeUndefined();
-		expect(t.out.join("\n")).toContain("Lock it by hand: issue #1, reason resolved");
+		expect(t.out.join("\n")).toContain(`Lock it by hand: issue #7 of ${REPO} (originally #1), reason resolved`);
 		await expect(t.command("waive", REPO, "lock", "2", "--reason", "x")).rejects.toThrow(/no lock is owed/);
 	});
 
@@ -445,9 +551,9 @@ describe("root's commands", () => {
 	});
 
 	it("retire lists what is still unlocked", async () => {
-		const t = root(chain({ unlocked: { "1": RESOLVED } }));
+		const t = root(before("moved-out", {}, { unlocked: { "1": RESOLVED } }));
 		await t.command("retire", REPO, "--strand", "0");
-		expect(t.out.join("\n")).toContain("not locked again, so lock by hand where each one is (1): #1 (resolved)");
+		expect(t.out.join("\n")).toContain(`lock by hand (1): issue #1 of ${REPO} (originally #1), reason resolved`);
 	});
 });
 
@@ -471,9 +577,9 @@ describe("the lock as GitHub gives it", () => {
 		await expect(read({ locked: true, activeLockReason: word })).resolves.toMatchObject({ lock: { reason } });
 	});
 
-	it("is absent on an unlocked issue, and a reason it doesn't know fails the read", async () => {
+	it("is absent on an unlocked issue, and a reason it doesn't know is marked", async () => {
 		await expect(read({ locked: false, activeLockReason: null })).resolves.not.toHaveProperty("lock");
 		await expect(read({})).resolves.not.toHaveProperty("lock");
-		await expect(read({ locked: true, activeLockReason: "OTHER" })).rejects.toThrow(/doesn't know/);
+		await expect(read({ locked: true, activeLockReason: "OTHER" })).resolves.toMatchObject({ lock: { reason: null, unknown: true } });
 	});
 });
