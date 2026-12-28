@@ -272,3 +272,104 @@ describe("RubyGems", () => {
 		expect(read("example.gemspec", text)).toEqual(expected);
 	});
 });
+
+describe("a file that is made to be slow (#390)", () => {
+	// A wide limit: a pattern that grows with the square or the cube of such a text misses it by far.
+	const LIMIT = 20_000;
+	const inTime = <T,>(work: () => T): T => {
+		const start = performance.now();
+		const result = work();
+		expect(performance.now() - start).toBeLessThan(LIMIT);
+		return result;
+	};
+	const many = (line: string, size = 1_000_000): string => `${line}\n`.repeat(Math.ceil(size / (line.length + 1)));
+	const flows = ".github/workflows/a.yml";
+
+	it.each([
+		["spaces inside an unclosed ${{ under env:", flows, `env:\n${many(`  A: \${{${" ".repeat(9_900)}x`)}`],
+		["one long tag name", "pom.xml", `<${"a".repeat(1_000_000)}`],
+		["comment openings", "pom.xml", "<!--".repeat(250_000)],
+		["thousands of groupIds", "pom.xml", `<project>\n${many("<groupId>a</groupId>")}</project>`],
+		["thousands of hosts on a line", "push.sh", many("ghcr.io/example-org/".repeat(499))],
+		["long runs before hosts", "push.sh", many(`${" ".repeat(4_000)}${"-ghcr.io/ ghcr.io ".repeat(300)}`)],
+		[
+			"thousands of env names",
+			flows,
+			Array.from({ length: 30_000 }, (_, i) => `  A${i}: \${{ env.X${i} }}`).join("\n") + "\nrun: docker login ghcr.io"
+		],
+		["many starts of an id on a line", "a.nuspec", many(`${" ".repeat(5_000)}${"<id>".repeat(1_200)}`)],
+		["many starts of a gem name", "a.gemspec", many("a.name = ".repeat(1_000))],
+		["long spaces after group", "build.gradle", many(`group${" ".repeat(9_000)}x`)]
+	])("%s", { timeout: 120_000 }, (_what, path, text) => {
+		const found = inTime(() =>
+			path === "build.gradle" ? reader?.gradleNames([{ path, text: `publishing\n${text}` }]) : reader?.namesIn(path, text, REPO)
+		);
+		expect(found?.gaps.length).toBeGreaterThan(0);
+	});
+
+	it.each([
+		["a workflow", ".github/workflows/a.yml"],
+		["a script", "push.sh"],
+		["a project file", "a.csproj"],
+		["a gemspec", "a.gemspec"]
+	])("a line over the longest is a gap that says so, in %s", (_what, path) => {
+		const text = lines("docker push ghcr.io/example-org/worker", "x".repeat(10_001));
+		const PackageId = path.endsWith(".csproj") ? "<PackageId>a</PackageId>\n" : "";
+		expect(read(path, PackageId + text)).toEqual(gapAt(PackageId ? 3 : 2, "a line is too long to be read"));
+	});
+
+	it("a line of the longest length is read", () => {
+		const text = lines("docker push ghcr.io/example-org/worker", "x".repeat(10_000));
+		expect(read("push.sh", text)).toEqual(gives("container worker"));
+	});
+
+	it("a long line in a folder's Gradle files gives that gap and no name", () => {
+		const found = reader?.gradleNames([
+			{ path: "gradle.properties", text: "group=com.example" },
+			{ path: "build.gradle", text: lines("publishing", "x".repeat(10_001)) }
+		]);
+		expect(found).toEqual({ names: [], gaps: [{ file: "build.gradle", line: 2, why: "a line is too long to be read" }] });
+	});
+});
+
+describe("what is not taken over in silence (#390)", () => {
+	const why = "the Maven name couldn't be worked out";
+	const published = "publishing {";
+	const gradle = (files: Record<string, string>) => {
+		const found = reader?.gradleNames(Object.entries(files).map(([path, text]) => ({ path, text })));
+		return found && { names: found.names.map((n: any) => n.name), gaps: found.gaps.map((g: any) => `${g.file}:${g.line}: ${g.why}`) };
+	};
+
+	it("two names of the project are a gap", () => {
+		const settings = lines("rootProject.name = 'one'", "rootProject.name = 'two'");
+		expect(gradle({ "build.gradle": lines(published, "group = 'com.example'"), "settings.gradle": settings })).toEqual({
+			names: [],
+			gaps: [`settings.gradle:2: ${why}`]
+		});
+	});
+
+	it.each([
+		["build.gradle", 'group = "com.$x"'],
+		["build.gradle", "group=findProperty('g')"],
+		["gradle.properties", "group=${g}"]
+	])("a group in %s that can't be read is a gap, and no other is taken", (file, row) => {
+		const files: Record<string, string> = {
+			"build.gradle": published,
+			"settings.gradle": "rootProject.name = 'lib'",
+			"gradle.properties": "group=com.example"
+		};
+		files[file] = file === "build.gradle" ? lines(published, row) : row;
+		expect(gradle(files)).toEqual({ names: [], gaps: [`${file}:${file === "build.gradle" ? 2 : 1}: ${why}`] });
+	});
+
+	it("a script variable set to the host is a gap beside a named image", () => {
+		const text = lines(
+			"env:",
+			"  REGISTRY: ghcr.io",
+			"run: |",
+			"  docker push $REGISTRY/example-org/one",
+			"  docker push ghcr.io/example-org/two"
+		);
+		expect(read(".github/workflows/a.yml", text)).toEqual({ names: ["container two"], gaps: [`2: ${UNKNOWN}`] });
+	});
+});
