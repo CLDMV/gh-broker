@@ -4,12 +4,13 @@ import { isUnread, type Unread } from "../core/verbs/scrub/rest.ts";
 import { isRecord, isRecordArray } from "./narrow.ts";
 import { asRecord } from "./types.ts";
 
-export type NotRead = { unread: Unread | undefined };
+export type NotRead = { unread: Unread };
 export type Row<T> = { name: string; of: (side: T) => unknown; same: (a: unknown, b: unknown) => boolean };
 
-const notRead = (v: unknown): NotRead | undefined => {
-	if (v === undefined) return { unread: undefined };
-	return isUnread(v) ? { unread: v.unread } : undefined;
+/** Why a side of a row wasn't read, `undefined` for one that was. A missing value counts, with no reason to give. */
+const notRead = (v: unknown): { why?: Unread } | undefined => {
+	if (v === undefined) return {};
+	return isUnread(v) ? { why: v.unread } : undefined;
 };
 
 /** Which rows differ. One that either side couldn't read is `unread`, never `changed` and never left out. */
@@ -19,7 +20,7 @@ export function differences<T>(before: T, now: T, rows: Row<T>[]): { changed: st
 	for (const row of rows) {
 		const sides = [row.of(before), row.of(now)];
 		const [failed] = sides.flatMap((side) => notRead(side) ?? []);
-		if (failed) unread.push({ name: row.name, ...(failed.unread ? { why: failed.unread } : {}) });
+		if (failed) unread.push({ name: row.name, ...failed });
 		else if (!row.same(sides[0], sides[1])) changed.push(row.name);
 	}
 	return { changed, unread };
