@@ -15,11 +15,15 @@
 
 /** What stops a delete or an opening of a repo, and what each of those refusals says. */
 
+import { refuseRepoKind, type RepoIdentity } from "../core/verbs/scrub/repo-id.ts";
+import { setRefusal, stillApproved, unsaid } from "./approval.ts";
+import { deleteWaits } from "./moves.ts";
 import { iso } from "./narrow.ts";
-import { resumeCommand } from "./phases.ts";
-import { ackCovers, packagesLeftOut } from "./reservations.ts";
-import { SNAPSHOT_FORMAT, type ChainRecord, type ScrubRecord } from "./types.ts";
-import { openDeletes } from "./unanswered.ts";
+import { haltsOf, phaseRefusal, resumeCommand } from "./phases.ts";
+import { shownByList } from "./reads.ts";
+import { ackCovers, grantLive, newPackages, packagesLeftOut, pullListRefusal, rootRecords, sessionIsLive } from "./reservations.ts";
+import { SNAPSHOT_FORMAT, type ChainRecord, type HaltRecord, type ScrubRecord, type ScrubState, type SessionRecord } from "./types.ts";
+import { goneByEarlierDelete, openDeletes } from "./unanswered.ts";
 
 /** The way on when the registry shows a package the ack, or the list to be acked, doesn't name. `haltedAt` is the
  * repo whose chain a failed batch draw halts: root's resume comes before the reservation there. */
@@ -81,4 +85,151 @@ export function oldSnapshot(chain: ChainRecord): boolean {
 
 export function oldSnapshotText(fullName: string): string {
 	return `the snapshot at ${fullName} was taken by an older version and can miss settings — run abort until the issues are back (they get new numbers), then open the scrub again. settings_snapshot does not repair it. Nothing was reserved.`;
+}
+
+/** M1: the ONE halt gate — the primary halt or any accumulated one halts the chain.
+ * Every gate reads this, never `chain.halt` alone. */
+export function isHalted(chain: ChainRecord): boolean {
+	return chain.halt !== null || (chain.haltMore?.length ?? 0) > 0;
+}
+
+/** PC (design §4c, round-4 M-D): the ONE predicate for the unproven-create
+ * continuation window — the chain is in `deleted` with its create attempted and not
+ * proven, and not halted. The reserve's clash refusals, the consume's identity check
+ * and pcGate all read this; nothing else treats an unproven create as recoverable. */
+export function createUnprovenWindow(chain: ChainRecord): boolean {
+	return chain.phase === "deleted" && chain.create.attempted !== null && chain.create.confirmed === null && !isHalted(chain);
+}
+
+/** Round-3 SF2: the chain's first PC-labelled halt — the primary or an accumulated one.
+ * The primary-only reads missed a PC halt buried in haltMore; this is the one PC
+ * question, asked the same way everywhere (and the label the messages name). */
+export function pcHaltOf(c: ChainRecord): HaltRecord | undefined {
+	return haltsOf(c).find((h) => h.label !== undefined);
+}
+
+// ---- The questions. ----
+
+/** GitHub shows no repo at the name, or the credential can't see it. */
+const gone = (identity: RepoIdentity | undefined): identity is undefined => !identity;
+
+/** The name redirects elsewhere: the repo was renamed or moved. */
+const renamed = (identity: RepoIdentity, name: string): boolean => identity.fullName.toLowerCase() !== name.toLowerCase();
+
+/** The holding repo and the protected repos are never scrubbed. */
+const isProtected = (repoId: number, ids: { holdingId: number; protectedIds: ReadonlySet<number> }): boolean =>
+	repoId === ids.holdingId || ids.protectedIds.has(repoId);
+
+/** The repo at the name is not the one the chain is for. */
+const otherId = (repoId: number, chain: ChainRecord): boolean => repoId !== chain.oldId;
+
+const noChain = (chain: ChainRecord | undefined): chain is undefined => !chain;
+
+/** Another chain has taken the place of the one the call started on. */
+const replaced = (now: ChainRecord, was: ChainRecord): boolean => now.nonce !== was.nonce;
+
+/** Why a delete can't run in the chain's phase, or undefined in moved-out. */
+const phaseStop = (chain: ChainRecord): string | undefined => phaseRefusal("repo_delete", chain.phase);
+
+/** A batch covers a chain up to moved-out. */
+const pastMovedOut = (chain: ChainRecord): boolean =>
+	chain.phase !== "open" && chain.phase !== "snapshotted" && chain.phase !== "moved-out";
+
+/** A create was asked for, confirmed or not. */
+const createSent = (chain: ChainRecord): boolean => chain.create.attempted !== null;
+
+const createUnproven = (chain: ChainRecord): boolean => chain.create.attempted !== null && chain.create.confirmed === null;
+
+const confirmed = (chain: ChainRecord): boolean => chain.delete.confirmed !== null;
+
+/** A DELETE was sent. */
+const attempted = (chain: ChainRecord): boolean => chain.delete.attempted !== null;
+
+/** The record of a DELETE is not the one the call saw when it started. */
+const attemptedSince = (chain: ChainRecord, saw: string | null): boolean => chain.delete.attempted !== saw;
+
+const noSnapshot = (chain: ChainRecord): boolean => chain.snapshot === null;
+
+/** The session the call started in is still the chain's last one, and live. */
+export function sameSessionLive(chain: ChainRecord, session: SessionRecord | undefined, state: ScrubState, now: number): boolean {
+	const current = chain.sessions.at(-1);
+	return current !== undefined && current.openedAt === session?.openedAt && sessionIsLive(chain, current, state, now);
+}
+
+const issuesLeft = (count: number): boolean => count > 0;
+
+/** Holding has more issues than the scrub recorded (#408). */
+const holdingExtra = (holding: number, recorded: number): boolean => holding > recorded;
+
+const numberGrew = (now: number, recorded: number): boolean => now > recorded;
+
+/** The owner's repo list doesn't show the id, so a later "absent" would prove nothing. */
+const unshown = (coverage: Parameters<typeof shownByList>[0]): boolean => !shownByList(coverage);
+
+const grantOver = (grant: Parameters<typeof grantLive>[0], now: number): boolean => !grantLive(grant, now);
+
+/** Root recorded an issue of this repo since `asked`, so the approval never showed it. */
+const rootRecordedSince = (chain: ChainRecord, asked: string): boolean =>
+	rootRecords(chain).some((r) => !(Date.parse(r.at) < Date.parse(asked)));
+
+// ---- Who asks what. ----
+
+/** Where in the service a question is asked. */
+export type Entry =
+	"reserve" | "batch reserve" | "batch approve" | "repo_delete" | "repo_delete lock" | "draw" | "draw cas" | "send" | "send save";
+
+const row = <E extends Entry, Ask>(ask: Ask, ...entries: E[]): { ask: Ask; entries: readonly E[] } => ({ ask, entries });
+
+/**
+ * Each question, and every place that asks it. A place that is not listed doesn't ask it, and the compiler refuses
+ * one that tries. What it answers with is up to the place: its own ending and its own words.
+ *
+ * Some questions are also asked inside functions of their own, not through here: the closed session
+ * (`refuseClosedSession`), open moves before a delete (`lookBeforeDelete`), unknown totals
+ * (`refuseUnknownDestruction`), the pull list of a reserve (`pullsForReserve`) and a live grant's hold
+ * (`checkGrantHolds`).
+ */
+export const STOPS = {
+	gone: row(gone, "reserve", "batch reserve", "batch approve", "repo_delete", "draw", "send"),
+	goneByDelete: row(goneByEarlierDelete, "reserve"),
+	renamed: row(renamed, "reserve", "batch reserve"),
+	changed: row(stillApproved, "batch approve", "repo_delete", "draw", "send"),
+	// The draw and the send don't ask: the list comes from the config, which only a restart reads, and a restart
+	// ends the grants.
+	protected: row(isProtected, "reserve", "batch reserve", "batch approve", "repo_delete"),
+	otherId: row(otherId, "reserve", "batch reserve", "draw"),
+	noChain: row(noChain, "reserve", "repo_delete", "repo_delete lock", "draw", "draw cas", "send save"),
+	replaced: row(replaced, "reserve"),
+	phase: row(phaseStop, "reserve", "repo_delete", "repo_delete lock", "draw", "draw cas", "send save"),
+	pastMovedOut: row(pastMovedOut, "batch reserve"),
+	halted: row(isHalted, "reserve", "batch reserve", "batch approve", "repo_delete lock", "draw", "draw cas", "send save"),
+	pcHalt: row(pcHaltOf, "batch reserve", "batch approve", "draw"),
+	createSent: row(createSent, "batch reserve"),
+	createUnproven: row(createUnproven, "draw"),
+	window: row(createUnprovenWindow, "batch approve", "draw cas", "send save"),
+	live: row(sessionIsLive, "repo_delete", "draw"),
+	sameSession: row(sameSessionLive, "repo_delete lock", "draw cas", "send save"),
+	noSnapshot: row(noSnapshot, "repo_delete", "draw"),
+	oldSnapshot: row(oldSnapshot, "reserve", "batch reserve"),
+	confirmed: row(confirmed, "reserve", "repo_delete"),
+	attempted: row(attempted, "batch reserve", "draw"),
+	attemptedSince: row(attemptedSince, "repo_delete lock", "send save"),
+	moveOpen: row(deleteWaits, "draw cas", "send save"),
+	issues: row(issuesLeft, "reserve", "repo_delete", "draw", "send"),
+	extra: row(holdingExtra, "reserve", "draw", "send save"),
+	highest: row(numberGrew, "send"),
+	unshown: row(unshown, "reserve", "batch reserve", "draw"),
+	repoKind: row(refuseRepoKind, "reserve", "batch reserve"),
+	setGrew: row(setRefusal, "batch approve", "repo_delete", "draw"),
+	newPackages: row(newPackages, "send"),
+	pulls: row(pullListRefusal, "repo_delete", "draw"),
+	npm: row(provenanceRefusal, "repo_delete", "draw"),
+	unsaid: row(unsaid, "batch approve", "repo_delete", "draw"),
+	grantOver: row(grantOver, "draw cas", "send save"),
+	rootRecord: row(rootRecordedSince, "send save")
+};
+
+/** The question `fact`, for `___entry`, which has to be listed for it. */
+export function stopOf<F extends keyof typeof STOPS>(fact: F, ___entry: (typeof STOPS)[F]["entries"][number]): (typeof STOPS)[F]["ask"] {
+	return STOPS[fact].ask;
 }
