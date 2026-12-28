@@ -114,7 +114,9 @@ import {
 	recordedNodes,
 	retireWay,
 	mayBeOf,
-	recordSecond
+	recordSecond,
+	publicNote,
+	issuesInHolding
 } from "./reservations.ts";
 import { furtherSessionText } from "./session-text.ts";
 import { PACKAGE_NAME_MAX } from "../core/verbs/npm-registry.ts";
@@ -687,15 +689,18 @@ const isRecreated = (chain: Pick<ChainRecord, "newId">, live: { id: number }): b
 const notRecreated = (chain: Pick<ChainRecord, "oldName" | "newId">): string =>
 	`the repo at ${chain.oldName} is not the chain's recorded new id ${chain.newId}`;
 
-/** What GitHub says the recreated repo is now. */
+/** What GitHub says the chain's repo at its name is now: the recreated one, or the original before its delete. */
 export async function repoPrivacy(
-	chain: Pick<ChainRecord, "oldName" | "newId">,
-	read: () => Promise<{ id: number; private?: boolean } | undefined>
+	chain: Pick<ChainRecord, "oldName" | "oldId" | "newId">,
+	read: () => Promise<{ id: number; private?: boolean } | undefined>,
+	which: "recreated" | "original" = "recreated"
 ): Promise<RepoPrivacy> {
 	try {
 		const live = await read();
 		if (!live) return { unread: `there is no repo at ${chain.oldName}` };
-		if (!isRecreated(chain, live)) return { unread: notRecreated(chain) };
+		if (which === "recreated" && !isRecreated(chain, live)) return { unread: notRecreated(chain) };
+		if (which === "original" && live.id !== chain.oldId)
+			return { unread: `the repo at ${chain.oldName} is not the chain's original id ${chain.oldId}` };
 		if (live.private === undefined) return { unread: "GitHub's answer doesn't say" };
 		return live.private ? "private" : "public";
 	} catch (err) {
@@ -749,6 +754,42 @@ export function staysUndone(chain: ChainRecord, kind: string, item: string): str
 		return `waived ${kind} "${item}" on ${chain.oldName}: given up because the repo stays private. ${ifPublicLater(chain, item)}`;
 	const left = UNDONE[kind] ?? "It stays unset until someone sets it.";
 	return `waived ${kind} "${item}" on ${chain.oldName} (last failure: ${lastFailure(chain, kind, item)?.status}). ${left}`;
+}
+
+/** The way on from a repo that doesn't read as private; `ways` is what to do about a public one. */
+function wayOn(privacy: Exclude<RepoPrivacy, "private">, action: string, ways: string): string {
+	return privacy === "public" ? ways : ` Read it again: run ${action} again.`;
+}
+
+/** The way on for a repo that has to be made private again before the same call. */
+function privateAgain(name: string, action: string): string {
+	return ` Make the repo private again, at the bottom of https://github.com/${name}/settings, then run ${action} again. You can make it public once every issue is back.`;
+}
+
+/** GitHub transfers no issue from a private repo to a public one. Refuses a transfer back unless the repo reads as
+ * private; `ways` says what to do about a public one. */
+function refuseUnlessPrivate(privacy: RepoPrivacy, name: string, action: string, ways: string, context: ScrubAudit): void {
+	if (privacy === "private") return;
+	const found =
+		privacy === "public"
+			? `${name} is public, and GitHub doesn't transfer issues from a private repo to a public one`
+			: `Can't tell whether ${name} is private (${escapeText(privacy.unread)})`;
+	const why = `${found}. Nothing was moved back and nothing was spent.${wayOn(privacy, action, ways)}`;
+	throw new ScrubRefusal(why, { scrub: context });
+}
+
+/** Why the last read before a transfer back stops it, or undefined: the repo may have been made public meanwhile. */
+async function madePublic(
+	chain: Pick<ChainRecord, "oldName" | "oldId" | "newId">,
+	dest: RepoIdentity,
+	which: "recreated" | "original",
+	action: string
+): Promise<{ error: Error; way: string } | undefined> {
+	const privacy = await repoPrivacy(chain, async () => dest, which);
+	if (privacy === "private") return undefined;
+	const why = `${dest.fullName} doesn't read as private, and GitHub doesn't transfer issues from a private repo to a public one`;
+	const error = Object.assign(new Error(why), { status: 422 }); // nothing was sent, so the budget goes back
+	return { error, way: wayOn(privacy, action, privateAgain(chain.oldName, action)) };
 }
 
 /** An earlier applied `actions` no longer holds, so a chain at `actions-on` is `restored` again. */
@@ -1818,7 +1859,8 @@ export class ScrubService implements ScrubVerbs {
 							covered: { delete: covering("delete"), npmAck: covering("npm_ack") },
 							dispatch: this.dispatchEntries,
 							skippable: skippable(advance(chain)),
-							waived: actionsWaived(chain)
+							waived: actionsWaived(chain),
+							note: publicNote(identity)
 						})
 					: undefined;
 			return { reservation, createdAt, identity, chain, audit, further };
@@ -2432,6 +2474,7 @@ export class ScrubService implements ScrubVerbs {
 				(pending.kind === "batch" && pending.step === step && pending.items.some((it) => it.id === repoId)));
 		// The per-item checks and reads. Any failure refuses the WHOLE batch.
 		const payloads: BatchItemPayload[] = [];
+		const notes: string[] = [];
 		const seenIds = new Set<number>();
 		// The owner-type recordings (M5), collected during the loop and written after it:
 		// a later item's refusal must not leave an owner type behind on an otherwise
@@ -2448,6 +2491,7 @@ export class ScrubService implements ScrubVerbs {
 					scrub: { action: "reserve" }
 				});
 			const identity = await github.identity(fullName);
+			notes[i] = publicNote(identity);
 			if (!identity)
 				throw new ScrubRefusal(
 					`item ${i + 1}: no repo at ${fullName} (or the scrub credential cannot see it). The whole batch is refused — the code covers the list the user read. Nothing was reserved.`,
@@ -2754,7 +2798,8 @@ export class ScrubService implements ScrubVerbs {
 			reservation: claimed.reservation,
 			identity: { id: claimed.reservation.repoId, fullName: claimed.reservation.owner + "/" + claimed.reservation.repo },
 			grantSeconds: this.limits.batchGrantSeconds,
-			waits: (id) => this.waitsFor(id)
+			waits: (id) => this.waitsFor(id),
+			notes
 		});
 		if (claimed.idle.length > 0)
 			result.detail.note = `no live session at ${claimed.idle.join(", ")}. After batch_approve, open a continuation session there before the draw: a draw without a live session drops the item and halts the chain`;
@@ -6479,6 +6524,8 @@ export class ScrubService implements ScrubVerbs {
 				`abort can't return what is left on ${chain.oldName}, and sent nothing: ${next.skipped.join("; ")}${next.retire ? retireWay(chain) : ""}`,
 				{ scrub: context }
 			);
+		// Before anything is spent; an issue that is back already needs no transfer.
+		if (next.pick !== undefined && !next.back) await this.requireReturnable(chain, context);
 		let aborted = false;
 		let archive: ReturnType<typeof archiveNotice>;
 		/** What abort's answer says of the archive of a chain it ended. */
@@ -6571,6 +6618,10 @@ export class ScrubService implements ScrubVerbs {
 		await this.pacer.acquire();
 		let returned: { number: number; nodeId?: string };
 		let gone = false;
+		/** The last read stopped it: nothing was asked of GitHub. */
+		let held = false;
+		/** What to do about it, after the refusal. */
+		let way = "";
 		try {
 			// The destination is the live repo at the chain's recorded name, its id compared
 			// (a squatter at the name has a different id; a rename follows the redirect with
@@ -6582,23 +6633,34 @@ export class ScrubService implements ScrubVerbs {
 					status: 404
 				});
 			}
+			const stop = await madePublic(scope.chain, dest, "original", action);
+			if (stop) {
+				held = true;
+				way = `.${stop.way}`;
+				throw stop.error;
+			}
 			returned = await this.gh.transferNode(transfer.nodeId, dest.fullName);
 		} catch (err) {
 			const refundable = this.isRefundable(err);
 			const why = escapeText(errMessage(err));
 			// After a read put it in holding, a refusal of the transfer itself is one a person can get past.
 			const byHand =
-				next.holding !== undefined && this.holdingRepoName && !gone && !this.isRateLimit(err) && (refundable || this.isForbidden(err))
+				next.holding !== undefined &&
+				this.holdingRepoName &&
+				!gone &&
+				!held &&
+				!this.isRateLimit(err) &&
+				(refundable || this.isForbidden(err))
 					? `GitHub refused to transfer issue #${transfer.originalNumber} back to ${scope.chain.oldName} (${why}). It was in the holding repo when this call read it. Do it by hand:\n1. Open https://github.com/${this.holdingRepoName}/issues/${next.holding}\n2. Choose "Transfer issue" in the right-hand column, then ${scope.chain.oldName}.\n3. Run abort again. It finds the issue there and goes on.`
 					: undefined;
 			if (refundable) {
 				// A rate limit or a missing old repo says nothing about the issue, so it isn't one to read first.
-				const unmarked = gone || this.isRateLimit(err) ? { retry: retryBefore } : undefined;
+				const unmarked = gone || held || this.isRateLimit(err) ? { retry: retryBefore } : undefined;
 				const refund = await this.refundBudget(scope, scope.session, "abortTransfers", unmarked);
 				const failure = `the transfer back of #${transfer.originalNumber} failed (${errMessage(err)}) — nothing was written, and ${refund}`;
 				// The steps by hand say nothing of the refund, so one that was not saved is added.
 				const unsaved = byHand !== undefined && !wasRefunded(refund) ? `\n${refund}` : "";
-				throw new ScrubRefusal(byHand !== undefined ? `${byHand}${unsaved}` : `${failure}${gone ? retireWay(scope.chain) : ""}`, {
+				throw new ScrubRefusal(byHand !== undefined ? `${byHand}${unsaved}` : `${failure}${gone ? retireWay(scope.chain) : ""}${way}`, {
 					scrub: context
 				});
 			}
@@ -6610,6 +6672,26 @@ export class ScrubService implements ScrubVerbs {
 			({ ended: phaseChanged, archive } = this.writeReturned(state, scope2, [transferUsed().nodeId], [returned], scope2.chain.delete));
 		});
 		return done({ returned: transfer.originalNumber, numberAfterReturn: returned.number });
+	}
+
+	/** `abort` sends issues into the original, which has to be private for that. Another repo, or none, at the name is
+	 * left to the transfer itself, which names the way to end the chain. */
+	private async requireReturnable(chain: ChainRecord, context: ScrubAudit): Promise<void> {
+		const seen: { answered?: boolean; live?: RepoIdentity | undefined } = {};
+		const read = async () => {
+			seen.live = await this.gh.identity(chain.oldName);
+			seen.answered = true;
+			return seen.live;
+		};
+		const privacy = await repoPrivacy(chain, read, "original");
+		if (seen.answered && seen.live?.id !== chain.oldId) return;
+		const name = chain.oldName;
+		const count = issuesInHolding(chain).length;
+		const safe = count === 1 ? "The issue is" : `The ${count} issues are`;
+		const ways = seen.live?.fork
+			? `\nIt is a fork, and GitHub doesn't let a fork be made private. Go on with the scrub, or have root end it: sudo gh-broker scrub retire ${shellQuote(name)} --strand ${count}. The issues can then be moved by hand into another private repo.`
+			: `\nTo bring them back:\n1. Make the repo private, at the bottom of https://github.com/${name}/settings. This erases its stars and watchers, detaches its public forks and unpublishes its Pages site.\n2. Run abort again until no issue is left.\n3. You can then make it public again. Stars and watchers don't come back.\nOr go on with the scrub. Deleting the repo loses the stars and watchers too.`;
+		refuseUnlessPrivate(privacy, name, "abort", ` ${safe} safe in the holding repo.${ways}`, context);
 	}
 
 	/**
@@ -9819,8 +9901,12 @@ export class ScrubService implements ScrubVerbs {
 		}
 	}
 
-	/** B1 after the create: the live repo must be the chain's recorded new id. */
-	private async requireNewIdentity(scope: { scrub: ScrubRecord; chain: ChainRecord }, action: string, context: ScrubAudit): Promise<void> {
+	/** B1 after the create: the live repo must be the chain's recorded new id. Returns what was read. */
+	private async requireNewIdentity(
+		scope: { scrub: ScrubRecord; chain: ChainRecord },
+		action: string,
+		context: ScrubAudit
+	): Promise<RepoIdentity> {
 		this.requireCreateDone(scope, context);
 		const live = await this.readForOpen(
 			action,
@@ -9832,6 +9918,7 @@ export class ScrubService implements ScrubVerbs {
 			throw new ScrubRefusal(notRecreated(scope.chain), {
 				scrub: context
 			});
+		return live;
 	}
 
 	/**
@@ -9864,7 +9951,7 @@ export class ScrubService implements ScrubVerbs {
 				`issue #${original} is not next in the walk: nextNumber is ${scope.chain.nextNumber} (offset ${scope.chain.offset}) — the walk goes in number order`,
 				{ scrub: context }
 			);
-		await this.requireNewIdentity(scope, action, context);
+		const repo = await this.requireNewIdentity(scope, action, context);
 		// B3 first: the pre-check reads, adopts or halts. An adoption charges nothing (the
 		// uncertain attempt that landed it already paid) and a halt spends nothing (it
 		// provably wrote nothing).
@@ -9902,6 +9989,8 @@ export class ScrubService implements ScrubVerbs {
 			});
 			return { result: { transferred: original, landed, adopted: true, phase }, audit: context };
 		}
+		const name = scope.chain.oldName;
+		refuseUnlessPrivate(await repoPrivacy(scope.chain, async () => repo), name, action, privateAgain(name, action), context);
 		// The node must live on holding (N1) — a node that moved elsewhere is refused.
 		const node = await this.readForOpen(
 			action,
@@ -9929,6 +10018,8 @@ export class ScrubService implements ScrubVerbs {
 		await this.pacer.acquire();
 		let landed: number;
 		let landedNode: string | undefined;
+		/** What to do when the last read stopped it, after the refusal. */
+		let way = "";
 		try {
 			// The destination is the live repo at the chain's recorded name, its id compared
 			// against the proven new id (round-3 item 4).
@@ -9938,6 +10029,11 @@ export class ScrubService implements ScrubVerbs {
 				throw Object.assign(new Error(`the recreated repo (id ${newId}) is gone — the transfer back has nowhere to land`), {
 					status: 404
 				});
+			const stop = await madePublic(scope.chain, dest, "recreated", action);
+			if (stop) {
+				way = `.${stop.way}`;
+				throw stop.error;
+			}
 			const transferred = await this.gh.transferNode(sourceNodeId, dest.fullName);
 			landed = transferred.number;
 			landedNode = transferred.nodeId;
@@ -9946,7 +10042,7 @@ export class ScrubService implements ScrubVerbs {
 				const claim = await this.releaseClaim(scope, caller, action);
 				const refund = await this.refundBudget(scope, spentSession, "transfersBack");
 				throw new ScrubRefusal(
-					`the transfer back of #${original} failed (${errMessage(err)}) — nothing was written, and ${refund}${claim}`,
+					`the transfer back of #${original} failed (${errMessage(err)}) — nothing was written, and ${refund}${claim}${way}`,
 					{
 						scrub: context
 					}

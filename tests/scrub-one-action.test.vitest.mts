@@ -238,7 +238,7 @@ function harness(seed: ScrubState) {
 	let deleted = false;
 	const repoIdentity = async (name: string) => {
 		const chain = readState().scrubs["scrub-1"]?.chains.find((c) => c.oldName === name);
-		return { id: chain?.newId ?? (name === REPO ? 11 : 12), fullName: name, ownerType: "Organization" };
+		return { id: chain?.newId ?? (name === REPO ? 11 : 12), fullName: name, ownerType: "Organization", private: true };
 	};
 	const mocks = {
 		identity: vi.fn(repoIdentity),
@@ -856,7 +856,7 @@ const MOVED: Record<string, Moved> = {
 	settings_snapshot: "never",
 	holding_labels: "keeps",
 	issue_transfer_out: { from: "transferIssueToHolding#1" },
-	abort: { from: "identity#1" },
+	abort: { from: "identity#2" },
 	repo_create: "create",
 	settings_restore: { from: "labels#1" },
 	issue_transfer_back: { from: "identity#2" },

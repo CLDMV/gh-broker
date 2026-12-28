@@ -166,7 +166,7 @@ export const scrubFixture = (chains: ChainRecord[]): ScrubState => ({
 /** The service's GitHub seam, stubbed for the slice-5 actions. */
 export function githubMock(over: Partial<ScrubGithub> = {}): ScrubGithub {
 	const base: ScrubGithub = {
-		identity: vi.fn(async () => ({ id: 42, fullName: "example-org/repo" })),
+		identity: vi.fn(async () => ({ id: 42, fullName: "example-org/repo", private: true })),
 		maxIssueNumber: vi.fn(async () => 7),
 		destructionSet: vi.fn(async () => ({}) as never),
 		readSnapshot: vi.fn(async () => snapshot()), // the live read, for the diff
