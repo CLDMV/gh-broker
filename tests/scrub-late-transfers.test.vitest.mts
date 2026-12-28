@@ -53,6 +53,28 @@ const stillInOldRepo = (h: Harness): void =>
 const inHolding = (h: Harness): void =>
 	void fn(h.github.issueNodeById).mockResolvedValue({ nodeId: "node-4", number: 1, repoDatabaseId: 2 });
 
+describe("the chain's move to moved-out after the last transfer", () => {
+	it("that could not be saved is said in the answer, and the next call saves it", async () => {
+		const h = harness({ chains: [outChain()] });
+		fn(h.github.allIssues).mockResolvedValueOnce({ count: 1, lowest: 4 }).mockResolvedValue({ count: 0, lowest: undefined });
+		fn(h.github.transferIssueToHolding).mockResolvedValue({ nodeId: "node-4", number: 1 });
+		const write = h.store.write.bind(h.store);
+		const refused = vi.spyOn(h.store, "write").mockImplementation((...args: Parameters<typeof write>) => {
+			if (args[0].scrubs["scrub-1"]!.chains[0]!.phase === "moved-out") throw new Error("disk full");
+			return write(...args);
+		});
+		await expect(h.call({ action: "issue_transfer_out", ...ARGS })).resolves.toMatchObject({
+			transferred: 4,
+			phase: "snapshotted",
+			note: "The issue is moved, but the chain's move to moved-out was not saved (disk full). The next issue_transfer_out saves it."
+		});
+		expect(chainOf(h).phase).toBe("snapshotted");
+		refused.mockRestore();
+		await expect(h.call({ action: "issue_transfer_out", ...ARGS })).resolves.toMatchObject({ phase: "moved-out" });
+		expect(chainOf(h).phase).toBe("moved-out");
+	});
+});
+
 describe("a transfer to holding that got no answer", () => {
 	it("20: still in the old repo: sent a second time, and the record and the entry stay", async () => {
 		const h = harness({ chains: [outChain()] });
