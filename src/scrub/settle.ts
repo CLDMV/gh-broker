@@ -199,3 +199,18 @@ export function restartedRecreate(chain: ChainRecord): ChainRecord {
 		settingsDiff: null
 	};
 }
+
+/** The restore items a person's waive takes as they stand: what failed, and a restored environment that waits. */
+export function waivableByPerson(chain: ChainRecord): { kind: string; item: string; onlyIfPrivate: boolean }[] {
+	const tried = [
+		...Object.entries(chain.restoreFailures).flatMap(([kind, list]) => list.map((f) => ({ kind, item: f.item }))),
+		...(chain.restoreKinds.environments ?? []).map((item) => ({ kind: "environments", item }))
+	];
+	return (
+		tried
+			.filter(({ kind, item }) => !(chain.waivedItems[kind] ?? []).some((w) => w.item === item))
+			.filter(({ kind, item }) => waiveRefusal(chain, kind, item, "root") === undefined)
+			// Until the repo is public such an item is only waiting: giving it up is for a repo that stays private.
+			.map(({ kind, item }) => ({ kind, item, onlyIfPrivate: waiveNeedsPrivacy(chain, kind, item) }))
+	);
+}

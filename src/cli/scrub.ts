@@ -97,6 +97,7 @@ import {
 	restartedRecreate,
 	staysUndone,
 	waived,
+	waivableByPerson,
 	waiveRefusal,
 	waiveWords,
 	waiveNeedsPrivacy
@@ -2026,20 +2027,12 @@ async function handOverCommand(rest: string[], config: ConfigLayer, d: ScrubDeps
 	}
 }
 
-/** The restore items root's waive takes as they stand: what failed, and a restored environment that waits. */
+/** Root's waive, as typed, for each restore item it takes as it stands. */
 function waivableNow(chain: ChainRecord): string[] {
-	const tried = [
-		...Object.entries(chain.restoreFailures).flatMap(([kind, list]) => list.map((f) => ({ kind, item: f.item }))),
-		...(chain.restoreKinds.environments ?? []).map((item) => ({ kind: "environments", item }))
-	];
-	return tried
-		.filter(({ kind, item }) => !(chain.waivedItems[kind] ?? []).some((w) => w.item === item))
-		.filter(({ kind, item }) => waiveRefusal(chain, kind, item, "root") === undefined)
-		.map(({ kind, item }) => {
-			// Until the repo is public such an item is only waiting: giving it up is for a repo that stays private.
-			const when = waiveNeedsPrivacy(chain, kind, item) ? "only if the repo is to stay private: " : "";
-			return `${when}${waiveWords(chain, kind, item, "--reason <text>")}`;
-		});
+	return waivableByPerson(chain).map(({ kind, item, onlyIfPrivate }) => {
+		const when = onlyIfPrivate ? "only if the repo is to stay private: " : "";
+		return `${when}${waiveWords(chain, kind, item, "--reason <text>")}`;
+	});
 }
 
 /** The way on for each thing that is stuck on an unfinished chain, a command a line. */
