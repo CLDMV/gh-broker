@@ -457,7 +457,7 @@ describe("a delete", () => {
 			.mockResolvedValue(undefined);
 		vi.mocked(h.github.ownerRepoList).mockResolvedValue([]);
 		npm(h, true);
-		await consume();
+		await expect(consume()).rejects.toThrow("the crash recovery confirmed it");
 		expect(chainOf(h.readState()).delete.confirmed).not.toBeNull();
 	});
 });
