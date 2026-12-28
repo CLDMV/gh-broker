@@ -66,6 +66,14 @@ export function readList(statePath: string, scrubId: string, oldId: number, id: 
 	}
 }
 
+/** The words of the list the chain holds, or undefined when the file is gone or damaged. An approved list's file counts
+ * only while it still has what was approved. */
+export function savedList(statePath: string, scrubId: string, chain: ChainRecord): WordsFile | undefined {
+	const held = chain.words;
+	const file = held && readList(statePath, scrubId, chain.oldId, held.id);
+	return file && (held.approved === null || listPrint(chain.nonce, file) === held.print) ? file : undefined;
+}
+
 /** Removes every file no unfinished chain of `state` names. Run it under the state's lock only: a list is written
  * before the state names it, under the same lock. Never throws. */
 export function dropUnusedWords(statePath: string, state: ScrubState): void {
@@ -120,9 +128,7 @@ export function takeWords(
 	const approved = held?.approved ? held : undefined;
 	const saved = (ref: WordsRef | undefined): WordsFile | undefined => ref && readList(store.path, scrubId, chain.oldId, ref.id);
 	const same = (list: WordsFile | undefined): boolean => list !== undefined && listPrint(chain.nonce, list) === print;
-	const file = saved(held);
-	// An approved list's file counts only while it still has what was approved.
-	const current = file && (!approved || listPrint(chain.nonce, file) === approved.print) ? file : undefined;
+	const current = savedList(store.path, scrubId, chain);
 	/** The chain with these words; `list` is written under the same lock, before the state names it. */
 	const save = (from: ScrubState, words: ChainWords, list?: { id: string }): ChainWords => {
 		const chains = (from.scrubs[scrubId] ?? scrub).chains.map((c) =>

@@ -67,7 +67,8 @@ export type ActionName =
 	| "settings_diff"
 	| "finish"
 	| "session_close"
-	| "lock_release";
+	| "lock_release"
+	| "issue_search";
 
 export interface ActionSpec {
 	/** The phases the action runs in. */
@@ -239,6 +240,12 @@ export const ACTIONS: Readonly<Record<ActionName, ActionSpec>> = {
 		budget: null,
 		leadsTo: ["finished"],
 		refusal: (p) => `finish runs in the actions-on phase ${is(p)}`
+	},
+	issue_search: {
+		phases: ["snapshotted", "moved-out", "created", "walked", "restored", "actions-on"],
+		budget: null,
+		leadsTo: [],
+		refusal: (p) => `issue_search runs in the snapshotted or moved-out phase, and from the created phase on ${is(p)}`
 	},
 	session_close: { phases: [...LIVE, "finished", "aborted"], budget: null, leadsTo: [], refusal: () => "" },
 	lock_release: { phases: [...LIVE, "finished", "aborted"], budget: null, leadsTo: [], refusal: () => "" }

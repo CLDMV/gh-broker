@@ -66,6 +66,7 @@ import {
 	type BatchRevocation,
 	type ChainPhase,
 	type ChainRecord,
+	type SearchIn,
 	type IssueLock,
 	type ReadLock,
 	type RestoreFailure,
@@ -219,6 +220,9 @@ import {
 	type Settled,
 	sentBack
 } from "./moves.ts";
+import { entryAfter, searchReport, searchTargets, toRead, type Listed } from "./search.ts";
+import { wordFaults } from "./words.ts";
+import { savedList, takeWords, wordsInForce, type WordsFile } from "./words-store.ts";
 
 /** The issues one `abort` call goes past before it stops. */
 const ABORT_SKIPS = 10;
@@ -240,6 +244,21 @@ export class ScrubRefusal extends Error {
 		this.scrub = opts.scrub;
 		this.otp = opts.otp;
 	}
+}
+
+/** How long one `issue_search` reads, and how many issues it saves at a time. */
+const SEARCH_CALL_MS = 60_000;
+const SEARCH_BATCH = 10;
+
+/** The list a call of `issue_search` brings, undefined for none, or why it isn't taken: all word faults at once. */
+function sentWords(words: unknown, reason: unknown): WordsFile | string | undefined {
+	const why = typeof reason === "string" ? reason : undefined;
+	const list = Array.isArray(words) ? words.filter((word): word is string => typeof word === "string") : undefined;
+	if (why !== undefined && list?.length !== 0) return '"reason" is taken only with an empty "words" list';
+	if (!list) return undefined;
+	if (list.length === 0) return why === undefined ? 'an empty "words" list is taken only with a "reason"' : { words: list, reason: why };
+	const faults = wordFaults(list);
+	return faults.length > 0 ? `the word list was not saved: ${faults.join("; ")}` : { words: list };
 }
 
 /** A list of one as its entry. */
@@ -1299,6 +1318,8 @@ export class ScrubService implements ScrubVerbs {
 				return this.guarded(action, caller, () => this.relink(rawArgs, caller));
 			case "issue_edit":
 				return this.guarded(action, caller, () => this.issueEdit(rawArgs, caller));
+			case "issue_search":
+				return this.guarded(action, caller, () => this.issueSearch(rawArgs, caller));
 			case "lock_release":
 				return this.lockRelease(rawArgs);
 			case "settings_diff":
@@ -10569,6 +10590,88 @@ export class ScrubService implements ScrubVerbs {
 			},
 			audit: { ...context, target: chain.oldName }
 		};
+	}
+
+	/**
+	 * `issue_search` (#536): take the word list if the call brings one, then read issues and save what each holds, for
+	 * about a minute. It writes nothing on GitHub and spends nothing. The answer names issues and positions, never a word.
+	 */
+	private async issueSearch(rawArgs: Record<string, unknown>, caller: Caller): Promise<ScrubCallOutcome> {
+		const action = "issue_search";
+		const sent = sentWords(rawArgs.words, rawArgs.reason);
+		const token = str(rawArgs.scrubToken);
+		if (!token) throw new ScrubRefusal(`scrub ${action} needs "scrubToken"`, { scrub: { action } });
+		const scope = this.resolveActionScope(caller, action);
+		const { scrubId } = scope.scrub;
+		const context: ScrubAudit = { action, scrubId, chain: scope.chain.oldName, target: scope.chain.oldName };
+		this.requireToken(scope, hashToken(token), context);
+		this.requirePhase(action, scope.chain, context);
+		const refused = (why: string): ScrubRefusal => new ScrubRefusal(why, { scrub: context });
+		if (typeof sent === "string") throw refused(sent);
+		const current = (): ChainRecord =>
+			this.resolveStartedScope(this.mustRead(), caller, action, scope, "Nothing was changed on GitHub by this call.").chain;
+		const chain = await this.store.run(() => {
+			const before = current();
+			if (!sent) return before;
+			const state = this.mustRead();
+			const now = this.effectiveNow(state);
+			try {
+				takeWords(this.store, state, scrubId, before, sent, { now, cooldownUntilMs: now + this.limits.cooldownSeconds * 1000 });
+			} catch (err) {
+				throw refused(errMessage(err));
+			}
+			return current();
+		});
+		if (!chain.words) throw refused('no word list was sent yet: call issue_search with "words"');
+		const ref = wordsInForce(chain);
+		if (!ref)
+			throw refused(
+				"the list isn't approved yet, so nothing is searched with it (what was sent is saved): reserve a continuation and open it with session_open and a code, which approves the list, then call issue_search again"
+			);
+		const file = savedList(this.store.path, scrubId, chain);
+		if (!file) throw refused("the saved word list of this repo is gone or damaged: send it again");
+		if (file.words.length === 0) return { result: { text: "the word list is empty: there is nothing to search for" }, audit: context };
+
+		// The repo's own issues count while it is there, so that one that is new shows up as not searched.
+		const list = async (): Promise<Listed[]> => {
+			if (chain.phase !== "snapshotted" && chain.phase !== "moved-out") return [];
+			const read = await readNow(() => this.gh.issueNodes(chain.oldName));
+			if ("unread" in read)
+				throw refused(
+					`the issues of ${chain.oldName} couldn't be listed (${read.unread.why}), so nothing can be said about which are searched. Call issue_search again.`
+				);
+			return read.read;
+		};
+		let listed = await list();
+		const queue = toRead(chain, searchTargets(chain, listed));
+		const words = { id: ref.id, words: file.words };
+		const repoOf = (where: SearchIn): number | null =>
+			where === "holding" ? this.holdingIdFor(action) : where === "new" ? chain.newId : chain.oldId;
+		const started = this.now();
+		let paused: string | undefined;
+		for (let at = 0; at < queue.length && !paused && this.now() - started < SEARCH_CALL_MS; at += SEARCH_BATCH) {
+			const batch = queue.slice(at, at + SEARCH_BATCH);
+			const { issues, rate } = await this.gh.issueHistories(batch.map((target) => target.node));
+			const now = this.effectiveNow(this.mustRead());
+			await this.patchStartedChain(scope, (held) => {
+				const search = { ...held.search };
+				for (const target of batch) {
+					const read = issues.get(target.node);
+					const key = String(target.number);
+					if (read) search[key] = entryAfter(search[key] ?? {}, target, read, { list: words, repo: repoOf(target.in), now });
+				}
+				return { ...held, search };
+			});
+			const stopped = [...issues.values()].find((read) => read.is === "try again" && !read.smallest);
+			if (stopped?.is === "try again") paused = `The read stopped: ${stopped.why}.`;
+			else if (rate && rate.remaining < rate.limit / 10)
+				paused = `GitHub's query points are nearly used up; they are back at ${rate.resetAt ?? "the next hour"}.`;
+		}
+		if (queue.length > 0) listed = await list();
+		// What was read is saved, so a session that ran out meanwhile doesn't lose the answer.
+		const last = this.startedChain(this.mustRead(), scope)?.chain;
+		if (!last) throw refused(`the chain this call started on at ${chain.oldName} is no longer open`);
+		return { result: searchReport(last, searchTargets(last, listed), paused), audit: context };
 	}
 
 	/** The snapshot's labels that the recreated repo lacks, created one paced call at a time. */

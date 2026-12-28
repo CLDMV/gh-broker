@@ -130,6 +130,8 @@ export interface ScrubGithub {
 	 * issues behind would destroy them), PRs excluded, and the lowest issue's number (a
 	 * transfer-out picks it). Throws on a failed or over-cap read. */
 	allIssues(fullName: string): Promise<{ count: number; lowest: number | undefined }>;
+	/** Every issue's number and node id, pull requests left out. Throws rather than answer with part of the list. */
+	issueNodes(fullName: string): Promise<Array<{ number: number; nodeId: string }>>;
 	/** Every pull request's number and state. Throws rather than answer with part of the list. */
 	pullStates(fullName: string): Promise<Record<string, PullState>>;
 	/** Whether the repo has any PR, open or closed — 1 when it does, 0 when it does not
@@ -536,6 +538,10 @@ export function scrubGithub(
 		allIssues: (fullName) => {
 			const { owner, repo } = split(fullName);
 			return allIssuesOf(octokit(), owner, repo, signal());
+		},
+		issueNodes: async (fullName) => {
+			const { owner, repo } = split(fullName);
+			return issueNodesOf(octokit(), owner, repo, signal());
 		},
 		pullStates: async (fullName) => {
 			const { owner, repo } = split(fullName);
@@ -1270,6 +1276,24 @@ async function allIssuesOf(
 	const numbers = walk.rows.filter((item) => !isRecordRest(item.pull_request)).map((item) => Number(item.number));
 	if (numbers.length === 0) await expectNoIssues(octokit, owner, repo, signal);
 	return { count: numbers.length, lowest: numbers.length === 0 ? undefined : numbers.reduce((a, b) => (b < a ? b : a)) };
+}
+
+async function issueNodesOf(
+	octokit: Octokit,
+	owner: string,
+	repo: string,
+	signal: { signal: AbortSignal } | undefined
+): Promise<Array<{ number: number; nodeId: string }>> {
+	const { rows } = await issueRows(octokit, owner, repo, signal);
+	const nodes = rows
+		.filter((row) => !isRecordRest(row.pull_request))
+		.map((row) => {
+			if (typeof row.number !== "number" || typeof row.node_id !== "string")
+				throw new Error("a row of the issues list carried no number or node id");
+			return { number: row.number, nodeId: row.node_id };
+		});
+	if (nodes.length === 0) await expectNoIssues(octokit, owner, repo, signal);
+	return nodes;
 }
 
 /** Whether the repo has ANY pull request (open or closed — PC's adoption needs zero PRs

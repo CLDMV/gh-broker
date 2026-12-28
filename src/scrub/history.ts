@@ -37,7 +37,11 @@ export type IssueHistory =
 	/** `smallest`: this issue alone, read in the smallest pieces, still failed. */
 	| { is: "try again"; why: string; smallest: boolean };
 
-export type IssueHistories = { issues: Map<string, IssueHistory>; rate?: { remaining: number; limit: number } };
+export type IssueHistories = {
+	issues: Map<string, IssueHistory>;
+	/** The hour's points as the last answer gave them; `resetAt` is when they are back. */
+	rate?: { remaining: number; limit: number; resetAt?: string };
+};
 
 type Signal = () => { signal?: AbortSignal } | undefined;
 type Fields = Record<string, unknown>;
@@ -52,28 +56,28 @@ const LEVELS: readonly Level[] = [
 	{ versions: 25, comments: 10, inner: 5, renames: 25, split: true }
 ];
 
-const ISSUES = `query($ids:[ID!]!$versions:Int!$comments:Int!$inner:Int!$renames:Int!){rateLimit{remaining limit}nodes(ids:$ids){... on Issue{
+const ISSUES = `query($ids:[ID!]!$versions:Int!$comments:Int!$inner:Int!$renames:Int!){rateLimit{remaining limit resetAt}nodes(ids:$ids){... on Issue{
  id number title body createdAt lastEditedAt includesCreatedEdit locked activeLockReason repository{databaseId}
  userContentEdits(first:$versions){totalCount nodes{id deletedAt diff}pageInfo{hasNextPage endCursor}}
  comments(first:$comments){totalCount nodes{id body lastEditedAt includesCreatedEdit
   userContentEdits(first:$inner){totalCount nodes{id deletedAt diff}pageInfo{hasNextPage endCursor}}}pageInfo{hasNextPage endCursor}}
  timelineItems(first:$renames itemTypes:[RENAMED_TITLE_EVENT]){totalCount filteredCount nodes{... on RenamedTitleEvent{id previousTitle currentTitle}}pageInfo{hasNextPage endCursor}}}}}`;
 
-const BARE_ISSUES = `query($ids:[ID!]!){rateLimit{remaining limit}nodes(ids:$ids){... on Issue{
+const BARE_ISSUES = `query($ids:[ID!]!){rateLimit{remaining limit resetAt}nodes(ids:$ids){... on Issue{
  id number title body createdAt lastEditedAt includesCreatedEdit locked activeLockReason repository{databaseId}}}}`;
 
-const VERSIONS = `query($id:ID!$first:Int!$after:String){rateLimit{remaining limit}node(id:$id){
+const VERSIONS = `query($id:ID!$first:Int!$after:String){rateLimit{remaining limit resetAt}node(id:$id){
  ... on Issue{userContentEdits(first:$first after:$after){totalCount nodes{id deletedAt diff}pageInfo{hasNextPage endCursor}}}
  ... on IssueComment{userContentEdits(first:$first after:$after){totalCount nodes{id deletedAt diff}pageInfo{hasNextPage endCursor}}}}}`;
 
-const COMMENTS = `query($id:ID!$first:Int!$inner:Int!$after:String){rateLimit{remaining limit}node(id:$id){... on Issue{
+const COMMENTS = `query($id:ID!$first:Int!$inner:Int!$after:String){rateLimit{remaining limit resetAt}node(id:$id){... on Issue{
  comments(first:$first after:$after){totalCount nodes{id body lastEditedAt includesCreatedEdit
   userContentEdits(first:$inner){totalCount nodes{id deletedAt diff}pageInfo{hasNextPage endCursor}}}pageInfo{hasNextPage endCursor}}}}}`;
 
-const RENAMES = `query($id:ID!$first:Int!$after:String){rateLimit{remaining limit}node(id:$id){... on Issue{
+const RENAMES = `query($id:ID!$first:Int!$after:String){rateLimit{remaining limit resetAt}node(id:$id){... on Issue{
  timelineItems(first:$first after:$after itemTypes:[RENAMED_TITLE_EVENT]){totalCount filteredCount nodes{... on RenamedTitleEvent{id previousTitle currentTitle}}pageInfo{hasNextPage endCursor}}}}}`;
 
-const ALIVE = `query{rateLimit{remaining limit}}`;
+const ALIVE = `query{rateLimit{remaining limit resetAt}}`;
 
 /** A request that may work with less in it. The message is the kind of failure, never a text of GitHub's.
  * `silent`: GitHub gave no answer to it, which an outage does to any request. */
@@ -276,7 +280,10 @@ class Reader {
 		const errors = envelope.errors ?? [];
 		if (errors.some((e) => e.type === "RATE_LIMITED")) throw new Stopped("GitHub's rate limit is reached");
 		const rate = recordOf(envelope.data?.rateLimit);
-		if (typeof rate?.remaining === "number" && typeof rate.limit === "number") this.rate = { remaining: rate.remaining, limit: rate.limit };
+		if (typeof rate?.remaining === "number" && typeof rate.limit === "number") {
+			const resetAt = typeof rate.resetAt === "string" ? { resetAt: rate.resetAt } : {};
+			this.rate = { remaining: rate.remaining, limit: rate.limit, ...resetAt };
+		}
 		return { data: envelope.data, errors };
 	}
 }

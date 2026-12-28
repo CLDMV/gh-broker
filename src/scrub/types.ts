@@ -300,6 +300,24 @@ export interface WordsRef {
  * delete, not approved yet. */
 export type ChainWords = WordsRef & { approved: string | null; print: string | null; proposed?: WordsRef };
 
+/** Where an issue was when it was searched: the old repo, holding or the recreated one. */
+export type SearchIn = "old" | "holding" | "new";
+/** What a search result is valid for: the list, and the place and node the issue had. */
+export type SearchMark = { list: string; at: string; in: SearchIn; node: string };
+export type SearchCounts = { comments: number; versions: number; renames: number };
+
+/** What `issue_search` saved for one original number (#536). Words are positions in the list. */
+export interface SearchEntry {
+	/** The last whole read. */
+	result?: SearchMark & { words: number[]; kinds: string[]; counts: SearchCounts };
+	/** A later read that couldn't read it all. */
+	unreadable?: SearchMark & { why: string };
+	/** Calls in a row that failed on this issue alone. */
+	failed?: number;
+	/** Fewer entries than at the last whole read, and when these counts were first seen. */
+	lower?: { counts: SearchCounts; at: string };
+}
+
 export interface ChainRecord {
 	oldId: number;
 	oldName: string;
@@ -376,6 +394,8 @@ export interface ChainRecord {
 	 * like the scrub token's hash. */
 	nonce: string;
 	words?: ChainWords;
+	/** By original number. */
+	search?: Record<string, SearchEntry>;
 	/** The number a number-consuming action has claimed and is calling upstream for (the
 	 * concurrency guard for the walk): set under the mutex with the spend, cleared on the
 	 * record or the refund. A second number-consuming call while a claim is held refuses.
@@ -908,6 +928,27 @@ const keyName = (key: string): string => (/^[A-Za-z0-9_.-]{1,36}$/.test(key) ? k
 /** A word list's reference; the id goes into a file name, so only its own form is taken. */
 const isWordsRef = (v: unknown): v is WordsRef =>
 	isObject(v) && typeof v.id === "string" && /^[0-9a-f]{32}$/.test(v.id) && isCount(v.count) && isIso(v.at);
+const isSearchCounts = (v: unknown): v is SearchCounts => isObject(v) && isCount(v.comments) && isCount(v.versions) && isCount(v.renames);
+const isSearchMark = (v: unknown): v is SearchMark & Record<string, unknown> =>
+	isObject(v) &&
+	typeof v.list === "string" &&
+	isIso(v.at) &&
+	(v.in === "old" || v.in === "holding" || v.in === "new") &&
+	typeof v.node === "string";
+const isSearchEntry = (v: unknown): v is SearchEntry =>
+	isObject(v) &&
+	(v.result === undefined ||
+		(isSearchMark(v.result) &&
+			Array.isArray(v.result.words) &&
+			v.result.words.every(isCount) &&
+			Array.isArray(v.result.kinds) &&
+			v.result.kinds.every((kind) => typeof kind === "string") &&
+			isSearchCounts(v.result.counts))) &&
+	(v.unreadable === undefined || (isSearchMark(v.unreadable) && typeof v.unreadable.why === "string")) &&
+	(v.failed === undefined || isCount(v.failed)) &&
+	(v.lower === undefined || (isObject(v.lower) && isIso(v.lower.at) && isSearchCounts(v.lower.counts)));
+const isSearch = (v: unknown): v is Record<string, SearchEntry> => isObject(v) && Object.values(v).every(isSearchEntry);
+
 const isChainWords = (v: unknown): v is ChainWords =>
 	isWordsRef(v) &&
 	"approved" in v &&
@@ -942,6 +983,7 @@ function parseChain(v: unknown, place: Place): ChainRecord | undefined {
 	if (v.snapshot !== null && !isChainSnapshot(v.snapshot)) return undefined;
 	if (v.pulls !== undefined && !isNotices(v.pulls)) return undefined;
 	if (v.words !== undefined && !isChainWords(v.words)) return refuse(place, "words");
+	if (v.search !== undefined && !isSearch(v.search)) return refuse(place, "search");
 	if (v.destructionSet !== null && parseDestructionSet(v.destructionSet) === undefined) return undefined;
 	// The note of a switch on (#482): anything but its shape rejects the file.
 	const switching = v.switching ?? null;
@@ -1106,6 +1148,7 @@ function parseChain(v: unknown, place: Place): ChainRecord | undefined {
 		claim,
 		nonce: v.nonce,
 		...(v.words !== undefined ? { words: v.words } : {}),
+		...(v.search !== undefined ? { search: v.search } : {}),
 		rebuilt: v.rebuilt,
 		placeholders,
 		...(v.pulls !== undefined ? { pulls: v.pulls } : {}),
