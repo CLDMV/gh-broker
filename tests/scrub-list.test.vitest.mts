@@ -312,6 +312,8 @@ describe("names and size", () => {
 		const h = harness({ chains });
 		identities(h);
 		reads(h);
+		// The stand-in's own list has no third repo, and a batch takes only repos the owner's list shows.
+		vi.mocked(h.github.ownerRepoList).mockResolvedValue(chains.map(({ oldId, oldName }) => ({ id: oldId, fullName: oldName })) as never);
 		return h;
 	};
 
