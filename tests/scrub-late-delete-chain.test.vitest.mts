@@ -21,6 +21,7 @@ import { dirname, join } from "node:path";
 import { harness, cleanHarnessDirs, chainFixture, grantFixture, iso, T0 } from "./scrub-batch-harness.mjs";
 import { holdingHarness } from "./scrub-holding-harness.mjs";
 import { answerWith, noAnswer, realError } from "./scrub-real-errors.mjs";
+import { writeScrubFile } from "../src/cli/scrub.ts";
 
 afterAll(() => cleanHarnessDirs());
 
@@ -630,5 +631,46 @@ describe("a refused DELETE whose entry cannot be taken off", () => {
 		await expect(deleteCall(h)).rejects.toThrow(/the delete failed \(.*status 422/);
 		errors.mockRestore();
 		expect(chainOf(h).deleteSent).toHaveLength(1);
+	});
+
+	const owner = { uid: process.getuid?.() ?? 0, gid: process.getgid?.() ?? 0 };
+
+	/** A DELETE GitHub refuses, with another writer in before the next `times` saves. Returns what the call said. */
+	async function refusedWhileWritten(times: number) {
+		const h = rig([chainFixture()]);
+		repoStays(h);
+		const refused = await realError(answerWith(422));
+		fn(h.github.repoDelete).mockImplementation(async () => {
+			const write = h.store.write.bind(h.store);
+			let left = times;
+			vi.spyOn(h.store, "write").mockImplementation((state, lines) => {
+				if (left > 0) {
+					left--;
+					writeScrubFile(h.statePath, h.readState(), owner);
+				}
+				write(state, lines);
+			});
+			throw refused;
+		});
+		await reserve(h);
+		const said = await deleteCall(h).then(
+			() => "",
+			(err: Error) => err.message
+		);
+		return { said, h };
+	}
+
+	it("takes the entry off on the second try", async () => {
+		const { said, h } = await refusedWhileWritten(1);
+		expect(said).toContain("the delete failed");
+		expect(said).not.toContain("could not be taken off");
+		expect(chainOf(h).deleteSent).toEqual([]);
+	});
+
+	it("names the entry and root's way out when it can't be taken off", async () => {
+		const { said, h } = await refusedWhileWritten(2);
+		const [sent] = chainOf(h).deleteSent ?? [];
+		expect(said).toContain(`The entry of this DELETE, sent ${sent}, could not be taken off the chain`);
+		expect(said).toContain(`sudo gh-broker scrub resolve ${NAME} delete.`);
 	});
 });
