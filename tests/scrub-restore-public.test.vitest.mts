@@ -28,6 +28,7 @@ import type { ScrubGithub } from "../src/scrub/github.ts";
 import { repoIdentity } from "../src/core/verbs/scrub/repo-id.ts";
 import { SNAPSHOT_FORMAT, type ChainRecord, type ChainSnapshot, type ScrubState } from "../src/scrub/types.ts";
 import { actionArgs, chain, cleanRestoreDirs, iso, T0, restoreHarness, scrubFixture } from "./helpers/scrub-restore-harness.mts";
+import { NO_SETTINGS } from "./helpers/scrub-settings.mts";
 
 beforeEach(() => {
 	vi.spyOn(console, "log").mockImplementation(() => {});
@@ -370,7 +371,7 @@ const READ_SET = {
 const reserved = async (args: Record<string, unknown>, snap = snapshot()) => {
 	const h = built(
 		{
-			snapshot: snap,
+			snapshot: { ...snap, settings: NO_SETTINGS },
 			phase: "moved-out",
 			newId: null,
 			delete: { attempted: null, confirmed: null },
@@ -382,7 +383,8 @@ const reserved = async (args: Record<string, unknown>, snap = snapshot()) => {
 			// A delete's reserve first finds the repo in its owner's list.
 			authenticatedLogin: vi.fn(async () => "scrub-bot"),
 			ownerRepoList: vi.fn(async () => [{ id: 11, fullName: REPO }]),
-			npmProvenance: vi.fn(async () => ({ provenance: false, packages: [] }))
+			npmProvenance: vi.fn(async () => ({ provenance: false, packages: [] })),
+			readSettings: vi.fn(async () => NO_SETTINGS)
 		}
 	);
 	// A reserve asks whether an open batch holds the repo.
