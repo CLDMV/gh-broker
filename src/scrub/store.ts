@@ -50,13 +50,16 @@ import {
 } from "./types.ts";
 import { issuesInHolding, strandedChain } from "./reservations.ts";
 import { errnoCode, errMessage, isChainArchive } from "./narrow.ts";
-import { dropDeadMarks, heldText, mark, requireLock, withLock, type LockHandle, type LockResult } from "../lock.ts";
+import { dropDeadMarks, heldText, mark, marks, requireLock, withLock, type LockHandle, type LockResult } from "../lock.ts";
 import { DAY_MS, deleteWentUnanswered } from "./unanswered.ts";
 
 /** The archive folder's name, inside the store's directory (design #291 §3a). */
 export const ARCHIVE_DIR = "archive";
 /** The folder of the marks of running calls (#555), inside the store's directory. */
 export const RUNNING_DIR = "running";
+
+/** The calls the broker on this state is running, for a root command. Throws when that can't be told. */
+export const runningCalls = (statePath: string): ReturnType<typeof marks> => marks(join(dirname(statePath), RUNNING_DIR));
 /** How long the daemon waits for the state's lock: longer would hold up its other calls. */
 const LOCK_WAIT = 500;
 

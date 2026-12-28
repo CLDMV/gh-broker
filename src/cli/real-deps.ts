@@ -26,6 +26,7 @@ import { fileURLToPath } from "node:url";
 import { connect as netConnect } from "node:net";
 import { CLI_PATH, parseGroups, parsePasswd } from "./agents.ts";
 import type { ConnectDeps } from "./connect.ts";
+import { confirm } from "./prompt.ts";
 import { nodeFloorMin, NODE_LINK_DIR, type NodeSourceDeps } from "./system.ts";
 import { distBinMember, distTarballName, expectedSha, latestLts, sha256Hex, verifyExtracted, verifyTarball } from "./node-dist.ts";
 import { SEMVER } from "./upgrade.ts";
@@ -423,6 +424,8 @@ export function realDeps(): CliDeps {
 				});
 		},
 		sudoUser: () => process.env.SUDO_USER,
+		interactive: () => Boolean(process.stdin.isTTY),
+		confirm,
 		// Same journal identifier as the daemon (SyslogIdentifier=gh-broker), so `journalctl -t gh-broker` shows both.
 		// The wide entry shape: the daemon-shaped rows (the otp unlock) AND the scrub
 		// rows (the root waive) ride the same journal identifier.

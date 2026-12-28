@@ -19,7 +19,7 @@
  */
 
 import type { HoldingMarker } from "../core/verbs/scrub/holding-lock.ts";
-import type { ScrubRecord } from "./types.ts";
+import { markerHashOf, type ScrubRecord } from "./types.ts";
 
 /** The root command that removes a lock or marker once holding is empty. */
 const clearWith = (scrubId: string): string => `clear it with: sudo gh-broker scrub lock-clear ${scrubId}`;
@@ -28,6 +28,14 @@ const clearWith = (scrubId: string): string => `clear it with: sudo gh-broker sc
 export function stateLockRefusal(scrubs: Record<string, ScrubRecord>, tokenHash: string): string | undefined {
 	const other = Object.values(scrubs).find((s) => s.holdingLock !== null && s.tokenHash !== tokenHash);
 	return other ? `another scrub (${other.scrubId}) holds the holding lock — ${clearWith(other.scrubId)}` : undefined;
+}
+
+/** The refusal of a key that a scrub has, or had before it was handed over, or undefined for a new one. */
+export function heldBy(scrubs: Record<string, ScrubRecord>, hash: string): string | undefined {
+	const has = Object.values(scrubs).find((s) => s.tokenHash === hash);
+	if (has) return `this scrub token already belongs to scrub ${has.scrubId} — one scrub per token`;
+	const had = Object.values(scrubs).find((s) => s.markerHash === hash);
+	return had ? `This key belonged to scrub ${had.scrubId} before it was handed over. Make a new one.` : undefined;
 }
 
 /**
@@ -40,11 +48,12 @@ export function markerRefusal(
 	tokenHash: string,
 	scrubs: Record<string, ScrubRecord>
 ): string | undefined {
-	if (!marker || marker.tokenHash === tokenHash) return undefined;
+	const own = Object.values(scrubs).find((s) => s.tokenHash === tokenHash);
+	if (!marker || marker.tokenHash === (own ? markerHashOf(own) : tokenHash)) return undefined;
 	const id = marker.scrubId;
 	if (marker.tokenHash === undefined)
 		return `a holding lock marker without a token hash (scrub ${id}) cannot be verified — root removes it before this scrub can acquire; ${clearWith(id)}`;
-	if (Object.values(scrubs).some((s) => s.tokenHash === marker.tokenHash))
+	if (Object.values(scrubs).some((s) => markerHashOf(s) === marker.tokenHash))
 		return `the marker of scrub ${id}, which no longer holds the lock, is still there — ${clearWith(id)}`;
 	return `another scrub (${id}) holds the holding lock — ${clearWith(id)}`;
 }

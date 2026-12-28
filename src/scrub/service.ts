@@ -77,6 +77,7 @@ import {
 	type HaltRecord,
 	type PullsWord,
 	SNAPSHOT_FORMAT,
+	markerHashOf,
 	asRecord,
 	asRecords
 } from "./types.ts";
@@ -84,7 +85,7 @@ import type { PullState } from "../core/verbs/scrub/snapshot.ts";
 import { crashPoint } from "./crash.ts";
 import { refuseRepoKind, type RepoIdentity } from "../core/verbs/scrub/repo-id.ts";
 import type { HoldingMarker } from "../core/verbs/scrub/holding-lock.ts";
-import { acquiredAtOf, markerRefusal, stateLockRefusal } from "./lock-check.ts";
+import { acquiredAtOf, heldBy, markerRefusal, stateLockRefusal } from "./lock-check.ts";
 import { MARKER_TICK_MS, MarkerKeeper, markerSignature } from "./marker.ts";
 import type { SnapshotRead } from "../core/verbs/scrub/snapshot.ts";
 import { givenUp, type ScrubGithub } from "./github.ts";
@@ -140,7 +141,7 @@ import {
 	owing,
 	paid,
 	rootRecords,
-	recordedForDelete,
+	recordedFor,
 	claimStale,
 	sameChain,
 	recordedNodes,
@@ -1882,11 +1883,8 @@ export class ScrubService implements ScrubVerbs {
 			// One token = one scrub (should-fix 6): a NEW scrubId cannot register on a token
 			// an existing scrub already holds.
 			if (!existing) {
-				const tokenClash = Object.values(state.scrubs).find((s) => s.tokenHash === tokenHash);
-				if (tokenClash)
-					throw new ScrubRefusal(`this scrub token already belongs to scrub ${tokenClash.scrubId} — one scrub per token`, {
-						scrub: { action: "reserve", target: fullName }
-					});
+				const clash = heldBy(state.scrubs, tokenHash);
+				if (clash) throw new ScrubRefusal(clash, { scrub: { action: "reserve", target: fullName } });
 			}
 			// A continuation does not compete with its own chain: the chain's live sessions are
 			// superseded by it, so they do not count against the share it inherits (round-2
@@ -1994,6 +1992,7 @@ export class ScrubService implements ScrubVerbs {
 				identity: claimed.identity ?? { id: claimed.chain?.oldId ?? 0, fullName: claimed.chain?.oldName ?? "" },
 				budgets,
 				chainPhase: claimed.chain?.phase,
+				recorded: [recordedFor("open", claimed.chain)],
 				further:
 					claimed.further && claimed.chain
 						? { ...claimed.further, oldId: claimed.chain.oldId, phase: advance(claimed.chain).phase }
@@ -2086,7 +2085,7 @@ export class ScrubService implements ScrubVerbs {
 			throw new ScrubRefusal(`the chain is halted: ${this.haltReason(byName)} — nothing was reserved.`, {
 				scrub: { action: "reserve", scrubId: scrub.scrubId, chain: byName.oldName, target: fullName }
 			});
-		const hold = (chain: ChainRecord): number =>
+		const hold = (chain: ChainRecord): void => {
 			held.push(
 				this.enterInFlight(chain.oldId, "reserve", chain.oldName, {
 					action: "reserve",
@@ -2094,6 +2093,13 @@ export class ScrubService implements ScrubVerbs {
 					target: fullName
 				})
 			);
+			// Root may have saved another key before the mark was there.
+			const current = this.mustRead().scrubs[scrub.scrubId];
+			if (current && current.tokenHash !== scrub.tokenHash)
+				throw new ScrubRefusal("the scrub was handed over to another key while this call ran. Nothing was reserved.", {
+					scrub: { action: "reserve", scrubId: scrub.scrubId, target: fullName }
+				});
+		};
 		if (byName) hold(byName);
 		// The one identity read the reserve needs: the chain resolution (a renamed repo
 		// keeps its id, so a reserve under the new name still finds the chain — round-12
@@ -2454,7 +2460,7 @@ export class ScrubService implements ScrubVerbs {
 				}
 			});
 			const audit: ScrubAudit = { ...context, session, target: `${fullName} (id ${identity.id})` };
-			const recorded = [recordedForDelete(kind, chain2)];
+			const recorded = [recordedFor(kind, chain2)];
 			return { reservation, createdAt, identity, audit, provenance, kind, chainName: fullName, recorded };
 		});
 		// Nothing more is saved, so the chain's entry is not kept for the wait.
@@ -2569,11 +2575,8 @@ export class ScrubService implements ScrubVerbs {
 		// One token = one scrub (should-fix 6): a NEW scrubId cannot reserve on a token an
 		// existing scrub already holds.
 		if (!existingScrub) {
-			const tokenClash = pre.scrubs && Object.values(pre.scrubs).find((s) => s.tokenHash === tokenHash);
-			if (tokenClash)
-				throw new ScrubRefusal(`this scrub token already belongs to scrub ${tokenClash.scrubId} — one scrub per token`, {
-					scrub: { action: "reserve" }
-				});
+			const clash = heldBy(pre.scrubs, tokenHash);
+			if (clash) throw new ScrubRefusal(clash, { scrub: { action: "reserve" } });
 		}
 		// Round-3 nit: a scrub with a PC-halted chain cannot approve a batch (the approve
 		// refuses before the spend), so the reserve refuses too — a user is never shown a
@@ -2921,7 +2924,7 @@ export class ScrubService implements ScrubVerbs {
 			};
 			const chainOf = (p: BatchItemPayload) => this.findChains(state, p.name, p.id).find((f) => f.scrubId === scrubId)?.chain;
 			// From the state the reservation is saved against: a record written while the batch read is shown.
-			const recorded = payloads.map((p) => recordedForDelete(step, chainOf(p)));
+			const recorded = payloads.map((p) => recordedFor(step, chainOf(p)));
 			// The draw's own test: without a live session it drops the item.
 			const idle = payloads.filter((p) => {
 				const chain = chainOf(p);
@@ -3104,8 +3107,8 @@ export class ScrubService implements ScrubVerbs {
 						if (!existing) {
 							// One token = one scrub (should-fix 6): a NEW scrubId cannot register on a
 							// token an existing scrub already holds.
-							const tokenClash = Object.values(state.scrubs).find((s) => s.tokenHash === r2.tokenHash);
-							if (tokenClash) refuseHere(`this scrub token already belongs to scrub ${tokenClash.scrubId} — one scrub per token`);
+							const clash = heldBy(state.scrubs, r2.tokenHash);
+							if (clash) refuseHere(clash);
 						} else if (existing.tokenHash !== r2.tokenHash) refuseHere(`scrub ${r2.scrubId} already exists with a different scrub token`);
 						// N1: the section re-checks the batch's OWN item chains before the grant is
 						// written — a halt (any reason) or a PC window landing on one of them since the
@@ -11981,7 +11984,7 @@ export class ScrubService implements ScrubVerbs {
 		}
 		if (!found) return;
 		const hash = found.content.tokenHash;
-		if (hash !== undefined && Object.values(this.mustRead().scrubs).some((s) => s.tokenHash === hash)) return;
+		if (hash !== undefined && Object.values(this.mustRead().scrubs).some((s) => markerHashOf(s) === hash)) return;
 		const id = found.content.scrubId;
 		throw new ScrubRefusal(
 			`another scrub (${id}) holds the lock on the holding repo — nothing was spent. Moving issues back and abort still work; once holding is empty, clear it with: sudo gh-broker scrub lock-clear ${id}`,

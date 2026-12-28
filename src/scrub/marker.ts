@@ -28,7 +28,7 @@ import { errMessage, errStatus } from "./narrow.ts";
 import { ownWrite, type OwnWrite } from "./own-write.ts";
 import type { Pacer } from "./pacer.ts";
 import type { ScrubStore } from "./store.ts";
-import type { ScrubRecord, ScrubState } from "./types.ts";
+import { markerHashOf, type ScrubRecord, type ScrubState } from "./types.ts";
 
 /** How often the timer looks at whether anything is due. */
 export const MARKER_TICK_MS = 60_000;
@@ -60,7 +60,7 @@ export function wantedMarker(state: ScrubState): HoldingMarker | undefined {
 	if (!holder || !lock) return undefined;
 	return {
 		scrubId: holder.scrubId,
-		tokenHash: holder.tokenHash,
+		tokenHash: markerHashOf(holder),
 		...(lock.user !== undefined ? { user: lock.user } : {}),
 		acquiredAt: lock.acquiredAt,
 		chains: markerChains(holder)
@@ -75,7 +75,7 @@ export function wantedMarker(state: ScrubState): HoldingMarker | undefined {
 export function markerSignature(state: ScrubState): string {
 	const want = wantedMarker(state);
 	if (want) return JSON.stringify(want);
-	return JSON.stringify(Object.values(state.scrubs).map((s) => [s.tokenHash, s.chains.map((c) => [c.oldName, c.oldId, c.phase])]));
+	return JSON.stringify(Object.values(state.scrubs).map((s) => [markerHashOf(s), s.chains.map((c) => [c.oldName, c.oldId, c.phase])]));
 }
 
 /** The fields compared, not the bytes: a `user` only the marker has is no difference. */
@@ -265,7 +265,9 @@ export class MarkerKeeper {
 		const signature = markerSignature(state);
 		const holder = holderOf(state);
 		const owner =
-			found?.content.tokenHash === undefined ? undefined : Object.values(state.scrubs).find((s) => s.tokenHash === found.content.tokenHash);
+			found?.content.tokenHash === undefined
+				? undefined
+				: Object.values(state.scrubs).find((s) => markerHashOf(s) === found.content.tokenHash);
 		if (holder) {
 			const want = wantedMarker(state);
 			if (!want) return undefined; // a holder always has a wanted marker; nothing to compare otherwise
@@ -275,7 +277,7 @@ export class MarkerKeeper {
 			}
 			const id = found.content.scrubId;
 			if (!owner) return { signature, wrote: false, status: { state: "other", why: `the marker on holding is another scrub's (${id})` } };
-			if (found.content.tokenHash !== holder.tokenHash)
+			if (found.content.tokenHash !== markerHashOf(holder))
 				return {
 					signature,
 					wrote: false,
