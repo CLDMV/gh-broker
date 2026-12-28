@@ -170,6 +170,21 @@ describe("resolve --gone", () => {
 		t.unchanged();
 	});
 
+	it("is refused while a move of the issue is open, with no claim left", async () => {
+		const t = setup({ chain: created({ "node-1": inHolding(4) }, { transfers: { "node-1": AT }, nextNumber: 4 }) });
+		await expect(t.gone()).rejects.toThrow(/issue #4 is being moved.*can still arrive/);
+		t.unchanged();
+	});
+
+	it("records it once the repo the open move goes into is shown gone, and drops the entry", async () => {
+		const t = setup({
+			chain: created({ "node-1": inHolding(4) }, { transfers: { "node-1": AT }, nextNumber: 4 }),
+			identity: async () => undefined
+		});
+		await expect(t.gone()).resolves.toBe(0);
+		expect(Object.keys(t.stored().transfers ?? {})).toEqual([]);
+	});
+
 	it("accepts one of two records of a second when one issue could be either", async () => {
 		const t = setup({
 			chain: moving({ "node-1": inHolding(4), "node-2": inHolding(5) }),
