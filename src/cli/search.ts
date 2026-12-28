@@ -16,7 +16,8 @@
 /**
  * `gh-broker search owner/repo`: searches a fresh clone of the repo, and of its wiki, for the scrub's approved words
  * and reports to the broker. It runs as the agent's user with that user's own git access. The words come over the
- * broker's socket and are only ever in memory. The clones are removed however it ends.
+ * broker's socket and are only ever in memory. The clones are removed however it ends, unless the process is killed
+ * in a way it can't catch.
  */
 
 import { mkdtempSync, readFileSync, rmSync } from "node:fs";
@@ -36,6 +37,9 @@ export const SEARCH_HELP = `search <owner/repo> --lock <file> [--socket <path>] 
 
 Searches a fresh clone of the repo and of its wiki for the words the scrub was approved with, in every file version,
 path, commit message, author, tag and ref name, and reports to the broker. --lock is the scrub's lock.json.
+What it can't read is counted in the report.
+A file version that is at several paths is reported once, with one of its paths.
+If it is killed (kill -9, out of memory), delete gh-broker-search-* in your temporary folder yourself.
 --socket is your broker socket, when it isn't the usual one. --ssh clones over git@github.com instead of HTTPS.
 Exits 0 when the report was sent, also with hits.`;
 
@@ -48,6 +52,11 @@ type Wiki = Searched | null | "unsure" | "unread";
 const ANSWER_MS = 60_000;
 /** What GitHub says for a repo that isn't there, over HTTPS and SSH. */
 const NOT_THERE = /(?:remote|ERROR): Repository not found/;
+const SENT = {
+	before: "\nNothing was sent.",
+	sending: "\nThe report was sent, but no answer came, so it isn't known whether it was saved. Run the command again.",
+	answered: ""
+};
 
 const NAMED = { file: "file", path: "path", name: "name of a branch or tag" } as const;
 const TEXTS = { message: "commit message", author: "author", committer: "committer", tag: "tag" } as const;
@@ -55,45 +64,54 @@ const TEXTS = { message: "commit message", author: "author", committer: "committ
 function placeLine({ kind, path, commit, words }: Found): string {
 	const what = kind === "file" || kind === "path" || kind === "name" ? NAMED[kind] : TEXTS[kind];
 	const named = path === undefined ? "" : ` "${escapeText(path)}"`;
-	const at = commit === undefined ? "" : ` ${kind === "name" ? "at" : "in commit"} ${commit.slice(0, 12)}`;
+	// A file or path is at more commits than one, and a wrong clock can make this a later one.
+	const before = kind === "name" ? "at" : kind === "file" || kind === "path" ? "in a commit, such as" : "in commit";
+	const at = commit === undefined ? "" : ` ${before} ${commit.slice(0, 12)}`;
 	return `${what}${named}${at}: ${words} of the words`;
 }
 
-/** The broker's socket, as a call of the `scrub` tool that gives its answer's text. */
-async function broker(path: string, user: string, signal: AbortSignal) {
+/** The broker's socket, as a call of the `scrub` tool that gives its answer's text. Losing the socket aborts `stop`. */
+async function broker(path: string, user: string, stop: AbortController) {
 	const socket = createConnection(path);
-	const lost = new Promise<never>((_resolve, reject) => {
-		socket.on("error", (err) => reject(new Error(`the broker's socket failed (${"code" in err ? String(err.code) : "no code"})`)));
-		socket.once("close", () => reject(new Error("the broker closed the connection")));
-		signal.addEventListener("abort", () => reject(new Error("stopped")), { once: true });
-	});
-	lost.catch(() => {}); // Each request races against it; without a request there is nobody to tell.
-	await Promise.race([new Promise((resolve) => socket.once("connect", resolve)), lost]).catch((err: unknown) => {
-		socket.destroy();
-		throw new Error(
-			`Can't open the broker's socket ${path}. Run this as the agent's user, with its broker group: ` +
-				`sg ${agentGroup(user)} -c "…". Nothing was searched.`,
-			{ cause: err }
-		);
-	});
 	const send = rpcOver(socket);
-	const request = async (method: string, params: unknown): Promise<unknown> => {
-		let timer: NodeJS.Timeout | undefined;
-		const late = new Promise<never>((_resolve, reject) => {
-			timer = setTimeout(() => reject(new Error("the broker didn't answer in time")), ANSWER_MS);
+	const ask = async (pending: Promise<unknown>): Promise<unknown> => {
+		const late = AbortSignal.timeout(ANSWER_MS);
+		const ended = AbortSignal.any([stop.signal, late]);
+		const over = new Promise<never>((_resolve, reject) => {
+			const fail = (): void => reject(late.aborted ? new Error("the broker didn't answer in time") : stop.signal.reason);
+			if (ended.aborted) fail();
+			else ended.addEventListener("abort", fail, { once: true });
 		});
-		try {
-			return await Promise.race([send(method, params), lost, late]);
-		} finally {
-			clearTimeout(timer);
-		}
+		return Promise.race([pending, over]);
 	};
-	await request("initialize", { protocolVersion: "2024-11-05", capabilities: {}, clientInfo: { name: "gh-broker-search", version: "1" } });
+	const lost = (): void => stop.abort(new Error("the broker closed the connection"));
+	const close = (): void => {
+		socket.off("close", lost);
+		socket.destroy();
+	};
+	try {
+		await new Promise((resolve, reject) => {
+			socket.once("connect", resolve);
+			socket.on("error", reject);
+		}).catch((err: unknown) => {
+			throw new Error(
+				`Can't open the broker's socket ${path}. Run this as the agent's user, with its broker group: sg ${agentGroup(user)} -c "…".`,
+				{ cause: err }
+			);
+		});
+		socket.once("close", lost);
+		await ask(
+			send("initialize", { protocolVersion: "2024-11-05", capabilities: {}, clientInfo: { name: "gh-broker-search", version: "1" } })
+		);
+	} catch (err) {
+		close();
+		throw err;
+	}
 	socket.write(`${JSON.stringify({ jsonrpc: "2.0", method: "notifications/initialized" })}\n`);
 	return {
-		close: () => socket.destroy(),
+		close,
 		async scrub(args: Record<string, unknown>): Promise<{ text: string; refused: boolean }> {
-			const answer = await request("tools/call", { name: "scrub", arguments: args });
+			const answer = await ask(send("tools/call", { name: "scrub", arguments: args }));
 			const content: unknown = isRecord(answer) && Array.isArray(answer.content) ? answer.content[0] : undefined;
 			if (!isRecord(answer) || !isRecord(content) || typeof content.text !== "string") throw new Error("the broker's answer has no text");
 			return { text: content.text, refused: answer.isError === true };
@@ -112,8 +130,7 @@ function parsed(text: string): unknown {
 
 function tokenIn(file: string): string {
 	const held = parsed(readFileSync(file, "utf8"));
-	if (!isRecord(held) || typeof held.token !== "string" || held.token === "")
-		throw new Error(`the lock file ${file} holds no token. Nothing was searched.`);
+	if (!isRecord(held) || typeof held.token !== "string" || held.token === "") throw new Error(`the lock file ${file} holds no token.`);
 	return held.token;
 }
 
@@ -127,7 +144,7 @@ function wordsOf(text: string): Words {
 		typeof held.private !== "boolean" ||
 		typeof held.wiki !== "boolean"
 	)
-		throw new Error("the broker's answer to search_words isn't in the form this command knows. Nothing was searched.");
+		throw new Error("the broker's answer to search_words isn't in the form this command knows.");
 	return { id: held.list, words: held.words, private: held.private, wiki: held.wiki };
 }
 
@@ -154,27 +171,35 @@ export async function searchCommand(argv: string[], out: Out): Promise<number> {
 		return 2;
 	}
 	const stop = new AbortController();
-	const signals = ["SIGINT", "SIGTERM", "SIGHUP"] as const;
+	const signals = ["SIGINT", "SIGTERM", "SIGHUP", "SIGQUIT"] as const;
 	let caught: (typeof signals)[number] | undefined;
 	const onSignal = (name: (typeof signals)[number]): void => {
 		caught = name;
-		stop.abort();
+		stop.abort(new Error(`stopped by ${name}.`));
 	};
 	for (const name of signals) process.on(name, onSignal);
 	let folder: string | undefined;
 	let session: Awaited<ReturnType<typeof broker>> | undefined;
 	let list: Words | undefined;
 	let code = 1;
+	/** What the broker may know, for the error's last line. */
+	let stage: keyof typeof SENT = "before";
+	const remove = (): void => {
+		stop.abort();
+		if (folder !== undefined) rmSync(folder, { recursive: true, force: true });
+	};
+	// An error nothing catches runs no `finally`.
+	process.once("exit", remove);
 	try {
 		const scrubToken = tokenIn(values.lock);
 		const user = userInfo().username;
-		session = await broker(values.socket ?? socketPath(DEFAULT_AGENTS_DIR, user), user, stop.signal);
-		const asked = await session.scrub({ action: "search_words", scrubToken });
+		session = await broker(values.socket ?? socketPath(DEFAULT_AGENTS_DIR, user), user, stop);
+		const asked = await session.scrub({ action: "search_words", scrubToken, repo });
 		if (asked.refused)
 			throw new Error(
 				asked.text.includes("not one of this broker's scrub actions")
-					? "This broker has no search_words yet. Update the broker. Nothing was searched."
-					: `${printable(undefined, asked.text)}\nNothing was searched.`
+					? "This broker has no search_words yet. Update the broker."
+					: printable(undefined, asked.text)
 			);
 		list = wordsOf(asked.text);
 		if (list.words.length === 0) {
@@ -184,11 +209,10 @@ export async function searchCommand(argv: string[], out: Out): Promise<number> {
 		folder = mkdtempSync(join(tmpdir(), "gh-broker-search-"));
 		const found = await search(repo, values.ssh === true, folder, list, stop.signal, out);
 		stop.signal.throwIfAborted();
-		const sent = await session.scrub({
-			action: "search_report",
-			scrubToken,
-			report: { list: list.id, rules: rulesDigest(), ...found.repo, wiki: found.wiki }
-		});
+		const report = { list: list.id, rules: rulesDigest(), ...found.repo, wiki: found.wiki };
+		stage = "sending";
+		const sent = await session.scrub({ action: "search_report", scrubToken, repo, report });
+		stage = "answered";
 		const reply = parsed(sent.text);
 		const said = printable(list, typeof reply === "string" ? reply : sent.text);
 		if (sent.refused) throw new Error(`the broker didn't take the report: ${said}`);
@@ -197,19 +221,22 @@ export async function searchCommand(argv: string[], out: Out): Promise<number> {
 		code = 0;
 	} catch (err) {
 		// What git and this file say is masked already, or holds nothing from elsewhere.
-		const why = err instanceof Error ? err.message : "it failed";
-		out.error(`gh-broker search: ${caught ? `stopped by ${caught}. Nothing was sent.` : printable(list, why)}`);
+		// Why it was stopped says more than the error that the stop made.
+		const cause: unknown = stop.signal.aborted ? stop.signal.reason : err;
+		const why = cause instanceof Error ? cause.message : "it failed";
+		out.error(`gh-broker search: ${printable(list, why)}${SENT[stage]}`);
 		if (caught) code = 128 + constants.signals[caught];
 	} finally {
 		session?.close();
+		try {
+			remove();
+		} catch {
+			out.error(`gh-broker search: the clone couldn't be removed. Delete it yourself: ${folder}`);
+			code = 1;
+		}
+		process.off("exit", remove);
+		// Last: without its handler a second signal would end the process in the middle of the removal.
 		for (const name of signals) process.off(name, onSignal);
-		if (folder !== undefined)
-			try {
-				rmSync(folder, { recursive: true, force: true });
-			} catch {
-				out.error(`gh-broker search: the clone couldn't be removed. Delete it yourself: ${folder}`);
-				code = 1;
-			}
 	}
 	return code;
 }
@@ -223,31 +250,33 @@ async function search(
 	signal: AbortSignal,
 	out: Out
 ): Promise<{ repo: Searched; wiki: Wiki }> {
-	const clone = async (suffix: string, name: string, label: string): Promise<Searched> => {
+	const clone = async (suffix: string, name: string, label: string, absent?: RegExp): Promise<Searched> => {
 		const dir = join(folder, name);
 		const url = `${ssh ? "git@github.com:" : "https://github.com/"}${repo}${suffix}`;
-		await runGit(["clone", "--mirror", "--quiet", "--template=", "--", url, dir], { list, signal });
+		await runGit(["clone", "--mirror", "--quiet", "--template=", "--", url, dir], { list, signal, absent });
 		return searchClone({ dir, list, signal, onPlace: (place) => out.log(`Found: ${label}${placeLine(place)}`) });
 	};
 	const code = await clone(".git", "repo", "");
 	try {
-		return { repo: code, wiki: await clone(".wiki.git", "wiki", "wiki, ") };
+		return { repo: code, wiki: await clone(".wiki.git", "wiki", "wiki, ", NOT_THERE) };
 	} catch (err) {
 		signal.throwIfAborted();
-		const why = err instanceof Error ? err.message : "it failed";
 		// A switched-off wiki of a private repo may answer "not there" and still be there.
-		if (NOT_THERE.test(why)) return { repo: code, wiki: list.private && !list.wiki ? "unsure" : null };
-		out.log(`The wiki wasn't read: ${printable(list, why)}`);
+		if (isRecord(err) && err.absent === true) return { repo: code, wiki: list.private && !list.wiki ? "unsure" : null };
+		out.log(`The wiki wasn't read: ${printable(list, err instanceof Error ? err.message : "it failed")}`);
 		return { repo: code, wiki: "unread" };
 	}
 }
 
-function summary({ counted, unread, places }: Searched, wiki: Wiki): string {
-	const also = wiki === null ? "none" : typeof wiki === "string" ? wiki : `searched, found in ${wiki.places} places`;
-	return (
-		`Searched ${counted.commits} commits, ${counted.refs} refs and ${counted.files} file versions, of which ` +
-		`${unread.binary} binary and ${unread.large} over 20 MiB weren't read and ${unread.lfs} are LFS pointers. ` +
-		`${unread.encoding} texts in an unknown encoding may hide a word. ` +
-		`Found in ${places} places. Wiki: ${also}. The report was sent.`
-	);
+const counts = ({ counted, unread, places }: Searched): string =>
+	`${counted.commits} commits, ${counted.refs} refs and ${counted.files} file versions, of which ` +
+	`${unread.binary} binary and ${unread.large} over 20 MiB weren't read and ${unread.lfs} are LFS pointers. ` +
+	`${unread.commits} commits and ${unread.tags} tags over 20 MiB weren't read. ` +
+	`${unread.encoding} texts in an unknown encoding may hide a word. Found in ${places} places.`;
+
+const NO_WIKI = { unsure: "GitHub shows none, but a switched-off one looks the same.", unread: "it couldn't be read." };
+
+function summary(code: Searched, wiki: Wiki): string {
+	const also = wiki === null ? "none." : typeof wiki === "string" ? NO_WIKI[wiki] : `searched ${counts(wiki)}`;
+	return `Searched ${counts(code)}\nWiki: ${also}\nThe report was sent.`;
 }

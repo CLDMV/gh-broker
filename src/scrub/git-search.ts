@@ -65,6 +65,8 @@ const NOT_INHERITED = [
 	"GIT_OBJECT_DIRECTORY",
 	"GIT_ALTERNATE_OBJECT_DIRECTORIES"
 ];
+/** git's traces write ref names and addresses into files. */
+const TRACE = "GIT_TRACE";
 
 /** How many different words of the list the readings of one text hold. */
 const count = (list: WordList, texts: readonly string[]): number =>
@@ -101,6 +103,8 @@ export type GitCall = {
 	input?: string;
 	/** Takes the output as it comes; without it the output is returned. */
 	onData?: (chunk: Buffer) => void;
+	/** Looked for in git's error text as git wrote it; the error says `absent` when it is there. */
+	absent?: RegExp;
 };
 
 /**
@@ -119,7 +123,7 @@ export function runGit(args: readonly string[], call: GitCall): Promise<Buffer> 
 		GCM_INTERACTIVE: "never",
 		LC_ALL: "C"
 	};
-	for (const name of NOT_INHERITED) delete env[name];
+	for (const name of Object.keys(env)) if (NOT_INHERITED.includes(name) || name.startsWith(TRACE)) delete env[name];
 	const step = `git ${args[0]}`;
 	return new Promise((resolve, reject) => {
 		call.signal?.throwIfAborted();
@@ -166,7 +170,8 @@ export function runGit(args: readonly string[], call: GitCall): Promise<Buffer> 
 			// A first line that lost its start may hold the rest of a word.
 			if (errors.length === MOST_ERROR_KEPT) lines.shift();
 			const said = lines.filter((line) => line.trim() !== "").map((line) => printable(call.list, line));
-			reject(new Error(`${step} failed (${killed ?? `exit ${code}`}): ${said.join(" / ").slice(-MOST_ERROR) || "it said nothing"}`));
+			const error = new Error(`${step} failed (${killed ?? `exit ${code}`}): ${said.join(" / ").slice(-MOST_ERROR) || "it said nothing"}`);
+			reject(Object.assign(error, { absent: call.absent?.test(errors.toString("utf8")) === true }));
 		});
 	});
 }
