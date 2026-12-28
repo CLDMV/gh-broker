@@ -267,6 +267,13 @@ interface OpenOutcome {
  * fall-through. */
 const NODE_ID_TOOLS = new Set(["minimize_comment", "resolve_review_thread", "reply_review_thread"]);
 
+/** What a call that just halted a chain says: why, and root's way out. */
+const haltedWords = (why: string, name: string, kind: HaltRecord["kind"]): string =>
+	`${sentence(why)} The chain is halted; the recovery is root's "${resumeCommand(name, kind)}"`;
+
+/** What a save that failed says of a move back GitHub answered. */
+const transferredBack = (original: number, landed: number | string): string => `issue #${original} was transferred back as #${landed}`;
+
 /** Record one restore item's failure (finding: deadlocks): any failed item is recorded
  * with its status, so it can be retried — or waived when it is a 404 or 422. */
 function recordItemFailure(failed: RestoreFailure[], item: string, err: unknown): void {
@@ -5488,12 +5495,9 @@ export class ScrubService implements ScrubVerbs {
 			return { phase: chain.phase, halt: shifted };
 		});
 		if (halt)
-			throw new ScrubRefusal(
-				`${halt.reason}. The chain is halted; the recovery is root's "${resumeCommand(scope.chain.oldName, halt.kind)}"`,
-				{
-					scrub: context
-				}
-			);
+			throw new ScrubRefusal(haltedWords(cleanHaltText(halt.reason, Infinity), scope.chain.oldName, halt.kind), {
+				scrub: context
+			});
 		return phase;
 	}
 
@@ -7272,7 +7276,7 @@ export class ScrubService implements ScrubVerbs {
 		}
 		const returned = outcome.is === "answered" ? [outcome.answer] : outcome.arrival.nodes;
 		const keys = outcome.is === "answered" ? [transferUsed().nodeId] : outcome.arrival.keys;
-		await this.savingAnswer(`the issue was transferred back as #${returned.map((n) => n.number).join(", #")}`, (state) => {
+		await this.savingAnswer(transferredBack(transfer.originalNumber, returned.map((n) => n.number).join(", #")), (state) => {
 			const scope2 = this.resolveSentScope(state, action, scope);
 			const back = this.writeArrival(state, scope2, { to: "back", keys, nodes: returned }, { end: true });
 			phaseChanged = back.chain.phase !== scope2.chain.phase;
@@ -10336,12 +10340,9 @@ export class ScrubService implements ScrubVerbs {
 			this.requireToken(scope2, tokenHash, sectionContext);
 			this.writeChain(state, scope2.scrub.scrubId, { ...this.applyHalt(scope2.chain, halt), claim: null });
 		});
-		throw new ScrubRefusal(
-			`${sentence(why)} The chain is halted; the recovery is root's "${resumeCommand(scope.chain.oldName, halt.kind)}"`,
-			{
-				scrub: context
-			}
-		);
+		throw new ScrubRefusal(haltedWords(why, scope.chain.oldName, halt.kind), {
+			scrub: context
+		});
 	}
 
 	/** Before a cleaned copy or a placeholder takes a number: a move back that is open is only looked up. The open move
@@ -10675,7 +10676,7 @@ export class ScrubService implements ScrubVerbs {
 			);
 		}
 		let writtenPhase: ChainPhase = scope.chain.phase;
-		await this.savingAnswer(`issue #${original} was transferred back as #${landed}`, (state) => {
+		await this.savingAnswer(transferredBack(original, landed), (state) => {
 			const scope2 = this.resolveSentScope(state, action, scope);
 			const arrival: Arrival = {
 				to: "back",
