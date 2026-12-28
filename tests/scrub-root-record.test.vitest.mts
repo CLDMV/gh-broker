@@ -89,6 +89,9 @@ const reservation = (over: Record<string, unknown> = {}) => ({
 	...over
 });
 
+/** The shared fixture, with no batch approval yet. */
+const fixture = (chains: ChainRecord[]): ScrubState => ({ ...scrubFixture(chains), grants: [] });
+
 interface Over {
 	chain?: ChainRecord;
 	state?: Partial<Record<string, unknown>>;
@@ -102,7 +105,7 @@ const fitting = async (nodeId: string): Promise<Origin> => ({ ...listed(nodeId),
 /** Root's `resolve` of the record `pending:node-9`. */
 function setup(over: Over = {}) {
 	const start = over.chain ?? moving({ "pending:node-9": inHolding(4) });
-	const h = restoreHarness({ ...scrubFixture([start]), ...over.state } as ScrubState);
+	const h = restoreHarness({ ...fixture([start]), ...over.state } as ScrubState);
 	const before = JSON.stringify(h.readState());
 	const writeStore = vi.fn((path: string, next: ScrubState, expected: string) => writeScrubFile(path, next, OWNER, { expected }));
 	const out: string[] = [];
@@ -356,7 +359,7 @@ describe("what else shows a root record", () => {
 	const records = { confirmed: [MATCHED] };
 
 	it("counts them in a further session's approval text", async () => {
-		const h = restoreHarness(scrubFixture([chain({ ...(records as Partial<ChainRecord>), phase: "walked", sessions: [] })]), {
+		const h = restoreHarness(fixture([chain({ ...(records as Partial<ChainRecord>), phase: "walked", sessions: [] })]), {
 			identity: async () => ({ id: NEW_ID, fullName: REPO }),
 			destructionSet: async () => READ_SET()
 		});
@@ -375,7 +378,7 @@ describe("what else shows a root record", () => {
 	});
 
 	it("gives them in session_status", async () => {
-		const h = restoreHarness(scrubFixture([chain(records as Partial<ChainRecord>)]));
+		const h = restoreHarness(fixture([chain(records as Partial<ChainRecord>)]));
 		const out = JSON.stringify(await h.call({ action: "session_status" }));
 		expect(out).toContain("#7 matched by hand to holding issue #12");
 	});
@@ -384,11 +387,11 @@ describe("what else shows a root record", () => {
 		const done = chain({
 			...(records as Partial<ChainRecord>),
 			phase: "actions-on",
-			snapshot: { ...chain().snapshot!, kinds: {}, orgSecretAccess: [] },
+			snapshot: { ...chain().snapshot!, kinds: {}, orgSecretAccess: { actions: [], dependabot: [], variables: [] } },
 			secretAccess: { at: AT, done: [] },
 			onboarding: { workflow: "org-onboarding.yml", repo: "example-org/tools", runId: 5, bound: true, dispatchedAt: AT }
 		});
-		const h = restoreHarness(scrubFixture([done]));
+		const h = restoreHarness(fixture([done]));
 		await expect(h.call({ action: "finish" })).resolves.toMatchObject({ phase: "finished", root: { records: LINES } });
 	});
 });
