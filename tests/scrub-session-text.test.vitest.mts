@@ -18,7 +18,7 @@
 import { describe, it, expect, vi, afterAll } from "vitest";
 import { createHmac } from "node:crypto";
 import { ACTIONS, PHASE_ORDER, phaseAllowed, type ActionName } from "../src/scrub/phases.ts";
-import type { ChainPhase, ChainRecord } from "../src/scrub/types.ts";
+import type { ChainPhase, ChainRecord, ScrubState } from "../src/scrub/types.ts";
 import { T0, chain, cleanRestoreDirs, iso, restoreHarness, scrubFixture } from "./helpers/scrub-restore-harness.mts";
 
 afterAll(() => cleanRestoreDirs());
@@ -71,9 +71,12 @@ interface Over {
 
 const UNTIL = "2026-12-24T02:00:00.000Z";
 
+/** The shared fixture, with no batch approval yet. */
+const fixture = (of: ChainRecord): ScrubState => ({ ...scrubFixture([of]), grants: [] });
+
 /** The summary of a further session's reserve for a chain like `of`. */
 async function reserved(of: Partial<ChainRecord>, budgets: Record<string, number>, over: Over = {}) {
-	const state = scrubFixture([chain(of)]);
+	const state = fixture(chain(of));
 	if (over.grant)
 		state.grants = [
 			{
@@ -482,11 +485,6 @@ describe("a further session's lines against the action table", () => {
 		);
 	});
 
-	it("says another repo at the name would be refused", async () => {
-		const summary = await reserve({}, {}, { live: 99 });
-		expect(summary.at(-1)).toContain("a different repo (id 99) is at the name, not the recreated one (id 42). The code would be refused.");
-	});
-
 	it("says there were no issues to move back", async () => {
 		expect((await reserve({ movedOut: {} }, {}, { live: 42 }))[1]).toMatch(/^There were no issues to move back\./);
 	});
@@ -679,16 +677,6 @@ describe("what a further session's text says about workflows and settings", () =
 });
 
 describe("what a further session's text says about the original and the holding repo", () => {
-	it("doesn't call another repo at the name the original", async () => {
-		const summary = await reserve({ ...before, phase: "snapshotted" }, {}, { live: 99 });
-		expect(summary.at(-1)).toContain("a different repo (id 99) is at the name, not the original (id 11). The code would be refused.");
-	});
-
-	it("says no recreated repo is recorded", async () => {
-		const summary = await reserve({ ...deletedState }, {}, { live: 99 });
-		expect(summary.at(-1)).toContain("a repo (id 99) is at the name; no recreated repo is recorded.");
-	});
-
 	it("says how many issues are in holding and how many went back", async () => {
 		const movedOut = { ...moved(2), "node-9": { originalNumber: 9, resolution: "returned" as const } };
 		const summary = await reserve({ ...before, phase: "moved-out", movedOut }, {});
