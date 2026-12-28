@@ -254,7 +254,7 @@ describe("which delete is the chain's own (#536)", () => {
 
 	it.each([false, true])("a delete taken over isn't: another list voids what waits (approved: %s)", (approved) => {
 		const t = waiting(TAKEN_OVER, false, approved);
-		t.send(["other-name"]);
+		expect(() => t.send(["other-name"])).not.toThrow();
 		expect(t.state().reservation).toBeNull();
 		expect(t.chain().words).toMatchObject({ count: 1, approved: null });
 		expect(t.chain().words.proposed).toBeUndefined();
@@ -364,10 +364,11 @@ describe("an approved list and its proposal (#536)", () => {
 		expect(new ScrubStore(t.path, () => T0).read().ok).toBe(false);
 	});
 
-	it("a chain that is gone from the state takes no list", () => {
+	it.each(["with its scrub", "from its scrub"])("a chain that is gone %s takes no list", (how) => {
 		const t = setup();
 		const chain = t.chain();
-		t.store.write({ ...t.state(), scrubs: {} });
+		const { scrubs } = t.state();
+		t.store.write({ ...t.state(), scrubs: how === "with its scrub" ? {} : { "scrub-1": { ...scrubs["scrub-1"], chains: [] } } });
 		expect(() => words.takeWords(t.store, t.state(), "scrub-1", chain, { words: LIST }, { now: T0, cooldownUntilMs: T0 })).toThrow(
 			/not on record/
 		);
