@@ -416,7 +416,7 @@ describe("a new snapshot ends the approvals made with the old one", () => {
 		const h = open();
 		await approvedBatch(h);
 		vi.spyOn(Pacer.prototype, "acquire").mockImplementationOnce(async () => void (await retake(h)));
-		await expect(draw(h)).rejects.toThrow("changed while this call ran");
+		await expect(draw(h)).rejects.toThrow(`is not ready anymore — it was dropped: ${why}`);
 		expect(statuses(h)).toEqual([["dropped", why]]);
 		expect(deletes(h)).not.toHaveBeenCalled();
 	});
