@@ -141,6 +141,13 @@ describe("the delete's list names what the snapshot saved", () => {
 		expect(holding(list, "Ruleset (not available)")).not.toBe("");
 	});
 
+	it("what isn't known never as none", () => {
+		const sources = { saved: { "environments.apps": [] }, unsaid: { "rules.environment-apps": "couldn't be read" } };
+		const text = Object.values(listBlocks("example-org/repo", sources as never, { step: "delete" })).flat();
+		expect(holding(text, "App's rule on an environment (couldn't be read)")).not.toContain("CHECKED, AND THERE IS NONE");
+		expect(holding(text, "App's rule on an environment (couldn't be read)")).not.toBe("");
+	});
+
 	it("an answer of nothing as GitHub not saying", () => {
 		const list = listBlocks("example-org/repo", { saved: {}, unsaid: { "repo.topics": "GitHub didn't say" } } as never, {
 			step: "delete"
