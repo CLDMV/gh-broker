@@ -6748,24 +6748,32 @@ export class ScrubService implements ScrubVerbs {
 	}
 
 	/** After a move out: a repo with no issues left moves the chain to moved-out. Answers the phase the call reports. */
-	private async movedOutWhenEmpty(action: string, scope: { scrub: ScrubRecord; chain: ChainRecord }): Promise<ChainPhase> {
+	private async movedOutWhenEmpty(
+		action: string,
+		scope: { scrub: ScrubRecord; chain: ChainRecord }
+	): Promise<{ phase: ChainPhase; note?: string }> {
 		let phase = scope.chain.phase;
 		try {
 			const after = await this.gh.allIssues(scope.chain.oldName);
 			if (after.count === 0) {
-				await this.savingAnswer(`the last open issue was transferred to holding`, (state) => {
-					const scope2 = this.resolveSentScope(state, action, scope);
-					if (scope2.chain.phase === "snapshotted") {
-						phase = "moved-out";
-						this.writeChain(state, scope2.scrub.scrubId, { ...scope2.chain, phase });
-					}
-				});
+				const unsaved = await this.savingAfter(
+					(state) => {
+						const scope2 = this.resolveSentScope(state, action, scope);
+						if (scope2.chain.phase === "snapshotted") {
+							this.writeChain(state, scope2.scrub.scrubId, { ...scope2.chain, phase: "moved-out" });
+							phase = "moved-out";
+						}
+						return "";
+					},
+					(why) => `The issue is moved, but the chain's move to moved-out was not saved (${why}). The next issue_transfer_out saves it.`
+				);
+				if (unsaved) return { phase, note: unsaved };
 			}
 		} catch (err) {
 			// The transfer landed and is recorded; the phase change happens on the next call.
 			console.error(`gh-broker: the zero-issues check failed after the transfer (${errMessage(err)})`);
 		}
-		return phase;
+		return { phase };
 	}
 
 	/**
@@ -6794,14 +6802,14 @@ export class ScrubService implements ScrubVerbs {
 		if (settled.is === "open") throw this.openRefusal(scope, action, context, settled.move, settled.outcome);
 		if (settled.is === "settled" && settled.sent) {
 			const { move, arrival } = settled.sent;
-			const phase = await this.movedOutWhenEmpty(action, scope);
+			const moved = await this.movedOutWhenEmpty(action, scope);
 			const [node] = arrival.nodes;
 			const original = move.record.originalNumber;
 			return {
 				result:
 					move.to === "holding"
-						? { transferred: original, nodeId: node?.nodeId, numberInHolding: node?.number, phase }
-						: { returned: original, numberAfterReturn: node?.number, phase },
+						? { transferred: original, nodeId: node?.nodeId, numberInHolding: node?.number, ...moved }
+						: { returned: original, numberAfterReturn: node?.number, ...moved },
 				audit: context
 			};
 		}
@@ -6904,13 +6912,13 @@ export class ScrubService implements ScrubVerbs {
 			const scope2 = this.resolveSentScope(state, action, scope);
 			this.writeArrival(state, scope2, { to: "holding", keys: [move.key], nodes: [transferred] }, { record: move.record });
 		});
-		const phase = await this.movedOutWhenEmpty(action, scope);
+		const moved = await this.movedOutWhenEmpty(action, scope);
 		return {
 			result: {
 				transferred: before.lowest,
 				nodeId: transferred.nodeId,
 				numberInHolding: transferred.number,
-				phase
+				...moved
 			},
 			audit: context
 		};
