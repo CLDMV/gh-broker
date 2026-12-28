@@ -154,7 +154,6 @@ function harness(seed: { chains?: Array<Record<string, unknown>>; grants?: Array
 	const github: ScrubGithub = {
 		identity: vi.fn(async (fullName: string) => (fullName === "example-org/repo" ? { id: 11, fullName: "example-org/repo" } : undefined)),
 		issueNodeById: vi.fn(async () => undefined),
-		issueMarks: vi.fn(async () => ({ labels: [], milestone: null })),
 		findTransferredIssue: vi.fn(async () => undefined),
 		maxIssueNumber: vi.fn(async () => 7),
 		destructionSet: vi.fn(async () => READ_SET()),
