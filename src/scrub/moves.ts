@@ -25,6 +25,7 @@
 import { couldBeFrom, sourcePlace, type ScrubGithub } from "./github.ts";
 import { errMessage } from "./narrow.ts";
 import {
+	chainOver,
 	closeOpenSessions,
 	issuesInHolding,
 	mayBeOf,
@@ -226,7 +227,7 @@ export async function lookListed(ctx: LookContext, createdAt: string, lost: Read
 			const unplaced = (m: MovedRecord): boolean =>
 				m.resolution === "returned" ? m.landedNode === undefined : m.resolution === "in-holding" || m.resolution === "rebuilt-pending";
 			const ended = rivalChains(state, { scrub: { scrubId: ctx.scrubId }, chain }, "old").filter(
-				(c) => c.oldId === chain.oldId && c.nonce !== chain.nonce && (c.phase === "aborted" || c.phase === "finished")
+				(c) => c.oldId === chain.oldId && c.nonce !== chain.nonce && chainOver(c)
 			);
 			if (ended.some((c) => Object.values(c.movedOut).some((m) => mayBeOf(m, second) && unplaced(m))))
 				return unknown("and a chain that ended has a record that may be of that second and whose place isn't known either");
