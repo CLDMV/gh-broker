@@ -233,6 +233,8 @@ describe("the list in a delete's approval", () => {
 		const repo = many.findIndex((line) => line.startsWith(`1. ${REPO} (id 11)`));
 		const common = many.findIndex((line) => line.startsWith("For every repo above:"));
 		expect(many.slice(repo + 1, common)).toContain("- Secret of the repo: NPM_TOKEN, DEPLOY_KEY");
+		// Below a repo's line stand names only: its counts are in the line itself.
+		expect(many.slice(repo + 1, common).filter((line) => /: \d+$/.test(line))).toEqual([]);
 		const once = many.slice(common).filter((line) => line.startsWith(reason));
 		expect(once).toHaveLength(1);
 		expect(once[0]).toContain("Secret of the repo https://github.com/<repo>/settings/secrets/actions; ");
@@ -324,6 +326,7 @@ describe("names and size", () => {
 			expect(blocks[i]).toContain(`- Label: ${name}`);
 		});
 		expect(summary.filter((line) => line.startsWith("LOST, and why"))).toHaveLength(1);
+		expect(summary.join("\n").split("Creation date")).toHaveLength(2);
 		expect(summary.at(-1)).toBe("END OF LIST (3 repos)");
 		const root = summary.findIndex((line) => line.startsWith("Only the package in the root package.json"));
 		expect(root).toBeGreaterThan(common);
