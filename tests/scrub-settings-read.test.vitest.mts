@@ -17,99 +17,10 @@
 
 import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
-import { READ_SETTINGS, SETTINGS, readSettings, settingOf, settingReads } from "../src/core/verbs/scrub/settings.ts";
+import { READ_SETTINGS, SETTINGS, settingOf } from "../src/core/verbs/scrub/settings.ts";
 import { whyUnread } from "../src/core/verbs/scrub/rest.ts";
+import { AGENT, GRAPH, R, failure, read, repoIs } from "./helpers/scrub-settings.mts";
 import { INVENTORY } from "../src/scrub/inventory.ts";
-
-const AT = { owner: "example-org", repo: "repo" };
-const R = "GET /repos/{owner}/{repo}";
-
-interface Reply {
-	status?: number;
-	data?: unknown;
-}
-/** An HTTP failure as Octokit throws it. */
-const failure = (status: number, message: string): Error =>
-	Object.assign(new Error(message), { status, response: { status, headers: {} } });
-
-const REPO = {
-	private: false,
-	has_pages: true,
-	topics: ["one"],
-	has_pull_requests: true,
-	allow_forking: false,
-	pull_request_creation_policy: "all"
-};
-const GRAPH = {
-	issueCreationPolicy: "ALL",
-	hasSponsorshipsEnabled: false,
-	usesCustomOpenGraphImage: true,
-	openGraphImageUrl: "https://example.com/card.png"
-};
-const POLICY = { id: 7, name: "pin", target: "repository", enforcement: "active", rules: [{ type: "example" }] };
-
-/** What a public repo with one of everything answers. */
-const answers = (): Record<string, unknown> => ({
-	[R]: { data: REPO },
-	"POST /graphql": { data: { data: { repository: GRAPH } } },
-	[`${R}/autolinks`]: { data: [{ id: 1, key_prefix: "T-", url_template: "https://example.com/<num>", is_alphanumeric: true }] },
-	[`${R}/invitations`]: { data: [{ id: 2, invitee: { login: "carol" }, permissions: "read", expired: false }] },
-	[`${R}/keys`]: { data: [{ id: 3, title: "ci", key: "ssh-ed25519 AAAA", read_only: true, enabled: true }] },
-	[`${R}/actions/permissions/workflow`]: { data: { default_workflow_permissions: "read", can_approve_pull_request_reviews: false } },
-	[`${R}/actions/permissions/artifact-and-log-retention`]: { data: { days: 30, maximum_allowed_days: 90 } },
-	[`${R}/actions/permissions/access`]: { data: { access_level: "none" } },
-	[`${R}/actions/permissions/fork-pr-workflows-private-repos`]: {
-		data: {
-			run_workflows_from_fork_pull_requests: false,
-			send_write_tokens_to_workflows: false,
-			send_secrets_and_variables: false,
-			require_approval_for_fork_pr_workflows: true
-		}
-	},
-	[`${R}/actions/permissions/fork-pr-contributor-approval`]: { data: { approval_policy: "first_time_contributors" } },
-	[`${R}/actions/policies`]: { data: { total_count: 1, policies: [{ id: 7 }] } },
-	[`${R}/actions/policies/{policy_id}`]: { data: POLICY },
-	[`${R}/actions/oidc/customization/sub`]: { data: { use_default: false, include_claim_keys: ["repo"] } },
-	[`${R}/actions/workflows`]: {
-		data: {
-			total_count: 2,
-			workflows: [
-				{ id: 4, path: ".github/workflows/on.yml", state: "active" },
-				{ id: 5, path: ".github/workflows/off.yml", state: "disabled_manually" }
-			]
-		}
-	},
-	[`${R}/vulnerability-alerts`]: { status: 204, data: "" },
-	[`${R}/automated-security-fixes`]: { data: { enabled: true, paused: false } },
-	[`${R}/private-vulnerability-reporting`]: { data: { enabled: true } },
-	[`${R}/immutable-releases`]: { data: { enabled: false, enforced_by_owner: false } },
-	[`${R}/environments`]: { data: { total_count: 0, environments: [] } },
-	[`${R}/rulesets`]: { data: [] },
-	rules: { data: { data: { repository: { branchProtectionRules: { totalCount: 0, pageInfo: { hasNextPage: false }, nodes: [] } } } } },
-	[`${R}/pages`]: {
-		data: { build_type: "legacy", source: { branch: "main", path: "/" }, cname: null, https_enforced: true, public: true }
-	}
-});
-
-/** Reads the settings from a GitHub that answers `over` in place of the usual, and lists what was asked. */
-async function read(over: Record<string, unknown> = {}) {
-	const table = { ...answers(), ...over };
-	const asked: string[] = [];
-	const sent: Record<string, Record<string, unknown>> = {};
-	const request = async (route: string, params: Record<string, unknown>) => {
-		asked.push(route);
-		sent[route] = params;
-		const rules = route === "POST /graphql" && String(params.query).includes("branchProtectionRules");
-		const reply = table[rules ? "rules" : route];
-		if (reply instanceof Error) throw reply;
-		if (reply === undefined) throw failure(599, `unexpected route ${route}`);
-		const { status = 200, data } = reply as Reply;
-		return { status, data, headers: {} };
-	};
-	const got = await readSettings(AT, settingReads({ request } as never, AT));
-	return { got, asked, sent };
-}
-const repoIs = (over: Record<string, unknown>) => ({ [R]: { data: { ...REPO, ...over } } });
 
 const PUBLIC_VALUES = {
 	"repo.topics": { topics: ["one"] },
@@ -133,6 +44,19 @@ const PUBLIC_VALUES = {
 	"security.immutable-releases": { enabled: false, enforced_by_owner: false },
 	"rules.environment-apps": [],
 	"rules.rulesets": [],
+	"repo.interactions": null,
+	"repo.pull-cap": { enabled: false, max_open_pull_requests: 1, include_drafts: false, exempt: [] },
+	"secrets.agent-variables": [],
+	"rules.environment-pins": [],
+	"actions.cache-limits": { max_cache_retention_days: 7, max_cache_size_gb: 10 },
+	"security.patterns": [],
+	"security.code-scanning": { state: "not-configured" },
+	"security.ai-scan": { pr_scan: "disabled" },
+	"security.code-quality": { state: "not-configured" },
+	"security.dependabot-runner": { runner_type: "standard", runner_labels: [], runner_group: null },
+	"security.copilot-review": { configured: "low", mcp_enabled: false },
+	"security.copilot-agent": AGENT,
+	"security.org-configuration": null,
 	"rules.branch-protection": [],
 	"pages.site": { build_type: "legacy", cname: null, https_enforced: true, public: true, source: { branch: "main", path: "/" } }
 };
@@ -146,7 +70,12 @@ describe("what is read", () => {
 			"actions.access": { unavailable: "visibility" },
 			"actions.fork-workflows": { unavailable: "visibility" }
 		});
-		expect(asked.filter((route) => route === R || route === "POST /graphql")).toEqual([R, "POST /graphql", "POST /graphql"]);
+		expect(asked.filter((route) => route === R || route === "POST /graphql")).toEqual([
+			R,
+			"POST /graphql",
+			"POST /graphql",
+			"POST /graphql"
+		]);
 		expect(asked).not.toContain(`${R}/actions/permissions/access`);
 		expect(asked).not.toContain(`${R}/actions/permissions/fork-pr-workflows-private-repos`);
 	});
@@ -164,7 +93,9 @@ describe("what is read", () => {
 		});
 		for (const [id, route] of [
 			["actions.fork-approval", "actions/permissions/fork-pr-contributor-approval"],
-			["security.private-reports", "private-vulnerability-reporting"]
+			["security.private-reports", "private-vulnerability-reporting"],
+			["repo.interactions", "interaction-limits"],
+			["repo.pull-cap", "interaction-limits/pulls/creation-cap"]
 		] as const) {
 			expect(got[id], id).toEqual({ unavailable: "visibility" });
 			expect(asked, id).not.toContain(`${R}/${route}`);

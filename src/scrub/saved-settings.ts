@@ -29,8 +29,9 @@ const isAnswer = (answer: unknown): answer is Answer =>
 
 export const isSavedSettings = (v: unknown): v is SavedSettings => isRecord(v) && Object.values(v).every(isAnswer);
 
-/** Lists whose order is part of the setting: a cloud sign-in token's name follows its claim keys. */
-const ORDERED = new Set(["include_claim_keys"]);
+/** Lists whose order is part of the setting: a cloud sign-in token's name follows its claim keys, a server's command its
+ * arguments. */
+const ORDERED = new Set(["include_claim_keys", "args"]);
 
 /** A value as one text: GitHub's order of lists and keys doesn't count, except where {@link ORDERED}. */
 function form(v: unknown, ordered = false): string {

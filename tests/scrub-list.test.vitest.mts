@@ -143,11 +143,10 @@ describe("the list in a delete's approval", () => {
 			"The list. What couldn't be looked at is listed too, whether the repo has it or not.",
 			"DO FIRST, before you give the code. Afterwards it is too late",
 			...lines(DO_FIRST),
-			"- This version doesn't set these again yet. Note them down before the delete; they can be set again afterwards: Who may open pull requests and issues; Whether pull requests are on; Whether forking is allowed; Sponsor button; Rights of the workflow token; Access from other repos; Workflows from forks in a private repo; How long logs are kept; Name format in cloud sign-in tokens; Immutable releases",
+			"- This version doesn't set these again yet. Note them down before the delete; they can be set again afterwards: Who may open pull requests and issues; Whether pull requests are on; Whether forking is allowed; Sponsor button; Rights of the workflow token; Access from other repos; Workflows from forks in a private repo; How long logs are kept; Name format in cloud sign-in tokens; Cache limits; Code scanning setup; AI scan; Code quality setup; Immutable releases; Dependabot runner choice; Copilot review settings",
 			"- An issue that has to be written again loses these, and this version doesn't save them. Note them down before the delete; they can be set again afterwards: Type of an issue; Parent of an issue that is written again",
 			'- A move may drop or change these, and this version doesn\'t save them yet. Note them down before the issues are moved: Order of sub-issues; "Relates to"; Status of an issue',
 			"- This version doesn't restore them. Note down title, key and whether it may write, and add them again by hand: Deploy key (1) — https://github.com/example-org/repo/settings/keys",
-			"- This version doesn't read these. Look before you give the code, and note down what is there: Variable for agents; Pinned environments; Cache limits; Own search pattern; Code scanning setup; AI scan; Code quality setup; Dependabot runner choice; Copilot review settings",
 			"LOST, and why",
 			"- GitHub writes or sets these itself and takes no old ones: Creation date; Internal id; Traffic statistics; Release dates (2); Release authors; Download counts (5); Record of webhook deliveries; Record of who bypassed a rule; Workflow runs",
 			"- GitHub sets it only when a repo is made from that one, and that would bring its content along: Link to the repo it was forked or generated from",
@@ -165,13 +164,13 @@ describe("the list in a delete's approval", () => {
 			"- These can only be set on the website: Social preview picture https://github.com/example-org/repo/settings; Listing on the Marketplace, if any",
 			"- The agent does these, and nothing checks that it did. Look afterwards: Labels, milestone and closed state of an issue that is written again; Pinned issues",
 			"- A move keeps it. An older text with the removed thing can still show there: Edit history of moved issues",
-			"- No call creates or sets these: Own discussion categories, if any; Pinned discussions, if any; Copilot coding agent settings",
+			"- No call creates or sets these: Own discussion categories, if any; Pinned discussions, if any",
 			"- GitHub may delete them with the repo or leave them without a link to it. The approval names each one after 'Packages found': Packages",
 			"- GitHub shows only `********`. The webhook stays switched off until it is entered and you switch it on: Secret of a webhook (1@example.com) — https://github.com/example-org/repo/settings/hooks",
 			"- GitHub doesn't say whether this repo is one of them: An App limited to chosen repos",
 			"- Only their owners can see and change them: Other people's tokens limited to this repo",
 			"- GitHub never gives its value out: Secret of the repo (NPM_TOKEN, DEPLOY_KEY) https://github.com/example-org/repo/settings/secrets/actions; Secret of an environment (prod/KEY) https://github.com/example-org/repo/settings/environments; Dependabot secret (BOT) https://github.com/example-org/repo/settings/secrets/dependabot; Codespaces secret (DEV) https://github.com/example-org/repo/settings/secrets/codespaces; Secret for agents",
-			"- Setting these again needs a right in the organization that the scrub token lacks: An organization secret for Codespaces; An organization secret or variable for agents; An organization ruleset that names this repo; The organization's list for Actions; A runner group; The organization's list for immutable releases; The organization's list for the Copilot agent; The organization's security configuration https://github.com/example-org/repo/settings/security_analysis; The organization's list of repos Dependabot may read",
+			"- Setting these again needs a right in the organization that the scrub token lacks: An organization secret for Codespaces; An organization secret or variable for agents; An organization ruleset that names this repo; The organization's list for Actions; A runner group; The organization's list for immutable releases; The organization's list for the Copilot agent; The organization's list of repos Dependabot may read",
 			"- The machine itself has to sign in again with a new token: A runner of the repo — https://github.com/example-org/repo/settings/actions/runners",
 			"- GitHub's call makes a new branch and can't link one that exists: A branch linked to an issue",
 			"- The link needs the old pull request, which is gone: A pull request linked to an issue",
@@ -194,7 +193,7 @@ describe("the list in a delete's approval", () => {
 			"- Variable of the repo: REGION",
 			"- Environment: prod",
 			"- Name and owner; Description, homepage, template switch and sign-off switch; Which features are on; Merge settings and default merge messages; Default branch; Issues: 1; Issue numbers; Labels and milestone of a moved issue; Locked issues; Reactions on moved issues; Variables of environments; Organization secrets and variables for Actions and Dependabot shared with the repo; Actions on or off, and allowed actions",
-			"CHECKED, AND THERE IS NONE: Topics; Custom property; Automatic link; Branches, tags and commits; Tags of immutable releases; Numbers of pull requests; Texts, comments and reviews of pull requests; Edit history of pull requests; Reactions on pull requests; Timeline of pull requests; Open invitation; Invitation sent to an e-mail address; Webhook without a usable address; Part of an environment's protection; App's rule on an environment; \"Administrators may bypass\" off; Ruleset; Branch protection; Actions policy; Workflow that was switched off; Archived mark; SHA-256 format",
+			"CHECKED, AND THERE IS NONE: Topics; Custom property; Automatic link; Branches, tags and commits; Tags of immutable releases; Numbers of pull requests; Texts, comments and reviews of pull requests; Edit history of pull requests; Reactions on pull requests; Timeline of pull requests; Open invitation; Invitation sent to an e-mail address; Webhook without a usable address; Variable for agents; Part of an environment's protection; App's rule on an environment; \"Administrators may bypass\" off; Pinned environments; Ruleset; Branch protection; Actions policy; Workflow that was switched off; Own search pattern; Copilot coding agent settings; The organization's security configuration; Archived mark; SHA-256 format",
 			"ONLY IN PUBLIC REPOS, so not here: Interaction limit; Limit on open pull requests; Public forks; Approval for forks; Private vulnerability reports",
 			"END OF LIST"
 		]);
@@ -558,12 +557,7 @@ describe("what there is none of, and what isn't looked at", () => {
 });
 
 describe("what has to be done before the code stands first", () => {
-	const MARKED = [
-		"This version doesn't read these. Look before you give the code",
-		"Type of an issue",
-		"Note them down before the issues are moved",
-		"Note down title, key and whether it may write"
-	];
+	const MARKED = ["Type of an issue", "Note them down before the issues are moved", "Note down title, key and whether it may write"];
 	const check = (list: string[]): void => {
 		const todo = between(list, "DO FIRST", "LOST, and why");
 		const hand = between(list, "BY HAND, and why", "GITHUB DOESN'T SAY").join("\n");
@@ -574,7 +568,6 @@ describe("what has to be done before the code stands first", () => {
 			).toHaveLength(1);
 			expect(todo.join("\n")).toContain(text);
 		}
-		expect(todo.at(-1)).toContain("This version doesn't read these.");
 		expect(hand).not.toMatch(/before you give the code|before the delete/i);
 	};
 
@@ -629,7 +622,7 @@ describe("the list's frame", () => {
 		expect(await summaryOf(ready(chain), DELETE)).toContain("- Label: a, b; c");
 		const many = await summaryOf(ready(chain), batch("delete"));
 		expect(many).toContain("- Label: a, b; c");
-		expect(one(many, "- This version doesn't read these.")).toContain("Cache limits; Own search pattern");
+		expect(one(many, "- This version doesn't set these again yet.")).toContain("Cache limits; Code scanning setup");
 	});
 
 	it("S7: the refusal names ten new settings in the table's words, on one line, and how many more", async () => {

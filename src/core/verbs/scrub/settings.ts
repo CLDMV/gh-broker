@@ -27,6 +27,8 @@ import {
 	isRecord,
 	recordsOf,
 	req,
+	variableId,
+	VARIABLE_PAGES,
 	whyUnread,
 	withSignal,
 	type Endpoints,
@@ -204,7 +206,15 @@ export interface SettingReads extends Reads {
 type At = { owner: string; repo: string };
 
 /** A permission of the scrub token, as docs/scrub.md names it. */
-export type Permission = "Actions" | "Administration" | "Administration: read and write" | "Contents" | "Metadata" | "Pages";
+export type Permission =
+	| "Actions"
+	| "Administration"
+	| "Administration: read and write"
+	| "Agent variables"
+	| "Code scanning alerts"
+	| "Contents"
+	| "Metadata"
+	| "Pages";
 
 /** What is known of one setting. An empty, off or null value says there is none; a field that is absent says nothing. */
 export type Answer = { value: unknown } | { unavailable: "plan" | "visibility" } | { unread: Unread; needs?: Permission };
@@ -279,7 +289,8 @@ type OneRoute =
 	| "GET /repos/{owner}/{repo}/actions/oidc/customization/sub"
 	| "GET /repos/{owner}/{repo}/automated-security-fixes"
 	| "GET /repos/{owner}/{repo}/private-vulnerability-reporting"
-	| "GET /repos/{owner}/{repo}/immutable-releases";
+	| "GET /repos/{owner}/{repo}/immutable-releases"
+	| "GET /repos/{owner}/{repo}/dependabot/runner-settings";
 
 /** One answer's fields. */
 const one = <R extends OneRoute>(needs: Permission, route: R, must: FieldsOf<Data<R>>, may: FieldsOf<Data<R>> = {}): ReadSetting => ({
@@ -306,6 +317,15 @@ const ofRepo = (may: FieldsOf<Data<"GET /repos/{owner}/{repo}">>): ReadSetting =
 	read: async (_at, reads) => pick(await reads.repo(), {}, may)
 });
 const ofGraph = (shape: Shape): ReadSetting => ({ needs: "Metadata", read: async (_at, reads) => pick(await reads.graph(), shape) });
+
+/** GitHub answers 405 in a private repo for what only public repos have. */
+const PUBLIC_ONLY: Absent = { status: 405, text: "Server Error", answer: { unavailable: "visibility" } };
+
+/** A scanning setup. One that isn't configured keeps only that: GitHub still lists the languages it finds, which a push changes. */
+function setupOf(data: unknown, may: Shape): Row {
+	const state = pick(data, {}, { state: "string" });
+	return state.state === "not-configured" ? state : { ...state, ...pick(data, {}, may) };
+}
 
 /** GitHub answers 422 for a setting the repo's visibility has none of: it changed since the repo was read. */
 const otherVisibility = (text: string): Absent => ({ status: 422, text, answer: { unavailable: "visibility" } });
@@ -431,6 +451,40 @@ export async function protectionOf(at: At, reads: SettingReads): Promise<Answer>
 	return unsure("GitHub listed no branch protection rule, yet the default branch answers as protected", undefined, true);
 }
 
+const PINS_QUERY = `query($owner:String!$repo:String!$after:String){repository(owner:$owner name:$repo){pinnedEnvironments(first:100 after:$after){totalCount pageInfo{hasNextPage endCursor}nodes{id position environment{name}}}}}`;
+
+/** The fields of the Copilot coding agent's configuration. */
+const AGENT: Shape = {
+	enabled_tools: "object",
+	require_actions_workflow_approval: "boolean",
+	is_firewall_enabled: "boolean",
+	is_firewall_recommended_allowlist_enabled: "boolean",
+	custom_allowlist: "texts",
+	is_automations_enabled: "boolean",
+	require_write_access_for_automation_triggers: "boolean",
+	// null: no MCP server is configured.
+	mcp_configuration: "object"
+};
+
+const onOff = (value: unknown): string => (value ? "on" : "off");
+
+/** The coding agent's settings as lines a person can note down. The MCP configuration is only said to be there. */
+function agentLines(value: unknown): string[] {
+	if (!isRecord(value) || !isRecord(value.enabled_tools) || !Array.isArray(value.custom_allowlist))
+		throw new Error("the snapshot's security.copilot-agent cannot be read");
+	const tools = Object.entries(value.enabled_tools).flatMap(([tool, on]) => (on ? [tool] : []));
+	return [
+		`review tools: ${tools.join(", ") || "none"}`,
+		`workflow approval ${onOff(value.require_actions_workflow_approval)}`,
+		`firewall ${onOff(value.is_firewall_enabled)}`,
+		`recommended allowlist ${onOff(value.is_firewall_recommended_allowlist_enabled)}`,
+		...value.custom_allowlist.map((address) => `allowed address ${String(address)}`),
+		`automations ${onOff(value.is_automations_enabled)}`,
+		`write access to trigger automations ${onOff(value.require_write_access_for_automation_triggers)}`,
+		...(value.mcp_configuration === null ? [] : ["MCP servers configured"])
+	];
+}
+
 /** By inventory id. Read only: none of them restores. An entry moves to {@link SETTINGS} when it gets a write. */
 export const READ_SETTINGS = {
 	"repo.topics": {
@@ -469,6 +523,34 @@ export const READ_SETTINGS = {
 			{ linkOnly: true }
 		),
 		items: rowNames("repo.autolinks", "key_prefix")
+	},
+	"repo.interactions": {
+		needs: "Administration",
+		only: "public",
+		absent: PUBLIC_ONLY,
+		read: async (at, reads) => {
+			const { data } = await reads.get("GET /repos/{owner}/{repo}/interaction-limits", at);
+			// An empty object is GitHub's "no limit".
+			if (isRecord(data) && Object.keys(data).length === 0) return null;
+			return pick(data, { limit: "string", origin: "string", expires_at: "string" });
+		}
+	},
+	"repo.pull-cap": {
+		needs: "Administration",
+		only: "public",
+		absent: PUBLIC_ONLY,
+		items: (value: unknown) => {
+			if (!isRecord(value) || !Array.isArray(value.exempt)) throw new Error("the snapshot's repo.pull-cap cannot be read");
+			const limit = value.enabled ? [`${String(value.max_open_pull_requests)} per person`] : [];
+			return [...limit, ...value.exempt.map((login) => `exempt: ${String(login)}`)];
+		},
+		read: async (at, reads) => {
+			const { data } = await reads.get("GET /repos/{owner}/{repo}/interaction-limits/pulls/creation-cap", at);
+			const cap = pick(data, { enabled: "boolean", max_open_pull_requests: "number" }, { include_drafts: "boolean" });
+			const spec = { ...byId, linkOnly: true };
+			const exempt = await reads.list("GET /repos/{owner}/{repo}/interaction-limits/pulls/bypass-list", at, spec);
+			return { ...cap, exempt: exempt.rows.map((row) => pick(row, { login: "string" }).login) };
+		}
 	},
 	"people.invitations": {
 		needs: "Administration",
@@ -575,6 +657,139 @@ export const READ_SETTINGS = {
 		enabled: "boolean",
 		enforced_by_owner: "boolean"
 	}),
+	"secrets.agent-variables": {
+		needs: "Agent variables",
+		items: rowNames("secrets.agent-variables", "name"),
+		read: async (at, reads) => {
+			const spec = { key: "variables", id: variableId, pages: VARIABLE_PAGES };
+			const listed = await reads.list("GET /repos/{owner}/{repo}/agents/variables", at, spec);
+			return listed.rows.map((row) => pick(row, { name: "string", value: "string" }));
+		}
+	},
+	"rules.environment-pins": {
+		needs: "Actions",
+		// In GitHub's order: the saved list keeps each one's place in `position`.
+		items: (value: unknown) =>
+			snapshotRows("rules.environment-pins", value, "name")
+				.sort((a, b) => Number(a.position) - Number(b.position))
+				.map(({ name }) => String(name)),
+		read: async (at, reads) => {
+			const pins = await gqlEntries(undefined, ["totalCount"], async (after) => {
+				const { repository } = await reads.query(PINS_QUERY, { ...at, after });
+				return gqlObject(repository, "repository").pinnedEnvironments;
+			});
+			return pins.map((pin) => ({ ...pick(pin.environment, { name: "string" }), ...pick(pin, { position: "number" }) }));
+		}
+	},
+	"actions.cache-limits": {
+		needs: "Administration",
+		required: ["max_cache_retention_days", "max_cache_size_gb"],
+		absent: { status: 402, text: "Please ensure your account has a valid payment method", answer: { unavailable: "plan" } },
+		read: async (at, reads) => {
+			const days = await reads.get("GET /repos/{owner}/{repo}/actions/cache/retention-limit", at);
+			const size = await reads.get("GET /repos/{owner}/{repo}/actions/cache/storage-limit", at);
+			return {
+				...pick(days.data, {}, { max_cache_retention_days: "number" }),
+				...pick(size.data, {}, { max_cache_size_gb: "number" })
+			};
+		}
+	},
+	"security.patterns": {
+		needs: "Administration",
+		items: rowNames("security.patterns", "name"),
+		absent: { status: 404, text: "Feature not available", answer: { unavailable: "plan" } },
+		read: async (at, reads) => {
+			// GitHub pages this list by cursor. A repo has no more than one page of patterns: a second page fails the read.
+			const spec = { ...byId, linkOnly: true };
+			const listed = await reads.list("GET /repos/{owner}/{repo}/secret-scanning/custom-patterns", at, spec);
+			return listed.rows.map((row) =>
+				pick(
+					row,
+					{ name: "string", pattern: "string", state: "string", push_protection_enabled: "boolean" },
+					{ start_delimiter: "text", end_delimiter: "text", must_match: "texts", must_not_match: "texts" }
+				)
+			);
+		}
+	},
+	"security.code-scanning": {
+		needs: "Administration",
+		required: ["state"],
+		absent: { status: 403, text: "Advanced Security must be enabled", answer: { unavailable: "plan" } },
+		read: async (at, reads) =>
+			setupOf((await reads.get("GET /repos/{owner}/{repo}/code-scanning/default-setup", at)).data, {
+				languages: "texts",
+				query_suite: "string",
+				threat_model: "string",
+				schedule: "text",
+				runner_type: "text",
+				runner_label: "text"
+			})
+	},
+	"security.ai-scan": {
+		needs: "Code scanning alerts",
+		read: async (at, reads) => {
+			try {
+				return pick((await reads.get("GET /repos/{owner}/{repo}/code-scanning/ai-scan", at)).data, { pr_scan: "string" });
+			} catch (err) {
+				// A private repo without the plan answers 404. In a public repo that says nothing.
+				const { private: isPrivate } = pick(await reads.repo(), { private: "boolean" });
+				if (isPrivate && errStatus(err) === 404 && errMessage(err).startsWith("Not Found")) throw new Told({ unavailable: "plan" });
+				throw err;
+			}
+		}
+	},
+	"security.code-quality": {
+		needs: "Administration",
+		required: ["state"],
+		read: async (at, reads) =>
+			setupOf((await reads.get("GET /repos/{owner}/{repo}/code-quality/setup", at)).data, {
+				languages: "texts",
+				schedule: "text",
+				runner_type: "text",
+				runner_label: "text",
+				ai_findings_option: "text"
+			})
+	},
+	"security.dependabot-runner": one(
+		"Administration",
+		"GET /repos/{owner}/{repo}/dependabot/runner-settings",
+		{ runner_type: "string" },
+		{ runner_labels: "texts", runner_group: "text" }
+	),
+	"security.copilot-review": {
+		needs: "Administration",
+		read: async (at, reads) => {
+			const { data } = await reads.get("GET /repos/{owner}/{repo}/copilot/code-review/settings", at);
+			// What the repo has set, not what is in effect: the organization can change that by itself.
+			const effort = isRecord(data) && data.review_effort !== undefined ? pick(data.review_effort, {}, { configured: "text" }) : {};
+			const switches = pick(
+				data,
+				{},
+				{ severity_filter: "text", custom_instructions_enabled: "boolean", mcp_enabled: "boolean", cross_repo_context_enabled: "boolean" }
+			);
+			return { ...effort, ...switches };
+		}
+	},
+	"security.copilot-agent": {
+		needs: "Administration",
+		required: Object.keys(AGENT),
+		items: agentLines,
+		read: async (at, reads) => pick((await reads.get("GET /repos/{owner}/{repo}/copilot/cloud-agent/configuration", at)).data, {}, AGENT)
+	},
+	"security.org-configuration": {
+		needs: "Administration",
+		required: ["name", "status"],
+		items: (value: unknown) => {
+			if (!isRecord(value)) throw new Error("the snapshot's security.org-configuration cannot be read");
+			return [`${String(value.name)} (${String(value.status)})`];
+		},
+		read: async (at, reads) => {
+			const { status, data } = await reads.get("GET /repos/{owner}/{repo}/code-security-configuration", at);
+			if (status === 204) return null;
+			if (status !== 200 || !isRecord(data)) throw new Error(`GitHub answered ${status} without a configuration`);
+			return { ...pick(data.configuration, {}, { name: "string" }), ...pick(data, {}, { status: "string" }) };
+		}
+	},
 	"pages.site": {
 		needs: "Pages",
 		read: async (at, reads) => {

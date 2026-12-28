@@ -84,7 +84,7 @@ describe("the table", () => {
 		expect(Array.from({ length: 102 }, (_, i) => i + 1).filter((row) => !rows.has(row))).toEqual([]);
 		for (const e of INVENTORY) {
 			expect(e.label, e.id).not.toBe("");
-			if (e.result === "back" || e.result === "look") continue;
+			if (e.result === "back") continue;
 			const sentences = e.reason.split(/[.!?](?:\s|$)/).filter((part) => part !== "");
 			expect(sentences.length, e.id).toBeGreaterThanOrEqual(1);
 			expect(sentences.length, e.id).toBeLessThanOrEqual(4);
@@ -108,11 +108,16 @@ describe("the table", () => {
 
 	it("3: what a person or a later version still has to do doesn't stand under comes back", () => {
 		const results: Record<Entry["result"], string[]> = {
-			later: ["security.dependabot-alerts", "security.dependabot-updates", "security.scanning", "rules.environment-apps"],
+			later: [
+				"security.dependabot-alerts",
+				"security.dependabot-updates",
+				"security.scanning",
+				"rules.environment-apps",
+				"security.ai-scan"
+			],
 			hand: ["issues.pins", "issues.marks-rewritten", "code.refs"],
 			lost: ["issues.rewritten-history", "code.commit-ids"],
 			back: ["issues.marks", "issues.locks"],
-			look: ["security.ai-scan"],
 			first: [],
 			unknown: []
 		};
@@ -130,8 +135,7 @@ describe("the table", () => {
 			hand: "By hand",
 			later: "Not done by this version yet",
 			unknown: "GitHub doesn't say",
-			back: "Comes back",
-			look: "Not read by this version"
+			back: "Comes back"
 		};
 		const doc = readFileSync(join(process.cwd(), "docs", "scrub.md"), "utf8");
 		const section = doc.split("### What comes back, and what doesn't")[1]?.split(/\n###? /)[0] ?? "";
@@ -267,8 +271,6 @@ describe("which section an entry stands in", () => {
 	});
 });
 
-const LOOK = "This version doesn't read these, so look at the old repo's settings before the delete: ";
-
 const hook = (id: number, over: Record<string, unknown> = {}) => ({ id, config: { url: "https://hooks.example.com/a", ...over } });
 const prod = {
 	name: "prod",
@@ -324,14 +326,13 @@ const single = async (what: Record<string, unknown>): Promise<{ h: Harness; line
 const starting = (lines: string[], start: string): string[] => lines.filter((line) => line.startsWith(start));
 
 describe("manual.md is built from the table", () => {
-	it("7: the lines of by hand, not yet, GitHub doesn't say, and one for what isn't read", async () => {
+	it("7: the lines of by hand, not yet and GitHub doesn't say", async () => {
 		const { lines } = await single(kinds());
 		const table = handLines({ private: false, saved: { "webhooks.secret": [], "webhooks.unaddressed": [] } });
 		expect(table.length).toBeGreaterThan(40);
 		expect(starting(lines, "Social preview picture — ")).toHaveLength(1);
 		expect(starting(lines, "Listing on the Marketplace, if any — ")).toHaveLength(1);
-		expect(starting(lines, LOOK)).toHaveLength(1);
-		expect(starting(lines, LOOK)[0]).toContain("Cache limits, ");
+		expect(starting(lines, "Cache limits — ")).toHaveLength(1);
 		// Each part of one environment's protection stands once.
 		expect(lines.filter((line) => /bypass/.test(line) && line.includes("prod"))).toEqual([
 			'"Administrators may bypass" off prod — No call creates or sets these. (settings/environments)'
@@ -349,7 +350,7 @@ describe("manual.md is built from the table", () => {
 		expect(starting(lines, "Workflows from forks")).toEqual([]);
 		expect(new Set(lines).size).toBe(lines.length);
 		// Nothing about webhooks for a repo without any; nothing of the private repos for a public one; no unnamed field.
-		expect(lines.filter((line) => /webhook/i.test(line) && !line.startsWith(LOOK))).toEqual([]);
+		expect(lines.filter((line) => /webhook/i.test(line))).toEqual([]);
 		expect(starting(lines, "The organization's list of repos Dependabot may read")).toEqual([]);
 		expect(starting(lines, "Field")).toEqual([]);
 		// The table's lines carry no address; the one about the waiting environments does.
@@ -358,9 +359,8 @@ describe("manual.md is built from the table", () => {
 
 	it("7: a repo without environments has no line about one, a private one has the forks' workflows named", async () => {
 		const { lines } = await single(kinds({ meta: { private: true }, environments: [] }));
-		expect(lines.filter((line) => /environment/i.test(line) && !line.startsWith(LOOK))).toEqual([]);
+		expect(lines.filter((line) => /environment/i.test(line))).toEqual([]);
 		expect(starting(lines, "Workflows from forks in a private repo — ")).toHaveLength(1);
-		expect(starting(lines, LOOK)[0]).not.toContain("environment");
 	});
 
 	it("7: no webhook is named twice", async () => {

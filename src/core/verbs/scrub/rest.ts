@@ -56,6 +56,27 @@ declare module "@octokit/types" {
 			parameters: { owner: string; repo: string; policy_id: number };
 			response: { data: Record<string, unknown>; status: number; url: string; headers: Record<string, unknown> };
 		};
+		// Three settings of a repo that the map does not carry:
+		// https://docs.github.com/en/rest/code-scanning/code-scanning
+		"GET /repos/{owner}/{repo}/code-scanning/ai-scan": {
+			parameters: { owner: string; repo: string };
+			response: { data: { pr_scan: string }; status: number; url: string; headers: Record<string, unknown> };
+		};
+		// https://docs.github.com/en/rest/dependabot/runner-settings
+		"GET /repos/{owner}/{repo}/dependabot/runner-settings": {
+			parameters: { owner: string; repo: string };
+			response: {
+				data: { runner_type: string; runner_labels: string[]; runner_group: string | null };
+				status: number;
+				url: string;
+				headers: Record<string, unknown>;
+			};
+		};
+		// https://docs.github.com/en/rest/copilot/copilot-code-review
+		"GET /repos/{owner}/{repo}/copilot/code-review/settings": {
+			parameters: { owner: string; repo: string };
+			response: { data: Record<string, unknown>; status: number; url: string; headers: Record<string, unknown> };
+		};
 		// The GraphQL endpoint (its body is dynamic by nature — the queries are validated
 		// against GitHub's published schema by the gate test):
 		// https://docs.github.com/en/graphql/guides/forming-calls-with-graphql
@@ -105,6 +126,13 @@ export function req<R extends keyof Endpoints>(
 /** The error a checked GraphQL read throws: a field the document promised is missing or
  * mistyped — the read fails CLOSED (the review's round-4 A2), never silently partial. */
 export class GraphqlReadError extends Error {}
+
+/** The variables lists: GitHub serves 30 a page and allows 1,000 per organisation, so 34 pages. */
+export const VARIABLE_PAGES = 34;
+
+/** A variable's identity is its name, and only when its value is a string: a row without a
+ * value would be restored as an empty variable and counted as applied. */
+export const variableId = (row: Record<string, unknown>): unknown => (typeof row.value === "string" ? row.name : undefined);
 
 /** An unknown error value's HTTP status, when it carries one (Octokit's RequestError).
  * The core verbs cannot import outside src/core (the boundary test), so the seam's

@@ -40,6 +40,8 @@ import {
 	readList,
 	recordOf,
 	req,
+	variableId,
+	VARIABLE_PAGES,
 	walkList,
 	withSignal,
 	type Endpoints,
@@ -100,13 +102,6 @@ export interface SnapshotRead {
 	/** The org secrets and variables whose selected-repos list held the repo. */
 	orgSecretAccess: { actions: string[]; dependabot: string[]; variables: string[] };
 }
-
-/** The variables lists: GitHub serves 30 a page and allows 1,000 per organisation, so 34 pages. */
-const VARIABLE_PAGES = 34;
-
-/** A variable's identity is its name, and only when its value is a string: a row without a
- * value would be restored as an empty variable and counted as applied. */
-const variableId = (row: Record<string, unknown>): unknown => (typeof row.value === "string" ? row.name : undefined);
 
 /** Read a whole list or throw `<route> <why>`: an unknown list is never a short one. The ids
  * are the rows' identities in order, so a caller needing the names reads them from there. */

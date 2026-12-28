@@ -62,9 +62,8 @@ interface Base {
 	maybe?: true;
 }
 
-/** `back`: this version puts it back. `later`: GitHub could, this version doesn't yet. `look`: this version doesn't
- * read it. */
-export type Entry = Base & ({ result: "first" | "lost" | "hand" | "unknown" | "later"; reason: string } | { result: "back" | "look" });
+/** `back`: this version puts it back. `later`: GitHub could, this version doesn't yet. */
+export type Entry = Base & ({ result: "first" | "lost" | "hand" | "unknown" | "later"; reason: string } | { result: "back" });
 
 export type Section = "first" | "lost" | "byHand" | "later" | "unknown" | "back" | "none" | "onlyPublic" | "onlyPrivate";
 export interface Line {
@@ -78,22 +77,18 @@ type More = Pick<Base, "page" | "repo" | "find" | "kind" | "numbered" | "before"
 const reasoned =
 	(result: "first" | "lost" | "hand" | "unknown" | "later") =>
 	(id: string, row: number, label: string, reason: string, more?: More): Entry => ({ id, row, label, result, reason, ...more });
-const plain =
-	(result: "back" | "look") =>
-	(id: string, row: number, label: string, more?: More): Entry => ({ id, row, label, result, ...more });
 const first = reasoned("first");
 const lost = reasoned("lost");
 const hand = reasoned("hand");
 const unknown = reasoned("unknown");
 const later = reasoned("later");
-const back = plain("back");
-const notRead = plain("look");
-/** A setting the table writes comes back; one it only reads is saved and not set again yet; any other isn't read. */
-const look = (id: string, row: number, label: string, more?: More): Entry => {
-	if (Object.hasOwn(SETTINGS, id)) return back(id, row, label, { ...saved(id), ...more });
-	if (Object.hasOwn(READ_SETTINGS, id)) return later(id, row, label, NOT_SET, { ...saved(id), before: true, ...more });
-	return notRead(id, row, label, more);
-};
+const back = (id: string, row: number, label: string, more?: More): Entry => ({ id, row, label, result: "back", ...more });
+/** A setting the table writes comes back; one it only reads is saved and not set again yet. An id without a read doesn't
+ * compile. */
+const look = (id: keyof typeof SETTINGS | keyof typeof READ_SETTINGS, row: number, label: string, more?: More): Entry =>
+	Object.hasOwn(SETTINGS, id)
+		? back(id, row, label, { ...saved(id), ...more })
+		: later(id, row, label, NOT_SET, { ...saved(id), before: true, ...more });
 
 type Counted = "stars" | "watchers" | "actionsArtifacts" | "deployKeys" | "pullRequests" | "releases" | "releaseAssets";
 const count =
@@ -182,8 +177,8 @@ export const INVENTORY: readonly Entry[] = [
 	back("repo.default-branch", 8, "Default branch", { kind: "default_branch" }),
 	back("repo.custom-properties", 9, "Custom property", { ...saved("custom_properties") }),
 	look("repo.autolinks", 10, "Automatic link"),
-	look("repo.interactions", 11, "Interaction limit", { repo: "public" }),
-	look("repo.pull-cap", 12, "Limit on open pull requests", { repo: "public" }),
+	look("repo.interactions", 11, "Interaction limit", { repo: "public", page: "settings/interaction_limits" }),
+	look("repo.pull-cap", 12, "Limit on open pull requests", { repo: "public", page: "settings/interaction_limits" }),
 	hand("repo.social-preview", 13, "Social preview picture", WEBSITE, { page: "settings", ...saved("repo.social-preview") }),
 	unknown("repo.closing-issues", 14, "Closing issues when a pull request merges", UNREADABLE, { page: "settings" }),
 	unknown("repo.wiki-editing", 14, "Wiki editing for collaborators only", UNREADABLE, { page: "settings" }),
@@ -314,7 +309,7 @@ export const INVENTORY: readonly Entry[] = [
 		{ page: "settings/environments", ...saved("rules.environment-apps") }),
 	hand("rules.admin-bypass", 69, "\"Administrators may bypass\" off", NO_CALL,
 		{ page: "settings/environments", ...saved("environments.bypass") }),
-	look("rules.environment-pins", 70, "Pinned environments", { find: noEnvironments }),
+	look("rules.environment-pins", 70, "Pinned environments", { page: "settings/environments" }),
 	look("rules.rulesets", 71, "Ruleset", { repo: "plan", page: "settings/rules" }),
 	look("rules.branch-protection", 72, "Branch protection", { repo: "plan", page: "settings/branches", numbered: true }),
 	hand("rules.org-rulesets", 73, "An organization ruleset that names this repo", ORG_RIGHT),
@@ -345,17 +340,17 @@ export const INVENTORY: readonly Entry[] = [
 	later("security.scanning", 85, "Secret scanning, push protection, Advanced Security and Code Security",
 		"This version sets it while the new repo is still private, where GitHub offers it only with a paid product. Check it once the repo is public.",
 		{ ...SECURITY, repo: "plan" }),
-	look("security.patterns", 86, "Own search pattern"),
-	look("security.code-scanning", 87, "Code scanning setup", { repo: "plan" }),
-	look("security.ai-scan", 87, "AI scan", { repo: "plan" }),
-	look("security.code-quality", 87, "Code quality setup", { repo: "plan" }),
+	look("security.patterns", 86, "Own search pattern", SECURITY),
+	look("security.code-scanning", 87, "Code scanning setup", { ...SECURITY, repo: "plan" }),
+	look("security.ai-scan", 87, "AI scan", { ...SECURITY, repo: "plan" }),
+	look("security.code-quality", 87, "Code quality setup", { ...SECURITY, repo: "plan" }),
 	look("security.private-reports", 88, "Private vulnerability reports", { repo: "public" }),
 	look("security.immutable-releases", 88, "Immutable releases"),
 	look("security.dependabot-runner", 89, "Dependabot runner choice"),
 	look("security.copilot-review", 89, "Copilot review settings"),
-	hand("security.copilot-agent", 90, "Copilot coding agent settings", NO_CALL),
+	hand("security.copilot-agent", 90, "Copilot coding agent settings", NO_CALL, saved("security.copilot-agent")),
 	hand("security.org-configuration", 91, "The organization's security configuration",
-		ORG_RIGHT, { page: "settings/security_analysis" }),
+		ORG_RIGHT, { ...SECURITY, ...saved("security.org-configuration") }),
 	lost("security.alerts", 92, "Security alerts", OLD_COMMITS),
 	first("security.dismissed-alerts", 93, "Dismissed alerts",
 		"A later scan makes new alerts, and GitHub doesn't say which old one each matches. Note down alert, reason and comment."),
@@ -388,7 +383,6 @@ export const INVENTORY: readonly Entry[] = [
 
 const SECTION: Record<Entry["result"], Exclude<Section, "none">> = {
 	first: "first",
-	look: "first",
 	lost: "lost",
 	hand: "byHand",
 	later: "later",
@@ -445,7 +439,6 @@ export function lineText(line: Line, repo?: string): string[] {
 
 /** An unknown field with no name says nothing. */
 const told = ({ entry, found }: Line): boolean => entry.row !== 0 || found !== undefined;
-const isLook = ({ entry }: Line): boolean => entry.result === "look";
 
 /** What has no entries of its own to tell, by why it isn't there. */
 const ABSENT = {
@@ -465,12 +458,12 @@ export interface How {
 }
 
 /** {@link sorted} as an approval shows it: what only a later version brings back is done by hand, and what has to be
- * done or noted down before the code, or isn't read, stands first. */
+ * done or noted down before the code stands first. */
 function shown(sources: Sources): Shown {
 	const s = sorted(sources);
 	const hand = [...s.byHand, ...s.later];
 	return {
-		first: [...s.first.filter((line) => !isLook(line)), ...hand.filter(({ entry }) => entry.before), ...s.first.filter(isLook)],
+		first: [...s.first, ...hand.filter(({ entry }) => entry.before)],
 		lost: s.lost,
 		byHand: hand.filter(({ entry }) => !entry.before),
 		unknown: s.unknown.filter(told),
@@ -528,7 +521,7 @@ const heading = (name: Headed, repo: string, { step }: How): string =>
 	})[name];
 
 /** One section's lines. What is to be done first is a line each; what has to be noted down, and the rest, is a line for
- * each reason; what this version doesn't read, and what comes back without names, is one line. */
+ * each reason; what comes back without names is one line. */
 function entryLines(name: Headed, lines: Line[], repo: string, { counted = false }: How): string[] {
 	if (name === "back") {
 		const listed = lines.filter((line) => Array.isArray(line.found));
@@ -538,18 +531,14 @@ function entryLines(name: Headed, lines: Line[], repo: string, { counted = false
 			...(rest.length > 0 ? [rest.map((line) => item(line, COLON)).join("; ")] : [])
 		];
 	}
-	const unread = lines.filter(isLook).map((line) => item(line, COLON));
-	const look = `This version doesn't read these. Look before you give the code, and note down what is there: ${unread.join("; ")}`;
-	const read = lines.filter((line) => !isLook(line));
-	const each = name === "first" ? read.filter(({ entry }) => !entry.before) : [];
+	const each = name === "first" ? lines.filter(({ entry }) => !entry.before) : [];
 	return [
 		...each.flatMap((line) => lineText(line, repo)),
 		...byReason(
-			read.filter((line) => !each.includes(line)),
+			lines.filter((line) => !each.includes(line)),
 			repo,
 			name === "unknown" ? "settings" : undefined
-		),
-		...(unread.length > 0 ? [look] : [])
+		)
 	];
 }
 
@@ -629,12 +618,8 @@ const numbered = (line: Line): Line =>
 		? { ...line, found: line.found.length, unsaid: "`scrub show-snapshot` lists them" }
 		: line;
 
-/** The lines for manual.md: what is left to do afterwards, and one line for what this version doesn't read. */
+/** The lines for manual.md: what is left to do afterwards. */
 export function handLines(sources: Sources): string[] {
 	const sections = sorted(sources);
-	const lines = [...sections.byHand, ...sections.later, ...sections.unknown].filter(told).flatMap((line) => lineText(numbered(line)));
-	const unread = sections.first.filter(isLook).map((line) => line.entry.label);
-	if (unread.length > 0)
-		lines.push(`This version doesn't read these, so look at the old repo's settings before the delete: ${unread.join(", ")}.`);
-	return lines;
+	return [...sections.byHand, ...sections.later, ...sections.unknown].filter(told).flatMap((line) => lineText(numbered(line)));
 }
