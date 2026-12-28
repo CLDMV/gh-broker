@@ -7,7 +7,7 @@
  *	@Email: <Shinrai@users.noreply.github.com>
  *	-----
  *	@Last modified by: Nate Corcoran <CLDMV> (Shinrai@users.noreply.github.com)
- *	@Last modified time: 2026-12-08T23:49:30-08:00 (1796802570)
+ *	@Last modified time: 2026-12-27T23:01:25-08:00 (1798441285)
  *	-----
  *	@Copyright: Copyright (c) 2013-2026 Catalyzed Motivation Inc. All rights reserved.
  *
@@ -163,6 +163,7 @@ import {
 import { archiveHolds } from "./store.ts";
 import { furtherSessionText } from "./session-text.ts";
 import { answerStatus } from "../core/verbs/scrub/rest.ts";
+import { handLines } from "./inventory.ts";
 import { errMessage, errStatus, isRecord, isRecordArray, iso } from "./narrow.ts";
 import {
 	changedNames,
@@ -496,20 +497,76 @@ export function restoreItemsOf(kind: string, value: unknown): string[] {
 	return [];
 }
 
-/** What an environment's protection holds that the restore can't set back, in words. */
-function notSetBack(environments: unknown): string[] {
+const ADMINS_BYPASS = "admins can't bypass it";
+
+/** What an environment's protection holds that the restore can't set back, environment by environment and part by
+ * part. */
+function notSetBack(environments: unknown): Array<{ environment: string; parts: string[] }> {
 	return asRecords(environments).flatMap((e) => {
 		const detail = isRecord(e.detail) ? e.detail : {};
 		const rules = asRecords(detail.protection_rules);
-		const lost = [
-			...(detail.can_admins_bypass === false ? ["that admins can't bypass it"] : []),
+		const parts = [
+			...(detail.can_admins_bypass === false ? [ADMINS_BYPASS] : []),
 			...otherRules(rules).map((r) => `a protection rule ${r}`),
 			...rules
 				.flatMap((r) => asRecords(r.reviewers))
 				.filter((r) => typeof asRecord(r.reviewer)?.id !== "number")
 				.map(() => "a required reviewer the snapshot has no id for")
 		];
-		return lost.length > 0 ? [`environment ${String(e.name)}: check and set by hand ${lost.join(", ")}`] : [];
+		return parts.length > 0 ? [{ environment: String(e.name), parts }] : [];
+	});
+}
+
+/** {@link notSetBack} as a sentence for each environment. */
+const notSetBackLines = (environments: unknown): string[] =>
+	notSetBack(environments).map(
+		({ environment, parts }) =>
+			`environment ${environment}: check and set by hand ${parts.map((part) => (part === ADMINS_BYPASS ? `that ${part}` : part)).join(", ")}`
+	);
+
+/** The ids of the webhooks a snapshot holds without a URL. */
+function unaddressedHooks(snapshot: ChainSnapshot): string[] {
+	return snapshotRows("webhooks", snapshot.kinds.webhooks)
+		.filter((hook) => {
+			const url = (isRecord(hook.config) ? hook.config : {}).url;
+			return typeof url !== "string" || url === "";
+		})
+		.map((hook) => String(hook.id));
+}
+
+/** The names in the saved settings, by kind; `undefined` without a snapshot. A kind the snapshot lacks has no key, nor
+ * have the names taken from it. Throws when a kind can't be read. */
+export function savedNames(snapshot: ChainSnapshot | null): Record<string, string[]> | undefined {
+	if (!snapshot) return undefined;
+	const saved: Record<string, string[]> = {};
+	for (const [kind, value] of Object.entries(snapshot.kinds))
+		if (kind !== "actions" && value !== undefined) saved[kind] = restoreItemsOf(kind, value);
+	const { webhooks, environments } = snapshot.kinds;
+	if (webhooks !== undefined) {
+		saved["webhooks.secret"] = restoreItemsOf("webhooks", snapshotRows("webhooks", webhooks).filter(hasSecret));
+		saved["webhooks.unaddressed"] = unaddressedHooks(snapshot);
+	}
+	if (environments !== undefined) {
+		const named = notSetBack(environments).flatMap(({ environment, parts }) => parts.map((part) => `${environment} (${part})`));
+		saved["environments.unset"] = [...new Set(named)];
+	}
+	return saved;
+}
+
+/** The lines of the table for a snapshot's manual.md. Never throws over a kind that can't be read: the lines then stand
+ * without names. */
+function tableLines(snapshot: ChainSnapshot): string[] {
+	let saved: Record<string, string[]> | undefined;
+	try {
+		saved = savedNames(snapshot);
+	} catch {
+		saved = undefined;
+	}
+	const isPrivate = asRecord(snapshot.kinds.meta)?.private;
+	return handLines({
+		...(typeof isPrivate === "boolean" ? { private: isPrivate } : {}),
+		// The webhooks have lines of their own below.
+		...(saved ? { saved: { ...saved, "webhooks.secret": [], "webhooks.unaddressed": [] } } : {})
 	});
 }
 
@@ -6583,7 +6640,10 @@ export class ScrubService implements ScrubVerbs {
 		};
 		const customRoles = this.customRolesLine(snapshot);
 		if (customRoles) this.manualLine(scrubId, chain.oldName, customRoles);
-		for (const line of this.manualItemsLines(snapshot, chain.npmProvenance === true, chain)) this.manualLine(scrubId, chain.oldName, line);
+		// A later snapshot would write the table's lines again.
+		const table = new Set(tableLines(snapshot));
+		for (const line of this.manualItemsLines(snapshot, chain.npmProvenance === true, chain))
+			this.manualLine(scrubId, chain.oldName, line, table.has(line));
 		return snapshot;
 	}
 
@@ -6591,16 +6651,7 @@ export class ScrubService implements ScrubVerbs {
 	 * the snapshot is taken, so the human checklist exists from the start. */
 	private manualItemsLines(snapshot: ChainSnapshot, npmProvenance: boolean, chain: ChainRecord): string[] {
 		const hooks = isRecordArray(snapshot.kinds.webhooks) ? snapshot.kinds.webhooks.filter(hasSecret).length : 0;
-		const lines = [
-			"repo, environment and Dependabot secret VALUES are never restored — re-enter them by hand",
-			"webhook SECRETS are never restored — re-enter them by hand (the hooks themselves are recreated inactive)",
-			"deploy keys are not restored — re-add them by hand",
-			"Pages is not restored — re-enable it by hand",
-			"the auto-close toggle (issues closing on merged PRs) is not restored — set it by hand",
-			"the org Code Security configuration is not restored — check it by hand",
-			"the bot App's installation on the repo is not restored — reinstall it by hand",
-			"pending collaborator invitations are not restored — re-invite by hand"
-		];
+		const lines = tableLines(snapshot);
 		if (hooks > 0)
 			lines.push(`the snapshot holds ${hooks} webhook(s) — they are recreated inactive; turn each on by hand when its secret is back`);
 		if (npmProvenance) lines.push("the repo has npm provenance — check the npm Trusted Publisher registration by hand");
@@ -6654,12 +6705,7 @@ export class ScrubService implements ScrubVerbs {
 	/** The ids of the webhooks the snapshot holds without a URL: GitHub's schema allows one, it
 	 * cannot be created again, and the restore skips it. Ids only, never a URL. */
 	private urllessWebhooksLine(snapshot: ChainSnapshot): string | undefined {
-		const ids = snapshotRows("webhooks", snapshot.kinds.webhooks)
-			.filter((hook) => {
-				const url = (isRecord(hook.config) ? hook.config : {}).url;
-				return typeof url !== "string" || url === "";
-			})
-			.map((hook) => String(hook.id));
+		const ids = unaddressedHooks(snapshot);
 		if (ids.length === 0) return undefined;
 		return `webhook(s) ${ids.join(", ")} have no URL in the snapshot and are not recreated — check them by hand`;
 	}
@@ -10533,7 +10579,7 @@ export class ScrubService implements ScrubVerbs {
 		const manual: string[] = [];
 		if (extra.length > 0)
 			manual.push(`GitHub added labels the old repo didn't have: ${extra.join(", ")}. Delete them if you don't want them.`);
-		if (diff.environments === "mismatch") manual.push(...notSetBack(snapshotKinds.environments));
+		if (diff.environments === "mismatch") manual.push(...notSetBackLines(snapshotKinds.environments));
 		if (rulesets.length > 0)
 			manual.push(
 				`${rulesets.length} ruleset(s) exist on the recreated repo (${rulesets.map((r) => String(fieldOf(r, "name") ?? "?")).join(", ")}) — compare with the org's standard`
