@@ -316,10 +316,20 @@ describe("what the destruction read says about the stops", () => {
 			"a failed format read",
 			{
 				hash: () => {
-					throw Object.assign(new Error("bad gateway"), { status: 502 });
+					throw Object.assign(new Error("bad gateway"), { status: 502, response: { status: 502 } });
 				}
 			},
 			"The object format of example-org/repo could not be read (502)."
+		],
+		[
+			"a format read that got no answer",
+			{
+				hash: () => {
+					// The client reports a request it cut off as status 500, without a response.
+					throw Object.assign(new Error("the format read got no answer within 20 ms — try again"), { status: 500 });
+				}
+			},
+			"The object format of example-org/repo could not be read (the format read got no answer within 20 ms — try again)."
 		]
 	])("%s refuses and says so", async (_what, over, said) => {
 		const h = harness({ chains: [] });
