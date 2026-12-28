@@ -598,6 +598,13 @@ export function shortConnection(connectionId: string): string {
 	return connectionId.slice(0, 4);
 }
 
+/** What the delete's reserve says of environments that will wait (#397); empty when none will. */
+function waitingSentence(names: string[]): string {
+	return names.length === 0
+		? ""
+		: ` The new repo starts private. Environment(s) ${names.map(escapeText).join(", ")} get their protection back only once you make it public, and Actions stay off until then.`;
+}
+
 /** The reserve result (design #291 §3b, R1): the three first lines, then the detail. */
 export function reserveResult(input: {
 	reservation: ScrubReservation;
@@ -606,6 +613,8 @@ export function reserveResult(input: {
 	chainPhase?: string;
 	/** scrub.batchGrantSeconds, for the batch grant window's honest rendering. */
 	grantSeconds?: number;
+	/** The environments of one repo, by its id, that will wait for the new repo to be public. */
+	waits?: (repoId: number) => string[];
 }): { summary: string[]; detail: Record<string, unknown> } {
 	const { reservation, identity } = input;
 	const detail: Record<string, unknown> = {
@@ -631,7 +640,8 @@ export function reserveResult(input: {
 				reservation.step === "delete"
 					? ` — ${rootProvenance(item.npmProvenance, item.npm?.note)}${off ? ` — Discussions ${discussionsState(off)}` : ""}`
 					: "";
-			return ` — ${counts}${provenance}`;
+			const waiting = reservation.step === "delete" ? waitingSentence(input.waits?.(item.id) ?? []) : "";
+			return ` — ${counts}${provenance}${waiting}`;
 		};
 		// One sentence for the whole list: the surer word only when every marked repo's flag said off.
 		const marked = items.flatMap((i) => i.destructionSet?.hidden?.discussions ?? []);
@@ -659,7 +669,8 @@ export function reserveResult(input: {
 		reservation.kind === "npm_ack"
 			? `npm packages acknowledged (${reservation.packages.length}): ${packageList(reservation.packages)}. `
 			: "";
-	const line2 = `${acked}${destructionSummary(reservation.destructionSet)}${openLine}`;
+	const waiting = reservation.kind === "delete" ? waitingSentence(input.waits?.(identity.id) ?? []) : "";
+	const line2 = `${acked}${destructionSummary(reservation.destructionSet)}${openLine}${waiting}`;
 	const line3 = `Give ONE code from the gh-broker SCRUB authenticator entry, only in reply to this call, before ${pacificStamp(reservation.expiresAt)}.`;
 	detail.repo = identity.fullName;
 	detail.repoId = identity.id;

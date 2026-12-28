@@ -101,6 +101,7 @@ export const chainFixture = (over: Record<string, unknown> = {}): Record<string,
 	rebuilt: {},
 	placeholders: [],
 	restoreKinds: {},
+	waivedItems: {},
 	stepsAccepted: [],
 	...over
 });
