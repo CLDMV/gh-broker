@@ -19,7 +19,10 @@
  */
 
 import { describe, it, expect, vi, afterAll } from "vitest";
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
 import { advance, repoPrivacy } from "../src/scrub/service.ts";
+import { manualEntry } from "../src/append-owned.ts";
 import { hashToken, pacificStamp } from "../src/scrub/reservations.ts";
 import { shellQuote } from "../src/shell-quote.ts";
 import type { ScrubGithub } from "../src/scrub/github.ts";
@@ -170,8 +173,8 @@ describe("each kind of halt under the owner's code", () => {
 			[
 				"YOU APPROVE, before the session starts:",
 				" - Number 8 is taken by an issue that isn't part of this scrub.",
-				" - The recreated repo (id 42) is gone. The scrub starts over with a new one. No issue had been moved into it.",
-				'    The broker saw: the name answers "not found"; at '
+				" - The recreated repo (id 42) is gone. The scrub starts over with a new one. No issue had been moved into it. The settings, secrets and onboarding done in it are done again, and what was given up there is asked again.",
+				`    The broker saw: the name answers "not found"; at ${pacificStamp(AT)} the id wasn't in the owner's list, read twice, and every issue recorded in the holding repo was there.`
 			].join("\n")
 		);
 		expect(text).not.toContain("In all, later issues");
@@ -203,9 +206,9 @@ describe("a squatter halt", () => {
 		await h.approval({ halts: ["squat"] });
 		const id = h.state().reservation?.id;
 		await h.open();
-		expect((h.state().manual ?? []).map((e) => e.line)).toEqual([
-			`scrub-1 ${REPO}: the squatter halt lifted (settled by the owner in reservation ${id})`
-		]);
+		expect(readFileSync(join(h.dir, "manual.md"), "utf8")).toBe(
+			manualEntry(`scrub-1 ${REPO}: the squatter halt lifted (settled by the owner in reservation ${id})`)
+		);
 	});
 
 	it("says why a recreated repo that is gone isn't started over", async () => {
@@ -463,9 +466,12 @@ describe("what a halted chain's refusals name", () => {
 	});
 
 	it("a repo_create that halts names root's command and the settling", async () => {
+		// The create and its description restore take two of the budget.
+		const two = chain().sessions.map((s) => ({ ...s, declared: { ...s.declared, create: 2 }, remaining: { ...s.remaining, create: 2 } }));
 		const h = restoreHarness(
 			scrubFixture([
 				chain({
+					sessions: two,
 					phase: "deleted",
 					newId: null,
 					movedOut: {},

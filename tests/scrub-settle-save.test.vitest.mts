@@ -19,6 +19,9 @@
  */
 
 import { describe, it, expect, vi, afterAll } from "vitest";
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
+import { manualEntry } from "../src/append-owned.ts";
 import { cleanRestoreDirs } from "./helpers/scrub-restore-harness.mts";
 import { AT, cleanSettleDirs, foreign, halt, halted, settling } from "./helpers/scrub-settle-harness.mts";
 
@@ -58,14 +61,22 @@ describe("the chain changes between the reads of session_open and its save", () 
 		expect(h.stored().sessions).toHaveLength(1);
 	});
 
-	it("another writer changes the chain while the code is checked: the code is used, nothing is settled", async () => {
+	it("another writer changes the chain while the code is checked: the check after the code answers", async () => {
 		const h = settling(two);
 		await expect(h.reserve(both)).resolves.toBeDefined();
 		h.gate.authorizeOnce.mockImplementationOnce(() => {
 			h.change(() => ({ offset: 3 }));
 			return { otp: "single-use" as const };
 		});
-		await expect(h.open()).rejects.toThrow(/What was approved has changed:[\s\S]*The code was used/);
+		await expect(h.open()).rejects.toThrow(/The scrub has moved on since the approval was asked for[\s\S]*The code was used/);
+		expect(h.stored()).toMatchObject({ offset: 3, halt: { kind: "foreign" } });
+		expect(h.stored().sessions).toHaveLength(1);
+	});
+
+	it("another writer changes the chain between that check and the save: the save compares once more", async () => {
+		const { h, queued, opened } = await between((h) => h.change(() => ({ offset: 3 })));
+		await expect(opened).rejects.toThrow(/What was approved has changed:[\s\S]*The code was used/);
+		await queued[0];
 		expect(h.stored()).toMatchObject({ offset: 3, halt: { kind: "foreign" } });
 		expect(h.stored().sessions).toHaveLength(1);
 	});
@@ -184,7 +195,9 @@ describe("the settled chain, the session and the used code are one save", () => 
 		expect(h.stored()).toMatchObject({ offset: 1, nextNumber: 9, halt: null });
 		expect(h.stored().sessions).toHaveLength(2);
 		expect(h.state().reservation).toBeNull();
-		expect((h.state().manual ?? []).map((e) => e.line)).toEqual([line(id)]);
+		// The line has been written out by now; it is in one of the two places, once.
+		expect(h.state().manual ?? []).toEqual([]);
+		expect(readFileSync(join(h.dir, "manual.md"), "utf8")).toBe(manualEntry(line(id)));
 	});
 });
 
