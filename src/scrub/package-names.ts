@@ -36,6 +36,8 @@ const TOO_LONG = "a line is too long to be read";
 /** The longest line of a file that is read by line. It bounds what any pattern can do on one. The text is foreign and is
  * read without a pause, so every pattern here also has to take time in line with its text. */
 const LONGEST_LINE = 10_000;
+/** The most a file may hold once its `env` values are filled in. */
+const LONGEST_FILLED = 4_000_000;
 /** A plain word. */
 const WORD = "[A-Za-z0-9_][A-Za-z0-9_.-]*";
 
@@ -218,11 +220,21 @@ function imageNames(path: string, text: string, repo: { owner: string; name: str
 		const found = set.get(name);
 		return found?.size === 1 ? [...found][0] : undefined;
 	};
-	const lines = written.map((line) => {
-		if (isComment(line)) return "";
-		if (!fills) return line;
-		return fillGithub(line, repo).replace(ENV_USE, (use, name: string) => valueOf(name) ?? use);
-	});
+	// Each line's length is worked out before it is filled in: a long value used many times multiplies.
+	const lines: string[] = [];
+	let filled = 0;
+	for (const [at, line] of written.entries()) {
+		let text = isComment(line) ? "" : line;
+		if (fills && text !== "") {
+			text = fillGithub(text, repo);
+			let size = text.length;
+			for (const [use, name = ""] of text.matchAll(ENV_USE)) size += (valueOf(name) ?? use).length - use.length;
+			filled += size;
+			if (size > LONGEST_LINE || filled > LONGEST_FILLED) return { names: [], gaps: [{ file: path, line: at + 1, why: TOO_LONG }] };
+			text = text.replace(ENV_USE, (use, name: string) => valueOf(name) ?? use);
+		}
+		lines.push(text);
+	}
 
 	lines.forEach((line, at) => {
 		for (const match of line.matchAll(NAMED_HOST)) {

@@ -274,8 +274,8 @@ describe("RubyGems", () => {
 });
 
 describe("a file that is made to be slow (#390)", () => {
-	// A wide limit: a pattern that grows with the square or the cube of such a text misses it by far.
-	const LIMIT = 20_000;
+	// A wide limit: a pattern that grows with the square or the cube of such a text misses it.
+	const LIMIT = 5_000;
 	const inTime = <T,>(work: () => T): T => {
 		const start = performance.now();
 		const result = work();
@@ -316,6 +316,19 @@ describe("a file that is made to be slow (#390)", () => {
 		const text = lines("docker push ghcr.io/example-org/worker", "x".repeat(10_001));
 		const PackageId = path.endsWith(".csproj") ? "<PackageId>a</PackageId>\n" : "";
 		expect(read(path, PackageId + text)).toEqual(gapAt(PackageId ? 3 : 2, "a line is too long to be read"));
+	});
+
+	it.each([
+		["many uses of a long value on each line", 98, "${{env.X}}".repeat(900)],
+		["one use on each of many lines", 1_000, "- ${{ env.X }}"]
+	])("values that multiply give the same gap: %s", (_what, count, use) => {
+		const long = "ghcr.io/example-org/a,".repeat(450);
+		const text = `env:\n  X: ${long}\nrun: |\n${`  ${use}\n`.repeat(count)}`;
+		const found = inTime(() => reader?.namesIn(".github/workflows/a.yml", text, REPO));
+		expect(found).toEqual({
+			names: [],
+			gaps: [{ file: ".github/workflows/a.yml", line: expect.any(Number), why: "a line is too long to be read" }]
+		});
 	});
 
 	it("a line of the longest length is read", () => {
