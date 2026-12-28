@@ -193,7 +193,8 @@ import { isLimit403, whyUnread } from "../core/verbs/scrub/rest.ts";
 import { cleanHaltText, escapeText, scrubWords, sentence, UPSTREAM_LIMIT } from "../escape-text.ts";
 import { shellQuote } from "../shell-quote.ts";
 import {
-	afterConfirm,
+	awaitsConfirm,
+	confirmDelete,
 	askRootForDelete,
 	DAY_MS,
 	deleteWentUnanswered,
@@ -2403,19 +2404,8 @@ export class ScrubService implements ScrubVerbs {
 						throw new ScrubRefusal(`the chain at ${fullName} vanished while the reserve ran. Nothing was reserved.`, {
 							scrub: { action: "reserve", target: fullName }
 						});
-					if (chain2.delete.attempted === null || chain2.delete.confirmed !== null) return;
-					this.writeChain(
-						state,
-						scrub.scrubId,
-						afterConfirm(
-							{
-								...chain2,
-								phase: "deleted",
-								delete: { attempted: chain2.delete.attempted, confirmed: iso(this.now()), retries: chain2.delete.retries }
-							},
-							false
-						)
-					);
+					if (!awaitsConfirm(chain2)) return;
+					this.writeChain(state, scrub.scrubId, confirmDelete(chain2, this.now(), false));
 				});
 				throw new ScrubRefusal(
 					"the delete landed while its record was still attempted — the crash recovery confirmed it (the old id is absent from the owner's complete repo list); before treating this as final, check the original wasn't transferred. The next step is repo_create. Nothing was reserved.",
@@ -4555,16 +4545,7 @@ export class ScrubService implements ScrubVerbs {
 						[a.start.scrub.scrubId]: {
 							...scrub2,
 							chains: scrub2.chains.map((c) =>
-								!chainOver(c) && c.oldId === chain2.oldId
-									? afterConfirm(
-											{
-												...c,
-												phase: "deleted",
-												delete: { attempted: c.delete.attempted, confirmed: iso(this.now()), retries: c.delete.retries }
-											},
-											deleteFailed === undefined
-										)
-									: c
+								!chainOver(c) && c.oldId === chain2.oldId ? confirmDelete(c, this.now(), deleteFailed === undefined) : c
 							)
 						}
 					}
@@ -7776,19 +7757,8 @@ export class ScrubService implements ScrubVerbs {
 					);
 				await this.savingAnswer(`the delete landed: the old repo is gone`, (state) => {
 					const chain2 = this.resolveSentScope(state, action, scope).chain;
-					if (chain2.delete.attempted === null || chain2.delete.confirmed !== null) return;
-					this.writeChain(
-						state,
-						scope.scrub.scrubId,
-						afterConfirm(
-							{
-								...chain2,
-								phase: "deleted",
-								delete: { attempted: chain2.delete.attempted, confirmed: iso(this.now()), retries: chain2.delete.retries }
-							},
-							false
-						)
-					);
+					if (!awaitsConfirm(chain2)) return;
+					this.writeChain(state, scope.scrub.scrubId, confirmDelete(chain2, this.now(), false));
 				});
 				throw new ScrubRefusal(
 					"the delete landed while its record was still attempted — abort's check confirmed it (the old id is absent from the owner's complete repo list); before treating this as final, check the original wasn't transferred. repo_create continues",
@@ -8349,19 +8319,8 @@ export class ScrubService implements ScrubVerbs {
 						});
 					const chain2 = this.startedChain(state, { scrub, chain })?.chain;
 					if (!chain2) throw new ScrubRefusal("the chain vanished while the delete was looked up — nothing was saved", { scrub: context });
-					if (chain2.delete.attempted === null || chain2.delete.confirmed !== null) return;
-					this.writeChain(
-						state,
-						scrub.scrubId,
-						afterConfirm(
-							{
-								...chain2,
-								phase: "deleted",
-								delete: { attempted: chain2.delete.attempted, confirmed: iso(this.now()), retries: chain2.delete.retries }
-							},
-							false
-						)
-					);
+					if (!awaitsConfirm(chain2)) return;
+					this.writeChain(state, scrub.scrubId, confirmDelete(chain2, this.now(), false));
 				});
 				await this.voidAndRefuse(
 					r.id,
