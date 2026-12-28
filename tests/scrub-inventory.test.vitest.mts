@@ -94,10 +94,10 @@ describe("the table", () => {
 
 	it("3: the texts that were decided for a rewritten issue's type and parent, and for packages", () => {
 		const rewritten =
-			"An issue that has to be written again loses it, and this version doesn't save it. Note it down before the delete; it can be set again afterwards.";
+			"An issue that has to be written again loses these, and this version doesn't save them. Note them down before the delete; they can be set again afterwards.";
 		for (const id of ["issues.type", "issues.parent"]) expect(entry(id)).toMatchObject({ result: "later", reason: rewritten });
 		expect(entry("issues.assignees")).toMatchObject({
-			reason: "An issue that has to be written again loses it, and this version doesn't set it there yet."
+			reason: "An issue that has to be written again loses these, and this version doesn't set them there yet."
 		});
 		expect(entry("packages.linked")).toMatchObject({
 			result: "hand",
@@ -323,7 +323,7 @@ describe("manual.md is built from the table", () => {
 		expect(starting(lines, LOOK)[0]).toContain("Topics, ");
 		// Each part of one environment's protection stands once.
 		expect(lines.filter((line) => /bypass/.test(line) && line.includes("prod"))).toEqual([
-			'"Administrators may bypass" off prod — GitHub shows this switch but has no call to set it. (settings/environments)'
+			'"Administrators may bypass" off prod — No call creates or sets these. (settings/environments)'
 		]);
 		expect(starting(lines, "App's rule on an environment ")).toEqual([
 			"App's rule on an environment prod (made_up) — This version reads the rule but doesn't add it yet. (settings/environments)"
