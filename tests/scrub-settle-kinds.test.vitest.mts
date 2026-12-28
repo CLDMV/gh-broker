@@ -25,7 +25,7 @@ import { shellQuote } from "../src/shell-quote.ts";
 import type { ScrubGithub } from "../src/scrub/github.ts";
 import type { ChainRecord } from "../src/scrub/types.ts";
 import { chain, cleanRestoreDirs, restoreHarness, scrubFixture } from "./helpers/scrub-restore-harness.mts";
-import { AT, REPO, cleanSettleDirs, foreign, halt, halted, said, settling } from "./helpers/scrub-settle-harness.mts";
+import { AT, REPO, cleanSettleDirs, foreign, halt, halted, settling } from "./helpers/scrub-settle-harness.mts";
 
 vi.mock("@octokit/core", () => ({ Octokit: class {} }));
 
@@ -129,7 +129,7 @@ describe("each kind of halt under the owner's code", () => {
 		"%s: the approval says it, and the code leaves what root's command leaves",
 		async (_name, over, gh, settle, flag, lines) => {
 			const byCode = settling(over, gh);
-			const text = said(await byCode.reserve(settle));
+			const text = await byCode.approval(settle);
 			expect(text).toContain("YOU APPROVE, before the session starts:");
 			for (const line of lines) expect(text).toContain(line);
 			expect(text.match(/END OF LIST/g)).toHaveLength(1);
@@ -145,7 +145,7 @@ describe("each kind of halt under the owner's code", () => {
 
 	it("two number halts are said one by one, and the total once", async () => {
 		const h = settling(halted(foreign(8), halt("gone", { expected: 9 })));
-		const text = said(await h.reserve({ halts: ["foreign", "gone"] }));
+		const text = await h.approval({ halts: ["foreign", "gone"] });
 		expect(text).toContain("First it settles 2 things, listed below. ");
 		expect(text).toContain("issue #8 comes back as #9.");
 		expect(text).toContain("Number 9 was used and its issue is deleted. The walk goes on after it: issue #8 comes back as #10.");
@@ -155,7 +155,7 @@ describe("each kind of halt under the owner's code", () => {
 
 	it("a delete recorded as done on a look alone is flagged", async () => {
 		const h = settling({ ...halted(foreign()), delete: { attempted: AT, confirmed: AT }, deleteCleared: AT });
-		expect(said(await h.reserve({ halts: ["foreign"] }))).toContain(
+		expect(await h.approval({ halts: ["foreign"] })).toContain(
 			` - The delete of ${REPO} got no answer. The broker saw the old repo gone and recorded it as done; before treating this as final, check the original wasn't transferred.`
 		);
 	});
@@ -170,14 +170,14 @@ describe("what keeps the halt", () => {
 
 	it("a cancel", async () => {
 		const h = settling(halted(foreign()));
-		await h.reserve({ halts: ["foreign"] });
+		await h.approval({ halts: ["foreign"] });
 		await h.call({ action: "cancel", reservationId: h.state().reservation?.id });
 		await kept(h);
 	});
 
 	it("a code that is refused", async () => {
 		const h = settling(halted(foreign()));
-		await h.reserve({ halts: ["foreign"] });
+		await h.approval({ halts: ["foreign"] });
 		h.gate.authorizeOnce.mockImplementationOnce(() => {
 			throw new Error("wrong code");
 		});
@@ -195,7 +195,7 @@ describe("what keeps the halt", () => {
 
 	it("a read that fails at the open, and the approval stands", async () => {
 		const h = settling(halted(foreign()));
-		await h.reserve({ halts: ["foreign"] });
+		await h.approval({ halts: ["foreign"] });
 		vi.mocked(h.github.issueAt).mockRejectedValueOnce(new Error("boom"));
 		await expect(h.open()).rejects.toThrow(/what the halts stand on could not be read \(boom\)/);
 		expect(h.gate.authorizeOnce).not.toHaveBeenCalled();
@@ -205,12 +205,13 @@ describe("what keeps the halt", () => {
 
 	it("an approval that names nothing to settle", async () => {
 		const h = settling(halted(foreign()));
-		await h.reserve({ halts: ["foreign"] });
+		await h.approval({ halts: ["foreign"] });
 		const state = h.state();
 		const reservation = state.reservation!;
 		const { settle: _, ...rest } = reservation.said!;
 		h.store.write({ ...state, reservation: { ...reservation, said: rest } });
 		await expect(h.open()).rejects.toThrow("This reservation's approval names nothing to settle, so nothing is settled. Reserve again.");
+		expect(h.gate.authorizeOnce).not.toHaveBeenCalled();
 		await kept(h);
 	});
 });
