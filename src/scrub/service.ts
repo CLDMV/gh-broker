@@ -154,7 +154,7 @@ import { archiveHolds } from "./store.ts";
 import { furtherSessionText } from "./session-text.ts";
 import { answerStatus } from "../core/verbs/scrub/rest.ts";
 import { batchList, comesBack, handLines, listBlocks, type Sources } from "./inventory.ts";
-import { savedSettingNames } from "./saved-settings.ts";
+import { compareSettings, refNames, refsLine, savedSettingNames } from "./saved-settings.ts";
 import { actionsOnRefusal, unreadWhy, waived, waiveRefusal, waiveWords, type RepoPrivacy } from "./settle.ts";
 
 export { restartedRecreate } from "./settle.ts";
@@ -801,11 +801,12 @@ function environmentsRefusal(chain: ChainRecord, hidden: boolean): string | unde
 function finishedLine(chain: ChainRecord): string {
 	const compared = chain.settingsDiff;
 	const when = compared ? `${compared.at.slice(11, 16)} UTC on ${compared.at.slice(0, 10)}` : "";
+	const unread = compared?.unread?.length ? ` Couldn't compare: ${compared.unread.join(", ")}. Check them by hand.` : "";
 	const said = !compared
 		? "Settings were not compared with the snapshot since the last restore."
 		: compared.differs.length === 0
-			? `Settings compared at ${when}: all equal.`
-			: `Settings compared at ${when}: ${compared.differs.join(", ")} differ from the snapshot. Check them by hand.`;
+			? `Settings compared at ${when}: ${unread ? `no difference found.${unread}` : "all equal."}`
+			: `Settings compared at ${when}: ${compared.differs.join(", ")} differ from the snapshot. Check them by hand.${unread}`;
 	// Where root gave environments up, the repo stays private: nobody is told to make it public.
 	const wasPublic = asRecord(chain.snapshot?.kinds.meta)?.private === false && givenUpItems(chain).length === 0;
 	return `finished. ${said}${wasPublic ? ` The repo was public. If it is still private, make it public by hand: https://github.com/${chain.oldName}/settings` : ""}`;
@@ -10330,6 +10331,11 @@ export class ScrubService implements ScrubVerbs {
 		const branch = await this.gh.defaultBranch(scope.chain.oldName);
 		const protection = branch ? await this.gh.branchProtection(scope.chain.oldName, branch) : null;
 		const manual: string[] = [];
+		// What this version reads and doesn't write back: compared, and left to be done by hand.
+		const { settings } = scope.chain.snapshot;
+		const now = settings && (await this.gh.readSettings(scope.chain.oldName));
+		const compared = settings && now && compareSettings(settings, now);
+		const refs = refsLine(refNames(settings), refNames(now));
 		if (extra.length > 0)
 			manual.push(`GitHub added labels the old repo didn't have: ${extra.join(", ")}. Delete them if you don't want them.`);
 		if (diff.environments === "mismatch") manual.push(...notSetBackLines(snapshotKinds.environments));
@@ -10343,12 +10349,16 @@ export class ScrubService implements ScrubVerbs {
 			const scope2 = this.resolveStartedScope(state, caller, action, scope, "The settings were read; nothing was changed on GitHub.");
 			for (const line of manual) this.manualLine(scope.scrub.scrubId, scope.chain.oldName, line);
 			const at = iso(this.now());
-			const differs = Object.keys(diff).filter((kind) => diff[kind] === "mismatch");
-			this.writeChain(state, scope2.scrub.scrubId, { ...scope2.chain, settingsDiffAt: at, settingsDiff: { at, differs } });
+			const differs = [...Object.keys(diff).filter((kind) => diff[kind] === "mismatch"), ...(compared?.differs ?? [])];
+			const settingsDiff = { at, differs, ...(compared ? { unread: compared.unread } : {}) };
+			this.writeChain(state, scope2.scrub.scrubId, { ...scope2.chain, settingsDiffAt: at, settingsDiff });
 		});
 		return {
 			result: {
+				...(refs ? { refs } : {}),
 				diff,
+				settings: compared?.read ?? "Not compared: the version that took the snapshot didn't save the settings.",
+				...(compared ? { hand: [...compared.differs, ...compared.unread] } : {}),
 				rulesets: rulesets.length,
 				branchProtection: protection !== null && protection !== "unknown",
 				...(extra.length > 0 ? { extra: { labels: extra } } : {})
@@ -10416,6 +10426,11 @@ export class ScrubService implements ScrubVerbs {
 					: "the onboarding dispatch is unbound (no run id returned) — dispatch it again",
 				{ scrub: context }
 			);
+		// Branches and tags that are missing are said, never a stop: a scrub can leave some out on purpose. A read that
+		// fails is said as such.
+		const old = refNames(chain.snapshot?.settings);
+		const now = old?.length ? await this.gh.readSettings(chain.oldName).then(refNames, () => undefined) : undefined;
+		const refs = refsLine(old, now);
 		// Last of the checks, as it writes to GitHub.
 		const locks = await this.payLocks(scope, { rebuilt: true });
 		const owed = Object.keys(this.resolveSentScope(this.mustRead(), action, scope).chain.unlocked ?? {}).map(Number);
@@ -10446,6 +10461,7 @@ export class ScrubService implements ScrubVerbs {
 		});
 		return {
 			result: {
+				...(refs ? { refs } : {}),
 				...(search ? { search: { hits: search.hits, unreadable: search.unreadable } } : {}),
 				finished: chain.oldName,
 				phase: "finished",

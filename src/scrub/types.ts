@@ -439,7 +439,8 @@ export interface ChainRecord {
 	/** When settings_diff ran (design §4c: restored onward). */
 	settingsDiffAt: string | null;
 	/** What the last settings_diff found different; null once a restore has written since. */
-	settingsDiff?: { at: string; differs: string[] } | null;
+	/** `unread`: the saved settings that couldn't be compared, by name. */
+	settingsDiff?: { at: string; differs: string[]; unread?: string[] } | null;
 	/** When the chain finished (design §4c, finish). */
 	finishedAt: string | null;
 	/** When the chain aborted (design §4b, abort): the retention clock for an aborted chain
@@ -1044,7 +1045,11 @@ const CHAIN_FIELDS: Fields<Optional<ChainRecord>> = {
 	// A note of a switch on (#482) or of a settings_diff: null means none.
 	switching: (v) => (v === null ? {} : isObject(v) && isIso(v.actions) ? { is: { actions: v.actions } } : undefined),
 	settingsDiff: (v) =>
-		v === null ? {} : isObject(v) && isIso(v.at) && isTexts(v.differs) ? { is: { at: v.at, differs: [...v.differs] } } : undefined,
+		v === null
+			? {}
+			: isObject(v) && isIso(v.at) && isTexts(v.differs) && (v.unread === undefined || isTexts(v.unread))
+				? { is: { at: v.at, differs: [...v.differs], ...(v.unread === undefined ? {} : { unread: [...v.unread] }) } }
+				: undefined,
 	deleteSent: listed(isIso),
 	deleteCleared: when(isIso),
 	transfers: mapped((at) => (isIso(at) ? at : undefined)),

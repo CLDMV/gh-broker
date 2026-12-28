@@ -15,6 +15,7 @@
 
 /** The settings a snapshot saves, and the one answer to "is this still the same setting". Reads nothing. */
 
+import { namedUpTo } from "../core/escape-text.ts";
 import { READ_SETTINGS, type Answer, type ReadSetting } from "../core/verbs/scrub/settings.ts";
 import { INVENTORY } from "./inventory.ts";
 import { isRecord } from "./narrow.ts";
@@ -96,16 +97,56 @@ function textOf(id: string, answer: Answer | undefined): string {
 
 const labelOf = (id: string): string => INVENTORY.find((entry) => entry.id === id)?.label ?? id;
 
-/**
- * Which settings are different now from what was saved, by name and never by value, `undefined` when none is. What
- * isn't read now isn't judged: it is never "gone".
- */
-export function settingsChanged(saved: SavedSettings, now: SavedSettings): string | undefined {
-	const changed = [...new Set([...Object.keys(saved), ...Object.keys(now)])].filter((id) => {
+/** The settings that are different now from what was saved. What isn't read now isn't judged: it is never "gone". */
+function changedIds(saved: SavedSettings, now: SavedSettings): string[] {
+	return [...new Set([...Object.keys(saved), ...Object.keys(now)])].filter((id) => {
 		const current = now[id];
 		return !(current && notRead(id, current)) && textOf(id, saved[id]) !== textOf(id, current);
 	});
+}
+
+/** {@link changedIds} by name and never by value, `undefined` when none is. */
+export function settingsChanged(saved: SavedSettings, now: SavedSettings): string | undefined {
+	const changed = changedIds(saved, now);
 	return changed.length === 0 ? undefined : `these settings changed since the snapshot: ${changed.map(labelOf).join(", ")}`;
+}
+
+/**
+ * Each saved setting against the new repo's, and the names of those that differ or couldn't be compared. One that
+ * either side didn't read is never a match. Branches and tags are {@link refsLine}'s.
+ */
+export function compareSettings(
+	saved: SavedSettings,
+	now: SavedSettings
+): { read: Record<string, "match" | "differs" | "unread">; differs: string[]; unread: string[] } {
+	const changed = new Set(changedIds(saved, now));
+	const read: Record<string, "match" | "differs" | "unread"> = {};
+	for (const [id, answer] of Object.entries(saved)) {
+		if (id === "code.refs") continue;
+		const current = now[id];
+		if (!current || notRead(id, answer) || notRead(id, current)) read[id] = "unread";
+		else read[id] = changed.has(id) ? "differs" : "match";
+	}
+	const labels = (state: string): string[] => Object.keys(read).flatMap((id) => (read[id] === state ? [labelOf(id)] : []));
+	return { read, differs: labels("differs"), unread: labels("unread") };
+}
+
+/** The names of the branches and tags the settings hold; `undefined`: there is no list. */
+export function refNames(settings: SavedSettings | undefined): string[] | undefined {
+	const answer = settings?.["code.refs"];
+	return answer && "value" in answer && Array.isArray(answer.value) ? answer.value.map(String) : undefined;
+}
+
+/** What to say of the old repo's branches and tags that the new one lacks; `undefined` when it lacks none. */
+export function refsLine(old: string[] | undefined, now: string[] | undefined): string | undefined {
+	const not = "Not compared with the old repo's branches and tags: ";
+	if (!old) return `${not}there is no list of them.`;
+	if (old.length === 0) return undefined;
+	if (!now) return `${not}the new repo's couldn't be read.`;
+	const there = new Set(now);
+	const missing = old.filter((ref) => !there.has(ref));
+	if (missing.length === 0) return undefined;
+	return `Not in the new repo, of the old repo's ${old.length} branches and tags: ${missing.length} (${namedUpTo(missing, 20)}). Push them, unless they were left out on purpose.`;
 }
 
 /** Why a setting that doesn't count as read refuses, and the way on. */
