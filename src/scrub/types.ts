@@ -231,6 +231,18 @@ export interface IssueLock {
 /** A lock as GitHub reports it. `unknown`: its reason is one this broker couldn't put back. */
 export type ReadLock = IssueLock & { unknown?: true };
 
+/** One saved word list (#536): the id of its file, how many words, and when it was sent. */
+export interface WordsRef {
+	id: string;
+	count: number;
+	at: string;
+}
+
+/** A chain's word list. The words are in a file of their own; the state never holds one. `approved` is the time of the
+ * last approval and `print` the fingerprint of the approved words. `proposed` is a longer or other list sent after a
+ * delete, not approved yet. */
+export type ChainWords = WordsRef & { approved: string | null; print: string | null; proposed?: WordsRef };
+
 export interface ChainRecord {
 	oldId: number;
 	oldName: string;
@@ -306,6 +318,7 @@ export interface ChainRecord {
 	 * appears in any body or request — the authenticator does. Stored in the 0600 store
 	 * like the scrub token's hash. */
 	nonce: string;
+	words?: ChainWords;
 	/** The number a number-consuming action has claimed and is calling upstream for (the
 	 * concurrency guard for the walk): set under the mutex with the spend, cleared on the
 	 * record or the refund. A second number-consuming call while a claim is held refuses.
@@ -792,6 +805,16 @@ const refuse = (place: Place, at: string): undefined => void (place.at = at);
 /** A key of the file as a place shows it: a short plain name, or "?" (anything longer could be a token). */
 const keyName = (key: string): string => (/^[A-Za-z0-9_.-]{1,36}$/.test(key) ? key : "?");
 
+/** A word list's reference; the id goes into a file name, so only its own form is taken. */
+const isWordsRef = (v: unknown): v is WordsRef =>
+	isObject(v) && typeof v.id === "string" && /^[0-9a-f]{32}$/.test(v.id) && isCount(v.count) && isIso(v.at);
+const isChainWords = (v: unknown): v is ChainWords =>
+	isWordsRef(v) &&
+	"approved" in v &&
+	"print" in v &&
+	(v.approved === null ? v.print === null : isIso(v.approved) && typeof v.print === "string") &&
+	(!("proposed" in v) || isWordsRef(v.proposed));
+
 function parseChain(v: unknown, place: Place): ChainRecord | undefined {
 	if (!isObject(v)) return undefined;
 	if (!isCount(v.oldId) || typeof v.oldName !== "string") return undefined;
@@ -817,6 +840,7 @@ function parseChain(v: unknown, place: Place): ChainRecord | undefined {
 	if (!Array.isArray(v.sessions) || !v.sessions.every((s) => parseSession(s) !== undefined)) return undefined;
 	if (v.snapshot !== null && !isChainSnapshot(v.snapshot)) return undefined;
 	if (v.pulls !== undefined && !isNotices(v.pulls)) return undefined;
+	if (v.words !== undefined && !isChainWords(v.words)) return refuse(place, "words");
 	if (v.destructionSet !== null && parseDestructionSet(v.destructionSet) === undefined) return undefined;
 	// The note of a switch on (#482): anything but its shape rejects the file.
 	const switching = v.switching ?? null;
@@ -980,6 +1004,7 @@ function parseChain(v: unknown, place: Place): ChainRecord | undefined {
 		halt: halt ?? null,
 		claim,
 		nonce: v.nonce,
+		...(v.words !== undefined ? { words: v.words } : {}),
 		rebuilt: v.rebuilt,
 		placeholders,
 		...(v.pulls !== undefined ? { pulls: v.pulls } : {}),

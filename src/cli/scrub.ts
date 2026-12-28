@@ -42,6 +42,7 @@ import {
 	type ScrubFileReading,
 	parseArchive
 } from "../scrub/store.ts";
+import { dropUnusedWords } from "../scrub/words-store.ts";
 import { requireLock } from "../lock.ts";
 import { aheadLines, type OtpDeps } from "./otp-cli.ts";
 
@@ -1920,6 +1921,8 @@ export function writeScrubFile(...[path, state, owner, options = {}]: Parameters
 				requireLock(lock, path, UNCHANGED);
 			};
 			replaceScrubFile(path, state, owner, { ...options, beforeRename });
+			// A retire, reset or import ends chains: their word lists go.
+			dropUnusedWords(path, state);
 		},
 		rootRefused(path)
 	);
