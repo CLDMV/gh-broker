@@ -297,6 +297,9 @@ export async function walkList<R extends keyof Endpoints>(
 	return { rows, ids, total, capped: true, pages };
 }
 
+/** Whether a list gave one entry twice. */
+export const repeated = (ids: readonly string[]): boolean => new Set(ids).size !== ids.length;
+
 /** What a finished walk must satisfy to count as clean: not capped, ids distinct, a known
  * total equal to the number of ids. The cap is reported before a repeated id. */
 function judge<Item>(walk: ListWalk<Item>, pages: number): Judged<Item> {
@@ -308,7 +311,7 @@ function judge<Item>(walk: ListWalk<Item>, pages: number): Judged<Item> {
 			mismatch: false,
 			capped: true
 		};
-	if (new Set(walk.ids).size !== walk.ids.length) return { clean: false, why: "gave the same entry twice", mismatch: true, capped: false };
+	if (repeated(walk.ids)) return { clean: false, why: "gave the same entry twice", mismatch: true, capped: false };
 	if (walk.total !== null && walk.total !== walk.ids.length)
 		return { clean: false, why: `gave a total of ${walk.total} and ${walk.ids.length} entries`, mismatch: true, capped: false };
 	return { clean: true, rows: walk.rows, ids: walk.ids, total: walk.total, pages: walk.pages };

@@ -4,7 +4,17 @@
  */
 
 import type { Octokit } from "@octokit/core";
-import { answerStatus, gql, gqlArray, gqlNumber, gqlObject, gqlString, GraphqlReadError, recordOf } from "../core/verbs/scrub/rest.ts";
+import {
+	answerStatus,
+	gql,
+	gqlArray,
+	gqlNumber,
+	gqlObject,
+	gqlString,
+	GraphqlReadError,
+	recordOf,
+	repeated
+} from "../core/verbs/scrub/rest.ts";
 import { lockIn } from "./lock-read.ts";
 import type { ReadLock } from "./types.ts";
 import type { Place } from "./words.ts";
@@ -47,7 +57,7 @@ const ISSUES = `query($ids:[ID!]!$versions:Int!$comments:Int!$inner:Int!$renames
  userContentEdits(first:$versions){totalCount nodes{id deletedAt diff}pageInfo{hasNextPage endCursor}}
  comments(first:$comments){totalCount nodes{id body lastEditedAt includesCreatedEdit
   userContentEdits(first:$inner){totalCount nodes{id deletedAt diff}pageInfo{hasNextPage endCursor}}}pageInfo{hasNextPage endCursor}}
- timelineItems(first:$renames itemTypes:[RENAMED_TITLE_EVENT]){totalCount filteredCount nodes{... on RenamedTitleEvent{previousTitle currentTitle}}pageInfo{hasNextPage endCursor}}}}}`;
+ timelineItems(first:$renames itemTypes:[RENAMED_TITLE_EVENT]){totalCount filteredCount nodes{... on RenamedTitleEvent{id previousTitle currentTitle}}pageInfo{hasNextPage endCursor}}}}}`;
 
 const BARE_ISSUES = `query($ids:[ID!]!){rateLimit{remaining limit}nodes(ids:$ids){... on Issue{
  id number title body createdAt lastEditedAt includesCreatedEdit locked activeLockReason repository{databaseId}}}}`;
@@ -61,10 +71,20 @@ const COMMENTS = `query($id:ID!$first:Int!$inner:Int!$after:String){rateLimit{re
   userContentEdits(first:$inner){totalCount nodes{id deletedAt diff}pageInfo{hasNextPage endCursor}}}pageInfo{hasNextPage endCursor}}}}}`;
 
 const RENAMES = `query($id:ID!$first:Int!$after:String){rateLimit{remaining limit}node(id:$id){... on Issue{
- timelineItems(first:$first after:$after itemTypes:[RENAMED_TITLE_EVENT]){totalCount filteredCount nodes{... on RenamedTitleEvent{previousTitle currentTitle}}pageInfo{hasNextPage endCursor}}}}}`;
+ timelineItems(first:$first after:$after itemTypes:[RENAMED_TITLE_EVENT]){totalCount filteredCount nodes{... on RenamedTitleEvent{id previousTitle currentTitle}}pageInfo{hasNextPage endCursor}}}}}`;
 
-/** A request that may work with less in it. The message is the kind of failure, never a text of GitHub's. */
-class TooHeavy extends Error {}
+const ALIVE = `query{rateLimit{remaining limit}}`;
+
+/** A request that may work with less in it. The message is the kind of failure, never a text of GitHub's.
+ * `silent`: GitHub gave no answer to it, which an outage does to any request. */
+class TooHeavy extends Error {
+	constructor(
+		message: string,
+		readonly silent = false
+	) {
+		super(message);
+	}
+}
 /** No further request is made. */
 class Stopped extends Error {}
 /** The entries read don't add up to GitHub's count. */
@@ -89,7 +109,7 @@ class Reader {
 		try {
 			answer = await this.ask(split ? BARE_ISSUES : ISSUES, split ? { ids } : { ids, ...sizes });
 		} catch (err) {
-			if (err instanceof TooHeavy) return this.smaller(ids, level, err.message);
+			if (err instanceof TooHeavy) return this.smaller(ids, level, err);
 			throw err;
 		}
 		const nodes = answer.data?.nodes;
@@ -101,23 +121,36 @@ class Reader {
 			if (path[0] === "nodes" && typeof index === "number") own.set(index, [...(own.get(index) ?? []), error]);
 			else whole = true;
 		}
-		if (whole || !Array.isArray(nodes)) return this.smaller(ids, level, "GitHub sent an error beside the data, or no data");
+		if (whole || !Array.isArray(nodes)) return this.smaller(ids, level, new TooHeavy("GitHub sent an error beside the data, or no data"));
 		for (const [index, id] of ids.entries()) {
 			const errors = own.get(index);
 			if (!errors) await this.one(id, nodes[index], level, size);
 			else if (errors.every((e) => e.type === "NOT_FOUND" && Array.isArray(e.path) && e.path.length === 2))
 				this.issues.set(id, { is: "missing" });
-			else await this.smaller([id], level, "GitHub sent an error beside the data");
+			else await this.smaller([id], level, new TooHeavy("GitHub sent an error beside the data"));
 		}
 	}
 
-	private async smaller(ids: string[], level: number, why: string): Promise<void> {
+	private async smaller(ids: string[], level: number, cause: TooHeavy): Promise<void> {
 		if (ids.length > 1) {
 			const half = Math.ceil(ids.length / 2);
 			await this.group(ids.slice(0, half), level);
 			await this.group(ids.slice(half), level);
 		} else if (level + 1 < LEVELS.length) await this.group(ids, level + 1);
-		else for (const id of ids) this.issues.set(id, { is: "try again", why, smallest: true });
+		else {
+			if (cause.silent) await this.answers(cause.message);
+			for (const id of ids) this.issues.set(id, { is: "try again", why: cause.message, smallest: true });
+		}
+	}
+
+	/** Stops the read where GitHub doesn't answer a request with nothing in it either: then no issue is to blame. */
+	private async answers(why: string): Promise<void> {
+		try {
+			await this.ask(ALIVE, {});
+		} catch (err) {
+			if (err instanceof TooHeavy) throw new Stopped(why);
+			throw err;
+		}
 	}
 
 	private async one(id: string, value: unknown, level: number, size: Level): Promise<void> {
@@ -130,7 +163,7 @@ class Reader {
 		try {
 			this.issues.set(id, await this.history(id, node, size));
 		} catch (err) {
-			if (err instanceof TooHeavy) return this.smaller([id], level, err.message);
+			if (err instanceof TooHeavy) return this.smaller([id], level, err);
 			if (err instanceof GraphqlReadError) this.issues.set(id, { is: "unreadable", why: err.message });
 			else if (!(err instanceof Incomplete)) throw err;
 			else if (this.reread.has(id)) this.issues.set(id, { is: "unreadable", why: "a list doesn't hold as many entries as GitHub counts" });
@@ -190,11 +223,14 @@ class Reader {
 		return listed.length;
 	}
 
-	/** Every entry of one list, from its first page on (read too where it didn't come with its owner). */
+	/** Every entry of one list, from its first page on (read too where it didn't come with its owner). `counts`: the
+	 * fields of the first page one of which the entries have to be as many as; the first of them is the total. A later
+	 * page's `filteredCount` is only what is left after its cursor, so just the total has to stay the same. */
 	private async entries(first: unknown, counts: string[], fetch: (after: string | null) => Promise<unknown>): Promise<Fields[]> {
 		let page = first === undefined ? await fetch(null) : first;
 		const all: Fields[] = [];
-		const seen = new Set<string>();
+		const cursors = new Set<string>();
+		let totals: number[] | undefined;
 		for (;;) {
 			const list = gqlObject(page, "list");
 			const nodes = gqlArray(list, "nodes", "list");
@@ -204,15 +240,16 @@ class Reader {
 				all.push(entry);
 			}
 			const info = gqlObject(list.pageInfo, "list.pageInfo");
-			const totals = counts.map((name) => gqlNumber(list, name, "list"));
-			if (all.length > Math.max(...totals)) throw new Incomplete();
+			totals ??= counts.map((name) => gqlNumber(list, name, "list"));
+			if (gqlNumber(list, "totalCount", "list") !== totals[0]) throw new Incomplete();
+			if (all.length > Math.max(...totals) || repeated(all.map((entry) => gqlString(entry, "id", "entry")))) throw new Incomplete();
 			if (info.hasNextPage === false) {
 				if (!totals.includes(all.length)) throw new Incomplete();
 				return all;
 			}
 			const after = gqlString(info, "endCursor", "list.pageInfo");
-			if (nodes.length === 0 || seen.has(after)) throw new Incomplete();
-			seen.add(after);
+			if (nodes.length === 0 || cursors.has(after)) throw new Incomplete();
+			cursors.add(after);
 			page = await fetch(after);
 		}
 	}
@@ -230,12 +267,12 @@ class Reader {
 			envelope = await gql(this.octokit, query, variables, this.signal());
 		} catch (err) {
 			const status = answerStatus(err);
-			if (status === undefined) throw new TooHeavy("GitHub gave no answer");
-			if (status >= 500) throw new TooHeavy(`GitHub answered ${status}`);
+			if (status === undefined) throw new TooHeavy("GitHub gave no answer", true);
+			if (status >= 500) throw new TooHeavy(`GitHub answered ${status}`, true);
 			// A rate limit, or a refusal that the next request would meet too.
 			throw new Stopped(`GitHub answered ${status}`);
 		}
-		if (!envelope) throw new TooHeavy("GitHub's answer was empty");
+		if (!envelope) throw new TooHeavy("GitHub's answer was empty", true);
 		const errors = envelope.errors ?? [];
 		if (errors.some((e) => e.type === "RATE_LIMITED")) throw new Stopped("GitHub's rate limit is reached");
 		const rate = recordOf(envelope.data?.rateLimit);
