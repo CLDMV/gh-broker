@@ -3,7 +3,6 @@
 import { isUnread, type Unread } from "../core/verbs/scrub/rest.ts";
 import type { RepoIdentity } from "../core/verbs/scrub/repo-id.ts";
 import { covers } from "./compare.ts";
-import { whenUnread } from "./reads.ts";
 import { grownFields, issueList, packagesLeftOut, unknownDestructionText, withSnapshot } from "./reservations.ts";
 import { iso } from "./narrow.ts";
 import {
@@ -70,15 +69,13 @@ function hiddenSince(approved: DestructionSet, live: DestructionSet): { grew: st
 	return { grew, unknown };
 }
 
-/** What was found that the approval's sentences didn't say, and the way on. */
-export type Unsaid = { saw: string; wayOn: string; keeps: boolean };
+/** Why the approval's sentences don't cover what holds now. `keeps`: nothing was seen to have changed, only not
+ * everything could be worked out, and `text` then ends without a way on: each use of a code has its own. */
+export type Unsaid = { text: string; keeps: boolean };
 
-const READ_AGAIN = "The reservation is voided; reserve again and read the new text.";
+const READ_AGAIN = "Reserve again and read the new text.";
 
 const added = <T>(before: T[] | undefined, after: T[] | undefined): T[] => (after ?? []).filter((x) => !before?.includes(x));
-
-/** "1 issue is", "3 issues are": the words around a count or a list. */
-const several = (n: number): { s: string; are: string } => (n === 1 ? { s: "", are: "is" } : { s: "s", are: "are" });
 
 const UNSAID: Partial<Record<keyof Said, (approved: Partial<Said>, now: Partial<Said>) => string>> = {
 	abort: (approved) =>
@@ -87,23 +84,12 @@ const UNSAID: Partial<Record<keyof Said, (approved: Partial<Said>, now: Partial<
 		added(approved.npm, now.npm).includes("attested")
 			? "that the root package has npm provenance"
 			: "what npm now answers for the root package",
-	pulls: (approved, now) => {
-		const numbers = added(approved.pulls, now.pulls);
-		const { s, are } = several(numbers.length);
-		return `that pull request${s} ${numbers.join(", ")} ${are} open`;
-	},
-	waits: (approved, now) => {
-		const names = added(approved.waits, now.waits);
-		return `that environment${several(names.length).s} ${names.join(", ")} wait${names.length === 1 ? "s" : ""}`;
-	},
-	locks: (approved, now) => {
-		const numbers = added(approved.locks, now.locks);
-		const { s, are } = several(numbers.length);
-		return `that issue${s} ${issueList(numbers)} ${are} locked again`;
-	}
+	pulls: (approved, now) => `these open pull requests: ${added(approved.pulls, now.pulls).join(", ")}`,
+	waits: (approved, now) => `that these environments wait: ${added(approved.waits, now.waits).join(", ")}`,
+	locks: (approved, now) => `that these issues are locked again: ${issueList(added(approved.locks, now.locks))}`
 };
 
-/** What holds now that the approval's sentences didn't say, for its refusal; `undefined` when they still cover it. */
+/** What holds now that the approval's sentences didn't say, `undefined` when they still cover it. */
 export function unsaid(approved: Approved, now: Partial<Said>): Unsaid | undefined {
 	const { said } = approved.facts;
 	if (!said) return undefined;
@@ -112,24 +98,18 @@ export function unsaid(approved: Approved, now: Partial<Said>): Unsaid | undefin
 	const [changed] = changedNames(still);
 	if (changed === undefined) {
 		const [unread] = still.unread.flatMap((u) => u.names);
-		const saw = `What the approval said about "${unread}" can't be read now, so it can't be compared`;
-		return { saw, wayOn: whenUnread("code").tail, keeps: true };
+		return { text: `What the approval said about "${unread}" can't be read now, so it can't be compared.`, keeps: true };
 	}
 	if (changed === "stands") {
 		const more = added(said.stands?.holding, now.stands?.holding).length;
-		const { s, are } = several(more);
-		return {
-			saw: `The scrub has moved on since the approval was asked for${more === 0 ? "" : `: ${more} more issue${s} ${are} in the holding repo`}`,
-			wayOn: "Let the running session stop first, then reserve again.",
-			keeps: false
-		};
+		const count = more === 0 ? "" : `, with more issues in the holding repo: ${more}`;
+		const text = `The scrub has moved on since the approval was asked for${count}. Let the running session stop first, then reserve again.`;
+		return { text, keeps: false };
 	}
 	const [, what] = Object.entries(UNSAID).find(([line]) => line === changed) ?? [];
-	return { saw: `The approval didn't say ${what ? what(said, now) : `what holds now for "${changed}"`}`, wayOn: READ_AGAIN, keeps: false };
+	const text = `The approval didn't say ${what ? what(said, now) : `what holds now for "${changed}"`}. ${READ_AGAIN}`;
+	return { text, keeps: false };
 }
-
-/** {@link unsaid} as one refusal. */
-export const unsaidRefusal = (found: Unsaid): string => `${found.saw}. ${found.wayOn}`;
 
 /** Why a destruction set isn't the approved one, `undefined` when it is. `keeps`: nothing was seen to have changed,
  * only not everything could be read. */
