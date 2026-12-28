@@ -1,0 +1,345 @@
+/**
+ *
+ *	@Project: @cldmv/gh-broker
+ *	@Filename: tests/scrub-inventory.test.vitest.mts
+ *	@Date: 2026-12-27T00:00:00-08:00 (1798358400)
+ *	@Author: Nate Corcoran <CLDMV>
+ *	@Email: <Shinrai@users.noreply.github.com>
+ *	-----
+ *	@Last modified by: Nate Corcoran <CLDMV> (Shinrai@users.noreply.github.com)
+ *	@Last modified time: 2026-12-27T00:00:00-08:00 (1798358400)
+ *	-----
+ *	@Copyright: Copyright (c) 2013-2026 Catalyzed Motivation Inc. All rights reserved.
+ *
+ */
+
+/**
+ * The table of what a scrub brings back, loses or leaves to be done by hand (#385): nothing of GitHub is missing in
+ * it, `docs/scrub.md` shows it, and `manual.md` is built from it.
+ */
+
+import { describe, it, expect, vi, beforeEach, afterEach, afterAll } from "vitest";
+import { existsSync, readFileSync } from "node:fs";
+import { dirname, join } from "node:path";
+import { INVENTORY, handLines, lineText, sorted, type Entry, type Section, type Sources } from "../src/scrub/inventory.ts";
+import { KEPT, NOT_HELD, published, strangers, unplaced, type Surface } from "./helpers/inventory-map.mts";
+import { READ_SET, chainFixture, cleanHarnessDirs, grantFixture, harness, iso, T0 } from "./scrub-batch-harness.mts";
+
+beforeEach(() => {
+	vi.spyOn(console, "log").mockImplementation(() => {});
+	vi.spyOn(console, "error").mockImplementation(() => {});
+});
+afterEach(() => {
+	vi.restoreAllMocks();
+});
+afterAll(() => cleanHarnessDirs());
+
+const SECTIONS: Section[] = ["first", "lost", "byHand", "later", "unknown", "back", "none"];
+const ids = (): string[] => INVENTORY.map((entry) => entry.id);
+const entry = (id: string): Entry => {
+	const found = INVENTORY.find((e) => e.id === id);
+	expect(found, id).toBeDefined();
+	return found!;
+};
+/** The section an entry stands in, and what was found of it. */
+const standing = (sources: Sources, id: string): { section: Section; label: string; found: unknown } => {
+	const all = sorted(sources);
+	for (const section of SECTIONS) {
+		const line = all[section].find((l) => l.entry.id === id);
+		if (line) return { section, label: line.entry.label, found: line.found };
+	}
+	throw new Error(`${id} stands in no section`);
+};
+
+describe("nothing of GitHub is missing in the table", () => {
+	it("1: every route, field, argument and key is an entry's or has a reason", () => {
+		const all = published();
+		for (const surface of Object.keys(all) as Surface[]) {
+			expect(all[surface].length, surface).toBeGreaterThan(10);
+			expect(unplaced(surface, all[surface]), surface).toEqual([]);
+		}
+		expect(strangers(KEPT, ids())).toEqual([]);
+		for (const [reason] of NOT_HELD) expect(reason).not.toBe("");
+	});
+
+	it("2: a route, a field and a key made up here are named, and an id no entry has", () => {
+		expect(unplaced("routes", ["/actions/secrets", "/made-up", "/made-up/{id}"])).toEqual(["/made-up", "/made-up/{id}"]);
+		expect(unplaced("repository", ["name", "madeUpField"])).toEqual(["madeUpField"]);
+		expect(unplaced("keys", ["topics", "made_up_key"])).toEqual(["made_up_key"]);
+		const unknown = strangers({ "made.up": {}, "repo.stars": {} }, ids());
+		expect(unknown).toContain("made.up");
+		expect(unknown).not.toContain("repo.stars");
+	});
+});
+
+describe("the table", () => {
+	it("3: ids are unique, every row has an entry, and every reason is one to four sentences", () => {
+		expect(new Set(ids()).size).toBe(INVENTORY.length);
+		for (const id of ids()) expect(id).toMatch(/^[a-z0-9]+\.[a-z0-9-]+$/);
+		const rows = new Set(INVENTORY.map((e) => e.row));
+		expect(Array.from({ length: 102 }, (_, i) => i + 1).filter((row) => !rows.has(row))).toEqual([]);
+		for (const e of INVENTORY) {
+			expect(e.label, e.id).not.toBe("");
+			if (e.result === "back" || e.result === "look") continue;
+			const sentences = e.reason.split(/[.!?](?:\s|$)/).filter((part) => part !== "");
+			expect(sentences.length, e.id).toBeGreaterThanOrEqual(1);
+			expect(sentences.length, e.id).toBeLessThanOrEqual(4);
+			expect(e.reason, e.id).toMatch(/[.!?]$/);
+			expect(e.reason, e.id).not.toMatch(/not built/i);
+		}
+	});
+
+	it("3: the texts that were decided for a rewritten issue's type and parent, and for packages", () => {
+		const rewritten =
+			"An issue that has to be written again loses it, and this version doesn't save it. Note it down before the delete; it can be set again afterwards.";
+		for (const id of ["issues.type", "issues.parent"]) expect(entry(id)).toMatchObject({ result: "later", reason: rewritten });
+		expect(entry("issues.assignees")).toMatchObject({
+			reason: "An issue that has to be written again loses it, and this version doesn't set it there yet."
+		});
+		expect(entry("packages.linked")).toMatchObject({
+			result: "hand",
+			reason: "What the delete does to each is in the approval of the delete."
+		});
+		expect(entry("people.deploy-keys")).toMatchObject({
+			result: "later",
+			reason: "This version saves only how many there are: deploy keys are not restored yet. Add them again by hand."
+		});
+	});
+
+	it("4: the table in docs/scrub.md is the one from the entries", () => {
+		const WORDS: Record<Entry["result"], string> = {
+			first: "Do first",
+			lost: "Lost",
+			hand: "By hand",
+			later: "Not done by this version yet",
+			unknown: "GitHub doesn't say",
+			back: "Comes back",
+			look: "Not read by this version"
+		};
+		const doc = readFileSync(join(process.cwd(), "docs", "scrub.md"), "utf8");
+		const section = doc.split("### What comes back, and what doesn't")[1]?.split(/\n###? /)[0] ?? "";
+		const table = section
+			.split("\n")
+			.filter((line) => line.startsWith("|"))
+			.slice(2)
+			.map((line) =>
+				line
+					.split("|")
+					.slice(1, -1)
+					.map((cell) => cell.trim())
+			);
+		expect(table).toEqual(INVENTORY.map((e) => [e.label, WORDS[e.result], "reason" in e ? e.reason : ""]));
+		expect(table.length).toBeGreaterThan(102);
+	});
+});
+
+const SEEN = READ_SET({
+	forks: 2,
+	pullRequests: 3,
+	discussions: 4,
+	wiki: true,
+	releases: 1,
+	releaseAssets: 2,
+	actionsArtifacts: 5,
+	securityAdvisories: 1,
+	deployKeys: 1,
+	stars: 34,
+	watchers: 2,
+	pages: true,
+	stops: { archived: false, format: "sha1", immutable: ["v1"] },
+	linked: { packages: [{ id: 1, type: "npm", name: "pkg", visibility: "public" }], looked: [] },
+	identities: {
+		securityAdvisories: ["GHSA-aaaa-bbbb-cccc"],
+		secrets: { repo: ["NPM_TOKEN", "DEPLOY_KEY"], environment: ["prod/KEY"], dependabot: ["BOT"], codespaces: ["DEV"] }
+	}
+}) as NonNullable<Sources["set"]>;
+
+const NOTHING = READ_SET({
+	stars: 0,
+	watchers: 0,
+	linked: { packages: [], looked: [] },
+	identities: { securityAdvisories: [], secrets: { repo: [], environment: [], dependabot: [], codespaces: [] } }
+}) as NonNullable<Sources["set"]>;
+
+const KINDS = [
+	"collaborators",
+	"teams",
+	"webhooks",
+	"webhooks.secret",
+	"webhooks.unaddressed",
+	"labels",
+	"milestones",
+	"variables",
+	"environments",
+	"environments.unset",
+	"custom_properties"
+];
+const saved = (names: string[]): Record<string, string[]> => Object.fromEntries(KINDS.map((kind) => [kind, names]));
+
+describe("which section an entry stands in", () => {
+	it("5: every entry stands in exactly one, whatever was read", () => {
+		const all: Sources[] = [
+			{},
+			{ set: NOTHING, saved: saved([]), issues: 0 },
+			{ set: SEEN, saved: saved(["one"]), issues: 1 },
+			{ set: SEEN, saved: saved(["one"]), issues: 1, private: true },
+			{ set: SEEN, saved: saved(["one"]), issues: 1, private: false }
+		];
+		expect(INVENTORY.length).toBeGreaterThan(102);
+		for (const sources of all) {
+			const found = SECTIONS.flatMap((section) => sorted(sources)[section].map((l) => l.entry.id));
+			expect(found.sort()).toEqual(ids().sort());
+		}
+		expect(standing({ private: true }, "repo.public-forks")).toMatchObject({ section: "none", label: "Public forks (public repos only)" });
+		expect(standing({ private: false }, "repo.private-fork")).toMatchObject({
+			section: "none",
+			label: "Private fork (private repos only)"
+		});
+		expect(standing({ private: false }, "repo.public-forks")).toMatchObject({ section: "lost", label: "Public forks" });
+		expect(standing({}, "repo.private-fork").section).toBe("first");
+		// What the plan decides isn't decided here.
+		expect(standing({ private: true }, "rules.rulesets").section).toBe("first");
+		expect(standing({ set: NOTHING }, "repo.stars").section).toBe("none");
+		expect(standing({ set: SEEN }, "repo.stars")).toMatchObject({ section: "lost", found: 34 });
+		expect(standing({ set: SEEN }, "secrets.actions")).toMatchObject({ section: "byHand", found: ["NPM_TOKEN", "DEPLOY_KEY"] });
+		expect(standing({ saved: saved([]) }, "issues.labels").section).toBe("none");
+	});
+
+	it("5: a line per name, one for a count, one without either, with its page", () => {
+		const keys = entry("people.deploy-keys");
+		const reason = "This version saves only how many there are: deploy keys are not restored yet. Add them again by hand.";
+		expect(lineText({ entry: keys, found: 2 })).toEqual([`Deploy key: 2 — ${reason} (settings/keys)`]);
+		expect(lineText({ entry: keys, found: undefined }, "example-org/repo")).toEqual([
+			`Deploy key — ${reason} https://github.com/example-org/repo/settings/keys`
+		]);
+		expect(lineText({ entry: entry("secrets.actions"), found: ["A", "B"] }, "<repo>")).toEqual([
+			"Secret of the repo A — GitHub never gives its value out. https://github.com/<repo>/settings/secrets/actions",
+			"Secret of the repo B — GitHub never gives its value out. https://github.com/<repo>/settings/secrets/actions"
+		]);
+		expect(lineText({ entry: entry("issues.labels"), found: ["bug"] })).toEqual(["Label bug"]);
+	});
+
+	it("6: what wasn't read is never none", () => {
+		for (const id of ["issues.labels", "people.collaborators", "secrets.actions", "repo.stars", "wiki.pages"])
+			expect(standing({}, id).section, id).not.toBe("none");
+		const unread = READ_SET({ stars: null, deployKeys: null, discussions: 0, hidden: { discussions: "off" } }) as NonNullable<
+			Sources["set"]
+		>;
+		for (const id of ["repo.stars", "people.deploy-keys", "discussions.all", "discussions.polls", "packages.linked"])
+			expect(standing({ set: unread }, id), id).toMatchObject({ found: undefined });
+		expect(standing({ set: NOTHING }, "discussions.all").section).toBe("none");
+		expect(standing({ set: NOTHING }, "packages.linked").section).toBe("none");
+		const gaps = READ_SET({ linked: { packages: [], looked: [], gaps: ["a gap"] } }) as NonNullable<Sources["set"]>;
+		expect(standing({ set: gaps }, "packages.linked").section).toBe("byHand");
+		// A fork the token can't see is a fork.
+		const hidden = READ_SET({ forks: 0, hidden: { forks: 2 } }) as NonNullable<Sources["set"]>;
+		expect(standing({ set: hidden }, "repo.public-forks")).toMatchObject({ section: "lost", found: 2 });
+		expect(standing({ set: SEEN }, "wiki.pages").section).toBe("first");
+		expect(standing({ set: NOTHING }, "wiki.pages").section).toBe("none");
+		expect(standing({ set: SEEN }, "pages.domain")).toMatchObject({ section: "first", found: undefined });
+		expect(standing({ set: NOTHING }, "pages.domain").section).toBe("none");
+	});
+});
+
+const LOOK = "This version doesn't read these, so look at the old repo's settings before the delete: ";
+
+const hook = (id: number, over: Record<string, unknown> = {}) => ({ id, config: { url: "https://hooks.example.com/a", ...over } });
+const prod = {
+	name: "prod",
+	detail: { can_admins_bypass: false, protection_rules: [{ type: "made_up" }], deployment_branch_policy: null }
+};
+const kinds = (over: Record<string, unknown> = {}): Record<string, unknown> => ({
+	meta: { private: false },
+	labels: [{ name: "bug" }],
+	webhooks: [],
+	environments: [prod],
+	...over
+});
+
+const OPEN = chainFixture({
+	phase: "open",
+	snapshot: null,
+	movedOut: {},
+	sessions: [{ openedAt: iso(T0), expiresAt: iso(T0 + 4_965_000), declared: { snapshot: 3 }, remaining: { snapshot: 3 }, globalShare: 500 }]
+});
+
+type Harness = ReturnType<typeof harness>;
+const read = (h: Harness, what: Record<string, unknown>): void => {
+	vi.mocked(h.github.readSnapshot).mockResolvedValue({
+		kinds: what,
+		issueState: {},
+		orgSecretAccess: { actions: [], dependabot: [], variables: [] }
+	} as never);
+};
+/** The lines of manual.md, without the scrub and the repo in front. */
+const manual = async (h: Harness): Promise<string[]> => {
+	await h.store.flush();
+	const path = join(dirname(h.statePath), "manual.md");
+	const text = existsSync(path) ? readFileSync(path, "utf8") : "";
+	return text
+		.split("\n")
+		.filter((line) => line !== "")
+		.map((line) => line.replace("- scrub-1 example-org/repo: ", ""));
+};
+const snapshot = { action: "settings_snapshot", session: "sess-1", scrubToken: "tok-1" };
+const single = async (what: Record<string, unknown>): Promise<{ h: Harness; lines: string[] }> => {
+	const h = harness({ chains: [OPEN] });
+	read(h, what);
+	await h.call(snapshot);
+	return { h, lines: await manual(h) };
+};
+const starting = (lines: string[], start: string): string[] => lines.filter((line) => line.startsWith(start));
+
+describe("manual.md is built from the table", () => {
+	it("7: the lines of by hand, not yet, GitHub doesn't say, and one for what isn't read", async () => {
+		const { lines } = await single(kinds());
+		const table = handLines({ private: false, saved: { "webhooks.secret": [], "webhooks.unaddressed": [] } });
+		expect(table.length).toBeGreaterThan(40);
+		expect(starting(lines, "Social preview picture — ")).toHaveLength(1);
+		expect(starting(lines, "Listing on the Marketplace — ")).toHaveLength(1);
+		expect(starting(lines, LOOK)).toHaveLength(1);
+		expect(starting(lines, LOOK)[0]).toContain("Topics, ");
+		expect(starting(lines, "Part of an environment's protection ")).toEqual([
+			"Part of an environment's protection prod (admins can't bypass it) — GitHub or this version can't set it back. (settings/environments)",
+			"Part of an environment's protection prod (a protection rule made_up) — GitHub or this version can't set it back. (settings/environments)"
+		]);
+		expect(new Set(lines).size).toBe(lines.length);
+		// Nothing about webhooks for a repo without any; nothing of the private repos for a public one; no unnamed field.
+		expect(lines.filter((line) => /webhook/i.test(line) && !line.startsWith(LOOK))).toEqual([]);
+		expect(starting(lines, "The organization's list of repos Dependabot may read")).toEqual([]);
+		expect(starting(lines, "Field")).toEqual([]);
+		expect(lines.join("\n")).not.toContain("://");
+	});
+
+	it("7: no webhook is named twice", async () => {
+		const { lines } = await single(kinds({ webhooks: [hook(12, { secret: "********" }), hook(13, { url: "" })] }));
+		expect(starting(lines, "the snapshot holds 1 webhook(s)")).toHaveLength(1);
+		expect(starting(lines, "webhook(s) 13 have no URL")).toHaveLength(1);
+		expect(starting(lines, "Secret of a webhook")).toEqual([]);
+		expect(starting(lines, "Webhook without an address")).toEqual([]);
+	});
+
+	it("7: a snapshot kind that can't be read leaves the lines without names", async () => {
+		const { lines } = await single(kinds({ labels: {} }));
+		expect(starting(lines, "Part of an environment's protection — ")).toHaveLength(1);
+		expect(starting(lines, "Social preview picture — ")).toHaveLength(1);
+	});
+
+	it("8: a second snapshot adds no line twice", async () => {
+		const { h, lines } = await single(kinds());
+		await h.call(snapshot);
+		const after = await manual(h);
+		expect(starting(after, "Social preview picture — ")).toHaveLength(1);
+		expect(after).toEqual(lines);
+	});
+
+	it("9: a batch open's draw writes the same lines as a single open", async () => {
+		const item = { id: 11, name: "example-org/repo", status: "ready", destructionSet: READ_SET(), budgets: { transfersOut: 1 } };
+		const h = harness({ chains: [], grants: [grantFixture({ step: "open", items: [item] })] });
+		read(h, kinds());
+		await h.call({ action: "batch_draw", grantId: "grant-1", owner: "example-org", repo: "repo", session: "sess-1", scrubToken: "tok-1" });
+		const drawn = await manual(h);
+		expect(starting(drawn, "Social preview picture — ")).toHaveLength(1);
+		expect(drawn).toEqual((await single(kinds())).lines);
+	});
+});
