@@ -267,7 +267,7 @@ const ofGraph = (shape: Shape): ReadSetting => ({ needs: "Metadata", read: async
 const otherVisibility = (text: string): Absent => ({ status: 422, text, answer: { unavailable: "visibility" } });
 
 /** By inventory id. Read only: none of them restores. An entry moves to {@link SETTINGS} when it gets a write. */
-export const READ_SETTINGS: Readonly<Record<string, ReadSetting>> = {
+export const READ_SETTINGS = {
 	"repo.topics": ofRepo({ topics: "texts" }),
 	"repo.pulls-switch": ofRepo({ has_pull_requests: "boolean" }),
 	"repo.forking": ofRepo({ allow_forking: "boolean" }),
@@ -383,7 +383,11 @@ export const READ_SETTINGS: Readonly<Record<string, ReadSetting>> = {
 		...one("Metadata", "GET /repos/{owner}/{repo}/private-vulnerability-reporting", { enabled: "boolean" }),
 		only: "public"
 	},
-	"security.immutable-releases": one("Administration", "GET /repos/{owner}/{repo}/immutable-releases", { enabled: "boolean" }),
+	// With enforced_by_owner on, the setting is the organization's.
+	"security.immutable-releases": one("Administration", "GET /repos/{owner}/{repo}/immutable-releases", {
+		enabled: "boolean",
+		enforced_by_owner: "boolean"
+	}),
 	"pages.site": {
 		needs: "Pages",
 		read: async (at, reads) => {
@@ -396,7 +400,7 @@ export const READ_SETTINGS: Readonly<Record<string, ReadSetting>> = {
 			return source === undefined ? site : { ...site, source: pick(source, { branch: "string", path: "string" }) };
 		}
 	}
-};
+} satisfies Readonly<Record<string, ReadSetting>>;
 
 const GRAPH_QUERY = `query($owner:String!$repo:String!){repository(owner:$owner name:$repo){issueCreationPolicy hasSponsorshipsEnabled usesCustomOpenGraphImage openGraphImageUrl}}`;
 
@@ -459,7 +463,7 @@ export async function readSettings(at: At, reads: SettingReads): Promise<Record<
 		throw notRead("the repo", err, whyUnread(err).why);
 	}
 	const answers: Record<string, Answer> = {};
-	for (const [id, entry] of Object.entries(READ_SETTINGS)) {
+	for (const [id, entry] of Object.entries<ReadSetting>(READ_SETTINGS)) {
 		const skipped = entry.only !== undefined && (entry.only === "private") !== isPrivate;
 		answers[id] = skipped ? { unavailable: "visibility" } : await answerOf(id, entry, at, reads);
 	}

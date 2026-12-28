@@ -40,6 +40,9 @@ const STAGES: Readonly<Record<Stage, string>> = {
 	drawn: "Nothing was deleted and nothing is recorded as sent. The batch item is used up; reserve the delete on its own."
 };
 
+/** Why a read failed, as a message to a person says it in brackets. */
+export const whyText = ({ why }: Unread): string => (why === "refused" ? "GitHub refused it" : why);
+
 /** How the refusal for a read that failed at this stage ends. */
 export const whenUnread = (stage: Stage): string => STAGES[stage];
 
