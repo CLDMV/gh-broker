@@ -10616,6 +10616,7 @@ export class ScrubService implements ScrubVerbs {
 		const { scrubId, context, refused, current, repo } = await this.searchScope("search_report", rawArgs, caller);
 		const chain = current();
 		const { ref, file } = this.listInForce(chain, scrubId, "run gh-broker search again", refused);
+		if (file.words.length === 0) throw refused("the approved word list is empty, so there is nothing to report. Nothing was saved.");
 		const read = readReport(sent, { id: ref.id, words: file.words });
 		if ("field" in read) throw refused(`the report's "${read.field}" isn't in the form this broker takes. Nothing was saved.`);
 		const { report } = read;
