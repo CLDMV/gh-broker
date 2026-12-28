@@ -132,7 +132,7 @@ describe("a search that is reported", () => {
 			wiki: "unread"
 		});
 		expect(text).toMatch(/Found: file "notes.md" in a commit, such as [0-9a-f]{12}: 1 of the words/);
-		expect(text).toContain("0 commits and 0 tags over 20 MiB weren't read");
+		expect(text).toContain("0 commits and 0 tags over 20 MiB weren't read, nor the file names in a tree such a tag points at.");
 		expect(text).toContain("The report is saved.");
 		expect(text + readFileSync(join(root, "git.log"), "utf8")).not.toContain(WORD);
 		expect(text).not.toContain(TOKEN);
@@ -207,6 +207,21 @@ describe("a search that is reported", () => {
 		const { code, text } = await run();
 		expect(code, text).toBe(0);
 		expect(existsSync(join(root, "trace"))).toBe(false);
+	});
+
+	it("prints the answer to a taken report with its words hidden and escaped", async () => {
+		repo();
+		instead = (what, connection) => {
+			if (what !== "search_report") return false;
+			const content = [{ type: "text", text: JSON.stringify(`saved\u001b[31m\n${WORD} moved`) }];
+			return connection.write(`${JSON.stringify({ jsonrpc: "2.0", id: 3, result: { content } })}\n`);
+		};
+		const { code, text } = await run();
+		expect(code, text).toBe(0);
+		expect(text).toContain("saved\\u001b[31m");
+		expect(text).toContain("(a line with a listed word)");
+		expect(text).not.toContain("\u001b");
+		expect(text).not.toContain(WORD);
 	});
 
 	it("escapes what the repo and the broker say", async () => {
@@ -311,12 +326,18 @@ describe("a search that ends early", () => {
 			preload(`import fs from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
 const real = fs.rmSync;
-fs.rmSync = (...args) => { process.kill(process.pid, "SIGTERM"); return real(...args); };
+fs.rmSync = (...args) => {
+	fs.writeFileSync(${JSON.stringify(join(root, "took"))}, "");
+	process.kill(process.pid, "SIGTERM");
+	return real(...args);
+};
 syncBuiltinESMExports();`)
 		);
 		await gitRuns(ended);
 		child.kill("SIGINT");
 		expect((await ended).status).toBe(130);
+		// The replacement was the one that ran.
+		expect(existsSync(join(root, "took"))).toBe(true);
 		expect(leftOver()).toEqual([]);
 	});
 
@@ -355,7 +376,7 @@ timer.unref();`)
 		expect(leftOver()).toEqual([]);
 	});
 
-	const UNKNOWN = "The report was sent, but no answer came, so it isn't known whether it was saved. Run the command again.";
+	const UNKNOWN = "The report was sent, but no usable answer came, so it isn't known whether it was saved. Run the command again.";
 
 	it("doesn't say nothing was sent when the broker goes away with the report", async () => {
 		repo();
@@ -372,6 +393,18 @@ timer.unref();`)
 		await vi.waitFor(() => expect(report()).toBeDefined(), { timeout: 10_000 });
 		child.kill("SIGINT");
 		expect(await ended).toMatchObject({ status: 130, text: expect.stringContaining(`stopped by SIGINT.\n${UNKNOWN}`) });
+	});
+
+	it.each([
+		["an error", { error: { message: "not now" } }],
+		["an answer without text", { result: {} }]
+	])("doesn't say nothing was sent when the report gets %s", async (_what, answer) => {
+		repo();
+		instead = (what, connection) =>
+			what === "search_report" && connection.write(`${JSON.stringify({ jsonrpc: "2.0", id: 3, ...answer })}\n`);
+		const { code, text } = await run();
+		expect(code, text).toBe(1);
+		expect(text).toContain(UNKNOWN);
 	});
 
 	it("ends when the broker refuses to begin", async () => {

@@ -147,8 +147,8 @@ describe("what is found", () => {
 		const at = signedTag(name, wrapped(bytes));
 		// The second word is in the base64 letters only.
 		const letters = bytes.toString("base64").slice(20, 28);
-		const result = await search(["quagmire", letters]);
-		expect(result.found).toEqual([{ kind: "tag", commit: at, words: 1 }]);
+		expect((await search(["quagmire"])).found).toEqual([{ kind: "tag", commit: at, words: 1 }]);
+		expect((await search([letters])).found).toEqual([]);
 	});
 
 	it.each([
@@ -174,6 +174,28 @@ describe("what is found", () => {
 	it.each([61, 60])("finds a word after a complete signature of %s bytes of text", async (length) => {
 		const at = signedTag("PGP SIGNATURE", `${wrapped(pgp(Buffer.alloc(length, 1)))}\nzebrafish`);
 		expect((await search(["zebrafish"])).found).toEqual([{ kind: "tag", commit: at, words: 1 }]);
+	});
+
+	it("reads the names inside a signature with more text in its block, and that text", async () => {
+		const at = signedTag("PGP SIGNATURE", `${wrapped(pgp(NAMED))}\nzebrafish`);
+		expect((await search(["quagmire", "zebrafish"])).found).toEqual([{ kind: "tag", commit: at, words: 2 }]);
+	});
+
+	it("ends a block after its padding and doesn't keep the signature's letters", async () => {
+		const bytes = pgp(Buffer.concat([NAMED, Buffer.alloc(1, 1)]));
+		const at = signedTag("PGP SIGNATURE", `${wrapped(bytes)}\nzebrafish`);
+		expect((await search(["quagmire", "zebrafish"])).found).toEqual([{ kind: "tag", commit: at, words: 2 }]);
+		expect((await search([bytes.toString("base64").slice(20, 28)])).found).toEqual([]);
+	});
+
+	it("reads the names inside a packet with a partial length", async () => {
+		const at = signedTag("PGP SIGNATURE", wrapped(Buffer.concat([Buffer.from([0xc2, 0xe5]), NAMED])));
+		expect((await search(["quagmire"])).found).toEqual([{ kind: "tag", commit: at, words: 1 }]);
+	});
+
+	it("reads the names inside a signature with CRLF line ends", async () => {
+		const at = signedTag("PGP SIGNATURE", `${wrapped(pgp(NAMED)).replaceAll("\n", "\r\n")}\r`);
+		expect((await search(["quagmire"])).found).toEqual([{ kind: "tag", commit: at, words: 1 }]);
 	});
 
 	it.each(["internal/zebrafish", "internal\nzebrafish", "wgs/zebrafish", "MIA/zebrafish"])(
