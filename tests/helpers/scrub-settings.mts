@@ -17,5 +17,5 @@ import { READ_SETTINGS, type Answer } from "../../src/core/verbs/scrub/settings.
 
 /** Every row was read, and the repo has none of it. */
 export const NO_SETTINGS: Record<string, Answer> = Object.fromEntries(
-	[...Object.keys(READ_SETTINGS), "code.refs"].map((id) => [id, { value: [] }])
+	[...Object.keys(READ_SETTINGS), "code.refs"].map((id) => [id, { value: id === "repo.topics" ? { topics: [] } : [] }])
 );

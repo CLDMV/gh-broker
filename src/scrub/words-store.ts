@@ -28,6 +28,7 @@ import { chainOver, sameChain, withoutDeleteApprovals } from "./reservations.ts"
 import type { ScrubStore } from "./store.ts";
 import type { ChainRecord, ChainWords, ScrubState, WordsRef } from "./types.ts";
 import { ownDeleteSent } from "./unanswered.ts";
+import { shown } from "./words.ts";
 
 /** The list as it was sent; `reason` says why there is nothing to search for. */
 export type WordsFile = { words: string[]; reason?: string };
@@ -49,6 +50,19 @@ export const listPrint = (nonce: string, { words, reason }: WordsFile): string =
 export function wordsInForce(chain: ChainRecord): WordsRef | undefined {
 	const held = chain.words;
 	return held && (held.approved !== null || !ownDeleteSent(chain)) ? held : undefined;
+}
+
+/**
+ * How a name of the repo is written for a chain with a word list: one that holds a word, approved or only proposed, is
+ * replaced. A list that can't be read replaces every name, as none can be told to be free of it.
+ */
+export function wordMask(statePath: string, scrubId: string, chain: ChainRecord): (name: string, instead: string) => string {
+	const held = chain.words;
+	if (!held) return (name) => name;
+	const lists = [held, ...(held.proposed ? [held.proposed] : [])].map((ref) => readList(statePath, scrubId, chain.oldId, ref.id));
+	if (lists.some((list) => list === undefined)) return (_name, instead) => instead;
+	const list = { id: held.id, words: lists.flatMap((l) => l?.words ?? []) };
+	return (name, instead) => shown(list, name, instead);
 }
 
 /** The names the store's files have, a save's temporary file included. Nothing else in the folder is its own. */

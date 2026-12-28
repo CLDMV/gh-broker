@@ -19,7 +19,7 @@
  */
 
 import type { DestructionIdentities, DestructionSet } from "../core/verbs/scrub/destruction.ts";
-import { READ_SETTINGS } from "../core/verbs/scrub/settings.ts";
+import { READ_SETTINGS, SETTINGS } from "../core/verbs/scrub/settings.ts";
 import type { Blocks } from "./reservations.ts";
 
 /** What the entries look at. A source that wasn't read is absent, which never means "none". */
@@ -84,11 +84,12 @@ const unknown = reasoned("unknown");
 const later = reasoned("later");
 const back = plain("back");
 const notRead = plain("look");
-/** A setting the snapshot reads is saved, and not set again yet; any other isn't read. */
-const look = (id: string, row: number, label: string, more?: More): Entry =>
-	Object.hasOwn(READ_SETTINGS, id)
-		? later(id, row, label, NOT_SET, { ...saved(id), before: true, ...more })
-		: notRead(id, row, label, more);
+/** A setting the table writes comes back; one it only reads is saved and not set again yet; any other isn't read. */
+const look = (id: string, row: number, label: string, more?: More): Entry => {
+	if (Object.hasOwn(SETTINGS, id)) return back(id, row, label, { ...saved(id), ...more });
+	if (Object.hasOwn(READ_SETTINGS, id)) return later(id, row, label, NOT_SET, { ...saved(id), before: true, ...more });
+	return notRead(id, row, label, more);
+};
 
 type Counted = "stars" | "watchers" | "actionsArtifacts" | "deployKeys" | "pullRequests" | "releases" | "releaseAssets";
 const count =
@@ -276,10 +277,10 @@ export const INVENTORY: readonly Entry[] = [
 	back("people.teams", 53, "Team", { ...saved("teams") }),
 	look("people.invitations", 54, "Open invitation"),
 	hand("people.email-invitations", 55, "Invitation sent to an e-mail address", "GitHub's call takes only an account name, not an address.",
-		{ page: "settings/access" }),
+		{ page: "settings/access", kind: "people.invitations.email", find: ({ saved: names }) => names?.["people.invitations.email"]?.length }),
 	later("people.deploy-keys", 56, "Deploy key",
 		"This version doesn't restore them. Note down title, key and whether it may write, and add them again by hand.",
-		{ page: "settings/keys", find: deployKeys, before: true }),
+		{ page: "settings/keys", kind: "people.deploy-keys", find: deployKeys, before: true }),
 	back("people.webhooks", 57, "Webhook", { ...saved("webhooks") }),
 	hand("people.webhook-unaddressed", 57, "Webhook without a usable address", "This version can't create it again.",
 		{ page: "settings/hooks", ...saved("webhooks.unaddressed") }),
@@ -306,7 +307,7 @@ export const INVENTORY: readonly Entry[] = [
 	hand("rules.environment-unset", 67, "Part of an environment's protection", "GitHub or this version can't set it back.",
 		{ page: "settings/environments", repo: "plan", ...saved("environments.unset") }),
 	later("rules.environment-apps", 68, "App's rule on an environment", "This version reads the rule but doesn't add it yet.",
-		{ page: "settings/environments", ...saved("environments.apps") }),
+		{ page: "settings/environments", ...saved("rules.environment-apps") }),
 	hand("rules.admin-bypass", 69, "\"Administrators may bypass\" off", NO_CALL,
 		{ page: "settings/environments", ...saved("environments.bypass") }),
 	look("rules.environment-pins", 70, "Pinned environments", { find: noEnvironments }),
@@ -576,7 +577,12 @@ export function batchList(all: Sources[], how: How): { under: Blocks[]; common: 
 	const under = repos.map((repo) => ({
 		head: SHOWN.flatMap((name) =>
 			repo[name]
-				.filter(({ found, unsaid }) => unsaid !== undefined || (Array.isArray(found) && found.length > 0))
+				.filter(
+					({ entry, found, unsaid }) =>
+						unsaid !== undefined ||
+						(Array.isArray(found) && found.length > 0) ||
+						(entry.id === "code.refs" && typeof found === "number" && found > 0)
+				)
 				.map((line) => `- ${namesLine(line, name === "back" && how.counted === true)}`)
 		)
 	}));

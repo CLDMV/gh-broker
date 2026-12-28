@@ -328,10 +328,10 @@ describe("manual.md is built from the table", () => {
 		expect(lines.filter((line) => /bypass/.test(line) && line.includes("prod"))).toEqual([
 			'"Administrators may bypass" off prod — No call creates or sets these. (settings/environments)'
 		]);
-		expect(starting(lines, "App's rule on an environment ")).toEqual([
-			"App's rule on an environment prod (made_up) — This version reads the rule but doesn't add it yet. (settings/environments)"
+		expect(starting(lines, "Part of an environment's protection ")).toEqual([
+			"Part of an environment's protection prod (made_up) — GitHub or this version can't set it back. (settings/environments)",
+			expect.stringContaining("a required reviewer the snapshot has no id for")
 		]);
-		expect(starting(lines, "Part of an environment's protection ")).toHaveLength(1);
 		for (const label of [
 			"Dependabot alerts — ",
 			"Dependabot security updates — ",
@@ -416,8 +416,7 @@ describe("the saved settings' names", () => {
 			"webhooks.secret": ["12@hooks.example.com"],
 			"webhooks.unaddressed": ["13", "15"],
 			"environments.bypass": ["prod"],
-			"environments.apps": ["prod (made_up)"],
-			"environments.unset": ["prod (a required reviewer the snapshot has no id for)"]
+			"environments.unset": ["prod (made_up)", "prod (a required reviewer the snapshot has no id for)"]
 		});
 		expect(names).not.toHaveProperty("teams");
 		expect(() => savedNames(taken({ labels: {} }))).toThrow("cannot be read");

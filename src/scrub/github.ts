@@ -50,7 +50,7 @@ import {
 	type PackageLook,
 	type PackagesReader
 } from "../core/verbs/scrub/destruction.ts";
-import { savedSettings, settingReads, type Answer, type SettingWriter } from "../core/verbs/scrub/settings.ts";
+import { refsAnswer, savedSettings, settingReads, type Answer, type SettingWriter } from "../core/verbs/scrub/settings.ts";
 import { readSnapshot, issueRows, pullsIn, type PullState, type SnapshotRead } from "../core/verbs/scrub/snapshot.ts";
 import { holdingIssueCount, readHoldingMarker, writeHoldingMarker, type HoldingMarker } from "../core/verbs/scrub/holding-lock.ts";
 import type { LockReason } from "../core/verbs/scrub/lock-reason.ts";
@@ -129,6 +129,8 @@ export interface ScrubGithub extends SettingWriter {
 	readSnapshot(fullName: string, repoId: number, opts?: { light?: boolean }): Promise<SnapshotRead>;
 	/** The settings as {@link readSnapshot} saves them, read now. */
 	readSettings(fullName: string): Promise<Record<string, Answer>>;
+	/** The names of the branches and tags alone. */
+	readRefs(fullName: string): Promise<Answer>;
 	/** The issue count over EVERY issue (open and closed — a scrub that leaves closed
 	 * issues behind would destroy them), PRs excluded, and the lowest issue's number (a
 	 * transfer-out picks it). Throws on a failed or over-cap read. */
@@ -536,6 +538,10 @@ export function scrubGithub(
 			return opts?.light ? read : { ...read, settings: await readSettingsOf(fullName) };
 		},
 		readSettings: readSettingsOf,
+		readRefs: (fullName) => {
+			const at = split(fullName);
+			return refsAnswer(at, settingReads(octokit(), at, signal()));
+		},
 		allIssues: (fullName) => {
 			const { owner, repo } = split(fullName);
 			return allIssuesOf(octokit(), owner, repo, signal());

@@ -362,7 +362,8 @@ export const SCRUB_LIST: readonly ScrubEntry[] = [
 	{
 		action: "settings_diff",
 		budget: null,
-		description: "Compare the live settings with the snapshot: match or mismatch per kind, never values.",
+		description:
+			"Compare the live settings with the snapshot, never showing a value. `diff`: match or mismatch per kind the restore sets. `settings`: match, differs or unread for each other saved setting; unread means it couldn't be compared, not that it is equal. `hand`: the names of those that differ or are unread, to be checked and set by hand. `refs`: the old repo's branches and tags that the new one lacks, by name only; the commits aren't compared. Changes nothing on GitHub.",
 		args: { scrubToken }
 	},
 	{
@@ -531,7 +532,7 @@ export const SCRUB_LIST: readonly ScrubEntry[] = [
 		action: "finish",
 		budget: null,
 		description:
-			"Close the chain: refused unless every moved-out node is transferred back or rebuilt, no placeholder remains, every restore item is applied or waived, secret_access has run, and the onboarding run concluded success.",
+			"Close the chain: refused unless every moved-out node is transferred back or rebuilt, no placeholder remains, every restore item is applied or waived, secret_access has run, and the onboarding run concluded success. The answer starts with `refs` when branches or tags of the old repo are missing in the new one, or couldn't be compared: push those that weren't left out on purpose. It doesn't stop the finish. `settings` says what the last settings_diff found, or that none ran since the last restore.",
 		args: { scrubToken }
 	},
 	{

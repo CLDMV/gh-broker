@@ -154,7 +154,7 @@ import { archiveHolds } from "./store.ts";
 import { furtherSessionText } from "./session-text.ts";
 import { answerStatus } from "../core/verbs/scrub/rest.ts";
 import { batchList, comesBack, handLines, listBlocks, type Sources } from "./inventory.ts";
-import { compareSettings, refNames, refsLine, savedSettingNames } from "./saved-settings.ts";
+import { compareSettings, refNames, refsLine, savedSettingNames, type Mask } from "./saved-settings.ts";
 import { actionsOnRefusal, unreadWhy, waived, waiveRefusal, waiveWords, type RepoPrivacy } from "./settle.ts";
 
 export { restartedRecreate } from "./settle.ts";
@@ -244,7 +244,7 @@ import {
 	type Paused
 } from "./search.ts";
 import { wordFaults } from "./words.ts";
-import { savedList, takeWords, wordsInForce, type WordsFile } from "./words-store.ts";
+import { savedList, takeWords, wordMask, wordsInForce, type WordsFile } from "./words-store.ts";
 
 /** The issues one `abort` call goes past before it stops. */
 const ABORT_SKIPS = 10;
@@ -519,8 +519,10 @@ function notSetBack(environments: unknown): Array<{ environment: string; parts: 
 			parts.push({ key: "environments.bypass", said: "that admins can't bypass it", name: environment });
 		for (const said of otherRules(rules)) {
 			const rule = asRecord(JSON.parse(said));
-			const kind = String(asRecord(rule?.app)?.slug ?? rule?.type);
-			parts.push({ key: "environments.apps", said: `a protection rule ${said}`, name: `${environment} (${kind})` });
+			const app = asRecord(rule?.app)?.slug;
+			// An App's rule is listed from the settings, which read the rules themselves.
+			const key = app === undefined ? "environments.unset" : "environments.apps";
+			parts.push({ key, said: `a protection rule ${said}`, name: `${environment} (${String(app ?? rule?.type)})` });
 		}
 		const noId = "a required reviewer the snapshot has no id for";
 		for (const r of rules.flatMap((rule) => asRecords(rule.reviewers)))
@@ -556,14 +558,16 @@ function unaddressedHooks(snapshot: ChainSnapshot): Array<{ id: string; missing:
 		});
 }
 
-/** The names in the saved settings, by kind; `undefined` without a snapshot. A kind the snapshot lacks has no key, nor
- * have the names taken from it. Throws when a kind can't be read. */
-export function savedNames(snapshot: ChainSnapshot | null): Record<string, string[]> | undefined {
-	if (!snapshot) return undefined;
+/** What {@link Sources} takes from a snapshot: the names by kind and, of the settings, by id, why one gives none, and the
+ * number of branches and tags. Nothing without a snapshot. A kind the snapshot lacks has no key, nor have the names taken
+ * from it. Throws when a kind can't be read. */
+function savedSources(snapshot: ChainSnapshot | null, mask?: Mask): Pick<Sources, "saved" | "unsaid" | "refs"> {
+	if (!snapshot) return {};
 	const saved: Record<string, string[]> = {};
 	for (const [kind, value] of Object.entries(snapshot.kinds))
 		if (kind !== "actions" && value !== undefined) saved[kind] = restoreItemsOf(kind, value);
-	Object.assign(saved, savedSettingNames(snapshot.settings ?? {}).names);
+	const { names, ...settings } = savedSettingNames(snapshot.settings ?? {}, mask);
+	Object.assign(saved, names);
 	const { webhooks, environments } = snapshot.kinds;
 	if (webhooks !== undefined) {
 		saved["webhooks.secret"] = restoreItemsOf("webhooks", snapshotRows("webhooks", webhooks).filter(hasSecret));
@@ -571,11 +575,14 @@ export function savedNames(snapshot: ChainSnapshot | null): Record<string, strin
 	}
 	if (environments !== undefined) {
 		const parts = notSetBack(environments).flatMap((e) => e.parts);
-		for (const key of ["environments.bypass", "environments.apps", "environments.unset"] as const)
+		for (const key of ["environments.bypass", "environments.unset"] as const)
 			saved[key] = [...new Set(parts.filter((part) => part.key === key).map((part) => part.name))];
 	}
-	return saved;
+	return { saved, ...settings };
 }
+
+/** The names of {@link savedSources}; `undefined` without a snapshot. */
+export const savedNames = (snapshot: ChainSnapshot | null): Record<string, string[]> | undefined => savedSources(snapshot).saved;
 
 /** The saved settings' names as an approval keeps them, or why they can't be read; empty before the first snapshot. */
 function readNames(chain: ChainRecord | undefined): { list: string[] } | { why: string } {
@@ -596,20 +603,12 @@ const listNow = (chain: ChainRecord | undefined): string[] | undefined => {
 	return "list" in read ? read.list : undefined;
 };
 
-/** What the saved settings say besides names, as {@link Sources} takes it. */
-function unnamed(snapshot: ChainSnapshot | null): Pick<Sources, "unsaid" | "refs"> {
-	const { names: _, ...rest } = savedSettingNames(snapshot?.settings ?? {});
-	return rest;
-}
-
 /** What the list of one repo's approval is made of; `chain` is given for a delete, which takes what it holds. */
 function listSources(set: DestructionSet, isPrivate: boolean | undefined, chain?: ChainRecord): Sources {
-	const saved = chain && savedNames(chain.snapshot);
 	return {
 		set,
 		private: isPrivate,
-		...(saved ? { saved } : {}),
-		...(chain ? unnamed(chain.snapshot) : {}),
+		...(chain ? savedSources(chain.snapshot) : {}),
 		...(chain ? { issues: Object.keys(chain.movedOut).length } : {})
 	};
 }
@@ -618,15 +617,15 @@ const NPM_LINE = "the repo has npm provenance — check the npm Trusted Publishe
 
 /** The lines of the table for a snapshot's manual.md, without what `set` says there is none of. Never throws over a kind that can't be read: the lines then stand
  * without names. */
-function tableLines(snapshot: ChainSnapshot, set: DestructionSet | undefined): string[] {
-	let saved: Record<string, string[]> | undefined;
-	let rest: Pick<Sources, "unsaid" | "refs"> = {};
+function tableLines(snapshot: ChainSnapshot, set: DestructionSet | undefined, mask: Mask): string[] {
+	let sources: Pick<Sources, "saved" | "unsaid" | "refs">;
 	try {
-		saved = savedNames(snapshot);
-		rest = unnamed(snapshot);
+		sources = savedSources(snapshot, mask);
 	} catch {
-		saved = undefined;
+		// A kind that can't be read: the lines stand without names.
+		sources = {};
 	}
+	const { saved, ...rest } = sources;
 	const isPrivate = asRecord(snapshot.kinds.meta)?.private;
 	return handLines({
 		...(set ? { set } : {}),
@@ -802,11 +801,19 @@ function finishedLine(chain: ChainRecord): string {
 	const compared = chain.settingsDiff;
 	const when = compared ? `${compared.at.slice(11, 16)} UTC on ${compared.at.slice(0, 10)}` : "";
 	const unread = compared?.unread?.length ? ` Couldn't compare: ${compared.unread.join(", ")}. Check them by hand.` : "";
+	// Without the field, nobody compared the settings the restore doesn't set.
+	const others = compared && compared.unread === undefined ? "the other saved settings were not compared." : "";
+	const equal = others
+		? `no difference found in what the restore sets; ${others}`
+		: unread
+			? `no difference found.${unread}`
+			: "all equal.";
+	const beside = others ? ` ${others.charAt(0).toUpperCase()}${others.slice(1)}` : unread;
 	const said = !compared
 		? "Settings were not compared with the snapshot since the last restore."
 		: compared.differs.length === 0
-			? `Settings compared at ${when}: ${unread ? `no difference found.${unread}` : "all equal."}`
-			: `Settings compared at ${when}: ${compared.differs.join(", ")} differ from the snapshot. Check them by hand.${unread}`;
+			? `Settings compared at ${when}: ${equal}`
+			: `Settings compared at ${when}: ${compared.differs.join(", ")} differ from the snapshot. Check them by hand.${beside}`;
 	// Where root gave environments up, the repo stays private: nobody is told to make it public.
 	const wasPublic = asRecord(chain.snapshot?.kinds.meta)?.private === false && givenUpItems(chain).length === 0;
 	return `finished. ${said}${wasPublic ? ` The repo was public. If it is still private, make it public by hand: https://github.com/${chain.oldName}/settings` : ""}`;
@@ -5244,7 +5251,9 @@ export class ScrubService implements ScrubVerbs {
 
 	/** At a delete's reserve the repo is read anew: what manual.md left out at the open and is there now is added. */
 	private queueTable(scrubId: string, chain: ChainRecord, set: DestructionSet): void {
-		if (chain.snapshot) for (const line of tableLines(chain.snapshot, set)) this.manualLine(scrubId, chain.oldName, line, true);
+		if (chain.snapshot)
+			for (const line of tableLines(chain.snapshot, set, wordMask(this.store.path, scrubId, chain)))
+				this.manualLine(scrubId, chain.oldName, line, true);
 	}
 
 	/** A further session's text and facts, for its reserve and for the open that uses it. */
@@ -6427,16 +6436,16 @@ export class ScrubService implements ScrubVerbs {
 		const customRoles = this.customRolesLine(snapshot);
 		// Once each: a later snapshot would write them again.
 		if (customRoles) this.manualLine(scrubId, chain.oldName, customRoles, true);
-		for (const line of this.manualItemsLines(snapshot, chain.npmProvenance === true, chain))
+		for (const line of this.manualItemsLines(scrubId, snapshot, chain.npmProvenance === true, chain))
 			this.manualLine(scrubId, chain.oldName, line, true);
 		return snapshot;
 	}
 
 	/** The manual.md items the restore never performs (design §4c, Manual): written when
 	 * the snapshot is taken, so the human checklist exists from the start. */
-	private manualItemsLines(snapshot: ChainSnapshot, npmProvenance: boolean, chain: ChainRecord): string[] {
+	private manualItemsLines(scrubId: string, snapshot: ChainSnapshot, npmProvenance: boolean, chain: ChainRecord): string[] {
 		const hooks = isRecordArray(snapshot.kinds.webhooks) ? snapshot.kinds.webhooks.filter(hasSecret).length : 0;
-		const lines = tableLines(snapshot, chain?.destructionSet ?? undefined);
+		const lines = tableLines(snapshot, chain?.destructionSet ?? undefined, wordMask(this.store.path, scrubId, chain));
 		if (hooks > 0)
 			lines.push(`the snapshot holds ${hooks} webhook(s) — they are recreated inactive; turn each on by hand when its secret is back`);
 		if (npmProvenance) lines.push(NPM_LINE);
@@ -10429,7 +10438,12 @@ export class ScrubService implements ScrubVerbs {
 		// Branches and tags that are missing are said, never a stop: a scrub can leave some out on purpose. A read that
 		// fails is said as such.
 		const old = refNames(chain.snapshot?.settings);
-		const now = old?.length ? await this.gh.readSettings(chain.oldName).then(refNames, () => undefined) : undefined;
+		const now = old?.length
+			? await this.gh.readRefs(chain.oldName).then(
+					(answer) => refNames({ "code.refs": answer }),
+					() => undefined
+				)
+			: undefined;
 		const refs = refsLine(old, now);
 		// Last of the checks, as it writes to GitHub.
 		const locks = await this.payLocks(scope, { rebuilt: true });

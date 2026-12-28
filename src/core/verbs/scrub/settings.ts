@@ -438,8 +438,9 @@ export const READ_SETTINGS = {
 				login: row.invitee === null ? null : pick(row.invitee, { login: "string" }).login,
 				...pick(row, { permissions: "string" }, { expired: "boolean" })
 			})),
+		// An invitation to an e-mail address has no login: it is counted apart, as nothing can send it again.
 		items: (value: unknown) =>
-			snapshotRows("people.invitations", value).map((row) => (typeof row.login === "string" ? row.login : "an e-mail address"))
+			snapshotRows("people.invitations", value).flatMap((row) => (typeof row.login === "string" ? [row.login] : []))
 	},
 	"people.deploy-keys": {
 		...each(
@@ -448,7 +449,11 @@ export const READ_SETTINGS = {
 			{ title: "string", key: "string", read_only: "boolean" },
 			{ enabled: "boolean" }
 		),
-		items: rowNames("people.deploy-keys", "title")
+		items: (value: unknown) =>
+			snapshotRows("people.deploy-keys", value).map(({ title }, index) => {
+				if (typeof title !== "string") throw new Error("the snapshot's people.deploy-keys cannot be read");
+				return title || `key ${index + 1}, without a title`;
+			})
 	},
 	"actions.token": one("Administration", "GET /repos/{owner}/{repo}/actions/permissions/workflow", {
 		default_workflow_permissions: "string",
@@ -544,6 +549,10 @@ export const READ_SETTINGS = {
 	},
 	"rules.environment-apps": {
 		needs: "Actions",
+		items: (value: unknown) =>
+			snapshotRows("rules.environment-apps", value, "environment").flatMap(({ environment, apps }) =>
+				snapshotRows("rules.environment-apps", apps, "slug").map(({ slug }) => `${String(environment)} (${String(slug)})`)
+			),
 		read: async (at, reads) => {
 			const spec = { key: "environments", id: (row: Row) => row.name };
 			const listed: Row[] = [];
@@ -674,9 +683,12 @@ const REF_NAMES: ReadSetting = {
 	read: async (at, reads) => branchesAndTags(await readRefs(at, reads)).map(({ ref }) => ref)
 };
 
+/** The names of the branches and tags alone, as {@link savedSettings} has them under `code.refs`. */
+export const refsAnswer = (at: At, reads: SettingReads): Promise<Answer> => answerOf("code.refs", REF_NAMES, at, reads);
+
 /** Everything a snapshot saves to compare: {@link readSettings} and, as `code.refs`, the names of branches and tags. */
 export async function savedSettings(at: At, reads: SettingReads): Promise<Record<string, Answer>> {
 	const answers = await readSettings(at, reads);
-	answers["code.refs"] = await answerOf("code.refs", REF_NAMES, at, reads);
+	answers["code.refs"] = await refsAnswer(at, reads);
 	return answers;
 }

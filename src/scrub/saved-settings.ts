@@ -45,29 +45,29 @@ function form(v: unknown, ordered = false): string {
 	return `{${fields.map((key) => `${JSON.stringify(key)}:${form(v[key], ORDERED.has(key))}`).join(",")}}`;
 }
 
-const REQUIRED = new Map(Object.entries<ReadSetting>(READ_SETTINGS).map(([id, entry]) => [id, entry.required ?? []]));
+const ENTRIES = new Map(Object.entries<ReadSetting>(READ_SETTINGS));
 
 /** GitHub didn't say: an answer of nothing, or one without a field the table requires. */
 function leftOut(id: string, answer: Answer): boolean {
 	if (!("value" in answer) || !isRecord(answer.value) || Array.isArray(answer.value)) return false;
 	const fields = answer.value;
-	return Object.keys(fields).length === 0 || (REQUIRED.get(id) ?? []).some((field) => fields[field] === undefined);
+	return Object.keys(fields).length === 0 || (ENTRIES.get(id)?.required ?? []).some((field) => fields[field] === undefined);
 }
 
 /** A setting that doesn't count as read. */
 const notRead = (id: string, answer: Answer): boolean => "unread" in answer || leftOut(id, answer);
 
-const ENTRIES = new Map(Object.entries<ReadSetting>(READ_SETTINGS));
+/** How a saved name is written where it enters a text: itself, or `instead`. */
+export type Mask = (name: string, instead: string) => string;
 
 /**
  * What a list says of the saved settings: the names each holds (`[]`: there is none), why one gives none, and the number
  * of branches and tags, whose names no list shows. Throws when a saved value can't be read.
  */
-export function savedSettingNames(saved: SavedSettings): {
-	names: Record<string, string[]>;
-	unsaid: Record<string, string>;
-	refs?: number;
-} {
+export function savedSettingNames(
+	saved: SavedSettings,
+	mask: Mask = (name) => name
+): { names: Record<string, string[]>; unsaid: Record<string, string>; refs?: number } {
 	const names: Record<string, string[]> = {};
 	const unsaid: Record<string, string> = {};
 	let refs: number | undefined;
@@ -80,10 +80,16 @@ export function savedSettingNames(saved: SavedSettings): {
 			refs = answer.value.length;
 		} else {
 			const items = ENTRIES.get(id)?.items;
-			if (answer.value === null || (items && Array.isArray(answer.value) && answer.value.length === 0)) names[id] = [];
-			else if (items) names[id] = items(answer.value);
+			if (answer.value === null) names[id] = [];
+			else if (items) names[id] = items(answer.value).map((name, index) => mask(name, `${labelOf(id)} entry ${index + 1}`));
+			if (id === "people.invitations" && Array.isArray(answer.value))
+				names["people.invitations.email"] = answer.value
+					.filter((row: unknown) => isRecord(row) && row.login === null)
+					.map((_row, index) => String(index + 1));
 		}
 	}
+	const invited = unsaid["people.invitations"];
+	if (invited !== undefined) unsaid["people.email-invitations"] = invited;
 	return { names, unsaid, ...(refs === undefined ? {} : { refs }) };
 }
 
@@ -111,9 +117,29 @@ export function settingsChanged(saved: SavedSettings, now: SavedSettings): strin
 	return changed.length === 0 ? undefined : `these settings changed since the snapshot: ${changed.map(labelOf).join(", ")}`;
 }
 
+/** Why a setting GitHub has for only one of the two repos can't be compared, `undefined` when both sides say alike. */
+function oneSided(id: string, saved: Answer, now: Answer): string | undefined {
+	const was = "unavailable" in saved ? saved.unavailable : undefined;
+	const is = "unavailable" in now ? now.unavailable : undefined;
+	if (was === is) return undefined;
+	if (was !== "visibility" && is !== "visibility") return "the plan has it for only one of the two repos";
+	// What only public repos have is gone from a private one, and the other way round.
+	const only = ENTRIES.get(id)?.only;
+	const stillPrivate = only === "public" ? is === "visibility" : was === "visibility";
+	return stillPrivate ? "the new repo is still private" : "the new repo is public";
+}
+
+/** Why one setting can't be compared: `""` without a reason to give, `undefined` when it can. */
+function notCompared(id: string, saved: Answer | undefined, now: Answer | undefined): string | undefined {
+	if (!saved || !now || notRead(id, saved) || notRead(id, now)) return "";
+	// A preview picture gets a new address with every upload, so two can't be told apart.
+	if (id === "repo.social-preview" && [saved, now].some((answer) => "value" in answer && isRecord(answer.value))) return "look at it";
+	return oneSided(id, saved, now);
+}
+
 /**
- * Each saved setting against the new repo's, and the names of those that differ or couldn't be compared. One that
- * either side didn't read is never a match. Branches and tags are {@link refsLine}'s.
+ * Each setting of either side against the other, and the names of those that differ or couldn't be compared. What isn't
+ * compared is never a match. Branches and tags are {@link refsLine}'s.
  */
 export function compareSettings(
 	saved: SavedSettings,
@@ -121,14 +147,20 @@ export function compareSettings(
 ): { read: Record<string, "match" | "differs" | "unread">; differs: string[]; unread: string[] } {
 	const changed = new Set(changedIds(saved, now));
 	const read: Record<string, "match" | "differs" | "unread"> = {};
-	for (const [id, answer] of Object.entries(saved)) {
+	const differs: string[] = [];
+	const unread: string[] = [];
+	for (const id of new Set([...Object.keys(saved), ...Object.keys(now)])) {
 		if (id === "code.refs") continue;
-		const current = now[id];
-		if (!current || notRead(id, answer) || notRead(id, current)) read[id] = "unread";
-		else read[id] = changed.has(id) ? "differs" : "match";
+		const why = notCompared(id, saved[id], now[id]);
+		if (why !== undefined) {
+			read[id] = "unread";
+			unread.push(why === "" ? labelOf(id) : `${labelOf(id)} (${why})`);
+		} else if (changed.has(id)) {
+			read[id] = "differs";
+			differs.push(labelOf(id));
+		} else read[id] = "match";
 	}
-	const labels = (state: string): string[] => Object.keys(read).flatMap((id) => (read[id] === state ? [labelOf(id)] : []));
-	return { read, differs: labels("differs"), unread: labels("unread") };
+	return { read, differs, unread };
 }
 
 /** The names of the branches and tags the settings hold; `undefined`: there is no list. */

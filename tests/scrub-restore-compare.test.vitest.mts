@@ -223,10 +223,10 @@ const AT = "2026-12-01T14:05:00.000Z";
 
 describe("what finish says", () => {
 	it.each([
-		["an equal comparison", { at: AT, differs: [] }, "finished. Settings compared at 14:05 UTC on 2026-12-01: all equal."],
+		["an equal comparison", { at: AT, differs: [], unread: [] }, "finished. Settings compared at 14:05 UTC on 2026-12-01: all equal."],
 		[
 			"one with differences",
-			{ at: AT, differs: ["labels", "webhooks"] },
+			{ at: AT, differs: ["labels", "webhooks"], unread: [] },
 			"finished. Settings compared at 14:05 UTC on 2026-12-01: labels, webhooks differ from the snapshot. Check them by hand."
 		],
 		["no comparison", null, "finished. Settings were not compared with the snapshot since the last restore."]

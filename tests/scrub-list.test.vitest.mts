@@ -167,7 +167,6 @@ describe("the list in a delete's approval", () => {
 			"- A move keeps it. An older text with the removed thing can still show there: Edit history of moved issues",
 			"- No call creates or sets these: Own discussion categories, if any; Pinned discussions, if any; Copilot coding agent settings",
 			"- GitHub may delete them with the repo or leave them without a link to it. The approval names each one after 'Packages found': Packages",
-			"- GitHub's call takes only an account name, not an address: Invitation sent to an e-mail address — https://github.com/example-org/repo/settings/access",
 			"- GitHub shows only `********`. The webhook stays switched off until it is entered and you switch it on: Secret of a webhook (1@example.com) — https://github.com/example-org/repo/settings/hooks",
 			"- GitHub doesn't say whether this repo is one of them: An App limited to chosen repos",
 			"- Only their owners can see and change them: Other people's tokens limited to this repo",
@@ -195,7 +194,7 @@ describe("the list in a delete's approval", () => {
 			"- Variable of the repo: REGION",
 			"- Environment: prod",
 			"- Name and owner; Description, homepage, template switch and sign-off switch; Which features are on; Merge settings and default merge messages; Default branch; Issues: 1; Issue numbers; Labels and milestone of a moved issue; Locked issues; Reactions on moved issues; Variables of environments; Organization secrets and variables for Actions and Dependabot shared with the repo; Actions on or off, and allowed actions",
-			"CHECKED, AND THERE IS NONE: Topics; Custom property; Automatic link; Branches, tags and commits; Tags of immutable releases; Numbers of pull requests; Texts, comments and reviews of pull requests; Edit history of pull requests; Reactions on pull requests; Timeline of pull requests; Open invitation; Webhook without a usable address; Part of an environment's protection; App's rule on an environment; \"Administrators may bypass\" off; Ruleset; Branch protection; Actions policy; Workflow that was switched off; Archived mark; SHA-256 format",
+			"CHECKED, AND THERE IS NONE: Topics; Custom property; Automatic link; Branches, tags and commits; Tags of immutable releases; Numbers of pull requests; Texts, comments and reviews of pull requests; Edit history of pull requests; Reactions on pull requests; Timeline of pull requests; Open invitation; Invitation sent to an e-mail address; Webhook without a usable address; Part of an environment's protection; App's rule on an environment; \"Administrators may bypass\" off; Ruleset; Branch protection; Actions policy; Workflow that was switched off; Archived mark; SHA-256 format",
 			"ONLY IN PUBLIC REPOS, so not here: Interaction limit; Limit on open pull requests; Public forks; Approval for forks; Private vulnerability reports",
 			"END OF LIST"
 		]);
