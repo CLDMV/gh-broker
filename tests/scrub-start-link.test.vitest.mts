@@ -130,7 +130,7 @@ async function reserved(w: ReturnType<typeof world>) {
 			{ user: "repo", connection: "c1a2b3c4d5e6f7a8" }
 		)
 		.then((o) => o.result)) as { detail: { reservation: { id: string } } };
-	return { action: "session_open", reservationId: made.detail.reservation.id, session: "sess-1", scrubToken: "tok-1" };
+	return { action: "session_open", reservationId: made.detail.reservation.id, session: "sess-1", scrubToken: "tok-1", otp: "000000" };
 }
 
 describe("a pending reservation while the state is locked", () => {
@@ -145,6 +145,6 @@ describe("a pending reservation while the state is locked", () => {
 		);
 		expect(readScrubFile(w.statePath).state.reservation?.id).toBe(open.reservationId);
 		rmSync(`${w.statePath}.lock`);
-		await expect(call(wiring, open)).rejects.toThrow(/one-time code/);
+		await expect(call(wiring, open)).rejects.toThrow(/was not accepted/);
 	});
 });

@@ -418,7 +418,13 @@ export const SCRUB_LIST: readonly ScrubEntry[] = [
 		budget: "placeholders",
 		description:
 			"Create a placeholder issue so a PR's number isn't reused: only when nextNumber has no moved-out node, and never past the highest number the chain must preserve. Takes no title: the broker writes it. On a pull request's number send kind \"pull\": it makes a closed notice issue that stays, or closes one that is still open.",
-		args: { kind: optional(oneOf(["pull"], "for a number that was a pull request's")), scrubToken }
+		args: {
+			kind: optional({
+				...oneOf(["pull"], "for a number that was a pull request's"),
+				fault: (_value, name) => `"${name}" is "pull" or left out`
+			}),
+			scrubToken
+		}
 	},
 	{
 		action: "placeholder_delete",
