@@ -35,6 +35,11 @@ const BACK: Records = {
 function setup(over: Partial<ChainRecord> = {}) {
 	const seen = new Map<string, Seen>();
 	const gh = {
+		identity: vi.fn(async (): Promise<{ id: number; fullName: string; private: boolean } | undefined> => ({
+			id: 42,
+			fullName: "example-org/repo",
+			private: true
+		})),
 		issueHistories: vi.fn(async (ids: string[]) => ({
 			issues: new Map(ids.map((id) => [id, seen.get(id)?.is ?? history(id, seen.get(id) ?? {})] as const))
 		})),
@@ -208,6 +213,16 @@ describe("a landed issue whose node isn't on record", () => {
 		await expect(t.act("finish")).rejects.toThrow("Not searched since they came back: #1 (now #7).");
 	});
 
+	it("keeps naming it when a later lookup fails", async () => {
+		const t = setup(lost);
+		t.gh.issueNode.mockRejectedValueOnce(failure(404)).mockRejectedValue(failure(502));
+		await t.list();
+		await t.act("issue_search");
+		const named = [{ issue: 1, why: "GitHub shows no issue there" }];
+		await expect(t.act("issue_search")).resolves.toMatchObject({ notSearched: [], unreadable: named });
+		await expect(t.act("finish")).resolves.toMatchObject({ phase: "finished", search: { unreadable: named } });
+	});
+
 	it("stops looking after a minute, and goes on at the next call", async () => {
 		const movedOut = Object.fromEntries([1, 2, 3].map((n) => [`n${n}`, { ...moved, originalNumber: n, landedNumber: n }]));
 		const t = setup({ movedOut, rebuilt: {} });
@@ -220,6 +235,38 @@ describe("a landed issue whose node isn't on record", () => {
 		expect(got).toMatchObject({ searched: 2, notSearched: [3] });
 		expect(got.text).toContain("The lookup stopped after a minute. Call issue_search again.");
 		await expect(t.act("issue_search")).resolves.toMatchObject({ searched: 3 });
+	});
+});
+
+describe("a recreated repo the broker doesn't see at its name", () => {
+	const unknown = { originalNumber: 2, resolution: "transferred-back" as const, landedNumber: 2, createdAt: iso(T0) };
+
+	it.each([
+		["isn't visible", undefined],
+		["is another one", { id: 99, fullName: "example-org/repo", private: true }]
+	])("is not searched when it %s, and nothing found is replaced", async (_name, live) => {
+		const t = setup({ movedOut: { n1: BACK.n1!, n2: unknown }, rebuilt: {} });
+		t.gh.issueNode.mockRejectedValue(new Error("no answer"));
+		await t.list();
+		t.seen.set("new-1", { text: WORD });
+		await t.act("issue_search");
+		const before = t.record().search;
+		expect(before).toHaveProperty("1.result");
+		t.clock.t += MINUTE;
+		t.gh.identity.mockResolvedValue(live);
+		t.gh.issueNode.mockRejectedValue(Object.assign(new Error("no"), { status: 404 }));
+		t.seen.set("new-1", { is: { is: "missing" } });
+		await expect(t.act("issue_search")).rejects.toThrow(/is not the chain's recorded new id 42/);
+		expect(t.record().search).toEqual(before);
+	});
+
+	it("is not finished when it isn't visible, with everything searched before", async () => {
+		const t = setup();
+		await t.list();
+		await t.act("issue_search");
+		t.gh.identity.mockResolvedValue(undefined);
+		await expect(t.act("finish")).rejects.toThrow(/is not the chain's recorded new id 42/);
+		expect(t.record().phase).toBe("actions-on");
 	});
 });
 
