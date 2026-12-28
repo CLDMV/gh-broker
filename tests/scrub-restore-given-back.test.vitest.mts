@@ -13,13 +13,11 @@
  *
  */
 
-/**
-
 /** A restore that gives its operation back says whether that worked (#397, #401). */
 
 import { describe, it, expect, vi, beforeEach, afterEach, afterAll } from "vitest";
 import type { ScrubGithub } from "../src/scrub/github.ts";
-import { actionArgs, chain, cleanRestoreDirs, restoreHarness, scrubFixture } from "./helpers/scrub-restore-harness.mts";
+import { actionArgs, chain, cleanRestoreDirs, iso, restoreHarness, scrubFixture, T0 } from "./helpers/scrub-restore-harness.mts";
 
 beforeEach(() => {
 	vi.spyOn(console, "log").mockImplementation(() => {});
@@ -30,8 +28,12 @@ afterEach(() => {
 });
 afterAll(() => cleanRestoreDirs());
 
-const built = (gh: Record<string, unknown>) => restoreHarness(scrubFixture([chain()]), gh as Partial<ScrubGithub>);
-const restore = (h: ReturnType<typeof built>, kind: string) => h.call(actionArgs({ action: "settings_restore", kinds: [kind] }));
+type Harness = ReturnType<typeof restoreHarness>;
+/** Variables wait for a finished onboarding run; the harness reports this one as successful. */
+const onboarding = { workflow: "org-onboarding.yml", repo: "org/tools", runId: 5, bound: true, dispatchedAt: iso(T0) };
+const built = (gh: Record<string, unknown>): Harness =>
+	restoreHarness(scrubFixture([{ ...chain(), onboarding }]), gh as Partial<ScrubGithub>);
+const restore = (h: Harness, kind: string) => h.call(actionArgs({ action: "settings_restore", kinds: [kind] }));
 
 describe("a restore that gives its operation back", () => {
 	it("says so in its answer when nothing could be read", async () => {
@@ -41,7 +43,7 @@ describe("a restore that gives its operation back", () => {
 	});
 
 	it("says after a refusal that the operation could not be given back", async () => {
-		const h = built({
+		const h: Harness = built({
 			defaultBranch: vi.fn(async () => {
 				const state = h.readState();
 				state.scrubs["scrub-1"]!.chains[0]!.sessions = [];
