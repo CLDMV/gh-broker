@@ -370,7 +370,8 @@ const OPEN_ENTRIES: Record<string, Entry> = {
 /** The first pattern that fits names the refusal. */
 const CODES: Array<[string, RegExp]> = [
 	["package", /the last check refuses/],
-	["changed", /changed while this call ran/],
+	["changed", /changed while this call ran|vanished while the reserve ran/],
+	["earlier", /that an earlier scrub of it sent/],
 	["unsaid", /approval didn't say/],
 	["grant", /no longer live|is not live/],
 	["held", /ready item in/],
@@ -383,7 +384,7 @@ const CODES: Array<[string, RegExp]> = [
 	["nochain", /no chain of (this )?scrub/],
 	["halted", /is halted:/],
 	["onechain", /already has an unfinished scrub chain/],
-	["pc", /attempted create|PC window|create is attempted|PC halt|\(PC\)/],
+	["pc", /attempted create|PC window|create is attempted|PC halt|\(PC\)|PC-halted/],
 	["session", /no live session|was closed|closed or ran out/],
 	["nosnapshot", /has no snapshot/],
 	["oldsnapshot", /taken by an older version/],
@@ -630,6 +631,45 @@ describe("rows that hide each other", () => {
 		},
 		120_000
 	);
+});
+
+/** A PC-labelled halt on a chain of the scrub that no item of the call names. */
+const elsewhere: Stop = {
+	fault: (h) =>
+		write(h, (s) => {
+			const halt = { at: iso(T0), reason: "a halt", kind: "foreign", label: "create-unproven" };
+			s.scrubs["scrub-1"].chains.push(chainFixture({ oldId: 12, oldName: "example-org/other", nonce: "nonce-12", movedOut: {}, halt }));
+		})
+};
+/** A delete that an earlier scrub of the repo sent, with no answer. */
+const sentEarlier: Stop = { fault: (h) => chainIs(h, (c) => (c.deleteSent = [iso(T0 - 2 * 86_400_000)])) };
+
+describe("stops that only one state shows", () => {
+	/** One entry's cell, with `extra` as rows of its own. */
+	const shown = async (entry: Entry, extra: Record<string, Stop>, names: string[]): Promise<string> => {
+		Object.assign(DELETE_STOPS, extra);
+		try {
+			return await cell(false, entry, names);
+		} finally {
+			for (const name of Object.keys(extra)) delete DELETE_STOPS[name];
+		}
+	};
+
+	it.each([
+		["BR", "pc"],
+		["A", "pc/v"]
+	] as const)("a PC halt on another chain of the scrub, at %s", async (column, want) => {
+		expect(await shown(DELETE_ENTRIES[column]!, { elsewhere }, ["elsewhere"])).toBe(want);
+	});
+
+	it("a repo gone after an earlier scrub's delete, at R", async () => {
+		expect(await shown(DELETE_ENTRIES["R"]!, { sentEarlier }, ["gone", "sentEarlier"])).toBe("earlier");
+	});
+
+	it("a chain that took the place of the one the reserve started on, while it reads", async () => {
+		const reading: Entry = { ...DELETE_ENTRIES["R"]!, arm: lockAfter("destructionSet") };
+		expect(await shown(reading, {}, ["replaced"])).toBe("changed");
+	});
 });
 
 describe("the refusals' texts", () => {
