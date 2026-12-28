@@ -91,8 +91,7 @@ const added = <T>(before: T[] | undefined, after: T[] | undefined): T[] => (afte
 const NAMED = 10;
 
 const UNSAID: Partial<Record<keyof Said, (approved: Partial<Said>, now: Partial<Said>) => string>> = {
-	abort: (approved) =>
-		approved.abort?.length === 0 ? "that the repo is public" : "what abort can still do for this public repo as it is now",
+	abort: () => "what abort can still do for this public repo as it is now",
 	npm: (approved, now) =>
 		added(approved.npm, now.npm).includes("attested")
 			? "that the root package has npm provenance"
@@ -129,6 +128,8 @@ export function unsaid(approved: Approved, now: Partial<Said>): Refusal | undefi
 		const text = `The scrub has moved on since the approval was asked for${count}. If a session is running, let it stop first, then reserve again.`;
 		return refusal(still, text);
 	}
+	if (changed === "abort" && said.abort?.length === 0)
+		return refusal(still, "The repo is public now, and the approval didn't say what making it private costs. Reserve again.");
 	const [, what] = Object.entries(UNSAID).find(([line]) => line === changed) ?? [];
 	const text = `The approval didn't say ${what ? what(said, now) : `what holds now for "${changed}"`}. ${READ_AGAIN}`;
 	return refusal(still, text);

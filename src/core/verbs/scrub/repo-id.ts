@@ -87,6 +87,11 @@ function refuseStops(fullName: string, { set, step, chain, accepted }: StopsRead
 export function refuseRepoKind(identity: RepoIdentity, read?: StopsRead): string | undefined {
 	const { fullName, ownerType, hasIssues } = identity;
 	if (read) return refuseStops(fullName, read);
+	// A scrub keeps the original private, and only a fork that reads as private already can be that.
+	if (identity.fork && identity.private !== true)
+		return identity.private === false
+			? `${fullName}: GitHub can't make a public fork private, and a scrub keeps the repo private from its start until you make it public again. Take it out of its fork network first (bottom of https://github.com/${fullName}/settings), then reserve again.`
+			: `GitHub doesn't say whether ${fullName}, a fork, is public or private.`;
 	if (ownerType === "User") return `${fullName} belongs to a personal account. Scrub can only recreate a repo in an organization.`;
 	if (hasIssues === false)
 		return `Issues is turned off in ${fullName}. Old issues may still exist, and the delete would destroy them unseen. Turn Issues on, look at what shows up, and reserve again: https://github.com/${fullName}/settings.`;

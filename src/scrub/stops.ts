@@ -312,7 +312,7 @@ export const STOPS = {
 	extra: row(holdingExtra, "reserve", "draw", "send save"),
 	highest: row(numberGrew, "send"),
 	unshown: row(unshown, "reserve", "batch reserve", "draw"),
-	repoKind: row(refuseRepoKind, "reserve", "batch reserve", "open reserve"),
+	repoKind: row(refuseRepoKind, "reserve", "batch reserve", "open reserve", "session_open lock", "draw"),
 	setGrew: row(setRefusal, "batch approve", "repo_delete", "draw", "session_open lock"),
 	newPackages: row(newPackages, "send"),
 	pulls: row(pullListRefusal, "repo_delete", "draw"),

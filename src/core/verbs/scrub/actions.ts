@@ -157,7 +157,7 @@ export const SCRUB_LIST: readonly ScrubEntry[] = [
 			unread: optional(
 				listOf(
 					text(),
-					'kind "delete": settings GitHub won\'t tell the broker, by the id the refusal gives. Before you name one, ask the owner in the chat to look at its page, and note down what is there. A batch lists them per item.',
+					'kind "open" on a public repo: "rules.branch-protection" when it can\'t be read. kind "delete": settings GitHub won\'t tell the broker, by the id the refusal gives. Before you name one, ask the owner in the chat to look at its page, and note down what is there. A batch lists them per item.',
 					{ empty: true }
 				)
 			),
@@ -180,7 +180,7 @@ export const SCRUB_LIST: readonly ScrubEntry[] = [
 						owner: repoOwner("the repo owner"),
 						repo: repoName("the repo name"),
 						accept: optional(losses('as "accept" above')),
-						unread: optional(listOf(text(), 'step "delete": as "unread" above', { empty: true })),
+						unread: optional(listOf(text(), 'steps "open" and "delete": as "unread" above', { empty: true })),
 						budgets: optional(budgetsOf('step "open": one non-negative integer per budget name, their sum ≤ maxOps', () => SCRUB_BUDGETS)),
 						pulls: optional(
 							mapOf(wholeNumber(undefined, { min: 0 }), 'step "delete": { saved: n } when the repo has pull requests', { keys: ["saved"] })
@@ -200,7 +200,7 @@ export const SCRUB_LIST: readonly ScrubEntry[] = [
 		choose: {
 			by: "kind",
 			cases: {
-				open: { takes: ["owner", "repo", "scrubId", "budgets"], may: ["continuation", "accept"] },
+				open: { takes: ["owner", "repo", "scrubId", "budgets"], may: ["continuation", "accept", "unread"] },
 				delete: { takes: ["owner", "repo"], may: ["accept", "pulls", "unread"] },
 				npm_ack: { takes: ["owner", "repo", "packages"] },
 				batch: {
@@ -214,7 +214,7 @@ export const SCRUB_LIST: readonly ScrubEntry[] = [
 					choose: {
 						by: "step",
 						cases: {
-							open: { takes: [], may: ["budgets", "accept"] },
+							open: { takes: [], may: ["budgets", "accept", "unread"] },
 							delete: { takes: [], may: ["accept", "pulls", "unread"] },
 							npm_ack: { takes: ["packages"] }
 						}

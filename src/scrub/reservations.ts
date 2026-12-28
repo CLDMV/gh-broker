@@ -1131,15 +1131,21 @@ export function saidOf({ open, delete: del }: SaidInput): Partial<Said> {
 	};
 }
 
-/** What a public original means for `abort`, said only when GitHub says it is public. Every place that prints it has
- * the original: another repo at the name is refused before.
+const MADE_PRIVATE =
+	" This repo is public. When its session opens, the broker makes it private, before any issue moves. Its stars and watchers are gone for good then, its public forks are cut off from it and stay public, and its website goes offline. If the website has a domain of its own, remove the domain's DNS entry first, or somebody else can claim it. If somebody makes it public during the scrub, the broker makes it private again. It becomes public again only with an approval of its own.";
+
+/** What an opening's approval says the broker does to keep the original private; nothing for a repo GitHub doesn't say
+ * is public or private. `may`: whether the scrub token may change that, `undefined` when it couldn't be read. Every place
+ * that prints it has the original: another repo at the name is refused before.
  */
-export function publicNote(identity: { private?: boolean; fork?: boolean } | undefined): string {
-	const cost = abortCost(identity) ?? [];
-	if (cost.length === 0) return "";
-	return cost.includes(NO_WAY_BACK)
-		? " This repo is a public fork, which can't be made private: once an issue is moved out, abort can't bring it back."
-		: " This repo is public: abort can bring issues back only after you make it private, which erases its stars and watchers and detaches its public forks.";
+export function publicNote(identity: { private?: boolean; fork?: boolean } | undefined, may: boolean | undefined = true): string {
+	if (identity?.private === true) return " If somebody makes it public during the scrub, the broker makes it private again.";
+	if (identity?.private !== false) return "";
+	// Only a scrub begun before public forks were refused gets here with one.
+	if (identity.fork)
+		return " This repo is a public fork, which can't be made private: once an issue is moved out, abort can't bring it back.";
+	const unread = " Whether the scrub token may do that couldn't be read. If GitHub refuses, the scrub ends there and no issue has moved.";
+	return may === undefined ? `${MADE_PRIVATE}${unread}` : MADE_PRIVATE;
 }
 
 const BLOCKS = ["settled", "words", "head", "first", "lost", "byHand", "unknown", "back", "none", "onlyPublic", "onlyPrivate"] as const;
@@ -1162,6 +1168,8 @@ export function blockLines(blocks: Blocks[], counted: readonly string[] = []): s
 export function reserveResult(input: {
 	reservation: ScrubReservation;
 	identity: { id: number; fullName: string; private?: boolean; fork?: boolean };
+	/** For an open: whether the token may make the repo private, `undefined` when that couldn't be read. */
+	may?: boolean | undefined;
 	/** A batch open's {@link publicNote} per item, by index. */
 	notes?: string[] | undefined;
 	budgets?: Record<string, number>;
@@ -1247,7 +1255,8 @@ export function reserveResult(input: {
 		: `SCRUB ${kind} ${identity.fullName} (id ${identity.id}) — ${who}`;
 	const openLine =
 		reservation.kind === "open"
-			? " point of no return: the first issue transfer out. Abort renumbers returned issues." + publicNote(identity)
+			? " point of no return: the first issue transfer out. Abort renumbers returned issues." +
+				publicNote(identity, "may" in input ? input.may : true)
 			: "";
 	const acked =
 		reservation.kind === "npm_ack"

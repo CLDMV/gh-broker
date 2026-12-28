@@ -36,6 +36,8 @@ export interface Sources {
 	issues?: number;
 	/** By setting, the line for each one a delete's reserve names as unread. */
 	named?: Record<string, string>;
+	/** The lines an opening's reserve puts first under what is lost. */
+	lost?: string[];
 }
 
 /** Names, or a count. `[]` and 0: there is none. `undefined`: not looked, or not known. */
@@ -545,12 +547,12 @@ function entryLines(name: Headed, lines: Line[], repo: string, { counted = false
 const absent = (name: string): name is keyof typeof ABSENT => Object.hasOwn(ABSENT, name);
 
 /** The headed blocks of a list; a section without a line is left out. */
-function headed(sections: Shown, repo: string, how: How, named: string[] = []): Blocks {
+function headed(sections: Shown, repo: string, how: How, named: string[] = [], lost: readonly string[] = []): Blocks {
 	const blocks: Blocks = {};
 	for (const name of SHOWN) {
 		const lines = sections[name];
-		// What GitHub doesn't say of this repo starts with what the call named.
-		const extra = name === "unknown" ? named : [];
+		// What GitHub doesn't say of this repo starts with what the call named, and so does what an opening loses.
+		const extra = name === "unknown" ? named : name === "lost" ? lost : [];
 		if (lines.length === 0 && extra.length === 0) continue;
 		if (absent(name)) blocks[name] = [`${ABSENT[name]}: ${lines.map((line) => line.entry.label).join("; ")}`];
 		else blocks[name] = [heading(name, repo, how), ...[...extra, ...entryLines(name, lines, repo, how)].map((line) => `- ${line}`)];
@@ -564,7 +566,7 @@ const UNSAVED_YET = " The settings are saved when the session opens, so their na
 /** The list in one repo's approval. */
 export function listBlocks(repo: string, sources: Sources, how: How): Blocks {
 	const head = `The list. ${UNLOOKED}${sources.saved ? "" : UNSAVED_YET}`;
-	return { head: [head], ...headed(shown(sources), repo, how, Object.values(sources.named ?? {})) };
+	return { head: [head], ...headed(shown(sources), repo, how, Object.values(sources.named ?? {}), sources.lost) };
 }
 
 /** The list in a batch's approval: below each repo's line what has names in that repo, and once for all of them every
@@ -573,7 +575,7 @@ export function batchList(all: Sources[], how: How): { under: Blocks[]; common: 
 	const repos = all.map(shown);
 	const under = repos.map((repo, i) => ({
 		head: [
-			...Object.values(all[i]?.named ?? {}).map((line) => `- ${line}`),
+			...[...(all[i]?.lost ?? []), ...Object.values(all[i]?.named ?? {})].map((line) => `- ${line}`),
 			...SHOWN.flatMap((name) =>
 				repo[name]
 					.filter(

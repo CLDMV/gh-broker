@@ -948,6 +948,10 @@ const REF_NAMES: ReadSetting = {
 /** The names of the branches and tags alone, as {@link savedSettings} has them under `code.refs`. */
 export const refsAnswer = (at: At, reads: SettingReads): Promise<Answer> => answerOf("code.refs", REF_NAMES, at, reads);
 
+/** The branch protection alone, as {@link savedSettings} has it under `rules.branch-protection`. */
+export const protectionAnswer = (at: At, reads: SettingReads): Promise<Answer> =>
+	answerOf("rules.branch-protection", READ_SETTINGS["rules.branch-protection"], at, reads);
+
 /** Everything a snapshot saves to compare: {@link readSettings} and, as `code.refs`, the names of branches and tags. */
 export async function savedSettings(at: At, reads: SettingReads): Promise<Record<string, Answer>> {
 	const answers = await readSettings(at, reads);

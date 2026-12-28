@@ -50,7 +50,14 @@ import {
 	type PackageLook,
 	type PackagesReader
 } from "../core/verbs/scrub/destruction.ts";
-import { refsAnswer, savedSettings, settingReads, type Answer, type SettingWriter } from "../core/verbs/scrub/settings.ts";
+import {
+	protectionAnswer,
+	refsAnswer,
+	savedSettings,
+	settingReads,
+	type Answer,
+	type SettingWriter
+} from "../core/verbs/scrub/settings.ts";
 import { readSnapshot, issueRows, pullsIn, type PullState, type SnapshotRead } from "../core/verbs/scrub/snapshot.ts";
 import { holdingIssueCount, readHoldingMarker, writeHoldingMarker, type HoldingMarker } from "../core/verbs/scrub/holding-lock.ts";
 import type { LockReason } from "../core/verbs/scrub/lock-reason.ts";
@@ -131,6 +138,13 @@ export interface ScrubGithub extends SettingWriter {
 	readSettings(fullName: string): Promise<Record<string, Answer>>;
 	/** The names of the branches and tags alone. */
 	readRefs(fullName: string): Promise<Answer>;
+	/** The branch protection alone, as the settings have it, read now. */
+	readProtection(fullName: string): Promise<Answer>;
+	/** Makes the repo private. Nothing else about it is sent. */
+	makePrivate(fullName: string): Promise<void>;
+	/** Whether `login` may change whether the organization's repos are public; `undefined`: GitHub doesn't say. Only
+	 * organizations are asked: a personal account's repos aren't scrubbed. */
+	mayChangeVisibility(owner: string, login: string): Promise<boolean | undefined>;
 	/** The issue count over EVERY issue (open and closed — a scrub that leaves closed
 	 * issues behind would destroy them), PRs excluded, and the lowest issue's number (a
 	 * transfer-out picks it). Throws on a failed or over-cap read. */
@@ -541,6 +555,25 @@ export function scrubGithub(
 		readRefs: (fullName) => {
 			const at = split(fullName);
 			return refsAnswer(at, settingReads(octokit(), at, signal()));
+		},
+		readProtection: (fullName) => {
+			const at = split(fullName);
+			return protectionAnswer(at, settingReads(octokit(), at, signal()));
+		},
+		makePrivate: (fullName) => {
+			const { owner, repo } = split(fullName);
+			return req(octokit(), "PATCH /repos/{owner}/{repo}", { owner, repo, private: true, ...withSignal(signal()) }).then(() => undefined);
+		},
+		mayChangeVisibility: async (owner, login) => {
+			const member = await req(octokit(), "GET /orgs/{org}/memberships/{username}", {
+				org: owner,
+				username: login,
+				...withSignal(signal())
+			});
+			if (member.data.role === "admin" && member.data.state === "active") return true;
+			const org = await req(octokit(), "GET /orgs/{org}", { org: owner, ...withSignal(signal()) });
+			const allowed: unknown = org.data.members_can_change_repo_visibility;
+			return typeof allowed === "boolean" ? allowed : undefined;
 		},
 		allIssues: (fullName) => {
 			const { owner, repo } = split(fullName);

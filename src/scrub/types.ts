@@ -325,7 +325,20 @@ export interface SearchEntry {
 	lower?: { counts: SearchCounts; at: string; node: string };
 }
 
+/** The switch of the original to private: what the owner approved for it, and what was sent. */
+export interface PrivateRecord {
+	/** When the code was used whose approval says that the broker makes the repo private. */
+	approved?: string;
+	/** When the broker first asked GitHub to. Kept from then on: it is since when the repo counts as made private. */
+	asked?: string;
+	/** When the latest switch that GitHub then confirmed was made. Missing where no answer and read proved one. */
+	at?: string;
+	/** What the approval named as unread and accepts to lose. */
+	unread?: string[];
+}
+
 export interface ChainRecord {
+	private?: PrivateRecord;
 	oldId: number;
 	oldName: string;
 	newId: number | null;
@@ -531,8 +544,10 @@ export interface BatchGrantItem {
 	npm?: { note: string };
 	/** `delete`: set when the repo has pull requests. */
 	pulls?: PullsWord;
-	/** `delete`: the settings named in `unread`. */
+	/** `delete` and `open`: the settings named in `unread`. */
 	unread?: NamedUnread[];
+	/** `open`: the item's approval says what the broker does to keep the repo private. */
+	private?: true;
 	/** `npm_ack`: the package list checked at reserve (§6). */
 	packages?: string[];
 	/** The facts behind the item's sentences; absent from a grant an older version saved. */
@@ -623,6 +638,9 @@ export type ScrubReservation = ReservationCommon &
 				continuation: boolean;
 				/** The session's share of the broker-wide write cap (ops/hour), fixed at reserve (§3). */
 				globalShare: number;
+				/** The approval says what the broker does to keep the repo private. */
+				private?: true;
+				unread?: NamedUnread[];
 				destructionSet: DestructionSet;
 		  }
 		| {
@@ -1075,7 +1093,22 @@ const CHAIN_FIELDS: Fields<Optional<ChainRecord>> = {
 	lost: listed(isLost),
 	confirmed: listed(isConfirmed),
 	// A silently dropped halt reason could un-halt a chain through `resume --after-batch` (BR review item 8).
-	haltMore: parsed(parseHalts)
+	haltMore: parsed(parseHalts),
+	private: (v) => {
+		if (!isObject(v)) return undefined;
+		const out: PrivateRecord = {};
+		for (const name of ["approved", "asked", "at"] as const) {
+			const time = v[name];
+			if (time === undefined) continue;
+			if (!isIso(time)) return undefined;
+			out[name] = time;
+		}
+		if (v.unread !== undefined) {
+			if (!isTexts(v.unread)) return undefined;
+			out.unread = [...v.unread];
+		}
+		return { is: out };
+	}
 };
 
 type ChainField = keyof typeof CHAIN_FIELDS;
@@ -1110,7 +1143,8 @@ const APPROVAL_FIELDS: Fields<Optional<BatchItemPayload>> = {
 	pulls: when(isPullsWord),
 	unread: listed(isNamedUnread),
 	packages: when(isTexts),
-	said: when(isSaid)
+	said: when(isSaid),
+	private: when((v): v is true => v === true)
 };
 const ITEM_FIELDS: Fields<Optional<Omit<BatchGrantItem, keyof BatchItemPayload>>> = { reason: when(isText) };
 /** Every reservation's optional fields, and each kind's own. */
@@ -1120,7 +1154,7 @@ const COMMON_FIELDS: Fields<Optional<ReservationCommon>> = {
 };
 type OwnFields<K extends ReservationKind> = Fields<Optional<Omit<Extract<ScrubReservation, { kind: K }>, keyof ReservationCommon>>>;
 const KIND_FIELDS: { [K in ReservationKind]: OwnFields<K> } = {
-	open: {},
+	open: { private: APPROVAL_FIELDS.private, unread: APPROVAL_FIELDS.unread },
 	delete: { npm: APPROVAL_FIELDS.npm, pulls: APPROVAL_FIELDS.pulls, unread: APPROVAL_FIELDS.unread },
 	npm_ack: {},
 	batch: {}
@@ -1179,7 +1213,7 @@ function parseChain(v: unknown, place: Place): ChainRecord | undefined {
 	if (!chainFields(v, place, "deleteSent", "deleteCleared", "transfers", "unlocked", "locks")) return undefined;
 	// The create attempts (design #291 §4, PC): a malformed list rejects the file (fail closed).
 	if (v.create.attempts !== undefined && !isCreateAttempts(v.create.attempts)) return undefined;
-	if (!chainFields(v, place, "stranded", "handedOver", "lost", "confirmed")) return undefined;
+	if (!chainFields(v, place, "stranded", "handedOver", "lost", "confirmed", "private")) return undefined;
 	// The foreign records: one per number a foreign issue or a 410 holds, the node id
 	// optional (a 410 has none). Malformed entries reject the file (fail closed).
 	const foreign: ChainRecord["foreign"] = [];
