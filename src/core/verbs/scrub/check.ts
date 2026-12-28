@@ -179,7 +179,7 @@ function firstFault(value: Record<string, unknown>, held: Held): string | undefi
 		if (why !== undefined) return `scrub ${why}`;
 		return Object.hasOwn(forms, fault.unknown)
 			? `${at} doesn't take "${fault.unknown}"${held.chosen}`
-			: `${item === undefined ? action : at} doesn't take one of the ${item === undefined ? "arguments" : "fields"} given; it takes ${quoted(allowed)}`;
+			: `${item === undefined ? action : at} doesn't take one of the ${item === undefined ? "arguments" : "fields"} given; it takes ${allowed.length > 0 ? quoted(allowed) : "no arguments"}`;
 	}
 	const form = forms[fault.wrong];
 	return form && `${action}: ${faultOf(form, value[fault.wrong], fault.wrong, item)}`;
@@ -193,15 +193,16 @@ function refusal(entry: ScrubEntry, raw: Record<string, unknown>): string | unde
 	const what = taken(entry, raw);
 	if ("text" in what) return what.text;
 	const { label, required, allowed, forms, refuses, inner } = what;
+	// A choice inside the case is asked for like the outer one, before anything it decides is held to a form.
+	const pick = inner && chosen(inner, raw);
+	if (inner && !pick) return needsChoice(label, inner);
 	// The entries of a list of objects are held to their own fields after the call's own arguments.
 	const objects = inner && Object.keys(forms).find((name) => forms[name]?.entry?.fields);
 	const list = objects === undefined ? undefined : forms[objects];
 	const shallow: Args = list && objects !== undefined ? { ...forms, [objects]: { ...list, is: aList, fault: undefined } } : forms;
 	const { [SCRUB_ACTION_ARG]: _action, ...rest } = raw;
 	const said = firstFault(rest, { forms: shallow, required, allowed, action, label, chosen: "", refuses });
-	if (said !== undefined || !inner || objects === undefined) return said;
-	const pick = chosen(inner, raw);
-	if (!pick) return needsChoice(label, inner);
+	if (said !== undefined || !inner || !pick || objects === undefined) return said;
 	const fields = list?.entry?.fields ?? {};
 	const needed = [...Object.keys(fields).filter((field) => !fields[field]?.optional), ...pick.picked.takes];
 	const allows = [...needed, ...(pick.picked.may ?? [])];

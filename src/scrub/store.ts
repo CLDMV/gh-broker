@@ -50,8 +50,8 @@ import {
 } from "./types.ts";
 import { issuesInHolding, strandedChain } from "./reservations.ts";
 import { errnoCode, errMessage, isChainArchive } from "./narrow.ts";
-import { dropUnusedWords, scrubKey } from "./words-store.ts";
 import { dropDeadMarks, heldText, mark, marks, requireLock, withLock, type LockHandle, type LockResult } from "../lock.ts";
+import { dropUnusedWords, scrubKey } from "./words-store.ts";
 import { DAY_MS, deleteWentUnanswered } from "./unanswered.ts";
 
 /** The archive folder's name, inside the store's directory (design #291 §3a). */
@@ -261,6 +261,8 @@ export class ScrubStore {
 	readonly path: string;
 	readonly archiveDir: string;
 	private readonly runningDir: string;
+	/** Why the folder of the marks could not be made ready, if it could not. */
+	readonly runningProblem: string | undefined;
 	private readonly now: () => number;
 	/** The cooldown a freshly created store starts with (design #291 §3b). */
 	private readonly cooldownSeconds: number;
@@ -299,9 +301,15 @@ export class ScrubStore {
 		// Only the daemon builds a store, so only it makes this folder: a root command that finds none has met an older
 		// broker, whose running calls nobody sees.
 		this.runningDir = join(dirname(path), RUNNING_DIR);
-		mkdirSync(this.runningDir, { recursive: true });
-		chmodSync(this.runningDir, 0o700);
-		dropDeadMarks(this.runningDir);
+		// Kept, not thrown: a state folder that can't be written is told by the start's first write, in that write's words.
+		// The start then keeps scrub off for this.
+		try {
+			mkdirSync(this.runningDir, { recursive: true });
+			chmodSync(this.runningDir, 0o700);
+			dropDeadMarks(this.runningDir);
+		} catch (err) {
+			this.runningProblem = errMessage(err);
+		}
 		// The compare-and-swap baseline: the file as it stood when this store was built.
 		this.sig = signature(path);
 	}
@@ -478,7 +486,7 @@ export class ScrubStore {
 	/** Removes word lists nothing names any more: at the start, for what a crash left. */
 	dropUnusedWords(): void {
 		try {
-			lockedState(this.path, 500, () => {
+			this.locked(() => {
 				const read = this.read();
 				if (read.ok) dropUnusedWords(this.path, read.state);
 			});

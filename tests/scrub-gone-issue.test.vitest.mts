@@ -145,7 +145,7 @@ describe("resolve --adopted --reason, where the issue kept its id", () => {
 			chains: [chainFixture({ phase: "snapshotted", sessions: [session], movedOut, ...(transfers ? { transfers } : {}) })]
 		});
 		vi.mocked(h.github.issueNodeById).mockResolvedValue({ nodeId: "node-9", number: 5, repoDatabaseId: 2 });
-		const call = { action: "issue_transfer_out", session: "sess-1", scrubToken: "tok-1" };
+		const call = { action: "issue_transfer_out", scrubToken: "tok-1" };
 		await expect(h.call(call)).resolves.toMatchObject({ transferred: 0, phase: "moved-out" });
 		expect(h.github.transferNode).not.toHaveBeenCalled();
 	});
