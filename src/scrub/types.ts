@@ -1448,8 +1448,8 @@ function parseScrub(v: unknown, place: Place): ScrubRecord | undefined {
 function parseReservation(v: unknown): ScrubReservation | null | undefined {
 	if (v === null) return null;
 	if (!isObject(v)) return undefined;
-	// The common fields: every string field is non-empty, the id a count, the kind one of
-	// the three — each checked as its own narrowing, no casts.
+	// The common fields: every string field is non-empty, the repo id a count, the kind one of
+	// the four — each checked as its own narrowing, no casts.
 	const isNonEmptyString = (x: unknown): x is string => typeof x === "string" && x !== "";
 	if (
 		!isNonEmptyString(v.id) ||
