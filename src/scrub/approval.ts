@@ -126,7 +126,7 @@ export function unsaid(approved: Approved, now: Partial<Said>): Refusal | undefi
 export function setRefusal(
 	approved: Approved,
 	set: DestructionSet,
-	words: { repo: string; read: string; grew: string; failed: (gap: string) => string }
+	words: { read: string; grew: string; failed: (gap: string) => string }
 ): Refusal | undefined {
 	const still = stillApproved(approved, { set });
 	if (still.is === "changed") return refusal(still, words.grew);
@@ -134,7 +134,7 @@ export function setRefusal(
 	if (unknown) return refusal(still, `${words.read} ${unknown}, so the set cannot be compared`);
 	// Stops that couldn't be read are a failed read, for an open and a delete: an ack is recorded without them.
 	if (!set.stops && (approved.kind === "open" || approved.kind === "delete"))
-		return { text: words.failed(set.gap ?? `the stops of ${words.repo} could not be read`), keeps: true };
+		return { text: words.failed(set.gap ?? "the stops could not be read"), keeps: true };
 	if (still.is === "same") return undefined;
 	const names = still.unread.flatMap((u) => u.names).join(", ");
 	return refusal(still, `${words.read} couldn't tell about ${names}, so the set cannot be compared`);

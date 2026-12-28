@@ -19,7 +19,7 @@
  */
 
 import { afterAll, describe, expect, it, vi } from "vitest";
-import { SearchCantTell } from "../src/scrub/github.ts";
+import { scrubGithub, SearchCantTell } from "../src/scrub/github.ts";
 import { chainFixture, cleanHarnessDirs, harness, iso, READ_SET, T0 } from "./scrub-batch-harness.mjs";
 
 afterAll(() => cleanHarnessDirs());
@@ -190,7 +190,10 @@ describe("a failed read before the code", () => {
 		const state = h.readState();
 		state.scrubs["scrub-1"]!.chains[0]!.delete.attempted = iso(T0);
 		h.store.write(state);
-		vi.mocked(h.github.identity).mockResolvedValue(undefined);
+		// There at the first look, gone at the crash check's.
+		vi.mocked(h.github.identity)
+			.mockResolvedValueOnce({ id: 11, fullName: "example-org/repo" } as never)
+			.mockResolvedValue(undefined);
 		listFails(h);
 		await expect(consume()).rejects.toThrow("check the original wasn't transferred");
 		expect(h.readState().reservation).toBeNull();
@@ -356,5 +359,33 @@ describe("what a kept approval doesn't outlive", () => {
 		await expect(consume()).rejects.toThrow("The code was used");
 		expect(h.readState().reservation).toBeNull();
 		expect(h.github.repoDelete).not.toHaveBeenCalled();
+	});
+});
+
+describe("the search in holding", () => {
+	const issue = (id: string, from: number[]) => ({
+		id,
+		number: 1,
+		createdAt: "2026-11-01T10:00:00Z",
+		timelineItems: { nodes: from.map((databaseId) => ({ fromRepository: { databaseId } })) }
+	});
+	const search = (nodes: unknown[], createdAt = "2026-11-01T10:00:00Z", hasNextPage = false) => {
+		const data = { data: { repository: { issues: { pageInfo: { hasNextPage, endCursor: hasNextPage ? "c" : null }, nodes } } } };
+		const client = { request: vi.fn(async () => ({ data })) };
+		return scrubGithub(() => client as never, "example-org/holding").findTransferredIssue(11, createdAt);
+	};
+
+	it.each<[string, () => Promise<unknown>, string]>([
+		["stops at its page cap", () => search([issue("I_a", [99])], undefined, true), "page cap"],
+		["finds two that fit", () => search([issue("I_a", [11]), issue("I_b", [11])]), "ambiguous"],
+		["has no creation time to look up by", () => search([], ""), "is not a time"],
+		["finds a list of transfers full", () => search([issue("I_a", Array<number>(100).fill(11))]), "may be more"]
+	])("says it can't tell when it %s", async (_name, run, words) => {
+		const err = await run().then(
+			() => undefined,
+			(e: unknown) => e
+		);
+		expect(err).toBeInstanceOf(SearchCantTell);
+		expect(String(err)).toContain(words);
 	});
 });

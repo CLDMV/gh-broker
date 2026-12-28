@@ -58,15 +58,15 @@ import { limited, limitedClient, OPERATION_LIMIT_MS } from "./request-limit.ts";
 
 export { parseTimeout } from "./request-limit.ts";
 
+/** What was asked for can't be named from what GitHub answers, and asking again won't change that. */
+export class SearchCantTell extends GraphqlReadError {}
+
 /**
  * The error a GraphQL helper throws when the mutation/query has no usable data: the parsed
  * errors ride along, so the refund check can match on the structured shape (design #291 §3,
  * Q6 — a refund only when every error is RATE_LIMITED, NOT_FOUND or UNPROCESSABLE and the
  * mutation has no data).
  */
-/** The search for a transferred issue can't name one, and asking again won't change that. */
-export class SearchCantTell extends Error {}
-
 export class GraphqlNoDataError extends Error {
 	readonly graphqlErrors: Array<Record<string, unknown>>;
 	/** Set for a mutation: its field, and what came beside the errors. */
@@ -1414,7 +1414,7 @@ const placeOf = (node: Record<string, unknown>) => ({
 function originsOf(node: Record<string, unknown>): Array<number | null> {
 	const timeline = gqlObject(gqlOptional(node, "timelineItems"), "node.timelineItems");
 	const events = gqlArray(timeline, "nodes", "node.timelineItems");
-	if (events.length >= 100) throw new GraphqlReadError("an issue's list of transfers is full, so there may be more");
+	if (events.length >= 100) throw new SearchCantTell("an issue's list of transfers is full, so there may be more");
 	return events.map((event) => {
 		const id = recordOf(recordOf(event)?.fromRepository)?.databaseId;
 		return typeof id === "number" ? id : null;
@@ -1515,7 +1515,7 @@ async function issuesAtOf(
 		cursor = endCursor;
 	}
 	throw Object.assign(
-		new Error(`${owner}/${repo} has more than ${ADOPTION_PAGES * 100} issues as new as that second: the search hit its page cap`),
+		new SearchCantTell(`${owner}/${repo} has more than ${ADOPTION_PAGES * 100} issues as new as that second: the search hit its page cap`),
 		{ pageCap: true }
 	);
 }
