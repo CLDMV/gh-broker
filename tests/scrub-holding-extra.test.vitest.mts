@@ -120,8 +120,12 @@ describe("the draw, the aborted chains of the scrub, and a record taken off mean
 		const h = rig([chainFixture(), { ...aborted(), phase: "moved-out", abortedAt: null }]);
 		fn(h.github.holdingIssues).mockResolvedValue(2);
 		await reserve(h);
-		fn(h.github.holdingIssues).mockImplementationOnce(async () => {
-			// The other chain's abort lands while holding is being counted.
+		let landed = false;
+		fn(h.github.holdingIssues).mockImplementation(async () => {
+			// The other chain's abort lands while holding is counted after the code; the next count is right again.
+			if (fn(h.gate.authorizeOnce).mock.calls.length === 0) return 2;
+			if (landed) return 1;
+			landed = true;
 			await h.store.run(() => {
 				const read = h.store.read();
 				if (!read.ok) throw new Error("state unreadable");

@@ -164,6 +164,7 @@ import {
 	isHalted,
 	oldSnapshotText,
 	isChainOf,
+	ROOT_RECORDED,
 	movedRepoText,
 	sameSessionLive,
 	stopOf
@@ -4100,6 +4101,14 @@ export class ScrubService implements ScrubVerbs {
 	 * (adding one to `retries` only if it replaces an earlier attempt), and only then does the DELETE go
 	 * out. A refusal before the save records nothing and leaves the retry unused (#365).
 	 */
+	/** How many issues the scrub records as in holding, as saved now. */
+	private async recordedNow(scrubId: string): Promise<number> {
+		return await this.store.run(() => {
+			const scrub = this.mustRead().scrubs[scrubId];
+			return scrub ? this.recordedInHolding(scrub) : 0;
+		});
+	}
+
 	private async sendDelete(a: {
 		mode: "single" | "draw";
 		fullName: string;
@@ -4162,10 +4171,7 @@ export class ScrubService implements ScrubVerbs {
 		const tocIssues = await lastRead("the repo's issues", () => github.allIssues(fullName));
 		if (stopOf("issues", "send")(tocIssues.count))
 			return fail("the repo gained issue(s) since the checks — the TOCTOU re-check refuses the delete");
-		const recordedBefore = await this.store.run(() => {
-			const scrubNow = this.mustRead().scrubs[a.start.scrub.scrubId];
-			return scrubNow ? this.recordedInHolding(scrubNow) : 0;
-		});
+		const recordedBefore = await this.recordedNow(a.start.scrub.scrubId);
 		const holdingNow = await lastRead("the holding repo's issue count", () => github.holdingIssues());
 		const tocMax = await lastRead("the repo's highest number", () => github.maxIssueNumber(fullName));
 		if (stopOf("highest", "send")(tocMax, a.maxNumber))
@@ -4246,10 +4252,7 @@ export class ScrubService implements ScrubVerbs {
 				if (back !== undefined) throw new ScrubRefusal(back, { scrub: context });
 				return refuseSave(this.sessionEndedText("the attempted write refuses"));
 			}
-			if (stopOf("rootRecord", "send save")(chain2, asked))
-				return refuseSave(
-					"root recorded an issue of this repo after this delete was approved — reserve the delete again, which shows the record"
-				);
+			if (stopOf("rootRecord", "send save")(chain2, asked)) return refuseSave(ROOT_RECORDED);
 			const attempted = iso(this.now());
 			const retries = a.saw !== null ? (chain2.delete.retries ?? 0) + 1 : chain2.delete.retries;
 			try {
@@ -8057,6 +8060,27 @@ export class ScrubService implements ScrubVerbs {
 				);
 			}
 		}
+		// The highest number and holding: the last looks ask them again, asked here so that what shows now costs no code.
+		const highest = await this.readOrRefuse(
+			"the repo's highest number",
+			{ scrub: context },
+			() => github.maxIssueNumber(fullName),
+			"repo_delete: ",
+			"code"
+		);
+		if (stopOf("highest", "repo_delete")(highest, chain.maxNumber))
+			return refuse(`the repo's highest number grew to ${highest} since the reserve. Nothing was deleted.`);
+		const holding = await this.readOrRefuse(
+			"the holding repo's issue count",
+			{ scrub: context },
+			() => github.holdingIssues(),
+			"repo_delete: ",
+			"code"
+		);
+		// The records from before the count and after it: one saved or taken off meanwhile doesn't refuse.
+		const recorded = Math.max(this.recordedInHolding(scrub), await this.recordedNow(scrub.scrubId));
+		if (stopOf("extra", "repo_delete")(holding, recorded))
+			return refuse(`${holdingExtraText(holding, recorded, scrub, this.holdingName(), this.now())} Nothing was deleted.`);
 		// The write slot is taken before the approval is used, so a slow wait can't cost the code.
 		await this.pacer.acquire();
 		// Every check on the saved state, then the approval is used, then the code is checked (one
@@ -8093,6 +8117,7 @@ export class ScrubService implements ScrubVerbs {
 								refuseHere("the chain's delete is already attempted — the attempted write refuses a second record");
 							if (!stopOf("sameSession", "repo_delete lock")(chain2, session, state, this.effectiveNow(state)))
 								refuseHere(`${this.sessionEndedText("nothing was spent")}.`);
+							if (stopOf("rootRecord", "repo_delete lock")(chain2, r2.createdAt)) refuseHere(ROOT_RECORDED);
 							// Asked again: the chain may have gained something while the reads ran.
 							const notSaid = saidWhy(r2, chain2);
 							if (notSaid) refuseHere(notSaid);

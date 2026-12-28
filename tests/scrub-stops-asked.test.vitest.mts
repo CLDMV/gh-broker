@@ -490,8 +490,8 @@ attempted   -           attempted   -          -          attempted/v attempted/
 move        move        -           -          move/v     move/vs    move/ready     changed/ready move/vs      move/vs      move/drawn     move/drawn
 issues      issues      -           -          issues/v   issues/vs  issues/dropped+h issues/drawn issues/vs   -            issues/drawn   -
 issuesoff issuesoff - - issuesoff/k issuesoff/vs issuesoff/ready issuesoff/drawn issuesoff/vs - issuesoff/drawn -
-extra       extra       -           -          extra/vs   extra/vs   extra/ready    extra/drawn   extra/vs     -            extra/drawn    -
-highest     -           -           -          highest/vs highest/vs highest/drawn  highest/drawn highest/vs   -            highest/drawn  -
+extra extra - - extra/v extra/vs extra/ready extra/drawn extra/vs - extra/drawn -
+highest - - - highest/v highest/vs highest/drawn highest/drawn highest/vs - highest/drawn -
 coverage    coverage    coverage    -          -          -          coverage/dropped+h -         -            -            -              -
 archived    -           -           -          -          -          -              -             -            -            -              -
 sha256      sha256      sha256      -          -          -          -              -             -            -            -              -
@@ -501,7 +501,7 @@ grew        -           -           grew/v     grew/v     -          grew/droppe
 package     -           -           -          package/vs package/vs package/drawn  package/drawn package/vs   -            package/drawn  -
 pulls       pulls       pulls       -          pulls/v    -          pulls/dropped+h -            -            -            -              -
 npm         -           -           unsaid/v   npm/v      -          npm/dropped+h  -             -            -            -              -
-rootrecord  -           -           -          root/vs    root/vs    root/drawn     changed/ready root/vs      root/vs      root/drawn     root/drawn
+rootrecord - - - root/v root/v root/drawn changed/ready root/vs root/vs root/drawn root/drawn
 held        held        held        -          -          -          -              -             -            -            -              -
 revoked     -           -           -          -          -          grant/ready    grant/ready   -            -            grant/drawn    grant/drawn
 `);

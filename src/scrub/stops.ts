@@ -73,6 +73,10 @@ export function movedRepoText(approved: string, live: string): string {
 		: `the repo is now called ${live}, and the approval names ${approved} — nothing was deleted. Reserve the delete again under that name`;
 }
 
+/** An issue root recorded for the repo since the delete's approval was asked for was never shown with it. */
+export const ROOT_RECORDED =
+	"root recorded an issue of this repo after this delete was approved — reserve the delete again, which shows the record";
+
 /** The refusal for a holding repo with more issues than the scrub recorded (#408): one may be a transfer that finished late. */
 export function holdingExtraText(
 	holding: number,
@@ -276,8 +280,8 @@ export const STOPS = {
 	attemptedSince: row(attemptedSince, "repo_delete lock", "send save"),
 	moveOpen: row(deleteWaits, "reserve", "repo_delete", "draw", "draw cas", "send save"),
 	issues: row(issuesLeft, "reserve", "repo_delete", "draw", "send"),
-	extra: row(holdingExtra, "reserve", "draw", "send save"),
-	highest: row(numberGrew, "send"),
+	extra: row(holdingExtra, "reserve", "repo_delete", "draw", "send save"),
+	highest: row(numberGrew, "repo_delete", "send"),
 	unshown: row(unshown, "reserve", "batch reserve", "draw"),
 	repoKind: row(refuseRepoKind, "reserve", "batch reserve", "open reserve"),
 	setGrew: row(setRefusal, "batch approve", "repo_delete", "draw", "session_open lock"),
@@ -286,7 +290,7 @@ export const STOPS = {
 	npm: row(provenanceRefusal, "repo_delete", "draw"),
 	unsaid: row(unsaid, "batch approve", "repo_delete", "draw", "session_open lock"),
 	grantOver: row(grantOver, "draw cas", "send save"),
-	rootRecord: row(rootRecordedSince, "send save"),
+	rootRecord: row(rootRecordedSince, "repo_delete lock", "send save"),
 	hasChain: row(hasChain, "open reserve", "batch reserve", "session_open lock", "draw", "draw open"),
 	heldElsewhere: row(otherScrubsGrant, "batch reserve", "batch approve", "draw"),
 	keyTaken: row(heldBy, "open reserve", "batch reserve", "batch approve", "session_open lock"),

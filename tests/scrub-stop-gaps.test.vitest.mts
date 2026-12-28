@@ -76,3 +76,41 @@ describe.each(["single", "draw"] as const)("%s: the last looks before the DELETE
 		expect(h.github.repoDelete).toHaveBeenCalledTimes(1);
 	});
 });
+
+describe("repo_delete asks before the code what the last looks ask", () => {
+	it.each([
+		["holding has more issues than recorded", "holdingIssues", 5, /holding repo has 5 issues, .* Nothing was deleted\./],
+		["the highest number grew", "maxIssueNumber", 99, /highest number grew to 99 since the reserve/]
+	] as const)("%s: the code isn't used", async (_name, read, value, text) => {
+		const { h, run } = await deletion("single");
+		(h.service as unknown as { holdingRepoName: string }).holdingRepoName = "example-org/holding";
+		fn(h.github[read]).mockResolvedValue(value);
+		await expect(run()).rejects.toThrow(text);
+		expect(h.gate.authorizeOnce).not.toHaveBeenCalled();
+	});
+
+	it.each(["holdingIssues", "maxIssueNumber"] as const)("a failed read of %s leaves the approval standing", async (read) => {
+		const { h, run } = await deletion("single");
+		fn(h.github[read]).mockRejectedValueOnce(new Error("read down"));
+		await expect(run()).rejects.toThrow(/could not be read/);
+		expect(h.gate.authorizeOnce).not.toHaveBeenCalled();
+		expect(h.readState().reservation).not.toBeNull();
+		await run();
+		expect(h.github.repoDelete).toHaveBeenCalledTimes(1);
+	});
+
+	it("a record root saved after the approval was asked for costs no code", async () => {
+		const { h, run } = await deletion("single");
+		await h.store.run(() => {
+			const state = h.readState();
+			const scrub = state.scrubs["scrub-1"]!;
+			const lost = [{ number: 5, node: "node-5", at: "2999-01-01T00:00:00.000Z", reason: "gone", unchecked: [] }];
+			h.store.write({
+				...state,
+				scrubs: { ...state.scrubs, "scrub-1": { ...scrub, chains: scrub.chains.map((c) => ({ ...c, lost })) } }
+			});
+		});
+		await expect(run()).rejects.toThrow(/root recorded an issue of this repo after this delete was approved/);
+		expect(h.gate.authorizeOnce).not.toHaveBeenCalled();
+	});
+});
