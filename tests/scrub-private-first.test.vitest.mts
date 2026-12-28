@@ -194,7 +194,7 @@ describe("GitHub's answer to the switch", () => {
 		expect(text).toContain("lock_release releases the holding lock.");
 		expect(t.chain().phase).toBe("aborted");
 		expect(t.chain().private?.asked).toBeUndefined();
-		expect((t.h.readState().scrubs["scrub-1"] as any).holdingLock).not.toBeNull();
+		expect((t.h.readState().scrubs["scrub-1"] as any).holdingLock).toMatchObject({ scrubId: "scrub-1" });
 	});
 
 	it.each<[string, () => Promise<void>]>([
@@ -205,6 +205,7 @@ describe("GitHub's answer to the switch", () => {
 	])("keeps the chain and the note after %s with the repo still public", async (_name, send) => {
 		const { t, out } = await answer(send);
 		expect(out.visibility).toContain(`${REPO} still doesn't read as private`);
+		expect(out.visibility).toContain("The next issue_transfer_out tries again.");
 		expect(t.chain().phase).toBe("snapshotted");
 		expect(t.chain().private.asked).toBeDefined();
 		expect(t.chain().private?.at).toBeUndefined();
@@ -309,6 +310,25 @@ describe("a move out that is stopped", () => {
 	});
 });
 
+describe("abort with a move out that got no answer", () => {
+	it.each<[string, number, boolean, string, number]>([
+		["switches, then sends it again", 11, false, "", 1],
+		["names GitHub's refusal of the switch, with the issue still there", 11, true, `GitHub refused to make ${REPO} private`, 0],
+		["records an issue that had arrived, though GitHub refuses the switch", 2, true, `GitHub refused to make ${REPO} private`, 0]
+	])("%s", async (_name, repo, refuses, words, sends) => {
+		const open = { movedOut: { "pending:node-4": { originalNumber: 4, resolution: "in-holding" } }, transfers: { "node-4": iso(T0) } };
+		const t = world({ private: false }, [approved(open)]);
+		(t.h.github as any).issueNodeById = vi.fn(async () => ({ nodeId: "node-4", number: 4, repoDatabaseId: repo }));
+		if (refuses) t.makePrivate.mockRejectedValue(failure(403));
+		const text = await refusal(t.act("abort"));
+		if (words) expect(text).toContain(words);
+		else expect(text).toBe("");
+		expect(t.makePrivate).toHaveBeenCalled();
+		expect(t.h.github.transferIssueToHolding).toHaveBeenCalledTimes(sends);
+		if (repo === 2) expect(Object.keys(t.chain().movedOut)).toEqual(["node-4"]);
+	});
+});
+
 describe("before an issue moves back", () => {
 	it("abort makes the original private again", async () => {
 		const t = world({ private: false }, [approved({ phase: "moved-out", movedOut: inHolding })]);
@@ -346,9 +366,14 @@ describe("before an issue moves back", () => {
 			(h.service as any).pacer = {
 				acquire: async () => edit(h, (s) => Object.assign(s.scrubs["scrub-1"].chains[0], { phase: "aborted", abortedAt: iso(T0) }))
 			};
+		const budgets = () => (h.readState().scrubs["scrub-1"]!.chains[0] as any).sessions.at(-1).remaining;
+		const before = budgets();
 		const text = await refusal(h.call(walk.actionArgs({ action: "issue_transfer_back", originalNumber: 1 })));
 		expect(makePrivate).toHaveBeenCalledTimes(ends ? 0 : 1);
-		expect(text).toContain(ends ? "is no longer open" : "");
+		expect(h.github.transferNode).toHaveBeenCalledTimes(ends ? 0 : 1);
+		if (ends) expect(text).toContain("is no longer open");
+		else expect(text).toBe("");
+		expect(budgets()).toEqual(before);
 	});
 });
 
@@ -423,7 +448,8 @@ describe("the note of the switch", () => {
 				? Object.assign(chain, { phase: how, abortedAt: iso(T0) })
 				: (chain.halt = { at: iso(T0), reason: "a squatter", kind: "squat" });
 		(t.h.service as any).pacer = { acquire: async () => edit(t.h, (s) => change(s.scrubs["scrub-1"].chains[0])) };
-		await refusal(t.act("issue_transfer_out"));
+		const text = await refusal(t.act("issue_transfer_out"));
+		expect(text).toContain(how === "aborted" ? "is no longer open" : "the chain is halted");
 		expect(t.makePrivate).not.toHaveBeenCalled();
 	});
 
@@ -541,6 +567,17 @@ describe("branch protection right before the switch", () => {
 		expect(t.chain().snapshot.settings[RULES]).toEqual(rules("main"));
 		await t.act("issue_transfer_out");
 		expect(t.makePrivate.mock.calls).toEqual([[REPO]]);
+	});
+
+	it("is not believed when the repo was made private while it was read", async () => {
+		const t = world({ private: false }, [approved({ snapshot: snapshot(rules("main")) })]);
+		t.readProtection.mockImplementation(async () => {
+			t.live.private = true;
+			return rules();
+		});
+		await t.act("issue_transfer_out");
+		expect(t.makePrivate).not.toHaveBeenCalled();
+		expect(t.chain().snapshot.settings[RULES]).toEqual(rules("main"));
 	});
 
 	it("that was named as unread stays unread after a retake's empty list", async () => {

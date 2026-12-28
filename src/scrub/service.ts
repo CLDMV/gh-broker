@@ -5101,8 +5101,9 @@ export class ScrubService implements ScrubVerbs {
 		try {
 			got = await this.ensurePrivate({ scrub: { scrubId }, chain }, action);
 		} catch (err) {
-			// The session is open and its code used: a save that failed is said, not thrown.
-			return { visibility: `The switch to private is not finished (${cleanHaltText(errMessage(err), 200)}). ${tryAgain(action)}` };
+			// The session is open and its code used: a failure is said, not thrown. A refusal says itself what holds now.
+			const next = err instanceof ScrubRefusal ? "" : ` ${tryAgain(action)}`;
+			return { visibility: `The switch to private is not finished (${cleanHaltText(errMessage(err), 200)}).${next}` };
 		}
 		if (got.is === "ended") throw new ScrubRefusal(got.why, { scrub: context, ...(otp ? { otp } : {}) });
 		return got.is === "not" ? { visibility: got.why } : {};
@@ -7964,12 +7965,23 @@ export class ScrubService implements ScrubVerbs {
 			);
 		}
 		// An open move out that is sent again leaves a private repo only. What this doesn't reach, the last look refuses.
-		if (openMoves(scope.chain, this.now()).some((move) => move.to === "holding") && scope.chain.private?.approved !== undefined)
-			await this.ensurePrivate(scope, action);
+		let unswitched: string | undefined;
+		if (openMoves(scope.chain, this.now()).some((move) => move.to === "holding") && scope.chain.private?.approved !== undefined) {
+			const got = await this.ensurePrivate(scope, action);
+			if (got.is !== "done") unswitched = got.why;
+		}
 		// An open move out first: abort never transfers back by a `pending:` key. One sent by this call ends it. Abort's
 		// own open moves back come last, in `nextToReturn`.
-		const settled = await this.settle(caller, action, scope, context, (move) => move.to === "holding");
-		if (settled.is === "open") throw this.openRefusal(scope, action, context, settled.move, settled.outcome);
+		const settled = await this.settle(caller, action, scope, context, (move) => move.to === "holding")
+			.then((found) => {
+				if (found.is === "open") throw this.openRefusal(scope, action, context, found.move, found.outcome);
+				return found;
+			})
+			.catch((err: unknown) => {
+				// Why the repo stayed public goes first: the refusal of the move alone would say the same on every call.
+				if (unswitched === undefined) throw err;
+				throw new ScrubRefusal(`${unswitched} ${errMessage(err)}`, { scrub: context });
+			});
 		if (settled.is === "settled" && settled.sent) {
 			const original = settled.sent.move.record.originalNumber;
 			return this.andLock(scope, { result: { returned: 0, transferred: original, phase: scope.chain.phase }, audit: context });

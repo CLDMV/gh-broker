@@ -1148,7 +1148,9 @@ export function publicNote(identity: { private?: boolean; fork?: boolean } | und
 		may === false
 			? " As things stand the scrub token may not do that (the organization lets only its owners), so GitHub will refuse."
 			: " Whether the scrub token may do that couldn't be read.";
-	return may === true ? MADE_PRIVATE : `${MADE_PRIVATE}${doubt} If GitHub refuses, no issue moves while the repo is public.`;
+	return may === true
+		? MADE_PRIVATE
+		: `${MADE_PRIVATE}${doubt} If GitHub refuses, no issue moves while the repo is public, and if none has moved yet, the scrub of this repo ends.`;
 }
 
 const BLOCKS = ["settled", "words", "head", "first", "lost", "byHand", "unknown", "back", "none", "onlyPublic", "onlyPrivate"] as const;
