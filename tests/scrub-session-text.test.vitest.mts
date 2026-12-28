@@ -445,6 +445,12 @@ describe("a further session's lines against the action table", () => {
 		]);
 	});
 
+	// The walk may finish on a write that already landed, which takes no budget.
+	it("names what only a walked chain runs, from a chain still being walked", async () => {
+		const summary = await reserve({ phase: "created", nextNumber: 1, movedOut: moved(2) }, { edits: 9 }, { live: 42 });
+		expect(under(summary).join(" ")).toContain("edit up to 9 issues");
+	});
+
 	it("reads the phase the open leaves the chain in", async () => {
 		const summary = await reserve({ snapshot: { ...chain().snapshot!, kinds: {} } }, { settings: 1 }, { live: 42 });
 		expect(summary[0]).toContain('now at "restored"');
@@ -677,6 +683,16 @@ describe("what a further session's text says about workflows and settings", () =
 });
 
 describe("what a further session's text says about the original and the holding repo", () => {
+	it("says the original was found at the name of a recreated chain, as the reserve lets it through", async () => {
+		const summary = await reserve({}, {}, { live: 11 });
+		expect(summary.at(-1)).toContain("the original (id 11) was found, not the recreated repo (id 42). Holding:");
+	});
+
+	it("says the original was found where no recreated repo is recorded", async () => {
+		const summary = await reserve({ ...deletedState }, {}, { live: 11 });
+		expect(summary.at(-1)).toContain("the original (id 11) was found; no recreated repo is recorded. Holding:");
+	});
+
 	it("says how many issues are in holding and how many went back", async () => {
 		const movedOut = { ...moved(2), "node-9": { originalNumber: 9, resolution: "returned" as const } };
 		const summary = await reserve({ ...before, phase: "moved-out", movedOut }, {});
