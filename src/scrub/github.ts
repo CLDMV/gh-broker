@@ -47,6 +47,8 @@ import { readDestructionSet } from "../core/verbs/scrub/destruction.ts";
 import { readSnapshot, issueRows, pullsIn, type PullState, type SnapshotRead } from "../core/verbs/scrub/snapshot.ts";
 import { holdingIssueCount, readHoldingMarker, writeHoldingMarker, type HoldingMarker } from "../core/verbs/scrub/holding-lock.ts";
 import type { LockReason } from "../core/verbs/scrub/lock-reason.ts";
+import { issueHistories, type IssueHistories } from "./history.ts";
+import { lockIn } from "./lock-read.ts";
 import { maxDiscussionNumber, maxIssueNumber } from "../core/verbs/scrub/max-number.ts";
 import { npmRegistryPath } from "../core/verbs/scrub/npm-path.ts";
 import type { IssueMarks } from "./marks.ts";
@@ -139,6 +141,8 @@ export interface ScrubGithub {
 	issueNodeById(nodeId: string): Promise<{ nodeId: string; number: number; repoDatabaseId: number; lock?: ReadLock } | undefined>;
 	/** The labels and milestone an issue carries, undefined when there is no such issue. Throws when they can't all be read. */
 	issueMarks(nodeId: string): Promise<IssueMarks | undefined>;
+	/** Each issue with its texts, the earlier ones too: title, text, comments and renames (#536). */
+	issueHistories(nodeIds: string[]): Promise<IssueHistories>;
 	/** An issue node with its place, its creation time and the source repository id of each transfer on its timeline
 	 * (null where GitHub hides it). Undefined as for `issueNodeById`; anything unsettled throws. */
 	issueOrigin(nodeId: string): Promise<IssueOrigin | undefined>;
@@ -524,6 +528,7 @@ export function scrubGithub(source: () => Octokit, holdingRepo: string, opts: { 
 		transferIssueToHolding: (issueNodeId) => transferIssueOf(octokit(), issueNodeId, holding.owner, holding.repo, signal()),
 		issueNodeById: (nodeId) => issueNodeByIdOf(octokit(), nodeId, signal()),
 		issueMarks: (nodeId) => issueMarksOf(octokit(), nodeId, signal()),
+		issueHistories: (nodeIds) => issueHistories(octokit(), nodeIds, signal),
 		issueOrigin: (nodeId) => issueOriginOf(octokit(), nodeId, signal()),
 		issuesAt: (fullName, repoId, createdAt) => {
 			const { owner, repo } = split(fullName);
@@ -1274,23 +1279,6 @@ async function issueNodeOf(
 	const repoId = gqlNumber(repository, "databaseId", "repository");
 	const createdAt = gqlString(issue, "createdAt", "repository.issue");
 	return { nodeId, repoId, createdAt, ...lockIn(issue) };
-}
-
-/** GraphQL's lock reasons in the words the REST calls take. */
-const LOCK_WORDS = new Map<unknown, LockReason>([
-	["OFF_TOPIC", "off-topic"],
-	["TOO_HEATED", "too heated"],
-	["RESOLVED", "resolved"],
-	["SPAM", "spam"]
-]);
-
-/** The lock on an issue node, absent when it has none. A reason this broker couldn't put back is marked. */
-function lockIn(node: Record<string, unknown>): { lock?: ReadLock } {
-	if (node.locked !== true) return {};
-	const word = node.activeLockReason;
-	if (word === null || word === undefined) return { lock: { reason: null } };
-	const reason = LOCK_WORDS.get(word);
-	return { lock: reason ? { reason } : { reason: null, unknown: true } };
 }
 
 /** The issue transfer: the GraphQL `transferIssue` mutation (there is no REST issue
