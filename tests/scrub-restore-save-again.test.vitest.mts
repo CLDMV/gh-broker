@@ -19,12 +19,8 @@
  */
 
 import { describe, it, expect, vi, beforeEach, afterEach, afterAll } from "vitest";
-import { renameSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
-import { waive, writeScrubFile } from "../src/cli/scrub.ts";
-import { readScrubFile } from "../src/scrub/store.ts";
+import { writeScrubFile } from "../src/cli/scrub.ts";
 import type { ScrubGithub } from "../src/scrub/github.ts";
-import type { ScrubState } from "../src/scrub/types.ts";
 import { T0, actionArgs, chain, cleanRestoreDirs, iso, restoreHarness, scrubFixture } from "./helpers/scrub-restore-harness.mts";
 
 beforeEach(() => {
@@ -113,104 +109,6 @@ describe("grants GitHub refused, when the result can't be recorded", () => {
 			write(state, lines);
 		});
 		await expect(h.call(actionArgs({ action: "secret_access" }))).rejects.toThrow(`${did} — this is not recorded: `);
-	});
-});
-
-/** How a save after Actions was switched off again, or could not be, goes. */
-type Save = "lands the second time" | "is refused twice" | "can't read the state";
-
-/**
- * Root waives `actions` while the call is switching Actions on, so the call switches it off again and saves. `fails`
- * makes a later step of the same call fail, so that the save is the one of the error path.
- */
-async function switchedBack(fails: boolean, off: boolean, save: Save) {
-	let answered = false;
-	let left = save === "is refused twice" ? 2 : 1;
-	const setActionsPermissions = vi.fn(async (_name: string, patch: { enabled: boolean }) => {
-		if (patch.enabled) {
-			await waive(
-				[REPO, "actions", "actions", "--reason", "owner confirmed"],
-				{ otp: { statePath: join(h.dir, "otp.json") } } as never,
-				{
-					log: () => {},
-					error: () => {},
-					now: () => h.clock.t,
-					readStore: (path: string) => readScrubFile(path),
-					writeStore: (path: string, state: ScrubState, expected: string) => writeScrubFile(path, state, OWNER, { expected }),
-					rename: (from: string, to: string) => renameSync(from, to),
-					actionsEnabled: async () => false,
-					audit: () => {}
-				} as never
-			);
-			return;
-		}
-		answered = true;
-		if (save === "can't read the state") writeFileSync(h.statePath, "{");
-		if (!off) throw Object.assign(new Error("failed"), { status: 500 });
-	});
-	const later = fails
-		? {
-				defaultBranch: vi.fn(async () => {
-					throw Object.assign(new Error("rate limit"), { status: 429 });
-				})
-			}
-		: {};
-	const h = restoreHarness(
-		scrubFixture([
-			chain({
-				onboarding,
-				phase: "restored",
-				restoreKinds: { environments: ["prod", "prod/var/REGION", "prod/policy/main"] },
-				restoreFailures: { actions: [{ item: "actions", status: 403 }] }
-			})
-		]),
-		{ setActionsPermissions, ...later } as Partial<ScrubGithub>
-	);
-	const write = h.store.write.bind(h.store);
-	vi.spyOn(h.store, "write").mockImplementation((state, lines) => {
-		if (answered && save !== "can't read the state" && left > 0) {
-			left--;
-			writeScrubFile(h.statePath, h.readState(), OWNER);
-		}
-		write(state, lines);
-	});
-	const kinds = fails ? ["actions", "default_branch"] : ["actions"];
-	const said = await h.call(actionArgs({ action: "settings_restore", kinds })).then(
-		() => "ran",
-		(err: Error) => err.message
-	);
-	return { said, h };
-}
-
-const WORDS = { true: "Actions was switched off again", false: "Switching Actions off again failed, so Actions may be on" };
-const cases = [false, true].flatMap((fails) =>
-	[true, false].flatMap((off) =>
-		(["lands the second time", "is refused twice", "can't read the state"] as const).map(
-			(save) =>
-				[
-					`${fails ? "the call fails" : "the call ends"}, ${off ? "switched off" : "not switched off"}, the save ${save}`,
-					fails,
-					off,
-					save
-				] as const
-		)
-	)
-);
-
-describe("Actions switched off again, or not, before the save", () => {
-	it.each(cases)("%s", async (_name, fails, off, save) => {
-		const { said, h } = await switchedBack(fails, off, save);
-		if (save === "lands the second time") {
-			if (fails) expect(said).toContain("the restore failed (rate limit)");
-			else expect(said).toBe("ran");
-			expect(said).not.toContain("recorded");
-			const stored = h.readState().scrubs["scrub-1"]!.chains[0]!;
-			expect(stored.waivedItems.actions).toHaveLength(off ? 1 : 0);
-			return;
-		}
-		expect(said).toContain(WORDS[`${off}`]);
-		if (fails) expect(said).toContain("what this call restored could not be recorded (");
-		else if (save === "is refused twice") expect(said).toContain(`the restore ran on ${REPO} — this is not recorded: `);
 	});
 });
 

@@ -9249,14 +9249,11 @@ export class ScrubService implements ScrubVerbs {
 		} else {
 			this.requirePhase("settings_restore", scope.chain, context);
 		}
-		const requireNotWaived = (chain: ChainRecord, at: ScrubAudit): void => {
-			if (kinds.includes("actions") && actionsWaived(chain))
-				throw new ScrubRefusal(
-					`actions was waived, so the broker doesn't switch Actions on. Leave it out, or switch it on by hand: ${actionsSettings(chain.oldName)}`,
-					{ scrub: at }
-				);
-		};
-		requireNotWaived(scope.chain, context);
+		if (kinds.includes("actions") && actionsWaived(scope.chain))
+			throw new ScrubRefusal(
+				`actions was waived, so the broker doesn't switch Actions on. Leave it out, or switch it on by hand: ${actionsSettings(scope.chain.oldName)}`,
+				{ scrub: context }
+			);
 		if (phase !== "created" && later.some((k) => ACCESS_KINDS.includes(k)) && !(await this.onboardingOk(scope.chain)))
 			throw new ScrubRefusal(
 				"the access-granting kinds restore only once the onboarding run concluded success — dispatch org-onboarding.yml first (a dry run never counts)",
@@ -9275,10 +9272,7 @@ export class ScrubService implements ScrubVerbs {
 		// A repo whose privacy GitHub doesn't state is taken for private.
 		const waiting = live.private !== false ? waitingEnvironments(scope.chain) : [];
 		if (kinds.includes("actions") && waitingEnvironments(scope.chain).length > 0) requireEnvironments(waiting.length > 0);
-		const spentSession = await this.spendInAction(scope, caller, action, context, tokenHash, "settings", (chain, at, suffix) => {
-			this.requirePhase(action, chain, at, suffix);
-			requireNotWaived(chain, at);
-		});
+		const spentSession = await this.spendInAction(scope, caller, action, context, tokenHash, "settings");
 		// Read before anything is written. An operation with nothing to write is given back (#397).
 		const giveBack = (): Promise<string> => this.refundBudget(scope, spentSession, "settings");
 		const { reads, unread } = await this.readFirst(scope.chain, kinds, context).catch(async (err: unknown) => {
@@ -9380,40 +9374,24 @@ export class ScrubService implements ScrubVerbs {
 		});
 	}
 
-	/** Saves what a restore call applied and saw fail. When `actions` was waived while the call was switching Actions
-	 * on, Actions is switched off again first. */
+	/** Saves what a restore call applied and saw fail. */
 	private async saveRestore(
 		scope: { scrub: ScrubRecord; chain: ChainRecord; session: SessionRecord },
 		applied: Record<string, string[]>,
 		failed: Record<string, RestoreFailure[]>,
 		{ did, read }: { did: string; read?: () => ScrubState }
 	): Promise<ChainPhase> {
-		// A switch on that failed may still have landed, so a try counts, whatever it answered.
-		let tried = Boolean(applied.actions?.length || failed.actions?.length);
-		// The saved result settles the switch on's note.
-		const settled: Partial<ChainRecord> = tried ? { switching: null } : {};
-		const save = (warn = "") =>
-			this.savingAnswer(
-				did,
-				(state): ChainPhase | undefined => {
-					const scope2 = this.resolveSentScope(state, "settings_restore", scope);
-					if (tried && actionsWaived(scope2.chain)) return undefined;
-					const emit = (line: string): void => this.manualLine(scope.scrub.scrubId, scope.chain.oldName, line);
-					return this.recordRestoreResult(state, scope2, applied, failed, emit, settled).phase;
-				},
-				{ read, warn }
-			);
-		const phase = await save();
-		if (phase !== undefined) return phase;
-		const switched = await this.switchActionsOff(scope.chain, (failed.actions ??= []));
-		if (switched) failed.actions = failed.actions.filter((f) => f.item !== "actions:off");
-		applied.actions = [];
-		tried = false;
-		// Said whenever this save fails, on either path: what Actions is now is not in the record then.
-		const off = switched ? "Actions was switched off again" : "Switching Actions off again failed, so Actions may be on";
-		const saved = await save(off);
-		if (saved === undefined) throw new Error("the restore result was not saved — run settings_restore again");
-		return saved;
+		// The saved result settles the switch on's note. A switch on that failed may still have landed, so a try counts.
+		const settled: Partial<ChainRecord> = applied.actions?.length || failed.actions?.length ? { switching: null } : {};
+		return this.savingAnswer(
+			did,
+			(state): ChainPhase => {
+				const scope2 = this.resolveSentScope(state, "settings_restore", scope);
+				const emit = (line: string): void => this.manualLine(scope.scrub.scrubId, scope.chain.oldName, line);
+				return this.recordRestoreResult(state, scope2, applied, failed, emit, settled).phase;
+			},
+			{ read }
+		);
 	}
 
 	/** Record one restore call's applied items and broker-seen failures, and settle the
@@ -10920,7 +10898,7 @@ export class ScrubService implements ScrubVerbs {
 		context: ScrubAudit,
 		tokenHash: string,
 		budget: string,
-		// root's waive can move the phase while the call reads. dispatch brings its own check: its phase is its config entry's.
+		// dispatch brings its own check: its phase is its config entry's.
 		phaseCheck = (chain: ChainRecord, at: ScrubAudit, suffix: string): void => this.requirePhase(action, chain, at, suffix),
 		// The issue the action writes text into: what a search found in it no longer holds (#536).
 		rewrites?: number
