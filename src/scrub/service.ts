@@ -1814,12 +1814,9 @@ export class ScrubService implements ScrubVerbs {
 		if (identity) {
 			// A further session after the confirmed delete isn't held up by packages: issues may still wait in holding.
 			const deleted = continuation && this.deleteConfirmed(this.mustRead(), fullName, identity.id, scrubId);
-			this.refuseUnknownDestruction(
-				destruction,
-				"scrub reserve: ",
-				{ scrub: { action: "reserve", target: fullName } },
-				deleted ? { packages: false } : {}
-			);
+			this.refuseUnknownDestruction(deleted ? withoutPackages(destruction) : destruction, "scrub reserve: ", {
+				scrub: { action: "reserve", target: fullName }
+			});
 		}
 		// A further session's text says where the scrub stands: it names no packages.
 		if (!continuation) this.refuseTooLong([destruction], false, { scrub: { action: "reserve", target: fullName } });
@@ -2036,13 +2033,8 @@ export class ScrubService implements ScrubVerbs {
 
 	/** A destruction set with an unknown field is never reserved: the user's code acknowledges
 	 * what the broker read, and every later use of the code would be refused for it. */
-	private refuseUnknownDestruction(
-		set: DestructionSet,
-		prefix: string,
-		context: { scrub: ScrubAudit },
-		opts: { packages?: false } = {}
-	): void {
-		const unknownText = unknownDestructionText(set, opts);
+	private refuseUnknownDestruction(set: DestructionSet, prefix: string, context: { scrub: ScrubAudit }): void {
+		const unknownText = unknownDestructionText(set);
 		if (unknownText)
 			throw new ScrubRefusal(
 				`${prefix}the destruction read ${unknownText}. The user's code acknowledges what the broker read, so nothing is reserved until it reads.`,
@@ -3763,7 +3755,7 @@ export class ScrubService implements ScrubVerbs {
 			// and no total is unknown (should-fix 2): a capped read cannot prove "not grown".
 			const after = await drawRead("the destruction set", () => readForUse(github, item.name, item.id));
 			// In this order: another unknown field, other growth, unread packages, a package the approval doesn't cover.
-			const unknownText = unknownDestructionText(after, { packages: false });
+			const unknownText = unknownDestructionText(withoutPackages(after));
 			if (unknownText) return await bucket4(`${item.name}'s destruction read ${unknownText}, so the set cannot be compared`);
 			const grown = (): string =>
 				`${item.name}'s destruction set has grown since the reserve${grownPackagesText(item.destructionSet, after)}`;
@@ -3772,7 +3764,10 @@ export class ScrubService implements ScrubVerbs {
 			const stopsUnread = others.is === "unread" && others.unread.every((m) => m.names.every((n) => n === "stops"));
 			if (others.is !== "same" && !(stopsUnread && after.packages === null)) return await bucket4(grown());
 			if (after.packages === null)
-				await drawRead("the packages", () => Promise.reject(new Error(after.unread?.packages ?? "hit the walk cap")));
+				throw new ScrubRefusal(
+					`${item.name}: the packages could not be read (${after.unread?.packages ?? "hit the walk cap"}). ${whenUnread("draw").tail}`,
+					{ scrub: context }
+				);
 			if (stillApproved(approved, { set: after }).is !== "same") return await bucket4(grown(), false, "a package isn't in the approval");
 			if (grant.step === "delete") {
 				const count = after.pullRequests ?? 0;
@@ -4970,7 +4965,7 @@ export class ScrubService implements ScrubVerbs {
 					// read at the reserve) is null by design and compares against itself.
 					if (identity) {
 						const deleted = this.deleteConfirmed(state, fullName, identity.id, r2.scrubId);
-						const unknownText = unknownDestructionText(destruction, deleted ? { packages: false } : {});
+						const unknownText = unknownDestructionText(deleted ? withoutPackages(destruction) : destruction);
 						if (unknownText) refuseHere(`the destruction read ${unknownText}, so the set cannot be compared`);
 						const still = deleted
 							? stillApproved(withoutPackagesOf(approved), { set: withoutPackages(destruction) })

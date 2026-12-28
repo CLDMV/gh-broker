@@ -622,9 +622,8 @@ export function unknownDestructionKey(after: DestructionSet): string | null {
  * everything is known. It looks at the null counts and at `unread`, so a missing `wiki` or
  * `pages` flag counts too. A null with no recorded reason (a fixture's bare null) reads as
  * the walk cap, the wording it always had. Stars and watchers are shown only. */
-export function unknownDestructionText(set: DestructionSet, opts: { packages?: false } = {}): string | null {
-	const judged = opts.packages === false ? withoutPackages(set) : set;
-	const key = unknownDestructionKey(judged) ?? Object.keys(judged.unread ?? {}).find((k) => k !== "stars" && k !== "watchers") ?? null;
+export function unknownDestructionText(set: DestructionSet): string | null {
+	const key = unknownDestructionKey(set) ?? Object.keys(set.unread ?? {}).find((k) => k !== "stars" && k !== "watchers") ?? null;
 	if (key === null) return null;
 	return `${set.unread?.[key] ?? "hit the walk cap"} — ${key} is unknown`;
 }

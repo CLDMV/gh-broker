@@ -144,9 +144,9 @@ describe("the packages an approval doesn't cover (#390)", () => {
 	});
 
 	it("the count and the list's own changes are judged by package alone", () => {
-		const otherGrown = (before: unknown, after: unknown): unknown => (reservations as any).otherGrown(before, after);
-		expect(otherGrown(set([pkg(1)]), set([pkg(1), pkg(2)]))).toBe(false);
-		expect(otherGrown(set([pkg(1)]), READ_SET({ packages: 2 }))).toBe(true);
+		const { destructionGrown, withoutPackages } = reservations;
+		expect(destructionGrown(withoutPackages(set([pkg(1)])), withoutPackages(set([pkg(1), pkg(2)])))).toBe(false);
+		expect(destructionGrown(set([pkg(1)]), READ_SET({ packages: 2 }) as never)).toBe(true);
 	});
 
 	it("a refusal names each of them", () => {
@@ -285,8 +285,8 @@ describe("a further session and unknown packages (#390)", () => {
 	it("leaves the packages out of the unknowns only when asked", () => {
 		const text = (reservations as any).unknownDestructionText;
 		expect(text(unread)).toContain("packages is unknown");
-		expect(text(unread, { packages: false })).toBeNull();
-		expect(text(READ_SET({ releases: null, packages: null }), { packages: false })).toContain("releases is unknown");
+		expect(text(reservations.withoutPackages(unread as never))).toBeNull();
+		expect(text(reservations.withoutPackages(READ_SET({ releases: null, packages: null }) as never))).toContain("releases is unknown");
 	});
 
 	it("is reserved after the confirmed delete", async () => {
