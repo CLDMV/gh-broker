@@ -245,9 +245,12 @@ describe("the list in a delete's approval", () => {
 		expect(unseen[4]).toContain("- Private fork 3 more that the scrub token can't see — ");
 		const h = ready({}, { ...FULL, seen: undefined });
 		identities(h, false);
-		const open = listOf(await summaryOf(h, DELETE)).join("\n");
-		expect(open).toContain("- Public forks: 2 — ");
-		expect(open).not.toContain("Ask its owner to push open work elsewhere.");
+		const open = listOf(await summaryOf(h, DELETE));
+		// One line for each reason: this entry is the only one with its reason.
+		expect(open).toContain(
+			"- They belong to other people and can't be tied to the new repo. They stay and keep the old content: Public forks (2)"
+		);
+		expect(open.join("\n")).not.toContain("Ask its owner to push open work elsewhere.");
 	});
 });
 
