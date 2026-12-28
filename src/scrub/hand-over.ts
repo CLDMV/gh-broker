@@ -15,22 +15,9 @@
 
 /** A scrub given to another agent user and another key (#555): what that changes in the state. */
 import { closeOpenSessions, endGrants, withoutApprovals } from "./reservations.ts";
-import { markerHashOf, type BatchGrantRecord, type ChainRecord, type ScrubReservation, type ScrubState } from "./types.ts";
+import { markerHashOf, type ChainRecord, type ScrubState } from "./types.ts";
 
 type Scrub = ScrubState["scrubs"][string];
-
-/** Whether an approval carries the scrub's key. */
-const carries =
-	(scrub: Scrub) =>
-	(approval: { tokenHash: string }): boolean =>
-		approval.tokenHash === scrub.tokenHash;
-
-/** The approvals that carry the scrub's key. */
-export function ownApprovals(state: ScrubState, scrub: Scrub): { grants: BatchGrantRecord[]; reservation?: ScrubReservation } {
-	const grants = state.grants.filter(carries(scrub));
-	const r = state.reservation;
-	return { grants, ...(r && carries(scrub)(r) ? { reservation: r } : {}) };
-}
 
 /** The state with the scrub handed over, all in one: its chains, its key, its lock, and no session or approval of the
  * old key left. Its grants are ended, not only their ready items, so that none can be ready again. */
@@ -43,7 +30,7 @@ export function handOver(
 ): ScrubState {
 	const scrub = state.scrubs[scrubId];
 	if (!scrub) throw new Error(`no scrub ${scrubId} in the scrub store`);
-	const mine = carries(scrub);
+	const mine = (approval: { tokenHash: string }): boolean => approval.tokenHash === scrub.tokenHash;
 	const ended = withoutApprovals(
 		state,
 		{
@@ -64,7 +51,8 @@ export function handOver(
 		chains: scrub.chains.map((chain) => ({
 			...chain,
 			agent: to.agent,
-			handedOver: { at, from: chain.agent, to: to.agent },
+			// Handed to the same user again: who had it before that stays.
+			handedOver: { at, from: chain.agent === to.agent ? (chain.handedOver?.from ?? chain.agent) : chain.agent, to: to.agent },
 			sessions: closeOpenSessions(chain, at)
 		}))
 	};

@@ -327,7 +327,8 @@ export function uncheckedNote(unchecked: readonly string[]): string {
 /** What an approval of the chain's repo says is on record: the hand-over for every step, then a delete's records. */
 export function recordedFor(step: string, chain: ChainRecord | undefined): string[] {
 	const handed = chain?.handedOver;
-	const line = handed ? [`Handed over from ${handed.from} to ${handed.to} by root on ${pacificStamp(handed.at)}.`] : [];
+	const what = handed && (handed.from === handed.to ? "Given a new key" : `Handed over from ${handed.from} to ${handed.to}`);
+	const line = handed ? [`${what} by root on ${pacificStamp(handed.at)}.`] : [];
 	return [...line, ...recordedForDelete(step, chain)];
 }
 

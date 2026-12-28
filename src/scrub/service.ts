@@ -4883,6 +4883,9 @@ export class ScrubService implements ScrubVerbs {
 							);
 						if (existing && existing.tokenHash !== r2.tokenHash)
 							refuseHere(`scrub ${r2.scrubId} already exists with a different scrub token`);
+						// A hand-over may have given this key to another scrub while the reservation waited.
+						const held = existing ? undefined : heldBy(state.scrubs, r2.tokenHash);
+						if (held) refuseHere(held);
 						// maxNumber was read outside the mutex (phase A).
 						const openIdentity = identity;
 						if (!openIdentity) refuseHere("the repo could not be re-read at open");

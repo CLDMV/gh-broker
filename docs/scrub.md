@@ -365,7 +365,7 @@ A chain can hold several halts. Each `resume` flag takes only halts of its own k
 
 While the original was never deleted, only the steps for the issues and the lock apply.
 
-**After a hand-over.** Every later approval of a chain says from which agent to which root handed it over, and when. The marker on the holding repo keeps the first key's hash, which the state remembers. A key that a scrub had before opens nothing new.
+**After a hand-over.** Every later approval of a chain says from which agent to which root handed it over, or that root gave it a new key, and when.
 
 **Settling a transfer record.** A read that fails or settles nothing refuses, and nothing is changed. `--not-transferred` needs the source issue still in the old repo under the recorded number. `--adopted <node id>` needs an issue in the holding repo whose own transfer history names the chain's old repo and whose creation time is the record's, no chain having it on record, and no other unrecorded issue from that second, or pending record of that repo, that could be it. A pending record of another repo blocks it only when the issue's history names that repo too, so root can otherwise settle such records one after the other. Only pending records of the same scrub count, those of its ended chains too: a scrub starts with an empty holding repo, so an earlier scrub's record can't be of an issue that is there now. Where GitHub's answers can't settle a record, the refusal names `scrub retire`, and `--reason` where root may know which issue it is.
 
@@ -385,7 +385,7 @@ Status reporting lives in the agent's own `session_status` and `pending` actions
 
 ## Upgrading while a scrub is running
 
-A downgrade while a scrub is running isn't supported: an older version doesn't know a restore failure recorded because its list or the default branch could not be read, and it drops the note of a switch on of Actions. It also forgets a hand-over: the marker on the holding repo then no longer matches the scrub, so moving issues out and copying labels are refused. Moving issues back and `abort` still work, and once the holding repo is empty, `lock-clear` run twice removes first the lock and then the marker.
+A downgrade while a scrub is running isn't supported: an older version doesn't know a restore failure recorded because its list or the default branch could not be read, and it drops the note of a switch on of Actions. It also forgets a hand-over, so the marker on the holding repo no longer matches the scrub.
 
 Finish or retire every running scrub before upgrading. A scrub that was mid-walk when the broker was upgraded has its earlier archives in the old name-keyed file, and those do not count: `holding_delete` refuses to recover an original that is already gone from holding, and `relink state` refuses an original that was archived by the older version. `show-archive` still prints those files.
 
