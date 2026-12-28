@@ -67,7 +67,8 @@ const github = () =>
 			secrets: { repo: 0, environment: 0, dependabot: 0, codespaces: 0 },
 			deployKeys: 0,
 			stars: 2,
-			watchers: 2
+			watchers: 2,
+			stops: { archived: false, format: "sha1", immutable: [] }
 		})),
 		holdingIssues: vi.fn(async () => 0),
 		holdingMarker: vi.fn(async () => undefined),
