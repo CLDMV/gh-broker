@@ -27,7 +27,7 @@ import { randomBytes } from "node:crypto";
 import { SCRUB_DEFAULTS } from "../core/config.ts";
 import { fileSignature, StateBusy, writeFileAtomic, type AtomicWriteIo } from "./otp.ts";
 import { appendManualLine, manualEntry } from "../append-owned.ts";
-import { cleanHaltText, escapeText } from "../escape-text.ts";
+import { cleanHaltText, escapeText, sentence } from "../escape-text.ts";
 import { readdirSync } from "node:fs";
 import {
 	archiveFileName,
@@ -851,11 +851,11 @@ function writeReplaced(d: ScrubDeps, path: string, state: ScrubState, { aside, e
 			d.rename(aside, path);
 		} catch (back) {
 			throw new Error(
-				`${errMessage(err)}. The previous state is at ${aside}: sudo gh-broker scrub import ${aside} (moving it back failed: ${errMessage(back)})`,
+				`${sentence(errMessage(err))} The previous state is at ${aside}: sudo gh-broker scrub import ${aside} (moving it back failed: ${errMessage(back)})`,
 				{ cause: back }
 			);
 		}
-		throw new Error(`${errMessage(err)}. The previous state file is back in place.`, { cause: err });
+		throw new Error(`${sentence(errMessage(err))} The previous state file is back in place.`, { cause: err });
 	}
 }
 

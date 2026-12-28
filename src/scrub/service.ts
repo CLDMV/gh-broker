@@ -3206,7 +3206,12 @@ export class ScrubService implements ScrubVerbs {
 			const state = this.mustRead();
 			const refuseSave = (message: string): never => {
 				if (single)
-					this.voidHere(state, `${message}. The code was used; nothing was deleted and nothing is recorded as sent.`, context, otpAudit);
+					this.voidHere(
+						state,
+						`${sentence(message)} The code was used; nothing was deleted and nothing is recorded as sent.`,
+						context,
+						otpAudit
+					);
 				throw new ScrubRefusal(message, { scrub: context });
 			};
 			if (single) {
@@ -4582,7 +4587,7 @@ export class ScrubService implements ScrubVerbs {
 				found = await this.gh.findTransferredIssue(scope.chain.oldId, record.createdAt ?? "");
 			} catch (err) {
 				throw new ScrubRefusal(
-					`the transfer record for issue #${record.originalNumber} (node ${sourceNodeId}) could not be adopted: ${errMessage(err)}. The chain is halted until the record resolves; the recovery is root's "sudo gh-broker scrub resolve ${scope.chain.oldName} ${sourceNodeId}"`,
+					`the transfer record for issue #${record.originalNumber} (node ${sourceNodeId}) could not be adopted: ${sentence(errMessage(err))} The chain is halted until the record resolves; the recovery is root's "sudo gh-broker scrub resolve ${scope.chain.oldName} ${sourceNodeId}"`,
 					{ scrub: { action, scrubId: scope.scrub.scrubId, chain: scope.chain.oldName, target: scope.chain.oldName } }
 				);
 			}
@@ -5013,10 +5018,7 @@ export class ScrubService implements ScrubVerbs {
 		if (a.check) {
 			const refuseAfter = (message: string): never =>
 				refuse(
-					`${message
-						.replace(/\s*(—\s*)?nothing (was spent|is approved)\.?/gi, "")
-						.trim()
-						.replace(/\.$/, "")}. The code was used; nothing was done.`,
+					`${sentence(message.replace(/\s*(—\s*)?nothing (was spent|is approved)\.?/gi, "").trim())} The code was used; nothing was done.`,
 					otpAudit
 				);
 			try {
@@ -7181,7 +7183,7 @@ export class ScrubService implements ScrubVerbs {
 			requireReadableKinds(chain);
 		} catch (err) {
 			throw new ScrubRefusal(
-				`${errMessage(err)}. Nothing was run. The chain cannot finish with it: ask root to end it with "sudo gh-broker scrub retire ${chain.oldName}".`,
+				`${sentence(errMessage(err))} Nothing was run. The chain cannot finish with it: ask root to end it with "sudo gh-broker scrub retire ${chain.oldName}".`,
 				{ scrub: context }
 			);
 		}
