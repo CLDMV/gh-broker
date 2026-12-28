@@ -41,7 +41,7 @@ const REPO = "example-org/repo";
 const ONBOARDED = { workflow: "org-onboarding.yml", repo: "org/tools", runId: 5, bound: true, dispatchedAt: iso(T0) };
 const OWNER = { uid: process.getuid?.() ?? 0, gid: process.getgid?.() ?? 0 };
 
-const failWith = (status: number) => Object.assign(new Error("failed"), { status });
+const failWith = (status: number) => Object.assign(new Error("failed"), { status, response: { status } });
 const failing = (status: number) =>
 	vi.fn(async () => {
 		throw failWith(status);

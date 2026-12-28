@@ -69,7 +69,9 @@ function root(over: Partial<ChainRecord>) {
 		readStore: (path: string) => readScrubFile(path),
 		writeStore: (path: string, state: ScrubState, expected: string) => writeScrubFile(path, state, OWNER, { expected }),
 		rename: (from: string, to: string) => renameSync(from, to),
-		audit: () => {}
+		audit: () => {},
+		holdingRepoId: async () => 22,
+		issueNodeById: async () => undefined
 	};
 	const config = { otp: { statePath: join(h.dir, "otp.json") } } as never;
 	const retire = (...args: string[]) => scrubCommand("retire", [REPO, ...args], config, deps as never);

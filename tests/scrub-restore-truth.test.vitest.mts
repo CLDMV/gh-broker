@@ -52,7 +52,7 @@ const OTHERS: Record<string, string[]> = {
 	teams: ["infra"]
 };
 
-const failWith = (status: number) => Object.assign(new Error("failed"), { status });
+const failWith = (status: number) => Object.assign(new Error("failed"), { status, response: { status } });
 
 const snapshotWith = (kinds: Record<string, unknown>): ChainSnapshot => {
 	const base = chain().snapshot!;

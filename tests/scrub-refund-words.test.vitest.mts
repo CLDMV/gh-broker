@@ -240,6 +240,8 @@ function harness(seed: ScrubState) {
 		listRulesets: vi.fn(async () => []),
 		branchProtection: vi.fn(async () => null)
 	};
+	// GitHub's answer says whether a repo is private, and a transfer back reads it.
+	mocks.identity.mockImplementation(async (name: string) => ({ ...(await repoIdentity(name)), private: true }));
 	const service = new ScrubService(
 		store,
 		() => ({ holdingId: 2, protectedIds: new Set([1, 2]), scrubLogin: "repo-scrub" }),

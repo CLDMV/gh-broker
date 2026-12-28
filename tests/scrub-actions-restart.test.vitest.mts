@@ -53,7 +53,7 @@ const SETTINGS = `https://github.com/${REPO}/settings/actions`;
 const OWNER = { uid: process.getuid?.() ?? 0, gid: process.getgid?.() ?? 0 };
 const NOTE = { actions: iso(T0) };
 
-const failWith = (status: number) => Object.assign(new Error("failed"), { status });
+const failWith = (status: number) => Object.assign(new Error("failed"), { status, response: { status } });
 const failing = (status: number) =>
 	vi.fn(async () => {
 		throw failWith(status);

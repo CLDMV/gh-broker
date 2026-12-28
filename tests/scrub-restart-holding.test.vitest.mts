@@ -73,7 +73,9 @@ describe("resume --after-squat with issues recorded in holding", () => {
 		const h = built({ movedOut, claim: { number: 8, intent: "transfer-back", at: AT } });
 		const r = root(h, node);
 		await expect(r.run("resolve", "claim")).resolves.toBe(0);
-		await expect(r.resume()).rejects.toThrow(missing);
+		await expect(r.resume()).rejects.toThrow(
+			/issue #8 was being moved into the recreated repo, which is gone, .*sudo gh-broker scrub retire example-org\/repo/
+		);
 		expect(stored(h)).toMatchObject({ newId: 42, movedOut });
 		expect(r.issueNodeById).toHaveBeenCalledWith("node-1");
 	});

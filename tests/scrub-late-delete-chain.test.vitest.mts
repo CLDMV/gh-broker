@@ -80,6 +80,9 @@ function goneAfterSend(h: Harness, err: () => Promise<Error>): void {
 }
 /** The reads the archive before a move back makes, answered from the holding repo. */
 function archiveReads(h: Harness): void {
+	fn(h.github.identity).mockImplementation(async (fullName: string) =>
+		fullName === NAME ? { id: 11, fullName: NAME, private: true } : undefined
+	);
 	fn(h.github.issueNodeById).mockImplementation(async (nodeId: string) => ({
 		nodeId,
 		number: Number(nodeId.slice(-1)) + 100,
@@ -484,7 +487,7 @@ describe("the day said for a chain's archive", () => {
 		["with a `deleteSent`", { deleteSent: [iso(T0 - DAY)] }, 90],
 		["without one", {}, 30]
 	])("is the day the clean-up takes it, %s", (_what, extra, days) => {
-		const chain = chainFixture({ phase: "aborted", abortedAt: iso(T0), ...extra }) as unknown as ChainRecord;
+		const chain = chainFixture({ phase: "aborted", abortedAt: iso(T0), movedOut: {}, ...extra }) as unknown as ChainRecord;
 		expect(archiveNotice(chain)?.until).toBe(iso(T0 + days * DAY).slice(0, 10));
 	});
 });
