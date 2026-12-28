@@ -722,7 +722,7 @@ describe("a write of the walk that got no answer is adopted without budget", () 
 		const t = await reserved({ phase: "created", nextNumber: 1, maxNumber: 1, sessions: running(budgets), ...of }, budgets, {
 			live: 42,
 			dispatch: [ONBOARD],
-			gh: { issueAt: vi.fn(async () => issue) }
+			gh: { issueAt: vi.fn(async () => issue), issueNodeById: vi.fn(async () => ({ nodeId: node, number: 1, repoDatabaseId: 42 })) }
 		});
 		t.identity.mockResolvedValue({ id: 42, fullName: REPO, private: true } as never);
 		Object.assign(t.h.service, { repoIds: () => ({ holdingId: 22, protectedIds: new Set<number>(), scrubLogin: "repo-scrub" }) });

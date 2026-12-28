@@ -317,13 +317,13 @@ async function resume(rest: string[], config: ConfigLayer, d: ScrubDeps): Promis
 		// An issue on its way into it has to be in the holding repo still.
 		gone = openMoves(chain, Number.POSITIVE_INFINITY).filter((m) => m.to === "back");
 		if (gone.length > 0) {
-			const holdingId = await holdingForLook(d);
+			const holding = await holdingForLook(d);
 			const context = lookContext(
 				d,
 				() => read.state,
 				read.scrub.scrubId,
 				() => chain,
-				holdingId
+				holding
 			);
 			for (const move of gone) {
 				const seen = await lookById(context, move);
@@ -445,7 +445,7 @@ async function resume(rest: string[], config: ConfigLayer, d: ScrubDeps): Promis
 type Scoped = { scrub: ScrubRecord; chain: ChainRecord };
 
 /** What a look at a chain's open moves reads, for a root command. */
-function lookContext(d: ScrubDeps, state: () => ScrubState, scrubId: string, chain: () => ChainRecord, holdingId?: number): LookContext {
+function lookContext(d: ScrubDeps, state: () => ScrubState, scrubId: string, chain: () => ChainRecord, holding: HoldingId): LookContext {
 	return {
 		reads: {
 			issueNodeById: (id) => d.issueNodeById(id),
@@ -462,14 +462,22 @@ function lookContext(d: ScrubDeps, state: () => ScrubState, scrubId: string, cha
 		holdingId: () => holding(),
 		holdingIssuesAt: (createdAt) => d.holdingIssuesAt(holding(), createdAt)
 	};
-	function holding(): number {
-		if (holdingId === undefined) throw new Error("the holding repo does not resolve");
-		return holdingId;
-	}
 }
 
-/** The holding repo's id for a look; a failed read leaves the look unable to tell. */
-const holdingForLook = (d: ScrubDeps): Promise<number | undefined> => d.holdingRepoId().catch(() => undefined);
+/** The holding repo's id, or why it isn't known. */
+type HoldingId = () => number;
+
+/** The holding repo's id for a look. A failed read is kept: a look that needs the id can't tell, and says why. */
+const holdingForLook = (d: ScrubDeps): Promise<HoldingId> =>
+	d.holdingRepoId().then(
+		(id) => () => {
+			if (id === undefined) throw new Error("the holding repo does not resolve");
+			return id;
+		},
+		(err: unknown) => () => {
+			throw new Error(`the holding repo could not be read (${errMessage(err)})`, { cause: err });
+		}
+	);
 
 /**
  * A root command's look at the open moves: what has arrived is recorded in the chain, with its `manual.md`
@@ -480,7 +488,7 @@ async function lookMoves(d: ScrubDeps, state: ScrubState, { scrub, chain }: Scop
 	let current = chain;
 	const lines: string[] = [];
 	if (openMoves(current, d.now()).length === 0) return { chain, lines };
-	const holdingId = await holdingForLook(d);
+	const holding = await holdingForLook(d);
 	const at = new Date(d.now()).toISOString();
 	await settleMoves(
 		{
@@ -491,7 +499,7 @@ async function lookMoves(d: ScrubDeps, state: ScrubState, { scrub, chain }: Scop
 					() => state,
 					scrub.scrubId,
 					() => current,
-					holdingId
+					holding
 				),
 			save: async (arrivals) => {
 				for (const arrival of arrivals) {

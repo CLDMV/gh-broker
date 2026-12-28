@@ -5534,7 +5534,7 @@ export class ScrubService implements ScrubVerbs {
 			about,
 			{
 				...rules,
-				request: (move) => {
+				requestOf: (move) => {
 					const request = this.moveRequest(scope, action, context, move);
 					if (move.to === "holding") return request;
 					return {

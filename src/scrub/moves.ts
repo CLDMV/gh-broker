@@ -559,7 +559,7 @@ export interface MoveHost {
 
 /** What it takes to send a move on. */
 export interface MoveSender extends Pick<Sending, "sleep" | "refused" | "stops"> {
-	request: (move: OpenMove) => Request;
+	requestOf: (move: OpenMove) => Request;
 	again: (move: OpenMove) => Promise<boolean>;
 }
 
@@ -610,7 +610,7 @@ export async function settleMoves(
 	const outcome = await confirmMove({
 		open: true,
 		seen,
-		request: sender.request(move),
+		request: sender.requestOf(move),
 		look: () => lookAt(host.context(), move, openMoves(host.context().chain, now)),
 		again: () => sender.again(move),
 		sleep: sender.sleep,
