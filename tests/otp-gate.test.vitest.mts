@@ -21,6 +21,9 @@ import { OtpGate, OtpRefusal, UNLOCK_COMMAND, unlockCommand, windowText } from "
 import { DEFAULT_GATED, OTP_DEFAULTS, isGated, otpSettings, otpSetupProblem, readSeed } from "../src/otp/policy.ts";
 import { base32Encode, hotp, stepAt, totpAt } from "../src/otp/totp.ts";
 import { emptyState, emptyUser } from "../src/otp/state.ts";
+import { freeDisk, fullDiskAt } from "./helpers/full-disk.mts";
+
+vi.mock("node:fs", async (original) => (await import("./helpers/full-disk.mts")).fullDisk(await original()));
 
 const KEY = Buffer.from("12345678901234567890", "ascii");
 const SEED = base32Encode(KEY);
@@ -264,7 +267,7 @@ describe("OtpGate windows", () => {
 	});
 
 	it("refuses to open a window when the state can't be saved", () => {
-		const h = harness({ statePath: join(ROOT, "no-such-dir", "state.json") });
+		const h = harness({ statePath: fullDiskAt(join(ROOT, "no-such-dir", "state.json")) });
 		const r = refusal(() => h.auth(h.code()));
 		expect(r.message).toBe("OTP could not be checked: the broker could not save its OTP state. Nothing was run.");
 		expect(r.audit).toEqual({ otp: "refused" });
@@ -274,11 +277,11 @@ describe("OtpGate windows", () => {
 
 	it("after a failure that can't be saved, refuses that user until the counters are on disk", () => {
 		const missing = join(ROOT, "late-dir");
-		const h = harness({ statePath: join(missing, "state.json"), maxFailures: 2 });
+		const h = harness({ statePath: fullDiskAt(join(missing, "state.json")), maxFailures: 2 });
 		expect(() => h.auth("000000")).toThrow(rejected(1, 2));
 		const r = refusal(() => h.auth(h.code()));
 		expect(r.message).toBe("OTP could not be checked: the broker could not save its OTP state. Nothing was run.");
-		mkdirSync(missing);
+		freeDisk(join(missing, "state.json"));
 		expect(() => h.auth("000000")).toThrow(LOCKED_NOW); // the saved count is 1, so this is the 2nd bad code
 		expect(JSON.parse(readFileSync(join(missing, "state.json"), "utf8")).users.repo).toMatchObject({
 			failures: 0,

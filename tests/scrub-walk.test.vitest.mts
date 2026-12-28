@@ -160,7 +160,7 @@ function harness(seedState: ScrubState | undefined = scrubFixture([chainFixture(
 	const gate = { authorizeOnce: vi.fn(() => ({ otp: "single-use" as const })), lastScrubStep: vi.fn(() => 4242) };
 	let deleted = false; // a DELETE ran in this process: the owner list no longer shows the repo
 	const github: ScrubGithub = {
-		identity: vi.fn(async () => ({ id: 42, fullName: "example-org/repo" })), // the live id is the new id
+		identity: vi.fn(async () => ({ id: 42, fullName: "example-org/repo", private: true })), // the live id is the new id
 		runState: vi.fn(async () => ({ status: "completed", conclusion: "success" })),
 		maxIssueNumber: vi.fn(async () => 7),
 		destructionSet: vi.fn(async () => READ_SET()),
@@ -187,6 +187,7 @@ function harness(seedState: ScrubState | undefined = scrubFixture([chainFixture(
 		labels: vi.fn(async () => []),
 		milestones: vi.fn(async () => []),
 		createLabel: vi.fn(async () => {}),
+		updateLabel: vi.fn(async () => {}),
 		createMilestone: vi.fn(async () => {}),
 		holdingIssues: vi.fn(async () => 0),
 		holdingMarker: vi.fn(async () => ({ sha: "m1", content: { scrubId: "scrub-1", tokenHash: hashToken("tok-1") } })),
@@ -336,6 +337,7 @@ describe("the pacer counts every upstream write (round-4 M-B)", () => {
 		"grantOrgSecretRepo",
 		"dispatchWorkflow",
 		"createLabel",
+		"updateLabel",
 		"createMilestone",
 		"createHoldingLabel",
 		"createHoldingMilestone",
@@ -769,7 +771,7 @@ describe("holding_delete", () => {
 		expect(order).toEqual(["archive", "delete"]); // the archive is written first (N4)
 		const chain = h.readState().scrubs!["scrub-1"]!.chains[0]!;
 		expect(chain.movedOut["node-3"]).toMatchObject({ resolution: "rebuilt" });
-		const archive = h.store.readArchive("example-org/repo")!;
+		const archive = h.store.readArchive("example-org/repo", { scrubId: "scrub-1", oldId: 11 })!;
 		if (!archive.issues[0]!.comments[0]) throw new Error(`PROBE: ${JSON.stringify(archive.issues[0])}`);
 		expect(archive.issues[0]).toMatchObject({ originalNumber: 3, title: "t", nodeId: "node-3" });
 		expect(archive.issues[0]!.comments[0]!.body).toBe("a comment");
@@ -779,18 +781,22 @@ describe("holding_delete", () => {
 		const h = harness(scrubFixture([chainFixture({ movedOut: { "node-3": { originalNumber: 3, resolution: "rebuilt-pending" } } })]));
 		// The node is gone from holding, but the archive already carries the original.
 		(h.github.issueNodeById as ReturnType<typeof vi.fn>).mockResolvedValue(undefined);
-		h.store.appendArchive("example-org/repo", {
-			originalNumber: 3,
-			nodeId: "node-3",
-			title: "t",
-			body: "b",
-			state: "open",
-			createdAt: null,
-			closedAt: null,
-			labels: [],
-			comments: [],
-			archivedAt: iso(T0)
-		});
+		h.store.appendArchive(
+			"example-org/repo",
+			{
+				originalNumber: 3,
+				nodeId: "node-3",
+				title: "t",
+				body: "b",
+				state: "open",
+				createdAt: null,
+				closedAt: null,
+				labels: [],
+				comments: [],
+				archivedAt: iso(T0)
+			},
+			{ scrubId: "scrub-1", oldId: 11 }
+		);
 		const out = (await h.call(actionArgs({ action: "holding_delete", node: "node-3" }))) as { recovered: boolean };
 		expect(out.recovered).toBe(true);
 		expect(h.readState().scrubs!["scrub-1"]!.chains[0]!.movedOut["node-3"]).toMatchObject({ resolution: "rebuilt" });
@@ -870,18 +876,22 @@ describe("relink", () => {
 
 	it("maps original numbers through the accepted offset", async () => {
 		const h = harness(shifted());
-		h.store.appendArchive("example-org/repo", {
-			originalNumber: 2,
-			nodeId: "node-2",
-			title: "t",
-			body: "b",
-			state: "closed",
-			createdAt: null,
-			closedAt: null,
-			labels: [],
-			comments: [],
-			archivedAt: iso(T0)
-		});
+		h.store.appendArchive(
+			"example-org/repo",
+			{
+				originalNumber: 2,
+				nodeId: "node-2",
+				title: "t",
+				body: "b",
+				state: "closed",
+				createdAt: null,
+				closedAt: null,
+				labels: [],
+				comments: [],
+				archivedAt: iso(T0)
+			},
+			{ scrubId: "scrub-1", oldId: 11 }
+		);
 		const out = (await h.call(actionArgs({ action: "relink", original: 2, field: "state" }))) as { landed: number };
 		expect(out.landed).toBe(3); // original 2 + offset 1
 		expect(h.github.setIssueState).toHaveBeenCalledWith("example-org/repo", 3, "closed"); // the archive's state
@@ -1631,7 +1641,7 @@ describe("the walk's claims and recovery", () => {
 		expect(spent).toHaveLength(1); // exactly one consumed the number
 		expect(refused).toHaveLength(1);
 		expect((refused[0] as PromiseRejectedResult).reason).toMatchObject({
-			message: expect.stringMatching(/already claimed by a/)
+			message: expect.stringMatching(/a issue_transfer_back is already in flight/)
 		});
 	});
 
@@ -1655,18 +1665,22 @@ describe("the walk's claims and recovery", () => {
 			chainFixture({ holding: ["node-1"], movedOut: { "node-1": { originalNumber: 1, resolution: "rebuilt-pending" } } })
 		]);
 		const h = harness(state);
-		h.store.appendArchive("example-org/repo", {
-			originalNumber: 1,
-			nodeId: "node-1",
-			title: "t",
-			body: "b",
-			state: "open",
-			createdAt: null,
-			closedAt: null,
-			labels: [],
-			comments: [],
-			archivedAt: iso(T0)
-		});
+		h.store.appendArchive(
+			"example-org/repo",
+			{
+				originalNumber: 1,
+				nodeId: "node-1",
+				title: "t",
+				body: "b",
+				state: "open",
+				createdAt: null,
+				closedAt: null,
+				labels: [],
+				comments: [],
+				archivedAt: iso(T0)
+			},
+			{ scrubId: "scrub-1", oldId: 11 }
+		);
 		(h.github.deleteIssue as ReturnType<typeof vi.fn>).mockRejectedValue(Object.assign(new Error("boom"), { status: 502 }));
 		// The pre-delete read succeeds; the re-read after the failed delete does not.
 		const nodeReads: Array<unknown> = [
@@ -1742,7 +1756,11 @@ describe("the walk's claims and recovery", () => {
 				readStore: (path: string) => readScrubFile(path),
 				writeStore: (path: string, state: ScrubState, expected: string) => writeScrubFile(path, state, OWNER, { expected }),
 				rename: (from: string, to: string) => renameSync(from, to),
-				readArchive: (path: string) => readFileSync(path, "utf8")
+				readArchive: (path: string) => readFileSync(path, "utf8"),
+				holdingRepoId: async () => 2,
+				issueNodeById: async () => undefined,
+				issueOrigin: async (id: string) => ({ nodeId: id, number: 1, repoDatabaseId: 2, createdAt: iso(T0), from: [11] }),
+				holdingIssuesAt: async () => [{ nodeId: "node-9b", number: 9, from: [11] }]
 			}
 		);
 		expect(code).toBe(0);

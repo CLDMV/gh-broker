@@ -30,7 +30,20 @@
  */
 
 import type { Octokit } from "@octokit/core";
-import { gql, gqlArray, gqlObject, gqlOptional, recordOf, req, withSignal, type Endpoints, type SignalOption } from "./rest.ts";
+import {
+	gql,
+	gqlArray,
+	gqlObject,
+	gqlOptional,
+	isRecord,
+	readList,
+	recordOf,
+	req,
+	walkList,
+	withSignal,
+	type Endpoints,
+	type ListSpec
+} from "./rest.ts";
 import { isLockReason, type LockReason } from "./lock-reason.ts";
 
 export interface SnapshotRead {
@@ -55,29 +68,77 @@ export interface SnapshotRead {
 	orgSecretAccess: { actions: string[]; dependabot: string[]; variables: string[] };
 }
 
-const PAGE = 100;
-/** How many pages an array endpoint walks before the read is incomplete (and throws). */
-const PAGES = 10;
+/** The variables lists: GitHub serves 30 a page and allows 1,000 per organisation, so 34 pages. */
+const VARIABLE_PAGES = 34;
 
-/** Collect a paginated list; the page items come from `pick` (bare arrays by default). */
-async function collect<R extends keyof Endpoints>(
+/** A variable's identity is its name, and only when its value is a string: a row without a
+ * value would be restored as an empty variable and counted as applied. */
+const variableId = (row: Record<string, unknown>): unknown => (typeof row.value === "string" ? row.name : undefined);
+
+/** Read a whole list or throw `<route> <why>`: an unknown list is never a short one. The ids
+ * are the rows' identities in order, so a caller needing the names reads them from there. */
+async function listOf<R extends keyof Endpoints>(
 	octokit: Octokit,
 	route: R,
 	params: Endpoints[R]["parameters"],
-	opts: { signal?: AbortSignal },
-	pick?: (data: unknown) => unknown[],
-	pages = PAGES
-): Promise<unknown[]> {
-	const items: unknown[] = [];
-	for (let page = 1; page <= pages; page++) {
-		// The same spread-narrowing as collectList (rest.ts).
-		const pageParams = { ...params, per_page: PAGE, page, ...withSignal(opts) } as Endpoints[R]["parameters"] & SignalOption;
-		const res = await req(octokit, route, pageParams);
-		const pageItems = pick ? pick(res.data) : Array.isArray(res.data) ? res.data : [];
-		items.push(...pageItems);
-		if (pageItems.length < PAGE) return items;
+	list: ListSpec,
+	opts: { signal?: AbortSignal }
+): Promise<{ rows: Array<Record<string, unknown>>; ids: string[] }> {
+	const read = await readList(octokit, route, params, list, opts);
+	if (!read.known) throw new Error(`${String(route)} ${read.why}`);
+	// walkList has already checked that every row is a record, so nothing is left out here.
+	const rows: Array<Record<string, unknown>> = [];
+	for (const row of read.items) if (isRecord(row)) rows.push(row);
+	return { rows, ids: read.ids };
+}
+
+/** The whole-number test the counts and timers share. */
+const isCount = (value: unknown): value is number => typeof value === "number" && Number.isInteger(value) && value >= 0;
+
+/** Why an environment's detail cannot be restored whole, or undefined when it can: the one
+ * definition of the rule checks, shared by the snapshot read and the restore's up-front check.
+ * The restore skips what it cannot use, so a wrong shape would come back as an environment with
+ * less protection that counts as applied. A rule of a type that is not checked here, and
+ * `can_admins_bypass`, are kept as they are. The per-reviewer check is the snapshot read's alone:
+ * a reviewer without an id in an older snapshot is reported by the restore itself. */
+export function environmentProblem(detail: unknown, opts: { reviewers: boolean }): string | undefined {
+	if (!isRecord(detail) || Array.isArray(detail)) return "did not read back as an object";
+	if (detail.name === undefined && detail.protection_rules === undefined && detail.deployment_branch_policy === undefined)
+		return "read back with none of name, protection_rules or deployment_branch_policy";
+	const policy = detail.deployment_branch_policy;
+	if (policy !== undefined && policy !== null) {
+		if (!isRecord(policy) || typeof policy.protected_branches !== "boolean" || typeof policy.custom_branch_policies !== "boolean")
+			return "has a deployment_branch_policy without both protected_branches and custom_branch_policies as booleans";
 	}
-	throw new Error(`${String(route)} has more than ${pages * PAGE} items — the snapshot would be silently partial`);
+	if (detail.protection_rules === undefined) return undefined;
+	if (!Array.isArray(detail.protection_rules)) return "has protection_rules that are not a list";
+	for (const rule of detail.protection_rules) {
+		if (!isRecord(rule) || typeof rule.type !== "string") return "has a protection rule without a type";
+		if (rule.type === "wait_timer" && !isCount(rule.wait_timer)) return "has a wait_timer rule without a whole-number wait_timer";
+		if (rule.type === "branch_policy" && !isRecord(policy)) return "has a branch_policy rule but no deployment_branch_policy";
+		if (rule.type === "required_reviewers") {
+			if (rule.prevent_self_review !== undefined && typeof rule.prevent_self_review !== "boolean")
+				return "has a required_reviewers rule whose prevent_self_review is not a boolean";
+			if (!Array.isArray(rule.reviewers) || rule.reviewers.length === 0) return "has a required_reviewers rule without a list of reviewers";
+			if (!opts.reviewers) continue;
+			for (const entry of rule.reviewers) {
+				const reviewer = isRecord(entry) ? entry.reviewer : undefined;
+				if (!isRecord(entry) || (entry.type !== "User" && entry.type !== "Team") || !isRecord(reviewer) || typeof reviewer.id !== "number")
+					return "has a reviewer without a User or Team type and a numeric id";
+			}
+		}
+	}
+	return undefined;
+}
+
+/** Check an environment's detail the way the restore will use it: the snapshot is refused,
+ * naming the environment, instead of recording one that would come back with less protection. */
+function checkEnvironmentDetail(name: string, detail: unknown): void {
+	const why = environmentProblem(detail, { reviewers: true });
+	if (why === undefined) return;
+	throw new Error(
+		`environment "${name}" ${why} — the snapshot would restore it with less protection. Fix that environment's setting on the repo first: every open refuses it again until it reads.`
+	);
 }
 
 /** One GraphQL query's data.repository, or undefined on errors (the caller treats it as a failed read). */
@@ -112,6 +173,12 @@ export async function readSnapshot(
 	// the projection reads them directly (no casts).
 	const d = repoRes.data;
 	const ownerType = repoRes.data.owner?.type;
+	// The org access lists are read for an organisation and skipped for a user. A repo that
+	// names neither would silently lose them, so it is not a snapshot.
+	if (ownerType !== "Organization" && ownerType !== "User")
+		throw new Error(
+			"GET /repos/{owner}/{repo} gave no owner type of Organization or User — the snapshot would miss the organisation's access lists"
+		);
 	const mergeKeys = [
 		"allow_squash_merge",
 		"allow_merge_commit",
@@ -133,95 +200,116 @@ export async function readSnapshot(
 		if (mergeKeys.includes(key)) merge[key] = value;
 	}
 
-	const [labels, milestones, webhooks, collaborators, teams] = await Promise.all([
-		collect(octokit, "GET /repos/{owner}/{repo}/labels", { owner, repo }, opts),
-		collect(octokit, "GET /repos/{owner}/{repo}/milestones", { owner, repo, state: "all" }, opts),
-		collect(octokit, "GET /repos/{owner}/{repo}/hooks", { owner, repo }, opts),
-		collect(octokit, "GET /repos/{owner}/{repo}/collaborators", { owner, repo, affiliation: "direct" }, opts),
-		collect(octokit, "GET /repos/{owner}/{repo}/teams", { owner, repo }, opts)
+	const [labelRead, milestoneRead, webhookRead, collaboratorRead, teamRead] = await Promise.all([
+		listOf(octokit, "GET /repos/{owner}/{repo}/labels", { owner, repo }, { id: (row) => row.name }, opts),
+		listOf(
+			octokit,
+			"GET /repos/{owner}/{repo}/milestones",
+			{ owner, repo, state: "all" },
+			// The restore names a milestone by its title, so a row needs both.
+			{ id: (row) => (typeof row.title === "string" && row.title !== "" ? row.number : undefined) },
+			opts
+		),
+		listOf(octokit, "GET /repos/{owner}/{repo}/hooks", { owner, repo }, { id: (row) => row.id }, opts),
+		listOf(octokit, "GET /repos/{owner}/{repo}/collaborators", { owner, repo, affiliation: "direct" }, { id: (row) => row.login }, opts),
+		listOf(octokit, "GET /repos/{owner}/{repo}/teams", { owner, repo }, { id: (row) => row.slug }, opts)
 	]);
+	const labels = labelRead.rows;
+	const milestones = milestoneRead.rows;
+	const webhooks = webhookRead.rows;
+	const collaborators = collaboratorRead.rows;
+	const teams = teamRead.rows;
 
-	// Custom properties, variables, environments.
-	const props = await req(octokit, "GET /repos/{owner}/{repo}/properties/values", { owner, repo, ...withSignal(opts) });
-	const customProperties = Array.isArray(props.data) ? props.data : [];
-	const variableItems = await collect(octokit, "GET /repos/{owner}/{repo}/actions/variables", { owner, repo }, opts, (data) => {
-		// The checked narrowing (typeof) — this route wraps its items in `variables`.
-		if (Array.isArray(data)) return data;
-		const record = recordOf(data);
-		if (!record) return [];
-		const wrapped = record.variables;
-		return Array.isArray(wrapped) ? wrapped : [];
-	});
+	// Custom properties, variables, environments. The properties answer is not paged, so a
+	// list of 100 or more is complete: only its rows are checked, never the cap.
+	const props = await walkList(
+		octokit,
+		"GET /repos/{owner}/{repo}/properties/values",
+		{ owner, repo },
+		{ id: (row) => row.property_name, pages: 1 },
+		opts
+	);
+	if ("why" in props) throw new Error(`GET /repos/{owner}/{repo}/properties/values ${props.why}`);
+	const customProperties = props.rows;
+	const variableItems = (
+		await listOf(
+			octokit,
+			"GET /repos/{owner}/{repo}/actions/variables",
+			{ owner, repo },
+			{ key: "variables", id: variableId, pages: VARIABLE_PAGES },
+			opts
+		)
+	).rows;
 	const variables = { total_count: variableItems.length, variables: variableItems };
 
 	// Environments: the list plus, per environment, its variables (paginated to the cap),
 	// its secret COUNT, its protection rules, and its deployment branch policies — the
 	// detail response's `deployment_branch_policy` plus, when custom, the policies list
 	// (https://docs.github.com/en/rest/deployments/branch-policies).
-	const envItems = await collect(octokit, "GET /repos/{owner}/{repo}/environments", { owner, repo }, opts, (data) => {
-		// The checked narrowing (typeof) — the environments route wraps its items.
-		if (Array.isArray(data)) return data;
-		const record = recordOf(data);
-		if (!record) return [];
-		const wrapped = record.environments;
-		return Array.isArray(wrapped) ? wrapped : [];
-	});
+	const envList = await listOf(
+		octokit,
+		"GET /repos/{owner}/{repo}/environments",
+		{ owner, repo },
+		{ key: "environments", id: (row) => row.name },
+		opts
+	);
 	const environments: Array<Record<string, unknown>> = [];
-	for (const item of envItems) {
-		const env = recordOf(item);
-		if (!env || typeof env.name !== "string") continue;
+	for (const name of envList.ids) {
 		const detail = await req(octokit, "GET /repos/{owner}/{repo}/environments/{environment_name}", {
 			owner,
 			repo,
-			environment_name: env.name,
+			environment_name: name,
 			...withSignal(opts)
 		});
-		const envVarItems = await collect(
-			octokit,
-			"GET /repos/{owner}/{repo}/environments/{environment_name}/variables",
-			{ owner, repo, environment_name: env.name },
-			opts,
-			(data) => {
-				// The checked narrowing (typeof) — this route wraps its items in `variables`.
-				if (Array.isArray(data)) return data;
-				const record = recordOf(data);
-				if (!record) return [];
-				const wrapped = record.variables;
-				return Array.isArray(wrapped) ? wrapped : [];
-			}
-		);
+		checkEnvironmentDetail(name, detail.data);
+		const envVarItems = (
+			await listOf(
+				octokit,
+				"GET /repos/{owner}/{repo}/environments/{environment_name}/variables",
+				{ owner, repo, environment_name: name },
+				{ key: "variables", id: variableId, pages: VARIABLE_PAGES },
+				opts
+			)
+		).rows;
 		const envSecrets = await req(octokit, "GET /repos/{owner}/{repo}/environments/{environment_name}/secrets", {
 			owner,
 			repo,
-			environment_name: env.name,
+			environment_name: name,
 			per_page: 1,
 			...withSignal(opts)
 		});
+		const secretCount = envSecrets.data.total_count;
+		if (!isCount(secretCount))
+			throw new Error(
+				`GET /repos/{owner}/{repo}/environments/{environment_name}/secrets gave no whole-number total for environment "${name}"`
+			);
 		let branchPolicies: Record<string, unknown> | undefined;
 		// The map's typed env detail carries deployment_branch_policy.
 		const policy = detail.data.deployment_branch_policy;
 		if (policy?.custom_branch_policies === true) {
-			const policyItems = await collect(
-				octokit,
-				"GET /repos/{owner}/{repo}/environments/{environment_name}/deployment-branch-policies",
-				{ owner, repo, environment_name: env.name },
-				opts,
-				(data) => {
-					// The checked narrowing (typeof) — this route wraps its items in `branch_policies`.
-					if (Array.isArray(data)) return data;
-					const record = recordOf(data);
-					if (!record) return [];
-					const wrapped = record.branch_policies;
-					return Array.isArray(wrapped) ? wrapped : [];
-				}
-			);
+			// A branch and a tag policy may share a name, so the type is part of the identity.
+			const policyItems = (
+				await listOf(
+					octokit,
+					"GET /repos/{owner}/{repo}/environments/{environment_name}/deployment-branch-policies",
+					{ owner, repo, environment_name: name },
+					{
+						key: "branch_policies",
+						id: (row) => {
+							if (row.type !== undefined && row.type !== "branch" && row.type !== "tag") return undefined;
+							return typeof row.name === "string" && row.name !== "" ? `${row.type ?? "branch"}:${row.name}` : undefined;
+						}
+					},
+					opts
+				)
+			).rows;
 			branchPolicies = { total_count: policyItems.length, branch_policies: policyItems };
 		}
 		environments.push({
-			name: env.name,
+			name,
 			detail: detail.data,
 			variables: { total_count: envVarItems.length, variables: envVarItems },
-			secretCount: envSecrets.data.total_count,
+			secretCount,
 			...(branchPolicies ? { branchPolicies } : {})
 		});
 	}
@@ -241,9 +329,15 @@ export async function readSnapshot(
 	// Per-issue lock and pin state, over every issue (state=all — they share the sequence).
 	// The walk is UNBOUNDED: a cap here would throw after the code is spent, making a large
 	// repo unscrubbable — the reserve is where a size refusal belongs, not here.
-	const issues = opts.light
-		? []
-		: await collect(octokit, "GET /repos/{owner}/{repo}/issues", { owner, repo, state: "all" }, opts, undefined, Number.POSITIVE_INFINITY);
+	const issueList = opts.light
+		? { rows: [], ids: [] }
+		: await listOf(
+				octokit,
+				"GET /repos/{owner}/{repo}/issues",
+				{ owner, repo, state: "all" },
+				{ id: (row) => (typeof row.number === "number" ? row.number : undefined), pages: Number.POSITIVE_INFINITY },
+				opts
+			);
 	const pinned = new Set<number>();
 	// A failed pin query is a FAILED READ (an all-unpinned snapshot would silently lose the
 	// pins) — repositoryQuery's undefined propagates as a throw here.
@@ -261,24 +355,27 @@ export async function readSnapshot(
 	const nodes = gqlArray(pinnedIssuesNode, "nodes", "pinnedIssues");
 	for (const raw of nodes) {
 		const node = gqlObject(raw, "pinnedIssues.nodes[]");
+		// A node without an issue number is a pin the snapshot cannot name: it would restore unpinned.
 		const issueRecord = recordOf(gqlOptional(node, "issue"));
-		if (!issueRecord) continue; // a node without an issue
-		const number = gqlOptional(issueRecord, "number");
-		if (typeof number === "number") pinned.add(number);
+		const number = issueRecord ? gqlOptional(issueRecord, "number") : undefined;
+		if (typeof number !== "number" || !Number.isInteger(number))
+			throw new Error("the pinned-issues query returned a pinned issue without a number — the snapshot would be silently partial");
+		pinned.add(number);
 	}
 	const issueState: Record<string, { locked: boolean; pinned: boolean; activeLockReason: LockReason | null }> = {};
-	for (const item of issues) {
-		const issue = recordOf(item);
-		if (!issue || typeof issue.number !== "number" || issue.pull_request !== undefined) continue;
+	for (const [at, issue] of issueList.rows.entries()) {
+		// A row is a pull request only when `pull_request` is an object.
+		if (isRecord(issue.pull_request)) continue;
+		const number = Number(issueList.ids[at]);
 		// There is no GET for an issue's lock: the issue objects the list just returned
 		// carry `locked` (and active_lock_reason) directly
 		// (https://docs.github.com/en/rest/issues/issues#list-repository-issues).
 		const activeLockReason = issue.active_lock_reason;
 		// A reason outside GitHub's own list reads as null — nothing foreign reaches the
 		// store, and nothing foreign ever reaches the PATCH (round-3 item 5).
-		issueState[String(issue.number)] = {
+		issueState[String(number)] = {
 			locked: issue.locked === true,
-			pinned: pinned.has(issue.number),
+			pinned: pinned.has(number),
 			activeLockReason: isLockReason(activeLockReason) ? activeLockReason : null
 		};
 	}
@@ -337,43 +434,38 @@ export async function readSnapshot(
 			}
 		];
 		for (const family of families) {
-			const names = await collect(octokit, family.list, { org: owner }, opts, (data) => {
-				// The checked narrowing (typeof) — the list routes wrap their items in
-				// `secrets` or `variables`.
-				if (Array.isArray(data)) return data;
-				const record = recordOf(data);
-				if (!record) return [];
-				const wrapped = record.secrets ?? record.variables;
-				return Array.isArray(wrapped) ? wrapped : [];
-			});
-			for (const item of names) {
-				const record = recordOf(item);
-				if (!record || typeof record.name !== "string") continue;
+			const variablesFamily = family.list === "GET /orgs/{org}/actions/variables";
+			const names = await listOf(
+				octokit,
+				family.list,
+				{ org: owner },
+				{ key: variablesFamily ? "variables" : "secrets", id: (row) => row.name, pages: variablesFamily ? VARIABLE_PAGES : 10 },
+				opts
+			);
+			for (const name of names.ids) {
 				const detail = await req(octokit, family.detailRoute, {
-					...family.detailParams(record.name),
+					...family.detailParams(name),
 					...withSignal(opts)
 				});
 				// Every family's detail carries `visibility` (the docs mark it REQUIRED for
-				// all three) and the selected-repositories read answers 409 when it is not
-				// "selected" — so the gate is unconditional and reads the field directly.
-				const detailData = detail.data;
-				if (typeof detailData !== "object" || detailData === null) continue;
-				if (!("visibility" in detailData) || detailData.visibility !== "selected") continue;
+				// all three). A missing or foreign one would read as "not shared", so it is
+				// thrown, and the selected-repositories read answers 409 when it is not
+				// "selected".
+				const visibility = recordOf(detail.data)?.visibility;
+				if (visibility !== "all" && visibility !== "private" && visibility !== "selected")
+					throw new Error(`${String(family.detailRoute)} gave no visibility of all, private or selected for "${name}"`);
+				if (visibility !== "selected") continue;
 				// The selected-repos list is read through the family's own typed repositories
 				// route, paginated fully — the detail response's inline list is only a first
 				// page, so the walk decides.
-				const repos = (
-					await collect(octokit, family.reposRoute, family.reposParams(record.name), opts, (data) => {
-						// The checked narrowing (typeof) — the repositories route wraps its
-						// items in `repositories`.
-						if (Array.isArray(data)) return data;
-						const record = recordOf(data);
-						if (!record) return [];
-						const wrapped = record.repositories;
-						return Array.isArray(wrapped) ? wrapped : [];
-					})
-				).filter((r): r is { id: number } => typeof r === "object" && r !== null && "id" in r && typeof r.id === "number");
-				if (repos.some((r) => r.id === repoId)) family.into.push(record.name);
+				const repos = await listOf(
+					octokit,
+					family.reposRoute,
+					family.reposParams(name),
+					{ key: "repositories", id: (row) => (typeof row.id === "number" ? row.id : undefined) },
+					opts
+				);
+				if (repos.ids.includes(String(repoId))) family.into.push(name);
 			}
 		}
 	}

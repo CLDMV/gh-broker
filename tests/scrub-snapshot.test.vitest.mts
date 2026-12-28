@@ -221,7 +221,7 @@ describe("the snapshot read", () => {
 		const snap = await readSnapshot(octokit(routes), "example-org", "repo", 11);
 		expect(Object.keys(snap.issueState)).toHaveLength(5101);
 		expect(snap.issueState["1"]).toEqual({ locked: false, pinned: false, activeLockReason: null });
-		expect(pages).toBe(52); // 51 full pages plus the short one
+		expect(pages).toBe(104); // 51 full pages plus the short one, read twice
 	});
 
 	it("an active_lock_reason outside GitHub's own values reads as null (round-3 item 5)", async () => {

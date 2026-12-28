@@ -19,17 +19,18 @@ It runs as a dedicated `gh-broker` system user, holds a read-scoped and a write-
 
 ## ✨ What's New
 
-### Latest: v0.21.1 (December 2026)
+### Latest: v0.21.2 (December 2026)
 
-- **Dev tooling only.** The pre-commit lint and format hook now installs from a git worktree as well as a normal clone, and the dev tools move to `@cldmv/fix-headers` 2.9.0, `@cldmv/configs` 1.8.1 and `@cldmv/vitest-runner` 2.2.4. The broker behaves exactly as it did in v0.21.0.
-- [View full v0.21.1 Changelog](https://github.com/CLDMV/gh-broker/blob/master/docs/changelog/v0/v0.21.1.md)
+- **`scrub` fixes.** Private repositories work; they used to be refused outright. All the root recovery commands run, `--help` no longer runs the command, and mistyped commands are refused.
+- **Clearer approvals.** Approving a list of repositories now shows what each one would lose, works for npm acknowledgements, and records the code it used. A secret swapped between approval and delete is noticed. The guide covers approving a list and the token's full permission list.
+- [View full v0.21.2 Changelog](https://github.com/CLDMV/gh-broker/blob/master/docs/changelog/v0/v0.21.2.md)
 
 ### Recent Releases
 
+- **v0.21.1** (December 2026) — the pre-commit hook installs from a git worktree, and the dev tools move to `@cldmv/fix-headers` 2.9.0, `@cldmv/configs` 1.8.1 and `@cldmv/vitest-runner` 2.2.4 ([Changelog](https://github.com/CLDMV/gh-broker/blob/master/docs/changelog/v0/v0.21.1.md))
 - **v0.21.0** (December 2026) — `npm_scaffold` creates approved unscoped packages, `merge_pull_request` paces back-to-back merges and recovers from a 5xx, and writes are never resent after they may have reached GitHub ([Changelog](https://github.com/CLDMV/gh-broker/blob/master/docs/changelog/v0/v0.21.0.md))
 - **v0.20.2** (December 2026) — a fix for a scrub crash test that could compare against a stale read of the store, and dev tooling on `@cldmv/vitest-runner` 2.1.0 and `@cldmv/configs` 1.7.1 ([Changelog](https://github.com/CLDMV/gh-broker/blob/master/docs/changelog/v0/v0.20.2.md))
 - **v0.20.1** (December 2026) — a CLA check for pull requests from forks, and a fix for a flaky scrub crash test that raced the restarted daemon's repo-id check ([Changelog](https://github.com/CLDMV/gh-broker/blob/master/docs/changelog/v0/v0.20.1.md))
-- **v0.20.0** (December 2026) — `scrub`, a write tool that rebuilds a repository in place and brings every issue back on its original number, gated by a separate single-use authenticator code ([Changelog](https://github.com/CLDMV/gh-broker/blob/master/docs/changelog/v0/v0.20.0.md))
 
 📚 For the complete version history, see the [docs/changelog/](https://github.com/CLDMV/gh-broker/tree/master/docs/changelog/) folder.
 
@@ -283,7 +284,7 @@ config.sample.json   a full config with placeholder values, for reference only
 - **[Tools Reference](docs/TOOLS.md)** — every custom and augmented tool: `report_unlabeled`, `report_security_alerts`, `report_alert_status`, `report_release_prs`, `report_release_changes`, `report_dependents`, `report_custom_properties`, `report_ci_status`, `content_edit_history`, the `pull_request_read` and `list_pull_requests` `ciVerbosity` extensions, `issue_labels`, `npm_scaffold`, `resolve_review_thread`/`reply_review_thread`, `minimize_comment`, `delete_branch`, `dismiss_alert`, `ghcr_push`/`ghcr_push_status`/`ghcr_tags`, `otp_status`, the OTP gate and the deny list, and how to add a new one
 - **[Agent-as-Separate-User Model](docs/agent-user-model.md)** — the isolation model behind "use ≠ possession": users, groups, filesystem permissions, verified against a real host
 - **[Deploy Architecture](docs/deploy-architecture.md)** — config merge, secret store backends, node handling, the installer's full flow
-- **[Repo Scrub](docs/scrub.md)** — move a repository to a new name without losing issue numbers, threads or settings: the config block, the scrub PAT's permissions, the root commands, and the user's part in the loop
+- **[Repo Scrub](docs/scrub.md)** — recreate a repository under the same name without losing issue numbers, threads or settings: the config block, the scrub PAT's permissions, the root commands, and the user's part in the loop
 - **[Install Guide](deploy/README.md)** — prerequisites, PAT scopes, install/upgrade command, flags
 - **[Changelog](docs/changelog/)** — per-version release notes
 

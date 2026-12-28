@@ -200,6 +200,8 @@ export class FakeGitHub {
 	async listen(): Promise<void> {
 		await new Promise<void>((resolve) => {
 			this.server = createServer((req, res) => void this.serve(req, res));
+			// An idle connection is never closed from this side: a client that is slow to notice would send its next request into it.
+			this.server.keepAliveTimeout = 0;
 			this.server.listen(0, "127.0.0.1", () => {
 				const addr = this.server.address();
 				const port = typeof addr === "object" && addr ? addr.port : 0;
@@ -211,6 +213,7 @@ export class FakeGitHub {
 	}
 
 	close(): Promise<void> {
+		this.server.closeAllConnections();
 		return new Promise((resolve) => this.server.close(() => resolve()));
 	}
 
@@ -968,17 +971,17 @@ export class FakeGitHub {
 				return { body: { enabled_repositories: [], allowed_actions: "selected" } };
 			// The actions-ORG-SECRET detail (the org-variable detail is served below — the
 			// real routes both ride under actions/, so this guard must not swallow it).
-			if (p[3] === "secrets" && p[2] === "actions" && p[4] && method === "GET") {
+			if (p[3] === "secrets" && p[2] === "actions" && p[4] && p.length === 5 && method === "GET") {
 				const fam = this.orgSecrets.actions.find((s) => s.name === p[4]);
 				if (!fam) return notFound;
 				return { body: { visibility: "selected", selected_repositories: { repositories: fam.repos.map((id) => ({ id })) } } };
 			}
-			if (p[3] === "secrets" && p[2] === "dependabot" && p[4] && method === "GET") {
+			if (p[3] === "secrets" && p[2] === "dependabot" && p[4] && p.length === 5 && method === "GET") {
 				const fam = this.orgSecrets.dependabot.find((s) => s.name === p[4]);
 				if (!fam) return notFound;
 				return { body: { visibility: "selected", selected_repositories: { repositories: fam.repos.map((id) => ({ id })) } } };
 			}
-			if (p[2] === "actions" && p[3] === "variables" && p[4] && method === "GET") {
+			if (p[2] === "actions" && p[3] === "variables" && p[4] && p.length === 5 && method === "GET") {
 				const variable = this.orgSecrets.variables.find((v) => v.name === p[4]);
 				if (!variable) return notFound;
 				return {
@@ -1074,6 +1077,7 @@ export class FakeGitHub {
 			created_at: i.created_at,
 			closed_at: i.closed_at,
 			labels: i.labels,
+			comments: i.comments.length,
 			milestone: i.milestone,
 			locked: i.locked,
 			active_lock_reason: i.active_lock_reason,
@@ -1239,7 +1243,9 @@ export class FakeGitHub {
 					body: {
 						data: {
 							repository: {
+								hasIssuesEnabled: repo.has_issues,
 								issues: {
+									totalCount: issues.filter((i) => i.pull_request === undefined).length,
 									pageInfo: { hasNextPage: after + 100 < issues.length, endCursor: page.at(-1)?.node_id ?? null },
 									nodes: page.map((i) => ({
 										id: i.node_id,
@@ -1269,6 +1275,9 @@ export class FakeGitHub {
 						}
 					}
 				};
+			}
+			if (query.includes("discussions(first:1 ")) {
+				return { body: { data: { repository: { discussions: { nodes: [] } } } } };
 			}
 			return { body: { data: { repository: { id: repo.node_id } } } };
 		}

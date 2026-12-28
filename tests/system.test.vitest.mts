@@ -41,6 +41,9 @@ vi.mock("node:fs", () => ({
 // The runtime-dependency walk has its own tests (runtime-deps.test); here it is the list deployDist copies.
 const rd = vi.hoisted(() => ({ runtimeDepDirs: vi.fn(), copyRuntimeDeps: vi.fn() }));
 vi.mock("../src/cli/runtime-deps.ts", () => rd);
+// The atomic writer has its own tests; here it is what writeCredsDropin hands its text to.
+const wa = vi.hoisted(() => ({ fsyncPath: vi.fn(), resolveWriteTarget: (p: string) => p, writeFileFollowingLink: vi.fn() }));
+vi.mock("../src/write-all.ts", () => wa);
 
 import * as fs from "node:fs";
 import * as sys from "../src/cli/system.ts";
@@ -117,7 +120,7 @@ describe("run / has / isRoot", () => {
 
 describe("user / group lookups", () => {
 	it("userExists / groupExists use the exit status", () => {
-		route({ id: ok(), getent: fail(2) });
+		route({ "getent passwd": ok(), "getent group": fail(2) });
 		expect(sys.userExists("u")).toBe(true);
 		expect(sys.groupExists("g")).toBe(false);
 	});
@@ -162,7 +165,7 @@ describe("account creation", () => {
 	});
 
 	it("ensureServiceUser creates a missing user", () => {
-		route({ getent: ok(), id: fail(1) });
+		route({ "getent group": ok(), "getent passwd": fail(2) });
 		sys.ensureServiceUser("svc", "svcg");
 		const useradd = calls().find((c) => c.startsWith("useradd"))!;
 		expect(useradd).toContain("--system --gid svcg --home-dir");
@@ -269,7 +272,7 @@ describe("systemd-creds", () => {
 		route({});
 		f.existsSync.mockReturnValue(true);
 		sys.writeCredsDropin(["a", "b"], "/etc/gh-broker/creds");
-		const [path, body, opts] = f.writeFileSync.mock.calls[0];
+		const [path, body, opts] = wa.writeFileFollowingLink.mock.calls[0]!;
 		expect(path).toBe("/etc/systemd/system/gh-broker.service.d/creds.conf");
 		expect(body).toBe(
 			"[Service]\nLoadCredentialEncrypted=a:/etc/gh-broker/creds/a.cred\nLoadCredentialEncrypted=b:/etc/gh-broker/creds/b.cred\n"
@@ -277,7 +280,7 @@ describe("systemd-creds", () => {
 		expect(opts).toEqual({ mode: 0o644 });
 		expect(calls()).toContain("systemctl daemon-reload");
 		sys.writeCredsDropin([], "/c", "other.service");
-		expect(f.writeFileSync.mock.calls[1][0]).toBe("/etc/systemd/system/other.service.d/creds.conf");
+		expect(wa.writeFileFollowingLink.mock.calls[1]![0]).toBe("/etc/systemd/system/other.service.d/creds.conf");
 	});
 
 	it("removeCredsDropin removes the drop-in and reloads only when it exists", () => {
@@ -1021,13 +1024,6 @@ describe("directories, unit and service", () => {
 		expect(() => sys.deployDist("/src/dist", "/opt/gh-broker", "svc", "g")).toThrow("runtime dependency x");
 		expect(f.mkdirSync).not.toHaveBeenCalled();
 		expect(calls().some((c) => c.startsWith("rsync"))).toBe(false);
-	});
-
-	it("writeConfigFile writes tab-indented JSON as 0640 root:group", () => {
-		sys.writeConfigFile("/etc/gh-broker/config.json", { a: 1 }, "g");
-		expect(f.writeFileSync).toHaveBeenCalledWith("/etc/gh-broker/config.json", '{\n\t"a": 1\n}\n', { mode: 0o640 });
-		expect(f.chmodSync).toHaveBeenCalledWith("/etc/gh-broker/config.json", 0o640);
-		expect(f.chownSync).toHaveBeenCalledWith("/etc/gh-broker/config.json", 0, 42);
 	});
 });
 

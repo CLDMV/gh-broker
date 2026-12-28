@@ -24,8 +24,20 @@
 import { createHash } from "node:crypto";
 import { STEP_SECONDS } from "@cldmv/lib-otp";
 import { SCRUB_DEFAULTS } from "../core/config.ts";
-import type { ChainRecord, DestructionSet, ScrubState, ScrubReservation, SessionRecord } from "./types.ts";
-import { keysOf } from "./narrow.ts";
+import { PACKAGE_NAME_MAX } from "../core/verbs/npm-registry.ts";
+import type {
+	BatchGrantRecord,
+	BatchRevocation,
+	ChainRecord,
+	DestructionSet,
+	ScrubState,
+	ScrubReservation,
+	SessionRecord
+} from "./types.ts";
+import { effectiveNow } from "./types.ts";
+import { keysOf, secondOf } from "./narrow.ts";
+import { escapeText } from "../escape-text.ts";
+import { shellQuote } from "../shell-quote.ts";
 
 /** One step, in ms. */
 export const STEP_MS = STEP_SECONDS * 1000;
@@ -114,6 +126,16 @@ export function liveShares(state: ScrubState, now: number, cap: number, exclude?
 	return shares;
 }
 
+/** A finished or aborted chain: nothing more happens on it. */
+export function chainOver(chain: ChainRecord): boolean {
+	return chain.phase === "finished" || chain.phase === "aborted";
+}
+
+/** End every grant that isn't revoked yet. Expired ones too: with the clock ahead a live one looks expired. */
+export function endGrants(grants: BatchGrantRecord[], revoked: BatchRevocation): BatchGrantRecord[] {
+	return grants.map((g) => (g.revoked === undefined ? { ...g, revoked } : g));
+}
+
 /** Close a chain's open sessions (design #291 §3): an aborted or finished chain's
  * sessions stop being live, freeing their share of the cap for the next chain. The
  * caller stamps them with the moment the chain reached its terminal state. */
@@ -122,16 +144,196 @@ export function closeOpenSessions(chain: ChainRecord, closedAt: string): Session
 }
 
 /**
+ * The chain as it ends, its open sessions closed with it. Every end is stamped here, with the time the retention
+ * sweep measures with ({@link effectiveNow}), so what it leaves behind is kept the full retention time.
+ */
+export function endChain(chain: ChainRecord, phase: "finished" | "aborted", state: ScrubState, now: number): ChainRecord {
+	const at = new Date(effectiveNow(state, now)).toISOString();
+	const stamp = phase === "finished" ? { finishedAt: at } : { abortedAt: at };
+	return { ...chain, sessions: closeOpenSessions(chain, at), phase, ...stamp };
+}
+
+/** The moved-out records of issues that are or may be in holding: moved out, a transfer with no recorded outcome
+ * (`pending:`), or rebuilt while the original is still there. */
+export function issuesInHolding(chain: ChainRecord): Array<[string, ChainRecord["movedOut"][string]]> {
+	return Object.entries(chain.movedOut).filter(([, m]) => m.resolution === "in-holding" || m.resolution === "rebuilt-pending");
+}
+
+/** What a refusal ends with where only root can end the chain. */
+export function retireWay(chain: ChainRecord): string {
+	return `. To go on, retire the chain: sudo gh-broker scrub retire ${shellQuote(chain.oldName)} (it lists what stays behind, gives the --strand number and prints the steps by hand)`;
+}
+
+/** What root recorded about the chain's issues, one line each, with when. */
+export function rootRecords({ lost, confirmed }: Pick<ChainRecord, "lost" | "confirmed">): Array<{ at: string; line: string }> {
+	return [
+		...(lost ?? []).map((r) => ({
+			at: r.at,
+			line: `#${r.number} written off as lost: ${quoteName(r.reason)}${uncheckedNote(r.unchecked)}`
+		})),
+		...(confirmed ?? []).map((r) => ({
+			at: r.at,
+			line: `#${r.number} matched by hand to holding issue #${r.holding}: ${quoteName(r.reason)}${uncheckedNote(r.unchecked)}`
+		}))
+	];
+}
+
+/** What GitHub couldn't answer for a record, or nothing. */
+export function uncheckedNote(unchecked: readonly string[]): string {
+	return unchecked.length === 0 ? "" : ` (not checked: ${escapeText(unchecked.join("; "))})`;
+}
+
+/** The records a delete of the chain's repo is shown with; no other step shows them. */
+export function recordedForDelete(step: string, chain: ChainRecord | undefined): string[] {
+	return step === "delete" && chain ? rootRecords(chain).map((r) => r.line) : [];
+}
+
+/** A claim older than this is stale: its holder is dead. An in-flight call is bounded by the seam's request timeouts
+ * (default 10s per request) plus the pacer's spacing, so ten minutes is far beyond anything alive; a crash or a
+ * non-refundable error leaves the claim behind, and without a takeover the walk would refuse for good. */
+export const CLAIM_STALE_MS = 10 * 60_000;
+
+export function claimStale(claim: NonNullable<ChainRecord["claim"]>, now: number): boolean {
+	return Date.parse(claim.at) <= now - CLAIM_STALE_MS;
+}
+
+/** The state after a root record on `chain`: no batch item left ready to delete its repo, and no delete reservation
+ * that waits for its code. Refused while such a code is being used. */
+export function withoutDeleteApprovals(state: ScrubState, chain: ChainRecord, now: number, cooldownUntilMs: number): ScrubState {
+	const grants = state.grants.map((g) =>
+		g.step !== "delete"
+			? g
+			: {
+					...g,
+					items: g.items.map((i) =>
+						i.status === "ready" && i.id === chain.oldId
+							? { ...i, status: "dropped" as const, reason: "an issue record was changed by root" }
+							: i
+					)
+				}
+	);
+	const r = state.reservation;
+	const covers =
+		r !== null &&
+		(r.kind === "delete"
+			? r.repoId === chain.oldId
+			: r.kind === "batch" && r.step === "delete" && r.items.some((i) => i.id === chain.oldId));
+	if (!covers) return { ...state, grants };
+	if (r.spentAt !== undefined && Date.parse(r.expiresAt) > now)
+		throw new Error(
+			`a delete of ${chain.oldName} is in flight (its code was used) — nothing was changed; run this again after ${r.expiresAt}`
+		);
+	return { ...state, grants, reservation: null, cooldownUntilMs };
+}
+
+/** The nodes these chains have on record. */
+export function nodesOf(chains: readonly ChainRecord[]): Set<string> {
+	const records = chains.flatMap((c) => Object.entries(c.movedOut));
+	return new Set(
+		records.flatMap(([k, m]) => [k, ...(m.landedNode === undefined ? [] : [m.landedNode])]).filter((k) => !k.startsWith("pending:"))
+	);
+}
+
+/** Every node any chain has on record. None of them can be what another pending record turned into. */
+export function recordedNodes(state: ScrubState): Set<string> {
+	return nodesOf(Object.values(state.scrubs).flatMap((s) => s.chains));
+}
+
+/** The second a record's issue was created in, or undefined when it holds no time that can be read. */
+export function recordSecond({ createdAt }: { createdAt?: string }): number | undefined {
+	return createdAt === undefined || Number.isNaN(Date.parse(createdAt)) ? undefined : secondOf(createdAt, "a record's creation time");
+}
+
+/** Whether a record's issue may be of that second: one with no time to read may be of any. Every count by second asks. */
+export function mayBeOf(record: { createdAt?: string }, second: number): boolean {
+	const at = recordSecond(record);
+	return at === undefined || at === second;
+}
+
+/** The chains whose records may be of an issue that a chain's search can find. A scrub takes the lock only while the
+ * holding repo has no issue, so only its own chains, ended ones too, can have put one there or taken one from there. The
+ * old repo also still has what an earlier scrub put back, until every issue has left it (`snapshotted`). */
+export function rivalChains(
+	state: ScrubState,
+	{ scrub, chain }: { scrub: { scrubId: string }; chain: { phase: ChainRecord["phase"] } },
+	searched: "holding" | "old"
+): ChainRecord[] {
+	const earlierToo = searched === "old" && chain.phase === "snapshotted";
+	return Object.values(state.scrubs)
+		.filter((s) => earlierToo || s.scrubId === scrub.scrubId)
+		.flatMap((s) => s.chains);
+}
+
+/** The records other than `own` of an issue that may be of that second, of those `which` takes, by their node ids
+ * (`pending:` in front while a transfer is in flight): one transferred issue could be any of theirs as well. Every one of
+ * the {@link rivalChains}' counts, as an issue can carry more than one transfer, unless `repoIds` keeps it to the chains
+ * of those repos. */
+function recordsAt(
+	state: ScrubState,
+	scope: Parameters<typeof rivalChains>[1],
+	createdAt: string,
+	own: readonly string[],
+	which: (key: string, record: ChainRecord["movedOut"][string]) => boolean,
+	repoIds?: ReadonlyArray<number | null>
+): string[] {
+	const second = secondOf(createdAt, "the recorded creation time");
+	const chains = rivalChains(state, scope, "holding");
+	return chains
+		.filter((c) => repoIds === undefined || repoIds.includes(c.oldId))
+		.flatMap((c) => Object.entries(c.movedOut))
+		.filter(([k, m]) => !own.includes(k) && which(k, m))
+		.filter(([, m]) => mayBeOf(m, second))
+		.map(([k]) => k);
+}
+
+const inFlight = (key: string): boolean => key.startsWith("pending:");
+
+/** The unsettled records among {@link recordsAt}: `resolve` passes the repos the named issue's history shows. */
+export function pendingAt(
+	state: ScrubState,
+	scope: Parameters<typeof rivalChains>[1],
+	createdAt: string,
+	own: readonly string[],
+	repoIds?: ReadonlyArray<number | null>
+): string[] {
+	return recordsAt(state, scope, createdAt, own, inFlight, repoIds);
+}
+
+/** The issues of that second the records have in the holding repo, other than `own`. */
+export function heldAt(state: ScrubState, scope: Parameters<typeof rivalChains>[1], createdAt: string, own: readonly string[]): string[] {
+	return recordsAt(state, scope, createdAt, own, (key, m) => !inFlight(key) && m.resolution === "in-holding");
+}
+
+/** A retired chain that left something behind: issues, or the settings of a repo whose delete was sent. */
+export function strandedChain(chain: ChainRecord): boolean {
+	return chain.phase === "aborted" && chain.stranded !== undefined;
+}
+
+/** The packages with a provenance-attested version on the registry that `list` doesn't name. */
+export function packagesLeftOut(list: readonly string[], live: { provenance: boolean; packages: string[] }): string[] {
+	return live.provenance ? live.packages.filter((pkg) => !list.includes(pkg)) : [];
+}
+
+/** Whether a recorded npm ack covers what the registry shows now: an ack exists and names every package with
+ * provenance. An ack that leaves one out, or no ack, covers nothing, and a new one may be given. Nothing counts as
+ * covered when the registry read failed (`null`). */
+export function ackCovers(ack: ChainRecord["npmAck"], live: { provenance: boolean; packages: string[] } | null): boolean {
+	return ack !== null && live !== null && packagesLeftOut(ack.packages, live).length === 0;
+}
+
+/**
  * How many reservations the chain still has to make (design #291 §3 Length's fixed waits):
  * its delete until one is confirmed, its npm ack until one is recorded — a first open has
  * no chain yet and counts both. A finished or aborted chain needs no more reservations.
  */
-export function remainingReservations(chain: ChainRecord | undefined): number {
+export function remainingReservations(chain: ChainRecord | undefined, live?: { provenance: boolean; packages: string[] } | null): number {
 	if (!chain) return 2;
-	if (chain.phase === "finished" || chain.phase === "aborted") return 0;
+	if (chainOver(chain)) return 0;
 	let n = 0;
 	if (chain.delete.confirmed === null) n++;
-	if (chain.npmAck === null) n++;
+	// An ack that leaves out a package the registry shows now is renewed, so it still needs its reservation. With no
+	// read made (`undefined`), the ack counts as it is recorded.
+	if (!ackCovers(chain.npmAck, live === undefined ? { provenance: false, packages: [] } : live)) n++;
 	return n;
 }
 
@@ -187,7 +389,7 @@ export function sessionIsLive(chain: ChainRecord, session: SessionRecord, state:
 	// A session on a terminal chain is history (round-5 H1): a retired or finished chain's
 	// sessions hold no share, block no action, and never make a second cycle's chain the
 	// second live one.
-	if (chain.phase === "finished" || chain.phase === "aborted") return false;
+	if (chainOver(chain)) return false;
 	return sessionLiveUntil(chain, session, state) > now;
 }
 
@@ -256,6 +458,16 @@ export function unknownDestructionKey(after: DestructionSet): string | null {
 	return null;
 }
 
+/** The first field the read left unknown, with why: `<why> — <key> is unknown`, or null when
+ * everything is known. It looks at the null counts and at `unread`, so a missing `wiki` or
+ * `pages` flag counts too. A null with no recorded reason (a fixture's bare null) reads as
+ * the walk cap, the wording it always had. Stars and watchers are shown only. */
+export function unknownDestructionText(set: DestructionSet): string | null {
+	const key = unknownDestructionKey(set) ?? Object.keys(set.unread ?? {}).find((k) => k !== "stars" && k !== "watchers") ?? null;
+	if (key === null) return null;
+	return `${set.unread?.[key] ?? "hit the walk cap"} — ${key} is unknown`;
+}
+
 export function destructionGrown(before: DestructionSet, after: DestructionSet): boolean {
 	for (const key of DESTRUCTION_COUNTS) {
 		// Shown only: growth in these two never fails a consume or a draw.
@@ -274,6 +486,11 @@ export function destructionGrown(before: DestructionSet, after: DestructionSet):
 			if (a !== b) return true;
 		} else if (b > a) return true;
 	}
+	// Environment secret identities are `<environment>/<name>`, and a secret name never
+	// holds a "/". A recorded entry without one is a bare name from state saved by an older
+	// version: it cannot be compared with the live entries, so it never passes as unchanged
+	// and the reservation must be made again.
+	if (before.identities?.secrets?.environment?.some((id) => !id.includes("/"))) return true;
 	// The identity check (§3c): an entry holding an identity that wasn't recorded is
 	// growth, even at the same count. Stars and watchers have no identity list at all.
 	if (after.identities) {
@@ -306,6 +523,9 @@ export const SESSION_RE = /^[A-Za-z0-9._-]{1,64}$/;
  */
 export const PACKAGE_NAME_RE = /^(@[a-z0-9-~][a-z0-9-._~]*\/)?[a-z0-9-~][a-z0-9-._~]*$/;
 
+/** Whether `name` is a package name reserve accepts: npm's grammar and length limit. */
+export const isPackageName = (name: string): boolean => name.length <= PACKAGE_NAME_MAX && PACKAGE_NAME_RE.test(name);
+
 /**
  * Whether the walk is done (design #291 §4c, the walked definition): every number up to
  * the highest the chain must preserve is consumed, every moved-out node is transferred
@@ -334,6 +554,16 @@ export function grantLive(grant: { revoked?: string; expiresAt: string }, nowMs:
 	return Date.parse(grant.expiresAt) > nowMs;
 }
 
+/** What a delete's approval says about npm provenance (#378): only the root package is looked up. */
+const rootProvenance = (attested: boolean | undefined, note: string | undefined): string =>
+	`root package's npm provenance: ${attested ? "attested" : "none"}${note ? ` [${note}]` : ""}`;
+const ROOT_ONLY = "Only the package in the root package.json was checked. Every other package this repo publishes has to be in npm_ack.";
+
+/** A delete's words where old discussions may not show (#484). */
+const discussionsState = (hidden: "off" | "unknown"): string => (hidden === "off" ? "off" : "off or unknown");
+const discussionsLine = (hidden: "off" | "unknown"): string =>
+	`Discussions is ${discussionsState(hidden)}, so old discussions may not show here and would be lost. Turn it on to check.`;
+
 /** The batch reserve result's first lines (design §3c, the user's view): the step, the
  * count and the instruction first, then every repo line, then the end marker. */
 export function batchResultLines(args: {
@@ -346,6 +576,8 @@ export function batchResultLines(args: {
 	/** scrub.batchGrantSeconds: the grant window the approved code buys. */
 	grantSeconds: number;
 	perItem: (index: number) => string;
+	/** Said once, after the repo lines of a delete. */
+	notes?: string[];
 }): string[] {
 	const n = args.items.length;
 	const verb =
@@ -353,16 +585,34 @@ export function batchResultLines(args: {
 	// The grant window is honest (BR review item 5): the reservation expires when its
 	// code must be given, but the GRANT runs for the batch window AFTER that code is
 	// spent — never label the reservation's 15 minutes as the grant's expiry.
-	const grantHours = Math.round(args.grantSeconds / 3600);
+	const grantFor = durationText(args.grantSeconds);
+	// The grant starts when the code is spent. If that is before the reservation's expiry
+	// (printed earlier in the same line), the approval ends no later than the expiry plus
+	// the window; the text says "if", because a code given later starts a later window.
+	const grantEnd = pacificStamp(new Date(Date.parse(args.expiresAt) + args.grantSeconds * 1000).toISOString());
 	const lines = [
 		`SCRUB BATCH ${args.step.toUpperCase()} — ${n} repos — reservation ${args.reservationId} — session ${args.session} (self-reported), connection ${args.connectionId}`,
-		`Give ONE code from the gh-broker SCRUB entry, only in reply to this call, before ${pacificStamp(args.expiresAt)}, and only after reading all ${n} repo lines below. This one code ${verb} every listed repo, with no further code, for ${grantHours} h after this code is spent (the grant cannot be extended).`
+		`Give ONE code from the gh-broker SCRUB entry, only in reply to this call, before ${pacificStamp(args.expiresAt)}, and only after reading all ${n} repo lines below. This one code ${verb} every listed repo, with no further code, for ${grantFor} after this code is spent (the grant cannot be extended). Latest end if the code is given before the expiry above: ${grantEnd}.`
 	];
 	if (args.step === "open") lines.push("point of no return: the first issue transfer out. Abort renumbers returned issues.");
 	if (args.step === "delete") lines.push("Each delete still runs only once that repo's scrub has reached moved-out with zero issues.");
 	args.items.forEach((item, i) => lines.push(`${i + 1}. ${item.name} (id ${item.id})${args.perItem(i)}`));
+	if (args.step === "delete") lines.push(ROOT_ONLY, ...(args.notes ?? []));
 	lines.push(`END OF LIST (${n} repos)`);
 	return lines;
+}
+
+/** A duration as the person reads it: whole hours as "24 h", otherwise hours, minutes and seconds ("1 h 30 min", "20 min", "45 s"). */
+export function durationText(totalSeconds: number): string {
+	const total = Math.max(0, Math.round(totalSeconds));
+	const hours = Math.floor(total / 3600);
+	const minutes = Math.floor((total % 3600) / 60);
+	const seconds = total % 60;
+	const parts: string[] = [];
+	if (hours > 0) parts.push(`${hours} h`);
+	if (minutes > 0) parts.push(`${minutes} min`);
+	if (seconds > 0 || parts.length === 0) parts.push(`${seconds} s`);
+	return parts.join(" ");
 }
 
 /** The label for a destruction field (every field has one). */
@@ -376,20 +626,43 @@ export function destructionSummary(set: DestructionSet): string {
 	for (const key of DESTRUCTION_COUNTS) {
 		const n = set[key];
 		if (n === null) continue;
-		parts.push(`${n} ${label(key)}`);
+		const hidden = key === "forks" ? (set.hidden?.forks ?? 0) : 0;
+		parts.push(
+			hidden > 0
+				? `${n} ${label(key)} (GitHub counts ${n + hidden}; ${hidden} ${hidden === 1 ? "is" : "are"} not visible to the scrub credential)`
+				: `${n} ${label(key)}`
+		);
 	}
 	for (const key of keysOf(set.secrets)) {
 		const n = set.secrets[key];
 		if (n === null) continue;
 		parts.push(`${n} ${label(`secrets.${key}`)}`);
 	}
-	const flags = DESTRUCTION_FLAGS.map((key) => `${label(key)} ${set[key] ? "kept" : "none"}`).join(", ");
+	const flags = DESTRUCTION_FLAGS.map((key) => `${label(key)} ${set[key] ? "will be lost" : "none"}`).join(", ");
 	const unread: string[] = [];
 	for (const key of DESTRUCTION_COUNTS) if (set[key] === null) unread.push(label(key));
 	for (const key of keysOf(set.secrets)) if (set.secrets[key] === null) unread.push(label(`secrets.${key}`));
 	const read = parts.length > 0 ? parts.join(", ") : "nothing counted";
 	const marked = unread.length > 0 ? ` Not yet read: ${unread.join(", ")}.` : "";
 	return `Lost if the repo is deleted: ${read}; ${flags}.${marked}`;
+}
+
+/** A name in quotes, with every control, line-separator and bidirectional character written as \uXXXX. */
+function quoteName(name: string): string {
+	return escapeText(JSON.stringify(name));
+}
+
+/**
+ * An npm_ack package list as shown to the user, by the batch lines and the single reserve's
+ * summary. Reserve refuses an empty list and a name off npm's grammar, so both cases below
+ * are a defensive fallback for a record that did not come through reserve (the store is
+ * read from disk). A name off the grammar is shown quoted with control, line-separator and
+ * bidirectional characters escaped, so it cannot end the line or start a fake one.
+ */
+export function packageList(packages: string[] | undefined): string {
+	if (!packages || packages.length === 0) return "none";
+	// A package really called "none" must not read as the empty list.
+	return packages.map((p) => (isPackageName(p) && p !== "none" ? p : quoteName(p))).join(", ");
 }
 
 /** The expiry shown to the user, in Pacific time with the zone abbreviation (design #291 §3b, R1). */
@@ -413,14 +686,39 @@ export function shortConnection(connectionId: string): string {
 	return connectionId.slice(0, 4);
 }
 
+/** What the delete's reserve says of environments that will wait (#397); empty when none will. */
+function waitingSentence(names: string[]): string {
+	return names.length === 0
+		? ""
+		: ` The new repo starts private. Environment(s) ${names.map(escapeText).join(", ")} get their protection back only once you make it public, and Actions stay off until then.`;
+}
+
+/** What a public original means for `abort`, said only when GitHub says it is public. Every place that prints it has
+ * the original: another repo at the name is refused before.
+ */
+export function publicNote(identity: { private?: boolean; fork?: boolean } | undefined): string {
+	if (identity?.private !== false) return "";
+	return identity.fork
+		? " This repo is a public fork, which can't be made private: once an issue is moved out, abort can't bring it back."
+		: " This repo is public: abort can bring issues back only after you make it private, which erases its stars and watchers and detaches its public forks.";
+}
+
 /** The reserve result (design #291 §3b, R1): the three first lines, then the detail. */
 export function reserveResult(input: {
 	reservation: ScrubReservation;
-	identity: { id: number; fullName: string };
+	identity: { id: number; fullName: string; private?: boolean; fork?: boolean };
+	/** A batch open's {@link publicNote} per item, by index. */
+	notes?: string[] | undefined;
 	budgets?: Record<string, number>;
 	chainPhase?: string;
+	/** A further session's own text, with the chain's original repo id. */
+	further?: { oldId: number; phase: string; matter: string; rest: string[]; workflows?: string[] } | undefined;
 	/** scrub.batchGrantSeconds, for the batch grant window's honest rendering. */
 	grantSeconds?: number;
+	/** The environments of one repo, by its id, that will wait for the new repo to be public. */
+	waits?: (repoId: number) => string[];
+	/** Each item's {@link recordedForDelete}, by index; a single delete's is the first. */
+	recorded?: string[][] | undefined;
 }): { summary: string[]; detail: Record<string, unknown> } {
 	const { reservation, identity } = input;
 	const detail: Record<string, unknown> = {
@@ -436,12 +734,22 @@ export function reserveResult(input: {
 			const item = items[i];
 			if (!item) return " — (item missing)"; // unreachable: batchResultLines numbers 1..items.length
 			if (reservation.step === "open")
-				return ` — ${item.budgets ? `${Object.values(item.budgets).reduce((a, b) => a + b, 0)} ops, ~${item.sessionLengthSeconds ?? 0}s` : ""}`;
+				return ` — ${item.budgets ? `${Object.values(item.budgets).reduce((a, b) => a + b, 0)} ops, ~${item.sessionLengthSeconds ?? 0}s — ` : ""}${destructionSummary(item.destructionSet)}${input.notes?.[i] ?? ""}`;
+			// npm_ack reads no destruction set (the item carries an empty placeholder), so it
+			// shows what the ack covers instead: the packages, or plainly that there are none.
+			if (reservation.step === "npm_ack") return ` — packages: ${packageList(item.packages)}`;
 			const counts = destructionSummary(item.destructionSet);
-			const provenance = reservation.step === "delete" ? ` — npm provenance: ${item.npmProvenance ? "attested" : "none"}` : "";
-			const packages = reservation.step === "npm_ack" ? ` — packages: ${(item.packages ?? []).join(", ")}` : "";
-			return ` — ${counts}${provenance}${packages}`;
+			const off = item.destructionSet.hidden?.discussions;
+			const provenance =
+				reservation.step === "delete"
+					? ` — ${rootProvenance(item.npmProvenance, item.npm?.note)}${off ? ` — Discussions ${discussionsState(off)}` : ""}`
+					: "";
+			const lines = input.recorded?.[i] ?? [];
+			const waiting = reservation.step === "delete" ? waitingSentence(input.waits?.(item.id) ?? []) : "";
+			return ` — ${counts}${provenance}${waiting}${lines.length > 0 ? ` — recorded by root: ${lines.join("; ")}` : ""}`;
 		};
+		// One sentence for the whole list: the surer word only when every marked repo's flag said off.
+		const marked = items.flatMap((i) => i.destructionSet?.hidden?.discussions ?? []);
 		const summary = batchResultLines({
 			step: reservation.step,
 			items: items.map((i) => ({ name: i.name, id: i.id })),
@@ -450,17 +758,31 @@ export function reserveResult(input: {
 			reservationId: reservation.id,
 			expiresAt: reservation.expiresAt,
 			grantSeconds: input.grantSeconds ?? 0,
-			perItem
+			perItem,
+			notes: marked.length > 0 ? [discussionsLine(marked.every((m) => m === "off") ? "off" : "unknown")] : []
 		});
 		detail.step = reservation.step;
 		detail.scrubId = reservation.scrubId;
-		detail.items = items;
+		// An npm_ack item's destruction set is an unread placeholder: it is not returned.
+		detail.items = reservation.step === "npm_ack" ? items.map(({ destructionSet: ___unread, ...rest }) => rest) : items;
 		return { summary, detail };
 	}
 	const kind = reservation.kind.toUpperCase();
-	const line1 = `SCRUB ${kind} ${identity.fullName} (id ${identity.id}) — reservation ${reservation.id} — session ${reservation.session} (self-reported), connection ${shortConnection(reservation.connectionId)}`;
-	const openLine = reservation.kind === "open" ? " point of no return: the first issue transfer out. Abort renumbers returned issues." : "";
-	const line2 = `${destructionSummary(reservation.destructionSet)}${openLine}`;
+	const who = `reservation ${reservation.id} — session ${reservation.session} (self-reported), connection ${shortConnection(reservation.connectionId)}`;
+	const further = input.further;
+	const line1 = further
+		? `SCRUB OPEN, further session: ${identity.fullName} (original id ${further.oldId}), now at "${further.phase}" — ${who}`
+		: `SCRUB ${kind} ${identity.fullName} (id ${identity.id}) — ${who}`;
+	const openLine =
+		reservation.kind === "open"
+			? " point of no return: the first issue transfer out. Abort renumbers returned issues." + publicNote(identity)
+			: "";
+	const acked =
+		reservation.kind === "npm_ack"
+			? `npm packages acknowledged (${reservation.packages.length}): ${packageList(reservation.packages)}. `
+			: "";
+	const waiting = reservation.kind === "delete" ? waitingSentence(input.waits?.(identity.id) ?? []) : "";
+	const line2 = `${acked}${destructionSummary(reservation.destructionSet)}${openLine}${waiting}`;
 	const line3 = `Give ONE code from the gh-broker SCRUB authenticator entry, only in reply to this call, before ${pacificStamp(reservation.expiresAt)}.`;
 	detail.repo = identity.fullName;
 	detail.repoId = identity.id;
@@ -476,9 +798,24 @@ export function reserveResult(input: {
 	if (reservation.kind === "delete") {
 		detail.issueCount = reservation.issueCount;
 		detail.npmProvenance = reservation.npmProvenance;
+		if (reservation.npm) detail.npm = { note: reservation.npm.note };
 	}
 	if (reservation.kind === "npm_ack") {
 		detail.packages = [...reservation.packages];
 	}
-	return { summary: [line1, line2, line3], detail };
+	// The text names three workflows at most; all of them are here.
+	if (further?.workflows?.length) detail.workflows = further.workflows;
+	const off = reservation.kind === "delete" ? reservation.destructionSet.hidden?.discussions : undefined;
+	const deletion =
+		reservation.kind === "delete"
+			? [rootProvenance(reservation.npmProvenance, reservation.npm?.note), ROOT_ONLY, ...(off ? [discussionsLine(off)] : [])]
+			: [];
+	// A further session's text says where the scrub stands instead of what deleting the repo loses.
+	const summary = further
+		? [line1, further.matter, `${line3.slice(0, -1)}, and only after reading the lines below.`, ...further.rest]
+		: [line1, line2, line3];
+	// What root recorded comes last.
+	const first = input.recorded?.[0] ?? [];
+	const recorded = first.length > 0 ? [`Recorded by root in ${identity.fullName}:`, ...first] : [];
+	return { summary: [...summary, ...deletion, ...recorded], detail };
 }

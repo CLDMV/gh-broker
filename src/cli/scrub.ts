@@ -23,18 +23,240 @@
  */
 
 import type { ConfigLayer } from "./config-merge.ts";
+import { randomBytes } from "node:crypto";
 import { SCRUB_DEFAULTS } from "../core/config.ts";
-import { fileSignature, writeFileAtomic, type AtomicWriteIo } from "./otp.ts";
-import type { ScrubFileReading } from "../scrub/store.ts";
+import { fileSignature, StateBusy, writeFileAtomic, type AtomicWriteIo } from "./otp.ts";
+import { appendManualLine, manualEntry } from "../append-owned.ts";
+import { cleanHaltText, escapeText, sentence } from "../escape-text.ts";
+import { shellQuote } from "../shell-quote.ts";
+import { readdirSync } from "node:fs";
+import {
+	archiveFileName,
+	archiveHolds,
+	archiveNotice,
+	asideFiles,
+	asidePath,
+	clockHint,
+	lockedState,
+	type LockRefusal,
+	type ScrubFileReading,
+	parseArchive
+} from "../scrub/store.ts";
+import { requireLock } from "../lock.ts";
+import { aheadLines, type OtpDeps } from "./otp-cli.ts";
+
+export { appendManualLine };
 import { scrubStatePath } from "../scrub/paths.ts";
-import { appendFileSync } from "node:fs";
 import { dirname, join } from "node:path";
-import { closeOpenSessions, walkComplete } from "../scrub/reservations.ts";
-import { asRecord, type ChainPhase } from "../scrub/types.ts";
+import { isDeepStrictEqual } from "node:util";
+import {
+	chainOver,
+	closeOpenSessions,
+	endChain,
+	endGrants,
+	issuesInHolding,
+	recordSecond,
+	claimStale,
+	CLAIM_STALE_MS,
+	nodesOf,
+	pendingAt,
+	rivalChains,
+	retireWay,
+	recordedNodes,
+	strandedChain,
+	withoutDeleteApprovals,
+	uncheckedNote
+} from "../scrub/reservations.ts";
+import { couldBeFrom, sourcePlace, theTransferred, type ListedIssue, type ScrubGithub } from "../scrub/github.ts";
+import { secondOf } from "../scrub/narrow.ts";
+import { effectiveNow, phaseStep, type ArchiveIdentity } from "../scrub/types.ts";
 import type { HoldingMarker } from "../core/verbs/scrub/holding-lock.ts";
-import { errStatus } from "../scrub/narrow.ts";
-import { mergeMarkerContent, restoreCompleteOf } from "../scrub/service.ts";
+import { errMessage, errnoCode, errStatus, isChainArchive } from "../scrub/narrow.ts";
+import {
+	actionsOnRefusal,
+	actionsSwitch,
+	advance,
+	requireReadableKinds,
+	restartRefusal,
+	restartedRecreate,
+	settingsLeft,
+	staysUndone,
+	switchLeft,
+	unsettledAccess,
+	waived,
+	waiveRefusal,
+	waiveNeedsPrivacy,
+	repoPrivacy
+} from "../scrub/service.ts";
+import { HALT_WAYS, haltsOf, resumeCommand, type ResumeWay } from "../scrub/phases.ts";
 import { emptyScrubState, type ChainRecord, type HaltRecord, type ScrubState } from "../scrub/types.ts";
+
+/** What each scrub command takes: how many words, which flags take a value, which are switches. */
+const COMMAND_FORMS: Record<string, { words: number; values: string[]; switches: string[]; usage: string; summary: string }> = {
+	reset: {
+		words: 0,
+		values: [],
+		switches: ["--clock"],
+		usage: "reset [--clock]",
+		summary:
+			"Move the scrub state aside and start fresh (a fresh cooldown runs). --clock takes the clock's time: put the clock right first."
+	},
+	import: {
+		words: 1,
+		values: [],
+		switches: ["--clock"],
+		usage: "import <file> [--clock]",
+		summary: "Restore a moved-aside scrub state file (a fresh cooldown runs). --clock takes the clock's time: put the clock right first."
+	},
+	resume: {
+		words: 1,
+		values: [],
+		switches: ["--accept-shift", "--after-squat", "--after-batch"],
+		usage: "resume <chain> --accept-shift | --after-squat | --after-batch",
+		summary: "Clear a chain's halt; --after-squat also starts over a recreated repo that is gone."
+	},
+	resolve: {
+		words: 2,
+		values: ["--adopted", "--reason"],
+		switches: ["--not-transferred", "--gone"],
+		usage:
+			"resolve <chain> <record> --adopted <node id> [--reason <text>] | --gone --reason <text> | --not-transferred   (or: resolve <chain> claim)",
+		summary: "Settle a pending transfer record; `resolve <chain> claim` clears a wedging claim."
+	},
+	waive: {
+		words: 3,
+		values: ["--reason"],
+		switches: [],
+		usage: "waive <chain> <kind> <item> --reason <text>",
+		summary: "Waive a restore item or an org secret grant the broker recorded as failed (quote the reason)."
+	},
+	"lock-clear": {
+		words: 1,
+		values: [],
+		switches: [],
+		usage: "lock-clear <scrubId>",
+		summary: "Clear a holding lock a dead scrub left behind (refused while holding has issues)."
+	},
+	retire: {
+		words: 1,
+		values: ["--strand"],
+		switches: [],
+		usage: "retire <chain> [--strand <n>]",
+		summary: "Abandon a scrub cycle: the chain goes to aborted, the guard lifts."
+	},
+	"show-archive": { words: 1, values: [], switches: [], usage: "show-archive <chain>", summary: "Print the chain's issue archive." },
+	"show-snapshot": {
+		words: 1,
+		values: [],
+		switches: [],
+		usage: "show-snapshot <chain>",
+		summary: "Print the chain's settings snapshot, variable values and webhook URLs included."
+	},
+	"batch-revoke": { words: 1, values: [], switches: [], usage: "batch-revoke <grantId>", summary: "End one batch grant." }
+};
+
+/** The usage text `scrub <command> --help` prints (nothing else runs). */
+export function scrubHelp(command: string): string {
+	const form = COMMAND_FORMS[command];
+	return form ? `Usage: sudo gh-broker scrub ${form.usage}\n\n${form.summary}` : `gh-broker: unknown scrub command "${command}"`;
+}
+
+/** What parseArgs returns: the command's words and flag values, in whatever order they were typed. */
+interface ParsedArgs {
+	words: string[];
+	values: Record<string, string>;
+	switches: Set<string>;
+}
+
+/**
+ * Parse a scrub command's arguments, before it reads or writes anything. Refused: a flag it
+ * doesn't know, a flag given twice, a flag that needs a value and has none (no next
+ * argument, an empty one, or one that is another flag; `--adopted` takes a node id, which
+ * never starts with `-`), and words beyond the command's own. The result is the only thing
+ * a command reads its arguments from: a flag's value is never one of its words, and the
+ * flags may come before or after them. `--` ends the flags: everything after it is a word. A command's missing words keep their own messages.
+ */
+function parseArgs(command: string, rest: string[]): ParsedArgs {
+	const form = COMMAND_FORMS[command];
+	const parsed: ParsedArgs = { words: [], values: {}, switches: new Set() };
+	if (!form) return parsed;
+	const usage = `usage: sudo gh-broker scrub ${form.usage}`;
+	let flags = true;
+	for (let i = 0; i < rest.length; i++) {
+		const arg = rest[i]!;
+		if (flags && arg === "--") {
+			flags = false;
+			continue;
+		}
+		if (!flags || !arg.startsWith("-")) {
+			if (parsed.words.length >= form.words) throw new Error(`unexpected extra argument "${arg}" — ${usage}`);
+			parsed.words.push(arg);
+			continue;
+		}
+		const takesValue = form.values.includes(arg);
+		if (!takesValue && !form.switches.includes(arg))
+			throw new Error(`unknown flag "${arg}" (put -- before a name that starts with a dash) — ${usage}`);
+		if (arg in parsed.values || parsed.switches.has(arg)) throw new Error(`${arg} was given twice — ${usage}`);
+		if (!takesValue) {
+			parsed.switches.add(arg);
+			continue;
+		}
+		const value = rest[++i];
+		if (value === undefined || value.trim() === "" || value.startsWith("--") || (arg === "--adopted" && value.startsWith("-")))
+			throw new Error(`${arg} needs a value — ${usage}`);
+		parsed.values[arg] = value;
+	}
+	return parsed;
+}
+
+/** Why the chain has no halt `way` can take. */
+function noHaltFor(way: ResumeWay, chainName: string, halts: readonly HaltRecord[]): string {
+	const [first] = halts;
+	if (!first) return `the chain at ${chainName} is not halted`;
+	if (way === "--after-batch")
+		return `the chain at ${chainName} carries no batch halt (${first.kind}${halts.length > 1 ? ` + ${halts.length - 1} more` : ""}); --after-batch is not its recovery`;
+	if (HALT_WAYS[first.kind] === "--after-batch")
+		return `the halt at ${chainName} is a batch halt (${first.kind}); resume --after-batch is its recovery`;
+	if (way === "--accept-shift") return `the halt at ${chainName} is a squatter halt; remove the squatter, then resume --after-squat`;
+	return `the halt at ${chainName} is not a squatter halt (${first.kind}); --accept-shift is the recovery`;
+}
+
+/** A scrub store as one command read it, with the one unfinished chain it names. */
+interface ChainRead {
+	path: string;
+	seen: string;
+	state: ScrubState;
+	scrub: ScrubState["scrubs"][string];
+	chain: ChainRecord;
+}
+
+/** Reads the store and finds the one unfinished chain at `chainName`; `apart` ends the refusal of two. */
+function unfinishedChain(config: ConfigLayer, d: ScrubDeps, chainName: string, apart = "name them apart or retire one first"): ChainRead {
+	const path = scrubStatePath(config);
+	const seen = fileSignature(path);
+	const reading = d.readStore(path);
+	if (reading.status !== "ok") throw unreadable(path, reading);
+	const live = Object.values(reading.state.scrubs)
+		.flatMap((scrub) => scrub.chains.map((chain) => ({ scrub, chain })))
+		.filter(
+			({ chain }) => chain.oldName.toLowerCase() === chainName.toLowerCase() && chain.phase !== "finished" && chain.phase !== "aborted"
+		);
+	const [found, another] = live;
+	if (!found) throw new Error(`no unfinished chain at ${chainName} in the scrub store (a finished or aborted chain is history)`);
+	if (another) throw new Error(`${live.length} unfinished chains at ${chainName} — ${apart}`);
+	return { path, seen, state: reading.state, ...found };
+}
+
+/** The read's state with its chain replaced by `after`, by identity: a finished chain of the same name is left alone. */
+function withChain({ state, scrub, chain }: ChainRead, after: ChainRecord): ScrubState {
+	const chains = scrub.chains.map((c) => (c === chain ? after : c));
+	return { ...state, scrubs: { ...state.scrubs, [scrub.scrubId]: { ...scrub, chains } } };
+}
+
+/** Saves the chain a command changed, with its manual.md line. */
+function saveChain(config: ConfigLayer, d: ScrubDeps, read: ChainRead, after: ChainRecord, line: string | string[] | undefined): void {
+	saveWithLine(d, config, read.path, withChain(read, after), read.seen, line);
+}
 
 /**
  * `sudo gh-broker scrub resume <chain> --accept-shift | --after-squat` (design #291 §4c,
@@ -42,93 +264,83 @@ import { emptyScrubState, type ChainRecord, type HaltRecord, type ScrubState } f
  * shift — a foreign issue or a 410 moves nextNumber past it and raises offset by one; our
  * own issue that landed on another number is recorded as the pending action intended, with
  * offset = landed − original and nextNumber = landed + 1. --after-squat clears a squatter
- * halt once a human has removed the squatter. Either way the mapping goes to manual.md.
+ * halt once a human has removed the squatter, and starts over a recreated repo that is gone
+ * (halted or not). --after-batch lifts the batch halts. Each flag takes only halts of its own
+ * kind, wherever they are in the chain's list; the ones left are printed with their commands.
  */
 async function resume(rest: string[], config: ConfigLayer, d: ScrubDeps): Promise<number> {
-	const chainName = rest.find((a) => !a.startsWith("-"));
-	const acceptShift = rest.includes("--accept-shift");
-	const afterSquat = rest.includes("--after-squat");
-	const afterBatch = rest.includes("--after-batch");
+	const args = parseArgs("resume", rest);
+	const chainName = args.words[0];
+	const acceptShift = args.switches.has("--accept-shift");
+	const afterSquat = args.switches.has("--after-squat");
+	const afterBatch = args.switches.has("--after-batch");
 	const modes = [acceptShift, afterSquat, afterBatch].filter(Boolean).length;
 	if (!chainName || modes !== 1)
 		throw new Error("name the chain and one mode: sudo gh-broker scrub resume <chain> --accept-shift | --after-squat | --after-batch");
-	const path = scrubStatePath(config);
-	const seen = fileSignature(path);
-	const reading = d.readStore(path);
-	if (reading.status !== "ok") throw new Error(`no readable scrub state at ${path}`);
-	const matches = Object.values(reading.state.scrubs).flatMap((s) =>
-		s.chains.filter((c) => c.oldName.toLowerCase() === chainName.toLowerCase()).map((c) => ({ scrub: s, chain: c }))
-	);
-	const live = matches.filter((m) => m.chain.phase !== "finished" && m.chain.phase !== "aborted");
-	if (live.length === 0) throw new Error(`no unfinished chain at ${chainName} in the scrub store (a finished or aborted chain is history)`);
-	if (live.length > 1) throw new Error(`${live.length} unfinished chains at ${chainName} — name them apart or retire one first`);
-	const { scrub, chain } = live[0]!;
-	if (!chain.halt) throw new Error(`the chain at ${chainName} is not halted`);
-	const halt = chain.halt;
+	const read = unfinishedChain(config, d, chainName);
+	const { chain } = read;
+	const halts = haltsOf(chain);
+	const way: ResumeWay = acceptShift ? "--accept-shift" : afterSquat ? "--after-squat" : "--after-batch";
+	const mine = halts.filter((h) => HALT_WAYS[h.kind] === way);
+	// Read only where the answer decides something: a squatter halt, or a recreated repo that may be gone.
+	let there = afterSquat && (mine.length > 0 || chain.newId !== null) ? await d.identity(chain.oldName) : undefined;
+	// Why a recreated repo that is gone isn't started over; a squatter halt is still cleared then.
+	let why = afterSquat ? restartRefusal(chain) : undefined;
+	let startOver = false;
+	if (afterSquat && chain.newId !== null && !there && why === undefined) {
+		await requireOffOwnerList(d, chain, chain.newId, "nothing is started over");
+		why = await heldRefusal(d, chain);
+		there = await d.identity(chain.oldName); // last before the save: the name is still free
+		startOver = !there && why === undefined;
+	}
+	const stays = afterSquat && chain.newId !== null && !there ? why : undefined;
+	if (mine.length === 0 && !startOver) {
+		const other =
+			halts.length === 0 && there ? ` — ${there.fullName} (id ${there.id}) answers at the name, so nothing is started over` : "";
+		throw new Error(stays ?? noHaltFor(way, chainName, halts) + other);
+	}
+	const lifted = acceptShift ? mine.slice(0, 1) : mine;
+	const remaining = halts.filter((h) => !lifted.includes(h));
+	const unhalted = { ...chain, halt: remaining[0] ?? null, haltMore: remaining.slice(1) };
 	let updated: typeof chain;
+	let line: string | undefined;
+	let said: string;
 	if (afterBatch) {
-		// --after-batch (design #291 §3c): removes the chain's `batch-refused` and
-		// `batch-identity` halt reasons only — halts accumulate, so any other reason keeps
-		// the chain halted. For `batch-identity` it first re-reads the repo at the chain's
-		// recorded name and refuses unless the id and canonical name match the chain's
-		// record (the old id before the delete, the proven new id after it). It lists
-		// every reason it removes.
-		const all = [chain.halt, ...(chain.haltMore ?? [])].filter((h): h is HaltRecord => h !== null && h !== undefined);
-		const batchHalts = all.filter((h) => h.kind === "batch-refused" || h.kind === "batch-identity");
-		if (batchHalts.length === 0)
-			throw new Error(
-				`the chain at ${chainName} carries no batch halt (${chain.halt?.kind ?? "none"}${(chain.haltMore ?? []).length > 0 ? ` + ${(chain.haltMore ?? []).length} more` : ""}); --after-batch is not its recovery`
-			);
-		if (batchHalts.some((h) => h.kind === "batch-identity")) {
+		// For `batch-identity` the repo is read again first: the original before the delete,
+		// nothing at the name between the delete and the recreate, the new repo after it.
+		if (mine.some((h) => h.kind === "batch-identity")) {
 			const expectedId = chain.delete.confirmed !== null ? chain.newId : chain.oldId;
 			const still = await d.identity(chain.oldName);
-			if (!still || still.id !== expectedId || still.fullName.toLowerCase() !== chain.oldName.toLowerCase())
+			const matches =
+				expectedId === null ? !still : still?.id === expectedId && still.fullName.toLowerCase() === chain.oldName.toLowerCase();
+			if (!matches)
 				throw new Error(
-					`the repo at ${chain.oldName} does not match the chain's record (expected id ${expectedId}${still ? `, got id ${still.id} at ${still.fullName}` : ", none there"}) — the ground has not moved back; --after-batch refuses`
+					`the repo at ${chain.oldName} does not match the chain's record (expected ${expectedId === null ? "no repo there" : `id ${expectedId}`}, ${still ? `got id ${still.id} at ${still.fullName}` : "none there"}) — the ground has not moved back; --after-batch refuses`
 				);
 		}
-		const remaining = all.filter((h) => !(h.kind === "batch-refused" || h.kind === "batch-identity"));
-		updated = { ...chain, halt: remaining[0] ?? null, haltMore: remaining.slice(1) };
-		manualLine(
-			config,
-			`${chain.oldName}: the batch halt(s) lifted (${batchHalts.map((h) => h.kind).join(", ")}); ${remaining.length} halt(s) remain`
-		);
-		const chains = scrub.chains.map((c) => (c === chain ? updated : c)); // by identity
-		d.writeStore(path, { ...reading.state, scrubs: { ...reading.state.scrubs, [scrub.scrubId]: { ...scrub, chains } } }, seen);
-		d.log(
-			`resumed ${chainName}: removed ${batchHalts.map((h) => h.kind).join(", ")}${remaining.length > 0 ? `; ${remaining.length} halt(s) remain (the chain stays halted)` : "; the chain is unhalted"}.`
-		);
-		return 0;
-	}
-	if (afterSquat) {
-		// M2: a batch-kind primary is --after-batch's recovery, never this one.
-		if (halt.kind === "batch-refused" || halt.kind === "batch-identity")
-			throw new Error(`the halt at ${chainName} is a batch halt (${halt.kind}); resume --after-batch is its recovery`);
-		if (halt.kind !== "squat")
-			throw new Error(`the halt at ${chainName} is not a squatter halt (${halt.kind}); --accept-shift is the recovery`);
-		// PC (design #291 §4c): the recovery checks the name is actually free — a human
-		// deleted the repo at the name. While it still resolves there is nothing to resume
-		// past, and the next attempt would halt again. A create-quieting halt is the
-		// exception (round-5 M1, carried as the halt's own label): the repo at the name IS
-		// the broker's own proven repo — the resume checks it is still the recorded new id,
-		// clears the halt, and the next repo_create adopts it and re-runs the quieting.
-		const quieting = halt.label === "create-quieting";
-		const still = await d.identity(chain.oldName);
-		if (quieting && (!still || still.id !== chain.newId))
+		updated = unhalted;
+		const kinds = mine.map((h) => h.kind).join(", ");
+		line = `${chain.oldName}: the batch halt(s) lifted (${kinds}); ${remaining.length} halt(s) remain`;
+		said = `resumed ${chainName}: removed ${kinds}${remaining.length > 0 ? `; ${remaining.length} halt(s) remain (the chain stays halted)` : "; the chain is unhalted"}.`;
+	} else if (startOver) {
+		updated = restartedRecreate(unhalted);
+		line = `${chain.oldName}: the recreated repo (id ${chain.newId}) is gone; the chain is back in deleted, with what was recorded about restoring it, its secrets and its onboarding dropped`;
+		said = `resumed ${chainName}: the recreated repo (id ${chain.newId}) is gone, so the chain is back in deleted and repo_create starts a new one.`;
+	} else if (afterSquat) {
+		// A create-quieting halt's repo is the broker's own proven one and must still be there.
+		// Any other squatter halt needs the name free.
+		const quieting = mine.some((h) => h.label === "create-quieting");
+		if (quieting && there?.id !== chain.newId)
 			throw new Error(
-				`the repo at ${chain.oldName} is not the chain's proven repo (id ${chain.newId}) — the quieting halt's recovery no longer applies; retire the chain and scrub again`
+				stays ??
+					`the repo at ${chain.oldName} is not the chain's proven repo (id ${chain.newId}) — the quieting halt's recovery no longer applies; retire the chain and scrub again`
 			);
-		if (!quieting && still)
-			throw new Error(`the repo at ${chain.oldName} (id ${still.id}) is still there — delete it first, then resume --after-squat`);
-		// M2: halts accumulate — the next remaining halt becomes the primary, like
-		// --after-batch promotes its remainder.
-		const remaining = chain.haltMore ?? [];
-		updated = { ...chain, halt: remaining[0] ?? null, haltMore: remaining.slice(1) };
+		if (!quieting && there)
+			throw new Error(`the repo at ${chain.oldName} (id ${there.id}) is still there — delete it first, then resume --after-squat`);
+		updated = unhalted;
+		said = `resumed ${chainName}: the squatter halt is cleared.${stays === undefined ? "" : ` The recreated repo is gone and is not started over: ${stays}`}`;
 	} else {
-		if (halt.kind === "batch-refused" || halt.kind === "batch-identity")
-			throw new Error(`the halt at ${chainName} is a batch halt (${halt.kind}); resume --after-batch is its recovery`);
-		if (halt.kind === "squat")
-			throw new Error(`the halt at ${chainName} is a squatter halt; remove the squatter, then resume --after-squat`);
+		const halt = lifted[0]!;
 		// The shift accumulates (design #291 §4c, Halt and resume): a foreign issue or a
 		// 410 adds one to the chain's offset; our own issue landing elsewhere sets it to
 		// landed − original, which is the accumulated total after a clean sequence.
@@ -156,7 +368,8 @@ async function resume(rest: string[], config: ConfigLayer, d: ScrubDeps): Promis
 					...(existing?.[1] ?? {}),
 					originalNumber: halt.originalNumber!,
 					resolution: "transferred-back",
-					landedNumber: halt.landed
+					landedNumber: halt.landed,
+					...(halt.landedNode === undefined ? {} : { landedNode: halt.landedNode })
 				};
 			}
 		} else {
@@ -172,37 +385,18 @@ async function resume(rest: string[], config: ConfigLayer, d: ScrubDeps): Promis
 		}
 		const placeholders =
 			halt.intent === "placeholder" && halt.kind === "shift" ? [...chain.placeholders, halt.nodeId!] : chain.placeholders;
-		// M2: the next remaining halt becomes the primary, like --after-batch.
-		const remaining = chain.haltMore ?? [];
-		updated = {
-			...chain,
-			halt: remaining[0] ?? null,
-			haltMore: remaining.slice(1),
-			offset,
-			nextNumber,
-			movedOut,
-			rebuilt,
-			foreign,
-			placeholders,
-			phase: walkComplete({ ...chain, offset, nextNumber, movedOut, rebuilt, foreign, placeholders }) ? "walked" : chain.phase
-		};
-		manualLine(
-			config,
+		updated = advance({ ...unhalted, offset, nextNumber, movedOut, rebuilt, foreign, placeholders });
+		line =
 			halt.kind === "shift"
 				? `${chain.oldName}: issue #${halt.originalNumber} landed as #${halt.landed} (a shift, the ${halt.intent ?? "action"}'s landing); offset ${offset}, nextNumber ${nextNumber}`
-				: `${chain.oldName}: number ${halt.expected} is ${halt.kind === "gone" ? "held by a deleted issue (410)" : `a foreign issue (node ${halt.nodeId})`} — accepted shift +1; offset ${offset}, nextNumber ${nextNumber}`
-		);
+				: `${chain.oldName}: number ${halt.expected} is ${halt.kind === "gone" ? "held by a deleted issue (410)" : `a foreign issue (node ${halt.nodeId})`} — accepted shift +1; offset ${offset}, nextNumber ${nextNumber}`;
+		said = `resumed ${chainName}: the ${halt.kind} halt is cleared, offset ${offset}, nextNumber ${nextNumber}.`;
 	}
-	const chains = scrub.chains.map((c) => (c === chain ? updated : c)); // by identity: a finished chain of the same name is left alone
-	d.writeStore(path, { ...reading.state, scrubs: { ...reading.state.scrubs, [scrub.scrubId]: { ...scrub, chains } } }, seen);
-	// The resume either clears the halt outright or promotes the next accumulated one
-	// (M2): the print names which, so the operator knows a halt is still standing.
-	const promoted = updated.halt !== null;
-	d.log(
-		promoted
-			? `resumed ${chainName}: the halt is cleared, but ${updated.halt!.reason} is still standing (the next accumulated halt is now primary)${acceptShift ? `, offset ${updated.offset}, nextNumber ${updated.nextNumber}` : ""}.`
-			: `resumed ${chainName}: the halt is cleared${acceptShift ? `, offset ${updated.offset}, nextNumber ${updated.nextNumber}` : ""}.`
-	);
+	saveChain(config, d, read, updated, line);
+	d.log(said);
+	// Every reason that goes is printed. A batch refusal's cause is not checked again here.
+	for (const h of lifted) d.log(`lifted ${h.kind}${h.kind === "batch-refused" ? " (not checked again)" : ""}: ${cleanHaltText(h.reason)}`);
+	for (const h of remaining) d.log(`still halted: ${cleanHaltText(h.reason)} — ${resumeCommand(chain.oldName, h.kind)}`);
 	return 0;
 }
 
@@ -213,82 +407,460 @@ async function resume(rest: string[], config: ConfigLayer, d: ScrubDeps): Promis
  * node id the human found; `--not-transferred` drops it (the issue never left the old
  * repo). The walk continues on the next action.
  */
-function resolve(rest: string[], config: ConfigLayer, d: ScrubDeps): number {
-	const positional = rest.filter((a) => !a.startsWith("--"));
-	const chainName = positional[0];
-	const record = positional[1];
-	const adoptedAt = rest.indexOf("--adopted");
-	const adopted = adoptedAt >= 0 ? rest[adoptedAt + 1] : undefined;
-	const notTransferred = rest.includes("--not-transferred");
-	if (!chainName || !record || (record !== "claim" && !adopted && !notTransferred))
+async function resolve(rest: string[], config: ConfigLayer, d: ScrubDeps): Promise<number> {
+	const args = parseArgs("resolve", rest);
+	const [chainName, record] = args.words;
+	const adopted = args.values["--adopted"];
+	const notTransferred = args.switches.has("--not-transferred");
+	const gone = args.switches.has("--gone");
+	const outcomes = [adopted !== undefined, notTransferred, gone].filter(Boolean).length;
+	if (!chainName || !record || (record !== "claim" && outcomes === 0))
 		throw new Error(
-			"name the chain and the record, and one outcome: sudo gh-broker scrub resolve <chain> <record> --adopted <node id> | --not-transferred (or `resolve <chain> claim` to clear a wedging claim)"
+			"name the chain and the record, and one outcome: sudo gh-broker scrub resolve <chain> <record> --adopted <node id> [--reason <text>] | --gone --reason <text> | --not-transferred (or `resolve <chain> claim` to clear a wedging claim)"
 		);
-	if (record !== "claim" && adopted && notTransferred) throw new Error("give one outcome: --adopted <node id> or --not-transferred");
-	const path = scrubStatePath(config);
-	const seen = fileSignature(path);
-	const reading = d.readStore(path);
-	if (reading.status !== "ok") throw new Error(`no readable scrub state at ${path}`);
-	const matches = Object.values(reading.state.scrubs).flatMap((s) =>
-		s.chains.filter((c) => c.oldName.toLowerCase() === chainName.toLowerCase()).map((c) => ({ scrub: s, chain: c }))
-	);
-	const live = matches.filter((m) => m.chain.phase !== "finished" && m.chain.phase !== "aborted");
-	if (live.length === 0) throw new Error(`no unfinished chain at ${chainName} in the scrub store (a finished or aborted chain is history)`);
-	if (live.length > 1) throw new Error(`${live.length} unfinished chains at ${chainName} — name them apart or retire one first`);
-	const { scrub, chain } = live[0]!;
+	if (outcomes > 1) throw new Error("give one outcome: --adopted <node id>, --gone or --not-transferred");
+	const reason = args.values["--reason"];
+	if (record === "claim" && (outcomes > 0 || reason !== undefined))
+		throw new Error("`resolve <chain> claim` clears a claim and takes no outcome flag: drop --adopted / --gone / --not-transferred");
+	if (notTransferred && reason !== undefined) throw new Error("--not-transferred takes no --reason: GitHub has to show it");
+	if (gone && reason === undefined) throw new Error('--gone needs --reason "<why it is lost>"');
+	if (reason !== undefined && reason.length > ROOT_REASON_MAX)
+		throw new Error(`a reason is at most ${ROOT_REASON_MAX} characters (this one has ${reason.length})`);
+	const read = unfinishedChain(config, d, chainName);
+	const { scrub, chain } = read;
 	if (record === "claim") {
 		// Root's claim clear (design §4c): a claim whose holder died for good (a crash, a
 		// non-refundable error with no takeover) wedges the walk; this drops it. The next
 		// number-consuming call re-runs the pre-check and re-claims.
 		if (!chain.claim) throw new Error(`no claim is held at ${chainName}`);
-		const chains = scrub.chains.map((c) => (c === chain ? { ...chain, claim: null } : c)); // by identity
-		d.writeStore(path, { ...reading.state, scrubs: { ...reading.state.scrubs, [scrub.scrubId]: { ...scrub, chains } } }, seen);
-		manualLine(config, `${chain.oldName}: the number claim on #${chain.claim.number} (${chain.claim.intent}) was cleared by root`);
+		saveChain(
+			config,
+			d,
+			read,
+			{ ...chain, claim: null },
+			`${chain.oldName}: the number claim on #${chain.claim.number} (${chain.claim.intent}) was cleared by root`
+		);
 		d.log(`cleared the claim on #${chain.claim.number} at ${chainName}.`);
 		return 0;
 	}
+	if (gone && reason !== undefined) return resolveGone(config, d, read, record, reason);
 	const key = `pending:${record}`;
 	const pending = chain.movedOut[key];
 	if (!pending) throw new Error(`no pending transfer record "pending:${record}" at ${chainName}`);
+	// Root's word isn't enough: GitHub is asked first, and a read that fails or settles nothing refuses with the store
+	// untouched. `seen` was taken before the reads, so a change meanwhile stops the save.
 	const movedOut = { ...chain.movedOut };
 	delete movedOut[key];
-	if (adopted) movedOut[adopted] = { originalNumber: pending.originalNumber, resolution: "in-holding", createdAt: pending.createdAt ?? "" };
-	const chains = scrub.chains.map((c) => (c === chain ? { ...chain, movedOut } : c)); // by identity
-	d.writeStore(path, { ...reading.state, scrubs: { ...reading.state.scrubs, [scrub.scrubId]: { ...scrub, chains } } }, seen);
-	manualLine(
+	if (adopted === undefined) {
+		await proveNotTransferred(d, chain, record, pending);
+		saveChain(
+			config,
+			d,
+			read,
+			{ ...chain, movedOut },
+			`${chain.oldName}: transfer record for issue #${pending.originalNumber} resolved as never transferred`
+		);
+		d.log(`resolved ${key} at ${chainName} as never transferred.`);
+		return 0;
+	}
+	const found = await proveAdopted(d, config, read.state, { scrub, chain }, record, adopted, pending, reason !== undefined);
+	movedOut[adopted] = {
+		originalNumber: pending.originalNumber,
+		resolution: "in-holding",
+		createdAt: reason === undefined ? (pending.createdAt ?? "") : found.createdAt
+	};
+	if (reason === undefined) {
+		saveChain(
+			config,
+			d,
+			read,
+			{ ...chain, movedOut },
+			`${chain.oldName}: transfer record for issue #${pending.originalNumber} resolved as adopted (node ${adopted})`
+		);
+		d.log(`resolved ${key} at ${chainName} as in-holding under ${adopted}.`);
+		return 0;
+	}
+	const { number: holding, unchecked } = found;
+	const at = new Date(effectiveNow(read.state, d.now())).toISOString();
+	const word = { number: pending.originalNumber, node: record, adopted, holding, at, reason, unchecked };
+	saveRootRecord(
 		config,
-		`${chain.oldName}: transfer record for issue #${pending.originalNumber} resolved ${adopted ? `as adopted (node ${adopted})` : "as never transferred"}`
+		d,
+		read,
+		{ ...chain, movedOut, confirmed: [...(chain.confirmed ?? []), word] },
+		`${chain.oldName}: issue #${pending.originalNumber} is recorded as matched by hand to holding issue #${holding} by root: ${reason}`
 	);
-	d.log(`resolved ${key} at ${chainName}${adopted ? ` as in-holding under ${adopted}` : " as never transferred"}.`);
+	d.log(`resolved ${key} at ${chainName} as in-holding under ${adopted}, on your word.${uncheckedNote(unchecked)}`);
 	return 0;
 }
 
-/** `sudo gh-broker scrub show-archive <chain>`: print the chain's issue archive (root reads it). */
-function showArchive(rest: string[], config: ConfigLayer, d: ScrubDeps): number {
-	const chainName = rest.find((a) => !a.startsWith("-"));
-	if (!chainName) throw new Error("name the chain: sudo gh-broker scrub show-archive <chain>");
-	d.log(d.readArchive(archiveFilePath(config, chainName)));
+/** The longest reason root may record: it is shown whole in a delete's approval. */
+const ROOT_REASON_MAX = 300;
+
+/** {@link saveChain} for a record root makes on its own word, which also ends the delete approvals of the repo. */
+function saveRootRecord(config: ConfigLayer, d: ScrubDeps, read: ChainRead, after: ChainRecord, line: string): void {
+	const now = effectiveNow(read.state, d.now());
+	const next = withoutDeleteApprovals(withChain(read, after), read.chain, now, cooldownMs(config, now));
+	saveWithLine(d, config, read.path, next, read.seen, line);
+}
+
+/** `resolve --gone --reason`: the issue is found nowhere GitHub can show it, and root says it is lost. */
+async function resolveGone(config: ConfigLayer, d: ScrubDeps, read: ChainRead, record: string, reason: string): Promise<number> {
+	const { chain, state } = read;
+	const entry = chain.movedOut[record];
+	const unsettled = chain.movedOut[`pending:${record}`];
+	// A move that got no answer may still arrive, so "not found" proves nothing about it.
+	if (unsettled)
+		refuse(
+			`the transfer of issue #${unsettled.originalNumber} was sent and got no answer, so it can still arrive; settle it with --adopted <node id> or --not-transferred`,
+			retireWay(chain)
+		);
+	if (!entry || (entry.resolution !== "in-holding" && entry.resolution !== "rebuilt-pending"))
+		return refuse(`there is no record of issue node ${record} in the holding repo at ${chain.oldName}`);
+	const number = entry.originalNumber;
+	// abort only runs while the original is not deleted.
+	if (chain.retry?.includes(record))
+		refuse(
+			`issue #${number} was sent back by abort and got no answer, so it can still arrive${chain.delete.confirmed === null ? "; run abort again" : ""}`,
+			retireWay(chain)
+		);
+	const { claim } = chain;
+	if (claim && claim.number - chain.offset === number && !claimStale(claim, d.now()))
+		refuse(
+			`a ${claim.intent} claimed number ${claim.number} at ${claim.at} and has no answer, so issue #${number} can still arrive; run this again after ${new Date(Date.parse(claim.at) + CLAIM_STALE_MS).toISOString()}`
+		);
+	const others = await proveGone(d, config, state, read, record, entry);
+	const movedOut = { ...chain.movedOut };
+	const at = new Date(effectiveNow(read.state, d.now())).toISOString();
+	// Fewer were found than are missing: these are there, and GitHub can't say which record each belongs to.
+	const unchecked = others.length > 0 ? [`of that second, and it may be another record's issue: ${others.join("; ")}`] : [];
+	const lost = [...(chain.lost ?? []), { number, node: record, at, reason, unchecked }];
+	let after: ChainRecord = { ...chain, movedOut, lost };
+	if (entry.resolution === "rebuilt-pending") movedOut[record] = { ...entry, resolution: "rebuilt" };
+	else {
+		// The number is free: the walk gives it a placeholder.
+		delete movedOut[record];
+		const claimed = claim?.intent === "transfer-back" && claim.number - chain.offset === number;
+		after = { ...after, maxNumber: Math.max(chain.maxNumber, number), claim: claimed ? null : claim };
+	}
+	saveRootRecord(config, d, read, advance(after), `${chain.oldName}: issue #${number} is recorded as lost by root: ${reason}`);
+	d.log(`recorded issue #${number} at ${chain.oldName} as lost.${uncheckedNote(unchecked)}`);
 	return 0;
+}
+
+/** An issue of a listing, as a link with what is known about where it came from. */
+function candidate(repo: string | undefined, issue: ListedIssue): string {
+	const link = repo ? `https://github.com/${repo}/issues/${issue.number}` : `#${issue.number} in the holding repo`;
+	const source = issue.from.includes(null) ? "a source GitHub hides" : "moved from the other repo";
+	return `#${issue.number} ${link} (node ${issue.nodeId}, ${source})`;
+}
+
+type PendingRecord = ChainRecord["movedOut"][string];
+
+/** One GitHub read for `resolve`; a failure refuses and names the read. */
+async function readFor<T>(what: string, read: () => Promise<T>): Promise<T> {
+	try {
+		return await read();
+	} catch (err) {
+		throw new Error(`could not ${what} (${errMessage(err)}) — nothing was changed`, { cause: err });
+	}
+}
+
+/** A refusal of `resolve` that names what else is left to do. */
+function refuse(why: string, after = ""): never {
+	throw new Error(`${why} — nothing was changed${after}`);
+}
+
+/** The source issue of a record still in the old repo, under another number than the recorded one. */
+function renumbered(chain: ChainRecord, record: string, found: number, recorded: number): never {
+	return refuse(
+		`node ${record} is issue #${found} in ${chain.oldName}, not the recorded #${recorded}`,
+		`${retireWay(chain)}; or move the issue into the holding repo by hand and run the action again`
+	);
+}
+
+/** `resolve --adopted <node id>`: the named issue must be in the holding repo, carry the record's creation time and a
+ * transfer from the chain's old repo, be on no chain's record, and be the only one that could be it. With root's reason,
+ * what GitHub can't answer (a missing or other creation time, a rival, a hidden source, the listing's page cap) is
+ * reported as unchecked in place of a refusal. */
+async function proveAdopted(
+	d: ScrubDeps,
+	config: ConfigLayer,
+	state: ScrubState,
+	scope: { scrub: { scrubId: string }; chain: ChainRecord },
+	record: string,
+	adopted: string,
+	pending: PendingRecord,
+	reasoned: boolean
+): Promise<{ number: number; createdAt: string; unchecked: string[] }> {
+	const { chain } = scope;
+	const unchecked: string[] = [];
+	const unsure = (why: string, after = retireWay(chain)): void => {
+		if (reasoned) unchecked.push(why);
+		else
+			refuse(
+				why,
+				`${after}. If you know it is this issue: sudo gh-broker scrub resolve ${shellQuote(chain.oldName)} ${shellQuote(record)} --adopted ${shellQuote(adopted)} --reason <text>`
+			);
+	};
+	const { createdAt } = pending;
+	if (!createdAt) unsure(`the pending record for node ${record} holds no creation time, so nothing can prove where ${adopted} came from`);
+	const recorded = recordedNodes(state);
+	if (recorded.has(adopted)) refuse(`node ${adopted} is already recorded in the scrub store`);
+	const holdingId = (await readFor("read the holding repo", () => d.holdingRepoId())) ?? refuse("the holding repo does not resolve");
+	const source = await readFor(`read node ${record}`, () => d.issueNodeById(record));
+	const place = await sourcePlace(source, { oldId: chain.oldId, number: pending.originalNumber }, async () => holdingId);
+	if (place.at === "renumbered") renumbered(chain, record, place.node.number, pending.originalNumber);
+	if (place.at === "old")
+		refuse(`node ${record} is still issue #${place.node.number} in ${chain.oldName}: it did not transfer; use --not-transferred`);
+	if (place.at === "elsewhere") refuse(`node ${record} is in repo id ${place.node.repoDatabaseId}, neither ${chain.oldName} nor holding`);
+	if (place.at === "holding" && place.node.nodeId !== adopted)
+		refuse(`node ${record} itself sits in holding (the transfer kept its id), so ${adopted} is not its issue`);
+	const node =
+		(await readFor(`read node ${adopted}`, () => d.issueOrigin(adopted))) ?? refuse(`node ${adopted} is not an issue GitHub can find`);
+	if (node.repoDatabaseId !== holdingId) refuse(`node ${adopted} is in repo id ${node.repoDatabaseId}, not in the holding repo`);
+	// A record without a time is judged by the named issue's, so its rivals are still looked for.
+	const at = createdAt || node.createdAt;
+	if (createdAt && secondOf(node.createdAt, "its creation time") !== secondOf(createdAt, "the recorded creation time"))
+		unsure(`node ${adopted} was created at ${node.createdAt}, not at the recorded ${createdAt}`, "");
+	if (!node.from.includes(chain.oldId)) {
+		const why = `node ${adopted} has no transfer from ${chain.oldName} (repo id ${chain.oldId})`;
+		if (!node.from.includes(null)) refuse(why);
+		unsure(`${why} (GitHub hides the source of one of its transfers)`);
+	}
+	const found = { number: node.number, createdAt: node.createdAt, unchecked };
+	// The history names the old repo here; a record of any other repo it names could be this issue's as well.
+	const rivals = pendingAt(state, scope, at, [`pending:${record}`], node.from);
+	if (rivals.length > 0) unsure(`another pending record (${rivals.join(", ")}) of that second fits ${adopted} as well`);
+	let listed: ListedIssue[];
+	try {
+		listed = await d.holdingIssuesAt(holdingId, at);
+	} catch (err) {
+		const why = `could not list the holding issues of that second (${errMessage(err)})`;
+		if (!(err instanceof Error && "pageCap" in err)) refuse(why);
+		unsure(why);
+		return found;
+	}
+	let fit: ListedIssue | undefined;
+	try {
+		fit = theTransferred(listed, chain.oldId, recorded);
+	} catch (err) {
+		const links = couldBeFrom(listed, chain.oldId, recorded).map((i) => candidate(config.scrub?.holdingRepo, i));
+		unsure(`${errMessage(err)}: ${links.join("; ")}`);
+		return found;
+	}
+	if (fit?.nodeId !== adopted) {
+		const other = fit ? `; the one that fits is ${candidate(config.scrub?.holdingRepo, fit)}` : "";
+		unsure(`node ${adopted} is not among the holding repo's issues of that second${other}`, "");
+	}
+	return found;
+}
+
+/**
+ * Refuses `--gone` unless both places the issue can be are read now and show that it is missing: its node, then the
+ * holding repo and the chain's repo for the issues of its second. A hidden source, or an issue somewhere else, is not
+ * gone.
+ */
+async function proveGone(
+	d: ScrubDeps,
+	config: ConfigLayer,
+	state: ScrubState,
+	read: ChainRead,
+	record: string,
+	entry: PendingRecord
+): Promise<string[]> {
+	const { chain, scrub } = read;
+	const holdingId = (await readFor("read the holding repo", () => d.holdingRepoId())) ?? refuse("the holding repo does not resolve");
+	const node = await readFor(`read node ${record}`, () => d.issueNodeById(record));
+	if (node) {
+		const issue = `node ${record} is`;
+		if (node.repoDatabaseId === holdingId) refuse(`${issue} still issue #${node.number} in the holding repo, so it is not gone`);
+		if (node.repoDatabaseId === chain.oldId)
+			refuse(`${issue} issue #${node.number} in ${chain.oldName}: it is back, not gone. abort finds it there and records it`);
+		if (node.repoDatabaseId === chain.newId)
+			refuse(`${issue} issue #${node.number} in the recreated repo, so it is not gone`, retireWay(chain));
+		refuse(
+			`${issue} issue #${node.number} in another repo (id ${node.repoDatabaseId}), so it is not gone: transfer it into the holding repo on GitHub, then go on. Should it get a new id there, this record points to nothing and only retire is left`,
+			retireWay(chain)
+		);
+	}
+	if (entry.resolution === "rebuilt-pending" && archivedHere(d, config, read, record))
+		refuse(`this scrub's archive holds node ${record}, so its text isn't lost: issue holding_delete for it, which records that it is gone`);
+	const createdAt =
+		entry.createdAt || refuse(`the record holds no creation time, so the issue can't be looked for under another id`, retireWay(chain));
+	const second = secondOf(createdAt, "the recorded creation time");
+	// Issues this scrub has on record are accounted for. An ended scrub's record can't explain one that is here.
+	const known = nodesOf(rivalChains(state, { scrub, chain }, "holding"));
+	const found = await couldBeElsewhere(d, config, chain, { holdingId, createdAt, known });
+	// The records known to be of that second whose issue is missing, this one included. Counting more lets more
+	// through, so a record without a time, or whose node is found, doesn't count.
+	let unplaced = 1;
+	for (const [key, other] of Object.entries(chain.movedOut)) {
+		if (key === record || recordSecond(other) !== second) continue;
+		const pending = key.startsWith("pending:");
+		if (!pending && other.resolution !== "in-holding" && other.resolution !== "rebuilt-pending") continue;
+		const source = pending ? key.slice("pending:".length) : key;
+		if (!(await readFor(`read node ${source}`, () => d.issueNodeById(source)))) unplaced++;
+	}
+	if (found.length >= unplaced)
+		refuse(`issue #${entry.originalNumber} may not be gone: of its second, ${found.join("; ")}`, retireWay(chain));
+	return found;
+}
+
+/** Whether this scrub's own archive for the chain holds the original with this node id. */
+function archivedHere(d: ScrubDeps, config: ConfigLayer, { scrub, chain }: ChainRead, node: string): boolean {
+	const identity = { scrubId: scrub.scrubId, oldId: chain.oldId };
+	const path = archiveFilePath(config, chain.oldName, identity);
+	try {
+		return archiveHolds(parseArchive(d.readArchive(path), identity), node);
+	} catch (err) {
+		if (errnoCode(err) === "ENOENT") return false;
+		return refuse(`the chain's archive at ${path} is unreadable: ${errMessage(err)}`);
+	}
+}
+
+/** The issues of that second in the holding repo and in the chain's repo that no record accounts for and that the
+ * recorded issue could have become, each as a link. A repo that can't be read in full refuses. */
+async function couldBeElsewhere(
+	d: ScrubDeps,
+	config: ConfigLayer,
+	chain: ChainRecord,
+	{ holdingId, createdAt, known }: { holdingId: number; createdAt: string; known: ReadonlySet<string> }
+): Promise<string[]> {
+	const listed = await readFor("list the holding issues of that second", () => d.holdingIssuesAt(holdingId, createdAt));
+	const found = couldBeFrom(listed, chain.oldId, known).map((i) => candidate(config.scrub?.holdingRepo, i));
+	const repoId = await repoToSearch(d, chain);
+	if (repoId === undefined) return found;
+	let there: ListedIssue[] = [];
+	try {
+		there = await d.repoIssuesAt(chain.oldName, repoId, createdAt);
+	} catch (err) {
+		const unconfirmed = chain.delete.attempted !== null && chain.delete.confirmed === null;
+		refuse(
+			`could not list the issues of ${chain.oldName} (${errMessage(err)})`,
+			unconfirmed ? `. The original's delete isn't confirmed. Reserve the delete first, which confirms it` : ""
+		);
+	}
+	return [...found, ...couldBeFrom(there, holdingId, known).map((i) => candidate(chain.oldName, i))];
+}
+
+/** The id of the chain's repo to search, the original or the recreated one, or undefined where neither exists. */
+async function repoToSearch(d: ScrubDeps, chain: ChainRecord): Promise<number | undefined> {
+	if (chain.delete.confirmed === null) return chain.oldId;
+	if (chain.newId === null) return undefined;
+	const there = await readFor(`read ${chain.oldName}`, () => d.identity(chain.oldName));
+	if (there?.id === chain.newId) return chain.newId;
+	await requireOffOwnerList(d, chain, chain.newId, "nothing was changed");
+	return undefined;
+}
+
+/** GitHub answers 404 for a repo the token can't see too: the owner's list has to lack it as well. */
+async function requireOffOwnerList(d: ScrubDeps, chain: ChainRecord, id: number, consequence: string): Promise<void> {
+	const listed = await d.ownerListHas(chain.oldName, id, chain.ownerType);
+	if (listed.present || !listed.complete)
+		throw new Error(
+			`${chain.oldName} answers 404, but the recreated repo (id ${id}) ${listed.present ? "is still in the owner's repo list" : "could not be shown gone: the owner's repo list changed between two reads"} — ${consequence}`
+		);
+}
+
+/** `resolve --not-transferred`: the source node (the record's key) must still be the recorded issue of the old repo. */
+async function proveNotTransferred(d: ScrubDeps, chain: ChainRecord, record: string, pending: PendingRecord): Promise<void> {
+	const node = await readFor(`read node ${record}`, () => d.issueNodeById(record));
+	const holding = () => readFor("read the holding repo", () => d.holdingRepoId());
+	const place = await sourcePlace(node, { oldId: chain.oldId, number: pending.originalNumber }, holding);
+	if (place.at === "unfound") refuse(`node ${record} is not an issue GitHub can find, so it is not shown to still be in ${chain.oldName}`);
+	if (place.at === "renumbered") renumbered(chain, record, place.node.number, pending.originalNumber);
+	if (place.at === "holding" || place.at === "elsewhere")
+		refuse(
+			`node ${record} is an issue in repo id ${place.node.repoDatabaseId}${place.at === "holding" ? " (the holding repo): it did move; resolve it with --adopted" : `, neither ${chain.oldName} (repo id ${chain.oldId}) nor holding`}`
+		);
+}
+
+/** Why a recreated repo that is gone isn't started over although nothing is recorded as moved back: an issue recorded
+ * in holding isn't shown to be there. A move back that got no answer may have taken it, and a halt or `resolve claim`
+ * drops the only note of that. */
+async function heldRefusal(d: ScrubDeps, chain: ChainRecord): Promise<string | undefined> {
+	let holdingId: Promise<number | undefined> | undefined;
+	const holding = () => (holdingId ??= readFor("read the holding repo", () => d.holdingRepoId()));
+	const missing: number[] = [];
+	for (const [nodeId, m] of issuesInHolding(chain).filter(([key]) => !key.startsWith("pending:"))) {
+		const node = await readFor(`read node ${nodeId}`, () => d.issueNodeById(nodeId));
+		const place = await sourcePlace(node, { oldId: chain.oldId, number: m.originalNumber }, holding);
+		if (place.at !== "holding") missing.push(m.originalNumber);
+	}
+	if (missing.length === 0) return undefined;
+	const issues = missing.map((n) => `#${n}`).join(" ");
+	return `${issues} is recorded in the holding repo and is not shown to be there, so it may have gone with the recreated repo, and nothing is started over${retireWay(chain)}`;
+}
+
+/** `sudo gh-broker scrub show-archive <chain>`: print the chain's issue archives (root reads them). */
+function showArchive(rest: string[], config: ConfigLayer, d: ScrubDeps): number {
+	const chainName = parseArgs("show-archive", rest).words[0];
+	if (!chainName) throw new Error("name the chain: sudo gh-broker scrub show-archive <chain>");
+	// Two kinds of file: a scrub's own archive (version 2, found by scanning the archive folder, so
+	// it is shown after a reset or with an unreadable state too), and the old name-keyed file an
+	// older version wrote, which is history only and never proof for a scrub.
+	const found: Array<{ label: string; text: string }> = [];
+	const problems: string[] = [];
+	let missing: unknown;
+	try {
+		found.push({
+			label: "archive written by an older version (history only, not proof for any scrub)",
+			text: d.readArchive(archiveFilePath(config, chainName))
+		});
+	} catch (err) {
+		if (errnoCode(err) === "ENOENT") missing = err;
+		else problems.push(`the older archive for ${chainName} could not be read: ${err instanceof Error ? err.message : String(err)}`);
+	}
+	const dir = dirname(archiveFilePath(config, chainName));
+	let names: string[] = [];
+	try {
+		names = readdirSync(dir).filter((f) => SCRUB_ARCHIVE_FILE.test(f));
+	} catch (err) {
+		if (errnoCode(err) !== "ENOENT")
+			problems.push(`the archive folder ${dir} could not be listed: ${err instanceof Error ? err.message : String(err)}`);
+	}
+	for (const name of names.sort()) {
+		const path = join(dir, name);
+		try {
+			const parsed: unknown = JSON.parse(d.readArchive(path));
+			if (!isChainArchive(parsed)) throw new Error("not an archive file");
+			if (parsed.version !== 2 || parsed.chain.toLowerCase() !== chainName.toLowerCase()) continue;
+			found.push({ label: `scrub ${parsed.scrubId}, old repo id ${parsed.oldId}`, text: d.readArchive(path) });
+		} catch (err) {
+			problems.push(`the archive ${path} could not be read: ${err instanceof Error ? err.message : String(err)}`);
+		}
+	}
+	for (const f of found) {
+		d.log(`# ${f.label}`);
+		for (const line of f.text.split("\n")) d.log(line);
+	}
+	for (const p of problems) d.error(p);
+	if (found.length === 0 && problems.length === 0) throw missing;
+	return problems.length > 0 ? 1 : 0;
 }
 
 /** `sudo gh-broker scrub show-snapshot <chain>`: print the chain's snapshot kinds (root
  * reads the 0600 store, so values are root's to see; the audit never sees them). */
 function showSnapshot(rest: string[], config: ConfigLayer, d: ScrubDeps): number {
-	const chainName = rest.find((a) => !a.startsWith("-"));
+	const chainName = parseArgs("show-snapshot", rest).words[0];
 	if (!chainName) throw new Error("name the chain: sudo gh-broker scrub show-snapshot <chain>");
 	const path = scrubStatePath(config);
 	const reading = d.readStore(path);
-	if (reading.status !== "ok") throw new Error(`no readable scrub state at ${path}`);
+	if (reading.status !== "ok") throw unreadable(path, reading);
 	const matches = Object.values(reading.state.scrubs)
 		.flatMap((s) => s.chains)
 		.filter((c) => c.oldName.toLowerCase() === chainName.toLowerCase());
 	const live = matches.filter((c) => c.phase !== "finished" && c.phase !== "aborted");
-	if (live.length === 0) throw new Error(`no unfinished chain at ${chainName} in the scrub store (a finished or aborted chain is history)`);
+	// With no unfinished chain, the retired ones that left something behind: their settings are restored by hand.
+	const found = live.length > 0 ? live : matches.filter(strandedChain);
+	if (found.length === 0)
+		throw new Error(`no unfinished chain at ${chainName} in the scrub store (a finished or aborted chain is history)`);
 	if (live.length > 1) throw new Error(`${live.length} unfinished chains at ${chainName} — name them apart or retire one first`);
-	const chain = live[0]!;
-	if (!chain.snapshot) throw new Error(`the chain at ${chainName} has no snapshot yet — settings_snapshot runs first`);
-	d.log(
-		JSON.stringify(
+	for (const chain of found) {
+		if (!chain.snapshot) throw new Error(`the chain at ${chainName} has no snapshot yet — settings_snapshot runs first`);
+		if (found.length > 1) d.log(`# retired ${chain.abortedAt}, old repo id ${chain.oldId}`);
+		const text = JSON.stringify(
 			{
 				takenAt: chain.snapshot.takenAt,
 				kinds: chain.snapshot.kinds,
@@ -297,30 +869,35 @@ function showSnapshot(rest: string[], config: ConfigLayer, d: ScrubDeps): number
 			},
 			null,
 			2
-		)
-	);
+		);
+		for (const line of text.split("\n")) d.log(line);
+	}
 	return 0;
 }
 
-/** `sudo gh-broker scrub lock-clear <scrubId>`: the live holding count decides (the store's
- * in-holding records are a first gate). The command is async because the check is a live
- * GitHub read. */
+/**
+ * `sudo gh-broker scrub lock-clear <scrubId>`: clears the lock of a scrub and the
+ * SCRUB-LOCK.json marker that carries its id, once holding has no issue. The live count
+ * decides (the store's in-holding records are a first gate). The state is saved before the
+ * marker is deleted: a transfer records itself in the state before it moves anything, so
+ * one that starts after the count makes the save refuse and the marker stays. A missing
+ * state file is fine: the marker alone is cleared, and no state file is created.
+ */
 export async function lockClearCommand(rest: string[], config: ConfigLayer, d: ScrubDeps): Promise<number> {
-	const scrubId = rest.find((a) => !a.startsWith("-"));
+	const scrubId = parseArgs("lock-clear", rest).words[0];
 	if (!scrubId) throw new Error("name the scrub: sudo gh-broker scrub lock-clear <scrubId>");
 	const path = scrubStatePath(config);
+	const seen = fileSignature(path);
 	const reading = d.readStore(path);
-	if (reading.status !== "ok") throw new Error(`no readable scrub state at ${path}`);
-	const scrub = reading.state.scrubs[scrubId];
-	if (!scrub) throw new Error(`no scrub "${scrubId}" in the scrub store`);
-	if (!scrub.holdingLock) throw new Error(`scrub ${scrubId} holds no lock on holding`);
-	// A first, records-shaped gate: an in-holding record IS an issue sitting in holding
-	// (`returned` ones went back to the old repo — they are not here any more).
-	const holding = scrub.chains.flatMap((c) =>
-		Object.entries(c.movedOut)
-			.filter(([, m]) => m.resolution === "in-holding")
-			.map(([nodeId, m]) => `${c.oldName} #${m.originalNumber} (${nodeId})`)
-	);
+	if (reading.status === "corrupt" || reading.status === "gone") throw unreadable(path, reading);
+	const scrub = reading.status === "ok" ? reading.state.scrubs[scrubId] : undefined;
+	// A first, records-shaped gate, over the unfinished chains: a record of theirs IS an issue in holding.
+	// An ended chain's records are passed over, and the live count below decides for them.
+	const records = (ended: boolean): string[] =>
+		(scrub?.chains ?? [])
+			.filter((c) => chainOver(c) === ended)
+			.flatMap((c) => issuesInHolding(c).map(([nodeId, m]) => `${c.oldName} #${m.originalNumber} (${nodeId})`));
+	const holding = records(false);
 	if (holding.length > 0)
 		throw new Error(
 			`the store still records in-holding issue(s) of this scrub's (${holding.join(", ")}) — lock-clear is refused while holding has issues`
@@ -328,106 +905,251 @@ export async function lockClearCommand(rest: string[], config: ConfigLayer, d: S
 	// Then the live truth, exactly like lock_release's check.
 	const issues = await d.holdingIssueCount();
 	if (issues > 0) throw new Error(`the holding repo has at least ${issues} issue(s) — the lock clears only from a zero-issue holding`);
-	const seen = fileSignature(path);
-	const current = d.readStore(path);
-	if (current.status !== "ok") throw new Error(`no readable scrub state at ${path}`);
-	const live = current.state.scrubs[scrubId];
-	if (!live?.holdingLock) throw new Error(`scrub ${scrubId} holds no lock on holding`);
-	d.writeStore(path, { ...current.state, scrubs: { ...current.state.scrubs, [scrubId]: { ...live, holdingLock: null } } }, seen);
-	manualLine(config, `scrub ${scrubId}: the abandoned holding lock (acquired ${live.holdingLock.acquiredAt}) was cleared by root`);
-	d.log(
-		`cleared the holding lock of scrub ${scrubId}. The stale SCRUB-LOCK.json marker on holding needs a hand delete before the next scrub acquires.`
-	);
-	return 0;
-}
-
-/** `sudo gh-broker scrub retire <chain>`: abandon a scrub cycle — the chain goes to
- * aborted, the guard lifts, and the holding issues stay for a later cycle. */
-function retire(rest: string[], config: ConfigLayer, d: ScrubDeps): number {
-	const chainName = rest.find((a) => !a.startsWith("-"));
-	if (!chainName) throw new Error("name the chain: sudo gh-broker scrub retire <chain>");
-	const path = scrubStatePath(config);
-	const seen = fileSignature(path);
-	const reading = d.readStore(path);
-	if (reading.status !== "ok") throw new Error(`no readable scrub state at ${path}`);
-	const matches = Object.values(reading.state.scrubs).flatMap((s) =>
-		s.chains.filter((c) => c.oldName.toLowerCase() === chainName.toLowerCase()).map((c) => ({ scrub: s, chain: c }))
-	);
-	const live = matches.filter((m) => m.chain.phase !== "finished" && m.chain.phase !== "aborted");
-	if (live.length === 0) throw new Error(`no unfinished chain at ${chainName} in the scrub store (a finished or aborted chain is history)`);
-	if (live.length > 1) throw new Error(`${live.length} unfinished chains at ${chainName} — name them apart or retire one first`);
-	const { scrub, chain } = live[0]!;
-	const chains = scrub.chains.map((c) =>
-		c === chain
-			? {
-					...chain,
-					// The chain's open sessions close with it (round-3 item 3): a retired chain
-					// frees its share of the cap, like abort and finish do.
-					sessions: closeOpenSessions(chain, new Date(d.now()).toISOString()),
-					phase: "aborted" as const,
-					abortedAt: new Date(d.now()).toISOString(),
-					claim: null
-				}
-			: c
-	); // by identity
-	d.writeStore(path, { ...reading.state, scrubs: { ...reading.state.scrubs, [scrub.scrubId]: { ...scrub, chains } } }, seen);
-	manualLine(config, `${chain.oldName}: the chain was retired by root — phase aborted, the holding issues stay for a later cycle`);
-	d.log(`retired ${chainName}: phase aborted. The holding issues stay; a later cycle starts with a fresh open.`);
-	return 0;
-}
-
-/** `sudo gh-broker scrub waive <chain> <kind> <item> --reason <text>`: ROOT waives a
- * restore item the agent is not allowed to waive — a recorded non-rate-limit 403, a
- * mapping failure, or a snapshot environment with protection rules that is neither
- * applied nor waived (the agent's waive covers only a broker-recorded 404/422, so a
- * misconfigured PAT cannot waive away access). The waive is recorded on the chain,
- * listed in manual.md, and `finish` treats it like any other waived item. */
-export async function waive(rest: string[], config: ConfigLayer, d: ScrubDeps): Promise<number> {
-	const positional = rest.filter((a) => !a.startsWith("--"));
-	const reasonIndex = rest.indexOf("--reason");
-	const reason = reasonIndex >= 0 ? rest[reasonIndex + 1] : undefined;
-	if (positional.length < 3 || !reason) throw new Error("usage: sudo gh-broker scrub waive <chain> <kind> <item> --reason <text>");
-	const [chainName, kind, item] = positional as [string, string, string];
-	const path = scrubStatePath(config);
-	const seen = fileSignature(path);
-	const reading = d.readStore(path);
-	if (reading.status !== "ok") throw new Error(`no readable scrub state at ${path}`);
-	const matches = Object.values(reading.state.scrubs).flatMap((s) =>
-		s.chains.filter((c) => c.oldName.toLowerCase() === chainName.toLowerCase()).map((c) => ({ scrub: s, chain: c }))
-	);
-	const live = matches.filter((m) => m.chain.phase !== "finished" && m.chain.phase !== "aborted");
-	if (live.length === 0) throw new Error(`no unfinished chain at ${chainName} in the scrub store (a finished or aborted chain is history)`);
-	if (live.length > 1) throw new Error(`${live.length} unfinished chains at ${chainName} — name them apart or waive per scrub`);
-	const { scrub, chain } = live[0]!;
-	// What root may waive: a recorded non-rate-limit 403, a mapping failure, or a
-	// snapshot environment with protection rules that is neither applied nor waived.
-	const recorded = (chain.restoreFailures[kind] ?? []).find((f) => f.item === item);
-	// What root may waive: a recorded non-rate-limit 403, a mapping failure, or a
-	// protected environment — and the environment branch applies ONLY when the item has a
-	// recorded failure (a 404/422 on the env PUT), so root's waive tracks what the broker
-	// actually saw fail (round-5 item 4).
-	const protectedEnvWithFailure =
-		recorded !== undefined &&
-		kind === "environments" &&
-		((chain.snapshot?.kinds.environments ?? []) as Array<Record<string, unknown>>).some((e) => {
-			const detail = asRecord(e.detail);
-			return String(e.name ?? "") === item && Array.isArray(detail?.protection_rules) && detail.protection_rules.length > 0;
-		});
-	const rootWaivable = (recorded !== undefined && (recorded.status === 403 || recorded.kind === "mapping")) || protectedEnvWithFailure;
-	if (!rootWaivable)
+	let marker: Awaited<ReturnType<ScrubDeps["holdingMarkerRead"]>>;
+	try {
+		marker = await d.holdingMarkerRead();
+	} catch (err) {
 		throw new Error(
-			`"${item}" under ${kind} is not root-waivable (root waives a recorded 403, a mapping failure, or a protected environment with a recorded failure; the agent's waive covers a recorded 404/422)`
+			`the SCRUB-LOCK.json marker on the holding repo could not be read (${errMessage(err)}) — nothing was changed. Fix or delete that file by hand, then run this again`,
+			{ cause: err }
 		);
-	const waivedItems = { ...chain.waivedItems };
-	waivedItems[kind] = [...(waivedItems[kind] ?? []).filter((w) => w.item !== item), { item, reason, by: "root" as const }];
-	// Completeness, exactly like the service's waive: once every snapshot kind's items are
-	// applied or waived, walked moves to restored.
-	const phase: ChainPhase = chain.phase === "walked" && restoreCompleteOf({ ...chain, waivedItems }) ? "restored" : chain.phase;
-	const chains = scrub.chains.map((c) => (c === chain ? { ...chain, waivedItems, phase } : c)); // by identity
-	d.writeStore(path, { ...reading.state, scrubs: { ...reading.state.scrubs, [scrub.scrubId]: { ...scrub, chains } } }, seen);
-	manualLine(config, `${chain.oldName}: the restore of ${kind} "${item}" was waived BY ROOT: ${reason}`);
-	// The audit row rides the same journal sink as the daemon's audit log — written BEFORE
-	// the marker step, so a marker failure can never lose it (round-3 item 2).
+	}
+	const stateHolds = Boolean(scrub?.holdingLock);
+	const markerIs = marker?.content.scrubId === scrubId;
+	if (!stateHolds && !markerIs) {
+		const on = marker ? ` (the marker on holding is of scrub ${marker.content.scrubId})` : "";
+		throw new Error((scrub ? `scrub ${scrubId} holds no lock on holding` : `no scrub "${scrubId}" in the scrub store`) + on);
+	}
+	const passed = records(true).map((r) => `passed over the record of an ended chain, as holding has no issue: ${r}`);
+	if (scrub && reading.status === "ok" && (scrub.holdingLock || passed.length > 0)) {
+		const lock = scrub.holdingLock;
+		const cleared = lock ? [`scrub ${scrubId}: the abandoned holding lock (acquired ${lock.acquiredAt}) was cleared by root`] : [];
+		saveWithLine(
+			d,
+			config,
+			path,
+			{ ...reading.state, scrubs: { ...reading.state.scrubs, [scrubId]: { ...scrub, holdingLock: null } } },
+			seen,
+			[...cleared, ...passed.map((p) => `scrub ${scrubId}: lock-clear ${p}`)]
+		);
+		for (const p of passed) d.log(p);
+		if (lock) d.log(`cleared the holding lock of scrub ${scrubId} in the state.`);
+	}
+	if (!marker) return 0;
+	if (!markerIs) {
+		d.log(`The SCRUB-LOCK.json marker on holding is of scrub ${marker.content.scrubId}, not this one; it was left alone.`);
+		return 0;
+	}
+	if (stateHolds && scrub && marker.content.tokenHash !== scrub.tokenHash) {
+		d.log(
+			`The SCRUB-LOCK.json marker on holding carries another token than scrub ${scrubId} in the state, so it was left alone. Another broker may hold the lock; clear it there.`
+		);
+		return 0;
+	}
+	if (!stateHolds) {
+		const repos = (marker.content.chains ?? []).map((c) => `${c.repo} (${c.phase})`).join(", ") || "none";
+		d.log(
+			`The state does not hold this lock. The marker names user ${marker.content.user ?? "unknown"}, acquired ${marker.content.acquiredAt ?? "at an unknown time"}, repos: ${repos}. Deleting it is right only if no other broker runs this scrub; this command can't check that.`
+		);
+	}
+	try {
+		await d.holdingMarkerDelete(marker.sha);
+	} catch (err) {
+		// A 404: the broker deleted the marker itself between the save and this call.
+		if (errStatus(err) === 404) {
+			d.log(`the SCRUB-LOCK.json marker of scrub ${scrubId} on holding was already gone.`);
+			return 0;
+		}
+		d.error(
+			`${stateHolds ? "The lock is cleared in the state, but the" : "The"} SCRUB-LOCK.json marker on holding is still there (${errMessage(err)}). Run the same command again to delete it.`
+		);
+		return 1;
+	}
+	d.log(`deleted the SCRUB-LOCK.json marker of scrub ${scrubId} on holding.`);
+	return 0;
+}
+
+type Standing = "unsettled" | "rebuilt" | "back" | "maybe-back" | "copied" | "maybe-copied" | "held";
+
+/** Where a transfer back or a rebuild of `original` that landed elsewhere put it: its standing `shift` halt says. */
+function landedOn(chain: ChainRecord, intent: "transfer-back" | "rebuild", original: number): number | undefined {
+	return haltsOf(chain).find((h) => h.kind === "shift" && h.intent === intent && h.originalNumber === original)?.landed;
+}
+
+/** Where one of `issuesInHolding`'s issues stands, by its record, the standing `shift` halts and the claim, and the
+ * number it landed on or was rebuilt as, where known. */
+function standing(chain: ChainRecord, key: string, m: ChainRecord["movedOut"][string]): { as: Standing; number?: number } {
+	const claimed = (intent: string): boolean => chain.claim?.intent === intent && chain.claim.number - chain.offset === m.originalNumber;
+	const landed = landedOn(chain, "transfer-back", m.originalNumber);
+	const copy = landedOn(chain, "rebuild", m.originalNumber);
+	if (key.startsWith("pending:")) return { as: "unsettled" };
+	if (m.resolution === "rebuilt-pending") return { as: "rebuilt", number: copy ?? m.landedNumber };
+	if (landed !== undefined) return { as: "back", number: landed };
+	if (claimed("transfer-back")) return { as: "maybe-back" };
+	if (copy !== undefined) return { as: "copied", number: copy };
+	return { as: claimed("rebuild") ? "maybe-copied" : "held" };
+}
+
+/** What retiring `chain` leaves undone, one line each: the issues by where they are, then the settings and the access to
+ * organization secrets and variables. */
+function leftBehind(chain: ChainRecord): string[] {
+	const name = chain.oldName;
+	const where: Record<Standing, string> = {
+		unsettled: `Sent to the holding repo with no recorded outcome, so there or still in ${name}`,
+		rebuilt: `Rebuilt in ${name}, with the original still in the holding repo`,
+		back: `Already back in ${name}, on another number`,
+		"maybe-back": "In the holding repo or already in the recreated repo, as a transfer back got no answer",
+		copied: `In the holding repo, with a rebuilt copy in ${name} on another number`,
+		"maybe-copied": "In the holding repo, and a rebuilt copy may exist, as a rebuild got no answer",
+		held: "Recorded as in the holding repo, and nothing will move them back"
+	};
+	const places = new Map<string, string[]>();
+	for (const [key, m] of issuesInHolding(chain).sort(([, x], [, y]) => x.originalNumber - y.originalNumber)) {
+		const { as, number } = standing(chain, key, m);
+		const more = number === undefined ? "" : as === "back" ? ` (landed on #${number})` : ` (rebuilt as #${number})`;
+		places.set(where[as], [...(places.get(where[as]) ?? []), `#${m.originalNumber}${more}`]);
+	}
+	const lines = [...places].map(([where, issues]) => `${where} (${issues.length}): ${issues.join(" ")}`);
+	// Root's command can't switch Actions off: a switch on that was never settled is named.
+	if (actionsSwitch(chain)) lines.push(switchLeft(chain));
+	if (chain.delete.attempted === null) return lines;
+	try {
+		lines.push(`Settings not restored or waived: ${settingsLeft(chain)}.`);
+	} catch (err) {
+		lines.push(`The settings can't be counted (${errMessage(err)}), so check every one.`);
+	}
+	const access = unsettledAccess(chain);
+	if (access.length > 0) lines.push(`Access to organization secrets and variables not restored or waived: ${access.join(", ")}.`);
+	return lines;
+}
+
+/** The steps root does by hand after a stranding. */
+function handSteps(chain: ChainRecord, scrubId: string, holding: string | undefined): string[] {
+	const name = chain.oldName;
+	const left = issuesInHolding(chain)
+		.sort(([, x], [, y]) => x.originalNumber - y.originalNumber)
+		.map(([key, m]) => ({ original: m.originalNumber, ...standing(chain, key, m) }));
+	const of = (...states: Standing[]) => left.filter((i) => states.includes(i.as));
+	// To move: not one that is back already, and never an original that has a copy, or may have one.
+	const numbers = of("unsettled", "maybe-back", "held").map((i) => i.original);
+	const copied = of("rebuilt", "copied").map((i) => `#${i.original}${i.number === undefined ? "" : ` (as #${i.number})`}`);
+	const unsure = of("maybe-copied").map((i) => `#${i.original}`);
+	const steps: Array<[string, ...string[]]> = [];
+	const deleted = chain.delete.attempted !== null;
+	const missing = `If https://github.com/${name} shows "not found"`;
+	if (deleted && chain.newId === null) {
+		const sure = chain.delete.confirmed !== null && chain.create.attempted === null;
+		steps.push([
+			`${sure ? "Create" : `${missing}, create`} https://github.com/${name} again, as a PRIVATE repo. GitHub doesn't transfer issues from a private repo to a public one.`
+		]);
+	} else if (numbers.length + copied.length + unsure.length > 0)
+		steps.push([
+			`GitHub doesn't transfer issues from a private repo to a public one, so https://github.com/${name} must be private while you move them. If it's a fork, which can't be made private, move them into a new private repo instead.${deleted ? ` ${missing}, create it again.` : ""}`
+		]);
+	if (numbers.length > 0) {
+		const link = holding ? `https://github.com/${holding}/issues?q=is:issue+sort:created-asc` : "(scrub.holdingRepo in the config)";
+		steps.push([
+			`Open the holding repo's issues, oldest first: ${link}`,
+			`Take only issues whose timeline says "transferred from ${name}". Move each with "Transfer issue" in its right-hand column.`,
+			`The original numbers, in that order: ${numbers.map((n) => `#${n}`).join(" ")}`,
+			"Issues get the next free number, so numbers only match where nothing is missing before them."
+		]);
+	}
+	if (copied.length > 0)
+		steps.push([
+			`Already rebuilt: ${copied.join(", ")}. While the copy exists, don't move these originals: compare each with its copy, then delete it in the holding repo by hand. If the copy is gone, move the original instead.`
+		]);
+	if (unsure.length > 0)
+		steps.push([
+			`A rebuild got no answer for ${unsure.join(", ")}. Look for its copy in https://github.com/${name} first: if there is one, compare the two, then delete the original in the holding repo by hand; if there is none, move the original with "Transfer issue".`
+		]);
+	if (deleted) steps.push([`Restore the settings by hand. This lists them: sudo gh-broker scrub show-snapshot ${shellQuote(name)}`]);
+	steps.push([
+		`When the holding repo is empty and no other repo of this scrub is unfinished, clear the lock if it is still held: sudo gh-broker scrub lock-clear ${shellQuote(scrubId)}`
+	]);
+	return [
+		...steps.flatMap(([first, ...more], i) => [`${i + 1}. ${first}`, ...more.map((m) => `   ${m}`)]),
+		"A new scrub can open after that."
+	];
+}
+
+/** `sudo gh-broker scrub retire <chain> [--strand <n>]`: abandon a scrub cycle — the chain goes to aborted and the guard
+ * lifts. With issues in holding, or after a delete was sent, it takes `--strand` with the number of issues left behind:
+ * nothing is deleted, but nothing moves them back either. */
+function retire(rest: string[], config: ConfigLayer, d: ScrubDeps): number {
+	const args = parseArgs("retire", rest);
+	const chainName = args.words[0];
+	const given = args.values["--strand"];
+	if (!chainName) throw new Error("name the chain: sudo gh-broker scrub retire <chain>");
+	const read = unfinishedChain(config, d, chainName);
+	const { scrub, chain } = read;
+	const count = issuesInHolding(chain).length;
+	const strands = count > 0 || chain.delete.attempted !== null;
+	const left = strands ? leftBehind(chain) : [];
+	const command = `sudo gh-broker scrub retire ${shellQuote(chain.oldName)}`;
+	if (!strands && given !== undefined && given !== "0")
+		throw new Error(`retiring ${chain.oldName} leaves nothing behind: run ${command} without --strand. Nothing was changed.`);
+	if (strands && given !== String(count)) {
+		const what =
+			chain.delete.confirmed !== null
+				? `The original of ${chain.oldName} is deleted. Retiring now`
+				: chain.delete.attempted !== null
+					? `The delete of ${chain.oldName} was sent and GitHub didn't confirm it. Retiring now`
+					: `Retiring ${chain.oldName} now`;
+		d.error(`${what} leaves this undone:`);
+		for (const line of left) d.error(`- ${line}`);
+		if (count > 0) d.error("No other scrub can start until the holding repo is empty.");
+		const wrong = given === undefined ? "" : `Nothing was changed: ${given} is not the recorded number. `;
+		d.error(`${wrong}To retire anyway: ${command} --strand ${count}`);
+		return 1;
+	}
+	const ended = endChain(chain, "aborted", read.state, d.now());
+	const next = { ...ended, claim: null, ...(strands ? { stranded: { at: String(ended.abortedAt), count } } : {}) };
+	const retired = `${chain.oldName}: the chain was retired by root — phase aborted`;
+	saveChain(
+		config,
+		d,
+		read,
+		next,
+		strands ? [`${retired}, left behind for good:`, ...left.map((line) => `${chain.oldName}: ${line}`)] : retired
+	);
+	if (!strands) {
+		d.log(`retired ${chainName}: phase aborted. A later cycle starts with a fresh open.`);
+		const archive = archiveNotice(next);
+		if (archive) d.log(archive.text);
+		return 0;
+	}
+	d.log(`retired ${chainName}: phase aborted. Left behind for good:`);
+	for (const line of left) d.log(`- ${line}`);
+	for (const line of handSteps(chain, scrub.scrubId, config.scrub?.holdingRepo)) d.log(line);
+	return 0;
+}
+
+/** `sudo gh-broker scrub waive <chain> <kind> <item> --reason <text>`: ROOT waives a restore item or an org secret
+ * grant (`waiveRefusal` says which). The waive is recorded on the chain and listed in manual.md, with what stays
+ * undone for an access item. */
+export async function waive(rest: string[], config: ConfigLayer, d: ScrubDeps): Promise<number> {
+	const args = parseArgs("waive", rest);
+	const reason = args.values["--reason"];
+	if (args.words.length < 3 || !reason) throw new Error("usage: sudo gh-broker scrub waive <chain> <kind> <item> --reason <text>");
+	const [chainName, kind, item] = args.words as [string, string, string];
+	const read = unfinishedChain(config, d, chainName, "name them apart or waive per scrub");
+	const { chain } = read;
+	// A snapshot kind that cannot be read stops the waive before anything is saved, as the agent's calls do.
+	requireReadableKinds(chain);
+	const repo = waiveNeedsPrivacy(chain, kind, item) ? await repoPrivacy(chain, () => d.identity(chain.oldName)) : undefined;
+	const why = waiveRefusal(chain, kind, item, "root", repo);
+	if (why !== undefined) throw new Error(why);
+	const on = kind === "actions" ? await actionsOnRefusal(chain.oldName, () => d.actionsEnabled(chain.oldName)) : undefined;
+	if (on !== undefined) throw new Error(on);
+	const next = waived(chain, kind, item, reason, "root");
+	const phase = next.phase;
+	const undone = staysUndone(chain, kind, item);
+	saveChain(config, d, read, next, [
+		`${chain.oldName}: the restore of ${kind} "${item}" was waived BY ROOT: ${reason}`,
+		...(undone === undefined ? [] : [undone])
+	]);
+	// The audit row rides the same journal sink as the daemon's audit log.
 	d.audit({
 		ts: new Date(d.now()).toISOString(),
 		decision: "scrub-waive",
@@ -435,69 +1157,78 @@ export async function waive(rest: string[], config: ConfigLayer, d: ScrubDeps): 
 		detail: `${chain.oldName}: ${kind} "${item}" — ${reason}`
 	});
 	d.log(`waived ${kind} "${item}" on ${chainName} (by root): ${reason}${phase !== chain.phase ? ` — the chain is ${phase}` : ""}`);
-	if (phase !== chain.phase) {
-		// The walked→restored transition updates the SCRUB-LOCK.json marker (design #291
-		// §4a): the marker's own phase entry moves with the store's, built from a FRESH
-		// store read — the daemon may have written the store since the command's first
-		// read, and the marker must never roll it back — merged with the branch marker's
-		// newer phases, exactly like the daemon's own marker writes. A 409 (a concurrent
-		// write landed between the sha read and the PUT) re-reads and rebuilds once. A
-		// marker that is absent (a hand delete after a failed write) is recreated; another
-		// scrub's marker is never replaced: the store is authoritative, and root's
-		// lock-clear owns that marker.
-		for (let attempt = 0; attempt < 2; attempt++) {
-			const [reread, marker] = await Promise.all([d.readStore(path), d.holdingMarkerRead()]);
-			if (reread.status !== "ok") throw new Error(`the scrub state at ${path} became unreadable (${reread.status})`);
-			const scrub2 = reread.state.scrubs[scrub.scrubId];
-			// Round-5 H1: the marker is built from the LIVE chain with this old id — a retired
-			// chain sharing it is history and its entry carries its own phase.
-			const chain2 = scrub2?.chains.find((c) => c.phase !== "finished" && c.phase !== "aborted" && c.oldId === chain.oldId);
-			if (!scrub2 || !chain2) throw new Error(`the chain at ${chain.oldName} vanished while its marker was written`);
-			const fresh: HoldingMarker = {
-				scrubId: scrub2.scrubId,
-				tokenHash: scrub2.tokenHash,
-				...(scrub2.holdingLock?.user !== undefined ? { user: scrub2.holdingLock.user } : {}),
-				...(scrub2.holdingLock ? { acquiredAt: scrub2.holdingLock.acquiredAt } : {}),
-				chains: scrub2.chains.map((c) => ({ repo: c.oldName, phase: c.phase, id: c.oldId }))
-			};
-			const ours = marker && marker.content.tokenHash === scrub2.tokenHash ? marker : undefined;
-			if (marker && !ours) {
-				// Another scrub's marker: the store is authoritative, and root's lock-clear owns
-				// that marker — root's waive leaves it alone.
-				d.log("the SCRUB-LOCK.json marker belongs to another scrub — left alone");
-				break;
-			}
-			const content = ours ? mergeMarkerContent(ours.content, fresh) : fresh;
-			try {
-				await d.holdingMarkerWrite(content, ours?.sha);
-				d.log(
-					ours
-						? `the SCRUB-LOCK.json marker's phase entry for ${chain.oldName} is now ${chain2.phase}`
-						: `the SCRUB-LOCK.json marker was absent — recreated with ${chain.oldName} at ${chain2.phase}`
-				);
-				break;
-			} catch (err) {
-				if (errStatus(err) === 409 && attempt === 0) continue;
-				throw err;
-			}
-		}
-	}
+	if (undone !== undefined) d.log(undone);
 	return 0;
 }
 
+/** A scrub's own archive file name (see archiveFileName). */
+const SCRUB_ARCHIVE_FILE = /^scrub-[0-9a-f]{32}-\d+\.json$/;
+
 /** The archive file's path for a chain (the store's own encoding, without needing a store). */
-function archiveFilePath(config: ConfigLayer, chainName: string): string {
-	return join(dirname(scrubStatePath(config)), "archive", `${encodeURIComponent(chainName)}.json`);
+function archiveFilePath(config: ConfigLayer, chainName: string, identity?: ArchiveIdentity): string {
+	return join(dirname(scrubStatePath(config)), "archive", archiveFileName(chainName, identity));
 }
 
-/** Append one line to the store's manual.md (the same file the service writes). */
-function manualLine(config: ConfigLayer, line: string): void {
+/**
+ * Saves the command's change with its manual.md line in the same state write, then appends
+ * the queued lines to manual.md. A refused save leaves neither the change nor the line.
+ */
+function saveWithLine(
+	d: ScrubDeps,
+	config: ConfigLayer,
+	path: string,
+	state: ScrubState,
+	seen: string,
+	line: string | string[] | undefined
+): void {
+	const added = [line ?? []].flat().map((text) => ({ id: randomBytes(8).toString("hex"), line: text }));
+	const queued = added.length === 0 ? state : { ...state, manual: [...(state.manual ?? []), ...added] };
+	d.writeStore(path, queued, seen);
+	if (line !== undefined) flushManual(d, path);
+}
+
+/**
+ * Appends the state's queued lines to manual.md (0600, owned like the state file, so the
+ * daemon's own appends work), then removes them from the state. When that fails the change
+ * stays saved, the command still succeeds, the line is printed for adding by hand, and the
+ * broker writes it later from the queue.
+ */
+function flushManual(d: ScrubDeps, path: string): void {
+	const file = join(dirname(path), "manual.md");
+	// The signature first, so a broker write that lands during the appends is never replaced.
+	const seen = fileSignature(path);
+	const reading = d.readStore(path);
+	if (reading.status !== "ok") return;
+	const queued = reading.state.manual ?? [];
+	if (queued.length === 0) return;
 	try {
-		appendFileSync(join(dirname(scrubStatePath(config)), "manual.md"), `- ${line}\n`);
+		appendManualLine(
+			path,
+			queued.map((e) => e.line)
+		);
+	} catch (err) {
+		d.error(
+			`warning: the change was saved but its line could not be added to ${file} (${err instanceof Error ? err.message : String(err)}). The broker adds it later, or add it by hand:`
+		);
+		for (const e of queued) d.error(manualEntry(e.line).trimEnd());
+		return;
+	}
+	const ids = new Set(queued.map((e) => e.id));
+	const rest = (reading.state.manual ?? []).filter((e) => !ids.has(e.id));
+	const next: ScrubState = { ...reading.state };
+	if (rest.length > 0) next.manual = rest;
+	else delete next.manual;
+	try {
+		d.writeStore(path, next, seen);
 	} catch {
-		/* the manual is best-effort from the CLI too */
+		// Refused because the broker wrote meanwhile: the lines are in the file, and the broker removes them from the queue
+		// later (it can't tell they were appended, so a line may appear twice).
 	}
 }
+
+/** The refusal of a command that needs the state, with the reason. */
+const unreadable = (path: string, reading: ScrubFileReading): Error =>
+	new Error(`no readable scrub state at ${path}${reading.why ? `: ${reading.why}` : ""}`);
 
 /** The effects the `scrub` commands use. */
 export interface ScrubDeps {
@@ -506,6 +1237,8 @@ export interface ScrubDeps {
 	now: () => number;
 	/** Reads a store file: ok/missing/corrupt, with the same acceptance as the daemon. */
 	readStore: (path: string) => ScrubFileReading;
+	/** The OTP state, for `--clock`'s lines about codes marked as spent. */
+	readState?: OtpDeps["readState"];
 	/**
 	 * Writes a store file atomically as 0600, chowned to the service user: temp → fsync →
 	 * rename → fsync the folder, with the compare-and-swap immediately before the rename —
@@ -522,22 +1255,47 @@ export interface ScrubDeps {
 	/** The LIVE issue count on holding (open and closed, PRs excluded) — lock-clear's
 	 * "holding has zero issues" rule is checked against the repo, not the records. */
 	holdingIssueCount: () => Promise<number>;
+	/** Whether a repo id is in its owner's complete repo list, read twice. Throws on a failed read. */
+	ownerListHas: (fullName: string, id: number, ownerType: ChainRecord["ownerType"]) => Promise<{ present: boolean; complete: boolean }>;
 	/** The SCRUB-LOCK.json marker on holding (design #291 §4a): its sha and content, or
-	 * undefined when there is none. The walked→restored transition reads it. */
+	 * undefined when there is none. lock-clear reads it. */
 	holdingMarkerRead: () => Promise<{ sha: string; content: HoldingMarker } | undefined>;
-	/** Writes the marker (design #291 §4a), replacing the given sha when present. */
-	holdingMarkerWrite: (content: HoldingMarker, sha: string | undefined) => Promise<void>;
+	/** Deletes the marker by its sha (lock-clear). */
+	holdingMarkerDelete: (sha: string) => Promise<void>;
 	/** The journal audit (the same systemd-cat sink the daemon's audit log uses). The
 	 * shape matches OtpDeps.audit's so CliDeps carries one implementation for both. */
 	audit: (entry: { ts: string; decision: string; by?: string; user?: string; detail?: string }) => void;
 	/** The repo at a full name, or undefined when there is none (404) — resume
 	 * --after-squat's check that a human really removed the squatter (design #291 §4, PC). */
-	identity: (fullName: string) => Promise<{ id: number; fullName: string } | undefined>;
+	identity: (fullName: string) => Promise<{ id: number; fullName: string; private?: boolean } | undefined>;
+	/** What `resolve` asks GitHub before it settles a record. */
+	holdingRepoId: () => Promise<number | undefined>;
+	issueNodeById: ScrubGithub["issueNodeById"];
+	issueOrigin: ScrubGithub["issueOrigin"];
+	holdingIssuesAt: (holdingId: number, createdAt: string) => Promise<ListedIssue[]>;
+	/** The issues of `fullName`, repo id `repoId`, created in that second. */
+	repoIssuesAt: (fullName: string, repoId: number, createdAt: string) => Promise<ListedIssue[]>;
+	/** Whether Actions is on for the repo — waive asks before it waives `actions`. */
+	actionsEnabled: (fullName: string) => Promise<boolean>;
+}
+
+/**
+ * Runs one root `scrub` command with its output escaped: names, reasons and GitHub's texts are
+ * in it. One `log` or `error` call is one line, so everything but a tab is escaped; a command
+ * with several lines of its own makes a call for each. A thrown message is escaped whole.
+ */
+export async function escapedOutput<D extends ScrubDeps>(d: D, run: (safe: D) => Promise<number>): Promise<number> {
+	const line = (text: string): string => text.split("\t").map(escapeText).join("\t");
+	try {
+		return await run({ ...d, log: (text: string) => d.log(line(text)), error: (text: string) => d.error(line(text)) });
+	} catch (err) {
+		throw new Error(escapeText(errMessage(err)), { cause: err });
+	}
 }
 
 /** Run one `scrub` subcommand. Returns the exit code; throws on a failure the dispatcher reports. */
 export async function scrubCommand(command: string, rest: string[], config: ConfigLayer, d: ScrubDeps): Promise<number> {
-	if (command === "reset") return reset(config, d);
+	if (command === "reset") return reset(config, parseArgs("reset", rest).switches.has("--clock"), d);
 	if (command === "import") return importStore(config, rest, d);
 	if (command === "resume") return resume(rest, config, d);
 	if (command === "batch-revoke") return batchRevoke(rest, config, d);
@@ -555,11 +1313,6 @@ export async function scrubCommand(command: string, rest: string[], config: Conf
 function cooldownMs(config: ConfigLayer, now: number): number {
 	const seconds = config.scrub?.cooldownSeconds ?? SCRUB_DEFAULTS.cooldownSeconds;
 	return now + seconds * 1000;
-}
-
-/** A filesystem-safe name for the moved-aside store. */
-function asidePath(path: string, now: number): string {
-	return `${path}.${new Date(now).toISOString().replace(/[:.]/g, "-")}.bak`;
 }
 
 /** The move-aside result: the path the old store took, and the signature the write may replace. */
@@ -583,31 +1336,220 @@ function replaceStore(d: ScrubDeps, path: string, seen: string, now: number): Re
 	return { aside, expected: "missing" };
 }
 
+/** Write the new state. When that fails and there is no state file, the old one is moved back. */
+function writeReplaced(d: ScrubDeps, path: string, state: ScrubState, { aside, expected }: Replaced): void {
+	try {
+		d.writeStore(path, state, expected, aside);
+	} catch (err) {
+		if (!aside || fileSignature(path) !== "missing") throw err;
+		try {
+			d.rename(aside, path);
+		} catch (back) {
+			throw new Error(
+				`${sentence(errMessage(err))} The previous state is at ${aside}: sudo gh-broker scrub import ${aside} (moving it back failed: ${errMessage(back)})`,
+				{ cause: back }
+			);
+		}
+		throw new Error(`${sentence(errMessage(err))} The previous state file is back in place.`, { cause: err });
+	}
+}
+
+/** How long a root command waits for the state file's lock, in ms. */
+const ROOT_WAIT = 5000;
+/** What a root command adds to a lost lock: it has written nothing yet, or has moved the old file back. */
+const UNCHANGED = "; nothing was changed";
+/** A root command without the lock has changed nothing, and says so the way the OTP commands do. */
+const rootRefused =
+	(path: string) =>
+	({ holder, lockFile, error }: LockRefusal): Error =>
+		new StateBusy(path, holder, lockFile, error);
+
+/** Moves the old file aside and writes the new state under one lock. Returns where the old one went. */
+const swapState = (d: ScrubDeps, path: string, state: ScrubState, seen: string, now: number): string | undefined => {
+	const swap = (): string | undefined => {
+		const replaced = replaceStore(d, path, seen, now);
+		writeReplaced(d, path, state, replaced);
+		return replaced.aside;
+	};
+	return lockedState(path, ROOT_WAIT, swap, rootRefused(path));
+};
+
+/** The state a reset or import replaces: the file or, when that is gone, the newest readable earlier one (`bak`). */
+interface Before {
+	state?: ScrubState;
+	bak?: string;
+	unreadable: boolean;
+}
+
+function stateBefore(d: ScrubDeps, path: string): Before {
+	const current = d.readStore(path);
+	if (current.status === "ok") return { state: current.state, unreadable: false };
+	if (current.status === "corrupt") return { unreadable: true };
+	const asides = current.status === "gone" ? asideFiles(path).reverse() : [];
+	for (const bak of asides) {
+		// One that can't be read is skipped, so reset stays the way out.
+		try {
+			const reading = d.readStore(bak);
+			if (reading.status === "ok") return { state: reading.state, bak, unreadable: false };
+			d.log(`skipped ${bak}, which can't be read.`);
+		} catch (err) {
+			d.log(`skipped ${bak}, which can't be read (${errnoCode(err) ?? errMessage(err)}).`);
+		}
+	}
+	return { unreadable: asides.length > 0 };
+}
+
+/** The recorded time of the new state. Without `--clock` it never goes back. */
+function recordedTime(before: Before, from: ScrubState | undefined, now: number, repair: boolean) {
+	if (repair) return { clockFloorMs: now, clockSet: now };
+	// An earlier file's repair isn't carried: the daemon would take it for a new one.
+	const clockSet = before.bak === undefined ? before.state?.clockSet : undefined;
+	return {
+		clockFloorMs: Math.max(before.state?.clockFloorMs ?? 0, from?.clockFloorMs ?? 0, now),
+		...(clockSet !== undefined ? { clockSet } : {})
+	};
+}
+
+/**
+ * The imported records after a repair: what they date later than the clock is closed, or set to its time. `moved` takes
+ * the chains whose end was set to it: their 30 days start again from there.
+ */
+function atTheClock(scrubs: ScrubState["scrubs"], now: number, moved: ChainRecord[]): ScrubState["scrubs"] {
+	const stamp = new Date(now).toISOString();
+	const late = (at: string | null): boolean => at !== null && Date.parse(at) > now;
+	const repaired = (chain: ChainRecord): ChainRecord => {
+		const closed = closeOpenSessions(chain, stamp);
+		const next: ChainRecord = {
+			...chain,
+			sessions: chain.sessions.map((s, i) => (late(s.openedAt) ? closed[i]! : s)),
+			claim: chain.claim && late(chain.claim.at) ? { ...chain.claim, at: stamp } : chain.claim,
+			finishedAt: late(chain.finishedAt) ? stamp : chain.finishedAt,
+			abortedAt: late(chain.abortedAt) ? stamp : chain.abortedAt
+		};
+		if (late(chain.finishedAt) || late(chain.abortedAt)) moved.push(next);
+		return next;
+	};
+	return Object.fromEntries(Object.entries(scrubs).map(([id, s]) => [id, { ...s, chains: s.chains.map(repaired) }]));
+}
+
+/** Said after the write: what became of the recorded time. `floor` is the new state's. */
+function reportTime(
+	d: ScrubDeps,
+	{ path, now, before, next, ahead }: { path: string; now: number; before: Before; next: ScrubState; ahead: string[] | undefined }
+): void {
+	if (!ahead) {
+		if (next.clockFloorMs > now) d.log(clockHint(path));
+		return;
+	}
+	const was = before.state ? new Date(before.state.clockFloorMs).toISOString() : "unknown";
+	d.log(`the recorded time was ${was}; it is now the clock's, ${new Date(now).toISOString()}.`);
+	for (const line of ahead) d.log(line);
+}
+
+/** For `--clock`: the OTP marks to name, read before anything is written. Without the flag there are none to say. */
+const marksFor = (config: ConfigLayer, d: ScrubDeps, repair: boolean): string[] | undefined => {
+	if (!repair) return undefined;
+	return d.readState ? aheadLines(config, { readState: d.readState, now: d.now }) : [];
+};
+
+/** A chain's record as the file holds it. Sessions and the claim apart: a claim lives for one call only. */
+const saved = (chain: ChainRecord): unknown => JSON.parse(JSON.stringify({ ...chain, sessions: [], claim: null }));
+
+/** How the new state's record of a chain differs from the one before, in the report's words. */
+function chainChange(was: ChainRecord, now: ChainRecord | undefined): string | undefined {
+	if (!now) return chainOver(was) ? undefined : "not in the new state";
+	if (chainOver(now) || isDeepStrictEqual(saved(was), saved(now))) return undefined;
+	if (phaseStep(now.phase) < phaseStep(was.phase)) return "set back";
+	// By number: an issue's record is under `pending:<id>` while its transfer runs, and under its id after.
+	const kept = new Set(Object.values(now.movedOut).map((issue) => issue.originalNumber));
+	const gone = Object.values(was.movedOut).some((issue) => !kept.has(issue.originalNumber));
+	return gone ? "records of moved issues missing" : "differs";
+}
+
+/** The record of the same chain in `state`. A later chain of the same repo is another one. */
+const sameChain = (state: ScrubState, scrubId: string, chain: ChainRecord): ChainRecord | undefined =>
+	state.scrubs[scrubId]?.chains.find((c) => c.oldId === chain.oldId && c.nonce === chain.nonce);
+
+/**
+ * The notes of switches on that the new state doesn't have, finished and retired chains too (#496, #497). Without
+ * them the broker doesn't check again, and root's command can't switch Actions off.
+ */
+function reportLostNotes(d: ScrubDeps, before: Before, next: ScrubState): void {
+	if (before.unreadable) {
+		d.log("the state from before can't be read, so it can't be said in which repos Actions may still be on.");
+		return;
+	}
+	for (const s of Object.values(before.state?.scrubs ?? {}))
+		for (const chain of s.chains) {
+			const now = sameChain(next, s.scrubId, chain);
+			if (actionsSwitch(chain) && !(now && actionsSwitch(now))) d.log(switchLeft(chain));
+		}
+}
+
+/** The chains the new state doesn't have or records differently, and how to get the earlier records back. */
+function reportLost(d: ScrubDeps, before: Before, next: ScrubState, aside: string | undefined, repair: boolean): void {
+	const moved = aside ?? before.bak;
+	if (before.unreadable) {
+		d.log(
+			`the state from before can't be read, so it can't be said which unfinished scrubs are gone.${moved ? ` It is at ${moved}.` : ""}`
+		);
+		return;
+	}
+	const lost: string[] = [];
+	const changed: string[] = [];
+	for (const s of Object.values(before.state?.scrubs ?? {}))
+		for (const c of s.chains) {
+			const now = sameChain(next, s.scrubId, c);
+			const how = chainChange(c, now);
+			if (how === undefined) continue;
+			const name = `${how}: ${c.oldName}, scrub ${s.scrubId}`;
+			if (now) changed.push(`${name}, was at phase ${c.phase}, now at phase ${now.phase}`);
+			else lost.push(`${name}, phase ${c.phase}`);
+		}
+	if (changed.length > 0) changed.push("The records differ from the ones before: compare with GitHub before going on.");
+	for (const line of [...lost, ...changed]) d.log(line);
+	// After a repair the moved file still holds the wrong time.
+	if (lost.length + changed.length > 0) d.log(`To undo: sudo gh-broker scrub import ${moved}${repair ? " --clock" : ""}`);
+}
+
 /** `sudo gh-broker scrub reset`: move the current store aside, start fresh, start a cooldown. */
-function reset(config: ConfigLayer, d: ScrubDeps): number {
+function reset(config: ConfigLayer, repair: boolean, d: ScrubDeps): number {
 	const path = scrubStatePath(config);
 	const now = d.now();
 	const seen = fileSignature(path);
-	const reading = d.readStore(path);
-	const { aside, expected } = replaceStore(d, path, seen, now);
-	if (aside) d.log(`moved the previous scrub state to ${aside}${reading.status === "corrupt" ? " (it was corrupt)" : ""}`);
-	else if (reading.status === "missing") d.log(`no scrub state file at ${path}; starting fresh`);
-	// The fresh floor never goes back: the highest wall time the old readable store carried
-	// survives a reset, so a clock that jumped back before it can't un-expire what it saw.
-	const floor = Math.max(reading.status === "ok" ? reading.state.clockFloorMs : 0, now);
-	d.writeStore(path, { ...emptyScrubState(now), clockFloorMs: floor, cooldownUntilMs: cooldownMs(config, now) }, expected, aside);
+	const ahead = marksFor(config, d, repair);
+	const before = stateBefore(d, path);
+	// The lines still queued for manual.md are not lost with the rest of the old state.
+	const queued = before.state?.manual ?? [];
+	const next: ScrubState = {
+		...emptyScrubState(now),
+		...recordedTime(before, undefined, now, repair),
+		cooldownUntilMs: cooldownMs(config, now),
+		...(queued.length > 0 ? { manual: queued } : {})
+	};
+	const aside = swapState(d, path, next, seen, now);
+	if (aside) d.log(`moved the previous scrub state to ${aside}${before.unreadable ? " (it was corrupt)" : ""}`);
+	else d.log(`no scrub state file at ${path}; starting fresh`);
 	d.log(`scrub state reset at ${path}; a fresh cooldown is running. Every scrub reservation, chain and budget from before is gone.`);
+	d.log(PICKED_UP);
+	reportTime(d, { path, now, before, next, ahead });
+	reportLost(d, before, next, aside, repair);
+	reportLostNotes(d, before, next);
 	return 0;
 }
 
+/** Said after the state file is replaced: the daemon reads it again when it changes. */
+const PICKED_UP =
+	"The running broker picks this up on the next call. If scrub was switched off when the broker started, restart it: sudo systemctl restart gh-broker.";
+
 /** `sudo gh-broker scrub batch-revoke <grantId>` (design #291 §3c): end one batch grant. */
 function batchRevoke(rest: string[], config: ConfigLayer, d: ScrubDeps): number {
-	const grantId = rest.find((a) => !a.startsWith("-"));
+	const grantId = parseArgs("batch-revoke", rest).words[0];
 	if (!grantId) throw new Error("name the grant: sudo gh-broker scrub batch-revoke <grantId>");
 	const path = scrubStatePath(config);
 	const seen = fileSignature(path);
 	const reading = d.readStore(path);
-	if (reading.status !== "ok") throw new Error(`no readable scrub state at ${path}`);
+	if (reading.status !== "ok") throw unreadable(path, reading);
 	const grant = reading.state.grants.find((g) => g.grantId === grantId);
 	if (!grant) throw new Error(`no batch grant with id ${grantId} in the scrub store`);
 	if (grant.revoked !== undefined) {
@@ -624,39 +1566,80 @@ function batchRevoke(rest: string[], config: ConfigLayer, d: ScrubDeps): number 
 
 /** `sudo gh-broker scrub import <file>`: restore a store file, start a cooldown. */
 function importStore(config: ConfigLayer, rest: string[], d: ScrubDeps): number {
-	const from = rest.find((a) => !a.startsWith("-"));
+	const args = parseArgs("import", rest);
+	const from = args.words[0];
+	const repair = args.switches.has("--clock");
 	if (!from) throw new Error("name the store file to import: sudo gh-broker scrub import <file>");
 	const now = d.now();
 	const path = scrubStatePath(config);
 	// The store as it stood when the command started is the only thing it may replace.
 	const seen = fileSignature(path);
-	// The old readable store's floor survives the import too: neither command may lower it.
-	const current = d.readStore(path);
+	const ahead = marksFor(config, d, repair);
+	const before = stateBefore(d, path);
 	const reading = d.readStore(from);
-	if (reading.status === "missing") throw new Error(`${from} does not exist`);
+	if (reading.status === "missing" || reading.status === "gone") throw new Error(`${from} does not exist`);
 	if (reading.status === "corrupt")
-		throw new Error(`${from} is not a valid scrub state file; import refuses it (reset starts fresh instead)`);
-	const { aside, expected } = replaceStore(d, path, seen, now);
-	// The imported grants were bound to connections that no longer exist (design #291
-	// §3c): every live grant is revoked on import, the same way a restart ends them.
-	const importedGrants = reading.state.grants.map((g) =>
-		g.revoked === undefined && Date.parse(g.expiresAt) > now ? { ...g, revoked: "import" as const } : g
+		throw new Error(`${from} is not a valid scrub state file; import refuses it (reset starts fresh instead). It is ${reading.why}.`);
+	// The lines queued for manual.md in either file are kept, each once.
+	const queued = [...(before.state?.manual ?? []), ...(reading.state.manual ?? [])].filter(
+		(e, i, all) => all.findIndex((o) => o.id === e.id) === i
 	);
-	d.writeStore(
-		path,
-		{
-			...reading.state,
-			grants: importedGrants,
-			clockFloorMs: Math.max(current.status === "ok" ? current.state.clockFloorMs : 0, reading.state.clockFloorMs, now),
-			cooldownUntilMs: cooldownMs(config, now)
-		},
-		expected,
-		aside
-	);
+	const moved: ChainRecord[] = [];
+	const imported: ScrubState = { ...reading.state };
+	delete imported.manual;
+	delete imported.clockSet;
+	const scrubs = repair ? atTheClock(imported.scrubs, now, moved) : imported.scrubs;
+	// A day named before no longer holds for a chain whose end moved: manual.md, which people work from, gets the new one.
+	const days = moved.flatMap((chain) => {
+		const archive = archiveNotice(chain);
+		return archive ? [{ chain: chain.oldName, text: archive.text }] : [];
+	});
+	const lines = [
+		...queued,
+		...days.map((day) => ({ id: randomBytes(8).toString("hex"), line: `${day.chain}: import --clock moved the day. ${day.text}` }))
+	];
+	// Grants were bound to connections that are gone, and the reservation's code to the moment the file was saved.
+	const next: ScrubState = {
+		...imported,
+		...(lines.length > 0 ? { manual: lines } : {}),
+		...recordedTime(before, reading.state, now, repair),
+		scrubs,
+		reservation: null,
+		grants: endGrants(imported.grants, "import"),
+		cooldownUntilMs: cooldownMs(config, now)
+	};
+	const aside = swapState(d, path, next, seen, now);
 	d.log(
 		`imported ${from} into ${path}${aside ? ` (the previous state moved to ${aside})` : ""}; a fresh cooldown is running, so no new reservation can start until it ends.`
 	);
+	if (reading.state.reservation) d.log("the reservation in that file was dropped.");
+	d.log(PICKED_UP);
+	reportTime(d, { path, now, before, next, ahead });
+	for (const day of days) d.log(day.text);
+	if (days.length > 0) flushManual(d, path);
+	reportLost(d, before, next, aside, repair);
+	reportLostNotes(d, before, next);
+	if (Object.values(reading.state.scrubs).some((s) => s.holdingLock !== null))
+		d.log(
+			"This copy holds the holding lock, so SCRUB-LOCK.json in the holding repo will now follow it. Repos added since the copy was made disappear from it. Its earlier content is in the file's history there."
+		);
 	return 0;
+}
+
+/** The one writer of a store file for root's commands: under the state file's lock (#396). */
+export function writeScrubFile(...[path, state, owner, options = {}]: Parameters<typeof replaceScrubFile>): void {
+	lockedState(
+		path,
+		ROOT_WAIT,
+		(lock) => {
+			const beforeRename = (tmp: string): void => {
+				options.beforeRename?.(tmp);
+				requireLock(lock, path, UNCHANGED);
+			};
+			replaceScrubFile(path, state, owner, { ...options, beforeRename });
+		},
+		rootRefused(path)
+	);
 }
 
 /**
@@ -664,7 +1647,7 @@ function importStore(config: ConfigLayer, rest: string[], d: ScrubDeps): number 
  * user, with the store's own discipline — temp → fsync → rename → fsync the folder — and
  * the compare-and-swap immediately before the rename when `expected` is given.
  */
-export function writeScrubFile(
+function replaceScrubFile(
 	path: string,
 	state: ScrubState,
 	owner: { uid: number; gid: number },
@@ -677,7 +1660,7 @@ export function writeScrubFile(
 		{
 			...io,
 			syncDir: true,
-			beforeRename: () => {
+			beforeRename: (tmp) => {
 				if (expected !== undefined && fileSignature(path) !== expected) {
 					// The old store was already moved aside and the broker has since written its
 					// own file: the command did not clobber it, and the moved-aside copy is the
@@ -689,7 +1672,7 @@ export function writeScrubFile(
 						`${path} changed while this command ran (the broker wrote to it); nothing was changed, run the command again.${restore}`
 					);
 				}
-				io.beforeRename?.();
+				io.beforeRename?.(tmp);
 			}
 		}
 	);

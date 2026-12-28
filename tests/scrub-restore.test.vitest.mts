@@ -210,6 +210,7 @@ function githubMock(over: Partial<ScrubGithub> = {}): ScrubGithub {
 		labels: vi.fn(async () => []),
 		milestones: vi.fn(async () => []),
 		createLabel: vi.fn(async () => undefined),
+		updateLabel: vi.fn(async () => undefined),
 		issueAt: vi.fn(async () => undefined),
 		createIssue: vi.fn(async () => ({ number: 1, nodeId: "new-1" })),
 		deleteIssue: vi.fn(async () => undefined),
@@ -264,6 +265,7 @@ function githubMock(over: Partial<ScrubGithub> = {}): ScrubGithub {
 		createDeploymentBranchPolicy: vi.fn(async () => undefined),
 		setSelectedActions: vi.fn(async () => undefined),
 		setActionsPermissions: vi.fn(async () => undefined),
+		actionsEnabled: vi.fn(async () => false),
 		orgActionsPermissions: vi.fn(async () => ({ enabled: true, allowed_actions: "selected" })),
 		orgSecretRepoIds: vi.fn(async () => [11]),
 		setOrgSecretRepoIds: vi.fn(async () => undefined),
@@ -636,7 +638,7 @@ describe("settings_restore", () => {
 		expect(h.github.addCollaborator).toHaveBeenCalledWith("example-org/repo", "custom", "deploy-only"); // a custom role passes through
 	});
 
-	it("some reviewers resolve: the env applies with those, the dropped ones are listed in manual.md", async () => {
+	it("some reviewers resolve: the env is created with those and recorded as a mapping failure", async () => {
 		const partial = JSON.parse(JSON.stringify(openapiFixtures.envDetail));
 		partial.protection_rules[1].reviewers.push({ type: "Team" }); // a second reviewer with no reviewer.id
 		const h = harness(
@@ -657,9 +659,9 @@ describe("settings_restore", () => {
 			restored: Record<string, string[]>;
 			failed: Record<string, Array<{ item: string; status: number; kind?: string }>>;
 		};
-		// The resolvable reviewer applied; the unmappable one is listed, not waived away.
-		expect(out.restored.environments).toEqual(["prod"]); // no var/policy sub-items in this fixture
-		expect(out.failed.environments).toEqual([]);
+		// The environment is less protected than the snapshot, so it isn't restored: only root can waive it.
+		expect(out.restored.environments).toEqual([]);
+		expect(out.failed.environments).toEqual([{ item: "prod", status: 0, kind: "mapping" }]);
 		expect(h.manual()).toContain("could not be mapped");
 	});
 
@@ -1735,7 +1737,7 @@ describe("the root commands", () => {
 		const h = harness(scrubFixture([chain()]));
 		const code = await scrubCommand(
 			"retire",
-			["example-org/repo"],
+			["example-org/repo", "--strand", "0"],
 			{ otp: { statePath: join(h.dir, "otp.json") } } as never,
 			scrubCommandIo(h)
 		);

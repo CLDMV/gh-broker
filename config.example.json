@@ -8,7 +8,8 @@
 		},
 		{
 			"name": "issue_read",
-			"mode": "read"
+			"mode": "read",
+			"augment": true
 		},
 		{
 			"name": "search_issues",

@@ -25,6 +25,8 @@ import { readFileSync } from "node:fs";
 import { isAbsolute } from "node:path";
 import type { Config, MergeConfig, OtpConfig, SecretsConfig } from "./types.ts";
 import { agentsDir } from "./agents.ts";
+import { referencedCredNames } from "./cli/secret-store.ts";
+import { credName } from "./secrets.ts";
 
 import { parseConfigLib, parseScrubConfig, indexTools, SCRUB_DEFAULTS } from "./core/config.ts";
 
@@ -75,6 +77,14 @@ export function loadConfig(path: string): Config {
 		throw new Error(
 			"config.scrub.otpSeed: must be a separate seed from config.otp.seed (a scrub code must never satisfy a gated call, or the reverse)"
 		);
+	}
+
+	// The packages token can read every package its account can, so no other key names its credential.
+	// referencedCredNames lists what a config names; it is asked without this one.
+	if (lib.scrub?.packages) {
+		const { packages, ...scrub } = lib.scrub;
+		if (referencedCredNames({ ...lib, scrub, ...(otp ? { otp } : {}) }).includes(credName(packages.credential)))
+			throw new Error("config.scrub.packages.credential: must be a separate credential from every other one in the config");
 	}
 
 	// Merge pacing (issue #322) is a daemon-only field, like the secrets provider and otp.

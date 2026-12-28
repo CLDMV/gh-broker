@@ -363,9 +363,15 @@ export function reconnect(rest: string[], config: ConfigLayer, d: ReconnectDeps)
 	const retrying = (user: string, socket: string, pane: string): boolean =>
 		!retry || retry.some((r) => r.user === user && r.socket === socket && r.pane === pane);
 	for (const user of users.length ? users : retry ? [...new Set(retry.map((r) => r.user))] : registered) {
-		const info = d.userInfo(user);
+		let info: UserInfo | undefined;
+		let why = "no such user";
+		try {
+			info = d.userInfo(user);
+		} catch (err) {
+			why = (err as Error).message; // the other users' panes are still looked at
+		}
 		if (!info) {
-			d.error(`${user}: no such user`);
+			d.error(`${user}: ${why}`);
 			skipped++;
 			missing++;
 			continue;
