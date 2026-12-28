@@ -2010,6 +2010,7 @@ const CONTROL: Record<string, Partial<Record<Open, RegExp>>> = {
 	},
 	batch_approve: { "taken-over delete, repo gone": /no repo at that name for the batch approve/ },
 	"reserve batch": { "own delete": /has an attempted delete/, "taken-over delete, repo gone": /no repo at example-org\/repo/ },
+	issue_search: Object.fromEntries(OPEN.map((open) => [open, /^no word list was sent yet/])),
 	lock_release: Object.fromEntries(OPEN.map((open) => [open, /the scrub still has unfinished chains/])),
 	"resolve delete": { "move out": NOTHING_TO_RELEASE, "move back": NOTHING_TO_RELEASE }
 };
