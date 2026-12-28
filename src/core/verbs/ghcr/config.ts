@@ -18,7 +18,8 @@
  *
  * GHCR is a separate credential and a separate policy from the GitHub API routing in
  * `config.owners`: the registry does not accept fine-grained PATs, so it needs a classic
- * PAT with `write:packages`, and that token must only ever reach `ghcr.io`. Keeping it in
+ * PAT with `write:packages`. Two clients use that token: the upload client sends it to `ghcr.io` only, and scrub's
+ * packages reader (src/scrub/packages.ts) sends it to GitHub's API, only to read packages. Keeping it in
  * its own block (rather than a third ref on `owners.<o>`) keeps the existing owner
  * credentials untouched and lets the installer treat the whole block as operator data, set with
  * `--ghcr-*` flags or a `--config` file (see src/cli/config-merge.ts).
@@ -36,12 +37,13 @@
  * or everything.
  */
 
+import { strictKeys } from "../../config-keys.ts";
 import { isAbsolute, normalize } from "node:path";
 
 export interface GhcrOwnerConfig {
 	/** GitHub login the classic PAT belongs to; sent as the Basic-auth user to ghcr.io/token. */
 	username: string;
-	/** "cred:<name>" ref for the classic PAT (write:packages). */
+	/** "cred:<name>" ref for the classic PAT (write:packages). Scrub reads the owner's packages with it too. */
 	credential: string;
 	/** Image names under ghcr.io/<owner>/ that may be pushed or listed. `*` matches within one path segment. */
 	images: string[];
@@ -80,22 +82,19 @@ const FORBIDDEN_ROOTS = [
 ];
 /** One image-name glob: lowercase OCI path components, `*` allowed, `/` separates segments. */
 const IMAGE_GLOB = /^[a-z0-9*](?:[a-z0-9._*-]*[a-z0-9*])?(?:\/[a-z0-9*](?:[a-z0-9._*-]*[a-z0-9*])?)*$/;
+/** One image name under its owner: lowercase OCI path components. */
+export const IMAGE_NAME = /^[a-z0-9]+(?:(?:\.|_|__|-+)[a-z0-9]+)*(?:\/[a-z0-9]+(?:(?:\.|_|__|-+)[a-z0-9]+)*)*$/;
 const OWNER_NAME = /^[a-z0-9](?:[a-z0-9-]{0,38})$/;
 
 const fail = (msg: string): never => {
 	throw new Error(`config.ghcr${msg}`);
 };
 
-function strictKeys(o: Record<string, unknown>, allowed: Set<string>, where: string): void {
-	const extra = Object.keys(o).filter((k) => !allowed.has(k));
-	if (extra.length) fail(`${where}: unknown key(s) ${extra.join(", ")} — expected ${[...allowed].join(", ")}`);
-}
-
 const isObject = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null && !Array.isArray(v);
 
 export function parseGhcrConfig(raw: unknown): GhcrConfig {
 	if (!isObject(raw)) return fail(": must be an object");
-	strictKeys(raw, TOP_KEYS, "");
+	strictKeys(raw, TOP_KEYS, "config.ghcr");
 
 	const dropDir = raw.dropDir;
 	if (typeof dropDir !== "string" || !isAbsolute(dropDir)) fail('.dropDir: must be an absolute path, e.g. "/srv/gh-broker/ghcr-drop"');
@@ -121,7 +120,7 @@ export function parseGhcrConfig(raw: unknown): GhcrConfig {
 		if (!OWNER_NAME.test(owner)) fail(`.owners: "${name}" is not a valid GitHub owner name`);
 		if (!isObject(v)) fail(`.owners.${name}: must be an object`);
 		const o = v as Record<string, unknown>;
-		strictKeys(o, OWNER_KEYS, `.owners.${name}`);
+		strictKeys(o, OWNER_KEYS, `config.ghcr.owners.${name}`);
 		if (typeof o.username !== "string" || !/^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})$/.test(o.username))
 			fail(`.owners.${name}.username: must be the GitHub login that owns the PAT`);
 		if (typeof o.credential !== "string" || !/^cred:[A-Za-z0-9._-]+$/.test(o.credential) || /^cred:\.\.?$/.test(o.credential)) {
@@ -139,6 +138,12 @@ export function parseGhcrConfig(raw: unknown): GhcrConfig {
 	}
 
 	return { dropDir: dir, protectReleaseTags: raw.protectReleaseTags !== false, maxArchiveBytes, owners };
+}
+
+/** An owner's entry, whatever case the owner is written in. */
+export function ghcrOwner(cfg: GhcrConfig | undefined, owner: string): GhcrOwnerConfig | undefined {
+	const key = owner.toLowerCase();
+	return cfg && Object.hasOwn(cfg.owners, key) ? cfg.owners[key] : undefined;
 }
 
 /** Every "cred:<name>" ref the ghcr block references, for eager validation at startup. */

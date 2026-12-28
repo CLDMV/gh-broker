@@ -106,7 +106,14 @@ export interface SessionRecord {
  * fields both sides read.
  */
 export type { DestructionSet, DestructionIdentities } from "../core/verbs/scrub/destruction.ts";
-import type { DestructionSet, DestructionIdentities } from "../core/verbs/scrub/destruction.ts";
+import {
+	isPackageType,
+	type DestructionSet,
+	type DestructionIdentities,
+	type LinkedPackage,
+	type LookedName,
+	type NameSource
+} from "../core/verbs/scrub/destruction.ts";
 import { isLockReason, type LockReason } from "../core/verbs/scrub/lock-reason.ts";
 import type { PullState } from "../core/verbs/scrub/snapshot.ts";
 
@@ -142,6 +149,56 @@ export interface PullsWord {
 	saved: number;
 	open: number[];
 }
+
+/** Where a further session's approval says the scrub stands, as facts. */
+export interface Stands {
+	/** Where the original is, whether the recreate is proven, and which repo is at the name. */
+	state: string;
+	/** What the session can do; a second entry where it needs no other code for that. */
+	can: string[];
+	holding: string[];
+	returned: string[];
+	rebuilt: string[];
+	notes: Record<string, number>;
+	/** When a batch approval that covers the repo ends, per step. */
+	until: Record<string, number>;
+}
+
+/** The facts behind the sentences of an approval (see `saidOf`): never its words. */
+export interface Said {
+	abort: string[];
+	npm: string[];
+	pulls: number[];
+	waits: string[];
+	locks: number[];
+	stands: Stands;
+}
+
+const isListOf = <T>(v: unknown, is: (entry: unknown) => entry is T): v is T[] => Array.isArray(v) && v.every(is);
+const isText = (v: unknown): v is string => typeof v === "string";
+const isNumber = (v: unknown): v is number => typeof v === "number" && Number.isFinite(v);
+const isTexts = (v: unknown): v is string[] => isListOf(v, isText);
+const isNumbers = (v: unknown): v is number[] => isListOf(v, isNumber);
+const isCounts = (v: unknown): v is Record<string, number> => isObject(v) && Object.values(v).every(isNumber);
+const isStands = (v: unknown): v is Stands =>
+	isObject(v) &&
+	isText(v.state) &&
+	isTexts(v.can) &&
+	isTexts(v.holding) &&
+	isTexts(v.returned) &&
+	isTexts(v.rebuilt) &&
+	isCounts(v.notes) &&
+	isCounts(v.until);
+const SAID: { [K in keyof Said]: (v: unknown) => v is Said[K] } = {
+	abort: isTexts,
+	npm: isTexts,
+	pulls: isNumbers,
+	waits: isTexts,
+	locks: isNumbers,
+	stands: isStands
+};
+const isSaid = (v: unknown): v is Partial<Said> =>
+	isObject(v) && Object.entries(SAID).every(([line, is]) => v[line] === undefined || is(v[line]));
 
 /** A chain's snapshot as the store holds it (design #291 §3a/§4): values stay opaque here. */
 export interface ChainSnapshot {
@@ -231,6 +288,36 @@ export interface IssueLock {
 /** A lock as GitHub reports it. `unknown`: its reason is one this broker couldn't put back. */
 export type ReadLock = IssueLock & { unknown?: true };
 
+/** One saved word list (#536): the id of its file, how many words, and when it was sent. */
+export interface WordsRef {
+	id: string;
+	count: number;
+	at: string;
+}
+
+/** A chain's word list. The words are in a file of their own; the state never holds one. `approved` is the time of the
+ * last approval and `print` the fingerprint of the approved words. `proposed` is a longer or other list sent after a
+ * delete, not approved yet. */
+export type ChainWords = WordsRef & { approved: string | null; print: string | null; proposed?: WordsRef };
+
+/** Where an issue was when it was searched: the old repo, holding or the recreated one. */
+export type SearchIn = "old" | "holding" | "new";
+/** What a search result is valid for: the list, and the place and node the issue had. */
+export type SearchMark = { list: string; at: string; in: SearchIn; node: string };
+export type SearchCounts = { comments: number; versions: number; renames: number };
+
+/** What `issue_search` saved for one original number (#536). Words are positions in the list. */
+export interface SearchEntry {
+	/** The last whole read. */
+	result?: SearchMark & { words: number[]; kinds: string[]; counts: SearchCounts };
+	/** A later read that couldn't read it all. */
+	unreadable?: SearchMark & { why: string };
+	/** Calls in a row that failed on this issue alone, at this node. */
+	failed?: { node: string; calls: number };
+	/** Counts that have to be seen again before they are believed, where and when they were first seen. */
+	lower?: { counts: SearchCounts; at: string; node: string };
+}
+
 export interface ChainRecord {
 	oldId: number;
 	oldName: string;
@@ -306,6 +393,9 @@ export interface ChainRecord {
 	 * appears in any body or request — the authenticator does. Stored in the 0600 store
 	 * like the scrub token's hash. */
 	nonce: string;
+	words?: ChainWords;
+	/** By original number. */
+	search?: Record<string, SearchEntry>;
 	/** The number a number-consuming action has claimed and is calling upstream for (the
 	 * concurrency guard for the walk): set under the mutex with the spend, cleared on the
 	 * record or the refund. A second number-consuming call while a claim is held refuses.
@@ -420,6 +510,8 @@ export interface BatchGrantItem {
 	pulls?: PullsWord;
 	/** `npm_ack`: the package list checked at reserve (§6). */
 	packages?: string[];
+	/** The facts behind the item's sentences; absent from a grant an older version saved. */
+	said?: Partial<Said>;
 }
 
 /** Why a grant is no longer live (§3c). */
@@ -487,6 +579,8 @@ export interface ReservationCommon {
 	 * own write; a spent reservation is never consumable again.
 	 */
 	spentAt?: string;
+	/** The facts behind the approval's sentences (a batch's stand on its items). */
+	said?: Partial<Said>;
 }
 
 /** The kind-specific payload: `open` buys a session, `delete`/`npm_ack` carry their checks. */
@@ -655,6 +749,38 @@ const isStringList = (v: unknown): v is string[] => Array.isArray(v) && v.every(
 const isStranded = (v: unknown): v is NonNullable<ChainRecord["stranded"]> => isObject(v) && isIso(v.at) && isCount(v.count);
 const isObject = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null && !Array.isArray(v);
 
+const isNameSource = (v: unknown): v is NameSource => {
+	if (!isObject(v)) return false;
+	if (v.by === "agent") return v.source === "history" || v.source === "logs" || v.source === "other";
+	if (v.by !== "broker") return false;
+	if (v.source === "repo" || v.source === "open") return true;
+	return (v.source === "file" || v.source === "run") && typeof v.file === "string" && isCount(v.line);
+};
+const isLookedName = (v: unknown): v is LookedName =>
+	isObject(v) &&
+	isPackageType(v.type) &&
+	typeof v.name === "string" &&
+	isNameSource(v.from) &&
+	(v.link === undefined || v.link === "here" || v.link === "elsewhere");
+const isLinkedPackage = (v: unknown): v is LinkedPackage =>
+	isObject(v) &&
+	isCount(v.id) &&
+	typeof v.type === "string" &&
+	typeof v.name === "string" &&
+	typeof v.visibility === "string" &&
+	(v.versions === undefined || isCount(v.versions)) &&
+	(v.url === undefined || typeof v.url === "string");
+
+/** The linked packages of a stored destruction set, or undefined when any part is wrong. */
+export function parseLinked(v: unknown): DestructionSet["linked"] {
+	if (!isObject(v)) return undefined;
+	const { packages, looked, gaps } = v;
+	if (!Array.isArray(packages) || !packages.every(isLinkedPackage)) return undefined;
+	if (!Array.isArray(looked) || !looked.every(isLookedName)) return undefined;
+	if (gaps !== undefined && !isStringList(gaps)) return undefined;
+	return { packages, looked, ...(gaps !== undefined ? { gaps } : {}) };
+}
+
 /** The destructive-set shape as the validator sees it: counts may be null (not read yet), flags may not. */
 function parseDestructionSet(v: unknown): DestructionSet | undefined {
 	if (!isObject(v)) return undefined;
@@ -724,12 +850,18 @@ function parseDestructionSet(v: unknown): DestructionSet | undefined {
 		if (!Array.isArray(immutable) || !immutable.every((t): t is string => typeof t === "string")) return undefined;
 		stops = { archived, format, immutable };
 	}
-	// `hidden` is shown, never compared: kept when well-formed, dropped otherwise.
+	// `hidden`: kept when well-formed, dropped otherwise.
 	const shown = isObject(v.hidden) ? v.hidden : {};
 	const hidden: NonNullable<DestructionSet["hidden"]> = {
 		...(isCount(shown.forks) && shown.forks > 0 ? { forks: shown.forks } : {}),
 		...(shown.discussions === "off" || shown.discussions === "unknown" ? { discussions: shown.discussions } : {})
 	};
+	// The linked packages: present but malformed, or not matching the count, rejects the file.
+	let linked: DestructionSet["linked"];
+	if (v.linked !== undefined) {
+		linked = parseLinked(v.linked);
+		if (!linked || linked.packages.length !== v.packages) return undefined;
+	}
 	return {
 		forks: v.forks,
 		pullRequests: v.pullRequests,
@@ -746,6 +878,7 @@ function parseDestructionSet(v: unknown): DestructionSet | undefined {
 		deployKeys: v.deployKeys,
 		stars: v.stars,
 		watchers: v.watchers,
+		...(linked !== undefined ? { linked } : {}),
 		...(identities !== undefined ? { identities } : {}),
 		...(stops !== undefined ? { stops } : {}),
 		...(Object.keys(hidden).length > 0 ? { hidden } : {})
@@ -792,6 +925,38 @@ const refuse = (place: Place, at: string): undefined => void (place.at = at);
 /** A key of the file as a place shows it: a short plain name, or "?" (anything longer could be a token). */
 const keyName = (key: string): string => (/^[A-Za-z0-9_.-]{1,36}$/.test(key) ? key : "?");
 
+/** A word list's reference; the id goes into a file name, so only its own form is taken. */
+const isWordsRef = (v: unknown): v is WordsRef =>
+	isObject(v) && typeof v.id === "string" && /^[0-9a-f]{32}$/.test(v.id) && isCount(v.count) && isIso(v.at);
+const isSearchCounts = (v: unknown): v is SearchCounts => isObject(v) && isCount(v.comments) && isCount(v.versions) && isCount(v.renames);
+const isSearchMark = (v: unknown): v is SearchMark & Record<string, unknown> =>
+	isObject(v) &&
+	typeof v.list === "string" &&
+	isIso(v.at) &&
+	(v.in === "old" || v.in === "holding" || v.in === "new") &&
+	typeof v.node === "string";
+const isSearchEntry = (v: unknown): v is SearchEntry =>
+	isObject(v) &&
+	(v.result === undefined ||
+		(isSearchMark(v.result) &&
+			Array.isArray(v.result.words) &&
+			v.result.words.every(isCount) &&
+			Array.isArray(v.result.kinds) &&
+			v.result.kinds.every((kind) => typeof kind === "string") &&
+			isSearchCounts(v.result.counts))) &&
+	(v.unreadable === undefined || (isSearchMark(v.unreadable) && typeof v.unreadable.why === "string")) &&
+	(v.failed === undefined || (isObject(v.failed) && typeof v.failed.node === "string" && isCount(v.failed.calls))) &&
+	(v.lower === undefined || (isObject(v.lower) && typeof v.lower.node === "string" && isIso(v.lower.at) && isSearchCounts(v.lower.counts)));
+const isSearch = (v: unknown): v is Record<string, SearchEntry> => isObject(v) && Object.values(v).every(isSearchEntry);
+
+const isChainWords = (v: unknown): v is ChainWords =>
+	isWordsRef(v) &&
+	"approved" in v &&
+	"print" in v &&
+	(v.approved === null ? v.print === null : isIso(v.approved) && typeof v.print === "string") &&
+	// A proposal stands only beside an approved list.
+	(!("proposed" in v) || (v.approved !== null && isWordsRef(v.proposed)));
+
 function parseChain(v: unknown, place: Place): ChainRecord | undefined {
 	if (!isObject(v)) return undefined;
 	if (!isCount(v.oldId) || typeof v.oldName !== "string") return undefined;
@@ -817,6 +982,8 @@ function parseChain(v: unknown, place: Place): ChainRecord | undefined {
 	if (!Array.isArray(v.sessions) || !v.sessions.every((s) => parseSession(s) !== undefined)) return undefined;
 	if (v.snapshot !== null && !isChainSnapshot(v.snapshot)) return undefined;
 	if (v.pulls !== undefined && !isNotices(v.pulls)) return undefined;
+	if (v.words !== undefined && !isChainWords(v.words)) return refuse(place, "words");
+	if (v.search !== undefined && !isSearch(v.search)) return refuse(place, "search");
 	if (v.destructionSet !== null && parseDestructionSet(v.destructionSet) === undefined) return undefined;
 	// The note of a switch on (#482): anything but its shape rejects the file.
 	const switching = v.switching ?? null;
@@ -980,6 +1147,8 @@ function parseChain(v: unknown, place: Place): ChainRecord | undefined {
 		halt: halt ?? null,
 		claim,
 		nonce: v.nonce,
+		...(v.words !== undefined ? { words: v.words } : {}),
+		...(v.search !== undefined ? { search: v.search } : {}),
 		rebuilt: v.rebuilt,
 		placeholders,
 		...(v.pulls !== undefined ? { pulls: v.pulls } : {}),
@@ -1227,6 +1396,8 @@ function parseReservation(v: unknown): ScrubReservation | null | undefined {
 	if (v.spentAt !== undefined && !isIso(v.spentAt)) return undefined;
 	if (!isCount(v.repoId)) return undefined;
 	if (v.kind !== "open" && v.kind !== "delete" && v.kind !== "npm_ack" && v.kind !== "batch") return undefined;
+	const said = v.said;
+	if (said !== undefined && !isSaid(said)) return undefined;
 	const common: ReservationCommon = {
 		id: v.id,
 		kind: v.kind,
@@ -1239,7 +1410,8 @@ function parseReservation(v: unknown): ScrubReservation | null | undefined {
 		tokenHash: v.tokenHash,
 		createdAt: v.createdAt,
 		expiresAt: v.expiresAt,
-		...(v.spentAt !== undefined ? { spentAt: v.spentAt } : {})
+		...(v.spentAt !== undefined ? { spentAt: v.spentAt } : {}),
+		...(said !== undefined ? { said } : {})
 	};
 	const set = parseDestructionSet(v.destructionSet);
 	if (common.kind === "batch") return parseBatchReservation(v, common);
@@ -1308,6 +1480,7 @@ function parseBatchItemPayload(v: unknown): BatchItemPayload | undefined {
 	if (v.npm !== undefined && !npm) return undefined;
 	if (v.pulls !== undefined && !isPullsWord(v.pulls)) return undefined;
 	if (v.packages !== undefined && (!Array.isArray(v.packages) || !v.packages.every((x) => typeof x === "string"))) return undefined;
+	if (v.said !== undefined && !isSaid(v.said)) return undefined;
 	return {
 		id: v.id,
 		name: v.name,
@@ -1319,7 +1492,8 @@ function parseBatchItemPayload(v: unknown): BatchItemPayload | undefined {
 		...(v.npmProvenance !== undefined ? { npmProvenance: v.npmProvenance } : {}),
 		...(npm ? { npm } : {}),
 		...(v.pulls !== undefined ? { pulls: v.pulls } : {}),
-		...(v.packages !== undefined ? { packages: v.packages } : {})
+		...(v.packages !== undefined ? { packages: v.packages } : {}),
+		...(v.said !== undefined ? { said: v.said } : {})
 	};
 }
 
@@ -1365,6 +1539,7 @@ function parseBatchItem(v: unknown): BatchGrantItem | undefined {
 	if (v.npm !== undefined && !npm) return undefined;
 	if (v.pulls !== undefined && !isPullsWord(v.pulls)) return undefined;
 	if (v.packages !== undefined && (!Array.isArray(v.packages) || !v.packages.every((x) => typeof x === "string"))) return undefined;
+	if (v.said !== undefined && !isSaid(v.said)) return undefined;
 	return {
 		id: v.id,
 		name: v.name,
@@ -1378,7 +1553,8 @@ function parseBatchItem(v: unknown): BatchGrantItem | undefined {
 		...(v.npmProvenance !== undefined ? { npmProvenance: v.npmProvenance } : {}),
 		...(npm ? { npm } : {}),
 		...(v.pulls !== undefined ? { pulls: v.pulls } : {}),
-		...(v.packages !== undefined ? { packages: v.packages } : {})
+		...(v.packages !== undefined ? { packages: v.packages } : {}),
+		...(v.said !== undefined ? { said: v.said } : {})
 	};
 }
 

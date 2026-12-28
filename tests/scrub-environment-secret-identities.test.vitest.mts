@@ -86,7 +86,7 @@ function octokitWith(envs: Record<string, string[]>, broken?: { env: string; kin
 }
 
 const read = (envs: Record<string, string[]>, broken?: { env: string; kind: "total" | "walk" }) =>
-	readDestructionSet(octokitWith(envs, broken), "example-org", "example-repo", 11, {});
+	readDestructionSet(octokitWith(envs, broken), "example-org", "example-repo", 11, { packages: async () => ({ known: true, items: [] }) });
 
 describe("environment secrets are told apart by environment", () => {
 	it("records each as <environment>/<name>", async () => {

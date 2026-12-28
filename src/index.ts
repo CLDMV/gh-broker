@@ -27,6 +27,7 @@ import { resolveConfigPath } from "./paths.ts";
 import { Octokit } from "@octokit/core";
 import { authenticatedLogin, repoIdentity } from "./core/verbs/scrub/repo-id.ts";
 import { createScrub } from "./scrub/setup.ts";
+import { packagesCredential, packagesReader } from "./scrub/packages.ts";
 import { testHooksEnabled } from "./scrub/crash.ts";
 import { scrubGithub, parseTimeout } from "./scrub/github.ts";
 import { DEFAULT_MERGE_PACING_MS, MergePacer } from "./merge-pacer.ts";
@@ -131,6 +132,7 @@ async function main(): Promise<void> {
 	// No scrub block (issue #421): nothing is wired, and the GitHub seams below are never built.
 	const scrubBlock = config.scrub;
 	const timeoutSetting = (name: string): number => parseTimeout(name, scrubBlock ? process.env[name] : undefined);
+	// The bound on each of the scrub service's GitHub calls.
 	const requestTimeout = timeoutSetting("GH_BROKER_SCRUB_TIMEOUT_MS");
 	const idTimeoutMs = timeoutSetting("GH_BROKER_SCRUB_ID_TIMEOUT_MS");
 	const scrubWiring = scrubBlock
@@ -138,8 +140,8 @@ async function main(): Promise<void> {
 				config,
 				secrets,
 				async (fullName) => {
-					// The id seam's daemon implementation: a GET through the scrub credential (the only
-					// credential kind the scrub calls use).
+					// The id seam's daemon implementation: a GET through the scrub credential (every scrub
+					// call uses it, except the packages reads).
 					const octokit = scrubOctokit(scrubBlock);
 					return (await repoIdentity(octokit, fullName, { signal: AbortSignal.timeout(idTimeoutMs) }))?.id;
 				},
@@ -151,7 +153,17 @@ async function main(): Promise<void> {
 					// The service's GitHub reads are bounded like the id seam's: a hung request must
 					// not wedge the store mutex other sessions' ops queue behind.
 					github: scrubGithub(() => scrubOctokit(scrubBlock), scrubBlock.holdingRepo, {
-						timeoutMs: requestTimeout
+						timeoutMs: requestTimeout,
+						// Packages are read with the owner's image upload token, or with scrub's own where one is configured.
+						packages: packagesReader({
+							credential: (owner) => {
+								const found = packagesCredential(config, owner, (ref) => secrets.has(ref));
+								return "why" in found ? found : { token: secrets.resolve(found.ref) };
+							},
+							scrubOctokit: () => scrubOctokit(scrubBlock),
+							timeoutMs: requestTimeout,
+							...(scrubApiBaseUrl ? { baseUrl: scrubApiBaseUrl } : {})
+						})
 					}),
 					// The marker adoption needs the scrub credential's own login (design #291 §4c, B3):
 					// a pasted marker on a squatter's issue is refused by the author, not just the HMAC.

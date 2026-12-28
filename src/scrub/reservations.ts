@@ -21,6 +21,7 @@
  * no GitHub, no clock of its own — everything takes what it needs as an argument.
  */
 
+import { covers } from "./compare.ts";
 import { createHash } from "node:crypto";
 import { STEP_SECONDS } from "@cldmv/lib-otp";
 import { SCRUB_DEFAULTS } from "../core/config.ts";
@@ -34,11 +35,15 @@ import type {
 	ChainSnapshot,
 	DestructionSet,
 	PullsWord,
+	Said,
+	Stands,
 	ScrubState,
 	ScrubReservation,
 	SessionRecord
 } from "./types.ts";
 import { effectiveNow } from "./types.ts";
+import type { LinkedPackage, LinkedPackages, LookedName } from "../core/verbs/scrub/destruction.ts";
+import { sentName } from "../core/verbs/scrub/destruction.ts";
 import type { PullState } from "../core/verbs/scrub/snapshot.ts";
 import { keysOf, secondOf } from "./narrow.ts";
 import { escapeText } from "../escape-text.ts";
@@ -290,9 +295,14 @@ export const issueList = (numbers: readonly number[]): string =>
 		.map((n) => `#${n}`)
 		.join(", ");
 
+/** The numbers of the issues a delete's approval says are locked again. */
+const lockedAgain = (chain: ChainRecord | undefined): number[] => [
+	...new Set([...snapshotLocked(chain), ...Object.keys(chain?.unlocked ?? {}).map(Number)])
+];
+
 /** What a delete's approval says about locked issues. */
 function lockNotice(chain: ChainRecord): string[] {
-	const numbers = [...new Set([...snapshotLocked(chain), ...Object.keys(chain.unlocked ?? {}).map(Number)])];
+	const numbers = lockedAgain(chain);
 	if (numbers.length === 0) return [];
 	const one = numbers.length === 1;
 	return [
@@ -333,19 +343,21 @@ export function claimStale(claim: NonNullable<ChainRecord["claim"]>, now: number
 	return Date.parse(claim.at) <= now - CLAIM_STALE_MS;
 }
 
-/** The state after a root record on `chain`: no batch item left ready to delete its repo, and no delete reservation
- * that waits for its code. Refused while such a code is being used. */
-export function withoutDeleteApprovals(state: ScrubState, chain: ChainRecord, now: number, cooldownUntilMs: number): ScrubState {
+/** The state after a change to `chain` that a delete's approval doesn't cover, `why` (a root record, another word list): no batch item left ready to
+ * delete its repo, and no delete reservation that waits for its code. Refused while such a code is being used. */
+export function withoutDeleteApprovals(
+	state: ScrubState,
+	chain: ChainRecord,
+	now: number,
+	cooldownUntilMs: number,
+	why = "an issue record was changed by root"
+): ScrubState {
 	const grants = state.grants.map((g) =>
 		g.step !== "delete"
 			? g
 			: {
 					...g,
-					items: g.items.map((i) =>
-						i.status === "ready" && i.id === chain.oldId
-							? { ...i, status: "dropped" as const, reason: "an issue record was changed by root" }
-							: i
-					)
+					items: g.items.map((i) => (i.status === "ready" && i.id === chain.oldId ? { ...i, status: "dropped" as const, reason: why } : i))
 				}
 	);
 	const r = state.reservation;
@@ -597,8 +609,7 @@ const DESTRUCTION_LABELS: Record<string, string> = {
  *
  * Stars and watchers are shown only: their growth never counts as grown (user ruling
  * 2026-12-04, BR review #7). "Grown" is also judged by identity (design §3c): for forks,
- * releases, deploy keys, repo-linked packages, security advisories and the secret
- * entries, an entry holding an identity the reserve didn't record is growth — deleting
+ * releases, deploy keys, security advisories and the secret entries, an entry holding an identity the reserve didn't record is growth — deleting
  * one fork and creating another still counts.
  */
 /** The fields the walk cap can leave unknown (should-fix 2): a null total means the
@@ -619,17 +630,65 @@ export function unknownDestructionText(set: DestructionSet): string | null {
 	return `${set.unread?.[key] ?? "hit the walk cap"} — ${key} is unknown`;
 }
 
+/** A set with its packages left out: after the confirmed delete nothing of theirs is left to lose, and a draw judges
+ * everything else first. */
+export function withoutPackages(set: DestructionSet): DestructionSet {
+	const { linked: ___linked, unread, ...rest } = set;
+	const { packages: ___why, ...others } = unread ?? {};
+	return { ...rest, packages: 0, ...(unread ? { unread: others } : {}) };
+}
+
+/** A package that an approval doesn't cover, with the versions approved where it is in the approval. */
+export type NewPackage = LinkedPackage & { approved?: number };
+
+/** The packages of `now` that `approved` doesn't cover: a new id (also under an old name), or more versions where
+ * both sides count them. A rename isn't new. An approval without the list covers none; a read without it has a null
+ * count, which the counts judge. */
+export function newPackages(approved: DestructionSet["linked"], now: DestructionSet["linked"]): NewPackage[] {
+	const known = new Map((approved?.packages ?? []).map((p) => [p.id, p]));
+	return (now?.packages ?? []).flatMap((p): NewPackage[] => {
+		const before = known.get(p.id);
+		if (!before) return [p];
+		return before.versions !== undefined && p.versions !== undefined && p.versions > before.versions
+			? [{ ...p, approved: before.versions }]
+			: [];
+	});
+}
+
+/** What a refusal for new packages says, naming each. */
+export const newPackagesText = (grown: readonly NewPackage[]): string =>
+	grown
+		.map((p) => {
+			const named = `${p.type} package ${packageList([p.name])}`;
+			return p.approved === undefined
+				? `${named} isn't in the approval`
+				: `${named} has ${p.versions} versions, the approval says ${p.approved}`;
+		})
+		.join("; ");
+
+/** The end of a refusal for growth: the packages the approval doesn't cover, by name, or nothing. */
+export function grownPackagesText(approved: DestructionSet | undefined, now: DestructionSet): string {
+	const grown = newPackages(approved?.linked, now.linked);
+	return grown.length > 0 ? `: ${newPackagesText(grown)}` : "";
+}
+
 /** Which fields grew, and which the read left unknown now: those are not compared. */
 export function grownFields(before: DestructionSet, after: DestructionSet): { grew: string[]; unknown: string[] } {
 	const grew: string[] = [];
 	const unknown: string[] = [];
 	const count = (name: string, a: number | null, b: number | null): void => {
-		if (b === null) unknown.push(name);
-		else if (a === null || b > a) grew.push(name);
+		const answer = covers(a, b);
+		if (answer === "unread") unknown.push(name);
+		else if (answer === "no") grew.push(name);
 	};
-	// Shown only: growth in these two never fails a consume or a draw.
-	for (const key of DESTRUCTION_COUNTS) if (key !== "stars" && key !== "watchers") count(key, before[key], after[key]);
-	for (const key of DESTRUCTION_FLAGS) if (!before[key] && after[key]) grew.push(key);
+	for (const key of DESTRUCTION_COUNTS) {
+		// Stars and watchers are shown only. The listed packages are compared one by one.
+		if (key === "stars" || key === "watchers" || (key === "packages" && after.linked)) continue;
+		count(key, before[key], after[key]);
+	}
+	// An approval without the list covers nothing of a read one.
+	if (after.linked && (!before.linked || newPackages(before.linked, after.linked).length > 0)) grew.push("packages");
+	for (const key of DESTRUCTION_FLAGS) if (covers(before[key], after[key]) === "no") grew.push(key);
 	for (const key of keysOf(before.secrets)) count(`secrets.${key}`, before.secrets[key], after.secrets[key]);
 	// Environment secret identities are `<environment>/<name>`, and a secret name never
 	// holds a "/". A recorded entry without one is a bare name from state saved by an older
@@ -639,18 +698,17 @@ export function grownFields(before: DestructionSet, after: DestructionSet): { gr
 	// A release can turn immutable under the same id. Unreadable stops are a failed read, not growth. A set
 	// saved without stops is compared without them: an update restarts the broker, which ends its codes.
 	const approved = before.stops?.immutable;
-	if (approved && after.stops?.immutable.some((tag) => !approved.includes(tag))) grew.push("stops");
+	if (approved && after.stops && covers(approved, after.stops.immutable) === "no") grew.push("stops");
 	// The identity check (§3c): an entry holding an identity that wasn't recorded is
 	// growth, even at the same count. Stars and watchers have no identity list at all.
 	if (after.identities) {
 		const beforeIds = before.identities;
 		const live = after.identities;
 		const check = (beforeList: string[] | undefined, liveList: string[] | undefined): boolean =>
-			liveList !== undefined && liveList.some((id) => !(beforeList ?? []).includes(id));
+			liveList !== undefined && covers(beforeList ?? [], liveList) === "no";
 		if (check(beforeIds?.forks, live.forks)) grew.push("forks");
 		if (check(beforeIds?.releases, live.releases)) grew.push("releases");
 		if (check(beforeIds?.deployKeys, live.deployKeys)) grew.push("deployKeys");
-		if (check(beforeIds?.packages, live.packages)) grew.push("packages");
 		if (check(beforeIds?.securityAdvisories, live.securityAdvisories)) grew.push("securityAdvisories");
 		for (const secretKey of ["repo", "environment", "dependabot", "codespaces"] as const)
 			if (check(beforeIds?.secrets?.[secretKey], live.secrets?.[secretKey])) grew.push(`secrets.${secretKey}`);
@@ -727,6 +785,13 @@ export function pullListRefusal(chain: ChainRecord | undefined, count: number, l
 	return `the snapshot doesn't list pull request(s) ${unlisted.join(", ")} — take settings_snapshot again, then reserve again`;
 }
 
+/** The numbers of the open pull requests, in order. */
+export const openPulls = (live: Record<string, PullState>): number[] =>
+	Object.keys(live)
+		.filter((n) => live[n] === "open")
+		.map(Number)
+		.sort((a, b) => a - b);
+
 /** The delete's word about the pull requests, checked against GitHub's count. The file behind it can't be checked. */
 export function pullsWord(word: unknown, count: number, live: Record<string, PullState>): { refusal: string } | { pulls?: PullsWord } {
 	const saved = typeof word === "object" && word !== null && "saved" in word ? word.saved : undefined;
@@ -735,10 +800,7 @@ export function pullsWord(word: unknown, count: number, live: Record<string, Pul
 		return {
 			refusal: `"pulls" must be { saved: ${count} }: the repo has ${count} pull request(s) and their texts go with it. Save them first, then say how many`
 		};
-	const open = Object.keys(live)
-		.filter((n) => live[n] === "open")
-		.map(Number)
-		.sort((a, b) => a - b);
+	const open = openPulls(live);
 	return count === 0 ? {} : { pulls: { saved: count, open } };
 }
 
@@ -809,7 +871,7 @@ export function batchResultLines(args: {
 	perItem: (index: number) => string;
 	/** Lines under a repo's own line. */
 	under?: (index: number) => string[];
-	/** Said once, after the repo lines of a delete. */
+	/** Said once, after the repo lines. */
 	notes?: string[];
 }): string[] {
 	const n = args.items.length;
@@ -830,7 +892,8 @@ export function batchResultLines(args: {
 	if (args.step === "open") lines.push("point of no return: the first issue transfer out. Abort renumbers returned issues.");
 	if (args.step === "delete") lines.push("Each delete still runs only once that repo's scrub has reached moved-out with zero issues.");
 	args.items.forEach((item, i) => lines.push(`${i + 1}. ${item.name} (id ${item.id})${args.perItem(i)}`, ...(args.under?.(i) ?? [])));
-	if (args.step === "delete") lines.push(ROOT_ONLY, ...(args.notes ?? []));
+	if (args.step === "delete") lines.push(ROOT_ONLY);
+	lines.push(...(args.notes ?? []));
 	lines.push(`END OF LIST (${n} repos)`);
 	return lines;
 }
@@ -853,12 +916,78 @@ function label(key: string): string {
 	return DESTRUCTION_LABELS[key] ?? key;
 }
 
-/** The destruction-set summary line (design #291 §3b, R1): the counts read, and the rest marked. */
-export function destructionSummary(set: DestructionSet): string {
+/** What a delete of the repo does to a package of this type, and what brings it back. */
+export function packageFate(type: string): string {
+	if (type === "container" || type === "docker") return "may be deleted with the repo, plan to push it again";
+	if (type === "maven") return "may be deleted with the repo, plan to publish it again";
+	return "stays, loses its link to the repo";
+}
+
+const SIX_TYPES = "Looked in GitHub's lists of all six types";
+const NOT_RULED_OUT =
+	"Not ruled out: an image that GitHub's list leaves out and whose name wasn't looked up, or that is published after this approval; packages of another account.";
+
+/** Whether a looked-up name and a package are the same one. One image can be listed as `docker` and as `container`,
+ * and only one of the two is kept. */
+const sameName = (looked: LookedName, found: LinkedPackage): boolean => {
+	const kind = (type: string): string => (type === "docker" ? "container" : type);
+	return kind(looked.type) === kind(found.type) && sentName(looked.type, looked.name) === sentName(looked.type, found.name);
+};
+
+/** A looked-up name, with where it came from and what it isn't, in brackets. */
+function lookedText(looked: LookedName): string {
+	const { from, link } = looked;
+	const notes = [
+		...(from.by === "agent" ? ["named by the agent"] : []),
+		...(from.source === "file" || from.source === "run" ? [`${packageList([from.file])} line ${from.line}`] : []),
+		...(link === "elsewhere" ? ["exists, not linked to this repo"] : [])
+	];
+	return notes.length > 0 ? `${packageList([looked.name])} (${notes.join("; ")})` : packageList([looked.name]);
+}
+
+/** The packages of a delete as the person reads them. Nothing is cut. In a batch, what holds for every repo is left
+ * to {@link batchPackagesNotes}. */
+export function packagesText(linked: LinkedPackages, opts: { batch?: boolean } = {}): string {
+	const { packages, looked, gaps = [] } = linked;
+	const agents = (p: LinkedPackage): boolean => looked.some((n) => n.from.by === "agent" && sameName(n, p));
+	const found = packages.map((p) => {
+		const facts = [
+			...(p.versions === undefined ? [] : [`${p.versions} ${p.versions === 1 ? "version" : "versions"}`]),
+			p.visibility,
+			...(agents(p) ? ["named by the agent"] : [])
+		];
+		return `${p.type} ${packageList([p.name])} (${facts.join(", ")}), ${packageFate(p.type)}`;
+	});
+	const parts: string[] = [];
+	if (gaps.length > 0) parts.push(`Packages not read completely: ${gaps.map(escapeText).join("; ")}.`);
+	if (found.length > 0) parts.push(`Packages found: ${found.join("; ")}.`);
+	else parts.push(gaps.length > 0 ? "None found where it could look." : "No packages found.");
+	// A name of the agent's that nothing bears is told apart; one found here stands with the packages.
+	const unfound = (n: LookedName): boolean => n.from.by === "agent" && !n.link && !packages.some((p) => sameName(n, p));
+	const names = [...new Set(looked.filter((n) => n.from.by !== "agent" || n.link === "elsewhere").map(lookedText))].join(", ");
+	if (opts.batch) {
+		if (names) parts.push(`Looked up by name: ${names}.`);
+	} else parts.push(NOT_RULED_OUT, names ? `${SIX_TYPES}, and by name for ${names}.` : `${SIX_TYPES}.`);
+	const missed = looked.filter(unfound).map((n) => `${packageList([n.name])} (${n.from.source})`);
+	if (missed.length > 0) parts.push(`Named by the agent and not found: ${missed.join(", ")}.`);
+	return parts.join(" ");
+}
+
+/** What stands once below a batch's list, when any of its repos has its packages listed. */
+export const batchPackagesNotes = (sets: ReadonlyArray<DestructionSet | undefined>): string[] =>
+	sets.some((set) => set?.linked) ? [NOT_RULED_OUT, `${SIX_TYPES}.`] : [];
+
+/** The packages texts that stand in the lines of an approval over these sets, for the limit on its length. */
+export const packagesTexts = (sets: ReadonlyArray<DestructionSet>, opts: { batch?: boolean } = {}): string[] =>
+	sets.flatMap((set) => (set.linked ? [packagesText(set.linked, opts)] : []));
+
+/** The destruction-set summary line (design #291 §3b, R1): the counts read, and the rest marked. A set with its
+ * packages listed names them at the end and gives no count of them. */
+export function destructionSummary(set: DestructionSet, opts: { batch?: boolean } = {}): string {
 	const parts: string[] = [];
 	for (const key of DESTRUCTION_COUNTS) {
 		const n = set[key];
-		if (n === null) continue;
+		if (n === null || (key === "packages" && set.linked)) continue;
 		const hidden = key === "forks" ? (set.hidden?.forks ?? 0) : 0;
 		parts.push(
 			hidden > 0
@@ -878,7 +1007,8 @@ export function destructionSummary(set: DestructionSet): string {
 	const read = parts.length > 0 ? parts.join(", ") : "nothing counted";
 	const marked = unread.length > 0 ? ` Not yet read: ${unread.join(", ")}.` : "";
 	const tags = set.stops?.immutable ?? [];
-	return `Lost if the repo is deleted: ${read}; ${flags}.${marked}${tags.length > 0 ? ` ${immutableTagsText(tags)}` : ""}`;
+	const packages = set.linked ? ` ${packagesText(set.linked, opts)}` : "";
+	return `Lost if the repo is deleted: ${read}; ${flags}.${marked}${tags.length > 0 ? ` ${immutableTagsText(tags)}` : ""}${packages}`;
 }
 
 /** A name in quotes, with every control, line-separator and bidirectional character written as \uXXXX. */
@@ -927,12 +1057,52 @@ function waitingSentence(names: string[]): string {
 		: ` The new repo starts private. Environment(s) ${names.map(escapeText).join(", ")} get their protection back only once you make it public, and Actions stay off until then.`;
 }
 
+const NO_WAY_BACK = "no way back";
+
+/** What the repo being public costs `abort`: nothing for a private repo or none at the name, and `undefined`, not known,
+ * for a repo GitHub doesn't say is either. */
+function abortCost(identity: { private?: boolean; fork?: boolean } | undefined): string[] | undefined {
+	if (identity && identity.private === undefined) return undefined;
+	if (identity?.private !== false) return [];
+	return identity.fork ? [NO_WAY_BACK] : ["stars and watchers", "public forks", "by hand"];
+}
+
+/** What an approval's sentences are made of, as far as it was read: a part that wasn't is left out of the facts. */
+export type SaidInput = {
+	/** An open: the live repo, `undefined` when there is none at the name. `silent`: the text says nothing of `abort`. */
+	open?: { identity: { private?: boolean; fork?: boolean } | undefined; stands?: Stands | undefined; silent?: boolean };
+	delete?: {
+		npm: { attested: boolean; note?: string | undefined };
+		pulls: number[];
+		waits: string[] | undefined;
+		chain: ChainRecord | undefined;
+	};
+};
+
+/** The facts behind an approval's sentences, saved with it and worked out again when its code is about to count. */
+export function saidOf({ open, delete: del }: SaidInput): Partial<Said> {
+	const abort = open && !open.silent ? abortCost(open.identity) : undefined;
+	return {
+		...(abort ? { abort } : {}),
+		...(open?.stands ? { stands: open.stands } : {}),
+		...(del
+			? {
+					npm: [...(del.npm.attested ? ["attested"] : []), ...(del.npm.note ? [del.npm.note] : [])],
+					pulls: del.pulls,
+					...(del.waits ? { waits: del.waits } : {}),
+					locks: lockedAgain(del.chain)
+				}
+			: {})
+	};
+}
+
 /** What a public original means for `abort`, said only when GitHub says it is public. Every place that prints it has
  * the original: another repo at the name is refused before.
  */
 export function publicNote(identity: { private?: boolean; fork?: boolean } | undefined): string {
-	if (identity?.private !== false) return "";
-	return identity.fork
+	const cost = abortCost(identity) ?? [];
+	if (cost.length === 0) return "";
+	return cost.includes(NO_WAY_BACK)
 		? " This repo is a public fork, which can't be made private: once an issue is moved out, abort can't bring it back."
 		: " This repo is public: abort can bring issues back only after you make it private, which erases its stars and watchers and detaches its public forks.";
 }
@@ -942,10 +1112,10 @@ export type Blocks = Partial<Record<(typeof BLOCKS)[number], string[]>>;
 const BLOCK_CHARS = 40_000;
 
 /** The lines of each approval text's blocks, in their one order, each escaped. Past the limit for all of them
- * together nothing is reserved: nothing is ever cut. */
-export function blockLines(blocks: Blocks[]): string[][] {
+ * together, with what else `counted` puts into the lines, nothing is reserved: nothing is ever cut. */
+export function blockLines(blocks: Blocks[], counted: readonly string[] = []): string[][] {
 	const lines = blocks.map((b) => BLOCKS.flatMap((name) => (b[name] ?? []).map(escapeText)));
-	const size = lines.flat().reduce((sum, line) => sum + line.length, 0);
+	const size = [...lines.flat(), ...counted].reduce((sum, line) => sum + line.length, 0);
 	if (size > BLOCK_CHARS)
 		throw new Error(
 			`The approval would need ${size.toLocaleString("en-US")} characters, and ${BLOCK_CHARS.toLocaleString("en-US")} is the most that stays readable. Nothing was reserved.`
@@ -966,7 +1136,7 @@ export function reserveResult(input: {
 	/** scrub.batchGrantSeconds, for the batch grant window's honest rendering. */
 	grantSeconds?: number;
 	/** The environments of one repo, by its id, that will wait for the new repo to be public. */
-	waits?: (repoId: number) => string[];
+	waits?: (repoId: number) => string[] | undefined;
 	/** Each item's {@link recordedForDelete}, by index; a single delete's is the first. */
 	recorded?: string[][] | undefined;
 	/** Each item's further lines, by index; a single approval's are the first. */
@@ -987,11 +1157,11 @@ export function reserveResult(input: {
 			const item = items[i];
 			if (!item) return " — (item missing)"; // unreachable: batchResultLines numbers 1..items.length
 			if (reservation.step === "open")
-				return ` — ${item.budgets ? `${Object.values(item.budgets).reduce((a, b) => a + b, 0)} ops, ~${item.sessionLengthSeconds ?? 0}s — ` : ""}${destructionSummary(item.destructionSet)}${input.notes?.[i] ?? ""}`;
+				return ` — ${item.budgets ? `${Object.values(item.budgets).reduce((a, b) => a + b, 0)} ops, ~${item.sessionLengthSeconds ?? 0}s — ` : ""}${destructionSummary(item.destructionSet, { batch: true })}${input.notes?.[i] ?? ""}`;
 			// npm_ack reads no destruction set (the item carries an empty placeholder), so it
 			// shows what the ack covers instead: the packages, or plainly that there are none.
 			if (reservation.step === "npm_ack") return ` — packages: ${packageList(item.packages)}`;
-			const counts = destructionSummary(item.destructionSet);
+			const counts = destructionSummary(item.destructionSet, { batch: true });
 			const off = item.destructionSet.hidden?.discussions;
 			const provenance =
 				reservation.step === "delete"
@@ -1013,12 +1183,18 @@ export function reserveResult(input: {
 			grantSeconds: input.grantSeconds ?? 0,
 			perItem,
 			under: (i) => blocks[i] ?? [],
-			notes: marked.length > 0 ? [discussionsLine(marked.every((m) => m === "off") ? "off" : "unknown")] : []
+			notes: [
+				...(reservation.step === "delete" && marked.length > 0
+					? [discussionsLine(marked.every((m) => m === "off") ? "off" : "unknown")]
+					: []),
+				...(reservation.step === "npm_ack" ? [] : batchPackagesNotes(items.map((i) => i.destructionSet)))
+			]
 		});
 		detail.step = reservation.step;
 		detail.scrubId = reservation.scrubId;
 		// An npm_ack item's destruction set is an unread placeholder: it is not returned.
-		detail.items = reservation.step === "npm_ack" ? items.map(({ destructionSet: ___unread, ...rest }) => rest) : items;
+		const shown = items.map(({ said: ___said, ...rest }) => rest);
+		detail.items = reservation.step === "npm_ack" ? shown.map(({ destructionSet: ___unread, ...rest }) => rest) : shown;
 		return { summary, detail };
 	}
 	const kind = reservation.kind.toUpperCase();

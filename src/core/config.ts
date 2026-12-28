@@ -15,6 +15,7 @@
 
 import type { Config, Mode, ScrubConfig, ToolRule } from "./types.ts";
 import { parseGhcrConfig } from "./verbs/ghcr/config.ts";
+import { strictKeys } from "./config-keys.ts";
 import { OTP_STATUS } from "./otp-policy.ts";
 import { SCRUB_TOOL } from "./verbs/scrub/actions.ts";
 import { isAgentUser } from "./agents.ts";
@@ -219,6 +220,18 @@ export function parseConfigLib(raw: unknown, host: { afterApp?: () => void; afte
 
 const isPositiveInt = (v: unknown): v is number => typeof v === "number" && Number.isSafeInteger(v) && v > 0;
 
+/** Every key of the `scrub` block. */
+const SCRUB_KEYS: ReadonlySet<string> = new Set([
+	"agents",
+	"credential",
+	"otpSeed",
+	"packages",
+	"holdingRepo",
+	"protectedRepos",
+	...Object.keys(SCRUB_DEFAULTS),
+	"dispatch"
+]);
+
 /**
  * Validate config.scrub (design #291 §7). Refused: any empty `agents`, a missing or
  * non-"cred:" `credential` or `otpSeed`, a `dispatch` entry without an input allowlist,
@@ -230,6 +243,7 @@ const isPositiveInt = (v: unknown): v is number => typeof v === "number" && Numb
 export function parseScrubConfig(raw: unknown): ScrubConfig {
 	if (typeof raw !== "object" || raw === null || Array.isArray(raw)) throw new Error("config.scrub: must be an object");
 	const s = raw as Record<string, unknown>;
+	strictKeys(s, SCRUB_KEYS, "config.scrub");
 
 	if (!Array.isArray(s.agents) || s.agents.length === 0) throw new Error("config.scrub.agents: must be a non-empty array of agent users");
 	const agents = s.agents.map((a, i) => {

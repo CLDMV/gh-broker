@@ -4,12 +4,13 @@ import { isUnread, type Unread } from "../core/verbs/scrub/rest.ts";
 import { isRecord, isRecordArray } from "./narrow.ts";
 import { asRecord } from "./types.ts";
 
-export type NotRead = { unread: Unread | undefined };
+export type NotRead = { unread: Unread };
 export type Row<T> = { name: string; of: (side: T) => unknown; same: (a: unknown, b: unknown) => boolean };
 
-const notRead = (v: unknown): NotRead | undefined => {
-	if (v === undefined) return { unread: undefined };
-	return isUnread(v) ? { unread: v.unread } : undefined;
+/** Why a side of a row wasn't read, `undefined` for one that was. A missing value counts, with no reason to give. */
+const notRead = (v: unknown): { why?: Unread } | undefined => {
+	if (v === undefined) return {};
+	return isUnread(v) ? { why: v.unread } : undefined;
 };
 
 /** Which rows differ. One that either side couldn't read is `unread`, never `changed` and never left out. */
@@ -19,10 +20,34 @@ export function differences<T>(before: T, now: T, rows: Row<T>[]): { changed: st
 	for (const row of rows) {
 		const sides = [row.of(before), row.of(now)];
 		const [failed] = sides.flatMap((side) => notRead(side) ?? []);
-		if (failed) unread.push({ name: row.name, ...(failed.unread ? { why: failed.unread } : {}) });
+		if (failed) unread.push({ name: row.name, ...failed });
 		else if (!row.same(sides[0], sides[1])) changed.push(row.name);
 	}
 	return { changed, unread };
+}
+
+const isNothing = (v: unknown): boolean =>
+	v === 0 || v === false || (Array.isArray(v) && v.length === 0) || (isRecord(v) && Object.values(v).every(isNothing));
+
+/**
+ * Whether what was approved still covers what holds now: a number may not be higher, a flag may not have come on, a list
+ * may hold no member the approved one lacks, and in a record each entry counts by itself; anything else has to be the
+ * same. What holds now and isn't known is "unread".
+ */
+export function covers(approved: unknown, now: unknown): "yes" | "no" | "unread" {
+	if (now === undefined || now === null) return "unread";
+	if (approved === undefined || approved === null) return "no";
+	const answer = (yes: boolean): "yes" | "no" => (yes ? "yes" : "no");
+	if (typeof now === "number") return answer(typeof approved === "number" && now <= approved);
+	if (typeof now === "boolean") return answer(typeof approved === "boolean" && (!now || approved));
+	if (Array.isArray(now)) return answer(Array.isArray(approved) && now.every((member) => approved.includes(member)));
+	if (!isRecord(now)) return answer(approved === now);
+	if (!isRecord(approved)) return "no";
+	const answers = Object.entries(now).map(([name, value]) =>
+		Object.hasOwn(approved, name) ? covers(approved[name], value) : answer(isNothing(value))
+	);
+	if (answers.includes("no")) return "no";
+	return answers.includes("unread") ? "unread" : "yes";
 }
 
 /** A text GitHub may give as missing, null or "": all the same setting. */

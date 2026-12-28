@@ -140,7 +140,7 @@ describe("the destruction-set read", () => {
 			},
 			"GET /repos/{owner}/{repo}/projects": [{ id: 1 }, { id: 2 }]
 		});
-		const set = await readDestructionSet(ok, "example-org", "repo", 11);
+		const set = await readDestructionSet(ok, "example-org", "repo", 11, { packages: async () => ({ known: true, items: [] }) });
 		expect(set).toMatchObject({
 			forks: 3,
 			stars: 9,

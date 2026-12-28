@@ -1264,15 +1264,15 @@ describe("npm_ack", () => {
 		await expect(h.call(deleteArgs)).resolves.toBeTruthy();
 	});
 
-	it("an npm_ack consume refuses a walk-capped destruction read before the code, and voids", async () => {
+	it("an npm_ack consume refuses a walk-capped destruction read before the code, and leaves the reservation", async () => {
 		const h = harness();
 		const args = await h.reserveConsuming("npm_ack", { packages: ["p"] });
 		// The live re-read capped: pullRequests is unknown — "not grown" cannot be proven,
-		// so the code is not spent and the reservation voids.
+		// so the code is not spent. The reservation stays: nothing is known to have changed.
 		(h.github.destructionSet as ReturnType<typeof vi.fn>).mockResolvedValue(READ_SET({ pullRequests: null }));
 		await expect(h.call(args)).rejects.toThrow(/the destruction read hit the walk cap — pullRequests is unknown/);
 		expect(h.gate.authorizeOnce).not.toHaveBeenCalled(); // the cap check runs before the code
-		expect(h.readState().reservation).toBeNull();
+		expect(h.readState().reservation).toMatchObject({ id: args.reservationId });
 	});
 
 	it("an npm_ack consume refuses a grown destruction set before the code, and voids", async () => {

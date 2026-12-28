@@ -39,6 +39,12 @@ export function deleteWentUnanswered(chain: Pick<ChainRecord, "deleteSent">): bo
 	return (chain.deleteSent ?? []).length > 0;
 }
 
+/** Whether this chain's own delete was sent: confirmed, or tried with an answer still out. A chain also holds the
+ * unanswered deletes it took over from ended chains of the repo, and those alone are not its own. */
+export function ownDeleteSent(chain: Pick<ChainRecord, "delete" | "deleteSent">): boolean {
+	return chain.delete.confirmed !== null || (chain.delete.attempted !== null && deleteWentUnanswered(chain));
+}
+
 /** The part of a chain record that says which DELETEs are still on their way. */
 type Requests = Pick<ChainRecord, "deleteSent" | "deleteCleared">;
 

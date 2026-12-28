@@ -23,7 +23,7 @@ import type { ScrubDispatchEntry } from "../core/types.ts";
 import { ACTIONS, PHASE_ORDER, dispatchLater, phaseAllowed, type ActionName } from "./phases.ts";
 import { issuesInHolding, pacificStamp } from "./reservations.ts";
 import { isRecord, keysOf } from "./narrow.ts";
-import type { ChainPhase, ChainRecord } from "./types.ts";
+import type { ChainPhase, ChainRecord, Stands } from "./types.ts";
 
 export interface FurtherSession {
 	chain: ChainRecord;
@@ -43,13 +43,22 @@ export interface FurtherSession {
 	note: string;
 }
 
+export interface FurtherText {
+	matter: string;
+	rest: string[];
+	workflows: string[];
+	stands: Stands;
+	/** Nothing the text says depends on whether the repo is public. */
+	silent: boolean;
+}
+
 /** How many workflows a line names before it counts the rest. */
 const WORKFLOWS_NAMED = 3;
 
 const times = (n: number): string => `${n} time${n === 1 ? "" : "s"}`;
 const calls = (n: number): string => `(up to ${n} call${n === 1 ? "" : "s"})`;
 
-export function furtherSessionText(s: FurtherSession): { matter: string; rest: string[]; workflows: string[] } {
+export function furtherSessionText(s: FurtherSession): FurtherText {
 	const { budgets, skippable, waived } = s;
 	// The open takes a missing snapshot itself, or fails: no budget is asked for it.
 	const chain: ChainRecord = s.chain.phase === "open" && s.chain.snapshot === null ? { ...s.chain, phase: "snapshotted" } : s.chain;
@@ -150,9 +159,17 @@ export function furtherSessionText(s: FurtherSession): { matter: string; rest: s
 		if (!can("issue_transfer_out") || budget("abort") === 0) return end;
 		return `${end}, or once issues are out, bring up to ${budget("abort")} back with it`;
 	};
+	// Everything the text says the session can do; a second entry where it needs no other code for that.
+	const allowed: string[] = [];
+	const may = (what: string, withoutAnotherCode: boolean): void => {
+		allowed.push(what, ...(withoutAnotherCode ? [`${what} without another code`] : []));
+	};
 	const now: string[] = [];
 	const later: string[] = [];
 	const afterDelete: string[] = [];
+	// The delete's own code is still to come: what runs only past the delete waits for it.
+	const codeToCome = !gone && covered.delete === undefined;
+	const deleteCovered = !gone && covered.delete !== undefined && can("repo_delete");
 	for (const [action, word] of words) {
 		// abort goes through with no budget when it only confirms a delete, or has nothing to bring back.
 		if (!has(action) && !(action === "abort" && (pending || inHolding.length === 0))) continue;
@@ -164,9 +181,12 @@ export function furtherSessionText(s: FurtherSession): { matter: string; rest: s
 		// What the action does beyond this phase: from `created` the other settings wait for the walk, from `walked` the
 		// switching on of Actions waits for them.
 		const more = action === "settings_restore" && here && (chain.phase === "created" || (chain.phase === "walked" && switches));
-		if ((here && !more) || !can(action)) continue;
-		const then = word(false, past && covered.delete === undefined);
-		if (then !== undefined) (past && covered.delete === undefined ? afterDelete : later).push(then);
+		const waitsForCode = past && codeToCome;
+		const then = (here && !more) || !can(action) ? undefined : word(false, waitsForCode);
+		if (then !== undefined) (waitsForCode ? afterDelete : later).push(then);
+		// An action is an entry whether or not it has words of its own here: `comment_rebuild` is named with `issue_rebuild`.
+		// The covered delete is one entry, "delete the original", in every phase: `repo_delete` adds none of its own.
+		if (action !== "repo_delete" && (here || can(action))) may(action, here || !waitsForCode);
 	}
 
 	const rest: string[] = [];
@@ -185,12 +205,18 @@ export function furtherSessionText(s: FurtherSession): { matter: string; rest: s
 		if (parts.length > 0) rest.push(parts.join(" "));
 	}
 
+	if (ack !== "") may("npm_ack", true);
+	// What is deleted after the original: with its own code still to come, those wait for it.
+	const freed = !codeToCome || pending;
+	for (const action of ["holding_delete", "placeholder_delete"] as const) if (can(action)) may(action, freed);
+	if (deleteCovered) may("delete the original", true);
+
 	const holding = can("holding_delete")
 		? `up to ${budget("holding_delete")} rebuilt originals in the holding repo, each archived first`
 		: "";
 	const placeholders = can("placeholder_delete") ? `up to ${budget("placeholder_delete")} placeholders in the new repo` : "";
 	const deletes = [holding, placeholders].filter((d) => d !== "").join("; ");
-	if (!gone && covered.delete !== undefined && can("repo_delete"))
+	if (deleteCovered)
 		rest.push(`Deletes: the original repo (id ${chain.oldId}), with no further code${deletes ? `; then ${deletes}` : ""}.`);
 	else if (pending)
 		rest.push(
@@ -210,6 +236,9 @@ export function furtherSessionText(s: FurtherSession): { matter: string; rest: s
 		if (off(e)) return `${where(e)} (needs Actions on, which the broker doesn't switch on)`;
 		return first(e) ? `${where(e)} (once Actions is on)` : where(e);
 	});
+	// A workflow and the switching on of Actions come after the delete.
+	for (const e of entries) may(`workflow ${where(e)}`, !codeToCome);
+	if (switches) may("switches Actions on", !codeToCome);
 	const named = workflows.slice(0, WORKFLOWS_NAMED);
 	const flows = [...named, ...(entries.length > named.length ? [`and ${entries.length - named.length} more`] : [])].join("; ");
 	const limit = `up to ${runs} run${runs === 1 ? "" : "s"}`;
@@ -243,7 +272,19 @@ export function furtherSessionText(s: FurtherSession): { matter: string; rest: s
 	rest.push(`Repo: ${found} Holding: ${held}${already}${unsure}.`);
 
 	const facts = { can, inHolding: inHolding.length, returned, switches };
-	return { matter: matter({ ...s, chain, covered }, facts), rest, workflows };
+	const moved = (list: Array<[string, unknown]>): string[] => list.map(([id]) => id).sort();
+	const stands: Stands = {
+		state: `${gone ? "gone" : sent ? "delete sent" : "there"}; ${s.unproven ? "recreate unproven" : "recreate settled"}; repo ${s.liveId ?? "none"}`,
+		can: allowed.sort(),
+		holding: moved(inHolding),
+		returned: moved(Object.entries(chain.movedOut).filter(([, m]) => m.resolution === "returned")),
+		rebuilt: moved(inHolding.filter(([, m]) => m.resolution === "rebuilt-pending")),
+		notes: { ...noteCounts(chain, waived), unsettled },
+		until: Object.fromEntries(Object.entries(covered).flatMap(([step, at]) => (at === undefined ? [] : [[step, Date.parse(at)]])))
+	};
+	// The note on `abort` has a place in the matter line only before the delete.
+	const silent = MATTER[chain.phase] !== original || !abortMatters(facts);
+	return { matter: matter({ ...s, chain, covered }, facts), rest, workflows, stands, silent };
 }
 
 interface Standing {
@@ -256,9 +297,12 @@ interface Standing {
 	noted: string;
 }
 
+/** Whether abort can still have issues to bring back. */
+const abortMatters = (at: { can: Standing["can"]; inHolding: number }): boolean => at.inHolding > 0 || at.can("issue_transfer_out");
+
 /** Before the delete. Wherever abort can still have issues to bring back, what a public original means for it follows. */
 function original(s: FurtherSession, at: Standing): string {
-	const forAbort = at.inHolding > 0 || at.can("issue_transfer_out") ? s.note : "";
+	const forAbort = abortMatters(at) ? s.note : "";
 	return `${whereIssuesAre(s, at)}${forAbort}`;
 }
 
@@ -319,14 +363,25 @@ const MATTER: Readonly<Record<ChainPhase, (s: FurtherSession, at: Standing) => s
 	aborted: () => "This scrub was ended."
 };
 
+/** How many of each thing the matter line notes. */
+function noteCounts(chain: ChainRecord, waived: boolean): Record<"skipped" | "writtenOff" | "matched" | "shifted" | "actionsOff", number> {
+	return {
+		skipped: Object.entries(chain.waivedItems).reduce((n, [kind, list]) => (kind === "actions" ? n : n + list.length), 0),
+		writtenOff: chain.lost?.length ?? 0,
+		matched: chain.confirmed?.length ?? 0,
+		shifted: chain.offset,
+		actionsOff: waived ? 1 : 0
+	};
+}
+
 function matter(s: FurtherSession, facts: Omit<Standing, "noted">): string {
 	const { chain, waived } = s;
-	const skipped = Object.entries(chain.waivedItems).reduce((n, [kind, list]) => (kind === "actions" ? n : n + list.length), 0);
+	const { skipped, writtenOff, matched, shifted } = noteCounts(chain, waived);
 	const notes = [
 		...(skipped > 0 ? [`${skipped} skipped`] : []),
-		...(chain.lost?.length ? [`${chain.lost.length} written off`] : []),
-		...(chain.confirmed?.length ? [`${chain.confirmed.length} matched by hand`] : []),
-		...(chain.offset > 0 ? [`numbers shifted by ${chain.offset}`] : []),
+		...(writtenOff > 0 ? [`${writtenOff} written off`] : []),
+		...(matched > 0 ? [`${matched} matched by hand`] : []),
+		...(shifted > 0 ? [`numbers shifted by ${shifted}`] : []),
 		...(waived ? ["Actions left off by the broker"] : [])
 	];
 	return MATTER[chain.phase](s, { ...facts, noted: notes.length > 0 ? ` (${notes.join(", ")})` : "" });

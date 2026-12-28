@@ -339,6 +339,7 @@ export class FakeGitHub {
 	// ---- The HTTP layer -------------------------------------------------------------------
 
 	private async serve(req: IncomingMessage, res: ServerResponse): Promise<void> {
+		res.setHeader("x-oauth-scopes", "read:packages");
 		const chunks: Buffer[] = [];
 		for await (const chunk of req) chunks.push(chunk as Buffer);
 		const bodyRaw = Buffer.concat(chunks).toString("utf8");
@@ -459,6 +460,30 @@ export class FakeGitHub {
 
 		// ---- The credential's own identity ------------------------------------------------
 		if (p[0] === "user" && p.length === 1 && method === "GET") return { body: { login: "scrub-bot" } };
+		if (p[0] === "orgs" && p[2] === "memberships" && p.length === 4 && method === "GET")
+			return { body: { role: "admin", state: "active", user: { login: seg(3) } } };
+		if ((p[0] === "orgs" || p[0] === "users") && p[2] === "packages" && method === "GET" && (p.length === 3 || p.length === 5)) {
+			const rows = [...this.repos.values()]
+				.filter((r) => r.owner.toLowerCase() === seg(1).toLowerCase())
+				.flatMap((r) =>
+					Array.from({ length: r.packages }, (_, i) => ({
+						id: r.id * 1000 + i,
+						name: `${r.name}-${i}`,
+						package_type: "container",
+						visibility: "private",
+						repository: { id: r.id }
+					}))
+				);
+			if (p.length === 5) {
+				const one = rows.find((row) => row.package_type === seg(3) && row.name === seg(4));
+				return one ? { body: one } : notFound;
+			}
+			const page = Number(query.get("page") ?? "1");
+			return { body: rows.filter((row) => row.package_type === query.get("package_type")).slice((page - 1) * 100, page * 100) };
+		}
+		// Pull request 2b.
+		if (p[0] === "rate_limit" && method === "GET")
+			return { body: { resources: { core: { limit: 5000, remaining: 5000, used: 0, reset: Math.floor(Date.now() / 1000) + 3600 } } } };
 
 		// ---- The owner repo lists (round-DC): the delete confirmation's coverage proof ----
 		// The org owner's list: GET /orgs/{org}/repos?type=all, paginated. The repos whose

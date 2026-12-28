@@ -35,14 +35,12 @@
 
 import type { AuditEntry, SecretStore } from "../types.ts";
 import { audit } from "../audit.ts";
-import { imageAllowed, type GhcrConfig, type GhcrOwnerConfig } from "./ghcr/config.ts";
+import { IMAGE_NAME, ghcrOwner, imageAllowed, type GhcrConfig, type GhcrOwnerConfig } from "./ghcr/config.ts";
 import { openArchive, planImage } from "./ghcr/archive.ts";
 import { Registry, GHCR_BASE } from "./ghcr/registry.ts";
 import { pushImage, RELEASE_TAG } from "./ghcr/push.ts";
 import { JobQueue, type Job } from "./ghcr/jobs.ts";
 
-/** OCI repository path component; `/` separates components. */
-const IMAGE = /^[a-z0-9]+(?:(?:\.|_|__|-+)[a-z0-9]+)*(?:\/[a-z0-9]+(?:(?:\.|_|__|-+)[a-z0-9]+)*)*$/;
 /** OCI tag grammar. */
 const TAG = /^[A-Za-z0-9_][A-Za-z0-9._-]{0,127}$/;
 const JOB_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
@@ -110,7 +108,7 @@ export class GhcrService {
 	}
 
 	private ownerConfig(verb: string, owner: string): GhcrOwnerConfig {
-		const o = this.config(verb).owners[owner.toLowerCase()];
+		const o = ghcrOwner(this.config(verb), owner);
 		if (!o) throw new Error(`${verb}: owner "${owner}" has no GHCR configuration (config.ghcr.owners)`);
 		if (!this.secrets.has(o.credential))
 			throw new Error(
@@ -125,7 +123,7 @@ export class GhcrService {
 		if (lower.startsWith("ghcr.io/") || lower.startsWith(`${owner}/`)) {
 			throw new Error(`${verb}: "image" is the name under ghcr.io/${owner}/ — pass e.g. "hoot", not "${raw}"`);
 		}
-		if (!IMAGE.test(raw) || raw.length + owner.length + 1 > 255)
+		if (!IMAGE_NAME.test(raw) || raw.length + owner.length + 1 > 255)
 			throw new Error(
 				`${verb}: "image" "${raw}" is not a valid image name (lowercase [a-z0-9], separators . _ __ -, "/" between segments)`
 			);

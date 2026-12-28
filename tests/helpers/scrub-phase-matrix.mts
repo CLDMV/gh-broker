@@ -48,7 +48,8 @@ export const PHASES: Record<string, ChainPhase[]> = {
 	settings_diff: ["restored", "actions-on", "finished"],
 	finish: ["actions-on"],
 	session_close: ANY,
-	lock_release: ANY
+	lock_release: ANY,
+	issue_search: ["snapshotted", "moved-out", "created", "walked", "restored", "actions-on"]
 };
 
 /** The budget each action spends. */
@@ -75,7 +76,8 @@ export const BUDGET: Record<string, string | null> = {
 	settings_diff: null,
 	finish: null,
 	session_close: null,
-	lock_release: null
+	lock_release: null,
+	issue_search: null
 };
 
 /** The refusal words, from the service's own checks. */
@@ -100,5 +102,6 @@ export const WORDS: Partial<Record<string, (p: ChainPhase) => string>> = {
 	secret_access: (p) => `secret_access runs from the walked phase on (the chain is ${p})`,
 	restore_waive: (p) => `restore_waive runs from the walked phase on (the chain is ${p})`,
 	settings_diff: (p) => `settings_diff runs from the restored phase on (the chain is ${p})`,
-	finish: (p) => `finish runs in the actions-on phase (the chain is ${p})`
+	finish: (p) => `finish runs in the actions-on phase (the chain is ${p})`,
+	issue_search: (p) => `issue_search runs in the snapshotted or moved-out phase, and from the created phase on (the chain is ${p})`
 };

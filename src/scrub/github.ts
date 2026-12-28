@@ -43,7 +43,13 @@ import {
 } from "../core/verbs/scrub/rest.ts";
 import type { RepoIdentity } from "../core/verbs/scrub/repo-id.ts";
 import { repoIdentity, splitFullName } from "../core/verbs/scrub/repo-id.ts";
-import { readDestructionSet } from "../core/verbs/scrub/destruction.ts";
+import {
+	readDestructionSet,
+	readLinkedNow,
+	type LinkedPackages,
+	type PackageLook,
+	type PackagesReader
+} from "../core/verbs/scrub/destruction.ts";
 import { readSnapshot, issueRows, pullsIn, type PullState, type SnapshotRead } from "../core/verbs/scrub/snapshot.ts";
 import { holdingIssueCount, readHoldingMarker, writeHoldingMarker, type HoldingMarker } from "../core/verbs/scrub/holding-lock.ts";
 import type { LockReason } from "../core/verbs/scrub/lock-reason.ts";
@@ -57,6 +63,9 @@ import { errMessage, errStatus, isRecord, isRecordArray, secondOf } from "./narr
 import { limited, limitedClient, OPERATION_LIMIT_MS } from "./request-limit.ts";
 
 export { parseTimeout } from "./request-limit.ts";
+
+/** What was asked for can't be named from what GitHub answers, and asking again won't change that. */
+export class SearchCantTell extends GraphqlReadError {}
 
 /**
  * The error a GraphQL helper throws when the mutation/query has no usable data: the parsed
@@ -109,8 +118,11 @@ export interface ScrubGithub {
 	/** The highest issue/PR number (0 when none). Throws on a failed request. */
 	maxIssueNumber(fullName: string): Promise<number>;
 	/** The destruction set (unread fields stay null). `repoId` selects the org secrets whose
-	 * selected-repos list held the repo. Throws on a failed request. */
-	destructionSet(fullName: string, repoId: number): Promise<DestructionSet>;
+	 * selected-repos list held the repo. `look` says what else the packages reader is to look
+	 * up. Throws on a failed request. */
+	destructionSet(fullName: string, repoId: number, look?: PackageLook): Promise<DestructionSet>;
+	/** The linked packages from the lists alone, read anew, or why they are unknown. Throws on a failed request. */
+	linkedNow(fullName: string, repoId: number): Promise<{ known: true; linked: LinkedPackages } | { known: false; why: string }>;
 	/** The whole snapshot (§4b): every kind, the per-issue lock/pin state and the org
 	 * secret-access lists. Throws on any failed or incomplete read. */
 	readSnapshot(fullName: string, repoId: number, opts?: { light?: boolean }): Promise<SnapshotRead>;
@@ -118,6 +130,8 @@ export interface ScrubGithub {
 	 * issues behind would destroy them), PRs excluded, and the lowest issue's number (a
 	 * transfer-out picks it). Throws on a failed or over-cap read. */
 	allIssues(fullName: string): Promise<{ count: number; lowest: number | undefined }>;
+	/** Every issue's number and node id, pull requests left out. Throws rather than answer with part of the list. */
+	issueNodes(fullName: string): Promise<Array<{ number: number; nodeId: string }>>;
 	/** Every pull request's number and state. Throws rather than answer with part of the list. */
 	pullStates(fullName: string): Promise<Record<string, PullState>>;
 	/** Whether the repo has any PR, open or closed — 1 when it does, 0 when it does not
@@ -475,9 +489,13 @@ export interface ScrubGithub {
 /** A caller that stops waiting aborts the requests made under its signal (#482). */
 export const givenUp = new AsyncLocalStorage<AbortSignal>();
 
-/** The daemon's implementation: every call gets a fresh Octokit over the scrub credential,
+/** The daemon's implementation: every call but the packages reads gets a fresh Octokit over the scrub credential,
  * each request bounded by `timeoutMs` and each operation by {@link OPERATION_LIMIT_MS}. */
-export function scrubGithub(source: () => Octokit, holdingRepo: string, opts: { timeoutMs?: number } = {}): ScrubGithub {
+export function scrubGithub(
+	source: () => Octokit,
+	holdingRepo: string,
+	opts: { timeoutMs?: number; packages?: PackagesReader } = {}
+): ScrubGithub {
 	const split = (fullName: string): { owner: string; repo: string } => {
 		const parsed = splitFullName(fullName);
 		if (!parsed) throw new Error(`"${fullName}" is not an owner/repo name`);
@@ -501,9 +519,17 @@ export function scrubGithub(source: () => Octokit, holdingRepo: string, opts: { 
 			const { owner, repo } = split(fullName);
 			return Math.max(await maxIssueNumber(octokit(), owner, repo, signal()), await maxDiscussionNumber(octokit(), owner, repo, signal()));
 		},
-		destructionSet: (fullName, repoId) => {
+		destructionSet: (fullName, repoId, look) => {
 			const { owner, repo } = split(fullName);
-			return readDestructionSet(octokit(), owner, repo, repoId, signal());
+			return readDestructionSet(octokit(), owner, repo, repoId, {
+				...signal(),
+				...(opts.packages ? { packages: opts.packages } : {}),
+				...(look ? { look } : {})
+			});
+		},
+		linkedNow: (fullName, repoId) => {
+			const { owner, repo } = split(fullName);
+			return readLinkedNow(octokit(), owner, repo, repoId, { ...signal(), ...(opts.packages ? { packages: opts.packages } : {}) });
 		},
 		readSnapshot: (fullName, repoId, opts) => {
 			const { owner, repo } = split(fullName);
@@ -512,6 +538,10 @@ export function scrubGithub(source: () => Octokit, holdingRepo: string, opts: { 
 		allIssues: (fullName) => {
 			const { owner, repo } = split(fullName);
 			return allIssuesOf(octokit(), owner, repo, signal());
+		},
+		issueNodes: async (fullName) => {
+			const { owner, repo } = split(fullName);
+			return issueNodesOf(octokit(), owner, repo, signal());
 		},
 		pullStates: async (fullName) => {
 			const { owner, repo } = split(fullName);
@@ -536,6 +566,11 @@ export function scrubGithub(source: () => Octokit, holdingRepo: string, opts: { 
 		},
 		transferNode: (nodeId, oldRepoId) => transferNodeBack(octokit(), nodeId, oldRepoId, signal()),
 		findTransferredIssue: async (repoId, createdAt, leftOut = new Set()) => {
+			try {
+				secondOf(createdAt, "the recorded creation time");
+			} catch (err) {
+				throw new SearchCantTell(errMessage(err));
+			}
 			const listed = await issuesAtOf(octokit(), holding.owner, holding.repo, undefined, createdAt, signal());
 			const found = theTransferred(listed, repoId, leftOut);
 			return found && { nodeId: found.nodeId, number: found.number };
@@ -1237,10 +1272,37 @@ async function allIssuesOf(
 		signal
 	);
 	if ("why" in walk) throw new Error(`${route} ${walk.why}`);
-	// `pull_request` marks a PR only when it is an object.
-	const numbers = walk.rows.filter((item) => !isRecordRest(item.pull_request)).map((item) => Number(item.number));
-	if (numbers.length === 0) await expectNoIssues(octokit, owner, repo, signal);
+	const numbers = (await issuesIn(octokit, owner, repo, walk.rows, signal)).map((item) => Number(item.number));
 	return { count: numbers.length, lowest: numbers.length === 0 ? undefined : numbers.reduce((a, b) => (b < a ? b : a)) };
+}
+
+async function issueNodesOf(
+	octokit: Octokit,
+	owner: string,
+	repo: string,
+	signal: { signal: AbortSignal } | undefined
+): Promise<Array<{ number: number; nodeId: string }>> {
+	const { rows } = await issueRows(octokit, owner, repo, signal);
+	return (await issuesIn(octokit, owner, repo, rows, signal)).map((row) => {
+		if (typeof row.number !== "number" || typeof row.node_id !== "string")
+			throw new Error("a row of the issues list carried no number or node id");
+		return { number: row.number, nodeId: row.node_id };
+	});
+}
+
+/** The issues among the rows of the issues list, pull requests left out. None is believed only when GitHub's second count
+ * says so too. */
+async function issuesIn<Row extends { pull_request?: unknown }>(
+	octokit: Octokit,
+	owner: string,
+	repo: string,
+	rows: readonly Row[],
+	signal: { signal: AbortSignal } | undefined
+): Promise<Row[]> {
+	// `pull_request` marks a PR only when it is an object.
+	const issues = rows.filter((row) => !isRecordRest(row.pull_request));
+	if (issues.length === 0) await expectNoIssues(octokit, owner, repo, signal);
+	return issues;
 }
 
 /** Whether the repo has ANY pull request (open or closed — PC's adoption needs zero PRs
@@ -1406,7 +1468,7 @@ const placeOf = (node: Record<string, unknown>) => ({
 function originsOf(node: Record<string, unknown>): Array<number | null> {
 	const timeline = gqlObject(gqlOptional(node, "timelineItems"), "node.timelineItems");
 	const events = gqlArray(timeline, "nodes", "node.timelineItems");
-	if (events.length >= 100) throw new GraphqlReadError("an issue's list of transfers is full, so there may be more");
+	if (events.length >= 100) throw new SearchCantTell("an issue's list of transfers is full, so there may be more");
 	return events.map((event) => {
 		const id = recordOf(recordOf(event)?.fromRepository)?.databaseId;
 		return typeof id === "number" ? id : null;
@@ -1507,7 +1569,7 @@ async function issuesAtOf(
 		cursor = endCursor;
 	}
 	throw Object.assign(
-		new Error(`${owner}/${repo} has more than ${ADOPTION_PAGES * 100} issues as new as that second: the search hit its page cap`),
+		new SearchCantTell(`${owner}/${repo} has more than ${ADOPTION_PAGES * 100} issues as new as that second: the search hit its page cap`),
 		{ pageCap: true }
 	);
 }
@@ -1543,7 +1605,7 @@ export function theTransferred(listed: ListedIssue[], repoId: number, leftOut: R
 	const fit = couldBeFrom(listed, repoId, leftOut);
 	const [first] = fit;
 	if (first && (fit.length > 1 || !first.from.includes(repoId)))
-		throw new Error(`which issue came from repo id ${repoId} is ambiguous: ${fit.map((i) => i.nodeId).join(", ")}`);
+		throw new SearchCantTell(`which issue came from repo id ${repoId} is ambiguous: ${fit.map((i) => i.nodeId).join(", ")}`);
 	return first;
 }
 

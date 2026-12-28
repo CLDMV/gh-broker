@@ -172,6 +172,7 @@ export async function createScrub(
 	} catch (err) {
 		return noFolder(errMessage(err));
 	}
+	store.dropUnusedWords();
 	let repoIds: ScrubRepoIds | undefined;
 	let state: string | undefined = "resolving repo ids";
 	// A restart ends every grant (design #291 §3c): the connections they were bound to are gone.

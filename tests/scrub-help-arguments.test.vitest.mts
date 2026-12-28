@@ -198,6 +198,7 @@ const CASES: Record<string, Variant[]> = {
 	],
 	abort: [ONLY_TOKEN],
 	finish: [ONLY_TOKEN],
+	issue_search: [{ ...ONLY_TOKEN, optional: { words: ["made-up-word"], reason: "r" } }],
 	lock_release: [ONLY_TOKEN]
 };
 

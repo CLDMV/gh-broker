@@ -323,7 +323,9 @@ function harness(seed: ScrubState) {
 		}
 	);
 	const call = (args: Record<string, unknown>, who: { user: string; connection?: string } = CALLER): Promise<unknown> =>
-		service.handle({ scrubToken: "tok-1", ...args }, who).then((o) => o.result);
+		service
+			.handle(args.action === "session_status" || args.action === "pending" ? args : { scrubToken: "tok-1", ...args }, who)
+			.then((o) => o.result);
 	const held = (): number => (service as unknown as { createInFlight: Map<number, unknown> }).createInFlight.size;
 	const githubCalls = (): number => Object.values(mocks).reduce((total, m) => total + m.mock.calls.length, 0);
 	const chain = (): ChainRecord => readState().scrubs["scrub-1"]!.chains[0]!;
@@ -417,7 +419,7 @@ const TABLE: Record<string, Row> = {
 	placeholder_create: held(on(recreated()), "identity"),
 	placeholder_delete: held(on(recreated({ placeholders: ["ph-1"] })), "identity", { node: "ph-1" }),
 	holding_delete: held(on(recreated({ movedOut: landed("rebuilt-pending") })), "identity", { node: "node-1" }),
-	relink: held(on(recreated({ movedOut: landed("transferred-back") })), "identity", { original: 1, field: "labels", value: "bug" }),
+	relink: held(on(recreated({ movedOut: landed("transferred-back") })), "identity", { original: 1, field: "labels", value: ["bug"] }),
 	issue_edit: held(on(recreated({ phase: "walked", movedOut: landed("transferred-back") })), "identity", { issue: 1, body: "b" }),
 	settings_diff: held(on(recreated({ phase: "restored" })), "readSnapshot"),
 	secret_access: held(
@@ -477,6 +479,7 @@ const TABLE: Record<string, Row> = {
 		calls: [{ reservationId: "r-1", session: "sess-1", otp: "123456" }]
 	},
 	restore_waive: { calls: [{ kind: "labels", item: "bug", reason: "r" }] },
+	issue_search: { calls: [{}] },
 	session_status: { calls: [{}], free: "reads only" },
 	pending: { calls: [{}], free: "reads only" },
 	cancel: { calls: [{ reservationId: "r-1" }], free: "the way out: it withdraws the reservation and changes no chain" },
@@ -1573,6 +1576,7 @@ describe("a save goes to the chain found, whatever id the approval carries (#440
 
 	it("npm_ack", async () => {
 		const h = harness(on(chainOf(), { reservation: { ...ackReservation(), repoId: 99 } as never })());
+		elsewhere(h);
 		await h.call(ackArgs);
 		expect(h.chain().npmAck).not.toBeNull();
 	});
@@ -1998,6 +2002,7 @@ const CONTROL: Record<string, Partial<Record<Open, RegExp>>> = {
 	settings_snapshot: { "own delete": /a delete is already recorded/ },
 	finish: { "move out": UNSETTLED, "move back": UNSETTLED },
 	retire: { "move back": /To retire anyway/ },
+	npm_ack: { "taken-over delete, repo gone": /the repo at example-org\/repo is gone \(404\) since the reserve/ },
 	repo_delete: { "taken-over delete, repo gone": /the repo could not be read as example-org\/repo for the delete/ },
 	batch_draw: {
 		"own delete": /has an attempted delete/,
