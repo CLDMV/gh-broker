@@ -80,6 +80,8 @@ const FORBIDDEN_ROOTS = [
 ];
 /** One image-name glob: lowercase OCI path components, `*` allowed, `/` separates segments. */
 const IMAGE_GLOB = /^[a-z0-9*](?:[a-z0-9._*-]*[a-z0-9*])?(?:\/[a-z0-9*](?:[a-z0-9._*-]*[a-z0-9*])?)*$/;
+/** One image name under its owner: lowercase OCI path components. */
+export const IMAGE_NAME = /^[a-z0-9]+(?:(?:\.|_|__|-+)[a-z0-9]+)*(?:\/[a-z0-9]+(?:(?:\.|_|__|-+)[a-z0-9]+)*)*$/;
 const OWNER_NAME = /^[a-z0-9](?:[a-z0-9-]{0,38})$/;
 
 const fail = (msg: string): never => {
@@ -139,6 +141,12 @@ export function parseGhcrConfig(raw: unknown): GhcrConfig {
 	}
 
 	return { dropDir: dir, protectReleaseTags: raw.protectReleaseTags !== false, maxArchiveBytes, owners };
+}
+
+/** An owner's entry, whatever case the owner is written in. */
+export function ghcrOwner(cfg: GhcrConfig | undefined, owner: string): GhcrOwnerConfig | undefined {
+	const key = owner.toLowerCase();
+	return cfg && Object.hasOwn(cfg.owners, key) ? cfg.owners[key] : undefined;
 }
 
 /** Every "cred:<name>" ref the ghcr block references, for eager validation at startup. */

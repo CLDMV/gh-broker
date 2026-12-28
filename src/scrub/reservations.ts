@@ -476,16 +476,18 @@ export function unknownDestructionText(set: DestructionSet): string | null {
 	return `${set.unread?.[key] ?? "hit the walk cap"} — ${key} is unknown`;
 }
 
-/** Whether the linked packages grew, by id: a new package (also under an old name) or more
- * versions. A rename isn't growth. A type that is newly unread is, and so is a set saved
- * without the list at all: nobody was told about it. A live read without the list has a
- * null count, which the counts judge. */
-function linkedGrown(before: DestructionSet["linked"], after: DestructionSet["linked"]): boolean {
+/** Whether the linked packages grew, by id: a new package (also under an old name) or more versions where both
+ * sides count them. A rename isn't growth. A set saved without the list at all is: nobody was told about it. A live
+ * read without the list has a null count, which the counts judge. */
+export function linkedGrown(before: DestructionSet["linked"], after: DestructionSet["linked"]): boolean {
 	if (!after) return false;
 	if (!before) return true;
-	if (after.unread.some((type) => !before.unread.includes(type))) return true;
-	const versions = new Map(before.packages.map((p) => [p.id, p.versions]));
-	return after.packages.some((p) => p.versions > (versions.get(p.id) ?? -1));
+	const known = new Map(before.packages.map((p) => [p.id, p]));
+	return after.packages.some((p) => {
+		const was = known.get(p.id);
+		if (!was) return true;
+		return was.versions !== undefined && p.versions !== undefined && p.versions > was.versions;
+	});
 }
 
 export function destructionGrown(before: DestructionSet, after: DestructionSet): boolean {

@@ -44,22 +44,56 @@ export interface DestructionIdentities {
 	secrets?: { repo?: string[]; environment?: string[]; dependabot?: string[]; codespaces?: string[] };
 }
 
-/** One package linked to the repo. `url` is there only for an address on github.com. */
+/** The package types of GitHub, all of which are read. */
+export const PACKAGE_TYPES = ["container", "docker", "maven", "npm", "nuget", "rubygems"] as const;
+export type PackageType = (typeof PACKAGE_TYPES)[number];
+
+/** One package linked to the repo. `versions` is missing where GitHub gives no count; `url` is there only for an
+ * address on github.com. */
 export interface LinkedPackage {
 	id: number;
 	type: string;
 	name: string;
-	versions: number;
+	versions?: number;
 	visibility: string;
 	url?: string;
 }
 
-/** The packages behind the `packages` count. `unread` names the types never read: it doesn't
- * refuse, and it is never part of the count. */
+/** Where a name to look up came from. `by: "broker"` is only ever set by the broker. */
+export type NameSource =
+	| { by: "broker"; source: "repo" | "open" }
+	| { by: "broker"; source: "file" | "run"; file: string; line: number }
+	| { by: "agent"; source: "history" | "logs" | "other" };
+
+export interface LookName {
+	type: PackageType;
+	name: string;
+	from: NameSource;
+}
+
+/** A name that was looked up. `link`: a package of that name exists but isn't linked to this repo. */
+export type LookedName = LookName & { link?: "elsewhere" | "none" };
+
+/** The packages behind the `packages` count, the names looked up, and what couldn't be looked at. */
 export interface LinkedPackages {
-	owner: "Organization" | "User";
 	packages: LinkedPackage[];
-	unread: string[];
+	looked: LookedName[];
+	gaps?: string[];
+}
+
+/** Every package of one owner, with the id of the repo each is linked to, or why that is unknown. */
+export type OwnerPackages = { known: true; rows: Array<{ entry: LinkedPackage; repo: number | null }> } | { known: false; why: string };
+
+/** How one call of the tool reads packages; made anew for each call. */
+export interface PackageLook {
+	/** How many repos the call covers. */
+	repos: number;
+	/** Whether files and runs are read for names. */
+	files: boolean;
+	/** Names to look up for this repo, beside its own. */
+	names: LookName[];
+	/** The owner check and the lists, by owner in lower case, shared by the repos of one call. */
+	lists: Map<string, Promise<OwnerPackages>>;
 }
 
 /** The packages linked to a repo, or why they are unknown (`src/scrub/packages.ts`). */
@@ -67,13 +101,14 @@ export type PackagesReader = (repo: {
 	owner: string;
 	ownerType: "Organization" | "User";
 	repoId: number;
-}) => Promise<{ known: true; items: LinkedPackage[] } | { known: false; why: string }>;
+	names: LookName[];
+	lists?: Map<string, Promise<OwnerPackages>>;
+	/** The read right before a delete: the lists alone. */
+	last?: boolean;
+}) => Promise<({ known: true; items: LinkedPackage[] } & Pick<LinkedPackages, "looked" | "gaps">) | { known: false; why: string }>;
 
-/** Why the packages are unknown without a token for them. */
-export const NO_PACKAGES_CREDENTIAL = "got no packages credential (scrub.packages.credential)";
-
-/** The package types no read covers (#390). */
-const UNREAD_PACKAGE_TYPES = ["maven"] as const;
+/** Why the packages are unknown where nothing reads them. */
+const NO_PACKAGES_READER = "got no packages reader";
 
 export interface DestructionSet {
 	forks: number | null;
@@ -157,7 +192,7 @@ export async function readDestructionSet(
 	owner: string,
 	repo: string,
 	repoId: number,
-	opts: { signal?: AbortSignal; packages?: PackagesReader } = {}
+	opts: { signal?: AbortSignal; packages?: PackagesReader; look?: PackageLook } = {}
 ): Promise<DestructionSet> {
 	const res = await req(octokit, "GET /repos/{owner}/{repo}", { owner, repo, ...withSignal(opts) });
 	const d = res.data; // the map's typed repo shape
@@ -365,15 +400,22 @@ export async function readDestructionSet(
 	const ownerType = d.owner?.type;
 	// A moved repository is answered under its new owner: the old owner's lists would count 0.
 	const login = d.owner?.login;
-	if (opts.packages === undefined) unread.packages = NO_PACKAGES_CREDENTIAL;
+	if (opts.packages === undefined) unread.packages = NO_PACKAGES_READER;
 	else if (ownerType !== "Organization" && ownerType !== "User") unread.packages = "got no owner type from the repository";
 	else if (typeof login === "string" && login.toLowerCase() !== owner.toLowerCase())
 		unread.packages = `found that the repository now belongs to another owner than ${owner}`;
 	else {
-		const read = await opts.packages({ owner, ownerType, repoId });
+		const own: LookName = { type: "container", name: repo.toLowerCase(), from: { by: "broker", source: "repo" } };
+		const read = await opts.packages({
+			owner,
+			ownerType,
+			repoId,
+			names: [own, ...(opts.look?.names ?? [])],
+			...(opts.look ? { lists: opts.look.lists } : {})
+		});
 		if (read.known) {
 			set.packages = read.items.length;
-			set.linked = { owner: ownerType, packages: read.items, unread: [...UNREAD_PACKAGE_TYPES] };
+			set.linked = { packages: read.items, looked: read.looked, ...(read.gaps ? { gaps: read.gaps } : {}) };
 		} else unread.packages = read.why;
 	}
 	if (Object.keys(unread).length > 0) set.unread = unread;

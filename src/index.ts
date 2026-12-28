@@ -27,7 +27,7 @@ import { resolveConfigPath } from "./paths.ts";
 import { Octokit } from "@octokit/core";
 import { authenticatedLogin, repoIdentity } from "./core/verbs/scrub/repo-id.ts";
 import { createScrub } from "./scrub/setup.ts";
-import { packagesReader } from "./scrub/packages.ts";
+import { packagesCredential, packagesReader } from "./scrub/packages.ts";
 import { testHooksEnabled } from "./scrub/crash.ts";
 import { scrubGithub, parseTimeout } from "./scrub/github.ts";
 import { DEFAULT_MERGE_PACING_MS, MergePacer } from "./merge-pacer.ts";
@@ -154,11 +154,11 @@ async function main(): Promise<void> {
 					// not wedge the store mutex other sessions' ops queue behind.
 					github: scrubGithub(() => scrubOctokit(scrubBlock), scrubBlock.holdingRepo, {
 						timeoutMs: requestTimeout,
-						// Packages are read with a token of their own, when one is configured and stored.
+						// Packages are read with the owner's image upload token, or with scrub's own where one is configured.
 						packages: packagesReader({
-							token: () => {
-								const ref = scrubBlock.packages?.credential;
-								return ref && secrets.has(ref) ? secrets.resolve(ref) : undefined;
+							credential: (owner) => {
+								const found = packagesCredential(config, owner, (ref) => secrets.has(ref));
+								return "why" in found ? found : { token: secrets.resolve(found.ref) };
 							},
 							scrubOctokit: () => scrubOctokit(scrubBlock),
 							timeoutMs: requestTimeout,

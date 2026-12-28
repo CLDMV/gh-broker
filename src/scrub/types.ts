@@ -106,7 +106,15 @@ export interface SessionRecord {
  * fields both sides read.
  */
 export type { DestructionSet, DestructionIdentities } from "../core/verbs/scrub/destruction.ts";
-import type { DestructionSet, DestructionIdentities } from "../core/verbs/scrub/destruction.ts";
+import {
+	PACKAGE_TYPES,
+	type DestructionSet,
+	type DestructionIdentities,
+	type LinkedPackage,
+	type LookedName,
+	type NameSource,
+	type PackageType
+} from "../core/verbs/scrub/destruction.ts";
 import { isLockReason, type LockReason } from "../core/verbs/scrub/lock-reason.ts";
 
 /** The npm ack recorded on a chain (design #291 §6). */
@@ -603,19 +611,37 @@ const isStringList = (v: unknown): v is string[] => Array.isArray(v) && v.every(
 const isStranded = (v: unknown): v is NonNullable<ChainRecord["stranded"]> => isObject(v) && isIso(v.at) && isCount(v.count);
 const isObject = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null && !Array.isArray(v);
 
+const isNameSource = (v: unknown): v is NameSource => {
+	if (!isObject(v)) return false;
+	if (v.by === "agent") return v.source === "history" || v.source === "logs" || v.source === "other";
+	if (v.by !== "broker") return false;
+	if (v.source === "repo" || v.source === "open") return true;
+	return (v.source === "file" || v.source === "run") && typeof v.file === "string" && isCount(v.line);
+};
+const isPackageType = (v: unknown): v is PackageType => PACKAGE_TYPES.some((type) => type === v);
+const isLookedName = (v: unknown): v is LookedName =>
+	isObject(v) &&
+	isPackageType(v.type) &&
+	typeof v.name === "string" &&
+	isNameSource(v.from) &&
+	(v.link === undefined || v.link === "elsewhere" || v.link === "none");
+const isLinkedPackage = (v: unknown): v is LinkedPackage =>
+	isObject(v) &&
+	isCount(v.id) &&
+	typeof v.type === "string" &&
+	typeof v.name === "string" &&
+	typeof v.visibility === "string" &&
+	(v.versions === undefined || isCount(v.versions)) &&
+	(v.url === undefined || typeof v.url === "string");
+
 /** The linked packages of a stored destruction set, or undefined when any part is wrong. */
-function parseLinked(v: unknown): DestructionSet["linked"] {
-	if (!isObject(v) || (v.owner !== "Organization" && v.owner !== "User") || !Array.isArray(v.packages)) return undefined;
-	if (!Array.isArray(v.unread) || !v.unread.every((t): t is string => typeof t === "string")) return undefined;
-	const packages: NonNullable<DestructionSet["linked"]>["packages"] = [];
-	for (const p of v.packages) {
-		if (!isObject(p) || !isCount(p.id) || !isCount(p.versions)) return undefined;
-		const { id, type, name, versions, visibility, url } = p;
-		if (typeof type !== "string" || typeof name !== "string" || typeof visibility !== "string") return undefined;
-		if (url !== undefined && typeof url !== "string") return undefined;
-		packages.push({ id, type, name, versions, visibility, ...(url !== undefined ? { url } : {}) });
-	}
-	return { owner: v.owner, packages, unread: [...v.unread] };
+export function parseLinked(v: unknown): DestructionSet["linked"] {
+	if (!isObject(v)) return undefined;
+	const { packages, looked, gaps } = v;
+	if (!Array.isArray(packages) || !packages.every(isLinkedPackage)) return undefined;
+	if (!Array.isArray(looked) || !looked.every(isLookedName)) return undefined;
+	if (gaps !== undefined && !isStringList(gaps)) return undefined;
+	return { packages, looked, ...(gaps !== undefined ? { gaps } : {}) };
 }
 
 /** The destructive-set shape as the validator sees it: counts may be null (not read yet), flags may not. */
