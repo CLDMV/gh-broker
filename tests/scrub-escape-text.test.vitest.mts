@@ -114,7 +114,7 @@ describe("a manual.md entry is one line", () => {
 		await h.call(actionArgs({ action: "settings_restore", kinds: ["actions"] }));
 		// The refused list gets its entry, and the restore records the failure in a second one.
 		expect(h.manual()).toBe(
-			`-  ${REPO}: the snapshot's selected actions could not be applied (${ESCAPED}) — Actions was put back OFF; retry settings_restore actions or waive it\n` +
+			`- scrub-1 ${REPO}: the snapshot's selected actions could not be applied (${ESCAPED}) — Actions was put back OFF; retry settings_restore actions or waive it\n` +
 				`- scrub-1 ${REPO}: the restore of actions "actions" failed with 422 — waivable with restore_waive\n`
 		);
 	});
