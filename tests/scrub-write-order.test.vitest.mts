@@ -68,7 +68,8 @@ describe("the CLI scrub write", () => {
 			"fsyncSync", // the temp file's data
 			"renameSync", // temp → the store file
 			"openSync", // the folder
-			"fsyncSync" // the rename itself is durable
+			"fsyncSync", // the rename itself is durable
+			"renameSync" // the lock, moved aside to be removed
 		]);
 	});
 

@@ -304,6 +304,11 @@ export function heldText(what: string, holder: number | undefined, lockFile: str
 	return `another gh-broker process (${holder}) holds the lock on ${what}. If this goes on, root checks "ps -p ${holder} -o args=": a gh-broker process is continued if suspended, then let finish or ended (the broker: "sudo systemctl restart gh-broker"); for anything else root removes the lock, right after "readlink ${file}" still starts with "${holder}:".`;
 }
 
+/** Before a rename: a writer whose lock was removed must not write over the next holder. Without a lock it says nothing. */
+export function requireLock(lock: LockHandle | undefined, what: string, note = ""): void {
+	if (lock && !lock.still()) throw new Error(`the lock on ${what} was lost${note}`);
+}
+
 /** A failed file call's code and text, without the call and the two paths Node appends. */
 function reason({ message, syscall }: NodeJS.ErrnoException): string {
 	const at = syscall === undefined ? -1 : message.indexOf(`, ${syscall} `);

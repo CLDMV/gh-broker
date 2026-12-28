@@ -36,7 +36,7 @@ import { DEFAULTS, describeUser as libDescribeUser, formatStatus as libFormatSta
 import { isAgentUser } from "../agents.ts";
 import { STEP_SECONDS } from "./totp.ts";
 import { statSignature, warnOnce, writeFileAtomic } from "../write-all.ts";
-import { withLock, type LockHandle, type LockResult } from "../lock.ts";
+import { requireLock, withLock, type LockHandle, type LockResult } from "../lock.ts";
 
 export interface HardLock {
 	since: string;
@@ -539,9 +539,7 @@ export class OtpStateFile implements LockStateStore {
 					syncDir: true,
 					warn: warnOnce,
 					// A process whose lock was removed must not write over the next holder.
-					beforeRename: () => {
-						if (this.lock && !this.lock.still()) throw new Error("the lock on the state file was lost");
-					}
+					beforeRename: () => requireLock(this.lock, "the state file")
 				}
 			);
 		} catch (err) {

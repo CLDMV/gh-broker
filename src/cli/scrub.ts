@@ -25,11 +25,12 @@
 import type { ConfigLayer } from "./config-merge.ts";
 import { randomBytes } from "node:crypto";
 import { SCRUB_DEFAULTS } from "../core/config.ts";
-import { fileSignature, writeFileAtomic, type AtomicWriteIo } from "./otp.ts";
+import { fileSignature, StateBusy, writeFileAtomic, type AtomicWriteIo } from "./otp.ts";
 import { appendManualLine, manualEntry } from "../append-owned.ts";
 import { cleanHaltText, escapeText } from "../escape-text.ts";
 import { readdirSync } from "node:fs";
-import { archiveFileName, asideFiles, asidePath, clockHint, type ScrubFileReading } from "../scrub/store.ts";
+import { archiveFileName, asideFiles, asidePath, clockHint, lockedState, type LockRefusal, type ScrubFileReading } from "../scrub/store.ts";
+import { requireLock } from "../lock.ts";
 import { aheadLines, type OtpDeps } from "./otp-cli.ts";
 
 export { appendManualLine };
@@ -850,6 +851,26 @@ function writeReplaced(d: ScrubDeps, path: string, state: ScrubState, { aside, e
 	}
 }
 
+/** How long a root command waits for the state file's lock, in ms. */
+const ROOT_WAIT = 5000;
+/** What a root command adds to a lost lock: it has written nothing yet, or has moved the old file back. */
+const UNCHANGED = "; nothing was changed";
+/** A root command without the lock has changed nothing, and says so the way the OTP commands do. */
+const rootRefused =
+	(path: string) =>
+	({ holder, lockFile, error }: LockRefusal): Error =>
+		new StateBusy(path, holder, lockFile, error);
+
+/** Moves the old file aside and writes the new state under one lock. Returns where the old one went. */
+const swapState = (d: ScrubDeps, path: string, state: ScrubState, seen: string, now: number): string | undefined => {
+	const swap = (): string | undefined => {
+		const replaced = replaceStore(d, path, seen, now);
+		writeReplaced(d, path, state, replaced);
+		return replaced.aside;
+	};
+	return lockedState(path, ROOT_WAIT, swap, rootRefused(path));
+};
+
 /** The state a reset or import replaces: the file or, when that is gone, the newest readable earlier one (`bak`). */
 interface Before {
 	state?: ScrubState;
@@ -949,10 +970,6 @@ function reset(config: ConfigLayer, repair: boolean, d: ScrubDeps): number {
 	const seen = fileSignature(path);
 	const ahead = marksFor(config, d, repair);
 	const before = stateBefore(d, path);
-	const replaced = replaceStore(d, path, seen, now);
-	const { aside } = replaced;
-	if (aside) d.log(`moved the previous scrub state to ${aside}${before.unreadable ? " (it was corrupt)" : ""}`);
-	else d.log(`no scrub state file at ${path}; starting fresh`);
 	// The lines still queued for manual.md are not lost with the rest of the old state.
 	const queued = before.state?.manual ?? [];
 	const next: ScrubState = {
@@ -961,7 +978,9 @@ function reset(config: ConfigLayer, repair: boolean, d: ScrubDeps): number {
 		cooldownUntilMs: cooldownMs(config, now),
 		...(queued.length > 0 ? { manual: queued } : {})
 	};
-	writeReplaced(d, path, next, replaced);
+	const aside = swapState(d, path, next, seen, now);
+	if (aside) d.log(`moved the previous scrub state to ${aside}${before.unreadable ? " (it was corrupt)" : ""}`);
+	else d.log(`no scrub state file at ${path}; starting fresh`);
 	d.log(`scrub state reset at ${path}; a fresh cooldown is running. Every scrub reservation, chain and budget from before is gone.`);
 	d.log(PICKED_UP);
 	reportTime(d, { path, now, before, next, ahead });
@@ -1011,8 +1030,6 @@ function importStore(config: ConfigLayer, rest: string[], d: ScrubDeps): number 
 	if (reading.status === "missing" || reading.status === "gone") throw new Error(`${from} does not exist`);
 	if (reading.status === "corrupt")
 		throw new Error(`${from} is not a valid scrub state file; import refuses it (reset starts fresh instead). It is ${reading.why}.`);
-	const replaced = replaceStore(d, path, seen, now);
-	const { aside } = replaced;
 	// The lines queued for manual.md in either file are kept, each once.
 	const queued = [...(before.state?.manual ?? []), ...(reading.state.manual ?? [])].filter(
 		(e, i, all) => all.findIndex((o) => o.id === e.id) === i
@@ -1030,7 +1047,7 @@ function importStore(config: ConfigLayer, rest: string[], d: ScrubDeps): number 
 		grants: endGrants(imported.grants, "import"),
 		cooldownUntilMs: cooldownMs(config, now)
 	};
-	writeReplaced(d, path, next, replaced);
+	const aside = swapState(d, path, next, seen, now);
 	d.log(
 		`imported ${from} into ${path}${aside ? ` (the previous state moved to ${aside})` : ""}; a fresh cooldown is running, so no new reservation can start until it ends.`
 	);
@@ -1045,12 +1062,28 @@ function importStore(config: ConfigLayer, rest: string[], d: ScrubDeps): number 
 	return 0;
 }
 
+/** The one writer of a store file for root's commands: under the state file's lock (#396). */
+export function writeScrubFile(...[path, state, owner, options = {}]: Parameters<typeof replaceScrubFile>): void {
+	lockedState(
+		path,
+		ROOT_WAIT,
+		(lock) => {
+			const beforeRename = (tmp: string): void => {
+				options.beforeRename?.(tmp);
+				requireLock(lock, path, UNCHANGED);
+			};
+			replaceScrubFile(path, state, owner, { ...options, beforeRename });
+		},
+		rootRefused(path)
+	);
+}
+
 /**
  * The store writer the CLI uses: the shared atomic writer at 0600, chowned to the service
  * user, with the store's own discipline — temp → fsync → rename → fsync the folder — and
  * the compare-and-swap immediately before the rename when `expected` is given.
  */
-export function writeScrubFile(
+function replaceScrubFile(
 	path: string,
 	state: ScrubState,
 	owner: { uid: number; gid: number },
