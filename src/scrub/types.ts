@@ -605,7 +605,11 @@ function parseDestructionSet(v: unknown): DestructionSet | undefined {
 		};
 	}
 	// `hidden` is shown, never compared: kept when well-formed, dropped otherwise.
-	const hiddenForks = isObject(v.hidden) && isCount(v.hidden.forks) && v.hidden.forks > 0 ? v.hidden.forks : undefined;
+	const shown = isObject(v.hidden) ? v.hidden : {};
+	const hidden: NonNullable<DestructionSet["hidden"]> = {
+		...(isCount(shown.forks) && shown.forks > 0 ? { forks: shown.forks } : {}),
+		...(shown.discussions === "off" || shown.discussions === "unknown" ? { discussions: shown.discussions } : {})
+	};
 	return {
 		forks: v.forks,
 		pullRequests: v.pullRequests,
@@ -623,7 +627,7 @@ function parseDestructionSet(v: unknown): DestructionSet | undefined {
 		stars: v.stars,
 		watchers: v.watchers,
 		...(identities !== undefined ? { identities } : {}),
-		...(hiddenForks !== undefined ? { hidden: { forks: hiddenForks } } : {})
+		...(Object.keys(hidden).length > 0 ? { hidden } : {})
 	};
 }
 
