@@ -25,7 +25,7 @@ import { HALT_WAYS, haltsOf, resumeCommand } from "./phases.ts";
 import { standIn } from "./reservations.ts";
 // The service imports this file too: each of these is read inside a function only, never while the files load.
 import { ACCESS_KINDS, actionsSettings, advance, protectedEnvironments, waitingEnvironments } from "./service.ts";
-import type { ChainRecord, RestoreFailure } from "./types.ts";
+import type { ChainRecord, HaltRecord, RestoreFailure } from "./types.ts";
 
 /** The one failure of an item that counts: the last from trying it, else its read failure. */
 function lastFailure(chain: ChainRecord, kind: string, item: string): RestoreFailure | undefined {
@@ -213,4 +213,26 @@ export function waivableByPerson(chain: ChainRecord): { kind: string; item: stri
 			// Until the repo is public such an item is only waiting: giving it up is for a repo that stays private.
 			.map(({ kind, item }) => ({ kind, item, onlyIfPrivate: waiveNeedsPrivacy(chain, kind, item) }))
 	);
+}
+
+/** A detail of a halt that accepting its shift works with. */
+export type HaltDetail = "expected" | "originalNumber" | "landed" | "nodeId";
+
+/** What accepting the shift of a halt about the numbers works with, by its kind, or what the halt lacks of it. The
+ * state's reader takes a halt without them. */
+export type ShiftDetails =
+	| { is: "landed"; originalNumber: number; landed: number; nodeId: string }
+	| { is: "taken"; expected: number }
+	| { is: "incomplete"; missing: HaltDetail[] };
+
+export function shiftDetails({ kind, expected, originalNumber, landed, nodeId }: HaltRecord): ShiftDetails {
+	// A `gone` or `foreign` number is taken; only a `shift` is an issue of ours that landed on another one.
+	if (kind !== "shift") return expected === undefined ? { is: "incomplete", missing: ["expected"] } : { is: "taken", expected };
+	if (originalNumber !== undefined && landed !== undefined && nodeId !== undefined) return { is: "landed", originalNumber, landed, nodeId };
+	const lacks: Array<[HaltDetail, unknown]> = [
+		["originalNumber", originalNumber],
+		["landed", landed],
+		["nodeId", nodeId]
+	];
+	return { is: "incomplete", missing: lacks.filter(([, value]) => value === undefined).map(([detail]) => detail) };
 }

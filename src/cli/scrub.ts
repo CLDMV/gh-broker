@@ -97,6 +97,8 @@ import {
 	restartedRecreate,
 	staysUndone,
 	waived,
+	shiftDetails,
+	type HaltDetail,
 	waivableByPerson,
 	waiveRefusal,
 	waiveWords,
@@ -253,6 +255,20 @@ function parseArgs(command: string, rest: string[]): ParsedArgs {
 		parsed.values[arg] = value;
 	}
 	return parsed;
+}
+
+/** A halt's details in words, for the refusal of one that lacks them. */
+const DETAIL_WORDS: Readonly<Record<HaltDetail, string>> = {
+	expected: "the number the walk expected",
+	originalNumber: "the issue's original number",
+	landed: "the number it landed on",
+	nodeId: "the issue's node id"
+};
+
+/** Why a halt that lacks what its shift is worked out from isn't accepted, and the ways on that work with it. */
+function incompleteHalt(chain: ChainRecord, kind: HaltRecord["kind"], missing: readonly HaltDetail[]): string {
+	const lacks = missing.map((detail) => DETAIL_WORDS[detail]).join(" and ");
+	return `the ${kind} halt at ${chain.oldName} doesn't say ${lacks}, so it can't be accepted: the state file was edited or damaged. Nothing was changed. Put back a saved state with "sudo gh-broker scrub import <file>", or give the chain up with "sudo gh-broker scrub retire ${shellQuote(chain.oldName)}".`;
 }
 
 /** Why the chain has no halt `way` can take. */
@@ -413,6 +429,8 @@ async function resume(rest: string[], config: ConfigLayer, d: ScrubDeps): Promis
 		said = `resumed ${chainName}: the squatter halt is cleared.${stays === undefined ? "" : ` The recreated repo is gone and is not started over: ${stays}`}`;
 	} else {
 		const halt = lifted[0]!;
+		const details = shiftDetails(halt);
+		if (details.is === "incomplete") throw new Error(incompleteHalt(chain, halt.kind, details.missing));
 		// The shift accumulates (design #291 §4c, Halt and resume): a foreign issue or a
 		// 410 adds one to the chain's offset; our own issue landing elsewhere sets it to
 		// landed − original, which is the accumulated total after a clean sequence.
