@@ -100,7 +100,7 @@ const DELETE_STOPS: Record<string, Stop> = {
 	closed: { fault: (h) => chainIs(h, (c) => (c.sessions[0].closedAt = iso(T0))) },
 	expired: { fault: (h) => chainIs(h, (c) => (c.sessions[0].expiresAt = iso(T0 - 1000))) },
 	nosnapshot: { fault: (h) => chainIs(h, (c) => (c.snapshot = null)) },
-	oldsnapshot: { fault: (h) => chainIs(h, (c) => (c.snapshot.format = 0)) },
+	oldsnapshot: { fault: (h) => chainIs(h, (c) => c.snapshot && (c.snapshot.format = 0)) },
 	confirmed: { fault: (h) => chainIs(h, (c) => (c.delete = { attempted: iso(T0), confirmed: iso(T0) })) },
 	attempted: { fault: (h) => chainIs(h, (c) => (c.delete = { attempted: iso(T0), confirmed: null, retries: 0 })) },
 	move: { fault: (h) => chainIs(h, (c) => (c.movedOut["pending:node-9"] = { originalNumber: 9, resolution: "in-holding" })) },
@@ -385,7 +385,7 @@ const CODES: Array<[string, RegExp]> = [
 	["onechain", /already has an unfinished scrub chain/],
 	["pc", /attempted create|PC window|create is attempted|PC halt|\(PC\)/],
 	["session", /no live session|was closed|closed or ran out/],
-	["nosnapshot", /has no snapshot/],
+	["nosnapshot", /has no snapshot|hasn't been read yet/],
 	["oldsnapshot", /taken by an older version/],
 	["confirmed", /already deleted \(confirmed\)|delete is already confirmed/],
 	["attempted", /already attempted|has an attempted delete/],
@@ -475,7 +475,7 @@ gone gone gone gone/v notread/v gone/vs gone/dropped+h gone/drawn gone/vs - gone
 renamed renamed renamed renamed/v notread/v - renamed/dropped+h - - - - -
 otherid otherid otherid otherid/v otherid/v otherid/vs otherid/dropped+h otherid/drawn otherid/vs - otherid/drawn -
 protected   protected   protected   protected/v protected/v -        -              -             -            -            -              -
-nochain     nochain     -           -          nochain/v  phase/k    nochain/dropped phase/ready  phase/vs     phase/vs     phase/drawn    phase/drawn
+nochain     nochain     nosnapshot           -          nochain/v  phase/k    nochain/dropped phase/ready  phase/vs     phase/vs     phase/drawn    phase/drawn
 replaced    -           -           -          -          phase/k    -              changed/ready phase/vs     phase/vs     phase/drawn    phase/drawn
 snapshotted phase       -           -          phase/v    phase/k    phase/dropped+h phase/ready  phase/vs     phase/vs     phase/drawn    phase/drawn
 halted      halted      halted      halted/v   halted/v   halted/v   halted/dropped+h halted/ready halted/vs   halted/vs    halted/drawn   halted/drawn
@@ -483,7 +483,7 @@ creating    -           pc          -          -          -          pc/dropped 
 pcwindow    phase       pc          pc/v       phase/v    phase/k    pc/dropped     pc/ready      phase/vs     phase/vs     phase/drawn    phase/drawn
 closed      session     -           -          session/k  session/v  session/dropped+h session/ready session/vs session/vs   session/ready  session/ready
 expired     -           -           -          -          -          session/dropped+h session/ready -          -            session/ready  session/ready
-nosnapshot  -           -           -          nosnapshot/v -        nosnapshot/dropped+h changed/ready -       -            -              -
+nosnapshot  nosnapshot           nosnapshot           -          nosnapshot/v -        nosnapshot/dropped+h changed/ready -       -            -              -
 oldsnapshot oldsnapshot oldsnapshot -          -          -          -              changed/ready -            -            -              -
 confirmed   confirmed   attempted   -          confirmed/v attempted/v attempted/dropped+h changed/ready attempted/vs attempted/vs attempted/drawn attempted/drawn
 attempted   -           attempted   -          -          attempted/v attempted/dropped+h changed/ready attempted/vs attempted/vs attempted/drawn attempted/drawn
@@ -585,8 +585,8 @@ async function peel(open: boolean, name: string): Promise<string[]> {
 }
 
 const DELETE_ORDER: Record<string, string> = {
-	R: "halted gone renamed protected confirmed coverage phase session move oldsnapshot issuesoff issues extra unknown immutable held",
-	BR: "gone renamed protected held halted pc attempted oldsnapshot coverage unknown immutable",
+	R: "halted gone renamed protected confirmed coverage phase session move nosnapshot oldsnapshot issuesoff issues extra unknown immutable held",
+	BR: "gone renamed protected held halted pc attempted coverage nosnapshot oldsnapshot unknown immutable",
 	A: "gone protected grew unknown halted renamed unsaid",
 	D: "notread protected session phase confirmed nosnapshot halted move issuesoff issues grew unknown npm highest extra root",
 	W: "grant gone renamed pc halted phase attempted session nosnapshot move issuesoff issues extra npm coverage grew unknown highest root"
