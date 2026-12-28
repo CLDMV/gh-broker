@@ -18,6 +18,7 @@
 import { cleanHaltText } from "../escape-text.ts";
 import { iso } from "./narrow.ts";
 import { haltsOf } from "./phases.ts";
+import { unmovedNote } from "./private-first.ts";
 import { rootRecords, sessionIsLive, sessionLiveUntil } from "./reservations.ts";
 import { standing } from "./search.ts";
 // The service imports this file too: every one of these is a function, used only when called.
@@ -112,6 +113,11 @@ function pendingForChain(state: ScrubState, scrubId: string, chain: ChainRecord)
 	return { kind: r.kind, session: r.session, expiresAt: r.expiresAt };
 }
 
+const shownPrivate = (chain: ChainRecord): { visibility?: string } => {
+	const note = unmovedNote(chain);
+	return note === undefined ? {} : { visibility: note };
+};
+
 /** What `session_status` shows one agent (design #291 §3), and root's `scrub status` shows for each: no connection id anywhere. */
 export function sessionView(state: ScrubState, user: string, now: number) {
 	const chains = [];
@@ -146,7 +152,8 @@ export function sessionView(state: ScrubState, user: string, now: number) {
 					: null,
 				pendingReservation: pendingForChain(state, scrub.scrubId, chain),
 				...chainOutcomes(chain),
-				...searchShown(chain)
+				...searchShown(chain),
+				...shownPrivate(chain)
 			});
 		}
 	}

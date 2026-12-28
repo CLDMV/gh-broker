@@ -15,7 +15,7 @@
 
 /** The settings a snapshot saves, and the one answer to "is this still the same setting". Reads nothing. */
 
-import { namedUpTo } from "../core/escape-text.ts";
+import { escapeText, namedUpTo } from "../core/escape-text.ts";
 import { READ_SETTINGS, type Answer, type Permission, type ReadSetting } from "../core/verbs/scrub/settings.ts";
 import { INVENTORY } from "./inventory.ts";
 import type { NamedUnread } from "./types.ts";
@@ -129,20 +129,49 @@ function textOf(id: string, answer: Answer | undefined): string {
 
 const labelOf = (id: string): string => INVENTORY.find((entry) => entry.id === id)?.label ?? id;
 
-/** The settings that are different now from what was saved. What isn't read now isn't judged: it is never "gone". One
- * named in `unread` that the snapshot lacks and that turns out to hold nothing is no change. */
-function changedIds(saved: SavedSettings, now: SavedSettings, named: readonly NamedUnread[] = []): string[] {
+const MARKED = new Set(INVENTORY.flatMap((entry) => (entry.repo === undefined ? [] : [entry.id, entry.kind ?? entry.id])));
+
+/** Whether what GitHub shows of a setting, or of a snapshot kind, depends on the repo being public: the inventory's mark. */
+export const switchMoves = (name: string): boolean => MARKED.has(name);
+
+/** Whether two answers are the same reading. Of one that couldn't be read only why counts, not GitHub's words. */
+export function sameReading(id: string, one: Answer | undefined, other: Answer | undefined): boolean {
+	if (!one || !other) return false;
+	if ("unread" in one && "unread" in other) return one.unread.why === other.unread.why;
+	return textOf(id, one) === textOf(id, other);
+}
+
+/** What the switch to private changed: the marked rows that read differently now. One the snapshot couldn't read is never
+ * among them, so it still has to be named. */
+export const switchedRows = (saved: SavedSettings, now: SavedSettings): SavedSettings =>
+	Object.fromEntries(
+		Object.entries(now).filter(([id, answer]) => {
+			const before = saved[id];
+			return switchMoves(id) && before !== undefined && !notRead(id, before) && !sameReading(id, before, answer);
+		})
+	);
+
+/** The settings that are different now from what was saved, and from what the switch to private left (`switched`). What
+ * isn't read now isn't judged: it is never "gone". One named in `unread` that the snapshot lacks and that turns out to
+ * hold nothing is no change. */
+function changedIds(saved: SavedSettings, now: SavedSettings, named: readonly NamedUnread[] = [], switched: SavedSettings = {}): string[] {
 	return [...new Set([...Object.keys(saved), ...Object.keys(now)])].filter((id) => {
 		const current = now[id];
 		const before = saved[id];
 		if (named.some((n) => n.id === id) && before && notRead(id, before) && holdsNothing(id, current)) return false;
+		if (sameReading(id, switched[id], current)) return false;
 		return !(current && notRead(id, current)) && textOf(id, before) !== textOf(id, current);
 	});
 }
 
 /** {@link changedIds} by name and never by value, `undefined` when none is. */
-export function settingsChanged(saved: SavedSettings, now: SavedSettings, named?: readonly NamedUnread[]): string | undefined {
-	const changed = changedIds(saved, now, named);
+export function settingsChanged(
+	saved: SavedSettings,
+	now: SavedSettings,
+	named?: readonly NamedUnread[],
+	switched?: SavedSettings
+): string | undefined {
+	const changed = changedIds(saved, now, named, switched);
 	return changed.length === 0 ? undefined : `these settings changed since the snapshot: ${changed.map(labelOf).join(", ")}`;
 }
 
@@ -226,8 +255,36 @@ export function gapOf(id: string, answer: Answer): Gap | undefined {
 /** The settings read now that aren't read in full. */
 export const gapsOf = (now: SavedSettings): Gap[] => Object.entries(now).flatMap(([id, answer]) => gapOf(id, answer) ?? []);
 
+/** A setting as the line about the switch prints it; `count`: how many it holds, for one that has names. */
+function printed(id: string, answer: Answer, mark: (text: string) => string): { text: string; count?: number; unread?: true } {
+	if ("unavailable" in answer) return { text: "not there" };
+	if (notRead(id, answer) || !("value" in answer)) return { text: "can't be read", unread: true };
+	if (holdsNothing(id, answer)) return { text: "none" };
+	const value = isRecord(answer.value) ? answer.value : {};
+	if (typeof value.cname === "string") return { text: mark(escapeText(value.cname)) };
+	if (typeof value.enabled === "boolean") return { text: value.enabled ? "on" : "off" };
+	const count = ENTRIES.get(id)?.items?.(answer.value).length;
+	return count === undefined ? { text: "set" } : { text: String(count), count };
+}
+
+/** Each setting the switch changed, with what it was and what it is, for an approval. */
+export const switchedList = (saved: SavedSettings, switched: SavedSettings, mark: (text: string) => string): string[] =>
+	Object.entries(switched).flatMap(([id, answer]) => {
+		const before = saved[id];
+		if (!before) return [];
+		const was = printed(id, before, mark);
+		const is = printed(id, answer, mark);
+		const head = was.count === undefined ? `was ${was.text}` : `${was.count} saved`;
+		const tail = is.unread ? "can't be read now" : `now ${is.text}`;
+		return [`${labelOf(id)} (${!is.unread && was.text === is.text ? "changed" : `${head}, ${tail}`})`];
+	});
+
+/** The marked settings the snapshot has no value of, by their labels. */
+export const hiddenRows = (saved: SavedSettings): { id: string; label: string }[] =>
+	Object.entries(saved).flatMap(([id, answer]) => (switchMoves(id) && !("value" in answer) ? [{ id, label: labelOf(id) }] : []));
+
 /** Whether a setting's value says there is none of it. */
-function holdsNothing(id: string, answer: Answer | undefined): boolean {
+export function holdsNothing(id: string, answer: Answer | undefined): boolean {
 	if (!answer || !("value" in answer) || leftOut(id, answer)) return false;
 	if (answer.value === null) return true;
 	// A list is judged whole: the names it gives leave out what has none, an invitation to an e-mail address.

@@ -41,7 +41,20 @@ import { createHmac, randomBytes, timingSafeEqual } from "node:crypto";
 import { heldText } from "../lock.ts";
 import { audit } from "../audit.ts";
 import { ownWrite, type OwnWrite } from "./own-write.ts";
-import { PROTECTION, approvedPrivate, changedPatterns, copiesBeforePrivate, keptProtection, lostWith, whichRepo } from "./private-first.ts";
+import {
+	PROTECTION,
+	approvedPrivate,
+	changedPatterns,
+	copiesBeforePrivate,
+	keptProtection,
+	lostToSwitch,
+	lostWith,
+	takeOver,
+	unmovedNote,
+	wasPublic,
+	whichRepo,
+	withKept
+} from "./private-first.ts";
 import { OtpRefusal, type Caller, type OtpAudit } from "../types.ts";
 import type { ScrubAudit, ScrubCallOutcome, ScrubVerbs } from "../router-core.ts";
 import type { ScrubDispatchEntry } from "../core/types.ts";
@@ -168,7 +181,9 @@ import {
 	unreadLines,
 	gapOf,
 	gapRefusal,
-	settingsChanged
+	settingsChanged,
+	switchedRows,
+	type SavedSettings
 } from "./saved-settings.ts";
 import { actionsOnRefusal, unreadWhy, waived, waiveRefusal, waiveWords, type RepoPrivacy } from "./settle.ts";
 
@@ -259,7 +274,7 @@ import {
 	type Paused
 } from "./search.ts";
 import { wordFaults } from "./words.ts";
-import { savedList, takeWords, wordsInForce, type WordsFile } from "./words-store.ts";
+import { holdsListed, listedMark, savedList, takeWords, wordsInForce, type WordsFile } from "./words-store.ts";
 
 /** The issues one `abort` call goes past before it stops. */
 const ABORT_SKIPS = 10;
@@ -746,8 +761,8 @@ export function protectedEnvironments(chain: Pick<ChainRecord, "snapshot">): str
 
 /** The protected environments of a repo that was public: GitHub ignores or refuses their protection in a private
  * repo on most plans, so they wait until the recreated repo is public (#397). */
-export function waitingEnvironments(chain: Pick<ChainRecord, "snapshot">): string[] {
-	return asRecord(chain.snapshot?.kinds.meta)?.private === false ? protectedEnvironments(chain) : [];
+export function waitingEnvironments(chain: Pick<ChainRecord, "private" | "snapshot">): string[] {
+	return wasPublic(chain) ? protectedEnvironments(chain) : [];
 }
 
 /** How the repo can stay private with these environments, in the state `chain` is in: what to do with the workflows,
@@ -831,8 +846,8 @@ function finishedLine(chain: ChainRecord, notRead?: string): string {
 			? `Settings compared at ${when}: ${equal}`
 			: `Settings compared at ${when}: ${compared.differs.join(", ")} differ from the snapshot. Check them by hand.${beside}`;
 	// Where root gave environments up, the repo stays private: nobody is told to make it public.
-	const wasPublic = asRecord(chain.snapshot?.kinds.meta)?.private === false && givenUpItems(chain).length === 0;
-	return `finished. ${notRead ? `${notRead} ` : ""}${said}${wasPublic ? ` The repo was public. If it is still private, make it public by hand: https://github.com/${chain.oldName}/settings` : ""}`;
+	const bePublic = wasPublic(chain) && givenUpItems(chain).length === 0;
+	return `finished. ${notRead ? `${notRead} ` : ""}${said}${bePublic ? ` The repo was public. If it is still private, make it public by hand: https://github.com/${chain.oldName}/settings` : ""}`;
 }
 
 /** The reads a restore compares with. */
@@ -2486,7 +2501,16 @@ export class ScrubService implements ScrubVerbs {
 		if (stopped) throw new ScrubRefusal(`${stopped} Nothing was reserved.`, { scrub: context });
 		if (kind === "delete") {
 			pulls = await this.pullsForReserve(github, chain, fullName, destruction, word, "", context);
-			settled = await this.settingsForReserve(github, chain, fullName, "", context, stopOf("settings", "reserve"), unread);
+			settled = await this.settingsForReserve(
+				github,
+				chain,
+				fullName,
+				"",
+				context,
+				stopOf("settings", "reserve"),
+				unread,
+				identity.private
+			);
 		}
 		const tokenHash = hashToken(token);
 		const claimed = await this.store.run(() => {
@@ -2545,7 +2569,16 @@ export class ScrubService implements ScrubVerbs {
 			const refused = { scrub: { action: "reserve" as const, target: fullName } };
 			let list: { blocks: Blocks[]; comesBack?: unknown } | undefined;
 			if (kind === "delete")
-				list = this.fitList(fullName, listSources(destruction, identity.private, chain2, settled.lines), "delete", chain2, refused);
+				list = this.fitList(
+					fullName,
+					{
+						...listSources(destruction, identity.private, chain2, settled.lines),
+						lost: this.switchLost(scrub.scrubId, chain2, destruction)
+					},
+					"delete",
+					chain2,
+					refused
+				);
 			else this.refuseTooLong([], [destruction], { batch: false }, refused);
 			if (kind === "delete") this.queueTable(scrub.scrubId, chain2, destruction);
 			// The Trusted Publisher check is human work (design §4c, Manual): the delete reserve is
@@ -2916,7 +2949,16 @@ export class ScrubService implements ScrubVerbs {
 				const chain = found.find((f) => f.scrubId === scrubId)?.chain;
 				pulls = await this.pullsForReserve(github, chain, fullName, destruction, entry.pulls, itemPrefix, itemContext.scrub);
 				const ask = stopOf("settings", "batch reserve");
-				settled[i] = await this.settingsForReserve(github, chain, fullName, itemPrefix, itemContext.scrub, ask, entry.unread);
+				settled[i] = await this.settingsForReserve(
+					github,
+					chain,
+					fullName,
+					itemPrefix,
+					itemContext.scrub,
+					ask,
+					entry.unread,
+					identity.private
+				);
 			}
 			if (step === "npm_ack" && entry.packages) {
 				const provenance = await this.readOrRefuse("the npm provenance", itemContext, () => github.npmProvenance(fullName), itemPrefix);
@@ -3075,7 +3117,8 @@ export class ScrubService implements ScrubVerbs {
 			if (step !== "npm_ack") {
 				const sources = payloads.map((p, i) => ({
 					...listSources(p.destructionSet, isPrivate.get(p.id), step === "delete" ? chainOf(p) : undefined, settled[i]?.lines),
-					...(step === "open" && settled[i]?.named.length ? { lost: lostWith(settled[i].named) } : {})
+					...(step === "open" && settled[i]?.named.length ? { lost: lostWith(settled[i].named) } : {}),
+					...(step === "delete" ? { lost: this.switchLost(scrubId, chainOf(p), p.destructionSet) } : {})
 				}));
 				const short = this.shortEnough((counted) => batchList(sources, { step, counted }), sets, { batch: true }, refused);
 				if (short.counted) back = Object.fromEntries(payloads.map((p, i) => [p.name, comesBack(sources[i] ?? {})]));
@@ -3895,7 +3938,7 @@ export class ScrubService implements ScrubVerbs {
 				if (other?.keeps) return stays(`${item.name}: ${other.text}`);
 				if (other) return await bucket4(`${item.name}: ${other.text}`, false);
 				const settings = await drawRead("the repo's settings", () => github.readSettings(item.name));
-				const why = stopOf("settings", "draw")(chain, settings, item.unread);
+				const why = stopOf("settings", "draw")(chain, settings, item.unread, "use", identity.private);
 				if (why?.keeps) return stays(`${item.name}: ${why.text}`);
 				if (why) return await bucket4(`${item.name}: ${why.text}`, false);
 			}
@@ -4083,12 +4126,15 @@ export class ScrubService implements ScrubVerbs {
 		const section = await this.store.run(() => {
 			const state = this.mustRead();
 			const now = this.effectiveNow(state);
-			let scrubs = state.scrubs;
+			// The note of an earlier scrub that made this repo private goes to the new chain in the one save that creates it.
+			const taken = identity.private === true ? takeOver(state.scrubs, item.id, iso(now)) : { scrubs: state.scrubs };
+			let scrubs = taken.scrubs;
 			const existing = scrubs[grant.scrubId];
 			// The chain literal mirrors openSection's first-open record (the same fields).
 			const covers = approvedPrivate(item, undefined, iso(now));
+			const note = covers || taken.record ? { ...covers, ...taken.record } : undefined;
 			let chain: ChainRecord = {
-				...(covers ? { private: covers } : {}),
+				...(note ? { private: note } : {}),
 				oldId: item.id,
 				oldName: item.name,
 				newId: null,
@@ -4927,7 +4973,7 @@ export class ScrubService implements ScrubVerbs {
 
 	/** Makes the chain's repo private where it reads as public and the owner approved that; the one place that does. The
 	 * original's branch protection is saved or named first, and `asked` before the request: "it was public" is never lost. */
-	private async ensurePrivate(scope: StartScope, action: string): Promise<Switched> {
+	private async switchPrivate(scope: StartScope, action: string): Promise<Switched> {
 		let chain = this.resolveSentScope(this.mustRead(), action, scope, "nothing more was done").chain;
 		let which = whichRepo(chain);
 		const name = chain.oldName;
@@ -4963,13 +5009,7 @@ export class ScrubService implements ScrubVerbs {
 			const why = await this.protectionBeforePrivate(scope, action, read);
 			if (why !== undefined) return { is: "not", why };
 		}
-		let noted: string | undefined;
-		if (which === "original")
-			await this.savePrivate(scope, action, (record) => {
-				if (record.asked !== undefined) return record;
-				noted = iso(this.now());
-				return { ...record, asked: noted };
-			});
+		const noted = which === "original" ? await this.noteAsked(scope, action) : undefined;
 		const fullName = live.fullName;
 		const row = { action, what: "made the repo private", repo: fullName, scrubId: scope.scrub.scrubId, chain: name };
 		let said: string | undefined;
@@ -5008,6 +5048,66 @@ export class ScrubService implements ScrubVerbs {
 			is: "ended",
 			why: `${told} No issue had moved, so its scrub ended. If that is why: let the scrub token change whether a repo is public (${settings}), then reserve again.${release}`
 		};
+	}
+
+	/** The switch, where one is due, and then the reading of what it changed. */
+	private async ensurePrivate(scope: StartScope, action: string): Promise<Switched> {
+		const got = await this.switchPrivate(scope, action);
+		if (got.is === "done") await this.readSwitched(scope, action);
+		return got;
+	}
+
+	/** Saves, before the original is switched, that it was asked for. In the same save an earlier reading of what a switch
+	 * changed goes, and so does a delete's approval. Gives the time it noted, or undefined where one was there. */
+	private async noteAsked(scope: StartScope, action: string): Promise<string | undefined> {
+		return this.store.run(() => {
+			const state = this.mustRead();
+			const scope2 = this.resolveSentScope(state, action, scope, "nothing more was done");
+			const { chain } = scope2;
+			const noted = chain.private?.asked === undefined ? iso(this.now()) : undefined;
+			const why = "the repo was made private again after this approval; reserve the delete again";
+			const cooldown = this.effectiveNow(state) + this.limits.cooldownSeconds * 1000;
+			const voided = withoutDeleteApprovals(state, chain, this.effectiveNow(state), cooldown, why);
+			const record = noted === undefined ? chain.private : { ...chain.private, asked: noted };
+			let next = chain;
+			if (chain.snapshot) {
+				const { switched: _, ...rest } = chain.snapshot;
+				next = withSnapshot(chain, rest);
+			}
+			this.writeChain(voided, scope2.scrub.scrubId, { ...next, ...(record ? { private: record } : {}) });
+			return noted;
+		});
+	}
+
+	/** Reads what the switch to private changed of the saved settings, where that isn't saved yet. Only right after a
+	 * switch, an opening or a retake: any later, a person's change would pass for the switch's. */
+	private async readSwitched(scope: StartScope, action: string): Promise<void> {
+		const chain = this.resolveSentScope(this.mustRead(), action, scope, "nothing more was done").chain;
+		const { snapshot, oldName } = chain;
+		if (whichRepo(chain) !== "original" || !wasPublic(chain) || !snapshot?.settings || snapshot.switched) return;
+		if ((await repoPrivacy(chain, () => this.gh.identity(oldName), "original")) !== "private") return;
+		let now: SavedSettings;
+		try {
+			now = await this.gh.readSettings(oldName);
+		} catch {
+			// Nothing is saved, so the next call reads again and the delete refuses meanwhile.
+			return;
+		}
+		await this.store.run(() => {
+			const state = this.mustRead();
+			const scope2 = this.resolveSentScope(state, action, scope, "nothing more was done");
+			const current = scope2.chain.snapshot;
+			if (!current?.settings || current.switched || current.takenAt !== snapshot.takenAt) return;
+			const switched = { at: iso(this.now()), settings: switchedRows(current.settings, now) };
+			this.writeChain(state, scope2.scrub.scrubId, withSnapshot(scope2.chain, { ...current, switched }));
+		});
+	}
+
+	/** What a delete's approval says the switch to private changed or took. */
+	private switchLost(scrubId: string, chain: ChainRecord | undefined, set: DestructionSet): string[] {
+		if (!chain) return [];
+		const holds = holdsListed(this.store.path, scrubId, chain);
+		return lostToSwitch(chain, set, (text) => listedMark(holds, text));
 	}
 
 	/** Why the original's branch protection doesn't let the switch go on, or undefined. A new reading is saved. */
@@ -5094,19 +5194,26 @@ export class ScrubService implements ScrubVerbs {
 		action: string,
 		context: ScrubAudit,
 		otp?: OtpAudit
-	): Promise<{ visibility?: string }> {
+	): Promise<{ visibility?: string; takeover?: string }> {
+		const why = chain.private?.kept?.why;
+		const takeover = why === undefined ? {} : { takeover: why };
 		// A recreated repo is switched only right before an issue moves back: the owner makes it public once the walk is done.
-		if (chain.private?.approved === undefined || whichRepo(chain) !== "original") return {};
+		if (whichRepo(chain) !== "original") return takeover;
+		if (chain.private?.approved === undefined) {
+			// Switched by hand, or by an earlier scrub: there is no switch to make, and still one to read.
+			await this.readSwitched({ scrub: { scrubId }, chain }, action);
+			return takeover;
+		}
 		let got: Switched;
 		try {
 			got = await this.ensurePrivate({ scrub: { scrubId }, chain }, action);
 		} catch (err) {
 			// The session is open and its code used: a failure is said, not thrown. A refusal says itself what holds now.
 			const next = err instanceof ScrubRefusal ? "" : ` ${tryAgain(action)}`;
-			return { visibility: `The switch to private is not finished (${cleanHaltText(errMessage(err), 200)}).${next}` };
+			return { visibility: `The switch to private is not finished (${cleanHaltText(errMessage(err), 200)}).${next}`, ...takeover };
 		}
 		if (got.is === "ended") throw new ScrubRefusal(got.why, { scrub: context, ...(otp ? { otp } : {}) });
-		return got.is === "not" ? { visibility: got.why } : {};
+		return got.is === "not" ? { visibility: got.why, ...takeover } : takeover;
 	}
 
 	/** Before a move out: it goes on only from a repo that reads as private. */
@@ -5367,6 +5474,10 @@ export class ScrubService implements ScrubVerbs {
 						record.holdingLock = { scrubId: r2.scrubId, acquiredAt: iso(acquiredAtOf(now, marker?.content)), user: caller.user };
 					const covers = chain && approvedPrivate(r2, chain.private, iso(now));
 					if (chain && covers) chain.private = covers;
+					if (chain && !r2.continuation && identity?.private === true) {
+						const taken = takeOver(state.scrubs, chain.oldId, iso(now));
+						if (taken.record) chain.private = { ...chain.private, ...taken.record };
+					}
 					// Asked last: what the approval's sentences said, worked out again from what holds now.
 					const further =
 						r2.continuation && chain
@@ -5392,13 +5503,18 @@ export class ScrubService implements ScrubVerbs {
 			// consume and the session belong to section 2, AFTER the snapshot reads (a failed
 			// snapshot fails the open, and the code stays spent).
 			const written = record;
+			// The earlier scrub's note is marked as passed on in the save that creates the chain that took it.
+			const mark = (scrubs: ScrubState["scrubs"]): ScrubState["scrubs"] =>
+				r.kind === "open" && !r.continuation && identity?.private === true
+					? takeOver(scrubs, opening.oldId, iso(this.now())).scrubs
+					: scrubs;
 			// Held from here to the end of the call, the snapshot reads included.
 			let release: () => void;
 			try {
 				release = this.store.locked(() =>
 					this.enterAndSave(
 						() => this.enterInFlight(opening.oldId, "session_open", opening.oldName, context, r.id),
-						() => this.store.write({ ...approved.state, scrubs: { ...approved.state.scrubs, [written.scrubId]: written } })
+						() => this.store.write({ ...approved.state, scrubs: mark({ ...approved.state.scrubs, [written.scrubId]: written }) })
 					)
 				);
 			} catch (err) {
@@ -6798,13 +6914,15 @@ export class ScrubService implements ScrubVerbs {
 		chain: ChainRecord,
 		read: Pick<ChainSnapshot, "kinds" | "issueState" | "orgSecretAccess" | "pulls" | "settings">,
 		takenAt: number,
-		format: number | undefined
+		format: number | undefined,
+		readPublic = false
 	): ChainSnapshot {
+		const { kinds, settings } = withKept(chain, read, readPublic);
 		const snapshot: ChainSnapshot = {
 			takenAt: iso(takenAt),
 			...(format !== undefined ? { format } : {}),
-			kinds: read.kinds,
-			...(read.settings ? { settings: read.settings } : {}),
+			kinds,
+			...(settings ? { settings } : {}),
 			issueState: read.issueState,
 			...(read.pulls ? { pulls: read.pulls } : {}),
 			orgSecretAccess: read.orgSecretAccess
@@ -6826,7 +6944,7 @@ export class ScrubService implements ScrubVerbs {
 			lines.push(`the snapshot holds ${hooks} webhook(s) — they are recreated inactive; turn each on by hand when its secret is back`);
 		if (npmProvenance) lines.push(NPM_LINE);
 		lines.push(...this.urllessWebhooksLines(snapshot));
-		const waiting = waitingEnvironments({ snapshot });
+		const waiting = waitingEnvironments({ ...chain, snapshot });
 		if (waiting.length > 0) lines.push(waitingLine({ ...chain, snapshot }, waiting));
 		return lines;
 	}
@@ -6861,14 +6979,15 @@ export class ScrubService implements ScrubVerbs {
 		prefix: string,
 		context: ScrubAudit,
 		ask: ReturnType<typeof stopOf<"settings">>,
-		unread: string[]
+		unread: string[],
+		isPrivate: boolean | undefined
 	): Promise<SettingsAsked> {
 		const now = await this.readOrRefuse("the repo's settings", { scrub: context }, () => github.readSettings(fullName), prefix);
 		const refused = (text: string): ScrubRefusal => new ScrubRefusal(`${prefix}${text} Nothing was reserved.`, { scrub: context });
 		const wrong = namedRefusal(unread, now);
 		if (wrong) throw refused(`reserve: ${wrong}.`);
 		const named = namedUnreadOf(unread, now);
-		const why = ask(chain, now, named, "reserve");
+		const why = ask(chain, now, named, "reserve", isPrivate);
 		if (why) throw refused(why.text);
 		return { lines: unreadLines(chain?.oldName ?? fullName, unread, now, chain?.snapshot?.settings), named };
 	}
@@ -7326,11 +7445,10 @@ export class ScrubService implements ScrubVerbs {
 			const sessions = scope2.chain.sessions.map((s) => (s === scope2.session ? spentSession : s));
 			this.writeChain(state, scope2.scrub.scrubId, { ...scope2.chain, sessions });
 		});
-		// Once the switch was asked for, what the saved branch protection is replaced by counts only if the repo read as
-		// public before and after the reading.
+		// For a repo that was public, what the saved answers are replaced by counts only if it read as public before and
+		// after the reading.
 		const readsPublic = async (): Promise<boolean> =>
-			scope.chain.private?.asked !== undefined &&
-			(await repoPrivacy(scope.chain, () => this.gh.identity(scope.chain.oldName), "original")) === "public";
+			wasPublic(scope.chain) && (await repoPrivacy(scope.chain, () => this.gh.identity(scope.chain.oldName), "original")) === "public";
 		const publicBefore = await readsPublic();
 		let read: SnapshotRead;
 		try {
@@ -7454,13 +7572,14 @@ export class ScrubService implements ScrubVerbs {
 				// The settings are replaced as a whole: none of them is written back yet.
 				{
 					kinds, // the access-granting kinds are filtered in place above
-					settings: keptProtection(scope2.chain.private?.asked !== undefined, open?.settings, read.settings, readPublic),
+					settings: read.settings,
 					issueState,
 					pulls: read.pulls,
 					orgSecretAccess
 				},
 				this.now(),
-				open ? open.format : SNAPSHOT_FORMAT
+				open ? open.format : SNAPSHOT_FORMAT,
+				readPublic
 			);
 			// The owner approved a delete over the snapshot this one replaces: the same save ends that approval.
 			const why = "the settings were read again after this approval; reserve the delete again";
@@ -8449,7 +8568,7 @@ export class ScrubService implements ScrubVerbs {
 				"repo_delete: ",
 				"code"
 			);
-			return this.toVoid(r, stopOf("settings", "repo_delete")(chain, settings, r.unread), context);
+			return this.toVoid(r, stopOf("settings", "repo_delete")(chain, settings, r.unread, "use", identity.private), context);
 		};
 		if (chain.delete.attempted === null) {
 			const why = await provenanceWhy();
@@ -8837,7 +8956,11 @@ export class ScrubService implements ScrubVerbs {
 			const sessions = chain2.sessions.map((s) => (s.openedAt === scope.session.openedAt ? { ...s, closedAt: iso(this.now()) } : s));
 			this.writeChain(state, scope.scrub.scrubId, { ...chain2, sessions });
 		});
-		return { result: { closed: scope.chain.oldName, closedAt: iso(this.now()) }, audit: closeContext };
+		const visibility = unmovedNote(scope.chain);
+		return {
+			result: { closed: scope.chain.oldName, closedAt: iso(this.now()), ...(visibility === undefined ? {} : { visibility }) },
+			audit: closeContext
+		};
 	}
 	/**
 	 * `repo_create` (design #291 §4c, Proven create): the chain's canonical name is created

@@ -1078,6 +1078,18 @@ export function pacificStamp(iso: string): string {
 	return PACIFIC.format(new Date(iso));
 }
 
+const PACIFIC_DAY = new Intl.DateTimeFormat("en-US", {
+	timeZone: "America/Los_Angeles",
+	month: "short",
+	day: "numeric",
+	year: "numeric"
+});
+
+/** The day alone, in Pacific time. */
+export function pacificDate(iso: string): string {
+	return PACIFIC_DAY.format(new Date(iso));
+}
+
 /** A connection id's displayable short form — never the id itself (design #291 §3b). */
 export function shortConnection(connectionId: string): string {
 	return connectionId.slice(0, 4);

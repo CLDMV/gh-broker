@@ -212,6 +212,8 @@ export interface ChainSnapshot {
 	kinds: Partial<Record<SnapshotKind, unknown>>;
 	/** The repo's settings, by inventory id. Absent on a snapshot an older version took. */
 	settings?: SavedSettings;
+	/** What the switch to private changed of the settings, and when that was read. Absent: not read yet. */
+	switched?: { at: string; settings: SavedSettings };
 	/** Per-issue lock and pin state, by original number. */
 	issueState: Record<string, { locked: boolean; pinned: boolean; activeLockReason: LockReason | null }>;
 	/** Every pull request by number. Absent on a snapshot an older version took. */
@@ -335,6 +337,18 @@ export interface PrivateRecord {
 	at?: string;
 	/** What the approval named as unread and accepts to lose. */
 	unread?: string[];
+	/** What an earlier scrub of the repo saved, read only while the chain has no snapshot. */
+	kept?: KeptSettings;
+	/** When a later scrub took this note over. */
+	passed?: string;
+}
+
+/** The saved settings and kinds that depend on the repo being public, carried from one scrub of a repo to the next. */
+export interface KeptSettings {
+	kinds: Partial<Record<SnapshotKind, unknown>>;
+	settings?: SavedSettings;
+	/** Why nothing could be taken over. */
+	why?: string;
 }
 
 export interface ChainRecord {
@@ -750,6 +764,7 @@ const isChainSnapshot = (v: unknown): v is ChainSnapshot =>
 	(v.format === undefined || (typeof v.format === "number" && Number.isInteger(v.format))) &&
 	isObject(v.kinds) &&
 	(v.settings === undefined || isSavedSettings(v.settings)) &&
+	(v.switched === undefined || (isObject(v.switched) && isIso(v.switched.at) && isSavedSettings(v.switched.settings))) &&
 	isIssueState(v.issueState) &&
 	(v.orgSecretAccess === undefined ||
 		(isObject(v.orgSecretAccess) &&
@@ -759,6 +774,11 @@ const isChainSnapshot = (v: unknown): v is ChainSnapshot =>
 			v.orgSecretAccess.dependabot.every((x) => typeof x === "string") &&
 			Array.isArray(v.orgSecretAccess.variables) &&
 			v.orgSecretAccess.variables.every((x) => typeof x === "string")));
+const isKept = (v: unknown): v is KeptSettings =>
+	isObject(v) &&
+	isObject(v.kinds) &&
+	(v.settings === undefined || isSavedSettings(v.settings)) &&
+	(v.why === undefined || typeof v.why === "string");
 const isChainPhase = (v: unknown): v is ChainPhase => typeof v === "string" && CHAIN_PHASES.has(v);
 /** A map whose values are all strings (the rebuilt map's shape). */
 const isStringMap = (v: unknown): v is Record<string, string> =>
@@ -1099,7 +1119,7 @@ const CHAIN_FIELDS: Fields<Optional<ChainRecord>> = {
 	private: (v) => {
 		if (!isObject(v)) return undefined;
 		const out: PrivateRecord = {};
-		for (const name of ["approved", "asked", "at"] as const) {
+		for (const name of ["approved", "asked", "at", "passed"] as const) {
 			const time = v[name];
 			if (time === undefined) continue;
 			if (!isIso(time)) return undefined;
@@ -1108,6 +1128,10 @@ const CHAIN_FIELDS: Fields<Optional<ChainRecord>> = {
 		if (v.unread !== undefined) {
 			if (!isTexts(v.unread)) return undefined;
 			out.unread = [...v.unread];
+		}
+		if (v.kept !== undefined) {
+			if (!isKept(v.kept)) return undefined;
+			out.kept = v.kept;
 		}
 		return { is: out };
 	}

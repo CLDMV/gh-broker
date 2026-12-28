@@ -16,8 +16,10 @@
 /** What making a public original private, before any issue moves, is decided by. */
 
 import { isRecord } from "../core/verbs/scrub/rest.ts";
-import type { SavedSettings } from "./saved-settings.ts";
-import type { ChainRecord, NamedUnread, PrivateRecord } from "./types.ts";
+import type { DestructionSet } from "../core/verbs/scrub/destruction.ts";
+import { chainOver, issuesInHolding, pacificDate, pacificStamp } from "./reservations.ts";
+import { gapOf, hiddenRows, holdsNothing, switchedList, switchMoves, type SavedSettings } from "./saved-settings.ts";
+import type { ChainRecord, ChainSnapshot, KeptSettings, NamedUnread, PrivateRecord, ScrubState } from "./types.ts";
 
 export const PROTECTION = "rules.branch-protection";
 
@@ -73,3 +75,124 @@ export function keptProtection(
 
 /** The copies a private repo may no longer give. Empty until the wiki's and the advisories' pieces: no release before. */
 export async function copiesBeforePrivate(___chain: ChainRecord): Promise<void> {}
+
+/** Whether the original was public when the scrub began: the snapshot, or the note of the switch. */
+export function wasPublic(chain: Pick<ChainRecord, "private" | "snapshot">): boolean {
+	const meta = chain.snapshot?.kinds.meta;
+	return chain.private?.asked !== undefined || (isRecord(meta) && meta.private === false);
+}
+
+/** The entries of `from` whose names depend on the repo being public. */
+const marked = <T>(from: Record<string, T> | undefined): Record<string, T> =>
+	Object.fromEntries(Object.entries(from ?? {}).filter(([name]) => switchMoves(name)));
+
+type Read = Pick<ChainSnapshot, "kinds" | "settings">;
+
+/**
+ * A reading to be saved, with what was saved before and a private repo no longer shows: the chain's own snapshot, or what
+ * an earlier scrub left. Once the switch was asked for those answers stay, and before that only a reading made in public
+ * replaces them. A change GitHub does show is what {@link switchedList} prints.
+ */
+export function withKept(chain: Pick<ChainRecord, "private" | "snapshot">, read: Read, readPublic: boolean): Read {
+	const before: KeptSettings | undefined = chain.snapshot ?? chain.private?.kept;
+	const asked = chain.private?.asked !== undefined;
+	if (chain.private?.kept?.why !== undefined && !readPublic) return { ...read, settings: unshown(read.settings) };
+	if (!before || (chain.snapshot && !wasPublic(chain))) return read;
+	const meta = read.kinds.meta;
+	const kinds = wasPublic(chain) && isRecord(meta) ? { ...read.kinds, meta: { ...meta, private: false } } : read.kinds;
+	if (chain.snapshot && !asked && readPublic) return { ...read, kinds };
+	const answers = Object.entries(marked(before.settings)).filter(
+		([id, saved]) => !(readPublic && gapOf(id, saved) && read.settings?.[id] && !gapOf(id, read.settings[id]))
+	);
+	const settings = read.settings && { ...read.settings, ...Object.fromEntries(answers) };
+	const rules = before.settings?.[PROTECTION] && keptProtection(true, before.settings, read.settings, readPublic)?.[PROTECTION];
+	return {
+		kinds: { ...kinds, ...marked(before.kinds) },
+		...(settings ? { settings: rules ? { ...settings, [PROTECTION]: rules } : settings } : {})
+	};
+}
+
+/** A reading of a private repo where nothing was taken over: its "none" of a marked setting says nothing. */
+function unshown(read: SavedSettings | undefined): SavedSettings {
+	return Object.fromEntries(
+		Object.entries(read ?? {}).map(([id, answer]) => [
+			id,
+			switchMoves(id) && holdsNothing(id, answer) ? { unread: { why: "unsure", text: "a private repo doesn't show it" } } : answer
+		])
+	);
+}
+
+const NOT_TAKEN = "so no saved settings were taken. What a private repo doesn't show counts as not read.";
+
+/**
+ * What a new chain of a repo that is still private from an earlier scrub takes over, and the scrubs with that chain's note
+ * marked as passed on. Both go into the one save that creates the new chain.
+ */
+export function takeOver(
+	scrubs: ScrubState["scrubs"],
+	repoId: number,
+	at: string
+): { scrubs: ScrubState["scrubs"]; record?: Pick<PrivateRecord, "asked" | "at" | "kept"> } {
+	const noted = Object.values(scrubs)
+		.flatMap((scrub) => scrub.chains)
+		.filter(
+			(chain) => chain.oldId === repoId && chainOver(chain) && chain.private?.asked !== undefined && chain.private.passed === undefined
+		);
+	const [from, ...more] = noted;
+	if (!from) return { scrubs };
+	const source: KeptSettings | undefined = from.snapshot?.settings ? from.snapshot : from.private?.kept;
+	if (more.length > 0 || !source?.settings) {
+		const why =
+			more.length > 0
+				? `More than one earlier scrub made this repo private, ${NOT_TAKEN}`
+				: `The earlier scrub that made this repo private has no readable saved settings, ${NOT_TAKEN}`;
+		return { scrubs, record: { kept: { kinds: {}, why } } };
+	}
+	const { asked, at: switched } = from.private ?? {};
+	const passed = (chain: ChainRecord): ChainRecord => (chain === from ? { ...chain, private: { ...chain.private, passed: at } } : chain);
+	return {
+		scrubs: Object.fromEntries(Object.entries(scrubs).map(([id, scrub]) => [id, { ...scrub, chains: scrub.chains.map(passed) }])),
+		record: {
+			...(asked !== undefined ? { asked } : {}),
+			...(switched !== undefined ? { at: switched } : {}),
+			kept: { kinds: marked(source.kinds), settings: marked(source.settings) }
+		}
+	};
+}
+
+/** What a delete's approval says the switch to private has changed or taken. */
+export function lostToSwitch(chain: ChainRecord, set: DestructionSet, mark: (text: string) => string): string[] {
+	const lines: string[] = [];
+	const { snapshot } = chain;
+	const saved = snapshot?.settings ?? {};
+	const read = snapshot?.switched;
+	const changed = read ? switchedList(saved, read.settings, mark) : [];
+	if (read && changed.length > 0)
+		lines.push(`Changed when the repo became private (read ${pacificStamp(read.at)}): ${changed.join(", ")}.`);
+	const why = chain.private?.kept?.why;
+	const hidden = why === undefined ? [] : hiddenRows(saved).map(({ label }) => label);
+	if (hidden.length > 0) lines.push(`Never read, and gone after the delete if there was any: ${hidden.join(", ")}.`);
+	if (!wasPublic(chain)) return lines;
+	const opening = chain.destructionSet;
+	const forks = opening?.forks ?? 0;
+	if (forks > 0 && set.forks === 0)
+		lines.push(`${forks} public forks were cut off when the repo became private. They stay public and keep the old content.`);
+	const advisories = opening?.securityAdvisories ?? 0;
+	if (advisories > 0 && set.securityAdvisories === 0)
+		lines.push(
+			`The repo had ${advisories} security advisories when the scrub opened. A private repo doesn't show them, and they are gone after the delete.`
+		);
+	return lines;
+}
+
+/** What is said of a repo the scrub made private and whose original is still there. */
+export function madePrivate(chain: Pick<ChainRecord, "private" | "delete">): string | undefined {
+	const { asked, at } = chain.private ?? {};
+	if (asked === undefined || chain.delete.confirmed !== null) return undefined;
+	if (at !== undefined) return `The scrub made this repo private on ${pacificDate(at)}. It was public before.`;
+	return `The scrub asked GitHub on ${pacificDate(asked)} to make this repo private. GitHub never confirmed it.`;
+}
+
+/** {@link madePrivate} for a chain with no issue in holding. */
+export const unmovedNote = (chain: ChainRecord): string | undefined =>
+	issuesInHolding(chain).length === 0 ? madePrivate(chain) : undefined;

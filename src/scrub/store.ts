@@ -76,7 +76,9 @@ export const SCRUB_LATE_DELETE_RETENTION_MS = 90 * 24 * 60 * 60 * 1000;
 function keptUntil(c: ChainRecord): number {
 	const stamp = c.phase === "finished" ? c.finishedAt : c.phase === "aborted" ? c.abortedAt : null;
 	// Kept for good: issues still in holding are on record nowhere else, and a stranded chain's snapshot is the only copy of the settings.
-	const kept = (c.phase === "aborted" && issuesInHolding(c).length > 0) || strandedChain(c);
+	// So is one whose repo the scrub made private, until a new scrub has taken the note over.
+	const noted = c.phase === "aborted" && c.private?.asked !== undefined && c.private.passed === undefined;
+	const kept = (c.phase === "aborted" && issuesInHolding(c).length > 0) || noted || strandedChain(c);
 	const at = stamp === null || kept ? NaN : Date.parse(stamp);
 	const window = deleteWentUnanswered(c) ? SCRUB_LATE_DELETE_RETENTION_MS : SCRUB_RETENTION_MS;
 	return Number.isFinite(at) ? at + window : Infinity;

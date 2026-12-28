@@ -103,6 +103,7 @@ import {
 	waiveWords,
 	waiveNeedsPrivacy
 } from "../scrub/settle.ts";
+import { madePrivate } from "../scrub/private-first.ts";
 import { HALT_WAYS, haltsOf, resumeCommand, type ResumeWay } from "../scrub/phases.ts";
 import {
 	emptyScrubState,
@@ -1386,13 +1387,28 @@ async function retire(rest: string[], config: ConfigLayer, d: ScrubDeps): Promis
 		const archive = archiveNotice(next);
 		if (archive) d.log(archive.text);
 		for (const line of left) d.log(`- ${line}`);
+		await logPrivate(chain, d);
 		return 0;
 	}
 	d.log(`retired ${chainName}: phase aborted. Left behind for good:`);
 	for (const line of left) d.log(`- ${line}`);
 	for (const line of unconfirmed) d.log(line);
 	for (const line of handSteps(chain, scrub.scrubId, config.scrub?.holdingRepo)) d.log(line);
+	await logPrivate(chain, d);
 	return 0;
+}
+
+/** What `retire` says of a repo the scrub made private. Root may be the one to make it public again. */
+async function logPrivate(chain: ChainRecord, d: ScrubDeps): Promise<void> {
+	const note = madePrivate(chain);
+	if (note === undefined) return;
+	let now = "";
+	if (chain.private?.at === undefined) {
+		const privacy = await repoPrivacy(chain, () => d.identity(chain.oldName), "original");
+		if (privacy === "private") now = " It reads as private now.";
+		else now = privacy === "public" ? " It reads as public now." : " Whether it is private now couldn't be read.";
+	}
+	d.log(`${note}${now} Make it public again at https://github.com/${chain.oldName}/settings.`);
 }
 
 /** `sudo gh-broker scrub waive <chain> <kind> <item> --reason <text>`: ROOT waives a restore item or an org secret
