@@ -22,6 +22,7 @@ import { describe, it, expect, vi, beforeEach, afterEach, afterAll } from "vites
 import { existsSync, readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { INVENTORY, handLines, lineText, sorted, type Entry, type Section, type Sources } from "../src/scrub/inventory.ts";
+import { savedNames } from "../src/scrub/service.ts";
 import { KEPT, NOT_HELD, published, strangers, unplaced, type Surface } from "./helpers/inventory-map.mts";
 import { READ_SET, chainFixture, cleanHarnessDirs, grantFixture, harness, iso, T0 } from "./scrub-batch-harness.mts";
 
@@ -48,7 +49,7 @@ const standing = (sources: Sources, id: string): { section: Section; label: stri
 		const line = all[section].find((l) => l.entry.id === id);
 		if (line) return { section, label: line.entry.label, found: line.found };
 	}
-	throw new Error(`${id} stands in no section`);
+	return expect.fail(`${id} stands in no section`);
 };
 
 describe("nothing of GitHub is missing in the table", () => {
@@ -198,7 +199,7 @@ describe("which section an entry stands in", () => {
 		expect(standing({ private: false }, "repo.public-forks")).toMatchObject({ section: "lost", label: "Public forks" });
 		expect(standing({}, "repo.private-fork").section).toBe("first");
 		// What the plan decides isn't decided here.
-		expect(standing({ private: true }, "rules.rulesets").section).toBe("first");
+		for (const isPrivate of [true, false]) expect(standing({ private: isPrivate }, "rules.rulesets").section).toBe("first");
 		expect(standing({ set: NOTHING }, "repo.stars").section).toBe("none");
 		expect(standing({ set: SEEN }, "repo.stars")).toMatchObject({ section: "lost", found: 34 });
 		expect(standing({ set: SEEN }, "secrets.actions")).toMatchObject({ section: "byHand", found: ["NPM_TOKEN", "DEPLOY_KEY"] });
@@ -234,6 +235,8 @@ describe("which section an entry stands in", () => {
 		// A fork the token can't see is a fork.
 		const hidden = READ_SET({ forks: 0, hidden: { forks: 2 } }) as NonNullable<Sources["set"]>;
 		expect(standing({ set: hidden }, "repo.public-forks")).toMatchObject({ section: "lost", found: 2 });
+		const unreadWiki = READ_SET({ unread: { wiki: "a reason" } }) as NonNullable<Sources["set"]>;
+		expect(standing({ set: unreadWiki }, "wiki.pages")).toMatchObject({ section: "first", found: undefined });
 		expect(standing({ set: SEEN }, "wiki.pages").section).toBe("first");
 		expect(standing({ set: NOTHING }, "wiki.pages").section).toBe("none");
 		expect(standing({ set: SEEN }, "pages.domain")).toMatchObject({ section: "first", found: undefined });
@@ -342,5 +345,28 @@ describe("manual.md is built from the table", () => {
 		const drawn = await manual(h);
 		expect(starting(drawn, "Social preview picture — ")).toHaveLength(1);
 		expect(drawn).toEqual((await single(kinds())).lines);
+	});
+});
+
+describe("the saved settings' names", () => {
+	const taken = (what: Record<string, unknown>): Parameters<typeof savedNames>[0] => ({
+		takenAt: iso(T0),
+		kinds: what,
+		issueState: {},
+		orgSecretAccess: { actions: [], dependabot: [], variables: [] }
+	});
+
+	it("10: by kind, the webhooks and the parts that need a hand apart", () => {
+		expect(typeof savedNames).toBe("function");
+		expect(savedNames(null)).toBeUndefined();
+		const names = savedNames(taken(kinds({ webhooks: [hook(12, { secret: "********" }), hook(13, { url: "" })] })));
+		expect(names).toMatchObject({
+			labels: ["bug"],
+			"webhooks.secret": ["12@hooks.example.com"],
+			"webhooks.unaddressed": ["13"],
+			"environments.unset": ["prod (admins can't bypass it)", "prod (a protection rule made_up)"]
+		});
+		expect(names).not.toHaveProperty("teams");
+		expect(() => savedNames(taken({ labels: {} }))).toThrow("cannot be read");
 	});
 });
