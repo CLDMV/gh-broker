@@ -195,8 +195,7 @@ function harness(seedChain: Record<string, unknown> | Array<Record<string, unkno
 			reservationId: id,
 			otp: "123456",
 			session: "sess-1",
-			scrubToken: "tok-1",
-			...over
+			scrubToken: "tok-1"
 		};
 	};
 	return {
@@ -1315,6 +1314,6 @@ describe("npm_ack", () => {
 		).rejects.toThrow(/already recorded/);
 		const h3 = harness();
 		const openArgs = await h3.reserveConsuming("npm_ack", { packages: ["p"] });
-		await expect(h3.call({ ...openArgs, reservationId: "nope" })).rejects.toThrow(/no pending reservation with id nope/);
+		await expect(h3.call({ ...openArgs, reservationId: "nope" })).rejects.toThrow(/no pending reservation with this id/);
 	});
 });

@@ -259,6 +259,10 @@ The agent does the driving; three things stay with the user:
 
 The `reserve` result for a further session of a scrub under way says where the scrub stands, then what this session can do now and later with the budgets asked for, what it can delete, which workflows it can start, and what is at the repo's name. It can name a step that won't happen, never leave out one that can.
 
+### What a call may hold
+
+A call is refused, never corrected. Each action takes the arguments `help` lists for it, in the form given there, and for `reserve` and `relink` the ones of that kind, step or field. An argument that isn't taken, a value of the wrong form, `null`, or an empty text or list where something is needed refuses the whole call, as does the call's own `scrubToken` or code in a second place. A refused call costs nothing: no read, no budget, no reservation and no code. A refusal names the argument and what it takes, and repeats nothing of what was sent. Use the token the CLI made: a token written by hand and shorter than 16 characters is only noticed when it is a whole value.
+
 ### What happens to the code
 
 The call that uses a code does its checks first and checks the code last. Everything that can be read from the saved state is checked before the code: the reservation's expiry, its kind, the agent, the connection, the session name and the token, and the chain (its phase, halts and unresolved transfers). Then the reservation is saved as used, and only after that is the code checked. The state is then read again and the action's own checks run once more, so a halt or a change by root that landed while the code was checked is seen instead of being written over. A refusal before the code costs nothing, and the reservation stays unless the refusal voids it. A read that fails or comes back incomplete doesn't void it, except the owner's repo list when a delete that was sent is looked up; a real difference does. A refusal after the code says that the code was used, and its audit row carries the code's result.

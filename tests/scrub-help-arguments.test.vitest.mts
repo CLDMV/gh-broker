@@ -37,6 +37,7 @@ import { join } from "node:path";
 import { SCRUB_ACTIONS, SCRUB_BUDGETS, type ScrubActionDecl } from "../src/core/verbs/scrub/actions.ts";
 import { ScrubRefusal } from "../src/scrub/service.ts";
 import { chainFixture, cleanHarnessDirs, harness, iso, T0 } from "./scrub-batch-harness.mts";
+import { checkCall, type ScrubCall } from "../src/core/verbs/scrub/check.ts";
 
 afterAll(() => cleanHarnessDirs());
 
@@ -254,12 +255,19 @@ const createdChain = () =>
 	});
 
 /** Run one scrub call on a harness holding the given chain; the refusal, or undefined when it ran. */
-async function run(chain: Variant["chain"], args: Json, prepare: Json[] = []): Promise<Error | undefined> {
+async function run(chain: Variant["chain"], args: Json, prepare: Json[] = [], watch?: (args: Json) => Json): Promise<Error | undefined> {
 	const chains = chain === "none" ? [] : chain === "created" ? [createdChain()] : undefined;
 	const h = harness(chains ? { chains } : {});
 	try {
 		for (const call of prepare) await h.call(call);
-		await h.call(args);
+		if (watch) {
+			const checked = checkCall(args);
+			if (!checked.ok) throw new Error(checked.text);
+			await h.service.run({ ...checked.call, args: watch(checked.call.args as Json) } as ScrubCall, {
+				user: "repo",
+				connection: "c1a2b3c4d5e6f7a8"
+			});
+		} else await h.call(args);
 		return undefined;
 	} catch (err) {
 		return err as Error;
@@ -404,21 +412,22 @@ function compareReads(declared: string[], read: Set<string>): { undeclared: stri
  */
 async function readsOf(variant: Variant, args: Json): Promise<Set<string>> {
 	const read = new Set<string>();
-	const proxy = new Proxy(args, {
-		get(target, key, receiver) {
-			if (typeof key === "string") read.add(key);
-			return Reflect.get(target, key, receiver);
-		},
-		has(target, key) {
-			if (typeof key === "string") read.add(key);
-			return Reflect.has(target, key);
-		},
-		ownKeys(target) {
-			read.add("*"); // enumerating the arguments would read every key, so it fails the suite outright
-			return Reflect.ownKeys(target);
-		}
-	});
-	await run(variant.prepare || variant.chain !== "none" ? variant.chain : "created", proxy, variant.prepare);
+	const watch = (checked: Json): Json =>
+		new Proxy(checked, {
+			get(target, key, receiver) {
+				if (typeof key === "string") read.add(key);
+				return Reflect.get(target, key, receiver);
+			},
+			has(target, key) {
+				if (typeof key === "string") read.add(key);
+				return Reflect.has(target, key);
+			},
+			ownKeys(target) {
+				read.add("*"); // enumerating the arguments would read every key, so it fails the suite outright
+				return Reflect.ownKeys(target);
+			}
+		});
+	await run(variant.prepare || variant.chain !== "none" ? variant.chain : "created", args, variant.prepare, watch);
 	return read;
 }
 

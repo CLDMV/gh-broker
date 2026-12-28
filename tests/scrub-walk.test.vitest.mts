@@ -446,7 +446,9 @@ describe("issue_transfer_back", () => {
 
 	it("refuses an issue that is not in holding, or not next in the walk", async () => {
 		const h = harness(scrubFixture([chainFixture({ movedOut: { "node-2": { originalNumber: 2, resolution: "in-holding" } } })]));
-		await expect(h.call(actionArgs({ action: "issue_transfer_back", originalNumber: 3 }))).rejects.toThrow(/no in-holding issue.*3/);
+		await expect(h.call(actionArgs({ action: "issue_transfer_back", originalNumber: 3 }))).rejects.toThrow(
+			/no in-holding issue of this chain has this "originalNumber"/
+		);
 		await expect(h.call(actionArgs({ action: "issue_transfer_back", originalNumber: 2 }))).rejects.toThrow(
 			/not next in the walk: nextNumber is 1/
 		);
@@ -921,15 +923,15 @@ describe("relink", () => {
 		const h = harness(shifted());
 		(h.github.orgIssueTypes as ReturnType<typeof vi.fn>).mockResolvedValue(["bug"]);
 		await expect(h.call(actionArgs({ action: "relink", original: 1, field: "issue_type", value: "mystery" }))).rejects.toThrow(
-			/the org has no issue type "mystery"/
+			/the org has no issue type of the name in "value"/
 		);
 		(h.github.labels as ReturnType<typeof vi.fn>).mockResolvedValue([{ name: "bug" }]);
 		await expect(h.call(actionArgs({ action: "relink", original: 1, field: "labels", value: ["gone"] }))).rejects.toThrow(
-			/the repo has no label\(s\) gone/
+			/"value" entry 1 is not a label of the repo/
 		);
 		(h.github.milestones as ReturnType<typeof vi.fn>).mockResolvedValue([{ title: "v1", number: 2 }]);
 		await expect(h.call(actionArgs({ action: "relink", original: 1, field: "milestone", value: "v9" }))).rejects.toThrow(
-			/the repo has no milestone "v9"/
+			/the repo has no milestone of the title in "value"/
 		);
 		await h.call(actionArgs({ action: "relink", original: 1, field: "milestone", value: "v1" }));
 		expect(h.github.setMilestone).toHaveBeenCalledWith("example-org/repo", 2, 2);
@@ -961,9 +963,7 @@ describe("relink", () => {
 
 	it("refuses an issue whose landing is not recorded", async () => {
 		const h = harness(scrubFixture([chainFixture({ phase: "walked" })]));
-		await expect(h.call(actionArgs({ action: "relink", original: 5, field: "state", value: "closed" }))).rejects.toThrow(
-			/landing is not recorded/
-		);
+		await expect(h.call(actionArgs({ action: "relink", original: 5, field: "state" }))).rejects.toThrow(/landing is not recorded/);
 	});
 });
 

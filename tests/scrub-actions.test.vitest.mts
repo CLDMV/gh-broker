@@ -1132,7 +1132,7 @@ describe("the halt gate", () => {
 		);
 		await expect(h.call(actionArgs({ action: "holding_labels" }))).rejects.toThrow(/the chain is halted/);
 		// session_status still answers.
-		const out = (await h.call(actionArgs({ action: "session_status" }))) as { chains?: unknown };
+		const out = (await h.call({ action: "session_status" })) as { chains?: unknown };
 		expect(out).toBeTruthy();
 	});
 });
@@ -3170,7 +3170,7 @@ describe("session_close", () => {
 		const atClose = h.clock.t;
 		const pa = h.call(actionArgs({ action: "session_close" }));
 		const pb = h.call(actionArgs({ action: "session_close" }));
-		for (let i = 0; i < 8; i++) h.call(actionArgs({ action: "session_status" })); // eight no-op sections queued
+		for (let i = 0; i < 8; i++) h.call({ action: "session_status" }); // eight no-op sections queued
 		releaseIdentity(); // the consume finishes; the sections and the closes interleave
 		await expect(consume).rejects.toThrow(/closed or ran out while the call ran — nothing was spent/);
 		await expect(pa).resolves.toBeTruthy();
@@ -3190,7 +3190,7 @@ describe("session_close", () => {
 			/live sessions in 2 chains \(example-org\/repo, other-org\/repo\)/
 		);
 		await expect(h.call(actionArgs({ action: "session_close", repo: "nowhere/repo" }))).rejects.toThrow(
-			/no live session of yours in a chain at nowhere\/repo/
+			/no live session of yours in a chain at the "repo" given/
 		);
 		await expect(h.call(actionArgs({ action: "session_close", repo: "repo" }))).rejects.toThrow(/name it exactly \(owner\/repo\)/);
 		const out = (await h.call(actionArgs({ action: "session_close", repo: "other-org/repo" }))) as { closed: string };

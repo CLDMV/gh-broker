@@ -49,7 +49,17 @@ export * from "./verbs/npm-registry.ts";
 export * from "./verbs/npm-tarball.ts";
 export * from "./verbs/npm_scaffold.ts";
 export * from "./verbs/otp_status.ts";
-export * from "./verbs/scrub/actions.ts";
+export {
+	SCRUB_ACTIONS,
+	SCRUB_ACTION_ARG,
+	SCRUB_ACTION_NAMES,
+	SCRUB_BUDGETS,
+	SCRUB_DESCRIPTION,
+	SCRUB_LOCK_EXEMPT,
+	SCRUB_SCHEMA,
+	SCRUB_TOOL,
+	type ScrubActionDecl
+} from "./verbs/scrub/actions.ts";
 export * from "./verbs/scrub/repo-id.ts";
 export * from "./verbs/release-analysis.ts";
 export * from "./verbs/report_alert_status.ts";

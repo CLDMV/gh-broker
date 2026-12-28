@@ -17,6 +17,7 @@ import type { Octokit } from "@octokit/core";
 import { CallBudget, CallBudgetExhausted, RateLimited, reqOne } from "./rest-client.ts";
 import { classifyRepo, type RepoTier } from "./repo-tier.ts";
 import { latestVersion, type FetchLike } from "./npm-registry.ts";
+import { PACKAGE_NAME_RE } from "./scrub/names.ts";
 
 /**
  * Custom verb: report_dependents — every repo an owner has that declares a given npm
@@ -146,7 +147,6 @@ const SEARCH_PAGE_SIZE = 100;
 /** GitHub serves at most 1000 search results, i.e. 10 pages of 100. */
 const SEARCH_MAX_PAGES = 10;
 const LOCKFILES = ["package-lock.json", "pnpm-lock.yaml"];
-const NAME_PATTERN = /^(@[a-z0-9~-][a-z0-9._~-]*\/)?[a-z0-9~-][a-z0-9._~-]*$/;
 /**
  * Repos per GraphQL page when listing dev branches. Each repo carries two package.json texts, so a
  * page of 100 made GitHub time out (502) on a large org; a timed-out page is retried at half the
@@ -477,7 +477,7 @@ export async function reportDependents(
 	input: ReportDependentsInput,
 	deps: ReportDependentsDeps = {}
 ): Promise<ReportDependentsResult> {
-	if (!NAME_PATTERN.test(input.name)) throw new Error(`report_dependents: "${input.name}" is not a valid npm package name`);
+	if (!PACKAGE_NAME_RE.test(input.name)) throw new Error(`report_dependents: "${input.name}" is not a valid npm package name`);
 	const maxRepos = Math.min(input.maxRepos ?? DEFAULT_MAX_REPOS, HARD_MAX_REPOS);
 	const maxBytes = Math.min(input.maxFileBytes ?? DEFAULT_MAX_FILE_BYTES, HARD_MAX_FILE_BYTES);
 	const budget = new CallBudget(Math.min(input.maxApiCalls ?? DEFAULT_MAX_API_CALLS, HARD_MAX_API_CALLS));

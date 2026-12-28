@@ -25,7 +25,7 @@ import { covers } from "./compare.ts";
 import { createHash } from "node:crypto";
 import { STEP_SECONDS } from "@cldmv/lib-otp";
 import { SCRUB_DEFAULTS } from "../core/config.ts";
-import { PACKAGE_NAME_MAX } from "../core/verbs/npm-registry.ts";
+import { PACKAGE_NAME_RE, SESSION_RE, isPackageName } from "../core/verbs/scrub/names.ts";
 import { immutableTagsText } from "../core/verbs/scrub/repo-id.ts";
 import type {
 	IssueLock,
@@ -727,22 +727,7 @@ export function destructionGrown(before: DestructionSet, after: DestructionSet):
 	return grew.length > 0 || unknown.some(known);
 }
 
-/**
- * The Claude Code session name grammar (design §3c): every reserve — per-step and
- * batch — validates it. `session` is shown to the user as "self-reported"; anything
- * outside the grammar can't be told apart from another session's text.
- */
-export const SESSION_RE = /^[A-Za-z0-9._-]{1,64}$/;
-
-/**
- * npm's package-name grammar (design §3c): what the registry accepts — lowercase,
- * URL-safe, no leading dot or underscore, an optional `@scope/` prefix. The reserve's
- * `packages` must match it, or the reserve is refused.
- */
-export const PACKAGE_NAME_RE = /^(@[a-z0-9-~][a-z0-9-._~]*\/)?[a-z0-9-~][a-z0-9-._~]*$/;
-
-/** Whether `name` is a package name reserve accepts: npm's grammar and length limit. */
-export const isPackageName = (name: string): boolean => name.length <= PACKAGE_NAME_MAX && PACKAGE_NAME_RE.test(name);
+export { PACKAGE_NAME_RE, SESSION_RE, isPackageName };
 
 /** What stood on an original number: an issue of this chain, a pull request of the snapshot's list, or neither (a
  * deleted issue's number, and every other number when the snapshot has no list). */
