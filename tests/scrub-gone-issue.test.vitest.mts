@@ -67,6 +67,9 @@ const moving = (movedOut: Moved, over: Partial<ChainRecord> = {}): ChainRecord =
 /** A chain whose repo is recreated. */
 const created = (movedOut: Moved, over: Partial<ChainRecord> = {}): ChainRecord => chain({ phase: "created", movedOut, ...over });
 
+/** The shared fixture, with no batch approval yet. */
+const fixture = (chains: ChainRecord[]): ScrubState => ({ ...scrubFixture(chains), grants: [] });
+
 interface Over {
 	chain?: ChainRecord;
 	state?: Partial<Record<string, unknown>>;
@@ -83,7 +86,7 @@ const fitting = async (nodeId: string): Promise<Origin> => ({ ...listed(nodeId),
 /** Root's `resolve` against one chain. */
 function setup(over: Over = {}) {
 	const start = over.chain ?? moving({ "node-1": inHolding(4) });
-	const h = restoreHarness({ ...scrubFixture([start]), ...over.state } as ScrubState);
+	const h = restoreHarness({ ...fixture([start]), ...over.state } as ScrubState);
 	const before = JSON.stringify(h.readState());
 	const writeStore = vi.fn((path: string, next: ScrubState, expected: string) => writeScrubFile(path, next, OWNER, { expected }));
 	const out: string[] = [];
@@ -224,7 +227,7 @@ describe("resolve --gone", () => {
 
 	it("names only retire for an abort without an answer once the delete is confirmed", async () => {
 		const t = setup({ chain: created({ "node-1": inHolding(4) }, { retry: ["node-1"] }) });
-		await expect(t.gone()).rejects.toThrow(/can still arrive\. To go on, retire the chain/);
+		await expect(t.gone()).rejects.toThrow(/can still arrive — nothing was changed\. To go on, retire the chain/);
 		t.unchanged();
 	});
 
@@ -382,7 +385,7 @@ describe("what else shows a root record", () => {
 	const records = { lost: [LOST] };
 
 	it("counts them in a further session's approval text", async () => {
-		const h = restoreHarness(scrubFixture([chain({ ...(records as Partial<ChainRecord>), phase: "walked", sessions: [] })]), {
+		const h = restoreHarness(fixture([chain({ ...(records as Partial<ChainRecord>), phase: "walked", sessions: [] })]), {
 			identity: async () => ({ id: NEW_ID, fullName: REPO }),
 			destructionSet: async () => READ_SET()
 		});
@@ -401,7 +404,7 @@ describe("what else shows a root record", () => {
 	});
 
 	it("gives them in session_status", async () => {
-		const h = restoreHarness(scrubFixture([chain(records as Partial<ChainRecord>)]));
+		const h = restoreHarness(fixture([chain(records as Partial<ChainRecord>)]));
 		const out = JSON.stringify(await h.call({ action: "session_status" }));
 		expect(out).toContain("#4 written off as lost");
 	});
@@ -410,16 +413,16 @@ describe("what else shows a root record", () => {
 		const done = chain({
 			...(records as Partial<ChainRecord>),
 			phase: "actions-on",
-			snapshot: { ...chain().snapshot!, kinds: {}, orgSecretAccess: [] },
+			snapshot: { ...chain().snapshot!, kinds: {}, orgSecretAccess: { actions: [], dependabot: [], variables: [] } },
 			secretAccess: { at: AT, done: [] },
 			onboarding: { workflow: "org-onboarding.yml", repo: "example-org/tools", runId: 5, bound: true, dispatchedAt: AT }
 		});
-		const h = restoreHarness(scrubFixture([done]));
+		const h = restoreHarness(fixture([done]));
 		await expect(h.call({ action: "finish" })).resolves.toMatchObject({ phase: "finished", root: { records: [LINE] } });
 	});
 
 	it("names --gone beside retire when a rebuilt issue's original is gone and was never archived", async () => {
-		const h = restoreHarness(scrubFixture([created({ "node-1": { ...inHolding(4), resolution: "rebuilt-pending" } })]), {
+		const h = restoreHarness(fixture([created({ "node-1": { ...inHolding(4), resolution: "rebuilt-pending" } })]), {
 			issueNodeById: async () => undefined
 		});
 		Object.assign(h.service, { repoIds: () => ({ holdingId: HOLDING_ID, protectedIds: new Set<number>() }) });
