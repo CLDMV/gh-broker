@@ -97,7 +97,9 @@ describe.each([
 	["single", single],
 	["batch", batch]
 ])("a refused name in a %s npm_ack reserve", (_kind, reserve) => {
-	it("is quoted, with a line break escaped", async () => {
-		await expect(reserve(setup(), ["ok", "Bad\nName", "Other"])).rejects.toThrow('(bad: "Bad\\nName", "Other")');
+	it("is refused by its place, and not repeated", async () => {
+		const refused = reserve(setup(), ["ok", "Bad\nName", "Other"]);
+		await expect(refused).rejects.toThrow(/"packages" entry 2 must be a name/);
+		await expect(refused).rejects.not.toThrow(/Bad|Other/);
 	});
 });

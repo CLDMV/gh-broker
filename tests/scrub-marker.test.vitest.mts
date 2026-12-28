@@ -526,7 +526,7 @@ describe("failures (#384)", () => {
 			state: "behind",
 			why: expect.stringMatching(/GitHub answered 403; next try in 1 minute/)
 		});
-		const status = (await h.call({ action: "session_status", session: "sess-1", scrubToken: "tok-1" })) as {
+		const status = (await h.call({ action: "session_status" })) as {
 			marker?: { state: string; why: string };
 		};
 		expect(status.marker).toMatchObject({ state: "behind" });
@@ -756,7 +756,7 @@ describe("what the marker does around a release (#384)", () => {
 		// A later change to the state, then the broker's own check.
 		withScrub1(h, (s) => ({ ...s, chains: [chainOf("a", 11, "aborted") as never] }));
 		await sync(h);
-		await h.call({ action: "session_status", session: "sess-1", scrubToken: "tok-1" });
+		await h.call({ action: "session_status" });
 		expect(gh.puts).toEqual([]);
 		expect(gh.content).toBeUndefined();
 	});

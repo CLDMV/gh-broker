@@ -317,7 +317,8 @@ export function restoreHarness(
 			pacer
 		}
 	);
-	const call = async (args: Record<string, unknown>) => (await service.handle({ scrubToken: "tok-1", ...args }, caller)).result;
+	const call = async (args: Record<string, unknown>) =>
+		(await service.handle(args.action === "session_status" ? args : { scrubToken: "tok-1", ...args }, caller)).result;
 	const readState = (): ScrubState => readScrubFile(statePath).state;
 	const manual = (): string => {
 		try {

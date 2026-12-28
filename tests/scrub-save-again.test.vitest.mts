@@ -140,7 +140,7 @@ const remove: Row = {
 		const run = async (): Promise<unknown> => {
 			await call({ action: "reserve", kind: "delete", owner: "example-org", repo: "repo", session: "sess-1" });
 			const reservationId = h.readState().reservation!.id;
-			return call({ action: "repo_delete", reservationId, otp: "123456", owner: "example-org", repo: "repo", session: "sess-1" });
+			return call({ action: "repo_delete", reservationId, otp: "123456", session: "sess-1" });
 		};
 		return { h, run };
 	},
