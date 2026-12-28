@@ -20,14 +20,18 @@
  */
 
 import { describe, it, expect, vi, afterAll } from "vitest";
-import { harness, READ_SET, cleanHarnessDirs } from "./scrub-batch-harness.mjs";
+import { chainFixture, harness, READ_SET, cleanHarnessDirs } from "./scrub-batch-harness.mjs";
 
 afterAll(() => cleanHarnessDirs());
 
 const ARGS = { session: "sess-1", scrubToken: "tok-1" };
 
 async function listOf(step: "open" | "delete", item: Record<string, unknown>): Promise<string[]> {
-	const h = harness({ chains: [] });
+	// A delete needs a chain whose snapshot lists the pull requests.
+	const pulls = { "2": "closed", "3": "closed", "4": "closed" } as const;
+	const listed = chainFixture({ snapshot: { ...(chainFixture().snapshot as object), pulls } });
+	const h = harness({ chains: step === "delete" ? [listed] : [] });
+	h.github.pullStates = vi.fn(async () => pulls);
 	(h.github.destructionSet as ReturnType<typeof vi.fn>).mockResolvedValue(READ_SET({ pullRequests: 3, releases: 2 }));
 	const result = (await h.call({
 		action: "reserve",
@@ -50,7 +54,7 @@ describe("the batch reserve's repo lines (#348)", () => {
 
 	it("matches what a delete line shows for the same repo", async () => {
 		const [open] = await listOf("open", { budgets: { transfersOut: 5 } });
-		const [del] = await listOf("delete", {});
+		const [del] = await listOf("delete", { pulls: { saved: 3 } });
 		const counts = (line: string): string =>
 			line.slice(line.indexOf("Lost if the repo is deleted"), line.indexOf(";", line.indexOf("Lost")));
 		expect(counts(open!)).toBe(counts(del!));
