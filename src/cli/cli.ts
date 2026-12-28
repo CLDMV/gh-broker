@@ -65,7 +65,8 @@ Commands:
   scrub waive <chain> <kind> <item> --reason <text>
                              waive a restore item or an org secret grant the broker recorded as failed
   scrub lock-clear <scrubId> clear a holding lock a dead scrub left behind (refused while holding has issues)
-  scrub retire <chain>       abandon a scrub cycle: the chain goes to aborted, the guard lifts
+  scrub retire <chain> [--strand <n>]
+                             abandon a scrub cycle: the chain goes to aborted, the guard lifts
   scrub show-archive <chain> print the chain's issue archive
   scrub show-snapshot <chain>
                              print the chain's settings snapshot, variable values and webhook URLs included

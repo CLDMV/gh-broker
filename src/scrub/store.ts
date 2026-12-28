@@ -48,6 +48,7 @@ import {
 	type ScrubRecord,
 	type ScrubState
 } from "./types.ts";
+import { issuesInHolding, strandedChain } from "./reservations.ts";
 import { errnoCode, errMessage, isChainArchive } from "./narrow.ts";
 import { heldText, requireLock, withLock, type LockHandle, type LockResult } from "../lock.ts";
 
@@ -63,8 +64,9 @@ export const SCRUB_RETENTION_MS = 30 * 24 * 60 * 60 * 1000;
  */
 function keptUntil(c: ChainRecord): number {
 	const stamp = c.phase === "finished" ? c.finishedAt : c.phase === "aborted" ? c.abortedAt : null;
-	const holdsIssues = c.phase === "aborted" && Object.values(c.movedOut).some((m) => m.resolution === "in-holding");
-	const at = stamp === null || holdsIssues ? NaN : Date.parse(stamp);
+	// Kept for good: issues still in holding are on record nowhere else, and a stranded chain's snapshot is the only copy of the settings.
+	const kept = (c.phase === "aborted" && issuesInHolding(c).length > 0) || strandedChain(c);
+	const at = stamp === null || kept ? NaN : Date.parse(stamp);
 	return Number.isFinite(at) ? at + SCRUB_RETENTION_MS : Infinity;
 }
 

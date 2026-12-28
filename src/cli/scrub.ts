@@ -28,6 +28,7 @@ import { SCRUB_DEFAULTS } from "../core/config.ts";
 import { fileSignature, StateBusy, writeFileAtomic, type AtomicWriteIo } from "./otp.ts";
 import { appendManualLine, manualEntry } from "../append-owned.ts";
 import { cleanHaltText, escapeText, sentence } from "../escape-text.ts";
+import { shellQuote } from "../shell-quote.ts";
 import { readdirSync } from "node:fs";
 import {
 	archiveFileName,
@@ -46,7 +47,7 @@ export { appendManualLine };
 import { scrubStatePath } from "../scrub/paths.ts";
 import { dirname, join } from "node:path";
 import { isDeepStrictEqual } from "node:util";
-import { chainOver, closeOpenSessions, endChain, endGrants } from "../scrub/reservations.ts";
+import { chainOver, closeOpenSessions, endChain, endGrants, issuesInHolding } from "../scrub/reservations.ts";
 import { phaseStep, type ArchiveIdentity } from "../scrub/types.ts";
 import type { HoldingMarker } from "../core/verbs/scrub/holding-lock.ts";
 import { errMessage, errnoCode, errStatus, isChainArchive } from "../scrub/narrow.ts";
@@ -56,7 +57,9 @@ import {
 	requireReadableKinds,
 	restartRefusal,
 	restartedRecreate,
+	settingsLeft,
 	staysUndone,
+	unsettledAccess,
 	waived,
 	waiveRefusal
 } from "../scrub/service.ts";
@@ -110,9 +113,9 @@ const COMMAND_FORMS: Record<string, { words: number; values: string[]; switches:
 	},
 	retire: {
 		words: 1,
-		values: [],
+		values: ["--strand"],
 		switches: [],
-		usage: "retire <chain>",
+		usage: "retire <chain> [--strand <n>]",
 		summary: "Abandon a scrub cycle: the chain goes to aborted, the guard lifts."
 	},
 	"show-archive": { words: 1, values: [], switches: [], usage: "show-archive <chain>", summary: "Print the chain's issue archive." },
@@ -582,10 +585,53 @@ export async function lockClearCommand(rest: string[], config: ConfigLayer, d: S
 	return 0;
 }
 
-/** `sudo gh-broker scrub retire <chain>`: abandon a scrub cycle — the chain goes to
- * aborted, the guard lifts, and the holding issues stay for a later cycle. */
+/** Where a transfer back of `original` that landed elsewhere put it: its standing `shift` halt says. */
+function landedBack(chain: ChainRecord, original: number): number | undefined {
+	return haltsOf(chain).find((h) => h.kind === "shift" && h.intent === "transfer-back" && h.originalNumber === original)?.landed;
+}
+
+/** What retiring `chain` leaves undone, one line each: the issues by where they are, then the settings and the access to
+ * organization secrets and variables. */
+function leftBehind(chain: ChainRecord): string[] {
+	const name = chain.oldName;
+	const claimed = (intent: string, original: number): boolean =>
+		chain.claim?.intent === intent && chain.claim.number - chain.offset === original;
+	const places = new Map<string, string[]>();
+	for (const [key, m] of issuesInHolding(chain).sort(([, x], [, y]) => x.originalNumber - y.originalNumber)) {
+		const landed = landedBack(chain, m.originalNumber);
+		const where = key.startsWith("pending:")
+			? `Sent to the holding repo with no recorded outcome, so there or still in ${name}`
+			: m.resolution === "rebuilt-pending"
+				? `Rebuilt in ${name}, with the original still in the holding repo`
+				: landed !== undefined
+					? `Already back in ${name}, on another number`
+					: claimed("transfer-back", m.originalNumber)
+						? "In the holding repo or already in the recreated repo, as a transfer back got no answer"
+						: claimed("rebuild", m.originalNumber)
+							? "In the holding repo, and a rebuilt copy may exist, as a rebuild got no answer"
+							: "Recorded as in the holding repo, and nothing will move them back";
+		const issue = `#${m.originalNumber}${landed === undefined ? "" : ` (landed on #${landed})`}`;
+		places.set(where, [...(places.get(where) ?? []), issue]);
+	}
+	const lines = [...places].map(([where, issues]) => `${where} (${issues.length}): ${issues.join(" ")}`);
+	if (chain.delete.attempted === null) return lines;
+	try {
+		lines.push(`Settings not restored or waived: ${settingsLeft(chain)}.`);
+	} catch (err) {
+		lines.push(`The settings can't be counted (${errMessage(err)}), so check every one.`);
+	}
+	const access = unsettledAccess(chain);
+	if (access.length > 0) lines.push(`Access to organization secrets and variables not restored or waived: ${access.join(", ")}.`);
+	return lines;
+}
+
+/** `sudo gh-broker scrub retire <chain> [--strand <n>]`: abandon a scrub cycle — the chain goes to aborted and the guard
+ * lifts. With issues in holding, or after a delete was sent, it takes `--strand` with the number of issues left behind:
+ * nothing is deleted, but nothing moves them back either. */
 function retire(rest: string[], config: ConfigLayer, d: ScrubDeps): number {
-	const chainName = parseArgs("retire", rest).words[0];
+	const args = parseArgs("retire", rest);
+	const chainName = args.words[0];
+	const given = args.values["--strand"];
 	if (!chainName) throw new Error("name the chain: sudo gh-broker scrub retire <chain>");
 	const path = scrubStatePath(config);
 	const seen = fileSignature(path);
@@ -598,22 +644,46 @@ function retire(rest: string[], config: ConfigLayer, d: ScrubDeps): number {
 	if (live.length === 0) throw new Error(`no unfinished chain at ${chainName} in the scrub store (a finished or aborted chain is history)`);
 	if (live.length > 1) throw new Error(`${live.length} unfinished chains at ${chainName} — name them apart or retire one first`);
 	const { scrub, chain } = live[0]!;
-	const retired = {
-		...endChain(chain, "aborted", reading.state, d.now()),
-		claim: null
-	};
-	const chains = scrub.chains.map((c) => (c === chain ? retired : c)); // by identity
+	const count = issuesInHolding(chain).length;
+	const strands = count > 0 || chain.delete.attempted !== null;
+	const left = strands ? leftBehind(chain) : [];
+	const command = `sudo gh-broker scrub retire ${shellQuote(chain.oldName)}`;
+	if (!strands && given !== undefined && given !== "0")
+		throw new Error(`retiring ${chain.oldName} leaves nothing behind: run ${command} without --strand. Nothing was changed.`);
+	if (strands && given !== String(count)) {
+		const what =
+			chain.delete.confirmed !== null
+				? `The original of ${chain.oldName} is deleted. Retiring now`
+				: chain.delete.attempted !== null
+					? `The delete of ${chain.oldName} was sent and GitHub didn't confirm it. Retiring now`
+					: `Retiring ${chain.oldName} now`;
+		d.error(`${what} leaves this undone:`);
+		for (const line of left) d.error(`- ${line}`);
+		if (count > 0) d.error("No other scrub can start until the holding repo is empty.");
+		const wrong = given === undefined ? "" : `Nothing was changed: ${given} is not the recorded number. `;
+		d.error(`${wrong}To retire anyway: ${command} --strand ${count}`);
+		return 1;
+	}
+	const ended = endChain(chain, "aborted", reading.state, d.now());
+	const next = { ...ended, claim: null, ...(strands ? { stranded: { at: String(ended.abortedAt), count } } : {}) };
+	const chains = scrub.chains.map((c) => (c === chain ? next : c)); // by identity
+	const retired = `${chain.oldName}: the chain was retired by root — phase aborted`;
 	saveWithLine(
 		d,
 		config,
 		path,
 		{ ...reading.state, scrubs: { ...reading.state.scrubs, [scrub.scrubId]: { ...scrub, chains } } },
 		seen,
-		`${chain.oldName}: the chain was retired by root — phase aborted, the holding issues stay for a later cycle`
+		strands ? [`${retired}, left behind for good:`, ...left.map((line) => `${chain.oldName}: ${line}`)] : retired
 	);
-	d.log(`retired ${chainName}: phase aborted. The holding issues stay; a later cycle starts with a fresh open.`);
-	const archive = archiveNotice(retired);
-	if (archive) d.log(archive.text);
+	if (!strands) {
+		d.log(`retired ${chainName}: phase aborted. A later cycle starts with a fresh open.`);
+		const archive = archiveNotice(next);
+		if (archive) d.log(archive.text);
+		return 0;
+	}
+	d.log(`retired ${chainName}: phase aborted. Left behind for good:`);
+	for (const line of left) d.log(`- ${line}`);
 	return 0;
 }
 

@@ -1736,7 +1736,7 @@ describe("the root commands", () => {
 		const h = harness(scrubFixture([chain()]));
 		const code = await scrubCommand(
 			"retire",
-			["example-org/repo"],
+			["example-org/repo", "--strand", "0"],
 			{ otp: { statePath: join(h.dir, "otp.json") } } as never,
 			scrubCommandIo(h)
 		);
