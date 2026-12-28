@@ -3,6 +3,7 @@
  * of both and the titles of each rename. It knows no list, state or earlier result.
  */
 
+import { tokenRefused } from "../core/verbs/scrub/token-refused.ts";
 import type { Octokit } from "@octokit/core";
 import {
 	answerStatus,
@@ -241,7 +242,7 @@ class Reader {
 			if (status === undefined) throw new TooHeavy("GitHub gave no answer", true);
 			if (status >= 500) throw new TooHeavy(`GitHub answered ${status}`, true);
 			// A rate limit, or a refusal that the next request would meet too.
-			throw new Stopped(`GitHub answered ${status}`);
+			throw new Stopped(tokenRefused(err, "scrub") ?? `GitHub answered ${status}`);
 		}
 		if (!envelope) throw new TooHeavy("GitHub's answer was empty", true);
 		const errors = envelope.errors ?? [];

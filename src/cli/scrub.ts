@@ -207,6 +207,14 @@ const COMMAND_FORMS: Record<
 		quiet: true,
 		usage: "hand-over <scrub id or repo> --agent <user> --key <sha256>",
 		summary: "Give a scrub to another agent user and another key, of which only the hash is passed."
+	},
+	renew: {
+		words: 1,
+		values: [],
+		switches: [],
+		quiet: true,
+		usage: "renew [packages]",
+		summary: "Put a new token in place of scrub's own, or of the one it reads packages with. The token is pasted when asked."
 	}
 };
 
@@ -1882,19 +1890,27 @@ function callRunning(path: string): { running: string } | { unread: unknown } | 
 	}
 }
 
-/** A running call's answer would find another state than the one it started on, so there must be none, and that must
- * be known. */
-function requireNoRunningCall(path: string): void {
+/** The words for a call that is running, or may be, with what to do; undefined when none is. */
+export function runningCallProblem(path: string): { why: string; next: string; cause?: unknown } | undefined {
 	const call = callRunning(path);
-	if (!call) return;
+	if (!call) return undefined;
 	if ("unread" in call)
-		throw new Error(
-			`the marks of running calls can't be read (${errMessage(call.unread)}). Restart the broker, then run this again; if that doesn't help, remove what is at that path. Nothing was changed.`,
-			{ cause: call.unread }
-		);
-	throw new Error(
-		`a call of the broker is running (${call.running}). Run this again when it is done; if it hangs, restart the broker. Nothing was changed.`
-	);
+		return {
+			why: `the marks of running calls can't be read (${errMessage(call.unread)})`,
+			next: "Restart the broker, then run this again; if that doesn't help, remove what is at that path.",
+			cause: call.unread
+		};
+	return {
+		why: `a call of the broker is running (${call.running})`,
+		next: "Run this again when it is done; if it hangs, restart the broker."
+	};
+}
+
+/** A running call's answer would find another state than the one it started on, or go on with an old key or token, so
+ * there must be none, and that must be known. */
+export function requireNoRunningCall(path: string): void {
+	const problem = runningCallProblem(path);
+	if (problem) throw new Error(`${problem.why}. ${problem.next} Nothing was changed.`, { cause: problem.cause });
 }
 
 function chainQuestion(state: ScrubState, chain: ChainRecord, now: number): string {

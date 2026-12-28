@@ -29,6 +29,7 @@
  * an unknown field is refused before any code is asked for.
  */
 
+import { tokenRefused } from "./token-refused.ts";
 import type { Octokit } from "@octokit/core";
 import { escapeText } from "../../escape-text.ts";
 import {
@@ -265,7 +266,9 @@ async function readStops(
 		if (format === "sha1" || format === "sha256") return { stops: { archived, format, immutable } };
 		return { gap: `The object format of ${name} is not one scrub knows` };
 	} catch (err) {
-		return { gap: `The object format of ${name} could not be read (${answerStatus(err) ?? escapeText(errMessage(err))})` };
+		return {
+			gap: `The object format of ${name} could not be read (${tokenRefused(err, "scrub") ?? answerStatus(err) ?? escapeText(errMessage(err))})`
+		};
 	}
 }
 

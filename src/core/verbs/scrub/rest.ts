@@ -406,9 +406,13 @@ export async function collectList<R extends keyof Endpoints>(
 	return read.rows;
 }
 
-/** A response header, in either spelling, off the error or off its response. */
-function headerOf(err: unknown, name: string, spelled: string): unknown {
-	const raw = (isRecord(err) && isRecord(err.response) ? err.response.headers : undefined) ?? (isRecord(err) ? err.headers : undefined);
+/** The response headers, off the error or off its response. */
+export const headersOf = (err: unknown): unknown =>
+	(isRecord(err) && isRecord(err.response) ? err.response.headers : undefined) ?? (isRecord(err) ? err.headers : undefined);
+
+/** A response header, in either spelling. */
+export function headerOf(err: unknown, name: string, spelled: string): unknown {
+	const raw = headersOf(err);
 	const headers = isRecord(raw) ? raw : {};
 	return headers[name] ?? headers[spelled];
 }

@@ -29,6 +29,7 @@
  * unavailable with the reason instead of taking the daemon down.
  */
 
+import { tail } from "../core/verbs/scrub/token-refused.ts";
 import type { Config, SecretStore } from "../types.ts";
 import { base32Decode } from "../otp/totp.ts";
 import { SCRUB_DEFAULTS } from "../core/config.ts";
@@ -38,6 +39,7 @@ import { scrubStatePath } from "./paths.ts";
 import type { ScrubGithub } from "./github.ts";
 import { endGrants, scrubLimits } from "./reservations.ts";
 import { errMessage } from "./narrow.ts";
+import type { TokenEnds } from "./token-end.ts";
 
 /**
  * The id seam (design #291 §7): a full name ("owner/repo") to its numeric repo id, or
@@ -152,6 +154,8 @@ export async function createScrub(
 		resolveLogin?: RepoLoginResolver;
 		/** The GitHub calls' timeout (design #291 §4, PC): the create attempt's window bound. */
 		timeoutMs?: number;
+		/** What the clients of the two tokens have heard about their ends. */
+		tokenEnds?: TokenEnds;
 	} = {}
 ): Promise<ScrubWiring> {
 	const idle = {
@@ -230,6 +234,7 @@ export async function createScrub(
 			holdingRepo: config.scrub.holdingRepo,
 			dispatch: config.scrub.dispatch,
 			createTimeoutMs: deps.timeoutMs,
+			tokenEnds: deps.tokenEnds,
 			settleStart
 		}
 	);
@@ -270,11 +275,13 @@ export async function createScrub(
 					}
 				})()
 			]);
+			// A token that ran out is told apart from a wrong name: the reason below then says how to renew it.
+			const renew = tail(" ", deps.tokenEnds?.refused);
 			const unresolved = repos.filter((r) => r.id === undefined).map((r) => r.name);
 			if (unresolved.length > 0) {
-				state = `these protected/holding repos could not be resolved to repo ids: ${unresolved.join(", ")} — check the names and the scrub credential's access; ${TRIED_AGAIN}`;
+				state = `these protected/holding repos could not be resolved to repo ids: ${unresolved.join(", ")} — check the names and the scrub credential's access; ${TRIED_AGAIN}${renew}`;
 			} else if (typeof login !== "string" || !login) {
-				state = `the scrub credential's GitHub login could not be resolved — the marker adoption needs it; check the credential's access; ${TRIED_AGAIN}`;
+				state = `the scrub credential's GitHub login could not be resolved — the marker adoption needs it; check the credential's access; ${TRIED_AGAIN}${renew}`;
 			} else {
 				// The protected set is every repo of scrubRepoNames, by id: the config's list and the holding repo. The ids
 				// resolved above, so the guards here cannot trip (fail closed if they do).

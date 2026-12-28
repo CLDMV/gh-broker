@@ -18,6 +18,7 @@
  * the same ones. Nothing here saves.
  */
 
+import { tail, tokenRefused } from "../core/verbs/scrub/token-refused.ts";
 import { scrubWords } from "../escape-text.ts";
 import { shellQuote } from "../shell-quote.ts";
 import { errMessage } from "./narrow.ts";
@@ -82,7 +83,7 @@ export function waiveRefusal(
 		return `${what} needs ROOT to waive: switching Actions back off failed. Switch it off at ${actionsSettings(chain.oldName)}, then ${run}`;
 	if (kind !== "secret_access" && seen.kind === undefined && (seen.status === 404 || seen.status === 422)) return undefined;
 	const why = seen.kind === "read" ? unreadWhy(kind) : seen.kind === "mapping" ? "a mapping failure" : "recorded failure";
-	return `${what} needs ROOT to waive (${why}: status ${seen.status}) — ${run}`;
+	return `${what} needs ROOT to waive (${why}: status ${seen.status}) — ${run}${tail(". When it failed, ", tokenRefused(seen, "scrub"))}`;
 }
 
 /** Why `actions` may not be waived now, or undefined. Both waives ask GitHub first: a call that timed out may have
