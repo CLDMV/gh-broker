@@ -29,8 +29,9 @@ import { FakeGitHub } from "./helpers/fake-github.mts";
  * lets it go, and sends a second one. It answers "ok", or why the second request failed.
  *
  * It is held inside an I/O callback and sends from there, as a daemon does that is busy while it
- * handles a call. The end of the connection is then not read before the request is written, also
- * by a client that lets the event loop read once more before it reuses a connection.
+ * handles a call. On Node 24.24.0 the end of the connection is then not read before the request is
+ * written, and a server that closes idle connections fails this row with "other side closed".
+ * Node 26.15.1 passes it with such a server too.
  */
 const CLIENT = `
 const { stat } = require("node:fs");
