@@ -85,7 +85,7 @@ import { effectiveNow, markerHashOf, phaseStep, type ArchiveIdentity } from "../
 import { heldBy } from "../scrub/lock-check.ts";
 import { handOver, lastTime } from "../scrub/hand-over.ts";
 import { sessionView } from "../scrub/status.ts";
-import { tickSwitch } from "../scrub/switches.ts";
+import { noteListed, tickSwitch } from "../scrub/switches.ts";
 import { registeredAgents, versionWarning, type Group } from "./agents.ts";
 import type { HoldingMarker } from "../core/verbs/scrub/holding-lock.ts";
 import { errMessage, errnoCode, errStatus, isChainArchive } from "../scrub/narrow.ts";
@@ -1378,7 +1378,7 @@ async function retire(rest: string[], config: ConfigLayer, d: ScrubDeps): Promis
 		d.error(`${wrong}To retire anyway: ${command} --strand ${count}`);
 		return 1;
 	}
-	const ended = endChain(chain, "aborted", read.state, d.now());
+	const ended = endChain(noteListed(scrubStatePath(config), scrub.scrubId, chain), "aborted", read.state, d.now());
 	const next = { ...ended, claim: null, ...(strands ? { stranded: { at: String(ended.abortedAt), count } } : {}) };
 	const retired = `${chain.oldName}: the chain was retired by root — phase aborted`;
 	saveChain(

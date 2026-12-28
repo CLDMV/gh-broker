@@ -627,7 +627,7 @@ export type ScrubReservation = ReservationCommon &
 				npm?: { note: string };
 				pulls?: PullsWord;
 				destructionSet: DestructionSet;
-				/** What the chain held, with what this reserve was told; saved with the send. */
+				/** What the chain held, with what this reserve was told; saved where the code is used. */
 				switches?: SwitchAnswers;
 		  }
 		| { kind: "npm_ack"; packages: string[]; destructionSet: DestructionSet }
@@ -1052,7 +1052,11 @@ const isChainSwitches = (v: unknown): v is ChainSwitches =>
 	isStringMap(v.unused) &&
 	(v.listed === undefined || isTexts(v.listed));
 const isSwitchAnswers = (v: unknown): v is SwitchAnswers =>
-	isObject(v) && isChainSwitches(v) && isTexts(v.said) && (v.owner === undefined || isCount(v.owner));
+	isObject(v) &&
+	isChainSwitches(v) &&
+	isTexts(v.said) &&
+	(v.kept === undefined || isTexts(v.kept)) &&
+	(v.owner === undefined || isCount(v.owner));
 const isOwnerSwitches = (v: unknown): v is OwnerSwitches =>
 	isObject(v) &&
 	Object.values(v).every(

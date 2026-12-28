@@ -156,11 +156,13 @@ import type { TokenEnds } from "./token-end.ts";
 import { answerStatus } from "../core/verbs/scrub/rest.ts";
 import { answersArg, entriesOf, switchFault, type Answers, type AskedRepo } from "../core/verbs/scrub/switches.ts";
 import {
+	keepAnswers,
 	keptChain,
 	hiddenValues,
 	keptOwners,
 	listedNames,
-	putBack,
+	noteListed,
+	putBack as putBackList,
 	putText,
 	resolveSwitches,
 	SWITCH_TITLE,
@@ -171,8 +173,7 @@ import {
 	tickSwitch,
 	toldNames,
 	type About,
-	type ChainSwitches,
-	type SwitchAnswers
+	type ChainSwitches
 } from "./switches.ts";
 import { batchList, comesBack, handLines, listBlocks, type Sources } from "./inventory.ts";
 import { actionsOnRefusal, unreadWhy, waived, waiveRefusal, waiveWords, type RepoPrivacy } from "./settle.ts";
@@ -3456,15 +3457,11 @@ export class ScrubService implements ScrubVerbs {
 					agent: caller.user,
 					items: r2.items.map((p) => ({ ...p, status: "ready" as const }))
 				};
-				const told = r2.items.flatMap((p) => (p.switches ? [p.switches] : []));
-				const owners = told.length > 0 ? keptOwners(state.switches ?? {}, told, iso(now)) : state.switches;
 				try {
 					this.store.write({
-						...state,
-						...(owners ? { switches: owners } : {}),
+						...keepAnswers({ ...state, scrubs }, r2.scrubId, r2.items, iso(now)),
 						reservation: null,
 						cooldownUntilMs: now + this.limits.cooldownSeconds * 1000,
-						scrubs,
 						grants: [...state.grants, grant]
 					});
 				} catch (err) {
@@ -4345,8 +4342,6 @@ export class ScrubService implements ScrubVerbs {
 		saw: string | null;
 		context: ScrubAudit;
 		otpAudit?: OtpAudit;
-		/** What the approval said about the settings: saved on the chain with `attempted`. */
-		switches?: SwitchAnswers;
 		/** A single delete: the reservation that has to still be its own. */
 		reservationId?: string;
 		/** A draw: the grant that has to be live. */
@@ -4488,8 +4483,6 @@ export class ScrubService implements ScrubVerbs {
 			try {
 				this.store.write({
 					...state,
-					// A batch's answers about an owner were saved at its approve.
-					...(single && a.switches ? { switches: keptOwners(state.switches ?? {}, [a.switches], attempted) } : {}),
 					scrubs: {
 						...state.scrubs,
 						[a.start.scrub.scrubId]: {
@@ -4499,7 +4492,6 @@ export class ScrubService implements ScrubVerbs {
 									? {
 											...c,
 											...(c.snapshot ? { snapshot: { ...c.snapshot, pulls: { ...c.snapshot.pulls, ...a.pulls } } } : {}),
-											...(a.switches ? { switches: keptChain(a.switches) } : {}),
 											delete: { attempted, confirmed: c.delete.confirmed, retries },
 											deleteSent: [...(c.deleteSent ?? []), attempted]
 										}
@@ -4670,7 +4662,6 @@ export class ScrubService implements ScrubVerbs {
 			context,
 			grantId: grant.grantId,
 			ownerType: chain.ownerType,
-			switches: item.switches,
 			approved: item.destructionSet
 		});
 	}
@@ -8344,8 +8335,8 @@ export class ScrubService implements ScrubVerbs {
 		const run = { cancelled: false };
 		try {
 			const approved = await this.voidIfUnsaved(r.id, () =>
-				this.store.run(() =>
-					this.useApproval({
+				this.store.run(() => {
+					const used = this.useApproval({
 						reservationId: r.id,
 						kind: "delete",
 						wrongKind: "not a delete one — a delete code never opens or acks",
@@ -8378,8 +8369,21 @@ export class ScrubService implements ScrubVerbs {
 							const notSaid = saidWhy(r2, chain2);
 							if (notSaid) refuseHere(notSaid);
 						}
-					})
-				)
+					});
+					// What was said with this delete is saved where its code is used: a later refusal keeps it.
+					if (used.reservation.kind === "delete") {
+						const said = [{ id: r.repoId, switches: used.reservation.switches }];
+						try {
+							this.store.write(keepAnswers(used.state, scrub.scrubId, said, iso(this.effectiveNow(used.state))));
+						} catch (err) {
+							throw new ScrubRefusal(
+								`the answers about the settings could not be saved (${errMessage(err)}). The code was used; nothing was deleted. Reserve again.`,
+								{ scrub: context, otp: used.otpAudit }
+							);
+						}
+					}
+					return used;
+				})
 			);
 			const otpAudit = approved.otpAudit;
 			return await this.sendDelete({
@@ -8395,7 +8399,6 @@ export class ScrubService implements ScrubVerbs {
 				otpAudit,
 				reservationId: r.id,
 				ownerType: chain.ownerType,
-				switches: r.kind === "delete" ? r.switches : undefined,
 				approved: r.destructionSet
 			});
 		} finally {
@@ -8891,8 +8894,10 @@ export class ScrubService implements ScrubVerbs {
 				},
 				nextNumber: 1
 			};
+			// Once: a retry proves the same repo again, and the list is in the file already.
 			const hidden = hiddenValues(this.store.path, scope2.scrub.scrubId, created);
-			for (const { line, value } of putBack(created, hidden)) this.manualLine(scope2.scrub.scrubId, created.oldName, line, false, value);
+			const list = scope2.chain.create.confirmed === null ? putBackList(created, hidden) : [];
+			for (const { line, value } of list) this.manualLine(scope2.scrub.scrubId, created.oldName, line, false, value);
 			this.writeChain(state, scope2.scrub.scrubId, created);
 		});
 		// M3 (round 5): the budget is checked BEFORE any write — a retry whose session
@@ -10676,11 +10681,12 @@ export class ScrubService implements ScrubVerbs {
 		});
 		return {
 			result: {
+				// What is still to do by hand stands first.
+				...(toPutBack.length > 0 ? { putBack: toPutBack } : {}),
+				settings: line,
 				...(search ? { search: { hits: search.hits, unreadable: search.unreadable } } : {}),
 				finished: chain.oldName,
 				phase: "finished",
-				settings: line,
-				...(toPutBack.length > 0 ? { putBack: toPutBack } : {}),
 				...(archive ? { archive: { until: archive.until } } : {}),
 				...rootShown(chain),
 				...(locks.relocked === undefined ? {} : { relocked: locks.relocked })
@@ -10692,9 +10698,8 @@ export class ScrubService implements ScrubVerbs {
 	/** At finish: the chain with the listed names noted, while the list's file is still there, and the list to show. */
 	private closingSwitches(scrubId: string, chain: ChainRecord): { chain: ChainRecord; lines: string[] } {
 		const hidden = hiddenValues(this.store.path, scrubId, chain);
-		const listed = chain.switches && listedNames(this.store.path, scrubId, chain, chain.switches.used);
-		const noted = chain.switches && listed ? { ...chain, switches: { ...chain.switches, listed } } : chain;
-		return { chain: noted, lines: putText(putBack(noted, hidden)) };
+		const noted = noteListed(this.store.path, scrubId, chain);
+		return { chain: noted, lines: putText(putBackList(noted, hidden)) };
 	}
 
 	/** `switch_done`: a tick on the agent's own chain of the repo, finished or not. It needs no code. */
