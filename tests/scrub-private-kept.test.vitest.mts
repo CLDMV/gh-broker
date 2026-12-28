@@ -1,0 +1,333 @@
+/**
+ *
+ *	@Project: @cldmv/gh-broker
+ *	@Filename: tests/scrub-private-kept.test.vitest.mts
+ *	@Date: 2026-12-28T00:00:00-08:00 (1798444800)
+ *	@Author: Nate Corcoran <CLDMV>
+ *	@Email: <Shinrai@users.noreply.github.com>
+ *	-----
+ *	@Last modified by: Nate Corcoran <CLDMV> (Shinrai@users.noreply.github.com)
+ *	@Last modified time: 2026-12-28T00:00:00-08:00 (1798444800)
+ *	-----
+ *	@Copyright: Copyright (c) 2013-2026 Catalyzed Motivation Inc. All rights reserved.
+ *
+ */
+
+/** After the switch to private, the broker tells its own change from somebody else's and keeps what a private repo no longer shows. */
+
+import { describe, it, expect, vi, afterAll } from "vitest";
+import { renameSync } from "node:fs";
+import { join } from "node:path";
+import { chainFixture, cleanHarnessDirs, harness, iso, READ_SET, T0 } from "./scrub-batch-harness.mts";
+import { NO_SETTINGS } from "./helpers/scrub-settings.mts";
+import { scrubCommand, writeScrubFile } from "../src/cli/scrub.ts";
+import { archiveNotice, readScrubFile } from "../src/scrub/store.ts";
+
+afterAll(cleanHarnessDirs);
+
+const REPO = "example-org/repo";
+const PAGES = "pages.site";
+const SETS = "rules.rulesets";
+const RULES = "rules.branch-protection";
+const FORKING = "repo.forking";
+const ARGS = { session: "sess-1", scrubToken: "tok-1" };
+const ASKED = { approved: iso(T0), asked: iso(T0 - 60_000), at: iso(T0 - 59_000) };
+const UNASKED = { approved: iso(T0) };
+const CHANGED = "Changed when the repo became private (read ";
+const UNREAD_YET = "what the switch to private changed in the settings hasn't been read yet";
+const MADE = "The scrub made this repo private on ";
+const UNCONFIRMED = "GitHub never confirmed it.";
+
+const site = (cname: string) => ({ value: { cname, public: true } });
+const NO_SITE = { value: null };
+const sets = (...names: string[]) => ({ value: names.map((name) => ({ name })) });
+const UNREAD = { unread: { why: "forbidden", text: "GitHub refused" }, needs: "Administration" };
+const rules = (...patterns: string[]) => ({ value: patterns.map((pattern) => ({ pattern })) });
+
+/** What the public repo held, and what the same repo answers once it is private. */
+const PUBLIC = { ...NO_SETTINGS, [PAGES]: site("docs.example.com"), [SETS]: sets("a", "b"), [RULES]: rules("main") };
+const PRIVATE = { ...NO_SETTINGS, [PAGES]: NO_SITE, [SETS]: UNREAD, [RULES]: rules() };
+const SWITCHED = { at: iso(T0), settings: { [PAGES]: NO_SITE, [SETS]: UNREAD, [RULES]: rules() } };
+
+const snapshot = (settings: unknown = PUBLIC, over: Record<string, unknown> = {}) => ({
+	takenAt: iso(T0),
+	format: 1,
+	kinds: { labels: [] },
+	issueState: {},
+	settings,
+	orgSecretAccess: { actions: [], dependabot: [], variables: [] },
+	...over
+});
+const BUDGETS = { transfersOut: 5, snapshot: 3 };
+const session = { openedAt: iso(T0), expiresAt: iso(T0 + 4_965_000), declared: BUDGETS, remaining: BUDGETS, globalShare: 500 };
+/** A chain whose issues are out, or one that has none, with its delete still to come. */
+const moved = (over: Record<string, unknown> = {}) =>
+	chainFixture({ movedOut: {}, sessions: [session], private: ASKED, snapshot: snapshot(PUBLIC, { switched: SWITCHED }), ...over });
+const early = (over: Record<string, unknown> = {}) => moved({ phase: "snapshotted", snapshot: snapshot(), ...over });
+
+type Live = { private?: boolean };
+function world(chains: Array<Record<string, unknown>> = [], live: Live = { private: true }, grants: Array<Record<string, unknown>> = []) {
+	const h = harness({ chains, grants });
+	const now: Live = { ...live };
+	const identity = vi.fn(async (name: string) =>
+		name === REPO ? { id: 11, fullName: name, ownerType: "Organization", ...now } : undefined
+	);
+	const makePrivate = vi.fn(async (): Promise<void> => {
+		now.private = true;
+	});
+	const readSettings = vi.fn(async (): Promise<any> => PRIVATE);
+	const readSnapshot = vi.fn(async (): Promise<any> => snapshot());
+	const allIssues = vi.fn(async () => ({ count: 0, lowest: undefined as number | undefined }));
+	const destructionSet = vi.fn(async (): Promise<any> => READ_SET());
+	Object.assign(h.github, {
+		identity,
+		makePrivate,
+		readSettings,
+		readSnapshot,
+		allIssues,
+		destructionSet,
+		readProtection: vi.fn(async () => rules("main")),
+		mayChangeVisibility: vi.fn(async () => true)
+	});
+	const chains_ = (): any[] => (h.readState().scrubs["scrub-1"] as any).chains;
+	const chain = (): any => chains_().at(-1);
+	const act = (action: string, over: Record<string, unknown> = {}): Promise<any> => h.call({ action, ...ARGS, ...over });
+	const reserve = (over: Record<string, unknown> = {}): Promise<any> =>
+		act("reserve", { kind: "delete", owner: "example-org", repo: "repo", ...over });
+	const open = async (over: Record<string, unknown> = {}): Promise<any> => {
+		await act("reserve", { kind: "open", owner: "example-org", repo: "repo", scrubId: "scrub-1", budgets: BUDGETS, ...over });
+		return act("session_open", { reservationId: h.readState().reservation!.id, otp: "123456" });
+	};
+	return {
+		h,
+		live: now,
+		identity,
+		makePrivate,
+		readSettings,
+		readSnapshot,
+		allIssues,
+		destructionSet,
+		chain,
+		chains: chains_,
+		act,
+		reserve,
+		open
+	};
+}
+
+/** The refusal's text; empty when the call didn't refuse. */
+const refusal = (call: Promise<unknown>): Promise<string> =>
+	call.then(
+		() => "",
+		(err: unknown) => (err as Error).message
+	);
+const shown = (call: Promise<unknown>): Promise<string> =>
+	call.then(
+		(out) => JSON.stringify(out),
+		(err: unknown) => `refused: ${(err as Error).message}`
+	);
+
+/** Rewrites the saved state. */
+const edit = (h: { readState: () => unknown; statePath: string }, change: (state: any) => void): void => {
+	const state: any = structuredClone(h.readState());
+	change(state);
+	writeScrubFile(h.statePath, state, { uid: process.getuid?.() ?? 0, gid: process.getgid?.() ?? 0 });
+};
+
+describe("the delete after a switch", () => {
+	it("goes on over what the switch changed, and prints it", async () => {
+		const t = world([moved()]);
+		const text = await shown(t.reserve());
+		expect(text).toContain(CHANGED);
+		expect(text).toContain("Pages (was docs.example.com, now none)");
+		expect(text).toContain("Ruleset (2 saved, can't be read now)");
+	});
+
+	it("does the same in a batch", async () => {
+		const t = world([moved()]);
+		const items = [{ owner: "example-org", repo: "repo" }];
+		const text = await shown(t.act("reserve", { kind: "batch", step: "delete", scrubId: "scrub-1", items }));
+		expect(text).toContain(CHANGED);
+	});
+
+	it("stops at a person's later change, and takes a change back to the snapshot", async () => {
+		const t = world([moved()]);
+		t.readSettings.mockResolvedValue({ ...PRIVATE, [PAGES]: site("other.example.com") });
+		expect(await refusal(t.reserve())).toContain("these settings changed since the snapshot: Pages.");
+		t.readSettings.mockResolvedValue({ ...PRIVATE, [PAGES]: site("docs.example.com") });
+		expect(await shown(t.reserve())).toContain(CHANGED);
+	});
+
+	it("marks a listed name in the printed value", async () => {
+		const t = world([moved()]);
+		await refusal(t.act("issue_search", { words: ["docs.example.com"] }));
+		expect(await shown(t.reserve())).toContain("was docs.example.com (holds a listed name)");
+	});
+
+	it("refuses a repo that was public and is private without a reading, and takes none", async () => {
+		const t = world([moved({ private: UNASKED, snapshot: snapshot(PUBLIC, { kinds: { meta: { private: false } } }) })]);
+		expect(await refusal(t.reserve())).toContain(UNREAD_YET);
+		expect(t.chain().snapshot.switched).toBeUndefined();
+	});
+
+	it("refuses at the use when the reading is gone", async () => {
+		const t = world([moved()]);
+		await refusal(t.reserve());
+		expect(t.h.readState().reservation).toBeTruthy();
+		edit(t.h, (state) => delete state.scrubs["scrub-1"].chains[0].snapshot.switched);
+		const id = t.h.readState().reservation!.id;
+		expect(await refusal(t.act("repo_delete", { reservationId: id, otp: "123456" }))).toContain(UNREAD_YET);
+	});
+
+	it("says what fell to zero through the switch", async () => {
+		const t = world([moved({ destructionSet: READ_SET({ forks: 3, securityAdvisories: 2 }) })]);
+		const text = await shown(t.reserve());
+		expect(text).toContain("3 public forks were cut off when the repo became private. They stay public and keep the old content.");
+		expect(text).toContain(
+			"The repo had 2 security advisories when the scrub opened. A private repo doesn't show them, and they are gone after the delete."
+		);
+	});
+});
+
+describe("the reading after the switch", () => {
+	it("is saved by the opening, with only the rows a private repo changes", async () => {
+		const t = world([], { private: false });
+		t.readSettings.mockResolvedValue({ ...PRIVATE, [FORKING]: { value: { allow_forking: true } } });
+		await t.open();
+		expect(Object.keys(t.chain().snapshot.switched?.settings ?? {}).sort()).toEqual([PAGES, RULES, SETS]);
+	});
+
+	it("never saves a row that was unread before the switch, which still has to be named", async () => {
+		const t = world([], { private: false });
+		t.readSnapshot.mockResolvedValue(snapshot({ ...PUBLIC, [SETS]: UNREAD }));
+		await t.open();
+		expect(Object.keys(t.chain().snapshot.switched?.settings ?? {}).sort()).toEqual([PAGES, RULES]);
+		edit(t.h, (state) => Object.assign(state.scrubs["scrub-1"].chains[0], { phase: "moved-out" }));
+		t.h.clock.t += 120_000;
+		expect(await refusal(t.reserve())).toContain("Ruleset");
+		expect(t.h.readState().reservation).toBeNull();
+	});
+
+	it("saves nothing at a limit, and the next move reads", async () => {
+		const t = world([early()]);
+		t.allIssues.mockResolvedValue({ count: 2, lowest: 4 });
+		t.readSettings.mockRejectedValueOnce(new Error("rate limit"));
+		await t.act("issue_transfer_out");
+		expect(t.chain().snapshot.switched).toBeUndefined();
+		await t.act("issue_transfer_out");
+		expect(t.chain().snapshot.switched?.settings?.[PAGES]).toEqual(NO_SITE);
+	});
+
+	it("is taken after a retake of a repo switched by hand, which keeps the first answers", async () => {
+		const open = { environments: [{ name: "prod" }], meta: { private: false } };
+		const t = world([early({ private: UNASKED, snapshot: snapshot(PUBLIC, { kinds: open }) })]);
+		t.readSnapshot.mockResolvedValue(snapshot(PRIVATE, { kinds: { environments: [], meta: { private: true } } }));
+		await t.act("settings_snapshot");
+		const after = t.chain().snapshot;
+		expect(after.settings[PAGES]).toEqual(PUBLIC[PAGES]);
+		expect(after.settings[RULES]).toEqual(PUBLIC[RULES]);
+		expect(after.kinds).toMatchObject({ environments: [{ name: "prod" }], meta: { private: false } });
+		expect(after.switched?.settings?.[PAGES]).toEqual(NO_SITE);
+	});
+
+	it("is dropped by a second switch, and the delete's approval ends", async () => {
+		const t = world([moved()]);
+		await refusal(t.reserve());
+		expect(t.h.readState().reservation).toBeTruthy();
+		t.live.private = false;
+		t.readSettings.mockRejectedValue(new Error("rate limit"));
+		t.h.clock.t += 120_000;
+		await refusal(t.act("settings_snapshot"));
+		expect(t.makePrivate).toHaveBeenCalledTimes(1);
+		expect(t.chain().snapshot.switched).toBeUndefined();
+		expect(t.h.readState().reservation).toBeNull();
+	});
+});
+
+/** An aborted scrub that left the repo private. */
+const left = (over: Record<string, unknown> = {}) => moved({ phase: "aborted", abortedAt: iso(T0), sessions: [], ...over });
+
+describe("a new scrub of a repo still private from an earlier one", () => {
+	const again = async (chains: Array<Record<string, unknown>>) => {
+		const t = world(chains);
+		t.readSnapshot.mockResolvedValue(snapshot(PRIVATE));
+		const out = await t.open();
+		return { t, out };
+	};
+
+	it("takes over the note and what a private repo no longer shows", async () => {
+		const { t } = await again([left()]);
+		expect(t.chains()[0].private.passed).toBeDefined();
+		expect(t.chain().private).toMatchObject({ asked: ASKED.asked, at: ASKED.at });
+		expect(t.chain().snapshot.settings[PAGES]).toEqual(PUBLIC[PAGES]);
+		expect(t.chain().snapshot.switched?.settings?.[PAGES]).toEqual(NO_SITE);
+	});
+
+	it.each<[string, Array<Record<string, unknown>>, string]>([
+		["two of them", [left(), left({ nonce: "nonce-2" })], "More than one earlier scrub made this repo private"],
+		["one without saved settings", [left({ snapshot: null })], "has no readable saved settings"]
+	])("takes none from %s, says so, and counts what is hidden as not read", async (_name, chains, said) => {
+		const { t, out } = await again(chains);
+		expect(out.takeover).toContain(said);
+		expect(t.chain().private?.asked).toBeUndefined();
+		expect(t.chains()[0].private.passed).toBeUndefined();
+		expect(t.chain().snapshot.settings[PAGES]).toMatchObject({ unread: { why: "unsure" } });
+		expect(t.chain().snapshot.settings[RULES]).toMatchObject({ unread: { why: "unsure" } });
+	});
+
+	it("keeps an aborted chain with the note until it was taken over", async () => {
+		const t = world([left(), left({ private: { ...ASKED, passed: iso(T0) } })]);
+		const [kept, passed] = readScrubFile(t.h.statePath).state.scrubs["scrub-1"]!.chains;
+		expect(archiveNotice(kept!)).toBeUndefined();
+		expect(archiveNotice(passed!)).toBeDefined();
+		expect(passed!.private?.passed).toBe(iso(T0));
+	});
+});
+
+describe("what a session that moved nothing is told", () => {
+	it.each([
+		["a confirmed switch", ASKED, MADE, "It was public before."],
+		["an unconfirmed one", { approved: iso(T0), asked: iso(T0) }, "The scrub asked GitHub on ", UNCONFIRMED]
+	])("says %s in session_status and session_close", async (_name, note, first, second) => {
+		const t = world([early({ private: note })]);
+		const status = await shown(t.act("session_status"));
+		const closed = await shown(t.act("session_close"));
+		for (const text of [status, closed]) {
+			expect(text).toContain(first);
+			expect(text).toContain(second);
+		}
+	});
+
+	it("has root's retire print the settings link", async () => {
+		const t = world([early({ private: { approved: iso(T0), asked: iso(T0) } })]);
+		const out: string[] = [];
+		const owner = { uid: process.getuid?.() ?? 0, gid: process.getgid?.() ?? 0 };
+		const deps = {
+			log: (line: string) => void out.push(line),
+			error: (line: string) => void out.push(line),
+			now: () => T0,
+			readStore: (path: string) => readScrubFile(path),
+			writeStore: (path: string, state: any, expected: string) => writeScrubFile(path, state, owner, { expected }),
+			rename: (from: string, to: string) => renameSync(from, to),
+			audit: () => {},
+			holdingRepoId: async () => 22,
+			identity: async () => ({ id: 11, fullName: REPO, private: true }),
+			issueNodeById: async () => undefined,
+			issuesAt: async () => []
+		};
+		const config = { otp: { statePath: join(t.h.statePath, "..", "otp.json") } } as never;
+		await scrubCommand("retire", [REPO], config, deps as never);
+		const text = out.join("\n");
+		expect(text).toContain(UNCONFIRMED);
+		expect(text).toContain("It reads as private now.");
+		expect(text).toContain(`Make it public again at https://github.com/${REPO}/settings`);
+	});
+});
+
+describe("a state saved before these fields", () => {
+	it("loads and keeps them when it has them", async () => {
+		const t = world([moved({ private: { ...ASKED, kept: { kinds: {}, settings: PUBLIC, why: "w" } } })]);
+		expect(t.chain().private.kept).toMatchObject({ why: "w" });
+		expect(t.chain().snapshot.switched).toEqual(SWITCHED);
+	});
+});
