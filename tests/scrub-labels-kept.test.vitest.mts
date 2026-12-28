@@ -126,14 +126,21 @@ describe("a move is refused while the other repo lacks a label or the milestone"
 	});
 
 	it.each([
-		["out", out, OUT, "holdingLabels" as const, "holdingMilestones" as const],
-		["back", back, BACK, "labels" as const, "milestones" as const],
-		["abort", abort, ABORT, "labels" as const, "milestones" as const]
-	])("%s: names that differ only in case are not equal, and are named", async (_way, make, args, labels, milestones) => {
+		[
+			"out",
+			out,
+			OUT,
+			"holdingLabels" as const,
+			"holdingMilestones" as const,
+			"the holding repo (once no other repo's issues there carry it)"
+		],
+		["back", back, BACK, "labels" as const, "milestones" as const, "example-org/repo"],
+		["abort", abort, ABORT, "labels" as const, "milestones" as const, "example-org/repo"]
+	])("%s: names that differ only in case are not equal, and are named", async (_way, make, args, labels, milestones, place) => {
 		const h = make({ labels: ["Bug"], milestone: V1.milestone });
 		h.github[labels] = vi.fn(async () => [{ name: "bug" }] as never);
 		h.github[milestones] = vi.fn(async () => [{ number: 3, title: "V1", due_on: DAY }] as never);
-		await expect(h.call(args)).rejects.toThrow(/label "Bug" \(there as "bug": rename it by hand in [^ ]+ to "Bug"/);
+		await expect(h.call(args)).rejects.toThrow(`label "Bug" (there as "bug": rename it by hand in ${place} to "Bug"`);
 		await expect(h.call(args)).rejects.toThrow('(there is "V1" (2026-01-01): give it this name and date)');
 		expect(sent(h)).toBe(0);
 	});
