@@ -22,7 +22,6 @@ import { digestOf } from "../src/scrub/approval.ts";
 import { refsDigest, rulesDigest, searchClone } from "../src/scrub/git-search.ts";
 import { scrubGithub } from "../src/scrub/github.ts";
 import type { ScrubStore } from "../src/scrub/store.ts";
-import * as wiki from "../src/scrub/wiki.ts";
 import { listPrint, readList, takeWords } from "../src/scrub/words-store.ts";
 import { startServer } from "../src/server.ts";
 import { makeDeps } from "./helpers/cli-deps.mts";
@@ -496,6 +495,7 @@ describe("search_report", () => {
 		const t = await setup();
 		await t.send();
 		const held = t.record().words.report?.id;
+		expect(held).toBeDefined();
 		expect(held).toMatch(/^[0-9a-f]{32}$/);
 		unsend(t);
 		await approve(t.store, t.record, [WORD, OTHER, "qzhost-gamma"]);
@@ -639,8 +639,9 @@ async function allRefs(rows: unknown[]): Promise<Ref[]> {
 }
 
 describe("what the daemon hands the reads", () => {
-	it("asks a wiki with the scrub credential, and has none without a scrub block", () => {
-		const made: any = wiki;
+	it("asks a wiki with the scrub credential, and has none without a scrub block", async () => {
+		// Loaded here, so that the file loads where there is no such module.
+		const made: any = await import("../src/scrub/wiki.ts").catch(() => ({}));
 		expect(typeof made.wikiAccess).toBe("function");
 		const secrets = { resolve: (ref: string) => `token of ${ref}` };
 		const owners = { "example-org": { read: "cred:r", write: "cred:w" } };
