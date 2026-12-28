@@ -48,6 +48,8 @@ const COUNTED = /[\p{L}\p{N}]/u;
 const DIGIT = /\p{Nd}/u;
 /** Numbers that aren't digits where they stand, say a footnote sign, and may become digits in the normal form. */
 const OTHER_NUMBERS = /\p{No}+/gu;
+/** Every dash, which all count as a hyphen. */
+const DASHES = /\p{Pd}/gu;
 const ADDRESS = /^(?:\d{1,3}\.){3}\d{1,3}$/;
 
 /** What an encoded piece stands for; the piece itself where it stands for nothing. */
@@ -141,7 +143,8 @@ function normalised(value: string): Form {
 	normal += value.slice(from).normalize("NFKD");
 	const cuts = new Uint8Array(normal.length + 1);
 	for (const at of ends) cuts[at] = 1;
-	return { text: normal.toLowerCase(), cuts };
+	// A dash of two code units stays, so that the cuts keep their places.
+	return { text: normal.replace(DASHES, (dash) => (dash.length === 1 ? "-" : dash)).toLowerCase(), cuts };
 }
 
 /** The forms without markup: tags removed, and tags left in, because a "<" in running text takes all up to the next ">". */

@@ -227,10 +227,10 @@ describe("an issue", () => {
 	const renames = (count: number) => Array.from({ length: count }, (_, i): [string, string] => [`title ${i}`, `title ${i + 1}`]);
 
 	it("can't be read where the total changes between pages", async () => {
-		const g = github({ I1: { comments } }, ({ variables }, usual) => {
+		const g = github({ I1: { comments } }, (_request, usual) => {
 			const got = usual();
-			const first = (got.data?.nodes as Array<{ comments: Listed }> | undefined)?.[0];
-			if (variables.ids && first) first.comments.totalCount = 61;
+			const later = list(got, "comments");
+			if (later) later.totalCount = 61;
 			return got;
 		});
 		await expect(g.one()).resolves.toMatchObject({ is: "unreadable" });

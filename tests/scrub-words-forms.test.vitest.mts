@@ -10,6 +10,9 @@ describe("a spelling that is found", () => {
 	it.each([
 		["capitals", "example-org", "Example-ORG"],
 		["capitals inside markdown", "example", "Ex**AM**ple"],
+		["a Unicode dash for a hyphen", "ab-cd", "ab\u2011cd"],
+		["a longer dash for a hyphen", "ab-cd", "ab\u2013cd"],
+		["an address with Unicode dashes", "10.0.0.5", "10\u20110\u20110\u20115"],
 		["a sign after it that reads as a number", "10.0.0.5", "10.0.0.5㋀"],
 		["a %xx piece", "db1.example.com", "db1%2Eexample%2ecom"],
 		["a %xx piece of two bytes", "müller", "m%C3%BCller"],
