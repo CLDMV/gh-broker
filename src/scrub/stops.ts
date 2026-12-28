@@ -107,14 +107,8 @@ export function oldSnapshotText(fullName: string): string {
 }
 
 /** How to go on: a retake is refused once a delete was sent. */
-export function retakeWay(chain: ChainRecord, take: string, then: string): string {
-	return chain.delete.attempted === null ? `${take}settings_snapshot again${then}` : retireWay(chain);
-}
-
-/** What follows a refusal over the saved settings: take them again, or where a delete was sent, say so. */
-function settingsWay(chain: ChainRecord, take: string): string {
-	if (chain.delete.attempted === null) return `${take}settings_snapshot again yourself, then reserve again: the owner has nothing to do.`;
-	return `${retireWay(chain, "A delete was already sent and the repo is still there, so no new snapshot can be taken. To go on")}.`;
+export function retakeWay(chain: ChainRecord, take: string, then: string, lead?: string): string {
+	return chain.delete.attempted === null ? `${take}settings_snapshot again${then}` : retireWay(chain, lead);
 }
 
 /**
@@ -124,22 +118,16 @@ function settingsWay(chain: ChainRecord, take: string): string {
 export function settingsStop(chain: ChainRecord | undefined, now: SavedSettings): Refusal | undefined {
 	if (!chain?.snapshot) return undefined;
 	const saved = chain.snapshot.settings;
+	const way = (take: string): string => {
+		const sent = "A delete was already sent and the repo is still there, so no new snapshot can be taken. To go on";
+		return `${retakeWay(chain, take, " yourself, then reserve again: the owner has nothing to do", sent)}.`;
+	};
 	// A snapshot an older version took has no settings.
-	if (!saved) return { keeps: false, text: `the snapshot at ${chain.oldName} has no saved settings${settingsWay(chain, " — take ")}` };
+	if (!saved) return { keeps: false, text: `the snapshot at ${chain.oldName} has no saved settings${way(" — take ")}` };
 	const changed = settingsChanged(saved, now);
-	if (changed) return { keeps: false, text: `${changed}${settingsWay(chain, ". Run ")}` };
+	if (changed) return { keeps: false, text: `${changed}${way(". Run ")}` };
 	const unread = settingsUnread(now);
 	return unread === undefined ? undefined : { keeps: true, text: `${unread}.` };
-}
-
-/** Why an approval isn't for the snapshot that is saved now: the owner was shown that copy and no other. Without a
- * snapshot there is no copy to tell apart. */
-export function otherSnapshot(takenAt: string | undefined, chain: ChainRecord | undefined): Refusal | undefined {
-	if (!chain?.snapshot) return undefined;
-	if (takenAt === undefined)
-		return { keeps: false, text: "the approval doesn't say which settings snapshot it was made with — reserve again" };
-	if (takenAt === chain.snapshot.takenAt) return undefined;
-	return { keeps: false, text: "the settings snapshot was taken again since the approval — reserve again" };
 }
 
 /** M1: the ONE halt gate — the primary halt or any accumulated one halts the chain.
@@ -309,7 +297,6 @@ export const STOPS = {
 	noSnapshot: row(noSnapshot, "repo_delete", "draw"),
 	oldSnapshot: row(oldSnapshot, "reserve", "batch reserve"),
 	settings: row(settingsStop, "reserve", "batch reserve", "repo_delete", "draw"),
-	otherSnapshot: row(otherSnapshot, "batch approve", "repo_delete", "draw"),
 	confirmed: row(confirmed, "reserve", "repo_delete"),
 	attempted: row(attempted, "batch reserve", "draw"),
 	attemptedSince: row(attemptedSince, "repo_delete lock", "send save"),

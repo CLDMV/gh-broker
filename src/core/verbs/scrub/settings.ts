@@ -393,13 +393,12 @@ export const READ_SETTINGS = {
 	"repo.forking": ofRepo({ allow_forking: "boolean" }),
 	"repo.pulls-policy": {
 		needs: "Metadata",
+		required: ["pulls"],
 		read: async (_at, reads) => {
 			const { pull_request_creation_policy: pulls } = pick(await reads.repo(), {}, { pull_request_creation_policy: "string" });
 			const { issueCreationPolicy: issues } = pick(await reads.graph(), { issueCreationPolicy: "text" });
-			// null doesn't say who may open issues: GitHub has ALL for anyone. It stays where nothing else would, as an
-			// answer of nothing doesn't count as read.
-			if (pulls === undefined) return { issues };
-			return { pulls, ...(issues === null ? {} : { issues }) };
+			// null doesn't say who may open issues: GitHub has ALL for anyone.
+			return { ...(pulls === undefined ? {} : { pulls }), ...(issues === null ? {} : { issues }) };
 		}
 	},
 	"repo.sponsor": ofGraph({ hasSponsorshipsEnabled: "boolean" }),

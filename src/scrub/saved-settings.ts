@@ -56,65 +56,26 @@ function leftOut(id: string, answer: Answer): boolean {
 /** A setting that doesn't count as read. */
 const notRead = (id: string, answer: Answer): boolean => "unread" in answer || leftOut(id, answer);
 
-/** What a list holds, `undefined` for a setting that isn't one: a list, or an object of nothing but lists. */
-function membersOf(value: unknown): unknown[] | undefined {
-	if (Array.isArray(value)) return value;
-	if (!isRecord(value)) return undefined;
-	const fields = Object.entries(value);
-	if (fields.length === 0 || !fields.every(([, list]) => Array.isArray(list))) return undefined;
-	return fields.flatMap(([field, list]) => (Array.isArray(list) ? list.map((member: unknown) => ({ [field]: member })) : []));
-}
-
-/** An invitation expires by itself. */
-const lasting = (id: string, member: unknown): unknown =>
-	id === "people.invitations" && isRecord(member) ? { ...member, expired: undefined } : member;
-
-interface Line {
-	id: string;
-	listed: boolean;
-	text: string;
-}
-
-/**
- * One setting as lines: one per member of a list, else one. Two answers are the same setting exactly when their lines
- * are. One that doesn't count as read has none: it is never "fewer". The texts hold values and stay in memory.
- */
-function linesOf(id: string, answer: Answer): Line[] {
-	const members = "value" in answer ? membersOf(answer.value) : undefined;
-	if (!members) return [{ id, listed: false, text: `${id}=${form(answer)}` }];
-	const seen = new Map<string, number>();
-	return members.map((member) => {
-		const one = form(lasting(id, member));
-		const nth = (seen.get(one) ?? 0) + 1;
-		seen.set(one, nth);
-		return { id, listed: true, text: `${id}*${one}#${nth}` };
-	});
+/** A setting as one text, the same for the same setting. An invitation expires by itself. */
+function textOf(id: string, answer: Answer | undefined): string {
+	if (answer === undefined) return "";
+	if (id !== "people.invitations" || !("value" in answer) || !Array.isArray(answer.value)) return form(answer);
+	const lasting = answer.value.map((member: unknown) => (isRecord(member) ? { ...member, expired: undefined } : member));
+	return form({ value: lasting });
 }
 
 const labelOf = (id: string): string => INVENTORY.find((entry) => entry.id === id)?.label ?? id;
 
-/** The settings of some lines, each once, a list with the number of its lines. Never a value. */
-function named(lines: readonly Line[], happened: string): string {
-	const counts = new Map<string, number>();
-	for (const { id, listed } of lines) counts.set(id, (counts.get(id) ?? 0) + (listed ? 1 : 0));
-	return [...counts]
-		.map(([id, n]) => (n === 0 ? labelOf(id) : `${labelOf(id)} (${n} ${n === 1 ? "item" : "items"} ${happened})`))
-		.join(", ");
-}
-
-/** What is different now from what was saved, `undefined` when nothing is. What isn't read now isn't judged. */
+/**
+ * Which settings are different now from what was saved, by name and never by value, `undefined` when none is. What
+ * isn't read now isn't judged: it is never "gone".
+ */
 export function settingsChanged(saved: SavedSettings, now: SavedSettings): string | undefined {
-	const skipped = new Set(Object.entries(now).flatMap(([id, answer]) => (notRead(id, answer) ? [id] : [])));
-	const lines = (side: SavedSettings) => Object.entries(side).flatMap(([id, answer]) => (skipped.has(id) ? [] : linesOf(id, answer)));
-	const [before, after] = [lines(saved), lines(now)];
-	// Sets: a repo with thousands of entries is too many for a search per line.
-	const [had, has] = [new Set(before.map((line) => line.text)), new Set(after.map((line) => line.text))];
-	const came = after.filter((line) => !had.has(line.text));
-	const cameFor = new Set(came.map((line) => line.id));
-	const gone = before.filter((line) => !has.has(line.text) && !cameFor.has(line.id));
-	if (came.length === 0 && gone.length === 0) return undefined;
-	const parts = [named(came, "came or changed"), named(gone, "gone")].filter(Boolean);
-	return `these settings changed since the snapshot: ${parts.join(", ")}`;
+	const changed = [...new Set([...Object.keys(saved), ...Object.keys(now)])].filter((id) => {
+		const current = now[id];
+		return !(current && notRead(id, current)) && textOf(id, saved[id]) !== textOf(id, current);
+	});
+	return changed.length === 0 ? undefined : `these settings changed since the snapshot: ${changed.map(labelOf).join(", ")}`;
 }
 
 /** Why a setting that doesn't count as read refuses, and the way on. */

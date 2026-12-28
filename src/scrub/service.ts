@@ -147,7 +147,8 @@ import {
 	recordSecond,
 	publicNote,
 	openPulls,
-	saidOf
+	saidOf,
+	withoutDeleteApprovals
 } from "./reservations.ts";
 import { archiveHolds } from "./store.ts";
 import { furtherSessionText } from "./session-text.ts";
@@ -2445,8 +2446,7 @@ export class ScrubService implements ScrubVerbs {
 							npmProvenance: provenance,
 							...(npmNote !== undefined ? { npm: { note: npmNote } } : {}),
 							...(pulls ? { pulls } : {}),
-							said: this.reserveDeleteSaid({ provenance, note: npmNote }, pulls?.open ?? [], chain2, "", context),
-							...(chain2?.snapshot ? { takenAt: chain2.snapshot.takenAt } : {})
+							said: this.reserveDeleteSaid({ provenance, note: npmNote }, pulls?.open ?? [], chain2, "", context)
 						}
 					: { ...base, kind: "npm_ack", packages };
 			const refused = { scrub: { action: "reserve" as const, target: fullName } };
@@ -2933,20 +2933,16 @@ export class ScrubService implements ScrubVerbs {
 			const items =
 				step !== "delete"
 					? payloads
-					: payloads.map((p, i) => {
-							const chain = chainOf(p);
-							return {
-								...p,
-								said: this.reserveDeleteSaid(
-									{ provenance: p.npmProvenance === true, note: p.npm?.note },
-									p.pulls?.open ?? [],
-									chain,
-									`item ${i + 1}: ${p.name}: `,
-									{ action: "reserve" }
-								),
-								...(chain?.snapshot ? { takenAt: chain.snapshot.takenAt } : {})
-							};
-						});
+					: payloads.map((p, i) => ({
+							...p,
+							said: this.reserveDeleteSaid(
+								{ provenance: p.npmProvenance === true, note: p.npm?.note },
+								p.pulls?.open ?? [],
+								chainOf(p),
+								`item ${i + 1}: ${p.name}: `,
+								{ action: "reserve" }
+							)
+						}));
 			const reservation: ScrubReservation = {
 				id: randomBytes(6).toString("hex"),
 				kind: "batch",
@@ -3149,8 +3145,6 @@ export class ScrubService implements ScrubVerbs {
 				);
 			const itemRead = <T>(what: string, read: () => Promise<T>): Promise<T> =>
 				this.approvalRead(context, read, (err) => `item ${i + 1} (${item.name}): ${what} could not be read (${err})`);
-			const copy = (at: ChainRecord | undefined): Refusal | undefined =>
-				r.step === "delete" ? stopOf("otherSnapshot", "batch approve")(item.takenAt, at) : undefined;
 			let said: Partial<Said> | undefined;
 			if (r.step === "open") said = saidOf({ open: { identity } });
 			if (r.step === "delete") {
@@ -3161,8 +3155,7 @@ export class ScrubService implements ScrubVerbs {
 				// Asked again in the section: the chain may gain something while the other items are read.
 				saidAgain.push({
 					item: `item ${i + 1} (${item.name}): `,
-					again: (chains) =>
-						copy(chainAmong(chains)) ?? stopOf("unsaid", "batch approve")(approved, this.deleteSaid(npm, open, chainAmong(chains)))
+					again: (chains) => stopOf("unsaid", "batch approve")(approved, this.deleteSaid(npm, open, chainAmong(chains)))
 				});
 			}
 			if (r.step === "npm_ack") {
@@ -3170,7 +3163,7 @@ export class ScrubService implements ScrubVerbs {
 				const leftOut = changedNames(stillApproved(approved, { provenance }));
 				if (leftOut.length > 0) return refuse(`item ${i + 1}: ${ackShortText(item.name, leftOut)}`);
 			}
-			const found = copy(chain) ?? (said && stopOf("unsaid", "batch approve")(approved, said));
+			const found = said && stopOf("unsaid", "batch approve")(approved, said);
 			const notSaid = this.toVoid(r, found, context, `item ${i + 1} (${item.name}): `);
 			if (notSaid) return refuse(notSaid);
 		}
@@ -3784,8 +3777,6 @@ export class ScrubService implements ScrubVerbs {
 				const pullsWhy = stopOf("pulls", "draw")(chain, count, pulls);
 				if (pullsWhy) return await bucket4(`${item.name}: ${pullsWhy}`);
 				// The settings and their names: nothing was sent, so no chain halts.
-				const copy = stopOf("otherSnapshot", "draw")(item.takenAt, chain);
-				if (copy) return await bucket4(`${item.name}: ${copy.text}`, false);
 				const list = item.said?.list;
 				const other = list && stopOf("unsaid", "draw")({ ...approved, facts: { said: { list } } }, { list: listNow(chain) });
 				if (other?.keeps) return stays(`${item.name}: ${other.text}`);
@@ -6923,6 +6914,8 @@ export class ScrubService implements ScrubVerbs {
 			});
 		}
 		let accessGranting: Record<string, number> | undefined;
+		// Why an approval ended with this retake, for the caller.
+		let approval: string | undefined;
 		// What the new snapshot holds and doesn't take over, by name or id, never by URL.
 		let skipped: Record<string, string[]> = {};
 		const skip = (what: string, name: unknown, how: string): void => void (skipped[what] ??= []).push(`${String(name)} (${how})`);
@@ -7043,8 +7036,13 @@ export class ScrubService implements ScrubVerbs {
 				this.now(),
 				open ? open.format : SNAPSHOT_FORMAT
 			);
+			// The owner approved a delete over the snapshot this one replaces: the same save ends that approval.
+			const why = "the settings were read again after this approval; reserve the delete again";
+			const cooldown = this.effectiveNow(state) + this.limits.cooldownSeconds * 1000;
+			const voided = withoutDeleteApprovals(state, scope2.chain, this.effectiveNow(state), cooldown, why);
+			if (JSON.stringify([voided.reservation, voided.grants]) !== JSON.stringify([state.reservation, state.grants])) approval = why;
 			// A chain that was opened without its snapshot is snapshotted once it has one.
-			this.writeChain(state, scope2.scrub.scrubId, {
+			this.writeChain(voided, scope2.scrub.scrubId, {
 				...withSnapshot(scope2.chain, snapshot),
 				...(scope2.chain.phase === "open" ? { phase: "snapshotted" as const } : {})
 			});
@@ -7054,6 +7052,7 @@ export class ScrubService implements ScrubVerbs {
 				retaken: true,
 				takenAt: iso(this.now()),
 				kinds: Object.keys(read.kinds),
+				...(approval ? { approval } : {}),
 				...(accessGranting ? { accessGranting } : {}),
 				...(Object.keys(skipped).length > 0 ? { skipped } : {})
 			},
@@ -7988,10 +7987,8 @@ export class ScrubService implements ScrubVerbs {
 		let npmRead: { provenance: boolean; note?: string | undefined } | undefined;
 		const saidWhy = (now: ScrubReservation, at: ChainRecord): string | undefined => {
 			if (!npmRead) return undefined;
-			const found =
-				stopOf("otherSnapshot", "repo_delete")(now.takenAt, at) ??
-				stopOf("unsaid", "repo_delete")(approved, this.deleteSaid(npmRead, openPulls(livePulls), at));
-			return this.toVoid(now, found, context);
+			const said = this.deleteSaid(npmRead, openPulls(livePulls), at);
+			return this.toVoid(now, stopOf("unsaid", "repo_delete")(approved, said), context);
 		};
 		const provenanceWhy = async (): Promise<string | undefined> => {
 			const npm = await this.readOrRefuse(
@@ -8004,7 +8001,7 @@ export class ScrubService implements ScrubVerbs {
 			const provWhy = stopOf("npm", "repo_delete")(npm, fullName, chain);
 			if (provWhy) return `${provWhy}.`;
 			npmRead = npm;
-			// What the approval no longer covers ends it before the settings are looked at.
+			// What the approval no longer says ends it before the settings are looked at.
 			const changed = saidWhy(r, chain);
 			if (changed) return changed;
 			const settings = await this.readOrRefuse(
