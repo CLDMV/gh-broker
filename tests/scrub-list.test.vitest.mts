@@ -669,6 +669,7 @@ describe("manual.md has each line once", () => {
 	const taken = (h: H, webhooks: unknown[]) =>
 		vi.mocked(h.github.readSnapshot).mockResolvedValue({
 			kinds: snapshot(kinds(webhooks)).kinds,
+			settings: NO_SETTINGS,
 			issueState: {},
 			orgSecretAccess: { actions: [], dependabot: [], variables: [] }
 		} as never);
