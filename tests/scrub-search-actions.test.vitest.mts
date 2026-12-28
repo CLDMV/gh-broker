@@ -255,6 +255,11 @@ describe("search_report", () => {
 		expect(t.gh.allRefs).not.toHaveBeenCalled();
 	});
 
+	it("refuses a report for an empty approved list", async () => {
+		const t = await setup({}, []);
+		expect(await t.send()).toBe("the approved word list is empty, so there is nothing to report. Nothing was saved.");
+	});
+
 	it.each([
 		[
 			"another list",
