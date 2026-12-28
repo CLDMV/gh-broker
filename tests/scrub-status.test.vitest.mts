@@ -139,7 +139,7 @@ describe("status", () => {
 		[
 			"a restored environment that waits",
 			{ snapshot: withKinds({ meta: { private: false }, environments: [prod] }), restoreKinds: { environments: ["prod"] } },
-			`${NEXT} waive 'example-org/repo' 'environments' 'prod' --reason <text>`
+			`Next for example-org/repo: only if the repo is to stay private: sudo gh-broker scrub waive 'example-org/repo' 'environments' 'prod' --reason <text>`
 		],
 		["a lock still owed", { unlocked: { "7": { reason: null } } }, `${NEXT} waive 'example-org/repo' 'lock' '7' --reason <text>`],
 		["Actions maybe on", { switching: { actions: iso(T0) } }, switchLeft(switched as unknown as ChainRecord)]
@@ -176,6 +176,7 @@ describe("status", () => {
 	});
 
 	const WAIT = "A call is running. Look again when it is done; if it hangs, restart the broker.";
+	const MAYBE = "A call may be running. Look again when it is done; if it hangs, restart the broker.";
 	const stuck = () => chainFixture({ movedOut: pendingMove, claim: { number: 5, intent: "rebuild", at: iso(T0 - 3_600_000) } });
 
 	it("names no command for records and claims while a call runs", async () => {
@@ -197,8 +198,41 @@ describe("status", () => {
 		rmSync(runningOf(h), { recursive: true });
 		const r = root(h);
 		await r.run();
-		expect(r.text()).not.toContain("scrub resolve");
-		expect(r.lines).toContain(WAIT);
+		expect(r.text()).not.toContain("Next for");
+		expect(r.text()).toContain(MAYBE);
+	});
+
+	it("names no lock to waive for an issue that is in holding, and names it for one that is back", async () => {
+		const at = async (resolution: string): Promise<string> => {
+			const record = { originalNumber: 7, resolution, createdAt: iso(T0), landedNumber: 9 };
+			const r = root(harness({ chains: [chainFixture({ unlocked: { "7": { reason: null } }, movedOut: { "node-1": record } })] }));
+			await r.run();
+			return r.text();
+		};
+		expect(await at("in-holding")).not.toContain("'lock'");
+		expect(await at("transferred-back")).toContain("sudo gh-broker scrub waive 'example-org/repo' 'lock' '7' --reason <text>");
+	});
+
+	it("gives the view and one line while a call runs, and every command once it is done", async () => {
+		const chain = chainFixture({ halt: halt("quieting"), unlocked: { "7": { reason: null } }, switching: { actions: iso(T0) } });
+		const h = harness({ chains: [chain] });
+		const state = JSON.parse(bytes(h)) as { scrubs: Record<string, Record<string, unknown>> };
+		const lock = { scrubId: "scrub-2", acquiredAt: iso(T0) };
+		state.scrubs["scrub-2"] = { scrubId: "scrub-2", tokenHash: hashToken("tok-2"), holdingLock: lock, chains: [] };
+		Object.assign(state.scrubs["scrub-1"] as object, { holdingLock: null });
+		writeFileSync(h.statePath, JSON.stringify(state));
+		const done = mark(runningOf(h), "one");
+		const during = root(h);
+		expect(await during.run()).toBe(0);
+		expect(during.lines[0]).toBe("Agent repo:");
+		expect(during.lines.slice(during.lines.indexOf("}") + 1)).toEqual([WAIT]);
+		done();
+		const after = root(h);
+		await after.run();
+		for (const command of ["scrub resume", "scrub waive", "scrub lock-clear 'scrub-2'", "scrub hand-over"])
+			expect(after.text()).toContain(command);
+		expect(after.lines).toContain(switchLeft(chain as unknown as ChainRecord));
+		expect(after.lines).not.toContain(WAIT);
 	});
 
 	it("says for a file of a newer version which broker to install, and names no reset", async () => {
@@ -226,7 +260,7 @@ describe("status", () => {
 		const done = mark(runningOf(h), "one");
 		const r = root(h);
 		expect(await r.run()).toBe(0);
-		expect(r.text()).toMatch(/a call of the broker is running.*may change/s);
+		expect(r.lines).toContain(WAIT);
 		expect(r.lines).toContain("Agent repo:");
 		done();
 	});
@@ -236,7 +270,7 @@ describe("status", () => {
 		rmSync(runningOf(h), { recursive: true });
 		const r = root(h);
 		expect(await r.run()).toBe(0);
-		expect(r.text()).toMatch(/can't be told.*Restart the broker/s);
+		expect(r.text()).toMatch(/A call may be running.*restart the broker.*can't be told/s);
 		expect(r.lines).toContain("Agent repo:");
 	});
 
