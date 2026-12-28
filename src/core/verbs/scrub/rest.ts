@@ -445,3 +445,41 @@ export function whyUnread(err: unknown): Unread {
 	if (status === 404 || types.includes("NOT_FOUND")) return { why: "missing" };
 	return { why: "noanswer" };
 }
+
+/** The entries of a GraphQL list don't add up to GitHub's count. */
+export class Incomplete extends Error {}
+
+/** Every entry of one list, from its first page on (read too where it didn't come with its owner). `counts`: the
+ * fields of the first page one of which the entries have to be as many as; the first of them is the total. A later
+ * page's `filteredCount` is only what is left after its cursor, so just the total has to stay the same. */
+export async function gqlEntries(
+	first: unknown,
+	counts: string[],
+	fetch: (after: string | null) => Promise<unknown>
+): Promise<Array<Record<string, unknown>>> {
+	let page = first === undefined ? await fetch(null) : first;
+	const all: Array<Record<string, unknown>> = [];
+	const cursors = new Set<string>();
+	let totals: number[] | undefined;
+	for (;;) {
+		const list = gqlObject(page, "list");
+		const nodes = gqlArray(list, "nodes", "list");
+		for (const value of nodes) {
+			const entry = recordOf(value);
+			if (!entry) throw new Incomplete();
+			all.push(entry);
+		}
+		const info = gqlObject(list.pageInfo, "list.pageInfo");
+		totals ??= counts.map((name) => gqlNumber(list, name, "list"));
+		if (gqlNumber(list, "totalCount", "list") !== totals[0]) throw new Incomplete();
+		if (all.length > Math.max(...totals) || repeated(all.map((entry) => gqlString(entry, "id", "entry")))) throw new Incomplete();
+		if (info.hasNextPage === false) {
+			if (!totals.includes(all.length)) throw new Incomplete();
+			return all;
+		}
+		const after = gqlString(info, "endCursor", "list.pageInfo");
+		if (nodes.length === 0 || cursors.has(after)) throw new Incomplete();
+		cursors.add(after);
+		page = await fetch(after);
+	}
+}

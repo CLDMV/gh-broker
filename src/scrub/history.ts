@@ -7,13 +7,13 @@ import type { Octokit } from "@octokit/core";
 import {
 	answerStatus,
 	gql,
-	gqlArray,
+	gqlEntries,
 	gqlNumber,
 	gqlObject,
 	gqlString,
 	GraphqlReadError,
-	recordOf,
-	repeated
+	Incomplete,
+	recordOf
 } from "../core/verbs/scrub/rest.ts";
 import { lockIn } from "./lock-read.ts";
 import type { ReadLock } from "./types.ts";
@@ -91,8 +91,6 @@ class TooHeavy extends Error {
 }
 /** No further request is made. */
 class Stopped extends Error {}
-/** The entries read don't add up to GitHub's count. */
-class Incomplete extends Error {}
 
 class Reader {
 	readonly issues = new Map<string, IssueHistory>();
@@ -185,7 +183,7 @@ class Reader {
 			{ kind: "text", text: gqlString(node, "body", "issue") }
 		];
 		let versions = await this.versions(nodeId, node, "earlier text", size.versions, places);
-		const comments = await this.entries(node.comments, ["totalCount"], (after) =>
+		const comments = await gqlEntries(node.comments, ["totalCount"], (after) =>
 			this.follow(COMMENTS, { id: nodeId, first: size.comments, inner: size.inner, after }, "comments")
 		);
 		for (const comment of comments) {
@@ -194,7 +192,7 @@ class Reader {
 		}
 		// Which of the two counts leaves the other events of a timeline out isn't documented: the entries have to be
 		// as many as one of them. Neither can be smaller than the renames there are.
-		const renames = await this.entries(node.timelineItems, ["totalCount", "filteredCount"], (after) =>
+		const renames = await gqlEntries(node.timelineItems, ["totalCount", "filteredCount"], (after) =>
 			this.follow(RENAMES, { id: nodeId, first: size.renames, after }, "timelineItems")
 		);
 		for (const rename of renames)
@@ -217,7 +215,7 @@ class Reader {
 		const fetch = (after: string | null): Promise<unknown> => this.follow(VERSIONS, { id, first, after }, "userContentEdits");
 		const page = owner.userContentEdits === undefined ? await fetch(null) : owner.userContentEdits;
 		const edited = owner.lastEditedAt !== null;
-		const listed = page === null ? [] : await this.entries(page, ["totalCount"], fetch);
+		const listed = page === null ? [] : await gqlEntries(page, ["totalCount"], fetch);
 		if (edited && listed.length === 0) throw new GraphqlReadError("a text was edited, but no versions of it are listed");
 		if (edited && owner.includesCreatedEdit !== true) throw new GraphqlReadError("the first version of an edited text is missing");
 		for (const version of listed) {
@@ -225,37 +223,6 @@ class Reader {
 			else if (typeof version.deletedAt !== "string") throw new GraphqlReadError("a version has no text and isn't marked as deleted");
 		}
 		return listed.length;
-	}
-
-	/** Every entry of one list, from its first page on (read too where it didn't come with its owner). `counts`: the
-	 * fields of the first page one of which the entries have to be as many as; the first of them is the total. A later
-	 * page's `filteredCount` is only what is left after its cursor, so just the total has to stay the same. */
-	private async entries(first: unknown, counts: string[], fetch: (after: string | null) => Promise<unknown>): Promise<Fields[]> {
-		let page = first === undefined ? await fetch(null) : first;
-		const all: Fields[] = [];
-		const cursors = new Set<string>();
-		let totals: number[] | undefined;
-		for (;;) {
-			const list = gqlObject(page, "list");
-			const nodes = gqlArray(list, "nodes", "list");
-			for (const value of nodes) {
-				const entry = recordOf(value);
-				if (!entry) throw new Incomplete();
-				all.push(entry);
-			}
-			const info = gqlObject(list.pageInfo, "list.pageInfo");
-			totals ??= counts.map((name) => gqlNumber(list, name, "list"));
-			if (gqlNumber(list, "totalCount", "list") !== totals[0]) throw new Incomplete();
-			if (all.length > Math.max(...totals) || repeated(all.map((entry) => gqlString(entry, "id", "entry")))) throw new Incomplete();
-			if (info.hasNextPage === false) {
-				if (!totals.includes(all.length)) throw new Incomplete();
-				return all;
-			}
-			const after = gqlString(info, "endCursor", "list.pageInfo");
-			if (nodes.length === 0 || cursors.has(after)) throw new Incomplete();
-			cursors.add(after);
-			page = await fetch(after);
-		}
 	}
 
 	/** One further page of a list of one node. */
