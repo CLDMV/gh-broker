@@ -197,6 +197,7 @@ describe("show-snapshot of a retired chain", () => {
 	it("prints only the unfinished chain's while there is one", async () => {
 		const r = root([retired(), chain({ oldId: 99, nonce: "nonce-2" })]);
 		await expect(r.run("show-snapshot", REPO)).resolves.toBe(0);
+		expect(r.out.filter((line) => line.startsWith("#"))).toEqual([]);
 		expect(printed(r).takenAt).toBe(AT);
 	});
 
