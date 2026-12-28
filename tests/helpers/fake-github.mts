@@ -1107,7 +1107,6 @@ export class FakeGitHub {
 			default_branch: repo.default_branch,
 			created_at: repo.created_at,
 			has_issues: repo.has_issues,
-			archived: false,
 			has_wiki: repo.has_wiki,
 			has_projects: repo.has_projects,
 			has_discussions: repo.has_discussions,
