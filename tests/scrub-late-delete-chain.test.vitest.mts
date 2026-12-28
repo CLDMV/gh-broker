@@ -494,7 +494,7 @@ describe("the holding repo's count before the DELETE", () => {
 		const h = await reserved([chainFixture()], 2, (movedOut) => {
 			movedOut["node-2"] = { originalNumber: 2, resolution: "in-holding" };
 		});
-		await deleteCall(h);
+		await expect(deleteCall(h)).resolves.toBeDefined();
 		expect(fn(h.github.repoDelete)).toHaveBeenCalledTimes(1);
 	});
 

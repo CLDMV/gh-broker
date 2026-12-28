@@ -195,7 +195,7 @@ describe("33b, 33c, 33g: the edges of the release", () => {
 
 	it("33b: at 24:00 it saves the release", async () => {
 		const r = rig(open(at(24 * HOUR)));
-		expect(await resolve(r)).toBe(0);
+		await expect(resolve(r)).resolves.toBe(0);
 		expect(r.chainNow().deleteCleared).toBe(iso(T0));
 	});
 
