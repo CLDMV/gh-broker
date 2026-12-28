@@ -250,12 +250,12 @@ export async function readSnapshot(
 	const webhooks = webhookRead.rows;
 
 	// Custom properties, variables, environments. The properties answer is not paged, so a
-	// list of 100 or more is complete: only its rows are checked, never the cap.
+	// list of 100 or more is complete.
 	const props = await walkList(
 		octokit,
 		"GET /repos/{owner}/{repo}/properties/values",
 		{ owner, repo },
-		{ id: (row) => row.property_name, pages: 1 },
+		{ id: (row) => row.property_name, linkOnly: true },
 		opts
 	);
 	if ("why" in props) throw new Error(`GET /repos/{owner}/{repo}/properties/values ${props.why}`);

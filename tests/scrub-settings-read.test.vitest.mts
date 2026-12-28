@@ -178,6 +178,29 @@ describe("what a value leaves out", () => {
 	});
 });
 
+describe("what GitHub says only in part", () => {
+	const OIDC = `${R}/actions/oidc/customization/sub`;
+
+	it("keeps whether a sign-in token names the repo by id, and not the claim's prefix", async () => {
+		const data = { use_default: true, use_immutable_subject: true, sub_claim_prefix: "repo:example-org@1/repo@2" };
+		const { got } = await read({ [OIDC]: { data } });
+		expect(got["actions.oidc"]).toStrictEqual({ value: { use_default: true, use_immutable_subject: true } });
+	});
+
+	it("leaves out who may open issues where GitHub says null", async () => {
+		const graph = { ...GRAPH, issueCreationPolicy: null };
+		const { got } = await read({ "POST /graphql": { data: { data: { repository: graph } } } });
+		expect(got["repo.pulls-policy"]).toStrictEqual({ value: { pulls: "all" } });
+	});
+
+	it("reads 100 autolinks and more, which GitHub doesn't page", async () => {
+		const links = Array.from({ length: 120 }, (_, i) => ({ id: i + 1, key_prefix: `K${i}-`, url_template: "u", is_alphanumeric: true }));
+		const { got, asked } = await read({ [`${R}/autolinks`]: { data: links } });
+		expect(got["repo.autolinks"]).toHaveProperty("value.length", 120);
+		expect(asked.filter((route) => route === `${R}/autolinks`)).toHaveLength(1);
+	});
+});
+
 describe("not available here", () => {
 	it.each([
 		["actions.fork-approval", "actions/permissions/fork-pr-contributor-approval", "Validation Failed", false],
@@ -188,10 +211,11 @@ describe("not available here", () => {
 			"Fork PR workflow settings is not allowed for public repositories.",
 			true
 		]
-	])("%s: a listed 422 says so, another text is thrown", async (id, route, text, isPrivate) => {
+	])("%s: a listed 422 says so, another text is unread", async (id, route, text, isPrivate) => {
 		const over = { ...repoIs({ private: isPrivate }), [`${R}/${route}`]: failure(422, `${text} - https://docs.github.com/x`) };
 		expect((await read(over)).got[id]).toEqual({ unavailable: "visibility" });
-		await expect(read({ ...over, [`${R}/${route}`]: failure(422, "Something else") })).rejects.toThrow(`${id} was not read`);
+		const other = await read({ ...over, [`${R}/${route}`]: failure(422, "Something else") });
+		expect(other.got[id]).toMatchObject({ unread: { why: "refused" } });
 	});
 
 	it("takes switched-off Dependabot alerts for off, and any other 404 for unread", async () => {
@@ -220,6 +244,19 @@ describe("unread and thrown", () => {
 		expect(got["repo.autolinks"]).toHaveProperty("value");
 	});
 
+	it.each([400, 402, 405, 409, 422])("takes a %i for unread, with its reason", async (status) => {
+		const { got } = await read({ [KEYS]: failure(status, "Refused") });
+		expect(got["people.deploy-keys"]).toEqual({ unread: { why: "refused" }, needs: "Administration" });
+		expect(got["repo.autolinks"]).toHaveProperty("value");
+	});
+
+	it("throws a rate limit that GraphQL reports, as a limit", async () => {
+		const errors = [{ type: "RATE_LIMITED", message: "limit" }];
+		const thrown = await read({ "POST /graphql": { data: { errors } } }).catch((err: unknown) => err);
+		expect(String(thrown)).toContain("GitHub's rate limit was reached");
+		expect(whyUnread(thrown).why).toBe("limit");
+	});
+
 	it("says the same of a GraphQL answer that is forbidden", async () => {
 		const errors = [{ type: "FORBIDDEN", message: "Resource not accessible by personal access token" }];
 		const { got } = await read({ "POST /graphql": { data: { errors } } });
@@ -231,7 +268,9 @@ describe("unread and thrown", () => {
 		["a 502", failure(502, "Server Error"), "noanswer", "Server Error"],
 		["a rate limit", failure(429, "slow down"), "limit", "GitHub's rate limit was reached"],
 		["a 401", failure(401, "Bad credentials"), "token", "GitHub refused the token"],
-		["no answer", new Error("socket hang up"), "noanswer", "socket hang up"]
+		["no answer", new Error("socket hang up"), "noanswer", "socket hang up"],
+		["a 408", failure(408, "Request Timeout"), "noanswer", "Request Timeout"],
+		["a rate limit as a 403", failure(403, "You have exceeded a secondary rate limit"), "limit", "GitHub's rate limit was reached"]
 	])("throws %s on, and says the call can be repeated", async (_what, error, why, said) => {
 		const thrown = await read({ [KEYS]: error }).catch((err: unknown) => err);
 		expect(String(thrown)).toContain(`people.deploy-keys was not read: ${said}. The call can be repeated.`);
@@ -244,6 +283,12 @@ describe("unread and thrown", () => {
 
 	it.each([
 		["topics", repoIs({ topics: [1] }), "repo.topics", "topics"],
+		[
+			"claim keys that are texts",
+			{ [`${R}/actions/oidc/customization/sub`]: { data: { use_default: false, include_claim_keys: [1] } } },
+			"actions.oidc",
+			"include_claim_keys"
+		],
 		["a switch that is one", repoIs({ allow_forking: "no" }), "repo.forking", "allow_forking"],
 		["the visibility", repoIs({ private: undefined }), "the repo", "private"],
 		["a GraphQL field", { "POST /graphql": { data: { data: { repository: {} } } } }, "repo.pulls-policy", "issueCreationPolicy"],
