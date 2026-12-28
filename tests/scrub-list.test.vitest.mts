@@ -471,9 +471,10 @@ describe("saved settings that grew end the approval", () => {
 	it("15: a file whose names are of a wrong shape isn't loaded", async () => {
 		const { h } = await single();
 		const state = JSON.parse(readFileSync(h.statePath, "utf8"));
+		expect(readScrubFile(h.statePath).status).toBe("ok");
 		state.reservation.said.list = [1];
 		writeFileSync(h.statePath, JSON.stringify(state));
-		expect(() => readScrubFile(h.statePath)).toThrow();
+		expect(readScrubFile(h.statePath).status).toBe("corrupt");
 	});
 
 	it.each([
