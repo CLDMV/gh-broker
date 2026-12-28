@@ -154,6 +154,13 @@ export const SCRUB_LIST: readonly ScrubEntry[] = [
 					'kinds "open" (not a continuation, which needs none) and "delete": losses the call takes on, shown in the approval. "release.tags": the tags of immutable releases can never be used again under the repo name. A batch names it per item.'
 				)
 			),
+			unread: optional(
+				listOf(
+					text(),
+					'kind "delete": settings GitHub won\'t tell the broker, by the id the refusal gives. Before you name one, ask the owner in the chat to look at its page, and note down what is there. A batch lists them per item.',
+					{ empty: true }
+				)
+			),
 			pulls: optional(
 				mapOf(
 					wholeNumber(undefined, { min: 0 }),
@@ -173,6 +180,7 @@ export const SCRUB_LIST: readonly ScrubEntry[] = [
 						owner: repoOwner("the repo owner"),
 						repo: repoName("the repo name"),
 						accept: optional(losses('as "accept" above')),
+						unread: optional(listOf(text(), 'step "delete": as "unread" above', { empty: true })),
 						budgets: optional(budgetsOf('step "open": one non-negative integer per budget name, their sum ≤ maxOps', () => SCRUB_BUDGETS)),
 						pulls: optional(
 							mapOf(wholeNumber(undefined, { min: 0 }), 'step "delete": { saved: n } when the repo has pull requests', { keys: ["saved"] })
@@ -193,20 +201,21 @@ export const SCRUB_LIST: readonly ScrubEntry[] = [
 			by: "kind",
 			cases: {
 				open: { takes: ["owner", "repo", "scrubId", "budgets"], may: ["continuation", "accept"] },
-				delete: { takes: ["owner", "repo"], may: ["accept", "pulls"] },
+				delete: { takes: ["owner", "repo"], may: ["accept", "pulls", "unread"] },
 				npm_ack: { takes: ["owner", "repo", "packages"] },
 				batch: {
 					takes: ["scrubId", "step", "items"],
 					refuses: {
 						continuation: "reserve: a continuation open is a §3b reservation, not a batch — reserve it without the batch kind",
-						accept: 'reserve: "accept" belongs on each item in "items"'
+						accept: 'reserve: "accept" belongs on each item in "items"',
+						unread: 'reserve: "unread" belongs on each item in "items"'
 					},
 					// What an item of the step takes, beyond its owner and repo.
 					choose: {
 						by: "step",
 						cases: {
 							open: { takes: [], may: ["budgets", "accept"] },
-							delete: { takes: [], may: ["accept", "pulls"] },
+							delete: { takes: [], may: ["accept", "pulls", "unread"] },
 							npm_ack: { takes: ["packages"] }
 						}
 					}

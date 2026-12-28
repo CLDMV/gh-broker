@@ -22,7 +22,7 @@ import { deleteWaits } from "./moves.ts";
 import { iso } from "./narrow.ts";
 import { haltsOf, phaseRefusal, resumeCommand } from "./phases.ts";
 import { shownByList } from "./reads.ts";
-import { settingsChanged, settingsUnread, type SavedSettings } from "./saved-settings.ts";
+import { gapRefusal, gapsOf, settingsChanged, type SavedSettings } from "./saved-settings.ts";
 import {
 	ackCovers,
 	grantLive,
@@ -112,10 +112,15 @@ export function retakeWay(chain: ChainRecord, take: string, then: string, lead?:
 }
 
 /**
- * Why the settings read now don't let a delete go on: they have to be the saved ones, both ways, and all read. A change
- * ends an approval; what only can't be read keeps it.
+ * Why the settings read now don't let a delete go on: they have to be the saved ones, both ways, and all read or named in
+ * `unread`. A change ends an approval. What can't be read keeps one that names nothing, and ends one that names others.
  */
-export function settingsStop(chain: ChainRecord | undefined, now: SavedSettings): Refusal | undefined {
+export function settingsStop(
+	chain: ChainRecord | undefined,
+	now: SavedSettings,
+	named: readonly string[] = [],
+	at: "reserve" | "use" = "use"
+): Refusal | undefined {
 	if (!chain?.snapshot) return undefined;
 	const saved = chain.snapshot.settings;
 	const way = (take: string): string => {
@@ -124,10 +129,11 @@ export function settingsStop(chain: ChainRecord | undefined, now: SavedSettings)
 	};
 	// A snapshot an older version took has no settings.
 	if (!saved) return { keeps: false, text: `the snapshot at ${chain.oldName} has no saved settings${way(" — take ")}` };
-	const changed = settingsChanged(saved, now);
+	const changed = settingsChanged(saved, now, named);
 	if (changed) return { keeps: false, text: `${changed}${way(". Run ")}` };
-	const unread = settingsUnread(now);
-	return unread === undefined ? undefined : { keeps: true, text: `${unread}.` };
+	const gaps = gapsOf(now).filter(({ id }) => !named.includes(id));
+	if (gaps.length === 0) return undefined;
+	return { keeps: named.length === 0, text: gapRefusal(chain.oldName, gaps, named, at) };
 }
 
 /** M1: the ONE halt gate — the primary halt or any accumulated one halts the chain.

@@ -224,6 +224,8 @@ export interface ReadSetting {
 	required?: readonly string[];
 	absent?: Absent;
 	read(at: At, reads: SettingReads): Promise<unknown>;
+	/** The kinds of place in a value that hold somebody GitHub doesn't name. */
+	unnamed?(value: unknown): string[];
 	/** The names a saved value holds, for an entry that has names. Never a value of the setting. */
 	items?(value: unknown): string[];
 	/** An entry that writes is a {@link Setting}, in {@link SETTINGS}. */
@@ -347,6 +349,29 @@ const EXCEPTED = {
 	pushAllowances: "push",
 	reviewDismissalAllowances: "dismiss"
 };
+
+/** What each of those lists lets somebody do. */
+const ALLOWED: Record<keyof typeof EXCEPTED, string> = {
+	bypassForcePushAllowances: "bypass",
+	bypassPullRequestAllowances: "bypass",
+	pushAllowances: "push access",
+	reviewDismissalAllowances: "review dismissal"
+};
+
+/** The kinds of list in the branch protection rules that hold an actor GitHub doesn't name. */
+function unnamedExceptions(value: unknown): string[] {
+	const rules = snapshotRows("rules.branch-protection", value, "pattern");
+	const unnamed = (entry: unknown): boolean => isRecord(entry) && Object.keys(entry).length === 0;
+	const kinds = Object.entries(ALLOWED).flatMap(([list, kind]) =>
+		rules.some((rule) => {
+			const entries = rule[list];
+			return Array.isArray(entries) && entries.some(unnamed);
+		})
+			? [kind]
+			: []
+	);
+	return [...new Set(kinds)];
+}
 
 const RULES_QUERY = `query($owner:String!$repo:String!$after:String){repository(owner:$owner name:$repo){branchProtectionRules(first:50 after:$after){totalCount pageInfo{hasNextPage endCursor}nodes{id pattern allowsDeletions allowsForcePushes blocksCreations dismissesStaleReviews isAdminEnforced lockAllowsFetchAndMerge lockBranch requireLastPushApproval requiresApprovingReviews requiresCodeOwnerReviews requiresCommitSignatures requiresConversationResolution requiresDeployments requiresLinearHistory requiresStatusChecks requiresStrictStatusChecks restrictsPushes restrictsReviewDismissals requiredApprovingReviewCount requiredDeploymentEnvironments requiredStatusChecks{context app{id slug}}}}}}`;
 
@@ -611,6 +636,7 @@ export const READ_SETTINGS = {
 		}
 	},
 	"rules.branch-protection": {
+		unnamed: unnamedExceptions,
 		needs: "Administration",
 		items: rowNames("rules.branch-protection", "pattern"),
 		read: async (at, reads) => {

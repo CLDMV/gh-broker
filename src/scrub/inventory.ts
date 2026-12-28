@@ -34,6 +34,8 @@ export interface Sources {
 	refs?: number;
 	/** How many issues wait in the holding repo. */
 	issues?: number;
+	/** A line for each setting a delete's reserve names as unread. */
+	named?: string[];
 }
 
 /** Names, or a count. `[]` and 0: there is none. `undefined`: not looked, or not known. */
@@ -313,8 +315,8 @@ export const INVENTORY: readonly Entry[] = [
 	hand("rules.admin-bypass", 69, "\"Administrators may bypass\" off", NO_CALL,
 		{ page: "settings/environments", ...saved("environments.bypass") }),
 	look("rules.environment-pins", 70, "Pinned environments", { find: noEnvironments }),
-	look("rules.rulesets", 71, "Ruleset", { repo: "plan" }),
-	look("rules.branch-protection", 72, "Branch protection", { repo: "plan", numbered: true }),
+	look("rules.rulesets", 71, "Ruleset", { repo: "plan", page: "settings/rules" }),
+	look("rules.branch-protection", 72, "Branch protection", { repo: "plan", page: "settings/branches", numbered: true }),
 	hand("rules.org-rulesets", 73, "An organization ruleset that names this repo", ORG_RIGHT),
 	lost("rules.bypass-record", 74, "Record of who bypassed a rule", GITHUBS_OWN),
 	back("actions.permissions", 75, "Actions on or off, and allowed actions"),
@@ -552,13 +554,15 @@ function entryLines(name: Headed, lines: Line[], repo: string, { counted = false
 const absent = (name: string): name is keyof typeof ABSENT => Object.hasOwn(ABSENT, name);
 
 /** The headed blocks of a list; a section without a line is left out. */
-function headed(sections: Shown, repo: string, how: How): Blocks {
+function headed(sections: Shown, repo: string, how: How, named: string[] = []): Blocks {
 	const blocks: Blocks = {};
 	for (const name of SHOWN) {
 		const lines = sections[name];
-		if (lines.length === 0) continue;
+		// What GitHub doesn't say of this repo starts with what the call named.
+		const extra = name === "unknown" ? named : [];
+		if (lines.length === 0 && extra.length === 0) continue;
 		if (absent(name)) blocks[name] = [`${ABSENT[name]}: ${lines.map((line) => line.entry.label).join("; ")}`];
-		else blocks[name] = [heading(name, repo, how), ...entryLines(name, lines, repo, how).map((line) => `- ${line}`)];
+		else blocks[name] = [heading(name, repo, how), ...[...extra, ...entryLines(name, lines, repo, how)].map((line) => `- ${line}`)];
 	}
 	return blocks;
 }
@@ -569,24 +573,27 @@ const UNSAVED_YET = " The settings are saved when the session opens, so their na
 /** The list in one repo's approval. */
 export function listBlocks(repo: string, sources: Sources, how: How): Blocks {
 	const head = `The list. ${UNLOOKED}${sources.saved ? "" : UNSAVED_YET}`;
-	return { head: [head], ...headed(shown(sources), repo, how) };
+	return { head: [head], ...headed(shown(sources), repo, how, sources.named) };
 }
 
 /** The list in a batch's approval: below each repo's line what has names in that repo, and once for all of them every
  * entry with its reason, in the first section any repo gives it. */
 export function batchList(all: Sources[], how: How): { under: Blocks[]; common: string[] } {
 	const repos = all.map(shown);
-	const under = repos.map((repo) => ({
-		head: SHOWN.flatMap((name) =>
-			repo[name]
-				.filter(
-					({ entry, found, unsaid }) =>
-						unsaid !== undefined ||
-						(Array.isArray(found) && found.length > 0) ||
-						(entry.id === "code.refs" && typeof found === "number" && found > 0)
-				)
-				.map((line) => `- ${namesLine(line, name === "back" && how.counted === true)}`)
-		)
+	const under = repos.map((repo, i) => ({
+		head: [
+			...(all[i]?.named ?? []).map((line) => `- ${line}`),
+			...SHOWN.flatMap((name) =>
+				repo[name]
+					.filter(
+						({ entry, found, unsaid }) =>
+							unsaid !== undefined ||
+							(Array.isArray(found) && found.length > 0) ||
+							(entry.id === "code.refs" && typeof found === "number" && found > 0)
+					)
+					.map((line) => `- ${namesLine(line, name === "back" && how.counted === true)}`)
+			)
+		]
 	}));
 	const once: Shown = { first: [], lost: [], byHand: [], unknown: [], back: [], none: [], onlyPublic: [], onlyPrivate: [] };
 	const placed = new Set<string>();

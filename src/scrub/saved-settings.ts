@@ -16,7 +16,7 @@
 /** The settings a snapshot saves, and the one answer to "is this still the same setting". Reads nothing. */
 
 import { namedUpTo } from "../core/escape-text.ts";
-import { READ_SETTINGS, type Answer, type ReadSetting } from "../core/verbs/scrub/settings.ts";
+import { READ_SETTINGS, type Answer, type Permission, type ReadSetting } from "../core/verbs/scrub/settings.ts";
 import { INVENTORY } from "./inventory.ts";
 import { isRecord } from "./narrow.ts";
 
@@ -101,17 +101,20 @@ function textOf(id: string, answer: Answer | undefined): string {
 
 const labelOf = (id: string): string => INVENTORY.find((entry) => entry.id === id)?.label ?? id;
 
-/** The settings that are different now from what was saved. What isn't read now isn't judged: it is never "gone". */
-function changedIds(saved: SavedSettings, now: SavedSettings): string[] {
+/** The settings that are different now from what was saved. What isn't read now isn't judged: it is never "gone". One
+ * named in `unread` that the snapshot lacks and that turns out to hold nothing is no change. */
+function changedIds(saved: SavedSettings, now: SavedSettings, named: readonly string[] = []): string[] {
 	return [...new Set([...Object.keys(saved), ...Object.keys(now)])].filter((id) => {
 		const current = now[id];
-		return !(current && notRead(id, current)) && textOf(id, saved[id]) !== textOf(id, current);
+		const before = saved[id];
+		if (named.includes(id) && before && notRead(id, before) && holdsNothing(id, current)) return false;
+		return !(current && notRead(id, current)) && textOf(id, before) !== textOf(id, current);
 	});
 }
 
 /** {@link changedIds} by name and never by value, `undefined` when none is. */
-export function settingsChanged(saved: SavedSettings, now: SavedSettings): string | undefined {
-	const changed = changedIds(saved, now);
+export function settingsChanged(saved: SavedSettings, now: SavedSettings, named?: readonly string[]): string | undefined {
+	const changed = changedIds(saved, now, named);
 	return changed.length === 0 ? undefined : `these settings changed since the snapshot: ${changed.map(labelOf).join(", ")}`;
 }
 
@@ -179,19 +182,101 @@ export function refsLine(old: string[] | undefined, now: string[] | undefined): 
 	return `Not in the new repo, of the old repo's ${old.length} branches and tags: ${missing.length} (${namedUpTo(missing, 20)}). Push them, unless they were left out on purpose.`;
 }
 
-/** Why a setting that doesn't count as read refuses, and the way on. */
-function whyNotRead(answer: Answer): string {
-	const stuck = "this version can't delete while that holds";
-	if (!("unread" in answer)) return `GitHub didn't say — call again; ${stuck}`;
-	const { why } = answer.unread;
-	if (why === "refused") return `GitHub refused the request — call again; ${stuck}`;
-	const grant = answer.needs && `grant the scrub token ${answer.needs}, then call again`;
-	if (why === "unsure") return `GitHub's answer doesn't settle it — ${grant ?? `no permission helps, and ${stuck}`}`;
-	return `could not be read — ${grant}`;
+/** A setting a delete can't count as read: GitHub gives nothing of it, or not who is meant in it. */
+export type Gap = { id: string; said: string; why: string; needs?: Permission; kinds?: string[] };
+
+/** The one answer to whether a setting is read in full, `undefined` when it is. `said` is for a refusal, `why` for the
+ * bracket in an approval. */
+export function gapOf(id: string, answer: Answer): Gap | undefined {
+	const unread = "could not be read";
+	if ("unread" in answer) {
+		const { needs } = answer;
+		const may = (status: number, verb: string): string => (needs ? `${status}, ${verb} ${needs}` : String(status));
+		const by = {
+			forbidden: [unread, may(403, "needs")],
+			missing: [unread, may(404, "may need")],
+			unsure: ["GitHub's answer doesn't settle it", "GitHub's answer doesn't settle it"],
+			refused: ["GitHub refused the request", "GitHub refused the request"]
+		};
+		const why = answer.unread.why;
+		const [said, bracket] = why === "forbidden" || why === "missing" || why === "unsure" ? by[why] : by.refused;
+		return { id, said: said ?? unread, why: bracket ?? unread, ...(needs && why !== "refused" ? { needs } : {}) };
+	}
+	if (leftOut(id, answer)) return { id, said: "GitHub didn't say", why: "GitHub didn't say" };
+	const kinds = "value" in answer && answer.value !== null ? (ENTRIES.get(id)?.unnamed?.(answer.value) ?? []) : [];
+	if (kinds.length === 0) return undefined;
+	const who = "somebody GitHub doesn't name";
+	return { id, said: `names ${who} (${kinds.join(", ")})`, why: who, kinds };
 }
 
-/** Why a delete is refused over a setting that can't be read now, `undefined` when all can. */
-export function settingsUnread(now: SavedSettings): string | undefined {
-	const unread = Object.entries(now).flatMap(([id, answer]) => (notRead(id, answer) ? [`${labelOf(id)}: ${whyNotRead(answer)}`] : []));
-	return unread.length === 0 ? undefined : `${unread.join("; ")}, so the delete is refused`;
+/** The settings read now that aren't read in full. */
+export const gapsOf = (now: SavedSettings): Gap[] => Object.entries(now).flatMap(([id, answer]) => gapOf(id, answer) ?? []);
+
+/** Whether a setting's value says there is none of it. */
+function holdsNothing(id: string, answer: Answer | undefined): boolean {
+	if (!answer || !("value" in answer) || leftOut(id, answer)) return false;
+	if (answer.value === null) return true;
+	const names = ENTRIES.get(id)?.items?.(answer.value) ?? (Array.isArray(answer.value) ? answer.value : undefined);
+	return names?.length === 0;
+}
+
+/** The page of a setting below the repo's address. */
+const linkOf = (repo: string, id: string): string =>
+	`https://github.com/${repo}/${INVENTORY.find((entry) => entry.id === id)?.page ?? (id === "code.refs" ? "branches" : "settings")}`;
+
+/** The setting and what stands in the way of reading it. */
+const gapText = ({ id, said }: Gap): string => `${labelOf(id)}: ${said}`;
+
+/**
+ * Why a delete doesn't go on over settings that aren't read in full and weren't named in `unread`, with the way on.
+ * `named`: what the approval names; without any it is kept.
+ */
+export function gapRefusal(repo: string, gaps: Gap[], named: readonly string[], at: "reserve" | "use"): string {
+	const ids = JSON.stringify([...named, ...gaps.map(({ id }) => id)]);
+	if (at === "use") {
+		if (named.length > 0)
+			return `${gaps.map(({ id }) => labelOf(id)).join(", ")} can't be read any more, so the approval is void. Reserve the delete again.`;
+		return `${gaps.map(gapText).join("; ")}. Call again, or reserve again with unread: ${ids}.`;
+	}
+	const grants = [...new Set(gaps.flatMap(({ needs }) => needs ?? []))];
+	const ask = grants.length > 0 ? `Grant the scrub PAT ${grants.join(" and ")} and call again; or ask` : "Ask";
+	const links = gaps.map(({ id }) => linkOf(repo, id)).join(" and ");
+	return `${gaps.map(gapText).join("; ")}. ${ask} the owner in the chat to look at ${links}, note down what is there, and reserve with unread: ${ids}.`;
+}
+
+/**
+ * Why `unread` can't be taken as it is, by the position and never the value: each entry is a setting this version reads,
+ * once, and one that isn't read in full now.
+ */
+export function namedRefusal(unread: readonly string[], now: SavedSettings): string | undefined {
+	for (const [i, id] of unread.entries()) {
+		const at = `unread[${i + 1}]`;
+		if (!ENTRIES.has(id) && id !== "code.refs") return `${at} is not a setting this version reads`;
+		const first = unread.indexOf(id);
+		if (first < i) return `${at} repeats unread[${first + 1}]`;
+		const answer = now[id];
+		if (!answer || !gapOf(id, answer)) return `${at} names a setting that was read; leave it out`;
+	}
+	return undefined;
+}
+
+/** What an approval says of each named setting, before its code. `saved` is what the snapshot has. */
+export function unreadLines(repo: string, unread: readonly string[], now: SavedSettings, saved: SavedSettings | undefined): string[] {
+	return unread.flatMap((id) => {
+		const answer = now[id];
+		const gap = answer && gapOf(id, answer);
+		if (!gap) return [];
+		const look = `Look at the page before you give the code: ${linkOf(repo, id)}`;
+		if (gap.kinds) return [`${labelOf(id)} names ${gap.why} (${gap.kinds.join(", ")}). Who it is will be lost. ${look}`];
+		const before = saved?.[id];
+		const held = before && "value" in before && !gapOf(id, before) ? " The snapshot has what it held then; a later change is lost." : "";
+		return [`${labelOf(id)} couldn't be read (${gap.why}). It is lost if there is any.${held} ${look}`];
+	});
+}
+
+/** What `finish` and manual.md say of the settings the delete was sent without, `undefined` when there were none. */
+export function notReadLine(repo: string, unread: readonly string[] | undefined): string | undefined {
+	if (!unread?.length) return undefined;
+	const each = unread.map((id) => `${labelOf(id)} (${linkOf(repo, id)})`);
+	return `Not read before the delete, put back by hand what was noted: ${each.join(", ")}.`;
 }

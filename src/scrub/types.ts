@@ -173,6 +173,8 @@ export interface Said {
 	waits: string[];
 	/** The names in the saved settings, each as `<kind>:<name>`. */
 	list: string[];
+	/** The settings the delete's reserve named in `unread`. */
+	unread: string[];
 	locks: number[];
 	stands: Stands;
 }
@@ -198,6 +200,7 @@ const SAID: { [K in keyof Said]: (v: unknown) => v is Said[K] } = {
 	pulls: isNumbers,
 	waits: isTexts,
 	list: isTexts,
+	unread: isTexts,
 	locks: isNumbers,
 	stands: isStands
 };
@@ -351,6 +354,8 @@ export interface ChainRecord {
 	delete: { attempted: string | null; confirmed: string | null; retries?: number };
 	/** The DELETEs sent for this chain that aren't settled, one time each (the time `delete.attempted` had when it was sent). A call takes its own entry out after a refusal that proves nothing was written, or in the save that confirms its own successful DELETE. */
 	deleteSent?: string[];
+	/** The settings the DELETE was sent without having read, by id. */
+	unreadAtDelete?: string[];
 	/** Set by root's `resolve <chain> delete`, or by the save that confirms a lone unanswered DELETE: every entry up to this time is settled. An entry is open when it is later than this. */
 	deleteCleared?: string;
 	/** Moves sent and not yet confirmed, by the issue's node id: the time of the last request. Saved before it is sent; only shown
@@ -1051,6 +1056,7 @@ const CHAIN_FIELDS: Fields<Optional<ChainRecord>> = {
 				? { is: { at: v.at, differs: [...v.differs], ...(v.unread === undefined ? {} : { unread: [...v.unread] }) } }
 				: undefined,
 	deleteSent: listed(isIso),
+	unreadAtDelete: listed(isText),
 	deleteCleared: when(isIso),
 	transfers: mapped((at) => (isIso(at) ? at : undefined)),
 	unlocked: mapped((debt, key) => {
@@ -1070,7 +1076,16 @@ const CHAIN_FIELDS: Fields<Optional<ChainRecord>> = {
 
 type ChainField = keyof typeof CHAIN_FIELDS;
 /** The chain fields whose refusal names the chain only. */
-const UNNAMED = new Set<ChainField>(["npmProvenance", "ownerType", "pulls", "deleteSent", "deleteCleared", "transfers", "haltMore"]);
+const UNNAMED = new Set<ChainField>([
+	"npmProvenance",
+	"ownerType",
+	"pulls",
+	"deleteSent",
+	"unreadAtDelete",
+	"deleteCleared",
+	"transfers",
+	"haltMore"
+]);
 
 /** A chain's optional fields, all of them or those `names` asks for; notes the place of one that can't be read. */
 function chainFields(v: Record<string, unknown>, place: Place, ...names: ChainField[]) {
