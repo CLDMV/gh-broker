@@ -419,6 +419,56 @@ describe("the actions over an open move", () => {
 		expect(transferNode).toHaveBeenCalledTimes(1);
 	});
 
+	/** A move back after the delete that gets no answer: the issue arrives under a new id, and its first move came from
+	 * the deleted repo. A move giving a new id and keeping the creation time was seen on GitHub. How a deleted repo shows
+	 * as a source was not: it is taken to be hidden. */
+	const arrivesUnanswered = () => {
+		let sent = false;
+		let listed = false;
+		const transferNode = vi.fn(async () => {
+			sent = true;
+			throw noAnswer();
+		});
+		const t = broker(
+			created(),
+			{
+				issueNodeById: vi.fn(async () => (sent ? undefined : at("n4", 1, HOLDING_ID))),
+				issuesAt: vi.fn(async () => (listed ? [{ nodeId: "n4-new", number: 4, from: [null, HOLDING_ID] }] : [])),
+				issueAt: vi.fn(async () =>
+					listed ? { gone: false, nodeId: "n4-new", id: 900, number: 4, body: "", createdAt: iso(T0), author: "repo-scrub" } : undefined
+				),
+				transferNode
+			},
+			NEW_ID
+		);
+		return { ...t, transferNode, arrive: () => (listed = true) };
+	};
+
+	it("a move back after the delete is taken up although the issue's first source is hidden", async () => {
+		const t = arrivesUnanswered();
+		await expect(t.run("issue_transfer_back", { originalNumber: 4 })).rejects.toThrow();
+		t.arrive();
+		await expect(t.run("issue_transfer_back", { originalNumber: 4 })).resolves.toMatchObject({ adopted: true, landed: 4 });
+		expect(t.stored().movedOut.n4).toMatchObject({ resolution: "transferred-back", landedNumber: 4, landedNode: "n4-new" });
+		expect(t.transferNode).toHaveBeenCalledTimes(1);
+	});
+
+	it("but not while another record's transfer of that second is unsettled, and the way on is named", async () => {
+		const t = arrivesUnanswered();
+		await expect(t.run("issue_transfer_back", { originalNumber: 4 })).rejects.toThrow();
+		const state = t.h.readState();
+		state.scrubs["scrub-1"]!.chains.push(
+			chain({ oldName: "example-org/other", oldId: 12, phase: "snapshotted", movedOut: { "pending:o1": held(1) } })
+		);
+		t.h.store.write(state);
+		t.arrive();
+		await expect(t.run("issue_transfer_back", { originalNumber: 4 })).rejects.toThrow(
+			/the transfer of o1 is unsettled: settle it with "sudo gh-broker scrub resolve example-org\/other o1"/
+		);
+		expect(t.stored().movedOut.n4).toMatchObject({ resolution: "in-holding" });
+		expect(t.transferNode).toHaveBeenCalledTimes(1);
+	});
+
 	it("13: an issue that failed before and reads in the old repo under its recorded number is not counted as back", async () => {
 		const transferNode = vi.fn();
 		const { run, stored } = broker(before({ movedOut: { n4: held(4) }, retry: ["n4"] }), {
