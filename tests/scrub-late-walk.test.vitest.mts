@@ -85,11 +85,14 @@ const back = (h: Harness) => h.call({ action: "issue_transfer_back", originalNum
 describe("37: issue_transfer_back after a released delete", () => {
 	it("37b: the issue is in the archive, with its author, when the transfer is sent", async () => {
 		const h = rig(walkChain(), "example-user");
+		// Read while the transfer is sent, checked after: a failed check inside the send would only look like no answer.
+		let sent: unknown;
 		fn(h.github.transferNode).mockImplementation(async () => {
-			expect(archive(h)).toMatchObject([{ originalNumber: 1, movedBack: true, author: "example-user" }]);
+			sent = archive(h);
 			return { number: 1, fullName: NAME };
 		});
 		await back(h);
+		expect(sent).toMatchObject([{ originalNumber: 1, movedBack: true, author: "example-user" }]);
 		expect(fn(h.github.transferNode)).toHaveBeenCalledTimes(1);
 		expect(chainOf(h).movedOut["node-1"]!.resolution).toBe("transferred-back");
 	});
