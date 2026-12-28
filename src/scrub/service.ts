@@ -4420,8 +4420,9 @@ export class ScrubService implements ScrubVerbs {
 
 	/**
 	 * The save of what GitHub answered: the section gets a fresh read. A save refused because of another writer runs
-	 * the section once more, with all its checks, under the lock, so it waits for that writer. `did` says what GitHub
-	 * did, if it did something; `warn` what must not be done for the record's sake.
+	 * the section once more, with all its checks, under the lock: it waits for that writer, or tries once when a wait
+	 * for the same one already ran out. `did` says what GitHub did, if it did something; `warn` what must not be done
+	 * for the record's sake.
 	 */
 	private savingAnswer<T>(
 		did: string,
