@@ -239,10 +239,14 @@ describe("what keeps the halt", () => {
 	it("a code that is refused", async () => {
 		const h = settling(halted(foreign()));
 		await h.approval({ halts: ["foreign"] });
+		// Looked at while the code is checked: a refusal's own save could put an early one back.
+		let then: unknown;
 		h.gate.authorizeOnce.mockImplementationOnce(() => {
+			then = h.stored();
 			throw new Error("wrong code");
 		});
 		await expect(h.open()).rejects.toThrow(/wrong code/);
+		expect(then).toMatchObject({ offset: 0, halt: { kind: "foreign" } });
 		await kept(h);
 	});
 
