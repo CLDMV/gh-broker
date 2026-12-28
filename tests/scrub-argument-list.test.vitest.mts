@@ -93,6 +93,15 @@ describe("the argument list", () => {
 		}
 	});
 
+	it("gives reserve's rules as before: one for the last kind with what the others share, one for each that needs more", () => {
+		const when = (kind: string) => ({ properties: { kind: { const: kind } }, required: ["kind"] });
+		expect(SCRUB_ACTIONS.find((a) => a.action === "reserve")?.schema.allOf).toEqual([
+			{ if: when("batch"), then: { required: ["scrubId", "step", "items"] }, else: { required: ["owner", "repo"] } },
+			{ if: when("open"), then: { required: ["scrubId", "budgets"] } },
+			{ if: when("npm_ack"), then: { required: ["packages"] } }
+		]);
+	});
+
 	it("is what the help serves, in the same order", () => {
 		expect(SCRUB_ACTIONS.map((a) => a.action)).toEqual(SCRUB_LIST.map((e) => e.action));
 		for (const [i, entry] of SCRUB_LIST.entries()) expect(SCRUB_ACTIONS[i]?.schema).toEqual(helpSchema(entry));
