@@ -143,10 +143,11 @@ describe("the list in a delete's approval", () => {
 			"The list. What couldn't be looked at is listed too, whether the repo has it or not.",
 			"DO FIRST, before you give the code. Afterwards it is too late",
 			...lines(DO_FIRST),
+			"- This version doesn't set these again yet. Note them down before the delete; they can be set again afterwards: Who may open pull requests and issues; Whether pull requests are on; Whether forking is allowed; Sponsor button; Rights of the workflow token; Access from other repos; Workflows from forks in a private repo; How long logs are kept; Name format in cloud sign-in tokens; Immutable releases",
 			"- An issue that has to be written again loses these, and this version doesn't save them. Note them down before the delete; they can be set again afterwards: Type of an issue; Parent of an issue that is written again",
 			'- A move may drop or change these, and this version doesn\'t save them yet. Note them down before the issues are moved: Order of sub-issues; "Relates to"; Status of an issue',
-			"- This version saves only how many there are and doesn't restore them. Note down title, key and whether it may write, and add them again by hand: Deploy key (1) — https://github.com/example-org/repo/settings/keys",
-			"- This version doesn't read these. Look before you give the code, and note down what is there: Topics; Who may open pull requests and issues; Whether pull requests are on; Whether forking is allowed; Sponsor button; Automatic link; Open invitation; Variable for agents; Pinned environments; Ruleset; Branch protection; Rights of the workflow token; Access from other repos; Workflows from forks in a private repo; How long logs are kept; Actions policy; Name format in cloud sign-in tokens; Cache limits; Workflow that was switched off; Own search pattern; Code scanning setup; AI scan; Code quality setup; Immutable releases; Dependabot runner choice; Copilot review settings",
+			"- This version doesn't restore them. Note down title, key and whether it may write, and add them again by hand: Deploy key (1) — https://github.com/example-org/repo/settings/keys",
+			"- This version doesn't read these. Look before you give the code, and note down what is there: Variable for agents; Pinned environments; Cache limits; Own search pattern; Code scanning setup; AI scan; Code quality setup; Dependabot runner choice; Copilot review settings",
 			"LOST, and why",
 			"- GitHub writes or sets these itself and takes no old ones: Creation date; Internal id; Traffic statistics; Release dates (2); Release authors; Download counts (5); Record of webhook deliveries; Record of who bypassed a rule; Workflow runs",
 			"- GitHub sets it only when a repo is made from that one, and that would bring its content along: Link to the repo it was forked or generated from",
@@ -162,7 +163,7 @@ describe("the list in a delete's approval", () => {
 			"BY HAND, and why",
 			"- The new repo is private. If the old one was public or internal, change it after looking at the result: Visibility — https://github.com/example-org/repo/settings",
 			"- These can only be set on the website: Social preview picture https://github.com/example-org/repo/settings; Listing on the Marketplace, if any",
-			"- The agent does these, and nothing checks that it did. Look afterwards: Branches, tags and commits; Labels, milestone and closed state of an issue that is written again; Pinned issues",
+			"- The agent does these, and nothing checks that it did. Look afterwards: Labels, milestone and closed state of an issue that is written again; Pinned issues",
 			"- A move keeps it. An older text with the removed thing can still show there: Edit history of moved issues",
 			"- No call creates or sets these: Own discussion categories, if any; Pinned discussions, if any; Copilot coding agent settings",
 			"- GitHub may delete them with the repo or leave them without a link to it. The approval names each one after 'Packages found': Packages",
@@ -194,7 +195,7 @@ describe("the list in a delete's approval", () => {
 			"- Variable of the repo: REGION",
 			"- Environment: prod",
 			"- Name and owner; Description, homepage, template switch and sign-off switch; Which features are on; Merge settings and default merge messages; Default branch; Issues: 1; Issue numbers; Labels and milestone of a moved issue; Locked issues; Reactions on moved issues; Variables of environments; Organization secrets and variables for Actions and Dependabot shared with the repo; Actions on or off, and allowed actions",
-			"CHECKED, AND THERE IS NONE: Custom property; Tags of immutable releases; Numbers of pull requests; Texts, comments and reviews of pull requests; Edit history of pull requests; Reactions on pull requests; Timeline of pull requests; Webhook without a usable address; Part of an environment's protection; App's rule on an environment; \"Administrators may bypass\" off; Archived mark; SHA-256 format",
+			"CHECKED, AND THERE IS NONE: Topics; Custom property; Automatic link; Branches, tags and commits; Tags of immutable releases; Numbers of pull requests; Texts, comments and reviews of pull requests; Edit history of pull requests; Reactions on pull requests; Timeline of pull requests; Open invitation; Webhook without a usable address; Part of an environment's protection; App's rule on an environment; \"Administrators may bypass\" off; Ruleset; Branch protection; Actions policy; Workflow that was switched off; Archived mark; SHA-256 format",
 			"ONLY IN PUBLIC REPOS, so not here: Interaction limit; Limit on open pull requests; Public forks; Approval for forks; Private vulnerability reports",
 			"END OF LIST"
 		]);
@@ -491,7 +492,7 @@ describe("saved settings that grew end the approval", () => {
 });
 
 describe("manual.md leaves out what there is none of", () => {
-	const KEYS = "Deploy key: 1 — This version saves only how many there are";
+	const KEYS = "Deploy key: 1 — This version doesn't restore them.";
 	const manual = (h: H): string => readFileSync(join(dirname(h.statePath), "manual.md"), "utf8");
 
 	it.each([
@@ -629,7 +630,7 @@ describe("the list's frame", () => {
 		expect(await summaryOf(ready(chain), DELETE)).toContain("- Label: a, b; c");
 		const many = await summaryOf(ready(chain), batch("delete"));
 		expect(many).toContain("- Label: a, b; c");
-		expect(one(many, "- This version doesn't read these.")).toContain("Topics; Who may open");
+		expect(one(many, "- This version doesn't read these.")).toContain("Cache limits; Own search pattern");
 	});
 
 	it("S7: the refusal names ten new settings in the table's words, on one line, and how many more", async () => {

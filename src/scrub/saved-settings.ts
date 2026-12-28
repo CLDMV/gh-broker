@@ -56,6 +56,36 @@ function leftOut(id: string, answer: Answer): boolean {
 /** A setting that doesn't count as read. */
 const notRead = (id: string, answer: Answer): boolean => "unread" in answer || leftOut(id, answer);
 
+const ENTRIES = new Map(Object.entries<ReadSetting>(READ_SETTINGS));
+
+/**
+ * What a list says of the saved settings: the names each holds (`[]`: there is none), why one gives none, and the number
+ * of branches and tags, whose names no list shows. Throws when a saved value can't be read.
+ */
+export function savedSettingNames(saved: SavedSettings): {
+	names: Record<string, string[]>;
+	unsaid: Record<string, string>;
+	refs?: number;
+} {
+	const names: Record<string, string[]> = {};
+	const unsaid: Record<string, string> = {};
+	let refs: number | undefined;
+	for (const [id, answer] of Object.entries(saved)) {
+		if ("unread" in answer) unsaid[id] = "couldn't be read";
+		else if (leftOut(id, answer)) unsaid[id] = "GitHub didn't say";
+		else if ("unavailable" in answer) unsaid[id] = "not available";
+		else if (id === "code.refs") {
+			if (!Array.isArray(answer.value)) throw new Error("the snapshot's code.refs cannot be read");
+			refs = answer.value.length;
+		} else {
+			const items = ENTRIES.get(id)?.items;
+			if (answer.value === null || (items && Array.isArray(answer.value) && answer.value.length === 0)) names[id] = [];
+			else if (items) names[id] = items(answer.value);
+		}
+	}
+	return { names, unsaid, ...(refs === undefined ? {} : { refs }) };
+}
+
 /** A setting as one text, the same for the same setting. An invitation expires by itself. */
 function textOf(id: string, answer: Answer | undefined): string {
 	if (answer === undefined) return "";

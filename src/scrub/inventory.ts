@@ -19,6 +19,7 @@
  */
 
 import type { DestructionIdentities, DestructionSet } from "../core/verbs/scrub/destruction.ts";
+import { READ_SETTINGS } from "../core/verbs/scrub/settings.ts";
 import type { Blocks } from "./reservations.ts";
 
 /** What the entries look at. A source that wasn't read is absent, which never means "none". */
@@ -27,6 +28,10 @@ export interface Sources {
 	private?: boolean | undefined;
 	/** The saved settings' names, from `savedNames`. Absent before the first snapshot. */
 	saved?: Record<string, string[]>;
+	/** By entry id: why the saved setting gives no names. */
+	unsaid?: Record<string, string>;
+	/** How many branches and tags the snapshot saved. */
+	refs?: number;
 	/** How many issues wait in the holding repo. */
 	issues?: number;
 }
@@ -61,6 +66,8 @@ export type Section = "first" | "lost" | "byHand" | "later" | "unknown" | "back"
 export interface Line {
 	entry: Entry;
 	found: Found;
+	/** Stands behind the entry: why its saved setting gives no names. */
+	unsaid?: string;
 }
 
 type More = Pick<Base, "page" | "repo" | "find" | "kind" | "before" | "maybe">;
@@ -76,7 +83,12 @@ const hand = reasoned("hand");
 const unknown = reasoned("unknown");
 const later = reasoned("later");
 const back = plain("back");
-const look = plain("look");
+const notRead = plain("look");
+/** A setting the snapshot reads is saved, and not set again yet; any other isn't read. */
+const look = (id: string, row: number, label: string, more?: More): Entry =>
+	Object.hasOwn(READ_SETTINGS, id)
+		? later(id, row, label, NOT_SET, { ...saved(id), before: true, ...more })
+		: notRead(id, row, label, more);
 
 type Counted = "stars" | "watchers" | "actionsArtifacts" | "deployKeys" | "pullRequests" | "releases" | "releaseAssets";
 const count =
@@ -119,10 +131,16 @@ const noEnvironments = ({ saved: names }: Sources): Found => (names?.environment
 const environmentSecrets = (s: Sources): Found => noEnvironments(s) ?? secrets("environment")(s);
 /** What may be there once `find` counts something: its holder is counted, it isn't. */
 const perhaps = (find: (s: Sources) => Found): More => ({ find: uncounted(find), maybe: true });
+/** By title where the snapshot has any, else by number. */
+const deployKeys = (s: Sources): Found => {
+	const titles = s.saved?.["people.deploy-keys"];
+	return titles?.length ? titles : count("deployKeys")(s);
+};
 /** A repo with it is refused. */
 const refused = (): Found => 0;
 
 // One reason, one string: an approval puts what shares it on one line.
+const NOT_SET = "This version doesn't set these again yet. Note them down before the delete; they can be set again afterwards.";
 const NOT_COPIED = "The delete takes them, and this version doesn't save them.";
 const VALUE = "GitHub never gives its value out.";
 const GITHUBS_OWN = "GitHub writes or sets these itself and takes no old ones.";
@@ -161,7 +179,7 @@ export const INVENTORY: readonly Entry[] = [
 	look("repo.autolinks", 10, "Automatic link"),
 	look("repo.interactions", 11, "Interaction limit", { repo: "public" }),
 	look("repo.pull-cap", 12, "Limit on open pull requests", { repo: "public" }),
-	hand("repo.social-preview", 13, "Social preview picture", WEBSITE, { page: "settings" }),
+	hand("repo.social-preview", 13, "Social preview picture", WEBSITE, { page: "settings", ...saved("repo.social-preview") }),
 	unknown("repo.closing-issues", 14, "Closing issues when a pull request merges", UNREADABLE, { page: "settings" }),
 	unknown("repo.wiki-editing", 14, "Wiki editing for collaborators only", UNREADABLE, { page: "settings" }),
 	unknown("repo.lfs-downloads", 14, "LFS files in downloads", UNREADABLE, { page: "settings" }),
@@ -186,7 +204,8 @@ export const INVENTORY: readonly Entry[] = [
 		{ repo: "private", find: privateForks }),
 	lost("repo.traffic", 21, "Traffic statistics", GITHUBS_OWN),
 	hand("code.refs", 22, "Branches, tags and commits",
-		UNCHECKED),
+		"The agent pushes the branches and tags again from its copy, and nothing checks that it did. Look afterwards.",
+		{ find: ({ refs }) => refs }),
 	lost("code.commit-ids", 22, "Commit ids and signatures", "The cleaned commits are new ones, and an old signature doesn't fit them."),
 	first("code.old-clones", 22, "Old clones",
 		"One push from one brings the removed thing back. Ask everybody to push open work now and to delete the clone afterwards."),
@@ -259,8 +278,8 @@ export const INVENTORY: readonly Entry[] = [
 	hand("people.email-invitations", 55, "Invitation sent to an e-mail address", "GitHub's call takes only an account name, not an address.",
 		{ page: "settings/access" }),
 	later("people.deploy-keys", 56, "Deploy key",
-		"This version saves only how many there are and doesn't restore them. Note down title, key and whether it may write, and add them again by hand.",
-		{ page: "settings/keys", find: count("deployKeys"), before: true }),
+		"This version doesn't restore them. Note down title, key and whether it may write, and add them again by hand.",
+		{ page: "settings/keys", find: deployKeys, before: true }),
 	back("people.webhooks", 57, "Webhook", { ...saved("webhooks") }),
 	hand("people.webhook-unaddressed", 57, "Webhook without a usable address", "This version can't create it again.",
 		{ page: "settings/hooks", ...saved("webhooks.unaddressed") }),
@@ -392,11 +411,16 @@ export function sorted(sources: Sources): Record<Section, Line[]> {
 			continue;
 		}
 		const found = entry.find?.(sources);
-		const nothing = found === 0 || (Array.isArray(found) && found.length === 0);
-		sections[nothing ? "none" : SECTION[entry.result]].push({ entry, found });
+		const unsaid = sources.unsaid?.[entry.id];
+		// What isn't known is never none.
+		const nothing = unsaid === undefined && (found === 0 || (Array.isArray(found) && found.length === 0));
+		sections[nothing ? "none" : SECTION[entry.result]].push({ entry, found, ...(unsaid === undefined ? {} : { unsaid }) });
 	}
 	return sections;
 }
+
+/** `text` with the reason its setting gives no names. */
+const noted = ({ unsaid }: Line, text: string): string => (unsaid === undefined ? text : `${text} (${unsaid})`);
 
 /** An entry's name as a list says it. */
 const called = ({ entry, found }: Line): string => (entry.maybe && found !== 0 ? `${entry.label}, if any` : entry.label);
@@ -409,7 +433,7 @@ export function lineText(line: Line, repo?: string): string[] {
 	if (entry.page !== undefined) page = repo === undefined ? ` (${entry.page})` : ` https://github.com/${repo}/${entry.page}`;
 	const one = found === undefined ? called(line) : `${entry.label}: ${String(found)}`;
 	const things = Array.isArray(found) ? found.map((name) => `${entry.label} ${name}`) : [one];
-	return things.map((thing) => `${thing}${reason}${page}`);
+	return things.map((thing) => `${noted(line, thing)}${reason}${page}`);
 }
 
 /** An unknown field with no name says nothing. */
@@ -453,7 +477,8 @@ function shown(sources: Sources): Shown {
 /** An entry, with its count or names inside `around`. */
 const item = (line: Line, [open, close]: readonly [string, string], separator = "; "): string => {
 	const { entry, found } = line;
-	return found === undefined ? called(line) : `${entry.label}${open}${Array.isArray(found) ? found.join(separator) : found}${close}`;
+	const named = found === undefined ? called(line) : `${entry.label}${open}${Array.isArray(found) ? found.join(separator) : found}${close}`;
+	return noted(line, named);
 };
 const BRACKETS = [" (", ")"] as const;
 const COLON = [": ", ""] as const;
@@ -551,7 +576,7 @@ export function batchList(all: Sources[], how: How): { under: Blocks[]; common: 
 	const under = repos.map((repo) => ({
 		head: SHOWN.flatMap((name) =>
 			repo[name]
-				.filter(({ found }) => Array.isArray(found) && found.length > 0)
+				.filter(({ found, unsaid }) => unsaid !== undefined || (Array.isArray(found) && found.length > 0))
 				.map((line) => `- ${namesLine(line, name === "back" && how.counted === true)}`)
 		)
 	}));

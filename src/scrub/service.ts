@@ -154,6 +154,7 @@ import { archiveHolds } from "./store.ts";
 import { furtherSessionText } from "./session-text.ts";
 import { answerStatus } from "../core/verbs/scrub/rest.ts";
 import { batchList, comesBack, handLines, listBlocks, type Sources } from "./inventory.ts";
+import { savedSettingNames } from "./saved-settings.ts";
 import { actionsOnRefusal, unreadWhy, waived, waiveRefusal, waiveWords, type RepoPrivacy } from "./settle.ts";
 
 export { restartedRecreate } from "./settle.ts";
@@ -562,6 +563,7 @@ export function savedNames(snapshot: ChainSnapshot | null): Record<string, strin
 	const saved: Record<string, string[]> = {};
 	for (const [kind, value] of Object.entries(snapshot.kinds))
 		if (kind !== "actions" && value !== undefined) saved[kind] = restoreItemsOf(kind, value);
+	Object.assign(saved, savedSettingNames(snapshot.settings ?? {}).names);
 	const { webhooks, environments } = snapshot.kinds;
 	if (webhooks !== undefined) {
 		saved["webhooks.secret"] = restoreItemsOf("webhooks", snapshotRows("webhooks", webhooks).filter(hasSecret));
@@ -594,6 +596,12 @@ const listNow = (chain: ChainRecord | undefined): string[] | undefined => {
 	return "list" in read ? read.list : undefined;
 };
 
+/** What the saved settings say besides names, as {@link Sources} takes it. */
+function unnamed(snapshot: ChainSnapshot | null): Pick<Sources, "unsaid" | "refs"> {
+	const { names: _, ...rest } = savedSettingNames(snapshot?.settings ?? {});
+	return rest;
+}
+
 /** What the list of one repo's approval is made of; `chain` is given for a delete, which takes what it holds. */
 function listSources(set: DestructionSet, isPrivate: boolean | undefined, chain?: ChainRecord): Sources {
 	const saved = chain && savedNames(chain.snapshot);
@@ -601,6 +609,7 @@ function listSources(set: DestructionSet, isPrivate: boolean | undefined, chain?
 		set,
 		private: isPrivate,
 		...(saved ? { saved } : {}),
+		...(chain ? unnamed(chain.snapshot) : {}),
 		...(chain ? { issues: Object.keys(chain.movedOut).length } : {})
 	};
 }
@@ -611,14 +620,17 @@ const NPM_LINE = "the repo has npm provenance — check the npm Trusted Publishe
  * without names. */
 function tableLines(snapshot: ChainSnapshot, set: DestructionSet | undefined): string[] {
 	let saved: Record<string, string[]> | undefined;
+	let rest: Pick<Sources, "unsaid" | "refs"> = {};
 	try {
 		saved = savedNames(snapshot);
+		rest = unnamed(snapshot);
 	} catch {
 		saved = undefined;
 	}
 	const isPrivate = asRecord(snapshot.kinds.meta)?.private;
 	return handLines({
 		...(set ? { set } : {}),
+		...rest,
 		...(typeof isPrivate === "boolean" ? { private: isPrivate } : {}),
 		// The webhooks have lines of their own below.
 		...(saved ? { saved: { ...saved, "webhooks.secret": [], "webhooks.unaddressed": [] } } : {})

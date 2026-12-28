@@ -111,7 +111,7 @@ describe("the table", () => {
 			hand: ["issues.pins", "issues.marks-rewritten", "code.refs"],
 			lost: ["issues.rewritten-history", "code.commit-ids"],
 			back: ["issues.marks", "issues.locks"],
-			look: ["actions.fork-workflows"],
+			look: ["security.ai-scan"],
 			first: [],
 			unknown: []
 		};
@@ -212,7 +212,7 @@ describe("which section an entry stands in", () => {
 		expect(standing({ private: false }, "repo.public-forks")).toMatchObject({ section: "lost", label: "Public forks" });
 		expect(standing({}, "repo.private-fork").section).toBe("first");
 		// What the plan decides isn't decided here.
-		for (const isPrivate of [true, false]) expect(standing({ private: isPrivate }, "rules.rulesets").section).toBe("first");
+		for (const isPrivate of [true, false]) expect(standing({ private: isPrivate }, "rules.rulesets").section).toBe("later");
 		expect(standing({ set: NOTHING }, "repo.stars").section).toBe("none");
 		expect(standing({ set: SEEN }, "repo.stars")).toMatchObject({ section: "lost", found: 34 });
 		expect(standing({ set: SEEN }, "secrets.actions")).toMatchObject({ section: "byHand", found: ["NPM_TOKEN", "DEPLOY_KEY"] });
@@ -221,8 +221,7 @@ describe("which section an entry stands in", () => {
 
 	it("5: a line per name, one for a count, one without either, with its page", () => {
 		const keys = entry("people.deploy-keys");
-		const reason =
-			"This version saves only how many there are and doesn't restore them. Note down title, key and whether it may write, and add them again by hand.";
+		const reason = "This version doesn't restore them. Note down title, key and whether it may write, and add them again by hand.";
 		expect(lineText({ entry: keys, found: 2 })).toEqual([`Deploy key: 2 — ${reason} (settings/keys)`]);
 		expect(lineText({ entry: keys, found: undefined }, "example-org/repo")).toEqual([
 			`Deploy key — ${reason} https://github.com/example-org/repo/settings/keys`
@@ -324,7 +323,7 @@ describe("manual.md is built from the table", () => {
 		expect(starting(lines, "Social preview picture — ")).toHaveLength(1);
 		expect(starting(lines, "Listing on the Marketplace, if any — ")).toHaveLength(1);
 		expect(starting(lines, LOOK)).toHaveLength(1);
-		expect(starting(lines, LOOK)[0]).toContain("Topics, ");
+		expect(starting(lines, LOOK)[0]).toContain("Cache limits, ");
 		// Each part of one environment's protection stands once.
 		expect(lines.filter((line) => /bypass/.test(line) && line.includes("prod"))).toEqual([
 			'"Administrators may bypass" off prod — No call creates or sets these. (settings/environments)'
@@ -339,7 +338,7 @@ describe("manual.md is built from the table", () => {
 			"Secret scanning, push protection, Advanced Security and Code Security — "
 		])
 			expect(starting(lines, label), label).toHaveLength(1);
-		expect(starting(lines, LOOK)[0]).not.toContain("Workflows from forks");
+		expect(starting(lines, "Workflows from forks")).toEqual([]);
 		expect(new Set(lines).size).toBe(lines.length);
 		// Nothing about webhooks for a repo without any; nothing of the private repos for a public one; no unnamed field.
 		expect(lines.filter((line) => /webhook/i.test(line) && !line.startsWith(LOOK))).toEqual([]);
@@ -352,7 +351,7 @@ describe("manual.md is built from the table", () => {
 	it("7: a repo without environments has no line about one, a private one has the forks' workflows named", async () => {
 		const { lines } = await single(kinds({ meta: { private: true }, environments: [] }));
 		expect(lines.filter((line) => /environment/i.test(line) && !line.startsWith(LOOK))).toEqual([]);
-		expect(starting(lines, LOOK)[0]).toContain("Workflows from forks in a private repo");
+		expect(starting(lines, "Workflows from forks in a private repo — ")).toHaveLength(1);
 		expect(starting(lines, LOOK)[0]).not.toContain("environment");
 	});
 

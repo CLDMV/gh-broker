@@ -205,6 +205,8 @@ export interface ReadSetting {
 	required?: readonly string[];
 	absent?: Absent;
 	read(at: At, reads: SettingReads): Promise<unknown>;
+	/** The names a saved value holds, for an entry that has names. Never a value of the setting. */
+	items?(value: unknown): string[];
 	/** An entry that writes is a {@link Setting}, in {@link SETTINGS}. */
 	write?: never;
 }
@@ -242,6 +244,9 @@ function pick(value: unknown, must: Shape, may: Shape = {}): Row {
 }
 
 const byId = { id: (row: Row) => row.id };
+
+/** The `field` of every saved row of an entry. */
+const rowNames = (id: string, field: string) => (value: unknown) => snapshotRows(id, value, field).map((row) => String(row[field]));
 
 /** The routes an entry reads with the repo's name alone. */
 type OneRoute =
@@ -388,7 +393,13 @@ export async function protectionOf(at: At, reads: SettingReads): Promise<Answer>
 
 /** By inventory id. Read only: none of them restores. An entry moves to {@link SETTINGS} when it gets a write. */
 export const READ_SETTINGS = {
-	"repo.topics": ofRepo({ topics: "texts" }),
+	"repo.topics": {
+		...ofRepo({ topics: "texts" }),
+		items: (value: unknown) => {
+			if (isRecord(value) && Array.isArray(value.topics)) return value.topics.map(String);
+			throw new Error("the snapshot's repo.topics cannot be read");
+		}
+	},
 	"repo.pulls-switch": ofRepo({ has_pull_requests: "boolean" }),
 	"repo.forking": ofRepo({ allow_forking: "boolean" }),
 	"repo.pulls-policy": {
@@ -409,13 +420,16 @@ export const READ_SETTINGS = {
 			return card.usesCustomOpenGraphImage ? { url: card.openGraphImageUrl } : null;
 		}
 	},
-	"repo.autolinks": each(
-		"Administration",
-		"GET /repos/{owner}/{repo}/autolinks",
-		{ key_prefix: "string", url_template: "string", is_alphanumeric: "boolean" },
-		{},
-		{ linkOnly: true }
-	),
+	"repo.autolinks": {
+		...each(
+			"Administration",
+			"GET /repos/{owner}/{repo}/autolinks",
+			{ key_prefix: "string", url_template: "string", is_alphanumeric: "boolean" },
+			{},
+			{ linkOnly: true }
+		),
+		items: rowNames("repo.autolinks", "key_prefix")
+	},
 	"people.invitations": {
 		needs: "Administration",
 		read: async (at, reads) =>
@@ -423,14 +437,19 @@ export const READ_SETTINGS = {
 				// null: the invitation went to an e-mail address.
 				login: row.invitee === null ? null : pick(row.invitee, { login: "string" }).login,
 				...pick(row, { permissions: "string" }, { expired: "boolean" })
-			}))
+			})),
+		items: (value: unknown) =>
+			snapshotRows("people.invitations", value).map((row) => (typeof row.login === "string" ? row.login : "an e-mail address"))
 	},
-	"people.deploy-keys": each(
-		"Administration",
-		"GET /repos/{owner}/{repo}/keys",
-		{ title: "string", key: "string", read_only: "boolean" },
-		{ enabled: "boolean" }
-	),
+	"people.deploy-keys": {
+		...each(
+			"Administration",
+			"GET /repos/{owner}/{repo}/keys",
+			{ title: "string", key: "string", read_only: "boolean" },
+			{ enabled: "boolean" }
+		),
+		items: rowNames("people.deploy-keys", "title")
+	},
 	"actions.token": one("Administration", "GET /repos/{owner}/{repo}/actions/permissions/workflow", {
 		default_workflow_permissions: "string",
 		can_approve_pull_request_reviews: "boolean"
@@ -461,6 +480,7 @@ export const READ_SETTINGS = {
 	// No policy has been seen in a real answer yet. Whether the list carries the rules isn't known, so each is read by itself.
 	"actions.policies": {
 		needs: "Administration",
+		items: rowNames("actions.policies", "name"),
 		read: async (at, reads) => {
 			const spec = { key: "policies", ...byId };
 			const listed = await reads.list("GET /repos/{owner}/{repo}/actions/policies", { ...at, has_parents: false }, spec);
@@ -482,6 +502,7 @@ export const READ_SETTINGS = {
 	),
 	"actions.disabled-workflows": {
 		needs: "Actions",
+		items: rowNames("actions.disabled-workflows", "path"),
 		read: async (at, reads) =>
 			(await reads.list("GET /repos/{owner}/{repo}/actions/workflows", at, { key: "workflows", ...byId })).rows
 				.map((row) => pick(row, { path: "string", state: "string" }))
@@ -543,6 +564,7 @@ export const READ_SETTINGS = {
 	},
 	"rules.rulesets": {
 		needs: "Administration",
+		items: rowNames("rules.rulesets", "name"),
 		absent: { status: 403, text: "Upgrade to GitHub Pro", answer: { unavailable: "plan" } },
 		read: async (at, reads) => {
 			const listed = await reads.list("GET /repos/{owner}/{repo}/rulesets", { ...at, includes_parents: false }, byId);
@@ -562,6 +584,7 @@ export const READ_SETTINGS = {
 	},
 	"rules.branch-protection": {
 		needs: "Administration",
+		items: rowNames("rules.branch-protection", "pattern"),
 		read: async (at, reads) => {
 			const answer = await protectionOf(at, reads);
 			if (!("value" in answer)) throw new Told(answer);
