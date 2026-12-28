@@ -134,7 +134,7 @@ describe("a root command's write", () => {
 		const w = world();
 		const before = w.text();
 		symlinkSync(HOLDER, w.lock);
-		await expect(scrubCommand("reset", [], w.config, w.deps)).rejects.toThrow(new Error(rootBusy(w)));
+		await expect(scrubCommand("reset", [], w.config, w.deps)).rejects.toMatchObject({ message: rootBusy(w) });
 		expect(w.text()).toBe(before);
 		expect(readdirSync(w.dir).filter((n) => n.endsWith(".bak"))).toEqual([]);
 	}, 30_000);
