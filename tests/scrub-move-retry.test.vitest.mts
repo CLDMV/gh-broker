@@ -186,7 +186,7 @@ describe("look, then ask again", () => {
 	it("a failure before the request goes out sends nothing", async () => {
 		const m = moving([], []);
 		m.prepare.mockRejectedValue(failed(404));
-		expect((await m.run()).is).toBe("refused");
+		expect((await m.run()).is).toBe("unsent");
 		expect(m.send).not.toHaveBeenCalled();
 	});
 });
