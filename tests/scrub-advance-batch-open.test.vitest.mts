@@ -55,7 +55,7 @@ describe("a batch open draw", () => {
 		(h.github.readSnapshot as ReturnType<typeof vi.fn>).mockRejectedValueOnce(new Error("the read failed"));
 		const draw = { action: "batch_draw", grantId: "grant-1", owner: "example-org", repo: "repo", session: "sess-1", scrubToken: "tok-1" };
 		await expect(h.call(draw)).rejects.toThrow("run settings_snapshot to take the snapshot, or reserve a further session");
-		await expect(h.call({ action: "settings_snapshot", session: "sess-1", scrubToken: "tok-1" })).resolves.toBeDefined();
+		await expect(h.call({ action: "settings_snapshot", scrubToken: "tok-1" })).resolves.toBeDefined();
 		expect(h.readState().scrubs!["scrub-1"]!.chains[0]!.phase).toBe("snapshotted");
 	});
 });

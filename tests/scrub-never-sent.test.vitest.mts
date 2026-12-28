@@ -21,7 +21,7 @@ import { harness, cleanHarnessDirs, chainFixture, iso, T0 } from "./scrub-batch-
 afterAll(() => cleanHarnessDirs());
 
 const fn = (x: unknown): ReturnType<typeof vi.fn> => x as ReturnType<typeof vi.fn>;
-const ARGS = { session: "sess-1", scrubToken: "tok-1" };
+const TOKEN = { scrubToken: "tok-1" };
 const NAME = "example-org/repo";
 type Harness = ReturnType<typeof harness>;
 const chainOf = (h: Harness) => h.readState().scrubs["scrub-1"]!.chains[0]!;
@@ -56,7 +56,7 @@ const out: Move = {
 		fn(h.github.allIssues).mockResolvedValue({ count: 1, lowest: 4 });
 		return h;
 	},
-	call: (h) => h.call({ action: "issue_transfer_out", ...ARGS }),
+	call: (h) => h.call({ action: "issue_transfer_out", ...TOKEN }),
 	send: (h) => h.github.transferIssueToHolding
 };
 
@@ -70,7 +70,7 @@ const abort: Move = {
 		fn(h.github.issueNodeById).mockResolvedValue({ nodeId: "node-1", number: 3, repoDatabaseId: 2 });
 		return withRepo(h, 11);
 	},
-	call: (h) => h.call({ action: "abort", ...ARGS }),
+	call: (h) => h.call({ action: "abort", ...TOKEN }),
 	send: (h) => h.github.transferNode
 };
 
@@ -95,7 +95,7 @@ const back: Move = {
 		Object.assign(h.github, { issueAt: vi.fn(async () => undefined) });
 		return withRepo(h, 42);
 	},
-	call: (h) => h.call({ action: "issue_transfer_back", originalNumber: 1, ...ARGS }),
+	call: (h) => h.call({ action: "issue_transfer_back", originalNumber: 1, ...TOKEN }),
 	send: (h) => h.github.transferNode
 };
 
