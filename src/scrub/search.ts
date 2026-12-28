@@ -126,6 +126,60 @@ export function entryAfter(
 	return { ...kept, result: { ...mark, words, kinds: hits.map((hit) => hit.kind), counts } };
 }
 
+/** Whether an issue may move, by one read of it. */
+export type Clearance =
+	| { is: "clear" }
+	| { is: "hit"; words: number; in: string[] }
+	| { is: "unreadable"; why: string }
+	| { is: "again"; why: string; after?: string };
+
+/** The entry to save after the read right before a move, and what that read says. Only a whole read of this one clears. */
+export function clearance(was: SearchEntry, target: Target & { node: string }, read: IssueHistory, held: ReadWith) {
+	const entry = entryAfter(was, target, read, held);
+	const answer = ((): Clearance => {
+		const { result, unreadable, lower } = entry;
+		if (result && result !== was.result)
+			return result.words.length > 0 ? { is: "hit", words: result.words.length, in: result.kinds } : { is: "clear" };
+		if (unreadable && unreadable !== was.unreadable) return { is: "unreadable", why: unreadable.why };
+		if (read.is === "try again") return { is: "again", why: `GitHub couldn't be read (${read.why})` };
+		const after = lower && new Date(Date.parse(lower.at) + waitFor(was, target, lower.counts)).toISOString();
+		return { is: "again", why: "its history has to be read twice, at least a minute apart", after };
+	})();
+	return { entry, answer };
+}
+
+const PLACE_NAMES = new Map([
+	["title", "its title"],
+	["text", "its text"],
+	["earlier text", "an earlier version of its text"],
+	["comment", "a comment"],
+	["earlier comment", "an earlier version of a comment"],
+	["earlier title", "an earlier title"]
+]);
+
+/** What a move back that isn't let through says. `open`: an earlier request of it got no answer. Never a word. */
+export function keptBack(number: number, answer: Exclude<Clearance, { is: "clear" }>, open: boolean): string {
+	const head = open ? `The move of issue #${number} got no answer and isn't repeated` : `Issue #${number} was not moved back`;
+	const rebuild = open ? "" : " Nothing was sent. Write it again with issue_rebuild, then its comments with comment_rebuild.";
+	if (answer.is === "again")
+		return `${head}: ${answer.why}.${open ? "" : " Nothing was sent."} Run issue_transfer_back again${answer.after ? ` after ${answer.after}` : ""}.`;
+	if (answer.is === "unreadable") return `${head}: it can't be read whole (${answer.why}).${rebuild}`;
+	const kinds = [...new Set(answer.in)];
+	const places = kinds.map((kind) => PLACE_NAMES.get(kind) ?? kind);
+	const where = places.length > 1 ? `${places.slice(0, -1).join(", ")} and ${places.at(-1)}` : places.join("");
+	const count = answer.words === 1 ? "1 listed word is" : `${answer.words} listed words are`;
+	const found = `${head}: ${count} in ${where}.`;
+	if (open)
+		return kinds.some((kind) => kind.endsWith("title"))
+			? `${found} A title stays in the issue's history, so this issue can't be moved. It has to be written again.`
+			: `${found} A person takes it out in the holding repo and deletes the earlier version that the edit leaves behind; then run issue_transfer_back again.`;
+	// An earlier title can't be deleted by anybody.
+	const byHand = kinds.every((kind) => kind === "earlier text" || kind === "earlier comment")
+		? " Or a person deletes that version in the holding repo, and you run issue_transfer_back again."
+		: "";
+	return `${found}${rebuild}${byHand}`;
+}
+
 type Known = Target & { node: string };
 const isKnown = (target: Target): target is Known => target.node !== undefined;
 

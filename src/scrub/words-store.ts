@@ -74,6 +74,17 @@ export function savedList(statePath: string, scrubId: string, chain: ChainRecord
 	return file && (held.approved === null || listPrint(chain.nonce, file) === held.print) ? file : undefined;
 }
 
+/** The list a chain that holds one is searched with, or why there is none to search with. */
+export function usableList(statePath: string, scrubId: string, chain: ChainRecord): { ref: WordsRef; file: WordsFile } | { why: string } {
+	const ref = wordsInForce(chain);
+	if (!ref)
+		return {
+			why: "the list isn't approved yet, so nothing is searched with it (what was sent is saved): reserve a continuation and open it with session_open and a code, which approves the list, then call issue_search again"
+		};
+	const file = savedList(statePath, scrubId, chain);
+	return file ? { ref, file } : { why: "the saved word list of this repo is gone or damaged: send it again" };
+}
+
 /** Removes every file no unfinished chain of `state` names. Run it under the state's lock only: a list is written
  * before the state names it, under the same lock. Never throws. */
 export function dropUnusedWords(statePath: string, state: ScrubState): void {

@@ -31,6 +31,10 @@ export const lostWith = (named: readonly unknown[]): string[] => (named.length >
 export const whichRepo = (chain: Pick<ChainRecord, "delete">): "original" | "recreated" =>
 	chain.delete.confirmed === null ? "original" : "recreated";
 
+/** Whether a move goes into the recreated repo: a move back once the delete is confirmed. */
+export const intoRecreated = (chain: Pick<ChainRecord, "delete">, to: "holding" | "back"): boolean =>
+	to === "back" && whichRepo(chain) === "recreated";
+
 /** What an opening's approval puts on its chain. One that doesn't say the broker makes the repo private changes nothing. */
 export function approvedPrivate(
 	approval: { private?: true; unread?: NamedUnread[] },
