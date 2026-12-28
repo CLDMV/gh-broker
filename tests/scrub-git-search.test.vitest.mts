@@ -219,7 +219,7 @@ describe("what is found", () => {
 			"bellwether.big": Buffer.concat([Buffer.alloc(20 * 1024 * 1024, "a"), Buffer.from("\nzebrafish\n")])
 		});
 		const result = await search(["zebrafish", "quagmire", "bellwether"]);
-		expect(result.unread).toEqual({ binary: 1, lfs: 1, large: 1 });
+		expect(result.unread).toEqual({ binary: 1, lfs: 1, large: 1, encoding: 0 });
 		expect(result.found.map((place) => place.kind)).toEqual(["path", "path", "path"]);
 	});
 
@@ -348,7 +348,7 @@ describe("what could be passed over", () => {
 	});
 
 	it("reads a file just under the limit to its end", async () => {
-		commit({ "big.txt": `${"a\n".repeat(10 * 1024 * 1024 - 8)}zebrafish\n` });
+		commit({ "big.txt": `${`${"a".repeat(99)}\n`.repeat(209_714)}zebrafish\n` });
 		const result = await search(["zebrafish"]);
 		expect([result.places, result.unread.large]).toEqual([1, 0]);
 	}, 120_000);

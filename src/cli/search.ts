@@ -22,15 +22,13 @@
 import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { createConnection } from "node:net";
 import { constants, tmpdir, userInfo } from "node:os";
-import { extname, join } from "node:path";
-import { fileURLToPath } from "node:url";
+import { join } from "node:path";
 import { parseArgs } from "node:util";
 import { isRepoFullName } from "../core/verbs/scrub/names.ts";
 import { isRecord } from "../core/verbs/scrub/rest.ts";
 import { escapeText } from "../escape-text.ts";
-import { digestOf } from "../scrub/approval.ts";
-import { runGit, searchClone, type Found, type Searched } from "../scrub/git-search.ts";
-import { shown, type WordList } from "../scrub/words.ts";
+import { printable, rulesDigest, runGit, searchClone, type Found, type Searched } from "../scrub/git-search.ts";
+import type { WordList } from "../scrub/words.ts";
 import { agentGroup, DEFAULT_AGENTS_DIR, socketPath } from "./agents.ts";
 import { rpcOver } from "./smoke.ts";
 
@@ -50,20 +48,6 @@ type Wiki = Searched | null | "unsure" | "unread";
 const ANSWER_MS = 60_000;
 /** What GitHub says for a repo that isn't there, over HTTPS and SSH. */
 const NOT_THERE = /(?:remote|ERROR): Repository not found/;
-
-/** One digest over the built files that decide what a search finds, so the broker can tell another version apart. */
-export function rulesDigest(): string {
-	const here = fileURLToPath(import.meta.url);
-	const files = ["../scrub/words", "../scrub/git-search", "./search"];
-	return digestOf(files.map((file) => readFileSync(new URL(`${file}${extname(here)}`, import.meta.url), "utf8")));
-}
-
-/** A text from somewhere else as it may be printed: line by line, hidden where it holds a word, and escaped. */
-const printable = (list: WordList | undefined, text: string): string =>
-	text
-		.split("\n")
-		.map((line) => escapeText(shown(list, line, "(a line with a listed word)")))
-		.join("\n");
 
 const NAMED = { file: "file", path: "path", name: "name of a branch or tag" } as const;
 const TEXTS = { message: "commit message", author: "author", committer: "committer", tag: "tag" } as const;
@@ -261,8 +245,9 @@ async function search(
 function summary({ counted, unread, places }: Searched, wiki: Wiki): string {
 	const also = wiki === null ? "none" : typeof wiki === "string" ? wiki : `searched, found in ${wiki.places} places`;
 	return (
-		`Searched ${counted.files} file versions, ${counted.commits} commits, ${counted.refs} refs. ` +
-		`Not read: ${unread.binary} binary, ${unread.lfs} LFS, ${unread.large} over 20 MiB. ` +
+		`Searched ${counted.commits} commits, ${counted.refs} refs and ${counted.files} file versions, of which ` +
+		`${unread.binary} binary and ${unread.large} over 20 MiB weren't read and ${unread.lfs} are LFS pointers. ` +
+		`${unread.encoding} texts in an unknown encoding may hide a word. ` +
 		`Found in ${places} places. Wiki: ${also}. The report was sent.`
 	);
 }

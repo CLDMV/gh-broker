@@ -22,6 +22,9 @@
 
 import { spawn } from "node:child_process";
 import { isUtf8 } from "node:buffer";
+import { readFileSync } from "node:fs";
+import { extname } from "node:path";
+import { fileURLToPath } from "node:url";
 import { refsOf, type Ref } from "../core/verbs/scrub/refs.ts";
 import { escapeText } from "../escape-text.ts";
 import { digestOf } from "./approval.ts";
@@ -32,8 +35,11 @@ export type FoundKind = "file" | "path" | "message" | "author" | "committer" | "
 export type Found = { kind: FoundKind; path?: string; commit?: string; words: number };
 export type Searched = {
 	counted: { commits: number; files: number; refs: number };
-	/** Files whose content wasn't searched (binary, large) or isn't all there (lfs). Their paths are searched. */
-	unread: { binary: number; lfs: number; large: number };
+	/**
+	 * Files whose content wasn't searched (binary, large) or isn't all there (lfs); their paths are searched.
+	 * `encoding`: texts whose encoding isn't known, where a word with a letter outside ASCII can be missed.
+	 */
+	unread: { binary: number; lfs: number; large: number; encoding: number };
 	found: Found[];
 	places: number;
 	refs: string;
@@ -42,10 +48,12 @@ export type Searched = {
 const LARGE = 20 * 1024 * 1024;
 const MOST_FOUND = 40;
 const MOST_NAME = 500;
-/** How much of git's error text is kept. */
+/** How much of git's error text is read, and how much of it, masked, is told. */
+const MOST_ERROR_KEPT = 65_536;
 const MOST_ERROR = 4000;
 const OID = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
-/** Variables that would point git somewhere else, or change what it reads. */
+/** Variables that would point git somewhere else, or change what it reads. The `GIT_CONFIG_*` ones stay: they are one
+ * way the user hands git its access. */
 const NOT_INHERITED = [
 	"GIT_DIR",
 	"GIT_WORK_TREE",
@@ -57,11 +65,31 @@ const NOT_INHERITED = [
 	"GIT_ALTERNATE_OBJECT_DIRECTORIES"
 ];
 
+/** How many different words of the list the readings of one text hold. */
+const count = (list: WordList, texts: readonly string[]): number =>
+	wordsIn(
+		list,
+		texts.map((text) => ({ kind: "text", text }))
+	)[0]?.words.length ?? 0;
+
 /** A path or ref name as it may leave: replaced where a reading holds a word, and cut. Who prints it escapes it. */
 export function masked(list: WordList, name: Buffer): string {
 	const texts = readings(name);
-	const free = texts.every((text) => shown(list, text, "") === text);
-	return (free ? (texts[0] ?? "") : "(a name with a listed word)").slice(0, MOST_NAME);
+	return (count(list, texts) > 0 ? "(a name with a listed word)" : (texts[0] ?? "")).slice(0, MOST_NAME);
+}
+
+/** A text from somewhere else as it may be printed: line by line, hidden where it holds a word, and escaped. */
+export const printable = (list: WordList | undefined, text: string): string =>
+	text
+		.split("\n")
+		.map((line) => escapeText(shown(list, line, "(a line with a listed word)")))
+		.join("\n");
+
+/** One digest over the built files that decide what a search finds, so the broker can tell another version apart. */
+export function rulesDigest(): string {
+	const extension = extname(fileURLToPath(import.meta.url));
+	const files = ["./words", "./git-search", "../cli/search"];
+	return digestOf(files.map((file) => readFileSync(new URL(`${file}${extension}`, import.meta.url), "utf8")));
 }
 
 export type GitCall = {
@@ -91,11 +119,15 @@ export function runGit(args: readonly string[], call: GitCall): Promise<Buffer> 
 	const step = `git ${args[0]}`;
 	return new Promise((resolve, reject) => {
 		call.signal?.throwIfAborted();
-		const child = spawn("git", ["-c", "core.hooksPath=/dev/null", "-c", "core.askPass=", "-c", "protocol.ext.allow=never", ...args], {
-			cwd: call.cwd,
-			env,
-			detached: true
-		});
+		const child = spawn(
+			"git",
+			["-c", "core.hooksPath=/dev/null", "-c", "core.askPass=", "-c", "protocol.ext.allow=never", "-c", "safe.bareRepository=all", ...args],
+			{
+				cwd: call.cwd,
+				env,
+				detached: true
+			}
+		);
 		const kill = (): void => {
 			try {
 				if (child.pid !== undefined) process.kill(-child.pid, "SIGKILL");
@@ -105,7 +137,7 @@ export function runGit(args: readonly string[], call: GitCall): Promise<Buffer> 
 		};
 		call.signal?.addEventListener("abort", kill, { once: true });
 		const out: Buffer[] = [];
-		let errors = "";
+		let errors = Buffer.alloc(0);
 		let failed: unknown;
 		child.stdout.on("data", (chunk: Buffer) => {
 			if (failed !== undefined) return;
@@ -117,7 +149,7 @@ export function runGit(args: readonly string[], call: GitCall): Promise<Buffer> 
 				kill();
 			}
 		});
-		child.stderr.on("data", (chunk: Buffer) => (errors = (errors + chunk.toString("utf8")).slice(-MOST_ERROR)));
+		child.stderr.on("data", (chunk: Buffer) => (errors = Buffer.concat([errors, chunk]).subarray(-MOST_ERROR_KEPT)));
 		// A git that ends before it has read its input says why with its exit code.
 		child.stdin.on("error", () => {});
 		child.stdin.end(call.input ?? "");
@@ -126,11 +158,11 @@ export function runGit(args: readonly string[], call: GitCall): Promise<Buffer> 
 			call.signal?.removeEventListener("abort", kill);
 			if (failed !== undefined) return reject(failed);
 			if (code === 0) return resolve(Buffer.concat(out));
-			const lines = errors
-				.split(/[\r\n]+/)
-				.filter((line) => line.trim() !== "")
-				.map((line) => escapeText(shown(call.list, line, "(a line with a listed word)")));
-			reject(new Error(`${step} failed (${killed ?? `exit ${code}`}): ${lines.join(" / ") || "it said nothing"}`));
+			const lines = errors.toString("utf8").split(/[\r\n]+/);
+			// A first line that lost its start may hold the rest of a word.
+			if (errors.length === MOST_ERROR_KEPT) lines.shift();
+			const said = lines.filter((line) => line.trim() !== "").map((line) => printable(call.list, line));
+			reject(new Error(`${step} failed (${killed ?? `exit ${code}`}): ${said.join(" / ").slice(-MOST_ERROR) || "it said nothing"}`));
 		});
 	});
 }
@@ -141,58 +173,80 @@ function readings(bytes: Buffer): string[] {
 	return isUtf8(bytes) ? [utf8] : [utf8, bytes.toString("latin1")];
 }
 
-/** A commit or a tag in every reading, the one its `encoding` header names among them. */
-function objectReadings(bytes: Buffer): string[] {
+/** A commit or a tag in every reading, and whether its encoding is one of them. */
+function objectReadings(bytes: Buffer): { texts: string[]; unknown: boolean } {
 	const texts = readings(bytes);
 	const named = /^encoding (\S+)$/m.exec(texts[0]?.split("\n\n")[0] ?? "")?.[1];
-	if (named === undefined) return texts;
+	if (named === undefined) return { texts, unknown: !isUtf8(bytes) };
 	try {
-		return [...texts, new TextDecoder(named).decode(bytes)];
+		return { texts: [...texts, new TextDecoder(named).decode(bytes)], unknown: false };
 	} catch {
-		// An encoding this Node doesn't know: the other readings are searched.
-		return texts;
+		// An encoding this Node doesn't know: the other readings are searched, and it is counted.
+		return { texts, unknown: true };
 	}
 }
 
-/** The base64 lines of an armored signature, which a short word can stand in by chance. */
-const withoutSignature = (text: string): string =>
-	text.replace(/-----BEGIN [A-Z ]*(?:SIGNATURE|SIGNED MESSAGE)-----[^]*?-----END [A-Z ]*-----/g, (block) =>
-		block.replace(/^ ?[A-Za-z0-9+/]{40,}={0,2}$/gm, "")
-	);
+/** The encoding a file's first two bytes name. */
+const wide = (bytes: Buffer): string | undefined =>
+	bytes[0] === 0xff && bytes[1] === 0xfe ? "utf-16le" : bytes[0] === 0xfe && bytes[1] === 0xff ? "utf-16be" : undefined;
 
-/** The headers of a commit or tag by name, continuation lines with them, and the message. */
-function parts(text: string): { headers: [string, string][]; message: string } {
-	const end = text.indexOf("\n\n");
-	const headers: [string, string][] = [];
-	for (const line of (end < 0 ? text : text.slice(0, end)).split("\n")) {
-		const last = headers.at(-1);
-		if (line.startsWith(" ") && last) last[1] += `\n${line}`;
-		else {
-			const space = line.indexOf(" ");
-			headers.push(space < 0 ? [line, ""] : [line.slice(0, space), line.slice(space + 1)]);
+/** How the bytes of a PGP, S/MIME and SSH signature begin. */
+const SIGNATURE = /^(?:[\x88-\x8b\xc2]|SSHSIG|0[\x80-\x83])/;
+
+/**
+ * The text with the base64 lines of every armored signature replaced by the bytes they stand for, where the names of a
+ * certificate are plain. Lines that are no signature stay as they are, and no short word stands in base64 by chance.
+ */
+function unarmored(text: string): string {
+	const out: string[] = [];
+	let block: string[] | undefined;
+	const flush = (): void => {
+		if (!block?.length) return;
+		const bytes = Buffer.from(block.join(""), "base64");
+		out.push(...(SIGNATURE.test(bytes.toString("latin1", 0, 6)) ? readings(bytes) : block));
+		block = [];
+	};
+	for (const line of text.split("\n")) {
+		if (block && /^ *[A-Za-z0-9+/]+={0,2}$/.test(line)) {
+			block.push(line);
+			continue;
 		}
+		flush();
+		out.push(line);
+		const marker = /-----(BEGIN|END) [A-Z0-9 ]*(?:SIGNATURE|SIGNED MESSAGE)-----/.exec(line)?.[1];
+		if (marker) block = marker === "BEGIN" ? [] : undefined;
 	}
-	return { headers, message: end < 0 ? "" : text.slice(end + 2) };
+	flush();
+	return out.join("\n");
 }
 
 const person = (value: string): string => value.replace(/ \d+ [+-]\d{4}$/, "");
 
-/** The three places of a commit, or the one of a tag, in one reading. */
+/**
+ * The places of a commit or a tag in one reading. Only what is known to hold no text is left out; a commit's first
+ * author and committer are places of their own.
+ */
 function textsOf(type: "commit" | "tag", text: string): [FoundKind, string][] {
-	const { headers, message } = parts(text);
-	const value = (name: string): string => headers.find(([key]) => key === name)?.[1] ?? "";
-	if (type === "tag") return [["tag", withoutSignature(`${value("tag")}\n${person(value("tagger"))}\n${message}`)]];
-	const known = ["tree", "parent", "author", "committer", "encoding"];
-	const others = headers.filter(([key]) => !known.includes(key)).map(([, held]) => held);
+	const end = text.indexOf("\n\n");
+	const people = new Map<string, string>();
+	const headers = (end < 0 ? text : text.slice(0, end)).split("\n").filter((line) => {
+		if (/^(?:(?:tree|parent|object) [0-9a-f]{40,64}|type (?:commit|tree|blob|tag))$/.test(line)) return false;
+		const [, name, value] = /^(author|committer) (.*)$/.exec(line) ?? [];
+		if (type === "tag" || name === undefined || value === undefined || people.has(name)) return true;
+		people.set(name, person(value));
+		return false;
+	});
+	const others = unarmored([...headers, end < 0 ? "" : text.slice(end + 2)].join("\n"));
+	if (type === "tag") return [["tag", others]];
 	return [
-		["author", person(value("author"))],
-		["committer", person(value("committer"))],
-		["message", withoutSignature([message, ...others].join("\n"))]
+		["author", people.get("author") ?? ""],
+		["committer", people.get("committer") ?? ""],
+		["message", others]
 	];
 }
 
-/** Cuts a stream at a byte and gives each piece; `end` says whether something was left over. */
-function pieces(at: number, take: (piece: Buffer) => void): { push: (chunk: Buffer) => void; rest: () => number } {
+/** Cuts a stream at a byte and gives each piece; `end` throws where the stream stopped inside one. */
+function pieces(step: string, at: number, take: (piece: Buffer) => void): { push: (chunk: Buffer) => void; end: () => void } {
 	let held: Buffer[] = [];
 	return {
 		push(chunk) {
@@ -204,7 +258,9 @@ function pieces(at: number, take: (piece: Buffer) => void): { push: (chunk: Buff
 			}
 			if (from < chunk.length) held.push(chunk.subarray(from));
 		},
-		rest: () => held.length
+		end() {
+			if (held.length > 0) throw new Error(`git ${step} ended inside an entry`);
+		}
 	};
 }
 
@@ -275,55 +331,66 @@ export async function searchClone({
 		if (found.length < MOST_FOUND) found.push(place);
 		onPlace?.(place);
 	};
-	const count = (texts: readonly string[]): number =>
-		wordsIn(
-			list,
-			texts.map((text) => ({ kind: "text", text }))
-		)[0]?.words.length ?? 0;
+	const unread = { binary: 0, lfs: 0, large: 0, encoding: 0 };
+	const foreign = list.words.some((word) => /(?![A-Za-z])\p{L}/u.test(word));
+	const miss = (unknown: boolean): void => {
+		if (unknown && foreign) unread.encoding++;
+	};
 
 	const refs: Ref[] = [];
 	const trees = new Set<string>();
-	const named = pieces(10, (line) => {
+	const named = pieces("for-each-ref", 10, (line) => {
 		const [oid = "", type = "", ...name] = line.toString("latin1").split(" ");
 		const bytes = Buffer.from(name.join(" "), "latin1");
 		const ref = bytes.toString("utf8");
 		refs.push({ ref, sha: oid });
 		if (type === "tree") trees.add(oid);
-		const words = count(readings(bytes));
+		miss(!isUtf8(bytes));
+		const words = count(list, readings(bytes));
 		if (words > 0) add({ kind: "name", path: masked(list, bytes), commit: oid, words });
 	});
 	named.push(await git(["for-each-ref", "--format=%(objectname) %(objecttype) %(refname)"]));
+	named.end();
 
 	const ids = String(await git(["rev-list", "--objects", "--all", "--no-object-names"]))
 		.split("\n")
 		.filter((id) => id !== "");
+	const listed = new Set(ids);
+	if (!refs.every(({ sha }) => listed.has(sha))) throw new Error("git rev-list ended early: a ref's object wasn't read");
 	const commits: string[] = [];
 	/** The files that hold a word, until a path names them. */
 	const hits = new Map<string, { words: number; path?: Buffer; commit?: string }>();
-	const unread = { binary: 0, lfs: 0, large: 0 };
 	let files = 0;
 	const objects = batch(ids, ({ oid, type, size, body }) => {
 		if (type === "blob") {
 			files++;
-			if (size > LARGE || !body) unread.large++;
-			else if (body.subarray(0, 8000).includes(0)) unread.binary++;
-			else {
-				if (body.toString("latin1", 0, 42) === "version https://git-lfs.github.com/spec/v1") unread.lfs++;
-				const words = count(readings(body));
-				if (words > 0) hits.set(oid, { words });
+			if (size > LARGE || !body) {
+				unread.large++;
+				return;
 			}
+			const mark = wide(body);
+			const texts = mark ? [new TextDecoder(mark).decode(body)] : readings(body);
+			if (mark ? texts[0]?.includes("\0") : body.includes(0)) {
+				unread.binary++;
+				return;
+			}
+			if (/^version https:\/\/(?:git-lfs|hawser)\.github\.com\/spec\//.test(body.toString("latin1", 0, 48))) unread.lfs++;
+			miss(!mark && !isUtf8(body));
+			const words = count(list, texts);
+			if (words > 0) hits.set(oid, { words });
 			return;
 		}
 		if ((type !== "commit" && type !== "tag") || !body) return;
 		if (type === "commit") commits.push(oid);
-		const texts = objectReadings(body);
+		const { texts, unknown } = objectReadings(body);
+		miss(unknown);
 		const [target, targetType] = texts[0]?.split("\n", 2).map((line) => line.split(" ")[1]) ?? [];
 		if (type === "tag" && targetType === "tree" && target !== undefined) trees.add(target);
 		const fields = new Map<FoundKind, string[]>();
 		for (const text of texts) for (const [kind, held] of textsOf(type, text)) fields.set(kind, [...(fields.get(kind) ?? []), held]);
 		const commit = type === "commit" ? oid : targetType === "commit" ? target : undefined;
 		for (const [kind, held] of fields) {
-			const words = count(held);
+			const words = count(list, held);
 			if (words > 0) add({ kind, ...(commit === undefined ? {} : { commit }), words });
 		}
 	});
@@ -334,7 +401,10 @@ export async function searchClone({
 	const see = (path: Buffer, oid: string, commit: string | undefined): void => {
 		const key = path.toString("latin1");
 		let place = paths.get(key);
-		if (!place) paths.set(key, (place = { words: count(readings(path)), path }));
+		if (!place) {
+			miss(!isUtf8(path));
+			paths.set(key, (place = { words: count(list, readings(path)), path }));
+		}
 		const hit = hits.get(oid);
 		// The commits come newest first, so the last one to name it stays: the oldest.
 		if (commit !== undefined) {
@@ -346,7 +416,7 @@ export async function searchClone({
 	const seen = new Set<string>();
 	let commit = "";
 	let entry: string | undefined;
-	const changes = pieces(0, (piece) => {
+	const changes = pieces("diff-tree", 0, (piece) => {
 		if (entry !== undefined) {
 			see(piece, entry, commit);
 			entry = undefined;
@@ -358,20 +428,33 @@ export async function searchClone({
 		else if (token !== "") throw new Error("git diff-tree answered something that is neither a commit nor a change");
 	});
 	if (commits.length > 0) {
-		const args = ["diff-tree", "--stdin", "--root", "-r", "-m", "--always", "--no-renames", "--no-abbrev", "-z", "--format=%H"];
+		const args = [
+			"diff-tree",
+			"--stdin",
+			"--root",
+			"-r",
+			"-t",
+			"--ignore-submodules=none",
+			"-m",
+			"--always",
+			"--no-renames",
+			"--no-abbrev",
+			"-z",
+			"--format=%H"
+		];
 		await git(args, { input: `${commits.join("\n")}\n`, onData: changes.push });
 	}
-	if (changes.rest() > 0 || entry !== undefined || seen.size !== commits.length)
-		throw new Error(`git diff-tree named ${seen.size} of ${commits.length} commits`);
+	changes.end();
+	if (entry !== undefined || seen.size !== commits.length) throw new Error(`git diff-tree named ${seen.size} of ${commits.length} commits`);
 
 	for (const tree of trees) {
 		if (!OID.test(tree)) throw new Error("a tag names something that is no object id");
-		const walk = pieces(0, (piece) => {
+		const walk = pieces("ls-tree", 0, (piece) => {
 			const tab = piece.indexOf(9);
 			see(piece.subarray(tab + 1), piece.toString("latin1", 0, tab).split(" ")[2] ?? "", undefined);
 		});
 		await git(["ls-tree", "-r", "-t", "-z", "--full-tree", tree], { onData: walk.push });
-		if (walk.rest() > 0) throw new Error("git ls-tree ended inside an entry");
+		walk.end();
 	}
 
 	const where = (path: Buffer | undefined, at: string | undefined): { path?: string; commit?: string } => ({
