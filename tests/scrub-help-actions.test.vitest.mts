@@ -111,7 +111,7 @@ describe('reserve kind "batch"', () => {
 
 	it("describes an item as {owner, repo} plus budgets (open) or packages (npm_ack)", () => {
 		const item = props("reserve").items.items;
-		expect(Object.keys(item.properties).sort()).toEqual(["budgets", "owner", "packages", "repo"]);
+		expect(Object.keys(item.properties).sort()).toEqual(["accept", "budgets", "owner", "packages", "repo"]);
 		expect(item.required).toEqual(["owner", "repo"]);
 	});
 
