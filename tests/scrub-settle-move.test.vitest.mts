@@ -23,7 +23,6 @@ import { chain, iso, T0 } from "./helpers/scrub-restore-harness.mts";
 const fail = (item: string, status: number, kind?: RestoreFailure["kind"]): RestoreFailure => ({
 	item,
 	status,
-	at: iso(T0),
 	...(kind ? { kind } : {})
 });
 
