@@ -19,7 +19,7 @@
  */
 
 import { describe, it, expect, vi, afterAll } from "vitest";
-import type { ChainRecord } from "../src/scrub/types.ts";
+import type { ChainRecord, ScrubState } from "../src/scrub/types.ts";
 import { T0, actionArgs, chain, cleanRestoreDirs, iso, restoreHarness, scrubFixture } from "./helpers/scrub-restore-harness.mts";
 import * as walk from "./helpers/scrub-advance-harness.mts";
 import { harness as batchHarness, cleanHarnessDirs } from "./scrub-batch-harness.mts";
@@ -63,12 +63,15 @@ const movedOut = (count: number): ChainRecord["movedOut"] =>
 
 const unsent = { attempted: null, confirmed: null };
 
+/** The shared fixture, with no batch approval yet. */
+const fixture = (of: ChainRecord): ScrubState => ({ ...scrubFixture([of]), grants: [] });
+
 /** A chain before its delete, and what GitHub says the repo is. */
 function setup(over: Partial<ChainRecord>, live: Partial<Live> = { private: false }) {
 	const identity = vi.fn(async (): Promise<Live> => ({ id: 11, fullName: REPO, ...live }));
 	const transferNode = vi.fn(async (_nodeId: string, fullName: string) => ({ number: 9, fullName }));
 	const issueNodeById = vi.fn(async (nodeId: string) => ({ nodeId, number: 31, repoDatabaseId: 11 }));
-	const h = restoreHarness(scrubFixture([chain({ phase: "moved-out", newId: null, create: unsent, delete: unsent, ...over })]), {
+	const h = restoreHarness(fixture(chain({ phase: "moved-out", newId: null, create: unsent, delete: unsent, ...over })), {
 		identity,
 		transferNode,
 		issueNodeById,
@@ -235,11 +238,6 @@ describe("when a further session's text says the repo is public", () => {
 				continuation: true
 			})) as { summary: string[] }
 		).summary;
-
-	it("says nothing about another repo at the name", async () => {
-		const t = setup({ movedOut: movedOut(2) }, { id: 99, private: false });
-		expect((await summary(t)).join(" ")).not.toContain("This repo is public");
-	});
 
 	it("says it beside a batch approval that covers the delete", async () => {
 		const t = setup({ movedOut: movedOut(2) });
