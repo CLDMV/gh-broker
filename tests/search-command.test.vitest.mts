@@ -124,7 +124,8 @@ describe("a search that is reported", () => {
 			found: [{ kind: "file", path: "notes.md", words: 1 }],
 			wiki: "unread"
 		});
-		expect(text).toMatch(/Found: file "notes.md" in commit [0-9a-f]{12}: 1 of the words/);
+		expect(text).toMatch(/Found: file "notes.md" in a commit, such as [0-9a-f]{12}: 1 of the words/);
+		expect(text).toContain("0 commits and 0 tags over 20 MiB weren't read");
 		expect(text).toContain("The report is saved.");
 		expect(text + readFileSync(join(root, "git.log"), "utf8")).not.toContain(WORD);
 		expect(text).not.toContain(TOKEN);
@@ -175,6 +176,11 @@ describe("a search that is reported", () => {
 });
 
 describe("a search that ends early", () => {
+	it("says in its help that a version at several paths is reported once", async () => {
+		const { text } = await run("--help");
+		expect(text).toContain("A file version that is at several paths is reported once, with one of its paths.");
+	});
+
 	it("has nothing to do with an empty list", async () => {
 		words = { ...words, words: [] };
 		fakeGit();

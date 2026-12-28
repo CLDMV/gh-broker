@@ -1,7 +1,7 @@
 /** The listed words in a clone of a repo, with real git: what is found, what is only counted, and what is refused. */
 
 import { execFileSync } from "node:child_process";
-import { chmodSync, mkdirSync, existsSync, mkdtempSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -138,20 +138,51 @@ describe("what is found", () => {
 	});
 
 	it.each([
-		["PGP SIGNATURE", [0x89, 0x01, 0x00]],
-		["SIGNED MESSAGE", [0x30, 0x80, 0x06]],
-		["SSH SIGNATURE", [...Buffer.from("SSHSIG")]]
-	])("reads the names inside a %s and not the letters it is written in", async (name, start) => {
-		const at = commit({ "a.txt": "plain\n" });
-		const bytes = Buffer.concat([Buffer.from(start), Buffer.from("name: Quagmire <q@example.com>"), Buffer.alloc(60, 1)]);
-		const armor = `-----BEGIN ${name}-----\n\n${bytes.toString("base64").replace(/.{64}/g, "$&\n")}\n-----END ${name}-----\n`;
-		const text = `object ${at}\ntype commit\ntag v1\ntagger Some One <a@example.com> 1700000000 +0000\n\nfor zebrafish\n${armor}`;
-		git("update-ref", "refs/tags/v1", gitWith(text, ["mktag"]));
-		// The third word is in the base64 letters only.
+		["an old PGP packet", "PGP SIGNATURE", pgp(NAMED)],
+		["a new PGP packet", "PGP SIGNATURE", Buffer.concat([Buffer.from([0xc2, NAMED.length]), NAMED])],
+		["a DER signature", "SIGNED MESSAGE", Buffer.concat([Buffer.from([0x30, 0x81, NAMED.length]), NAMED])],
+		["a DER signature without a length", "SIGNED MESSAGE", Buffer.concat([Buffer.from([0x30, 0x80]), NAMED, Buffer.alloc(2)])],
+		["an SSH signature", "SSH SIGNATURE", ssh(NAMED)]
+	])("reads the names inside %s and not the letters it is written in", async (_what, name, bytes) => {
+		const at = signedTag(name, wrapped(bytes));
+		// The second word is in the base64 letters only.
 		const letters = bytes.toString("base64").slice(20, 28);
-		const result = await search(["zebrafish", "quagmire", letters]);
-		expect(result.found).toEqual([{ kind: "tag", commit: at, words: 2 }]);
+		const result = await search(["quagmire", letters]);
+		expect(result.found).toEqual([{ kind: "tag", commit: at, words: 1 }]);
 	});
+
+	it.each([
+		["a PGP length that isn't the bytes'", Buffer.concat([Buffer.from([0x89, 0x00, NAMED.length + 5]), NAMED])],
+		["a new PGP length that isn't the bytes'", Buffer.concat([Buffer.from([0xc2, NAMED.length - 5]), NAMED])],
+		["a DER length that isn't the bytes'", Buffer.concat([Buffer.from([0x30, 0x81, NAMED.length + 5]), NAMED])],
+		["a DER signature without its end", Buffer.concat([Buffer.from([0x30, 0x80]), NAMED])],
+		["an SSH field that ends early", ssh(NAMED).subarray(0, -2)]
+	])("searches a block as written for %s", async (_what, bytes) => {
+		const at = signedTag("PGP SIGNATURE", wrapped(bytes));
+		const result = await search([bytes.toString("base64").slice(20, 28)]);
+		expect(result.found).toEqual([{ kind: "tag", commit: at, words: 1 }]);
+	});
+
+	it("searches a block as written whose bytes are written back in other letters", async () => {
+		// 64 bytes end in "==": the letter before has four bits nothing reads.
+		const exact = pgp(Buffer.concat([NAMED, Buffer.alloc(61 - NAMED.length, 1)])).toString("base64");
+		const other = BASE64.charAt(BASE64.indexOf(exact.charAt(exact.length - 3)) ^ 1);
+		const at = signedTag("PGP SIGNATURE", `${exact.slice(0, -3)}${other}==`);
+		expect((await search([exact.slice(20, 28)])).found).toEqual([{ kind: "tag", commit: at, words: 1 }]);
+	});
+
+	it.each([61, 60])("finds a word after a complete signature of %s bytes of text", async (length) => {
+		const at = signedTag("PGP SIGNATURE", `${wrapped(pgp(Buffer.alloc(length, 1)))}\nzebrafish`);
+		expect((await search(["zebrafish"])).found).toEqual([{ kind: "tag", commit: at, words: 1 }]);
+	});
+
+	it.each(["internal/zebrafish", "internal\nzebrafish", "wgs/zebrafish", "MIA/zebrafish"])(
+		"doesn't take the lines %j for a signature",
+		async (lines) => {
+			const at = commit({ "a.txt": "plain\n" }, `-----BEGIN PGP SIGNED MESSAGE-----\nHash: SHA256\n\n${lines}`);
+			expect((await search(["zebrafish"])).found).toEqual([{ kind: "message", commit: at, words: 1 }]);
+		}
+	);
 
 	it("reads a long line that only looks like base64 as it stands", async () => {
 		const path = `srv/data/zebrafish/${"a".repeat(45)}`;
@@ -219,7 +250,7 @@ describe("what is found", () => {
 			"bellwether.big": Buffer.concat([Buffer.alloc(20 * 1024 * 1024, "a"), Buffer.from("\nzebrafish\n")])
 		});
 		const result = await search(["zebrafish", "quagmire", "bellwether"]);
-		expect(result.unread).toEqual({ binary: 1, lfs: 1, large: 1, encoding: 0 });
+		expect(result.unread).toEqual({ binary: 1, lfs: 1, large: 1, encoding: 0, commits: 0, tags: 0 });
 		expect(result.found.map((place) => place.kind)).toEqual(["path", "path", "path"]);
 	});
 
@@ -249,6 +280,24 @@ describe("what is found", () => {
 		expect(result.counted.commits).toBe(2);
 	});
 });
+
+const BASE64 = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+const NAMED = Buffer.from("name: Quagmire <q@example.com>, and some more bytes of it");
+/** An old PGP signature packet: its tag, the body's length in two bytes, the body. */
+const pgp = (body: Buffer): Buffer => Buffer.concat([Buffer.from([0x89, body.length >> 8, body.length & 0xff]), body]);
+const sized = (body: Buffer): Buffer => Buffer.concat([Buffer.from([0, 0, 0, body.length]), body]);
+const ssh = (key: Buffer): Buffer =>
+	Buffer.concat([Buffer.from("SSHSIG\0\0\0\x01"), sized(key), ...[1, 2, 3, 4].map(() => sized(Buffer.from("x")))]);
+const wrapped = (bytes: Buffer): string => bytes.toString("base64").replace(/.{64}/g, "$&\n").trimEnd();
+
+/** A tag whose message holds the armored lines, and the commit it is on. */
+function signedTag(name: string, lines: string): string {
+	const at = commit({ "a.txt": "plain\n" });
+	const armor = `-----BEGIN ${name}-----\n\n${lines}\n-----END ${name}-----\n`;
+	const text = `object ${at}\ntype commit\ntag v1\ntagger Some One <a@example.com> 1700000000 +0000\n\nplain\n${armor}`;
+	git("update-ref", "refs/tags/v1", gitWith(text, ["mktag"]));
+	return at;
+}
 
 const PEOPLE = "author A <a@example.com> 1700000000 +0000\ncommitter A <a@example.com> 1700000000 +0000\n";
 /** An object as written, well formed or not, under a ref. */
@@ -352,6 +401,41 @@ describe("what could be passed over", () => {
 		const result = await search(["zebrafish"]);
 		expect([result.places, result.unread.large]).toEqual([1, 0]);
 	}, 120_000);
+
+	it("counts a decomposed letter as one outside ASCII", async () => {
+		commit({ "a.txt": Buffer.from([0xe7, 0xe5, 0x0a]) });
+		expect((await search(["mu\u0308ller"])).unread.encoding).toBe(1);
+	});
+
+	it("counts a text whose named encoding doesn't fit it", async () => {
+		commit({ "a.txt": "plain\n" });
+		const head = `tree ${git("rev-parse", "HEAD^{tree}")}\n${PEOPLE}encoding UTF-8\n\n`;
+		object("commit", "refs/heads/made", Buffer.concat([Buffer.from(head), Buffer.from([0xe7, 0xe5, 0x0a])]));
+		expect((await search(["müller"])).unread.encoding).toBe(1);
+	});
+
+	it("searches and counts a file that only starts like UTF-16", async () => {
+		commit({ "a.txt": Buffer.concat([Buffer.from([0xff, 0xfe, 0x00, 0xd8]), Buffer.from("zebrafish\n")]) });
+		const result = await search(["zebrafish", "müller"]);
+		expect([result.places, result.unread.encoding, result.unread.binary]).toEqual([1, 1, 0]);
+	});
+
+	it("counts text with escape sequences and no named encoding", async () => {
+		commit({ "a.txt": "\x1b$B%<\x1b(B\n" }, "\x1b$B%<\x1b(B");
+		expect((await search(["müller"])).unread.encoding).toBe(2);
+		expect((await search(["zebrafish"])).unread.encoding).toBe(0);
+	});
+
+	it("counts a commit and a tag over 20 MiB and doesn't read them", async () => {
+		const at = commit({ "a.txt": "plain\n" });
+		const long = `${`${"a".repeat(99)}\n`.repeat(209_716)}zebrafish\n`;
+		object("commit", "refs/heads/made", `tree ${git("rev-parse", "HEAD^{tree}")}\n${PEOPLE}\n${long}`);
+		object("tag", "refs/tags/v1", `object ${at}\ntype commit\ntag v1\n\n${long}`);
+		const result = await search(["zebrafish"]);
+		expect(result.found).toEqual([]);
+		expect(result.unread).toMatchObject({ commits: 1, tags: 1, large: 0 });
+		expect(result.counted.commits).toBe(2);
+	}, 120_000);
 });
 
 describe("what is refused", () => {
@@ -397,10 +481,22 @@ describe("what is refused", () => {
 	it("hides the word where git's long error text is cut", async () => {
 		commit({ "a.txt": "one\n" });
 		const dir = mirror();
-		fakeGit("fsck", `{ printf zebrafish; head -c 3980 /dev/zero | tr '\\0' x; printf '\\nlast\\n'; } >&2; exit 1`);
+		// 10 bytes and ten lines of 6,553: the last 65,536 bytes begin 4 bytes into the first word.
+		const lines = `for i in 0 1 2 3 4 5 6 7 8 9; do printf zebrafish; head -c 6543 /dev/zero | tr '\\0' x; echo; done`;
+		fakeGit("fsck", `{ echo zebrafish; ${lines}; } >&2; exit 1`);
 		const said = await search(["zebrafish"], dir).catch((err: Error) => err.message);
-		expect(said).toContain("(a line with a listed word) / last");
-		expect(said).not.toContain("brafish");
+		expect(said).toContain("(a line with a listed word)");
+		expect(said).not.toContain("afish");
+	});
+
+	it("gives git no program to ask for a password with", async () => {
+		commit({ "a.txt": "one\n" });
+		const dir = mirror();
+		const noted = join(root, "env");
+		vi.stubEnv("GIT_ASKPASS", "/usr/bin/true");
+		fakeGit("fsck", `echo "[$GIT_ASKPASS|$GCM_INTERACTIVE]" > ${noted}`);
+		await search(["zebrafish"], dir);
+		expect(readFileSync(noted, "utf8")).toBe("[|never]\n");
 	});
 
 	it("stops git and throws when it is aborted", async () => {
