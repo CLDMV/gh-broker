@@ -10632,9 +10632,12 @@ export class ScrubService implements ScrubVerbs {
 			// A chain replaced before the request could go: what was spent comes back, and the claim went with it.
 			if (outcome.error instanceof ScrubRefusal && !this.startedChain(this.mustRead(), scope)) {
 				const back = await this.refundBudget(scope, spentSession, "transfersBack", undefined, true);
-				throw new ScrubRefusal(
-					`the transfer back of #${original} was not sent: the chain this call started on was replaced while it ran — ${back}`,
-					{ scrub: context }
+				throw withUnsaved(
+					new ScrubRefusal(
+						`the transfer back of #${original} was not sent: the chain this call started on was replaced while it ran — ${back}`,
+						{ scrub: context }
+					),
+					unmarked
 				);
 			}
 			const claim = await this.releaseClaim(scope, caller, action);
