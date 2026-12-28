@@ -54,7 +54,9 @@ const LATE_LINE = "was never confirmed by its answer";
 const count = (text: string, part: string): number => text.split(part).length - 1;
 
 function repoStays(h: Harness): void {
-	fn(h.github.identity).mockImplementation(async (fullName: string) => (fullName === NAME ? { id: 11, fullName } : undefined));
+	fn(h.github.identity).mockImplementation(async (fullName: string) =>
+		fullName === NAME ? { id: 11, fullName, private: true } : undefined
+	);
 	fn(h.github.ownerRepoList).mockImplementation(async () => [{ id: 11, fullName: NAME }]);
 }
 function repoGone(h: Harness): void {
@@ -68,7 +70,9 @@ function goneAfterSend(h: Harness, err: () => Promise<Error>): void {
 		gone = true;
 		throw await err();
 	});
-	fn(h.github.identity).mockImplementation(async (fullName: string) => (fullName === NAME && !gone ? { id: 11, fullName } : undefined));
+	fn(h.github.identity).mockImplementation(async (fullName: string) =>
+		fullName === NAME && !gone ? { id: 11, fullName, private: true } : undefined
+	);
 	fn(h.github.ownerRepoList).mockImplementation(async () => (gone ? [] : [{ id: 11, fullName: NAME }]));
 }
 /** The reads the archive before a move back makes, answered from the holding repo. */

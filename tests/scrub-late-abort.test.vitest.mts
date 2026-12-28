@@ -55,7 +55,7 @@ const sent = (h: Harness) => vi.waitFor(() => expect(fn(h.github.repoDelete)).to
 
 function repoStays(h: Harness): void {
 	fn(h.github.identity).mockImplementation(async (fullName: string) =>
-		fullName === "example-org/repo" ? { id: 11, fullName } : undefined
+		fullName === "example-org/repo" ? { id: 11, fullName, private: true } : undefined
 	);
 	fn(h.github.ownerRepoList).mockImplementation(async () => [{ id: 11, fullName: "example-org/repo" }]);
 }
@@ -223,7 +223,7 @@ describe("18a, 18b: what an answered DELETE does to its entry", () => {
 		// The repo stops resolving by name once the DELETE is answered; the owner's list still shows it.
 		let deleted = false;
 		fn(h.github.identity).mockImplementation(async (fullName: string) =>
-			fullName === "example-org/repo" && !deleted ? { id: 11, fullName } : undefined
+			fullName === "example-org/repo" && !deleted ? { id: 11, fullName, private: true } : undefined
 		);
 		fn(h.github.ownerRepoList).mockImplementation(async () => [{ id: 11, fullName: "example-org/repo" }]);
 		fn(h.github.repoDelete).mockImplementation(async () => {
