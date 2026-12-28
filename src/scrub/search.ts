@@ -22,21 +22,30 @@ const AGAIN_AFTER_MS = 60_000;
 /** Calls in a row that fail on one issue alone before it counts as unreadable. */
 const FAILED_MOST = 2;
 
-const placeOf = (chain: ChainRecord, key: string, record: ChainRecord["movedOut"][string]): Target => {
+type Moved = ChainRecord["movedOut"][string];
+
+/** GitHub's id of the issue a move back or a rebuild made, where it is on record. */
+export function landedNodeOf(chain: ChainRecord, record: Moved): string | undefined {
+	const rebuilt = record.resolution === "rebuilt" || record.resolution === "rebuilt-pending";
+	return (rebuilt ? chain.rebuilt[String(record.originalNumber)] : record.landedNode) || undefined;
+}
+
+const placeOf = (chain: ChainRecord, key: string, record: Moved): Target => {
 	const number = record.originalNumber;
-	const known = (node: string | undefined): { node?: string } => (node ? { node } : {});
+	const node = landedNodeOf(chain, record);
+	const known = node ? { node } : {};
 	// A move that isn't settled: the issue may have either of two ids.
 	if (key.startsWith("pending:")) return { number, in: "holding" };
 	switch (record.resolution) {
 		case "in-holding":
 			return { number, in: "holding", node: key };
 		case "returned":
-			return { number, in: "old", ...known(record.landedNode) };
+			return { number, in: "old", ...known };
 		case "transferred-back":
-			return { number, in: "new", ...known(record.landedNode) };
+			return { number, in: "new", ...known };
 		case "rebuilt-pending":
 		case "rebuilt":
-			return { number, in: "new", rebuilt: true, ...known(chain.rebuilt[String(number)]) };
+			return { number, in: "new", rebuilt: true, ...known };
 	}
 };
 
@@ -68,6 +77,17 @@ export type ReadWith = { list: WordList; repo: number | null; now: number };
 const sameCounts = (a: SearchCounts, b: SearchCounts): boolean =>
 	a.comments === b.comments && a.versions === b.versions && a.renames === b.renames;
 
+/** A rebuilt issue is a new one, so only its own earlier counts say anything. */
+const countsBefore = (was: SearchEntry, target: Target): SearchCounts | undefined =>
+	was.result && (!target.rebuilt || was.result.node === target.node) ? was.result.counts : undefined;
+
+/** How long counts have to stand before a read that shows them is believed; 0 for at once. */
+function waitFor(was: SearchEntry, target: Target, counts: SearchCounts): number {
+	const before = countsBefore(was, target);
+	if (before && (counts.comments < before.comments || counts.versions < before.versions)) return FEWER_AFTER_MS;
+	return (before ? counts.renames < before.renames : target.in === "holding") ? AGAIN_AFTER_MS : 0;
+}
+
 /** The saved entry after one read. Only a whole read replaces a result: an unreadable one stands beside it. */
 export function entryAfter(
 	was: SearchEntry,
@@ -87,12 +107,8 @@ export function entryAfter(
 	if (read.is === "unreadable") return unreadable(read.why);
 	if (read.repoId !== repo) return unreadable("the issue isn't in the repo it should be in");
 	const { failed: _failed, lower, unreadable: _unreadable, ...kept } = was;
-	// A rebuilt issue is a new one, so only its own earlier counts say anything.
-	const before = was.result && (!target.rebuilt || was.result.node === target.node) ? was.result.counts : undefined;
 	const { counts } = read;
-	const fewer = before && (counts.comments < before.comments || counts.versions < before.versions);
-	const again = before ? counts.renames < before.renames : target.in === "holding";
-	const wait = fewer ? FEWER_AFTER_MS : again ? AGAIN_AFTER_MS : 0;
+	const wait = waitFor(was, target, counts);
 	if (wait > 0) {
 		const seen = lower?.node === target.node && sameCounts(lower.counts, counts) ? lower : { counts, at: mark.at, node: target.node };
 		if (now - Date.parse(seen.at) < wait) return { ...was, failed: undefined, lower: seen };
@@ -120,10 +136,7 @@ export function toRead(chain: ChainRecord, targets: readonly Target[]): Known[] 
 	const known = targets.filter(isKnown).map((target) => found(chain, target));
 	const open = known.filter((issue) => !issue.searched);
 	if (open.length > 0) return open.map((issue) => issue.target);
-	const readAt = ({ target }: { target: Target }): string => {
-		const { result, unreadable } = resultFor(chain, target);
-		return (unreadable ?? result)?.at ?? "";
-	};
+	const readAt = (issue: (typeof known)[number]): string => (issue.unreadable ?? issue.hit)?.at ?? "";
 	const again = known.filter((issue) => issue.hit ?? issue.unreadable);
 	return again.sort((a, b) => readAt(a).localeCompare(readAt(b))).map((issue) => issue.target);
 }
@@ -135,8 +148,8 @@ export function withoutSearch(chain: ChainRecord, original: number | undefined):
 	return { ...chain, search };
 }
 
-/** Why a call stopped early: GitHub's points, with when they are back, or what GitHub answered. */
-export type Paused = { points: string } | { stopped: string };
+/** Why a call stopped early, and whether the next one has to wait. */
+export type Paused = { why: string; later?: true };
 
 /** The answer: every issue by number, every word by its position counted from 1. */
 export function searchReport(chain: ChainRecord, targets: readonly Target[], paused?: Paused) {
@@ -152,16 +165,20 @@ export function searchReport(chain: ChainRecord, targets: readonly Target[], pau
 		issues: hits.filter((hit) => hit.words.includes(i + 1)).length
 	}));
 	const more = moreToRead(chain, targets);
-	const why = !paused
-		? []
-		: "stopped" in paused
-			? [`The read stopped: ${paused.stopped}.`]
-			: [`GitHub's query points are nearly used up; they are back at ${paused.points}.`];
-	const call = !more ? [] : paused && "points" in paused ? ["Call it again after that."] : ["Call it again."];
+	// Read, but not believed from one read: when the first of them is due.
+	const due = open.flatMap((target) => {
+		const entry = chain.search?.[String(target.number)];
+		const lower = entry?.lower;
+		return lower && lower.node === target.node ? [Date.parse(lower.at) + waitFor(entry, target, lower.counts)] : [];
+	});
+	const wait = due.length > 0 ? [`Read, and to be read again after ${new Date(Math.min(...due)).toISOString()}: ${due.length}.`] : [];
+	const later = paused?.later === true || due.length === open.length - lost;
+	const call = !more ? [] : [later ? "Call it again after that." : "Call it again."];
 	const text = [
 		`searched ${targets.length - open.length} of ${targets.length}: ${hits.length} hold a listed word, ${unreadable.length} can't be read.`,
 		...(lost > 0 ? [`${lost} can't be looked up: their move isn't settled, or GitHub's id for them isn't on record.`] : []),
-		...why,
+		...wait,
+		...(paused ? [paused.why] : []),
 		...call
 	].join(" ");
 	const proposal = chain.words?.proposed
@@ -170,3 +187,17 @@ export function searchReport(chain: ChainRecord, targets: readonly Target[], pau
 	const notSearched = open.map((target) => target.number);
 	return { text, searched: targets.length - open.length, of: targets.length, hits, unreadable, notSearched, words, ...proposal };
 }
+
+/** What the search says about the moved issues, by number; undefined without a list in force that has words. */
+export function standing(chain: ChainRecord) {
+	if (!wordsInForce(chain)?.count) return undefined;
+	const { hits, unreadable, notSearched } = searchReport(chain, searchTargets(chain));
+	return { hits, unreadable, notSearched };
+}
+
+/** The `manual.md` lines for the issues that are back and need a look. */
+export const backLines = ({ hits, unreadable }: NonNullable<ReturnType<typeof standing>>): string[] =>
+	[
+		...hits.map((hit) => `Issue #${hit.issue} is back and holds a listed word in: ${hit.in.join(", ")}.`),
+		...unreadable.map((issue) => `Issue #${issue.issue} is back and couldn't be read whole (${issue.why}).`)
+	].map((line) => `${line} Look at it before you make the repo public.`);

@@ -164,7 +164,7 @@ import { archiveHolds } from "./store.ts";
 import { furtherSessionText } from "./session-text.ts";
 import { answerStatus } from "../core/verbs/scrub/rest.ts";
 import { handLines } from "./inventory.ts";
-import { errMessage, errStatus, isRecord, isRecordArray, iso } from "./narrow.ts";
+import { errMessage, errStatus, isRecord, isRecordArray, iso, secondOf } from "./narrow.ts";
 import {
 	changedNames,
 	approvedChange,
@@ -222,7 +222,19 @@ import {
 	type Settled,
 	sentBack
 } from "./moves.ts";
-import { entryAfter, moreToRead, searchReport, searchTargets, toRead, withoutSearch, type Listed, type Paused } from "./search.ts";
+import {
+	backLines,
+	entryAfter,
+	landedNodeOf,
+	moreToRead,
+	searchReport,
+	searchTargets,
+	standing,
+	toRead,
+	withoutSearch,
+	type Listed,
+	type Paused
+} from "./search.ts";
 import { wordFaults } from "./words.ts";
 import { savedList, takeWords, wordsInForce, type WordsFile } from "./words-store.ts";
 
@@ -247,6 +259,12 @@ export class ScrubRefusal extends Error {
 		this.otp = opts.otp;
 	}
 }
+
+/** A chain's report of what its search says, where it has a list. */
+const searchShown = (chain: ChainRecord): { search?: ReturnType<typeof standing> } => {
+	const search = standing(chain);
+	return search ? { search } : {};
+};
 
 /** How long one `issue_search` reads, and how many issues it saves at a time. */
 const SEARCH_CALL_MS = 60_000;
@@ -4690,7 +4708,8 @@ export class ScrubService implements ScrubVerbs {
 						? { workflow: chain.onboarding.workflow, runId: chain.onboarding.runId, bound: chain.onboarding.bound }
 						: null,
 					pendingReservation: this.pendingForChain(state, scrub.scrubId, chain),
-					...this.chainOutcomes(chain)
+					...this.chainOutcomes(chain),
+					...searchShown(chain)
 				});
 			}
 		}
@@ -10636,6 +10655,17 @@ export class ScrubService implements ScrubVerbs {
 			);
 		if (chain.placeholders.length > 0)
 			throw new ScrubRefusal(`${chain.placeholders.length} placeholder(s) remain — delete them first`, { scrub: context });
+		// With a word list, every issue that is back has been searched where it is now (#536). A hit doesn't block.
+		if (chain.words && !wordsInForce(chain))
+			throw new ScrubRefusal("the word list of this repo isn't approved yet, so nothing says what the issues that are back hold", {
+				scrub: context
+			});
+		const search = standing(chain);
+		if (search && search.notSearched.length > 0)
+			throw new ScrubRefusal(
+				`issue ${issueList(search.notSearched)} has not been searched since it came back — call issue_search until all are searched, then finish`,
+				{ scrub: context }
+			);
 		this.requireReadableSnapshot(chain, context);
 		if (!this.restoreComplete(chain))
 			throw new ScrubRefusal("not every restore item is applied or waived — settings_restore and restore_waive first", { scrub: context });
@@ -10679,10 +10709,12 @@ export class ScrubService implements ScrubVerbs {
 					chain.oldName,
 					`${notices} pull request number(s) hold a notice issue: the texts were not brought back, and the broker keeps no copy of them`
 				);
+			for (const back of search ? backLines(search) : []) this.manualLine(scope.scrub.scrubId, chain.oldName, back);
 			this.writeChain(state, scope2.scrub.scrubId, done);
 		});
 		return {
 			result: {
+				...(search ? { search: { hits: search.hits, unreadable: search.unreadable } } : {}),
 				finished: chain.oldName,
 				phase: "finished",
 				settings: line,
@@ -10712,7 +10744,7 @@ export class ScrubService implements ScrubVerbs {
 		if (typeof sent === "string") throw refused(sent);
 		const current = (): ChainRecord =>
 			this.resolveStartedScope(this.mustRead(), caller, action, scope, "Nothing was changed on GitHub by this call.").chain;
-		const chain = await this.store.run(() => {
+		let chain = await this.store.run(() => {
 			const before = current();
 			if (!sent) return before;
 			const state = this.mustRead();
@@ -10733,6 +10765,8 @@ export class ScrubService implements ScrubVerbs {
 		const file = savedList(this.store.path, scrubId, chain);
 		if (!file) throw refused("the saved word list of this repo is gone or damaged: send it again");
 		if (file.words.length === 0) return { result: { text: "the word list is empty: there is nothing to search for" }, audit: context };
+
+		if (await this.findLanded(scope, chain)) chain = current();
 
 		// The repo's own issues count while it is there, so that one that is new shows up as not searched.
 		const list = async (): Promise<Listed[]> => {
@@ -10767,8 +10801,9 @@ export class ScrubService implements ScrubVerbs {
 			// The chain ended or was started over: the refusal below says so.
 			if (!saved) break;
 			const stopped = [...issues.values()].find((read) => read.is === "try again" && !read.smallest);
-			if (stopped?.is === "try again") paused = { stopped: stopped.why };
-			else if (rate && rate.remaining < rate.limit / 10) paused = { points: rate.resetAt ?? "the next hour" };
+			if (stopped?.is === "try again") paused = { why: `The read stopped: ${stopped.why}.` };
+			else if (rate && rate.remaining < rate.limit / 10)
+				paused = { why: `GitHub's query points are nearly used up; they are back at ${rate.resetAt ?? "the next hour"}.`, later: true };
 		}
 		// What was read is saved, so a session that ran out meanwhile doesn't lose the answer.
 		const last = this.startedChain(this.mustRead(), scope)?.chain;
@@ -10776,6 +10811,36 @@ export class ScrubService implements ScrubVerbs {
 		// "All searched" is said only over a list read after the reads; otherwise the next call lists anyway.
 		if (queue.length > 0 && !moreToRead(last, searchTargets(last, listed))) listed = await list();
 		return { result: searchReport(last, searchTargets(last, listed), paused), audit: context };
+	}
+
+	/**
+	 * A moved issue whose new node isn't on record is looked up by its number, and saved when it is in the repo it went to
+	 * and, for a moved one, was created in the record's second (#536). Says whether anything was saved. One that isn't
+	 * found stays unsearched, and the answer says that it can't be looked up.
+	 */
+	private async findLanded(scope: StartScope, chain: ChainRecord): Promise<boolean> {
+		let saved = false;
+		for (const [key, record] of Object.entries(chain.movedOut)) {
+			const number = record.landedNumber;
+			if (number === undefined || key.startsWith("pending:") || record.resolution === "in-holding" || landedNodeOf(chain, record)) continue;
+			const rebuilt = record.resolution === "rebuilt" || record.resolution === "rebuilt-pending";
+			const repoId = record.resolution === "returned" ? chain.oldId : chain.newId;
+			// A rebuilt issue is a new one, with a time of its own.
+			const createdAt = rebuilt ? undefined : record.createdAt;
+			const read = await readNow(async () => {
+				const at = await this.gh.issueNode(chain.oldName, number);
+				const second = (time: string): number => secondOf(time, "the creation time");
+				return at.repoId === repoId && (createdAt === undefined || second(at.createdAt) === second(createdAt)) ? at.nodeId : undefined;
+			});
+			if ("unread" in read || read.read === undefined) continue;
+			const node = read.read;
+			saved = await this.patchStartedChain(scope, (held) =>
+				rebuilt
+					? { ...held, rebuilt: { ...held.rebuilt, [String(record.originalNumber)]: node } }
+					: { ...held, movedOut: { ...held.movedOut, [key]: { ...record, landedNode: node } } }
+			);
+		}
+		return saved;
 	}
 
 	/** The snapshot's labels that the recreated repo lacks, created one paced call at a time. */
@@ -12054,10 +12119,8 @@ export class ScrubService implements ScrubVerbs {
 	private landedFor(chain: ChainRecord, original: number): { landedNumber: number; landedNode: string } | undefined {
 		const entry = Object.entries(chain.movedOut).find(([, m]) => m.originalNumber === original);
 		if (!entry || entry[1].landedNumber === undefined) return undefined;
-		const landedNode =
-			entry[1].resolution === "rebuilt" || entry[1].resolution === "rebuilt-pending"
-				? (chain.rebuilt[String(original)] ?? entry[0])
-				: (entry[1].landedNode ?? entry[0]);
+		// The key is the id the issue had before; it stands in where the new one isn't on record.
+		const landedNode = landedNodeOf(chain, entry[1]) ?? entry[0];
 		return { landedNumber: entry[1].landedNumber, landedNode };
 	}
 
