@@ -22,12 +22,17 @@ import { join } from "node:path";
 import { runCli, USAGE } from "../src/cli/cli.ts";
 import { SeedStoredError } from "../src/cli/otp.ts";
 import { mark } from "../src/lock.ts";
+import { readDestructionSet } from "../src/core/verbs/scrub/destruction.ts";
+import { issueHistories } from "../src/scrub/history.ts";
+import { MarkerKeeper } from "../src/scrub/marker.ts";
 import { packagesReader } from "../src/scrub/packages.ts";
-import { ScrubService } from "../src/scrub/service.ts";
+import { ScrubService, staysUndone, waiveRefusal } from "../src/scrub/service.ts";
 import { createScrub } from "../src/scrub/setup.ts";
 import { TokenEnds, tokenEnd, watchScrubClient } from "../src/scrub/token-end.ts";
+import { emptyScrubState } from "../src/scrub/types.ts";
 import { makeDeps } from "./helpers/cli-deps.mjs";
 import { harness } from "./helpers/scrub-advance-open-harness.mjs";
+import { chainFixture } from "./scrub-batch-harness.mjs";
 
 const ROOT = join(process.cwd(), "tmp", `scrub-token-end-tests-${process.pid}`);
 mkdirSync(ROOT, { recursive: true });
@@ -35,11 +40,18 @@ afterAll(() => rmSync(ROOT, { recursive: true, force: true }));
 beforeEach(() => {
 	vi.spyOn(console, "error").mockImplementation(() => {});
 });
-afterEach(() => vi.restoreAllMocks());
+afterEach(() => {
+	vi.restoreAllMocks();
+	vi.unstubAllEnvs();
+});
 
 const HEADER = "github-authentication-token-expiration";
 const NOW = Date.parse("2026-12-01T12:00:00Z");
 const DAY = 86_400_000;
+/** What is said of a refused token, wherever it is said. */
+const refusedText = (token: "scrub" | "packages" = "scrub"): string =>
+	`GitHub refused the ${token} token as expired or revoked (401); renew it with: "sudo gh-broker scrub renew${token === "packages" ? " packages" : ""}"`;
+const unauthorized = (): Error => Object.assign(new Error("Bad credentials"), { status: 401, response: { status: 401 } });
 /** The header's value for a moment, as GitHub writes it. */
 const at = (ms: number): string => `${new Date(ms).toISOString().slice(0, 19).replace("T", " ")} UTC`;
 const ending = (ms: number, token: "scrub" | "packages" = "scrub"): TokenEnds => {
@@ -65,7 +77,7 @@ function fake(answer: (path: string, value: string) => Answer | undefined = () =
 			url.pathname === "/user"
 				? { body: { login: "example-owner" } }
 				: url.pathname.startsWith("/repos/")
-					? { body: { id: 2, full_name: "example-org/scrub-holding" } }
+					? { body: { id: 2, full_name: "example-org/scrub-holding", owner: { type: "Organization" } } }
 					: url.pathname.includes("/memberships/")
 						? { body: { role: "admin", state: "active" } }
 						: { body: [] };
@@ -87,8 +99,8 @@ describe("the end date GitHub names", () => {
 		expect(tokenEnd({ [HEADER]: value })).toBe(Date.parse(expected));
 	});
 
-	it.each(["soon", "2027-13-28 12:00:00 UTC", "2027-03-28", ""])("is unreadable, not absent, as %j", (value) => {
-		expect(tokenEnd({ [HEADER]: value })).toBe("unreadable");
+	it.each(["soon", "2027-13-28 12:00:00 UTC", "2027-03-28", ""])("is no date as %j", (value) => {
+		expect(tokenEnd({ [HEADER]: value })).toBeUndefined();
 	});
 
 	it("is absent where no header says one", () => {
@@ -104,35 +116,22 @@ describe("what is said about it", () => {
 		expect(ends.lines(NOW, 900)).toStrictEqual([]);
 	});
 
-	it.each([
-		[14 * DAY, "in 14 days"],
-		[DAY + 60_000, "in 1 day"],
-		[3_600_000, "in less than a day"]
-	])("names the end, the time left and the command (%i ms)", (left, words) => {
-		const ends = ending(NOW + left);
-		expect(ends.report(NOW)).toStrictEqual([{ token: "scrub", ends: new Date(NOW + left).toISOString() }]);
-		expect(ends.lines(NOW, 900)).toStrictEqual([
-			`The scrub token ends ${new Date(NOW + left).toISOString().slice(0, 16).replace("T", " ")} UTC, ${words}. Renew it with: sudo gh-broker scrub renew`
-		]);
+	it("names the end and the command from 14 days on", () => {
+		const ends = ending(NOW + 14 * DAY);
+		expect(ends.report(NOW)).toStrictEqual([{ token: "scrub", ends: new Date(NOW + 14 * DAY).toISOString() }]);
+		expect(ends.lines(NOW, 900)).toStrictEqual(['The scrub token ends 2026-12-15 12:00 UTC. Renew it with: "sudo gh-broker scrub renew"']);
 	});
 
 	it("says that the token ends before the session asked for does", () => {
 		expect(ending(NOW + 600_000, "packages").lines(NOW, 900)).toStrictEqual([
-			"The packages token ends 2026-12-01 12:10 UTC, before this session does. Renew it first: sudo gh-broker scrub renew packages"
+			'The packages token ends 2026-12-01 12:10 UTC, before this session does. Renew it first: "sudo gh-broker scrub renew packages"'
 		]);
 	});
 
 	it("says that a token has ended", () => {
 		expect(ending(NOW - DAY).lines(NOW, 900)).toStrictEqual([
-			"The scrub token ended 2026-11-30 12:00 UTC. Renew it with: sudo gh-broker scrub renew"
+			'The scrub token ended 2026-11-30 12:00 UTC. Renew it with: "sudo gh-broker scrub renew"'
 		]);
-	});
-
-	it("says a date it can't read", () => {
-		const ends = new TokenEnds();
-		ends.note("scrub", { [HEADER]: "soon" }, true);
-		expect(ends.report(NOW)).toStrictEqual([{ token: "scrub", unreadable: true }]);
-		expect(ends.lines(NOW, 900)).toStrictEqual(["GitHub named an end date for the scrub token that the broker can't read."]);
 	});
 
 	it("is taken back by an answer that names no end, not by a refusal", () => {
@@ -163,7 +162,7 @@ describe("the clients of the two tokens", () => {
 				fake(() => ({ status, body: { message: "No" } })),
 				new TokenEnds()
 			).request("GET /user");
-		await expect(refused(401)).rejects.toThrow("GitHub refused the scrub token (401); renew it with: sudo gh-broker scrub renew");
+		await expect(refused(401)).rejects.toThrow(refusedText());
 		await expect(refused(403)).rejects.toThrow(/^(?!.*renew).*$/s);
 	});
 
@@ -189,19 +188,19 @@ describe("the clients of the two tokens", () => {
 	});
 
 	it.each([
-		["/user", "packages", "sudo gh-broker scrub renew packages"],
-		["/memberships/", "scrub", "sudo gh-broker scrub renew"]
-	])("names the command for the token refused at %s", async (part, token, command) => {
+		["/user", "packages"],
+		["/memberships/", "scrub"]
+	] as const)("names the command for the token refused at %s", async (part, token) => {
 		const gh = fake((path) => (path.includes(part) ? { status: 401 } : undefined));
 		expect(await reader(gh)).toStrictEqual({
 			known: false,
-			why: `found that the ${token} credential is expired or revoked (401); renew it with: ${command}`
+			why: `found that ${refusedText(token)}`
 		});
 	});
 });
 
 describe("the start with a token GitHub refuses", () => {
-	const wired = async (failure: unknown) => {
+	const wired = async (status: number) => {
 		const config: any = {
 			otp: { seed: "cred:otp-seed", statePath: join(mkdtempSync(join(ROOT, "start-")), "otp-state.json") },
 			scrub: {
@@ -213,26 +212,33 @@ describe("the start with a token GitHub refuses", () => {
 			}
 		};
 		const secrets = { has: (ref: string) => ref !== "cred:otp-seed", resolve: () => "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA" };
+		const tokenEnds = new TokenEnds();
+		const gh = fake(() => ({ status, body: { message: "No" } }));
+		const client = watchScrubClient(
+			new Octokit({ auth: "old-stand-in", request: { fetch: gh.fetch }, log: { ...console, warn: () => {} } }),
+			tokenEnds
+		);
 		const wiring = await createScrub(
 			config,
 			secrets,
 			async () => {
-				throw failure;
+				await client.request("GET /user");
+				return 1;
 			},
-			{ resolveLogin: async () => "example-owner" }
+			{ resolveLogin: async () => "example-owner", tokenEnds }
 		);
 		await wiring.settleIds();
 		return wiring.problem();
 	};
 
 	it("starts, with scrub unavailable, and says how to renew", async () => {
-		expect(await wired(Object.assign(new Error("Bad credentials"), { status: 401 }))).toMatch(
-			/could not be resolved to repo ids.*GitHub refused the scrub token \(401\); renew it with: sudo gh-broker scrub renew$/
-		);
+		const problem = await wired(401);
+		expect(problem).toContain("could not be resolved to repo ids");
+		expect(problem?.endsWith(` ${refusedText()}`)).toBe(true);
 	});
 
 	it("says nothing about a token for another failure", async () => {
-		expect(await wired(new Error("network down"))).not.toMatch(/renew/);
+		expect(await wired(500)).not.toMatch(/renew/);
 	});
 });
 
@@ -269,7 +275,7 @@ describe("the service", () => {
 	it("says it under the approval of an opening", async () => {
 		const h = serviceWith(ending(T0 + 6 * DAY + 3_600_000));
 		const { summary } = await h.call(h.reserveArgs());
-		expect(summary.at(-1)).toBe("The scrub token ends 2026-12-07 13:00 UTC, in 6 days. Renew it with: sudo gh-broker scrub renew");
+		expect(summary.at(-1)).toBe('The scrub token ends 2026-12-07 13:00 UTC. Renew it with: "sudo gh-broker scrub renew"');
 	});
 
 	it("says it under the approval of a batch opening", async () => {
@@ -283,7 +289,121 @@ describe("the service", () => {
 			scrubToken: "tok-1",
 			items: [{ owner: "example-org", repo: "repo", budgets: { transfersOut: 10 } }]
 		});
-		expect(summary.at(-1)).toMatch(/before this session does/);
+		expect(summary.at(-1)).toMatch(/before these sessions do\./);
+	});
+
+	it.each([
+		[
+			"the sub-issue id lookup",
+			"sub_issue_write",
+			{ owner: "other-org", repo: "other", sub_issue_id: 7 },
+			"listIssueDatabaseIds",
+			"the sub-issue id lookup failed"
+		],
+		["the node id lookup", "minimize_comment", { commentId: "node-1" }, "repoNameOfNode", "the node id lookup failed"]
+	] as const)("says of a 401 at %s which token and command", async (_what, tool, args, method, said) => {
+		const ends = new TokenEnds();
+		const h = serviceWith(ends);
+		(h.github as any)[method] = vi.fn(async () => {
+			throw unauthorized();
+		});
+		const service = new ScrubService(
+			h.store,
+			() => ({ holdingId: 2, protectedIds: new Set([1, 2]), scrubLogin: "repo-scrub" }),
+			() => undefined,
+			{ gate: h.gate, github: h.github, now: () => h.clock.t, sleep: h.sleep, holdingRepo: "example-org/scrub-holding" }
+		);
+		const refusal = await service.guardWrite(tool, args);
+		expect(refusal).toContain(said);
+		expect(refusal).toContain(refusedText());
+	});
+});
+
+describe("a refusal worded from a status", () => {
+	it("is in what stops a read of the issues' histories", async () => {
+		const request = async (): Promise<never> => {
+			throw unauthorized();
+		};
+		const { issues } = await issueHistories({ request } as never, ["I1"], () => undefined);
+		expect(issues.get("I1")).toStrictEqual({ is: "try again", why: refusedText(), smallest: false });
+	});
+
+	it("is in why the lock marker is behind", async () => {
+		const gh = {
+			holdingMarker: async () => {
+				throw unauthorized();
+			}
+		};
+		const keeper = new MarkerKeeper({
+			store: { read: () => ({ ok: true, state: emptyScrubState() }) } as never,
+			github: () => gh as never,
+			pacer: { acquire: async () => {} },
+			now: () => NOW,
+			holding: () => "example-org/scrub-holding"
+		});
+		await keeper.sync({ wait: true });
+		expect(keeper.status()).toMatchObject({ state: "behind", why: expect.stringContaining(`${refusedText()}; next try in`) });
+	});
+
+	it("is in why the object format could not be read", async () => {
+		const octokit = {
+			request: async (route: string) => {
+				if (route.endsWith("/hash-algorithm")) throw unauthorized();
+				const data =
+					route === "GET /repos/{owner}/{repo}"
+						? { archived: false, private: true, owner: { type: "Organization" } }
+						: route === "POST /graphql"
+							? {
+									data: {
+										repository: { pullRequests: { totalCount: 0 }, discussions: { totalCount: 0 }, packages: { totalCount: 0, nodes: [] } }
+									}
+								}
+							: route.includes("secrets") || route.includes("environments") || route.includes("artifacts")
+								? { total_count: 0, secrets: [], environments: [] }
+								: [];
+				return { data, status: 200, headers: {}, url: "" };
+			}
+		};
+		const set = await readDestructionSet(octokit as never, "example-org", "repo", 1);
+		expect(JSON.stringify(set)).toContain(JSON.stringify(`could not be read (${refusedText()})`).slice(1, -1));
+	});
+
+	const chainWith = (kind: string, item: string, status: number) =>
+		chainFixture({ restoreKinds: {}, restoreFailures: { [kind]: [{ item, status }] }, waivedItems: {} }) as never;
+
+	it("says, under a waive that is root's, that the token was refused when it failed", () => {
+		const why = waiveRefusal(chainWith("labels", "bug", 401), "labels", "bug", "agent");
+		expect(why).toContain("needs ROOT to waive");
+		expect(why?.endsWith(`. When it failed, ${refusedText()}`)).toBe(true);
+		expect(waiveRefusal(chainWith("labels", "bug", 403), "labels", "bug", "agent")).not.toMatch(/renew/);
+	});
+
+	it("says, under what a waive leaves undone, that the token was refused when it last failed", () => {
+		const said = staysUndone(chainWith("actions", "actions", 401), "actions", "actions");
+		expect(said?.endsWith(` When it last failed, ${refusedText()}.`)).toBe(true);
+		expect(staysUndone(chainWith("actions", "actions", 403), "actions", "actions")).not.toMatch(/renew/);
+	});
+
+	it("is in the line of a restore that has just failed", () => {
+		const h = harness();
+		const service = new ScrubService(
+			h.store,
+			() => undefined,
+			() => undefined,
+			{ gate: h.gate, github: h.github, now: () => h.clock.t, sleep: h.sleep }
+		);
+		const read = h.store.read();
+		if (!read.ok) throw new Error("the seeded state can't be read");
+		const scrub = read.state.scrubs["scrub-1"]!;
+		const lines: string[] = [];
+		(service as any).recordRestoreResult(
+			read.state,
+			{ scrub, chain: scrub.chains[0] },
+			{},
+			{ labels: [{ item: "bug", status: 401 }] },
+			(line: string) => lines.push(line)
+		);
+		expect(lines).toStrictEqual([`the restore of labels "bug" failed with 401 — only root can waive it. ${refusedText()}`]);
 	});
 });
 
@@ -296,6 +416,8 @@ describe("sudo gh-broker scrub renew", () => {
 			pasted?: Array<string | Error>;
 			deps?: Record<string, unknown>;
 			scrub?: Record<string, unknown> | null;
+			/** The answer at the question before storing. */
+			confirm?: string | Error;
 		} = {}
 	) {
 		const dir = mkdtempSync(join(ROOT, "renew-"));
@@ -305,28 +427,36 @@ describe("sudo gh-broker scrub renew", () => {
 			listen: "agents:/run/gh-broker/agents",
 			otp: { seed: "cred:otp-seed", statePath: join(dir, "otp-state.json") },
 			...(over.scrub === null ? {} : { scrub: over.scrub ?? { credential: "cred:scrub-pat", holdingRepo: "example-org/scrub-holding" } }),
-			ghcr: { owners: { "example-org": { credential: "cred:ghcr-token" } } }
+			ghcr: { owners: { "example-org": { username: "Example-Owner", credential: "cred:ghcr-token" } } }
 		};
 		const gh = fake(over.answer);
 		const pasted = [...(over.pasted ?? [VALUE])];
 		const questions: string[] = [];
+		/** What had been shown when the question before storing was asked. */
+		let asked: string[] = [];
 		const { d, out, err } = makeDeps({
 			readConfig: () => config,
 			interactive: () => true,
 			promptHidden: vi.fn(async (question: string) => {
 				questions.push(question);
+				if (question.startsWith("Press Enter to store")) {
+					asked = [...out];
+					if (over.confirm instanceof Error) throw over.confirm;
+					return over.confirm ?? "";
+				}
 				if (question.startsWith("Press Enter")) return "";
 				const next = pasted.shift() ?? "";
 				if (next instanceof Error) throw next;
 				return next;
 			}),
 			githubFetch: gh.fetch,
+			scrubOctokit: async () => new Octokit({ auth: "old-stand-in", request: { fetch: gh.fetch }, log: { ...console, warn: () => {} } }),
 			...over.deps
 		});
 		const run = (...args: string[]) => runCli(["scrub", "renew", ...args], d);
 		/** Everything the command showed. */
 		const shown = () => [...out, ...err, ...questions].join("\n");
-		return { d, out, err, gh, run, shown, running, config };
+		return { d, out, err, gh, run, shown, running, config, seenBeforeStore: () => asked };
 	}
 
 	it("is in the usage", () => {
@@ -358,8 +488,12 @@ describe("sudo gh-broker scrub renew", () => {
 		expect(h.d.storeSeed).toHaveBeenCalledWith(h.config, "ghcr-token", VALUE);
 		expect(h.out).toContain("  - Image uploads (ghcr_push) use this same token.");
 		expect(h.out.join("\n")).toContain("https://github.com/settings/tokens ");
-		expect(h.out).toContain("GitHub didn't say when it ends.");
-		expect(h.gh.asked.map((a) => a.path)).toStrictEqual(["/user"]);
+		expect(h.out).toContain("GitHub gave no end date the broker can read.");
+		expect(h.gh.asked.map((a) => a.path)).toStrictEqual([
+			"/repos/example-org/scrub-holding",
+			"/user",
+			"/orgs/example-org/memberships/example-owner"
+		]);
 	});
 
 	it("renews scrub's own packages token where one is configured", async () => {
@@ -370,12 +504,12 @@ describe("sudo gh-broker scrub renew", () => {
 		expect(h.shown()).not.toContain("ghcr_push");
 	});
 
-	it("stores a token whose end it can't read, and says GitHub didn't say", async () => {
+	it("stores a token whose end it can't read, and says so", async () => {
 		const h = renewing({
 			answer: (path) => (path === "/user" ? { body: { login: "example-owner" }, headers: { [HEADER]: "soon" } } : undefined)
 		});
 		expect(await h.run()).toBe(0);
-		expect(h.out).toContain("GitHub didn't say when it ends.");
+		expect(h.out).toContain("GitHub gave no end date the broker can read.");
 	});
 
 	const nothingStored = (h: ReturnType<typeof renewing>) => {
@@ -385,17 +519,18 @@ describe("sudo gh-broker scrub renew", () => {
 	};
 
 	it.each([
-		["a 401", () => ({ status: 401, body: { message: VALUE } }), "GitHub answered 401"],
+		["a 401", (path: string) => (path === "/user" ? { status: 401, body: { message: VALUE } } : undefined), "GitHub answered 401"],
 		[
 			"no holding repo",
 			(path: string) => (path.startsWith("/repos/") ? { status: 404 } : undefined),
 			"it can't see the holding repo example-org/scrub-holding"
 		],
-		["no login", () => ({ body: {} }), "GitHub named no account for it"],
+		["no login", (path: string) => (path === "/user" ? { body: {} } : undefined), "GitHub named no account for it"],
 		[
 			"no answer",
-			() => {
-				throw new Error(VALUE);
+			(path: string) => {
+				if (path === "/user") throw new Error(VALUE);
+				return undefined;
 			},
 			"GitHub didn't answer"
 		]
@@ -413,7 +548,7 @@ describe("sudo gh-broker scrub renew", () => {
 		["no packages scope", { headers: { "x-oauth-scopes": "repo" }, body: { login: "example-owner" } }, "no read:packages"],
 		["a 401", { status: 401 }, "GitHub answered 401"]
 	])("stores no packages token after %s", async (_what, answer, why) => {
-		const h = renewing({ answer: () => answer, pasted: [VALUE, VALUE, VALUE] });
+		const h = renewing({ answer: (path) => (path === "/user" ? answer : undefined), pasted: [VALUE, VALUE, VALUE] });
 		expect(await h.run("packages")).toBe(1);
 		expect(h.shown()).toContain(why);
 		expect(h.err.join("\n")).toContain('run "sudo gh-broker scrub renew packages" again');
@@ -424,7 +559,70 @@ describe("sudo gh-broker scrub renew", () => {
 		const h = renewing({ pasted: ["github_pat_stand-in", VALUE] });
 		expect(await h.run("packages")).toBe(0);
 		expect(h.shown()).toMatch(/fine-grained token/);
-		expect(h.gh.asked.map((a) => a.value)).toStrictEqual([VALUE]);
+		expect(h.gh.asked.filter((a) => a.path === "/user").map((a) => a.value)).toStrictEqual([VALUE]);
+	});
+
+	it.each([
+		["scrub", [], "It can see the holding repo example-org/scrub-holding."],
+		["packages", ["packages"], "It has a packages scope and is an owner of example-org."]
+	])("shows whose the %s token is and what was seen, and waits before it stores", async (_token, args, seen) => {
+		const h = renewing();
+		expect(await h.run(...args)).toBe(0);
+		expect(h.seenBeforeStore()).toContain("It belongs to example-owner.");
+		expect(h.seenBeforeStore()).toContain(seen);
+		expect(h.seenBeforeStore()).toContain("GitHub gave no end date the broker can read.");
+		expect(h.seenBeforeStore()).toContain("Write permissions weren't tested.");
+		expect(h.d.storeSeed).toHaveBeenCalledOnce();
+	});
+
+	it.each<[string, string | Error]>([
+		["something typed", VALUE],
+		["Ctrl+C", new Error("aborted")]
+	])("stores nothing after %s at the question before storing", async (_what, confirm) => {
+		const h = renewing({ confirm });
+		expect(await h.run()).toBe(1);
+		expect(h.err.join("\n")).toMatch(/stopped.*Nothing was stored\. If you regenerated/);
+		nothingStored(h);
+	});
+
+	it("stores no packages token of another login than config.ghcr names for it", async () => {
+		const h = renewing({
+			answer: (path) => (path === "/user" ? { body: { login: "someone-else" } } : undefined),
+			pasted: [VALUE, VALUE, VALUE]
+		});
+		expect(await h.run("packages")).toBe(1);
+		expect(h.shown()).toContain("it belongs to someone-else, and config.ghcr names Example-Owner for this credential");
+		nothingStored(h);
+	});
+
+	it.each<[string, Record<string, unknown>]>([
+		["shared with image uploads", { credential: "cred:scrub-pat", holdingRepo: "example-org/scrub-holding" }],
+		["scrub's own", { credential: "cred:scrub-pat", holdingRepo: "example-org/scrub-holding", packages: { credential: "cred:pkg" } }]
+	])("stores no packages token, %s, of an account that isn't an owner", async (_what, scrub) => {
+		const h = renewing({
+			scrub,
+			answer: (path) => (path.includes("/memberships/") ? { body: { role: "member", state: "active" } } : undefined),
+			pasted: [VALUE, VALUE, VALUE]
+		});
+		expect(await h.run("packages")).toBe(1);
+		expect(h.shown()).toContain("belongs to an account that isn't an active owner of example-org");
+		nothingStored(h);
+	});
+
+	it("asks nothing of the person when scrub's token, needed for the owner check, is refused", async () => {
+		const h = renewing({ answer: (path) => (path.startsWith("/repos/") ? { status: 401 } : undefined) });
+		expect(await h.run("packages")).toBe(1);
+		expect(h.err.join("\n")).toContain(refusedText());
+		expect(h.d.promptHidden).not.toHaveBeenCalled();
+	});
+
+	it("reads its time limit before it asks anything", async () => {
+		vi.stubEnv("GH_BROKER_SCRUB_TIMEOUT_MS", "soon");
+		const h = renewing();
+		expect(await h.run()).toBe(1);
+		expect(h.err.join("\n")).toContain('GH_BROKER_SCRUB_TIMEOUT_MS is "soon"');
+		expect(h.d.promptHidden).not.toHaveBeenCalled();
+		nothingStored(h);
 	});
 
 	it("takes the right value after a wrong paste", async () => {
