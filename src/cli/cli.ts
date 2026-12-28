@@ -25,6 +25,7 @@ import { escapedOutput, lockClearCommand, scrubCommand, scrubHelp, waive, type S
 import { RECONNECT_HELP, reconnect, type ReconnectDeps } from "./reconnect.ts";
 import { UPGRADE_HELP, upgradeCommand, type UpgradeDeps } from "./upgrade.ts";
 import { CONNECT_HELP, runBridge, type ConnectDeps } from "./connect.ts";
+import { searchCommand } from "./search.ts";
 import type { ConfigLayer } from "./config-merge.ts";
 
 /** Every effect the `gh-broker` CLI uses: every command set's effects, plus the root check and the config read. */
@@ -75,6 +76,8 @@ Commands:
   scrub status [<chain>]     where every agent's scrubs stand, and the next command of what is stuck (reads only)
   scrub hand-over <scrub id or repo> --agent <user> --key <sha256>
                              give a scrub to another agent user and another key (only the key's hash is passed)
+  search <owner/repo> --lock <file>
+                             search a fresh clone for the scrub's words (runs as the agent user)
   connect <socket>           stdio bridge to an agent socket (runs as the agent user; the MCP entry uses it)`;
 
 const COMMANDS: Record<string, string[]> = {
@@ -118,6 +121,8 @@ export async function runCli(argv: string[], d: CliDeps): Promise<number> {
 		}
 		return runBridge(command === undefined ? [] : [command, ...rest], d.connectDeps);
 	}
+	// `search` runs as the agent user too: its own git access, its own socket.
+	if (group === "search") return searchCommand(command === undefined ? [] : [command, ...rest], d);
 	// `upgrade` takes its flags as [command, ...rest]; the rest take a subcommand name.
 	if (group !== "upgrade" && !COMMANDS[group]?.includes(command as string)) {
 		d.error(`gh-broker: unknown command "${argv.join(" ")}"\n${USAGE}`);

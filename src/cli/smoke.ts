@@ -65,10 +65,61 @@ function connectWithRetry(socketPath: string, deadline: number): Promise<Socket>
 	});
 }
 
+/**
+ * Requests over the broker's socket, one JSON-RPC message a line: gives the call that sends one and waits for its
+ * answer. Socket trouble and a deadline are the caller's to watch.
+ */
+export function rpcOver(sock: Socket): (method: string, params: unknown) => Promise<unknown> {
+	let idc = 0;
+	const pending = new Map<number, { res: (v: unknown) => void; rej: (e: Error) => void }>();
+	// Chunks arrive as strings (setEncoding, as the connect bridge does): a multi-byte character
+	// split across reads decodes correctly and the line stays byte-identical.
+	sock.setEncoding("utf8");
+	// The partial line is an array of chunks: only the new chunk is searched for a newline (a
+	// newline can't straddle chunks, and earlier chunks had none), so framing stays linear
+	// instead of rescanning a growing buffer on every chunk (the pattern #193 removed from the
+	// bridge).
+	let pieces: string[] = [];
+	/** Dispatch one complete line: blank and unparseable ones are ignored, answers settle their senders. */
+	const onLine = (line: string): void => {
+		if (!line.trim()) return;
+		let msg: RpcMessage;
+		try {
+			msg = JSON.parse(line);
+		} catch {
+			return;
+		}
+		if (msg.id != null && pending.has(msg.id)) {
+			const { res, rej } = pending.get(msg.id)!;
+			pending.delete(msg.id);
+			if (msg.error) rej(new Error(msg.error.message || "rpc error"));
+			else res(msg.result);
+		}
+	};
+	sock.on("data", (chunk: string) => {
+		let at = 0; // everything before this in the chunk is already cut into lines
+		for (;;) {
+			const nl = chunk.indexOf("\n", at);
+			if (nl < 0) break;
+			pieces.push(chunk.slice(at, nl));
+			const line = pieces.join("");
+			pieces = [];
+			onLine(line);
+			at = nl + 1;
+		}
+		if (at < chunk.length) pieces.push(chunk.slice(at));
+	});
+
+	return (method, params) =>
+		new Promise<unknown>((res, rej) => {
+			const id = ++idc;
+			pending.set(id, { res, rej });
+			sock.write(JSON.stringify({ jsonrpc: "2.0", id, method, params }) + "\n");
+		});
+}
+
 function handshake(sock: Socket, deadline: number): Promise<SmokeResult> {
 	return new Promise<SmokeResult>((resolve, reject) => {
-		let idc = 0;
-		const pending = new Map<number, { res: (v: unknown) => void; rej: (e: Error) => void }>();
 		const timer = setTimeout(
 			() => {
 				cleanup();
@@ -81,56 +132,13 @@ function handshake(sock: Socket, deadline: number): Promise<SmokeResult> {
 			clearTimeout(timer);
 			sock.destroy();
 		};
-		const send = (method: string, params: unknown): Promise<unknown> =>
-			new Promise<unknown>((res, rej) => {
-				const id = ++idc;
-				pending.set(id, { res, rej });
-				sock.write(JSON.stringify({ jsonrpc: "2.0", id, method, params }) + "\n");
-			});
 		const notify = (method: string): boolean => sock.write(JSON.stringify({ jsonrpc: "2.0", method }) + "\n");
 
+		const send = rpcOver(sock);
 		sock.on("error", (e) => {
 			cleanup();
 			reject(new Error(`smoke: socket error: ${e.message}`));
 		});
-		// Chunks arrive as strings (setEncoding, as the connect bridge does): a multi-byte character
-		// split across reads decodes correctly and the line stays byte-identical.
-		sock.setEncoding("utf8");
-		// The partial line is an array of chunks: only the new chunk is searched for a newline (a
-		// newline can't straddle chunks, and earlier chunks had none), so framing stays linear
-		// instead of rescanning a growing buffer on every chunk (the pattern #193 removed from the
-		// bridge).
-		let pieces: string[] = [];
-		/** Dispatch one complete line: blank and unparseable ones are ignored, answers settle their senders. */
-		const onLine = (line: string): void => {
-			if (!line.trim()) return;
-			let msg: RpcMessage;
-			try {
-				msg = JSON.parse(line);
-			} catch {
-				return;
-			}
-			if (msg.id != null && pending.has(msg.id)) {
-				const { res, rej } = pending.get(msg.id)!;
-				pending.delete(msg.id);
-				if (msg.error) rej(new Error(msg.error.message || "rpc error"));
-				else res(msg.result);
-			}
-		};
-		sock.on("data", (chunk: string) => {
-			let at = 0; // everything before this in the chunk is already cut into lines
-			for (;;) {
-				const nl = chunk.indexOf("\n", at);
-				if (nl < 0) break;
-				pieces.push(chunk.slice(at, nl));
-				const line = pieces.join("");
-				pieces = [];
-				onLine(line);
-				at = nl + 1;
-			}
-			if (at < chunk.length) pieces.push(chunk.slice(at));
-		});
-
 		void (async () => {
 			try {
 				await send("initialize", {
