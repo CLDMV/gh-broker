@@ -288,7 +288,7 @@ describe("the packages token is checked on every read", () => {
 	});
 
 	it("a personal account is read by its own token only", async () => {
-		const mine = { owner: "example-user", ownerType: "User", repoId: 11 };
+		const mine = { owner: "example-user", ownerType: "User", repoId: 11, names: [] };
 		const own = github({ login: "Example-User", rows: { npm: [row(1, "npm")] } });
 		expect((await own.read(mine))?.items?.length).toBe(1);
 		expect(own.lists()[0]?.path).toBe("/users/example-user/packages");
