@@ -385,10 +385,8 @@ describe("a refusal worded from a status", () => {
 		expect(waiveRefusal(chainWith("labels", "bug", 403), "labels", "bug", "agent")).not.toMatch(/renew/);
 	});
 
-	it("says, under what a waive leaves undone, that the token was refused when it last failed", () => {
-		const said = staysUndone(chainWith("actions", "actions", 401), "actions", "actions");
-		expect(said?.endsWith(` When it last failed, ${refusedText()}.`)).toBe(true);
-		expect(staysUndone(chainWith("actions", "actions", 403), "actions", "actions")).not.toMatch(/renew/);
+	it("names no command under what a waive leaves undone: the item is waived", () => {
+		expect(staysUndone(chainWith("actions", "actions", 401), "actions", "actions")).not.toMatch(/renew/);
 	});
 
 	it("is in the line of a restore that has just failed", () => {
@@ -410,7 +408,9 @@ describe("a refusal worded from a status", () => {
 			{ labels: [{ item: "bug", status: 401 }] },
 			(line: string) => lines.push(line)
 		);
-		expect(lines).toStrictEqual([`the restore of labels "bug" failed with 401 — only root can waive it. ${refusedText()}`]);
+		expect(lines).toStrictEqual([
+			`the restore of labels "bug" failed with 401 — renew the token and run settings_restore again. When it failed, ${refusedText()}`
+		]);
 	});
 });
 
@@ -423,8 +423,8 @@ describe("sudo gh-broker scrub renew", () => {
 			pasted?: Array<string | Error>;
 			deps?: Record<string, unknown>;
 			scrub?: Record<string, unknown> | null;
-			/** The answer at the question before storing. */
-			confirm?: string | Error;
+			/** The answers at the question before storing, in order; after the last one it is stopped. */
+			confirm?: Array<string | Error>;
 		} = {}
 	) {
 		const dir = mkdtempSync(join(ROOT, "renew-"));
@@ -441,15 +441,17 @@ describe("sudo gh-broker scrub renew", () => {
 		const questions: string[] = [];
 		/** What had been shown when the question before storing was asked. */
 		let asked: string[] = [];
+		const confirms = [...(over.confirm ?? ["yes"])];
 		const { d, out, err } = makeDeps({
 			readConfig: () => config,
 			interactive: () => true,
 			promptHidden: vi.fn(async (question: string) => {
 				questions.push(question);
-				if (question.startsWith("Press Enter to store")) {
+				if (question.startsWith("Type yes")) {
 					asked = [...out];
-					if (over.confirm instanceof Error) throw over.confirm;
-					return over.confirm ?? "";
+					const answer = confirms.shift() ?? new Error("aborted");
+					if (answer instanceof Error) throw answer;
+					return answer;
 				}
 				if (question.startsWith("Press Enter")) return "";
 				const next = pasted.shift() ?? "";
@@ -499,6 +501,7 @@ describe("sudo gh-broker scrub renew", () => {
 		expect(h.out).toContain("GitHub gave no end date the broker can read.");
 		expect(h.gh.asked.map((a) => a.path)).toStrictEqual([
 			"/repos/example-org/scrub-holding",
+			"/orgs/example-org/memberships/Example-Owner",
 			"/user",
 			"/orgs/example-org/memberships/example-owner"
 		]);
@@ -554,7 +557,7 @@ describe("sudo gh-broker scrub renew", () => {
 
 	it.each([
 		["no packages scope", { headers: { "x-oauth-scopes": "repo" }, body: { login: "example-owner" } }, "no read:packages"],
-		["a 401", { status: 401 }, "GitHub answered 401"]
+		["a 401", { status: 401 }, "GitHub refused the packages token as expired or revoked (401)"]
 	])("stores no packages token after %s", async (_what, answer, why) => {
 		const h = renewing({ answer: (path) => (path === "/user" ? answer : undefined), pasted: [VALUE, VALUE, VALUE] });
 		expect(await h.run("packages")).toBe(1);
@@ -580,17 +583,28 @@ describe("sudo gh-broker scrub renew", () => {
 		expect(h.seenBeforeStore()).toContain(seen);
 		expect(h.seenBeforeStore()).toContain("GitHub gave no end date the broker can read.");
 		expect(h.seenBeforeStore()).toContain("Write permissions weren't tested.");
+		expect(h.seenBeforeStore()).toContain("Checking it with GitHub.");
 		expect(h.d.storeSeed).toHaveBeenCalledOnce();
 	});
 
-	it.each<[string, string | Error]>([
-		["something typed", VALUE],
-		["Ctrl+C", new Error("aborted")]
+	it.each<[string, Array<string | Error>]>([
+		["the token again", [VALUE]],
+		["another word", ["y"]],
+		["Ctrl+C", [new Error("aborted")]],
+		// A paste that ends in a newline answers the next question before anything was read.
+		["a paste's newline and one more Enter", ["", "", new Error("aborted")]]
 	])("stores nothing after %s at the question before storing", async (_what, confirm) => {
 		const h = renewing({ confirm });
 		expect(await h.run()).toBe(1);
 		expect(h.err.join("\n")).toMatch(/stopped.*Nothing was stored\. If you regenerated/);
 		nothingStored(h);
+	});
+
+	it("asks again after an empty answer, and stores after yes", async () => {
+		const h = renewing({ confirm: ["", "yes"] });
+		expect(await h.run()).toBe(0);
+		expect(h.d.promptHidden).toHaveBeenCalledTimes(4);
+		expect(h.d.storeSeed).toHaveBeenCalledOnce();
 	});
 
 	it("stores no packages token of another login than config.ghcr names for it", async () => {
@@ -603,12 +617,12 @@ describe("sudo gh-broker scrub renew", () => {
 		nothingStored(h);
 	});
 
-	it.each<[string, Record<string, unknown>]>([
-		["shared with image uploads", { credential: "cred:scrub-pat", holdingRepo: "example-org/scrub-holding" }],
-		["scrub's own", { credential: "cred:scrub-pat", holdingRepo: "example-org/scrub-holding", packages: { credential: "cred:pkg" } }]
-	])("stores no packages token, %s, of an account that isn't an owner", async (_what, scrub) => {
+	const OWN = { credential: "cred:scrub-pat", holdingRepo: "example-org/scrub-holding", packages: { credential: "cred:pkg" } };
+	const NOT_YET = "Nothing was changed; don't regenerate the packages token yet.";
+
+	it("stores no packages token of its own of an account that isn't an owner", async () => {
 		const h = renewing({
-			scrub,
+			scrub: OWN,
 			answer: (path) => (path.includes("/memberships/") ? { body: { role: "member", state: "active" } } : undefined),
 			pasted: [VALUE, VALUE, VALUE]
 		});
@@ -617,11 +631,52 @@ describe("sudo gh-broker scrub renew", () => {
 		nothingStored(h);
 	});
 
-	it("asks nothing of the person when scrub's token, needed for the owner check, is refused", async () => {
-		const h = renewing({ answer: (path) => (path.startsWith("/repos/") ? { status: 401 } : undefined) });
+	/** Refused before the person is told anything: no new paste could put it right. */
+	const refusedFirst = async (h: ReturnType<typeof renewing>, why: string) => {
 		expect(await h.run("packages")).toBe(1);
-		expect(h.err.join("\n")).toContain(refusedText());
+		expect(h.err.join("\n")).toContain(why);
+		expect(h.err.join("\n")).toContain(NOT_YET);
 		expect(h.d.promptHidden).not.toHaveBeenCalled();
+		nothingStored(h);
+	};
+
+	const member = (path: string) => (path.includes("/memberships/") ? { body: { role: "member", state: "active" } } : undefined);
+	const forbidden = (path: string) => (path.includes("/memberships/") ? { status: 403 } : undefined);
+
+	it.each<[string, Parameters<typeof renewing>[0], string]>([
+		["config.ghcr names an account that isn't an owner", { answer: member }, "names Example-Owner for the packages credential"],
+		["scrub's token can't ask who owns it, shared", { answer: forbidden }, "got status 403 asking with the scrub credential"],
+		["scrub's token can't ask who owns it, its own", { scrub: OWN, answer: forbidden }, "can't ask who owns example-org"],
+		[
+			"the scrub token can't see the holding repo",
+			{ answer: (path) => (path.startsWith("/repos/") ? { status: 404 } : undefined) },
+			"the scrub token can't see the holding repo example-org/scrub-holding"
+		],
+		[
+			"the stored scrub credential can't be read",
+			{
+				deps: {
+					scrubClients: async () => {
+						throw new Error("could not be decrypted");
+					}
+				}
+			},
+			"could not be decrypted"
+		]
+	])("refuses a packages renew before it asks anything when %s", async (_what, over, why) => {
+		await refusedFirst(renewing(over), why);
+	});
+
+	it("refuses a packages renew when config.ghcr names two logins for the one credential", async () => {
+		const h = renewing();
+		(h.config.ghcr.owners as Record<string, unknown>)["other-org"] = { username: "someone-else", credential: "cred:ghcr-token" };
+		await refusedFirst(h, "config.ghcr names two logins, Example-Owner and someone-else");
+	});
+
+	it("says to run the packages renew again when scrub's token is dead too", async () => {
+		const h = renewing({ answer: () => ({ status: 401 }) });
+		await refusedFirst(h, refusedText());
+		expect(h.err.join("\n")).toContain(`${NOT_YET} Then run "sudo gh-broker scrub renew packages" again.`);
 	});
 
 	it("reads its time limit before it asks anything", async () => {
