@@ -459,7 +459,8 @@ function lookContext(d: ScrubDeps, state: () => ScrubState, scrubId: string, cha
 		scrubId,
 		chain: chain(),
 		state,
-		holdingId: () => holding()
+		holdingId: () => holding(),
+		holdingIssuesAt: (createdAt) => d.holdingIssuesAt(holding(), createdAt)
 	};
 	function holding(): number {
 		if (holdingId === undefined) throw new Error("the holding repo does not resolve");

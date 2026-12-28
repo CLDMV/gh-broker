@@ -81,7 +81,7 @@ import type { HoldingMarker } from "../core/verbs/scrub/holding-lock.ts";
 import { acquiredAtOf, markerRefusal, stateLockRefusal } from "./lock-check.ts";
 import { MARKER_TICK_MS, MarkerKeeper, markerSignature } from "./marker.ts";
 import type { SnapshotRead } from "../core/verbs/scrub/snapshot.ts";
-import { givenUp, theTransferred, type ScrubGithub } from "./github.ts";
+import { givenUp, type ScrubGithub } from "./github.ts";
 import { Pacer } from "./pacer.ts";
 import {
 	ACTIONS,
@@ -118,9 +118,6 @@ import {
 	ackCovers,
 	packagesLeftOut,
 	chainOver,
-	pendingAt,
-	rivalChains,
-	heldAt,
 	rootRecords,
 	recordedForDelete,
 	claimStale,
@@ -175,7 +172,8 @@ import {
 	type Outcome,
 	type Request,
 	type Sending,
-	type Settled
+	type Settled,
+	sentBack
 } from "./moves.ts";
 
 /**
@@ -1020,9 +1018,6 @@ const ackWayOn = (which: "an" | "a new", haltedAt?: string): string => {
 		? `Reserve ${what}`
 		: `Its chain is halted now: root first runs ${resumeCommand(haltedAt, "batch-refused")}, then reserve ${what}`;
 };
-
-/** The most records the lookup of a moved issue reads one by one. */
-const LOOKUP_READS = 10;
 
 /** What the open draw reads before its compare-and-set. */
 interface OpenReads {
@@ -5371,7 +5366,7 @@ export class ScrubService implements ScrubVerbs {
 	}
 
 	/** What a look at the moves of the chain a call started on reads. */
-	private lookContext(scope: StartScope, action: string, done?: string): LookContext {
+	private lookContext(scope: StartScope, action: string, done?: string, chain?: ChainRecord): LookContext {
 		return {
 			reads: {
 				issueNodeById: (id) => this.gh.issueNodeById(id),
@@ -5380,9 +5375,10 @@ export class ScrubService implements ScrubVerbs {
 				issueAt: (fullName, number) => this.gh.issueAt(fullName, number)
 			},
 			scrubId: scope.scrub.scrubId,
-			chain: this.resolveSentScope(this.mustRead(), action, scope, done).chain,
+			chain: chain ?? this.resolveSentScope(this.mustRead(), action, scope, done).chain,
 			state: () => this.mustRead(),
-			holdingId: () => this.holdingIdFor(`${action}'s look`)
+			holdingId: () => this.holdingIdFor(`${action}'s look`),
+			holdingIssuesAt: (createdAt) => this.gh.issuesAt(this.holdingName(), this.holdingIdFor(`${action}'s look`), createdAt)
 		};
 	}
 
@@ -10436,7 +10432,7 @@ export class ScrubService implements ScrubVerbs {
 		const original = expectedNumber - chain.offset;
 		// The transfer landed: adopt.
 		if (intent === "transfer-back" && expectedNode !== undefined)
-			if (at.nodeId === expectedNode || (await this.cameBackAs(scope, expectedNode, at.nodeId, context))) return at;
+			if (at.nodeId === expectedNode || (await this.cameBackAs(action, scope, expectedNode, at.nodeId, context))) return at;
 		if (intent === "rebuild" || intent === "placeholder") {
 			// The adoption (design §4c, B3): the marker authenticates the content, never the
 			// issuer — a repo-writer squatter can paste a copied marker into their own issue
@@ -10475,6 +10471,7 @@ export class ScrubService implements ScrubVerbs {
 	 * records nothing, so the next call looks again. Once the issue is shown to be from holding but which record is its
 	 * can't be told, the refusal names root's way on: a halt would have root accept our own issue as a foreign one. */
 	private async cameBackAs(
+		action: string,
 		scope: { scrub: ScrubRecord; chain: ChainRecord },
 		source: string,
 		nodeId: string,
@@ -10484,52 +10481,15 @@ export class ScrubService implements ScrubVerbs {
 		const createdAt = chain.movedOut[source]?.createdAt;
 		if (createdAt === undefined || recordSecond({ createdAt }) === undefined || chain.newId === null) return false;
 		const refuse = (message: string): ScrubRefusal => new ScrubRefusal(message, { scrub: context });
-		const stuck = (why: string): ScrubRefusal => refuse(`${why}. Nothing was recorded${retireWay(chain)}`);
 		try {
 			const holdingId = this.holdingIdFor("the lookup");
 			// While the old id still leads to another issue than this one, ours is there.
 			const still = await this.gh.issueNodeById(source);
 			if (still && still.nodeId !== nodeId) return false;
-			const listed = await this.gh.issuesAt(chain.oldName, chain.newId, createdAt);
-			const state = this.mustRead();
-			let found: ReturnType<typeof theTransferred>;
-			try {
-				found = theTransferred(listed, holdingId, recordedNodes(state));
-			} catch {
-				return false; // two fit, or the only one hides where it came from
-			}
-			// One whose history shows a third repo is a person's or an earlier scrub's.
-			const ours = (id: number | null): boolean => id === null || [holdingId, chain.oldId, chain.newId].includes(id);
-			if (found?.nodeId !== nodeId || !found.from.every(ours)) return false;
-			// Another record of that second whose issue isn't where the record says could be the one found.
-			const chains = rivalChains(state, scope, "holding");
-			const pending = pendingAt(state, scope, createdAt, []);
-			if (pending.length > 0) {
-				// `resolve` settles only a record of a chain that hasn't ended.
-				for (const other of chains.filter((c) => !chainOver(c))) {
-					const key = pending.find((k) => k in other.movedOut)?.slice("pending:".length);
-					if (key)
-						throw refuse(
-							`the transfer of ${key} is unsettled: settle it with "sudo gh-broker scrub resolve ${other.oldName} ${key}" (--adopted <node id> or --not-transferred), then run this again. Nothing was recorded`
-						);
-				}
-				throw stuck(`a chain that ended has an unsettled transfer of that second`);
-			}
-			const held = heldAt(state, scope, createdAt, [source]);
-			if (held.length === 0) return true;
-			// One listing shows which are still in holding. A record with no creation time may be of another second.
-			const there = await this.gh.issuesAt(this.holdingName(), holdingId, createdAt);
-			const unlisted = held.filter((k) => !there.some((i) => i.nodeId === k));
-			const records = new Map(chains.flatMap((c) => Object.entries(c.movedOut)));
-			const gone = (key: string): ScrubRefusal => stuck(`the issue on record as ${key} is no longer in the holding repo`);
-			const timed = unlisted.find((k) => recordSecond(records.get(k) ?? {}) !== undefined);
-			if (timed) throw gone(timed);
-			if (unlisted.length > LOOKUP_READS)
-				throw stuck(
-					`${unlisted.length} issues on record for holding aren't listed there for that second, and one call reads at most ${LOOKUP_READS}`
-				);
-			for (const other of unlisted) if ((await this.gh.issueNodeById(other))?.repoDatabaseId !== holdingId) throw gone(other);
-			return true;
+			const ctx = { ...this.lookContext(scope, action, undefined, chain), holdingId: () => holdingId };
+			const back = await sentBack(ctx, createdAt, source, nodeId);
+			if (back.is === "unclear") throw refuse(back.why);
+			return back.is === "ours";
 		} catch (err) {
 			if (err instanceof ScrubRefusal) throw err;
 			throw refuse(
