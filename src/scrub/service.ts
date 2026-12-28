@@ -4931,10 +4931,16 @@ export class ScrubService implements ScrubVerbs {
 	 * the same nonce, still unfinished. A chain that was reset or replaced under the same name is
 	 * another chain, and so is one whose recreated repo root started over while the call ran. */
 	private startedChain(state: ScrubState, start: StartScope): { scrub: ScrubRecord; chain: ChainRecord } | undefined {
+		const same = this.sameChain(state, start);
+		const dropped = start.chain.newId !== null && same?.chain.newId !== start.chain.newId;
+		return dropped ? undefined : same;
+	}
+
+	/** The same chain by its own marks, also when its recreated repo has been started over since the call began. */
+	private sameChain(state: ScrubState, start: StartScope): { scrub: ScrubRecord; chain: ChainRecord } | undefined {
 		const scrub = state.scrubs[start.scrub.scrubId];
 		const chain = scrub && this.findUnfinishedChain(scrub.chains, (c) => c.oldId === start.chain.oldId && c.nonce === start.chain.nonce);
-		const dropped = start.chain.newId !== null && chain?.newId !== start.chain.newId;
-		return scrub && chain && !dropped ? { scrub, chain } : undefined;
+		return scrub && chain ? { scrub, chain } : undefined;
 	}
 
 	/**
@@ -5326,12 +5332,19 @@ export class ScrubService implements ScrubVerbs {
 	}
 
 	/** Refund one op of `budget` (a short section): the response proved nothing was written. */
-	private refundBudget(start: StartScope, session: SessionRecord, budget: string, also?: Partial<ChainRecord>): Promise<string> {
+	private refundBudget(
+		start: StartScope,
+		session: SessionRecord,
+		budget: string,
+		also?: Partial<ChainRecord>,
+		// Nothing was sent: the op goes back to its session even where the recreated repo was started over.
+		unsent = false
+	): Promise<string> {
 		return this.savingAfter((state) => {
 			const scrubId = start.scrub.scrubId;
 			// Round-6 H2: only the unfinished chain the action started on — a retired chain
 			// sharing its old id must never receive the refund.
-			const live = this.startedChain(state, start)?.chain;
+			const live = (unsent ? this.sameChain(state, start) : this.startedChain(state, start))?.chain;
 			const kept = notRefunded(start, live, session);
 			if (kept !== undefined || !live) return kept ?? "";
 			const sessions = live.sessions.map((s) =>
@@ -7040,7 +7053,7 @@ export class ScrubService implements ScrubVerbs {
 		// below checks that it is still the one to send.
 		let archivedNode: string | undefined;
 		if (deleteWentUnanswered(scope.chain) && next.pick !== undefined && !next.back) {
-			const live = this.resolveActionScope(caller, action);
+			const live = this.resolveStartedScope(this.mustRead(), caller, action, scope, "Nothing was sent to GitHub by this call.");
 			const record = live.chain.movedOut[next.pick];
 			if (record) {
 				await this.archiveBeforeMoveBack(live, next.pick, record.originalNumber, context);
@@ -10599,6 +10612,14 @@ export class ScrubService implements ScrubVerbs {
 		if (outcome.is === "refused") {
 			// Nothing is out: the entry and the claim go.
 			const unmarked = await this.unmarkTransfer(scope, sourceNodeId, request.previous());
+			// A chain replaced before the request could go: what was spent comes back, and the claim went with it.
+			if (outcome.error instanceof ScrubRefusal && !this.startedChain(this.mustRead(), scope)) {
+				const back = await this.refundBudget(scope, spentSession, "transfersBack", undefined, true);
+				throw new ScrubRefusal(
+					`the transfer back of #${original} was not sent: the chain this call started on was replaced while it ran — ${back}`,
+					{ scrub: context }
+				);
+			}
 			const claim = await this.releaseClaim(scope, caller, action);
 			if (!this.isRefundable(outcome.error)) throw outcome.error;
 			const refund = await this.refundBudget(scope, spentSession, "transfersBack");
