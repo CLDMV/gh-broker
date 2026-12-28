@@ -331,6 +331,13 @@ const REFUNDED = "the op is refunded";
 const wasRefunded = (words: string): boolean => words === REFUNDED;
 
 const refundUnsaved = (why: string): string => `the refund could not be saved (${why}), so the op stays counted`;
+/** What is added when a move's entry could not be taken back. */
+const entryUnsaved = (why: string): string => `; the transfer's entry could not be taken back (${why})`;
+/** GitHub's refusal with what could not be saved after it: a save that fails is always told (#401). */
+const withUnsaved = (err: unknown, unsaved: string): unknown => {
+	if (err instanceof Error) err.message += unsaved;
+	return err;
+};
 
 /** Why a refund has nowhere to go, or nothing to say when it has. */
 function notRefunded(start: StartScope, live: ChainRecord | undefined, session: SessionRecord): string | undefined {
@@ -5253,25 +5260,29 @@ export class ScrubService implements ScrubVerbs {
 		budget: string | undefined,
 		entry?: { nodeId: string; previous: string | undefined }
 	): Promise<string> {
-		return this.savingAfter((state) => {
-			const scrubId = start.scrub.scrubId;
-			// Round-6 H2: only the unfinished chain the action started on — a retired chain
-			// sharing its old id must never have its records undone (they are the only memory
-			// of its issues).
-			const live = this.startedChain(state, start)?.chain;
-			const kept = notRefunded(start, live, session);
-			if (kept !== undefined || !live) return kept ?? "";
-			const movedOut = { ...live.movedOut };
-			delete movedOut[key];
-			const sessions = live.sessions.map((s) =>
-				budget !== undefined && s.openedAt === session.openedAt
-					? { ...s, remaining: { ...s.remaining, [budget]: (s.remaining[budget] ?? 0) + 1 } }
-					: s
-			);
-			const undone = entry ? withoutTransfer(live, entry.nodeId, entry.previous) : live;
-			this.writeChain(state, scrubId, { ...undone, movedOut, sessions });
-			return REFUNDED;
-		}, refundUnsaved);
+		const spent = budget === undefined;
+		return this.savingAfter(
+			(state) => {
+				const scrubId = start.scrub.scrubId;
+				// Round-6 H2: only the unfinished chain the action started on — a retired chain
+				// sharing its old id must never have its records undone (they are the only memory
+				// of its issues).
+				const live = this.startedChain(state, start)?.chain;
+				const kept = notRefunded(start, live, session);
+				if (kept !== undefined || !live) return spent ? "" : (kept ?? "");
+				const movedOut = { ...live.movedOut };
+				delete movedOut[key];
+				const sessions = live.sessions.map((s) =>
+					budget !== undefined && s.openedAt === session.openedAt
+						? { ...s, remaining: { ...s.remaining, [budget]: (s.remaining[budget] ?? 0) + 1 } }
+						: s
+				);
+				const undone = entry ? withoutTransfer(live, entry.nodeId, entry.previous) : live;
+				this.writeChain(state, scrubId, { ...undone, movedOut, sessions });
+				return spent ? "" : REFUNDED;
+			},
+			spent ? entryUnsaved : refundUnsaved
+		);
 	}
 
 	/**
@@ -5616,13 +5627,10 @@ export class ScrubService implements ScrubVerbs {
 
 	/** Put a transfer's entry back to what it was, after a refusal that proves nothing was written. */
 	private unmarkTransfer(start: StartScope, nodeId: string, previous: string | undefined): Promise<string> {
-		return this.savingAfter(
-			(state) => {
-				this.changeStartedChain(state, start, (c) => withoutTransfer(c, nodeId, previous));
-				return "";
-			},
-			(why) => `; the transfer's entry could not be taken back (${why})`
-		);
+		return this.savingAfter((state) => {
+			this.changeStartedChain(state, start, (c) => withoutTransfer(c, nodeId, previous));
+			return "";
+		}, entryUnsaved);
 	}
 
 	/** Write the section's chain back with fresh copies (a failed write leaves the state
@@ -6524,7 +6532,7 @@ export class ScrubService implements ScrubVerbs {
 				nodeId: node.nodeId,
 				previous: request.previous()
 			});
-			if (!refundable) throw outcome.error;
+			if (!refundable) throw withUnsaved(outcome.error, refund);
 			throw new ScrubRefusal(
 				`the transfer of #${before.lowest} failed (${errMessage(outcome.error)}) — nothing was written, and ${refund}`,
 				{ scrub: context }
@@ -6850,7 +6858,7 @@ export class ScrubService implements ScrubVerbs {
 				);
 			}
 			if (byHand) throw new ScrubRefusal(`${byHand}${marked}`, { scrub: context });
-			throw err;
+			throw withUnsaved(err, marked);
 		}
 		const returned = outcome.is === "answered" ? [outcome.answer] : outcome.arrival.nodes;
 		const keys = outcome.is === "answered" ? [transferUsed().nodeId] : outcome.arrival.keys;
@@ -10090,7 +10098,7 @@ export class ScrubService implements ScrubVerbs {
 				);
 			}
 			const claim = await this.releaseClaim(scope, caller, action);
-			if (!this.isRefundable(outcome.error)) throw outcome.error;
+			if (!this.isRefundable(outcome.error)) throw withUnsaved(outcome.error, `${claim}${unmarked}`);
 			const refund = await this.refundBudget(scope, spentSession, "transfersBack");
 			throw new ScrubRefusal(
 				`the transfer back of #${original} failed (${errMessage(outcome.error)}) — nothing was written, and ${refund}${claim}${request.stopped() === undefined ? "" : `.${request.stopped()}`}${unmarked}`,
