@@ -22,7 +22,7 @@ import { deleteWaits } from "./moves.ts";
 import { iso } from "./narrow.ts";
 import { haltsOf, phaseRefusal, resumeCommand } from "./phases.ts";
 import { shownByList } from "./reads.ts";
-import { wasPublic } from "./private-first.ts";
+import { nothingTaken, wasPublic } from "./private-first.ts";
 import { gapRefusal, gapsBeside, hiddenRows, sameReading, settingsChanged, type SavedSettings } from "./saved-settings.ts";
 import {
 	ackCovers,
@@ -137,7 +137,7 @@ export function settingsStop(
 	if (!switched && (chain.private?.asked !== undefined || (isPrivate && wasPublic(chain))))
 		return { keeps: true, text: `what the switch to private changed in the settings hasn't been read yet${way(". Run ")}` };
 	// Where nothing was taken over, a marked setting that was never read and holds nothing now is no change; the approval lists it.
-	const hidden = chain.private?.kept?.why === undefined ? [] : hiddenRows(saved);
+	const hidden = nothingTaken(chain) ? hiddenRows(saved) : [];
 	const changed = settingsChanged(saved, now, [...named, ...hidden], switched);
 	if (changed) return { keeps: false, text: `${changed}${way(". Run ")}` };
 	const gaps = gapsBeside(now, named).filter(({ id }) => !sameReading(id, switched?.[id], now[id]));

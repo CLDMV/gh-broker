@@ -235,9 +235,10 @@ describe("the reading after the switch", () => {
 		await refusal(t.reserve());
 		expect(t.h.readState().reservation).toBeTruthy();
 		t.live.private = false;
+		t.allIssues.mockResolvedValue({ count: 2, lowest: 4 });
 		t.readSettings.mockRejectedValue(new Error("rate limit"));
 		t.h.clock.t += 120_000;
-		await refusal(t.act("settings_snapshot"));
+		await refusal(t.act("issue_transfer_out"));
 		expect(t.makePrivate).toHaveBeenCalledTimes(1);
 		expect(t.chain().snapshot.switched).toBeUndefined();
 		expect(t.h.readState().reservation).toBeNull();
@@ -263,16 +264,28 @@ describe("a new scrub of a repo still private from an earlier one", () => {
 		expect(t.chain().snapshot.switched?.settings?.[PAGES]).toEqual(NO_SITE);
 	});
 
-	it.each<[string, Array<Record<string, unknown>>, string]>([
-		["two of them", [left(), left({ nonce: "nonce-2" })], "More than one earlier scrub made this repo private"],
-		["one without saved settings", [left({ snapshot: null })], "has no readable saved settings"]
-	])("takes none from %s, says so, and counts what is hidden as not read", async (_name, chains, said) => {
-		const { t, out } = await again(chains);
-		expect(out.takeover).toContain(said);
-		expect(t.chain().private?.asked).toBeUndefined();
-		expect(t.chains()[0].private.passed).toBeUndefined();
+	const opened = (at: number, pages: string, over: Record<string, unknown> = {}) =>
+		left({
+			nonce: `nonce-${at}`,
+			sessions: [{ ...session, openedAt: iso(at), closedAt: iso(at) }],
+			snapshot: snapshot({ ...PUBLIC, [PAGES]: site(pages) }),
+			...over
+		});
+
+	it("takes the newest of two by its opening, and passes both notes on", async () => {
+		const { t } = await again([opened(T0 - 1000, "new.example.com"), opened(T0 - 2000, "old.example.com")]);
+		expect(t.chain().snapshot.settings[PAGES]).toEqual(site("new.example.com"));
+		expect(t.chains()[0].private.passed).toBeDefined();
+		expect(t.chains()[1].private.passed).toBeDefined();
+	});
+
+	it("takes none when the newest has no readable settings, and counts what is hidden as not read", async () => {
+		const { t, out } = await again([opened(T0 - 1000, "new.example.com", { snapshot: null }), opened(T0 - 2000, "old.example.com")]);
+		expect(out.takeover).toContain("has no readable saved settings");
 		expect(t.chain().snapshot.settings[PAGES]).toMatchObject({ unread: { why: "unsure" } });
 		expect(t.chain().snapshot.settings[RULES]).toMatchObject({ unread: { why: "unsure" } });
+		expect(t.chains()[0].private.passed).toBeDefined();
+		expect(t.chains()[1].private.passed).toBeDefined();
 	});
 
 	it("keeps an aborted chain with the note until it was taken over", async () => {
@@ -329,5 +342,33 @@ describe("a state saved before these fields", () => {
 		const t = world([moved({ private: { ...ASKED, kept: { kinds: {}, settings: PUBLIC, why: "w" } } })]);
 		expect(t.chain().private.kept).toMatchObject({ why: "w" });
 		expect(t.chain().snapshot.switched).toEqual(SWITCHED);
+	});
+});
+
+describe("where nothing could be taken over", () => {
+	const NEVER = "Never read, and gone after the delete if there was any: ";
+	const none = { ...ASKED, kept: { kinds: {}, why: "nothing was taken" } };
+	const unsure = { unread: { why: "unsure", text: "a private repo doesn't show it" } };
+	const chain = (environments: unknown[]) =>
+		moved({
+			private: none,
+			snapshot: snapshot({ ...PRIVATE, [PAGES]: unsure }, { kinds: { environments }, switched: { at: iso(T0), settings: {} } })
+		});
+
+	it("names the environments in the delete's approval and in settings_diff when none is listed", async () => {
+		const t = world([chain([])]);
+		const reserved = await shown(t.reserve());
+		const diffed = await shown(t.act("settings_diff"));
+		for (const text of [reserved, diffed]) {
+			expect(text).toContain(NEVER);
+			expect(text).toContain("Environment");
+		}
+	});
+
+	it("leaves out an environment that is listed", async () => {
+		const t = world([chain([{ name: "prod" }])]);
+		const text = await shown(t.reserve());
+		expect(text).toContain(`${NEVER}Pages`);
+		expect(text).not.toContain("Environment");
 	});
 });

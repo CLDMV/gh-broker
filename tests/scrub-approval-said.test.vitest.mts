@@ -74,6 +74,8 @@ const snapshotWith = (environments: string[]) => ({
 	},
 	issueState: {},
 	settings: NO_SETTINGS,
+	// The repo reads as private and was public: what the switch changed has been read, and it changed nothing.
+	switched: { at: iso(T0), settings: {} },
 	orgSecretAccess: { actions: [], dependabot: [], variables: [] }
 });
 

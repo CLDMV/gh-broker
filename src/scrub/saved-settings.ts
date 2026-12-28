@@ -127,7 +127,7 @@ function textOf(id: string, answer: Answer | undefined): string {
 	return form({ value: lasting });
 }
 
-const labelOf = (id: string): string => INVENTORY.find((entry) => entry.id === id)?.label ?? id;
+export const labelOf = (id: string): string => INVENTORY.find((entry) => entry.id === id)?.label ?? id;
 
 const MARKED = new Set(INVENTORY.flatMap((entry) => (entry.repo === undefined ? [] : [entry.id, entry.kind ?? entry.id])));
 

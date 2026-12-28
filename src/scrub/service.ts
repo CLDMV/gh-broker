@@ -49,6 +49,7 @@ import {
 	keptProtection,
 	lostToSwitch,
 	lostWith,
+	neverReadLine,
 	takeOver,
 	unmovedNote,
 	wasPublic,
@@ -847,7 +848,8 @@ function finishedLine(chain: ChainRecord, notRead?: string): string {
 			: `Settings compared at ${when}: ${compared.differs.join(", ")} differ from the snapshot. Check them by hand.${beside}`;
 	// Where root gave environments up, the repo stays private: nobody is told to make it public.
 	const bePublic = wasPublic(chain) && givenUpItems(chain).length === 0;
-	return `finished. ${notRead ? `${notRead} ` : ""}${said}${bePublic ? ` The repo was public. If it is still private, make it public by hand: https://github.com/${chain.oldName}/settings` : ""}`;
+	const never = neverReadLine(chain);
+	return `finished. ${notRead ? `${notRead} ` : ""}${said}${never ? ` ${never}` : ""}${bePublic ? ` The repo was public. If it is still private, make it public by hand: https://github.com/${chain.oldName}/settings` : ""}`;
 }
 
 /** The reads a restore compares with. */
@@ -10862,6 +10864,8 @@ export class ScrubService implements ScrubVerbs {
 		const branch = await this.gh.defaultBranch(scope.chain.oldName);
 		const protection = branch ? await this.gh.branchProtection(scope.chain.oldName, branch) : null;
 		const manual: string[] = [];
+		const never = neverReadLine(scope.chain);
+		if (never) manual.push(never);
 		// What this version reads and doesn't write back: compared, and left to be done by hand.
 		const { settings } = scope.chain.snapshot;
 		const now = settings && (await this.gh.readSettings(scope.chain.oldName));
@@ -10887,6 +10891,7 @@ export class ScrubService implements ScrubVerbs {
 		return {
 			result: {
 				...(refs ? { refs } : {}),
+				...(never ? { neverRead: never } : {}),
 				diff,
 				settings: compared?.read ?? "Not compared: the version that took the snapshot didn't save the settings.",
 				...(compared ? { hand: [...compared.differs, ...compared.unread] } : {}),
