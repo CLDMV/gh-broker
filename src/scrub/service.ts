@@ -204,7 +204,17 @@ import {
 	withoutPackagesOf,
 	type Refusal
 } from "./approval.ts";
-import { ownerList, readNow, whenUnread, whereIs, whyText, type Stage } from "./reads.ts";
+import {
+	ownerList,
+	readNow,
+	whenUnread,
+	whereIs,
+	whyText,
+	type Listed as OwnerListed,
+	type RepoAt,
+	type Stage,
+	type Where
+} from "./reads.ts";
 import { differences, hookForm, labelForm, otherRules, sameKind } from "./compare.ts";
 import { customRoles, settingOf, snapshotRows, type Write } from "../core/verbs/scrub/settings.ts";
 import { isLimit403, whyUnread } from "../core/verbs/scrub/rest.ts";
@@ -393,9 +403,13 @@ const refuseVanished = (context: ScrubAudit): never => {
 	throw new ScrubRefusal("the scrub's record vanished while the checks ran — refusing fail closed", { scrub: context });
 };
 
-/** What a call that just halted a chain says: why, and root's way out. */
+/** The agent's way out of a halt. */
+const settleWay = (kinds: HaltRecord["kind"][]): string =>
+	`Or reserve a further session with settle: { halts: [${[...new Set(kinds)].map((kind) => `"${kind}"`).join(", ")}] }. The code for it is the approval.`;
+
+/** What a call that just halted a chain says: why, and the ways out. */
 const haltedWords = (why: string, name: string, kind: HaltRecord["kind"]): string =>
-	`${sentence(why)} The chain is halted; the recovery is root's "${resumeCommand(name, kind)}". Or reserve a further session with settle: { halts: ["${kind}"] }. The code for it is the approval.`;
+	`${sentence(why)} The chain is halted; the recovery is root's "${resumeCommand(name, kind)}". ${settleWay([kind])}`;
 
 /** What a save that failed says of a move back GitHub answered. */
 const transferredBack = (original: number, landed: number | string): string => `issue #${original} was transferred back as #${landed}`;
@@ -1851,9 +1865,10 @@ export class ScrubService implements ScrubVerbs {
 				// PC (design #291 §4c): a halted chain reserves nothing — any kind, continuations
 				// included; the recovery is root's resume, never a new reservation.
 				if (!settle && stopOf("halted", "open reserve")(chain))
-					throw new ScrubRefusal(`the chain is halted: ${this.haltReason(chain)} — nothing was reserved.`, {
-						scrub: { action: "reserve", scrubId, chain: chain.oldName, target: fullName }
-					});
+					throw new ScrubRefusal(
+						`the chain is halted: ${this.haltReason(chain)} — nothing was reserved. ${settleWay(haltsOf(chain).map((h) => h.kind))}`,
+						{ scrub: { action: "reserve", scrubId, chain: chain.oldName, target: fullName } }
+					);
 				if (settle && seen) {
 					const context = { scrub: { action: "reserve", scrubId, chain: chain.oldName, target: fullName } };
 					this.checkInFlightAt(fullName, context.scrub);
@@ -2048,7 +2063,10 @@ export class ScrubService implements ScrubVerbs {
 			// A shift halt records its own move, which stays open until the halt is settled.
 			const own = new Set(haltsOf(mine.chain).flatMap((h) => (h.kind === "shift" && h.nodeId ? [h.nodeId] : [])));
 			await this.look("reserve", scope, context, (move) => !own.has(move.nodeId), true);
-			if (awaitsConfirm(mine.chain) && !at.identity) await this.confirmUnanswered(scope);
+			const [owner = ""] = mine.chain.oldName.split("/");
+			const repo = { owner, id: mine.chain.oldId, name: mine.chain.oldName, ownerType: mine.chain.ownerType };
+			if (awaitsConfirm(mine.chain) && !at.identity)
+				await this.confirmLookedUp(repo, "", (now) => ({ scrubId: scrub.scrubId, chain: this.startedChain(now, scope)?.chain }));
 			const chain = this.startedChain(this.mustRead(), scope)?.chain ?? mine.chain;
 			return await this.readOrRefuse("what the halts stand on", { scrub: context }, () => this.seeToSettle(scrub, chain, settle));
 		} finally {
@@ -2056,16 +2074,23 @@ export class ScrubService implements ScrubVerbs {
 		}
 	}
 
-	/** A delete that never got an answer, whose repo the name and the owner's list both show gone, is recorded. */
-	private async confirmUnanswered({ scrub, chain }: { scrub: ScrubRecord; chain: ChainRecord }): Promise<void> {
-		const [owner = ""] = chain.oldName.split("/");
-		const where = await whereIs(this.gh, { owner, id: chain.oldId, name: chain.oldName, ownerType: chain.ownerType }, { name: "free" });
-		if (where.is !== "gone") return;
-		await this.store.run(() => {
-			const state = this.mustRead();
-			const now = this.startedChain(state, { scrub, chain })?.chain;
-			if (now && awaitsConfirm(now)) this.writeChain(state, scrub.scrubId, confirmDelete(now, this.now(), false));
-		});
+	/**
+	 * An unanswered delete is looked up and, where the name and the owner's list both show the repo gone, recorded as
+	 * confirmed. `current` is the chain as `state` has it, which is what gets written. Each caller says in its own words
+	 * why an answer other than gone refuses.
+	 */
+	private async confirmLookedUp(
+		repo: RepoAt,
+		did: string,
+		current: (state: ScrubState) => { scrubId: string; chain: ChainRecord | undefined }
+	): Promise<Where & { list: OwnerListed }> {
+		const where = await whereIs(this.gh, repo, { name: "free" });
+		if (where.is === "gone")
+			await this.savingAnswer(did, (state) => {
+				const { scrubId, chain } = current(state);
+				if (chain && awaitsConfirm(chain)) this.writeChain(state, scrubId, confirmDelete(chain, this.now(), false));
+			});
+		return where;
 	}
 
 	/** What settling the chain's halts is judged by, read from GitHub. */
@@ -2330,12 +2355,23 @@ export class ScrubService implements ScrubVerbs {
 				// Round-DC: the name 404s, but the NAME is not proof — the original may have
 				// been renamed and a squatter removed. The confirm needs the old id ABSENT
 				// from the owner's complete repo list.
-				const where = await whereIs(
-					this.gh,
-					{ owner, id: chainByName.oldId, name: chainByName.oldName, ownerType: chainByName.ownerType },
-					{ name: "free" }
-				);
 				const retrySpent = (chainByName.delete.retries ?? 0) >= 1;
+				const where = await this.confirmLookedUp(
+					{ owner, id: chainByName.oldId, name: chainByName.oldName, ownerType: chainByName.ownerType },
+					"",
+					(state) => {
+						if (!state.scrubs[scrub.scrubId])
+							throw new ScrubRefusal("the scrub's record vanished while the section ran — refusing fail closed", {
+								scrub: { action: "reserve" }
+							});
+						const chain = this.startedChain(state, { scrub, chain: chainByName })?.chain;
+						if (!chain)
+							throw new ScrubRefusal(`the chain at ${fullName} vanished while the reserve ran. Nothing was reserved.`, {
+								scrub: { action: "reserve", target: fullName }
+							});
+						return { scrubId: scrub.scrubId, chain };
+					}
+				);
 				const listed = where.list;
 				if (where.is !== "gone")
 					throw new ScrubRefusal(
@@ -2350,20 +2386,6 @@ export class ScrubService implements ScrubVerbs {
 						)} — before treating a delete confirmed after a crash as final, check the original wasn't transferred. Nothing was reserved.`,
 						{ scrub: { action: "reserve", scrubId: scrub.scrubId, chain: chainByName.oldName, target: fullName } }
 					);
-				await this.savingAnswer("", (state) => {
-					const scrub2 = state.scrubs[scrub.scrubId];
-					if (!scrub2)
-						throw new ScrubRefusal("the scrub's record vanished while the section ran — refusing fail closed", {
-							scrub: { action: "reserve" }
-						});
-					const chain2 = this.startedChain(state, { scrub, chain: chainByName })?.chain;
-					if (!chain2)
-						throw new ScrubRefusal(`the chain at ${fullName} vanished while the reserve ran. Nothing was reserved.`, {
-							scrub: { action: "reserve", target: fullName }
-						});
-					if (!awaitsConfirm(chain2)) return;
-					this.writeChain(state, scrub.scrubId, confirmDelete(chain2, this.now(), false));
-				});
 				throw new ScrubRefusal(
 					"the delete landed while its record was still attempted — the crash recovery confirmed it (the old id is absent from the owner's complete repo list); before treating this as final, check the original wasn't transferred. The next step is repo_create. Nothing was reserved.",
 					{ scrub: { action: "reserve", scrubId: scrub.scrubId, chain: chainByName.oldName, target: fullName } }
@@ -7637,12 +7659,12 @@ export class ScrubService implements ScrubVerbs {
 						`the chain's recorded name is not owner/repo (${scope.chain.oldName}) — the record stays attempted. Remove the repo at the name, or retire the chain.`,
 						{ scrub: context }
 					);
-				const where = await whereIs(
-					this.gh,
-					{ owner: oldOwner, id: scope.chain.oldId, name: scope.chain.oldName, ownerType: scope.chain.ownerType },
-					{ name: "free" }
-				);
 				const retrySpent = (scope.chain.delete.retries ?? 0) >= 1;
+				const where = await this.confirmLookedUp(
+					{ owner: oldOwner, id: scope.chain.oldId, name: scope.chain.oldName, ownerType: scope.chain.ownerType },
+					"the delete landed: the old repo is gone",
+					(state) => ({ scrubId: scope.scrub.scrubId, chain: this.resolveSentScope(state, action, scope).chain })
+				);
 				const listed = where.list;
 				if (where.is !== "gone")
 					throw new ScrubRefusal(
@@ -7657,11 +7679,6 @@ export class ScrubService implements ScrubVerbs {
 						)} — before treating a delete confirmed after a crash as final, check the original wasn't transferred`,
 						{ scrub: context }
 					);
-				await this.savingAnswer(`the delete landed: the old repo is gone`, (state) => {
-					const chain2 = this.resolveSentScope(state, action, scope).chain;
-					if (!awaitsConfirm(chain2)) return;
-					this.writeChain(state, scope.scrub.scrubId, confirmDelete(chain2, this.now(), false));
-				});
 				throw new ScrubRefusal(
 					"the delete landed while its record was still attempted — abort's check confirmed it (the old id is absent from the owner's complete repo list); before treating this as final, check the original wasn't transferred. repo_create continues",
 					{ scrub: context }
@@ -8191,12 +8208,20 @@ export class ScrubService implements ScrubVerbs {
 				// Round-DC: the name 404s, but the NAME is not proof — the confirm needs the
 				// old id absent from the owner's complete repo list.
 				const chainForType = scrub.chains.find((c) => !chainOver(c) && c.oldId === r.repoId);
-				const where = await whereIs(
-					this.gh,
-					{ owner: r.owner, id: r.repoId, name: `${r.owner}/${r.repo}`, ownerType: chainForType?.ownerType },
-					{ name: "free" }
-				);
 				const retrySpent = (chainForType?.delete.retries ?? 0) >= 1;
+				const where = await this.confirmLookedUp(
+					{ owner: r.owner, id: r.repoId, name: `${r.owner}/${r.repo}`, ownerType: chainForType?.ownerType },
+					"",
+					(state) => {
+						if (!state.scrubs[scrub.scrubId])
+							throw new ScrubRefusal("the scrub's record vanished while the section ran — refusing fail closed", {
+								scrub: { action: "reserve" }
+							});
+						const now = this.startedChain(state, { scrub, chain })?.chain;
+						if (!now) throw new ScrubRefusal("the chain vanished while the delete was looked up — nothing was saved", { scrub: context });
+						return { scrubId: scrub.scrubId, chain: now };
+					}
+				);
 				const listed = where.list;
 				if (where.is !== "gone")
 					await this.voidAndRefuse(
@@ -8213,17 +8238,6 @@ export class ScrubService implements ScrubVerbs {
 						context
 					);
 				// 404 and absent: the delete landed — record confirmed (and the phase) without deleting again.
-				await this.savingAnswer("", (state) => {
-					const scrub2 = state.scrubs[scrub.scrubId];
-					if (!scrub2)
-						throw new ScrubRefusal("the scrub's record vanished while the section ran — refusing fail closed", {
-							scrub: { action: "reserve" }
-						});
-					const chain2 = this.startedChain(state, { scrub, chain })?.chain;
-					if (!chain2) throw new ScrubRefusal("the chain vanished while the delete was looked up — nothing was saved", { scrub: context });
-					if (!awaitsConfirm(chain2)) return;
-					this.writeChain(state, scrub.scrubId, confirmDelete(chain2, this.now(), false));
-				});
 				await this.voidAndRefuse(
 					r.id,
 					"the delete landed while its record was still attempted — the crash recovery confirmed it (the old id is absent from the owner's complete repo list); before treating this as final, check the original wasn't transferred. The next step is repo_create",
