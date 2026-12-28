@@ -31,7 +31,7 @@ import { createScrub } from "../src/scrub/setup.ts";
 import { TokenEnds, tokenEnd, watchScrubClient } from "../src/scrub/token-end.ts";
 import { emptyScrubState } from "../src/scrub/types.ts";
 import { makeDeps } from "./helpers/cli-deps.mjs";
-import { harness } from "./helpers/scrub-advance-open-harness.mjs";
+import { chainFixture as openChain, harness, scrubFixture as openScrub } from "./helpers/scrub-advance-open-harness.mjs";
 import { chainFixture } from "./scrub-batch-harness.mjs";
 
 const ROOT = join(process.cwd(), "tmp", `scrub-token-end-tests-${process.pid}`);
@@ -242,6 +242,14 @@ describe("the start with a token GitHub refuses", () => {
 	});
 });
 
+/** A service harness with one unfinished chain, at example-org/repo. */
+const chained = (): ReturnType<typeof harness> => {
+	const h = harness();
+	const chain = openChain({ restoreFailures: {}, waivedItems: {} });
+	h.seed({ ...emptyScrubState(), scrubs: { "scrub-1": openScrub({ chains: [chain] }) } } as never);
+	return h;
+};
+
 describe("the service", () => {
 	const serviceWith = (ends: TokenEnds) => {
 		const h = harness();
@@ -302,8 +310,7 @@ describe("the service", () => {
 		],
 		["the node id lookup", "minimize_comment", { commentId: "node-1" }, "repoNameOfNode", "the node id lookup failed"]
 	] as const)("says of a 401 at %s which token and command", async (_what, tool, args, method, said) => {
-		const ends = new TokenEnds();
-		const h = serviceWith(ends);
+		const h = chained();
 		(h.github as any)[method] = vi.fn(async () => {
 			throw unauthorized();
 		});
@@ -385,7 +392,7 @@ describe("a refusal worded from a status", () => {
 	});
 
 	it("is in the line of a restore that has just failed", () => {
-		const h = harness();
+		const h = chained();
 		const service = new ScrubService(
 			h.store,
 			() => undefined,
