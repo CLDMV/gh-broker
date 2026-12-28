@@ -522,7 +522,7 @@ export const READ_SETTINGS = {
 		}
 	},
 	"rules.environment-apps": {
-		needs: "Administration",
+		needs: "Actions",
 		read: async (at, reads) => {
 			const spec = { key: "environments", id: (row: Row) => row.name };
 			const listed: Row[] = [];

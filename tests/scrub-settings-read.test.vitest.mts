@@ -230,6 +230,11 @@ describe("not available here", () => {
 		expect(got["rules.branch-protection"]).toMatchObject({ unread: { why: "unsure" }, needs: "Administration" });
 	});
 
+	it("names Actions where the environments can't be listed", async () => {
+		const { got } = await read({ [`${R}/environments`]: failure(403, "Resource not accessible by personal access token") });
+		expect(got["rules.environment-apps"]).toEqual({ unread: { why: "forbidden" }, needs: "Actions" });
+	});
+
 	it("takes switched-off Dependabot alerts for off, and any other 404 for unread", async () => {
 		const route = `${R}/vulnerability-alerts`;
 		const off = await read({ [route]: failure(404, "Vulnerability alerts are disabled.") });
