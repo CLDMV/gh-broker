@@ -45,6 +45,7 @@ import {
 	type ListSpec
 } from "./rest.ts";
 import { isLockReason, type LockReason } from "./lock-reason.ts";
+import { SETTINGS, type Reads } from "./settings.ts";
 
 /** A pull request as the list of them holds it: its number's state, nothing of its text. */
 export type PullState = "open" | "closed" | "merged";
@@ -229,7 +230,8 @@ export async function readSnapshot(
 		if (mergeKeys.includes(key)) merge[key] = value;
 	}
 
-	const [labelRead, milestoneRead, webhookRead, collaboratorRead, teamRead] = await Promise.all([
+	const reads: Reads = { list: (route, params, spec) => listOf(octokit, route, params, spec, opts) };
+	const [labelRead, milestoneRead, webhookRead, collaborators, teams] = await Promise.all([
 		listOf(octokit, "GET /repos/{owner}/{repo}/labels", { owner, repo }, { id: (row) => row.name }, opts),
 		listOf(
 			octokit,
@@ -240,14 +242,12 @@ export async function readSnapshot(
 			opts
 		),
 		listOf(octokit, "GET /repos/{owner}/{repo}/hooks", { owner, repo }, { id: (row) => row.id }, opts),
-		listOf(octokit, "GET /repos/{owner}/{repo}/collaborators", { owner, repo, affiliation: "direct" }, { id: (row) => row.login }, opts),
-		listOf(octokit, "GET /repos/{owner}/{repo}/teams", { owner, repo }, { id: (row) => row.slug }, opts)
+		SETTINGS.collaborators.read({ owner, repo }, reads),
+		SETTINGS.teams.read({ owner, repo }, reads)
 	]);
 	const labels = labelRead.rows;
 	const milestones = milestoneRead.rows;
 	const webhooks = webhookRead.rows;
-	const collaborators = collaboratorRead.rows;
-	const teams = teamRead.rows;
 
 	// Custom properties, variables, environments. The properties answer is not paged, so a
 	// list of 100 or more is complete: only its rows are checked, never the cap.

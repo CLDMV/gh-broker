@@ -104,16 +104,6 @@ function projectKind(value: unknown): unknown {
 				items.map((p) => ({ property_name: p.property_name, value: p.value ?? null })),
 				"property_name"
 			);
-		if (items.length > 0 && items.every((i) => typeof i.slug === "string"))
-			return sorted(
-				items.map((t) => ({ slug: t.slug ?? null, permission: t.permission ?? null })),
-				"slug"
-			);
-		if (items.length > 0 && items.every((i) => typeof i.login === "string"))
-			return sorted(
-				items.map((c) => ({ login: c.login ?? null, role_name: c.role_name ?? null })),
-				"login"
-			);
 		if (items.length > 0 && items.every((i) => typeof i.config === "object"))
 			return sorted(
 				items.map((h) => ({ ...hookForm(h), active: h.active })),
