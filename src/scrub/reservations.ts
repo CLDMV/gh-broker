@@ -34,6 +34,7 @@ import type {
 	ScrubReservation,
 	SessionRecord
 } from "./types.ts";
+import { effectiveNow } from "./types.ts";
 import { keysOf } from "./narrow.ts";
 import { escapeText } from "../escape-text.ts";
 
@@ -139,6 +140,16 @@ export function endGrants(grants: BatchGrantRecord[], revoked: BatchRevocation):
  * caller stamps them with the moment the chain reached its terminal state. */
 export function closeOpenSessions(chain: ChainRecord, closedAt: string): SessionRecord[] {
 	return chain.sessions.map((s) => (s.closedAt === undefined ? { ...s, closedAt } : s));
+}
+
+/**
+ * The chain as it ends, its open sessions closed with it. Every end is stamped here, with the time the retention
+ * sweep measures with ({@link effectiveNow}), so what it leaves behind is kept the full retention time.
+ */
+export function endChain(chain: ChainRecord, phase: "finished" | "aborted", state: ScrubState, now: number): ChainRecord {
+	const at = new Date(effectiveNow(state, now)).toISOString();
+	const stamp = phase === "finished" ? { finishedAt: at } : { abortedAt: at };
+	return { ...chain, sessions: closeOpenSessions(chain, at), phase, ...stamp };
 }
 
 /** The packages with a provenance-attested version on the registry that `list` doesn't name. */

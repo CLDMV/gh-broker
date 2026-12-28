@@ -72,7 +72,7 @@ import type { ScrubGithub } from "./github.ts";
 import { Pacer } from "./pacer.ts";
 import { ACTIONS, dispatchLater, dispatchRefusal, isOnboardingEntry, phaseRefusal, type ActionName } from "./phases.ts";
 import {
-	closeOpenSessions,
+	endChain,
 	liveShares,
 	destructionGrown,
 	globalShare,
@@ -5688,13 +5688,7 @@ export class ScrubService implements ScrubVerbs {
 				// or moved-out here, never aborted yet). Its open sessions close with it, so
 				// they free their share of the cap (round-3 item 3).
 				aborted = true;
-				const at = iso(this.effectiveNow(state));
-				this.writeChain(state, scope2.scrub.scrubId, {
-					...scope2.chain,
-					sessions: closeOpenSessions(scope2.chain, at),
-					phase: "aborted",
-					abortedAt: at
-				});
+				this.writeChain(state, scope2.scrub.scrubId, endChain(scope2.chain, "aborted", state, this.now()));
 				// Abort ends coverage (§3c): the chain's ready items drop from every grant
 				// (dropped: aborted), so a later chain on the same repo needs fresh approval.
 				// The write reads FRESH: the section's own state is stale after writeChain.
@@ -5760,21 +5754,15 @@ export class ScrubService implements ScrubVerbs {
 				[used.nodeId]: { originalNumber: used.originalNumber, resolution: "returned" as const }
 			};
 			const stillPending = Object.values(movedOut).some((v) => v.resolution === "in-holding");
-			const phase = stillPending ? scope2.chain.phase : "aborted";
-			phaseChanged = phase !== scope2.chain.phase;
-			const at = iso(this.effectiveNow(state));
+			const back = { ...scope2.chain, movedOut };
+			const after = stillPending ? back : endChain(back, "aborted", state, this.now());
+			phaseChanged = after.phase !== scope2.chain.phase;
 			this.manualLine(
 				scope.scrub.scrubId,
 				scope.chain.oldName,
 				`issue #${used.originalNumber} returned as #${returned.number} (references to #${used.originalNumber} break)`
 			);
-			this.writeChain(state, scope2.scrub.scrubId, {
-				...scope2.chain,
-				sessions: phase === "aborted" ? closeOpenSessions(scope2.chain, at) : scope2.chain.sessions,
-				movedOut,
-				phase,
-				...(phase === "aborted" ? { abortedAt: at } : {})
-			});
+			this.writeChain(state, scope2.scrub.scrubId, after);
 		});
 		return {
 			result: {
@@ -8463,8 +8451,7 @@ export class ScrubService implements ScrubVerbs {
 			const scope2 = this.resolveStartedScope(state, caller, action, scope, "Nothing was changed on GitHub by this call.");
 			// The sessions close with the chain (round-3 item 3): a finished chain frees its
 			// share of the cap.
-			const at = iso(this.effectiveNow(state));
-			const done: ChainRecord = { ...scope2.chain, sessions: closeOpenSessions(scope2.chain, at), phase: "finished", finishedAt: at };
+			const done = endChain(scope2.chain, "finished", state, this.now());
 			archive = archiveNotice(done);
 			this.manualLine(
 				scope.scrub.scrubId,
