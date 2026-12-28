@@ -102,7 +102,7 @@ function setup(over: Over = {}) {
 		issueNodeById: over.node ?? (async () => undefined),
 		issueOrigin: over.origin ?? fitting,
 		holdingIssuesAt: over.holdingAt ?? (async () => []),
-		repoIssuesAt: over.repoAt ?? (async () => []),
+		issuesAt: over.repoAt ?? (async () => []),
 		identity: over.identity ?? (async () => ({ id: start.newId ?? start.oldId, fullName: REPO })),
 		ownerListHas: over.ownerList ?? (async () => ({ present: false, complete: true }))
 	};
