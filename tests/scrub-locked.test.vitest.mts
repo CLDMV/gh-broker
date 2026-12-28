@@ -203,6 +203,77 @@ describe.each(["abort", "issue_transfer_back"] as const)("a locked issue that %s
 	});
 });
 
+describe("a move of a locked issue that is interrupted", () => {
+	const sent = { "node-1": AT };
+
+	it("neither unlocks nor sends on a chain halted during the wait for a slot", async () => {
+		const t = movingBack("abort");
+		const service = t.h.service as unknown as { pacer: { acquire: () => Promise<void> } };
+		service.pacer = {
+			acquire: async () => {
+				const state = t.h.readState();
+				state.scrubs["scrub-1"]!.chains[0]!.halt = { at: AT, reason: "halted meanwhile", kind: "foreign" };
+				t.h.store.write(state);
+			}
+		};
+		await expect(t.act("abort")).rejects.toThrow(/halted/);
+		expect(t.unlock).not.toHaveBeenCalled();
+		expect(t.h.github.transferNode).not.toHaveBeenCalled();
+		expect(t.stored().unlocked).toBeUndefined();
+	});
+
+	it("sends nothing when the repo is made public after the unlock, and pays the lock once it is moved", async () => {
+		let isPrivate = true;
+		let locked = true;
+		const t = movingBack("abort", {
+			identity: vi.fn(async () => ({ id: 11, fullName: REPO, private: isPrivate })),
+			issueNodeById: vi.fn(async (): Promise<Node> => ({
+				nodeId: "node-1",
+				number: 12,
+				repoDatabaseId: HOLDING_ID,
+				...(locked ? { lock: RESOLVED } : {})
+			})),
+			unlockIssue: vi.fn(async () => {
+				locked = false;
+				isPrivate = false;
+			})
+		});
+		await expect(t.act("abort")).rejects.toThrow(/public|private/);
+		expect(t.h.github.transferNode).not.toHaveBeenCalled();
+		expect(t.stored().transfers).toBeUndefined();
+		expect(t.stored().unlocked).toEqual({ "1": RESOLVED });
+		isPrivate = true;
+		await expect(t.act("abort")).resolves.toMatchObject({ relocked: 1 });
+		expect(t.lock).toHaveBeenCalledWith(REPO, 31, "resolved");
+		expect(t.stored().unlocked).toBeUndefined();
+	});
+
+	// What is on disk where the process died after the save and before the unlock: the entry, the debt, a locked issue.
+	it("unlocks on the next abort after a crash between the save and the unlock", async () => {
+		const start = before("moved-out", { "node-1": inHolding(1) }, { transfers: sent, unlocked: { "1": RESOLVED } });
+		const t = setup(start, {
+			issueNodeById: vi.fn(async (): Promise<Node> => ({ nodeId: "node-1", number: 12, repoDatabaseId: HOLDING_ID, lock: RESOLVED })),
+			transferNode: vi.fn(async () => ({ number: 31, fullName: REPO, nodeId: "node-back" }))
+		});
+		await expect(t.act("abort")).resolves.toMatchObject({ relocked: 1 });
+		expect(t.unlock).toHaveBeenCalledWith(HOLDING, 12);
+		expect(order(t.unlock)).toBeLessThan(order(t.h.github.transferNode));
+		expect(t.lock).toHaveBeenCalledWith(REPO, 31, "resolved");
+	});
+
+	it("unlocks on the next transfer out after such a crash", async () => {
+		const start = before("snapshotted", { "pending:node-1": inHolding(1) }, { transfers: sent, unlocked: { "1": RESOLVED } });
+		const t = setup(start, {
+			allIssues: vi.fn(async () => ({ count: 0, lowest: undefined })),
+			issueNodeById: vi.fn(async (): Promise<Node> => ({ nodeId: "node-1", number: 1, repoDatabaseId: 11, lock: RESOLVED }))
+		});
+		await t.act("issue_transfer_out");
+		expect(t.unlock).toHaveBeenCalledWith(REPO, 1);
+		expect(order(t.unlock)).toBeLessThan(order(t.h.github.transferIssueToHolding));
+		expect(t.lock).not.toHaveBeenCalled();
+	});
+});
+
 describe("a chain that abort ends", () => {
 	it("names in manual.md an issue it could not lock again", async () => {
 		const t = movingBack("abort", {
