@@ -27,18 +27,16 @@ export interface Reads {
 	): Promise<{ rows: Array<Record<string, unknown>> }>;
 }
 
-/** The client calls the entries write with. */
+/** The client calls the entries write with. `ScrubGithub` has them by extending this. */
 export interface SettingWriter {
 	addCollaborator(fullName: string, username: string, permission: string): Promise<void>;
 	addTeam(org: string, slug: string, owner: string, repo: string, permission: string): Promise<void>;
 }
 
-/** One item to write, or why it can't be. */
+/** One item to write, or why it can't be. The reason isn't saved yet: a failure is recorded with item and status only. */
 export type Write = { item: string; send: (gh: SettingWriter) => Promise<unknown> } | { item: string; refused: string };
 
 export interface Setting {
-	/** The snapshot kind. */
-	id: string;
 	read(at: { owner: string; repo: string }, reads: Reads): Promise<unknown>;
 	/** The item names of a saved value. Throws when it can't be read. */
 	items(saved: unknown): string[];
@@ -62,20 +60,16 @@ export function snapshotRows(kind: string, value: unknown, nameKey?: string): Ar
 
 /** GitHub's `role_name` and `permission` words as the two grant calls take them:
  * https://docs.github.com/en/rest/collaborators/collaborators#add-a-repository-collaborator */
-const LADDER: ReadonlyMap<string, string> = new Map(
-	(
-		[
-			["pull", "pull"],
-			["read", "pull"],
-			["triage", "triage"],
-			["triage_plus", "triage_plus"],
-			["push", "push"],
-			["write", "push"],
-			["maintain", "maintain"],
-			["admin", "admin"]
-		] as const
-	).map(([role, permission]) => [role, permission])
-);
+const LADDER: ReadonlyMap<string, string> = new Map<string, string>([
+	["pull", "pull"],
+	["read", "pull"],
+	["triage", "triage"],
+	["triage_plus", "triage_plus"],
+	["push", "push"],
+	["write", "push"],
+	["maintain", "maintain"],
+	["admin", "admin"]
+]);
 
 /** A list's names and grants, without ids or order. What isn't a list is compared as it is. */
 function sameRows(name: string, grant: string): Setting["same"] {
@@ -96,7 +90,6 @@ const namesOf =
 		snapshotRows(kind, saved, name).map((row) => String(row[name]));
 
 const collaborators = {
-	id: "collaborators",
 	read: async ({ owner, repo }, reads) =>
 		(await reads.list("GET /repos/{owner}/{repo}/collaborators", { owner, repo, affiliation: "direct" }, { id: (row) => row.login })).rows,
 	items: namesOf("collaborators", "login"),
@@ -114,7 +107,6 @@ const collaborators = {
 } satisfies Setting;
 
 const teams = {
-	id: "teams",
 	read: async ({ owner, repo }, reads) =>
 		(await reads.list("GET /repos/{owner}/{repo}/teams", { owner, repo }, { id: (row) => row.slug })).rows,
 	items: namesOf("teams", "slug"),
@@ -133,9 +125,10 @@ const teams = {
 	}
 } satisfies Setting;
 
+/** By snapshot kind. */
 export const SETTINGS = { collaborators, teams } satisfies Record<string, Setting>;
 
-const BY_KIND: ReadonlyMap<string, Setting> = new Map(Object.values(SETTINGS).map((setting) => [setting.id, setting]));
+const BY_KIND = new Map<string, Setting>(Object.entries(SETTINGS));
 
 /** The entry of a snapshot kind, for the kinds that have one. */
 export const settingOf = (kind: string): Setting | undefined => BY_KIND.get(kind);
