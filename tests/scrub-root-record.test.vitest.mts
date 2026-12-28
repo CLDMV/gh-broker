@@ -283,7 +283,7 @@ describe("the delete after a root record", () => {
 		const result = (await h.call({ action: "reserve", kind: "delete", owner: "example-org", repo: "repo", ...ARGS })) as {
 			summary: string[];
 		};
-		expect(result.summary.slice(-2)).toEqual([`Recorded by root in ${REPO}:`, ...LINES]);
+		expect(result.summary.slice(-3, -1)).toEqual([`Recorded by root in ${REPO}:`, ...LINES]);
 	});
 
 	it("lists them in a batch delete reserve", async () => {

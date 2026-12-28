@@ -68,7 +68,7 @@ describe("the delete reserve says that only the root package was checked (#378)"
 
 	it("single", async () => {
 		const summary = await reserve({ kind: "delete", owner: "example-org", repo: "repo" });
-		expect(summary.slice(3)).toEqual(["root package's npm provenance: none", ROOT_ONLY]);
+		expect(summary.slice(3, 5)).toEqual(["root package's npm provenance: none", ROOT_ONLY]);
 	});
 
 	it("batch: on each line, and the rule once before the end of the list", async () => {

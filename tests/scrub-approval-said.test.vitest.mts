@@ -111,7 +111,7 @@ describe("what a reserve saves", () => {
 	it.each<[Kind, string[]]>([
 		["open", ["abort"]],
 		["further", ["abort", "stands"]],
-		["delete", ["locks", "npm", "pulls", "waits"]]
+		["delete", ["list", "locks", "npm", "pulls", "waits"]]
 	])("%s: every fact of its kind, empty ones too", async (kind, facts) => {
 		const { said } = await single(kind);
 		expect(Object.keys(said()!).sort()).toEqual(facts);
@@ -119,7 +119,7 @@ describe("what a reserve saves", () => {
 
 	it.each<[string, string[]]>([
 		["open", ["abort"]],
-		["delete", ["locks", "npm", "pulls", "waits"]]
+		["delete", ["list", "locks", "npm", "pulls", "waits"]]
 	])("batch %s: on each item, and not in the result", async (step, facts) => {
 		const h = harness({ chains: step === "open" ? [] : [chainFixture()] });
 		identities(h);

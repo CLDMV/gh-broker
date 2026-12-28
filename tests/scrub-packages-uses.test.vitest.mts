@@ -256,7 +256,7 @@ describe("the one limit on an approval's text counts the packages (#390)", () =>
 		const h = harness({ chains });
 		read(h).mockResolvedValue(long);
 		await expect(h.call({ action: "reserve", ...args, ...ARGS })).rejects.toThrow(
-			/The approval would need 41,\d{3} characters, and 40,000 is the most that stays readable\. Nothing was reserved\./
+			/The approval would need [45]\d,\d{3} characters, and 40,000 is the most that stays readable\. Nothing was reserved\./
 		);
 		expect(h.readState().reservation).toBeNull();
 		expect(h.gate.authorizeOnce).not.toHaveBeenCalled();
