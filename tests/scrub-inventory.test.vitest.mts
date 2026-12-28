@@ -365,12 +365,12 @@ describe("manual.md is built from the table", () => {
 	});
 
 	it("7: an address that can't be read is said apart from a missing one, and never printed", async () => {
-		const { lines } = await single(kinds({ webhooks: [hook(13, { url: "" }), hook(16, { url: "not an address" }), { id: 17 }] }));
+		const { lines } = await single(kinds({ webhooks: [hook(13, { url: "" }), hook(16, { url: "unreadable-hook-value" }), { id: 17 }] }));
 		expect(starting(lines, "webhook(s) ")).toEqual([
 			"webhook(s) 13, 17 have no URL in the snapshot and are not recreated — check them by hand",
 			"webhook(s) 16 have an address in the snapshot that can't be read, and are not recreated — check them by hand"
 		]);
-		expect(lines.join("\n")).not.toContain("not an address");
+		expect(lines.join("\n")).not.toContain("unreadable-hook-value");
 		expect(entry("people.webhook-unaddressed")).toMatchObject({
 			label: "Webhook without a usable address",
 			reason: "This version can't create it again."
