@@ -88,6 +88,7 @@ import type { PullState } from "../core/verbs/scrub/snapshot.ts";
 import { crashPoint } from "./crash.ts";
 import { refuseRepoKind, type RepoIdentity } from "../core/verbs/scrub/repo-id.ts";
 import type { HoldingMarker } from "../core/verbs/scrub/holding-lock.ts";
+import { chainOutcomes, givenUpItems, itemView, rootShown, sessionView } from "./status.ts";
 import { acquiredAtOf, heldBy, markerRefusal, stateLockRefusal } from "./lock-check.ts";
 import { MARKER_TICK_MS, MarkerKeeper, markerSignature } from "./marker.ts";
 import type { SnapshotRead } from "../core/verbs/scrub/snapshot.ts";
@@ -259,12 +260,6 @@ export class ScrubRefusal extends Error {
 		this.otp = opts.otp;
 	}
 }
-
-/** A chain's report of what its search says, where it has a list. */
-const searchShown = (chain: ChainRecord): { search?: ReturnType<typeof standing> } => {
-	const search = standing(chain);
-	return search ? { search } : {};
-};
 
 /** How long one `issue_search` reads, and how many issues it saves at a time. */
 const SEARCH_CALL_MS = 60_000;
@@ -946,20 +941,9 @@ function restoredAndWaiting(chain: ChainRecord, item: string): boolean {
 
 /** Whether a waive of this environment item gives it up because the repo stays private: it was waiting, or it is a
  * restored environment whose protection GitHub ignores there. */
-function givenUpForPrivate(chain: ChainRecord, item: string): boolean {
+export function givenUpForPrivate(chain: ChainRecord, item: string): boolean {
 	if (!waitingEnvironments(chain).some((n) => item === n || item.startsWith(`${n}/`))) return false;
 	return restoredAndWaiting(chain, item) || lastFailure(chain, "environments", item)?.kind === "protected-env";
-}
-
-/** The environment items root gave up because the repo stays private, for `session_status`. */
-function givenUpItems(chain: ChainRecord): string[] {
-	const waived = (chain.waivedItems.environments ?? []).filter((w) => w.by === "root").map((w) => w.item);
-	try {
-		return waived.filter((item) => givenUpForPrivate(chain, item));
-	} catch {
-		// A snapshot that can't be read is shown by restoreComplete.
-		return [];
-	}
 }
 
 /** What root's waive of an access item or `actions` leaves undone, or undefined for any other kind. */
@@ -1120,13 +1104,6 @@ const placeIn = (text: string, offset: number): string => {
 	const before = text.slice(0, offset).split("\n");
 	return `line ${before.length}, character ${(before.at(-1)?.length ?? 0) + 1}`;
 };
-/** A grant's item as `pending` and `session_status` show it. */
-const itemView = (i: BatchGrantItem) => ({
-	name: i.name,
-	id: i.id,
-	status: i.status,
-	reason: i.reason === undefined ? null : cleanHaltText(i.reason)
-});
 /** Whether a reserve takes a loss on in `accept`; the check holds it to the names there are. */
 const acceptsTags = (accept: unknown): boolean => Array.isArray(accept) && accept.length > 0;
 
@@ -1359,8 +1336,12 @@ export class ScrubService implements ScrubVerbs {
 		switch (action) {
 			case "help":
 				return { result: { actions: SCRUB_ACTIONS }, audit: { action } };
-			case "session_status":
-				return { result: this.sessionStatus(caller), audit: { action } };
+			case "session_status": {
+				const marker = this.markers.status();
+				const state = this.mustRead();
+				const view = sessionView(state, caller.user, this.effectiveNow(state));
+				return { result: { ...view, ...(marker ? { marker } : {}) }, audit: { action } };
+			}
 			case "pending":
 				return this.pending(rawArgs, caller);
 			case "reserve":
@@ -4685,115 +4666,6 @@ export class ScrubService implements ScrubVerbs {
 			result: { reservation: { ...view, id: r.id }, grants },
 			audit: { action: "pending", ...(r.kind === "open" ? { scrubId: r.scrubId } : {}), session: r.session, target: `${r.owner}/${r.repo}` }
 		};
-	}
-
-	/** `session_status` (design #291 §3): the caller's chains — no connection id anywhere. */
-	private sessionStatus(caller: Caller): unknown {
-		const state = this.mustRead();
-		const now = this.effectiveNow(state);
-		const chains = [];
-		for (const scrub of Object.values(state.scrubs)) {
-			for (const chain of scrub.chains) {
-				if (chain.agent !== caller.user) continue;
-				const current = chain.sessions.at(-1);
-				const live = current && sessionIsLive(chain, current, state, now) ? current : undefined;
-				chains.push({
-					scrubId: scrub.scrubId,
-					repo: chain.oldName,
-					repoId: chain.oldId,
-					phase: chain.phase,
-					nextNumber: chain.nextNumber,
-					maxNumber: chain.maxNumber,
-					expiry: live ? iso(sessionLiveUntil(chain, live, state)) : null,
-					globalShare: live?.globalShare ?? null,
-					budgets: live
-						? Object.entries(live.declared).map(([name, declared]) => ({
-								name,
-								declared,
-								used: declared - (live.remaining[name] ?? 0),
-								remaining: live.remaining[name] ?? 0
-							}))
-						: [],
-					snapshotKinds: chain.snapshot ? Object.keys(chain.snapshot.kinds) : [],
-					restoreComplete: this.restoreCompleteShown(chain),
-					...(givenUpItems(chain).length > 0 ? { waived: { private: givenUpItems(chain) } } : {}),
-					secretAccessRun: chain.secretAccess !== null,
-					onboarding: chain.onboarding
-						? { workflow: chain.onboarding.workflow, runId: chain.onboarding.runId, bound: chain.onboarding.bound }
-						: null,
-					pendingReservation: this.pendingForChain(state, scrub.scrubId, chain),
-					...this.chainOutcomes(chain),
-					...searchShown(chain)
-				});
-			}
-		}
-		// The caller's grants (§3c), each with its items' statuses and reasons: only the
-		// grants whose recorded approving agent matches this Linux user (the agent is
-		// recorded at batch_approve).
-		const grants = state.grants
-			.filter((g) => g.agent === caller.user)
-			.map((g) => ({
-				grantId: g.grantId,
-				step: g.step,
-				scrubId: g.scrubId,
-				session: g.session,
-				expiresAt: g.expiresAt,
-				revoked: g.revoked ?? null,
-				items: g.items.map(itemView)
-			}));
-		const marker = this.markers.status();
-		return { chains, grants, ...(marker ? { marker } : {}) };
-	}
-
-	/**
-	 * The parts of a chain's report that say what has happened to it, shared by `session_status`
-	 * and the locked-out `otp_status` view so the two never drift (issue #361):
-	 * - `halts`: every halt the chain holds (the primary and the accumulated ones), the
-	 *   same set `isHalted` and `haltReason` read; empty when the chain is not halted.
-	 * - `npm`: whether the npm acknowledgement is recorded, and the packages it covers.
-	 * - `unresolved`: the `pending:` transfer records, transfer records whose outcome isn't settled yet; the next `issue_transfer_out` or `abort` settles them, and refuses, naming root's `resolve`, only if it can't; the delete refuses while any remain. They are not halts.
-	 * - `recreated`: the new repo's id once the create is PROVEN (the id and the proof
-	 *   stamp are written together); null while it is not started, attempted or ambiguous.
-	 * Halt reasons are broker-built text (names, numbers, node ids) and the quieting halt's
-	 * upstream error message; token-shaped strings are masked on the way out regardless.
-	 */
-	private chainOutcomes(chain: ChainRecord): {
-		halts: Array<{ kind: HaltRecord["kind"]; reason: string }>;
-		npm: { recorded: boolean; packages: string[] };
-		recreated: { id: number } | null;
-		unresolved: { count: number; items: Array<{ issue: number; node: string }> };
-		root?: { records: string[] };
-	} {
-		const halts = haltsOf(chain).map((h) => ({ kind: h.kind, reason: cleanHaltText(h.reason) }));
-		// A `pending:` record is normal during a transfer and is settled by the next
-		// issue_transfer_out or abort; it is not a halt, so it is reported apart from `halts`.
-		const pending = Object.entries(chain.movedOut)
-			.filter(([key]) => key.startsWith("pending:"))
-			.map(([key, record]) => ({ issue: record.originalNumber, node: key.slice("pending:".length) }));
-		return {
-			halts,
-			npm: { recorded: chain.npmAck !== null, packages: chain.npmAck ? [...chain.npmAck.packages] : [] },
-			recreated: chain.newId !== null && chain.create.confirmed !== null ? { id: chain.newId } : null,
-			unresolved: { count: pending.length, items: pending },
-			...this.rootShown(chain)
-		};
-	}
-
-	/** The chain's root records as a result carries them; absent where there are none. */
-	private rootShown(chain: ChainRecord): { root?: { records: string[] } } {
-		const records = rootRecords(chain).map((r) => r.line);
-		return records.length > 0 ? { root: { records } } : {};
-	}
-
-	/** The pending reservation's user-facing part for one chain, or null. Never the connection id. */
-	private pendingForChain(state: ScrubState, scrubId: string, chain: ChainRecord): Record<string, unknown> | null {
-		const r = state.reservation;
-		if (!r) return null;
-		const byName = `${r.owner}/${r.repo}`.toLowerCase() === chain.oldName.toLowerCase();
-		if (r.kind === "open") {
-			if (r.scrubId !== scrubId || !r.continuation || !byName) return null;
-		} else if (!byName) return null;
-		return { kind: r.kind, session: r.session, expiresAt: r.expiresAt };
 	}
 
 	/**
@@ -9572,17 +9444,6 @@ export class ScrubService implements ScrubVerbs {
 		}
 	}
 
-	/** `session_status` shows one chain's completeness; a snapshot that cannot be read shows
-	 * "unreadable" for that chain only, so one bad snapshot does not hide the others. */
-	private restoreCompleteShown(chain: ChainRecord): boolean | "unreadable" {
-		try {
-			requireReadableKinds(chain);
-			return this.restoreComplete(chain);
-		} catch {
-			return "unreadable";
-		}
-	}
-
 	/** The completeness rule (design §4c, settings_restore): every item of every snapshot
 	 * kind except `actions` is applied or waived. */
 	private restoreComplete(chain: ChainRecord): boolean {
@@ -10268,7 +10129,7 @@ export class ScrubService implements ScrubVerbs {
 					phase: chain.phase,
 					live: live !== undefined,
 					expiry: live ? iso(sessionLiveUntil(chain, live, state)) : null,
-					...this.chainOutcomes(chain)
+					...chainOutcomes(chain)
 				});
 			}
 		}
@@ -10730,7 +10591,7 @@ export class ScrubService implements ScrubVerbs {
 				phase: "finished",
 				settings: line,
 				...(archive ? { archive: { until: archive.until } } : {}),
-				...this.rootShown(chain),
+				...rootShown(chain),
 				...(locks.relocked === undefined ? {} : { relocked: locks.relocked })
 			},
 			audit: { ...context, target: chain.oldName }
