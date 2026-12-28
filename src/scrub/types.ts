@@ -689,13 +689,13 @@ function parseChain(v: unknown, place: Place): ChainRecord | undefined {
 	if (typeof v.nonce !== "string" || !v.nonce) return undefined;
 	// The moved-out map and the halt must parse exactly (design #291 §3a): anything off
 	// the shape rejects the file, fail closed.
-	const movedOut = parseMovedOut(v.movedOut);
+	const movedOut = parseMovedOut(v.movedOut, place);
 	if (movedOut === undefined) return undefined;
 	let halt = parseHalt(v.halt);
 	if (halt === undefined) return undefined;
 	const claim = parseClaim(v.claim);
 	if (claim === undefined) return undefined;
-	if (v.retry !== undefined && !(Array.isArray(v.retry) && v.retry.every((n) => typeof n === "string"))) return undefined;
+	if (v.retry !== undefined && !(Array.isArray(v.retry) && v.retry.every((n) => typeof n === "string"))) return refuse(place, "retry");
 	if (v.npmProvenance !== undefined && typeof v.npmProvenance !== "boolean") return undefined;
 	// The owner type (round-12 item 7): optional, and one of the two GitHub values.
 	if (v.ownerType !== undefined && v.ownerType !== "User" && v.ownerType !== "Organization") return undefined;
@@ -912,7 +912,7 @@ function parseOnboarding(v: unknown): ChainRecord["onboarding"] | undefined {
 
 /** The moved-out map: every entry must be a number, a known resolution, and (when set)
  * a string creation time and a numeric landing. Anything else rejects the file. */
-function parseMovedOut(v: unknown): ChainRecord["movedOut"] | undefined {
+function parseMovedOut(v: unknown, place: Place): ChainRecord["movedOut"] | undefined {
 	if (!isObject(v)) return undefined;
 	const out: ChainRecord["movedOut"] = {};
 	for (const [key, value] of Object.entries(v)) {
@@ -929,7 +929,7 @@ function parseMovedOut(v: unknown): ChainRecord["movedOut"] | undefined {
 			return undefined;
 		if (m.createdAt !== undefined && typeof m.createdAt !== "string") return undefined;
 		if (m.landedNumber !== undefined && (typeof m.landedNumber !== "number" || !Number.isInteger(m.landedNumber))) return undefined;
-		if (m.landedNode !== undefined && typeof m.landedNode !== "string") return undefined;
+		if (m.landedNode !== undefined && typeof m.landedNode !== "string") return refuse(place, `movedOut.${keyName(key)}.landedNode`);
 		out[key] = {
 			originalNumber: m.originalNumber,
 			resolution: m.resolution,

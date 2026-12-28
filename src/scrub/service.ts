@@ -258,6 +258,10 @@ function unsavedWords(message: string, did: string, warn: string): string {
 	return warn ? `${words.replace(/\.$/, "")}. ${warn}` : words;
 }
 
+/** What a refund that was saved says, and the one place that reads it back. */
+const REFUNDED = "the op is refunded";
+const wasRefunded = (words: string): boolean => words === REFUNDED;
+
 const refundUnsaved = (why: string): string => `the refund could not be saved (${why}), so the op stays counted`;
 
 /** Why a refund has nowhere to go, or nothing to say when it has. */
@@ -4693,7 +4697,7 @@ export class ScrubService implements ScrubVerbs {
 		await saving.catch(async (err) => {
 			if (err instanceof ScrubRefusal) throw err;
 			const refund = await this.refundBudget(start, spent, budget);
-			const again = busy && refund === "the op is refunded" ? "; try again" : "";
+			const again = busy && wasRefunded(refund) ? "; try again" : "";
 			throw new ScrubRefusal(`${errMessage(err)} — ${texts.untouched}, and ${refund}${again}`, { scrub: context });
 		});
 	}
@@ -4711,7 +4715,7 @@ export class ScrubService implements ScrubVerbs {
 				s.openedAt === session.openedAt ? { ...s, remaining: { ...s.remaining, [budget]: (s.remaining[budget] ?? 0) + 1 } } : s
 			);
 			this.writeChain(state, scrubId, { ...live, ...also, sessions });
-			return "the op is refunded";
+			return REFUNDED;
 		}, refundUnsaved);
 	}
 
@@ -4837,7 +4841,7 @@ export class ScrubService implements ScrubVerbs {
 				s.openedAt === session.openedAt ? { ...s, remaining: { ...s.remaining, [budget]: (s.remaining[budget] ?? 0) + 1 } } : s
 			);
 			this.writeChain(state, scrubId, { ...live, movedOut, sessions });
-			return "the op is refunded";
+			return REFUNDED;
 		}, refundUnsaved);
 	}
 
@@ -6101,7 +6105,7 @@ export class ScrubService implements ScrubVerbs {
 				const refund = await this.refundBudget(scope, scope.session, "abortTransfers", unmarked);
 				const failure = `the transfer back of #${transfer.originalNumber} failed (${errMessage(err)}) — nothing was written, and ${refund}`;
 				// The steps by hand say nothing of the refund, so one that was not saved is added.
-				const unsaved = byHand !== undefined && refund !== "the op is refunded" ? `\n${refund}` : "";
+				const unsaved = byHand !== undefined && !wasRefunded(refund) ? `\n${refund}` : "";
 				throw new ScrubRefusal(byHand !== undefined ? `${byHand}${unsaved}` : `${failure}${gone ? retireWay(scope.chain) : ""}`, {
 					scrub: context
 				});
@@ -6809,7 +6813,7 @@ export class ScrubService implements ScrubVerbs {
 				// attempt of this chain can be sitting at the name, and the adoption test
 				// decides between it and a squatter.
 				const refund = await this.refundBudget(scope, scope.session, "create");
-				const note = refund === "the op is refunded" ? "" : `; the create was refused (the name exists), and ${refund}`;
+				const note = wasRefunded(refund) ? "" : `; the create was refused (the name exists), and ${refund}`;
 				if (note) console.error(`gh-broker: repo_create${note}`);
 				const there = await this.readForOpen(
 					"repo_create",
