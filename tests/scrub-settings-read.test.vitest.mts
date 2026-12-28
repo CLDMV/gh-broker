@@ -92,8 +92,10 @@ const answers = (): Record<string, unknown> => ({
 async function read(over: Record<string, unknown> = {}) {
 	const table = { ...answers(), ...over };
 	const asked: string[] = [];
-	const request = async (route: string) => {
+	const sent: Record<string, Record<string, unknown>> = {};
+	const request = async (route: string, params: Record<string, unknown>) => {
 		asked.push(route);
+		sent[route] = params;
 		const reply = table[route];
 		if (reply instanceof Error) throw reply;
 		if (reply === undefined) throw failure(599, `unexpected route ${route}`);
@@ -101,7 +103,7 @@ async function read(over: Record<string, unknown> = {}) {
 		return { status, data, headers: {} };
 	};
 	const got = await readSettings(AT, settingReads({ request } as never, AT));
-	return { got, asked };
+	return { got, asked, sent };
 }
 const repoIs = (over: Record<string, unknown>) => ({ [R]: { data: { ...REPO, ...over } } });
 
@@ -160,6 +162,19 @@ describe("what is read", () => {
 			expect(got[id], id).toEqual({ unavailable: "visibility" });
 			expect(asked, id).not.toContain(`${R}/${route}`);
 		}
+	});
+});
+
+describe("what a value leaves out", () => {
+	it("is null for a repo without a preview picture of its own", async () => {
+		const graph = { ...GRAPH, usesCustomOpenGraphImage: false };
+		const { got } = await read({ "POST /graphql": { data: { data: { repository: graph } } } });
+		expect(got["repo.social-preview"]).toEqual({ value: null });
+	});
+
+	it("asks only for the repo's own Actions policies", async () => {
+		const { sent } = await read();
+		expect(sent[`${R}/actions/policies`]).toMatchObject({ has_parents: false });
 	});
 });
 
