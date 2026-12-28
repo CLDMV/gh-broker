@@ -5015,12 +5015,13 @@ export class ScrubService implements ScrubVerbs {
 		marked = false
 	): Request & { previous: () => string | undefined; stopped: () => string | undefined } {
 		let destination = "";
-		let stopWay: string | undefined;
+		let stop: { error: Error; way: string } | undefined;
 		let previous: string | undefined;
 		let first = true;
 		return {
 			previous: () => previous,
-			stopped: () => stopWay,
+			stopped: () => stop?.way,
+			held: () => stop && `${stop.error.message}.${stop.way}`,
 			prepare: async () => {
 				const chain = this.resolveSentScope(this.mustRead(), action, scope).chain;
 				if (move.to === "holding" && !(marked && first)) await this.requireOurMarker(context);
@@ -5037,15 +5038,9 @@ export class ScrubService implements ScrubVerbs {
 							{ status: 404 }
 						);
 					}
-					// The last look, right before the request: nothing is sent into a repo that stopped reading as private.
-					if (first) {
-						const which = chain.delete.confirmed === null ? "original" : "recreated";
-						const stop = await madePublic(chain, dest, which, action);
-						if (stop) {
-							stopWay = stop.way;
-							throw stop.error;
-						}
-					}
+					// The last look, right before every request: nothing is sent into a repo that stopped reading as private.
+					stop = await madePublic(chain, dest, chain.delete.confirmed === null ? "original" : "recreated", action);
+					if (stop) throw stop.error;
 					destination = dest.fullName;
 				}
 				const mark = await this.markTransfer(scope, action, move.nodeId, iso(this.now()));
@@ -5163,7 +5158,8 @@ export class ScrubService implements ScrubVerbs {
 							await this.archiveBeforeMoveBack({ scrub: scope.scrub, chain }, move.nodeId, move.record.originalNumber, context);
 							await request.prepare();
 						},
-						send: request.send
+						send: request.send,
+						held: request.held
 					};
 				}
 			},
