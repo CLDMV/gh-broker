@@ -35,7 +35,20 @@ describe("a spelling that is found", () => {
 		["a year after the word", "server-ab10", "server ab10 2026"],
 		["a digit behind removed markup", "10.0.0.5", "10.0.0.5`0"],
 		["a word given in another spelling", "Exämple", "example"],
-		["a later place without a digit beside it", "10.0.0.5", "10.0.0.50 and 10.0.0.5"]
+		["a later place without a digit beside it", "10.0.0.5", "10.0.0.50 and 10.0.0.5"],
+		["a % right before it, which decoding would take with its start", "10.0.0.5", "%10.0.0.5"],
+		["a % right before it after one round of decoding", "10.0.0.5", "%2510.0.0.5"],
+		["a footnote sign after it", "10.0.0.5", "10.0.0.5²"],
+		["a footnote sign after it where a part is encoded", "10.0.0.5", "10%2E0.0.5²"],
+		["a footnote sign after it in another case", "server-ab10", "Server-AB10¹"],
+		["markdown inside it, between a < and a later >", "example", "if a <b then ask ex**am**ple\n> quoted"],
+		["a line break inside it, between a < and a later >", "example", "if a <b then ask exam\nple\n> quoted"],
+		["markdown inside it in a comment", "example", "<!-- ex**am**ple -->"],
+		["a listed address written with brackets", "10[.]0[.]0[.]5", "10.0.0.5"],
+		["a listed address written with dashes", "10-0-0-5", "10.0.0.5"],
+		["a link around a part of it", "example", "[exam](https://10.0.0.10)ple"],
+		["a link inside it", "example", "exa[mple](https://10.0.0.10 'a title')"],
+		["brackets inside it", "example", "ex[am]ple"]
 	])("%s", (_name, word, text) => {
 		expect(found(word, text)).toBe(true);
 	});
@@ -47,6 +60,8 @@ describe("a spelling that is not found", () => {
 		["a misspelling", "example", "exmaple"],
 		["an address as one number", "10.20.30.40", "10203040"],
 		["a number against an address", "10203040", "10.20.30.40"],
+		["a longer number against a listed address with dashes", "10-0-0-5", "10.0.0.50"],
+		["a longer number that ends in a footnote sign", "10.0.0.5", "10.0.0.50²"],
 		["a longer last part", "10.0.0.5", "10.0.0.50"],
 		["a longer first part", "10.0.0.5", "110.0.0.5"],
 		["a longer number after a joined word", "server-ab10", "server-ab102"],
@@ -101,20 +116,37 @@ describe("a value put into a text", () => {
 	});
 });
 
+/** How often one end is searched for while `run` runs. The searches are counted, not timed. */
+function searches(end: string, run: () => void): number {
+	const real = String.prototype.indexOf;
+	let count = 0;
+	String.prototype.indexOf = function (this: string, what: string, from?: number): number {
+		if (what === end) count++;
+		return real.call(this, what, from);
+	};
+	try {
+		run();
+	} finally {
+		String.prototype.indexOf = real;
+	}
+	return count;
+}
+
 describe("a long text", () => {
 	it.each([
-		["openings of comments", "<!--".repeat(16_384)],
-		["openings of tags", "<a".repeat(32_768)],
-		["angle brackets", "<".repeat(65_536)],
+		["openings of comments", "-->", "<!--".repeat(16_384)],
+		["openings of tags", ">", "<a".repeat(32_768)],
+		["angle brackets", ">", "<".repeat(65_536)]
+	])("of %s has its end searched for once at most", (_name, end, text) => {
+		expect(searches(end, () => expect(found("example", text)).toBe(false))).toBeLessThanOrEqual(1);
+	});
+
+	it.each([
 		["openings of entities", "&#".repeat(32_768)],
-		["the start of the word", "exampl".repeat(10_923)]
-	])(
-		"of %s is read in one pass",
-		(_name, text) => {
-			expect(found("example", text)).toBe(false);
-		},
-		5_000
-	);
+		["the start of the word", "exampl.".repeat(9_363)]
+	])("of %s holds no word", (_name, text) => {
+		expect(found("example", text)).toBe(false);
+	});
 });
 
 describe("a text of 20 MiB", () => {

@@ -59,10 +59,11 @@ const commentsOf = (id: string, issue: Issue, first: number, inner: number, afte
 		first,
 		after
 	);
+/** As GitHub counts them, `filteredCount` is what is left from the cursor on. */
 const renamesOf = (issue: Issue, first: number, after?: string | null) => {
-	const nodes = (issue.renames ?? []).map(([previousTitle, currentTitle]) => ({ previousTitle, currentTitle }));
+	const nodes = (issue.renames ?? []).map(([previousTitle, currentTitle], i) => ({ id: `r${i}`, previousTitle, currentTitle }));
 	const count = nodes.length + (issue.miscount ?? 0);
-	return { ...page(nodes, first, after, count + (issue.otherEvents ?? 0)), filteredCount: count };
+	return { ...page(nodes, first, after, count + (issue.otherEvents ?? 0)), filteredCount: count - Number(after ?? 0) };
 };
 const bare = (id: string, issue: Issue) => ({
 	id,
@@ -81,6 +82,7 @@ const bare = (id: string, issue: Issue) => ({
 function github(issues: Record<string, Issue>, answer?: (request: Request, usual: () => Envelope) => Envelope) {
 	const usual = ({ query, variables: v }: Request): Envelope => {
 		const rateLimit = { remaining: 4000, limit: 5000 };
+		if (v.ids === undefined && v.id === undefined) return { data: { rateLimit } };
 		if (v.ids) {
 			const nodes = v.ids.map((id) => {
 				const issue = issues[id];
@@ -185,10 +187,13 @@ describe("an issue", () => {
 
 	it.each<[string, Issue]>([
 		["a version without text that isn't deleted", { versions: [{ diff: null }] }],
-		["an edit without a list", { over: { lastEditedAt: "2026-11-02T00:00:00Z", userContentEdits: null } }],
-		["an edit without versions", { over: { lastEditedAt: "2026-11-02T00:00:00Z" } }],
+		["an edit without a list", { over: { lastEditedAt: "2026-11-02T00:00:00Z", includesCreatedEdit: true, userContentEdits: null } }],
+		["an edit without versions", { over: { lastEditedAt: "2026-11-02T00:00:00Z", includesCreatedEdit: true } }],
 		["a missing first version", { versions: [{ diff: "a" }], over: { includesCreatedEdit: false } }],
-		["a comment's edit without versions", { comments: [{ body: "b", over: { lastEditedAt: "2026-11-02T00:00:00Z" } }] }],
+		[
+			"a comment's edit without versions",
+			{ comments: [{ body: "b", over: { lastEditedAt: "2026-11-02T00:00:00Z", includesCreatedEdit: true } }] }
+		],
 		["a mistyped field", { over: { number: "7" } }],
 		["another kind of node", { over: { id: undefined } }]
 	])("can't be read with %s", async (_name, issue) => {
@@ -214,6 +219,45 @@ describe("an issue", () => {
 		});
 		await expect(g.one()).resolves.toMatchObject({ is: "read" });
 		expect(g.request).toHaveBeenCalledTimes(2);
+	});
+
+	type Listed = { totalCount: number; filteredCount?: number; nodes: Array<{ id: string }>; pageInfo: { hasNextPage: boolean } };
+	const list = (got: Envelope, field: string): Listed | undefined => (got.data?.node as Record<string, Listed> | undefined)?.[field];
+	const comments = Array.from({ length: 60 }, (_, i) => ({ body: `comment ${i}` }));
+	const renames = (count: number) => Array.from({ length: count }, (_, i): [string, string] => [`title ${i}`, `title ${i + 1}`]);
+
+	it("can't be read where the total changes between pages", async () => {
+		const g = github({ I1: { comments } }, ({ variables }, usual) => {
+			const got = usual();
+			const first = (got.data?.nodes as Array<{ comments: Listed }> | undefined)?.[0];
+			if (variables.ids && first) first.comments.totalCount = 61;
+			return got;
+		});
+		await expect(g.one()).resolves.toMatchObject({ is: "unreadable" });
+	});
+
+	it("can't be read where a list gives an entry twice", async () => {
+		const g = github({ I1: { comments } }, (_request, usual) => {
+			const got = usual();
+			const later = list(got, "comments")?.nodes[0];
+			if (later) later.id = "I1.c0";
+			return got;
+		});
+		await expect(g.one()).resolves.toMatchObject({ is: "unreadable" });
+	});
+
+	it("reads renames over two pages, counted by the first of them", async () => {
+		await expect(github({ I1: { renames: renames(60), otherEvents: 3 } }).one()).resolves.toMatchObject({ counts: { renames: 60 } });
+	});
+
+	it("can't be read where a later page of renames holds none of the rest", async () => {
+		const g = github({ I1: { renames: renames(100), otherEvents: 3 } }, (_request, usual) => {
+			const got = usual();
+			const later = list(got, "timelineItems");
+			if (later) Object.assign(later, { nodes: [], pageInfo: { hasNextPage: false, endCursor: "50" } });
+			return got;
+		});
+		await expect(g.one()).resolves.toMatchObject({ is: "unreadable" });
 	});
 
 	it("marks a lock reason the broker doesn't know", async () => {
@@ -246,6 +290,7 @@ describe("several issues", () => {
 		});
 		const got = await g.read("I1", "I2", "I3");
 		expect(states(got)).toEqual({ I1: "read", I2: "try again", I3: "read" });
+		expect(g.asked().filter((v) => v.ids?.includes("I1"))).toHaveLength(1);
 		expect(got.issues.get("I2")).toMatchObject({ smallest: true });
 	});
 
@@ -303,6 +348,17 @@ describe("several issues", () => {
 		const got = await g.read("I1", "I2", "I3");
 		expect(g.request).toHaveBeenCalledTimes(1);
 		expect(got.issues.get("I3")).toEqual({ is: "try again", why: `GitHub answered ${status}`, smallest: false });
+	});
+
+	it.each<[string, () => Error]>([
+		["no answer", () => new Error("timed out")],
+		["a server error", () => httpError(503)]
+	])("aren't called the smallest where GitHub gives %s to everything", async (_name, failure) => {
+		const g = github(three, () => {
+			throw failure();
+		});
+		const got = await g.read("I1", "I2", "I3");
+		for (const id of ["I1", "I2", "I3"]) expect(got.issues.get(id)).toMatchObject({ is: "try again", smallest: false });
 	});
 
 	it("ask for a new signal before every request", async () => {
