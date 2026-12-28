@@ -5453,9 +5453,9 @@ export class ScrubService implements ScrubVerbs {
 		action: string,
 		context: ScrubAudit,
 		arrivals: readonly Arrival[],
-		end = false
+		{ end = false, did = "" } = {}
 	): Promise<ChainPhase> {
-		const { phase, halt } = await this.savingAnswer("", (state) => {
+		const { phase, halt } = await this.savingAnswer(did, (state) => {
 			const scope2 = this.resolveSentScope(state, action, scope);
 			const taken = recordedNodes(state);
 			const lost = arrivals.flatMap((a) => (a.searched ? a.nodes : [])).find((n) => n.nodeId !== undefined && taken.has(n.nodeId));
@@ -5496,8 +5496,11 @@ export class ScrubService implements ScrubVerbs {
 		return {
 			recorded: () => this.startedChain(this.mustRead(), scope)?.chain,
 			context: (unsent) => this.lookContext(scope, action, unsent ? "nothing was spent or sent" : undefined),
-			save: async (arrivals) => {
-				await this.saveArrivals(scope, action, context, arrivals);
+			save: async (arrivals, sent) => {
+				const landed = arrivals.flatMap((a) => a.nodes.map((n) => `#${n.number}`)).join(", ");
+				const where = sent?.to === "holding" ? "to holding" : `back as ${landed}`;
+				const did = sent ? `issue #${sent.record.originalNumber} was transferred ${where}` : "";
+				await this.saveArrivals(scope, action, context, arrivals, { did });
 			}
 		};
 	}
