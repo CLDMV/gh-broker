@@ -2383,7 +2383,7 @@ export class ScrubService implements ScrubVerbs {
 						// Round-6 H2: only the LIVE chain with this old id — a retired chain
 						// sharing it (the retire-then-continue case) is history.
 						chains: scrub2.chains.map((c) =>
-							this.isLiveChain(c) && c.oldId === identity.id
+							!chainOver(c) && c.oldId === identity.id
 								? {
 										...c,
 										npmProvenance: kind === "delete" ? provenance : c.npmProvenance,
@@ -2533,7 +2533,7 @@ export class ScrubService implements ScrubVerbs {
 		// Round-3 nit: a scrub with a PC-halted chain cannot approve a batch (the approve
 		// refuses before the spend), so the reserve refuses too — a user is never shown a
 		// batch they cannot approve.
-		const pcHalted = (existingScrub?.chains ?? []).find((c) => this.isLiveChain(c) && this.hasPcHalt(c));
+		const pcHalted = (existingScrub?.chains ?? []).find((c) => !chainOver(c) && this.hasPcHalt(c));
 		const pcHalt = pcHalted ? this.pcHaltOf(pcHalted) : undefined;
 		if (pcHalted && pcHalt)
 			throw new ScrubRefusal(
@@ -2795,7 +2795,7 @@ export class ScrubService implements ScrubVerbs {
 				const scrub2 = state.scrubs[scrubId];
 				if (!scrub2) return;
 				const chains = scrub2.chains.map((c) => {
-					if (!this.isLiveChain(c)) return c;
+					if (chainOver(c)) return c;
 					const found = ownerTypes.find((o) => o.oldId === c.oldId && o.nonce === c.nonce);
 					return found && c.ownerType === undefined ? { ...c, ownerType: found.ownerType } : c;
 				});
@@ -3025,7 +3025,7 @@ export class ScrubService implements ScrubVerbs {
 		// per-item loop above already refused the item's own halted chains (any reason);
 		// this scrub-wide check catches the unrelated ones, before the spend.
 		const scrubChains = pre.state.scrubs[r.scrubId]?.chains ?? [];
-		const pcHalted = scrubChains.find((c) => this.isLiveChain(c) && this.hasPcHalt(c));
+		const pcHalted = scrubChains.find((c) => !chainOver(c) && this.hasPcHalt(c));
 		const pcHalt = pcHalted ? this.pcHaltOf(pcHalted) : undefined;
 		if (pcHalted && pcHalt)
 			return refuse(
@@ -3061,7 +3061,7 @@ export class ScrubService implements ScrubVerbs {
 						// business: an unrelated batch-refused halt does not block this batch.
 						const itemChains = new Set(r2.items.map((item) => item.id));
 						for (const c of existing?.chains ?? []) {
-							if (!this.isLiveChain(c)) continue;
+							if (chainOver(c)) continue;
 							const own = itemChains.has(c.oldId) || r2.items.some((item) => item.name.toLowerCase() === c.oldName.toLowerCase());
 							if (own && this.isHalted(c)) refuseHere(`the chain at ${c.oldName} is halted: ${this.haltReason(c)} — nothing is approved`);
 							if (own && this.createUnprovenWindow(c))
@@ -3342,7 +3342,7 @@ export class ScrubService implements ScrubVerbs {
 		const foreignChain = Object.values(pre.state.scrubs)
 			.filter((s) => s.scrubId !== grant.scrubId)
 			.flatMap((s) => s.chains)
-			.find((c) => this.isLiveChain(c) && (c.oldId === item.id || c.oldName.toLowerCase() === item.name.toLowerCase()));
+			.find((c) => !chainOver(c) && (c.oldId === item.id || c.oldName.toLowerCase() === item.name.toLowerCase()));
 		// Another action on this repo leaves the item ready: looked at here, before any read,
 		// before either halt below is saved, and again in the compare-and-set.
 		const heldId = chain?.oldId ?? item.id;
@@ -3401,7 +3401,7 @@ export class ScrubService implements ScrubVerbs {
 							...scrubs,
 							[grant.scrubId]: {
 								...rec,
-								chains: rec.chains.map((c) => (this.isLiveChain(c) && c.oldId === heldId ? this.applyHalt(c, halt) : c))
+								chains: rec.chains.map((c) => (!chainOver(c) && c.oldId === heldId ? this.applyHalt(c, halt) : c))
 							}
 						};
 					grants = grants.map((g) => ({
@@ -3457,7 +3457,7 @@ export class ScrubService implements ScrubVerbs {
 							...scrubs,
 							[grant.scrubId]: {
 								...rec,
-								chains: rec.chains.map((c) => (this.isLiveChain(c) && c.oldId === heldId ? this.applyHalt(c, halt) : c))
+								chains: rec.chains.map((c) => (!chainOver(c) && c.oldId === heldId ? this.applyHalt(c, halt) : c))
 							}
 						};
 				}
@@ -3493,7 +3493,7 @@ export class ScrubService implements ScrubVerbs {
 			// scrub's own.
 			const anyChain = Object.values(pre.state.scrubs)
 				.flatMap((s) => s.chains)
-				.find((c) => this.isLiveChain(c) && (c.oldId === item.id || c.oldName.toLowerCase() === item.name.toLowerCase()));
+				.find((c) => !chainOver(c) && (c.oldId === item.id || c.oldName.toLowerCase() === item.name.toLowerCase()));
 			if (anyChain) return await bucket4(`${item.name} already has an unfinished scrub chain — one unfinished chain per repo`);
 			// §3c: a first open for another scrub is refused while the repo is a ready item
 			// in any live grant of a different scrub.
@@ -3863,7 +3863,7 @@ export class ScrubService implements ScrubVerbs {
 					[grant.scrubId]: {
 						...scrub,
 						chains: scrub.chains.map((c) =>
-							this.isLiveChain(c) && c.oldId === item.id
+							!chainOver(c) && c.oldId === item.id
 								? {
 										...c,
 										...(recorded ? { snapshot: recorded } : {}),
@@ -4029,7 +4029,7 @@ export class ScrubService implements ScrubVerbs {
 						[a.start.scrub.scrubId]: {
 							...scrub2,
 							chains: scrub2.chains.map((c) =>
-								this.isLiveChain(c) && c.oldId === chain2.oldId
+								!chainOver(c) && c.oldId === chain2.oldId
 									? {
 											...c,
 											delete: { attempted, confirmed: c.delete.confirmed, retries },
@@ -4143,7 +4143,7 @@ export class ScrubService implements ScrubVerbs {
 						[a.start.scrub.scrubId]: {
 							...scrub2,
 							chains: scrub2.chains.map((c) =>
-								this.isLiveChain(c) && c.oldId === chain2.oldId
+								!chainOver(c) && c.oldId === chain2.oldId
 									? afterConfirm(
 											{
 												...c,
@@ -4239,7 +4239,7 @@ export class ScrubService implements ScrubVerbs {
 					[grant.scrubId]: {
 						...scrub,
 						chains: scrub.chains.map((c) =>
-							this.isLiveChain(c) && c.oldId === chain.oldId
+							!chainOver(c) && c.oldId === chain.oldId
 								? { ...c, npmAck: { acknowledgedAt: iso(this.now()), packages: item.packages ?? [] } }
 								: c
 						)
@@ -5050,7 +5050,7 @@ export class ScrubService implements ScrubVerbs {
 	/** The chain lookup for the consuming actions: only an UNFINISHED chain qualifies — a
 	 * finished or aborted chain never blocks a second cycle on the same repo (design #291 §3). */
 	private findUnfinishedChain(chains: ChainRecord[], match: (c: ChainRecord) => boolean): ChainRecord | undefined {
-		return chains.find((c) => this.isLiveChain(c) && match(c));
+		return chains.find((c) => !chainOver(c) && match(c));
 	}
 
 	/** The environments of the repo's live chain that will wait for the recreated repo to be public, for the delete's
@@ -5124,10 +5124,6 @@ export class ScrubService implements ScrubVerbs {
 	/** Whether `chain` is still live (round-5 H1): a retired or finished chain is history —
 	 * its record is the only memory of its issues, and a second cycle's chain can share its
 	 * old id, so every lookup and write that means "this chain" must never touch it. */
-	private isLiveChain(c: ChainRecord): boolean {
-		return c.phase !== "finished" && c.phase !== "aborted";
-	}
-
 	/**
 	 * The live-grant refusal for a §3b reserve (§3c): a repo that is a `ready` item in a
 	 * live grant of one scrub for this step cannot get a per-step reservation for the same
@@ -5933,7 +5929,7 @@ export class ScrubService implements ScrubVerbs {
 	private takenOverDeletes(state: ScrubState, oldId: number, oldName: string): Partial<Pick<ChainRecord, "deleteSent" | "deleteCleared">> {
 		const ended = Object.values(state.scrubs)
 			.flatMap((sc) => sc.chains)
-			.filter((c) => !this.isLiveChain(c) && (c.oldId === oldId || c.oldName.toLowerCase() === oldName.toLowerCase()))
+			.filter((c) => chainOver(c) && (c.oldId === oldId || c.oldName.toLowerCase() === oldName.toLowerCase()))
 			.filter((c) => deleteWentUnanswered(c));
 		if (ended.length === 0) return {};
 		const open = ended.flatMap((c) => openDeletes(c, this.now())?.sent ?? []).sort();
@@ -6014,7 +6010,7 @@ export class ScrubService implements ScrubVerbs {
 			...state,
 			scrubs: {
 				...state.scrubs,
-				[scrubId]: { ...scrub, chains: scrub.chains.map((c) => (this.isLiveChain(c) && c.oldId === chain.oldId ? chain : c)) }
+				[scrubId]: { ...scrub, chains: scrub.chains.map((c) => (!chainOver(c) && c.oldId === chain.oldId ? chain : c)) }
 			}
 		});
 	}
@@ -6205,7 +6201,7 @@ export class ScrubService implements ScrubVerbs {
 						[section1.record.scrubId]: {
 							...scrub,
 							chains: scrub.chains.map((c) =>
-								this.isLiveChain(c) && c.oldId === section1.chain.oldId
+								!chainOver(c) && c.oldId === section1.chain.oldId
 									? {
 											...c,
 											sessions,
@@ -7520,7 +7516,7 @@ export class ScrubService implements ScrubVerbs {
 			if (!stillThere) {
 				// Round-DC: the name 404s, but the NAME is not proof — the confirm needs the
 				// old id absent from the owner's complete repo list.
-				const chainForType = scrub.chains.find((c) => this.isLiveChain(c) && c.oldId === r.repoId);
+				const chainForType = scrub.chains.find((c) => !chainOver(c) && c.oldId === r.repoId);
 				const listed = await this.ownerListHas(r.owner, r.repoId, chainForType?.ownerType);
 				const retrySpent = (chainForType?.delete.retries ?? 0) >= 1;
 				if (!(listed.complete && !listed.present))
@@ -7752,7 +7748,7 @@ export class ScrubService implements ScrubVerbs {
 							[scrub.scrubId]: {
 								...scrub2,
 								chains: scrub2.chains.map((c) =>
-									this.isLiveChain(c) && c.oldId === chain.oldId
+									!chainOver(c) && c.oldId === chain.oldId
 										? { ...c, npmAck: { acknowledgedAt: iso(this.now()), packages: [...ackReservation.packages] } }
 										: c
 								)
