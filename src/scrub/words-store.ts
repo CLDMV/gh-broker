@@ -13,9 +13,9 @@
  */
 
 /**
- * The file a scrub's word list is in (#536): `words/` beside the state file, 0700, each list 0600 under an id of its
- * own and never changed. The state holds the id, the count and a fingerprint, never a word, and no error or log line
- * here holds one. A list no unfinished chain names is removed.
+ * The files of a scrub's word list and of what a search for it found (#536): `words/` beside the state file, 0700,
+ * each file 0600 under an id of its own and never changed. The state holds ids, counts and fingerprints, never a word,
+ * and no error or log line here holds one. A file no unfinished chain names is removed.
  */
 
 import { createHash, createHmac, randomBytes } from "node:crypto";
@@ -26,7 +26,7 @@ import { writeFileAtomic } from "../write-all.ts";
 import { errnoCode } from "./narrow.ts";
 import { chainOver, sameChain, withoutDeleteApprovals } from "./reservations.ts";
 import type { ScrubStore } from "./store.ts";
-import type { ChainRecord, ChainWords, ScrubState, WordsRef } from "./types.ts";
+import type { ChainRecord, ChainWords, ReportRef, ScrubState, WordsRef } from "./types.ts";
 import { ownDeleteSent } from "./unanswered.ts";
 
 /** The list as it was sent; `reason` says why there is nothing to search for. */
@@ -37,6 +37,21 @@ export const scrubKey = (scrubId: string): string => createHash("sha256").update
 
 const folder = (statePath: string): string => join(dirname(statePath), "words");
 const fileName = (scrubId: string, oldId: number, id: string): string => `${scrubKey(scrubId)}-${oldId}-${id}.json`;
+
+/** Writes one of the store's files. Call it under the state's lock, before the state names the file. */
+function writeOwn(statePath: string, name: string, value: unknown): void {
+	const dir = folder(statePath);
+	mkdirSync(dir, { recursive: true, mode: 0o700 });
+	writeFileAtomic(join(dir, name), `${JSON.stringify(value)}\n`, {}, { syncDir: "must" });
+}
+
+/** `state` with these words on the chain. */
+function withWords(state: ScrubState, scrubId: string, chain: ChainRecord, words: ChainWords): ScrubState {
+	const scrub = state.scrubs[scrubId];
+	if (!scrub) throw new Error("the chain of this word list is not on record");
+	const chains = scrub.chains.map((c) => (c.oldId === chain.oldId && c.nonce === chain.nonce ? { ...c, words } : c));
+	return { ...state, scrubs: { ...state.scrubs, [scrubId]: { ...scrub, chains } } };
+}
 
 /** The fingerprint of a list, keyed with the chain's nonce: the same words in any order give the same one. The reason of
  * an empty list is part of it, since the approval prints it. */
@@ -86,7 +101,9 @@ export function dropUnusedWords(statePath: string, state: ScrubState): void {
 				scrub.chains.flatMap((chain) =>
 					chainOver(chain)
 						? []
-						: [chain.words, chain.words?.proposed].flatMap((ref) => (ref ? [fileName(scrub.scrubId, chain.oldId, ref.id)] : []))
+						: [chain.words, chain.words?.proposed, chain.words?.report].flatMap((ref) =>
+								ref ? [fileName(scrub.scrubId, chain.oldId, ref.id)] : []
+							)
 				)
 			)
 		);
@@ -131,14 +148,8 @@ export function takeWords(
 	const current = savedList(store.path, scrubId, chain);
 	/** The chain with these words; `list` is written under the same lock, before the state names it. */
 	const save = (from: ScrubState, words: ChainWords, list?: { id: string }): ChainWords => {
-		const chains = (from.scrubs[scrubId] ?? scrub).chains.map((c) =>
-			c.oldId === chain.oldId && c.nonce === chain.nonce ? { ...c, words } : c
-		);
-		store.write({ ...from, scrubs: { ...from.scrubs, [scrubId]: { ...scrub, chains } } }, undefined, () => {
-			if (!list) return;
-			const dir = folder(store.path);
-			mkdirSync(dir, { recursive: true, mode: 0o700 });
-			writeFileAtomic(join(dir, fileName(scrubId, chain.oldId, list.id)), `${JSON.stringify(sent)}\n`, {}, { syncDir: "must" });
+		store.write(withWords(from, scrubId, chain, words), undefined, () => {
+			if (list) writeOwn(store.path, fileName(scrubId, chain.oldId, list.id), sent);
 		});
 		return words;
 	};
@@ -170,4 +181,34 @@ export function takeWords(
 			? withoutDeleteApprovals(state, chain, now, cooldownUntilMs, "the word list of the scrub was changed")
 			: state;
 	return save(voided, { ...ref, approved: null, print: null }, ref);
+}
+
+/**
+ * Saves a search's report for a chain's list and says what the chain holds now. A second report with the same `match`
+ * doesn't take the place of one that names more, so a search that missed something can't hide what an earlier one
+ * found. Call it inside the store's section.
+ */
+export function keepReport(
+	store: ScrubStore,
+	state: ScrubState,
+	scrubId: string,
+	chain: ChainRecord & { words: ChainWords },
+	{ file, places, match, now }: { file: unknown; places: number; match: string; now: number }
+): ReportRef {
+	const old = chain.words.report;
+	const there = listIfThere(folder(store.path), (d) => readdirSync(d));
+	const earlier = old && old.match === match && there.includes(fileName(scrubId, chain.oldId, old.id)) ? old : undefined;
+	const at = new Date(now).toISOString();
+	const kept = earlier && earlier.places > places ? { ...earlier, at, later: places } : undefined;
+	const report = kept ?? {
+		id: randomBytes(16).toString("hex"),
+		at,
+		places,
+		match,
+		...(earlier ? { earlier: earlier.places } : {})
+	};
+	store.write(withWords(state, scrubId, chain, { ...chain.words, report }), undefined, () => {
+		if (!kept) writeOwn(store.path, fileName(scrubId, chain.oldId, report.id), file);
+	});
+	return report;
 }

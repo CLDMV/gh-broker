@@ -73,6 +73,7 @@ import {
 	type RestoreFailure,
 	type ChainSnapshot,
 	type DestructionSet,
+	type WordsRef,
 	type ScrubRecord,
 	type Said,
 	type ScrubReservation,
@@ -181,6 +182,7 @@ import {
 	retakeWay
 } from "./stops.ts";
 import {
+	digestOf,
 	changedNames,
 	approvedChange,
 	approvedItem,
@@ -254,7 +256,9 @@ import {
 	type Paused
 } from "./search.ts";
 import { wordFaults } from "./words.ts";
-import { savedList, takeWords, wordsInForce, type WordsFile } from "./words-store.ts";
+import { keepReport, savedList, takeWords, wordsInForce, type WordsFile } from "./words-store.ts";
+import { refsDigest, rulesDigest } from "./git-search.ts";
+import { readReport, wikiVerdict } from "./report.ts";
 
 /** The issues one `abort` call goes past before it stops. */
 const ABORT_SKIPS = 10;
@@ -1232,6 +1236,10 @@ export class ScrubService implements ScrubVerbs {
 				return this.sessionOpen(rawArgs, caller);
 			case "settings_snapshot":
 				return this.guarded(action, caller, () => this.settingsSnapshot(rawArgs, caller));
+			case "search_words":
+				return this.searchWords(rawArgs, caller);
+			case "search_report":
+				return this.guarded(action, caller, () => this.searchReport(rawArgs, caller));
 			case "holding_labels":
 				return this.guarded(action, caller, () => this.holdingLabels(rawArgs, caller));
 			case "issue_transfer_out":
@@ -10547,6 +10555,113 @@ export class ScrubService implements ScrubVerbs {
 		};
 	}
 
+	/** The chain's list as it may be searched for, or the refusal; `next` says what to do once it is approved. */
+	private listInForce(
+		chain: ChainRecord,
+		scrubId: string,
+		next: string,
+		refused: (why: string) => ScrubRefusal
+	): { ref: WordsRef; file: WordsFile } {
+		if (!chain.words) throw refused('no word list was sent yet: call issue_search with "words"');
+		const ref = wordsInForce(chain);
+		if (!ref)
+			throw refused(
+				`the list isn't approved yet, so nothing is searched with it (what was sent is saved): reserve a continuation and open it with session_open and a code, which approves the list, then ${next}`
+			);
+		const file = savedList(this.store.path, scrubId, chain);
+		if (!file) throw refused("the saved word list of this repo is gone or damaged: send it again");
+		return { ref, file };
+	}
+
+	/**
+	 * What both actions of `gh-broker search` ask first: a live session, the scrub token, the phase, the chain's own
+	 * repo, and that the repo there is the recreated one. The command has a connection of its own.
+	 */
+	private async searchScope(action: "search_words" | "search_report", rawArgs: Record<string, unknown>, caller: Caller) {
+		const token = str(rawArgs.scrubToken);
+		const repo = str(rawArgs.repo);
+		if (!token || !repo) throw new ScrubRefusal(`scrub ${action} needs "scrubToken" and "repo"`, { scrub: { action } });
+		const scope = this.resolveActionScope(caller, action);
+		const { scrubId } = scope.scrub;
+		const context: ScrubAudit = { action, scrubId, chain: scope.chain.oldName, target: scope.chain.oldName };
+		this.requireToken(scope, hashToken(token), context);
+		this.requirePhase(action, scope.chain, context);
+		const refused = (why: string): ScrubRefusal => new ScrubRefusal(why, { scrub: context });
+		if (repo.toLowerCase() !== scope.chain.oldName.toLowerCase())
+			throw refused(`the repo given is not the one this chain is about (${scope.chain.oldName}). Nothing was run.`);
+		const { private: isPrivate, hasWiki } = await this.requireNewIdentity(scope, action, context);
+		if (isPrivate === undefined || hasWiki === undefined)
+			throw refused(`GitHub didn't say whether ${scope.chain.oldName} is private and has its wiki on. Nothing was run.`);
+		const current = (): ChainRecord =>
+			this.resolveStartedScope(this.mustRead(), caller, action, scope, "Nothing was changed on GitHub by this call.").chain;
+		return { scrubId, context, refused, current, repo: { private: isPrivate, hasWiki } };
+	}
+
+	/** `search_words` (#536): the approved list, for the command alone. The words go into this answer and nowhere else. */
+	private async searchWords(rawArgs: Record<string, unknown>, caller: Caller): Promise<ScrubCallOutcome> {
+		const { scrubId, context, refused, current, repo } = await this.searchScope("search_words", rawArgs, caller);
+		const { ref, file } = this.listInForce(current(), scrubId, "run gh-broker search again", refused);
+		return {
+			result: { list: ref.id, words: file.words, private: repo.private, wiki: repo.hasWiki },
+			audit: { ...context, list: ref.id }
+		};
+	}
+
+	/**
+	 * `search_report` (#536): what the command found in a fresh clone, saved with the chain once the list, the search's
+	 * rules and the refs of the repo and its wiki are those the broker has and reads itself.
+	 */
+	private async searchReport(rawArgs: Record<string, unknown>, caller: Caller): Promise<ScrubCallOutcome> {
+		const sent = rawArgs.report;
+		const { scrubId, context, refused, current, repo } = await this.searchScope("search_report", rawArgs, caller);
+		const chain = current();
+		const { ref, file } = this.listInForce(chain, scrubId, "run gh-broker search again", refused);
+		const read = readReport(sent, { id: ref.id, words: file.words });
+		if ("field" in read) throw refused(`the report's "${read.field}" isn't in the form this broker takes. Nothing was saved.`);
+		const { report } = read;
+		const otherList = "the report was made with another word list: run gh-broker search again. Nothing was saved.";
+		if (report.list !== ref.id) throw refused(otherList);
+		if (report.rules !== rulesDigest())
+			throw refused(
+				"the report was made by another version of the search than this broker has. Run the command of the broker's own version. Nothing was saved."
+			);
+		const listed = await readNow((signal) => givenUp.run(signal, () => this.gh.allRefs(chain.oldName)), 10_000);
+		if ("unread" in listed)
+			throw refused(
+				"GitHub's list of refs isn't complete (or didn't come in time), so nobody can say that nothing changed. Nothing was saved."
+			);
+		if (refsDigest(listed.read) !== report.refs)
+			throw refused(
+				"the repo's branches, tags or pull requests are not as the report has them: run gh-broker search again. Nothing was saved."
+			);
+		const wiki = await wikiVerdict(report.wiki, () => this.gh.wikiRefs(chain.oldName), repo);
+		if (!wiki) throw refused("the wiki is not as the report has it: run gh-broker search again. Nothing was saved.");
+		const searchedWiki = typeof report.wiki === "object" ? report.wiki : null;
+		const places = Math.min(report.places + (searchedWiki?.places ?? 0), Number.MAX_SAFE_INTEGER);
+		const match = digestOf([ref.id, report.refs, wiki.verdict, searchedWiki?.refs ?? null]);
+		const held = await this.store.run(() => {
+			const { words, ...rest } = current();
+			if (words?.id !== ref.id) throw refused(otherList);
+			return keepReport(
+				this.store,
+				this.mustRead(),
+				scrubId,
+				{ ...rest, words },
+				{
+					file: { list: ref.id, report, refs: listed.read, wiki: wiki.verdict, hasWiki: repo.hasWiki },
+					places,
+					match,
+					now: this.effectiveNow(this.mustRead())
+				}
+			);
+		});
+		const inWiki = wiki.verdict === "same" && searchedWiki ? ` and ${searchedWiki.places} in the wiki` : "";
+		let text = `The report is saved: ${report.places} places in the repo${inWiki}. The refs are those GitHub has now.`;
+		if (wiki.verdict === "unread" && report.wiki !== "unread") text += " The wiki couldn't be read by the broker, so it counts as unread.";
+		if (held.places > places) text += ` An earlier report of the same state named ${held.places} places, so that one counts.`;
+		return { result: { text }, audit: context };
+	}
+
 	/**
 	 * `issue_search` (#536): take the word list if the call brings one, then read issues and save what each holds, for
 	 * about a minute. It writes nothing on GitHub and spends nothing. The answer names issues and positions, never a word.
@@ -10577,14 +10692,7 @@ export class ScrubService implements ScrubVerbs {
 			}
 			return current();
 		});
-		if (!chain.words) throw refused('no word list was sent yet: call issue_search with "words"');
-		const ref = wordsInForce(chain);
-		if (!ref)
-			throw refused(
-				"the list isn't approved yet, so nothing is searched with it (what was sent is saved): reserve a continuation and open it with session_open and a code, which approves the list, then call issue_search again"
-			);
-		const file = savedList(this.store.path, scrubId, chain);
-		if (!file) throw refused("the saved word list of this repo is gone or damaged: send it again");
+		const { ref, file } = this.listInForce(chain, scrubId, "call issue_search again", refused);
 		if (file.words.length === 0) return { result: { text: "the word list is empty: there is nothing to search for" }, audit: context };
 
 		// GitHub answers "not found" for everything in a repo the token can't see, which would be saved as findings.

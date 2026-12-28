@@ -24,6 +24,7 @@
 import type { ToolInputSchema } from "../../manifest.ts";
 import {
 	advertisedProperties,
+	anyObject,
 	anyValue,
 	budgetsOf,
 	code,
@@ -340,6 +341,19 @@ export const SCRUB_LIST: readonly ScrubEntry[] = [
 			reason: optional(text('why there is nothing to search for; only with an empty "words" list')),
 			scrubToken
 		}
+	},
+	{
+		action: "search_words",
+		budget: null,
+		description:
+			"For the command gh-broker search only: run that, don't call this yourself. The answer holds the listed words, and a call of your own puts them in your transcript.",
+		args: { repo: repoFullName(), scrubToken }
+	},
+	{
+		action: "search_report",
+		budget: null,
+		description: "For the command gh-broker search only, which sends what it found in a fresh clone. Don't write a report by hand.",
+		args: { repo: repoFullName(), report: anyObject(), scrubToken }
 	},
 	{
 		action: "repo_create",

@@ -154,6 +154,7 @@ async function main(): Promise<void> {
 					// not wedge the store mutex other sessions' ops queue behind.
 					github: scrubGithub(() => scrubOctokit(scrubBlock), scrubBlock.holdingRepo, {
 						timeoutMs: requestTimeout,
+						wiki: { token: () => secrets.resolve(scrubBlock.credential) },
 						// Packages are read with the owner's image upload token, or with scrub's own where one is configured.
 						packages: packagesReader({
 							credential: (owner) => {

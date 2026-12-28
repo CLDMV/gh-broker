@@ -301,10 +301,14 @@ export interface WordsRef {
 	at: string;
 }
 
+/** The saved report of a search (#536): the id of its file, the places it names, and `match`, the digest of what it was
+ * held against. `earlier` and `later` are the places of a second report of the same state. */
+export type ReportRef = { id: string; at: string; places: number; match: string; earlier?: number; later?: number };
+
 /** A chain's word list. The words are in a file of their own; the state never holds one. `approved` is the time of the
  * last approval and `print` the fingerprint of the approved words. `proposed` is a longer or other list sent after a
  * delete, not approved yet. */
-export type ChainWords = WordsRef & { approved: string | null; print: string | null; proposed?: WordsRef };
+export type ChainWords = WordsRef & { approved: string | null; print: string | null; proposed?: WordsRef; report?: ReportRef };
 
 /** Where an issue was when it was searched: the old repo, holding or the recreated one. */
 export type SearchIn = "old" | "holding" | "new";
@@ -766,7 +770,7 @@ const isStampable = (
  * or the file is corrupt (fail closed). */
 const isCreateAttempts = (v: unknown): v is Array<{ at: string; nonce: string }> =>
 	Array.isArray(v) && v.every((a) => isObject(a) && isIso(a.at) && typeof a.nonce === "string" && a.nonce !== "");
-const isCount = (v: unknown): v is number => typeof v === "number" && Number.isSafeInteger(v) && v >= 0;
+export const isCount = (v: unknown): v is number => typeof v === "number" && Number.isSafeInteger(v) && v >= 0;
 const isLost = (v: unknown): v is LostIssue =>
 	isObject(v) &&
 	isCount(v.number) &&
@@ -778,7 +782,7 @@ const isConfirmed = (v: unknown): v is ConfirmedIssue => isObject(v) && isLost(v
 const isStringList = (v: unknown): v is string[] => Array.isArray(v) && v.every((s) => typeof s === "string");
 
 const isStranded = (v: unknown): v is NonNullable<ChainRecord["stranded"]> => isObject(v) && isIso(v.at) && isCount(v.count);
-const isObject = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null && !Array.isArray(v);
+export const isObject = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null && !Array.isArray(v);
 
 const isNameSource = (v: unknown): v is NameSource => {
 	if (!isObject(v)) return false;
@@ -958,6 +962,16 @@ const keyName = (key: string): string => (/^[A-Za-z0-9_.-]{1,36}$/.test(key) ? k
 /** A word list's reference; the id goes into a file name, so only its own form is taken. */
 const isWordsRef = (v: unknown): v is WordsRef =>
 	isObject(v) && typeof v.id === "string" && /^[0-9a-f]{32}$/.test(v.id) && isCount(v.count) && isIso(v.at);
+const isReportRef = (v: unknown): v is ReportRef =>
+	isObject(v) &&
+	typeof v.id === "string" &&
+	/^[0-9a-f]{32}$/.test(v.id) &&
+	isIso(v.at) &&
+	isCount(v.places) &&
+	typeof v.match === "string" &&
+	/^[0-9a-f]{64}$/.test(v.match) &&
+	(v.earlier === undefined || isCount(v.earlier)) &&
+	(v.later === undefined || isCount(v.later));
 const isSearchCounts = (v: unknown): v is SearchCounts => isObject(v) && isCount(v.comments) && isCount(v.versions) && isCount(v.renames);
 const isSearchMark = (v: unknown): v is SearchMark & Record<string, unknown> =>
 	isObject(v) &&
@@ -986,7 +1000,8 @@ const isChainWords = (v: unknown): v is ChainWords =>
 	"print" in v &&
 	(v.approved === null ? v.print === null : isIso(v.approved) && typeof v.print === "string") &&
 	// A proposal stands only beside an approved list.
-	(!("proposed" in v) || (v.approved !== null && isWordsRef(v.proposed)));
+	(!("proposed" in v) || (v.approved !== null && isWordsRef(v.proposed))) &&
+	(!("report" in v) || (v.approved !== null && isReportRef(v.report)));
 
 const isBoolean = (v: unknown): v is boolean => typeof v === "boolean";
 const isOwnerType = (v: unknown): v is NonNullable<ChainRecord["ownerType"]> => v === "User" || v === "Organization";

@@ -144,6 +144,8 @@ export interface ScrubAudit {
 	chain?: string;
 	session?: string;
 	target?: string;
+	/** The word list handed out (#536). */
+	list?: string;
 }
 
 /** What a handled scrub call gives the Router: the tool result, and its audit context. */

@@ -233,6 +233,12 @@ export const anyValue = (description?: string): Arg => ({
 	is: (v): v is unknown => v !== undefined && v !== null
 });
 
+export const anyObject = (description?: string): Arg<Record<string, unknown>> => ({
+	schema: shown({ type: "object" }, description),
+	expected: "an object",
+	is: isRecord
+});
+
 export const optional = <T>(arg: Arg<T>): Arg<T> => ({ ...arg, optional: true });
 
 /** What one value of the choosing argument takes beyond what every call of the action takes. */

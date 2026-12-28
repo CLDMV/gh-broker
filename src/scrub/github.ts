@@ -54,6 +54,8 @@ import { refsAnswer, savedSettings, settingReads, type Answer, type SettingWrite
 import { readSnapshot, issueRows, pullsIn, type PullState, type SnapshotRead } from "../core/verbs/scrub/snapshot.ts";
 import { holdingIssueCount, readHoldingMarker, writeHoldingMarker, type HoldingMarker } from "../core/verbs/scrub/holding-lock.ts";
 import type { LockReason } from "../core/verbs/scrub/lock-reason.ts";
+import { readRefs, type Ref } from "../core/verbs/scrub/refs.ts";
+import { readWikiRefs, type WikiAccess, type WikiRefs } from "./wiki.ts";
 import { issueHistories, type IssueHistories } from "./history.ts";
 import { lockIn } from "./lock-read.ts";
 import { maxDiscussionNumber, maxIssueNumber } from "../core/verbs/scrub/max-number.ts";
@@ -129,6 +131,10 @@ export interface ScrubGithub extends SettingWriter {
 	readSnapshot(fullName: string, repoId: number, opts?: { light?: boolean }): Promise<SnapshotRead>;
 	/** The settings as {@link readSnapshot} saves them, read now. */
 	readSettings(fullName: string): Promise<Record<string, Answer>>;
+	/** Every ref GitHub lists, or a throw. */
+	allRefs(fullName: string): Promise<Ref[]>;
+	/** The refs of the repo's wiki, read from git's own address. */
+	wikiRefs(fullName: string): Promise<WikiRefs>;
 	/** The names of the branches and tags alone. */
 	readRefs(fullName: string): Promise<Answer>;
 	/** The issue count over EVERY issue (open and closed — a scrub that leaves closed
@@ -491,7 +497,7 @@ export const givenUp = new AsyncLocalStorage<AbortSignal>();
 export function scrubGithub(
 	source: () => Octokit,
 	holdingRepo: string,
-	opts: { timeoutMs?: number; packages?: PackagesReader } = {}
+	opts: { timeoutMs?: number; packages?: PackagesReader; wiki?: WikiAccess } = {}
 ): ScrubGithub {
 	const split = (fullName: string): { owner: string; repo: string } => {
 		const parsed = splitFullName(fullName);
@@ -538,6 +544,11 @@ export function scrubGithub(
 			return opts?.light ? read : { ...read, settings: await readSettingsOf(fullName) };
 		},
 		readSettings: readSettingsOf,
+		allRefs: (fullName) => {
+			const at = split(fullName);
+			return readRefs(at, settingReads(octokit(), at, signal()));
+		},
+		wikiRefs: async (fullName) => (opts.wiki ? readWikiRefs(split(fullName), opts.wiki) : "unread"),
 		readRefs: (fullName) => {
 			const at = split(fullName);
 			return refsAnswer(at, settingReads(octokit(), at, signal()));

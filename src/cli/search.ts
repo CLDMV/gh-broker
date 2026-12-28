@@ -28,7 +28,7 @@ import { parseArgs } from "node:util";
 import { isRepoFullName } from "../core/verbs/scrub/names.ts";
 import { isRecord } from "../core/verbs/scrub/rest.ts";
 import { escapeText } from "../escape-text.ts";
-import { printable, rulesDigest, runGit, searchClone, type Found, type Searched } from "../scrub/git-search.ts";
+import { goneWiki, printable, rulesDigest, runGit, searchClone, type Found, type Searched } from "../scrub/git-search.ts";
 import type { WordList } from "../scrub/words.ts";
 import { agentGroup, DEFAULT_AGENTS_DIR, socketPath } from "./agents.ts";
 import { rpcOver } from "./smoke.ts";
@@ -262,8 +262,7 @@ async function search(
 		return { repo: code, wiki: await clone(".wiki.git", "wiki", "wiki, ", NOT_THERE) };
 	} catch (err) {
 		signal.throwIfAborted();
-		// A switched-off wiki of a private repo may answer "not there" and still be there.
-		if (isRecord(err) && err.absent === true) return { repo: code, wiki: list.private && !list.wiki ? "unsure" : null };
+		if (isRecord(err) && err.absent === true) return { repo: code, wiki: goneWiki(list.private, list.wiki) };
 		out.log(`The wiki wasn't read: ${printable(list, err instanceof Error ? err.message : "it failed")}`);
 		return { repo: code, wiki: "unread" };
 	}

@@ -45,6 +45,8 @@ export interface RepoIdentity {
 	private?: boolean;
 	/** Only when GitHub says so. */
 	fork?: boolean;
+	/** `has_wiki`, only when GitHub says so. */
+	hasWiki?: boolean;
 }
 
 /** What a reserve read beyond the identity, and what the call and the chain's open already cover. */
@@ -123,7 +125,8 @@ export async function repoIdentity(
 			...(ownerType === "User" || ownerType === "Organization" ? { ownerType } : {}),
 			...(typeof hasIssues === "boolean" ? { hasIssues } : {}),
 			...(typeof res.data.private === "boolean" ? { private: res.data.private } : {}),
-			...(typeof res.data.fork === "boolean" ? { fork: res.data.fork } : {})
+			...(typeof res.data.fork === "boolean" ? { fork: res.data.fork } : {}),
+			...(typeof res.data.has_wiki === "boolean" ? { hasWiki: res.data.has_wiki } : {})
 		};
 	} catch (err) {
 		if (errStatus(err) === 404) return undefined;

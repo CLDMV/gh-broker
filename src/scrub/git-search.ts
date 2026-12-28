@@ -52,7 +52,7 @@ const MOST_NAME = 500;
 /** How much of git's error text is read, and how much of it, masked, is told. */
 const MOST_ERROR_KEPT = 65_536;
 const MOST_ERROR = 4000;
-const OID = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
+export const OID = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
 /** Variables that would point git somewhere else, or change what it reads. The `GIT_CONFIG_*` ones stay: they are one
  * way the user hands git its access. */
 const NOT_INHERITED = [
@@ -65,6 +65,10 @@ const NOT_INHERITED = [
 	"GIT_OBJECT_DIRECTORY",
 	"GIT_ALTERNATE_OBJECT_DIRECTORIES"
 ];
+/** One digest of a repo's refs, for the command's clone and for GitHub's own list. */
+export const refsDigest = (list: readonly Ref[]): string => digestOf(refsOf(list));
+/** What a wiki that answers "not there" counts as: a switched-off wiki of a private repo may still be there. */
+export const goneWiki = (isPrivate: boolean, on: boolean): "unsure" | null => (isPrivate && !on ? "unsure" : null);
 /** git's traces write ref names and addresses into files. */
 const TRACE = "GIT_TRACE";
 
@@ -517,6 +521,6 @@ export async function searchClone({
 		unread,
 		found,
 		places,
-		refs: digestOf(counting)
+		refs: refsDigest(refs)
 	};
 }
