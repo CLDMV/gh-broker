@@ -279,7 +279,10 @@ const kinds = (over: Record<string, unknown> = {}): Record<string, unknown> => (
 	...over
 });
 
+// With a release: what there is none of has no line.
+const OPENED = () => READ_SET({ releases: 1 });
 const OPEN = chainFixture({
+	destructionSet: OPENED(),
 	phase: "open",
 	snapshot: null,
 	movedOut: {},
@@ -389,7 +392,7 @@ describe("manual.md is built from the table", () => {
 	});
 
 	it("9: a batch open's draw writes the same lines as a single open", async () => {
-		const item = { id: 11, name: "example-org/repo", status: "ready", destructionSet: READ_SET(), budgets: { transfersOut: 1 } };
+		const item = { id: 11, name: "example-org/repo", status: "ready", destructionSet: OPENED(), budgets: { transfersOut: 1 } };
 		const h = harness({ chains: [], grants: [grantFixture({ step: "open", items: [item] })] });
 		read(h, kinds());
 		await h.call({ action: "batch_draw", grantId: "grant-1", owner: "example-org", repo: "repo", session: "sess-1", scrubToken: "tok-1" });
