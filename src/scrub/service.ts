@@ -183,7 +183,7 @@ import {
 } from "./approval.ts";
 import { ownerList, readNow, whenUnread, whereIs, whyText, type Stage } from "./reads.ts";
 import { differences, hookForm, labelForm, otherRules, sameKind } from "./compare.ts";
-import { customRoles, settingOf, snapshotRows, type Write } from "../core/verbs/scrub/settings.ts";
+import { SETTINGS, customRoles, settingOf, snapshotRows, type Write } from "../core/verbs/scrub/settings.ts";
 import { isLimit403, whyUnread } from "../core/verbs/scrub/rest.ts";
 import { cleanHaltText, escapeText, sentence, UPSTREAM_LIMIT } from "../escape-text.ts";
 import { shellQuote } from "../shell-quote.ts";
@@ -6530,8 +6530,8 @@ export class ScrubService implements ScrubVerbs {
 	}
 
 	/**
-	 * The custom roles in a snapshot: collaborators' `role_name` and teams' `permission`
-	 * values that are not on the standard ladder. A custom role's definition is org-level
+	 * The custom roles in a snapshot: the roles of collaborators and teams that are not on
+	 * the standard ladder. A custom role's definition is org-level
 	 * and can change between the snapshot and the restore, so the snapshot names them in
 	 * manual.md instead of trusting the mapping.
 	 */
@@ -6974,35 +6974,26 @@ export class ScrubService implements ScrubVerbs {
 				// on the WHOLE record, not just the identity: a retake must not grant a
 				// permission raise, and a webhook that changed must not slip past its ack.
 				const before = isRecord(open.kinds) ? open.kinds : {};
-				// The permission ladder (https://docs.github.com/en/rest/collaborators/collaborators,
-				// https://docs.github.com/en/rest/teams/teams): the LOWER of the two snapshots'
-				// permissions is what the retake keeps. Collaborators carry `role_name`; the
-				// repo teams list carries `permission` — each is mapped onto the same ladder.
-				// An unreadable value keeps the open-time record — fail closed.
-				const rank = (value: unknown): number | undefined => {
-					const table: Record<string, number> = { admin: 5, maintain: 4, write: 3, push: 3, triage: 2, read: 1, pull: 1 };
-					return typeof value === "string" ? table[value.toLowerCase()] : undefined;
-				};
-				for (const [kind, key, permissionField] of [
-					["collaborators", "login", "role_name"],
-					["teams", "slug", "permission"]
-				] as const) {
+				// The lower of the two snapshots' roles is what the retake keeps. A role that doesn't rank keeps the
+				// open-time record — fail closed.
+				for (const kind of ["collaborators", "teams"] as const) {
+					const entry = SETTINGS[kind];
 					const beforeItems = asRecords(before[kind]);
 					kinds[kind] = asRecords(read.kinds[kind]).flatMap((item) => {
 						const r = item;
-						const id = String(r[key] ?? "").toLowerCase();
-						const old = beforeItems.find((b) => String(b[key] ?? "").toLowerCase() === id);
+						const id = String(r[entry.key] ?? "").toLowerCase();
+						const old = beforeItems.find((b) => String(b[entry.key] ?? "").toLowerCase() === id);
 						if (!old) {
-							skip(kind, r[key], "new");
+							skip(kind, r[entry.key], "new");
 							return [];
 						}
-						const a = rank(r[permissionField]);
-						const b = rank(old[permissionField]);
+						const a = entry.level(r);
+						const b = entry.level(old);
 						if (a === undefined || b === undefined) {
-							if (r[permissionField] !== old[permissionField]) skip(kind, r[key], "changed");
+							if (entry.role(r) !== entry.role(old)) skip(kind, r[entry.key], "changed");
 							return [{ ...old }];
 						}
-						if (a > b) skip(kind, r[key], "raised");
+						if (a > b) skip(kind, r[entry.key], "raised");
 						return [a <= b ? r : { ...old }];
 					});
 				}

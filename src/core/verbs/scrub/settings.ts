@@ -91,6 +91,9 @@ const LADDER: ReadonlyMap<string, string> = new Map<string, string>([
 
 type Row = Record<string, unknown>;
 
+/** GitHub's standard roles, lowest first. */
+const LEVELS: readonly string[] = [...new Set(LADDER.values())];
+
 /**
  * An entry for a list of who has access. Only for lists where a name and a right are the whole setting: any other field
  * that differs counts as the same. The name is taken from `name` and the right from `right`, here only, so the comparison
@@ -116,6 +119,16 @@ function accessEntry(
 		);
 	return {
 		read,
+		/** The field that names a row. */
+		key: name,
+		/** A row's role, as GitHub words it. */
+		role: right,
+		/** How high a row's role stands; `undefined` for one that isn't a standard role. */
+		level: (row: Row): number | undefined => {
+			const word = right(row);
+			const standard = typeof word === "string" ? LADDER.get(word.toLowerCase()) : undefined;
+			return standard === undefined ? undefined : LEVELS.indexOf(standard);
+		},
 		items: (saved: unknown) => named(saved).map(({ item }) => item),
 		same: (saved: unknown, now: unknown) => form(saved) === form(now),
 		// The rights that are no word of GitHub's ladder.
@@ -124,7 +137,12 @@ function accessEntry(
 				.map(right)
 				.filter((role): role is string => typeof role === "string" && role !== "" && !LADDER.has(role)),
 		write: (at: { fullName: string }, saved: unknown) => write(at, named(saved))
-	} satisfies Setting & { custom(saved: unknown): string[] };
+	} satisfies Setting & {
+		custom(saved: unknown): string[];
+		key: string;
+		role(row: Row): unknown;
+		level(row: Row): number | undefined;
+	};
 }
 
 const collaborators = accessEntry(
