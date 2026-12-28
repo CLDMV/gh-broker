@@ -180,8 +180,8 @@ export function retireWay(chain: ChainRecord, lead = "To go on"): string {
 
 /** The lock an issue is to carry: the one the broker took off, or else the one the snapshot saw. */
 export function lockOf(chain: ChainRecord, number: number): IssueLock | undefined {
-	const owed = chain.unlocked?.[String(number)];
-	if (owed) return { reason: owed.reason };
+	const known = chain.unlocked?.[String(number)] ?? chain.locks?.[String(number)];
+	if (known) return { reason: known.reason };
 	const seen = chain.snapshot?.issueState[String(number)];
 	return seen?.locked ? { reason: seen.activeLockReason } : undefined;
 }
@@ -204,8 +204,22 @@ export function owing(chain: ChainRecord, number: number, seen: IssueLock | unde
 export function paid(chain: ChainRecord, number: number): ChainRecord {
 	const { unlocked, ...rest } = chain;
 	const debts = { ...unlocked };
+	const debt = debts[String(number)];
+	if (!debt) return chain;
 	delete debts[String(number)];
-	return Object.keys(debts).length > 0 ? { ...rest, unlocked: debts } : rest;
+	const locks = { ...chain.locks, [String(number)]: { reason: debt.reason } };
+	return Object.keys(debts).length > 0 ? { ...rest, locks, unlocked: debts } : { ...rest, locks };
+}
+
+/** An issue still owed a lock, as a person finds it: where lockDue has it, or its original number where that can't
+ * be told. */
+export function owedLock(chain: ChainRecord, original: number): string {
+	const due = lockDue(chain, original, { rebuilt: true });
+	const reason = due ? due.reason : chain.unlocked?.[String(original)]?.reason;
+	const where = due
+		? `issue #${due.number} of ${due.repo} (originally #${original})`
+		: `the issue that was #${original} of ${chain.oldName}`;
+	return reason ? `${where}, reason ${reason}` : where;
 }
 
 /**
