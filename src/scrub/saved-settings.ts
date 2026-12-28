@@ -29,25 +29,33 @@ const isAnswer = (answer: unknown): answer is Answer =>
 
 export const isSavedSettings = (v: unknown): v is SavedSettings => isRecord(v) && Object.values(v).every(isAnswer);
 
-/** Lists whose order is part of the setting: a cloud sign-in token's name follows its claim keys, a server's command its
- * arguments. */
-const ORDERED = new Set(["include_claim_keys", "args"]);
+/** Lists whose order is part of the setting: a cloud sign-in token's name follows its claim keys. */
+const ORDERED = new Set(["include_claim_keys"]);
+/** A value GitHub gives no form for, so the order of every list in it counts: a server's arguments are one. */
+const AS_WRITTEN = "mcp_configuration";
 
 /** A value as one text: GitHub's order of lists and keys doesn't count, except where {@link ORDERED}. */
-function form(v: unknown, ordered = false): string {
+function form(v: unknown, ordered = false, written = false): string {
 	if (Array.isArray(v)) {
-		const members = v.map((member) => form(member));
-		if (!ordered) members.sort();
+		const members = v.map((member) => form(member, false, written));
+		if (!ordered && !written) members.sort();
 		return `[${members.join(",")}]`;
 	}
 	if (!isRecord(v)) return JSON.stringify(v) ?? "null";
 	const fields = Object.keys(v)
 		.filter((key) => v[key] !== undefined)
 		.sort();
-	return `{${fields.map((key) => `${JSON.stringify(key)}:${form(v[key], ORDERED.has(key))}`).join(",")}}`;
+	return `{${fields.map((key) => `${JSON.stringify(key)}:${form(v[key], ORDERED.has(key), written || key === AS_WRITTEN)}`).join(",")}}`;
 }
 
 const ENTRIES = new Map(Object.entries<ReadSetting>(READ_SETTINGS));
+
+/** A setting as it holds now: an interaction limit whose end has passed is none. Nobody changed it. */
+function inForce(id: string, answer: Answer): Answer {
+	if (id !== "repo.interactions" || !("value" in answer) || !isRecord(answer.value)) return answer;
+	const { expires_at: end } = answer.value;
+	return typeof end === "string" && Date.parse(end) <= Date.now() ? { value: null } : answer;
+}
 
 /** GitHub didn't say: an answer of nothing, or one without a field the table requires. */
 function leftOut(id: string, answer: Answer): boolean {
@@ -65,6 +73,8 @@ function unreadGap(id: string, answer: Answer): Gap | undefined {
 	const status = why === "forbidden" ? "403, needs" : why === "missing" ? "404, may need" : undefined;
 	let said = "GitHub refused the request";
 	if (why === "unsure") said = "GitHub's answer doesn't settle it";
+	else if (why === "form") said = "GitHub's answer has a form this version doesn't know";
+	else if (why === "long") said = "the list is too long to read";
 	else if (status) said = "couldn't be read";
 	const bracket = status && needs ? `${status} ${needs}` : said;
 	return { id, said, why: bracket, ...(needs && why !== "refused" ? { needs } : {}), ...(found ? { found } : {}) };
@@ -85,7 +95,8 @@ export function savedSettingNames(saved: SavedSettings): {
 	const names: Record<string, string[]> = {};
 	const unsaid: Record<string, string> = {};
 	let refs: number | undefined;
-	for (const [id, answer] of Object.entries(saved)) {
+	for (const [id, held] of Object.entries(saved)) {
+		const answer = inForce(id, held);
 		const said = unreadGap(id, answer)?.said;
 		if (said !== undefined) unsaid[id] = said;
 		else if (!("value" in answer)) unsaid[id] = "not available";
@@ -110,6 +121,7 @@ export function savedSettingNames(saved: SavedSettings): {
 /** A setting as one text, the same for the same setting. An invitation expires by itself. */
 function textOf(id: string, answer: Answer | undefined): string {
 	if (answer === undefined) return "";
+	if (id === "repo.interactions") return form(inForce(id, answer));
 	if (id !== "people.invitations" || !("value" in answer) || !Array.isArray(answer.value)) return form(answer);
 	const lasting = answer.value.map((member: unknown) => (isRecord(member) ? { ...member, expired: undefined } : member));
 	return form({ value: lasting });
@@ -233,7 +245,8 @@ const linkOf = (repo: string, id: string): string => {
 const gapText = ({ id, said }: Gap): string => `${labelOf(id)}: ${said}`;
 
 /** A setting the approval names, and whether only who is meant in it couldn't be read. */
-const covered = (gap: Gap, named: readonly NamedUnread[]): boolean => named.some(({ id, who }) => id === gap.id && (!who || !!gap.kinds));
+const covered = (gap: Gap, named: readonly NamedUnread[]): boolean =>
+	named.some(({ id, who, found }) => id === gap.id && (!who || !!gap.kinds) && (!gap.found || !!found));
 
 /** The settings read now that aren't read in full and that `named` doesn't cover. */
 export const gapsBeside = (now: SavedSettings, named: readonly NamedUnread[]): Gap[] => gapsOf(now).filter((gap) => !covered(gap, named));
@@ -242,7 +255,8 @@ export const gapsBeside = (now: SavedSettings, named: readonly NamedUnread[]): G
 export const namedUnreadOf = (unread: readonly string[], now: SavedSettings): NamedUnread[] =>
 	unread.map((id) => {
 		const answer = now[id];
-		return { id, ...(answer && gapOf(id, answer)?.kinds ? { who: true as const } : {}) };
+		const gap = answer && gapOf(id, answer);
+		return { id, ...(gap?.kinds ? { who: true as const } : {}), ...(gap?.found ? { found: true as const } : {}) };
 	});
 
 /**
@@ -253,7 +267,10 @@ export function gapRefusal(repo: string, gaps: Gap[], named: readonly NamedUnrea
 	const ids = JSON.stringify([...new Set([...named, ...gaps].map(({ id }) => id))]);
 	if (at === "use") {
 		if (named.length === 0) return `${gaps.map(gapText).join("; ")}. Call again, or reserve again with unread: ${ids}.`;
-		const each = gaps.map(({ id, said, kinds }) => `${labelOf(id)} ${kinds ? `now ${said}` : "can't be read any more"}`);
+		const each = gaps.map(({ id, said, kinds, found }) => {
+			const now = found ? "now shows that there is one, and it can't be read" : "can't be read any more";
+			return `${labelOf(id)} ${kinds ? `now ${said}` : now}`;
+		});
 		return `${each.join("; ")}, so the approval is void. Reserve the delete again.`;
 	}
 	const needed = new Set(gaps.flatMap(({ needs }) => needs ?? []));

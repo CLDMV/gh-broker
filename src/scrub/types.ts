@@ -554,9 +554,11 @@ export interface BatchGrantItem {
 	said?: Partial<Said>;
 }
 
-/** A setting a delete's approval names as unread. `who`: it was read, but not who is meant in it. */
-export type NamedUnread = { id: string; who?: true };
-const isNamedUnread = (v: unknown): v is NamedUnread => isObject(v) && typeof v.id === "string" && (v.who === undefined || v.who === true);
+/** A setting a delete's approval names as unread. `who`: it was read, but not who is meant in it. `found`: the approval
+ * said that there is one. */
+export type NamedUnread = { id: string; who?: true; found?: true };
+const isNamedUnread = (v: unknown): v is NamedUnread =>
+	isObject(v) && typeof v.id === "string" && (v.who === undefined || v.who === true) && (v.found === undefined || v.found === true);
 
 /** Why a grant is no longer live (§3c). */
 export type BatchRevocation = "connection" | "restart" | "reset" | "import" | "revoke" | "cancel" | "halt" | "expiry";

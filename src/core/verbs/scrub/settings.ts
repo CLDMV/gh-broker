@@ -27,6 +27,9 @@ import {
 	isRecord,
 	recordsOf,
 	req,
+	UnknownForm,
+	TooLong,
+	isTextForJson,
 	variableId,
 	VARIABLE_PAGES,
 	whyUnread,
@@ -223,8 +226,12 @@ export type Answer = { value: unknown } | { unavailable: "plan" | "visibility" }
 interface Absent {
 	status: number;
 	text: string;
+	/** It says so only of a private repo. */
+	private?: true;
 	answer: Answer;
 }
+
+const isAnswerOf = (err: unknown, { status, text }: Absent): boolean => errStatus(err) === status && errMessage(err).startsWith(text);
 
 export interface ReadSetting {
 	/** GitHub has it only for repos of this visibility: the other kind isn't asked. */
@@ -242,7 +249,7 @@ export interface ReadSetting {
 	write?: never;
 }
 
-type Kind = "string" | "number" | "boolean" | "array" | "texts" | "text" | "object";
+type Kind = "string" | "number" | "boolean" | "array" | "texts" | "texts-or-null" | "text" | "object";
 type Shape<Field extends string = string> = Partial<Record<Field, Kind>>;
 /** Fields of one of GitHub's answers, so that a name it hasn't doesn't compile. */
 type FieldsOf<Answered> = Shape<Extract<keyof Answered, string>>;
@@ -265,10 +272,12 @@ function pick(value: unknown, must: Shape, may: Shape = {}): Row {
 				? Array.isArray(got)
 				: kind === "texts"
 					? isTexts(got)
-					: kind === "text"
-						? got === null || typeof got === "string"
-						: typeof got === kind;
-		if (!fits) throw new Error(`GitHub's answer has no usable ${field}`);
+					: kind === "texts-or-null"
+						? got === null || isTexts(got)
+						: kind === "text"
+							? got === null || typeof got === "string"
+							: typeof got === kind;
+		if (!fits) throw new UnknownForm(`GitHub's answer has no usable ${field}`);
 		picked[field] = got;
 	}
 	return picked;
@@ -320,6 +329,8 @@ const ofGraph = (shape: Shape): ReadSetting => ({ needs: "Metadata", read: async
 
 /** GitHub answers 405 in a private repo for what only public repos have. */
 const PUBLIC_ONLY: Absent = { status: 405, text: "Server Error", answer: { unavailable: "visibility" } };
+
+const NO_PAYMENT: Absent = { status: 402, text: "Please ensure your account has a valid payment method", answer: { unavailable: "plan" } };
 
 /** A scanning setup. One that isn't configured keeps only that: GitHub still lists the languages it finds, which a push changes. */
 function setupOf(data: unknown, may: Shape): Row {
@@ -466,23 +477,23 @@ const AGENT: Shape = {
 	mcp_configuration: "object"
 };
 
-const onOff = (value: unknown): string => (value ? "on" : "off");
+/** Whether a security configuration's state says it is on the repo. GitHub changes between those of one side by itself. */
+const ATTACHED: ReadonlyMap<string, boolean> = new Map([
+	["attached", true],
+	["attaching", true],
+	["updating", true],
+	["enforced", true],
+	["enterprise_enforced", true],
+	["failed", true],
+	["detached", false],
+	["removed", false],
+	["removed_by_enterprise", false]
+]);
 
-/** The coding agent's settings as lines a person can note down. The MCP configuration is only said to be there. */
-function agentLines(value: unknown): string[] {
-	if (!isRecord(value) || !isRecord(value.enabled_tools) || !Array.isArray(value.custom_allowlist))
-		throw new Error("the snapshot's security.copilot-agent cannot be read");
-	const tools = Object.entries(value.enabled_tools).flatMap(([tool, on]) => (on ? [tool] : []));
-	return [
-		`review tools: ${tools.join(", ") || "none"}`,
-		`workflow approval ${onOff(value.require_actions_workflow_approval)}`,
-		`firewall ${onOff(value.is_firewall_enabled)}`,
-		`recommended allowlist ${onOff(value.is_firewall_recommended_allowlist_enabled)}`,
-		...value.custom_allowlist.map((address) => `allowed address ${String(address)}`),
-		`automations ${onOff(value.is_automations_enabled)}`,
-		`write access to trigger automations ${onOff(value.require_write_access_for_automation_triggers)}`,
-		...(value.mcp_configuration === null ? [] : ["MCP servers configured"])
-	];
+function attachedBy(status: unknown): boolean {
+	const attached = typeof status === "string" ? ATTACHED.get(status) : undefined;
+	if (attached === undefined) throw new UnknownForm("GitHub's answer has no usable status");
+	return attached;
 }
 
 /** By inventory id. Read only: none of them restores. An entry moves to {@link SETTINGS} when it gets a write. */
@@ -546,6 +557,7 @@ export const READ_SETTINGS = {
 		},
 		read: async (at, reads) => {
 			const { data } = await reads.get("GET /repos/{owner}/{repo}/interaction-limits/pulls/creation-cap", at);
+			// `include_drafts` is in the description of @octokit/openapi 24, not yet in the types of @octokit/openapi-types.
 			const cap = pick(data, { enabled: "boolean", max_open_pull_requests: "number" }, { include_drafts: "boolean" });
 			const spec = { ...byId, linkOnly: true };
 			const exempt = await reads.list("GET /repos/{owner}/{repo}/interaction-limits/pulls/bypass-list", at, spec);
@@ -640,7 +652,7 @@ export const READ_SETTINGS = {
 		absent: { status: 404, text: "Vulnerability alerts are disabled", answer: { value: { enabled: false } } },
 		read: async (at, reads) => {
 			const { status } = await reads.get("GET /repos/{owner}/{repo}/vulnerability-alerts", at);
-			if (status !== 204) throw new Error(`GitHub answered ${status}, not 204`);
+			if (status !== 204) throw new UnknownForm(`GitHub answered ${status}, not 204`);
 			return { enabled: true };
 		}
 	},
@@ -684,14 +696,18 @@ export const READ_SETTINGS = {
 	"actions.cache-limits": {
 		needs: "Administration",
 		required: ["max_cache_retention_days", "max_cache_size_gb"],
-		absent: { status: 402, text: "Please ensure your account has a valid payment method", answer: { unavailable: "plan" } },
+		absent: NO_PAYMENT,
 		read: async (at, reads) => {
-			const days = await reads.get("GET /repos/{owner}/{repo}/actions/cache/retention-limit", at);
-			const size = await reads.get("GET /repos/{owner}/{repo}/actions/cache/storage-limit", at);
-			return {
-				...pick(days.data, {}, { max_cache_retention_days: "number" }),
-				...pick(size.data, {}, { max_cache_size_gb: "number" })
-			};
+			const { data } = await reads.get("GET /repos/{owner}/{repo}/actions/cache/retention-limit", at);
+			const days = pick(data, {}, { max_cache_retention_days: "number" });
+			try {
+				const size = await reads.get("GET /repos/{owner}/{repo}/actions/cache/storage-limit", at);
+				return { ...days, ...pick(size.data, {}, { max_cache_size_gb: "number" }) };
+			} catch (err) {
+				// The days were read, so the plan has the limits: only the size is left unsaid.
+				if (!isAnswerOf(err, NO_PAYMENT)) throw err;
+				return days;
+			}
 		}
 	},
 	"security.patterns": {
@@ -699,14 +715,14 @@ export const READ_SETTINGS = {
 		items: rowNames("security.patterns", "name"),
 		absent: { status: 404, text: "Feature not available", answer: { unavailable: "plan" } },
 		read: async (at, reads) => {
-			// GitHub pages this list by cursor. A repo has no more than one page of patterns: a second page fails the read.
+			// One page: a repo has no more patterns. GitHub describes both a page number and a cursor; neither was tried.
 			const spec = { ...byId, linkOnly: true };
 			const listed = await reads.list("GET /repos/{owner}/{repo}/secret-scanning/custom-patterns", at, spec);
 			return listed.rows.map((row) =>
 				pick(
 					row,
 					{ name: "string", pattern: "string", state: "string", push_protection_enabled: "boolean" },
-					{ start_delimiter: "text", end_delimiter: "text", must_match: "texts", must_not_match: "texts" }
+					{ start_delimiter: "text", end_delimiter: "text", must_match: "texts-or-null", must_not_match: "texts-or-null" }
 				)
 			);
 		}
@@ -727,16 +743,9 @@ export const READ_SETTINGS = {
 	},
 	"security.ai-scan": {
 		needs: "Code scanning alerts",
-		read: async (at, reads) => {
-			try {
-				return pick((await reads.get("GET /repos/{owner}/{repo}/code-scanning/ai-scan", at)).data, { pr_scan: "string" });
-			} catch (err) {
-				// A private repo without the plan answers 404. In a public repo that says nothing.
-				const { private: isPrivate } = pick(await reads.repo(), { private: "boolean" });
-				if (isPrivate && errStatus(err) === 404 && errMessage(err).startsWith("Not Found")) throw new Told({ unavailable: "plan" });
-				throw err;
-			}
-		}
+		// A private repo without the plan answers 404. In a public repo that says nothing.
+		absent: { status: 404, text: "Not Found", private: true, answer: { unavailable: "plan" } },
+		read: async (at, reads) => pick((await reads.get("GET /repos/{owner}/{repo}/code-scanning/ai-scan", at)).data, { pr_scan: "string" })
 	},
 	"security.code-quality": {
 		needs: "Administration",
@@ -773,21 +782,27 @@ export const READ_SETTINGS = {
 	"security.copilot-agent": {
 		needs: "Administration",
 		required: Object.keys(AGENT),
-		items: agentLines,
 		read: async (at, reads) => pick((await reads.get("GET /repos/{owner}/{repo}/copilot/cloud-agent/configuration", at)).data, {}, AGENT)
 	},
 	"security.org-configuration": {
 		needs: "Administration",
-		required: ["name", "status"],
+		required: ["attached"],
+		// One that was taken off is nothing to set again.
 		items: (value: unknown) => {
 			if (!isRecord(value)) throw new Error("the snapshot's security.org-configuration cannot be read");
-			return [`${String(value.name)} (${String(value.status)})`];
+			return value.attached ? [String(value.name)] : [];
 		},
 		read: async (at, reads) => {
 			const { status, data } = await reads.get("GET /repos/{owner}/{repo}/code-security-configuration", at);
 			if (status === 204) return null;
-			if (status !== 200 || !isRecord(data)) throw new Error(`GitHub answered ${status} without a configuration`);
-			return { ...pick(data.configuration, {}, { name: "string" }), ...pick(data, {}, { status: "string" }) };
+			if (status !== 200 || !isRecord(data)) throw new UnknownForm(`GitHub answered ${status} without a configuration`);
+			const state = pick(data, {}, { status: "string" });
+			if (state.status === undefined) return {};
+			const attached = attachedBy(state.status);
+			// The name is only needed of one that is on the repo: it is what there is to set again.
+			const { name } = isRecord(data.configuration) ? data.configuration : {};
+			if (!attached) return { name: typeof name === "string" ? name : null, attached };
+			return { ...pick(data.configuration, {}, { name: "string" }), attached };
 		}
 	},
 	"pages.site": {
@@ -872,15 +887,18 @@ export function settingReads(octokit: Octokit, at: At, opts: { signal?: AbortSig
 	let graph: Promise<Row> | undefined;
 	const query: SettingReads["query"] = async (text, variables) => {
 		const envelope = await gql(octokit, text, variables, opts);
+		if (isTextForJson(envelope)) throw new Error("GitHub's answer is not JSON");
 		const errors = envelope?.errors;
 		if (errors !== undefined)
 			throw Object.assign(new Error(errors.map((error) => String(error.message)).join("; ")), { graphqlErrors: errors });
 		const data = envelope?.data;
-		if (!isRecord(data)) throw new Error("GitHub's answer has no usable data");
+		if (!isRecord(data)) throw new UnknownForm("GitHub's answer has no usable data");
 		return data;
 	};
 	const get: SettingReads["get"] = async (route, params) => {
 		const res = await req(octokit, route, { ...params, ...withSignal(opts) });
+		// A 204 has no body, and Octokit gives that as an empty text.
+		if (res.status !== 204 && isTextForJson(res.data)) throw new Error("GitHub's answer is not JSON");
 		return { status: res.status, data: res.data };
 	};
 	return {
@@ -888,13 +906,13 @@ export function settingReads(octokit: Octokit, at: At, opts: { signal?: AbortSig
 		get,
 		repo: () =>
 			(repo ??= get("GET /repos/{owner}/{repo}", at).then(({ data }) => {
-				if (!isRecord(data)) throw new Error("GitHub's answer is not an object");
+				if (!isRecord(data)) throw new UnknownForm("GitHub's answer is not an object");
 				return data;
 			})),
 		query,
 		graph: () =>
 			(graph ??= query(GRAPH_QUERY, at).then(({ repository }) => {
-				if (!isRecord(repository)) throw new Error("GitHub's answer has no usable repository");
+				if (!isRecord(repository)) throw new UnknownForm("GitHub's answer has no usable repository");
 				return repository;
 			}))
 	};
@@ -912,8 +930,12 @@ async function answerOf(id: string, entry: ReadSetting, at: At, reads: SettingRe
 		return { value: await entry.read(at, reads) };
 	} catch (err) {
 		if (err instanceof Told) return err.answer;
+		// The one place that says so: what GitHub answers in another form is unread, so it can be named and is never none.
+		// The message names the field or the route, never a value.
+		if (err instanceof UnknownForm) return { unread: { why: "form", text: err.message } };
+		if (err instanceof TooLong) return { unread: { why: "long", text: err.message } };
 		const absent = entry.absent;
-		if (absent && errStatus(err) === absent.status && errMessage(err).startsWith(absent.text)) return absent.answer;
+		if (absent && isAnswerOf(err, absent) && (!absent.private || (await reads.repo()).private === true)) return absent.answer;
 		const unread = whyUnread(err);
 		if (unread.why === "forbidden" || unread.why === "missing" || unread.why === "refused") return { unread, needs: entry.needs };
 		throw notRead(id, err, unread.why);
@@ -922,7 +944,7 @@ async function answerOf(id: string, entry: ReadSetting, at: At, reads: SettingRe
 
 /**
  * Reads every setting of {@link READ_SETTINGS}, one after the other. Unread is what GitHub answered with a 4xx or refused
- * in GraphQL; a limit, a 401, a 408, a server error, no answer or a malformed answer throws.
+ * in GraphQL, and an answer in a form this version doesn't know; a limit, a 401, a 408, a server error or no answer throws.
  */
 export async function readSettings(at: At, reads: SettingReads): Promise<Record<string, Answer>> {
 	let isPrivate: unknown;
