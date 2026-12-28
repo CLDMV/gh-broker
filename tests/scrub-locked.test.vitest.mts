@@ -452,6 +452,9 @@ describe("what is owed", () => {
 	it("is due nowhere while the issue is in holding", () => {
 		expect(lockDue(owed({ "node-1": inHolding(1) }), 1)).toBeUndefined();
 		expect(lockDue(owed({ "pending:node-1": inHolding(1) }), 1)).toBeUndefined();
+		// It came back once and moved out again: the record of the return comes first.
+		const again = { "node-1": { originalNumber: 1, resolution: "returned" as const }, "node-2": inHolding(1) };
+		expect(lockDue(owed(again, { unlocked: { "1": { ...RESOLVED, number: 31 } } }), 1)).toBeUndefined();
 	});
 
 	it("is due at its own number when it never left", () => {
@@ -566,6 +569,12 @@ describe("root's commands", () => {
 		const t = root(before("moved-out", {}, { unlocked: { "1": RESOLVED } }));
 		await t.command("retire", REPO, "--strand", "0");
 		expect(t.out.join("\n")).toContain(`lock by hand (1): issue #1 of ${REPO} (originally #1), reason resolved`);
+	});
+
+	it("retire lists it beside the issues it leaves in holding", async () => {
+		const t = root(before("moved-out", { "node-1": inHolding(1) }, { unlocked: { "2": RESOLVED } }));
+		await t.command("retire", REPO, "--strand", "1");
+		expect(t.out.join("\n")).toContain(`lock by hand (1): issue #2 of ${REPO} (originally #2), reason resolved`);
 	});
 });
 
