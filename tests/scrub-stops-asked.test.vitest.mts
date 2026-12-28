@@ -492,7 +492,7 @@ move        move        -           -          move/v     move/vs    move/ready 
 issues      issues      -           -          issues/v   issues/vs  issues/dropped+h issues/drawn issues/vs   -            issues/drawn   -
 issuesoff issuesoff - - issuesoff/k issuesoff/vs issuesoff/ready issuesoff/drawn issuesoff/vs - issuesoff/drawn -
 extra extra - - extra/v extra/vs extra/ready extra/drawn extra/vs - extra/drawn -
-highest - - - highest/v highest/vs highest/drawn highest/drawn highest/vs - highest/drawn -
+highest highest highest - highest/v highest/vs highest/dropped highest/drawn highest/vs - highest/drawn -
 coverage    coverage    coverage    -          -          -          coverage/dropped+h -         -            -            -              -
 archived    -           -           -          -          -          -              -             -            -            -              -
 sha256      sha256      sha256      -          -          -          -              -             -            -            -              -
@@ -502,7 +502,7 @@ grew        -           -           grew/v     grew/v     -          grew/droppe
 package     -           -           -          package/vs package/vs package/drawn  package/drawn package/vs   -            package/drawn  -
 pulls       pulls       pulls       -          pulls/v    -          pulls/dropped+h -            -            -            -              -
 npm - - unsaid/v npm/v npm/vs npm/dropped+h npm/drawn npm/vs - npm/drawn -
-rootrecord - - - root/v root/v root/drawn changed/ready root/vs root/vs root/drawn root/drawn
+rootrecord - - - root/v root/v root/dropped root/dropped root/vs root/vs root/drawn root/drawn
 held        held        held        -          -          -          -              -             -            -            -              -
 revoked     -           -           -          -          -          grant/ready    grant/ready   -            -            grant/drawn    grant/drawn
 `);
@@ -586,16 +586,17 @@ async function peel(open: boolean, name: string): Promise<string[]> {
 }
 
 const DELETE_ORDER: Record<string, string> = {
-	R: "halted gone renamed protected confirmed coverage phase session move oldsnapshot issuesoff issues extra unknown immutable held",
-	BR: "gone renamed protected held halted pc attempted oldsnapshot coverage unknown immutable",
+	R: "halted gone renamed protected confirmed coverage phase session move oldsnapshot issuesoff issues extra highest unknown immutable held",
+	BR: "gone renamed protected held halted pc attempted oldsnapshot coverage unknown immutable highest",
 	A: "gone protected grew unknown halted renamed unsaid",
 	D: "notread protected session phase confirmed nosnapshot halted move issuesoff issues grew unknown npm highest extra root",
-	W: "grant gone renamed pc halted phase attempted session nosnapshot move issuesoff issues extra npm coverage grew unknown highest root"
+	W: "grant gone renamed pc halted phase attempted session nosnapshot move issuesoff issues extra highest npm coverage grew unknown root"
 };
 const OPEN_ORDER: Record<string, string> = {
 	O: "gone renamed protected personal issuesoff unknown held onechain halted archived immutable",
 	BO: "gone renamed protected personal issuesoff held onechain unknown archived immutable",
-	A: "gone protected grew unknown held halted renamed onechain lock holdingzero marker",
+	// The halted row adds a second chain of the repo here, and the item's own look finds the first one.
+	A: "gone protected grew unknown held renamed onechain halted lock holdingzero marker",
 	P: "reread grew onechain halted lock holdingzero marker unknown",
 	W: "gone renamed onechain halted held lock grew unknown holdingzero marker"
 };
@@ -660,6 +661,10 @@ describe("stops that only one state shows", () => {
 		["A", "pc/v"]
 	] as const)("a PC halt on another chain of the scrub, at %s", async (column, want) => {
 		expect(await shown(DELETE_ENTRIES[column]!, { elsewhere }, ["elsewhere"])).toBe(want);
+	});
+
+	it("a chain halted and renamed names the halt first, at A", async () => {
+		expect(await cell(true, OPEN_ENTRIES["A"]!, ["halted", "renamed"])).toBe("halted/v");
 	});
 
 	it("a repo gone after an earlier scrub's delete, at R", async () => {

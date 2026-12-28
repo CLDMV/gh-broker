@@ -218,10 +218,12 @@ export function stillApproved<K extends keyof Facts>(approved: Approved, now: No
 export function approvedChange(
 	r: ScrubReservation & { kind: "open" },
 	chain: ChainRecord,
-	at: { now: number; live: (session: SessionRecord) => boolean; recorded?: ChainSnapshot }
+	at: { now: number; live: (session: SessionRecord) => boolean; recorded?: { snapshot: ChainSnapshot; highest: number } }
 ): ChainRecord {
 	const sessions = [...chain.sessions.map((s) => (at.live(s) ? { ...s, closedAt: iso(at.now) } : s)), buildSession(r, at.now)];
-	const base: ChainRecord = at.recorded ? { ...withSnapshot(chain, at.recorded), phase: "snapshotted" } : chain;
+	const base: ChainRecord = at.recorded
+		? { ...withSnapshot(chain, at.recorded.snapshot, at.recorded.highest), phase: "snapshotted" }
+		: chain;
 	return { ...base, sessions };
 }
 
