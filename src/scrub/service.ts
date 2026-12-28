@@ -4132,7 +4132,7 @@ export class ScrubService implements ScrubVerbs {
 				sessions: [],
 				snapshot: null,
 				destructionSet: item.destructionSet,
-				...(item.switches ? { switches: chainSwitches(state.switches ?? {}, item.switches, iso(now)) } : {}),
+				switches: chainSwitches(state.switches ?? {}, item.switches ?? switchAnswers({}, {}), iso(now)),
 				npmProvenance: item.npmProvenance,
 				npmAck: null,
 				delete: { attempted: null, confirmed: null },
@@ -5112,7 +5112,8 @@ export class ScrubService implements ScrubVerbs {
 							sessions: [],
 							snapshot: null,
 							destructionSet: r2.destructionSet,
-							...(r2.switches ? { switches: chainSwitches(state.switches ?? {}, r2.switches, iso(now)) } : {}),
+							// An approval without answers said nothing about them: each one counts as not asked.
+							switches: chainSwitches(state.switches ?? {}, r2.switches ?? switchAnswers({}, { private: openIdentity.private }), iso(now)),
 							npmAck: null,
 							delete: { attempted: null, confirmed: null },
 							...this.takenOverDeletes(state, openIdentity.id, openIdentity.fullName),
