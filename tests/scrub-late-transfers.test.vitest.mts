@@ -315,3 +315,31 @@ describe("25: the state file's `transfers`, `deleteSent` and `deleteCleared`", (
 		expect(read(h, mutate).status).not.toBe("ok");
 	});
 });
+
+describe("a refused move that is not refunded", () => {
+	const forbidden = (): Error => Object.assign(new Error("Resource not accessible"), { status: 403 });
+	/** GitHub refuses, and from then on the state can't be saved. */
+	const refuseAndFill = (h: Harness, method: unknown): void =>
+		void fn(method).mockImplementation(async () => {
+			vi.spyOn(h.store, "write").mockImplementation(() => {
+				throw new Error("disk full");
+			});
+			throw forbidden();
+		});
+	const says = "Resource not accessible; the transfer's entry could not be taken back (disk full)";
+
+	it("out to holding says that the transfer's entry could not be taken back", async () => {
+		const h = harness({ chains: [outChain()] });
+		fn(h.github.allIssues).mockResolvedValue({ count: 1, lowest: 4 });
+		refuseAndFill(h, h.github.transferIssueToHolding);
+		await expect(h.call({ action: "issue_transfer_out", ...ARGS })).rejects.toThrow(says);
+	});
+
+	it("abort's move back says that the transfer's entry could not be taken back", async () => {
+		const movedOut = { "node-1": { originalNumber: 1, resolution: "in-holding" } };
+		const h = harness({ chains: [chainFixture({ sessions: [outSession], movedOut })] });
+		fn(h.github.issueNodeById).mockResolvedValue({ nodeId: "node-1", number: 3, repoDatabaseId: 2 });
+		refuseAndFill(h, h.github.transferNode);
+		await expect(h.call({ action: "abort", ...ARGS })).rejects.toThrow(says);
+	});
+});
