@@ -220,7 +220,7 @@ describe("search_report", () => {
 	it("saves what matches GitHub, and says so", async () => {
 		const t = await setup();
 		const sent = t.report(t.places(2));
-		expect(await t.send(sent)).toBe("The report is saved: 2 places in the repo. The refs are those GitHub has now.");
+		expect(await t.send(sent)).toBe("The report is saved. Places in the repo: 2. The refs are those GitHub has now.");
 		expect(t.record().words.report).toMatchObject({ at: iso(T0), places: 2 });
 		expect(t.saved()).toMatchObject({ list: t.list(), refs: REFS, wiki: null, hasWiki: true, report: { places: 2 } });
 	});
