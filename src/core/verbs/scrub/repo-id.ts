@@ -23,7 +23,7 @@ import type { Octokit } from "@octokit/core";
 import { req, withSignal } from "./rest.ts";
 import { errStatus } from "./rest.ts";
 import type { DestructionSet } from "./destruction.ts";
-import { escapeText } from "../../../escape-text.ts";
+import { escapeText } from "../../escape-text.ts";
 
 /** Split "owner/name" (or return undefined when the shape is wrong). */
 export function splitFullName(fullName: string): { owner: string; repo: string } | undefined {
