@@ -1,7 +1,7 @@
 /** The listed words in a clone of a repo, with real git: what is found, what is only counted, and what is refused. */
 
 import { execFileSync } from "node:child_process";
-import { chmodSync, mkdirSync, mkdtempSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, existsSync, mkdtempSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -61,12 +61,12 @@ function mirror(): string {
 	return dir;
 }
 
-async function search(words: string[], dir = mirror(), onPlace?: (place: Found) => void): Promise<Searched> {
+async function search(words: string[], dir = mirror(), onPlace?: (place: Found) => void, signal?: AbortSignal): Promise<Searched> {
 	const at = "../src/scrub/git-search.ts";
 	const reader: typeof import("../src/scrub/git-search.ts") | undefined = await import(/* @vite-ignore */ at).catch(() => undefined);
 	expect(reader, "there is a reader").toBeDefined();
 	if (!reader) throw new Error("no reader");
-	return reader.searchClone({ dir, list: { id: "l", words }, onPlace });
+	return reader.searchClone({ dir, list: { id: "l", words }, onPlace, signal });
 }
 
 /** A `git` before the real one, which runs `script` for the calls that have `on` among their arguments. */
@@ -137,13 +137,29 @@ describe("what is found", () => {
 		]);
 	});
 
-	it("reads a signed tag's text and not the letters of its signature", async () => {
+	it.each([
+		["PGP SIGNATURE", [0x89, 0x01, 0x00]],
+		["SIGNED MESSAGE", [0x30, 0x80, 0x06]],
+		["SSH SIGNATURE", [...Buffer.from("SSHSIG")]]
+	])("reads the names inside a %s and not the letters it is written in", async (name, start) => {
 		const at = commit({ "a.txt": "plain\n" });
-		const armor = `-----BEGIN PGP SIGNATURE-----\n\n${"q".repeat(30)}quagmire${"q".repeat(30)}\n-----END PGP SIGNATURE-----\n`;
+		const bytes = Buffer.concat([Buffer.from(start), Buffer.from("name: Quagmire <q@example.com>"), Buffer.alloc(60, 1)]);
+		const armor = `-----BEGIN ${name}-----\n\n${bytes.toString("base64").replace(/.{64}/g, "$&\n")}\n-----END ${name}-----\n`;
 		const text = `object ${at}\ntype commit\ntag v1\ntagger Some One <a@example.com> 1700000000 +0000\n\nfor zebrafish\n${armor}`;
 		git("update-ref", "refs/tags/v1", gitWith(text, ["mktag"]));
-		const result = await search(["zebrafish", "quagmire"]);
-		expect(result.found).toEqual([{ kind: "tag", commit: at, words: 1 }]);
+		// The third word is in the base64 letters only.
+		const letters = bytes.toString("base64").slice(20, 28);
+		const result = await search(["zebrafish", "quagmire", letters]);
+		expect(result.found).toEqual([{ kind: "tag", commit: at, words: 2 }]);
+	});
+
+	it("reads a long line that only looks like base64 as it stands", async () => {
+		const path = `srv/data/zebrafish/${"a".repeat(45)}`;
+		const at = commit(
+			{ "a.txt": "plain\n" },
+			`-----BEGIN PGP SIGNED MESSAGE-----\nHash: SHA256\n\n${path}\n-----BEGIN PGP SIGNATURE-----\n\nabc\n-----END PGP SIGNATURE-----`
+		);
+		expect((await search(["zebrafish"])).found).toEqual([{ kind: "message", commit: at, words: 1 }]);
 	});
 
 	it("finds a note, a branch name and a commit that only a pull request has", async () => {
@@ -220,7 +236,7 @@ describe("what is found", () => {
 		const config = join(root, "config");
 		writeFileSync(
 			config,
-			"[log]\n\tshowSignature = true\n\tmailmap = true\n\tdiffMerges = off\n[diff]\n\trenames = copies\n\tnoprefix = true\n"
+			"[safe]\n\tbareRepository = explicit\n[log]\n\tshowSignature = true\n\tmailmap = true\n\tdiffMerges = off\n[diff]\n\trenames = copies\n\tnoprefix = true\n"
 		);
 		const grafts = join(root, "grafts");
 		writeFileSync(grafts, `${second}\n`);
@@ -232,6 +248,110 @@ describe("what is found", () => {
 		expect(result.found).toEqual([{ kind: "file", path: "notes.md", commit: first, words: 1 }]);
 		expect(result.counted.commits).toBe(2);
 	});
+});
+
+const PEOPLE = "author A <a@example.com> 1700000000 +0000\ncommitter A <a@example.com> 1700000000 +0000\n";
+/** An object as written, well formed or not, under a ref. */
+function object(type: "commit" | "tag", ref: string, text: string | Buffer): string {
+	const id = gitWith(text, ["hash-object", "-t", type, "--literally", "-w", "--stdin"]);
+	git("update-ref", ref, id);
+	return id;
+}
+const blob = (content: string | Buffer): string => gitWith(content, ["hash-object", "-w", "--stdin"]);
+const tree = (entries: string | Buffer): string => gitWith(entries, ["mktree", "-z"]);
+
+describe("what could be passed over", () => {
+	it("counts text in an encoding nobody can name, when a word has a letter outside ASCII", async () => {
+		// "zebra" in Cyrillic, as windows-1251 writes it.
+		const cyrillic = Buffer.from([0xe7, 0xe5, 0xe1, 0xf0, 0xe0]);
+		const named = tree(Buffer.concat([Buffer.from(`100644 blob ${blob(cyrillic)}\t`), cyrillic, Buffer.from("\0")]));
+		object("commit", "refs/heads/main", `tree ${named}\n${PEOPLE}\nplain\n`);
+		object("commit", "refs/heads/other", `tree ${named}\n${PEOPLE}encoding CP932\n\nplain\n`);
+		const result = await search(["\u0437\u0435\u0431\u0440\u0430"]);
+		expect(result.places).toBe(0);
+		// The file, its path and the commit whose encoding isn't known.
+		expect(result.unread.encoding).toBe(3);
+		expect((await search(["zebrafish"])).unread.encoding).toBe(0);
+	});
+
+	it.each(["le", "be"])("reads a UTF-16 %s file that starts with its mark", async (order) => {
+		const wide = Buffer.from("\ufeffask zebrafish\n", "utf16le");
+		commit({ "wide.txt": order === "le" ? wide : wide.swap16() });
+		const result = await search(["zebrafish"]);
+		expect([result.places, result.unread.binary]).toEqual([1, 0]);
+	});
+
+	it("takes a file with a NUL far in for binary, and an old LFS pointer for LFS", async () => {
+		commit({
+			"late.pdf": `${"a".repeat(9000)}\0zebrafish`,
+			"old.dat": "version https://hawser.github.com/spec/v1\noid sha256:00\nsize 1\n"
+		});
+		expect((await search(["zebrafish"])).unread).toMatchObject({ binary: 1, lfs: 1 });
+	});
+
+	it.each([
+		["a second author", "author Zebrafish <z@example.com> 1700000000 +0000\n"],
+		["a header nobody knows", "x-note zebrafish\n"],
+		["a header's name", "zebrafish 1\n"],
+		["a mergetag", "mergetag object 0000000000000000000000000000000000000000\n type commit\n tag zebrafish\n"],
+		["a gpgsig", "gpgsig -----BEGIN PGP SIGNATURE-----\n Comment: zebrafish\n -----END PGP SIGNATURE-----\n"]
+	])("reads %s of a commit", async (_what, header) => {
+		commit({ "a.txt": "plain\n" });
+		const id = object("commit", "refs/heads/made", `tree ${git("rev-parse", "HEAD^{tree}")}\n${PEOPLE}${header}\nplain\n`);
+		expect((await search(["zebrafish"])).found).toEqual([{ kind: "message", commit: id, words: 1 }]);
+	});
+
+	it("reads a header of a tag that nobody knows", async () => {
+		const at = commit({ "a.txt": "plain\n" });
+		object("tag", "refs/tags/v1", `object ${at}\ntype commit\ntag v1\nx-note zebrafish\n\nplain\n`);
+		expect((await search(["zebrafish"])).found).toEqual([{ kind: "tag", commit: at, words: 1 }]);
+	});
+
+	it("names a folder that holds no file", async () => {
+		const empty = tree("");
+		const id = git("commit-tree", tree(`040000 tree ${empty}\tzebrafish\0`), "-m", "plain");
+		git("update-ref", "refs/heads/main", id);
+		expect((await search(["zebrafish"])).found).toEqual([{ kind: "path", path: HIDDEN, commit: id, words: 1 }]);
+	});
+
+	it("finds what only a merge brought in", async () => {
+		const one = commit({ "a.txt": "one\n" });
+		const two = git("commit-tree", `${one}^{tree}`, "-p", one, "-m", "side");
+		const both = tree(`100644 blob ${blob("ask zebrafish\n")}\tquagmire.txt\0`);
+		const merge = git("commit-tree", both, "-p", one, "-p", two, "-m", "merge");
+		git("update-ref", "refs/heads/main", merge);
+		const result = await search(["zebrafish", "quagmire"]);
+		expect(result.found).toEqual([
+			{ kind: "file", path: HIDDEN, commit: merge, words: 1 },
+			{ kind: "path", path: HIDDEN, commit: merge, words: 1 }
+		]);
+	});
+
+	it("reads a submodule's path, a symlink's target and names with a line break or a colon", async () => {
+		const at = commit({ "a\nzebrafish": "1\n", ":quagmire": "2\n" });
+		symlinkSync("bellwether-target", join(repo, "link"));
+		git("update-index", "--add", "--cacheinfo", `160000,${at},marmalade`);
+		git("add", "link");
+		git("commit", "-q", "-m", "more");
+		const result = await search(["zebrafish", "quagmire", "bellwether", "marmalade"]);
+		expect(result.found.map((place) => place.kind).sort()).toEqual(["file", "path", "path", "path"]);
+	});
+
+	it("reads a tag of a tag and a tag on a blob", async () => {
+		commit({ "a.txt": "plain\n" });
+		git("tag", "-a", "-m", "for zebrafish", "inner", "HEAD");
+		git("tag", "-a", "-m", "outer", "outer", "inner");
+		git("tag", "-d", "inner");
+		git("tag", "-a", "-m", "a file", "on-blob", blob("ask quagmire\n"));
+		const result = await search(["zebrafish", "quagmire"]);
+		expect(result.found.map((place) => place.kind).sort()).toEqual(["file", "tag"]);
+	});
+
+	it("reads a file just under the limit to its end", async () => {
+		commit({ "big.txt": `${"a\n".repeat(10 * 1024 * 1024 - 8)}zebrafish\n` });
+		const result = await search(["zebrafish"]);
+		expect([result.places, result.unread.large]).toEqual([1, 0]);
+	}, 120_000);
 });
 
 describe("what is refused", () => {
@@ -255,7 +375,9 @@ describe("what is refused", () => {
 		["cat-file", "answers nothing and ends well", "exit 0", "ended before all objects"],
 		["diff-tree", "names no commit and ends well", "exit 0", "named 0 of 1 commits"],
 		["diff-tree", "fails", "exit 3", "git diff-tree failed (exit 3)"],
-		["rev-list", "fails", "exit 3", "git rev-list failed (exit 3)"]
+		["rev-list", "fails", "exit 3", "git rev-list failed (exit 3)"],
+		["rev-list", "names nothing and ends well", "exit 0", "a ref's object wasn't read"],
+		["for-each-ref", "stops inside a line", `${REAL_GIT} "$@" | head -c 20`, "git for-each-ref ended inside"]
 	])("fails when git %s %s", async (call, _what, script, said) => {
 		commit({ "a.txt": "one\n" });
 		const dir = mirror();
@@ -270,5 +392,27 @@ describe("what is refused", () => {
 		await expect(search(["zebrafish"], dir)).rejects.toMatchObject({
 			message: "git fsck failed (exit 1): error: \\u001b[31mred / (a line with a listed word)"
 		});
+	});
+
+	it("hides the word where git's long error text is cut", async () => {
+		commit({ "a.txt": "one\n" });
+		const dir = mirror();
+		fakeGit("fsck", `{ printf zebrafish; head -c 3980 /dev/zero | tr '\\0' x; printf '\\nlast\\n'; } >&2; exit 1`);
+		const said = await search(["zebrafish"], dir).catch((err: Error) => err.message);
+		expect(said).toContain("(a line with a listed word) / last");
+		expect(said).not.toContain("brafish");
+	});
+
+	it("stops git and throws when it is aborted", async () => {
+		commit({ "a.txt": "one\n" });
+		const dir = mirror();
+		const mark = join(root, "running");
+		fakeGit("diff-tree", `touch ${mark}; sleep 60`);
+		const stop = new AbortController();
+		const running = search(["zebrafish"], dir, undefined, stop.signal);
+		const failed = expect(running).rejects.toMatchObject({ message: expect.stringContaining("git diff-tree failed") });
+		while (!existsSync(mark)) await new Promise((resolve) => setTimeout(resolve, 20));
+		stop.abort();
+		await failed;
 	});
 });
