@@ -222,6 +222,12 @@ Store it in the secrets backend under the name `scrub.credential` names. The PAT
 
 ---
 
+## The settings GitHub shows to no program
+
+A few settings can be read by no program, and the new repository won't have them: the closing of issues by merged pull requests, wiki editing, LFS files in downloads, the limit on refs per push, the Archive Program, Codespaces prebuilds, who may approve pull requests, reported content, Dependabot rules, automatic dependency submission and the Marketplace listing. The help of `reserve` holds the question to put to the owner in the chat before an opening is reserved, and `switches` takes the answers (a batch takes them per item): `used` with the value in the owner's words, `here` for "as in a new repo, in this one", `unused` for "as in a new repo, in every repo of this owner", and `unsure`. The approval says what was answered and what nobody asked about; a `reserve` with something unasked still stands, and its answer carries the question. The broker can't check any of it.
+
+The answers are saved with the code, in the chain. `unused` is also kept for the owner and printed with its day in later approvals, until a repository of that owner is `used` or `unsure` for the same setting. A continuation takes no `switches`.
+
 ## Approving a list of repositories
 
 Scrubbing many repositories one at a time takes at least two codes each. A batch reservation covers one step for a named list of repositories with a single code. The per-repository path stays available, and a continuation session always uses it. A continuation session is reserved only while the repository at the chain's name is its old or its new one, or nothing is there, or the create isn't proven yet.

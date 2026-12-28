@@ -23,16 +23,16 @@ import { cleanHarnessDirs, harness, READ_SET } from "./scrub-batch-harness.mts";
 
 afterAll(cleanHarnessDirs);
 
-const HEADING = "SETTINGS GITHUB SHOWS NOBODY. What you said; the broker can't check it.";
+const HEADING = "SETTINGS GITHUB SHOWS TO NO PROGRAM. What you said; the broker can't check it.";
 const CLOSING = "If something here is wrong, don't give the code. Tell the agent.";
-const UNASKED = "You weren't asked about these. If one is in use, it is lost:";
+const UNASKED = "You weren't asked about these. If one was changed, the change is lost:";
 const WAITED =
 	"The reservation stands. To add the answers, cancel it, ask, and reserve again; the slot is free when this reservation would have expired, and a short wait after that.";
 
 const LINES: Record<string, string> = {
 	closing:
 		'Is "Auto-close issues with merged linked pull requests" switched off? A new repo has it on. https://github.com/example-org/repo/settings (General, Issues)',
-	wiki: 'Can everybody edit the wiki ("Restrict editing to collaborators only" is off)? In a new repo only collaborators can. https://github.com/example-org/repo/settings (Features)',
+	wiki: 'Can everybody edit the wiki ("Restrict editing to collaborators only" is off)? In a new repo only collaborators can (no wiki: no). https://github.com/example-org/repo/settings (Features)',
 	lfs: 'Is "Include Git LFS objects in archives" on? A new repo has it off. https://github.com/example-org/repo/settings (Archives)',
 	pushes:
 		'Under "Pushes", is there a limit on how many branches and tags one push may change? A new repo has none. https://github.com/example-org/repo/settings (General, Pushes)',
@@ -41,7 +41,7 @@ const LINES: Record<string, string> = {
 	prebuilds:
 		'Under "Codespaces", is a prebuild set up? A new repo has none. https://github.com/example-org/repo/settings (menu: Codespaces)',
 	reviews:
-		'Under "Code review limits", may only chosen people approve pull requests? In a new repo everybody may. https://github.com/example-org/repo/settings (menu: Moderation options, Code review limits)',
+		'Is "Limit to users explicitly granted read or higher access" on (under "Code review limits")? A new repo has it off (not there: no). https://github.com/example-org/repo/settings (menu: Moderation options, Code review limits)',
 	reports:
 		'Is "Reported content" set to anything other than "Prior contributors and collaborators"? A new repo has that one. https://github.com/example-org/repo/settings (menu: Moderation options, Reported content)',
 	dependabot:
@@ -55,7 +55,7 @@ const NAMES = Object.keys(LINES);
 
 const question = (names: readonly string[] = NAMES, repo = "example-org/repo"): string =>
 	[
-		`Are any of these in use in ${repo}, or in another repo of ${repo.split("/")[0]}? GitHub shows them to no program, and the new repo won't have them. Nothing is changed by answering. "In use" means anything other than what a new repo has. For each, say no, not sure, or yes with the value in your words.`,
+		`Are any of these in use in ${repo}, or in another repo of ${repo.split("/")[0]}? GitHub shows them to no program, and the new repo won't have them. Nothing is changed by answering. "In use" means anything other than what a new repo has. For each, say no (in no repo of ${repo.split("/")[0]}), not here (not in this repo; you don't know about the others), not sure, or yes with the value in your words.`,
 		...names.map((name) => `- ${name}: ${LINES[name]!.replaceAll("example-org/repo", repo)}`)
 	].join("\n");
 
@@ -76,11 +76,19 @@ const PLACES: Record<string, string> = Object.fromEntries(
 	NAMES.map((name) => [name, LINES[name]!.slice(LINES[name]!.indexOf("https://"))])
 );
 const place = (name: string, repo = "example-org/repo"): string => `  ${LABELS[name]}: ${PLACES[name]!.replace("example-org/repo", repo)}`;
+const labels = (names: readonly string[]): string => names.map((name) => LABELS[name]).join(", ");
+/** The one line of a repo's settings nobody asked about. */
+const unaskedLine = (names: readonly string[], repo = "example-org/repo"): string => {
+	const pages = [...new Set(names.map((name) => (name === "marketplace" ? "releases" : "settings")))];
+	return `${UNASKED} ${labels(names)} — ${pages.map((page) => `https://github.com/${repo}/${page}`).join(" ")}`;
+};
+const EVERY = "As in a new repo, in every repo of example-org, as you said on Dec 1, 2026:";
+const NOTHING = { used: {}, here: [], unsure: [], unused: {} };
 
 type World = ReturnType<typeof harness>;
 interface Answer {
 	summary: string[];
-	detail: { ask?: string };
+	detail: { ask?: string; items?: Array<Record<string, unknown>> };
 }
 
 /** A harness with no chain yet, two repos of one owner and one of another. */
@@ -89,6 +97,7 @@ function world(over: Record<string, unknown> = {}): World {
 	const repos: Record<string, Record<string, unknown>> = {
 		"example-org/repo": { id: 11, ownerId: 5 },
 		"example-org/clean": { id: 12, ownerId: 5 },
+		"example-org/third": { id: 14, ownerId: 5 },
 		"other-org/repo": { id: 13, ownerId: 6 }
 	};
 	vi.mocked(h.github.identity).mockImplementation(async (name: string) =>
@@ -147,6 +156,14 @@ describe("the question", () => {
 		const names = NAMES.filter((name) => name !== "archive" && name !== "reports");
 		expect(answer.detail.ask).toBe(`The owner wasn't asked about 9 settings. ${WAITED}\n\n${question(names)}`);
 	});
+
+	it("leaves out the Marketplace for a repo without a release", async () => {
+		const h = world();
+		vi.mocked(h.github.destructionSet).mockResolvedValue(READ_SET() as never);
+		const answer = await reserve(h);
+		const names = NAMES.filter((name) => name !== "marketplace");
+		expect(answer.detail.ask).toBe(`The owner wasn't asked about 10 settings. ${WAITED}\n\n${question(names)}`);
+	});
 });
 
 describe("the approval", () => {
@@ -155,23 +172,55 @@ describe("the approval", () => {
 		const answer = await reserve(h, ANSWERS);
 		expect(block(answer)).toEqual([
 			HEADING,
-			"Not in use in any repo of example-org, as you said on Dec 1, 2026: Closing issues when a pull request merges, Limit on refs per push",
-			"In use here, to be put back by hand at the end:",
+			`${EVERY} ${labels(["closing", "pushes"])}`,
+			"Different from a new repo here, to be put back by hand at the end:",
 			'  LFS files in downloads: "release archives need them"',
 			`  ${PLACES.lfs}`,
 			"Not sure. Look now, or this may be lost:",
 			place("reviews"),
-			UNASKED,
-			...REST.map((name) => place(name)),
+			unaskedLine(REST),
 			CLOSING
 		]);
 		expect(answer.detail.ask).toBe(`The owner wasn't asked about 7 settings. ${WAITED}\n\n${question(REST)}`);
 		expect(owners(h)).toBeUndefined();
 		const opened = await open(h);
-		expect(chainOf(h)!.switches).toEqual({ used: ANSWERS.used, unsure: ["reviews"], unasked: REST });
 		const at = expect.any(String);
+		expect(chainOf(h)!.switches).toEqual({
+			used: { lfs: { value: "release archives need them" } },
+			here: [],
+			unsure: ["reviews"],
+			unused: { closing: at, pushes: at }
+		});
 		expect(owners(h)).toEqual({ "5": { closing: { at, version: 1 }, pushes: { at, version: 1 } } });
 		expect(JSON.stringify(opened.audit)).not.toContain("release archives");
+	});
+
+	it('says "not here" for this repo, and keeps nothing for the owner', async () => {
+		const h = world();
+		const answer = await reserve(h, { here: ["lfs", "wiki"] });
+		expect(block(answer)).toContain(`As in a new repo, here: ${labels(["wiki", "lfs"])}`);
+		await open(h);
+		expect(chainOf(h)!.switches).toEqual({ ...NOTHING, here: ["lfs", "wiki"] });
+		expect(owners(h)).toEqual({ "5": {} });
+		later(h);
+		expect((await reserve(h, undefined, { repo: "clean" })).detail.ask).toContain("- lfs: ");
+	});
+
+	it("shows an answer about a setting the repo wasn't asked about", async () => {
+		const answer = await reserve(world({ private: true }), { used: { archive: "off" } });
+		expect(block(answer)).toContain('  Archive Program: "off"');
+		const outside = answer.summary.filter((line) => !block(answer).includes(line)).join("\n");
+		expect(outside).not.toContain("Archive Program");
+	});
+
+	it("leaves what is as in a new repo out of manual.md", async () => {
+		const h = world();
+		await reserve(h, { unused: ["closing"], here: ["lfs"] });
+		await open(h);
+		const manual = JSON.stringify(h.readState().manual);
+		expect(manual).toContain(LABELS.wiki);
+		expect(manual).not.toContain(LABELS.closing);
+		expect(manual).not.toContain(LABELS.lfs);
 	});
 
 	it("names no asked setting a second time", async () => {
@@ -184,9 +233,9 @@ describe("the approval", () => {
 	it("lists every setting as not asked where nothing was answered", async () => {
 		const h = world();
 		const answer = await reserve(h);
-		expect(block(answer)).toEqual([HEADING, UNASKED, ...NAMES.map((name) => place(name)), CLOSING]);
+		expect(block(answer)).toEqual([HEADING, unaskedLine(NAMES), CLOSING]);
 		await open(h);
-		expect(chainOf(h)!.switches).toEqual({ used: {}, unsure: [], unasked: NAMES });
+		expect(chainOf(h)!.switches).toEqual(NOTHING);
 	});
 
 	it("an approval saved without the answers counts as not asked", async () => {
@@ -196,7 +245,7 @@ describe("the approval", () => {
 			delete (state.reservation as { switches?: unknown }).switches;
 		});
 		await open(h);
-		expect(chainOf(h)!.switches).toEqual({ used: {}, unsure: [], unasked: NAMES });
+		expect(chainOf(h)!.switches).toEqual(NOTHING);
 		expect(owners(h)).toBeUndefined();
 	});
 
@@ -205,7 +254,7 @@ describe("the approval", () => {
 		vi.mocked(h.github.readSnapshot).mockRejectedValue(new Error("no answer"));
 		await reserve(h, ANSWERS);
 		await expect(open(h)).rejects.toMatchObject({ message: expect.stringContaining("the snapshot read failed") });
-		expect(chainOf(h)!.switches).toEqual({ used: ANSWERS.used, unsure: ["reviews"], unasked: REST });
+		expect(chainOf(h)!.switches).toMatchObject({ used: { lfs: { value: "release archives need them" } }, unsure: ["reviews"] });
 		expect(Object.keys(owners(h)!["5"]!)).toEqual(["closing", "pushes"]);
 	});
 });
@@ -219,7 +268,7 @@ describe("what the owner said before", () => {
 		later(h);
 		return h;
 	}
-	const before = "Not in use in any repo of example-org, as you said on Dec 1, 2026: LFS files in downloads";
+	const before = `${EVERY} LFS files in downloads`;
 
 	it("is not asked for the owner's next repo, and is printed with its day", async () => {
 		const answer = await reserve(await once(), undefined, { repo: "clean" });
@@ -239,6 +288,13 @@ describe("what the owner said before", () => {
 		expect(owners(h)).toEqual({ "5": {} });
 	});
 
+	it("is ended by one repo that isn't sure", async () => {
+		const h = await once();
+		await reserve(h, { unsure: ["lfs"] }, { repo: "clean" });
+		await open(h);
+		expect(owners(h)).toEqual({ "5": {} });
+	});
+
 	it("does not stand for another owner", async () => {
 		const answer = await reserve(await once(), undefined, { owner: "other-org" });
 		expect(answer.detail.ask).toContain("- lfs: ");
@@ -251,7 +307,7 @@ describe("what the owner said before", () => {
 			state.switches!["5"]!.lfs!.version = 2;
 		});
 		const answer = await reserve(h, undefined, { repo: "clean" });
-		expect(block(answer)).toContain(place("lfs", "example-org/clean"));
+		expect(block(answer)).toContain(unaskedLine(NAMES, "example-org/clean"));
 		expect(block(answer)).not.toContain(before);
 	});
 });
@@ -285,7 +341,16 @@ describe("what is refused", () => {
 		["a name in two lists", { unused: ["lfs"], unsure: ["lfs"] }, '"switches" names lfs twice.'],
 		["an empty value", { used: { lfs: " " } }, "The value for lfs is empty."],
 		["a long value", { used: { lfs: `private-words${"x".repeat(200)}` } }, "The value for lfs is longer than 200 characters."],
-		["a line break", { used: { lfs: "private-words\nmore" } }, "The value for lfs has a line break or a control character."]
+		[
+			"a line break",
+			{ used: { lfs: "private-words\nmore" } },
+			"The value for lfs has a line break, a control character or an invisible character."
+		],
+		[
+			"an invisible character",
+			{ used: { lfs: "private-words\u200b" } },
+			"The value for lfs has a line break, a control character or an invisible character."
+		]
 	])("%s", async (_what, switches, words) => {
 		const h = world();
 		const refused = await reserve(h, switches).then(
@@ -312,22 +377,58 @@ describe("a batch opening", () => {
 	it("has each repo's own answers, and saves them with its one code", async () => {
 		const h = world();
 		const answer = await batch(h, [item("repo", { used: { lfs: "archives" }, unused: ["closing"] }), item("clean")]);
-		const text = answer.summary.join("\n");
-		expect(answer.summary.filter((line) => line === HEADING)).toHaveLength(1);
-		expect(answer.summary.filter((line) => line === CLOSING)).toHaveLength(1);
-		expect(answer.summary.filter((line) => line.startsWith("Not in use in any repo of example-org"))).toEqual([
-			"Not in use in any repo of example-org, as you said on Dec 1, 2026: Closing issues when a pull request merges"
-		]);
-		expect(text).toContain('  LFS files in downloads: "archives"');
-		expect(text).toContain(place("lfs", "example-org/clean"));
-		expect(answer.detail.ask).toContain("Are any of these in use in example-org/clean");
+		const summary = answer.summary;
+		expect(summary.filter((line) => line === HEADING)).toHaveLength(1);
+		expect(summary.indexOf(HEADING)).toBeLessThan(summary.findIndex((line) => line.startsWith("1. ")));
+		expect(summary.filter((line) => line === CLOSING)).toHaveLength(1);
+		expect(summary.filter((line) => line.startsWith("As in a new repo, in every repo"))).toEqual([`${EVERY} ${LABELS.closing}`]);
+		expect(summary).toContain('  LFS files in downloads: "archives"');
+		expect(summary).toContain(
+			unaskedLine(
+				NAMES.filter((name) => name !== "closing"),
+				"example-org/clean"
+			)
+		);
+		expect(answer.detail.ask).toContain(
+			"Are any of these in use in example-org/repo and example-org/clean, or in another repo of example-org?"
+		);
+		expect(answer.detail.ask!.split("Are any of these")).toHaveLength(2);
+		for (const each of answer.detail.items!) expect(each).not.toHaveProperty("switches");
 		await h.call({ action: "batch_approve", reservationId: h.readState().reservation!.id, otp: "123456", ...ARGS });
 		expect(Object.keys(owners(h)!["5"]!)).toEqual(["closing"]);
 		const { grantId } = h.readState().grants[0]!;
 		await h.call({ action: "batch_draw", grantId, owner: "example-org", repo: "repo", ...ARGS });
-		expect(chainOf(h)!.switches!.used).toEqual({ lfs: "archives" });
-		expect(chainOf(h)!.switches!.unasked).not.toContain("closing");
+		expect(chainOf(h)!.switches).toEqual({ ...NOTHING, used: { lfs: { value: "archives" } }, unused: { closing: expect.any(String) } });
 		expect(chainOf(h, 12)).toBeUndefined();
+	});
+
+	it("draws what its approval said, whatever another opening says meanwhile", async () => {
+		const h = world();
+		await reserve(h, { unused: ["lfs"] });
+		await open(h);
+		later(h);
+		await batch(h, [item("clean")]);
+		await h.call({ action: "batch_approve", reservationId: h.readState().reservation!.id, otp: "123456", ...ARGS });
+		const { grantId } = h.readState().grants[0]!;
+		h.clock.t += 3_600_000;
+		await reserve(h, { used: { lfs: "on there" } }, { repo: "third" });
+		await open(h);
+		expect(owners(h)).toEqual({ "5": {} });
+		await h.call({ action: "batch_draw", grantId, owner: "example-org", repo: "clean", ...ARGS });
+		expect(chainOf(h, 12)!.switches!.unused).toEqual({ lfs: expect.any(String) });
+	});
+
+	it("fits 25 repos nobody was asked about, one line each", async () => {
+		const h = world();
+		const repos = Array.from({ length: 25 }, (_, i) => `r${i + 1}`);
+		vi.mocked(h.github.identity).mockImplementation(
+			async (name: string) => ({ id: 100 + Number(name.split("/r")[1]), fullName: name, ownerId: 5 }) as never
+		);
+		const answer = await batch(
+			h,
+			repos.map((repo) => item(repo))
+		);
+		for (const repo of repos) expect(answer.summary).toContain(unaskedLine(NAMES, `example-org/${repo}`));
 	});
 
 	it("is refused where one repo uses what another says the owner doesn't use", async () => {
@@ -337,5 +438,11 @@ describe("a batch opening", () => {
 				'"switches" says lfs is in use in example-org/clean, and "unused" at example-org/repo says no repo of example-org uses it. Nothing was reserved.'
 		});
 		expect(h.readState().reservation).toBeNull();
+	});
+
+	it("is refused where one repo isn't sure of what another says the owner doesn't use", async () => {
+		await expect(batch(world(), [item("repo", { unused: ["lfs"] }), item("clean", { unsure: ["lfs"] })])).rejects.toMatchObject({
+			message: expect.stringContaining('"switches" says lfs is not sure in example-org/clean')
+		});
 	});
 });
