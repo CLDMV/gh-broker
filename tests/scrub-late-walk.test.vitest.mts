@@ -251,3 +251,18 @@ describe("33e: a further session can be reserved during the stop", () => {
 		expect(h.readState().reservation).not.toBeNull();
 	});
 });
+
+describe("issue_transfer_back refused and not refunded", () => {
+	it("says that neither the claim nor the transfer's entry could be saved", async () => {
+		const h = rig(walkChain({ deleteSent: undefined, deleteCleared: undefined }));
+		fn(h.github.transferNode).mockImplementation(async () => {
+			vi.spyOn(h.store, "write").mockImplementation(() => {
+				throw new Error("disk full");
+			});
+			throw Object.assign(new Error("Resource not accessible"), { status: 403 });
+		});
+		await expect(back(h)).rejects.toThrow(
+			"Resource not accessible; the chain's claim was not released (disk full); the transfer's entry could not be taken back (disk full)"
+		);
+	});
+});
