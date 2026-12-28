@@ -41,6 +41,21 @@ declare module "@octokit/types" {
 				headers: Record<string, unknown>;
 			};
 		};
+		// Actions policies of a repo, which the map does not carry:
+		// https://docs.github.com/en/rest/actions/policies
+		"GET /repos/{owner}/{repo}/actions/policies": {
+			parameters: { owner: string; repo: string; has_parents?: boolean; per_page?: number; page?: number };
+			response: {
+				data: { total_count: number; policies: Array<Record<string, unknown>> };
+				status: number;
+				url: string;
+				headers: Record<string, unknown>;
+			};
+		};
+		"GET /repos/{owner}/{repo}/actions/policies/{policy_id}": {
+			parameters: { owner: string; repo: string; policy_id: number };
+			response: { data: Record<string, unknown>; status: number; url: string; headers: Record<string, unknown> };
+		};
 		// The GraphQL endpoint (its body is dynamic by nature — the queries are validated
 		// against GitHub's published schema by the gate test):
 		// https://docs.github.com/en/graphql/guides/forming-calls-with-graphql

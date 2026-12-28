@@ -229,26 +229,55 @@ describe("unread and thrown", () => {
 
 	it.each([
 		["topics", repoIs({ topics: [1] }), "repo.topics", "topics"],
-		["a switch in the repo's answer", repoIs({ allow_forking: undefined }), "repo.forking", "allow_forking"],
+		["a switch that is one", repoIs({ allow_forking: "no" }), "repo.forking", "allow_forking"],
 		["the visibility", repoIs({ private: undefined }), "the repo", "private"],
 		["a GraphQL field", { "POST /graphql": { data: { data: { repository: {} } } } }, "repo.pulls-policy", "issueCreationPolicy"],
 		["a field of a single answer", { [`${R}/immutable-releases`]: { data: {} } }, "security.immutable-releases", "enabled"],
-		["a field of a row", { [KEYS]: { data: [{ id: 3, title: "ci", key: "k", read_only: true }] } }, "people.deploy-keys", "enabled"],
+		["a field of a row", { [KEYS]: { data: [{ id: 3, title: "ci", key: "k" }] } }, "people.deploy-keys", "read_only"],
 		[
 			"an invitee's name",
 			{ [`${R}/invitations`]: { data: [{ id: 2, invitee: {}, permissions: "read", expired: false }] } },
 			"people.invitations",
 			"login"
 		],
-		["the claim keys", { [`${R}/actions/oidc/customization/sub`]: { data: { use_default: false } } }, "actions.oidc", "include_claim_keys"],
-		[
-			"a site's source",
-			{ [`${R}/pages`]: { data: { build_type: "legacy", cname: null, https_enforced: true, public: true } } },
-			"pages.site",
-			"source"
-		]
+		["a site's branch", { [`${R}/pages`]: { data: { cname: null, public: true, source: { path: "/" } } } }, "pages.site", "branch"]
 	])("throws an answer without %s as malformed", async (_what, over, id, field) => {
 		await expect(read(over)).rejects.toThrow(`${id} was not read: GitHub's answer has no usable ${field}`);
+	});
+
+	it.each([
+		["topics", repoIs({ topics: undefined }), "repo.topics", {}],
+		["a switch", repoIs({ has_pull_requests: undefined }), "repo.pulls-switch", {}],
+		["forking", repoIs({ allow_forking: undefined }), "repo.forking", {}],
+		["the pull request policy", repoIs({ pull_request_creation_policy: undefined }), "repo.pulls-policy", { issues: "ALL" }],
+		[
+			"an invitation's expired",
+			{ [`${R}/invitations`]: { data: [{ id: 2, invitee: null, permissions: "read" }] } },
+			"people.invitations",
+			[{ login: null, permissions: "read" }]
+		],
+		[
+			"a key's enabled",
+			{ [KEYS]: { data: [{ id: 3, title: "ci", key: "k", read_only: true }] } },
+			"people.deploy-keys",
+			[{ title: "ci", key: "k", read_only: true }]
+		],
+		[
+			"the claim keys",
+			{ [`${R}/actions/oidc/customization/sub`]: { data: { use_default: false } } },
+			"actions.oidc",
+			{ use_default: false }
+		],
+		["a site's optional fields", { [`${R}/pages`]: { data: { cname: null, public: true } } }, "pages.site", { cname: null, public: true }],
+		[
+			"a policy's rules",
+			{ [`${R}/actions/policies/{policy_id}`]: { data: { id: 7, name: "pin", target: "repository", enforcement: "active" } } },
+			"actions.policies",
+			[{ name: "pin", target: "repository", enforcement: "active" }]
+		]
+	])("leaves %s out of the value when GitHub didn't say", async (_what, over, id, value) => {
+		const { got } = await read(over);
+		expect(got[id]).toStrictEqual({ value });
 	});
 
 	it("takes anything but a 204 for no answer about Dependabot alerts", async () => {
@@ -272,11 +301,11 @@ describe("the table", () => {
 		for (const id of Object.keys(READ_SETTINGS)) expect(known, id).toContain(id);
 	});
 
-	it("needs only permissions that are on the docs' list for the scrub token, Pages excepted", () => {
+	it("needs only permissions that are on the docs' list for the scrub token", () => {
 		const docs = readFileSync("docs/scrub.md", "utf8");
 		const list = docs.slice(docs.indexOf("### The scrub PAT's permissions"), docs.indexOf("### The packages token"));
 		// Every fine-grained token has Metadata.
 		const missing = Object.entries(READ_SETTINGS).filter(([, { needs }]) => needs !== "Metadata" && !list.includes(`- **${needs}:**`));
-		expect(missing.map(([id, { needs }]) => [id, needs])).toEqual([["pages.site", "Pages"]]);
+		expect(missing.map(([id]) => id)).toEqual([]);
 	});
 });

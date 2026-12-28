@@ -187,6 +187,7 @@ Create the PAT as a fine-grained PAT with **All repositories** access, and give 
 
 - **Dependabot secrets**
 - **Discussions**
+- **Pages:** how a repo's Pages site is set, read with the repo's other settings. Without it the Pages settings of a repo that has a site are named as unread.
 - **Pull requests**
 - **Repository security advisories**
 - **Secrets:** the Actions secrets
