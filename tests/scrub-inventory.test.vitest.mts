@@ -386,9 +386,7 @@ describe("manual.md is built from the table", () => {
 	it("8: a second snapshot adds no line twice", async () => {
 		const { h, lines } = await single(kinds());
 		await h.call(snapshot);
-		// The line about the waiting environments is older than the table and is written each time.
-		const others = (all: string[]): string[] => all.filter((line) => !line.startsWith("environment(s) "));
-		expect(others(await manual(h))).toEqual(others(lines));
+		expect(await manual(h)).toEqual(lines);
 	});
 
 	it("9: a batch open's draw writes the same lines as a single open", async () => {
