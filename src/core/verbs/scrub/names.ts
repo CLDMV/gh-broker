@@ -1,4 +1,19 @@
-/** The forms of the names a scrub call gives. */
+/**
+ *
+ *	@Project: @cldmv/gh-broker
+ *	@Filename: src/core/verbs/scrub/names.ts
+ *	@Date: 2026-12-27T00:00:00-08:00 (1798358400)
+ *	@Author: Nate Corcoran <CLDMV>
+ *	@Email: <Shinrai@users.noreply.github.com>
+ *	-----
+ *	@Last modified by: Nate Corcoran <CLDMV> (Shinrai@users.noreply.github.com)
+ *	@Last modified time: 2026-12-27T00:00:00-08:00 (1798358400)
+ *	-----
+ *	@Copyright: Copyright (c) 2013-2026 Catalyzed Motivation Inc. All rights reserved.
+ *
+ */
+
+/** The forms of the names a scrub call gives, and of a package name. */
 
 import { PACKAGE_NAME_MAX } from "../npm-registry.ts";
 

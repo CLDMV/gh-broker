@@ -16,9 +16,9 @@
 /** The argument list of the scrub actions (#387): what each builder accepts, and that the list's parts agree. */
 
 import { describe, expect, it } from "vitest";
+import * as barrel from "../src/core/index.ts";
+import { SCRUB_ACTIONS, SCRUB_LIST } from "../src/core/verbs/scrub/actions.ts";
 import {
-	SCRUB_ACTIONS,
-	SCRUB_LIST,
 	anyValue,
 	code,
 	flag,
@@ -32,7 +32,7 @@ import {
 	wholeNumber,
 	type Arg,
 	type Case
-} from "../src/core/verbs/scrub/actions.ts";
+} from "../src/core/verbs/scrub/arguments.ts";
 
 const WRONG: unknown[] = [undefined, null, {}, [], ""];
 
@@ -76,8 +76,34 @@ describe("the builders of the argument list", () => {
 	});
 });
 
+describe("the package's public names", () => {
+	const internal = [
+		"SCRUB_LIST",
+		"helpSchema",
+		"text",
+		"wholeNumber",
+		"flag",
+		"code",
+		"oneOf",
+		"listOf",
+		"mapOf",
+		"objectOf",
+		"anyValue",
+		"optional"
+	];
+
+	it.each(internal)("%s is not one of them", (name) => {
+		expect(Object.keys(barrel)).not.toContain(name);
+	});
+
+	it("still has the actions", () => {
+		expect(barrel.SCRUB_ACTIONS).toBe(SCRUB_ACTIONS);
+	});
+});
+
 describe("the argument list", () => {
 	const names = (c: Case): string[] => [...c.takes, ...(c.may ?? []), ...Object.keys(c.forms ?? {})];
+	const served = (action: string): Record<string, unknown> => ({ ...SCRUB_ACTIONS.find((a) => a.action === action)?.schema });
 
 	it.each(SCRUB_LIST.map((entry) => [entry.action, entry] as const))("%s names only arguments it has", (_action, entry) => {
 		const known = Object.keys(entry.args);
@@ -89,8 +115,22 @@ describe("the argument list", () => {
 			// A choice inside a case names what an item of the case's list takes.
 			const inner = Object.values(c.choose?.cases ?? {}).flatMap(names);
 			for (const name of names(c)) expect(known).toContain(name);
-			for (const name of inner) expect(JSON.stringify(entry.args.items?.schema)).toContain(`"${name}":`);
+			for (const name of inner) expect(entry.args.items?.schema).toHaveProperty(["items", "properties", name]);
 		}
+	});
+
+	it.each(SCRUB_LIST.map((entry) => [entry.action, entry] as const))("%s uses every argument it has", (_action, entry) => {
+		if (!entry.choose) return;
+		const cases = Object.values(entry.choose.cases);
+		const inner = cases.flatMap((c) => Object.values(c.choose?.cases ?? {}).flatMap(names));
+		const used = new Set([...(entry.common ?? []), entry.choose.by, ...cases.flatMap(names)]);
+		expect(Object.keys(entry.args).filter((name) => !used.has(name))).toEqual([]);
+		const itemNames = new Set(["owner", "repo", ...inner]);
+		const items: unknown = entry.args.items?.schema.items;
+		if (inner.length > 0) expect(items).toHaveProperty("properties");
+		if (inner.length > 0) for (const name of Object.keys(Object(Object(items).properties))) expect(itemNames).toContain(name);
+		for (const choice of [entry.choose, ...cases.flatMap((c) => c.choose ?? [])])
+			expect(entry.args[choice.by]?.schema.enum).toEqual(Object.keys(choice.cases));
 	});
 
 	it("gives reserve's rules as before: one for the last kind with what the others share, one for each that needs more", () => {
@@ -102,8 +142,36 @@ describe("the argument list", () => {
 		]);
 	});
 
-	it("is what the help serves, in the same order", () => {
+	it("serves the actions in the list's order", () => {
 		expect(SCRUB_ACTIONS.map((a) => a.action)).toEqual(SCRUB_LIST.map((e) => e.action));
-		for (const [i, entry] of SCRUB_LIST.entries()) expect(SCRUB_ACTIONS[i]?.schema).toEqual(helpSchema(entry));
+	});
+
+	it("serves relink's rule and reserve's items as before", () => {
+		const fields = ["sub_issue", "issue_type", "labels", "milestone"];
+		expect(served("relink").allOf).toEqual([
+			{ if: { properties: { field: { enum: fields } }, required: ["field"] }, then: { required: ["value"] } }
+		]);
+		const count = { type: "object" };
+		const items = Object(Object(served("reserve").properties).items);
+		expect(items.type).toBe("array");
+		expect(items.minItems).toBe(1);
+		expect(items.items).toEqual({
+			type: "object",
+			additionalProperties: false,
+			properties: {
+				owner: { type: "string", description: "the repo owner" },
+				repo: { type: "string", description: "the repo name" },
+				accept: { type: "array", items: { type: "string", enum: ["release.tags"] }, description: 'as "accept" above' },
+				budgets: { ...count, description: 'step "open": one non-negative integer per budget name, their sum ≤ maxOps' },
+				pulls: { ...count, description: 'step "delete": { saved: n } when the repo has pull requests' },
+				packages: {
+					type: "array",
+					items: { type: "string" },
+					description:
+						'step "npm_ack": the packages the ack covers, non-empty, including every package with a provenance-attested version on the registry'
+				}
+			},
+			required: ["owner", "repo"]
+		});
 	});
 });
