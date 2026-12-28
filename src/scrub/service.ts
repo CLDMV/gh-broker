@@ -41,7 +41,7 @@ import { OtpRefusal, type Caller, type OtpAudit } from "../types.ts";
 import type { ScrubAudit, ScrubCallOutcome, ScrubVerbs } from "../router-core.ts";
 import type { ScrubDispatchEntry } from "../core/types.ts";
 import { SCRUB_ACTIONS, SCRUB_ACTION_ARG, SCRUB_ACTION_NAMES, SCRUB_BUDGETS, SCRUB_TOOL } from "../core/verbs/scrub/actions.ts";
-import { busyReading, clockHint, unreadReason, type ScrubStore } from "./store.ts";
+import { busyReading, clockHint, lockedState, saveRefused, unreadReason, unreadRefusal, type ScrubStore } from "./store.ts";
 import type { ScrubRepoIds } from "./setup.ts";
 import {
 	effectiveNow,
@@ -229,6 +229,13 @@ function unusableState(
 	const advice = `scrub's state file became unreadable: ask the user to run "sudo gh-broker scrub reset".`;
 	if (at === "unsent") return `${advice} Nothing was changed on GitHub`;
 	return at === "started" ? `${advice} ${sent}.` : `${advice} Nothing was ${at}.`;
+}
+
+/** The words of a save that failed after GitHub did `did`. A message that says itself the result wasn't saved stays. */
+function unsavedWords(message: string, did: string, warn: string): string {
+	const said = !did || message.includes("result was not saved");
+	const words = said ? message : `${did}${message.includes("is not recorded") ? "" : " — this is not recorded"}: ${message}`;
+	return warn ? `${words.replace(/\.$/, "")}. ${warn}` : words;
 }
 
 const refundUnsaved = (why: string): string => `the refund could not be saved (${why}), so the op stays counted`;
@@ -789,7 +796,7 @@ export class ScrubService implements ScrubVerbs {
 	/** A usable state, re-read inside the section; the dispatcher checked it, so this fails closed only on a race. */
 	private mustRead(): ScrubState {
 		const read = this.store.read();
-		if (!read.ok) throw new ScrubRefusal(unusableState(read, "started"));
+		if (!read.ok) throw unreadRefusal(read, new ScrubRefusal(unusableState(read, "started")));
 		return read.state;
 	}
 
@@ -1424,8 +1431,7 @@ export class ScrubService implements ScrubVerbs {
 						)} — before treating a delete confirmed after a crash as final, check the original wasn't transferred. Nothing was reserved.`,
 						{ scrub: { action: "reserve", scrubId: scrub.scrubId, chain: chainByName.oldName, target: fullName } }
 					);
-				await this.store.run(() => {
-					const state = this.mustRead();
+				await this.savingAnswer("", (state) => {
 					const scrub2 = state.scrubs[scrub.scrubId];
 					if (!scrub2)
 						throw new ScrubRefusal("the scrub's record vanished while the section ran — refusing fail closed", {
@@ -2383,20 +2389,10 @@ export class ScrubService implements ScrubVerbs {
 		};
 	}
 
-	/**
-	 * Revoke every LIVE grant of one scrub (§3c), from inside a store section: a PC halt
-	 * on any chain of the scrub revokes them at the moment it's recorded. Returns the
-	 * grants it revoked (the caller audits).
-	 */
-	private revokeScrubGrants(scrubId: string, reason: BatchRevocation): BatchGrantRecord[] {
-		// The caller's state is stale after its own writeChain (the halt): read fresh, so
-		// the revocation's write cannot overwrite the halt with the pre-halt chains.
-		const fresh = this.mustRead();
-		const now = this.effectiveNow(fresh);
-		const revoked: BatchGrantRecord[] = [];
-		const grants = fresh.grants.map((g) => {
+	private endedGrants(state: ScrubState, scrubId: string, reason: BatchRevocation) {
+		const now = this.effectiveNow(state);
+		return state.grants.map((g) => {
 			if (g.scrubId !== scrubId || !grantLive(g, now)) return g;
-			revoked.push(g);
 			// M6: a revocation drops the grant's ready items, like the binding-mismatch
 			// path does — a revoked grant draws nothing.
 			return {
@@ -2405,8 +2401,6 @@ export class ScrubService implements ScrubVerbs {
 				items: g.items.map((i) => (i.status === "ready" ? { ...i, status: "dropped" as const, reason: "revoked" } : i))
 			};
 		});
-		if (revoked.length > 0) this.store.write({ ...fresh, grants });
-		return revoked;
 	}
 
 	/**
@@ -3321,8 +3315,7 @@ export class ScrubService implements ScrubVerbs {
 		const followUp = await this.ownerListHas(a.owner, a.repoId, sent.ownerType);
 		if (!(followUp.complete && !followUp.present))
 			return fail(`the delete landed, but ${this.unconfirmedDeleteWhy(followUp.present, followUp.complete, followUp.capHit)}`);
-		await this.store.run(() => {
-			const state = this.mustRead();
+		await this.savingAnswer("", (state) => {
 			const fresh = (message: string): ScrubRefusal =>
 				new ScrubRefusal(message, { scrub: context, ...(otpAudit ? { otp: otpAudit } : {}) });
 			const scrub2 = state.scrubs[a.start.scrub.scrubId];
@@ -3356,11 +3349,12 @@ export class ScrubService implements ScrubVerbs {
 					}
 				});
 			} catch (err) {
-				throw fresh(
+				const refusal = fresh(
 					`the delete was sent and the repo is gone, but its confirmed record could not be saved (${errMessage(err)}). ${
 						single ? "Reserve the delete again: that confirms it." : "Reserve the delete on its own: that confirms it."
 					}`
 				);
+				throw Object.assign(refusal, { cause: err });
 			}
 		});
 		return {
@@ -4425,15 +4419,43 @@ export class ScrubService implements ScrubVerbs {
 	}
 
 	/**
+	 * The save of what GitHub answered: the section gets a fresh read. A save refused because of another writer runs
+	 * the section once more, with all its checks, under the lock: it waits for that writer, or tries once when a wait
+	 * for the same one already ran out. `did` says what GitHub did, if it did something; `warn` what must not be done
+	 * for the record's sake.
+	 */
+	private savingAnswer<T>(
+		did: string,
+		section: (state: ScrubState) => T,
+		{ read = (): ScrubState => this.mustRead(), warn = "" } = {}
+	): Promise<T> {
+		return this.store.run(() => {
+			try {
+				try {
+					return section(read());
+				} catch (err) {
+					if (!saveRefused(err)) throw err;
+					return lockedState(this.store.path, 500, () => section(read()));
+				}
+			} catch (err) {
+				if (err instanceof Error) err.message = unsavedWords(err.message, did, warn);
+				throw err;
+			}
+		});
+	}
+
+	/**
 	 * A save made after GitHub refused: a claim release, a partial record or a refund. It reads the state itself,
 	 * never throws, and returns the words for the end of the message, so it never takes the place of GitHub's error.
 	 */
 	private async savingAfter(section: (state: ScrubState) => string, unsaved: (why: string) => string): Promise<string> {
 		try {
-			return await this.store.run(() => {
-				const read = this.store.read();
-				if (!read.ok) throw new Error(unreadReason(read));
-				return section(read.state);
+			return await this.savingAnswer("", section, {
+				read: () => {
+					const read = this.store.read();
+					if (read.ok) return read.state;
+					throw unreadRefusal(read, new Error(unreadReason(read)));
+				}
 			});
 		} catch (err) {
 			return unsaved(errMessage(err));
@@ -4456,18 +4478,26 @@ export class ScrubService implements ScrubVerbs {
 		section: (state: ScrubState, found: { scrub: ScrubRecord; chain: ChainRecord }) => void
 	): Promise<void> {
 		let busy = false;
-		const saving = this.store.run(() => {
-			// Not `mustRead`: its refusal would keep the op counted.
+		// Not `mustRead`: its refusal would keep the op counted.
+		const unsent = (): ScrubState => {
+			busy = false;
 			const read = this.store.read();
 			if (!read.ok) {
 				busy = read.busy !== undefined;
-				throw new Error(unusableState(read, "unsent"));
+				throw unreadRefusal(read, new Error(unusableState(read, "unsent")));
 			}
-			// A halted chain gets nothing back until root settles it.
-			const live = this.startedChain(read.state, start)?.chain;
-			const kept = live && this.isHalted(live) ? " The op stays counted." : "";
-			section(read.state, this.resolveStartedScope(read.state, caller, context.action, start, `${texts.done}${kept}`));
-		});
+			return read.state;
+		};
+		const saving = this.savingAnswer(
+			"",
+			(state) => {
+				// A halted chain gets nothing back until root settles it.
+				const live = this.startedChain(state, start)?.chain;
+				const kept = live && this.isHalted(live) ? " The op stays counted." : "";
+				section(state, this.resolveStartedScope(state, caller, context.action, start, `${texts.done}${kept}`));
+			},
+			{ read: unsent }
+		);
 		await saving.catch(async (err) => {
 			if (err instanceof ScrubRefusal) throw err;
 			const refund = await this.refundBudget(start, spent, budget);
@@ -4565,8 +4595,7 @@ export class ScrubService implements ScrubVerbs {
 				{ scrub: { action, scrubId: scope.scrub.scrubId, chain: scope.chain.oldName, target: scope.chain.oldName } }
 			);
 		}
-		await this.store.run(() => {
-			const state = this.mustRead();
+		await this.savingAnswer("", (state) => {
 			const chain2 = this.resolveSentScope(state, action, scope).chain;
 			const movedOut = { ...chain2.movedOut };
 			for (const a of settled) {
@@ -5151,11 +5180,15 @@ export class ScrubService implements ScrubVerbs {
 		}
 		let accessGranting: Record<string, number> | undefined;
 		// What the new snapshot holds and doesn't take over, by name or id, never by URL.
-		const skipped: Record<string, string[]> = {};
+		let skipped: Record<string, string[]> = {};
 		const skip = (what: string, name: unknown, how: string): void => void (skipped[what] ??= []).push(`${String(name)} (${how})`);
 		const stays = scope.chain.snapshot === null ? "the chain still has no snapshot" : "the earlier snapshot still counts";
 		const texts = { done: "The snapshot was read; nothing was changed on GitHub.", untouched: `GitHub was only read and ${stays}` };
 		await this.saveOrRefund(scope, caller, context, scope.session, "snapshot", texts, (state, scope2) => {
+			// The save may run this a second time, so it starts over and leaves what was read as it was.
+			skipped = {};
+			accessGranting = undefined;
+			let { orgSecretAccess } = read;
 			const open = scope2.chain.snapshot;
 			// The retake writes kinds back per key; the record stays the snapshot's own type.
 			const kinds: Record<string, unknown> = { ...read.kinds };
@@ -5228,7 +5261,7 @@ export class ScrubService implements ScrubVerbs {
 					for (const scope of ["actions", "dependabot", "variables"] as const)
 						for (const name of read.orgSecretAccess[scope].filter((n) => !orgBefore[scope].includes(n)))
 							skip(scope === "variables" ? "variables" : "secrets", name, scope === "variables" ? "new" : `new, ${scope}`);
-					read.orgSecretAccess = {
+					orgSecretAccess = {
 						actions: inter(orgBefore.actions, read.orgSecretAccess.actions),
 						dependabot: inter(orgBefore.dependabot, read.orgSecretAccess.dependabot),
 						variables: inter(orgBefore.variables, read.orgSecretAccess.variables)
@@ -5261,7 +5294,7 @@ export class ScrubService implements ScrubVerbs {
 			const snapshot = this.recordSnapshot(
 				scope2.scrub.scrubId,
 				scope2.chain,
-				{ kinds, issueState, orgSecretAccess: read.orgSecretAccess }, // the access-granting kinds are filtered in place above
+				{ kinds, issueState, orgSecretAccess }, // the access-granting kinds are filtered in place above
 				this.now(),
 				open ? open.format : SNAPSHOT_FORMAT
 			);
@@ -5478,8 +5511,7 @@ export class ScrubService implements ScrubVerbs {
 		}
 		// The record: the transfer's node id is canonical (an issue transfer can mint a new
 		// node id) — re-key the pre-record when they differ.
-		await this.store.run(() => {
-			const state = this.mustRead();
+		await this.savingAnswer(`issue #${lowest} was transferred to holding`, (state) => {
 			const scope2 = this.resolveSentScope(state, action, scope);
 			const movedOut = { ...scope2.chain.movedOut };
 			const recorded = movedOut[`pending:${node.nodeId}`] ?? {
@@ -5499,8 +5531,7 @@ export class ScrubService implements ScrubVerbs {
 		try {
 			const after = await this.gh.allIssues(scope.chain.oldName);
 			if (after.count === 0) {
-				await this.store.run(() => {
-					const state = this.mustRead();
+				await this.savingAnswer(`the last open issue was transferred to holding`, (state) => {
 					const scope2 = this.resolveSentScope(state, action, scope);
 					if (scope2.chain.phase === "snapshotted") {
 						phaseChanged = true;
@@ -5599,8 +5630,7 @@ export class ScrubService implements ScrubVerbs {
 						)} — before treating a delete confirmed after a crash as final, check the original wasn't transferred`,
 						{ scrub: context }
 					);
-				await this.store.run(() => {
-					const state = this.mustRead();
+				await this.savingAnswer(`the delete landed: the old repo is gone`, (state) => {
 					const chain2 = this.resolveSentScope(state, action, scope).chain;
 					if (chain2.delete.attempted === null || chain2.delete.confirmed !== null) return;
 					this.writeChain(state, scope.scrub.scrubId, {
@@ -5720,8 +5750,7 @@ export class ScrubService implements ScrubVerbs {
 			throw err;
 		}
 		let phaseChanged = false;
-		await this.store.run(() => {
-			const state = this.mustRead();
+		await this.savingAnswer(`the issue was transferred back as #${returned.number}`, (state) => {
 			const scope2 = this.resolveSentScope(state, action, scope);
 			const used = transferUsed();
 			const movedOut = {
@@ -6032,8 +6061,7 @@ export class ScrubService implements ScrubVerbs {
 						context
 					);
 				// 404 and absent: the delete landed — record confirmed (and the phase) without deleting again.
-				await this.store.run(() => {
-					const state = this.mustRead();
+				await this.savingAnswer("", (state) => {
 					const scrub2 = state.scrubs[scrub.scrubId];
 					if (!scrub2)
 						throw new ScrubRefusal("the scrub's record vanished while the section ran — refusing fail closed", {
@@ -6550,8 +6578,7 @@ export class ScrubService implements ScrubVerbs {
 		const chain = scope.chain;
 		let confirmed = ""; // the stage-one stamp's time component, written into the record (the proofId beside it is what the settled compare reads back)
 		let proofId = ""; // the stamp's unique id — the settled compare-and-set's actual discriminator
-		await this.store.run(() => {
-			const state = this.mustRead();
+		await this.savingAnswer(`the repo ${scope.chain.oldName} (id ${newId}) was created`, (state) => {
 			const scope2 = this.resolveSentScope(state, action, scope);
 			// H1 (round 7): compare-and-set inside the mutex against what this call judged.
 			// The pre-read's proven stamp and attempt count must still be the store's, or a
@@ -6666,8 +6693,7 @@ export class ScrubService implements ScrubVerbs {
 			);
 		}
 		let createdPhase: ChainPhase = "created";
-		await this.store.run(() => {
-			const state = this.mustRead();
+		await this.savingAnswer(`the repo ${chain.oldName} (id ${newId}) was created, quieted and described`, (state) => {
 			const scope2 = this.resolveSentScope(state, action, scope);
 			// H1 (round 7): stage four compares the in-mutex stamp against the one this
 			// call's stage one wrote — the chain that reaches `created` here is the one
@@ -6806,8 +6832,7 @@ export class ScrubService implements ScrubVerbs {
 		pre: { mode: "pre"; confirmed: string | null; attempts: number } | { mode: "matched"; matched: string },
 		stamp?: { proofId: string; newId: number }
 	): Promise<ScrubRefusal> {
-		await this.store.run(() => {
-			const state = this.mustRead();
+		await this.savingAnswer(why, (state) => {
 			const scope2 = this.resolveSentScope(state, action, scope);
 			// Round-7 H1, updated round-9 M1: the halt refuses inside the mutex when the
 			// chain moved on — a concurrent repo_create that finished between this call's
@@ -6820,14 +6845,14 @@ export class ScrubService implements ScrubVerbs {
 			else this.requireCreateSection(scope2, sectionContextOf(context, scope2), pre, "halt");
 			// M1: the halt lands through applyHalt — the primary slot first, later ones
 			// accumulated — never a direct write that clobbers haltMore.
+			// A PC halt (design §4c, §3c): every live grant of this scrub is revoked at the
+			// moment the halt is recorded, in the same write.
+			const grants = this.endedGrants(state, scope2.scrub.scrubId, "halt");
 			this.writeChain(
-				state,
+				{ ...state, grants },
 				scope2.scrub.scrubId,
 				this.applyHalt(scope2.chain, { at: iso(this.now()), reason: `${why} (${label})`, kind: "squat", label })
 			);
-			// A PC halt (design §4c, §3c): every live grant of this scrub is revoked at the
-			// moment the halt is recorded, not at the next draw.
-			this.revokeScrubGrants(scope2.scrub.scrubId, "halt");
 		});
 		// The recovery differs by label (round-5 M1): a squatter halt needs a human to
 		// remove the repo at the name; a quieting halt's repo IS the broker's own proven
@@ -7099,8 +7124,7 @@ export class ScrubService implements ScrubVerbs {
 			throw err;
 		}
 		let nextPhase: ChainPhase = phase;
-		await this.store.run(() => {
-			const state = this.mustRead();
+		await this.savingAnswer(`the restore ran on ${scope.chain.oldName}`, (state) => {
 			const scope2 = this.resolveSentScope(state, action, scope);
 			const result = this.recordRestoreResult(state, scope2, applied, failed, (line) =>
 				this.manualLine(scope.scrub.scrubId, scope.chain.oldName, line)
@@ -8019,8 +8043,7 @@ export class ScrubService implements ScrubVerbs {
 			if (unsaved) throw new ScrubRefusal(`the secret access failed (${errMessage(err)})${unsaved}`, { scrub: context });
 			throw err;
 		}
-		await this.store.run(() => {
-			const state = this.mustRead();
+		await this.savingAnswer(`the org secrets and variables were granted to ${scope.chain.oldName}`, (state) => {
 			const scope2 = this.resolveSentScope(state, action, scope);
 			this.writeChain(state, scope2.scrub.scrubId, {
 				...scope2.chain,
@@ -8152,19 +8175,22 @@ export class ScrubService implements ScrubVerbs {
 		// The onboarding run counts ONLY when dry_run was sent as an explicit "false" (M5):
 		// a dry run never counts, and neither does an omitted input.
 		const explicitFalse = sent.dry_run === "false";
-		await this.store.run(() => {
-			const state = this.mustRead();
-			const scope2 = this.resolveSentScope(state, action, scope);
-			const chain = scope2.chain;
-			const dispatches = [
-				...chain.dispatches,
-				{ entry: entryName, workflow: entry.workflow, repo: targetRepo, ref, runId, bound, at: iso(this.now()) }
-			];
-			let onboarding = chain.onboarding;
-			if (isOnboarding && explicitFalse)
-				onboarding = { workflow: entry.workflow, repo: targetRepo, runId, bound, dispatchedAt: iso(this.now()) };
-			this.writeChain(state, scope2.scrub.scrubId, { ...chain, dispatches, ...(onboarding !== chain.onboarding ? { onboarding } : {}) });
-		});
+		await this.savingAnswer(
+			`the workflow ${entry.workflow} was dispatched on ${targetRepo}@${ref} (run ${runId ?? "id not returned"})`,
+			(state) => {
+				const scope2 = this.resolveSentScope(state, action, scope);
+				const chain = scope2.chain;
+				const dispatches = [
+					...chain.dispatches,
+					{ entry: entryName, workflow: entry.workflow, repo: targetRepo, ref, runId, bound, at: iso(this.now()) }
+				];
+				let onboarding = chain.onboarding;
+				if (isOnboarding && explicitFalse)
+					onboarding = { workflow: entry.workflow, repo: targetRepo, runId, bound, dispatchedAt: iso(this.now()) };
+				this.writeChain(state, scope2.scrub.scrubId, { ...chain, dispatches, ...(onboarding !== chain.onboarding ? { onboarding } : {}) });
+			},
+			{ warn: `The workflow was started (run ${runId ?? "id not returned"}): don't send it again just for the record.` }
+		);
 		return {
 			result: { entry: entryName, repo: targetRepo, ref, runId, bound, ...(isOnboarding && explicitFalse ? { onboarding: true } : {}) },
 			audit: { ...context, target: `${targetRepo}@${ref} ${entry.workflow}` }
@@ -8211,8 +8237,7 @@ export class ScrubService implements ScrubVerbs {
 			);
 		if (protection === "unknown") manual.push(`the default branch (${branch})'s protection could not be read (403) — check it by hand`);
 		else if (protection) manual.push(`the default branch (${branch}) has branch protection — compare with the org's standard`);
-		await this.store.run(() => {
-			const state = this.mustRead();
+		await this.savingAnswer("", (state) => {
 			const scope2 = this.resolveStartedScope(state, caller, action, scope, "The settings were read; nothing was changed on GitHub.");
 			for (const line of manual) this.manualLine(scope.scrub.scrubId, scope.chain.oldName, line);
 			this.writeChain(state, scope2.scrub.scrubId, { ...scope2.chain, settingsDiffAt: iso(this.now()) });
@@ -8432,8 +8457,7 @@ export class ScrubService implements ScrubVerbs {
 					: "the onboarding dispatch is unbound (no run id returned) — dispatch it again",
 				{ scrub: context }
 			);
-		await this.store.run(() => {
-			const state = this.mustRead();
+		await this.savingAnswer("", (state) => {
 			const scope2 = this.resolveStartedScope(state, caller, action, scope, "Nothing was changed on GitHub by this call.");
 			// The sessions close with the chain (round-3 item 3): a finished chain frees its
 			// share of the cap.
@@ -8686,17 +8710,11 @@ export class ScrubService implements ScrubVerbs {
 		halt: HaltRecord,
 		why: string
 	): Promise<never> {
-		await this.store.run(() => {
-			const state = this.mustRead();
+		await this.savingAnswer(why, (state) => {
 			const scope2 = this.resolveSentScope(state, action, scope);
 			const sectionContext: ScrubAudit = { ...context, scrubId: scope2.scrub.scrubId };
 			this.requireToken(scope2, tokenHash, sectionContext);
 			this.writeChain(state, scope2.scrub.scrubId, { ...this.applyHalt(scope2.chain, halt), claim: null });
-			// A PC halt (design §4c, §3c): the create's provenance is in question — every
-			// live grant of this scrub is revoked at the moment the halt is recorded, not
-			// at the next draw.
-			if (halt.label === "create-unproven" || halt.label === "create-squatted" || halt.label === "create-quieting")
-				this.revokeScrubGrants(scope2.scrub.scrubId, "halt");
 		});
 		throw new ScrubRefusal(
 			`${why} The chain is halted; the recovery is root's "sudo gh-broker scrub resume ${scope.chain.oldName} --accept-shift"`,
@@ -8951,8 +8969,7 @@ export class ScrubService implements ScrubVerbs {
 			);
 		}
 		let writtenPhase: ChainPhase = scope.chain.phase;
-		await this.store.run(() => {
-			const state = this.mustRead();
+		await this.savingAnswer(`issue #${original} was transferred back as #${landed}`, (state) => {
 			const scope2 = this.resolveSentScope(state, action, scope);
 			const movedOut = { ...scope2.chain.movedOut };
 			delete movedOut[`pending:${sourceNodeId}`];
@@ -9083,8 +9100,7 @@ export class ScrubService implements ScrubVerbs {
 			);
 		}
 		let writtenPhase: ChainPhase = scope.chain.phase;
-		await this.store.run(() => {
-			const state = this.mustRead();
+		await this.savingAnswer(`issue #${original} was rebuilt as #${landed}`, (state) => {
 			const scope2 = this.resolveSentScope(state, action, scope);
 			const nextNumber = landed + 1;
 			// The ORIGINAL node (in holding) is marked rebuilt-pending; the rebuilt issue's
@@ -9297,8 +9313,7 @@ export class ScrubService implements ScrubVerbs {
 			);
 		}
 		let writtenPhase: ChainPhase = scope.chain.phase;
-		await this.store.run(() => {
-			const state = this.mustRead();
+		await this.savingAnswer(`the placeholder was created as #${landed}`, (state) => {
 			const scope2 = this.resolveSentScope(state, action, scope);
 			const nextNumber = landed + 1;
 			const phase = advance({ ...scope2.chain, placeholders: [...scope2.chain.placeholders, nodeId], nextNumber, claim: null }).phase;
@@ -9393,8 +9408,7 @@ export class ScrubService implements ScrubVerbs {
 			throw err; // the delete MAY have landed: the node read refuses the retry's stale placeholder
 		}
 		let writtenPhase: ChainPhase = scope.chain.phase;
-		await this.store.run(() => {
-			const state = this.mustRead();
+		await this.savingAnswer(`the placeholder ${node} was deleted`, (state) => {
 			const scope2 = this.resolveSentScope(state, action, scope);
 			const placeholders = scope2.chain.placeholders.filter((n) => n !== node);
 			const phase = advance({ ...scope2.chain, placeholders }).phase;
@@ -9552,8 +9566,7 @@ export class ScrubService implements ScrubVerbs {
 				);
 		}
 		let phase: ChainPhase = scope.chain.phase;
-		await this.store.run(() => {
-			const state = this.mustRead();
+		await this.savingAnswer(`the original ${node} was deleted from holding`, (state) => {
 			const scope2 = this.resolveSentScope(state, action, scope);
 			const movedOut = { ...scope2.chain.movedOut, [node]: { ...record, resolution: "rebuilt" as const } };
 			phase = advance({ ...scope2.chain, movedOut }).phase;
