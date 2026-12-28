@@ -655,7 +655,7 @@ it("N: at the open a deploy key gets its line in manual.md", async () => {
 });
 
 describe("manual.md has each line once", () => {
-	const PROD = { name: "prod", detail: { protection_rules: [{ type: "wait_timer" }] }, variables: { variables: [] } };
+	const PROD = { name: "prod", detail: { protection_rules: [{ type: "wait_timer", wait_timer: 5 }] }, variables: { variables: [] } };
 	const hook = (id: number, url = "https://example.com/hook") => ({ id, config: { url, secret: "********" } });
 	const unaddressed = { id: 3, config: {} };
 	const kinds = (webhooks: unknown[]) => ({
