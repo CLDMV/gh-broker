@@ -18,7 +18,7 @@
  * the same ones. Nothing here saves.
  */
 
-import { cleanHaltText, scrubWords } from "../escape-text.ts";
+import { cleanHaltText, scrubWords, sentence } from "../escape-text.ts";
 import { shellQuote } from "../shell-quote.ts";
 import { errMessage } from "./narrow.ts";
 import { LOOK_AFTER_MS, openMoves, rootResolve, withoutTransfer, type OpenMove } from "./moves.ts";
@@ -37,7 +37,7 @@ import {
 	requireReadableKinds,
 	waitingEnvironments
 } from "./service.ts";
-import type { ChainRecord, HaltRecord, RestoreFailure } from "./types.ts";
+import type { Settle, ChainRecord, HaltRecord, RestoreFailure } from "./types.ts";
 
 /** The one failure of an item that counts: the last from trying it, else its read failure. */
 function lastFailure(chain: ChainRecord, kind: string, item: string): RestoreFailure | undefined {
@@ -276,16 +276,21 @@ export async function heldRefusal(
 	chain: ChainRecord,
 	reads: {
 		holdingRepoId: () => Promise<number | undefined>;
-		issueNodeById: ScrubGithub["issueNodeById"];
+		/** Where each of up to 100 issues is, in their order. */
+		issueNodesById: ScrubGithub["issueNodesById"];
 	}
 ): Promise<string | undefined> {
 	let holdingId: Promise<number | undefined> | undefined;
 	const holding = () => (holdingId ??= reads.holdingRepoId());
 	const missing: number[] = [];
-	for (const [nodeId, m] of issuesInHolding(chain).filter(([key]) => !key.startsWith("pending:"))) {
-		const node = await reads.issueNodeById(nodeId);
-		const place = await sourcePlace(node, { oldId: chain.oldId, number: m.originalNumber }, holding);
-		if (place.at !== "holding") missing.push(m.originalNumber);
+	const held = issuesInHolding(chain).filter(([key]) => !key.startsWith("pending:"));
+	for (let from = 0; from < held.length; from += 100) {
+		const some = held.slice(from, from + 100);
+		const nodes = await reads.issueNodesById(some.map(([nodeId]) => nodeId));
+		for (const [i, [, m]] of some.entries()) {
+			const place = await sourcePlace(nodes[i], { oldId: chain.oldId, number: m.originalNumber }, holding);
+			if (place.at !== "holding") missing.push(m.originalNumber);
+		}
 	}
 	if (missing.length === 0) return undefined;
 	const issues = missing.map((n) => `#${n}`).join(" ");
@@ -472,7 +477,7 @@ export interface LookReads {
 	identity: (fullName: string) => Promise<{ id: number; fullName: string } | undefined>;
 	ownerListHas: (fullName: string, id: number, ownerType: ChainRecord["ownerType"]) => Promise<{ present: boolean; complete: boolean }>;
 	holdingRepoId: () => Promise<number | undefined>;
-	issueNodeById: ScrubGithub["issueNodeById"];
+	issueNodesById: ScrubGithub["issueNodesById"];
 	/** Where an issue on its way into the recreated repo is. */
 	lookById: (move: OpenMove) => Promise<{ is: string }>;
 }
@@ -503,7 +508,8 @@ export async function lookAt(
 	}
 	// For `batch-identity` the repo is read again, and only then.
 	const still = way === "--after-batch" && mine.some((h) => h.kind === "batch-identity") ? await reads.identity(chain.oldName) : undefined;
-	return { there, startOver, gone, still, ...(why === undefined ? {} : { why }) };
+	// Why a recreated repo that is gone isn't started over is said only where it is gone.
+	return { there, startOver, gone, still, ...(chain.newId !== null && !there && why !== undefined ? { why } : {}) };
 }
 
 /** Why the repo isn't started over when an issue on its way into it is not found, and the ways to go on. */
@@ -514,16 +520,8 @@ function lostMoveWays(chain: ChainRecord, { nodeId, record }: OpenMove): string 
 	return `issue #${record.originalNumber} was being moved into the recreated repo, which is gone, and it is not found in the holding repo: ${lost}; ${elsewhere}; otherwise, retire the chain: sudo gh-broker scrub retire ${name}`;
 }
 
-/** What an agent asks to have settled under its code. */
-export interface Settle {
-	halts: HaltRecord["kind"][];
-	lost?: true;
-}
-
 /** What was read of GitHub for {@link settled}. */
 export interface SettleSeen {
-	/** The halts, with the details filled in that the issue's own id gives. */
-	halts: HaltRecord[];
 	squat?: LiftSeen & { why?: string };
 	batch?: LiftSeen;
 	/** When the issue that took a number was opened, by number; null where none answers there. */
@@ -534,16 +532,6 @@ const NOTHING: LiftSeen = { startOver: false, gone: [] };
 
 /** How long after a look another can see something new: GitHub's reads lag a little behind. */
 const LOOK_LAG_MS = LOOK_AFTER_MS[1];
-
-/** A shift halt that lacks where its issue landed, filled in from the issue's own id where that is in the new repo. */
-async function completed(chain: ChainRecord, halt: HaltRecord, reads: LookReads): Promise<HaltRecord> {
-	const { nodeId } = halt;
-	if (halt.kind !== "shift" || nodeId === undefined || shiftDetails(halt).is !== "incomplete") return halt;
-	const originalNumber = halt.originalNumber ?? (chain.movedOut[nodeId] ?? chain.movedOut[`pending:${nodeId}`])?.originalNumber;
-	const node = await reads.issueNodeById(nodeId);
-	if (originalNumber === undefined || !node || node.repoDatabaseId !== chain.newId) return halt;
-	return { ...halt, originalNumber, landed: halt.landed ?? node.number };
-}
 
 /** The chain with every halt about the numbers accepted, one at a time in the order they stand. */
 function accepted(chain: ChainRecord): { chain: ChainRecord; lifts: Array<Lift & { took: "shift" }> } | { incomplete: HaltRecord["kind"] } {
@@ -571,10 +559,8 @@ export async function lookForSettle(
 	settle: Settle,
 	reads: LookReads & { issueAt: (fullName: string, number: number) => Promise<{ gone: boolean; createdAt?: string } | undefined> }
 ): Promise<SettleSeen> {
-	const halts: HaltRecord[] = [];
-	for (const halt of haltsOf(chain)) halts.push(await completed(chain, halt, reads));
-	const seen: SettleSeen = { halts, opened: new Map() };
-	const numbers = accepted(withHalts(chain, halts));
+	const seen: SettleSeen = { opened: new Map() };
+	const numbers = accepted(chain);
 	if ("incomplete" in numbers) return seen;
 	if (settle.halts.includes("squat") || settle.lost) seen.squat = await lookAt(numbers.chain, "--after-squat", reads);
 	if (haltsTaken(numbers.chain, "--after-batch").length > 0) seen.batch = await lookAt(numbers.chain, "--after-batch", reads);
@@ -586,22 +572,24 @@ export async function lookForSettle(
 	return seen;
 }
 
-/** Root's last way on, named after everything the agent can do. */
-const onlyRoot = (why: string, command: string): string => `${why} Only root can settle this: ${command}`;
-
 /** What one lift does, as the approval says it, and what the broker saw. `now` is only printed, never compared. */
 function sentences(
 	before: ChainRecord,
 	lift: Lift,
-	halt: HaltRecord,
+	halt: HaltRecord | undefined,
 	seen: SettleSeen,
 	why: string | undefined,
 	now: number
 ): { does: string; saw?: string; fact?: unknown } {
 	const name = before.oldName;
 	const after = lift.chain;
-	const higher = `${after.offset} higher than before`;
-	if (lift.took === "shift") {
+	if (lift.took === "restart")
+		return {
+			does: `The recreated repo (id ${before.newId}) is gone. The scrub starts over with a new one. No issue had been moved into it. The settings, secrets and onboarding done in it are done again, and what was given up there is asked again.`,
+			saw: `the name answers "not found"; at ${pacificStamp(new Date(now).toISOString())} the id wasn't in the owner's list, read twice, and every issue recorded in the holding repo was there.`,
+			fact: before.newId
+		};
+	if (lift.took === "shift" && halt) {
 		const number = after.nextNumber - 1;
 		if (halt.kind === "shift") {
 			const how =
@@ -610,44 +598,31 @@ function sentences(
 					: standIn(halt.intent)
 						? `The placeholder for #${halt.originalNumber} landed on #${halt.landed}`
 						: `Issue #${halt.originalNumber} came back as #${halt.landed}. It stays there`;
-			return { does: `${how}, and later issues come back ${higher}.` };
+			return { does: `${how}.` };
 		}
-		const goes = `The walk goes on after it: issue #${after.nextNumber - after.offset} comes back as #${after.nextNumber}, and later issues also ${higher}.`;
+		const goes = `The walk goes on after it: issue #${after.nextNumber - after.offset} comes back as #${after.nextNumber}.`;
 		if (halt.kind === "gone") return { does: `Number ${number} was used and its issue is deleted. ${goes}` };
 		const opened = seen.opened.get(number);
-		return {
-			does: `Number ${number} is taken by an issue that isn't part of this scrub. ${goes}`,
-			...(opened === undefined
-				? {}
-				: {
-						saw:
-							opened === null
-								? `no issue answers at #${number} in ${name} now.`
-								: `issue #${number} in ${name}, opened ${pacificStamp(opened)}. Links to the old numbers will point to the wrong issue.`
-					}),
-			fact: opened
-		};
+		const saw =
+			opened === null
+				? `no issue answers at #${number} in ${name} now.`
+				: opened && `issue #${number} in ${name}, opened ${pacificStamp(opened)}. Links to the old numbers will point to the wrong issue.`;
+		return { does: `Number ${number} is taken by an issue that isn't part of this scrub. ${goes}`, ...(saw ? { saw } : {}), fact: opened };
 	}
-	if (lift.took === "restart")
-		return {
-			does: `The recreated repo (id ${before.newId}) is gone. The scrub starts over with a new one. No issue had been moved into it. The settings, secrets and onboarding done in it are done again, and what was given up there is asked again.`,
-			saw: `the name answers "not found"; at ${pacificStamp(new Date(now).toISOString())} the id wasn't in the owner's list, read twice, and every issue recorded in the holding repo was there.`,
-			fact: before.newId
-		};
 	if (lift.took === "squat") {
-		const own = halt.label === "create-quieting";
-		const does = own
-			? `The recreated repo (id ${before.newId}) stopped before its settings were quiet. The scrub goes on with that repo and quiets it again.`
-			: halt.label === "create-unproven"
-				? `The scrub stopped because the repo at ${name} couldn't be shown to be its own. It may have been. The name is free now, and the scrub creates the repo again.`
-				: `Another repo had taken the name ${name}. It is gone, and the scrub creates the repo again.`;
+		const does =
+			halt?.label === "create-quieting"
+				? `The recreated repo (id ${before.newId}) stopped before the broker had switched off what could run or notify in it. The scrub goes on with that repo and quiets it again.`
+				: halt?.label === "create-unproven"
+					? `The scrub stopped because the repo at ${name} couldn't be shown to be its own. It may have been. The name is free now, and the scrub creates the repo again.`
+					: `Another repo had taken the name ${name}. It is gone, and the scrub creates the repo again.`;
 		return {
-			does: why === undefined ? does : `${does} The recreated repo is gone and is not started over: ${why}`,
+			does: why === undefined ? does : sentence(`${does} The recreated repo is gone and is not started over: ${why}`),
 			fact: [seen.squat?.there?.id, why]
 		};
 	}
-	const does = `A step of the list you approved was refused: ${cleanHaltText(halt.reason)}. The stop is lifted. The broker didn't check again whether the reason still holds. The step doesn't run; it needs a new approval.`;
-	if (halt.kind !== "batch-identity") return { does };
+	const does = `${sentence(`A step of the list you approved was refused: ${cleanHaltText(halt?.reason ?? "")}`)} The stop is lifted. The broker didn't check again whether the reason still holds. The step doesn't run; it needs a new approval.`;
+	if (halt?.kind !== "batch-identity") return { does };
 	const still = seen.batch?.still;
 	const which = before.delete.confirmed === null ? "the repo the scrub began with" : "the recreated repo";
 	return { does, saw: still ? `${name} is ${which} (id ${still.id}).` : `nothing is at ${name}.`, fact: still?.id };
@@ -667,12 +642,12 @@ export interface Settled {
  */
 export function settled(chain: ChainRecord, settle: Settle, seen: SettleSeen, now: number, tail: string): Settled | { refused: string } {
 	const name = chain.oldName;
-	const refuse = (why: string): { refused: string } => ({ refused: `${why} ${tail}` });
+	const said = (...parts: string[]): string => parts.filter(Boolean).join(" ");
+	const refuse = (why: string): { refused: string } => ({ refused: said(why, tail) });
 	const root = (why: string, kind: HaltRecord["kind"]): { refused: string } => ({
-		refused: onlyRoot(`${why} ${tail}`, resumeCommand(shellQuote(name), kind))
+		refused: said(why, tail, `Only root can settle this: ${resumeCommand(shellQuote(name), kind)}`)
 	});
-	// The halts the chain holds now, each with the details the look filled in.
-	const standing = haltsOf(chain).map((h) => seen.halts.find((s) => s.kind === h.kind && s.at === h.at && s.nodeId === h.nodeId) ?? h);
+	const standing = haltsOf(chain);
 	const unnamed = standing.find((h) => !settle.halts.includes(h.kind));
 	if (unnamed) return refuse(`The chain also has a ${unnamed.kind} halt. Name every halt, or have it cleared first.`);
 	const absent = settle.halts.find((kind) => !standing.some((h) => h.kind === kind));
@@ -684,62 +659,79 @@ export function settled(chain: ChainRecord, settle: Settle, seen: SettleSeen, no
 	const printed: string[] = [];
 	const manual: string[] = [];
 	const add = (before: ChainRecord, lift: Lift, halts: HaltRecord[], why?: string): void => {
-		const line = liftLine(before, lift);
-		if (line) manual.push(line);
-		for (const halt of halts) {
+		// Root's command writes no line for a lifted squatter halt; what the owner settled is always written.
+		manual.push(liftLine(before, lift) ?? `${name}: the squatter halt lifted`);
+		const restart = lift.took === "restart";
+		const say = (halt: HaltRecord | undefined): unknown => {
 			const { does, saw, fact } = sentences(before, lift, halt, seen, why, now);
+			printed.push(does, ...(saw ? [`The broker saw: ${saw}`] : []));
+			return fact;
+		};
+		for (const halt of halts) {
 			const number = halt.expected ?? halt.originalNumber;
 			const key = `the ${halt.kind} halt of ${pacificStamp(halt.at)}${number === undefined ? "" : ` about #${number}`}`;
 			const { expected, originalNumber, landed, nodeId, intent, label, reason } = halt;
-			things[Object.hasOwn(things, key) ? `${key} (${printed.length})` : key] = JSON.stringify([
+			things[Object.hasOwn(things, key) ? `${key} (${Object.keys(things).length})` : key] = JSON.stringify([
 				[expected, originalNumber, landed, nodeId, intent, label, reason],
 				lift.took,
-				fact
+				restart ? undefined : say(halt)
 			]);
-			printed.push(does, ...(saw ? [`The broker saw: ${saw}`] : []));
 		}
+		// A start over is a thing of its own: it may have no halt.
+		if (restart) things[`the recreated repo (id ${before.newId})`] = JSON.stringify(say(undefined));
 	};
 
-	const numbers = accepted(withHalts(chain, standing));
-	if ("incomplete" in numbers) {
-		return root(`The ${numbers.incomplete} halt lacks details that can't be read from GitHub.`, numbers.incomplete);
-	}
-	let at = withHalts(chain, standing);
+	const numbers = accepted(chain);
+	if ("incomplete" in numbers)
+		return root(`The ${numbers.incomplete} halt lacks details that accepting its number needs.`, numbers.incomplete);
+	let at = chain;
 	for (const lift of numbers.lifts) {
 		add(at, lift, [lift.halt]);
 		at = lift.chain;
 	}
+	let restarted = false;
 	if (seen.squat) {
-		const { there, why } = seen.squat;
-		const lift = liftHalts(at, "--after-squat", seen.squat);
+		// Asked again of the chain as it is now: an issue may have been recorded as moved back since the look.
+		const since = seen.squat.startOver ? restartRefusal(at) : undefined;
+		const squat = since === undefined ? seen.squat : { ...seen.squat, startOver: false, why: since };
+		const lift = liftHalts(at, "--after-squat", squat);
+		const nothingLost = squat.why ?? "The recreated repo is there, or none is recorded, so nothing is lost.";
 		if ("refused" in lift) {
 			if (lift.refused === "squatter")
-				return refuse(`${name} is taken by a repo that isn't this scrub's (id ${there?.id}). Someone has to remove or rename it.`);
+				return refuse(`${name} is taken by a repo that isn't this scrub's (id ${squat.there?.id}). Someone has to remove or rename it.`);
 			if (lift.refused === "quieting")
 				return refuse(`The repo at ${name} is not the chain's proven repo (id ${at.newId}). Someone has to remove or rename it.`);
-			return refuse(why ?? `The recreated repo is there, or none is recorded, so nothing is lost.`);
+			return refuse(sentence(nothingLost));
 		}
-		if (settle.lost && lift.took !== "restart") return refuse(why ?? "The recreated repo is there, so nothing is lost.");
-		add(at, lift, lift.lifted.length > 0 ? lift.lifted : [standing[0] ?? { at: "", reason: "", kind: "squat" }], why);
+		if (settle.lost && lift.took !== "restart") return refuse(sentence(nothingLost));
+		restarted = lift.took === "restart";
+		add(at, lift, lift.lifted, squat.why);
 		at = lift.chain;
 	}
 	if (seen.batch) {
 		const lift = liftHalts(at, "--after-batch", seen.batch);
-		if ("refused" in lift) {
+		// A batch halt cleared since the look leaves nothing to lift.
+		if ("refused" in lift && lift.refused !== "nothing") {
 			const expected = lift.refused === "moved" ? (lift.expectedId ?? "none") : "none";
 			return root(
 				`The repo at ${name} doesn't match the chain's record (expected id ${expected}). Move it back on GitHub and repeat this call.`,
 				"batch-identity"
 			);
 		}
-		add(at, lift, lift.lifted);
-		at = lift.chain;
+		if (!("refused" in lift)) {
+			add(at, lift, lift.lifted);
+			at = lift.chain;
+		}
 	}
 
 	const left = haltsOf(at)[0];
 	if (left) return refuse(`A ${left.kind} halt is left that this look doesn't cover.`);
 	const from = pacificStamp(new Date(now + LOOK_LAG_MS).toISOString());
-	const again = `got no answer from GitHub. ${tail} Repeat this call: GitHub's reads can lag, and a look from ${from} can bring something new.`;
+	const again = said(
+		"got no answer from GitHub.",
+		tail,
+		`Repeat this call: GitHub's reads can lag, and a look from ${from} can bring something new.`
+	);
 	const [open] = openMoves(at, now);
 	if (open)
 		return {
@@ -750,6 +742,12 @@ export function settled(chain: ChainRecord, settle: Settle, seen: SettleSeen, no
 		return {
 			refused: `The delete of ${name} ${again} If it stays open, ${deletes ? askRootForDelete(at, deletes) : `root can settle it: sudo gh-broker scrub resolve ${shellQuote(name)} delete`}`
 		};
+	if (numbers.lifts.length > 0 && !restarted) printed.push(`In all, later issues come back ${at.offset} higher than before.`);
+	// A delete confirmed by a look alone, with no answer of GitHub's, is the one entry that look released.
+	if (chain.delete.confirmed !== null && chain.deleteCleared !== undefined && chain.deleteCleared === chain.delete.attempted)
+		printed.push(
+			`The delete of ${name} got no answer. The broker saw the old repo gone and recorded it as done; before treating this as final, check the original wasn't transferred.`
+		);
 	const lines = [
 		"YOU APPROVE, before the session starts:",
 		...printed.map((line) => (line.startsWith("The broker saw: ") ? `    ${line}` : ` - ${line}`))

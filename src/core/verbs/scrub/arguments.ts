@@ -219,9 +219,14 @@ export function faultIn(
 /** An object with these arguments and no others. */
 export const objectOf = (args: Args): Arg<Record<string, unknown>> => ({
 	schema: { type: "object", additionalProperties: false, properties: properties(args), required: requiredNames(args) },
-	expected: `an object with ${requiredNames(args)
-		.map((n) => `"${n}"`)
-		.join(" and ")}`,
+	expected:
+		requiredNames(args).length > 0
+			? `an object with ${requiredNames(args)
+					.map((n) => `"${n}"`)
+					.join(" and ")}`
+			: `an object with any of ${Object.keys(args)
+					.map((n) => `"${n}"`)
+					.join(", ")}`,
 	is: (v): v is Record<string, unknown> => isRecord(v) && faultIn(args, requiredNames(args), Object.keys(args), v) === undefined,
 	fields: args
 });

@@ -58,6 +58,7 @@ import {
 } from "./store.ts";
 import type { ScrubRepoIds } from "./setup.ts";
 import {
+	type Settle,
 	isHaltKind,
 	effectiveNow,
 	type BatchGrantItem,
@@ -175,7 +176,6 @@ import {
 	waiveRefusal,
 	waiveWords,
 	type RepoPrivacy,
-	type Settle,
 	type SettleSeen
 } from "./settle.ts";
 
@@ -398,18 +398,16 @@ const firstSettles = (things: Record<string, string>): string => {
 	return `First it settles ${count} ${count === 1 ? "thing" : "things"}, listed below. `;
 };
 
-/** A scrub record that was there a moment ago. */
-const refuseVanished = (context: ScrubAudit): never => {
-	throw new ScrubRefusal("the scrub's record vanished while the checks ran — refusing fail closed", { scrub: context });
-};
-
 /** The agent's way out of a halt. */
 const settleWay = (kinds: HaltRecord["kind"][]): string =>
 	`Or reserve a further session with settle: { halts: [${[...new Set(kinds)].map((kind) => `"${kind}"`).join(", ")}] }. The code for it is the approval.`;
 
 /** What a call that just halted a chain says: why, and the ways out. */
-const haltedWords = (why: string, name: string, kind: HaltRecord["kind"]): string =>
-	`${sentence(why)} The chain is halted; the recovery is root's "${resumeCommand(name, kind)}". ${settleWay([kind])}`;
+const haltedWords = (why: string, name: string, kind: HaltRecord["kind"], all: HaltRecord["kind"][]): string =>
+	`${sentence(why)} The chain is halted; the recovery is root's "${resumeCommand(name, kind)}". ${settleWay(all)}`;
+
+/** A reservation that asks to settle and whose approval names nothing. */
+const UNAPPROVED = "This reservation's approval names nothing to settle, so nothing is settled. Reserve again.";
 
 /** What a save that failed says of a move back GitHub answered. */
 const transferredBack = (original: number, landed: number | string): string => `issue #${original} was transferred back as #${landed}`;
@@ -889,8 +887,10 @@ function hasSecret(hook: Record<string, unknown>): boolean {
 
 /** Whether the live repo at the chain's name is the one the chain recreated. */
 const isRecreated = (chain: Pick<ChainRecord, "newId">, live: { id: number }): boolean => live.id === chain.newId;
-const notRecreated = (chain: Pick<ChainRecord, "oldName" | "newId">): string =>
-	`the repo at ${chain.oldName} is not the chain's recorded new id ${chain.newId}`;
+const notRecreated = (chain: Pick<ChainRecord, "oldName" | "newId">, live: { id: number } | undefined): string =>
+	`the repo at ${chain.oldName} is not the chain's recorded new id ${chain.newId}${
+		live ? "" : ". If it was deleted, reserve a further session with settle: { lost: true }. The code for it is the approval."
+	}`;
 
 /** What GitHub says the chain's repo at its name is now: the recreated one, or the original before its delete. */
 export async function repoPrivacy(
@@ -901,7 +901,7 @@ export async function repoPrivacy(
 	try {
 		const live = await read();
 		if (!live) return { unread: `there is no repo at ${chain.oldName}` };
-		if (which === "recreated" && !isRecreated(chain, live)) return { unread: notRecreated(chain) };
+		if (which === "recreated" && !isRecreated(chain, live)) return { unread: notRecreated(chain, live) };
 		if (which === "original" && live.id !== chain.oldId)
 			return { unread: `the repo at ${chain.oldName} is not the chain's original id ${chain.oldId}` };
 		if (live.private === undefined) return { unread: "GitHub's answer doesn't say" };
@@ -1869,9 +1869,14 @@ export class ScrubService implements ScrubVerbs {
 						`the chain is halted: ${this.haltReason(chain)} — nothing was reserved. ${settleWay(haltsOf(chain).map((h) => h.kind))}`,
 						{ scrub: { action: "reserve", scrubId, chain: chain.oldName, target: fullName } }
 					);
-				if (settle && seen) {
+				if (settle) {
 					const context = { scrub: { action: "reserve", scrubId, chain: chain.oldName, target: fullName } };
 					this.checkInFlightAt(fullName, context.scrub);
+					if (!seen)
+						throw new ScrubRefusal(
+							"What the halts stand on was not read: the chain wasn't this caller's when it was looked at. Nothing was reserved. Repeat the call.",
+							context
+						);
 					const found = settled(chain, settle, seen, now, "Nothing was reserved.");
 					if ("refused" in found) throw new ScrubRefusal(found.refused, context);
 					this.refuseTooLong([{ settled: found.lines }], [], { batch: false }, context);
@@ -2023,25 +2028,22 @@ export class ScrubService implements ScrubVerbs {
 		};
 	}
 
+	/** The argument's form is the schema's to check; here only what the design refuses of a well-formed one. */
 	private parseSettle(raw: unknown, continuation: boolean): Settle {
 		const value = asRecord(raw);
-		const halts = value?.halts === undefined ? [] : Array.isArray(value.halts) ? value.halts : [undefined];
-		const kinds = halts.filter(isHaltKind);
+		const halts = Array.isArray(value?.halts) ? value.halts.filter(isHaltKind) : [];
 		const lost = value?.lost === true;
-		const why =
-			kinds.length !== halts.length || Object.keys(value ?? {}).some((key) => key !== "halts" && key !== "lost")
-				? 'takes "halts", a list of halt kinds, and "lost"'
-				: !continuation
-					? "comes only with a continuation"
-					: kinds.length === 0
-						? "needs at least one halt"
-						: new Set(kinds).size !== kinds.length
-							? "names a halt twice"
-							: lost && kinds.includes("squat")
-								? 'takes no "lost" with a squat halt, which starts over by itself'
-								: undefined;
+		const why = !continuation
+			? "comes only with a continuation"
+			: halts.length === 0 && !lost
+				? 'is empty: name the halts, or give "lost"'
+				: new Set(halts).size !== halts.length
+					? "names a halt twice"
+					: lost && halts.includes("squat")
+						? 'takes no "lost" with a squat halt, which starts over by itself'
+						: undefined;
 		if (why) throw new ScrubRefusal(`scrub reserve: "settle" ${why}. Nothing was reserved.`, { scrub: { action: "reserve" } });
-		return { halts: kinds, ...(lost ? { lost: true } : {}) };
+		return { halts, ...(lost ? { lost: true } : {}) };
 	}
 
 	/**
@@ -2103,7 +2105,7 @@ export class ScrubService implements ScrubVerbs {
 				return ownerList(gh, { owner, id, ownerType });
 			},
 			holdingRepoId: async () => this.holdingIdFor("settle's look"),
-			issueNodeById: (id) => gh.issueNodeById(id),
+			issueNodesById: (ids) => gh.issueNodesById(ids),
 			lookById: (move) => lookById(this.lookContext({ scrub, chain }, "reserve", undefined, chain), move),
 			issueAt: (fullName, number) => gh.issueAt(fullName, number)
 		});
@@ -4861,7 +4863,12 @@ export class ScrubService implements ScrubVerbs {
 			settle && started
 				? await this.approvalRead(
 						context,
-						() => this.seeToSettle(pre.state.scrubs[openReservation.scrubId] ?? refuseVanished(context), started, settle),
+						() => {
+							const scrub = pre.state.scrubs[openReservation.scrubId];
+							if (!scrub)
+								throw new ScrubRefusal("the scrub's record vanished while the checks ran — refusing fail closed", { scrub: context });
+							return this.seeToSettle(scrub, started, settle);
+						},
 						(err) => `what the halts stand on could not be read (${err})`
 					)
 				: undefined;
@@ -5064,8 +5071,8 @@ export class ScrubService implements ScrubVerbs {
 						judged = foundChain;
 						things = undefined;
 						if (r2.settle) {
-							if (!seen) return refuseHere("what the halts stand on was not read");
-							const found = settled(foundChain, stillAsked(r2.settle, foundChain), seen, now, "Nothing was settled.");
+							if (!seen || !r2.said?.settle) return refuseHere(UNAPPROVED);
+							const found = settled(foundChain, stillAsked(r2.settle, foundChain), seen, now, "");
 							if ("refused" in found) return refuseHere(settleChanged([found.refused]));
 							judged = found.chain;
 							things = found.things;
@@ -5870,7 +5877,7 @@ export class ScrubService implements ScrubVerbs {
 		arrivals: readonly Arrival[],
 		{ end = false, did = "", halted = false } = {}
 	): Promise<ChainPhase> {
-		const { phase, halt } = await this.savingAnswer(did, (state) => {
+		const { phase, halt, kinds } = await this.savingAnswer(did, (state) => {
 			const scope2 = this.resolveSentScope(state, action, scope, undefined, halted);
 			const taken = recordedNodes(state);
 			const lost = arrivals.flatMap((a) => (a.searched ? a.nodes : [])).find((n) => n.nodeId !== undefined && taken.has(n.nodeId));
@@ -5894,10 +5901,10 @@ export class ScrubService implements ScrubVerbs {
 				chain = applied.chain;
 			}
 			this.writeChain(state, scope.scrub.scrubId, chain);
-			return { phase: chain.phase, halt: shifted };
+			return { phase: chain.phase, halt: shifted, kinds: haltsOf(chain).map((h) => h.kind) };
 		});
 		if (halt)
-			throw new ScrubRefusal(haltedWords(cleanHaltText(halt.reason, Infinity), scope.chain.oldName, halt.kind), {
+			throw new ScrubRefusal(haltedWords(cleanHaltText(halt.reason, Infinity), scope.chain.oldName, halt.kind, kinds), {
 				scrub: context
 			});
 		return phase;
@@ -6748,12 +6755,16 @@ export class ScrubService implements ScrubVerbs {
 			// are one save, and until it the halts stand.
 			let judged = chain;
 			const manual: string[] = [];
-			if (openR2.settle && section1.seen) {
-				const found = settled(chain, stillAsked(openR2.settle, chain), section1.seen, now, "Nothing was settled.");
-				const changes =
-					"refused" in found ? settleChanged([found.refused]) : unsaid(approvedOf(openR2), { ...openR2.said, settle: found.things })?.text;
-				if (changes !== undefined || "refused" in found)
-					this.voidHere(state, changes ?? "What was approved has changed", context, section1.otpAudit);
+			if (openR2.settle) {
+				const found =
+					section1.seen && openR2.said?.settle ? settled(chain, stillAsked(openR2.settle, chain), section1.seen, now, "") : undefined;
+				const changes = !found
+					? UNAPPROVED
+					: "refused" in found
+						? settleChanged([found.refused])
+						: unsaid(approvedOf(openR2), { ...openR2.said, settle: found.things })?.text;
+				if (changes !== undefined || !found || "refused" in found)
+					this.voidHere(state, `${changes ?? UNAPPROVED} The code was used.`, context, section1.otpAudit);
 				judged = found.chain;
 				manual.push(...found.manual);
 			}
@@ -6766,6 +6777,9 @@ export class ScrubService implements ScrubVerbs {
 			const opened = advance(changed);
 			const phase = opened.phase;
 			try {
+				// Queued before the write, so that the same save holds them.
+				for (const line of manual)
+					this.manualLine(section1.record.scrubId, opened.oldName, `${line} (settled by the owner in reservation ${openR2.id})`);
 				this.store.write({
 					...state,
 					reservation: null,
@@ -6782,8 +6796,6 @@ export class ScrubService implements ScrubVerbs {
 						}
 					}
 				});
-				for (const line of manual)
-					this.manualLine(section1.record.scrubId, opened.oldName, `${line} (settled by the owner in reservation ${openR2.id})`);
 				// The crash point: the write landed — the session row, the snapshot and the
 				// phase are on disk; the session is live and nothing else has happened yet.
 				await crashPoint("session");
@@ -9248,7 +9260,7 @@ export class ScrubService implements ScrubVerbs {
 			(err) => `the repo could not be read (${err})`
 		);
 		if (!live || !isRecreated(scope.chain, live))
-			throw new ScrubRefusal(notRecreated(scope.chain), {
+			throw new ScrubRefusal(notRecreated(scope.chain, live), {
 				scrub: context
 			});
 		// A repo whose privacy GitHub doesn't state is taken for private.
@@ -10981,13 +10993,15 @@ export class ScrubService implements ScrubVerbs {
 		halt: HaltRecord,
 		why: string
 	): Promise<never> {
-		await this.savingAnswer(why, (state) => {
+		const kinds = await this.savingAnswer(why, (state) => {
 			const scope2 = this.resolveSentScope(state, action, scope);
 			const sectionContext: ScrubAudit = { ...context, scrubId: scope2.scrub.scrubId };
 			this.requireToken(scope2, tokenHash, sectionContext);
-			this.writeChain(state, scope2.scrub.scrubId, { ...this.applyHalt(scope2.chain, halt), claim: null });
+			const halted = this.applyHalt(scope2.chain, halt);
+			this.writeChain(state, scope2.scrub.scrubId, { ...halted, claim: null });
+			return haltsOf(halted).map((h) => h.kind);
 		});
-		throw new ScrubRefusal(haltedWords(why, scope.chain.oldName, halt.kind), {
+		throw new ScrubRefusal(haltedWords(why, scope.chain.oldName, halt.kind, kinds), {
 			scrub: context
 		});
 	}
@@ -11159,7 +11173,7 @@ export class ScrubService implements ScrubVerbs {
 			(err) => `the repo could not be read (${err})`
 		);
 		if (!live || !isRecreated(scope.chain, live))
-			throw new ScrubRefusal(notRecreated(scope.chain), {
+			throw new ScrubRefusal(notRecreated(scope.chain, live), {
 				scrub: context
 			});
 		return live;

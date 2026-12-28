@@ -154,6 +154,8 @@ export interface ScrubGithub extends SettingWriter {
 	 * repository's numeric database id. Undefined when the node does not resolve (GraphQL
 	 * errors or no data — the fallback search decides then). Network failures throw. */
 	issueNodeById(nodeId: string): Promise<{ nodeId: string; number: number; repoDatabaseId: number; lock?: ReadLock } | undefined>;
+	/** The same place for up to 100 issues in one request, in their order; undefined where there is no such node. */
+	issueNodesById(nodeIds: string[]): Promise<Array<{ nodeId: string; number: number; repoDatabaseId: number } | undefined>>;
 	/** The labels and milestone an issue carries, undefined when there is no such issue. Throws when they can't all be read. */
 	issueMarks(nodeId: string): Promise<IssueMarks | undefined>;
 	/** Each issue with its texts, the earlier ones too: title, text, comments and renames (#536). */
@@ -550,6 +552,7 @@ export function scrubGithub(
 		},
 		transferIssueToHolding: (issueNodeId) => transferIssueOf(octokit(), issueNodeId, holding.owner, holding.repo, signal()),
 		issueNodeById: (nodeId) => issueNodeByIdOf(octokit(), nodeId, signal()),
+		issueNodesById: (nodeIds) => issueNodesByIdOf(octokit(), nodeIds, signal()),
 		issueMarks: (nodeId) => issueMarksOf(octokit(), nodeId, signal()),
 		issueHistories: (nodeIds) => issueHistories(octokit(), nodeIds, signal),
 		issueOrigin: (nodeId) => issueOriginOf(octokit(), nodeId, signal()),
@@ -1476,6 +1479,22 @@ const issueNodeByIdOf = (octokit: Octokit, nodeId: string, signal: { signal: Abo
 		(node) => ({ ...placeOf(node), ...lockIn(node) }),
 		signal
 	);
+
+async function issueNodesByIdOf(octokit: Octokit, ids: string[], signal: { signal: AbortSignal } | undefined) {
+	const envelope = await gql(
+		octokit,
+		`query($ids:[ID!]!){nodes(ids:$ids){... on Issue{id number repository{databaseId}}}}`,
+		{ ids },
+		signal
+	);
+	const nodes = gqlArray(gqlObject(envelope?.data, "data"), "nodes", "data");
+	// As for one node: only a proven absence is "not there"; anything else is unsettled and throws.
+	const absent = (e: Record<string, unknown>): boolean =>
+		e.type === "NOT_FOUND" && Array.isArray(e.path) && e.path.length === 2 && e.path[0] === "nodes" && nodes[Number(e.path[1])] === null;
+	if (nodes.length !== ids.length || !(envelope?.errors ?? []).every(absent))
+		throw new Error("the read of the issues by their ids gave an unsettled outcome (outcome unknown)");
+	return nodes.map((node) => (node === null ? undefined : placeOf(gqlObject(node, "nodes[]"))));
+}
 
 function issueMarksOf(octokit: Octokit, nodeId: string, signal: { signal: AbortSignal } | undefined): Promise<IssueMarks | undefined> {
 	return readIssueNode(

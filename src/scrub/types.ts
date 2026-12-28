@@ -46,6 +46,12 @@ export const phaseStep = (phase: ChainPhase): number => [...CHAIN_PHASES].indexO
 export type MovedOutResolution = "in-holding" | "transferred-back" | "rebuilt-pending" | "rebuilt" | "returned";
 
 export type HaltKind = (typeof HALT_KINDS)[number];
+/** What an agent asks to have settled under its code. */
+export interface Settle {
+	halts: HaltKind[];
+	/** The recreated repo is gone: the scrub starts over with a new one. */
+	lost?: true;
+}
 export const isHaltKind = (v: unknown): v is HaltKind => HALT_KINDS.some((kind) => kind === v);
 
 /**
@@ -617,7 +623,7 @@ export type ScrubReservation = ReservationCommon &
 				sessionLengthSeconds: number;
 				continuation: boolean;
 				/** The halts the code settles before the session starts. */
-				settle?: { halts: HaltRecord["kind"][]; lost?: true };
+				settle?: Settle;
 				/** The session's share of the broker-wide write cap (ops/hour), fixed at reserve (§3). */
 				globalShare: number;
 				destructionSet: DestructionSet;
@@ -1081,7 +1087,7 @@ function chainFields(v: Record<string, unknown>, place: Place, ...names: ChainFi
 }
 
 /** What a reserved item and a granted one may carry, by step; a reservation uses some of the same lines. */
-const isSettle = (v: unknown): v is NonNullable<Extract<ScrubReservation, { kind: "open" }>["settle"]> =>
+const isSettle = (v: unknown): v is Settle =>
 	isObject(v) && Array.isArray(v.halts) && v.halts.every(isHaltKind) && (v.lost === undefined || v.lost === true);
 
 const APPROVAL_FIELDS: Fields<Optional<BatchItemPayload>> = {

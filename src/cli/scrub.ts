@@ -362,7 +362,11 @@ async function resume(rest: string[], config: ConfigLayer, d: ScrubDeps): Promis
 		identity: (fullName) => d.identity(fullName),
 		ownerListHas: (fullName, id, ownerType) => d.ownerListHas(fullName, id, ownerType),
 		holdingRepoId: () => readFor("read the holding repo", () => d.holdingRepoId()),
-		issueNodeById: (id) => readFor(`read node ${id}`, () => d.issueNodeById(id)),
+		issueNodesById: async (ids) => {
+			const nodes: Array<Awaited<ReturnType<ScrubDeps["issueNodeById"]>>> = [];
+			for (const id of ids) nodes.push(await readFor(`read node ${id}`, () => d.issueNodeById(id)));
+			return nodes;
+		},
 		lookById: async (move) => {
 			const known = await (holding ??= holdingForLook(d));
 			return lookById(
@@ -377,8 +381,7 @@ async function resume(rest: string[], config: ConfigLayer, d: ScrubDeps): Promis
 			);
 		}
 	});
-	const { there, still, why } = seenThere;
-	const stays = way === "--after-squat" && chain.newId !== null && !there ? why : undefined;
+	const { there, still, why: stays } = seenThere;
 	const lift = liftHalts(chain, way, seenThere);
 	if ("refused" in lift) {
 		const other =
