@@ -69,9 +69,6 @@ export type SignalOption = { request?: { signal?: AbortSignal } };
 export const withSignal = (signal: { signal?: AbortSignal } | undefined): SignalOption =>
 	signal?.signal ? { request: { signal: signal.signal } } : {};
 
-/** A list read's signal: one for the whole read, or one made anew for each page. */
-export type ReadSignal = { signal?: AbortSignal } | (() => { signal?: AbortSignal } | undefined) | undefined;
-
 /** The one bridge between Octokit's own `request` and the typed map. Octokit's request
  * signature is `(route: string, options?: RequestParameters) => Promise<OctokitResponse<any>>`
  * — typed, but not generically against `Endpoints` — so this function is where the loose
@@ -257,7 +254,7 @@ export async function walkList<R extends keyof Endpoints>(
 	route: R,
 	params: Endpoints[R]["parameters"],
 	list: ListSpec,
-	bound?: ReadSignal
+	signal?: { signal?: AbortSignal }
 ): Promise<ListWalk<RowOf<R>>> {
 	const pages = list.pages ?? 10;
 	const isRow = (value: unknown): value is RowOf<R> & Record<string, unknown> => isRecord(value);
@@ -265,7 +262,6 @@ export async function walkList<R extends keyof Endpoints>(
 	const ids: string[] = [];
 	let total: number | null = null;
 	for (let page = 1; page <= pages; page++) {
-		const signal = typeof bound === "function" ? bound() : bound;
 		// The pagination literals (`per_page`/`page`) are part of every list route's own
 		// params; the spread keeps the route's shape, so the call stays fully typed. The
 		// single narrowing here exists because TS cannot prove that a spread of the generic
@@ -329,7 +325,7 @@ export async function readList<R extends keyof Endpoints>(
 	route: R,
 	params: Endpoints[R]["parameters"],
 	list: ListSpec,
-	signal?: ReadSignal
+	signal?: { signal?: AbortSignal }
 ): Promise<ListRead<RowOf<R>>> {
 	const pages = list.pages ?? 10;
 	let why = "";
@@ -367,7 +363,7 @@ export async function fullList<R extends keyof Endpoints>(
 	route: R,
 	params: Endpoints[R]["parameters"],
 	list: ListSpec,
-	signal?: ReadSignal
+	signal?: { signal?: AbortSignal }
 ): Promise<RowOf<R>[]> {
 	const read = await readList(octokit, route, params, list, signal);
 	if (!read.known) throw new Error(`${String(route)} ${read.why}`);

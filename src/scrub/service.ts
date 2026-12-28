@@ -5474,9 +5474,8 @@ export class ScrubService implements ScrubVerbs {
 							chains: scrub.chains.map((c) =>
 								this.isLiveChain(c) && c.oldId === section1.chain.oldId
 									? {
-											...c,
+											...(recorded ? withSnapshot(c, recorded) : c),
 											sessions,
-											...(recorded ? { snapshot: recorded } : {}),
 											phase
 										}
 									: c
@@ -10017,7 +10016,7 @@ export class ScrubService implements ScrubVerbs {
 					caller,
 					action,
 					scope,
-					"The placeholder had already landed on GitHub; a later call adopts it."
+					`The ${what} had already landed on GitHub; a later call adopts it.`
 				);
 				const next = { ...recordStandIn(scope2.chain, intent, original, nodeId, landed), nextNumber: landed + 1, claim: null };
 				phase = advance(next).phase;
@@ -10080,7 +10079,7 @@ export class ScrubService implements ScrubVerbs {
 			);
 		}
 		let writtenPhase: ChainPhase = scope.chain.phase;
-		await this.savingAnswer(`the placeholder was created as #${landed}`, (state) => {
+		await this.savingAnswer(`the ${what} was created as #${landed}`, (state) => {
 			const scope2 = this.resolveSentScope(state, action, scope);
 			const next = { ...recordStandIn(scope2.chain, intent, original, nodeId, landed), nextNumber: landed + 1, claim: null };
 			writtenPhase = advance(next).phase;
@@ -10133,7 +10132,10 @@ export class ScrubService implements ScrubVerbs {
 			try {
 				await this.gh.setIssueState(scope.chain.oldName, number, "closed");
 			} catch (err) {
-				const refund = spent && this.isRefundable(err) ? `, and ${await this.refundBudget(scope, spent, "placeholders")}` : "";
+				// A refused close gives the op back; with no clear answer it stays counted.
+				let refund = "";
+				if (spent)
+					refund = this.isRefundable(err) ? `, and ${await this.refundBudget(scope, spent, "placeholders")}` : ", so the op stays spent";
 				const next = `the notice for pull request ${original} is made but still open (${errMessage(err)})${refund} — call placeholder_create with kind "pull" again`;
 				return { result: { notice: original, closed: false, next }, audit: context };
 			}

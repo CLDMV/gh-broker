@@ -132,8 +132,6 @@ export type SnapshotKind =
  * refuses it, and the way out is abort and a new open. */
 export const SNAPSHOT_FORMAT = 1;
 
-/** A pull request as the list of them holds it: its number's state, nothing of its text. */
-
 /** The delete's word about the pull requests: how many the agent says it saved, and which were still open. */
 export interface PullsWord {
 	saved: number;
