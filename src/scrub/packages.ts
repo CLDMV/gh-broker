@@ -26,6 +26,7 @@ import { isNpmPackageName } from "../core/config.ts";
 import { IMAGE_NAME, ghcrOwner, type GhcrConfig } from "../core/verbs/ghcr/config.ts";
 import {
 	PACKAGE_TYPES,
+	sentName,
 	type LinkedPackage,
 	type LookName,
 	type LookedName,
@@ -60,9 +61,6 @@ const NAME_RULES: Record<PackageType, { longest: number; fits: (name: string) =>
 	nuget: { longest: 255, fits: (name) => PLAIN_NAME.test(name) },
 	rubygems: { longest: 255, fits: (name) => PLAIN_NAME.test(name) }
 };
-
-/** A name as it goes into an address: an image in lower case. */
-const sentName = (type: PackageType, name: string): string => (type === "container" || type === "docker" ? name.toLowerCase() : name);
 
 /** Whether a name may go into an address. */
 export const validPackageName = (type: PackageType, name: string): boolean => {
@@ -222,13 +220,15 @@ async function ownerLists(octokit: Octokit, owner: string, ownerType: OwnerType)
 	return rows;
 }
 
-/** One package asked for by its name, or null where GitHub has none under it that the token can see. */
+/** One package asked for by its name, or null where GitHub has none under it that the token can see. A name that
+ * can't go into an address is not sent. */
 async function byName(
 	octokit: Octokit,
 	owner: string,
 	ownerType: OwnerType,
 	{ type, name }: LookName
-): Promise<ReturnType<typeof entryOf> | null> {
+): Promise<ReturnType<typeof entryOf> | null | "unsendable"> {
+	if (!validPackageName(type, name)) return "unsendable";
 	const named = { package_type: type, package_name: sentName(type, name) };
 	try {
 		const res =
@@ -285,13 +285,19 @@ export function packagesReader(deps: PackagesReaderDeps): PackagesReader {
 				const once = `${name.type} ${sent}`;
 				if (done.has(once)) continue;
 				done.add(once);
-				if (!validPackageName(name.type, name.name)) {
-					gaps.add(`a name of the ${name.from.by}'s own that can't be looked up (${name.type})`);
-					continue;
-				}
 				const row =
 					all.rows.find((r) => r.entry.type === name.type && sentName(name.type, r.entry.name) === sent) ??
 					(await byName(octokit, owner, ownerType, name));
+				if (row === "unsendable") {
+					// The repo's own name is asked for as an image: where no image can have it, nothing was missed. A name
+					// recorded at the open came from GitHub's list, so it is shown.
+					const { from, type } = name;
+					if (from.source !== "repo")
+						gaps.add(
+							`a name of the ${from.by}'s own that can't be looked up (${type}${from.source === "open" ? ` ${packageList([name.name])}` : ""})`
+						);
+					continue;
+				}
 				if (row) add(row);
 				const link = !row || row.repo === repoId ? undefined : row.repo === null ? "none" : "elsewhere";
 				looked.push({ ...name, ...(link ? { link } : {}) });

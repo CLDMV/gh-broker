@@ -220,14 +220,6 @@ export function parseConfigLib(raw: unknown, host: { afterApp?: () => void; afte
 
 const isPositiveInt = (v: unknown): v is number => typeof v === "number" && Number.isSafeInteger(v) && v > 0;
 
-/**
- * Validate config.scrub (design #291 §7). Refused: any empty `agents`, a missing or
- * non-"cred:" `credential` or `otpSeed`, a `dispatch` entry without an input allowlist,
- * and a missing `holdingRepo` or `protectedRepos` — both are required, since an
- * unprotected repo would fail open exactly where protection matters. Names that can't be
- * resolved to repo ids make scrub unavailable instead (availability.ts). Omitted numeric
- * fields take {@link SCRUB_DEFAULTS}.
- */
 /** Every key of the `scrub` block. */
 const SCRUB_KEYS: ReadonlySet<string> = new Set([
 	"agents",
@@ -240,6 +232,14 @@ const SCRUB_KEYS: ReadonlySet<string> = new Set([
 	"dispatch"
 ]);
 
+/**
+ * Validate config.scrub (design #291 §7). Refused: any empty `agents`, a missing or
+ * non-"cred:" `credential` or `otpSeed`, a `dispatch` entry without an input allowlist,
+ * and a missing `holdingRepo` or `protectedRepos` — both are required, since an
+ * unprotected repo would fail open exactly where protection matters. Names that can't be
+ * resolved to repo ids make scrub unavailable instead (availability.ts). Omitted numeric
+ * fields take {@link SCRUB_DEFAULTS}.
+ */
 export function parseScrubConfig(raw: unknown): ScrubConfig {
 	if (typeof raw !== "object" || raw === null || Array.isArray(raw)) throw new Error("config.scrub: must be an object");
 	const s = raw as Record<string, unknown>;

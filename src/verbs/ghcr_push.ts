@@ -41,7 +41,6 @@ import { Registry, GHCR_BASE } from "./ghcr/registry.ts";
 import { pushImage, RELEASE_TAG } from "./ghcr/push.ts";
 import { JobQueue, type Job } from "./ghcr/jobs.ts";
 
-/** OCI repository path component; `/` separates components. */
 /** OCI tag grammar. */
 const TAG = /^[A-Za-z0-9_][A-Za-z0-9._-]{0,127}$/;
 const JOB_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;

@@ -36,6 +36,7 @@ import type {
 } from "./types.ts";
 import { effectiveNow } from "./types.ts";
 import type { LinkedPackage, LinkedPackages, LookedName } from "../core/verbs/scrub/destruction.ts";
+import { sentName } from "../core/verbs/scrub/destruction.ts";
 import { keysOf, secondOf } from "./narrow.ts";
 import { escapeText } from "../escape-text.ts";
 import { shellQuote } from "../shell-quote.ts";
@@ -677,12 +678,9 @@ const SIX_TYPES = "Looked in GitHub's lists of all six types";
 const NOT_RULED_OUT =
 	"Not ruled out: an image that GitHub's list leaves out and whose name wasn't looked up, or that is published after this approval; packages of another account.";
 
-/** Whether a looked-up name and a package are the same one; an image's name has no case. */
-function sameName(looked: LookedName, found: LinkedPackage): boolean {
-	if (looked.type !== found.type) return false;
-	const image = looked.type === "container" || looked.type === "docker";
-	return image ? looked.name.toLowerCase() === found.name.toLowerCase() : looked.name === found.name;
-}
+/** Whether a looked-up name and a package are the same one. */
+const sameName = (looked: LookedName, found: LinkedPackage): boolean =>
+	looked.type === found.type && sentName(looked.type, looked.name) === sentName(looked.type, found.name);
 
 /** A looked-up name, with where it came from and what it isn't, in brackets. */
 function lookedText(looked: LookedName): string {

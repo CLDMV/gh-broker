@@ -126,13 +126,13 @@ async function main(): Promise<void> {
 	// it applies only when the harness arms GH_BROKER_SCRUB_TEST_HOOKS, which the
 	// installed service never sets; production keeps api.github.com whatever the
 	// environment carries.
-	// The bound on each of the scrub service's GitHub calls.
 	const scrubApiBaseUrl = testHooksEnabled() ? process.env.GH_BROKER_SCRUB_API_BASE_URL : undefined;
 	const scrubOctokit = (scrub: NonNullable<typeof config.scrub>): Octokit =>
 		new Octokit({ auth: secrets.resolve(scrub.credential), ...(scrubApiBaseUrl ? { baseUrl: scrubApiBaseUrl } : {}) });
 	// No scrub block (issue #421): nothing is wired, and the GitHub seams below are never built.
 	const scrubBlock = config.scrub;
 	const timeoutSetting = (name: string): number => parseTimeout(name, scrubBlock ? process.env[name] : undefined);
+	// The bound on each of the scrub service's GitHub calls.
 	const requestTimeout = timeoutSetting("GH_BROKER_SCRUB_TIMEOUT_MS");
 	const idTimeoutMs = timeoutSetting("GH_BROKER_SCRUB_ID_TIMEOUT_MS");
 	const scrubWiring = scrubBlock

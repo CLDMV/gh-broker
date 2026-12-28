@@ -86,13 +86,18 @@ export type OwnerPackages = { known: true; rows: Array<{ entry: LinkedPackage; r
 
 export const isPackageType = (value: unknown): value is PackageType => PACKAGE_TYPES.some((type) => type === value);
 
+/** A name as it goes into an address, and as two names are compared: an image's name has no case. */
+export const sentName = (type: string, name: string): string => (type === "container" || type === "docker" ? name.toLowerCase() : name);
+
 /** The names to look up again for a chain: what its open recorded. A package of the lists becomes the broker's own name;
  * a name of the agent's stays the agent's. */
 export function recordedNames(linked: LinkedPackages | undefined): LookName[] {
-	const listed = (linked?.packages ?? []).flatMap(({ type, name }): LookName[] =>
-		isPackageType(type) ? [{ type, name, from: { by: "broker", source: "open" } }] : []
-	);
 	const agents = (linked?.looked ?? []).flatMap(({ type, name, from }): LookName[] => (from.by === "agent" ? [{ type, name, from }] : []));
+	const ofAgent = (type: string, name: string): boolean =>
+		agents.some((a) => a.type === type && sentName(type, a.name) === sentName(type, name));
+	const listed = (linked?.packages ?? []).flatMap(({ type, name }): LookName[] =>
+		isPackageType(type) && !ofAgent(type, name) ? [{ type, name, from: { by: "broker", source: "open" } }] : []
+	);
 	return [...listed, ...agents];
 }
 
@@ -440,7 +445,7 @@ export async function readDestructionSet(
 	const reader = packagesOwner(d, owner, opts.packages);
 	if ("why" in reader) unread.packages = reader.why;
 	else {
-		const own: LookName = { type: "container", name: repo.toLowerCase(), from: { by: "broker", source: "repo" } };
+		const own: LookName = { type: "container", name: sentName("container", repo), from: { by: "broker", source: "repo" } };
 		const read = await reader.packages({
 			owner,
 			ownerType: reader.ownerType,

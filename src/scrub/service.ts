@@ -1753,7 +1753,7 @@ export class ScrubService implements ScrubVerbs {
 				destruction = await github.destructionSet(
 					fullName,
 					identity.id,
-					...(continuation ? [] : [this.packageLook(new Map(), 1, undefined)])
+					...(continuation ? [] : [this.packageLook(new Map(), 1, undefined, true)])
 				);
 			} catch (err) {
 				throw new ScrubRefusal(
@@ -1985,8 +1985,8 @@ export class ScrubService implements ScrubVerbs {
 	}
 
 	/** What a reserve has the packages reader look up beside the repo's own name: what the chain's open recorded. */
-	private packageLook(lists: PackageLook["lists"], repos: number, chain: ChainRecord | undefined): PackageLook {
-		return { repos, files: true, names: recordedNames(chain?.destructionSet?.linked), lists };
+	private packageLook(lists: PackageLook["lists"], repos: number, chain: ChainRecord | undefined, files: boolean): PackageLook {
+		return { repos, files, names: recordedNames(chain?.destructionSet?.linked), lists };
 	}
 
 	/** A destruction set with an unknown field is never reserved: the user's code acknowledges
@@ -2346,7 +2346,7 @@ export class ScrubService implements ScrubVerbs {
 			destruction = await github.destructionSet(
 				fullName,
 				identity.id,
-				...(kind === "delete" ? [this.packageLook(new Map(), 1, chain)] : [])
+				...(kind === "delete" ? [this.packageLook(new Map(), 1, chain, true)] : [])
 			);
 		} catch (err) {
 			throw new ScrubRefusal(
@@ -2751,7 +2751,7 @@ export class ScrubService implements ScrubVerbs {
 			if (step === "open" || step === "delete") {
 				try {
 					const chain = step === "delete" ? found.find((f) => f.scrubId === scrubId)?.chain : undefined;
-					destruction = await github.destructionSet(fullName, identity.id, this.packageLook(lists, parsed.length, chain));
+					destruction = await github.destructionSet(fullName, identity.id, this.packageLook(lists, parsed.length, chain, true));
 				} catch (err) {
 					throw new ScrubRefusal(
 						`item ${i + 1}: the destruction set could not be read (${errMessage(err)}) — the user's code acknowledges what the broker read, so nothing is reserved until it reads.`,
@@ -3006,6 +3006,8 @@ export class ScrubService implements ScrubVerbs {
 		// (if one exists) isn't halted and has no unproven create.
 		const ids = this.repoIds();
 		if (!ids) return refuse("the repo ids are not resolved (the id gate passed, but the closure raced) — refusing fail closed");
+		// Each owner's package lists are read once for the whole approve.
+		const lists: PackageLook["lists"] = new Map();
 		for (const [i, item] of r.items.entries()) {
 			const identity = await this.readForOpen(
 				r.id,
@@ -3022,7 +3024,7 @@ export class ScrubService implements ScrubVerbs {
 				return refuse(`item ${i + 1} (${item.name}, id ${identity.id}) is the holding repo or a protected repo — it is never scrubbed`);
 			let after: DestructionSet;
 			try {
-				after = await github.destructionSet(item.name, item.id);
+				after = await github.destructionSet(item.name, item.id, this.packageLook(lists, r.items.length, undefined, false));
 			} catch (err) {
 				return refuse(
 					`item ${i + 1} (${item.name}): the destruction set could not be read (${errMessage(err)}) — the broker must read it to approve`
