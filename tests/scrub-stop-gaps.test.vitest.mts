@@ -341,10 +341,10 @@ describe("a higher number than the scrub recorded", () => {
 		expect(h.readState().scrubs["scrub-1"]!.chains[0]!.maxNumber).toBe(99);
 	});
 
-	it("another repo under another owner is refused as another repo", async () => {
+	it("another repo under another owner is a rename, not this repo moved", async () => {
 		const h = harness({ grants: [] });
 		fn(h.github.identity).mockResolvedValue({ id: 42, fullName: "other-org/repo" });
-		await expect(h.call({ action: "reserve", kind: "delete", ...REPO, ...WHO })).rejects.toThrow(/is id 42, not the chain's old id 11/);
+		await expect(h.call({ action: "reserve", kind: "delete", ...REPO, ...WHO })).rejects.toThrow(/redirects to other-org\/repo — a rename/);
 	});
 
 	it("seen by the last looks, the refusal says the code was used", async () => {
@@ -397,7 +397,8 @@ describe("a record root saved and the draw", () => {
 });
 
 describe("a delete reserve of a repo that is under another owner now", () => {
-	const MOVED = /now belongs to other-org: it is other-org\/repo, not example-org\/repo\. Transfer it back to example-org first/;
+	const MOVED =
+		/now belongs to other-org: it is other-org\/repo, not example-org\/repo\. If it was transferred, transfer it back to example-org\. If the organization was renamed, rename it back\. Then reserve the delete again/;
 
 	it.each([
 		["reserve", null, { action: "reserve", kind: "delete" }],
