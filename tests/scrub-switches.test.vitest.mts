@@ -458,14 +458,14 @@ describe("a batch opening", () => {
 		const h = world();
 		await expect(batch(h, [item("repo", { unused: ["lfs"] }), item("clean", { used: { lfs: "on" } })])).rejects.toMatchObject({
 			message:
-				'"switches" says lfs is in use in example-org/clean, and "unused" at example-org/repo says no repo of example-org uses it. Nothing was reserved.'
+				'lfs is in use in example-org/clean, and "unused" at example-org/repo says no repo of example-org uses it. Change one of the two answers. Nothing was reserved.'
 		});
 		expect(h.readState().reservation).toBeNull();
 	});
 
 	it("is refused where one repo isn't sure of what another says the owner doesn't use", async () => {
 		await expect(batch(world(), [item("repo", { unused: ["lfs"] }), item("clean", { unsure: ["lfs"] })])).rejects.toMatchObject({
-			message: expect.stringContaining('"switches" says lfs is not sure in example-org/clean')
+			message: expect.stringContaining("lfs is not sure in example-org/clean")
 		});
 	});
 });

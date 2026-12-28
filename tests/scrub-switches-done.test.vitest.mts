@@ -418,13 +418,31 @@ describe("the delete", () => {
 		const items = [{ owner: "example-org", repo: "repo", switches: { unused: ["lfs"], used: { wiki: "everybody edits" } } }];
 		await h.call({ action: "reserve", kind: "batch", step: "delete", scrubId: "scrub-1", items, ...ARGS });
 		await h.call({ action: "batch_approve", reservationId: h.readState().reservation!.id, otp: "123456", ...ARGS });
-		vi.mocked(h.github.allIssues).mockResolvedValue({ count: 1, lowest: undefined });
+		// The draw's own look finds none; the last read before the send does.
+		vi.mocked(h.github.allIssues).mockResolvedValue({ count: 1, lowest: undefined }).mockResolvedValueOnce({ count: 0, lowest: undefined });
 		const { grantId } = h.readState().grants[0]!;
 		h.clock.t += 600_000;
-		await expect(h.call({ action: "batch_draw", grantId, owner: "example-org", repo: "repo", ...ARGS })).rejects.toThrow();
+		await expect(h.call({ action: "batch_draw", grantId, owner: "example-org", repo: "repo", ...ARGS })).rejects.toThrow("gained issue");
 		expect(h.github.repoDelete).not.toHaveBeenCalled();
 		expect(Object.keys(chainOf(h).switches!.used).sort()).toEqual(["pushes", "wiki"]);
 		expect(Object.keys(h.readState().switches!["5"]!)).toEqual(["lfs"]);
+	});
+
+	it("sends no delete when the answers can't be saved after the code", async () => {
+		const h = doomed();
+		await reserveDelete(h, { unused: ["lfs"] });
+		const store = h.store as unknown as { writeState: (...args: unknown[]) => void };
+		const real = store.writeState.bind(h.store);
+		const spy = vi.spyOn(store, "writeState").mockImplementation((...args) => {
+			if (h.gate.authorizeOnce.mock.calls.length > 0) throw new Error("disk full");
+			real(...args);
+		});
+		const reservationId = h.readState().reservation!.id;
+		await expect(h.call({ action: "repo_delete", reservationId, otp: "123456", ...ARGS })).rejects.toThrow(
+			"The code was used; nothing was deleted."
+		);
+		spy.mockRestore();
+		expect(h.github.repoDelete).not.toHaveBeenCalled();
 	});
 
 	it("marks a value that holds a listed name, and shows it", async () => {
@@ -473,11 +491,11 @@ describe("an answer the chain held", () => {
 
 	it("doesn't end a newer one of the owner", () => {
 		const [about] = resolveSwitches(said, [{ repo: REPO, given: {}, identity, had }], T0);
-		expect(about!.answers.kept).toEqual(["lfs"]);
+		expect(about!.answers.given).toEqual([]);
 		expect(keptOwners(said, [about!.answers], iso(T0))).toEqual(said);
 	});
 
-	it("is called saved, not passed, when it clashes", () => {
+	it("clashes with an answer that says no repo uses it", () => {
 		const about = resolveSwitches(
 			{},
 			[
@@ -487,7 +505,7 @@ describe("an answer the chain held", () => {
 			T0
 		);
 		expect(switchClash(about)).toBe(
-			'lfs is saved as not sure in example-org/repo, and "unused" at example-org/clean says no repo of example-org uses it. An answer for example-org/repo settles it.'
+			'lfs is not sure in example-org/repo, and "unused" at example-org/clean says no repo of example-org uses it. Change one of the two answers.'
 		);
 	});
 
