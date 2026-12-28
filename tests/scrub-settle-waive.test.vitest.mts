@@ -18,7 +18,7 @@
  */
 
 import { describe, it, expect, vi, beforeEach, afterAll } from "vitest";
-import { mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { scrubCommand, writeScrubFile } from "../src/cli/scrub.ts";
 import { readScrubFile } from "../src/scrub/store.ts";
@@ -55,7 +55,10 @@ const waive = (...list: Array<ReturnType<typeof give>>) => ({ waive: list });
 const built = (over: Partial<ChainRecord> = {}, gh: Partial<ScrubGithub> = {}) =>
 	settling(over, { actionsEnabled: vi.fn(async () => false), ...gh });
 type Built = ReturnType<typeof built>;
-const lines = (h: Built): string => readFileSync(join(h.dir, "manual.md"), "utf8");
+const lines = (h: Built): string => {
+	const path = join(h.dir, "manual.md");
+	return existsSync(path) ? readFileSync(path, "utf8") : "";
+};
 
 const refusal = async (h: Built, settle: unknown): Promise<string> => {
 	const text = await h.reserve(settle).then(
