@@ -55,6 +55,9 @@ const chain = (over: Record<string, unknown> = {}): Record<string, unknown> =>
 const out = (marks: unknown): Harness => {
 	const h = harness({ chains: [chain({ phase: "snapshotted", movedOut: {} })] });
 	(h.github.allIssues as Mock).mockResolvedValue({ count: 1, lowest: 4 });
+	// The original is private, so nothing about that stops a transfer back (#424).
+	const original = { id: 11, fullName: "example-org/repo", private: true };
+	(h.github.identity as Mock).mockImplementation(async (name: string) => (name === original.fullName ? original : undefined));
 	h.github.issueMarks = vi.fn(async () => marks as never);
 	h.github.labels = vi.fn(async () => []);
 	h.github.milestones = vi.fn(async () => []);
@@ -67,7 +70,7 @@ const back = (marks: unknown): Harness => {
 	const state = h.readState();
 	state.scrubs["scrub-1"]!.chains = [created as never];
 	h.store.write(state);
-	(h.github.identity as Mock).mockResolvedValue({ id: 42, fullName: "example-org/repo" });
+	(h.github.identity as Mock).mockResolvedValue({ id: 42, fullName: "example-org/repo", private: true });
 	(h.github.issueNodeById as Mock).mockResolvedValue({ nodeId: "node-1", number: 1, repoDatabaseId: 2 });
 	h.github.issueAt = vi.fn(async () => undefined);
 	// Lands on the number the walk expects.
@@ -504,7 +507,7 @@ describe("the restore's milestones", () => {
 		const made = chain({ phase: "created", newId: 42, delete: done, create: done, snapshot: snapshot([{ title: "v1", due_on: DAY }]) });
 		const h = harness({ chains: [made] });
 		h.github.milestones = vi.fn(async () => [{ title: "v1", due_on: LATER }] as never);
-		(h.github.identity as Mock).mockResolvedValue({ id: 42, fullName: "example-org/repo" });
+		(h.github.identity as Mock).mockResolvedValue({ id: 42, fullName: "example-org/repo", private: true });
 		h.github.createMilestone = vi.fn(async () => {
 			throw Object.assign(new Error("already_exists"), { status: 422 });
 		});

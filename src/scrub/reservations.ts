@@ -1058,9 +1058,15 @@ export function reserveResult(input: {
 		reservation.kind === "delete"
 			? [rootProvenance(reservation.npmProvenance, reservation.npm?.note), ROOT_ONLY, ...(off ? [discussionsLine(off)] : [])]
 			: [];
-	// A further session's text says where the scrub stands instead of what deleting the repo loses.
+	// A further session's text says where the scrub stands instead of what deleting the repo loses. What a delete it
+	// leads to has to accept, and what couldn't be looked at, are said all the same (#385).
+	const tags = reservation.destructionSet.stops?.immutable ?? [];
+	const stops = [
+		...(tags.length > 0 && identity.id === reservation.repoId ? [immutableTagsText(tags)] : []),
+		...(unchecked ? [unchecked.trim()] : [])
+	];
 	const summary = further
-		? [line1, further.matter, `${line3.slice(0, -1)}, and only after reading the lines below.`, ...further.rest]
+		? [line1, further.matter, `${line3.slice(0, -1)}, and only after reading the lines below.`, ...further.rest, ...stops]
 		: [line1, line2, line3];
 	// What root recorded comes last.
 	const first = input.recorded?.[0] ?? [];
