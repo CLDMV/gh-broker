@@ -5112,6 +5112,7 @@ export class ScrubService implements ScrubVerbs {
 							sessions: [],
 							snapshot: null,
 							destructionSet: r2.destructionSet,
+							...(r2.switches ? { switches: chainSwitches(state.switches ?? {}, r2.switches, iso(now)) } : {}),
 							npmAck: null,
 							delete: { attempted: null, confirmed: null },
 							...this.takenOverDeletes(state, openIdentity.id, openIdentity.fullName),
@@ -5177,13 +5178,23 @@ export class ScrubService implements ScrubVerbs {
 			// consume and the session belong to section 2, AFTER the snapshot reads (a failed
 			// snapshot fails the open, and the code stays spent).
 			const written = record;
+			// What the approval said about the settings is kept with its code, for the owner too.
+			const told = approved.reservation.kind === "open" ? approved.reservation.switches : undefined;
+			const owners = told
+				? keptOwners(approved.state.switches ?? {}, [told], iso(this.effectiveNow(approved.state)))
+				: approved.state.switches;
 			// Held from here to the end of the call, the snapshot reads included.
 			let release: () => void;
 			try {
 				release = this.store.locked(() =>
 					this.enterAndSave(
 						() => this.enterInFlight(opening.oldId, "session_open", opening.oldName, context, r.id),
-						() => this.store.write({ ...approved.state, scrubs: { ...approved.state.scrubs, [written.scrubId]: written } })
+						() =>
+							this.store.write({
+								...approved.state,
+								...(owners ? { switches: owners } : {}),
+								scrubs: { ...approved.state.scrubs, [written.scrubId]: written }
+							})
 					)
 				);
 			} catch (err) {
@@ -6732,11 +6743,7 @@ export class ScrubService implements ScrubVerbs {
 				snapshot: this.recordSnapshot(section1.record.scrubId, chain, snapshot.read, now, SNAPSHOT_FORMAT),
 				highest: snapshot.highest
 			};
-			// What the approval said about the settings is kept with its code, for the chain and for the owner.
-			const told = openR2.switches;
-			const owners = told ? keptOwners(state.switches ?? {}, [told], iso(now)) : state.switches;
 			const changed = approvedChange(openR2, chain, {
-				...(told ? { switches: chainSwitches(owners ?? {}, told, iso(now)) } : {}),
 				now,
 				live: (session) => sessionIsLive(chain, session, state, now),
 				...(recorded ? { recorded } : {})
@@ -6747,7 +6754,6 @@ export class ScrubService implements ScrubVerbs {
 			try {
 				this.store.write({
 					...state,
-					...(owners ? { switches: owners } : {}),
 					reservation: null,
 					// A reservation that isn't this call's own was cleared by a repeated call: the cooldown
 					// that follows can't be made shorter by this save.
