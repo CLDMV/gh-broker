@@ -116,3 +116,12 @@ describe("a long text", () => {
 		5_000
 	);
 });
+
+describe("a text of 20 MiB", () => {
+	const size = 20 * 1024 * 1024;
+
+	it("is read to its end, also where nearly all of it is removed", () => {
+		expect(found("example", `<!--${"x".repeat(size)}--> exa<b>mple`)).toBe(true);
+		expect(found("10.0.0.5", `${"10.0.0.50 ".repeat(size / 10)}10.0.0.5`)).toBe(true);
+	}, 120_000);
+});
