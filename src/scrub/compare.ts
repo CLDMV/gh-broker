@@ -1,6 +1,5 @@
 /** How two reads of the same settings are compared. */
 
-import { isDeepStrictEqual } from "node:util";
 import { isUnread, type Unread } from "../core/verbs/scrub/rest.ts";
 import { isRecord, isRecordArray } from "./narrow.ts";
 import { asRecord } from "./types.ts";
@@ -31,15 +30,14 @@ const isNothing = (v: unknown): boolean =>
 	v === 0 || v === false || (Array.isArray(v) && v.length === 0) || (isRecord(v) && Object.values(v).every(isNothing));
 
 /**
- * Whether what was approved still covers what holds now. `atMost`: a number may not be higher, a flag may not have come
- * on, a list may hold no member the approved one lacks, and in a record each entry counts by itself; anything else has
- * to be the same. `equal`: any difference is "no". What holds now and isn't known is "unread".
+ * Whether what was approved still covers what holds now: a number may not be higher, a flag may not have come on, a list
+ * may hold no member the approved one lacks, and in a record each entry counts by itself; anything else has to be the
+ * same. What holds now and isn't known is "unread".
  */
-export function covers(approved: unknown, now: unknown, how: "atMost" | "equal" = "atMost"): "yes" | "no" | "unread" {
+export function covers(approved: unknown, now: unknown): "yes" | "no" | "unread" {
 	if (now === undefined || now === null) return "unread";
 	if (approved === undefined || approved === null) return "no";
 	const answer = (yes: boolean): "yes" | "no" => (yes ? "yes" : "no");
-	if (how === "equal") return answer(isDeepStrictEqual(approved, now));
 	if (typeof now === "number") return answer(typeof approved === "number" && now <= approved);
 	if (typeof now === "boolean") return answer(typeof approved === "boolean" && (!now || approved));
 	if (Array.isArray(now)) return answer(Array.isArray(approved) && now.every((member) => approved.includes(member)));

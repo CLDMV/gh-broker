@@ -35,8 +35,8 @@ type Kind = "open" | "further" | "delete" | "npm_ack";
 
 const identities = (h: H, over: Record<string, Record<string, unknown> | undefined> = {}) => {
 	const all: Record<string, Record<string, unknown> | undefined> = {
-		[REPO]: { id: 11, fullName: REPO },
-		"example-org/clean": { id: 12, fullName: "example-org/clean" },
+		[REPO]: { id: 11, fullName: REPO, private: true },
+		"example-org/clean": { id: 12, fullName: "example-org/clean", private: true },
 		...over
 	};
 	vi.mocked(h.github.identity).mockImplementation(async (name: string) => all[name] as never);
@@ -149,21 +149,10 @@ describe("covered or not", () => {
 		expect(covers(approved, now)).toBe(answer);
 	});
 
-	it.each<[unknown, unknown, string]>([
-		["a", "a", "yes"],
-		["a", "b", "no"],
-		[2, 1, "no"],
-		[["a"], ["a"], "yes"],
-		[{ x: 1 }, { x: 0 }, "no"],
-		["a", undefined, "unread"]
-	])("equal: %j against %j", (approved, now, answer) => {
-		expect(covers(approved, now, "equal")).toBe(answer);
-	});
-
 	it("compares the facts that were saved, and says which one can't be worked out", () => {
 		const approved = { kind: "delete" as const, facts: { said: { waits: [] } } };
 		expect(unsaid(approved, { waits: [], locks: [4] })).toBeUndefined();
-		expect(unsaid(approved, {})?.saw).toContain("can't be read now");
+		expect(unsaid(approved, {})).toContain("can't be read now");
 	});
 });
 
@@ -207,7 +196,7 @@ describe("a further session", () => {
 		edit(h, (s) => {
 			for (const n of [2, 3, 4]) chainOf(s).movedOut[`node-${n}`] = { originalNumber: n, resolution: "in-holding" };
 		});
-		await voids(h, consume, "3 more issues are in the holding repo. Let the running session stop first, then reserve again.");
+		await voids(h, consume, "with more issues in the holding repo: 3. Let the running session stop first, then reserve again.");
 	});
 
 	it("goes through when the batch approval that covered the delete has ended", async () => {
@@ -257,6 +246,77 @@ describe("a further session", () => {
 		});
 		for (const a of made) for (const b of made) if (a.text !== b.text) expect(a.stands, a.text + b.text).not.toBe(b.stands);
 	});
+
+	// The same within each later phase. Named exception: after `restored`, "again" is said of a step the facts don't tell apart.
+	it.each(["created", "walked", "restored", "actions-on"])("has other facts wherever its text differs, in %s", (phase) => {
+		const deleted = { delete: { attempted: iso(T0), confirmed: iso(T0) }, create: { attempted: iso(T0), confirmed: iso(T0) }, newId: 42 };
+		const chain = (over: Record<string, unknown>) => chainFixture({ phase, ...deleted, ...over }) as unknown as ChainRecord;
+		const budgets = { transfersBack: 9, settingsRestores: 9, holdingDeletes: 9, placeholderDeletes: 9 };
+		const variants: Array<[Record<string, unknown>, Record<string, unknown>]> = [
+			[{}, {}],
+			[{ movedOut: {} }, {}],
+			[{ offset: 2 }, {}],
+			[{ lost: [{ originalNumber: 3 }] }, {}],
+			[{}, { waived: true }],
+			[{}, { unproven: true }],
+			[{}, { liveId: 77 }],
+			[{}, { budgets: { transfersBack: 9 } }],
+			[{}, { dispatch: [{ repo: "<session>", workflow: "ci.yml", phase }] }]
+		];
+		const made = variants.map(([over, input]) => {
+			const out = furtherSessionText({
+				chain: chain(over),
+				budgets,
+				liveId: 42,
+				unproven: false,
+				covered: { delete: undefined, npmAck: undefined },
+				dispatch: [],
+				skippable: [],
+				waived: false,
+				note: "",
+				...input
+			} as never);
+			return { text: JSON.stringify([out.matter, out.rest, out.workflows]), stands: JSON.stringify(out.stands) };
+		});
+		for (const a of made) for (const b of made) if (a.text !== b.text) expect(a.stands, a.text + b.text).not.toBe(b.stands);
+	});
+
+	const moveOn = async (chain: Record<string, unknown>, to: Record<string, unknown>, grants: Array<Record<string, unknown>> = []) => {
+		const { h, consume } = await single("further", () => {}, chain, grants);
+		edit(h, (s) => Object.assign(chainOf(s), to));
+		await consume();
+		expect(chainOf(h.readState()).sessions).toHaveLength(2);
+	};
+
+	it("goes through when only the snapshot was taken since", async () => {
+		await moveOn({ phase: "open", movedOut: {} }, { phase: "snapshotted" });
+	});
+
+	it("goes through when what was said to run later runs now", async () => {
+		await moveOn({ phase: "snapshotted", movedOut: {} }, { phase: "moved-out" }, [grantFixture()]);
+	});
+
+	it("is void when a repo appeared at the name", async () => {
+		const gone = { phase: "deleted", delete: { attempted: iso(T0), confirmed: iso(T0) } };
+		const { h, consume } = await single("further", (h) => identities(h, { [REPO]: undefined }), gone);
+		identities(h, { [REPO]: { id: 77, fullName: REPO, private: true } });
+		await voids(h, consume, "The scrub has moved on since the approval was asked for");
+	});
+
+	it("past the delete says nothing about a public repo, so one made public since goes through", async () => {
+		const past = {
+			phase: "created",
+			newId: 42,
+			delete: { attempted: iso(T0), confirmed: iso(T0) },
+			create: { attempted: iso(T0), confirmed: iso(T0) }
+		};
+		const at = (isPrivate: boolean) => ({ [REPO]: { id: 42, fullName: REPO, private: isPrivate } });
+		const { h, consume, said } = await single("further", (h) => identities(h, at(true)), past);
+		expect(said()).not.toHaveProperty("abort");
+		identities(h, at(false));
+		await consume();
+		expect(chainOf(h.readState()).sessions).toHaveLength(2);
+	});
 });
 
 describe("a delete", () => {
@@ -273,7 +333,7 @@ describe("a delete", () => {
 			{ pulls: { saved: 1 } }
 		);
 		pullStates(h, { "9": "open" });
-		await voids(h, consume, "The approval didn't say that pull request 9 is open.");
+		await voids(h, consume, "The approval didn't say these open pull requests: 9.");
 	});
 
 	it("goes through when the open pull request was closed", async () => {
@@ -300,13 +360,43 @@ describe("a delete", () => {
 	it("is void when an environment waits now", async () => {
 		const { h, consume } = await single("delete", () => {}, { snapshot: snapshotWith([]) });
 		edit(h, (s) => (chainOf(s).snapshot = snapshotWith(["production"])));
-		await voids(h, consume, "The approval didn't say that environment production waits.");
+		await voids(h, consume, "The approval didn't say that these environments wait: production.");
+	});
+
+	it("is void when the environments could be read at the reserve and can't be now", async () => {
+		const { h, consume } = await single("delete", () => {}, { snapshot: snapshotWith([]) });
+		edit(h, (s) => (chainOf(s).snapshot.kinds.environments = { unreadable: true }));
+		await voids(h, consume, 'What the approval said about "waits" can\'t be read now');
+	});
+
+	it("isn't reserved while the snapshot's environments can't be read", async () => {
+		const snapshot = snapshotWith([]);
+		const broken = { ...snapshot, kinds: { ...snapshot.kinds, environments: { unreadable: true } } };
+		await expect(single("delete", () => {}, { snapshot: broken })).rejects.toThrow(
+			"the snapshot's environments can't be read. Take settings_snapshot again, then reserve again. Nothing was reserved."
+		);
+		const h = harness({ chains: [chainFixture({ snapshot: broken })] });
+		identities(h);
+		const items = [{ owner: "example-org", repo: "repo" }];
+		await expect(h.call({ action: "reserve", kind: "batch", step: "delete", scrubId: "scrub-1", items, ...ARGS })).rejects.toThrow(
+			"item 1: example-org/repo: the snapshot's environments can't be read."
+		);
+		expect(h.readState().reservation).toBeNull();
+	});
+
+	it("is void when an issue to be locked again turns up while the reads run", async () => {
+		const { h, consume } = await single("delete");
+		vi.mocked(h.github.npmProvenance).mockImplementation(async () => {
+			edit(h, (s) => (chainOf(s).unlocked = { "4": { reason: null } }));
+			return { provenance: false, packages: [] };
+		});
+		await voids(h, consume, "these issues are locked again: #4.");
 	});
 
 	it("is void when an issue is to be locked again", async () => {
 		const { h, consume } = await single("delete");
 		edit(h, (s) => (chainOf(s).unlocked = { "4": { reason: null } }));
-		await voids(h, consume, "The approval didn't say that issue #4 is locked again.");
+		await voids(h, consume, "The approval didn't say that these issues are locked again: #4.");
 	});
 
 	it("goes through with an environment and a lock fewer", async () => {
@@ -400,6 +490,50 @@ describe("a batch approve", () => {
 		expect(h.readState().grants).toEqual([]);
 	});
 
+	/** Open pull requests of the second item only, in the snapshot's list as `open`. */
+	const secondPulls = (h: H, open: boolean) => {
+		vi.mocked(h.github.destructionSet).mockImplementation(
+			async (name: string) => READ_SET({ pullRequests: name === "example-org/clean" ? 1 : 0 }) as never
+		);
+		Object.assign(h.github, { pullStates: vi.fn(async () => ({ "9": open ? "open" : "closed" })) });
+	};
+	const withPulls = async (open: boolean) => {
+		const snapshot = { ...snapshotWith([]), pulls: { "9": open ? "open" : "closed" } };
+		const clean = { oldId: 12, oldName: "example-org/clean", nonce: "nonce-2", snapshot };
+		const h = harness({ chains: [chainFixture({ snapshot }), chainFixture(clean)] });
+		identities(h);
+		secondPulls(h, open);
+		const items = [
+			{ owner: "example-org", repo: "repo" },
+			{ owner: "example-org", repo: "clean", pulls: { saved: 1 } }
+		];
+		await h.call({ action: "reserve", kind: "batch", step: "delete", scrubId: "scrub-1", items, ...ARGS });
+		const approve = () => h.call({ action: "batch_approve", reservationId: h.readState().reservation!.id, otp: "123456", ...ARGS });
+		return { h, approve };
+	};
+
+	it("is void when the second item's pull request was opened", async () => {
+		const { h, approve } = await withPulls(false);
+		secondPulls(h, true);
+		await voids(h, approve, "item 2 (example-org/clean): The approval didn't say these open pull requests: 9.");
+	});
+
+	it("goes through when the second item's pull request was closed", async () => {
+		const { h, approve } = await withPulls(true);
+		secondPulls(h, false);
+		await approve();
+		expect(h.readState().grants).toHaveLength(1);
+	});
+
+	it("is void when the first item gains a lock while the second is read", async () => {
+		const { h, approve } = await batch("delete");
+		vi.mocked(h.github.npmProvenance).mockImplementation(async (name: string) => {
+			if (name === "example-org/clean") edit(h, (s) => (chainOf(s).unlocked = { "4": { reason: null } }));
+			return { provenance: false, packages: [] };
+		});
+		await voids(h, approve, "item 1 (example-org/repo): The approval didn't say that these issues are locked again: #4.");
+	});
+
 	it("goes through when a public repo was made private", async () => {
 		const { h, approve } = await batch("open", (h) => identities(h, isPublic));
 		identities(h, isPrivate);
@@ -417,11 +551,37 @@ describe("a batch approve", () => {
 			expect(item().status).toBe("drawn");
 			return;
 		}
-		await expect(draw("clean")).rejects.toThrow("The approval didn't say that the repo is public. The item is dropped;");
+		await expect(draw("clean")).rejects.toThrow(
+			"The approval didn't say that the repo is public. Reserve again and read the new text. The item is dropped;"
+		);
 		expect(item().status).toBe("dropped");
 		expect(h.readState().scrubs["scrub-1"]!.chains).toEqual([]);
 		await draw("repo");
 		expect(h.readState().grants[0]!.items.find((i) => i.name === REPO)!.status).toBe("drawn");
+	});
+});
+
+describe("a repo GitHub doesn't call public or private", () => {
+	const silent = { [REPO]: { id: 11, fullName: REPO } };
+	const words = 'What the approval said about "abort" can\'t be read now';
+
+	it("voids an open whose approval said which it is", async () => {
+		const { h, consume } = await single("open");
+		identities(h, silent);
+		await voids(h, consume, words);
+	});
+
+	it("drops the draw of an open whose approval said which it is", async () => {
+		const { h, approve, draw } = await batch("open");
+		await approve();
+		identities(h, silent);
+		await expect(draw("repo")).rejects.toThrow(words);
+		expect(h.readState().grants[0]!.items.find((i) => i.name === REPO)!.status).toBe("dropped");
+	});
+
+	it("saves nothing about abort when it wasn't known at the reserve", async () => {
+		const { said } = await single("open", (h) => identities(h, silent));
+		expect(said()).not.toHaveProperty("abort");
 	});
 });
 

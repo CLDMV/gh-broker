@@ -43,13 +43,22 @@ export interface FurtherSession {
 	note: string;
 }
 
+export interface FurtherText {
+	matter: string;
+	rest: string[];
+	workflows: string[];
+	stands: Stands;
+	/** Nothing the text says depends on whether the repo is public. */
+	silent: boolean;
+}
+
 /** How many workflows a line names before it counts the rest. */
 const WORKFLOWS_NAMED = 3;
 
 const times = (n: number): string => `${n} time${n === 1 ? "" : "s"}`;
 const calls = (n: number): string => `(up to ${n} call${n === 1 ? "" : "s"})`;
 
-export function furtherSessionText(s: FurtherSession): { matter: string; rest: string[]; workflows: string[]; stands: Stands } {
+export function furtherSessionText(s: FurtherSession): FurtherText {
 	const { budgets, skippable, waived } = s;
 	// The open takes a missing snapshot itself, or fails: no budget is asked for it.
 	const chain: ChainRecord = s.chain.phase === "open" && s.chain.snapshot === null ? { ...s.chain, phase: "snapshotted" } : s.chain;
@@ -158,6 +167,9 @@ export function furtherSessionText(s: FurtherSession): { matter: string; rest: s
 	const now: string[] = [];
 	const later: string[] = [];
 	const afterDelete: string[] = [];
+	// The delete's own code is still to come: what runs only past the delete waits for it.
+	const codeToCome = !gone && covered.delete === undefined;
+	const deleteCovered = !gone && covered.delete !== undefined && can("repo_delete");
 	for (const [action, word] of words) {
 		// abort goes through with no budget when it only confirms a delete, or has nothing to bring back.
 		if (!has(action) && !(action === "abort" && (pending || inHolding.length === 0))) continue;
@@ -169,9 +181,11 @@ export function furtherSessionText(s: FurtherSession): { matter: string; rest: s
 		// What the action does beyond this phase: from `created` the other settings wait for the walk, from `walked` the
 		// switching on of Actions waits for them.
 		const more = action === "settings_restore" && here && (chain.phase === "created" || (chain.phase === "walked" && switches));
-		const then = (here && !more) || !can(action) ? undefined : word(false, past && covered.delete === undefined);
-		if (then !== undefined) (past && covered.delete === undefined ? afterDelete : later).push(then);
-		if (text !== undefined || then !== undefined) may(action, text !== undefined || !(past && covered.delete === undefined));
+		const waitsForCode = past && codeToCome;
+		const then = (here && !more) || !can(action) ? undefined : word(false, waitsForCode);
+		if (then !== undefined) (waitsForCode ? afterDelete : later).push(then);
+		// The covered delete is one entry, "delete the original", in every phase: `repo_delete` adds none of its own.
+		if (action !== "repo_delete" && (text !== undefined || then !== undefined)) may(action, text !== undefined || !waitsForCode);
 	}
 
 	const rest: string[] = [];
@@ -192,16 +206,16 @@ export function furtherSessionText(s: FurtherSession): { matter: string; rest: s
 
 	if (ack !== "") may("npm_ack", true);
 	// What is deleted after the original: with its own code still to come, those wait for it.
-	const freed = gone || covered.delete !== undefined || pending;
+	const freed = !codeToCome || pending;
 	for (const action of ["holding_delete", "placeholder_delete"] as const) if (can(action)) may(action, freed);
-	if (!gone && covered.delete !== undefined && can("repo_delete")) may("delete the original", true);
+	if (deleteCovered) may("delete the original", true);
 
 	const holding = can("holding_delete")
 		? `up to ${budget("holding_delete")} rebuilt originals in the holding repo, each archived first`
 		: "";
 	const placeholders = can("placeholder_delete") ? `up to ${budget("placeholder_delete")} placeholders in the new repo` : "";
 	const deletes = [holding, placeholders].filter((d) => d !== "").join("; ");
-	if (!gone && covered.delete !== undefined && can("repo_delete"))
+	if (deleteCovered)
 		rest.push(`Deletes: the original repo (id ${chain.oldId}), with no further code${deletes ? `; then ${deletes}` : ""}.`);
 	else if (pending)
 		rest.push(
@@ -222,9 +236,8 @@ export function furtherSessionText(s: FurtherSession): { matter: string; rest: s
 		return first(e) ? `${where(e)} (once Actions is on)` : where(e);
 	});
 	// A workflow and the switching on of Actions come after the delete.
-	const pastDelete = gone || covered.delete !== undefined;
-	for (const e of entries) may(`workflow ${where(e)}`, pastDelete);
-	if (switches) may("switches Actions on", pastDelete);
+	for (const e of entries) may(`workflow ${where(e)}`, !codeToCome);
+	if (switches) may("switches Actions on", !codeToCome);
 	const named = workflows.slice(0, WORKFLOWS_NAMED);
 	const flows = [...named, ...(entries.length > named.length ? [`and ${entries.length - named.length} more`] : [])].join("; ");
 	const limit = `up to ${runs} run${runs === 1 ? "" : "s"}`;
@@ -268,7 +281,9 @@ export function furtherSessionText(s: FurtherSession): { matter: string; rest: s
 		notes: { ...noteCounts(chain, waived), unsettled },
 		until: Object.fromEntries(Object.entries(covered).flatMap(([step, at]) => (at === undefined ? [] : [[step, Date.parse(at)]])))
 	};
-	return { matter: matter({ ...s, chain, covered }, facts), rest, workflows, stands };
+	// The note on `abort` has a place in the matter line only before the delete.
+	const silent = MATTER[chain.phase] !== original || !abortMatters(facts);
+	return { matter: matter({ ...s, chain, covered }, facts), rest, workflows, stands, silent };
 }
 
 interface Standing {
@@ -281,9 +296,12 @@ interface Standing {
 	noted: string;
 }
 
+/** Whether abort can still have issues to bring back. */
+const abortMatters = (at: { can: Standing["can"]; inHolding: number }): boolean => at.inHolding > 0 || at.can("issue_transfer_out");
+
 /** Before the delete. Wherever abort can still have issues to bring back, what a public original means for it follows. */
 function original(s: FurtherSession, at: Standing): string {
-	const forAbort = at.inHolding > 0 || at.can("issue_transfer_out") ? s.note : "";
+	const forAbort = abortMatters(at) ? s.note : "";
 	return `${whereIssuesAre(s, at)}${forAbort}`;
 }
 

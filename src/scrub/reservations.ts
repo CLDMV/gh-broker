@@ -957,16 +957,18 @@ function waitingSentence(names: string[]): string {
 
 const NO_WAY_BACK = "no way back";
 
-/** What the repo being public costs `abort`, nothing when GitHub doesn't say it is public. */
-function abortCost(identity: { private?: boolean; fork?: boolean } | undefined): string[] {
+/** What the repo being public costs `abort`: nothing for a private repo or none at the name, and `undefined`, not known,
+ * for a repo GitHub doesn't say is either. */
+function abortCost(identity: { private?: boolean; fork?: boolean } | undefined): string[] | undefined {
+	if (identity && identity.private === undefined) return undefined;
 	if (identity?.private !== false) return [];
 	return identity.fork ? [NO_WAY_BACK] : ["stars and watchers", "public forks", "by hand"];
 }
 
 /** What an approval's sentences are made of, as far as it was read: a part that wasn't is left out of the facts. */
 export type SaidInput = {
-	/** An open: the live repo, `undefined` when there is none at the name. */
-	open?: { identity: { private?: boolean; fork?: boolean } | undefined; stands?: Stands | undefined };
+	/** An open: the live repo, `undefined` when there is none at the name. `silent`: the text says nothing of `abort`. */
+	open?: { identity: { private?: boolean; fork?: boolean } | undefined; stands?: Stands | undefined; silent?: boolean };
 	delete?: {
 		npm: { attested: boolean; note?: string | undefined };
 		pulls: number[];
@@ -977,8 +979,10 @@ export type SaidInput = {
 
 /** The facts behind an approval's sentences, saved with it and worked out again when its code is about to count. */
 export function saidOf({ open, delete: del }: SaidInput): Partial<Said> {
+	const abort = open && !open.silent ? abortCost(open.identity) : undefined;
 	return {
-		...(open ? { abort: abortCost(open.identity), ...(open.stands ? { stands: open.stands } : {}) } : {}),
+		...(abort ? { abort } : {}),
+		...(open?.stands ? { stands: open.stands } : {}),
 		...(del
 			? {
 					npm: [...(del.npm.attested ? ["attested"] : []), ...(del.npm.note ? [del.npm.note] : [])],
@@ -994,7 +998,7 @@ export function saidOf({ open, delete: del }: SaidInput): Partial<Said> {
  * the original: another repo at the name is refused before.
  */
 export function publicNote(identity: { private?: boolean; fork?: boolean } | undefined): string {
-	const cost = abortCost(identity);
+	const cost = abortCost(identity) ?? [];
 	if (cost.length === 0) return "";
 	return cost.includes(NO_WAY_BACK)
 		? " This repo is a public fork, which can't be made private: once an issue is moved out, abort can't bring it back."
@@ -1030,7 +1034,7 @@ export function reserveResult(input: {
 	/** scrub.batchGrantSeconds, for the batch grant window's honest rendering. */
 	grantSeconds?: number;
 	/** The environments of one repo, by its id, that will wait for the new repo to be public. */
-	waits?: (repoId: number) => string[];
+	waits?: (repoId: number) => string[] | undefined;
 	/** Each item's {@link recordedForDelete}, by index; a single delete's is the first. */
 	recorded?: string[][] | undefined;
 	/** Each item's further lines, by index; a single approval's are the first. */
