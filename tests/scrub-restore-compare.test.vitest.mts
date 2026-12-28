@@ -22,6 +22,7 @@ import { describe, it, expect, vi, beforeEach, afterEach, afterAll } from "vites
 import { writeFileSync, readFileSync } from "node:fs";
 import type { ScrubGithub } from "../src/scrub/github.ts";
 import { readScrubFile } from "../src/scrub/store.ts";
+import { restartedRecreate } from "../src/scrub/service.ts";
 import type { ChainRecord, ChainSnapshot } from "../src/scrub/types.ts";
 import { T0, actionArgs, chain, cleanRestoreDirs, iso, restoreHarness, scrubFixture } from "./helpers/scrub-restore-harness.mts";
 
@@ -291,5 +292,12 @@ describe("the lines of a failed switch on of Actions", () => {
 	it("carry the scrub's id", async () => {
 		expect(await lines({ setActionsPermissions: failing(422) })).toContain(`scrub-1 ${REPO}: the Actions permissions`);
 		expect(await lines({ setSelectedActions: failing(422) })).toContain(`scrub-1 ${REPO}: the snapshot's selected actions`);
+	});
+});
+
+describe("a comparison of a recreated repo that is started over", () => {
+	it("is dropped with the repo it was made of", () => {
+		const compared = chain({ settingsDiffAt: iso(T0), settingsDiff: { at: iso(T0), differs: [] } });
+		expect(restartedRecreate(compared).settingsDiff ?? null).toBeNull();
 	});
 });
