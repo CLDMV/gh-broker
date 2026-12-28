@@ -54,7 +54,6 @@ import { isDeepStrictEqual } from "node:util";
 import { isThere } from "./exists.ts";
 import {
 	chainOver,
-	standIn,
 	owedLock,
 	closeOpenSessions,
 	endChain,
@@ -65,7 +64,6 @@ import {
 	claimStale,
 	CLAIM_STALE_MS,
 	nodesOf,
-	recordStandIn,
 	pendingAt,
 	rivalChains,
 	retireWay,
@@ -94,11 +92,12 @@ import { actionsSwitch, advance, requireReadableKinds, settingsLeft, switchLeft,
 import {
 	actionsOnRefusal,
 	restartRefusal,
-	restartedRecreate,
 	staysUndone,
 	waived,
-	shiftDetails,
+	haltsTaken,
+	liftHalts,
 	type HaltDetail,
+	type LiftRefusal,
 	waivableByPerson,
 	waiveRefusal,
 	waiveWords,
@@ -351,7 +350,7 @@ async function resume(rest: string[], config: ConfigLayer, d: ScrubDeps): Promis
 	const { chain } = read;
 	const halts = haltsOf(chain);
 	const way: ResumeWay = acceptShift ? "--accept-shift" : afterSquat ? "--after-squat" : "--after-batch";
-	const mine = halts.filter((h) => HALT_WAYS[h.kind] === way);
+	const mine = haltsTaken(chain, way);
 	// Read only where the answer decides something: a squatter halt, or a recreated repo that may be gone.
 	let there = afterSquat && (mine.length > 0 || chain.newId !== null) ? await d.identity(chain.oldName) : undefined;
 	// Why a recreated repo that is gone isn't started over; a squatter halt is still cleared then.
@@ -387,97 +386,47 @@ async function resume(rest: string[], config: ConfigLayer, d: ScrubDeps): Promis
 			halts.length === 0 && there ? ` — ${there.fullName} (id ${there.id}) answers at the name, so nothing is started over` : "";
 		throw new Error(stays ?? noHaltFor(way, chainName, halts) + other);
 	}
-	const lifted = acceptShift ? mine.slice(0, 1) : mine;
-	const remaining = halts.filter((h) => !lifted.includes(h));
-	const unhalted = { ...chain, halt: remaining[0] ?? null, haltMore: remaining.slice(1) };
-	let updated: typeof chain;
+	// For `batch-identity` the repo is read again, and only then.
+	const still = mine.some((h) => h.kind === "batch-identity") && afterBatch ? await d.identity(chain.oldName) : undefined;
+	const lift = liftHalts(chain, way, { there, startOver, gone, still });
+	if ("refused" in lift) {
+		const other =
+			halts.length === 0 && there ? ` — ${there.fullName} (id ${there.id}) answers at the name, so nothing is started over` : "";
+		/** Root's sentence for each way a lift is refused: a new one without a sentence doesn't compile. */
+		const sentence = (refusal: LiftRefusal): string => {
+			switch (refusal.refused) {
+				case "nothing":
+					return stays ?? noHaltFor(way, chainName, halts) + other;
+				case "incomplete":
+					return incompleteHalt(chain, refusal.kind, refusal.missing);
+				case "moved":
+					return `the repo at ${chain.oldName} does not match the chain's record (expected ${refusal.expectedId === null ? "no repo there" : `id ${refusal.expectedId}`}, ${still ? `got id ${still.id} at ${still.fullName}` : "none there"}) — the ground has not moved back; --after-batch refuses`;
+				case "quieting":
+					return (
+						stays ??
+						`the repo at ${chain.oldName} is not the chain's proven repo (id ${chain.newId}) — the quieting halt's recovery no longer applies; retire the chain and scrub again`
+					);
+				case "squatter":
+					return `the repo at ${chain.oldName} (id ${there?.id}) is still there — delete it first, then resume --after-squat`;
+			}
+		};
+		throw new Error(sentence(lift));
+	}
+	const { chain: updated, lifted, remaining } = lift;
 	let line: string | undefined;
 	let said: string;
-	if (afterBatch) {
-		// For `batch-identity` the repo is read again first: the original before the delete,
-		// nothing at the name between the delete and the recreate, the new repo after it.
-		if (mine.some((h) => h.kind === "batch-identity")) {
-			const expectedId = chain.delete.confirmed !== null ? chain.newId : chain.oldId;
-			const still = await d.identity(chain.oldName);
-			const matches =
-				expectedId === null ? !still : still?.id === expectedId && still.fullName.toLowerCase() === chain.oldName.toLowerCase();
-			if (!matches)
-				throw new Error(
-					`the repo at ${chain.oldName} does not match the chain's record (expected ${expectedId === null ? "no repo there" : `id ${expectedId}`}, ${still ? `got id ${still.id} at ${still.fullName}` : "none there"}) — the ground has not moved back; --after-batch refuses`
-				);
-		}
-		updated = unhalted;
-		const kinds = mine.map((h) => h.kind).join(", ");
+	if (lift.took === "batch") {
+		const kinds = lifted.map((h) => h.kind).join(", ");
 		line = `${chain.oldName}: the batch halt(s) lifted (${kinds}); ${remaining.length} halt(s) remain`;
 		said = `resumed ${chainName}: removed ${kinds}${remaining.length > 0 ? `; ${remaining.length} halt(s) remain (the chain stays halted)` : "; the chain is unhalted"}.`;
-	} else if (startOver) {
-		updated = gone.reduce((c, move) => withoutTransfer(c, move.nodeId), restartedRecreate(unhalted));
+	} else if (lift.took === "restart") {
 		line = `${chain.oldName}: the recreated repo (id ${chain.newId}) is gone; the chain is back in deleted, with what was recorded about restoring it, its secrets and its onboarding dropped`;
 		said = `resumed ${chainName}: the recreated repo (id ${chain.newId}) is gone, so the chain is back in deleted and repo_create starts a new one.`;
-	} else if (afterSquat) {
-		// A create-quieting halt's repo is the broker's own proven one and must still be there.
-		// Any other squatter halt needs the name free.
-		const quieting = mine.some((h) => h.label === "create-quieting");
-		if (quieting && there?.id !== chain.newId)
-			throw new Error(
-				stays ??
-					`the repo at ${chain.oldName} is not the chain's proven repo (id ${chain.newId}) — the quieting halt's recovery no longer applies; retire the chain and scrub again`
-			);
-		if (!quieting && there)
-			throw new Error(`the repo at ${chain.oldName} (id ${there.id}) is still there — delete it first, then resume --after-squat`);
-		updated = unhalted;
+	} else if (lift.took === "squat") {
 		said = `resumed ${chainName}: the squatter halt is cleared.${stays === undefined ? "" : ` The recreated repo is gone and is not started over: ${stays}`}`;
 	} else {
-		const halt = lifted[0]!;
-		const details = shiftDetails(halt);
-		if (details.is === "incomplete") throw new Error(incompleteHalt(chain, halt.kind, details.missing));
-		// The shift accumulates (design #291 §4c, Halt and resume): a foreign issue or a
-		// 410 adds one to the chain's offset; our own issue landing elsewhere sets it to
-		// landed − original, which is the accumulated total after a clean sequence.
-		const offset = halt.kind === "shift" ? halt.landed! - halt.originalNumber! : chain.offset + 1;
-		const nextNumber = halt.kind === "shift" ? halt.landed! + 1 : halt.expected! + 1;
-		const movedOut = { ...chain.movedOut };
-		const rebuilt = { ...chain.rebuilt };
-		let foreign: ChainRecord["foreign"] = [...(chain.foreign ?? [])];
-		if (halt.kind === "shift") {
-			// The landed issue is recorded as the pending action intended (design #291 §4c).
-			// A transfer back keeps the issue's node: the map's entry (keyed by the holding
-			// node id) records the landing, with the record's own creation time preserved.
-			// A rebuild's landing is a NEW node: it goes in the rebuilt map and the original
-			// node in holding is marked rebuilt-pending. A placeholder is just its node id.
-			if (halt.intent === "rebuild") {
-				rebuilt[String(halt.originalNumber)] = halt.nodeId!;
-				const originalEntry = Object.entries(movedOut).find(([, m]) => m.originalNumber === halt.originalNumber);
-				if (originalEntry) movedOut[originalEntry[0]] = { ...originalEntry[1], resolution: "rebuilt-pending", landedNumber: halt.landed };
-			} else if (standIn(halt.intent)) {
-				// The placeholder's or notice's node goes into the chain's record (below).
-			} else {
-				const existing = Object.entries(movedOut).find(([, m]) => m.originalNumber === halt.originalNumber);
-				delete movedOut[`pending:${halt.nodeId}`];
-				movedOut[halt.nodeId!] = {
-					...(existing?.[1] ?? {}),
-					originalNumber: halt.originalNumber!,
-					resolution: "transferred-back",
-					landedNumber: halt.landed,
-					...(halt.landedNode === undefined ? {} : { landedNode: halt.landedNode })
-				};
-			}
-		} else {
-			// The foreign node is recorded durably (design #291 §4c: "the foreign node is
-			// recorded"), so the record survives the halt's clearing. A `gone` number has
-			// no node to name — the record stands without one.
-			foreign = [
-				...(chain.foreign ?? []),
-				...(halt.nodeId !== undefined
-					? [{ nodeId: halt.nodeId, number: halt.expected!, at: halt.at }]
-					: [{ number: halt.expected!, at: halt.at }])
-			];
-		}
-		const moved = { ...unhalted, offset, nextNumber, movedOut, rebuilt, foreign };
-		const stood = halt.kind === "shift" ? standIn(halt.intent) : undefined;
-		updated = advance(stood ? recordStandIn(moved, stood, halt.originalNumber!, halt.nodeId!, halt.landed!) : moved);
-		// An issue that landed on another number is recorded now, so no move of it is open.
-		if (halt.kind === "shift" && halt.intent === "transfer-back") updated = withoutTransfer(updated, halt.nodeId!);
+		const { halt } = lift;
+		const { offset, nextNumber } = updated;
 		line =
 			halt.kind === "shift"
 				? `${chain.oldName}: issue #${halt.originalNumber} landed as #${halt.landed} (a shift, the ${halt.intent ?? "action"}'s landing); offset ${offset}, nextNumber ${nextNumber}`
