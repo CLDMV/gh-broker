@@ -911,10 +911,9 @@ function parseSession(v: unknown): SessionRecord | undefined {
 	const declared = budgets(v.declared);
 	const remaining = budgets(v.remaining);
 	if (!declared || !remaining) return undefined;
-	// The share is a positive finite number (the cap divided by live sessions + 1 can be
-	// fractional); sessions opened before the pacer landed carry none.
+	// Sessions opened before the pacer landed carry none.
 	const globalShare = v.globalShare;
-	if (globalShare !== undefined && !(typeof globalShare === "number" && Number.isFinite(globalShare) && globalShare > 0)) return undefined;
+	if (globalShare !== undefined && !isShare(globalShare)) return undefined;
 	const closedAt = v.closedAt;
 	if (closedAt !== undefined && !isIso(closedAt)) return undefined;
 	return {
@@ -970,6 +969,126 @@ const isChainWords = (v: unknown): v is ChainWords =>
 	// A proposal stands only beside an approved list.
 	(!("proposed" in v) || (v.approved !== null && isWordsRef(v.proposed)));
 
+const isBoolean = (v: unknown): v is boolean => typeof v === "boolean";
+const isOwnerType = (v: unknown): v is NonNullable<ChainRecord["ownerType"]> => v === "User" || v === "Organization";
+/** A session's share of the write cap: it can be a fraction. */
+const isShare = (v: unknown): v is number => isNumber(v) && v > 0;
+const isBudgetMap = (v: unknown): v is Record<string, number> => isObject(v) && Object.values(v).every((n) => isCount(n));
+
+/** How one optional field is read: undefined refuses it, and without `is` it is left out. */
+type Field<T> = (value: unknown) => { is?: T } | undefined;
+type OptionalKey<T> = { [K in keyof T]-?: Record<never, never> extends Pick<T, K> ? K : never }[keyof T];
+type Optional<T> = Pick<T, OptionalKey<T>>;
+/** A line for every field of `T`: one that is missing doesn't compile, so none is saved and then dropped on reading. */
+type Fields<T> = { [K in keyof T]-?: Field<Exclude<T[K], null | undefined>> };
+
+/** A field kept as it stands, a list that is copied, and a field with a parser of its own. */
+function when<T>(is: (v: unknown) => v is T): Field<T> {
+	return (v) => (is(v) ? { is: v } : undefined);
+}
+function listed<T>(is: (entry: unknown) => entry is T): Field<T[]> {
+	return (v) => (isListOf(v, is) ? { is: [...v] } : undefined);
+}
+function parsed<T>(parse: (v: unknown) => T | undefined): Field<T> {
+	return (v) => {
+		const is = parse(v);
+		return is === undefined ? undefined : { is };
+	};
+}
+/** A map, rebuilt entry by entry. */
+const mapped =
+	<T>(read: (entry: unknown, key: string) => T | undefined): Field<Record<string, T>> =>
+	(v) => {
+		if (!isObject(v)) return undefined;
+		const out: Record<string, T> = {};
+		for (const [key, entry] of Object.entries(v)) {
+			const got = read(entry, key);
+			if (got === undefined) return undefined;
+			out[key] = got;
+		}
+		return { is: out };
+	};
+
+/** The table's fields that the value has (or those `names` asks for); `bad` is the first that can't be read. */
+function readFields<T>(value: Record<string, unknown>, fields: Fields<T>, names?: Array<keyof T>): { read: Partial<T> } | { bad: keyof T } {
+	const read: Partial<T> = {};
+	for (const name in fields) {
+		const raw = value[name];
+		if (raw === undefined || (names && !names.includes(name))) continue;
+		const got = fields[name](raw);
+		if (!got) return { bad: name };
+		if (got.is !== undefined) read[name] = got.is;
+	}
+	return { read };
+}
+
+const lockAt = (entry: unknown, key: string): IssueLock | undefined =>
+	isCount(Number(key)) && isObject(entry) && (entry.reason === null || isLockReason(entry.reason)) ? { reason: entry.reason } : undefined;
+
+const CHAIN_FIELDS: Fields<Optional<ChainRecord>> = {
+	retry: listed(isText),
+	npmProvenance: when(isBoolean),
+	ownerType: when(isOwnerType),
+	pulls: when(isNotices),
+	words: when(isChainWords),
+	search: when(isSearch),
+	// A note of a switch on (#482) or of a settings_diff: null means none.
+	switching: (v) => (v === null ? {} : isObject(v) && isIso(v.actions) ? { is: { actions: v.actions } } : undefined),
+	settingsDiff: (v) =>
+		v === null ? {} : isObject(v) && isIso(v.at) && isTexts(v.differs) ? { is: { at: v.at, differs: [...v.differs] } } : undefined,
+	deleteSent: listed(isIso),
+	deleteCleared: when(isIso),
+	transfers: mapped((at) => (isIso(at) ? at : undefined)),
+	unlocked: mapped((debt, key) => {
+		const lock = lockAt(debt, key);
+		if (!lock || !isObject(debt)) return undefined;
+		if (debt.number === undefined) return lock;
+		return isCount(debt.number) ? { ...lock, number: debt.number } : undefined;
+	}),
+	locks: mapped(lockAt),
+	stranded: (v) => (isStranded(v) ? { is: { at: v.at, count: v.count } } : undefined),
+	handedOver: (v) => (isHandOver(v) ? { is: { at: v.at, from: v.from, to: v.to } } : undefined),
+	lost: listed(isLost),
+	confirmed: listed(isConfirmed),
+	// A silently dropped halt reason could un-halt a chain through `resume --after-batch` (BR review item 8).
+	haltMore: parsed(parseHalts)
+};
+
+type ChainField = keyof typeof CHAIN_FIELDS;
+/** The chain fields whose refusal names the chain only. */
+const UNNAMED = new Set<ChainField>(["npmProvenance", "ownerType", "pulls", "deleteSent", "deleteCleared", "transfers", "haltMore"]);
+
+/** A chain's optional fields, all of them or those `names` asks for; notes the place of one that can't be read. */
+function chainFields(v: Record<string, unknown>, place: Place, ...names: ChainField[]) {
+	const got = readFields(v, CHAIN_FIELDS, names.length > 0 ? names : undefined);
+	if ("read" in got) return got.read;
+	if (!UNNAMED.has(got.bad)) place.at = got.bad;
+	return undefined;
+}
+
+/** What a reserved item and a granted one may carry, by step; a reservation uses some of the same lines. */
+const APPROVAL_FIELDS: Fields<Optional<BatchItemPayload>> = {
+	budgets: when(isBudgetMap),
+	sessionLengthSeconds: when(isCount),
+	globalShare: when(isShare),
+	issueCount: when(isCount),
+	npmProvenance: when(isBoolean),
+	npm: parsed(parseNpmNote),
+	pulls: when(isPullsWord),
+	packages: when(isTexts),
+	said: when(isSaid)
+};
+const ITEM_FIELDS: Fields<Optional<Omit<BatchGrantItem, keyof BatchItemPayload>>> = { reason: when(isText) };
+/** Every reservation's optional fields, and each kind's own. */
+const COMMON_FIELDS: Fields<Optional<ReservationCommon>> = { spentAt: when(isIso), said: APPROVAL_FIELDS.said };
+type OwnFields<K extends ReservationKind> = Fields<Optional<Omit<Extract<ScrubReservation, { kind: K }>, keyof ReservationCommon>>>;
+const KIND_FIELDS: { [K in ReservationKind]: OwnFields<K> } = {
+	open: {},
+	delete: { npm: APPROVAL_FIELDS.npm, pulls: APPROVAL_FIELDS.pulls },
+	npm_ack: {},
+	batch: {}
+};
+
 function parseChain(v: unknown, place: Place): ChainRecord | undefined {
 	if (!isObject(v)) return undefined;
 	if (!isCount(v.oldId) || typeof v.oldName !== "string") return undefined;
@@ -988,25 +1107,13 @@ function parseChain(v: unknown, place: Place): ChainRecord | undefined {
 	if (halt === undefined) return undefined;
 	const claim = parseClaim(v.claim);
 	if (claim === undefined) return undefined;
-	if (v.retry !== undefined && !(Array.isArray(v.retry) && v.retry.every((n) => typeof n === "string"))) return refuse(place, "retry");
-	if (v.npmProvenance !== undefined && typeof v.npmProvenance !== "boolean") return undefined;
-	// The owner type (round-12 item 7): optional, and one of the two GitHub values.
-	if (v.ownerType !== undefined && v.ownerType !== "User" && v.ownerType !== "Organization") return undefined;
+	// The optional fields are read at the end. Those asked for on the way only keep their turn among the refusals.
+	if (!chainFields(v, place, "retry", "npmProvenance", "ownerType")) return undefined;
 	if (!Array.isArray(v.sessions) || !v.sessions.every((s) => parseSession(s) !== undefined)) return undefined;
 	if (v.snapshot !== null && !isChainSnapshot(v.snapshot)) return undefined;
-	if (v.pulls !== undefined && !isNotices(v.pulls)) return undefined;
-	if (v.words !== undefined && !isChainWords(v.words)) return refuse(place, "words");
-	if (v.search !== undefined && !isSearch(v.search)) return refuse(place, "search");
+	if (!chainFields(v, place, "pulls", "words", "search")) return undefined;
 	if (v.destructionSet !== null && parseDestructionSet(v.destructionSet) === undefined) return undefined;
-	// The note of a switch on (#482): anything but its shape rejects the file.
-	const switching = v.switching ?? null;
-	if (switching !== null && !(isObject(switching) && isIso(switching.actions))) return refuse(place, "switching");
-	const compared = v.settingsDiff ?? null;
-	if (
-		compared !== null &&
-		!(isObject(compared) && isIso(compared.at) && Array.isArray(compared.differs) && compared.differs.every((d) => typeof d === "string"))
-	)
-		return refuse(place, "settingsDiff");
+	if (!chainFields(v, place, "switching", "settingsDiff")) return undefined;
 	let npmAck: NpmAckRecord | null = null;
 	if (v.npmAck !== null) {
 		if (!isObject(v.npmAck)) return undefined;
@@ -1032,44 +1139,10 @@ function parseChain(v: unknown, place: Place): ChainRecord | undefined {
 	for (const [name, at] of Object.entries(times)) if (at !== null && typeof at !== "string") return refuse(place, name);
 	if (!Array.isArray(v.stepsAccepted) || !v.stepsAccepted.every(isCount)) return undefined;
 	if (!isObject(v.delete) || !isObject(v.create) || !isStampable(v.delete) || !isStampable(v.create)) return undefined;
-	// The unanswered-DELETE and transfer records: times only, or the file is corrupt (fail closed).
-	if (v.deleteSent !== undefined && !(Array.isArray(v.deleteSent) && v.deleteSent.every(isIso))) return undefined;
-	if (v.deleteCleared !== undefined && !isIso(v.deleteCleared)) return undefined;
-	let transfers: Record<string, string> | undefined;
-	if (v.transfers !== undefined) {
-		if (!isObject(v.transfers)) return undefined;
-		transfers = {};
-		for (const [key, at] of Object.entries(v.transfers)) {
-			if (!isIso(at)) return undefined;
-			transfers[key] = at;
-		}
-	}
-	let unlocked: ChainRecord["unlocked"];
-	if (v.unlocked !== undefined) {
-		if (!isObject(v.unlocked)) return refuse(place, "unlocked");
-		unlocked = {};
-		for (const [key, debt] of Object.entries(v.unlocked)) {
-			if (!isCount(Number(key)) || !isObject(debt) || !(debt.reason === null || isLockReason(debt.reason)))
-				return refuse(place, "unlocked");
-			if (debt.number !== undefined && !isCount(debt.number)) return refuse(place, "unlocked");
-			unlocked[key] = { reason: debt.reason, ...(debt.number === undefined ? {} : { number: debt.number }) };
-		}
-	}
-	let locks: ChainRecord["locks"];
-	if (v.locks !== undefined) {
-		if (!isObject(v.locks)) return refuse(place, "locks");
-		locks = {};
-		for (const [key, lock] of Object.entries(v.locks)) {
-			if (!isCount(Number(key)) || !isObject(lock) || !(lock.reason === null || isLockReason(lock.reason))) return refuse(place, "locks");
-			locks[key] = { reason: lock.reason };
-		}
-	}
+	if (!chainFields(v, place, "deleteSent", "deleteCleared", "transfers", "unlocked", "locks")) return undefined;
 	// The create attempts (design #291 §4, PC): a malformed list rejects the file (fail closed).
 	if (v.create.attempts !== undefined && !isCreateAttempts(v.create.attempts)) return undefined;
-	if (v.stranded !== undefined && !isStranded(v.stranded)) return refuse(place, "stranded");
-	if (v.handedOver !== undefined && !isHandOver(v.handedOver)) return refuse(place, "handedOver");
-	if (v.lost !== undefined && !(Array.isArray(v.lost) && v.lost.every(isLost))) return refuse(place, "lost");
-	if (v.confirmed !== undefined && !(Array.isArray(v.confirmed) && v.confirmed.every(isConfirmed))) return refuse(place, "confirmed");
+	if (!chainFields(v, place, "stranded", "handedOver", "lost", "confirmed")) return undefined;
 	// The foreign records: one per number a foreign issue or a 410 holds, the node id
 	// optional (a 410 has none). Malformed entries reject the file (fail closed).
 	const foreign: ChainRecord["foreign"] = [];
@@ -1103,14 +1176,10 @@ function parseChain(v: unknown, place: Place): ChainRecord | undefined {
 			dispatches.push({ entry: d.entry, workflow: d.workflow, repo: d.repo, ref: d.ref, runId: d.runId, bound: d.bound, at: d.at });
 		}
 	}
-	// haltMore parses like its siblings (BR review item 8): a non-array, or an entry
-	// that is not a halt, rejects the file — a silently dropped reason could un-halt a
-	// chain through `resume --after-batch`.
-	let haltMore: HaltRecord[] | undefined;
-	if (v.haltMore !== undefined) {
-		haltMore = parseHalts(v.haltMore);
-		if (haltMore === undefined) return undefined;
-	}
+	const optional = chainFields(v, place);
+	if (!optional) return undefined;
+	const { haltMore: accumulated, ...others } = optional;
+	let haltMore = accumulated;
 	// A null primary halt with a non-empty haltMore is normalized: haltMore[0] is
 	// promoted to the primary (the accumulated halts are ordered, so the head is the
 	// oldest). Without this the resume CLI's "not halted" throw would reject a chain the
@@ -1123,13 +1192,12 @@ function parseChain(v: unknown, place: Place): ChainRecord | undefined {
 	return {
 		oldId: v.oldId,
 		oldName: v.oldName,
+		...others,
 		...(haltMore !== undefined ? { haltMore } : {}),
 		newId: v.newId,
 		maxNumber: v.maxNumber,
 		agent: v.agent,
 		phase: v.phase,
-		...(v.npmProvenance !== undefined ? { npmProvenance: v.npmProvenance } : {}),
-		...(v.ownerType !== undefined ? { ownerType: v.ownerType } : {}),
 		nextNumber: v.nextNumber,
 		offset: v.offset,
 		sessions: v.sessions.flatMap((s) => {
@@ -1144,11 +1212,6 @@ function parseChain(v: unknown, place: Place): ChainRecord | undefined {
 			confirmed: v.delete.confirmed,
 			...(v.delete.retries !== undefined ? { retries: v.delete.retries } : {})
 		},
-		...(v.deleteSent !== undefined ? { deleteSent: [...v.deleteSent] } : {}),
-		...(v.deleteCleared !== undefined ? { deleteCleared: v.deleteCleared } : {}),
-		...(transfers !== undefined ? { transfers } : {}),
-		...(unlocked !== undefined ? { unlocked } : {}),
-		...(locks !== undefined ? { locks } : {}),
 		create: {
 			attempted: v.create.attempted,
 			confirmed: v.create.confirmed,
@@ -1157,34 +1220,22 @@ function parseChain(v: unknown, place: Place): ChainRecord | undefined {
 			...(v.create.attempts !== undefined ? { attempts: v.create.attempts } : {})
 		},
 		movedOut,
-		...(v.retry !== undefined ? { retry: v.retry.filter((n): n is string => typeof n === "string") } : {}),
 		halt: halt ?? null,
 		claim,
 		nonce: v.nonce,
-		...(v.words !== undefined ? { words: v.words } : {}),
-		...(v.search !== undefined ? { search: v.search } : {}),
 		rebuilt: v.rebuilt,
 		placeholders,
-		...(v.pulls !== undefined ? { pulls: v.pulls } : {}),
 		foreign,
 		restoreKinds: v.restoreKinds,
 		waivedItems,
 		restoreFailures,
-		...(switching !== null ? { switching: { actions: String(switching.actions) } } : {}),
 		secretAccess,
 		onboarding,
 		dispatches,
 		settingsDiffAt: typeof times.settingsDiffAt === "string" ? times.settingsDiffAt : null,
-		...(compared !== null && Array.isArray(compared.differs)
-			? { settingsDiff: { at: String(compared.at), differs: compared.differs.map(String) } }
-			: {}),
 		finishedAt: typeof times.finishedAt === "string" ? times.finishedAt : null,
 		abortedAt: typeof times.abortedAt === "string" ? times.abortedAt : null,
-		stepsAccepted: [...v.stepsAccepted],
-		...(isStranded(v.stranded) ? { stranded: { at: v.stranded.at, count: v.stranded.count } } : {}),
-		...(isHandOver(v.handedOver) ? { handedOver: { at: v.handedOver.at, from: v.handedOver.from, to: v.handedOver.to } } : {}),
-		...(Array.isArray(v.lost) ? { lost: v.lost.filter(isLost) } : {}),
-		...(Array.isArray(v.confirmed) ? { confirmed: v.confirmed.filter(isConfirmed) } : {})
+		stepsAccepted: [...v.stepsAccepted]
 	};
 }
 
@@ -1414,11 +1465,11 @@ function parseReservation(v: unknown): ScrubReservation | null | undefined {
 	// createdAt reaches authorizeOnce as notBefore (NaN passes nothing), and a non-date
 	// expiry makes every lapse and keep-alive comparison NaN.
 	if (!isIso(v.createdAt) || !isIso(v.expiresAt)) return undefined;
-	if (v.spentAt !== undefined && !isIso(v.spentAt)) return undefined;
 	if (!isCount(v.repoId)) return undefined;
 	if (v.kind !== "open" && v.kind !== "delete" && v.kind !== "npm_ack" && v.kind !== "batch") return undefined;
-	const said = v.said;
-	if (said !== undefined && !isSaid(said)) return undefined;
+	// A field of another kind isn't looked at.
+	const optional = readFields<Record<string, unknown>>(v, { ...COMMON_FIELDS, ...KIND_FIELDS[v.kind] });
+	if ("bad" in optional) return undefined;
 	const common: ReservationCommon = {
 		id: v.id,
 		kind: v.kind,
@@ -1431,8 +1482,7 @@ function parseReservation(v: unknown): ScrubReservation | null | undefined {
 		tokenHash: v.tokenHash,
 		createdAt: v.createdAt,
 		expiresAt: v.expiresAt,
-		...(v.spentAt !== undefined ? { spentAt: v.spentAt } : {}),
-		...(said !== undefined ? { said } : {})
+		...optional.read
 	};
 	const set = parseDestructionSet(v.destructionSet);
 	if (common.kind === "batch") return parseBatchReservation(v, common);
@@ -1445,7 +1495,7 @@ function parseReservation(v: unknown): ScrubReservation | null | undefined {
 		}
 		if (!isCount(v.sessionLengthSeconds) || !set || typeof v.continuation !== "boolean") return undefined;
 		// The share is fixed at reserve (design #291 §3) and rides on the reservation.
-		if (!(typeof v.globalShare === "number" && Number.isFinite(v.globalShare) && v.globalShare > 0)) return undefined;
+		if (!isShare(v.globalShare)) return undefined;
 		if (typeof v.scrubId !== "string" || !v.scrubId) return undefined;
 		return {
 			...common,
@@ -1460,16 +1510,11 @@ function parseReservation(v: unknown): ScrubReservation | null | undefined {
 	}
 	if (common.kind === "delete") {
 		if (!isCount(v.issueCount) || typeof v.npmProvenance !== "boolean" || !set) return undefined;
-		const npm = v.npm === undefined ? undefined : parseNpmNote(v.npm);
-		if (v.npm !== undefined && !npm) return undefined;
-		if (v.pulls !== undefined && !isPullsWord(v.pulls)) return undefined;
 		return {
 			...common,
 			kind: "delete",
-			...(v.pulls !== undefined ? { pulls: v.pulls } : {}),
 			issueCount: v.issueCount,
 			npmProvenance: v.npmProvenance,
-			...(npm ? { npm } : {}),
 			destructionSet: set
 		};
 	}
@@ -1487,35 +1532,14 @@ function parseNpmNote(v: unknown): { note: string } | undefined {
 function parseBatchItemPayload(v: unknown): BatchItemPayload | undefined {
 	if (!isObject(v)) return undefined;
 	if (!isCount(v.id) || typeof v.name !== "string" || !v.name) return undefined;
+	// Should-fix 9: the item name is owner/repo — anything else would walk a wrong
+	// owner's list at the confirmation.
 	if (!/^[^/]+\/[^/]+$/.test(v.name)) return undefined;
-	if (typeof v.destructionSet !== "object" || v.destructionSet === null) return undefined;
 	const destructionSet = parseDestructionSet(v.destructionSet);
 	if (!destructionSet) return undefined;
-	if (v.budgets !== undefined && !isBudgetMap(v.budgets)) return undefined;
-	if (v.sessionLengthSeconds !== undefined && !isCount(v.sessionLengthSeconds)) return undefined;
-	if (v.globalShare !== undefined && !(typeof v.globalShare === "number" && Number.isFinite(v.globalShare) && v.globalShare > 0))
-		return undefined;
-	if (v.issueCount !== undefined && !isCount(v.issueCount)) return undefined;
-	if (v.npmProvenance !== undefined && typeof v.npmProvenance !== "boolean") return undefined;
-	const npm = v.npm === undefined ? undefined : parseNpmNote(v.npm);
-	if (v.npm !== undefined && !npm) return undefined;
-	if (v.pulls !== undefined && !isPullsWord(v.pulls)) return undefined;
-	if (v.packages !== undefined && (!Array.isArray(v.packages) || !v.packages.every((x) => typeof x === "string"))) return undefined;
-	if (v.said !== undefined && !isSaid(v.said)) return undefined;
-	return {
-		id: v.id,
-		name: v.name,
-		destructionSet,
-		...(v.budgets !== undefined ? { budgets: v.budgets } : {}),
-		...(v.sessionLengthSeconds !== undefined ? { sessionLengthSeconds: v.sessionLengthSeconds } : {}),
-		...(v.globalShare !== undefined ? { globalShare: v.globalShare } : {}),
-		...(v.issueCount !== undefined ? { issueCount: v.issueCount } : {}),
-		...(v.npmProvenance !== undefined ? { npmProvenance: v.npmProvenance } : {}),
-		...(npm ? { npm } : {}),
-		...(v.pulls !== undefined ? { pulls: v.pulls } : {}),
-		...(v.packages !== undefined ? { packages: v.packages } : {}),
-		...(v.said !== undefined ? { said: v.said } : {})
-	};
+	const optional = readFields(v, APPROVAL_FIELDS);
+	if ("bad" in optional) return undefined;
+	return { id: v.id, name: v.name, destructionSet, ...optional.read };
 }
 
 /** The batch reservation (§3c): the step, the scrub id and the item list. */
@@ -1534,49 +1558,14 @@ function parseBatchReservation(raw: unknown, common: ReservationCommon): ScrubRe
 	return { ...common, kind: "batch", step: v.step, scrubId: v.scrubId, items };
 }
 
-/**
-/** A budget map (design §3): one non-negative integer per budget name. */
-const isBudgetMap = (v: unknown): v is Record<string, number> => isObject(v) && Object.values(v).every((n) => isCount(n));
-
-/** One batch grant item, as the store holds it (§3c). */
+/** One batch grant item, as the store holds it (§3c): a reserved item with its status. */
 function parseBatchItem(v: unknown): BatchGrantItem | undefined {
-	if (!isObject(v)) return undefined;
-	if (!isCount(v.id) || typeof v.name !== "string" || !v.name) return undefined;
-	// Should-fix 9: the item name is owner/repo — anything else would walk a wrong
-	// owner's list at the confirmation.
-	if (!/^[^/]+\/[^/]+$/.test(v.name)) return undefined;
+	const item = parseBatchItemPayload(v);
+	if (!item || !isObject(v)) return undefined;
 	if (v.status !== "ready" && v.status !== "drawn" && v.status !== "dropped") return undefined;
-	if (v.reason !== undefined && typeof v.reason !== "string") return undefined;
-	if (typeof v.destructionSet !== "object" || v.destructionSet === null) return undefined;
-	const destructionSet = parseDestructionSet(v.destructionSet);
-	if (!destructionSet) return undefined;
-	if (v.budgets !== undefined && !isBudgetMap(v.budgets)) return undefined;
-	if (v.sessionLengthSeconds !== undefined && !isCount(v.sessionLengthSeconds)) return undefined;
-	if (v.globalShare !== undefined && !(typeof v.globalShare === "number" && Number.isFinite(v.globalShare) && v.globalShare > 0))
-		return undefined;
-	if (v.issueCount !== undefined && !isCount(v.issueCount)) return undefined;
-	if (v.npmProvenance !== undefined && typeof v.npmProvenance !== "boolean") return undefined;
-	const npm = v.npm === undefined ? undefined : parseNpmNote(v.npm);
-	if (v.npm !== undefined && !npm) return undefined;
-	if (v.pulls !== undefined && !isPullsWord(v.pulls)) return undefined;
-	if (v.packages !== undefined && (!Array.isArray(v.packages) || !v.packages.every((x) => typeof x === "string"))) return undefined;
-	if (v.said !== undefined && !isSaid(v.said)) return undefined;
-	return {
-		id: v.id,
-		name: v.name,
-		status: v.status,
-		...(v.reason !== undefined ? { reason: v.reason } : {}),
-		destructionSet,
-		...(v.budgets !== undefined ? { budgets: v.budgets } : {}),
-		...(v.sessionLengthSeconds !== undefined ? { sessionLengthSeconds: v.sessionLengthSeconds } : {}),
-		...(v.globalShare !== undefined ? { globalShare: v.globalShare } : {}),
-		...(v.issueCount !== undefined ? { issueCount: v.issueCount } : {}),
-		...(v.npmProvenance !== undefined ? { npmProvenance: v.npmProvenance } : {}),
-		...(npm ? { npm } : {}),
-		...(v.pulls !== undefined ? { pulls: v.pulls } : {}),
-		...(v.packages !== undefined ? { packages: v.packages } : {}),
-		...(v.said !== undefined ? { said: v.said } : {})
-	};
+	const optional = readFields(v, ITEM_FIELDS);
+	if ("bad" in optional) return undefined;
+	return { ...item, status: v.status, ...optional.read };
 }
 
 /** One batch grant, as the store holds it (§3c). */
