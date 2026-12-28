@@ -16,13 +16,22 @@
 /** What stops a delete or an opening of a repo, and what each of those refusals says. */
 
 import { refuseRepoKind, type RepoIdentity } from "../core/verbs/scrub/repo-id.ts";
+import { heldBy, markerRefusal, stateLockRefusal } from "./lock-check.ts";
 import { otherName, setRefusal, stillApproved, unsaid } from "./approval.ts";
 import { deleteWaits } from "./moves.ts";
 import { iso } from "./narrow.ts";
 import { haltsOf, phaseRefusal, resumeCommand } from "./phases.ts";
 import { shownByList } from "./reads.ts";
 import { ackCovers, grantLive, newPackages, packagesLeftOut, pullListRefusal, rootRecords, sessionIsLive } from "./reservations.ts";
-import { SNAPSHOT_FORMAT, type ChainRecord, type HaltRecord, type ScrubRecord, type ScrubState, type SessionRecord } from "./types.ts";
+import {
+	SNAPSHOT_FORMAT,
+	type BatchGrantRecord,
+	type ChainRecord,
+	type HaltRecord,
+	type ScrubRecord,
+	type ScrubState,
+	type SessionRecord
+} from "./types.ts";
 import { goneByEarlierDelete, openDeletes } from "./unanswered.ts";
 
 /** The way on when the registry shows a package the ack, or the list to be acked, doesn't name. `haltedAt` is the
@@ -178,11 +187,36 @@ const grantOver = (grant: Parameters<typeof grantLive>[0], now: number): boolean
 const rootRecordedSince = (chain: ChainRecord, asked: string): boolean =>
 	rootRecords(chain).some((r) => !(Date.parse(r.at) < Date.parse(asked)));
 
+/** A repo has at most one unfinished chain; this one was found for it. */
+const hasChain = (chain: ChainRecord | undefined): chain is ChainRecord => chain !== undefined;
+
+/** A live grant of another scrub that holds the repo as a ready item. */
+export function otherScrubsGrant(
+	grants: readonly BatchGrantRecord[],
+	scrubId: string,
+	repoId: number,
+	now: number
+): BatchGrantRecord | undefined {
+	return grants.find((g) => grantLive(g, now) && g.scrubId !== scrubId && g.items.some((it) => it.status === "ready" && it.id === repoId));
+}
+
 // ---- Who asks what. ----
 
 /** Where in the service a question is asked. */
 export type Entry =
-	"reserve" | "batch reserve" | "batch approve" | "repo_delete" | "repo_delete lock" | "draw" | "draw cas" | "send" | "send save";
+	| "open reserve"
+	| "session_open"
+	| "session_open lock"
+	| "draw open"
+	| "reserve"
+	| "batch reserve"
+	| "batch approve"
+	| "repo_delete"
+	| "repo_delete lock"
+	| "draw"
+	| "draw cas"
+	| "send"
+	| "send save";
 
 const row = <E extends Entry, Ask>(ask: Ask, ...entries: E[]): { ask: Ask; entries: readonly E[] } => ({ ask, entries });
 
@@ -196,19 +230,30 @@ const row = <E extends Entry, Ask>(ask: Ask, ...entries: E[]): { ask: Ask; entri
  * reserve (`pullsForReserve`) and a live grant's hold (`checkGrantHolds`).
  */
 export const STOPS = {
-	gone: row(gone, "reserve", "batch reserve", "batch approve", "repo_delete", "draw", "send"),
+	gone: row(gone, "reserve", "batch reserve", "batch approve", "repo_delete", "draw", "send", "open reserve", "session_open"),
 	goneByDelete: row(goneByEarlierDelete, "reserve"),
-	renamed: row(renamed, "reserve", "batch reserve"),
-	changed: row(stillApproved, "batch approve", "repo_delete", "draw", "send"),
+	renamed: row(renamed, "reserve", "batch reserve", "open reserve"),
+	changed: row(stillApproved, "batch approve", "repo_delete", "draw", "send", "session_open", "session_open lock"),
 	// The draw and the send don't ask, and neither does session_open: the list comes from the config, which only a
 	// restart reads, and a restart ends the grants and the connection a reservation is bound to.
-	protected: row(isProtected, "reserve", "batch reserve", "batch approve", "repo_delete"),
+	protected: row(isProtected, "reserve", "batch reserve", "batch approve", "repo_delete", "open reserve"),
 	otherId: row(otherId, "reserve", "batch reserve", "draw"),
 	noChain: row(noChain, "reserve", "repo_delete", "repo_delete lock", "draw", "draw cas", "send save"),
 	replaced: row(replaced, "reserve"),
 	phase: row(phaseStop, "reserve", "repo_delete", "repo_delete lock", "draw", "draw cas", "send save"),
 	pastMovedOut: row(pastMovedOut, "batch reserve"),
-	halted: row(isHalted, "reserve", "batch reserve", "batch approve", "repo_delete lock", "draw", "draw cas", "send save"),
+	halted: row(
+		isHalted,
+		"reserve",
+		"batch reserve",
+		"batch approve",
+		"repo_delete lock",
+		"draw",
+		"draw cas",
+		"send save",
+		"open reserve",
+		"session_open lock"
+	),
 	pcHalt: row(pcHaltOf, "batch reserve", "batch approve", "draw"),
 	createSent: row(createSent, "batch reserve"),
 	createUnproven: row(createUnproven, "draw"),
@@ -225,14 +270,20 @@ export const STOPS = {
 	extra: row(holdingExtra, "reserve", "draw", "send save"),
 	highest: row(numberGrew, "send"),
 	unshown: row(unshown, "reserve", "batch reserve", "draw"),
-	repoKind: row(refuseRepoKind, "reserve", "batch reserve"),
-	setGrew: row(setRefusal, "batch approve", "repo_delete", "draw"),
+	repoKind: row(refuseRepoKind, "reserve", "batch reserve", "open reserve"),
+	setGrew: row(setRefusal, "batch approve", "repo_delete", "draw", "session_open lock"),
 	newPackages: row(newPackages, "send"),
 	pulls: row(pullListRefusal, "repo_delete", "draw"),
 	npm: row(provenanceRefusal, "repo_delete", "draw"),
-	unsaid: row(unsaid, "batch approve", "repo_delete", "draw"),
+	unsaid: row(unsaid, "batch approve", "repo_delete", "draw", "session_open lock"),
 	grantOver: row(grantOver, "draw cas", "send save"),
-	rootRecord: row(rootRecordedSince, "send save")
+	rootRecord: row(rootRecordedSince, "send save"),
+	hasChain: row(hasChain, "open reserve", "batch reserve", "session_open lock", "draw", "draw open"),
+	heldElsewhere: row(otherScrubsGrant, "batch reserve", "batch approve", "draw"),
+	keyTaken: row(heldBy, "open reserve", "batch reserve", "batch approve", "session_open lock"),
+	otherLock: row(stateLockRefusal, "draw", "session_open lock", "draw open"),
+	holdingUsed: row(issuesLeft, "draw", "session_open lock", "draw open"),
+	marker: row(markerRefusal, "draw", "session_open lock", "draw open")
 };
 
 /** The question `fact`, for `___entry`, which has to be listed for it. */
