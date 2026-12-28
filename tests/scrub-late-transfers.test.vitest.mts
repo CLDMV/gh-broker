@@ -170,6 +170,15 @@ describe("a transfer to holding that got no answer", () => {
 	});
 });
 
+/** The broker with the original at its name and private, as `abort` needs it to send issues back. */
+function returnable(over: Parameters<typeof harness>[0]): Harness {
+	const h = harness(over);
+	fn(h.github.identity).mockImplementation(async (fullName: string) =>
+		fullName === "example-org/repo" ? { id: 11, fullName, private: true } : undefined
+	);
+	return h;
+}
+
 describe("abort's transfer back that got no answer", () => {
 	const two = { "node-1": { originalNumber: 1, resolution: "in-holding" }, "node-2": { originalNumber: 2, resolution: "in-holding" } };
 	const backChain = (over: Record<string, unknown> = {}) => chainFixture({ sessions: [outSession], movedOut: two, ...over });
@@ -179,7 +188,7 @@ describe("abort's transfer back that got no answer", () => {
 		void fn(h.github.issueNodeById).mockResolvedValue({ nodeId: "node-1", number: 3, repoDatabaseId: 2 });
 
 	it("22: a delete is refused while the move is open, and goes on once it is seen to have arrived", async () => {
-		const h = harness({ chains: [backChain()], grants: [] });
+		const h = returnable({ chains: [backChain()], grants: [] });
 		stillInHolding(h);
 		fn(h.github.transferNode).mockImplementation(async () => {
 			throw await noAnswer();
@@ -204,7 +213,7 @@ describe("abort's transfer back that got no answer", () => {
 		h.call({ action: "repo_delete", reservationId: h.readState().reservation!.id, otp: "123456", ...ARGS });
 
 	it("22: an entry that appears after the reserve stops the delete call before the code is used", async () => {
-		const h = harness({ chains: [backChain()] });
+		const h = returnable({ chains: [backChain()] });
 		await reserve(h);
 		addTransfer(h, iso(T0));
 		stillInHolding(h);
@@ -214,7 +223,7 @@ describe("abort's transfer back that got no answer", () => {
 	});
 
 	it("22: an entry that appears during the last reads stops the save, so no DELETE goes out", async () => {
-		const h = harness({ chains: [backChain()] });
+		const h = returnable({ chains: [backChain()] });
 		await reserve(h);
 		fn(h.github.holdingIssues).mockImplementation(async () => {
 			if (fn(h.gate.authorizeOnce).mock.calls.length > 0) addTransfer(h, iso(T0));
@@ -227,7 +236,7 @@ describe("abort's transfer back that got no answer", () => {
 	});
 
 	it("24a: a refusal of a move that is sent again keeps its entry", async () => {
-		const h = harness({ chains: [backChain()] });
+		const h = returnable({ chains: [backChain()] });
 		stillInHolding(h);
 		fn(h.github.transferNode).mockImplementation(async () => {
 			throw await noAnswer();
@@ -240,14 +249,14 @@ describe("abort's transfer back that got no answer", () => {
 	});
 
 	it("24b: two issues with an open transfer back: one is recorded, the other still holds the delete", async () => {
-		const h = harness({ chains: [backChain({ transfers: { "node-2": iso(T0 - MINUTE) } })] });
+		const h = returnable({ chains: [backChain({ transfers: { "node-2": iso(T0 - MINUTE) } })] });
 		await h.call({ action: "abort", ...ARGS });
 		expect(chainOf(h).movedOut["node-1"]).toMatchObject({ resolution: "returned" });
 		expect(Object.keys(chainOf(h).transfers ?? {})).toEqual(["node-2"]);
 	});
 
 	it("24c: abort's saved time is the one when the request went out, after the write slot's wait", async () => {
-		const h = harness({ chains: [backChain()] });
+		const h = returnable({ chains: [backChain()] });
 		await h.call({ action: "abort", ...ARGS });
 		let seen = 0;
 		fn(h.github.transferNode).mockImplementation(async () => {
@@ -337,7 +346,7 @@ describe("a refused move that is not refunded", () => {
 
 	it("abort's move back says that the transfer's entry could not be taken back", async () => {
 		const movedOut = { "node-1": { originalNumber: 1, resolution: "in-holding" } };
-		const h = harness({ chains: [chainFixture({ sessions: [outSession], movedOut })] });
+		const h = returnable({ chains: [chainFixture({ sessions: [outSession], movedOut })] });
 		fn(h.github.issueNodeById).mockResolvedValue({ nodeId: "node-1", number: 3, repoDatabaseId: 2 });
 		refuseAndFill(h, h.github.transferNode);
 		await expect(h.call({ action: "abort", ...ARGS })).rejects.toThrow(says);

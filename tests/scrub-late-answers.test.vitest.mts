@@ -39,7 +39,7 @@ async function reserveAndDelete(h: Harness): Promise<unknown> {
 /** The repo stays visible under its name, so only the DELETE's own answer is in play. */
 function repoStays(h: Harness): void {
 	fn(h.github.identity).mockImplementation(async (fullName: string) =>
-		fullName === "example-org/repo" ? { id: 11, fullName } : undefined
+		fullName === "example-org/repo" ? { id: 11, fullName, private: true } : undefined
 	);
 	fn(h.github.ownerRepoList).mockImplementation(async () => [{ id: 11, fullName: "example-org/repo" }]);
 }
@@ -105,7 +105,7 @@ describe("deleteSent: one entry per DELETE that is not settled", () => {
 			throw await noAnswer();
 		});
 		fn(h.github.identity).mockImplementation(async (fullName: string) =>
-			fullName === "example-org/repo" && !sent ? { id: 11, fullName } : undefined
+			fullName === "example-org/repo" && !sent ? { id: 11, fullName, private: true } : undefined
 		);
 		fn(h.github.ownerRepoList).mockImplementation(async () => (sent ? [] : [{ id: 11, fullName: "example-org/repo" }]));
 		await reserveAndDelete(h);

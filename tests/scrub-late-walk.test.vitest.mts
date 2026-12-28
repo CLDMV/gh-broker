@@ -57,7 +57,7 @@ function rig(chain: Record<string, unknown>, author?: string): Harness {
 	const h = harness({ chains: [chain] });
 	// The broker takes this name from its config, which requires it; the batch harness builds its service without one.
 	Object.assign(h.service, { holdingRepoName: "example-org/holding" });
-	fn(h.github.identity).mockResolvedValue({ id: 42, fullName: NAME });
+	fn(h.github.identity).mockResolvedValue({ id: 42, fullName: NAME, private: true });
 	fn(h.github.issueNodeById).mockImplementation(async (nodeId: string) => ({ nodeId, number: 101, repoDatabaseId: 2 }));
 	fn(h.github.transferNode).mockResolvedValue({ number: 1, fullName: NAME });
 	Object.assign(h.github, {
@@ -152,7 +152,7 @@ describe("37: issue_transfer_back after a released delete", () => {
 	it("39: the repo gone after the archive: refused and refunded, and the text names the late delete", async () => {
 		const h = rig(walkChain());
 		// The repo is there when the call checks it first, and gone when the transfer is prepared.
-		fn(h.github.identity).mockResolvedValue(undefined).mockResolvedValueOnce({ id: 42, fullName: NAME });
+		fn(h.github.identity).mockResolvedValue(undefined).mockResolvedValueOnce({ id: 42, fullName: NAME, private: true });
 		await expect(back(h)).rejects.toThrow(
 			`the recreated repo (id 42) is gone — the transfer back has nowhere to land. A delete of ${NAME} was sent at ${AT} and GitHub didn't confirm it. It may have finished late. manual.md says how to restore the repo) — nothing was written, and the op is refunded`
 		);
@@ -211,7 +211,7 @@ describe("33d: a DELETE sent after the release is open again", () => {
 				})
 			]
 		});
-		fn(h.github.identity).mockResolvedValue({ id: 11, fullName: NAME });
+		fn(h.github.identity).mockResolvedValue({ id: 11, fullName: NAME, private: true });
 		fn(h.github.ownerRepoList).mockResolvedValue([{ id: 11, fullName: NAME }]);
 		fn(h.github.repoDelete).mockRejectedValue(await noAnswer());
 		await h.call({ action: "reserve", kind: "delete", owner: "example-org", repo: "repo", ...ARGS });

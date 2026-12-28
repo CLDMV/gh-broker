@@ -291,7 +291,7 @@ describe("what an arrival writes", () => {
 /** The broker over one chain, with what GitHub says about each issue. */
 function broker(record: ChainRecord, gh: Partial<ScrubGithub> = {}, repo = OLD_ID) {
 	const h = restoreHarness(scrubFixture([record]), {
-		identity: vi.fn(async () => ({ id: repo, fullName: REPO })),
+		identity: vi.fn(async () => ({ id: repo, fullName: REPO, private: true })),
 		...gh
 	});
 	Object.assign(h.service, { repoIds: () => ({ holdingId: HOLDING_ID, scrubLogin: "repo-scrub", protectedIds: new Set() }) });
