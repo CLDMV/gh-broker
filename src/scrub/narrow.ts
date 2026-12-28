@@ -101,3 +101,5 @@ export function isChainArchive(v: unknown): v is ChainArchive {
 		return typeof issue.archivedAt === "string";
 	});
 }
+
+export const iso = (ms: number): string => new Date(ms).toISOString();
