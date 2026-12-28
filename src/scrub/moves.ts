@@ -22,11 +22,12 @@
  * writes.
  */
 
-import { couldBeFrom, sourcePlace, type ScrubGithub } from "./github.ts";
+import { couldBeFrom, sourcePlace, theTransferred, type ListedIssue, type ScrubGithub } from "./github.ts";
 import { errMessage } from "./narrow.ts";
 import {
 	issuesInHolding,
 	mayBeOf,
+	heldAt,
 	pendingAt,
 	recordedNodes,
 	recordSecond,
@@ -129,6 +130,8 @@ export interface LookContext {
 	/** The state as it is now: the searches leave out what is recorded. */
 	state: () => ScrubState;
 	holdingId: () => number;
+	/** What the holding repo lists as created in that second. */
+	holdingIssuesAt: (createdAt: string) => Promise<ListedIssue[]>;
 }
 
 /** The id of the repo a move back goes to. */
@@ -212,9 +215,80 @@ export async function lookById(ctx: LookContext, move: Omit<OpenMove, "at">): Pr
 export const notFound = (group: ReadonlyArray<[string, MovedRecord]>): string =>
 	`${group.map(([, m]) => `#${m.originalNumber}`).join(", ")} ${group.length === 1 ? "is" : "are"} not found by GitHub (deleted, moved, or hidden from the token)`;
 
+/** How many issues one call reads by id, for records the holding repo's listing doesn't show. */
+const LOOKUP_READS = 10;
+
+export type SentBack =
+	| { is: "ours"; issue: ListedIssue }
+	/** What the recreated repo lists shows no issue that is the record's. */
+	| { is: "not" }
+	/** One came from holding, but which record's it is can't be told. `why` names the way on. */
+	| { is: "unclear"; why: string };
+
+/** Those on a number that no recorded issue has already landed on. */
+function outsideLanded(chain: ChainRecord, listed: ListedIssue[]): ListedIssue[] {
+	const taken = new Set(Object.values(chain.movedOut).flatMap((m) => (m.landedNumber === undefined ? [] : [m.landedNumber])));
+	return listed.filter((i) => !taken.has(i.number));
+}
+
+/**
+ * Which issue of the recreated repo is the one recorded as `source`, under a new id: a transfer back that landed
+ * without an answer (#397). The one rule for it. `at` keeps it to the issue at a number already looked at. A read that
+ * fails throws.
+ */
+export async function sentBack(ctx: LookContext, createdAt: string, source: string, at?: string): Promise<SentBack> {
+	const { chain } = ctx;
+	if (recordSecond({ createdAt }) === undefined || chain.newId === null) return { is: "not" };
+	const holdingId = ctx.holdingId();
+	const listed = await ctx.reads.issuesAt(chain.oldName, chain.newId, createdAt);
+	const state = ctx.state();
+	let found: ReturnType<typeof theTransferred>;
+	try {
+		found = theTransferred(outsideLanded(chain, listed), holdingId, recordedNodes(state));
+	} catch {
+		return { is: "not" }; // two fit, or the only one hides where it came from
+	}
+	// One whose history shows a third repo is a person's or an earlier scrub's.
+	const known = (id: number | null): boolean => id === null || [holdingId, chain.oldId, chain.newId].includes(id);
+	if (!found || (at !== undefined && found.nodeId !== at) || !found.from.every(known)) return { is: "not" };
+	// Another record of that second whose issue isn't where the record says could be the one found.
+	const scope = { scrub: { scrubId: ctx.scrubId }, chain };
+	const chains = rivalChains(state, scope, "holding");
+	const stuck = (why: string): SentBack => ({ is: "unclear", why: `${why}. Nothing was recorded${retireWay(chain)}` });
+	const pending = pendingAt(state, scope, createdAt, []);
+	if (pending.length > 0) {
+		// `resolve` settles only a record of a chain that hasn't ended.
+		for (const other of chains.filter((c) => !chainOver(c))) {
+			const key = pending.find((k) => k in other.movedOut)?.slice("pending:".length);
+			if (key)
+				return {
+					is: "unclear",
+					why: `the transfer of ${key} is unsettled: settle it with "sudo gh-broker scrub resolve ${other.oldName} ${key}" (--adopted <node id> or --not-transferred), then run this again. Nothing was recorded`
+				};
+		}
+		return stuck(`a chain that ended has an unsettled transfer of that second`);
+	}
+	const held = heldAt(state, scope, createdAt, [source]);
+	if (held.length === 0) return { is: "ours", issue: found };
+	// One listing shows which are still in holding. A record with no creation time may be of another second.
+	const there = await ctx.holdingIssuesAt(createdAt);
+	const unlisted = held.filter((k) => !there.some((i) => i.nodeId === k));
+	const records = new Map(chains.flatMap((c) => Object.entries(c.movedOut)));
+	const gone = (key: string): SentBack => stuck(`the issue on record as ${key} is no longer in the holding repo`);
+	const timed = unlisted.find((k) => recordSecond(records.get(k) ?? {}) !== undefined);
+	if (timed) return gone(timed);
+	if (unlisted.length > LOOKUP_READS)
+		return stuck(
+			`${unlisted.length} issues on record for holding aren't listed there for that second, and one call reads at most ${LOOKUP_READS}`
+		);
+	for (const other of unlisted) if ((await ctx.reads.issueNodeById(other))?.repoDatabaseId !== holdingId) return gone(other);
+	return { is: "ours", issue: found };
+}
+
 /**
  * Issues on their way back that no read by id finds, of one second, looked for in the repo they go to. Which is which
  * can't be told, so they are found only when the repo has as many as there are records whose place isn't known.
+ * Into the recreated repo only one record can be taken up, and {@link sentBack} says which issue is its.
  * `lost` are all the keys that no read by id finds.
  */
 export async function lookListed(ctx: LookContext, createdAt: string, lost: ReadonlyMap<string, MovedRecord>): Promise<Seen> {
@@ -239,21 +313,27 @@ export async function lookListed(ctx: LookContext, createdAt: string, lost: Read
 		const listed = await ctx.reads.issuesAt(chain.oldName, destination, createdAt);
 		// One whose history shows a third repo is another scrub's or a person's, whatever second it has.
 		const ours = (id: number | null): boolean => id === null || id === holdingId || id === destination;
-		// Into the new repo, the numbers that issues already landed on are taken.
-		const taken = new Set(
-			destination === chain.oldId
-				? []
-				: Object.values(chain.movedOut).flatMap((m) => (m.landedNumber === undefined ? [] : [m.landedNumber]))
-		);
-		const fit = couldBeFrom(listed, holdingId, recordedNodes(state)).filter((i) => i.from.every(ours) && !taken.has(i.number));
-		if (fit.some((i) => i.from.includes(null)))
-			return unknown(`and ${chain.oldName} has an issue of that second whose source GitHub hides`);
+		const outside = destination === chain.oldId ? listed : outsideLanded(chain, listed);
+		const fit = couldBeFrom(outside, holdingId, recordedNodes(state)).filter((i) => i.from.every(ours));
 		// One returned with no node kept is among them too.
 		const records = Object.entries(chain.movedOut).filter(
 			([k, m]) => mayBeOf(m, second) && (lost.has(k) || (m.resolution === "returned" && !m.landedNode))
 		).length;
-		if (fit.length === records && (destination === chain.oldId || records === 1))
-			return { is: "arrived", to: "back", keys: group.map(([k]) => k), nodes: fit.map((i) => ({ nodeId: i.nodeId, number: i.number })) };
+		const arrived = (nodes: ListedIssue[]): Seen => ({
+			is: "arrived",
+			to: "back",
+			keys: group.map(([k]) => k),
+			nodes: nodes.map((i) => ({ nodeId: i.nodeId, number: i.number }))
+		});
+		const only = destination !== chain.oldId && records === 1 ? group[0] : undefined;
+		if (only) {
+			const back = await sentBack(ctx, createdAt, only[0]);
+			if (back.is === "ours") return arrived([back.issue]);
+			if (back.is === "unclear") return unknown(back.why);
+		}
+		if (fit.some((i) => i.from.includes(null) && (destination === chain.oldId || !i.from.includes(holdingId))))
+			return unknown(`and ${chain.oldName} has an issue of that second whose source GitHub hides`);
+		if (destination === chain.oldId && fit.length === records) return arrived(fit);
 		const missing = records > fit.length ? `, so ${records - fit.length} may be missing` : "";
 		return unknown(
 			`and ${chain.oldName} has ${fit.length} issue(s) from holding for ${records} record(s) that may be of that second${missing}`
