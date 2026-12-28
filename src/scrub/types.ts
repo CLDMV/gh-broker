@@ -433,8 +433,7 @@ export interface ChainRecord {
 	restoreKinds: Record<string, string[]>;
 	/** Restore items the caller waived, per kind (design §4c, restore_waive): only for an
 	 * item whose restore the broker itself saw fail with a recorded 404 or 422. */
-	/** `listed`: the name held a listed word when it was given up, so only the approval showed it. */
-	waivedItems: Record<string, Array<{ item: string; reason: string; by?: "root" | "agent" | "owner"; listed?: true }>>;
+	waivedItems: Record<string, Array<{ item: string; reason: string; by?: "root" | "agent" | "owner" }>>;
 	/** The restore failures the broker itself recorded, per kind (design §4c, B2): the
 	 * only thing that authorizes a waive. */
 	restoreFailures: Record<string, RestoreFailure[]>;
@@ -1287,13 +1286,10 @@ function parseWaivedItems(v: unknown, place: Place): ChainRecord["waivedItems"] 
 			if (!isObject(item) || typeof item.item !== "string" || typeof item.reason !== "string") return refuse(place, `${at}[${i}]`);
 			const by = item.by;
 			if (by !== undefined && by !== "root" && by !== "agent" && by !== "owner") return refuse(place, `${at}[${i}].by`);
-			const listed = item.listed;
-			if (listed !== undefined && listed !== true) return refuse(place, `${at}[${i}].listed`);
 			parsed.push({
 				item: item.item,
 				reason: item.reason,
-				...(by !== undefined ? { by } : {}),
-				...(listed ? { listed } : {})
+				...(by !== undefined ? { by } : {})
 			});
 		}
 		out[kind] = parsed;

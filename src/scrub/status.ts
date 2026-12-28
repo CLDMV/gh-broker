@@ -23,6 +23,7 @@ import { standing } from "./search.ts";
 // The service imports this file too: every one of these is a function, used only when called.
 import { requireReadableKinds, restoreCompleteOf } from "./service.ts";
 import { byPerson, givenUpForPrivate } from "./settle.ts";
+import { holdsListed } from "./words-store.ts";
 import type { BatchGrantItem, ChainRecord, HaltRecord, ScrubState } from "./types.ts";
 
 /** A chain's report of what its search says, where it has a list. */
@@ -32,11 +33,11 @@ const searchShown = (chain: ChainRecord): { search?: ReturnType<typeof standing>
 	return search ? { search } : {};
 };
 
-/** The environment items root gave up because the repo stays private, for `session_status`. */
+/** The environment items root or the owner gave up because the repo stays private, for `session_status`. */
 export function givenUpItems(chain: ChainRecord): string[] {
-	const waived = (chain.waivedItems.environments ?? []).filter(byPerson);
+	const waived = (chain.waivedItems.environments ?? []).filter(byPerson).map((w) => w.item);
 	try {
-		return waived.filter((w) => givenUpForPrivate(chain, w.item)).map((w) => (w.listed ? "(a name that holds a listed word)" : w.item));
+		return waived.filter((item) => givenUpForPrivate(chain, item));
 	} catch {
 		// A snapshot that can't be read is shown by restoreComplete.
 		return [];
@@ -113,13 +114,15 @@ function pendingForChain(state: ScrubState, scrubId: string, chain: ChainRecord)
 }
 
 /** What `session_status` shows one agent (design #291 §3), and root's `scrub status` shows for each: no connection id anywhere. */
-export function sessionView(state: ScrubState, user: string, now: number) {
+export function sessionView(state: ScrubState, user: string, now: number, statePath: string) {
 	const chains = [];
 	for (const scrub of Object.values(state.scrubs)) {
 		for (const chain of scrub.chains) {
 			if (chain.agent !== user) continue;
 			const current = chain.sessions.at(-1);
 			const live = current && sessionIsLive(chain, current, state, now) ? current : undefined;
+			const given = givenUpItems(chain);
+			const holds = given.length > 0 ? holdsListed(statePath, scrub.scrubId, chain) : undefined;
 			chains.push({
 				scrubId: scrub.scrubId,
 				repo: chain.oldName,
@@ -139,7 +142,10 @@ export function sessionView(state: ScrubState, user: string, now: number) {
 					: [],
 				snapshotKinds: chain.snapshot ? Object.keys(chain.snapshot.kinds) : [],
 				restoreComplete: restoreCompleteShown(chain),
-				...(givenUpItems(chain).length > 0 ? { waived: { private: givenUpItems(chain) } } : {}),
+				// A name that holds a listed word is left out.
+				...(given.length > 0
+					? { waived: { private: given.map((i) => (holds?.(i) === false ? i : "(a name that holds a listed word)")) } }
+					: {}),
 				secretAccessRun: chain.secretAccess !== null,
 				onboarding: chain.onboarding
 					? { workflow: chain.onboarding.workflow, runId: chain.onboarding.runId, bound: chain.onboarding.bound }

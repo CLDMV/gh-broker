@@ -26,6 +26,7 @@ import { writeFileAtomic } from "../write-all.ts";
 import { errnoCode } from "./narrow.ts";
 import { chainOver, sameChain, withoutDeleteApprovals } from "./reservations.ts";
 import type { ScrubStore } from "./store.ts";
+import { wordsIn } from "./words.ts";
 import type { ChainRecord, ChainWords, ScrubState, WordsRef } from "./types.ts";
 import { ownDeleteSent } from "./unanswered.ts";
 
@@ -72,6 +73,18 @@ export function savedList(statePath: string, scrubId: string, chain: ChainRecord
 	const held = chain.words;
 	const file = held && readList(statePath, scrubId, chain.oldId, held.id);
 	return file && (held.approved === null || listPrint(chain.nonce, file) === held.print) ? file : undefined;
+}
+
+/** Whether a text holds a word of the chain's list or of one that waits for a code; undefined when one of the two can't
+ * be read. */
+export function holdsListed(statePath: string, scrubId: string, chain: ChainRecord): ((text: string) => boolean) | undefined {
+	const held = chain.words;
+	if (!held) return () => false;
+	const lists = [savedList(statePath, scrubId, chain)];
+	if (held.proposed) lists.push(readList(statePath, scrubId, chain.oldId, held.proposed.id));
+	const known = lists.flatMap((file, i) => (file ? [{ id: String(i), words: file.words }] : []));
+	if (known.length !== lists.length) return undefined;
+	return (text) => known.some((list) => wordsIn(list, [{ kind: "value", text }]).length > 0);
 }
 
 /** Removes every file no unfinished chain of `state` names. Run it under the state's lock only: a list is written

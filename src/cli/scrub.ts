@@ -2015,7 +2015,7 @@ function status(rest: string[], config: ConfigLayer, d: ScrubDeps): number {
 	let shown = 0;
 	for (const agent of agents) {
 		// The view lists an agent's chains in the state's order.
-		const view = sessionView(state, agent, now);
+		const view = sessionView(state, agent, now, path);
 		const records = chains.filter((c) => c.agent === agent);
 		const own = view.chains.flatMap((entry, i) => (wanted(entry.repo) ? [{ entry, chain: records[i] }] : []));
 		const grants = view.grants.filter((g) => !named || g.items.some((i) => wanted(i.name)));

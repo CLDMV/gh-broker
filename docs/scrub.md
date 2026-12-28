@@ -529,6 +529,8 @@ A halted chain refuses every action and every reservation but one. The agent res
 
 **What refuses it.** A halt that isn't named, or one the chain hasn't. A repo at the name that isn't the chain's: someone removes or renames it first. A move or a delete GitHub hasn't answered: repeat the call, as GitHub's reads can lag. A halt that lacks its details, or a repo that doesn't match the record after a `batch-identity` halt: the refusal gives root's command. A call already reading for the same repo.
 
+**Giving items up.** `settle: { waive: [{ kind, item, reason }] }`, at most 20 entries, alone or together with halts. `kind` is a snapshot kind, `secret_access` or `lock`; `item` is the name the restore recorded its failure under, or the issue's original number for a lock. It covers what only root could give up before: a failure that isn't a 404 or 422, a protected environment, a waiting environment of a repo that stays private, `actions` (once Actions reads as off), and a lock still owed for an issue that is back. What `restore_waive` takes is refused here, and every fault is said at once, each by the entry's position. The approval says for each entry what is left undone, what the broker saw and the agent's reason, marked as not checked. A name or reason that holds a word of the scrub's list stands there in full and is marked; in `manual.md`, the audit log and `session_status` it is left out. An item that was restored or waived between the reserve and the code is skipped. Waives so made count as the owner's word, like root's.
+
 **Root's way.** `sudo gh-broker scrub resume <chain>` with `--accept-shift`, `--after-squat` or `--after-batch`, one kind of halt at a time, see below.
 
 ## Root commands

@@ -176,6 +176,8 @@ import {
 	waived,
 	waiveFault,
 	waiveRefusal,
+	partWords,
+	WAIVE_ASK,
 	WAIVE_WAY,
 	waiveWords,
 	type RepoPrivacy,
@@ -280,8 +282,8 @@ import {
 	type Listed,
 	type Paused
 } from "./search.ts";
-import { shown, wordFaults } from "./words.ts";
-import { readList, savedList, takeWords, wordsInForce, type WordsFile } from "./words-store.ts";
+import { wordFaults } from "./words.ts";
+import { holdsListed, savedList, takeWords, wordsInForce, type WordsFile } from "./words-store.ts";
 
 /** The issues one `abort` call goes past before it stops. */
 const ABORT_SKIPS = 10;
@@ -797,9 +799,7 @@ function privateWay(chain: ChainRecord, names: string[]): string {
 		)) {
 			// A restored part is done; a restored environment still counts, its protection is ignored.
 			if (rootWaived.has(item) || (item !== name && applied.has(item))) continue;
-			const [, part, ...rest] = item === name ? [] : ["", ...item.slice(name.length + 1).split("/")];
-			const what =
-				part === undefined ? `environment ${name}` : `${part === "var" ? "variable" : "branch policy"} ${rest.join("/")} of ${name}`;
+			const what = item === name ? `environment ${name}` : `${partWords(item.slice(name.length + 1))} of ${name}`;
 			if (waiveRefusal(chain, "environments", item, "root") === undefined)
 				commands.push(`${what}: "${waiveWords(chain, "environments", item, "--reason <text>")}"`);
 			else later.push(what);
@@ -811,7 +811,7 @@ function privateWay(chain: ChainRecord, names: string[]): string {
 		line += ` If the repo is to stay private, GitHub ignores the protection of ${restored.join(", ")}, which was already restored: remove it from the workflows, or accept that they run without it.`;
 	if (open.length > 0)
 		line += ` If the repo is to stay private, first remove ${open.join(", ")} from the workflows. A workflow that names a missing environment creates it without protection.`;
-	if (commands.length > 0) line += ` Then have root waive each: ${commands.join("; ")}.`;
+	if (commands.length > 0) line += ` Then have root waive each: ${commands.join("; ")}. ${WAIVE_WAY}`;
 	if (later.length > 0)
 		line += ` Root can't waive these yet: ${later.join(", ")}. Have the agent run settings_restore for environments once; its answer then names the commands.`;
 	return line;
@@ -822,7 +822,7 @@ const waitingLine = (chain: ChainRecord, names: string[]): string =>
 	`environment(s) ${names.join(", ")} on ${chain.oldName} wait until the repo is public: GitHub ignores or refuses their protection in a private repo on most plans. Once the cleaned code is pushed and the other settings are back, make the repo public: https://github.com/${chain.oldName}/settings. Then have the agent run settings_restore for environments again.${privateWay(chain, names)}`;
 
 /** The waiting environments that are not done: the environment or a part recorded as waiting is neither restored nor
- * waived by root. */
+ * waived by root or the owner. */
 function stillWaiting(chain: ChainRecord): string[] {
 	const rootWaived = (chain.waivedItems.environments ?? []).filter(byPerson).map((w) => w.item);
 	const done = new Set([...(chain.restoreKinds.environments ?? []), ...rootWaived]);
@@ -834,14 +834,14 @@ function stillWaiting(chain: ChainRecord): string[] {
  * is private now, so GitHub ignores the protection also where it was restored. */
 function environmentsRefusal(chain: ChainRecord, hidden: boolean): string | undefined {
 	const applied = new Set(chain.restoreKinds.environments ?? []);
-	// Only a ROOT waive satisfies the gate for a protected environment: the agent's waive cannot waive access
+	// Only a waive by root or the owner satisfies the gate for a protected environment: the agent's waive cannot waive access
 	// control away (round-5 item 1).
 	const waivedByRoot = new Set((chain.waivedItems.environments ?? []).filter(byPerson).map((w) => w.item));
 	const blocked = protectedEnvironments(chain).filter((n) => n && !waivedByRoot.has(n) && (hidden || !applied.has(n)));
 	if (blocked.length === 0) return undefined;
 	if (blocked.every((n) => applied.has(n)))
 		return `settings_restore actions is refused while the repo is private: GitHub ignores the protection of ${blocked.join(", ")}. Make the repo public again.${privateWay(chain, blocked)}`;
-	return `settings_restore actions is refused while snapshot environment(s) with protection rules are neither applied nor root-waived: ${blocked.join(", ")} — have root waive with "sudo gh-broker scrub waive <chain> environments <name> --reason <text>". For a name that starts with a dash, use --reason <text> -- <chain> environments <name>.`;
+	return `settings_restore actions is refused while snapshot environment(s) with protection rules are neither applied nor root-waived: ${blocked.join(", ")} — have root waive with "sudo gh-broker scrub waive <chain> environments <name> --reason <text>". For a name that starts with a dash, use --reason <text> -- <chain> environments <name>. ${WAIVE_WAY}`;
 }
 
 /** What `finish` says about the settings: what was compared, and for a repo that was public what to do. */
@@ -1230,7 +1230,7 @@ export class ScrubService implements ScrubVerbs {
 			case "session_status": {
 				const marker = this.markers.status();
 				const state = this.mustRead();
-				const view = sessionView(state, caller.user, this.effectiveNow(state));
+				const view = sessionView(state, caller.user, this.effectiveNow(state), this.store.path);
 				return { result: { ...view, ...(marker ? { marker } : {}) }, audit: { action } };
 			}
 			case "pending":
@@ -2046,11 +2046,12 @@ export class ScrubService implements ScrubVerbs {
 		const entries = Array.isArray(value?.waive) ? value.waive.map((w) => asRecord(w)) : [];
 		const waive = entries.map((w) => ({ kind: str(w?.kind) ?? "", item: str(w?.item) ?? "", reason: str(w?.reason) ?? "" }));
 		const faults = waive.flatMap((w, i) => {
-			const long = (["item", "reason"] as const).filter((key) => w[key].length > 300);
 			const first = waive.findIndex((o) => o.kind === w.kind && o.item === w.item);
 			return [
 				...(!w.kind || !w.item || !w.reason ? [`number ${i + 1} needs "kind", "item" and "reason"`] : []),
-				...long.map((key) => `number ${i + 1} has a "${key}" of more than 300 characters`),
+				...(["item", "reason"] as const).flatMap((key) =>
+					w[key].length > 300 ? [`number ${i + 1} has a "${key}" of more than 300 characters`] : []
+				),
 				...(first < i ? [`number ${i + 1} names the same item as number ${first + 1}`] : [])
 			];
 		});
@@ -2063,7 +2064,7 @@ export class ScrubService implements ScrubVerbs {
 					: lost && halts.includes("squat")
 						? 'takes no "lost" with a squat halt, which starts over by itself'
 						: waive.length > 20
-							? 'takes at most 20 entries in "waive"'
+							? 'takes at most 20 entries in "waive": run settings_restore again first, which may leave fewer'
 							: faults.length > 0
 								? `has faults in "waive": ${faults.join("; ")}`
 								: undefined;
@@ -2095,8 +2096,7 @@ export class ScrubService implements ScrubVerbs {
 			if (awaitsConfirm(mine.chain) && !at.identity)
 				await this.confirmLookedUp(repo, "", (now) => ({ scrubId: scrub.scrubId, chain: this.startedChain(now, scope)?.chain }));
 			const chain = this.startedChain(this.mustRead(), scope)?.chain ?? mine.chain;
-			const seen = await this.readOrRefuse("what is to be settled", { scrub: context }, () => this.seeToSettle(scrub, chain, settle));
-			return { ...seen, holds: this.holdsListed(scrub.scrubId, chain) };
+			return await this.readOrRefuse("what is to be settled", { scrub: context }, () => this.seeToSettle(scrub, chain, settle));
 		} finally {
 			release();
 		}
@@ -2121,23 +2121,10 @@ export class ScrubService implements ScrubVerbs {
 		return where;
 	}
 
-	/** Whether a text holds a word of the chain's list or of one that waits for a code; undefined when one can't be read. */
-	private holdsListed(scrubId: string, chain: ChainRecord): ((text: string) => boolean) | undefined {
-		const held = chain.words;
-		if (!held) return () => false;
-		const lists = [held, ...(held.proposed ? [held.proposed] : [])].map((ref) => {
-			const file = ref === held ? savedList(this.store.path, scrubId, chain) : readList(this.store.path, scrubId, chain.oldId, ref.id);
-			return file && { id: ref.id, words: file.words };
-		});
-		const known = lists.flatMap((list) => (list ? [list] : []));
-		if (known.length !== lists.length) return undefined;
-		return (text) => known.some((list) => shown(list, text, "") === "" && text !== "");
-	}
-
 	/** What settling the chain is judged by, read from GitHub. */
-	private seeToSettle(scrub: ScrubRecord, chain: ChainRecord, settle: Settle): Promise<SettleSeen> {
+	private async seeToSettle(scrub: ScrubRecord, chain: ChainRecord, settle: Settle): Promise<SettleSeen> {
 		const gh = this.gh;
-		return lookForSettle(chain, settle, {
+		const seen = await lookForSettle(chain, settle, {
 			actionsEnabled: (fullName) => gh.actionsEnabled(fullName),
 			identity: (fullName) => gh.identity(fullName),
 			ownerListHas: async (fullName, id, ownerType) => {
@@ -2149,6 +2136,7 @@ export class ScrubService implements ScrubVerbs {
 			lookById: (move) => lookById(this.lookContext({ scrub, chain }, "reserve", undefined, chain), move),
 			issueAt: (fullName, number) => gh.issueAt(fullName, number)
 		});
+		return { ...seen, holds: holdsListed(this.store.path, scrub.scrubId, chain) };
 	}
 
 	/** A read the reserve needs: when it throws (a failed request, or an answer the reader
@@ -6786,14 +6774,12 @@ export class ScrubService implements ScrubVerbs {
 			// are one save, and until it the halts stand.
 			let judged = chain;
 			const manual: string[] = [];
-			let waives: string[] = [];
 			if (openR2.settle) {
 				const found = settledForOpen(chain, openR2, section1.seen, now);
 				const changes = "refused" in found ? found.refused : unsaid(approvedOf(openR2), { ...openR2.said, settle: found.things })?.text;
 				if (changes !== undefined || "refused" in found) this.voidHere(state, `${changes} The code was used.`, context, section1.otpAudit);
 				judged = found.chain;
 				manual.push(...found.manual);
-				waives = found.waives.map((line) => `${line} (approved by the owner in reservation ${openR2.id})`);
 			}
 			const changed = approvedChange(openR2, judged, {
 				now,
@@ -6807,7 +6793,6 @@ export class ScrubService implements ScrubVerbs {
 				// Queued before the write, so that the same save holds them.
 				for (const line of manual)
 					this.store.queue(`${section1.record.scrubId} ${line} (settled by the owner in reservation ${openR2.id})`);
-				for (const line of waives) this.store.queue(`${section1.record.scrubId} ${line}`);
 				this.store.write({
 					...state,
 					reservation: null,
@@ -6836,8 +6821,10 @@ export class ScrubService implements ScrubVerbs {
 					{ scrub: context, ...(section1.otpAudit ? { otp: section1.otpAudit } : {}) }
 				);
 			}
-			for (const line of waives)
-				audit({ tool: SCRUB_TOOL, user: openR2.agent, decision: "custom", ok: true, detail: line, scrub: context });
+			if (manual.length > 0) {
+				const detail = `settled by the owner in reservation ${openR2.id}: ${manual.join("; ")}`;
+				audit({ tool: SCRUB_TOOL, user: openR2.agent, decision: "custom", ok: true, detail, scrub: context });
+			}
 			return {
 				result: {
 					scrubId: section1.record.scrubId,
@@ -9470,7 +9457,7 @@ export class ScrubService implements ScrubVerbs {
 							? "waivable with restore_waive"
 							: f.kind === "read"
 								? `${unreadWhy(kind)}, run settings_restore again`
-								: `only root can waive it. ${WAIVE_WAY}`;
+								: `only root can waive it, or the owner's code: ${WAIVE_ASK}`;
 				emit(
 					f.status === 0 && f.kind === undefined
 						? `the restore of ${kind} "${f.item}" failed without an HTTP status from GitHub — retry settings_restore`
@@ -10186,8 +10173,7 @@ export class ScrubService implements ScrubVerbs {
 			if (why !== undefined) throw new ScrubRefusal(why, { scrub: context });
 		};
 		const fault = waiveFault(scope.chain, kind, item, "agent");
-		const rootOnly = fault && ["protected", "actions-root", "root-only"].includes(fault.cause);
-		refuse(fault && (rootOnly ? `${fault.text}. ${WAIVE_WAY}` : fault.text));
+		refuse(fault && (fault.cause === "root" ? `${fault.text}. ${WAIVE_WAY}` : fault.text));
 		if (kind === "actions") refuse(await actionsOnRefusal(scope.chain.oldName, () => this.gh.actionsEnabled(scope.chain.oldName)));
 		let resultPhase: ChainPhase = scope.chain.phase;
 		await this.store.run(() => {
@@ -10584,7 +10570,7 @@ export class ScrubService implements ScrubVerbs {
 		const owed = Object.keys(this.resolveSentScope(this.mustRead(), action, scope).chain.unlocked ?? {}).map(Number);
 		if (owed.length > 0)
 			throw new ScrubRefusal(
-				`issue ${issueList(owed)} was unlocked for its move and is not locked again${locks.why ? ` (${locks.why})` : ""}. Run finish again, or have root waive it: sudo gh-broker scrub waive ${shellQuote(chain.oldName)} lock <number> --reason <text>`,
+				`issue ${issueList(owed)} was unlocked for its move and is not locked again${locks.why ? ` (${locks.why})` : ""}. Run finish again, or have root waive it: sudo gh-broker scrub waive ${shellQuote(chain.oldName)} lock <number> --reason <text>. ${WAIVE_WAY}`,
 				{ scrub: context }
 			);
 		let archive: ReturnType<typeof archiveNotice>;
