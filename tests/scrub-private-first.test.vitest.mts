@@ -16,10 +16,11 @@
 /** A public original is made private, after the owner's approval, before any issue moves out of it. */
 
 import { describe, it, expect, vi, afterAll } from "vitest";
-import { chainFixture, cleanHarnessDirs, harness, iso, T0 } from "./scrub-batch-harness.mts";
+import { chainFixture, cleanHarnessDirs, grantFixture, harness, iso, T0 } from "./scrub-batch-harness.mts";
 import * as walk from "./helpers/scrub-advance-harness.mts";
 import { NO_SETTINGS } from "./helpers/scrub-settings.mts";
 import { scrubGithub } from "../src/scrub/github.ts";
+import { writeScrubFile } from "../src/cli/scrub.ts";
 
 afterAll(cleanHarnessDirs);
 
@@ -53,19 +54,26 @@ const snapshot = (protection: unknown = rules()) => ({
 	settings: { ...NO_SETTINGS, [RULES]: protection },
 	orgSecretAccess: { actions: [], dependabot: [], variables: [] }
 });
-const session = {
-	openedAt: iso(T0),
-	expiresAt: iso(T0 + 4_965_000),
-	declared: { transfersOut: 5, snapshot: 5, abortTransfers: 5 },
-	remaining: { transfersOut: 2, snapshot: 2, abortTransfers: 2 },
-	globalShare: 500
-};
+const FIVE = { transfersOut: 2, snapshot: 2, abortTransfers: 2 };
+const session = { openedAt: iso(T0), expiresAt: iso(T0 + 4_965_000), declared: FIVE, remaining: FIVE, globalShare: 500 };
 
 type Live = { private?: boolean; fork?: boolean };
+const rejects = (error: Error) => async (): Promise<never> => {
+	throw error;
+};
+const inHolding = { "node-1": { originalNumber: 1, resolution: "in-holding" as const } };
+const DELETED = { delete: { attempted: iso(T0), confirmed: iso(T0) }, create: { attempted: iso(T0), confirmed: iso(T0) }, newId: 42 };
+
+/** Rewrites the saved state. */
+const edit = (h: { readState: () => unknown; statePath: string }, change: (state: any) => void): void => {
+	const state: any = structuredClone(h.readState());
+	change(state);
+	writeScrubFile(h.statePath, state, { uid: process.getuid?.() ?? 0, gid: process.getgid?.() ?? 0 });
+};
 
 /** The batch harness, with what GitHub says of the repo and the three calls of the switch. */
-function world(live: Live = { private: false }, chains: Array<Record<string, unknown>> = []) {
-	const h = harness({ chains });
+function world(live: Live = { private: false }, chains: Array<Record<string, unknown>> = [], grants: Array<Record<string, unknown>> = []) {
+	const h = harness({ chains, grants });
 	const now: Record<string, Live> = { [REPO]: { ...live }, [OTHER]: { private: false } };
 	const identity = vi.fn(async (name: string) =>
 		now[name] ? { id: name === REPO ? 11 : 12, fullName: name, ownerType: "Organization", ...now[name] } : undefined
@@ -126,7 +134,15 @@ describe("an opening of a public repo", () => {
 		const draw = await batch(t);
 		await draw("repo");
 		expect(t.makePrivate.mock.calls).toEqual([[REPO]]);
-		expect(t.chain().private.at).toBeDefined();
+		expect(t.chain().private?.at).toBeDefined();
+	});
+
+	it("is refused at a draw when the repo became a public fork", async () => {
+		const t = world();
+		const draw = await batch(t);
+		t.live.fork = true;
+		expect(await refusal(draw("repo"))).toContain("GitHub can't make a public fork private");
+		expect(t.makePrivate).not.toHaveBeenCalled();
 	});
 
 	it("says only what happens if a private repo is made public, and sends nothing", async () => {
@@ -171,13 +187,8 @@ describe("GitHub's answer to the switch", () => {
 		return { t, out, text };
 	};
 
-	it.each<[string, Error]>([
-		["422", failure(422)],
-		["403", failure(403)]
-	])("ends the chain on %s with nothing moved, and keeps the lock", async (_status, error) => {
-		const { t, text } = await answer(async () => {
-			throw error;
-		});
+	it.each([422, 403])("ends the chain on %s with nothing moved, and keeps the lock", async (status) => {
+		const { t, text } = await answer(rejects(failure(status)));
 		expect(text).toContain(`GitHub refused to make ${REPO} private`);
 		expect(text).toContain("No issue had moved, so its scrub ended.");
 		expect(text).toContain("lock_release releases the holding lock.");
@@ -187,18 +198,9 @@ describe("GitHub's answer to the switch", () => {
 	});
 
 	it.each<[string, () => Promise<void>]>([
-		[
-			"a rate limit",
-			async () => {
-				throw failure(403, { "x-ratelimit-remaining": "0" });
-			}
-		],
-		[
-			"no answer",
-			async () => {
-				throw new Error("socket closed");
-			}
-		],
+		["a rate limit", rejects(failure(403, { "x-ratelimit-remaining": "0" }))],
+		["a secondary rate limit", rejects(failure(403, { "retry-after": "60" }))],
+		["no answer", rejects(new Error("socket closed"))],
 		["an answer that changed nothing", async () => {}]
 	])("keeps the chain and the note after %s with the repo still public", async (_name, send) => {
 		const { t, out } = await answer(send);
@@ -214,7 +216,7 @@ describe("GitHub's answer to the switch", () => {
 			throw new Error("socket closed");
 		});
 		expect(out).not.toHaveProperty("visibility");
-		expect(t.chain().private.at).toBeDefined();
+		expect(t.chain().private?.at).toBeDefined();
 	});
 
 	it("ends only the refused chain of a batch", async () => {
@@ -278,13 +280,40 @@ describe("before an issue moves out", () => {
 	});
 });
 
-describe("before an issue moves back", () => {
-	const inHolding = { "node-1": { originalNumber: 1, resolution: "in-holding" as const } };
+describe("a move out that is stopped", () => {
+	const locked = (t: ReturnType<typeof world>) => {
+		const gh = t.h.github as any;
+		gh.issueNode = vi.fn(async () => ({ nodeId: "node-4", repoId: 11, createdAt: iso(T0), lock: { reason: "resolved" } }));
+		gh.unlockIssue = vi.fn(async () => {});
+		gh.lockIssue = vi.fn(async () => {});
+		return gh;
+	};
 
+	it("at the last look locks the issue again, gives the op back and leaves no record", async () => {
+		const t = world({ private: true }, [approved()]);
+		const gh = locked(t);
+		t.identity.mockResolvedValueOnce({ id: 11, fullName: REPO, ownerType: "Organization", private: true });
+		t.identity.mockResolvedValue({ id: 11, fullName: REPO, ownerType: "Organization", private: false });
+		expect(await refusal(t.act("issue_transfer_out"))).toContain("doesn't read as private any more");
+		expect(gh.lockIssue).toHaveBeenCalledWith(REPO, 4, "resolved");
+		expect(t.chain().movedOut).toEqual({});
+		expect(t.chain().sessions[0].remaining.transfersOut).toBe(2);
+	});
+
+	it("is not sent again for an older chain without the approval", async () => {
+		const open = { movedOut: { "pending:node-4": { originalNumber: 4, resolution: "in-holding" } }, transfers: { "node-4": iso(T0) } };
+		const t = world({ private: false }, [approved({ private: undefined, ...open })]);
+		(t.h.github as any).issueNodeById = vi.fn(async () => ({ nodeId: "node-4", number: 4, repoDatabaseId: 11 }));
+		expect(await refusal(t.act("issue_transfer_out"))).toContain("Reserve a further session");
+		expect(t.h.github.transferIssueToHolding).not.toHaveBeenCalled();
+	});
+});
+
+describe("before an issue moves back", () => {
 	it("abort makes the original private again", async () => {
 		const t = world({ private: false }, [approved({ phase: "moved-out", movedOut: inHolding })]);
 		(t.h.github as any).issueNodeById = vi.fn(async (nodeId: string) => ({ nodeId, number: 31, repoDatabaseId: 2 }));
-		await t.act("abort");
+		expect(await refusal(t.act("abort"))).toBe("");
 		expect(t.makePrivate.mock.calls).toEqual([[REPO]]);
 		expect(t.h.github.transferNode).toHaveBeenCalled();
 	});
@@ -297,26 +326,137 @@ describe("before an issue moves back", () => {
 			live.private = true;
 		});
 		Object.assign(h.github, { makePrivate });
-		await h.call(walk.actionArgs({ action: "issue_transfer_back", originalNumber: 1 }));
+		expect(await refusal(h.call(walk.actionArgs({ action: "issue_transfer_back", originalNumber: 1 })))).toBe("");
 		expect(makePrivate.mock.calls).toEqual([[REPO]]);
 		expect((h.readState().scrubs["scrub-1"]!.chains[0] as any).private).toEqual(APPROVED);
+	});
+
+	it.each<[string, Record<string, unknown>, boolean]>([
+		["switches for a move that is out and still in holding, then sends it", { transfers: { "node-1": iso(T0) } }, false],
+		["sends no switch for a chain ended while the slot was waited for", {}, true]
+	])("issue_transfer_back %s", async (_name, over, ends) => {
+		const h = walk.harness(walk.scrubFixture([walk.chainFixture({ movedOut: inHolding, private: APPROVED, ...over } as never)]));
+		const live = { private: false };
+		(h.github.identity as ReturnType<typeof vi.fn>).mockImplementation(async () => ({ id: 42, fullName: REPO, ...live }));
+		const makePrivate = vi.fn(async () => {
+			live.private = true;
+		});
+		Object.assign(h.github, { makePrivate });
+		if (ends)
+			(h.service as any).pacer = {
+				acquire: async () => edit(h, (s) => Object.assign(s.scrubs["scrub-1"].chains[0], { phase: "aborted", abortedAt: iso(T0) }))
+			};
+		const text = await refusal(h.call(walk.actionArgs({ action: "issue_transfer_back", originalNumber: 1 })));
+		expect(makePrivate).toHaveBeenCalledTimes(ends ? 0 : 1);
+		expect(text).toContain(ends ? "is no longer open" : "");
+	});
+});
+
+describe("a further session", () => {
+	it.each([undefined, APPROVED])("leaves a recreated public repo public, its record %o", async (record) => {
+		const t = world({ private: false }, [approved({ phase: "created", sessions: [], private: record, ...DELETED })]);
+		t.identity.mockResolvedValue({ id: 42, fullName: REPO, ownerType: "Organization", private: false });
+		await t.reserve({ budgets: { rebuilds: 3 } });
+		await t.open();
+		expect(t.chain().sessions).toHaveLength(1);
+		expect(t.makePrivate).not.toHaveBeenCalled();
+		expect(t.chain().private).toEqual(record);
+	});
+
+	it("opens where only owners may change it, with issues in holding, and says so", async () => {
+		const t = world({ private: false }, [approved({ phase: "moved-out", movedOut: inHolding, sessions: [] })]);
+		t.mayChangeVisibility.mockResolvedValue(false);
+		t.makePrivate.mockRejectedValue(failure(403));
+		expect((await t.reserve()).summary.join("\n")).toContain("the scrub token may not do that");
+		expect((await t.open()).visibility).toContain(`GitHub refused to make ${REPO} private`);
+		expect(t.chain().phase).toBe("moved-out");
+	});
+
+	it("takes no approval from a reservation an older version saved", async () => {
+		const t = world({ private: true });
+		await t.reserve();
+		edit(t.h, (s) => delete s.reservation.private);
+		await t.open();
+		expect(t.chain().private).toBeUndefined();
+	});
+});
+
+describe("the end of a refused chain", () => {
+	it.each<[string, Record<string, unknown>, string, string]>([
+		["drops its ready batch item", {}, "aborted", "dropped"],
+		["is not made while a delete can still finish", { deleteSent: [iso(T0)] }, "snapshotted", "ready"]
+	])("%s", async (_name, over, phase, status) => {
+		const t = world({ private: false }, [approved(over)], [grantFixture()]);
+		t.makePrivate.mockRejectedValue(failure(422));
+		await refusal(t.act("issue_transfer_out"));
+		expect(t.makePrivate).toHaveBeenCalled();
+		expect(t.chain().phase).toBe(phase);
+		expect((t.h.readState() as any).grants[0].items[0].status).toBe(status);
+	});
+
+	it("is not made after a 422 when the repo can't be read, and the note stays", async () => {
+		const t = world({ private: false }, [approved()]);
+		t.makePrivate.mockImplementation(async () => {
+			t.live.private = undefined as never;
+			throw failure(422);
+		});
+		expect(await refusal(t.act("issue_transfer_out"))).toContain("still doesn't read as private");
+		expect(t.chain()).toMatchObject({ phase: "snapshotted", private: { asked: expect.any(String) } });
+	});
+});
+
+describe("the note of the switch", () => {
+	it("stays after a refusal when another call switched meanwhile", async () => {
+		const t = world({ private: false }, [approved({ movedOut: inHolding })]);
+		t.makePrivate.mockImplementation(async () => {
+			edit(t.h, (s) => (s.scrubs["scrub-1"].chains[0].private.at = iso(T0)));
+			throw failure(422);
+		});
+		await refusal(t.act("issue_transfer_out"));
+		expect(t.chain().private).toMatchObject({ asked: expect.any(String), at: iso(T0) });
+	});
+
+	it.each(["aborted", "halted"])("is not followed by a request for a chain %s while the slot was waited for", async (how) => {
+		const t = world({ private: false }, [approved()]);
+		const change = (chain: any) =>
+			how === "aborted"
+				? Object.assign(chain, { phase: how, abortedAt: iso(T0) })
+				: (chain.halt = { at: iso(T0), reason: "a squatter", kind: "squat" });
+		(t.h.service as any).pacer = { acquire: async () => edit(t.h, (s) => change(s.scrubs["scrub-1"].chains[0])) };
+		await refusal(t.act("issue_transfer_out"));
+		expect(t.makePrivate).not.toHaveBeenCalled();
+	});
+
+	it("that couldn't be saved afterwards leaves the session open, and nothing is sent again", async () => {
+		const t = world();
+		await t.reserve();
+		const write = t.h.store.write.bind(t.h.store);
+		const failing = vi.spyOn(t.h.store, "write").mockImplementation((state: any) => {
+			if (state.scrubs["scrub-1"].chains.some((c: any) => c.private?.at)) throw new Error("disk full");
+			write(state);
+		});
+		expect((await t.open()).visibility).toContain("disk full");
+		failing.mockRestore();
+		await t.act("issue_transfer_out");
+		expect(t.makePrivate).toHaveBeenCalledTimes(1);
+	});
+
+	it("writes one audit row for the request, also when it fails", async () => {
+		const printed: string[] = [];
+		const log = vi.spyOn(console, "log").mockImplementation((line: unknown) => void printed.push(String(line)));
+		const t = world({ private: false }, [approved()]);
+		t.makePrivate.mockRejectedValue(failure(422));
+		await refusal(t.act("issue_transfer_out"));
+		log.mockRestore();
+		expect(printed.filter((line) => line.includes("made the repo private"))).toHaveLength(1);
 	});
 });
 
 describe("the reserve of an opening", () => {
+	const items = [{ owner: "example-org", repo: "repo", budgets: { transfersOut: 1 } }];
 	it.each<[string, Record<string, unknown>]>([
 		["single", OPEN],
-		[
-			"batch",
-			{
-				action: "reserve",
-				kind: "batch",
-				step: "open",
-				scrubId: "scrub-1",
-				items: [{ owner: "example-org", repo: "repo", budgets: { transfersOut: 1 } }],
-				...ARGS
-			}
-		]
+		["batch", { action: "reserve", kind: "batch", step: "open", scrubId: "scrub-1", items, ...ARGS }]
 	])("refuses a public fork: %s", async (_name, args) => {
 		const t = world({ private: false, fork: true });
 		expect(await refusal(t.h.call(args))).toContain("GitHub can't make a public fork private");
@@ -342,12 +482,7 @@ describe("the reserve of an opening", () => {
 
 	it.each<[string, () => Promise<undefined>]>([
 		["GitHub doesn't say", async () => undefined],
-		[
-			"the read fails",
-			async () => {
-				throw failure(403);
-			}
-		]
+		["the read fails", rejects(failure(403))]
 	])("says so when whether it may couldn't be read: %s", async (_name, read) => {
 		const t = world();
 		t.mayChangeVisibility.mockImplementation(read);
@@ -365,7 +500,9 @@ describe("the reserve of an opening", () => {
 		const t = world();
 		t.readProtection.mockResolvedValue(UNREAD);
 		t.readSnapshot.mockResolvedValue(snapshot(UNREAD) as never);
-		expect((await t.reserve({ unread: [RULES] })).summary.join("\n")).toContain(LOST);
+		await expect(t.reserve({ unread: [RULES] })).resolves.toMatchObject({
+			summary: expect.arrayContaining([expect.stringContaining(LOST)])
+		});
 		await t.open();
 		expect(t.chain().private.unread).toEqual([RULES]);
 		expect(t.makePrivate.mock.calls).toEqual([[REPO]]);
@@ -406,6 +543,13 @@ describe("branch protection right before the switch", () => {
 		expect(t.makePrivate.mock.calls).toEqual([[REPO]]);
 	});
 
+	it("that was named as unread stays unread after a retake's empty list", async () => {
+		const t = world({ private: true }, [approved({ private: ASKED, snapshot: snapshot(UNREAD) })]);
+		t.readSnapshot.mockResolvedValue(snapshot() as never);
+		await t.act("settings_snapshot");
+		expect(t.chain().snapshot.settings[RULES]).toEqual(UNREAD);
+	});
+
 	it("keeps the first rules when the repo is switched a second time", async () => {
 		const t = world({ private: false }, [approved({ private: ASKED, snapshot: snapshot(rules("main")) })]);
 		await t.act("issue_transfer_out");
@@ -417,7 +561,7 @@ describe("branch protection right before the switch", () => {
 		["a private repo's empty list", { private: true }, [], ["main"]],
 		["a private repo's other list", { private: true }, ["other"], ["main"]],
 		["a public repo's empty list", { private: false }, [], ["main"]],
-		["a public repo's rules", { private: false }, ["release"], ["release"]]
+		["a public repo's rules, beside the saved ones", { private: false }, ["release"], ["release", "main"]]
 	])("after the switch was asked for, a retake saves over them only from %s", async (_name, live, read, kept) => {
 		const t = world(live, [approved({ private: ASKED, snapshot: snapshot(rules("main")) })]);
 		t.readSnapshot.mockResolvedValue(snapshot(rules(...read)) as never);
@@ -435,6 +579,7 @@ describe("the calls to GitHub", () => {
 
 	it("sends only private: true", async () => {
 		const t = seam({});
+		expect(t.github).toHaveProperty("makePrivate");
 		await t.github.makePrivate(REPO);
 		expect(t.request.mock.calls).toEqual([["PATCH /repos/{owner}/{repo}", { owner: "example-org", repo: "repo", private: true }]]);
 	});
@@ -449,6 +594,7 @@ describe("the calls to GitHub", () => {
 			"GET /orgs/{org}/memberships/{username}": { role, state: "active" },
 			"GET /orgs/{org}": { members_can_change_repo_visibility: field }
 		});
+		expect(t.github).toHaveProperty("mayChangeVisibility");
 		await expect(t.github.mayChangeVisibility("example-org", "repo-scrub")).resolves.toBe(may);
 	});
 });

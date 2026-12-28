@@ -1144,8 +1144,11 @@ export function publicNote(identity: { private?: boolean; fork?: boolean } | und
 	// Only a scrub begun before public forks were refused gets here with one.
 	if (identity.fork)
 		return " This repo is a public fork, which can't be made private: once an issue is moved out, abort can't bring it back.";
-	const unread = " Whether the scrub token may do that couldn't be read. If GitHub refuses, the scrub ends there and no issue has moved.";
-	return may === undefined ? `${MADE_PRIVATE}${unread}` : MADE_PRIVATE;
+	const doubt =
+		may === false
+			? " As things stand the scrub token may not do that (the organization lets only its owners), so GitHub will refuse."
+			: " Whether the scrub token may do that couldn't be read.";
+	return may === true ? MADE_PRIVATE : `${MADE_PRIVATE}${doubt} If GitHub refuses, no issue moves while the repo is public.`;
 }
 
 const BLOCKS = ["settled", "words", "head", "first", "lost", "byHand", "unknown", "back", "none", "onlyPublic", "onlyPrivate"] as const;

@@ -142,8 +142,7 @@ export interface ScrubGithub extends SettingWriter {
 	readProtection(fullName: string): Promise<Answer>;
 	/** Makes the repo private. Nothing else about it is sent. */
 	makePrivate(fullName: string): Promise<void>;
-	/** Whether `login` may change whether the organization's repos are public; `undefined`: GitHub doesn't say. Only
-	 * organizations are asked: a personal account's repos aren't scrubbed. */
+	/** Whether `login` may change the organization's repos' visibility; `undefined`: GitHub doesn't say. Organizations only. */
 	mayChangeVisibility(owner: string, login: string): Promise<boolean | undefined>;
 	/** The issue count over EVERY issue (open and closed — a scrub that leaves closed
 	 * issues behind would destroy them), PRs excluded, and the lowest issue's number (a
