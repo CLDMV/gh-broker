@@ -797,7 +797,7 @@ const unreadWhy = (kind: string): string => `its ${kind === "default_branch" ? "
 
 /** Root's waive of one item as it is typed, with its reason's flag. A dash is looked for before the quoting; the flag
  * goes before a `--`. */
-const waiveWords = (chain: ChainRecord, kind: string, item: string, reason: string): string => {
+export const waiveWords = (chain: ChainRecord, kind: string, item: string, reason: string): string => {
 	const words = scrubWords([chain.oldName, kind, item]).map(shellQuote);
 	const args = words[0] === "--" ? [reason, ...words] : [...words, reason];
 	return `sudo gh-broker scrub waive ${args.join(" ")}`;
@@ -9444,12 +9444,6 @@ export class ScrubService implements ScrubVerbs {
 		}
 	}
 
-	/** The completeness rule (design §4c, settings_restore): every item of every snapshot
-	 * kind except `actions` is applied or waived. */
-	private restoreComplete(chain: ChainRecord): boolean {
-		return restoreCompleteOf(chain);
-	}
-
 	/** The item names one snapshot kind holds — what "applied or waived" is counted over.
 	 * Values never leave here; only names. */
 	/** Apply one kind's snapshot items, one call per item: a 404 or 422 (a team gone, a
@@ -10539,7 +10533,7 @@ export class ScrubService implements ScrubVerbs {
 				{ scrub: context }
 			);
 		this.requireReadableSnapshot(chain, context);
-		if (!this.restoreComplete(chain))
+		if (!restoreCompleteOf(chain))
 			throw new ScrubRefusal("not every restore item is applied or waived — settings_restore and restore_waive first", { scrub: context });
 		if (!chain.secretAccess) throw new ScrubRefusal("secret_access has not run", { scrub: context });
 		// A PARTIAL run (a mid-loop failure recorded some re-grants) is not done: every

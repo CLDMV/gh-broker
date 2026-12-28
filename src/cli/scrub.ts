@@ -27,7 +27,7 @@ import { randomBytes } from "node:crypto";
 import { SCRUB_DEFAULTS } from "../core/config.ts";
 import { fileSignature, StateBusy, writeFileAtomic, type AtomicWriteIo } from "./otp.ts";
 import { appendManualLine, manualEntry } from "../append-owned.ts";
-import { cleanHaltText, escapeText, sentence } from "../escape-text.ts";
+import { cleanHaltText, escapeText, scrubWords, sentence } from "../escape-text.ts";
 import { shellQuote } from "../shell-quote.ts";
 import { readdirSync } from "node:fs";
 import {
@@ -101,6 +101,7 @@ import {
 	unsettledAccess,
 	waived,
 	waiveRefusal,
+	waiveWords,
 	waiveNeedsPrivacy,
 	repoPrivacy
 } from "../scrub/service.ts";
@@ -2005,17 +2006,44 @@ async function handOverCommand(rest: string[], config: ConfigLayer, d: ScrubDeps
 	}
 }
 
-/** The next command of each thing that is stuck on a chain. */
-function nextCommands(view: ReturnType<typeof sessionView>["chains"][number]): string[] {
-	const name = shellQuote(view.repo);
+/** The restore items root's waive takes as they stand: what failed, and a restored environment that waits. */
+function waivableNow(chain: ChainRecord): string[] {
+	const tried = [
+		...Object.entries(chain.restoreFailures).flatMap(([kind, list]) => list.map((f) => ({ kind, item: f.item }))),
+		...(chain.restoreKinds.environments ?? []).map((item) => ({ kind: "environments", item }))
+	];
+	return tried
+		.filter(({ kind, item }) => !(chain.waivedItems[kind] ?? []).some((w) => w.item === item))
+		.filter(({ kind, item }) => waiveRefusal(chain, kind, item, "root") === undefined)
+		.map(({ kind, item }) => waiveWords(chain, kind, item, "--reason <text>"));
+}
+
+/** The way on for each thing that is stuck on an unfinished chain, a command a line. With a call running (`busy`) a
+ * record or a claim may be that call's own: none is settled under it. */
+function nextCommands(chain: ChainRecord, view: ReturnType<typeof sessionView>["chains"][number], now: number, busy: boolean): string[] {
+	const name = shellQuote(chain.oldName);
+	const resolve = `sudo gh-broker scrub resolve ${name}`;
+	const records = [
+		...view.unresolved.items.flatMap((item) => [
+			`${resolve} ${shellQuote(item.node)} --not-transferred`,
+			`${resolve} ${shellQuote(item.node)} --adopted <node id>`
+		]),
+		...(chain.claim && claimStale(chain.claim, now) ? [`${resolve} claim`] : [])
+	];
+	const deletes = openDeletes(chain, now);
 	const commands = [
 		...view.halts.map((halt) => resumeCommand(name, halt.kind)),
-		...view.unresolved.items.map(
-			(item) => `sudo gh-broker scrub resolve ${name} ${shellQuote(item.node)} --not-transferred   (or --adopted <node id>)`
-		),
-		...(view.restoreComplete === "unreadable" ? [`sudo gh-broker scrub retire ${name}`] : [])
+		...(busy ? [] : records),
+		...(deletes ? [`after ${new Date(deletes.release).toISOString()}: ${resolve} delete`] : []),
+		// A snapshot that can't be read stops every waive.
+		...(view.restoreComplete === "unreadable" ? [`sudo gh-broker scrub retire ${name}`] : waivableNow(chain)),
+		...Object.keys(chain.unlocked ?? {}).map((number) => waiveWords(chain, "lock", number, "--reason <text>"))
 	];
-	return [...new Set(commands)].map((command) => `Next for ${view.repo}: ${command}`);
+	const lines = [...new Set(commands)].map((command) => `Next for ${chain.oldName}: ${command}`);
+	return [
+		...(lines.length > 0 ? ["If the agent can't go on by itself:", ...lines] : []),
+		...(busy && records.length > 0 ? ["A call is running. Look again when it is done; if it hangs, restart the broker."] : [])
+	];
 }
 
 /** `sudo gh-broker scrub status [<chain>]` (#555). It takes no lock and writes nothing, so it works beside a running
@@ -2026,44 +2054,61 @@ function status(rest: string[], config: ConfigLayer, d: ScrubDeps): number {
 	const path = scrubStatePath(config);
 	const reading = d.readStore(path);
 	if (reading.status === "corrupt" || reading.status === "gone") {
+		if (reading.why === "malformed at version") {
+			d.log(`The scrub state at ${path} was written by another version of the broker; install that one.`);
+			return 1;
+		}
 		d.log(unreadable(path, reading).message);
 		if (reading.status === "corrupt")
 			d.log('Restore an earlier state with "sudo gh-broker scrub import <file>", or start empty with "sudo gh-broker scrub reset".');
 		return 1;
 	}
+	let busy: boolean;
 	try {
 		const running = runningCalls(path);
-		if (running.length > 0) d.log(`Note: ${runningText(running)}. What follows may change.`);
+		busy = running.length > 0;
+		if (busy) d.log(`Note: ${runningText(running)}. What follows may change.`);
 	} catch (err) {
 		// A folder that was never made has no marks either: only a state with something in it needs them.
-		if (reading.status === "ok")
-			d.log(`Whether a call is running can't be told (${errMessage(err)}). Restart the broker to have it marked.`);
+		busy = reading.status === "ok";
+		if (busy) d.log(`Whether a call is running can't be told (${errMessage(err)}). Restart the broker to have it marked.`);
 	}
 	const { state } = reading;
 	const now = effectiveNow(state, d.now());
 	const chains = Object.values(state.scrubs).flatMap((scrub) => scrub.chains);
 	const agents = [...new Set([...chains.map((c) => c.agent), ...state.grants.map((g) => g.agent)])];
 	let shown = 0;
-	let unfinished = false;
 	for (const agent of agents) {
+		// The view lists an agent's chains in the state's order.
 		const view = sessionView(state, agent, now);
-		const own = view.chains.filter((c) => wanted(c.repo));
+		const records = chains.filter((c) => c.agent === agent);
+		const own = view.chains.flatMap((entry, i) => (wanted(entry.repo) ? [{ entry, chain: records[i] }] : []));
 		const grants = view.grants.filter((g) => !named || g.items.some((i) => wanted(i.name)));
 		if (own.length === 0 && grants.length === 0) continue;
 		shown++;
 		d.log(`Agent ${agent}:`);
-		for (const line of JSON.stringify({ chains: own, grants }, null, 2).split("\n")) d.log(line);
-		for (const entry of own) {
-			if (chainOver(entry)) continue;
-			unfinished = true;
-			for (const line of nextCommands(entry)) d.log(line);
+		for (const line of JSON.stringify({ chains: own.map((o) => o.entry), grants }, null, 2).split("\n")) d.log(line);
+		for (const { entry, chain } of own) {
+			if (!chain) continue;
+			if (!chainOver(chain)) for (const line of nextCommands(chain, entry, now, busy)) d.log(line);
+			if (actionsSwitch(chain)) d.log(switchLeft(chain));
 		}
+	}
+	const handOverLine = shown > 0 && chains.some((c) => wanted(c.oldName));
+	// A lock stands on its scrub, and outlives the chains the sweep removes.
+	for (const scrub of Object.values(state.scrubs)) {
+		if (!scrub.holdingLock || !scrub.chains.every(chainOver)) continue;
+		if (named && !scrub.chains.some((c) => wanted(c.oldName))) continue;
+		shown++;
+		const words = scrubWords([scrub.scrubId]).map(shellQuote).join(" ");
+		d.log(`Scrub ${scrub.scrubId} holds the lock on the holding repo with no unfinished chain: sudo gh-broker scrub lock-clear ${words}`);
 	}
 	if (shown === 0) {
 		if (named) throw new Error(`no chain and no batch item at ${named} in the scrub store`);
 		d.log("No scrub chains and no batch approvals.");
 	}
-	if (unfinished) d.log("If an agent or its key is gone: sudo gh-broker scrub hand-over <scrub id or repo> --agent <user> --key <sha256>");
+	if (handOverLine)
+		d.log("If an agent or its key is gone: sudo gh-broker scrub hand-over <scrub id or repo> --agent <user> --key <sha256>");
 	return 0;
 }
 
