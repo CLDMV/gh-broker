@@ -16,7 +16,8 @@
 /** What one look before a delete or an opening asked and a sister didn't. */
 
 import { describe, it, expect, afterAll, vi } from "vitest";
-import { harness, cleanHarnessDirs, grantFixture } from "./scrub-batch-harness.mjs";
+import { harness, cleanHarnessDirs, chainFixture, grantFixture, READ_SET } from "./scrub-batch-harness.mjs";
+import { hashToken } from "../src/scrub/reservations.ts";
 
 afterAll(() => cleanHarnessDirs());
 
@@ -114,3 +115,68 @@ describe("repo_delete asks before the code what the last looks ask", () => {
 		expect(h.gate.authorizeOnce).not.toHaveBeenCalled();
 	});
 });
+
+describe("approving an opening asks what the draw asks", () => {
+	const ITEM = { owner: "example-org", repo: "repo", budgets: { transfersOut: 1 } };
+	type State = Record<string, any>;
+	const chains = (state: State): void => {
+		state["scrubs"]["scrub-1"].chains.push(chainFixture({ phase: "open", movedOut: {} }));
+	};
+	const otherLock = (state: State): void => {
+		state["scrubs"]["scrub-2"] = {
+			scrubId: "scrub-2",
+			tokenHash: hashToken("tok-2"),
+			holdingLock: { scrubId: "scrub-2", acquiredAt: "2026-01-01T00:00:00.000Z" },
+			chains: []
+		};
+	};
+
+	/** An opening reserved while nothing was wrong. */
+	async function reserved() {
+		const h = harness({ chains: [], grants: [] });
+		const state = h.readState() as unknown as State;
+		state["scrubs"]["scrub-1"].holdingLock = null;
+		h.store.write(state as never);
+		(h.github.destructionSet as ReturnType<typeof vi.fn>).mockImplementation(async () => READ_SET());
+		await h.call({ action: "reserve", kind: "batch", step: "open", scrubId: "scrub-1", items: [ITEM], ...WHO });
+		const id = h.readState().reservation!.id;
+		const approve = (): Promise<unknown> => h.call({ action: "batch_approve", reservationId: id, otp: "123456", ...WHO });
+		return { h, approve };
+	}
+
+	it.each<[string, (h: Awaited<ReturnType<typeof reserved>>["h"]) => Promise<void> | void, RegExp]>([
+		["the repo has a chain", (h) => saved(h, chains), /item 1 \(example-org\/repo\): the repo already has an unfinished scrub chain/],
+		["another scrub holds the lock", (h) => saved(h, otherLock), /another scrub \(scrub-2\) holds the holding lock/],
+		["holding has an issue", (h) => void fn(h.github.holdingIssues).mockResolvedValue(1), /needs a zero-issue holding/],
+		[
+			"another scrub's marker is on holding",
+			(h) => void fn(h.github.holdingMarker).mockResolvedValue({ sha: "m2", content: { scrubId: "scrub-9", tokenHash: "0".repeat(64) } }),
+			/another scrub \(scrub-9\) holds the holding lock/
+		]
+	])("%s: the code isn't used", async (_name, fault, text) => {
+		const { h, approve } = await reserved();
+		await fault(h);
+		await expect(approve()).rejects.toThrow(text);
+		expect(h.gate.authorizeOnce).not.toHaveBeenCalled();
+		expect(h.readState().grants ?? []).toHaveLength(0);
+	});
+
+	it.each(["holdingIssues", "holdingMarker"] as const)("a failed read of %s leaves the approval standing", async (read) => {
+		const { h, approve } = await reserved();
+		fn(h.github[read]).mockRejectedValueOnce(new Error("read down"));
+		await expect(approve()).rejects.toThrow(/could not be read \(read down\)/);
+		expect(h.gate.authorizeOnce).not.toHaveBeenCalled();
+		expect(h.readState().reservation).not.toBeNull();
+		await approve();
+		expect(h.readState().grants).toHaveLength(1);
+	});
+});
+
+/** Changes the saved state under the store's lock. */
+async function saved(h: ReturnType<typeof harness>, change: (state: Record<string, any>) => void): Promise<void> {
+	await h.store.run(() => {
+		const state = h.readState() as unknown as Record<string, any>;
+		change(state);
+		h.store.write(state as never);
+	});
+}

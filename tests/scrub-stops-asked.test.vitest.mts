@@ -519,14 +519,14 @@ sha256      sha256      sha256      -           -           -           -       
 immutable   immutable   immutable   grew/v      grew/v      -           grew/dropped     -              -
 unknown     unknown     unknown     unknown/k   unknown/k   -           unknown/ready    -              -
 grew        -           -           grew/v      grew/v      -           grew/dropped     -              -
-onechain    onechain    onechain    -           onechain/v  onechain/v  onechain/dropped+h changed/ready onechain/drawn
+onechain onechain onechain onechain/v onechain/v onechain/v onechain/dropped+h changed/ready onechain/drawn
 halted      halted      onechain    halted/v    halted/v    halted/v    halted/dropped+h halted/ready   onechain/drawn
 pcwindow    onechain    onechain    pc/v        onechain/v  onechain/v  pc/dropped       pc/ready       onechain/drawn
 held        held        held        held/v      -           -           held/dropped     -              -
 token token token token/v token/v token/v - - -
-lock        -           -           -           lock/v      lock/v      lock/dropped     lock/drawn     lock/drawn
-holdingzero -           -           -           holdingzero/v -         holdingzero/dropped -           -
-marker      -           -           -           marker/v    -           marker/dropped   -              -
+lock - - lock/v lock/v lock/v lock/dropped lock/drawn lock/drawn
+holdingzero - - holdingzero/v holdingzero/v - holdingzero/dropped - -
+marker - - marker/v marker/v - marker/dropped - -
 `);
 
 /** What one entry answers to each row, against the table's column. */
@@ -594,7 +594,7 @@ const DELETE_ORDER: Record<string, string> = {
 const OPEN_ORDER: Record<string, string> = {
 	O: "gone renamed protected personal issuesoff unknown held onechain halted archived immutable",
 	BO: "gone renamed protected personal issuesoff held onechain unknown archived immutable",
-	A: "gone protected grew unknown held halted renamed",
+	A: "gone protected grew unknown held halted renamed onechain lock holdingzero marker",
 	P: "reread grew onechain halted lock holdingzero marker unknown",
 	W: "gone renamed onechain halted held lock grew unknown holdingzero marker"
 };

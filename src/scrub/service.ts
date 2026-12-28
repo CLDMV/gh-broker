@@ -3168,6 +3168,34 @@ export class ScrubService implements ScrubVerbs {
 			const notSaid = this.toVoid(r, found, context, `item ${i + 1} (${item.name}): `);
 			if (notSaid) return refuse(notSaid);
 		}
+		// What a draw would drop an opening for, asked while the code is unused. The saved state is asked again in the
+		// section; holding is read only where the scrub doesn't have the lock.
+		const openTaken = (state: ScrubState): string | undefined => {
+			const at = r.items.findIndex((item) => stopOf("hasChain", "batch approve")(this.findChains(state, item.name, item.id)[0]?.chain));
+			if (at >= 0)
+				return `item ${at + 1} (${r.items[at]?.name}): the repo already has an unfinished scrub chain — one unfinished chain per repo`;
+			return state.scrubs[r.scrubId]?.holdingLock ? undefined : stopOf("otherLock", "batch approve")(state.scrubs, r.tokenHash);
+		};
+		if (r.step === "open") {
+			const taken = openTaken(pre.state);
+			if (taken) return refuse(`${sentence(taken)} Nothing is approved.`);
+		}
+		if (r.step === "open" && !pre.state.scrubs[r.scrubId]?.holdingLock) {
+			const issues = await this.approvalRead(
+				context,
+				() => github.holdingIssues(),
+				(err) => `the holding repo's issue count could not be read (${err})`
+			);
+			if (stopOf("holdingUsed", "batch approve")(issues))
+				return refuse(`the holding repo has at least ${issues} issue(s) — a scrub lock needs a zero-issue holding. Nothing is approved.`);
+			const marker = await this.approvalRead(
+				context,
+				() => github.holdingMarker(),
+				(err) => `the holding lock marker could not be read (${err})`
+			);
+			const markerText = stopOf("marker", "batch approve")(marker?.content, r.tokenHash, pre.state.scrubs);
+			if (markerText) return refuse(`${sentence(markerText)} Nothing is approved.`);
+		}
 		// N1: a PRE-EXISTING PC halt anywhere in the scrub costs no code — the create
 		// continuation is the only thing that may run, and a batch approve is not it. The
 		// per-item loop above already refused the item's own halted chains (any reason);
@@ -3222,6 +3250,8 @@ export class ScrubService implements ScrubVerbs {
 							const pc = stopOf("pcHalt", "batch approve")(c);
 							if (!own && pc) refuseHere(`scrub ${r2.scrubId} has a PC-halted chain at ${c.oldName} (${pc.label}) — nothing is approved`);
 						}
+						const taken = r2.step === "open" ? openTaken(state) : undefined;
+						if (taken) refuseHere(`${sentence(taken)} Nothing is approved.`);
 						for (const { item, again } of saidAgain) {
 							const notSaid = this.toVoid(r2, again(existing?.chains ?? []), context, item);
 							if (notSaid) refuseHere(notSaid);

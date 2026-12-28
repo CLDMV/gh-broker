@@ -291,12 +291,12 @@ export const STOPS = {
 	unsaid: row(unsaid, "batch approve", "repo_delete", "draw", "session_open lock"),
 	grantOver: row(grantOver, "draw cas", "send save"),
 	rootRecord: row(rootRecordedSince, "repo_delete lock", "send save"),
-	hasChain: row(hasChain, "open reserve", "batch reserve", "session_open lock", "draw", "draw open"),
+	hasChain: row(hasChain, "open reserve", "batch reserve", "batch approve", "session_open lock", "draw", "draw open"),
 	heldElsewhere: row(otherScrubsGrant, "batch reserve", "batch approve", "draw"),
 	keyTaken: row(heldBy, "open reserve", "batch reserve", "batch approve", "session_open lock"),
-	otherLock: row(stateLockRefusal, "draw", "session_open lock", "draw open"),
-	holdingUsed: row(issuesLeft, "draw", "session_open lock", "draw open"),
-	marker: row(markerRefusal, "draw", "session_open lock", "draw open")
+	otherLock: row(stateLockRefusal, "batch approve", "draw", "session_open lock", "draw open"),
+	holdingUsed: row(issuesLeft, "batch approve", "draw", "session_open lock", "draw open"),
+	marker: row(markerRefusal, "batch approve", "draw", "session_open lock", "draw open")
 };
 
 /** The question `fact`, for `___entry`, which has to be listed for it. */
