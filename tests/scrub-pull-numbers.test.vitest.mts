@@ -137,8 +137,10 @@ describe("the delete reserve", () => {
 
 	it("wants the agent's word, equal to GitHub's count", async () => {
 		const h = deleting(both, both);
-		for (const word of [undefined, { saved: 1 }, { saved: "2" }, 2])
+		for (const word of [undefined, { saved: 1 }])
 			await expect(h.reserve(word === undefined ? {} : { pulls: word })).rejects.toThrow(/"pulls" must be \{ saved: 2 \}/);
+		for (const word of [{ saved: "2" }, 2])
+			await expect(h.reserve({ pulls: word })).rejects.toThrow(/"pulls" must be an object with "saved"/);
 		expect(h.readState().reservation).toBeNull();
 	});
 
@@ -270,7 +272,7 @@ describe("a further session that takes the snapshot the first open couldn't", ()
 		});
 		await h.call({ action: "session_open", reservationId: h.readState().reservation!.id, otp: "123456", ...args });
 		expect(chainOf(h).maxNumber).toBe(41);
-		await h.call({ action: "issue_transfer_out", ...args });
+		await h.call({ action: "issue_transfer_out", scrubToken: args.scrubToken });
 		h.clock.t += 121_000;
 		await h.call({ action: "reserve", kind: "delete", ...repo, ...args, pulls: { saved: 1 } });
 		await h.call({ action: "repo_delete", reservationId: h.readState().reservation!.id, otp: "123456", ...args });

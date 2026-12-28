@@ -23,6 +23,7 @@ afterAll(() => cleanHarnessDirs());
 
 const fn = (x: unknown): ReturnType<typeof vi.fn> => x as ReturnType<typeof vi.fn>;
 const ARGS = { session: "sess-1", scrubToken: "tok-1" };
+const TOKEN = { scrubToken: "tok-1" };
 const MINUTE = 60_000;
 const DAY = 86_400_000;
 type Harness = ReturnType<typeof harness>;
@@ -77,7 +78,7 @@ describe("15, 16: abort while the DELETE hangs moves nothing", () => {
 		await reserve(h);
 		const running = deleteCall(h).catch((e: Error) => e);
 		await sent(h);
-		await expect(h.call({ action: "abort", ...ARGS })).rejects.toThrow(abortRefusal);
+		await expect(h.call({ action: "abort", ...TOKEN })).rejects.toThrow(abortRefusal);
 		noTransfer(h);
 		hang.settle();
 		await running;
@@ -90,7 +91,7 @@ describe("15, 16: abort while the DELETE hangs moves nothing", () => {
 			.call({ action: "batch_draw", grantId: "grant-1", owner: "example-org", repo: "repo", ...ARGS })
 			.catch((e: Error) => e);
 		await sent(h);
-		await expect(h.call({ action: "abort", ...ARGS })).rejects.toThrow(/^a batch_draw is already in flight for example-org\/repo/);
+		await expect(h.call({ action: "abort", ...TOKEN })).rejects.toThrow(/^a batch_draw is already in flight for example-org\/repo/);
 		noTransfer(h);
 		hang.settle();
 		await running;
@@ -102,10 +103,10 @@ describe("15, 16: abort while the DELETE hangs moves nothing", () => {
 		await reserve(h);
 		const running = deleteCall(h).catch((e: Error) => e);
 		await sent(h);
-		expect(await h.call({ action: "cancel", reservationId: h.readState().reservation!.id, ...ARGS })).toMatchObject({
+		expect(await h.call({ action: "cancel", reservationId: h.readState().reservation!.id, ...TOKEN })).toMatchObject({
 			note: expect.stringMatching(/isn't stopped by this/)
 		});
-		await expect(h.call({ action: "abort", ...ARGS })).rejects.toThrow(abortRefusal);
+		await expect(h.call({ action: "abort", ...TOKEN })).rejects.toThrow(abortRefusal);
 		noTransfer(h);
 		hang.settle();
 		await running;
@@ -118,7 +119,7 @@ describe("15, 16: abort while the DELETE hangs moves nothing", () => {
 		const running = deleteCall(h).catch((e: Error) => e);
 		await sent(h);
 		h.clock.t += 15 * MINUTE;
-		await expect(h.call({ action: "abort", ...ARGS })).rejects.toThrow(abortRefusal);
+		await expect(h.call({ action: "abort", ...TOKEN })).rejects.toThrow(abortRefusal);
 		noTransfer(h);
 		hang.settle();
 		await running;
@@ -144,7 +145,7 @@ describe("15, 16: abort while the DELETE hangs moves nothing", () => {
 		fn(h.github.repoDelete).mockRejectedValue(await noAnswer());
 		await reserve(h);
 		await expect(deleteCall(h)).rejects.toThrow(/the delete failed/);
-		await expect(h.call({ action: "abort", ...ARGS })).rejects.toThrow(
+		await expect(h.call({ action: "abort", ...TOKEN })).rejects.toThrow(
 			/^A delete of example-org\/repo was sent at .* GitHub didn't confirm it/
 		);
 		noTransfer(h);
@@ -164,7 +165,7 @@ describe("17, 18, 19: abort after a DELETE that got no answer", () => {
 		});
 		repoStays(h);
 		h.clock.t += wait;
-		await expect(h.call({ action: "abort", ...ARGS })).rejects.toThrow(
+		await expect(h.call({ action: "abort", ...TOKEN })).rejects.toThrow(
 			`A delete of example-org/repo was sent at ${at} and GitHub didn't confirm it. It can still finish, so no issue was moved back. They are safe in the holding repo. Ask root to check it after ${iso(T0 + DAY)}: sudo gh-broker scrub resolve example-org/repo delete. Then open a session again and run abort.`
 		);
 		expect(fn(h.github.transferNode)).not.toHaveBeenCalled();
@@ -178,7 +179,7 @@ describe("17, 18, 19: abort after a DELETE that got no answer", () => {
 		});
 		repoGone(h);
 		h.clock.t += MINUTE;
-		await expect(h.call({ action: "abort", ...ARGS })).rejects.toThrow(/the delete landed while its record was still attempted/);
+		await expect(h.call({ action: "abort", ...TOKEN })).rejects.toThrow(/the delete landed while its record was still attempted/);
 		expect(chainOf(h).phase).toBe("deleted");
 		expect(chainOf(h).delete.confirmed).not.toBeNull();
 		expect(chainOf(h).deleteCleared).toBe(at);
@@ -195,7 +196,7 @@ describe("17, 18, 19: abort after a DELETE that got no answer", () => {
 		const memory = h.service as unknown as { createInFlight: Map<number, string>; running: Map<string, unknown> };
 		memory.createInFlight.clear();
 		memory.running.clear();
-		await expect(h.call({ action: "abort", ...ARGS })).rejects.toThrow(
+		await expect(h.call({ action: "abort", ...TOKEN })).rejects.toThrow(
 			/^A delete of example-org\/repo was sent at .* GitHub didn't confirm it/
 		);
 		expect(fn(h.github.transferNode)).not.toHaveBeenCalled();
@@ -233,6 +234,6 @@ describe("18a, 18b: what an answered DELETE does to its entry", () => {
 		await expect(deleteCall(h)).rejects.toThrow(/the delete landed, but/);
 		expect(chainOf(h).deleteSent).toHaveLength(1);
 		repoStays(h);
-		await expect(h.call({ action: "abort", ...ARGS })).rejects.toThrow(/GitHub didn't confirm it/);
+		await expect(h.call({ action: "abort", ...TOKEN })).rejects.toThrow(/GitHub didn't confirm it/);
 	});
 });

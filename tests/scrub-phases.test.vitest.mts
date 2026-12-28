@@ -46,7 +46,7 @@ const CALLS: Partial<Record<string, { args: Record<string, unknown>; fresh?: boo
 	placeholder_create: { args: {} },
 	placeholder_delete: { args: { node: "node-x" } },
 	comment_rebuild: { args: { issue_number: 1, comment: 1, body: "b" } },
-	relink: { args: { original: 1, field: "body" } },
+	relink: { args: { original: 1, field: "state" } },
 	holding_delete: { args: { node: "node-x" } },
 	issue_edit: { args: { issue: 1, body: "b" } },
 	settings_restore: { args: { kinds: ["labels"] } },

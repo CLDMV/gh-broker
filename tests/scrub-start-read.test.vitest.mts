@@ -342,7 +342,7 @@ describe("a pending reservation across a restart", () => {
 		expect(readScrubFile(w.statePath).state.reservation?.id).toBe(made.detail.reservation.id);
 		await expect(
 			call(wiring, { action: "session_open", reservationId: made.detail.reservation.id, session: "sess-1", scrubToken: "tok-1" })
-		).rejects.toThrow(/one-time code/);
+		).rejects.toThrow(/needs "otp"/);
 		expect(Object.values(readScrubFile(w.statePath).state.scrubs).flatMap((s) => s.chains)).toEqual([]);
 	});
 });
