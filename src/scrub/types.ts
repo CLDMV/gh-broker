@@ -440,6 +440,7 @@ export interface ChainRecord {
 	abortedAt: string | null;
 	/** Set by root's `retire` when it left something behind for good: when, and how many issues are or may be in holding. */
 	stranded?: { at: string; count: number };
+	handedOver?: HandOverRecord;
 	/** Issues root recorded as lost, and records root settled on its own word, each with its reason. */
 	lost?: LostIssue[];
 	confirmed?: ConfirmedIssue[];
@@ -466,8 +467,20 @@ export interface ScrubRecord {
 	scrubId: string;
 	/** SHA-256 of the scrub token — the token itself never lands on disk. */
 	tokenHash: string;
+	/** The key hash the marker on holding carries, where a hand-over has changed the key since (#555). */
+	markerHash?: string;
 	holdingLock: HoldingLock | null;
 	chains: ChainRecord[];
+}
+
+/** The key hash the marker on holding is compared with. */
+export const markerHashOf = (scrub: Pick<ScrubRecord, "tokenHash" | "markerHash">): string => scrub.markerHash ?? scrub.tokenHash;
+
+/** A chain root gave to another agent: the last time, from whom and to whom. */
+export interface HandOverRecord {
+	at: string;
+	from: string;
+	to: string;
 }
 
 /** The reservation's kinds (design #291 §3b): each backs exactly one consuming call;
@@ -1054,6 +1067,7 @@ function parseChain(v: unknown, place: Place): ChainRecord | undefined {
 	// The create attempts (design #291 §4, PC): a malformed list rejects the file (fail closed).
 	if (v.create.attempts !== undefined && !isCreateAttempts(v.create.attempts)) return undefined;
 	if (v.stranded !== undefined && !isStranded(v.stranded)) return refuse(place, "stranded");
+	if (v.handedOver !== undefined && !isHandOver(v.handedOver)) return refuse(place, "handedOver");
 	if (v.lost !== undefined && !(Array.isArray(v.lost) && v.lost.every(isLost))) return refuse(place, "lost");
 	if (v.confirmed !== undefined && !(Array.isArray(v.confirmed) && v.confirmed.every(isConfirmed))) return refuse(place, "confirmed");
 	// The foreign records: one per number a foreign issue or a 410 holds, the node id
@@ -1168,9 +1182,14 @@ function parseChain(v: unknown, place: Place): ChainRecord | undefined {
 		abortedAt: typeof times.abortedAt === "string" ? times.abortedAt : null,
 		stepsAccepted: [...v.stepsAccepted],
 		...(isStranded(v.stranded) ? { stranded: { at: v.stranded.at, count: v.stranded.count } } : {}),
+		...(isHandOver(v.handedOver) ? { handedOver: { at: v.handedOver.at, from: v.handedOver.from, to: v.handedOver.to } } : {}),
 		...(Array.isArray(v.lost) ? { lost: v.lost.filter(isLost) } : {}),
 		...(Array.isArray(v.confirmed) ? { confirmed: v.confirmed.filter(isConfirmed) } : {})
 	};
+}
+
+function isHandOver(v: unknown): v is HandOverRecord {
+	return isObject(v) && isIso(v.at) && typeof v.from === "string" && v.from !== "" && typeof v.to === "string" && v.to !== "";
 }
 
 /** The waived restore items, per kind. A malformed entry rejects the file (fail closed). */
@@ -1360,6 +1379,7 @@ function parseScrub(v: unknown, place: Place): ScrubRecord | undefined {
 		const { scrubId, acquiredAt, user } = v.holdingLock;
 		holdingLock = { scrubId, acquiredAt, ...(user !== undefined ? { user } : {}) };
 	}
+	if (v.markerHash !== undefined && (typeof v.markerHash !== "string" || !v.markerHash)) return undefined;
 	if (!Array.isArray(v.chains)) return undefined;
 	const chains: ChainRecord[] = [];
 	for (const [i, c] of v.chains.entries()) {
@@ -1370,7 +1390,8 @@ function parseScrub(v: unknown, place: Place): ScrubRecord | undefined {
 		if (!parsed) return refuse(place, `.chains[${i}]${inner.at ? `.${inner.at}` : ""}`);
 		chains.push(parsed);
 	}
-	return { scrubId: v.scrubId, tokenHash: v.tokenHash, holdingLock, chains };
+	const { markerHash } = v;
+	return { scrubId: v.scrubId, tokenHash: v.tokenHash, ...(markerHash !== undefined ? { markerHash } : {}), holdingLock, chains };
 }
 
 function parseReservation(v: unknown): ScrubReservation | null | undefined {

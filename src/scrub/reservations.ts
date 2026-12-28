@@ -30,6 +30,7 @@ import { immutableTagsText } from "../core/verbs/scrub/repo-id.ts";
 import type {
 	IssueLock,
 	BatchGrantRecord,
+	BatchGrantItem,
 	BatchRevocation,
 	ChainRecord,
 	ChainSnapshot,
@@ -146,9 +147,13 @@ export function sameChain(state: ScrubState, scrubId: string, chain: Pick<ChainR
 	return state.scrubs[scrubId]?.chains.find((c) => c.oldId === chain.oldId && c.nonce === chain.nonce);
 }
 
-/** End every grant that isn't revoked yet. Expired ones too: with the clock ahead a live one looks expired. */
-export function endGrants(grants: BatchGrantRecord[], revoked: BatchRevocation): BatchGrantRecord[] {
-	return grants.map((g) => (g.revoked === undefined ? { ...g, revoked } : g));
+/** End every grant `which` names that isn't revoked yet. Expired ones too: with the clock ahead a live one looks expired. */
+export function endGrants(
+	grants: BatchGrantRecord[],
+	revoked: BatchRevocation,
+	which: (grant: BatchGrantRecord) => boolean = () => true
+): BatchGrantRecord[] {
+	return grants.map((g) => (g.revoked === undefined && which(g) ? { ...g, revoked } : g));
 }
 
 /** Close a chain's open sessions (design #291 §3): an aborted or finished chain's
@@ -329,6 +334,14 @@ export function uncheckedNote(unchecked: readonly string[]): string {
 	return unchecked.length === 0 ? "" : ` (not checked: ${escapeText(unchecked.join("; "))})`;
 }
 
+/** What an approval of the chain's repo says is on record: the hand-over for every step, then a delete's records. */
+export function recordedFor(step: string, chain: ChainRecord | undefined): string[] {
+	const handed = chain?.handedOver;
+	const what = handed && (handed.from === handed.to ? "Given a new key" : `Handed over from ${handed.from} to ${handed.to}`);
+	const line = handed ? [`${what} by root on ${pacificStamp(handed.at)}.`] : [];
+	return [...line, ...recordedForDelete(step, chain)];
+}
+
 /** The records a delete of the chain's repo is shown with; no other step shows them. */
 export function recordedForDelete(step: string, chain: ChainRecord | undefined): string[] {
 	return step === "delete" && chain ? [...rootRecords(chain).map((r) => r.line), ...lockNotice(chain)] : [];
@@ -343,8 +356,30 @@ export function claimStale(claim: NonNullable<ChainRecord["claim"]>, now: number
 	return Date.parse(claim.at) <= now - CLAIM_STALE_MS;
 }
 
-/** The state after a change to `chain` that a delete's approval doesn't cover, `why` (a root record, another word list): no batch item left ready to
- * delete its repo, and no delete reservation that waits for its code. Refused while such a code is being used. */
+/** What a root command ends: ready batch items, with `why` recorded on them, and a reservation that waits for its code. */
+export interface EndedApprovals {
+	item: (grant: BatchGrantRecord, item: BatchGrantItem) => boolean;
+	reservation: (r: ScrubReservation) => boolean;
+	why: string;
+	/** What is in flight, for the refusal while such a code is being used. */
+	inFlight: string;
+}
+
+/** The state without the approvals `ended` names, and with the wait for the slot where a reservation was voided.
+ * Refused while the code of such a reservation is being used. */
+export function withoutApprovals(state: ScrubState, ended: EndedApprovals, now: number, cooldownUntilMs: number): ScrubState {
+	const grants = state.grants.map((g) => ({
+		...g,
+		items: g.items.map((i) => (i.status === "ready" && ended.item(g, i) ? { ...i, status: "dropped" as const, reason: ended.why } : i))
+	}));
+	const r = state.reservation;
+	if (r === null || !ended.reservation(r)) return { ...state, grants };
+	if (r.spentAt !== undefined && Date.parse(r.expiresAt) > now)
+		throw new Error(`${ended.inFlight} (its code was used) — nothing was changed; run this again after ${r.expiresAt}`);
+	return { ...state, grants, reservation: null, cooldownUntilMs };
+}
+
+/** {@link withoutApprovals} after a change to `chain` that a delete's approval doesn't cover, `why` (a root record, another word list). */
 export function withoutDeleteApprovals(
 	state: ScrubState,
 	chain: ChainRecord,
@@ -352,26 +387,16 @@ export function withoutDeleteApprovals(
 	cooldownUntilMs: number,
 	why = "an issue record was changed by root"
 ): ScrubState {
-	const grants = state.grants.map((g) =>
-		g.step !== "delete"
-			? g
-			: {
-					...g,
-					items: g.items.map((i) => (i.status === "ready" && i.id === chain.oldId ? { ...i, status: "dropped" as const, reason: why } : i))
-				}
-	);
-	const r = state.reservation;
-	const covers =
-		r !== null &&
-		(r.kind === "delete"
-			? r.repoId === chain.oldId
-			: r.kind === "batch" && r.step === "delete" && r.items.some((i) => i.id === chain.oldId));
-	if (!covers) return { ...state, grants };
-	if (r.spentAt !== undefined && Date.parse(r.expiresAt) > now)
-		throw new Error(
-			`a delete of ${chain.oldName} is in flight (its code was used) — nothing was changed; run this again after ${r.expiresAt}`
-		);
-	return { ...state, grants, reservation: null, cooldownUntilMs };
+	const ended: EndedApprovals = {
+		item: (g, i) => g.step === "delete" && i.id === chain.oldId,
+		reservation: (r) =>
+			r.kind === "delete"
+				? r.repoId === chain.oldId
+				: r.kind === "batch" && r.step === "delete" && r.items.some((i) => i.id === chain.oldId),
+		why,
+		inFlight: `a delete of ${chain.oldName} is in flight`
+	};
+	return withoutApprovals(state, ended, now, cooldownUntilMs);
 }
 
 /** The nodes these chains have on record. */
@@ -1137,7 +1162,7 @@ export function reserveResult(input: {
 	grantSeconds?: number;
 	/** The environments of one repo, by its id, that will wait for the new repo to be public. */
 	waits?: (repoId: number) => string[] | undefined;
-	/** Each item's {@link recordedForDelete}, by index; a single delete's is the first. */
+	/** Each item's {@link recordedFor}, by index; a single approval's are the first. */
 	recorded?: string[][] | undefined;
 	/** Each item's further lines, by index; a single approval's are the first. */
 	blocks?: Blocks[] | undefined;
@@ -1158,18 +1183,19 @@ export function reserveResult(input: {
 			if (!item) return " — (item missing)"; // unreachable: batchResultLines numbers 1..items.length
 			if (reservation.step === "open")
 				return ` — ${item.budgets ? `${Object.values(item.budgets).reduce((a, b) => a + b, 0)} ops, ~${item.sessionLengthSeconds ?? 0}s — ` : ""}${destructionSummary(item.destructionSet, { batch: true })}${input.notes?.[i] ?? ""}`;
+			const lines = input.recorded?.[i] ?? [];
+			const recorded = lines.length > 0 ? ` — recorded by root: ${lines.join("; ")}` : "";
 			// npm_ack reads no destruction set (the item carries an empty placeholder), so it
 			// shows what the ack covers instead: the packages, or plainly that there are none.
-			if (reservation.step === "npm_ack") return ` — packages: ${packageList(item.packages)}`;
+			if (reservation.step === "npm_ack") return ` — packages: ${packageList(item.packages)}${recorded}`;
 			const counts = destructionSummary(item.destructionSet, { batch: true });
 			const off = item.destructionSet.hidden?.discussions;
 			const provenance =
 				reservation.step === "delete"
 					? ` — ${rootProvenance(item.npmProvenance, item.npm?.note)}${off ? ` — Discussions ${discussionsState(off)}` : ""}`
 					: "";
-			const lines = input.recorded?.[i] ?? [];
 			const waiting = reservation.step === "delete" ? waitingSentence(input.waits?.(item.id) ?? []) : "";
-			return ` — ${counts}${provenance}${pullsLine(item.pulls)}${waiting}${lines.length > 0 ? ` — recorded by root: ${lines.join("; ")}` : ""}`;
+			return ` — ${counts}${provenance}${pullsLine(item.pulls)}${waiting}${recorded}`;
 		};
 		// One sentence for the whole list: the surer word only when every marked repo's flag said off.
 		const marked = items.flatMap((i) => i.destructionSet?.hidden?.discussions ?? []);

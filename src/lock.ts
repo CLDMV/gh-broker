@@ -55,6 +55,9 @@
  * A moved lock that holds nothing and can't be deleted is logged once, and every later caller that finds it so tries
  * again. The process that found it so never counts it again; another process judges it anew, and one with no start time
  * counts there while its number is in use.
+ *
+ * A mark says that a process is doing something: a link in a folder, with a lock's target. It is judged like a lock, and
+ * whoever can't be sure what is marked is refused.
  */
 import { randomBytes } from "node:crypto";
 import { lstatSync, readFileSync, readdirSync, readlinkSync, renameSync, rmSync, symlinkSync } from "node:fs";
@@ -90,6 +93,10 @@ export type LockResult<T> = { busy: false; value: T } | { busy: true; holder: nu
 const gaveUp = new Map<string, string>();
 /** The moved locks this process found to hold nothing and couldn't delete. */
 const dead = new Set<string>();
+/** The targets of the marks this process made and still needs. */
+const marked = new Set<string>();
+/** The marks that couldn't be removed: tried again with the next one. */
+const unremoved = new Set<string>();
 
 interface Seen {
 	link: boolean;
@@ -158,6 +165,11 @@ function stale(seen: Seen, mine: string): boolean {
 	if (pid === undefined) return Math.abs(Date.now() - seen.mtime) > STALE_MS; // it names no process
 	if (pid === process.pid) return seen.target !== mine; // ours by number, but not ours: left behind or reused
 	return gone(pid, startIn(seen.target));
+}
+
+/** A new lock or mark target of this process. */
+function ownTarget(): string {
+	return `${process.pid}:${startOf(process.pid) ?? ""}:${randomBytes(8).toString("hex")}`;
 }
 
 function same(a: Seen | undefined, b: Seen): boolean {
@@ -324,7 +336,7 @@ function reason({ message, syscall }: NodeJS.ErrnoException): string {
  */
 export function withLock<T>(path: string, wait: number, work: (lock: LockHandle) => T): LockResult<T> {
 	const file = `${path}.lock`;
-	const mine = `${process.pid}:${startOf(process.pid) ?? ""}:${randomBytes(8).toString("hex")}`;
+	const mine = ownTarget();
 	// The wait runs on the monotonic clock; only the age of an entry that names no process is wall-clock time.
 	const deadline = performance.now() + wait;
 	/** The failed call, when no lock can be made. */
@@ -391,4 +403,49 @@ export function withLock<T>(path: string, wait: number, work: (lock: LockHandle)
 	} finally {
 		release(file, mine);
 	}
+}
+
+/** Makes the mark `name` in `folder`. The returned function removes it, and needs no lock. */
+export function mark(folder: string, name: string): () => void {
+	for (const left of unremoved) if (discard(left)) unremoved.delete(left);
+	const file = join(folder, name);
+	const target = ownTarget();
+	symlinkSync(target, file);
+	marked.add(target);
+	return () => {
+		marked.delete(target);
+		if (!discard(file)) unremoved.add(file);
+	};
+}
+
+/**
+ * Whether a mark counts: one of this process's own that it still needs, or one of a process that may be running. A link
+ * and its target are made in one step, so an entry that names no process isn't a mark of ours: the lock's rule for
+ * such an entry holds.
+ */
+function counts(seen: Seen): boolean {
+	return (seen.target !== undefined && marked.has(seen.target)) || !stale(seen, "");
+}
+
+/** Every entry of a folder of marks that is still there. */
+function entries(folder: string): { file: string; seen: Seen | "unread" }[] {
+	return readdirSync(folder).flatMap((name) => {
+		const file = join(folder, name);
+		const seen = look(file);
+		return seen === undefined ? [] : [{ file, seen }];
+	});
+}
+
+/** The marks that count. Throws when the folder can't be listed, or an entry can't be looked at: nothing is guessed. */
+export function marks(folder: string): { file: string; holder: number | undefined }[] {
+	return entries(folder).flatMap(({ file, seen }) => {
+		if (seen === "unread") throw new Error(`${file} can't be looked at`);
+		return counts(seen) ? [{ file, holder: holderOf(seen.target) }] : [];
+	});
+}
+
+/** Removes the marks that count no more. What names no process is not a mark, and stays. */
+export function dropDeadMarks(folder: string): void {
+	for (const { file, seen } of entries(folder))
+		if (seen !== "unread" && holderOf(seen.target) !== undefined && !counts(seen)) discard(file);
 }

@@ -38,6 +38,7 @@ import {
 	asidePath,
 	clockHint,
 	lockedState,
+	runningCalls,
 	type LockRefusal,
 	type ScrubFileReading,
 	parseArchive
@@ -70,13 +71,19 @@ import {
 	recordedNodes,
 	strandedChain,
 	withoutDeleteApprovals,
+	grantLive,
+	sessionIsLive,
+	sessionLiveUntil,
 	uncheckedNote,
 	sameChain
 } from "../scrub/reservations.ts";
 import { goneFromList } from "../scrub/reads.ts";
 import { couldBeFrom, sourcePlace, theTransferred, type ListedIssue, type ScrubGithub } from "../scrub/github.ts";
 import { secondOf } from "../scrub/narrow.ts";
-import { effectiveNow, phaseStep, type ArchiveIdentity } from "../scrub/types.ts";
+import { effectiveNow, markerHashOf, phaseStep, type ArchiveIdentity } from "../scrub/types.ts";
+import { heldBy } from "../scrub/lock-check.ts";
+import { handOver, lastTime } from "../scrub/hand-over.ts";
+import { registeredAgents, versionWarning, type Group } from "./agents.ts";
 import type { HoldingMarker } from "../core/verbs/scrub/holding-lock.ts";
 import { errMessage, errnoCode, errStatus, isChainArchive } from "../scrub/narrow.ts";
 import {
@@ -111,7 +118,10 @@ import {
 } from "../scrub/moves.ts";
 
 /** What each scrub command takes: how many words, which flags take a value, which are switches. */
-const COMMAND_FORMS: Record<string, { words: number; values: string[]; switches: string[]; usage: string; summary: string }> = {
+const COMMAND_FORMS: Record<
+	string,
+	{ words: number; values: string[]; switches: string[]; usage: string; summary: string; quiet?: boolean }
+> = {
 	reset: {
 		words: 0,
 		values: [],
@@ -172,7 +182,16 @@ const COMMAND_FORMS: Record<string, { words: number; values: string[]; switches:
 		usage: "show-snapshot <chain>",
 		summary: "Print the chain's settings snapshot, variable values and webhook URLs included."
 	},
-	"batch-revoke": { words: 1, values: [], switches: [], usage: "batch-revoke <grantId>", summary: "End one batch grant." }
+	"batch-revoke": { words: 1, values: [], switches: [], usage: "batch-revoke <grantId>", summary: "End one batch grant." },
+	"hand-over": {
+		words: 1,
+		values: ["--agent", "--key"],
+		switches: [],
+		// What doesn't fit may be a key: a refusal doesn't repeat it.
+		quiet: true,
+		usage: "hand-over <scrub id or repo> --agent <user> --key <sha256>",
+		summary: "Give a scrub to another agent user and another key, of which only the hash is passed."
+	}
 };
 
 /** The usage text `scrub <command> --help` prints (nothing else runs). */
@@ -209,13 +228,13 @@ function parseArgs(command: string, rest: string[]): ParsedArgs {
 			continue;
 		}
 		if (!flags || !arg.startsWith("-")) {
-			if (parsed.words.length >= form.words) throw new Error(`unexpected extra argument "${arg}" — ${usage}`);
+			if (parsed.words.length >= form.words) throw new Error(`unexpected extra argument${form.quiet ? "" : ` "${arg}"`} — ${usage}`);
 			parsed.words.push(arg);
 			continue;
 		}
 		const takesValue = form.values.includes(arg);
 		if (!takesValue && !form.switches.includes(arg))
-			throw new Error(`unknown flag "${arg}" (put -- before a name that starts with a dash) — ${usage}`);
+			throw new Error(`unknown flag${form.quiet ? "" : ` "${arg}"`} (put -- before a name that starts with a dash) — ${usage}`);
 		if (arg in parsed.values || parsed.switches.has(arg)) throw new Error(`${arg} was given twice — ${usage}`);
 		if (!takesValue) {
 			parsed.switches.add(arg);
@@ -1164,7 +1183,7 @@ export async function lockClearCommand(rest: string[], config: ConfigLayer, d: S
 		d.log(`The SCRUB-LOCK.json marker on holding is of scrub ${marker.content.scrubId}, not this one; it was left alone.`);
 		return 0;
 	}
-	if (stateHolds && scrub && marker.content.tokenHash !== scrub.tokenHash) {
+	if (stateHolds && scrub && marker.content.tokenHash !== markerHashOf(scrub)) {
 		d.log(
 			`The SCRUB-LOCK.json marker on holding carries another token than scrub ${scrubId} in the state, so it was left alone. Another broker may hold the lock; clear it there.`
 		);
@@ -1556,6 +1575,11 @@ export interface ScrubDeps {
 	holdingIssuesAt: (holdingId: number, createdAt: string) => Promise<ListedIssue[]>;
 	/** Whether Actions is on for the repo — waive asks before it waives `actions`. */
 	actionsEnabled: (fullName: string) => Promise<boolean>;
+	/** What `hand-over` needs: the registered agents, the two versions, and a person to ask. */
+	groups: () => Group[];
+	versions: OtpDeps["versions"];
+	interactive: () => boolean;
+	confirm: (question: string) => Promise<boolean>;
 }
 
 /**
@@ -1583,8 +1607,9 @@ export async function scrubCommand(command: string, rest: string[], config: Conf
 	if (command === "show-snapshot") return showSnapshot(rest, config, d);
 	if (command === "retire") return retire(rest, config, d);
 	if (command === "waive") return await waive(rest, config, d);
+	if (command === "hand-over") return await handOverCommand(rest, config, d);
 	throw new Error(
-		`unknown scrub command "${command}" (expected "reset", "import", "resume", "resolve", "show-archive", "show-snapshot", "lock-clear", "retire", "waive" or "batch-revoke")`
+		`unknown scrub command "${command}" (expected "reset", "import", "resume", "resolve", "show-archive", "show-snapshot", "lock-clear", "retire", "waive", "batch-revoke" or "hand-over")`
 	);
 }
 
@@ -1826,6 +1851,146 @@ function reset(config: ConfigLayer, repair: boolean, d: ScrubDeps): number {
 /** Said after the state file is replaced: the daemon reads it again when it changes. */
 const PICKED_UP =
 	"The running broker picks this up on the next call. If scrub was switched off when the broker started, restart it: sudo systemctl restart gh-broker.";
+
+/** The scrub with this id, or the one that has a chain of this repo, unfinished ones first. */
+function scrubAt(state: ScrubState, target: string): ScrubState["scrubs"][string] {
+	const byId = Object.hasOwn(state.scrubs, target) ? state.scrubs[target] : undefined;
+	if (byId) return byId;
+	const named = Object.values(state.scrubs).flatMap((scrub) =>
+		scrub.chains.filter((c) => c.oldName.toLowerCase() === target.toLowerCase()).map((chain) => ({ scrub, chain }))
+	);
+	const live = named.filter(({ chain }) => !chainOver(chain));
+	const [found, another] = [...new Set((live.length > 0 ? live : named).map(({ scrub }) => scrub))];
+	if (!found) throw new Error("no scrub and no chain by that name in the scrub store. Nothing was changed.");
+	if (another) throw new Error("chains of that name are in more than one scrub: name the scrub id. Nothing was changed.");
+	return found;
+}
+
+/** A call the broker is running would go on with the old key, so there must be none, and that must be known. */
+function requireNoRunningCall(path: string): void {
+	let running: ReturnType<typeof runningCalls>;
+	try {
+		running = runningCalls(path);
+	} catch (err) {
+		throw new Error(
+			`the marks of running calls can't be read (${errMessage(err)}). Restart the broker, then run this again. Nothing was changed.`,
+			{ cause: err }
+		);
+	}
+	if (running.length > 0)
+		throw new Error(
+			`a call of the broker is running (${running.map((m) => `${shellQuote(m.file)}, process ${m.holder ?? "unknown"}`).join("; ")}). Run this again when it is done; if it hangs, restart the broker. Nothing was changed.`
+		);
+}
+
+function chainQuestion(state: ScrubState, chain: ChainRecord, now: number): string {
+	const total = Object.keys(chain.movedOut).length;
+	const back = total > 0 ? `, ${total - issuesInHolding(chain).length} of ${total} issues back` : "";
+	const current = chain.sessions.at(-1);
+	const session =
+		current && sessionIsLive(chain, current, state, now)
+			? `session LIVE until ${new Date(sessionLiveUntil(chain, current, state)).toISOString()}`
+			: "no session";
+	return ` ${chain.oldName}: ${chain.phase}${back}. Agent ${chain.agent}, ${session}. Last action: ${lastTime(chain) ?? "the state records none"}`;
+}
+
+/** One look at the state: what every refusal is decided on, and the state a hand-over would save. */
+function lookAtHandOver(config: ConfigLayer, d: ScrubDeps, target: string, agent: string, hash: string) {
+	const path = scrubStatePath(config);
+	const seen = fileSignature(path);
+	const reading = d.readStore(path);
+	if (reading.status !== "ok") throw unreadable(path, reading);
+	const { state } = reading;
+	if (heldBy(state.scrubs, hash)) throw new Error("--key is a hash that a scrub has or had: make a new key. Nothing was changed.");
+	if (!config.scrub?.agents?.includes(agent))
+		throw new Error("the user given by --agent isn't listed in config.scrub.agents. Nothing was changed.");
+	if (!registeredAgents(d.groups()).some((a) => a.user === agent && a.complete))
+		throw new Error("the user given by --agent isn't a registered agent (sudo gh-broker agent add). Nothing was changed.");
+	const { pkg, deployed } = d.versions();
+	const versions = deployed
+		? versionWarning(pkg, deployed)
+		: 'the version of the running broker can\'t be read; run "sudo gh-broker upgrade"';
+	if (versions) throw new Error(`${versions}. Nothing was changed: the running broker may make no marks of its calls.`);
+	requireNoRunningCall(path);
+	const scrub = scrubAt(state, target);
+	const now = effectiveNow(state, d.now());
+	for (const chain of scrub.chains) {
+		const recent = openDeletes(chain, now)?.recent;
+		if (recent !== undefined)
+			throw new Error(
+				`a delete of ${chain.oldName} was sent and GitHub didn't confirm it. Run this again after ${new Date(recent).toISOString()}. Nothing was changed.`
+			);
+	}
+	const next = handOver(state, scrub.scrubId, { agent, keyHash: hash }, now, cooldownMs(config, now));
+	const users = [...new Set(scrub.chains.map((c) => c.agent))];
+	return { path, seen, state, next, scrub, users, now };
+}
+
+/** The question: every chain, and what of the old key ends. */
+function handOverQuestion({ state, next, scrub, users, now }: ReturnType<typeof lookAtHandOver>, agent: string): string[] {
+	const waiting = next.reservation ? undefined : state.reservation;
+	const grants = state.grants.filter((g, i) => grantLive(g, now) && next.grants[i]?.revoked !== undefined).length;
+	const losing = users.filter((user) => user !== agent);
+	const lose = losing.length > 0 ? `${losing.join(" and ")} ${losing.length > 1 ? "lose" : "loses"} access to every repo above. ` : "";
+	return [
+		`Hand scrub ${scrub.scrubId} over to user ${agent}, with a new key?`,
+		...scrub.chains.map((chain) => chainQuestion(state, chain, now)),
+		...(waiting && Date.parse(waiting.expiresAt) > now
+			? [
+					`A ${waiting.kind === "batch" ? waiting.step : waiting.kind} approval of ${waiting.owner}/${waiting.repo} is waiting for a code. It will be void.`
+				]
+			: []),
+		...(grants > 0 ? [`${grants} batch approval${grants === 1 ? "" : "s"} of this scrub will end.`] : []),
+		`${lose}The old key stops working.`
+	];
+}
+
+/** `sudo gh-broker scrub hand-over` (#555). */
+async function handOverCommand(rest: string[], config: ConfigLayer, d: ScrubDeps): Promise<number> {
+	const { words, values } = parseArgs("hand-over", rest);
+	const [target] = words;
+	const agent = values["--agent"];
+	const hash = values["--key"];
+	if (!target || !agent || !hash) throw new Error(`usage: sudo gh-broker scrub ${COMMAND_FORMS["hand-over"]?.usage}`);
+	if (!/^[0-9a-f]{64}$/.test(hash))
+		throw new Error(
+			"--key takes the SHA-256 of the new key, 64 lowercase hex digits, never the key. Nothing was changed. If it was the key, it is now in the shell's history and sudo's log: make a new one."
+		);
+	if (!d.interactive()) throw new Error("hand-over asks before it saves, so it needs a terminal. Nothing was changed.");
+	const look = () => lookAtHandOver(config, d, target, agent, hash);
+	for (;;) {
+		const asked = look();
+		for (const line of handOverQuestion(asked, agent)) d.log(line);
+		if (!(await d.confirm("Hand it over?"))) {
+			d.log("Nothing was changed.");
+			return 1;
+		}
+		const line = `scrub ${asked.scrub.scrubId}: handed over by root from ${asked.users.join(", ") || "no chain"} to ${agent}`;
+		// Looked at again under the state's lock: what is saved is what was asked, and no call has begun since.
+		const saved = lockedState(
+			asked.path,
+			ROOT_WAIT,
+			() => {
+				if (fileSignature(asked.path) !== asked.seen) return false;
+				const current = look();
+				saveWithLine(d, config, current.path, current.next, current.seen, line);
+				return true;
+			},
+			rootRefused(asked.path)
+		);
+		if (!saved) {
+			d.log("The state changed while the question waited.");
+			continue;
+		}
+		d.audit({ ts: new Date(d.now()).toISOString(), decision: "scrub-hand-over", by: "root", user: agent, detail: line });
+		const { scrubId, chains } = asked.scrub;
+		d.log(`Handed over scrub ${scrubId} to user ${agent}. The old key stops working.`);
+		d.log(`If you added ${agent} to the config just now, restart the broker first.`);
+		for (const chain of chains) for (const halt of haltsOf(chain)) d.log(`${chain.oldName} is halted: ${cleanHaltText(halt.reason)}`);
+		for (const chain of chains) if (actionsSwitch(chain)) d.log(switchLeft(chain));
+		return 0;
+	}
+}
 
 /** `sudo gh-broker scrub batch-revoke <grantId>` (design #291 §3c): end one batch grant. */
 function batchRevoke(rest: string[], config: ConfigLayer, d: ScrubDeps): number {

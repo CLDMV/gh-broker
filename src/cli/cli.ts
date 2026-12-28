@@ -72,12 +72,26 @@ Commands:
                              print the chain's settings snapshot, variable values and webhook URLs included
   scrub batch-revoke <grantId>
                              end one batch grant
+  scrub hand-over <scrub id or repo> --agent <user> --key <sha256>
+                             give a scrub to another agent user and another key (only the key's hash is passed)
   connect <socket>           stdio bridge to an agent socket (runs as the agent user; the MCP entry uses it)`;
 
 const COMMANDS: Record<string, string[]> = {
 	otp: ["unlock", "status", "list", "rotate", "setup"],
 	agent: ["add", "remove", "list", "sync", "reconnect"],
-	scrub: ["reset", "import", "resume", "resolve", "waive", "lock-clear", "retire", "show-archive", "show-snapshot", "batch-revoke"],
+	scrub: [
+		"reset",
+		"import",
+		"resume",
+		"resolve",
+		"waive",
+		"lock-clear",
+		"retire",
+		"show-archive",
+		"show-snapshot",
+		"batch-revoke",
+		"hand-over"
+	],
 	upgrade: [],
 	connect: []
 };
