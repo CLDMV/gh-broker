@@ -308,7 +308,8 @@ describe("manual.md is built from the table", () => {
 		expect(lines.filter((line) => /webhook/i.test(line) && !line.startsWith(LOOK))).toEqual([]);
 		expect(starting(lines, "The organization's list of repos Dependabot may read")).toEqual([]);
 		expect(starting(lines, "Field")).toEqual([]);
-		expect(lines.join("\n")).not.toContain("://");
+		// The table's lines carry no address; the one about the waiting environments does.
+		expect(lines.filter((line) => !line.startsWith("environment(s) ")).join("\n")).not.toContain("://");
 	});
 
 	it("7: no webhook is named twice", async () => {
