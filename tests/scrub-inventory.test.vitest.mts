@@ -23,6 +23,7 @@ import { existsSync, readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { INVENTORY, handLines, lineText, listBlocks, sorted, type Entry, type Section, type Sources } from "../src/scrub/inventory.ts";
 import { savedNames } from "../src/scrub/service.ts";
+import { SETTINGS } from "../src/core/verbs/scrub/settings.ts";
 import { KEPT, NOT_HELD, published, strangers, unplaced, type Surface } from "./helpers/inventory-map.mts";
 import { READ_SET, chainFixture, cleanHarnessDirs, grantFixture, harness, iso, T0 } from "./scrub-batch-harness.mts";
 
@@ -192,6 +193,13 @@ const KINDS = [
 const saved = (names: string[]): Record<string, string[]> => Object.fromEntries(KINDS.map((kind) => [kind, names]));
 
 describe("which section an entry stands in", () => {
+	it("a setting the restore writes is never said not to be read", () => {
+		for (const name of Object.keys(SETTINGS)) {
+			const results = INVENTORY.filter(({ id, kind }) => id === name || kind === name).map(({ result }) => result);
+			expect(results, name).toEqual(["back"]);
+		}
+	});
+
 	it("5: every entry stands in exactly one, whatever was read", () => {
 		const all: Sources[] = [
 			{},
