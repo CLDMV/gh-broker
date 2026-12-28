@@ -164,12 +164,13 @@ const moving = () =>
 	harness({ chains: [chainFixture({ phase: "snapshotted", sessions: [{ ...session, globalShare: 500 }], movedOut: {} })] });
 
 /** A harness with a continuation reserved, and the session_open that goes with it. */
-async function reservedOpen(): Promise<{ h: Harness; args: Record<string, unknown> }> {
+async function reservedOpen(): Promise<{ h: Harness; args: Record<string, unknown>; again: () => Promise<unknown> }> {
 	const h = harness({ chains: [chainFixture({ phase: "open", snapshot: null, sessions: [] })] });
 	const reserve = { ...reserveDelete, kind: "open", session: "sess-2", scrubId: "scrub-1", continuation: true };
-	const made = (await h.call({ ...reserve, budgets: { transfersOut: 5 } })) as { detail: { reservation: { id: string } } };
+	const again = (): Promise<unknown> => h.call({ ...reserve, budgets: { transfersOut: 5 } });
+	const made = (await again()) as { detail: { reservation: { id: string } } };
 	const reservationId = made.detail.reservation.id;
-	return { h, args: { action: "session_open", reservationId, otp: "123456", session: "sess-2", scrubToken: "tok-1" } };
+	return { h, args: { action: "session_open", reservationId, otp: "123456", session: "sess-2", scrubToken: "tok-1" }, again };
 }
 
 interface Way {
@@ -267,9 +268,33 @@ describe("no mark, no call", () => {
 	});
 });
 
+const failedSaves = [
+	{
+		name: "a draw",
+		begin: async () => {
+			const h = harness({ grants: [grantFixture()] });
+			return { h, args: draw, said: /disk full/, goesOn: async (): Promise<unknown> => h.call(draw) };
+		}
+	},
+	{
+		name: "a session_open",
+		begin: async () => {
+			const { h, args, again } = await reservedOpen();
+			const said = /the open's write failed \(disk full\) — the code's spend IS recorded, so/;
+			// The used reservation holds the slot until it lapses; the cooldown follows.
+			const goesOn = async (): Promise<unknown> => {
+				h.clock.t = Date.parse(h.readState().reservation!.expiresAt) + 120_001;
+				return again();
+			};
+			return { h, args, said, goesOn };
+		}
+	}
+];
+
 describe("a save that fails after the mark", () => {
-	it("gives back entry and mark: the item is drawn again", async () => {
-		const h = harness({ grants: [grantFixture()] });
+	it.each(failedSaves)("$name: gives back entry and mark", async ({ begin }) => {
+		const { h, args, said, goesOn } = await begin();
+		const chains = h.readState().scrubs;
 		const write = h.store.write.bind(h.store);
 		let failed = false;
 		// The first write made while a mark is there.
@@ -280,10 +305,11 @@ describe("a save that fails after the mark", () => {
 			}
 			write(state, lines);
 		});
-		await expect(h.call(draw)).rejects.toThrow("disk full");
+		await expect(h.call(args)).rejects.toThrow(said);
 		expect(failed).toBe(true);
 		expect(readdirSync(runningOf(h))).toEqual([]);
-		await expect(h.call(draw)).resolves.toBeTruthy();
+		expect(h.readState().scrubs).toEqual(chains);
+		await expect(goesOn()).resolves.toBeTruthy();
 	});
 });
 
