@@ -1,5 +1,6 @@
 /** Whether what an approval was given for is still so, and the chain its code leaves. Nothing here reads, saves or voids. */
 
+import { createHash } from "node:crypto";
 import { isUnread, type Unread } from "../core/verbs/scrub/rest.ts";
 import type { RepoIdentity } from "../core/verbs/scrub/repo-id.ts";
 import { covers } from "./compare.ts";
@@ -17,6 +18,15 @@ import {
 	type ScrubReservation,
 	type SessionRecord
 } from "./types.ts";
+
+/** SHA-256 over a value as JSON, the keys of every object sorted: the same content gives the same digest. */
+export function digestOf(value: unknown): string {
+	const sorted = (_key: string, held: unknown): unknown =>
+		typeof held === "object" && held !== null && !Array.isArray(held)
+			? Object.fromEntries(Object.entries(held).sort(([a], [b]) => (a < b ? -1 : 1)))
+			: held;
+	return createHash("sha256").update(JSON.stringify(value, sorted)).digest("hex");
+}
 
 export type Facts = {
 	/** `undefined`: GitHub answered 404. */
