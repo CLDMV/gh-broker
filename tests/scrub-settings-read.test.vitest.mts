@@ -83,6 +83,9 @@ const answers = (): Record<string, unknown> => ({
 	[`${R}/automated-security-fixes`]: { data: { enabled: true, paused: false } },
 	[`${R}/private-vulnerability-reporting`]: { data: { enabled: true } },
 	[`${R}/immutable-releases`]: { data: { enabled: false, enforced_by_owner: false } },
+	[`${R}/environments`]: { data: { total_count: 0, environments: [] } },
+	[`${R}/rulesets`]: { data: [] },
+	rules: { data: { data: { repository: { branchProtectionRules: { totalCount: 0, pageInfo: { hasNextPage: false }, nodes: [] } } } } },
 	[`${R}/pages`]: {
 		data: { build_type: "legacy", source: { branch: "main", path: "/" }, cname: null, https_enforced: true, public: true }
 	}
@@ -96,7 +99,8 @@ async function read(over: Record<string, unknown> = {}) {
 	const request = async (route: string, params: Record<string, unknown>) => {
 		asked.push(route);
 		sent[route] = params;
-		const reply = table[route];
+		const rules = route === "POST /graphql" && String(params.query).includes("branchProtectionRules");
+		const reply = table[rules ? "rules" : route];
 		if (reply instanceof Error) throw reply;
 		if (reply === undefined) throw failure(599, `unexpected route ${route}`);
 		const { status = 200, data } = reply as Reply;
@@ -127,6 +131,9 @@ const PUBLIC_VALUES = {
 	"security.dependabot-updates": { enabled: true, paused: false },
 	"security.private-reports": { enabled: true },
 	"security.immutable-releases": { enabled: false, enforced_by_owner: false },
+	"rules.environment-apps": [],
+	"rules.rulesets": [],
+	"rules.branch-protection": [],
 	"pages.site": { build_type: "legacy", cname: null, https_enforced: true, public: true, source: { branch: "main", path: "/" } }
 };
 
@@ -139,7 +146,7 @@ describe("what is read", () => {
 			"actions.access": { unavailable: "visibility" },
 			"actions.fork-workflows": { unavailable: "visibility" }
 		});
-		expect(asked.filter((route) => route === R || route === "POST /graphql")).toEqual([R, "POST /graphql"]);
+		expect(asked.filter((route) => route === R || route === "POST /graphql")).toEqual([R, "POST /graphql", "POST /graphql"]);
 		expect(asked).not.toContain(`${R}/actions/permissions/access`);
 		expect(asked).not.toContain(`${R}/actions/permissions/fork-pr-workflows-private-repos`);
 	});
