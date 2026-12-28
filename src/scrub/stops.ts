@@ -22,8 +22,8 @@ import { deleteWaits } from "./moves.ts";
 import { iso } from "./narrow.ts";
 import { haltsOf, phaseRefusal, resumeCommand } from "./phases.ts";
 import { shownByList } from "./reads.ts";
-import { nothingTaken, wasPublic } from "./private-first.ts";
-import { gapRefusal, gapsBeside, hiddenRows, sameReading, settingsChanged, type SavedSettings } from "./saved-settings.ts";
+import { wasPublic } from "./private-first.ts";
+import { gapOf, gapRefusal, gapsBeside, hiddenRows, sameReading, settingsChanged, type SavedSettings } from "./saved-settings.ts";
 import {
 	ackCovers,
 	grantLive,
@@ -122,7 +122,7 @@ export function settingsStop(
 	now: SavedSettings,
 	named: readonly NamedUnread[] = [],
 	at: "reserve" | "use" = "use",
-	isPrivate = false
+	isPrivate?: boolean
 ): Refusal | undefined {
 	if (!chain?.snapshot) return undefined;
 	const saved = chain.snapshot.settings;
@@ -133,14 +133,18 @@ export function settingsStop(
 	// A snapshot an older version took has no settings.
 	if (!saved) return { keeps: false, text: `the snapshot at ${chain.oldName} has no saved settings${way(" — take ")}` };
 	const switched = chain.snapshot.switched?.settings;
-	// The reading is taken right after the switch or a retake, never here: a change made meanwhile would count as the switch's.
-	if (!switched && (chain.private?.asked !== undefined || (isPrivate && wasPublic(chain))))
-		return { keeps: true, text: `what the switch to private changed in the settings hasn't been read yet${way(". Run ")}` };
-	// Where nothing was taken over, a marked setting that was never read and holds nothing now is no change; the approval lists it.
-	const hidden = nothingTaken(chain) ? hiddenRows(saved) : [];
+	// The reading is made with a switch, an opening, a move or a retake, never here. In public everything shows without it.
+	if (!switched && isPrivate !== false && wasPublic(chain)) {
+		const unread = "what the switch to private changed in the settings hasn't been read yet";
+		const further = ". A delete was already sent, so no new snapshot can be taken. Reserve a further session: its opening reads it.";
+		return { keeps: true, text: `${unread}${chain.delete.attempted === null ? way(". Run ") : further}` };
+	}
+	// A marked setting that was never read and holds nothing now is no change; the approval lists it.
+	const hidden = wasPublic(chain) ? hiddenRows(saved).map((id) => ({ id })) : [];
 	const changed = settingsChanged(saved, now, [...named, ...hidden], switched);
 	if (changed) return { keeps: false, text: `${changed}${way(". Run ")}` };
-	const gaps = gapsBeside(now, named).filter(({ id }) => !sameReading(id, switched?.[id], now[id]));
+	// A gap the switch made is left out, one the snapshot already had is still named.
+	const gaps = gapsBeside(now, named).filter(({ id }) => (saved[id] && gapOf(id, saved[id])) || !sameReading(id, switched?.[id], now[id]));
 	if (gaps.length === 0) return undefined;
 	return { keeps: named.length === 0, text: gapRefusal(chain.oldName, gaps, named, at) };
 }

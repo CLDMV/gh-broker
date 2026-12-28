@@ -137,12 +137,11 @@ export const switchMoves = (name: string): boolean => MARKED.has(name);
 /** Whether two answers are the same reading. Of one that couldn't be read only why counts, not GitHub's words. */
 export function sameReading(id: string, one: Answer | undefined, other: Answer | undefined): boolean {
 	if (!one || !other) return false;
-	if ("unread" in one && "unread" in other) return one.unread.why === other.unread.why;
+	if ("unread" in one && "unread" in other) return one.unread.why === other.unread.why && one.unread.found === other.unread.found;
 	return textOf(id, one) === textOf(id, other);
 }
 
-/** What the switch to private changed: the marked rows that read differently now. One the snapshot couldn't read is never
- * among them, so it still has to be named. */
+/** What the switch changed: the marked rows that read differently. One the snapshot couldn't read stays out, to be named. */
 export const switchedRows = (saved: SavedSettings, now: SavedSettings): SavedSettings =>
 	Object.fromEntries(
 		Object.entries(now).filter(([id, answer]) => {
@@ -151,9 +150,8 @@ export const switchedRows = (saved: SavedSettings, now: SavedSettings): SavedSet
 		})
 	);
 
-/** The settings that are different now from what was saved, and from what the switch to private left (`switched`). What
- * isn't read now isn't judged: it is never "gone". One named in `unread` that the snapshot lacks and that turns out to
- * hold nothing is no change. */
+/** The settings that differ from what was saved and from what the switch left (`switched`). What isn't read now isn't judged:
+ * it is never "gone". One named in `unread` that the snapshot lacks and that turns out to hold nothing is no change. */
 function changedIds(saved: SavedSettings, now: SavedSettings, named: readonly NamedUnread[] = [], switched: SavedSettings = {}): string[] {
 	return [...new Set([...Object.keys(saved), ...Object.keys(now)])].filter((id) => {
 		const current = now[id];
@@ -279,14 +277,14 @@ export const switchedList = (saved: SavedSettings, switched: SavedSettings, mark
 		return [`${labelOf(id)} (${!is.unread && was.text === is.text ? "changed" : `${head}, ${tail}`})`];
 	});
 
-/** The marked settings the snapshot has no value of, by their labels. */
-export const hiddenRows = (saved: SavedSettings): { id: string; label: string }[] =>
-	Object.entries(saved).flatMap(([id, answer]) => (switchMoves(id) && !("value" in answer) ? [{ id, label: labelOf(id) }] : []));
+/** The marked settings the snapshot has no answer of. */
+export const hiddenRows = (saved: SavedSettings): string[] =>
+	Object.entries(saved).flatMap(([id, answer]) => (switchMoves(id) && notRead(id, answer) ? [id] : []));
 
 /** Whether a setting's value says there is none of it. */
 export function holdsNothing(id: string, answer: Answer | undefined): boolean {
 	if (!answer || !("value" in answer) || leftOut(id, answer)) return false;
-	if (answer.value === null) return true;
+	if (answer.value === null || (isRecord(answer.value) && answer.value.state === "not-configured")) return true;
 	// A list is judged whole: the names it gives leave out what has none, an invitation to an e-mail address.
 	const list = Array.isArray(answer.value) ? answer.value : ENTRIES.get(id)?.items?.(answer.value);
 	return list?.length === 0;

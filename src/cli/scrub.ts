@@ -1402,12 +1402,10 @@ async function retire(rest: string[], config: ConfigLayer, d: ScrubDeps): Promis
 async function logPrivate(chain: ChainRecord, d: ScrubDeps): Promise<void> {
 	const note = madePrivate(chain);
 	if (note === undefined) return;
-	let now = "";
-	if (chain.private?.at === undefined) {
-		const privacy = await repoPrivacy(chain, () => d.identity(chain.oldName), "original");
-		if (privacy === "private") now = " It reads as private now.";
-		else now = privacy === "public" ? " It reads as public now." : " Whether it is private now couldn't be read.";
-	}
+	// The owner may have made it public since, so it is always looked at.
+	const privacy = await repoPrivacy(chain, () => d.identity(chain.oldName), "original");
+	if (privacy === "public") return d.log(`${note} It reads as public now.`);
+	const now = privacy === "private" ? " It reads as private now." : " Whether it is private now couldn't be read.";
 	d.log(`${note}${now} Make it public again at https://github.com/${chain.oldName}/settings.`);
 }
 

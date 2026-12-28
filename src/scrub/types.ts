@@ -337,7 +337,6 @@ export interface PrivateRecord {
 	at?: string;
 	/** What the approval named as unread and accepts to lose. */
 	unread?: string[];
-	/** What an earlier scrub of the repo saved, read only while the chain has no snapshot. */
 	kept?: KeptSettings;
 	/** When a later scrub took this note over. */
 	passed?: string;
@@ -347,8 +346,8 @@ export interface PrivateRecord {
 export interface KeptSettings {
 	kinds: Partial<Record<SnapshotKind, unknown>>;
 	settings?: SavedSettings;
-	/** Why nothing could be taken over. */
 	why?: string;
+	counts?: Pick<DestructionSet, "forks" | "securityAdvisories">;
 }
 
 export interface ChainRecord {
@@ -778,7 +777,9 @@ const isKept = (v: unknown): v is KeptSettings =>
 	isObject(v) &&
 	isObject(v.kinds) &&
 	(v.settings === undefined || isSavedSettings(v.settings)) &&
-	(v.why === undefined || typeof v.why === "string");
+	(v.why === undefined || typeof v.why === "string") &&
+	(v.counts === undefined ||
+		(isObject(v.counts) && [v.counts.forks, v.counts.securityAdvisories].every((n) => n === null || typeof n === "number")));
 const isChainPhase = (v: unknown): v is ChainPhase => typeof v === "string" && CHAIN_PHASES.has(v);
 /** A map whose values are all strings (the rebuilt map's shape). */
 const isStringMap = (v: unknown): v is Record<string, string> =>
