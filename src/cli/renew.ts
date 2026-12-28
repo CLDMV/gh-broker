@@ -25,15 +25,7 @@ import type { OtpDeps } from "./otp-cli.ts";
 import { requireNoRunningCall, runningCallProblem } from "./scrub.ts";
 import { authenticatedLogin, repoIdentity } from "../core/verbs/scrub/repo-id.ts";
 import { scrubStatePath } from "../scrub/paths.ts";
-import {
-	packagesClient,
-	packagesCredential,
-	readMembership,
-	refuseFineGrained,
-	requireOwner,
-	requireOwnership,
-	Unknown
-} from "../scrub/packages.ts";
+import { packagesClient, packagesCredential, readMembership, refuseFineGrained, requireOwnership, Unknown } from "../scrub/packages.ts";
 import { limitedClient, parseTimeout } from "../scrub/request-limit.ts";
 import { endStamp, renewCommand, TokenEnds, watchScrubClient, type ScrubToken } from "../scrub/token-end.ts";
 import { tokenRefused } from "../core/verbs/scrub/token-refused.ts";
@@ -175,10 +167,7 @@ async function tryToken(
 							),
 						timeoutMs
 					)();
-		const login =
-			owner === undefined
-				? await authenticatedLogin(octokit)
-				: await requireOwner(octokit, owner.owner, owner.ownerType, { scrubOctokit: owner.clients, timeoutMs });
+		const login = await authenticatedLogin(octokit);
 		if (login === undefined) return { why: "GitHub named no account for it" };
 		if (owner === undefined) {
 			if ((await repoIdentity(octokit, stored.holding)) === undefined) return { why: `it can't see the holding repo ${stored.holding}` };
@@ -186,9 +175,11 @@ async function tryToken(
 		}
 		const other = stored.usernames.find((name) => name.toLowerCase() !== login.toLowerCase());
 		if (other !== undefined) return { why: `it belongs to ${login}, and config.ghcr names ${other} for this credential` };
+		await requireOwnership(login, owner.owner, owner.ownerType, { scrubOctokit: owner.clients, timeoutMs });
 		return { login, ends, seen: `It has a packages scope and is an owner of ${owner.owner}.` };
 	} catch (err) {
 		if (err instanceof Unknown) return { why: `the check ${err.message}` };
+		if (answerStatus(err) === 401) return { why: "GitHub doesn't accept this token (401); it may be cut off, or the old one" };
 		return { why: failure(err) };
 	}
 }

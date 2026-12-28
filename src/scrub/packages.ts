@@ -193,19 +193,18 @@ export async function requireOwnership(
 	}
 }
 
-/** {@link requireOwnership} for the account of the token, whose login is returned. */
-export async function requireOwner(
+/** {@link requireOwnership} for the account of the token. */
+async function requireOwner(
 	octokit: Octokit,
 	owner: string,
 	ownerType: OwnerType,
 	deps: Pick<PackagesReaderDeps, "scrubOctokit" | "timeoutMs">
-): Promise<string> {
+): Promise<void> {
 	const login = await authenticatedLogin(octokit).catch((err: unknown) => {
 		throw failed(err, "reading the packages credential's login");
 	});
 	if (login === undefined) throw new Unknown("got no login for the packages credential");
 	await requireOwnership(login, owner, ownerType, deps);
-	return login;
 }
 
 /** One entry, from a list or read by name, as scrub keeps it, with the id of the repo it is linked to (null: none).
