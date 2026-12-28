@@ -184,7 +184,7 @@ export function issuesInHolding(chain: ChainRecord): Array<[string, ChainRecord[
 }
 
 /** What a refusal ends with where only root can end the chain. */
-export function retireWay(chain: ChainRecord, lead = "To go on"): string {
+export function retireWay(chain: Pick<ChainRecord, "oldName">, lead = "To go on"): string {
 	return `. ${lead}, retire the chain: sudo gh-broker scrub retire ${shellQuote(chain.oldName)} (it lists what stays behind, gives the --strand number and prints the steps by hand)`;
 }
 
@@ -795,11 +795,10 @@ export function recordStandIn(
 	return { ...chain, pulls: { ...chain.pulls, [String(original)]: { nodeId, number: landed, closed: false } } };
 }
 
-/** The chain with a newly taken snapshot. A pull request or issue opened since the open raises the highest number the
- * walk has to fill, which is never lowered. */
-export function withSnapshot(chain: ChainRecord, snapshot: ChainSnapshot): ChainRecord {
-	const listed = [...Object.keys(snapshot.pulls ?? {}), ...Object.keys(snapshot.issueState)].map(Number);
-	return { ...chain, snapshot, maxNumber: listed.reduce((a, b) => (b > a ? b : a), chain.maxNumber) };
+/** The chain with a newly taken snapshot. `highest` is the repo's highest issue, pull request or discussion number as
+ * read with it: what was opened since the open raises the number the walk has to fill, which is never lowered. */
+export function withSnapshot(chain: ChainRecord, snapshot: ChainSnapshot, highest: number): ChainRecord {
+	return { ...chain, snapshot, maxNumber: Math.max(chain.maxNumber, highest) };
 }
 
 /** Why the delete can't go on with these pull requests: `count` is GitHub's, `live` the list read now. */

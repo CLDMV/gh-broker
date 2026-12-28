@@ -168,6 +168,7 @@ import {
 	isChainOf,
 	ROOT_RECORDED,
 	movedRepoText,
+	highestText,
 	sameSessionLive,
 	stopOf
 } from "./stops.ts";
@@ -610,8 +611,17 @@ function listSources(set: DestructionSet, isPrivate: boolean | undefined, chain?
 }
 
 /** How to go on when a delete is refused over its snapshot: a retake is refused once a delete was sent. */
-function retakeWay(chain: ChainRecord, take: string, then: string): string {
+function retakeWay(
+	chain: Pick<ChainRecord, "oldName"> & { delete: Pick<ChainRecord["delete"], "attempted"> },
+	take: string,
+	then: string
+): string {
 	return chain.delete.attempted === null ? `${take}settings_snapshot again${then}` : retireWay(chain);
+}
+
+/** The refusal of a number higher than the scrub recorded, with how to go on. */
+function highestWhy(found: number, recorded: number, chain: Parameters<typeof retakeWay>[0]): string {
+	return highestText(found, recorded, retakeWay(chain, ": take ", ", then reserve again"));
 }
 
 const NPM_LINE = "the repo has npm provenance — check the npm Trusted Publisher registration by hand";
@@ -2149,6 +2159,10 @@ export class ScrubService implements ScrubVerbs {
 			throw new ScrubRefusal(`the chain is halted: ${this.haltReason(chainByName)} — nothing was reserved.`, {
 				scrub: { action: "reserve", scrubId: scrub.scrubId, chain: chainByName.oldName, target: fullName }
 			});
+		if (kind === "delete" && chainByName && identity && stopOf("otherOwner", "reserve")(identity, chainByName))
+			throw new ScrubRefusal(`${movedRepoText(chainByName.oldName, identity)}. Nothing was reserved.`, {
+				scrub: { action: "reserve", scrubId: scrub.scrubId, chain: chainByName.oldName, target: fullName }
+			});
 		if (chainByName && stopOf("gone", "reserve")(identity)) {
 			const earlier = stopOf("goneByDelete", "reserve")(chainByName, this.now());
 			if (earlier)
@@ -2388,6 +2402,9 @@ export class ScrubService implements ScrubVerbs {
 					`${holdingExtraText(holdingBefore, recordedBefore, scrub, this.holdingName(), this.now())} Nothing was reserved.`,
 					{ scrub: context }
 				);
+			const highest = await this.readOrRefuse("the repo's highest number", { scrub: context }, () => github.maxIssueNumber(fullName));
+			if (stopOf("highest", "reserve")(highest, chain.maxNumber))
+				throw new ScrubRefusal(`${highestWhy(highest, chain.maxNumber, chain)}. Nothing was reserved.`, { scrub: context });
 		}
 		// The destruction set, read by the broker.
 		let pulls: PullsWord | undefined;
@@ -2766,6 +2783,10 @@ export class ScrubService implements ScrubVerbs {
 				// means something. The whole batch refuses when an item's list cannot show it —
 				// every batch item runs the same per-item delete checks, no shortcut.
 				if (step === "delete") {
+					if (chain && stopOf("otherOwner", "batch reserve")(identity, chain))
+						throw new ScrubRefusal(`item ${i + 1}: ${movedRepoText(chain.oldName, identity)}. Nothing was reserved.`, {
+							scrub: { action: "reserve", scrubId, chain: chain.oldName }
+						});
 					if (!/^[^/]+\/[^/]+$/.test(fullName))
 						throw new ScrubRefusal(
 							`item ${i + 1}: the repo name is not owner/repo (${fullName}) — the coverage proof refuses. Nothing was reserved.`,
@@ -2788,6 +2809,17 @@ export class ScrubService implements ScrubVerbs {
 					// refused batch.
 					if (chain && identity.ownerType && chain.ownerType === undefined)
 						ownerTypes.push({ oldId: chain.oldId, nonce: chain.nonce, ownerType: identity.ownerType });
+					if (chain) {
+						const refused: { scrub: ScrubAudit } = { scrub: { action: "reserve" } };
+						const highest = await this.readOrRefuse(
+							"the repo's highest number",
+							refused,
+							() => github.maxIssueNumber(fullName),
+							`item ${i + 1}: `
+						);
+						if (stopOf("highest", "batch reserve")(highest, chain.maxNumber))
+							throw new ScrubRefusal(`item ${i + 1}: ${highestWhy(highest, chain.maxNumber, chain)}. Nothing was reserved.`, refused);
+					}
 				}
 			}
 			// The reads (§3c): the destruction set for open and delete, the npm-provenance
@@ -3766,6 +3798,9 @@ export class ScrubService implements ScrubVerbs {
 					`${holdingExtraText(holdingCount, recordedCount, pre.state.scrubs[grant.scrubId], this.holdingName(), this.now())} The item stays ready.`,
 					{ scrub: context }
 				);
+			const highest = await drawRead("the repo's highest number", () => github.maxIssueNumber(item.name));
+			if (stopOf("highest", "draw")(highest, chain.maxNumber))
+				return await bucket4(`${highestWhy(highest, chain.maxNumber, chain)}.`, false);
 			const provWhy = stopOf("npm", "draw")(
 				await drawRead("the npm provenance", () => github.npmProvenance(item.name)),
 				item.name,
@@ -3835,6 +3870,7 @@ export class ScrubService implements ScrubVerbs {
 				if (other?.keeps) return stays(`${item.name}: ${other.text}`);
 				if (other) return await bucket4(`${item.name}: ${other.text}`, false);
 			}
+			if (chain && stopOf("rootRecord", "draw")(chain, grant.createdAt)) return await bucket4(`${ROOT_RECORDED}.`, false);
 		}
 		if (grant.step === "open") {
 			// The open step's reads come last, right before the CAS (session_open's order): an issue put
@@ -3896,6 +3932,13 @@ export class ScrubService implements ScrubVerbs {
 				);
 			if (grant.step === "delete" && (stopOf("noChain", "draw cas")(chainNow) || stopOf("phase", "draw cas")(chainNow, "repo_delete")))
 				throw new ScrubRefusal(`the chain at ${fullName} is not in moved-out — the item is not drawn`, { scrub: context });
+			// A record root saved while the draw read: the item is dropped, as above, and no chain halts.
+			if (grant.step === "delete" && chainNow && stopOf("rootRecord", "draw cas")(chainNow, grant2.createdAt)) {
+				const dropped = { ...item2, status: "dropped" as const, reason: ROOT_RECORDED };
+				const items = grant2.items.map((i) => (i === item2 ? dropped : i));
+				this.store.write({ ...state, grants: state.grants.map((g) => (g === grant2 ? { ...g, items } : g)) });
+				throw new ScrubRefusal(`${ROOT_RECORDED}. The item is dropped.`, { scrub: context });
+			}
 			this.checkInFlight(heldId, context);
 			sameGround(state);
 			// A session can run out on the clock alone during the reads, which changes no record.
@@ -4097,9 +4140,11 @@ export class ScrubService implements ScrubVerbs {
 		if (section.acquired) await this.markers.sync({ wait: true });
 		// The snapshot: the chain's first session takes it; a failed read fails the open and
 		// the item stays drawn with the outcome recorded.
-		let snapshot: SnapshotRead | undefined;
+		let snapshot: { read: SnapshotRead; highest: number };
 		try {
-			snapshot = await github.readSnapshot(fullName, item.id);
+			const read = await github.readSnapshot(fullName, item.id);
+			// Read after the snapshot, so that it covers what the snapshot lists.
+			snapshot = { read, highest: await github.maxIssueNumber(fullName) };
 		} catch (err) {
 			throw new ScrubRefusal(
 				`the snapshot read failed (${errMessage(err)}) — the open failed; the item stays drawn. The session is live: run settings_snapshot to take the snapshot, or reserve a further session`,
@@ -4113,8 +4158,7 @@ export class ScrubService implements ScrubVerbs {
 			if (!scrub) throw new ScrubRefusal("the scrub's record vanished while the snapshot ran", { scrub: context });
 			const chain2 = this.startedChain(state, { scrub: { scrubId: grant.scrubId }, chain: section.chain })?.chain;
 			if (!chain2) throw new ScrubRefusal("the chain vanished while the snapshot ran", { scrub: context });
-			const recorded = snapshot ? this.recordSnapshot(grant.scrubId, chain2, snapshot, now, SNAPSHOT_FORMAT) : undefined;
-			const phase = snapshot ? "snapshotted" : chain2.phase;
+			const recorded = this.recordSnapshot(grant.scrubId, chain2, snapshot.read, now, SNAPSHOT_FORMAT);
 			this.store.write({
 				...state,
 				scrubs: {
@@ -4124,8 +4168,8 @@ export class ScrubService implements ScrubVerbs {
 						chains: scrub.chains.map((c) =>
 							!chainOver(c) && c.oldId === item.id
 								? {
-										...(recorded ? withSnapshot(c, recorded) : c),
-										phase
+										...withSnapshot(c, recorded, snapshot.highest),
+										phase: "snapshotted"
 									}
 								: c
 						)
@@ -4207,11 +4251,13 @@ export class ScrubService implements ScrubVerbs {
 				? `the repo (id ${a.repoId}) was gone before this call sent a delete, so this call did not delete it and nothing was recorded. Find out whether the repo was deleted or moved. If that can't be told, ask root to run \`sudo gh-broker scrub retire ${fullName}\`.`
 				: `the repo (id ${a.repoId}) is gone before the delete — the crash recovery confirms it; the next step is repo_create`;
 		const approvedRepo: Parameters<typeof stillApproved>[0] = { kind: "delete", facts: { repo: { id: a.repoId, name: fullName } } };
+		const spent = (): string => (single ? "The code was used; nothing was deleted." : whenUnread("drawn"));
 		// Why the repo as just read isn't the one the approval names, or undefined: `otherwise` for anything but its name.
 		const notApproved = (live: RepoIdentity, otherwise: string): string | undefined => {
 			const still = stopOf("changed", "send")(approvedRepo, { repo: repoFact(live) });
 			if (still.is === "same") return undefined;
-			return changedNames(still).join() === "name" ? movedRepoText(fullName, live.fullName) : otherwise;
+			if (changedNames(still).join() !== "name") return otherwise;
+			return `${movedRepoText(fullName, live)}. ${spent()}`;
 		};
 		const tocIdentity = await lastRead("the repo's identity", () => github.identity(fullName));
 		if (stopOf("gone", "send")(tocIdentity)) return fail(goneText());
@@ -4227,19 +4273,14 @@ export class ScrubService implements ScrubVerbs {
 		const holdingNow = await lastRead("the holding repo's issue count", () => github.holdingIssues());
 		const tocMax = await lastRead("the repo's highest number", () => github.maxIssueNumber(fullName));
 		if (stopOf("highest", "send")(tocMax, a.maxNumber))
-			return fail(`the repo's highest number grew to ${tocMax} since the reserve — the TOCTOU re-check refuses the delete`);
-		// The id and the name once more: the DELETE is addressed to the name this read gives. A rename or a transfer
-		// seen here refuses; one made after this read isn't seen. If the id is already gone, the repo was deleted out
-		// from under us — the crash recovery (the reserve) confirms it.
-		const dest = await lastRead("the repo's current name", () => github.identity(fullName));
-		if (stopOf("gone", "send")(dest)) return fail(goneText());
-		const movedSince = notApproved(dest, goneText());
-		if (movedSince) return fail(movedSince);
+			return fail(
+				`${highestWhy(tocMax, a.maxNumber, { oldName: fullName, delete: { attempted: a.saw } })} — the TOCTOU re-check refuses the delete. ${spent()}`
+			);
 		// The lists once more: a package published since the last check is in no approval. A set saved without
 		// the list was refused before this.
 		if (a.approved.linked) {
 			const linked = await lastRead("the packages", async () => {
-				const got = await github.linkedNow(dest.fullName, a.repoId);
+				const got = await github.linkedNow(fullName, a.repoId);
 				if (!got.known) throw new Error(got.why);
 				return got.linked;
 			});
@@ -4248,7 +4289,14 @@ export class ScrubService implements ScrubVerbs {
 				return fail(`${newPackagesText(grown)} — the last check refuses the delete. ${whenUnread(single ? "sent" : "drawn")}`);
 		}
 		// npm once more: a package that got provenance since the check before the code has no ack.
-		const provenance = await lastRead("the npm provenance", () => github.npmProvenance(dest.fullName));
+		const provenance = await lastRead("the npm provenance", () => github.npmProvenance(fullName));
+		// The id and the name once more: the DELETE is addressed to the name this read gives. A rename or a transfer
+		// seen here refuses; one made after this read isn't seen. If the id is already gone, the repo was deleted out
+		// from under us — the crash recovery (the reserve) confirms it.
+		const dest = await lastRead("the repo's current name", () => github.identity(fullName));
+		if (stopOf("gone", "send")(dest)) return fail(goneText());
+		const movedSince = notApproved(dest, goneText());
+		if (movedSince) return fail(movedSince);
 		// ---- The one save: it checks the ground again and writes `attempted`.
 		const sent = await this.store.run(() => {
 			const state = this.mustRead();
@@ -4307,7 +4355,7 @@ export class ScrubService implements ScrubVerbs {
 				return refuseSave(this.sessionEndedText("the attempted write refuses"));
 			}
 			const provWhy = stopOf("npm", "send save")(provenance, fullName, chain2);
-			if (provWhy) return refuseSave(`${provWhy}. Nothing was deleted.`);
+			if (provWhy) return refuseSave(single ? `${provWhy}.` : `${provWhy}. Nothing was deleted.`);
 			if (stopOf("rootRecord", "send save")(chain2, asked)) return refuseSave(ROOT_RECORDED);
 			const attempted = iso(this.now());
 			const retries = a.saw !== null ? (chain2.delete.retries ?? 0) + 1 : chain2.delete.retries;
@@ -4835,10 +4883,11 @@ export class ScrubService implements ScrubVerbs {
 			// the per-issue lock and pin state, recorded only when every read succeeded — a
 			// failed read fails the open, and the code stays spent (the recovery is a
 			// continuation reserve, which retakes it).
-			let snapshot: SnapshotRead | undefined;
+			let snapshot: { read: SnapshotRead; highest: number } | undefined;
 			if (section1.firstOpen) {
 				try {
-					snapshot = await this.gh.readSnapshot(fullName, r.repoId);
+					const read = await this.gh.readSnapshot(fullName, r.repoId);
+					snapshot = { read, highest: await this.gh.maxIssueNumber(fullName) };
 				} catch (err) {
 					throw new ScrubRefusal(
 						`the snapshot read failed (${errMessage(err)}) — the open failed and the code is spent; the recovery is a continuation reserve (it retakes the snapshot)`,
@@ -6580,7 +6629,7 @@ export class ScrubService implements ScrubVerbs {
 		r: ScrubReservation & { kind: "open" },
 		section1: OpenSection1,
 		fullName: string,
-		snapshot: SnapshotRead | undefined
+		snapshot: { read: SnapshotRead; highest: number } | undefined
 	): Promise<OpenOutcome & { phaseChanged: boolean; chain: ChainRecord }> {
 		const context = section1.context;
 		return this.store.run(async () => {
@@ -6621,7 +6670,10 @@ export class ScrubService implements ScrubVerbs {
 			// session carries the share the chain already committed, so the earlier ones stop
 			// being live here — otherwise a crashed session and its continuation would both
 			// hold the whole cap and the earlier session's length math would starve it.
-			const recorded = snapshot ? this.recordSnapshot(section1.record.scrubId, chain, snapshot, now, SNAPSHOT_FORMAT) : undefined;
+			const recorded = snapshot && {
+				snapshot: this.recordSnapshot(section1.record.scrubId, chain, snapshot.read, now, SNAPSHOT_FORMAT),
+				highest: snapshot.highest
+			};
 			const changed = approvedChange(openR2, chain, {
 				now,
 				live: (session) => sessionIsLive(chain, session, state, now),
@@ -6953,8 +7005,11 @@ export class ScrubService implements ScrubVerbs {
 			this.writeChain(state, scope2.scrub.scrubId, { ...scope2.chain, sessions });
 		});
 		let read: SnapshotRead;
+		let highest: number;
 		try {
 			read = await this.gh.readSnapshot(scope.chain.oldName, scope.chain.oldId);
+			// Read after the snapshot, so that it covers what the snapshot lists.
+			highest = await this.gh.maxIssueNumber(scope.chain.oldName);
 		} catch (err) {
 			const refund = await this.refundBudget(scope, scope.session, "snapshot");
 			throw new ScrubRefusal(`the snapshot read failed (${errMessage(err)}) — nothing was replaced, and ${refund}`, {
@@ -7083,7 +7138,7 @@ export class ScrubService implements ScrubVerbs {
 			);
 			// A chain that was opened without its snapshot is snapshotted once it has one.
 			this.writeChain(state, scope2.scrub.scrubId, {
-				...withSnapshot(scope2.chain, snapshot),
+				...withSnapshot(scope2.chain, snapshot, highest),
 				...(scope2.chain.phase === "open" ? { phase: "snapshotted" as const } : {})
 			});
 		});
@@ -7981,6 +8036,13 @@ export class ScrubService implements ScrubVerbs {
 		);
 		if (looked.unread !== undefined) return this.keep(looked.unread, context);
 		if (looked.waits !== undefined) return refuse(looked.waits);
+		// Started here and judged further down, so that the typed code doesn't age while they run.
+		const early = <T>(read: Promise<T>): Promise<T> => {
+			read.catch(() => undefined); // a failure is reported where the read is awaited
+			return read;
+		};
+		const highestRead = early(github.maxIssueNumber(fullName));
+		const holdingRead = early(github.holdingIssues());
 		// (3) The live issue count: zero, PRs excluded.
 		const issues = await this.readOrRefuse(
 			"the issue count",
@@ -8117,26 +8179,20 @@ export class ScrubService implements ScrubVerbs {
 			}
 		}
 		// The highest number and holding: the last looks ask them again, asked here so that what shows now costs no code.
-		const highest = await this.readOrRefuse(
-			"the repo's highest number",
-			{ scrub: context },
-			() => github.maxIssueNumber(fullName),
-			"repo_delete: ",
-			"code"
-		);
+		const highest = await this.readOrRefuse("the repo's highest number", { scrub: context }, () => highestRead, "repo_delete: ", "code");
 		if (stopOf("highest", "repo_delete")(highest, chain.maxNumber))
-			return refuse(`the repo's highest number grew to ${highest} since the reserve. Nothing was deleted.`);
+			return refuse(`${highestWhy(highest, chain.maxNumber, chain)}. Nothing was deleted.`);
 		const holding = await this.readOrRefuse(
 			"the holding repo's issue count",
 			{ scrub: context },
-			() => github.holdingIssues(),
+			() => holdingRead,
 			"repo_delete: ",
 			"code"
 		);
 		// The records from before the count and after it: one saved or taken off meanwhile doesn't refuse.
 		const recorded = Math.max(this.recordedInHolding(scrub), await this.recordedNow(scrub.scrubId));
 		if (stopOf("extra", "repo_delete")(holding, recorded))
-			return refuse(`${holdingExtraText(holding, recorded, scrub, this.holdingName(), this.now())} Nothing was deleted.`);
+			return refuse(holdingExtraText(holding, recorded, scrub, this.holdingName(), this.now()));
 		// The write slot is taken before the approval is used, so a slow wait can't cost the code.
 		await this.pacer.acquire();
 		// Every check on the saved state, then the approval is used, then the code is checked (one

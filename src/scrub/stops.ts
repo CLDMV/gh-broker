@@ -64,18 +64,31 @@ export function provenanceRefusal(
 	return `${fullName}'s npm ack does not cover ${packagesLeftOut(ack.packages, live).join(", ")} — packages attested after the ack need a new one. ${ackWayOn("a new", haltedAt)}`;
 }
 
-/** The last looks' refusal of the approved repo under another name, or under another owner. */
-export function movedRepoText(approved: string, live: string): string {
-	const [owner = ""] = live.split("/");
-	const [was = ""] = approved.split("/");
-	return otherName(owner, was)
-		? `the repo now belongs to ${owner}: it is ${live}, and the approval names ${approved} — nothing was deleted. The delete has to be reserved again`
-		: `the repo is now called ${live}, and the approval names ${approved} — nothing was deleted. Reserve the delete again under that name`;
+/** The name is under another owner than `name`: the repo was transferred. */
+const otherOwner = (identity: RepoIdentity, name: string): boolean =>
+	otherName(identity.fullName.split("/")[0] ?? "", name.split("/")[0] ?? "");
+
+/** The chain's own repo is under another owner than its recorded name says. Another repo at the name is refused as that, and a
+ * recorded name with no owner as malformed. */
+const movedOwner = (identity: RepoIdentity, chain: Pick<ChainRecord, "oldId" | "oldName">): boolean =>
+	identity.id === chain.oldId && chain.oldName.includes("/") && otherOwner(identity, chain.oldName);
+
+/** The refusal of a repo that answers to `live` where `named` was reserved, renamed or transferred. */
+export function movedRepoText(named: string, live: RepoIdentity): string {
+	const [owner = ""] = live.fullName.split("/");
+	const [was = ""] = named.split("/");
+	return otherOwner(live, named)
+		? `the repo now belongs to ${owner}: it is ${live.fullName}, not ${named}. If it was transferred, transfer it back to ${was}. If the organization was renamed, rename it back. Then reserve the delete again`
+		: `the repo is now called ${live.fullName}, not ${named}. Reserve the delete again under that name`;
 }
+
+/** The refusal of a repo with a higher number than the scrub recorded: the walk would not fill it. */
+export const highestText = (found: number, recorded: number, way: string): string =>
+	`the repo's highest number grew to ${found} since the scrub recorded its highest number, ${recorded}. That is the highest issue, pull request or discussion number${way}`;
 
 /** An issue root recorded for the repo since the delete's approval was asked for was never shown with it. */
 export const ROOT_RECORDED =
-	"root recorded an issue of this repo after this delete was approved — reserve the delete again, which shows the record";
+	"root recorded an issue of this repo after this approval was asked for — reserve the delete again, which shows the record";
 
 /** The refusal for a holding repo with more issues than the scrub recorded (#408): one may be a transfer that finished late. */
 export function holdingExtraText(
@@ -281,7 +294,8 @@ export const STOPS = {
 	moveOpen: row(deleteWaits, "reserve", "repo_delete", "draw", "draw cas", "send save"),
 	issues: row(issuesLeft, "reserve", "repo_delete", "draw", "send"),
 	extra: row(holdingExtra, "reserve", "repo_delete", "draw", "send save"),
-	highest: row(numberGrew, "repo_delete", "send"),
+	highest: row(numberGrew, "reserve", "batch reserve", "repo_delete", "draw", "send"),
+	otherOwner: row(movedOwner, "reserve", "batch reserve"),
 	unshown: row(unshown, "reserve", "batch reserve", "draw"),
 	repoKind: row(refuseRepoKind, "reserve", "batch reserve", "open reserve"),
 	setGrew: row(setRefusal, "batch approve", "repo_delete", "draw", "session_open lock"),
@@ -290,7 +304,7 @@ export const STOPS = {
 	npm: row(provenanceRefusal, "repo_delete", "draw", "send save"),
 	unsaid: row(unsaid, "batch approve", "repo_delete", "draw", "session_open lock"),
 	grantOver: row(grantOver, "draw cas", "send save"),
-	rootRecord: row(rootRecordedSince, "repo_delete lock", "send save"),
+	rootRecord: row(rootRecordedSince, "repo_delete lock", "draw", "draw cas", "send save"),
 	hasChain: row(hasChain, "open reserve", "batch reserve", "batch approve", "session_open lock", "draw", "draw open"),
 	heldElsewhere: row(otherScrubsGrant, "batch reserve", "batch approve", "draw"),
 	keyTaken: row(heldBy, "open reserve", "batch reserve", "batch approve", "session_open lock"),

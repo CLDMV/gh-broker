@@ -349,7 +349,7 @@ describe("the delete after a root record", () => {
 					? h.call({ action: "repo_delete", reservationId, otp: "123456", ...ARGS })
 					: h.call({ action: "batch_draw", grantId: "grant-1", owner: "example-org", repo: "repo", ...ARGS });
 			if (sent) await send;
-			else await expect(send).rejects.toThrow(/root recorded an issue of this repo after this delete was approved/);
+			else await expect(send).rejects.toThrow(/root recorded an issue of this repo after this approval was asked for/);
 			expect(h.github.repoDelete).toHaveBeenCalledTimes(sent ? 1 : 0);
 		}
 	});
