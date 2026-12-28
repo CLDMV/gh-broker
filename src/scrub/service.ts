@@ -115,6 +115,7 @@ import {
 	ackCovers,
 	packagesLeftOut,
 	chainOver,
+	sameChain,
 	recordedNodes,
 	retireWay,
 	recordSecond
@@ -4454,16 +4455,16 @@ export class ScrubService implements ScrubVerbs {
 	 * the same nonce, still unfinished. A chain that was reset or replaced under the same name is
 	 * another chain, and so is one whose recreated repo root started over while the call ran. */
 	private startedChain(state: ScrubState, start: StartScope): { scrub: ScrubRecord; chain: ChainRecord } | undefined {
-		const same = this.sameChain(state, start);
+		const same = this.openChain(state, start);
 		const dropped = start.chain.newId !== null && same?.chain.newId !== start.chain.newId;
 		return dropped ? undefined : same;
 	}
 
 	/** The same chain by its own marks, also when its recreated repo has been started over since the call began. */
-	private sameChain(state: ScrubState, start: StartScope): { scrub: ScrubRecord; chain: ChainRecord } | undefined {
+	private openChain(state: ScrubState, start: StartScope): { scrub: ScrubRecord; chain: ChainRecord } | undefined {
 		const scrub = state.scrubs[start.scrub.scrubId];
-		const chain = scrub && this.findUnfinishedChain(scrub.chains, (c) => c.oldId === start.chain.oldId && c.nonce === start.chain.nonce);
-		return scrub && chain ? { scrub, chain } : undefined;
+		const chain = sameChain(state, start.scrub.scrubId, start.chain);
+		return scrub && chain && !chainOver(chain) ? { scrub, chain } : undefined;
 	}
 
 	/**
@@ -4850,7 +4851,7 @@ export class ScrubService implements ScrubVerbs {
 			const scrubId = start.scrub.scrubId;
 			// Round-6 H2: only the unfinished chain the action started on — a retired chain
 			// sharing its old id must never receive the refund.
-			const live = (unsent ? this.sameChain(state, start) : this.startedChain(state, start))?.chain;
+			const live = (unsent ? this.openChain(state, start) : this.startedChain(state, start))?.chain;
 			const kept = notRefunded(start, live, session);
 			if (kept !== undefined || !live) return kept ?? "";
 			const sessions = live.sessions.map((s) =>

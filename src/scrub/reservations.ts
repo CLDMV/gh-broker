@@ -130,6 +130,11 @@ export function chainOver(chain: ChainRecord): boolean {
 	return chain.phase === "finished" || chain.phase === "aborted";
 }
 
+/** The record of the same chain in `state`: the same scrub, old id and nonce. A later chain of the same repo is another one. */
+export function sameChain(state: ScrubState, scrubId: string, chain: Pick<ChainRecord, "oldId" | "nonce">): ChainRecord | undefined {
+	return state.scrubs[scrubId]?.chains.find((c) => c.oldId === chain.oldId && c.nonce === chain.nonce);
+}
+
 /** End every grant that isn't revoked yet. Expired ones too: with the clock ahead a live one looks expired. */
 export function endGrants(grants: BatchGrantRecord[], revoked: BatchRevocation): BatchGrantRecord[] {
 	return grants.map((g) => (g.revoked === undefined ? { ...g, revoked } : g));
