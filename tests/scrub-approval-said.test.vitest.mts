@@ -461,7 +461,10 @@ describe("a delete", () => {
 
 	it("that has landed is confirmed whatever npm answers now", async () => {
 		const { h, consume } = await single("delete", () => {}, { delete: { attempted: iso(T0), confirmed: null } });
-		identities(h, { [REPO]: undefined });
+		// There at the first look, gone at the crash check's.
+		vi.mocked(h.github.identity)
+			.mockResolvedValueOnce({ id: 11, fullName: REPO, private: true } as never)
+			.mockResolvedValue(undefined);
 		vi.mocked(h.github.ownerRepoList).mockResolvedValue([]);
 		npm(h, true);
 		await consume();
