@@ -133,7 +133,7 @@ describe("an archive's 30 days, with the recorded time ahead of the clock", () =
 
 	it("abort that brings the last issue back", async () => {
 		const movedOut = { "node-1": { originalNumber: 1, resolution: "in-holding" as const } };
-		const h = world({ ...beforeDelete, movedOut }, { identity: vi.fn(async () => ({ id: 11, fullName: REPO })) });
+		const h = world({ ...beforeDelete, movedOut }, { identity: vi.fn(async () => ({ id: 11, fullName: REPO, private: true })) });
 		await h.call(actionArgs({ action: "abort" }));
 		await goesAfter(h, T0 + AHEAD);
 	});
@@ -159,7 +159,7 @@ describe("abort names the day its archive is deleted", () => {
 
 	it("when it brings the last issue back", async () => {
 		const movedOut = { "node-1": { originalNumber: 1, resolution: "in-holding" as const } };
-		await named(world({ ...beforeDelete, movedOut }, { identity: vi.fn(async () => ({ id: 11, fullName: REPO })) }));
+		await named(world({ ...beforeDelete, movedOut }, { identity: vi.fn(async () => ({ id: 11, fullName: REPO, private: true })) }));
 	});
 });
 
