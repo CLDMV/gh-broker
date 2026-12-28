@@ -371,18 +371,17 @@ describe("a chain that abort ends", () => {
 		expect(t.h.manual()).toContain(`issue #33 of ${REPO} (originally #3), reason resolved: the broker has locked it again`);
 	});
 
-	it("locks nothing on a chain halted while the transfer ran", async () => {
-		const t = movingBack("abort", {
-			transferNode: vi.fn(async () => {
-				const state = t.h.readState();
-				state.scrubs["scrub-1"]!.chains[0]!.halt = { at: AT, reason: "halted meanwhile", kind: "foreign" };
-				t.h.store.write(state);
-				return { number: 31, fullName: REPO, nodeId: "node-back" };
-			})
+	it("locks nothing on a chain halted while a refused transfer ran", async () => {
+		const t = movingOut();
+		vi.mocked(t.h.github.transferIssueToHolding).mockImplementation(async () => {
+			const state = t.h.readState();
+			state.scrubs["scrub-1"]!.chains[0]!.halt = { at: AT, reason: "halted meanwhile", kind: "foreign" };
+			t.h.store.write(state);
+			throw Object.assign(new Error("refused"), { status: 422, response: { status: 422 } });
 		});
-		await t.act("abort").catch(() => undefined);
-		expect(t.h.github.transferNode).toHaveBeenCalled();
+		await expect(t.act("issue_transfer_out")).rejects.toThrow(/refused/);
 		expect(t.lock).not.toHaveBeenCalled();
+		expect(t.stored().unlocked).toEqual({ "1": RESOLVED });
 	});
 
 	it("locks nothing in another repo at the name", async () => {
@@ -473,6 +472,11 @@ describe("what is owed", () => {
 		expect(lockDue(numbered.chain, 1)).toEqual({ repo: REPO, number: 31, reason: "resolved" });
 		expect(owing(numbered.chain, 31, undefined).unlocked).toEqual({ "31": RESOLVED });
 		expect(owing(numbered.chain, 31, { reason: "spam" }).unlocked).toEqual({ "31": { reason: "spam" } });
+	});
+
+	it("forgets the reason put back once the issue is read as unlocked", () => {
+		const locks = { "1": RESOLVED, "2": RESOLVED };
+		expect(owing(chain({ locks }), 1, undefined).locks).toEqual({ "2": RESOLVED });
 	});
 
 	it("gets no number where it can't be told which is which", () => {
