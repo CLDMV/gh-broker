@@ -235,7 +235,7 @@ function unusableState(
 function unsavedWords(message: string, did: string, warn: string): string {
 	const said = !did || message.includes("result was not saved");
 	const words = said ? message : `${did}${message.includes("is not recorded") ? "" : " — this is not recorded"}: ${message}`;
-	return warn ? `${words.replace(/\.$/, "")}. ${warn}` : words;
+	return warn ? `${sentence(words)} ${warn}` : words;
 }
 
 const refundUnsaved = (why: string): string => `the refund could not be saved (${why}), so the op stays counted`;
