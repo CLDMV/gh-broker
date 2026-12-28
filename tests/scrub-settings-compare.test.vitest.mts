@@ -19,6 +19,7 @@ import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from "vites
 import { T0, chainFixture, cleanHarnessDirs, harness, iso } from "./scrub-batch-harness.mts";
 import { scrubGithub } from "../src/scrub/github.ts";
 import { writeScrubFile } from "../src/cli/scrub.ts";
+import { Pacer } from "../src/scrub/pacer.ts";
 
 vi.mock("../src/core/verbs/scrub/snapshot.ts", async (original) => ({
 	...(await original<Record<string, unknown>>()),
@@ -81,7 +82,6 @@ function edit(h: Setup, change: (state: ReturnType<Setup["readState"]>) => void)
 }
 const saved = (state: ReturnType<Setup["readState"]>) => state.scrubs!["scrub-1"]!.chains[0]!.snapshot!;
 const forget = (h: Setup) => edit(h, (state) => delete saved(state).settings);
-const retake = (h: Setup) => edit(h, (state) => (saved(state).takenAt = iso(T0 + 1000)));
 
 beforeEach(() => {
 	vi.spyOn(console, "log").mockImplementation(() => {});
@@ -91,6 +91,15 @@ afterEach(() => {
 	vi.restoreAllMocks();
 });
 afterAll(cleanHarnessDirs);
+
+/** A session with a snapshot to spend. */
+const SESSION = {
+	openedAt: iso(T0),
+	expiresAt: iso(T0 + 4_965_000),
+	declared: { snapshot: 2 },
+	remaining: { snapshot: 2 },
+	globalShare: 500
+};
 
 describe("the settings are saved with the snapshot", () => {
 	it("the full snapshot read carries them, the branches and tags among them", async () => {
@@ -107,17 +116,10 @@ describe("the settings are saved with the snapshot", () => {
 	});
 
 	it("a retake replaces them", async () => {
-		const session = {
-			openedAt: iso(T0),
-			expiresAt: iso(T0 + 4_965_000),
-			declared: { snapshot: 2 },
-			remaining: { snapshot: 2 },
-			globalShare: 500
-		};
-		const h = setup(settings(), { sessions: [session] });
+		const h = setup(settings(), { sessions: [SESSION] });
 		const retaken = settings({ "repo.topics": { value: { topics: ["three"] } } });
 		(h.github.readSnapshot as ReturnType<typeof vi.fn>).mockResolvedValue({ ...snapshot(retaken) });
-		await h.call({ action: "settings_snapshot", ...who });
+		expect(await h.call({ action: "settings_snapshot", ...who })).not.toHaveProperty("approval");
 		expect(h.readState().scrubs!["scrub-1"]!.chains[0]!.snapshot!.settings).toEqual(retaken);
 	});
 
@@ -149,12 +151,12 @@ describe("the delete's reserve", () => {
 		await expect(reserve(h)).rejects.toThrow(/Topics.*A delete was already sent.*retire the chain/);
 	});
 
-	it("keeps an unchanged repo, in any order of lists and keys, and remembers which snapshot was shown", async () => {
+	it("keeps an unchanged repo, in any order of lists and keys", async () => {
 		const h = setup();
 		h.live.now = settings({ "repo.topics": { value: { topics: ["two", "one"] } } });
 		await reserve(h);
 		expect(h.read).toHaveBeenLastCalledWith("example-org/repo");
-		expect(h.readState().reservation).toMatchObject({ takenAt: iso(T0) });
+		expect(h.readState().reservation).not.toBeNull();
 		expect(JSON.stringify(h.readState().reservation)).not.toContain("ssh-first-value");
 	});
 
@@ -177,13 +179,11 @@ describe("the delete's reserve", () => {
 		["a changed value of the same item", "people.deploy-keys", "Deploy key", { value: [{ ...KEY, read_only: false }] }],
 		["a second equal item", "people.deploy-keys", "Deploy key", { value: [KEY, KEY] }],
 		["a new branch", "code.refs", "Branches, tags and commits", { value: ["refs/heads/main", "refs/heads/next"] }]
-	])("refuses %s, naming the setting and how many items", async (_what, id, label, now) => {
+	])("refuses %s, naming the setting", async (_what, id, label, now) => {
 		const h = setup();
 		h.live.now = settings({ [id]: now });
 		await expect(reserve(h)).rejects.toMatchObject({
-			message: expect.stringContaining(
-				`these settings changed since the snapshot: ${label} (1 item came or changed). Run settings_snapshot again yourself`
-			)
+			message: expect.stringContaining(`these settings changed since the snapshot: ${label}. Run settings_snapshot again yourself`)
 		});
 		expect(h.readState().reservation).toBeNull();
 	});
@@ -199,7 +199,7 @@ describe("the delete's reserve", () => {
 	it("refuses an item that is gone", async () => {
 		const h = setup();
 		h.live.now = settings({ "people.deploy-keys": { value: [] } });
-		await expect(reserve(h)).rejects.toThrow(/Deploy key \(1 item gone\)/);
+		await expect(reserve(h)).rejects.toThrow(/changed since the snapshot: Deploy key\./);
 	});
 
 	it.each([
@@ -209,8 +209,8 @@ describe("the delete's reserve", () => {
 			"a policy GitHub doesn't say and one it does",
 			"repo.pulls-policy",
 			"Who may open pull requests and issues",
-			{ value: { issues: null } },
-			{ value: { issues: "ALL" } }
+			{ value: { pulls: "all" } },
+			{ value: { pulls: "all", issues: "ALL" } }
 		]
 	])("tells %s apart", async (_what, id, label, before, after) => {
 		const h = setup(settings({ [id]: before }));
@@ -219,7 +219,7 @@ describe("the delete's reserve", () => {
 	});
 
 	it("goes on over a field GitHub may leave without a value", async () => {
-		const h = setup(settings({ "repo.pulls-policy": { value: { issues: null } } }));
+		const h = setup(settings({ "repo.pulls-policy": { value: { pulls: "all" } } }));
 		await reserve(h);
 		expect(h.read).toHaveBeenCalledWith("example-org/repo");
 		expect(h.readState().reservation).not.toBeNull();
@@ -227,6 +227,7 @@ describe("the delete's reserve", () => {
 
 	it.each([
 		["an answer of nothing", "repo.sponsor", "Sponsor button", {}],
+		["no pull request policy in the repo's answer", "repo.pulls-policy", "Who may open pull requests and issues", { issues: "ALL" }],
 		["no topics in the repo's answer", "repo.topics", "Topics", { more: 1 }],
 		["no word on forking in the repo's answer", "repo.forking", "Whether forking is allowed", { more: 1 }]
 	])("doesn't take %s for read", async (_what, id, label, value) => {
@@ -257,20 +258,6 @@ describe("the delete's reserve", () => {
 		await expect(batch(h)).rejects.toThrow(/item 1: .*these settings changed since the snapshot: Topics/);
 		expect(h.read.mock.calls).toEqual([["example-org/repo"]]);
 	});
-
-	it("of a batch remembers which snapshot was shown", async () => {
-		const h = setup();
-		await approvedBatch(h);
-		expect(h.readState().grants[0]!.items[0]).toMatchObject({ takenAt: iso(T0) });
-	});
-
-	it("of a batch refuses before the code over a snapshot taken again", async () => {
-		const h = setup();
-		await batch(h);
-		retake(h);
-		await expect(spend(h, "batch_approve")).rejects.toThrow(/the settings snapshot was taken again since the approval — reserve again/);
-		expect(h.readState().grants).toEqual([]);
-	});
 });
 
 describe("the delete's code", () => {
@@ -287,8 +274,8 @@ describe("the delete's code", () => {
 	});
 
 	it.each([
-		["something new", added, "Deploy key (1 item came or changed)"],
-		["something gone", less, "Deploy key (1 item gone)"]
+		["something new", added, "Deploy key"],
+		["something gone", less, "Deploy key"]
 	])("ends the approval over %s, before anything is deleted", async (_what, now, named) => {
 		const h = setup();
 		await reserve(h);
@@ -307,32 +294,24 @@ describe("the delete's code", () => {
 		expect(deletes(h)).not.toHaveBeenCalled();
 	});
 
-	it.each([
-		["a snapshot without saved settings", forget, /has no saved settings/],
-		["a snapshot taken again since the approval", retake, /the settings snapshot was taken again since the approval — reserve again/],
-		[
-			"an approval that doesn't say which snapshot it saw",
-			(h: Setup) => edit(h, (state) => delete state.reservation!.takenAt),
-			/the approval doesn't say which settings snapshot it was made with — reserve again/
-		]
-	])("refuses %s", async (_what, change, message) => {
+	it("refuses a snapshot without saved settings", async () => {
 		const h = setup();
 		await reserve(h);
-		change(h);
-		await expect(spend(h, "repo_delete")).rejects.toThrow(message);
+		forget(h);
+		await expect(spend(h, "repo_delete")).rejects.toThrow(/has no saved settings/);
 		expect(deletes(h)).not.toHaveBeenCalled();
 	});
 });
 
 describe("the batch draw", () => {
 	it.each([
-		["something new", { "code.refs": { value: ["refs/heads/main", "refs/heads/next"] } }, "came or changed"],
-		["something gone", { "code.refs": { value: [] } }, "gone"]
-	])("drops the item over %s, without a halt", async (_what, now, happened) => {
+		["something new", { "code.refs": { value: ["refs/heads/main", "refs/heads/next"] } }],
+		["something gone", { "code.refs": { value: [] } }]
+	])("drops the item over %s, without a halt", async (_what, now) => {
 		const h = setup();
 		await approvedBatch(h);
 		h.live.now = settings(now);
-		await expect(draw(h)).rejects.toThrow(`Branches, tags and commits (1 item ${happened})`);
+		await expect(draw(h)).rejects.toThrow("changed since the snapshot: Branches, tags and commits.");
 		expect(h.readState().grants[0]!.items[0]!.status).toBe("dropped");
 		expect(h.readState().scrubs!["scrub-1"]!.chains[0]!.halt).toBeNull();
 		expect(deletes(h)).not.toHaveBeenCalled();
@@ -356,20 +335,57 @@ describe("the batch draw", () => {
 		expect(deletes(h)).not.toHaveBeenCalled();
 	});
 
-	it.each([
-		["a snapshot without saved settings", forget, /has no saved settings/],
-		["a snapshot taken again since the approval", retake, /the settings snapshot was taken again since the approval — reserve again/],
-		[
-			"an item that doesn't say which snapshot it saw",
-			(h: Setup) => edit(h, (state) => delete state.grants[0]!.items[0]!.takenAt),
-			/the approval doesn't say which settings snapshot it was made with — reserve again/
-		]
-	])("drops the item of %s", async (_what, change, message) => {
+	it("drops the item of a snapshot without saved settings", async () => {
 		const h = setup();
 		await approvedBatch(h);
-		change(h);
-		await expect(draw(h)).rejects.toThrow(message);
+		forget(h);
+		await expect(draw(h)).rejects.toThrow(/has no saved settings/);
 		expect(h.readState().grants[0]!.items[0]!.status).toBe("dropped");
+		expect(deletes(h)).not.toHaveBeenCalled();
+	});
+});
+
+describe("a new snapshot ends the approvals made with the old one", () => {
+	const why = "the settings were read again after this approval; reserve the delete again";
+	const open = () => setup(settings(), { sessions: [SESSION] });
+	const retake = (h: Setup) => {
+		vi.mocked(h.github.readSnapshot).mockResolvedValue(snapshot(h.live.now) as never);
+		return h.call({ action: "settings_snapshot", ...who });
+	};
+	const statuses = (h: Setup) => h.readState().grants[0]!.items.map((item) => [item.status, item.reason]);
+
+	it("a single delete's reservation, and says so", async () => {
+		const h = open();
+		await reserve(h);
+		expect(await retake(h)).toMatchObject({ approval: why });
+		expect(h.readState().reservation).toBeNull();
+	});
+
+	it("a batch reservation that waits for its code", async () => {
+		const h = open();
+		await batch(h);
+		await retake(h);
+		expect(h.readState().reservation).toBeNull();
+	});
+
+	it("a grant's item, and leaves another repo's alone", async () => {
+		const clean = { oldId: 12, oldName: "example-org/clean", nonce: "nonce-2", snapshot: snapshot(settings()), sessions: [] };
+		const h = harness({ chains: [chainFixture({ snapshot: snapshot(settings()), sessions: [SESSION] }), chainFixture(clean)] });
+		h.github.readSettings = vi.fn(async () => settings());
+		vi.mocked(h.github.identity).mockImplementation(async (name: string) => ({ id: name.endsWith("/clean") ? 12 : 11, fullName: name }));
+		const items = ["repo", "clean"].map((repo) => ({ owner: "example-org", repo }));
+		await h.call({ action: "reserve", kind: "batch", step: "delete", scrubId: "scrub-1", items, ...who });
+		await h.call({ action: "batch_approve", reservationId: h.readState().reservation!.id, otp: "123456", ...who });
+		await h.call({ action: "settings_snapshot", ...who });
+		expect(h.readState().grants[0]!.items.map((item) => item.status)).toEqual(["dropped", "ready"]);
+	});
+
+	it("an item whose draw waits for the write slot", async () => {
+		const h = open();
+		await approvedBatch(h);
+		vi.spyOn(Pacer.prototype, "acquire").mockImplementationOnce(async () => void (await retake(h)));
+		await expect(draw(h)).rejects.toThrow("changed while this call ran");
+		expect(statuses(h)).toEqual([["dropped", why]]);
 		expect(deletes(h)).not.toHaveBeenCalled();
 	});
 });
