@@ -22,6 +22,10 @@ import { chainFixture, cleanHarnessDirs, harness, iso, READ_SET, T0 } from "./sc
 import { NO_SETTINGS } from "./helpers/scrub-settings.mts";
 import { scrubCommand, writeScrubFile } from "../src/cli/scrub.ts";
 import { archiveNotice, readScrubFile } from "../src/scrub/store.ts";
+import { settingsStop } from "../src/scrub/stops.ts";
+import { INVENTORY } from "../src/scrub/inventory.ts";
+import { READ_SETTINGS, settingReads } from "../src/core/verbs/scrub/settings.ts";
+import { answers, AT } from "./helpers/scrub-settings.mts";
 
 afterAll(cleanHarnessDirs);
 
@@ -33,7 +37,7 @@ const FORKING = "repo.forking";
 const ARGS = { session: "sess-1", scrubToken: "tok-1" };
 const ASKED = { approved: iso(T0), asked: iso(T0 - 60_000), at: iso(T0 - 59_000) };
 const UNASKED = { approved: iso(T0) };
-const CHANGED = "Changed when the repo became private (read ";
+const CHANGED = "Different since the repo became private (read ";
 const UNREAD_YET = "what the switch to private changed in the settings hasn't been read yet";
 const MADE = "The scrub made this repo private on ";
 const UNCONFIRMED = "GitHub never confirmed it.";
@@ -354,13 +358,20 @@ describe("where nothing could be taken over", () => {
 	const chain = (environments: unknown[]) =>
 		moved({
 			private: none,
+			phase: "moved-out",
 			snapshot: snapshot({ ...PRIVATE, [PAGES]: unsure }, { kinds: { environments }, switched: { at: iso(T0), settings: {} } })
 		});
 
 	it("names the environments in the delete's approval and in settings_diff when none is listed", async () => {
 		const t = world([chain([])]);
 		const reserved = await shown(t.reserve());
-		const diffed = await shown(t.act("settings_diff"));
+		const restored = world([{ ...chain([]), phase: "restored", newId: 11 }]);
+		Object.assign(restored.h.github, {
+			listRulesets: async () => [],
+			defaultBranch: async () => "main",
+			branchProtection: async () => null
+		});
+		const diffed = await shown(restored.act("settings_diff"));
 		for (const text of [reserved, diffed]) {
 			expect(text).toContain(NEVER);
 			expect(text).toContain("Environment");
@@ -370,7 +381,121 @@ describe("where nothing could be taken over", () => {
 	it("leaves out an environment that is listed", async () => {
 		const t = world([chain([{ name: "prod" }])]);
 		const text = await shown(t.reserve());
-		expect(text).toContain(`${NEVER}Pages`);
+		expect(text).toContain("Pages");
 		expect(text).not.toContain("Environment");
+	});
+});
+
+describe("what a later reading saves and says", () => {
+	const PUB = { kinds: { meta: { private: false } } };
+	const PRIV = { kinds: { meta: { private: true } } };
+	const unread = { ...PUBLIC, [PAGES]: { unread: { why: "forbidden", text: "no" }, needs: "Pages" } };
+	const { [PAGES]: _pages, ...others } = SWITCHED.settings;
+	const hiddenPages = () => moved({ snapshot: snapshot(unread, { switched: { at: iso(T0), settings: others } }) });
+	const other = { ...PRIVATE, [PAGES]: site("other.example.com") };
+
+	it("goes on over a row unread before and empty now, and lists it", async () => {
+		const t = world([hiddenPages()]);
+		expect(await shown(t.reserve())).toContain("Never read, and gone after the delete if there was any: Pages");
+		const id = t.h.readState().reservation!.id;
+		expect(await refusal(t.act("repo_delete", { reservationId: id, otp: "123456" }))).not.toContain("changed since");
+	});
+
+	it.each([
+		["a row unread before that holds something now", hiddenPages, ""],
+		["a change after the switch", () => moved(), "now other.example.com"]
+	])("goes on after one retake over %s", async (_name, chain, printed) => {
+		const t = world([chain()]);
+		t.readSettings.mockResolvedValue(other);
+		expect(await refusal(t.reserve())).toContain("changed since");
+		t.readSnapshot.mockResolvedValue(snapshot(other, PRIV));
+		await t.act("settings_snapshot");
+		const text = await shown(t.reserve());
+		expect(text).not.toContain("refused:");
+		expect(text).toContain(printed);
+	});
+
+	it("compares as usual while the repo is public", async () => {
+		const t = world([moved({ snapshot: snapshot() })], { private: false });
+		t.readSettings.mockResolvedValue(PUBLIC);
+		expect(await shown(t.reserve())).not.toContain("refused:");
+	});
+
+	it("names a further session after a sent delete, and its opening reads", async () => {
+		const sent = moved({
+			private: { asked: ASKED.asked, at: ASKED.at },
+			snapshot: snapshot(),
+			delete: { attempted: iso(T0), confirmed: null },
+			sessions: [{ ...session, closedAt: iso(T0) }]
+		});
+		expect(settingsStop(sent as never, PRIVATE as never, [], "reserve", true)?.text).toContain("Reserve a further session");
+		const t = world([sent]);
+		await t.open({ continuation: true });
+		expect(t.chain().snapshot.switched).toBeDefined();
+	});
+
+	it.each<[string, Record<string, unknown>]>([
+		["single", {}],
+		["batch", { kind: "batch", step: "delete", scrubId: "scrub-1", items: [{ owner: "example-org", repo: "repo" }] }]
+	])("ends a %s approval given in public when the reading is saved", async (_name, args) => {
+		const t = world([moved({ private: UNASKED, snapshot: snapshot(PUBLIC, PUB) })], { private: false });
+		t.readSettings.mockResolvedValue(PUBLIC);
+		await (args.kind ? t.act("reserve", args) : t.reserve());
+		t.live.private = true;
+		t.readSettings.mockResolvedValue(PRIVATE);
+		t.allIssues.mockResolvedValue({ count: 2, lowest: 4 });
+		await refusal(t.act("issue_transfer_out"));
+		expect(t.chain().snapshot.switched).toBeDefined();
+		expect(t.h.readState().reservation).toBeNull();
+	});
+
+	it("names an environment added after the switch, and keeps the saved ones", async () => {
+		const kinds = { meta: { private: false }, environments: [{ name: "prod" }] };
+		const t = world([moved({ snapshot: snapshot(PUBLIC, { switched: SWITCHED, kinds }) })]);
+		t.readSnapshot.mockResolvedValue(snapshot(PRIVATE, { kinds: { meta: { private: true }, environments: [{ name: "staging" }] } }));
+		expect(await shown(t.act("settings_snapshot"))).toContain("staging (not in the saved ones)");
+		expect(t.chain().snapshot.kinds.environments).toEqual([{ name: "prod" }]);
+	});
+
+	it("keeps the first public answers through a retake, a switch, a retake and a second switch", async () => {
+		const t = world([early({ private: { approved: iso(T0) } })], { private: false });
+		t.allIssues.mockResolvedValue({ count: 2, lowest: 4 });
+		const first = () => expect(t.chain().snapshot.settings[PAGES]).toEqual(PUBLIC[PAGES]);
+		t.readSnapshot.mockResolvedValue(snapshot(PUBLIC, PUB));
+		await t.act("settings_snapshot");
+		await refusal(t.act("issue_transfer_out"));
+		first();
+		t.readSnapshot.mockResolvedValue(snapshot(PRIVATE, PRIV));
+		await t.act("settings_snapshot");
+		first();
+		t.live.private = false;
+		t.h.clock.t += 120_000;
+		await refusal(t.act("issue_transfer_out"));
+		first();
+		expect(t.makePrivate).toHaveBeenCalledTimes(2);
+	});
+
+	it("carries the number of advisories to a second scrub", async () => {
+		const t = world([left({ destructionSet: READ_SET({ securityAdvisories: 2 }) })]);
+		t.readSnapshot.mockResolvedValue(snapshot(PRIVATE, PRIV));
+		await t.open();
+		edit(t.h, (state) => Object.assign(state.scrubs["scrub-1"].chains.at(-1), { phase: "moved-out" }));
+		expect(await shown(t.reserve())).toContain("The repo had 2 security advisories");
+	});
+
+	it("marks every row whose read lists environments as the environments are marked", async () => {
+		const listing: string[] = [];
+		for (const [id, entry] of Object.entries(READ_SETTINGS)) {
+			const table = answers();
+			const request = async (route: string, params: Record<string, unknown>) => {
+				if (route.includes("/environments") || String(params.query).includes("pinnedEnvironments")) listing.push(id);
+				const key = String(params.query).includes("pinnedEnvironments") ? "pins" : route;
+				return { status: 200, headers: {}, ...(table[key] as { data: unknown }) };
+			};
+			await Promise.resolve(entry.read(AT, settingReads({ request } as never, AT))).catch(() => undefined);
+		}
+		expect(listing).toEqual(expect.arrayContaining(["rules.environment-apps", "rules.environment-pins"]));
+		const mark = (id: string) => INVENTORY.find((row) => row.id === id)?.repo;
+		for (const id of listing) expect([id, mark(id)]).toEqual([id, mark("rules.environments")]);
 	});
 });
