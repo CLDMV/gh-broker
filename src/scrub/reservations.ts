@@ -194,7 +194,13 @@ export function owing(chain: ChainRecord, number: number, seen: IssueLock | unde
 	const debts = { ...chain.unlocked };
 	const earlier = Object.keys(debts).find((key) => debts[key]?.number === number);
 	const owed = seen ?? debts[String(number)] ?? (earlier === undefined ? undefined : debts[earlier]);
-	if (!owed) return chain;
+	if (!owed) {
+		// Read as unlocked with nothing owed: what was put back before is no longer the newest word.
+		if (chain.locks?.[String(number)] === undefined) return chain;
+		const locks = { ...chain.locks };
+		delete locks[String(number)];
+		return { ...chain, locks };
+	}
 	if (earlier !== undefined) delete debts[earlier];
 	debts[String(number)] = { reason: owed.reason };
 	return { ...chain, unlocked: debts };
