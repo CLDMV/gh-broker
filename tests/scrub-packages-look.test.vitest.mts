@@ -49,7 +49,8 @@ const lookOf = (h: ReturnType<typeof harness>, call = 0): unknown => (h.github.d
 describe("what a reserve asks the packages reader for (#390)", () => {
 	it("a delete reserve looks up the names recorded at the open", async () => {
 		const h = harness({ chains: [openedChain()] });
-		await h.call({ ...RESERVE, kind: "delete", owner: "example-org", repo: "repo" });
+		// Unlike the others, a delete's reserve finds its scrub by the repo.
+		await h.call({ action: "reserve", session: "sess-1", scrubToken: "tok-1", kind: "delete", owner: "example-org", repo: "repo" });
 		expect(lookOf(h)).toMatchObject({ repos: 1, files: true, names: RECORDED });
 	});
 
