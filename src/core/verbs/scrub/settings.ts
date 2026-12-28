@@ -71,59 +71,68 @@ const LADDER: ReadonlyMap<string, string> = new Map<string, string>([
 	["admin", "admin"]
 ]);
 
-/** A list's names and grants, without ids or order. What isn't a list is compared as it is. */
-function sameRows(name: string, grant: string): Setting["same"] {
+type Row = Record<string, unknown>;
+
+/**
+ * An entry whose value is a list of rows. An item's name is taken from `name` and its right from `right`, here only:
+ * the comparison and the writing can't answer either differently.
+ */
+function listEntry(
+	kind: string,
+	name: string,
+	right: (row: Row) => unknown,
+	read: (at: { owner: string; repo: string }, reads: Reads) => Promise<Row[]>,
+	write: (at: { fullName: string }, rows: Array<{ item: string; right: string }>) => Write[]
+) {
+	const named = (saved: unknown) =>
+		snapshotRows(kind, saved, name).map((row) => ({ item: String(row[name]), right: String(right(row) ?? "") }));
+	// Names and rights, without ids or order. What isn't a list is compared as it is.
 	const form = (value: unknown): string =>
 		JSON.stringify(
 			Array.isArray(value)
 				? recordsOf(value)
-						.map((row) => ({ [name]: row[name] ?? null, [grant]: row[grant] ?? null }))
-						.sort((a, b) => String(a[name] ?? "").localeCompare(String(b[name] ?? "")))
+						.map((row) => ({ name: row[name] ?? null, right: right(row) ?? null }))
+						.sort((a, b) => String(a.name ?? "").localeCompare(String(b.name ?? "")))
 				: value
 		);
-	return (saved, now) => form(saved) === form(now);
+	return {
+		read,
+		items: (saved: unknown) => named(saved).map(({ item }) => item),
+		same: (saved: unknown, now: unknown) => form(saved) === form(now),
+		write: (at: { fullName: string }, saved: unknown) => write(at, named(saved))
+	} satisfies Setting;
 }
 
-const namesOf =
-	(kind: string, name: string): Setting["items"] =>
-	(saved) =>
-		snapshotRows(kind, saved, name).map((row) => String(row[name]));
-
-const collaborators = {
-	read: async ({ owner, repo }, reads) =>
+const collaborators = listEntry(
+	"collaborators",
+	"login",
+	(row) => row.role_name,
+	async ({ owner, repo }, reads) =>
 		(await reads.list("GET /repos/{owner}/{repo}/collaborators", { owner, repo, affiliation: "direct" }, { id: (row) => row.login })).rows,
-	items: namesOf("collaborators", "login"),
-	same: sameRows("login", "role_name"),
-	write: ({ fullName }, saved) =>
-		snapshotRows("collaborators", saved).flatMap((row): Write[] => {
-			const login = String(row.login ?? "");
-			if (!login) return [];
+	({ fullName }, rows) =>
+		rows.map(({ item, right }) => {
 			// A custom repository role passes through as the permission itself; a missing one is never defaulted.
-			const role = String(row.role_name ?? "");
-			const permission = LADDER.get(role) ?? (role || undefined);
-			if (!permission) return [{ item: login, refused: "missing role_name" }];
-			return [{ item: login, send: (gh) => gh.addCollaborator(fullName, login, permission) }];
+			const permission = LADDER.get(right) ?? (right || undefined);
+			if (!permission) return { item, refused: "missing role_name" };
+			return { item, send: (gh) => gh.addCollaborator(fullName, item, permission) };
 		})
-} satisfies Setting;
+);
 
-const teams = {
-	read: async ({ owner, repo }, reads) =>
-		(await reads.list("GET /repos/{owner}/{repo}/teams", { owner, repo }, { id: (row) => row.slug })).rows,
-	items: namesOf("teams", "slug"),
-	same: sameRows("slug", "permission"),
-	write: ({ fullName }, saved) => {
+const teams = listEntry(
+	"teams",
+	"slug",
+	(row) => row.permission ?? row.role_name,
+	async ({ owner, repo }, reads) => (await reads.list("GET /repos/{owner}/{repo}/teams", { owner, repo }, { id: (row) => row.slug })).rows,
+	({ fullName }, rows) => {
 		const [owner, repo] = fullName.split("/");
 		if (!owner || !repo) return [{ item: "teams", refused: "the chain's name is not owner/repo" }];
-		return snapshotRows("teams", saved).flatMap((row): Write[] => {
-			const slug = String(row.slug ?? "");
-			if (!slug) return [];
-			const given = String(row.permission ?? row.role_name ?? "");
-			const permission = LADDER.get(given);
-			if (!permission) return [{ item: slug, refused: `unknown permission "${given}"` }];
-			return [{ item: slug, send: (gh) => gh.addTeam(owner, slug, owner, repo, permission) }];
+		return rows.map(({ item, right }) => {
+			const permission = LADDER.get(right);
+			if (!permission) return { item, refused: `unknown permission "${right}"` };
+			return { item, send: (gh) => gh.addTeam(owner, item, owner, repo, permission) };
 		});
 	}
-} satisfies Setting;
+);
 
 /** By snapshot kind. */
 export const SETTINGS = { collaborators, teams } satisfies Record<string, Setting>;
