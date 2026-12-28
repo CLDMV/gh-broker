@@ -37,6 +37,7 @@
 import { environmentProblem } from "../core/verbs/scrub/snapshot.ts";
 import { createHmac, randomBytes, timingSafeEqual } from "node:crypto";
 import { audit } from "../audit.ts";
+import { ownWrite, type OwnWrite } from "./own-write.ts";
 import { OtpRefusal, type Caller, type OtpAudit } from "../types.ts";
 import type { ScrubAudit, ScrubCallOutcome, ScrubVerbs } from "../router-core.ts";
 import type { ScrubDispatchEntry } from "../core/types.ts";
@@ -760,7 +761,8 @@ export class ScrubService implements ScrubVerbs {
 		this.holdingRepoName = options.holdingRepo;
 		this.createTimeoutMs = options.createTimeoutMs ?? 10_000;
 		this.dispatchEntries = options.dispatch ?? [];
-		this.markers = new MarkerKeeper({ store, github: () => this.github, pacer: this.pacer, now: this.now });
+		const holding = (): string | undefined => this.holdingRepoName;
+		this.markers = new MarkerKeeper({ store, github: () => this.github, pacer: this.pacer, now: this.now, holding });
 	}
 
 	/** Starts the marker's own checks: one now, then every minute. Call once the repo ids are settled. */
@@ -1095,7 +1097,8 @@ export class ScrubService implements ScrubVerbs {
 				const now = read.ok ? this.startedChain(read.state, { scrub, chain }) : undefined;
 				return !gaveUp.signal.aborted && now !== undefined && actionsSwitch(now.chain) === actionsSwitch(chain);
 			};
-			const off = givenUp.run(gaveUp.signal, () => this.actionsOffById(chain, still));
+			const row = { action: context.action, what: "switch Actions off", scrubId: scrub.scrubId, chain: chain.oldName };
+			const off = givenUp.run(gaveUp.signal, () => this.actionsOffById(chain, still, row));
 			const ended = await Promise.race([off.catch((err) => errStatus(err) ?? 0), limit]);
 			if (ended === "stale") return;
 			await this.store.run(() => {
@@ -1124,7 +1127,11 @@ export class ScrubService implements ScrubVerbs {
 
 	/** Switches Actions off on the chain's own new repo, found by its id; a name that leads to another id is never
 	 * written to. Returns how it ended: "off", "gone", "stale" (no longer to be written), or the failing status. */
-	private async actionsOffById(chain: ChainRecord, still: () => boolean): Promise<"off" | "gone" | "stale" | number> {
+	private async actionsOffById(
+		chain: ChainRecord,
+		still: () => boolean,
+		row: Omit<OwnWrite, "repo">
+	): Promise<"off" | "gone" | "stale" | number> {
 		if (chain.newId === null) return "gone";
 		const at = await this.gh.identity(chain.oldName);
 		let name = at?.id === chain.newId ? at.fullName : undefined;
@@ -1137,7 +1144,8 @@ export class ScrubService implements ScrubVerbs {
 			if (name === undefined) return 0;
 		}
 		const failed: RestoreFailure[] = [];
-		if (await this.switchActionsOff(chain, failed, name, still)) return "off";
+		const logged = (send: () => Promise<void>): Promise<void> => ownWrite({ ...row, repo: name }, send);
+		if (await this.switchActionsOff(chain, failed, name, still, logged)) return "off";
 		const [refused] = failed;
 		if (refused === undefined) return "stale";
 		// Refused, but someone may have switched it off by hand.
@@ -8253,14 +8261,20 @@ export class ScrubService implements ScrubVerbs {
 	}
 
 	/** Switches Actions off again; a failure to is recorded as `actions:off`. */
-	private async switchActionsOff(chain: ChainRecord, failed: RestoreFailure[], at = chain.oldName, still = () => true): Promise<boolean> {
+	private async switchActionsOff(
+		chain: ChainRecord,
+		failed: RestoreFailure[],
+		at = chain.oldName,
+		still = () => true,
+		logged = (send: () => Promise<void>): Promise<void> => send()
+	): Promise<boolean> {
 		const permissions = asRecord(asRecord(chain.snapshot?.kinds.actions)?.permissions);
 		const pinned = permissions?.sha_pinning_required === true;
 		try {
 			await this.pacer.acquire();
 			// Asked last, with nothing awaited before the write.
 			if (!still()) return false;
-			await this.gh.setActionsPermissions(at, { enabled: false, ...(pinned ? { sha_pinning_required: true } : {}) });
+			await logged(() => this.gh.setActionsPermissions(at, { enabled: false, ...(pinned ? { sha_pinning_required: true } : {}) }));
 			return true;
 		} catch (err) {
 			failed.push({ item: "actions:off", status: errStatus(err) ?? 0 });
