@@ -1342,14 +1342,14 @@ describe("the sections no holder above waits before (#440)", () => {
 			"a rebuild that had landed",
 			{
 				state: on(recreated({ movedOut: inHolding })),
-				at: "issueAt#2",
+				at: "issueAt#1",
 				args: { action: "issue_rebuild", original_number: 1, title: "t", body: "b" }
 			},
 			(h) => answers(h, "issueAt", landedIssue("new-node", "rebuild"))
 		],
 		[
 			"a placeholder that had landed",
-			{ state: on(recreated()), at: "issueAt#2", args: { action: "placeholder_create" } },
+			{ state: on(recreated()), at: "issueAt#1", args: { action: "placeholder_create" } },
 			(h) => answers(h, "issueAt", landedIssue("new-node", "placeholder"))
 		],
 		[
