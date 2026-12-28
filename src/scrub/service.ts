@@ -7254,9 +7254,9 @@ export class ScrubService implements ScrubVerbs {
 	): Promise<ChainPhase> {
 		// A switch on that failed may still have landed, so a try counts, whatever it answered.
 		let tried = Boolean(applied.actions?.length || failed.actions?.length);
-		const save = (words: string) =>
+		const save = (warn = "") =>
 			this.savingAnswer(
-				words,
+				did,
 				(state): ChainPhase | undefined => {
 					const scope2 = this.resolveSentScope(state, "settings_restore", scope);
 					if (tried && actionsWaived(scope2.chain)) return undefined;
@@ -7264,16 +7264,17 @@ export class ScrubService implements ScrubVerbs {
 						this.manualLine(scope.scrub.scrubId, scope.chain.oldName, line)
 					).phase;
 				},
-				{ read }
+				{ read, warn }
 			);
-		const phase = await save(did);
+		const phase = await save();
 		if (phase !== undefined) return phase;
 		const switched = await this.switchActionsOff(scope.chain, (failed.actions ??= []));
 		if (switched) failed.actions = failed.actions.filter((f) => f.item !== "actions:off");
 		applied.actions = [];
 		tried = false;
-		const off = switched ? "Actions was switched off again" : "switching Actions off again failed";
-		const saved = await save(did && `${did}, and ${off}`);
+		// Said whenever this save fails, on either path: what Actions is now is not in the record then.
+		const off = switched ? "Actions was switched off again" : "Switching Actions off again failed, so Actions may be on";
+		const saved = await save(off);
 		if (saved === undefined) throw new Error("the restore result was not saved — run settings_restore again");
 		return saved;
 	}
