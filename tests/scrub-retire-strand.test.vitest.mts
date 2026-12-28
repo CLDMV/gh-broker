@@ -122,9 +122,9 @@ describe("retire is refused until it names the number of issues left behind", ()
 		await expect(r.retire()).resolves.toBe(1);
 		expect(r.err).toEqual([
 			`Retiring ${REPO} now leaves this undone:`,
+			`- Rebuilt in ${REPO}, with the original still in the holding repo (1): #2`,
 			"- Recorded as in the holding repo, and nothing will move them back (1): #5",
 			`- Sent to the holding repo with no recorded outcome, so there or still in ${REPO} (1): #9`,
-			`- Rebuilt in ${REPO}, with the original still in the holding repo (1): #2`,
 			"No other scrub can start until the holding repo is empty.",
 			`To retire anyway: ${RETIRE} --strand 3`
 		]);
