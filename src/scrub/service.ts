@@ -3843,8 +3843,11 @@ export class ScrubService implements ScrubVerbs {
 			const state = this.mustRead();
 			const grant2 = state.grants.find((g) => g.grantId === grantId);
 			const item2 = grant2?.items.find((i) => i.name.toLowerCase() === fullName.toLowerCase());
-			if (!grant2 || !item2 || item2.status !== "ready")
-				throw new ScrubRefusal(`the item ${item.name} is not ready anymore — a concurrent draw ran the step`, { scrub: context });
+			if (!grant2 || !item2 || item2.status !== "ready") {
+				const why =
+					item2?.status === "dropped" ? `it was dropped${item2.reason ? `: ${item2.reason}` : ""}` : "a concurrent draw ran the step";
+				throw new ScrubRefusal(`the item ${item.name} is not ready anymore — ${why}`, { scrub: context });
+			}
 			// M6: the ground re-checked under the mutex — a revocation, a halt, a PC window
 			// or a phase change landing during the reads must stop the draw before the CAS
 			// writes drawn.
