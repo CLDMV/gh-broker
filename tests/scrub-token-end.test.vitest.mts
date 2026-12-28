@@ -176,13 +176,15 @@ describe("the clients of the two tokens", () => {
 			...(seen ? { seen } : {})
 		})({ owner: "example-org", ownerType: "Organization", repoId: 2, names: [] });
 
-	it("notes the end an answer of the packages token names", async () => {
+	it("notes the end the answers of the packages token name", async () => {
 		const ends = new TokenEnds();
-		const gh = fake((path) => (path === "/user" ? { body: { login: "example-owner" }, headers: { [HEADER]: at(NOW + DAY) } } : undefined));
-		await reader(gh, (headers, answered) => {
-			// The later answers of this stand-in name none; the first one is what is looked at.
-			if (tokenEnd(headers) !== undefined) ends.note("packages", headers, answered);
-		});
+		const headers = { [HEADER]: at(NOW + DAY) };
+		const gh = fake((path) => ({
+			body: path === "/user" ? { login: "example-owner" } : path.includes("/memberships/") ? { role: "admin", state: "active" } : [],
+			// The membership is asked with the scrub token, whose end is not this one.
+			headers: path.includes("/memberships/") ? {} : headers
+		}));
+		await reader(gh, (seen, answered) => ends.note("packages", seen, answered));
 		expect(ends.report(NOW)).toStrictEqual([{ token: "packages", ends: new Date(NOW + DAY).toISOString() }]);
 	});
 
