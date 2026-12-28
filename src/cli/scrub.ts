@@ -104,7 +104,15 @@ import {
 	waiveNeedsPrivacy
 } from "../scrub/settle.ts";
 import { HALT_WAYS, haltsOf, resumeCommand, type ResumeWay } from "../scrub/phases.ts";
-import { emptyScrubState, type ChainRecord, type HaltRecord, type ScrubRecord, type ScrubState } from "../scrub/types.ts";
+import {
+	emptyScrubState,
+	parseScrubState,
+	type Place,
+	type ChainRecord,
+	type HaltRecord,
+	type ScrubRecord,
+	type ScrubState
+} from "../scrub/types.ts";
 import { deleteWentUnanswered, goneByEarlierDelete, lateDeleteLine, openDeletes } from "../scrub/unanswered.ts";
 import {
 	lookById,
@@ -270,6 +278,16 @@ function incompleteHalt(chain: ChainRecord, kind: HaltRecord["kind"], missing: r
 	return `the ${kind} halt at ${chain.oldName} doesn't say ${lacks}, so it can't be accepted: the state file was edited or damaged. Nothing was changed. Put back a saved state with "sudo gh-broker scrub import <file>", or give the chain up with "sudo gh-broker scrub retire ${shellQuote(chain.oldName)}".`;
 }
 
+/** Refuses a change that would leave a file the broker can't read: the state's own reader has to take what the writer
+ * would write. */
+function requireReadable(read: ChainRead, after: ChainRecord, chainName: string): void {
+	const place: Place = {};
+	if (parseScrubState(JSON.parse(JSON.stringify(withChain(read, after))), place)) return;
+	throw new Error(
+		`resuming ${chainName} would save a state the broker can't read (malformed at ${place.at ?? "the state"}): the state file was edited or damaged. Nothing was changed. Put back a saved state with "sudo gh-broker scrub import <file>", or give the chain up with "sudo gh-broker scrub retire ${shellQuote(read.chain.oldName)}".`
+	);
+}
+
 /** Why the chain has no halt `way` can take. */
 function noHaltFor(way: ResumeWay, chainName: string, halts: readonly HaltRecord[]): string {
 	const [first] = halts;
@@ -433,6 +451,7 @@ async function resume(rest: string[], config: ConfigLayer, d: ScrubDeps): Promis
 				: `${chain.oldName}: number ${halt.expected} is ${halt.kind === "gone" ? "held by a deleted issue (410)" : `a foreign issue (node ${halt.nodeId})`} — accepted shift +1; offset ${offset}, nextNumber ${nextNumber}`;
 		said = `resumed ${chainName}: the ${halt.kind} halt is cleared, offset ${offset}, nextNumber ${nextNumber}.`;
 	}
+	requireReadable(read, updated, chainName);
 	saveChain(config, d, read, updated, line);
 	d.log(said);
 	// Every reason that goes is printed. A batch refusal's cause is not checked again here.
