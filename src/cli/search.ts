@@ -195,12 +195,7 @@ export async function searchCommand(argv: string[], out: Out): Promise<number> {
 		const user = userInfo().username;
 		session = await broker(values.socket ?? socketPath(DEFAULT_AGENTS_DIR, user), user, stop);
 		const asked = await session.scrub({ action: "search_words", scrubToken, repo });
-		if (asked.refused)
-			throw new Error(
-				asked.text.includes("not one of this broker's scrub actions")
-					? "This broker has no search_words yet. Update the broker."
-					: asked.text
-			);
+		if (asked.refused) throw new Error(asked.text);
 		list = wordsOf(asked.text);
 		if (list.words.length === 0) {
 			out.log("The list has no words, so there is nothing to search. No report is needed.");

@@ -184,8 +184,8 @@ export function takeWords(
 }
 
 /**
- * Saves a search's report for a chain's list and says what the chain holds now. A second report with the same `match`
- * doesn't take the place of one that names more, so a search that missed something can't hide what an earlier one
+ * Saves a search's report for a chain's list and says what the chain holds now. A second report of the same state, where
+ * a wiki that wasn't read matches any, doesn't take the place of one that names more, so a search that missed something can't hide what an earlier one
  * found. Call it inside the store's section.
  */
 export function keepReport(
@@ -193,18 +193,19 @@ export function keepReport(
 	state: ScrubState,
 	scrubId: string,
 	chain: ChainRecord & { words: ChainWords },
-	{ file, places, match, now }: { file: unknown; places: number; match: string; now: number }
+	{ file, places, seen, now }: { file: unknown; places: number; seen: { state: string; wiki?: string }; now: number }
 ): ReportRef {
 	const old = chain.words.report;
 	const there = listIfThere(folder(store.path), (d) => readdirSync(d));
-	const earlier = old && old.match === match && there.includes(fileName(scrubId, chain.oldId, old.id)) ? old : undefined;
+	const same = old?.state === seen.state && (old.wiki === undefined || seen.wiki === undefined || old.wiki === seen.wiki);
+	const earlier = old && same && there.includes(fileName(scrubId, chain.oldId, old.id)) ? old : undefined;
 	const at = new Date(now).toISOString();
 	const kept = earlier && earlier.places > places ? { ...earlier, at, later: places } : undefined;
 	const report = kept ?? {
 		id: randomBytes(16).toString("hex"),
 		at,
 		places,
-		match,
+		...seen,
 		...(earlier ? { earlier: earlier.places } : {})
 	};
 	store.write(withWords(state, scrubId, chain, { ...chain.words, report }), undefined, () => {

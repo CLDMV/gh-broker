@@ -1239,7 +1239,7 @@ export class ScrubService implements ScrubVerbs {
 			case "search_words":
 				return this.searchWords(rawArgs, caller);
 			case "search_report":
-				return this.guarded(action, caller, () => this.searchReport(rawArgs, caller));
+				return this.guarded(action, caller, () => this.saveSearchReport(rawArgs, caller));
 			case "holding_labels":
 				return this.guarded(action, caller, () => this.holdingLabels(rawArgs, caller));
 			case "issue_transfer_out":
@@ -10560,11 +10560,12 @@ export class ScrubService implements ScrubVerbs {
 		chain: ChainRecord,
 		scrubId: string,
 		next: string,
-		refused: (why: string) => ScrubRefusal
+		refused: (why: string) => ScrubRefusal,
+		approvedOnly = false
 	): { ref: WordsRef; file: WordsFile } {
 		if (!chain.words) throw refused('no word list was sent yet: call issue_search with "words"');
 		const ref = wordsInForce(chain);
-		if (!ref)
+		if (!ref || (approvedOnly && chain.words.approved === null))
 			throw refused(
 				`the list isn't approved yet, so nothing is searched with it (what was sent is saved): reserve a continuation and open it with session_open and a code, which approves the list, then ${next}`
 			);
@@ -10600,7 +10601,7 @@ export class ScrubService implements ScrubVerbs {
 	/** `search_words` (#536): the approved list, for the command alone. The words go into this answer and nowhere else. */
 	private async searchWords(rawArgs: Record<string, unknown>, caller: Caller): Promise<ScrubCallOutcome> {
 		const { scrubId, context, refused, current, repo } = await this.searchScope("search_words", rawArgs, caller);
-		const { ref, file } = this.listInForce(current(), scrubId, "run gh-broker search again", refused);
+		const { ref, file } = this.listInForce(current(), scrubId, "run gh-broker search again", refused, true);
 		return {
 			result: { list: ref.id, words: file.words, private: repo.private, wiki: repo.hasWiki },
 			audit: { ...context, list: ref.id }
@@ -10611,11 +10612,11 @@ export class ScrubService implements ScrubVerbs {
 	 * `search_report` (#536): what the command found in a fresh clone, saved with the chain once the list, the search's
 	 * rules and the refs of the repo and its wiki are those the broker has and reads itself.
 	 */
-	private async searchReport(rawArgs: Record<string, unknown>, caller: Caller): Promise<ScrubCallOutcome> {
+	private async saveSearchReport(rawArgs: Record<string, unknown>, caller: Caller): Promise<ScrubCallOutcome> {
 		const sent = rawArgs.report;
 		const { scrubId, context, refused, current, repo } = await this.searchScope("search_report", rawArgs, caller);
 		const chain = current();
-		const { ref, file } = this.listInForce(chain, scrubId, "run gh-broker search again", refused);
+		const { ref, file } = this.listInForce(chain, scrubId, "run gh-broker search again", refused, true);
 		if (file.words.length === 0) throw refused("the approved word list is empty, so there is nothing to report. Nothing was saved.");
 		const read = readReport(sent, { id: ref.id, words: file.words });
 		if ("field" in read) throw refused(`the report's "${read.field}" isn't in the form this broker takes. Nothing was saved.`);
@@ -10629,7 +10630,7 @@ export class ScrubService implements ScrubVerbs {
 		const listed = await readNow((signal) => givenUp.run(signal, () => this.gh.allRefs(chain.oldName)), 10_000);
 		if ("unread" in listed)
 			throw refused(
-				"GitHub's list of refs isn't complete (or didn't come in time), so nobody can say that nothing changed. Nothing was saved."
+				`GitHub's list of refs couldn't be read (${whyText(listed.unread)}), so nobody can say that nothing changed. Nothing was saved.`
 			);
 		if (refsDigest(listed.read) !== report.refs)
 			throw refused(
@@ -10639,7 +10640,7 @@ export class ScrubService implements ScrubVerbs {
 		if (!wiki) throw refused("the wiki is not as the report has it: run gh-broker search again. Nothing was saved.");
 		const searchedWiki = typeof report.wiki === "object" ? report.wiki : null;
 		const places = Math.min(report.places + (searchedWiki?.places ?? 0), Number.MAX_SAFE_INTEGER);
-		const match = digestOf([ref.id, report.refs, wiki.verdict, searchedWiki?.refs ?? null]);
+		const seen = { state: digestOf([ref.id, report.refs]), ...(wiki.digest === undefined ? {} : { wiki: wiki.digest }) };
 		const held = await this.store.run(() => {
 			const { words, ...rest } = current();
 			if (words?.id !== ref.id) throw refused(otherList);
@@ -10651,16 +10652,22 @@ export class ScrubService implements ScrubVerbs {
 				{
 					file: { list: ref.id, report, refs: listed.read, wiki: wiki.verdict, hasWiki: repo.hasWiki },
 					places,
-					match,
+					seen,
 					now: this.effectiveNow(this.mustRead())
 				}
 			);
 		});
-		const inWiki = wiki.verdict === "same" && searchedWiki ? ` and ${searchedWiki.places} in the wiki` : "";
-		let text = `The report is saved: ${report.places} places in the repo${inWiki}. The refs are those GitHub has now.`;
-		if (wiki.verdict === "unread" && report.wiki !== "unread") text += " The wiki couldn't be read by the broker, so it counts as unread.";
-		if (held.places > places) text += ` An earlier report of the same state named ${held.places} places, so that one counts.`;
-		return { result: { text }, audit: context };
+		if (held.places > places)
+			return {
+				result: `This report wasn't saved: an earlier one of the same state counts. Places it named: ${held.places}.`,
+				audit: context
+			};
+		const inWiki = searchedWiki ? `, in the wiki: ${searchedWiki.places}` : "";
+		const unread = wiki.verdict === "unread" ? " The wiki counts as unread." : "";
+		return {
+			result: `The report is saved. Places in the repo: ${report.places}${inWiki}. The refs are those GitHub has now.${unread}`,
+			audit: context
+		};
 	}
 
 	/**

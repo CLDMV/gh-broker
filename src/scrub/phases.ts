@@ -108,6 +108,13 @@ const LIVE: readonly ChainPhase[] = PHASE_ORDER.filter((p) => p !== "finished" &
 
 const is = (phase: ChainPhase) => `(the chain is ${phase})`;
 
+const searching = (action: string): ActionSpec => ({
+	phases: ["walked", "restored", "actions-on"],
+	budget: null,
+	leadsTo: [],
+	refusal: (p) => `${action} runs in the walked, restored or actions-on phase ${is(p)}`
+});
+
 export const ACTIONS: Readonly<Record<ActionName, ActionSpec>> = {
 	settings_snapshot: {
 		phases: ["open", "snapshotted", "moved-out"],
@@ -249,18 +256,8 @@ export const ACTIONS: Readonly<Record<ActionName, ActionSpec>> = {
 		leadsTo: [],
 		refusal: (p) => `issue_search runs in the snapshotted or moved-out phase, and from the created phase on ${is(p)}`
 	},
-	search_words: {
-		phases: ["walked", "restored", "actions-on"],
-		budget: null,
-		leadsTo: [],
-		refusal: (p) => `search_words runs in the walked, restored or actions-on phase ${is(p)}`
-	},
-	search_report: {
-		phases: ["walked", "restored", "actions-on"],
-		budget: null,
-		leadsTo: [],
-		refusal: (p) => `search_report runs in the walked, restored or actions-on phase ${is(p)}`
-	},
+	search_words: searching("search_words"),
+	search_report: searching("search_report"),
 	session_close: { phases: [...LIVE, "finished", "aborted"], budget: null, leadsTo: [], refusal: () => "" },
 	lock_release: { phases: [...LIVE, "finished", "aborted"], budget: null, leadsTo: [], refusal: () => "" }
 };

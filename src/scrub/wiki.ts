@@ -37,27 +37,23 @@ async function bodyUpTo(body: NonNullable<Response["body"]>, most: number): Prom
 	return Buffer.concat(chunks);
 }
 
-/** git's advertisement: the service line, a flush, one packet for each ref and the last flush. */
+/** git's advertisement: this service line and flush, one packet for each ref, and a flush that ends it. */
+const SERVICE = "001e# service=git-upload-pack\n0000";
+
 function advertised(bytes: Buffer): WikiRefs {
-	const lines: string[] = [];
-	const flushes: Array<{ lines: number; end: number }> = [];
-	for (let at = 0; at < bytes.length;) {
+	if (bytes.toString("latin1", 0, SERVICE.length) !== SERVICE) return "unread";
+	const refs: Ref[] = [];
+	for (let at = SERVICE.length; ;) {
 		const head = bytes.toString("latin1", at, at + 4);
 		const size = /^[0-9a-f]{4}$/.test(head) ? Number.parseInt(head, 16) : -1;
-		if (size === 0) flushes.push({ lines: lines.length, end: (at += 4) });
-		else if (size < 4 || at + size > bytes.length) return "unread";
-		else lines.push(bytes.toString("utf8", at + 4, (at += size)).replace(/\n$/, ""));
-	}
-	const [first, last, more] = flushes;
-	if (lines[0] !== "# service=git-upload-pack" || first?.lines !== 1 || last?.end !== bytes.length || more) return "unread";
-	const refs: Ref[] = [];
-	for (const line of lines.slice(1)) {
+		if (size === 0) return at + 4 === bytes.length ? { refs } : "unread";
+		if (size < 4 || at + size > bytes.length) return "unread";
+		const line = bytes.toString("utf8", at + 4, (at += size)).replace(/\n$/, "");
 		// The first ref's line carries what the server can do, after a NUL.
-		const [, sha, ref] = /^([0-9a-f]{40}|[0-9a-f]{64}) (\S+)$/.exec(line.split("\0")[0] ?? "") ?? [];
+		const [, sha, ref] = /^([0-9a-f]{40}|[0-9a-f]{64}) (.+)$/s.exec(line.split("\0")[0] ?? "") ?? [];
 		if (sha === undefined || ref === undefined) return "unread";
 		refs.push({ ref, sha });
 	}
-	return { refs };
 }
 
 export async function readWikiRefs({ owner, repo }: { owner: string; repo: string }, access: WikiAccess): Promise<WikiRefs> {

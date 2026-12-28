@@ -45,26 +45,24 @@ const count = (value: unknown, field: string): number => (isCount(value) ? value
 const matching = (value: unknown, form: RegExp, field: string): string =>
 	typeof value === "string" && form.test(value) ? value : wrong(field);
 
+/** An object of these numbers, each whole and not negative. */
+function numbers<K extends string>(value: unknown, keys: readonly K[], field: string): Record<K, number> {
+	const held = object(value, keys, field);
+	const whole = (_: object): _ is Record<K, number> => keys.every((key) => isCount(held[key]) || wrong(`${field}.${key}`));
+	return whole(held) ? held : wrong(field);
+}
+
 /** What one search found, of the repo or of its wiki; `at` goes before a field's name. */
 function searched(held: Record<string, unknown>, list: WordList, at: string): Searched {
-	const counted = object(held.counted, ["commits", "files", "refs"], `${at}counted`);
-	const unread = object(held.unread, ["binary", "lfs", "large", "encoding", "commits", "tags"], `${at}unread`);
-	const seen = (key: string): number => count(counted[key], `${at}counted.${key}`);
-	const missed = (key: string): number => count(unread[key], `${at}unread.${key}`);
+	const counted = numbers(held.counted, ["commits", "files", "refs"], `${at}counted`);
+	const unread = numbers(held.unread, ["binary", "lfs", "large", "encoding", "commits", "tags"], `${at}unread`);
 	const { found } = held;
 	if (!Array.isArray(found) || found.length > 40) wrong(`${at}found`);
 	const places = count(held.places, `${at}places`);
 	if (places < found.length) wrong(`${at}places`);
 	return {
-		counted: { commits: seen("commits"), files: seen("files"), refs: seen("refs") },
-		unread: {
-			binary: missed("binary"),
-			lfs: missed("lfs"),
-			large: missed("large"),
-			encoding: missed("encoding"),
-			commits: missed("commits"),
-			tags: missed("tags")
-		},
+		counted,
+		unread,
 		found: found.map((value: unknown, i): Found => {
 			const name = `${at}found[${i}]`;
 			const { kind, path, commit, words } = object(value, ["kind", "path", "commit", "words"], name);
@@ -92,9 +90,7 @@ export function readReport(value: unknown, list: WordList): { report: SearchRepo
 		let wiki: SearchReport["wiki"];
 		if (given === null || given === "unsure" || given === "unread") wiki = given;
 		else {
-			const part = object(given, SEARCHED, "wiki");
-			if (!SEARCHED.every((key) => key in part)) wrong("wiki");
-			wiki = searched(part, list, "wiki.");
+			wiki = searched(object(given, SEARCHED, "wiki"), list, "wiki.");
 		}
 		const listId = matching(held.list, /^[0-9a-f]{32}$/, "list");
 		const rules = matching(held.rules, /^[0-9a-f]{64}$/, "rules");
@@ -108,17 +104,18 @@ export function readReport(value: unknown, list: WordList): { report: SearchRepo
 export type WikiVerdict = "same" | "unsure" | "unread" | null;
 
 /**
- * What is saved for the wiki: what the command said, held against the broker's own read. `repo` is what GitHub says of
- * the repo. Undefined when the two don't agree. A report that already says the wiki wasn't read isn't asked about.
+ * What is saved for the wiki: the command's word held against the broker's own read, or undefined when they don't agree.
+ * `digest` is the wiki as the broker saw it, left out where the report or the broker didn't read it.
  */
 export async function wikiVerdict(
 	said: SearchReport["wiki"],
 	read: () => Promise<WikiRefs>,
 	repo: { private: boolean; hasWiki: boolean }
-): Promise<{ verdict: WikiVerdict } | undefined> {
-	if (typeof said === "string") return { verdict: said };
+): Promise<{ verdict: WikiVerdict; digest?: string } | undefined> {
 	const found = await read();
-	if (found === "unread") return { verdict: "unread" };
-	if (found === "absent") return said ? undefined : { verdict: goneWiki(repo.private, repo.hasWiki) };
-	return said && refsDigest(found.refs) === said.refs ? { verdict: "same" } : undefined;
+	if (said === "unread" || found === "unread") return { verdict: "unread" };
+	if (found === "absent")
+		return said && said !== "unsure" ? undefined : { verdict: goneWiki(repo.private, repo.hasWiki), digest: "absent" };
+	if (said === "unsure") return { verdict: "unread" };
+	return said && refsDigest(found.refs) === said.refs ? { verdict: "same", digest: said.refs } : undefined;
 }

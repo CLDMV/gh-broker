@@ -301,9 +301,9 @@ export interface WordsRef {
 	at: string;
 }
 
-/** The saved report of a search (#536): the id of its file, the places it names, and `match`, the digest of what it was
- * held against. `earlier` and `later` are the places of a second report of the same state. */
-export type ReportRef = { id: string; at: string; places: number; match: string; earlier?: number; later?: number };
+/** The saved report of a search (#536): the id of its file, the places it names, `state`, the digest of the list and the
+ * repo's refs; `wiki`: the wiki's, or "absent", left out when unread; `earlier`, `later`: a second report's places. */
+export type ReportRef = { id: string; at: string; places: number; state: string; wiki?: string; earlier?: number; later?: number };
 
 /** A chain's word list. The words are in a file of their own; the state never holds one. `approved` is the time of the
  * last approval and `print` the fingerprint of the approved words. `proposed` is a longer or other list sent after a
@@ -968,8 +968,9 @@ const isReportRef = (v: unknown): v is ReportRef =>
 	/^[0-9a-f]{32}$/.test(v.id) &&
 	isIso(v.at) &&
 	isCount(v.places) &&
-	typeof v.match === "string" &&
-	/^[0-9a-f]{64}$/.test(v.match) &&
+	typeof v.state === "string" &&
+	/^[0-9a-f]{64}$/.test(v.state) &&
+	(v.wiki === undefined || (typeof v.wiki === "string" && /^(absent|[0-9a-f]{64})$/.test(v.wiki))) &&
 	(v.earlier === undefined || isCount(v.earlier)) &&
 	(v.later === undefined || isCount(v.later));
 const isSearchCounts = (v: unknown): v is SearchCounts => isObject(v) && isCount(v.comments) && isCount(v.versions) && isCount(v.renames);
