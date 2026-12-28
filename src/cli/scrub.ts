@@ -1046,12 +1046,22 @@ function importStore(config: ConfigLayer, rest: string[], d: ScrubDeps): number 
 	const imported: ScrubState = { ...reading.state };
 	delete imported.manual;
 	delete imported.clockSet;
+	const scrubs = repair ? atTheClock(imported.scrubs, now, moved) : imported.scrubs;
+	// A day named before no longer holds for a chain whose end moved: manual.md, which people work from, gets the new one.
+	const days = moved.flatMap((chain) => {
+		const archive = archiveNotice(chain);
+		return archive ? [{ chain: chain.oldName, text: archive.text }] : [];
+	});
+	const lines = [
+		...queued,
+		...days.map((day) => ({ id: randomBytes(8).toString("hex"), line: `${day.chain}: import --clock moved the day. ${day.text}` }))
+	];
 	// Grants were bound to connections that are gone, and the reservation's code to the moment the file was saved.
 	const next: ScrubState = {
 		...imported,
-		...(queued.length > 0 ? { manual: queued } : {}),
+		...(lines.length > 0 ? { manual: lines } : {}),
 		...recordedTime(before, reading.state, now, repair),
-		scrubs: repair ? atTheClock(imported.scrubs, now, moved) : imported.scrubs,
+		scrubs,
 		reservation: null,
 		grants: endGrants(imported.grants, "import"),
 		cooldownUntilMs: cooldownMs(config, now)
@@ -1063,10 +1073,8 @@ function importStore(config: ConfigLayer, rest: string[], d: ScrubDeps): number 
 	if (reading.state.reservation) d.log("the reservation in that file was dropped.");
 	d.log(PICKED_UP);
 	reportTime(d, { path, now, before, next, ahead });
-	for (const chain of moved) {
-		const archive = archiveNotice(chain);
-		if (archive) d.log(archive.text);
-	}
+	for (const day of days) d.log(day.text);
+	if (days.length > 0) flushManual(d, path);
 	reportLost(d, before, next, aside, repair);
 	if (Object.values(reading.state.scrubs).some((s) => s.holdingLock !== null))
 		d.log(
