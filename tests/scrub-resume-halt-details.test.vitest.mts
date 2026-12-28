@@ -98,3 +98,31 @@ describe("resume --accept-shift refuses a halt that lacks a detail", () => {
 		expect(c.saved().phase).toBe("aborted");
 	});
 });
+
+/** Halts that have every detail, with a value the saved records can't hold. */
+const UNFIT: Array<[string, HaltRecord]> = [
+	...INTENTS.map((intent): [string, HaltRecord] => [
+		`a shift (${intent ?? "no intent"}) that landed below the original number`,
+		{ ...landed, landed: 5, ...(intent ? { intent } : {}) }
+	]),
+	["a shift past the largest safe number", { ...landed, landed: 1e300 }],
+	["a deleted issue's number below zero", { ...base, kind: "gone", expected: -5 }],
+	["a foreign issue's number past the largest safe number", { ...base, kind: "foreign", expected: 1e300, nodeId: "node-7" }]
+];
+
+describe("resume refuses what would leave a file the broker can't read", () => {
+	it.each(UNFIT)("%s", async (_what, stop) => {
+		const c = built(stop);
+		const before = c.bytes();
+		await expect(c.run("resume", "--accept-shift")).rejects.toThrow(
+			/^resuming example-org\/repo would save a state the broker can't read \(malformed at scrubs\."scrub-1".*\): the state file was edited or damaged\. Nothing was changed\. .*scrub import <file>.*scrub retire example-org\/repo"\.$/
+		);
+		expect(c.bytes()).toBe(before);
+	});
+
+	it("leaves retire as a way on for a shift that landed below", async () => {
+		const c = built({ ...landed, landed: 5 });
+		await expect(c.run("retire", "--strand", "0")).resolves.toBe(0);
+		expect(c.saved().phase).toBe("aborted");
+	});
+});
