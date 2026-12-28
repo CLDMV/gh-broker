@@ -294,7 +294,7 @@ export const STOPS = {
 	window: row(createUnprovenWindow, "batch approve", "draw cas", "send save"),
 	live: row(sessionIsLive, "repo_delete", "draw"),
 	sameSession: row(sameSessionLive, "repo_delete lock", "draw cas", "send save"),
-	noSnapshot: row(noSnapshot, "repo_delete", "draw"),
+	noSnapshot: row(noSnapshot, "reserve", "batch reserve", "repo_delete", "draw"),
 	oldSnapshot: row(oldSnapshot, "reserve", "batch reserve"),
 	settings: row(settingsStop, "reserve", "batch reserve", "repo_delete", "draw"),
 	confirmed: row(confirmed, "reserve", "repo_delete"),

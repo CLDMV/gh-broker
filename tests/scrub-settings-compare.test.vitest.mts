@@ -16,7 +16,7 @@
 /** The settings a snapshot saves, and their comparison at the delete's reserve, its code and the batch draw. */
 
 import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { T0, chainFixture, cleanHarnessDirs, harness, iso } from "./scrub-batch-harness.mts";
+import { READ_SET, T0, chainFixture, cleanHarnessDirs, harness, iso } from "./scrub-batch-harness.mts";
 import { scrubGithub } from "../src/scrub/github.ts";
 import { writeScrubFile } from "../src/cli/scrub.ts";
 import { Pacer } from "../src/scrub/pacer.ts";
@@ -130,15 +130,21 @@ describe("the settings are saved with the snapshot", () => {
 
 describe("the delete's reserve", () => {
 	it.each([
-		["no chain", []],
-		["a chain opened without its snapshot", [chainFixture({ phase: "open", snapshot: null, movedOut: {} })]]
-	])("of a batch refuses a repo that hasn't been read, with %s", async (_what, chains) => {
+		["no chain", [], "Open it first"],
+		["a chain opened without its snapshot", [chainFixture({ phase: "open", snapshot: null, movedOut: {} })], "Take settings_snapshot"]
+	])("of a batch refuses a repo that hasn't been read, with %s", async (_what, chains, first) => {
 		const h = harness({ chains });
 		const items = [{ owner: "example-org", repo: "repo" }];
 		await expect(h.call({ action: "reserve", kind: "batch", step: "delete", scrubId: "scrub-1", items, ...who })).rejects.toThrow(
-			"item 1: example-org/repo hasn't been read yet, so there is no list to approve. Open it and take settings_snapshot, then reserve its delete. Nothing was reserved."
+			`item 1: example-org/repo hasn't been read yet, so there is no list to approve. ${first}, then reserve its delete. Nothing was reserved.`
 		);
 		expect(h.readState().reservation).toBeNull();
+	});
+
+	it("says the repo hasn't been read before it looks at its pull requests", async () => {
+		const h = harness({ chains: [] });
+		vi.mocked(h.github.destructionSet).mockResolvedValue(READ_SET({ pullRequests: 1 }) as never);
+		await expect(batch(h)).rejects.toThrow("item 1: example-org/repo hasn't been read yet");
 	});
 
 	it("refuses a snapshot without saved settings and asks for a new one", async () => {
@@ -390,6 +396,20 @@ describe("a new snapshot ends the approvals made with the old one", () => {
 		await h.call({ action: "batch_approve", reservationId: h.readState().reservation!.id, otp: "123456", ...who });
 		await h.call({ action: "settings_snapshot", ...who });
 		expect(h.readState().grants[0]!.items.map((item) => item.status)).toEqual(["dropped", "ready"]);
+	});
+
+	it("but not a delete that was sent and whose code is spent: the retake is refused and nothing changes", async () => {
+		const h = open();
+		await reserve(h);
+		edit(h, (state) => (state.reservation!.spentAt = iso(T0)));
+		const before = h.readState();
+		vi.mocked(h.github.readSnapshot).mockResolvedValue(snapshot(h.live.now + 1000) as never);
+		await expect(h.call({ action: "settings_snapshot", ...who })).rejects.toThrow(
+			"a delete of example-org/repo is in flight (its code was used) — nothing was changed; run this again after"
+		);
+		expect(saved(h.readState()).takenAt).toBe(iso(T0));
+		expect(h.readState().reservation).toEqual(before.reservation);
+		expect(h.readState().scrubs!["scrub-1"]!.chains[0]!.sessions[0]!.remaining).toEqual({ snapshot: 2 });
 	});
 
 	it("an item whose draw waits for the write slot", async () => {

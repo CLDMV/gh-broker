@@ -343,7 +343,7 @@ export const SCRUB_LIST: readonly ScrubEntry[] = [
 		action: "settings_snapshot",
 		budget: "snapshot",
 		description:
-			"Retake the snapshot, replacing it only on a full success. Also takes the first one for a chain that was opened without it (an open whose snapshot read failed). Refused once a delete is recorded; the access-granting kinds keep the intersection with the open-time snapshot.",
+			"Retake the snapshot, replacing it only on a full success. Also takes the first one for a chain that was opened without it (an open whose snapshot read failed). It ends an approval of this repo's delete that was given before: reserve the delete again. Refused once a delete is recorded; the access-granting kinds keep the intersection with the open-time snapshot.",
 		args: { scrubToken }
 	},
 	{

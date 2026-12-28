@@ -2320,6 +2320,7 @@ export class ScrubService implements ScrubVerbs {
 			if (looked.waits !== undefined) throw new ScrubRefusal(looked.waits, { scrub: context });
 			chain = looked.chain;
 			if (stopOf("oldSnapshot", "reserve")(chain)) throw new ScrubRefusal(oldSnapshotText(fullName), { scrub: context });
+			this.refuseUnread(chain, stopOf("noSnapshot", "reserve"), fullName, "", context);
 		}
 		// npm_ack: the packages argument and the registry check (design #291 §6).
 		let packages: string[] = [];
@@ -2776,6 +2777,8 @@ export class ScrubService implements ScrubVerbs {
 					// refused batch.
 					if (chain && identity.ownerType && chain.ownerType === undefined)
 						ownerTypes.push({ oldId: chain.oldId, nonce: chain.nonce, ownerType: identity.ownerType });
+					// After the coverage proof: an id no list shows is the first thing to hear.
+					this.refuseUnread(chain, stopOf("noSnapshot", "batch reserve"), fullName, `item ${i + 1}: `, { action: "reserve" });
 				}
 			}
 			// The reads (§3c): the destruction set for open and delete, the npm-provenance
@@ -6435,7 +6438,24 @@ export class ScrubService implements ScrubVerbs {
 		return count === 0 ? {} : await github.pullStates(fullName);
 	}
 
-	/** The delete reserve's look at the settings, single and batch. Without a snapshot there is no list to approve. */
+	/** A delete is approved only over a snapshot's list, so a repo without one isn't reserved, single and batch. */
+	private refuseUnread(
+		chain: ChainRecord | undefined,
+		ask: ReturnType<typeof stopOf<"noSnapshot">>,
+		fullName: string,
+		prefix: string,
+		context: ScrubAudit
+	): void {
+		if (chain && !ask(chain)) return;
+		// The open takes the snapshot itself: a chain without one is an open whose read failed.
+		const first = chain ? "Take settings_snapshot" : "Open it first";
+		throw new ScrubRefusal(
+			`${prefix}${fullName} hasn't been read yet, so there is no list to approve. ${first}, then reserve its delete. Nothing was reserved.`,
+			{ scrub: context }
+		);
+	}
+
+	/** The delete reserve's look at the settings, single and batch. */
 	private async settingsForReserve(
 		github: ScrubGithub,
 		chain: ChainRecord | undefined,
@@ -6444,16 +6464,9 @@ export class ScrubService implements ScrubVerbs {
 		context: ScrubAudit,
 		ask: ReturnType<typeof stopOf<"settings">>
 	): Promise<void> {
-		const refuse = (why: string): never => {
-			throw new ScrubRefusal(`${prefix}${why} Nothing was reserved.`, { scrub: context });
-		};
-		if (!chain?.snapshot)
-			refuse(
-				`${fullName} hasn't been read yet, so there is no list to approve. Open it and take settings_snapshot, then reserve its delete.`
-			);
 		const now = await this.readOrRefuse("the repo's settings", { scrub: context }, () => github.readSettings(fullName), prefix);
 		const why = ask(chain, now);
-		if (why) refuse(why.text);
+		if (why) throw new ScrubRefusal(`${prefix}${why.text} Nothing was reserved.`, { scrub: context });
 	}
 
 	/** The delete reserve's checks on the pull requests, single and batch: the snapshot lists them all, and the word matches. */
