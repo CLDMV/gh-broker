@@ -320,18 +320,18 @@ const EXCEPTED = {
 	reviewDismissalAllowances: "dismiss"
 };
 
-const RULES_QUERY = `query($owner:String!$repo:String!$after:String){repository(owner:$owner name:$repo){branchProtectionRules(first:50 after:$after){totalCount pageInfo{hasNextPage endCursor}nodes{id pattern allowsDeletions allowsForcePushes blocksCreations dismissesStaleReviews isAdminEnforced lockAllowsFetchAndMerge lockBranch requireLastPushApproval requiresApprovingReviews requiresCodeOwnerReviews requiresCommitSignatures requiresConversationResolution requiresDeployments requiresLinearHistory requiresStatusChecks requiresStrictStatusChecks restrictsPushes restrictsReviewDismissals requiredApprovingReviewCount requiredDeploymentEnvironments requiredStatusChecks{context app{slug}}}}}}`;
+const RULES_QUERY = `query($owner:String!$repo:String!$after:String){repository(owner:$owner name:$repo){branchProtectionRules(first:50 after:$after){totalCount pageInfo{hasNextPage endCursor}nodes{id pattern allowsDeletions allowsForcePushes blocksCreations dismissesStaleReviews isAdminEnforced lockAllowsFetchAndMerge lockBranch requireLastPushApproval requiresApprovingReviews requiresCodeOwnerReviews requiresCommitSignatures requiresConversationResolution requiresDeployments requiresLinearHistory requiresStatusChecks requiresStrictStatusChecks restrictsPushes restrictsReviewDismissals requiredApprovingReviewCount requiredDeploymentEnvironments requiredStatusChecks{context app{id slug}}}}}}`;
 
 const EXCEPTED_QUERY = `query($id:ID!$force:String$pulls:String$push:String$dismiss:String){node(id:$id){...on BranchProtectionRule{
-bypassForcePushAllowances(first:100 after:$force){totalCount pageInfo{hasNextPage endCursor}nodes{id actor{__typename ...on User{login}...on Team{slug}...on App{slug}}}}
-bypassPullRequestAllowances(first:100 after:$pulls){totalCount pageInfo{hasNextPage endCursor}nodes{id actor{__typename ...on User{login}...on Team{slug}...on App{slug}}}}
-pushAllowances(first:100 after:$push){totalCount pageInfo{hasNextPage endCursor}nodes{id actor{__typename ...on User{login}...on Team{slug}...on App{slug}}}}
-reviewDismissalAllowances(first:100 after:$dismiss){totalCount pageInfo{hasNextPage endCursor}nodes{id actor{__typename ...on User{login}...on Team{slug}...on App{slug}}}}}}}`;
+bypassForcePushAllowances(first:100 after:$force){totalCount pageInfo{hasNextPage endCursor}nodes{id actor{__typename ...on User{id login}...on Team{id slug}...on App{id slug}}}}
+bypassPullRequestAllowances(first:100 after:$pulls){totalCount pageInfo{hasNextPage endCursor}nodes{id actor{__typename ...on User{id login}...on Team{id slug}...on App{id slug}}}}
+pushAllowances(first:100 after:$push){totalCount pageInfo{hasNextPage endCursor}nodes{id actor{__typename ...on User{id login}...on Team{id slug}...on App{id slug}}}}
+reviewDismissalAllowances(first:100 after:$dismiss){totalCount pageInfo{hasNextPage endCursor}nodes{id actor{__typename ...on User{id login}...on Team{id slug}...on App{id slug}}}}}}}`;
 
 /** One allowance's actor; `{}` where GitHub doesn't say who. */
 const actorOf = (allowance: Row): Row => {
 	const actor = isRecord(allowance.actor) ? allowance.actor : undefined;
-	return actor ? { type: actor.__typename, name: actor.login ?? actor.slug } : {};
+	return actor ? { ...pick(actor, { id: "string" }), type: actor.__typename, name: actor.login ?? actor.slug } : {};
 };
 
 /** Every branch protection rule, with all its settings and who is excepted from it. */
@@ -530,7 +530,10 @@ export const READ_SETTINGS = {
 					{ ...at, environment_name: String(name) },
 					{ key: "custom_deployment_protection_rules", linkOnly: true, ...byId }
 				);
-				const apps = rules.rows.map((row) => ({ ...pick(row.app, { slug: "string" }), ...pick(row, { enabled: "boolean" }) }));
+				const apps = rules.rows.map((row) => ({
+					...pick(row.app, { id: "number", slug: "string" }),
+					...pick(row, { enabled: "boolean" })
+				}));
 				if (apps.length > 0) listed.push({ environment: name, apps });
 			}
 			return listed;

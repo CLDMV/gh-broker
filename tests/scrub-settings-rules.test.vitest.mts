@@ -87,7 +87,8 @@ const NO_ONE = {
 	pushAllowances: page([]),
 	reviewDismissalAllowances: page([])
 };
-const user = (id: string, login: string) => ({ id, actor: { __typename: "User", login } });
+const actor = (id: string, type: string, named: object) => ({ id, actor: { __typename: type, id: `${type}_${id}`, ...named } });
+const user = (id: string, login: string) => actor(id, "User", { login });
 
 /** A repo whose GraphQL lists `rules`, with the default branch's protection answered by `branch`. */
 function protection(repo: Record<string, unknown>, rules: unknown[], branch: Reply = { data: {} }, allowances = NO_ONE) {
@@ -122,14 +123,42 @@ describe("branch protection", () => {
 					...SETTINGS_OF_A_RULE,
 					...none,
 					pushAllowances: [
-						{ type: "User", name: "carol" },
-						{ type: "User", name: "dave" }
+						{ id: "User_A1", type: "User", name: "carol" },
+						{ id: "User_A2", type: "User", name: "dave" }
 					]
 				},
 				{ ...SETTINGS_OF_A_RULE, ...none, pushAllowances: [] }
 			]
 		});
 		expect(asked.map(([route]) => route)).not.toContain(PROTECTION);
+	});
+
+	it("keeps the ids a restore writes with, of everyone excepted and of a check's App", async () => {
+		const pushAllowances = page([user("1", "carol"), actor("2", "Team", { slug: "core" }), actor("3", "App", { slug: "deploy-bot" })]);
+		const bound = { ...rule("R1"), requiredStatusChecks: [{ context: "ci", app: { id: "App_9", slug: "ci-bot" } }] };
+		const { reads, asked } = protection(PUBLIC, [bound], undefined, { ...NO_ONE, pushAllowances });
+		expect(await protectionOf(AT, reads)).toMatchObject({
+			value: [
+				{
+					requiredStatusChecks: [{ context: "ci", app: { id: "App_9", slug: "ci-bot" } }],
+					pushAllowances: [
+						{ id: "User_1", type: "User", name: "carol" },
+						{ id: "Team_2", type: "Team", name: "core" },
+						{ id: "App_3", type: "App", name: "deploy-bot" }
+					]
+				}
+			]
+		});
+		const queries = asked.map(([, { query }]) => query ?? "").join("\n");
+		expect(queries).toContain("requiredStatusChecks{context app{id slug}}");
+		// Once for each of a rule's four lists.
+		expect(queries.split("...on User{id login}...on Team{id slug}...on App{id slug}")).toHaveLength(5);
+	});
+
+	it("throws an actor without the id a restore writes with", async () => {
+		const pushAllowances = page([{ id: "1", actor: { __typename: "User", login: "carol" } }]);
+		const { reads } = protection(PUBLIC, [rule("R1")], undefined, { ...NO_ONE, pushAllowances });
+		await expect(protectionOf(AT, reads)).rejects.toThrow("no usable id");
 	});
 
 	it.each([
@@ -209,11 +238,11 @@ describe("Apps' rules on environments", () => {
 		const gh = github((route, params) => {
 			if (route === ENVIRONMENTS) return { data: { total_count: 2, environments: [{ name: "prod" }, { name: "dev" }] } };
 			if (route !== APPS) return undefined;
-			const rules = params.environment_name === "prod" ? [{ id: 1, enabled: true, app: { slug: "gate" } }] : [];
+			const rules = params.environment_name === "prod" ? [{ id: 1, enabled: true, app: { id: 7, slug: "gate" } }] : [];
 			return { data: { total_count: rules.length, custom_deployment_protection_rules: rules } };
 		});
 		expect(await READ_SETTINGS["rules.environment-apps"].read(AT, gh.reads)).toStrictEqual([
-			{ environment: "prod", apps: [{ slug: "gate", enabled: true }] }
+			{ environment: "prod", apps: [{ id: 7, slug: "gate", enabled: true }] }
 		]);
 	});
 });
