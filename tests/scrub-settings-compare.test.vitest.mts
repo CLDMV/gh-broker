@@ -110,7 +110,7 @@ describe("the settings are saved with the snapshot", () => {
 				return { status: 200, data: [{ ref: "refs/heads/main", object: { sha: "a1" } }], headers: {} };
 			throw Object.assign(new Error("Not Found"), { status: 404, response: { status: 404, headers: {} } });
 		};
-		const gh = scrubGithub(() => ({ request }) as never, "holding");
+		const gh = scrubGithub(() => ({ request }) as never, "example-org/holding");
 		const read = await gh.readSnapshot("example-org/repo", 11);
 		expect(read).toHaveProperty(["settings", "code.refs"], { value: ["refs/heads/main"] });
 	});
@@ -119,12 +119,12 @@ describe("the settings are saved with the snapshot", () => {
 		const h = setup(settings(), { sessions: [SESSION] });
 		const retaken = settings({ "repo.topics": { value: { topics: ["three"] } } });
 		(h.github.readSnapshot as ReturnType<typeof vi.fn>).mockResolvedValue({ ...snapshot(retaken) });
-		expect(await h.call({ action: "settings_snapshot", ...who })).not.toHaveProperty("approval");
+		expect(await h.call({ action: "settings_snapshot", scrubToken: who.scrubToken })).not.toHaveProperty("approval");
 		expect(h.readState().scrubs!["scrub-1"]!.chains[0]!.snapshot!.settings).toEqual(retaken);
 	});
 
 	it("a saved entry that is no answer makes the state unreadable", () => {
-		expect(() => setup({ "repo.topics": 5 })).toThrow();
+		expect(setup({ "repo.topics": 5 }).store.read()).toMatchObject({ ok: false });
 	});
 });
 
@@ -368,7 +368,7 @@ describe("a new snapshot ends the approvals made with the old one", () => {
 	const open = () => setup(settings(), { sessions: [SESSION] });
 	const retake = (h: Setup) => {
 		vi.mocked(h.github.readSnapshot).mockResolvedValue(snapshot(h.live.now) as never);
-		return h.call({ action: "settings_snapshot", ...who });
+		return h.call({ action: "settings_snapshot", scrubToken: who.scrubToken });
 	};
 	const statuses = (h: Setup) => h.readState().grants[0]!.items.map((item) => [item.status, item.reason]);
 
@@ -394,7 +394,7 @@ describe("a new snapshot ends the approvals made with the old one", () => {
 		const items = ["repo", "clean"].map((repo) => ({ owner: "example-org", repo }));
 		await h.call({ action: "reserve", kind: "batch", step: "delete", scrubId: "scrub-1", items, ...who });
 		await h.call({ action: "batch_approve", reservationId: h.readState().reservation!.id, otp: "123456", ...who });
-		await h.call({ action: "settings_snapshot", ...who });
+		await h.call({ action: "settings_snapshot", scrubToken: who.scrubToken });
 		expect(h.readState().grants[0]!.items.map((item) => item.status)).toEqual(["dropped", "ready"]);
 	});
 
@@ -404,7 +404,7 @@ describe("a new snapshot ends the approvals made with the old one", () => {
 		edit(h, (state) => (state.reservation!.spentAt = iso(T0)));
 		const before = h.readState();
 		vi.mocked(h.github.readSnapshot).mockResolvedValue(snapshot(h.live.now + 1000) as never);
-		await expect(h.call({ action: "settings_snapshot", ...who })).rejects.toThrow(
+		await expect(h.call({ action: "settings_snapshot", scrubToken: who.scrubToken })).rejects.toThrow(
 			"a delete of example-org/repo is in flight (its code was used) — nothing was changed; run this again after"
 		);
 		expect(saved(h.readState()).takenAt).toBe(iso(T0));
