@@ -278,7 +278,7 @@ describe("over several calls", () => {
 		[
 			"the points are nearly used up",
 			{ remaining: 499 },
-			/^searched 10 of 25: .* GitHub's query points are nearly used up; they are back at 2026-12-01T10:30:00.000Z\. Call it again after that\.$/
+			/^searched 10 of 25: .* GitHub's GraphQL points are nearly used up; they are back at 2026-12-01T10:30:00.000Z\. Call it again after that\.$/
 		],
 		["GitHub stopped answering", { is: { is: "try again", why: "GitHub answered 403", smallest: false } }, /GitHub answered 403/]
 	])("stops when %s", async (_name, given, text) => {
