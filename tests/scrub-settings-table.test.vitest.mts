@@ -256,7 +256,8 @@ describe("reading", () => {
 			"GET /repos/{owner}/{repo}/properties/values": [],
 			"GET /repos/{owner}/{repo}/actions/variables": { total_count: 0, variables: [] },
 			"GET /repos/{owner}/{repo}/environments": { total_count: 0, environments: [] },
-			"GET /repos/{owner}/{repo}/actions/permissions": { enabled: false }
+			"GET /repos/{owner}/{repo}/actions/permissions": { enabled: false },
+			"POST /graphql": { data: { repository: { pinnedIssues: { nodes: [] } } } }
 		};
 		const request = async (route: string, params: Record<string, unknown>) => {
 			asked.push([route.replace("GET /repos/{owner}/{repo}", ""), params.affiliation ?? null]);
