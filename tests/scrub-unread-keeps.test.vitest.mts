@@ -220,12 +220,22 @@ describe("a failed read before the code", () => {
 		expect(h.github.repoDelete).not.toHaveBeenCalled();
 	});
 
-	it.each<Call>(["session_open", "npm_ack", "batch_approve"])("%s finds a change behind a failed read on the next try", async (call) => {
+	it.each<Call>(["session_open", "batch_approve"])("%s finds a change behind a failed read on the next try", async (call) => {
 		const { h, id, consume } = await reserved(call);
 		identityFails(h);
 		vi.mocked(h.github.destructionSet).mockResolvedValue(GROWN as never);
 		await kept(h, id, consume, STILL_PENDING);
 		await expect(consume()).rejects.toThrow("destruction set");
+		expect(h.gate.authorizeOnce).not.toHaveBeenCalled();
+		expect(h.readState().reservation).toBeNull();
+	});
+
+	it("npm_ack, which reads what is lost first, finds another repo at the name on the next try", async () => {
+		const { h, id, consume } = await reserved("npm_ack");
+		vi.mocked(h.github.destructionSet).mockRejectedValueOnce(down());
+		vi.mocked(h.github.identity).mockResolvedValue({ id: 99, fullName: "example-org/repo" } as never);
+		await kept(h, id, consume, STILL_PENDING);
+		await expect(consume()).rejects.toThrow("is id 99, not the reserved id 11");
 		expect(h.gate.authorizeOnce).not.toHaveBeenCalled();
 		expect(h.readState().reservation).toBeNull();
 	});
@@ -376,6 +386,7 @@ describe("what a kept approval doesn't outlive", () => {
 		await expect(consume()).rejects.toThrow("expired");
 		expect(h.gate.authorizeOnce).not.toHaveBeenCalled();
 		expect(h.readState().reservation).toBeNull();
+		h.clock.t += 600_000; // past the pause after an approval
 		vi.mocked(h.github.identity).mockResolvedValue({ id: 11, fullName: "example-org/repo" } as never);
 		await expect(h.call({ action: "reserve", kind: "delete", owner: "example-org", repo: "repo", ...ARGS })).rejects.toThrow(/session/);
 	});
