@@ -51,6 +51,7 @@ export { appendManualLine };
 import { scrubStatePath } from "../scrub/paths.ts";
 import { dirname, join } from "node:path";
 import { isDeepStrictEqual } from "node:util";
+import { isThere } from "./exists.ts";
 import {
 	chainOver,
 	standIn,
@@ -1566,6 +1567,8 @@ export interface ScrubDeps {
 	 * can restore it.
 	 */
 	writeStore: (path: string, state: ScrubState, expected: string, aside?: string) => void;
+	/** Makes the store's folder and its archive folder, for the service user. */
+	makeStoreDirs: (path: string) => void;
 	/** Renames a file (moving the old store aside). */
 	rename: (from: string, to: string) => void;
 	/** Reads a chain's archive file as text (design #291 §4c): throws when it is missing. */
@@ -1697,6 +1700,8 @@ const swapState = (d: ScrubDeps, path: string, state: ScrubState, seen: string, 
 		writeReplaced(d, path, state, replaced);
 		return replaced.aside;
 	};
+	// The lock can't be made in a folder that isn't there, and import has to bring a saved state back with it gone.
+	if (!isThere(dirname(path))) d.makeStoreDirs(path);
 	return lockedState(path, ROOT_WAIT, swap, rootRefused(path));
 };
 
