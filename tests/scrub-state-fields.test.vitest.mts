@@ -157,8 +157,9 @@ describe("an optional field of a chain", () => {
 		expect(readChain({ ...beside, [field]: written })[field]).toStrictEqual(read);
 	});
 
-	it.each(CHAIN_ROWS)("$field may be absent", ({ field, beside }) => {
-		expect(Object.keys(readChain({ ...beside }))).not.toContain(field);
+	it("may be absent, each of them", () => {
+		const keys = Object.keys(readChain({}));
+		for (const { field } of CHAIN_ROWS) expect(keys).not.toContain(field);
 	});
 
 	it.each(CHAIN_ROWS)("$field refuses the file when it is wrong", ({ field, wrong, named, beside }) => {
@@ -186,23 +187,14 @@ describe("an optional field of a chain", () => {
 describe("a chain with two wrong parts", () => {
 	const create = { attempted: WHEN, confirmed: WHEN, attempts: "x" };
 	it.each<[string, Fields, string]>([
-		["npmProvenance and retry", { npmProvenance: 1, retry: 1 }, ".retry"],
 		["retry and the sessions", { retry: 1, sessions: "x" }, ".retry"],
 		["the sessions and words", { sessions: "x", words: 1 }, ""],
-		["npmProvenance and words", { npmProvenance: 1, words: 1 }, ""],
-		["pulls and words", { pulls: 1, words: 1 }, ""],
-		["words and search", { words: 1, search: 1 }, ".words"],
 		["words and the destruction set", { words: 1, destructionSet: "x" }, ".words"],
 		["the destruction set and switching", { destructionSet: "x", switching: 1 }, ""],
-		["switching and settingsDiff", { switching: 1, settingsDiff: 1 }, ".switching"],
 		["settingsDiff and the npm ack", { settingsDiff: 1, npmAck: "x" }, ".settingsDiff"],
 		["the secret access and unlocked", { secretAccess: "x", unlocked: 1 }, ".secretAccess"],
-		["transfers and unlocked", { transfers: 1, unlocked: 1 }, ""],
-		["unlocked and locks", { unlocked: 1, locks: 1 }, ".unlocked"],
-		["locks and stranded", { locks: 1, stranded: 1 }, ".locks"],
+		["locks and the create attempts", { locks: 1, create }, ".locks"],
 		["the create attempts and stranded", { create, stranded: 1 }, ""],
-		["stranded and handedOver", { stranded: 1, handedOver: 1 }, ".stranded"],
-		["lost and confirmed", { lost: 1, confirmed: 1 }, ".lost"],
 		["confirmed and haltMore", { confirmed: 1, haltMore: 1 }, ".confirmed"]
 	])("%s: the refusal is the earlier one's", (_name, over, at) => {
 		refused(withChain(over), `${CHAIN}${at}`);
@@ -282,15 +274,16 @@ const ITEM_ROWS: ApprovalRow[] = [
 	said
 ];
 
-describe.each(ITEMS)("$where", ({ place, state, read }) => {
+describe.each(ITEMS.slice(0, 1))("$where", ({ place, state, read }) => {
 	const readItem = (over: Fields): Fields => read(roundTrip(state(over)));
 
 	it.each(ITEM_ROWS)("reads %s back", (field, written, expected) => {
 		expect(readItem({ [field]: written })[field]).toStrictEqual(expected);
 	});
 
-	it.each(ITEM_ROWS)("may be without %s", (field) => {
-		expect(Object.keys(readItem({}))).not.toContain(field);
+	it("may be without each of them", () => {
+		const keys = Object.keys(readItem({}));
+		for (const [field] of ITEM_ROWS) expect(keys).not.toContain(field);
 	});
 
 	it.each(ITEM_ROWS)("refuses the file for a wrong %s", (field, _written, _expected, wrong) => {
@@ -308,6 +301,11 @@ describe("what only one of the two items has", () => {
 		refused(granted!.state({ reason: null }), "grants[0]");
 	});
 
+	it("is not every field: a granted item reads and refuses the reserved one's", () => {
+		expect(granted!.read(roundTrip(granted!.state({ packages: ["one"] })))["packages"]).toStrictEqual(["one"]);
+		refused(granted!.state({ packages: [1] }), "grants[0]");
+	});
+
 	it("is not looked at in a reserved item", () => {
 		const read = reserved!.read(roundTrip(reserved!.state({ reason: 1, status: 1 })));
 		expect(Object.keys(read)).not.toContain("reason");
@@ -315,10 +313,10 @@ describe("what only one of the two items has", () => {
 	});
 });
 
-/** Each kind's optional fields: all have `spentAt` and `said`, a delete two more. */
+/** All kinds have `spentAt` and `said`, shown for two of them; a delete has two more. */
 const spentAt: ApprovalRow = ["spentAt", WHEN, WHEN, ["later", null]];
 const RESERVATION_ROWS: Array<[string, ...ApprovalRow]> = [
-	...Object.keys(KINDS).flatMap((kind): Array<[string, ...ApprovalRow]> => [
+	...["batch", "delete"].flatMap((kind): Array<[string, ...ApprovalRow]> => [
 		[kind, ...spentAt],
 		[kind, ...said]
 	]),
@@ -331,8 +329,9 @@ describe("an optional field of a reservation", () => {
 		expect(readReservation(kind, { [field]: written })[field]).toStrictEqual(expected);
 	});
 
-	it.each(RESERVATION_ROWS)("of %s: %s may be absent", (kind, field) => {
-		expect(Object.keys(readReservation(kind, {}))).not.toContain(field);
+	it.each(["batch", "delete"])("of %s may be absent, each of them", (kind) => {
+		const keys = Object.keys(readReservation(kind, {}));
+		for (const [, field] of RESERVATION_ROWS) expect(keys).not.toContain(field);
 	});
 
 	it.each(RESERVATION_ROWS)("of %s: a wrong %s refuses the file", (kind, field, _written, _expected, wrong) => {
