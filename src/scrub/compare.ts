@@ -1,7 +1,31 @@
 /** How two reads of the same settings are compared. */
 
+import type { Unread } from "../core/verbs/scrub/rest.ts";
 import { isRecord, isRecordArray } from "./narrow.ts";
 import { asRecord } from "./types.ts";
+
+export type NotRead = { unread: Unread | undefined };
+export type Row<T> = { name: string; of: (side: T) => unknown; same: (a: unknown, b: unknown) => boolean };
+
+const notRead = (v: unknown): NotRead | undefined => {
+	if (v === undefined) return { unread: undefined };
+	if (typeof v !== "object" || v === null || !("unread" in v)) return undefined;
+	return { unread: isUnread(v.unread) ? v.unread : undefined };
+};
+const isUnread = (v: unknown): v is Unread => isRecord(v) && typeof v.why === "string";
+
+/** Which rows differ. One that either side couldn't read is `unread`, never `changed` and never left out. */
+export function differences<T>(before: T, now: T, rows: Row<T>[]): { changed: string[]; unread: { name: string; why?: Unread }[] } {
+	const changed: string[] = [];
+	const unread: { name: string; why?: Unread }[] = [];
+	for (const row of rows) {
+		const sides = [row.of(before), row.of(now)];
+		const [failed] = sides.flatMap((side) => notRead(side) ?? []);
+		if (failed) unread.push({ name: row.name, ...(failed.unread ? { why: failed.unread } : {}) });
+		else if (!row.same(sides[0], sides[1])) changed.push(row.name);
+	}
+	return { changed, unread };
+}
 
 /** A text GitHub may give as missing, null or "": all the same setting. */
 const textOf = (v: unknown): string => String(v ?? "");
