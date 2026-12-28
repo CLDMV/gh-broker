@@ -161,6 +161,16 @@ describe("approving an opening asks what the draw asks", () => {
 		expect(h.readState().grants ?? []).toHaveLength(0);
 	});
 
+	it("a chain opened while holding is read: the section refuses, and the code isn't used", async () => {
+		const { h, approve } = await reserved();
+		fn(h.github.holdingMarker).mockImplementation(async () => {
+			await saved(h, chains);
+			return undefined;
+		});
+		await expect(approve()).rejects.toThrow(/the repo already has an unfinished scrub chain/);
+		expect(h.gate.authorizeOnce).not.toHaveBeenCalled();
+	});
+
 	it.each(["holdingIssues", "holdingMarker"] as const)("a failed read of %s leaves the approval standing", async (read) => {
 		const { h, approve } = await reserved();
 		fn(h.github[read]).mockRejectedValueOnce(new Error("read down"));
