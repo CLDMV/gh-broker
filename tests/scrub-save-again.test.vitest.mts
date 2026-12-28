@@ -411,3 +411,60 @@ describe("a refusal of the state lock", () => {
 		expect(saveRefused(unmade)).toBe(false);
 	});
 });
+
+describe("a retaken snapshot whose first save is refused", () => {
+	const atOpen = {
+		takenAt: iso(T0),
+		format: 1,
+		kinds: { collaborators: [], teams: [], webhooks: [] },
+		issueState: {},
+		orgSecretAccess: { actions: ["KEPT"], dependabot: [], variables: [] }
+	};
+	const now = {
+		kinds: { collaborators: [{ login: "mallory", role_name: "read" }], teams: [], webhooks: [] },
+		issueState: {},
+		orgSecretAccess: { actions: ["KEPT", "ADDED"], dependabot: [], variables: [] }
+	};
+
+	/** `once` gets in the way of the save, after the settings are read. */
+	async function retaken(once: (h: Harness) => void) {
+		const h = harness({
+			chains: [
+				chainFixture({
+					phase: "snapshotted",
+					snapshot: atOpen,
+					sessions: [{ ...session, declared: { snapshot: 2 }, remaining: { snapshot: 2 } }]
+				})
+			]
+		});
+		fn(h.github.readSnapshot).mockImplementation(async () => {
+			once(h);
+			return structuredClone(now);
+		});
+		const result = (await h.call({ action: "settings_snapshot", scrubToken: "tok-1" })) as Record<string, unknown>;
+		return { result, chain: h.readState().scrubs["scrub-1"]!.chains[0]! };
+	}
+
+	const leftOut = { collaborators: ["mallory (new)"], secrets: ["ADDED (new, actions)"] };
+
+	it("names what it leaves out once, and all of it", async () => {
+		const { result, chain } = await retaken((h) => {
+			const write = h.store.write.bind(h.store);
+			vi.spyOn(h.store, "write").mockImplementationOnce((state, lines) => {
+				writeScrubFile(h.statePath, h.readState(), OWNER);
+				write(state, lines);
+			});
+		});
+		expect(result.skipped).toEqual(leftOut);
+		expect(chain.snapshot!.orgSecretAccess.actions).toEqual(["KEPT"]);
+		expect(chain.sessions[0]!.remaining.snapshot).toBe(1);
+	});
+
+	it("is saved when the file was gone between the look and the read", async () => {
+		const { result, chain } = await retaken((h) => {
+			vi.spyOn(h.store, "read").mockReturnValueOnce({ ok: false, since: iso(T0), busy: "ENOENT" });
+		});
+		expect(result.skipped).toEqual(leftOut);
+		expect(chain.sessions[0]!.remaining.snapshot).toBe(1);
+	});
+});
