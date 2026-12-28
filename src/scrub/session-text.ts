@@ -184,8 +184,9 @@ export function furtherSessionText(s: FurtherSession): FurtherText {
 		const waitsForCode = past && codeToCome;
 		const then = (here && !more) || !can(action) ? undefined : word(false, waitsForCode);
 		if (then !== undefined) (waitsForCode ? afterDelete : later).push(then);
+		// An action is an entry whether or not it has words of its own here: `comment_rebuild` is named with `issue_rebuild`.
 		// The covered delete is one entry, "delete the original", in every phase: `repo_delete` adds none of its own.
-		if (action !== "repo_delete" && (text !== undefined || then !== undefined)) may(action, text !== undefined || !waitsForCode);
+		if (action !== "repo_delete" && (here || can(action))) may(action, here || !waitsForCode);
 	}
 
 	const rest: string[] = [];
