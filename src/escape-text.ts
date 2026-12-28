@@ -57,3 +57,6 @@ export function cleanHaltText(text: string, limit = REASON_LIMIT): string {
 export function sentence(text: string): string {
 	return /[.!?…]$|\.[)\]]$/.test(text) ? text : `${text}.`;
 }
+
+/** A scrub command's words as printed for root: after `--`, which ends the flags, when one of them starts with a dash. */
+export const scrubWords = (words: string[]): string[] => (words.some((w) => w.startsWith("-")) ? ["--", ...words] : words);
