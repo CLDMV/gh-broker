@@ -24,7 +24,9 @@ import { dirname, join } from "node:path";
 import { escapedOutput, scrubCommand, scrubHelp, type ScrubDeps } from "../src/cli/scrub.ts";
 import { mark } from "../src/lock.ts";
 import { hashToken } from "../src/scrub/reservations.ts";
+import { switchLeft } from "../src/scrub/service.ts";
 import { readScrubFile } from "../src/scrub/store.ts";
+import type { ChainRecord } from "../src/scrub/types.ts";
 import { T0, chainFixture, cleanHarnessDirs, grantFixture, harness, iso } from "./scrub-batch-harness.mts";
 
 beforeEach(() => {
@@ -90,13 +92,16 @@ describe("status", () => {
 		expect(r.text()).not.toContain("c1a2b3c4d5e6f7a8");
 	});
 
-	it("names the next command of a halt and of an unsettled transfer, with the names quoted", async () => {
+	it("names the next command of a halt and of an unsettled transfer, one a line, with the names quoted", async () => {
 		const chain = chainFixture({ oldName: "example-org/it's", halt: halt("quieting"), movedOut: pendingMove });
 		const r = root(harness({ chains: [chain] }));
 		await r.run();
 		const name = `'example-org/it'\\''s'`;
+		const resolve = `Next for example-org/it's: sudo gh-broker scrub resolve ${name} 'I_node1'`;
+		expect(r.lines).toContain("If the agent can't go on by itself:");
 		expect(r.text()).toContain(`sudo gh-broker scrub resume ${name} --`);
-		expect(r.text()).toContain(`sudo gh-broker scrub resolve ${name} 'I_node1' --not-transferred`);
+		expect(r.lines).toContain(`${resolve} --not-transferred`);
+		expect(r.lines).toContain(`${resolve} --adopted <node id>`);
 		expect(r.text()).toContain("sudo gh-broker scrub hand-over <scrub id or repo> --agent <user> --key <sha256>");
 	});
 
@@ -105,6 +110,105 @@ describe("status", () => {
 		const r = root(harness({ chains: [chain] }));
 		await r.run();
 		expect(r.text()).toContain("sudo gh-broker scrub retire 'example-org/repo'");
+	});
+
+	const prod = {
+		name: "prod",
+		detail: { name: "prod", protection_rules: [{ type: "wait_timer", wait_timer: 30 }] },
+		variables: { total_count: 0, variables: [] },
+		branchPolicies: { total_count: 0, branch_policies: [] },
+		secretCount: 0
+	};
+	const snapshot = chainFixture().snapshot as { kinds: Record<string, unknown> };
+	const withKinds = (kinds: Record<string, unknown>) => ({ ...snapshot, kinds: { ...snapshot.kinds, ...kinds } });
+	const NEXT = "Next for example-org/repo: sudo gh-broker scrub";
+	const switched = chainFixture({ switching: { actions: iso(T0) } });
+
+	it.each([
+		[
+			"a delete without an answer",
+			{ deleteSent: [iso(T0 - 3_600_000)] },
+			`Next for example-org/repo: after ${iso(T0 + 82_800_000)}: sudo gh-broker scrub resolve 'example-org/repo' delete`
+		],
+		["a claim left over", { claim: { number: 5, intent: "rebuild", at: iso(T0 - 3_600_000) } }, `${NEXT} resolve 'example-org/repo' claim`],
+		[
+			"a restore item that failed",
+			{ snapshot: withKinds({ labels: [{ name: "bug" }] }), restoreFailures: { labels: [{ item: "bug", status: 422 }] } },
+			`${NEXT} waive 'example-org/repo' 'labels' 'bug' --reason <text>`
+		],
+		[
+			"a restored environment that waits",
+			{ snapshot: withKinds({ meta: { private: false }, environments: [prod] }), restoreKinds: { environments: ["prod"] } },
+			`${NEXT} waive 'example-org/repo' 'environments' 'prod' --reason <text>`
+		],
+		["a lock still owed", { unlocked: { "7": { reason: null } } }, `${NEXT} waive 'example-org/repo' 'lock' '7' --reason <text>`],
+		["Actions maybe on", { switching: { actions: iso(T0) } }, switchLeft(switched as unknown as ChainRecord)]
+	])("names the way on for %s", async (_what, over, line) => {
+		const r = root(harness({ chains: [chainFixture(over)] }));
+		await r.run();
+		expect(r.lines).toContain(line);
+	});
+
+	it("names nothing for a claim a call may still hold", async () => {
+		const r = root(harness({ chains: [chainFixture({ claim: { number: 5, intent: "rebuild", at: iso(T0) } })] }));
+		await r.run();
+		expect(r.text()).not.toContain("Next for");
+	});
+
+	const LOCK = "Scrub scrub-1 holds the lock on the holding repo with no unfinished chain: sudo gh-broker scrub lock-clear 'scrub-1'";
+	const ended = chainFixture({ phase: "finished", sessions: [], finishedAt: iso(T0) });
+
+	it.each([
+		["a scrub without a chain", [], []],
+		["an ended chain", [ended], []],
+		["an ended chain that is named", [ended], ["example-org/repo"]]
+	])("names lock-clear for the lock of %s", async (_what, chains, args) => {
+		const r = root(harness({ chains }));
+		await r.run(...args);
+		expect(r.lines).toContain(LOCK);
+		expect(r.lines).not.toContain("No scrub chains and no batch approvals.");
+	});
+
+	it("names no lock-clear while the scrub has an unfinished chain", async () => {
+		const r = root(harness());
+		await r.run();
+		expect(r.text()).not.toContain("lock-clear");
+	});
+
+	const WAIT = "A call is running. Look again when it is done; if it hangs, restart the broker.";
+	const stuck = () => chainFixture({ movedOut: pendingMove, claim: { number: 5, intent: "rebuild", at: iso(T0 - 3_600_000) } });
+
+	it("names no command for records and claims while a call runs", async () => {
+		const h = harness({ chains: [stuck()] });
+		const done = mark(runningOf(h), "one");
+		const during = root(h);
+		await during.run();
+		expect(during.text()).not.toContain("scrub resolve");
+		expect(during.lines).toContain(WAIT);
+		done();
+		const after = root(h);
+		await after.run();
+		expect(after.text()).toContain("scrub resolve");
+		expect(after.lines).not.toContain(WAIT);
+	});
+
+	it("names no command for records and claims when it can't tell whether a call runs", async () => {
+		const h = harness({ chains: [stuck()] });
+		rmSync(runningOf(h), { recursive: true });
+		const r = root(h);
+		await r.run();
+		expect(r.text()).not.toContain("scrub resolve");
+		expect(r.lines).toContain(WAIT);
+	});
+
+	it("says for a file of a newer version which broker to install, and names no reset", async () => {
+		const h = harness();
+		writeFileSync(h.statePath, JSON.stringify({ ...JSON.parse(bytes(h)), version: 2 }));
+		const r = root(h);
+		expect(await r.run()).toBe(1);
+		expect(r.text()).toContain("written by another version of the broker; install that one");
+		expect(r.text()).not.toContain("scrub reset");
+		expect(r.text()).not.toContain("scrub import");
 	});
 
 	it("shows one chain where one is named, in any case, and refuses a name nothing has", async () => {
