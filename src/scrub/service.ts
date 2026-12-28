@@ -34,6 +34,7 @@
  *   once the startup id check settles; a corrupt store fails closed for scrub.
  */
 
+import { changeable, day, lackedMarks, sameMilestone, sameName } from "./marks.ts";
 import { environmentProblem } from "../core/verbs/scrub/snapshot.ts";
 import { createHmac, randomBytes, timingSafeEqual } from "node:crypto";
 import { audit } from "../audit.ts";
@@ -87,6 +88,7 @@ import {
 	endChain,
 	liveShares,
 	destructionGrown,
+	issuesInHolding,
 	globalShare,
 	grantExpiry,
 	grantLive,
@@ -119,6 +121,9 @@ import { PACKAGE_NAME_MAX } from "../core/verbs/npm-registry.ts";
 import { answerStatus, errMessage, errStatus, isRecord, isRecordArray } from "./narrow.ts";
 import { cleanHaltText, escapeText, scrubWords, sentence, UPSTREAM_LIMIT } from "../escape-text.ts";
 import { shellQuote } from "../shell-quote.ts";
+
+/** The issues one `abort` call goes past before it stops. */
+const ABORT_SKIPS = 10;
 
 /**
  * A refusal the scrub dispatcher produced. `scrub` carries the audit context (design #291
@@ -976,6 +981,9 @@ export class ScrubService implements ScrubVerbs {
 	private readonly now: () => number;
 	private readonly sleep: (ms: number) => Promise<void>;
 	/** Last reserve-refusal audit per connection, for the one-row-per-minute coalescing (§3b). */
+	/** Per chain nonce, the issues `abort` went past when it last stopped at its limit, to be looked at after the others.
+	 * Only an order, so it isn't stored: after a restart the next call starts at the top again. */
+	private readonly abortSkipped = new Map<string, string[]>();
 	private readonly refusalAudits = new Map<string, number>();
 	/** The broker-wide write pacer (design #291 §3): every scrub GitHub write takes a slot
 	 * here after its durable write and before the call, so parallel chains stay inside
@@ -5086,7 +5094,8 @@ export class ScrubService implements ScrubVerbs {
 	 * Save what a counted call read from GitHub, while it has changed nothing there; when `section` throws, give its op back.
 	 * A state write that throws leaves the state file as it was. An archive write can throw with the new archive already in
 	 * place (its folder can't be synced), and the op is given back all the same.
-	 * `done` ends a refusal of the scope, `untouched` says what stays.
+	 * `done` ends a refusal of the scope, `untouched` says what stays. With `written`, what the call had already changed
+	 * on GitHub, nothing is given back.
 	 */
 	private async saveOrRefund(
 		start: StartScope & { session: SessionRecord },
@@ -5094,7 +5103,7 @@ export class ScrubService implements ScrubVerbs {
 		context: ScrubAudit,
 		spent: SessionRecord,
 		budget: string,
-		texts: { done: string; untouched: string },
+		texts: { done: string; untouched: string; written?: string },
 		section: (state: ScrubState, found: { scrub: ScrubRecord; chain: ChainRecord }) => void
 	): Promise<void> {
 		let busy = false;
@@ -5104,7 +5113,7 @@ export class ScrubService implements ScrubVerbs {
 			const read = this.store.read();
 			if (!read.ok) {
 				busy = read.busy !== undefined;
-				throw unreadRefusal(read, new Error(unusableState(read, "unsent")));
+				throw unreadRefusal(read, new Error(unusableState(read, texts.written === undefined ? "unsent" : "started")));
 			}
 			return read.state;
 		};
@@ -5120,6 +5129,8 @@ export class ScrubService implements ScrubVerbs {
 		);
 		await saving.catch(async (err) => {
 			if (err instanceof ScrubRefusal) throw err;
+			if (texts.written !== undefined)
+				throw new ScrubRefusal(`${errMessage(err)} — ${texts.written}, so the op stays spent`, { scrub: context });
 			const refund = await this.refundBudget(start, spent, budget);
 			const again = busy && wasRefunded(refund) ? "; try again" : "";
 			throw new ScrubRefusal(`${errMessage(err)} — ${texts.untouched}, and ${refund}${again}`, { scrub: context });
@@ -5270,6 +5281,8 @@ export class ScrubService implements ScrubVerbs {
 	}
 
 	private isRateLimit(err: unknown): boolean {
+		// A node read that hit the GraphQL limit says so itself: it stays an unknown outcome for a refund.
+		if (isRecord(err) && err.rateLimited === true) return true;
 		const status = errStatus(err);
 		if (isRecord(err) && isRecordArray(err.graphqlErrors) && err.graphqlErrors.some((e) => e.type === "RATE_LIMITED"))
 			return this.isRefundable(err);
@@ -5342,45 +5355,123 @@ export class ScrubService implements ScrubVerbs {
 	 * oldest failure first, each read: one in holding is sent again (`holding` is its number there), one in the old repo
 	 * is back already (`back`), and every other answer skips it with the reason; ones GitHub doesn't find are then looked for
 	 * in the old repo. */
-	private async nextToReturn(scope: { scrub: ScrubRecord; chain: ChainRecord }): Promise<{
+	private async nextToReturn(
+		scope: { scrub: ScrubRecord; chain: ChainRecord },
+		context: ScrubAudit & { scrubId: string }
+	): Promise<{
 		pick?: string;
 		holding?: number;
 		back?: { keys: string[]; nodes: Array<{ number: number; nodeId: string }> };
 		skipped: string[];
+		/** Set when the call stopped at its limit of skipped issues. */
+		more?: boolean;
 		/** Set when a skipped issue is one that running `abort` again alone won't return. */
 		retire?: boolean;
 	}> {
 		const { chain } = scope;
 		const out = Object.entries(chain.movedOut).filter(([k, v]) => v.resolution === "in-holding" && !k.startsWith("pending:"));
 		const retry = chain.retry ?? [];
-		const [fresh] = out.filter(([k]) => !retry.includes(k)).sort((a, b) => a[1].originalNumber - b[1].originalNumber);
 		const skipped: string[] = [];
-		if (fresh) return { pick: fresh[0], skipped };
-		const lost: Array<[string, ChainRecord["movedOut"][string]]> = [];
+		const passed: string[] = [];
+		let stopped: ScrubRefusal | undefined;
+		// Set when an issue's place or marks weren't looked at: the lost ones can't be counted then.
 		let unread = false;
+		const halt = (what: string, err: unknown): never => {
+			stopped = new ScrubRefusal(
+				`abort stopped and sent nothing: ${what} could not be read (${escapeText(errMessage(err))}). Run abort again later.`,
+				{ scrub: context }
+			);
+			throw stopped;
+		};
+		// What every issue is compared with is read once a call, and a failure of it ends the call.
+		const once = <T>(what: string, read: () => Promise<T>): (() => Promise<T>) => {
+			let answer: Promise<T> | undefined;
+			return () =>
+				(answer ??= read().catch((err: unknown) => {
+					if (err === stopped) throw err;
+					return halt(what, err);
+				}));
+		};
+		const identity = once(chain.oldName, () => this.gh.identity(chain.oldName));
+		// With the old repo gone there is nothing to lack a mark: the transfer refuses and names the way out.
+		const there = async <T>(read: () => Promise<T>): Promise<T | undefined> =>
+			(await identity())?.id === chain.oldId ? read() : undefined;
+		const lists = {
+			labels: once(`the labels of ${chain.oldName}`, () => there(() => this.gh.labels(chain.oldName))),
+			milestones: once(`the milestones of ${chain.oldName}`, () => there(() => this.gh.milestones(chain.oldName))),
+			/** A failed read of one issue only skips it, unless GitHub asks to stop. */
+			stop: (err: unknown, what: string): void => {
+				if (err === stopped) throw err;
+				if (this.isRateLimit(err)) halt(what, err);
+				unread = true;
+			}
+		};
+		// An issue that would lose a label or its milestone, or whose marks can't be read, is skipped like any other.
+		const movable = async (nodeId: string, number: number): Promise<boolean> => {
+			const why = await this.marksWhy(
+				nodeId,
+				chain.oldName,
+				number,
+				"Create or change it there",
+				(lacked) =>
+					// What is taken off is gone with the abort, so it is written down.
+					this.manualLine(
+						context.scrubId,
+						chain.oldName,
+						`abort: issue #${number} has ${lacked}, which ${chain.oldName} lacks. If it is taken off to move it back, put it on again by hand.`,
+						true
+					),
+				lists
+			);
+			if (why === undefined) return true;
+			skipped.push(why);
+			passed.push(nodeId);
+			return false;
+		};
+		const fresh = out.filter(([k]) => !retry.includes(k)).sort((a, b) => a[1].originalNumber - b[1].originalNumber);
+		const seen = this.abortSkipped.get(chain.nonce) ?? [];
+		// Fresh ones, then those to send again; what an earlier call went past comes after both.
+		const queue = [...fresh.map(([k]) => k), ...retry].sort((a, b) => seen.indexOf(a) - seen.indexOf(b));
+		const lost: Array<[string, ChainRecord["movedOut"][string]]> = [];
 		let retire = false;
-		for (const nodeId of retry) {
+		let more = false;
+		for (const nodeId of queue) {
 			const record = out.find(([k]) => k === nodeId)?.[1];
 			if (!record) continue;
+			if (skipped.length >= ABORT_SKIPS) {
+				more = unread = true;
+				break;
+			}
+			if (!retry.includes(nodeId)) {
+				if (await movable(nodeId, record.originalNumber)) return { pick: nodeId, skipped };
+				continue;
+			}
 			const issue = `#${record.originalNumber}`;
 			try {
 				const node = await this.gh.issueNodeById(nodeId);
 				const old = { oldId: chain.oldId, number: record.originalNumber };
 				const place = await sourcePlace(node, old, async () => this.holdingIdFor("abort's read"));
-				if (place.at === "holding") return { pick: nodeId, holding: place.node.number, skipped };
+				if (place.at === "holding") {
+					if (await movable(nodeId, record.originalNumber)) return { pick: nodeId, holding: place.node.number, skipped };
+					continue;
+				}
 				if (place.at === "old" || place.at === "renumbered")
 					return { pick: nodeId, back: { keys: [nodeId], nodes: [place.node] }, skipped };
 				retire = true;
 				if (place.at === "unfound") lost.push([nodeId, record]);
-				else
+				else {
+					passed.push(nodeId);
 					skipped.push(
 						`${issue} is in another repo (id ${place.node.repoDatabaseId}): transfer it into the holding repo, then run abort again`
 					);
+				}
 			} catch (err) {
-				unread = true;
+				lists.stop(err, `issue ${issue}`);
+				passed.push(nodeId);
 				skipped.push(`${issue} could not be read (${escapeText(errMessage(err))}): run abort again`);
 			}
 		}
+		if (more) this.abortSkipped.set(chain.nonce, [...seen.filter((n) => !passed.includes(n)), ...passed]);
 		const gone = (group: typeof lost): string =>
 			`${group.map(([, m]) => `#${m.originalNumber}`).join(", ")} ${group.length === 1 ? "is" : "are"} not found by GitHub (deleted, moved, or hidden from the token)`;
 		const looked = new Set<number>();
@@ -5390,7 +5481,7 @@ export class ScrubService implements ScrubVerbs {
 			looked.add(second);
 			const group = lost.filter(([, m]) => mayBeOf(m, second));
 			if (unread) {
-				skipped.push(gone(group));
+				skipped.push(more ? `${gone(group)}: looked up in the old repo once ten or fewer others are left to skip` : gone(group));
 				continue;
 			}
 			try {
@@ -5403,7 +5494,7 @@ export class ScrubService implements ScrubVerbs {
 			}
 		}
 		if (lost.length > 0 && looked.size === 0) skipped.push(`${gone(lost)}, with no creation time recorded to look up by`);
-		return { skipped, retire };
+		return { skipped, retire, more };
 	}
 
 	/** The issues of the old repo that are the lost records that may be of one second, or why that can't be told. Which is which can't
@@ -5585,8 +5676,8 @@ export class ScrubService implements ScrubVerbs {
 	}
 
 	/** Queues a line for manual.md: saved with the state write of the section it is called in, or at once. Never throws. */
-	private manualLine(scrubId: string, chainName: string, line: string): void {
-		this.store.queue(`${scrubId} ${chainName}: ${line}`);
+	private manualLine(scrubId: string, chainName: string, line: string, once = false): void {
+		this.store[once ? "queueOnce" : "queue"](`${scrubId} ${chainName}: ${line}`);
 	}
 
 	/** The day an aborted chain's archive is deleted, queued for manual.md; undefined for a chain that is kept. */
@@ -6175,9 +6266,10 @@ export class ScrubService implements ScrubVerbs {
 				scrub: context
 			});
 		}
-		const labelNames = new Set(holding.labels.map((l) => (isRecord(l) ? String(l.name ?? "").toLowerCase() : "")));
-		const milestoneTitles = new Set(holding.milestones.map((m) => (isRecord(m) ? String(m.title ?? "") : "")));
 		let created = 0;
+		/** What becomes of the counted op when the call ends early: given back only while nothing was created. */
+		const counted = async (): Promise<string> =>
+			created === 0 ? `and ${await this.refundBudget(scope, scope.session, "holdingMeta")}` : "so the op stays spent";
 		const create = async (what: string, call: () => Promise<void>): Promise<void> => {
 			await this.pacer.acquire();
 			try {
@@ -6185,27 +6277,17 @@ export class ScrubService implements ScrubVerbs {
 				created++;
 			} catch (err) {
 				if (this.isRefundable(err)) {
-					if (created === 0) {
-						const refund = await this.refundBudget(scope, scope.session, "holdingMeta");
-						throw new ScrubRefusal(`${what} could not be created (${errMessage(err)}) — nothing was written, and ${refund}`, {
-							scrub: context
-						});
-					}
-					// Items were created before the failure: the op stays spent (the refund is
-					// only for a call that proved nothing was written).
-					throw new ScrubRefusal(
-						`${what} could not be created (${errMessage(err)}) — ${created} item(s) were created first, so the op stays spent`,
-						{
-							scrub: context
-						}
-					);
+					const wrote = created === 0 ? "nothing was written" : `${created} item(s) were created first`;
+					throw new ScrubRefusal(`${what} could not be created (${errMessage(err)}) — ${wrote}, ${await counted()}`, {
+						scrub: context
+					});
 				}
 				throw err;
 			}
 		};
 		for (const item of snapshotRows("labels", snapshot.kinds.labels)) {
 			const name = item.name;
-			if (typeof name !== "string" || labelNames.has(name.toLowerCase())) continue;
+			if (typeof name !== "string" || holding.labels.some((l) => isRecord(l) && sameName(name, l.name))) continue;
 			await create(`the label "${name}"`, () =>
 				this.gh.createHoldingLabel({
 					name,
@@ -6214,11 +6296,44 @@ export class ScrubService implements ScrubVerbs {
 				})
 			);
 		}
+		// A milestone of the name with another day, left from an earlier scrub, gets this day when nothing relies on it.
+		// The holding lock keeps every other scrub out; this scrub's other chains are looked at.
+		const used: string[] = [];
 		for (const item of snapshotRows("milestones", snapshot.kinds.milestones)) {
 			const title = item.title;
-			if (typeof title !== "string" || milestoneTitles.has(title)) continue;
+			const due_on = item.due_on;
+			if (typeof title !== "string" || holding.milestones.some((m) => sameMilestone({ title, due_on }, m))) continue;
+			let change: number | undefined;
+			if (holding.milestones.some((m) => isRecord(m) && sameName(title, m.title))) {
+				// Read again right before the change: issues may have arrived since. A date can't be taken off.
+				const now = await this.gh.holdingMilestones().catch(async (err: unknown) => {
+					const why = `the holding milestones could not be read (${errMessage(err)}) — ${created} item(s) were created, ${await counted()}`;
+					throw new ScrubRefusal(why, { scrub: context });
+				});
+				let relied: Array<Record<string, unknown>> = [];
+				const sofar = `${created} item(s) were created`;
+				const texts = {
+					done: `${sofar}.`,
+					untouched: "nothing was created",
+					...(created === 0 ? {} : { written: sofar })
+				};
+				await this.saveOrRefund(scope, caller, context, scope.session, "holdingMeta", texts, (state) => {
+					relied = (state.scrubs[scope.scrub.scrubId]?.chains ?? [])
+						// The chains with issues still to move: those that can transfer out, and those with issues in holding.
+						.filter((c) => phaseRefusal("issue_transfer_out", c.phase) === undefined || issuesInHolding(c).length > 0)
+						.flatMap((c) => snapshotRows("milestones", c.snapshot?.kinds.milestones));
+				});
+				const row = now.find((m) => isRecord(m) && sameName(title, m.title));
+				const held = isRecord(row) ? day(row.due_on) : null;
+				change = held !== null && typeof due_on !== "string" ? undefined : changeable(row, relied);
+				if (change === undefined) {
+					used.push(`"${escapeText(title)}" (here ${day(due_on) ?? "no due date"}, in the holding repo ${held ?? "no due date"})`);
+					continue;
+				}
+			}
 			await create(`the milestone "${title}"`, () =>
 				this.gh.createHoldingMilestone({
+					...(change === undefined ? {} : { change }),
 					title,
 					...(item.state === "open" || item.state === "closed" ? { state: item.state } : {}),
 					...(typeof item.due_on === "string" ? { due_on: item.due_on } : {}),
@@ -6226,7 +6341,52 @@ export class ScrubService implements ScrubVerbs {
 				})
 			);
 		}
+		if (used.length > 0) {
+			throw new ScrubRefusal(
+				`the holding repo has the milestone ${used.join(", ")} and can't change it now: issues there use it, a repo of this scrub still has issues to move with it, or its date would have to be taken off (do that by hand). Finish the other repo first: once its issues are back, holding_labels changes it and nothing is lost. If nothing will free it, note it down, take it off the issues of ${scope.chain.oldName} and move them without it. ${created} item(s) were created or changed, ${await counted()}.`,
+				{ scrub: context }
+			);
+		}
 		return { result: { created, phase: scope.chain.phase }, audit: context };
+	}
+
+	/** Why this issue can't move into `into` (the holding repo when undefined) without losing a label or its milestone,
+	 * or undefined when it can. A read that fails is a reason too. An issue GitHub no longer has is left to the transfer
+	 * back, which finds that out; the way out refuses it. */
+	private async marksWhy(
+		nodeId: string,
+		into: string | undefined,
+		issue: number,
+		make: string,
+		told?: (lacked: string) => void,
+		shared?: {
+			labels: () => Promise<unknown[] | undefined>;
+			milestones: () => Promise<unknown[] | undefined>;
+			stop: (err: unknown, what: string) => void;
+		}
+	): Promise<string | undefined> {
+		let found: ReturnType<typeof lackedMarks>;
+		try {
+			const marks = await this.gh.issueMarks(nodeId);
+			if (!marks) return into ? undefined : `issue #${issue} is not there to read, so it was not moved`;
+			const lists = shared ?? {
+				labels: () => (into ? this.gh.labels(into) : this.gh.holdingLabels()),
+				milestones: () => (into ? this.gh.milestones(into) : this.gh.holdingMilestones())
+			};
+			const labels = marks.labels.length === 0 ? [] : await lists.labels();
+			const milestones = marks.milestone ? await lists.milestones() : [];
+			if (!labels || !milestones) return undefined;
+			const where = into ?? `${this.holdingRepoName ?? "the holding repo"} (once no other repo's issues there carry it)`;
+			found = lackedMarks(marks, labels, milestones, where);
+		} catch (err) {
+			shared?.stop(err, `issue #${issue}`);
+			return `the labels and milestone of issue #${issue} could not be read (${escapeText(errMessage(err))}), so it was not moved`;
+		}
+		if (found.lacked.length === 0) return undefined;
+		const names = found.lacked.join(" and ");
+		told?.(names);
+		const from = into ? ` in ${this.holdingRepoName ?? "the holding repo"}` : "";
+		return `issue #${issue} has ${names}, which ${into ?? "the holding repo"} lacks, so moving it would drop that.${found.byHand ? "" : ` ${make}.`} If it can't be made the same there, note it down, take it off the issue${from}, then run this again`;
 	}
 
 	/**
@@ -6284,6 +6444,12 @@ export class ScrubService implements ScrubVerbs {
 			throw new ScrubRefusal(`issue #${lowest}'s repository is id ${node.repoId}, not the chain's old id ${scope.chain.oldId}`, {
 				scrub: context
 			});
+		const make =
+			scope.chain.phase === "snapshotted"
+				? "Run holding_labels first (settings_snapshot before it, for one added since)"
+				: "Create or change it there by hand";
+		const why = await this.marksWhy(node.nodeId, undefined, lowest, make);
+		if (why) throw new ScrubRefusal(`${why}. Nothing was spent.`, { scrub: context });
 		await this.requireOurMarker(context);
 		await this.store.run(() => {
 			const state = this.mustRead();
@@ -6473,10 +6639,10 @@ export class ScrubService implements ScrubVerbs {
 		await this.adoptPendingRecords(scope, action);
 		const current = this.resolveSentScope(this.mustRead(), action, scope);
 		const { chain } = current;
-		const next = await this.nextToReturn(current);
+		const next = await this.nextToReturn(current, { ...context, scrubId: scope.scrub.scrubId });
 		if (next.pick === undefined && next.skipped.length > 0)
 			throw new ScrubRefusal(
-				`abort can't return what is left on ${chain.oldName}, and sent nothing: ${next.skipped.join("; ")}${next.retire ? retireWay(chain) : ""}`,
+				`abort can't return what is left on ${chain.oldName}, and sent nothing: ${next.skipped.join("; ")}${next.more ? `. It stopped after ${ABORT_SKIPS} issues: run abort again for the next ones` : ""}${next.retire ? retireWay(chain) : ""}`,
 				{ scrub: context }
 			);
 		let aborted = false;
@@ -6564,7 +6730,16 @@ export class ScrubService implements ScrubVerbs {
 			return { result: { returned: 0, phase: aborted ? "aborted" : scope.chain.phase, ...kept() }, audit: context };
 		}
 		const done = (issues: NonNullable<typeof landed>) => ({
-			result: { ...issues, phase: phaseChanged ? "aborted" : scope.chain.phase, ...kept() },
+			result: {
+				...issues,
+				phase: phaseChanged ? "aborted" : scope.chain.phase,
+				...(next.skipped.length > 0
+					? {
+							skipped: { count: next.skipped.length, first: next.skipped.slice(0, 3), note: "skipped in this call" }
+						}
+					: {}),
+				...kept()
+			},
 			audit: context
 		});
 		if (landed) return done(landed);
@@ -9438,15 +9613,14 @@ export class ScrubService implements ScrubVerbs {
 		}
 	}
 
-	/** The snapshot's milestones that the recreated repo lacks, by title. */
+	/** The snapshot's milestones that the recreated repo lacks, by title and due day. */
 	private async restoreMilestones(chain: ChainRecord, applied: string[], failed: RestoreFailure[], reads: RestoreReads): Promise<void> {
 		const snapshotMilestones = snapshotRows("milestones", chain.snapshot?.kinds.milestones);
 		const listed = await this.listRead(chain, "milestones", failed, () => reads.milestones(chain.oldName));
 		if (!listed) return;
-		const have = new Set(listed.map((m) => m.title));
 		for (const milestone of snapshotMilestones) {
 			const title = typeof milestone.title === "string" ? milestone.title : "";
-			if (have.has(title)) {
+			if (listed.some((m) => sameMilestone({ title, due_on: milestone.due_on }, m))) {
 				// Already there: the item is satisfied — record it applied.
 				applied.push(title);
 				continue;
@@ -9916,6 +10090,9 @@ export class ScrubService implements ScrubVerbs {
 			throw new ScrubRefusal(`issue #${original} (node ${sourceNodeId}) is not on holding (its repo is id ${node.repoDatabaseId})`, {
 				scrub: context
 			});
+		const make = "Run settings_restore for labels and milestones, or create or change it there by hand";
+		const why = node ? await this.marksWhy(sourceNodeId, scope.chain.oldName, original, make) : undefined;
+		if (why) throw new ScrubRefusal(`${why}. Nothing was spent.`, { scrub: context });
 		const spentSession = await this.claimInAction(
 			scope,
 			caller,

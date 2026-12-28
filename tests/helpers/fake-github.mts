@@ -1186,6 +1186,8 @@ export class FakeGitHub {
 							__typename: "Issue",
 							id: issue.node_id,
 							number: issue.number,
+							labels: { totalCount: issue.labels.length, nodes: issue.labels.map((l) => ({ name: l.name })) },
+							milestone: null,
 							repository: { databaseId: this.repos.get(node.repo.toLowerCase())!.id }
 						}
 					}

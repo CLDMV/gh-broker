@@ -251,6 +251,7 @@ function harness(seed: ScrubState) {
 		pullCount: vi.fn(async () => 0),
 		issueNode: vi.fn(async () => ({ nodeId: "node-4", repoId: 11, createdAt: iso(T0) })),
 		issueNodeById: vi.fn(async (node: string) => ({ nodeId: node, number: 1, repoDatabaseId: node.startsWith("ph-") ? 42 : 2 })),
+		issueMarks: vi.fn(async () => ({ labels: [], milestone: null })),
 		transferIssueToHolding: vi.fn(async () => ({ nodeId: "n", number: 1 })),
 		transferNode: vi.fn(async () => ({ number: 1, fullName: REPO })),
 		findTransferredIssue: vi.fn(async () => ({ nodeId: "node-3", number: 1 })),
