@@ -24,6 +24,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { scrubCommand, writeScrubFile } from "../src/cli/scrub.ts";
 import { realDeps } from "../src/cli/real-deps.ts";
+import { restartedRecreate } from "../src/scrub/settle.ts";
 import { readScrubFile } from "../src/scrub/store.ts";
 import type { ScrubGithub } from "../src/scrub/github.ts";
 import type { ChainRecord, HaltRecord, ScrubState } from "../src/scrub/types.ts";
@@ -384,22 +385,27 @@ describe("the recreated repo is gone", () => {
 	});
 });
 
-describe("a call that runs while root starts over", () => {
-	it("records nothing from the repo that is gone", async () => {
-		let resumed = false;
+describe("a chain that starts over while a call runs", () => {
+	it("is not root's doing: the command is refused while the call runs, and the call records nothing of the repo that is gone", async () => {
+		let refused = "";
 		const createVariable = vi.fn(async () => {
-			resumed = await r.resume("--after-squat").then(
-				() => true,
-				() => false
-			);
+			refused = await root(h)
+				.resume("--after-squat")
+				.then(
+					() => "ran",
+					(err: Error) => err.message
+				);
+			// Past that refusal, a state with the chain started over must still not take what this call did.
+			const state = h.store.read();
+			state.scrubs["scrub-1"]!.chains[0] = restartedRecreate(state.scrubs["scrub-1"]!.chains[0]!);
+			h.store.write(state);
 		});
 		const h: Harness = built({ onboarding }, { createVariable });
-		const r = root(h);
 		const outcome = await h.call(actionArgs({ action: "settings_restore", kinds: ["variables"] })).then(
 			() => "recorded",
 			(err: Error) => err.message
 		);
-		expect(resumed).toBe(true);
+		expect(refused).toMatch(/a call of the broker is running/);
 		expect(outcome).toMatch(/no longer open/);
 		const untouched = { phase: "deleted", restoreKinds: {}, restoreFailures: {} };
 		expect(fields(h, untouched)).toEqual(untouched);
