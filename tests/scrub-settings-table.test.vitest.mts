@@ -195,7 +195,7 @@ describe("the names", () => {
 describe("settings_diff", () => {
 	const diffOf = async (live: Record<string, unknown>) => {
 		const snapshot = withKinds({ collaborators: COLLABORATORS, teams: TEAMS });
-		const h = restoreHarness(scrubFixture([chain({ onboarding, snapshot })]), {
+		const h = restoreHarness(scrubFixture([chain({ phase: "restored", onboarding, snapshot })]), {
 			readSnapshot: vi.fn(async () => ({ ...snapshot, kinds: { ...snapshot.kinds, ...live } }))
 		});
 		const out = (await h.call(actionArgs({ action: "settings_diff" }))) as { diff: Record<string, string> };
@@ -204,7 +204,7 @@ describe("settings_diff", () => {
 
 	it("does not take something that is no list for an empty one", async () => {
 		const snapshot = withKinds({ collaborators: [], teams: [] });
-		const h = restoreHarness(scrubFixture([chain({ onboarding, snapshot })]), {
+		const h = restoreHarness(scrubFixture([chain({ phase: "restored", onboarding, snapshot })]), {
 			readSnapshot: vi.fn(async () => ({ ...snapshot, kinds: { ...snapshot.kinds, collaborators: {}, teams: null } }))
 		});
 		const out = (await h.call(actionArgs({ action: "settings_diff" }))) as { diff: Record<string, string> };
