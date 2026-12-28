@@ -4781,6 +4781,13 @@ export class ScrubService implements ScrubVerbs {
 		this.store.queue(`${scrubId} ${chainName}: ${line}`);
 	}
 
+	/** The day an aborted chain's archive is deleted, queued for manual.md; undefined for a chain that is kept. */
+	private abortedArchive(scrubId: string, chain: ChainRecord): ReturnType<typeof archiveNotice> {
+		const archive = archiveNotice(chain);
+		if (archive) this.manualLine(scrubId, chain.oldName, `the chain was aborted. ${archive.text}`);
+		return archive;
+	}
+
 	/** Appends everything queued; a failure is logged, never thrown (the timer calls this with no one to catch it). */
 	private async settleManual(): Promise<void> {
 		try {
@@ -5657,6 +5664,9 @@ export class ScrubService implements ScrubVerbs {
 		// `pending:` key, and nothing downstream may see one.
 		await this.adoptPendingRecords(scope, action);
 		let aborted = false;
+		let archive: ReturnType<typeof archiveNotice>;
+		/** What abort's answer says of the archive of a chain it ended. */
+		const kept = (): { archive?: { until: string } } => (archive ? { archive: { until: archive.until } } : {});
 		let transfer: { nodeId: string; originalNumber: number } | undefined;
 		const transferUsed = (): { nodeId: string; originalNumber: number } => {
 			if (!transfer)
@@ -5688,7 +5698,9 @@ export class ScrubService implements ScrubVerbs {
 				// or moved-out here, never aborted yet). Its open sessions close with it, so
 				// they free their share of the cap (round-3 item 3).
 				aborted = true;
-				this.writeChain(state, scope2.scrub.scrubId, endChain(scope2.chain, "aborted", state, this.now()));
+				const ended = endChain(scope2.chain, "aborted", state, this.now());
+				archive = this.abortedArchive(scope2.scrub.scrubId, ended);
+				this.writeChain(state, scope2.scrub.scrubId, ended);
 				// Abort ends coverage (§3c): the chain's ready items drop from every grant
 				// (dropped: aborted), so a later chain on the same repo needs fresh approval.
 				// The write reads FRESH: the section's own state is stale after writeChain.
@@ -5721,7 +5733,7 @@ export class ScrubService implements ScrubVerbs {
 			});
 		});
 		if (!transfer) {
-			return { result: { returned: 0, phase: aborted ? "aborted" : scope.chain.phase }, audit: context };
+			return { result: { returned: 0, phase: aborted ? "aborted" : scope.chain.phase, ...kept() }, audit: context };
 		}
 		await this.pacer.acquire();
 		let returned: { number: number };
@@ -5762,13 +5774,15 @@ export class ScrubService implements ScrubVerbs {
 				scope.chain.oldName,
 				`issue #${used.originalNumber} returned as #${returned.number} (references to #${used.originalNumber} break)`
 			);
+			archive = phaseChanged ? this.abortedArchive(scope2.scrub.scrubId, after) : undefined;
 			this.writeChain(state, scope2.scrub.scrubId, after);
 		});
 		return {
 			result: {
 				returned: transfer.originalNumber,
 				numberAfterReturn: returned.number,
-				phase: phaseChanged ? "aborted" : scope.chain.phase
+				phase: phaseChanged ? "aborted" : scope.chain.phase,
+				...kept()
 			},
 			audit: context
 		};
