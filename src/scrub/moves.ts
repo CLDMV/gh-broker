@@ -473,8 +473,8 @@ export interface MoveHost {
 	recorded: () => ChainRecord | undefined;
 	/** What the looks read. `unsent` is set for the first, before anything of the call went out: a refusal says so. */
 	context: (unsent?: boolean) => LookContext;
-	/** Write what has arrived, in one section. */
-	save: (arrivals: Arrival[]) => Promise<void>;
+	/** Write what has arrived, in one section. `sent` is the move this call's own request went out for. */
+	save: (arrivals: Arrival[], sent?: OpenMove) => Promise<void>;
 }
 
 /** What it takes to send a move on. */
@@ -539,7 +539,7 @@ export async function settleMoves(
 	});
 	if (outcome.is !== "answered" && outcome.is !== "seen") return { is: "open", move, outcome, arrivals };
 	const arrival: Arrival = outcome.is === "seen" ? outcome.arrival : { to: move.to, keys: [move.key], nodes: [outcome.answer] };
-	await host.save([arrival]);
+	await host.save([arrival], move);
 	const rest = unsettled.find((u) => u.move.key !== move.key && !arrival.keys.includes(u.move.key));
 	if (rest) return { is: "open", move: rest.move, outcome: unconfirmed(rest.seen), arrivals: [...arrivals, arrival] };
 	return { is: "settled", arrivals: [...arrivals, arrival], sent: { move, arrival } };
