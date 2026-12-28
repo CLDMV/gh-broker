@@ -70,7 +70,7 @@ describe.each(["single", "draw"] as const)("%s: the last looks before the DELETE
 		const { h, run, movesTo } = await deletion(mode);
 		movesTo("other-org/repo", nth);
 		await expect(run()).rejects.toThrow(
-			/now belongs to other-org: it is other-org\/repo, not example-org\/repo\. Transfer it back to example-org first, then reserve/
+			/now belongs to other-org: it is other-org\/repo, not example-org\/repo\. If it was transferred, transfer it back to example-org\. If the organization was renamed, rename it back\. Then reserve the delete again/
 		);
 		expect(h.github.repoDelete).not.toHaveBeenCalled();
 	});
@@ -296,11 +296,49 @@ describe("a higher number than the scrub recorded", () => {
 		const h = retakable();
 		// A discussion opened since: the snapshot lists no such number.
 		fn(h.github.maxIssueNumber).mockResolvedValue(99);
-		await h.call({ action: "settings_snapshot", ...WHO });
+		await h.call({ action: "settings_snapshot", scrubToken: "tok-1" });
 		expect(h.readState().scrubs["scrub-1"]!.chains[0]!.maxNumber).toBe(99);
 		await h.call({ action: "reserve", kind: "delete", ...REPO, ...WHO });
 		await h.call({ action: "repo_delete", reservationId: h.readState().reservation!.id, otp: "123456", ...WHO });
 		expect(h.github.repoDelete).toHaveBeenCalledTimes(1);
+	});
+
+	it("after an unanswered delete, reserve names retire and no new snapshot", async () => {
+		const h = harness({ chains: [chainFixture({ delete: { attempted: iso(T0), confirmed: null, retries: 0 } })], grants: [] });
+		h.clock.t = T0 + 700_000;
+		fn(h.github.maxIssueNumber).mockResolvedValue(99);
+		const said = await h.call({ action: "reserve", kind: "delete", ...REPO, ...WHO }).then(
+			() => "",
+			(err: Error) => err.message
+		);
+		expect(said).toMatch(/highest number grew to 99 .*retire the chain: sudo gh-broker scrub retire/);
+		expect(said).not.toContain("settings_snapshot");
+	});
+
+	it("a delete whose session is closed during the read before the send says the write refuses", async () => {
+		const { h, run } = await deletion("single");
+		const mock = fn(h.github.maxIssueNumber);
+		const real = mock.getMockImplementation()!;
+		mock.mockImplementationOnce(real).mockImplementationOnce(async (...args: unknown[]) => {
+			await h.call({ action: "session_close", scrubToken: "tok-1" });
+			return real(...args);
+		});
+		await expect(run()).rejects.toThrow(/closed or ran out while the call ran — the attempted write refuses/);
+		expect(h.github.repoDelete).not.toHaveBeenCalled();
+	});
+
+	it("a batch-drawn open records the number read after its snapshot", async () => {
+		const item = { id: 11, name: "example-org/repo", status: "ready", destructionSet: READ_SET(), budgets: { transfersOut: 1 } };
+		const h = harness({ chains: [], grants: [grantFixture({ step: "open", items: [item] })] });
+		const snapshot = fn(h.github.readSnapshot);
+		const real = snapshot.getMockImplementation()!;
+		snapshot.mockImplementation(async (...args: unknown[]) => {
+			// A discussion opened between the draw's first read and the snapshot.
+			fn(h.github.maxIssueNumber).mockResolvedValue(99);
+			return real(...args);
+		});
+		await h.call({ action: "batch_draw", grantId: "grant-1", ...REPO, ...WHO });
+		expect(h.readState().scrubs["scrub-1"]!.chains[0]!.maxNumber).toBe(99);
 	});
 
 	it("a draw drops the item without a halt", async () => {

@@ -68,18 +68,23 @@ export function provenanceRefusal(
 const otherOwner = (identity: RepoIdentity, name: string): boolean =>
 	otherName(identity.fullName.split("/")[0] ?? "", name.split("/")[0] ?? "");
 
+/** The chain's own repo is under another owner than its recorded name says. Another repo at the name is refused as that, and a
+ * recorded name with no owner as malformed. */
+const movedOwner = (identity: RepoIdentity, chain: Pick<ChainRecord, "oldId" | "oldName">): boolean =>
+	identity.id === chain.oldId && chain.oldName.includes("/") && otherOwner(identity, chain.oldName);
+
 /** The refusal of a repo that answers to `live` where `named` was reserved, renamed or transferred. */
 export function movedRepoText(named: string, live: RepoIdentity): string {
 	const [owner = ""] = live.fullName.split("/");
 	const [was = ""] = named.split("/");
 	return otherOwner(live, named)
-		? `the repo now belongs to ${owner}: it is ${live.fullName}, not ${named}. Transfer it back to ${was} first, then reserve the delete again`
+		? `the repo now belongs to ${owner}: it is ${live.fullName}, not ${named}. If it was transferred, transfer it back to ${was}. If the organization was renamed, rename it back. Then reserve the delete again`
 		: `the repo is now called ${live.fullName}, not ${named}. Reserve the delete again under that name`;
 }
 
 /** The refusal of a repo with a higher number than the scrub recorded: the walk would not fill it. */
-export const highestText = (found: number, recorded: number): string =>
-	`the repo's highest number grew to ${found} since the scrub recorded its highest number, ${recorded}. That is the highest issue, pull request or discussion number: take settings_snapshot again, then reserve again`;
+export const highestText = (found: number, recorded: number, way: string): string =>
+	`the repo's highest number grew to ${found} since the scrub recorded its highest number, ${recorded}. That is the highest issue, pull request or discussion number${way}`;
 
 /** An issue root recorded for the repo since the delete's approval was asked for was never shown with it. */
 export const ROOT_RECORDED =
@@ -290,7 +295,7 @@ export const STOPS = {
 	issues: row(issuesLeft, "reserve", "repo_delete", "draw", "send"),
 	extra: row(holdingExtra, "reserve", "repo_delete", "draw", "send save"),
 	highest: row(numberGrew, "reserve", "batch reserve", "repo_delete", "draw", "send"),
-	otherOwner: row(otherOwner, "reserve", "batch reserve"),
+	otherOwner: row(movedOwner, "reserve", "batch reserve"),
 	unshown: row(unshown, "reserve", "batch reserve", "draw"),
 	repoKind: row(refuseRepoKind, "reserve", "batch reserve", "open reserve"),
 	setGrew: row(setRefusal, "batch approve", "repo_delete", "draw", "session_open lock"),
