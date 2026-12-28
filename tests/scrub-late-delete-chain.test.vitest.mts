@@ -29,6 +29,7 @@ afterAll(() => cleanHarnessDirs());
 
 const fn = (x: unknown): ReturnType<typeof vi.fn> => x as ReturnType<typeof vi.fn>;
 const ARGS = { session: "sess-1", scrubToken: "tok-1" };
+const TOKEN = { scrubToken: "tok-1" };
 const HOLDING = "example-org/holding";
 const NAME = "example-org/repo";
 const MINUTE = 60_000;
@@ -118,7 +119,7 @@ describe("33: one DELETE without an answer, the repo gone", () => {
 		expect(chain.delete.confirmed).not.toBeNull();
 		expect(chain.deleteSent).toEqual([chain.delete.attempted]);
 		expect(chain.deleteCleared).toBe(chain.delete.attempted);
-		await expect(h.call({ action: "repo_create", ...ARGS })).rejects.toThrow(REACHED_BUDGET);
+		await expect(h.call({ action: "repo_create", ...TOKEN })).rejects.toThrow(REACHED_BUDGET);
 	});
 
 	it("seen by a later reserve, also after a restart", async () => {
@@ -136,7 +137,7 @@ describe("33: one DELETE without an answer, the repo gone", () => {
 		const chain = chainOf(h);
 		expect(chain.delete.confirmed).not.toBeNull();
 		expect(chain.deleteCleared).toBe(chain.delete.attempted);
-		await expect(h.call({ action: "repo_create", ...ARGS })).rejects.toThrow(REACHED_BUDGET);
+		await expect(h.call({ action: "repo_create", ...TOKEN })).rejects.toThrow(REACHED_BUDGET);
 	});
 });
 
@@ -158,7 +159,7 @@ describe("33a, 33f, 34: more than one DELETE", () => {
 			})
 		]);
 		h.clock.t += 2 * DAY;
-		await expect(h.call({ action: "repo_create", ...ARGS })).rejects.toThrow(OPEN_REFUSAL);
+		await expect(h.call({ action: "repo_create", ...TOKEN })).rejects.toThrow(OPEN_REFUSAL);
 		expect(fn(h.github.repoCreate)).not.toHaveBeenCalled();
 	});
 
@@ -169,7 +170,7 @@ describe("33a, 33f, 34: more than one DELETE", () => {
 		await deleteCall(h);
 		expect(chainOf(h).deleteSent).toEqual([first]);
 		expect(chainOf(h).deleteCleared).toBeUndefined();
-		await expect(h.call({ action: "repo_create", ...ARGS })).rejects.toThrow(OPEN_REFUSAL);
+		await expect(h.call({ action: "repo_create", ...TOKEN })).rejects.toThrow(OPEN_REFUSAL);
 	});
 
 	it.each([
@@ -183,7 +184,7 @@ describe("33a, 33f, 34: more than one DELETE", () => {
 		await deleteCall(h);
 		expect(chainOf(h).delete.confirmed).not.toBeNull();
 		expect(chainOf(h).deleteSent).toContain(taken);
-		await expect(h.call({ action: "repo_create", ...ARGS })).rejects.toThrow(OPEN_REFUSAL);
+		await expect(h.call({ action: "repo_create", ...TOKEN })).rejects.toThrow(OPEN_REFUSAL);
 	});
 
 	it("34: a crash before the DELETE went out, then a retry that is answered: repo_create needs the release, a day after the first", async () => {
@@ -193,7 +194,7 @@ describe("33a, 33f, 34: more than one DELETE", () => {
 		await deleteCall(h);
 		expect(chainOf(h).delete.confirmed).not.toBeNull();
 		expect(chainOf(h).deleteSent).toEqual([crashed]);
-		await expect(h.call({ action: "repo_create", ...ARGS })).rejects.toThrow(
+		await expect(h.call({ action: "repo_create", ...TOKEN })).rejects.toThrow(
 			new RegExp(`Ask root to check it after ${iso(Date.parse(crashed) + DAY).replace(/[.]/g, "\\.")}`)
 		);
 	});
@@ -219,7 +220,7 @@ describe("35, 36, 38, 39: abort and the archive", () => {
 		await expect(deleteCall(h)).rejects.toThrow(/the delete failed/);
 		expect(chainOf(h).deleteSent ?? []).toEqual([]);
 		h.clock.t += DAY;
-		await h.call({ action: "abort", ...ARGS });
+		await h.call({ action: "abort", ...TOKEN });
 		expect(fn(h.github.transferNode)).toHaveBeenCalledTimes(1);
 		expect(issues(h)).toEqual([]);
 		expect(manual(h)).not.toContain(LATE_LINE);
@@ -233,10 +234,10 @@ describe("35, 36, 38, 39: abort and the archive", () => {
 			expect(issues(h).length).toBeGreaterThan(0);
 			return { number: 9, fullName: NAME };
 		});
-		await h.call({ action: "abort", ...ARGS });
+		await h.call({ action: "abort", ...TOKEN });
 		expect(issues(h).map((i) => i.originalNumber)).toEqual([1]);
 		expect(chainOf(h).delete.attempted).toBeNull();
-		await h.call({ action: "abort", ...ARGS });
+		await h.call({ action: "abort", ...TOKEN });
 		expect(issues(h).map((i) => i.originalNumber)).toEqual([1, 2]);
 		expect(issues(h).every((i) => i.movedBack === true && i.author === "example-user")).toBe(true);
 		expect(chainOf(h).phase).toBe("aborted");
@@ -245,8 +246,8 @@ describe("35, 36, 38, 39: abort and the archive", () => {
 	it("42: manual.md gets the line once in abort, however many issues go back", async () => {
 		const h = rig([released()]);
 		archiveReads(h);
-		await h.call({ action: "abort", ...ARGS });
-		await h.call({ action: "abort", ...ARGS });
+		await h.call({ action: "abort", ...TOKEN });
+		await h.call({ action: "abort", ...TOKEN });
 		expect(count(manual(h), LATE_LINE)).toBe(1);
 	});
 
@@ -290,7 +291,7 @@ describe("35, 36, 38, 39: abort and the archive", () => {
 		const h = rig([released()]);
 		archiveReads(h);
 		breakIt(h);
-		await expect(h.call({ action: "abort", ...ARGS })).rejects.toThrow(text);
+		await expect(h.call({ action: "abort", ...TOKEN })).rejects.toThrow(text);
 		expect(fn(h.github.transferNode)).not.toHaveBeenCalled();
 		expect(chainOf(h).sessions[0]!.remaining.abortTransfers).toBe(3);
 		expect(chainOf(h).movedOut["node-1"]!.resolution).toBe("in-holding");
@@ -302,7 +303,7 @@ describe("35, 36, 38, 39: abort and the archive", () => {
 		const file = h.store.archivePath(NAME, IDENTITY);
 		mkdirSync(dirname(file), { recursive: true });
 		writeFileSync(file, "{ not json");
-		await expect(h.call({ action: "abort", ...ARGS })).rejects.toThrow(
+		await expect(h.call({ action: "abort", ...TOKEN })).rejects.toThrow(
 			new RegExp(
 				`^The archive ${file.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")} can't be read .* Ask root to look at that file and to move it aside`
 			)
@@ -310,16 +311,16 @@ describe("35, 36, 38, 39: abort and the archive", () => {
 		expect(readFileSync(file, "utf8")).toBe("{ not json");
 		expect(fn(h.github.transferNode)).not.toHaveBeenCalled();
 		renameSync(file, `${file}.aside`);
-		await h.call({ action: "abort", ...ARGS });
+		await h.call({ action: "abort", ...TOKEN });
 		expect(fn(h.github.transferNode)).toHaveBeenCalledTimes(1);
 	});
 
 	it("39: the repo disappears between the archive and the transfer: refused, the issue stays in holding, and the text names the late delete", async () => {
 		const h = rig([released()]);
 		archiveReads(h);
-		await h.call({ action: "abort", ...ARGS });
+		await h.call({ action: "abort", ...TOKEN });
 		repoGone(h);
-		await expect(h.call({ action: "abort", ...ARGS })).rejects.toThrow(
+		await expect(h.call({ action: "abort", ...TOKEN })).rejects.toThrow(
 			`the transfer back of #2 failed (the chain's old repo (id 11) is gone — the transfer back has nowhere to land. A delete of ${NAME} was sent at ${at} and GitHub didn't confirm it. It may have finished late. manual.md says how to restore the repo) — nothing was written, and the op is refunded`
 		);
 		expect(chainOf(h).movedOut["node-2"]!.resolution).toBe("in-holding");
@@ -328,7 +329,7 @@ describe("35, 36, 38, 39: abort and the archive", () => {
 	it("39: without a `deleteSent` the text is today's", async () => {
 		const h = rig([chainFixture({ sessions: [longSession], movedOut: two })]);
 		repoGone(h);
-		await expect(h.call({ action: "abort", ...ARGS })).rejects.toThrow(
+		await expect(h.call({ action: "abort", ...TOKEN })).rejects.toThrow(
 			"the transfer back of #1 failed (the chain's old repo (id 11) is gone — the transfer back has nowhere to land) — nothing was written, and the op is refunded"
 		);
 	});
@@ -342,7 +343,7 @@ describe("42: the late-delete line in repo_create, and never without a `deleteSe
 			chainFixture({ phase: "deleted", sessions: [createSession], delete: { attempted: at, confirmed: at, retries: 0 }, ...over })
 		]);
 		repoGone(h);
-		await expect(h.call({ action: "repo_create", ...ARGS })).rejects.toThrow();
+		await expect(h.call({ action: "repo_create", ...TOKEN })).rejects.toThrow();
 		expect(fn(h.github.repoCreate)).toHaveBeenCalledTimes(1);
 		return manual(h);
 	};
@@ -370,7 +371,7 @@ describe("42: the late-delete line in repo_create, and never without a `deleteSe
 			})
 		]);
 		repoGone(h);
-		await expect(h.call({ action: "repo_create", ...ARGS })).rejects.toThrow(REACHED_BUDGET);
+		await expect(h.call({ action: "repo_create", ...TOKEN })).rejects.toThrow(REACHED_BUDGET);
 		expect(manual(h)).not.toContain(LATE_LINE);
 	});
 });
@@ -537,7 +538,7 @@ describe("the retention audit line", () => {
 			chainFixture({ ...ended(31), oldId: 12, oldName: "example-org/other", nonce: "nonce-2" })
 		]);
 		const log = vi.spyOn(console, "log").mockImplementation(() => {});
-		await h.call({ action: "pending", ...ARGS });
+		await h.call({ action: "pending" });
 		const lines = log.mock.calls.map((c) => String(c[0]));
 		log.mockRestore();
 		expect(lines.filter((l) => l.includes(`scrub chain ${NAME} passed its 90-day retention`))).toHaveLength(1);
@@ -549,7 +550,7 @@ describe("an entry taken over onto a chain that has only its snapshot", () => {
 	it("abort with the repo gone says an earlier scrub's delete finished, and names retire", async () => {
 		const h = rig([chainFixture({ phase: "snapshotted", movedOut: {}, deleteSent: [iso(T0 - 2 * DAY)] })]);
 		repoGone(h);
-		await expect(h.call({ action: "abort", ...ARGS })).rejects.toThrow(
+		await expect(h.call({ action: "abort", ...TOKEN })).rejects.toThrow(
 			/a delete that an earlier scrub of it sent at .* has finished\..*sudo gh-broker scrub retire example-org\/repo\. Nothing was moved\.$/
 		);
 	});
@@ -591,7 +592,7 @@ describe("abort after an earlier transfer back arrived", () => {
 		]);
 		repoStays(h);
 		fn(h.github.issueNodeById).mockImplementation(async (nodeId: string) => ({ nodeId, number: 1, repoDatabaseId: 11 }));
-		await expect(h.call({ action: "abort", ...ARGS })).rejects.toThrow(
+		await expect(h.call({ action: "abort", ...TOKEN })).rejects.toThrow(
 			/^Issue #1 is not in the holding repo: it is back in example-org\/repo \(an earlier transfer arrived\)\. Nothing was moved\. .*sudo gh-broker scrub retire example-org\/repo\.$/
 		);
 		expect(fn(h.github.transferNode)).not.toHaveBeenCalled();
@@ -614,7 +615,7 @@ describe("abort's line about a late DELETE", () => {
 		const h = rig([released(0)]);
 		repoStays(h);
 		archiveReads(h);
-		await expect(h.call({ action: "abort", ...ARGS })).rejects.toThrow(/abortTransfers/);
+		await expect(h.call({ action: "abort", ...TOKEN })).rejects.toThrow(/abortTransfers/);
 		expect(manual(h)).not.toContain(LATE_LINE);
 	});
 
@@ -623,9 +624,9 @@ describe("abort's line about a late DELETE", () => {
 		repoStays(h);
 		archiveReads(h);
 		fn(h.github.transferNode).mockRejectedValue(await noAnswer());
-		await expect(h.call({ action: "abort", ...ARGS })).rejects.toThrow();
+		await expect(h.call({ action: "abort", ...TOKEN })).rejects.toThrow();
 		h.clock.t += 10 * MINUTE;
-		await expect(h.call({ action: "abort", ...ARGS })).rejects.toThrow();
+		await expect(h.call({ action: "abort", ...TOKEN })).rejects.toThrow();
 		expect(count(manual(h), LATE_LINE)).toBe(1);
 	});
 });

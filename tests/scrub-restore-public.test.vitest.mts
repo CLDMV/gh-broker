@@ -213,7 +213,7 @@ describe("a protected environment of a repo that was public", () => {
 		expect(h.manual()).toContain(
 			'waived environments "prod/var/REGION" on example-org/repo: given up because the repo stays private. If the repo becomes public later, set it up by hand once the scrub is finished: https://github.com/example-org/repo/settings/environments.'
 		);
-		const status = JSON.stringify(await h.call(actionArgs({ action: "session_status" })));
+		const status = JSON.stringify(await h.call({ action: "session_status" }));
 		expect(status).toContain('"waived":{"private":["prod","prod/var/REGION"]}');
 	});
 

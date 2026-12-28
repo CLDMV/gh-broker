@@ -49,7 +49,8 @@ const lookOf = (h: ReturnType<typeof harness>, call = 0): unknown => (h.github.d
 describe("what a reserve asks the packages reader for (#390)", () => {
 	it("a delete reserve looks up the names recorded at the open", async () => {
 		const h = harness({ chains: [openedChain()] });
-		await h.call({ ...RESERVE, kind: "delete", owner: "example-org", repo: "repo" });
+		// Unlike the others, a delete's reserve finds its scrub by the repo.
+		await h.call({ action: "reserve", session: "sess-1", scrubToken: "tok-1", kind: "delete", owner: "example-org", repo: "repo" });
 		expect(lookOf(h)).toMatchObject({ repos: 1, files: true, names: RECORDED });
 	});
 
@@ -90,7 +91,7 @@ describe("what a reserve asks the packages reader for (#390)", () => {
 			fullName
 		}));
 		const budgets = { transfersOut: 10 };
-		const reserved = (await h.call({
+		await h.call({
 			...RESERVE,
 			kind: "batch",
 			step: "open",
@@ -98,12 +99,12 @@ describe("what a reserve asks the packages reader for (#390)", () => {
 				{ owner: "example-org", repo: "repo", budgets },
 				{ owner: "example-org", repo: "clean", budgets }
 			]
-		})) as { reservationId: string };
+		});
 		const mock = h.github.destructionSet as Mock;
 		const before = mock.mock.calls.length;
 		await h.call({
 			action: "batch_approve",
-			reservationId: reserved.reservationId,
+			reservationId: h.readState().reservation!.id,
 			otp: "123456",
 			session: "sess-1",
 			scrubToken: "tok-1"
@@ -303,7 +304,7 @@ describe("a further session and unknown packages (#390)", () => {
 		});
 		(h.github.identity as Mock).mockResolvedValue({ id: 99, fullName: "example-org/repo" });
 		(h.github.destructionSet as Mock).mockResolvedValue(unread);
-		await h.call(reserveOpen);
+		await expect(h.call(reserveOpen)).resolves.toBeDefined();
 		expect(h.readState().reservation).not.toBeNull();
 	});
 
