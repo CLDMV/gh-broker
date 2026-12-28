@@ -13,14 +13,16 @@ import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
 import { join } from "node:path";
 import { Octokit } from "@octokit/core";
-import { afterAll, afterEach, describe, expect, it, vi } from "vitest";
+import { afterAll, afterEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import { runCli } from "../src/cli/cli.ts";
 import { refsOf, type Ref } from "../src/core/verbs/scrub/refs.ts";
+import { repoIdentity } from "../src/core/verbs/scrub/repo-id.ts";
 import { Router } from "../src/router.ts";
 import { digestOf } from "../src/scrub/approval.ts";
 import { refsDigest, rulesDigest, searchClone } from "../src/scrub/git-search.ts";
 import { scrubGithub } from "../src/scrub/github.ts";
 import type { ScrubStore } from "../src/scrub/store.ts";
+import * as wiki from "../src/scrub/wiki.ts";
 import { listPrint, readList, takeWords } from "../src/scrub/words-store.ts";
 import { startServer } from "../src/server.ts";
 import { makeDeps } from "./helpers/cli-deps.mts";
@@ -299,12 +301,13 @@ describe("search_report", () => {
 		expect(t.record().words.report).toBeUndefined();
 	});
 
-	const UNLISTED = /^GitHub's list of refs couldn't be read \(.+\), so nobody can say that nothing changed\. Nothing was saved\.$/;
+	const unlisted = (why: string): string =>
+		`GitHub's list of refs couldn't be read (${why}), so nobody can say that nothing changed. Nothing was saved.`;
 
 	it("refuses when the refs can't be read", async () => {
 		const t = await setup();
 		t.gh.allRefs.mockRejectedValue(new Error("the list was cut"));
-		expect(await t.send()).toMatch(UNLISTED);
+		expect(await t.send()).toBe(unlisted("the list was cut"));
 	});
 
 	it("refuses when the refs don't come in ten seconds", async () => {
@@ -313,7 +316,7 @@ describe("search_report", () => {
 		t.gh.allRefs.mockImplementation(() => new Promise<Ref[]>(() => {}));
 		const running = t.send();
 		await vi.advanceTimersByTimeAsync(10_000);
-		expect(await running).toMatch(UNLISTED);
+		expect(await running).toBe(unlisted("no answer within 10000 ms"));
 	});
 
 	const wikiPart = (refs: readonly Ref[]) => ({
@@ -367,7 +370,7 @@ describe("search_report", () => {
 		await t.send(t.report(t.places(3)));
 		const first = t.record().words.report?.id;
 		expect(await t.send(t.report(t.places(1)))).toBe(
-			"This report wasn't saved: an earlier one of the same state counts. Places it named: 3."
+			"This report wasn't saved: an earlier one that names more places counts. Places it named: 3."
 		);
 		expect(t.record().words.report).toMatchObject({ id: first, places: 3, later: 1 });
 		expect(t.saved().report.places).toBe(3);
@@ -404,6 +407,15 @@ describe("search_report", () => {
 		await t.send(t.report({ ...t.places(1), wiki: wikiPart(WIKI) }));
 		expect(t.record().words.report).toMatchObject({ places: 3, later: 1 });
 		expect(t.record().words.report.wiki).toBeUndefined();
+	});
+
+	it("takes a new report once a wiki the broker couldn't read has changed", async () => {
+		const t = await setup();
+		t.gh.wikiRefs.mockResolvedValue("unread");
+		await t.send(t.report({ ...t.places(3), wiki: { ...wikiPart(WIKI), places: 2 } }));
+		t.gh.wikiRefs.mockResolvedValue({ refs: OTHER_WIKI });
+		expect(await t.send(t.report({ ...t.places(3), wiki: wikiPart(OTHER_WIKI) }))).toMatch(/^The report is saved/);
+		expect(t.record().words.report).toMatchObject({ places: 3 });
 	});
 
 	it("refuses when the list is replaced while the refs are read", async () => {
@@ -598,7 +610,7 @@ describe("the wiki's refs", () => {
 describe("a wiki's answer that doesn't end", () => {
 	it.each([
 		["comes a byte a second", { limit: 500 }, "0", 1000],
-		["has no end", { bytes: 65_536 }, "0".repeat(8192), 5]
+		["has no end", { bytes: 65_536, limit: 60_000 }, "0".repeat(8192), 5]
 	])("is given up when it %s, and the connection is closed", async (_name, limits, chunk, every) => {
 		let closed!: () => void;
 		const gone = new Promise<void>((resolve) => (closed = resolve));
@@ -608,12 +620,13 @@ describe("a wiki's answer that doesn't end", () => {
 			response.on("close", () => (clearInterval(timer), closed()));
 		});
 		await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+		// Not a `finally`: that never runs where the row times out.
+		onTestFinished(() => (server.closeAllConnections(), void server.close()));
 		const real = globalThis.fetch;
 		const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}/`;
 		vi.stubGlobal("fetch", (_url: string, init: RequestInit) => real(url, init));
 		expect(await wikiRefs(limits)).toBe("unread");
 		await Promise.race([gone, new Promise((_, reject) => setTimeout(reject, 1000, new Error("still open")))]);
-		server.close();
 	});
 });
 
@@ -624,6 +637,22 @@ async function allRefs(rows: unknown[]): Promise<Ref[]> {
 	expect(typeof gh.allRefs).toBe("function");
 	return gh.allRefs(NAME);
 }
+
+describe("what the daemon hands the reads", () => {
+	it("asks a wiki with the scrub credential, and has none without a scrub block", () => {
+		const made: any = wiki;
+		expect(typeof made.wikiAccess).toBe("function");
+		const secrets = { resolve: (ref: string) => `token of ${ref}` };
+		const owners = { "example-org": { read: "cred:r", write: "cred:w" } };
+		expect(made.wikiAccess({ owners, scrub: { credential: "cred:scrub-pat" } }, secrets).token()).toBe("token of cred:scrub-pat");
+		expect(made.wikiAccess({ owners }, secrets)).toBeUndefined();
+	});
+
+	it("reads has_wiki with a repo's identity", async () => {
+		const octokit: any = { request: async () => ({ data: { id: 1, full_name: NAME, has_wiki: false } }) };
+		expect(await repoIdentity(octokit, NAME)).toMatchObject({ hasWiki: false });
+	});
+});
 
 describe("one digest for a clone, the API's rows and git's advertisement", () => {
 	/** `bare` cloned as the command clones, and read both ways the broker reads. */
