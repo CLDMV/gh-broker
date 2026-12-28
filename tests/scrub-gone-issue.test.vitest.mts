@@ -265,6 +265,26 @@ describe("resolve --gone", () => {
 		t.unchanged();
 	});
 
+	it("doesn't count an archive entry made for a move back as the original's", async () => {
+		const t = setup({ chain: created({ "node-1": { ...inHolding(4), resolution: "rebuilt-pending" } }) });
+		const movedBack = {
+			originalNumber: 4,
+			nodeId: "node-1",
+			title: "t",
+			body: "b",
+			state: "open",
+			createdAt: AT,
+			closedAt: null,
+			labels: [],
+			comments: [],
+			archivedAt: AT,
+			movedBack: true
+		};
+		t.h.store.appendArchive(REPO, movedBack, { scrubId: "scrub-1", oldId: OLD_ID });
+		await expect(t.gone()).resolves.toBe(0);
+		expect(t.stored().movedOut["node-1"]?.resolution).toBe("rebuilt");
+	});
+
 	it.each<[string, Over, string, RegExp]>([
 		["the issue is in the holding repo", { node: where(HOLDING_ID) }, "node-1", /still issue #5 in the holding repo, so it is not gone/],
 		["the issue is back in the old repo", { node: where(OLD_ID) }, "node-1", /issue #5 in example-org\/repo: it is back, not gone/],
