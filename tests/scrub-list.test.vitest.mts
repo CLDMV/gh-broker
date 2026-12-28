@@ -146,23 +146,23 @@ describe("the list in a delete's approval", () => {
 			"- This version saves only how many there are and doesn't restore them. Note down title, key and whether it may write, and add them again by hand: Deploy key (1) — https://github.com/example-org/repo/settings/keys",
 			"- This version doesn't read these. Look before you give the code, and note down what is there: Topics; Who may open pull requests and issues; Whether pull requests are on; Whether forking is allowed; Sponsor button; Automatic link; Open invitation; Variable for agents; Pinned environments; Ruleset; Branch protection; Rights of the workflow token; Access from other repos; Workflows from forks in a private repo; How long logs are kept; Actions policy; Name format in cloud sign-in tokens; Cache limits; Workflow that was switched off; Own search pattern; Code scanning setup; AI scan; Code quality setup; Immutable releases; Dependabot runner choice; Copilot review settings",
 			"LOST, and why",
-			"- GitHub writes or sets these itself and takes no old ones: Creation date; Internal id; Traffic statistics; Release dates (2); Release authors (2); Download counts (5); Record of webhook deliveries; Record of who bypassed a rule; Workflow runs",
+			"- GitHub writes or sets these itself and takes no old ones: Creation date; Internal id; Traffic statistics; Release dates (2); Release authors; Download counts (5); Record of webhook deliveries; Record of who bypassed a rule; Workflow runs",
 			"- GitHub sets it only when a repo is made from that one, and that would bring its content along: Link to the repo it was forked or generated from",
 			"- They belong to the deleted repo, and GitHub has no call to read or make one: Redirects from earlier names",
-			"- Everybody can only do this again themselves: Stars (34); Watchers (2); Who follows which issue; Reactions on comments on commits; Reactions in discussions (4); Votes (4); Reactions on releases (2)",
+			"- Everybody can only do this again themselves: Stars (34); Watchers (2); Who follows which issue; Reactions on comments on commits; Reactions in discussions, if any; Votes, if any; Reactions on releases, if any",
 			"- The cleaned commits are new ones, and an old signature doesn't fit them: Commit ids and signatures",
 			"- Git can't fetch them: Commits no branch, tag or pull request points to",
-			"- They can contain the removed thing, and this version doesn't save them: Edit history of comments on commits; Edit history of discussions (4); Logs",
+			"- They can contain the removed thing, and this version doesn't save them: Edit history of comments on commits; Edit history of discussions, if any; Logs",
 			"- They belong to the old commits and runs, and aren't carried over: Checks on commits; Statuses on commits; Signed build attestations; Caches; Security alerts",
 			"- A new entry would claim a deployment today that didn't happen: Deployment history",
 			"- The new issue is in your name and dated today. The old author and date stand there only as text, if they were written into it: Author, dates, reactions, edit history and timeline of an issue that is written again",
-			"- No call creates or sets these: Polls (4)",
+			"- No call creates or sets these: Polls, if any",
 			"BY HAND, and why",
 			"- The new repo is private. If the old one was public or internal, change it after looking at the result: Visibility — https://github.com/example-org/repo/settings",
-			"- These can only be set on the website: Social preview picture https://github.com/example-org/repo/settings; Listing on the Marketplace (2)",
+			"- These can only be set on the website: Social preview picture https://github.com/example-org/repo/settings; Listing on the Marketplace, if any",
 			"- The agent does these, and nothing checks that it did. Look afterwards: Branches, tags and commits; Labels, milestone and closed state of an issue that is written again; Pinned issues",
 			"- A move keeps it. An older text with the removed thing can still show there: Edit history of moved issues",
-			"- No call creates or sets these: Own discussion categories (4); Pinned discussions (4); Copilot coding agent settings",
+			"- No call creates or sets these: Own discussion categories, if any; Pinned discussions, if any; Copilot coding agent settings",
 			"- GitHub may delete them with the repo or leave them without a link to it. The approval names each one after 'Packages found': Packages",
 			"- GitHub's call takes only an account name, not an address: Invitation sent to an e-mail address — https://github.com/example-org/repo/settings/access",
 			"- GitHub shows only `********`. The webhook stays switched off until it is entered and you switch it on: Secret of a webhook (1@example.com) — https://github.com/example-org/repo/settings/hooks",
@@ -245,9 +245,12 @@ describe("the list in a delete's approval", () => {
 		expect(unseen[4]).toContain("- Private fork 3 more that the scrub token can't see — ");
 		const h = ready({}, { ...FULL, seen: undefined });
 		identities(h, false);
-		const open = listOf(await summaryOf(h, DELETE)).join("\n");
-		expect(open).toContain("- Public forks: 2 — ");
-		expect(open).not.toContain("Ask its owner to push open work elsewhere.");
+		const open = listOf(await summaryOf(h, DELETE));
+		// One line for each reason: this entry is the only one with its reason.
+		expect(open).toContain(
+			"- They belong to other people and can't be tied to the new repo. They stay and keep the old content: Public forks (2)"
+		);
+		expect(open.join("\n")).not.toContain("Ask its owner to push open work elsewhere.");
 	});
 });
 
@@ -309,6 +312,8 @@ describe("names and size", () => {
 		const h = harness({ chains });
 		identities(h);
 		reads(h);
+		// The stand-in's own list has no third repo, and a batch takes only repos the owner's list shows.
+		vi.mocked(h.github.ownerRepoList).mockResolvedValue(chains.map(({ oldId, oldName }) => ({ id: oldId, fullName: oldName })) as never);
 		return h;
 	};
 
@@ -371,6 +376,17 @@ describe("names and size", () => {
 			/40,000 is the most that stays readable\. Nothing was reserved\. Remove entries, take settings_snapshot again and reserve again, or run abort\.$/
 		);
 		expect(h.readState().reservation).toBeNull();
+	});
+
+	it("M4: with a delete already sent, the refusal names retire and not settings_snapshot", async () => {
+		const identities_ = { securityAdvisories: [], secrets: { ...SECRETS, repo: long("SECRET") } };
+		const h = ready({ delete: { attempted: iso(T0), confirmed: null } }, { ...FULL, identities: identities_ });
+		const said = await h.call(DELETE).then(
+			() => "",
+			(err: Error) => err.message
+		);
+		expect(said).toContain("that stays readable. Nothing was reserved. To go on, retire the chain: sudo gh-broker scrub retire ");
+		expect(said).not.toContain("settings_snapshot");
 	});
 });
 
@@ -455,9 +471,10 @@ describe("saved settings that grew end the approval", () => {
 	it("15: a file whose names are of a wrong shape isn't loaded", async () => {
 		const { h } = await single();
 		const state = JSON.parse(readFileSync(h.statePath, "utf8"));
+		expect(readScrubFile(h.statePath).status).toBe("ok");
 		state.reservation.said.list = [1];
 		writeFileSync(h.statePath, JSON.stringify(state));
-		expect(() => readScrubFile(h.statePath)).toThrow();
+		expect(readScrubFile(h.statePath).status).toBe("corrupt");
 	});
 
 	it.each([
@@ -635,4 +652,74 @@ it("N: at the open a deploy key gets its line in manual.md", async () => {
 	await h.call({ action: "settings_snapshot", scrubToken: "tok-1" });
 	await h.store.flush();
 	expect(readFileSync(join(dirname(h.statePath), "manual.md"), "utf8")).toContain("Deploy key: 1 — ");
+});
+
+describe("manual.md has each line once", () => {
+	const PROD = { name: "prod", detail: { protection_rules: [{ type: "wait_timer", wait_timer: 5 }] }, variables: { variables: [] } };
+	const hook = (id: number, url = "https://example.com/hook") => ({ id, config: { url, secret: "********" } });
+	const unaddressed = { id: 3, config: {} };
+	const kinds = (webhooks: unknown[]) => ({
+		meta: { private: false },
+		collaborators: [{ login: "octo-example", role_name: "deployer" }],
+		webhooks,
+		environments: [PROD]
+	});
+	const taken = (h: H, webhooks: unknown[]) =>
+		vi.mocked(h.github.readSnapshot).mockResolvedValue({
+			kinds: snapshot(kinds(webhooks)).kinds,
+			issueState: {},
+			orgSecretAccess: { actions: [], dependabot: [], variables: [] }
+		} as never);
+	const set = (webhooks: unknown[]) => {
+		const h = ready({ snapshot: snapshot(kinds(webhooks)), sessions: SESSIONS, npmProvenance: true });
+		identities(h, false);
+		vi.mocked(h.github.npmProvenance).mockResolvedValue({ provenance: true, packages: ["@example/pkg"] });
+		taken(h, webhooks);
+		return h;
+	};
+	const written = async (h: H): Promise<string[]> => {
+		await h.store.flush();
+		return readFileSync(join(dirname(h.statePath), "manual.md"), "utf8")
+			.split("\n")
+			.filter((line) => line !== "");
+	};
+	const take = (h: H) => h.call({ action: "settings_snapshot", scrubToken: "tok-1" });
+	const reserve = async (h: H) => {
+		await h.call(DELETE);
+		const state: any = structuredClone(h.readState());
+		state.reservation = null;
+		writeScrubFile(h.statePath, state, OWNER);
+	};
+
+	it("L2: after two snapshots and two delete reserves", async () => {
+		const h = set([hook(1), unaddressed]);
+		await take(h);
+		await take(h);
+		await reserve(h);
+		await reserve(h);
+		const all = await written(h);
+		for (const part of [
+			"environment(s) prod",
+			"the snapshot holds 1 webhook(s)",
+			"webhook(s) 3 have no URL",
+			'custom role(s) "deployer"',
+			"the repo has npm provenance"
+		])
+			expect(
+				all.filter((line) => line.includes(part)),
+				part
+			).toHaveLength(1);
+		expect(new Set(all).size).toBe(all.length);
+	});
+
+	// A retake never adds a webhook, so the count can only shrink.
+	it("L2: a changed number of webhooks gets its own line", async () => {
+		const h = set([hook(1), hook(2)]);
+		await take(h);
+		taken(h, [hook(1)]);
+		await take(h);
+		const all = await written(h);
+		expect(all.filter((line) => line.includes("the snapshot holds 2 webhook(s)"))).toHaveLength(1);
+		expect(all.filter((line) => line.includes("the snapshot holds 1 webhook(s)"))).toHaveLength(1);
+	});
 });

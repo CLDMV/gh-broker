@@ -588,6 +588,13 @@ function listSources(set: DestructionSet, isPrivate: boolean | undefined, chain?
 	};
 }
 
+/** How to go on when a delete is refused over its snapshot: a retake is refused once a delete was sent. */
+function retakeWay(chain: ChainRecord, take: string, then: string): string {
+	return chain.delete.attempted === null ? `${take}settings_snapshot again${then}` : retireWay(chain);
+}
+
+const NPM_LINE = "the repo has npm provenance — check the npm Trusted Publisher registration by hand";
+
 /** The lines of the table for a snapshot's manual.md, without what `set` says there is none of. Never throws over a kind that can't be read: the lines then stand
  * without names. */
 function tableLines(snapshot: ChainSnapshot, set: DestructionSet | undefined): string[] {
@@ -2153,26 +2160,30 @@ export class ScrubService implements ScrubVerbs {
 			const why = errMessage(err);
 			if (way.batch) throw new ScrubRefusal(`${why} Split the batch.`, context);
 			if (!way.chain) throw new ScrubRefusal(why, context);
-			// A retake is refused once a delete was sent.
-			const on =
-				way.chain.delete.attempted === null
-					? " Remove entries, take settings_snapshot again and reserve again, or run abort."
-					: `${retireWay(way.chain).slice(1)}.`;
-			throw new ScrubRefusal(`${why}${on}`, context);
+			const on = retakeWay(way.chain, ". Remove entries, take ", " and reserve again, or run abort");
+			throw new ScrubRefusal(`${why}${on.slice(1)}.`, context);
 		}
 	}
 
-	/** Whether the approval's text is within the limit. */
-	private fits(blocks: Blocks[], sets: ReadonlyArray<DestructionSet>, batch: boolean): boolean {
+	/** A list with the names that come back, or else with their number; refused when that is still too long. */
+	private shortEnough<T extends { under: Blocks[] }>(
+		build: (counted: boolean) => T,
+		sets: ReadonlyArray<DestructionSet>,
+		way: { batch: boolean; chain?: ChainRecord | undefined },
+		context: { scrub: ScrubAudit }
+	): T & { counted: boolean } {
+		const full = build(false);
 		try {
-			blockLines(blocks, packagesTexts(sets, { batch }));
-			return true;
+			blockLines(full.under, packagesTexts(sets, way));
+			return { ...full, counted: false };
 		} catch {
-			return false;
+			const short = build(true);
+			this.refuseTooLong(short.under, sets, way, context);
+			return { ...short, counted: true };
 		}
 	}
 
-	/** One repo's list with the names that come back, or else with their number; refused when that is still too long. */
+	/** One repo's list, for its open or its delete. */
 	private fitList(
 		repo: string,
 		sources: Sources,
@@ -2180,12 +2191,13 @@ export class ScrubService implements ScrubVerbs {
 		chain: ChainRecord | undefined,
 		context: { scrub: ScrubAudit }
 	): { blocks: Blocks[]; comesBack?: unknown } {
-		const set = sources.set ? [sources.set] : [];
-		const full = [listBlocks(repo, sources, { step })];
-		if (this.fits(full, set, false)) return { blocks: full };
-		const blocks = [listBlocks(repo, sources, { step, counted: true })];
-		this.refuseTooLong(blocks, set, { batch: false, chain }, context);
-		return { blocks, comesBack: comesBack(sources) };
+		const list = this.shortEnough(
+			(counted) => ({ under: [listBlocks(repo, sources, { step, counted })] }),
+			sources.set ? [sources.set] : [],
+			{ batch: false, chain },
+			context
+		);
+		return { blocks: list.under, ...(list.counted ? { comesBack: comesBack(sources) } : {}) };
 	}
 
 	/** Whether this scrub's chain at the repo has its delete confirmed: no package is left to lose then. */
@@ -2622,8 +2634,7 @@ export class ScrubService implements ScrubVerbs {
 			// The Trusted Publisher check is human work (design §4c, Manual): the delete reserve is
 			// where provenance is first known, so the manual line is saved with the reservation —
 			// not only at the snapshot, whose npmProvenance field is only set by this very reserve.
-			if (kind === "delete" && provenance)
-				this.manualLine(scrub.scrubId, fullName, "the repo has npm provenance — check the npm Trusted Publisher registration by hand");
+			if (kind === "delete" && provenance) this.manualLine(scrub.scrubId, fullName, NPM_LINE, true);
 			this.store.write({
 				...state,
 				reservation,
@@ -3126,15 +3137,13 @@ export class ScrubService implements ScrubVerbs {
 			};
 			let list: ReturnType<typeof batchList> | undefined;
 			let back: Record<string, unknown> | undefined;
+			const refused = { scrub: { action: "reserve" as const } };
 			if (step !== "npm_ack") {
 				const sources = payloads.map((p) => listSources(p.destructionSet, isPrivate.get(p.id), step === "delete" ? chainOf(p) : undefined));
-				list = batchList(sources, { step });
-				if (!this.fits(list.under, sets, true)) {
-					list = batchList(sources, { step, counted: true });
-					back = Object.fromEntries(payloads.map((p, i) => [p.name, comesBack(sources[i] ?? {})]));
-				}
-			}
-			this.refuseTooLong(list?.under ?? [], sets, { batch: true }, { scrub: { action: "reserve" } });
+				const short = this.shortEnough((counted) => batchList(sources, { step, counted }), sets, { batch: true }, refused);
+				if (short.counted) back = Object.fromEntries(payloads.map((p, i) => [p.name, comesBack(sources[i] ?? {})]));
+				list = short;
+			} else this.refuseTooLong([], sets, { batch: true }, refused);
 			if (step === "delete")
 				for (const p of payloads) {
 					const chain = chainOf(p);
@@ -5495,8 +5504,7 @@ export class ScrubService implements ScrubVerbs {
 		const saved = readNames(chain);
 		const why = (chain && environmentsUnread(chain)) ?? ("why" in saved ? saved.why : undefined);
 		if (chain && why !== undefined) {
-			// A retake is refused once a delete was sent.
-			const way = chain.delete.attempted === null ? ". Take settings_snapshot again, then reserve again" : retireWay(chain);
+			const way = retakeWay(chain, ". Take ", ", then reserve again");
 			throw new ScrubRefusal(`${item}${why}${way}. Nothing was reserved.`, { scrub: context });
 		}
 		return this.deleteSaid(npm, pulls, chain);
@@ -6736,27 +6744,21 @@ export class ScrubService implements ScrubVerbs {
 			orgSecretAccess: read.orgSecretAccess
 		};
 		const customRoles = this.customRolesLine(snapshot);
-		if (customRoles) this.manualLine(scrubId, chain.oldName, customRoles);
-		// A later snapshot would write the table's lines again.
-		const table = tableLines(snapshot, chain.destructionSet ?? undefined);
-		for (const line of this.manualItemsLines(snapshot, chain.npmProvenance === true, chain, table))
-			this.manualLine(scrubId, chain.oldName, line, table.includes(line));
+		// Once each: a later snapshot would write them again.
+		if (customRoles) this.manualLine(scrubId, chain.oldName, customRoles, true);
+		for (const line of this.manualItemsLines(snapshot, chain.npmProvenance === true, chain))
+			this.manualLine(scrubId, chain.oldName, line, true);
 		return snapshot;
 	}
 
 	/** The manual.md items the restore never performs (design §4c, Manual): written when
 	 * the snapshot is taken, so the human checklist exists from the start. */
-	private manualItemsLines(
-		snapshot: ChainSnapshot,
-		npmProvenance: boolean,
-		chain: ChainRecord,
-		table = tableLines(snapshot, chain?.destructionSet ?? undefined)
-	): string[] {
+	private manualItemsLines(snapshot: ChainSnapshot, npmProvenance: boolean, chain: ChainRecord): string[] {
 		const hooks = isRecordArray(snapshot.kinds.webhooks) ? snapshot.kinds.webhooks.filter(hasSecret).length : 0;
-		const lines = [...table];
+		const lines = tableLines(snapshot, chain?.destructionSet ?? undefined);
 		if (hooks > 0)
 			lines.push(`the snapshot holds ${hooks} webhook(s) — they are recreated inactive; turn each on by hand when its secret is back`);
-		if (npmProvenance) lines.push("the repo has npm provenance — check the npm Trusted Publisher registration by hand");
+		if (npmProvenance) lines.push(NPM_LINE);
 		lines.push(...this.urllessWebhooksLines(snapshot));
 		const waiting = waitingEnvironments({ snapshot });
 		if (waiting.length > 0) lines.push(waitingLine({ ...chain, snapshot }, waiting));
