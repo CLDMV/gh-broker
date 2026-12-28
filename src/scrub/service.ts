@@ -62,6 +62,7 @@ import {
 	type ChainPhase,
 	type ChainRecord,
 	type IssueLock,
+	type ReadLock,
 	type RestoreFailure,
 	type ChainSnapshot,
 	type DestructionSet,
@@ -119,6 +120,7 @@ import {
 	chainOver,
 	issueList,
 	lockDue,
+	owedLock,
 	lockOf,
 	lockWrites,
 	owing,
@@ -783,10 +785,21 @@ type StartScope = { scrub: Pick<ScrubRecord, "scrubId">; chain: Pick<ChainRecord
 type LockedIssue = { lock: IssueLock; repo: string; number: number };
 
 /** What a call put back of the locks the broker took off, and which issues it couldn't. */
+/** The lock to take off an issue before its move. One with a reason this broker couldn't put back stays. */
+function lockToTakeOff(lock: ReadLock | undefined, original: number, action: string, context: ScrubAudit): IssueLock | undefined {
+	if (!lock) return undefined;
+	if (lock.unknown)
+		throw new ScrubRefusal(
+			`issue #${original} is locked for a reason this broker doesn't know, so it was neither unlocked nor moved. Unlock it or change its reason by hand, then run ${action} again.`,
+			{ scrub: context }
+		);
+	return { reason: lock.reason };
+}
+
 type LocksPaid = { relocked?: number; unlocked?: number[]; why?: string };
 
 /** What a refusal ends with when a lock was to be put back. */
-const lockWords = ({ unlocked, why }: LocksPaid): string =>
+const lockWords = ({ unlocked, why = "it wasn't tried" }: LocksPaid): string =>
 	unlocked
 		? `; issue ${issueList(unlocked)} was unlocked for the move and could not be locked again (${why}), so the next move or finish does it`
 		: "";
@@ -5108,7 +5121,8 @@ export class ScrubService implements ScrubVerbs {
 		context: ScrubAudit
 	): Promise<LockedIssue | undefined> {
 		const node = await this.gh.issueNodeById(move.nodeId);
-		if (!node?.lock) return undefined;
+		const lock = lockToTakeOff(node?.lock, move.record.originalNumber, action, context);
+		if (!node || !lock) return undefined;
 		const from =
 			move.to === "holding"
 				? { id: chain.oldId, name: chain.oldName }
@@ -5119,7 +5133,7 @@ export class ScrubService implements ScrubVerbs {
 				`issue #${move.record.originalNumber} is locked and GitHub shows it in repo id ${node.repoDatabaseId}, not in ${from.name}, so it was neither unlocked nor moved. Run this again in a few minutes.`,
 				{ scrub: context }
 			);
-		return { lock: node.lock, repo: from.name, number: node.number };
+		return { lock, repo: from.name, number: node.number };
 	}
 
 	/**
@@ -5135,7 +5149,6 @@ export class ScrubService implements ScrubVerbs {
 		const owed = Object.keys(before?.unlocked ?? {}).map(Number);
 		if (!before || owed.length === 0) return {};
 		let relocked = 0;
-		const failed: number[] = [];
 		let why: string | undefined;
 		let ours = false;
 		for (const number of owed) {
@@ -5155,31 +5168,24 @@ export class ScrubService implements ScrubVerbs {
 				relocked++;
 			} catch (err) {
 				why = errMessage(err);
-				failed.push(number);
-				// A chain that has ended has no later action, so root is told what to lock.
-				if (chainOver(chain))
-					await this.savingAfter((state) => {
-						this.manualLine(
-							start.scrub.scrubId,
-							chain.oldName,
-							`issue #${due.number} of ${due.repo} (originally #${number}) was unlocked by the broker and could not be locked again: lock it by hand${due.reason ? `, reason ${due.reason}` : ""}`
-						);
-						this.store.write(state);
-						return "";
-					}, entryUnsaved);
 				if (this.isRateLimit(err) || this.isForbidden(err)) break;
 				continue;
 			}
 			// A debt that stays after its lock is paid again, which changes nothing.
 			await this.savingAfter((state) => {
+				// An ended chain's lines told root to lock it by hand.
+				if (chainOver(chain))
+					this.manualLine(start.scrub.scrubId, chain.oldName, `${owedLock(chain, number)}: the broker has locked it again`);
 				this.dropDebt(state, start, number);
 				return "";
 			}, entryUnsaved);
 		}
-		return {
-			...(relocked > 0 ? { relocked } : {}),
-			...(failed.length > 0 ? { unlocked: failed, why } : {})
-		};
+		// A chain that has ended has no later action: every debt left is named, tried or not.
+		const after = chainNow() ?? before;
+		const left = Object.keys(after.unlocked ?? {})
+			.map(Number)
+			.filter((number) => chainOver(after) || lockDue(after, number, { rebuilt }) !== undefined);
+		return { ...(relocked > 0 ? { relocked } : {}), ...(left.length > 0 ? { unlocked: left, why } : {}) };
 	}
 
 	/** Take one debt off the chain a call started on, ended or not: an ended chain is no live one to `writeChain`. */
@@ -5815,6 +5821,14 @@ export class ScrubService implements ScrubVerbs {
 		// Round-5 H1: the write replaces only the LIVE chain with this old id. A retired or
 		// finished chain sharing it (the retire-then-continue case) is history — overwriting
 		// it would lose the only record of its issues.
+		// Saved with the write that ends the chain, so that no rate limit or crash before a lock leaves one unnamed.
+		if (chain.phase === "aborted")
+			for (const number of Object.keys(chain.unlocked ?? {}).map(Number))
+				this.manualLine(
+					scrubId,
+					chain.oldName,
+					`${owedLock(chain, number)}: unlocked by the broker, so lock it by hand unless a later line says the broker did`
+				);
 		this.store.write({
 			...state,
 			scrubs: {
@@ -6660,7 +6674,8 @@ export class ScrubService implements ScrubVerbs {
 		await this.refuseRecordedTwice(this.resolveSentScope(this.mustRead(), action, scope).chain, node, lowest, found, context);
 		await this.requireOurMarker(context);
 		// The unlock and the move: nothing waits for a slot once the record is saved.
-		if (node.lock) {
+		const seenLock = lockToTakeOff(node.lock, lowest, action, context);
+		if (seenLock) {
 			await this.pacer.acquire();
 			await this.pacer.acquire();
 		}
@@ -6686,7 +6701,7 @@ export class ScrubService implements ScrubVerbs {
 					createdAt: node.createdAt
 				}
 			};
-			const next = owing({ ...scope2.chain, sessions, movedOut }, lowest, node.lock);
+			const next = owing({ ...scope2.chain, sessions, movedOut }, lowest, seenLock);
 			this.writeChain(state, scope2.scrub.scrubId, next);
 		});
 		// The transfer, by the node id just checked (a re-read by number could pick up another issue), and until it is
@@ -6698,7 +6713,7 @@ export class ScrubService implements ScrubVerbs {
 			to: "holding",
 			at: undefined
 		};
-		const lock = node.lock ? { lock: node.lock, repo: scope.chain.oldName, number: lowest } : undefined;
+		const lock = seenLock ? { lock: seenLock, repo: scope.chain.oldName, number: lowest } : undefined;
 		const request = this.moveRequest(scope, action, context, move, { lock });
 		const outcome = await confirmMove({
 			open: false,

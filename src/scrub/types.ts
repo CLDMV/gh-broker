@@ -214,6 +214,9 @@ export interface IssueLock {
 	reason: LockReason | null;
 }
 
+/** A lock as GitHub reports it. `unknown`: its reason is one this broker couldn't put back. */
+export type ReadLock = IssueLock & { unknown?: true };
+
 export interface ChainRecord {
 	oldId: number;
 	oldName: string;
@@ -274,6 +277,8 @@ export interface ChainRecord {
 	 * `number` is where a returned issue landed, which its record doesn't keep.
 	 */
 	unlocked?: Record<string, IssueLock & { number?: number }>;
+	/** The lock each issue last had when the broker put it back or root waived it, by original number. */
+	locks?: Record<string, IssueLock>;
 	/** The chain's halt, if any (design #291 §4c): every action but session_status is
 	 * refused until root resumes with --accept-shift or --after-squat (the live session
 	 * can still be closed — it writes nothing upstream, round-4 M-C). */
@@ -801,6 +806,15 @@ function parseChain(v: unknown, place: Place): ChainRecord | undefined {
 			unlocked[key] = { reason: debt.reason, ...(debt.number === undefined ? {} : { number: debt.number }) };
 		}
 	}
+	let locks: ChainRecord["locks"];
+	if (v.locks !== undefined) {
+		if (!isObject(v.locks)) return refuse(place, "locks");
+		locks = {};
+		for (const [key, lock] of Object.entries(v.locks)) {
+			if (!isCount(Number(key)) || !isObject(lock) || !(lock.reason === null || isLockReason(lock.reason))) return refuse(place, "locks");
+			locks[key] = { reason: lock.reason };
+		}
+	}
 	// The create attempts (design #291 §4, PC): a malformed list rejects the file (fail closed).
 	if (v.create.attempts !== undefined && !isCreateAttempts(v.create.attempts)) return undefined;
 	if (v.stranded !== undefined && !isStranded(v.stranded)) return refuse(place, "stranded");
@@ -884,6 +898,7 @@ function parseChain(v: unknown, place: Place): ChainRecord | undefined {
 		...(v.deleteCleared !== undefined ? { deleteCleared: v.deleteCleared } : {}),
 		...(transfers !== undefined ? { transfers } : {}),
 		...(unlocked !== undefined ? { unlocked } : {}),
+		...(locks !== undefined ? { locks } : {}),
 		create: {
 			attempted: v.create.attempted,
 			confirmed: v.create.confirmed,

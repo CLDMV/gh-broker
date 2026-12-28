@@ -49,6 +49,7 @@ import { scrubStatePath } from "../scrub/paths.ts";
 import { dirname, join } from "node:path";
 import {
 	chainOver,
+	owedLock,
 	closeOpenSessions,
 	endGrants,
 	issuesInHolding,
@@ -1213,11 +1214,8 @@ function leftBehind(chain: ChainRecord): string[] {
 function owedLocks(chain: ChainRecord): string[] {
 	const owed = Object.entries(chain.unlocked ?? {}).sort(([a], [b]) => Number(a) - Number(b));
 	if (owed.length === 0) return [];
-	const issues = owed.map(
-		([original, debt]) =>
-			`#${original}${debt.number === undefined ? "" : ` (now #${debt.number})`}${debt.reason ? ` (${debt.reason})` : ""}`
-	);
-	return [`Unlocked by the broker and not locked again, so lock by hand where each one is (${issues.length}): ${issues.join(" ")}`];
+	const issues = owed.map(([original]) => owedLock(chain, Number(original)));
+	return [`Unlocked by the broker and not locked again, so lock by hand (${issues.length}): ${issues.join("; ")}`];
 }
 
 /** The steps root does by hand after a stranding. */
@@ -1395,7 +1393,7 @@ function waiveLock(config: ConfigLayer, d: ScrubDeps, read: ChainRead, chainName
 	const { chain } = read;
 	const debt = chain.unlocked?.[item];
 	if (!debt) throw new Error(`no lock is owed for issue ${item} at ${chain.oldName}`);
-	const where = `issue #${debt.number ?? item}${debt.reason ? `, reason ${debt.reason}` : ""}`;
+	const where = owedLock(chain, Number(item));
 	saveChain(config, d, read, paid(chain, Number(item)), [
 		`${chain.oldName}: the lock of issue #${item} was waived BY ROOT: ${reason}. Lock it by hand: ${where}`
 	]);
