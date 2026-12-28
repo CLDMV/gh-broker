@@ -49,7 +49,7 @@ export const KEPT: Record<string, Place> = {
 	"repo.pulls-switch": { repository: "hasPullRequestsEnabled", patch: "has_pull_requests", keys: "has_pull_requests" },
 	"repo.forking": { repository: "forkingAllowed", patch: "allow_forking", keys: "allow_forking" },
 	"repo.sponsor": { repository: "hasSponsorshipsEnabled fundingLinks" },
-	"repo.merge": { repository: "allowUpdateBranch autoMergeAllowed deleteBranchOnMerge mergeCommitAllowed mergeCommitMessage mergeCommitTitle rebaseMergeAllowed squashMergeAllowed squashMergeCommitMessage squashMergeCommitTitle squashPrTitleUsedAsDefault mergeQueue", patch: "allow_squash_merge allow_merge_commit allow_rebase_merge allow_auto_merge delete_branch_on_merge allow_update_branch use_squash_pr_title_as_default squash_merge_commit_title squash_merge_commit_message merge_commit_title merge_commit_message", keys: "allow_rebase_merge allow_squash_merge allow_auto_merge delete_branch_on_merge allow_merge_commit allow_update_branch use_squash_pr_title_as_default squash_merge_commit_title squash_merge_commit_message merge_commit_title merge_commit_message" },
+	"repo.merge": { repository: "allowUpdateBranch autoMergeAllowed deleteBranchOnMerge mergeCommitAllowed mergeCommitMessage mergeCommitTitle rebaseMergeAllowed squashMergeAllowed squashMergeCommitMessage squashMergeCommitTitle squashPrTitleUsedAsDefault", patch: "allow_squash_merge allow_merge_commit allow_rebase_merge allow_auto_merge delete_branch_on_merge allow_update_branch use_squash_pr_title_as_default squash_merge_commit_title squash_merge_commit_message merge_commit_title merge_commit_message", keys: "allow_rebase_merge allow_squash_merge allow_auto_merge delete_branch_on_merge allow_merge_commit allow_update_branch use_squash_pr_title_as_default squash_merge_commit_title squash_merge_commit_message merge_commit_title merge_commit_message" },
 	"repo.default-branch": { repository: "defaultBranchRef", patch: "default_branch", keys: "default_branch master_branch" },
 	"repo.custom-properties": { routes: "/properties", repository: "repositoryCustomPropertyValue repositoryCustomPropertyValues", keys: "custom_properties" },
 	"repo.autolinks": { routes: "/autolinks" },
@@ -73,7 +73,7 @@ export const KEPT: Record<string, Place> = {
 	"code.attestations": { routes: "/attestations", org: "/attestations/repositories" },
 	"code.sha256": { routes: "/hash-algorithm" },
 
-	"issues.all": { routes: "/issues", repository: "issue issues issueOrPullRequest", issue: "title titleHTML body bodyHTML bodyText bodyResourcePath bodyUrl author authorAssociation createdAt createdViaEmail updatedAt publishedAt editor lastEditedAt comments participants state closed closedAt includesCreatedEdit", keys: "open_issues open_issues_count" },
+	"issues.all": { routes: "/issues /issues/{issue_number}/comments", repository: "issue issues issueOrPullRequest", issue: "title titleHTML body bodyHTML bodyText bodyResourcePath bodyUrl author authorAssociation createdAt createdViaEmail updatedAt publishedAt editor lastEditedAt comments participants state closed closedAt includesCreatedEdit", keys: "open_issues open_issues_count" },
 	"issues.numbers": { issue: "number url resourcePath" },
 	"issues.labels": { routes: "/labels", repository: "label labels" },
 	"issues.milestones": { routes: "/milestones", repository: "milestone milestones" },
@@ -82,19 +82,19 @@ export const KEPT: Record<string, Place> = {
 	"issues.type": { routes: "/issue-types", repository: "issueType issueTypes", issue: "issueType" },
 	"issues.parent": { routes: "/issues/{issue_number}/parent", issue: "parent" },
 	"issues.sub-order": { routes: "/issues/{issue_number}/sub_issues", issue: "subIssues subIssuesSummary" },
-	"issues.blocked-by": { routes: "/issues/{issue_number}/dependencies", issue: "blockedBy blocking issueDependenciesSummary trackedInIssues trackedIssues trackedIssuesCount" },
+	"issues.blocked-by": { routes: "/issues/{issue_number}/dependencies /issues/{issue_number}/dependencies/blocked_by /issues/{issue_number}/dependencies/blocking", issue: "blockedBy blocking issueDependenciesSummary trackedInIssues trackedIssues trackedIssuesCount" },
 	"issues.relates-to": { routes: "/issues/{issue_number}/relates_to", issue: "relatesTo" },
-	"issues.fields": { routes: "/issues/{issue_number}/issue-field-values", repository: "issueFields", issue: "issueFieldValues" },
+	"issues.fields": { routes: "/issues/{issue_number}/issue-field-values", repository: "issueFields pinnedIssueFields", issue: "issueFieldValues" },
 	"issues.locks": { repository: "lockReason", issue: "locked activeLockReason" },
-	"issues.pins": { repository: "pinnedIssues pinnedIssueFields", issue: "isPinned" },
+	"issues.pins": { repository: "pinnedIssues", issue: "isPinned" },
 	"issues.pinned-comment": { issue: "pinnedIssueComment" },
 	"issues.board-place": { issue: "projectItems projectCards projectV2 projectsV2" },
-	"issues.board-link": { repository: "project projects projectV2 projectsV2 projectsResourcePath projectsUrl recentProjects planningStatuses" },
-	"issues.reactions": { issue: "reactions reactionGroups" },
+	"issues.board-link": { repository: "project projects projectV2 projectsV2 projectsResourcePath projectsUrl recentProjects" },
+	"issues.reactions": { issue: "reactions reactionGroups", routes: "/issues/{issue_number}/reactions" },
 	"issues.history": { issue: "userContentEdits" },
 	"issues.timeline": { routes: "/issues/events /issues/{issue_number}/events /issues/{issue_number}/timeline", issue: "timeline timelineItems" },
 	"issues.close-reason": { issue: "stateReason duplicateOf" },
-	"issues.status": { issue: "status" },
+	"issues.status": { repository: "planningStatuses", issue: "status" },
 	"issues.linked-branch": { issue: "linkedBranches" },
 	"issues.linked-pull": { issue: "closedByPullRequestsReferences" },
 
@@ -118,7 +118,7 @@ export const KEPT: Record<string, Place> = {
 	"people.codespaces": { routes: "/codespaces /codespaces/devcontainers /codespaces/machines /codespaces/new /codespaces/permissions_check" },
 
 	"secrets.actions": { routes: "/actions/secrets" },
-	"secrets.environment": { routes: "/environments/{environment_name}/secrets" },
+	"secrets.environment": { routes: "/environments/{environment_name}/secrets /environments/{environment_name}/secrets/public-key" },
 	"secrets.dependabot": { routes: "/dependabot/secrets" },
 	"secrets.codespaces": { routes: "/codespaces/secrets" },
 	"secrets.agents": { routes: "/agents/secrets" },
@@ -129,16 +129,17 @@ export const KEPT: Record<string, Place> = {
 	"secrets.org-codespaces": { org: "/codespaces/secrets" },
 	"secrets.org-agents": { routes: "/agents/organization-secrets /agents/organization-variables", org: "/agents" },
 
-	"rules.environments": { routes: "/environments", repository: "environment environments" },
-	"rules.environment-apps": { routes: "/environments/{environment_name}/deployment_protection_rules" },
+	"rules.environments": { routes: "/environments /environments/{environment_name}/deployment-branch-policies", repository: "environment environments" },
+	"rules.environment-apps": { routes: "/environments/{environment_name}/deployment_protection_rules /environments/{environment_name}/deployment_protection_rules/apps" },
 	"rules.environment-pins": { repository: "pinnedEnvironments" },
 	"rules.rulesets": { routes: "/rulesets /rules", repository: "ruleset rulesets" },
-	"rules.branch-protection": { routes: "/branches/{branch}/protection", repository: "branchProtectionRules" },
+	"rules.branch-protection": { routes: "/branches/{branch}/protection", repository: "branchProtectionRules mergeQueue" },
 	"rules.bypass-record": { routes: "/rulesets/rule-suites" },
 
-	"actions.permissions": { routes: "/actions/permissions" },
+	"actions.permissions": { routes: "/actions/permissions /actions/permissions/selected-actions" },
 	"actions.token": { routes: "/actions/permissions/workflow" },
-	"actions.access": { routes: "/actions/permissions/access /actions/permissions/fork-pr-workflows-private-repos" },
+	"actions.access": { routes: "/actions/permissions/access" },
+	"actions.fork-workflows": { routes: "/actions/permissions/fork-pr-workflows-private-repos" },
 	"actions.log-retention": { routes: "/actions/permissions/artifact-and-log-retention" },
 	"actions.fork-approval": { routes: "/actions/permissions/fork-pr-contributor-approval" },
 	"actions.policies": { routes: "/actions/policies" },
@@ -146,18 +147,18 @@ export const KEPT: Record<string, Place> = {
 	"actions.cache-limits": { routes: "/actions/cache/retention-limit /actions/cache/storage-limit" },
 	"actions.disabled-workflows": { routes: "/actions/workflows" },
 	"actions.org-list": { org: "/actions/permissions/repositories" },
-	"actions.runner-group": { org: "/actions/runner-groups /actions/permissions/self-hosted-runners" },
+	"actions.runner-group": { org: "/actions/runner-groups /actions/permissions/self-hosted-runners /actions/permissions/self-hosted-runners/repositories" },
 	"actions.immutable-list": { org: "/settings/immutable-releases" },
 	"actions.copilot-list": { org: "/copilot" },
 	"actions.runners": { routes: "/actions/runners" },
 	"actions.runs": { routes: "/actions/runs /actions/jobs /actions/concurrency_groups" },
 	"actions.artifacts": { routes: "/actions/artifacts" },
-	"actions.caches": { routes: "/actions/caches /actions/cache/usage", org: "/actions/cache" },
+	"actions.caches": { routes: "/actions/caches /actions/cache/usage", org: "/actions/cache /actions/cache/usage-by-repository" },
 	"actions.dependabot-list": { org: "/dependabot/repository-access" },
 
 	"security.dependabot-alerts": { routes: "/vulnerability-alerts", repository: "hasVulnerabilityAlertsEnabled" },
-	"security.dependabot-updates": { routes: "/automated-security-fixes" },
-	"security.scanning": { patch: "security_and_analysis", keys: "security_and_analysis" },
+	"security.dependabot-updates": { routes: "/automated-security-fixes", keys: "security_and_analysis.dependabot_security_updates" },
+	"security.scanning": { patch: "security_and_analysis security_and_analysis.secret_scanning security_and_analysis.secret_scanning_push_protection security_and_analysis.advanced_security security_and_analysis.code_security security_and_analysis.secret_scanning_ai_detection security_and_analysis.secret_scanning_non_provider_patterns security_and_analysis.secret_scanning_delegated_alert_dismissal security_and_analysis.secret_scanning_delegated_bypass security_and_analysis.secret_scanning_delegated_bypass_options", keys: "security_and_analysis security_and_analysis.secret_scanning security_and_analysis.secret_scanning_push_protection security_and_analysis.advanced_security security_and_analysis.code_security security_and_analysis.secret_scanning_ai_detection security_and_analysis.secret_scanning_non_provider_patterns security_and_analysis.secret_scanning_delegated_alert_dismissal security_and_analysis.secret_scanning_delegated_bypass security_and_analysis.secret_scanning_delegated_bypass_options" },
 	"security.patterns": { routes: "/secret-scanning/custom-patterns" },
 	"security.code-scanning": { routes: "/code-scanning/default-setup" },
 	"security.ai-scan": { routes: "/code-scanning/ai-scan" },
@@ -167,7 +168,7 @@ export const KEPT: Record<string, Place> = {
 	"security.copilot-review": { repository: "repositoryCopilotCodeReviewSettings" },
 	"security.copilot-agent": { routes: "/copilot" },
 	"security.org-configuration": { routes: "/code-security-configuration", org: "/code-security" },
-	"security.alerts": { routes: "/code-scanning /secret-scanning /dependabot/alerts", repository: "vulnerabilityAlert vulnerabilityAlerts" },
+	"security.alerts": { routes: "/code-scanning /secret-scanning /dependabot/alerts /code-scanning/alerts /code-scanning/alerts/{alert_number}/autofix /code-scanning/alerts/{alert_number}/instances /code-scanning/analyses /code-scanning/codeql/databases /code-scanning/codeql/variant-analyses/{codeql_variant_analysis_id} /code-scanning/codeql/variant-analyses/{codeql_variant_analysis_id}/repos/{repo_owner}/{repo_name} /code-scanning/sarifs /secret-scanning/alerts /secret-scanning/alerts/{alert_number}/locations /secret-scanning/scan-history", repository: "vulnerabilityAlert vulnerabilityAlerts" },
 	"security.advisories": { routes: "/security-advisories" },
 	"pages.site": { routes: "/pages", keys: "has_pages" }
 };
@@ -175,11 +176,11 @@ export const KEPT: Record<string, Place> = {
 /** In no entry, and why. */
 export const NOT_HELD: Array<[string, Place]> = [
 	["GitHub's addresses of the repo, which the new one gets", { routes: "/", repository: "url resourcePath mirrorUrl sshUrl", keys: "url" }],
-	["about whoever asks, not about the repo", { routes: "/notifications /subscription" }],
 	["GitHub's record of what happened, which starts anew", { routes: "/events /activity" }],
 	[
 		"about whoever asks, not about the repo",
 		{
+			routes: "/notifications /subscription",
 			repository:
 				"viewerCanAdminister viewerCanCreateIssues viewerCanCreateProjects viewerCanSeeIssueFields viewerCanSubscribe viewerCanUpdateTopics viewerContentWarning viewerDefaultCommitEmail viewerDefaultMergeMethod viewerHasStarred viewerPermission viewerPossibleCommitEmails viewerSubscription",
 			issue:
@@ -191,10 +192,13 @@ export const NOT_HELD: Array<[string, Place]> = [
 		{ repository: "tempCloneToken planFeatures", keys: "temp_clone_token anonymous_access_enabled" }
 	],
 	[
-		"a state only GitHub sets, under which no scrub runs",
+		"says what kind of repo it is, nothing to bring back",
 		{ repository: "isDisabled isLocked isMirror isInOrganization isUserConfigurationRepository", keys: "disabled" }
 	],
-	["ids and offers of GitHub's own", { issue: "id databaseId fullDatabaseId repository pendingSuggestions suggestedActors" }],
+	[
+		"ids and offers of GitHub's own",
+		{ routes: "/issues/{issue_number}/suggestions", issue: "id databaseId fullDatabaseId repository pendingSuggestions suggestedActors" }
+	],
 	["a run of an import or a migration, not something the repo holds", { routes: "/import", org: "/migrations" }]
 ];
 
@@ -214,23 +218,38 @@ export function published(): Record<Surface, string[]> {
 		(schema.__schema.types as Array<{ name: string; fields: Array<{ name: string }> | null }>)
 			.find((t) => t.name === type)!
 			.fields!.map((f) => f.name);
+	/** The names of an object's properties, with those inside `security_and_analysis`, each of which is a setting. */
+	const named = (properties: object): string[] =>
+		Object.entries(properties as Record<string, { properties?: object }>).flatMap(([name, value]) => [
+			name,
+			...(name === "security_and_analysis" ? Object.keys(value.properties!).map((inner) => `${name}.${inner}`) : [])
+		]);
 	return {
 		routes: reads.filter((path) => path === repo || path.startsWith(`${repo}/`)).map((path) => path.slice(repo.length) || "/"),
 		org: reads.filter((path) => path.startsWith("/orgs/{org}/") && path.includes("repositor")).map((path) => path.slice(11)),
 		repository: fields("Repository"),
 		issue: fields("Issue"),
-		patch: Object.keys(update.requestBody.content["application/json"]!.schema.properties),
-		keys: Object.keys(full.responses["200"]!.content["application/json"]!.schema.properties).filter((key) => !key.includes("_url"))
+		patch: named(update.requestBody.content["application/json"]!.schema.properties),
+		keys: named(full.responses["200"]!.content["application/json"]!.schema.properties).filter((key) => !key.includes("_url"))
 	};
 }
+
+/** Where each route is a setting of its own: a token takes a longer one only by its `{parameter}`s. */
+const EACH =
+	"/actions/permissions /actions/cache /code-scanning /secret-scanning /environments/{environment_name} /issues/{issue_number} /interaction-limits";
+const takes = (token: string, name: string): boolean => {
+	if (token === name) return true;
+	if (token === "/" || !name.startsWith(`${token}/`)) return false;
+	const rest = name.slice(token.length + 1).split("/");
+	return !EACH.split(" ").some((group) => name.startsWith(`${group}/`)) || rest.every((part) => part.startsWith("{"));
+};
 
 /** The names of one surface that neither an entry nor a reason takes. */
 export function unplaced(surface: Surface, names: string[]): string[] {
 	const places = [...Object.values(KEPT), ...NOT_HELD.map(([, place]) => place)];
 	const taken = places.flatMap((place) => place[surface]?.split(" ") ?? []);
-	const covers = (token: string, name: string): boolean =>
-		token === name || ((surface === "routes" || surface === "org") && token !== "/" && name.startsWith(`${token}/`));
-	return names.filter((name) => !taken.some((token) => covers(token, name)));
+	const paths = surface === "routes" || surface === "org";
+	return names.filter((name) => !taken.some((token) => (paths ? takes(token, name) : token === name)));
 }
 
 /** The ids the map places something under that no entry has. */

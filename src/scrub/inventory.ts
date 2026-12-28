@@ -79,22 +79,23 @@ const count =
 /** A fork the token can't see is a fork. */
 const forks = ({ set }: Sources): Found => (typeof set?.forks === "number" ? set.forks + (set.hidden?.forks ?? 0) : undefined);
 const discussions = ({ set }: Sources): Found => (set?.hidden?.discussions ? undefined : (set?.discussions ?? undefined));
-/** Off is none. On says nothing about what is in it. */
-const flag =
-	(key: "wiki" | "pages") =>
-	({ set }: Sources): Found =>
-		set?.[key] === false && !set.unread?.[key] ? 0 : undefined;
+/** Off is none. On says nothing about a site. */
+const pages = ({ set }: Sources): Found => (set?.pages === false && !set.unread?.pages ? 0 : undefined);
 const packages = ({ set }: Sources): Found => (set?.linked?.packages.length === 0 && !set.linked.gaps ? 0 : undefined);
 const secrets =
 	(scope: keyof NonNullable<DestructionIdentities["secrets"]>) =>
 	({ set }: Sources): Found =>
 		set?.identities?.secrets?.[scope];
-const advisories = ({ set }: Sources): Found => set?.identities?.securityAdvisories;
+/** An empty list can mean no right to see the drafts. */
+const advisories = ({ set }: Sources): Found =>
+	set?.identities?.securityAdvisories?.length ? set.identities.securityAdvisories : undefined;
 const immutable = ({ set }: Sources): Found => set?.stops?.immutable;
 const saved =
 	(kind: string) =>
 	({ saved: names }: Sources): Found =>
 		names?.[kind];
+const noEnvironments = ({ saved: names }: Sources): Found => (names?.environments?.length === 0 ? 0 : undefined);
+const environmentSecrets = (s: Sources): Found => noEnvironments(s) ?? secrets("environment")(s);
 /** A repo with it is refused. */
 const refused = (): Found => 0;
 
@@ -106,13 +107,17 @@ const UNSAVED =
 	"An issue that has to be written again loses it, and this version doesn't save it. Note it down before the delete; it can be set again afterwards.";
 const lacks = (right: string): string => `Adding the new repo needs the right to ${right}, which the scrub token lacks.`;
 const ADMINISTER = lacks("administer the organization");
+const NOT_CHECKED = "The agent sets each again with a call of its own, and nothing checks that it did. Look afterwards.";
+const SWITCHED_OFF = "Scrub switches them off for the move, and this version doesn't switch them on again yet.";
+const SECURITY = { page: "settings/security_analysis" };
 
 // One or two lines an entry, which prettier would break into eight.
 // prettier-ignore
 export const INVENTORY: readonly Entry[] = [
 	back("repo.name", 1, "Name and owner"),
 	back("repo.settings", 2, "Description, homepage, template switch and sign-off switch"),
-	hand("repo.visibility", 3, "Visibility", "Left to you on purpose: a person looks at the result first.", { page: "settings" }),
+	hand("repo.visibility", 3, "Visibility", "The new repo is private. If the old one was public or internal, change it after looking at the result.",
+		{ page: "settings" }),
 	look("repo.topics", 4, "Topics"),
 	back("repo.features", 5, "Which features are on"),
 	look("repo.pulls-policy", 6, "Who may open pull requests and issues"),
@@ -149,7 +154,9 @@ export const INVENTORY: readonly Entry[] = [
 	first("repo.private-fork", 20, "Private fork", "GitHub deletes it together with a private repo. Ask its owner to push open work elsewhere.",
 		{ repo: "private" }),
 	lost("repo.traffic", 21, "Traffic statistics", "GitHub counts visits itself and takes no old numbers."),
-	back("code.refs", 22, "Branches, tags and commits"),
+	hand("code.refs", 22, "Branches, tags and commits",
+		"The agent pushes the cleaned code, and nothing checks that every branch and tag is there. Look afterwards."),
+	lost("code.commit-ids", 22, "Commit ids and signatures", "The cleaned commits are new ones, and an old signature doesn't fit them."),
 	first("code.old-clones", 22, "Old clones",
 		"One push from one brings the removed thing back. Ask everybody to push open work now and to delete the clone afterwards."),
 	lost("code.unreachable-commits", 22, "Commits no branch, tag or pull request points to", "Git can't fetch them."),
@@ -167,7 +174,8 @@ export const INVENTORY: readonly Entry[] = [
 	back("issues.numbers", 30, "Issue numbers"),
 	back("issues.labels", 31, "Label", { find: saved("labels") }),
 	back("issues.milestones", 31, "Milestone", { find: saved("milestones") }),
-	back("issues.marks", 32, "Labels and milestone of an issue"),
+	back("issues.marks", 32, "Labels and milestone of a moved issue"),
+	hand("issues.marks-rewritten", 32, "Labels, milestone and closed state of an issue that is written again", NOT_CHECKED),
 	later("issues.assignees", 33, "Assignees of a rebuilt issue", REWRITTEN),
 	later("issues.type", 34, "Type of an issue", UNSAVED),
 	later("issues.parent", 34, "Parent of an issue that is written again", UNSAVED),
@@ -176,11 +184,14 @@ export const INVENTORY: readonly Entry[] = [
 	later("issues.relates-to", 36, "\"Relates to\"", "A move may drop the link, and this version doesn't save it yet."),
 	later("issues.fields", 37, "Issue fields of an issue that is written again", REWRITTEN),
 	back("issues.locks", 38, "Locked issues"),
-	back("issues.pins", 38, "Pinned issues"),
+	hand("issues.pins", 38, "Pinned issues",
+		"The agent sets each pin again with a call of its own, and nothing checks that it did. Look afterwards."),
 	later("issues.pinned-comment", 38, "Pinned comment", REWRITTEN),
 	later("issues.board-place", 39, "Place of an issue on a board", REWRITTEN),
 	later("issues.board-link", 39, "Board linked to the repo", "The board stays, but this version doesn't link it to the new repo yet."),
 	back("issues.reactions", 40, "Reactions on moved issues"),
+	lost("issues.rewritten-history", 40, "Author, dates, reactions, edit history and timeline of an issue that is written again",
+		"The new issue is in your name and dated today. The old author and date stand there only as text, if they were written into it."),
 	hand("issues.history", 40, "Edit history of moved issues", "A move keeps it. An older text with the removed thing can still show there."),
 	unknown("issues.timeline", 40, "Timeline of moved issues", "GitHub doesn't document whether a move keeps it."),
 	first("issues.attachments", 41, "Pictures and files in texts",
@@ -201,7 +212,8 @@ export const INVENTORY: readonly Entry[] = [
 	hand("discussions.pins", 44, "Pinned discussions", "No call pins a discussion.", { find: discussions }),
 	lost("discussions.polls", 45, "Polls", "No call creates a poll.", { find: discussions }),
 	lost("discussions.votes", 45, "Votes", "Everybody can only vote themselves.", { find: discussions }),
-	first("wiki.pages", 46, "Wiki", "The delete takes it, and this version doesn't copy it. Clone it first if it has pages.", { find: flag("wiki") }),
+	first("wiki.pages", 46, "Wiki",
+		"The delete takes it, and this version doesn't copy it. A wiki that is switched off keeps its pages: switch it on to look, and clone it if it has any."),
 	first("releases.notes", 47, "Notes of releases", `${NOT_COPIED} Copy those that matter.`, { find: count("releases") }),
 	first("releases.files", 48, "Files attached to releases", `${NOT_COPIED} Download those that matter.`, { find: count("releaseAssets") }),
 	lost("releases.dates", 49, "Release dates", "GitHub sets the date when a release is made.", { find: count("releases") }),
@@ -219,15 +231,16 @@ export const INVENTORY: readonly Entry[] = [
 		"This version saves only how many there are: deploy keys are not restored yet. Add them again by hand.",
 		{ page: "settings/keys", find: count("deployKeys") }),
 	back("people.webhooks", 57, "Webhook", { find: saved("webhooks") }),
-	hand("people.webhook-unaddressed", 57, "Webhook without an address", "GitHub makes no webhook without one.",
+	hand("people.webhook-unaddressed", 57, "Webhook without a usable address", "This version can't create it again.",
 		{ page: "settings/hooks", find: saved("webhooks.unaddressed") }),
-	hand("people.webhook-secrets", 58, "Secret of a webhook", "GitHub shows only `********`.",
+	hand("people.webhook-secrets", 58, "Secret of a webhook",
+		"GitHub shows only `********`. The webhook stays switched off until it is entered and you switch it on.",
 		{ page: "settings/hooks", find: saved("webhooks.secret") }),
 	lost("people.deliveries", 59, "Record of webhook deliveries", "GitHub writes it and takes no old entries."),
 	hand("people.apps", 60, "An App limited to chosen repos", "GitHub doesn't say whether this repo is one of them."),
 	hand("people.tokens", 61, "Other people's tokens limited to this repo", "Only their owners can see and change them."),
 	hand("secrets.actions", 62, "Secret of the repo", VALUE, { page: "settings/secrets/actions", find: secrets("repo") }),
-	hand("secrets.environment", 62, "Secret of an environment", VALUE, { page: "settings/environments", find: secrets("environment") }),
+	hand("secrets.environment", 62, "Secret of an environment", VALUE, { page: "settings/environments", find: environmentSecrets }),
 	hand("secrets.dependabot", 62, "Dependabot secret", VALUE, { page: "settings/secrets/dependabot", find: secrets("dependabot") }),
 	hand("secrets.codespaces", 62, "Codespaces secret", VALUE, { page: "settings/secrets/codespaces", find: secrets("codespaces") }),
 	hand("secrets.agents", 62, "Secret for agents", VALUE),
@@ -242,10 +255,11 @@ export const INVENTORY: readonly Entry[] = [
 	back("rules.environments", 67, "Environment", { repo: "plan", find: saved("environments") }),
 	hand("rules.environment-unset", 67, "Part of an environment's protection", "GitHub or this version can't set it back.",
 		{ page: "settings/environments", repo: "plan", find: saved("environments.unset") }),
-	look("rules.environment-apps", 68, "App's rule on an environment"),
+	later("rules.environment-apps", 68, "App's rule on an environment", "This version reads the rule but doesn't add it yet.",
+		{ page: "settings/environments", find: saved("environments.apps") }),
 	hand("rules.admin-bypass", 69, "\"Administrators may bypass\" off", "GitHub shows this switch but has no call to set it.",
-		{ page: "settings/environments" }),
-	look("rules.environment-pins", 70, "Pinned environments"),
+		{ page: "settings/environments", find: saved("environments.bypass") }),
+	look("rules.environment-pins", 70, "Pinned environments", { find: noEnvironments }),
 	look("rules.rulesets", 71, "Ruleset", { repo: "plan" }),
 	look("rules.branch-protection", 72, "Branch protection", { repo: "plan" }),
 	hand("rules.org-rulesets", 73, "An organization ruleset that names this repo", ADMINISTER),
@@ -253,6 +267,7 @@ export const INVENTORY: readonly Entry[] = [
 	back("actions.permissions", 75, "Actions on or off, and allowed actions"),
 	look("actions.token", 76, "Rights of the workflow token"),
 	look("actions.access", 76, "Access from other repos", { repo: "private" }),
+	look("actions.fork-workflows", 76, "Workflows from forks in a private repo", { repo: "private" }),
 	look("actions.log-retention", 76, "How long logs are kept"),
 	look("actions.fork-approval", 76, "Approval for forks", { repo: "public" }),
 	look("actions.policies", 77, "Actions policy", { repo: "plan" }),
@@ -270,9 +285,11 @@ export const INVENTORY: readonly Entry[] = [
 	first("actions.artifacts", 83, "Artifacts", "This version doesn't save them, and they can contain the removed thing. Download those that matter.",
 		{ find: count("actionsArtifacts") }),
 	lost("actions.caches", 83, "Caches", "They belong to the old runs. The next runs fill them again."),
-	look("security.dependabot-alerts", 84, "Dependabot alerts"),
-	look("security.dependabot-updates", 84, "Dependabot security updates"),
-	back("security.scanning", 85, "Secret scanning and push protection", { repo: "plan" }),
+	later("security.dependabot-alerts", 84, "Dependabot alerts", SWITCHED_OFF, SECURITY),
+	later("security.dependabot-updates", 84, "Dependabot security updates", SWITCHED_OFF, SECURITY),
+	later("security.scanning", 85, "Secret scanning, push protection, Advanced Security and Code Security",
+		"This version sets it while the new repo is still private, where GitHub offers it only with a paid product. Check it once the repo is public.",
+		{ ...SECURITY, repo: "plan" }),
 	look("security.patterns", 86, "Own search pattern"),
 	look("security.code-scanning", 87, "Code scanning setup", { repo: "plan" }),
 	look("security.ai-scan", 87, "AI scan", { repo: "plan" }),
@@ -296,9 +313,9 @@ export const INVENTORY: readonly Entry[] = [
 		"This version doesn't save it, and GitHub doesn't document what a delete does to it. Copy unfinished work first.",
 		{ repo: "public", find: advisories }),
 	later("pages.site", 95, "Pages", "This version doesn't switch Pages on yet. Do it once the repo is public.",
-		{ page: "settings/pages", repo: "plan", find: flag("pages") }),
+		{ page: "settings/pages", repo: "plan", find: pages }),
 	first("pages.domain", 95, "The Pages domain", "While the site is off, somebody else may be able to claim it. Verify it or take out its DNS entry.",
-		{ page: "settings/pages", repo: "plan", find: flag("pages") }),
+		{ page: "settings/pages", repo: "plan", find: pages }),
 	back("repo.archived", 96, "Archived mark", { find: refused }),
 	back("code.sha256", 97, "SHA-256 format", { find: refused }),
 	later("issues.close-reason", 98, "Close reason", REWRITTEN),
