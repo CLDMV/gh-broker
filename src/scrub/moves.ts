@@ -28,6 +28,8 @@ import {
 	chainOver,
 	closeOpenSessions,
 	issuesInHolding,
+	issueList,
+	landedDebts,
 	mayBeOf,
 	pendingAt,
 	recordedNodes,
@@ -676,17 +678,26 @@ export function recordArrival(chain: ChainRecord, arrival: Arrival, { at, end = 
 			...(only === undefined ? {} : { landedNode: only })
 		};
 	const ends = end && !Object.values(movedOut).some((m) => m.resolution === "in-holding");
+	const debts = landedDebts(
+		without,
+		entries.map(([, r]) => r.originalNumber),
+		arrival.nodes.map((n) => n.number)
+	);
+	const untold =
+		debts.untold.length === 0
+			? ""
+			: `. The broker had unlocked ${issueList(debts.untold)} and can't tell which number that is now: lock by hand`;
 	return {
 		chain: {
-			...without,
+			...debts.chain,
 			movedOut,
 			claim,
 			retry,
 			...(ends ? { phase: "aborted", abortedAt: at, sessions: closeOpenSessions(chain, at) } : {})
 		},
 		line:
-			arrival.nodes.length === 1
+			(arrival.nodes.length === 1
 				? `issue ${was} returned as ${now} (references to ${was} break)`
-				: `issues back: ${was}, now among ${now}; which is which can't be told (references to ${was} break)`
+				: `issues back: ${was}, now among ${now}; which is which can't be told (references to ${was} break)`) + untold
 	};
 }

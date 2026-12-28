@@ -209,6 +209,11 @@ export interface ConfirmedIssue extends LostIssue {
 }
 
 /** One chain: the source repo's identity, its sessions, its walk state (design #291 §3a). */
+/** The lock of an issue: GitHub's reason, or none. */
+export interface IssueLock {
+	reason: LockReason | null;
+}
+
 export interface ChainRecord {
 	oldId: number;
 	oldName: string;
@@ -264,6 +269,11 @@ export interface ChainRecord {
 	/** The holding nodes whose transfer back got no success, oldest failure first: `abort` reads where each one is before
 	 * it sends it again. */
 	retry?: string[];
+	/**
+	 * Issues the broker unlocked so that they could be moved, by original number, until each is locked again.
+	 * `number` is where a returned issue landed, which its record doesn't keep.
+	 */
+	unlocked?: Record<string, IssueLock & { number?: number }>;
 	/** The chain's halt, if any (design #291 §4c): every action but session_status is
 	 * refused until root resumes with --accept-shift or --after-squat (the live session
 	 * can still be closed — it writes nothing upstream, round-4 M-C). */
@@ -780,6 +790,17 @@ function parseChain(v: unknown, place: Place): ChainRecord | undefined {
 			transfers[key] = at;
 		}
 	}
+	let unlocked: ChainRecord["unlocked"];
+	if (v.unlocked !== undefined) {
+		if (!isObject(v.unlocked)) return refuse(place, "unlocked");
+		unlocked = {};
+		for (const [key, debt] of Object.entries(v.unlocked)) {
+			if (!isCount(Number(key)) || !isObject(debt) || !(debt.reason === null || isLockReason(debt.reason)))
+				return refuse(place, "unlocked");
+			if (debt.number !== undefined && !isCount(debt.number)) return refuse(place, "unlocked");
+			unlocked[key] = { reason: debt.reason, ...(debt.number === undefined ? {} : { number: debt.number }) };
+		}
+	}
 	// The create attempts (design #291 §4, PC): a malformed list rejects the file (fail closed).
 	if (v.create.attempts !== undefined && !isCreateAttempts(v.create.attempts)) return undefined;
 	if (v.stranded !== undefined && !isStranded(v.stranded)) return refuse(place, "stranded");
@@ -862,6 +883,7 @@ function parseChain(v: unknown, place: Place): ChainRecord | undefined {
 		...(v.deleteSent !== undefined ? { deleteSent: [...v.deleteSent] } : {}),
 		...(v.deleteCleared !== undefined ? { deleteCleared: v.deleteCleared } : {}),
 		...(transfers !== undefined ? { transfers } : {}),
+		...(unlocked !== undefined ? { unlocked } : {}),
 		create: {
 			attempted: v.create.attempted,
 			confirmed: v.create.confirmed,

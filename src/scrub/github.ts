@@ -48,7 +48,7 @@ import { holdingIssueCount, readHoldingMarker, writeHoldingMarker, type HoldingM
 import type { LockReason } from "../core/verbs/scrub/lock-reason.ts";
 import { maxIssueNumber } from "../core/verbs/scrub/max-number.ts";
 import { npmRegistryPath } from "../core/verbs/scrub/npm-path.ts";
-import type { DestructionSet } from "./types.ts";
+import type { DestructionSet, IssueLock } from "./types.ts";
 import { errMessage, errStatus, isRecord, isRecordArray, secondOf } from "./narrow.ts";
 import { limited, limitedClient, OPERATION_LIMIT_MS } from "./request-limit.ts";
 
@@ -122,7 +122,7 @@ export interface ScrubGithub {
 	/** An issue's node id, its repository's numeric database id and its creation time (the
 	 * adoption key). design #291 §4b: the broker reads the node and requires its repository
 	 * id = the old id. */
-	issueNode(fullName: string, issueNumber: number): Promise<{ nodeId: string; repoId: number; createdAt: string }>;
+	issueNode(fullName: string, issueNumber: number): Promise<{ nodeId: string; repoId: number; createdAt: string; lock?: IssueLock }>;
 	/** Transfer an issue to the holding repo (transfer-out always goes to holding) by the
 	 * issue's node id — the one the service already checked against the chain's old id —
 	 * via the GraphQL `transferIssue` mutation (there is no REST issue transfer); the
@@ -132,7 +132,7 @@ export interface ScrubGithub {
 	/** Where an issue node lives now: node(id) resolved, with the issue's number and its
 	 * repository's numeric database id. Undefined when the node does not resolve (GraphQL
 	 * errors or no data — the fallback search decides then). Network failures throw. */
-	issueNodeById(nodeId: string): Promise<{ nodeId: string; number: number; repoDatabaseId: number } | undefined>;
+	issueNodeById(nodeId: string): Promise<{ nodeId: string; number: number; repoDatabaseId: number; lock?: IssueLock } | undefined>;
 	/** An issue node with its place, its creation time and the source repository id of each transfer on its timeline
 	 * (null where GitHub hides it). Undefined as for `issueNodeById`; anything unsettled throws. */
 	issueOrigin(nodeId: string): Promise<IssueOrigin | undefined>;
@@ -1211,10 +1211,10 @@ async function issueNodeOf(
 	repo: string,
 	issueNumber: number,
 	signal: { signal: AbortSignal } | undefined
-): Promise<{ nodeId: string; repoId: number; createdAt: string }> {
+): Promise<{ nodeId: string; repoId: number; createdAt: string; lock?: IssueLock }> {
 	const envelope = await gql(
 		octokit,
-		`query($owner:String!$repo:String!$number:Int!){repository(owner:$owner name:$repo){databaseId issue(number:$number){id createdAt}}}`,
+		`query($owner:String!$repo:String!$number:Int!){repository(owner:$owner name:$repo){databaseId issue(number:$number){id createdAt locked activeLockReason}}}`,
 		{ owner, repo, number: issueNumber },
 		signal
 	);
@@ -1227,7 +1227,25 @@ async function issueNodeOf(
 	const nodeId = gqlString(issue, "id", "repository.issue");
 	const repoId = gqlNumber(repository, "databaseId", "repository");
 	const createdAt = gqlString(issue, "createdAt", "repository.issue");
-	return { nodeId, repoId, createdAt };
+	return { nodeId, repoId, createdAt, ...lockIn(issue) };
+}
+
+/** GraphQL's lock reasons in the words the REST calls take. */
+const LOCK_WORDS = new Map<unknown, LockReason>([
+	["OFF_TOPIC", "off-topic"],
+	["TOO_HEATED", "too heated"],
+	["RESOLVED", "resolved"],
+	["SPAM", "spam"]
+]);
+
+/** The lock on an issue node, absent when it has none. A reason this broker couldn't put back throws. */
+function lockIn(node: Record<string, unknown>): { lock?: IssueLock } {
+	if (node.locked !== true) return {};
+	const word = node.activeLockReason;
+	if (word === null || word === undefined) return { lock: { reason: null } };
+	const reason = LOCK_WORDS.get(word);
+	if (!reason) throw new GraphqlReadError("an issue is locked for a reason this broker doesn't know");
+	return { lock: { reason } };
 }
 
 /** The issue transfer: the GraphQL `transferIssue` mutation (there is no REST issue
@@ -1361,7 +1379,13 @@ function originsOf(node: Record<string, unknown>): Array<number | null> {
 }
 
 const issueNodeByIdOf = (octokit: Octokit, nodeId: string, signal: { signal: AbortSignal } | undefined) =>
-	readIssueNode(octokit, `query($id:ID!){node(id:$id){... on Issue{id number repository{databaseId}}}}`, nodeId, placeOf, signal);
+	readIssueNode(
+		octokit,
+		`query($id:ID!){node(id:$id){... on Issue{id number repository{databaseId} locked activeLockReason}}}`,
+		nodeId,
+		(node) => ({ ...placeOf(node), ...lockIn(node) }),
+		signal
+	);
 
 const issueOriginOf = (octokit: Octokit, nodeId: string, signal: { signal: AbortSignal } | undefined) =>
 	readIssueNode(
