@@ -113,7 +113,9 @@ function adopting(where: "an earlier scrub" | "the same scrub") {
 	const current = moving({ "pending:node-1": out(1) });
 	const t = served(stored(current, { "pending:old-1": out(1) }, where), {
 		issueNodeById: async () => undefined,
-		findTransferredIssue: search
+		findTransferredIssue: search,
+		// No delete yet: the repo at the name is the original, and it is private.
+		identity: async () => ({ id: OLD_ID, fullName: REPO, private: true })
 	});
 	return { ...t, run: () => t.h.call(actionArgs({ action: "issue_transfer_out" })) };
 }

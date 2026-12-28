@@ -1138,7 +1138,7 @@ const MADE_PRIVATE =
  * is public or private. `may`: whether the scrub token may change that, `undefined` when it couldn't be read. Every place
  * that prints it has the original: another repo at the name is refused before.
  */
-export function publicNote(identity: { private?: boolean; fork?: boolean } | undefined, may: boolean | undefined = true): string {
+export function publicNote(identity: { private?: boolean; fork?: boolean } | undefined, may: boolean | undefined): string {
 	if (identity?.private === true) return " If somebody makes it public during the scrub, the broker makes it private again.";
 	if (identity?.private !== false) return "";
 	// Only a scrub begun before public forks were refused gets here with one.

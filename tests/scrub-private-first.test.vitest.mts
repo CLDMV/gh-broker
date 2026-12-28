@@ -27,7 +27,8 @@ afterAll(cleanHarnessDirs);
 const REPO = "example-org/repo";
 const OTHER = "example-org/clean";
 const RULES = "rules.branch-protection";
-const ARGS = { session: "sess-1", scrubToken: "tok-1" };
+const TOKEN = { scrubToken: "tok-1" };
+const ARGS = { session: "sess-1", ...TOKEN };
 const OPEN = {
 	action: "reserve",
 	kind: "open",
@@ -89,7 +90,7 @@ function world(live: Live = { private: false }, chains: Array<Record<string, unk
 	const chain = (name = REPO): any => (h.readState().scrubs["scrub-1"] as any).chains.find((c: any) => c.oldName === name);
 	const reserve = (over: Record<string, unknown> = {}): Promise<any> => h.call({ ...OPEN, ...over });
 	const open = (): Promise<any> => h.call({ action: "session_open", reservationId: h.readState().reservation!.id, otp: "123456", ...ARGS });
-	const act = (action: string, over: Record<string, unknown> = {}): Promise<any> => h.call({ action, ...ARGS, ...over });
+	const act = (action: string, over: Record<string, unknown> = {}): Promise<any> => h.call({ action, ...TOKEN, ...over });
 	return { h, live: now[REPO]!, now, identity, makePrivate, readProtection, mayChangeVisibility, readSnapshot, chain, reserve, open, act };
 }
 
@@ -108,8 +109,8 @@ const refusal = (call: Promise<unknown>): Promise<string> =>
 async function batch(t: ReturnType<typeof world>): Promise<(repo: string) => Promise<any>> {
 	const items = ["repo", "clean"].map((repo) => ({ owner: "example-org", repo, budgets: { transfersOut: 1 } }));
 	await t.h.call({ action: "reserve", kind: "batch", step: "open", scrubId: "scrub-1", items, ...ARGS });
-	const { grantId } = (await t.act("batch_approve", { reservationId: t.h.readState().reservation!.id, otp: "123456" })) as any;
-	return (repo: string) => t.act("batch_draw", { grantId, owner: "example-org", repo });
+	const { grantId } = (await t.act("batch_approve", { reservationId: t.h.readState().reservation!.id, otp: "123456", ...ARGS })) as any;
+	return (repo: string) => t.act("batch_draw", { grantId, owner: "example-org", repo, ...ARGS });
 }
 
 describe("an opening of a public repo", () => {
@@ -269,7 +270,7 @@ describe("before an issue moves out", () => {
 		expect(t.h.github.transferIssueToHolding).not.toHaveBeenCalled();
 	});
 
-	it("is refused at the last look, and the op is given back", async () => {
+	it("is refused at the last look, before anything is recorded or spent", async () => {
 		const t = world({ private: true }, [approved()]);
 		t.identity.mockResolvedValueOnce({ id: 11, fullName: REPO, ownerType: "Organization", private: true });
 		t.identity.mockResolvedValue({ id: 11, fullName: REPO, ownerType: "Organization", private: false });
@@ -290,15 +291,29 @@ describe("a move out that is stopped", () => {
 		return gh;
 	};
 
-	it("at the last look locks the issue again, gives the op back and leaves no record", async () => {
+	it("at the look after the unlock locks the issue again, gives the op back and leaves no record", async () => {
 		const t = world({ private: true }, [approved()]);
 		const gh = locked(t);
-		t.identity.mockResolvedValueOnce({ id: 11, fullName: REPO, ownerType: "Organization", private: true });
+		const still = { id: 11, fullName: REPO, ownerType: "Organization", private: true };
+		t.identity.mockResolvedValueOnce(still).mockResolvedValueOnce(still);
 		t.identity.mockResolvedValue({ id: 11, fullName: REPO, ownerType: "Organization", private: false });
 		expect(await refusal(t.act("issue_transfer_out"))).toContain("doesn't read as private any more");
 		expect(gh.lockIssue).toHaveBeenCalledWith(REPO, 4, "resolved");
 		expect(t.chain().movedOut).toEqual({});
 		expect(t.chain().sessions[0].remaining.transfersOut).toBe(2);
+	});
+
+	it("by a halt during the look after the unlock gets no request", async () => {
+		const t = world({ private: true }, [approved()]);
+		locked(t);
+		const still = { id: 11, fullName: REPO, ownerType: "Organization", private: true };
+		t.identity.mockResolvedValueOnce(still).mockResolvedValueOnce(still);
+		t.identity.mockImplementation(async () => {
+			edit(t.h, (s) => (s.scrubs["scrub-1"].chains[0].halt = { at: iso(T0), reason: "a squatter", kind: "squat" }));
+			return still;
+		});
+		expect(await refusal(t.act("issue_transfer_out"))).toContain("the chain is halted");
+		expect(t.h.github.transferIssueToHolding).not.toHaveBeenCalled();
 	});
 
 	it("is not sent again for an older chain without the approval", async () => {
@@ -381,7 +396,7 @@ describe("a further session", () => {
 	it.each([undefined, APPROVED])("leaves a recreated public repo public, its record %o", async (record) => {
 		const t = world({ private: false }, [approved({ phase: "created", sessions: [], private: record, ...DELETED })]);
 		t.identity.mockResolvedValue({ id: 42, fullName: REPO, ownerType: "Organization", private: false });
-		await t.reserve({ budgets: { rebuilds: 3 } });
+		await t.reserve({ continuation: true, budgets: { rebuilds: 3 } });
 		await t.open();
 		expect(t.chain().sessions).toHaveLength(1);
 		expect(t.makePrivate).not.toHaveBeenCalled();
@@ -392,7 +407,7 @@ describe("a further session", () => {
 		const t = world({ private: false }, [approved({ phase: "moved-out", movedOut: inHolding, sessions: [] })]);
 		t.mayChangeVisibility.mockResolvedValue(false);
 		t.makePrivate.mockRejectedValue(failure(403));
-		expect((await t.reserve()).summary.join("\n")).toContain("the scrub token may not do that");
+		expect((await t.reserve({ continuation: true })).summary.join("\n")).toContain("the scrub token may not do that");
 		expect((await t.open()).visibility).toContain(`GitHub refused to make ${REPO} private`);
 		expect(t.chain().phase).toBe("moved-out");
 	});

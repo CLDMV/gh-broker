@@ -41,6 +41,8 @@ async function reserved(kind: Kind) {
 		// No lock held yet, so the open reads the holding repo too.
 		const state = h.readState();
 		writeScrubFile(h.statePath, { ...state, scrubs: { "scrub-1": { ...state.scrubs["scrub-1"]!, holdingLock: null } } }, OWNER);
+		// A private repo: the approval covers keeping it so, and the session's opening looks once more.
+		vi.mocked(h.github.identity).mockResolvedValue({ id: 11, fullName: "example-org/repo", private: true } as never);
 	}
 	await h.call({ action: "reserve", kind, ...ARGS, ...args[kind] });
 	const action = { open: "session_open", delete: "repo_delete", npm_ack: "npm_ack", batch: "batch_approve" }[kind];
@@ -52,7 +54,7 @@ async function reserved(kind: Kind) {
 
 describe("an approval's reads", () => {
 	it.each<[Kind, Partial<Record<(typeof READS)[number], number>>]>([
-		["open", { identity: 1, destructionSet: 1, holdingIssues: 1, maxIssueNumber: 1 }],
+		["open", { identity: 2, destructionSet: 1, holdingIssues: 1, maxIssueNumber: 1 }],
 		["npm_ack", { identity: 1, destructionSet: 1, npmProvenance: 1 }],
 		["batch", { identity: 1, destructionSet: 1, npmProvenance: 1 }],
 		["delete", { identity: 3, destructionSet: 1, npmProvenance: 1, allIssues: 2, holdingIssues: 1, maxIssueNumber: 1, ownerRepoList: 2 }]

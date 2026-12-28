@@ -5913,9 +5913,11 @@ export class ScrubService implements ScrubVerbs {
 				const current = () => this.resolveSentScope(this.mustRead(), action, scope, "nothing more was done").chain;
 				// The lock is read before the wait, and every slot is taken before anything is saved.
 				const locked = known ? known.lock : await this.lockBeforeMove(current(), move, action, context);
-				// A first move out of a locked issue took its two before its record was saved.
-				if (!known?.lock) await this.pacer.acquire();
-				if (locked && !known) await this.pacer.acquire();
+				// A first move out had its slots before its record was saved.
+				if (!known) {
+					await this.pacer.acquire();
+					if (locked) await this.pacer.acquire();
+				}
 				// Read after the wait: a chain halted meanwhile gets no request.
 				const chain = current();
 				// The entry, and with it what is owed for a lock, is saved before anything about the issue changes.
@@ -5931,9 +5933,12 @@ export class ScrubService implements ScrubVerbs {
 					await mark();
 					await this.gh.unlockIssue(locked.repo, locked.number);
 				}
-				if (move.to === "holding") {
+				// A first move out of an unlocked issue had this look before its record, and nothing has waited since.
+				if (move.to === "holding" && (!known || locked)) {
 					stop = await madePublic(chain, () => this.gh.identity(chain.oldName), "original", move.to, action);
 					if (stop) throw stop.error;
+					// Read again after the look: a chain halted or ended meanwhile gets no request.
+					current();
 				}
 				if (move.to === "back") {
 					// The destination is the live repo at the chain's recorded name, its id compared (a squatter at the name has a
@@ -7767,12 +7772,12 @@ export class ScrubService implements ScrubVerbs {
 		const why = await this.marksWhy(node.nodeId, undefined, lowest, make);
 		if (why) throw new ScrubRefusal(`${why}. Nothing was spent.`, { scrub: context });
 		await this.requireOurMarker(context);
-		// The unlock and the move: nothing waits for a slot once the record is saved.
+		// Every slot and the last look come before the record: the section refuses a session closed while they waited.
 		const seenLock = lockToTakeOff(node.lock, lowest, action, context);
-		if (seenLock) {
-			await this.pacer.acquire();
-			await this.pacer.acquire();
-		}
+		await this.pacer.acquire();
+		if (seenLock) await this.pacer.acquire();
+		const closed = await madePublic(scope.chain, () => this.gh.identity(scope.chain.oldName), "original", "holding", action);
+		if (closed) throw new ScrubRefusal(`${closed.error.message}.${closed.way}`, { scrub: context });
 		await this.store.run(() => {
 			const state = this.mustRead();
 			const scope2 = this.resolveStartedScope(state, caller, action, scope, "Nothing was sent to GitHub by this call.");

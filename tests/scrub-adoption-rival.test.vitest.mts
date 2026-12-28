@@ -92,7 +92,9 @@ function adopting(
 	if (over.retired) chains.unshift({ ...ended(over.retired), ...(over.oldId === undefined ? {} : { oldId: over.oldId }) });
 	const h = restoreHarness(scrubFixture(chains), {
 		issueNodeById: over.node ?? (async () => undefined),
-		findTransferredIssue: holds(...issues)
+		findTransferredIssue: holds(...issues),
+		// No delete yet: the repo at the name is the original, and it is private.
+		identity: async () => ({ id: OLD_ID, fullName: "example-org/repo", private: true })
 	});
 	// The harness names no repo ids, and the adoption needs the holding repo's.
 	Object.assign(h.service, { repoIds: () => ({ holdingId: 22 }) });
