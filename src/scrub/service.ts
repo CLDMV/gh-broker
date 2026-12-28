@@ -103,6 +103,7 @@ import {
 	grantExpiry,
 	grantLive,
 	unknownDestructionText,
+	batchPackagesRefusal,
 	hashToken,
 	nextStepBoundary,
 	remainingReservations,
@@ -1761,7 +1762,18 @@ export class ScrubService implements ScrubVerbs {
 				);
 			}
 		// A continuation after the delete has nothing live to read: its all-null set stands for "nothing left".
-		if (identity) this.refuseUnknownDestruction(destruction, "scrub reserve: ", { scrub: { action: "reserve", target: fullName } });
+		if (identity) {
+			// A further session after the confirmed delete isn't held up by packages: issues may still wait in holding.
+			const deleted =
+				continuation &&
+				this.findChains(this.mustRead(), fullName, identity.id).some((f) => f.scrubId === scrubId && f.chain.delete.confirmed !== null);
+			this.refuseUnknownDestruction(
+				destruction,
+				"scrub reserve: ",
+				{ scrub: { action: "reserve", target: fullName } },
+				deleted ? { packages: false } : {}
+			);
+		}
 		const tokenHash = hashToken(token);
 
 		const claimed = await this.store.run(() => {
@@ -1979,8 +1991,13 @@ export class ScrubService implements ScrubVerbs {
 
 	/** A destruction set with an unknown field is never reserved: the user's code acknowledges
 	 * what the broker read, and every later use of the code would be refused for it. */
-	private refuseUnknownDestruction(set: DestructionSet, prefix: string, context: { scrub: ScrubAudit }): void {
-		const unknownText = unknownDestructionText(set);
+	private refuseUnknownDestruction(
+		set: DestructionSet,
+		prefix: string,
+		context: { scrub: ScrubAudit },
+		opts: { packages?: false } = {}
+	): void {
+		const unknownText = unknownDestructionText(set, opts);
 		if (unknownText)
 			throw new ScrubRefusal(
 				`${prefix}the destruction read ${unknownText}. The user's code acknowledges what the broker read, so nothing is reserved until it reads.`,
@@ -2808,6 +2825,8 @@ export class ScrubService implements ScrubVerbs {
 				...(entry.packages !== undefined ? { packages: entry.packages } : {})
 			});
 		}
+		const tooLong = batchPackagesRefusal(payloads.flatMap((p) => (step === "npm_ack" ? [] : [p.destructionSet])));
+		if (tooLong) throw new ScrubRefusal(`${tooLong} Nothing was reserved.`, { scrub: { action: "reserve" } });
 		// The collected owner types, written after the loop (nit: a later item's refusal
 		// must not leave them behind).
 		if (ownerTypes.length > 0) {

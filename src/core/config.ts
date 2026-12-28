@@ -15,6 +15,7 @@
 
 import type { Config, Mode, ScrubConfig, ToolRule } from "./types.ts";
 import { parseGhcrConfig } from "./verbs/ghcr/config.ts";
+import { strictKeys } from "./config-keys.ts";
 import { OTP_STATUS } from "./otp-policy.ts";
 import { SCRUB_TOOL } from "./verbs/scrub/actions.ts";
 import { isAgentUser } from "./agents.ts";
@@ -227,9 +228,22 @@ const isPositiveInt = (v: unknown): v is number => typeof v === "number" && Numb
  * resolved to repo ids make scrub unavailable instead (availability.ts). Omitted numeric
  * fields take {@link SCRUB_DEFAULTS}.
  */
+/** Every key of the `scrub` block. */
+const SCRUB_KEYS: ReadonlySet<string> = new Set([
+	"agents",
+	"credential",
+	"otpSeed",
+	"packages",
+	"holdingRepo",
+	"protectedRepos",
+	...Object.keys(SCRUB_DEFAULTS),
+	"dispatch"
+]);
+
 export function parseScrubConfig(raw: unknown): ScrubConfig {
 	if (typeof raw !== "object" || raw === null || Array.isArray(raw)) throw new Error("config.scrub: must be an object");
 	const s = raw as Record<string, unknown>;
+	strictKeys(s, SCRUB_KEYS, "config.scrub");
 
 	if (!Array.isArray(s.agents) || s.agents.length === 0) throw new Error("config.scrub.agents: must be a non-empty array of agent users");
 	const agents = s.agents.map((a, i) => {

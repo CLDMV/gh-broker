@@ -36,6 +36,7 @@
  * or everything.
  */
 
+import { strictKeys } from "../../config-keys.ts";
 import { isAbsolute, normalize } from "node:path";
 
 export interface GhcrOwnerConfig {
@@ -88,16 +89,11 @@ const fail = (msg: string): never => {
 	throw new Error(`config.ghcr${msg}`);
 };
 
-function strictKeys(o: Record<string, unknown>, allowed: Set<string>, where: string): void {
-	const extra = Object.keys(o).filter((k) => !allowed.has(k));
-	if (extra.length) fail(`${where}: unknown key(s) ${extra.join(", ")} — expected ${[...allowed].join(", ")}`);
-}
-
 const isObject = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null && !Array.isArray(v);
 
 export function parseGhcrConfig(raw: unknown): GhcrConfig {
 	if (!isObject(raw)) return fail(": must be an object");
-	strictKeys(raw, TOP_KEYS, "");
+	strictKeys(raw, TOP_KEYS, "config.ghcr");
 
 	const dropDir = raw.dropDir;
 	if (typeof dropDir !== "string" || !isAbsolute(dropDir)) fail('.dropDir: must be an absolute path, e.g. "/srv/gh-broker/ghcr-drop"');
@@ -123,7 +119,7 @@ export function parseGhcrConfig(raw: unknown): GhcrConfig {
 		if (!OWNER_NAME.test(owner)) fail(`.owners: "${name}" is not a valid GitHub owner name`);
 		if (!isObject(v)) fail(`.owners.${name}: must be an object`);
 		const o = v as Record<string, unknown>;
-		strictKeys(o, OWNER_KEYS, `.owners.${name}`);
+		strictKeys(o, OWNER_KEYS, `config.ghcr.owners.${name}`);
 		if (typeof o.username !== "string" || !/^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})$/.test(o.username))
 			fail(`.owners.${name}.username: must be the GitHub login that owns the PAT`);
 		if (typeof o.credential !== "string" || !/^cred:[A-Za-z0-9._-]+$/.test(o.credential) || /^cred:\.\.?$/.test(o.credential)) {

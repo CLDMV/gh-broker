@@ -35,7 +35,7 @@ import type {
 	SessionRecord
 } from "./types.ts";
 import { effectiveNow } from "./types.ts";
-import type { LinkedPackage } from "../core/verbs/scrub/destruction.ts";
+import type { LinkedPackage, LinkedPackages, LookedName } from "../core/verbs/scrub/destruction.ts";
 import { keysOf, secondOf } from "./narrow.ts";
 import { escapeText } from "../escape-text.ts";
 import { shellQuote } from "../shell-quote.ts";
@@ -471,8 +471,11 @@ export function unknownDestructionKey(after: DestructionSet): string | null {
  * everything is known. It looks at the null counts and at `unread`, so a missing `wiki` or
  * `pages` flag counts too. A null with no recorded reason (a fixture's bare null) reads as
  * the walk cap, the wording it always had. Stars and watchers are shown only. */
-export function unknownDestructionText(set: DestructionSet): string | null {
-	const key = unknownDestructionKey(set) ?? Object.keys(set.unread ?? {}).find((k) => k !== "stars" && k !== "watchers") ?? null;
+export function unknownDestructionText(set: DestructionSet, opts: { packages?: false } = {}): string | null {
+	// With `packages: false` unknown packages don't count: after the confirmed delete nothing of theirs is left to lose.
+	const judged: DestructionSet = opts.packages === false ? { ...set, packages: 0 } : set;
+	const unread = Object.keys(judged.unread ?? {}).filter((k) => k !== "stars" && k !== "watchers");
+	const key = unknownDestructionKey(judged) ?? unread.find((k) => opts.packages !== false || k !== "packages") ?? null;
 	if (key === null) return null;
 	return `${set.unread?.[key] ?? "hit the walk cap"} — ${key} is unknown`;
 }
@@ -618,7 +621,7 @@ export function batchResultLines(args: {
 	/** scrub.batchGrantSeconds: the grant window the approved code buys. */
 	grantSeconds: number;
 	perItem: (index: number) => string;
-	/** Said once, after the repo lines of a delete. */
+	/** Said once, after the repo lines. */
 	notes?: string[];
 }): string[] {
 	const n = args.items.length;
@@ -639,7 +642,8 @@ export function batchResultLines(args: {
 	if (args.step === "open") lines.push("point of no return: the first issue transfer out. Abort renumbers returned issues.");
 	if (args.step === "delete") lines.push("Each delete still runs only once that repo's scrub has reached moved-out with zero issues.");
 	args.items.forEach((item, i) => lines.push(`${i + 1}. ${item.name} (id ${item.id})${args.perItem(i)}`));
-	if (args.step === "delete") lines.push(ROOT_ONLY, ...(args.notes ?? []));
+	if (args.step === "delete") lines.push(ROOT_ONLY);
+	lines.push(...(args.notes ?? []));
 	lines.push(`END OF LIST (${n} repos)`);
 	return lines;
 }
@@ -662,12 +666,87 @@ function label(key: string): string {
 	return DESTRUCTION_LABELS[key] ?? key;
 }
 
-/** The destruction-set summary line (design #291 §3b, R1): the counts read, and the rest marked. */
-export function destructionSummary(set: DestructionSet): string {
+/** What a delete of the repo does to a package of this type, and what brings it back. */
+export function packageFate(type: string): string {
+	if (type === "container" || type === "docker") return "may be deleted with the repo, plan to push it again";
+	if (type === "maven") return "may be deleted with the repo, plan to publish it again";
+	return "stays, loses its link to the repo";
+}
+
+const SIX_TYPES = "Looked in GitHub's lists of all six types";
+const NOT_RULED_OUT =
+	"Not ruled out: an image that GitHub's list leaves out and whose name wasn't looked up, or that is published after this approval; packages of another account.";
+
+/** Whether a looked-up name and a package are the same one; an image's name has no case. */
+function sameName(looked: LookedName, found: LinkedPackage): boolean {
+	if (looked.type !== found.type) return false;
+	const image = looked.type === "container" || looked.type === "docker";
+	return image ? looked.name.toLowerCase() === found.name.toLowerCase() : looked.name === found.name;
+}
+
+/** A looked-up name, with where it came from and what it isn't, in brackets. */
+function lookedText(looked: LookedName): string {
+	const { from, link } = looked;
+	const notes = [
+		...(from.by === "agent" ? ["named by the agent"] : []),
+		...(from.source === "file" || from.source === "run" ? [`${packageList([from.file])} line ${from.line}`] : []),
+		...(link ? ["exists, not linked to this repo"] : [])
+	];
+	return notes.length > 0 ? `${packageList([looked.name])} (${notes.join("; ")})` : packageList([looked.name]);
+}
+
+/** The packages of a delete as the person reads them. Nothing is cut. In a batch, what holds for every repo is left
+ * to {@link batchPackagesNotes}. */
+export function packagesText(linked: LinkedPackages, opts: { batch?: boolean } = {}): string {
+	const { packages, looked, gaps = [] } = linked;
+	const agents = (p: LinkedPackage): boolean => looked.some((n) => n.from.by === "agent" && sameName(n, p));
+	const found = packages.map((p) => {
+		const facts = [
+			...(p.versions === undefined ? [] : [`${p.versions} ${p.versions === 1 ? "version" : "versions"}`]),
+			p.visibility,
+			...(agents(p) ? ["named by the agent"] : [])
+		];
+		return `${p.type} ${packageList([p.name])} (${facts.join(", ")}), ${packageFate(p.type)}`;
+	});
+	const parts: string[] = [];
+	if (gaps.length > 0) parts.push(`Packages not read completely: ${gaps.map(escapeText).join("; ")}.`);
+	if (found.length > 0) parts.push(`Packages found: ${found.join("; ")}.`);
+	else parts.push(gaps.length > 0 ? "None found where it could look." : "No packages found.");
+	// A name of the agent's that nothing bears is told apart; one that exists elsewhere stands with the others.
+	const unfound = (n: LookedName): boolean => n.from.by === "agent" && !n.link && !packages.some((p) => sameName(n, p));
+	const names = [
+		...new Set(looked.filter((n) => !unfound(n) && !(n.from.by === "agent" && packages.some((p) => sameName(n, p)))).map(lookedText))
+	].join(", ");
+	if (opts.batch) {
+		if (names) parts.push(`Looked up by name: ${names}.`);
+	} else parts.push(NOT_RULED_OUT, names ? `${SIX_TYPES}, and by name for ${names}.` : `${SIX_TYPES}.`);
+	const missed = looked.filter(unfound).map((n) => `${packageList([n.name])} (${n.from.source})`);
+	if (missed.length > 0) parts.push(`Named by the agent and not found: ${missed.join(", ")}.`);
+	return parts.join(" ");
+}
+
+/** What stands once below a batch's list, when any of its repos has its packages listed. */
+export const batchPackagesNotes = (sets: ReadonlyArray<DestructionSet | undefined>): string[] =>
+	sets.some((set) => set?.linked) ? [NOT_RULED_OUT, `${SIX_TYPES}.`] : [];
+
+/** The most characters of packages text that stay readable in one batch. */
+const BATCH_PACKAGES_MAX = 40_000;
+
+/** Why a batch with these sets can't be approved, or null. */
+export function batchPackagesRefusal(sets: ReadonlyArray<DestructionSet>): string | null {
+	const length = sets.reduce((sum, set) => sum + (set.linked ? packagesText(set.linked, { batch: true }).length : 0), 0);
+	if (length <= BATCH_PACKAGES_MAX) return null;
+	const spelled = (n: number): string => n.toLocaleString("en-US");
+	return `the packages of these ${sets.length} repos need ${spelled(length)} characters in the approval, and ${spelled(BATCH_PACKAGES_MAX)} is the most that stays readable. Nothing is cut from an approval — split the batch.`;
+}
+
+/** The destruction-set summary line (design #291 §3b, R1): the counts read, and the rest marked. A set with its
+ * packages listed names them at the end and gives no count of them. */
+export function destructionSummary(set: DestructionSet, opts: { batch?: boolean } = {}): string {
 	const parts: string[] = [];
 	for (const key of DESTRUCTION_COUNTS) {
 		const n = set[key];
-		if (n === null) continue;
+		if (n === null || (key === "packages" && set.linked)) continue;
 		const hidden = key === "forks" ? (set.hidden?.forks ?? 0) : 0;
 		parts.push(
 			hidden > 0
@@ -686,7 +765,8 @@ export function destructionSummary(set: DestructionSet): string {
 	for (const key of keysOf(set.secrets)) if (set.secrets[key] === null) unread.push(label(`secrets.${key}`));
 	const read = parts.length > 0 ? parts.join(", ") : "nothing counted";
 	const marked = unread.length > 0 ? ` Not yet read: ${unread.join(", ")}.` : "";
-	return `Lost if the repo is deleted: ${read}; ${flags}.${marked}`;
+	const packages = set.linked ? ` ${packagesText(set.linked, opts)}` : "";
+	return `Lost if the repo is deleted: ${read}; ${flags}.${marked}${packages}`;
 }
 
 /** A name in quotes, with every control, line-separator and bidirectional character written as \uXXXX. */
@@ -776,11 +856,11 @@ export function reserveResult(input: {
 			const item = items[i];
 			if (!item) return " — (item missing)"; // unreachable: batchResultLines numbers 1..items.length
 			if (reservation.step === "open")
-				return ` — ${item.budgets ? `${Object.values(item.budgets).reduce((a, b) => a + b, 0)} ops, ~${item.sessionLengthSeconds ?? 0}s — ` : ""}${destructionSummary(item.destructionSet)}${input.notes?.[i] ?? ""}`;
+				return ` — ${item.budgets ? `${Object.values(item.budgets).reduce((a, b) => a + b, 0)} ops, ~${item.sessionLengthSeconds ?? 0}s — ` : ""}${destructionSummary(item.destructionSet, { batch: true })}${input.notes?.[i] ?? ""}`;
 			// npm_ack reads no destruction set (the item carries an empty placeholder), so it
 			// shows what the ack covers instead: the packages, or plainly that there are none.
 			if (reservation.step === "npm_ack") return ` — packages: ${packageList(item.packages)}`;
-			const counts = destructionSummary(item.destructionSet);
+			const counts = destructionSummary(item.destructionSet, { batch: true });
 			const off = item.destructionSet.hidden?.discussions;
 			const provenance =
 				reservation.step === "delete"
@@ -801,7 +881,12 @@ export function reserveResult(input: {
 			expiresAt: reservation.expiresAt,
 			grantSeconds: input.grantSeconds ?? 0,
 			perItem,
-			notes: marked.length > 0 ? [discussionsLine(marked.every((m) => m === "off") ? "off" : "unknown")] : []
+			notes: [
+				...(reservation.step === "delete" && marked.length > 0
+					? [discussionsLine(marked.every((m) => m === "off") ? "off" : "unknown")]
+					: []),
+				...(reservation.step === "npm_ack" ? [] : batchPackagesNotes(items.map((i) => i.destructionSet)))
+			]
 		});
 		detail.step = reservation.step;
 		detail.scrubId = reservation.scrubId;
