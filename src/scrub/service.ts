@@ -864,7 +864,7 @@ type RestoreReads = Pick<ScrubGithub, "labels" | "milestones" | "defaultBranch" 
 export const actionsSettings = (fullName: string): string => `https://github.com/${fullName}/settings/actions`;
 
 /** The org secrets and variables `secret_access` has nothing left to do for: granted, gone or waived. */
-function settledSecrets(chain: ChainRecord): Set<string> {
+export function settledSecrets(chain: ChainRecord): Set<string> {
 	const done = (chain.secretAccess?.done ?? []).map((d) => `${d.kind}:${d.name}`);
 	return new Set([...done, ...(chain.waivedItems.secret_access ?? []).map((w) => w.item)]);
 }

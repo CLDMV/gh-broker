@@ -35,6 +35,7 @@ import {
 	protectedEnvironments,
 	repoPrivacy,
 	requireReadableKinds,
+	settledSecrets,
 	waitingEnvironments
 } from "./service.ts";
 import type { Settle, ChainRecord, HaltRecord, RestoreFailure } from "./types.ts";
@@ -719,6 +720,7 @@ function ownerFault(chain: ChainRecord, kind: string, item: string, seen: Settle
 /** Whether there is nothing left to give up: waived or restored by now, or the lock no longer owed. */
 function settledAlready(chain: ChainRecord, kind: string, item: string): boolean {
 	if (kind === "lock") return !Object.hasOwn(chain.unlocked ?? {}, item);
+	if (kind === "secret_access" && settledSecrets(chain).has(item)) return true;
 	return isWaived(chain, kind, item) || ((chain.restoreKinds[kind] ?? []).includes(item) && !restoredAndWaiting(chain, item));
 }
 
@@ -741,13 +743,14 @@ function waiveSentences(
 		!seen.holds ? " (the word list can't be read, so this wasn't searched)" : seen.holds(text) ? " (holds a listed name)" : "";
 	const failure = lastFailure(chain, kind, item);
 	const forPrivate = kind !== "lock" && waiveNeedsPrivacy(chain, kind, item);
-	const [env = "", ...part] = item.split("/");
+	const [env = "", ...part] = item.split(/\/(?=var\/|policy\/)/);
 	let what = `"${item}" under ${kind}`;
 	if (kind === "environments") what = part.length > 0 ? `The ${partWords(part.join("/"))} of environment "${env}"` : `Environment "${env}"`;
 	const [family = "", ...name] = item.split(":");
 	const owed = kind === "lock" ? owedLock(chain, Number(item)) : undefined;
 	let does: string;
-	if (owed !== undefined) does = `The lock isn't put back on ${owed}. It was locked before, and it stays open for comments.`;
+	if (owed !== undefined)
+		does = `${owed.charAt(0).toUpperCase()}${owed.slice(1)}${owed.includes(", reason ") ? "," : ""} stays open for comments. Its lock isn't put back.`;
 	else if (kind === "actions") does = "Actions stays off. The broker won't switch it on again.";
 	else if (kind === "secret_access")
 		does = `The repo can't use the organization ${OF_ORG[family]} ${name.join(":")} until someone adds it.`;

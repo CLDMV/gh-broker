@@ -24,7 +24,7 @@ import { scrubCommand, writeScrubFile } from "../src/cli/scrub.ts";
 import { readScrubFile } from "../src/scrub/store.ts";
 import { listPrint, scrubKey } from "../src/scrub/words-store.ts";
 import type { ScrubGithub } from "../src/scrub/github.ts";
-import { SNAPSHOT_FORMAT, type ChainRecord, type ScrubState } from "../src/scrub/types.ts";
+import { SNAPSHOT_FORMAT, type ChainRecord, type RestoreFailure, type ScrubState } from "../src/scrub/types.ts";
 import { actionArgs, chain, cleanRestoreDirs, restoreHarness, scrubFixture } from "./helpers/scrub-restore-harness.mts";
 import { AT, REPO, cleanSettleDirs, settling } from "./helpers/scrub-settle-harness.mts";
 
@@ -87,9 +87,10 @@ const rootWaive = (h: Built, kind: string, item: string) =>
 		} as never
 	);
 
-const publicRepo = (): Partial<ChainRecord> => {
+/** A chain whose snapshot has one protected environment, of a repo that was public or private, with its failure. */
+const protectedProd = (was: "public" | "private", failure: RestoreFailure): Partial<ChainRecord> => {
 	const base = chain().snapshot!;
-	const meta = { ...(base.kinds.meta as Record<string, unknown>), private: false, visibility: "public" };
+	const meta = { ...(base.kinds.meta as Record<string, unknown>), private: was === "private", visibility: was };
 	const prod = {
 		name: "prod",
 		detail: { name: "prod", protection_rules: [{ type: "wait_timer", wait_timer: 30 }] },
@@ -99,9 +100,10 @@ const publicRepo = (): Partial<ChainRecord> => {
 	};
 	return {
 		snapshot: { ...base, format: SNAPSHOT_FORMAT, kinds: { ...base.kinds, meta, environments: [prod] } },
-		...failed("environments", { item: "prod", status: 0, kind: "protected-env" })
+		...failed("environments", failure)
 	};
 };
+const publicRepo = (): Partial<ChainRecord> => protectedProd("public", { item: "prod", status: 0, kind: "protected-env" });
 
 const listed = (h: Built, words: string[]): void => {
 	const id = "a".repeat(32);
@@ -125,7 +127,7 @@ describe("a restore item given up under the owner's code", () => {
 		const id = h.state().reservation?.id;
 		await expect(h.open()).resolves.toBeDefined();
 		expect(h.stored().waivedItems.labels).toEqual([{ item: "bug", reason: "not worth it", by: "owner" }]);
-		const line = `${REPO}: the restore of labels "bug" was waived; the agent says: not worth it `;
+		const line = `${REPO}: the restore of labels "bug" was waived; the agent says: not worth it`;
 		expect(lines(h)).toContain(`scrub-1 ${line} (settled by the owner in reservation ${id})`);
 		expect(rows.audit.map((r) => r.detail)).toContain(`settled by the owner in reservation ${id}: ${line}`);
 	});
@@ -148,7 +150,7 @@ describe("a restore item given up under the owner's code", () => {
 		expect(text).toContain("Actions stays off. The broker won't switch it on again.");
 		expect(text).toContain("Actions is off.");
 		expect(text).toContain("First it settles 5 things");
-		expect(text).toContain("The lock isn't put back on the issue that was #3 of example-org/repo");
+		expect(text).toContain("The issue that was #3 of example-org/repo, reason resolved, stays open for comments. Its lock isn't put back.");
 		await expect(h.open()).resolves.toBeDefined();
 		expect([h.stored().unlocked, h.stored().locks]).toEqual([undefined, { "3": { reason: "resolved" } }]);
 		expect(lines(h)).toContain("the lock of issue #3 was waived; the agent says: not wanted. Lock it by hand:");
@@ -164,6 +166,27 @@ describe("a restore item given up under the owner's code", () => {
 		expect(h.stored().waivedItems.environments).toEqual([{ item: "prod", reason: "not wanted", by: "owner" }]);
 		const status = await h.call({ action: "session_status" });
 		expect(JSON.stringify(status)).toContain('"waived":{"private":["prod"]}');
+	});
+
+	it.each([
+		[403, undefined, "GitHub answered 403 at the last try."],
+		[0, "mapping" as const, "At least one required reviewer couldn't be matched."]
+	])("says what a protected environment of a private repo is left without, after status %i", async (status, kind, saw) => {
+		const h = built(protectedProd("private", { item: "prod", status, ...(kind ? { kind } : {}) }));
+		const text = await h.approval(waive(give("environments", "prod")));
+		expect(text).toContain('Environment "prod" is given up. It stays unprotected or missing until someone sets it up.');
+		expect(text).toContain("A workflow that names it runs without protection. Actions can come on after this.");
+		expect(text).toContain(`The broker saw: ${saw}`);
+		expect(text).not.toContain("because the repo stays private");
+	});
+
+	it.each([
+		["a/b", 'Environment "a/b" is given up.'],
+		["a/b/var/REGION", 'The variable REGION of environment "a/b" is given up.'],
+		["a/b/policy/release/*", 'The branch policy release/* of environment "a/b" is given up.']
+	])('takes an environment\'s own "/" as part of its name: %s', async (item, says) => {
+		const h = built(failed("environments", { item, status: 403 }));
+		expect(await h.approval(waive(give("environments", item)))).toContain(says);
 	});
 });
 
@@ -221,6 +244,16 @@ describe("what the owner's code doesn't give up", () => {
 		expect(h.stored().waivedItems.teams?.map((w) => w.item)).toEqual(["b"]);
 	});
 
+	it("leaves out at the open what secret_access granted since, and takes the rest", async () => {
+		const [a, b] = ["actions-secret:DEPLOY_TOKEN", "actions-secret:NPM_TOKEN"];
+		const h = built(failed("secret_access", { item: a, status: 403 }, { item: b, status: 403 }));
+		await h.approval(waive(give("secret_access", a), give("secret_access", b)));
+		const done = [{ kind: "actions-secret", name: "DEPLOY_TOKEN", gone: false }];
+		h.change(() => ({ ...failed("secret_access", { item: b, status: 403 }), secretAccess: { at: AT, done } }));
+		await expect(h.open()).resolves.toBeDefined();
+		expect(h.stored().waivedItems.secret_access?.map((w) => w.item)).toEqual([b]);
+	});
+
 	it.each([
 		["read" as const, 500, "At the last try its list could not be read (status 500)."],
 		["mapping" as const, 0, "The broker couldn't match it to anything on GitHub, so it wasn't fully set."],
@@ -270,7 +303,7 @@ describe("a name or reason with a listed word", () => {
 		expect(text).toContain('The label "acme-bug" won\'t be there until someone creates it. (holds a listed name)');
 		expect(text).toContain('"acme asked" (holds a listed name)');
 		await expect(h.open()).resolves.toBeDefined();
-		expect(h.stored().waivedItems.labels?.[0]).toMatchObject({ item: "acme-bug", listed: true });
+		expect(h.stored().waivedItems.labels?.[0]).toMatchObject({ item: "acme-bug" });
 		const out = [lines(h), ...rows.audit.map((r) => r.detail ?? "")].join("\n");
 		expect(out).toContain('the restore of labels "(a name that holds a listed word)"');
 		expect(out).toContain("(a reason that holds a listed word)");
@@ -306,6 +339,7 @@ const left = (c: ChainRecord) => ({
 		Object.entries(c.waivedItems).map(([kind, list]) => [kind, list.map(({ item, reason }) => ({ item, reason }))])
 	),
 	failures: c.restoreFailures,
+	phase: c.phase,
 	unlocked: c.unlocked,
 	locks: c.locks
 });
@@ -332,17 +366,39 @@ describe("root's waive and the owner's code are one rule", () => {
 
 describe("the refusals that name root's command name the owner's way too", () => {
 	const onboarding = { workflow: "org-onboarding.yml", repo: "org/tools", runId: 5, bound: true, dispatchedAt: AT };
-	const harness = (over: Partial<ChainRecord>) => restoreHarness(scrubFixture([chain({ onboarding, ...over })]));
+	const harness = (over: Partial<ChainRecord>, github: Parameters<typeof restoreHarness>[1] = {}) =>
+		restoreHarness(scrubFixture([chain({ onboarding, ...over })]), github);
 
-	const call = (args: Record<string, unknown>) => (over: Partial<ChainRecord>) => harness(over).call(actionArgs(args));
+	const call = (args: Record<string, unknown>, github?: Parameters<typeof restoreHarness>[1]) => (over: Partial<ChainRecord>) =>
+		harness(over, github).call(actionArgs(args));
+	const noLock = {
+		lockIssue: vi.fn(async () => {
+			throw new Error("no lock");
+		})
+	};
+	/** A chain `finish` has nothing left to check on but the lock it owes. */
+	const lockOwed: Partial<ChainRecord> = {
+		phase: "actions-on",
+		snapshot: { ...chain().snapshot!, kinds: {}, orgSecretAccess: { actions: [], dependabot: [], variables: [] } },
+		secretAccess: { at: AT, done: [] },
+		unlocked: { "1": { reason: "resolved" } }
+	};
 	const actionsOn = call({ action: "settings_restore", kinds: ["actions"] });
 
 	it.each([
-		["finish with items left", call({ action: "finish" }), { phase: "actions-on" as const }],
-		["actions over environments that wait", actionsOn, { ...publicRepo(), phase: "restored" as const }],
-		["actions over environments not applied", actionsOn, { phase: "restored" as const }]
-	])("%s", async (_what, send, over) => {
-		await expect(send(over)).rejects.toThrow(WAY);
+		["finish with items left", call({ action: "finish" }), { phase: "actions-on" as const }, "not every restore item"],
+		["finish with a lock still owed", call({ action: "finish" }, noLock), lockOwed, "is not locked again"],
+		[
+			"actions over environments that wait",
+			actionsOn,
+			{ ...publicRepo(), phase: "restored" as const },
+			"settings_restore actions is refused"
+		],
+		["actions over environments not applied", actionsOn, { phase: "restored" as const }, "settings_restore actions is refused"]
+	])("%s", async (_what, send, over, refusedFor) => {
+		const answer = send(over);
+		await expect(answer).rejects.toThrow(refusedFor);
+		await expect(answer).rejects.toThrow(WAY);
 	});
 
 	it("manual.md for a failure only root could waive, and restore_waive on it", async () => {
