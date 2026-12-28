@@ -39,7 +39,8 @@ function setup(over: Partial<ChainRecord> = {}) {
 			issues: new Map(ids.map((id) => [id, seen.get(id)?.is ?? history(id, seen.get(id) ?? {})] as const))
 		})),
 		issueNode: vi.fn(async () => ({ nodeId: "found", repoId: 42, createdAt: iso(T0) })),
-		issueNodes: vi.fn(async () => [])
+		issueNodes: vi.fn(async () => []),
+		pinIssue: vi.fn<(node: string) => Promise<void>>(async () => undefined)
 	};
 	const done = chain({
 		phase: "actions-on",
@@ -74,7 +75,7 @@ describe("finish, on a chain with a word list", () => {
 	it("is refused until every issue that is back has been searched", async () => {
 		const t = setup();
 		await t.list();
-		await expect(t.act("finish")).rejects.toThrow(/#1, #2 .*not been searched since.*call issue_search/);
+		await expect(t.act("finish")).rejects.toThrow(/Not searched since they came back: #1, #2\. Call issue_search/);
 		expect(t.record().phase).toBe("actions-on");
 	});
 
@@ -86,7 +87,7 @@ describe("finish, on a chain with a word list", () => {
 		t.clock.t += MINUTE;
 		await expect(t.act("issue_search")).resolves.toMatchObject({ searched: 1 });
 		t.change({ movedOut: { n1: BACK.n1 } });
-		await expect(t.act("finish")).rejects.toThrow(/not been searched since/);
+		await expect(t.act("finish")).rejects.toThrow(/Not searched since they came back: #1\./);
 	});
 
 	it("isn't stopped by a hit or an unreadable issue, and names both", async () => {
@@ -106,10 +107,29 @@ describe("finish, on a chain with a word list", () => {
 		await expect(t.status()).resolves.toMatchObject({ search: named });
 	});
 
-	it("is refused while the list isn't approved", async () => {
+	it("names the number an issue landed on where it is another", async () => {
+		const t = setup({ movedOut: { n1: { ...BACK.n1!, landedNumber: 2 }, n2: { ...BACK.n2!, landedNumber: 3 } } });
+		await t.list();
+		await expect(t.act("finish")).rejects.toThrow("Not searched since they came back: #1 (now #2), #2 (now #3).");
+		t.seen.set("new-1", { text: WORD });
+		t.seen.set("new-2", { is: { is: "unreadable", why: "a version is hidden" } });
+		await t.act("issue_search");
+		await t.act("finish");
+		expect(t.manual()).toContain("Issue #1 (now #2) is back and holds a listed word in: comment.");
+		expect(t.manual()).toContain("Issue #2 (now #3) is back and couldn't be read whole (a version is hidden).");
+	});
+
+	it("goes on with a list that was sent and never approved", async () => {
 		const t = setup();
 		await t.act("issue_search", { words: [WORD] }).catch(() => undefined);
-		await expect(t.act("finish")).rejects.toThrow(/word list.*isn't approved/);
+		expect(t.record().words).toMatchObject({ approved: null });
+		await expect(t.act("finish")).resolves.toMatchObject({ phase: "finished" });
+	});
+
+	it("says nothing about a search before the repo is recreated", async () => {
+		const t = setup({ phase: "snapshotted", newId: null, movedOut: {}, rebuilt: {} });
+		await t.list();
+		await expect(t.status()).resolves.not.toHaveProperty("search");
 	});
 
 	it.each([
@@ -127,21 +147,21 @@ describe("finish, on a chain with a word list", () => {
 
 describe("a landed issue whose node isn't on record", () => {
 	const moved = { originalNumber: 1, resolution: "transferred-back" as const, landedNumber: 7, createdAt: iso(T0) };
+	const lost = { movedOut: { n1: moved }, rebuilt: {} };
+	const good = { nodeId: "found", repoId: 42, createdAt: iso(T0) };
+	const failure = (status: number): Error => Object.assign(new Error("no"), { status });
 
 	it.each([
-		["moved back", { movedOut: { n1: moved }, rebuilt: {} }, 42],
+		["moved back", lost],
 		[
 			"rebuilt, stored empty",
-			{ movedOut: { n1: { ...moved, resolution: "rebuilt" as const, createdAt: iso(T0 - MINUTE) } }, rebuilt: { "1": "" } },
-			42
+			{ movedOut: { n1: { ...moved, resolution: "rebuilt" as const, createdAt: iso(T0 - MINUTE) } }, rebuilt: { "1": "" } }
 		],
-		["returned to the old repo", { movedOut: { n1: { ...moved, resolution: "returned" as const } }, rebuilt: {} }, 11],
-		["without a creation time", { movedOut: { n1: { ...moved, createdAt: undefined } }, rebuilt: {} }, 42]
-	])("is looked up by its number and saved: %s", async (_name, over, repo) => {
+		["without a creation time", { movedOut: { n1: { ...moved, createdAt: undefined } }, rebuilt: {} }],
+		["with an empty creation time", { movedOut: { n1: { ...moved, createdAt: "" } }, rebuilt: {} }]
+	])("is looked up by its number and saved: %s", async (_name, over) => {
 		const t = setup(over);
-		t.gh.issueNode.mockResolvedValue({ nodeId: "found", repoId: repo, createdAt: iso(T0) });
 		await t.list();
-		t.seen.set("found", { repo });
 		await expect(t.act("issue_search")).resolves.toMatchObject({ searched: 1, notSearched: [] });
 		expect(t.gh.issueNode).toHaveBeenCalledWith("example-org/repo", 7);
 		const chain = t.record();
@@ -149,16 +169,79 @@ describe("a landed issue whose node isn't on record", () => {
 	});
 
 	it.each([
-		["another second", { repoId: 42, createdAt: iso(T0 + 1000) }],
-		["another repo", { repoId: 99, createdAt: iso(T0) }],
-		["a failed read", undefined]
-	])("stays unsearched on %s", async (_name, at) => {
-		const t = setup({ movedOut: { n1: moved }, rebuilt: {} });
-		if (at) t.gh.issueNode.mockResolvedValue({ nodeId: "found", ...at });
-		else t.gh.issueNode.mockRejectedValue(new Error("no answer"));
+		["a number that isn't there", undefined, "GitHub shows no issue there"],
+		["another second", { ...good, createdAt: iso(T0 + 1000) }, "the issue at that number was created at another time"],
+		["another repo", { ...good, repoId: 99 }, "the issue isn't in the repo it should be in"]
+	])("is named unreadable and doesn't stop finish: %s", async (_name, at, why) => {
+		const t = setup(lost);
+		if (at) t.gh.issueNode.mockResolvedValue(at);
+		else t.gh.issueNode.mockRejectedValue(failure(404));
 		await t.list();
-		await expect(t.act("issue_search")).resolves.toMatchObject({ searched: 0, notSearched: [1] });
+		const named = [{ issue: 1, why }];
+		await expect(t.act("issue_search")).resolves.toMatchObject({ searched: 1, notSearched: [], unreadable: named });
 		expect(t.record().movedOut.n1).not.toHaveProperty("landedNode");
+		await expect(t.status()).resolves.toMatchObject({ search: { unreadable: named } });
+		await expect(t.act("finish")).resolves.toMatchObject({ phase: "finished", search: { unreadable: named } });
+		expect(t.manual()).toContain(`Issue #1 (now #7) is back and couldn't be read whole (${why}).`);
+	});
+
+	it("is searched once a later lookup finds it", async () => {
+		const t = setup(lost);
+		t.gh.issueNode.mockRejectedValueOnce(failure(404));
+		await t.list();
+		await t.act("issue_search");
+		t.seen.set("found", { text: WORD });
+		await expect(t.act("issue_search")).resolves.toMatchObject({ unreadable: [], hits: [{ issue: 1 }] });
+		expect(t.record().movedOut.n1.landedNode).toBe("found");
+	});
+
+	it.each([
+		["no answer", 502, /Looking up #1 \(now #7\) failed \(noanswer\)\. Call issue_search again\./],
+		["a limit", 429, /Looking up #1 \(now #7\) failed \(limit\)\. Call issue_search again later\./]
+	])("still stops finish, and says why, on %s", async (_name, status, said) => {
+		const t = setup(lost);
+		t.gh.issueNode.mockRejectedValue(failure(status));
+		await t.list();
+		const got = await t.act("issue_search");
+		expect(got).toMatchObject({ searched: 0, notSearched: [1] });
+		expect(got.text).toMatch(said);
+		await expect(t.act("finish")).rejects.toThrow("Not searched since they came back: #1 (now #7).");
+	});
+
+	it("stops looking after a minute, and goes on at the next call", async () => {
+		const movedOut = Object.fromEntries([1, 2, 3].map((n) => [`n${n}`, { ...moved, originalNumber: n, landedNumber: n }]));
+		const t = setup({ movedOut, rebuilt: {} });
+		t.gh.issueNode.mockImplementation((async (_name: string, number: number) => {
+			t.clock.t += 40_000;
+			return { ...good, nodeId: `found-${number}` };
+		}) as never);
+		await t.list();
+		const got = await t.act("issue_search");
+		expect(got).toMatchObject({ searched: 2, notSearched: [3] });
+		expect(got.text).toContain("The lookup stopped after a minute. Call issue_search again.");
+		await expect(t.act("issue_search")).resolves.toMatchObject({ searched: 3 });
+	});
+});
+
+describe("relink pin of a rebuilt issue whose node isn't on record", () => {
+	const snapshot = { ...chain().snapshot!, issueState: { "1": { locked: false, pinned: true, activeLockReason: null } } };
+	const rebuilt = { originalNumber: 1, resolution: "rebuilt" as const, landedNumber: 7, createdAt: iso(T0) };
+	const over = { phase: "walked" as const, snapshot, movedOut: { n1: rebuilt }, rebuilt: { "1": "" } };
+	const pin = { original: 1, field: "pin" };
+
+	it("is refused before anything is spent when the look finds none", async () => {
+		const t = setup(over);
+		t.gh.issueNode.mockRejectedValue(new Error("no answer"));
+		const before = t.record().sessions[0].remaining.relinks;
+		await expect(t.act("relink", pin)).rejects.toThrow(/GitHub's id of issue #1 \(now #7\) isn't on record/);
+		expect(t.gh.pinIssue).not.toHaveBeenCalled();
+		expect(t.record().sessions[0].remaining.relinks).toBe(before);
+	});
+
+	it("pins the issue found at its landed number", async () => {
+		const t = setup(over);
+		await t.act("relink", pin);
+		expect(t.gh.pinIssue).toHaveBeenCalledWith("found");
 	});
 });
 
