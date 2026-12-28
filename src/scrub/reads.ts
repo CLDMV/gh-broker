@@ -41,7 +41,7 @@ const STAGES: Readonly<Record<Stage, string>> = {
 };
 
 /** Why a read failed, as a message to a person says it in brackets. */
-export const whyText = ({ why }: Unread): string => (why === "refused" ? "GitHub refused it" : why);
+export const whyText = ({ why, text }: Unread): string => (why === "refused" ? "GitHub refused it" : (text ?? why));
 
 /** How the refusal for a read that failed at this stage ends. */
 export const whenUnread = (stage: Stage): string => STAGES[stage];

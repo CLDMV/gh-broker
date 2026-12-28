@@ -180,7 +180,7 @@ import {
 } from "./approval.ts";
 import { shownByList, ownerList, readNow, whenUnread, whereIs, whyText, type Stage } from "./reads.ts";
 import { differences, hookForm, labelForm, otherRules, sameKind } from "./compare.ts";
-import { settingOf, snapshotRows, type Write } from "../core/verbs/scrub/settings.ts";
+import { customRoles, settingOf, snapshotRows, type Write } from "../core/verbs/scrub/settings.ts";
 import { isLimit403, whyUnread } from "../core/verbs/scrub/rest.ts";
 import { cleanHaltText, escapeText, scrubWords, sentence, UPSTREAM_LIMIT } from "../escape-text.ts";
 import { shellQuote } from "../shell-quote.ts";
@@ -6824,14 +6824,9 @@ export class ScrubService implements ScrubVerbs {
 	 * manual.md instead of trusting the mapping.
 	 */
 	private customRolesLine(snapshot: ChainSnapshot): string | undefined {
-		const ladder = new Set(["admin", "maintain", "write", "push", "triage", "read", "pull"]);
-		const roles = new Set<string>();
-		const collaborators = isRecordArray(snapshot.kinds.collaborators) ? snapshot.kinds.collaborators : [];
-		for (const c of collaborators) if (typeof c.role_name === "string" && !ladder.has(c.role_name.toLowerCase())) roles.add(c.role_name);
-		const teams = isRecordArray(snapshot.kinds.teams) ? snapshot.kinds.teams : [];
-		for (const t of teams) if (typeof t.permission === "string" && !ladder.has(t.permission.toLowerCase())) roles.add(t.permission);
-		if (roles.size === 0) return undefined;
-		return `the snapshot carries custom role(s) ${[...roles].map((r) => `"${r}"`).join(", ")} — their definitions are org-level and can change before the restore`;
+		const roles = customRoles(snapshot.kinds);
+		if (roles.length === 0) return undefined;
+		return `the snapshot carries custom role(s) ${roles.map((r) => `"${r}"`).join(", ")} — their definitions are org-level and can change before the restore`;
 	}
 
 	/** Queues a line for manual.md: saved with the state write of the section it is called in, or at once. Never throws. */

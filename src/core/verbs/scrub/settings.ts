@@ -21,6 +21,8 @@ import {
 	errStatus,
 	fullList,
 	gql,
+	gqlEntries,
+	gqlObject,
 	isRecord,
 	recordsOf,
 	req,
@@ -115,8 +117,13 @@ function accessEntry(
 		read,
 		items: (saved: unknown) => named(saved).map(({ item }) => item),
 		same: (saved: unknown, now: unknown) => form(saved) === form(now),
+		// The rights that are no word of GitHub's ladder.
+		custom: (saved: unknown) =>
+			recordsOf(saved)
+				.map(right)
+				.filter((role): role is string => typeof role === "string" && role !== "" && !LADDER.has(role)),
 		write: (at: { fullName: string }, saved: unknown) => write(at, named(saved))
-	} satisfies Setting;
+	} satisfies Setting & { custom(saved: unknown): string[] };
 }
 
 const collaborators = accessEntry(
@@ -150,6 +157,11 @@ const teams = accessEntry(
 	}
 );
 
+/** The custom roles the saved lists of who has access name, each once. */
+export const customRoles = (kinds: Record<string, unknown>): string[] => [
+	...new Set([...collaborators.custom(kinds.collaborators), ...teams.custom(kinds.teams)])
+];
+
 /** By snapshot kind. */
 export const SETTINGS = { collaborators, teams } satisfies Record<string, Setting>;
 
@@ -165,6 +177,8 @@ export interface SettingReads extends Reads {
 	repo(): Promise<Row>;
 	/** What only GraphQL says about the repo, read once. */
 	graph(): Promise<Row>;
+	/** The data of a GraphQL query without any error. */
+	query(query: string, variables: Record<string, unknown>): Promise<Row>;
 }
 
 type At = { owner: string; repo: string };
@@ -265,6 +279,111 @@ const ofGraph = (shape: Shape): ReadSetting => ({ needs: "Metadata", read: async
 
 /** GitHub answers 422 for a setting the repo's visibility has none of: it changed since the repo was read. */
 const otherVisibility = (text: string): Absent => ({ status: 422, text, answer: { unavailable: "visibility" } });
+
+/** An entry's answer that isn't a value. */
+class Told extends Error {
+	constructor(readonly answer: Answer) {
+		super("the setting has an answer, not a value");
+	}
+}
+
+/** GitHub answered, and the answer doesn't settle the question. */
+const unsure = (text: string): Answer => ({ unread: { why: "unsure", text }, needs: "Administration" });
+
+const RULE_FLAGS = [
+	"allowsDeletions",
+	"allowsForcePushes",
+	"blocksCreations",
+	"dismissesStaleReviews",
+	"isAdminEnforced",
+	"lockAllowsFetchAndMerge",
+	"lockBranch",
+	"requireLastPushApproval",
+	"requiresApprovingReviews",
+	"requiresCodeOwnerReviews",
+	"requiresCommitSignatures",
+	"requiresConversationResolution",
+	"requiresDeployments",
+	"requiresLinearHistory",
+	"requiresStatusChecks",
+	"requiresStrictStatusChecks",
+	"restrictsPushes",
+	"restrictsReviewDismissals"
+];
+const RULE: Shape = { pattern: "string", ...Object.fromEntries(RULE_FLAGS.map((flag) => [flag, "boolean" as const])) };
+
+/** A rule's lists of who is excepted, each with the variable that pages it. */
+const EXCEPTED = {
+	bypassForcePushAllowances: "force",
+	bypassPullRequestAllowances: "pulls",
+	pushAllowances: "push",
+	reviewDismissalAllowances: "dismiss"
+};
+
+const RULES_QUERY = `query($owner:String!$repo:String!$after:String){repository(owner:$owner name:$repo){branchProtectionRules(first:50 after:$after){totalCount pageInfo{hasNextPage endCursor}nodes{id pattern allowsDeletions allowsForcePushes blocksCreations dismissesStaleReviews isAdminEnforced lockAllowsFetchAndMerge lockBranch requireLastPushApproval requiresApprovingReviews requiresCodeOwnerReviews requiresCommitSignatures requiresConversationResolution requiresDeployments requiresLinearHistory requiresStatusChecks requiresStrictStatusChecks restrictsPushes restrictsReviewDismissals requiredApprovingReviewCount requiredDeploymentEnvironments requiredStatusChecks{context app{slug}}}}}}`;
+
+const EXCEPTED_QUERY = `query($id:ID!$force:String$pulls:String$push:String$dismiss:String){node(id:$id){...on BranchProtectionRule{
+bypassForcePushAllowances(first:100 after:$force){totalCount pageInfo{hasNextPage endCursor}nodes{id actor{__typename ...on User{login}...on Team{slug}...on App{slug}}}}
+bypassPullRequestAllowances(first:100 after:$pulls){totalCount pageInfo{hasNextPage endCursor}nodes{id actor{__typename ...on User{login}...on Team{slug}...on App{slug}}}}
+pushAllowances(first:100 after:$push){totalCount pageInfo{hasNextPage endCursor}nodes{id actor{__typename ...on User{login}...on Team{slug}...on App{slug}}}}
+reviewDismissalAllowances(first:100 after:$dismiss){totalCount pageInfo{hasNextPage endCursor}nodes{id actor{__typename ...on User{login}...on Team{slug}...on App{slug}}}}}}}`;
+
+/** One allowance's actor; `{}` where GitHub doesn't say who. */
+const actorOf = (allowance: Row): Row => {
+	const actor = isRecord(allowance.actor) ? allowance.actor : undefined;
+	return actor ? { type: actor.__typename, name: actor.login ?? actor.slug } : {};
+};
+
+/** Every branch protection rule, with all its settings and who is excepted from it. */
+async function branchRules(at: At, reads: SettingReads): Promise<Row[]> {
+	const listed = await gqlEntries(undefined, ["totalCount"], async (after) => {
+		const { repository } = await reads.query(RULES_QUERY, { ...at, after });
+		return gqlObject(repository, "repository").branchProtectionRules;
+	});
+	const rules: Row[] = [];
+	for (const node of listed) {
+		const rule = pick(node, RULE);
+		// null says there is none.
+		for (const field of ["requiredApprovingReviewCount", "requiredDeploymentEnvironments", "requiredStatusChecks"])
+			rule[field] = node[field] ?? null;
+		const ask = async (cursors: Row) => gqlObject((await reads.query(EXCEPTED_QUERY, { id: node.id, ...cursors })).node, "node");
+		const first = await ask({});
+		for (const [list, cursor] of Object.entries(EXCEPTED)) {
+			const entries = await gqlEntries(first[list], ["totalCount"], async (after) => (await ask({ [cursor]: after }))[list]);
+			rule[list] = entries.map(actorOf);
+		}
+		rules.push(rule);
+	}
+	return rules;
+}
+
+/**
+ * What a repo's branch protection is. An empty list of rules is not believed by itself: GitHub gives one to a private
+ * repo whose plan has no protection, and nobody has looked at what it gives there on a plan that has it.
+ */
+export async function protectionOf(at: At, reads: SettingReads): Promise<Answer> {
+	const repo = await reads.repo();
+	const { private: isPrivate } = pick(repo, { private: "boolean" });
+	const rules = await branchRules(at, reads);
+	if (rules.length > 0) return { value: rules };
+	const branch = repo.default_branch;
+	let open = typeof branch !== "string" || branch === "";
+	if (typeof branch === "string" && branch !== "") {
+		try {
+			await reads.get("GET /repos/{owner}/{repo}/branches/{branch}/protection", { ...at, branch });
+		} catch (err) {
+			if (isPrivate && errStatus(err) === 403 && errMessage(err).startsWith("Upgrade to GitHub Pro")) return { unavailable: "plan" };
+			if (errStatus(err) !== 404 || !errMessage(err).startsWith("Branch not protected")) throw err;
+			open = true;
+		}
+	}
+	if (!isPrivate && open) return { value: [] };
+	return unsure(
+		isPrivate
+			? "GitHub listed no branch protection rule, which in a private repo doesn't show that there is none"
+			: "GitHub listed no branch protection rule, yet the default branch answers as protected"
+	);
+}
 
 /** By inventory id. Read only: none of them restores. An entry moves to {@link SETTINGS} when it gets a write. */
 export const READ_SETTINGS = {
@@ -399,6 +518,49 @@ export const READ_SETTINGS = {
 			const source = isRecord(data) ? data.source : undefined;
 			return source === undefined ? site : { ...site, source: pick(source, { branch: "string", path: "string" }) };
 		}
+	},
+	"rules.environment-apps": {
+		needs: "Administration",
+		read: async (at, reads) => {
+			const spec = { key: "environments", id: (row: Row) => row.name };
+			const listed: Row[] = [];
+			for (const { name } of (await reads.list("GET /repos/{owner}/{repo}/environments", at, spec)).rows) {
+				const rules = await reads.list(
+					"GET /repos/{owner}/{repo}/environments/{environment_name}/deployment_protection_rules",
+					{ ...at, environment_name: String(name) },
+					{ key: "custom_deployment_protection_rules", linkOnly: true, ...byId }
+				);
+				const apps = rules.rows.map((row) => ({ ...pick(row.app, { slug: "string" }), ...pick(row, { enabled: "boolean" }) }));
+				if (apps.length > 0) listed.push({ environment: name, apps });
+			}
+			return listed;
+		}
+	},
+	"rules.rulesets": {
+		needs: "Administration",
+		absent: { status: 403, text: "Upgrade to GitHub Pro", answer: { unavailable: "plan" } },
+		read: async (at, reads) => {
+			const listed = await reads.list("GET /repos/{owner}/{repo}/rulesets", { ...at, includes_parents: false }, byId);
+			const rulesets: Row[] = [];
+			for (const { id } of listed.rows) {
+				const params = { ...at, ruleset_id: Number(id) };
+				const { data } = await reads.get("GET /repos/{owner}/{repo}/rulesets/{ruleset_id}", params);
+				const may: Shape = { target: "string", bypass_actors: "array", conditions: "object", rules: "array" };
+				const ruleset = pick(data, { name: "string", enforcement: "string" }, may);
+				// GitHub leaves the list out for a token that may not write: that is never "nobody".
+				if (ruleset.bypass_actors === undefined) throw new Told(unsure("GitHub didn't say who may bypass a ruleset"));
+				rulesets.push(ruleset);
+			}
+			return rulesets;
+		}
+	},
+	"rules.branch-protection": {
+		needs: "Administration",
+		read: async (at, reads) => {
+			const answer = await protectionOf(at, reads);
+			if (!("value" in answer)) throw new Told(answer);
+			return answer.value;
+		}
 	}
 } satisfies Readonly<Record<string, ReadSetting>>;
 
@@ -408,6 +570,15 @@ const GRAPH_QUERY = `query($owner:String!$repo:String!){repository(owner:$owner 
 export function settingReads(octokit: Octokit, at: At, opts: { signal?: AbortSignal } = {}): SettingReads {
 	let repo: Promise<Row> | undefined;
 	let graph: Promise<Row> | undefined;
+	const query: SettingReads["query"] = async (text, variables) => {
+		const envelope = await gql(octokit, text, variables, opts);
+		const errors = envelope?.errors;
+		if (errors !== undefined)
+			throw Object.assign(new Error(errors.map((error) => String(error.message)).join("; ")), { graphqlErrors: errors });
+		const data = envelope?.data;
+		if (!isRecord(data)) throw new Error("GitHub's answer has no usable data");
+		return data;
+	};
 	const get: SettingReads["get"] = async (route, params) => {
 		const res = await req(octokit, route, { ...params, ...withSignal(opts) });
 		return { status: res.status, data: res.data };
@@ -420,14 +591,11 @@ export function settingReads(octokit: Octokit, at: At, opts: { signal?: AbortSig
 				if (!isRecord(data)) throw new Error("GitHub's answer is not an object");
 				return data;
 			})),
+		query,
 		graph: () =>
-			(graph ??= gql(octokit, GRAPH_QUERY, at, opts).then((envelope) => {
-				const errors = envelope?.errors;
-				if (errors !== undefined)
-					throw Object.assign(new Error(errors.map((error) => String(error.message)).join("; ")), { graphqlErrors: errors });
-				const found = envelope?.data?.repository;
-				if (!isRecord(found)) throw new Error("GitHub's answer has no usable repository");
-				return found;
+			(graph ??= query(GRAPH_QUERY, at).then(({ repository }) => {
+				if (!isRecord(repository)) throw new Error("GitHub's answer has no usable repository");
+				return repository;
 			}))
 	};
 }
@@ -443,6 +611,7 @@ async function answerOf(id: string, entry: ReadSetting, at: At, reads: SettingRe
 	try {
 		return { value: await entry.read(at, reads) };
 	} catch (err) {
+		if (err instanceof Told) return err.answer;
 		const absent = entry.absent;
 		if (absent && errStatus(err) === absent.status && errMessage(err).startsWith(absent.text)) return absent.answer;
 		const unread = whyUnread(err);

@@ -423,7 +423,11 @@ export function isLimit403(err: unknown): boolean {
 }
 
 /** Why a read failed. `until` is when a limit ends, in milliseconds. */
-export type Unread = { why: "limit" | "token" | "forbidden" | "missing" | "refused" | "noanswer"; until?: number };
+export type Unread = {
+	why: "limit" | "token" | "forbidden" | "missing" | "refused" | "noanswer" | "unsure";
+	until?: number;
+	text?: string;
+};
 
 /** Whether a value stands for a failed read. A value's own `unread` field, as a destruction set's reasons, is not that. */
 export const isUnread = (value: unknown): value is { unread: Unread } =>
@@ -451,7 +455,11 @@ export function whyUnread(err: unknown): Unread {
 }
 
 /** The entries of a GraphQL list don't add up to GitHub's count. */
-export class Incomplete extends Error {}
+export class Incomplete extends Error {
+	constructor() {
+		super("a list doesn't hold as many entries as GitHub counts");
+	}
+}
 
 /** Every entry of one list, from its first page on (read too where it didn't come with its owner). `counts`: the
  * fields of the first page one of which the entries have to be as many as; the first of them is the total. A later
