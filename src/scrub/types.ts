@@ -728,7 +728,7 @@ const isLookedName = (v: unknown): v is LookedName =>
 	isPackageType(v.type) &&
 	typeof v.name === "string" &&
 	isNameSource(v.from) &&
-	(v.link === undefined || v.link === "elsewhere" || v.link === "none");
+	(v.link === undefined || v.link === "here" || v.link === "elsewhere");
 const isLinkedPackage = (v: unknown): v is LinkedPackage =>
 	isObject(v) &&
 	isCount(v.id) &&

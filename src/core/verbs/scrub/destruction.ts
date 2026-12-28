@@ -85,8 +85,8 @@ export interface LookName {
 	from: NameSource;
 }
 
-/** A name that was looked up. `link`: a package of that name exists but isn't linked to this repo. */
-export type LookedName = LookName & { link?: "elsewhere" | "none" };
+/** A name that was looked up. `link`: a package of that name exists, linked to this repo or not. */
+export type LookedName = LookName & { link?: "here" | "elsewhere" };
 
 /** The packages behind the `packages` count, the names looked up, and what couldn't be looked at. */
 export interface LinkedPackages {

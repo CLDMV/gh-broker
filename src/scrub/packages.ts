@@ -299,7 +299,7 @@ export function packagesReader(deps: PackagesReaderDeps): PackagesReader {
 					continue;
 				}
 				if (row) add(row);
-				const link = !row || row.repo === repoId ? undefined : row.repo === null ? "none" : "elsewhere";
+				const link = !row ? undefined : row.repo === repoId ? "here" : "elsewhere";
 				looked.push({ ...name, ...(link ? { link } : {}) });
 			}
 			return { known: true, items: [...linked.values()], looked, ...(gaps.size > 0 ? { gaps: [...gaps] } : {}) };

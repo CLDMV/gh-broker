@@ -109,7 +109,12 @@ import {
 	grantExpiry,
 	grantLive,
 	unknownDestructionText,
-	batchPackagesRefusal,
+	blockLines,
+	grownPackagesText,
+	newPackages,
+	newPackagesText,
+	packagesTexts,
+	withoutPackages,
 	hashToken,
 	nextStepBoundary,
 	remainingReservations,
@@ -160,7 +165,7 @@ import { furtherSessionText } from "./session-text.ts";
 import { PACKAGE_NAME_MAX } from "../core/verbs/npm-registry.ts";
 import { answerStatus } from "../core/verbs/scrub/rest.ts";
 import { errMessage, errStatus, isRecord, isRecordArray, iso } from "./narrow.ts";
-import { changedNames, approvedChange, approvedItem, approvedOf, repoFact, stillApproved, unsaid } from "./approval.ts";
+import { changedNames, approvedChange, approvedItem, approvedOf, repoFact, stillApproved, unsaid, withoutPackagesOf } from "./approval.ts";
 import { shownByList, ownerList, readNow, whenUnread, whereIs, type Stage } from "./reads.ts";
 import { differences, hookForm, labelForm, otherRules, sameKind } from "./compare.ts";
 import { isLimit403, whyUnread } from "../core/verbs/scrub/rest.ts";
@@ -1808,9 +1813,7 @@ export class ScrubService implements ScrubVerbs {
 		// A continuation after the delete has nothing live to read: its all-null set stands for "nothing left".
 		if (identity) {
 			// A further session after the confirmed delete isn't held up by packages: issues may still wait in holding.
-			const deleted =
-				continuation &&
-				this.findChains(this.mustRead(), fullName, identity.id).some((f) => f.scrubId === scrubId && f.chain.delete.confirmed !== null);
+			const deleted = continuation && this.deleteConfirmed(this.mustRead(), fullName, identity.id, scrubId);
 			this.refuseUnknownDestruction(
 				destruction,
 				"scrub reserve: ",
@@ -1818,6 +1821,8 @@ export class ScrubService implements ScrubVerbs {
 				deleted ? { packages: false } : {}
 			);
 		}
+		// A further session's text says where the scrub stands: it names no packages.
+		if (!continuation) this.refuseTooLong([destruction], false, { scrub: { action: "reserve", target: fullName } });
 		const tokenHash = hashToken(token);
 
 		const claimed = await this.store.run(() => {
@@ -2013,6 +2018,20 @@ export class ScrubService implements ScrubVerbs {
 	/** What a reserve has the packages reader look up beside the repo's own name: what the chain's open recorded. */
 	private packageLook(lists: PackageLook["lists"], repos: number, chain: ChainRecord | undefined, files: boolean): PackageLook {
 		return { repos, files, names: recordedNames(chain?.destructionSet?.linked), lists };
+	}
+
+	/** The one limit on an approval's text, asked before anything is reserved. */
+	private refuseTooLong(sets: ReadonlyArray<DestructionSet>, batch: boolean, context: { scrub: ScrubAudit }): void {
+		try {
+			blockLines([], packagesTexts(sets, { batch }));
+		} catch (err) {
+			throw new ScrubRefusal(`${errMessage(err)}${batch ? " Split the batch." : ""}`, context);
+		}
+	}
+
+	/** Whether this scrub's chain at the repo has its delete confirmed: no package is left to lose then. */
+	private deleteConfirmed(state: ScrubState, fullName: string, repoId: number, scrubId: string): boolean {
+		return this.findChains(state, fullName, repoId).some((f) => f.scrubId === scrubId && f.chain.delete.confirmed !== null);
 	}
 
 	/** A destruction set with an unknown field is never reserved: the user's code acknowledges
@@ -2389,6 +2408,7 @@ export class ScrubService implements ScrubVerbs {
 			);
 		}
 		this.refuseUnknownDestruction(destruction, "scrub reserve: ", { scrub: { action: "reserve", target: fullName } });
+		this.refuseTooLong([destruction], false, { scrub: { action: "reserve", target: fullName } });
 		const stopped = kind === "delete" && refuseRepoKind(identity, { set: destruction, step: "delete", chain, accepted });
 		if (stopped) throw new ScrubRefusal(`${stopped} Nothing was reserved.`, { scrub: context });
 		if (kind === "delete") pulls = await this.pullsForReserve(github, chain, fullName, destruction, word, "", context);
@@ -2892,8 +2912,8 @@ export class ScrubService implements ScrubVerbs {
 				...(entry.packages !== undefined ? { packages: entry.packages } : {})
 			});
 		}
-		const tooLong = batchPackagesRefusal(payloads.flatMap((p) => (step === "npm_ack" ? [] : [p.destructionSet])));
-		if (tooLong) throw new ScrubRefusal(`${tooLong} Nothing was reserved.`, { scrub: { action: "reserve" } });
+		const sets = step === "npm_ack" ? [] : payloads.map((p) => p.destructionSet);
+		this.refuseTooLong(sets, true, { scrub: { action: "reserve" } });
 		// The collected owner types, written after the loop (nit: a later item's refusal
 		// must not leave them behind).
 		if (ownerTypes.length > 0) {
@@ -3120,7 +3140,7 @@ export class ScrubService implements ScrubVerbs {
 				if (unknownText) return refuse(`item ${i + 1} (${item.name}): the destruction read ${unknownText}, so the set cannot be compared`);
 				if (stillApproved(approved, { set: after }).is !== "same")
 					return refuse(
-						`item ${i + 1} (${item.name}): the destruction set has grown since the reserve — the code was for the list as it stood`
+						`item ${i + 1} (${item.name}): the destruction set has grown since the reserve${grownPackagesText(item.destructionSet, after)} — the code was for the list as it stood`
 					);
 				pullCount = after.pullRequests ?? 0;
 			}
@@ -3601,15 +3621,15 @@ export class ScrubService implements ScrubVerbs {
 		// in its own order. Failure: the item drops with the reason, the repo's chain (of
 		// this scrub) halts batch-refused with its ready items dropped everywhere, and
 		// nothing is written upstream — the rest of the batch carries on.
-		// `halts` false: only the item is dropped, for a repo the scrub has done nothing with yet.
-		const bucket4 = async (why: string, halts = true): Promise<never> => {
+		// `halts` false: only the item is dropped, with `reason`, and no chain halts.
+		const bucket4 = async (why: string, halts = true, reason = why): Promise<never> => {
 			await this.store.run(() => {
 				this.checkInFlight(heldId, context);
 				const state = this.mustRead();
 				sameGround(state);
 				const halt: HaltRecord = { at: iso(this.now()), reason: why, kind: "batch-refused", grantId, item: `${item.name} (id ${item.id})` };
 				let scrubs = state.scrubs;
-				if (chain) {
+				if (chain && halts) {
 					const rec = state.scrubs[grant.scrubId];
 					if (rec)
 						scrubs = {
@@ -3624,7 +3644,7 @@ export class ScrubService implements ScrubVerbs {
 					...g,
 					items: g.items.map((i) =>
 						i.status === "ready" && (i.id === item.id || i.name.toLowerCase() === item.name.toLowerCase())
-							? { ...i, status: "dropped" as const, reason: halts ? "halted" : why }
+							? { ...i, status: "dropped" as const, reason: halts ? "halted" : reason }
 							: i
 					)
 				}));
@@ -3742,10 +3762,18 @@ export class ScrubService implements ScrubVerbs {
 			// The destruction set has not grown since the reserve (identities included),
 			// and no total is unknown (should-fix 2): a capped read cannot prove "not grown".
 			const after = await drawRead("the destruction set", () => readForUse(github, item.name, item.id));
-			const unknownText = unknownDestructionText(after);
+			// In this order: another unknown field, other growth, unread packages, a package the approval doesn't cover.
+			const unknownText = unknownDestructionText(after, { packages: false });
 			if (unknownText) return await bucket4(`${item.name}'s destruction read ${unknownText}, so the set cannot be compared`);
-			if (stillApproved(approved, { set: after }).is !== "same")
-				return await bucket4(`${item.name}'s destruction set has grown since the reserve`);
+			const grown = (): string =>
+				`${item.name}'s destruction set has grown since the reserve${grownPackagesText(item.destructionSet, after)}`;
+			const others = stillApproved(withoutPackagesOf(approved), { set: withoutPackages(after) });
+			// The stops can be unread here only beside unread packages: a failed read, not growth.
+			const stopsUnread = others.is === "unread" && others.unread.every((m) => m.names.every((n) => n === "stops"));
+			if (others.is !== "same" && !(stopsUnread && after.packages === null)) return await bucket4(grown());
+			if (after.packages === null)
+				await drawRead("the packages", () => Promise.reject(new Error(after.unread?.packages ?? "hit the walk cap")));
+			if (stillApproved(approved, { set: after }).is !== "same") return await bucket4(grown(), false, "a package isn't in the approval");
 			if (grant.step === "delete") {
 				const count = after.pullRequests ?? 0;
 				pulls = await drawRead("the list of pull requests", () => this.readPulls(github, item.name, count));
@@ -4088,6 +4116,8 @@ export class ScrubService implements ScrubVerbs {
 		/** A draw: the grant that has to be live. */
 		grantId?: string;
 		ownerType?: ChainRecord["ownerType"];
+		/** The set the user's approval names. */
+		approved: DestructionSet;
 	}): Promise<ScrubCallOutcome> {
 		const github = this.github;
 		if (!github) throw new ScrubRefusal("scrub's GitHub reads are not wired on this broker", { scrub: a.context });
@@ -4130,6 +4160,18 @@ export class ScrubService implements ScrubVerbs {
 		// us — the crash recovery (the reserve) confirms it.
 		const dest = await lastRead("the repo's current name", () => github.identity(fullName));
 		if (!dest || stillApproved(approvedRepo, { repo: repoFact(dest) }).is !== "same") return fail(goneText());
+		// The lists once more: a package published since the last check is in no approval. A set saved without
+		// the list was refused before this.
+		if (a.approved.linked) {
+			const linked = await lastRead("the packages", async () => {
+				const got = await github.linkedNow(dest.fullName, a.repoId);
+				if (!got.known) throw new Error(got.why);
+				return got.linked;
+			});
+			const grown = newPackages(a.approved.linked, linked);
+			if (grown.length > 0)
+				return fail(`${newPackagesText(grown)} — the last check refuses the delete. ${whenUnread(single ? "sent" : "drawn").tail}`);
+		}
 		// ---- The one save: it checks the ground again and writes `attempted`.
 		const sent = await this.store.run(() => {
 			const state = this.mustRead();
@@ -4380,7 +4422,8 @@ export class ScrubService implements ScrubVerbs {
 			saw: chain.delete.attempted,
 			context,
 			grantId: grant.grantId,
-			ownerType: chain.ownerType
+			ownerType: chain.ownerType,
+			approved: item.destructionSet
 		});
 	}
 
@@ -4926,10 +4969,16 @@ export class ScrubService implements ScrubVerbs {
 					// the LIVE read only — the continuation's recorded fallback (nothing was live to
 					// read at the reserve) is null by design and compares against itself.
 					if (identity) {
-						const unknownText = unknownDestructionText(destruction);
+						const deleted = this.deleteConfirmed(state, fullName, identity.id, r2.scrubId);
+						const unknownText = unknownDestructionText(destruction, deleted ? { packages: false } : {});
 						if (unknownText) refuseHere(`the destruction read ${unknownText}, so the set cannot be compared`);
-						if (stillApproved(approved, { set: destruction }).is !== "same")
-							refuseHere("the destruction set grew since the reserve — reserve again so the user sees the new set");
+						const still = deleted
+							? stillApproved(withoutPackagesOf(approved), { set: withoutPackages(destruction) })
+							: stillApproved(approved, { set: destruction });
+						if (still.is !== "same")
+							refuseHere(
+								`the destruction set grew since the reserve${deleted ? "" : grownPackagesText(r2.destructionSet, destruction)} — reserve again so the user sees the new set`
+							);
 					}
 
 					// PC (design #291 §4c): no code is ever spent against a halted chain.
@@ -8044,7 +8093,9 @@ export class ScrubService implements ScrubVerbs {
 		const unknownText = unknownDestructionText(destruction);
 		if (unknownText) return refuse(`the destruction read ${unknownText}, so the set cannot be compared`);
 		if (stillApproved(approved, { set: destruction }).is !== "same")
-			return refuse("the destruction set grew since the reserve — reserve again so the user sees the new set");
+			return refuse(
+				`the destruction set grew since the reserve${grownPackagesText(r.destructionSet, destruction)} — reserve again so the user sees the new set`
+			);
 		const pullCount = destruction.pullRequests ?? 0;
 		const livePulls = await this.readOrRefuse(
 			"the list of pull requests",
@@ -8216,7 +8267,8 @@ export class ScrubService implements ScrubVerbs {
 				context,
 				otpAudit,
 				reservationId: r.id,
-				ownerType: chain.ownerType
+				ownerType: chain.ownerType,
+				approved: r.destructionSet
 			});
 		} finally {
 			if (this.running.get(r.id) === run) this.running.delete(r.id);
@@ -8306,7 +8358,9 @@ export class ScrubService implements ScrubVerbs {
 		const unknownText = unknownDestructionText(destruction);
 		if (unknownText) return refuse(`the destruction read ${unknownText}, so the set cannot be compared`);
 		if (stillApproved(approved, { set: destruction }).is !== "same")
-			return refuse("the destruction set grew since the reserve — reserve again so the user sees the new set");
+			return refuse(
+				`the destruction set grew since the reserve${grownPackagesText(r.destructionSet, destruction)} — reserve again so the user sees the new set`
+			);
 		const fullName = `${r.owner}/${r.repo}`;
 		const identity = await this.approvalRead(
 			r.id,

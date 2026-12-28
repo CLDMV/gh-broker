@@ -623,12 +623,18 @@ export function unknownDestructionKey(after: DestructionSet): string | null {
  * `pages` flag counts too. A null with no recorded reason (a fixture's bare null) reads as
  * the walk cap, the wording it always had. Stars and watchers are shown only. */
 export function unknownDestructionText(set: DestructionSet, opts: { packages?: false } = {}): string | null {
-	// With `packages: false` unknown packages don't count: after the confirmed delete nothing of theirs is left to lose.
-	const judged: DestructionSet = opts.packages === false ? { ...set, packages: 0 } : set;
-	const unread = Object.keys(judged.unread ?? {}).filter((k) => k !== "stars" && k !== "watchers");
-	const key = unknownDestructionKey(judged) ?? unread.find((k) => opts.packages !== false || k !== "packages") ?? null;
+	const judged = opts.packages === false ? withoutPackages(set) : set;
+	const key = unknownDestructionKey(judged) ?? Object.keys(judged.unread ?? {}).find((k) => k !== "stars" && k !== "watchers") ?? null;
 	if (key === null) return null;
 	return `${set.unread?.[key] ?? "hit the walk cap"} — ${key} is unknown`;
+}
+
+/** A set with its packages left out: after the confirmed delete nothing of theirs is left to lose, and a draw judges
+ * everything else first. */
+export function withoutPackages(set: DestructionSet): DestructionSet {
+	const { linked: ___linked, unread, ...rest } = set;
+	const { packages: ___why, ...others } = unread ?? {};
+	return { ...rest, packages: 0, ...(unread ? { unread: others } : {}) };
 }
 
 /** A package that an approval doesn't cover, with the versions approved where it is in the approval. */
@@ -659,6 +665,12 @@ export const newPackagesText = (grown: readonly NewPackage[]): string =>
 		})
 		.join("; ");
 
+/** The end of a refusal for growth: the packages the approval doesn't cover, by name, or nothing. */
+export function grownPackagesText(approved: DestructionSet | undefined, now: DestructionSet): string {
+	const grown = newPackages(approved?.linked, now.linked);
+	return grown.length > 0 ? `: ${newPackagesText(grown)}` : "";
+}
+
 /** Which fields grew, and which the read left unknown now: those are not compared. */
 export function grownFields(before: DestructionSet, after: DestructionSet): { grew: string[]; unknown: string[] } {
 	const grew: string[] = [];
@@ -673,7 +685,8 @@ export function grownFields(before: DestructionSet, after: DestructionSet): { gr
 		if (key === "stars" || key === "watchers" || (key === "packages" && after.linked)) continue;
 		count(key, before[key], after[key]);
 	}
-	if (newPackages(before.linked, after.linked).length > 0) grew.push("packages");
+	// An approval without the list covers nothing of a read one.
+	if (after.linked && (!before.linked || newPackages(before.linked, after.linked).length > 0)) grew.push("packages");
 	for (const key of DESTRUCTION_FLAGS) if (covers(before[key], after[key]) === "no") grew.push(key);
 	for (const key of keysOf(before.secrets)) count(`secrets.${key}`, before.secrets[key], after.secrets[key]);
 	// Environment secret identities are `<environment>/<name>`, and a secret name never
@@ -928,9 +941,12 @@ const SIX_TYPES = "Looked in GitHub's lists of all six types";
 const NOT_RULED_OUT =
 	"Not ruled out: an image that GitHub's list leaves out and whose name wasn't looked up, or that is published after this approval; packages of another account.";
 
-/** Whether a looked-up name and a package are the same one. */
-const sameName = (looked: LookedName, found: LinkedPackage): boolean =>
-	looked.type === found.type && sentName(looked.type, looked.name) === sentName(looked.type, found.name);
+/** Whether a looked-up name and a package are the same one. One image can be listed as `docker` and as `container`,
+ * and only one of the two is kept. */
+const sameName = (looked: LookedName, found: LinkedPackage): boolean => {
+	const kind = (type: string): string => (type === "docker" ? "container" : type);
+	return kind(looked.type) === kind(found.type) && sentName(looked.type, looked.name) === sentName(looked.type, found.name);
+};
 
 /** A looked-up name, with where it came from and what it isn't, in brackets. */
 function lookedText(looked: LookedName): string {
@@ -938,7 +954,7 @@ function lookedText(looked: LookedName): string {
 	const notes = [
 		...(from.by === "agent" ? ["named by the agent"] : []),
 		...(from.source === "file" || from.source === "run" ? [`${packageList([from.file])} line ${from.line}`] : []),
-		...(link ? ["exists, not linked to this repo"] : [])
+		...(link === "elsewhere" ? ["exists, not linked to this repo"] : [])
 	];
 	return notes.length > 0 ? `${packageList([looked.name])} (${notes.join("; ")})` : packageList([looked.name]);
 }
@@ -960,11 +976,9 @@ export function packagesText(linked: LinkedPackages, opts: { batch?: boolean } =
 	if (gaps.length > 0) parts.push(`Packages not read completely: ${gaps.map(escapeText).join("; ")}.`);
 	if (found.length > 0) parts.push(`Packages found: ${found.join("; ")}.`);
 	else parts.push(gaps.length > 0 ? "None found where it could look." : "No packages found.");
-	// A name of the agent's that nothing bears is told apart; one that exists elsewhere stands with the others.
+	// A name of the agent's that nothing bears is told apart; one found here stands with the packages.
 	const unfound = (n: LookedName): boolean => n.from.by === "agent" && !n.link && !packages.some((p) => sameName(n, p));
-	const names = [
-		...new Set(looked.filter((n) => !unfound(n) && !(n.from.by === "agent" && packages.some((p) => sameName(n, p)))).map(lookedText))
-	].join(", ");
+	const names = [...new Set(looked.filter((n) => n.from.by !== "agent" || n.link === "elsewhere").map(lookedText))].join(", ");
 	if (opts.batch) {
 		if (names) parts.push(`Looked up by name: ${names}.`);
 	} else parts.push(NOT_RULED_OUT, names ? `${SIX_TYPES}, and by name for ${names}.` : `${SIX_TYPES}.`);
@@ -977,16 +991,9 @@ export function packagesText(linked: LinkedPackages, opts: { batch?: boolean } =
 export const batchPackagesNotes = (sets: ReadonlyArray<DestructionSet | undefined>): string[] =>
 	sets.some((set) => set?.linked) ? [NOT_RULED_OUT, `${SIX_TYPES}.`] : [];
 
-/** The most characters of packages text that stay readable in one batch. */
-const BATCH_PACKAGES_MAX = 40_000;
-
-/** Why a batch with these sets can't be approved, or null. */
-export function batchPackagesRefusal(sets: ReadonlyArray<DestructionSet>): string | null {
-	const length = sets.reduce((sum, set) => sum + (set.linked ? packagesText(set.linked, { batch: true }).length : 0), 0);
-	if (length <= BATCH_PACKAGES_MAX) return null;
-	const spelled = (n: number): string => n.toLocaleString("en-US");
-	return `the packages of these ${sets.length} repos need ${spelled(length)} characters in the approval, and ${spelled(BATCH_PACKAGES_MAX)} is the most that stays readable. Nothing is cut from an approval — split the batch.`;
-}
+/** The packages texts that stand in the lines of an approval over these sets, for the limit on its length. */
+export const packagesTexts = (sets: ReadonlyArray<DestructionSet>, opts: { batch?: boolean } = {}): string[] =>
+	sets.flatMap((set) => (set.linked ? [packagesText(set.linked, opts)] : []));
 
 /** The destruction-set summary line (design #291 §3b, R1): the counts read, and the rest marked. A set with its
  * packages listed names them at the end and gives no count of them. */
@@ -1119,10 +1126,10 @@ export type Blocks = Partial<Record<(typeof BLOCKS)[number], string[]>>;
 const BLOCK_CHARS = 40_000;
 
 /** The lines of each approval text's blocks, in their one order, each escaped. Past the limit for all of them
- * together nothing is reserved: nothing is ever cut. */
-export function blockLines(blocks: Blocks[]): string[][] {
+ * together, with what else `counted` puts into the lines, nothing is reserved: nothing is ever cut. */
+export function blockLines(blocks: Blocks[], counted: readonly string[] = []): string[][] {
 	const lines = blocks.map((b) => BLOCKS.flatMap((name) => (b[name] ?? []).map(escapeText)));
-	const size = lines.flat().reduce((sum, line) => sum + line.length, 0);
+	const size = [...lines.flat(), ...counted].reduce((sum, line) => sum + line.length, 0);
 	if (size > BLOCK_CHARS)
 		throw new Error(
 			`The approval would need ${size.toLocaleString("en-US")} characters, and ${BLOCK_CHARS.toLocaleString("en-US")} is the most that stays readable. Nothing was reserved.`

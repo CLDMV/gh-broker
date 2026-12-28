@@ -3,7 +3,7 @@
 import { isUnread, type Unread } from "../core/verbs/scrub/rest.ts";
 import type { RepoIdentity } from "../core/verbs/scrub/repo-id.ts";
 import { covers } from "./compare.ts";
-import { grownFields, issueList, packagesLeftOut, withSnapshot } from "./reservations.ts";
+import { grownFields, issueList, packagesLeftOut, withoutPackages, withSnapshot } from "./reservations.ts";
 import { iso } from "./narrow.ts";
 import {
 	type BatchItemPayload,
@@ -55,6 +55,10 @@ export function approvedItem(step: BatchStep, item: BatchItemPayload): Approved 
 export type Missing = { fact: keyof Facts; names: string[]; why?: Unread };
 export type Change = { fact: keyof Facts; names: string[] };
 export type Still = { is: "same" } | { is: "changed"; changes: Change[]; unread: Missing[] } | { is: "unread"; unread: Missing[] };
+
+/** An approval judged without its set's packages, against a read passed through {@link withoutPackages} too. */
+export const withoutPackagesOf = (approved: Approved): Approved =>
+	approved.facts.set ? { ...approved, facts: { ...approved.facts, set: withoutPackages(approved.facts.set) } } : approved;
 
 /** What GitHub hides that holds more than the approval said: forks counted but not shown, and discussions switched off
  * since, whose old ones are no longer counted. */
