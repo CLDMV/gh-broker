@@ -2,7 +2,8 @@
  * Whether a text holds a word of a scrub's list (#536). Pure functions: no store, no GitHub.
  *
  * A word and a text are turned into the same forms, and a hit in any form counts. formsOf is the only place that
- * knows the spelling rules.
+ * knows the spelling rules. Time and memory grow in line with the text. Nothing is imported: a script that searches a
+ * git clone uses this file too.
  */
 
 /** The words of one list. A new list is a new object: the words' forms are kept per object. */
@@ -19,9 +20,9 @@ const LEAST_COUNTED = 4;
 const LETTERS_FROM = 8;
 const DECODE_ROUNDS = 3;
 
-/** A text in one form. cuts[i] says that something was removed right before character i; it has one more entry than
+/** A text in one form. cuts[i] is 1 where something was removed right before character i; it has one more entry than
  * the text has characters. */
-type Form = { text: string; cuts: boolean[] };
+type Form = { text: string; cuts: Uint8Array };
 type Forms = { plain: Form; markup: Form; letters: Form[]; address: Form };
 
 /** One encoded character: a %xx run that is one UTF-8 character, a numeric entity, or one of the common named ones. */
@@ -36,9 +37,10 @@ const NAMED: ReadonlyMap<string, string> = new Map([
 	["nbsp", " "],
 	["shy", "\u00ad"]
 ]);
-const INVISIBLE = /[\p{M}\p{Cf}]/u;
-const MARKUP = /[*_~`\\]/u;
-const LINE_BREAK = /[\n\r\u2028\u2029]/u;
+const INVISIBLE = /[\p{M}\p{Cf}]+/gu;
+const MARKUP = /[*_~`\\]+/g;
+const LINE_BREAKS = /[\n\r\u2028\u2029]+/g;
+const UNCOUNTED = /[^\p{L}\p{N}]+/gu;
 const COUNTED = /[\p{L}\p{N}]/u;
 const DIGIT = /\p{Nd}/u;
 const ADDRESS = /^(?:\d{1,3}\.){3}\d{1,3}$/;
@@ -58,46 +60,48 @@ function decoded(piece: string): string {
 	return code <= 0x10ffff ? String.fromCodePoint(code) : piece;
 }
 
-/** The form without the characters drop names. */
-function without(form: Form, drop: (at: number) => boolean): Form {
-	const kept: string[] = [];
-	const cuts: boolean[] = [];
-	let removed = false;
-	for (let at = 0; at < form.text.length; at++) {
-		if (drop(at)) {
-			removed = true;
+/** The form without the characters marked in drop. It is put together in typed arrays, so that a text of many MiB
+ * costs a few bytes a character and no list of its pieces. */
+function without(form: Form, drop: Uint8Array): Form {
+	const { length } = form.text;
+	const kept = new Uint16Array(length);
+	const cuts = new Uint8Array(length + 1);
+	let size = 0;
+	let removed = 0;
+	for (let at = 0; at < length; at++) {
+		if (drop[at] === 1) {
+			removed = 1;
 			continue;
 		}
-		kept.push(form.text.charAt(at));
-		cuts.push(removed || form.cuts[at] === true);
-		removed = false;
+		kept[size] = form.text.charCodeAt(at);
+		cuts[size] = removed || (form.cuts[at] ?? 0);
+		size++;
+		removed = 0;
 	}
-	cuts.push(removed || form.cuts[form.text.length] === true);
-	return { text: kept.join(""), cuts };
+	cuts[size] = removed || (form.cuts[length] ?? 0);
+	return { text: Buffer.from(kept.buffer, 0, size * 2).toString("utf16le"), cuts: cuts.subarray(0, size + 1) };
 }
 
-/** The form without the characters of one class, given by code point. */
-function withoutClass(form: Form, pattern: RegExp): Form {
-	const drop = new Set<number>();
-	let at = 0;
-	for (const character of form.text) {
-		if (pattern.test(character)) for (let unit = 0; unit < character.length; unit++) drop.add(at + unit);
-		at += character.length;
-	}
-	return without(form, (i) => drop.has(i));
+/** The form without every match of a global pattern. */
+function withoutAll(form: Form, pattern: RegExp): Form {
+	const drop = new Uint8Array(form.text.length);
+	for (const match of form.text.matchAll(pattern)) drop.fill(1, match.index, match.index + match[0].length);
+	return without(form, drop);
 }
 
 /** Every run of spaces and line breaks as one space. */
 function spaced(form: Form): Form {
 	const text = form.text.replace(/\s/g, " ");
-	return without({ text, cuts: form.cuts }, (at) => text[at] === " " && text[at - 1] === " ");
+	const drop = new Uint8Array(text.length);
+	for (let at = 1; at < text.length; at++) if (text[at] === " " && text[at - 1] === " ") drop[at] = 1;
+	return without({ text, cuts: form.cuts }, drop);
 }
 
 /** The form without HTML tags and comments. Each end is looked for once: after a search that finds none, there is
  * none further on either, so a text of openings only is read in one pass. */
 function withoutTags(form: Form): Form {
 	const { text } = form;
-	const drop = new Set<number>();
+	const drop = new Uint8Array(text.length);
 	const none = new Set<string>();
 	let at = text.indexOf("<");
 	while (at >= 0) {
@@ -109,25 +113,28 @@ function withoutTags(form: Form): Form {
 			if (found < 0) none.add(end);
 			else {
 				next = found + end.length;
-				for (let i = at; i < next; i++) drop.add(i);
+				drop.fill(1, at, next);
 			}
 		}
 		at = text.indexOf("<", next);
 	}
-	return without(form, (i) => drop.has(i));
+	return without(form, drop);
 }
 
 function formsOf(value: string): Forms {
 	let text = value;
 	for (let round = 0; round < DECODE_ROUNDS; round++) text = text.replace(ENCODED, decoded);
 	const normal = text.normalize("NFKD").toLowerCase();
-	const visible = withoutClass({ text: normal, cuts: [] }, INVISIBLE);
+	const visible = withoutAll({ text: normal, cuts: new Uint8Array(normal.length + 1) }, INVISIBLE);
 	const plain = spaced(visible);
-	const markup = spaced(withoutClass(withoutClass(withoutTags(visible), MARKUP), LINE_BREAK));
-	const letters = [plain, markup].map((form) => withoutClass(form, /[^\p{L}\p{N}]/u));
-	const bracketed = new Set<number>();
-	for (let at = plain.text.indexOf("[.]"); at >= 0; at = plain.text.indexOf("[.]", at + 3)) bracketed.add(at).add(at + 2);
-	const dotted = without(plain, (i) => bracketed.has(i));
+	const markup = spaced(withoutAll(withoutAll(withoutTags(visible), MARKUP), LINE_BREAKS));
+	const letters = [plain, markup].map((form) => withoutAll(form, UNCOUNTED));
+	const brackets = new Uint8Array(plain.text.length);
+	for (let at = plain.text.indexOf("[.]"); at >= 0; at = plain.text.indexOf("[.]", at + 3)) {
+		brackets[at] = 1;
+		brackets[at + 2] = 1;
+	}
+	const dotted = without(plain, brackets);
 	const address = { text: dotted.text.replace(/[-_]/g, "."), cuts: dotted.cuts };
 	return { plain, markup, letters, address };
 }
@@ -173,8 +180,8 @@ function stands(form: Form, word: string): boolean {
 	const digitLast = DIGIT.test(word.charAt(word.length - 1));
 	for (let at = form.text.indexOf(word); at >= 0; at = form.text.indexOf(word, at + 1)) {
 		const end = at + word.length;
-		const before = digitFirst && form.cuts[at] !== true && DIGIT.test(form.text.charAt(at - 1));
-		const after = digitLast && form.cuts[end] !== true && DIGIT.test(form.text.charAt(end));
+		const before = digitFirst && form.cuts[at] !== 1 && DIGIT.test(form.text.charAt(at - 1));
+		const after = digitLast && form.cuts[end] !== 1 && DIGIT.test(form.text.charAt(end));
 		if (!before && !after) return true;
 	}
 	return false;
