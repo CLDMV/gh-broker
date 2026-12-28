@@ -153,7 +153,7 @@ import { archiveHolds } from "./store.ts";
 import { furtherSessionText } from "./session-text.ts";
 import { answerStatus } from "../core/verbs/scrub/rest.ts";
 import { batchList, comesBack, handLines, listBlocks, type Sources } from "./inventory.ts";
-import { actionsOnRefusal, unreadWhy, waived, waiveRefusal, waiveWords, type RepoPrivacy } from "./settle.ts";
+import { actionsOnRefusal, byPerson, unreadWhy, waivableByPerson, waived, waiveRefusal, waiveWords, type RepoPrivacy } from "./settle.ts";
 
 export { restartedRecreate } from "./settle.ts";
 import { errMessage, errStatus, isRecord, isRecordArray, iso, secondOf } from "./narrow.ts";
@@ -730,7 +730,7 @@ export function waitingEnvironments(chain: Pick<ChainRecord, "snapshot">): strin
  * and root's waive for each open item. A command is named only where root's waive takes it now. */
 function privateWay(chain: ChainRecord, names: string[]): string {
 	const applied = new Set(chain.restoreKinds.environments ?? []);
-	const rootWaived = new Set((chain.waivedItems.environments ?? []).filter((w) => w.by === "root").map((w) => w.item));
+	const rootWaived = new Set((chain.waivedItems.environments ?? []).filter(byPerson).map((w) => w.item));
 	const rows = snapshotRows("environments", chain.snapshot?.kinds.environments);
 	const commands: string[] = [];
 	const later: string[] = [];
@@ -768,7 +768,7 @@ const waitingLine = (chain: ChainRecord, names: string[]): string =>
 /** The waiting environments that are not done: the environment or a part recorded as waiting is neither restored nor
  * waived by root. */
 function stillWaiting(chain: ChainRecord): string[] {
-	const rootWaived = (chain.waivedItems.environments ?? []).filter((w) => w.by === "root").map((w) => w.item);
+	const rootWaived = (chain.waivedItems.environments ?? []).filter(byPerson).map((w) => w.item);
 	const done = new Set([...(chain.restoreKinds.environments ?? []), ...rootWaived]);
 	const open = (chain.restoreFailures.environments ?? []).filter((f) => f.kind === "protected-env" && !done.has(f.item));
 	return waitingEnvironments(chain).filter((n) => !done.has(n) || open.some((f) => f.item.startsWith(`${n}/`)));
@@ -780,7 +780,7 @@ function environmentsRefusal(chain: ChainRecord, hidden: boolean): string | unde
 	const applied = new Set(chain.restoreKinds.environments ?? []);
 	// Only a ROOT waive satisfies the gate for a protected environment: the agent's waive cannot waive access
 	// control away (round-5 item 1).
-	const waivedByRoot = new Set((chain.waivedItems.environments ?? []).filter((w) => w.by === "root").map((w) => w.item));
+	const waivedByRoot = new Set((chain.waivedItems.environments ?? []).filter(byPerson).map((w) => w.item));
 	const blocked = protectedEnvironments(chain).filter((n) => n && !waivedByRoot.has(n) && (hidden || !applied.has(n)));
 	if (blocked.length === 0) return undefined;
 	if (blocked.every((n) => applied.has(n)))
@@ -831,15 +831,6 @@ export function unsettledAccess(chain: ChainRecord): string[] {
 function hasSecret(hook: Record<string, unknown>): boolean {
 	const secret = asRecord(hook.config)?.secret;
 	return typeof secret === "string" && secret.length > 0;
-}
-
-/** Whether some recorded failure is one restore_waive would take from the agent, and isn't waived yet. */
-function skippable(chain: ChainRecord): boolean {
-	return Object.entries(chain.restoreFailures).some(([kind, list]) =>
-		list.some(
-			(f) => !(chain.waivedItems[kind] ?? []).some((w) => w.item === f.item) && waiveRefusal(chain, kind, f.item, "agent") === undefined
-		)
-	);
 }
 
 /** Whether the live repo at the chain's name is the one the chain recreated. */
@@ -5248,7 +5239,7 @@ export class ScrubService implements ScrubVerbs {
 			unproven: createUnprovenWindow(chain),
 			covered: { delete: covering("delete"), npmAck: covering("npm_ack") },
 			dispatch: this.dispatchEntries,
-			skippable: skippable(advance(chain)),
+			skippable: !waivableByPerson(advance(chain), "agent").next().done,
 			waived: actionsWaived(chain),
 			note: publicNote(at.identity)
 		});

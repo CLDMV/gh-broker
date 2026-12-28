@@ -23,9 +23,19 @@ import { shellQuote } from "../shell-quote.ts";
 import { errMessage } from "./narrow.ts";
 import { withoutTransfer, type OpenMove } from "./moves.ts";
 import { HALT_WAYS, haltsOf, resumeCommand, type ResumeWay } from "./phases.ts";
-import { recordStandIn, standIn } from "./reservations.ts";
+import { issuesInHolding, recordStandIn, retireWay, standIn } from "./reservations.ts";
+import { goneFromList } from "./reads.ts";
+import { sourcePlace, type ScrubGithub } from "./github.ts";
 // The service imports this file too: each of these is read inside a function only, never while the files load.
-import { ACCESS_KINDS, actionsSettings, advance, protectedEnvironments, waitingEnvironments } from "./service.ts";
+import {
+	ACCESS_KINDS,
+	actionsSettings,
+	advance,
+	protectedEnvironments,
+	repoPrivacy,
+	requireReadableKinds,
+	waitingEnvironments
+} from "./service.ts";
 import type { ChainRecord, HaltRecord, RestoreFailure } from "./types.ts";
 
 /** The one failure of an item that counts: the last from trying it, else its read failure. */
@@ -201,19 +211,84 @@ export function restartedRecreate(chain: ChainRecord): ChainRecord {
 	};
 }
 
-/** The restore items a person's waive takes as they stand: what failed, and a restored environment that waits. */
-export function waivableByPerson(chain: ChainRecord): { kind: string; item: string; onlyIfPrivate: boolean }[] {
+/** The restore items a waive by `by` takes as they stand: what failed, and for root a restored environment that waits.
+ * One at a time, so that a caller who needs only one reads no further item. */
+export function* waivableByPerson(
+	chain: ChainRecord,
+	by: "agent" | "root"
+): Generator<{ kind: string; item: string; onlyIfPrivate: boolean }> {
 	const tried = [
 		...Object.entries(chain.restoreFailures).flatMap(([kind, list]) => list.map((f) => ({ kind, item: f.item }))),
-		...(chain.restoreKinds.environments ?? []).map((item) => ({ kind: "environments", item }))
+		...(by === "root" ? (chain.restoreKinds.environments ?? []).map((item) => ({ kind: "environments", item })) : [])
 	];
-	return (
-		tried
-			.filter(({ kind, item }) => !(chain.waivedItems[kind] ?? []).some((w) => w.item === item))
-			.filter(({ kind, item }) => waiveRefusal(chain, kind, item, "root") === undefined)
-			// Until the repo is public such an item is only waiting: giving it up is for a repo that stays private.
-			.map(({ kind, item }) => ({ kind, item, onlyIfPrivate: waiveNeedsPrivacy(chain, kind, item) }))
-	);
+	for (const { kind, item } of tried) {
+		if ((chain.waivedItems[kind] ?? []).some((w) => w.item === item)) continue;
+		if (waiveRefusal(chain, kind, item, by) !== undefined) continue;
+		// Until the repo is public such an item is only waiting: giving it up is for a repo that stays private.
+		yield { kind, item, onlyIfPrivate: by === "root" && waiveNeedsPrivacy(chain, kind, item) };
+	}
+}
+
+/** Whether a waive was the word of a person, which alone gives up access control. */
+export const byPerson = (w: { by?: string | undefined }): boolean => w.by === "root";
+
+/** Waive's checks in their order: why `by` may not waive the item now, or undefined. Throws for a snapshot kind that
+ * can't be read, so that nothing is saved over it. */
+export async function waiveChecks(
+	chain: ChainRecord,
+	kind: string,
+	item: string,
+	by: "agent" | "root",
+	reads: {
+		identity: (fullName: string) => Promise<{ id: number; private?: boolean } | undefined>;
+		actionsEnabled: (fullName: string) => Promise<boolean>;
+	}
+): Promise<string | undefined> {
+	requireReadableKinds(chain);
+	const repo = waiveNeedsPrivacy(chain, kind, item) ? await repoPrivacy(chain, () => reads.identity(chain.oldName)) : undefined;
+	const why = waiveRefusal(chain, kind, item, by, repo);
+	if (why !== undefined) return why;
+	return kind === "actions" ? actionsOnRefusal(chain.oldName, () => reads.actionsEnabled(chain.oldName)) : undefined;
+}
+
+/** Throws unless the owner's list shows the recreated repo gone: GitHub answers 404 for a repo the token can't see
+ * too. */
+export async function requireOffOwnerList(
+	chain: ChainRecord,
+	id: number,
+	consequence: string,
+	reads: {
+		ownerListHas: (fullName: string, id: number, ownerType: ChainRecord["ownerType"]) => Promise<{ present: boolean; complete: boolean }>;
+	}
+): Promise<void> {
+	const listed = await reads.ownerListHas(chain.oldName, id, chain.ownerType);
+	if (!goneFromList(listed))
+		throw new Error(
+			`${chain.oldName} answers 404, but the recreated repo (id ${id}) ${listed.present ? "is still in the owner's repo list" : "could not be shown gone: the owner's repo list changed between two reads"} — ${consequence}`
+		);
+}
+
+/** Why a recreated repo that is gone isn't started over although nothing is recorded as moved back: an issue recorded
+ * in holding isn't shown to be there. A move back that got no answer may have taken it, and a halt or `resolve claim`
+ * drops the only note of that. */
+export async function heldRefusal(
+	chain: ChainRecord,
+	reads: {
+		holdingRepoId: () => Promise<number | undefined>;
+		issueNodeById: ScrubGithub["issueNodeById"];
+	}
+): Promise<string | undefined> {
+	let holdingId: Promise<number | undefined> | undefined;
+	const holding = () => (holdingId ??= reads.holdingRepoId());
+	const missing: number[] = [];
+	for (const [nodeId, m] of issuesInHolding(chain).filter(([key]) => !key.startsWith("pending:"))) {
+		const node = await reads.issueNodeById(nodeId);
+		const place = await sourcePlace(node, { oldId: chain.oldId, number: m.originalNumber }, holding);
+		if (place.at !== "holding") missing.push(m.originalNumber);
+	}
+	if (missing.length === 0) return undefined;
+	const issues = missing.map((n) => `#${n}`).join(" ");
+	return `${issues} is recorded in the holding repo and is not shown to be there, so it may have gone with the recreated repo, and nothing is started over${retireWay(chain)}`;
 }
 
 /** A detail of a halt that accepting its shift works with. */

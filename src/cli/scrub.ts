@@ -78,7 +78,6 @@ import {
 	sameChain,
 	inHolding
 } from "../scrub/reservations.ts";
-import { goneFromList } from "../scrub/reads.ts";
 import { couldBeFrom, sourcePlace, theTransferred, type ListedIssue, type ScrubGithub } from "../scrub/github.ts";
 import { secondOf } from "../scrub/narrow.ts";
 import { effectiveNow, markerHashOf, phaseStep, type ArchiveIdentity } from "../scrub/types.ts";
@@ -88,9 +87,10 @@ import { sessionView } from "../scrub/status.ts";
 import { registeredAgents, versionWarning, type Group } from "./agents.ts";
 import type { HoldingMarker } from "../core/verbs/scrub/holding-lock.ts";
 import { errMessage, errnoCode, errStatus, isChainArchive } from "../scrub/narrow.ts";
-import { actionsSwitch, advance, requireReadableKinds, settingsLeft, switchLeft, unsettledAccess, repoPrivacy } from "../scrub/service.ts";
+import { actionsSwitch, advance, settingsLeft, switchLeft, unsettledAccess } from "../scrub/service.ts";
 import {
-	actionsOnRefusal,
+	heldRefusal,
+	requireOffOwnerList,
 	restartRefusal,
 	staysUndone,
 	waived,
@@ -99,9 +99,8 @@ import {
 	type HaltDetail,
 	type LiftRefusal,
 	waivableByPerson,
-	waiveRefusal,
-	waiveWords,
-	waiveNeedsPrivacy
+	waiveChecks,
+	waiveWords
 } from "../scrub/settle.ts";
 import { HALT_WAYS, haltsOf, resumeCommand, type ResumeWay } from "../scrub/phases.ts";
 import {
@@ -377,8 +376,11 @@ async function resume(rest: string[], config: ConfigLayer, d: ScrubDeps): Promis
 	let gone: OpenMove[] = [];
 	let startOver = false;
 	if (afterSquat && chain.newId !== null && !there && why === undefined) {
-		await requireOffOwnerList(d, chain, chain.newId, "nothing is started over");
-		why = await heldRefusal(d, chain);
+		await requireOffOwnerList(chain, chain.newId, "nothing is started over", d);
+		why = await heldRefusal(chain, {
+			holdingRepoId: () => readFor("read the holding repo", () => d.holdingRepoId()),
+			issueNodeById: (id) => readFor(`read node ${id}`, () => d.issueNodeById(id))
+		});
 		// An issue on its way into it has to be in the holding repo still.
 		gone = openMoves(chain, Number.POSITIVE_INFINITY).filter((m) => m.to === "back");
 		if (gone.length > 0) {
@@ -901,17 +903,8 @@ async function repoToSearch(d: ScrubDeps, chain: ChainRecord): Promise<number | 
 	if (chain.newId === null) return undefined;
 	const there = await readFor(`read ${chain.oldName}`, () => d.identity(chain.oldName));
 	if (there?.id === chain.newId) return chain.newId;
-	await requireOffOwnerList(d, chain, chain.newId, "nothing was changed");
+	await requireOffOwnerList(chain, chain.newId, "nothing was changed", d);
 	return undefined;
-}
-
-/** GitHub answers 404 for a repo the token can't see too: the owner's list has to lack it as well. */
-async function requireOffOwnerList(d: ScrubDeps, chain: ChainRecord, id: number, consequence: string): Promise<void> {
-	const listed = await d.ownerListHas(chain.oldName, id, chain.ownerType);
-	if (!goneFromList(listed))
-		throw new Error(
-			`${chain.oldName} answers 404, but the recreated repo (id ${id}) ${listed.present ? "is still in the owner's repo list" : "could not be shown gone: the owner's repo list changed between two reads"} — ${consequence}`
-		);
 }
 
 /** `resolve --not-transferred`: the source node (the record's key) must still be the recorded issue of the old repo. */
@@ -925,23 +918,6 @@ async function proveNotTransferred(d: ScrubDeps, chain: ChainRecord, record: str
 		refuse(
 			`node ${record} is an issue in repo id ${place.node.repoDatabaseId}${place.at === "holding" ? " (the holding repo): it did move; resolve it with --adopted" : `, neither ${chain.oldName} (repo id ${chain.oldId}) nor holding`}`
 		);
-}
-
-/** Why a recreated repo that is gone isn't started over although nothing is recorded as moved back: an issue recorded
- * in holding isn't shown to be there. A move back that got no answer may have taken it, and a halt or `resolve claim`
- * drops the only note of that. */
-async function heldRefusal(d: ScrubDeps, chain: ChainRecord): Promise<string | undefined> {
-	let holdingId: Promise<number | undefined> | undefined;
-	const holding = () => (holdingId ??= readFor("read the holding repo", () => d.holdingRepoId()));
-	const missing: number[] = [];
-	for (const [nodeId, m] of issuesInHolding(chain).filter(([key]) => !key.startsWith("pending:"))) {
-		const node = await readFor(`read node ${nodeId}`, () => d.issueNodeById(nodeId));
-		const place = await sourcePlace(node, { oldId: chain.oldId, number: m.originalNumber }, holding);
-		if (place.at !== "holding") missing.push(m.originalNumber);
-	}
-	if (missing.length === 0) return undefined;
-	const issues = missing.map((n) => `#${n}`).join(" ");
-	return `${issues} is recorded in the holding repo and is not shown to be there, so it may have gone with the recreated repo, and nothing is started over${retireWay(chain)}`;
 }
 
 /** The pages root looks at before going on after a delete that never got an answer (none of them shows a request that is still waiting). */
@@ -1406,13 +1382,8 @@ export async function waive(rest: string[], config: ConfigLayer, d: ScrubDeps): 
 	const { chain } = read;
 	// A lock the broker took off is no restore item, and only root may leave it off.
 	if (kind === "lock") return waiveLock(config, d, read, chainName, item, reason);
-	// A snapshot kind that cannot be read stops the waive before anything is saved, as the agent's calls do.
-	requireReadableKinds(chain);
-	const repo = waiveNeedsPrivacy(chain, kind, item) ? await repoPrivacy(chain, () => d.identity(chain.oldName)) : undefined;
-	const why = waiveRefusal(chain, kind, item, "root", repo);
+	const why = await waiveChecks(chain, kind, item, "root", d);
 	if (why !== undefined) throw new Error(why);
-	const on = kind === "actions" ? await actionsOnRefusal(chain.oldName, () => d.actionsEnabled(chain.oldName)) : undefined;
-	if (on !== undefined) throw new Error(on);
 	const next = waived(chain, kind, item, reason, "root");
 	const phase = next.phase;
 	const undone = staysUndone(chain, kind, item);
@@ -2010,7 +1981,7 @@ async function handOverCommand(rest: string[], config: ConfigLayer, d: ScrubDeps
 
 /** Root's waive, as typed, for each restore item it takes as it stands. */
 function waivableNow(chain: ChainRecord): string[] {
-	return waivableByPerson(chain).map(({ kind, item, onlyIfPrivate }) => {
+	return [...waivableByPerson(chain, "root")].map(({ kind, item, onlyIfPrivate }) => {
 		const when = onlyIfPrivate ? "only if the repo is to stay private: " : "";
 		return `${when}${waiveWords(chain, kind, item, "--reason <text>")}`;
 	});

@@ -22,7 +22,7 @@ import { rootRecords, sessionIsLive, sessionLiveUntil } from "./reservations.ts"
 import { standing } from "./search.ts";
 // The service imports this file too: every one of these is a function, used only when called.
 import { requireReadableKinds, restoreCompleteOf } from "./service.ts";
-import { givenUpForPrivate } from "./settle.ts";
+import { byPerson, givenUpForPrivate } from "./settle.ts";
 import type { BatchGrantItem, ChainRecord, HaltRecord, ScrubState } from "./types.ts";
 
 /** A chain's report of what its search says, where it has a list. */
@@ -34,7 +34,7 @@ const searchShown = (chain: ChainRecord): { search?: ReturnType<typeof standing>
 
 /** The environment items root gave up because the repo stays private, for `session_status`. */
 export function givenUpItems(chain: ChainRecord): string[] {
-	const waived = (chain.waivedItems.environments ?? []).filter((w) => w.by === "root").map((w) => w.item);
+	const waived = (chain.waivedItems.environments ?? []).filter(byPerson).map((w) => w.item);
 	try {
 		return waived.filter((item) => givenUpForPrivate(chain, item));
 	} catch {
