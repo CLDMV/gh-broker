@@ -22,6 +22,7 @@ import { describe, it, expect, vi, afterAll } from "vitest";
 import { readFileSync, renameSync } from "node:fs";
 import { join } from "node:path";
 import { scrubCommand, writeScrubFile } from "../src/cli/scrub.ts";
+import { openMoves } from "../src/scrub/moves.ts";
 import { readScrubFile } from "../src/scrub/store.ts";
 import type { ChainRecord, ScrubState } from "../src/scrub/types.ts";
 import { T0, chain, cleanRestoreDirs, iso, restoreHarness, scrubFixture } from "./helpers/scrub-restore-harness.mts";
@@ -123,6 +124,33 @@ const boom = (message: string) => async (): Promise<never> => {
 };
 const where = (repoDatabaseId: number) => async (id: string) => ({ nodeId: id, number: 5, repoDatabaseId });
 
+describe("resolve --adopted --reason, where the issue kept its id", () => {
+	it("drops the entry of the move out, so no later call sends the issue back", async () => {
+		const left = moving({ "pending:node-9": inHolding(4) }, { transfers: { "node-9": AT } });
+		const node = async (id: string) => ({ nodeId: id, number: 5, repoDatabaseId: HOLDING_ID });
+		const t = setup({ chain: left, node, holdingAt: async () => [listed("node-9")] });
+		await expect(t.command("resolve", REPO, "node-9", "--adopted", "node-9", "--reason", "seen in holding")).resolves.toBe(0);
+		expect(Object.keys(t.stored().transfers ?? {})).toEqual([]);
+		expect(openMoves(t.stored(), Number.POSITIVE_INFINITY)).toEqual([]);
+
+		const { movedOut, transfers } = t.stored();
+		const session = {
+			openedAt: AT,
+			expiresAt: iso(T0 + 10 * 86_400_000),
+			declared: { transfersOut: 5 },
+			remaining: { transfersOut: 3 },
+			globalShare: 500
+		};
+		const h = harness({
+			chains: [chainFixture({ phase: "snapshotted", sessions: [session], movedOut, ...(transfers ? { transfers } : {}) })]
+		});
+		vi.mocked(h.github.issueNodeById).mockResolvedValue({ nodeId: "node-9", number: 5, repoDatabaseId: 2 });
+		const call = { action: "issue_transfer_out", session: "sess-1", scrubToken: "tok-1" };
+		await expect(h.call(call)).resolves.toMatchObject({ transferred: 0, phase: "moved-out" });
+		expect(h.github.transferNode).not.toHaveBeenCalled();
+	});
+});
+
 describe("resolve --gone", () => {
 	it("removes an issue that is found nowhere and keeps root's reason", async () => {
 		const repoAt = vi.fn(async () => []);
@@ -213,12 +241,22 @@ describe("resolve --gone", () => {
 		expect(result.summary.join("\n")).toMatch(/#4 written off as lost: "not found" \(not checked: .*node node-99/s);
 	});
 
-	it.each<[string, "transfer-back" | "rebuild", ChainRecord["movedOut"][string]]>([
-		["a transfer back", "transfer-back", inHolding(4)],
-		["a rebuild", "rebuild", { ...inHolding(4), resolution: "rebuilt-pending" }]
-	])("is refused while %s holds a claim on the number without an answer", async (_name, intent, record) => {
-		const t = setup({ chain: created({ "node-1": record }, { claim: { number: 4, intent, at: AT }, nextNumber: 4 }) });
+	it("is refused while a rebuild holds a claim on the number without an answer", async () => {
+		const record = { ...inHolding(4), resolution: "rebuilt-pending" as const };
+		const claim = { number: 4, intent: "rebuild" as const, at: AT };
+		const t = setup({ chain: created({ "node-1": record }, { claim, nextNumber: 4 }) });
 		await expect(t.gone()).rejects.toThrow(/claimed.*no answer.*run this again after 2026-\S+/);
+		t.unchanged();
+	});
+
+	// An earlier version saved the claim alone, with no entry for the move. No time closes it.
+	it.each<[string, string]>([
+		["a transfer back just claimed its number", AT],
+		["a transfer back claimed its number long ago", iso(T0 - 11 * 60_000)]
+	])("is refused where %s and got no answer", async (_name, at) => {
+		const claim = { number: 4, intent: "transfer-back" as const, at };
+		const t = setup({ chain: created({ "node-1": inHolding(4) }, { claim, nextNumber: 4 }) });
+		await expect(t.gone()).rejects.toThrow(/issue #4 is being moved.*can still arrive.*retire the chain/);
 		t.unchanged();
 	});
 
