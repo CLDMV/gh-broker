@@ -31,7 +31,7 @@ Whoever wants the holding lock is checked against both records, and every refusa
 
 The state file decides who holds the lock, and `SCRUB-LOCK.json` in the holding repo is a copy of it, kept by one step in the broker. After every action that changes the state, and from a timer that ticks every minute, the broker reads the marker and compares it with what the state wants: the lock's scrub id and token hash, the lock's `acquiredAt` and one `{repo, phase, id}` entry per chain, in the state's order. A missing marker is created, a different one of ours is replaced through its sha (keeping the `user` the marker has), and a marker of ours that no scrub holds any more is deleted once every chain it names is finished or aborted in the state and holding has no issues. A marker of another broker's scrub is never touched. The timer only calls GitHub when the state moved, the last run failed and its wait is over, a lock is held and the last check is 15 minutes old, or 15 minutes have passed since a write. A 409, 422, 404, 5xx or timeout is retried once with a fresh read; after a 401, 403 or 429 the broker waits, and every failed run doubles the wait up to 60 minutes. While the marker is behind, `session_status` and `lock_release` answer with `marker: { state: "behind", why }`; `state: "other"` means another broker's marker stands. In that case `issue_transfer_out` and `holding_labels` are refused before any budget is spent, while moving issues back and abort still work. `scrub import` of a copy that holds the lock says that the marker will now follow that copy. Two cases aren't covered: a broker whose marker create timed out may start moving issues before that create lands on GitHub, so a second broker can see no marker for a moment; and two brokers that run on the same copy of a state file can't be told apart by the marker. Each write of the marker, and each switch of Actions back off after a switch on's result was never saved, has its own row in the audit log (`marker_write`, `marker_delete`, `actions_off`), with the repo, the scrub, the chains and how it ended.
 
-Packages are read over REST with a token of their own, see "The packages token". The types read are container, docker, npm, NuGet and RubyGems; a package counts when the list names this repository as its own, and packages are compared by id and version count. Maven and Gradle aren't read and are recorded as not read, apart from the count. Whatever can't be read makes the packages count unknown, never 0: no token, a fine-grained token, any scope but `read:packages`, an account that isn't an active owner of the organization (or isn't the personal account itself), a token not authorized for SSO or one that can't be read, a repository that has moved to another owner, a failed or incomplete list, or a package the list gives without a repository. The reserve shows unknown packages as not yet read and refuses.
+Packages are read over REST with the owner's image upload token, see "The packages token". All six types are read: container, docker, Maven (Gradle too), npm, NuGet and RubyGems. A package counts when GitHub names this repository as its own; one without a repository isn't linked. GitHub's list can leave an image out, so a list proves that there is a package, never that there is none. That is why packages are also looked up by name, and why every approval says which names were tried and what can't be ruled out. The lists are read once more right before the delete; an image that only its name would show, published after the approval, can be missed. Whatever can't be read makes the packages unknown, never 0, and the reserve refuses before it asks for a code. An approval names every package. A batch that would get too long to read is refused and has to be split.
 
 The snapshot reads every list the same way, so a short or malformed answer fails the snapshot instead of being recorded. Labels, milestones, webhooks, collaborators, teams, custom properties, variables, environments, branch policies, issues, and the organization's secret, variable and selected-repository lists each need a key (or a bare list), a named entry and, where GitHub sends one, a matching total. Variables are served 30 a page, so a repo with more is walked to the end. A snapshot is refused, with the route and the reason, when any of these fails, when an organization secret or variable has no usable `visibility`, when the repo reports neither an `Organization` nor a `User` owner, when a variable has no value, or when a pinned issue has no number. A milestone needs both its number and its title. An open that hits this fails with its code spent. A single open is repeated with a new reserve, which reads the snapshot again. A batch open's draw that fails after its chain is written has no way out from the agent's side yet: only root can end that chain, with `sudo gh-broker scrub retire <repo>`. A refusal that names one of the repo's own settings (an environment's protection, say) comes back on every open until that setting is fixed on the repo, so fix it first.
 
@@ -86,12 +86,14 @@ Add a `scrub` block to the broker's `config.json`. (`config.example.json` is pla
 	"agents": ["your-agent"],
 	// REQUIRED. A dedicated fine-grained PAT, stored like every other credential (a
 	// "cred:" reference into the secrets backend). The scrub's GitHub calls run on this
-	// PAT and no other — its powers stay off the PAT the other tools use.
+	// PAT, except reading packages, which GitHub doesn't allow with it. Its powers stay off the
+	// PAT the other tools use.
 	"credential": "cred:example-org-scrub-pat",
 	// REQUIRED. A SECOND TOTP seed, separate from the main one, for the scrub's
 	// single-use codes. Generate it with `sudo gh-broker otp setup --scrub`.
 	"otpSeed": "cred:example-org-scrub-otp-seed",
-	// Optional. A token of its own for reading packages; see "The packages token" below.
+	// Optional, normally left out: a token of its own for reading packages. Without it scrub
+	// uses the owner's image upload token; see "The packages token" below.
 	"packages": { "credential": "cred:example-org-scrub-packages" },
 	// The private repository issues are transferred into while the original is deleted.
 	"holdingRepo": "example-org/example-holding",
@@ -134,7 +136,7 @@ Add a `scrub` block to the broker's `config.json`. (`config.example.json` is pla
 }
 ```
 
-Config validation refuses an empty `agents` list, a missing `credential` or `otpSeed`, a `dispatch` entry without an input allowlist, and an `otp` key inside the scrub tool's rule in `tools` (the scrub codes are gated by the SCRUB seed configured here, not by the tool rule's otp settings). With no `scrub` block the broker simply doesn't expose the tool.
+Config validation refuses a key it doesn't know, an empty `agents` list, a missing `credential` or `otpSeed`, a `dispatch` entry without an input allowlist, and an `otp` key inside the scrub tool's rule in `tools` (the scrub codes are gated by the SCRUB seed configured here, not by the tool rule's otp settings). With no `scrub` block the broker simply doesn't expose the tool.
 
 ### The scrub PAT's permissions
 
@@ -171,13 +173,12 @@ Create the PAT as a fine-grained PAT with **All repositories** access, and give 
 
 ### The packages token
 
-`scrub.packages.credential` names a second token, only for reading packages. The key can be left out; scrub then starts, and every reserve that reads what a repository holds is refused because the packages are unknown. The broker uses the token for `GET /user` and the two package lists, and for nothing else.
+GitHub's packages API takes no fine-grained token: "[you must authenticate using a personal access token (classic)](https://docs.github.com/en/rest/packages/packages)". Scrub therefore reads packages with the classic token the broker already stores for image uploads, `ghcr.owners.<owner>.credential`. There is nothing to add to the `scrub` block. To use another classic token, name it in `scrub.packages.credential`: scrub then reads packages with that one only, for every owner. Its name must not be used by any other `cred:` key.
 
-- It is a **classic** personal access token, because GitHub's packages REST API takes no other kind: "[you must authenticate using a personal access token (classic)](https://docs.github.com/en/rest/packages/packages)".
-- Give it **only `read:packages`**. It never needs `repo`.
-- An organization owner creates it; for a personal account, its owner does. Give it an expiry date, and authorize it for SSO where the organization uses that.
-- It can't be limited to one repository or one owner: it can read every package its account can, in every organization that account belongs to.
-- The name must not be used by any other `cred:` key in the config. `sudo gh-broker install` asks for it at a hidden prompt, and it can be skipped.
+- Scrub only reads with it: who the token belongs to, the owner's package lists, and single packages by name. Its client refuses every other request.
+- The token has to belong to an owner of the organization, or to the personal account itself, and be authorized for SSO where the organization uses that. It needs `write:packages` or `read:packages`. Other scopes don't stop scrub, and it doesn't use them. A token made only for this needs `read:packages` and nothing else.
+- It can read every package its account can, in every organization that account belongs to.
+- Without a token for the owner, or without the stored one, or when GitHub refuses it the list, an open and a delete are refused and nothing is deleted. [Setting it up](../deploy/README.md#ghcr-pushes-one-classic-pat-org-packages).
 
 ### Turn on issue deletion
 

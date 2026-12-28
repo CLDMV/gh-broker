@@ -140,8 +140,8 @@ async function main(): Promise<void> {
 				config,
 				secrets,
 				async (fullName) => {
-					// The id seam's daemon implementation: a GET through the scrub credential (the only
-					// credential kind the scrub calls use).
+					// The id seam's daemon implementation: a GET through the scrub credential (every scrub
+					// call uses it, except the packages reads).
 					const octokit = scrubOctokit(scrubBlock);
 					return (await repoIdentity(octokit, fullName, { signal: AbortSignal.timeout(idTimeoutMs) }))?.id;
 				},

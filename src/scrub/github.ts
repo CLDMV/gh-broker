@@ -468,7 +468,7 @@ export interface ScrubGithub {
 /** A caller that stops waiting aborts the requests made under its signal (#482). */
 export const givenUp = new AsyncLocalStorage<AbortSignal>();
 
-/** The daemon's implementation: every call gets a fresh Octokit over the scrub credential,
+/** The daemon's implementation: every call but the packages reads gets a fresh Octokit over the scrub credential,
  * each request bounded by `timeoutMs` and each operation by {@link OPERATION_LIMIT_MS}. */
 export function scrubGithub(
 	source: () => Octokit,

@@ -18,7 +18,8 @@
  *
  * GHCR is a separate credential and a separate policy from the GitHub API routing in
  * `config.owners`: the registry does not accept fine-grained PATs, so it needs a classic
- * PAT with `write:packages`, and that token must only ever reach `ghcr.io`. Keeping it in
+ * PAT with `write:packages`. Two clients use that token: the upload client sends it to `ghcr.io` only, and scrub's
+ * packages reader (src/scrub/packages.ts) sends it to GitHub's API, only to read packages. Keeping it in
  * its own block (rather than a third ref on `owners.<o>`) keeps the existing owner
  * credentials untouched and lets the installer treat the whole block as operator data, set with
  * `--ghcr-*` flags or a `--config` file (see src/cli/config-merge.ts).
@@ -42,7 +43,7 @@ import { isAbsolute, normalize } from "node:path";
 export interface GhcrOwnerConfig {
 	/** GitHub login the classic PAT belongs to; sent as the Basic-auth user to ghcr.io/token. */
 	username: string;
-	/** "cred:<name>" ref for the classic PAT (write:packages). */
+	/** "cred:<name>" ref for the classic PAT (write:packages). Scrub reads the owner's packages with it too. */
 	credential: string;
 	/** Image names under ghcr.io/<owner>/ that may be pushed or listed. `*` matches within one path segment. */
 	images: string[];

@@ -208,7 +208,7 @@ these flags). An upgrade run with none of them keeps the deployed owners and ghc
                           credential holding the App private key (default gh-app-key)
   --secrets-path <path>   secrets file location for --secrets-provider file
   --npm-registry <url>    npm registry for npm_scaffold (https; with --npm)
-  --ghcr-owner <org>      enable GHCR pushes for <org>; its classic PAT is cred:<org>-packages
+  --ghcr-owner <org>      enable GHCR pushes for <org>; its classic PAT is cred:<org>-packages (scrub reads packages with it)
   --ghcr-username <login> GitHub login that owns that PAT (needs --ghcr-owner)
   --ghcr-image <glob>     image name or glob the owner may push, e.g. app or app-* (repeatable)
   --ghcr-drop-dir <path>  directory archives are read from (default /srv/gh-broker/ghcr-drop)

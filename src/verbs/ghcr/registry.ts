@@ -18,7 +18,7 @@
  * docker socket, no skopeo).
  *
  * Credential handling:
- *  - The classic PAT is used for exactly one request: the Basic-auth exchange at
+ *  - This client uses the classic PAT for exactly one request: the Basic-auth exchange at
  *    `<base>/token` for a short-lived registry token scoped to one repository.
  *  - The registry token goes only to `<base>` itself. Every URL the registry hands back
  *    (upload `Location`, pagination `Link`) is resolved and refused unless its origin is
