@@ -267,6 +267,18 @@ describe("issue_transfer_back refused and not refunded", () => {
 	});
 });
 
+describe("the last privacy look before a second request", () => {
+	it("stops it where the recreated repo turned public after the first", async () => {
+		const h = rig(walkChain({ deleteSent: undefined, deleteCleared: undefined }));
+		fn(h.github.transferNode).mockImplementation(async () => {
+			fn(h.github.identity).mockResolvedValue({ id: 42, fullName: NAME, private: false });
+			throw await noAnswer();
+		});
+		await expect(back(h)).rejects.toThrow(/It was not sent again: .*doesn't read as private/);
+		expect(fn(h.github.transferNode)).toHaveBeenCalledTimes(1);
+	});
+});
+
 describe("a transfer back that was never sent", () => {
 	it("says that the transfer's entry could not be taken back", async () => {
 		const h = rig(walkChain());
