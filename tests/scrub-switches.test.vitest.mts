@@ -164,6 +164,12 @@ describe("the question", () => {
 		const names = NAMES.filter((name) => name !== "marketplace");
 		expect(answer.detail.ask).toBe(`The owner wasn't asked about 10 settings. ${WAITED}\n\n${question(names)}`);
 	});
+
+	it("leaves out reported content for a repo of a user account", async () => {
+		const answer = await reserve(world({ ownerType: "User" }));
+		const names = NAMES.filter((name) => name !== "reports");
+		expect(answer.detail.ask).toBe(`The owner wasn't asked about 10 settings. ${WAITED}\n\n${question(names)}`);
+	});
 });
 
 describe("the approval", () => {
@@ -211,6 +217,23 @@ describe("the approval", () => {
 		expect(block(answer)).toContain('  Archive Program: "off"');
 		const outside = answer.summary.filter((line) => !block(answer).includes(line)).join("\n");
 		expect(outside).not.toContain("Archive Program");
+	});
+
+	it("prints and saves an answer about what a private repo isn't asked", async () => {
+		const h = world({ private: true });
+		const answer = await reserve(h, { unused: ["archive"], unsure: ["reports"] });
+		expect(block(answer)).toEqual([
+			HEADING,
+			`${EVERY} ${labels(["archive"])}`,
+			"Not sure. Look now, or this may be lost:",
+			place("reports"),
+			unaskedLine(NAMES.filter((name) => name !== "archive" && name !== "reports")),
+			CLOSING
+		]);
+		await open(h);
+		const at = expect.any(String);
+		expect(chainOf(h)!.switches).toEqual({ used: {}, here: [], unsure: ["reports"], unused: { archive: at } });
+		expect(owners(h)).toEqual({ "5": { archive: { at, version: 1 } } });
 	});
 
 	it("leaves what is as in a new repo out of manual.md", async () => {
