@@ -408,6 +408,10 @@ export function isLimit403(err: unknown): boolean {
 /** Why a read failed. `until` is when a limit ends, in milliseconds. */
 export type Unread = { why: "limit" | "token" | "forbidden" | "missing" | "noanswer"; until?: number };
 
+/** Whether a value stands for a failed read. A value's own `unread` field, as a destruction set's reasons, is not that. */
+export const isUnread = (value: unknown): value is { unread: Unread } =>
+	isRecord(value) && isRecord(value.unread) && typeof value.unread.why === "string";
+
 export function whyUnread(err: unknown): Unread {
 	const status = errStatus(err);
 	const list: unknown[] = isRecord(err) && Array.isArray(err.graphqlErrors) ? err.graphqlErrors : [];

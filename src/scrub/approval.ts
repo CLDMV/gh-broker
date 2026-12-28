@@ -1,6 +1,6 @@
 /** Whether what an approval was given for is still so, and the chain its code leaves. Nothing here reads, saves or voids. */
 
-import type { Unread } from "../core/verbs/scrub/rest.ts";
+import { isUnread, type Unread } from "../core/verbs/scrub/rest.ts";
 import type { RepoIdentity } from "../core/verbs/scrub/repo-id.ts";
 import { grownFields, packagesLeftOut, withSnapshot } from "./reservations.ts";
 import { iso } from "./narrow.ts";
@@ -48,9 +48,10 @@ export type Missing = { fact: keyof Facts; names: string[]; why?: Unread };
 export type Change = { fact: keyof Facts; names: string[] };
 export type Still = { is: "same" } | { is: "changed"; changes: Change[]; unread: Missing[] } | { is: "unread"; unread: Missing[] };
 
-type Now<K extends keyof Facts> = { [P in K]: Facts[P] | { unread: Unread } };
+/** The names of what changed, empty when nothing was seen to. */
+export const changedNames = (still: Still): string[] => (still.is === "changed" ? still.changes.flatMap((c) => c.names) : []);
 
-const isUnread = (value: unknown): value is { unread: Unread } => typeof value === "object" && value !== null && "unread" in value;
+type Now<K extends keyof Facts> = { [P in K]: Facts[P] | { unread: Unread } };
 
 /** Compares the facts the caller has read with the approved ones. A change that was seen wins over an unknown field. */
 export function stillApproved<K extends keyof Facts>(approved: Approved, now: Now<K>): Still {
@@ -75,9 +76,10 @@ export function stillApproved<K extends keyof Facts>(approved: Approved, now: No
 	if (set && "set" in read) {
 		const live = read.set;
 		if (live === undefined || isUnread(live)) add("set", [], ["set"], live?.unread);
-		else if (approved.kind !== "npm_ack" || "provenance" in approved.facts) {
+		else {
 			const { grew, unknown } = grownFields(set, live);
-			add("set", grew, set.stops && !live.stops ? [...unknown, "stops"] : unknown);
+			// Stops that couldn't be read count for an open and a delete only: an ack is recorded without them.
+			add("set", grew, approved.kind !== "npm_ack" && set.stops && !live.stops ? [...unknown, "stops"] : unknown);
 		}
 	}
 	if (provenance && "provenance" in read) {

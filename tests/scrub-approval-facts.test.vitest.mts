@@ -54,6 +54,21 @@ describe("stillApproved", () => {
 		expect(stillApproved(approvedOf(reservation({ kind: "delete", destructionSet: noStops })), { set: tagged })).toEqual({ is: "same" });
 	});
 
+	it("an ack compares the tags it read, and needs none", () => {
+		const ack = approvedOf(reservation({ kind: "npm_ack", packages: ["a"] }));
+		expect(stillApproved(ack, { set: noStops })).toEqual({ is: "same" });
+		expect(stillApproved(ack, { set: tagged })).toMatchObject({ is: "changed", changes: [{ names: ["stops"] }] });
+	});
+
+	it("a set that names fields it couldn't read is still compared", () => {
+		const live = set({ forks: null, releases: 2, unread: { forks: "hit the walk cap" } });
+		expect(stillApproved(open, { set: live })).toMatchObject({
+			is: "changed",
+			changes: [{ names: ["releases"] }],
+			unread: [{ names: ["forks"] }]
+		});
+	});
+
 	it("an unread fact is never the same", () => {
 		expect(stillApproved(open, { set: { unread: { why: "limit" } } })).toEqual({
 			is: "unread",

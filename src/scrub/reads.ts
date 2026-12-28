@@ -96,6 +96,9 @@ export async function ownerList(gh: OwnerReads, repo: Omit<RepoAt, "name">): Pro
 /** Whether a list shows the repo gone: it lacks the id, and it is complete. */
 export const goneFromList = (listed: { present: boolean; complete: boolean }): boolean => listed.complete && !listed.present;
 
+/** Whether a list shows the repo there: it has the id, and it is complete. */
+export const shownByList = (listed: { present: boolean; complete: boolean }): boolean => listed.complete && listed.present;
+
 /** The caller's own read of the name: `free` when GitHub answered 404, `notread` when nobody asked. */
 export type Named = { name: "read"; identity: RepoIdentity } | { name: "free" } | { name: "notread" };
 
@@ -106,7 +109,10 @@ export type Where = { list?: Listed } & (
 	| { is: "unread"; why: "failed" | "changed" | "toomany"; unread?: Unread; text?: string }
 );
 
-/** Where the repo with this id is. The list is asked only when the name isn't known to have the id. */
+/** Where the repo with this id is. The list is asked only when the name isn't known to have the id, so it always is
+ * when the caller read no identity. */
+export function whereIs(gh: OwnerReads, repo: RepoAt, named: Exclude<Named, { name: "read" }>): Promise<Where & { list: Listed }>;
+export function whereIs(gh: OwnerReads, repo: RepoAt, named: Named): Promise<Where>;
 export async function whereIs(gh: OwnerReads, repo: RepoAt, named: Named): Promise<Where> {
 	const at = (name: string | undefined): Where =>
 		name?.toLowerCase() === repo.name.toLowerCase() ? { is: "here" } : { is: "renamed", ...(name === undefined ? {} : { name }) };

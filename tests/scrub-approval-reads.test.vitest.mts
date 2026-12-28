@@ -17,11 +17,13 @@
 
 import { afterAll, describe, expect, it, vi } from "vitest";
 import { ScrubRefusal } from "../src/scrub/service.ts";
-import { cleanHarnessDirs, chainFixture, harness } from "./scrub-batch-harness.mjs";
+import { cleanHarnessDirs, chainFixture, harness, READ_SET } from "./scrub-batch-harness.mjs";
+import { writeScrubFile } from "../src/cli/scrub.ts";
 
 afterAll(() => cleanHarnessDirs());
 
 const ARGS = { session: "sess-1", scrubToken: "tok-1" };
+const OWNER = { uid: process.getuid?.() ?? 0, gid: process.getgid?.() ?? 0 };
 type Kind = "open" | "delete" | "npm_ack" | "batch";
 const calls = (mock: unknown) => (mock as ReturnType<typeof vi.fn>).mock.calls.length;
 const READS = ["identity", "destructionSet", "npmProvenance", "allIssues", "holdingIssues", "maxIssueNumber", "ownerRepoList"] as const;
@@ -35,6 +37,11 @@ async function reserved(kind: Kind) {
 		npm_ack: { owner: "example-org", repo: "repo", packages: ["@example/pkg"] },
 		batch: { step: "delete", scrubId: "scrub-1", items: [{ owner: "example-org", repo: "repo" }] }
 	};
+	if (kind === "open") {
+		// No lock held yet, so the open reads the holding repo too.
+		const state = h.readState();
+		writeScrubFile(h.statePath, { ...state, scrubs: { "scrub-1": { ...state.scrubs["scrub-1"]!, holdingLock: null } } }, OWNER);
+	}
 	await h.call({ action: "reserve", kind, ...ARGS, ...args[kind] });
 	const action = { open: "session_open", delete: "repo_delete", npm_ack: "npm_ack", batch: "batch_approve" }[kind];
 	for (const name of READS) vi.mocked(h.github[name]).mockClear();
@@ -82,6 +89,15 @@ describe("an approval's reads", () => {
 		vi.mocked(kind === "npm_ack" ? h.github.npmProvenance : h.github.destructionSet).mockRejectedValue(refusal);
 		await expect(consume()).rejects.toThrow(words);
 		expect(h.readState().reservation).toBeNull();
+	});
+});
+
+describe("an ack on its own", () => {
+	it("is recorded when only the stops couldn't be read", async () => {
+		const { h, consume } = await reserved("npm_ack");
+		vi.mocked(h.github.destructionSet).mockResolvedValue(READ_SET({ stops: undefined, gap: "no object format" }) as never);
+		await consume();
+		expect(h.readState().scrubs["scrub-1"]!.chains[0]!.npmAck).not.toBeNull();
 	});
 });
 

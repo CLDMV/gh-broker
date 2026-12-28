@@ -27,5 +27,8 @@ describe("differences", () => {
 		const found = differences<Side>({ a: 1, b: null, c: 1, d: { unread } }, { a: 1, b: 2, d: 1 }, rows);
 		expect(found).toEqual({ changed: ["b"], unread: [{ name: "c" }, { name: "d", why: unread }] });
 		expect(differences<Side>({}, { a: 1 }, rows.slice(0, 1))).toEqual({ changed: [], unread: [{ name: "a" }] });
+		// A value with its own `unread` field is a value, not a failed read.
+		const own = { unread: { forks: "hit the walk cap" } };
+		expect(differences<Side>({ a: own }, { a: 1 }, rows.slice(0, 1))).toEqual({ changed: ["a"], unread: [] });
 	});
 });
