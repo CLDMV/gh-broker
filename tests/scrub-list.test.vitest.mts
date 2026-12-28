@@ -656,8 +656,10 @@ it("N: at the open a deploy key gets its line in manual.md", async () => {
 
 describe("manual.md has each line once", () => {
 	const PROD = { name: "prod", detail: { protection_rules: [{ type: "wait_timer", wait_timer: 5 }] }, variables: { variables: [] } };
-	const hook = (id: number, url = "https://example.com/hook") => ({ id, config: { url, secret: "********" } });
-	const unaddressed = { id: 3, config: {} };
+	// GitHub gives every webhook its own address in the API, and a retake pairs them by it.
+	const own = (id: number) => `https://api.github.com/repos/${REPO}/hooks/${id}`;
+	const hook = (id: number) => ({ id, url: own(id), config: { url: "https://example.com/hook", secret: "********" } });
+	const unaddressed = { id: 3, url: own(3), config: {} };
 	const kinds = (webhooks: unknown[]) => ({
 		meta: { private: false },
 		collaborators: [{ login: "octo-example", role_name: "deployer" }],
