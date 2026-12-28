@@ -854,7 +854,7 @@ async function couldBeElsewhere(
 	if (repoId === undefined) return found;
 	let there: ListedIssue[] = [];
 	try {
-		there = await d.repoIssuesAt(chain.oldName, repoId, createdAt);
+		there = await d.issuesAt(chain.oldName, repoId, createdAt);
 	} catch (err) {
 		const unconfirmed = chain.delete.attempted !== null && chain.delete.confirmed === null;
 		refuse(
@@ -1499,8 +1499,6 @@ export interface ScrubDeps {
 	issuesAt: ScrubGithub["issuesAt"];
 	issueAt: ScrubGithub["issueAt"];
 	holdingIssuesAt: (holdingId: number, createdAt: string) => Promise<ListedIssue[]>;
-	/** The issues of `fullName`, repo id `repoId`, created in that second. */
-	repoIssuesAt: (fullName: string, repoId: number, createdAt: string) => Promise<ListedIssue[]>;
 	/** Whether Actions is on for the repo — waive asks before it waives `actions`. */
 	actionsEnabled: (fullName: string) => Promise<boolean>;
 }
