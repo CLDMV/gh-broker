@@ -25,7 +25,7 @@
 export type ChainPhase =
 	"open" | "snapshotted" | "moved-out" | "deleted" | "created" | "walked" | "restored" | "actions-on" | "finished" | "aborted";
 
-/** The phase values the store accepts — an unknown one rejects the file. */
+/** The phase values the store accepts — an unknown one rejects the file. Kept in the order of the steps. */
 const CHAIN_PHASES: ReadonlySet<string> = new Set<string>([
 	"open",
 	"snapshotted",
@@ -38,6 +38,9 @@ const CHAIN_PHASES: ReadonlySet<string> = new Set<string>([
 	"finished",
 	"aborted"
 ]);
+
+/** A phase's place in the order of the steps. */
+export const phaseStep = (phase: ChainPhase): number => [...CHAIN_PHASES].indexOf(phase);
 
 /** Where a transferred-out issue sits (design #291 §3a's moved-out map). */
 export type MovedOutResolution = "in-holding" | "transferred-back" | "rebuilt-pending" | "rebuilt" | "returned";
