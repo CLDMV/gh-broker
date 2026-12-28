@@ -163,6 +163,17 @@ describe.each(["open", "delete"] as const)("a draw of %s: the order of the check
 		expect(item(h).reason).toBe("a package isn't in the approval");
 		if (step === "delete") expect(chain(h).halt).toBeNull();
 	});
+
+	it("49: a new package beside another field that couldn't be read drops the item without a halt", async () => {
+		const { h, draw } = await drawing(step, set([pkg(1)]));
+		const unread = { releases: "got no answer reading the releases" };
+		read(h).mockResolvedValue(set([pkg(1), pkg(2)], { releases: null, unread }));
+		await expect(draw()).rejects.toThrow(/npm package pkg-2 isn't in the approval\. The item is dropped; the rest/);
+		expect(item(h).status).toBe("dropped");
+		expect(item(h).reason).toBe("a package isn't in the approval");
+		expect(h.github.repoDelete).not.toHaveBeenCalled();
+		if (step === "delete") expect(chain(h).halt).toBeNull();
+	});
 });
 
 describe.each(["single", "draw"] as const)("%s: the last look at the packages, before the delete (#390)", (mode) => {
