@@ -342,10 +342,8 @@ async function branchRules(at: At, reads: SettingReads): Promise<Row[]> {
 	});
 	const rules: Row[] = [];
 	for (const node of listed) {
-		const rule = pick(node, RULE);
-		// null says there is none.
-		for (const field of ["requiredApprovingReviewCount", "requiredDeploymentEnvironments", "requiredStatusChecks"])
-			rule[field] = node[field] ?? null;
+		pick(node, RULE);
+		const { id: _, ...rule } = node;
 		const ask = async (cursors: Row) => gqlObject((await reads.query(EXCEPTED_QUERY, { id: node.id, ...cursors })).node, "node");
 		const first = await ask({});
 		for (const [list, cursor] of Object.entries(EXCEPTED)) {

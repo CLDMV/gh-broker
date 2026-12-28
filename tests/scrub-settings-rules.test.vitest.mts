@@ -201,6 +201,12 @@ describe("branch protection", () => {
 		await expect(entry.read(AT, protection(PRIVATE, []).reads)).rejects.toHaveProperty("answer.unread.why", "unsure");
 	});
 
+	it('never says "none" for a setting GitHub left out', async () => {
+		const { requiredStatusChecks: _gone, ...lacking } = rule("R1") as Record<string, unknown>;
+		const answer = await protectionOf(AT, protection(PUBLIC, [lacking]).reads);
+		expect("value" in answer && (answer.value as object[])[0]).not.toHaveProperty("requiredStatusChecks");
+	});
+
 	it("throws a rule that lacks a setting", async () => {
 		const { lockBranch: _gone, ...lacking } = rule("R1") as Record<string, unknown>;
 		await expect(protectionOf(AT, protection(PUBLIC, [lacking]).reads)).rejects.toThrow("no usable lockBranch");
