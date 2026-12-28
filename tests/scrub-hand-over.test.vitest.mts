@@ -397,6 +397,11 @@ describe("hand-over", () => {
 		await h.call({ action: "session_open", reservationId, otp: "123456", session: "sess-2", scrubToken: "tok-new" }, B);
 		await h.call({ action: "issue_transfer_out", scrubToken: "tok-new" }, B);
 		expect(fn(h.github.transferIssueToHolding)).toHaveBeenCalledTimes(1);
+		// The broker goes on writing the marker as its own, with the first key's hash.
+		await vi.waitFor(() => expect(fn(h.github.writeHoldingMarker)).toHaveBeenCalled());
+		const written = JSON.stringify(fn(h.github.writeHoldingMarker).mock.calls);
+		expect(written).toContain(hashToken("tok-1"));
+		expect(written).not.toContain(KEY);
 	});
 
 	it("keeps the signature of a state without a lock, and takes the old marker for the scrub's own", async () => {
