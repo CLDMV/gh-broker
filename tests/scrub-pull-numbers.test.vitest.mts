@@ -259,7 +259,15 @@ describe("a further session that takes the snapshot the first open couldn't", ()
 		h.github.pullStates = vi.fn(async () => ({ "41": "open" as const }));
 		const args = { session: "sess-1", scrubToken: "tok-1" };
 		const repo = { owner: "example-org", repo: "repo" };
-		await h.call({ action: "reserve", kind: "open", ...repo, ...args, continuation: true, budgets: { transfersOut: 5 } });
+		await h.call({
+			action: "reserve",
+			kind: "open",
+			...repo,
+			...args,
+			scrubId: "scrub-1",
+			continuation: true,
+			budgets: { transfersOut: 5 }
+		});
 		await h.call({ action: "session_open", reservationId: h.readState().reservation!.id, otp: "123456", ...args });
 		expect(chainOf(h).maxNumber).toBe(41);
 		await h.call({ action: "issue_transfer_out", ...args });
@@ -426,6 +434,7 @@ describe("the session's length", () => {
 			repo: "repo",
 			session: "sess-1",
 			scrubToken: "tok-1",
+			scrubId: "scrub-1",
 			continuation: true,
 			budgets: { placeholders }
 		});

@@ -472,8 +472,9 @@ export class ScrubStore {
 		if (queued.some((e) => e.line === line)) return;
 		try {
 			if (readFileSync(join(dirname(this.path), "manual.md"), "utf8").includes(manualEntry(line))) return;
-		} catch {
-			/* no manual.md yet, or one that can't be read: the line is queued */
+		} catch (err) {
+			// No manual.md yet, or one that can't be read: the line is queued, and the second case is said.
+			if (errnoCode(err) !== "ENOENT") warnOnce(`manual.md couldn't be read (${errMessage(err)}), so a line may be in it twice`);
 		}
 		this.queue(line);
 	}
