@@ -413,8 +413,10 @@ export type Outcome =
 	| { is: "answered"; answer: Answer }
 	/** A look found the issue at its destination. */
 	| { is: "seen"; arrival: Arrival }
-	/** The only request there is was refused, or could not be made: nothing is out. */
+	/** GitHub refused the only request there is: nothing is out. */
 	| { is: "refused"; error: unknown }
+	/** No request went out at all, and why. */
+	| { is: "unsent"; error: unknown }
 	/** Still not confirmed, and why. `error` is GitHub's answer to the last request of this call. */
 	| { is: "waiting"; number?: number; error?: unknown; held?: string }
 	/** A repeat was refused, which says nothing about the request before it. */
@@ -442,7 +444,7 @@ export async function confirmMove(o: Sending): Promise<Outcome> {
 		try {
 			await o.request.prepare();
 		} catch (err) {
-			if (!requestOut) return { is: "refused", error: err };
+			if (!requestOut) return { is: "unsent", error: err };
 			return { is: "waiting", error: error ?? err, held: o.request.held?.() };
 		}
 		sent++;

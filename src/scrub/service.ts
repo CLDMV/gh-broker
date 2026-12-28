@@ -324,6 +324,7 @@ function unsavedWords(message: string, did: string, warn: string): string {
 
 /** What a refund that was saved says, and the one place that reads it back. */
 const REFUNDED = "the op is refunded";
+const STAYS_COUNTED = "the op stays counted, as the chain is halted";
 const wasRefunded = (words: string): boolean => words === REFUNDED;
 
 const refundUnsaved = (why: string): string => `the refund could not be saved (${why}), so the op stays counted`;
@@ -5023,9 +5024,10 @@ export class ScrubService implements ScrubVerbs {
 			stopped: () => stop?.way,
 			held: () => stop && `${stop.error.message}.${stop.way}`,
 			prepare: async () => {
-				const chain = this.resolveSentScope(this.mustRead(), action, scope).chain;
 				if (move.to === "holding" && !(marked && first)) await this.requireOurMarker(context);
 				await this.pacer.acquire();
+				// Read after the wait: a chain halted meanwhile gets no request.
+				const chain = this.resolveSentScope(this.mustRead(), action, scope, "nothing more was done").chain;
 				if (move.to === "back") {
 					// The destination is the live repo at the chain's recorded name, its id compared (a squatter at the name has a
 					// different id; a rename follows the redirect with the same id): the transfer can land on nothing else.
@@ -5613,10 +5615,29 @@ export class ScrubService implements ScrubVerbs {
 		return { previous };
 	}
 
+	/**
+	 * The end of a move whose request never went out. `undo` takes back what the call recorded for it and gives the
+	 * op back, or says why not; a halted chain gets nothing back until root settles it.
+	 */
+	private async neverSent(
+		start: StartScope,
+		what: string,
+		error: unknown,
+		context: ScrubAudit,
+		undo: (halted: boolean, replaced: boolean) => Promise<string>
+	): Promise<ScrubRefusal> {
+		const read = this.store.read();
+		const live = read.ok ? this.openChain(read.state, start)?.chain : undefined;
+		const replaced = read.ok && live !== undefined && !this.startedChain(read.state, start);
+		const why = replaced ? "the chain this call started on was replaced while it ran" : errMessage(error);
+		const words = await undo(live !== undefined && this.isHalted(live), replaced);
+		return new ScrubRefusal(`${what} was not sent: ${why} — ${words}`, { scrub: context });
+	}
+
 	/** Put a transfer's entry back to what it was, after a refusal that proves nothing was written. */
-	private unmarkTransfer(start: StartScope, nodeId: string, previous: string | undefined): Promise<string> {
+	private unmarkTransfer(start: StartScope, nodeId: string, previous: string | undefined, also?: Partial<ChainRecord>): Promise<string> {
 		return this.savingAfter((state) => {
-			this.changeStartedChain(state, start, (c) => withoutTransfer(c, nodeId, previous));
+			this.changeStartedChain(state, start, (c) => ({ ...withoutTransfer(c, nodeId, previous), ...also }));
 			return "";
 		}, entryUnsaved);
 	}
@@ -6514,12 +6535,16 @@ export class ScrubService implements ScrubVerbs {
 			look: () => lookAt(this.lookContext(scope, action), move),
 			...this.moveRules(caller, action, scope)
 		});
-		if (outcome.is === "refused") {
-			const refundable = this.isRefundable(outcome.error);
-			const refund = await this.undoTransferRecord(scope, move.key, scope.session, refundable ? "transfersOut" : undefined, {
-				nodeId: node.nodeId,
-				previous: request.previous()
+		const entry = () => ({ nodeId: node.nodeId, previous: request.previous() });
+		// A refusal from before the request that reads as GitHub's own is one.
+		if (outcome.is === "unsent" && !this.isRefundable(outcome.error))
+			throw await this.neverSent(scope, `the transfer of #${before.lowest}`, outcome.error, context, async (halted) => {
+				const words = await this.undoTransferRecord(scope, move.key, scope.session, halted ? undefined : "transfersOut", entry());
+				return halted ? `${STAYS_COUNTED}${words}` : words;
 			});
+		if (outcome.is === "refused" || outcome.is === "unsent") {
+			const refundable = this.isRefundable(outcome.error);
+			const refund = await this.undoTransferRecord(scope, move.key, scope.session, refundable ? "transfersOut" : undefined, entry());
 			if (!refundable) throw withUnsaved(outcome.error, refund);
 			throw new ScrubRefusal(
 				`the transfer of #${before.lowest} failed (${errMessage(outcome.error)}) — nothing was written, and ${refund}`,
@@ -6810,7 +6835,15 @@ export class ScrubService implements ScrubVerbs {
 		});
 		if (outcome.is !== "answered" && outcome.is !== "seen") {
 			const err = "error" in outcome ? outcome.error : undefined;
-			const refused = outcome.is === "refused";
+			// A refusal from before the request that reads as GitHub's own is one.
+			if (outcome.is === "unsent" && !this.isRefundable(err))
+				throw await this.neverSent(scope, `the transfer back of #${transfer.originalNumber}`, outcome.error, context, async (halted) => {
+					// A request that never went out leaves the order of the issues as it was.
+					const marked = await this.unmarkTransfer(scope, move.nodeId, request.previous(), { retry: retryBefore });
+					const refund = halted ? STAYS_COUNTED : await this.refundBudget(scope, scope.session, "abortTransfers");
+					return `${refund}${marked}`;
+				});
+			const refused = outcome.is === "refused" || outcome.is === "unsent";
 			const gone = refused && err instanceof Error && err.message.startsWith("the chain's old repo");
 			const why = escapeText(errMessage(err));
 			// The last look stopped it: nothing was asked of GitHub, and this is what to do about it.
@@ -6818,13 +6851,7 @@ export class ScrubService implements ScrubVerbs {
 			const way = stopped === undefined ? "" : `.${stopped}`;
 			// After a read put it in holding, a refusal of the transfer itself is one a person can get past.
 			const byHand =
-				refused &&
-				next.holding !== undefined &&
-				this.holdingRepoName &&
-				!gone &&
-				way === "" &&
-				!this.isRateLimit(err) &&
-				(this.isRefundable(err) || this.isForbidden(err))
+				outcome.is === "refused" && next.holding !== undefined && this.holdingRepoName && !gone && way === "" && !this.isRateLimit(err)
 					? `GitHub refused to transfer issue #${transfer.originalNumber} back to ${scope.chain.oldName} (${why}). It was in the holding repo when this call read it. Do it by hand:\n1. Open https://github.com/${this.holdingRepoName}/issues/${next.holding}\n2. Choose "Transfer issue" in the right-hand column, then ${scope.chain.oldName}.\n3. Run abort again. It finds the issue there and goes on.`
 					: undefined;
 			if (!refused) throw this.openRefusal(scope, action, context, move, outcome);
@@ -10074,20 +10101,17 @@ export class ScrubService implements ScrubVerbs {
 			look,
 			...this.moveRules(caller, action, scope)
 		});
-		if (outcome.is === "refused") {
+		if (outcome.is === "unsent" && !this.isRefundable(outcome.error))
+			throw await this.neverSent(scope, `the transfer back of #${original}`, outcome.error, context, async (halted, replaced) => {
+				const unmarked = await this.unmarkTransfer(scope, sourceNodeId, request.previous());
+				// A chain that was replaced has lost the claim already.
+				const claim = replaced ? "" : await this.releaseClaim(scope, caller, action);
+				const refund = halted ? STAYS_COUNTED : await this.refundBudget(scope, spentSession, "transfersBack", undefined, replaced);
+				return `${refund}${claim}${unmarked}`;
+			});
+		if (outcome.is === "refused" || outcome.is === "unsent") {
 			// Nothing is out: the entry and the claim go.
 			const unmarked = await this.unmarkTransfer(scope, sourceNodeId, request.previous());
-			// A chain replaced before the request could go: what was spent comes back, and the claim went with it.
-			if (outcome.error instanceof ScrubRefusal && !this.startedChain(this.mustRead(), scope)) {
-				const back = await this.refundBudget(scope, spentSession, "transfersBack", undefined, true);
-				throw withUnsaved(
-					new ScrubRefusal(
-						`the transfer back of #${original} was not sent: the chain this call started on was replaced while it ran — ${back}`,
-						{ scrub: context }
-					),
-					unmarked
-				);
-			}
 			const claim = await this.releaseClaim(scope, caller, action);
 			if (!this.isRefundable(outcome.error)) throw withUnsaved(outcome.error, `${claim}${unmarked}`);
 			const refund = await this.refundBudget(scope, spentSession, "transfersBack");
