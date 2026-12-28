@@ -29,7 +29,7 @@ import { fileSignature, StateBusy, writeFileAtomic, type AtomicWriteIo } from ".
 import { appendManualLine, manualEntry } from "../append-owned.ts";
 import { cleanHaltText, escapeText, scrubWords, sentence } from "../escape-text.ts";
 import { shellQuote } from "../shell-quote.ts";
-import { readdirSync } from "node:fs";
+import { existsSync, readdirSync } from "node:fs";
 import {
 	archiveFileName,
 	archiveHolds,
@@ -1208,8 +1208,8 @@ export async function lockClearCommand(rest: string[], config: ConfigLayer, d: S
 			`The state does not hold this lock. The marker names user ${marker.content.user ?? "unknown"}, acquired ${marker.content.acquiredAt ?? "at an unknown time"}, repos: ${repos}. Deleting it is right only if no other broker runs this scrub; this command can't check that.`
 		);
 	}
-	// With nothing to save, no save has looked for a call.
-	if (!saved) lockedState(path, ROOT_WAIT, () => requireNoRunningCall(path), rootRefused(path));
+	// With nothing to save, no save has looked for a call. With no state folder there is none, and no lock to take.
+	if (!saved && existsSync(dirname(path))) lockedState(path, ROOT_WAIT, () => requireNoRunningCall(path), rootRefused(path));
 	try {
 		await d.holdingMarkerDelete(marker.sha);
 	} catch (err) {
@@ -1908,7 +1908,7 @@ function requireNoRunningCall(path: string): void {
 	if (!call) return;
 	if ("unread" in call)
 		throw new Error(
-			`the marks of running calls can't be read (${errMessage(call.unread)}). Restart the broker, then run this again. Nothing was changed.`,
+			`the marks of running calls can't be read (${errMessage(call.unread)}). Restart the broker, then run this again; if that doesn't help, remove what is at that path. Nothing was changed.`,
 			{ cause: call.unread }
 		);
 	throw new Error(
