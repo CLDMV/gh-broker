@@ -1059,7 +1059,6 @@ type StartScope = { scrub: Pick<ScrubRecord, "scrubId">; chain: Pick<ChainRecord
 /** The lock a move takes off, and where it takes it off. */
 type LockedIssue = { lock: IssueLock; repo: string; number: number };
 
-/** What a call put back of the locks the broker took off, and which issues it couldn't. */
 /** The lock to take off an issue before its move. One with a reason this broker couldn't put back stays. */
 function lockToTakeOff(lock: ReadLock | undefined, original: number, action: string, context: ScrubAudit): IssueLock | undefined {
 	if (!lock) return undefined;
@@ -1071,6 +1070,7 @@ function lockToTakeOff(lock: ReadLock | undefined, original: number, action: str
 	return { reason: lock.reason };
 }
 
+/** What a call put back of the locks the broker took off, and which issues it couldn't. */
 type LocksPaid = { relocked?: number; unlocked?: number[]; why?: string };
 
 /** What a refusal ends with when a lock was to be put back. */
