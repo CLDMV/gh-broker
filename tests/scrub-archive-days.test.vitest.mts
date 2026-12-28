@@ -145,6 +145,24 @@ describe("an archive's 30 days, with the recorded time ahead of the clock", () =
 	});
 });
 
+describe("abort names the day its archive is deleted", () => {
+	const named = async (h: Harness): Promise<void> => {
+		const out = (await h.call(actionArgs({ action: "abort" }))) as { archive?: { until: string } };
+		expect(out.archive).toEqual({ until: iso(T0 + AHEAD + KEPT).slice(0, 10) });
+		await h.store.flush();
+		expect(h.manual()).toContain(`the chain was aborted. The archive, if there is one, ${notice(T0 + AHEAD)}`);
+	};
+
+	it("with nothing to bring back", async () => {
+		await named(world({ ...beforeDelete, movedOut: {} }));
+	});
+
+	it("when it brings the last issue back", async () => {
+		const movedOut = { "node-1": { originalNumber: 1, resolution: "in-holding" as const } };
+		await named(world({ ...beforeDelete, movedOut }, { identity: vi.fn(async () => ({ id: 11, fullName: REPO })) }));
+	});
+});
+
 describe("an archive's 30 days after import --clock", () => {
 	it("start again from the clock for an end stamped later than it, and the new day is named", async () => {
 		const h = world();
@@ -152,6 +170,18 @@ describe("an archive's 30 days after import --clock", () => {
 		h.clock.t = T0 + DAY;
 		expect(await root(h, "import", h.statePath, "--clock")).toContain(notice(T0 + DAY));
 		expect(h.readState().scrubs["scrub-1"]!.chains[0]!.abortedAt).toBe(iso(T0 + DAY));
+		await goesAfter(h, T0 + DAY);
+	});
+
+	it("queue the new day on manual.md for a finished chain whose stamp moved", async () => {
+		const h = world(finishing);
+		await h.call(actionArgs({ action: "finish" }));
+		await h.store.flush();
+		expect(h.manual()).toContain(notice(T0 + AHEAD));
+		h.clock.t = T0 + DAY;
+		expect(await root(h, "import", h.statePath, "--clock")).toContain(notice(T0 + DAY));
+		expect(h.readState().scrubs["scrub-1"]!.chains[0]!.finishedAt).toBe(iso(T0 + DAY));
+		expect(h.manual()).toContain(`${REPO}: import --clock moved the day. The archive, if there is one, ${notice(T0 + DAY)}`);
 		await goesAfter(h, T0 + DAY);
 	});
 
