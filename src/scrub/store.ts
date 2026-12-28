@@ -50,11 +50,15 @@ import {
 } from "./types.ts";
 import { issuesInHolding, strandedChain } from "./reservations.ts";
 import { errnoCode, errMessage, isChainArchive } from "./narrow.ts";
-import { heldText, requireLock, withLock, type LockHandle, type LockResult } from "../lock.ts";
+import { dropDeadMarks, heldText, mark, requireLock, withLock, type LockHandle, type LockResult } from "../lock.ts";
 import { DAY_MS, deleteWentUnanswered } from "./unanswered.ts";
 
 /** The archive folder's name, inside the store's directory (design #291 §3a). */
 export const ARCHIVE_DIR = "archive";
+/** The folder of the marks of running calls (#555), inside the store's directory. */
+export const RUNNING_DIR = "running";
+/** How long the daemon waits for the state's lock: longer would hold up its other calls. */
+const LOCK_WAIT = 500;
 
 /** The retention window for finished and aborted chains (design #291 §3a Retention: "Finished chains and their archives are kept 30 days"). */
 export const SCRUB_RETENTION_MS = 30 * 24 * 60 * 60 * 1000;
@@ -252,6 +256,7 @@ export function lockedState<T>(
 export class ScrubStore {
 	readonly path: string;
 	readonly archiveDir: string;
+	private readonly runningDir: string;
 	private readonly now: () => number;
 	/** The cooldown a freshly created store starts with (design #291 §3b). */
 	private readonly cooldownSeconds: number;
@@ -287,6 +292,12 @@ export class ScrubStore {
 		this.now = now;
 		this.cooldownSeconds = cooldownSeconds;
 		ensureStoreDirs(path);
+		// Only the daemon builds a store, so only it makes this folder: a root command that finds none has met an older
+		// broker, whose running calls nobody sees.
+		this.runningDir = join(dirname(path), RUNNING_DIR);
+		mkdirSync(this.runningDir, { recursive: true });
+		chmodSync(this.runningDir, 0o700);
+		dropDeadMarks(this.runningDir);
 		// The compare-and-swap baseline: the file as it stood when this store was built.
 		this.sig = signature(path);
 	}
@@ -380,6 +391,16 @@ export class ScrubStore {
 		return next;
 	}
 
+	/** Runs `work` with the state's lock held, as lockedState does, with the daemon's wait. */
+	locked<T>(work: (lock: LockHandle) => T, refused?: (r: LockRefusal) => Error): T {
+		return lockedState(this.path, LOCK_WAIT, work, refused);
+	}
+
+	/** Marks a call as running, for other processes to see. The returned function removes the mark. */
+	markRunning(): () => void {
+		return mark(this.runningDir, randomBytes(8).toString("hex"));
+	}
+
 	/**
 	 * Persist `state` atomically (0600), with the clock floor advanced to the highest wall
 	 * time seen. On success the cache holds the new state; on failure the error is thrown,
@@ -394,8 +415,7 @@ export class ScrubStore {
 		const own = lines === undefined;
 		const mine = lines ?? this.section.getStore()?.lines.splice(0) ?? [];
 		try {
-			// Half a second at most: longer would hold up the daemon's other calls.
-			lockedState(this.path, 500, (lock) => this.writeState(state, mine, lock));
+			this.locked((lock) => this.writeState(state, mine, lock));
 		} catch (err) {
 			// The section's own lines go with a refused write; their text is logged. Lines handed in are the caller's to keep.
 			if (own) this.logLines("dropped with the write that was refused", mine);
