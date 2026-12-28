@@ -2028,7 +2028,7 @@ describe("nothing that depends on an unanswered move or delete runs (#383)", () 
 				expect(got).toBe(
 					name === "retire" && open === "move back"
 						? control.replace(
-								"In the holding repo, and nothing will move them back",
+								"Recorded as in the holding repo, and nothing will move them back",
 								"In the holding repo or already in example-org/repo, as a transfer back got no answer"
 							)
 						: control

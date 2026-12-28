@@ -458,7 +458,7 @@ describe("the actions over an open move", () => {
 		await expect(t.run("issue_transfer_back", { originalNumber: 4 })).rejects.toThrow();
 		const state = t.h.readState();
 		state.scrubs["scrub-1"]!.chains.push(
-			chain({ oldName: "example-org/other", oldId: 12, phase: "snapshotted", movedOut: { "pending:o1": held(1) } })
+			chain({ oldName: "example-org/other", oldId: 12, phase: "snapshotted", sessions: [], movedOut: { "pending:o1": held(1) } })
 		);
 		t.h.store.write(state);
 		t.arrive();

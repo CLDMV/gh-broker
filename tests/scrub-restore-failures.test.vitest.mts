@@ -53,7 +53,7 @@ const built = (over: Partial<ChainRecord> = {}, gh: Record<string, unknown> = {}
 		...gh
 	} as Partial<ScrubGithub>);
 const stored = (h: Harness): ChainRecord => h.readState().scrubs["scrub-1"]!.chains[0]!;
-const failWith = (status: number, message = "failed") => Object.assign(new Error(message), { status });
+const failWith = (status: number, message = "failed") => Object.assign(new Error(message), { status, response: { status } });
 const failing = (status: number, message?: string) =>
 	vi.fn(async () => {
 		throw failWith(status, message);

@@ -50,7 +50,7 @@ const stored = (h: Harness): ChainRecord => h.readState().scrubs["scrub-1"]!.cha
 const budget = (h: Harness): number | undefined => stored(h).sessions[0]!.remaining.settings;
 type Restored = { restored: Record<string, string[]>; failed: Record<string, Array<Record<string, unknown>>> };
 const restore = async (h: Harness, ...kinds: string[]) => (await h.call(actionArgs({ action: "settings_restore", kinds }))) as Restored;
-const failing = (status: number) => vi.fn(async () => Promise.reject(Object.assign(new Error("failed"), { status })));
+const failing = (status: number) => vi.fn(async () => Promise.reject(Object.assign(new Error("failed"), { status, response: { status } })));
 
 describe("the lists a restore compares with", () => {
 	const labelled = { snapshot: snapshotWith({ labels: [{ name: "bug" }] }) };
