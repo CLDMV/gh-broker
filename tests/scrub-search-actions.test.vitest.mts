@@ -311,7 +311,7 @@ describe("search_report", () => {
 		["searched", "same", ON, "same", " and 0 in the wiki", ""],
 		["searched", "other", ON, REFUSED, "", ""],
 		["searched", "absent", ON, REFUSED, "", ""],
-		["searched", "unread", ON, "unread", " and 0 in the wiki", " The wiki couldn't be read by the broker, so it counts as unread."],
+		["searched", "unread", ON, "unread", "", " The wiki couldn't be read by the broker, so it counts as unread."],
 		["null", "absent", ON, null, "", ""],
 		["null", "absent", OFF, "unsure", "", ""],
 		["null", "absent", { private: false, hasWiki: false }, null, "", ""],
@@ -411,6 +411,10 @@ describe("search_report", () => {
 		await t.send();
 		const held = t.record().words.report?.id;
 		expect(held).toMatch(/^[0-9a-f]{32}$/);
+		// Another list takes the old one's place only while the chain's own delete isn't sent.
+		const state = t.readState();
+		const unsent = { ...t.record(), delete: { attempted: null, confirmed: null } };
+		t.store.write({ ...state, scrubs: { "scrub-1": { ...state.scrubs["scrub-1"]!, chains: [unsent] } } });
 		await approve(t.store, t.record, [WORD, OTHER, "qzhost-gamma"]);
 		expect(t.record().words.report).toBeUndefined();
 		expect(readdirSync(join(t.dir, "words")).filter((file) => file.includes(held))).toEqual([]);
