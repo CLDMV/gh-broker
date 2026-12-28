@@ -170,12 +170,13 @@ describe("each kind of halt under the owner's code", () => {
 			[
 				"YOU APPROVE, before the session starts:",
 				" - Number 8 is taken by an issue that isn't part of this scrub.",
-				`    The broker saw: issue #8 in ${REPO}, opened ${pacificStamp(AT)}. Links to the old numbers will point to the wrong issue.`,
 				" - The recreated repo (id 42) is gone. The scrub starts over with a new one. No issue had been moved into it.",
 				'    The broker saw: the name answers "not found"; at '
 			].join("\n")
 		);
 		expect(text).not.toContain("In all, later issues");
+		// With the start over certain, the issue that took the number goes with the repo and is not read.
+		expect(h.github.issueAt).not.toHaveBeenCalled();
 	});
 
 	it("a delete recorded as done on a look alone is flagged", async () => {
@@ -337,6 +338,42 @@ describe("what refuses a settling", () => {
 			`The delete of ${REPO} got no answer from GitHub. Nothing was reserved.`,
 			{ identity: there(11) }
 		));
+
+	/** A reservation is made, the chain changes, and the open's refusal is returned. */
+	const atOpen = async (over: Partial<ChainRecord>, settle: unknown, then: Partial<ChainRecord>, gh: Partial<ScrubGithub> = {}) => {
+		const h = settling(over, gh);
+		await h.approval(settle);
+		h.change(() => then);
+		const text = await h.open().then(
+			() => "",
+			(err: unknown) => String(err)
+		);
+		expect(h.gate.authorizeOnce).not.toHaveBeenCalled();
+		return text;
+	};
+
+	it("a move left unanswered after the reserve: at the open, reserve again", async () => {
+		const text = await atOpen(
+			halted(foreign()),
+			{ halts: ["foreign"] },
+			{ movedOut: { "node-5": { originalNumber: 5, resolution: "in-holding", createdAt: AT } }, transfers: { "node-5": AT } }
+		);
+		expect(text).toContain(`The move of issue #5 of ${REPO} got no answer from GitHub.`);
+		expect(text).toContain("Reserve again");
+		expect(text).not.toContain("Repeat this call");
+	});
+
+	it("a delete left unanswered after the reserve: at the open, reserve again", async () => {
+		const text = await atOpen(
+			{ ...halted(halt("batch-refused")), phase: "moved-out", newId: null, create: { attempted: null, confirmed: null } },
+			{ halts: ["batch-refused"] },
+			{ delete: { attempted: AT, confirmed: null } },
+			{ identity: there(11) }
+		);
+		expect(text).toContain(`The delete of ${REPO} got no answer from GitHub.`);
+		expect(text).toContain("Reserve again");
+		expect(text).not.toContain("Repeat this call");
+	});
 
 	it("an issue recorded as moved back between the look and the section, so no start over", async () => {
 		const h = settling({ ...halted(halt("batch-refused")), movedOut: {} }, { identity: gone });
